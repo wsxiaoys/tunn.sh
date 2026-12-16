@@ -325,6 +325,8 @@ func (rt *upRuntime) syncExitPAC(exitActive bool) {
 		return
 	}
 
+	prevVersion := rt.pacVersion
+	prevExitApplied := rt.pacExitApplied
 	rt.pacVersion++
 	rt.pacExitApplied = exitActive
 	pacURL := rt.pacURLLocked()
@@ -334,6 +336,8 @@ func (rt *upRuntime) syncExitPAC(exitActive bool) {
 	}
 	res, aerr := upApplyPAC(pacURL, upPACStatePath())
 	if aerr != nil {
+		rt.pacVersion = prevVersion
+		rt.pacExitApplied = prevExitApplied
 		fmt.Fprintf(rt.logw, "tunn up: exit PAC apply error: %v\n", aerr)
 		return
 	}

@@ -337,19 +337,24 @@ func (s *MixedServer) udpReadLoop(udpConn *net.UDPConn) {
 			}
 			continue
 		}
-		assoc := s.lookupUDPAssoc(src)
-		if assoc == nil {
-			continue
-		}
 		target, payload, err := parseSOCKS5UDPRequest(buf[:n])
 		if err != nil {
+			continue
+		}
+		assoc := s.lookupUDPAssoc(src)
+		if assoc == nil {
 			continue
 		}
 		if !isAllowedSOCKS5UDPTarget(target) {
 			continue
 		}
+		if err := assoc.udpSess.SendTarget(target, payload); err != nil {
+			if errors.Is(err, ErrSessionClosed) {
+				assoc.close()
+			}
+			continue
+		}
 		assoc.touch()
-		_ = assoc.udpSess.SendTarget(target, payload)
 	}
 }
 
@@ -357,6 +362,10 @@ func (s *MixedServer) udpAssocRecvLoop(assoc *socks5UDPAssoc, udpConn *net.UDPCo
 	for {
 		src, payload, err := assoc.udpSess.Receive(assoc.ctx)
 		if err != nil {
+			// Upstream exit UDP session closed (e.g. QUIC drop, Clear, or node
+			// switch): tear down the association and close the SOCKS5 TCP
+			// control connection so the client is notified promptly.
+			assoc.close()
 			return
 		}
 		clientAddr := assoc.getClientAddr()

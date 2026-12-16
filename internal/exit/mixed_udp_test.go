@@ -569,3 +569,52 @@ func TestMixedProxySOCKS5UDPAssociateIdleCleanup(t *testing.T) {
 		t.Fatal("timed out waiting for idle UDP association cleanup")
 	}
 }
+
+func TestMixedProxySOCKS5UDPAssociateUpstreamSessionClose(t *testing.T) {
+	u := newFakeExitUDPSession(9, nil)
+	fakeSess := &fakeExitSession{
+		node: "exit-drop",
+		openUDPFn: func() (ExitUDPSession, error) {
+			return u, nil
+		},
+	}
+	c := NewClient(ClientConfig{
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{Session: fakeSess, PathKind: "direct"}, nil
+		},
+	})
+	defer c.Close()
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-drop"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	srv, proxyAddr := startTestMixedServer(t, c)
+	ctrl, rep, _ := socks5UDPAssociate(t, proxyAddr, "0.0.0.0", 0)
+	defer ctrl.Close()
+	if rep != socks5RepSuccess {
+		t.Fatalf("UDP ASSOCIATE rep = 0x%02x, want 0x00", rep)
+	}
+
+	// Simulate upstream exit UDP session dying (e.g. QUIC conn dropped / Clear).
+	_ = u.Close()
+
+	// The SOCKS5 TCP control connection must close promptly.
+	_ = ctrl.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var b [1]byte
+	if _, err := ctrl.Read(b[:]); err == nil {
+		t.Fatal("expected SOCKS5 TCP control connection to close after upstream UDP session close")
+	}
+
+	// Association must be unregistered from MixedServer.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.udpMu.Lock()
+		n := len(srv.udpAssocs)
+		srv.udpMu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for dead UDP association to be unregistered")
+}
