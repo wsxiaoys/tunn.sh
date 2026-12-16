@@ -37,18 +37,23 @@ class TerminalUploadItem {
 
 /// Uploads one batch of picked phone files to a host over SFTP.
 ///
-/// Owns a dedicated SFTP session for the batch (opened lazily, always closed
-/// when the batch ends), creates the remote upload directory, and resolves
-/// filename collisions before writing each file.
+/// Prefers opening an SFTP channel on an active terminal's SSH connection via
+/// [openSftp] when provided, falling back to opening a dedicated SFTP session
+/// via [repository] if the terminal session is disconnected or does not
+/// support SFTP. Always closes the SFTP channel when the batch ends, creates
+/// the remote upload directory, and resolves filename collisions before
+/// writing each file.
 class TerminalUploadController extends ChangeNotifier {
   TerminalUploadController({
     required this.host,
     required this._repository,
+    this._openSftp,
     DateTime Function()? now,
   }) : _now = now ?? DateTime.now;
 
   final RoomTarget host;
   final SftpRepository _repository;
+  final Future<SftpSession> Function()? _openSftp;
   final DateTime Function() _now;
 
   TerminalUploadPhase _phase = TerminalUploadPhase.confirming;
@@ -125,12 +130,32 @@ class TerminalUploadController extends ChangeNotifier {
     _notify();
     SftpSession? session;
     try {
-      session = await _repository.connect(host);
-      _session = session;
+      final openSftp = _openSftp;
+      if (openSftp != null) {
+        try {
+          session = await openSftp();
+          _session = session;
+        } catch (_) {
+          if (_cancelRequested) {
+            _phase = TerminalUploadPhase.cancelled;
+            _notify();
+            return;
+          }
+        }
+      }
       if (_cancelRequested) {
         _phase = TerminalUploadPhase.cancelled;
         _notify();
         return;
+      }
+      if (session == null) {
+        session = await _repository.connect(host);
+        _session = session;
+        if (_cancelRequested) {
+          _phase = TerminalUploadPhase.cancelled;
+          _notify();
+          return;
+        }
       }
       final home = await session.resolve('.');
       _home = home;

@@ -219,6 +219,7 @@ extension _TerminalPageFilesUpload on _TerminalPageState {
     final controller = TerminalUploadController(
       host: session.host,
       repository: widget.sftpRepository,
+      openSftp: session.openSftp,
     );
     controller.prepare(files);
     unawaited(controller.uploadAll());

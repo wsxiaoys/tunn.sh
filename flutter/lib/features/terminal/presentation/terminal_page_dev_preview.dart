@@ -538,6 +538,7 @@ extension _TerminalPageDevPreview on _TerminalPageState {
         final uploader = TerminalUploadController(
           host: activeSession.host,
           repository: widget.sftpRepository,
+          openSftp: activeSession.openSftp,
         );
         try {
           uploader.prepare(uploadFiles);

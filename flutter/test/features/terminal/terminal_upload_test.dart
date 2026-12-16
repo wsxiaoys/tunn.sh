@@ -60,9 +60,35 @@ class _GatedSftpRepository implements SftpRepository {
   _GatedSftpRepository(this.session);
 
   final Future<SftpSession> session;
+  int connectCalls = 0;
 
   @override
-  Future<SftpSession> connect(RoomTarget host) => session;
+  Future<SftpSession> connect(RoomTarget host) {
+    connectCalls += 1;
+    return session;
+  }
+}
+
+class _CountingSftpRepository implements SftpRepository {
+  _CountingSftpRepository(this.session);
+
+  final SftpSession session;
+  int connectCalls = 0;
+
+  @override
+  Future<SftpSession> connect(RoomTarget host) async {
+    connectCalls += 1;
+    return session;
+  }
+}
+
+class _FailOnResolveSftpSession extends FakeSftpSession {
+  _FailOnResolveSftpSession() : super(home: '/home/u', tree: {'/home/u': []});
+
+  @override
+  Future<String> resolve(String path) async {
+    throw StateError('resolve failed');
+  }
 }
 
 /// An SFTP session whose write and close both wait on test-controlled gates:
@@ -433,6 +459,232 @@ void main() {
         isEmpty,
       );
     });
+
+    test(
+      'prefers openSftp and never calls repository.connect when openSftp succeeds',
+      () async {
+        final reusedSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final fallbackSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final repo = _CountingSftpRepository(fallbackSession);
+        var openSftpCalls = 0;
+        final controller = TerminalUploadController(
+          host: buildHost('h1'),
+          repository: repo,
+          openSftp: () async {
+            openSftpCalls += 1;
+            return reusedSession;
+          },
+          now: () => fixedNow,
+        );
+        controller.prepare([
+          _file('reused.txt', [1, 2, 3]),
+        ]);
+
+        await controller.uploadAll();
+
+        expect(controller.phase, TerminalUploadPhase.success);
+        expect(openSftpCalls, 1);
+        expect(repo.connectCalls, 0);
+        expect(
+          reusedSession.writtenFiles[
+              '/home/u/.cache/tunn.sh/uploads/2026-07-04/reused.txt'],
+          [1, 2, 3],
+        );
+        expect(reusedSession.closeCount, 1);
+        expect(fallbackSession.writtenFiles, isEmpty);
+      },
+    );
+
+    test(
+      'falls back to repository.connect when openSftp throws synchronously',
+      () async {
+        final fallbackSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final repo = _CountingSftpRepository(fallbackSession);
+        final controller = TerminalUploadController(
+          host: buildHost('h1'),
+          repository: repo,
+          openSftp: () => throw StateError('not connected'),
+          now: () => fixedNow,
+        );
+        controller.prepare([
+          _file('sync-fallback.txt', [4, 5]),
+        ]);
+
+        await controller.uploadAll();
+
+        expect(controller.phase, TerminalUploadPhase.success);
+        expect(repo.connectCalls, 1);
+        expect(
+          fallbackSession.writtenFiles[
+              '/home/u/.cache/tunn.sh/uploads/2026-07-04/sync-fallback.txt'],
+          [4, 5],
+        );
+        expect(fallbackSession.closeCount, 1);
+      },
+    );
+
+    test(
+      'falls back to repository.connect when openSftp throws asynchronously',
+      () async {
+        final fallbackSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final repo = _CountingSftpRepository(fallbackSession);
+        final controller = TerminalUploadController(
+          host: buildHost('h1'),
+          repository: repo,
+          openSftp: () => Future.error(UnsupportedError('sftp unsupported')),
+          now: () => fixedNow,
+        );
+        controller.prepare([
+          _file('async-fallback.txt', [6, 7]),
+        ]);
+
+        await controller.uploadAll();
+
+        expect(controller.phase, TerminalUploadPhase.success);
+        expect(repo.connectCalls, 1);
+        expect(
+          fallbackSession.writtenFiles[
+              '/home/u/.cache/tunn.sh/uploads/2026-07-04/async-fallback.txt'],
+          [6, 7],
+        );
+        expect(fallbackSession.closeCount, 1);
+      },
+    );
+
+    test(
+      'does not fall back when cancelled while openSftp is pending and later resolves',
+      () async {
+        final openGate = Completer<SftpSession>();
+        final fallbackSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final repo = _CountingSftpRepository(fallbackSession);
+        final controller = TerminalUploadController(
+          host: buildHost('h1'),
+          repository: repo,
+          openSftp: () => openGate.future,
+          now: () => fixedNow,
+        );
+        controller.prepare([
+          _file('a.txt', [1]),
+        ]);
+
+        final upload = controller.uploadAll();
+        expect(controller.phase, TerminalUploadPhase.connecting);
+
+        unawaited(controller.cancel());
+        expect(controller.phase, TerminalUploadPhase.cancelled);
+
+        final lateSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        openGate.complete(lateSession);
+        await upload;
+
+        expect(controller.phase, TerminalUploadPhase.cancelled);
+        expect(controller.error, isNull);
+        expect(repo.connectCalls, 0);
+        expect(lateSession.closeCount, 1);
+        expect(lateSession.writtenFiles, isEmpty);
+      },
+    );
+
+    test(
+      'does not fall back when cancelled while openSftp is pending and later rejects',
+      () async {
+        final openGate = Completer<SftpSession>();
+        final fallbackSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final repo = _CountingSftpRepository(fallbackSession);
+        final controller = TerminalUploadController(
+          host: buildHost('h1'),
+          repository: repo,
+          openSftp: () => openGate.future,
+          now: () => fixedNow,
+        );
+        controller.prepare([
+          _file('a.txt', [1]),
+        ]);
+
+        final upload = controller.uploadAll();
+        expect(controller.phase, TerminalUploadPhase.connecting);
+
+        unawaited(controller.cancel());
+        expect(controller.phase, TerminalUploadPhase.cancelled);
+
+        openGate.completeError(StateError('channel closed'));
+        await upload;
+
+        expect(controller.phase, TerminalUploadPhase.cancelled);
+        expect(controller.error, isNull);
+        expect(repo.connectCalls, 0);
+      },
+    );
+
+    test(
+      'does not fall back to repository.connect when post-open SFTP write or resolve fails',
+      () async {
+        final fallbackSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final repo = _CountingSftpRepository(fallbackSession);
+
+        final writeFailSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+          writeError: StateError('disk full'),
+        );
+        final writeController = TerminalUploadController(
+          host: buildHost('h1'),
+          repository: repo,
+          openSftp: () async => writeFailSession,
+          now: () => fixedNow,
+        );
+        writeController.prepare([
+          _file('a.txt', [1]),
+        ]);
+        await writeController.uploadAll();
+
+        expect(writeController.phase, TerminalUploadPhase.failed);
+        expect(writeController.error, contains('disk full'));
+        expect(repo.connectCalls, 0);
+        expect(writeFailSession.closeCount, 1);
+
+        final resolveFailSession = _FailOnResolveSftpSession();
+        final resolveController = TerminalUploadController(
+          host: buildHost('h1'),
+          repository: repo,
+          openSftp: () async => resolveFailSession,
+          now: () => fixedNow,
+        );
+        resolveController.prepare([
+          _file('b.txt', [2]),
+        ]);
+        await resolveController.uploadAll();
+
+        expect(resolveController.phase, TerminalUploadPhase.failed);
+        expect(resolveController.error, contains('resolve failed'));
+        expect(repo.connectCalls, 0);
+        expect(resolveFailSession.closeCount, 1);
+      },
+    );
 
   });
 
@@ -836,6 +1088,108 @@ void main() {
             ),
           ),
         );
+
+        await tester.pump(const Duration(milliseconds: 300));
+      },
+    );
+
+    testWidgets(
+      'reuses active terminal session openSftp when connected and avoids sftpRepository.connect',
+      (tester) async {
+        final reusedSftp = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final fallbackSftp = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final fallbackRepo = _CountingSftpRepository(fallbackSftp);
+        final auxSession = ControllableAuxSession(sftpSession: reusedSftp);
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.immediate(auxSession),
+        );
+        final themeController = ThemeController(InMemoryThemePreferences());
+        final controller = workspace.open(buildHost('h1'));
+        await tester.runAsync(controller.connect);
+        addTearDown(workspace.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: fallbackRepo,
+              deps: TerminalPageDeps(
+                uploadFilePicker: (_) async => [
+                  _file('reused.txt', [1, 2, 3]),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        await longPressUploadKeycap(tester);
+        await pumpUntilCondition(
+          tester,
+          () => reusedSftp.writtenFiles.isNotEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        expect(auxSession.openSftpCalls, 1);
+        expect(fallbackRepo.connectCalls, 0);
+        expect(reusedSftp.writtenFiles.keys.single, endsWith('/reused.txt'));
+        expect(reusedSftp.closeCount, 1);
+        expect(fallbackSftp.writtenFiles, isEmpty);
+
+        await tester.pump(const Duration(milliseconds: 300));
+      },
+    );
+
+    testWidgets(
+      'falls back to sftpRepository.connect when terminal session openSftp is unavailable or disconnected',
+      (tester) async {
+        final fallbackSftp = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final fallbackRepo = _CountingSftpRepository(fallbackSftp);
+        final auxSession = ControllableAuxSession();
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.immediate(auxSession),
+        );
+        final themeController = ThemeController(InMemoryThemePreferences());
+        final controller = workspace.open(buildHost('h1'));
+        await tester.runAsync(controller.connect);
+        addTearDown(workspace.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: fallbackRepo,
+              deps: TerminalPageDeps(
+                uploadFilePicker: (_) async => [
+                  _file('fallback.txt', [4, 5]),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        await longPressUploadKeycap(tester);
+        await pumpUntilCondition(
+          tester,
+          () => fallbackSftp.writtenFiles.isNotEmpty,
+        );
+        await tester.pumpAndSettle();
+
+        expect(auxSession.openSftpCalls, 1);
+        expect(fallbackRepo.connectCalls, 1);
+        expect(fallbackSftp.writtenFiles.keys.single, endsWith('/fallback.txt'));
 
         await tester.pump(const Duration(milliseconds: 300));
       },
