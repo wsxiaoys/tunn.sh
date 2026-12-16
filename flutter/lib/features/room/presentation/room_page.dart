@@ -166,8 +166,13 @@ class _RoomPageState extends State<RoomPage> {
       for (final node in room.nodes)
         for (final agent in node.agents) _agentKey(node, agent),
     };
+    final onlineKeys = <String>{
+      for (final node in room.nodes)
+        if (node.online)
+          for (final agent in node.agents) _agentKey(node, agent),
+    };
     _closedKeys.removeWhere((key) => !liveKeys.contains(key));
-    if (_revealedKey != null && !liveKeys.contains(_revealedKey)) {
+    if (_revealedKey != null && !onlineKeys.contains(_revealedKey)) {
       _revealedKey = null;
     }
   }
@@ -176,7 +181,14 @@ class _RoomPageState extends State<RoomPage> {
     final callback = widget.onCloseAgentTab;
     if (!node.online || callback == null) return;
     final key = _agentKey(node, agent);
-    if (_inFlightCloseKeys.contains(key)) return;
+    if (_inFlightCloseKeys.contains(key)) {
+      if (_revealedKey == key) {
+        setState(() {
+          _revealedKey = null;
+        });
+      }
+      return;
+    }
     final epoch = _roomEpoch;
 
     setState(() {

@@ -521,6 +521,106 @@ void main() {
       expect(workspace.sessions, [first, second]);
       expect(workspace.activeSession, same(first));
     });
+
+    test(
+      'cold-start closeAgentTab does not yank session if user opens/activates it while connect is in flight and connect fails',
+      () async {
+        final connectGate = Completer<SshTerminalSession>();
+        final workspace = TerminalWorkspaceController(
+          _RecordingTerminalRepository(onConnect: (_) => connectGate.future),
+        );
+        addTearDown(workspace.dispose);
+
+        final rolledBack = <(String, String)>[];
+        workspace.setTabCloseHooks(
+          onRolledBack: (node, tab) => rolledBack.add((node, tab)),
+        );
+
+        final closeFuture = workspace.closeAgentTab(laptopHost, 'p-1');
+        expect(workspace.sessions, hasLength(1));
+
+        // User navigates into the node while cold-start connect is in flight.
+        final opened = workspace.open(laptopHost);
+        expect(opened, same(workspace.sessions.single));
+
+        // Now connect fails: closeAgentTab rolls back the tombstone and returns
+        // false, but leaves the session intact for TerminalPage's Retry UI.
+        connectGate.completeError(StateError('dial failed'));
+        expect(await closeFuture, isFalse);
+        await pumpEventQueue();
+
+        expect(rolledBack, [('laptop', 'p-1')]);
+        expect(workspace.sessions, [opened]);
+        expect(opened.status, TerminalConnectionStatus.failed);
+      },
+    );
+
+    test(
+      'concurrent closeAgentTab calls on a stale session deduplicate disconnect+reconnect and both succeed',
+      () async {
+        final staleAux = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'p-a', title: 'agent-a', active: true),
+              TerminalTab(id: 'p-b', title: 'agent-b'),
+              TerminalTab(id: 'p-c', title: 'agent-c'),
+            ],
+          ),
+        );
+        final freshAux = ControllableAuxSession(
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'p-a', title: 'agent-a', active: true),
+              TerminalTab(id: 'p-b', title: 'agent-b'),
+              TerminalTab(id: 'p-c', title: 'agent-c'),
+            ],
+          ),
+        );
+        final reconnectGate = Completer<SshTerminalSession>();
+        var connectCount = 0;
+        final repo = _RecordingTerminalRepository(
+          onConnect: (_) {
+            connectCount += 1;
+            if (connectCount == 1) {
+              return staleAux;
+            }
+            return reconnectGate.future;
+          },
+        );
+        final workspace = TerminalWorkspaceController(repo);
+        addTearDown(workspace.dispose);
+
+        final session = workspace.open(laptopHost);
+        await session.connect();
+        await pumpEventQueue();
+        expect(session.isConnected, isTrue);
+        expect(session.isSessionAlive, isTrue);
+
+        // Simulate a dead OS-suspended transport while status is still connected.
+        staleAux.alive = false;
+        expect(session.isConnected, isTrue);
+        expect(session.isSessionAlive, isFalse);
+
+        final f1 = workspace.closeAgentTab(laptopHost, 'p-a');
+        final f2 = workspace.closeAgentTab(laptopHost, 'p-b');
+        await pumpEventQueue();
+
+        // Only one reconnect dial is issued despite two concurrent closes.
+        expect(repo.calls, hasLength(2));
+        expect(staleAux.closeCount, 1);
+
+        reconnectGate.complete(freshAux);
+        final results = await Future.wait([f1, f2]);
+        expect(results, [true, true]);
+        expect(repo.calls, hasLength(2));
+        expect(
+          freshAux.tabActionCalls.map((call) => call.id),
+          unorderedEquals(['p-a', 'p-b']),
+        );
+      },
+    );
   });
 }
 
