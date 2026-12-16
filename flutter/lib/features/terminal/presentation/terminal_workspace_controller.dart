@@ -27,6 +27,9 @@ class TerminalWorkspaceController extends ChangeNotifier {
   final List<TerminalSessionController> _sessions = [];
   final Map<TerminalSessionController, VoidCallback> _sessionListeners = {};
   final Set<TerminalSessionController> _pendingRouteClose = {};
+  final Set<TerminalSessionController> _backgroundOnlySessions = {};
+  final Map<TerminalSessionController, Completer<void>>
+  _pendingConnectForClose = {};
   final Map<TerminalSessionController, int> _suppressLastTabRollbackCount = {};
   final TerminalFloatingController floatingWindows =
       TerminalFloatingController();
@@ -215,6 +218,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
           existing.updateSnapshotAgents(resolvedAgents);
         }
         if (activate) {
+          _backgroundOnlySessions.remove(existing);
           _activeIndex = existingIndex;
           if (previous != null && !identical(previous, existing)) {
             previous.notifyBlur();
@@ -256,8 +260,11 @@ class TerminalWorkspaceController extends ChangeNotifier {
         previous.notifyBlur();
       }
       session.notifyFocus();
-    } else if (_sessions.length == 1) {
-      _activeIndex = 0;
+    } else {
+      _backgroundOnlySessions.add(session);
+      if (_sessions.length == 1) {
+        _activeIndex = 0;
+      }
     }
     notifyListeners();
     return session;
@@ -297,17 +304,10 @@ class TerminalWorkspaceController extends ChangeNotifier {
     }
 
     if (!session.isConnected || !session.isSessionAlive) {
-      if (session.status == TerminalConnectionStatus.connecting) {
-        await session.connect(awaitInFlight: true);
-      } else {
-        if (session.isConnected && !session.isSessionAlive) {
-          await session.disconnect(quiet: true, reason: 'stale_session');
-        }
-        await session.connect(forceKeepSize: createdNew, awaitInFlight: true);
-      }
+      await _ensureConnectedForClose(session, forceKeepSize: createdNew);
       if (_disposed || !session.isConnected || !session.isSessionAlive) {
         if (!_disposed &&
-            createdNew &&
+            _backgroundOnlySessions.contains(session) &&
             _sessions.contains(session) &&
             session.status != TerminalConnectionStatus.connecting &&
             !session.isConnected) {
@@ -346,9 +346,43 @@ class TerminalWorkspaceController extends ChangeNotifier {
     return ok;
   }
 
+  Future<void> _ensureConnectedForClose(
+    TerminalSessionController session, {
+    required bool forceKeepSize,
+  }) async {
+    final existing = _pendingConnectForClose[session];
+    if (existing != null) {
+      await existing.future;
+      return;
+    }
+    final completer = Completer<void>();
+    _pendingConnectForClose[session] = completer;
+    try {
+      if (session.status == TerminalConnectionStatus.connecting) {
+        await session.connect(awaitInFlight: true);
+      } else {
+        if (session.isConnected && !session.isSessionAlive) {
+          await session.disconnect(quiet: true, reason: 'stale_session');
+        }
+        await session.connect(forceKeepSize: forceKeepSize, awaitInFlight: true);
+      }
+    } finally {
+      if (identical(_pendingConnectForClose[session], completer)) {
+        _pendingConnectForClose.remove(session);
+      }
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    }
+  }
+
   void activate(TerminalSessionController session) {
     final index = _sessions.indexOf(session);
-    if (index == -1 || index == _activeIndex) {
+    if (index == -1) {
+      return;
+    }
+    _backgroundOnlySessions.remove(session);
+    if (index == _activeIndex) {
       return;
     }
     final previous = activeSession;
@@ -372,6 +406,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
     unawaited(
       whenDone.whenComplete(() {
         _pendingRouteClose.remove(session);
+    _backgroundOnlySessions.remove(session);
+    _pendingConnectForClose.remove(session);
         if (!_disposed && session.isLastTabCloseConfirmed) {
           unawaited(close(session));
         }
@@ -409,6 +445,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
     }
 
     _pendingRouteClose.remove(session);
+    _backgroundOnlySessions.remove(session);
+    _pendingConnectForClose.remove(session);
     final wasActive = identical(session, activeSession);
     session.notifyBlur();
     _sessions.removeAt(index);
@@ -435,6 +473,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
   Future<void> closeAll() async {
     final sessions = List<TerminalSessionController>.from(_sessions);
     _pendingRouteClose.clear();
+    _backgroundOnlySessions.clear();
+    _pendingConnectForClose.clear();
     _suppressLastTabRollbackCount.clear();
     _sessions.clear();
     _activeIndex = 0;
@@ -447,6 +487,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
 
   Future<void> _closeDetached(TerminalSessionController session) async {
     _pendingRouteClose.remove(session);
+    _backgroundOnlySessions.remove(session);
+    _pendingConnectForClose.remove(session);
     _detachListener(session);
     try {
       await session.disconnect();
@@ -464,6 +506,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
     _onTabCloseRolledBack = null;
     _onLastTabCloseRolledBack = null;
     _pendingRouteClose.clear();
+    _backgroundOnlySessions.clear();
+    _pendingConnectForClose.clear();
     _suppressLastTabRollbackCount.clear();
     for (final cancelGate in List<VoidCallback>.of(_cancelResumeGates)) {
       cancelGate();
