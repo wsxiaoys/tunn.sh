@@ -182,6 +182,13 @@ func (c *fakeClock) Advance(d time.Duration) {
 	}
 }
 
+// fakeClockWaitTimeout bounds how long fakeClock.WaitForDuration and
+// WaitForDurationRange wait in wall time for a fake timer to be armed.
+// It must stay comfortably above real-time work that tests transitively wait on,
+// notably upgrade probe I/O bounded by UpgradeWindow (default 1.5s; tests set
+// up to 2s), so the boundary is upgradeWindow() < fakeClockWaitTimeout.
+const fakeClockWaitTimeout = 10 * time.Second
+
 // WaitForDuration blocks until an active timer with duration d is registered on
 // the clock, failing t if the bounded timeout elapses.
 func (c *fakeClock) WaitForDuration(t *testing.T, d time.Duration) {
@@ -199,7 +206,7 @@ func (c *fakeClock) WaitForDuration(t *testing.T, d time.Duration) {
 	if has() {
 		return
 	}
-	timer := time.NewTimer(2 * time.Second)
+	timer := time.NewTimer(fakeClockWaitTimeout)
 	defer timer.Stop()
 	for {
 		select {
@@ -234,7 +241,7 @@ func (c *fakeClock) WaitForDurationRange(t *testing.T, minD, maxD time.Duration)
 	if has() {
 		return
 	}
-	timer := time.NewTimer(2 * time.Second)
+	timer := time.NewTimer(fakeClockWaitTimeout)
 	defer timer.Stop()
 	for {
 		select {
