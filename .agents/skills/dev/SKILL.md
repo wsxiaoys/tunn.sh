@@ -51,6 +51,9 @@ Run the implementation in a **background subagent**, so the main Pi session
 stays interactive: the parent sets the design, answers questions, and reviews,
 while the child writes the code. Launch the child against the worktree (`cwd` =
 the worktree path) and let it run async; the parent does the review and the PR.
+Check relevant references when applicable:
+[`references/paired-paths.md`](references/paired-paths.md),
+[`references/flutter.md`](references/flutter.md).
 
 Trivial edits — a doc line, a one-file fix — can be made inline.
 
@@ -154,11 +157,7 @@ another independent review pass. Repeat until the review comes back clean with
 no blocking findings — never report the PR ready or merge with unresolved review
 issues. Skip only for trivial doc or one-line edits.
 
-**Paired Paths checklist** — whenever a change touches one side of a paired path, check whether the other side should share the logic or stay in sync:
-- `dial` ↔ `ping` (`internal/dial` live dial vs `tunn ping` probes)
-- `dialcli` ↔ `RelayClient` (`internal/dialcli` desktop SSH vs embedded relay client)
-- `dial` ↔ `node` (caller vs node candidate/STUN/punch/transport assumptions)
-- `iOS Swift` ↔ `Android Kotlin` (mobile platform integrations & lifecycle)
+**Review references** — check [`references/paired-paths.md`](references/paired-paths.md) when touching one side of a paired path, and [`references/flutter.md`](references/flutter.md) when touching `flutter/`.
 
 ### Cross-stack QA (`qaharness`) decision
 
