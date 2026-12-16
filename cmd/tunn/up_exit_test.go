@@ -10,7 +10,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,7 +21,9 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
+	"tunn.sh/internal/webproxy"
 )
 
 func TestUpExitPortFlagsAndPrefsPersistence(t *testing.T) {
@@ -110,6 +114,7 @@ func TestUpStateExitPortRoundTrip(t *testing.T) {
 
 type fakeExitSession struct {
 	dialTCP func(ctx context.Context, host string, port uint16) (net.Conn, error)
+	openUDP func() (exit.ExitUDPSession, error)
 	closed  atomic.Bool
 }
 
@@ -118,6 +123,13 @@ func (f *fakeExitSession) DialTCP(ctx context.Context, host string, port uint16)
 		return f.dialTCP(ctx, host, port)
 	}
 	return nil, errors.New("not implemented")
+}
+
+func (f *fakeExitSession) OpenUDPSession() (exit.ExitUDPSession, error) {
+	if f.openUDP != nil {
+		return f.openUDP()
+	}
+	return nil, exit.ErrDatagramsUnsupported
 }
 
 func (f *fakeExitSession) Close() error {
@@ -393,5 +405,270 @@ func TestUpExitBindFailureReturnsExitErr(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "loopback") {
 		t.Errorf("stderr missing loopback error: %q", stderr.String())
+	}
+}
+
+func TestUpExitTogglePACSynchronization(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+
+	upRunSignal = func(ctx context.Context, _ dialcli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	upFetchExitNodes = func(_ context.Context, _ string) ([]exitNodeInfo, error) {
+		return []exitNodeInfo{
+			{Name: "gpu", Online: true, Relay: true, NAT: "full-cone", HostKey: "hk-gpu"},
+			{Name: "sym-node", Online: true, Relay: true, NAT: "symmetric", HostKey: "hk-sym"},
+		}, nil
+	}
+	upExitDial = func(_ string, _ io.Writer) exit.DialFunc {
+		return func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{Session: &fakeExitSession{}, PathKind: string(exit.StatusDirect)}, nil
+		}
+	}
+
+	var (
+		pacMu        sync.Mutex
+		appliedURLs  []string
+		restoreCalls int
+	)
+	upApplyPAC = func(pacURL, _ string) (sysproxy.ApplyResult, error) {
+		pacMu.Lock()
+		appliedURLs = append(appliedURLs, pacURL)
+		pacMu.Unlock()
+		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
+	}
+	upRestorePAC = func(_ string) ([]string, []string, error) {
+		pacMu.Lock()
+		restoreCalls++
+		pacMu.Unlock()
+		return []string{"Wi-Fi"}, nil, nil
+	}
+	upLoadPACState = func(string) (sysproxy.State, bool, error) {
+		return sysproxy.State{}, false, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	readyCh := make(chan string, 1)
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- serveUp(ctx, upDaemonConfig{
+			Addr:       "127.0.0.1:0",
+			Relay:      "127.0.0.1:9",
+			LogPath:    upLogPath(),
+			Foreground: true,
+			OnReady:    func(bound string) { readyCh <- bound },
+		}, &strings.Builder{})
+	}()
+
+	var addr string
+	select {
+	case addr = <-readyCh:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("serveUp did not become ready")
+	}
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	baseURL := "http://" + addr
+	st, ok, err := loadUpState(upStatePath())
+	if err != nil || !ok || st.ExitPort <= 0 {
+		t.Fatalf("loadUpState = (%+v, %v, %v)", st, ok, err)
+	}
+	exitAddr := fmt.Sprintf("127.0.0.1:%d", st.ExitPort)
+
+	getPAC := func() string {
+		t.Helper()
+		r, err := http.Get(baseURL + webproxy.PACPath)
+		if err != nil {
+			t.Fatalf("GET /proxy.pac: %v", err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("GET /proxy.pac status = %d", r.StatusCode)
+		}
+		return string(b)
+	}
+	postJSON := func(path, body string) {
+		t.Helper()
+		r, err := http.Post(baseURL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s status = %d: %s", path, r.StatusCode, string(b))
+		}
+	}
+	snapshotPACCalls := func() ([]string, int) {
+		pacMu.Lock()
+		defer pacMu.Unlock()
+		return append([]string(nil), appliedURLs...), restoreCalls
+	}
+
+	forbiddenRe := regexp.MustCompile(`isInNet|dnsResolve`)
+
+	// 1. Browser proxy is OFF: toggling Exit on & off does NOT call ApplyPAC/RestorePAC and keeps served PAC plain.
+	postJSON("/v1/exit", `{"enabled":true,"node":"gpu"}`)
+	if body := getPAC(); strings.Contains(body, exitAddr) {
+		t.Fatalf("PAC while web=off should stay plain, got:\n%s", body)
+	}
+	if urls, restores := snapshotPACCalls(); len(urls) != 0 || restores != 0 {
+		t.Fatalf("while web=off: ApplyPAC=%v restores=%d, want 0/0", urls, restores)
+	}
+	postJSON("/v1/exit", `{"enabled":false}`)
+	if urls, restores := snapshotPACCalls(); len(urls) != 0 || restores != 0 {
+		t.Fatalf("while web=off after disable: ApplyPAC=%v restores=%d, want 0/0", urls, restores)
+	}
+
+	// 2. Enable browser proxy while Exit is OFF -> applies plain PAC (no ?v=).
+	postJSON("/v1/web", `{"enabled":true}`)
+	urls, _ := snapshotPACCalls()
+	if len(urls) != 1 || urls[0] != baseURL+webproxy.PACPath {
+		t.Fatalf("after web=on: ApplyPAC=%v, want [%s]", urls, baseURL+webproxy.PACPath)
+	}
+	if body := getPAC(); strings.Contains(body, exitAddr) {
+		t.Fatalf("PAC with web=on, exit=off should be plain, got:\n%s", body)
+	}
+
+	// 3. Enable Exit while web=on -> bumps ?v=1, restores + applies PAC, served PAC includes exit proxy and no DNS calls.
+	postJSON("/v1/exit", `{"enabled":true,"node":"gpu"}`)
+	urls, restores := snapshotPACCalls()
+	if len(urls) != 2 || urls[1] != baseURL+webproxy.PACPath+"?v=1" || restores != 1 {
+		t.Fatalf("after exit=on: ApplyPAC=%v restores=%d, want [..., ?v=1] and 1 restore", urls, restores)
+	}
+	exitPACBody := getPAC()
+	if !strings.Contains(exitPACBody, "PROXY "+exitAddr) || !strings.Contains(exitPACBody, "PROXY "+addr) {
+		t.Fatalf("exit-active PAC missing expected PROXY clauses:\n%s", exitPACBody)
+	}
+	if forbiddenRe.MatchString(exitPACBody) {
+		t.Fatalf("exit-active PAC contains forbidden resolver call:\n%s", exitPACBody)
+	}
+
+	// 4. Switch exit node while Exit is already active -> NO effective PAC change -> no bump, no reapply.
+	postJSON("/v1/exit", `{"node":"sym-node"}`)
+	urls, restores = snapshotPACCalls()
+	if len(urls) != 2 || restores != 1 {
+		t.Fatalf("switching exit node triggered unnecessary PAC reapply: ApplyPAC=%v restores=%d", urls, restores)
+	}
+
+	// 5. Disable Exit -> bumps ?v=2, restores + applies plain PAC.
+	postJSON("/v1/exit", `{"enabled":false}`)
+	urls, restores = snapshotPACCalls()
+	if len(urls) != 3 || urls[2] != baseURL+webproxy.PACPath+"?v=2" || restores != 2 {
+		t.Fatalf("after exit=off: ApplyPAC=%v restores=%d, want [..., ?v=2] and 2 restores", urls, restores)
+	}
+	if body := getPAC(); strings.Contains(body, exitAddr) {
+		t.Fatalf("PAC after exit=off should be plain, got:\n%s", body)
+	}
+
+	// 6. Disabling Exit a second time -> no-op, no bump, no reapply.
+	postJSON("/v1/exit", `{"enabled":false}`)
+	urls, restores = snapshotPACCalls()
+	if len(urls) != 3 || restores != 2 {
+		t.Fatalf("2nd exit=off triggered unnecessary PAC reapply: ApplyPAC=%v restores=%d", urls, restores)
+	}
+
+	// 7. Turn web OFF, turn Exit ON, then turn web ON -> applies PAC with ?v=3 and exit clause.
+	postJSON("/v1/web", `{"enabled":false}`)
+	postJSON("/v1/exit", `{"enabled":true,"node":"gpu"}`)
+	postJSON("/v1/web", `{"enabled":true}`)
+	urls, _ = snapshotPACCalls()
+	if len(urls) != 4 || urls[3] != baseURL+webproxy.PACPath+"?v=3" {
+		t.Fatalf("after web=on with exit=on: ApplyPAC=%v, want [..., ?v=3]", urls)
+	}
+	if body := getPAC(); !strings.Contains(body, "PROXY "+exitAddr) {
+		t.Fatalf("PAC after web=on with exit=on missing exit proxy:\n%s", body)
+	}
+}
+
+func TestUpExitSyncPACSkipsWhenShutdownClosed(t *testing.T) {
+	saveUpSeams(t)
+
+	var applyCalls, restoreCalls atomic.Int32
+	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
+		applyCalls.Add(1)
+		return sysproxy.ApplyResult{}, nil
+	}
+	upRestorePAC = func(string) ([]string, []string, error) {
+		restoreCalls.Add(1)
+		return nil, nil, nil
+	}
+
+	sh := make(chan struct{})
+	close(sh)
+	rt := &upRuntime{
+		addr:       "127.0.0.1:22879",
+		exitAddr:   "127.0.0.1:22880",
+		webEnabled: true,
+		shutdownCh: sh,
+		logw:       io.Discard,
+	}
+	rt.syncExitPAC(true)
+	if applyCalls.Load() != 0 || restoreCalls.Load() != 0 {
+		t.Fatalf("syncExitPAC ran on closed shutdownCh: apply=%d restore=%d", applyCalls.Load(), restoreCalls.Load())
+	}
+}
+
+func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+
+	upRunSignal = func(ctx context.Context, _ dialcli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+
+	var capturedDialTunn exit.DialTunnFunc
+	origNewExitServer := upNewExitServer
+	upNewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
+		capturedDialTunn = cfg.DialTunn
+		return origNewExitServer(cfg)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	readyCh := make(chan string, 1)
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- serveUp(ctx, upDaemonConfig{
+			Addr:       "127.0.0.1:0",
+			Relay:      "127.0.0.1:9",
+			LogPath:    upLogPath(),
+			Foreground: true,
+			OnReady:    func(bound string) { readyCh <- bound },
+		}, &strings.Builder{})
+	}()
+
+	select {
+	case <-readyCh:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("serveUp did not become ready")
+	}
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	if capturedDialTunn == nil {
+		t.Fatal("serveUp did not wire exit.MixedConfig.DialTunn")
+	}
+	// Verify it delegates to webproxy.Handler.DialNode (invalid node name yields webproxy error).
+	if _, err := capturedDialTunn(context.Background(), "a.b", 8080); err == nil || !strings.Contains(err.Error(), "webproxy: invalid node name") {
+		t.Fatalf("DialTunn(a.b) err = %v, want webproxy invalid node name error", err)
 	}
 }

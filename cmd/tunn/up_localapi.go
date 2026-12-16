@@ -137,12 +137,35 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 	want := *req.Enabled
 	resp := webToggleResp{
 		Enabled: want,
-		PACURL:  rt.pacURL(),
+		PACURL:  rt.pacURLLocked(),
 	}
 
 	if want {
-		res, err := upApplyPAC(rt.pacURL(), upPACStatePath())
+		rt.exitMu.Lock()
+		exitActive := rt.exitEnabled
+		exitAddr := rt.exitAddr
+		rt.exitMu.Unlock()
+
+		prevVersion := rt.pacVersion
+		prevExitApplied := rt.pacExitApplied
+		if rt.proxy != nil {
+			if exitActive {
+				rt.proxy.SetExitPAC(exitAddr)
+			} else {
+				rt.proxy.SetExitPAC("")
+			}
+		}
+		if exitActive && !rt.pacExitApplied {
+			rt.pacVersion++
+			rt.pacExitApplied = true
+		}
+		pacURL := rt.pacURLLocked()
+		resp.PACURL = pacURL
+
+		res, err := upApplyPAC(pacURL, upPACStatePath())
 		if err != nil {
+			rt.pacVersion = prevVersion
+			rt.pacExitApplied = prevExitApplied
 			fmt.Fprintf(rt.logw, "tunn up: web on: system PAC error: %v\n", err)
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -177,6 +200,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		}
 		rt.proxy.SetEnabled(false)
 		rt.webEnabled = false
+		rt.pacExitApplied = false
 		rt.pacResult = sysproxy.ApplyResult{}
 		if err := updateWebEnabledPref(false); err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: save prefs.json failed: %v\n", err)
@@ -370,6 +394,7 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 			rt.exitMu.Lock()
 			rt.exitEnabled = false
 			rt.exitMu.Unlock()
+			rt.syncExitPAC(false)
 			fmt.Fprintf(rt.logw, "tunn up: exit disabled\n")
 
 			snap := rt.exitStatusSnapshot()
@@ -439,6 +464,7 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 		} else {
 			fmt.Fprintf(rt.logw, "tunn up: exit selected %s (status=%s)\n", target.Name, st)
 		}
+		rt.syncExitPAC(true)
 
 		snap := rt.exitStatusSnapshot()
 		w.Header().Set("Content-Type", "application/json")
@@ -532,7 +558,6 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 		PanelURL: rt.panelURL(),
 		Relay:    rt.relay,
 		LogPath:  rt.logPath,
-		PAC:      rt.pacURL(),
 		PACState: "off",
 		ExitPort: rt.exitPort,
 		Exit:     rt.exitStatusSnapshot(),
@@ -548,6 +573,7 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 
 	rt.webMu.Lock()
 	ds.WebEnabled = rt.webEnabled
+	ds.PAC = rt.pacURLLocked()
 	res := rt.pacResult
 	rt.webMu.Unlock()
 

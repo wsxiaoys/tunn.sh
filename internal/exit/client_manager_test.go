@@ -16,6 +16,7 @@ type fakeExitSession struct {
 	dialCalls atomic.Int32
 	closed    atomic.Int32
 	dialTCPFn func(ctx context.Context, host string, port uint16) (net.Conn, error)
+	openUDPFn func() (ExitUDPSession, error)
 }
 
 func (f *fakeExitSession) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
@@ -29,6 +30,13 @@ func (f *fakeExitSession) DialTCP(ctx context.Context, host string, port uint16)
 		_, _ = fmt.Fprintf(c2, "%s:%s:%d", f.node, host, port)
 	}()
 	return c1, nil
+}
+
+func (f *fakeExitSession) OpenUDPSession() (ExitUDPSession, error) {
+	if f.openUDPFn != nil {
+		return f.openUDPFn()
+	}
+	return nil, ErrDatagramsUnsupported
 }
 
 func (f *fakeExitSession) Close() error {

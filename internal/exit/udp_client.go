@@ -167,6 +167,11 @@ func (s *Session) OpenUDP() (*UDPSession, error) {
 	return u, nil
 }
 
+// OpenUDPSession adapts OpenUDP to satisfy ExitSession.
+func (s *Session) OpenUDPSession() (ExitUDPSession, error) {
+	return s.OpenUDP()
+}
+
 // CloseUDP writes a CtrlCloseUDP (0x01) + SessionID (2B) control frame on
 // Stream 0 so the node immediately closes the remote UDP NAT socket.
 func (s *Session) CloseUDP(sessionID uint16) error {
