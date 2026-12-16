@@ -793,15 +793,17 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 		t.Fatalf("GET /v1/exit nodes = %+v, want [peer-relay peer-client]", st.Nodes)
 	}
 
-	// 3. POST /v1/exit explicitly selecting the local node is rejected with HTTP 400.
-	resp, err = http.Post(baseURL+"/v1/exit", "application/json", strings.NewReader(`{"enabled":true,"node":"self-box"}`))
-	if err != nil {
-		t.Fatalf("POST /v1/exit self-box: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "cannot use local node") {
-		t.Fatalf("POST /v1/exit self-box = (%d, %q), want 400 cannot use local node", resp.StatusCode, string(body))
+	// 3. POST /v1/exit explicitly selecting the local node is rejected with HTTP 400 (case-insensitive).
+	for _, name := range []string{"self-box", "SELF-BOX"} {
+		resp, err = http.Post(baseURL+"/v1/exit", "application/json", strings.NewReader(`{"enabled":true,"node":"`+name+`"}`))
+		if err != nil {
+			t.Fatalf("POST /v1/exit %s: %v", name, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "cannot use local node") {
+			t.Fatalf("POST /v1/exit %s = (%d, %q), want 400 cannot use local node", name, resp.StatusCode, string(body))
+		}
 	}
 
 	// 4. POST /v1/exit without node auto-selects peer-relay, never self-box.

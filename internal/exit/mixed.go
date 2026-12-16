@@ -612,6 +612,9 @@ func (s *MixedServer) handleHTTPForward(conn net.Conn, br *bufio.Reader, bw *buf
 	if _, isTunn := parseTunnHost(host); isTunn {
 		if s.cfg.TunnHTTPHandler != nil {
 			tunnReq := req.WithContext(s.ctx)
+			if tunnReq.Body != nil && tunnReq.Body != http.NoBody {
+				tunnReq.Body = io.NopCloser(tunnReq.Body)
+			}
 			if tunnReq.URL.Host == "" {
 				tunnReq.URL.Host = target
 			}
@@ -622,6 +625,7 @@ func (s *MixedServer) handleHTTPForward(conn net.Conn, br *bufio.Reader, bw *buf
 				header:    make(http.Header),
 				closeConn: !reqKeepAlive,
 				isHead:    req.Method == http.MethodHead,
+				isHTTP10:  !req.ProtoAtLeast(1, 1),
 			}
 			s.cfg.TunnHTTPHandler.ServeHTTP(rw, tunnReq)
 			if rw.hijacked {
@@ -676,17 +680,22 @@ func (s *MixedServer) handleHTTPForward(conn net.Conn, br *bufio.Reader, bw *buf
 // (Content-Length or chunked), http.Flusher, and http.Hijacker for WebSocket
 // upgrades.
 type mixedHTTPResponseWriter struct {
-	conn        net.Conn
-	br          *bufio.Reader
-	bw          *bufio.Writer
-	header      http.Header
-	status      int
-	wroteHeader bool
-	hijacked    bool
-	closeConn   bool
-	isHead      bool
-	chunked     bool
-	writeErr    error
+	conn          net.Conn
+	br            *bufio.Reader
+	bw            *bufio.Writer
+	header        http.Header
+	status        int
+	wroteHeader   bool
+	hijacked      bool
+	closeConn     bool
+	isHead        bool
+	isHTTP10      bool
+	noBody        bool
+	hasCL         bool
+	contentLength int64
+	written       int64
+	chunked       bool
+	writeErr      error
 }
 
 func (w *mixedHTTPResponseWriter) Header() http.Header {
@@ -700,10 +709,19 @@ func (w *mixedHTTPResponseWriter) WriteHeader(code int) {
 	w.wroteHeader = true
 	w.status = code
 
-	noBody := w.isHead || code == http.StatusNoContent || code == http.StatusNotModified || (code >= 100 && code < 200)
-	hasCL := w.header.Get("Content-Length") != ""
-	if !noBody && !hasCL {
-		w.chunked = true
+	w.noBody = w.isHead || code == http.StatusNoContent || code == http.StatusNotModified || (code >= 100 && code < 200)
+	if rawCL := strings.TrimSpace(w.header.Get("Content-Length")); rawCL != "" {
+		if cl, err := strconv.ParseInt(rawCL, 10, 64); err == nil && cl >= 0 {
+			w.hasCL = true
+			w.contentLength = cl
+		}
+	}
+	if !w.noBody && !w.hasCL {
+		if w.isHTTP10 {
+			w.closeConn = true
+		} else {
+			w.chunked = true
+		}
 	}
 
 	statusText := http.StatusText(code)
@@ -751,6 +769,9 @@ func (w *mixedHTTPResponseWriter) Write(p []byte) (int, error) {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
 	}
+	if w.noBody {
+		return 0, http.ErrBodyNotAllowed
+	}
 	if w.writeErr != nil {
 		return 0, w.writeErr
 	}
@@ -763,6 +784,7 @@ func (w *mixedHTTPResponseWriter) Write(p []byte) (int, error) {
 			return 0, err
 		}
 		n, err := w.bw.Write(p)
+		w.written += int64(n)
 		if err != nil {
 			w.writeErr = err
 			return n, err
@@ -774,6 +796,7 @@ func (w *mixedHTTPResponseWriter) Write(p []byte) (int, error) {
 		return n, nil
 	}
 	n, err := w.bw.Write(p)
+	w.written += int64(n)
 	if err != nil {
 		w.writeErr = err
 	}
@@ -811,6 +834,9 @@ func (w *mixedHTTPResponseWriter) finish() {
 	}
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
+	}
+	if !w.noBody && w.hasCL && w.written != w.contentLength {
+		w.closeConn = true
 	}
 	if w.chunked && w.writeErr == nil {
 		if _, err := w.bw.WriteString("0\r\n\r\n"); err != nil {

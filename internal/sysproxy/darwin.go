@@ -185,10 +185,15 @@ func isSameTunnPAC(a, b string) bool {
 	if ua.Scheme == "" || ua.Host == "" || ub.Scheme == "" || ub.Host == "" {
 		return false
 	}
+	if ua.User != nil || ub.User != nil {
+		return false
+	}
 	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
 		strings.EqualFold(ua.Host, ub.Host) &&
 		ua.Path == ub.Path
 }
+
+// parseEnabled reads the "Enabled:" line of a networksetup proxy dump.
 func parseEnabled(out []byte) bool {
 	v, _ := fieldValue(out, "Enabled:")
 	return strings.EqualFold(v, "Yes")
