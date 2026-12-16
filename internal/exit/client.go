@@ -62,18 +62,23 @@ func DialSession(ctx context.Context, conn *quic.Conn, nodeHostPub ed25519.Publi
 	if dl, ok := ctx.Deadline(); ok {
 		_ = stream0.SetDeadline(dl)
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		stream0.CancelRead(0)
+		stream0.CancelWrite(0)
+	})
+	defer stopCancel()
 
 	// 1. Client writes first so a STREAM frame wakes AcceptStream on the node.
 	if _, err := stream0.Write([]byte{ProtoVersion, HelloFlagNone}); err != nil {
 		_ = stream0.Close()
-		return nil, err
+		return nil, ctxOrErr(ctx, err)
 	}
 
 	// 2. Read [ver=1][status].
 	var respHdr [2]byte
 	if _, err := io.ReadFull(stream0, respHdr[:]); err != nil {
 		_ = stream0.Close()
-		return nil, err
+		return nil, ctxOrErr(ctx, err)
 	}
 	if respHdr[0] != ProtoVersion {
 		_ = stream0.Close()
@@ -88,7 +93,7 @@ func DialSession(ctx context.Context, conn *quic.Conn, nodeHostPub ed25519.Publi
 	var nonce [AuthNonceLen]byte
 	if _, err := io.ReadFull(stream0, nonce[:]); err != nil {
 		_ = stream0.Close()
-		return nil, err
+		return nil, ctxOrErr(ctx, err)
 	}
 
 	// 4. Sign payload with up to MaxAuthProofs signers from SignerSource.
@@ -130,18 +135,22 @@ func DialSession(ctx context.Context, conn *quic.Conn, nodeHostPub ed25519.Publi
 
 	if err := writeAuthProofs(stream0, proofs); err != nil {
 		_ = stream0.Close()
-		return nil, err
+		return nil, ctxOrErr(ctx, err)
 	}
 
 	// 5. Read final auth status byte.
 	var authStatus [1]byte
 	if _, err := io.ReadFull(stream0, authStatus[:]); err != nil {
 		_ = stream0.Close()
-		return nil, err
+		return nil, ctxOrErr(ctx, err)
 	}
 	if authStatus[0] != StatusOK {
 		_ = stream0.Close()
 		return nil, StatusError(authStatus[0])
+	}
+	if !stopCancel() {
+		_ = stream0.Close()
+		return nil, ctx.Err()
 	}
 
 	_ = stream0.SetDeadline(time.Time{})
@@ -202,24 +211,42 @@ func (s *Session) DialTCP(ctx context.Context, host string, port uint16) (net.Co
 	if dl, ok := ctx.Deadline(); ok {
 		_ = st.SetDeadline(dl)
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		st.CancelRead(0)
+		st.CancelWrite(0)
+	})
+	defer stopCancel()
+
 	if _, err := st.Write(req); err != nil {
 		st.CancelRead(0)
 		_ = st.Close()
-		return nil, err
+		return nil, ctxOrErr(ctx, err)
 	}
 	var status [1]byte
 	if _, err := io.ReadFull(st, status[:]); err != nil {
 		st.CancelRead(0)
 		_ = st.Close()
-		return nil, err
+		return nil, ctxOrErr(ctx, err)
 	}
 	if status[0] != StatusOK {
 		st.CancelRead(0)
 		_ = st.Close()
 		return nil, StatusError(status[0])
 	}
+	if !stopCancel() {
+		st.CancelRead(0)
+		_ = st.Close()
+		return nil, ctx.Err()
+	}
 	_ = st.SetDeadline(time.Time{})
 	return &streamNetConn{Stream: st, conn: s.conn}, nil
+}
+
+func ctxOrErr(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 // Close closes Stream 0 and the underlying QUIC connection.

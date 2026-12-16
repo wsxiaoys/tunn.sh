@@ -121,18 +121,43 @@ func (s *Server) ServeConn(ctx context.Context, conn *quic.Conn, stream0 *quic.S
 		}
 	}()
 
-	var s0Mu sync.Mutex
-	writeNotice := func(code byte) {
+	var (
+		s0Mu          sync.Mutex
+		statusOKSent  bool
+		pendingRevoke bool
+		noticeSent    bool
+	)
+	closeWithNotice := func(code byte, reason string) {
 		s0Mu.Lock()
-		defer s0Mu.Unlock()
+		if !statusOKSent || noticeSent {
+			s0Mu.Unlock()
+			return
+		}
+		noticeSent = true
 		_ = stream0.SetWriteDeadline(time.Now().Add(noticeWriteTimeout))
 		_, _ = stream0.Write([]byte{CtrlNotice, code})
 		_ = stream0.SetWriteDeadline(time.Time{})
+		_ = stream0.Close()
+		s0Mu.Unlock()
+
+		// Allow quic-go a brief window to flush the notice + FIN on Stream 0
+		// before tearing down the connection.
+		select {
+		case <-conn.Context().Done():
+		case <-time.After(100 * time.Millisecond):
+		}
+		_ = conn.CloseWithError(0, reason)
 	}
 
 	onRevoke := func() {
-		writeNotice(NoticeRevoked)
-		_ = conn.CloseWithError(0, "revoked")
+		s0Mu.Lock()
+		if !statusOKSent {
+			pendingRevoke = true
+			s0Mu.Unlock()
+			return
+		}
+		s0Mu.Unlock()
+		go closeWithNotice(NoticeRevoked, "revoked")
 	}
 
 	fp, err := s.handleStream0Auth(authCtx, conn, stream0, opts, onRevoke)
@@ -162,12 +187,18 @@ func (s *Server) ServeConn(ctx context.Context, conn *quic.Conn, stream0 *quic.S
 	// Clear Stream 0 deadlines now that auth succeeded.
 	_ = stream0.SetDeadline(time.Time{})
 
-	// Reply [StatusOK] on Stream 0.
+	// Reply [StatusOK] on Stream 0 before any CtrlNotice can be written.
 	s0Mu.Lock()
 	_, werr := stream0.Write([]byte{StatusOK})
+	statusOKSent = werr == nil
+	revoked := pendingRevoke
 	s0Mu.Unlock()
 	if werr != nil {
 		_ = conn.CloseWithError(0, "")
+		return
+	}
+	if revoked {
+		closeWithNotice(NoticeRevoked, "revoked")
 		return
 	}
 
@@ -177,8 +208,7 @@ func (s *Server) ServeConn(ctx context.Context, conn *quic.Conn, stream0 *quic.S
 	go func() {
 		select {
 		case <-ctx.Done():
-			writeNotice(NoticeShuttingDown)
-			_ = conn.CloseWithError(0, "shutting down")
+			closeWithNotice(NoticeShuttingDown, "shutting down")
 		case <-connCtx.Done():
 		}
 	}()

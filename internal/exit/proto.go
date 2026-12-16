@@ -144,6 +144,8 @@ func BuildAuthPayload(nodeHostPub ed25519.PublicKey, nonce []byte) []byte {
 }
 
 // authProof is one wire-encoded SSH key proof on Stream 0.
+// On the wire, a proof list is encoded as [count (1B)] (1..MaxAuthProofs)
+// followed by count entries of [pubKeyLen (2B)][pubKey][sigLen (2B)][sig].
 type authProof struct {
 	PubKey []byte
 	Sig    []byte

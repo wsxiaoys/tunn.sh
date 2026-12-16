@@ -15,8 +15,8 @@ import (
 // callbacks or closes connections while holding its internal mutex, so lock
 // inversion / deadlock is impossible.
 type Registry struct {
-	mu    sync.Mutex
-	byFP  map[string]map[*quic.Conn]func()
+	mu   sync.Mutex
+	byFP map[string]map[*quic.Conn]func()
 }
 
 // NewRegistry creates an empty exit connection registry.

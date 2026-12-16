@@ -12,10 +12,10 @@ import (
 var (
 	// Extra IPv4 special-purpose prefixes excluded beyond netiface.IsPublic.
 	denyV4Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
-		netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
-		netip.MustParsePrefix("192.88.99.0/24"),  // RFC 7526 deprecated 6to4 relay anycast
-		netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved / future use
+		netip.MustParsePrefix("0.0.0.0/8"),      // RFC 1122 "this network"
+		netip.MustParsePrefix("192.0.0.0/24"),   // RFC 6890 IETF protocol assignments
+		netip.MustParsePrefix("192.88.99.0/24"), // RFC 7526 deprecated 6to4 relay anycast
+		netip.MustParsePrefix("240.0.0.0/4"),    // RFC 1112 reserved / future use
 	}
 
 	// Global unicast IPv6 allocation prefix required for non-4-in-6 IPv6.
