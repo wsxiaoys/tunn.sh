@@ -564,9 +564,10 @@ func TestWatcherOSEventFastDetectionAndCoalescing(t *testing.T) {
 
 	mon := newFakeOSMon()
 	w := newWatcher(Config{Interval: time.Hour}, clk.now, func() string {
+		v := snap.Load().(string)
 		snapCalls.Add(1)
 		baseOnce.Do(func() { close(baselineTaken) })
-		return snap.Load().(string)
+		return v
 	})
 	w.osMonFn = func() (osMonitor, error) { return mon, nil }
 	w.debounce = 15 * time.Millisecond
