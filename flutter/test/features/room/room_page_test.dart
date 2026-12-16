@@ -50,7 +50,8 @@ void main() {
     DateTime Function() clock = DateTime.now,
   }) {
     final ws =
-        workspace ?? TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
+        workspace ??
+        TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
     addTearDown(ws.dispose);
     final bws = browser ?? browserWorkspace();
     return MaterialApp(
@@ -69,29 +70,32 @@ void main() {
     );
   }
 
-  testWidgets('tapping an online node opens its terminal while an offline node is not tappable', (tester) async {
-    RoomNode? opened;
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
-      RoomNode(name: 'gpu', online: false),
-    ]);
+  testWidgets(
+    'tapping an online node opens its terminal while an offline node is not tappable',
+    (tester) async {
+      RoomNode? opened;
+      final controller = await readyController(const [
+        RoomNode(name: 'laptop', online: true),
+        RoomNode(name: 'gpu', online: false),
+      ]);
 
-    await tester.pumpWidget(
-      wrap(
-        controller,
-        onTerminal: (node, {String? initialTabId}) => opened = node,
-      ),
-    );
-    await tester.pumpAndSettle();
+      await tester.pumpWidget(
+        wrap(
+          controller,
+          onTerminal: (node, {String? initialTabId}) => opened = node,
+        ),
+      );
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.text('gpu'));
-    await tester.pump();
-    expect(opened, isNull);
+      await tester.tap(find.text('gpu'));
+      await tester.pump();
+      expect(opened, isNull);
 
-    await tester.tap(find.text('laptop'));
-    await tester.pump();
-    expect(opened?.name, 'laptop');
-  });
+      await tester.tap(find.text('laptop'));
+      await tester.pump();
+      expect(opened?.name, 'laptop');
+    },
+  );
 
   testWidgets(
     'every node renders the machine icon with an online/offline status dot '
@@ -937,8 +941,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(closeButtonFinder, findsOneWidget);
-        expect(find.text('Close'), findsOneWidget);
-        expect(find.byIcon(Icons.close_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.delete_outline_rounded), findsOneWidget);
         expect(find.byType(AlertDialog), findsNothing);
         expect(closeCalls, 0);
 
@@ -1081,74 +1084,73 @@ void main() {
       },
     );
 
-    testWidgets(
-      'returning false rolls back the row and shows error SnackBar',
-      (tester) async {
-        final completer = Completer<bool>();
-        var openedCount = 0;
+    testWidgets('returning false rolls back the row and shows error SnackBar', (
+      tester,
+    ) async {
+      final completer = Completer<bool>();
+      var openedCount = 0;
 
-        final controller = await readyNeutralController(const [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 't-2',
-                title: 'lint-fix',
-                status: AgentStatus(state: AgentState.error),
-              ),
-            ],
-          ),
-        ]);
+      final controller = await readyNeutralController(const [
+        RoomNode(
+          name: 'workstation-a',
+          online: true,
+          agents: [
+            RoomAgent(
+              tab: 't-2',
+              title: 'lint-fix',
+              status: AgentStatus(state: AgentState.error),
+            ),
+          ],
+        ),
+      ]);
 
-        await tester.pumpWidget(
-          wrap(
-            controller,
-            onTerminal: (_, {String? initialTabId}) => openedCount += 1,
-            onCloseAgentTab: (_, _) => completer.future,
-          ),
-        );
-        await tester.pumpAndSettle();
+      await tester.pumpWidget(
+        wrap(
+          controller,
+          onTerminal: (_, {String? initialTabId}) => openedCount += 1,
+          onCloseAgentTab: (_, _) => completer.future,
+        ),
+      );
+      await tester.pumpAndSettle();
 
-        await tester.drag(
-          find.byKey(const ValueKey('room-agent-swipe:workstation-a:t-2')),
-          const Offset(-120, 0),
-        );
-        await tester.pumpAndSettle();
+      await tester.drag(
+        find.byKey(const ValueKey('room-agent-swipe:workstation-a:t-2')),
+        const Offset(-120, 0),
+      );
+      await tester.pumpAndSettle();
 
-        await tester.tap(
-          find.byKey(const ValueKey('room-agent-close:workstation-a:t-2')),
-        );
-        await tester.pump();
-        expect(
-          find.byKey(const ValueKey('room-agent-row:workstation-a:t-2')),
-          findsNothing,
-        );
+      await tester.tap(
+        find.byKey(const ValueKey('room-agent-close:workstation-a:t-2')),
+      );
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('room-agent-row:workstation-a:t-2')),
+        findsNothing,
+      );
 
-        completer.complete(false);
-        await tester.pumpAndSettle();
+      completer.complete(false);
+      await tester.pumpAndSettle();
 
-        expect(
-          find.byKey(const ValueKey('room-agent-row:workstation-a:t-2')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const ValueKey('room-agent-close:workstation-a:t-2')),
-          findsNothing,
-        );
-        expect(
-          find.text('Could not close tab on workstation-a.'),
-          findsOneWidget,
-        );
+      expect(
+        find.byKey(const ValueKey('room-agent-row:workstation-a:t-2')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('room-agent-close:workstation-a:t-2')),
+        findsNothing,
+      );
+      expect(
+        find.text('Could not close tab on workstation-a.'),
+        findsOneWidget,
+      );
 
-        // Row is interactive again.
-        await tester.tap(
-          find.byKey(const ValueKey('room-agent-row:workstation-a:t-2')),
-        );
-        await tester.pump();
-        expect(openedCount, 1);
-      },
-    );
+      // Row is interactive again.
+      await tester.tap(
+        find.byKey(const ValueKey('room-agent-row:workstation-a:t-2')),
+      );
+      await tester.pump();
+      expect(openedCount, 1);
+    });
 
     testWidgets(
       'throwing from callback rolls back the row and shows error SnackBar',
@@ -1197,79 +1199,78 @@ void main() {
       },
     );
 
-    testWidgets(
-      'offline node agent row and null callback disable swipe',
-      (tester) async {
-        final controller = await readyNeutralController(const [
-          RoomNode(
-            name: 'workstation-b',
-            online: false,
-            agents: [
-              RoomAgent(
-                tab: 't-off',
-                title: 'offline-agent',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-            ],
-          ),
-          RoomNode(
-            name: 'laptop',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 't-on',
-                title: 'online-agent',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-            ],
-          ),
-        ]);
+    testWidgets('offline node agent row and null callback disable swipe', (
+      tester,
+    ) async {
+      final controller = await readyNeutralController(const [
+        RoomNode(
+          name: 'workstation-b',
+          online: false,
+          agents: [
+            RoomAgent(
+              tab: 't-off',
+              title: 'offline-agent',
+              status: AgentStatus(state: AgentState.idle),
+            ),
+          ],
+        ),
+        RoomNode(
+          name: 'laptop',
+          online: true,
+          agents: [
+            RoomAgent(
+              tab: 't-on',
+              title: 'online-agent',
+              status: AgentStatus(state: AgentState.idle),
+            ),
+          ],
+        ),
+      ]);
 
-        // With callback: offline is disabled, online is enabled.
-        await tester.pumpWidget(
-          wrap(controller, onCloseAgentTab: (_, _) async => true),
-        );
-        await tester.pumpAndSettle();
+      // With callback: offline is disabled, online is enabled.
+      await tester.pumpWidget(
+        wrap(controller, onCloseAgentTab: (_, _) async => true),
+      );
+      await tester.pumpAndSettle();
 
-        await tester.drag(
-          find.byKey(const ValueKey('room-agent-swipe:workstation-b:t-off')),
-          const Offset(-120, 0),
-        );
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('room-agent-close:workstation-b:t-off')),
-          findsNothing,
-        );
+      await tester.drag(
+        find.byKey(const ValueKey('room-agent-swipe:workstation-b:t-off')),
+        const Offset(-120, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('room-agent-close:workstation-b:t-off')),
+        findsNothing,
+      );
 
-        await tester.drag(
-          find.byKey(const ValueKey('room-agent-swipe:laptop:t-on')),
-          const Offset(-120, 0),
-        );
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('room-agent-close:laptop:t-on')),
-          findsOneWidget,
-        );
+      await tester.drag(
+        find.byKey(const ValueKey('room-agent-swipe:laptop:t-on')),
+        const Offset(-120, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('room-agent-close:laptop:t-on')),
+        findsOneWidget,
+      );
 
-        // Without callback: online is also disabled (and closes any open tray).
-        await tester.pumpWidget(wrap(controller));
-        await tester.pumpAndSettle();
+      // Without callback: online is also disabled (and closes any open tray).
+      await tester.pumpWidget(wrap(controller));
+      await tester.pumpAndSettle();
 
-        expect(
-          find.byKey(const ValueKey('room-agent-close:laptop:t-on')),
-          findsNothing,
-        );
-        await tester.drag(
-          find.byKey(const ValueKey('room-agent-swipe:laptop:t-on')),
-          const Offset(-120, 0),
-        );
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('room-agent-close:laptop:t-on')),
-          findsNothing,
-        );
-      },
-    );
+      expect(
+        find.byKey(const ValueKey('room-agent-close:laptop:t-on')),
+        findsNothing,
+      );
+      await tester.drag(
+        find.byKey(const ValueKey('room-agent-swipe:laptop:t-on')),
+        const Offset(-120, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('room-agent-close:laptop:t-on')),
+        findsNothing,
+      );
+    });
 
     testWidgets(
       'reconciles optimistically closed keys after room refresh removes the agent',

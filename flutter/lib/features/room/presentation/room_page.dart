@@ -280,10 +280,6 @@ class _RoomPageState extends State<RoomPage> {
     final key = _agentKey(entry.node, entry.agent);
     final canClose = entry.node.online && widget.onCloseAgentTab != null;
     final danger = widget.palette.dangerFor(theme.brightness);
-    final onDanger =
-        ThemeData.estimateBrightnessForColor(danger) == Brightness.dark
-        ? Colors.white
-        : Colors.black;
     final cardMargin = theme.cardTheme.margin ?? const EdgeInsets.all(4);
     final cardShape = theme.cardTheme.shape;
     final cardRadius = cardShape is RoundedRectangleBorder
@@ -297,7 +293,6 @@ class _RoomPageState extends State<RoomPage> {
       onRevealChanged: (revealed) => _setRevealed(key, revealed),
       onClose: () => unawaited(_closeAgent(entry.node, entry.agent)),
       dangerColor: danger,
-      onDangerColor: onDanger,
       cardMargin: cardMargin,
       cardBorderRadius: cardRadius,
       closeButtonKey: ValueKey('room-agent-close:$key'),
@@ -418,7 +413,6 @@ class _SwipeRevealCloseRow extends StatefulWidget {
     required this.onRevealChanged,
     required this.onClose,
     required this.dangerColor,
-    required this.onDangerColor,
     required this.cardMargin,
     required this.cardBorderRadius,
     required this.closeButtonKey,
@@ -431,7 +425,6 @@ class _SwipeRevealCloseRow extends StatefulWidget {
   final ValueChanged<bool> onRevealChanged;
   final VoidCallback onClose;
   final Color dangerColor;
-  final Color onDangerColor;
   final EdgeInsetsGeometry cardMargin;
   final BorderRadiusGeometry cardBorderRadius;
   final Key closeButtonKey;
@@ -443,7 +436,8 @@ class _SwipeRevealCloseRow extends StatefulWidget {
 
 class _SwipeRevealCloseRowState extends State<_SwipeRevealCloseRow>
     with SingleTickerProviderStateMixin {
-  static const double _actionWidth = 84;
+  static const double _actionWidth = 56;
+  static const double _buttonSize = 40;
   static const Duration _animationDuration = Duration(milliseconds: 180);
 
   late final AnimationController _controller;
@@ -565,36 +559,35 @@ class _SwipeRevealCloseRowState extends State<_SwipeRevealCloseRow>
                     Positioned.fill(
                       child: IgnorePointer(
                         ignoring: value < 0.5,
-                        child: ColoredBox(
-                          color: widget.dangerColor,
-                          child: Align(
-                            alignment: Alignment.centerRight,
-                            child: SizedBox(
-                              width: _actionWidth,
-                              height: double.infinity,
-                              child: Material(
-                                color: widget.dangerColor,
-                                child: InkWell(
-                                  key: widget.closeButtonKey,
-                                  onTap: widget.onClose,
-                                  child: Center(
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          Icons.close_rounded,
-                                          color: widget.onDangerColor,
-                                          size: 18,
+                        child: Align(
+                          alignment: Alignment.centerRight,
+                          child: SizedBox(
+                            width: _actionWidth,
+                            child: Center(
+                              child: Opacity(
+                                opacity: value.clamp(0.0, 1.0),
+                                child: Tooltip(
+                                  message: 'Close tab',
+                                  child: Material(
+                                    color: widget.dangerColor.withValues(
+                                      alpha: 0.16,
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    clipBehavior: Clip.antiAlias,
+                                    child: InkWell(
+                                      key: widget.closeButtonKey,
+                                      onTap: widget.onClose,
+                                      child: SizedBox(
+                                        width: _buttonSize,
+                                        height: _buttonSize,
+                                        child: Icon(
+                                          Icons.delete_outline_rounded,
+                                          color: widget.dangerColor,
+                                          size: 20,
                                         ),
-                                        const SizedBox(height: 2),
-                                        Text(
-                                          'Close',
-                                          style: theme.textTheme.labelMedium
-                                              ?.copyWith(
-                                                color: widget.onDangerColor,
-                                              ),
-                                        ),
-                                      ],
+                                      ),
                                     ),
                                   ),
                                 ),
