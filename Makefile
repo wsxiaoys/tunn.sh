@@ -209,6 +209,22 @@ loadtest: build
 preview:
 	@PREVIEW=1 $(GO) test ./internal/tui/ -run TestPreview -count=1 -v
 
+## panel: build the embedded `tunn up` React panel bundle into cmd/tunn/ui/
+.PHONY: panel panel-build
+panel: panel-build
+panel-build:
+	cd web/panel && npm run build
+
+## panel-dev: run the `tunn up` React panel Vite dev server
+.PHONY: panel-dev
+panel-dev:
+	cd web/panel && npm run dev
+
+## panel-test: run typecheck and unit tests for the `tunn up` React panel
+.PHONY: panel-test
+panel-test:
+	cd web/panel && npm run typecheck && npm test
+
 ## web-app-dev: serve web/app locally (uses wrangler dev when installed, else python3 http.server)
 .PHONY: web-app-dev
 web-app-dev:
