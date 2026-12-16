@@ -244,6 +244,7 @@ func TestDialRelayReadinessTimeoutSurfacesStderr(t *testing.T) {
 		port:             "22",
 		startTimeout:     150 * time.Millisecond,
 		skipPipeDeadline: true,
+		stderrSeen:       make(chan struct{}),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
