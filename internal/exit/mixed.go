@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tunn.sh/internal/naming"
 )
 
 const (
@@ -56,30 +58,41 @@ type MixedConfig struct {
 	Addr string
 	// Client supplies outbound exit streams. Required.
 	Client *Client
-	// DialTunn optionally routes *.tunn:<port> TCP targets (card 4 hook).
+	// DialTunn optionally routes *.tunn:<port> TCP targets.
 	// When nil, *.tunn targets are rejected with ErrTunnNotRouted.
 	DialTunn DialTunnFunc
+	// UDPIdleTimeout bounds how long an idle SOCKS5 UDP ASSOCIATE session is
+	// kept before being reclaimed. Defaults to DefaultUDPIdleTimeout (60s).
+	UDPIdleTimeout time.Duration
 	// Log receives optional diagnostic output; nil discards it.
 	Log io.Writer
 }
 
-// MixedServer is a loopback-only unified local proxy accepting both HTTP/1.1
-// (CONNECT + plain HTTP keep-alive) and SOCKS5 TCP (no-auth, socks5h domain
-// semantics) on a single listener.
+// MixedServer is a loopback-only unified local proxy accepting HTTP/1.1
+// (CONNECT + plain HTTP keep-alive), SOCKS5 TCP (no-auth, socks5h domain
+// semantics), and SOCKS5 UDP ASSOCIATE on a single loopback host:port.
 type MixedServer struct {
-	cfg       MixedConfig
-	addr      string
-	logw      io.Writer
-	transport *http.Transport
+	cfg            MixedConfig
+	addr           string
+	logw           io.Writer
+	transport      *http.Transport
+	udpIdleTimeout time.Duration
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu     sync.Mutex
-	ln     net.Listener
-	closed bool
-	conns  map[net.Conn]struct{}
-	wg     sync.WaitGroup
+	mu         sync.Mutex
+	ln         net.Listener
+	udpConn    *net.UDPConn
+	udpStarted bool
+	closed     bool
+	conns      map[net.Conn]struct{}
+	wg         sync.WaitGroup
+
+	udpMu       sync.Mutex
+	udpAssocs   map[*socks5UDPAssoc]struct{}
+	udpByClient map[netip.AddrPort]*socks5UDPAssoc
+	udpUnbound  []*socks5UDPAssoc
 }
 
 // NewMixedServer validates cfg (enforcing loopback-only bind) and returns a
@@ -96,14 +109,21 @@ func NewMixedServer(cfg MixedConfig) (*MixedServer, error) {
 	if logw == nil {
 		logw = io.Discard
 	}
+	udpIdle := cfg.UDPIdleTimeout
+	if udpIdle <= 0 {
+		udpIdle = DefaultUDPIdleTimeout
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &MixedServer{
-		cfg:    cfg,
-		addr:   addr,
-		logw:   logw,
-		ctx:    ctx,
-		cancel: cancel,
-		conns:  make(map[net.Conn]struct{}),
+		cfg:            cfg,
+		addr:           addr,
+		logw:           logw,
+		udpIdleTimeout: udpIdle,
+		ctx:            ctx,
+		cancel:         cancel,
+		conns:          make(map[net.Conn]struct{}),
+		udpAssocs:      make(map[*socks5UDPAssoc]struct{}),
+		udpByClient:    make(map[netip.AddrPort]*socks5UDPAssoc),
 	}
 	s.transport = &http.Transport{
 		DialContext:        s.dialHTTPUpstream,
@@ -141,24 +161,37 @@ func validateLoopbackAddr(raw string) (string, error) {
 	return addr, nil
 }
 
-// Listen binds the loopback TCP listener without starting the accept loop.
+// Listen binds the loopback TCP listener and matching UDP relay socket on the
+// same host:port without starting the accept loops.
 func (s *MixedServer) Listen() (net.Listener, error) {
 	if _, err := validateLoopbackAddr(s.addr); err != nil {
 		return nil, err
 	}
-	ln, err := net.Listen("tcp", s.addr)
+	ln, udpConn, err := listenLoopbackTCPAndUDP(s.addr)
 	if err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		_ = udpConn.Close()
 		_ = ln.Close()
 		return nil, errors.New("exit: mixed server closed")
 	}
 	s.ln = ln
+	s.udpConn = udpConn
 	s.mu.Unlock()
 	return ln, nil
+}
+
+// UDPAddr returns the active UDP relay socket's address, or nil if not bound.
+func (s *MixedServer) UDPAddr() net.Addr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.udpConn == nil {
+		return nil
+	}
+	return s.udpConn.LocalAddr()
 }
 
 // Addr returns the active listener's address, or nil if not listening yet.
@@ -196,7 +229,29 @@ func (s *MixedServer) Serve(ln net.Listener) error {
 		return errors.New("exit: mixed server closed")
 	}
 	s.ln = ln
+	udpConn := s.udpConn
+	if udpConn == nil {
+		pc, err := net.ListenPacket("udp", ln.Addr().String())
+		if err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		udpConn = pc.(*net.UDPConn)
+		s.udpConn = udpConn
+	}
+	startUDP := !s.udpStarted
+	if startUDP {
+		s.udpStarted = true
+		s.wg.Add(1)
+	}
 	s.mu.Unlock()
+
+	if startUDP {
+		go func() {
+			defer s.wg.Done()
+			s.udpReadLoop(udpConn)
+		}()
+	}
 
 	for {
 		conn, err := ln.Accept()
@@ -233,6 +288,7 @@ func (s *MixedServer) Close() error {
 	}
 	s.closed = true
 	ln := s.ln
+	udpConn := s.udpConn
 	active := make([]net.Conn, 0, len(s.conns))
 	for c := range s.conns {
 		active = append(active, c)
@@ -244,6 +300,10 @@ func (s *MixedServer) Close() error {
 	if ln != nil {
 		err = ln.Close()
 	}
+	if udpConn != nil {
+		_ = udpConn.Close()
+	}
+	s.closeAllUDPAssocs()
 	for _, c := range active {
 		_ = c.Close()
 	}
@@ -286,18 +346,25 @@ func (s *MixedServer) handleConn(conn net.Conn) {
 	s.handleHTTP(conn, br)
 }
 
-// parseTunnHost reports whether host is a *.tunn domain (case-insensitive) and
-// returns the node prefix.
+// parseTunnHost reports whether host is a valid single-label <node>.tunn
+// domain (case-insensitive, matching webproxy.tunnNode) and returns the node name.
 func parseTunnHost(host string) (string, bool) {
 	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if !strings.HasSuffix(h, ".tunn") {
+	if !strings.HasSuffix(h, naming.TargetSuffix) {
 		return "", false
 	}
-	node := strings.TrimSuffix(h, ".tunn")
-	if node == "" {
+	node := strings.TrimSuffix(h, naming.TargetSuffix)
+	if !naming.ValidName(node) {
 		return "", false
 	}
 	return node, true
+}
+
+// hasTunnSuffix reports whether host ends with the .tunn suffix (any label
+// depth, case-insensitive). Used to reject *.tunn targets on UDP ASSOCIATE.
+func hasTunnSuffix(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return len(h) > len(naming.TargetSuffix) && strings.HasSuffix(h, naming.TargetSuffix)
 }
 
 func (s *MixedServer) dialTarget(ctx context.Context, host string, port uint16) (net.Conn, error) {
@@ -440,8 +507,7 @@ func (s *MixedServer) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 		spliceConns(&bufferedConn{Conn: conn, br: br}, upstream)
 
 	case socks5CmdUDPAssociate:
-		// UDP ASSOCIATE is implemented in card 4.
-		writeSOCKS5Reply(conn, socks5RepCommandNotSupported)
+		s.handleSOCKS5UDPAssociate(conn, br, atyp, host, port)
 		return
 
 	default:

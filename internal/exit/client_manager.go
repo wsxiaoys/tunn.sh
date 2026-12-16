@@ -55,12 +55,22 @@ type ExitNode struct {
 	HostKey string
 }
 
+// ExitUDPSession is the logical UDP session interface managed by Client.
+// *exit.UDPSession satisfies this interface directly.
+type ExitUDPSession interface {
+	ID() uint16
+	SendTarget(target TargetAddr, payload []byte) error
+	Receive(ctx context.Context) (TargetAddr, []byte, error)
+	Close() error
+}
+
 // ExitSession is the minimal transport interface managed by Client.
 // *exit.Session satisfies this interface directly (callers wrapping a
 // *dial.ExitConn typically return a thin wrapper whose Close closes both the
 // *exit.Session and the *dial.ExitConn).
 type ExitSession interface {
 	DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error)
+	OpenUDPSession() (ExitUDPSession, error)
 	Close() error
 }
 
@@ -322,6 +332,32 @@ func (c *Client) DialTCP(ctx context.Context, host string, port uint16) (net.Con
 	}, nil
 }
 
+// OpenUDP allocates a logical UDP session through the currently selected exit
+// node. If the transport was reaped due to idleness (or not yet connected),
+// OpenUDP lazily re-dials the selected node. Returns ErrNoExitNode when no
+// node is selected.
+func (c *Client) OpenUDP(ctx context.Context) (ExitUDPSession, error) {
+	sess, myGen, err := c.acquireSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	u, err := sess.OpenUDPSession()
+	if err != nil {
+		if isSessionFatalError(err) {
+			c.evictSession(myGen, sess, err)
+		} else {
+			c.releaseStreamNoTouch(myGen)
+		}
+		return nil, err
+	}
+	return &trackedUDPSession{
+		ExitUDPSession: u,
+		onClose: func() {
+			c.releaseStream(myGen)
+		},
+	}, nil
+}
+
 func (c *Client) acquireSession(ctx context.Context) (ExitSession, uint64, error) {
 	for {
 		c.mu.Lock()
@@ -465,7 +501,9 @@ func isSessionFatalError(err error) bool {
 		errors.Is(err, ErrDialFailed) ||
 		errors.Is(err, ErrTooManyStreams) ||
 		errors.Is(err, ErrUnsupported) ||
-		errors.Is(err, ErrAuth) {
+		errors.Is(err, ErrAuth) ||
+		errors.Is(err, ErrDatagramsUnsupported) ||
+		errors.Is(err, ErrDatagramTooLarge) {
 		return false
 	}
 	return true
@@ -589,4 +627,21 @@ func (t *trackedConn) CloseWrite() error {
 		return cw.CloseWrite()
 	}
 	return nil
+}
+
+// trackedUDPSession wraps an ExitUDPSession so Client tracks active UDP
+// associations and updates lastActive on close.
+type trackedUDPSession struct {
+	ExitUDPSession
+	once    sync.Once
+	onClose func()
+}
+
+func (t *trackedUDPSession) Close() error {
+	t.once.Do(func() {
+		if t.onClose != nil {
+			t.onClose()
+		}
+	})
+	return t.ExitUDPSession.Close()
 }

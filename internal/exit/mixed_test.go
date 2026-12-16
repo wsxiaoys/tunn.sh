@@ -326,11 +326,11 @@ func TestMixedProxySOCKS5DomainConnectAndUDPAssociate(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 2. SOCKS5 UDP ASSOCIATE returns 0x07 (command not supported; card 4).
-	uConn, uRep := socks5Connect(t, addr, socks5CmdUDPAssociate, "udp.example.test", 53)
+	// 2. Unsupported SOCKS5 command (BIND 0x02) returns 0x07 (command not supported).
+	uConn, uRep := socks5Connect(t, addr, 0x02, "bind.example.test", 53)
 	_ = uConn.Close()
 	if uRep != socks5RepCommandNotSupported {
-		t.Fatalf("SOCKS5 UDP ASSOCIATE rep = 0x%02x, want 0x07", uRep)
+		t.Fatalf("SOCKS5 BIND rep = 0x%02x, want 0x07", uRep)
 	}
 
 	// 3. SOCKS5 client offering only user/pass (0x02) gets 0xFF (no acceptable methods).
