@@ -532,9 +532,9 @@ func TestMixedProxyFailedPostClosesConnection(t *testing.T) {
 
 func TestMixedProxyTunnHTTPHandlerKeepAliveAndFraming(t *testing.T) {
 	var (
-		mu             sync.Mutex
-		headWriteErr   error
-		status204Err   error
+		mu           sync.Mutex
+		headWriteErr error
+		status204Err error
 	)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
