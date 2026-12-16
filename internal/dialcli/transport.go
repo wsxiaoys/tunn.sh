@@ -87,6 +87,7 @@ type Transport struct {
 	// Test seams for DialRelay readiness timeout handling.
 	startTimeout     time.Duration
 	skipPipeDeadline bool
+	stderrSeen       chan struct{}
 }
 
 var (
@@ -263,6 +264,10 @@ func (t *Transport) DialRelay(ctx context.Context) (dial.Duplex, error) {
 	}
 	cmd.Stdout = pw
 	errb := &syncBuffer{}
+	if t.stderrSeen != nil {
+		ch := t.stderrSeen
+		errb.onFirstWrite = func() { close(ch) }
+	}
 	cmd.Stderr = errb
 	if err := cmd.Start(); err != nil {
 		_ = pr.Close()
@@ -282,6 +287,19 @@ func (t *Transport) DialRelay(ctx context.Context) (dial.Duplex, error) {
 	p := &process{cmd: cmd}
 	br := bufio.NewReader(pr)
 	if !t.resumeFallback.Load() {
+		// Test seam: when set, the readiness countdown is armed only after the
+		// child's first complete stderr line has landed in errb, so a test can
+		// order the child's diagnostic before the timer instead of racing a
+		// re-exec'd helper's process startup against it. Production leaves
+		// stderrSeen nil and behaves exactly as before.
+		if t.stderrSeen != nil {
+			select {
+			case <-t.stderrSeen:
+			case <-waited:
+			case <-ctx.Done():
+			case <-time.After(relayStderrGrace):
+			}
+		}
 		timeout := t.readinessTimeout()
 		if !t.skipPipeDeadline {
 			_ = pr.SetReadDeadline(time.Now().Add(timeout))
@@ -637,16 +655,25 @@ func (p *process) Kill() {
 	}
 }
 
-// syncBuffer is an io.Writer over a bytes.Buffer guarded by a mutex.
+// syncBuffer is an io.Writer over a bytes.Buffer guarded by a mutex. The
+// optional onFirstWrite hook (test seam) fires once, after the first complete
+// newline-terminated line has landed in the buffer.
 type syncBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
+	mu           sync.Mutex
+	b            bytes.Buffer
+	onFirstWrite func()
+	once         sync.Once
 }
 
 func (s *syncBuffer) Write(p []byte) (int, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
+	n, err := s.b.Write(p)
+	seen := n > 0 && s.onFirstWrite != nil && bytes.IndexByte(s.b.Bytes(), '\n') >= 0
+	s.mu.Unlock()
+	if seen {
+		s.once.Do(s.onFirstWrite)
+	}
+	return n, err
 }
 
 func (s *syncBuffer) String() string {
