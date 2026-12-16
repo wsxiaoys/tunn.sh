@@ -395,7 +395,7 @@ void main() {
   );
 
   testWidgets(
-    'long-pressing and tapping Close tab on RoomPage Agents wires through AppShell -> closeAgentTab -> RoomController tombstone, rolls back on failure, and reuses the warm session when tapping another tab on the same node',
+    'swiping left on RoomPage Agents wires through AppShell -> closeAgentTab -> RoomController tombstone, rolls back on failure, and reuses the warm session when tapping another tab on the same node',
     (tester) async {
       tester.view.physicalSize = const Size(800, 1400);
       tester.view.devicePixelRatio = 1.0;
@@ -499,9 +499,6 @@ void main() {
       final workRowFinder = find.byKey(
         const ValueKey('room-agent-row:laptop:p-work'),
       );
-      final closeFinder = find.byKey(
-        const ValueKey('room-agent-close:laptop:p-blk'),
-      );
       expect(rowFinder, findsOneWidget);
       expect(workRowFinder, findsOneWidget);
       expect(
@@ -511,12 +508,9 @@ void main() {
         isTrue,
       );
 
-      // Long-press to open context menu, then tap Close tab (cold start).
-      await tester.longPress(rowFinder);
+      // Swipe left to close p-blk (cold start).
+      await tester.drag(rowFinder, const Offset(-500, 0));
       await tester.pumpAndSettle();
-      expect(closeFinder, findsOneWidget);
-
-      await tester.tap(closeFinder);
       await settle(tester);
 
       // Optimistically hidden from RoomPage and Inbox badge while RPC is in
@@ -548,11 +542,10 @@ void main() {
       );
       expect(find.text('Could not close tab on laptop.'), findsOneWidget);
 
-      // Long-press again and succeed: reuses the same warm session (still only
+      // Swipe left again and succeed: reuses the same warm session (still only
       // 1 SSH connect!), keeps p-blk hidden, and leaves p-work visible.
-      await tester.longPress(rowFinder);
+      await tester.drag(rowFinder, const Offset(-500, 0));
       await tester.pumpAndSettle();
-      await tester.tap(closeFinder);
       await settle(tester);
 
       expect(terminalRepo.connects, hasLength(1));

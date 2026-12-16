@@ -879,7 +879,7 @@ void main() {
     );
   });
 
-  group('long-press context menu to close agent tab', () {
+  group('swipe-left to close agent tab', () {
     Future<RoomController> readyNeutralController(
       List<RoomNode> nodes, {
       String room = 'ab12',
@@ -893,10 +893,16 @@ void main() {
       return controller;
     }
 
+    Future<void> swipeLeftToClose(WidgetTester tester, Finder finder) async {
+      await tester.drag(finder, const Offset(-500, 0));
+      await tester.pumpAndSettle();
+    }
+
     testWidgets(
-      'long-pressing an online agent row opens lifted context menu above card without firing callbacks; tapping backdrop dismisses',
+      'dragging left reveals danger-tinted delete background and full swipe-left calls onCloseAgentTab without opening terminal',
       (tester) async {
-        var closeCalls = 0;
+        RoomNode? closedNode;
+        RoomAgent? closedAgent;
         var openCalls = 0;
         final controller = await readyNeutralController(const [
           RoomNode(
@@ -908,6 +914,11 @@ void main() {
                 title: 'fix-tests',
                 status: AgentStatus(state: AgentState.idle),
               ),
+              RoomAgent(
+                tab: 't-2',
+                title: 'keep-alive',
+                status: AgentStatus(state: AgentState.working),
+              ),
             ],
           ),
         ]);
@@ -917,7 +928,8 @@ void main() {
             controller,
             onTerminal: (_, {String? initialTabId}) => openCalls += 1,
             onCloseAgentTab: (node, agent) async {
-              closeCalls += 1;
+              closedNode = node;
+              closedAgent = agent;
               return true;
             },
           ),
@@ -927,95 +939,66 @@ void main() {
         final rowFinder = find.byKey(
           const ValueKey('room-agent-row:laptop:t-1'),
         );
-        final closeButtonFinder = find.byKey(
-          const ValueKey('room-agent-close:laptop:t-1'),
+        final dismissFinder = find.ancestor(
+          of: rowFinder,
+          matching: find.byType(Dismissible),
+        );
+        expect(dismissFinder, findsOneWidget);
+        expect(
+          tester.widget<Dismissible>(dismissFinder).direction,
+          DismissDirection.endToStart,
         );
 
-        expect(closeButtonFinder, findsNothing);
+        // Partial drag left reveals the danger-tinted delete background.
+        final gesture = await tester.startGesture(tester.getCenter(rowFinder));
+        await gesture.moveBy(const Offset(-40, 0));
+        await tester.pump();
+        await gesture.moveBy(const Offset(-120, 0));
+        await tester.pump();
 
-        final cardRect = tester.getRect(rowFinder);
+        final iconFinder = find.descendant(
+          of: dismissFinder,
+          matching: find.byIcon(Icons.delete_outline_rounded),
+        );
+        expect(iconFinder, findsOneWidget);
+        final scheme = Theme.of(
+          tester.element(find.byType(RoomPage)),
+        ).colorScheme;
+        final icon = tester.widget<Icon>(iconFinder);
+        expect(icon.color, scheme.error);
 
-        // Long-press opens the lifted context menu above the card without
-        // calling onCloseAgentTab or opening the terminal.
-        await tester.longPress(rowFinder);
+        final bgContainer = tester.widget<Container>(
+          find.ancestor(of: iconFinder, matching: find.byType(Container)).first,
+        );
+        expect(bgContainer.alignment, Alignment.centerRight);
+        final decoration = bgContainer.decoration! as BoxDecoration;
+        expect(decoration.color, scheme.error.withValues(alpha: 0.16));
+        expect(
+          decoration.borderRadius,
+          BorderRadius.circular(TunnRadius.control),
+        );
+
+        // Complete the swipe-left past the dismiss threshold.
+        await gesture.moveBy(const Offset(-400, 0));
+        await gesture.up();
         await tester.pumpAndSettle();
 
-        expect(closeButtonFinder, findsOneWidget);
-        expect(find.text('Close tab'), findsOneWidget);
-        expect(find.byIcon(Icons.delete_outline_rounded), findsOneWidget);
-        expect(find.byType(AlertDialog), findsNothing);
-        expect(closeCalls, 0);
+        expect(closedNode?.name, 'laptop');
+        expect(closedAgent?.tab, 't-1');
         expect(openCalls, 0);
+        expect(rowFinder, findsNothing);
 
-        final menuRect = tester.getRect(closeButtonFinder);
-        expect(menuRect.bottom, lessThan(cardRect.top));
-        expect(menuRect.top, greaterThanOrEqualTo(0));
-
-        // Tapping the dimmed backdrop dismisses the context menu cleanly.
-        await tester.tapAt(const Offset(10, 10));
-        await tester.pumpAndSettle();
-
-        expect(closeButtonFinder, findsNothing);
-        expect(closeCalls, 0);
-        expect(openCalls, 0);
+        // Tapping the remaining agent row still opens its terminal.
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:laptop:t-2')),
+        );
+        await tester.pump();
+        expect(openCalls, 1);
       },
     );
 
     testWidgets(
-      'flips context menu below the card when the card is near the top of the viewport',
-      (tester) async {
-        tester.view.physicalSize = const Size(400, 700);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.reset);
-
-        final controller = await readyNeutralController([
-          RoomNode(
-            name: 'laptop',
-            online: true,
-            agents: [
-              for (var i = 0; i < 12; i++)
-                RoomAgent(
-                  tab: 't-$i',
-                  title: 'agent-$i',
-                  status: const AgentStatus(state: AgentState.idle),
-                ),
-            ],
-          ),
-        ]);
-
-        await tester.pumpWidget(
-          wrap(controller, onCloseAgentTab: (_, _) async => true),
-        );
-        await tester.pumpAndSettle();
-
-        final rowFinder = find.byKey(
-          const ValueKey('room-agent-row:laptop:t-0'),
-        );
-        final closeButtonFinder = find.byKey(
-          const ValueKey('room-agent-close:laptop:t-0'),
-        );
-
-        // Scroll the first agent row up near the top of the viewport so there
-        // is not enough room to show the menu above it.
-        final initialTop = tester.getRect(rowFinder).top;
-        await tester.drag(find.byType(ListView), Offset(0, -(initialTop - 20)));
-        await tester.pumpAndSettle();
-
-        final cardRect = tester.getRect(rowFinder);
-        expect(cardRect.top, lessThan(60));
-
-        await tester.longPress(rowFinder);
-        await tester.pumpAndSettle();
-
-        expect(closeButtonFinder, findsOneWidget);
-        final menuRect = tester.getRect(closeButtonFinder);
-        expect(menuRect.top, greaterThan(cardRect.bottom));
-        expect(menuRect.bottom, lessThanOrEqualTo(700));
-      },
-    );
-
-    testWidgets(
-      'tapping Close tab immediately removes row and hides Agents header when last',
+      'swiping left immediately removes row and hides Agents header when last',
       (tester) async {
         final completer = Completer<bool>();
         RoomNode? closedNode;
@@ -1047,15 +1030,10 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        await tester.longPress(
+        await swipeLeftToClose(
+          tester,
           find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
         );
-        await tester.pumpAndSettle();
-
-        await tester.tap(
-          find.byKey(const ValueKey('room-agent-close:laptop:t-1')),
-        );
-        await tester.pumpAndSettle();
 
         // Immediately hidden optimistically (no dialog, no waiting on RPC).
         expect(find.byType(AlertDialog), findsNothing);
@@ -1078,76 +1056,78 @@ void main() {
       },
     );
 
-    testWidgets('returning false rolls back the row and shows error SnackBar', (
-      tester,
-    ) async {
-      final completer = Completer<bool>();
-      var openedCount = 0;
+    testWidgets(
+      'returning false rolls back the row, shows error SnackBar, and allows retry',
+      (tester) async {
+        var attempt = 0;
+        final firstCompleter = Completer<bool>();
+        final secondCompleter = Completer<bool>();
+        var openedCount = 0;
 
-      final controller = await readyNeutralController(const [
-        RoomNode(
-          name: 'workstation-a',
-          online: true,
-          agents: [
-            RoomAgent(
-              tab: 't-2',
-              title: 'lint-fix',
-              status: AgentStatus(state: AgentState.error),
-            ),
-          ],
-        ),
-      ]);
+        final controller = await readyNeutralController(const [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-2',
+                title: 'lint-fix',
+                status: AgentStatus(state: AgentState.error),
+              ),
+            ],
+          ),
+        ]);
 
-      await tester.pumpWidget(
-        wrap(
-          controller,
-          onTerminal: (_, {String? initialTabId}) => openedCount += 1,
-          onCloseAgentTab: (_, _) => completer.future,
-        ),
-      );
-      await tester.pumpAndSettle();
+        await tester.pumpWidget(
+          wrap(
+            controller,
+            onTerminal: (_, {String? initialTabId}) => openedCount += 1,
+            onCloseAgentTab: (_, _) {
+              attempt += 1;
+              return attempt == 1
+                  ? firstCompleter.future
+                  : secondCompleter.future;
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
 
-      await tester.longPress(
-        find.byKey(const ValueKey('room-agent-row:workstation-a:t-2')),
-      );
-      await tester.pumpAndSettle();
+        final rowFinder = find.byKey(
+          const ValueKey('room-agent-row:workstation-a:t-2'),
+        );
 
-      await tester.tap(
-        find.byKey(const ValueKey('room-agent-close:workstation-a:t-2')),
-      );
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('room-agent-row:workstation-a:t-2')),
-        findsNothing,
-      );
+        await swipeLeftToClose(tester, rowFinder);
+        expect(rowFinder, findsNothing);
 
-      completer.complete(false);
-      await tester.pumpAndSettle();
+        firstCompleter.complete(false);
+        await tester.pumpAndSettle();
 
-      expect(
-        find.byKey(const ValueKey('room-agent-row:workstation-a:t-2')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('room-agent-close:workstation-a:t-2')),
-        findsNothing,
-      );
-      expect(
-        find.text('Could not close tab on workstation-a.'),
-        findsOneWidget,
-      );
+        expect(rowFinder, findsOneWidget);
+        expect(
+          find.text('Could not close tab on workstation-a.'),
+          findsOneWidget,
+        );
 
-      // Row is interactive again.
-      await tester.tap(
-        find.byKey(const ValueKey('room-agent-row:workstation-a:t-2')),
-      );
-      await tester.pump();
-      expect(openedCount, 1);
-    });
+        // Row is interactive again.
+        await tester.tap(rowFinder);
+        await tester.pump();
+        expect(openedCount, 1);
+
+        // Retry swipe-left succeeds.
+        await swipeLeftToClose(tester, rowFinder);
+        expect(attempt, 2);
+        expect(rowFinder, findsNothing);
+
+        secondCompleter.complete(true);
+        await tester.pumpAndSettle();
+        expect(rowFinder, findsNothing);
+      },
+    );
 
     testWidgets(
-      'throwing from callback rolls back the row and shows error SnackBar',
+      'throwing from callback rolls back the row, shows error SnackBar, and allows retry',
       (tester) async {
+        var attempt = 0;
         final controller = await readyNeutralController(const [
           RoomNode(
             name: 'laptop',
@@ -1165,35 +1145,37 @@ void main() {
         await tester.pumpWidget(
           wrap(
             controller,
-            onCloseAgentTab: (_, _) async => throw StateError('boom'),
+            onCloseAgentTab: (_, _) async {
+              attempt += 1;
+              if (attempt == 1) {
+                throw StateError('boom');
+              }
+              return true;
+            },
           ),
         );
         await tester.pumpAndSettle();
 
-        await tester.longPress(
-          find.byKey(const ValueKey('room-agent-row:laptop:t-err')),
+        final rowFinder = find.byKey(
+          const ValueKey('room-agent-row:laptop:t-err'),
         );
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(const ValueKey('room-agent-close:laptop:t-err')),
-        );
-        await tester.pumpAndSettle();
 
-        expect(
-          find.byKey(const ValueKey('room-agent-row:laptop:t-err')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const ValueKey('room-agent-close:laptop:t-err')),
-          findsNothing,
-        );
+        await swipeLeftToClose(tester, rowFinder);
+
+        expect(rowFinder, findsOneWidget);
         expect(find.text('Could not close tab on laptop.'), findsOneWidget);
+
+        // Retry succeeds after the throw rolled back cleanly.
+        await swipeLeftToClose(tester, rowFinder);
+        expect(attempt, 2);
+        expect(rowFinder, findsNothing);
       },
     );
 
     testWidgets(
-      'offline node agent row and null callback do not open context menu on long-press',
+      'offline node agent row and null callback use DismissDirection.none and cannot be swiped closed',
       (tester) async {
+        var closeCalls = 0;
         final controller = await readyNeutralController(const [
           RoomNode(
             name: 'workstation-b',
@@ -1219,45 +1201,141 @@ void main() {
           ),
         ]);
 
-        // With callback: offline does not open, online opens.
+        final offlineRowFinder = find.byKey(
+          const ValueKey('room-agent-row:workstation-b:t-off'),
+        );
+        final onlineRowFinder = find.byKey(
+          const ValueKey('room-agent-row:laptop:t-on'),
+        );
+        final offlineDismissFinder = find.ancestor(
+          of: offlineRowFinder,
+          matching: find.byType(Dismissible),
+        );
+        final onlineDismissFinder = find.ancestor(
+          of: onlineRowFinder,
+          matching: find.byType(Dismissible),
+        );
+
+        // With callback: offline uses DismissDirection.none, online uses endToStart.
         await tester.pumpWidget(
-          wrap(controller, onCloseAgentTab: (_, _) async => true),
+          wrap(
+            controller,
+            onCloseAgentTab: (_, _) async {
+              closeCalls += 1;
+              return true;
+            },
+          ),
         );
         await tester.pumpAndSettle();
 
-        await tester.longPress(
-          find.byKey(const ValueKey('room-agent-row:workstation-b:t-off')),
-        );
-        await tester.pumpAndSettle();
         expect(
-          find.byKey(const ValueKey('room-agent-close:workstation-b:t-off')),
-          findsNothing,
+          tester.widget<Dismissible>(offlineDismissFinder).direction,
+          DismissDirection.none,
         );
-
-        await tester.longPress(
-          find.byKey(const ValueKey('room-agent-row:laptop:t-on')),
-        );
-        await tester.pumpAndSettle();
         expect(
-          find.byKey(const ValueKey('room-agent-close:laptop:t-on')),
-          findsOneWidget,
+          tester.widget<Dismissible>(onlineDismissFinder).direction,
+          DismissDirection.endToStart,
         );
 
-        // Dismiss menu before pumping without callback.
-        await tester.tapAt(const Offset(10, 10));
-        await tester.pumpAndSettle();
+        await swipeLeftToClose(tester, offlineRowFinder);
+        expect(offlineRowFinder, findsOneWidget);
+        expect(closeCalls, 0);
 
-        // Without callback: online does not open context menu either.
+        // Without callback: online uses DismissDirection.none too.
         await tester.pumpWidget(wrap(controller));
         await tester.pumpAndSettle();
 
-        await tester.longPress(
-          find.byKey(const ValueKey('room-agent-row:laptop:t-on')),
+        expect(
+          tester.widget<Dismissible>(onlineDismissFinder).direction,
+          DismissDirection.none,
+        );
+        await swipeLeftToClose(tester, onlineRowFinder);
+        expect(onlineRowFinder, findsOneWidget);
+        expect(closeCalls, 0);
+      },
+    );
+
+    testWidgets(
+      'going offline mid-dismiss remounts the row cleanly without a Dismissible error',
+      (tester) async {
+        final repository = InMemoryRoomRepository(paired: true);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                online: true,
+                agents: [
+                  RoomAgent(
+                    tab: 't-1',
+                    title: 'active-agent',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final controller = RoomController(repository, client);
+        await controller.init();
+
+        var closeCalls = 0;
+        await tester.pumpWidget(
+          wrap(
+            controller,
+            onCloseAgentTab: (_, _) async {
+              closeCalls += 1;
+              return true;
+            },
+          ),
         );
         await tester.pumpAndSettle();
+
+        final rowFinder = find.byKey(
+          const ValueKey('room-agent-row:workstation-a:t-1'),
+        );
+        // Drag past dismiss threshold and release so Dismissible enters its
+        // resize animation (confirmDismiss returns true).
+        await tester.drag(rowFinder, const Offset(-500, 0));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Flip the node offline before the resize animation finishes.
+        client.info = const RoomInfo(
+          room: 'ab12',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: false,
+              agents: [
+                RoomAgent(
+                  tab: 't-1',
+                  title: 'active-agent',
+                  status: AgentStatus(state: AgentState.working),
+                ),
+              ],
+            ),
+          ],
+        );
+        await controller.refresh();
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(closeCalls, 0);
+        expect(rowFinder, findsOneWidget);
         expect(
-          find.byKey(const ValueKey('room-agent-close:laptop:t-on')),
-          findsNothing,
+          tester
+              .widget<Dismissible>(
+                find.ancestor(
+                  of: rowFinder,
+                  matching: find.byType(Dismissible),
+                ),
+              )
+              .direction,
+          DismissDirection.none,
         );
       },
     );
@@ -1293,15 +1371,11 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Close t-1 optimistically.
-        await tester.longPress(
+        // Close t-1 optimistically via swipe-left.
+        await swipeLeftToClose(
+          tester,
           find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
         );
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(const ValueKey('room-agent-close:laptop:t-1')),
-        );
-        await tester.pumpAndSettle();
         expect(find.text('first-run'), findsNothing);
 
         // Room refresh reports t-1 is gone -> _closedKeys reconciles.
@@ -1370,14 +1444,10 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        await tester.longPress(
+        await swipeLeftToClose(
+          tester,
           find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
         );
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(const ValueKey('room-agent-close:laptop:t-1')),
-        );
-        await tester.pumpAndSettle();
         expect(find.text('first-run'), findsNothing);
 
         // Watch/refresh removes t-1 BEFORE the close RPC resolves.
@@ -1419,7 +1489,7 @@ void main() {
     );
 
     testWidgets(
-      'resets closed state and ignores stale completion across room switch',
+      'resets closed state and ignores stale completion across room switch and controller swap',
       (tester) async {
         final repository = InMemoryRoomRepository(paired: true);
         final client = FakeRoomClient(
@@ -1449,21 +1519,17 @@ void main() {
         final controller = RoomController(repository, client);
         await controller.init();
 
-        final completer = Completer<bool>();
+        final firstCompleter = Completer<bool>();
         await tester.pumpWidget(
-          wrap(controller, onCloseAgentTab: (_, _) => completer.future),
+          wrap(controller, onCloseAgentTab: (_, _) => firstCompleter.future),
         );
         await tester.pumpAndSettle();
 
         // Start closing t-1 (optimistically hidden, in-flight).
-        await tester.longPress(
+        await swipeLeftToClose(
+          tester,
           find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
         );
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(const ValueKey('room-agent-close:laptop:t-1')),
-        );
-        await tester.pumpAndSettle();
         expect(find.text('room-a-agent-1'), findsNothing);
 
         // Switch directly to another room that also has laptop:t-1 and laptop:t-2.
@@ -1497,10 +1563,52 @@ void main() {
         expect(find.text('room-b-agent-2'), findsOneWidget);
 
         // Stale failure from room-a must be ignored (no SnackBar, rows untouched).
-        completer.complete(false);
+        firstCompleter.complete(false);
         await tester.pumpAndSettle();
         expect(find.text('room-b-agent-1'), findsOneWidget);
         expect(find.text('room-b-agent-2'), findsOneWidget);
+        expect(find.byType(SnackBar), findsNothing);
+
+        // Now swap the controller instance while a close is in flight.
+        final secondCompleter = Completer<bool>();
+        await tester.pumpWidget(
+          wrap(controller, onCloseAgentTab: (_, _) => secondCompleter.future),
+        );
+        await tester.pumpAndSettle();
+
+        await swipeLeftToClose(
+          tester,
+          find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
+        );
+        expect(find.text('room-b-agent-1'), findsNothing);
+
+        final nextController = await readyNeutralController(const [
+          RoomNode(
+            name: 'laptop',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-1',
+                title: 'room-c-agent-1',
+                status: AgentStatus(state: AgentState.working),
+              ),
+            ],
+          ),
+        ], room: 'room-c');
+
+        await tester.pumpWidget(
+          wrap(
+            nextController,
+            onCloseAgentTab: (_, _) => secondCompleter.future,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('room-c-agent-1'), findsOneWidget);
+
+        secondCompleter.complete(false);
+        await tester.pumpAndSettle();
+        expect(find.text('room-c-agent-1'), findsOneWidget);
         expect(find.byType(SnackBar), findsNothing);
       },
     );
