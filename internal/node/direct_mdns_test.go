@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"io"
 	"net"
 	"strconv"
@@ -338,7 +339,47 @@ func TestDirectLANTokenRejectsDiagFlag(t *testing.T) {
 		_ = conn.CloseWithError(0, "")
 	})
 
-	// 3. Relay-minted one-time punch token + DirectFlagDiag still works.
+	// 3. LANAuthToken + flags=0 must not mint a TLS session ticket that can be
+	// replayed against EncodeDirectTicketSNI(DirectFlagDiag).
+	t.Run("lan_token_does_not_mint_diag_ticket", func(t *testing.T) {
+		cache := tls.NewLRUClientSessionCache(8)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		conn1, err := tr.Dial(ctx, addr, directClientTLS3(pub, lanTok, 0, cache), &quic.Config{})
+		if err != nil {
+			t.Fatalf("LANAuthToken dial failed: %v", err)
+		}
+		// Give any server NewSessionTicket message a brief chance to arrive if minted.
+		time.Sleep(50 * time.Millisecond)
+		_ = conn1.CloseWithError(0, "")
+
+		ticketTLS := directClientTLS3(pub, "", proto.DirectFlagDiag, cache)
+		ticketTLS.ServerName = proto.EncodeDirectTicketSNI(proto.DirectFlagDiag)
+		ctx2, cancel2 := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel2()
+		conn2, err := tr.Dial(ctx2, addr, ticketTLS, &quic.Config{})
+		if err != nil {
+			return // rejected at handshake — pass
+		}
+		defer conn2.CloseWithError(0, "")
+		if conn2.ConnectionState().TLS.DidResume {
+			t.Fatal("LANAuthToken handshake minted a resumable TLS session ticket")
+		}
+		// Even if the TLS handshake itself completed without resumption,
+		// handleQUIC must close the connection rather than serving diag.
+		stream, serr := conn2.OpenStreamSync(ctx2)
+		if serr != nil {
+			return
+		}
+		_ = stream.SetDeadline(time.Now().Add(300 * time.Millisecond))
+		_, _ = stream.Write([]byte("ping\n"))
+		buf := make([]byte, 16)
+		if n, rerr := stream.Read(buf); rerr == nil && n > 0 {
+			t.Fatalf("expected ticket-only diag stream to be rejected, read %q", buf[:n])
+		}
+	})
+
+	// 4. Relay-minted one-time punch token + DirectFlagDiag still works.
 	t.Run("punch_token_with_diag_allowed", func(t *testing.T) {
 		relayTok := "fedcba9876543210fedcba9876543210"
 		d.tokens.add(relayTok)

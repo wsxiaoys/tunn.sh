@@ -103,6 +103,15 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 		NextProtos:   []string{proto.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 	}
+	// Sibling config for LANAuthToken admission: never mint TLS session tickets
+	// before SSH authentication, so an unauthenticated LAN peer cannot bootstrap
+	// a resumption ticket and immediately reconnect with DirectFlagDiag.
+	v3NoTicket := &tls.Config{
+		Certificates:           []tls.Certificate{cert},
+		NextProtos:             []string{proto.DirectALPN3},
+		MinVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: true,
+	}
 	// One session-ticket key for the whole directLink lifetime, set explicitly so
 	// tickets minted on one tunn-direct/3 connection decrypt on the next (a
 	// 0-RTT resumption). crypto/tls auto-generates keys lazily per *tls.Config;
@@ -143,7 +152,7 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 					remote = hello.Conn.RemoteAddr()
 				}
 				if flags&proto.DirectFlagDiag == 0 && d.validLANToken(tok, remote) {
-					return v3, nil
+					return v3NoTicket, nil
 				}
 			}
 			if _, ok := proto.ParseDirectTicketSNI(hello.ServerName); ok {
