@@ -7,6 +7,21 @@ are checked against the app's own demo command table
 bundled demo tree (`flutter/lib/features/sftp/data/demo_sftp_session.dart`), so
 the steps name only commands and files the demo implements.
 
+## Not a VPN
+
+This app is not a VPN. It does not use NetworkExtension, has no Packet Tunnel
+Provider, does not create or manage a VPN configuration or profile, and does not
+route device traffic through a tunnel. It opens ordinary SSH connections (with
+SFTP transfers and loopback HTTP forwards carried inside them) to servers the
+user explicitly configures and runs the tunn.sh agent on.
+
+No user information is collected via VPN functionality, because the app has no
+VPN functionality: no VPN data is collected or used, and none is shared with any
+third party. There are no third-party analytics or tracking SDKs. Session
+traffic is SSH-encrypted end to end between the device and the user's machines;
+the relay only forwards ciphertext it cannot read. No account is needed and no
+personal data is collected by the developer.
+
 ## About tunn.sh
 
 tunn.sh is an SSH client for the machines the user owns. The user runs the
