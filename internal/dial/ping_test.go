@@ -185,7 +185,7 @@ func TestRouteWANCallerSymmetric(t *testing.T) {
 	if a.live == nil {
 		t.Fatalf("routeWAN = %+v; want connected session for symmetric caller -> cone node", a.res)
 	}
-	got := p.measure(a)
+	got := p.measure(context.Background(), a)
 	if got.Status != StatusOK || got.Count != 1 {
 		t.Fatalf("measure(direct-wan) = %+v; want status=%s count=1", got, StatusOK)
 	}
@@ -288,7 +288,7 @@ func TestRouteWANReversePunchNonConeAndIPv6Only(t *testing.T) {
 			if a.live == nil {
 				t.Fatalf("routeWAN = %+v; want connected session via reverse PunchPing prflx", a.res)
 			}
-			got := p.measure(a)
+			got := p.measure(context.Background(), a)
 			if got.Status != StatusOK || got.Count != 1 {
 				t.Fatalf("measure(direct-wan) = %+v; want status=%s count=1", got, StatusOK)
 			}
@@ -381,7 +381,7 @@ func TestRouteWANConeCallerSymmetricNodeReversePunch(t *testing.T) {
 			if a.live == nil {
 				t.Fatalf("routeWAN = %+v; want connected session via reverse PunchPing prflx", a.res)
 			}
-			got := p.measure(a)
+			got := p.measure(context.Background(), a)
 			if got.Status != StatusOK || got.Count != 1 {
 				t.Fatalf("measure(direct-wan) = %+v; want status=%s count=1", got, StatusOK)
 			}
@@ -657,7 +657,7 @@ func TestOrchestrateParallelConnectSerialMeasure(t *testing.T) {
 	}
 
 	var inFlight, maxInFlight atomic.Int64
-	measure := func(a routeAttempt) RouteResult {
+	measure := func(_ context.Context, a routeAttempt) RouteResult {
 		n := inFlight.Add(1)
 		for {
 			m := maxInFlight.Load()
@@ -718,8 +718,8 @@ func TestOrchestrateMeasuresFastRouteBeforeSlowConnectSettles(t *testing.T) {
 	fastMeasured := make(chan struct{})
 	var measuredBeforeSlow atomic.Bool
 	var slowDone atomic.Bool
-	measure := func(a routeAttempt) RouteResult {
-		res := p.measure(a)
+	measure := func(ctx context.Context, a routeAttempt) RouteResult {
+		res := p.measure(ctx, a)
 		if a.res.Route == RouteWAN {
 			measuredBeforeSlow.Store(!slowDone.Load())
 			close(fastMeasured)
@@ -794,7 +794,7 @@ func TestPingRung3SurvivesLongMeasureWaitBehindOtherRoute(t *testing.T) {
 	// Simulate another route (e.g. relay with --count 32) holding measureMu
 	// longer than the node's AcceptStream timeout before direct-wan is measured.
 	<-time.After(measureWait)
-	res := p.measure(connectedAttempt(RouteResult{Route: RouteWAN}, live, "127.0.0.1", start))
+	res := p.measure(context.Background(), connectedAttempt(RouteResult{Route: RouteWAN}, live, "127.0.0.1", start))
 	if res.Status != StatusOK || res.Count != 1 {
 		t.Fatalf("direct-wan after %s wait = %+v; want status=%s count=1", measureWait, res, StatusOK)
 	}
@@ -879,7 +879,7 @@ func TestRouteRelaySurfacesReason(t *testing.T) {
 	if a.live == nil {
 		t.Fatalf("routeRelay = %+v; want a connected session", a.res)
 	}
-	got := p.measure(a)
+	got := p.measure(context.Background(), a)
 	if got.Status != StatusFailed || got.Detail != "relay: node too old for diag" {
 		t.Fatalf("measure = %+v; want failed with the surfaced reason", got)
 	}

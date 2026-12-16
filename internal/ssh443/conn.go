@@ -199,9 +199,15 @@ func (c *Conn) nextMessage() error {
 			if !fragmenting {
 				return errors.New("ssh443: continuation without a start frame")
 			}
+			if int64(len(msg))+f.length > maxFramePayload {
+				return fmt.Errorf("ssh443: fragmented message length %d out of range", int64(len(msg))+f.length)
+			}
 			payload, err := c.readPayload(f)
 			if err != nil {
 				return c.readErr(err)
+			}
+			if len(msg)+len(payload) > maxFramePayload {
+				return fmt.Errorf("ssh443: fragmented message length %d out of range", len(msg)+len(payload))
 			}
 			msg = append(msg, payload...)
 			if f.fin {

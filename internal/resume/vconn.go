@@ -20,7 +20,7 @@ type VirtualConn struct {
 func newVirtualConn(s *session) *VirtualConn { return &VirtualConn{s: s} }
 
 // SID returns the session id, for logging and owner tagging.
-func (v *VirtualConn) SID() SID { return v.s.sid }
+func (v *VirtualConn) SID() SID { return v.s.sidOf() }
 
 // OnTransport registers f to observe the logical session's transport coming and
 // going: f(true) as soon as a transport is installed (immediately, if one is
@@ -47,12 +47,18 @@ func (v *VirtualConn) Close() error {
 
 // LocalAddr implements net.Conn.
 func (v *VirtualConn) LocalAddr() net.Addr {
-	return addr{"resume", v.s.sid.String()}
+	return addr{"resume", v.s.sidOf().String()}
 }
 
 // RemoteAddr implements net.Conn.
 func (v *VirtualConn) RemoteAddr() net.Addr {
-	return addr{"resume-peer", v.s.sid.String()}
+	return addr{"resume-peer", v.s.sidOf().String()}
+}
+
+func (s *session) sidOf() SID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sid
 }
 
 // SetDeadline implements net.Conn.

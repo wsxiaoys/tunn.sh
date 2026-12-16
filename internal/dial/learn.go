@@ -18,8 +18,14 @@ func (r *runner) run(ctx context.Context) error {
 	r.pathCtrl.initFP(r.snapshotFP())
 	if err := r.initUDP(ctx, &r.waiter); err != nil {
 		// No local UDP socket: the relay is the only path.
-		_, rerr := r.race(ctx, peer{})
-		return rerr
+		w, rerr := r.race(ctx, peer{})
+		if rerr != nil {
+			return rerr
+		}
+		if r.resumeMode {
+			return r.pipeResume(ctx, w, nil)
+		}
+		return r.pipe(ctx, w)
 	}
 	r.pathCtrl.syncUDPBoundEpoch()
 	defer r.shutdownUDP()
@@ -484,6 +490,7 @@ func (r *runner) startPunchWithMDNS(ctx context.Context, mdnsCh <-chan mdnsResul
 	if mdnsCh == nil {
 		pch, err := r.transport.StartPunch(ctx)
 		if err != nil {
+			go drainEarlyWinner(warmCh)
 			return punchStart{}, err
 		}
 		return punchStart{pch: pch}, nil
@@ -653,6 +660,7 @@ func (r *runner) racePunchAndEarly(ctx context.Context, pr punchRace) (earlyPeer
 			if pr.mdnsCancel != nil {
 				pr.mdnsCancel()
 			}
+			go drainEarlyWinner(pr.warmCh)
 			go drainMDNSResult(pr.mdnsCh)
 			go refresh()
 			return pr.earlyPeer, true, punchResult{}
@@ -666,6 +674,7 @@ func (r *runner) racePunchAndEarly(ctx context.Context, pr punchRace) (earlyPeer
 			if pr.mdnsCancel != nil {
 				pr.mdnsCancel()
 			}
+			go drainEarlyWinner(pr.earlyCh)
 			go drainMDNSResult(pr.mdnsCh)
 			go refresh()
 			return pr.warmPeer, true, punchResult{}
@@ -728,6 +737,7 @@ func (r *runner) claimSimultaneousEarly(pr *punchRace, res punchResult, putCache
 			if pr.mdnsCancel != nil {
 				pr.mdnsCancel()
 			}
+			go drainEarlyWinner(pr.warmCh)
 			go drainMDNSResult(pr.mdnsCh)
 			pr.closePunch()
 			return pr.earlyPeer, true
@@ -740,6 +750,7 @@ func (r *runner) claimSimultaneousEarly(pr *punchRace, res punchResult, putCache
 			if pr.mdnsCancel != nil {
 				pr.mdnsCancel()
 			}
+			go drainEarlyWinner(pr.earlyCh)
 			go drainMDNSResult(pr.mdnsCh)
 			pr.closePunch()
 			return pr.warmPeer, true

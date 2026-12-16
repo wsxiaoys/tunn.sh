@@ -2984,3 +2984,84 @@ func TestRelayClientSetupTimeoutRetiresInsteadOfDrop(t *testing.T) {
 		t.Fatalf("liveStream read2 = (%q, %v), want (%q, nil)", line, err, "ping2\n")
 	}
 }
+
+// TestRoomWatchCancelOnStalledStdoutReleasesRef verifies that cancelling ctx
+// while RoomWatch's SSH stdout is stalled/blackholed returns promptly with
+// context.Canceled and drops rc's active refcount back to 0.
+func TestRoomWatchCancelOnStalledStdoutReleasesRef(t *testing.T) {
+	t.Parallel()
+	releaseExec := make(chan struct{})
+	t.Cleanup(func() { close(releaseExec) })
+
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onExec: func(_ int32, cmd string, ch ssh.Channel, r *ssh.Request) {
+			if r.WantReply {
+				_ = r.Reply(true, nil)
+			}
+			_, _ = io.WriteString(ch, "{\"room\":\"demo\"}\n")
+			<-releaseExec
+		},
+	})
+
+	pool := &RelayPool{}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	cfg := RelayClientConfig{
+		Relay:  srv.addr,
+		User:   "tunn",
+		Target: "gpu.tunn",
+		Port:   "22",
+		Signer: testSigner(t),
+		Pool:   pool,
+	}
+	key := relayPoolKey(cfg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	gotFirst := make(chan struct{}, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- RoomWatch(ctx, cfg, func(line []byte) {
+			select {
+			case gotFirst <- struct{}{}:
+			default:
+			}
+		})
+	}()
+
+	select {
+	case <-gotFirst:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first RoomWatch snapshot line")
+	}
+
+	rc := pool.cached(key)
+	if rc == nil {
+		t.Fatal("expected pooled relayConn while RoomWatch is active")
+	}
+	rc.mu.Lock()
+	refs := rc.activeRefs
+	rc.mu.Unlock()
+	if refs != 1 {
+		t.Fatalf("activeRefs while watching = %d, want 1", refs)
+	}
+
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RoomWatch err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RoomWatch hung after ctx cancellation on stalled stdout")
+	}
+
+	rc.mu.Lock()
+	refs = rc.activeRefs
+	rc.mu.Unlock()
+	if refs != 0 {
+		t.Fatalf("activeRefs after RoomWatch cancel = %d, want 0", refs)
+	}
+}

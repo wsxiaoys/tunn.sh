@@ -298,15 +298,13 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 		if err != nil {
 			return rc, false, err
 		}
-		defer sess.Close()
-		stop := context.AfterFunc(ctx, func() { _ = sess.Close() })
-		defer stop()
 
 		// Claim StdinPipe so x/crypto/ssh does not immediately send
 		// SSH_MSG_CHANNEL_EOF when Start runs with a nil Stdin. A server that
 		// holds the watch stream open until client EOF would otherwise close
 		// the channel prematurely before ctx is cancelled.
 		if _, err := sess.StdinPipe(); err != nil {
+			go func() { _ = sess.Close() }()
 			if ctx.Err() != nil {
 				return rc, false, ctx.Err()
 			}
@@ -315,6 +313,7 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 
 		stdout, err := sess.StdoutPipe()
 		if err != nil {
+			go func() { _ = sess.Close() }()
 			if ctx.Err() != nil {
 				return rc, false, ctx.Err()
 			}
@@ -323,39 +322,76 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 		errb := &syncBuffer{}
 		sess.Stderr = errb
 		if err := startPooledSession(ctx, cfg.Pool, rc, sess, "info --json --watch"); err != nil {
+			go func() { _ = sess.Close() }()
 			return rc, false, err
 		}
 
-		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 0, 64*1024), roomWatchMaxLine)
-		for sc.Scan() {
-			line := bytes.TrimSpace(sc.Bytes())
-			if len(line) == 0 {
-				continue
-			}
-			gotLine = true
-			rc.touch()
-			if onLine != nil {
+		// Scan stdout and wait off the caller goroutine so cancelling ctx over a
+		// half-open socket returns immediately and drops rc.release() instead
+		// of stalling on SSH_MSG_CHANNEL_CLOSE / blocked reads.
+		type watchOutcome struct {
+			scanErr error
+			waitErr error
+		}
+		lines := make(chan []byte, 16)
+		done := make(chan watchOutcome, 1)
+		go func() {
+			sc := bufio.NewScanner(stdout)
+			sc.Buffer(make([]byte, 0, 64*1024), roomWatchMaxLine)
+			for sc.Scan() {
+				line := bytes.TrimSpace(sc.Bytes())
+				if len(line) == 0 {
+					continue
+				}
 				cp := make([]byte, len(line))
 				copy(cp, line)
-				onLine(cp)
+				select {
+				case lines <- cp:
+				case <-ctx.Done():
+					return
+				}
+			}
+			scanErr := sc.Err()
+			close(lines)
+			var waitErr error
+			if ctx.Err() == nil {
+				waitErr = sess.Wait()
+			}
+			done <- watchOutcome{scanErr: scanErr, waitErr: waitErr}
+		}()
+
+		for {
+			select {
+			case line, ok := <-lines:
+				if !ok {
+					select {
+					case res := <-done:
+						go func() { _ = sess.Close() }()
+						if err := ctx.Err(); err != nil {
+							return rc, gotLine, err
+						}
+						if res.scanErr != nil {
+							return rc, gotLine, res.scanErr
+						}
+						if res.waitErr != nil {
+							return rc, gotLine, execSessionErr(errb, res.waitErr)
+						}
+						return rc, gotLine, io.ErrUnexpectedEOF
+					case <-ctx.Done():
+						go func() { _ = sess.Close() }()
+						return rc, gotLine, ctx.Err()
+					}
+				}
+				gotLine = true
+				rc.touch()
+				if onLine != nil {
+					onLine(line)
+				}
+			case <-ctx.Done():
+				go func() { _ = sess.Close() }()
+				return rc, gotLine, ctx.Err()
 			}
 		}
-		scanErr := sc.Err()
-		if err := ctx.Err(); err != nil {
-			return rc, gotLine, err
-		}
-		waitErr := sess.Wait()
-		if err := ctx.Err(); err != nil {
-			return rc, gotLine, err
-		}
-		if scanErr != nil {
-			return rc, gotLine, scanErr
-		}
-		if waitErr != nil {
-			return rc, gotLine, execSessionErr(errb, waitErr)
-		}
-		return rc, gotLine, io.ErrUnexpectedEOF
 	}
 	rc, gotLine, err := run()
 	if err != nil && !gotLine && ctx.Err() == nil && relayConnDead(err) {

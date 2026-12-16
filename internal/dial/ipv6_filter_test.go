@@ -569,7 +569,7 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 			if a.live == nil {
 				t.Fatalf("%s = %+v; want connected IPv4 session", tc.name, a.res)
 			}
-			got := p.measure(a)
+			got := p.measure(context.Background(), a)
 			if got.Status != StatusOK || got.Count != 1 {
 				t.Fatalf("measure = %+v; want status=%s count=1", got, StatusOK)
 			}

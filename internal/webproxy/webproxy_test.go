@@ -1437,3 +1437,198 @@ func TestPoolConnHalfCloseAndBoundedSplice(t *testing.T) {
 		}
 	})
 }
+
+// TestPoolCloseWhileSpawnInFlightKillsProcess reproduces pool.close() racing
+// with an in-flight pool.start() spawn: the late-returning process must be
+// killed and reaped rather than leaked or installed into the closed pool.
+func TestPoolCloseWhileSpawnInFlightKillsProcess(t *testing.T) {
+	spawnStarted := make(chan struct{})
+	releaseSpawn := make(chan struct{})
+	var (
+		procMu sync.Mutex
+		proc   *fakeProcess
+	)
+	p := newPool(time.Minute, func(node string, socksPort int) (process, error) {
+		close(spawnStarted)
+		<-releaseSpawn
+		fp := &fakeProcess{exit: make(chan struct{})}
+		procMu.Lock()
+		proc = fp
+		procMu.Unlock()
+		return fp, nil
+	}, func(string, ...any) {})
+
+	acqErr := make(chan error, 1)
+	go func() {
+		_, err := p.acquire(context.Background(), "gpu")
+		acqErr <- err
+	}()
+
+	select {
+	case <-spawnStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for spawn to start")
+	}
+
+	p.close()
+	close(releaseSpawn)
+
+	select {
+	case err := <-acqErr:
+		if err == nil {
+			t.Fatal("acquire succeeded on closing pool, want error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("acquire hung after pool.close() while spawn was in-flight")
+	}
+
+	procMu.Lock()
+	fp := proc
+	procMu.Unlock()
+	if fp == nil {
+		t.Fatal("expected fakeProcess to be created")
+	}
+	if !fp.Killed() {
+		t.Fatal("late-spawned process was not killed after pool.close()")
+	}
+}
+
+// TestHandleHTTPCancelStalledUpstreamDropsActive verifies that cancelling
+// r.Context() while an upstream HTTP server is stalled unblocks handleHTTP
+// promptly and releases the backend's active reference count back to 0.
+func TestHandleHTTPCancelStalledUpstreamDropsActive(t *testing.T) {
+	reqArrived := make(chan struct{}, 1)
+	releaseUpstream := make(chan struct{})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case reqArrived <- struct{}{}:
+		default:
+		}
+		<-releaseUpstream
+	}))
+	defer upstream.Close()
+	defer close(releaseUpstream)
+	_, portStr, err := net.SplitHostPort(upstream.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sp := &fakeSpawner{}
+	h, err := NewHandler(Config{Addr: "127.0.0.1:0", spawn: sp.spawn}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "http://gpu.tunn:"+portStr+"/stall", nil).WithContext(reqCtx)
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(rec, req)
+	}()
+
+	select {
+	case <-reqArrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for request to reach stalled upstream")
+	}
+
+	h.pool.mu.Lock()
+	b := h.pool.nodes["gpu"]
+	h.pool.mu.Unlock()
+	if b == nil {
+		t.Fatal("expected pooled backend for node gpu")
+	}
+	if got := backendActive(b); got != 1 {
+		t.Fatalf("backend active while stalled = %d, want 1", got)
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleHTTP hung after r.Context() cancellation")
+	}
+
+	if got := backendActive(b); got != 0 {
+		t.Fatalf("backend active after cancel = %d, want 0", got)
+	}
+}
+
+// TestHandleConnectPreservesPipelinedBytes verifies that bytes pipelined by a
+// client immediately after the CONNECT request headers are forwarded through
+// the tunnel rather than dropped by Hijack().
+func TestHandleConnectPreservesPipelinedBytes(t *testing.T) {
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(c)
+		}
+	}()
+	_, portStr, err := net.SplitHostPort(echoLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sp := &fakeSpawner{}
+	srv, err := Start(Config{Addr: "127.0.0.1:0", spawn: sp.spawn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	conn, err := net.DialTimeout("tcp", srv.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// Send CONNECT request and pipelined payload in a single write so net/http's
+	// buffered reader captures the payload before Hijack().
+	raw := fmt.Sprintf("CONNECT gpu.tunn:%s HTTP/1.1\r\nHost: gpu.tunn:%s\r\n\r\npipelined-hello", portStr, portStr)
+	if _, err := io.WriteString(conn, raw); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if !strings.Contains(statusLine, "200") {
+		t.Fatalf("status = %q, want 200", statusLine)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read header: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	got := make([]byte, len("pipelined-hello"))
+	if _, err := io.ReadFull(br, got); err != nil {
+		t.Fatalf("read echoed pipelined bytes: %v", err)
+	}
+	if string(got) != "pipelined-hello" {
+		t.Fatalf("echoed = %q, want %q", got, "pipelined-hello")
+	}
+}

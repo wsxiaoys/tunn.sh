@@ -1,7 +1,14 @@
 package dial
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"strings"
 	"testing"
+	"time"
 
 	"tunn.sh/internal/proto"
 )
@@ -40,5 +47,40 @@ func TestWanDirectUsable(t *testing.T) {
 					tc.nodeCands, tc.srflx, tc.symmetric, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestRunPipesRelayWhenUDPInitFails verifies that when local UDP socket
+// initialization fails, runner.run still pipes the winning relay connection
+// instead of discarding it and returning nil immediately.
+func TestRunPipesRelayWhenUDPInitFails(t *testing.T) {
+	t.Parallel()
+	tr := &fakeRelayTransport{relayBanner: true}
+	var out bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	err := Run(ctx, Config{
+		Relay:          "relay",
+		Target:         "gpu.tunn",
+		Port:           "22",
+		CacheDir:       t.TempDir(),
+		StunPrimary:    "off",
+		Stdin:          strings.NewReader("hello-over-relay\n"),
+		Stdout:         &out,
+		Log:            io.Discard,
+		RelayTransport: tr,
+		newSocket: func() (net.PacketConn, error) {
+			return nil, errors.New("udp unavailable")
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(out.String(), "SSH-2.0-fake") || !strings.Contains(out.String(), "hello-over-relay\n") {
+		t.Fatalf("stdout = %q, want relay banner and echoed payload", out.String())
+	}
+	if tr.relayDialed.Load() == 0 {
+		t.Fatal("expected relay transport to be dialed when UDP init fails")
 	}
 }

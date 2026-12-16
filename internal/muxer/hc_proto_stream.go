@@ -32,16 +32,20 @@ type hcStream struct {
 	initSyncQuietTimer *time.Timer
 	initSyncCapTimer   *time.Timer
 
-	sizeMu         sync.Mutex
-	keepSize       bool
-	lastCols       uint16
-	lastRows       uint16
-	lastCellW      uint16
-	lastCellH      uint16
-	hasSizeControl bool
-	leading        bool
-	coreCols       uint16
-	coreRows       uint16
+	sizeMu           sync.Mutex
+	keepSize         bool
+	lastCols         uint16
+	lastRows         uint16
+	lastCellW        uint16
+	lastCellH        uint16
+	hasSizeControl   bool
+	leading          bool
+	coreCols         uint16
+	coreRows         uint16
+	pendingFactsCols uint16
+	pendingFactsRows uint16
+	hasPendingFacts  bool
+	factsWorkerUp    bool
 
 	closeOnce sync.Once
 }
@@ -141,6 +145,39 @@ func (s *hcStream) sendFactsSize(cols, rows uint16) error {
 	return s.conn.SendFrame(s.channel, hcFrameFacts, raw)
 }
 
+// enqueueFactsSizeLocked schedules a coalesced async sendFactsSize off
+// hcConn.readLoop() so incoming resize/size-control frames never block the
+// reader on a synchronous Unix socket write. Caller must hold s.sizeMu.
+func (s *hcStream) enqueueFactsSizeLocked(cols, rows uint16) {
+	s.pendingFactsCols, s.pendingFactsRows = cols, rows
+	s.hasPendingFacts = true
+	if !s.factsWorkerUp {
+		s.factsWorkerUp = true
+		go s.drainFactsSize()
+	}
+}
+
+func (s *hcStream) drainFactsSize() {
+	for {
+		s.sizeMu.Lock()
+		if !s.hasPendingFacts {
+			s.factsWorkerUp = false
+			s.sizeMu.Unlock()
+			return
+		}
+		cols, rows := s.pendingFactsCols, s.pendingFactsRows
+		s.hasPendingFacts = false
+		s.sizeMu.Unlock()
+		if err := s.sendFactsSize(cols, rows); err != nil {
+			s.sizeMu.Lock()
+			s.hasPendingFacts = false
+			s.factsWorkerUp = false
+			s.sizeMu.Unlock()
+			return
+		}
+	}
+}
+
 func (s *hcStream) appendLiveBufLocked(p []byte) {
 	if len(p) == 0 {
 		return
@@ -238,17 +275,15 @@ func (s *hcStream) handleFrame(kind uint8, payload []byte) {
 		if len(payload) >= 4 {
 			cols := binary.LittleEndian.Uint16(payload[0:2])
 			rows := binary.LittleEndian.Uint16(payload[2:4])
-			var syncFacts bool
 			s.sizeMu.Lock()
 			s.coreCols, s.coreRows = cols, rows
 			if s.keepSize && cols > 0 && rows > 0 && (cols != s.lastCols || rows != s.lastRows) {
 				s.lastCols, s.lastRows = cols, rows
-				syncFacts = s.hasSizeControl
+				if s.hasSizeControl {
+					s.enqueueFactsSizeLocked(cols, rows)
+				}
 			}
 			s.sizeMu.Unlock()
-			if syncFacts {
-				_ = s.sendFactsSize(cols, rows)
-			}
 		}
 
 	case hcFrameSizeControl:
@@ -256,19 +291,15 @@ func (s *hcStream) handleFrame(kind uint8, payload []byte) {
 			cols := binary.LittleEndian.Uint16(payload[0:2])
 			rows := binary.LittleEndian.Uint16(payload[2:4])
 			flags := payload[4]
-			var syncFacts bool
 			s.sizeMu.Lock()
 			s.hasSizeControl = true
 			s.coreCols, s.coreRows = cols, rows
 			s.leading = (flags & 1) != 0
 			if s.keepSize && cols > 0 && rows > 0 && (cols != s.lastCols || rows != s.lastRows) {
 				s.lastCols, s.lastRows = cols, rows
-				syncFacts = true
+				s.enqueueFactsSizeLocked(cols, rows)
 			}
 			s.sizeMu.Unlock()
-			if syncFacts {
-				_ = s.sendFactsSize(cols, rows)
-			}
 		}
 	}
 }

@@ -262,6 +262,21 @@ func (p *pool) release(b *nodeBackend) {
 // start spawns the backend for b and waits until its listener accepts (or the
 // child exits early). It closes b.ready exactly once when it settles.
 func (p *pool) start(b *nodeBackend) {
+	p.mu.Lock()
+	closing := p.closing
+	p.mu.Unlock()
+	if closing {
+		p.failStart(b, errors.New("proxy is shutting down"), "")
+		return
+	}
+	b.mu.Lock()
+	dead := b.dead
+	b.mu.Unlock()
+	if dead {
+		p.failStart(b, errors.New("proxy is shutting down"), "")
+		return
+	}
+
 	port, err := freeLoopbackPort()
 	if err != nil {
 		p.failStart(b, err, "")
@@ -274,6 +289,13 @@ func (p *pool) start(b *nodeBackend) {
 		return
 	}
 	b.mu.Lock()
+	if b.dead {
+		b.mu.Unlock()
+		_ = proc.Kill()
+		_ = proc.Wait()
+		p.failStart(b, errors.New("proxy is shutting down"), "")
+		return
+	}
 	b.proc = proc
 	b.mu.Unlock()
 	exit := make(chan error, 1)
@@ -285,6 +307,13 @@ func (p *pool) start(b *nodeBackend) {
 		return
 	}
 	b.mu.Lock()
+	if b.dead {
+		b.mu.Unlock()
+		_ = proc.Kill()
+		<-exit
+		p.failStart(b, errors.New("proxy is shutting down"), "")
+		return
+	}
 	b.lastUsed = time.Now()
 	b.stderr = proc.Stderr()
 	b.mu.Unlock()
@@ -446,6 +475,7 @@ func (p *pool) close() {
 	for name, b := range p.nodes {
 		delete(p.nodes, name)
 		b.mu.Lock()
+		b.dead = true
 		proc := b.proc
 		b.mu.Unlock()
 		if proc != nil {
