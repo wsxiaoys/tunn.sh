@@ -49,7 +49,7 @@ build: webui
 
 ## dist-clients: build the tunn clients into dist/ (linux/amd64 + linux/arm64 + darwin/arm64 + windows/amd64 + windows/arm64, static)
 .PHONY: dist-clients
-dist-clients:
+dist-clients: webui
 	rm -rf $(DIST)
 	mkdir -p $(DIST)
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn-linux-amd64 ./cmd/tunn
