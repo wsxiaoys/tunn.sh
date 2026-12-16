@@ -72,11 +72,17 @@ cd ../tunn.sh.worktrees/<name>
 git add -A && git commit -m "..."
 git fetch && git rebase origin/master   # use local master if ahead; resolve conflicts & re-test
 git push -u --force-with-lease origin <branch>
-gh pr create --base master --title "..." --body "..."
+gh pr create --draft --base master --title "..." --body "..."
 ```
 
 Keep the PR body honest about anything unverified. Do **not** report the PR as
 ready or merge until Step 6 passes clean.
+
+**Open the PR as a draft and keep it draft until review has passed.** Every PR
+stays `--draft` while the review gate runs; only flip it ready with
+`gh pr ready <n>` once the review verdict is clean, immediately before merging.
+Never mark a draft ready just to signal "implementation done" — the flip to
+ready is the signal that review is finished.
 
 ### Nothing unpublished
 
@@ -180,6 +186,8 @@ merge, no deploy.
 
 ### Merging (only when told)
 
+A reviewed PR is still a draft; mark it ready first (`gh pr ready <n>`, then
+confirm `gh pr view <n> --json isDraft` is `false`), then
 `gh pr merge <n> --rebase`. From a worktree its local step can error because
 `master` is checked out in the main checkout, but the remote merge has already
 happened: verify with `gh pr view <n> --json state,mergedAt,mergeCommit`, then
