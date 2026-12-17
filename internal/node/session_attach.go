@@ -29,7 +29,7 @@ func attachCommand(ctx context.Context, shell string) string {
 // before starting the shell, it selects that tab up front and retargets any
 // AttachRetargeter before exec, falling back cleanly if the tab is stale.
 func (s *session) shellAttach() (muxer.Muxer, string) {
-	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
+	ctx, cancel := s.boundedCtx(stateTimeout)
 	defer cancel()
 	q := s.term().muxQuery(false)
 	if q.Shell == "" {

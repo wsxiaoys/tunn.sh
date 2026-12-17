@@ -1368,7 +1368,7 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	// After teardown, the `tunn dial` caller path must fall back to attempting
 	// to spawn an ephemeral `tunn _signal` (which fails here in defaultSignalExec
 	// because the test binary is not named `tunn`).
-	if err := dialcli.WarmSignal(relay); err == nil {
+	if err := dialcli.WarmSignal(rctx, relay); err == nil {
 		t.Fatal("WarmSignal succeeded after teardown; expected fallback spawn attempt")
 	} else if !strings.Contains(err.Error(), "not the tunn client binary") {
 		t.Fatalf("WarmSignal after teardown err = %v, want fallback spawn error", err)

@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -145,7 +146,9 @@ func (s *Server) pushRegistry(sess ssh.Session) (store.PushRegistry, bool) {
 
 func (s *Server) releaseLiveStart(fp string) {
 	if claimer, ok := s.Mesh.Store.(store.LiveStartClaimer); ok {
-		_ = claimer.ReleaseLiveStart(fp)
+		if err := claimer.ReleaseLiveStart(fp); err != nil {
+			slog.Warn("push live start claim release failed", "fp", fp, "err", err)
+		}
 	}
 }
 

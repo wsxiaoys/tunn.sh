@@ -20,6 +20,7 @@ import (
 
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/flock"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 )
@@ -319,16 +320,18 @@ func signalRoundTrip(ctx context.Context, sock string, req proto.SignalReq) (pro
 // WarmSignal ensures the detached signal proxy for relay is running, best
 // effort, and returns. It is what `tunn _signal --warm` and the installers call
 // so the very first resolve/punch after setup is warm.
-func WarmSignal(relay string) error {
-	return (signalClient{}).warm(relay)
+func WarmSignal(ctx context.Context, relay string) error {
+	return (signalClient{}).warm(ctx, relay)
 }
 
-func (c signalClient) warm(relay string) error {
+func (c signalClient) warm(ctx context.Context, relay string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	sock := c.socketPath(relay)
 	if signalDialable(sock) {
 		return nil
 	}
-	ctx := context.Background()
 	if err := c.spawn(ctx, relay, sock); err != nil {
 		return err
 	}
@@ -337,8 +340,11 @@ func (c signalClient) warm(relay string) error {
 
 // spawnSignalProxy starts the detached `tunn _signal` proxy for relay if none is
 // running.
-func spawnSignalProxy(relay, sock string) error {
-	return (signalClient{}).spawn(context.Background(), relay, sock)
+func spawnSignalProxy(ctx context.Context, relay, sock string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return (signalClient{}).spawn(ctx, relay, sock)
 }
 
 // spawn starts the detached `tunn _signal` proxy for relay if none is running.
@@ -349,8 +355,8 @@ func (c signalClient) spawn(ctx context.Context, relay, sock string) error {
 	if _, err := c.ensureDir(); err != nil {
 		return err
 	}
-	if release, ok := tryLock(c.lockPath(relay)); ok {
-		defer release()
+	if guard, err := flock.TryLock(c.lockPath(relay), 0o644); err == nil {
+		defer guard.Release()
 		if signalDialable(sock) {
 			return nil
 		}
@@ -527,12 +533,12 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 	}
 	sockInfo, _ := os.Stat(cfg.Sock)
 	defer func() {
-		release, ok := tryLock(cfg.lockPath())
-		if !ok {
+		guard, err := flock.TryLock(cfg.lockPath(), 0o644)
+		if err != nil {
 			// Another spawner holds the lock and is replacing the socket.
 			return
 		}
-		defer release()
+		defer guard.Release()
 		if sockInfo != nil {
 			curInfo, err := os.Stat(cfg.Sock)
 			if err != nil || !os.SameFile(sockInfo, curInfo) {

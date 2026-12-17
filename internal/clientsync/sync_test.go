@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/internal/flock"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
@@ -188,19 +189,20 @@ func TestDue(t *testing.T) {
 func TestTryLock(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "sync.lock")
-	unlock, ok := tryLock(path)
-	if !ok {
-		t.Fatal("first lock should be acquired")
+	g1, err := flock.TryLock(path, 0o644)
+	if err != nil {
+		t.Fatalf("first lock should be acquired: %v", err)
 	}
-	if _, ok := tryLock(path); ok {
+	if g2, err := flock.TryLock(path, 0o644); err == nil {
+		_ = g2.Release()
 		t.Error("a second concurrent lock must fail")
 	}
-	unlock()
-	unlock2, ok := tryLock(path)
-	if !ok {
-		t.Error("the lock should be acquirable after release")
+	_ = g1.Release()
+	g2, err := flock.TryLock(path, 0o644)
+	if err != nil {
+		t.Errorf("the lock should be acquirable after release: %v", err)
 	}
-	unlock2()
+	_ = g2.Release()
 }
 
 // When a sync holds the lock, Run bows out without touching the relay.
@@ -209,11 +211,11 @@ func TestRunFlockConcurrency(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ran")
 	ssh := []string{testExe(t), syncTestHelperArg + "touch", marker, "--"}
-	unlock, ok := tryLock(filepath.Join(dir, "sync.lock"))
-	if !ok {
-		t.Fatal("lock")
+	guard, err := flock.TryLock(filepath.Join(dir, "sync.lock"), 0o644)
+	if err != nil {
+		t.Fatalf("lock: %v", err)
 	}
-	defer unlock()
+	defer guard.Release()
 	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: ssh}); err != nil {
 		t.Fatalf("Run under a held lock = %v, want nil", err)
 	}

@@ -1,7 +1,6 @@
 package node
 
 import (
-	"context"
 	"syscall"
 	"time"
 
@@ -31,7 +30,7 @@ func (s *session) state() TermState {
 	s.ptmxMu.RLock()
 	defer s.ptmxMu.RUnlock()
 	t := s.term()
-	ctx, cancel := context.WithTimeout(context.Background(), termSampleBudget(t))
+	ctx, cancel := s.boundedCtx(termSampleBudget(t))
 	defer cancel()
 	st, tabsOK := termStateResult(ctx, t)
 	s.mu.Lock()
@@ -88,7 +87,7 @@ func (s *session) focus() error {
 	ps := s.proto
 	s.mu.Unlock()
 	if f, ok := ps.(muxer.ProtoContextFocuser); ok {
-		ctx, cancel := context.WithTimeout(context.Background(), ctrlFocusTimeout)
+		ctx, cancel := s.boundedCtx(ctrlFocusTimeout)
 		defer cancel()
 		return f.FocusContext(ctx)
 	}
@@ -106,7 +105,7 @@ func (s *session) blur() error {
 	ps := s.proto
 	s.mu.Unlock()
 	if f, ok := ps.(muxer.ProtoContextFocuser); ok {
-		ctx, cancel := context.WithTimeout(context.Background(), ctrlFocusTimeout)
+		ctx, cancel := s.boundedCtx(ctrlFocusTimeout)
 		defer cancel()
 		return f.BlurContext(ctx)
 	}
@@ -160,7 +159,7 @@ func (s *session) tabAction(req tabRequest) error {
 	if req.Action == "close" {
 		s.beginClose()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
+	ctx, cancel := s.boundedCtx(stateTimeout)
 	defer cancel()
 	q := s.term().muxQuery(false)
 	next, err := muxer.DoTabAction(ctx, q, req)
