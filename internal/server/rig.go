@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	rigExecPath       = "/v1/ssh/exec"
+	rigExecPath       = "/v1/exec"
 	rigTimestampHdr   = "X-Tunn-Timestamp"
 	rigSignatureHdr   = "X-Tunn-Signature"
 	rigExitCodeHeader = "X-Exit-Code"

@@ -150,7 +150,7 @@ func TestConnectTicketE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. `ssh tunn.sh rig new` delivers a tk_... ticket in POST /v1/ssh/exec.
+	// 1. `ssh tunn.sh rig new` delivers a tk_... ticket in POST /v1/exec.
 	adminClient := dialSSH(t, addr, adminSigner)
 	out, errOut, code := runSSH(t, adminClient, "rig new")
 	if code != 0 || out != "rig ok\n" || errOut != "" {

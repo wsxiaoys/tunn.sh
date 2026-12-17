@@ -146,15 +146,15 @@ func TestRigProxyRoutesAndGuards(t *testing.T) {
 	// Path traversal out of /rig must never reach the upstream.
 	{
 		gotPath = ""
-		req := httptest.NewRequest(http.MethodPost, "https://tunn.sh/rig/../v1/ssh/exec", strings.NewReader(`{}`))
+		req := httptest.NewRequest(http.MethodPost, "https://tunn.sh/rig/../v1/exec", strings.NewReader(`{}`))
 		req.Host = "tunn.sh"
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if gotPath != "" {
-			t.Errorf("POST /rig/../v1/ssh/exec hit upstream (path=%q), want no upstream hit", gotPath)
+			t.Errorf("POST /rig/../v1/exec hit upstream (path=%q), want no upstream hit", gotPath)
 		}
 		if rec.Code == http.StatusOK {
-			t.Errorf("POST /rig/../v1/ssh/exec returned 200, want non-200")
+			t.Errorf("POST /rig/../v1/exec returned 200, want non-200")
 		}
 	}
 }
