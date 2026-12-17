@@ -4,13 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"io"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -497,7 +493,7 @@ mac   offline
 		t.Errorf("plain info must not contain agents: line:\n%s", b.String())
 	}
 
-	rawBytes, err := marshalInfoJSONWithAgents(room, adminMe, online, blobs, nil)
+	rawBytes, err := marshalInfoJSONWithAgents(room, adminMe, online, blobs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -674,69 +670,62 @@ func TestCmdInfoWatch(t *testing.T) {
 	}
 }
 
-func TestClientLabelAndStatus(t *testing.T) {
+func TestClientLabelAndBuildInfoClient(t *testing.T) {
 	t.Parallel()
 	const shaA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	const shaB = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 	cases := []struct {
-		name       string
-		node       mesh.NodeInfo
-		served     string
-		wantStatus string
-		wantLabel  string
+		name      string
+		node      mesh.NodeInfo
+		wantLabel string
+		wantNil   bool
 	}{
 		{
-			name:       "nil_client_never_behind",
-			node:       mesh.NodeInfo{Client: nil},
-			served:     shaA,
-			wantStatus: "unknown",
-			wantLabel:  "unknown",
+			name:      "nil_client",
+			node:      mesh.NodeInfo{Client: nil},
+			wantLabel: "-",
+			wantNil:   true,
 		},
 		{
-			name: "current_with_commit",
+			name:      "empty_client",
+			node:      mesh.NodeInfo{Client: &proto.ClientBuild{}},
+			wantLabel: "-",
+			wantNil:   true,
+		},
+		{
+			name: "with_commit",
 			node: mesh.NodeInfo{
 				Client: &proto.ClientBuild{Commit: "c3ce62f339ca", SHA256: shaA},
 			},
-			served:     shaA,
-			wantStatus: "current",
-			wantLabel:  "c3ce62f339ca (current)",
-		},
-		{
-			name: "behind_with_commit",
-			node: mesh.NodeInfo{
-				Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: shaB},
-			},
-			served:     shaA,
-			wantStatus: "behind",
-			wantLabel:  "9bc0aad12083 (behind)",
+			wantLabel: "c3ce62f339ca",
 		},
 		{
 			name: "no_commit_falls_back_to_sha256_prefix",
 			node: mesh.NodeInfo{
 				Client: &proto.ClientBuild{SHA256: shaB},
 			},
-			served:     shaA,
-			wantStatus: "behind",
-			wantLabel:  "fedcba987654 (behind)",
+			wantLabel: "fedcba987654",
 		},
 		{
-			name: "no_served_sha_is_unknown",
+			name: "no_commit_short_sha256",
 			node: mesh.NodeInfo{
-				Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: shaB},
+				Client: &proto.ClientBuild{SHA256: "abc123"},
 			},
-			served:     "",
-			wantStatus: "unknown",
-			wantLabel:  "9bc0aad12083 (unknown)",
+			wantLabel: "abc123",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := clientStatus(tc.node.Client, tc.served); got != tc.wantStatus {
-				t.Errorf("clientStatus() = %q, want %q", got, tc.wantStatus)
-			}
-			if got := clientLabel(tc.node, tc.served); got != tc.wantLabel {
+			if got := clientLabel(tc.node); got != tc.wantLabel {
 				t.Errorf("clientLabel() = %q, want %q", got, tc.wantLabel)
+			}
+			ic := buildInfoClient(tc.node)
+			if tc.wantNil && ic != nil {
+				t.Errorf("buildInfoClient() = %+v, want nil", ic)
+			}
+			if !tc.wantNil && ic == nil {
+				t.Errorf("buildInfoClient() = nil, want non-nil")
 			}
 		})
 	}
@@ -744,36 +733,25 @@ func TestClientLabelAndStatus(t *testing.T) {
 
 func TestWriteInfoAndJSONClientBuild(t *testing.T) {
 	t.Parallel()
-	// The served sha256 comes from THIS server's own clientSet at render time,
-	// so the fixture serves one real binary from a temp dir.
-	bin := filepath.Join(t.TempDir(), "tunn-linux-amd64")
-	if err := os.WriteFile(bin, []byte("served-client-binary"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	clients, err := loadClientSet("", filepath.Dir(bin))
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256([]byte("served-client-binary"))
-	served := hex.EncodeToString(sum[:])
-	s := &Server{Public: ParsePublic("tunn.sh"), clients: clients}
+	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Device{Name: "admin", Key: "a", Kind: store.KindSSH}
-	cur := store.Node{Name: "box-a", Key: "ka"}
-	behind := store.Node{Name: "box-b", Key: "kb"}
+	boxA := store.Node{Name: "box-a", Key: "ka"}
+	boxB := store.Node{Name: "box-b", Key: "kb"}
 	legacy := store.Node{Name: "box-c", Key: "kc"}
 	off := store.Node{Name: "box-d", Key: "kd"}
-	room := store.Room{ID: "amber-fox-42", Devices: []store.Device{admin}, Nodes: []store.Node{cur, behind, legacy, off}}
+	room := store.Room{ID: "amber-fox-42", Devices: []store.Device{admin}, Nodes: []store.Node{boxA, boxB, legacy, off}}
 	adminMe := store.LookupResult{Room: room, Device: &admin}
 
-	const older = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	const shaA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const shaB = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 	online := []mesh.NodeInfo{
 		{
 			Name: "box-a", Key: "ka", Platform: "linux/amd64",
-			Client: &proto.ClientBuild{Version: "v1.0.0", Commit: "c3ce62f339ca", SHA256: served},
+			Client: &proto.ClientBuild{Version: "v1.0.0", Commit: "c3ce62f339ca", SHA256: shaA},
 		},
 		{
 			Name: "box-b", Key: "kb", Platform: "linux/amd64",
-			Client: &proto.ClientBuild{Commit: "9bc0aad12083", SHA256: older},
+			Client: &proto.ClientBuild{SHA256: shaB},
 		},
 		{
 			Name: "box-c", Key: "kc", Platform: "darwin/arm64",
@@ -784,11 +762,11 @@ func TestWriteInfoAndJSONClientBuild(t *testing.T) {
 	s.writeInfo(&b, room, adminMe, online)
 	want := `room amber-fox-42 · you are admin (3/4 online)
 
-box-a   linux/amd64    c3ce62f339ca (current)      ssh box-a.tunn
+box-a   linux/amd64    c3ce62f339ca      ssh box-a.tunn
 
-box-b   linux/amd64    9bc0aad12083 (behind)       ssh box-b.tunn
+box-b   linux/amd64    fedcba987654      ssh box-b.tunn
 
-box-c   darwin/arm64   unknown                     ssh box-c.tunn
+box-c   darwin/arm64   -                 ssh box-c.tunn
 
 box-d   offline
 `
@@ -800,6 +778,9 @@ box-d   offline
 	if code := s.writeInfoJSON(&b, room, adminMe, online); code != 0 {
 		t.Fatalf("writeInfoJSON = %d", code)
 	}
+	if strings.Contains(b.String(), `"status"`) {
+		t.Errorf("info JSON must not contain status field:\n%s", b.String())
+	}
 	var out infoOutput
 	if err := json.Unmarshal(b.Bytes(), &out); err != nil {
 		t.Fatalf("unmarshal info JSON: %v\n%s", err, b.String())
@@ -808,14 +789,14 @@ box-d   offline
 	for _, n := range out.Nodes {
 		byName[n.Name] = n
 	}
-	if c := byName["box-a"].Client; c == nil || c.Version != "v1.0.0" || c.Commit != "c3ce62f339ca" || c.SHA256 != served || c.Status != "current" {
+	if c := byName["box-a"].Client; c == nil || c.Version != "v1.0.0" || c.Commit != "c3ce62f339ca" || c.SHA256 != shaA {
 		t.Errorf("box-a client = %+v", c)
 	}
-	if c := byName["box-b"].Client; c == nil || c.Commit != "9bc0aad12083" || c.SHA256 != older || c.Status != "behind" {
+	if c := byName["box-b"].Client; c == nil || c.Commit != "" || c.SHA256 != shaB {
 		t.Errorf("box-b client = %+v", c)
 	}
-	if c := byName["box-c"].Client; c == nil || c.Status != "unknown" || c.Commit != "" || c.SHA256 != "" {
-		t.Errorf("box-c client = %+v, want status=unknown only", c)
+	if c := byName["box-c"].Client; c != nil {
+		t.Errorf("legacy box-c client = %+v, want nil", c)
 	}
 	if byName["box-d"].Client != nil {
 		t.Errorf("offline box-d client = %+v, want nil", byName["box-d"].Client)
@@ -865,7 +846,7 @@ func TestInfoRestrictedNode(t *testing.T) {
 	}
 
 	// 2) Restricted node-only caller sees ONLY itself in info --json, with "restricted": true.
-	raw, err := marshalInfoJSONWithAgents(r, sandboxRes, online, nil, nil)
+	raw, err := marshalInfoJSONWithAgents(r, sandboxRes, online, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -878,7 +859,7 @@ func TestInfoRestrictedNode(t *testing.T) {
 	}
 
 	// 3) Admin sees all nodes; restricted is present only on sandbox and omitted on gpu.
-	adminRaw, err := marshalInfoJSONWithAgents(r, adminRes, online, nil, nil)
+	adminRaw, err := marshalInfoJSONWithAgents(r, adminRes, online, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -940,7 +921,7 @@ func TestInfoRestrictedNode(t *testing.T) {
 	if !strings.Contains(textBuf.String(), "sandbox") || !strings.Contains(textBuf.String(), "gpu") {
 		t.Errorf("dual-key restricted node text info should show all nodes, got:\n%s", textBuf.String())
 	}
-	dualRaw, err := marshalInfoJSONWithAgents(rDual, dualRes, online, nil, nil)
+	dualRaw, err := marshalInfoJSONWithAgents(rDual, dualRes, online, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
