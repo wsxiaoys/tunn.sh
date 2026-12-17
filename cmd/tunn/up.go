@@ -423,15 +423,6 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 		return exitErr
 	}
 	actualExitAddr := exitLn.Addr().String()
-	actualExitPort := exitPort
-	if ta, ok := exitLn.Addr().(*net.TCPAddr); ok && ta.Port > 0 {
-		actualExitPort = ta.Port
-	} else if _, portStr, perr := net.SplitHostPort(actualExitAddr); perr == nil {
-		if p, aerr := strconv.Atoi(portStr); aerr == nil && p > 0 {
-			actualExitPort = p
-		}
-	}
-	env.SanitizeSelfProxyEnv(actualPort, actualExitPort)
 	rt.exitAddr = actualExitAddr
 	proxyHandler.SetPACProxyAddr(actualExitAddr)
 
@@ -800,7 +791,6 @@ type deviceStatus struct {
 	Conflicts         []sysproxy.Conflict  `json:"conflicts,omitempty"`
 	Unsupported       bool                 `json:"unsupported,omitempty"`
 	UnsupportedReason string               `json:"unsupported_reason,omitempty"`
-	Rules             string               `json:"rules,omitempty"`
 	Exit              *exitStatus          `json:"exit,omitempty"`
 }
 

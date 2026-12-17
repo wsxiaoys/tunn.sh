@@ -169,12 +169,11 @@ routed (multi-label names like `a.b.tunn` are rejected).
   (`ssh builder.tunn`) to trust its host key before opening it in the
   browser. Otherwise, the proxy returns a `502` diagnostic page explaining how
   to trust it.
-- **Using Clash, Mihomo, Surge, or another proxy manager:** enabling the
-  browser proxy never overwrites an existing system PAC or proxy configuration.
-  When another tool owns the system proxy, `tunn` leaves it untouched and shows
-  copyable rules in the local panel routing `DOMAIN-SUFFIX,tunn,tunn-local` to
-  `127.0.0.1:22879` (or you can point your browser at
-  `http://127.0.0.1:22879/proxy.pac`).
+- **Existing system proxy manager:** enabling the browser proxy never
+  overwrites an existing system PAC or proxy configuration. When another tool
+  owns the system proxy, `tunn` leaves it untouched; configure your proxy or
+  browser to route `*.tunn` through `127.0.0.1:22880` directly (or point your
+  browser at `http://127.0.0.1:22879/proxy.pac`).
 - **Turn it off:** toggle the browser proxy off in the local panel (keeping the
   panel and persistent signal socket running), or run `tunn down` to restore
   only the system PAC settings that `tunn` applied and stop and remove the user
@@ -302,5 +301,5 @@ access, run `tunn disconnect` on the node.
 | SSH warns that a host key changed | Verify the node's host key with the operator before updating your known-hosts entry. Don't disable host-key checking. |
 | Connection works but isn't direct | On your computer, run `tunn netcheck` and `tunn ping builder` to compare routes. `tunn ping --bw builder` also measures throughput. Symmetric NAT can rule out a direct WAN path; using a relay is expected in that case. |
 | Network blocks outbound TCP `:22` | `tunn` probes `:22` and automatically falls back to SSH over WebSocket on `:443`. Set `TUNN_SSH_443=always` to force `:443` without probing, or `TUNN_SSH_443=off` to disable the fallback. |
-| `*.tunn` returns 502 or doesn't resolve | Connect once with `ssh <node>.tunn` in a terminal to trust the node's host key, and verify the remote server is listening on loopback. If another proxy manager (Clash, Mihomo, Surge) owns system PAC, copy the rules shown in the `tunn up` local panel (`http://127.0.0.1:22879/`). |
+| `*.tunn` returns 502 or doesn't resolve | Connect once with `ssh <node>.tunn` in a terminal to trust the node's host key, and verify the remote server is listening on loopback. If another proxy manager owns system PAC, configure your proxy or browser to route `*.tunn` through `127.0.0.1:22880` directly. |
 | `tunn` isn't on `PATH` | Try `~/.cache/tunn.sh/tunn` with the same subcommand. If you installed the dialer and it linked the command into `~/.local/bin`, add that directory to `PATH`. |

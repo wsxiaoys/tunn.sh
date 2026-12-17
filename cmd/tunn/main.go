@@ -46,9 +46,6 @@ import (
 	"os"
 
 	"tunn.sh/internal/buildinfo"
-	"tunn.sh/internal/env"
-	"tunn.sh/internal/exit"
-	"tunn.sh/internal/webproxy"
 )
 
 // Exit codes.
@@ -58,19 +55,7 @@ const (
 )
 
 func main() {
-	sanitizeStartupProxyEnv()
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
-}
-
-// sanitizeStartupProxyEnv strips HTTP_PROXY/HTTPS_PROXY/ALL_PROXY variables
-// pointing at tunn's own local proxy ports before any subcommand or
-// http.DefaultTransport call runs, preventing self-proxy deadlock loops.
-func sanitizeStartupProxyEnv() []string {
-	ports := []int{webproxy.DefaultPort, exit.DefaultMixedPort}
-	if st, ok, err := loadUpState(upStatePath()); err == nil && ok && st.Port > 0 {
-		ports = append(ports, st.Port, upExitPort(st.Port))
-	}
-	return env.SanitizeSelfProxyEnv(ports...)
 }
 
 // run is the whole of main without the os.Exit: it dispatches one subcommand

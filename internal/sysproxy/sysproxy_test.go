@@ -4,53 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 )
-
-// TestFormatRules pins the ready-to-paste Clash and Surge snippets for the
-// fallback path when a system proxy conflict leaves the PAC slot alone.
-func TestFormatRules(t *testing.T) {
-	t.Parallel()
-	got := FormatRules("127.0.0.1", 22879)
-	wants := []string{
-		"{name: tunn-local, type: http, server: 127.0.0.1, port: 22879}",
-		"tunn-local = http, 127.0.0.1, 22879",
-		"PROCESS-NAME,tunn,DIRECT",
-		"DOMAIN,tunn.sh,DIRECT",
-		"DOMAIN-SUFFIX,tunn,tunn-local",
-	}
-	for _, want := range wants {
-		if !strings.Contains(got, want) {
-			t.Errorf("FormatRules missing %q\n---\n%s", want, got)
-		}
-	}
-	for _, rule := range []string{"PROCESS-NAME,tunn,DIRECT", "DOMAIN,tunn.sh,DIRECT", "DOMAIN-SUFFIX,tunn,tunn-local"} {
-		if n := strings.Count(got, rule); n != 2 {
-			t.Errorf("expected rule %q in both snippets, found %d\n---\n%s", rule, n, got)
-		}
-	}
-	// Anti-loopback DIRECT rules must appear above DOMAIN-SUFFIX,tunn,tunn-local in both snippets.
-	clashSection, surgeSection, ok := strings.Cut(got, "Surge:")
-	if !ok {
-		t.Fatalf("FormatRules missing Surge section\n---\n%s", got)
-	}
-	for name, sec := range map[string]string{"Clash": clashSection, "Surge": surgeSection} {
-		procIdx := strings.Index(sec, "PROCESS-NAME,tunn,DIRECT")
-		domIdx := strings.Index(sec, "DOMAIN,tunn.sh,DIRECT")
-		tunnIdx := strings.Index(sec, "DOMAIN-SUFFIX,tunn,tunn-local")
-		if procIdx < 0 || domIdx < 0 || tunnIdx < 0 {
-			t.Errorf("%s section missing expected rules:\n%s", name, sec)
-			continue
-		}
-		if procIdx >= tunnIdx || domIdx >= tunnIdx {
-			t.Errorf("%s section must place DIRECT rules above DOMAIN-SUFFIX,tunn,tunn-local:\n%s", name, sec)
-		}
-	}
-	if !strings.Contains(got, "Clash") || !strings.Contains(got, "Surge") {
-		t.Errorf("FormatRules should label both snippets\n---\n%s", got)
-	}
-}
 
 // TestLoadState covers the three cases callers distinguish: no state (tunn
 // owns nothing), a valid state file, and a corrupt one.
@@ -99,8 +54,8 @@ func TestExecRunnerPinsLocale(t *testing.T) {
 	}
 }
 
-// TestApplyPacOther documents that an unsupported platform is a result, not an
-// error, so the caller can print the fallback rules.
+// TestApplyPacOther documents that an unsupported platform is reported as a
+// structured result rather than an error.
 func TestApplyPacOther(t *testing.T) {
 	t.Parallel()
 	res, err := applyPacOther("freebsd")

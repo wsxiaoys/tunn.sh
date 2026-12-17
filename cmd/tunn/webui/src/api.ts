@@ -49,7 +49,6 @@ export interface DeviceStatus {
   conflicts?: Conflict[];
   unsupported?: boolean;
   unsupported_reason?: string;
-  rules?: string;
   exit?: ExitStatus;
 }
 

@@ -5,8 +5,7 @@
 // GNOME/KDE, and Windows (WinInet Internet Settings registry + refresh), with
 // one hard rule from #290: never overwrite a proxy or PAC that another tool
 // configured. An occupied slot in any service is reported as a Conflict and
-// left untouched; the caller falls back to the printed Clash/Surge rules from
-// FormatRules.
+// left untouched.
 //
 // The package takes its process boundary as an interface (Runner), so every
 // backend is unit-testable on any host — including the macOS and Windows paths,
@@ -14,7 +13,6 @@
 package sysproxy
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
@@ -75,28 +73,6 @@ func RestorePAC(statePath string) (restored, skipped []string, err error) {
 // exists — the "tunn web has not configured anything" case.
 func LoadState(statePath string) (State, bool, error) {
 	return loadState(statePath)
-}
-
-// FormatRules returns ready-to-paste Clash/Mihomo and Surge snippets that route
-// *.tunn at host:port (with anti-loopback DIRECT rules for the tunn binary and
-// tunn.sh relay), for when a conflict left the system PAC slot alone.
-func FormatRules(host string, port int) string {
-	return fmt.Sprintf(`Clash / Mihomo:
-proxies:
-  - {name: tunn-local, type: http, server: %[1]s, port: %[2]d}
-rules:
-  - PROCESS-NAME,tunn,DIRECT
-  - DOMAIN,tunn.sh,DIRECT
-  - DOMAIN-SUFFIX,tunn,tunn-local
-
-Surge:
-[Proxy]
-tunn-local = http, %[1]s, %[2]d
-[Rule]
-PROCESS-NAME,tunn,DIRECT
-DOMAIN,tunn.sh,DIRECT
-DOMAIN-SUFFIX,tunn,tunn-local
-`, host, port)
 }
 
 // applyPAC is the testable core: the platform is selected at runtime, so the

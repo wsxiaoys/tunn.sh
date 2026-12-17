@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"maps"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -140,7 +139,6 @@ type webToggleResp struct {
 	Conflicts         []sysproxy.Conflict `json:"conflicts,omitempty"`
 	Unsupported       bool                `json:"unsupported,omitempty"`
 	UnsupportedReason string              `json:"unsupported_reason,omitempty"`
-	Rules             string              `json:"rules,omitempty"`
 	Restored          []string            `json:"restored,omitempty"`
 	Skipped           []string            `json:"skipped,omitempty"`
 }
@@ -210,10 +208,8 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case res.Unsupported:
 			resp.PACState = "unsupported"
-			resp.Rules = sysproxy.FormatRules("127.0.0.1", rt.exitPort())
 		case len(res.Conflicts) > 0:
 			resp.PACState = "conflict"
-			resp.Rules = sysproxy.FormatRules("127.0.0.1", rt.exitPort())
 		default:
 			resp.PACState = "active"
 		}
@@ -580,15 +576,6 @@ func writeJSONError(w http.ResponseWriter, code int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
-func (rt *upRuntime) exitPort() int {
-	if _, portStr, err := net.SplitHostPort(rt.exitAddr); err == nil {
-		if p, perr := strconv.Atoi(portStr); perr == nil && p > 0 {
-			return p
-		}
-	}
-	return upExitPort(rt.port)
-}
-
 func (rt *upRuntime) deviceStatus() deviceStatus {
 	ds := deviceStatus{
 		Running:  true,
@@ -640,10 +627,8 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 		switch {
 		case res.Unsupported:
 			ds.PACState = "unsupported"
-			ds.Rules = sysproxy.FormatRules("127.0.0.1", rt.exitPort())
 		case len(res.Conflicts) > 0:
 			ds.PACState = "conflict"
-			ds.Rules = sysproxy.FormatRules("127.0.0.1", rt.exitPort())
 		case len(res.Applied) > 0:
 			ds.PACState = "active"
 		default:

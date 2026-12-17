@@ -3,8 +3,8 @@ package sysproxy
 import "fmt"
 
 // applyPacOther reports that system PAC management is not implemented for this
-// platform (Windows, BSD, …). It is never an error: the caller falls back to
-// the printed Clash/Surge rules from FormatRules.
+// platform (Windows, BSD, …). It is never an error: callers report it as
+// unsupported and leave system proxy configuration manual.
 func applyPacOther(goos string) (ApplyResult, error) {
 	return ApplyResult{
 		Unsupported:       true,
