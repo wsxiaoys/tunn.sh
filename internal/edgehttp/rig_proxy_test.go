@@ -30,12 +30,13 @@ func TestRigProxyDisabledByDefault(t *testing.T) {
 }
 
 func TestRigProxyRoutesAndGuards(t *testing.T) {
-	var gotMethod, gotHost, gotPath, gotQuery, gotBody string
+	var gotMethod, gotHost, gotPath, gotQuery, gotBody, gotProto string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
 		gotHost = r.Host
 		gotPath = r.URL.Path
 		gotQuery = r.URL.RawQuery
+		gotProto = r.Header.Get("X-Forwarded-Proto")
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -123,6 +124,37 @@ func TestRigProxyRoutesAndGuards(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusNotFound || gotPath != "" {
 			t.Errorf("GET /other = %d (upstream=%q), want 404 without upstream hit", rec.Code, gotPath)
+		}
+	}
+
+	// X-Forwarded-Proto: https is preserved behind a TLS-terminating proxy (r.TLS == nil).
+	{
+		gotProto = ""
+		req := httptest.NewRequest(http.MethodGet, "http://tunn.sh/rig/pay/abc", nil)
+		req.Host = "tunn.sh"
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /rig/pay/abc with X-Forwarded-Proto: https = %d, want 200", rec.Code)
+		}
+		if gotProto != "https" {
+			t.Errorf("forwarded X-Forwarded-Proto = %q, want https", gotProto)
+		}
+	}
+
+	// Path traversal out of /rig must never reach the upstream.
+	{
+		gotPath = ""
+		req := httptest.NewRequest(http.MethodPost, "https://tunn.sh/rig/../v1/ssh/exec", strings.NewReader(`{}`))
+		req.Host = "tunn.sh"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if gotPath != "" {
+			t.Errorf("POST /rig/../v1/ssh/exec hit upstream (path=%q), want no upstream hit", gotPath)
+		}
+		if rec.Code == http.StatusOK {
+			t.Errorf("POST /rig/../v1/ssh/exec returned 200, want non-200")
 		}
 	}
 }

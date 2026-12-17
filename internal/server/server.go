@@ -175,7 +175,7 @@ func New(cfg Config) (*Server, error) {
 		cfg.AppURL = DefaultAppURL
 	}
 	cfg.AppURL = strings.TrimRight(cfg.AppURL, "/")
-	rigUpstream, err := parseUpstreamURL(cfg.RigUpstream, "rig")
+	rigUpstream, err := parseRigUpstreamURL(cfg.RigUpstream)
 	if err != nil {
 		return nil, err
 	}
@@ -429,6 +429,19 @@ func parseUpstreamURL(raw, name string) (*url.URL, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" {
 		return nil, fmt.Errorf("bad %s upstream %q", name, raw)
 	}
+	return u, nil
+}
+
+func parseRigUpstreamURL(raw string) (*url.URL, error) {
+	u, err := parseUpstreamURL(raw, "rig")
+	if err != nil || u == nil {
+		return u, err
+	}
+	if u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
+		return nil, fmt.Errorf("bad rig upstream %q", raw)
+	}
+	u.Path = ""
+	u.RawPath = ""
 	return u, nil
 }
 

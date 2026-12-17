@@ -45,6 +45,9 @@ func TestRigConfigValidation(t *testing.T) {
 		"https://",
 		"https://user:pass@rig.example",
 		"https://rig.example#frag",
+		"https://rig.example/prefix",
+		"https://rig.example?foo=bar",
+		"https://rig.example/?foo=bar",
 	} {
 		t.Run("bad_url_"+bad, func(t *testing.T) {
 			t.Parallel()
@@ -62,6 +65,18 @@ func TestRigConfigValidation(t *testing.T) {
 			t.Fatalf("New(valid rig config) unexpected err: %v", err)
 		}
 		_ = s.Close()
+	})
+
+	t.Run("trailing_slash_normalized", func(t *testing.T) {
+		t.Parallel()
+		s, err := New(newCfg("https://rig.example/", "secret"))
+		if err != nil {
+			t.Fatalf("New(trailing slash rig config) unexpected err: %v", err)
+		}
+		defer s.Close()
+		if s.rigUpstream.Path != "" {
+			t.Errorf("rigUpstream.Path = %q, want empty", s.rigUpstream.Path)
+		}
 	})
 }
 
@@ -177,6 +192,19 @@ func TestRigSSHConfigured(t *testing.T) {
 		case "internal-error":
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, "upstream exploded\n")
+		case "mid-stream-eof":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, bufrw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = bufrw.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+			_ = bufrw.Flush()
+			_ = conn.Close()
 		}
 	}))
 	t.Cleanup(upstream.Close)
@@ -348,6 +376,48 @@ func TestRigSSHConfigured(t *testing.T) {
 		out, errOut, code := runSSH(t, cl, "rig status")
 		if code != 1 || out != "" || errOut != "upstream exploded\n" {
 			t.Errorf("rig 500 = (%d, %q, %q), want (1, \"\", %q)", code, out, errOut, "upstream exploded\n")
+		}
+	}
+
+	// 200 OK truncated mid-stream -> exit 1 with generic error, no upstream URL leak.
+	{
+		mode.Store("mid-stream-eof")
+		out, errOut, code := runSSH(t, cl, "rig logs")
+		if code != 1 || out != "partial" || !strings.Contains(errOut, "rig stream interrupted") {
+			t.Errorf("rig mid-stream EOF = (%d, %q, %q), want (1, %q, stderr containing %q)", code, out, errOut, "partial", "rig stream interrupted")
+		}
+		if strings.Contains(errOut, upstream.URL) || strings.Contains(errOut, secret) {
+			t.Errorf("mid-stream EOF stderr leaked upstream URL or secret: %q", errOut)
+		}
+	}
+
+	// Trailing slash in RigUpstream still posts to /v1/ssh/exec with valid HMAC.
+	{
+		mode.Store("ok")
+		sSlash := newSSHTestServer(t, Config{
+			RigUpstream: upstream.URL + "/",
+			RigSecret:   secret,
+		})
+		addrSlash := listenSSHTest(t, sSlash, false).Addr().String()
+		slashSigner, slashKey := mintSigner(t)
+		if _, err := sSlash.Mesh.Store.CreateRoom(slashKey); err != nil {
+			t.Fatal(err)
+		}
+		clSlash := dialSSH(t, addrSlash, slashSigner)
+		out, errOut, code := runSSH(t, clSlash, "rig status")
+		if code != 0 || out != "rig stdout\n" || errOut != "" {
+			t.Fatalf("rig with trailing slash = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "rig stdout\n")
+		}
+		if gotPath != "/v1/ssh/exec" {
+			t.Errorf("trailing slash path = %q, want /v1/ssh/exec", gotPath)
+		}
+		bodySum := sha256.Sum256(gotBody)
+		canonical := "POST\n/v1/ssh/exec\n" + gotTS + "\n" + hex.EncodeToString(bodySum[:])
+		mac := hmac.New(sha256.New, []byte(secret))
+		_, _ = mac.Write([]byte(canonical))
+		wantSig := "v1=" + hex.EncodeToString(mac.Sum(nil))
+		if gotSig != wantSig {
+			t.Errorf("trailing slash X-Tunn-Signature = %q, want %q", gotSig, wantSig)
 		}
 	}
 }

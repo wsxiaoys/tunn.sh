@@ -113,7 +113,13 @@ func (s *Server) cmdRig(sess ssh.Session, args []string, res store.LookupResult,
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		_, _ = io.Copy(sess, resp.Body)
+		if _, err := io.Copy(sess, resp.Body); err != nil {
+			slog.Warn("rig upstream stream interrupted", "room", res.Room.ID, "err", err)
+			if sess.Context().Err() == nil {
+				fmt.Fprintln(sess.Stderr(), "tunn.sh: rig stream interrupted")
+			}
+			return 1
+		}
 		if raw := strings.TrimSpace(resp.Trailer.Get(rigExitCodeHeader)); raw != "" {
 			if code, err := strconv.Atoi(raw); err == nil {
 				return code

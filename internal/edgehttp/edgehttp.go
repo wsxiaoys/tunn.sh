@@ -164,6 +164,7 @@ func (s *Server) rigProxy(upstream *url.URL) http.Handler {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(&target)
 			pr.SetXForwarded()
+			pr.Out.Header.Set("X-Forwarded-Proto", requestScheme(pr.In, requestHost(pr.In)))
 		},
 		Transport: &http.Transport{
 			DialContext: (&net.Dialer{
