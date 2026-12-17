@@ -287,8 +287,8 @@ func TestRigSSHConfigured(t *testing.T) {
 		if code != 0 || out != "rig stdout\n" || errOut != "" {
 			t.Fatalf("rig 200 = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "rig stdout\n")
 		}
-		if gotPath != "/v1/ssh/exec" {
-			t.Errorf("path = %q, want /v1/ssh/exec", gotPath)
+		if gotPath != "/v1/exec" {
+			t.Errorf("path = %q, want /v1/exec", gotPath)
 		}
 		tsInt, err := strconv.ParseInt(gotTS, 10, 64)
 		if err != nil {
@@ -298,7 +298,7 @@ func TestRigSSHConfigured(t *testing.T) {
 			t.Errorf("X-Tunn-Timestamp %d too far from now", tsInt)
 		}
 		bodySum := sha256.Sum256(gotBody)
-		canonical := "POST\n/v1/ssh/exec\n" + gotTS + "\n" + hex.EncodeToString(bodySum[:])
+		canonical := "POST\n/v1/exec\n" + gotTS + "\n" + hex.EncodeToString(bodySum[:])
 		mac := hmac.New(sha256.New, []byte(secret))
 		_, _ = mac.Write([]byte(canonical))
 		wantSig := "v1=" + hex.EncodeToString(mac.Sum(nil))
@@ -394,7 +394,7 @@ func TestRigSSHConfigured(t *testing.T) {
 		}
 	}
 
-	// Trailing slash in RigUpstream still posts to /v1/ssh/exec with valid HMAC.
+	// Trailing slash in RigUpstream still posts to /v1/exec with valid HMAC.
 	{
 		mode.Store("ok")
 		sSlash := newSSHTestServer(t, Config{
@@ -411,11 +411,11 @@ func TestRigSSHConfigured(t *testing.T) {
 		if code != 0 || out != "rig stdout\n" || errOut != "" {
 			t.Fatalf("rig with trailing slash = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "rig stdout\n")
 		}
-		if gotPath != "/v1/ssh/exec" {
-			t.Errorf("trailing slash path = %q, want /v1/ssh/exec", gotPath)
+		if gotPath != "/v1/exec" {
+			t.Errorf("trailing slash path = %q, want /v1/exec", gotPath)
 		}
 		bodySum := sha256.Sum256(gotBody)
-		canonical := "POST\n/v1/ssh/exec\n" + gotTS + "\n" + hex.EncodeToString(bodySum[:])
+		canonical := "POST\n/v1/exec\n" + gotTS + "\n" + hex.EncodeToString(bodySum[:])
 		mac := hmac.New(sha256.New, []byte(secret))
 		_, _ = mac.Write([]byte(canonical))
 		wantSig := "v1=" + hex.EncodeToString(mac.Sum(nil))
