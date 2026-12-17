@@ -129,19 +129,16 @@ func startDirectOn(t *testing.T, srv *innerServer, pc net.PacketConn) *directLin
 		log:            io.Discard,
 		pc:             pc,
 		port:           pc.LocalAddr().(*net.UDPAddr).Port,
-		stunCh:         make(chan stun.Datagram, 32),
 		tokens:         newTokenTable(punchTokenTTL, punchTokenMax),
 		relays:         newRelayTable(relayBindLifetime, relaySteadyStateLifetime, relayMaxPairs),
-		punchSeen:      map[string]chan struct{}{},
 		prefaceTimeout: directPrefaceTimeout,
-		stun:           StunConfig{Primary: "off"},
 		closed:         make(chan struct{}),
 	}
+	dl.stun.init(StunConfig{Primary: "off"})
 	if err := dl.startQUIC(pc); err != nil {
 		t.Fatalf("startQUIC: %v", err)
 	}
-	dl.nat = stun.NATDisabled
-	dl.stunPC = stun.NewChanConn(dl.quicTr.WriteTo, dl.quicTr.Conn.LocalAddr, dl.stunCh, dl.closed)
+	dl.stun.pc = stun.NewChanConn(dl.quicTr.WriteTo, dl.quicTr.Conn.LocalAddr, dl.stun.ch, dl.closed)
 	srv.direct = dl
 	ctx, cancel := context.WithCancel(context.Background())
 	go dl.serve(ctx)
@@ -212,7 +209,7 @@ func TestDirectV3UnopenedConnDoesNotBurnToken(t *testing.T) {
 	// Wait until the node's accept goroutine observes the loser's AcceptStream
 	// error; the token must remain valid.
 	eventually(t, 2*time.Second, "node to observe unopened loser close", func() bool {
-		return dl.acceptStreamErrs.Load() >= 1
+		return dl.admission.acceptStreamErrs.Load() >= 1
 	})
 	if !dl.tokens.valid("v3-race") {
 		t.Fatal("unopened rung-3 connection burned the one-time punch token")

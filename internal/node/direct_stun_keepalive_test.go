@@ -107,7 +107,7 @@ func TestStunKeepaliveSteadyStateLightweight(t *testing.T) {
 	// with no concurrent tests or tight timer, so the exact request counts
 	// below are not a function of the CI scheduler.
 	dl.refreshStun(ctx, true)
-	if got := dl.stunRefreshCount.Load(); got != 1 {
+	if got := dl.stun.refreshCount.Load(); got != 1 {
 		t.Fatalf("stunRefreshCount after initial gather = %d, want 1", got)
 	}
 	secondaryAfterGather := secondary.reqs.Load()
@@ -122,10 +122,10 @@ func TestStunKeepaliveSteadyStateLightweight(t *testing.T) {
 		}
 	}
 
-	if got := dl.stunRefreshCount.Load(); got != 1 {
+	if got := dl.stun.refreshCount.Load(); got != 1 {
 		t.Fatalf("stunRefreshCount = %d, want 1 (steady-state ticks must use lightweight keepalive)", got)
 	}
-	if got := dl.stunKeepaliveCount.Load(); got != 3 {
+	if got := dl.stun.keepaliveCount.Load(); got != 3 {
 		t.Fatalf("stunKeepaliveCount = %d, want 3", got)
 	}
 }
@@ -152,13 +152,13 @@ func TestStunKeepaliveMappingChangeTriggersFullRefresh(t *testing.T) {
 	go dl.readNonQUIC(ctx)
 
 	dl.refreshStun(ctx, true)
-	if got := dl.stunRefreshCount.Load(); got != 1 {
+	if got := dl.stun.refreshCount.Load(); got != 1 {
 		t.Fatalf("initial stunRefreshCount = %d, want 1", got)
 	}
 
 	// Steady-state tick with unchanged mapping does not trigger refreshStun.
 	dl.keepaliveStun(ctx)
-	if got := dl.stunRefreshCount.Load(); got != 1 {
+	if got := dl.stun.refreshCount.Load(); got != 1 {
 		t.Fatalf("after unchanged keepalive stunRefreshCount = %d, want 1", got)
 	}
 
@@ -168,12 +168,10 @@ func TestStunKeepaliveMappingChangeTriggersFullRefresh(t *testing.T) {
 	secondary.setMapped(mapped2)
 	dl.keepaliveStun(ctx)
 
-	if got := dl.stunRefreshCount.Load(); got != 2 {
+	if got := dl.stun.refreshCount.Load(); got != 2 {
 		t.Fatalf("after mapping change stunRefreshCount = %d, want 2", got)
 	}
-	dl.mu.Lock()
-	srflx := dl.srflx
-	dl.mu.Unlock()
+	srflx, _ := dl.stun.srflxPair()
 	if srflx == nil || srflx.Port != 41002 {
 		t.Fatalf("srflx = %+v, want port 41002", srflx)
 	}
@@ -200,7 +198,7 @@ func TestStunKeepaliveConsecutiveFailuresTriggersFullRefresh(t *testing.T) {
 	go dl.readNonQUIC(ctx)
 
 	dl.refreshStun(ctx, true)
-	if got := dl.stunRefreshCount.Load(); got != 1 {
+	if got := dl.stun.refreshCount.Load(); got != 1 {
 		t.Fatalf("initial stunRefreshCount = %d, want 1", got)
 	}
 
@@ -212,11 +210,11 @@ func TestStunKeepaliveConsecutiveFailuresTriggersFullRefresh(t *testing.T) {
 	failCtx1, c1 := context.WithTimeout(ctx, 120*time.Millisecond)
 	dl.keepaliveStun(failCtx1)
 	c1()
-	if got := dl.stunRefreshCount.Load(); got != 1 {
+	if got := dl.stun.refreshCount.Load(); got != 1 {
 		t.Fatalf("after 1st failure stunRefreshCount = %d, want 1", got)
 	}
-	if dl.stunKeepaliveFails != 1 {
-		t.Fatalf("stunKeepaliveFails = %d, want 1", dl.stunKeepaliveFails)
+	if dl.stun.keepaliveFails != 1 {
+		t.Fatalf("stunKeepaliveFails = %d, want 1", dl.stun.keepaliveFails)
 	}
 
 	// 2nd consecutive failure: reaches threshold, clears cache and falls back
@@ -224,10 +222,10 @@ func TestStunKeepaliveConsecutiveFailuresTriggersFullRefresh(t *testing.T) {
 	failCtx2, c2 := context.WithTimeout(ctx, 120*time.Millisecond)
 	dl.keepaliveStun(failCtx2)
 	c2()
-	if got := dl.stunRefreshCount.Load(); got != 2 {
+	if got := dl.stun.refreshCount.Load(); got != 2 {
 		t.Fatalf("after 2nd failure stunRefreshCount = %d, want 2", got)
 	}
-	if dl.stunPrimaryV4 != nil {
+	if dl.stun.primaryV4 != nil {
 		t.Fatal("expected stunPrimaryV4 cache cleared after consecutive failures")
 	}
 }
@@ -248,9 +246,9 @@ func TestStunKeepaliveNetmonChangeTriggersFullRefresh(t *testing.T) {
 	}
 	defer dl.Close()
 
-	dl.keepaliveInterval = time.Hour // prevent timer ticks from interfering
+	dl.stun.keepaliveInterval = time.Hour // prevent timer ticks from interfering
 	changes := make(chan netmon.Change, 1)
-	dl.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
+	dl.stun.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
 		return changes, func() {}
 	}
 
@@ -265,19 +263,19 @@ func TestStunKeepaliveNetmonChangeTriggersFullRefresh(t *testing.T) {
 
 	// Wait for initial refreshStun.
 	eventually(t, 2*time.Second, "initial refreshStun", func() bool {
-		return dl.stunRefreshCount.Load() >= 1
+		return dl.stun.refreshCount.Load() >= 1
 	})
 
 	// Trigger a netmon change -> must run full refreshStun.
 	changes <- netmon.Change{Reason: netmon.ReasonIface}
 
 	eventually(t, 2*time.Second, "netmon full refreshStun", func() bool {
-		return dl.stunRefreshCount.Load() >= 2
+		return dl.stun.refreshCount.Load() >= 2
 	})
 	cancel()
 	<-loopDone
 
-	if got := dl.stunRefreshCount.Load(); got != 2 {
+	if got := dl.stun.refreshCount.Load(); got != 2 {
 		t.Fatalf("stunRefreshCount after netmon change = %d, want 2", got)
 	}
 }
@@ -389,8 +387,8 @@ func TestNetworkChangedPublishesImmediatelyAndRefreshesStunAsync(t *testing.T) {
 		t.Fatal("timed out waiting for async STUN refresh publish")
 	}
 
-	dl.cancelStunRefresh()
-	dl.stunWG.Wait()
+	dl.stun.cancelRefresh()
+	dl.stun.wg.Wait()
 }
 
 // TestNetworkChangedRapidEventsCancelPriorStunRefresh verifies that rapid
@@ -413,9 +411,9 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 	}
 	defer dl.Close()
 
-	dl.keepaliveInterval = time.Hour
+	dl.stun.keepaliveInterval = time.Hour
 	changes := make(chan netmon.Change, 16)
-	dl.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
+	dl.stun.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
 		return changes, func() {}
 	}
 
@@ -461,7 +459,7 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 
 	// Wait for initial gather.
 	eventually(t, 2*time.Second, "initial gather", func() bool {
-		return dl.stunRefreshCount.Load() >= 1
+		return dl.stun.refreshCount.Load() >= 1
 	})
 
 	// Blackhole STUN while firing several rapid network changes, then switch to
@@ -520,24 +518,22 @@ func TestStunKeepaliveSilentPrimaryFallsBackToConsensusSecondary(t *testing.T) {
 	go dl.readNonQUIC(ctx)
 
 	dl.refreshStun(ctx, true)
-	if got := dl.stunRefreshCount.Load(); got != 1 {
+	if got := dl.stun.refreshCount.Load(); got != 1 {
 		t.Fatalf("stunRefreshCount after initial gather = %d, want 1", got)
 	}
-	dl.mu.Lock()
-	nat := dl.nat
-	srflx := dl.srflx
-	dl.mu.Unlock()
+	nat := dl.natClass()
+	srflx, _ := dl.stun.srflxPair()
 	if nat != stun.NATCone {
 		t.Fatalf("nat = %q, want %q", nat, stun.NATCone)
 	}
 	if srflx == nil || srflx.Host != "198.51.100.40" || srflx.Port != 44000 {
 		t.Fatalf("srflx = %+v, want 198.51.100.40:44000", srflx)
 	}
-	if dl.stunLastV4Mapped != mapped {
-		t.Fatalf("stunLastV4Mapped = %v, want %v", dl.stunLastV4Mapped, mapped)
+	if dl.stun.lastV4Mapped != mapped {
+		t.Fatalf("stunLastV4Mapped = %v, want %v", dl.stun.lastV4Mapped, mapped)
 	}
-	if dl.stunPrimaryV4 == nil || dl.stunPrimaryV4.String() != sec1.addr {
-		t.Fatalf("stunPrimaryV4 = %v, want consensus secondary %s", dl.stunPrimaryV4, sec1.addr)
+	if dl.stun.primaryV4 == nil || dl.stun.primaryV4.String() != sec1.addr {
+		t.Fatalf("stunPrimaryV4 = %v, want consensus secondary %s", dl.stun.primaryV4, sec1.addr)
 	}
 
 	primaryAfterGather := primary.reqs.Load()
@@ -557,10 +553,10 @@ func TestStunKeepaliveSilentPrimaryFallsBackToConsensusSecondary(t *testing.T) {
 	if got := sec1.reqs.Load(); got != sec1AfterGather+3 {
 		t.Fatalf("sec1 requests after 3 keepalives = %d, want %d", got, sec1AfterGather+3)
 	}
-	if got := dl.stunRefreshCount.Load(); got != 1 {
+	if got := dl.stun.refreshCount.Load(); got != 1 {
 		t.Fatalf("stunRefreshCount = %d, want 1 (steady-state keepalive must not re-refresh)", got)
 	}
-	if got := dl.stunKeepaliveCount.Load(); got != 3 {
+	if got := dl.stun.keepaliveCount.Load(); got != 3 {
 		t.Fatalf("stunKeepaliveCount = %d, want 3", got)
 	}
 }
