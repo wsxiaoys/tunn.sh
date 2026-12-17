@@ -438,6 +438,17 @@ func (m *directMesh) sshEnv(home, target, cmd string, extraEnv []string) result 
 		// cleanup instead of holding its socket for the default 4h.
 		"XDG_RUNTIME_DIR="+m.runtimeDir(),
 		"TUNN_SIGNAL_IDLE=60s",
+		// The caller's ssh config maps the relay name `tunn.sh` to the
+		// in-process edge on 127.0.0.1. The client's SSH-over-:443 auto
+		// fallback probes the *public* relay host tunn.sh:22 (ignoring the ssh
+		// config's HostName) with a 750ms timeout, and when that probe loses a
+		// cold/slow lookup it points `ssh signal` and `ssh -W` at the real
+		// wss://tunn.sh:443 instead of the edge under test. The signal proxy's
+		// punch then fails (signal: unavailable), the dial falls back to the
+		// legacy relay, and the harness reads a spliced ssh session. Disable
+		// the :443 fallback: this harness always reaches its relay through the
+		// config's loopback mapping.
+		"TUNN_SSH_443=off",
 	)
 	env = append(env, extraEnv...)
 	c.Env = env
@@ -534,10 +545,6 @@ func TestDirectMultiEdge(t *testing.T) {
 		}
 		return false
 	})
-
-	// Give the local QUIC handshake enough headroom under -race / loaded CI
-	// runners so DefaultHeadStart (150ms) does not escalate to the relay splice.
-	t.Setenv("TUNN_HEAD_START", "2s")
 
 	home := m.callerHome(dialProxy())
 	// LiveStreams().SplicedOut is a live counter that returns to 0 once a

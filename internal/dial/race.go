@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"net/netip"
-	"os"
 	"time"
 
 	"tunn.sh/internal/env"
@@ -448,17 +447,9 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	}
 }
 
-// headStart returns the LAN head start duration before escalating to WAN or
-// relay: Config.HeadStart takes precedence, then the TUNN_HEAD_START test/CI
-// env seam (positive Go duration), then DefaultHeadStart.
 func (r *runner) headStart() time.Duration {
 	if r.cfg.HeadStart > 0 {
 		return r.cfg.HeadStart
-	}
-	if raw := os.Getenv("TUNN_HEAD_START"); raw != "" {
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			return d
-		}
 	}
 	return DefaultHeadStart
 }
