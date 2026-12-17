@@ -7,6 +7,7 @@ import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
+import 'package:tunn_app/features/push/data/kv_live_activity_preferences.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
@@ -340,7 +341,7 @@ void main() {
         pushService: pushService,
         relayClient: NoopPushRelayClient(),
         roomController: h.controller,
-        kvStore: MemoryKvStore(),
+        preferences: KvLiveActivityPreferences(MemoryKvStore()),
       );
       addTearDown(liveActivityController.dispose);
       final workspace = TerminalWorkspaceController(
@@ -402,7 +403,7 @@ void main() {
           pushService: pushService,
           relayClient: NoopPushRelayClient(),
           roomController: h.controller,
-          kvStore: MemoryKvStore(),
+          preferences: KvLiveActivityPreferences(MemoryKvStore()),
         );
         addTearDown(liveActivityController.dispose);
         final workspace = TerminalWorkspaceController(

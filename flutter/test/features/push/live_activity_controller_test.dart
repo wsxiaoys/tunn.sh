@@ -6,6 +6,7 @@ import 'package:tunn_app/app/app_resume_coordinator.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/push/data/kv_live_activity_preferences.dart';
 import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
@@ -328,7 +329,7 @@ void main() {
         pushService: pushService,
         relayClient: relayClient,
         roomController: roomController,
-        kvStore: kvStore,
+        preferences: KvLiveActivityPreferences(kvStore),
       );
     });
 
@@ -507,7 +508,7 @@ void main() {
         pushService: androidPush,
         relayClient: relayClient,
         roomController: roomController,
-        kvStore: MemoryKvStore(),
+        preferences: KvLiveActivityPreferences(MemoryKvStore()),
       );
       addTearDown(() {
         androidController.dispose();
@@ -722,7 +723,7 @@ void main() {
         pushService: pushService,
         relayClient: gatedRelayClient,
         roomController: roomController,
-        kvStore: MemoryKvStore(),
+        preferences: KvLiveActivityPreferences(MemoryKvStore()),
       );
       addTearDown(serialController.dispose);
 
@@ -836,7 +837,7 @@ void main() {
         pushService: gatedPush,
         relayClient: relayClient,
         roomController: roomController,
-        kvStore: kvStore,
+        preferences: KvLiveActivityPreferences(kvStore),
       );
       addTearDown(() {
         gatedController.dispose();
@@ -903,7 +904,7 @@ void main() {
         pushService: androidPush,
         relayClient: relayClient,
         roomController: roomController,
-        kvStore: MemoryKvStore(),
+        preferences: KvLiveActivityPreferences(MemoryKvStore()),
       );
       addTearDown(() {
         androidController.dispose();
@@ -933,7 +934,7 @@ void main() {
         pushService: pushService,
         relayClient: flakyRelayClient,
         roomController: roomController,
-        kvStore: MemoryKvStore(),
+        preferences: KvLiveActivityPreferences(MemoryKvStore()),
       );
       addTearDown(flakyController.dispose);
 
@@ -993,7 +994,7 @@ void main() {
         pushService: gatedPush,
         relayClient: gatedRelayClient,
         roomController: roomController,
-        kvStore: MemoryKvStore(),
+        preferences: KvLiveActivityPreferences(MemoryKvStore()),
       );
       addTearDown(() {
         gatedController.dispose();
@@ -1118,7 +1119,7 @@ void main() {
         pushService: gatedPush,
         relayClient: relayClient,
         roomController: roomController,
-        kvStore: kvStore,
+        preferences: KvLiveActivityPreferences(kvStore),
       );
       addTearDown(() {
         gatedController.dispose();

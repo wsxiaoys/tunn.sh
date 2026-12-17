@@ -5,7 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/shell_navigation_coordinator.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
+import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/features/alerts/domain/agent_alert_event.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';

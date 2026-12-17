@@ -8,6 +8,7 @@ import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/features/push/data/kv_live_activity_preferences.dart';
 import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
@@ -69,7 +70,7 @@ void main() {
         pushService: pushService,
         relayClient: relayClient,
         roomController: roomController,
-        kvStore: MemoryKvStore(),
+        preferences: KvLiveActivityPreferences(MemoryKvStore()),
       );
       addTearDown(() {
         controller.dispose();
@@ -165,7 +166,7 @@ void main() {
         pushService: pushService,
         relayClient: relayClient,
         roomController: roomController,
-        kvStore: MemoryKvStore(),
+        preferences: KvLiveActivityPreferences(MemoryKvStore()),
       );
       addTearDown(() {
         controller.dispose();
@@ -268,7 +269,7 @@ void main() {
         pushService: pushService,
         relayClient: relayClient,
         roomController: roomController,
-        kvStore: MemoryKvStore(),
+        preferences: KvLiveActivityPreferences(MemoryKvStore()),
       );
       addTearDown(() {
         controller.dispose();

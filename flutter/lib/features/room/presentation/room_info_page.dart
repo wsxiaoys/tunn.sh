@@ -3,9 +3,9 @@ import 'dart:collection';
 
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
+import 'package:tunn_app/features/room/domain/dial_probe.dart';
 import 'package:tunn_app/features/room/domain/dial_recorder.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/netcheck_result.dart';
@@ -47,7 +47,7 @@ class RoomInfoPage extends StatefulWidget {
     required this.netcheckProbe,
     required this.pingProbe,
     this.debugLogStore,
-    this.tunnDial,
+    this.dialProbe,
     this.onSubmitDialRecorderFeedback,
     this.relayHostKey = '',
     this.maxConcurrentPings = defaultMaxConcurrentPings,
@@ -68,8 +68,8 @@ class RoomInfoPage extends StatefulWidget {
   /// store when omitted so standalone callers and tests stay self-contained.
   final DebugLogStore? debugLogStore;
 
-  /// Optional embedded dial engine used by the Dial recorder mode.
-  final TunnDial? tunnDial;
+  /// Optional embedded dial probe used by the Dial recorder mode.
+  final DialProbe? dialProbe;
 
   /// Optional feedback submitter used by the Dial recorder mode.
   final DialRecorderFeedbackSubmitter? onSubmitDialRecorderFeedback;
@@ -139,7 +139,7 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
           palette: widget.palette,
           netcheckProbe: widget.netcheckProbe,
           pingProbe: widget.pingProbe,
-          tunnDial: widget.tunnDial,
+          dialProbe: widget.dialProbe,
           debugLogStore: _debugLogStore,
           onSubmitFeedback: widget.onSubmitDialRecorderFeedback,
           relayHostKey: widget.relayHostKey,

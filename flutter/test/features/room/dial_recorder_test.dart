@@ -5,12 +5,13 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/dial_recorder_feedback.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
+import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
+import 'package:tunn_app/features/room/data/tunn_dial_probe.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/room/domain/dial_recorder.dart';
 import 'package:tunn_app/features/room/domain/ping_result.dart';
@@ -161,7 +162,7 @@ _createRecorder({
     roomController: room,
     netcheckProbe: netcheckProbe,
     pingProbe: pingProbe,
-    tunnDial: tunnDial,
+    dialProbe: TunnDialProbe(tunnDial),
     debugLogStore: store,
     onSubmitFeedback: withFeedbackSubmitter
         ? _feedbackSubmitter(
@@ -1108,7 +1109,7 @@ void main() {
               roomController: roomController,
               netcheckProbe: FakeNetcheckProbe(),
               pingProbe: _defaultPingProbe(),
-              tunnDial: tunnDial,
+              dialProbe: TunnDialProbe(tunnDial),
               debugLogStore: debugLogStore,
               onSubmitFeedback: _feedbackSubmitter(feedbackService),
               setWakelock: (_) async {},
