@@ -4,10 +4,18 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/quic-go/quic-go"
 )
+
+type exitTransport struct {
+	tr *quic.Transport
+	pc net.PacketConn
+}
 
 // ExitConn owns a live DirectALPNExit ("tunn-exit/1") QUIC connection
 // together with its underlying UDP/QUIC transports (direct and Geneve
@@ -18,24 +26,95 @@ type ExitConn struct {
 	PathKind string
 
 	closeOnce sync.Once
+	closeErr  error
+	closed    atomic.Bool
 	closeFn   func() error
+
+	newSocket      func() (net.PacketConn, error)
+	migrateTimeout time.Duration
+	remoteAddr     net.Addr
+
+	trMu            sync.Mutex
+	trClosed        bool
+	activeLocalAddr string
+	transports      []exitTransport
+
+	migMu     sync.Mutex
+	migClosed bool
+	migCancel context.CancelFunc
+	migDone   chan struct{}
+
+	autoMu      sync.Mutex
+	autoStarted bool
+	autoCancel  context.CancelFunc
+	autoDone    chan struct{}
 }
 
-// Close closes the QUIC connection and unconditionally tears down the
-// underlying UDP/QUIC transports (tr, relayTr, genevePC, pc, udpCancel)
-// before returning. Safe to call multiple times.
+// closeCore performs the idempotent shutdown of ExitConn without waiting on
+// autoDone, so it is safe to call from the auto-migrate goroutine itself
+// (fail-fast close on roam failure) as well as from Close.
+func (e *ExitConn) closeCore() error {
+	e.closeOnce.Do(func() {
+		e.closed.Store(true)
+
+		e.autoMu.Lock()
+		autoCancel := e.autoCancel
+		e.autoMu.Unlock()
+		if autoCancel != nil {
+			autoCancel()
+		}
+
+		e.migMu.Lock()
+		e.migClosed = true
+		migCancel := e.migCancel
+		migDone := e.migDone
+		e.migMu.Unlock()
+		if migCancel != nil {
+			migCancel()
+		}
+
+		if e.closeFn != nil {
+			e.closeErr = e.closeFn()
+		} else if e.Conn != nil {
+			e.closeErr = e.Conn.CloseWithError(0, "")
+		}
+
+		if migDone != nil {
+			<-migDone
+		}
+
+		e.trMu.Lock()
+		e.trClosed = true
+		transports := e.transports
+		e.transports = nil
+		e.trMu.Unlock()
+
+		for _, t := range transports {
+			if t.tr != nil {
+				_ = t.tr.Close()
+			}
+			if t.pc != nil {
+				_ = t.pc.Close()
+			}
+		}
+	})
+	return e.closeErr
+}
+
+// Close closes the QUIC connection, stops any auto-migration goroutine, and
+// unconditionally tears down all underlying UDP/QUIC transports (initial and
+// migrated/retired) before returning. Safe to call multiple times.
 func (e *ExitConn) Close() error {
 	if e == nil {
 		return nil
 	}
-	var err error
-	e.closeOnce.Do(func() {
-		if e.closeFn != nil {
-			err = e.closeFn()
-		} else if e.Conn != nil {
-			err = e.Conn.CloseWithError(0, "")
-		}
-	})
+	err := e.closeCore()
+	e.autoMu.Lock()
+	autoDone := e.autoDone
+	e.autoMu.Unlock()
+	if autoDone != nil {
+		<-autoDone
+	}
 	return err
 }
 
@@ -105,9 +184,17 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 	ru := r.retireActiveUDPBundle(w.qconn)
 	handedOff = true
 	qconn := w.qconn
+	var initLocalAddr string
+	if la := qconn.LocalAddr(); la != nil {
+		initLocalAddr = la.String()
+	}
 	return &ExitConn{
-		Conn:     qconn,
-		PathKind: w.kind,
+		Conn:            qconn,
+		PathKind:        w.kind,
+		newSocket:       cfg.newSocket,
+		migrateTimeout:  cfg.ActiveMigrateTimeout,
+		remoteAddr:      qconn.RemoteAddr(),
+		activeLocalAddr: initLocalAddr,
 		closeFn: func() error {
 			cerr := qconn.CloseWithError(0, "")
 			if ru != nil {

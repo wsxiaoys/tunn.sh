@@ -1,0 +1,328 @@
+package dial
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/netmon"
+)
+
+// ExitMigrateConfig configures automatic active QUIC connection migration on an
+// ExitConn in response to network roam/wake events.
+type ExitMigrateConfig struct {
+	// RoamCh receives network change / host wake events (for example from a
+	// shared netmon.Subscribe). When nil, StartAutoMigrate is a no-op.
+	RoamCh <-chan netmon.Change
+
+	// OnMigrated is invoked after a successful 1-RTT path.Switch() with the
+	// measured probe RTT. Optional.
+	OnMigrated func(probeRTT time.Duration)
+
+	// OnFailed is invoked when a roam-triggered migration fails or the remote
+	// address is no longer reachable on the host's current local interfaces.
+	// Optional.
+	OnFailed func(err error)
+
+	// CloseOnRoamFail, when true, closes the ExitConn immediately when a roam
+	// event finds the remote unreachable or the 1-RTT probe fails, so upper
+	// layers (such as exit.Client) lazily redial immediately instead of waiting
+	// for QUIC idle timeout.
+	CloseOnRoamFail bool
+
+	// Timeout overrides the 1-RTT path probe deadline when > 0.
+	Timeout time.Duration
+
+	// Log receives optional debug log lines.
+	Log io.Writer
+
+	// Test seams.
+	localAddrsFn func() []netiface.Addr
+	remoteAddrFn func() net.Addr
+}
+
+func (c *ExitMigrateConfig) localAddrs() []netiface.Addr {
+	if c != nil && c.localAddrsFn != nil {
+		return c.localAddrsFn()
+	}
+	return netiface.ListMonitor()
+}
+
+func (e *ExitConn) migratable() bool {
+	return e != nil && e.Conn != nil && (e.PathKind == "direct" || e.PathKind == "direct-wan")
+}
+
+func (e *ExitConn) bindSocket() (net.PacketConn, error) {
+	if e.newSocket != nil {
+		return e.newSocket()
+	}
+	return bindDefaultUDP()
+}
+
+func (e *ExitConn) trackTransport(tr *quic.Transport, pc net.PacketConn) {
+	if tr == nil && pc == nil {
+		return
+	}
+	e.trMu.Lock()
+	if e.trClosed {
+		e.trMu.Unlock()
+		if tr != nil {
+			_ = tr.Close()
+		}
+		if pc != nil {
+			_ = pc.Close()
+		}
+		return
+	}
+	e.transports = append(e.transports, exitTransport{tr: tr, pc: pc})
+	e.trMu.Unlock()
+}
+
+// MigrateNow performs a single 1-RTT QUIC active connection migration
+// (bind -> AddPath -> Probe -> Switch) on a direct or direct-wan ExitConn.
+//
+// For non-migratable paths (such as peer-relay) or once the retired UDP socket
+// cap (maxRetiredUDP) has been reached, MigrateNow is a clean no-op returning
+// (0, false, nil).
+//
+// Concurrent calls are serialized: a newer call preempts any in-flight probe,
+// waits for it to retire its transport cleanly, and then runs its own probe.
+func (e *ExitConn) MigrateNow(ctx context.Context) (time.Duration, bool, error) {
+	if !e.migratable() {
+		return 0, false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	if !quicConnReadyForMigrate(e.Conn) {
+		if err := e.Conn.Context().Err(); err != nil {
+			return 0, false, err
+		}
+		return 0, false, errConnNotReady
+	}
+
+	var (
+		mctx    context.Context
+		mcancel context.CancelFunc
+		done    chan struct{}
+	)
+	for {
+		e.migMu.Lock()
+		if e.migClosed {
+			e.migMu.Unlock()
+			if err := e.Conn.Context().Err(); err != nil {
+				return 0, false, err
+			}
+			return 0, false, context.Canceled
+		}
+		if e.migDone != nil {
+			prevCancel := e.migCancel
+			prevDone := e.migDone
+			e.migMu.Unlock()
+			if prevCancel != nil {
+				prevCancel()
+			}
+			select {
+			case <-prevDone:
+			case <-ctx.Done():
+				return 0, false, ctx.Err()
+			}
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			e.migMu.Unlock()
+			return 0, false, err
+		}
+		mctx, mcancel = context.WithCancel(ctx)
+		done = make(chan struct{})
+		e.migCancel = mcancel
+		e.migDone = done
+		e.migMu.Unlock()
+		break
+	}
+	defer func() {
+		e.migMu.Lock()
+		if e.migDone == done {
+			e.migCancel = nil
+			e.migDone = nil
+		}
+		e.migMu.Unlock()
+		mcancel()
+		close(done)
+	}()
+
+	e.trMu.Lock()
+	closed := e.trClosed
+	retiredCount := len(e.transports)
+	curLocalAddr := e.activeLocalAddr
+	e.trMu.Unlock()
+	if closed {
+		return 0, false, context.Canceled
+	}
+	if retiredCount >= maxRetiredUDP {
+		return 0, false, nil
+	}
+
+	e.migMu.Lock()
+	timeout := e.migrateTimeout
+	e.migMu.Unlock()
+
+	res := probeAndSwitchQUICPath(mctx, e.Conn, quicMigrateOpts{
+		bind:             e.bindSocket,
+		currentLocalAddr: curLocalAddr,
+		timeout:          quicActiveMigrateTimeout(e.Conn, timeout, 0),
+		retire:           e.trackTransport,
+	})
+	if res.status != quicMigrateSuccess {
+		return 0, false, res.err
+	}
+	if res.newPC != nil && res.newPC.LocalAddr() != nil {
+		e.trMu.Lock()
+		e.activeLocalAddr = res.newPC.LocalAddr().String()
+		e.trMu.Unlock()
+	}
+	e.trackTransport(res.newTR, res.newPC)
+	return res.probeRTT, true, nil
+}
+
+// StartAutoMigrate starts a background goroutine that listens on cfg.RoamCh and
+// runs 1-RTT active QUIC migration on each network change/wake event.
+//
+// It is a clean no-op for non-migratable paths (such as peer-relay), when
+// cfg.RoamCh is nil, when ExitConn is already closed, or if StartAutoMigrate
+// was already called on this ExitConn. Calling ExitConn.Close() stops the
+// goroutine and waits for it to exit cleanly.
+func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) {
+	if !e.migratable() || cfg.RoamCh == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg.Timeout > 0 {
+		e.migMu.Lock()
+		e.migrateTimeout = cfg.Timeout
+		e.migMu.Unlock()
+	}
+
+	e.autoMu.Lock()
+	if e.autoStarted || e.closed.Load() {
+		e.autoMu.Unlock()
+		return
+	}
+	autoCtx, autoCancel := context.WithCancel(ctx)
+	autoDone := make(chan struct{})
+	e.autoStarted = true
+	e.autoCancel = autoCancel
+	e.autoDone = autoDone
+	e.autoMu.Unlock()
+
+	go func() {
+		defer close(autoDone)
+		defer autoCancel()
+
+		type migrateOutcome struct {
+			seq      uint64
+			probeRTT time.Duration
+			ok       bool
+			err      error
+		}
+		var (
+			seq       uint64
+			inFlight  bool
+			inCancel  context.CancelFunc
+			outcomeCh = make(chan migrateOutcome, 1)
+		)
+		cancelInFlight := func() {
+			if inCancel != nil {
+				inCancel()
+				inCancel = nil
+			}
+		}
+		defer cancelInFlight()
+
+		for {
+			select {
+			case <-autoCtx.Done():
+				return
+			case <-e.Conn.Context().Done():
+				return
+			case res := <-outcomeCh:
+				if res.seq != seq {
+					continue
+				}
+				inFlight = false
+				inCancel = nil
+				if res.ok {
+					if cfg.OnMigrated != nil {
+						cfg.OnMigrated(res.probeRTT)
+					}
+					continue
+				}
+				if res.err == nil {
+					// Cap reached or skipped cleanly; keep connection open.
+					continue
+				}
+				if autoCtx.Err() != nil || e.Conn.Context().Err() != nil {
+					return
+				}
+				if cfg.OnFailed != nil {
+					cfg.OnFailed(res.err)
+				}
+				if cfg.CloseOnRoamFail {
+					_ = e.closeCore()
+					return
+				}
+			case ev, ok := <-cfg.RoamCh:
+				if !ok {
+					return
+				}
+				if inFlight {
+					seq++
+					cancelInFlight()
+					inFlight = false
+				}
+
+				remote := e.remoteAddr
+				if remote == nil {
+					remote = e.Conn.RemoteAddr()
+				}
+				if cfg.remoteAddrFn != nil {
+					remote = cfg.remoteAddrFn()
+				}
+				if !remoteAddrReachableForMigrate(remote, cfg.localAddrs()) {
+					err := fmt.Errorf("dial: exit remote %v unreachable after roam (%s)", remote, ev.Reason)
+					if cfg.OnFailed != nil {
+						cfg.OnFailed(err)
+					}
+					if cfg.CloseOnRoamFail {
+						_ = e.closeCore()
+						return
+					}
+					continue
+				}
+
+				seq++
+				mySeq := seq
+				inFlight = true
+				pctx, pcancel := context.WithCancel(autoCtx)
+				inCancel = pcancel
+				go func(pctx context.Context, mySeq uint64) {
+					rtt, migrated, err := e.MigrateNow(pctx)
+					select {
+					case outcomeCh <- migrateOutcome{seq: mySeq, probeRTT: rtt, ok: migrated, err: err}:
+					case <-autoCtx.Done():
+					}
+				}(pctx, mySeq)
+			}
+		}
+	}()
+}
