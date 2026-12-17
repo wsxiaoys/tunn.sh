@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go"
+
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
@@ -233,9 +235,16 @@ func TestExitConnPeerRelaySkipsMigration(t *testing.T) {
 	var called atomic.Bool
 	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
 		RoamCh:          roamCh,
+		EnablePortHop:   true,
+		PortHopInterval: 5 * time.Millisecond,
 		CloseOnRoamFail: true,
 		OnMigrated:      func(time.Duration) { called.Store(true) },
+		OnPortHopped:    func(time.Duration, time.Duration) { called.Store(true) },
 		OnFailed:        func(error) { called.Store(true) },
+		statsFn: func() quic.ConnectionStats {
+			called.Store(true)
+			return quic.ConnectionStats{}
+		},
 	})
 	roamCh <- netmon.Change{Reason: netmon.ReasonIface}
 	if err := ec.Close(); err != nil {
@@ -495,5 +504,390 @@ func TestExitConnConcurrentCloseAndAutoMigrateLifecycle(t *testing.T) {
 		Timeout: 1 * time.Nanosecond,
 	})
 
+	pool.assertAllClosed(t)
+}
+
+type fakeExitStats struct {
+	mu      sync.Mutex
+	sent    uint64
+	lost    uint64
+	rtt     time.Duration
+	degrade bool
+	ticks   atomic.Int64
+}
+
+func (f *fakeExitStats) setDegraded(degrade bool, rtt time.Duration) {
+	f.mu.Lock()
+	f.degrade = degrade
+	f.rtt = rtt
+	f.mu.Unlock()
+}
+
+func (f *fakeExitStats) stats() quic.ConnectionStats {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := f.ticks.Add(1)
+	// First call is startup anchor (no traffic yet).
+	if n > 1 && f.degrade {
+		f.sent += 20
+		f.lost += 10 // 50% severe loss
+	}
+	return quic.ConnectionStats{
+		PacketsSent: f.sent,
+		PacketsLost: f.lost,
+		SmoothedRTT: f.rtt,
+		LatestRTT:   f.rtt,
+	}
+}
+
+type exitFakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *exitFakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *exitFakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+func TestExitConnPortHopOnSustainedDegradation(t *testing.T) {
+	t.Parallel()
+	pool := &exitSockPool{}
+	ec, stopSrv := dialTrackedExitDirect(t, "exit-porthop-ok-12345", pool, 2*time.Second)
+	defer stopSrv()
+	defer ec.Close()
+
+	assertQUICStreamEcho(t, ec.Conn, "before-porthop")
+	assertQUICDatagramEcho(t, ec.Conn, "dg-before-porthop")
+
+	stats := &fakeExitStats{rtt: 350 * time.Millisecond, degrade: true}
+	migratedCh := make(chan time.Duration, 2)
+	hoppedCh := make(chan [2]time.Duration, 2)
+	var failedCnt atomic.Int32
+
+	// RoamCh is nil to verify EnablePortHop works standalone.
+	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+		EnablePortHop:   true,
+		PortHopInterval: 5 * time.Millisecond,
+		PortHopCooldown: time.Hour,
+		CloseOnRoamFail: true,
+		OnMigrated: func(probeRTT time.Duration) {
+			migratedCh <- probeRTT
+		},
+		OnPortHopped: func(probeRTT, prevRTT time.Duration) {
+			stats.setDegraded(false, probeRTT)
+			hoppedCh <- [2]time.Duration{probeRTT, prevRTT}
+		},
+		OnFailed: func(error) {
+			failedCnt.Add(1)
+		},
+		statsFn: stats.stats,
+	})
+
+	select {
+	case rtt := <-migratedCh:
+		if rtt <= 0 {
+			t.Fatalf("OnMigrated rtt = %v, want > 0", rtt)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnMigrated from port hop")
+	}
+
+	select {
+	case pair := <-hoppedCh:
+		if pair[0] <= 0 || pair[1] != 350*time.Millisecond {
+			t.Fatalf("OnPortHopped = (probe=%v, prev=%v), want (>0, 350ms)", pair[0], pair[1])
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnPortHopped")
+	}
+
+	if failedCnt.Load() != 0 {
+		t.Fatalf("OnFailed called %d times, want 0", failedCnt.Load())
+	}
+	if pool.count() != 2 {
+		t.Fatalf("sockets bound = %d, want 2", pool.count())
+	}
+	if pool.get(0).isClosed() {
+		t.Fatal("initial socket #0 closed while ExitConn is still alive")
+	}
+
+	assertQUICStreamEcho(t, ec.Conn, "after-porthop")
+	assertQUICDatagramEcho(t, ec.Conn, "dg-after-porthop")
+	if pool.get(1).writes.Load() == 0 || pool.get(1).reads.Load() == 0 {
+		t.Fatalf("socket #1 writes=%d reads=%d, want >0 both", pool.get(1).writes.Load(), pool.get(1).reads.Load())
+	}
+
+	if err := ec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	pool.assertAllClosed(t)
+}
+
+func TestExitConnPortHopRejectAndFailKeepAliveWithBudgetAndCooldown(t *testing.T) {
+	t.Parallel()
+	// Socket #1 succeeds probe (will be gate-rejected); socket #2 is blackholed (probe fails).
+	sock2Bound := make(chan struct{})
+	pool := &exitSockPool{
+		bhAt: map[int]bool{2: true},
+		onBound: func(idx int, _ *trackingPacketConn) {
+			if idx == 2 {
+				close(sock2Bound)
+			}
+		},
+	}
+	ec, stopSrv := dialTrackedExitDirect(t, "exit-porthop-rej-1234", pool, 150*time.Millisecond)
+	defer stopSrv()
+	defer ec.Close()
+
+	clk := &exitFakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	stats := &fakeExitStats{rtt: 400 * time.Millisecond, degrade: true}
+
+	gateRejectedCh := make(chan struct{}, 4)
+	var migratedCnt, failedCnt atomic.Int32
+
+	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+		EnablePortHop:   true,
+		PortHopInterval: 5 * time.Millisecond,
+		PortHopCooldown: 60 * time.Second,
+		PortHopMaxHops:  2,
+		Timeout:         150 * time.Millisecond,
+		CloseOnRoamFail: true,
+		OnMigrated: func(time.Duration) {
+			migratedCnt.Add(1)
+		},
+		OnFailed: func(error) {
+			failedCnt.Add(1)
+		},
+		statsFn: stats.stats,
+		nowFn:   clk.Now,
+		portHopGateFn: func(curRTT, probeRTT time.Duration, lossRate float64) bool {
+			gateRejectedCh <- struct{}{}
+			return false
+		},
+	})
+
+	// Attempt #1: gate rejects.
+	select {
+	case <-gateRejectedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first port-hop gate evaluation")
+	}
+
+	// Wait a few ticks while inside cooldown and verify no second socket is bound.
+	ticksAtReject := stats.ticks.Load()
+	deadline := time.Now().Add(2 * time.Second)
+	for stats.ticks.Load() < ticksAtReject+5 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for post-reject ticks during cooldown")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if pool.count() != 2 {
+		t.Fatalf("sockets during cooldown = %d, want 2 (initial + rejected #1)", pool.count())
+	}
+	// ExitConn must remain alive and functional after gate rejection.
+	assertQUICStreamEcho(t, ec.Conn, "alive-after-gate-reject")
+	assertQUICDatagramEcho(t, ec.Conn, "dg-after-gate-reject")
+
+	// Advance fake clock past cooldown -> Attempt #2 runs on blackholed socket #2 and fails.
+	clk.Advance(61 * time.Second)
+	select {
+	case <-sock2Bound:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second port-hop attempt after cooldown")
+	}
+
+	// Wait for the 150ms probe timeout on socket #2 to finish and a few more ticks to pass.
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		// Once attempt #2 finishes, ticks resume advancing; advance clock past cooldown
+		// to also verify PortHopMaxHops=2 prevents any attempt #3.
+		if pool.count() == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected pool.count()==3, got %d", pool.count())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Wait until ticks advance past probe timeout completion, then advance clock again.
+	time.Sleep(250 * time.Millisecond)
+	clk.Advance(61 * time.Second)
+	ticksAfterBudget := stats.ticks.Load()
+	deadline = time.Now().Add(2 * time.Second)
+	for stats.ticks.Load() < ticksAfterBudget+5 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for ticks after budget exhaustion")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if pool.count() != 3 {
+		t.Fatalf("sockets after PortHopMaxHops=2 = %d, want 3 (no 3rd hop)", pool.count())
+	}
+	if migratedCnt.Load() != 0 {
+		t.Fatalf("OnMigrated called %d times, want 0", migratedCnt.Load())
+	}
+	if failedCnt.Load() != 0 {
+		t.Fatalf("OnFailed called %d times, want 0", failedCnt.Load())
+	}
+	if ec.Conn.Context().Err() != nil {
+		t.Fatalf("ExitConn closed on port-hop failure: %v", ec.Conn.Context().Err())
+	}
+
+	// ExitConn must STILL carry traffic cleanly after both gate rejection and probe failure.
+	assertQUICStreamEcho(t, ec.Conn, "alive-after-probe-fail")
+	assertQUICDatagramEcho(t, ec.Conn, "dg-after-probe-fail")
+
+	if err := ec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	pool.assertAllClosed(t)
+}
+
+func TestExitConnRoamPreemptsPortHopAndResetsBudget(t *testing.T) {
+	t.Parallel()
+	sock1Bound := make(chan struct{})
+	// Socket #1 (port-hop #1) is blackholed (stalls 5s probe).
+	// Socket #2 (roam) works.
+	// Socket #3 (post-roam port-hop) works.
+	pool := &exitSockPool{
+		bhAt: map[int]bool{1: true},
+		onBound: func(idx int, _ *trackingPacketConn) {
+			if idx == 1 {
+				close(sock1Bound)
+			}
+		},
+	}
+	ec, stopSrv := dialTrackedExitDirect(t, "exit-roam-preempt-hop", pool, 5*time.Second)
+	defer stopSrv()
+	defer ec.Close()
+
+	clk := &exitFakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	stats := &fakeExitStats{rtt: 400 * time.Millisecond, degrade: true}
+	roamCh := make(chan netmon.Change, 2)
+	migratedCh := make(chan time.Duration, 4)
+	hoppedCh := make(chan time.Duration, 4)
+	var failedCnt atomic.Int32
+
+	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+		RoamCh:          roamCh,
+		EnablePortHop:   true,
+		PortHopInterval: 5 * time.Millisecond,
+		PortHopCooldown: 10 * time.Minute,
+		PortHopMaxHops:  1,
+		Timeout:         5 * time.Second,
+		CloseOnRoamFail: true,
+		OnMigrated: func(rtt time.Duration) {
+			migratedCh <- rtt
+		},
+		OnPortHopped: func(probeRTT, _ time.Duration) {
+			stats.setDegraded(false, probeRTT)
+			hoppedCh <- probeRTT
+		},
+		OnFailed: func(error) {
+			failedCnt.Add(1)
+		},
+		statsFn: stats.stats,
+		nowFn:   clk.Now,
+	})
+
+	// Wait for port-hop #1 to bind blackholed socket #1 and stall.
+	select {
+	case <-sock1Bound:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stalled port-hop socket #1")
+	}
+
+	// Roam arrives and must preempt stalled port-hop #1 immediately (well before 5s).
+	start := time.Now()
+	roamCh <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "wifi->5g"}
+	select {
+	case rtt := <-migratedCh:
+		if rtt <= 0 {
+			t.Fatalf("roam OnMigrated rtt = %v, want > 0", rtt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("roam did not preempt stalled 5s port-hop in time")
+	}
+	if elapsed := time.Since(start); elapsed >= 3*time.Second {
+		t.Fatalf("roam preemption took %v, want << 5s", elapsed)
+	}
+	if failedCnt.Load() != 0 {
+		t.Fatalf("OnFailed called %d times, want 0", failedCnt.Load())
+	}
+
+	// Because the preempted port-hop did NOT burn the budget (PortHopMaxHops=1)
+	// and the successful roam reset budget + cooldown, sustained degradation now
+	// triggers a fresh port-hop on socket #3 without advancing the 10-minute clock.
+	select {
+	case hopRTT := <-hoppedCh:
+		if hopRTT <= 0 {
+			t.Fatalf("post-roam OnPortHopped rtt = %v, want > 0", hopRTT)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for post-roam port-hop (budget/cooldown was not preserved/reset)")
+	}
+	select {
+	case migRTT := <-migratedCh:
+		if migRTT <= 0 {
+			t.Fatalf("post-roam port-hop OnMigrated rtt = %v, want > 0", migRTT)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnMigrated from post-roam port-hop")
+	}
+
+	if pool.count() != 4 {
+		t.Fatalf("sockets bound = %d, want 4 (init #0, preempted #1, roam #2, hop #3)", pool.count())
+	}
+	assertQUICStreamEcho(t, ec.Conn, "alive-after-roam-and-hop")
+	assertQUICDatagramEcho(t, ec.Conn, "dg-after-roam-and-hop")
+
+	if err := ec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	pool.assertAllClosed(t)
+}
+
+func TestExitConnConcurrentCloseAndPortHopLifecycle(t *testing.T) {
+	t.Parallel()
+	sock1Bound := make(chan struct{})
+	pool := &exitSockPool{
+		bhAt: map[int]bool{1: true},
+		onBound: func(idx int, _ *trackingPacketConn) {
+			if idx == 1 {
+				close(sock1Bound)
+			}
+		},
+	}
+	ec, stopSrv := dialTrackedExitDirect(t, "exit-close-hop-race-1", pool, 5*time.Second)
+	defer stopSrv()
+
+	stats := &fakeExitStats{rtt: 400 * time.Millisecond, degrade: true}
+	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+		EnablePortHop:   true,
+		PortHopInterval: 5 * time.Millisecond,
+		Timeout:         5 * time.Second,
+		statsFn:         stats.stats,
+	})
+
+	// Wait until port-hop probe is actively in-flight on socket #1, then Close().
+	select {
+	case <-sock1Bound:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for port-hop socket #1")
+	}
+
+	if err := ec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 	pool.assertAllClosed(t)
 }

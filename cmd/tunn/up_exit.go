@@ -150,6 +150,7 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 			ec.StartAutoMigrate(ec.Conn.Context(), dial.ExitMigrateConfig{
 				RoamCh:          roamCh,
 				CloseOnRoamFail: true,
+				EnablePortHop:   env.Bool("TUNN_EXIT_PORT_HOP", true),
 				OnMigrated: func(probeRTT time.Duration) {
 					sess.SetPathKind(ec.PathKind)
 					fmt.Fprintf(logw, "tunn up: exit QUIC migrated in %s (%s)\n", probeRTT.Round(time.Millisecond), ec.PathKind)
