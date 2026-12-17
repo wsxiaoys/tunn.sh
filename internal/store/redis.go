@@ -46,6 +46,8 @@ type Redis struct {
 	// new revision (closed for CloseRoom): the edge's Cache, which does not
 	// hear its own edge's events.
 	committed func(r Room, closed bool)
+	// roomIDGen overrides randomRoomID in tests.
+	roomIDGen func() string
 }
 
 const (
@@ -180,7 +182,7 @@ func (s *Redis) publishRoomChanged(ctx context.Context, p redis.Pipeliner, id st
 // Warnings is always empty: rooms are validated as they are written.
 func (s *Redis) Warnings() []string { return nil }
 
-// getRoom reads room id; ErrNoRoom when it does not exist.
+// getRoom reads active room id; ErrNoRoom when it does not exist or is closed.
 func getRoom(ctx context.Context, c redis.Cmdable, id string) (*Room, error) {
 	b, err := c.Get(ctx, redisRoomKey(id)).Bytes()
 	if errors.Is(err, redis.Nil) {
@@ -189,7 +191,14 @@ func getRoom(ctx context.Context, c redis.Cmdable, id string) (*Room, error) {
 	if err != nil {
 		return nil, err
 	}
-	return decodeRedisRoom(id, b)
+	r, err := decodeRedisRoom(id, b)
+	if err != nil {
+		return nil, err
+	}
+	if r.ClosedAt != nil {
+		return nil, ErrNoRoom
+	}
+	return r, nil
 }
 
 // decodeRedisRoom decodes the tunn:room:<id> value b.
@@ -422,6 +431,13 @@ func writeRoom[T any](s *Redis, ctx context.Context, roomID, lookupKey string, f
 	return out, nil
 }
 
+func (s *Redis) nextRoomID() string {
+	if s.roomIDGen != nil {
+		return s.roomIDGen()
+	}
+	return randomRoomID()
+}
+
 // CreateRoom creates a new room with keyLine as its first device, named
 // after the key comment if there is one.
 func (s *Redis) CreateRoom(keyLine string) (Room, error) {
@@ -432,8 +448,8 @@ func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 	comment := KeyComment(keyLine)
 	ctx, cancel := redisCtx()
 	defer cancel()
-	for {
-		id := randomRoomID()
+	for range maxRoomIDAttempts {
+		id := s.nextRoomID()
 		var r Room
 		err := s.txn(ctx, func(tx *redis.Tx) error {
 			if owner, err := keyRoom(ctx, tx, key); err != nil {
@@ -457,6 +473,7 @@ func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 		}
 		return r, nil
 	}
+	return Room{}, fmt.Errorf("store: could not allocate unique room id after %d attempts", maxRoomIDAttempts)
 }
 
 // AddDevice authorizes a device key (KindSSH or KindApp) in room.
@@ -562,8 +579,9 @@ func (s *Redis) EnrollNode(roomID, keyLine string) (Node, error) {
 	}, redisRoomKey(roomID), redisKeyKey(in.key))
 }
 
-// CloseRoom deletes a room and frees all of its keys; the closed room is
-// returned at the revision of its close.
+// CloseRoom tombstones a room and frees all of its keys; the closed room is
+// returned at the revision of its close. The tombstone stays at
+// tunn:room:<id> so CreateRoom never reuses the ID.
 func (s *Redis) CloseRoom(roomID string) (Room, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
@@ -573,10 +591,13 @@ func (s *Redis) CloseRoom(roomID string) (Room, error) {
 		if err != nil {
 			return err
 		}
+		var tombstone Room
 		var delta roomDelta
-		closed, delta = r.close()
+		closed, tombstone, delta = r.close(time.Now().UTC())
 		_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
-			p.Del(ctx, redisRoomKey(roomID))
+			if err := setRoom(ctx, p, &tombstone); err != nil {
+				return err
+			}
 			for _, k := range delta.release {
 				p.Del(ctx, redisKeyKey(k))
 			}

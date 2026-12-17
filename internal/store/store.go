@@ -118,10 +118,11 @@ func NormalizeNote(s string) string {
 // Room is a membership and access boundary. Devices and Nodes are kept sorted
 // by Name at all times.
 type Room struct {
-	ID      string    `json:"id"`
-	Created time.Time `json:"created"`
-	Devices []Device  `json:"devices"`
-	Nodes   []Node    `json:"nodes"`
+	ID       string     `json:"id"`
+	Created  time.Time  `json:"created"`
+	ClosedAt *time.Time `json:"closed_at,omitempty"`
+	Devices  []Device   `json:"devices"`
+	Nodes    []Node     `json:"nodes"`
 	// Rev is the room's revision: every committed change advances it by one,
 	// so a new room is at 1. A room stored without one reads as 0.
 	Rev uint64 `json:"rev"`
@@ -190,6 +191,10 @@ func (r Room) clone() Room {
 	c := r
 	c.Devices = slices.Clone(r.Devices)
 	c.Nodes = slices.Clone(r.Nodes)
+	if r.ClosedAt != nil {
+		t := *r.ClosedAt
+		c.ClosedAt = &t
+	}
 	return c
 }
 
@@ -331,9 +336,13 @@ type LiveStartClaimer interface {
 type Local struct {
 	dir string
 
-	mu    sync.Mutex
-	rooms map[string]*Room
-	byKey map[string]string // normalized key → room id
+	mu     sync.Mutex
+	rooms  map[string]*Room
+	closed map[string]struct{} // tombstoned room IDs; never reused
+	byKey  map[string]string   // normalized key → room id
+
+	// roomIDGen overrides randomRoomID in tests.
+	roomIDGen func() string
 
 	warnings []string
 }
@@ -345,7 +354,12 @@ func RoomFile(id string) string { return "room-" + id + ".json" }
 
 // Open loads every room-<id>.json in dir, creating dir if needed.
 func Open(dir string) (Store, error) {
-	s := &Local{dir: dir, rooms: map[string]*Room{}, byKey: map[string]string{}}
+	s := &Local{
+		dir:    dir,
+		rooms:  map[string]*Room{},
+		closed: map[string]struct{}{},
+		byKey:  map[string]string{},
+	}
 	if dir == "" {
 		return s, nil
 	}
@@ -368,6 +382,10 @@ func Open(dir string) (Store, error) {
 		}
 		if !roomIDRE.MatchString(r.ID) || filepath.Base(path) != RoomFile(r.ID) {
 			return nil, fmt.Errorf("%s: room id %q does not match the file name", path, r.ID)
+		}
+		if r.ClosedAt != nil {
+			s.closed[r.ID] = struct{}{}
+			continue
 		}
 		devices := r.Devices[:0]
 		for _, d := range r.Devices {
@@ -509,6 +527,13 @@ func mutateLocal[T any](s *Local, roomID, lookupKey string, fn func(r *Room, key
 	return out, nil
 }
 
+func (s *Local) nextRoomID() string {
+	if s.roomIDGen != nil {
+		return s.roomIDGen()
+	}
+	return randomRoomID()
+}
+
 // CreateRoom creates a new room with keyLine as its first device, named
 // after the key comment if there is one.
 func (s *Local) CreateRoom(keyLine string) (Room, error) {
@@ -522,11 +547,19 @@ func (s *Local) CreateRoom(keyLine string) (Room, error) {
 		return Room{}, ErrRoomCreated
 	}
 	var id string
-	for {
-		id = randomRoomID()
-		if _, taken := s.rooms[id]; !taken {
-			break
+	for range maxRoomIDAttempts {
+		cand := s.nextRoomID()
+		if _, taken := s.rooms[cand]; taken {
+			continue
 		}
+		if _, closed := s.closed[cand]; closed {
+			continue
+		}
+		id = cand
+		break
+	}
+	if id == "" {
+		return Room{}, fmt.Errorf("store: could not allocate unique room id after %d attempts", maxRoomIDAttempts)
 	}
 	r := newRoom(id, key, KeyComment(keyLine), time.Now().UTC())
 	s.rooms[id] = &r
@@ -624,8 +657,9 @@ func (s *Local) EnrollNode(roomID, keyLine string) (Node, error) {
 	})
 }
 
-// CloseRoom deletes a room and frees all of its keys; the closed room is
-// returned at the revision of its close.
+// CloseRoom tombstones a room and frees all of its keys; the closed room is
+// returned at the revision of its close. Its ID is permanently reserved and
+// will not be reused by CreateRoom.
 func (s *Local) CloseRoom(roomID string) (Room, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -633,17 +667,14 @@ func (s *Local) CloseRoom(roomID string) (Room, error) {
 	if !ok {
 		return Room{}, ErrNoRoom
 	}
-	closed, delta := r.close()
+	closed, tombstone, delta := r.close(time.Now().UTC())
+	if err := s.writeLocked(&tombstone); err != nil {
+		return Room{}, err
+	}
 	delete(s.rooms, roomID)
+	s.closed[roomID] = struct{}{}
 	for _, k := range delta.release {
 		delete(s.byKey, k)
-	}
-	if err := s.removeLocked(roomID); err != nil {
-		s.rooms[roomID] = r
-		for _, k := range delta.release {
-			s.byKey[k] = roomID
-		}
-		return Room{}, err
 	}
 	return closed, nil
 }
@@ -693,21 +724,59 @@ func encodeRoom(r *Room) ([]byte, error) {
 	return append(b, '\n'), nil
 }
 
-// removeLocked deletes a room's file. Caller holds s.mu.
-func (s *Local) removeLocked(id string) error {
-	if s.dir == "" {
-		return nil
-	}
-	err := os.Remove(filepath.Join(s.dir, RoomFile(id)))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
-}
+const (
+	// roomIDBase32 is the 32-character lowercase Crockford base32 alphabet
+	// (excludes i, l, o, u) used for the 6-character suffix of Room.ID.
+	roomIDBase32 = "0123456789abcdefghjkmnpqrstvwxyz"
+	// maxRoomIDAttempts bounds CreateRoom's retries when a generated ID
+	// collides with an existing or tombstoned room.
+	maxRoomIDAttempts = 32
+)
 
 var (
-	adjectives = []string{"amber", "brisk", "calm", "dusky", "eager", "fuzzy", "gentle", "hazy", "icy", "jolly", "keen", "lucky", "misty", "nimble", "olive", "plucky", "quiet", "rusty", "sunny", "tidy", "witty"}
-	animals    = []string{"otter", "badger", "crane", "dingo", "egret", "ferret", "gecko", "heron", "ibis", "koala", "lemur", "marmot", "newt", "ocelot", "panda", "quokka", "raven", "stoat", "tapir", "walrus", "yak"}
+	// 128 adjectives × 128 animals × 32^6 base32 = 2^44 possible room IDs.
+	adjectives = []string{
+		// Original 21
+		"amber", "brisk", "calm", "dusky", "eager", "fuzzy", "gentle", "hazy",
+		"icy", "jolly", "keen", "lucky", "misty", "nimble", "olive", "plucky",
+		"quiet", "rusty", "sunny", "tidy", "witty",
+		// Added 107
+		"agile", "airy", "alert", "alpine", "ample", "apt", "arctic", "arid",
+		"ashen", "astute", "auburn", "azure", "balmy", "bold", "bouncy", "brave",
+		"breezy", "bright", "broad", "bronze", "bubbly", "candid", "cheery", "chilly",
+		"civic", "clean", "clear", "clever", "cloudy", "cobalt", "cool", "copper",
+		"coral", "cosmic", "cozy", "crisp", "dapper", "daring", "deft", "dense",
+		"dewy", "direct", "droll", "dry", "earthy", "easy", "even", "fair",
+		"fancy", "fast", "festive", "fierce", "fine", "firm", "fleet", "floral",
+		"fluent", "fond", "frank", "fresh", "frosty", "genial", "gilded", "glad",
+		"gleaming", "glossy", "golden", "good", "grand", "green", "gusty", "hale",
+		"handy", "happy", "hardy", "hearty", "honest", "humble", "indigo", "ivory",
+		"jade", "jaunty", "jovial", "joyful", "kind", "kindly", "lavish", "leafy",
+		"light", "lilac", "limber", "lively", "lofty", "loyal", "lucid", "lush",
+		"mellow", "merry", "mild", "minty", "modest", "mossy", "neat", "noble",
+		"peppy", "perky", "swift",
+	}
+	animals = []string{
+		// Original 21
+		"otter", "badger", "crane", "dingo", "egret", "ferret", "gecko", "heron",
+		"ibis", "koala", "lemur", "marmot", "newt", "ocelot", "panda", "quokka",
+		"raven", "stoat", "tapir", "walrus", "yak",
+		// Added 107
+		"alpaca", "ant", "ape", "avocet", "bat", "bear", "beaver", "bee",
+		"beetle", "bison", "bobcat", "bongo", "camel", "canary", "caribou", "cat",
+		"cheetah", "cicada", "civet", "clam", "cobra", "cod", "condor", "cougar",
+		"coyote", "crab", "cricket", "crow", "cuckoo", "curlew", "deer", "dolphin",
+		"donkey", "dove", "duck", "dugong", "eagle", "eel", "eland", "elk",
+		"emu", "ermine", "falcon", "finch", "fox", "frog", "gannet", "gazelle",
+		"gerbil", "gibbon", "giraffe", "gnat", "gnu", "goat", "goose", "gopher",
+		"grouse", "gull", "hamster", "hare", "hawk", "hornet", "horse", "hound",
+		"hyena", "hyrax", "ibex", "iguana", "impala", "jackal", "jaguar", "jay",
+		"jerboa", "kestrel", "kiwi", "kudu", "lapwing", "lark", "leopard", "lion",
+		"lizard", "llama", "lobster", "locust", "loon", "loris", "lynx", "macaw",
+		"magpie", "mallard", "manatee", "mantis", "marten", "meerkat", "mink", "minnow",
+		"mole", "moose", "moth", "mouse", "mule", "muskrat", "narwhal", "osprey",
+		"owl", "puffin", "zebra",
+	}
 )
 
 func randomRoomID() string {
@@ -715,6 +784,10 @@ func randomRoomID() string {
 		n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(xs))))
 		return xs[n.Int64()]
 	}
-	n, _ := rand.Int(rand.Reader, big.NewInt(100))
-	return fmt.Sprintf("%s-%s-%02d", pick(adjectives), pick(animals), n.Int64())
+	var suffix [6]byte
+	_, _ = rand.Read(suffix[:])
+	for i, b := range suffix {
+		suffix[i] = roomIDBase32[b&31]
+	}
+	return fmt.Sprintf("%s-%s-%s", pick(adjectives), pick(animals), suffix)
 }
