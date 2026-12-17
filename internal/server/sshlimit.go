@@ -21,7 +21,7 @@ const (
 
 	// Pre-handshake TCP connection limits for the SSH front door.
 	defaultSSHMaxConns      = 1024
-	defaultSSHMaxConnsPerIP = 8
+	defaultSSHMaxConnsPerIP = 32
 	defaultSSHRatePerIP     = rate.Limit(4) // 4 new connections/sec per IP bucket
 	defaultSSHBurstPerIP    = 8
 	defaultSSHMaxIPs        = 16384
