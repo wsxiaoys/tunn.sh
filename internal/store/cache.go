@@ -235,7 +235,11 @@ func (c *Cache) fetchMoved(ids []string, had map[string]uint64) (map[string]*Roo
 			if err != nil {
 				return nil, err
 			}
-			out[id] = r
+			if r.ClosedAt != nil {
+				out[id] = nil
+			} else {
+				out[id] = r
+			}
 		}
 	}
 	return out, nil
@@ -293,7 +297,7 @@ func (c *Cache) cachedRev(id string) uint64 {
 // which revalidation cannot tell from a closed room. It is cached from its
 // next change on.
 func (c *Cache) put(r Room) {
-	if r.Rev == 0 || r.Rev < c.floor[r.ID] {
+	if r.Rev == 0 || r.ClosedAt != nil || r.Rev < c.floor[r.ID] {
 		return
 	}
 	if e, ok := c.rooms[r.ID]; ok {

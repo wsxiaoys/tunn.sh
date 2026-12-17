@@ -7,6 +7,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -96,8 +98,22 @@ func TestRoomLifecycle(t *testing.T) {
 	if _, err := s2.CloseRoom(room.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, RoomFile(room.ID))); !os.IsNotExist(err) {
-		t.Fatalf("closed room's file still exists: %v", err)
+	if _, err := s2.CloseRoom(room.ID); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("closing twice: %v", err)
+	}
+	rawClosed, err := os.ReadFile(filepath.Join(dir, RoomFile(room.ID)))
+	if err != nil {
+		t.Fatalf("tombstone file missing: %v", err)
+	}
+	var tomb Room
+	if err := json.Unmarshal(rawClosed, &tomb); err != nil {
+		t.Fatalf("unmarshal tombstone: %v", err)
+	}
+	if tomb.ClosedAt == nil || len(tomb.Devices) != 0 || len(tomb.Nodes) != 0 {
+		t.Fatalf("unexpected tombstone contents: %+v", tomb)
+	}
+	if _, ok, _ := s2.Room(room.ID); ok {
+		t.Fatal("closed room still found via Room")
 	}
 	if _, ok, _ := s2.Lookup(owner); ok {
 		t.Fatal("closed room's key still found")
@@ -581,5 +597,198 @@ func TestAddAppDeviceOnNodeOnlyKeyRejected(t *testing.T) {
 	res, ok, err := s.Lookup(nodeKey)
 	if err != nil || !ok || !res.IsDevice() || !res.IsNode() || res.Device.Kind != KindSSH {
 		t.Fatalf("Lookup(nodeKey) = (%+v, %v, %v), want IsDevice && IsNode && KindSSH", res, ok, err)
+	}
+}
+
+func TestRoomIDWordlistsAndFormat(t *testing.T) {
+	t.Parallel()
+	wordRE := regexp.MustCompile(`^[a-z]{3,8}$`)
+
+	checkList := func(name string, words []string, required []string) {
+		t.Helper()
+		if len(words) != 128 {
+			t.Fatalf("%s has %d words, want 128", name, len(words))
+		}
+		seen := make(map[string]struct{}, len(words))
+		for _, w := range words {
+			if !wordRE.MatchString(w) {
+				t.Errorf("%s contains invalid word %q (want ^[a-z]{3,8}$)", name, w)
+			}
+			if _, dup := seen[w]; dup {
+				t.Errorf("%s contains duplicate word %q", name, w)
+			}
+			seen[w] = struct{}{}
+		}
+		for _, req := range required {
+			if _, ok := seen[req]; !ok {
+				t.Errorf("%s missing legacy word %q", name, req)
+			}
+		}
+	}
+
+	checkList("adjectives", adjectives, []string{
+		"amber", "brisk", "calm", "dusky", "eager", "fuzzy", "gentle", "hazy",
+		"icy", "jolly", "keen", "lucky", "misty", "nimble", "olive", "plucky",
+		"quiet", "rusty", "sunny", "tidy", "witty",
+	})
+	checkList("animals", animals, []string{
+		"otter", "badger", "crane", "dingo", "egret", "ferret", "gecko", "heron",
+		"ibis", "koala", "lemur", "marmot", "newt", "ocelot", "panda", "quokka",
+		"raven", "stoat", "tapir", "walrus", "yak",
+	})
+
+	if len(roomIDBase32) != 32 {
+		t.Fatalf("roomIDBase32 len = %d, want 32", len(roomIDBase32))
+	}
+	for _, forbidden := range "ilou" {
+		if strings.ContainsRune(roomIDBase32, forbidden) {
+			t.Errorf("roomIDBase32 must exclude %q", forbidden)
+		}
+	}
+
+	// roomIDRE accepts both legacy 2-digit IDs and new 6-char base32 IDs.
+	for _, id := range []string{"hazy-gecko-59", "hazy-gecko-7k3m9p"} {
+		if !roomIDRE.MatchString(id) {
+			t.Errorf("roomIDRE rejected %q", id)
+		}
+	}
+
+	newIDRE := regexp.MustCompile(`^[a-z]{3,8}-[a-z]{3,8}-[0-9a-hjkmnp-tv-z]{6}$`)
+	for range 200 {
+		id := randomRoomID()
+		if !roomIDRE.MatchString(id) {
+			t.Fatalf("randomRoomID %q does not match roomIDRE", id)
+		}
+		if !newIDRE.MatchString(id) {
+			t.Fatalf("randomRoomID %q does not match <adj>-<animal>-<6 base32>", id)
+		}
+		parts := strings.Split(id, "-")
+		if !slices.Contains(adjectives, parts[0]) {
+			t.Fatalf("randomRoomID %q: unknown adjective %q", id, parts[0])
+		}
+		if !slices.Contains(animals, parts[1]) {
+			t.Fatalf("randomRoomID %q: unknown animal %q", id, parts[1])
+		}
+	}
+}
+
+func TestLocalCloseRoomTombstoneAndReload(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := s.(*Local)
+	owner := newKey(t)
+	room, err := s.CreateRoom(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedID := room.ID
+
+	if _, err := s.CloseRoom(closedID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CloseRoom(closedID); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("second CloseRoom = %v, want ErrNoRoom", err)
+	}
+	if _, ok, err := s.Room(closedID); err != nil || ok {
+		t.Fatalf("Room(closed) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if _, ok, err := s.Lookup(owner); err != nil || ok {
+		t.Fatalf("Lookup(owner) = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// CreateRoom must skip the closed ID and use the next free candidate.
+	freshID := "calm-otter-234567"
+	calls := 0
+	local.roomIDGen = func() string {
+		calls++
+		if calls == 1 {
+			return closedID
+		}
+		return freshID
+	}
+	next, err := s.CreateRoom(owner)
+	if err != nil {
+		t.Fatalf("CreateRoom after close: %v", err)
+	}
+	if next.ID != freshID {
+		t.Fatalf("CreateRoom reused or picked wrong ID: got %q, want %q", next.ID, freshID)
+	}
+	if calls != 2 {
+		t.Fatalf("roomIDGen called %d times, want 2", calls)
+	}
+
+	// Reload from disk: tombstone persists with no warnings, room stays absent,
+	// and CreateRoom still refuses to reuse closedID.
+	reloaded, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.Warnings()) != 0 {
+		t.Fatalf("reload warnings = %q, want none", reloaded.Warnings())
+	}
+	if _, ok, err := reloaded.Room(closedID); err != nil || ok {
+		t.Fatalf("reloaded Room(closed) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if _, err := reloaded.CloseRoom(closedID); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("reloaded CloseRoom(closed) = %v, want ErrNoRoom", err)
+	}
+	reloadedLocal := reloaded.(*Local)
+	freshID2 := "brisk-heron-345678"
+	calls = 0
+	reloadedLocal.roomIDGen = func() string {
+		calls++
+		if calls == 1 {
+			return closedID
+		}
+		return freshID2
+	}
+	r2, err := reloaded.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatalf("reloaded CreateRoom: %v", err)
+	}
+	if r2.ID != freshID2 {
+		t.Fatalf("reloaded CreateRoom got %q, want %q", r2.ID, freshID2)
+	}
+}
+
+func TestLocalCreateRoomBoundedRetries(t *testing.T) {
+	t.Parallel()
+	s, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := s.(*Local)
+	existing, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Exhausted against an active room ID.
+	attempts := 0
+	local.roomIDGen = func() string {
+		attempts++
+		return existing.ID
+	}
+	if _, err := s.CreateRoom(newKey(t)); err == nil {
+		t.Fatal("CreateRoom succeeded despite always colliding with active room")
+	}
+	if attempts != maxRoomIDAttempts {
+		t.Fatalf("attempts = %d, want %d", attempts, maxRoomIDAttempts)
+	}
+
+	// Exhausted against a tombstoned room ID.
+	if _, err := s.CloseRoom(existing.ID); err != nil {
+		t.Fatal(err)
+	}
+	attempts = 0
+	if _, err := s.CreateRoom(newKey(t)); err == nil {
+		t.Fatal("CreateRoom succeeded despite always colliding with closed room")
+	}
+	if attempts != maxRoomIDAttempts {
+		t.Fatalf("attempts = %d, want %d", attempts, maxRoomIDAttempts)
 	}
 }

@@ -543,3 +543,40 @@ func TestCacheUnavailable(t *testing.T) {
 		t.Errorf("Lookup with Redis back: ok %v, %v", ok, err)
 	}
 }
+
+// A room closed (tombstoned) on A while B is unsubscribed is evicted by B's
+// Resync rather than cached as a tombstone.
+func TestCacheResyncEvictsTombstonedRoom(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	a, b := newCacheEdge(t, mr, "a"), newCacheEdge(t, mr, "b")
+	admin := newKey(t)
+	room, err := a.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.deliver(t)
+	if _, ok, err := b.Lookup(admin); !ok || err != nil {
+		t.Fatalf("B Lookup: ok=%v err=%v", ok, err)
+	}
+	if b.cached(room.ID) != 1 {
+		t.Fatalf("B did not cache room: rev=%d", b.cached(room.ID))
+	}
+
+	b.Unsubscribed()
+	if _, err := a.CloseRoom(room.ID); err != nil {
+		t.Fatal(err)
+	}
+	b.next(t) // B misses the close event while unsubscribed
+
+	b.Resync()
+	if b.cached(room.ID) != 0 {
+		t.Fatalf("B cached tombstoned room after Resync: rev=%d", b.cached(room.ID))
+	}
+	if _, ok, err := b.Room(room.ID); ok || err != nil {
+		t.Fatalf("B Room(tombstoned) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if _, ok, err := b.Lookup(admin); ok || err != nil {
+		t.Fatalf("B Lookup(tombstoned) = (%v, %v), want (false, nil)", ok, err)
+	}
+}

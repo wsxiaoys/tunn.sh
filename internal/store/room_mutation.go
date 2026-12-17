@@ -336,12 +336,21 @@ func (r *Room) removeNode(name string) (Node, roomDelta, error) {
 	return n, roomDelta{release: release, changed: true}, nil
 }
 
-// close returns r as closed — at the revision of its close — with the keys to
-// free and the push endpoints to drop.
-func (r *Room) close() (Room, roomDelta) {
-	c := r.clone()
-	c.Rev++
-	delta := roomDelta{changed: true}
+// close returns r as closed — at the revision of its close, with ClosedAt set
+// — plus the tombstone record to persist (members cleared so no keys or names
+// remain on disk or in Redis) and the delta of keys to free and push endpoints
+// to drop.
+func (r *Room) close(now time.Time) (closed Room, tombstone Room, delta roomDelta) {
+	closed = r.clone()
+	closed.Rev++
+	closed.ClosedAt = &now
+	tombstone = Room{
+		ID:       closed.ID,
+		Created:  closed.Created,
+		Rev:      closed.Rev,
+		ClosedAt: &now,
+	}
+	delta = roomDelta{changed: true}
 	seen := make(map[string]struct{}, len(r.Devices)+len(r.Nodes))
 	for _, d := range r.Devices {
 		if _, dup := seen[d.Key]; !dup {
@@ -356,5 +365,5 @@ func (r *Room) close() (Room, roomDelta) {
 			delta.release = append(delta.release, n.Key)
 		}
 	}
-	return c, delta
+	return closed, tombstone, delta
 }

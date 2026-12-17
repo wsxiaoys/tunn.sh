@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -129,8 +130,22 @@ func TestRedisRoomLifecycle(t *testing.T) {
 	if _, err := s2.CloseRoom(room.ID); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("closing twice: %v", err)
 	}
-	if keys := mr.Keys(); len(keys) != 0 {
-		t.Fatalf("closed room left keys: %v", keys)
+	if keys := mr.Keys(); len(keys) != 1 || keys[0] != redisRoomKey(room.ID) {
+		t.Fatalf("closed room left unexpected keys: %v (want only %s)", keys, redisRoomKey(room.ID))
+	}
+	rawClosed, err := mr.Get(redisRoomKey(room.ID))
+	if err != nil {
+		t.Fatalf("tombstone missing: %v", err)
+	}
+	var tomb Room
+	if err := json.Unmarshal([]byte(rawClosed), &tomb); err != nil {
+		t.Fatalf("unmarshal tombstone: %v", err)
+	}
+	if tomb.ClosedAt == nil || len(tomb.Devices) != 0 || len(tomb.Nodes) != 0 {
+		t.Fatalf("unexpected tombstone: %+v", tomb)
+	}
+	if _, ok, _ := s2.Room(room.ID); ok {
+		t.Fatal("closed room still found via Room")
 	}
 	if _, ok, _ := s2.Lookup(admin); ok {
 		t.Fatal("closed room's key still found")
@@ -452,5 +467,92 @@ func TestRedisDualPresenceKeyIndex(t *testing.T) {
 	}
 	if mr.Exists(redisKeyKey(dual)) {
 		t.Fatal("tunn:key still exists after removal from both lists")
+	}
+}
+
+func TestRedisCloseRoomTombstoneAndReload(t *testing.T) {
+	t.Parallel()
+	mr, s := newRedis(t)
+	owner := newKey(t)
+	room, err := s.CreateRoom(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedID := room.ID
+
+	if _, err := s.CloseRoom(closedID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CloseRoom(closedID); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("second CloseRoom = %v, want ErrNoRoom", err)
+	}
+	if _, ok, err := s.Room(closedID); err != nil || ok {
+		t.Fatalf("Room(closed) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if _, ok, err := s.Lookup(owner); err != nil || ok {
+		t.Fatalf("Lookup(owner) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if _, err := s.AddNode(closedID, newKey(t), "box"); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("AddNode(closed) = %v, want ErrNoRoom", err)
+	}
+
+	// Fresh Redis client sees the tombstone and refuses to reuse closedID.
+	s2 := openRedis(t, mr).(*Redis)
+	if _, ok, err := s2.Room(closedID); err != nil || ok {
+		t.Fatalf("fresh client Room(closed) = (%v, %v), want (false, nil)", ok, err)
+	}
+	freshID := "calm-otter-234567"
+	calls := 0
+	s2.roomIDGen = func() string {
+		calls++
+		if calls == 1 {
+			return closedID
+		}
+		return freshID
+	}
+	next, err := s2.CreateRoom(owner)
+	if err != nil {
+		t.Fatalf("CreateRoom after close: %v", err)
+	}
+	if next.ID != freshID {
+		t.Fatalf("CreateRoom got %q, want %q", next.ID, freshID)
+	}
+	if calls != 2 {
+		t.Fatalf("roomIDGen called %d times, want 2", calls)
+	}
+}
+
+func TestRedisCreateRoomBoundedRetries(t *testing.T) {
+	t.Parallel()
+	_, s := newRedis(t)
+	rs := s.(*Redis)
+	existing, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Exhausted against an active room ID.
+	attempts := 0
+	rs.roomIDGen = func() string {
+		attempts++
+		return existing.ID
+	}
+	if _, err := s.CreateRoom(newKey(t)); err == nil {
+		t.Fatal("CreateRoom succeeded despite always colliding with active room")
+	}
+	if attempts != maxRoomIDAttempts {
+		t.Fatalf("attempts = %d, want %d", attempts, maxRoomIDAttempts)
+	}
+
+	// Exhausted against a tombstoned room ID.
+	if _, err := s.CloseRoom(existing.ID); err != nil {
+		t.Fatal(err)
+	}
+	attempts = 0
+	if _, err := s.CreateRoom(newKey(t)); err == nil {
+		t.Fatal("CreateRoom succeeded despite always colliding with closed room")
+	}
+	if attempts != maxRoomIDAttempts {
+		t.Fatalf("attempts = %d, want %d", attempts, maxRoomIDAttempts)
 	}
 }
