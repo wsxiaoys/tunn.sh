@@ -166,33 +166,16 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 	}
 
 	want := *req.Enabled
+	pacURL := rt.pacURL()
 	resp := webToggleResp{
 		Enabled: want,
-		PACURL:  rt.pacURLLocked(),
+		PACURL:  pacURL,
 	}
 
 	if want {
-		rt.exitMu.Lock()
-		exitActive := rt.exitEnabled
-		rt.exitMu.Unlock()
-
-		prevVersion := rt.pacVersion
-		prevExitApplied := rt.pacExitApplied
-		if rt.proxy != nil {
-			rt.proxy.SetExitPACActive(exitActive)
-		}
-		if exitActive && !rt.pacExitApplied {
-			rt.pacVersion++
-			rt.pacExitApplied = true
-		}
-		pacURL := rt.pacURLLocked()
-		resp.PACURL = pacURL
-
 		res, err := upApplyPAC(pacURL, upPACStatePath())
 		if err != nil {
-			rt.pacVersion = prevVersion
-			rt.pacExitApplied = prevExitApplied
-			fmt.Fprintf(rt.logw, "tunn up: system PAC on: error: %v\n", err)
+			fmt.Fprintf(rt.logw, "tunn up: tunn web on: error: %v\n", err)
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -213,16 +196,15 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		default:
 			resp.PACState = "active"
 		}
-		fmt.Fprintf(rt.logw, "tunn up: system PAC enabled (pac=%s)\n", resp.PACState)
+		fmt.Fprintf(rt.logw, "tunn up: tunn web enabled (pac=%s)\n", resp.PACState)
 	} else {
 		restored, skipped, err := upRestorePAC(upPACStatePath())
 		if err != nil {
-			fmt.Fprintf(rt.logw, "tunn up: system PAC off: restore error: %v\n", err)
+			fmt.Fprintf(rt.logw, "tunn up: tunn web off: restore error: %v\n", err)
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		rt.webEnabled = false
-		rt.pacExitApplied = false
 		rt.pacResult = sysproxy.ApplyResult{}
 		if err := updateWebEnabledPref(false); err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: save prefs.json failed: %v\n", err)
@@ -230,7 +212,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		resp.PACState = "off"
 		resp.Restored = restored
 		resp.Skipped = skipped
-		fmt.Fprintf(rt.logw, "tunn up: system PAC disabled\n")
+		fmt.Fprintf(rt.logw, "tunn up: tunn web disabled\n")
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -416,7 +398,6 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 			rt.exitMu.Lock()
 			rt.exitEnabled = false
 			rt.exitMu.Unlock()
-			rt.syncExitPAC(false)
 			fmt.Fprintf(rt.logw, "tunn up: exit disabled\n")
 
 			snap := rt.exitStatusSnapshot()
@@ -490,7 +471,6 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 		} else {
 			fmt.Fprintf(rt.logw, "tunn up: exit selected %s (status=%s)\n", target.Name, st)
 		}
-		rt.syncExitPAC(true)
 
 		snap := rt.exitStatusSnapshot()
 		w.Header().Set("Content-Type", "application/json")
@@ -598,7 +578,7 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 
 	rt.webMu.Lock()
 	ds.WebEnabled = rt.webEnabled
-	ds.PAC = rt.pacURLLocked()
+	ds.PAC = rt.pacURL()
 	res := rt.pacResult
 	rt.webMu.Unlock()
 

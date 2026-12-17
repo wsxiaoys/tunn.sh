@@ -194,20 +194,6 @@ export function ProxyCard({
             <CopyButton id="copy-exit-http" value={httpURL} />
           </div>
         </dd>
-
-        <dt>PAC URL</dt>
-        <dd>
-          <div className="copy-row">
-            <span
-              className="mono-trunc"
-              id="kv-pac"
-              title={pacURL || undefined}
-            >
-              {pacURL || "—"}
-            </span>
-            <CopyButton id="copy-pac" value={pacURL} hidden={!pacURL} />
-          </div>
-        </dd>
       </dl>
 
       <div className="divider" />
@@ -216,11 +202,12 @@ export function ProxyCard({
         <div className="proxy-section-head">
           <div className="hero-title-group">
             <div className="title-row">
-              <h3 id="pac-heading">System Proxy (PAC)</h3>
+              <h3 id="pac-heading">*.tunn Web</h3>
+              <span className="pill pill-muted">PAC</span>
             </div>
             <p className="hint">
-              Install the local PAC into OS settings for browsers. Turn OFF if
-              you manage your system proxy manually.
+              Open <code>*.tunn</code> URLs directly in browsers via OS PAC.
+              Only routes <code>*.tunn</code> — public traffic stays DIRECT.
             </p>
           </div>
           <div className="switch-wrap">
@@ -245,6 +232,20 @@ export function ProxyCard({
         </div>
 
         <dl className="kv kv-hero" id="web-kv">
+          <dt>PAC URL</dt>
+          <dd>
+            <div className="copy-row">
+              <span
+                className="mono-trunc"
+                id="kv-pac"
+                title={pacURL || undefined}
+              >
+                {pacURL || "—"}
+              </span>
+              <CopyButton id="copy-pac" value={pacURL} hidden={!pacURL} />
+            </div>
+          </dd>
+
           <dt>Status</dt>
           <dd id="kv-pac-state">
             {!device ? (
@@ -340,8 +341,8 @@ export function ProxyCard({
               <span className="pill pill-muted">Public</span>
             </div>
             <p className="hint">
-              Route outbound public traffic through a relay-capable node in your
-              room.
+              Route public traffic sent to <code>{proxyAddr}</code> through a
+              room node. Does not modify OS system proxy.
             </p>
           </div>
           <div className="switch-wrap">

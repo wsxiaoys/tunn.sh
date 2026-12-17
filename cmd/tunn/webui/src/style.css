@@ -552,7 +552,7 @@ button:focus-visible {
   border-color: var(--border);
 }
 
-/* System PAC area */
+/* *.tunn Web (PAC) area */
 .pac-block {
   display: flex;
   flex-direction: column;
@@ -906,7 +906,7 @@ button:focus-visible {
   flex-wrap: wrap;
 }
 
-/* Unified Proxy card subsections (System PAC, Exit Node, Rewrite Host) */
+/* Unified Proxy card subsections (*.tunn Web, Exit Node, Rewrite Host) */
 .proxy-section,
 .rewrite-section {
   display: flex;

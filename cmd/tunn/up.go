@@ -383,7 +383,6 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 
 	proxyHandler, err := upNewProxyHandler(webproxy.Config{
 		Addr:           actualAddr,
-		BypassHosts:    []string{relayHostForPAC(cfg.Relay)},
 		Log:            logWriter,
 		RewriteRules:   initialRewrite,
 		OnHostRejected: rt.recordRewritePrompt,
@@ -394,7 +393,7 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 		return exitErr
 	}
 	// Keep *.tunn forwarding always enabled on the unified local proxy (22880);
-	// webEnabled purely controls System PAC installation.
+	// webEnabled purely controls *.tunn Web OS PAC installation.
 	proxyHandler.SetEnabled(true)
 	rt.proxy = proxyHandler
 	defer proxyHandler.Close()
@@ -430,9 +429,9 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 
 	if initialWebEnabled {
 		rt.webMu.Lock()
-		res, aerr := upApplyPAC(rt.pacURLLocked(), upPACStatePath())
+		res, aerr := upApplyPAC(rt.pacURL(), upPACStatePath())
 		if aerr != nil {
-			fmt.Fprintf(logWriter, "tunn up: system PAC apply failed: %v\n", aerr)
+			fmt.Fprintf(logWriter, "tunn up: tunn web PAC apply failed: %v\n", aerr)
 		} else {
 			rt.pacResult = res
 		}
@@ -574,11 +573,9 @@ type upRuntime struct {
 	proxy      *webproxy.Handler
 	shutdownCh chan struct{}
 
-	webMu          sync.Mutex
-	webEnabled     bool
-	pacResult      sysproxy.ApplyResult
-	pacVersion     int
-	pacExitApplied bool
+	webMu      sync.Mutex
+	webEnabled bool
+	pacResult  sysproxy.ApplyResult
 
 	exitOpMu           sync.Mutex
 	exitMu             sync.Mutex
@@ -592,18 +589,8 @@ type upRuntime struct {
 	prompts  map[string]rewritePrompt
 }
 
-func (rt *upRuntime) pacURLLocked() string {
-	base := "http://" + rt.addr + webproxy.PACPath
-	if rt.pacVersion > 0 {
-		return fmt.Sprintf("%s?v=%d", base, rt.pacVersion)
-	}
-	return base
-}
-
 func (rt *upRuntime) pacURL() string {
-	rt.webMu.Lock()
-	defer rt.webMu.Unlock()
-	return rt.pacURLLocked()
+	return "http://" + rt.addr + webproxy.PACPath
 }
 
 func (rt *upRuntime) panelURL() string {
@@ -736,19 +723,6 @@ func listenHostFromPAC(pacURL string) string {
 		return ""
 	}
 	return u.Host
-}
-
-// relayHostForPAC extracts the bare relay hostname (without :port or IPv6
-// brackets) for PAC bypass rules, defaulting to upDefaultRelay when empty.
-func relayHostForPAC(relay string) string {
-	r := strings.TrimSpace(relay)
-	if r == "" {
-		r = upDefaultRelay
-	}
-	if h, _, err := net.SplitHostPort(r); err == nil {
-		r = h
-	}
-	return strings.TrimSuffix(strings.TrimPrefix(r, "["), "]")
 }
 
 // upListenAddr determines the loopback address where `tunn _up` is expected to

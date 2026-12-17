@@ -761,27 +761,6 @@ func TestUpConflictReportsConflicts(t *testing.T) {
 	}
 }
 
-func TestRelayHostForPAC(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		relay string
-		want  string
-	}{
-		{"", upDefaultRelay},
-		{"   ", upDefaultRelay},
-		{"tunn.sh", "tunn.sh"},
-		{"tunn.sh:22", "tunn.sh"},
-		{"relay.example.com:2222", "relay.example.com"},
-		{"[2001:db8::1]:2222", "2001:db8::1"},
-		{"[2001:db8::1]", "2001:db8::1"},
-	}
-	for _, tc := range cases {
-		if got := relayHostForPAC(tc.relay); got != tc.want {
-			t.Errorf("relayHostForPAC(%q) = %q, want %q", tc.relay, got, tc.want)
-		}
-	}
-}
-
 // If ApplyPAC or RestorePAC fails, POST /v1/web returns 500 without mutating
 // proxy state, rt.webEnabled, or up.json.
 func TestUpWebTogglePACErrorKeepsStateCoherent(t *testing.T) {
@@ -1261,7 +1240,7 @@ func TestLocalAPILogsSnapshotAndSSE(t *testing.T) {
 	for {
 		select {
 		case ev := <-events:
-			if strings.Contains(ev, "system PAC enabled") {
+			if strings.Contains(ev, "tunn web enabled") {
 				return
 			}
 		case <-deadline:

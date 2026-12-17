@@ -51,9 +51,6 @@ type Config struct {
 	// PACProxyAddr is the loopback proxy address advertised in /proxy.pac
 	// (e.g. "127.0.0.1:22880"). When empty, /proxy.pac defaults to Addr.
 	PACProxyAddr string
-	// BypassHosts is an optional list of hostnames (e.g. the relay host) that
-	// /proxy.pac always routes DIRECT when Exit PAC mode is active.
-	BypassHosts []string
 	// SSH is the ssh command prefix (the first element is the binary). Default
 	// $TUNN_SSH, or ["ssh"].
 	SSH []string
@@ -89,10 +86,8 @@ type Handler struct {
 	rewriteMu    sync.RWMutex
 	rewriteRules map[string]bool
 
-	pacMu          sync.RWMutex
-	pacProxyAddr   string
-	pacExitActive  bool
-	pacBypassHosts []string
+	pacMu        sync.RWMutex
+	pacProxyAddr string
 
 	recentMu sync.Mutex
 	recent   []RecentOrigin
@@ -126,13 +121,12 @@ func NewHandler(cfg Config, next http.Handler) (*Handler, error) {
 	}
 
 	h := &Handler{
-		cfg:            cfg,
-		addr:           addr,
-		logw:           logw,
-		next:           next,
-		rewriteRules:   normalizeRewriteRules(cfg.RewriteRules),
-		pacProxyAddr:   strings.TrimSpace(cfg.PACProxyAddr),
-		pacBypassHosts: normalizeBypassHosts(cfg.BypassHosts),
+		cfg:          cfg,
+		addr:         addr,
+		logw:         logw,
+		next:         next,
+		rewriteRules: normalizeRewriteRules(cfg.RewriteRules),
+		pacProxyAddr: strings.TrimSpace(cfg.PACProxyAddr),
 	}
 	h.enabled.Store(true)
 	spawn := cfg.spawn
@@ -162,24 +156,6 @@ func (h *Handler) SetPACProxyAddr(proxyAddr string) {
 	h.pacMu.Lock()
 	h.pacProxyAddr = strings.TrimSpace(proxyAddr)
 	h.pacMu.Unlock()
-}
-
-// SetExitPACActive toggles whether /proxy.pac routes public hosts (in addition
-// to *.tunn) through the unified proxy address. Safe to call concurrently with
-// PAC requests.
-func (h *Handler) SetExitPACActive(active bool) {
-	h.pacMu.Lock()
-	h.pacExitActive = active
-	h.pacMu.Unlock()
-}
-
-// ExitPACActive reports whether /proxy.pac currently includes public-host exit
-// routing rules.
-func (h *Handler) ExitPACActive() bool {
-	h.pacMu.RLock()
-	active := h.pacExitActive
-	h.pacMu.RUnlock()
-	return active
 }
 
 // DialNode dials a room node's loopback port through the handler's pooled SSH
@@ -316,20 +292,14 @@ func (h *Handler) handlePAC(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	// Hostname and literal-IP matching only: never isInNet() or dnsResolve().
+	// Hostname matching only: never isInNet() or dnsResolve().
 	h.pacMu.RLock()
 	proxyAddr := h.pacProxyAddr
-	exitActive := h.pacExitActive
-	bypassHosts := append([]string(nil), h.pacBypassHosts...)
 	h.pacMu.RUnlock()
 	if proxyAddr == "" {
 		proxyAddr = h.addr
 	}
-	body := BuildPAC(PACConfig{
-		ProxyAddr:   proxyAddr,
-		ExitActive:  exitActive,
-		BypassHosts: bypassHosts,
-	})
+	body := BuildPAC(PACConfig{ProxyAddr: proxyAddr})
 	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)

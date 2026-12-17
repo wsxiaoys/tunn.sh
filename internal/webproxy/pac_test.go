@@ -21,34 +21,22 @@ import (
 
 func TestPACClassificationAndLeakFreeBody(t *testing.T) {
 	cfg := PACConfig{
-		ProxyAddr:  "127.0.0.1:22880",
-		ExitActive: true,
+		ProxyAddr: "127.0.0.1:22880",
 	}
 
 	body := BuildPAC(cfg)
 	forbidden := regexp.MustCompile(`isInNet|dnsResolve|isResolvable|myIpAddress`)
 	if match := forbidden.FindString(body); match != "" {
-		t.Fatalf("generated Exit PAC contains forbidden resolver call %q:\n%s", match, body)
+		t.Fatalf("generated PAC contains forbidden resolver call %q:\n%s", match, body)
 	}
 	if strings.Contains(body, "22879") {
-		t.Fatalf("Exit PAC must never reference panel port 22879:\n%s", body)
+		t.Fatalf("PAC must never reference panel port 22879:\n%s", body)
 	}
 	if !strings.Contains(body, "PROXY 127.0.0.1:22880") {
-		t.Fatalf("Exit PAC missing unified proxy address:\n%s", body)
+		t.Fatalf("PAC should route *.tunn to unified proxy 22880:\n%s", body)
 	}
-
-	plainBody := BuildPAC(PACConfig{
-		ProxyAddr:  "127.0.0.1:22880",
-		ExitActive: false,
-	})
-	if match := forbidden.FindString(plainBody); match != "" {
-		t.Fatalf("generated plain PAC contains forbidden resolver call %q:\n%s", match, plainBody)
-	}
-	if strings.Contains(plainBody, "22879") {
-		t.Fatalf("plain PAC must never reference panel port 22879:\n%s", plainBody)
-	}
-	if !strings.Contains(plainBody, "PROXY 127.0.0.1:22880") {
-		t.Fatalf("plain PAC should route *.tunn to unified proxy 22880:\n%s", plainBody)
+	if strings.Contains(body, "isLocalIPv4") {
+		t.Fatalf("PAC must be *.tunn-only without local-IP/exit logic:\n%s", body)
 	}
 
 	const (
@@ -60,72 +48,34 @@ func TestPACClassificationAndLeakFreeBody(t *testing.T) {
 		host string
 		want string
 	}{
-		// Plain hostnames (no dot, no colon)
-		{"intranet", direct},
-		{"mybox", direct},
-		{"printer", direct},
-
-		// localhost, *.localhost, *.local
-		{"localhost", direct},
-		{"LOCALHOST.", direct},
-		{"app.localhost", direct},
-		{"a.b.localhost", direct},
-		{"foo.local", direct},
-		{"printer.LOCAL.", direct},
-
-		// IPv4 local literals: 0/8, loopback, RFC1918, link-local, CGNAT
-		{"0.0.0.0", direct},
-		{"127.0.0.1", direct},
-		{"127.255.255.254", direct},
-		{"10.0.0.1", direct},
-		{"10.255.255.255", direct},
-		{"172.16.0.1", direct},
-		{"172.31.255.254", direct},
-		{"192.168.0.1", direct},
-		{"192.168.255.254", direct},
-		{"169.254.0.1", direct},
-		{"169.254.169.254", direct},
-		{"100.64.0.1", direct},
-		{"100.127.255.254", direct},
-
-		// IPv6 local literals (bare and bracketed): loopback, unspecified, link-local fe80::/10, ULA fc00::/7, 4-in-6 local
-		{"::1", direct},
-		{"[::1]", direct},
-		{"::", direct},
-		{"[::]", direct},
-		{"0:0:0:0:0:0:0:1", direct},
-		{"fe80::1", direct},
-		{"[fe80::1]", direct},
-		{"[febf::1]", direct},
-		{"fe80::1%eth0", direct},
-		{"[fe80::1%en0]", direct},
-		{"fc00::1", direct},
-		{"[fc00::1]", direct},
-		{"fd12:3456:789a::1", direct},
-		{"[fd12:3456:789a::1]", direct},
-		{"::ffff:127.0.0.1", direct},
-		{"[::ffff:192.168.1.1]", direct},
-
-		// Public IPv4 & IPv6 literals
-		{"1.1.1.1", proxy},
-		{"8.8.8.8", proxy},
-		{"100.63.255.255", proxy},
-		{"100.128.0.1", proxy},
-		{"172.15.255.255", proxy},
-		{"172.32.0.1", proxy},
-		{"2001:4860:4860::8888", proxy},
-		{"[2606:4700:4700::1111]", proxy},
-		{"::ffff:1.1.1.1", proxy},
-
 		// *.tunn routes to unified proxy (22880)
 		{"gpu.tunn", proxy},
 		{"my-box.tunn", proxy},
+		{"a.b.tunn", proxy},
+		{"GPU.TUNN", proxy},
+		{"Box.Tunn", proxy},
+		{"gpu.tunn.", proxy},
 		{"GPU.TUNN.", proxy},
 
-		// Public domains route to unified proxy (22880)
-		{"example.com", proxy},
-		{"api.github.com", proxy},
-		{"sub.example.org.", proxy},
+		// Everything else stays DIRECT
+		{"", direct},
+		{".tunn", direct},
+		{".tunn.", direct},
+		{"tunn", direct},
+		{"evil-tunn", direct},
+		{"my.tunn.example.com", direct},
+		{"intranet", direct},
+		{"localhost", direct},
+		{"app.localhost", direct},
+		{"foo.local", direct},
+		{"127.0.0.1", direct},
+		{"10.0.0.1", direct},
+		{"1.1.1.1", direct},
+		{"::1", direct},
+		{"2001:4860:4860::8888", direct},
+		{"example.com", direct},
+		{"api.github.com", direct},
+		{"tunn.sh", direct},
 	}
 
 	for _, tc := range cases {
@@ -134,17 +84,8 @@ func TestPACClassificationAndLeakFreeBody(t *testing.T) {
 		}
 	}
 
-	// Plain mode (ExitActive=false) routes only *.tunn to unified proxy and everything else DIRECT.
-	plainCfg := PACConfig{ProxyAddr: "127.0.0.1:22880", ExitActive: false}
-	if got := ClassifyPACHost(plainCfg, "gpu.tunn"); got != proxy {
-		t.Errorf("plain ClassifyPACHost(gpu.tunn) = %q, want %q", got, proxy)
-	}
-	if got := ClassifyPACHost(plainCfg, "example.com"); got != direct {
-		t.Errorf("plain ClassifyPACHost(example.com) = %q, want %q", got, direct)
-	}
-
 	// If node is available in PATH, execute the generated JS FindProxyForURL
-	// directly to prove JS and Go classifications match on every single case.
+	// directly to prove JS and Go classifications match on every case.
 	if nodeBin, err := exec.LookPath("node"); err == nil {
 		hosts := make([]string, len(cases))
 		for i, tc := range cases {
@@ -152,7 +93,6 @@ func TestPACClassificationAndLeakFreeBody(t *testing.T) {
 		}
 		hostsJSON, _ := json.Marshal(hosts)
 		script := body + "\n" +
-			"function shExpMatch(s, p) { return new RegExp('^' + p.replace(/\\./g, '\\\\.').replace(/\\*/g, '.*') + '$').test(s); }\n" +
 			"var hosts = " + string(hostsJSON) + ";\n" +
 			"var out = hosts.map(function(h) { return FindProxyForURL('http://' + h + '/', h); });\n" +
 			"process.stdout.write(JSON.stringify(out));\n"
@@ -176,7 +116,7 @@ func TestPACClassificationAndLeakFreeBody(t *testing.T) {
 	}
 }
 
-func TestHandlerDialNodeIndependentOfEnabledAndPACToggle(t *testing.T) {
+func TestHandlerDialNodeIndependentOfWebEnabled(t *testing.T) {
 	// Start an echo TCP server acting as the remote node's loopback service.
 	nodeLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -229,31 +169,22 @@ func TestHandlerDialNodeIndependentOfEnabledAndPACToggle(t *testing.T) {
 		t.Errorf("DialNode(port=0) succeeded, want invalid port error")
 	}
 
-	// PAC always targets PACProxyAddr (22880) and toggles Exit rules safely under concurrency.
+	// PAC always targets PACProxyAddr (22880) with *.tunn-only rules under concurrency.
 	h.SetPACProxyAddr("127.0.0.1:22880")
-	h.SetExitPACActive(false)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, PACPath, nil))
 	if !strings.Contains(rec.Body.String(), "PROXY 127.0.0.1:22880") || strings.Contains(rec.Body.String(), "isLocalIPv4") {
-		t.Fatalf("PAC with ExitActive=false should be plain targeting 22880, got:\n%s", rec.Body.String())
+		t.Fatalf("PAC should be *.tunn-only targeting 22880, got:\n%s", rec.Body.String())
 	}
 
-	// Enable Exit PAC -> served PAC includes leak-free public rules targeting 22880.
-	h.SetExitPACActive(true)
-	rec2 := httptest.NewRecorder()
-	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, PACPath, nil))
-	if !strings.Contains(rec2.Body.String(), "PROXY 127.0.0.1:22880") || !strings.Contains(rec2.Body.String(), "isLocalIPv4") {
-		t.Fatalf("PAC with ExitActive=true should include exit rules for 22880, got:\n%s", rec2.Body.String())
-	}
-
-	// Concurrent toggling and GET /proxy.pac must be race-free.
+	// Concurrent SetPACProxyAddr and GET /proxy.pac must be race-free.
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
 			for j := 0; j < 25; j++ {
-				h.SetExitPACActive((id+j)%2 == 0)
+				h.SetPACProxyAddr("127.0.0.1:22880")
 				r := httptest.NewRecorder()
 				h.ServeHTTP(r, httptest.NewRequest(http.MethodGet, PACPath, nil))
 				if r.Code != http.StatusOK {
@@ -484,102 +415,5 @@ func TestMixedProxyTunnHTTPHandlerPreservesRewritePromptAndUpgrade(t *testing.T)
 	buf := make([]byte, len("ping-ws"))
 	if _, err := io.ReadFull(br3, buf); err != nil || string(buf) != "ping-ws" {
 		t.Fatalf("ws echo = (%q, %v), want (ping-ws, nil)", string(buf), err)
-	}
-}
-
-func TestPACBypassHostsAndJSParity(t *testing.T) {
-	cfg := PACConfig{
-		ProxyAddr:   "127.0.0.1:22880",
-		ExitActive:  true,
-		BypassHosts: []string{"", "  ", "TUNN.SH.", "relay.custom.example", "tunn.sh", "[2001:db8::1]", `quote"host.example`},
-	}
-
-	body := BuildPAC(cfg)
-	forbidden := regexp.MustCompile(`isInNet|dnsResolve|isResolvable|myIpAddress`)
-	if match := forbidden.FindString(body); match != "" {
-		t.Fatalf("generated Exit PAC with BypassHosts contains forbidden resolver call %q:\n%s", match, body)
-	}
-
-	const (
-		direct = "DIRECT"
-		proxy  = "PROXY 127.0.0.1:22880"
-	)
-
-	cases := []struct {
-		host string
-		want string
-	}{
-		// Exact matches (case-insensitive, trailing dot)
-		{"tunn.sh", direct},
-		{"TUNN.SH", direct},
-		{"tunn.sh.", direct},
-		{"Tunn.Sh..", direct},
-		{"relay.custom.example", direct},
-		{"RELAY.CUSTOM.EXAMPLE.", direct},
-		{"2001:db8::1", direct},
-		{"[2001:db8::1]", direct},
-		{"[2001:DB8::1]", direct},
-		{`quote"host.example`, direct},
-
-		// Non-matches: subdomains, prefixes, suffixes, unrelated domains
-		{"2001:db8::2", proxy},
-		{"[2001:db8::2]", proxy},
-		{"evil-tunn.sh", proxy},
-		{"sub.tunn.sh", proxy},
-		{"tunn.sh.evil.com", proxy},
-		{"sub.relay.custom.example", proxy},
-		{"example.com", proxy},
-		{"gpu.tunn", proxy},
-	}
-
-	for _, tc := range cases {
-		if got := ClassifyPACHost(cfg, tc.host); got != tc.want {
-			t.Errorf("ClassifyPACHost(%q) = %q, want %q", tc.host, got, tc.want)
-		}
-	}
-
-	// Verify JS parity when node is available in PATH.
-	if nodeBin, err := exec.LookPath("node"); err == nil {
-		hosts := make([]string, len(cases))
-		for i, tc := range cases {
-			hosts[i] = tc.host
-		}
-		hostsJSON, _ := json.Marshal(hosts)
-		script := body + "\n" +
-			"function shExpMatch(s, p) { return new RegExp('^' + p.replace(/\\./g, '\\\\.').replace(/\\*/g, '.*') + '$').test(s); }\n" +
-			"var hosts = " + string(hostsJSON) + ";\n" +
-			"var out = hosts.map(function(h) { return FindProxyForURL('https://' + h + '/', h); });\n" +
-			"process.stdout.write(JSON.stringify(out));\n"
-		out, err := exec.Command(nodeBin, "-e", script).Output()
-		if err != nil {
-			t.Fatalf("node eval PAC JS failed: %v", err)
-		}
-		var results []string
-		if err := json.Unmarshal(out, &results); err != nil {
-			t.Fatalf("decode node PAC results: %v (raw=%q)", err, string(out))
-		}
-		for i, tc := range cases {
-			if results[i] != tc.want {
-				t.Errorf("JS FindProxyForURL(%q) = %q, want %q", tc.host, results[i], tc.want)
-			}
-		}
-	}
-
-	// Verify Handler serves BypassHosts in /proxy.pac when ExitActive=true.
-	h, err := NewHandler(Config{
-		Addr:         "127.0.0.1:22879",
-		PACProxyAddr: "127.0.0.1:22880",
-		BypassHosts:  []string{"tunn.sh"},
-		spawn:        (&fakeSpawner{}).spawn,
-	}, nil)
-	if err != nil {
-		t.Fatalf("NewHandler: %v", err)
-	}
-	defer h.Close()
-	h.SetExitPACActive(true)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, PACPath, nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"tunn.sh"`) {
-		t.Fatalf("Handler /proxy.pac missing bypass host tunn.sh (code=%d):\n%s", rec.Code, rec.Body.String())
 	}
 }
