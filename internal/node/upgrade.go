@@ -485,7 +485,27 @@ func upgrade(ctx context.Context, cfg Config, build string, abort func() bool) e
 	bin := filepath.Join(cfg.CacheDir, "tunn")
 	spec := daemonSpec(cfg, bin)
 	refreshInstall(cfg, spec)
-	return cfg.hooks.exec()(bin, spec.Argv, os.Environ())
+	return cfg.hooks.exec()(bin, spec.Argv, upgradeEnv(os.Environ(), cfg.DirectPort))
+}
+
+// upgradeEnv reconciles the inherited process environment for the self-upgrade
+// re-exec with cfg.DirectPort. daemonArgs omits --direct-port so the new image
+// reads TUNN_DIRECT_PORT from its environment: pin it to directPort when > 0,
+// and strip any inherited TUNN_DIRECT_PORT when directPort == 0 so a
+// `--direct-port 0` override is preserved across upgrades.
+func upgradeEnv(base []string, directPort int) []string {
+	env := make([]string, 0, len(base)+1)
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if k == "TUNN_DIRECT_PORT" {
+			continue
+		}
+		env = append(env, kv)
+	}
+	if directPort > 0 {
+		env = append(env, fmt.Sprintf("TUNN_DIRECT_PORT=%d", directPort))
+	}
+	return env
 }
 
 // replaceClientFile atomically renames src over dst, delegating to

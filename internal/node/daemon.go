@@ -304,6 +304,8 @@ func detachedScript(cfg Config, bin string, oldPID int) string {
 	logPath := daemonLogPath(cfg.StateDir)
 	if cfg.DirectPort > 0 {
 		fmt.Fprintf(&b, "TUNN_DIRECT_PORT=%d ", cfg.DirectPort)
+	} else if os.Getenv("TUNN_DIRECT_PORT") != "" {
+		b.WriteString("TUNN_DIRECT_PORT= ")
 	}
 	fmt.Fprintf(&b, "%s </dev/null >>%s 2>&1 &\n", strings.Join(q, " "), shQuote(logPath))
 	return b.String()
