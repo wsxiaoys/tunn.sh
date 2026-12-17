@@ -140,7 +140,6 @@ func TestConnectTicketE2E(t *testing.T) {
 		RoomsDir:    filepath.Join(dir, "rooms"),
 		ClientPath:  clientBin,
 		RigUpstream: upstream.URL,
-		RigSecret:   "ticket-e2e-secret",
 	})
 	addr := listenSSHTest(t, s, false).Addr().String()
 

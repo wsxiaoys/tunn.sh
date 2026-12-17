@@ -12,6 +12,9 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -76,11 +79,9 @@ type Config struct {
 	// tunn.sh via edgehttp's reverse proxy ("" = off).
 	AppUpstream string
 	// RigUpstream, when non-empty, is the HTTP(S) origin for /rig, /rig/*,
-	// and `ssh tunn.sh rig` ("" = off). Requires RigSecret.
+	// and `ssh tunn.sh rig` ("" = off). Requests are signed with the server's
+	// Ed25519 SSH host private key.
 	RigUpstream string
-	// RigSecret is the shared HMAC secret used to sign `ssh tunn.sh rig`
-	// requests to RigUpstream. Kept out of argv via TUNN_RIG_SECRET.
-	RigSecret string
 	// MetricsAddr is the listen address for the dedicated Prometheus /metrics
 	// HTTP server ("" = off). Never mounted on WebAddr.
 	MetricsAddr string
@@ -135,7 +136,7 @@ type Server struct {
 	metrics           *metrics.Metrics
 
 	rigUpstream *url.URL
-	rigSecret   string
+	rigSigner   ed25519.PrivateKey
 	rigClient   *http.Client
 	ticketKey   []byte
 }
@@ -180,9 +181,6 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	if rigUpstream != nil && cfg.RigSecret == "" {
-		return nil, errors.New("config: --rig-upstream requires TUNN_RIG_SECRET")
-	}
 	var rigClient *http.Client
 	if rigUpstream != nil {
 		rigClient = newRigHTTPClient()
@@ -206,7 +204,6 @@ func New(cfg Config) (*Server, error) {
 		roomCreateLimiter: defaultRoomCreateLimiter(),
 		metrics:           m,
 		rigUpstream:       rigUpstream,
-		rigSecret:         cfg.RigSecret,
 		rigClient:         rigClient,
 	}
 	s.Mesh.Metrics = m
@@ -326,6 +323,7 @@ func (s *Server) initSSH(cfg Config) error {
 	// One host key source: an inline key lets instances boot with the same
 	// identity and no file on disk. Two sources are ambiguous, not a
 	// precedence rule.
+	keyCfg := cfg
 	switch {
 	case len(cfg.HostKeyPEM) > 0 && cfg.HostKeyPath != "":
 		return errors.New("config: HostKeyPath and HostKeyPEM are both set; use one")
@@ -333,16 +331,31 @@ func (s *Server) initSSH(cfg Config) error {
 		opts = append(opts, wish.WithHostKeyPEM(cfg.HostKeyPEM))
 	case cfg.HostKeyPath != "":
 		opts = append(opts, wish.WithHostKeyPath(cfg.HostKeyPath))
+	default:
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return fmt.Errorf("generate ephemeral host key: %w", err)
+		}
+		block, err := gossh.MarshalPrivateKey(priv, "")
+		if err != nil {
+			return fmt.Errorf("marshal ephemeral host key: %w", err)
+		}
+		keyCfg.HostKeyPEM = pem.EncodeToMemory(block)
+		opts = append(opts, wish.WithHostKeyPEM(keyCfg.HostKeyPEM))
 	}
 	srv, err := wish.NewServer(opts...)
 	if err != nil {
 		return fmt.Errorf("build ssh server: %w", err)
 	}
-	ticketKey, err := deriveTicketKey(cfg)
+	ticketKey, rigSigner, err := loadHostKeyMaterial(keyCfg)
 	if err != nil {
-		return fmt.Errorf("derive ticket key: %w", err)
+		return fmt.Errorf("load host key material: %w", err)
+	}
+	if s.rigUpstream != nil && len(rigSigner) != ed25519.PrivateKeySize {
+		return errors.New("config: --rig-upstream requires an Ed25519 SSH host key")
 	}
 	s.ticketKey = ticketKey
+	s.rigSigner = rigSigner
 	// Presence for the TUI's devices tab: attach only after the client proves
 	// possession of a known room member's key (VerifiedPublicKeyCallback), not
 	// during PublicKeyCallback which also runs on unauthenticated key-query

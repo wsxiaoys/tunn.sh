@@ -93,8 +93,6 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 	// The rooms are either files on disk (--rooms) or in Redis (TUNN_REDIS_URL,
 	// an env var like TUNN_HOST_KEY so its password stays out of argv).
 	redisURL := getenv("TUNN_REDIS_URL")
-	// The shared HMAC secret for --rig-upstream is kept out of argv.
-	rigSecret := getenv("TUNN_RIG_SECRET")
 	if (*rooms == "" && redisURL == "") || (*key == "" && hostKeyPEM == "") {
 		fmt.Fprintln(stderr, "tunn.sh: a room store and a host key are required: --rooms DIR or TUNN_REDIS_URL, and --key FILE or TUNN_HOST_KEY inline, e.g.")
 		fmt.Fprintln(stderr, "  tunn.sh --rooms /var/lib/tunn.sh/rooms --key /etc/tunn.sh/host_ed25519")
@@ -139,7 +137,6 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		AppURL:           *appURL,
 		AppUpstream:      *appUpstream,
 		RigUpstream:      *rigUpstream,
-		RigSecret:        rigSecret,
 		RelayURL:         *relayURL,
 		WebOrigins:       splitList(*webOrigins),
 		WebIPHeader:      *webIP,

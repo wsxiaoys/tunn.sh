@@ -1,10 +1,15 @@
 package server
 
 import (
-	"crypto/hmac"
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,25 +20,77 @@ import (
 	"testing"
 	"time"
 
+	gossh "golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/store"
 )
 
+func sshHostEd25519PublicKey(t *testing.T, s *Server) ed25519.PublicKey {
+	t.Helper()
+	if len(s.SSH.HostSigners) == 0 {
+		t.Fatal("server has no SSH host signers")
+	}
+	cpk, ok := s.SSH.HostSigners[0].PublicKey().(gossh.CryptoPublicKey)
+	if !ok {
+		t.Fatalf("SSH host public key %T does not implement CryptoPublicKey", s.SSH.HostSigners[0].PublicKey())
+	}
+	pub, ok := cpk.CryptoPublicKey().(ed25519.PublicKey)
+	if !ok {
+		t.Fatalf("SSH host public key is %T, want ed25519.PublicKey", cpk.CryptoPublicKey())
+	}
+	if !bytes.Equal(pub, s.RigPublicKey()) {
+		t.Fatalf("RigPublicKey() = %x, want SSH host public key %x", s.RigPublicKey(), pub)
+	}
+	return pub
+}
+
+func verifyRigEd25519Signature(t *testing.T, pubKey ed25519.PublicKey, method, path, ts string, body []byte, gotSig string) {
+	t.Helper()
+	hexSig, ok := strings.CutPrefix(gotSig, "ed25519=")
+	if !ok {
+		t.Fatalf("X-Tunn-Signature = %q, want ed25519= prefix", gotSig)
+	}
+	sigBytes, err := hex.DecodeString(hexSig)
+	if err != nil {
+		t.Fatalf("X-Tunn-Signature hex decode %q: %v", hexSig, err)
+	}
+	if len(sigBytes) != ed25519.SignatureSize {
+		t.Fatalf("X-Tunn-Signature decoded len = %d, want %d", len(sigBytes), ed25519.SignatureSize)
+	}
+	bodySum := sha256.Sum256(body)
+	canonical := "tunn.sh/rig-exec/v1\n" + method + "\n" + path + "\n" + ts + "\n" + hex.EncodeToString(bodySum[:])
+	if !ed25519.Verify(pubKey, []byte(canonical), sigBytes) {
+		t.Fatalf("ed25519.Verify failed for X-Tunn-Signature %q", gotSig)
+	}
+}
+
 func TestRigConfigValidation(t *testing.T) {
 	t.Parallel()
-	newCfg := func(upstream, secret string) Config {
+	newCfg := func(upstream string) Config {
 		return Config{
 			HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
 			Public:      "tunn.sh",
 			RigUpstream: upstream,
-			RigSecret:   secret,
 		}
 	}
 
-	t.Run("missing_secret", func(t *testing.T) {
+	t.Run("non_ed25519_host_key", func(t *testing.T) {
 		t.Parallel()
-		_, err := New(newCfg("https://rig.example", ""))
-		if err == nil || !strings.Contains(err.Error(), "TUNN_RIG_SECRET") {
-			t.Fatalf("New(rig without secret) err = %v, want TUNN_RIG_SECRET error", err)
+		ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block, err := gossh.MarshalPrivateKey(ecKey, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = New(Config{
+			HostKeyPEM:  pem.EncodeToMemory(block),
+			Public:      "tunn.sh",
+			RigUpstream: "https://rig.example",
+		})
+		if err == nil || !strings.Contains(err.Error(), "Ed25519") {
+			t.Fatalf("New(rig with ECDSA host key) err = %v, want Ed25519 error", err)
 		}
 	})
 
@@ -49,7 +106,7 @@ func TestRigConfigValidation(t *testing.T) {
 	} {
 		t.Run("bad_url_"+bad, func(t *testing.T) {
 			t.Parallel()
-			_, err := New(newCfg(bad, "secret"))
+			_, err := New(newCfg(bad))
 			if err == nil || !strings.Contains(err.Error(), "bad rig upstream") {
 				t.Fatalf("New(%q) err = %v, want bad rig upstream error", bad, err)
 			}
@@ -58,16 +115,30 @@ func TestRigConfigValidation(t *testing.T) {
 
 	t.Run("valid_config", func(t *testing.T) {
 		t.Parallel()
-		s, err := New(newCfg("https://rig.example", "secret"))
+		s, err := New(newCfg("https://rig.example"))
 		if err != nil {
 			t.Fatalf("New(valid rig config) unexpected err: %v", err)
 		}
-		_ = s.Close()
+		defer s.Close()
+		sshHostEd25519PublicKey(t, s)
+	})
+
+	t.Run("ephemeral_host_key_valid", func(t *testing.T) {
+		t.Parallel()
+		s, err := New(Config{
+			Public:      "tunn.sh",
+			RigUpstream: "https://rig.example",
+		})
+		if err != nil {
+			t.Fatalf("New(ephemeral host key rig config) unexpected err: %v", err)
+		}
+		defer s.Close()
+		sshHostEd25519PublicKey(t, s)
 	})
 
 	t.Run("trailing_slash_normalized", func(t *testing.T) {
 		t.Parallel()
-		s, err := New(newCfg("https://rig.example/", "secret"))
+		s, err := New(newCfg("https://rig.example/"))
 		if err != nil {
 			t.Fatalf("New(trailing slash rig config) unexpected err: %v", err)
 		}
@@ -104,7 +175,6 @@ func TestRigHTTPProxyThroughServer(t *testing.T) {
 		s := newSSHTestServer(t, Config{
 			WebAddr:     "127.0.0.1:0",
 			RigUpstream: upstream.URL,
-			RigSecret:   "test-secret",
 		})
 		for _, tc := range []struct {
 			method string
@@ -151,7 +221,6 @@ func TestRigSSHUnconfigured(t *testing.T) {
 
 func TestRigSSHConfigured(t *testing.T) {
 	t.Parallel()
-	const secret = "rig-hmac-test-secret"
 
 	var hits atomic.Int32
 	var mode atomic.Value
@@ -211,8 +280,8 @@ func TestRigSSHConfigured(t *testing.T) {
 
 	s := newSSHTestServer(t, Config{
 		RigUpstream: upstream.URL,
-		RigSecret:   secret,
 	})
+	hostPub := sshHostEd25519PublicKey(t, s)
 	addr := listenSSHTest(t, s, false).Addr().String()
 
 	sshSigner, sshKey := mintSigner(t)
@@ -280,7 +349,7 @@ func TestRigSSHConfigured(t *testing.T) {
 
 	cl := dialSSH(t, addr, sshSigner)
 
-	// 200 OK with args: verify HMAC signature, headers, and JSON body.
+	// 200 OK with args: verify Ed25519 signature, headers, and JSON body.
 	{
 		mode.Store("ok")
 		out, errOut, code := runSSH(t, cl, "rig launch --size large")
@@ -297,14 +366,7 @@ func TestRigSSHConfigured(t *testing.T) {
 		if diff := time.Now().Unix() - tsInt; diff < -10 || diff > 10 {
 			t.Errorf("X-Tunn-Timestamp %d too far from now", tsInt)
 		}
-		bodySum := sha256.Sum256(gotBody)
-		canonical := "POST\n/v1/exec\n" + gotTS + "\n" + hex.EncodeToString(bodySum[:])
-		mac := hmac.New(sha256.New, []byte(secret))
-		_, _ = mac.Write([]byte(canonical))
-		wantSig := "v1=" + hex.EncodeToString(mac.Sum(nil))
-		if gotSig != wantSig {
-			t.Errorf("X-Tunn-Signature = %q, want %q", gotSig, wantSig)
-		}
+		verifyRigEd25519Signature(t, hostPub, http.MethodPost, "/v1/exec", gotTS, gotBody, gotSig)
 
 		var payload map[string]any
 		if err := json.Unmarshal(gotBody, &payload); err != nil {
@@ -389,18 +451,18 @@ func TestRigSSHConfigured(t *testing.T) {
 		if code != 1 || out != "partial" || !strings.Contains(errOut, "rig stream interrupted") {
 			t.Errorf("rig mid-stream EOF = (%d, %q, %q), want (1, %q, stderr containing %q)", code, out, errOut, "partial", "rig stream interrupted")
 		}
-		if strings.Contains(errOut, upstream.URL) || strings.Contains(errOut, secret) {
-			t.Errorf("mid-stream EOF stderr leaked upstream URL or secret: %q", errOut)
+		if strings.Contains(errOut, upstream.URL) {
+			t.Errorf("mid-stream EOF stderr leaked upstream URL: %q", errOut)
 		}
 	}
 
-	// Trailing slash in RigUpstream still posts to /v1/exec with valid HMAC.
+	// Trailing slash in RigUpstream still posts to /v1/exec with valid Ed25519 signature.
 	{
 		mode.Store("ok")
 		sSlash := newSSHTestServer(t, Config{
 			RigUpstream: upstream.URL + "/",
-			RigSecret:   secret,
 		})
+		slashPub := sshHostEd25519PublicKey(t, sSlash)
 		addrSlash := listenSSHTest(t, sSlash, false).Addr().String()
 		slashSigner, slashKey := mintSigner(t)
 		if _, err := sSlash.Mesh.Store.CreateRoom(slashKey); err != nil {
@@ -414,13 +476,28 @@ func TestRigSSHConfigured(t *testing.T) {
 		if gotPath != "/v1/exec" {
 			t.Errorf("trailing slash path = %q, want /v1/exec", gotPath)
 		}
-		bodySum := sha256.Sum256(gotBody)
-		canonical := "POST\n/v1/exec\n" + gotTS + "\n" + hex.EncodeToString(bodySum[:])
-		mac := hmac.New(sha256.New, []byte(secret))
-		_, _ = mac.Write([]byte(canonical))
-		wantSig := "v1=" + hex.EncodeToString(mac.Sum(nil))
-		if gotSig != wantSig {
-			t.Errorf("trailing slash X-Tunn-Signature = %q, want %q", gotSig, wantSig)
+		verifyRigEd25519Signature(t, slashPub, http.MethodPost, "/v1/exec", gotTS, gotBody, gotSig)
+	}
+
+	// Missing rigSigner fails closed without contacting upstream.
+	{
+		sNoKey := newSSHTestServer(t, Config{
+			RigUpstream: upstream.URL,
+		})
+		sNoKey.rigSigner = nil
+		addrNoKey := listenSSHTest(t, sNoKey, false).Addr().String()
+		noKeySigner, noKeyPub := mintSigner(t)
+		if _, err := sNoKey.Mesh.Store.CreateRoom(noKeyPub); err != nil {
+			t.Fatal(err)
+		}
+		beforeHits := hits.Load()
+		clNoKey := dialSSH(t, addrNoKey, noKeySigner)
+		out, errOut, code := runSSH(t, clNoKey, "rig status")
+		if code != 1 || out != "" || !strings.Contains(errOut, "rig service unavailable") {
+			t.Errorf("rig without signer = (%d, %q, %q), want (1, \"\", stderr containing %q)", code, out, errOut, "rig service unavailable")
+		}
+		if hits.Load() != beforeHits {
+			t.Errorf("rig without signer contacted upstream (%d -> %d)", beforeHits, hits.Load())
 		}
 	}
 }
@@ -433,7 +510,6 @@ func TestRigSSHTransportError(t *testing.T) {
 
 	s := newSSHTestServer(t, Config{
 		RigUpstream: deadURL,
-		RigSecret:   "super-secret",
 	})
 	addr := listenSSHTest(t, s, false).Addr().String()
 
@@ -447,7 +523,7 @@ func TestRigSSHTransportError(t *testing.T) {
 	if code != 1 || out != "" || errOut == "" {
 		t.Fatalf("rig transport error = (%d, %q, %q), want exit 1 with stderr", code, out, errOut)
 	}
-	if strings.Contains(errOut, deadURL) || strings.Contains(errOut, "super-secret") {
-		t.Errorf("stderr leaked upstream URL or secret: %q", errOut)
+	if strings.Contains(errOut, deadURL) {
+		t.Errorf("stderr leaked upstream URL: %q", errOut)
 	}
 }
