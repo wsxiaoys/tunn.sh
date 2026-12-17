@@ -16,14 +16,25 @@ import 'package:tunn_app/core/ssh/tunn_dial.dart';
 /// Resolves the relay target a node hops through, by id.
 typedef BastionHostResolver = RoomTarget? Function(String id);
 
+/// Connects a direct TCP [SSHSocket] to [host]:[port] within [timeout].
+typedef TcpSshSocketConnector =
+    Future<SSHSocket> Function(
+      String host,
+      int port, {
+      required Duration timeout,
+    });
+
 class SshClientFactory {
   SshClientFactory({
     this.resolveBastionHost,
     TunnDial? tunnDial,
-  }) : _tunnDial = tunnDial ?? defaultTunnDial();
+    @visibleForTesting TcpSshSocketConnector? tcpConnect,
+  }) : _tunnDial = tunnDial ?? defaultTunnDial(),
+       _tcpConnect = tcpConnect ?? TcpSshSocket.connect;
 
   final BastionHostResolver? resolveBastionHost;
   final TunnDial? _tunnDial;
+  final TcpSshSocketConnector _tcpConnect;
 
   Future<SSHClient> connect(RoomTarget host) async {
     SSHSocket? socket;
@@ -54,7 +65,7 @@ class SshClientFactory {
       }
       return _socketThroughBastion(host, referencedBastion);
     }
-    return TcpSshSocket.connect(
+    return _tcpConnect(
       host.host.trim(),
       host.port,
       timeout: Duration(seconds: host.connectionTimeoutSeconds),
