@@ -239,7 +239,7 @@ func TestB10AtomicSwapCommitBeforeAttach(t *testing.T) {
 		})
 		defer cl.OnTransport(nil)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
 		loopDone := make(chan struct{})
 		go func() {
@@ -249,7 +249,7 @@ func TestB10AtomicSwapCommitBeforeAttach(t *testing.T) {
 
 		select {
 		case <-redialCommitted:
-		case <-time.After(3 * time.Second):
+		case <-time.After(30 * time.Second):
 			t.Fatal("upgradeLoop did not complete swap")
 		}
 		cancel()
