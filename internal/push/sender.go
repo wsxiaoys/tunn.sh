@@ -396,9 +396,15 @@ func (s *Sender) pruneIfUnchanged(ep Endpoint) {
 			return store.PushEndpoint{}, store.PushUpdateDelete, nil
 		}
 	})
-	if err == nil && pruned {
+	if err != nil {
+		slog.Warn("push token prune failed", "fp", ep.FP, "platform", ep.Platform, "err", err)
+		return
+	}
+	if pruned {
 		if claimer, ok := s.registry.(store.LiveStartClaimer); ok {
-			_ = claimer.ReleaseLiveStart(ep.FP)
+			if err := claimer.ReleaseLiveStart(ep.FP); err != nil {
+				slog.Warn("push live start claim release failed", "fp", ep.FP, "err", err)
+			}
 		}
 	}
 }

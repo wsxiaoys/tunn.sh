@@ -24,6 +24,7 @@ import (
 
 	"tunn.sh/internal/dialcli"
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/flock"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
@@ -85,11 +86,11 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	// Non-blocking: if another sync is already running, bow out.
-	unlock, ok := tryLock(filepath.Join(state, "sync.lock"))
-	if !ok {
+	guard, err := flock.TryLock(filepath.Join(state, "sync.lock"), 0o644)
+	if err != nil {
 		return nil
 	}
-	defer unlock()
+	defer guard.Release()
 
 	stampPath := filepath.Join(state, "sync.stamp")
 	st := readStamp(stampPath)

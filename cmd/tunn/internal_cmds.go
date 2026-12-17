@@ -105,8 +105,11 @@ func runSignal(args []string, stderr io.Writer) int {
 		return code
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	if *warm {
-		if err := dialcli.WarmSignal(*relay); err != nil {
+		if err := dialcli.WarmSignal(ctx, *relay); err != nil {
 			fmt.Fprintln(stderr, "tunn.sh: _signal --warm:", err)
 			return exitErr
 		}
@@ -117,8 +120,6 @@ func runSignal(args []string, stderr io.Writer) int {
 	if idleDur == 0 {
 		idleDur = signalIdleDefault()
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	if err := dialcli.RunSignalProxy(ctx, dialcli.SignalProxyConfig{
 		Relay: *relay,
 		Sock:  *sock,

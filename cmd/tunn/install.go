@@ -140,7 +140,7 @@ func runInstall(args []string, stderr io.Writer) int {
 		}
 	}
 
-	_ = warmSignal(*relay)
+	_ = warmSignal(context.Background(), *relay)
 
 	binStatus := binPath
 	if runtime.GOOS == "windows" {

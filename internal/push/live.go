@@ -1,6 +1,7 @@
 package push
 
 import (
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -347,19 +348,23 @@ func (c *LiveCoordinator) startEndTimer(roomID, fp, expectedToken string, gen ui
 
 func (c *LiveCoordinator) releaseStartClaim(fp string) {
 	if c.claimer != nil {
-		_ = c.claimer.ReleaseLiveStart(fp)
+		if err := c.claimer.ReleaseLiveStart(fp); err != nil {
+			slog.Warn("push live start claim release failed", "fp", fp, "err", err)
+		}
 	}
 }
 
 func (c *LiveCoordinator) clearUpdateTokenAndReleaseClaim(fp, expectedToken string) {
-	_ = c.reg.UpdatePushEndpoint(fp, func(cur store.PushEndpoint, found bool) (store.PushEndpoint, store.PushUpdateAction, error) {
+	if err := c.reg.UpdatePushEndpoint(fp, func(cur store.PushEndpoint, found bool) (store.PushEndpoint, store.PushUpdateAction, error) {
 		if !found || cur.LiveUpdateToken != expectedToken {
 			return store.PushEndpoint{}, store.PushUpdateAbort, nil
 		}
 		cur.LiveUpdateToken = ""
 		cur.UpdatedAt = c.now().UTC()
 		return cur, store.PushUpdatePut, nil
-	})
+	}); err != nil {
+		slog.Warn("push live update token clear failed", "fp", fp, "err", err)
+	}
 	c.releaseStartClaim(fp)
 }
 

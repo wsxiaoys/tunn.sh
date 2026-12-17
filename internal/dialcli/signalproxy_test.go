@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/dial"
+	"tunn.sh/internal/flock"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 )
@@ -545,10 +546,11 @@ func TestRunSignalProxyDoesNotDeleteReplacedSocket(t *testing.T) {
 
 			// Simulate a concurrent spawner replacing sock with a fresh listener
 			// (new inode) before the old proxy's defer cleanup runs.
-			release, ok := tryLock(cfg.lockPath())
-			if !ok {
-				t.Fatal("failed to acquire spawn lock")
+			guard, err := flock.TryLock(cfg.lockPath(), 0o644)
+			if err != nil {
+				t.Fatalf("failed to acquire spawn lock: %v", err)
 			}
+			release := func() { _ = guard.Release() }
 			if err := os.Remove(sock); err != nil {
 				release()
 				t.Fatalf("remove old sock: %v", err)

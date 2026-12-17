@@ -69,7 +69,7 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	})
 
 	warmed := ""
-	warmSignal = func(relay string) error { warmed = relay; return nil }
+	warmSignal = func(_ context.Context, relay string) error { warmed = relay; return nil }
 	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
 		return "hazy-gecko-59", nil
 	}
@@ -186,7 +186,7 @@ func TestInstallCmdCancelDoesNotModifyAnything(t *testing.T) {
 		t.Error("fetchRoom must not be called when cancelled")
 		return "", nil
 	}
-	warmSignal = func(string) error {
+	warmSignal = func(context.Context, string) error {
 		t.Error("warmSignal must not be called when cancelled")
 		return nil
 	}
@@ -219,7 +219,7 @@ func TestInstallCmdSkillFetchWarningIsNonFatal(t *testing.T) {
 	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
 		return "", errors.New("not in a room")
 	}
-	warmSignal = func(string) error { return nil }
+	warmSignal = func(context.Context, string) error { return nil }
 
 	var out, errb strings.Builder
 	if code := run([]string{"install"}, &out, &errb); code != 0 {
@@ -248,7 +248,7 @@ func TestInstallCmdPersistsSSH443FromEnv(t *testing.T) {
 	fetchRoom = func(_ context.Context, _ []string, _ string) (string, error) {
 		return "hazy-gecko-59", nil
 	}
-	warmSignal = func(string) error { return nil }
+	warmSignal = func(context.Context, string) error { return nil }
 
 	// 1. TUNN_SSH_443=always persists SSH443=true and reports it in the summary.
 	t.Setenv("TUNN_SSH_443", "always")

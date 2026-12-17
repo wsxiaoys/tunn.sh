@@ -3,6 +3,8 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -270,14 +272,26 @@ func upgradeLeftPath(state string) string { return filepath.Join(state, "upgrade
 // effort: a failed write only costs the guard on the next connect, never the
 // upgrade itself.
 func recordUpgradeLeft(state, build string) {
+	recordUpgradeLeftWithLog(nil, state, build)
+}
+
+func recordUpgradeLeftWithLog(log io.Writer, state, build string) {
 	if state == "" || build == "" {
 		return
 	}
 	tmp := upgradeLeftPath(state) + ".tmp"
 	if err := os.WriteFile(tmp, []byte(build+"\n"), 0o600); err != nil {
+		if log != nil {
+			fmt.Fprintf(log, "tunn.sh: recording upgrade.left: %v\n", err)
+		}
 		return
 	}
-	_ = os.Rename(tmp, upgradeLeftPath(state))
+	if err := os.Rename(tmp, upgradeLeftPath(state)); err != nil {
+		if log != nil {
+			fmt.Fprintf(log, "tunn.sh: recording upgrade.left: %v\n", err)
+		}
+		_ = os.Remove(tmp)
+	}
 }
 
 // upgradeLeft returns the build this node last left, or "" when none is
@@ -459,7 +473,7 @@ func upgrade(ctx context.Context, cfg Config, build string, abort func() bool) e
 	}
 	// Record the build being left before the exec: the new image cannot know
 	// it, and upgradeAvailable uses it to refuse a return to it.
-	recordUpgradeLeft(cfg.StateDir, cfg.hooks.build())
+	recordUpgradeLeftWithLog(cfg.Log, cfg.StateDir, cfg.hooks.build())
 	// Reap the daemon's children before replacing the image: none of them
 	// survives the exec (it closes their descriptors), and a child the new image
 	// has no *exec.Cmd for would stay an unreaped zombie of this pid forever.

@@ -378,7 +378,11 @@ func (s *session) broadcastInputLocked() {
 // hold s.mu.
 func (s *session) sessionCtxLocked() context.Context {
 	if s.ctx == nil {
-		s.ctx, s.cancel = context.WithCancel(context.Background())
+		parent := context.Background()
+		if s.srv != nil && s.srv.ctx != nil {
+			parent = s.srv.ctx
+		}
+		s.ctx, s.cancel = context.WithCancel(parent)
 		if s.hangingUp {
 			s.cancel()
 		}

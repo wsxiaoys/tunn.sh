@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/flock"
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
 )
@@ -427,8 +428,9 @@ func withCacheLock(cachePath string, fn func()) {
 	if os.MkdirAll(filepath.Dir(cachePath), 0o700) != nil {
 		return
 	}
-	unlock, _ := lockFile(cachePath + ".lock")
-	defer unlock()
+	if guard, err := flock.Lock(cachePath+".lock", 0o600); err == nil {
+		defer guard.Release()
+	}
 	fn()
 }
 

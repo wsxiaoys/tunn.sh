@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"tunn.sh/internal/flock"
 	"tunn.sh/internal/usersvc"
 )
 
@@ -309,11 +310,10 @@ func pidFilePath(state string) string { return filepath.Join(state, "daemon.pid"
 
 // daemonLock is a held single-instance lock: the open pid file carrying the
 // exclusive flock. Keep it for the process lifetime.
-type daemonLock struct{ f *os.File }
+type daemonLock struct{ g *flock.Guard }
 
 func (l *daemonLock) release() {
-	_ = syscall.Flock(int(l.f.Fd()), syscall.LOCK_UN)
-	_ = l.f.Close()
+	_ = l.g.Release()
 }
 
 // lockDaemon takes the daemon's single-instance lock and records our pid in it.
@@ -349,21 +349,17 @@ func lockDaemon(state string) (*daemonLock, error) {
 	}
 	path := pidFilePath(state)
 	for try := 0; ; try++ {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
-		if err != nil {
-			return nil, err
-		}
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		g, err := flock.TryLock(path, 0o644)
 		if err == nil {
+			f := g.File()
 			_ = f.Truncate(0)
 			if _, werr := f.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0); werr != nil {
-				f.Close()
+				_ = g.Release()
 				return nil, werr
 			}
-			return &daemonLock{f: f}, nil
+			return &daemonLock{g: g}, nil
 		}
-		f.Close()
-		if !errors.Is(err, syscall.EWOULDBLOCK) {
+		if !errors.Is(err, flock.ErrWouldBlock) {
 			return nil, fmt.Errorf("lock %s: %w", path, err)
 		}
 		if try >= daemonLockTries { // daemonLockTries retries after the first try
@@ -405,12 +401,12 @@ func daemonRunning(state string) bool {
 		return false
 	}
 	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return errors.Is(err, syscall.EWOULDBLOCK)
+	if err := flock.TryLockFile(f); err != nil {
+		return errors.Is(err, flock.ErrWouldBlock)
 	}
 	// We took the lock, so no daemon holds it. Release at once and report not
 	// running; the daemon's own lock is the only liveness signal.
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = flock.UnlockFile(f)
 	return false
 }
 

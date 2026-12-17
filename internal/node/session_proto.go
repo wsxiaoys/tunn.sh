@@ -79,9 +79,6 @@ func (s *session) runProto(src muxer.ProtoSource) {
 		defer s.cs.clearShell(s)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	switchCh := make(chan string, 1)
 	s.mu.Lock()
 	if s.hangingUp {
@@ -89,10 +86,12 @@ func (s *session) runProto(src muxer.ProtoSource) {
 		s.finish(nil)
 		return
 	}
+	ctx, cancel := context.WithCancel(s.sessionCtxLocked())
 	s.protoSwitch = switchCh
 	s.protoCancel = cancel
 	unit := s.selectedUnit
 	s.mu.Unlock()
+	defer cancel()
 	defer s.cleanupProto()
 
 	s.startProtoInputPump(switchCh)
