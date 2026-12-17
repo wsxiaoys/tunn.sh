@@ -320,8 +320,17 @@ func probePortal(ctx context.Context, host string) (detected bool, portalURL str
 		return false, ""
 	}
 	req.Header.Set(proto.PortalChallengeHeader, nonce)
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+		tr.Proxy = nil
+	} else {
+		tr = &http.Transport{Proxy: nil}
+	}
+	defer tr.CloseIdleConnections()
 	client := &http.Client{
-		Timeout: portalTimeout,
+		Transport: tr,
+		Timeout:   portalTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

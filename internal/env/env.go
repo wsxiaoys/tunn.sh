@@ -5,7 +5,10 @@
 package env
 
 import (
+	"net/netip"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -57,4 +60,80 @@ func isWinOpenSSHFDState(entry string) bool {
 		return false
 	}
 	return strings.EqualFold(key[len(key)-len(winOpenSSHFDStateSuffix):], winOpenSSHFDStateSuffix)
+}
+
+var proxyEnvVars = []string{
+	"HTTP_PROXY",
+	"http_proxy",
+	"HTTPS_PROXY",
+	"https_proxy",
+	"ALL_PROXY",
+	"all_proxy",
+}
+
+// IsSelfProxyURL reports whether raw parses as a proxy URL pointing to a
+// loopback host (localhost, 127.0.0.0/8, ::1) on one of the given ports.
+// Values without a scheme are parsed with an "http://" prefix to match Go's
+// httpproxy and ssh443 semantics. Non-positive ports in ports are ignored.
+func IsSelfProxyURL(raw string, ports []int) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(ports) == 0 {
+		return false
+	}
+	if !strings.Contains(s, "://") {
+		s = "http://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	portStr := u.Port()
+	if portStr == "" {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 {
+		return false
+	}
+	portMatched := false
+	for _, p := range ports {
+		if p > 0 && p == port {
+			portMatched = true
+			break
+		}
+	}
+	if !portMatched {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
+// SanitizeSelfProxyEnv unsets any standard proxy environment variable
+// (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and their lowercase counterparts) that
+// points to a loopback address on one of ports. Proxy variables targeting
+// external hosts or unrelated local ports are preserved. Returns the names of
+// the variables that were unset.
+func SanitizeSelfProxyEnv(ports ...int) []string {
+	var unset []string
+	for _, key := range proxyEnvVars {
+		val, ok := os.LookupEnv(key)
+		if !ok || !IsSelfProxyURL(val, ports) {
+			continue
+		}
+		if err := os.Unsetenv(key); err == nil {
+			unset = append(unset, key)
+		}
+	}
+	return unset
 }

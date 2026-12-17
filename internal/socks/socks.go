@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -616,6 +617,33 @@ func readAddr(c net.Conn, atyp byte) (string, error) {
 	return "", fmt.Errorf("unsupported address type 0x%02x", atyp)
 }
 
+// isSelfTarget reports whether host:port targets this Server's own bound
+// loopback port, preventing local proxy-to-self connection loops.
+func (s *Server) isSelfTarget(host, port string) bool {
+	if port == "" {
+		return false
+	}
+	s.lnMu.Lock()
+	ln := s.ln
+	s.lnMu.Unlock()
+	if ln == nil {
+		return false
+	}
+	_, boundPort, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil || boundPort != port {
+		return false
+	}
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	if h == "localhost" {
+		return true
+	}
+	ip, err := netip.ParseAddr(h)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
 // open routes one request: a ".tunn" host goes to its node's loopback, anything
 // else is dialed directly.
 func (s *Server) open(req request) (io.ReadWriteCloser, error) {
@@ -625,6 +653,9 @@ func (s *Server) open(req request) (io.ReadWriteCloser, error) {
 			return nil, &socksError{code: repHostUnreachable, msg: "not a node name: " + req.host}
 		}
 		return s.openNode(name, req.port)
+	}
+	if s.isSelfTarget(req.host, req.port) {
+		return nil, &socksError{code: repConnectionNotAllowed, msg: "refusing self-connection"}
 	}
 	c, err := net.DialTimeout("tcp", net.JoinHostPort(req.host, req.port), directDialTimeout)
 	if err != nil {

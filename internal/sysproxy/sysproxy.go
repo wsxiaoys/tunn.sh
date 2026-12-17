@@ -78,18 +78,23 @@ func LoadState(statePath string) (State, bool, error) {
 }
 
 // FormatRules returns ready-to-paste Clash/Mihomo and Surge snippets that route
-// *.tunn at host:port, for when a conflict left the system PAC slot alone.
+// *.tunn at host:port (with anti-loopback DIRECT rules for the tunn binary and
+// tunn.sh relay), for when a conflict left the system PAC slot alone.
 func FormatRules(host string, port int) string {
 	return fmt.Sprintf(`Clash / Mihomo:
 proxies:
   - {name: tunn-local, type: http, server: %[1]s, port: %[2]d}
 rules:
+  - PROCESS-NAME,tunn,DIRECT
+  - DOMAIN,tunn.sh,DIRECT
   - DOMAIN-SUFFIX,tunn,tunn-local
 
 Surge:
 [Proxy]
 tunn-local = http, %[1]s, %[2]d
 [Rule]
+PROCESS-NAME,tunn,DIRECT
+DOMAIN,tunn.sh,DIRECT
 DOMAIN-SUFFIX,tunn,tunn-local
 `, host, port)
 }

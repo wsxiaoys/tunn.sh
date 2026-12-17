@@ -383,6 +383,7 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 
 	proxyHandler, err := upNewProxyHandler(webproxy.Config{
 		Addr:           actualAddr,
+		BypassHosts:    []string{relayHostForPAC(cfg.Relay)},
 		Log:            logWriter,
 		RewriteRules:   initialRewrite,
 		OnHostRejected: rt.recordRewritePrompt,
@@ -422,6 +423,15 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 		return exitErr
 	}
 	actualExitAddr := exitLn.Addr().String()
+	actualExitPort := exitPort
+	if ta, ok := exitLn.Addr().(*net.TCPAddr); ok && ta.Port > 0 {
+		actualExitPort = ta.Port
+	} else if _, portStr, perr := net.SplitHostPort(actualExitAddr); perr == nil {
+		if p, aerr := strconv.Atoi(portStr); aerr == nil && p > 0 {
+			actualExitPort = p
+		}
+	}
+	env.SanitizeSelfProxyEnv(actualPort, actualExitPort)
 	rt.exitAddr = actualExitAddr
 	proxyHandler.SetPACProxyAddr(actualExitAddr)
 
@@ -735,6 +745,19 @@ func listenHostFromPAC(pacURL string) string {
 		return ""
 	}
 	return u.Host
+}
+
+// relayHostForPAC extracts the bare relay hostname (without :port or IPv6
+// brackets) for PAC bypass rules, defaulting to upDefaultRelay when empty.
+func relayHostForPAC(relay string) string {
+	r := strings.TrimSpace(relay)
+	if r == "" {
+		r = upDefaultRelay
+	}
+	if h, _, err := net.SplitHostPort(r); err == nil {
+		r = h
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(r, "["), "]")
 }
 
 // upListenAddr determines the loopback address where `tunn _up` is expected to
