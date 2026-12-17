@@ -709,7 +709,7 @@ button:focus-visible {
   border-color: var(--accent-border);
 }
 
-/* Alerts & Rules box */
+/* Alerts */
 .alert {
   margin-top: 0.9rem;
   padding: 0.6rem 0.8rem;
@@ -722,37 +722,6 @@ button:focus-visible {
   background: var(--err-dim);
   border: 1px solid var(--err-border);
   color: var(--err-text);
-}
-
-.rules-box {
-  margin-top: 0.95rem;
-  border: 1px solid var(--warn-border);
-  background: var(--warn-dim);
-  border-radius: 9px;
-  padding: 0.8rem 0.9rem;
-}
-
-.rules-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  margin-bottom: 0.6rem;
-  color: var(--warn-text);
-  font-size: 0.82rem;
-  line-height: 1.4;
-}
-
-.rules-box pre {
-  margin: 0;
-  padding: 0.7rem 0.8rem;
-  background: var(--code-bg);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  overflow-x: auto;
-  color: var(--text);
-  font-size: 0.79rem;
-  line-height: 1.5;
 }
 
 /* Live Logs */

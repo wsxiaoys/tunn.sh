@@ -716,9 +716,9 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 	}
 }
 
-// Conflict when enabling web proxy returns copyable Clash/Surge rules in both
-// POST /v1/web and GET /v1/status.
-func TestUpConflictReturnsRules(t *testing.T) {
+// Conflict when enabling web proxy reports PACState="conflict" and Conflicts in
+// both POST /v1/web and GET /v1/status.
+func TestUpConflictReportsConflicts(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
 	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
@@ -742,11 +742,11 @@ func TestUpConflictReturnsRules(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&toggle); err != nil {
 		t.Fatal(err)
 	}
-	if toggle.PACState != "conflict" || !strings.Contains(toggle.Rules, "DOMAIN-SUFFIX,tunn,tunn-local") {
-		t.Fatalf("toggle conflict resp = %+v, want conflict + rules", toggle)
+	if toggle.PACState != "conflict" || len(toggle.Conflicts) != 1 || toggle.Conflicts[0].Target != "Wi-Fi" {
+		t.Fatalf("toggle conflict resp = %+v, want conflict + Wi-Fi conflict", toggle)
 	}
 
-	// GET /v1/status reflects the same conflict + rules pointing to unified proxy port.
+	// GET /v1/status reflects the same conflict.
 	sresp, err := http.Get(baseURL + "/v1/status")
 	if err != nil {
 		t.Fatal(err)
@@ -756,14 +756,29 @@ func TestUpConflictReturnsRules(t *testing.T) {
 	if err := json.NewDecoder(sresp.Body).Decode(&rep); err != nil {
 		t.Fatal(err)
 	}
-	if rep.Device.Exit != nil && rep.Device.Exit.Listen != "" {
-		_, exitPortStr, _ := net.SplitHostPort(rep.Device.Exit.Listen)
-		if exitPortStr != "" && !strings.Contains(toggle.Rules, exitPortStr) {
-			t.Fatalf("toggle.Rules = %q, want unified proxy port %s", toggle.Rules, exitPortStr)
-		}
+	if rep.Device.PACState != "conflict" || len(rep.Device.Conflicts) != 1 || rep.Device.Conflicts[0].Target != "Wi-Fi" {
+		t.Fatalf("status device = %+v, want conflict + Wi-Fi conflict", rep.Device)
 	}
-	if rep.Device.PACState != "conflict" || !strings.Contains(rep.Device.Rules, "DOMAIN-SUFFIX,tunn,tunn-local") {
-		t.Fatalf("status device = %+v, want conflict + rules", rep.Device)
+}
+
+func TestRelayHostForPAC(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		relay string
+		want  string
+	}{
+		{"", upDefaultRelay},
+		{"   ", upDefaultRelay},
+		{"tunn.sh", "tunn.sh"},
+		{"tunn.sh:22", "tunn.sh"},
+		{"relay.example.com:2222", "relay.example.com"},
+		{"[2001:db8::1]:2222", "2001:db8::1"},
+		{"[2001:db8::1]", "2001:db8::1"},
+	}
+	for _, tc := range cases {
+		if got := relayHostForPAC(tc.relay); got != tc.want {
+			t.Errorf("relayHostForPAC(%q) = %q, want %q", tc.relay, got, tc.want)
+		}
 	}
 }
 

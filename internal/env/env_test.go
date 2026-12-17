@@ -1,7 +1,6 @@
 package env
 
 import (
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -110,100 +109,5 @@ func TestSubprocessEnvStripsFDState(t *testing.T) {
 	}
 	if !sawKeep {
 		t.Fatalf("SubprocessEnv dropped unrelated %s", keepKey)
-	}
-}
-
-func TestIsSelfProxyURL(t *testing.T) {
-	t.Parallel()
-	ports := []int{22879, 22880, 0, -1}
-	cases := []struct {
-		raw  string
-		want bool
-	}{
-		// Matching loopback addresses on self ports
-		{"http://127.0.0.1:22880", true},
-		{"https://127.0.0.1:22879", true},
-		{"socks5h://127.0.0.1:22880", true},
-		{"socks5://127.1.2.3:22880/", true},
-		{"http://localhost:22880", true},
-		{"http://LOCALHOST.:22880", true},
-		{"http://[::1]:22880", true},
-		{"socks5h://[::1]:22879", true},
-		{"http://user:pass@127.0.0.1:22880", true},
-		{"127.0.0.1:22880", true},
-		{"localhost:22879", true},
-		{"[::1]:22880", true},
-		{"  http://127.0.0.1:22880  ", true},
-
-		// Non-matching: unrelated local ports
-		{"http://127.0.0.1:7890", false},
-		{"socks5h://127.0.0.1:1080", false},
-		{"http://localhost:8080", false},
-		{"http://[::1]:3128", false},
-
-		// Non-matching: external hosts (even on same port)
-		{"http://proxy.corp.example:22880", false},
-		{"http://10.0.0.1:22880", false},
-		{"http://192.168.1.1:22880", false},
-		{"http://0.0.0.0:22880", false},
-		{"http://[::]:22880", false},
-
-		// Non-matching: missing port, empty, invalid
-		{"", false},
-		{"   ", false},
-		{"http://127.0.0.1", false},
-		{"http://localhost", false},
-		{"http://127.0.0.1:0", false},
-		{"not a url :::://", false},
-	}
-
-	for _, tc := range cases {
-		if got := IsSelfProxyURL(tc.raw, ports); got != tc.want {
-			t.Errorf("IsSelfProxyURL(%q, %v) = %v, want %v", tc.raw, ports, got, tc.want)
-		}
-	}
-
-	if IsSelfProxyURL("http://127.0.0.1:22880", nil) {
-		t.Error("IsSelfProxyURL with nil ports = true, want false")
-	}
-	if IsSelfProxyURL("http://127.0.0.1:22880", []int{0, -22880}) {
-		t.Error("IsSelfProxyURL with non-positive ports = true, want false")
-	}
-}
-
-func TestSanitizeSelfProxyEnv(t *testing.T) {
-	// Ensure clean baseline for all 6 vars.
-	for _, k := range proxyEnvVars {
-		t.Setenv(k, "")
-		_ = os.Unsetenv(k)
-	}
-
-	t.Setenv("HTTP_PROXY", "http://127.0.0.1:22880")
-	t.Setenv("http_proxy", "http://corp-proxy.internal:8080")
-	t.Setenv("HTTPS_PROXY", "socks5h://[::1]:22879")
-	t.Setenv("https_proxy", "http://127.0.0.1:7890")
-	t.Setenv("ALL_PROXY", "LOCALHOST.:22880")
-	t.Setenv("all_proxy", "socks5://127.0.0.1:1080")
-
-	unset := SanitizeSelfProxyEnv(22879, 22880)
-	wantUnset := []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"}
-	if !reflect.DeepEqual(unset, wantUnset) {
-		t.Fatalf("SanitizeSelfProxyEnv = %v, want %v", unset, wantUnset)
-	}
-
-	for _, k := range wantUnset {
-		if v, ok := os.LookupEnv(k); ok {
-			t.Errorf("%s still set to %q after sanitize", k, v)
-		}
-	}
-	wantKept := map[string]string{
-		"http_proxy":  "http://corp-proxy.internal:8080",
-		"https_proxy": "http://127.0.0.1:7890",
-		"all_proxy":   "socks5://127.0.0.1:1080",
-	}
-	for k, want := range wantKept {
-		if got := os.Getenv(k); got != want {
-			t.Errorf("%s = %q, want preserved %q", k, got, want)
-		}
 	}
 }

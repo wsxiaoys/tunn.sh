@@ -109,18 +109,6 @@ export function ProxyCard({
     ? applied
     : applied.slice(0, MAX_VISIBLE_INTERFACES);
 
-  let rulesReason = "System proxy slot is managed by another tool.";
-  if (device?.rules) {
-    if (conflicts.length > 0) {
-      rulesReason =
-        "Another proxy manager owns the system slot. Add these rules:";
-    } else {
-      rulesReason =
-        device.unsupported_reason ||
-        "Automatic system PAC is unavailable here. Add these rules:";
-    }
-  }
-
   const exitEnabled = Boolean(exitData?.enabled);
   const relayNodes = Array.isArray(exitData?.nodes)
     ? exitData.nodes.filter((n) => Boolean(n && n.relay && n.name))
@@ -231,8 +219,8 @@ export function ProxyCard({
               <h3 id="pac-heading">System Proxy (PAC)</h3>
             </div>
             <p className="hint">
-              Install the local PAC into OS settings for browsers. Turn OFF when
-              using Clash, Karing, or Surge manually.
+              Install the local PAC into OS settings for browsers. Turn OFF if
+              you manage your system proxy manually.
             </p>
           </div>
           <div className="switch-wrap">
@@ -339,19 +327,6 @@ export function ProxyCard({
           hidden={!webError}
         >
           {webError}
-        </div>
-
-        <div id="rules-box" className="rules-box" hidden={!device?.rules}>
-          <div className="rules-head">
-            <span id="rules-reason">{rulesReason}</span>
-            <CopyButton
-              id="copy-rules"
-              className="btn btn-sm"
-              value={device?.rules || ""}
-              label="Copy rules"
-            />
-          </div>
-          <pre id="rules-pre">{device?.rules || ""}</pre>
         </div>
       </div>
 
