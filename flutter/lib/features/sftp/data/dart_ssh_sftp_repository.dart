@@ -12,12 +12,16 @@ import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 
 class DartSshSftpRepository implements SftpRepository {
-  const DartSshSftpRepository({this.resolveBastionHost});
+  const DartSshSftpRepository({
+    this.resolveBastionHost,
+    SshClientFactory? clientFactory,
+  }) : _injectedClientFactory = clientFactory;
 
   final BastionHostResolver? resolveBastionHost;
-  SshClientFactory get _clientFactory => SshClientFactory(
-    resolveBastionHost: resolveBastionHost,
-  );
+  final SshClientFactory? _injectedClientFactory;
+  SshClientFactory get _clientFactory =>
+      _injectedClientFactory ??
+      SshClientFactory(resolveBastionHost: resolveBastionHost);
 
   @override
   Future<SftpSession> connect(RoomTarget host) async {
