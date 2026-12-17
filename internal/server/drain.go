@@ -71,16 +71,25 @@ func (s *Server) Close() error {
 	return nil
 }
 
-// stopAccepting closes the listeners only. An already canceled context makes
-// Shutdown close the listeners and return without waiting: neither server
-// closes its active connections there (the relay's WebSockets are hijacked,
-// so http.Server does not track them at all).
+// stopAccepting closes the listeners only. For SSH, we close the recorded
+// listeners directly instead of calling s.SSH.Shutdown(now): charm.land/ssh's
+// Shutdown always spawns a goroutine calling connWg.Wait() even with an
+// already-canceled context, which races with trackConn's connWg.Add(1) for
+// connections finishing auth at the same moment. Live SSH connections stay
+// open until closeAll() calls s.SSH.Close(). For Web and Metrics, an already
+// canceled context makes http.Server.Shutdown close the listeners and return
+// without waiting (the relay's WebSockets are hijacked, so http.Server does
+// not track them at all).
 func (s *Server) stopAccepting() {
+	s.sshListenersMu.Lock()
+	sshListeners := s.sshListeners
+	s.sshListeners = nil
+	s.sshListenersMu.Unlock()
+	for _, ln := range sshListeners {
+		_ = ln.Close()
+	}
 	now, cancel := context.WithCancel(context.Background())
 	cancel()
-	if s.SSH != nil {
-		_ = s.SSH.Shutdown(now)
-	}
 	if s.Web != nil {
 		_ = s.Web.Shutdown(now)
 	}
