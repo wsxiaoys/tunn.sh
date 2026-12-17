@@ -29,6 +29,9 @@
 		78F600262EC4000100C636F1 /* TunnBrowserNavigationDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F600032EC4000100C636F1 /* TunnBrowserNavigationDelegate.swift */; };
 		78F600272EC4000100C636F1 /* TunnBrowserUIDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F600042EC4000100C636F1 /* TunnBrowserUIDelegate.swift */; };
 		7884E8832EC3CC0700C636F7 /* TunnPushBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8822EC3CC0700C636F6 /* TunnPushBridge.swift */; };
+		A11F00012F00000000000001 /* TunnPushBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8822EC3CC0700C636F6 /* TunnPushBridge.swift */; };
+		A11F00022F00000000000002 /* PushBridge.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F300012EC4000100C636F1 /* PushBridge.g.swift */; };
+		A11F00032F00000000000003 /* TunnLiveActivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F200022EC4000100C636F1 /* TunnLiveActivityManager.swift */; };
 		7884E8852EC3CC0700C636F9 /* TunnNetworkPathMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8842EC3CC0700C636F8 /* TunnNetworkPathMonitor.swift */; };
 		78F300112EC4000100C636F1 /* PushBridge.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F300012EC4000100C636F1 /* PushBridge.g.swift */; };
 		78F300122EC4000100C636F1 /* BrowserBridge.g.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F300022EC4000100C636F1 /* BrowserBridge.g.swift */; };
@@ -645,6 +648,9 @@
 				78F600252EC4000100C636F1 /* TunnBrowserScripts.swift in Sources */,
 				78F600262EC4000100C636F1 /* TunnBrowserNavigationDelegate.swift in Sources */,
 				78F600272EC4000100C636F1 /* TunnBrowserUIDelegate.swift in Sources */,
+				A11F00012F00000000000001 /* TunnPushBridge.swift in Sources */,
+				A11F00022F00000000000002 /* PushBridge.g.swift in Sources */,
+				A11F00032F00000000000003 /* TunnLiveActivityManager.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
