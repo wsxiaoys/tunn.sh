@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -513,7 +514,7 @@ func TestUpExitBindFailureReturnsExitErr(t *testing.T) {
 	}
 }
 
-func TestUpExitTogglePACSynchronization(t *testing.T) {
+func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
 
@@ -631,83 +632,101 @@ func TestUpExitTogglePACSynchronization(t *testing.T) {
 	}
 
 	forbiddenRe := regexp.MustCompile(`isInNet|dnsResolve`)
+	expectedPAC := webproxy.BuildPAC(webproxy.PACConfig{ProxyAddr: exitAddr})
 
-	// 1. System PAC is OFF: toggling Exit on & off does NOT call ApplyPAC/RestorePAC,
-	// while /proxy.pac reflects Exit state and always targets exitAddr (never addr).
+	assertPlainPAC := func(stage string) {
+		t.Helper()
+		body := getPAC()
+		if body != expectedPAC {
+			t.Fatalf("%s: /proxy.pac = %q, want plain *.tunn-only PAC %q", stage, body, expectedPAC)
+		}
+		if strings.Contains(body, "PROXY "+addr) {
+			t.Fatalf("%s: /proxy.pac must never reference panel addr %s:\n%s", stage, addr, body)
+		}
+		if forbiddenRe.MatchString(body) {
+			t.Fatalf("%s: /proxy.pac contains forbidden resolver call:\n%s", stage, body)
+		}
+	}
+
+	// Verify the unified proxy (:22880) always routes *.tunn regardless of
+	// web_enabled or exitEnabled (with a nonexistent ssh binary, reaching the
+	// webproxy dial path returns 502 rather than 403).
+	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
+	unifiedProxyClient := &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: exitAddr}),
+		},
+		Timeout: 2 * time.Second,
+	}
+	assertUnifiedRoutesTunn := func(stage string) {
+		t.Helper()
+		resp, err := unifiedProxyClient.Get("http://box.tunn:8080/hello")
+		if err != nil {
+			t.Fatalf("%s: proxied GET *.tunn to unified proxy: %v", stage, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusForbidden {
+			t.Fatalf("%s: unified proxy rejected *.tunn with 403", stage)
+		}
+	}
+
+	// 1. *.tunn Web (PAC) is OFF: toggling Exit on & off does NOT call ApplyPAC/RestorePAC,
+	// /proxy.pac stays plain *.tunn-only, and :22880 routes *.tunn.
+	assertPlainPAC("initial")
+	assertUnifiedRoutesTunn("web=off,exit=off")
+
 	postJSON("/v1/exit", `{"enabled":true,"node":"gpu"}`)
-	if body := getPAC(); !strings.Contains(body, "PROXY "+exitAddr) || !strings.Contains(body, "isLocalIPv4") || strings.Contains(body, "PROXY "+addr) {
-		t.Fatalf("PAC with exit=on should route to unified proxy %s with exit rules, got:\n%s", exitAddr, body)
-	}
+	assertPlainPAC("web=off,exit=on")
+	assertUnifiedRoutesTunn("web=off,exit=on")
 	if urls, restores := snapshotPACCalls(); len(urls) != 0 || restores != 0 {
-		t.Fatalf("while web=off: ApplyPAC=%v restores=%d, want 0/0", urls, restores)
-	}
-	postJSON("/v1/exit", `{"enabled":false}`)
-	if body := getPAC(); !strings.Contains(body, "PROXY "+exitAddr) || strings.Contains(body, "isLocalIPv4") || strings.Contains(body, "PROXY "+addr) {
-		t.Fatalf("PAC with exit=off should be plain targeting unified proxy %s, got:\n%s", exitAddr, body)
-	}
-	if urls, restores := snapshotPACCalls(); len(urls) != 0 || restores != 0 {
-		t.Fatalf("while web=off after disable: ApplyPAC=%v restores=%d, want 0/0", urls, restores)
+		t.Fatalf("while web=off after exit=on: ApplyPAC=%v restores=%d, want 0/0", urls, restores)
 	}
 
-	// 2. Enable System PAC while Exit is OFF -> applies plain PAC (no ?v=).
+	postJSON("/v1/exit", `{"enabled":false}`)
+	assertPlainPAC("web=off,exit=off-again")
+	if urls, restores := snapshotPACCalls(); len(urls) != 0 || restores != 0 {
+		t.Fatalf("while web=off after exit=off: ApplyPAC=%v restores=%d, want 0/0", urls, restores)
+	}
+
+	// 2. Enable *.tunn Web while Exit is OFF -> applies plain PAC (no ?v=).
 	postJSON("/v1/web", `{"enabled":true}`)
-	urls, _ := snapshotPACCalls()
-	if len(urls) != 1 || urls[0] != baseURL+webproxy.PACPath {
-		t.Fatalf("after web=on: ApplyPAC=%v, want [%s]", urls, baseURL+webproxy.PACPath)
-	}
-	if body := getPAC(); !strings.Contains(body, "PROXY "+exitAddr) || strings.Contains(body, "isLocalIPv4") || strings.Contains(body, "PROXY "+addr) {
-		t.Fatalf("PAC with web=on, exit=off should be plain targeting %s, got:\n%s", exitAddr, body)
-	}
-
-	// 3. Enable Exit while web=on -> bumps ?v=1, restores + applies PAC, served PAC includes unified exit proxy and no DNS calls.
-	postJSON("/v1/exit", `{"enabled":true,"node":"gpu"}`)
 	urls, restores := snapshotPACCalls()
-	if len(urls) != 2 || urls[1] != baseURL+webproxy.PACPath+"?v=1" || restores != 1 {
-		t.Fatalf("after exit=on: ApplyPAC=%v restores=%d, want [..., ?v=1] and 1 restore", urls, restores)
+	if len(urls) != 1 || urls[0] != baseURL+webproxy.PACPath || restores != 0 {
+		t.Fatalf("after web=on: ApplyPAC=%v restores=%d, want [%s] / 0", urls, restores, baseURL+webproxy.PACPath)
 	}
-	exitPACBody := getPAC()
-	if !strings.Contains(exitPACBody, "PROXY "+exitAddr) || !strings.Contains(exitPACBody, "isLocalIPv4") || strings.Contains(exitPACBody, "PROXY "+addr) {
-		t.Fatalf("exit-active PAC should target unified proxy %s only:\n%s", exitAddr, exitPACBody)
-	}
-	if forbiddenRe.MatchString(exitPACBody) {
-		t.Fatalf("exit-active PAC contains forbidden resolver call:\n%s", exitPACBody)
+	assertPlainPAC("web=on,exit=off")
+	assertUnifiedRoutesTunn("web=on,exit=off")
+
+	// 3. Enable Exit, switch Exit node, and disable Exit while web=on ->
+	// NEVER calls ApplyPAC or RestorePAC, NEVER changes /proxy.pac.
+	postJSON("/v1/exit", `{"enabled":true,"node":"gpu"}`)
+	assertPlainPAC("web=on,exit=on")
+	assertUnifiedRoutesTunn("web=on,exit=on")
+	if urls, restores = snapshotPACCalls(); len(urls) != 1 || restores != 0 {
+		t.Fatalf("enabling exit while web=on touched PAC: ApplyPAC=%v restores=%d", urls, restores)
 	}
 
-	// 4. Switch exit node while Exit is already active -> NO effective PAC change -> no bump, no reapply.
 	postJSON("/v1/exit", `{"node":"sym-node"}`)
-	urls, restores = snapshotPACCalls()
-	if len(urls) != 2 || restores != 1 {
-		t.Fatalf("switching exit node triggered unnecessary PAC reapply: ApplyPAC=%v restores=%d", urls, restores)
+	assertPlainPAC("web=on,exit=switched")
+	if urls, restores = snapshotPACCalls(); len(urls) != 1 || restores != 0 {
+		t.Fatalf("switching exit node touched PAC: ApplyPAC=%v restores=%d", urls, restores)
 	}
 
-	// 5. Disable Exit -> bumps ?v=2, restores + applies plain PAC.
 	postJSON("/v1/exit", `{"enabled":false}`)
-	urls, restores = snapshotPACCalls()
-	if len(urls) != 3 || urls[2] != baseURL+webproxy.PACPath+"?v=2" || restores != 2 {
-		t.Fatalf("after exit=off: ApplyPAC=%v restores=%d, want [..., ?v=2] and 2 restores", urls, restores)
-	}
-	if body := getPAC(); !strings.Contains(body, "PROXY "+exitAddr) || strings.Contains(body, "isLocalIPv4") || strings.Contains(body, "PROXY "+addr) {
-		t.Fatalf("PAC after exit=off should be plain targeting %s, got:\n%s", exitAddr, body)
+	assertPlainPAC("web=on,exit=off-again")
+	if urls, restores = snapshotPACCalls(); len(urls) != 1 || restores != 0 {
+		t.Fatalf("disabling exit while web=on touched PAC: ApplyPAC=%v restores=%d", urls, restores)
 	}
 
-	// 6. Disabling Exit a second time -> no-op, no bump, no reapply.
-	postJSON("/v1/exit", `{"enabled":false}`)
-	urls, restores = snapshotPACCalls()
-	if len(urls) != 3 || restores != 2 {
-		t.Fatalf("2nd exit=off triggered unnecessary PAC reapply: ApplyPAC=%v restores=%d", urls, restores)
-	}
-
-	// 7. Turn web OFF, turn Exit ON, then turn web ON -> applies PAC with ?v=3 and exit clause.
+	// 4. Turn web OFF, turn Exit ON, then turn web ON -> applies plain PAC (still no ?v=).
 	postJSON("/v1/web", `{"enabled":false}`)
 	postJSON("/v1/exit", `{"enabled":true,"node":"gpu"}`)
 	postJSON("/v1/web", `{"enabled":true}`)
-	urls, _ = snapshotPACCalls()
-	if len(urls) != 4 || urls[3] != baseURL+webproxy.PACPath+"?v=3" {
-		t.Fatalf("after web=on with exit=on: ApplyPAC=%v, want [..., ?v=3]", urls)
+	urls, restores = snapshotPACCalls()
+	if len(urls) != 2 || urls[1] != baseURL+webproxy.PACPath || restores != 1 {
+		t.Fatalf("after web=on with exit=on: ApplyPAC=%v restores=%d, want [plain, plain] / 1", urls, restores)
 	}
-	if body := getPAC(); !strings.Contains(body, "PROXY "+exitAddr) || !strings.Contains(body, "isLocalIPv4") {
-		t.Fatalf("PAC after web=on with exit=on missing exit rules for %s:\n%s", exitAddr, body)
-	}
+	assertPlainPAC("web=on-after-exit=on")
 }
 
 func TestUpExitExcludesLocalNode(t *testing.T) {
@@ -819,34 +838,6 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || !enabledSt.Enabled || enabledSt.SelectedNode != "peer-relay" {
 		t.Fatalf("POST /v1/exit auto = (%d, %+v), want 200 selected peer-relay", resp.StatusCode, enabledSt)
-	}
-}
-
-func TestUpExitSyncPACSkipsWhenShutdownClosed(t *testing.T) {
-	saveUpSeams(t)
-
-	var applyCalls, restoreCalls atomic.Int32
-	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
-		applyCalls.Add(1)
-		return sysproxy.ApplyResult{}, nil
-	}
-	upRestorePAC = func(string) ([]string, []string, error) {
-		restoreCalls.Add(1)
-		return nil, nil, nil
-	}
-
-	sh := make(chan struct{})
-	close(sh)
-	rt := &upRuntime{
-		addr:       "127.0.0.1:22879",
-		exitAddr:   "127.0.0.1:22880",
-		webEnabled: true,
-		shutdownCh: sh,
-		logw:       io.Discard,
-	}
-	rt.syncExitPAC(true)
-	if applyCalls.Load() != 0 || restoreCalls.Load() != 0 {
-		t.Fatalf("syncExitPAC ran on closed shutdownCh: apply=%d restore=%d", applyCalls.Load(), restoreCalls.Load())
 	}
 }
 

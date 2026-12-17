@@ -69,7 +69,7 @@ export function StatusRow({ status }: StatusRowProps) {
             </span>
           </dd>
 
-          <dt>System PAC</dt>
+          <dt>*.tunn Web</dt>
           <dd id="st-dev-web">
             {!dev ? (
               "—"

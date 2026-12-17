@@ -323,8 +323,8 @@ func TestPACFile(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	got := string(body)
-	if !strings.Contains(got, `shExpMatch(host, "*.tunn")`) {
-		t.Errorf("PAC missing shExpMatch match: %s", got)
+	if !strings.Contains(got, `".tunn"`) {
+		t.Errorf("PAC missing .tunn suffix match: %s", got)
 	}
 	if !strings.Contains(got, "PROXY "+s.Addr()) {
 		t.Errorf("PAC missing PROXY %s: %s", s.Addr(), got)

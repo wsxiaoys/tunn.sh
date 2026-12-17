@@ -163,7 +163,7 @@ describe("tunn up React panel", () => {
 
     expect(await screen.findByText("127.0.0.1:22879")).toBeInTheDocument();
 
-    const webToggle = screen.getByRole("switch", { name: "System Proxy (PAC)" });
+    const webToggle = screen.getByRole("switch", { name: "*.tunn Web" });
     expect(webToggle).toHaveAttribute("aria-checked", "true");
     expect(webToggle).toHaveTextContent("ON");
 
@@ -172,14 +172,19 @@ describe("tunn up React panel", () => {
     expect(proxyCard.querySelector("#proxy-mode-pill")).toHaveTextContent(
       "*.tunn",
     );
+    const proxyKV = proxyCard.querySelector("#proxy-kv") as HTMLElement;
+    const webKV = proxyCard.querySelector("#web-kv") as HTMLElement;
     expect(
-      within(proxyCard).getByText("socks5h://127.0.0.1:22880"),
+      within(proxyKV).getByText("socks5h://127.0.0.1:22880"),
     ).toBeInTheDocument();
     expect(
-      within(proxyCard).getByText("http://127.0.0.1:22880"),
+      within(proxyKV).getByText("http://127.0.0.1:22880"),
     ).toBeInTheDocument();
     expect(
-      within(proxyCard).getByText("http://127.0.0.1:22879/proxy.pac"),
+      within(proxyKV).queryByText("http://127.0.0.1:22879/proxy.pac"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(webKV).getByText("http://127.0.0.1:22879/proxy.pac"),
     ).toBeInTheDocument();
 
     // PAC state: Active, 6 interfaces, +1 more expand toggle
@@ -242,7 +247,7 @@ describe("tunn up React panel", () => {
 
     render(<App />);
 
-    const webToggle = screen.getByRole("switch", { name: "System Proxy (PAC)" });
+    const webToggle = screen.getByRole("switch", { name: "*.tunn Web" });
     await waitFor(() => expect(webToggle).not.toBeDisabled());
     expect(webToggle).toHaveAttribute("aria-checked", "false");
 
