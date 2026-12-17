@@ -58,6 +58,9 @@ type Config struct {
 	// serves /app, /app/*, and the Universal Links / App Links
 	// /.well-known files on siteHost. Nil disables those routes (404).
 	AppUpstream *url.URL
+	// RigUpstream, when non-nil, is the HTTP(S) origin that serves /rig and
+	// /rig/* on siteHost. Nil disables those routes (404).
+	RigUpstream *url.URL
 	// Installer, when non-nil, serves the public HTTPS device install scripts
 	// (/install.sh, /install.ps1) and client binary downloads (/dl/{os}/{arch}).
 	Installer Installer
@@ -115,6 +118,11 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("GET /.well-known/apple-app-site-association", appHandler)
 		mux.Handle("GET /.well-known/assetlinks.json", appHandler)
 	}
+	if s.cfg.RigUpstream != nil {
+		rigHandler := s.rigProxy(s.cfg.RigUpstream)
+		mux.Handle("/rig", rigHandler)
+		mux.Handle("/rig/{path...}", rigHandler)
+	}
 	return mux
 }
 
@@ -138,6 +146,38 @@ func (s *Server) appProxy(upstream *url.URL) http.Handler {
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			s.log().Warn("app upstream error", "path", r.URL.Path, "err", err)
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+		},
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requestHost(r) != siteHost {
+			http.NotFound(w, r)
+			return
+		}
+		rp.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) rigProxy(upstream *url.URL) http.Handler {
+	target := *upstream
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(&target)
+			pr.SetXForwarded()
+			pr.Out.Header.Set("X-Forwarded-Proto", requestScheme(pr.In, requestHost(pr.In)))
+		},
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			MaxIdleConnsPerHost:   32,
+			IdleConnTimeout:       90 * time.Second,
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			s.log().Warn("rig upstream error", "path", r.URL.Path, "err", err)
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 		},
 	}

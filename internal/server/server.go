@@ -75,6 +75,12 @@ type Config struct {
 	// /app/*, and the Universal Links / App Links /.well-known files on
 	// tunn.sh via edgehttp's reverse proxy ("" = off).
 	AppUpstream string
+	// RigUpstream, when non-empty, is the HTTP(S) origin for /rig, /rig/*,
+	// and `ssh tunn.sh rig` ("" = off). Requires RigSecret.
+	RigUpstream string
+	// RigSecret is the shared HMAC secret used to sign `ssh tunn.sh rig`
+	// requests to RigUpstream. Kept out of argv via TUNN_RIG_SECRET.
+	RigSecret string
 	// MetricsAddr is the listen address for the dedicated Prometheus /metrics
 	// HTTP server ("" = off). Never mounted on WebAddr.
 	MetricsAddr string
@@ -127,6 +133,10 @@ type Server struct {
 	sshLimiter        *sshConnLimiter
 	roomCreateLimiter *roomCreateLimiter
 	metrics           *metrics.Metrics
+
+	rigUpstream *url.URL
+	rigSecret   string
+	rigClient   *http.Client
 }
 
 // New builds a tunn.sh server. Call ListenAndServeSSH or SSH.Serve(WrapSSHListener(ln)).
@@ -165,6 +175,17 @@ func New(cfg Config) (*Server, error) {
 		cfg.AppURL = DefaultAppURL
 	}
 	cfg.AppURL = strings.TrimRight(cfg.AppURL, "/")
+	rigUpstream, err := parseRigUpstreamURL(cfg.RigUpstream)
+	if err != nil {
+		return nil, err
+	}
+	if rigUpstream != nil && cfg.RigSecret == "" {
+		return nil, errors.New("config: --rig-upstream requires TUNN_RIG_SECRET")
+	}
+	var rigClient *http.Client
+	if rigUpstream != nil {
+		rigClient = newRigHTTPClient()
+	}
 	s = &Server{
 		Mesh:              lv.mesh,
 		Pair:              lv.pair,
@@ -183,6 +204,9 @@ func New(cfg Config) (*Server, error) {
 		sshLimiter:        defaultSSHConnLimiter(),
 		roomCreateLimiter: defaultRoomCreateLimiter(),
 		metrics:           m,
+		rigUpstream:       rigUpstream,
+		rigSecret:         cfg.RigSecret,
+		rigClient:         rigClient,
 	}
 	s.Mesh.Metrics = m
 	s.initMetrics(cfg, m)
@@ -379,17 +403,13 @@ func (s *Server) initWeb(cfg Config, m *metrics.Metrics) error {
 		}
 		origins = []string{u.Scheme + "://" + u.Host}
 	}
-	var appUpstream *url.URL
-	if cfg.AppUpstream != "" {
-		u, err := url.Parse(cfg.AppUpstream)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" {
-			return fmt.Errorf("bad app upstream %q", cfg.AppUpstream)
-		}
-		appUpstream = u
+	appUpstream, err := parseUpstreamURL(cfg.AppUpstream, "app")
+	if err != nil {
+		return err
 	}
 	rel := edgehttp.New(edgehttp.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
 		Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
-		HandleSSH: s.HandleConn, AppUpstream: appUpstream, Metrics: m,
+		HandleSSH: s.HandleConn, AppUpstream: appUpstream, RigUpstream: s.rigUpstream, Metrics: m,
 		Installer: httpInstaller{pub: s.Public, clients: s.clients, dlBaseURL: s.DownloadBaseURL}})
 	s.Web = &http.Server{
 		Addr:              cfg.WebAddr,
@@ -399,6 +419,30 @@ func (s *Server) initWeb(cfg Config, m *metrics.Metrics) error {
 		MaxHeaderBytes:    64 << 10,
 	}
 	return nil
+}
+
+func parseUpstreamURL(raw, name string) (*url.URL, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return nil, fmt.Errorf("bad %s upstream %q", name, raw)
+	}
+	return u, nil
+}
+
+func parseRigUpstreamURL(raw string) (*url.URL, error) {
+	u, err := parseUpstreamURL(raw, "rig")
+	if err != nil || u == nil {
+		return u, err
+	}
+	if u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
+		return nil, fmt.Errorf("bad rig upstream %q", raw)
+	}
+	u.Path = ""
+	u.RawPath = ""
+	return u, nil
 }
 
 // initSTUN starts the optional STUN server for the direct (rung 2) path. It
