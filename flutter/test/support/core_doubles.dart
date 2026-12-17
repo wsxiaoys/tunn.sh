@@ -7,6 +7,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/native/tunn_socks_library.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';

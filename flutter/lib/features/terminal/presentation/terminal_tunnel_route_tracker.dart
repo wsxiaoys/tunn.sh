@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
+import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 
 /// Tracks the embedded dial bridge's live [TunnelRoute] and manages the

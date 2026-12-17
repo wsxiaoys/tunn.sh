@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';

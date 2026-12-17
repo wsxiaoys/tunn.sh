@@ -30,6 +30,7 @@ import 'package:tunn_app/features/feedback/data/platform_feedback_bridge.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/feedback/presentation/feedback_screenshot_host.dart';
+import 'package:tunn_app/features/push/data/kv_live_activity_preferences.dart';
 import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
 import 'package:tunn_app/features/push/data/pigeon_push_service.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
@@ -149,7 +150,7 @@ void main() {
     pushService: pushService,
     relayClient: pushRelayClient,
     roomController: roomController,
-    kvStore: kvStore,
+    preferences: KvLiveActivityPreferences(kvStore),
   );
   roomController.setOnUnpair(handleClearIdentity);
 

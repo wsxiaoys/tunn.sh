@@ -8,6 +8,7 @@ import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/features/push/data/kv_live_activity_preferences.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
@@ -836,7 +837,7 @@ void main() {
           pushService: pushService,
           relayClient: NoopPushRelayClient(),
           roomController: seeded.controller,
-          kvStore: MemoryKvStore(),
+          preferences: KvLiveActivityPreferences(MemoryKvStore()),
         );
         addTearDown(liveActivityController.dispose);
 

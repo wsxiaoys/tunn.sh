@@ -315,8 +315,8 @@ extension _AppShellRoutes on _AppShellState {
               widget.deps.netcheckProbe ?? const _UnavailableNetcheckProbe(),
           pingProbe: widget.deps.pingProbe ?? const _UnavailablePingProbe(),
           debugLogStore: _debugLogStore,
-          tunnDial: widget.deps.dialLibrary != null
-              ? NativeTunnDial(widget.deps.dialLibrary!)
+          dialProbe: widget.deps.dialLibrary != null
+              ? TunnDialProbe(NativeTunnDial(widget.deps.dialLibrary!))
               : null,
           onSubmitDialRecorderFeedback: _submitDialRecorderFeedback,
           relayHostKey: _effectiveRelayHostKey,
@@ -343,8 +343,8 @@ extension _AppShellRoutes on _AppShellState {
             netcheckProbe:
                 widget.deps.netcheckProbe ?? const _UnavailableNetcheckProbe(),
             pingProbe: widget.deps.pingProbe ?? const _UnavailablePingProbe(),
-            tunnDial: widget.deps.dialLibrary != null
-                ? NativeTunnDial(widget.deps.dialLibrary!)
+            dialProbe: widget.deps.dialLibrary != null
+                ? TunnDialProbe(NativeTunnDial(widget.deps.dialLibrary!))
                 : null,
             debugLogStore: _debugLogStore,
             onSubmitFeedback: _submitDialRecorderFeedback,

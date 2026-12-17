@@ -1,14 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/push/domain/live_activity_preferences.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/domain/push_service.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-
-/// Persisted preference key for the opt-in Live Activity / Live Status feature.
-const String liveActivityEnabledKvKey = 'live_activity_enabled';
 
 /// Canonical deep link URI opened when tapping the iOS Live Activity or Android
 /// Live Status notification.
@@ -45,7 +42,7 @@ class LiveActivityController extends ChangeNotifier {
     required this._pushService,
     required this._relayClient,
     required this._roomController,
-    required this._kvStore,
+    required this._preferences,
   }) {
     _tokenSub = _pushService.onLiveActivityToken.listen(_onTokenEvent);
     _deepLinkSub = _pushService.onDeepLink.listen(_onDeepLink);
@@ -55,7 +52,7 @@ class LiveActivityController extends ChangeNotifier {
   final PushService _pushService;
   final PushRelayClient _relayClient;
   final RoomController _roomController;
-  final KvStore _kvStore;
+  final LiveActivityPreferences _preferences;
 
   StreamSubscription<LiveActivityTokenEvent>? _tokenSub;
   StreamSubscription<String>? _deepLinkSub;
@@ -134,10 +131,10 @@ class LiveActivityController extends ChangeNotifier {
   Future<void> _performLoad() async {
     final loadEpoch = _mutationEpoch;
     try {
-      final rawPref = await _kvStore.read(liveActivityEnabledKvKey);
+      final enabled = await _preferences.readEnabled();
       if (_disposed) return;
       if (loadEpoch == _mutationEpoch) {
-        _enabled = rawPref == 'true';
+        _enabled = enabled;
       }
 
       try {
@@ -217,12 +214,9 @@ class LiveActivityController extends ChangeNotifier {
     _notify();
 
     try {
-      await _kvStore.write(
-        liveActivityEnabledKvKey,
-        enabled ? 'true' : 'false',
-      );
+      await _preferences.writeEnabled(enabled);
     } catch (error) {
-      debugPrint('live_activity: kv write failed: $error');
+      debugPrint('live_activity: preferences write failed: $error');
     }
     if (_disposed || epoch != _mutationEpoch) return;
 
@@ -373,9 +367,9 @@ class LiveActivityController extends ChangeNotifier {
       _notify();
     }
     try {
-      await _kvStore.delete(liveActivityEnabledKvKey);
+      await _preferences.clear();
     } catch (error) {
-      debugPrint('live_activity: kv delete failed: $error');
+      debugPrint('live_activity: preferences clear failed: $error');
     }
     try {
       await _pushService.endLiveActivity(dismissImmediately: true);

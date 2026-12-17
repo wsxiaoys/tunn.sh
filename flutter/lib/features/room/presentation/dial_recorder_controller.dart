@@ -1,10 +1,9 @@
 import 'dart:async';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
-import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
+import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
+import 'package:tunn_app/features/room/domain/dial_probe.dart';
 import 'package:tunn_app/features/room/domain/dial_recorder.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/ping_probe.dart';
@@ -34,7 +33,7 @@ Future<void> _defaultSetWakelock(bool enabled) async {
 ///
 /// 1. Enables screen wakelock and debug-log capture.
 /// 2. Runs `netcheck` against the relay.
-/// 3. For each online node, runs `tunn ping` and holds a lightweight [TunnDial]
+/// 3. For each online node, runs `tunn ping` and holds a lightweight [DialProbe]
 ///    session for [holdDuration] to exercise `relay-first`, `peer-relay`,
 ///    background path upgrades, degrade, and resume while recording live route
 ///    transitions.
@@ -47,7 +46,7 @@ class DialRecorderController extends ChangeNotifier {
     required this.netcheckProbe,
     required this.pingProbe,
     required this.debugLogStore,
-    this.tunnDial,
+    this.dialProbe,
     this.onSubmitFeedback,
     this.relayHostKey = '',
     Future<void> Function(bool enabled)? setWakelock,
@@ -61,7 +60,7 @@ class DialRecorderController extends ChangeNotifier {
   final RoomController roomController;
   final NetcheckProbe netcheckProbe;
   final PingProbe pingProbe;
-  final TunnDial? tunnDial;
+  final DialProbe? dialProbe;
   final DebugLogStore debugLogStore;
   final DialRecorderFeedbackSubmitter? onSubmitFeedback;
   final String relayHostKey;
@@ -89,7 +88,7 @@ class DialRecorderController extends ChangeNotifier {
   bool _disposed = false;
   bool _wakelockHeld = false;
   Completer<void>? _holdWake;
-  SSHSocket? _activeSocket;
+  DialProbeSession? _activeSession;
   VoidCallback? _detachRouteListener;
 
   Duration get holdDuration => _holdDuration;
@@ -181,7 +180,7 @@ class DialRecorderController extends ChangeNotifier {
         return;
       }
 
-      if (tunnDial == null) {
+      if (dialProbe == null) {
         _recordEvent(
           'Dial engine unavailable; running netcheck and ping only.',
         );
@@ -211,7 +210,7 @@ class DialRecorderController extends ChangeNotifier {
           );
           if (_cancelled || _disposed) break;
 
-          if (tunnDial != null) {
+          if (dialProbe != null) {
             await _holdNode(
               node: node,
               relay: relay,
@@ -263,10 +262,10 @@ class DialRecorderController extends ChangeNotifier {
   }
 
   /// Stops an active recording immediately, cancelling any in-flight hold and
-  /// closing the active dial socket.
+  /// closing the active dial session.
   void stop() {
     if (_cancelled ||
-        (!_isRecording && _holdWake == null && _activeSocket == null)) {
+        (!_isRecording && _holdWake == null && _activeSession == null)) {
       return;
     }
     _cancelled = true;
@@ -276,10 +275,10 @@ class DialRecorderController extends ChangeNotifier {
     if (wake != null && !wake.isCompleted) {
       wake.complete();
     }
-    final socket = _activeSocket;
-    _activeSocket = null;
-    if (socket != null) {
-      _closeSocketSafely(socket);
+    final session = _activeSession;
+    _activeSession = null;
+    if (session != null) {
+      _closeSessionSafely(session);
     }
     _notify();
   }
@@ -398,8 +397,8 @@ class DialRecorderController extends ChangeNotifier {
     required String keyPem,
     required String effectiveRelayHostKey,
   }) async {
-    final dial = tunnDial;
-    if (dial == null) return;
+    final probe = dialProbe;
+    if (probe == null) return;
 
     _phase = DialRecorderPhase.holding;
     _activeNode = node.name;
@@ -407,18 +406,14 @@ class DialRecorderController extends ChangeNotifier {
     _holdRemaining = _holdDuration;
     _notify();
 
-    final target = TunnDialTarget(
-      relay: relay.host,
-      relayPort: relay.port,
-      target: node.name.endsWith('.tunn') ? node.name : '${node.name}.tunn',
-      relayHostKey: effectiveRelayHostKey,
-    );
-
-    SSHSocket? socket;
+    DialProbeSession? session;
     try {
-      socket = await dial.connect(
-        target,
+      session = await probe.connect(
+        relayHost: relay.host,
+        relayPort: relay.port,
+        targetNode: node.name,
         keyPem: keyPem,
+        relayHostKey: effectiveRelayHostKey,
         timeout: const Duration(seconds: 15),
       );
     } catch (error) {
@@ -428,19 +423,19 @@ class DialRecorderController extends ChangeNotifier {
     }
 
     if (_cancelled || _disposed) {
-      _closeSocketSafely(socket);
+      _closeSessionSafely(session);
       return;
     }
 
-    _activeSocket = socket;
+    _activeSession = session;
     String? lastKind;
     bool? lastLinkDown;
 
-    if (socket is TunnDialSocket) {
-      final dialSocket = socket;
+    final routeListenable = session.route;
+    if (routeListenable != null) {
       void onRouteChanged() {
         if (_cancelled || _disposed) return;
-        final route = dialSocket.route.value;
+        final route = routeListenable.value;
         if (route == null) return;
         _activeRoute = route;
         final isTransition =
@@ -469,12 +464,12 @@ class DialRecorderController extends ChangeNotifier {
         }
       }
 
-      dialSocket.route.addListener(onRouteChanged);
+      routeListenable.addListener(onRouteChanged);
       _detachRouteListener = () {
         try {
-          dialSocket.route.removeListener(onRouteChanged);
+          routeListenable.removeListener(onRouteChanged);
         } catch (_) {
-          // Ignore if socket already disposed its route notifier.
+          // Ignore if session already disposed its route notifier.
         }
       };
       onRouteChanged();
@@ -485,7 +480,7 @@ class DialRecorderController extends ChangeNotifier {
     var closedEarly = false;
 
     unawaited(
-      socket.done.then(
+      session.done.then(
         (_) {
           closedEarly = true;
           if (!wake.isCompleted) wake.complete();
@@ -517,7 +512,7 @@ class DialRecorderController extends ChangeNotifier {
         await wake.future;
       }
       if (closedEarly && !_cancelled && !_disposed) {
-        final closeError = socket is TunnDialSocket ? socket.closeError : null;
+        final closeError = session.closeError;
         _recordEvent(
           closeError != null && closeError.isNotEmpty
               ? 'dial ${node.name}: closed early ($closeError)'
@@ -543,10 +538,10 @@ class DialRecorderController extends ChangeNotifier {
         _holdWake = null;
       }
       _detachActiveRouteListener();
-      if (identical(_activeSocket, socket)) {
-        _activeSocket = null;
+      if (identical(_activeSession, session)) {
+        _activeSession = null;
       }
-      _closeSocketSafely(socket);
+      _closeSessionSafely(session);
       _activeRoute = null;
       _holdRemaining = null;
       _notify();
@@ -559,20 +554,10 @@ class DialRecorderController extends ChangeNotifier {
     detach?.call();
   }
 
-  void _closeSocketSafely(SSHSocket socket) {
+  void _closeSessionSafely(DialProbeSession session) {
     try {
-      unawaited(
-        socket.close().catchError((_) {
-          try {
-            socket.destroy();
-          } catch (_) {}
-        }),
-      );
-    } catch (_) {
-      try {
-        socket.destroy();
-      } catch (_) {}
-    }
+      unawaited(session.close().catchError((_) {}));
+    } catch (_) {}
   }
 
   Future<void> _applyWakelock(bool enabled) async {

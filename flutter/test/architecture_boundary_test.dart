@@ -15,6 +15,19 @@ const Set<String> _forbiddenDomainPackagePrefixes = <String>{
   'package:ffi/',
 };
 
+const Set<String> _forbiddenPresentationPackagePrefixes = <String>{
+  'package:dartssh2/',
+};
+
+const Set<String> _forbiddenPresentationDartLibraries = <String>{
+  'dart:ffi',
+};
+
+const Set<String> _forbiddenPresentationCorePrefixes = <String>{
+  'core/ssh/',
+  'core/storage/',
+};
+
 final RegExp _domainLayerPattern = RegExp(r'^(?:features/[^/]+|core)/domain/');
 final RegExp _featurePresentationPattern = RegExp(
   r'^features/[^/]+/presentation/',
@@ -158,6 +171,45 @@ void main() {
           isEmpty,
           reason:
               'features/*/presentation/ must not directly depend on data/:\n'
+              '${violations.join('\n')}',
+        );
+      },
+    );
+
+    test(
+      'features/*/presentation/ never depends on dartssh2, dart:ffi, core/ssh/, or core/storage/',
+      () {
+        final violations = <String>[];
+
+        for (final file in libFiles) {
+          if (!_featurePresentationPattern.hasMatch(file)) continue;
+          for (final directive in directivesByFile[file]!) {
+            final target = directive.internalPath;
+            if (target != null) {
+              if (_forbiddenPresentationCorePrefixes.any(target.startsWith)) {
+                violations.add(
+                  '  $file -> $target (${directive.kind} \'${directive.rawUri}\')',
+                );
+              }
+            } else if (_forbiddenPresentationDartLibraries.contains(
+                  directive.rawUri,
+                ) ||
+                _forbiddenPresentationPackagePrefixes.any(
+                  directive.rawUri.startsWith,
+                )) {
+              violations.add(
+                '  $file -> ${directive.rawUri} (${directive.kind})',
+              );
+            }
+          }
+        }
+
+        expect(
+          violations,
+          isEmpty,
+          reason:
+              'features/*/presentation/ must not depend on dartssh2, dart:ffi, '
+              'core/ssh/, or core/storage/:\n'
               '${violations.join('\n')}',
         );
       },

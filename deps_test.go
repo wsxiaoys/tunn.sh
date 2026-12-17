@@ -238,10 +238,10 @@ func TestProtoStdlibOnly(t *testing.T) {
 	}
 }
 
-// Server-side subsystems keep clean layering: lower layers (store, interedge,
-// push, mesh) do not pull in higher server/presentation layers or client-side
-// packages (node, muxer, dial), and edgehttp/tui stay decoupled from server
-// and from each other.
+// Server-side subsystems keep clean layering: lower layers (store, pair,
+// interedge, push, mesh) do not pull in higher server/presentation layers or
+// client-side packages (node, muxer, dial), and edgehttp/tui stay decoupled
+// from server and from each other.
 func TestServerBoundaryDeps(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -256,10 +256,37 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/edgehttp",
 				"tunn.sh/internal/interedge",
 				"tunn.sh/internal/tui",
+				"tunn.sh/internal/pair",
 				"tunn.sh/internal/push",
+				"tunn.sh/internal/metrics",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
 				"tunn.sh/internal/dial",
+				"tunn.sh/web/site",
+				"github.com/prometheus/client_golang",
+				"github.com/coder/websocket",
+				"charm.land/",
+				"github.com/charmbracelet/",
+			},
+		},
+		{
+			pkg: "./internal/pair",
+			bad: []string{
+				"tunn.sh/internal/server",
+				"tunn.sh/internal/mesh",
+				"tunn.sh/internal/edgehttp",
+				"tunn.sh/internal/interedge",
+				"tunn.sh/internal/tui",
+				"tunn.sh/internal/push",
+				"tunn.sh/internal/metrics",
+				"tunn.sh/internal/node",
+				"tunn.sh/internal/muxer",
+				"tunn.sh/internal/dial",
+				"tunn.sh/web/site",
+				"github.com/prometheus/client_golang",
+				"github.com/coder/websocket",
+				"charm.land/",
+				"github.com/charmbracelet/",
 			},
 		},
 		{
@@ -304,11 +331,18 @@ func TestServerBoundaryDeps(t *testing.T) {
 		{
 			pkg: "./internal/edgehttp",
 			bad: []string{
+				"os/exec",
 				"tunn.sh/internal/server",
 				"tunn.sh/internal/tui",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
 				"tunn.sh/internal/dial",
+				"tunn.sh/internal/dialcli",
+				"tunn.sh/internal/selfupdate",
+				"tunn.sh/internal/skill",
+				"tunn.sh/internal/clientsync",
+				"charm.land/",
+				"github.com/charmbracelet/",
 			},
 		},
 		{
@@ -319,6 +353,12 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
 				"tunn.sh/internal/dial",
+				"tunn.sh/internal/dialcli",
+				"tunn.sh/internal/selfupdate",
+				"tunn.sh/internal/skill",
+				"tunn.sh/internal/clientsync",
+				"tunn.sh/web/site",
+				"github.com/coder/websocket",
 			},
 		},
 	}

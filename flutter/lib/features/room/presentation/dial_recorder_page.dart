@@ -1,12 +1,13 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
+import 'package:tunn_app/features/room/domain/dial_probe.dart';
 import 'package:tunn_app/features/room/domain/dial_recorder.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/ping_probe.dart';
@@ -30,7 +31,7 @@ class DialRecorderPage extends StatefulWidget {
     this.roomController,
     this.netcheckProbe,
     this.pingProbe,
-    this.tunnDial,
+    this.dialProbe,
     this.debugLogStore,
     this.onSubmitFeedback,
     this.relayHostKey = '',
@@ -56,7 +57,7 @@ class DialRecorderPage extends StatefulWidget {
   final RoomController? roomController;
   final NetcheckProbe? netcheckProbe;
   final PingProbe? pingProbe;
-  final TunnDial? tunnDial;
+  final DialProbe? dialProbe;
   final DebugLogStore? debugLogStore;
   final DialRecorderFeedbackSubmitter? onSubmitFeedback;
   final String relayHostKey;
@@ -85,7 +86,7 @@ class _DialRecorderPageState extends State<DialRecorderPage> {
         roomController: widget.roomController!,
         netcheckProbe: widget.netcheckProbe!,
         pingProbe: widget.pingProbe!,
-        tunnDial: widget.tunnDial,
+        dialProbe: widget.dialProbe,
         debugLogStore: widget.debugLogStore!,
         onSubmitFeedback: widget.onSubmitFeedback,
         relayHostKey: widget.relayHostKey,
