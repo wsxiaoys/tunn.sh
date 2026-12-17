@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -437,6 +438,17 @@ func (m *directMesh) sshEnv(home, target, cmd string, extraEnv []string) result 
 		// cleanup instead of holding its socket for the default 4h.
 		"XDG_RUNTIME_DIR="+m.runtimeDir(),
 		"TUNN_SIGNAL_IDLE=60s",
+		// The caller's ssh config maps the relay name `tunn.sh` to the
+		// in-process edge on 127.0.0.1. The client's SSH-over-:443 auto
+		// fallback probes the *public* relay host tunn.sh:22 (ignoring the ssh
+		// config's HostName) with a 750ms timeout, and when that probe loses a
+		// cold/slow lookup it points `ssh signal` and `ssh -W` at the real
+		// wss://tunn.sh:443 instead of the edge under test. The signal proxy's
+		// punch then fails (signal: unavailable), the dial falls back to the
+		// legacy relay, and the harness reads a spliced ssh session. Disable
+		// the :443 fallback: this harness always reaches its relay through the
+		// config's loopback mapping.
+		"TUNN_SSH_443=off",
 	)
 	env = append(env, extraEnv...)
 	c.Env = env
@@ -525,18 +537,75 @@ func TestDirectMultiEdge(t *testing.T) {
 	mr := miniredis.RunT(t)
 	m := newDirectMeshTwoEdge(t, "redis://"+mr.Addr())
 	m.startNode()
+	waitCond(t, 5*time.Second, "caller edge presence sync", func() bool {
+		for _, n := range m.caller.Mesh.Online(m.roomID) {
+			if n.Name == "gpu" {
+				return true
+			}
+		}
+		return false
+	})
 
 	home := m.callerHome(dialProxy())
+	// LiveStreams().SplicedOut is a live counter that returns to 0 once a
+	// relayed stream tears down, so sample its peak across the session and stop
+	// only after both edges' streams settle.
+	var maxSpliced atomic.Int64
+	stopSample := make(chan struct{})
+	sampleDone := make(chan struct{})
+	go func() {
+		defer close(sampleDone)
+		record := func() {
+			if cur := m.caller.Mesh.LiveStreams().SplicedOut; cur > 0 {
+				for {
+					prev := maxSpliced.Load()
+					if cur <= prev || maxSpliced.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+			}
+		}
+		record()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopSample:
+				record()
+				return
+			case <-ticker.C:
+				record()
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-sampleDone:
+		default:
+			close(stopSample)
+			<-sampleDone
+		}
+	})
+
 	r := m.ssh(home, "gpu.tunn", "echo multiedge-ok")
 	if r.code != 0 || !strings.Contains(r.stdout, "multiedge-ok") {
 		t.Fatalf("multi-edge direct ssh: %+v", r)
 	}
+	// Wait for both edges' splice/node streams to settle before stopping the
+	// sampler and reading the byte counters: relay() accrues BytesIn/BytesOut
+	// after io.Copy finishes and LiveStreams() decrements on Relay's defer.
+	waitCond(t, 5*time.Second, "multi-edge streams to settle", func() bool {
+		return m.caller.Mesh.LiveStreams().SplicedOut == 0 && m.holder.Mesh.LiveStreams().Total() == 0
+	})
+	close(stopSample)
+	<-sampleDone
+
 	n, _ := m.node()
 	if n.BytesIn > directPunchBudget || n.BytesOut > directPunchBudget {
 		t.Fatalf("the relay carried more than the punch exchange across edges: in=%d out=%d\nssh stderr:\n%s", n.BytesIn, n.BytesOut, r.stderr)
 	}
-	if s := m.caller.Mesh.LiveStreams(); s.SplicedOut != 0 {
-		t.Fatalf("the caller's edge spliced %d stream(s); the direct link should not touch it", s.SplicedOut)
+	if got := maxSpliced.Load(); got != 0 {
+		t.Fatalf("the caller's edge spliced %d stream(s); the direct link should not touch it\nssh stderr:\n%s", got, r.stderr)
 	}
 }
 
