@@ -226,6 +226,11 @@ variables to wire `tunn` cleanly into a container image or startup hook:
 - **Opt out of peer relay:** on ephemeral or bandwidth-capped containers, set
   `TUNN_PEER_RELAY=false` (or pass `--peer-relay=false` to `tunn connect`) so
   the container doesn't relay traffic for other nodes in the room.
+- **Pin the direct UDP listen port:** behind a NAT with static port forwarding
+  or DNAT, set `TUNN_DIRECT_PORT=<port>` (or pass `--direct-port <port>` to
+  `tunn connect`) to bind a fixed UDP port (`1`–`65535`; `0` or unset picks a
+  random ephemeral port). When set, a bind failure exits with an error rather
+  than falling back to a random port.
 
 ## 7. Use tunn.sh with coding agents
 

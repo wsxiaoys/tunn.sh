@@ -254,20 +254,35 @@ type directLink struct {
 }
 
 // listenDirect binds the direct listener (a single UDP socket shared by STUN,
-// punching and QUIC) and wires the QUIC server. A bind failure is not fatal:
-// the node still serves over the relay and just advertises no candidates. It
-// returns nil in that case (all methods are nil-safe).
+// punching and QUIC) on an ephemeral port and wires the QUIC server. A bind
+// failure is not fatal: the node still serves over the relay and just
+// advertises no candidates. It returns nil in that case (all methods are
+// nil-safe).
 func listenDirect(srv *innerServer, log io.Writer, sc StunConfig) *directLink {
-	return listenDirectWithExit(srv, log, sc, true)
+	d, _ := listenDirectWithExit(srv, log, sc, true, 0)
+	return d
 }
 
 // listenDirectWithExit is like listenDirect, with exitEnabled fixed at
-// construction so it is never mutated concurrently with QUIC handshakes.
-func listenDirectWithExit(srv *innerServer, log io.Writer, sc StunConfig, exitEnabled bool) *directLink {
-	pc, port, err := bindUDPPort()
+// construction so it is never mutated concurrently with QUIC handshakes, and
+// an optional fixed UDP listen port (0 = ephemeral, 1-65535 = fixed).
+//
+// When directPort == 0, bind/QUIC failures are logged and return (nil, nil) so
+// the node still serves over the relay. When directPort > 0, bind/QUIC
+// failures return a non-nil error so startup fails instead of silently falling
+// back to a random port. Out-of-range ports (< 0 or > 65535) always return an
+// error.
+func listenDirectWithExit(srv *innerServer, log io.Writer, sc StunConfig, exitEnabled bool, directPort int) (*directLink, error) {
+	if directPort < 0 || directPort > 65535 {
+		return nil, fmt.Errorf("direct listener: invalid port %d (must be 0 or 1-65535)", directPort)
+	}
+	pc, port, err := bindUDPPort(directPort)
 	if err != nil {
+		if directPort > 0 {
+			return nil, fmt.Errorf("direct listener: bind udp :%d: %w", directPort, err)
+		}
 		fmt.Fprintf(log, "tunn.sh: direct listener: %v (direct links disabled)\n", err)
-		return nil
+		return nil, nil
 	}
 	d := &directLink{
 		srv:            srv,
@@ -282,19 +297,27 @@ func listenDirectWithExit(srv *innerServer, log io.Writer, sc StunConfig, exitEn
 	}
 	d.stun.init(sc)
 	if err := d.startQUIC(pc); err != nil {
-		fmt.Fprintf(log, "tunn.sh: direct listener: quic: %v (direct links disabled)\n", err)
 		_ = d.Close()
-		return nil
+		if directPort > 0 {
+			return nil, fmt.Errorf("direct listener: quic on udp :%d: %w", directPort, err)
+		}
+		fmt.Fprintf(log, "tunn.sh: direct listener: quic: %v (direct links disabled)\n", err)
+		return nil, nil
 	}
 	d.stun.pc = stun.NewChanConn(d.quicTr.WriteTo, d.quicTr.Conn.LocalAddr, d.stun.ch, d.closed)
-	return d
+	return d, nil
 }
 
-// bindUDPPort binds the node's single direct UDP socket on an ephemeral port.
-// STUN, punch probes and QUIC all share this one socket, so a caller that
-// learned the advertised port reaches every path on it.
-func bindUDPPort() (net.PacketConn, int, error) {
-	pc, err := net.ListenPacket("udp", ":0")
+// bindUDPPort binds the node's single direct UDP socket on directPort (or an
+// ephemeral port when directPort == 0). STUN, punch probes and QUIC all share
+// this one socket, so a caller that learned the advertised port reaches every
+// path on it.
+func bindUDPPort(directPort int) (net.PacketConn, int, error) {
+	addr := ":0"
+	if directPort > 0 {
+		addr = fmt.Sprintf(":%d", directPort)
+	}
+	pc, err := net.ListenPacket("udp", addr)
 	if err != nil {
 		return nil, 0, err
 	}

@@ -106,9 +106,9 @@ func newTestDirectNodeWithExit(t *testing.T, echoAddr string, callerAuthLines []
 	srv.setKeys(callerAuthLines)
 	hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(srv.hostKey.PublicKey())))
 
-	dl := listenDirectWithExit(srv, io.Discard, StunConfig{Primary: "off"}, exitEnabled)
-	if dl == nil {
-		t.Fatal("listenDirect returned nil")
+	dl, err := listenDirectWithExit(srv, io.Discard, StunConfig{Primary: "off"}, exitEnabled, 0)
+	if err != nil || dl == nil {
+		t.Fatalf("listenDirectWithExit returned (%v, %v)", dl, err)
 	}
 	if echoAddr != "" {
 		dl.exitSrv = &exit.Server{

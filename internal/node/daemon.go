@@ -161,6 +161,9 @@ func daemonSpec(cfg Config, bin string) usersvc.Spec {
 	if sh := os.Getenv("SHELL"); sh != "" {
 		env["SHELL"] = sh
 	}
+	if cfg.DirectPort > 0 {
+		env["TUNN_DIRECT_PORT"] = strconv.Itoa(cfg.DirectPort)
+	}
 	return usersvc.Spec{
 		Description:  "tunn (tunn.sh node)",
 		UnitName:     unitName,
@@ -299,6 +302,9 @@ func detachedScript(cfg Config, bin string, oldPID int) string {
 		q[i] = shQuote(w)
 	}
 	logPath := daemonLogPath(cfg.StateDir)
+	if cfg.DirectPort > 0 {
+		fmt.Fprintf(&b, "TUNN_DIRECT_PORT=%d ", cfg.DirectPort)
+	}
 	fmt.Fprintf(&b, "%s </dev/null >>%s 2>&1 &\n", strings.Join(q, " "), shQuote(logPath))
 	return b.String()
 }
@@ -569,6 +575,9 @@ func persistCommand(cfg Config, bin string) string {
 	}
 	if cfg.NoMDNS {
 		c += " --mdns=false"
+	}
+	if cfg.DirectPort > 0 {
+		c += " --direct-port " + strconv.Itoa(cfg.DirectPort)
 	}
 	return c
 }

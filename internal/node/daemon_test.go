@@ -49,6 +49,56 @@ func TestDaemonArgs(t *testing.T) {
 	}
 }
 
+func TestDaemonSpecDirectPort(t *testing.T) {
+	baseCfg := Config{
+		Server:   "tunn.sh",
+		SSH:      []string{"ssh"},
+		CacheDir: "/cache",
+		StateDir: "/state",
+		DataDir:  "/data",
+	}
+
+	// Default (DirectPort == 0): TUNN_DIRECT_PORT must be omitted so existing
+	// unit files remain byte-identical.
+	specZero := daemonSpec(baseCfg, "/cache/tunn")
+	if _, ok := specZero.Env["TUNN_DIRECT_PORT"]; ok {
+		t.Fatalf("daemonSpec(DirectPort=0) unexpectedly set TUNN_DIRECT_PORT=%q", specZero.Env["TUNN_DIRECT_PORT"])
+	}
+	if unit := usersvc.RenderSystemd(specZero); strings.Contains(unit, "TUNN_DIRECT_PORT") {
+		t.Errorf("RenderSystemd(DirectPort=0) must not contain TUNN_DIRECT_PORT:\n%s", unit)
+	}
+	if plist := usersvc.RenderLaunchd(specZero); strings.Contains(plist, "TUNN_DIRECT_PORT") {
+		t.Errorf("RenderLaunchd(DirectPort=0) must not contain TUNN_DIRECT_PORT:\n%s", plist)
+	}
+	if script := detachedScript(baseCfg, "/cache/tunn", 0); strings.Contains(script, "TUNN_DIRECT_PORT") {
+		t.Errorf("detachedScript(DirectPort=0) must not contain TUNN_DIRECT_PORT:\n%s", script)
+	}
+	if cmd := persistCommand(baseCfg, "/cache/tunn"); strings.Contains(cmd, "--direct-port") {
+		t.Errorf("persistCommand(DirectPort=0) must not contain --direct-port: %q", cmd)
+	}
+
+	// Fixed port (DirectPort > 0): propagated to systemd unit, launchd plist,
+	// detached launcher, and container persist command.
+	fixedCfg := baseCfg
+	fixedCfg.DirectPort = 31234
+	specFixed := daemonSpec(fixedCfg, "/cache/tunn")
+	if got := specFixed.Env["TUNN_DIRECT_PORT"]; got != "31234" {
+		t.Fatalf("daemonSpec(DirectPort=31234).Env[TUNN_DIRECT_PORT] = %q, want 31234", got)
+	}
+	if unit := usersvc.RenderSystemd(specFixed); !strings.Contains(unit, `Environment="TUNN_DIRECT_PORT=31234"`) {
+		t.Errorf("RenderSystemd(DirectPort=31234) missing TUNN_DIRECT_PORT:\n%s", unit)
+	}
+	if plist := usersvc.RenderLaunchd(specFixed); !strings.Contains(plist, "<key>TUNN_DIRECT_PORT</key><string>31234</string>") {
+		t.Errorf("RenderLaunchd(DirectPort=31234) missing TUNN_DIRECT_PORT:\n%s", plist)
+	}
+	if script := detachedScript(fixedCfg, "/cache/tunn", 0); !strings.Contains(script, "TUNN_DIRECT_PORT=31234 ") {
+		t.Errorf("detachedScript(DirectPort=31234) missing TUNN_DIRECT_PORT:\n%s", script)
+	}
+	if cmd := persistCommand(fixedCfg, "/cache/tunn"); !strings.Contains(cmd, "--direct-port 31234") {
+		t.Errorf("persistCommand(DirectPort=31234) missing --direct-port 31234: %q", cmd)
+	}
+}
+
 // daemonHarness swaps the OS / service-manager seams for recording fakes so the
 // install logic can be exercised without a real systemd or launchd.
 type daemonHarness struct {

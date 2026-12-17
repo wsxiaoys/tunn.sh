@@ -54,6 +54,12 @@ type Config struct {
 	// `tunn connect --mdns=false` / `tunn _daemon --mdns=false` / TUNN_MDNS=0.
 	NoMDNS bool
 
+	// DirectPort pins the node's unified direct UDP socket (STUN, punching,
+	// QUIC) to a fixed port (1-65535). Zero (the default) binds an ephemeral
+	// port. When non-zero, a bind failure is fatal so the node does not
+	// silently fall back to a random port. Set by --direct-port / TUNN_DIRECT_PORT.
+	DirectPort int
+
 	// ExitServer optionally injects a configured *exit.Server (nil uses default
 	// production settings). Used by tests; production leaves it nil.
 	ExitServer *exit.Server
@@ -281,9 +287,14 @@ func Run(ctx context.Context, cfg Config) error {
 	// Bind the direct listener once for the process lifetime, before dialing
 	// the relay, so the candidate port is known at hello time and a caller's
 	// direct session survives a relay reconnect. The rung-2 UDP/QUIC socket
-	// and the rung-1 TCP shim share one port. A missing listener just means no
-	// direct candidates (relay still works).
-	direct := listenDirectWithExit(srv, cfg.Log, stunConfigFor(cfg), !cfg.NoRelay)
+	// and the rung-1 TCP shim share one port. With DirectPort == 0, a bind
+	// failure is non-fatal (no direct candidates; relay still works); with a
+	// fixed DirectPort > 0, a bind failure aborts startup instead of silently
+	// falling back to a random port.
+	direct, err := listenDirectWithExit(srv, cfg.Log, stunConfigFor(cfg), !cfg.NoRelay, cfg.DirectPort)
+	if err != nil {
+		return err
+	}
 	if direct != nil {
 		direct.status = status
 		direct.stun.subscribeNetmon = cfg.hooks.netmon()
