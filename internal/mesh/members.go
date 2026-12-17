@@ -118,7 +118,13 @@ func (m *Mesh) RemoveNode(roomID, name string) error {
 
 // Enroll authorizes key as a node: the invite flow's approve step.
 func (m *Mesh) Enroll(roomID, key string) (store.Node, error) {
-	nd, err := m.Store.EnrollNode(roomID, key)
+	return m.EnrollAtRev(roomID, 0, key)
+}
+
+// EnrollAtRev authorizes key as a node when the room is at expectedRev (or
+// any revision when expectedRev == 0).
+func (m *Mesh) EnrollAtRev(roomID string, expectedRev uint64, key string) (store.Node, error) {
+	nd, err := m.Store.EnrollNodeAtRev(roomID, expectedRev, key)
 	if err != nil {
 		return nd, err
 	}

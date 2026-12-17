@@ -38,6 +38,7 @@ var (
 	ErrNoAccess    = errors.New("a key must be a node, a device (ssh or app), or both")
 	ErrLastDevice  = errors.New("cannot remove the room's last device key")
 	ErrRoomCreated = errors.New("key already has a room")
+	ErrRevMismatch = errors.New("store: room revision mismatch")
 	// ErrUnavailable is what Lookup and Room wrap when the store could not
 	// be read (Redis down): not an answer about the key or the room. Its
 	// text is what a caller is told; the wrapped detail is for the log.
@@ -275,6 +276,7 @@ type Store interface {
 	SetNodeRestricted(roomID, name string, restricted bool) (Node, error)
 	RemoveNode(roomID, name string) (Node, error)
 	EnrollNode(roomID, key string) (Node, error)
+	EnrollNodeAtRev(roomID string, expectedRev uint64, keyLine string) (Node, error)
 
 	CloseRoom(roomID string) (Room, error)
 	// Warnings found while loading (skipped entries, device-less rooms).
@@ -648,12 +650,19 @@ func (s *Local) RemoveNode(roomID, name string) (Node, error) {
 
 // EnrollNode enrolls key as a node of roomID (the invite approve step).
 func (s *Local) EnrollNode(roomID, keyLine string) (Node, error) {
+	return s.EnrollNodeAtRev(roomID, 0, keyLine)
+}
+
+// EnrollNodeAtRev enrolls key as a node of roomID when the room is at
+// expectedRev (or any revision when expectedRev == 0), failing with
+// ErrRevMismatch otherwise.
+func (s *Local) EnrollNodeAtRev(roomID string, expectedRev uint64, keyLine string) (Node, error) {
 	in, err := prepareEnrollNode(keyLine)
 	if err != nil {
 		return Node{}, err
 	}
 	return mutateLocal(s, roomID, in.key, func(r *Room, keyOwner string) (Node, roomDelta, error) {
-		return r.enrollNode(in, keyOwner, time.Now().UTC())
+		return r.enrollNodeAtRev(in, expectedRev, keyOwner, time.Now().UTC())
 	})
 }
 

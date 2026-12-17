@@ -792,3 +792,48 @@ func TestLocalCreateRoomBoundedRetries(t *testing.T) {
 		t.Fatalf("attempts = %d, want %d", attempts, maxRoomIDAttempts)
 	}
 }
+
+func TestLocalEnrollNodeAtRev(t *testing.T) {
+	t.Parallel()
+	s, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if room.Rev == 0 {
+		t.Fatalf("new room Rev = 0, want > 0")
+	}
+
+	k1 := newKey(t)
+	if _, err := s.EnrollNodeAtRev(room.ID, room.Rev, k1); err != nil {
+		t.Fatalf("EnrollNodeAtRev(matching rev %d): %v", room.Rev, err)
+	}
+
+	// Replaying the same expectedRev must fail with ErrRevMismatch.
+	k2 := newKey(t)
+	if _, err := s.EnrollNodeAtRev(room.ID, room.Rev, k2); !errors.Is(err, ErrRevMismatch) {
+		t.Fatalf("EnrollNodeAtRev(replayed rev %d) = %v, want ErrRevMismatch", room.Rev, err)
+	}
+	if _, ok, err := s.Lookup(k2); err != nil || ok {
+		t.Fatalf("replayed key Lookup = (ok=%v, err=%v), want not enrolled", ok, err)
+	}
+
+	// expectedRev == 0 allows multiple enrollments regardless of current Rev.
+	if _, err := s.EnrollNodeAtRev(room.ID, 0, k2); err != nil {
+		t.Fatalf("EnrollNodeAtRev(rev=0, k2): %v", err)
+	}
+	k3 := newKey(t)
+	if _, err := s.EnrollNodeAtRev(room.ID, 0, k3); err != nil {
+		t.Fatalf("EnrollNodeAtRev(rev=0, k3): %v", err)
+	}
+	r, ok, err := s.Room(room.ID)
+	if err != nil || !ok {
+		t.Fatalf("Room: ok=%v err=%v", ok, err)
+	}
+	if len(r.Nodes) != 3 {
+		t.Fatalf("room nodes = %d, want 3", len(r.Nodes))
+	}
+}

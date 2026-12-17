@@ -25,6 +25,7 @@ const (
 	rigTimestampHdr   = "X-Tunn-Timestamp"
 	rigSignatureHdr   = "X-Tunn-Signature"
 	rigExitCodeHeader = "X-Exit-Code"
+	rigTicketTTL      = 5 * time.Minute
 )
 
 type rigExecRequest struct {
@@ -32,6 +33,7 @@ type rigExecRequest struct {
 	CallerFP string   `json:"caller_fp"`
 	CallerIP string   `json:"caller_ip"`
 	Args     []string `json:"args"`
+	Ticket   string   `json:"ticket,omitempty"`
 }
 
 func newRigHTTPClient() *http.Client {
@@ -73,11 +75,18 @@ func (s *Server) cmdRig(sess ssh.Session, args []string, res store.LookupResult,
 	if args == nil {
 		args = []string{}
 	}
+	ticket, err := s.mintTicket(res.Room.ID, res.Room.Rev, rigTicketTTL)
+	if err != nil {
+		slog.Warn("rig ticket mint failed", "room", res.Room.ID, "err", err)
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: failed to mint enrollment ticket")
+		return 1
+	}
 	payload := rigExecRequest{
 		RoomID:   res.Room.ID,
 		CallerFP: fingerprint(sess.PublicKey()),
 		CallerIP: clientIP(sess.RemoteAddr()),
 		Args:     args,
+		Ticket:   ticket,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

@@ -270,6 +270,14 @@ func (r *Room) enrollNode(in addNodeInput, keyOwner string, now time.Time) (Node
 	return r.addNode(in, keyOwner, now)
 }
 
+// enrollNodeAtRev enforces expectedRev (when > 0) before enrolling in's key.
+func (r *Room) enrollNodeAtRev(in addNodeInput, expectedRev uint64, keyOwner string, now time.Time) (Node, roomDelta, error) {
+	if expectedRev > 0 && r.Rev != expectedRev {
+		return Node{}, roomDelta{}, ErrRevMismatch
+	}
+	return r.enrollNode(in, keyOwner, now)
+}
+
 // updateNode renames the node called name to newName, and also renames the
 // same key's device entry if present.
 func (r *Room) updateNode(name, newName string) (Node, roomDelta, error) {
