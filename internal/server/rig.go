@@ -29,11 +29,9 @@ const (
 )
 
 type rigExecRequest struct {
-	RoomID   string   `json:"room_id"`
-	CallerFP string   `json:"caller_fp"`
-	CallerIP string   `json:"caller_ip"`
-	Args     []string `json:"args"`
-	Ticket   string   `json:"ticket,omitempty"`
+	RoomID string   `json:"room_id"`
+	Ticket string   `json:"ticket,omitempty"`
+	Args   []string `json:"args"`
 }
 
 func newRigHTTPClient() *http.Client {
@@ -82,11 +80,9 @@ func (s *Server) cmdRig(sess ssh.Session, args []string, res store.LookupResult,
 		return 1
 	}
 	payload := rigExecRequest{
-		RoomID:   res.Room.ID,
-		CallerFP: fingerprint(sess.PublicKey()),
-		CallerIP: clientIP(sess.RemoteAddr()),
-		Args:     args,
-		Ticket:   ticket,
+		RoomID: res.Room.ID,
+		Ticket: ticket,
+		Args:   args,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -109,6 +105,9 @@ func (s *Server) cmdRig(sess ssh.Session, args []string, res store.LookupResult,
 	}
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	req.Header.Set("Content-Type", "application/json")
+	if ip := clientIP(sess.RemoteAddr()); ip != "" {
+		req.Header.Set("X-Forwarded-For", ip)
+	}
 	req.Header.Set(rigTimestampHdr, ts)
 	req.Header.Set(rigSignatureHdr, signRigRequest(s.rigSecret, http.MethodPost, rigExecPath, ts, body))
 

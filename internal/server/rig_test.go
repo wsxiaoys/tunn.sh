@@ -15,8 +15,6 @@ import (
 	"testing"
 	"time"
 
-	gossh "golang.org/x/crypto/ssh"
-
 	"tunn.sh/internal/store"
 )
 
@@ -163,6 +161,7 @@ func TestRigSSHConfigured(t *testing.T) {
 		gotPath string
 		gotTS   string
 		gotSig  string
+		gotXFF  string
 		gotBody []byte
 	)
 
@@ -172,6 +171,7 @@ func TestRigSSHConfigured(t *testing.T) {
 		gotPath = r.URL.Path
 		gotTS = r.Header.Get("X-Tunn-Timestamp")
 		gotSig = r.Header.Get("X-Tunn-Signature")
+		gotXFF = r.Header.Get("X-Forwarded-For")
 		gotBody = body
 
 		switch mode.Load().(string) {
@@ -306,28 +306,31 @@ func TestRigSSHConfigured(t *testing.T) {
 			t.Errorf("X-Tunn-Signature = %q, want %q", gotSig, wantSig)
 		}
 
-		var payload struct {
-			RoomID   string   `json:"room_id"`
-			CallerFP string   `json:"caller_fp"`
-			CallerIP string   `json:"caller_ip"`
-			Args     []string `json:"args"`
-		}
+		var payload map[string]any
 		if err := json.Unmarshal(gotBody, &payload); err != nil {
 			t.Fatalf("unmarshal body %q: %v", string(gotBody), err)
 		}
-		wantFP := gossh.FingerprintSHA256(sshSigner.PublicKey())
-		if payload.RoomID != room.ID {
-			t.Errorf("room_id = %q, want %q", payload.RoomID, room.ID)
+		if len(payload) != 3 {
+			t.Errorf("payload keys = %v, want exactly room_id, ticket, args", payload)
 		}
-		if payload.CallerFP != wantFP {
-			t.Errorf("caller_fp = %q, want %q", payload.CallerFP, wantFP)
+		if payload["room_id"] != room.ID {
+			t.Errorf("room_id = %v, want %q", payload["room_id"], room.ID)
 		}
-		if payload.CallerIP != "127.0.0.1" {
-			t.Errorf("caller_ip = %q, want 127.0.0.1", payload.CallerIP)
+		if tk, _ := payload["ticket"].(string); !strings.HasPrefix(tk, "tk_") {
+			t.Errorf("ticket = %q, want tk_ prefix", tk)
+		}
+		if gotXFF != "127.0.0.1" {
+			t.Errorf("X-Forwarded-For = %q, want 127.0.0.1", gotXFF)
+		}
+		var typed struct {
+			Args []string `json:"args"`
+		}
+		if err := json.Unmarshal(gotBody, &typed); err != nil {
+			t.Fatal(err)
 		}
 		wantArgs := []string{"launch", "--size", "large"}
-		if strings.Join(payload.Args, "\x00") != strings.Join(wantArgs, "\x00") {
-			t.Errorf("args = %#v, want %#v", payload.Args, wantArgs)
+		if strings.Join(typed.Args, "\x00") != strings.Join(wantArgs, "\x00") {
+			t.Errorf("args = %#v, want %#v", typed.Args, wantArgs)
 		}
 	}
 
