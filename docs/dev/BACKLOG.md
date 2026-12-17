@@ -81,7 +81,7 @@ containers concurrently.
   - `-L` / `*.tunn:<port>` forwards into the container network (Docker container
     IP / Linux `nsenter -t <pid> -n`, or Kubernetes `port-forward` API), so even
     air-gapped, read-only-rootfs, or `FROM scratch` containers can be reached
-    and previewed in `tunn web` / the mobile Browser.
+    and previewed in `tunn up` / the mobile Browser.
   - SFTP either disables cleanly or bridges via container rootfs / `tar` copy
     when available, rather than leaking host files.
 - **Ephemeral node lifecycle.** Mint a short-lived Ed25519 key in memory using
@@ -264,7 +264,6 @@ Related: `internal/server/drain.go`, `internal/interedge/interedge.go`,
 Deferred items from the December 2026 codebase-wide technical debt review — worth doing on demand, not urgent:
 
 - **Split remaining large Go packages & Flutter files on demand**: On the Go side, `internal/muxer`, `internal/dial`, `internal/node`, `internal/server`, and `internal/push` have been split/decomposed; the only remaining >1k-LOC non-test/non-generated Go files are `internal/resume/session.go` (1,103 LOC) and `internal/stun/conn.go` (1,059 LOC). On the Flutter side, `app_palette.dart`, `app_shell.dart`, `browser_page.dart`, `theme_sheet.dart`, `terminal_video_player.dart`, `room_info_page.dart`, `terminal_floating_dock.dart`, `terminal_dev_preview_overlay.dart`, and `inbox_page.dart` have been split/decomposed; remaining >1k-LOC non-generated Dart files are `terminal_file_viewer.dart` (1,160 LOC), `terminal_page.dart` (1,151 LOC), `feedback_sheet.dart` (1,052 LOC), `viewport_render_object.dart` (1,023 LOC), and `terminal_inline_comments.dart` (1,008 LOC).
-- **Dart DL ABI verification for `cmd/libtunn/dart_dl.go`**: Done. PR #880 added Dart FFI binding generation and drift verification (`cmd/libtunn/gen_exports.go`, `flutter/lib/core/native/tunn_ffi_bindings.g.dart`, `cmd/libtunn/export_test.go`), and PR #907 added `TestDartDLABIAgainstSDKHeaders` in `cmd/libtunn/dart_dl_abi_test.go` (`//go:build cgo`), which compiles and runs a C probe against the real Dart SDK headers (`dart_api_dl.h`, `dart_native_api.h`, `dart_version.h`) to verify major version, enum values, `Dart_CObject` field offsets, and minimum struct/union sizes against `dart_dl.go`. Header search order is `$TUNN_DART_SDK_INCLUDE`, then `$FLUTTER_ROOT/bin/cache/dart-sdk/include`, then `flutter` on `PATH` resolved to `<root>/bin/cache/dart-sdk/include`; C compiler lookup order is `$CC`, `cc`, `gcc`, `clang`. The test enforces a 64-bit-only check (`unsafe.Sizeof(uintptr(0)) == 8`, skipping otherwise) and skips — reporting every path/compiler it tried — when the Dart SDK headers or a C compiler are absent on the host.
 - **Third-party fork hygiene & build scripts**: Document/upstream `dartssh2_conduit` fork deltas, and remove the private `markdown_engine_flutter/src/built_in_mermaid.dart` import when exported upstream.
 - **Flutter `material_ui` migration**: Migrate `package:flutter/material.dart` imports to `package:material_ui/material_ui.dart` once the ecosystem stabilizes.
 

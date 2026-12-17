@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
@@ -264,7 +266,7 @@ class _TerminalUploadSheetState extends State<TerminalUploadSheet> {
                 tooltip: 'Copy paths',
                 icon: const Icon(Icons.copy_rounded),
                 onPressed: () {
-                  Clipboard.setData(ClipboardData(text: paths));
+                  unawaited(Clipboard.setData(ClipboardData(text: paths)));
                   showTunnToast(context, 'Remote paths copied.');
                 },
               ),

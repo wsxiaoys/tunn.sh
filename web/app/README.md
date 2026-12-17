@@ -25,12 +25,6 @@ npm run dev
 
 Then open `http://127.0.0.1:8787/app` or `http://127.0.0.1:8787/app#t=demo-secret`.
 
-## Replacing placeholder screenshots
-
-Drop compressed WebP screenshots into `public/app/assets/` (e.g. `screen-terminal.webp`,
-`screen-network.webp`, `screen-room.webp`) and replace the `.mock-screen` blocks in
-`public/app/index.html` with `<img>` tags.
-
 ## Mobile feedback relay (`POST /app/feedback`)
 
 The Worker relays in-app mobile feedback submissions (message, optional contact,
@@ -66,5 +60,5 @@ A path whose secret is unset answers `404`.
 Run the Worker unit tests with Node 22+:
 
 ```sh
-node --test web/app/test/
+cd web/app && npm test
 ```

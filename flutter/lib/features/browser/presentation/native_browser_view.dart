@@ -436,8 +436,8 @@ class NativeBrowserController implements BrowserWebViewDriver {
   /// Releases the channel, the notifiers, and the new-tab event stream.
   void dispose() {
     detach();
-    _openNewTab.close();
-    _chromeCollapsed.close();
+    unawaited(_openNewTab.close());
+    unawaited(_chromeCollapsed.close());
     navigation.dispose();
     error.dispose();
     favicon.dispose();

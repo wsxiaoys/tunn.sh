@@ -671,16 +671,18 @@ T _resolve<T>(FakeAsync async, Future<T> future) {
   Object? error;
   StackTrace? stack;
   var done = false;
-  future.then(
-    (v) {
-      value = v;
-      done = true;
-    },
-    onError: (Object e, StackTrace s) {
-      error = e;
-      stack = s;
-      done = true;
-    },
+  unawaited(
+    future.then(
+      (v) {
+        value = v;
+        done = true;
+      },
+      onError: (Object e, StackTrace s) {
+        error = e;
+        stack = s;
+        done = true;
+      },
+    ),
   );
   async.flushMicrotasks();
   if (!done) {

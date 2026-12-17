@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -110,7 +112,7 @@ class _ShellBottomNavTabState extends State<_ShellBottomNavTab> {
 
   void _handleTap() {
     if (!widget.selected) {
-      HapticFeedback.selectionClick();
+      unawaited(HapticFeedback.selectionClick());
     }
     widget.onTap();
   }

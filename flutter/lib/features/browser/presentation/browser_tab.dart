@@ -341,8 +341,8 @@ class BrowserTab extends ChangeNotifier {
 
   @override
   void dispose() {
-    _newTabSubscription?.cancel();
-    _chromeSubscription?.cancel();
+    unawaited(_newTabSubscription?.cancel());
+    unawaited(_chromeSubscription?.cancel());
     driver.navigation.removeListener(_onDriverChanged);
     driver.error.removeListener(_onDriverChanged);
     _progress.dispose();

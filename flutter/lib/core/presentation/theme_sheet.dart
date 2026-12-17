@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/presentation/keyboard_bar_editor.dart';
@@ -294,7 +296,9 @@ class _TerminalAppearanceControls extends StatelessWidget {
                     ],
                     selected: {controller.terminalEnterSequence},
                     onSelectionChanged: (selection) {
-                      controller.setTerminalEnterSequence(selection.single);
+                      unawaited(
+                        controller.setTerminalEnterSequence(selection.single),
+                      );
                     },
                   ),
                 ),

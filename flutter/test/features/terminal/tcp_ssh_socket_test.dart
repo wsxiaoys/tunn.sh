@@ -12,7 +12,7 @@ void main() {
       client.listen((data) {
         received.complete(data);
         client.add([4, 5, 6]);
-        client.flush().then((_) => client.close());
+        unawaited(client.flush().then((_) => client.close()));
       });
     });
 

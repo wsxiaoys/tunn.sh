@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/custom_keyboard_item_dialog.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
@@ -251,7 +253,7 @@ class _KeyboardRowsEditorState extends State<_KeyboardRowsEditor> {
   }
 
   void _persist() {
-    widget.controller.setTerminalKeyboardRows(List.of(_rows));
+    unawaited(widget.controller.setTerminalKeyboardRows(List.of(_rows)));
   }
 }
 
