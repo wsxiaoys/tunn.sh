@@ -304,6 +304,7 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	readyCh := make(chan string, 1)
 	doneCh := make(chan int, 1)
+	var stderr strings.Builder
 	go func() {
 		doneCh <- serveUp(ctx, upDaemonConfig{
 			Addr:       "127.0.0.1:0",
@@ -311,7 +312,7 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 			LogPath:    upLogPath(),
 			Foreground: true,
 			OnReady:    func(bound string) { readyCh <- bound },
-		}, &strings.Builder{})
+		}, &stderr)
 	}()
 
 	var addr string
@@ -319,7 +320,7 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 	case addr = <-readyCh:
 	case <-time.After(5 * time.Second):
 		cancel()
-		t.Fatal("serveUp did not become ready")
+		t.Fatalf("serveUp did not become ready (stderr %q)", stderr.String())
 	}
 	t.Cleanup(func() {
 		cancel()
@@ -559,6 +560,7 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	readyCh := make(chan string, 1)
 	doneCh := make(chan int, 1)
+	var stderr strings.Builder
 	go func() {
 		doneCh <- serveUp(ctx, upDaemonConfig{
 			Addr:       "127.0.0.1:0",
@@ -566,7 +568,7 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 			LogPath:    upLogPath(),
 			Foreground: true,
 			OnReady:    func(bound string) { readyCh <- bound },
-		}, &strings.Builder{})
+		}, &stderr)
 	}()
 
 	var addr string
@@ -574,7 +576,7 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 	case addr = <-readyCh:
 	case <-time.After(5 * time.Second):
 		cancel()
-		t.Fatal("serveUp did not become ready")
+		t.Fatalf("serveUp did not become ready (stderr %q)", stderr.String())
 	}
 	t.Cleanup(func() {
 		cancel()
@@ -767,6 +769,7 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	readyCh := make(chan string, 1)
 	doneCh := make(chan int, 1)
+	var stderr strings.Builder
 	go func() {
 		doneCh <- serveUp(ctx, upDaemonConfig{
 			Addr:       "127.0.0.1:0",
@@ -774,14 +777,14 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 			LogPath:    upLogPath(),
 			Foreground: true,
 			OnReady:    func(bound string) { readyCh <- bound },
-		}, &strings.Builder{})
+		}, &stderr)
 	}()
 	var addr string
 	select {
 	case addr = <-readyCh:
 	case <-time.After(5 * time.Second):
 		cancel()
-		t.Fatal("serveUp did not become ready")
+		t.Fatalf("serveUp did not become ready (stderr %q)", stderr.String())
 	}
 	t.Cleanup(func() {
 		cancel()
@@ -861,6 +864,7 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	readyCh := make(chan string, 1)
 	doneCh := make(chan int, 1)
+	var stderr strings.Builder
 	go func() {
 		doneCh <- serveUp(ctx, upDaemonConfig{
 			Addr:       "127.0.0.1:0",
@@ -868,14 +872,14 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 			LogPath:    upLogPath(),
 			Foreground: true,
 			OnReady:    func(bound string) { readyCh <- bound },
-		}, &strings.Builder{})
+		}, &stderr)
 	}()
 
 	select {
 	case <-readyCh:
 	case <-time.After(5 * time.Second):
 		cancel()
-		t.Fatal("serveUp did not become ready")
+		t.Fatalf("serveUp did not become ready (stderr %q)", stderr.String())
 	}
 	t.Cleanup(func() {
 		cancel()

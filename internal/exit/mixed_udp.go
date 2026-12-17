@@ -16,29 +16,38 @@ import (
 )
 
 const (
-	udpBindRetryAttempts = 16
+	udpBindRetryAttempts = 256
+	udpBindRetryDeadline = 2 * time.Second
 	maxSOCKS5UDPPacket   = 65535
 )
 
+var listenPacket = net.ListenPacket
+
 // listenLoopbackTCPAndUDP binds a loopback TCP listener and a UDP socket on
 // the exact same loopback host:port. When addr requests an ephemeral port (:0),
-// it retries if the kernel-assigned TCP port happens to be occupied on UDP.
+// it retries if the kernel-assigned TCP port happens to be occupied or
+// blocked (e.g. Windows Hyper-V/WinNAT excluded port ranges) on UDP.
 func listenLoopbackTCPAndUDP(addr string) (net.Listener, *net.UDPConn, error) {
 	_, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, nil, err
 	}
 	attempts := 1
+	var deadline time.Time
 	if port == "0" {
 		attempts = udpBindRetryAttempts
+		deadline = time.Now().Add(udpBindRetryDeadline)
 	}
 	var lastErr error
 	for i := 0; i < attempts; i++ {
+		if i > 0 && !deadline.IsZero() && !time.Now().Before(deadline) {
+			break
+		}
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			return nil, nil, err
 		}
-		pc, err := net.ListenPacket("udp", ln.Addr().String())
+		pc, err := listenPacket("udp", ln.Addr().String())
 		if err == nil {
 			udpConn, ok := pc.(*net.UDPConn)
 			if !ok {

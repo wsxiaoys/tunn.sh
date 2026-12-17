@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -617,4 +618,42 @@ func TestMixedProxySOCKS5UDPAssociateUpstreamSessionClose(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("timed out waiting for dead UDP association to be unregistered")
+}
+
+func TestListenLoopbackTCPAndUDPRetriesEphemeralUDPBindFailures(t *testing.T) {
+	const forcedFailures = 64
+	origListenPacket := listenPacket
+	t.Cleanup(func() {
+		listenPacket = origListenPacket
+	})
+
+	var attempts int
+	listenPacket = func(network, address string) (net.PacketConn, error) {
+		attempts++
+		if attempts <= forcedFailures {
+			return nil, errors.New("bind: An attempt was made to access a socket in a way forbidden by its access permissions.")
+		}
+		return origListenPacket(network, address)
+	}
+
+	ln, udpConn, err := listenLoopbackTCPAndUDP("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listenLoopbackTCPAndUDP failed after %d attempts: %v", attempts, err)
+	}
+	t.Cleanup(func() {
+		_ = ln.Close()
+		_ = udpConn.Close()
+	})
+
+	_, tcpPort, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort(tcp %q): %v", ln.Addr().String(), err)
+	}
+	_, udpPort, err := net.SplitHostPort(udpConn.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort(udp %q): %v", udpConn.LocalAddr().String(), err)
+	}
+	if tcpPort != udpPort {
+		t.Fatalf("tcp port %s != udp port %s", tcpPort, udpPort)
+	}
 }
