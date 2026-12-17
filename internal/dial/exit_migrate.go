@@ -3,7 +3,6 @@ package dial
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"time"
 
@@ -37,9 +36,6 @@ type ExitMigrateConfig struct {
 
 	// Timeout overrides the 1-RTT path probe deadline when > 0.
 	Timeout time.Duration
-
-	// Log receives optional debug log lines.
-	Log io.Writer
 
 	// Test seams.
 	localAddrsFn func() []netiface.Addr
@@ -179,9 +175,13 @@ func (e *ExitConn) MigrateNow(ctx context.Context) (time.Duration, bool, error) 
 		bind:             e.bindSocket,
 		currentLocalAddr: curLocalAddr,
 		timeout:          quicActiveMigrateTimeout(e.Conn, timeout, 0),
+		beforeSwitch:     func() bool { return mctx.Err() == nil },
 		retire:           e.trackTransport,
 	})
 	if res.status != quicMigrateSuccess {
+		if res.status == quicMigrateAborted && res.err == nil {
+			return 0, false, mctx.Err()
+		}
 		return 0, false, res.err
 	}
 	if res.newPC != nil && res.newPC.LocalAddr() != nil {
@@ -207,16 +207,15 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if cfg.Timeout > 0 {
-		e.migMu.Lock()
-		e.migrateTimeout = cfg.Timeout
-		e.migMu.Unlock()
-	}
-
 	e.autoMu.Lock()
 	if e.autoStarted || e.closed.Load() {
 		e.autoMu.Unlock()
 		return
+	}
+	if cfg.Timeout > 0 {
+		e.migMu.Lock()
+		e.migrateTimeout = cfg.Timeout
+		e.migMu.Unlock()
 	}
 	autoCtx, autoCancel := context.WithCancel(ctx)
 	autoDone := make(chan struct{})
@@ -260,7 +259,7 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 					continue
 				}
 				inFlight = false
-				inCancel = nil
+				cancelInFlight()
 				if res.ok {
 					if cfg.OnMigrated != nil {
 						cfg.OnMigrated(res.probeRTT)

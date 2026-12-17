@@ -453,3 +453,47 @@ func TestExitConnMigrateMaxRetiredCap(t *testing.T) {
 	}
 	pool.assertAllClosed(t)
 }
+
+func TestExitConnConcurrentCloseAndAutoMigrateLifecycle(t *testing.T) {
+	t.Parallel()
+	pool := &exitSockPool{}
+	ec, stopSrv := dialTrackedExitDirect(t, "exit-close-race-1234", pool, 2*time.Second)
+	defer stopSrv()
+
+	roamCh := make(chan netmon.Change, 4)
+	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+		RoamCh:          roamCh,
+		CloseOnRoamFail: false,
+		Timeout:         2 * time.Second,
+		localAddrsFn:    func() []netiface.Addr { return nil },
+	})
+	// Calling StartAutoMigrate a second time must be a clean no-op and must not
+	// overwrite timeout or spawn a second goroutine.
+	roamCh2 := make(chan netmon.Change, 1)
+	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+		RoamCh:  roamCh2,
+		Timeout: 1 * time.Nanosecond,
+	})
+
+	// Race MigrateNow, roam events, and Close concurrently under -race.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _, _ = ec.MigrateNow(context.Background())
+	}()
+	go func() {
+		defer wg.Done()
+		roamCh <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "race-roam"}
+		_ = ec.Close()
+	}()
+	wg.Wait()
+
+	// Calling StartAutoMigrate after Close must also be a clean no-op.
+	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+		RoamCh:  roamCh2,
+		Timeout: 1 * time.Nanosecond,
+	})
+
+	pool.assertAllClosed(t)
+}
