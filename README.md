@@ -40,10 +40,15 @@ HTTPS-only networks, containers, and troubleshooting, see
 
 ## Why?
 
-[Tailscale](https://tailscale.com/) and WireGuard are great for multi-user mesh
-networking. **If you need a team VPN — SSO/ACLs, arbitrary L3/UDP protocols,
-subnet routers, or exit nodes — use Tailscale.** `tunn.sh` is built for a
-narrower, personal problem: connecting one developer's own machines.
+`tunn.sh` is built for a narrower, personal problem: connecting one developer's
+own machines.
+
+- [tailscale](https://tailscale.com/) is great for team VPNs, but for your own
+  machines, giving up the OS VPN slot and running a privileged daemon is
+  overkill just to SSH in.
+- [cloudflare tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/)
+  is relay-only — every connection has to go through cloudflare, even on the
+  same LAN, with no P2P direct path.
 
 The reasons to use `tunn.sh` are:
 
