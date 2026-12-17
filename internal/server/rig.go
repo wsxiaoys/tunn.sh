@@ -2,7 +2,7 @@ package server
 
 import (
 	"bytes"
-	"crypto/hmac"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +22,8 @@ import (
 
 const (
 	rigExecPath       = "/v1/exec"
+	rigExecDomain     = "tunn.sh/rig-exec/v1"
+	rigSigPrefix      = "ed25519="
 	rigTimestampHdr   = "X-Tunn-Timestamp"
 	rigSignatureHdr   = "X-Tunn-Signature"
 	rigExitCodeHeader = "X-Exit-Code"
@@ -52,12 +54,21 @@ func newRigHTTPClient() *http.Client {
 	}
 }
 
-func signRigRequest(secret, method, path, ts string, body []byte) string {
+func signRigRequest(priv ed25519.PrivateKey, method, path, ts string, body []byte) string {
 	sum := sha256.Sum256(body)
-	canonical := method + "\n" + path + "\n" + ts + "\n" + hex.EncodeToString(sum[:])
-	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = mac.Write([]byte(canonical))
-	return "v1=" + hex.EncodeToString(mac.Sum(nil))
+	canonical := rigExecDomain + "\n" + method + "\n" + path + "\n" + ts + "\n" + hex.EncodeToString(sum[:])
+	sig := ed25519.Sign(priv, []byte(canonical))
+	return rigSigPrefix + hex.EncodeToString(sig)
+}
+
+// RigPublicKey returns the Ed25519 public key corresponding to the host key
+// used to sign rig upstream requests, or nil if the host key is not Ed25519.
+func (s *Server) RigPublicKey() ed25519.PublicKey {
+	if len(s.rigSigner) != ed25519.PrivateKeySize {
+		return nil
+	}
+	pub, _ := s.rigSigner.Public().(ed25519.PublicKey)
+	return append(ed25519.PublicKey(nil), pub...)
 }
 
 func (s *Server) cmdRig(sess ssh.Session, args []string, res store.LookupResult, ok bool) int {
@@ -103,13 +114,18 @@ func (s *Server) cmdRig(sess ssh.Session, args []string, res store.LookupResult,
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: failed to build rig request")
 		return 1
 	}
+	if len(s.rigSigner) != ed25519.PrivateKeySize {
+		slog.Warn("rig signer not initialized", "room", res.Room.ID)
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: rig service unavailable")
+		return 1
+	}
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	req.Header.Set("Content-Type", "application/json")
 	if ip := clientIP(sess.RemoteAddr()); ip != "" {
 		req.Header.Set("X-Forwarded-For", ip)
 	}
 	req.Header.Set(rigTimestampHdr, ts)
-	req.Header.Set(rigSignatureHdr, signRigRequest(s.rigSecret, http.MethodPost, rigExecPath, ts, body))
+	req.Header.Set(rigSignatureHdr, signRigRequest(s.rigSigner, http.MethodPost, rigExecPath, ts, body))
 
 	resp, err := s.rigClient.Do(req)
 	if err != nil {

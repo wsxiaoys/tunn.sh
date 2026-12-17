@@ -34,46 +34,60 @@ type ticketClaims struct {
 	ExpectedRev uint64 `json:"v,omitempty"` // >0 = strict single-use via Room.Rev; 0 = reusable until Exp
 }
 
-// deriveTicketKey derives the 32-byte HMAC-SHA256 signing key for stateless
-// enrollment tickets from the SSH host private key so every edge sharing the
-// same host key mints and verifies the same tickets.
-func deriveTicketKey(cfg Config) ([]byte, error) {
+// loadHostKeyMaterial derives the 32-byte HMAC-SHA256 signing key for stateless
+// enrollment tickets from the SSH host private key (so every edge sharing the
+// same host key mints and verifies the same tickets) and, when the host key is
+// Ed25519, returns the private key for signing rig upstream requests.
+func loadHostKeyMaterial(cfg Config) ([]byte, ed25519.PrivateKey, error) {
 	switch {
 	case len(cfg.HostKeyPEM) > 0:
-		return deriveTicketKeyFromPEM(cfg.HostKeyPEM)
+		return hostKeyMaterialFromPEM(cfg.HostKeyPEM)
 	case cfg.HostKeyPath != "":
 		pemBytes, err := os.ReadFile(cfg.HostKeyPath)
 		if err != nil {
-			return nil, fmt.Errorf("read host key for ticket derivation: %w", err)
+			return nil, nil, fmt.Errorf("read host key: %w", err)
 		}
-		return deriveTicketKeyFromPEM(pemBytes)
+		return hostKeyMaterialFromPEM(pemBytes)
 	default:
-		var ikm [32]byte
-		if _, err := rand.Read(ikm[:]); err != nil {
-			return nil, fmt.Errorf("generate ephemeral ticket key: %w", err)
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, nil, fmt.Errorf("generate ephemeral host key: %w", err)
 		}
-		return hkdf.Key(sha256.New, ikm[:], nil, ticketHKDFInfo, 32)
+		tk, err := hkdf.Key(sha256.New, priv.Seed(), nil, ticketHKDFInfo, 32)
+		if err != nil {
+			return nil, nil, fmt.Errorf("derive ephemeral ticket key: %w", err)
+		}
+		return tk, priv, nil
 	}
 }
 
-func deriveTicketKeyFromPEM(pemBytes []byte) ([]byte, error) {
+func hostKeyMaterialFromPEM(pemBytes []byte) ([]byte, ed25519.PrivateKey, error) {
 	raw, err := gossh.ParseRawPrivateKey(pemBytes)
 	if err != nil {
-		return nil, fmt.Errorf("parse host private key: %w", err)
+		return nil, nil, fmt.Errorf("parse host private key: %w", err)
 	}
-	var ikm []byte
+	var (
+		ikm       []byte
+		rigSigner ed25519.PrivateKey
+	)
 	switch k := raw.(type) {
 	case ed25519.PrivateKey:
 		ikm = k.Seed()
+		rigSigner = append(ed25519.PrivateKey(nil), k...)
 	case *ed25519.PrivateKey:
 		ikm = k.Seed()
+		rigSigner = append(ed25519.PrivateKey(nil), (*k)...)
 	default:
 		ikm, err = x509.MarshalPKCS8PrivateKey(raw)
 		if err != nil {
-			return nil, fmt.Errorf("marshal host private key: %w", err)
+			return nil, nil, fmt.Errorf("marshal host private key: %w", err)
 		}
 	}
-	return hkdf.Key(sha256.New, ikm, nil, ticketHKDFInfo, 32)
+	tk, err := hkdf.Key(sha256.New, ikm, nil, ticketHKDFInfo, 32)
+	if err != nil {
+		return nil, nil, err
+	}
+	return tk, rigSigner, nil
 }
 
 func (s *Server) mintTicket(roomID string, expectedRev uint64, ttl time.Duration) (string, error) {

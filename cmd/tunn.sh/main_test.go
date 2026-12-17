@@ -518,8 +518,8 @@ func TestParseConfigRigUpstream(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseConfig() unexpected error: %v", err)
 		}
-		if cfg.RigUpstream != "" || cfg.RigSecret != "" {
-			t.Errorf("RigUpstream=%q RigSecret=%q, want both empty", cfg.RigUpstream, cfg.RigSecret)
+		if cfg.RigUpstream != "" {
+			t.Errorf("RigUpstream=%q, want empty", cfg.RigUpstream)
 		}
 	})
 
@@ -530,7 +530,6 @@ func TestParseConfigRigUpstream(t *testing.T) {
 			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519"},
 			mapEnv(map[string]string{
 				"TUNN_RIG_UPSTREAM": "https://rig-env.example",
-				"TUNN_RIG_SECRET":   "super-secret",
 			}),
 			&stderr,
 		)
@@ -539,9 +538,6 @@ func TestParseConfigRigUpstream(t *testing.T) {
 		}
 		if cfg.RigUpstream != "https://rig-env.example" {
 			t.Errorf("RigUpstream = %q, want https://rig-env.example", cfg.RigUpstream)
-		}
-		if cfg.RigSecret != "super-secret" {
-			t.Errorf("RigSecret = %q, want super-secret", cfg.RigSecret)
 		}
 	})
 
@@ -552,7 +548,6 @@ func TestParseConfigRigUpstream(t *testing.T) {
 			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519", "--rig-upstream", "https://rig-flag.example"},
 			mapEnv(map[string]string{
 				"TUNN_RIG_UPSTREAM": "https://rig-env.example",
-				"TUNN_RIG_SECRET":   "secret-value",
 			}),
 			&stderr,
 		)
@@ -561,9 +556,6 @@ func TestParseConfigRigUpstream(t *testing.T) {
 		}
 		if cfg.RigUpstream != "https://rig-flag.example" {
 			t.Errorf("RigUpstream = %q, want https://rig-flag.example", cfg.RigUpstream)
-		}
-		if cfg.RigSecret != "secret-value" {
-			t.Errorf("RigSecret = %q, want secret-value", cfg.RigSecret)
 		}
 	})
 }
