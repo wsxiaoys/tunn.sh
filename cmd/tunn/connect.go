@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -42,8 +43,14 @@ func runConnect(args []string, stderr io.Writer) int {
 	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins (asked for when installing)")
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
 	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
+	directPort := fs.Int("direct-port", 0, "fixed UDP port for direct links (1-65535, 0 = random; env TUNN_DIRECT_PORT)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
+	}
+	dPort, err := resolveDirectPort(fs, *directPort)
+	if err != nil {
+		fmt.Fprintln(stderr, "tunn.sh:", err)
+		return exitUsage
 	}
 	shellSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -52,7 +59,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		}
 	})
 
-	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag)
+	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag, dPort)
 
 	if foreground {
 		return runDaemonLoop(cfg, stderr, true)
@@ -195,11 +202,17 @@ func runDaemon(args []string, stderr io.Writer) int {
 	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins")
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
 	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
+	directPort := fs.Int("direct-port", 0, "fixed UDP port for direct links (1-65535, 0 = random; env TUNN_DIRECT_PORT)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
+	dPort, err := resolveDirectPort(fs, *directPort)
+	if err != nil {
+		fmt.Fprintln(stderr, "tunn.sh:", err)
+		return exitUsage
+	}
 
-	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag)
+	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag, dPort)
 	return runDaemonLoop(cfg, stderr, false)
 }
 
@@ -248,23 +261,55 @@ func runDaemonLoop(cfg node.Config, stderr io.Writer, requirePrefsFile bool) int
 	return 0
 }
 
+// resolveDirectPort resolves the direct UDP listen port from --direct-port and
+// TUNN_DIRECT_PORT. The flag wins when explicitly passed; otherwise a non-empty
+// TUNN_DIRECT_PORT env var is parsed. Valid values are 0 (ephemeral/random) and
+// 1-65535 (fixed port).
+func resolveDirectPort(fs *flag.FlagSet, flagVal int) (int, error) {
+	flagSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "direct-port" {
+			flagSet = true
+		}
+	})
+	port := flagVal
+	source := "--direct-port"
+	if !flagSet {
+		raw := strings.TrimSpace(os.Getenv("TUNN_DIRECT_PORT"))
+		if raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil {
+				return 0, fmt.Errorf("invalid TUNN_DIRECT_PORT %q: must be an integer 0-65535", raw)
+			}
+			port = v
+			source = "TUNN_DIRECT_PORT"
+		}
+	}
+	if port < 0 || port > 65535 {
+		return 0, fmt.Errorf("invalid %s %d: must be 0 (random) or 1-65535", source, port)
+	}
+	return port, nil
+}
+
 // nodeConfig builds the node.Config shared by `connect` (install) and `_daemon`
 // (foreground loop): the server, the ssh command and the cache/state/data dirs
-// from the environment, and the login-shell command.
-func nodeConfig(relay, shell string, noRelay, noMDNS bool) node.Config {
+// from the environment, the login-shell command, and the optional fixed direct
+// UDP listen port.
+func nodeConfig(relay, shell string, noRelay, noMDNS bool, directPort int) node.Config {
 	sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
 	}
 	return node.Config{
-		Server:   relay,
-		SSH:      sshCmd,
-		CacheDir: env.CacheDir(),
-		StateDir: env.StateDir(),
-		DataDir:  env.DataDir(),
-		Shell:    strings.TrimSpace(shell),
-		NoRelay:  noRelay,
-		NoMDNS:   noMDNS,
-		Log:      os.Stderr,
+		Server:     relay,
+		SSH:        sshCmd,
+		CacheDir:   env.CacheDir(),
+		StateDir:   env.StateDir(),
+		DataDir:    env.DataDir(),
+		Shell:      strings.TrimSpace(shell),
+		NoRelay:    noRelay,
+		NoMDNS:     noMDNS,
+		DirectPort: directPort,
+		Log:        os.Stderr,
 	}
 }

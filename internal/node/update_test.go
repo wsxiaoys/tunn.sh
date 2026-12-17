@@ -134,6 +134,94 @@ func TestSelfUpgradeReExec(t *testing.T) {
 	}
 }
 
+// selfUpgrade must reconcile TUNN_DIRECT_PORT in the exec environment with
+// cfg.DirectPort so neither a --direct-port flag nor a flag-over-env override
+// is lost across re-exec.
+func TestSelfUpgradeExecEnvDirectPort(t *testing.T) {
+	tests := []struct {
+		name       string
+		parentEnv  string // empty means unset in parent env
+		directPort int
+		wantVals   []string // expected values for TUNN_DIRECT_PORT entries
+	}{
+		{
+			name:       "fixed port without parent env",
+			parentEnv:  "",
+			directPort: 31234,
+			wantVals:   []string{"31234"},
+		},
+		{
+			name:       "fixed port overrides parent env",
+			parentEnv:  "31234",
+			directPort: 32000,
+			wantVals:   []string{"32000"},
+		},
+		{
+			name:       "zero port clears parent env",
+			parentEnv:  "31234",
+			directPort: 0,
+			wantVals:   nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TUNN_TEST_KEEP", "keep-me")
+			t.Setenv("TUNN_DIRECT_PORT", tc.parentEnv)
+			if tc.parentEnv == "" {
+				if err := os.Unsetenv("TUNN_DIRECT_PORT"); err != nil {
+					t.Fatalf("Unsetenv: %v", err)
+				}
+			}
+
+			h := newDaemonHarness(t, "linux")
+			var gotEnv []string
+			cfg := Config{
+				CacheDir:   h.cache,
+				StateDir:   h.state,
+				Server:     "tunn.sh",
+				DirectPort: tc.directPort,
+				Log:        &h.log,
+				hooks: &nodeHooks{
+					downloadClient: func(context.Context, Config, string) error { return nil },
+					execSelf: func(_ string, _ []string, env []string) error {
+						gotEnv = env
+						return nil
+					},
+					reapChildren: func(time.Duration) {},
+				},
+			}
+			if err := selfUpgrade(cfg, "bbbb"); err != nil {
+				t.Fatalf("selfUpgrade: %v", err)
+			}
+			if gotEnv == nil {
+				t.Fatal("execSelf was not called")
+			}
+
+			var gotVals []string
+			kept := false
+			for _, kv := range gotEnv {
+				k, v, ok := strings.Cut(kv, "=")
+				if !ok {
+					continue
+				}
+				if k == "TUNN_DIRECT_PORT" {
+					gotVals = append(gotVals, v)
+				}
+				if k == "TUNN_TEST_KEEP" && v == "keep-me" {
+					kept = true
+				}
+			}
+			if !slices.Equal(gotVals, tc.wantVals) {
+				t.Errorf("exec env TUNN_DIRECT_PORT entries = %v, want %v", gotVals, tc.wantVals)
+			}
+			if !kept {
+				t.Errorf("exec env dropped unrelated env var TUNN_TEST_KEEP")
+			}
+		})
+	}
+}
+
 // A download failure must not exec: the node keeps running on the old build.
 func TestSelfUpgradeDownloadError(t *testing.T) {
 	t.Parallel()
