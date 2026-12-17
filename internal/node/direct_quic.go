@@ -206,60 +206,68 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 		MinVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
 	}
-	tlsConf := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN3, proto.DirectALPNExit},
-		MinVersion:   tls.VersionTLS13,
-		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			if offersProto(hello.SupportedProtos, proto.DirectALPNExit) {
-				if !d.exitEnabled {
+	buildTLSConf := func(allowExit bool) *tls.Config {
+		protos := []string{proto.DirectALPN3}
+		if allowExit {
+			protos = append(protos, proto.DirectALPNExit)
+		}
+		return &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   protos,
+			MinVersion:   tls.VersionTLS13,
+			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				if offersProto(hello.SupportedProtos, proto.DirectALPNExit) {
+					if !allowExit || !d.exitEnabled {
+						return nil, errors.New("direct: unsupported ALPN")
+					}
+					// Exit connections require a valid punch token (or LAN token)
+					// in EncodeDirectSNI; ticket-only SNIs are never admitted.
+					if tok, _, ok := proto.ParseDirectSNI(hello.ServerName); ok {
+						if d.tokens.valid(tok) {
+							return exitTLS, nil
+						}
+						var remote net.Addr
+						if hello.Conn != nil {
+							remote = hello.Conn.RemoteAddr()
+						}
+						if d.validLANToken(tok, remote) {
+							return exitTLS, nil
+						}
+					}
+					return nil, errors.New("direct: unknown or missing punch token in SNI")
+				}
+				if !offersProto(hello.SupportedProtos, proto.DirectALPN3) {
 					return nil, errors.New("direct: unsupported ALPN")
 				}
-				// Exit connections require a valid punch token (or LAN token)
-				// in EncodeDirectSNI; ticket-only SNIs are never admitted.
-				if tok, _, ok := proto.ParseDirectSNI(hello.ServerName); ok {
+				// A token SNI (EncodeDirectSNI) authorizes a fresh punch — a
+				// caller's direct or peer-relay leg, or a target B's peer-relay
+				// leg — and a ticket-only SNI (EncodeDirectTicketSNI) authorizes
+				// a warm resumption. Validate WITHOUT consuming (valid, not use):
+				// an unauthenticated spoofed ClientHello must not burn a token
+				// before the handshake completes. handleQUIC consumes a direct
+				// token once the handshake is done, matches a relay token to its
+				// pairing slot, and enforces DidResume for the ticket-only name.
+				if tok, flags, ok := proto.ParseDirectSNI(hello.ServerName); ok {
 					if d.tokens.valid(tok) {
-						return exitTLS, nil
+						return v3, nil
 					}
 					var remote net.Addr
 					if hello.Conn != nil {
 						remote = hello.Conn.RemoteAddr()
 					}
-					if d.validLANToken(tok, remote) {
-						return exitTLS, nil
+					if flags&proto.DirectFlagDiag == 0 && d.validLANToken(tok, remote) {
+						return v3NoTicket, nil
 					}
 				}
-				return nil, errors.New("direct: unknown or missing punch token in SNI")
-			}
-			if !offersProto(hello.SupportedProtos, proto.DirectALPN3) {
-				return nil, errors.New("direct: unsupported ALPN")
-			}
-			// A token SNI (EncodeDirectSNI) authorizes a fresh punch — a
-			// caller's direct or peer-relay leg, or a target B's peer-relay
-			// leg — and a ticket-only SNI (EncodeDirectTicketSNI) authorizes
-			// a warm resumption. Validate WITHOUT consuming (valid, not use):
-			// an unauthenticated spoofed ClientHello must not burn a token
-			// before the handshake completes. handleQUIC consumes a direct
-			// token once the handshake is done, matches a relay token to its
-			// pairing slot, and enforces DidResume for the ticket-only name.
-			if tok, flags, ok := proto.ParseDirectSNI(hello.ServerName); ok {
-				if d.tokens.valid(tok) {
+				if _, ok := proto.ParseDirectTicketSNI(hello.ServerName); ok {
 					return v3, nil
 				}
-				var remote net.Addr
-				if hello.Conn != nil {
-					remote = hello.Conn.RemoteAddr()
-				}
-				if flags&proto.DirectFlagDiag == 0 && d.validLANToken(tok, remote) {
-					return v3NoTicket, nil
-				}
-			}
-			if _, ok := proto.ParseDirectTicketSNI(hello.ServerName); ok {
-				return v3, nil
-			}
-			return nil, errors.New("direct: unknown or missing punch token in SNI")
-		},
+				return nil, errors.New("direct: unknown or missing punch token in SNI")
+			},
+		}
 	}
+	tlsConf := buildTLSConf(true)
+	relayTLSConf := buildTLSConf(false)
 	resetKey, tokenKey, err := deriveQUICKeys(d.srv.hostPriv)
 	if err != nil {
 		return err
@@ -288,8 +296,8 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 
 	// Second quic.Transport over the virtual Geneve PacketConn so relayed
 	// peers handshake tunn-direct/3 end-to-end with this node (reusing the
-	// exact same tlsConf / 0-RTT ticket key) while direct paths keep full
-	// GSO/ECN/DF on d.quicTr.
+	// exact same v3 TLS config / 0-RTT ticket key while refusing
+	// DirectALPNExit) while direct paths keep full GSO/ECN/DF on d.quicTr.
 	d.genevePC = geneve.NewPacketConn(d.quicTr.WriteTo, d.quicTr.Conn.LocalAddr, d.closed)
 	d.geneveBinder = geneve.NewBinder(d.quicTr.WriteTo, d.closed)
 	d.relayTr = &quic.Transport{
@@ -299,7 +307,7 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 		VerifySourceAddress: d.quicTr.VerifySourceAddress,
 		ConnContext:         d.quicTr.ConnContext,
 	}
-	relayLn, err := d.relayTr.ListenEarly(tlsConf, relayQUICListenerConfig())
+	relayLn, err := d.relayTr.ListenEarly(relayTLSConf, relayQUICListenerConfig())
 	if err != nil {
 		return err
 	}
@@ -439,7 +447,7 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind s
 // punch token, keeps unauthSlot held until Stream 0 SSH-key authentication
 // succeeds, and only then accepts outbound TCP streams 1..N.
 func (d *directLink) handleExitQUIC(ctx context.Context, conn *quic.Conn, state quic.ConnectionState, pathKind string) {
-	if !d.exitEnabled {
+	if !d.exitEnabled || pathKind == "peer-relay" {
 		return
 	}
 	tok, _, ok := proto.ParseDirectSNI(state.TLS.ServerName)

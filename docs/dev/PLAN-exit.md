@@ -34,7 +34,7 @@ Expose any QUIC-reachable (`StreamRelay`-capable) room node as a zero-root, zero
 - **Control plane (`internal/server/info.go`, `internal/dial`, `internal/node`, `cmd/tunn`)**:
   - Add minimal additive `Relay bool` field to `infoNode` (`internal/server/info.go`) so clients can see `StreamRelay`-capable exit candidates in `/info` without probing every node.
   - A node serves exit iff it advertises `StreamRelay` (peer-relay enabled; `--peer-relay=false` / `TUNN_PEER_RELAY=0` is the only opt-out — no separate exit flag).
-  - `DialExitQUIC` in `internal/dial` (`direct` / `direct-wan` / `peer-relay` only; never central TCP `relay`; never `internal/resume`; bypasses `DirectALPN3` early-race/ticket paths; returns an owned `*ExitConn` whose `Close()` cleanly retires `tr`/`relayTr`/`genevePC`/`pc`).
+  - `DialExitQUIC` in `internal/dial` (`direct` / `direct-wan` only; never central TCP `relay`, never in-room `peer-relay`; never `internal/resume`; bypasses `DirectALPN3` early-race/ticket paths; returns an owned `*ExitConn` whose `Close()` cleanly retires `tr`/`pc`).
   - Desktop control built into `tunn up` web panel (no new top-level `tunn exit` CLI subcommand; exit proxy always listens on `panelPort + 1` — `22880` for default `--port 22879`, never stored as a separate preference).
 - **Data plane (`internal/exit`, `internal/node/quic.go`, `internal/dial/quic.go`, `cmd/tunn/up*`)**:
   - Dedicated loopback-only unified Mixed (SOCKS5 TCP+UDP + HTTP/1.1 keep-alive) proxy in `internal/exit` on `127.0.0.1:22880` (no auth on loopback, no non-loopback bind, leaving mobile `internal/socks.Server` untouched):
@@ -43,7 +43,7 @@ Expose any QUIC-reachable (`StreamRelay`-capable) room node as a zero-root, zero
   - `:22879` stays dedicated to the `tunn up` web panel, local API, `/proxy.pac`, and `*.tunn` HTTP handler.
 
 ### Explicitly out of scope (non-goals)
-- **No central TCP edge relay fallback for Exit**: fail-closed if no QUIC path can be established.
+- **No central TCP edge relay or peer-relay fallback for Exit**: Exit is `direct` / `direct-wan` only (fail-closed if no direct QUIC path can be established, and the node's Geneve `peer-relay` listener refuses `DirectALPNExit`).
 - **No `internal/resume` on Exit**: bulk short-lived egress connections reconnect on network change instead of buffering megabytes in `replayBuffer`.
 - **No L3 TUN / Proxy Layer / GeoIP / FakeIP / rule engine**: desktop users who want complex routing point Karing / Clash / sing-box / SwitchyOmega at `127.0.0.1:22880`.
 - **No iOS / Android system VPN extension in this milestone**: mobile stays on in-app browser (`libtunn`) only; system VPN (`NEPacketTunnelProvider` / `VpnService` + `hev-socks5-tunnel`) is deferred to a separate milestone.
@@ -95,7 +95,7 @@ Symmetric framing in both directions (TUIC v5 compact binary addressing + Hyster
 ```
 - **Fast path (`FragTotal == 1 && FragID == 0`)**: bypasses reassembler completely.
 - **Fragmented path (`1 < FragTotal <= 8`)**:
-  - Sender starts with conservative `maxDatagramSize` below the 1200B QUIC packet size to account for QUIC headers + CID + AEAD tag: **`1140` on `direct`/`direct-wan`**, **`1080` on Geneve `peer-relay`**.
+  - Sender starts with conservative `maxDatagramSize` below the 1200B QUIC packet size to account for QUIC headers + CID + AEAD tag: **`1140` on `direct`/`direct-wan`**.
   - If `conn.SendDatagram` returns `*quic.DatagramTooLargeError`:
     - If `err.MaxDatagramPayloadSize <= maxHeaderLen` (including `0`): treat datagrams as unsupported on this path and fail/drop cleanly (never loop).
     - Otherwise update `maxDatagramSize = err.MaxDatagramPayloadSize`, re-fragment once, and retry.
@@ -112,8 +112,8 @@ Symmetric framing in both directions (TUIC v5 compact binary addressing + Hyster
   - Add additive `Relay bool` (`json:"relay,omitempty"`) to `infoNode` derived from `node.Serves(proto.StreamRelay)` (verified non-breaking for `testdata/contracts/room_info.json` and Flutter `RoomNode.fromJson`). Desktop UI filters/prefers `relay == true && nat != "symmetric"`.
 - **QUIC-only dialing & transport ownership (`internal/dial`)**:
   - Expose `DialExitQUIC(ctx, cfg) (*ExitConn, error)` where `ExitConn` owns `{Conn *quic.Conn, PathKind string}` plus a `Close() error` backed by `retireUDPBundle` (closing `ec.Conn`, calling `r.removeRetired(ru)`, and calling `ru.close()` unconditionally so `ru.once.Do` guarantees `tr`/`relayTr`/`genevePC`/`pc`/`udpCancel` teardown completes before `Close()` returns).
-  - Pass `context.Background()` (not the bounded dial `ctx`) to `r.initUDP(...)` so canceling the dial context does not kill `readNonQUIC` / `genevePC.Deliver` on a live `peer-relay` `*ExitConn`; on any failure before returning `*ExitConn`, call `r.shutdownUDP()` to avoid leaking sockets/goroutines.
-  - Set `r.token = newToken()` with `defer r.clearPendingPunch()` before `learnNoEarly` (failing immediately on error without `r.lastPeer` fallback, skipping `DirectALPN3` warm-LAN/mDNS/ticket-cache paths), parameterize both direct and `launchPeerRelay` TLS configs for `DirectALPNExit` (`SessionTicketsDisabled: true`), guard `w.rw == nil` in `probeQUIC`/`probePeerRelay`/`abortLosers`, and call `cnt.relayStarted()` in `race.go` when `!opts.allowRelay` (with `eagerPeerRelay` tracked by `cnt.launch`/`cnt.finish`) so `runRace` returns promptly when all QUIC candidates fail.
+  - Pass `context.Background()` (not the bounded dial `ctx`) to `r.initUDP(...)` so the retired UDP bundle's lifetime is bound to `ExitConn.Close()` rather than the dial timeout; on any failure before returning `*ExitConn`, call `r.shutdownUDP()` to avoid leaking sockets/goroutines.
+  - Set `r.token = newToken()` with `defer r.clearPendingPunch()` before `learnNoEarly` (failing immediately on error without `r.lastPeer` fallback, skipping `DirectALPN3` warm-LAN/mDNS/ticket-cache paths), set `allowRelay: false, allowPeerRelay: false`, guard `w.rw == nil` in `probeQUIC`/`abortLosers`, and call `cnt.relayStarted()` in `race.go` when `!opts.allowRelay` so `runRace` returns promptly when all direct QUIC candidates fail.
 - **Desktop signer source (`cmd/tunn` → `internal/exit.SignerSource`)**:
   - `internal/exit` accepts `SignerSource func(ctx) ([]ssh.Signer, func(), error)` and a dial callback (zero `os/exec` and zero `internal/dial` imports inside `internal/exit`, keeping `TestLibtunnDeps` and `internal/node` dependency-clean).
   - Desktop `cmd/tunn` parses `ssh -G <relay>` for `IdentityAgent` (`none`, `SSH_AUTH_SOCK`, `~`, env vars, Windows named pipe `\\.\pipe\openssh-ssh-agent` via `os.OpenFile` in `_windows.go`) and all existing `IdentityFile` paths, signs via agent first then unencrypted files, and closes the agent socket immediately after Stream 0 auth (zero FD leak in long-running `tunn _up`).
@@ -123,7 +123,7 @@ Symmetric framing in both directions (TUIC v5 compact binary addressing + Hyster
 - **Desktop UX (`cmd/tunn/up*`, `internal/webproxy`, `internal/prefs`)**:
   - Built into `tunn up` (no new top-level `tunn exit` CLI subcommand); exit proxy always listens on `panelPort + 1` (`22880` for default `--port 22879`), with only `{Port}` persisted in `up.json` and nothing in `prefs.json`.
   - `tunn _up` fetches/caches the room node list via `ssh <relay> info --json` (`name`, `online`, `hostKey`, `relay`, `nat`) for the Exit selector.
-  - Selecting an exit node immediately runs `DialExitQUIC` to verify reachability and display status (`direct` / `direct-wan` / `peer-relay` / `idle` / `UDP blocked`); the connection is reused while active, reaped after 15m idle (matching `webproxy.IdleTimeout`), and re-dialed lazily on subsequent traffic.
+  - Selecting an exit node immediately runs `DialExitQUIC` to verify reachability and display status (`direct` / `direct-wan` / `idle` / `UDP blocked`); the connection is reused while active, reaped after 15m idle (matching `webproxy.IdleTimeout`), and re-dialed lazily on subsequent traffic.
   - **Decoupled `*.tunn`-only PAC**: `/proxy.pac` uses only normalized hostname suffix matching (never `isInNet()` or `dnsResolve()`), routing `*.tunn` → `PROXY 127.0.0.1:22880` and returning `DIRECT` for everything else. Toggling or switching Exit Node never modifies `/proxy.pac` or OS system proxy settings.
 
 ---
@@ -145,6 +145,7 @@ Symmetric framing in both directions (TUIC v5 compact binary addressing + Hyster
   - Loopback-only (`127.0.0.1:22880`, no auth), supporting HTTP/1.1 keep-alive proxy (`CONNECT` + plain HTTP), SOCKS5 `CONNECT` (TCP), and SOCKS5 `UDP ASSOCIATE` (`CMD=0x03`, reusing `UDP 127.0.0.1:22880`).
   - All HTTP, SOCKS5 TCP, and SOCKS5 UDP traffic to the active exit node multiplexes over a **single `*ExitConn`** (independent QUIC Streams + Datagrams sharing congestion control and PMTUD); `*.tunn:<port>` TCP branches to an injected `(*webproxy.Handler).DialNode(ctx, node, port)` callback (reusing `webproxy`'s SSH pool without making `internal/exit` import `webproxy` and independent of `web.enabled`), rejecting SOCKS5 UDP targeting `*.tunn`. Public traffic is rejected cleanly when no Exit node is selected.
   - **DNS semantics**: traffic sent to `127.0.0.1:22880` via `http://` or `socks5h://` sends domain names to `22880` and resolves DNS remotely on the exit node (zero local ISP DNS leak; panel copy buttons default to `socks5h://127.0.0.1:22880`). `/proxy.pac` only routes `*.tunn` to `22880` and leaves public traffic `DIRECT`. `socks5://` without `h` resolves locally before dialing; non-proxied OS tools (e.g. `dig`) remain on system DNS.
+  - **Exit self-IP hairpin bypass**: when a TCP connection on `127.0.0.1:22880` targets a public IP literal matching the active exit node's own remote IP (`exit.Client.RemoteIP()`), the Mixed proxy dials that IP directly from the local machine instead of forwarding through the exit (avoiding NAT/EIP hairpin failure on cloud VMs). Domain names are never resolved locally (preserving `socks5h` zero-DNS-leak semantics), and private/loopback IPs are never bypassed.
   - Switching exit nodes swaps the `exit.Client` target without closing `127.0.0.1:22880`.
 
 ---
@@ -177,7 +178,7 @@ None — all MVP design decisions are resolved and code-audited below.
 
 ## Decisions
 
-- **QUIC-only, fail-closed**: Exit traffic never traverses the central TCP edge relay (`tunn.sh`).
+- **Direct-QUIC-only, fail-closed**: Exit traffic is `direct` / `direct-wan` only and never traverses the central TCP edge relay (`tunn.sh`) or in-room Geneve `peer-relay`.
 - **No `internal/resume` on Exit**: Exit runs directly on QUIC Streams and Datagrams; reconnects establish a fresh `*ExitConn`.
 - **Dedicated ALPN (`tunn-exit/1`) & isolated `exitTLS`**: Clean break (no backward-compat shims), `SessionTicketsDisabled: true`, and client-writes-first Stream 0 hello to avoid `OpenStreamSync` / `AcceptStream` deadlock.
 - **Minimal `/info` addition (`Relay bool`)**: Exposes `StreamRelay`-capable nodes cleanly to `tunn up` without probing; a node serves exit iff it advertises `StreamRelay` (`--peer-relay=false` opts out of both).

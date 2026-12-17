@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,11 +123,12 @@ func waitE2EActiveUDPSessions(t *testing.T, srv *exit.Server, want int) {
 }
 
 // forcePeerRelayTransport wraps a real RelayTransport so StartPunch returns an
-// unreachable direct candidate (simulating symmetric NAT), forcing DialExitQUIC
-// to establish the connection over the real in-room Geneve peer-relay node.
+// unreachable direct candidate (simulating symmetric NAT), allowing tests to
+// verify DialExitQUIC refuses to fall back to the in-room peer-relay node.
 type forcePeerRelayTransport struct {
-	inner    tunndial.RelayTransport
-	deadPort int
+	inner       tunndial.RelayTransport
+	deadPort    int
+	relayCalled atomic.Bool
 }
 
 type deadPunch struct {
@@ -155,6 +157,7 @@ func (f *forcePeerRelayTransport) StartPunch(ctx context.Context) (tunndial.Rela
 }
 
 func (f *forcePeerRelayTransport) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+	f.relayCalled.Store(true)
 	return f.inner.Relay(ctx, req)
 }
 
@@ -277,33 +280,17 @@ func TestExitUDPDirect(t *testing.T) {
 	waitE2EActiveUDPSessions(t, exitSrv, 0)
 }
 
-func TestExitUDPPeerRelay(t *testing.T) {
+func TestExitNoPeerRelayFallback(t *testing.T) {
 	m := newDirectMesh(t, server.Config{})
 
-	echoAddr, stopEcho := startE2EUDPEcho(t)
-	defer stopEcho()
-	publicAddr := &net.UDPAddr{IP: net.IPv4(93, 184, 216, 34), Port: 5353}
-
-	exitSrv := &exit.Server{
-		ListenUDP: func() (net.PacketConn, error) {
-			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-			if err != nil {
-				return nil, err
-			}
-			return &e2eRedirectUDPConn{
-				UDPConn:    pc,
-				echoAddr:   echoAddr,
-				reportAddr: publicAddr,
-			}, nil
-		},
-	}
-
+	exitSrv := &exit.Server{}
 	target := m.addRoomNode(t, "exit-target")
 	relayNode := m.addRoomNode(t, "exit-relay")
 	m.startExitRoomNode(t, target, exitSrv)
 	m.startRoomNode(t, relayNode)
 
-	// Bind and close a dead UDP port so direct candidates fail and peer-relay wins.
+	// Bind and close a dead UDP port so direct candidates fail even though
+	// exit-relay is online in the room.
 	deadPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -323,7 +310,7 @@ func TestExitUDPPeerRelay(t *testing.T) {
 	})
 	tr := &forcePeerRelayTransport{inner: rc, deadPort: deadPort}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	ec, err := tunndial.DialExitQUIC(ctx, tunndial.Config{
@@ -331,68 +318,16 @@ func TestExitUDPPeerRelay(t *testing.T) {
 		StunPrimary:     "off",
 		HeadStart:       30 * time.Millisecond,
 		WanWindow:       30 * time.Millisecond,
-		PeerRelayWindow: 5 * time.Second,
+		PeerRelayWindow: 1 * time.Second,
 		RelayTransport:  tr,
 	})
-	if err != nil {
-		t.Fatalf("DialExitQUIC(peer-relay): %v", err)
+	if err == nil {
+		_ = ec.Close()
+		t.Fatal("DialExitQUIC succeeded when direct was unreachable, want failure without peer-relay fallback")
 	}
-	defer ec.Close()
-	if ec.PathKind != "peer-relay" {
-		t.Fatalf("PathKind = %q, want peer-relay", ec.PathKind)
+	if tr.relayCalled.Load() {
+		t.Fatal("DialExitQUIC invoked peer-relay signaling, want direct-only")
 	}
-
-	sess, err := exit.DialSession(ctx, ec.Conn, nil, func(context.Context) ([]ssh.Signer, func(), error) {
-		return []ssh.Signer{callerSigner}, func() {}, nil
-	})
-	if err != nil {
-		t.Fatalf("DialSession: %v", err)
-	}
-	defer sess.Close()
-	sess.SetPathKind(ec.PathKind)
-	if sess.MaxDatagramSize() != exit.DefaultUDPMaxDatagramPeerRelay {
-		t.Fatalf("MaxDatagramSize() = %d, want %d", sess.MaxDatagramSize(), exit.DefaultUDPMaxDatagramPeerRelay)
-	}
-
-	// Large payload forcing fragmentation over Geneve peer-relay (1080B max).
-	u, err := sess.OpenUDP()
-	if err != nil {
-		t.Fatal(err)
-	}
-	large := bytes.Repeat([]byte("PEER-RELAY-FRAG-"), 220) // 3520 bytes -> 4 fragments
-	if err := u.SendTo("93.184.216.34", 5353, large); err != nil {
-		t.Fatalf("SendTo(peer-relay large): %v", err)
-	}
-	_, gotLarge, err := u.Receive(ctx)
-	if err != nil {
-		t.Fatalf("Receive(peer-relay large): %v", err)
-	}
-	if !bytes.Equal(gotLarge, large) {
-		t.Fatalf("peer-relay large echo mismatch: len %d vs %d", len(gotLarge), len(large))
-	}
-	if exitSrv.ActiveUDPSessions() != 1 {
-		t.Fatalf("ActiveUDPSessions() = %d, want 1", exitSrv.ActiveUDPSessions())
-	}
-
-	// Private target dropped silently (no second NAT socket opened).
-	uGuard, err := sess.OpenUDP()
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = uGuard.SendTo("127.0.0.1", 53, []byte("blocked"))
-	time.Sleep(150 * time.Millisecond)
-	if exitSrv.ActiveUDPSessions() != 1 {
-		t.Fatalf("ActiveUDPSessions() after blocked target = %d, want 1", exitSrv.ActiveUDPSessions())
-	}
-	_ = uGuard.Close()
-
-	// CtrlCloseUDP reclaims remote NAT socket.
-	if err := u.Close(); err != nil {
-		t.Fatalf("u.Close(): %v", err)
-	}
-	waitE2EActiveUDPSessions(t, exitSrv, 0)
-
-	// Confirm central relay carried 0 session bytes.
 	if n, ok := m.nodeNamed("exit-target"); ok {
 		if n.BytesIn != 0 || n.BytesOut != 0 {
 			t.Fatalf("central relay carried bytes: in=%d out=%d", n.BytesIn, n.BytesOut)

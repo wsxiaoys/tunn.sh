@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -151,8 +152,8 @@ func TestClientLifecycleNodeSwapClearAndUDPBlocked(t *testing.T) {
 			sessions[node.Name] = s
 			mu.Unlock()
 			kind := "direct"
-			if node.Name == "relay-node" {
-				kind = "peer-relay"
+			if node.Name == "wan-node" {
+				kind = "direct-wan"
 			}
 			return DialResult{Session: s, PathKind: kind}, nil
 		},
@@ -164,20 +165,20 @@ func TestClientLifecycleNodeSwapClearAndUDPBlocked(t *testing.T) {
 		t.Fatalf("Select(alpha) = (%q, %v), want (direct, nil)", st, err)
 	}
 
-	// Swap to relay-node: alpha's session must be closed, status becomes peer-relay.
-	st, err = c.Select(context.Background(), ExitNode{Name: "relay-node"})
-	if err != nil || st != StatusPeerRelay {
-		t.Fatalf("Select(relay-node) = (%q, %v), want (peer-relay, nil)", st, err)
+	// Swap to wan-node: alpha's session must be closed, status becomes direct-wan.
+	st, err = c.Select(context.Background(), ExitNode{Name: "wan-node"})
+	if err != nil || st != StatusDirectWAN {
+		t.Fatalf("Select(wan-node) = (%q, %v), want (direct-wan, nil)", st, err)
 	}
 	mu.Lock()
 	alphaSess := sessions["alpha"]
-	relaySess := sessions["relay-node"]
+	wanSess := sessions["wan-node"]
 	mu.Unlock()
 	if alphaSess.closed.Load() != 1 {
 		t.Fatalf("old session alpha closed = %d, want 1", alphaSess.closed.Load())
 	}
-	if relaySess.closed.Load() != 0 {
-		t.Fatalf("new session relay-node closed = %d, want 0", relaySess.closed.Load())
+	if wanSess.closed.Load() != 0 {
+		t.Fatalf("new session wan-node closed = %d, want 0", wanSess.closed.Load())
 	}
 
 	// UDP blocked error sets status to StatusUDPBlocked.
@@ -185,8 +186,8 @@ func TestClientLifecycleNodeSwapClearAndUDPBlocked(t *testing.T) {
 	if !errors.Is(err, ErrUDPBlocked) || st != StatusUDPBlocked || c.Status() != StatusUDPBlocked {
 		t.Fatalf("Select(blocked) = (%q, %v) status=%q, want UDP blocked", st, err, c.Status())
 	}
-	if relaySess.closed.Load() != 1 {
-		t.Fatalf("relay-node session not closed after swap: %d", relaySess.closed.Load())
+	if wanSess.closed.Load() != 1 {
+		t.Fatalf("wan-node session not closed after swap: %d", wanSess.closed.Load())
 	}
 
 	// Clear selection resets to idle and rejects DialTCP.
@@ -338,5 +339,151 @@ func TestClientEvictsDeadSessionOnTransportError(t *testing.T) {
 	}
 	if st := c.State(); st.Status != StatusDirectWAN || st.LastError != "" {
 		t.Fatalf("state after lazy re-dial = %+v, want direct-wan and empty lastErr", st)
+	}
+}
+
+type fakeRemoteIPSession struct {
+	fakeExitSession
+	mu       sync.Mutex
+	remoteIP netip.Addr
+}
+
+func (f *fakeRemoteIPSession) RemoteIP() netip.Addr {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.remoteIP
+}
+
+func (f *fakeRemoteIPSession) setRemoteIP(ip netip.Addr) {
+	f.mu.Lock()
+	f.remoteIP = ip
+	f.mu.Unlock()
+}
+
+func TestClientRemoteIPLifecycle(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		now     = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		liveMap = make(map[string]*fakeRemoteIPSession)
+	)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	ipA := netip.MustParseAddr("93.184.216.34")
+	ipB := netip.MustParseAddr("93.184.216.35")
+
+	c := NewClient(ClientConfig{
+		IdleTimeout:  15 * time.Minute,
+		ReapInterval: 10 * time.Millisecond,
+		Now:          nowFn,
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			switch node.Name {
+			case "node-a":
+				// Uses DialResult.RemoteIP with 4-in-6 mapped address.
+				s := &fakeExitSession{node: node.Name}
+				return DialResult{
+					Session:  s,
+					PathKind: "direct-wan",
+					RemoteIP: netip.MustParseAddr("::ffff:93.184.216.34"),
+				}, nil
+			case "node-b":
+				// Uses remoteIPProvider on ExitSession.
+				s := &fakeRemoteIPSession{
+					fakeExitSession: fakeExitSession{node: node.Name},
+					remoteIP:        ipB,
+				}
+				mu.Lock()
+				liveMap[node.Name] = s
+				mu.Unlock()
+				return DialResult{Session: s, PathKind: "direct"}, nil
+			case "blocked":
+				return DialResult{}, ErrUDPBlocked
+			default:
+				return DialResult{}, fmt.Errorf("unexpected node %s", node.Name)
+			}
+		},
+	})
+	defer c.Close()
+
+	// No node selected -> invalid RemoteIP.
+	if got := c.RemoteIP(); got.IsValid() {
+		t.Fatalf("initial RemoteIP() = %v, want invalid", got)
+	}
+
+	// Select node-a -> unmapped IPv4 returned.
+	if _, err := c.Select(context.Background(), ExitNode{Name: "node-a"}); err != nil {
+		t.Fatalf("Select(node-a): %v", err)
+	}
+	if got := c.RemoteIP(); got != ipA || !got.Is4() {
+		t.Fatalf("RemoteIP() after Select(node-a) = %v, want %v", got, ipA)
+	}
+
+	// Idle-reaping retains cached RemoteIP for the still-selected node.
+	advance(16 * time.Minute)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c.Status() == StatusIdle {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.Status() != StatusIdle {
+		t.Fatalf("status after idle reap = %q, want idle", c.Status())
+	}
+	if got := c.RemoteIP(); got != ipA {
+		t.Fatalf("RemoteIP() after idle reap = %v, want %v", got, ipA)
+	}
+
+	// Switching to node-b updates RemoteIP via remoteIPProvider.
+	if _, err := c.Select(context.Background(), ExitNode{Name: "node-b"}); err != nil {
+		t.Fatalf("Select(node-b): %v", err)
+	}
+	if got := c.RemoteIP(); got != ipB {
+		t.Fatalf("RemoteIP() after Select(node-b) = %v, want %v", got, ipB)
+	}
+
+	// Live remoteIPProvider update is reflected and cached.
+	ipB2 := netip.MustParseAddr("198.51.100.42")
+	mu.Lock()
+	liveMap["node-b"].setRemoteIP(ipB2)
+	mu.Unlock()
+	if got := c.RemoteIP(); got != ipB2 {
+		t.Fatalf("RemoteIP() after live update = %v, want %v", got, ipB2)
+	}
+
+	// Switching to a failing node clears the previous node's RemoteIP.
+	if _, err := c.Select(context.Background(), ExitNode{Name: "blocked"}); !errors.Is(err, ErrUDPBlocked) {
+		t.Fatalf("Select(blocked) err = %v, want ErrUDPBlocked", err)
+	}
+	if got := c.RemoteIP(); got.IsValid() {
+		t.Fatalf("RemoteIP() after failed Select(blocked) = %v, want invalid", got)
+	}
+
+	// Select node-a again, then Clear() -> clears RemoteIP.
+	if _, err := c.Select(context.Background(), ExitNode{Name: "node-a"}); err != nil {
+		t.Fatalf("Select(node-a): %v", err)
+	}
+	c.Clear()
+	if got := c.RemoteIP(); got.IsValid() {
+		t.Fatalf("RemoteIP() after Clear() = %v, want invalid", got)
+	}
+
+	// Select node-a again, then Close() -> clears RemoteIP.
+	if _, err := c.Select(context.Background(), ExitNode{Name: "node-a"}); err != nil {
+		t.Fatalf("Select(node-a): %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+	if got := c.RemoteIP(); got.IsValid() {
+		t.Fatalf("RemoteIP() after Close() = %v, want invalid", got)
 	}
 }

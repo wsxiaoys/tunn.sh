@@ -45,7 +45,6 @@ export function exitStatusVariant(status: string): PillVariant {
   switch (status) {
     case "direct":
     case "direct-wan":
-    case "peer-relay":
       return "ok";
     case "UDP blocked":
       return "warn";

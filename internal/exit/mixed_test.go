@@ -9,9 +9,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func startTestMixedServer(t *testing.T, client *Client) (*MixedServer, string) {
@@ -781,5 +783,318 @@ func TestMixedProxyRejectsSelfTargetLocally(t *testing.T) {
 	defer mu.Unlock()
 	if dialCalls != 0 {
 		t.Fatalf("exit session DialTCP called %d times for self-targets, want 0", dialCalls)
+	}
+}
+
+func TestMixedProxyExitSelfIPBypass(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		now         = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		directCalls []string
+		exitCalls   []string
+	)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+	resetCalls := func() {
+		mu.Lock()
+		directCalls = nil
+		exitCalls = nil
+		mu.Unlock()
+	}
+	getCalls := func() (direct []string, exitDial []string) {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), directCalls...), append([]string(nil), exitCalls...)
+	}
+
+	makeEchoPipe := func(prefix string, httpMode bool) net.Conn {
+		c1, c2 := net.Pipe()
+		go func() {
+			defer c2.Close()
+			if httpMode {
+				req, err := http.ReadRequest(bufio.NewReader(c2))
+				if err != nil {
+					return
+				}
+				_, _ = io.Copy(io.Discard, req.Body)
+				_ = req.Body.Close()
+				body := prefix + ":" + req.URL.Path
+				_, _ = fmt.Fprintf(c2, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+				return
+			}
+			buf := make([]byte, 64)
+			n, err := c2.Read(buf)
+			if err != nil {
+				return
+			}
+			_, _ = c2.Write(append([]byte(prefix+":"), buf[:n]...))
+		}()
+		return c1
+	}
+
+	nodeIPs := map[string]netip.Addr{
+		"exit-pub-1": netip.MustParseAddr("93.184.216.34"),
+		"exit-pub-2": netip.MustParseAddr("93.184.216.35"),
+		"exit-priv":  netip.MustParseAddr("10.0.0.5"),
+		"exit-loop":  netip.MustParseAddr("127.0.0.1"),
+	}
+
+	c := NewClient(ClientConfig{
+		IdleTimeout:  15 * time.Minute,
+		ReapInterval: 10 * time.Millisecond,
+		Now:          nowFn,
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			rip := nodeIPs[node.Name]
+			sess := &fakeExitSession{
+				node: node.Name,
+				dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
+					mu.Lock()
+					exitCalls = append(exitCalls, net.JoinHostPort(host, fmt.Sprintf("%d", port)))
+					mu.Unlock()
+					return makeEchoPipe("exit", port == 80), nil
+				},
+			}
+			return DialResult{
+				Session:  sess,
+				PathKind: "direct-wan",
+				RemoteIP: rip,
+			}, nil
+		},
+	})
+	defer c.Close()
+
+	srv, err := NewMixedServer(MixedConfig{
+		Addr:   "127.0.0.1:0",
+		Client: c,
+		DirectDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			mu.Lock()
+			directCalls = append(directCalls, addr)
+			mu.Unlock()
+			_, portStr, _ := net.SplitHostPort(addr)
+			return makeEchoPipe("direct", portStr == "80"), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMixedServer: %v", err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+	proxyAddr := ln.Addr().String()
+
+	// Select exit-pub-1 (93.184.216.34).
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-pub-1"}); err != nil {
+		t.Fatalf("Select(exit-pub-1): %v", err)
+	}
+
+	// 1. SOCKS5 CONNECT to active exit's public IP -> DirectDial.
+	resetCalls()
+	sc, rep := socks5Connect(t, proxyAddr, socks5CmdConnect, "93.184.216.34", 22)
+	if rep != socks5RepSuccess {
+		_ = sc.Close()
+		t.Fatalf("SOCKS5 CONNECT exit self-IP rep = 0x%02x, want 0x00", rep)
+	}
+	_, _ = io.WriteString(sc, "ssh")
+	reply, _ := io.ReadAll(sc)
+	_ = sc.Close()
+	if string(reply) != "direct:ssh" {
+		t.Fatalf("SOCKS5 CONNECT exit self-IP reply = %q, want direct:ssh", reply)
+	}
+	dCalls, eCalls := getCalls()
+	if len(dCalls) != 1 || dCalls[0] != "93.184.216.34:22" || len(eCalls) != 0 {
+		t.Fatalf("SOCKS5 self-IP calls: direct=%v exit=%v", dCalls, eCalls)
+	}
+
+	// 2. HTTP CONNECT to active exit's public IP -> DirectDial.
+	resetCalls()
+	hc, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial HTTP CONNECT: %v", err)
+	}
+	_, _ = io.WriteString(hc, "CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n\r\n")
+	hbr := bufio.NewReader(hc)
+	hresp, err := http.ReadResponse(hbr, &http.Request{Method: http.MethodConnect})
+	if err != nil || hresp.StatusCode != http.StatusOK {
+		_ = hc.Close()
+		t.Fatalf("HTTP CONNECT exit self-IP: resp=%v err=%v", hresp, err)
+	}
+	_, _ = io.WriteString(hc, "tls")
+	hreply, _ := io.ReadAll(hbr)
+	_ = hc.Close()
+	if string(hreply) != "direct:tls" {
+		t.Fatalf("HTTP CONNECT exit self-IP reply = %q, want direct:tls", hreply)
+	}
+	dCalls, eCalls = getCalls()
+	if len(dCalls) != 1 || dCalls[0] != "93.184.216.34:443" || len(eCalls) != 0 {
+		t.Fatalf("HTTP CONNECT self-IP calls: direct=%v exit=%v", dCalls, eCalls)
+	}
+
+	// 3. Plain HTTP to active exit's public IP -> DirectDial.
+	resetCalls()
+	fc, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("Dial plain HTTP: %v", err)
+	}
+	_, _ = io.WriteString(fc, "GET http://93.184.216.34/ping HTTP/1.1\r\nHost: 93.184.216.34\r\nConnection: close\r\n\r\n")
+	fresp, err := http.ReadResponse(bufio.NewReader(fc), &http.Request{Method: http.MethodGet})
+	if err != nil || fresp.StatusCode != http.StatusOK {
+		_ = fc.Close()
+		t.Fatalf("plain HTTP exit self-IP: resp=%v err=%v", fresp, err)
+	}
+	fbody, _ := io.ReadAll(fresp.Body)
+	_ = fresp.Body.Close()
+	_ = fc.Close()
+	if string(fbody) != "direct:/ping" {
+		t.Fatalf("plain HTTP exit self-IP body = %q, want direct:/ping", fbody)
+	}
+	dCalls, eCalls = getCalls()
+	if len(dCalls) != 1 || dCalls[0] != "93.184.216.34:80" || len(eCalls) != 0 {
+		t.Fatalf("plain HTTP self-IP calls: direct=%v exit=%v", dCalls, eCalls)
+	}
+
+	// 4. Different public IP still goes through ExitSession.DialTCP.
+	resetCalls()
+	sc2, rep2 := socks5Connect(t, proxyAddr, socks5CmdConnect, "93.184.216.35", 443)
+	if rep2 != socks5RepSuccess {
+		_ = sc2.Close()
+		t.Fatalf("SOCKS5 CONNECT other public IP rep = 0x%02x, want 0x00", rep2)
+	}
+	_, _ = io.WriteString(sc2, "other")
+	reply2, _ := io.ReadAll(sc2)
+	_ = sc2.Close()
+	if string(reply2) != "exit:other" {
+		t.Fatalf("other public IP reply = %q, want exit:other", reply2)
+	}
+	dCalls, eCalls = getCalls()
+	if len(dCalls) != 0 || len(eCalls) != 1 || eCalls[0] != "93.184.216.35:443" {
+		t.Fatalf("other public IP calls: direct=%v exit=%v", dCalls, eCalls)
+	}
+
+	// 5. Idle-reaping retains RemoteIP and still bypasses for the selected node.
+	// Wait for the previous proxied stream's defer to release activeStreams first
+	// so releaseStream does not overwrite lastActive after we advance the fake clock.
+	drainDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(drainDeadline) {
+		c.mu.Lock()
+		active := c.activeStreams
+		c.mu.Unlock()
+		if active == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	advance(16 * time.Minute)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c.Status() == StatusIdle {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.Status() != StatusIdle {
+		t.Fatalf("status after idle reap = %q, want idle", c.Status())
+	}
+	resetCalls()
+	scReap, repReap := socks5Connect(t, proxyAddr, socks5CmdConnect, "93.184.216.34", 22)
+	if repReap != socks5RepSuccess {
+		_ = scReap.Close()
+		t.Fatalf("SOCKS5 CONNECT after idle reap rep = 0x%02x, want 0x00", repReap)
+	}
+	_, _ = io.WriteString(scReap, "after-reap")
+	replyReap, _ := io.ReadAll(scReap)
+	_ = scReap.Close()
+	if string(replyReap) != "direct:after-reap" {
+		t.Fatalf("after idle reap reply = %q, want direct:after-reap", replyReap)
+	}
+	dCalls, eCalls = getCalls()
+	if len(dCalls) != 1 || len(eCalls) != 0 {
+		t.Fatalf("after idle reap calls: direct=%v exit=%v", dCalls, eCalls)
+	}
+
+	// 6. Switching exit node updates the bypassed IP.
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-pub-2"}); err != nil {
+		t.Fatalf("Select(exit-pub-2): %v", err)
+	}
+	resetCalls()
+	scOld, repOld := socks5Connect(t, proxyAddr, socks5CmdConnect, "93.184.216.34", 22)
+	if repOld != socks5RepSuccess {
+		_ = scOld.Close()
+		t.Fatalf("SOCKS5 CONNECT old exit IP rep = 0x%02x, want 0x00", repOld)
+	}
+	_, _ = io.WriteString(scOld, "old")
+	_, _ = io.ReadAll(scOld)
+	_ = scOld.Close()
+
+	scNew, repNew := socks5Connect(t, proxyAddr, socks5CmdConnect, "93.184.216.35", 22)
+	if repNew != socks5RepSuccess {
+		_ = scNew.Close()
+		t.Fatalf("SOCKS5 CONNECT new exit IP rep = 0x%02x, want 0x00", repNew)
+	}
+	_, _ = io.WriteString(scNew, "new")
+	_, _ = io.ReadAll(scNew)
+	_ = scNew.Close()
+	dCalls, eCalls = getCalls()
+	if len(dCalls) != 1 || dCalls[0] != "93.184.216.35:22" || len(eCalls) != 1 || eCalls[0] != "93.184.216.34:22" {
+		t.Fatalf("after switch calls: direct=%v exit=%v", dCalls, eCalls)
+	}
+
+	// 7. Private and loopback RemoteIP are NEVER bypassed via DirectDial.
+	for _, tc := range []struct {
+		node string
+		ip   string
+	}{
+		{"exit-priv", "10.0.0.5"},
+		{"exit-loop", "127.0.0.1"},
+	} {
+		if _, err := c.Select(context.Background(), ExitNode{Name: tc.node}); err != nil {
+			t.Fatalf("Select(%s): %v", tc.node, err)
+		}
+		resetCalls()
+		scPriv, repPriv := socks5Connect(t, proxyAddr, socks5CmdConnect, tc.ip, 22)
+		if repPriv != socks5RepSuccess {
+			_ = scPriv.Close()
+			t.Fatalf("SOCKS5 CONNECT %s rep = 0x%02x, want 0x00", tc.ip, repPriv)
+		}
+		_, _ = io.WriteString(scPriv, "priv")
+		privReply, _ := io.ReadAll(scPriv)
+		_ = scPriv.Close()
+		if string(privReply) != "exit:priv" {
+			t.Fatalf("private/loopback %s reply = %q, want exit:priv", tc.ip, privReply)
+		}
+		dCalls, eCalls = getCalls()
+		if len(dCalls) != 0 || len(eCalls) != 1 {
+			t.Fatalf("private/loopback %s bypassed via DirectDial: direct=%v exit=%v", tc.ip, dCalls, eCalls)
+		}
+	}
+
+	// 8. Clear() clears RemoteIP so no bypass happens (and DialTCP returns ErrNoExitNode).
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-pub-1"}); err != nil {
+		t.Fatalf("Select(exit-pub-1): %v", err)
+	}
+	c.Clear()
+	resetCalls()
+	scClr, repClr := socks5Connect(t, proxyAddr, socks5CmdConnect, "93.184.216.34", 22)
+	_ = scClr.Close()
+	if repClr == socks5RepSuccess {
+		t.Fatalf("SOCKS5 CONNECT after Clear() succeeded, want failure")
+	}
+	dCalls, eCalls = getCalls()
+	if len(dCalls) != 0 || len(eCalls) != 0 {
+		t.Fatalf("after Clear() calls: direct=%v exit=%v, want none", dCalls, eCalls)
 	}
 }

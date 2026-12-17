@@ -292,7 +292,7 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 			case "sym-node":
 				s := &fakeExitSession{}
 				symSess = s
-				return exit.DialResult{Session: s, PathKind: string(exit.StatusPeerRelay)}, nil
+				return exit.DialResult{Session: s, PathKind: string(exit.StatusDirect)}, nil
 			case "offline-relay":
 				return exit.DialResult{}, fmt.Errorf("%w: no candidates", exit.ErrUDPBlocked)
 			default:
@@ -452,8 +452,8 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 	if err := json.Unmarshal(b, &exSel); err != nil {
 		t.Fatal(err)
 	}
-	if !exSel.Enabled || exSel.SelectedNode != "sym-node" || exSel.Status != string(exit.StatusPeerRelay) {
-		t.Fatalf("switch sym-node = %+v, want peer-relay", exSel)
+	if !exSel.Enabled || exSel.SelectedNode != "sym-node" || exSel.Status != string(exit.StatusDirect) {
+		t.Fatalf("switch sym-node = %+v, want direct", exSel)
 	}
 	if gpuSess == nil || !gpuSess.closed.Load() {
 		t.Fatalf("previous gpu session was not closed on switch")

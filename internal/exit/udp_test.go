@@ -106,7 +106,7 @@ func TestFragmentReassembleRoundTripAndOutOfOrder(t *testing.T) {
 	target := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("93.184.216.34"), Port: 9999}
 	payload := bytes.Repeat([]byte("0123456789abcdef"), 250) // 4000 bytes
 
-	frags, err := FragmentUDP(7, 42, target, payload, DefaultUDPMaxDatagramPeerRelay)
+	frags, err := FragmentUDP(7, 42, target, payload, DefaultUDPMaxDatagramDirect)
 	if err != nil {
 		t.Fatalf("FragmentUDP: %v", err)
 	}
@@ -114,8 +114,8 @@ func TestFragmentReassembleRoundTripAndOutOfOrder(t *testing.T) {
 		t.Fatalf("len(frags) = %d, expected 4..%d", len(frags), MaxUDPFragments)
 	}
 	for i, f := range frags {
-		if len(f) > DefaultUDPMaxDatagramPeerRelay {
-			t.Fatalf("frag %d len = %d > %d", i, len(f), DefaultUDPMaxDatagramPeerRelay)
+		if len(f) > DefaultUDPMaxDatagramDirect {
+			t.Fatalf("frag %d len = %d > %d", i, len(f), DefaultUDPMaxDatagramDirect)
 		}
 	}
 
@@ -280,9 +280,6 @@ func TestDatagramSenderAdaptiveMTU(t *testing.T) {
 	}
 	if got := InitialMaxDatagramSize("direct-wan"); got != DefaultUDPMaxDatagramDirect {
 		t.Fatalf("InitialMaxDatagramSize(direct-wan) = %d, want %d", got, DefaultUDPMaxDatagramDirect)
-	}
-	if got := InitialMaxDatagramSize("peer-relay"); got != DefaultUDPMaxDatagramPeerRelay {
-		t.Fatalf("InitialMaxDatagramSize(peer-relay) = %d, want %d", got, DefaultUDPMaxDatagramPeerRelay)
 	}
 
 	target := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("93.184.216.34"), Port: 8080}
@@ -878,9 +875,9 @@ func TestDatagramSenderSetPathKindResetsSizeAndUnsupported(t *testing.T) {
 		t.Fatalf("sentCount = %d, want 1", sentCount)
 	}
 
-	// Verify peer-relay resets to DefaultUDPMaxDatagramPeerRelay too.
-	s.SetPathKind("peer-relay")
-	if got := s.MaxSize(); got != DefaultUDPMaxDatagramPeerRelay {
-		t.Fatalf("MaxSize after SetPathKind(peer-relay) = %d, want %d", got, DefaultUDPMaxDatagramPeerRelay)
+	// Verify direct-wan also resets to DefaultUDPMaxDatagramDirect.
+	s.SetPathKind("direct-wan")
+	if got := s.MaxSize(); got != DefaultUDPMaxDatagramDirect {
+		t.Fatalf("MaxSize after SetPathKind(direct-wan) = %d, want %d", got, DefaultUDPMaxDatagramDirect)
 	}
 }
