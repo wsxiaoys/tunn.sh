@@ -18,10 +18,7 @@
             "name": "legacy-box",
             "online": true,
             "platform": "darwin/arm64",
-            "note": "plain shell",
-            "client": {
-              "status": "unknown"
-            }
+            "note": "plain shell"
           },
           {
             "name": "workstation-a",
@@ -34,8 +31,7 @@
             "region": "sjc",
             "client": {
               "commit": "c3ce62f339ca",
-              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-              "status": "current"
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
             },
             "since": "2026-12-06T09:30:00Z",
             "blob": {
@@ -74,9 +70,6 @@
             "nat": "symmetric",
             "shell": "zellij attach -c tunn",
             "region": "fra",
-            "client": {
-              "status": "unknown"
-            },
             "blob": {
               "ct": "dGVzdC1jaXBoZXJ0ZXh0",
               "sig": "dGVzdC1zaWduYXR1cmU=",
@@ -113,10 +106,7 @@
             "online": true,
             "platform": "linux/amd64",
             "note": "isolated runner",
-            "restricted": true,
-            "client": {
-              "status": "unknown"
-            }
+            "restricted": true
           },
           {
             "name": "worker",

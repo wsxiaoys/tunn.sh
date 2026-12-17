@@ -154,15 +154,11 @@ type infoOutput struct {
 	Nodes []infoNode `json:"nodes"`
 }
 
-// infoClient is an online node's reported client build plus its verdict
-// against the build the fleet serves for that platform ("current", "behind",
-// or "unknown"). A legacy node that reported no build carries only
-// Status="unknown".
+// infoClient is an online node's reported client build.
 type infoClient struct {
 	Version string `json:"version,omitempty"`
 	Commit  string `json:"commit,omitempty"`
 	SHA256  string `json:"sha256,omitempty"`
-	Status  string `json:"status"` // "current" | "behind" | "unknown"
 }
 
 // infoNode is one reachable node: its name and note always; its platform and
@@ -191,9 +187,8 @@ type infoNode struct {
 	// replicated across edges. Omitted when the node reported none (an old
 	// node, or a local single-edge server).
 	Region string `json:"region,omitempty"`
-	// Client is the online node's running client build and its verdict against
-	// the served build ("current", "behind", or "unknown"). Omitted for offline
-	// nodes; an online legacy node that reported nothing carries status "unknown".
+	// Client is the online node's running client build. Omitted for offline
+	// nodes and online legacy nodes that reported no build.
 	Client *infoClient `json:"client,omitempty"`
 	// Since is when the node's current lease began, i.e. its uptime anchor.
 	// Omitted when the node reported none (an old node or offline), so a
@@ -219,7 +214,7 @@ func (s *Server) onlineAgents(online []mesh.NodeInfo) map[string]*proto.AgentsBl
 
 // marshalInfoJSON builds and marshals one infoOutput JSON line.
 func (s *Server) marshalInfoJSON(room store.Room, me store.LookupResult, online []mesh.NodeInfo) ([]byte, error) {
-	return marshalInfoJSONWithAgents(room, me, online, s.onlineAgents(online), s.servedClientSum)
+	return marshalInfoJSONWithAgents(room, me, online, s.onlineAgents(online))
 }
 
 // trimBlobForCaller returns a copy of b containing only the caller's single
@@ -250,10 +245,7 @@ func infoNodes(room store.Room, me store.LookupResult) []store.Node {
 	return mesh.Reachable(room, me)
 }
 
-func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob, served func(platform string) string) ([]byte, error) {
-	if served == nil {
-		served = func(string) string { return "" }
-	}
+func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob) ([]byte, error) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
 		on[n.Key] = n
@@ -271,7 +263,7 @@ func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []
 			n.Relay = node.Serves(proto.StreamRelay)
 			n.Shell = node.Shell
 			n.Region = node.Region
-			n.Client = buildInfoClient(node, served(node.Platform))
+			n.Client = buildInfoClient(node)
 			if !node.Since.IsZero() {
 				since := node.Since
 				n.Since = &since
@@ -314,7 +306,7 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, 
 	for _, m := range nodes {
 		if node, ok := on[m.Key]; ok {
 			onCount++
-			if node.Client != nil {
+			if clientLabel(node) != "-" {
 				hasClient = true
 			}
 		}
@@ -349,7 +341,7 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, 
 			r.status = orDash(node.Platform)
 			r.net = netLabel(node)
 			if hasClient {
-				r.build = clientLabel(node, s.servedClientSum(node.Platform))
+				r.build = clientLabel(node)
 			}
 			r.cmd = mesh.JumpCmd(m.Name)
 		} else {
@@ -446,57 +438,25 @@ func netLabel(n mesh.NodeInfo) string {
 	return strings.Join(parts, " · ")
 }
 
-// servedClientSum is the sha256 of the tunn client THIS server serves for
-// platform — the same value the welcome carries as Build — or "" when it serves
-// none for that platform. The served sha256 is a fleet constant for a
-// (release, platform), so the verdict against a node's build is computed here at
-// render time instead of being frozen into the node's lease at connect time
-// (which would also go stale across a server release while the node stays
-// connected). Nil-safe: a bare test fixture has no clientSet.
-func (s *Server) servedClientSum(platform string) string {
-	if s == nil || s.clients == nil || platform == "" {
-		return ""
+// buildInfoClient builds the JSON client summary for an online node, returning
+// nil when the node reported no build information so the field is omitted.
+func buildInfoClient(n mesh.NodeInfo) *infoClient {
+	if n.Client == nil || (n.Client.Version == "" && n.Client.Commit == "" && n.Client.SHA256 == "") {
+		return nil
 	}
-	c, ok := s.clients.get(platform)
-	if !ok {
-		return ""
+	return &infoClient{
+		Version: n.Client.Version,
+		Commit:  n.Client.Commit,
+		SHA256:  n.Client.SHA256,
 	}
-	return c.sum()
 }
 
-// clientStatus compares a node's reported client build against the sha256 the
-// fleet serves for its platform. A node that reported nothing, or whose sha256
-// or served sha256 is empty, is "unknown" — never "behind".
-func clientStatus(c *proto.ClientBuild, served string) string {
-	if c == nil || c.SHA256 == "" || served == "" {
-		return "unknown"
-	}
-	if c.SHA256 == served {
-		return "current"
-	}
-	return "behind"
-}
-
-// buildInfoClient builds the JSON client summary for an online node, with its
-// verdict against served (the sha256 the fleet serves for its platform).
-func buildInfoClient(n mesh.NodeInfo, served string) *infoClient {
-	ic := &infoClient{Status: clientStatus(n.Client, served)}
-	if n.Client != nil {
-		ic.Version = n.Client.Version
-		ic.Commit = n.Client.Commit
-		ic.SHA256 = n.Client.SHA256
-	}
-	return ic
-}
-
-// clientLabel renders a compact build cell for an online node: its commit (or
-// the first 12 chars of sha256 when commit is empty) and its verdict against
-// served ("current", "behind", or "unknown"). A node that reported nothing
-// renders "unknown", never "behind".
-func clientLabel(n mesh.NodeInfo, served string) string {
-	status := clientStatus(n.Client, served)
+// clientLabel renders a compact build cell for an online node: its commit, or
+// the first 12 chars of sha256 when commit is empty. A node that reported
+// neither renders "-".
+func clientLabel(n mesh.NodeInfo) string {
 	if n.Client == nil {
-		return status
+		return "-"
 	}
 	id := n.Client.Commit
 	if id == "" {
@@ -506,9 +466,9 @@ func clientLabel(n mesh.NodeInfo, served string) string {
 		}
 	}
 	if id == "" {
-		return status
+		return "-"
 	}
-	return id + " (" + status + ")"
+	return id
 }
 
 // formatUptime renders a duration tersely for the net column: sub-minute as

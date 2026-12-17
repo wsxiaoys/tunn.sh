@@ -89,7 +89,6 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 							Online:   true,
 							Platform: "darwin/arm64",
 							Note:     "plain shell",
-							Client:   &infoClient{Status: "unknown"},
 						},
 						{
 							Name:     "workstation-a",
@@ -103,7 +102,6 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 							Client: &infoClient{
 								Commit: "c3ce62f339ca",
 								SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-								Status: "current",
 							},
 							Since: &since,
 							Blob: &proto.AgentsBlob{
@@ -142,7 +140,6 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 							NAT:      stun.NATSymmetric,
 							Shell:    "zellij attach -c tunn",
 							Region:   "fra",
-							Client:   &infoClient{Status: "unknown"},
 							Blob: &proto.AgentsBlob{
 								CT:   "dGVzdC1jaXBoZXJ0ZXh0",
 								Sig:  "dGVzdC1zaWduYXR1cmU=",
@@ -180,7 +177,6 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 							Platform:   "linux/amd64",
 							Note:       "isolated runner",
 							Restricted: true,
-							Client:     &infoClient{Status: "unknown"},
 						},
 						{
 							Name:   "worker",
@@ -347,15 +343,6 @@ func TestRoomInfoGolden(t *testing.T) {
 		},
 	}
 	const wsSHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-
-	// The served sha256 is looked up at RENDER time from the server's own
-	// clientSet, so this stub stands in for the edge's served linux/amd64 client.
-	served := func(platform string) string {
-		if platform == "linux/amd64" {
-			return wsSHA
-		}
-		return ""
-	}
 	fullOnline := []mesh.NodeInfo{
 		{
 			Name:     "workstation-a",
@@ -393,7 +380,7 @@ func TestRoomInfoGolden(t *testing.T) {
 		},
 	}
 	fullMe := store.LookupResult{Room: fullRoom, Device: &dev}
-	fullWire, err := marshalInfoJSONWithAgents(fullRoom, fullMe, fullOnline, fullBlobs, served)
+	fullWire, err := marshalInfoJSONWithAgents(fullRoom, fullMe, fullOnline, fullBlobs)
 	if err != nil {
 		t.Fatalf("marshalInfoJSONWithAgents(full): %v", err)
 	}
@@ -404,7 +391,7 @@ func TestRoomInfoGolden(t *testing.T) {
 		Devices: []store.Device{dev},
 	}
 	emptyMe := store.LookupResult{Room: emptyRoom, Device: &dev}
-	emptyWire, err := marshalInfoJSONWithAgents(emptyRoom, emptyMe, nil, nil, served)
+	emptyWire, err := marshalInfoJSONWithAgents(emptyRoom, emptyMe, nil, nil)
 	if err != nil {
 		t.Fatalf("marshalInfoJSONWithAgents(empty): %v", err)
 	}
@@ -422,7 +409,7 @@ func TestRoomInfoGolden(t *testing.T) {
 	restrictedOnline := []mesh.NodeInfo{
 		{Name: "sandbox", Key: "k-sandbox", Platform: "linux/amd64"},
 	}
-	restrictedWire, err := marshalInfoJSONWithAgents(restrictedRoom, restrictedMe, restrictedOnline, nil, served)
+	restrictedWire, err := marshalInfoJSONWithAgents(restrictedRoom, restrictedMe, restrictedOnline, nil)
 	if err != nil {
 		t.Fatalf("marshalInfoJSONWithAgents(restricted): %v", err)
 	}
