@@ -121,11 +121,13 @@ type Server struct {
 
 	relayURL string
 
-	stunPC    net.PacketConn
-	stunStop  context.CancelFunc
-	meshStop  func()
-	sweepStop func()
-	stopOnce  sync.Once
+	stunPC         net.PacketConn
+	stunStop       context.CancelFunc
+	meshStop       func()
+	sweepStop      func()
+	stopOnce       sync.Once
+	sshListenersMu sync.Mutex
+	sshListeners   []net.Listener
 
 	clients           *clientSet
 	callers           *callerSessions // the live ssh -J sessions this edge granted
@@ -496,6 +498,7 @@ func (s *Server) initSTUN(cfg Config, m *metrics.Metrics) error {
 // a PROXY protocol listener so per-IP limits run in ConnCallback on the real
 // client IP before the SSH handshake.
 func (s *Server) WrapSSHListener(ln net.Listener) net.Listener {
+	var wrapped net.Listener
 	if s.proxyProtocol {
 		limitLn := &sshLimitListener{
 			Listener:   ln,
@@ -503,19 +506,24 @@ func (s *Server) WrapSSHListener(ln net.Listener) net.Listener {
 			metrics:    s.metrics,
 			deferredIP: true,
 		}
-		return &proxyproto.Listener{
+		wrapped = &proxyproto.Listener{
 			Listener:          limitLn,
 			ReadHeaderTimeout: defaultProxyHeaderTimeout,
 			Policy: func(net.Addr) (proxyproto.Policy, error) {
 				return proxyproto.USE, nil
 			},
 		}
+	} else {
+		wrapped = &sshLimitListener{
+			Listener: ln,
+			limiter:  s.sshLimiter,
+			metrics:  s.metrics,
+		}
 	}
-	return &sshLimitListener{
-		Listener: ln,
-		limiter:  s.sshLimiter,
-		metrics:  s.metrics,
-	}
+	s.sshListenersMu.Lock()
+	s.sshListeners = append(s.sshListeners, wrapped)
+	s.sshListenersMu.Unlock()
+	return wrapped
 }
 
 // ListenAndServeSSH listens on Config.Addr and serves SSH through

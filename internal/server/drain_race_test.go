@@ -1,0 +1,133 @@
+package server
+
+import (
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"charm.land/ssh"
+	gossh "golang.org/x/crypto/ssh"
+)
+
+// TestSSHCloseDuringAuthNoRace verifies that closing the server while an
+// already-accepted SSH connection is completing authentication does not race
+// between charm.land/ssh.(*Server).Shutdown's WaitGroup.Wait and
+// (*Server).trackConn's WaitGroup.Add.
+func TestSSHCloseDuringAuthNoRace(t *testing.T) {
+	t.Parallel()
+	signer, _ := mintSigner(t)
+
+	const rounds = 20
+	for range rounds {
+		s := newSSHTestServer(t, Config{})
+
+		var gateEnabled atomic.Bool
+		inAuth := make(chan struct{})
+		allowAuth := make(chan struct{})
+		var gateOnce sync.Once
+
+		origCfgCb := s.SSH.ServerConfigCallback
+		s.SSH.ServerConfigCallback = func(ctx ssh.Context) *gossh.ServerConfig {
+			cfg := origCfgCb(ctx)
+			origVerify := cfg.VerifiedPublicKeyCallback
+			cfg.VerifiedPublicKeyCallback = func(conn gossh.ConnMetadata, pk gossh.PublicKey, perms *gossh.Permissions, pat string) (*gossh.Permissions, error) {
+				if gateEnabled.Load() {
+					gateOnce.Do(func() {
+						close(inAuth)
+						<-allowAuth
+					})
+				}
+				if origVerify != nil {
+					return origVerify(conn, pk, perms, pat)
+				}
+				return perms, nil
+			}
+			return cfg
+		}
+
+		addr := listenSSHTest(t, s, true).Addr().String()
+
+		// Establish one active SSH connection so connWg > 0 when Shutdown runs.
+		c1, err := gossh.Dial("tcp", addr, sshClientConfig(signer))
+		if err != nil {
+			t.Fatalf("dial c1: %v", err)
+		}
+
+		gateEnabled.Store(true)
+		c2Done := make(chan error, 1)
+		c2Conn := make(chan *gossh.Client, 1)
+		go func() {
+			c, err := gossh.Dial("tcp", addr, sshClientConfig(signer))
+			if c != nil {
+				c2Conn <- c
+			}
+			c2Done <- err
+		}()
+
+		select {
+		case <-inAuth:
+		case err := <-c2Done:
+			t.Fatalf("c2 exited before reaching auth gate: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for c2 to reach auth gate")
+		}
+
+		// Close the server while c2 is about to finish auth and call trackConn.
+		closeDone := make(chan struct{})
+		go func() {
+			defer close(closeDone)
+			_ = s.Close()
+		}()
+		// Give stopAccepting a moment to close listeners before unblocking c2.
+		time.Sleep(500 * time.Microsecond)
+		close(allowAuth)
+
+		<-closeDone
+		select {
+		case err := <-c2Done:
+			if err == nil {
+				c := <-c2Conn
+				_ = c.Close()
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for c2 dial")
+		}
+		_ = c1.Close()
+	}
+}
+
+// TestSSHStopAcceptingClosesListenerKeepsLiveConn verifies Drain's two-phase
+// SSH teardown: stopAccepting closes the SSH listener immediately while
+// keeping live SSH connections open until closeAll.
+func TestSSHStopAcceptingClosesListenerKeepsLiveConn(t *testing.T) {
+	t.Parallel()
+	signer, _ := mintSigner(t)
+
+	s := newSSHTestServer(t, Config{})
+	addr := listenSSHTest(t, s, true).Addr().String()
+
+	c1 := dialSSH(t, addr, signer)
+
+	s.stopAccepting()
+
+	// New TCP connections to the SSH listener must be refused now.
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("expected dial after stopAccepting to fail, but it succeeded")
+	}
+
+	// Existing SSH connection must remain open until closeAll.
+	if _, _, err := c1.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+		t.Fatalf("live SSH connection closed during stopAccepting: %v", err)
+	}
+
+	s.closeAll()
+
+	waitFor(t, "live SSH connection to close after closeAll", func() bool {
+		_, _, err := c1.SendRequest("keepalive@openssh.com", true, nil)
+		return err != nil
+	})
+}
