@@ -568,6 +568,13 @@ func (s *Redis) RemoveNode(roomID, name string) (Node, error) {
 
 // EnrollNode enrolls key as a node of roomID (the invite approve step).
 func (s *Redis) EnrollNode(roomID, keyLine string) (Node, error) {
+	return s.EnrollNodeAtRev(roomID, 0, keyLine)
+}
+
+// EnrollNodeAtRev enrolls key as a node of roomID when the room is at
+// expectedRev (or any revision when expectedRev == 0), failing with
+// ErrRevMismatch otherwise.
+func (s *Redis) EnrollNodeAtRev(roomID string, expectedRev uint64, keyLine string) (Node, error) {
 	in, err := prepareEnrollNode(keyLine)
 	if err != nil {
 		return Node{}, err
@@ -575,7 +582,7 @@ func (s *Redis) EnrollNode(roomID, keyLine string) (Node, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
 	return writeRoom(s, ctx, roomID, in.key, func(r *Room, keyOwner string) (Node, roomDelta, error) {
-		return r.enrollNode(in, keyOwner, time.Now().UTC())
+		return r.enrollNodeAtRev(in, expectedRev, keyOwner, time.Now().UTC())
 	}, redisRoomKey(roomID), redisKeyKey(in.key))
 }
 

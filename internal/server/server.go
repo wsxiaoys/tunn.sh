@@ -137,6 +137,7 @@ type Server struct {
 	rigUpstream *url.URL
 	rigSecret   string
 	rigClient   *http.Client
+	ticketKey   []byte
 }
 
 // New builds a tunn.sh server. Call ListenAndServeSSH or SSH.Serve(WrapSSHListener(ln)).
@@ -337,6 +338,11 @@ func (s *Server) initSSH(cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("build ssh server: %w", err)
 	}
+	ticketKey, err := deriveTicketKey(cfg)
+	if err != nil {
+		return fmt.Errorf("derive ticket key: %w", err)
+	}
+	s.ticketKey = ticketKey
 	// Presence for the TUI's devices tab: attach only after the client proves
 	// possession of a known room member's key (VerifiedPublicKeyCallback), not
 	// during PublicKeyCallback which also runs on unauthenticated key-query

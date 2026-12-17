@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"charm.land/ssh"
 
@@ -19,6 +20,7 @@ type connectOpts struct {
 	foreground bool
 	shell      string
 	code       string // invite code; server-only, never forwarded to the node
+	ticket     string // stateless enrollment ticket; server-only, never forwarded to the node
 }
 
 // parseConnectArgs parses `connect …` from the raw SSH exec string. ssh
@@ -38,11 +40,12 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 	}
 	isFlag := func(w string) bool {
 		switch w {
-		case "--foreground", "-foreground", "--shell", "-shell", "--code", "-code":
+		case "--foreground", "-foreground", "--shell", "-shell", "--code", "-code", "--ticket", "-ticket":
 			return true
 		}
 		return strings.HasPrefix(w, "--shell=") || strings.HasPrefix(w, "-shell=") ||
-			strings.HasPrefix(w, "--code=") || strings.HasPrefix(w, "-code=")
+			strings.HasPrefix(w, "--code=") || strings.HasPrefix(w, "-code=") ||
+			strings.HasPrefix(w, "--ticket=") || strings.HasPrefix(w, "-ticket=")
 	}
 	for i := 1; i < len(words); i++ {
 		w := words[i].s
@@ -73,6 +76,17 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 			}
 			o.code = words[i+1].s
 			i++
+		case strings.HasPrefix(w, "--ticket=") || strings.HasPrefix(w, "-ticket="):
+			_, o.ticket, _ = strings.Cut(w, "=")
+			if strings.TrimSpace(o.ticket) == "" {
+				return o, errors.New("--ticket needs an enrollment ticket")
+			}
+		case w == "--ticket" || w == "-ticket":
+			if i+1 >= len(words) {
+				return o, errors.New("--ticket needs an enrollment ticket")
+			}
+			o.ticket = words[i+1].s
+			i++
 		default:
 			return o, fmt.Errorf("unknown connect flag %s", w)
 		}
@@ -88,6 +102,10 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 		return o, errors.New("--shell must be a single line")
 	}
 	o.code = pair.NormalizeCode(o.code)
+	o.ticket = strings.TrimSpace(o.ticket)
+	if o.code != "" && o.ticket != "" {
+		return o, errors.New("--code and --ticket cannot be used together")
+	}
 	return o, nil
 }
 
@@ -98,17 +116,17 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		return 2
 	}
 	key := sessionKey(sess)
+	hasJoin := opts.code != "" || opts.ticket != ""
 	switch {
-	case ok && res.IsNode() && opts.code == "":
+	case ok && res.IsNode() && !hasJoin:
 		// Already a node: a retried connect prints the bootstrapper.
 		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 		return 0
-	case ok && res.IsNode() && opts.code != "":
-		// Already a node in a room: refuse --code without calling cmdInvite
-		// so the invite code is not claimed or burned.
+	case ok && res.IsNode() && hasJoin:
+		// Already a node in a room: refuse --code/--ticket without consuming it.
 		fmt.Fprint(sess, alreadyNodeScript(s.Public, res.Room.ID, res.Name()))
 		return 0
-	case ok && res.IsDevice() && res.Device.Kind == store.KindSSH && opts.code == "":
+	case ok && res.IsDevice() && res.Device.Kind == store.KindSSH && !hasJoin:
 		// An ssh device is the room owner's key: it already manages the room
 		// and reaches every node, so it may enroll as a node without an
 		// invite. Only an unknown key needs a code. (A paired app never
@@ -124,12 +142,52 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		// the room as a device (this grants it node access too). Enroll
 		// decides.
 		return s.cmdInvite(sess, key, opts)
+	case opts.ticket != "":
+		return s.cmdTicket(sess, key, opts)
 	}
 	// An unknown key without a code: the plain denial. (A paired app is
 	// refused earlier by refusedApp, and an ssh device without a code is
 	// enrolled above.)
 	fmt.Fprint(sess, deniedScript(s.Public, key))
 	return 0
+}
+
+// cmdTicket verifies a stateless enrollment ticket and atomically enrolls key
+// into the ticket's room (enforcing Room.Rev when ExpectedRev > 0).
+func (s *Server) cmdTicket(sess ssh.Session, key string, opts connectOpts) int {
+	claims, err := s.verifyTicket(opts.ticket, time.Now())
+	if err != nil {
+		fmt.Fprint(sess, inviteErrorScript(s.Public, ticketReason(err, "")))
+		return 0
+	}
+	if _, err := s.Mesh.EnrollAtRev(claims.RoomID, claims.ExpectedRev, key); err != nil {
+		roomID := s.inviteRoomID(err, key)
+		fmt.Fprint(sess, inviteErrorScript(s.Public, ticketReason(err, roomID)))
+		return 0
+	}
+	fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts))
+	return 0
+}
+
+func ticketReason(err error, roomID string) string {
+	switch {
+	case errors.Is(err, errTicketExpired):
+		return "this ticket has expired"
+	case errors.Is(err, errTicketInvalid):
+		return "this ticket is invalid"
+	case errors.Is(err, store.ErrRevMismatch):
+		return "this ticket has already been used or expired"
+	case errors.Is(err, store.ErrNoRoom):
+		return "this ticket's room no longer exists"
+	case errors.Is(err, store.ErrKeyTaken):
+		if roomID != "" {
+			return "this machine's key already belongs to room " + roomID + "; close that room in its TUI (x) to release the key"
+		}
+		return "this machine's key already belongs to another room"
+	case errors.Is(err, store.ErrUnavailable):
+		return store.ErrUnavailable.Error()
+	}
+	return err.Error()
 }
 
 // cmdInvite waits for the TUI to approve an invite code, then prints the
