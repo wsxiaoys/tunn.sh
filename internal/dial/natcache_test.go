@@ -176,6 +176,23 @@ func newCacheRunner(t *testing.T, cachePath, primary, secondary string) *runner 
 		_ = r.tr.Close()
 		_ = pc.Close()
 	})
+	// Wait until readNonQUIC has entered ReadNonQUICPacket so STUN replies
+	// arriving immediately after newCacheRunner returns are not dropped.
+	la := pc.LocalAddr().(*net.UDPAddr)
+	warmCh, unwatch := r.watchPunchCleanup("warmup")
+	func() {
+		defer unwatch()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			_, _ = r.tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPing, "warmup"), la)
+			select {
+			case <-warmCh:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		t.Fatal("readNonQUIC did not become ready")
+	}()
 	return r
 }
 
@@ -612,23 +629,6 @@ func TestNATCacheHairpinProbe(t *testing.T) {
 		r := newCacheRunner(t, path, "", "")
 
 		la := r.packetConn().LocalAddr().(*net.UDPAddr)
-		// Wait until readNonQUIC has entered ReadNonQUICPacket (in production,
-		// detectSTUNDual has already read STUN replies before the hairpin probe
-		// runs; here we start from a freshly constructed quic.Transport).
-		warmCh := r.watchPunch("warmup")
-		func() {
-			defer r.unwatchPunch("warmup")
-			deadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(deadline) {
-				_, _ = r.quicTransport().WriteTo(proto.EncodePunchProbe(proto.PunchKindPing, "warmup"), la)
-				select {
-				case <-warmCh:
-					return
-				case <-time.After(10 * time.Millisecond):
-				}
-			}
-			t.Fatal("readNonQUIC did not become ready")
-		}()
 
 		srflx := &proto.Candidate{Type: "srflx", Host: la.IP.String(), Port: la.Port}
 		r.probeAndCacheHairpin(context.Background(), cache, key, srflx)
@@ -737,7 +737,9 @@ func TestNATCacheSkipsUnusableConeWithoutPrimaryMapping(t *testing.T) {
 	// address while still surfacing the consensus secondary mapping as srflx.
 	probeCtx, probeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer probeCancel()
-	dual, rawSrflx, _, err := r.detectSTUNDual(probeCtx, primary.addr.String(), []string{sec1.addr.String(), sec2.addr.String()}, 150*time.Millisecond, 0)
+	// 2s is a retry/deadline budget (not a wall-clock assertion) exceeding
+	// defaultBindTimeout*defaultBindRetries with headroom under -race.
+	dual, rawSrflx, _, err := r.detectSTUNDual(probeCtx, primary.addr.String(), []string{sec1.addr.String(), sec2.addr.String()}, 2*time.Second, 0)
 	if err != nil {
 		t.Fatalf("detectSTUNDual error = %v", err)
 	}
