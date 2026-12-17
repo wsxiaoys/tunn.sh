@@ -737,7 +737,7 @@ func TestMixedProxyRejectsSelfTargetLocally(t *testing.T) {
 	srv, addr := startTestMixedServer(t, c)
 	port := uint16(srv.Addr().(*net.TCPAddr).Port)
 
-	for _, targetHost := range []string{"127.0.0.1", "localhost"} {
+	for _, targetHost := range []string{"127.0.0.1", "localhost", "LOCALHOST.", "::1", "::ffff:127.0.0.1"} {
 		// 1. SOCKS5 CONNECT to self -> repConnectionNotAllowed (0x02)
 		sc, rep := socks5Connect(t, addr, socks5CmdConnect, targetHost, port)
 		_ = sc.Close()
@@ -750,7 +750,7 @@ func TestMixedProxyRejectsSelfTargetLocally(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Dial HTTP CONNECT: %v", err)
 		}
-		target := fmt.Sprintf("%s:%d", targetHost, port)
+		target := net.JoinHostPort(targetHost, fmt.Sprintf("%d", port))
 		_, _ = fmt.Fprintf(hc, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
 		resp, err := http.ReadResponse(bufio.NewReader(hc), &http.Request{Method: http.MethodConnect})
 		_ = hc.Close()

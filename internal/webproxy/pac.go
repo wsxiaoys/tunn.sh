@@ -31,6 +31,14 @@ func normalizePACHost(raw string) string {
 	return h
 }
 
+func normalizeBypassHost(raw string) string {
+	h := normalizePACHost(raw)
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	return h
+}
+
 func normalizeBypassHosts(hosts []string) []string {
 	if len(hosts) == 0 {
 		return nil
@@ -38,7 +46,7 @@ func normalizeBypassHosts(hosts []string) []string {
 	seen := make(map[string]struct{}, len(hosts))
 	out := make([]string, 0, len(hosts))
 	for _, raw := range hosts {
-		h := normalizePACHost(raw)
+		h := normalizeBypassHost(raw)
 		if h == "" {
 			continue
 		}
@@ -71,7 +79,7 @@ func BuildPAC(cfg PACConfig) string {
 		conds := make([]string, 0, len(bypassHosts))
 		for _, bh := range bypassHosts {
 			quoted, _ := json.Marshal(bh)
-			conds = append(conds, "h === "+string(quoted))
+			conds = append(conds, "bare === "+string(quoted))
 		}
 		bypassJS = "  if (" + strings.Join(conds, " || ") + ") return \"DIRECT\";\n"
 	}
@@ -151,9 +159,8 @@ func BuildPAC(cfg PACConfig) string {
   if (!h) return "DIRECT";
   if (h.indexOf(".") === -1 && h.indexOf(":") === -1) return "DIRECT";
   if (h === "localhost" || endsWith(h, ".localhost") || endsWith(h, ".local")) return "DIRECT";
-%s
   var bare = (h.charAt(0) === "[" && h.charAt(h.length - 1) === "]") ? h.slice(1, -1) : h;
-  var v4 = parseIPv4(bare);
+%s  var v4 = parseIPv4(bare);
   if (v4) {
     return isLocalIPv4(v4) ? "DIRECT" : "PROXY %s";
   }
@@ -192,15 +199,14 @@ func ClassifyPACHost(cfg PACConfig, host string) string {
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") {
 		return "DIRECT"
 	}
-	for _, bh := range cfg.BypassHosts {
-		if norm := normalizePACHost(bh); norm != "" && h == norm {
-			return "DIRECT"
-		}
-	}
-
 	bare := h
 	if strings.HasPrefix(bare, "[") && strings.HasSuffix(bare, "]") {
 		bare = bare[1 : len(bare)-1]
+	}
+	for _, bh := range cfg.BypassHosts {
+		if norm := normalizeBypassHost(bh); norm != "" && bare == norm {
+			return "DIRECT"
+		}
 	}
 	if strings.Contains(bare, ":") && strings.Contains(bare, "%") {
 		return "DIRECT"

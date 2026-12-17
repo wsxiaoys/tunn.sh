@@ -491,7 +491,7 @@ func TestPACBypassHostsAndJSParity(t *testing.T) {
 	cfg := PACConfig{
 		ProxyAddr:   "127.0.0.1:22880",
 		ExitActive:  true,
-		BypassHosts: []string{"", "  ", "TUNN.SH.", "relay.custom.example", "tunn.sh"},
+		BypassHosts: []string{"", "  ", "TUNN.SH.", "relay.custom.example", "tunn.sh", "[2001:db8::1]", `quote"host.example`},
 	}
 
 	body := BuildPAC(cfg)
@@ -516,8 +516,14 @@ func TestPACBypassHostsAndJSParity(t *testing.T) {
 		{"Tunn.Sh..", direct},
 		{"relay.custom.example", direct},
 		{"RELAY.CUSTOM.EXAMPLE.", direct},
+		{"2001:db8::1", direct},
+		{"[2001:db8::1]", direct},
+		{"[2001:DB8::1]", direct},
+		{`quote"host.example`, direct},
 
 		// Non-matches: subdomains, prefixes, suffixes, unrelated domains
+		{"2001:db8::2", proxy},
+		{"[2001:db8::2]", proxy},
 		{"evil-tunn.sh", proxy},
 		{"sub.tunn.sh", proxy},
 		{"tunn.sh.evil.com", proxy},
