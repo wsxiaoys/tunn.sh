@@ -214,7 +214,7 @@ class TerminalImageLayer {
     unawaited(
       future.whenComplete(() {
         if (identical(_pending[key], future)) {
-          _pending.remove(key);
+          unawaited(_pending.remove(key));
         }
       }),
     );

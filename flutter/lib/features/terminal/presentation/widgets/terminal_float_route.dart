@@ -132,9 +132,11 @@ class TerminalFloatablePageRoute<T> extends MaterialPageRoute<T> {
   @override
   TickerFuture didPush() {
     final future = super.didPush();
-    future.whenComplete(() {
-      _initialExpandFinished = true;
-    });
+    unawaited(
+      future.whenComplete(() {
+        _initialExpandFinished = true;
+      }),
+    );
     return future;
   }
 

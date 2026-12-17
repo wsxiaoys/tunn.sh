@@ -170,22 +170,24 @@ class TunnFfiWorkerPool<T> {
         _handleWorkerExit(worker);
       });
 
-      Isolate.spawn<_WorkerInit<T>>(
-        _workerEntryPoint,
-        _WorkerInit<T>(replyPort: replyPort.sendPort, load: _load),
-        onExit: exitPort.sendPort,
-        onError: errorPort.sendPort,
-        debugName: 'tunn_ffi_worker',
-      ).then(
-        (Isolate isolate) {
-          worker.isolate = isolate;
-          if (worker.isClosed) {
-            isolate.kill(priority: Isolate.immediate);
-          }
-        },
-        onError: (Object error, StackTrace stackTrace) {
-          _handleSpawnFailure(worker, error, stackTrace);
-        },
+      unawaited(
+        Isolate.spawn<_WorkerInit<T>>(
+          _workerEntryPoint,
+          _WorkerInit<T>(replyPort: replyPort.sendPort, load: _load),
+          onExit: exitPort.sendPort,
+          onError: errorPort.sendPort,
+          debugName: 'tunn_ffi_worker',
+        ).then(
+          (Isolate isolate) {
+            worker.isolate = isolate;
+            if (worker.isClosed) {
+              isolate.kill(priority: Isolate.immediate);
+            }
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            _handleSpawnFailure(worker, error, stackTrace);
+          },
+        ),
       );
     });
   }

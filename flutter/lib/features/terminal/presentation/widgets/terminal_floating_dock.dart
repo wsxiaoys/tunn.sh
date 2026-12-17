@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -233,7 +234,7 @@ class _TerminalFloatingDockState extends State<TerminalFloatingDock> {
           itemHeight: activeHeight,
         );
         widget.onDockPositionChanged(widget.edge, nextFraction);
-        HapticFeedback.selectionClick();
+        unawaited(HapticFeedback.selectionClick());
         widget.onTuckedChanged(false);
         return;
       }
@@ -251,7 +252,7 @@ class _TerminalFloatingDockState extends State<TerminalFloatingDock> {
     }
 
     if (overDismiss) {
-      HapticFeedback.mediumImpact();
+      unawaited(HapticFeedback.mediumImpact());
       widget.onDismissAll();
       return;
     }
@@ -274,7 +275,7 @@ class _TerminalFloatingDockState extends State<TerminalFloatingDock> {
         itemHeight: activeHeight,
       );
       widget.onDockPositionChanged(nextEdge, nextFraction);
-      HapticFeedback.selectionClick();
+      unawaited(HapticFeedback.selectionClick());
       widget.onTuckedChanged(true);
       return;
     }
@@ -466,7 +467,7 @@ class _TerminalFloatingDockState extends State<TerminalFloatingDock> {
                           onRestoreItem: widget.onRestoreItem,
                           onDismissItem: widget.onDismissItem,
                           onTuckByOverscroll: () {
-                            HapticFeedback.selectionClick();
+                            unawaited(HapticFeedback.selectionClick());
                             widget.onTuckedChanged(true);
                           },
                         ),

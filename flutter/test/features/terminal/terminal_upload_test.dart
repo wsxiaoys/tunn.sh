@@ -353,7 +353,7 @@ void main() {
         controller.addListener(() {
           if (controller.items.first.done &&
               controller.phase == TerminalUploadPhase.uploading) {
-            controller.cancel();
+            unawaited(controller.cancel());
           }
         });
 

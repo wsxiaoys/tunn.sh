@@ -41,7 +41,7 @@ flowchart LR
   Peer -.->|"QUIC splice"| N_TR
   C_TR -.->|"relay (ssh -W / wss :443)"| Relay
   Relay -.->|"yamux stream"| N_TR
-  C_SSH <==>|"End-to-end encrypted SSH (shell, SFTP, -L/-D, tunn web)"| N_SSH
+  C_SSH <==>|"End-to-end encrypted SSH (shell, SFTP, -L/-D, tunn up)"| N_SSH
 ```
 
 ---
@@ -51,7 +51,7 @@ flowchart LR
 | Category | Relay **Cannot See** (E2EE / Local-Only) | Relay **Does See** (Metadata) |
 | --- | --- | --- |
 | **Interactive sessions & files** | Terminal I/O, shell commands, environment variables, SFTP file contents, and SSH agent forwarding traffic. | Connection timing, source IPs, which caller reached which node, and byte volume when using the central relay fallback. |
-| **Port forwarding & `tunn web`** | Loopback HTTP/HTTPS/WebSocket traffic forwarded via `ssh -L`, `ssh -D`, `tunn web`, or the in-app browser. | None beyond the outer SSH tunnel metadata above (local loopback targets are only visible inside the encrypted SSH channel). |
+| **Port forwarding & `tunn up`** | Loopback HTTP/HTTPS/WebSocket traffic forwarded via `ssh -L`, `ssh -D`, `tunn up`, or the in-app browser. | None beyond the outer SSH tunnel metadata above (local loopback targets are only visible inside the encrypted SSH channel). |
 | **Identity & keys** | SSH private keys (device, app, and node `host_ed25519` private keys never leave their host). | SSH public keys and SHA-256 fingerprints, room membership, and member roles (`ssh`, `app`, `node`). |
 | **Node directory & presence** | Local filesystem, running processes, or shell contents. | Node names, optional notes (up to 240 runes), OS/arch platform, NAT class, holding-edge region, online/offline status, and direct-link candidates during signaling. |
 | **Device pairing** | Pairing URL secret in the `#fragment` is never sent in HTTP `GET` requests to the web origin; the app presents it only over the `/v1/pair` WebSocket after signing a challenge. | Pending pairing claims (device public key, fingerprint, label) while awaiting TUI approval, and pairing rate-limit counters by IP. |
@@ -126,13 +126,15 @@ flowchart LR
   without dropping or duplicating bytes.
 - On `OPEN`, the client generates a 16-byte random session ID (`SID`) and a
   32-byte random session secret.
-- On `REATTACH`, the client sends `SID || peer_recv_offset`. The node replies
-  with a fresh 32-byte random challenge nonce, and the client authenticates with:
+- On `REATTACH` (wire protocol v2), the client sends a 1-RTT reattach frame
+  containing `sid || epoch || peer_recv_off || mac`, where `epoch` is a strictly
+  monotonic per-session counter and `mac` is:
   ```text
-  HMAC-SHA256(secret, nonce || sid || peer_recv_offset)
+  HMAC-SHA256(secret, "tunnres-reattach-v2" || sid || epoch || peer_recv_off)
   ```
-  The session secret is never transmitted during reattach, and the node never
-  supersedes an active transport until the HMAC verifies.
+  The session secret is never transmitted during reattach, monotonic `epoch`
+  values prevent replay without a server challenge round-trip, and the node
+  never supersedes an active transport until the HMAC and epoch verify.
 - Each resumed session is bound to the caller's authenticated SSH key
   fingerprint (`AttachOwner`) so key revocation terminates both live and
   detached sessions immediately.
@@ -192,7 +194,7 @@ content:
   or browser proxy traffic) is validated by `isLoopback` and permitted only to
   `127.0.0.1`, `::1`, or `localhost` on the node—preventing lateral pivoting to
   other hosts on the node's network.
-- **Local browser proxy (`tunn web`):**
+- **Local browser proxy (`tunn up`):**
   - Binds strictly to loopback (`127.0.0.1:22879` by default; non-loopback
     listen addresses are rejected).
   - Serves a string-matching `/proxy.pac` script (no `dnsResolve()`) that routes
@@ -238,17 +240,13 @@ We prefer to be explicit about where trust still exists today:
    mismatch.
    - **Mitigation today:** Verify the node's host key fingerprint out-of-band on
      first connect (compare the prompt against `ssh-keygen -lf ~/.local/share/tunn.sh/host_ed25519`
-     on the node).
-   - **Planned improvement:** A **Signed Room Manifest** (an admin-signed
-     manifest binding room membership and each node's `host_ed25519` public key)
-     will remove control-plane trust during first-time key discovery and
-     authorized-key distribution.
+     on the node). Signed room manifests are currently out of scope unless an
+     adversarial-relay threat model is needed.
 2. **Control-plane membership authority:** Today, the relay/store is the source
    of truth that pushes the room's authorized-key list (`setKeys`) to nodes and
    mediates signaling. A compromised control plane cannot decrypt an active
    session or impersonate a node whose host key is already pinned, but could
-   attempt to add an unauthorized key to a room or deny service until Signed
-   Room Manifests are in place.
+   attempt to add an unauthorized key to a room or deny service.
 3. **Node OS user boundary:** `tunn` runs as an unprivileged user-space binary
    with no root or `/dev/net/tun`. Commands, interactive shells, and SFTP run
    with the exact permissions of the OS user running `tunn`; `tunn.sh` does not
@@ -280,12 +278,12 @@ We prefer to be explicit about where trust still exists today:
 | In-room peer-relay blind QUIC splicing & pairing slots | [internal/node/direct_relay.go](../internal/node/direct_relay.go), [internal/server/relay.go](../internal/server/relay.go) |
 | Blind punch signaling & host-key resolution | [internal/server/punch.go](../internal/server/punch.go), [internal/server/resolve.go](../internal/server/resolve.go) |
 | `:443` WebSocket fallback & signed `X-Tunn-Auth` upgrade | [internal/ssh443/ssh443.go](../internal/ssh443/ssh443.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
-| Session resume HMAC-SHA256 challenge-response & owner revocation | [internal/resume/proto.go](../internal/resume/proto.go), [internal/resume/manager.go](../internal/resume/manager.go) |
+| Session resume 1-RTT HMAC-SHA256 reattach & owner revocation | [internal/resume/proto.go](../internal/resume/proto.go), [internal/resume/manager.go](../internal/resume/manager.go) |
 | Room roles (`ssh`, `app`, `node`) & membership store | [internal/store/store.go](../internal/store/store.go) |
 | Device pairing (`#fragment` token, challenge signature) & node invite codes | [internal/pair/pair.go](../internal/pair/pair.go), [internal/relayproto/relayproto.go](../internal/relayproto/relayproto.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
 | E2EE push alert sealing (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519 sig) | [internal/node/alert.go](../internal/node/alert.go) |
 | Relay push dispatch (APNs/FCM) & opt-in desensitized Live Summary | [internal/push/router.go](../internal/push/router.go), [internal/push/apns.go](../internal/push/apns.go), [internal/push/fcm.go](../internal/push/fcm.go), [internal/push/live.go](../internal/push/live.go), [internal/server/push.go](../internal/server/push.go) |
 | Mobile E2EE push decryption (iOS NSE & Android) | [flutter/ios/Shared/PushAlertCrypto.swift](../flutter/ios/Shared/PushAlertCrypto.swift), [flutter/ios/NotificationService/NotificationService.swift](../flutter/ios/NotificationService/NotificationService.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt), [flutter/lib/features/push/domain/push_keychain_material.dart](../flutter/lib/features/push/domain/push_keychain_material.dart) |
-| `tunn web` loopback binding, `*.tunn` scope, `BatchMode=yes` host-key enforcement | [internal/webproxy/proxy.go](../internal/webproxy/proxy.go), [internal/webproxy/pool.go](../internal/webproxy/pool.go) |
+| `tunn up` loopback binding, `*.tunn` scope, `BatchMode=yes` host-key enforcement | [internal/webproxy/proxy.go](../internal/webproxy/proxy.go), [internal/webproxy/pool.go](../internal/webproxy/pool.go) |
 | Self-update URL prefix pinning (`DefaultAllowedURLPrefix`, `ValidateDownloadURL`, SSH fallback refusal) | [internal/selfupdate/selfupdate.go](../internal/selfupdate/selfupdate.go) |
 | Locally rendered built-in `SKILL.md` & room ID validation (`ValidRoom`, `InstallRoom`) | [internal/skill/skill.go](../internal/skill/skill.go), [internal/node/skill.go](../internal/node/skill.go), [internal/clientsync/sync.go](../internal/clientsync/sync.go), [cmd/tunn/install.go](../cmd/tunn/install.go) |

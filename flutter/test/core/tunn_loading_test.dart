@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
@@ -122,11 +124,13 @@ void main() {
                   ),
                   TextButton(
                     onPressed: () {
-                      showModalBottomSheet<void>(
-                        context: context,
-                        builder: (_) => const SizedBox(
-                          height: 200,
-                          child: Center(child: Text('Foreground sheet')),
+                      unawaited(
+                        showModalBottomSheet<void>(
+                          context: context,
+                          builder: (_) => const SizedBox(
+                            height: 200,
+                            child: Center(child: Text('Foreground sheet')),
+                          ),
                         ),
                       );
                     },

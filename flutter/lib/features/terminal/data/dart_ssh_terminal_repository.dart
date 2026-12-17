@@ -147,9 +147,11 @@ class DartSshTerminalSession
     this.eventSink,
     this.initialTabAccepted = false,
   }) {
-    shell.done.then(
-      (_) => _shellEnded = true,
-      onError: (_) => _shellEnded = true,
+    unawaited(
+      shell.done.then(
+        (_) => _shellEnded = true,
+        onError: (_) => _shellEnded = true,
+      ),
     );
   }
 

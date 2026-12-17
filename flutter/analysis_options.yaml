@@ -13,6 +13,7 @@ analyzer:
 
 linter:
   rules:
+    discarded_futures: true
     unawaited_futures: true
     use_super_parameters: true
     prefer_const_constructors: true

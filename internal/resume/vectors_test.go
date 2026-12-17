@@ -120,8 +120,8 @@ func buildVectors(t *testing.T) vectors {
 	}
 }
 
-// TestVectors keeps testdata/resume/vectors.json in sync with the Go engine, so
-// the TypeScript client can be checked against the same, single source of truth.
+// TestVectors keeps testdata/resume/vectors.json in sync with the Go engine as
+// a wire-format compatibility golden for internal/resume.
 func TestVectors(t *testing.T) {
 	v := buildVectors(t)
 	got, err := json.MarshalIndent(v, "", "  ")

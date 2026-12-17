@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/presentation/theme_sheet.dart';
@@ -187,10 +189,14 @@ void main() {
               body: Center(
                 child: FilledButton(
                   onPressed: () {
-                    showThemeSheet(
-                      context: context,
-                      controller: themeController,
-                      extraSection: LiveActivitySection(controller: controller),
+                    unawaited(
+                      showThemeSheet(
+                        context: context,
+                        controller: themeController,
+                        extraSection: LiveActivitySection(
+                          controller: controller,
+                        ),
+                      ),
                     );
                   },
                   child: const Text('Appearance'),

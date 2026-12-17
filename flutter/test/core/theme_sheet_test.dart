@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/presentation/theme_sheet.dart';
@@ -19,7 +21,9 @@ void main() {
               body: Center(
                 child: FilledButton(
                   onPressed: () {
-                    showThemeSheet(context: context, controller: controller);
+                    unawaited(
+                      showThemeSheet(context: context, controller: controller),
+                    );
                   },
                   child: const Text('Appearance'),
                 ),
@@ -62,7 +66,9 @@ void main() {
               body: Center(
                 child: FilledButton(
                   onPressed: () {
-                    showThemeSheet(context: context, controller: controller);
+                    unawaited(
+                      showThemeSheet(context: context, controller: controller),
+                    );
                   },
                   child: const Text('Appearance'),
                 ),
@@ -104,7 +110,9 @@ void main() {
               body: Center(
                 child: FilledButton(
                   onPressed: () {
-                    showThemeSheet(context: context, controller: controller);
+                    unawaited(
+                      showThemeSheet(context: context, controller: controller),
+                    );
                   },
                   child: const Text('Appearance'),
                 ),
@@ -178,12 +186,14 @@ void main() {
                 children: [
                   FilledButton(
                     onPressed: () {
-                      showThemeSheet(
-                        context: context,
-                        controller: controller,
-                        extraSection: const Text(
-                          'Extra Section Content',
-                          key: ValueKey('extra-section-marker'),
+                      unawaited(
+                        showThemeSheet(
+                          context: context,
+                          controller: controller,
+                          extraSection: const Text(
+                            'Extra Section Content',
+                            key: ValueKey('extra-section-marker'),
+                          ),
                         ),
                       );
                     },
@@ -191,7 +201,12 @@ void main() {
                   ),
                   FilledButton(
                     onPressed: () {
-                      showThemeSheet(context: context, controller: controller);
+                      unawaited(
+                        showThemeSheet(
+                          context: context,
+                          controller: controller,
+                        ),
+                      );
                     },
                     child: const Text('Without Extra'),
                   ),
