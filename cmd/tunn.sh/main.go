@@ -44,6 +44,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		webAddr          = fs.String("web-addr", "", `tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = off)`)
 		appURL           = fs.String("app-url", server.DefaultAppURL, "the mobile app URL pairing links point to")
 		appUpstream      = fs.String("app-upstream", "", `HTTP(S) upstream origin for /app, /app/*, and /.well-known app links on tunn.sh ("" = off)`)
+		rigUpstream      = fs.String("rig-upstream", getenv("TUNN_RIG_UPSTREAM"), `HTTP(S) upstream origin for /rig, /rig/*, and 'ssh tunn.sh rig' ("" = off)`)
 		relayURL         = fs.String("relay-url", server.DefaultRelayURL, "how the mobile app reaches --web-addr (put in pairing links when not the default)")
 		webOrigins       = fs.String("web-origins", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
 		webIP            = fs.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "X-Real-IP"`)
@@ -92,6 +93,8 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 	// The rooms are either files on disk (--rooms) or in Redis (TUNN_REDIS_URL,
 	// an env var like TUNN_HOST_KEY so its password stays out of argv).
 	redisURL := getenv("TUNN_REDIS_URL")
+	// The shared HMAC secret for --rig-upstream is kept out of argv.
+	rigSecret := getenv("TUNN_RIG_SECRET")
 	if (*rooms == "" && redisURL == "") || (*key == "" && hostKeyPEM == "") {
 		fmt.Fprintln(stderr, "tunn.sh: a room store and a host key are required: --rooms DIR or TUNN_REDIS_URL, and --key FILE or TUNN_HOST_KEY inline, e.g.")
 		fmt.Fprintln(stderr, "  tunn.sh --rooms /var/lib/tunn.sh/rooms --key /etc/tunn.sh/host_ed25519")
@@ -135,6 +138,8 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		WebAddr:          *webAddr,
 		AppURL:           *appURL,
 		AppUpstream:      *appUpstream,
+		RigUpstream:      *rigUpstream,
+		RigSecret:        rigSecret,
 		RelayURL:         *relayURL,
 		WebOrigins:       splitList(*webOrigins),
 		WebIPHeader:      *webIP,

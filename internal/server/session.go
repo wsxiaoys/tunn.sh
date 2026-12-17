@@ -118,6 +118,14 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdDiag(sess, args[1:])
 	case "push":
 		code = s.cmdPush(sess, args[1:])
+	case "rig":
+		if s.rigUpstream == nil {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: unknown command %q\n\n", args[0])
+			s.writeHelp(sess.Stderr())
+			code = 2
+		} else {
+			code = s.cmdRig(sess, args[1:], res, ok)
+		}
 	case "help", "--help", "-h":
 		s.writeHelp(sess)
 	default:
@@ -197,7 +205,7 @@ func (s *Server) writeHelp(w io.Writer) {
 	fmt.Fprintln(w, "tunn.sh — end-to-end encrypted SSH to your machines, wherever they are.")
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	for _, l := range [][2]string{
+	lines := [][2]string{
 		{c, "the room TUI (creates a room for a new key)"},
 		{c + " connect [--foreground] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
 		{c + " connect --code <code> | sh", "join with an invite code minted in the TUI ([1] nodes → i)"},
@@ -210,7 +218,11 @@ func (s *Server) writeHelp(w io.Writer) {
 		{"ssh <name>.tunn", "login shell on a node (or its --shell command) (E2EE)"},
 		{"ssh <name>.tunn '<cmd>'", "run a command; scp/sftp/rsync work too"},
 		{"ssh -N -L <port>:127.0.0.1:<port> <name>.tunn", "forward a node's loopback port to your machine"},
-	} {
+	}
+	if s.rigUpstream != nil {
+		lines = append(lines, [2]string{c + " rig ...", "manage rigs (run `" + c + " rig --help` for usage)"})
+	}
+	for _, l := range lines {
 		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
 	}
 	tw.Flush()
