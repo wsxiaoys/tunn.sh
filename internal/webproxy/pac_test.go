@@ -486,3 +486,94 @@ func TestMixedProxyTunnHTTPHandlerPreservesRewritePromptAndUpgrade(t *testing.T)
 		t.Fatalf("ws echo = (%q, %v), want (ping-ws, nil)", string(buf), err)
 	}
 }
+
+func TestPACBypassHostsAndJSParity(t *testing.T) {
+	cfg := PACConfig{
+		ProxyAddr:   "127.0.0.1:22880",
+		ExitActive:  true,
+		BypassHosts: []string{"", "  ", "TUNN.SH.", "relay.custom.example", "tunn.sh"},
+	}
+
+	body := BuildPAC(cfg)
+	forbidden := regexp.MustCompile(`isInNet|dnsResolve|isResolvable|myIpAddress`)
+	if match := forbidden.FindString(body); match != "" {
+		t.Fatalf("generated Exit PAC with BypassHosts contains forbidden resolver call %q:\n%s", match, body)
+	}
+
+	const (
+		direct = "DIRECT"
+		proxy  = "PROXY 127.0.0.1:22880"
+	)
+
+	cases := []struct {
+		host string
+		want string
+	}{
+		// Exact matches (case-insensitive, trailing dot)
+		{"tunn.sh", direct},
+		{"TUNN.SH", direct},
+		{"tunn.sh.", direct},
+		{"Tunn.Sh..", direct},
+		{"relay.custom.example", direct},
+		{"RELAY.CUSTOM.EXAMPLE.", direct},
+
+		// Non-matches: subdomains, prefixes, suffixes, unrelated domains
+		{"evil-tunn.sh", proxy},
+		{"sub.tunn.sh", proxy},
+		{"tunn.sh.evil.com", proxy},
+		{"sub.relay.custom.example", proxy},
+		{"example.com", proxy},
+		{"gpu.tunn", proxy},
+	}
+
+	for _, tc := range cases {
+		if got := ClassifyPACHost(cfg, tc.host); got != tc.want {
+			t.Errorf("ClassifyPACHost(%q) = %q, want %q", tc.host, got, tc.want)
+		}
+	}
+
+	// Verify JS parity when node is available in PATH.
+	if nodeBin, err := exec.LookPath("node"); err == nil {
+		hosts := make([]string, len(cases))
+		for i, tc := range cases {
+			hosts[i] = tc.host
+		}
+		hostsJSON, _ := json.Marshal(hosts)
+		script := body + "\n" +
+			"function shExpMatch(s, p) { return new RegExp('^' + p.replace(/\\./g, '\\\\.').replace(/\\*/g, '.*') + '$').test(s); }\n" +
+			"var hosts = " + string(hostsJSON) + ";\n" +
+			"var out = hosts.map(function(h) { return FindProxyForURL('https://' + h + '/', h); });\n" +
+			"process.stdout.write(JSON.stringify(out));\n"
+		out, err := exec.Command(nodeBin, "-e", script).Output()
+		if err != nil {
+			t.Fatalf("node eval PAC JS failed: %v", err)
+		}
+		var results []string
+		if err := json.Unmarshal(out, &results); err != nil {
+			t.Fatalf("decode node PAC results: %v (raw=%q)", err, string(out))
+		}
+		for i, tc := range cases {
+			if results[i] != tc.want {
+				t.Errorf("JS FindProxyForURL(%q) = %q, want %q", tc.host, results[i], tc.want)
+			}
+		}
+	}
+
+	// Verify Handler serves BypassHosts in /proxy.pac when ExitActive=true.
+	h, err := NewHandler(Config{
+		Addr:         "127.0.0.1:22879",
+		PACProxyAddr: "127.0.0.1:22880",
+		BypassHosts:  []string{"tunn.sh"},
+		spawn:        (&fakeSpawner{}).spawn,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	defer h.Close()
+	h.SetExitPACActive(true)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, PACPath, nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"tunn.sh"`) {
+		t.Fatalf("Handler /proxy.pac missing bypass host tunn.sh (code=%d):\n%s", rec.Code, rec.Body.String())
+	}
+}

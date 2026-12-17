@@ -51,6 +51,9 @@ type Config struct {
 	// PACProxyAddr is the loopback proxy address advertised in /proxy.pac
 	// (e.g. "127.0.0.1:22880"). When empty, /proxy.pac defaults to Addr.
 	PACProxyAddr string
+	// BypassHosts is an optional list of hostnames (e.g. the relay host) that
+	// /proxy.pac always routes DIRECT when Exit PAC mode is active.
+	BypassHosts []string
 	// SSH is the ssh command prefix (the first element is the binary). Default
 	// $TUNN_SSH, or ["ssh"].
 	SSH []string
@@ -86,9 +89,10 @@ type Handler struct {
 	rewriteMu    sync.RWMutex
 	rewriteRules map[string]bool
 
-	pacMu         sync.RWMutex
-	pacProxyAddr  string
-	pacExitActive bool
+	pacMu          sync.RWMutex
+	pacProxyAddr   string
+	pacExitActive  bool
+	pacBypassHosts []string
 
 	recentMu sync.Mutex
 	recent   []RecentOrigin
@@ -122,12 +126,13 @@ func NewHandler(cfg Config, next http.Handler) (*Handler, error) {
 	}
 
 	h := &Handler{
-		cfg:          cfg,
-		addr:         addr,
-		logw:         logw,
-		next:         next,
-		rewriteRules: normalizeRewriteRules(cfg.RewriteRules),
-		pacProxyAddr: strings.TrimSpace(cfg.PACProxyAddr),
+		cfg:            cfg,
+		addr:           addr,
+		logw:           logw,
+		next:           next,
+		rewriteRules:   normalizeRewriteRules(cfg.RewriteRules),
+		pacProxyAddr:   strings.TrimSpace(cfg.PACProxyAddr),
+		pacBypassHosts: normalizeBypassHosts(cfg.BypassHosts),
 	}
 	h.enabled.Store(true)
 	spawn := cfg.spawn
@@ -315,13 +320,15 @@ func (h *Handler) handlePAC(w http.ResponseWriter, r *http.Request) {
 	h.pacMu.RLock()
 	proxyAddr := h.pacProxyAddr
 	exitActive := h.pacExitActive
+	bypassHosts := append([]string(nil), h.pacBypassHosts...)
 	h.pacMu.RUnlock()
 	if proxyAddr == "" {
 		proxyAddr = h.addr
 	}
 	body := BuildPAC(PACConfig{
-		ProxyAddr:  proxyAddr,
-		ExitActive: exitActive,
+		ProxyAddr:   proxyAddr,
+		ExitActive:  exitActive,
+		BypassHosts: bypassHosts,
 	})
 	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
 	w.Header().Set("Cache-Control", "no-store")

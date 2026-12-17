@@ -804,3 +804,34 @@ func TestCloseStopsListener(t *testing.T) {
 		t.Fatal("the proxy still accepts connections after Close")
 	}
 }
+
+// TestRejectsSelfConnection verifies that SOCKS5 CONNECT to the server's own
+// loopback address (127.0.0.1:<port> or localhost:<port>) returns
+// repConnectionNotAllowed (0x02) cleanly without looping.
+func TestRejectsSelfConnection(t *testing.T) {
+	t.Parallel()
+	s := startSocks(t, testSigner(t), nil)
+	addr := s.Addr()
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("SplitHostPort(%q): %v", addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("Atoi(%q): %v", portStr, err)
+	}
+
+	for _, host := range []string{"127.0.0.1", "localhost"} {
+		c, m := greet(t, addr, methodUserPass)
+		if m != methodUserPass {
+			t.Fatalf("greet(%s): method = 0x%02x, want 0x%02x", host, m, methodUserPass)
+		}
+		if st := authenticate(t, c, s.Username(), s.Password()); st != 0x00 {
+			t.Fatalf("auth(%s): status = 0x%02x, want 0x00", host, st)
+		}
+		if rep := connect(t, c, host, port); rep != repConnectionNotAllowed {
+			t.Errorf("CONNECT %s:%d reply = 0x%02x, want 0x%02x (repConnectionNotAllowed)", host, port, rep, repConnectionNotAllowed)
+		}
+		_ = c.Close()
+	}
+}

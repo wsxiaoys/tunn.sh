@@ -709,3 +709,77 @@ func TestMixedProxyTunnHTTPHandlerKeepAliveAndFraming(t *testing.T) {
 		t.Fatalf("HTTP/1.0 = (%d, %q), want (200, eof-delimited-body)", resp10.StatusCode, string(body10))
 	}
 }
+
+func TestMixedProxyRejectsSelfTargetLocally(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		dialCalls int
+	)
+	sess := &fakeExitSession{
+		node: "exit-a",
+		dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
+			mu.Lock()
+			dialCalls++
+			mu.Unlock()
+			return nil, fmt.Errorf("unexpected exit dial to %s:%d", host, port)
+		},
+	}
+	c := NewClient(ClientConfig{
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{Session: sess, PathKind: "direct"}, nil
+		},
+	})
+	defer c.Close()
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	srv, addr := startTestMixedServer(t, c)
+	port := uint16(srv.Addr().(*net.TCPAddr).Port)
+
+	for _, targetHost := range []string{"127.0.0.1", "localhost"} {
+		// 1. SOCKS5 CONNECT to self -> repConnectionNotAllowed (0x02)
+		sc, rep := socks5Connect(t, addr, socks5CmdConnect, targetHost, port)
+		_ = sc.Close()
+		if rep != socks5RepConnectionNotAllowed {
+			t.Errorf("SOCKS5 CONNECT %s:%d rep = 0x%02x, want 0x%02x", targetHost, port, rep, socks5RepConnectionNotAllowed)
+		}
+
+		// 2. HTTP CONNECT to self -> 502 Bad Gateway
+		hc, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("Dial HTTP CONNECT: %v", err)
+		}
+		target := fmt.Sprintf("%s:%d", targetHost, port)
+		_, _ = fmt.Fprintf(hc, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+		resp, err := http.ReadResponse(bufio.NewReader(hc), &http.Request{Method: http.MethodConnect})
+		_ = hc.Close()
+		if err != nil {
+			t.Fatalf("HTTP CONNECT %s ReadResponse: %v", target, err)
+		}
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Errorf("HTTP CONNECT %s status = %d, want 502", target, resp.StatusCode)
+		}
+
+		// 3. Plain HTTP forward to self -> 502 Bad Gateway
+		fc, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("Dial HTTP forward: %v", err)
+		}
+		_, _ = fmt.Fprintf(fc, "GET http://%s/ HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", target, target)
+		fresp, err := http.ReadResponse(bufio.NewReader(fc), &http.Request{Method: http.MethodGet})
+		_ = fc.Close()
+		if err != nil {
+			t.Fatalf("HTTP forward %s ReadResponse: %v", target, err)
+		}
+		if fresp.StatusCode != http.StatusBadGateway {
+			t.Errorf("HTTP forward %s status = %d, want 502", target, fresp.StatusCode)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if dialCalls != 0 {
+		t.Fatalf("exit session DialTCP called %d times for self-targets, want 0", dialCalls)
+	}
+}

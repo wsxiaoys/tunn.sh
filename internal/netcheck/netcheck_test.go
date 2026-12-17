@@ -1007,3 +1007,36 @@ func TestRunConeSilentPrimary(t *testing.T) {
 		}
 	})
 }
+
+// TestProbePortalIgnoresProxyEnv verifies that the plaintext :80 captive-portal
+// probe always dials directly (Proxy: nil) and never routes through HTTP_PROXY
+// or ALL_PROXY.
+func TestProbePortalIgnoresProxyEnv(t *testing.T) {
+	var proxyHit bool
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHit = true
+		http.Error(w, "proxy should not be used", http.StatusBadGateway)
+	}))
+	t.Cleanup(proxySrv.Close)
+
+	portalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ch := r.Header.Get(proto.PortalChallengeHeader)
+		w.Header().Set(proto.PortalResponseHeader, ch)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(portalSrv.Close)
+	stubPortal(t, portalSrv.URL)
+
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("http_proxy", proxySrv.URL)
+	t.Setenv("ALL_PROXY", proxySrv.URL)
+	t.Setenv("all_proxy", proxySrv.URL)
+
+	detected, portalURL := probePortal(context.Background(), "tunn.sh")
+	if proxyHit {
+		t.Fatal("probePortal routed through HTTP_PROXY/ALL_PROXY instead of dialing directly")
+	}
+	if detected || portalURL != "" {
+		t.Fatalf("probePortal() = (%v, %q), want (false, \"\")", detected, portalURL)
+	}
+}

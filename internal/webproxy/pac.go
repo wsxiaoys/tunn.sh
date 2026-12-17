@@ -1,6 +1,7 @@
 package webproxy
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -16,6 +17,38 @@ type PACConfig struct {
 	// ExitActive enables routing public hosts (in addition to *.tunn) through
 	// ProxyAddr. When false, BuildPAC emits the *.tunn-only PAC targeting ProxyAddr.
 	ExitActive bool
+	// BypassHosts is an optional list of hostnames (e.g. the relay host) that
+	// always return "DIRECT" when ExitActive is true. Matched case-insensitively
+	// after trimming trailing dots; empty entries are ignored.
+	BypassHosts []string
+}
+
+func normalizePACHost(raw string) string {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	for strings.HasSuffix(h, ".") {
+		h = strings.TrimSuffix(h, ".")
+	}
+	return h
+}
+
+func normalizeBypassHosts(hosts []string) []string {
+	if len(hosts) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(hosts))
+	out := make([]string, 0, len(hosts))
+	for _, raw := range hosts {
+		h := normalizePACHost(raw)
+		if h == "" {
+			continue
+		}
+		if _, ok := seen[h]; ok {
+			continue
+		}
+		seen[h] = struct{}{}
+		out = append(out, h)
+	}
+	return out
 }
 
 // BuildPAC renders the /proxy.pac script for cfg using hostname and literal-IP
@@ -30,6 +63,17 @@ func BuildPAC(cfg PACConfig) string {
 			"  }\n" +
 			"  return \"DIRECT\";\n" +
 			"}\n"
+	}
+
+	bypassHosts := normalizeBypassHosts(cfg.BypassHosts)
+	var bypassJS string
+	if len(bypassHosts) > 0 {
+		conds := make([]string, 0, len(bypassHosts))
+		for _, bh := range bypassHosts {
+			quoted, _ := json.Marshal(bh)
+			conds = append(conds, "h === "+string(quoted))
+		}
+		bypassJS = "  if (" + strings.Join(conds, " || ") + ") return \"DIRECT\";\n"
 	}
 
 	return fmt.Sprintf(`function FindProxyForURL(url, host) {
@@ -107,7 +151,7 @@ func BuildPAC(cfg PACConfig) string {
   if (!h) return "DIRECT";
   if (h.indexOf(".") === -1 && h.indexOf(":") === -1) return "DIRECT";
   if (h === "localhost" || endsWith(h, ".localhost") || endsWith(h, ".local")) return "DIRECT";
-
+%s
   var bare = (h.charAt(0) === "[" && h.charAt(h.length - 1) === "]") ? h.slice(1, -1) : h;
   var v4 = parseIPv4(bare);
   if (v4) {
@@ -121,7 +165,7 @@ func BuildPAC(cfg PACConfig) string {
   }
   return "PROXY %s";
 }
-`, proxyAddr, proxyAddr, len(naming.TargetSuffix), naming.TargetSuffix, proxyAddr, proxyAddr)
+`, bypassJS, proxyAddr, proxyAddr, len(naming.TargetSuffix), naming.TargetSuffix, proxyAddr, proxyAddr)
 }
 
 // ClassifyPACHost evaluates the exact same hostname and literal-IP routing rules
@@ -130,10 +174,7 @@ func BuildPAC(cfg PACConfig) string {
 func ClassifyPACHost(cfg PACConfig, host string) string {
 	proxyAddr := strings.TrimSpace(cfg.ProxyAddr)
 
-	h := strings.ToLower(strings.TrimSpace(host))
-	for strings.HasSuffix(h, ".") {
-		h = strings.TrimSuffix(h, ".")
-	}
+	h := normalizePACHost(host)
 
 	if !cfg.ExitActive {
 		if len(h) > len(naming.TargetSuffix) && strings.HasSuffix(h, naming.TargetSuffix) {
@@ -150,6 +191,11 @@ func ClassifyPACHost(cfg PACConfig, host string) string {
 	}
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") {
 		return "DIRECT"
+	}
+	for _, bh := range cfg.BypassHosts {
+		if norm := normalizePACHost(bh); norm != "" && h == norm {
+			return "DIRECT"
+		}
 	}
 
 	bare := h

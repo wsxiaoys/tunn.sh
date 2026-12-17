@@ -373,12 +373,49 @@ func hasTunnSuffix(host string) bool {
 	return len(h) > len(naming.TargetSuffix) && strings.HasSuffix(h, naming.TargetSuffix)
 }
 
+// isSelfTarget reports whether host:port targets this MixedServer's own bound
+// loopback port, preventing local proxy-to-self connection loops.
+func (s *MixedServer) isSelfTarget(host string, port uint16) bool {
+	if port == 0 {
+		return false
+	}
+	s.mu.Lock()
+	ln := s.ln
+	s.mu.Unlock()
+	if ln == nil {
+		return false
+	}
+	boundHost, boundPortStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		return false
+	}
+	boundPort, err := strconv.ParseUint(boundPortStr, 10, 16)
+	if err != nil || uint16(boundPort) != port {
+		return false
+	}
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.EqualFold(h, boundHost) {
+		return true
+	}
+	ip, err := netip.ParseAddr(h)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
 func (s *MixedServer) dialTarget(ctx context.Context, host string, port uint16) (net.Conn, error) {
 	if node, ok := parseTunnHost(host); ok {
 		if s.cfg.DialTunn == nil {
 			return nil, ErrTunnNotRouted
 		}
 		return s.cfg.DialTunn(ctx, node, port)
+	}
+	if s.isSelfTarget(host, port) {
+		return nil, ErrAddrNotAllowed
 	}
 	return s.cfg.Client.DialTCP(ctx, host, port)
 }
