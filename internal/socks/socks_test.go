@@ -821,17 +821,28 @@ func TestRejectsSelfConnection(t *testing.T) {
 		t.Fatalf("Atoi(%q): %v", portStr, err)
 	}
 
-	for _, host := range []string{"127.0.0.1", "localhost"} {
+	for _, host := range []string{"127.0.0.1", "localhost", "LOCALHOST.", "::1", "::ffff:127.0.0.1"} {
 		c, m := greet(t, addr, methodUserPass)
 		if m != methodUserPass {
 			t.Fatalf("greet(%s): method = 0x%02x, want 0x%02x", host, m, methodUserPass)
 		}
 		if st := authenticate(t, c, s.Username(), s.Password()); st != 0x00 {
-			t.Fatalf("auth(%s): status = 0x%02x, want 0x00", host, st)
+			t.Fatalf("auth(%s): status = 0x%02x, want 0x%02x", host, st, 0x00)
 		}
 		if rep := connect(t, c, host, port); rep != repConnectionNotAllowed {
 			t.Errorf("CONNECT %s:%d reply = 0x%02x, want 0x%02x (repConnectionNotAllowed)", host, port, rep, repConnectionNotAllowed)
 		}
 		_ = c.Close()
+	}
+
+	// Numeric port comparison catches non-canonical leading-zero ports (e.g. HTTP CONNECT).
+	if !s.isSelfTarget("127.0.0.1", "0"+portStr) {
+		t.Errorf("isSelfTarget(127.0.0.1, %q) = false, want true", "0"+portStr)
+	}
+	if !s.isSelfTarget("[::1]", portStr) {
+		t.Errorf("isSelfTarget([::1], %q) = false, want true", portStr)
+	}
+	if s.isSelfTarget("127.0.0.1", strconv.Itoa(port+1)) {
+		t.Errorf("isSelfTarget(127.0.0.1, %d) = true, want false", port+1)
 	}
 }

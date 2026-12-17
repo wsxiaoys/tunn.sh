@@ -629,8 +629,16 @@ func (s *Server) isSelfTarget(host, port string) bool {
 	if ln == nil {
 		return false
 	}
-	_, boundPort, err := net.SplitHostPort(ln.Addr().String())
-	if err != nil || boundPort != port {
+	_, boundPortStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		return false
+	}
+	boundPort, err := strconv.ParseUint(boundPortStr, 10, 16)
+	if err != nil || boundPort == 0 {
+		return false
+	}
+	reqPort, err := strconv.ParseUint(strings.TrimSpace(port), 10, 16)
+	if err != nil || reqPort != boundPort {
 		return false
 	}
 	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
