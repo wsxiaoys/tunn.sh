@@ -324,7 +324,11 @@ func (s *datagramSender) SetMaxSize(n int) {
 }
 
 func (s *datagramSender) SetPathKind(pathKind string) {
-	s.SetMaxSize(InitialMaxDatagramSize(pathKind))
+	n := InitialMaxDatagramSize(pathKind)
+	s.mu.Lock()
+	s.maxSize = n
+	s.unsupported = false
+	s.mu.Unlock()
 }
 
 func (s *datagramSender) Unsupported() bool {

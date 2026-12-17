@@ -812,3 +812,75 @@ func TestPreAuthDatagramsNotProcessed(t *testing.T) {
 		t.Fatalf("pre-auth datagram was processed on close: active=%d writes=%d", srv.ActiveUDPSessions(), writes.Load())
 	}
 }
+
+type fakeDatagramConn struct {
+	mu      sync.Mutex
+	failErr error
+	sent    [][]byte
+}
+
+func (f *fakeDatagramConn) SendDatagram(p []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failErr != nil {
+		return f.failErr
+	}
+	cp := make([]byte, len(p))
+	copy(cp, p)
+	f.sent = append(f.sent, cp)
+	return nil
+}
+
+func TestDatagramSenderSetPathKindResetsSizeAndUnsupported(t *testing.T) {
+	t.Parallel()
+
+	fc := &fakeDatagramConn{
+		failErr: &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 0},
+	}
+	s := newDatagramSender(fc, DefaultUDPMaxDatagramDirect)
+	s.SetMaxSize(512)
+	if got := s.MaxSize(); got != 512 {
+		t.Fatalf("MaxSize = %d, want 512", got)
+	}
+
+	target := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("1.1.1.1"), Port: 53}
+	var pkt uint16
+	nextID := func() uint16 { pkt++; return pkt }
+
+	if err := s.Send(1, nextID, target, []byte("hello")); !errors.Is(err, ErrDatagramsUnsupported) {
+		t.Fatalf("Send = %v, want ErrDatagramsUnsupported", err)
+	}
+	if !s.Unsupported() {
+		t.Fatal("Unsupported() = false, want true")
+	}
+
+	// Simulate migration onto a new direct path that supports datagrams:
+	// SetPathKind must reset maxSize back to InitialMaxDatagramSize AND clear
+	// unsupported so subsequent sends succeed.
+	fc.mu.Lock()
+	fc.failErr = nil
+	fc.mu.Unlock()
+
+	s.SetPathKind("direct")
+	if s.Unsupported() {
+		t.Fatal("Unsupported() = true after SetPathKind, want false")
+	}
+	if got := s.MaxSize(); got != DefaultUDPMaxDatagramDirect {
+		t.Fatalf("MaxSize after SetPathKind(direct) = %d, want %d", got, DefaultUDPMaxDatagramDirect)
+	}
+	if err := s.Send(1, nextID, target, []byte("after-migrate")); err != nil {
+		t.Fatalf("Send after SetPathKind: %v", err)
+	}
+	fc.mu.Lock()
+	sentCount := len(fc.sent)
+	fc.mu.Unlock()
+	if sentCount != 1 {
+		t.Fatalf("sentCount = %d, want 1", sentCount)
+	}
+
+	// Verify peer-relay resets to DefaultUDPMaxDatagramPeerRelay too.
+	s.SetPathKind("peer-relay")
+	if got := s.MaxSize(); got != DefaultUDPMaxDatagramPeerRelay {
+		t.Fatalf("MaxSize after SetPathKind(peer-relay) = %d, want %d", got, DefaultUDPMaxDatagramPeerRelay)
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"tunn.sh/internal/dialcli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/netmon"
 )
 
 const (
@@ -62,8 +63,9 @@ type exitStatus struct {
 // *dial.ExitConn so Close tears down both the session and underlying UDP/QUIC
 // transports cleanly.
 type exitConnSession struct {
-	sess *exit.Session
-	ec   *dial.ExitConn
+	sess        *exit.Session
+	ec          *dial.ExitConn
+	releaseRoam func()
 }
 
 func (w *exitConnSession) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
@@ -77,6 +79,9 @@ func (w *exitConnSession) OpenUDPSession() (exit.ExitUDPSession, error) {
 func (w *exitConnSession) Close() error {
 	serr := w.sess.Close()
 	cerr := w.ec.Close()
+	if w.releaseRoam != nil {
+		w.releaseRoam()
+	}
 	if serr != nil {
 		return serr
 	}
@@ -138,8 +143,25 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 			return exit.DialResult{}, err
 		}
 		sess.SetPathKind(ec.PathKind)
+		var releaseRoam func()
+		if ec.PathKind == "direct" || ec.PathKind == "direct-wan" {
+			var roamCh <-chan netmon.Change
+			roamCh, releaseRoam = netmon.Subscribe(ec.Conn.Context())
+			ec.StartAutoMigrate(ec.Conn.Context(), dial.ExitMigrateConfig{
+				RoamCh:          roamCh,
+				CloseOnRoamFail: true,
+				Log:             logw,
+				OnMigrated: func(probeRTT time.Duration) {
+					sess.SetPathKind(ec.PathKind)
+					fmt.Fprintf(logw, "tunn up: exit QUIC migrated in %s (%s)\n", probeRTT.Round(time.Millisecond), ec.PathKind)
+				},
+				OnFailed: func(err error) {
+					fmt.Fprintf(logw, "tunn up: exit QUIC roam migrate failed (closing for redial): %v\n", err)
+				},
+			})
+		}
 		return exit.DialResult{
-			Session:  &exitConnSession{sess: sess, ec: ec},
+			Session:  &exitConnSession{sess: sess, ec: ec, releaseRoam: releaseRoam},
 			PathKind: ec.PathKind,
 		}, nil
 	}
