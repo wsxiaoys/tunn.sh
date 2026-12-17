@@ -417,3 +417,29 @@ func TestCandidatePartitionPublicHostAndV6Srflx(t *testing.T) {
 		t.Fatalf("wanPunchCandidates = %+v, want 198.51.100.2 srflx", wp)
 	}
 }
+
+func TestHeadStartEnvOverride(t *testing.T) {
+	t.Setenv("TUNN_HEAD_START", "")
+	r := &runner{}
+	if got := r.headStart(); got != DefaultHeadStart {
+		t.Fatalf("unset TUNN_HEAD_START = %v, want %v", got, DefaultHeadStart)
+	}
+
+	t.Setenv("TUNN_HEAD_START", "2s")
+	if got := r.headStart(); got != 2*time.Second {
+		t.Fatalf("valid TUNN_HEAD_START = %v, want 2s", got)
+	}
+
+	for _, bad := range []string{"not-a-duration", "0s", "-50ms"} {
+		t.Setenv("TUNN_HEAD_START", bad)
+		if got := r.headStart(); got != DefaultHeadStart {
+			t.Fatalf("TUNN_HEAD_START=%q = %v, want %v", bad, got, DefaultHeadStart)
+		}
+	}
+
+	t.Setenv("TUNN_HEAD_START", "2s")
+	rCfg := &runner{cfg: Config{HeadStart: 300 * time.Millisecond}}
+	if got := rCfg.headStart(); got != 300*time.Millisecond {
+		t.Fatalf("Config.HeadStart with env set = %v, want 300ms", got)
+	}
+}
