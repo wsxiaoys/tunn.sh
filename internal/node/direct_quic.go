@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -51,32 +52,102 @@ func deriveQUICKeys(hostPriv ed25519.PrivateKey) (quic.StatelessResetKey, quic.T
 	return resetKey, tokenKey, nil
 }
 
+// ticketKeyState owns the rung-3 (tunn-direct/3) TLS config reference so
+// rotate can install a fresh session-ticket key when a caller key is revoked,
+// off the QUIC accept path.
+type ticketKeyState struct {
+	mu   sync.Mutex
+	conf *tls.Config
+}
+
+func (t *ticketKeyState) setConfig(conf *tls.Config) {
+	t.mu.Lock()
+	t.conf = conf
+	t.mu.Unlock()
+}
+
+func (t *ticketKeyState) rotate() {
+	var key [32]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		return
+	}
+	t.mu.Lock()
+	conf := t.conf
+	t.mu.Unlock()
+	if conf == nil {
+		return
+	}
+	conf.SetSessionTicketKeys([][32]byte{key})
+}
+
+// quicAdmission bounds unvalidated and unauthenticated QUIC handshakes:
+// verifyLimiter triggers QUIC Retry via Transport.VerifySourceAddress, and
+// maxUnauth / unauth cap concurrent connections that have not yet completed
+// authentication.
+type quicAdmission struct {
+	mu               sync.Mutex
+	verifyLimiter    *rate.Limiter
+	maxUnauth        int
+	unauth           atomic.Int64
+	acceptStreamErrs atomic.Int64
+}
+
+func (a *quicAdmission) ensureDefaultLimiter() {
+	a.mu.Lock()
+	if a.verifyLimiter == nil {
+		a.verifyLimiter = rate.NewLimiter(defaultVerifyRate, defaultVerifyBurst)
+	}
+	a.mu.Unlock()
+}
+
+func (a *quicAdmission) shouldVerify() bool {
+	a.mu.Lock()
+	lim := a.verifyLimiter
+	a.mu.Unlock()
+	if lim == nil {
+		return false
+	}
+	return !lim.Allow()
+}
+
+func (a *quicAdmission) setVerifyLimiter(lim *rate.Limiter) {
+	a.mu.Lock()
+	a.verifyLimiter = lim
+	a.mu.Unlock()
+}
+
+func (a *quicAdmission) setMaxUnauth(n int) {
+	a.mu.Lock()
+	a.maxUnauth = n
+	a.mu.Unlock()
+}
+
 type unauthReleaseKey struct{}
 
-// acquireUnauthSlot reserves one unauthenticated handshake slot on d (bounded
-// by maxUnauthHandshakes) and attaches an idempotent release function to ctx,
-// automatically releasing via context.AfterFunc when the connection closes or
-// fails before authentication completes.
-func (d *directLink) acquireUnauthSlot(ctx context.Context) (context.Context, error) {
-	d.mu.Lock()
-	limit := d.maxUnauthHandshakes
-	d.mu.Unlock()
+// acquireUnauthSlot reserves one unauthenticated handshake slot (bounded by
+// maxUnauth) and attaches an idempotent release function to ctx, automatically
+// releasing via context.AfterFunc when the connection closes or fails before
+// authentication completes.
+func (a *quicAdmission) acquireUnauthSlot(ctx context.Context) (context.Context, error) {
+	a.mu.Lock()
+	limit := a.maxUnauth
+	a.mu.Unlock()
 	if limit <= 0 {
 		limit = defaultMaxUnauthHandshakes
 	}
 	for {
-		cur := d.unauthHandshakes.Load()
+		cur := a.unauth.Load()
 		if cur >= int64(limit) {
 			return nil, errors.New("direct: too many unauthenticated handshakes")
 		}
-		if d.unauthHandshakes.CompareAndSwap(cur, cur+1) {
+		if a.unauth.CompareAndSwap(cur, cur+1) {
 			break
 		}
 	}
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
-			d.unauthHandshakes.Add(-1)
+			a.unauth.Add(-1)
 		})
 	}
 	context.AfterFunc(ctx, release)
@@ -125,9 +196,7 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 	v3.SetSessionTicketKeys([][32]byte{ticketKey})
 	// Keep the rung-3 config reachable so a revoked caller key can rotate the
 	// ticket key (rotateTicketKey), invalidating every ticket minted under it.
-	d.ticketMu.Lock()
-	d.ticketConf = v3
-	d.ticketMu.Unlock()
+	d.tickets.setConfig(v3)
 	// Dedicated TLS config for DirectALPNExit ("tunn-exit/1"): isolated from
 	// v3 with SessionTicketsDisabled so 0-RTT tickets can never cross ALPNs or
 	// bypass Stream 0 SSH-key challenge-response auth.
@@ -195,27 +264,17 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 	if err != nil {
 		return err
 	}
-	d.mu.Lock()
-	if d.verifyLimiter == nil {
-		d.verifyLimiter = rate.NewLimiter(defaultVerifyRate, defaultVerifyBurst)
-	}
-	d.mu.Unlock()
+	d.admission.ensureDefaultLimiter()
 	qconf := quicListenerConfig()
 	d.quicTr = &quic.Transport{
 		Conn:              pc,
 		StatelessResetKey: &resetKey,
 		TokenGeneratorKey: &tokenKey,
 		VerifySourceAddress: func(_ net.Addr) bool {
-			d.mu.Lock()
-			lim := d.verifyLimiter
-			d.mu.Unlock()
-			if lim == nil {
-				return false
-			}
-			return !lim.Allow()
+			return d.admission.shouldVerify()
 		},
 		ConnContext: func(ctx context.Context, _ *quic.ClientInfo) (context.Context, error) {
-			return d.acquireUnauthSlot(ctx)
+			return d.admission.acquireUnauthSlot(ctx)
 		},
 	}
 	// ListenEarly (with Allow0RTT on qconf) lets a repeat caller resume and send
@@ -324,7 +383,7 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind s
 	defer cancel()
 	stream, err := conn.AcceptStream(sctx)
 	if err != nil {
-		d.acceptStreamErrs.Add(1)
+		d.admission.acceptStreamErrs.Add(1)
 		return
 	}
 	if !ticketOnly {
@@ -391,7 +450,7 @@ func (d *directLink) handleExitQUIC(ctx context.Context, conn *quic.Conn, state 
 	defer cancel()
 	stream0, err := conn.AcceptStream(sctx)
 	if err != nil {
-		d.acceptStreamErrs.Add(1)
+		d.admission.acceptStreamErrs.Add(1)
 		return
 	}
 	if d.tokens.use(tok) {
@@ -427,17 +486,7 @@ func (d *directLink) rotateTicketKey() {
 	if d == nil {
 		return
 	}
-	var key [32]byte
-	if _, err := rand.Read(key[:]); err != nil {
-		return
-	}
-	d.ticketMu.Lock()
-	conf := d.ticketConf
-	d.ticketMu.Unlock()
-	if conf == nil {
-		return
-	}
-	conf.SetSessionTicketKeys([][32]byte{key})
+	d.tickets.rotate()
 }
 
 // quicStreamConn adapts a QUIC stream to net.Conn for the inner SSH server: the
@@ -495,5 +544,3 @@ func selfSignedCert(priv ed25519.PrivateKey) (tls.Certificate, error) {
 	}
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, nil
 }
-
-// ── punch ───────────────────────────────────────────────────────────────────

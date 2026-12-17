@@ -42,8 +42,8 @@ func testDirectNode(t *testing.T, hub *mdns.Hub, room, name string, authorized .
 	if d == nil {
 		t.Fatal("listenDirect returned nil")
 	}
-	d.mdnsEnabled = true
-	d.mdnsTransports = []mdns.Transport{hub.Join()}
+	d.mdns.enabled = true
+	d.mdns.transports = []mdns.Transport{hub.Join()}
 	d.setRoom(room, name)
 	t.Cleanup(func() { _ = d.Close() })
 	go d.serve(t.Context())
@@ -82,9 +82,7 @@ func TestMDNSTwoNodesZeroRelayLANDirect(t *testing.T) {
 		t.Helper()
 		var svc *mdns.Service
 		eventually(t, time.Second, "directLink to start mDNS service", func() bool {
-			d.mu.Lock()
-			svc = d.mdnsSvc
-			d.mu.Unlock()
+			svc = d.mdns.service()
 			return svc != nil
 		})
 		return svc
@@ -265,10 +263,7 @@ func TestDirectMDNSReloadOnNetworkChange(t *testing.T) {
 	d, _ := testDirectNode(t, hub, room, "node-r")
 
 	eventually(t, 2*time.Second, "mdnsSvc to start", func() bool {
-		d.mu.Lock()
-		svc := d.mdnsSvc
-		d.mu.Unlock()
-		return svc != nil
+		return d.mdns.service() != nil
 	})
 
 	// Trigger networkChanged (which calls reloadMDNS -> svc.Reload() + refreshMDNS())

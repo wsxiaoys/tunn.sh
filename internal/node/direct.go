@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -10,17 +9,13 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"golang.org/x/time/rate"
 
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/geneve"
-	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/netiface"
-	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
@@ -155,6 +150,43 @@ func (t *tokenTable) pruneLocked() {
 	}
 }
 
+// controlPublisher coordinates the active relay control stream and coalesces
+// candidate refreshes that occur while no control stream is installed (e.g.
+// during the hello↔welcome RTT).
+type controlPublisher struct {
+	mu      sync.Mutex
+	conn    *proto.Conn
+	pending bool
+}
+
+// set installs c (or clears it when nil) and reports whether a deferred
+// candidate publish must be flushed now.
+func (p *controlPublisher) set(c *proto.Conn) (flush bool) {
+	p.mu.Lock()
+	p.conn = c
+	flush = c != nil && p.pending
+	if flush {
+		p.pending = false
+	}
+	p.mu.Unlock()
+	return flush
+}
+
+// takeForPublish returns the active control stream if one is installed;
+// otherwise it records a pending publish so the next non-nil set flushes it.
+func (p *controlPublisher) takeForPublish() *proto.Conn {
+	p.mu.Lock()
+	c := p.conn
+	if c == nil {
+		p.pending = true
+		p.mu.Unlock()
+		return nil
+	}
+	p.pending = false
+	p.mu.Unlock()
+	return c
+}
+
 // directLink is the node's direct listener aggregate, bound once for the life
 // of the process (so a caller's direct session survives a relay reconnect and
 // STUN/punch/QUIC share the exact same NAT mapping):
@@ -167,108 +199,55 @@ func (t *tokenTable) pruneLocked() {
 // LAN and WAN both run over QUIC on this shared port: a caller reaches the
 // advertised candidate with a QUIC handshake (LAN direct to a host address,
 // WAN to the srflx mapping after a punch).
+//
+// Concurrency and lock ordering:
+//
+// directLink holds no mutex of its own; each concurrency domain is encapsulated
+// in a sub-component that exclusively guards its own fields:
+//   - tokens (*tokenTable): punch token table (tokens.mu, leaf)
+//   - relays (*relayTable): Geneve VNI forwarding table (relays.mu -> relaySlot.mu)
+//   - punch (punchTable): active sprays & prflx cache (punch.mu -> tokens.mu, relays.mu)
+//   - tickets (ticketKeyState): rung-3 TLS ticket key rotation (tickets.mu, leaf)
+//   - ctrl (controlPublisher): active control stream & pending publish flag (ctrl.mu, leaf)
+//   - stun (stunState): STUN transactions & published srflx/NAT state
+//     (stun.mu -> stun.stateMu; stun.mu -> ctrl.mu via publish;
+//     stun.mu -> status.mu via refreshStatus; stun.cancelMu is a leaf)
+//   - mdns (mdnsState): room-scoped LAN token & mDNS service (mdns.mu, leaf)
+//   - admission (quicAdmission): QUIC Retry rate limiter & unauth handshake cap
+//     (admission.mu, leaf)
 type directLink struct {
 	srv *innerServer
 	log io.Writer
 
-	pc     net.PacketConn // the unified UDP socket
-	port   int
-	stunPC *stun.ChanConn // demultiplexed STUN view (reads non-QUIC packets; writes via quicTr)
-
-	stunCh chan stun.Datagram
-
+	pc           net.PacketConn // the unified UDP socket
+	port         int
 	quicTr       *quic.Transport
 	quicLn       *quic.EarlyListener
 	genevePC     *geneve.PacketConn
 	geneveBinder *geneve.Binder
 	relayTr      *quic.Transport
 	relayLn      *quic.EarlyListener
-	// ticketConf is the rung-3 (tunn-direct/3) TLS config, kept so
-	// rotateTicketKey can install a fresh session-ticket key when a caller key
-	// is revoked. Set in startQUIC before the listener serves; guarded by
-	// ticketMu (rotateTicketKey runs from setKeys, off the accept path).
-	ticketMu   sync.Mutex
-	ticketConf *tls.Config
 
-	tokens *tokenTable
+	tokens    *tokenTable
+	relays    *relayTable // Geneve VNI forwarding slots this node arms as R
+	punch     punchTable
+	tickets   ticketKeyState
+	ctrl      controlPublisher
+	stun      stunState
+	mdns      mdnsState
+	admission quicAdmission
 
-	// relays holds the Geneve VNI forwarding slots this node arms as R.
-	relays *relayTable
-
-	mu       sync.Mutex
-	stunGen  uint64           // incremented on each networkChanged to fence superseded STUN refreshes
-	srflx    *proto.Candidate // IPv4 srflx; nil when absent or symmetric NAT
-	srflx6   *proto.Candidate // IPv6 srflx; nil when absent
-	nat      string           // NAT classification (internal/stun taxonomy); "" until the first gather
-	room     string           // current room ID for mDNS LAN discovery and off-relay admission
-	nodeName string           // current node name for mDNS peer tag
-	lanToken string           // mdns.LANAuthToken(room), empty when room is unknown
-	mdnsSvc  *mdns.Service    // mDNS LAN advertiser/listener (nil when disabled)
-
-	mdnsEnabled    bool
-	mdnsTransports []mdns.Transport
-
+	prefaceTimeout time.Duration
 	// exitEnabled is true iff the node advertises StreamRelay (peer-relay enabled).
 	// Immutable after construction in listenDirectWithExit.
 	exitEnabled bool
 	// exitSrv handles authenticated DirectALPNExit connections (nil uses a
 	// default production exit.Server). Injectable for tests.
 	exitSrv *exit.Server
-
-	ctrlMu         sync.Mutex
-	ctrl           *proto.Conn // active control stream, for a live candidates refresh
-	pendingPublish bool        // srflx changed while ctrl was nil (e.g. during hello↔welcome)
-
-	punchMu    sync.Mutex
-	punchSeen  map[string]chan struct{}
-	punchPrflx map[string]proto.Candidate // observed prflx source per punch token (bounded)
-
-	prefaceTimeout time.Duration
-	stun           StunConfig
-
 	// status mirrors this listener's NAT class / UDP port / candidate count
 	// into $state/daemon.json so `tunn status` reflects the live direct path.
 	// nil in a bare unit-test listener.
 	status *statusWriter
-
-	// subscribeNetmon overrides netmon.Subscribe for keepaliveLoop; set by Run
-	// from cfg.hooks.netmon() (or directly by tests). Nil falls back to
-	// netmon.Subscribe.
-	subscribeNetmon func(context.Context) (<-chan netmon.Change, func())
-
-	// acceptStreamErrs counts QUIC connections that closed/timed out before
-	// opening a first stream (observable seam for tests).
-	acceptStreamErrs atomic.Int64
-
-	// keepaliveInterval overrides stunKeepalive for tests; zero uses stunKeepalive.
-	keepaliveInterval time.Duration
-	// stunRefreshCount counts refreshStun invocations (observable seam for tests).
-	stunRefreshCount atomic.Int64
-	// stunKeepaliveCount counts lightweight keepaliveStun probes (observable seam for tests).
-	stunKeepaliveCount atomic.Int64
-
-	// Steady-state STUN keepalive state (guarded by stunMu).
-	stunMu             sync.Mutex
-	stunPrimaryV4      *net.UDPAddr
-	stunPrimaryV6      *net.UDPAddr
-	stunLastV4Mapped   netip.AddrPort
-	stunLastV6Mapped   netip.AddrPort
-	stunKeepaliveFails int
-
-	// Async STUN refresh lifecycle (networkChanged cancels any prior refresh).
-	stunCancelMu sync.Mutex
-	stunCancel   context.CancelFunc
-	stunWG       sync.WaitGroup
-
-	// verifyLimiter rate-limits unvalidated QUIC handshakes; when Allow()
-	// returns false, Transport.VerifySourceAddress triggers QUIC Retry.
-	// Guarded by mu so tests can override it safely.
-	verifyLimiter *rate.Limiter
-
-	// maxUnauthHandshakes caps concurrent unauthenticated QUIC handshakes via
-	// Transport.ConnContext; <= 0 uses defaultMaxUnauthHandshakes. Guarded by mu.
-	maxUnauthHandshakes int
-	unauthHandshakes    atomic.Int64
 
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -295,25 +274,19 @@ func listenDirectWithExit(srv *innerServer, log io.Writer, sc StunConfig, exitEn
 		log:            log,
 		pc:             pc,
 		port:           port,
-		stunCh:         make(chan stun.Datagram, 32),
 		tokens:         newTokenTable(punchTokenTTL, punchTokenMax),
 		relays:         newRelayTable(relayBindLifetime, relaySteadyStateLifetime, relayMaxPairs),
-		punchSeen:      map[string]chan struct{}{},
-		punchPrflx:     map[string]proto.Candidate{},
 		prefaceTimeout: directPrefaceTimeout,
-		stun:           sc,
 		exitEnabled:    exitEnabled,
 		closed:         make(chan struct{}),
 	}
+	d.stun.init(sc)
 	if err := d.startQUIC(pc); err != nil {
 		fmt.Fprintf(log, "tunn.sh: direct listener: quic: %v (direct links disabled)\n", err)
 		_ = d.Close()
 		return nil
 	}
-	if sc.disabled() {
-		d.nat = stun.NATDisabled
-	}
-	d.stunPC = stun.NewChanConn(d.quicTr.WriteTo, d.quicTr.Conn.LocalAddr, d.stunCh, d.closed)
+	d.stun.pc = stun.NewChanConn(d.quicTr.WriteTo, d.quicTr.Conn.LocalAddr, d.stun.ch, d.closed)
 	return d
 }
 
@@ -368,10 +341,7 @@ func (d *directLink) candidates() []proto.Candidate {
 		return []proto.Candidate{cand}
 	}
 	addrs := netiface.List()
-	d.mu.Lock()
-	s4 := d.srflx
-	s6 := d.srflx6
-	d.mu.Unlock()
+	s4, s6 := d.stun.srflxPair()
 	return buildCandidates(addrs, d.port, s4, s6)
 }
 
@@ -404,14 +374,7 @@ func (d *directLink) setControl(c *proto.Conn) {
 	if d == nil {
 		return
 	}
-	d.ctrlMu.Lock()
-	d.ctrl = c
-	flush := c != nil && d.pendingPublish
-	if flush {
-		d.pendingPublish = false
-	}
-	d.ctrlMu.Unlock()
-	if flush {
+	if d.ctrl.set(c) {
 		d.publish()
 	}
 }
@@ -423,15 +386,10 @@ func (d *directLink) publish() {
 	if d == nil {
 		return
 	}
-	d.ctrlMu.Lock()
-	c := d.ctrl
+	c := d.ctrl.takeForPublish()
 	if c == nil {
-		d.pendingPublish = true
-		d.ctrlMu.Unlock()
 		return
 	}
-	d.pendingPublish = false
-	d.ctrlMu.Unlock()
 	if err := c.Send(proto.Msg{Type: proto.TypeCandidates, Candidates: d.candidates(), NAT: d.natClass()}); err != nil {
 		fmt.Fprintf(d.log, "tunn.sh: candidates refresh: %v\n", err)
 	}
@@ -443,9 +401,7 @@ func (d *directLink) natClass() string {
 	if d == nil {
 		return ""
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.nat
+	return d.stun.natClass()
 }
 
 // refreshStatus mirrors the listener's current NAT class, UDP port and
@@ -460,42 +416,18 @@ func (d *directLink) refreshStatus() {
 
 // setNAT records the NAT classification and reports whether it changed.
 func (d *directLink) setNAT(class string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.nat == class {
-		return false
-	}
-	d.nat = class
-	return true
+	return d.stun.setNAT(class)
 }
 
 // setSrflx records the IPv4 srflx candidate (nil for none/symmetric) and reports
 // whether it changed.
 func (d *directLink) setSrflx(c *proto.Candidate) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	switch {
-	case d.srflx == nil && c == nil:
-		return false
-	case d.srflx != nil && c != nil && *d.srflx == *c:
-		return false
-	}
-	d.srflx = c
-	return true
+	return d.stun.setSrflx(c)
 }
 
 // setSrflx6 records the IPv6 srflx candidate and reports whether it changed.
 func (d *directLink) setSrflx6(c *proto.Candidate) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	switch {
-	case d.srflx6 == nil && c == nil:
-		return false
-	case d.srflx6 != nil && c != nil && *d.srflx6 == *c:
-		return false
-	}
-	d.srflx6 = c
-	return true
+	return d.stun.setSrflx6(c)
 }
 
 // serve runs the listener until ctx is cancelled, then closes it.
@@ -560,7 +492,7 @@ func (d *directLink) readNonQUIC(ctx context.Context) {
 		copy(b, raw)
 		switch classifyNonQUIC(b) {
 		case packetSTUN:
-			d.enqueue(d.stunCh, stun.Datagram{Data: b, Addr: addr})
+			d.stun.enqueue(stun.Datagram{Data: b, Addr: addr})
 		case packetPunch:
 			d.handleProbe(b, addr)
 		}
@@ -590,27 +522,14 @@ func classifyNonQUIC(b []byte) packetClass {
 	}
 }
 
-// enqueue never blocks: a full queue drops the datagram (fine for UDP).
-func (d *directLink) enqueue(ch chan stun.Datagram, p stun.Datagram) {
-	select {
-	case ch <- p:
-	default:
-	}
-}
-
 // Close stops the listener and every goroutine it owns. Idempotent.
 func (d *directLink) Close() error {
 	if d == nil {
 		return nil
 	}
 	d.closeOnce.Do(func() {
-		d.cancelStunRefresh()
-		d.mu.Lock()
-		svc := d.mdnsSvc
-		d.mu.Unlock()
-		if svc != nil {
-			_ = svc.Close()
-		}
+		d.stun.cancelRefresh()
+		d.mdns.close()
 		close(d.closed)
 		if d.relays != nil {
 			d.relays.Close()

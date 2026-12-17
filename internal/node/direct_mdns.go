@@ -8,10 +8,74 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 
 	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/netiface"
 )
+
+// mdnsState owns the node's room-scoped LAN admission token and mDNS LAN
+// discovery service lifecycle.
+type mdnsState struct {
+	enabled    bool
+	transports []mdns.Transport
+
+	mu       sync.Mutex
+	room     string        // current room ID for mDNS LAN discovery and off-relay admission
+	nodeName string        // current node name for mDNS peer tag
+	lanToken string        // mdns.LANAuthToken(room), empty when room is unknown
+	svc      *mdns.Service // mDNS LAN advertiser/listener (nil when disabled)
+}
+
+func (m *mdnsState) setRoom(room, nodeName string) {
+	room = strings.TrimSpace(room)
+	nodeName = strings.TrimSpace(nodeName)
+	m.mu.Lock()
+	m.room = room
+	m.nodeName = nodeName
+	m.lanToken = mdns.LANAuthToken(room)
+	m.mu.Unlock()
+}
+
+func (m *mdnsState) validLANToken(tok string, remote net.Addr) bool {
+	if tok == "" {
+		return false
+	}
+	m.mu.Lock()
+	want := m.lanToken
+	m.mu.Unlock()
+	if want == "" || len(tok) != len(want) {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(tok), []byte(want)) != 1 {
+		return false
+	}
+	return isLANRemoteAddr(remote)
+}
+
+func (m *mdnsState) setService(svc *mdns.Service) {
+	m.mu.Lock()
+	m.svc = svc
+	m.mu.Unlock()
+}
+
+func (m *mdnsState) service() *mdns.Service {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.svc
+}
+
+func (m *mdnsState) snapshot() (svc *mdns.Service, room, nodeName string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.svc, m.room, m.nodeName
+}
+
+func (m *mdnsState) close() {
+	if svc := m.service(); svc != nil {
+		_ = svc.Close()
+	}
+}
 
 // setRoom updates the node's room and name for mDNS LAN discovery and
 // room-scoped off-relay direct-link admission. Safe to call before or after
@@ -20,13 +84,7 @@ func (d *directLink) setRoom(room, nodeName string) {
 	if d == nil {
 		return
 	}
-	room = strings.TrimSpace(room)
-	nodeName = strings.TrimSpace(nodeName)
-	d.mu.Lock()
-	d.room = room
-	d.nodeName = nodeName
-	d.lanToken = mdns.LANAuthToken(room)
-	d.mu.Unlock()
+	d.mdns.setRoom(room, nodeName)
 	d.refreshMDNS()
 }
 
@@ -35,19 +93,10 @@ func (d *directLink) setRoom(room, nodeName string) {
 // address. Never weakens the relay-minted punch token path and never admits a
 // token outside the node's current room.
 func (d *directLink) validLANToken(tok string, remote net.Addr) bool {
-	if d == nil || tok == "" {
+	if d == nil {
 		return false
 	}
-	d.mu.Lock()
-	want := d.lanToken
-	d.mu.Unlock()
-	if want == "" || len(tok) != len(want) {
-		return false
-	}
-	if subtle.ConstantTimeCompare([]byte(tok), []byte(want)) != 1 {
-		return false
-	}
-	return isLANRemoteAddr(remote)
+	return d.mdns.validLANToken(tok, remote)
 }
 
 // isLANRemoteAddr reports whether remote is a non-public address (loopback,
@@ -94,20 +143,18 @@ func isLANRemoteAddr(remote net.Addr) bool {
 // startMDNS starts the node's mDNS advertiser/listener when enabled. A bind
 // failure is logged and non-fatal so the node keeps serving normally.
 func (d *directLink) startMDNS(ctx context.Context) {
-	if d == nil || !d.mdnsEnabled {
+	if d == nil || !d.mdns.enabled {
 		return
 	}
 	svc, err := mdns.New(mdns.Config{
 		Advertise:  true,
-		Transports: d.mdnsTransports,
+		Transports: d.mdns.transports,
 	})
 	if err != nil {
 		fmt.Fprintf(d.log, "tunn.sh: mdns: %v (LAN discovery disabled)\n", err)
 		return
 	}
-	d.mu.Lock()
-	d.mdnsSvc = svc
-	d.mu.Unlock()
+	d.mdns.setService(svc)
 	d.refreshMDNS()
 	svc.Run(ctx)
 }
@@ -120,10 +167,7 @@ func (d *directLink) reloadMDNS() {
 	if d == nil {
 		return
 	}
-	d.mu.Lock()
-	svc := d.mdnsSvc
-	d.mu.Unlock()
-	if svc != nil {
+	if svc := d.mdns.service(); svc != nil {
 		if err := svc.Reload(); err != nil {
 			fmt.Fprintf(d.log, "tunn.sh: mdns reload: %v\n", err)
 		}
@@ -137,11 +181,7 @@ func (d *directLink) refreshMDNS() {
 	if d == nil {
 		return
 	}
-	d.mu.Lock()
-	svc := d.mdnsSvc
-	room := d.room
-	name := d.nodeName
-	d.mu.Unlock()
+	svc, room, name := d.mdns.snapshot()
 	if svc == nil {
 		return
 	}

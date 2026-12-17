@@ -286,13 +286,13 @@ func Run(ctx context.Context, cfg Config) error {
 	direct := listenDirectWithExit(srv, cfg.Log, stunConfigFor(cfg), !cfg.NoRelay)
 	if direct != nil {
 		direct.status = status
-		direct.subscribeNetmon = cfg.hooks.netmon()
-		direct.mdnsEnabled = !cfg.NoMDNS && env.Bool("TUNN_MDNS", true)
+		direct.stun.subscribeNetmon = cfg.hooks.netmon()
+		direct.mdns.enabled = !cfg.NoMDNS && env.Bool("TUNN_MDNS", true)
 		if cfg.ExitServer != nil {
 			direct.exitSrv = cfg.ExitServer
 		}
 		if cfg.hooks != nil && len(cfg.hooks.mdnsTransports) > 0 {
-			direct.mdnsTransports = cfg.hooks.mdnsTransports
+			direct.mdns.transports = cfg.hooks.mdnsTransports
 		}
 		initRoom := strings.TrimSpace(cfg.Room)
 		if initRoom == "" {

@@ -128,9 +128,8 @@ func TestSpraySynthesizesNAT64AndSkipsUnroutableIPv6(t *testing.T) {
 			_ = pc.Close()
 		}()
 		dl := &directLink{
-			quicTr:    tr,
-			punchSeen: map[string]chan struct{}{},
-			closed:    make(chan struct{}),
+			quicTr: tr,
+			closed: make(chan struct{}),
 		}
 		defer close(dl.closed)
 
@@ -195,9 +194,8 @@ func TestSpraySynthesizesNAT64AndSkipsUnroutableIPv6(t *testing.T) {
 			_ = pc.Close()
 		}()
 		dl := &directLink{
-			quicTr:    tr,
-			punchSeen: map[string]chan struct{}{},
-			closed:    make(chan struct{}),
+			quicTr: tr,
+			closed: make(chan struct{}),
 		}
 		defer close(dl.closed)
 

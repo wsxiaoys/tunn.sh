@@ -51,27 +51,24 @@ func TestServePunchSymmetricCallerStrideNatlab(t *testing.T) {
 			log:            io.Discard,
 			pc:             nodeEP,
 			port:           int(nodeEP.PrivateAddr().Port()),
-			stunCh:         make(chan stun.Datagram, 32),
 			tokens:         newTokenTable(punchTokenTTL, punchTokenMax),
 			relays:         newRelayTable(relayBindLifetime, relaySteadyStateLifetime, relayMaxPairs),
-			punchSeen:      map[string]chan struct{}{},
-			punchPrflx:     map[string]proto.Candidate{},
 			prefaceTimeout: directPrefaceTimeout,
-			stun:           StunConfig{Primary: "off"},
 			closed:         make(chan struct{}),
-			// Keep the keepalive loop's network-change subscription in-process:
-			// the real netmon.Subscribe starts a process-wide watcher goroutine
-			// that is not tied to this context, which a synctest bubble cannot
-			// safely outlive. A never-signalled channel is equivalent here — the
-			// test exercises the punch/spray path, not netmon wakeups.
-			subscribeNetmon: func(context.Context) (<-chan netmon.Change, func()) {
-				return make(chan netmon.Change), func() {}
-			},
+		}
+		dl.stun.init(StunConfig{Primary: "off"})
+		// Keep the keepalive loop's network-change subscription in-process:
+		// the real netmon.Subscribe starts a process-wide watcher goroutine
+		// that is not tied to this context, which a synctest bubble cannot
+		// safely outlive. A never-signalled channel is equivalent here — the
+		// test exercises the punch/spray path, not netmon wakeups.
+		dl.stun.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
+			return make(chan netmon.Change), func() {}
 		}
 		if err := dl.startQUIC(nodeEP); err != nil {
 			t.Fatalf("startQUIC: %v", err)
 		}
-		dl.stunPC = stun.NewChanConn(dl.quicTr.WriteTo, dl.quicTr.Conn.LocalAddr, dl.stunCh, dl.closed)
+		dl.stun.pc = stun.NewChanConn(dl.quicTr.WriteTo, dl.quicTr.Conn.LocalAddr, dl.stun.ch, dl.closed)
 		srv.direct = dl
 		go dl.serve(ctx)
 		t.Cleanup(func() { _ = dl.Close() })

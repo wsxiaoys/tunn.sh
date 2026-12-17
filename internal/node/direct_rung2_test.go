@@ -373,10 +373,7 @@ func TestSprayBackoffFirstRetryFasterThanInterval(t *testing.T) {
 
 // sprayRegistered reports whether a spray for token is currently registered.
 func sprayRegistered(d *directLink, token string) bool {
-	d.punchMu.Lock()
-	defer d.punchMu.Unlock()
-	_, ok := d.punchSeen[token]
-	return ok
+	return d.punch.hasSpray(token)
 }
 
 // An empty token gets an explicit refusal rather than a link.
@@ -477,7 +474,7 @@ func TestStunBindThroughDemux(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	mapped, err := stun.Bind(ctx, dl.stunPC, stunPC.LocalAddr().(*net.UDPAddr))
+	mapped, err := stun.Bind(ctx, dl.stun.pc, stunPC.LocalAddr().(*net.UDPAddr))
 	if err != nil {
 		t.Fatalf("stun bind through demux: %v", err)
 	}
@@ -579,7 +576,7 @@ func TestNetmonPublishesCandidates(t *testing.T) {
 	defer dl.Close()
 
 	changes := make(chan netmon.Change, 1)
-	dl.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
+	dl.stun.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
 		return changes, func() {}
 	}
 
@@ -628,9 +625,9 @@ func TestKeepaliveLoopDisabledStunNeverRefreshes(t *testing.T) {
 	}
 	defer dl.Close()
 
-	dl.keepaliveInterval = 10 * time.Millisecond
+	dl.stun.keepaliveInterval = 10 * time.Millisecond
 	changes := make(chan netmon.Change, 1)
-	dl.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
+	dl.stun.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
 		return changes, func() {}
 	}
 
@@ -646,7 +643,7 @@ func TestKeepaliveLoopDisabledStunNeverRefreshes(t *testing.T) {
 	cancel()
 	<-done
 
-	if got := dl.stunRefreshCount.Load(); got != 0 {
+	if got := dl.stun.refreshCount.Load(); got != 0 {
 		t.Fatalf("stunRefreshCount = %d with STUN disabled, want 0", got)
 	}
 }

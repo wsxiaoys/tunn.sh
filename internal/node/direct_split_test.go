@@ -139,10 +139,7 @@ func TestHandleProbeLearnsPrflxAndReachesBack(t *testing.T) {
 	}
 
 	readPrflx := func(tok string) (proto.Candidate, bool) {
-		dl.punchMu.Lock()
-		defer dl.punchMu.Unlock()
-		c, ok := dl.punchPrflx[tok]
-		return c, ok
+		return dl.punch.getPrflx(tok)
 	}
 
 	got, ok := readPrflx("prflx-1")
@@ -209,9 +206,7 @@ func TestLearnPrflxBounded(t *testing.T) {
 		addr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 1), Port: 30000 + i}
 		dl.learnPrflx(tok, addr)
 	}
-	dl.punchMu.Lock()
-	n := len(dl.punchPrflx)
-	dl.punchMu.Unlock()
+	n := dl.punch.prflxLen()
 	if n > punchTokenMax {
 		t.Fatalf("len(punchPrflx) = %d, want <= %d", n, punchTokenMax)
 	}

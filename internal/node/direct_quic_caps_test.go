@@ -96,9 +96,7 @@ func TestVerifySourceAddressTriggersRetry(t *testing.T) {
 
 	// Rate limit of 0 with burst 0 forces VerifySourceAddress to return true
 	// on every incoming handshake, triggering a QUIC Retry round-trip.
-	dl.mu.Lock()
-	dl.verifyLimiter = rate.NewLimiter(0, 0)
-	dl.mu.Unlock()
+	dl.admission.setVerifyLimiter(rate.NewLimiter(0, 0))
 
 	tok := "retry-test-tok"
 	dl.tokens.add(tok)
@@ -151,9 +149,7 @@ func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 	srv := newInnerServer(key, "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 
-	dl.mu.Lock()
-	dl.maxUnauthHandshakes = 2
-	dl.mu.Unlock()
+	dl.admission.setMaxUnauth(2)
 
 	tok1 := "cap-tok-1"
 	tok2 := "cap-tok-2"
@@ -168,7 +164,7 @@ func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 	c2 := quicDial(t, dl, key, tok2, proto.DirectFlagDiag)
 
 	eventually(t, 2*time.Second, "unauthHandshakes == 2", func() bool {
-		return dl.unauthHandshakes.Load() == 2
+		return dl.admission.unauth.Load() == 2
 	})
 
 	// A 3rd concurrent unauthenticated handshake must be rejected by ConnContext.
@@ -200,7 +196,7 @@ func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 	}
 
 	eventually(t, 2*time.Second, "unauthHandshakes == 1 after c1 auth", func() bool {
-		return dl.unauthHandshakes.Load() == 1
+		return dl.admission.unauth.Load() == 1
 	})
 
 	// Now a 3rd connection must be admitted because c1 released its slot.
@@ -213,6 +209,6 @@ func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 	_ = c1.CloseWithError(0, "")
 
 	eventually(t, 2*time.Second, "unauthHandshakes == 0 after closing all conns", func() bool {
-		return dl.unauthHandshakes.Load() == 0
+		return dl.admission.unauth.Load() == 0
 	})
 }
