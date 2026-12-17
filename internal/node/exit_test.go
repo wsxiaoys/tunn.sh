@@ -20,6 +20,7 @@ import (
 
 	tunndial "tunn.sh/internal/dial"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
 )
 
@@ -239,12 +240,12 @@ func TestExitDirectEchoGuardRevocationAndDisabled(t *testing.T) {
 	}
 }
 
-func TestExitPeerRelayTCP(t *testing.T) {
+func TestExitRefusesPeerRelay(t *testing.T) {
 	t.Parallel()
 	echoAddr, stopEcho := startLocalTCPEcho(t)
 	defer stopEcho()
 
-	callerSigner, callerAuth := newTestCallerKey(t)
+	_, callerAuth := newTestCallerKey(t)
 
 	// Node R: in-room peer relay.
 	_, dlR, _, stopR := newTestDirectNode(t, "", nil)
@@ -274,7 +275,7 @@ func TestExitPeerRelayTCP(t *testing.T) {
 		RelayCands: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.port}},
 	})
 
-	// Bind and close a dead port for B's direct candidate so direct fails and peer-relay wins.
+	// Bind and close a dead port for B's direct candidate so direct fails.
 	deadPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -282,6 +283,8 @@ func TestExitPeerRelayTCP(t *testing.T) {
 	deadPort := deadPC.LocalAddr().(*net.UDPAddr).Port
 	_ = deadPC.Close()
 
+	// 1. Client: DialExitQUIC must never attempt peer-relay even when direct fails.
+	var relayCalled atomic.Bool
 	rt := &fakeExitRelayTransport{
 		punchFn: func(req proto.PunchReq) (proto.PunchResp, error) {
 			return proto.PunchResp{
@@ -291,6 +294,7 @@ func TestExitPeerRelayTCP(t *testing.T) {
 			}, nil
 		},
 		relayFn: func(req proto.RelayReq) (proto.RelayResp, error) {
+			relayCalled.Store(true)
 			return proto.RelayResp{
 				OK: true,
 				Relays: []proto.RelayOffer{{
@@ -305,57 +309,99 @@ func TestExitPeerRelayTCP(t *testing.T) {
 		},
 	}
 
-	dialCtx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelDial()
 	ec, err := tunndial.DialExitQUIC(dialCtx, tunndial.Config{
 		Target:          "exit-b.tunn",
 		StunPrimary:     "off",
 		HeadStart:       30 * time.Millisecond,
 		WanWindow:       30 * time.Millisecond,
-		PeerRelayWindow: 3 * time.Second,
+		PeerRelayWindow: 1 * time.Second,
 		RelayTransport:  rt,
 	})
-	// Cancel the dial context immediately after DialExitQUIC returns to prove
-	// initUDP(context.Background()) keeps the live peer-relay ExitConn alive!
-	cancelDial()
-	if err != nil {
-		t.Fatalf("DialExitQUIC(peer-relay): %v", err)
+	if err == nil {
+		_ = ec.Close()
+		t.Fatal("DialExitQUIC succeeded over peer-relay, want error")
 	}
-	defer ec.Close()
+	if relayCalled.Load() {
+		t.Fatal("DialExitQUIC called peer-relay signaling, want direct-only")
+	}
+	if rt.called.Load() {
+		t.Fatal("DialExitQUIC called central TCP relay fallback")
+	}
 
-	if ec.PathKind != "peer-relay" {
-		t.Fatalf("PathKind = %q, want peer-relay", ec.PathKind)
+	// 2. Server (listener/ALPN): dialing DirectALPNExit over Geneve peer-relay
+	// must be refused by B's relayLn TLS handshake.
+	cpc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cpc.Close()
+	cClosed := make(chan struct{})
+	defer close(cClosed)
+	writeTo := func(b []byte, dst net.Addr) (int, error) {
+		return cpc.WriteTo(b, dst)
+	}
+	gpc := geneve.NewPacketConn(writeTo, cpc.LocalAddr, cClosed)
+	defer gpc.Close()
+	binder := geneve.NewBinder(writeTo, cClosed)
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			n, from, err := cpc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			et, v, ok := proto.ParseGeneveHeader(buf[:n])
+			if !ok {
+				continue
+			}
+			payload := buf[proto.GeneveHeaderLen:n]
+			switch et {
+			case proto.GeneveProtoControl:
+				binder.HandleControl(v, from, payload)
+			case proto.GeneveProtoQUIC:
+				if ap, ok := geneve.UDPAddrPort(from); ok {
+					gpc.Deliver(v, ap, payload)
+				}
+			}
+		}
+	}()
+
+	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.port}
+	bindCtx, cancelBind := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelBind()
+	if err := binder.Bind(bindCtx, relayAddr, vni, callerToken, true); err != nil {
+		t.Fatalf("caller Geneve Bind: %v", err)
 	}
 
-	sessCtx, cancelSess := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelSess()
-	signers := func(context.Context) ([]ssh.Signer, func(), error) {
-		return []ssh.Signer{callerSigner}, func() {}, nil
+	gtr := &quic.Transport{Conn: gpc}
+	defer gtr.Close()
+	ap, _ := geneve.UDPAddrPort(relayAddr)
+	gaddr := geneve.NewAddr(ap, vni)
+	gCtx, cancelG := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelG()
+	if gc, err := gtr.Dial(gCtx, gaddr, &tls.Config{
+		InsecureSkipVerify:     true,
+		NextProtos:             []string{proto.DirectALPNExit},
+		MinVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: true,
+		ServerName:             proto.EncodeDirectSNI(punchToken, 0),
+	}, relayQUICListenerConfig()); err == nil {
+		_ = gc.CloseWithError(0, "")
+		t.Fatal("DirectALPNExit over Geneve peer-relay succeeded, want TLS/ALPN refusal")
 	}
-	sess, err := exit.DialSession(sessCtx, ec.Conn, nil, signers)
-	if err != nil {
-		t.Fatalf("DialSession(peer-relay): %v", err)
-	}
-	defer sess.Close()
 
-	c, err := sess.DialTCP(sessCtx, "93.184.216.34", 443)
-	if err != nil {
-		t.Fatalf("DialTCP(peer-relay): %v", err)
+	// 3. Server (handleExitQUIC defense-in-depth): pathKind == "peer-relay"
+	// returns immediately without consuming the punch token.
+	directTok := "exit-handle-peer-relay-reject-tok"
+	dlB.tokens.add(directTok)
+	dlB.handleExitQUIC(context.Background(), nil, quic.ConnectionState{
+		TLS: tls.ConnectionState{ServerName: proto.EncodeDirectSNI(directTok, 0)},
+	}, "peer-relay")
+	if !dlB.tokens.valid(directTok) {
+		t.Fatal("handleExitQUIC(peer-relay) consumed punch token instead of returning immediately")
 	}
-	msg := []byte("hello over geneve peer-relay exit")
-	if _, err := c.Write(msg); err != nil {
-		t.Fatalf("Write: %v", err)
-	}
-	if cw, ok := c.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-	}
-	got, err := io.ReadAll(c)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
-	if !bytes.Equal(got, msg) {
-		t.Fatalf("echo = %q, want %q", got, msg)
-	}
-	_ = c.Close()
 }
 
 func TestDirectALPN3RefusesSecondStream(t *testing.T) {

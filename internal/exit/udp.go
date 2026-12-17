@@ -23,10 +23,6 @@ const (
 	// on direct and direct-wan paths (below the 1200B QUIC packet size).
 	DefaultUDPMaxDatagramDirect = 1140
 
-	// DefaultUDPMaxDatagramPeerRelay is the initial max QUIC datagram payload size
-	// on Geneve peer-relay paths (accounts for the 8B Geneve header + QUIC overhead).
-	DefaultUDPMaxDatagramPeerRelay = 1080
-
 	// DefaultUDPIdleTimeout is how long an idle UDP NAT session is kept on the node.
 	DefaultUDPIdleTimeout = 60 * time.Second
 
@@ -67,11 +63,8 @@ var (
 )
 
 // InitialMaxDatagramSize returns the conservative starting max QUIC datagram
-// payload size for the given dial PathKind ("peer-relay" -> 1080, otherwise 1140).
-func InitialMaxDatagramSize(pathKind string) int {
-	if pathKind == "peer-relay" {
-		return DefaultUDPMaxDatagramPeerRelay
-	}
+// payload size for the given dial PathKind (direct / direct-wan -> 1140).
+func InitialMaxDatagramSize(_ string) int {
 	return DefaultUDPMaxDatagramDirect
 }
 

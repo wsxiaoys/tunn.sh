@@ -48,9 +48,8 @@ type ServeOptions struct {
 	// succeeds (used by the node to release unauthSlot).
 	OnAuthSuccess func()
 
-	// PathKind identifies the QUIC path ("direct", "direct-wan", or "peer-relay")
-	// so UDP reply fragmentation starts at the appropriate conservative MTU
-	// (1140 on direct/direct-wan, 1080 on Geneve peer-relay).
+	// PathKind identifies the QUIC path ("direct" or "direct-wan") so UDP reply
+	// fragmentation starts at the conservative direct MTU (1140).
 	PathKind string
 
 	// MaxDatagramSize optionally overrides the initial max QUIC datagram payload

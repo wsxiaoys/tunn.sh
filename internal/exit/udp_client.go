@@ -114,7 +114,7 @@ func (u *UDPSession) Close() error {
 }
 
 // SetPathKind configures the initial max QUIC datagram payload size for UDP
-// sending based on the dial PathKind ("peer-relay" -> 1080, otherwise 1140).
+// sending based on the dial PathKind (direct / direct-wan -> 1140).
 func (s *Session) SetPathKind(pathKind string) {
 	s.udpSender.SetPathKind(pathKind)
 }

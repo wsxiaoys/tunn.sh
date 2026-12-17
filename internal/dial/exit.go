@@ -18,9 +18,9 @@ type exitTransport struct {
 }
 
 // ExitConn owns a live DirectALPNExit ("tunn-exit/1") QUIC connection
-// together with its underlying UDP/QUIC transports (direct and Geneve
-// peer-relay). Callers must invoke Close when finished so all sockets,
-// transports, and reader goroutines are torn down cleanly.
+// together with its underlying direct UDP/QUIC transports. Callers must invoke
+// Close when finished so all sockets, transports, and reader goroutines are
+// torn down cleanly.
 type ExitConn struct {
 	Conn     *quic.Conn
 	PathKind string
@@ -119,10 +119,11 @@ func (e *ExitConn) Close() error {
 }
 
 // DialExitQUIC establishes a strictly QUIC-only DirectALPNExit connection to
-// cfg.Target over direct, direct-wan, or in-room peer-relay paths.
+// cfg.Target over direct or direct-wan paths only.
 //
-// It never falls back to the central TCP relay, never uses internal/resume,
-// and bypasses DirectALPN3 warm-LAN, mDNS, and TLS session-ticket paths.
+// It never falls back to the central TCP relay, never uses in-room peer-relay,
+// never uses internal/resume, and bypasses DirectALPN3 warm-LAN, mDNS, and TLS
+// session-ticket paths.
 func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
@@ -142,9 +143,9 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 		udpTransport: udpTransport{newSocket: cfg.newSocket, hasPublicV6: cfg.hasPublicV6, hasLocalV6: cfg.hasLocalV6},
 	}
 
-	// Pass context.Background() (not the bounded dial ctx) to initUDP so
-	// canceling the dial context does not kill readNonQUIC / genevePC.Deliver
-	// on a live peer-relay *ExitConn.
+	// Pass context.Background() (not the bounded dial ctx) to initUDP so the
+	// underlying UDP bundle's lifetime is bound to ExitConn.Close() rather than
+	// the dial timeout.
 	if err := r.initUDP(context.Background(), &r.waiter); err != nil {
 		return nil, err
 	}
@@ -172,7 +173,7 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 
 	w, _, err := r.runRace(ctx, p, raceOpts{
 		allowRelay:     false,
-		allowPeerRelay: true,
+		allowPeerRelay: false,
 	})
 	if err != nil {
 		return nil, err

@@ -67,6 +67,11 @@ type MixedConfig struct {
 	// *.tunn non-CONNECT HTTP requests to it (supporting http.Hijacker for
 	// upgrades) so Host-header rewriting and rejection prompts are preserved.
 	TunnHTTPHandler http.Handler
+	// DirectDial optionally overrides local direct TCP dialing used when
+	// bypassing the exit tunnel for connections targeting the active exit
+	// node's own public IP (preventing hairpinning on NAT/EIP cloud VMs).
+	// Defaults to (&net.Dialer{}).DialContext.
+	DirectDial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// UDPIdleTimeout bounds how long an idle SOCKS5 UDP ASSOCIATE session is
 	// kept before being reclaimed. Defaults to DefaultUDPIdleTimeout (60s).
 	UDPIdleTimeout time.Duration
@@ -407,6 +412,42 @@ func (s *MixedServer) isSelfTarget(host string, port uint16) bool {
 	return err == nil && ip.Unmap().IsLoopback()
 }
 
+func (s *MixedServer) directDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if s.cfg.DirectDial != nil {
+		return s.cfg.DirectDial(ctx, network, addr)
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, network, addr)
+}
+
+// exitSelfIPBypass reports whether host is a public IP literal matching the
+// active exit node's own remote IP. Bypassing such connections locally avoids
+// hairpinning through the exit node (which fails on NAT/EIP cloud VMs) while
+// preserving socks5h zero-DNS-leak semantics (domain names are never resolved
+// locally) and never bypassing private/loopback IPs.
+func (s *MixedServer) exitSelfIPBypass(host string) (netip.Addr, bool) {
+	h := strings.TrimSpace(host)
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	ip, err := netip.ParseAddr(h)
+	if err != nil || ip.Zone() != "" {
+		return netip.Addr{}, false
+	}
+	ip = ip.Unmap()
+	if !IsAllowedExitIP(ip) {
+		return netip.Addr{}, false
+	}
+	exitIP := s.cfg.Client.RemoteIP()
+	if !exitIP.IsValid() || exitIP.Zone() != "" {
+		return netip.Addr{}, false
+	}
+	if ip != exitIP.Unmap() {
+		return netip.Addr{}, false
+	}
+	return ip, true
+}
+
 func (s *MixedServer) dialTarget(ctx context.Context, host string, port uint16) (net.Conn, error) {
 	if node, ok := parseTunnHost(host); ok {
 		if s.cfg.DialTunn == nil {
@@ -416,6 +457,9 @@ func (s *MixedServer) dialTarget(ctx context.Context, host string, port uint16) 
 	}
 	if s.isSelfTarget(host, port) {
 		return nil, ErrAddrNotAllowed
+	}
+	if ip, ok := s.exitSelfIPBypass(host); ok {
+		return s.directDial(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
 	}
 	return s.cfg.Client.DialTCP(ctx, host, port)
 }

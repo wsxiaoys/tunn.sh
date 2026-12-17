@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"runtime"
@@ -76,6 +77,40 @@ func (w *exitConnSession) OpenUDPSession() (exit.ExitUDPSession, error) {
 	return w.sess.OpenUDP()
 }
 
+func netAddrIP(addr net.Addr) netip.Addr {
+	if addr == nil {
+		return netip.Addr{}
+	}
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		if a != nil && a.Zone == "" {
+			if ip, ok := netip.AddrFromSlice(a.IP); ok {
+				return ip.Unmap()
+			}
+		}
+	case *net.TCPAddr:
+		if a != nil && a.Zone == "" {
+			if ip, ok := netip.AddrFromSlice(a.IP); ok {
+				return ip.Unmap()
+			}
+		}
+	default:
+		if host, _, err := net.SplitHostPort(addr.String()); err == nil {
+			if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
+				return ip.Unmap()
+			}
+		}
+	}
+	return netip.Addr{}
+}
+
+func (w *exitConnSession) RemoteIP() netip.Addr {
+	if w == nil || w.ec == nil || w.ec.Conn == nil {
+		return netip.Addr{}
+	}
+	return netAddrIP(w.ec.Conn.RemoteAddr())
+}
+
 func (w *exitConnSession) Close() error {
 	serr := w.sess.Close()
 	cerr := w.ec.Close()
@@ -129,9 +164,9 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 			}),
 		})
 		if err != nil {
-			// When all direct / direct-wan / peer-relay QUIC candidates fail
-			// (noPathError), surface ErrUDPBlocked so exit.Client reports
-			// StatusUDPBlocked ("UDP blocked").
+			// When all direct / direct-wan QUIC candidates fail (noPathError),
+			// surface ErrUDPBlocked so exit.Client reports StatusUDPBlocked
+			// ("UDP blocked").
 			if strings.Contains(err.Error(), "no path to ") {
 				return exit.DialResult{}, fmt.Errorf("%w: %v", exit.ErrUDPBlocked, err)
 			}
@@ -163,6 +198,7 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 		return exit.DialResult{
 			Session:  &exitConnSession{sess: sess, ec: ec, releaseRoam: releaseRoam},
 			PathKind: ec.PathKind,
+			RemoteIP: netAddrIP(ec.Conn.RemoteAddr()),
 		}, nil
 	}
 }

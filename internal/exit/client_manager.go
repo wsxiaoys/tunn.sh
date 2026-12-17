@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -20,7 +21,6 @@ const (
 	StatusIdle       Status = "idle"
 	StatusDirect     Status = "direct"
 	StatusDirectWAN  Status = "direct-wan"
-	StatusPeerRelay  Status = "peer-relay"
 	StatusUDPBlocked Status = "UDP blocked"
 )
 
@@ -33,8 +33,6 @@ func StatusFromPathKind(kind string) Status {
 		return StatusDirect
 	case string(StatusDirectWAN):
 		return StatusDirectWAN
-	case string(StatusPeerRelay):
-		return StatusPeerRelay
 	case string(StatusUDPBlocked):
 		return StatusUDPBlocked
 	default:
@@ -74,10 +72,17 @@ type ExitSession interface {
 	Close() error
 }
 
+// remoteIPProvider is an optional interface implemented by ExitSession
+// wrappers that can report the live remote IP of the underlying QUIC transport.
+type remoteIPProvider interface {
+	RemoteIP() netip.Addr
+}
+
 // DialResult is returned by DialFunc when establishing a transport to an exit node.
 type DialResult struct {
 	Session  ExitSession
 	PathKind string
+	RemoteIP netip.Addr
 }
 
 // DialFunc establishes an authenticated exit session to node.
@@ -121,6 +126,7 @@ type Client struct {
 	gen           uint64
 	node          ExitNode
 	sess          ExitSession
+	remoteIP      netip.Addr
 	status        Status
 	lastErr       error
 	lastActive    time.Time
@@ -191,6 +197,52 @@ func (c *Client) SelectedNode() ExitNode {
 	return c.node
 }
 
+func normalizeRemoteIP(ip netip.Addr) netip.Addr {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return netip.Addr{}
+	}
+	return ip.Unmap()
+}
+
+func resolveDialRemoteIP(res DialResult) netip.Addr {
+	if res.Session != nil {
+		if p, ok := res.Session.(remoteIPProvider); ok {
+			if ip := normalizeRemoteIP(p.RemoteIP()); ip.IsValid() {
+				return ip
+			}
+		}
+	}
+	return normalizeRemoteIP(res.RemoteIP)
+}
+
+// RemoteIP returns the active (or last known for the currently selected node)
+// remote IP of the exit transport, unmapped. Returns an invalid netip.Addr
+// when no node is selected or no remote IP is known.
+func (c *Client) RemoteIP() netip.Addr {
+	c.mu.Lock()
+	if c.closed || c.node.Name == "" {
+		c.mu.Unlock()
+		return netip.Addr{}
+	}
+	sess := c.sess
+	cached := c.remoteIP
+	c.mu.Unlock()
+
+	if sess != nil {
+		if p, ok := sess.(remoteIPProvider); ok {
+			if live := normalizeRemoteIP(p.RemoteIP()); live.IsValid() {
+				c.mu.Lock()
+				if !c.closed && c.sess == sess {
+					c.remoteIP = live
+				}
+				c.mu.Unlock()
+				return live
+			}
+		}
+	}
+	return cached
+}
+
 // State returns a consistent snapshot of the selected node, status, and last error.
 func (c *Client) State() ClientState {
 	c.mu.Lock()
@@ -227,6 +279,9 @@ func (c *Client) Select(ctx context.Context, node ExitNode) (Status, error) {
 	}
 	c.gen++
 	myGen := c.gen
+	if c.node != node {
+		c.remoteIP = netip.Addr{}
+	}
 	c.node = node
 	oldSess := c.sess
 	c.sess = nil
@@ -243,6 +298,10 @@ func (c *Client) Select(ctx context.Context, node ExitNode) (Status, error) {
 	}
 
 	res, err := c.dialFn(ctx, node)
+	var dialRemoteIP netip.Addr
+	if err == nil && res.Session != nil {
+		dialRemoteIP = resolveDialRemoteIP(res)
+	}
 
 	c.mu.Lock()
 	close(waitCh)
@@ -280,6 +339,7 @@ func (c *Client) Select(ctx context.Context, node ExitNode) (Status, error) {
 	}
 
 	c.sess = res.Session
+	c.remoteIP = dialRemoteIP
 	c.status = StatusFromPathKind(res.PathKind)
 	c.lastActive = c.now()
 	c.lastErr = nil
@@ -297,6 +357,7 @@ func (c *Client) Clear() {
 	c.node = ExitNode{}
 	oldSess := c.sess
 	c.sess = nil
+	c.remoteIP = netip.Addr{}
 	c.activeStreams = 0
 	c.status = StatusIdle
 	c.lastErr = nil
@@ -400,6 +461,10 @@ func (c *Client) acquireSession(ctx context.Context) (ExitSession, uint64, error
 		c.mu.Unlock()
 
 		res, err := c.dialFn(ctx, node)
+		var dialRemoteIP netip.Addr
+		if err == nil && res.Session != nil {
+			dialRemoteIP = resolveDialRemoteIP(res)
+		}
 
 		c.mu.Lock()
 		close(waitCh)
@@ -436,6 +501,9 @@ func (c *Client) acquireSession(ctx context.Context) (ExitSession, uint64, error
 		}
 
 		c.sess = res.Session
+		if dialRemoteIP.IsValid() {
+			c.remoteIP = dialRemoteIP
+		}
 		c.status = StatusFromPathKind(res.PathKind)
 		c.lastActive = c.now()
 		c.lastErr = nil
@@ -581,6 +649,7 @@ func (c *Client) Close() error {
 	c.closed = true
 	c.gen++
 	c.node = ExitNode{}
+	c.remoteIP = netip.Addr{}
 	c.status = StatusIdle
 	c.activeStreams = 0
 	oldSess := c.sess
