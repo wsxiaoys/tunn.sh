@@ -73,7 +73,19 @@ const (
 	// persistent upstream that cannot authenticate would otherwise respawn ssh
 	// in a tight loop.
 	defaultSignalReconnectDelay = 5 * time.Second
+	// signalOpRetire is a local-only op handled by the `tunn _signal` proxy
+	// (never forwarded to the relay). It asks the proxy to tear down if it was
+	// started before the cutoff carried in signalRetireReq.
+	signalOpRetire = "retire"
+	// signalRetireTimeout bounds the best-effort local Unix socket IPC for
+	// signalClient.retire so RetireStalePool never stalls.
+	signalRetireTimeout = 250 * time.Millisecond
 )
+
+// signalRetireReq is the JSON payload for the local-only signalOpRetire op.
+type signalRetireReq struct {
+	Before time.Time `json:"before"`
+}
 
 // ── paths ───────────────────────────────────────────────────────────────────
 
@@ -318,6 +330,52 @@ func signalRoundTrip(ctx context.Context, sock string, req proto.SignalReq) (pro
 	return resp, nil
 }
 
+// retire asks an existing warm signal proxy for relay to tear down if it
+// predates before (or unconditionally when before is zero). It never spawns a
+// replacement proxy and ignores all errors.
+func (c signalClient) retire(relay string, before time.Time) {
+	if relay == "" {
+		return
+	}
+	sock := c.socketPath(relay)
+	fi, err := os.Stat(sock)
+	if err != nil {
+		return
+	}
+	if !before.IsZero() && !fi.ModTime().Before(before) {
+		return
+	}
+	raw, err := signalPayload(signalRetireReq{Before: before})
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), signalRetireTimeout)
+	defer cancel()
+	req := proto.SignalReq{ID: 1, Op: signalOpRetire, Payload: raw}
+	if _, err := signalRoundTrip(ctx, sock, req); err != nil {
+		return
+	}
+	// Wait until the retired proxy has actually closed its listener (plain
+	// `_signal`) or has been replaced by a fresh socket (persistent
+	// supervisor), so the next request cannot race back onto the dying proxy.
+	// A fresh socket gets a new inode; if the old one is gone or refuses
+	// connections we are done.
+	for {
+		cur, err := os.Stat(sock)
+		if err != nil || !os.SameFile(fi, cur) {
+			return
+		}
+		if !signalDialable(sock) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+}
+
 // WarmSignal ensures the detached signal proxy for relay is running, best
 // effort, and returns. It is what `tunn _signal --warm` and the installers call
 // so the very first resolve/punch after setup is warm.
@@ -328,6 +386,9 @@ func WarmSignal(ctx context.Context, relay string) error {
 func (c signalClient) warm(ctx context.Context, relay string) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	sock := c.socketPath(relay)
 	if signalDialable(sock) {
@@ -353,6 +414,9 @@ func spawnSignalProxy(ctx context.Context, relay, sock string) error {
 // concurrent spawner may have won), clears a stale socket file, and launches
 // the child in its own session with stdio on /dev/null.
 func (c signalClient) spawn(ctx context.Context, relay, sock string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if _, err := c.ensureDir(); err != nil {
 		return err
 	}
@@ -511,6 +575,12 @@ var ErrSignalIdle = errors.New("signal: idle timeout")
 // transparently respawns a fresh proxy.
 var ErrSignalNetChanged = errors.New("signal: network changed")
 
+// ErrSignalRetired is the reason RunSignalProxy returns when a local caller
+// retires the proxy via signalOpRetire (e.g. after a transport drop or network
+// roam). Like ErrSignalNetChanged, it is a clean teardown so the next call
+// spawns a fresh proxy and RunSignalProxyPersistent rebuilds immediately.
+var ErrSignalRetired = errors.New("signal: retired")
+
 // RunSignalProxy runs the `tunn _signal` proxy: it binds the Unix socket
 // immediately (so a caller can connect within milliseconds), starts one
 // persistent `ssh -T <relay> signal` child, and multiplexes local callers'
@@ -607,15 +677,19 @@ func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if errors.Is(err, ErrSignalNetChanged) {
-			// The upstream was torn down on purpose: a host wake or an
-			// interface switch left the persistent stream half-open, so the
+		if errors.Is(err, ErrSignalNetChanged) || errors.Is(err, ErrSignalRetired) {
+			// The upstream was torn down on purpose: a host wake, interface
+			// switch, or local retire left the persistent stream stale, so the
 			// callers want a fresh one right away. Rebuild with no delay
 			// instead of leaving the socket cold for reconnectDelay
 			// just as the user resumes working. Loop back and let the
 			// top-of-loop ctx.Err() check end a cancelled context cleanly.
 			if cfg.Log != nil {
-				fmt.Fprintf(cfg.Log, "signal: network changed; rebuilding upstream now\n")
+				if errors.Is(err, ErrSignalRetired) {
+					fmt.Fprintf(cfg.Log, "signal: retired; rebuilding upstream now\n")
+				} else {
+					fmt.Fprintf(cfg.Log, "signal: network changed; rebuilding upstream now\n")
+				}
 			}
 			continue
 		}
@@ -744,9 +818,10 @@ type pendingSignal struct {
 
 // signalMux multiplexes local caller connections onto one upstream stream.
 type signalMux struct {
-	ln   net.Listener
-	up   signalUpstream
-	idle time.Duration
+	ln      net.Listener
+	up      signalUpstream
+	idle    time.Duration
+	started time.Time
 
 	mu        sync.Mutex
 	stopped   bool
@@ -774,6 +849,7 @@ func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idl
 		ln:      ln,
 		up:      up,
 		idle:    idle,
+		started: time.Now(),
 		conns:   map[*signalClientConn]struct{}{},
 		pending: map[uint64]pendingSignal{},
 		done:    make(chan struct{}),
@@ -922,6 +998,19 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 		var req proto.SignalReq
 		if err := proto.ReadSignalReq(br, &req); err != nil {
 			return
+		}
+		if req.Op == signalOpRetire {
+			var rreq signalRetireReq
+			if len(req.Payload) > 0 {
+				_ = json.Unmarshal(req.Payload, &rreq)
+			}
+			stale := p.started.IsZero() || rreq.Before.IsZero() || p.started.Before(rreq.Before)
+			_ = c.writeResp(proto.SignalResp{ID: req.ID, OK: true})
+			if stale {
+				p.stop(ErrSignalRetired)
+				return
+			}
+			continue
 		}
 		local := req.ID
 		p.mu.Lock()

@@ -71,6 +71,7 @@ type Transport struct {
 	proxyMu            sync.Mutex
 	lazyProxy          bool
 	proxyResolved      bool
+	proxyResolvedAt    time.Time
 	proxyEverResolved  bool
 	proxyGen           uint64
 	proxyCmd           string
@@ -128,17 +129,19 @@ func (t *Transport) readinessTimeout() time.Duration {
 func (t *Transport) SetResumeFallback(v bool) { t.resumeFallback.Store(v) }
 
 // RetireStalePool invalidates the cached :22 vs :443 ProxyCommand decision and
-// marks the shared ControlMaster for reset on a transport drop / network roam
-// so the next actual relay dial re-probes reachability and tears down any
-// pre-roam ControlMaster (even when :22 remains reachable on the new network).
-// Does no network I/O here so a roam onto a LAN path is never stalled by a :22
-// blackhole.
-func (t *Transport) RetireStalePool(time.Time) {
+// marks the shared ControlMaster for reset when before is zero or the cached
+// decision does not postdate before, and asks any stale warm `_signal` proxy
+// for this relay/identity to retire. Does no TCP :22 probing here so a roam
+// onto a LAN path is never stalled by a :22 blackhole.
+func (t *Transport) RetireStalePool(before time.Time) {
 	t.proxyMu.Lock()
-	t.proxyResolved = false
-	t.proxyGen++
-	t.resetControlMaster = true
+	if before.IsZero() || !t.proxyResolvedAt.After(before) {
+		t.proxyResolved = false
+		t.proxyGen++
+		t.resetControlMaster = true
+	}
 	t.proxyMu.Unlock()
+	t.signal.retire(t.relay, before)
 }
 
 func (t *Transport) resolveProxyCmd(ctx context.Context) string {
@@ -174,25 +177,61 @@ func (t *Transport) resolveProxyCmd(ctx context.Context) string {
 		}
 		t.proxyCmd = pc
 		t.proxyResolved = true
+		t.proxyResolvedAt = time.Now()
 		t.proxyEverResolved = true
 		t.proxyMu.Unlock()
 		return pc
 	}
 }
 
-// StartPunch begins the punch signaling channel, deferring the exchange to the
-// warm `_signal` proxy.
+// errPunchClosed is returned by a signalRelayPunch used after Close.
+var errPunchClosed = errors.New("tunn.sh: relay punch closed before use")
+
+// StartPunch begins the punch signaling channel, warming the `_signal` proxy
+// in the background so the caller can overlap proxy setup with local STUN
+// gather. Any setup error surfaces verbatim from Exchange.
 func (t *Transport) StartPunch(ctx context.Context) (link.RelayPunch, error) {
-	return &signalRelayPunch{t: t, ctx: ctx}, nil
+	sctx, cancel := context.WithCancel(ctx)
+	p := &signalRelayPunch{
+		t:      t,
+		ctx:    sctx,
+		cancel: cancel,
+		ready:  make(chan struct{}),
+	}
+	go func() {
+		err := t.signal.warm(sctx, t.relay)
+		p.mu.Lock()
+		p.warmErr = err
+		p.mu.Unlock()
+		close(p.ready)
+	}()
+	return p, nil
 }
 
-// signalRelayPunch is a punch channel served by the signal proxy.
+// signalRelayPunch is a punch channel served by the signal proxy whose warm
+// proxy setup runs in the background.
 type signalRelayPunch struct {
-	t   *Transport
-	ctx context.Context
+	t      *Transport
+	ctx    context.Context
+	cancel context.CancelFunc
+	ready  chan struct{}
+
+	mu      sync.Mutex
+	warmErr error
+	closed  bool
 }
 
 func (p *signalRelayPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
+	<-p.ready
+	p.mu.Lock()
+	warmErr, closed := p.warmErr, p.closed
+	p.mu.Unlock()
+	if closed {
+		return link.PunchResp{}, errPunchClosed
+	}
+	if warmErr != nil {
+		return link.PunchResp{}, warmErr
+	}
 	ctx, cancel := context.WithTimeout(p.ctx, link.PunchTimeout)
 	defer cancel()
 	resp, err := p.t.signal.request(ctx, p.t.relay, proto.SignalOpPunch, p.t.target, req)
@@ -209,7 +248,14 @@ func (p *signalRelayPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
 	return out, nil
 }
 
-func (p *signalRelayPunch) Close() error { return nil }
+func (p *signalRelayPunch) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	p.cancel()
+	<-p.ready
+	return nil
+}
 
 // Relay runs the in-room peer-relay signaling over the warm `_signal` proxy.
 func (t *Transport) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {

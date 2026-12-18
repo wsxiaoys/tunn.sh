@@ -2887,3 +2887,162 @@ func TestRelayPoolRetireStalePoolCutoff(t *testing.T) {
 		t.Fatalf("fresh pooled conn state: retired=%v closed=%v, want false/false", freshRetired, freshClosed)
 	}
 }
+
+// TestRelayPoolKeepAliveSendsGlobalRequests verifies that a pooled relay
+// connection periodically sends "keepalive@openssh.com" global requests and
+// stays healthy in the pool when the server replies.
+func TestRelayPoolKeepAliveSendsGlobalRequests(t *testing.T) {
+	t.Parallel()
+	kaSeen := make(chan struct{}, 8)
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onGlobalRequest: func(_ int32, req *ssh.Request) {
+			if req.Type == "keepalive@openssh.com" {
+				if req.WantReply {
+					_ = req.Reply(true, nil)
+				}
+				select {
+				case kaSeen <- struct{}{}:
+				default:
+				}
+				return
+			}
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+		},
+	})
+
+	pool := &RelayPool{
+		keepAliveInterval: 20 * time.Millisecond,
+		keepAliveTimeout:  200 * time.Millisecond,
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	cfg := srv.cfg(t, pool)
+	key := relayPoolKey(cfg)
+	rc, err := pool.get(context.Background(), cfg, key)
+	if err != nil {
+		t.Fatalf("pool.get: %v", err)
+	}
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-kaSeen:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for keepalive@openssh.com #%d", i+1)
+		}
+	}
+	if pool.cached(key) != rc {
+		t.Fatal("healthy pooled conn was unexpectedly evicted during keepalive")
+	}
+}
+
+// TestRelayPoolKeepAliveDetectsDeadIdleConnAndRedials verifies that when an
+// idle pooled connection is severed, keepalive detects the dead connection,
+// drops it from the pool, and a subsequent operation dials a fresh connection.
+func TestRelayPoolKeepAliveDetectsDeadIdleConnAndRedials(t *testing.T) {
+	t.Parallel()
+	kaSeen := make(chan struct{}, 16)
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onGlobalRequest: func(_ int32, req *ssh.Request) {
+			if req.Type == "keepalive@openssh.com" {
+				if req.WantReply {
+					_ = req.Reply(true, nil)
+				}
+				select {
+				case kaSeen <- struct{}{}:
+				default:
+				}
+				return
+			}
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+		},
+	})
+	proxy := startKillableProxy(t, srv.addr)
+
+	pool := &RelayPool{
+		keepAliveInterval: 20 * time.Millisecond,
+		keepAliveTimeout:  200 * time.Millisecond,
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	cfg := srv.cfg(t, pool)
+	cfg.Relay = proxy.addr
+	key := relayPoolKey(cfg)
+
+	rc1, err := pool.get(context.Background(), cfg, key)
+	if err != nil {
+		t.Fatalf("initial pool.get: %v", err)
+	}
+
+	select {
+	case <-kaSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial keepalive traffic")
+	}
+
+	// Sever the idle TCP connection and verify keepalive drops the pooled entry.
+	proxy.killAll()
+	eventually(t, 2*time.Second, "dead pooled conn to be dropped", func() bool {
+		return pool.cached(key) == nil
+	})
+
+	// Subsequent get must re-dial a fresh connection and succeed.
+	rc2, err := pool.get(context.Background(), cfg, key)
+	if err != nil {
+		t.Fatalf("post-drop pool.get: %v", err)
+	}
+	if rc2 == rc1 {
+		t.Fatal("post-drop pool.get returned the dead connection")
+	}
+	if got := proxy.connTotal(); got < 2 {
+		t.Fatalf("proxy.connTotal() = %d, want >= 2", got)
+	}
+}
+
+// TestRelayPoolKeepAliveTimeoutDropsHungConn verifies that a keepalive request
+// that receives no reply within keepAliveTimeout declares the connection dead
+// and drops it from the pool.
+func TestRelayPoolKeepAliveTimeoutDropsHungConn(t *testing.T) {
+	t.Parallel()
+	kaSeen := make(chan struct{}, 8)
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onGlobalRequest: func(_ int32, req *ssh.Request) {
+			if req.Type == "keepalive@openssh.com" {
+				// Intentionally never reply to simulate a blackholed peer.
+				select {
+				case kaSeen <- struct{}{}:
+				default:
+				}
+				return
+			}
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+		},
+	})
+
+	pool := &RelayPool{
+		keepAliveInterval: 20 * time.Millisecond,
+		keepAliveTimeout:  50 * time.Millisecond,
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	cfg := srv.cfg(t, pool)
+	key := relayPoolKey(cfg)
+	if _, err := pool.get(context.Background(), cfg, key); err != nil {
+		t.Fatalf("pool.get: %v", err)
+	}
+
+	select {
+	case <-kaSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for keepalive@openssh.com")
+	}
+
+	eventually(t, 2*time.Second, "hung pooled conn to be dropped on keepalive timeout", func() bool {
+		return pool.cached(key) == nil
+	})
+}
