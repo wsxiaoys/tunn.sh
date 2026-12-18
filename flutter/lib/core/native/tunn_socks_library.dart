@@ -30,6 +30,12 @@ abstract interface class TunnSocksBackend {
   /// bridge's raw JSON reply: `{"ok":true}` or `{"error":"..."}`.
   String setRewriteHosts(String addr, String originsJson);
 
+  /// Selects (or clears, when [nodeName] is empty) the exit node used for
+  /// outbound public traffic on the proxy at [addr]. Returns the bridge's raw
+  /// JSON reply: `{"ok":true,"node":"<name>","status":"<status>"}` or
+  /// `{"error":"..."}`.
+  String setExit(String addr, String nodeName);
+
   /// Drops the proxy's pooled node connections while keeping its listener, so
   /// a foregrounded browser keeps the address it is configured with. Returns
   /// the bridge's raw JSON reply: `{"ok":true}` or `{"error":"..."}`.
@@ -60,6 +66,7 @@ class TunnSocksLibrary implements TunnSocksBackend {
     this._start,
     this._updateNodes,
     this._setRewriteHosts,
+    this._setExit,
     this._reset,
     this._stop,
     this._free,
@@ -68,6 +75,7 @@ class TunnSocksLibrary implements TunnSocksBackend {
   final TunnSocksStartDart _start;
   final TunnSocksUpdateNodesDart _updateNodes;
   final TunnSocksSetRewriteHostsDart _setRewriteHosts;
+  final TunnSocksSetExitDart _setExit;
   final TunnSocksResetDart _reset;
   final TunnSocksStopDart _stop;
   final TunnFreeDart _free;
@@ -82,6 +90,7 @@ class TunnSocksLibrary implements TunnSocksBackend {
         bindings.lookupTunnSocksStart(),
         bindings.lookupTunnSocksUpdateNodes(),
         bindings.lookupTunnSocksSetRewriteHosts(),
+        bindings.lookupTunnSocksSetExit(),
         bindings.lookupTunnSocksReset(),
         bindings.lookupTunnSocksStop(),
         free,
@@ -160,6 +169,19 @@ class TunnSocksLibrary implements TunnSocksBackend {
   }
 
   @override
+  String setExit(String addr, String nodeName) {
+    return using((Arena arena) {
+      final addrC = addr.toNativeUtf8(allocator: arena);
+      final nodeC = nodeName.toNativeUtf8(allocator: arena);
+      return consumeNativeUtf8(
+        _setExit(addrC, nodeC),
+        _free,
+        emptyError: _emptySocksReplyError,
+      );
+    });
+  }
+
+  @override
   String reset(String addr) {
     final addrC = addr.toNativeUtf8();
     try {
@@ -194,5 +216,18 @@ Future<String> isolateSocksReset(String addr) {
       return '{"error":"the tunn socks engine is unavailable"}';
     }
     return socks.reset(addr);
+  });
+}
+
+/// Runs `tunn_socks_set_exit` for [addr] and [nodeName] on the shared FFI
+/// worker isolate pool, so the up-to-15s QUIC exit dial never blocks the UI
+/// thread.
+Future<String> isolateSocksSetExit(String addr, String nodeName) {
+  return TunnFfiWorkerPool.instance.run((native) {
+    final socks = native?.socks;
+    if (socks == null) {
+      return '{"error":"the tunn socks engine is unavailable"}';
+    }
+    return socks.setExit(addr, nodeName);
   });
 }

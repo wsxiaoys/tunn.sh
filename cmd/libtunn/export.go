@@ -175,6 +175,18 @@ func tunn_socks_set_rewrite_hosts(cAddr, cOriginsJSON *C.char) *C.char {
 	return C.CString(socksSetRewriteHosts(cGoString(cAddr), cGoString(cOriginsJSON)))
 }
 
+// tunn_socks_set_exit selects (or clears, when cNode is empty) the exit node
+// used for outbound public traffic on the proxy whose address tunn_socks_start
+// returned. It is BLOCKING (up to 15s while dialing the exit node's QUIC
+// transport), so callers must run it off their UI thread. It returns
+// {"ok":true,"node":"<name>","status":"<status>"} or {"error":"..."}. The
+// caller owns the returned string and frees it with tunn_dial_free.
+//
+//export tunn_socks_set_exit
+func tunn_socks_set_exit(cAddr, cNode *C.char) *C.char {
+	return C.CString(socksSetExit(cGoString(cAddr), cGoString(cNode)))
+}
+
 // tunn_socks_reset drops the proxy's pooled node connections, closes its stale
 // loopback connections, and re-binds its 127.0.0.1 listener, so an app returning
 // to the foreground (whose suspended process had its listening socket reclaimed)

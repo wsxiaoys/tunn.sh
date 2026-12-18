@@ -137,6 +137,16 @@ typedef TunnRoomWatchStopNative = Void Function(Pointer<Utf8>);
 typedef TunnRoomWatchStopDart = void Function(Pointer<Utf8>);
 typedef TunnSocksResetNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef TunnSocksResetDart = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnSocksSetExitNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnSocksSetExitDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
 typedef TunnSocksSetRewriteHostsNative =
     Pointer<Utf8> Function(
       Pointer<Utf8>,
@@ -270,6 +280,11 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnSocksResetNative, TunnSocksResetDart>('tunn_socks_reset');
 
   TunnSocksResetDart? tryLookupTunnSocksReset() => _tryLookup(lookupTunnSocksReset);
+
+  TunnSocksSetExitDart lookupTunnSocksSetExit() =>
+      _lib.lookupFunction<TunnSocksSetExitNative, TunnSocksSetExitDart>('tunn_socks_set_exit');
+
+  TunnSocksSetExitDart? tryLookupTunnSocksSetExit() => _tryLookup(lookupTunnSocksSetExit);
 
   TunnSocksSetRewriteHostsDart lookupTunnSocksSetRewriteHosts() =>
       _lib.lookupFunction<TunnSocksSetRewriteHostsNative, TunnSocksSetRewriteHostsDart>('tunn_socks_set_rewrite_hosts');

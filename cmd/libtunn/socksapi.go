@@ -4,14 +4,19 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
+	"time"
 
 	"tunn.sh/internal/socks"
 	"tunn.sh/internal/x/link"
 )
+
+const socksSetExitTimeout = 15 * time.Second
 
 // socksMu guards socksServers: a live SOCKS5 proxy is looked up by the loopback
 // address handed to the caller.
@@ -95,6 +100,29 @@ func socksSetRewriteHosts(addr, originsJSON string) string {
 	}
 	srv.SetRewriteHosts(origins)
 	return okJSON()
+}
+
+// socksSetExit selects (or clears, when nodeName is empty) the exit node on the
+// running SOCKS5 proxy at addr. It returns:
+//
+//	{"ok":true,"node":"<name>","status":"<status>"}   on success
+//	{"error":"..."}                                   on failure
+func socksSetExit(addr, nodeName string) string {
+	srv := lookupSocks(addr)
+	if srv == nil {
+		return errorJSON(errUnknownSocks)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), socksSetExitTimeout)
+	defer cancel()
+	st, err := srv.SetExit(ctx, nodeName)
+	if err != nil {
+		return errorJSON(err)
+	}
+	return jsonString(map[string]any{
+		"ok":     true,
+		"node":   strings.TrimSpace(nodeName),
+		"status": string(st),
+	})
 }
 
 // socksReset drops the proxy's pooled node connections, closes its stale

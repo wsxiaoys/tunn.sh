@@ -1,0 +1,299 @@
+package socks
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"tunn.sh/internal/exit"
+)
+
+type fakeExitSession struct {
+	mu      sync.Mutex
+	targets []string
+	closed  atomic.Bool
+	backend string // loopback echo server address
+}
+
+func (f *fakeExitSession) DialTCP(_ context.Context, host string, port uint16) (net.Conn, error) {
+	f.mu.Lock()
+	f.targets = append(f.targets, net.JoinHostPort(host, strconv.Itoa(int(port))))
+	backend := f.backend
+	f.mu.Unlock()
+	return net.Dial("tcp", backend)
+}
+
+func (f *fakeExitSession) OpenUDPSession() (exit.ExitUDPSession, error) {
+	return nil, errors.New("udp not used in test")
+}
+
+func (f *fakeExitSession) Close() error {
+	f.closed.Store(true)
+	return nil
+}
+
+func (f *fakeExitSession) dialed() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.targets...)
+}
+
+func TestExitRoutingPublicPrivateTunnAndClear(t *testing.T) {
+	signer := testSigner(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	routeRelay(t, fn.addr)
+
+	directEchoAddr := startEcho(t)
+	_, directEchoPortStr, _ := net.SplitHostPort(directEchoAddr)
+	directEchoPort, _ := strconv.Atoi(directEchoPortStr)
+
+	exitEchoAddr := startEcho(t)
+
+	var mu sync.Mutex
+	var dialedNodes []exit.ExitNode
+	var sessions []*fakeExitSession
+	exitRemoteIP := netip.MustParseAddr("198.51.100.77")
+
+	s, err := Start(Config{
+		Relay:  "127.0.0.1:2222",
+		User:   "tunn",
+		Signer: signer,
+		Nodes: []NodeEntry{
+			{Name: "laptop", HostKey: fn.hostKeyLine},
+			{Name: "tokyo-vps", HostKey: fn.hostKeyLine},
+			{Name: "unpinned", HostKey: ""},
+		},
+		ExitDial: func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+			mu.Lock()
+			dialedNodes = append(dialedNodes, node)
+			sess := &fakeExitSession{backend: exitEchoAddr}
+			sessions = append(sessions, sess)
+			mu.Unlock()
+			return exit.DialResult{
+				Session:  sess,
+				PathKind: "direct-wan",
+				RemoteIP: exitRemoteIP,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	// Reject unknown and unpinned nodes.
+	if _, err := s.SetExit(context.Background(), "missing"); err == nil {
+		t.Fatal("SetExit(missing) = nil, want error")
+	}
+	if _, err := s.SetExit(context.Background(), "unpinned"); err == nil {
+		t.Fatal("SetExit(unpinned) = nil, want error")
+	}
+
+	// Select tokyo-vps (case-insensitive).
+	st, err := s.SetExit(context.Background(), "TOKYO-VPS")
+	if err != nil {
+		t.Fatalf("SetExit(TOKYO-VPS): %v", err)
+	}
+	if st != exit.StatusDirectWAN {
+		t.Fatalf("SetExit status = %q, want %q", st, exit.StatusDirectWAN)
+	}
+	mu.Lock()
+	if len(dialedNodes) != 1 || dialedNodes[0].Name != "tokyo-vps" || dialedNodes[0].HostKey != fn.hostKeyLine {
+		t.Fatalf("dialedNodes = %+v, want tokyo-vps with pinned host key", dialedNodes)
+	}
+	sess := sessions[0]
+	mu.Unlock()
+
+	// 1. Public domain routes through exit.
+	c, rep := via(t, s, "example.com", 443)
+	if rep != repSuccess {
+		t.Fatalf("CONNECT example.com:443 rep = %#x, want success", rep)
+	}
+	msg := "hello-public-domain"
+	if _, err := io.WriteString(c, msg); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(readFull(t, c, len(msg))); got != msg {
+		t.Fatalf("echo = %q, want %q", got, msg)
+	}
+	_ = c.Close()
+
+	// 2. Public IP (different from exitRemoteIP) routes through exit.
+	c, rep = via(t, s, "93.184.216.34", 80)
+	if rep != repSuccess {
+		t.Fatalf("CONNECT 93.184.216.34:80 rep = %#x, want success", rep)
+	}
+	_ = c.Close()
+
+	// 3. Private/loopback IP stays direct while exit is active.
+	c, rep = via(t, s, "127.0.0.1", directEchoPort)
+	if rep != repSuccess {
+		t.Fatalf("CONNECT 127.0.0.1:%d rep = %#x, want success", directEchoPort, rep)
+	}
+	msg = "hello-direct-loopback"
+	if _, err := io.WriteString(c, msg); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(readFull(t, c, len(msg))); got != msg {
+		t.Fatalf("loopback echo = %q, want %q", got, msg)
+	}
+	_ = c.Close()
+
+	// 4. *.tunn stays on the node SSH pool while exit is active.
+	c, rep = via(t, s, "laptop.tunn", directEchoPort)
+	if rep != repSuccess {
+		t.Fatalf("CONNECT laptop.tunn:%d rep = %#x, want success", directEchoPort, rep)
+	}
+	msg = "hello-tunn-node"
+	if _, err := io.WriteString(c, msg); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(readFull(t, c, len(msg))); got != msg {
+		t.Fatalf("tunn echo = %q, want %q", got, msg)
+	}
+	_ = c.Close()
+
+	// Verify only public targets went through the exit session.
+	gotTargets := sess.dialed()
+	wantTargets := []string{"example.com:443", "93.184.216.34:80"}
+	if len(gotTargets) != len(wantTargets) || gotTargets[0] != wantTargets[0] || gotTargets[1] != wantTargets[1] {
+		t.Fatalf("exit session targets = %v, want %v", gotTargets, wantTargets)
+	}
+	if chs := fn.channels(); len(chs) != 1 {
+		t.Fatalf("fakeNode channels = %v, want 1 channel for laptop.tunn", chs)
+	}
+
+	// Verify bypass rules directly (local domains, private IPs, zoned IPs, exit self-IP hairpin).
+	for _, host := range []string{
+		"localhost",
+		"foo.localhost",
+		"printer.local",
+		"nas.lan",
+		"tunn.sh",
+		"127.0.0.1",
+		"10.0.0.5",
+		"192.168.1.2",
+		"::1",
+		"fe80::1%en0",
+		exitRemoteIP.String(),
+	} {
+		if !s.shouldBypassExit(host) {
+			t.Errorf("shouldBypassExit(%q) = false, want true", host)
+		}
+	}
+	for _, host := range []string{"example.com", "93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"} {
+		if s.shouldBypassExit(host) {
+			t.Errorf("shouldBypassExit(%q) = true, want false", host)
+		}
+	}
+
+	// 5. Clearing exit closes the session and reverts to direct.
+	st, err = s.SetExit(context.Background(), "")
+	if err != nil {
+		t.Fatalf("SetExit(clear): %v", err)
+	}
+	if st != exit.StatusIdle {
+		t.Fatalf("SetExit(clear) status = %q, want %q", st, exit.StatusIdle)
+	}
+	if !sess.closed.Load() {
+		t.Fatal("exit session was not closed on clear")
+	}
+	if got := s.exitClient.SelectedNode(); got.Name != "" {
+		t.Fatalf("SelectedNode() after clear = %+v, want empty", got)
+	}
+}
+
+func TestExitResetUpdateNodesAndClose(t *testing.T) {
+	signer := testSigner(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	exitEchoAddr := startEcho(t)
+
+	var mu sync.Mutex
+	var sessions []*fakeExitSession
+
+	s, err := Start(Config{
+		Relay:  "127.0.0.1:2222",
+		User:   "tunn",
+		Signer: signer,
+		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
+		ExitDial: func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+			sess := &fakeExitSession{backend: exitEchoAddr}
+			mu.Lock()
+			sessions = append(sessions, sess)
+			mu.Unlock()
+			return exit.DialResult{
+				Session:  sess,
+				PathKind: "direct",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit: %v", err)
+	}
+
+	// Reset drops the stale exit session while keeping tokyo-vps selected.
+	if _, err := s.Reset(); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	mu.Lock()
+	firstSess := sessions[0]
+	mu.Unlock()
+	if !firstSess.closed.Load() {
+		t.Fatal("first exit session was not closed by Server.Reset()")
+	}
+	if got := s.exitClient.SelectedNode().Name; got != "tokyo-vps" {
+		t.Fatalf("SelectedNode().Name after Reset() = %q, want tokyo-vps", got)
+	}
+
+	// Next public request lazily re-dials the exit session.
+	c, rep := via(t, s, "example.org", 443)
+	if rep != repSuccess {
+		t.Fatalf("CONNECT example.org:443 after Reset rep = %#x, want success", rep)
+	}
+	_ = c.Close()
+
+	mu.Lock()
+	if len(sessions) != 2 {
+		t.Fatalf("exit dial count after Reset + request = %d, want 2", len(sessions))
+	}
+	secondSess := sessions[1]
+	mu.Unlock()
+	if secondSess.closed.Load() {
+		t.Fatal("second exit session unexpectedly closed")
+	}
+
+	// UpdateNodes removing tokyo-vps clears the exit selection and closes the session.
+	s.UpdateNodes([]NodeEntry{{Name: "other-node", HostKey: fn.hostKeyLine}})
+	if !secondSess.closed.Load() {
+		t.Fatal("second exit session was not closed when UpdateNodes removed it")
+	}
+	if got := s.exitClient.SelectedNode().Name; got != "" {
+		t.Fatalf("SelectedNode().Name after UpdateNodes removal = %q, want empty", got)
+	}
+
+	// Re-add and select, then Close() closes the exit session cleanly.
+	s.UpdateNodes([]NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}})
+	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit(re-select): %v", err)
+	}
+	mu.Lock()
+	thirdSess := sessions[2]
+	mu.Unlock()
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !thirdSess.closed.Load() {
+		t.Fatal("third exit session was not closed by Server.Close()")
+	}
+}

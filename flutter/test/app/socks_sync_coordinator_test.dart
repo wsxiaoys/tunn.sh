@@ -55,6 +55,14 @@ class _FakeSocksProxy implements BrowserSocksProxy {
     rewriteHostUpdates.add(List<String>.of(origins));
   }
 
+  final List<String> exitUpdates = <String>[];
+
+  @override
+  Future<String> setExitAsync(String nodeName) async {
+    exitUpdates.add(nodeName);
+    return nodeName.isEmpty ? 'idle' : 'direct-wan';
+  }
+
   @override
   TunnSocksEndpoint reset() => _endpoint!;
 
