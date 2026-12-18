@@ -816,11 +816,13 @@ void main() {
       expect(isInboxDeepLink('https://tunn.sh'), isFalse);
     });
 
-    test('isPairingDeepLink accepts only the tunn.sh /app pairing link', () {
-      expect(isPairingDeepLink('https://tunn.sh/app#t=abc'), isTrue);
-      expect(isPairingDeepLink('https://tunn.sh/app/#t=abc'), isTrue);
-      expect(isPairingDeepLink('https://tunn.sh/other#t=abc'), isFalse);
-      expect(isPairingDeepLink('https://evil.example/app#t=abc'), isFalse);
+    test('isPairingDeepLink accepts only the app.tunn.sh pairing link', () {
+      expect(isPairingDeepLink('https://app.tunn.sh/#t=abc'), isTrue);
+      expect(isPairingDeepLink('https://app.tunn.sh#t=abc'), isTrue);
+      expect(isPairingDeepLink('https://app.tunn.sh/app#t=abc'), isFalse);
+      expect(isPairingDeepLink('https://app.tunn.sh/other#t=abc'), isFalse);
+      expect(isPairingDeepLink('https://tunn.sh/app#t=abc'), isFalse);
+      expect(isPairingDeepLink('https://evil.example/#t=abc'), isFalse);
       expect(isPairingDeepLink('tunn://inbox'), isFalse);
     });
 

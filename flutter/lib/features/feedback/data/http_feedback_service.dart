@@ -9,7 +9,7 @@ import 'package:tunn_app/features/feedback/domain/feedback_redactor.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 
 /// Zero-dependency `dart:io` [HttpClient] implementation of [FeedbackService]
-/// that posts `multipart/form-data` to `https://t.tunn.sh/app/feedback`.
+/// that posts `multipart/form-data` to `https://app.tunn.sh/feedback`.
 class HttpFeedbackService implements FeedbackService {
   HttpFeedbackService({
     Uri? endpoint,
@@ -17,7 +17,7 @@ class HttpFeedbackService implements FeedbackService {
   }) : endpoint = endpoint ?? defaultEndpoint;
 
   static final Uri defaultEndpoint = Uri.parse(
-    'https://t.tunn.sh/app/feedback',
+    'https://app.tunn.sh/feedback',
   );
 
   final Uri endpoint;

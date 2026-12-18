@@ -91,7 +91,7 @@ void main() {
   group('PairingClient', () {
     final identity = _generateIdentity();
     final link = PairingLink.parse(
-      'https://tunn.sh/app#t=secret123&relay=wss%3A%2F%2Frelay.example.com%3A8443',
+      'https://app.tunn.sh/#t=secret123&relay=wss%3A%2F%2Frelay.example.com%3A8443',
     );
     final nonce = Uint8List.fromList(List<int>.generate(32, (i) => 255 - i));
 
@@ -123,7 +123,7 @@ void main() {
         connects.single.$1.toString(),
         'wss://relay.example.com:8443/v1/pair',
       );
-      expect(connects.single.$2, 'https://tunn.sh');
+      expect(connects.single.$2, 'https://app.tunn.sh');
 
       socket.push({'type': 'challenge', 'nonce': base64.encode(nonce)});
       await socket.sentHello.future;
@@ -138,7 +138,7 @@ void main() {
               as OpenSSHEd25519KeyPair;
       final expected = signInMessage(
         nonce,
-        'https://tunn.sh',
+        'https://app.tunn.sh',
         'relay.example.com:8443',
       );
       expect(
@@ -302,7 +302,7 @@ void main() {
     });
 
     final link = PairingLink.parse(
-      'http://localhost:5173/app#t=tok&relay=ws://127.0.0.1:${server.port}',
+      'https://app.tunn.sh/#t=tok&relay=ws://127.0.0.1:${server.port}',
     );
     final pending = <String>[];
     final session = SocketPairingClient().start(
@@ -313,7 +313,7 @@ void main() {
     );
     final welcome = await session.result.timeout(const Duration(seconds: 10));
     final hello = await seen.future;
-    expect(hello['origin'], 'http://localhost:5173');
+    expect(hello['origin'], 'https://app.tunn.sh');
     expect(hello['verified'], isTrue);
     expect(hello['token'], 'tok');
     expect(pending, ['SHA256:x']);
