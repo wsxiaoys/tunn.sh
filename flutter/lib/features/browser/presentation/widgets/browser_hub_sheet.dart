@@ -215,82 +215,15 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              _HubSheetAddressInput(
-                controller: _addressController,
-                focusNode: _addressFocus,
-                onSubmitted: _submitAddress,
-              ),
-              const SizedBox(height: TunnSpace.sm),
               ListenableBuilder(
                 listenable: widget.workspace.proxyState,
-                builder: (context, _) {
-                  final exitNode = widget.workspace.exitNodeName;
-                  final exitActive = exitNode != null && exitNode.isNotEmpty;
-                  final statusText = exitActive
-                      ? '$exitNode · ${widget.workspace.exitStatus.label}'
-                      : 'Off';
-                  return Material(
-                    key: const ValueKey('hub-exit-row'),
-                    color: scheme.surfaceContainerHighest,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(TunnRadius.control),
-                      side: BorderSide(color: scheme.outlineVariant),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: InkWell(
-                      onTap: () => unawaited(_openExitSheet()),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: TunnSpace.md,
-                          vertical: 10,
-                        ),
-                        child: Row(
-                          children: [
-                            Icon(
-                              Icons.outbound_rounded,
-                              size: 18,
-                              color: exitActive ? scheme.primary : muted,
-                            ),
-                            const SizedBox(width: TunnSpace.sm),
-                            Text(
-                              'Exit',
-                              style: theme.textTheme.labelLarge?.copyWith(
-                                color: scheme.onSurface,
-                              ),
-                            ),
-                            const SizedBox(width: TunnSpace.sm),
-                            Expanded(
-                              child: Text(
-                                statusText,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: exitActive ? scheme.primary : muted,
-                                  fontWeight: exitActive
-                                      ? FontWeight.w600
-                                      : FontWeight.w400,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: TunnSpace.xs),
-                            Text(
-                              exitActive ? 'Change' : 'Select',
-                              style: theme.textTheme.labelMedium?.copyWith(
-                                color: muted,
-                              ),
-                            ),
-                            const SizedBox(width: 2),
-                            Icon(
-                              Icons.chevron_right_rounded,
-                              size: 18,
-                              color: muted,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
-                },
+                builder: (context, _) => _HubSheetAddressInput(
+                  controller: _addressController,
+                  focusNode: _addressFocus,
+                  exitNodeName: widget.workspace.exitNodeName,
+                  onTapExit: () => unawaited(_openExitSheet()),
+                  onSubmitted: _submitAddress,
+                ),
               ),
               const SizedBox(height: TunnSpace.lg),
               if (tabs.isNotEmpty)
@@ -396,16 +329,21 @@ class _HubSheetAddressInput extends StatelessWidget {
     required this.controller,
     required this.focusNode,
     required this.onSubmitted,
+    this.exitNodeName,
+    this.onTapExit,
   });
 
   final TextEditingController controller;
   final FocusNode focusNode;
   final ValueChanged<String> onSubmitted;
+  final String? exitNodeName;
+  final VoidCallback? onTapExit;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final exitActive = exitNodeName != null && exitNodeName!.isNotEmpty;
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
@@ -439,7 +377,61 @@ class _HubSheetAddressInput extends StatelessWidget {
               borderSide: BorderSide.none,
             ),
             suffixIcon: controller.text.isEmpty
-                ? null
+                ? Center(
+                    widthFactor: 1.0,
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: TunnSpace.sm),
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: onTapExit,
+                        child: Container(
+                          key: const ValueKey('hub-exit-badge'),
+                          constraints: const BoxConstraints(maxWidth: 112),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: exitActive
+                                ? scheme.primary.withValues(alpha: 0.14)
+                                : scheme.surfaceContainerHigh,
+                            borderRadius: BorderRadius.circular(6),
+                            border: exitActive
+                                ? null
+                                : Border.all(color: scheme.outlineVariant),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.outbound_rounded,
+                                size: 12,
+                                color: exitActive
+                                    ? scheme.primary
+                                    : scheme.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 3),
+                              Flexible(
+                                child: Text(
+                                  exitActive ? exitNodeName! : 'Exit',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: exitActive
+                                        ? scheme.primary
+                                        : scheme.onSurfaceVariant,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    height: 1.2,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
                 : IconButton(
                     tooltip: 'Clear',
                     icon: const Icon(Icons.cancel_rounded, size: 18),

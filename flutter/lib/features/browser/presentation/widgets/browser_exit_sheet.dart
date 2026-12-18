@@ -80,20 +80,8 @@ class BrowserExitSheet extends StatelessWidget {
     return 'Exit unavailable';
   }
 
-  static String _selectedSubtitle(BrowserExitStatus status) {
-    switch (status) {
-      case BrowserExitStatus.directWan:
-        return 'Connected · direct-wan';
-      case BrowserExitStatus.direct:
-        return 'Connected · direct';
-      case BrowserExitStatus.connecting:
-        return 'Connecting…';
-      case BrowserExitStatus.udpBlocked:
-        return 'UDP blocked';
-      case BrowserExitStatus.off:
-        return 'Online · QUIC ready';
-    }
-  }
+  static String _selectedSubtitle(BrowserExitStatus status) =>
+      status == BrowserExitStatus.connecting ? 'Connecting…' : 'Active';
 
   @override
   Widget build(BuildContext context) {
@@ -124,7 +112,7 @@ class BrowserExitSheet extends StatelessWidget {
         BrowserSheetHeader(
           leading: TunnIconWell.icon(Icons.outbound_rounded),
           title: 'Exit node',
-          subtitle: 'Route public sites via direct QUIC',
+          subtitle: 'Route public sites through a room node',
         ),
         ListTile(
           key: const ValueKey('exit-option-direct'),
@@ -197,6 +185,7 @@ class BrowserExitSheet extends StatelessWidget {
           for (final node in ineligible)
             _buildIneligibleRow(
               node: node,
+              selected: selectedNodeName == node.name,
               rowTitle: rowTitle,
               theme: theme,
               scheme: scheme,
@@ -215,12 +204,8 @@ class BrowserExitSheet extends StatelessWidget {
     required ThemeData theme,
     required ColorScheme scheme,
   }) {
-    final subtitleText = selected
-        ? _selectedSubtitle(status)
-        : 'Online · QUIC ready';
-    final subtitleColor = selected && status == BrowserExitStatus.udpBlocked
-        ? scheme.error
-        : scheme.onSurfaceVariant;
+    final subtitleText = selected ? _selectedSubtitle(status) : 'Online';
+    final subtitleColor = scheme.onSurfaceVariant;
     Widget? trailing;
     if (selected) {
       trailing = status == BrowserExitStatus.connecting
@@ -261,6 +246,7 @@ class BrowserExitSheet extends StatelessWidget {
 
   Widget _buildIneligibleRow({
     required RoomNode node,
+    required bool selected,
     required TextStyle? rowTitle,
     required ThemeData theme,
     required ColorScheme scheme,
@@ -291,6 +277,12 @@ class BrowserExitSheet extends StatelessWidget {
           color: scheme.onSurfaceVariant.withValues(alpha: 0.6),
         ),
       ),
+      trailing: selected
+          ? Icon(
+              Icons.check_rounded,
+              color: scheme.onSurfaceVariant.withValues(alpha: 0.6),
+            )
+          : null,
     );
   }
 }

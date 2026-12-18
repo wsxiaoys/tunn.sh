@@ -82,16 +82,19 @@ void main() {
       );
 
       expect(find.text('Exit node'), findsOneWidget);
-      expect(find.text('Route public sites via direct QUIC'), findsOneWidget);
+      expect(
+        find.text('Route public sites through a room node'),
+        findsOneWidget,
+      );
       expect(find.text('Direct (Off)'), findsOneWidget);
       expect(find.text("Use this device's network"), findsOneWidget);
       expect(find.text('ROOM NODES'), findsOneWidget);
 
       // Eligible nodes
       expect(find.text('tokyo-vps'), findsOneWidget);
-      expect(find.text('Connected · direct-wan'), findsOneWidget);
+      expect(find.text('Active'), findsOneWidget);
       expect(find.text('frankfurt-01'), findsOneWidget);
-      expect(find.text('Online · QUIC ready'), findsOneWidget);
+      expect(find.text('Online'), findsOneWidget);
 
       // Ineligible nodes with reasons and disabled state
       expect(find.text('workstation-a'), findsOneWidget);
@@ -213,6 +216,33 @@ void main() {
       expect(find.text('Connecting…'), findsOneWidget);
       expect(find.byType(CircularProgressIndicator), findsOneWidget);
     });
+
+    testWidgets('shows subtle check icon if selected node became ineligible', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: _darkTheme(),
+          home: const Scaffold(
+            body: BrowserExitSheet(
+              nodes: _sampleNodes,
+              selectedNodeName: 'archive-01',
+              status: BrowserExitStatus.directWan,
+            ),
+          ),
+        ),
+      );
+
+      final archiveTile = find.byKey(const ValueKey('exit-option-archive-01'));
+      expect(archiveTile, findsOneWidget);
+      expect(
+        find.descendant(
+          of: archiveTile,
+          matching: find.byIcon(Icons.check_rounded),
+        ),
+        findsOneWidget,
+      );
+    });
   });
 
   group('BrowserAddressBar exit badge', () {
@@ -314,7 +344,6 @@ void main() {
                       pageTitle: 'Example',
                       pageUrl: 'https://example.com',
                       exitNodeName: 'tokyo-vps',
-                      exitStatusLabel: 'direct-wan',
                     ),
                   );
                 },
@@ -330,7 +359,7 @@ void main() {
 
       expect(find.byKey(const ValueKey('page-action-exit-node')), findsOneWidget);
       expect(find.text('Exit node'), findsOneWidget);
-      expect(find.text('tokyo-vps · direct-wan'), findsOneWidget);
+      expect(find.text('tokyo-vps'), findsOneWidget);
 
       await tester.tap(find.byKey(const ValueKey('page-action-exit-node')));
       await tester.pumpAndSettle();
@@ -338,8 +367,8 @@ void main() {
     });
   });
 
-  group('BrowserHubSheet exit bar', () {
-    testWidgets('opens exit sheet, updates workspace, and survives dismiss', (
+  group('BrowserHubSheet exit badge', () {
+    testWidgets('shows off/active pill in URL bar, updates workspace, and survives dismiss', (
       tester,
     ) async {
       final workspace = BrowserWorkspaceController(
@@ -360,29 +389,49 @@ void main() {
         ),
       );
 
-      expect(find.byKey(const ValueKey('hub-exit-row')), findsOneWidget);
-      expect(find.text('Exit'), findsOneWidget);
-      expect(find.text('Off'), findsOneWidget);
-      expect(find.text('Select'), findsOneWidget);
+      final badge = find.byKey(const ValueKey('hub-exit-badge'));
+      expect(badge, findsOneWidget);
+      expect(
+        find.descendant(of: badge, matching: find.text('Exit')),
+        findsOneWidget,
+      );
 
       // Open sheet and select tokyo-vps
-      await tester.tap(find.byKey(const ValueKey('hub-exit-row')));
+      await tester.tap(badge);
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('exit-option-tokyo-vps')));
       await tester.pumpAndSettle();
 
       expect(workspace.exitNodeName, 'tokyo-vps');
-      expect(find.text('tokyo-vps · direct-wan'), findsOneWidget);
-      expect(find.text('Change'), findsOneWidget);
+      expect(
+        find.descendant(of: badge, matching: find.text('tokyo-vps')),
+        findsOneWidget,
+      );
 
       // Reopen sheet and dismiss on scrim -> keeps tokyo-vps
-      await tester.tap(find.byKey(const ValueKey('hub-exit-row')));
+      await tester.tap(badge);
       await tester.pumpAndSettle();
       await tester.tapAt(const Offset(10, 10));
       await tester.pumpAndSettle();
 
       expect(workspace.exitNodeName, 'tokyo-vps');
-      expect(find.text('tokyo-vps · direct-wan'), findsOneWidget);
+      expect(
+        find.descendant(of: badge, matching: find.text('tokyo-vps')),
+        findsOneWidget,
+      );
+
+      // Typing text swaps the badge for the Clear button; clearing restores it.
+      await tester.enterText(
+        find.byKey(const ValueKey('browser-hub-sheet-address-input')),
+        'example.com',
+      );
+      await tester.pump();
+      expect(badge, findsNothing);
+      expect(find.byTooltip('Clear'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Clear'));
+      await tester.pump();
+      expect(badge, findsOneWidget);
     });
   });
 
@@ -463,7 +512,7 @@ void main() {
 
       expect(workspace.exitNodeName, 'frankfurt-01');
       expect(find.byKey(const ValueKey('address-bar-exit-badge')), findsOneWidget);
-      expect(find.text('Exit: frankfurt-01 (direct-wan)'), findsOneWidget);
+      expect(find.text('Exit: frankfurt-01'), findsOneWidget);
     });
   });
 }
