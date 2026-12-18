@@ -346,9 +346,15 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 			woke = true
 			gated = true
 			targets := dial.EarlyDirectTargets(dial.OrderCandidates(known), from, true)
-			if len(targets) > 0 {
-				p.dbg("%s: punch ping from %v; dialing %d early target(s)", r.Route, from, len(targets))
-				for _, tg := range targets {
+			scoped := targets[:0]
+			for _, tg := range targets {
+				if earlyTargetInRouteScope(tg, isWAN) {
+					scoped = append(scoped, tg)
+				}
+			}
+			if len(scoped) > 0 {
+				p.dbg("%s: punch ping from %v; dialing %d early target(s)", r.Route, from, len(scoped))
+				for _, tg := range scoped {
 					if launched.markCandidate(tg.Candidate) {
 						spawn(tg.Candidate, knownHostKey, tg.Allow0RTT)
 					}
@@ -474,6 +480,24 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 			return failedAttempt(r, failureText(ctx.Err()), start)
 		}
 	}
+}
+
+// earlyTargetInRouteScope restricts dial.EarlyDirectTargets to the current ping
+// route's scope. Live dial intentionally races LAN ("direct") and WAN
+// ("direct-wan") targets together, so EarlyDirectTargets appends any valid
+// unmatched PunchPing source regardless of scope; ping measures routeLAN and
+// routeWAN independently and must not cross-dial a WAN source on routeLAN or a
+// non-loopback LAN source on routeWAN. Loopback "direct" targets stay allowed
+// on routeWAN for same-host test fixtures.
+func earlyTargetInRouteScope(tg dial.EarlyDirectTarget, isWAN bool) bool {
+	if !isWAN {
+		return tg.Kind == "direct"
+	}
+	if tg.Kind != "direct" {
+		return true
+	}
+	ip, err := netip.ParseAddr(tg.Candidate.Host)
+	return err == nil && ip.Unmap().IsLoopback()
 }
 
 // applyDirectResp folds one punch outcome into an early direct race: a failed or

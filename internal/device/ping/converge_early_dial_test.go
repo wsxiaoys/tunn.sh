@@ -15,6 +15,7 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )
 
@@ -428,5 +429,184 @@ func TestDbgHonorsDialSetDebugAndConfig(t *testing.T) {
 	pCfg.dbg("config-enabled")
 	if !strings.Contains(buf.String(), "tunn.sh: config-enabled\n") {
 		t.Fatalf("dbg did not emit with PingConfig.Debug=true: %q", buf.String())
+	}
+}
+
+// TestEarlyPunchPingRouteLANIgnoresWANSource verifies that routeLAN does not
+// dial an unmatched public WAN PunchPing source appended by EarlyDirectTargets,
+// while still dialing its known LAN host candidate.
+func TestEarlyPunchPingRouteLANIgnoresWANSource(t *testing.T) {
+	t.Parallel()
+	hostKey := testHostKeyLine(t)
+	lanCand := link.Candidate{Type: "host", Host: "192.168.1.20", Port: 4433}
+	wanFrom := &net.UDPAddr{IP: net.ParseIP("198.51.100.99"), Port: 4433}
+	keyLAN := net.JoinHostPort(lanCand.Host, strconv.Itoa(lanCand.Port))
+	keyWAN := net.JoinHostPort(wanFrom.IP.String(), strconv.Itoa(wanFrom.Port))
+
+	respGate := make(chan struct{})
+	punchCh := make(chan net.Addr, 4)
+	tr := newControlledPunchTransport(hostKey, []link.Candidate{lanCand}, respGate, func(string) {
+		punchCh <- wanFrom
+	})
+	p, _ := newRecordingTestPinger(t, tr, false, false, nil)
+	p.watchPunchFn = func(string) <-chan net.Addr { return punchCh }
+	p.unwatchPunchFn = func(string) {}
+	p.sprayFn = func(context.Context, []link.Candidate, string, time.Duration) {}
+
+	var (
+		mu     sync.Mutex
+		dialed = map[string]bool{}
+	)
+	lanDialed := make(chan struct{})
+	var closeOnce sync.Once
+	p.dialCandidateFn = func(_ context.Context, tg dial.ProbeTarget, _ string) (*liveDiag, error) {
+		k := net.JoinHostPort(tg.Candidate.Host, strconv.Itoa(tg.Candidate.Port))
+		mu.Lock()
+		dialed[k] = tg.Allow0RTT
+		if k == keyLAN {
+			closeOnce.Do(func() { close(lanDialed) })
+		}
+		mu.Unlock()
+		return nil, errors.New("probe stopped")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	info := proto.ResolveInfo{
+		NAT:        stun.NATCone,
+		HostKey:    hostKey,
+		Candidates: []link.Candidate{lanCand},
+	}
+
+	done := make(chan routeAttempt, 1)
+	go func() { done <- p.routeLAN(ctx, info) }()
+
+	select {
+	case <-lanDialed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for known LAN candidate to be dialed")
+	}
+	close(respGate)
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("routeLAN hung")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if _, ok := dialed[keyLAN]; !ok {
+		t.Fatalf("known LAN candidate %s was not dialed; dialed=%v", keyLAN, dialed)
+	}
+	if _, ok := dialed[keyWAN]; ok {
+		t.Fatalf("routeLAN dialed WAN PunchPing source %s (allow0RTT=%v); want ignored", keyWAN, dialed[keyWAN])
+	}
+}
+
+// localNonLoopbackLANSource returns a non-loopback UDPAddr on one of this
+// host's local subnets that dial.EarlyDirectTargets classifies as Kind="direct".
+func localNonLoopbackLANSource(t *testing.T, port int) *net.UDPAddr {
+	t.Helper()
+	probe := func(ip net.IP) *net.UDPAddr {
+		if ip == nil || ip.IsLoopback() {
+			return nil
+		}
+		addr := &net.UDPAddr{IP: ip, Port: port}
+		targets := dial.EarlyDirectTargets(nil, addr, true)
+		if len(targets) == 1 && targets[0].Kind == "direct" {
+			return addr
+		}
+		return nil
+	}
+	if addr := probe(net.ParseIP("192.168.1.20")); addr != nil {
+		return addr
+	}
+	for _, a := range netiface.List() {
+		if addr := probe(net.IP(a.IP.AsSlice())); addr != nil {
+			return addr
+		}
+	}
+	t.Fatal("could not find a non-loopback local subnet address classified as Kind=direct")
+	return nil
+}
+
+// TestEarlyPunchPingRouteWANIgnoresLANSource verifies that routeWAN does not
+// dial an unmatched non-loopback LAN PunchPing source appended by
+// EarlyDirectTargets, while still dialing its known WAN srflx candidates.
+func TestEarlyPunchPingRouteWANIgnoresLANSource(t *testing.T) {
+	t.Parallel()
+	hostKey := testHostKeyLine(t)
+	candA := link.Candidate{Type: "srflx", Host: "203.0.113.5", Port: 4433}
+	candB := link.Candidate{Type: "srflx", Host: "203.0.113.6", Port: 4433}
+	lanFrom := localNonLoopbackLANSource(t, 4433)
+	keyA := net.JoinHostPort(candA.Host, strconv.Itoa(candA.Port))
+	keyB := net.JoinHostPort(candB.Host, strconv.Itoa(candB.Port))
+	keyLAN := net.JoinHostPort(lanFrom.IP.String(), strconv.Itoa(lanFrom.Port))
+
+	respGate := make(chan struct{})
+	punchCh := make(chan net.Addr, 4)
+	tr := newControlledPunchTransport(hostKey, []link.Candidate{candA, candB}, respGate, func(string) {
+		punchCh <- lanFrom
+	})
+	p, _ := newRecordingTestPinger(t, tr, false, false, nil)
+	p.watchPunchFn = func(string) <-chan net.Addr { return punchCh }
+	p.unwatchPunchFn = func(string) {}
+	p.sprayFn = func(context.Context, []link.Candidate, string, time.Duration) {}
+
+	var (
+		mu     sync.Mutex
+		dialed = map[string]bool{}
+	)
+	knownDialed := make(chan struct{})
+	var closeOnce sync.Once
+	p.dialCandidateFn = func(_ context.Context, tg dial.ProbeTarget, _ string) (*liveDiag, error) {
+		k := net.JoinHostPort(tg.Candidate.Host, strconv.Itoa(tg.Candidate.Port))
+		mu.Lock()
+		dialed[k] = tg.Allow0RTT
+		if _, okA := dialed[keyA]; okA {
+			if _, okB := dialed[keyB]; okB {
+				closeOnce.Do(func() { close(knownDialed) })
+			}
+		}
+		mu.Unlock()
+		return nil, errors.New("probe stopped")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srflx := &link.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 50000}
+	info := proto.ResolveInfo{
+		NAT:        stun.NATCone, // non-symmetric: allowReversePrflx is false
+		HostKey:    hostKey,
+		Candidates: []link.Candidate{candA, candB},
+	}
+
+	done := make(chan routeAttempt, 1)
+	go func() { done <- p.routeWAN(ctx, srflx, stun.NATCone, info) }()
+
+	select {
+	case <-knownDialed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for known WAN srflx candidates to be dialed")
+	}
+	close(respGate)
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("routeWAN hung")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if _, ok := dialed[keyLAN]; ok {
+		t.Fatalf("routeWAN dialed LAN PunchPing source %s (allow0RTT=%v); want ignored", keyLAN, dialed[keyLAN])
+	}
+	if _, ok := dialed[keyA]; !ok {
+		t.Fatalf("known srflx candidate %s was not dialed; dialed=%v", keyA, dialed)
+	}
+	if _, ok := dialed[keyB]; !ok {
+		t.Fatalf("known srflx candidate %s was not dialed; dialed=%v", keyB, dialed)
 	}
 }
