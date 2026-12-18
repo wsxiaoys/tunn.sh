@@ -264,6 +264,19 @@ func (c *Client) State() ClientState {
 // Swapping the selected node closes only the previous exit transport; any local
 // Mixed proxy listener remains open.
 func (c *Client) Select(ctx context.Context, node ExitNode) (Status, error) {
+	return c.selectNode(ctx, node, false)
+}
+
+// SelectOrClear behaves like Select, except that if dialing node fails while
+// this call is still the latest generation (c.gen == myGen), the failed
+// selection is atomically cleared to ExitNode{} / StatusIdle so subsequent
+// callers never see a wedged exit node and a stale failure can never disturb a
+// newer concurrent selection for the same node.
+func (c *Client) SelectOrClear(ctx context.Context, node ExitNode) (Status, error) {
+	return c.selectNode(ctx, node, true)
+}
+
+func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool) (Status, error) {
 	if node.Name == "" {
 		c.Clear()
 		return StatusIdle, nil
@@ -322,17 +335,26 @@ func (c *Client) Select(ctx context.Context, node ExitNode) (Status, error) {
 	}
 	if err != nil {
 		c.lastErr = err
+		st := StatusIdle
 		if errors.Is(err, ErrUDPBlocked) {
-			c.status = StatusUDPBlocked
-		} else {
-			c.status = StatusIdle
+			st = StatusUDPBlocked
 		}
-		st := c.status
+		if clearOnFail {
+			c.node = ExitNode{}
+			c.remoteIP = netip.Addr{}
+			c.status = StatusIdle
+		} else {
+			c.status = st
+		}
 		c.mu.Unlock()
 		return st, err
 	}
 	if res.Session == nil {
 		c.lastErr = errors.New("exit: dial returned nil session")
+		if clearOnFail {
+			c.node = ExitNode{}
+			c.remoteIP = netip.Addr{}
+		}
 		c.status = StatusIdle
 		c.mu.Unlock()
 		return StatusIdle, c.lastErr
