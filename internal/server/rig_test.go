@@ -203,18 +203,24 @@ func TestRigSSHUnconfigured(t *testing.T) {
 	if _, err := s.Mesh.Store.CreateRoom(sshKey); err != nil {
 		t.Fatal(err)
 	}
-	cl := dialSSH(t, addr, sshSigner)
 
-	out, errOut, code := runSSH(t, cl, "rig status")
+	rigCl := dialSSHAs(t, addr, rigUser, sshSigner)
+	out, errOut, code := runSSH(t, rigCl, "status")
+	if code != 1 || out != "" || !strings.Contains(errOut, "tunn.sh: rig is not configured on this server") {
+		t.Errorf("rig@ when unconfigured = (%d, %q, %q), want exit 1 not configured", code, out, errOut)
+	}
+
+	cl := dialSSH(t, addr, sshSigner)
+	out, errOut, code = runSSH(t, cl, "rig status")
 	if code != 2 || out != "" || !strings.Contains(errOut, `unknown command "rig"`) {
-		t.Errorf("rig when unconfigured = (%d, %q, %q), want exit 2 unknown command", code, out, errOut)
+		t.Errorf("tunn user rig subcommand = (%d, %q, %q), want exit 2 unknown command", code, out, errOut)
 	}
 
 	helpOut, helpErr, helpCode := runSSH(t, cl, "help")
 	if helpCode != 0 || helpErr != "" {
 		t.Fatalf("help = (%d, %q, %q), want exit 0", helpCode, helpOut, helpErr)
 	}
-	if strings.Contains(helpOut, " rig ") {
+	if strings.Contains(strings.ToLower(helpOut), "rig") {
 		t.Errorf("help when unconfigured should omit rig, got:\n%s", helpOut)
 	}
 }
@@ -299,24 +305,32 @@ func TestRigSSHConfigured(t *testing.T) {
 	}
 	unknownSigner, _ := mintSigner(t)
 
-	// Help omits rig even when configured (kept hidden until mature).
+	// Help omits rig even when configured, and `rig` is not a tunn user subcommand.
 	{
 		cl := dialSSH(t, addr, sshSigner)
 		out, errOut, code := runSSH(t, cl, "help")
 		if code != 0 || errOut != "" {
 			t.Fatalf("help = (%d, %q, %q), want exit 0", code, out, errOut)
 		}
-		if strings.Contains(out, " rig ") {
+		if strings.Contains(strings.ToLower(out), "rig") {
 			t.Errorf("help when configured should omit rig, got:\n%s", out)
+		}
+
+		out, errOut, code = runSSH(t, cl, "rig status")
+		if code != 2 || out != "" || !strings.Contains(errOut, `unknown command "rig"`) {
+			t.Errorf("tunn user rig subcommand when configured = (%d, %q, %q), want exit 2 unknown command", code, out, errOut)
+		}
+		if hits.Load() != 0 {
+			t.Errorf("tunn user rig subcommand hit upstream (%d times)", hits.Load())
 		}
 	}
 
 	// Paired app is refused before hitting upstream.
 	{
-		cl := dialSSH(t, addr, appSigner)
-		out, errOut, code := runSSH(t, cl, "rig status")
-		if code != 1 || out != "" || !strings.Contains(errOut, "access-only") {
-			t.Errorf("paired app rig = (%d, %q, %q), want exit 1 access-only", code, out, errOut)
+		cl := dialSSHAs(t, addr, rigUser, appSigner)
+		out, errOut, code := runSSH(t, cl, "status")
+		if code != 1 || out != "" || !strings.Contains(errOut, "ssh device key") {
+			t.Errorf("paired app rig = (%d, %q, %q), want exit 1 ssh device key", code, out, errOut)
 		}
 		if hits.Load() != 0 {
 			t.Errorf("paired app hit upstream (%d times)", hits.Load())
@@ -325,8 +339,8 @@ func TestRigSSHConfigured(t *testing.T) {
 
 	// Unknown key is refused before hitting upstream.
 	{
-		cl := dialSSH(t, addr, unknownSigner)
-		out, errOut, code := runSSH(t, cl, "rig status")
+		cl := dialSSHAs(t, addr, rigUser, unknownSigner)
+		out, errOut, code := runSSH(t, cl, "status")
 		if code != 1 || out != "" || !strings.Contains(errOut, "create a room") {
 			t.Errorf("unknown key rig = (%d, %q, %q), want exit 1 create a room", code, out, errOut)
 		}
@@ -337,8 +351,8 @@ func TestRigSSHConfigured(t *testing.T) {
 
 	// Node-only key is refused before hitting upstream.
 	{
-		cl := dialSSH(t, addr, nodeSigner)
-		out, errOut, code := runSSH(t, cl, "rig status")
+		cl := dialSSHAs(t, addr, rigUser, nodeSigner)
+		out, errOut, code := runSSH(t, cl, "status")
 		if code != 1 || out != "" || !strings.Contains(errOut, "ssh device key") {
 			t.Errorf("node key rig = (%d, %q, %q), want exit 1 ssh device key", code, out, errOut)
 		}
@@ -347,12 +361,12 @@ func TestRigSSHConfigured(t *testing.T) {
 		}
 	}
 
-	cl := dialSSH(t, addr, sshSigner)
+	cl := dialSSHAs(t, addr, rigUser, sshSigner)
 
 	// 200 OK with args: verify Ed25519 signature, headers, and JSON body.
 	{
 		mode.Store("ok")
-		out, errOut, code := runSSH(t, cl, "rig launch --size large")
+		out, errOut, code := runSSH(t, cl, "launch --size large")
 		if code != 0 || out != "rig stdout\n" || errOut != "" {
 			t.Fatalf("rig 200 = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "rig stdout\n")
 		}
@@ -399,7 +413,7 @@ func TestRigSSHConfigured(t *testing.T) {
 	// Empty args marshal as [] rather than null.
 	{
 		mode.Store("ok")
-		_, _, code := runSSH(t, cl, "rig")
+		_, _, code := runSSH(t, cl, "")
 		if code != 0 {
 			t.Fatalf("rig (empty args) code = %d, want 0", code)
 		}
@@ -411,7 +425,7 @@ func TestRigSSHConfigured(t *testing.T) {
 	// 200 OK with X-Exit-Code trailer overrides exit code.
 	{
 		mode.Store("ok-trailer")
-		out, errOut, code := runSSH(t, cl, "rig check")
+		out, errOut, code := runSSH(t, cl, "check")
 		if code != 3 || out != "partial stdout\n" || errOut != "" {
 			t.Errorf("rig 200 trailer = (%d, %q, %q), want (3, %q, \"\")", code, out, errOut, "partial stdout\n")
 		}
@@ -420,7 +434,7 @@ func TestRigSSHConfigured(t *testing.T) {
 	// 400 Bad Request -> stderr, exit 2.
 	{
 		mode.Store("bad-request")
-		out, errOut, code := runSSH(t, cl, "rig --bogus")
+		out, errOut, code := runSSH(t, cl, "--bogus")
 		if code != 2 || out != "" || errOut != "bad args\n" {
 			t.Errorf("rig 400 = (%d, %q, %q), want (2, \"\", %q)", code, out, errOut, "bad args\n")
 		}
@@ -429,7 +443,7 @@ func TestRigSSHConfigured(t *testing.T) {
 	// 402 Payment Required -> stderr, exit 1.
 	{
 		mode.Store("payment-required")
-		out, errOut, code := runSSH(t, cl, "rig launch")
+		out, errOut, code := runSSH(t, cl, "launch")
 		if code != 1 || out != "" || errOut != "payment required\n" {
 			t.Errorf("rig 402 = (%d, %q, %q), want (1, \"\", %q)", code, out, errOut, "payment required\n")
 		}
@@ -438,7 +452,7 @@ func TestRigSSHConfigured(t *testing.T) {
 	// 500 Internal Server Error -> stderr, exit 1.
 	{
 		mode.Store("internal-error")
-		out, errOut, code := runSSH(t, cl, "rig status")
+		out, errOut, code := runSSH(t, cl, "status")
 		if code != 1 || out != "" || errOut != "upstream exploded\n" {
 			t.Errorf("rig 500 = (%d, %q, %q), want (1, \"\", %q)", code, out, errOut, "upstream exploded\n")
 		}
@@ -447,7 +461,7 @@ func TestRigSSHConfigured(t *testing.T) {
 	// 200 OK truncated mid-stream -> exit 1 with generic error, no upstream URL leak.
 	{
 		mode.Store("mid-stream-eof")
-		out, errOut, code := runSSH(t, cl, "rig logs")
+		out, errOut, code := runSSH(t, cl, "logs")
 		if code != 1 || out != "partial" || !strings.Contains(errOut, "rig stream interrupted") {
 			t.Errorf("rig mid-stream EOF = (%d, %q, %q), want (1, %q, stderr containing %q)", code, out, errOut, "partial", "rig stream interrupted")
 		}
@@ -468,8 +482,8 @@ func TestRigSSHConfigured(t *testing.T) {
 		if _, err := sSlash.Mesh.Store.CreateRoom(slashKey); err != nil {
 			t.Fatal(err)
 		}
-		clSlash := dialSSH(t, addrSlash, slashSigner)
-		out, errOut, code := runSSH(t, clSlash, "rig status")
+		clSlash := dialSSHAs(t, addrSlash, rigUser, slashSigner)
+		out, errOut, code := runSSH(t, clSlash, "status")
 		if code != 0 || out != "rig stdout\n" || errOut != "" {
 			t.Fatalf("rig with trailing slash = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "rig stdout\n")
 		}
@@ -491,8 +505,8 @@ func TestRigSSHConfigured(t *testing.T) {
 			t.Fatal(err)
 		}
 		beforeHits := hits.Load()
-		clNoKey := dialSSH(t, addrNoKey, noKeySigner)
-		out, errOut, code := runSSH(t, clNoKey, "rig status")
+		clNoKey := dialSSHAs(t, addrNoKey, rigUser, noKeySigner)
+		out, errOut, code := runSSH(t, clNoKey, "status")
 		if code != 1 || out != "" || !strings.Contains(errOut, "rig service unavailable") {
 			t.Errorf("rig without signer = (%d, %q, %q), want (1, \"\", stderr containing %q)", code, out, errOut, "rig service unavailable")
 		}
@@ -517,9 +531,9 @@ func TestRigSSHTransportError(t *testing.T) {
 	if _, err := s.Mesh.Store.CreateRoom(sshKey); err != nil {
 		t.Fatal(err)
 	}
-	cl := dialSSH(t, addr, sshSigner)
+	cl := dialSSHAs(t, addr, rigUser, sshSigner)
 
-	out, errOut, code := runSSH(t, cl, "rig status")
+	out, errOut, code := runSSH(t, cl, "status")
 	if code != 1 || out != "" || errOut == "" {
 		t.Fatalf("rig transport error = (%d, %q, %q), want exit 1 with stderr", code, out, errOut)
 	}

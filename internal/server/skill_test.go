@@ -34,20 +34,6 @@ func (f *keyedSession) Write(p []byte) (int, error) { return f.out.Write(p) }
 func (f *keyedSession) Stderr() io.ReadWriter       { return &f.err }
 func (f *keyedSession) PublicKey() ssh.PublicKey    { return f.pk }
 
-func dialSSHAs(t *testing.T, addr, user string, signer gossh.Signer) *gossh.Client {
-	t.Helper()
-	c, err := gossh.Dial("tcp", addr, &gossh.ClientConfig{
-		User:            user,
-		Auth:            []gossh.AuthMethod{gossh.PublicKeys(signer)},
-		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
-	})
-	if err != nil {
-		t.Fatalf("ssh dial %s@%s: %v", user, addr, err)
-	}
-	t.Cleanup(func() { _ = c.Close() })
-	return c
-}
-
 type skillsTestFixture struct {
 	s        *Server
 	addr     string

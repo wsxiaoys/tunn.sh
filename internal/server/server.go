@@ -76,7 +76,7 @@ type Config struct {
 	// the mapping survives.
 	STUNAddr string
 	// RigUpstream, when non-empty, is the HTTP(S) origin for /rig, /rig/*,
-	// and `ssh tunn.sh rig` ("" = off). Requests are signed with the server's
+	// and `ssh rig@tunn.sh` ("" = off). Requests are signed with the server's
 	// Ed25519 SSH host private key.
 	RigUpstream string
 	// MetricsAddr is the listen address for the dedicated Prometheus /metrics

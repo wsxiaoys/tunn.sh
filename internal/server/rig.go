@@ -21,6 +21,7 @@ import (
 )
 
 const (
+	rigUser           = "rig"
 	rigExecPath       = "/v1/exec"
 	rigExecDomain     = "tunn.sh/rig-exec/v1"
 	rigSigPrefix      = "ed25519="
@@ -69,6 +70,16 @@ func (s *Server) RigPublicKey() ed25519.PublicKey {
 	}
 	pub, _ := s.rigSigner.Public().(ed25519.PublicKey)
 	return append(ed25519.PublicKey(nil), pub...)
+}
+
+// handleRigSession serves sessions for `rig@<host>`.
+func (s *Server) handleRigSession(sess ssh.Session, res store.LookupResult, ok bool) {
+	if s.rigUpstream == nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: rig is not configured on this server%s", sessionNewline(sess))
+		_ = sess.Exit(1)
+		return
+	}
+	_ = sess.Exit(s.cmdRig(sess, sess.Command(), res, ok))
 }
 
 func (s *Server) cmdRig(sess ssh.Session, args []string, res store.LookupResult, ok bool) int {

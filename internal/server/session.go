@@ -89,6 +89,10 @@ func (s *Server) handleSession(sess ssh.Session) {
 		s.handleSkillsSession(sess, res, ok)
 		return
 	}
+	if sess.User() == rigUser {
+		s.handleRigSession(sess, res, ok)
+		return
+	}
 	args := sess.Command()
 	if ok && res.IsApp() && refusedApp(sess, res, args) {
 		return
@@ -121,14 +125,6 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdDiag(sess, args[1:])
 	case "push":
 		code = s.cmdPush(sess, args[1:])
-	case "rig":
-		if s.rigUpstream == nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: unknown command %q\n\n", args[0])
-			s.writeHelp(sess.Stderr())
-			code = 2
-		} else {
-			code = s.cmdRig(sess, args[1:], res, ok)
-		}
 	case "help", "--help", "-h":
 		s.writeHelp(sess)
 	default:
