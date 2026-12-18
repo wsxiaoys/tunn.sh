@@ -3,7 +3,6 @@ package dial
 import (
 	"context"
 	"crypto/ed25519"
-	"io"
 	"net"
 	"testing"
 	"time"
@@ -191,13 +190,9 @@ func TestOnRoutePeerRelayInitialZeroAndLiveRTT(t *testing.T) {
 	tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}}
 
 	routes := make(chan link.Route, 8)
-	stdinR, stdinW := io.Pipe()
-	defer stdinW.Close()
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
 		DisableUpgrade: true,
-		Stdin:          stdinR,
-		Stdout:         io.Discard,
 		OnRoute:        func(rt link.Route) { routes <- rt },
 	}, tr)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) {}
@@ -224,10 +219,13 @@ func TestOnRoutePeerRelayInitialZeroAndLiveRTT(t *testing.T) {
 		t.Fatal("OnRoute never reported initial peer-relay winner")
 	}
 
-	// Running pipeResume performs OPEN → OK end-to-end and must publish the
+	// Running openResume performs OPEN → OK end-to-end and must publish the
 	// real end-to-end RTT (>= targetHopDelay) via OnRoute.
-	pipeDone := make(chan error, 1)
-	go func() { pipeDone <- r.pipeResume(ctx, w, nil) }()
+	conn, err := r.openResume(ctx, w, nil)
+	if err != nil {
+		t.Fatalf("openResume: %v", err)
+	}
+	defer conn.Close()
 
 	select {
 	case rt := <-routes:
@@ -240,6 +238,5 @@ func TestOnRoutePeerRelayInitialZeroAndLiveRTT(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("OnRoute never reported live end-to-end RTT after OPEN")
 	}
-	cancel()
-	<-pipeDone
+	_ = conn.Close()
 }

@@ -223,10 +223,10 @@ func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Config{
+		done <- runDialSplice(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			StunPrimary: "off",
-			Stdin:       pr, Stdout: out, Log: io.Discard,
+			StunPrimary:     "off",
+			Log:             io.Discard,
 			HeadStart:       10 * time.Millisecond,
 			UpgradeDelay:    time.Hour,
 			Probe:           probeCh,
@@ -234,7 +234,7 @@ func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
 			learnPeer:       func(context.Context) (peer, error) { return peer{resume: true, cands: []link.Candidate{}}, nil },
 			startRelayFn:    startRelay,
 			onActiveMigrate: func(bool) { migrated.Add(1) },
-		})
+		}, pr, out)
 	}()
 
 	if _, err := pw.Write([]byte("relay-hi\n")); err != nil {

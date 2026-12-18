@@ -163,7 +163,7 @@ func runMDNSZeroRelayTest(t *testing.T, hangRelay bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	err := Run(ctx, Config{
+	err := runDialSplice(ctx, Config{
 		Relay:            "127.0.0.1:1", // dead relay
 		Target:           "workstation-a.tunn",
 		StunPrimary:      "off",
@@ -171,8 +171,6 @@ func runMDNSZeroRelayTest(t *testing.T, hangRelay bool) {
 		Room:             room,
 		MDNSTimeout:      1 * time.Second,
 		RelayTransport:   deadRelayTransport{hang: hangRelay},
-		Stdin:            bytes.NewBufferString("hello-offline-lan\n"),
-		Stdout:           &stdout,
 		Log:              io.Discard,
 		mdnsTransports:   []mdns.Transport{hub.Join()},
 		OnRoute: func(rt link.Route) {
@@ -180,7 +178,7 @@ func runMDNSZeroRelayTest(t *testing.T, hangRelay bool) {
 			routes = append(routes, rt)
 			mu.Unlock()
 		},
-	})
+	}, bytes.NewBufferString("hello-offline-lan\n"), &stdout)
 	if err != nil {
 		t.Fatalf("dial.Run with dead relay + mDNS failed: %v", err)
 	}
@@ -207,7 +205,7 @@ func TestDialMDNSDisabledFailsWithoutRelay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	err := Run(ctx, Config{
+	err := runDialSplice(ctx, Config{
 		Relay:            "127.0.0.1:1",
 		Target:           "workstation-a.tunn",
 		StunPrimary:      "off",
@@ -216,11 +214,9 @@ func TestDialMDNSDisabledFailsWithoutRelay(t *testing.T) {
 		Room:             room,
 		MDNSTimeout:      200 * time.Millisecond,
 		RelayTransport:   deadRelayTransport{hang: false},
-		Stdin:            bytes.NewBufferString("hello\n"),
-		Stdout:           &stdout,
 		Log:              io.Discard,
 		mdnsTransports:   []mdns.Transport{hub.Join()},
-	})
+	}, bytes.NewBufferString("hello\n"), &stdout)
 	if err == nil {
 		t.Fatal("expected dial.Run to fail with dead relay and TUNN_MDNS=false")
 	}
@@ -280,7 +276,7 @@ func TestMDNSActiveRelayPunchCtxLiveDuringExchange(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	_ = Run(ctx, Config{
+	_ = runDialSplice(ctx, Config{
 		Relay:            "127.0.0.1:1",
 		Target:           "workstation-a.tunn",
 		StunPrimary:      "off",
@@ -288,11 +284,9 @@ func TestMDNSActiveRelayPunchCtxLiveDuringExchange(t *testing.T) {
 		Room:             "relay-punch-room-1",
 		MDNSTimeout:      100 * time.Millisecond,
 		RelayTransport:   tr,
-		Stdin:            bytes.NewBufferString("hello\n"),
-		Stdout:           &stdout,
 		Log:              io.Discard,
 		mdnsTransports:   []mdns.Transport{hub.Join()},
-	})
+	}, bytes.NewBufferString("hello\n"), &stdout)
 
 	tr.mu.Lock()
 	defer tr.mu.Unlock()

@@ -382,10 +382,10 @@ func TestWANPunchThroughRestrictedConeNAT(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := Run(ctx, Config{
+	err := runDialSplice(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
-		Stdin: strings.NewReader("wan\n"), Stdout: &out, Log: io.Discard,
+		Log:       io.Discard,
 		newSocket: func() (net.PacketConn, error) { return callerPC, nil },
 		learnPeer: func(context.Context) (peer, error) {
 			return peer{
@@ -395,7 +395,7 @@ func TestWANPunchThroughRestrictedConeNAT(t *testing.T) {
 			}, nil
 		},
 		startRelayFn: func(context.Context, chan<- *winner) {},
-	})
+	}, strings.NewReader("wan\n"), &out)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -417,13 +417,13 @@ func TestHostKeyPinRejectsImpostor(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := Run(ctx, Config{
+	err := runDialSplice(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		StunPrimary: "off",
-		Stdin:       strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
+		StunPrimary:    "off",
+		Log:            io.Discard,
 		HeadStart:      50 * time.Millisecond,
 		RelayTransport: tr,
-	})
+	}, strings.NewReader("hi\n"), &out)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -604,15 +604,15 @@ func (p *runnerWakePunch) Close() error { return nil }
 // dialConfigFor builds a Config that drives a real tunnel Run against a node sim
 // over the given transport and a counting STUN server (so the caller has a
 // non-symmetric srflx and WAN punching is eligible).
-func dialConfigFor(t *testing.T, tr link.RelayTransport, stunAddr string, cache link.CacheStore, in string, out *strings.Builder) Config {
+func dialConfigFor(t *testing.T, tr link.RelayTransport, stunAddr string, cache link.CacheStore) Config {
 	t.Helper()
 	return Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		StunPrimary: stunAddr, StunSecondary: "off",
 		Cache:           cache,
 		DisableNATCache: true,
-		Stdin:           strings.NewReader(in), Stdout: out, Log: io.Discard,
-		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
+		Log:             io.Discard,
+		HeadStart:       50 * time.Millisecond, WanWindow: 3 * time.Second,
 		RelayTransport: tr,
 		newSocket: func() (net.PacketConn, error) {
 			return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -669,7 +669,7 @@ func TestDialStalePeerCacheFallsBackToPunchResp(t *testing.T) {
 			var out strings.Builder
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			if err := Run(ctx, dialConfigFor(t, tr, stunSrv.addr.String(), cache, "stale\n", &out)); err != nil {
+			if err := runDialSplice(ctx, dialConfigFor(t, tr, stunSrv.addr.String(), cache), strings.NewReader("stale\n"), &out); err != nil {
 				t.Fatalf("Run: %v", err)
 			}
 			if out.String() != "stale\n" {
@@ -705,7 +705,7 @@ func TestDialPeerCacheEarlyPunchPingBeatsDelayedPunchResp(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := Run(ctx, dialConfigFor(t, tr, stunSrv.addr.String(), cache, "early\n", &out)); err != nil {
+	if err := runDialSplice(ctx, dialConfigFor(t, tr, stunSrv.addr.String(), cache), strings.NewReader("early\n"), &out); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if out.String() != "early\n" {

@@ -156,13 +156,11 @@ func (h *peerRelayNatlabHarness) start(t *testing.T, upgradeWindow time.Duration
 	t.Cleanup(h.cancel)
 	h.done = make(chan error, 1)
 	go func() {
-		h.done <- Run(h.ctx, Config{
+		h.done <- runDialSplice(h.ctx, Config{
 			Relay:           "relay",
 			Target:          "gpu.tunn",
 			Port:            "22",
 			StunPrimary:     "off",
-			Stdin:           pr,
-			Stdout:          h.out,
 			Log:             &h.logBuf,
 			HeadStart:       20 * time.Millisecond,
 			PeerRelayWindow: 1500 * time.Millisecond,
@@ -184,7 +182,7 @@ func (h *peerRelayNatlabHarness) start(t *testing.T, upgradeWindow time.Duration
 				}, nil
 			},
 			startRelayFn: func(context.Context, chan<- *winner) {},
-		})
+		}, pr, h.out)
 	}()
 }
 

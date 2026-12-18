@@ -77,11 +77,11 @@ func TestWANPunchThroughConeNATs(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	err := Run(ctx, Config{
+	err := runDialSplice(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		StunPrimary: primary, StunSecondary: secondary,
 		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
-		Stdin: strings.NewReader("wan\n"), Stdout: &out, Log: io.Discard,
+		Log:       io.Discard,
 		newSocket: func() (net.PacketConn, error) { return callerEP, nil },
 		learnPeer: func(context.Context) (peer, error) {
 			return peer{
@@ -91,7 +91,7 @@ func TestWANPunchThroughConeNATs(t *testing.T) {
 			}, nil
 		},
 		startRelayFn: func(context.Context, chan<- *winner) {},
-	})
+	}, strings.NewReader("wan\n"), &out)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -166,12 +166,12 @@ func TestSymmetricNATFallsBackToRelay(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := Run(ctx, Config{
+	err := runDialSplice(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		StunPrimary: "off",
 		HeadStart:   50 * time.Millisecond,
-		Stdin:       strings.NewReader("relay\n"), Stdout: &out, Log: io.Discard,
-		newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+		Log:         io.Discard,
+		newSocket:   func() (net.PacketConn, error) { return callerEP, nil },
 		learnPeer: func(context.Context) (peer, error) {
 			// The symmetric classification leaves wan=false: no WAN punch.
 			return peer{
@@ -194,7 +194,7 @@ func TestSymmetricNATFallsBackToRelay(t *testing.T) {
 			}()
 			ch <- &winner{kind: "relay", rw: relayDuplex{c}}
 		},
-	})
+	}, strings.NewReader("relay\n"), &out)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -255,12 +255,12 @@ func TestResumeOverImpairedWAN(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Config{
+		done <- runDialSplice(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			StunPrimary: "off",
-			Stdin:       pr, Stdout: out, Log: io.Discard,
-			HeadStart: 3 * time.Second,
-			newSocket: newCallerSocket,
+			Log:         io.Discard,
+			HeadStart:   3 * time.Second,
+			newSocket:   newCallerSocket,
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{
 					resume:  true,
@@ -269,7 +269,7 @@ func TestResumeOverImpairedWAN(t *testing.T) {
 				}, nil
 			},
 			startRelayFn: func(context.Context, chan<- *winner) {},
-		})
+		}, pr, out)
 	}()
 
 	if _, err := pw.Write([]byte("first\n")); err != nil {
@@ -380,10 +380,10 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 		defer cancel()
 		done := make(chan error, 1)
 		go func() {
-			done <- Run(ctx, Config{
+			done <- runDialSplice(ctx, Config{
 				Relay: "relay", Target: "gpu.tunn", Port: "22",
 				StunPrimary: "off", DisablePeerRelay: true,
-				Stdin: pr, Stdout: out, Log: io.Discard,
+				Log:           io.Discard,
 				HeadStart:     500 * time.Millisecond,
 				UpgradeDelay:  150 * time.Millisecond,
 				UpgradeWindow: 3 * time.Second,
@@ -411,7 +411,7 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 					go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
 					ch <- &winner{kind: "relay", rw: relayDuplex{c}}
 				},
-			})
+			}, pr, out)
 		}()
 
 		if _, err := pw.Write([]byte("first\n")); err != nil {
@@ -488,11 +488,11 @@ func TestDualStackIPv6DialRunWANKindAndRTT(t *testing.T) {
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	err := Run(ctx, Config{
+	err := runDialSplice(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		StunPrimary: primary, StunSecondary: secondary,
 		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
-		Stdin: strings.NewReader("v6wan\n"), Stdout: &out, Log: io.Discard,
+		Log: io.Discard,
 		OnRoute: func(rt link.Route) {
 			mu.Lock()
 			routeKinds = append(routeKinds, rt.Kind)
@@ -511,7 +511,7 @@ func TestDualStackIPv6DialRunWANKindAndRTT(t *testing.T) {
 			}, nil
 		},
 		startRelayFn: func(context.Context, chan<- *winner) {},
-	})
+	}, strings.NewReader("v6wan\n"), &out)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -593,11 +593,11 @@ func TestDualStackIPv6STUNAndBidirectionalFirewallPunch(t *testing.T) {
 	)
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel2()
-	err := Run(ctx2, Config{
+	err := runDialSplice(ctx2, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		StunPrimary: v4Stun.String(), StunSecondary: v6Stun.String(),
 		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
-		Stdin: strings.NewReader("fw6\n"), Stdout: &out, Log: io.Discard,
+		Log:         io.Discard,
 		hasPublicV6: func() bool { return true },
 		OnRoute: func(rt link.Route) {
 			mu.Lock()
@@ -613,7 +613,7 @@ func TestDualStackIPv6STUNAndBidirectionalFirewallPunch(t *testing.T) {
 			}, nil
 		},
 		startRelayFn: func(context.Context, chan<- *winner) {},
-	})
+	}, strings.NewReader("fw6\n"), &out)
 	if err != nil {
 		t.Fatalf("Run over dual IPv6 stateful firewalls: %v", err)
 	}
@@ -670,10 +670,10 @@ func TestRelayFirstIPv6Carryover(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Config{
+		done <- runDialSplice(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			StunPrimary: "off", DisablePeerRelay: true,
-			Stdin: pr, Stdout: out, Log: io.Discard,
+			Log:                io.Discard,
 			HeadStart:          50 * time.Millisecond,
 			CarryoverTimeout:   3 * time.Second,
 			CarryoverSwapDelay: -1, // swap immediately once Ready + carry settles
@@ -707,7 +707,7 @@ func TestRelayFirstIPv6Carryover(t *testing.T) {
 				go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
 				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
 			},
-		})
+		}, pr, out)
 	}()
 
 	if _, err := pw.Write([]byte("before\n")); err != nil {
@@ -774,12 +774,12 @@ func TestNatlabNATPortDriftAndHighLoss(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Config{
+		done <- runDialSplice(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			StunPrimary: "off",
 			HeadStart:   200 * time.Millisecond,
-			Stdin:       pr, Stdout: out, Log: io.Discard,
-			newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+			Log:         io.Discard,
+			newSocket:   func() (net.PacketConn, error) { return callerEP, nil },
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{
 					resume:  true,
@@ -788,7 +788,7 @@ func TestNatlabNATPortDriftAndHighLoss(t *testing.T) {
 				}, nil
 			},
 			startRelayFn: func(context.Context, chan<- *winner) {},
-		})
+		}, pr, out)
 	}()
 
 	var want strings.Builder
@@ -886,7 +886,7 @@ func TestNatlabActiveMigrateMultiRoam(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Config{
+		done <- runDialSplice(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			StunPrimary:           "off",
 			HeadStart:             200 * time.Millisecond,
@@ -904,7 +904,7 @@ func TestNatlabActiveMigrateMultiRoam(t *testing.T) {
 					linkMu.Unlock()
 				}
 			},
-			Stdin: pr, Stdout: out, Log: io.Discard,
+			Log:       io.Discard,
 			newSocket: newEP,
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{
@@ -914,7 +914,7 @@ func TestNatlabActiveMigrateMultiRoam(t *testing.T) {
 				}, nil
 			},
 			startRelayFn: func(context.Context, chan<- *winner) {},
-		})
+		}, pr, out)
 	}()
 
 	var want strings.Builder
@@ -1143,7 +1143,7 @@ func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Config{
+		done <- runDialSplice(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			StunPrimary:        primary,
 			StunSecondary:      secondary,
@@ -1154,8 +1154,6 @@ func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
 			CarryoverSwapDelay: 150 * time.Millisecond, // let initial relay echo complete before carryover swap
 			UpgradeDelay:       30 * time.Second,       // ensure upgrade comes from carryoverSwap, not upgradeLoop
 			RelayTransport:     tr,
-			Stdin:              pr,
-			Stdout:             out,
 			Log:                io.Discard,
 			OnRoute: func(rt link.Route) {
 				rtMu.Lock()
@@ -1174,7 +1172,7 @@ func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
 				go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
 				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
 			},
-		})
+		}, pr, out)
 	}()
 
 	// Phase 1: initial traffic flows over the relay.
@@ -1269,7 +1267,7 @@ func TestNatlabAcceptUpgradeRejectsSlowDirect(t *testing.T) {
 		defer cancel()
 		done := make(chan error, 1)
 		go func() {
-			done <- Run(ctx, Config{
+			done <- runDialSplice(ctx, Config{
 				Relay: "relay", Target: "gpu.tunn", Port: "22",
 				StunPrimary:       "off",
 				DisablePeerRelay:  true,
@@ -1279,8 +1277,6 @@ func TestNatlabAcceptUpgradeRejectsSlowDirect(t *testing.T) {
 				UpgradeDelay:      150 * time.Millisecond,
 				UpgradeWindow:     3 * time.Second,
 				UpgradeBackoff:    []time.Duration{2 * time.Second},
-				Stdin:             pr,
-				Stdout:            out,
 				Log:               &logBuf,
 				OnRoute: func(rt link.Route) {
 					rtMu.Lock()
@@ -1300,7 +1296,7 @@ func TestNatlabAcceptUpgradeRejectsSlowDirect(t *testing.T) {
 					go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: degradeDefaultRelayDelay}}) }()
 					ch <- &winner{kind: "relay", rw: relayDuplex{c}}
 				},
-			})
+			}, pr, out)
 		}()
 
 		if _, err := pw.Write([]byte("on-relay\n")); err != nil {
@@ -1409,7 +1405,7 @@ func TestNatlabAsymmetricOnewayBlackhole(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
-				done <- Run(ctx, Config{
+				done <- runDialSplice(ctx, Config{
 					Relay: "relay", Target: "gpu.tunn", Port: "22",
 					StunPrimary:           "off",
 					HeadStart:             150 * time.Millisecond,
@@ -1417,8 +1413,6 @@ func TestNatlabAsymmetricOnewayBlackhole(t *testing.T) {
 					ActiveMigrateTimeout:  200 * time.Millisecond,
 					ActiveMigrateCooldown: -1,
 					Probe:                 probeCh,
-					Stdin:                 pr,
-					Stdout:                out,
 					Log:                   io.Discard,
 					OnRoute: func(rt link.Route) {
 						rtMu.Lock()
@@ -1452,7 +1446,7 @@ func TestNatlabAsymmetricOnewayBlackhole(t *testing.T) {
 							_ = c.Close()
 						}
 					},
-				})
+				}, pr, out)
 			}()
 
 			// Establish baseline on direct QUIC.
@@ -1562,15 +1556,13 @@ func TestNatlabRapidFlapBlackholeStorm(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Config{
+		done <- runDialSplice(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			StunPrimary:           "off",
 			HeadStart:             200 * time.Millisecond,
 			ActiveMigrateTimeout:  200 * time.Millisecond,
 			ActiveMigrateCooldown: -1,
 			Probe:                 probeCh,
-			Stdin:                 pr,
-			Stdout:                out,
 			Log:                   io.Discard,
 			newSocket:             newEP,
 			learnPeer: func(context.Context) (peer, error) {
@@ -1581,7 +1573,7 @@ func TestNatlabRapidFlapBlackholeStorm(t *testing.T) {
 				}, nil
 			},
 			startRelayFn: func(context.Context, chan<- *winner) {},
-		})
+		}, pr, out)
 	}()
 
 	var want strings.Builder
@@ -1655,18 +1647,16 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 	defer cancel1()
 	done1 := make(chan error, 1)
 	go func() {
-		done1 <- Run(ctx1, Config{
+		done1 <- runDialSplice(ctx1, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			Cache:          cacheStore,
 			StunPrimary:    "off",
 			HeadStart:      500 * time.Millisecond,
 			RelayTransport: tr1,
-			Stdin:          pr1,
-			Stdout:         out1,
 			Log:            io.Discard,
 			newSocket:      func() (net.PacketConn, error) { return callerEP1, nil },
 			startRelayFn:   func(context.Context, chan<- *winner) {},
-		})
+		}, pr1, out1)
 	}()
 
 	if _, err := pw1.Write([]byte("session-1\n")); err != nil {
@@ -1719,18 +1709,16 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 	start := time.Now()
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel2()
-	err := Run(ctx2, Config{
+	err := runDialSplice(ctx2, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		Cache:          cacheStore,
 		StunPrimary:    "off",
 		HeadStart:      500 * time.Millisecond,
 		RelayTransport: tr2,
-		Stdin:          strings.NewReader("session-2\n"),
-		Stdout:         &out2,
 		Log:            io.Discard,
 		newSocket:      func() (net.PacketConn, error) { return callerEP2, nil },
 		startRelayFn:   func(context.Context, chan<- *winner) {},
-	})
+	}, strings.NewReader("session-2\n"), &out2)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("Run 2 failed to recover onto nodeEP2: %v", err)
@@ -1852,7 +1840,7 @@ func newDirectFallbackHarness(t *testing.T, opts directFallbackOpts) *directFall
 	}
 
 	go func() {
-		h.done <- Run(ctx, Config{
+		h.done <- runDialSplice(ctx, Config{
 			Relay: relay, Target: "gpu.tunn", Port: "22",
 			StunPrimary:           primary,
 			StunSecondary:         secondary,
@@ -1863,8 +1851,6 @@ func newDirectFallbackHarness(t *testing.T, opts directFallbackOpts) *directFall
 			ActiveMigrateTimeout:  opts.activeMigrateTimeout,
 			ActiveMigrateCooldown: -1,
 			Probe:                 h.probeCh,
-			Stdin:                 pr,
-			Stdout:                h.out,
 			Log:                   io.Discard,
 			OnRoute: func(rt link.Route) {
 				h.rtMu.Lock()
@@ -1908,7 +1894,7 @@ func newDirectFallbackHarness(t *testing.T, opts directFallbackOpts) *directFall
 					_ = c.Close()
 				}
 			},
-		})
+		}, pr, h.out)
 	}()
 
 	return h
@@ -2227,7 +2213,7 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel
 	go func() {
-		err := Run(ctx, Config{
+		err := runDialSplice(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			StunPrimary:         primary,
 			StunSecondary:       secondary,
@@ -2240,8 +2226,6 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 			PingInterval:        1 * time.Second,
 			DegradeConfirmDelay: 400 * time.Millisecond,
 			RelayTransport:      tr,
-			Stdin:               pr,
-			Stdout:              h.out,
 			Log:                 &h.logBuf,
 			OnRoute: func(rt link.Route) {
 				h.recordEvent(fmt.Sprintf("route %s rtt=%s", rt.Kind, rt.RTT))
@@ -2282,7 +2266,7 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 					_ = c.Close()
 				}
 			},
-		})
+		}, pr, h.out)
 		_ = pr.Close()
 		h.done <- err
 	}()
@@ -2985,15 +2969,13 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	err = Run(ctx, Config{
+	err = runDialSplice(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		StunPrimary:    primary,
 		StunSecondary:  secondary,
 		HeadStart:      50 * time.Millisecond,
 		WanWindow:      1500 * time.Millisecond,
 		RelayTransport: tr,
-		Stdin:          strings.NewReader("sym-stride\n"),
-		Stdout:         &out,
 		Log:            io.Discard,
 		OnRoute: func(rt link.Route) {
 			routeMu.Lock()
@@ -3006,7 +2988,7 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 			go echoBackend(srv)
 			ch <- &winner{kind: "relay", rw: relayDuplex{c}}
 		},
-	})
+	}, strings.NewReader("sym-stride\n"), &out)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -3417,15 +3399,13 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Config{
+		done <- runDialSplice(ctx, Config{
 			Relay:                 "relay.example:22",
 			Target:                "gpu.tunn",
 			Port:                  "22",
 			StunPrimary:           primary,
 			StunSecondary:         secondary,
 			DisablePeerRelay:      true,
-			Stdin:                 pr,
-			Stdout:                out,
 			Log:                   io.Discard,
 			HeadStart:             2 * time.Second,
 			UpgradeDelay:          150 * time.Millisecond,
@@ -3454,7 +3434,7 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 					}
 				}
 			},
-		})
+		}, pr, out)
 	}()
 
 	seenRoutes := func() []string {

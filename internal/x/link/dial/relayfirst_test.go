@@ -144,10 +144,10 @@ func TestRelayFirstDisabledSequential(t *testing.T) {
 
 	go func() {
 		start := time.Now()
-		_ = Run(ctx, Config{
+		_ = runDialSplice(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			StunPrimary: "off", DisableRelayFirst: true,
-			Stdin: strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
+			Log:       io.Discard,
 			HeadStart: 20 * time.Millisecond, WanWindow: 300 * time.Millisecond,
 			RelayTransport: tr,
 			learnPeer: func(context.Context) (peer, error) {
@@ -155,7 +155,7 @@ func TestRelayFirstDisabledSequential(t *testing.T) {
 					cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}, nil
 			},
 			startRelayFn: func(context.Context, chan<- *winner) { signaled <- time.Since(start) },
-		})
+		}, strings.NewReader(""), io.Discard)
 	}()
 
 	select {
@@ -360,10 +360,10 @@ func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Config{
+		done <- runDialSplice(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
 			StunPrimary: primary, StunSecondary: secondary,
-			Stdin: pr, Stdout: out, Log: io.Discard,
+			Log:       io.Discard,
 			HeadStart: 20 * time.Millisecond, WanWindow: 3 * time.Second,
 			UpgradeDelay:       60 * time.Second,
 			CarryoverTimeout:   5 * time.Second,
@@ -371,7 +371,7 @@ func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 			OnRoute:            func(rt link.Route) { routes <- rt },
 			RelayTransport:     tr,
 			newSocket:          func() (net.PacketConn, error) { return callerEP, nil },
-		})
+		}, pr, out)
 	}()
 
 	if _, err := pw.Write([]byte("hi\n")); err != nil {

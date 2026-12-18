@@ -323,14 +323,14 @@ func TestRunPeerRelayWins(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := Run(ctx, Config{
+	err := runDialSplice(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		StunPrimary: "off", Stdin: strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
+		StunPrimary: "off", Log: io.Discard,
 		HeadStart: 20 * time.Millisecond, PeerRelayWindow: 3 * time.Second,
 		RelayTransport: tr,
 		learnPeer:      func(context.Context) (peer, error) { return peer{}, nil },
 		startRelayFn:   func(context.Context, chan<- *winner) {},
-	})
+	}, strings.NewReader("hi\n"), &out)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -365,14 +365,14 @@ func TestRunPeerRelayTop2Racing(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := Run(ctx, Config{
+	err := runDialSplice(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		StunPrimary: "off", Stdin: strings.NewReader("two\n"), Stdout: &out, Log: io.Discard,
+		StunPrimary: "off", Log: io.Discard,
 		HeadStart: 20 * time.Millisecond, PeerRelayWindow: 3 * time.Second,
 		RelayTransport: tr,
 		learnPeer:      func(context.Context) (peer, error) { return peer{}, nil },
 		startRelayFn:   func(context.Context, chan<- *winner) {},
-	})
+	}, strings.NewReader("two\n"), &out)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -488,15 +488,15 @@ func TestPeerRelayWarmTicketFailsOverWhenR1TargetUnbound(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err = Run(ctx, Config{
+	err = runDialSplice(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		Cache: cacheStore, StunPrimary: "off",
-		Stdin: strings.NewReader("failover-ok\n"), Stdout: &out, Log: io.Discard,
+		Log:       io.Discard,
 		HeadStart: 20 * time.Millisecond, PeerRelayWindow: 3 * time.Second,
 		RelayTransport: tr,
 		learnPeer:      func(context.Context) (peer, error) { return peer{}, nil },
 		startRelayFn:   func(context.Context, chan<- *winner) {},
-	})
+	}, strings.NewReader("failover-ok\n"), &out)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}

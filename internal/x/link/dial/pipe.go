@@ -14,55 +14,65 @@ import (
 	"tunn.sh/internal/x/link/resume"
 )
 
-// pipe copies the caller's stdin/stdout to the winning path until the remote
-// side closes or ctx is canceled. It does not wait for the stdin copy
-// goroutine after remote EOF: on an abrupt disconnect (e.g. revocation),
-// OpenSSH will not close stdin until the ProxyCommand exits and closes stdout.
-func (r *runner) pipe(ctx context.Context, w *winner) error {
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = w.rw.Close()
-		case <-done:
-		}
-	}()
-	go func() {
-		_, _ = io.Copy(w.rw, r.cfg.Stdin)
-		_ = w.rw.CloseWrite()
-	}()
-	_, err := io.Copy(r.cfg.Stdout, w.rw)
-	// A QUIC application close with code 0 is the peer's normal end-of-stream
-	// (both ends use it); read it as a clean EOF, not a failure.
-	var ae *quic.ApplicationError
-	if errors.As(err, &ae) && ae.ErrorCode == 0 {
-		err = nil
+// openDirect wraps a non-resume winning path as a net.Conn (with CloseWrite)
+// whose Close synchronously cancels the runner's session context, closes the
+// underlying path, and shuts down the runner's UDP transport.
+func (r *runner) openDirect(w *winner) net.Conn {
+	cancel := r.sessCancel
+	if cancel == nil {
+		cancel = func() {}
 	}
-	_ = w.rw.Close()
-	if err != nil && ctx.Err() != nil {
-		return ctx.Err()
+	return &directConn{
+		transportConn: newTransportConn(w.rw),
+		r:             r,
+		cancel:        cancel,
 	}
-	return err
+}
+
+type directConn struct {
+	*transportConn
+	r         *runner
+	cancel    context.CancelFunc
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (c *directConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.cancel()
+		c.closeErr = c.transportConn.Close()
+		c.r.shutdownUDP()
+	})
+	return c.closeErr
 }
 
 // ── resume (transport-agnostic session survival) ─────────────────────────────
 
-// pipeResume holds the caller's stdio with a resume.Client so the inner SSH
-// session survives a transport drop. The first dial hands the already-raced
-// winner to the client; every later dial re-punches and re-races, so the session
-// can migrate across transports (LAN QUIC ↔ WAN QUIC ↔ relay) without the
-// OpenSSH on the far end noticing. The session id, buffers and reattach HMAC
-// live in the client/node resume engines; the relay stays a blind forwarder.
+// openResume starts a resume.Client on the already-raced winner so the inner
+// SSH session survives a transport drop, waits for <-cl.Ready() under ctx, and
+// returns a net.Conn (with a no-op CloseWrite) backed by the client's
+// VirtualConn.
+//
+// Once openResume returns a conn, ctx is no longer observed: cl.Run,
+// probeOnNetworkChange, startUpgradeWithCarry, Probe, and udpTransport run
+// under the runner's internal sessCtx, which conn.Close() tears down
+// synchronously (calling shutdownUDP) with zero goroutine or socket leaks.
 //
 // carry is the Relay-First carryover channel (see relayfirst.go): when the race
 // landed on the relay with a direct-wan attempt still in flight, a non-nil carry
 // is drained after Ready() and its settled winner is swapped in with zero
 // interruption. A nil carry (the sequential race, or a non-punchable node)
 // leaves the background upgrade loop to find a better path on its own schedule.
-func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner) error {
-	rctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+func (r *runner) openResume(ctx context.Context, w *winner, carry <-chan *winner) (net.Conn, error) {
+	sessCtx, sessCancel := r.sessCtx, r.sessCancel
+	if sessCtx == nil {
+		sessCtx, sessCancel = context.WithCancel(context.Background())
+		r.sessCtx, r.sessCancel = sessCtx, sessCancel
+	}
+	cleanupSetup := func() {
+		sessCancel()
+		r.shutdownUDP()
+	}
 
 	var mu sync.Mutex
 	var cl *resume.Client
@@ -79,7 +89,7 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 		if cl != nil {
 			dropErr = cl.LastDropErr()
 		}
-		return r.redialWithReason(rctx, dropErr)
+		return r.redialWithReason(sessCtx, dropErr)
 	}
 
 	r.setRouteKind(w.kind)
@@ -89,7 +99,7 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 	}
 	rcfg.OnRTT = r.reportLiveRTT
 	rcfg.HedgeDial = func(hctx context.Context) (net.Conn, func(), error) {
-		dctx, hcancel := context.WithCancel(rctx)
+		dctx, hcancel := context.WithCancel(sessCtx)
 		defer hcancel()
 		stop := context.AfterFunc(hctx, hcancel)
 		defer stop()
@@ -97,7 +107,7 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 	}
 	if onReconnect := r.cfg.OnReconnect; onReconnect != nil {
 		rcfg.OnReconnect = func(st resume.ReconnectState) {
-			if rctx.Err() != nil {
+			if sessCtx.Err() != nil {
 				return
 			}
 			onReconnect(link.ReconnectStatus{
@@ -111,17 +121,25 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 	cl, err = resume.NewClient(dial, rcfg)
 	if err != nil {
 		_ = w.rw.Close()
-		return err
+		cleanupSetup()
+		return nil, err
 	}
-	done := make(chan error, 1)
-	go func() { done <- cl.Run(rctx) }()
+	runDone := make(chan error, 1)
+	go func() { runDone <- cl.Run(sessCtx) }()
 
 	select {
 	case <-cl.Ready():
-	case rerr := <-done:
-		return rerr
+	case rerr := <-runDone:
+		sessCancel()
+		_ = cl.Close()
+		r.shutdownUDP()
+		return nil, rerr
 	case <-ctx.Done():
-		return ctx.Err()
+		sessCancel()
+		_ = cl.Close()
+		<-runDone
+		r.shutdownUDP()
+		return nil, ctx.Err()
 	}
 
 	// Record the tier and active direct link before starting the network-change
@@ -136,13 +154,17 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 			r.observeDirectRTT(rtt)
 		}
 	}
-	defer r.clearActiveDirect()
 
+	var bgWG sync.WaitGroup
 	// A userspace network change or a wake from sleep can strand the live
 	// transport on a dead path: watch for one and try 1-RTT QUIC active
 	// migration (when direct) or probe the transport at once, so Run redials
 	// within the probe window instead of waiting the full DeadTimeout.
-	go r.probeOnNetworkChange(rctx, cl)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		r.probeOnNetworkChange(sessCtx, cl)
+	}()
 
 	// Report the link state to the caller for the life of the session via
 	// event-driven callbacks (replacing the old 500ms ticker), and track the
@@ -164,7 +186,7 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 			if up {
 				r.detachAt.Store(0)
 				p := r.pathCtrl.onLinkUp()
-				if rctx.Err() == nil && p != nil {
+				if sessCtx.Err() == nil && p != nil {
 					r.emitRoute(p)
 				}
 			} else {
@@ -174,7 +196,7 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 			}
 			if onLink != nil {
 				linkMu.Lock()
-				if rctx.Err() == nil {
+				if sessCtx.Err() == nil {
 					if !hasReported {
 						hasReported = true
 						if !up {
@@ -195,30 +217,53 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 			}
 		}
 		cl.OnTransport(emitLink)
-		defer cl.OnTransport(nil)
 	}
 
 	// Always run the background path upgrade: a session that lands on direct
 	// stays idle, one on peer-relay upgrades to direct when it appears, and a
 	// later fall back to the relay re-arms the probe (redial kicks it).
-	r.startUpgradeWithCarry(rctx, cl, carry)
+	upgradeDone := r.startUpgradeWithCarry(sessCtx, cl, carry)
 
-	// End the session if the caller's context is cancelled, so the byte pipe
-	// and Run unblock instead of lingering on an idle-but-live transport.
-	stopClose := context.AfterFunc(rctx, func() { _ = cl.Close() })
-	defer stopClose()
+	return &resumeConn{
+		Conn:        cl.Conn(),
+		cl:          cl,
+		r:           r,
+		cancel:      sessCancel,
+		runDone:     runDone,
+		upgradeDone: upgradeDone,
+		bgWG:        &bgWG,
+	}, nil
+}
 
-	// The read side drives termination: when the node closes the session (the
-	// inner sshd exits) the stream reads EOF and we return, without joining the
-	// stdin copy goroutine — OpenSSH does not close its stdin until this
-	// ProxyCommand exits, so joining it would deadlock. A local stdin EOF is not
-	// a session end (the half-close rides the inner SSH protocol, not the
-	// transport), so the goroutine simply stops copying.
-	go func() { _, _ = io.Copy(cl.Conn(), r.cfg.Stdin) }()
-	_, cerr := io.Copy(r.cfg.Stdout, cl.Conn())
-	cl.OnTransport(nil)
-	_ = cl.Close()
-	return cerr
+type resumeConn struct {
+	net.Conn    // *resume.VirtualConn
+	cl          *resume.Client
+	r           *runner
+	cancel      context.CancelFunc
+	runDone     <-chan error
+	upgradeDone <-chan struct{}
+	bgWG        *sync.WaitGroup
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// CloseWrite is a strict no-op on a resume session: the inner SSH protocol
+// carries the half-close, never the underlying resume VirtualConn.
+func (c *resumeConn) CloseWrite() error { return nil }
+
+func (c *resumeConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.cl.OnTransport(nil)
+		c.cancel()
+		c.closeErr = c.cl.Close()
+		<-c.runDone
+		<-c.upgradeDone
+		c.bgWG.Wait()
+		c.r.clearActiveDirect()
+		c.r.shutdownUDP()
+	})
+	return c.closeErr
 }
 
 // transportConn adapts a raced duplex path to net.Conn for the resume engine,
@@ -229,12 +274,36 @@ type transportConn struct{ d duplex }
 
 func newTransportConn(d duplex) *transportConn { return &transportConn{d: d} }
 
-func (c *transportConn) Read(b []byte) (int, error)  { return c.d.Read(b) }
+func (c *transportConn) Read(b []byte) (int, error) {
+	n, err := c.d.Read(b)
+	var ae *quic.ApplicationError
+	if errors.As(err, &ae) && ae.ErrorCode == 0 {
+		err = io.EOF
+	}
+	return n, err
+}
+
 func (c *transportConn) Write(b []byte) (int, error) { return c.d.Write(b) }
 func (c *transportConn) Close() error                { return c.d.Close() }
 func (c *transportConn) CloseWrite() error           { return c.d.CloseWrite() }
-func (c *transportConn) LocalAddr() net.Addr         { return resumeAddr{} }
-func (c *transportConn) RemoteAddr() net.Addr        { return resumeAddr{} }
+
+func (c *transportConn) LocalAddr() net.Addr {
+	if a, ok := c.d.(interface{ LocalAddr() net.Addr }); ok {
+		if addr := a.LocalAddr(); addr != nil {
+			return addr
+		}
+	}
+	return resumeAddr{}
+}
+
+func (c *transportConn) RemoteAddr() net.Addr {
+	if a, ok := c.d.(interface{ RemoteAddr() net.Addr }); ok {
+		if addr := a.RemoteAddr(); addr != nil {
+			return addr
+		}
+	}
+	return resumeAddr{}
+}
 
 func (c *transportConn) SetDeadline(t time.Time) error {
 	if ds, ok := c.d.(interface{ SetDeadline(time.Time) error }); ok {
@@ -275,10 +344,22 @@ type quicPipe struct {
 }
 
 func (p *quicPipe) Read(b []byte) (int, error) {
+	var (
+		n   int
+		err error
+	)
 	if p.early != nil {
-		return p.early.read(b)
+		n, err = p.early.read(b)
+	} else {
+		n, err = p.st.Read(b)
 	}
-	return p.st.Read(b)
+	// A QUIC application close with code 0 is the peer's normal end-of-stream
+	// (both ends use it); read it as a clean EOF, not a failure.
+	var ae *quic.ApplicationError
+	if errors.As(err, &ae) && ae.ErrorCode == 0 {
+		err = io.EOF
+	}
+	return n, err
 }
 
 func (p *quicPipe) Write(b []byte) (int, error) {
@@ -288,12 +369,42 @@ func (p *quicPipe) Write(b []byte) (int, error) {
 	return p.st.Write(b)
 }
 
-// SetDeadline forwards the resume handshake deadline to the QUIC stream.
+func (p *quicPipe) LocalAddr() net.Addr {
+	if c := p.activeConn(); c != nil {
+		return c.LocalAddr()
+	}
+	return resumeAddr{}
+}
+
+func (p *quicPipe) RemoteAddr() net.Addr {
+	if c := p.activeConn(); c != nil {
+		return c.RemoteAddr()
+	}
+	return resumeAddr{}
+}
+
+// SetDeadline forwards the deadline to the QUIC stream.
 func (p *quicPipe) SetDeadline(t time.Time) error {
 	if p.early != nil {
 		return p.early.setDeadline(t)
 	}
 	return p.st.SetDeadline(t)
+}
+
+// SetReadDeadline forwards the read deadline to the QUIC stream.
+func (p *quicPipe) SetReadDeadline(t time.Time) error {
+	if p.early != nil {
+		return p.early.setReadDeadline(t)
+	}
+	return p.st.SetReadDeadline(t)
+}
+
+// SetWriteDeadline forwards the write deadline to the QUIC stream.
+func (p *quicPipe) SetWriteDeadline(t time.Time) error {
+	if p.early != nil {
+		return p.early.setWriteDeadline(t)
+	}
+	return p.st.SetWriteDeadline(t)
 }
 
 // CloseWrite half-closes the stream (OpenSSH's channel CloseWrite); QUIC's
@@ -341,3 +452,12 @@ func (p *quicPipe) Close() error {
 	_ = p.conn.CloseWithError(0, "")
 	return err
 }
+
+var (
+	_ net.Conn                        = (*directConn)(nil)
+	_ net.Conn                        = (*resumeConn)(nil)
+	_ net.Conn                        = (*transportConn)(nil)
+	_ net.Conn                        = (*quicPipe)(nil)
+	_ interface{ CloseWrite() error } = (*directConn)(nil)
+	_ interface{ CloseWrite() error } = (*resumeConn)(nil)
+)

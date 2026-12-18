@@ -178,7 +178,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 		handoff bool
 	)
 	if opts.relayFirst {
-		dt = newDirectTracker(ctx, r.carryoverTimeout(), wantCarry)
+		dt = newDirectTracker(r.sessionCtx(ctx), r.carryoverTimeout(), wantCarry)
 		defer func() {
 			if !handoff {
 				dt.cancel()

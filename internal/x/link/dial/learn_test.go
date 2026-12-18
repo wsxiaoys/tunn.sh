@@ -59,19 +59,17 @@ func TestRunPipesRelayWhenUDPInitFails(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	err := Run(ctx, Config{
+	err := runDialSplice(ctx, Config{
 		Relay:          "relay",
 		Target:         "gpu.tunn",
 		Port:           "22",
 		StunPrimary:    "off",
-		Stdin:          strings.NewReader("hello-over-relay\n"),
-		Stdout:         &out,
 		Log:            io.Discard,
 		RelayTransport: tr,
 		newSocket: func() (net.PacketConn, error) {
 			return nil, errors.New("udp unavailable")
 		},
-	})
+	}, strings.NewReader("hello-over-relay\n"), &out)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}

@@ -52,14 +52,14 @@ type Config struct {
 	Log        io.Writer           // diagnostics; nil discards
 	Cache      link.CacheStore     // optional cache store (nil disables persistence)
 
-	// OnData, when set, is called with each non-empty chunk read from dial.Run's
-	// Stdout. The slice is owned by the callback (not reused by the bridge).
-	// Returning false signals that the consumer port is gone and stops the
-	// session cleanly.
+	// OnData, when set, is called with each non-empty chunk read from the
+	// dialed connection. The slice is owned by the callback (not reused by the
+	// bridge). Returning false signals that the consumer port is gone and stops
+	// the session cleanly.
 	OnData func(chunk []byte) bool
 
-	// OnClose, when set, is called ONCE after dial.Run exits, guaranteed
-	// strictly after the last OnData call.
+	// OnClose, when set, is called ONCE after the dialed session exits,
+	// guaranteed strictly after the last OnData call.
 	OnClose func(err error)
 
 	// OnRoute, when set, is called with the live session's route each time it is
@@ -99,6 +99,7 @@ var newTransport = func(cfg Config) link.RelayTransport {
 type Session struct {
 	cfg       dial.Config
 	stdin     *byteQueue
+	stdout    *stdoutWriter
 	probeCh   chan struct{}
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -121,7 +122,7 @@ type Session struct {
 	onClose func(err error)
 }
 
-// Start launches dial.Run against an in-process byte stream and returns the
+// Start launches dial.Dial against an in-process byte stream and returns the
 // running Session. Call Close to stop it. quic-go's buffer-size advisory (which
 // the kernel's rmem_max can force even on a plain *net.UDPConn) is silenced
 // unless TUNN_DEBUG is true, so the embedding GUI's stderr stays clean.
@@ -136,6 +137,7 @@ func Start(cfg Config) (*Session, error) {
 	probeCh := make(chan struct{}, 1)
 	s := &Session{
 		stdin:   q,
+		stdout:  &stdoutWriter{onData: cfg.OnData, cancel: cancel},
 		probeCh: probeCh,
 		ctx:     ctx,
 		cancel:  cancel,
@@ -149,8 +151,6 @@ func Start(cfg Config) (*Session, error) {
 		Port:           cfg.Port,
 		Cache:          cfg.Cache,
 		Log:            logw,
-		Stdin:          q,
-		Stdout:         &stdoutWriter{onData: cfg.OnData, cancel: cancel},
 		RelayTransport: newTransport(cfg),
 		OnRoute: func(rt link.Route) {
 			s.mu.Lock()
@@ -173,23 +173,51 @@ func Start(cfg Config) (*Session, error) {
 
 func (s *Session) run() {
 	defer s.wg.Done()
-	err := dial.Run(s.ctx, s.cfg)
+	err := s.runConn()
 	_ = s.stdin.Close()
 	if s.onClose != nil {
 		s.onClose(err)
 	}
 }
 
-// Write enqueues bytes to be forwarded into dial.Run's Stdin without blocking.
-// It copies p before returning, so callers may reuse or free p immediately.
-// Returns ErrWriteBufferFull if the session's bounded buffer is full, or
-// io.ErrClosedPipe if the session or its write side is closed.
+func (s *Session) runConn() error {
+	conn, err := dial.Dial(s.ctx, s.cfg)
+	if err != nil {
+		return err
+	}
+	stopClose := context.AfterFunc(s.ctx, func() { _ = conn.Close() })
+	defer stopClose()
+	defer conn.Close()
+
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		_, _ = io.Copy(conn, s.stdin)
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+
+	_, err = io.Copy(s.stdout, conn)
+	_ = s.stdin.Close()
+	_ = conn.Close()
+	<-writeDone
+	if err != nil && s.ctx.Err() != nil && !errors.Is(err, errConsumerClosed) {
+		return s.ctx.Err()
+	}
+	return err
+}
+
+// Write enqueues bytes to be forwarded into the dialed connection without
+// blocking. It copies p before returning, so callers may reuse or free p
+// immediately. Returns ErrWriteBufferFull if the session's bounded buffer is
+// full, or io.ErrClosedPipe if the session or its write side is closed.
 func (s *Session) Write(p []byte) error {
 	return s.stdin.Write(p)
 }
 
-// CloseWrite signals EOF on the session's Stdin after all already-queued bytes
-// are drained by dial.Run. It is idempotent.
+// CloseWrite signals EOF on the session's write side after all already-queued
+// bytes are drained to the dialed connection. It is idempotent.
 func (s *Session) CloseWrite() error {
 	return s.stdin.CloseWrite()
 }
@@ -236,8 +264,8 @@ func (s *Session) recordLink(up bool) {
 	}
 }
 
-// Close cancels the dial engine, closes the write queue (unblocking Stdin),
-// and waits for dial.Run and OnClose to finish. It is idempotent.
+// Close cancels the dial engine, closes the write queue, and waits for the
+// session and OnClose to finish. It is idempotent.
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		s.cancel()
@@ -247,7 +275,7 @@ func (s *Session) Close() error {
 	return nil
 }
 
-// stdoutWriter adapts Config.OnData to dial.Config.Stdout (io.Writer).
+// stdoutWriter adapts Config.OnData to an io.Writer.
 type stdoutWriter struct {
 	onData func([]byte) bool
 	cancel context.CancelFunc
