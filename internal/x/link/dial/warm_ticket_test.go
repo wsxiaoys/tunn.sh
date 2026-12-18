@@ -181,6 +181,61 @@ func TestWarmTicketRotatedKeyMissBothSurfaces(t *testing.T) {
 	}
 }
 
+// TestWarmTicketClientDidResumeGateBothSurfaces independently pins the
+// client-side DidResume gate against a permissive node that would otherwise
+// serve a non-resumed ticket-only 1-RTT connection.
+func TestWarmTicketClientDidResumeGateBothSurfaces(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	var tk1, tk2 [32]byte
+	tk1[0] = 47
+	tk2[0] = 48
+	sim := startWarmSimConfig(t, key, tk1, warmSimConfig{
+		allow0RTT:            true,
+		allowUnresumedTicket: true,
+	}, echoBackend)
+
+	cache := newMemCacheStore()
+	warmTicketCache(t, sim, key, pub, cache)
+	sim.rotate(tk2)
+
+	cand := link.Candidate{Type: "host", Host: "127.0.0.1", Port: sim.port}
+	hostKeyLine := authKeyLine(t, key)
+
+	// Surface 1: (*Prober).Dial with TicketOnly must reject the non-resumed
+	// 1-RTT connection client-side with errWarmNoResume.
+	p := newTestProber(t, cache)
+	conn, err := p.Dial(
+		ctx5(t),
+		ProbeTarget{
+			Candidate:  cand,
+			HostKey:    hostKeyLine,
+			Flags:      link.DirectFlagDiag,
+			Timeout:    WarmLANTimeout,
+			Allow0RTT:  true,
+			TicketOnly: true,
+		},
+		nil,
+	)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("Prober.Dial TicketOnly succeeded on non-resumed 1-RTT connection; want errWarmNoResume")
+	}
+	if !errors.Is(err, errWarmNoResume) {
+		t.Fatalf("Prober.Dial error = %v; want errWarmNoResume", err)
+	}
+
+	// Surface 2: runner.ticketDirectRace must return nil (never a non-resumed
+	// 1-RTT winner) even when the server allows unresumed ticket-only sessions.
+	r := earlyRunner(t, 0, cache)
+	tc := r.ticketCacheFor(pub)
+	if w := r.ticketDirectRace(ctx5(t), []link.Candidate{cand}, pub, 0, tc); w != nil {
+		_ = w.rw.Close()
+		t.Fatal("runner.ticketDirectRace returned a non-resumed 1-RTT winner; want nil")
+	}
+}
+
 // TestWarmTicket0RTTRejectedRecovers1RTTBothSurfaces covers contract (c): when
 // the node accepts TLS session resumption (DidResume == true) but rejects 0-RTT
 // early data (Allow0RTT == false), the client sees quic.Err0RTTRejected and
@@ -287,10 +342,18 @@ func TestWarmTicketRaceClosesLosers(t *testing.T) {
 	var tk [32]byte
 	tk[0] = 45
 
+	// Cap HandshakeIdleTimeout below the 3s eventually window: when a losing
+	// goroutine is canceled inside quic.Transport.DialEarly after sending its
+	// Initial, quic-go destroys the client connection without sending a wire
+	// CONNECTION_CLOSE, so the losing EarlyListener holds the half-open early
+	// connection until HandshakeIdleTimeout (default 5s). Established (leaked)
+	// connections are unaffected by HandshakeIdleTimeout and still stay open
+	// for AcceptStream's 5s timeout, so real leaks still fail the 3s check.
+	simCfg := warmSimConfig{allow0RTT: true, handshakeIdleTimeout: time.Second}
 	sims := []*warmSim{
-		startWarmSim(t, key, tk, echoBackend),
-		startWarmSim(t, key, tk, echoBackend),
-		startWarmSim(t, key, tk, echoBackend),
+		startWarmSimConfig(t, key, tk, simCfg, echoBackend),
+		startWarmSimConfig(t, key, tk, simCfg, echoBackend),
+		startWarmSimConfig(t, key, tk, simCfg, echoBackend),
 	}
 	cache := newMemCacheStore()
 	warmTicketCache(t, sims[0], key, pub, cache)

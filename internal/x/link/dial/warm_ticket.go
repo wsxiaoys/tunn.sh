@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
 )
 
@@ -59,13 +60,20 @@ func warmTicketDial(ctx context.Context, udp *udpTransport, c link.Candidate, ho
 	tlsx := pinTLSTicketCached(hostPub, flags, cache)
 	qconn, err := udp.dialQUIC(dctx, addr, tlsx, quicConfig(), allow0RTT)
 	if err != nil {
+		if isRemoteAppClose(err) {
+			return nil, errWarmNoResume
+		}
 		return nil, err
 	}
 	select {
 	case <-qconn.HandshakeComplete():
 	case <-qconn.Context().Done():
 		_ = qconn.CloseWithError(0, "")
-		return nil, context.Cause(qconn.Context())
+		cause := context.Cause(qconn.Context())
+		if warmClosedNoResume(qconn, cause) {
+			return nil, errWarmNoResume
+		}
+		return nil, cause
 	case <-dctx.Done():
 		_ = qconn.CloseWithError(0, "")
 		return nil, dctx.Err()
@@ -94,6 +102,41 @@ func warmTicketDial(ctx context.Context, udp *udpTransport, c link.Candidate, ho
 	}
 	_ = pipe.SetDeadline(time.Time{})
 	return pipe, nil
+}
+
+// warmClosedNoResume reports whether a QUIC connection that closed while
+// awaiting HandshakeComplete was rejected because the peer did not resume a
+// cached TLS session. Two timings are possible when the peer rejects a
+// non-resumed ticket-only handshake:
+//   - The client completed the TLS handshake (HandshakeComplete && !DidResume)
+//     right as the peer's CONNECTION_CLOSE arrived, so select raced and picked
+//     Context().Done() instead of HandshakeComplete().
+//   - The peer's ListenEarly.Accept saw !DidResume and called CloseWithError
+//     before the client completed its handshake, which RFC 9000 §10.2.3 sends
+//     as a remote APPLICATION_ERROR transport close (possibly arriving before
+//     the client finishes processing ServerHello/Finished).
+//
+// Genuine transport/TLS errors (timeouts, bad ALPN/SNI, local host-key pin
+// mismatch, or closes on a resumed session) return false so their real cause
+// is preserved.
+func warmClosedNoResume(qconn *quic.Conn, cause error) bool {
+	tlsState := qconn.ConnectionState().TLS
+	if tlsState.DidResume {
+		return false
+	}
+	if tlsState.HandshakeComplete {
+		return true
+	}
+	return isRemoteAppClose(cause)
+}
+
+// isRemoteAppClose reports whether err is a remote QUIC APPLICATION_ERROR
+// transport close (RFC 9000 §10.2.3), which the peer sends when its
+// ListenEarly handler calls CloseWithError before handshake completion (e.g.
+// rejecting a non-resumed ticket-only handshake).
+func isRemoteAppClose(err error) bool {
+	var te *quic.TransportError
+	return errors.As(err, &te) && te.Remote && te.ErrorCode == quic.ApplicationErrorErrorCode
 }
 
 // warmTicketRace dials every candidate in cands concurrently via warmTicketDial
