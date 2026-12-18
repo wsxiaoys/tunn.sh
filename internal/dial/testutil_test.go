@@ -258,15 +258,6 @@ func (c *fakeClock) WaitForDurationRange(t *testing.T, minD, maxD time.Duration)
 	}
 }
 
-// newTestPool returns an isolated RelayPool and closes it on test cleanup so
-// parallel tests never share defaultRelayPool or leak reaper goroutines.
-func newTestPool(t *testing.T) *RelayPool {
-	t.Helper()
-	pool := &RelayPool{}
-	t.Cleanup(func() { _ = pool.Close() })
-	return pool
-}
-
 // deadPort returns a loopback port nothing is listening on.
 func deadPort(t *testing.T) string {
 	t.Helper()

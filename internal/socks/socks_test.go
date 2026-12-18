@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
 )
@@ -266,7 +267,7 @@ func routeRelay(t *testing.T, nodeAddr string) *fakeTransport {
 	t.Helper()
 	ft := &fakeTransport{nodeAddr: nodeAddr}
 	old := newTransport
-	newTransport = func(dial.RelayClientConfig) dial.RelayTransport { return ft }
+	newTransport = func(relayssh.RelayClientConfig) dial.RelayTransport { return ft }
 	t.Cleanup(func() { newTransport = old })
 	return ft
 }

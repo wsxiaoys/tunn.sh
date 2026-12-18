@@ -1,4 +1,4 @@
-package dial
+package relayssh
 
 import (
 	"bufio"
@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
 )
@@ -761,7 +762,7 @@ func TestRunInProcessDirectWins(t *testing.T) {
 	fr := startFakeRelay(t, resp, relayBannerBackend)
 
 	var out strings.Builder
-	err := Run(context.Background(), Config{
+	err := dial.Run(context.Background(), dial.Config{
 		Relay: fr.addr, Target: "gpu.tunn", Port: "22", CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
 		// Defer the relay fallback far past a loopback direct handshake: the
@@ -797,7 +798,7 @@ func TestRunInProcessRelayFallback(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := Run(ctx, Config{
+	err := dial.Run(ctx, dial.Config{
 		Relay: fr.addr, Target: "gpu.tunn", Port: "22", CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 50 * time.Millisecond,

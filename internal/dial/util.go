@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	randv2 "math/rand/v2"
@@ -18,41 +20,50 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/ssh"
-
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
 )
 
-// SplitRelay splits an ssh host ("tunn.sh") from an optional port.
-func SplitRelay(s string) (host, port string) {
+// splitRelay splits an ssh host ("tunn.sh") from an optional port.
+func splitRelay(s string) (host, port string) {
 	if h, p, err := net.SplitHostPort(s); err == nil {
 		return h, p
 	}
 	return s, ""
 }
 
-// splitRelay splits an ssh host ("tunn.sh") from an optional port.
-func splitRelay(s string) (host, port string) { return SplitRelay(s) }
-
 // ── TLS pinning ─────────────────────────────────────────────────────────────
 
-// parseHostKey parses the node's inner SSH host key (authorized_keys format)
-// and returns its ed25519 public key: the value the QUIC certificate must carry.
+const ed25519HostKeyType = "ssh-ed25519"
+
+// parseHostKey parses the node's inner SSH host key (OpenSSH authorized_keys
+// format: `ssh-ed25519 <base64> [comment]`) and returns its 32-byte Ed25519
+// public key: the value the QUIC certificate must carry. Rejects key options,
+// non-ed25519 key types, and malformed/extra wire bytes.
 func parseHostKey(line string) (ed25519.PublicKey, error) {
-	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(strings.TrimSpace(line)))
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) < 2 {
+		return nil, errors.New("malformed host key")
+	}
+	if fields[0] != ed25519HostKeyType {
+		return nil, errors.New("host key is not ed25519")
+	}
+	wire, err := base64.StdEncoding.DecodeString(fields[1])
 	if err != nil {
 		return nil, err
 	}
-	cpk, ok := key.(ssh.CryptoPublicKey)
-	if !ok {
-		return nil, errors.New("host key is not a crypto key")
+	// OpenSSH wire blob: uint32(11) || "ssh-ed25519" || uint32(32) || pub(32).
+	if len(wire) != 4+len(ed25519HostKeyType)+4+ed25519.PublicKeySize {
+		return nil, errors.New("malformed ed25519 host key")
 	}
-	pub, ok := cpk.CryptoPublicKey().(ed25519.PublicKey)
-	if !ok {
-		return nil, errors.New("host key is not ed25519")
+	if binary.BigEndian.Uint32(wire[0:4]) != uint32(len(ed25519HostKeyType)) ||
+		string(wire[4:15]) != ed25519HostKeyType ||
+		binary.BigEndian.Uint32(wire[15:19]) != ed25519.PublicKeySize {
+		return nil, errors.New("malformed ed25519 host key")
 	}
+	pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
+	copy(pub, wire[19:51])
 	return pub, nil
 }
 

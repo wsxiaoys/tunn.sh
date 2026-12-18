@@ -1,4 +1,4 @@
-package dial
+package relayssh
 
 import (
 	"context"
@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
 )
 
@@ -19,7 +20,7 @@ import (
 // over the multiplexed `signal` stream.
 func (c *RelayClient) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
 	return withRelay(c, ctx, func(rc *relayConn) (proto.RelayResp, error) {
-		resp, err := c.signalOp(rc, ctx, RelaySignalTimeout, proto.SignalOpRelay, c.cfg.Target, req)
+		resp, err := c.signalOp(rc, ctx, dial.RelaySignalTimeout, proto.SignalOpRelay, c.cfg.Target, req)
 		if err != nil {
 			return proto.RelayResp{}, err
 		}
@@ -38,8 +39,8 @@ func (c *RelayClient) Relay(ctx context.Context, req proto.RelayReq) (proto.Rela
 // target's inner ssh port. OpenChannel returns only once the relay has accepted
 // the channel, which it does only after the node stream is open, so a returned
 // stream is a ready path.
-func (c *RelayClient) DialRelay(ctx context.Context) (duplex, error) {
-	return withRelay(c, ctx, func(rc *relayConn) (duplex, error) {
+func (c *RelayClient) DialRelay(ctx context.Context) (dial.Duplex, error) {
+	return withRelay(c, ctx, func(rc *relayConn) (dial.Duplex, error) {
 		dest := c.cfg.Target
 		if c.resumeFallback.Load() {
 			dest = proto.ResumeTargetPrefix + dest
@@ -67,7 +68,7 @@ func (c *RelayClient) DialRelay(ctx context.Context) (duplex, error) {
 // `signal` stream.
 func (c *RelayClient) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 	return withRelay(c, ctx, func(rc *relayConn) (proto.ResolveInfo, error) {
-		resp, err := c.signalOp(rc, ctx, ResolveTimeout, proto.SignalOpResolve, c.cfg.Target, nil)
+		resp, err := c.signalOp(rc, ctx, dial.ResolveTimeout, proto.SignalOpResolve, c.cfg.Target, nil)
 		if err != nil {
 			return proto.ResolveInfo{}, err
 		}
@@ -84,8 +85,8 @@ func (c *RelayClient) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 
 // DialDiag opens the relay diagnostic session (`diag <target>`) on the shared
 // relay connection and returns its stdin/stdout as a duplex.
-func (c *RelayClient) DialDiag(ctx context.Context) (DiagStream, error) {
-	return withRelay(c, ctx, func(rc *relayConn) (DiagStream, error) {
+func (c *RelayClient) DialDiag(ctx context.Context) (dial.DiagStream, error) {
+	return withRelay(c, ctx, func(rc *relayConn) (dial.DiagStream, error) {
 		rc.acquire()
 		ok := false
 		defer func() {

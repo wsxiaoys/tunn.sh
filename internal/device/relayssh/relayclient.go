@@ -1,4 +1,4 @@
-package dial
+package relayssh
 
 import (
 	"context"
@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/ssh443"
 )
 
 // relaySetupTimeout bounds the relay connection setup — the TCP/SSH handshake
@@ -100,7 +102,7 @@ func NewRelayClient(cfg RelayClientConfig) *RelayClient {
 }
 
 func (c *RelayClient) addr() string {
-	host, port := splitRelay(c.cfg.Relay)
+	host, port := ssh443.SplitRelay(c.cfg.Relay)
 	if port == "" {
 		port = "22"
 	}

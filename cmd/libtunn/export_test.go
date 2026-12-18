@@ -22,6 +22,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/dialbridge"
 	"tunn.sh/internal/netiface"
@@ -772,7 +773,7 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 	t.Cleanup(func() { roomWatchRunner = orig })
 
 	cancelled := make(chan struct{}, 1)
-	roomWatchRunner = func(ctx context.Context, _ dial.RelayClientConfig, onLine func([]byte)) error {
+	roomWatchRunner = func(ctx context.Context, _ relayssh.RelayClientConfig, onLine func([]byte)) error {
 		onLine([]byte(`{"room":"r1","self":"me","nodes":[]}`))
 		onLine([]byte(`{"room":"r1","self":"me","nodes":[{"name":"gpu","online":true}]}`))
 		<-ctx.Done()
@@ -828,7 +829,7 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 
 	// Clean server-side stream end (runner emits a line and returns nil without
 	// stopping) must still post an error/EOF message so the client reconnects.
-	roomWatchRunner = func(_ context.Context, _ dial.RelayClientConfig, onLine func([]byte)) error {
+	roomWatchRunner = func(_ context.Context, _ relayssh.RelayClientConfig, onLine func([]byte)) error {
 		onLine([]byte(`{"room":"r1","self":"me","nodes":[]}`))
 		return nil
 	}
@@ -922,7 +923,7 @@ func startTestSSHExecServer(t *testing.T, hostSigner ssh.Signer, onExec func(cmd
 // observed host key on TOFU and matching-pin calls, and rejects a mismatched
 // pin.
 func TestRoomInfoHostKeyPinning(t *testing.T) {
-	t.Cleanup(func() { dial.DefaultRelayPool().Reset() })
+	t.Cleanup(func() { relayssh.DefaultRelayPool().Reset() })
 
 	hostKeyPEM, wantHostKey := testKeyPEM(t)
 	hostSigner, err := ssh.ParsePrivateKey([]byte(hostKeyPEM))
@@ -975,7 +976,7 @@ func TestRoomInfoHostKeyPinning(t *testing.T) {
 // pool, returns {"ok":true,"stdout":"..."} on success, and returns
 // {"ok":false,"error":"..."} on invalid inputs or relay failures.
 func TestRelayExec(t *testing.T) {
-	t.Cleanup(func() { dial.DefaultRelayPool().Reset() })
+	t.Cleanup(func() { relayssh.DefaultRelayPool().Reset() })
 
 	hostKeyPEM, wantHostKey := testKeyPEM(t)
 	hostSigner, err := ssh.ParsePrivateKey([]byte(hostKeyPEM))

@@ -1,4 +1,4 @@
-package dial
+package relayssh
 
 import (
 	"context"
@@ -9,8 +9,6 @@ import (
 	"reflect"
 	"syscall"
 	"time"
-
-	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/proto"
 )
@@ -64,8 +62,7 @@ func relayConnDead(err error) bool {
 		return true
 	}
 	// The relay answered and refused the channel: the connection is fine.
-	var oce *ssh.OpenChannelError
-	if errors.As(err, &oce) {
+	if RelayRefused(err) {
 		return false
 	}
 	if errors.Is(err, io.EOF) ||
@@ -196,7 +193,7 @@ func withRelay[T any](c *RelayClient, ctx context.Context, fn func(rc *relayConn
 	}
 	v, err := fn(rc)
 	if err == nil || ctx.Err() != nil || !relayConnDead(err) {
-		return v, err
+		return v, wrapRelayRefusal(err)
 	}
 	if errors.Is(err, errRelayConnStalled) {
 		c.cfg.Pool.retire(rc)
@@ -206,9 +203,10 @@ func withRelay[T any](c *RelayClient, ctx context.Context, fn func(rc *relayConn
 	rc, err = c.connect(ctx)
 	if err != nil {
 		var zero T
-		return zero, err
+		return zero, wrapRelayRefusal(err)
 	}
-	return fn(rc)
+	v, err = fn(rc)
+	return v, wrapRelayRefusal(err)
 }
 
 // signalOp issues one signaling op over the connection's multiplexed `signal`

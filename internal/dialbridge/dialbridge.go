@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/dial"
 )
 
@@ -85,7 +86,7 @@ type Config struct {
 // one warm relay *ssh.Client instead of dialing a new TCP + SSH connection
 // apiece.
 var newTransport = func(cfg Config) dial.RelayTransport {
-	return dial.NewRelayClient(dial.RelayClientConfig{
+	return relayssh.NewRelayClient(relayssh.RelayClientConfig{
 		Relay: cfg.Relay, User: cfg.User, Target: cfg.Target, Port: cfg.Port,
 		Signer: cfg.Signer, HostKey: cfg.HostKey, HostKeyPin: cfg.HostKeyPin,
 	})

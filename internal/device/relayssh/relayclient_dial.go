@@ -1,4 +1,4 @@
-package dial
+package relayssh
 
 import (
 	"context"
@@ -83,8 +83,8 @@ func (c *RelayClient) dialTCP(ctx context.Context, addr string) (net.Conn, error
 // (auto) or forced (always). The two paths hand the same net.Conn to
 // ssh.NewClientConn, so everything above is identical.
 func (c *RelayClient) dial(ctx context.Context) (net.Conn, error) {
-	mode := SSH443Mode()
-	url, hasURL := SSH443URL(c.cfg.Relay)
+	mode := ssh443.SSH443Mode()
+	url, hasURL := ssh443.SSH443URL(c.cfg.Relay)
 	if mode == "off" || !hasURL {
 		return c.dialTCP(ctx, c.addr())
 	}
@@ -98,9 +98,9 @@ func (c *RelayClient) dial(ctx context.Context) (net.Conn, error) {
 }
 
 // dialAuto runs the shared Happy Eyeballs staggered race between direct TCP :22
-// and :443 WebSocket (see DialSSH443Auto).
+// and :443 WebSocket (see ssh443.DialSSH443Auto).
 func (c *RelayClient) dialAuto(ctx context.Context, url string) (net.Conn, error) {
-	return DialSSH443Auto(ctx,
+	return ssh443.DialSSH443Auto(ctx,
 		func(dctx context.Context) (net.Conn, error) {
 			return c.dialTCP(dctx, c.addr())
 		},

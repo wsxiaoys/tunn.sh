@@ -1,4 +1,4 @@
-package dial
+package ssh443
 
 import (
 	"context"
@@ -18,8 +18,8 @@ import (
 // policy: off, always, or auto (probe :22 once and fall back only when it is
 // unreachable; default).
 const (
-	dialSSH443Env    = "TUNN_SSH_443"
-	dialSSH443URLEnv = "TUNN_SSH_443_URL"
+	SSH443Env    = "TUNN_SSH_443"
+	SSH443URLEnv = "TUNN_SSH_443_URL"
 	// SSH443AutoHeadStart is how long auto mode gives direct TCP :22 before
 	// starting the :443 WebSocket fallback concurrently (Happy Eyeballs). If
 	// :22 fails immediately (e.g. RST / connection refused), :443 starts at
@@ -27,11 +27,19 @@ const (
 	SSH443AutoHeadStart = 250 * time.Millisecond
 )
 
+// SplitRelay splits an ssh host ("tunn.sh") from an optional port.
+func SplitRelay(s string) (host, port string) {
+	if h, p, err := net.SplitHostPort(s); err == nil {
+		return h, p
+	}
+	return s, ""
+}
+
 // SSH443Mode returns the fallback policy: explicit TUNN_SSH_443 wins,
 // otherwise <DataDir>/prefs.json's ssh_443 (when true -> "always"), else
 // "auto".
 func SSH443Mode() string {
-	if v := strings.ToLower(strings.TrimSpace(os.Getenv(dialSSH443Env))); v != "" {
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv(SSH443Env))); v != "" {
 		switch v {
 		case "off", "0", "false", "no", "never":
 			return "off"
@@ -52,10 +60,10 @@ func SSH443Mode() string {
 // relay. A relay addressed at a custom non-22 port with no explicit endpoint is
 // a local/dev relay, not tunn.sh over :443.
 func SSH443URL(relay string) (string, bool) {
-	if u := strings.TrimSpace(os.Getenv(dialSSH443URLEnv)); u != "" {
+	if u := strings.TrimSpace(os.Getenv(SSH443URLEnv)); u != "" {
 		return u, true
 	}
-	host, port := splitRelay(relay)
+	host, port := SplitRelay(relay)
 	if port != "" && port != "22" {
 		return "", false
 	}

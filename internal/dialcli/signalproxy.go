@@ -23,6 +23,7 @@ import (
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/ssh443"
 )
 
 // This file implements the persistent multiplexed signaling path that removes
@@ -685,7 +686,7 @@ func signalUpstreamArgs(relay, proxyCmd string) []string {
 	} else {
 		args = append(args, "-o", "ProxyCommand=none")
 	}
-	host, port := dial.SplitRelay(relay)
+	host, port := ssh443.SplitRelay(relay)
 	if port != "" && port != "22" {
 		args = append(args, "-p", port)
 	}

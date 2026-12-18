@@ -9,6 +9,7 @@ import (
 	"errors"
 	"time"
 
+	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/dial"
 )
 
@@ -44,7 +45,7 @@ func pingNode(relay, target, user, keyPEM, hostKeyLine string) string {
 	// DefaultRelayPool(), so this rides the same warm connection a terminal
 	// open or room refresh already dialed.
 	cfg.Target = target
-	rc := dial.NewRelayClient(cfg)
+	rc := relayssh.NewRelayClient(cfg)
 
 	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
 	defer cancel()

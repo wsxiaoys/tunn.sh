@@ -14,8 +14,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -30,13 +28,10 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/diag"
-	"tunn.sh/internal/edgehttp"
-	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/natlab"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
-	"tunn.sh/internal/store"
 	"tunn.sh/internal/stun"
 )
 
@@ -3480,80 +3475,35 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 
 	_ = startSim(t, nodeKey, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(softClose{c}) })
 
-	// Local fake relay SSH server serving both punch signaling and the resume
-	// fallback direct-tcpip stream into the same resume.Manager.
-	fr := startFakeRelay(t, proto.PunchResp{
+	// Local :22/:443 RelayTransport fake serving both punch signaling and the
+	// resume fallback stream into the same resume.Manager. When block22 is
+	// flipped on (simulating a :443-only restricted network), :22 fails and the
+	// transport falls back to the :443 WebSocket path (incrementing wsHits).
+	var (
+		refuseDirect atomic.Bool
+		block22      atomic.Bool
+		wsHits       atomic.Int32
+	)
+	// Refuse relay fallback during initial connect so the session
+	// deterministically opens over direct QUIC first, then re-enable before
+	// roaming to :443 WS.
+	refuseDirect.Store(true)
+
+	punchResp := proto.PunchResp{
 		OK:         true,
 		Resume:     true,
 		HostKey:    hostKeyLine,
 		Candidates: []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
-	}, func(c net.Conn) {
-		_ = mgr.Serve(c)
-	})
-	// Refuse direct-tcpip during initial connect so the session deterministically
-	// opens over direct QUIC first, then re-enable before roaming to :443 WS.
-	fr.refuseDirect.Store(true)
-
-	// Local edgehttp :443 WebSocket server fronting the fake relay SSH server.
-	callerKey := testSigner(t)
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
 	}
-	if _, err := st.CreateRoom(store.KeyString(callerKey.PublicKey())); err != nil {
-		t.Fatal(err)
-	}
-	var wsHits atomic.Int32
-	baseHandler := edgehttp.New(edgehttp.Config{Mesh: mesh.New(st), HandleSSH: dialAndSplice(fr.addr)}).Handler()
-	webSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-		wsHits.Add(1)
-		baseHandler.ServeHTTP(rw, req)
-	}))
-	t.Cleanup(webSrv.Close)
-
-	t.Setenv(dialSSH443Env, "auto")
-	t.Setenv(dialSSH443URLEnv, "ws"+strings.TrimPrefix(webSrv.URL, "http"))
-
-	// Toggleable :22 TCP dialer: initially connects normally; when block22 is
-	// flipped on, existing :22 connections are severed (as on a network roam)
-	// and new :22 dials silently blackhole until ctx.Done().
-	var (
-		block22    atomic.Bool
-		tcpMu      sync.Mutex
-		tcpConns   []net.Conn
-		severTCP22 = func() {
-			tcpMu.Lock()
-			conns := tcpConns
-			tcpConns = nil
-			tcpMu.Unlock()
-			for _, c := range conns {
-				_ = c.Close()
-			}
-		}
-	)
-	rc := NewRelayClient(RelayClientConfig{
-		Relay:   fr.addr,
-		Target:  "gpu.tunn",
-		Port:    "22",
-		Signer:  callerKey,
-		HostKey: ssh.FixedHostKey(fr.pub),
-		Pool:    newTestPool(t),
-		dialTCP: func(ctx context.Context, addr string) (net.Conn, error) {
-			if block22.Load() {
-				<-ctx.Done()
-				return nil, ctx.Err()
-			}
-			var d net.Dialer
-			c, err := d.DialContext(ctx, "tcp", addr)
-			if err == nil {
-				tcpMu.Lock()
-				tcpConns = append(tcpConns, c)
-				tcpMu.Unlock()
-			}
-			return c, err
+	rc := &roam443FakeTransport{
+		punchResp:    punchResp,
+		refuseDirect: &refuseDirect,
+		block22:      &block22,
+		wsHits:       &wsHits,
+		serveFallback: func(c net.Conn) {
+			_ = mgr.Serve(c)
 		},
-	})
-	t.Cleanup(func() { _ = rc.Close() })
+	}
 
 	var (
 		routeMu sync.Mutex
@@ -3572,7 +3522,7 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay:                 fr.addr,
+			Relay:                 "relay.example:22",
 			Target:                "gpu.tunn",
 			Port:                  "22",
 			CacheDir:              t.TempDir(),
@@ -3633,10 +3583,10 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 
 	// 2. Roam to a :443-only restricted network: blackhole UDP and TCP :22,
 	// sever old :22 sockets, and trigger a network change probe.
-	fr.refuseDirect.Store(false)
+	refuseDirect.Store(false)
 	nodeEP.Blackhole(true)
 	block22.Store(true)
-	severTCP22()
+	rc.sever22()
 	probeCh <- struct{}{}
 
 	if _, err := pw.Write([]byte("during-443\n")); err != nil {
@@ -3688,4 +3638,74 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 	_ = pw.Close()
 	_ = pr.Close()
 	<-done
+}
+
+// roam443FakeTransport is a local :22/:443 RelayTransport fake for
+// TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack.
+type roam443FakeTransport struct {
+	punchResp     proto.PunchResp
+	refuseDirect  *atomic.Bool
+	block22       *atomic.Bool
+	wsHits        *atomic.Int32
+	serveFallback func(net.Conn)
+
+	mu      sync.Mutex
+	conns22 []net.Conn
+}
+
+func (f *roam443FakeTransport) SetResumeFallback(bool) {}
+
+func (f *roam443FakeTransport) RetireStalePool(time.Time) {
+	f.sever22()
+}
+
+func (f *roam443FakeTransport) sever22() {
+	f.mu.Lock()
+	conns := f.conns22
+	f.conns22 = nil
+	f.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+type roamStaticPunch struct{ resp proto.PunchResp }
+
+func (p roamStaticPunch) Exchange(proto.PunchReq) (proto.PunchResp, error) { return p.resp, nil }
+func (p roamStaticPunch) Close() error                                     { return nil }
+
+func (f *roam443FakeTransport) StartPunch(ctx context.Context) (RelayPunch, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if f.block22.Load() {
+		f.wsHits.Add(1)
+	}
+	return roamStaticPunch{resp: f.punchResp}, nil
+}
+
+func (f *roam443FakeTransport) DialRelay(ctx context.Context) (duplex, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if f.refuseDirect.Load() {
+		return nil, &fakeRelayRefusalErr{msg: "direct-tcpip refused"}
+	}
+	clientSide, serverSide := net.Pipe()
+	if f.block22.Load() {
+		f.wsHits.Add(1)
+	} else {
+		f.mu.Lock()
+		f.conns22 = append(f.conns22, clientSide, serverSide)
+		f.mu.Unlock()
+	}
+	go func() {
+		defer serverSide.Close()
+		f.serveFallback(serverSide)
+	}()
+	return pipeDuplexResume{clientSide}, nil
+}
+
+func (f *roam443FakeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{OK: false}, nil
 }
