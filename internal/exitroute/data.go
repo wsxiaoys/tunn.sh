@@ -19,6 +19,11 @@ import (
 const (
 	regionMagic   = "TXRT"
 	regionVersion = uint8(1)
+
+	maxBuckets     = 1024
+	maxV4Ranges    = 1 << 20
+	maxV6Ranges    = 1 << 20
+	maxDomainBytes = 16 << 20
 )
 
 //go:embed regions.bin.gz
@@ -40,7 +45,7 @@ func loadEmbedded() (*RegionData, error) {
 }
 
 // embeddedLoaded reports whether the embedded region database has been
-// decompressed and decoded. Used by tests to verify ModeAll never triggers it.
+// decompressed and decoded.
 func embeddedLoaded() bool {
 	return embeddedIsLoad.Load()
 }
@@ -65,10 +70,38 @@ type RegionBucket struct {
 	Domains []string
 }
 
+// regionBucket stores a single region's lookup tables in a compact, GC-friendly
+// layout: sorted IP range slices plus a single newline-delimited sorted domain
+// blob indexed by uint32 offsets (zero per-domain heap allocations or pointers).
 type regionBucket struct {
-	v4      []IPv4Range
-	v6      []IPv6Range
-	domains map[string]struct{}
+	v4            []IPv4Range
+	v6            []IPv6Range
+	domainBlob    string
+	domainOffsets []uint32
+}
+
+func (b *regionBucket) domainAt(i int) string {
+	start := b.domainOffsets[i]
+	var end uint32
+	if i+1 < len(b.domainOffsets) {
+		end = b.domainOffsets[i+1] - 1
+	} else {
+		end = uint32(len(b.domainBlob))
+	}
+	return b.domainBlob[start:end]
+}
+
+func (b *regionBucket) hasDomain(target string) bool {
+	lo, hi := 0, len(b.domainOffsets)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if b.domainAt(mid) < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(b.domainOffsets) && b.domainAt(lo) == target
 }
 
 // RegionData holds decoded region buckets for fast IP and domain lookups.
@@ -85,7 +118,7 @@ func (d *RegionData) BucketStats(code uint16) (v4Count, v6Count, domainCount int
 	if !ok {
 		return 0, 0, 0, false
 	}
-	return len(b.v4), len(b.v6), len(b.domains), true
+	return len(b.v4), len(b.v6), len(b.domainOffsets), true
 }
 
 // MergeIPv4Ranges returns a sorted slice of disjoint, non-adjacent inclusive IPv4 ranges.
@@ -180,9 +213,20 @@ func MergeIPv6Ranges(ranges []IPv6Range) []IPv6Range {
 
 // EncodeRegionData writes buckets in the gzip-compressed TXRT v1 binary format.
 func EncodeRegionData(w io.Writer, buckets []RegionBucket) error {
-	if len(buckets) > math.MaxUint16 {
-		return fmt.Errorf("exitroute: too many buckets: %d", len(buckets))
+	if len(buckets) > maxBuckets {
+		return fmt.Errorf("exitroute: too many buckets: %d (max %d)", len(buckets), maxBuckets)
 	}
+	seenCodes := make(map[uint16]struct{}, len(buckets))
+	for _, b := range buckets {
+		if b.Code == 0 {
+			return errors.New("exitroute: bucket code must be non-zero")
+		}
+		if _, dup := seenCodes[b.Code]; dup {
+			return fmt.Errorf("exitroute: duplicate bucket code %d", b.Code)
+		}
+		seenCodes[b.Code] = struct{}{}
+	}
+
 	gz, err := gzip.NewWriterLevel(w, gzip.BestCompression)
 	if err != nil {
 		return err
@@ -209,6 +253,10 @@ func EncodeRegionData(w io.Writer, buckets []RegionBucket) error {
 		}
 
 		v4 := MergeIPv4Ranges(b.IPv4)
+		if len(v4) > maxV4Ranges {
+			_ = gz.Close()
+			return fmt.Errorf("exitroute: too many IPv4 ranges: %d (max %d)", len(v4), maxV4Ranges)
+		}
 		binary.BigEndian.PutUint32(u32[:], uint32(len(v4)))
 		if _, err := gz.Write(u32[:]); err != nil {
 			_ = gz.Close()
@@ -224,6 +272,10 @@ func EncodeRegionData(w io.Writer, buckets []RegionBucket) error {
 		}
 
 		v6 := MergeIPv6Ranges(b.IPv6)
+		if len(v6) > maxV6Ranges {
+			_ = gz.Close()
+			return fmt.Errorf("exitroute: too many IPv6 ranges: %d (max %d)", len(v6), maxV6Ranges)
+		}
 		binary.BigEndian.PutUint32(u32[:], uint32(len(v6)))
 		if _, err := gz.Write(u32[:]); err != nil {
 			_ = gz.Close()
@@ -253,6 +305,10 @@ func EncodeRegionData(w io.Writer, buckets []RegionBucket) error {
 		}
 		sort.Strings(domList)
 		domBytes := []byte(strings.Join(domList, "\n"))
+		if len(domBytes) > maxDomainBytes {
+			_ = gz.Close()
+			return fmt.Errorf("exitroute: domain table too large: %d bytes (max %d)", len(domBytes), maxDomainBytes)
+		}
 
 		binary.BigEndian.PutUint32(u32[:], uint32(len(domBytes)))
 		if _, err := gz.Write(u32[:]); err != nil {
@@ -289,6 +345,9 @@ func DecodeRegionData(r io.Reader) (*RegionData, error) {
 		return nil, fmt.Errorf("exitroute: unsupported version %d", hdr[4])
 	}
 	bucketCount := int(binary.BigEndian.Uint16(hdr[5:7]))
+	if bucketCount > maxBuckets {
+		return nil, fmt.Errorf("exitroute: bucket count %d exceeds limit %d", bucketCount, maxBuckets)
+	}
 	buckets := make(map[uint16]*regionBucket, bucketCount)
 
 	var u16 [2]byte
@@ -299,11 +358,21 @@ func DecodeRegionData(r io.Reader) (*RegionData, error) {
 			return nil, fmt.Errorf("exitroute: read bucket code: %w", err)
 		}
 		code := binary.BigEndian.Uint16(u16[:])
+		if code == 0 {
+			return nil, errors.New("exitroute: bucket code must be non-zero")
+		}
+		if _, dup := buckets[code]; dup {
+			return nil, fmt.Errorf("exitroute: duplicate bucket code %d", code)
+		}
 
 		if _, err := io.ReadFull(gz, u32[:]); err != nil {
 			return nil, fmt.Errorf("exitroute: read v4 count: %w", err)
 		}
-		v4Count := int(binary.BigEndian.Uint32(u32[:]))
+		v4CountU32 := binary.BigEndian.Uint32(u32[:])
+		if v4CountU32 > maxV4Ranges {
+			return nil, fmt.Errorf("exitroute: v4 range count %d exceeds limit %d", v4CountU32, maxV4Ranges)
+		}
+		v4Count := int(v4CountU32)
 		var v4 []IPv4Range
 		if v4Count > 0 {
 			v4Buf := make([]byte, v4Count*8)
@@ -313,17 +382,26 @@ func DecodeRegionData(r io.Reader) (*RegionData, error) {
 			v4 = make([]IPv4Range, v4Count)
 			for j := 0; j < v4Count; j++ {
 				off := j * 8
-				v4[j] = IPv4Range{
-					Start: binary.BigEndian.Uint32(v4Buf[off : off+4]),
-					End:   binary.BigEndian.Uint32(v4Buf[off+4 : off+8]),
+				start := binary.BigEndian.Uint32(v4Buf[off : off+4])
+				end := binary.BigEndian.Uint32(v4Buf[off+4 : off+8])
+				if start > end {
+					return nil, fmt.Errorf("exitroute: invalid v4 range [%d, %d]", start, end)
 				}
+				if j > 0 && v4[j-1].End >= start {
+					return nil, fmt.Errorf("exitroute: unsorted or overlapping v4 ranges at index %d", j)
+				}
+				v4[j] = IPv4Range{Start: start, End: end}
 			}
 		}
 
 		if _, err := io.ReadFull(gz, u32[:]); err != nil {
 			return nil, fmt.Errorf("exitroute: read v6 count: %w", err)
 		}
-		v6Count := int(binary.BigEndian.Uint32(u32[:]))
+		v6CountU32 := binary.BigEndian.Uint32(u32[:])
+		if v6CountU32 > maxV6Ranges {
+			return nil, fmt.Errorf("exitroute: v6 range count %d exceeds limit %d", v6CountU32, maxV6Ranges)
+		}
+		v6Count := int(v6CountU32)
 		var v6 []IPv6Range
 		if v6Count > 0 {
 			v6Buf := make([]byte, v6Count*32)
@@ -335,34 +413,104 @@ func DecodeRegionData(r io.Reader) (*RegionData, error) {
 				off := j * 32
 				copy(v6[j].Start[:], v6Buf[off:off+16])
 				copy(v6[j].End[:], v6Buf[off+16:off+32])
+				if cmpIPv6(v6[j].Start, v6[j].End) > 0 {
+					return nil, fmt.Errorf("exitroute: invalid v6 range at index %d", j)
+				}
+				if j > 0 && cmpIPv6(v6[j-1].End, v6[j].Start) >= 0 {
+					return nil, fmt.Errorf("exitroute: unsorted or overlapping v6 ranges at index %d", j)
+				}
 			}
 		}
 
 		if _, err := io.ReadFull(gz, u32[:]); err != nil {
 			return nil, fmt.Errorf("exitroute: read domain length: %w", err)
 		}
-		domLen := int(binary.BigEndian.Uint32(u32[:]))
-		domains := make(map[string]struct{})
+		domLenU32 := binary.BigEndian.Uint32(u32[:])
+		if domLenU32 > maxDomainBytes {
+			return nil, fmt.Errorf("exitroute: domain length %d exceeds limit %d", domLenU32, maxDomainBytes)
+		}
+		domLen := int(domLenU32)
+		var domainBlob string
+		var domainOffsets []uint32
 		if domLen > 0 {
 			domBuf := make([]byte, domLen)
 			if _, err := io.ReadFull(gz, domBuf); err != nil {
 				return nil, fmt.Errorf("exitroute: read domains: %w", err)
 			}
-			for _, line := range strings.Split(string(domBuf), "\n") {
-				if line != "" {
-					domains[line] = struct{}{}
-				}
-			}
+			domainBlob, domainOffsets = buildDomainIndex(string(domBuf))
 		}
 
 		buckets[code] = &regionBucket{
-			v4:      v4,
-			v6:      v6,
-			domains: domains,
+			v4:            v4,
+			v6:            v6,
+			domainBlob:    domainBlob,
+			domainOffsets: domainOffsets,
 		}
 	}
 
 	return &RegionData{buckets: buckets}, nil
+}
+
+// buildDomainIndex builds a compact (blob, offsets) index for binary-search
+// domain lookup. When raw is already strictly sorted with no empty lines (the
+// canonical EncodeRegionData output), it reuses raw in-place with zero extra
+// string allocations.
+func buildDomainIndex(raw string) (string, []uint32) {
+	nLines := strings.Count(raw, "\n") + 1
+	offsets := make([]uint32, 0, nLines)
+
+	strictSorted := true
+	prev := ""
+	pos := uint32(0)
+	rest := raw
+	for {
+		line, after, found := strings.Cut(rest, "\n")
+		if line == "" || (len(offsets) > 0 && line <= prev) {
+			strictSorted = false
+			break
+		}
+		offsets = append(offsets, pos)
+		prev = line
+		if !found {
+			break
+		}
+		pos += uint32(len(line) + 1)
+		rest = after
+	}
+	if strictSorted {
+		return raw, offsets
+	}
+
+	// Fallback for unsorted or non-canonical domain streams: deduplicate and sort.
+	domSet := make(map[string]struct{}, nLines)
+	rest = raw
+	for {
+		line, after, found := strings.Cut(rest, "\n")
+		if line != "" {
+			domSet[line] = struct{}{}
+		}
+		if !found {
+			break
+		}
+		rest = after
+	}
+	if len(domSet) == 0 {
+		return "", nil
+	}
+	list := make([]string, 0, len(domSet))
+	for d := range domSet {
+		list = append(list, d)
+	}
+	sort.Strings(list)
+
+	blob := strings.Join(list, "\n")
+	offsets = make([]uint32, len(list))
+	pos = 0
+	for i, d := range list {
+		offsets[i] = pos
+		pos += uint32(len(d) + 1)
+	}
+	return blob, offsets
 }
 
 // MatchIP reports whether ip falls within any range in the bucket for code.
@@ -408,20 +556,21 @@ func (d *RegionData) MatchIP(code uint16, ip netip.Addr) bool {
 
 // MatchDomain reports whether host matches any domain suffix in the bucket for code.
 // It walks host from most-specific to least-specific label (e.g. a.b.c -> b.c -> c).
+// Empty or malformed hostnames (such as "", "...", or ".example.com") return false.
 func (d *RegionData) MatchDomain(code uint16, host string) bool {
 	if d == nil || host == "" {
 		return false
 	}
 	b := d.buckets[code]
-	if b == nil || len(b.domains) == 0 {
+	if b == nil || len(b.domainOffsets) == 0 {
 		return false
 	}
-	h := strings.TrimRight(strings.ToLower(host), ".")
-	if h == "" {
+	h := strings.TrimSuffix(strings.ToLower(host), ".")
+	if h == "" || h[0] == '.' || h[len(h)-1] == '.' || strings.Contains(h, "..") {
 		return false
 	}
 	for {
-		if _, ok := b.domains[h]; ok {
+		if b.hasDomain(h) {
 			return true
 		}
 		dot := strings.IndexByte(h, '.')

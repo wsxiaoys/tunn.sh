@@ -1,6 +1,7 @@
 package exitroute
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -61,7 +62,7 @@ type Policy struct {
 // ParsePolicy parses a policy string:
 //   - "" or "all" (case-insensitive, surrounding whitespace ignored) -> ModeAll
 //   - "bypass:<code>" or "only:<code>" where <code> is a non-zero uint16
-//     in decimal (e.g. "86") or hex (e.g. "0x56").
+//     in base-10 decimal (e.g. "86") or 0x/0X-prefixed hex (e.g. "0x56").
 func ParsePolicy(raw string) (Policy, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" || strings.EqualFold(s, "all") {
@@ -80,11 +81,43 @@ func ParsePolicy(raw string) (Policy, error) {
 	default:
 		return Policy{}, fmt.Errorf("exitroute: unknown mode in policy %q", raw)
 	}
-	v, err := strconv.ParseUint(codeStr, 0, 16)
-	if err != nil || v == 0 {
+	code, err := parseRegionCode(codeStr)
+	if err != nil {
 		return Policy{}, fmt.Errorf("exitroute: invalid region code in policy %q", raw)
 	}
-	return Policy{Mode: mode, Code: uint16(v)}, nil
+	return Policy{Mode: mode, Code: code}, nil
+}
+
+func parseRegionCode(s string) (uint16, error) {
+	if s == "" {
+		return 0, errors.New("empty code")
+	}
+	base := 10
+	digits := s
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		base = 16
+		digits = s[2:]
+		if digits == "" {
+			return 0, errors.New("empty hex code")
+		}
+	}
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		if base == 10 {
+			if c < '0' || c > '9' {
+				return 0, errors.New("invalid decimal digit")
+			}
+		} else {
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return 0, errors.New("invalid hex digit")
+			}
+		}
+	}
+	v, err := strconv.ParseUint(digits, base, 16)
+	if err != nil || v == 0 {
+		return 0, errors.New("code out of range")
+	}
+	return uint16(v), nil
 }
 
 // String formats the policy canonically: "" for ModeAll, or

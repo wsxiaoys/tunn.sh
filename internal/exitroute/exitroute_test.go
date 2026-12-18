@@ -7,16 +7,20 @@ import (
 	"math"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
-// TestModeAllDoesNotLoadEmbedded must run before any test that triggers
-// loadEmbedded() so it can verify ModeAll never decompresses regions.bin.gz.
 func TestModeAllDoesNotLoadEmbedded(t *testing.T) {
-	if embeddedLoaded() {
-		t.Fatal("embedded region data already loaded before ModeAll test")
-	}
-	r := New(Policy{Mode: ModeAll})
+	t.Parallel()
+
+	data := makeTestData(t)
+	var loads atomic.Int32
+	r := newWithLoader(Policy{Mode: ModeAll}, func() (*RegionData, error) {
+		loads.Add(1)
+		return data, nil
+	})
+
 	cases := []struct {
 		host string
 		want Action
@@ -27,14 +31,24 @@ func TestModeAllDoesNotLoadEmbedded(t *testing.T) {
 		{"192.168.1.1", ActionDirect},
 		{"alice.tunn", ActionNode},
 		{"tunn.sh", ActionDirect},
+		{"app.tunn.sh", ActionDirect},
 	}
 	for _, tc := range cases {
 		if got := r.Match(tc.host); got != tc.want {
 			t.Errorf("Match(%q) = %v, want %v", tc.host, got, tc.want)
 		}
 	}
-	if embeddedLoaded() {
-		t.Fatal("ModeAll triggered lazy-loading of embedded region data")
+	if n := loads.Load(); n != 0 {
+		t.Fatalf("ModeAll triggered lazy loader %d times, want 0", n)
+	}
+
+	// Switching to ModeBypass should trigger the lazy loader.
+	r.SetPolicy(Policy{Mode: ModeBypass, Code: 0x56})
+	if got := r.Match("example.com"); got != ActionDirect {
+		t.Fatalf("ModeBypass Match(example.com) = %v, want ActionDirect", got)
+	}
+	if n := loads.Load(); n == 0 {
+		t.Fatal("ModeBypass did not invoke lazy loader")
 	}
 }
 
@@ -51,6 +65,8 @@ func TestPolicyParseAndFormat(t *testing.T) {
 		{"all", Policy{Mode: ModeAll}, ""},
 		{" ALL ", Policy{Mode: ModeAll}, ""},
 		{"bypass:86", Policy{Mode: ModeBypass, Code: 86}, "bypass:86"},
+		{"bypass:010", Policy{Mode: ModeBypass, Code: 10}, "bypass:10"}, // decimal, not octal
+		{"bypass:086", Policy{Mode: ModeBypass, Code: 86}, "bypass:86"},
 		{"bypass:0x56", Policy{Mode: ModeBypass, Code: 86}, "bypass:86"},
 		{"BYPASS:0X56", Policy{Mode: ModeBypass, Code: 86}, "bypass:86"},
 		{"only:86", Policy{Mode: ModeOnly, Code: 86}, "only:86"},
@@ -76,9 +92,19 @@ func TestPolicyParseAndFormat(t *testing.T) {
 		"bypass:",
 		"bypass:0",
 		"bypass:0x0",
+		"bypass:0x",
+		"bypass:0X",
 		"bypass:-1",
+		"bypass:+86",
 		"bypass:65536",
 		"bypass:abc",
+		"bypass:86:",
+		"bypass:8_6",
+		"bypass:0x5_6",
+		"bypass: 86",
+		"bypass :86",
+		"bypass : 86",
+		"bypass:８６",
 		"only:0",
 		"only:xyz",
 		"direct:86",
@@ -254,6 +280,12 @@ func TestRegionDataMatchIPAndDomain(t *testing.T) {
 		{0x56, "a.b.tld", true},
 		{0x56, "tld", true},
 		{0x56, "other.org", false},
+		{0x56, "", false},
+		{0x56, ".", false},
+		{0x56, "...", false},
+		{0x56, ".example.com", false},
+		{0x56, "a..example.com", false},
+		{0x56, "example.com..", false},
 		{0x99, "example.com", false},
 	}
 	for _, tc := range domCases {
@@ -263,27 +295,157 @@ func TestRegionDataMatchIPAndDomain(t *testing.T) {
 	}
 }
 
-func TestDecodeRegionDataErrors(t *testing.T) {
+func gzipBytes(t *testing.T, raw []byte) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(raw); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return &buf
+}
+
+func TestEncodeDecodeRegionDataValidation(t *testing.T) {
 	t.Parallel()
 
+	// EncodeRegionData validation: zero code and duplicate codes.
+	var tmp bytes.Buffer
+	if err := EncodeRegionData(&tmp, []RegionBucket{{Code: 0}}); err == nil {
+		t.Error("EncodeRegionData accepted Code == 0")
+	}
+	if err := EncodeRegionData(&tmp, []RegionBucket{{Code: 1}, {Code: 1}}); err == nil {
+		t.Error("EncodeRegionData accepted duplicate bucket codes")
+	}
+
+	// Invalid gzip.
 	if _, err := DecodeRegionData(bytes.NewReader([]byte("not-gzip"))); err == nil {
 		t.Error("expected error for invalid gzip")
 	}
 
-	var badMagic bytes.Buffer
-	gz := gzip.NewWriter(&badMagic)
-	_, _ = gz.Write([]byte("XXXX\x01\x00\x00"))
-	_ = gz.Close()
-	if _, err := DecodeRegionData(&badMagic); err == nil {
+	// Bad magic and unsupported version.
+	if _, err := DecodeRegionData(gzipBytes(t, []byte("XXXX\x01\x00\x00"))); err == nil {
 		t.Error("expected error for bad magic")
 	}
-
-	var badVer bytes.Buffer
-	gz = gzip.NewWriter(&badVer)
-	_, _ = gz.Write([]byte("TXRT\x02\x00\x00"))
-	_ = gz.Close()
-	if _, err := DecodeRegionData(&badVer); err == nil {
+	if _, err := DecodeRegionData(gzipBytes(t, []byte("TXRT\x02\x00\x00"))); err == nil {
 		t.Error("expected error for unsupported version")
+	}
+
+	// Truncated header / body.
+	if _, err := DecodeRegionData(gzipBytes(t, []byte("TXRT\x01"))); err == nil {
+		t.Error("expected error for truncated header")
+	}
+	if _, err := DecodeRegionData(gzipBytes(t, []byte("TXRT\x01\x00\x01\x00"))); err == nil {
+		t.Error("expected error for truncated bucket code")
+	}
+
+	// Bucket count over cap.
+	overBuckets := []byte("TXRT\x01\x00\x00")
+	binary.BigEndian.PutUint16(overBuckets[5:7], maxBuckets+1)
+	if _, err := DecodeRegionData(gzipBytes(t, overBuckets)); err == nil {
+		t.Error("expected error for bucket count over limit")
+	}
+
+	// Code == 0 in stream.
+	zeroCode := []byte{
+		'T', 'X', 'R', 'T', 1, 0, 1,
+		0, 0, // code 0
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	}
+	if _, err := DecodeRegionData(gzipBytes(t, zeroCode)); err == nil {
+		t.Error("expected error for bucket code 0")
+	}
+
+	// Duplicate bucket code in stream.
+	dupCode := []byte{
+		'T', 'X', 'R', 'T', 1, 0, 2,
+		0, 0x56, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0x56, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	}
+	if _, err := DecodeRegionData(gzipBytes(t, dupCode)); err == nil {
+		t.Error("expected error for duplicate bucket code")
+	}
+
+	// Huge v4Count / v6Count / domLen over caps (must fail before allocating).
+	hugeV4 := make([]byte, 7+2+4)
+	copy(hugeV4, "TXRT\x01\x00\x01\x00\x56")
+	binary.BigEndian.PutUint32(hugeV4[9:13], maxV4Ranges+1)
+	if _, err := DecodeRegionData(gzipBytes(t, hugeV4)); err == nil {
+		t.Error("expected error for v4Count over limit")
+	}
+
+	hugeV6 := make([]byte, 7+2+4+4)
+	copy(hugeV6, "TXRT\x01\x00\x01\x00\x56")
+	binary.BigEndian.PutUint32(hugeV6[13:17], maxV6Ranges+1)
+	if _, err := DecodeRegionData(gzipBytes(t, hugeV6)); err == nil {
+		t.Error("expected error for v6Count over limit")
+	}
+
+	hugeDom := make([]byte, 7+2+4+4+4)
+	copy(hugeDom, "TXRT\x01\x00\x01\x00\x56")
+	binary.BigEndian.PutUint32(hugeDom[17:21], maxDomainBytes+1)
+	if _, err := DecodeRegionData(gzipBytes(t, hugeDom)); err == nil {
+		t.Error("expected error for domain length over limit")
+	}
+
+	// Inverted IPv4 range (Start > End).
+	invV4 := make([]byte, 7+2+4+8+4+4)
+	copy(invV4, "TXRT\x01\x00\x01\x00\x56")
+	binary.BigEndian.PutUint32(invV4[9:13], 1)
+	binary.BigEndian.PutUint32(invV4[13:17], 20)
+	binary.BigEndian.PutUint32(invV4[17:21], 10)
+	if _, err := DecodeRegionData(gzipBytes(t, invV4)); err == nil {
+		t.Error("expected error for inverted v4 range")
+	}
+
+	// Overlapping/unsorted IPv4 ranges.
+	unsortedV4 := make([]byte, 7+2+4+16+4+4)
+	copy(unsortedV4, "TXRT\x01\x00\x01\x00\x56")
+	binary.BigEndian.PutUint32(unsortedV4[9:13], 2)
+	binary.BigEndian.PutUint32(unsortedV4[13:17], 10)
+	binary.BigEndian.PutUint32(unsortedV4[17:21], 20)
+	binary.BigEndian.PutUint32(unsortedV4[21:25], 20) // overlaps previous end
+	binary.BigEndian.PutUint32(unsortedV4[25:29], 30)
+	if _, err := DecodeRegionData(gzipBytes(t, unsortedV4)); err == nil {
+		t.Error("expected error for overlapping v4 ranges")
+	}
+
+	// Inverted IPv6 range (Start > End).
+	invV6 := make([]byte, 7+2+4+4+32+4)
+	copy(invV6, "TXRT\x01\x00\x01\x00\x56")
+	binary.BigEndian.PutUint32(invV6[13:17], 1)
+	invV6[17+15] = 2 // start = ::2
+	invV6[33+15] = 1 // end   = ::1
+	if _, err := DecodeRegionData(gzipBytes(t, invV6)); err == nil {
+		t.Error("expected error for inverted v6 range")
+	}
+
+	// Unsorted IPv6 ranges.
+	unsortedV6 := make([]byte, 7+2+4+4+64+4)
+	copy(unsortedV6, "TXRT\x01\x00\x01\x00\x56")
+	binary.BigEndian.PutUint32(unsortedV6[13:17], 2)
+	unsortedV6[17+15] = 5 // start0 = ::5
+	unsortedV6[33+15] = 8 // end0   = ::8
+	unsortedV6[49+15] = 7 // start1 = ::7 (overlaps)
+	unsortedV6[65+15] = 9 // end1   = ::9
+	if _, err := DecodeRegionData(gzipBytes(t, unsortedV6)); err == nil {
+		t.Error("expected error for overlapping v6 ranges")
+	}
+
+	// Non-canonical (unsorted + empty lines) domain blob still decodes and matches.
+	nonCanon := make([]byte, 7+2+4+4+4)
+	copy(nonCanon, "TXRT\x01\x00\x01\x00\x56")
+	rawDoms := []byte("zeta.org\n\nalpha.com\nalpha.com\n")
+	binary.BigEndian.PutUint32(nonCanon[17:21], uint32(len(rawDoms)))
+	nonCanon = append(nonCanon, rawDoms...)
+	d, err := DecodeRegionData(gzipBytes(t, nonCanon))
+	if err != nil {
+		t.Fatalf("DecodeRegionData non-canonical domains: %v", err)
+	}
+	if !d.MatchDomain(0x56, "sub.alpha.com") || !d.MatchDomain(0x56, "zeta.org") {
+		t.Error("non-canonical domain index failed to match expected domains")
 	}
 }
 
@@ -302,6 +464,8 @@ func TestRouterMatchModesAndSpecialTargets(t *testing.T) {
 		{"ALICE.TUNN.", ActionNode},
 		{"tunn.sh", ActionDirect},
 		{"TUNN.SH.", ActionDirect},
+		{"app.tunn.sh", ActionDirect},
+		{"edge.tunn.sh", ActionDirect},
 		{"localhost", ActionDirect},
 		{"api.localhost", ActionDirect},
 		{"printer.local", ActionDirect},
@@ -323,6 +487,17 @@ func TestRouterMatchModesAndSpecialTargets(t *testing.T) {
 		{"::ffff:127.0.0.1", ActionDirect},   // 4-in-6 loopback
 		{"169.254.1.1", ActionDirect},        // link-local v4
 		{"198.18.0.1", ActionDirect},         // benchmarking
+		{"0.0.0.1", ActionDirect},            // RFC 1122 "this network"
+		{"192.0.0.1", ActionDirect},          // RFC 6890 IETF protocol assignments
+		{"192.88.99.1", ActionDirect},        // RFC 7526 deprecated 6to4 relay
+		{"240.0.0.1", ActionDirect},          // RFC 1112 reserved
+		{"255.255.255.255", ActionDirect},    // limited broadcast
+		{"2002::1", ActionDirect},            // 6to4
+		{"2001::1", ActionDirect},            // Teredo
+		{"2001:2::1", ActionDirect},          // IPv6 benchmarking
+		{"2001:10::1", ActionDirect},         // ORCHID
+		{"2001:20::1", ActionDirect},         // ORCHIDv2
+		{"100::1", ActionDirect},             // outside 2000::/3
 	}
 
 	policies := []Policy{
@@ -338,6 +513,14 @@ func TestRouterMatchModesAndSpecialTargets(t *testing.T) {
 			if got := r.Match(tc.host); got != tc.want {
 				t.Errorf("policy=%v Match(%q) = %v, want %v", p, tc.host, got, tc.want)
 			}
+		}
+	}
+
+	// Bare suffixes without a leading label must not falsely match .tunn or local suffixes.
+	rAll := NewWithData(Policy{Mode: ModeAll}, data)
+	for _, bare := range []string{".tunn", "..tunn", ".local", ".lan", ".localhost", ".home.arpa", ".tunn.sh"} {
+		if got := rAll.Match(bare); got != ActionExit {
+			t.Errorf("ModeAll Match(%q) = %v, want ActionExit (not node/local suffix)", bare, got)
 		}
 	}
 
@@ -360,7 +543,6 @@ func TestRouterMatchModesAndSpecialTargets(t *testing.T) {
 		{"site.tld", ActionExit, ActionDirect, ActionExit, ActionExit, ActionDirect},
 	}
 
-	rAll := NewWithData(Policy{Mode: ModeAll}, data)
 	rBypass56 := NewWithData(Policy{Mode: ModeBypass, Code: 0x56}, data)
 	rOnly56 := NewWithData(Policy{Mode: ModeOnly, Code: 0x56}, data)
 	rBypassUnk := NewWithData(Policy{Mode: ModeBypass, Code: 0x99}, data)
@@ -424,6 +606,7 @@ func TestRouterConcurrentSetPolicyAndMatch(t *testing.T) {
 }
 
 func TestEmbeddedRegionsValid(t *testing.T) {
+	t.Parallel()
 	r := New(Policy{Mode: ModeBypass, Code: 0x56})
 	_ = r.Match("8.8.8.8")
 	if !embeddedLoaded() {

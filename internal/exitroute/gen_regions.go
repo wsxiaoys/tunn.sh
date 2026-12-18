@@ -105,11 +105,15 @@ func loadIPs(path string) ([]exitroute.IPv4Range, []exitroute.IPv6Range, error) 
 		}
 		if pfx, err := netip.ParsePrefix(line); err == nil {
 			pfx = pfx.Masked()
-			addr := pfx.Addr().Unmap()
+			addr := pfx.Addr()
+			bits := pfx.Bits()
+			if addr.Is4In6() && bits >= 96 {
+				addr = addr.Unmap()
+				bits -= 96
+			}
 			if addr.Is4() {
 				a4 := addr.As4()
 				start := binary.BigEndian.Uint32(a4[:])
-				bits := pfx.Bits()
 				var hostMask uint32
 				if bits < 32 {
 					hostMask = ^uint32(0) >> uint(bits)
@@ -117,7 +121,7 @@ func loadIPs(path string) ([]exitroute.IPv4Range, []exitroute.IPv6Range, error) 
 				v4 = append(v4, exitroute.IPv4Range{Start: start, End: start | hostMask})
 			} else if addr.Is6() {
 				start := addr.As16()
-				end := ipv6Broadcast(start, pfx.Bits())
+				end := ipv6Broadcast(start, bits)
 				v6 = append(v6, exitroute.IPv6Range{Start: start, End: end})
 			}
 			continue
