@@ -82,7 +82,7 @@ func TestProbeUpgradeFindsDirect(t *testing.T) {
 	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 100 * time.Millisecond,
@@ -93,7 +93,7 @@ func TestProbeUpgradeFindsDirect(t *testing.T) {
 		return peer{
 			resume:  true,
 			hostPub: key.Public().(ed25519.PublicKey),
-			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 		}, nil
 	}
 
@@ -120,9 +120,9 @@ func peerRelayOffer(name, token string, node *testNode) link.RelayOffer {
 		Name:          name,
 		VNI:           401,
 		Token:         "bind-" + token,
-		TargetHostKey: node.hostKeyLine,
+		TargetHostKey: node.HostKeyLine,
 		PunchToken:    token,
-		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 	}
 }
 
@@ -131,7 +131,7 @@ func peerRelayOffer(name, token string, node *testNode) link.RelayOffer {
 func TestProbeUpgradeFindsPeerRelay(t *testing.T) {
 	t.Parallel()
 	relay := startTestNode(t, testHostKey(t), "tokA", echoBackend)
-	tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{peerRelayOffer("r1", "tokA", relay)}}}
+	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{peerRelayOffer("r1", "tokA", relay)}}, 0)
 
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: time.Second,
@@ -158,7 +158,7 @@ func TestProbeUpgradeFindsPeerRelay(t *testing.T) {
 // probe gives up at the upgrade window instead of blocking on the relay.
 func TestProbeUpgradeNoPath(t *testing.T) {
 	t.Parallel()
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
 		UpgradeWindow: 300 * time.Millisecond,
@@ -188,7 +188,7 @@ func TestUpgradeLoopNoWinnerDebugLog(t *testing.T) {
 
 		cl, _ := loopbackResumeClient(t)
 		clock := newFakeClock(time.Unix(1_700_000_000, 0))
-		tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+		tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 
 		var buf bytes.Buffer
 		r := newPeerRelayRunner(t, Config{
@@ -249,7 +249,7 @@ func TestUpgradeLoopNoWinnerDebugLog(t *testing.T) {
 
 		cl, _ := loopbackResumeClient(t)
 		clock := newFakeClock(time.Unix(1_700_000_000, 0))
-		tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+		tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 
 		var buf bytes.Buffer
 		r := newPeerRelayRunner(t, Config{
@@ -284,7 +284,7 @@ func TestUpgradeLoopNoWinnerDebugLog(t *testing.T) {
 
 		cl, _ := loopbackResumeClient(t)
 		clock := newFakeClock(time.Unix(1_700_000_000, 0))
-		tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+		tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 
 		var buf bytes.Buffer
 		inProbe := make(chan struct{}, 1)
@@ -390,7 +390,7 @@ func TestUpgradeLoopIdlesOnDirect(t *testing.T) {
 	t.Parallel()
 	cl, _ := loopbackResumeClient(t)
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 
 	var probes atomic.Int32
 	r := newPeerRelayRunner(t, Config{
@@ -440,7 +440,7 @@ func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 
 	routes := make(chan link.Route, 8)
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
 		UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 2 * time.Second,
@@ -454,7 +454,7 @@ func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
 		return peer{
 			hostPub: key.Public().(ed25519.PublicKey),
-			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 		}, nil
 	}
 
@@ -530,7 +530,7 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 		PunchToken:    "punch-tok",
 		Candidates:    []link.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
 	}
-	tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}}
+	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
 
 	routes := make(chan link.Route, 8)
 	r := newPeerRelayRunner(t, Config{
@@ -549,7 +549,7 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 		probes.Add(1)
 		return peer{
 			hostPub: key.Public().(ed25519.PublicKey),
-			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 		}, nil
 	}
 	r.setPathTier(pathPeerRelay)
@@ -631,7 +631,7 @@ func TestUpgradeLoopPeerRelayToDirectWithWinnablePeerRelay(t *testing.T) {
 		PunchToken:    "tok",
 		Candidates:    []link.Candidate{{Type: "host", Host: prAddr.IP.String(), Port: prAddr.Port}},
 	}
-	tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}}
+	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
 
 	routes := make(chan link.Route, 8)
 	r := &runner{
@@ -849,7 +849,7 @@ func TestUpgradeLoopPeerRelayLateral(t *testing.T) {
 		// The candidate peer relay serves the SAME session manager, so the
 		// swap's REATTACH lands on the live session.
 		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) { _ = mgr.Serve(c) })
-		tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{peerRelayOffer("r2", "tok", prNode)}}}
+		tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{peerRelayOffer("r2", "tok", prNode)}}, 0)
 
 		routes := make(chan link.Route, 8)
 		r := newPeerRelayRunner(t, Config{
@@ -929,7 +929,7 @@ func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
 		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) {
 			_ = mgr.Serve(&slowConn{Conn: c, d: 60 * time.Millisecond})
 		})
-		tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{peerRelayOffer("near-r-slow-b", "tok", prNode)}}}
+		tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{peerRelayOffer("near-r-slow-b", "tok", prNode)}}, 0)
 		routes := make(chan link.Route, 8)
 		var logBuf bufWriter
 		r := newPeerRelayRunner(t, Config{
@@ -985,7 +985,7 @@ func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
 		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) {
 			_ = mgr.Serve(&slowConn{Conn: c, d: targetHopDelay})
 		})
-		tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{peerRelayOffer("near-r-mid-b", "tok", prNode)}}}
+		tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{peerRelayOffer("near-r-mid-b", "tok", prNode)}}, 0)
 		routes := make(chan link.Route, 8)
 		r := newPeerRelayRunner(t, Config{
 			Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
@@ -1022,7 +1022,7 @@ func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
 // block redial() when the live transport drops.
 func TestProbeUpgradeBoundsLearn(t *testing.T) {
 	t.Parallel()
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target:        "x",
 		UpgradeWindow: 80 * time.Millisecond,
@@ -1295,7 +1295,7 @@ func TestUpgradeLoopDirectSoftDegradeDowngradesToRelay(t *testing.T) {
 	t.Parallel()
 	cl, mgr := loopbackResumeClientDelayed(t, 200*time.Millisecond)
 	routes := make(chan link.Route, 8)
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target:               "x",
 		UpgradeDelay:         10 * time.Millisecond,
@@ -1344,7 +1344,7 @@ func TestUpgradeLoopDirectSoftDegradeTransientSpikeIgnored(t *testing.T) {
 	cl, _ := loopbackResumeClient(t)
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 	var relayCalls atomic.Int32
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target:               "x",
 		UpgradeDelay:         10 * time.Millisecond,
@@ -1431,7 +1431,7 @@ func TestUpgradeLoopDirectSoftDegradePrefersPeerRelayAndFallsBackToRelayOnReject
 			}
 			_ = mgr.Serve(c)
 		})
-		tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{peerRelayOffer(tc.offerName, "tok", prNode)}}}
+		tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{peerRelayOffer(tc.offerName, "tok", prNode)}}, 0)
 
 		routes := make(chan link.Route, 8)
 		var relayCalls atomic.Int32
@@ -1533,7 +1533,7 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 	routes := make(chan link.Route, 8)
 	var probes atomic.Int32
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target:          "x",
 		HeadStart:       20 * time.Millisecond,
@@ -1550,7 +1550,7 @@ func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
 		probes.Add(1)
 		return peer{
 			hostPub: key.Public().(ed25519.PublicKey),
-			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 		}, nil
 	}
 
@@ -1641,13 +1641,10 @@ func TestUpgradeLoopSlowDirectDoesNotCancelPeerRelay(t *testing.T) {
 
 	// Delay peer-relay signaling until after the slow direct-wan probe has
 	// completed its QUIC handshake, guaranteeing direct-wan settles first.
-	tr := &prTransport{
-		delay: 250 * time.Millisecond,
-		resp: link.RelayResp{
-			OK:     true,
-			Relays: []link.RelayOffer{peerRelayOffer("r-fast", "tok-pr", prNode)},
-		},
-	}
+	tr := newPRTransport(link.RelayResp{
+		OK:     true,
+		Relays: []link.RelayOffer{peerRelayOffer("r-fast", "tok-pr", prNode)},
+	}, 250*time.Millisecond)
 
 	routes := make(chan link.Route, 8)
 	r := newPeerRelayRunner(t, Config{
@@ -1668,7 +1665,7 @@ func TestUpgradeLoopSlowDirectDoesNotCancelPeerRelay(t *testing.T) {
 			resume:  true,
 			wan:     true,
 			hostPub: directKey.Public().(ed25519.PublicKey),
-			cands:   []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: directNode.port}},
+			cands:   []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: directNode.Port}},
 		}, nil
 	}
 	r.dialFn = func(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config) (*quic.Conn, error) {
@@ -1691,7 +1688,7 @@ func TestUpgradeLoopSlowDirectDoesNotCancelPeerRelay(t *testing.T) {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		prAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: prNode.port}
+		prAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: prNode.Port}
 		return r.udpTransport.dialQUIC(ctx, prAddr, tlsx, qc, false)
 	}
 
@@ -1722,13 +1719,10 @@ func TestUpgradeLoopSlowDirectDoesNotCancelPeerRelay(t *testing.T) {
 func TestProbeDowngradePeerRelayUsesUpgradeWindowAfterSignaling(t *testing.T) {
 	t.Parallel()
 	prNode := startTestNode(t, testHostKey(t), "tok-dg", echoBackend)
-	tr := &prTransport{
-		delay: 80 * time.Millisecond,
-		resp: link.RelayResp{
-			OK:     true,
-			Relays: []link.RelayOffer{peerRelayOffer("r-dg", "tok-dg", prNode)},
-		},
-	}
+	tr := newPRTransport(link.RelayResp{
+		OK:     true,
+		Relays: []link.RelayOffer{peerRelayOffer("r-dg", "tok-dg", prNode)},
+	}, 80*time.Millisecond)
 	r := newPeerRelayRunner(t, Config{
 		Target:          "x",
 		PeerRelayWindow: 120 * time.Millisecond,
@@ -1743,7 +1737,7 @@ func TestProbeDowngradePeerRelayUsesUpgradeWindowAfterSignaling(t *testing.T) {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		prAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: prNode.port}
+		prAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: prNode.Port}
 		return r.udpTransport.dialQUIC(ctx, prAddr, tlsx, qc, false)
 	}
 
@@ -1816,7 +1810,7 @@ func TestUpgradeLoopPlainDirectRTTGate(t *testing.T) {
 			var logBuf bufWriter
 			routes := make(chan link.Route, 8)
 			clock := newFakeClock(time.Unix(1_700_000_000, 0))
-			tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+			tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 			const (
 				upgradeDelay         = 10 * time.Millisecond
 				upgradeCooldown      = 200 * time.Millisecond
@@ -1840,7 +1834,7 @@ func TestUpgradeLoopPlainDirectRTTGate(t *testing.T) {
 			r.cfg.learnPeer = func(context.Context) (peer, error) {
 				return peer{
 					hostPub: key.Public().(ed25519.PublicKey),
-					cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+					cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 				}, nil
 			}
 			// Stay on plain relay tier without directDegraded so upgradeLoop takes
@@ -1907,7 +1901,7 @@ func TestH2aPromoteRetiredDirectUDPAndCleanup(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.port}
+		addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.Port}
 		tlsx := pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-h2a", 0)
 		qconn, err := u.dialQUIC(ctx, addr, tlsx, quicConfig(), false)
 		if err != nil {
@@ -2071,7 +2065,7 @@ func TestH2aUpgradeLoopPromotesTempDirectSocketAndAdvancesBoundEpoch(t *testing.
 		UpgradeWindow:     2 * time.Second,
 		UpgradeCooldown:   30 * time.Second,
 		newSocket:         newSocket,
-		learnPeer:         resumePeerSeam(key, node.port, true),
+		learnPeer:         resumePeerSeam(key, node.Port, true),
 		onTempSocketProbe: func() { tempProbes.Add(1) },
 		OnRoute: func(rt link.Route) {
 			select {

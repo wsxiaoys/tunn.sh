@@ -120,7 +120,7 @@ func dialTrackedExitDirect(t *testing.T, tok string, pool *exitSockPool, timeout
 	ec, err := DialExitQUIC(ctx, Config{
 		Target:               "exit-migrate.tunn",
 		ActiveMigrateTimeout: timeout,
-		RelayTransport:       &noRelayTransport{},
+		RelayTransport:       newNoRelayTransport(),
 		newSocket:            pool.newSocket,
 		learnPeer: func(context.Context) (peer, error) {
 			return peer{

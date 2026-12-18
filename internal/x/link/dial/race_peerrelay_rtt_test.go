@@ -25,7 +25,7 @@ func TestDialPeerRelayWinnerReportsNoDialTimeRTT(t *testing.T) {
 	pub := key.Public().(ed25519.PublicKey)
 	sim := startSimV3(t, key, "tok-pr", true, d, 5*time.Second, echoBackend, nil)
 	r := newProbeRunner(t, d)
-	cand := link.Candidate{Type: "host", Host: "127.0.0.1", Port: sim.port}
+	cand := link.Candidate{Type: "host", Host: "127.0.0.1", Port: sim.Port}
 
 	// Measure the harness's steady 1-RTT path latency before injecting the
 	// slow handshake so both durations are verified distinct even under
@@ -38,7 +38,7 @@ func TestDialPeerRelayWinnerReportsNoDialTimeRTT(t *testing.T) {
 	}
 	slowHandshake := max(300*time.Millisecond, 5*steady)
 
-	simAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim.port}
+	simAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim.Port}
 	r.dialFn = func(ctx context.Context, _ net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 		timer := time.NewTimer(slowHandshake)
 		defer timer.Stop()

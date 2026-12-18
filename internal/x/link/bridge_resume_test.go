@@ -18,6 +18,7 @@ import (
 	"tunn.sh/internal/device/bridge"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/resume"
+	"tunn.sh/internal/x/link/linktest"
 )
 
 type bridgePipeDuplex struct {
@@ -159,6 +160,7 @@ func newBridgeResumeEchoManager(t *testing.T) (*resume.Manager, string) {
 // and gated on redial so tests can deterministically observe detached/reattached
 // states.
 type bridgeFakeResumeTransport struct {
+	*linktest.StubRelayTransport
 	hostKey        string
 	mgr            *resume.Manager
 	blackholeFirst bool
@@ -170,41 +172,47 @@ type bridgeFakeResumeTransport struct {
 	firstBH     *bridgeBlackholePipeDuplex
 }
 
-func (t *bridgeFakeResumeTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return bridgeFakeResumePunch{hostKey: t.hostKey}, nil
-}
-
-func (t *bridgeFakeResumeTransport) DialRelay(ctx context.Context) (link.Duplex, error) {
-	t.mu.Lock()
-	t.dialCount++
-	n := t.dialCount
-	gate := t.blockRedial
-	t.mu.Unlock()
-
-	if n > 1 && gate != nil {
-		select {
-		case <-gate:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+func newBridgeFakeResumeTransport(hostKey string, mgr *resume.Manager, blockRedial <-chan struct{}, blackholeFirst bool) *bridgeFakeResumeTransport {
+	t := &bridgeFakeResumeTransport{
+		hostKey:        hostKey,
+		mgr:            mgr,
+		blockRedial:    blockRedial,
+		blackholeFirst: blackholeFirst,
 	}
+	t.StubRelayTransport = &linktest.StubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return bridgeFakeResumePunch{hostKey: t.hostKey}, nil
+		},
+		DialRelayFn: func(ctx context.Context) (link.Duplex, error) {
+			t.mu.Lock()
+			t.dialCount++
+			n := t.dialCount
+			gate := t.blockRedial
+			t.mu.Unlock()
 
-	c1, c2 := net.Pipe()
-	var d link.Duplex = bridgePipeDuplex{c1}
-	t.mu.Lock()
-	t.conns = append(t.conns, c2)
-	if t.blackholeFirst && n == 1 {
-		bh := newBridgeBlackholePipeDuplex(c1)
-		t.firstBH = bh
-		d = bh
+			if n > 1 && gate != nil {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+
+			c1, c2 := net.Pipe()
+			var d link.Duplex = bridgePipeDuplex{c1}
+			t.mu.Lock()
+			t.conns = append(t.conns, c2)
+			if t.blackholeFirst && n == 1 {
+				bh := newBridgeBlackholePipeDuplex(c1)
+				t.firstBH = bh
+				d = bh
+			}
+			t.mu.Unlock()
+			go func() { _ = t.mgr.Serve(c2) }()
+			return d, nil
+		},
 	}
-	t.mu.Unlock()
-	go func() { _ = t.mgr.Serve(c2) }()
-	return d, nil
-}
-
-func (t *bridgeFakeResumeTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{Error: "no peer relay available"}, nil
+	return t
 }
 
 func (t *bridgeFakeResumeTransport) dropConn(idx int) {
@@ -236,11 +244,7 @@ func TestBridgeSessionSurvivesRemoteTransportDropAndReattaches(t *testing.T) {
 	mgr, hostKeyLine := newBridgeResumeEchoManager(t)
 
 	redialGate := make(chan struct{})
-	tr := &bridgeFakeResumeTransport{
-		hostKey:     hostKeyLine,
-		mgr:         mgr,
-		blockRedial: redialGate,
-	}
+	tr := newBridgeFakeResumeTransport(hostKeyLine, mgr, redialGate, false)
 
 	var (
 		closedCnt atomic.Int32
@@ -364,7 +368,7 @@ func TestBridgeSessionSurvivesRemoteTransportDropAndReattaches(t *testing.T) {
 func TestBridgeSessionProbeRecoversBlackholedTransport(t *testing.T) {
 	mgr, hostKeyLine := newBridgeResumeEchoManager(t)
 
-	tr := &bridgeFakeResumeTransport{hostKey: hostKeyLine, mgr: mgr, blackholeFirst: true}
+	tr := newBridgeFakeResumeTransport(hostKeyLine, mgr, nil, true)
 
 	out := newBridgeOutputCapture()
 	linkCh := make(chan bool, 16)

@@ -131,17 +131,6 @@ func directClientTLS3(hostPub ed25519.PublicKey, token string, flags byte, cache
 	}
 }
 
-func relayTarget(dlB, dlR *Listener, vni uint32, tokB, punchTok string) {
-	dlB.tokens.add(punchTok)
-	go dlB.bindRelay(link.RelayControl{
-		Role:       "target",
-		VNI:        vni,
-		RelayCands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.port}},
-		Token:      tokB,
-		PunchToken: punchTok,
-	})
-}
-
 type chanNetMonitor struct {
 	ch <-chan link.NetChange
 }

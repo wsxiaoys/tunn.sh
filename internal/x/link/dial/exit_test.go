@@ -94,20 +94,25 @@ func startFakeExitListener(t *testing.T, wantToken string) (ed25519.PublicKey, *
 }
 
 type noRelayTransport struct {
+	*stubRelayTransport
 	dialRelayCalled atomic.Bool
 }
 
-func (n *noRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return nil, errors.New("unused")
-}
-
-func (n *noRelayTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay}, nil
-}
-
-func (n *noRelayTransport) DialRelay(context.Context) (duplex, error) {
-	n.dialRelayCalled.Store(true)
-	return nil, errors.New("central relay must never be called for exit")
+func newNoRelayTransport() *noRelayTransport {
+	n := &noRelayTransport{}
+	n.stubRelayTransport = &stubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return nil, errors.New("unused")
+		},
+		RelayFn: func(context.Context, link.RelayReq) (link.RelayResp, error) {
+			return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay}, nil
+		},
+		DialRelayFn: func(context.Context) (duplex, error) {
+			n.dialRelayCalled.Store(true)
+			return nil, errors.New("central relay must never be called for exit")
+		},
+	}
+	return n
 }
 
 func TestQUICConfigEnableDatagrams(t *testing.T) {
@@ -131,7 +136,7 @@ func TestDialExitQUICDirect(t *testing.T) {
 
 	ec, err := DialExitQUIC(ctx, Config{
 		Target:         "node.tunn",
-		RelayTransport: &noRelayTransport{},
+		RelayTransport: newNoRelayTransport(),
 		learnPeer: func(context.Context) (peer, error) {
 			return peer{
 				hostPub: pub,
@@ -286,7 +291,7 @@ func TestDialExitQUICDirectWAN(t *testing.T) {
 		Target:         "wan-node.tunn",
 		HeadStart:      10 * time.Millisecond,
 		WanWindow:      2 * time.Second,
-		RelayTransport: &noRelayTransport{},
+		RelayTransport: newNoRelayTransport(),
 		learnPeer: func(context.Context) (peer, error) {
 			return peer{
 				hostPub: pub,
@@ -344,7 +349,7 @@ func TestDialExitQUICNoCentralRelayFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt := &noRelayTransport{}
+	rt := newNoRelayTransport()
 
 	// Bind and immediately close a UDP port so probes fail cleanly with no listener.
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})

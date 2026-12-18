@@ -19,15 +19,6 @@ import (
 	"tunn.sh/internal/x/link/internal/resume"
 )
 
-// nopDuplex is a do-nothing duplex for a relay winner whose bytes a test never
-// reads: it lets relayFirstRace hand back a relay path without a live endpoint.
-type nopDuplex struct{}
-
-func (nopDuplex) Read([]byte) (int, error)    { return 0, io.EOF }
-func (nopDuplex) Write(b []byte) (int, error) { return len(b), nil }
-func (nopDuplex) Close() error                { return nil }
-func (nopDuplex) CloseWrite() error           { return nil }
-
 // TestRelayFirstEnabled pins the gate: the Relay-First race needs the resume
 // engine and is disabled by TUNN_UPGRADE=false or TUNN_RELAY_FIRST=false.
 func TestRelayFirstEnabled(t *testing.T) {
@@ -63,7 +54,7 @@ func TestRelayFirstEnabled(t *testing.T) {
 // is handed back for the in-flight direct attempt.
 func TestRelayFirstInstantRelay(t *testing.T) {
 	t.Parallel()
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond,
 		WanWindow: 700 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond,
@@ -105,14 +96,14 @@ func TestRelayFirstLanWinsWithoutRelay(t *testing.T) {
 	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 200 * time.Millisecond}, tr)
 	r.tlsx = pinTLSDirect(key.Public().(ed25519.PublicKey), "", 0)
 
 	var relayStarts atomic.Int32
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayStarts.Add(1) }
 
-	p := peer{cands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}}}
+	p := peer{cands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -137,7 +128,7 @@ func TestRelayFirstLanWinsWithoutRelay(t *testing.T) {
 // sequential race (contrast TestRelayFirstInstantRelay, where it starts at once).
 func TestRelayFirstDisabledSequential(t *testing.T) {
 	t.Parallel()
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	signaled := make(chan time.Duration, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
@@ -173,7 +164,7 @@ func TestRelayFirstDisabledSequential(t *testing.T) {
 // at once, the carry channel closes with no winner, and no goroutine is left
 // behind (run under -race).
 func TestRelayFirstShortSessionNoLeak(t *testing.T) {
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", CarryoverTimeout: 5 * time.Second,
 		WanWindow: 2 * time.Second,
@@ -219,11 +210,11 @@ func TestRelayFirstPeerRelayWins(t *testing.T) {
 		Name:          "r1",
 		VNI:           201,
 		Token:         "bindA",
-		TargetHostKey: relay.hostKeyLine,
+		TargetHostKey: relay.HostKeyLine,
 		PunchToken:    "tokA",
-		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.port}},
+		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.Port}},
 	}
-	tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}}
+	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 3 * time.Second,
 	}, tr)
@@ -266,7 +257,7 @@ func TestRelayFirstOfferedButDeadWaitsWindow(t *testing.T) {
 		PunchToken:    "punch-tok",
 		Candidates:    []link.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
 	}
-	tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}}
+	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 400 * time.Millisecond,
 	}, tr)
@@ -299,20 +290,20 @@ func (p fixedPunch) Close() error                                   { return nil
 // round (StartPunch) so a test can prove the carryover upgrade reuses the
 // in-flight direct attempt instead of punching a second time.
 type punchCountTransport struct {
+	*stubRelayTransport
 	punches atomic.Int32
-	resp    link.PunchResp
-	relay   func() (duplex, error)
 }
 
-func (t *punchCountTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	t.punches.Add(1)
-	return fixedPunch{t.resp}, nil
-}
-
-func (t *punchCountTransport) DialRelay(context.Context) (duplex, error) { return t.relay() }
-
-func (t *punchCountTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{Error: "no peer relay"}, nil
+func newPunchCountTransport(resp link.PunchResp, relay func() (duplex, error)) *punchCountTransport {
+	t := &punchCountTransport{}
+	t.stubRelayTransport = &stubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			t.punches.Add(1)
+			return fixedPunch{resp}, nil
+		},
+		DialRelayFn: func(context.Context) (duplex, error) { return relay() },
+	}
+	return t
 }
 
 // TestRelayFirstCarryoverSinglePunch counts the actual punch signaling: the
@@ -341,17 +332,17 @@ func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 	echoAndOwn(mgr, "")
 	_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(softClose{c}) })
 
-	tr := &punchCountTransport{
-		resp: link.PunchResp{
+	tr := newPunchCountTransport(
+		link.PunchResp{
 			OK: true, HostKey: authKeyLine(t, key), Resume: true,
 			Candidates: []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
 		},
-		relay: func() (duplex, error) {
+		func() (duplex, error) {
 			c, srv := net.Pipe()
 			go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
 			return relayDuplex{c}, nil
 		},
-	}
+	)
 
 	routes := make(chan link.Route, 8)
 	pr, pw := io.Pipe()
@@ -425,10 +416,7 @@ func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 // transport instead of leaking it.
 func TestRelayFirstRaceCancelAbortsDetachedRelay(t *testing.T) {
 	t.Parallel()
-	tr := &blockingRelayTransport{
-		started: make(chan struct{}),
-		ctxDone: make(chan struct{}),
-	}
+	tr := newBlockingRelayTransport()
 	r := &runner{
 		cfg:        Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond, DisablePeerRelay: true},
 		transport:  tr,
@@ -486,7 +474,7 @@ func TestRelayFirstPerRaceCounterAndSeqIsolation(t *testing.T) {
 		rw:      win2,
 	}
 
-	tr := &gatedRelayTransport{calls: []*gatedRelayCall{call1, call2}}
+	tr := newGatedRelayTransport([]*gatedRelayCall{call1, call2})
 	r := &runner{
 		cfg:        Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond, DisablePeerRelay: true},
 		transport:  tr,
@@ -632,7 +620,7 @@ func TestDirectTrackAbortedOrLANWinnerClosesCarryover(t *testing.T) {
 				defer close(done)
 				r.directTrack(
 					ctx,
-					[]link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: sim.port}},
+					[]link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: sim.Port}},
 					"tok-dt",
 					pinTLSDirect(pub, "tok-dt", 0),
 					run,
@@ -692,9 +680,9 @@ func TestRelayFirstCarryoverConeCallerSymmetricNode(t *testing.T) {
 		key := testHostKey(t)
 		tok := "prflx-cone-caller-sym-node-tok"
 		node := startTestNode(t, key, tok, echoBackend)
-		defer node.sim.close()
+		defer node.Sim.Close()
 
-		tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+		tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 		r := newPeerRelayRunner(t, Config{
 			Target:           "node.tunn",
 			HeadStart:        10 * time.Millisecond,
@@ -707,7 +695,7 @@ func TestRelayFirstCarryoverConeCallerSymmetricNode(t *testing.T) {
 		r.token = tok
 		r.resumeMode = true
 
-		pub, err := parseHostKey(node.hostKeyLine)
+		pub, err := parseHostKey(node.HostKeyLine)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -737,7 +725,7 @@ func TestRelayFirstCarryoverConeCallerSymmetricNode(t *testing.T) {
 
 		// Deliver the node's reverse PunchPing AFTER the relay winner settled.
 		pingTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: callerAddr.Port}
-		sendPingAndWaitPong(t, node.sim, pingTarget, tok)
+		sendPingAndWaitPong(t, node.Sim, pingTarget, tok)
 
 		select {
 		case cw, ok := <-carry:
@@ -762,7 +750,7 @@ func TestRelayFirstCarryoverConeCallerSymmetricNode(t *testing.T) {
 		pub := key.Public().(ed25519.PublicKey)
 		tok := "prflx-cone-caller-timeout-tok"
 
-		tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+		tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 		r := newPeerRelayRunner(t, Config{
 			Target:           "node.tunn",
 			HeadStart:        10 * time.Millisecond,

@@ -134,7 +134,7 @@ func startResumeRun(t *testing.T, owner string, serve func(*resume.Manager, net.
 	cfg.Relay, cfg.Target, cfg.Port = "relay", "gpu.tunn", "22"
 	cfg.StunPrimary = "off"
 	cfg.Log = io.Discard
-	cfg.learnPeer = resumePeerSeam(key, node.port, true)
+	cfg.learnPeer = resumePeerSeam(key, node.Port, true)
 	if cfg.startRelayFn == nil && cfg.RelayTransport == nil {
 		cfg.startRelayFn = func(context.Context, chan<- *winner) {}
 	}
@@ -367,7 +367,7 @@ func TestRunResumeDisabled(t *testing.T) {
 		StunPrimary: "off", DisableResume: true,
 		Log:          io.Discard,
 		HeadStart:    3 * time.Second,
-		learnPeer:    resumePeerSeam(key, node.port, true),
+		learnPeer:    resumePeerSeam(key, node.Port, true),
 		startRelayFn: func(context.Context, chan<- *winner) {},
 	}, strings.NewReader("raw\n"), &out)
 	if err != nil {
@@ -442,16 +442,15 @@ func (b *breakablePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return b.PacketConn.WriteTo(p, addr)
 }
 
-type failingRelayTransport struct{}
-
-func (failingRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return nil, errors.New("relay disabled")
-}
-func (failingRelayTransport) DialRelay(context.Context) (duplex, error) {
-	return nil, errors.New("relay disabled")
-}
-func (failingRelayTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{Error: "no peer relay"}, nil
+func newFailingRelayTransport() *stubRelayTransport {
+	return &stubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return nil, errors.New("relay disabled")
+		},
+		DialRelayFn: func(context.Context) (duplex, error) {
+			return nil, errors.New("relay disabled")
+		},
+	}
 }
 
 // TestRunResumeRebindsBrokenUDPSocketOnRedial (R2) proves that when the initial
@@ -486,7 +485,7 @@ func TestRunResumeRebindsBrokenUDPSocketOnRedial(t *testing.T) {
 	pr, pw := io.Pipe()
 	h := startResumeRun(t, "", rec.serve, pr, Config{
 		HeadStart:      300 * time.Millisecond,
-		RelayTransport: failingRelayTransport{},
+		RelayTransport: newFailingRelayTransport(),
 		newSocket:      newSocket,
 	})
 
@@ -659,7 +658,7 @@ func TestRunResumeBlackholeRecoveryWithProbe(t *testing.T) {
 				HeadStart:      10 * time.Millisecond,
 				OnLink:         func(up bool) { linkCh <- up },
 				Probe:          probeCh,
-				RelayTransport: failingRelayTransport{},
+				RelayTransport: newFailingRelayTransport(),
 				newSocket:      func() (net.PacketConn, error) { return &dummyPacketConn{closed: make(chan struct{})}, nil },
 				learnPeer: func(context.Context) (peer, error) {
 					return peer{resume: true, hostPub: key.Public().(ed25519.PublicKey)}, nil
@@ -974,30 +973,27 @@ type gatedRelayCall struct {
 	err     error
 }
 
-type gatedRelayTransport struct {
-	mu    sync.Mutex
-	calls []*gatedRelayCall
-	idx   int
-}
-
-func (g *gatedRelayTransport) DialRelay(context.Context) (duplex, error) {
-	g.mu.Lock()
-	i := g.idx
-	g.idx++
-	call := g.calls[i]
-	g.mu.Unlock()
-	close(call.entered)
-	<-call.release
-	close(call.exited)
-	return call.rw, call.err
-}
-
-func (g *gatedRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return nil, errors.New("unused")
-}
-
-func (g *gatedRelayTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{Error: "no peer relay"}, nil
+func newGatedRelayTransport(calls []*gatedRelayCall) *stubRelayTransport {
+	var (
+		mu  sync.Mutex
+		idx int
+	)
+	return &stubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return nil, errors.New("unused")
+		},
+		DialRelayFn: func(context.Context) (duplex, error) {
+			mu.Lock()
+			i := idx
+			idx++
+			call := calls[i]
+			mu.Unlock()
+			close(call.entered)
+			<-call.release
+			close(call.exited)
+			return call.rw, call.err
+		},
+	}
 }
 
 // TestRacePerRaceCounterAndSeqIsolation proves that a delayed goroutine from an
@@ -1069,7 +1065,7 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 			win2 := pipeDuplexResume{winC1}
 			call2 := newGatedCall(win2, nil)
 
-			tr := &gatedRelayTransport{calls: []*gatedRelayCall{call1, call2}}
+			tr := newGatedRelayTransport([]*gatedRelayCall{call1, call2})
 			r := &runner{
 				cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond, DisablePeerRelay: true},
 				transport: tr,
@@ -1148,7 +1144,7 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 			probeRelease := make(chan struct{})
 			call1 := newGatedCall(nil, context.Canceled)
 			call2 := newGatedCall(nil, errors.New("target offline"))
-			tr := &gatedRelayTransport{calls: []*gatedRelayCall{call1, call2}}
+			tr := newGatedRelayTransport([]*gatedRelayCall{call1, call2})
 			r := &runner{
 				cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
 				transport: tr,
@@ -1218,7 +1214,7 @@ func TestHedgeFallbackPublishesRouteBeforeLinkUp(t *testing.T) {
 		sim := startSim(t, key, "", nodeEP, nil, func(c net.Conn) {
 			_ = mgr.Serve(softClose{c})
 		})
-		defer sim.close()
+		defer sim.Close()
 
 		var (
 			epMu sync.Mutex
@@ -1272,7 +1268,7 @@ func TestHedgeFallbackPublishesRouteBeforeLinkUp(t *testing.T) {
 				UpgradeDelay:          30 * time.Second,
 				ActiveMigrateTimeout:  50 * time.Millisecond,
 				ActiveMigrateCooldown: -1,
-				RelayTransport:        failingRelayTransport{},
+				RelayTransport:        newFailingRelayTransport(),
 				Probe:                 probeCh,
 				Log:                   io.Discard,
 				newSocket:             newEP,
@@ -1444,10 +1440,10 @@ func TestRedialFastCentralRelaySkipsLearnAndPeerRelay(t *testing.T) {
 	var learnCalls atomic.Int32
 	var peerRelayCalls atomic.Int32
 	tr := &stubRelayTransport{
-		dialRelay: func(ctx context.Context) (duplex, error) {
+		DialRelayFn: func(ctx context.Context) (duplex, error) {
 			return pipeDuplexResume{c1}, nil
 		},
-		relay: func(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
+		RelayFn: func(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
 			peerRelayCalls.Add(1)
 			<-ctx.Done()
 			return link.RelayResp{}, ctx.Err()
@@ -1510,10 +1506,10 @@ func TestRaceRedialSkipsPeerRelayAndWanWindow(t *testing.T) {
 
 	var peerRelayCalls atomic.Int32
 	tr := &stubRelayTransport{
-		dialRelay: func(ctx context.Context) (duplex, error) {
+		DialRelayFn: func(ctx context.Context) (duplex, error) {
 			return pipeDuplexResume{c1}, nil
 		},
-		relay: func(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
+		RelayFn: func(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
 			peerRelayCalls.Add(1)
 			<-ctx.Done()
 			return link.RelayResp{}, ctx.Err()
@@ -1567,7 +1563,7 @@ func TestRedialWarmLANHeadStartBeatsRelay(t *testing.T) {
 
 	var relayDialed atomic.Int32
 	tr := &stubRelayTransport{
-		dialRelay: func(ctx context.Context) (duplex, error) {
+		DialRelayFn: func(ctx context.Context) (duplex, error) {
 			relayDialed.Add(1)
 			<-ctx.Done()
 			return nil, ctx.Err()
@@ -1590,7 +1586,7 @@ func TestRedialWarmLANHeadStartBeatsRelay(t *testing.T) {
 		lastPeer: peer{
 			hostPub: pub,
 			resume:  true,
-			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 		},
 	}
 	if err := r.initUDP(ctx, &r.waiter); err != nil {
@@ -1601,7 +1597,7 @@ func TestRedialWarmLANHeadStartBeatsRelay(t *testing.T) {
 	// Seed the TLS ticket cache via one cold token dial so warm LAN can run 0-RTT.
 	tok := newToken()
 	seedTLS := r.directTLS(pub, tok, r.directFlags())
-	seedW, err := r.dialWinner(ctx, link.Candidate{Type: "host", Host: "127.0.0.1", Port: node.port}, "direct", tok, seedTLS, nil, false)
+	seedW, err := r.dialWinner(ctx, link.Candidate{Type: "host", Host: "127.0.0.1", Port: node.Port}, "direct", tok, seedTLS, nil, false)
 	if err != nil {
 		t.Fatalf("seed direct dial: %v", err)
 	}
@@ -1632,7 +1628,7 @@ func TestRaceRedialImmediateRelayFailureStillDialsWanPunch(t *testing.T) {
 	node := startTestNode(t, key, "", echoBackend)
 
 	tr := &stubRelayTransport{
-		dialRelay: func(ctx context.Context) (duplex, error) {
+		DialRelayFn: func(ctx context.Context) (duplex, error) {
 			return nil, errors.New("relay refused")
 		},
 	}
@@ -1660,7 +1656,7 @@ func TestRaceRedialImmediateRelayFailureStillDialsWanPunch(t *testing.T) {
 	w, err := r.raceRedial(ctx, peer{
 		wan:     true,
 		hostPub: pub,
-		cands:   []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
+		cands:   []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.Port}},
 	})
 	if err != nil {
 		t.Fatalf("raceRedial failed despite reachable wanPunch candidate: %v", err)
@@ -1683,7 +1679,7 @@ func TestRedialFallsBackToLearnWhenCentralRelayFails(t *testing.T) {
 	var relayCalls atomic.Int32
 	var learnCalls atomic.Int32
 	tr := &stubRelayTransport{
-		dialRelay: func(ctx context.Context) (duplex, error) {
+		DialRelayFn: func(ctx context.Context) (duplex, error) {
 			relayCalls.Add(1)
 			return nil, errors.New("relay offline")
 		},
@@ -1702,7 +1698,7 @@ func TestRedialFallsBackToLearnWhenCentralRelayFails(t *testing.T) {
 				return peer{
 					hostPub: pub,
 					resume:  true,
-					cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+					cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 				}, nil
 			},
 		},
@@ -1772,7 +1768,7 @@ func TestRedialFailFastOnRelayTimeoutOrRefusal(t *testing.T) {
 			var logBuf bytes.Buffer
 
 			tr := &stubRelayTransport{
-				dialRelay: func(ctx context.Context) (duplex, error) {
+				DialRelayFn: func(ctx context.Context) (duplex, error) {
 					relayCalls.Add(1)
 					return nil, tc.err
 				},
@@ -1855,7 +1851,7 @@ func TestRedialFailFastRecoversViaLastPeerDirectWithoutLearn(t *testing.T) {
 			var relayCalls atomic.Int32
 			var learnCalls atomic.Int32
 			tr := &stubRelayTransport{
-				dialRelay: func(ctx context.Context) (duplex, error) {
+				DialRelayFn: func(ctx context.Context) (duplex, error) {
 					relayCalls.Add(1)
 					return nil, tc.err
 				},
@@ -1881,7 +1877,7 @@ func TestRedialFailFastRecoversViaLastPeerDirectWithoutLearn(t *testing.T) {
 					hostPub: pub,
 					token:   tok,
 					resume:  true,
-					cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+					cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 				},
 			}
 			if err := r.initUDP(ctx, &r.waiter); err != nil {
@@ -1935,7 +1931,7 @@ func TestRedialFailFastWithUnreachableLastPeerDoesNotDeadlock(t *testing.T) {
 	relayErr := &fakeRelayRefusalErr{msg: "node-3.tunn: node is offline for 3s"}
 	var learnCalls atomic.Int32
 	tr := &stubRelayTransport{
-		dialRelay: func(ctx context.Context) (duplex, error) {
+		DialRelayFn: func(ctx context.Context) (duplex, error) {
 			return nil, relayErr
 		},
 	}

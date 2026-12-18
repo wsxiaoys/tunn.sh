@@ -40,46 +40,6 @@ func TestSSH443Mode(t *testing.T) {
 	}
 }
 
-func TestSSH443ModePrefs(t *testing.T) {
-	dataDir := t.TempDir()
-
-	// Missing prefs.json + env unset -> "auto".
-	t.Setenv(ssh443Env, "")
-	if got := ssh443Mode(dataDir); got != "auto" {
-		t.Fatalf("missing prefs, env unset = %q, want auto", got)
-	}
-
-	// prefs.json ssh_443: false + env unset -> "auto".
-	if err := prefs.Save(dataDir, prefs.Default()); err != nil {
-		t.Fatal(err)
-	}
-	if got := ssh443Mode(dataDir); got != "auto" {
-		t.Fatalf("ssh_443=false, env unset = %q, want auto", got)
-	}
-
-	// prefs.json ssh_443: true + env unset -> "always".
-	p := prefs.Default()
-	p.SSH443 = true
-	if err := prefs.Save(dataDir, p); err != nil {
-		t.Fatal(err)
-	}
-	if got := ssh443Mode(dataDir); got != "always" {
-		t.Fatalf("ssh_443=true, env unset = %q, want always", got)
-	}
-
-	// TUNN_SSH_443=off overrides prefs.json ssh_443: true -> "off".
-	t.Setenv(ssh443Env, "off")
-	if got := ssh443Mode(dataDir); got != "off" {
-		t.Fatalf("ssh_443=true, env=off = %q, want off", got)
-	}
-
-	// TUNN_SSH_443=auto overrides prefs.json ssh_443: true -> "auto".
-	t.Setenv(ssh443Env, "auto")
-	if got := ssh443Mode(dataDir); got != "auto" {
-		t.Fatalf("ssh_443=true, env=auto = %q, want auto", got)
-	}
-}
-
 // The fallback applies to a default-port relay, is disabled by "off", and is
 // enabled for any relay when an explicit endpoint is configured.
 func TestSSH443Applies(t *testing.T) {
@@ -485,5 +445,45 @@ func TestHandshakeAndRunConnectReconnectWording(t *testing.T) {
 	}
 	if !strings.Contains(rs, "disconnected (dropped); reconnecting in") {
 		t.Fatalf("post-connect failure missing 'disconnected':\n%s", rs)
+	}
+}
+
+func TestNodeSSH443ModePrefs(t *testing.T) {
+	dataDir := t.TempDir()
+
+	// Missing prefs.json + env unset -> "auto".
+	t.Setenv(ssh443Env, "")
+	if got := ssh443Mode(dataDir); got != "auto" {
+		t.Fatalf("missing prefs, env unset = %q, want auto", got)
+	}
+
+	// prefs.json ssh_443: false + env unset -> "auto".
+	if err := prefs.Save(dataDir, prefs.Default()); err != nil {
+		t.Fatal(err)
+	}
+	if got := ssh443Mode(dataDir); got != "auto" {
+		t.Fatalf("ssh_443=false, env unset = %q, want auto", got)
+	}
+
+	// prefs.json ssh_443: true + env unset -> "always".
+	p := prefs.Default()
+	p.SSH443 = true
+	if err := prefs.Save(dataDir, p); err != nil {
+		t.Fatal(err)
+	}
+	if got := ssh443Mode(dataDir); got != "always" {
+		t.Fatalf("ssh_443=true, env unset = %q, want always", got)
+	}
+
+	// TUNN_SSH_443=off overrides prefs.json ssh_443: true -> "off".
+	t.Setenv(ssh443Env, "off")
+	if got := ssh443Mode(dataDir); got != "off" {
+		t.Fatalf("ssh_443=true, env=off = %q, want off", got)
+	}
+
+	// TUNN_SSH_443=auto overrides prefs.json ssh_443: true -> "auto".
+	t.Setenv(ssh443Env, "auto")
+	if got := ssh443Mode(dataDir); got != "auto" {
+		t.Fatalf("ssh_443=true, env=auto = %q, want auto", got)
 	}
 }

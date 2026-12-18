@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/linktest"
 )
 
 // errSurfaceTransport is a scripted RelayTransport for the dial error-surface
@@ -18,38 +19,36 @@ import (
 // definitive refusal never reaches the relay fallback while a transport failure
 // still does.
 type errSurfaceTransport struct {
-	punchErr error
-	dialErr  error
-	relay    duplex
-	dials    atomic.Int32
+	*stubRelayTransport
+	dials atomic.Int32
 }
 
-func (t *errSurfaceTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return &errSurfacePunch{t: t}, nil
-}
-
-func (t *errSurfaceTransport) DialRelay(context.Context) (duplex, error) {
-	t.dials.Add(1)
-	if t.dialErr != nil {
-		return nil, t.dialErr
+func newErrSurfaceTransport(punchErr, dialErr error, relay duplex) *errSurfaceTransport {
+	t := &errSurfaceTransport{}
+	t.stubRelayTransport = &stubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
+					return link.PunchResp{}, punchErr
+				},
+			}, nil
+		},
+		DialRelayFn: func(context.Context) (duplex, error) {
+			t.dials.Add(1)
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			if relay == nil {
+				return nil, errors.New("no relay")
+			}
+			return relay, nil
+		},
+		RelayFn: func(context.Context, link.RelayReq) (link.RelayResp, error) {
+			return link.RelayResp{}, errors.New("no peer relay")
+		},
 	}
-	if t.relay == nil {
-		return nil, errors.New("no relay")
-	}
-	return t.relay, nil
+	return t
 }
-
-func (t *errSurfaceTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{}, errors.New("no peer relay")
-}
-
-type errSurfacePunch struct{ t *errSurfaceTransport }
-
-func (p *errSurfacePunch) Exchange(link.PunchReq) (link.PunchResp, error) {
-	return link.PunchResp{}, p.t.punchErr
-}
-
-func (p *errSurfacePunch) Close() error { return nil }
 
 // eofDuplex is a duplex that reads EOF at once and discards writes, so a fake
 // relay winner lets Run's pipe complete with no bytes.
@@ -125,7 +124,7 @@ func TestRunShortCircuitsDefinitivePunchRefusal(t *testing.T) {
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			t.Parallel()
-			tr := &errSurfaceTransport{punchErr: link.NewSignalError(tc.code, tc.msg)}
+			tr := newErrSurfaceTransport(link.NewSignalError(tc.code, tc.msg), nil, nil)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			err := runDialSplice(ctx, errSurfaceConfig(t, tr), strings.NewReader(""), io.Discard)
@@ -147,10 +146,11 @@ func TestRunShortCircuitsDefinitivePunchRefusal(t *testing.T) {
 // (an old server without punch) still falls back to the relay.
 func TestRunFallsBackToRelayOnTransportPunchError(t *testing.T) {
 	t.Parallel()
-	tr := &errSurfaceTransport{
-		punchErr: link.NewSignalError(link.ErrCodeUnsupported, `tunn.sh: unsupported: the node's tunn client is too old for punch streams; update it`),
-		relay:    eofDuplex{},
-	}
+	tr := newErrSurfaceTransport(
+		link.NewSignalError(link.ErrCodeUnsupported, `tunn.sh: unsupported: the node's tunn client is too old for punch streams; update it`),
+		nil,
+		eofDuplex{},
+	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := runDialSplice(ctx, errSurfaceConfig(t, tr), strings.NewReader(""), io.Discard); err != nil {
@@ -166,10 +166,11 @@ func TestRunFallsBackToRelayOnTransportPunchError(t *testing.T) {
 func TestRaceSurfacesRelayError(t *testing.T) {
 	t.Parallel()
 	msg := `tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`
-	tr := &errSurfaceTransport{
-		punchErr: errors.New("ssh: dial tcp: i/o timeout"),
-		dialErr:  errors.New(msg),
-	}
+	tr := newErrSurfaceTransport(
+		errors.New("ssh: dial tcp: i/o timeout"),
+		errors.New(msg),
+		nil,
+	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	err := runDialSplice(ctx, errSurfaceConfig(t, tr), strings.NewReader(""), io.Discard)
@@ -189,10 +190,11 @@ func TestRaceSurfacesRelayError(t *testing.T) {
 // or useless message.
 func TestRaceGenericNoPathOnBareRelayEOF(t *testing.T) {
 	t.Parallel()
-	tr := &errSurfaceTransport{
-		punchErr: errors.New("ssh: dial tcp: i/o timeout"),
-		dialErr:  io.EOF,
-	}
+	tr := newErrSurfaceTransport(
+		errors.New("ssh: dial tcp: i/o timeout"),
+		io.EOF,
+		nil,
+	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	err := runDialSplice(ctx, errSurfaceConfig(t, tr), strings.NewReader(""), io.Discard)
@@ -210,7 +212,7 @@ func TestRaceGenericNoPathOnBareRelayEOF(t *testing.T) {
 func TestRunSurfacesOfflineDuration(t *testing.T) {
 	t.Parallel()
 	msg := `tunn.sh: gpu.tunn: node is offline for 10m`
-	tr := &errSurfaceTransport{punchErr: link.NewSignalError(link.ErrCodeOffline, msg)}
+	tr := newErrSurfaceTransport(link.NewSignalError(link.ErrCodeOffline, msg), nil, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	err := runDialSplice(ctx, errSurfaceConfig(t, tr), strings.NewReader(""), io.Discard)

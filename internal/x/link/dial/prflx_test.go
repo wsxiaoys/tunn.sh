@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/linktest"
 )
 
 func TestPunchWaiterBufferedAndCleanupSafe(t *testing.T) {
@@ -70,7 +71,7 @@ func sendPingAndWaitPong(t *testing.T, sim *nodeSim, target *net.UDPAddr, token 
 	t.Helper()
 	pkt := link.EncodePunchProbe(link.PunchKindPing, token)
 	for i := 0; i < 5; i++ {
-		if _, err := sim.tr.WriteTo(pkt, target); err != nil {
+		if _, err := sim.Tr.WriteTo(pkt, target); err != nil {
 			return
 		}
 		time.Sleep(2 * time.Millisecond)
@@ -85,7 +86,7 @@ func sendPingUntilCancel(ctx context.Context, sim *nodeSim, target *net.UDPAddr,
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if _, err := sim.tr.WriteTo(pkt, target); err != nil {
+		if _, err := sim.Tr.WriteTo(pkt, target); err != nil {
 			return
 		}
 		select {
@@ -104,7 +105,7 @@ func TestRaceModePrflxAndPunchPong(t *testing.T) {
 	key := testHostKey(t)
 	tok := "prflx-race-tok"
 	node := startTestNode(t, key, tok, echoBackend)
-	defer node.sim.close()
+	defer node.Sim.Close()
 
 	r := &runner{
 		cfg: Config{
@@ -120,7 +121,7 @@ func TestRaceModePrflxAndPunchPong(t *testing.T) {
 	}
 	defer r.shutdownUDP()
 
-	pub, err := parseHostKey(node.hostKeyLine)
+	pub, err := parseHostKey(node.HostKeyLine)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,10 +140,10 @@ func TestRaceModePrflxAndPunchPong(t *testing.T) {
 	callerAddr := r.packetConn().LocalAddr().(*net.UDPAddr)
 	pingTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: callerAddr.Port}
 
-	// Send PunchPing from a separate probe observer? No, node.sim's own socket
-	// is the QUIC server, so sending PunchPing from node.sim.tr advertises
-	// node.sim's real port as the prflx source address.
-	go sendPingUntilCancel(ctx, node.sim, pingTarget, tok)
+	// Send PunchPing from a separate probe observer? No, node.Sim's own socket
+	// is the QUIC server, so sending PunchPing from node.Sim.Tr advertises
+	// node.Sim's real port as the prflx source address.
+	go sendPingUntilCancel(ctx, node.Sim, pingTarget, tok)
 
 	w, err := r.raceMode(ctx, p, false, false, false)
 	if err != nil {
@@ -166,7 +167,7 @@ func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 	key := testHostKey(t)
 	tok := "prflx-carryover-tok"
 	node := startTestNode(t, key, tok, echoBackend)
-	defer node.sim.close()
+	defer node.Sim.Close()
 
 	c1, c2 := net.Pipe()
 	defer c2.Close()
@@ -182,7 +183,7 @@ func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 				ch <- &winner{kind: "relay", rw: prflxPipeDuplex{c1}}
 			},
 		},
-		transport:  &fakePrflxRelayTransport{},
+		transport:  newFakePrflxRelayTransport(nil),
 		token:      tok,
 		resumeMode: true,
 	}
@@ -191,7 +192,7 @@ func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 	}
 	defer r.shutdownUDP()
 
-	pub, err := parseHostKey(node.hostKeyLine)
+	pub, err := parseHostKey(node.HostKeyLine)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +223,7 @@ func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 
 	callerAddr := r.packetConn().LocalAddr().(*net.UDPAddr)
 	pingTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: callerAddr.Port}
-	sendPingAndWaitPong(t, node.sim, pingTarget, tok)
+	sendPingAndWaitPong(t, node.Sim, pingTarget, tok)
 
 	select {
 	case cw, ok := <-carry:
@@ -246,7 +247,7 @@ func TestRelayFirstRacePrflxWithoutWan(t *testing.T) {
 	key := testHostKey(t)
 	tok := "prflx-nowan-tok"
 	node := startTestNode(t, key, tok, echoBackend)
-	defer node.sim.close()
+	defer node.Sim.Close()
 
 	r := &runner{
 		cfg: Config{
@@ -262,7 +263,7 @@ func TestRelayFirstRacePrflxWithoutWan(t *testing.T) {
 				}
 			},
 		},
-		transport:  &fakePrflxRelayTransport{},
+		transport:  newFakePrflxRelayTransport(nil),
 		token:      tok,
 		resumeMode: true,
 	}
@@ -271,7 +272,7 @@ func TestRelayFirstRacePrflxWithoutWan(t *testing.T) {
 	}
 	defer r.shutdownUDP()
 
-	pub, err := parseHostKey(node.hostKeyLine)
+	pub, err := parseHostKey(node.HostKeyLine)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +288,7 @@ func TestRelayFirstRacePrflxWithoutWan(t *testing.T) {
 
 	callerAddr := r.packetConn().LocalAddr().(*net.UDPAddr)
 	pingTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: callerAddr.Port}
-	go sendPingUntilCancel(ctx, node.sim, pingTarget, tok)
+	go sendPingUntilCancel(ctx, node.Sim, pingTarget, tok)
 
 	w, carry, err := r.relayFirstRace(ctx, p)
 	if err != nil {
@@ -302,32 +303,23 @@ func TestRelayFirstRacePrflxWithoutWan(t *testing.T) {
 	}
 }
 
-// fakePrflxRelayTransport simulates a relay whose Punch Exchange triggers the
-// node to send a PunchPing while PunchResp is still in flight, returning only
-// an unreachable candidate so the dialer must rely on the buffered prflx
+// newFakePrflxRelayTransport simulates a relay whose Punch Exchange triggers
+// the node to send a PunchPing while PunchResp is still in flight, returning
+// only an unreachable candidate so the dialer must rely on the buffered prflx
 // address handed off from learnNoEarly into raceMode.
-type fakePrflxRelayTransport struct {
-	onPunch func(req link.PunchReq) link.PunchResp
+func newFakePrflxRelayTransport(onPunch func(req link.PunchReq) link.PunchResp) *stubRelayTransport {
+	return &stubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(req link.PunchReq) (link.PunchResp, error) {
+					return onPunch(req), nil
+				},
+			}, nil
+		},
+		RelayFn:     func(context.Context, link.RelayReq) (link.RelayResp, error) { return link.RelayResp{OK: false}, nil },
+		DialRelayFn: func(context.Context) (duplex, error) { return nil, io.EOF },
+	}
 }
-
-func (f *fakePrflxRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return &fakePrflxPunch{onPunch: f.onPunch}, nil
-}
-func (f *fakePrflxRelayTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{OK: false}, nil
-}
-func (f *fakePrflxRelayTransport) DialRelay(context.Context) (duplex, error) {
-	return nil, io.EOF
-}
-
-type fakePrflxPunch struct {
-	onPunch func(req link.PunchReq) link.PunchResp
-}
-
-func (p *fakePrflxPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
-	return p.onPunch(req), nil
-}
-func (p *fakePrflxPunch) Close() error { return nil }
 
 func TestProbeUpgradeLearnNoEarlyWatchPunchAndPrflx(t *testing.T) {
 	t.Parallel()
@@ -338,14 +330,14 @@ func TestProbeUpgradeLearnNoEarlyWatchPunchAndPrflx(t *testing.T) {
 	// Accept any token on the test node (token == "") since probeUpgrade mints
 	// a fresh random r.token.
 	node := startTestNode(t, key, "", echoBackend)
-	defer node.sim.close()
+	defer node.Sim.Close()
 
 	var pongSeen atomic.Bool
 	// Send PunchPing from a separate UDP socket? No, we want the node's own
 	// socket to be the prflx source, AND we want to verify PunchPong is sent
 	// back to the node. Send a second probe from a dedicated observer socket
-	// with the same token to verify PunchPong reply, AND send from node.sim so
-	// prflx dials node.sim!
+	// with the same token to verify PunchPong reply, AND send from node.Sim so
+	// prflx dials node.Sim!
 	obs, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -353,37 +345,35 @@ func TestProbeUpgradeLearnNoEarlyWatchPunchAndPrflx(t *testing.T) {
 	defer obs.Close()
 
 	var r *runner
-	tr := &fakePrflxRelayTransport{
-		onPunch: func(req link.PunchReq) link.PunchResp {
-			callerAddr := r.packetConn().LocalAddr().(*net.UDPAddr)
-			pingTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: callerAddr.Port}
+	tr := newFakePrflxRelayTransport(func(req link.PunchReq) link.PunchResp {
+		callerAddr := r.packetConn().LocalAddr().(*net.UDPAddr)
+		pingTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: callerAddr.Port}
 
-			// Send PunchPing from observer socket WHILE PunchResp is still in
-			// flight to prove learnNoEarly armed watchPunch before Exchange!
-			_, _ = obs.WriteTo(link.EncodePunchProbe(link.PunchKindPing, req.Token), pingTarget)
-			_ = obs.SetReadDeadline(time.Now().Add(time.Second))
-			buf := make([]byte, 256)
-			if n, _, rerr := obs.ReadFrom(buf); rerr == nil {
-				if link.IsPunchProbe(buf[:n]) && link.PunchKind(buf[:n]) == link.PunchKindPong && link.PunchToken(buf[:n]) == req.Token {
-					pongSeen.Store(true)
-				}
+		// Send PunchPing from observer socket WHILE PunchResp is still in
+		// flight to prove learnNoEarly armed watchPunch before Exchange!
+		_, _ = obs.WriteTo(link.EncodePunchProbe(link.PunchKindPing, req.Token), pingTarget)
+		_ = obs.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 256)
+		if n, _, rerr := obs.ReadFrom(buf); rerr == nil {
+			if link.IsPunchProbe(buf[:n]) && link.PunchKind(buf[:n]) == link.PunchKindPong && link.PunchToken(buf[:n]) == req.Token {
+				pongSeen.Store(true)
 			}
+		}
 
-			// Also send PunchPing from node.sim while PunchResp is in flight so
-			// its address is buffered and handed off to raceMode!
-			sendPingAndWaitPong(t, node.sim, pingTarget, req.Token)
-			// Brief pause so readNonQUIC buffers the address before Exchange returns.
-			time.Sleep(20 * time.Millisecond)
+		// Also send PunchPing from node.Sim while PunchResp is in flight so
+		// its address is buffered and handed off to raceMode!
+		sendPingAndWaitPong(t, node.Sim, pingTarget, req.Token)
+		// Brief pause so readNonQUIC buffers the address before Exchange returns.
+		time.Sleep(20 * time.Millisecond)
 
-			return link.PunchResp{
-				OK:      true,
-				HostKey: node.hostKeyLine,
-				Candidates: []link.Candidate{
-					{Type: "srflx", Host: "203.0.113.3", Port: 9},
-				},
-			}
-		},
-	}
+		return link.PunchResp{
+			OK:      true,
+			HostKey: node.HostKeyLine,
+			Candidates: []link.Candidate{
+				{Type: "srflx", Host: "203.0.113.3", Port: 9},
+			},
+		}
+	})
 
 	r = &runner{
 		cfg: Config{

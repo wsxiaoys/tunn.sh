@@ -2,16 +2,11 @@ package node
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/tls"
-	"crypto/x509"
-	"errors"
 	"io"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-	"tunn.sh/internal/x/link"
 )
 
 // eventually polls cond until it returns true or timeout elapses, using a
@@ -126,46 +121,4 @@ func waitOutput(t *testing.T, ch *fakeSSHChannel, want string) {
 	eventually(t, 2*time.Second, "output containing "+want, func() bool {
 		return strings.Contains(ch.output(), want)
 	})
-}
-
-// directClientTLS builds the QUIC client TLS config for a direct leg: the
-// cert's ed25519 public key must equal hostPub (the peer's host key learned
-// over the relay), so a foreign QUIC service on the port is refused.
-func directClientTLS(hostPub ed25519.PublicKey) *tls.Config {
-	return &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{link.DirectALPN3},
-		MinVersion:         tls.VersionTLS13,
-		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
-			if len(raw) == 0 {
-				return errors.New("direct: no server certificate")
-			}
-			c, err := x509.ParseCertificate(raw[0])
-			if err != nil {
-				return err
-			}
-			pub, ok := c.PublicKey.(ed25519.PublicKey)
-			if !ok || !pub.Equal(hostPub) {
-				return errors.New("direct: peer certificate does not match its host key")
-			}
-			return nil
-		},
-	}
-}
-
-// directClientTLS3 builds the QUIC client TLS config for a rung-3 leg: it pins
-// the peer's host key exactly like directClientTLS and carries the one-time
-// token and the leg's flags in the TLS 1.3 ServerName (link.EncodeDirectSNI)
-// while offering tunn-direct/3. cache, when non-nil, enables 0-RTT resumption.
-func directClientTLS3(hostPub ed25519.PublicKey, token string, flags byte, cache tls.ClientSessionCache) *tls.Config {
-	c := directClientTLS(hostPub)
-	sni := link.EncodeDirectSNI(token, flags)
-	if sni == "" {
-		return c
-	}
-	c.ServerName = sni
-	if cache != nil {
-		c.ClientSessionCache = cache
-	}
-	return c
 }

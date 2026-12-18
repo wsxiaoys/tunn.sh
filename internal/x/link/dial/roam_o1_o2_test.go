@@ -315,7 +315,7 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 				subscribe: true,
 				customize: func(cfg *Config, h *roamRunHarness) {
 					cfg.HeadStart = 50 * time.Millisecond
-					baseLearn := resumePeerSeam(h.key, h.node.port, true)
+					baseLearn := resumePeerSeam(h.key, h.node.Port, true)
 					cfg.learnPeer = func(ctx context.Context) (peer, error) {
 						n := learnCalls.Add(1)
 						if n == 1 || allowGood.Load() {

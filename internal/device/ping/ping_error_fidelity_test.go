@@ -3,7 +3,6 @@ package ping
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/tls"
 	"errors"
 	"net"
 	"strings"
@@ -13,134 +12,8 @@ import (
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link/linktest"
 )
-
-// startFakeGeneveRelay spins up a loopback UDP socket that answers Geneve
-// 3-way Bind handshakes. When targetKey is non-nil it also runs a virtual
-// Geneve QUIC listener (modeling target B) and hands accepted streams to
-// handle; when targetKey is nil it drops GeneveProtoQUIC packets (modeling a
-// target B that never bound to R).
-func startFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS bool, handle func(*quic.Stream, *quic.Conn)) int {
-	t.Helper()
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	stop := make(chan struct{})
-	var (
-		gpc     *testGenevePacketConn
-		relayTr *quic.Transport
-		ln      *quic.EarlyListener
-	)
-	if targetKey != nil {
-		cert, err := selfSignedCert(targetKey)
-		if err != nil {
-			_ = pc.Close()
-			t.Fatal(err)
-		}
-		gpc = newTestGenevePacketConn(pc.WriteTo, pc.LocalAddr, stop)
-		relayTr = &quic.Transport{Conn: gpc}
-		tlsConf := &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			NextProtos:   []string{link.DirectALPN3},
-			MinVersion:   tls.VersionTLS13,
-		}
-		if rejectTLS {
-			tlsConf.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
-				return nil, errors.New("rejected")
-			}
-		}
-		ln, err = relayTr.ListenEarly(tlsConf, &quic.Config{Allow0RTT: true, DisablePathMTUDiscovery: true, InitialPacketSize: 1200})
-		if err != nil {
-			_ = relayTr.Close()
-			_ = gpc.Close()
-			_ = pc.Close()
-			t.Fatal(err)
-		}
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() {
-		cancel()
-		close(stop)
-		if ln != nil {
-			_ = ln.Close()
-		}
-		if relayTr != nil {
-			_ = relayTr.Close()
-		}
-		if gpc != nil {
-			_ = gpc.Close()
-		}
-		_ = pc.Close()
-	})
-
-	// Serve Geneve control + optional QUIC delivery.
-	go func() {
-		buf := make([]byte, 65535)
-		var nonce [link.GeneveNonceLen]byte
-		for i := range nonce {
-			nonce[i] = byte(i + 1)
-		}
-		for {
-			n, addr, err := pc.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			raw := buf[:n]
-			et, vni, ok := link.ParseGeneveHeader(raw)
-			if !ok {
-				continue
-			}
-			switch et {
-			case link.GeneveProtoControl:
-				payload := raw[link.GeneveHeaderLen:]
-				if len(payload) == 0 {
-					continue
-				}
-				switch payload[0] {
-				case link.GeneveBindReq:
-					if _, ok := link.DecodeGeneveBindReq(payload); ok {
-						_, _ = pc.WriteTo(link.EncodeGeneveBindChallenge(vni, nonce), addr)
-					}
-				case link.GeneveBindAnswer:
-					if got, ok := link.DecodeGeneveBindAnswer(payload); ok && got == nonce {
-						_, _ = pc.WriteTo(link.EncodeGeneveBindAck(vni), addr)
-					}
-				}
-			case link.GeneveProtoQUIC:
-				if gpc != nil {
-					if ap, ok := testUDPAddrPort(addr); ok {
-						gpc.Deliver(vni, ap, raw[link.GeneveHeaderLen:])
-					}
-				}
-			}
-		}
-	}()
-
-	if ln != nil {
-		go func() {
-			for {
-				conn, err := ln.Accept(ctx)
-				if err != nil {
-					return
-				}
-				go func(c *quic.Conn) {
-					defer c.CloseWithError(0, "")
-					st, err := c.AcceptStream(ctx)
-					if err != nil {
-						return
-					}
-					if handle != nil {
-						handle(st, c)
-					}
-				}(conn)
-			}
-		}()
-	}
-
-	return pc.LocalAddr().(*net.UDPAddr).Port
-}
 
 // buildPeerRelayProbeTarget builds a single peer-relay dial.ProbeTarget via
 // Prober.PeerRelayTargets and overrides its timeout for fast unit tests.
@@ -151,7 +24,7 @@ func buildPeerRelayProbeTarget(t *testing.T, p *pinger, key ed25519.PrivateKey, 
 		Name:          name,
 		VNI:           vni,
 		Token:         bindTok,
-		TargetHostKey: authKeyLine(t, key),
+		TargetHostKey: linktest.AuthKeyLine(t, key),
 		PunchToken:    tok,
 		Candidates:    cands,
 	}}, link.DirectFlagDiag, nil)
@@ -176,7 +49,7 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 	t.Run("surface1_connect_timeout", func(t *testing.T) {
 		t.Parallel()
 		p := newTestPinger(t, &fakePingTransport{})
-		key := testHostKey(t)
+		key := linktest.TestHostKey(t)
 
 		// Blackhole UDP port: never answers Geneve BindReq.
 		bh, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -203,9 +76,9 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 	t.Run("surface2_pairing_timeout_not_local_cancel", func(t *testing.T) {
 		t.Parallel()
 		p := newTestPinger(t, &fakePingTransport{})
-		key := testHostKey(t)
+		key := linktest.TestHostKey(t)
 		// Relay answers Geneve Bind, then drops QUIC (target B never bound).
-		port := startFakeGeneveRelay(t, nil, false, nil)
+		port := linktest.StartFakeGeneveRelay(t, nil, false, nil)
 		tg := buildPeerRelayProbeTarget(t, p, key, 702, "tok-s2", "bind-s2", "relayR", []link.Candidate{
 			{Type: "srflx", Host: "127.0.0.1", Port: port},
 		}, shortTimeout)[0]
@@ -229,8 +102,8 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 	t.Run("surface2_pairing_refusal_vs_timeout", func(t *testing.T) {
 		t.Parallel()
 		p := newTestPinger(t, &fakePingTransport{})
-		key := testHostKey(t)
-		port := startFakeGeneveRelay(t, key, true, nil)
+		key := linktest.TestHostKey(t)
+		port := linktest.StartFakeGeneveRelay(t, key, true, nil)
 		tg := buildPeerRelayProbeTarget(t, p, key, 703, "tok-s2r", "bind-s2r", "relayR", []link.Candidate{
 			{Type: "srflx", Host: "127.0.0.1", Port: port},
 		}, 2*time.Second)[0]
@@ -250,10 +123,10 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 	t.Run("surface3_target_diag_timeout", func(t *testing.T) {
 		t.Parallel()
 		p := newTestPinger(t, &fakePingTransport{})
-		key := testHostKey(t)
+		key := linktest.TestHostKey(t)
 		block := make(chan struct{})
 		t.Cleanup(func() { close(block) })
-		port := startFakeGeneveRelay(t, key, false, func(_ *quic.Stream, _ *quic.Conn) {
+		port := linktest.StartFakeGeneveRelay(t, key, false, func(_ *quic.Stream, _ *quic.Conn) {
 			// Connected end-to-end, but target B never answers warmup diag.Ping.
 			<-block
 		})
@@ -281,8 +154,8 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 func TestRaceCandidatesPrefersDeepestPhase(t *testing.T) {
 	t.Parallel()
 	p := newTestPinger(t, &fakePingTransport{})
-	key := testHostKey(t)
-	port := startFakeGeneveRelay(t, key, true, nil)
+	key := linktest.TestHostKey(t)
+	port := linktest.StartFakeGeneveRelay(t, key, true, nil)
 	bh, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)

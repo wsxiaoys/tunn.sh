@@ -189,7 +189,7 @@ func TestB10AtomicSwapCommitBeforeAttach(t *testing.T) {
 				_ = c.Close()
 			}
 		})
-		tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+		tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 		r := newPeerRelayRunner(t, Config{
 			Target:          "x",
 			HeadStart:       20 * time.Millisecond,
@@ -205,7 +205,7 @@ func TestB10AtomicSwapCommitBeforeAttach(t *testing.T) {
 			return peer{
 				resume:  true,
 				hostPub: key.Public().(ed25519.PublicKey),
-				cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+				cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 			}, nil
 		}
 
@@ -312,7 +312,7 @@ func TestB11DirectDegradeAbortsOnConcurrentRoamOrMigration(t *testing.T) {
 		defer qtr.Close()
 		dctx, dcancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer dcancel()
-		qconn, err := qtr.Dial(dctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.port}, pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-b11", 0), quicConfig())
+		qconn, err := qtr.Dial(dctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.Port}, pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-b11", 0), quicConfig())
 		if err != nil {
 			t.Fatalf("dial direct: %v", err)
 		}

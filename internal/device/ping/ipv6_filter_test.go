@@ -17,6 +17,7 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link/linktest"
 	"tunn.sh/internal/x/stun"
 )
 
@@ -215,10 +216,10 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 				node, _ := diagNodeKey(t, "")
 				cands := []link.Candidate{
 					{Type: "host", Host: "fd00:db8::1", Port: 4433},
-					{Type: "host", Host: "127.0.0.1", Port: node.port},
+					{Type: "host", Host: "127.0.0.1", Port: node.Port},
 				}
-				return &fakePingTransport{hostKey: node.hostKeyLine, punchCands: cands}, func(p *pinger) routeAttempt {
-					return p.routeLAN(context.Background(), proto.ResolveInfo{HostKey: node.hostKeyLine, Candidates: cands})
+				return &fakePingTransport{hostKey: node.HostKeyLine, punchCands: cands}, func(p *pinger) routeAttempt {
+					return p.routeLAN(context.Background(), proto.ResolveInfo{HostKey: node.HostKeyLine, Candidates: cands})
 				}
 			},
 			wantSkips: []string{"fd00:db8::1"},
@@ -228,14 +229,14 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 			setup: func(t *testing.T) (*fakePingTransport, func(p *pinger) routeAttempt) {
 				node, _ := diagNodeKey(t, "")
 				cands := []link.Candidate{
-					{Type: "srflx", Host: "127.0.0.1", Port: node.port},
+					{Type: "srflx", Host: "127.0.0.1", Port: node.Port},
 					{Type: "host", Host: "2001:db8::1", Port: 4433},
 					{Type: "srflx", Host: "2001:db8::2", Port: 4433},
 				}
 				callerSrflx := &link.Candidate{Type: "srflx", Host: "198.51.100.99", Port: 50000}
-				return &fakePingTransport{hostKey: node.hostKeyLine, punchCands: cands}, func(p *pinger) routeAttempt {
+				return &fakePingTransport{hostKey: node.HostKeyLine, punchCands: cands}, func(p *pinger) routeAttempt {
 					return p.routeWAN(context.Background(), callerSrflx, stun.NATCone, proto.ResolveInfo{
-						NAT: stun.NATCone, HostKey: node.hostKeyLine, Candidates: cands,
+						NAT: stun.NATCone, HostKey: node.HostKeyLine, Candidates: cands,
 					})
 				}
 			},
@@ -244,13 +245,13 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 		{
 			name: "routePeer_skips_unroutable_v6_keeps_ipv4",
 			setup: func(t *testing.T) (*fakePingTransport, func(p *pinger) routeAttempt) {
-				key := testHostKey(t)
+				key := linktest.TestHostKey(t)
 				sshPub, err := ssh.NewPublicKey(key.Public())
 				if err != nil {
 					t.Fatal(err)
 				}
 				hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
-				relayPort := startFakeGeneveRelay(t, key, false, func(st *quic.Stream, _ *quic.Conn) {
+				relayPort := linktest.StartFakeGeneveRelay(t, key, false, func(st *quic.Stream, _ *quic.Conn) {
 					_ = diag.Serve(st)
 				})
 				off := link.RelayOffer{

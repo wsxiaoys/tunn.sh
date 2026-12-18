@@ -19,34 +19,32 @@ import (
 	"tunn.sh/internal/x/link/internal/mdns"
 )
 
-// deadRelayTransport simulates a completely unreachable relay: StartPunch and
-// DialRelay fail immediately (or block until ctx is cancelled when hang=true).
-type deadRelayTransport struct {
-	hang bool
-}
-
-func (d deadRelayTransport) StartPunch(ctx context.Context) (link.RelayPunch, error) {
-	if d.hang {
-		<-ctx.Done()
-		return nil, ctx.Err()
+// newDeadRelayTransport simulates a completely unreachable relay: StartPunch
+// and DialRelay fail immediately (or block until ctx is cancelled when hang).
+func newDeadRelayTransport(hang bool) *stubRelayTransport {
+	return &stubRelayTransport{
+		StartPunchFn: func(ctx context.Context) (link.RelayPunch, error) {
+			if hang {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return nil, errors.New("relay unreachable: connection refused")
+		},
+		DialRelayFn: func(ctx context.Context) (link.Duplex, error) {
+			if hang {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return nil, errors.New("relay unreachable: connection refused")
+		},
+		RelayFn: func(ctx context.Context, _ link.RelayReq) (link.RelayResp, error) {
+			if hang {
+				<-ctx.Done()
+				return link.RelayResp{}, ctx.Err()
+			}
+			return link.RelayResp{}, errors.New("relay unreachable")
+		},
 	}
-	return nil, errors.New("relay unreachable: connection refused")
-}
-
-func (d deadRelayTransport) DialRelay(ctx context.Context) (link.Duplex, error) {
-	if d.hang {
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}
-	return nil, errors.New("relay unreachable: connection refused")
-}
-
-func (d deadRelayTransport) Relay(ctx context.Context, _ link.RelayReq) (link.RelayResp, error) {
-	if d.hang {
-		<-ctx.Done()
-		return link.RelayResp{}, ctx.Err()
-	}
-	return link.RelayResp{}, errors.New("relay unreachable")
 }
 
 // startMDNSNodeSim starts a rung-3 QUIC echo server that accepts ONLY the
@@ -170,7 +168,7 @@ func runMDNSZeroRelayTest(t *testing.T, hangRelay bool) {
 		DisablePeerCache: true,
 		Room:             room,
 		MDNSTimeout:      1 * time.Second,
-		RelayTransport:   deadRelayTransport{hang: hangRelay},
+		RelayTransport:   newDeadRelayTransport(hangRelay),
 		Log:              io.Discard,
 		mdnsTransports:   []mdns.Transport{hub.Join()},
 		OnRoute: func(rt link.Route) {
@@ -213,7 +211,7 @@ func TestDialMDNSDisabledFailsWithoutRelay(t *testing.T) {
 		DisableMDNS:      true,
 		Room:             room,
 		MDNSTimeout:      200 * time.Millisecond,
-		RelayTransport:   deadRelayTransport{hang: false},
+		RelayTransport:   newDeadRelayTransport(false),
 		Log:              io.Discard,
 		mdnsTransports:   []mdns.Transport{hub.Join()},
 	}, bytes.NewBufferString("hello\n"), &stdout)
@@ -223,7 +221,7 @@ func TestDialMDNSDisabledFailsWithoutRelay(t *testing.T) {
 }
 
 type ctxRecordingRelayTransport struct {
-	deadRelayTransport
+	*stubRelayTransport
 
 	mu             sync.Mutex
 	punchCtx       context.Context
@@ -270,7 +268,7 @@ func (p *ctxRecordingPunch) Close() error {
 func TestMDNSActiveRelayPunchCtxLiveDuringExchange(t *testing.T) {
 	t.Parallel()
 	hub := mdns.NewHub()
-	tr := &ctxRecordingRelayTransport{}
+	tr := &ctxRecordingRelayTransport{stubRelayTransport: newDeadRelayTransport(false)}
 
 	var stdout bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

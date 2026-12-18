@@ -34,6 +34,16 @@ type pingNatlabTransport struct {
 	onPunchCtx func(context.Context, link.PunchReq) (link.PunchResp, error)
 }
 
+func newPingNatlabTransport(hostKey string, resolve proto.ResolveInfo, punchCands []link.Candidate, diagErr error, onPunch func(link.PunchReq) link.PunchResp) *pingNatlabTransport {
+	return &pingNatlabTransport{
+		hostKey:    hostKey,
+		resolve:    resolve,
+		punchCands: punchCands,
+		diagErr:    diagErr,
+		onPunch:    onPunch,
+	}
+}
+
 func (f *pingNatlabTransport) Resolve(context.Context) (proto.ResolveInfo, error) {
 	return f.resolve, nil
 }
@@ -130,23 +140,23 @@ func TestDualStackIPv6PingClassifiesAsWAN(t *testing.T) {
 		candOf("host", nodeEP.PrivateAddr()),
 		candOf("host", nodeV6),
 	}
-	tr := &pingNatlabTransport{
-		hostKey: hostKeyLine,
-		resolve: proto.ResolveInfo{
+	tr := newPingNatlabTransport(
+		hostKeyLine,
+		proto.ResolveInfo{
 			NAT:        stun.NATSymmetric,
 			Region:     "test",
 			Streams:    []string{proto.StreamDiag},
 			HostKey:    hostKeyLine,
 			Candidates: cands,
 		},
-		punchCands: cands,
-		diagErr:    fmt.Errorf("no relay in test"),
-		onPunch: func(req link.PunchReq) link.PunchResp {
+		cands,
+		fmt.Errorf("no relay in test"),
+		func(req link.PunchReq) link.PunchResp {
 			resp := ln.HandlePunch(lnCtx, req)
 			resp.Candidates = cands
 			return resp
 		},
-	}
+	)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

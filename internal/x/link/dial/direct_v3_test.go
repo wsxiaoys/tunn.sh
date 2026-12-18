@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
-	"errors"
 	"io"
 	"net"
 	"testing"
@@ -17,145 +16,6 @@ import (
 )
 
 // ── rung-3 (tunn-direct/3) caller path ──────────────────────────────────────
-
-// simV3 is a rung-3-capable stand-in for the real node's direct listener: it
-// selects tunn-direct/3 from the ClientHello SNI (mirroring node.startQUIC,
-// including the same token validation) and serves the first stream with no
-// preface, dispatching DirectFlagDiag to a diagnostic handler. With enableV3
-// false it accepts only tunn-direct/2, standing in for an older node.
-type simV3 struct {
-	port int
-	pc   net.PacketConn
-	tr   *quic.Transport
-	ln   *quic.Listener
-	once func()
-	// acceptTimeout bounds how long an accepted connection may take to open its
-	// first stream before the sim closes it: the real node's handleQUIC3 waits
-	// only its directPrefaceTimeout for the first stream and then hangs up, so a
-	// rung-3 session that stays silent (its stream open is local) is torn down.
-	acceptTimeout time.Duration
-}
-
-func hasALPN3(protos []string) bool {
-	for _, p := range protos {
-		if p == link.DirectALPN3 {
-			return true
-		}
-	}
-	return false
-}
-
-// startSimV3 starts the stand-in node over a socket that delays each outgoing
-// datagram by d (so a test link has RTT ≈ 2*d when the caller is wrapped too).
-// acceptTimeout is how long the sim waits for a connection's first stream
-// before closing it, mirroring the real node's directPrefaceTimeout.
-func startSimV3(t *testing.T, key ed25519.PrivateKey, token string, enableV3 bool, d, acceptTimeout time.Duration, backend, diagBackend func(net.Conn)) *simV3 {
-	t.Helper()
-	real, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pc := newDelayPC(real, d)
-	cert, err := selfSignedCert(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v3 := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{link.DirectALPN3}, MinVersion: tls.VersionTLS13}
-	tr := &quic.Transport{Conn: pc}
-	ln, err := tr.Listen(&tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{link.DirectALPN3},
-		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
-			if !enableV3 || !hasALPN3(h.SupportedProtos) {
-				return nil, errors.New("sim: unsupported ALPN")
-			}
-			tok, _, ok := link.ParseDirectSNI(h.ServerName)
-			if !ok || (token != "" && tok != token) {
-				return nil, errors.New("sim: bad token")
-			}
-			return v3, nil
-		},
-	}, &quic.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &simV3{port: real.LocalAddr().(*net.UDPAddr).Port, pc: pc, tr: tr, ln: ln, acceptTimeout: acceptTimeout}
-	var once bool
-	s.once = func() {
-		if once {
-			return
-		}
-		once = true
-		_ = ln.Close()
-		_ = tr.Close()
-		_ = pc.Close()
-	}
-	t.Cleanup(s.once)
-	go s.accept(token, backend, diagBackend)
-	return s
-}
-
-func (s *simV3) accept(token string, backend, diagBackend func(net.Conn)) {
-	for {
-		conn, err := s.ln.Accept(context.Background())
-		if err != nil {
-			return
-		}
-		go func(conn *quic.Conn) {
-			// Mirror the node: the connection is torn down when the handler
-			// returns, so a connection that never opens its first stream within
-			// acceptTimeout is closed with application error 0.
-			defer func() { _ = conn.CloseWithError(0, "") }()
-			ctx, cancel := context.WithTimeout(context.Background(), s.acceptTimeout)
-			defer cancel()
-			st, err := conn.AcceptStream(ctx)
-			if err != nil {
-				return
-			}
-			ss := &simStream{Stream: st, conn: conn}
-			_, flags, _ := link.ParseDirectSNI(conn.ConnectionState().TLS.ServerName)
-			if flags&link.DirectFlagDiag != 0 && diagBackend != nil {
-				diagBackend(ss)
-				return
-			}
-			backend(ss)
-		}(conn)
-	}
-}
-
-// delayPC delays each outgoing datagram by d; reads delegate to the socket, so
-// a sender's packet arrives at the peer after d. Two wrapped peers give RTT=2*d.
-type delayPC struct {
-	net.PacketConn
-	d    time.Duration
-	done chan struct{}
-}
-
-func newDelayPC(pc net.PacketConn, d time.Duration) *delayPC {
-	return &delayPC{PacketConn: pc, d: d, done: make(chan struct{})}
-}
-
-func (c *delayPC) WriteTo(b []byte, addr net.Addr) (int, error) {
-	cp := append([]byte(nil), b...)
-	time.AfterFunc(c.d, func() {
-		select {
-		case <-c.done:
-		default:
-			_, _ = c.PacketConn.WriteTo(cp, addr)
-		}
-	})
-	return len(b), nil
-}
-
-func (c *delayPC) Close() error {
-	select {
-	case <-c.done:
-	default:
-		close(c.done)
-	}
-	return c.PacketConn.Close()
-}
 
 // probeOnce runs the real probeQUIC once and returns the winner plus the wall
 // time from launching it to the winner landing (the connect).
@@ -219,7 +79,7 @@ func TestProbeQUICRung3ConnectsInOneRTT(t *testing.T) {
 
 	t.Run("rung3", func(t *testing.T) {
 		sim := startSimV3(t, key, "tok-v3", true, d, 5*time.Second, echoBackend, nil)
-		cand.Port = sim.port
+		cand.Port = sim.Port
 		r := newProbeRunner(t, d)
 		w, connect := probeOnce(t, r, cand, "direct", "tok-v3", pinTLSDirect(pub, "tok-v3", 0))
 		if connect > bound {
@@ -258,7 +118,7 @@ func TestProbeQUICRung3RejectsBadToken(t *testing.T) {
 	defer cancel()
 	run := r.newRace()
 	a := run.register(cancel)
-	go r.probeQUIC(ctx, a, link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}, "direct", ch, "wrong", pinTLSDirect(pub, "wrong", 0), false, nil, run)
+	go r.probeQUIC(ctx, a, link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.Port}, "direct", ch, "wrong", pinTLSDirect(pub, "wrong", 0), false, nil, run)
 	select {
 	case w := <-ch:
 		_ = w.rw.Close()
@@ -306,7 +166,7 @@ func TestProberDialRung3(t *testing.T) {
 	p := probeRunner(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	cand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.Port}
 	var dc *diag.Conn
 	conn, err := p.Dial(ctx, ProbeTarget{
 		Candidate: cand,

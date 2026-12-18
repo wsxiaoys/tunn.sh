@@ -9,8 +9,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"strconv"
-	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +18,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/linktest"
 	"tunn.sh/internal/x/link/listener"
 )
 
@@ -151,85 +150,12 @@ func quicSSH(t *testing.T, conn *quic.Conn, hostPub ssh.PublicKey, key ssh.Signe
 	return cl, nil
 }
 
-// ── minimal test-only Geneve client (uses only public internal/x/link wire) ──
-
-type nodeGeneveAddr struct {
-	vni uint32
-	ap  netip.AddrPort
-}
-
-func (a nodeGeneveAddr) Network() string { return "geneve" }
-func (a nodeGeneveAddr) String() string {
-	return strconv.FormatUint(uint64(a.vni), 10) + "@" + a.ap.String()
-}
-
-type nodeGenevePkt struct {
-	addr nodeGeneveAddr
-	data []byte
-}
-
-type nodeGenevePacketConn struct {
-	writeTo   func([]byte, net.Addr) (int, error)
-	localAddr func() net.Addr
-	in        chan nodeGenevePkt
-	closed    chan struct{}
-	once      sync.Once
-}
-
-func newNodeGenevePacketConn(writeTo func([]byte, net.Addr) (int, error), localAddr func() net.Addr) *nodeGenevePacketConn {
-	return &nodeGenevePacketConn{
-		writeTo:   writeTo,
-		localAddr: localAddr,
-		in:        make(chan nodeGenevePkt, 256),
-		closed:    make(chan struct{}),
-	}
-}
-
-func (g *nodeGenevePacketConn) deliver(vni uint32, ap netip.AddrPort, payload []byte) {
-	cp := append([]byte(nil), payload...)
-	select {
-	case g.in <- nodeGenevePkt{addr: nodeGeneveAddr{vni: vni, ap: ap}, data: cp}:
-	case <-g.closed:
-	default:
-	}
-}
-
-func (g *nodeGenevePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	select {
-	case pkt := <-g.in:
-		return copy(p, pkt.data), pkt.addr, nil
-	case <-g.closed:
-		return 0, nil, net.ErrClosed
-	}
-}
-
-func (g *nodeGenevePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	ga, ok := addr.(nodeGeneveAddr)
-	if !ok {
-		return 0, errors.New("unexpected addr type")
-	}
-	buf := make([]byte, link.GeneveHeaderLen+len(p))
-	link.WriteGeneveHeader(buf, link.GeneveProtoQUIC, ga.vni)
-	copy(buf[link.GeneveHeaderLen:], p)
-	if _, err := g.writeTo(buf, net.UDPAddrFromAddrPort(ga.ap)); err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-func (g *nodeGenevePacketConn) Close() error {
-	g.once.Do(func() { close(g.closed) })
-	return nil
-}
-func (g *nodeGenevePacketConn) LocalAddr() net.Addr              { return g.localAddr() }
-func (g *nodeGenevePacketConn) SetDeadline(time.Time) error      { return nil }
-func (g *nodeGenevePacketConn) SetReadDeadline(time.Time) error  { return nil }
-func (g *nodeGenevePacketConn) SetWriteDeadline(time.Time) error { return nil }
+// ── minimal test-only Geneve client (uses shared linktest.GenevePacketConn) ──
 
 type nodeGeneveTestClient struct {
 	pc      net.PacketConn
 	tr      *quic.Transport
-	gpc     *nodeGenevePacketConn
+	gpc     *linktest.GenevePacketConn
 	relayTr *quic.Transport
 	chalCh  chan [link.GeneveNonceLen]byte
 	ackCh   chan struct{}
@@ -242,7 +168,7 @@ func newNodeGeneveTestClient(t *testing.T) *nodeGeneveTestClient {
 		t.Fatal(err)
 	}
 	tr := &quic.Transport{Conn: pc}
-	gpc := newNodeGenevePacketConn(tr.WriteTo, pc.LocalAddr)
+	gpc := linktest.NewGenevePacketConn(tr.WriteTo, pc.LocalAddr, nil)
 	relayTr := &quic.Transport{Conn: gpc}
 	cl := &nodeGeneveTestClient{
 		pc:      pc,
@@ -282,7 +208,7 @@ func newNodeGeneveTestClient(t *testing.T) *nodeGeneveTestClient {
 			case link.GeneveProtoQUIC:
 				if ua, ok := addr.(*net.UDPAddr); ok {
 					if ip, ok := netip.AddrFromSlice(ua.IP); ok {
-						gpc.deliver(vni, netip.AddrPortFrom(ip.Unmap(), uint16(ua.Port)), raw[link.GeneveHeaderLen:])
+						gpc.Deliver(vni, netip.AddrPortFrom(ip.Unmap(), uint16(ua.Port)), raw[link.GeneveHeaderLen:])
 					}
 				}
 			}
@@ -337,7 +263,7 @@ func (c *nodeGeneveTestClient) dial(ctx context.Context, rAddr *net.UDPAddr, vni
 		alpn = link.DirectALPN3
 	}
 	ip, _ := netip.AddrFromSlice(rAddr.IP)
-	gaddr := nodeGeneveAddr{vni: vni, ap: netip.AddrPortFrom(ip.Unmap(), uint16(rAddr.Port))}
+	gaddr := linktest.NewGeneveAddr(netip.AddrPortFrom(ip.Unmap(), uint16(rAddr.Port)), vni)
 	tlsConf := &tls.Config{
 		InsecureSkipVerify: true,
 		NextProtos:         []string{alpn},

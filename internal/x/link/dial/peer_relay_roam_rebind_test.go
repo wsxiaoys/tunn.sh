@@ -167,7 +167,7 @@ func (h *peerRelayNatlabHarness) start(t *testing.T, upgradeWindow time.Duration
 			UpgradeDelay:    10 * time.Second, // stay idle until roam kicks it
 			UpgradeWindow:   upgradeWindow,
 			UpgradeCooldown: 30 * time.Second,
-			RelayTransport:  &natlabRelayTransport{relayFn: relayFn},
+			RelayTransport:  newNatlabRelayTransport(nil, relayFn, nil),
 			Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
 				subOnce.Do(func() { close(h.subscribed) })
 				return h.netChanges, func() {}
@@ -418,7 +418,7 @@ func TestPeerRelaySameNetworkProbeDoesNotBindFreshSocket(t *testing.T) {
 	netProbe := make(chan struct{})
 	probeRan := make(chan struct{}, 8)
 	handled := make(chan struct{}, 8)
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 
 	r := newPeerRelayRunner(t, Config{
 		Target:          "x",

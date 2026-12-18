@@ -287,7 +287,7 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 
 	return roamMatrixCounts{
 		migrateCalls:       migrateCalls.Load(),
-		stalePoolRetires:   tr.retires.Load(),
+		stalePoolRetires:   tr.Retires.Load(),
 		hedgeHoldCleared:   r.hedgeHoldRemaining() == 0,
 		degradeHoldCleared: r.directDegradeHoldRemaining(30*time.Second) == 0,
 		tempSocketProbes:   tempSocketProbes.Load(),

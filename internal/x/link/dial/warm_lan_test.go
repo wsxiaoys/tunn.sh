@@ -148,7 +148,7 @@ func (s *warmSim) accept(backend func(net.Conn)) {
 			// Do not close the connection here: the backend half-closes the
 			// stream when it is done, exactly like the existing node sim, so an
 			// in-flight echo is never cut off by a CONNECTION_CLOSE.
-			backend(&simStream{Stream: st, conn: conn})
+			backend(&simStream{Stream: st, Conn: conn})
 		}(conn)
 	}
 }
@@ -168,10 +168,10 @@ func TestDialLANEarlyPunchWithoutSrflx(t *testing.T) {
 	// aimed at it: with srflx == nil the caller's candidates are its real
 	// interfaces, which a loopback node sim cannot reach.
 	var callerAddr atomic.Pointer[net.UDPAddr]
-	tr := &runnerWakeTransport{
-		hostKey:   node.hostKeyLine,
-		cands:     []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
-		nodeTr:    node.sim.tr,
+	tr := newRunnerWakeTransport(&runnerWakeTransport{
+		hostKey:   node.HostKeyLine,
+		cands:     []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
+		nodeTr:    node.Sim.Tr,
 		respDelay: 1500 * time.Millisecond,
 		wake: func() []*net.UDPAddr {
 			if a := callerAddr.Load(); a != nil {
@@ -179,11 +179,11 @@ func TestDialLANEarlyPunchWithoutSrflx(t *testing.T) {
 			}
 			return nil
 		},
-	}
+	})
 	cache := newMemCacheStore()
 	seedPeerCache(t, cache, "relay", "gpu.tunn", peerCacheEntry{
-		Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
-		HostKey:    node.hostKeyLine,
+		Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
+		HostKey:    node.HostKeyLine,
 	})
 
 	var out strings.Builder
@@ -270,11 +270,11 @@ func TestDialWarmLANZeroPunch(t *testing.T) {
 		HostKey:    authKeyLine(t, key),
 	})
 
-	tr := &countPunchTransport{runnerWakeTransport: &runnerWakeTransport{
+	tr := &countPunchTransport{runnerWakeTransport: newRunnerWakeTransport(&runnerWakeTransport{
 		hostKey: authKeyLine(t, key),
 		cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}},
 		nodeTr:  sim.tr,
-	}}
+	})}
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -315,11 +315,11 @@ func TestDialWarmLANFallsBackOnRotatedTicket(t *testing.T) {
 		HostKey:    authKeyLine(t, key),
 	})
 
-	tr := &countPunchTransport{runnerWakeTransport: &runnerWakeTransport{
+	tr := &countPunchTransport{runnerWakeTransport: newRunnerWakeTransport(&runnerWakeTransport{
 		hostKey: authKeyLine(t, key),
 		cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}},
 		nodeTr:  sim.tr,
-	}}
+	})}
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -367,11 +367,11 @@ func TestDialWarmLANOffLanNoStall(t *testing.T) {
 	})
 
 	tr := &countPunchTransport{
-		runnerWakeTransport: &runnerWakeTransport{
+		runnerWakeTransport: newRunnerWakeTransport(&runnerWakeTransport{
 			hostKey: authKeyLine(t, key),
 			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}},
 			nodeTr:  sim.tr,
-		},
+		}),
 		startedAt: make(chan time.Time, 4),
 	}
 	var out strings.Builder

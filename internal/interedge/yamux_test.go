@@ -9,7 +9,7 @@ import (
 // The inter-edge yamux session uses the shared stream window (the precedent the
 // node<->edge tunnel now matches), so a cross-region splice is not capped at
 // window/RTT.
-func TestYamuxConfigWindow(t *testing.T) {
+func TestInteredgeYamuxConfigWindow(t *testing.T) {
 	t.Parallel()
 	cfg := yamuxConfig()
 	if cfg.MaxStreamWindowSize != netwin.SessionStreamWindow {

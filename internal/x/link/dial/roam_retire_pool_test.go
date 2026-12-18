@@ -16,24 +16,32 @@ type roamPoolEvent struct {
 }
 
 type roamPoolRecordingTransport struct {
+	*stubRelayTransport
 	now    func() time.Time
 	probed chan struct{}
 	mu     sync.Mutex
 	events []roamPoolEvent
 }
 
-func (t *roamPoolRecordingTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return prPunch{}, nil
-}
-
-func (t *roamPoolRecordingTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{Error: "no peer relay"}, nil
-}
-
-func (t *roamPoolRecordingTransport) RetireStalePool(before time.Time) {
-	t.mu.Lock()
-	t.events = append(t.events, roamPoolEvent{kind: "retire", at: before})
-	t.mu.Unlock()
+func newRoamPoolRecordingTransport(now func() time.Time, probed chan struct{}) *roamPoolRecordingTransport {
+	t := &roamPoolRecordingTransport{now: now, probed: probed}
+	t.stubRelayTransport = &stubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return prPunch{}, nil
+		},
+		RetireStalePoolFn: func(before time.Time) {
+			t.mu.Lock()
+			t.events = append(t.events, roamPoolEvent{kind: "retire", at: before})
+			t.mu.Unlock()
+		},
+		DialRelayFn: func(context.Context) (duplex, error) {
+			t.mu.Lock()
+			t.events = append(t.events, roamPoolEvent{kind: "dial", at: t.now()})
+			t.mu.Unlock()
+			return nopDuplex{}, nil
+		},
+	}
+	return t
 }
 
 func (t *roamPoolRecordingTransport) recordProbe() {
@@ -44,13 +52,6 @@ func (t *roamPoolRecordingTransport) recordProbe() {
 	case t.probed <- struct{}{}:
 	default:
 	}
-}
-
-func (t *roamPoolRecordingTransport) DialRelay(context.Context) (duplex, error) {
-	t.mu.Lock()
-	t.events = append(t.events, roamPoolEvent{kind: "dial", at: t.now()})
-	t.mu.Unlock()
-	return nopDuplex{}, nil
 }
 
 func (t *roamPoolRecordingTransport) snapshot() []roamPoolEvent {
@@ -74,10 +75,7 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 	var subOnce sync.Once
 	netChanges := make(chan link.NetChange)
 	netProbe := make(chan struct{})
-	tr := &roamPoolRecordingTransport{
-		now:    clock.Now,
-		probed: make(chan struct{}, 8),
-	}
+	tr := newRoamPoolRecordingTransport(clock.Now, make(chan struct{}, 8))
 	cl, _ := loopbackResumeClientWithConfig(t, 0, func(cfg *resume.Config) {
 		cfg.OnProbe = tr.recordProbe
 	})

@@ -2,12 +2,13 @@ package dial
 
 import (
 	"testing"
+
 	"tunn.sh/internal/x/link"
 )
 
 // The caller's direct and peer-relay dials use the shared QUIC windows, so the
 // caller does not throttle what the node's listener is prepared to send.
-func TestQUICConfigWindows(t *testing.T) {
+func TestDialQUICConfigWindows(t *testing.T) {
 	t.Parallel()
 	c := quicConfig()
 	if c.MaxIdleTimeout != link.QUICIdleTimeout {

@@ -211,8 +211,8 @@ func (c *closeTrackingPacketConn) Close() error {
 func TestDialDirectConnNetConnAndLifecycle(t *testing.T) {
 	t.Parallel()
 	node := startTestNode(t, testHostKey(t), "", echoBackend)
-	resp := punchRespJSON(node.hostKeyLine, "host", "127.0.0.1", node.port)
-	tr := &fakeRelayTransport{punchResp: resp, relayBanner: false}
+	resp := punchRespJSON(node.HostKeyLine, "host", "127.0.0.1", node.Port)
+	tr := newFakeRelayTransport(resp, false)
 
 	sockClosed := make(chan struct{})
 	setupCtx, setupCancel := context.WithTimeout(context.Background(), 10*time.Second)

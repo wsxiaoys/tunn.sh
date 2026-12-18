@@ -28,6 +28,7 @@ import (
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/natlab"
 	"tunn.sh/internal/x/link/internal/resume"
+	"tunn.sh/internal/x/link/linktest"
 	"tunn.sh/internal/x/stun"
 )
 
@@ -991,42 +992,27 @@ func stunRunnerOn(t *testing.T, ep *natlab.Endpoint, primary, secondary string) 
 	return r
 }
 
-// natlabRelayTransport is a minimal in-process RelayTransport so tests can run
+// newNatlabRelayTransport builds an in-process RelayTransport so tests can run
 // the real runner.learnPeer (including dual-STUN gatherStun, peerCache, and
 // warm/early punch paths) over natlab without shelling out to ssh.
-type natlabRelayTransport struct {
-	punchFn     func(req link.PunchReq) (link.PunchResp, error)
-	relayFn     func(ctx context.Context, req link.RelayReq) (link.RelayResp, error)
-	dialRelayFn func(ctx context.Context) (duplex, error)
-}
-
-func (n *natlabRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return natlabRelayPunch{fn: n.punchFn}, nil
-}
-
-func (n *natlabRelayTransport) DialRelay(ctx context.Context) (duplex, error) {
-	if n.dialRelayFn != nil {
-		return n.dialRelayFn(ctx)
+func newNatlabRelayTransport(
+	punchFn func(req link.PunchReq) (link.PunchResp, error),
+	relayFn func(ctx context.Context, req link.RelayReq) (link.RelayResp, error),
+	dialRelayFn func(ctx context.Context) (duplex, error),
+) *stubRelayTransport {
+	if dialRelayFn == nil {
+		dialRelayFn = func(context.Context) (duplex, error) {
+			return nil, errors.New("natlab: relay disabled")
+		}
 	}
-	return nil, errors.New("natlab: relay disabled")
-}
-
-func (n *natlabRelayTransport) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
-	if n.relayFn != nil {
-		return n.relayFn(ctx, req)
+	return &stubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &linktest.PunchFunc{ExchangeFn: punchFn}, nil
+		},
+		DialRelayFn: dialRelayFn,
+		RelayFn:     relayFn,
 	}
-	return link.RelayResp{Error: "no peer relay"}, nil
 }
-
-type natlabRelayPunch struct {
-	fn func(req link.PunchReq) (link.PunchResp, error)
-}
-
-func (p natlabRelayPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
-	return p.fn(req)
-}
-
-func (p natlabRelayPunch) Close() error { return nil }
 
 // startNatlabEarlySim starts a rung-3 0-RTT-capable QUIC listener on a natlab
 // endpoint with an explicit TLS session ticket key, so restarting on a new
@@ -1121,8 +1107,8 @@ func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
 		stunSeen    atomic.Bool
 	)
 
-	tr := &natlabRelayTransport{
-		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+	tr := newNatlabRelayTransport(
+		func(req link.PunchReq) (link.PunchResp, error) {
 			for _, c := range req.Candidates {
 				if c.Type == "srflx" {
 					stunSeen.Store(true)
@@ -1135,7 +1121,9 @@ func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
 				Candidates: []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
 			}, nil
 		},
-	}
+		nil,
+		nil,
+	)
 
 	pr, pw := io.Pipe()
 	out := &bufWriter{}
@@ -1631,15 +1619,17 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 	ticketKey1[0] = 0x11
 	sim1 := startNatlabEarlySim(t, key, ticketKey1, nodeEP1, echoBackend)
 
-	tr1 := &natlabRelayTransport{
-		punchFn: func(link.PunchReq) (link.PunchResp, error) {
+	tr1 := newNatlabRelayTransport(
+		func(link.PunchReq) (link.PunchResp, error) {
 			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyLine,
 				Candidates: []link.Candidate{candOf("host", nodeEP1.PublicAddr())},
 			}, nil
 		},
-	}
+		nil,
+		nil,
+	)
 
 	pr1, pw1 := io.Pipe()
 	out1 := &bufWriter{}
@@ -1694,15 +1684,17 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 	ticketKey2[0] = 0x22
 	_ = startNatlabEarlySim(t, key, ticketKey2, nodeEP2, echoBackend)
 
-	tr2 := &natlabRelayTransport{
-		punchFn: func(link.PunchReq) (link.PunchResp, error) {
+	tr2 := newNatlabRelayTransport(
+		func(link.PunchReq) (link.PunchResp, error) {
 			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyLine,
 				Candidates: []link.Candidate{candOf("host", nodeEP2.PublicAddr())},
 			}, nil
 		},
-	}
+		nil,
+		nil,
+	)
 
 	// ── Run 2: stale peerCache (nodeEP1) + stale ticket (ticketKey1) ─────────
 	var out2 strings.Builder
@@ -1930,7 +1922,7 @@ func (h *directFallbackHarness) stop() {
 		_ = h.pw.Close()
 		h.cancel()
 		<-h.done
-		h.sim.close()
+		h.sim.Close()
 		h.mgr.Close()
 		_ = h.nodeEP.Close()
 		h.epMu.Lock()
@@ -2144,8 +2136,8 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 		sprayMu sync.Mutex
 		sprayed = map[string]bool{callerCand.String(): true}
 	)
-	tr := &natlabRelayTransport{
-		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+	tr := newNatlabRelayTransport(
+		func(req link.PunchReq) (link.PunchResp, error) {
 			var newAddrs []*net.UDPAddr
 			sprayMu.Lock()
 			for _, c := range req.Candidates {
@@ -2161,7 +2153,7 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 			}
 			sprayMu.Unlock()
 			if len(newAddrs) > 0 {
-				go sim.spray(newAddrs)
+				go sim.Spray(newAddrs)
 			}
 			return link.PunchResp{
 				OK:         true,
@@ -2170,8 +2162,9 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 				Candidates: []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
 			}, nil
 		},
-		relayFn: relayFn,
-	}
+		relayFn,
+		nil,
+	)
 
 	var (
 		firstSocketBound bool
@@ -2916,8 +2909,8 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 		gotRoute   string
 	)
 
-	tr := &natlabRelayTransport{
-		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+	tr := newNatlabRelayTransport(
+		func(req link.PunchReq) (link.PunchResp, error) {
 			punchMu.Lock()
 			punchCands = append([]link.Candidate(nil), req.Candidates...)
 			punchMu.Unlock()
@@ -2955,7 +2948,7 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 				}
 			}
 			if len(addrs) > 0 {
-				go sim.spray(addrs)
+				go sim.Spray(addrs)
 			}
 
 			return link.PunchResp{
@@ -2964,7 +2957,9 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 				Candidates: []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
 			}, nil
 		},
-	}
+		nil,
+		nil,
+	)
 
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -3373,15 +3368,9 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 		HostKey:    hostKeyLine,
 		Candidates: []link.Candidate{candOf("host", nodeEP.PublicAddr())},
 	}
-	rc := &roam443FakeTransport{
-		punchResp:    punchResp,
-		refuseDirect: &refuseDirect,
-		block22:      &block22,
-		wsHits:       &wsHits,
-		serveFallback: func(c net.Conn) {
-			_ = mgr.Serve(c)
-		},
-	}
+	rc := newRoam443FakeTransport(punchResp, &refuseDirect, &block22, &wsHits, func(c net.Conn) {
+		_ = mgr.Serve(c)
+	})
 
 	var (
 		routeMu sync.Mutex
@@ -3519,6 +3508,7 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 // roam443FakeTransport is a local :22/:443 RelayTransport fake for
 // TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack.
 type roam443FakeTransport struct {
+	*stubRelayTransport
 	punchResp     link.PunchResp
 	refuseDirect  *atomic.Bool
 	block22       *atomic.Bool
@@ -3529,11 +3519,56 @@ type roam443FakeTransport struct {
 	conns22 []net.Conn
 }
 
-func (f *roam443FakeTransport) SetResumeFallback(bool) {}
-
-func (f *roam443FakeTransport) RetireStalePool(time.Time) {
-	f.sever22()
+func newRoam443FakeTransport(punchResp link.PunchResp, refuseDirect, block22 *atomic.Bool, wsHits *atomic.Int32, serveFallback func(net.Conn)) *roam443FakeTransport {
+	f := &roam443FakeTransport{
+		punchResp:     punchResp,
+		refuseDirect:  refuseDirect,
+		block22:       block22,
+		wsHits:        wsHits,
+		serveFallback: serveFallback,
+	}
+	f.stubRelayTransport = &stubRelayTransport{
+		StartPunchFn: func(ctx context.Context) (link.RelayPunch, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if f.block22.Load() {
+				f.wsHits.Add(1)
+			}
+			return &linktest.PunchFunc{
+				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) { return f.punchResp, nil },
+			}, nil
+		},
+		DialRelayFn: func(ctx context.Context) (duplex, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if f.refuseDirect.Load() {
+				return nil, &fakeRelayRefusalErr{msg: "direct-tcpip refused"}
+			}
+			clientSide, serverSide := net.Pipe()
+			if f.block22.Load() {
+				f.wsHits.Add(1)
+			} else {
+				f.mu.Lock()
+				f.conns22 = append(f.conns22, clientSide, serverSide)
+				f.mu.Unlock()
+			}
+			go func() {
+				defer serverSide.Close()
+				f.serveFallback(serverSide)
+			}()
+			return pipeDuplexResume{clientSide}, nil
+		},
+		RelayFn: func(context.Context, link.RelayReq) (link.RelayResp, error) {
+			return link.RelayResp{OK: false}, nil
+		},
+		RetireStalePoolFn: func(time.Time) { f.sever22() },
+	}
+	return f
 }
+
+func (f *roam443FakeTransport) SetResumeFallback(bool) {}
 
 func (f *roam443FakeTransport) sever22() {
 	f.mu.Lock()
@@ -3543,45 +3578,4 @@ func (f *roam443FakeTransport) sever22() {
 	for _, c := range conns {
 		_ = c.Close()
 	}
-}
-
-type roamStaticPunch struct{ resp link.PunchResp }
-
-func (p roamStaticPunch) Exchange(link.PunchReq) (link.PunchResp, error) { return p.resp, nil }
-func (p roamStaticPunch) Close() error                                   { return nil }
-
-func (f *roam443FakeTransport) StartPunch(ctx context.Context) (link.RelayPunch, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if f.block22.Load() {
-		f.wsHits.Add(1)
-	}
-	return roamStaticPunch{resp: f.punchResp}, nil
-}
-
-func (f *roam443FakeTransport) DialRelay(ctx context.Context) (duplex, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if f.refuseDirect.Load() {
-		return nil, &fakeRelayRefusalErr{msg: "direct-tcpip refused"}
-	}
-	clientSide, serverSide := net.Pipe()
-	if f.block22.Load() {
-		f.wsHits.Add(1)
-	} else {
-		f.mu.Lock()
-		f.conns22 = append(f.conns22, clientSide, serverSide)
-		f.mu.Unlock()
-	}
-	go func() {
-		defer serverSide.Close()
-		f.serveFallback(serverSide)
-	}()
-	return pipeDuplexResume{clientSide}, nil
-}
-
-func (f *roam443FakeTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{OK: false}, nil
 }

@@ -111,7 +111,7 @@ func (s *earlySim) accept(backend func(net.Conn)) {
 				default:
 				}
 			}()
-			backend(&simStream{Stream: st, conn: conn})
+			backend(&simStream{Stream: st, Conn: conn})
 		}(conn)
 	}
 }

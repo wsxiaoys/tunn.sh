@@ -21,39 +21,36 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/x/link"
 	tunndial "tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link/linktest"
 	"tunn.sh/internal/x/link/listener"
 )
 
 type fakeExitRelayTransport struct {
-	punchFn func(req link.PunchReq) (link.PunchResp, error)
-	relayFn func(req link.RelayReq) (link.RelayResp, error)
-	called  atomic.Bool
+	*linktest.StubRelayTransport
+	called atomic.Bool
 }
 
-type fakeExitPunch struct {
-	fn func(link.PunchReq) (link.PunchResp, error)
-}
-
-func (p *fakeExitPunch) Exchange(req link.PunchReq) (link.PunchResp, error) { return p.fn(req) }
-func (p *fakeExitPunch) Close() error                                       { return nil }
-
-func (f *fakeExitRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	if f.punchFn == nil {
-		return nil, errors.New("no punchFn")
+func newFakeExitRelayTransport(punchFn func(link.PunchReq) (link.PunchResp, error), relayFn func(link.RelayReq) (link.RelayResp, error)) *fakeExitRelayTransport {
+	f := &fakeExitRelayTransport{}
+	f.StubRelayTransport = &linktest.StubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			if punchFn == nil {
+				return nil, errors.New("no punchFn")
+			}
+			return &linktest.PunchFunc{ExchangeFn: punchFn}, nil
+		},
+		RelayFn: func(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
+			if relayFn == nil {
+				return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay}, nil
+			}
+			return relayFn(req)
+		},
+		DialRelayFn: func(context.Context) (link.Duplex, error) {
+			f.called.Store(true)
+			return nil, errors.New("central relay must never be called")
+		},
 	}
-	return &fakeExitPunch{fn: f.punchFn}, nil
-}
-
-func (f *fakeExitRelayTransport) Relay(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
-	if f.relayFn == nil {
-		return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay}, nil
-	}
-	return f.relayFn(req)
-}
-
-func (f *fakeExitRelayTransport) DialRelay(context.Context) (link.Duplex, error) {
-	f.called.Store(true)
-	return nil, errors.New("central relay must never be called")
+	return f
 }
 
 func startLocalTCPEcho(t *testing.T) (string, func()) {
@@ -147,8 +144,8 @@ func TestExitDirectEchoGuardRevocationAndDisabled(t *testing.T) {
 	srv, dl, hostKeyLine, stopNode := newTestDirectNode(t, echoAddr, []string{callerAuth})
 	defer stopNode()
 
-	rt := &fakeExitRelayTransport{
-		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+	rt := newFakeExitRelayTransport(
+		func(req link.PunchReq) (link.PunchResp, error) {
 			_ = dl.HandlePunch(context.Background(), link.PunchReq{Token: req.Token})
 			return link.PunchResp{
 				OK:         true,
@@ -156,7 +153,8 @@ func TestExitDirectEchoGuardRevocationAndDisabled(t *testing.T) {
 				Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dl.Port()}},
 			}, nil
 		},
-	}
+		nil,
+	)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -226,8 +224,8 @@ func TestExitDirectEchoGuardRevocationAndDisabled(t *testing.T) {
 	// refuses DirectALPNExit at the TLS handshake before Stream 0 is ever opened.
 	_, dlDisabled, hostKeyDisabled, stopDisabled := newTestDirectNodeWithExit(t, "", []string{callerAuth}, false, nil)
 	defer stopDisabled()
-	rtDisabled := &fakeExitRelayTransport{
-		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+	rtDisabled := newFakeExitRelayTransport(
+		func(req link.PunchReq) (link.PunchResp, error) {
 			_ = dlDisabled.HandlePunch(context.Background(), link.PunchReq{Token: req.Token})
 			return link.PunchResp{
 				OK:         true,
@@ -235,7 +233,8 @@ func TestExitDirectEchoGuardRevocationAndDisabled(t *testing.T) {
 				Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlDisabled.Port()}},
 			}, nil
 		},
-	}
+		nil,
+	)
 	ec2, err := tunndial.DialExitQUIC(ctx, tunndial.Config{
 		Target:         "exit-box.tunn",
 		StunPrimary:    "off",
@@ -301,15 +300,15 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 
 	// 1. Client: DialExitQUIC must never attempt peer-relay even when direct fails.
 	var relayCalled atomic.Bool
-	rt := &fakeExitRelayTransport{
-		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+	rt := newFakeExitRelayTransport(
+		func(req link.PunchReq) (link.PunchResp, error) {
 			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyB,
 				Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: deadPort}},
 			}, nil
 		},
-		relayFn: func(req link.RelayReq) (link.RelayResp, error) {
+		func(req link.RelayReq) (link.RelayResp, error) {
 			relayCalled.Store(true)
 			return link.RelayResp{
 				OK: true,
@@ -323,7 +322,7 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 				}},
 			}, nil
 		},
-	}
+	)
 
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancelDial()
@@ -355,58 +354,6 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 	if gc, err := cl.dial(gCtx, relayAddr, vni, callerToken, nil, punchToken, 0, link.DirectALPNExit); err == nil {
 		_ = gc.CloseWithError(0, "")
 		t.Fatal("DirectALPNExit over Geneve peer-relay succeeded, want TLS/ALPN refusal")
-	}
-}
-
-func TestDirectALPN3RefusesSecondStream(t *testing.T) {
-	t.Parallel()
-	_, dl, _, stopNode := newTestDirectNode(t, "", nil)
-	defer stopNode()
-
-	tok := "alpn3-second-stream-tok"
-	_ = dl.HandlePunch(context.Background(), link.PunchReq{Token: tok})
-
-	cpc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cpc.Close()
-	ctr := &quic.Transport{Conn: cpc}
-	defer ctr.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	cc, err := ctr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.Port()}, &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{link.DirectALPN3},
-		MinVersion:         tls.VersionTLS13,
-		ServerName:         link.EncodeDirectSNI(tok, 0),
-	}, &quic.Config{EnableDatagrams: true})
-	if err != nil {
-		t.Fatalf("Dial(DirectALPN3): %v", err)
-	}
-	defer cc.CloseWithError(0, "")
-
-	// Open Stream 0 (valid single stream for DirectALPN3) and write a byte so AcceptStream wakes.
-	st0, err := cc.OpenStreamSync(ctx)
-	if err != nil {
-		t.Fatalf("OpenStreamSync(0): %v", err)
-	}
-	if _, err := st0.Write([]byte("SSH-2.0-test\r\n")); err != nil {
-		t.Fatalf("Write(st0): %v", err)
-	}
-
-	// Open a 2nd stream on DirectALPN3 — node's watchCtx watcher must refuse and close conn.
-	st1, err := cc.OpenStreamSync(ctx)
-	if err == nil {
-		_, _ = st1.Write([]byte("second stream"))
-	}
-
-	select {
-	case <-cc.Context().Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("DirectALPN3 conn was not closed after opening a 2nd stream")
 	}
 }
 
@@ -516,8 +463,8 @@ func TestExitDirectUDPAndRevocation(t *testing.T) {
 	srv, dl, hostKeyLine, stopNode := newTestDirectNodeWithExit(t, "", []string{callerAuth}, true, exitSrv)
 	defer stopNode()
 
-	rt := &fakeExitRelayTransport{
-		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+	rt := newFakeExitRelayTransport(
+		func(req link.PunchReq) (link.PunchResp, error) {
 			_ = dl.HandlePunch(context.Background(), link.PunchReq{Token: req.Token})
 			return link.PunchResp{
 				OK:         true,
@@ -525,7 +472,8 @@ func TestExitDirectUDPAndRevocation(t *testing.T) {
 				Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dl.Port()}},
 			}, nil
 		},
-	}
+		nil,
+	)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

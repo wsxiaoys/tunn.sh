@@ -22,6 +22,7 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link/linktest"
 	"tunn.sh/internal/x/stun"
 )
 
@@ -44,6 +45,7 @@ func testHostKeyLine(t *testing.T) string {
 // punch, relay, resolve and diag calls from fixed values, so the runner's
 // decision logic can be exercised without a node.
 type fakePingTransport struct {
+	linktest.StubRelayTransport
 	resolve      proto.ResolveInfo
 	resolveErr   error
 	resolveDelay time.Duration
@@ -78,11 +80,11 @@ func (f *fakePingTransport) StartPunch(context.Context) (link.RelayPunch, error)
 		rec:  &f.lastPunch,
 	}, nil
 }
-func (f *fakePingTransport) DialRelay(context.Context) (link.Duplex, error) {
-	return nil, errors.New("no relay")
-}
 func (f *fakePingTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
 	return f.relays, f.relayErr
+}
+func (f *fakePingTransport) DialRelay(context.Context) (link.Duplex, error) {
+	return nil, errors.New("no relay")
 }
 func (f *fakePingTransport) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 	if f.resolveHook != nil {
@@ -180,10 +182,10 @@ func blackholeCands(n int) []link.Candidate {
 // diagNodeKey starts a loopback node sim whose direct leg serves the internal
 // diag protocol with token, and returns the node plus its host key (whose public
 // half a caller pins).
-func diagNodeKey(t *testing.T, token string) (*testNode, ed25519.PrivateKey) {
+func diagNodeKey(t *testing.T, token string) (*linktest.TestNode, ed25519.PrivateKey) {
 	t.Helper()
-	key := testHostKey(t)
-	node := startTestNode(t, key, token, func(c net.Conn) { _ = diag.Serve(c) })
+	key := linktest.TestHostKey(t)
+	node := linktest.StartTestNode(t, key, token, func(c net.Conn) { _ = diag.Serve(c) })
 	return node, key
 }
 
@@ -192,13 +194,13 @@ func diagNodeKey(t *testing.T, token string) (*testNode, ed25519.PrivateKey) {
 func TestRouteWANCallerSymmetric(t *testing.T) {
 	t.Parallel()
 	node, _ := diagNodeKey(t, "")
-	cands := []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}}
-	tr := &fakePingTransport{hostKey: node.hostKeyLine, punchCands: cands}
+	cands := []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.Port}}
+	tr := &fakePingTransport{hostKey: node.HostKeyLine, punchCands: cands}
 	p := newTestPinger(t, tr)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: node.hostKeyLine, Candidates: cands}
+	info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: node.HostKeyLine, Candidates: cands}
 	a := p.routeWAN(ctx, nil, stun.NATSymmetric, info)
 	if a.live == nil {
 		t.Fatalf("routeWAN = %+v; want connected session for symmetric caller -> cone node", a.res)
@@ -268,14 +270,10 @@ func TestRouteWANReversePunchNonConeAndIPv6Only(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			key := testHostKey(t)
-			node := startTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
+			key := linktest.TestHostKey(t)
+			node := linktest.StartTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
 			candsCh := make(chan []link.Candidate, 1)
-			tr := &wakeNodeTransport{
-				hostKey: node.hostKeyLine,
-				cands:   nil,
-				nodeTr:  node.sim.tr,
-			}
+			tr := newWakeNodeTransport(node.HostKeyLine, nil, node.Sim.Tr, nil)
 			p, callerAddr := newTestPingerWithAddr(t, tr)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -289,17 +287,14 @@ func TestRouteWANReversePunchNonConeAndIPv6Only(t *testing.T) {
 				// Wrap transport to verify srflx6 is advertised while spraying
 				// the loopback caller address so the test does not depend on
 				// host IPv6 loopback availability.
-				p.transport = &reversePunchCallbackTransport{
-					hostKey: node.hostKeyLine,
-					onPunch: func(req link.PunchReq) {
-						candsCh <- append([]link.Candidate(nil), req.Candidates...)
-						sprayNodePunchPing(node.sim.tr, req.Token, []link.Candidate{
-							{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port},
-						})
-					},
-				}
+				p.transport = newReversePunchCallbackTransport(node.HostKeyLine, func(req link.PunchReq) {
+					candsCh <- append([]link.Candidate(nil), req.Candidates...)
+					sprayNodePunchPing(node.Sim.Tr, req.Token, []link.Candidate{
+						{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port},
+					})
+				})
 			}
-			info := proto.ResolveInfo{NAT: stun.NATSymmetric, HostKey: node.hostKeyLine}
+			info := proto.ResolveInfo{NAT: stun.NATSymmetric, HostKey: node.HostKeyLine}
 
 			a := p.routeWAN(ctx, srflx, tc.callerClass, info)
 			if a.live == nil {
@@ -309,7 +304,7 @@ func TestRouteWANReversePunchNonConeAndIPv6Only(t *testing.T) {
 			if got.Status != StatusOK || got.Count != 1 {
 				t.Fatalf("measure(direct-wan) = %+v; want status=%s count=1", got, StatusOK)
 			}
-			if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.port)); a.detail != want {
+			if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.Port)); a.detail != want {
 				t.Fatalf("routeWAN detail = %q; want %q", a.detail, want)
 			}
 			if tc.useV6 {
@@ -329,32 +324,24 @@ func TestRouteWANReversePunchNonConeAndIPv6Only(t *testing.T) {
 	}
 }
 
-type reversePunchCallbackTransport struct {
-	hostKey string
-	onPunch func(link.PunchReq)
-}
-
-func (t *reversePunchCallbackTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return reversePunchCallback{t: t}, nil
-}
-func (t *reversePunchCallbackTransport) DialRelay(context.Context) (link.Duplex, error) {
-	return nil, errors.New("unused")
-}
-func (t *reversePunchCallbackTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{Error: "unused"}, nil
-}
-
-type reversePunchCallback struct {
-	t *reversePunchCallbackTransport
-}
-
-func (p reversePunchCallback) Exchange(req link.PunchReq) (link.PunchResp, error) {
-	if p.t.onPunch != nil {
-		go p.t.onPunch(req)
+func newReversePunchCallbackTransport(hostKey string, onPunch func(link.PunchReq)) *linktest.StubRelayTransport {
+	return &linktest.StubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(req link.PunchReq) (link.PunchResp, error) {
+					if onPunch != nil {
+						go onPunch(req)
+					}
+					return link.PunchResp{OK: true, HostKey: hostKey}, nil
+				},
+			}, nil
+		},
+		DialRelayFn: func(context.Context) (link.Duplex, error) { return nil, errors.New("unused") },
+		RelayFn: func(context.Context, link.RelayReq) (link.RelayResp, error) {
+			return link.RelayResp{Error: "unused"}, nil
+		},
 	}
-	return link.PunchResp{OK: true, HostKey: p.t.hostKey}, nil
 }
-func (p reversePunchCallback) Close() error { return nil }
 
 // TestRouteWANConeCallerSymmetricNodeReversePunch proves the pinger observes a
 // reverse PunchPing's source address on its shared punchWaiter and dials that
@@ -369,29 +356,21 @@ func TestRouteWANConeCallerSymmetricNodeReversePunch(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			key := testHostKey(t)
-			node := startTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
+			key := linktest.TestHostKey(t)
+			node := linktest.StartTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
 			var tr link.RelayTransport
 			if !afterResp {
-				tr = &wakeNodeTransport{
-					hostKey: node.hostKeyLine,
-					// Symmetric node advertises no WAN/srflx candidates at all.
-					cands:  nil,
-					nodeTr: node.sim.tr,
-				}
+				// Symmetric node advertises no WAN/srflx candidates at all.
+				tr = newWakeNodeTransport(node.HostKeyLine, nil, node.Sim.Tr, nil)
 			} else {
-				tr = &delayedReversePunchTransport{
-					hostKey: node.hostKeyLine,
-					nodeTr:  node.sim.tr,
-					delay:   30 * time.Millisecond,
-				}
+				tr = newDelayedReversePunchTransport(node.HostKeyLine, node.Sim.Tr, 30*time.Millisecond)
 			}
 			p, callerAddr := newTestPingerWithAddr(t, tr)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
 			srflx := &link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
-			info := proto.ResolveInfo{NAT: stun.NATSymmetric, HostKey: node.hostKeyLine}
+			info := proto.ResolveInfo{NAT: stun.NATSymmetric, HostKey: node.HostKeyLine}
 
 			a := p.routeWAN(ctx, srflx, stun.NATCone, info)
 			if a.live == nil {
@@ -401,44 +380,37 @@ func TestRouteWANConeCallerSymmetricNodeReversePunch(t *testing.T) {
 			if got.Status != StatusOK || got.Count != 1 {
 				t.Fatalf("measure(direct-wan) = %+v; want status=%s count=1", got, StatusOK)
 			}
-			if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.port)); a.detail != want {
+			if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.Port)); a.detail != want {
 				t.Fatalf("routeWAN detail = %q; want %q", a.detail, want)
 			}
 		})
 	}
 }
 
-// delayedReversePunchTransport answers PunchReq immediately with no WAN
+// newDelayedReversePunchTransport answers PunchReq immediately with no WAN
 // candidates, then sends the node's reverse PunchPing after delay so
 // routeDirectReady observes the prflx source address after PunchResp.
-type delayedReversePunchTransport struct {
-	hostKey string
-	nodeTr  *quic.Transport
-	delay   time.Duration
+func newDelayedReversePunchTransport(hostKey string, nodeTr *quic.Transport, delay time.Duration) *linktest.StubRelayTransport {
+	return &linktest.StubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(req link.PunchReq) (link.PunchResp, error) {
+					cands := append([]link.Candidate(nil), req.Candidates...)
+					tok := req.Token
+					go func() {
+						time.Sleep(delay)
+						sprayNodePunchPing(nodeTr, tok, cands)
+					}()
+					return link.PunchResp{OK: true, HostKey: hostKey}, nil
+				},
+			}, nil
+		},
+		DialRelayFn: func(context.Context) (link.Duplex, error) { return nil, errors.New("unused") },
+		RelayFn: func(context.Context, link.RelayReq) (link.RelayResp, error) {
+			return link.RelayResp{Error: "unused"}, nil
+		},
+	}
 }
-
-func (t *delayedReversePunchTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return delayedReversePunch{t: t}, nil
-}
-func (t *delayedReversePunchTransport) DialRelay(context.Context) (link.Duplex, error) {
-	return nil, errors.New("unused")
-}
-func (t *delayedReversePunchTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{Error: "unused"}, nil
-}
-
-type delayedReversePunch struct{ t *delayedReversePunchTransport }
-
-func (p delayedReversePunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
-	cands := append([]link.Candidate(nil), req.Candidates...)
-	tok := req.Token
-	go func() {
-		time.Sleep(p.t.delay)
-		sprayNodePunchPing(p.t.nodeTr, tok, cands)
-	}()
-	return link.PunchResp{OK: true, HostKey: p.t.hostKey}, nil
-}
-func (p delayedReversePunch) Close() error { return nil }
 
 func TestRouteWANNoNodeSrflx(t *testing.T) {
 	t.Parallel()
@@ -523,9 +495,9 @@ func TestOpenDirectRacesCandidates(t *testing.T) {
 	p := newTestPinger(t, tr)
 	node, _ := diagNodeKey(t, "tok")
 
-	cands := append(blackholeCands(3), link.Candidate{Type: "host", Host: "127.0.0.1", Port: node.port})
+	cands := append(blackholeCands(3), link.Candidate{Type: "host", Host: "127.0.0.1", Port: node.Port})
 	start := time.Now()
-	live, err := p.openDirect(context.Background(), cands, "tok", node.hostKeyLine, dial.LANDialTimeout)
+	live, err := p.openDirect(context.Background(), cands, "tok", node.HostKeyLine, dial.LANDialTimeout)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("openDirect: %v", err)
@@ -534,7 +506,7 @@ func TestOpenDirectRacesCandidates(t *testing.T) {
 		t.Fatal("openDirect returned no session")
 	}
 	defer func() { _ = live.close() }()
-	if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.port)); live.cand != want {
+	if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.Port)); live.cand != want {
 		t.Fatalf("winner = %q; want %q", live.cand, want)
 	}
 	if elapsed >= time.Second {
@@ -548,12 +520,12 @@ func TestOpenDirectRacesCandidates(t *testing.T) {
 func TestRoutePeerRacesOffers(t *testing.T) {
 	t.Parallel()
 	node, nodeKey := diagNodeKey(t, "tok")
-	deadKey := testHostKey(t)
+	deadKey := linktest.TestHostKey(t)
 
-	cands := append(blackholeCands(2), link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: node.port})
+	cands := append(blackholeCands(2), link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: node.Port})
 	tr := &fakePingTransport{relays: link.RelayResp{OK: true, Relays: []link.RelayOffer{
-		{Name: "deadOffer1", VNI: 601, Token: "dead", TargetHostKey: authKeyLine(t, deadKey), PunchToken: "deadPunch", Candidates: blackholeCands(2)},
-		{Name: "liveOffer2", VNI: 602, Token: "bindTok", TargetHostKey: authKeyLine(t, nodeKey), PunchToken: "tok", Candidates: cands},
+		{Name: "deadOffer1", VNI: 601, Token: "dead", TargetHostKey: linktest.AuthKeyLine(t, deadKey), PunchToken: "deadPunch", Candidates: blackholeCands(2)},
+		{Name: "liveOffer2", VNI: 602, Token: "bindTok", TargetHostKey: linktest.AuthKeyLine(t, nodeKey), PunchToken: "tok", Candidates: cands},
 	}}}
 	p := newTestPinger(t, tr)
 
@@ -725,9 +697,9 @@ func TestOrchestrateMeasuresFastRouteBeforeSlowConnectSettles(t *testing.T) {
 		acceptTimeout = 150 * time.Millisecond
 		slowConnect   = 400 * time.Millisecond
 	)
-	key := testHostKey(t)
-	hostKeyLine := authKeyLine(t, key)
-	sim := startSimV3(t, key, "fast-tok", true, acceptTimeout, echoBackend, func(c net.Conn) { _ = diag.Serve(c) })
+	key := linktest.TestHostKey(t)
+	hostKeyLine := linktest.AuthKeyLine(t, key)
+	sim := linktest.StartSimV3(t, key, "fast-tok", true, 0, acceptTimeout, linktest.EchoBackend, func(c net.Conn) { _ = diag.Serve(c) })
 
 	p := newTestPinger(t, &fakePingTransport{})
 
@@ -745,7 +717,7 @@ func TestOrchestrateMeasuresFastRouteBeforeSlowConnectSettles(t *testing.T) {
 
 	fast := func(ctx context.Context) routeAttempt {
 		start := time.Now()
-		live, err := p.openDirect(ctx, []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}}, "fast-tok", hostKeyLine, 2*time.Second)
+		live, err := p.openDirect(ctx, []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.Port}}, "fast-tok", hostKeyLine, 2*time.Second)
 		if err != nil {
 			return failedAttempt(RouteResult{Route: RouteWAN}, err.Error(), start)
 		}
@@ -795,13 +767,13 @@ func TestPingRung3SurvivesLongMeasureWaitBehindOtherRoute(t *testing.T) {
 		acceptTimeout = 150 * time.Millisecond
 		measureWait   = 350 * time.Millisecond
 	)
-	key := testHostKey(t)
-	hostKeyLine := authKeyLine(t, key)
-	sim := startSimV3(t, key, "warmup-tok", true, acceptTimeout, echoBackend, func(c net.Conn) { _ = diag.Serve(c) })
+	key := linktest.TestHostKey(t)
+	hostKeyLine := linktest.AuthKeyLine(t, key)
+	sim := linktest.StartSimV3(t, key, "warmup-tok", true, 0, acceptTimeout, linktest.EchoBackend, func(c net.Conn) { _ = diag.Serve(c) })
 
 	p := newTestPinger(t, &fakePingTransport{})
 	start := time.Now()
-	live, err := p.openDirect(context.Background(), []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}}, "warmup-tok", hostKeyLine, 2*time.Second)
+	live, err := p.openDirect(context.Background(), []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.Port}}, "warmup-tok", hostKeyLine, 2*time.Second)
 	if err != nil {
 		t.Fatalf("openDirect: %v", err)
 	}
@@ -856,21 +828,11 @@ func TestPingResolveError(t *testing.T) {
 
 func TestPingNonDiagTransport(t *testing.T) {
 	t.Parallel()
-	_, err := Ping(context.Background(), PingConfig{Target: "gpu", Transport: &plainTransport{}})
+	// StubRelayTransport implements only RelayTransport (no DiagTransport).
+	_, err := Ping(context.Background(), PingConfig{Target: "gpu", Transport: &linktest.StubRelayTransport{}})
 	if err == nil || !strings.Contains(err.Error(), "not supported") {
 		t.Fatalf("Ping err = %v; want diagnostics-not-supported", err)
 	}
-}
-
-// plainTransport implements only RelayTransport (no DiagTransport).
-type plainTransport struct{}
-
-func (plainTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return nil, errors.New("x")
-}
-func (plainTransport) DialRelay(context.Context) (link.Duplex, error) { return nil, errors.New("x") }
-func (plainTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{}, errors.New("x")
 }
 
 // ── relay route robustness ─────────────────────────────────────────────────
@@ -916,38 +878,33 @@ func TestRouteRelaySurfacesReason(t *testing.T) {
 // caller's PunchPing wakeup dials before the relay's PunchResp comes back, by
 // ordering rather than by a wall-clock bound that flakes on a loaded host.
 type wakeNodeTransport struct {
-	hostKey string
-	cands   []link.Candidate
-	nodeTr  *quic.Transport
-	// respGate withholds the PunchResp until the test closes it, and
-	// respReturned records that it was handed back. Together they let a test
-	// assert the ordering directly — the dial connected while the PunchResp was
-	// still withheld — with no dependence on how fast the host schedules.
-	respGate     chan struct{}
+	*linktest.StubRelayTransport
+	cands        []link.Candidate
 	respReturned atomic.Bool
 }
 
-func (t *wakeNodeTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return &wakePunch{t: t}, nil
-}
-func (t *wakeNodeTransport) DialRelay(context.Context) (link.Duplex, error) {
-	return nil, errors.New("no relay")
-}
-func (t *wakeNodeTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{}, errors.New("no relay")
-}
-
-type wakePunch struct{ t *wakeNodeTransport }
-
-func (p *wakePunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
-	sprayNodePunchPing(p.t.nodeTr, req.Token, req.Candidates)
-	if p.t.respGate != nil {
-		<-p.t.respGate
+func newWakeNodeTransport(hostKey string, cands []link.Candidate, nodeTr *quic.Transport, respGate chan struct{}) *wakeNodeTransport {
+	w := &wakeNodeTransport{cands: cands}
+	w.StubRelayTransport = &linktest.StubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(req link.PunchReq) (link.PunchResp, error) {
+					sprayNodePunchPing(nodeTr, req.Token, req.Candidates)
+					if respGate != nil {
+						<-respGate
+					}
+					w.respReturned.Store(true)
+					return link.PunchResp{OK: true, HostKey: hostKey, Candidates: cands}, nil
+				},
+			}, nil
+		},
+		DialRelayFn: func(context.Context) (link.Duplex, error) { return nil, errors.New("no relay") },
+		RelayFn: func(context.Context, link.RelayReq) (link.RelayResp, error) {
+			return link.RelayResp{}, errors.New("no relay")
+		},
 	}
-	p.t.respReturned.Store(true)
-	return link.PunchResp{OK: true, HostKey: p.t.hostKey, Candidates: p.t.cands}, nil
+	return w
 }
-func (p *wakePunch) Close() error { return nil }
 
 // sprayNodePunchPing writes a node PunchPing to each caller candidate several
 // times, so a single dropped loopback datagram under -race/parallel load cannot
@@ -973,21 +930,16 @@ func sprayNodePunchPing(tr *quic.Transport, tok string, cands []link.Candidate) 
 // a PunchResp that never comes.
 func TestRouteWANPunchPingBeatsDelayedPunchResp(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	node := startTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
+	key := linktest.TestHostKey(t)
+	node := linktest.StartTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
 	gate := make(chan struct{})
-	tr := &wakeNodeTransport{
-		hostKey:  node.hostKeyLine,
-		cands:    []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
-		nodeTr:   node.sim.tr,
-		respGate: gate,
-	}
+	tr := newWakeNodeTransport(node.HostKeyLine, []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.Port}}, node.Sim.Tr, gate)
 	p, callerAddr := newTestPingerWithAddr(t, tr)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	srflx := &link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
-	info := proto.ResolveInfo{Candidates: tr.cands, HostKey: node.hostKeyLine}
+	info := proto.ResolveInfo{Candidates: tr.cands, HostKey: node.HostKeyLine}
 
 	// Run routeWAN off the test goroutine so a route that ignores the wakeup and
 	// blocks on the withheld PunchResp does not hang the whole test binary; the
@@ -1017,7 +969,7 @@ func TestRouteWANPunchPingBeatsDelayedPunchResp(t *testing.T) {
 		t.Fatalf("routeWAN = %+v; want a connected session", a.res)
 	}
 	defer func() { _ = a.live.close() }()
-	if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.port)); a.detail != want {
+	if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.Port)); a.detail != want {
 		t.Fatalf("routeWAN detail = %q; want %q", a.detail, want)
 	}
 }
@@ -1028,15 +980,11 @@ func TestRouteWANPunchPingBeatsDelayedPunchResp(t *testing.T) {
 // candidate loses, and the fresh one wins.
 func TestRouteWANStaleKnownCandidateFallsBackToPunchResp(t *testing.T) {
 	t.Parallel()
-	key := testHostKey(t)
-	node := startTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
-	tr := &wakeNodeTransport{
-		hostKey: node.hostKeyLine,
-		// The fresh PunchResp names the real node candidate; the caller's
-		// ResolveInfo below names a stale one.
-		cands:  []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
-		nodeTr: node.sim.tr,
-	}
+	key := linktest.TestHostKey(t)
+	node := linktest.StartTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
+	// The fresh PunchResp names the real node candidate; the caller's
+	// ResolveInfo below names a stale one.
+	tr := newWakeNodeTransport(node.HostKeyLine, []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.Port}}, node.Sim.Tr, nil)
 	p, callerAddr := newTestPingerWithAddr(t, tr)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1044,14 +992,14 @@ func TestRouteWANStaleKnownCandidateFallsBackToPunchResp(t *testing.T) {
 	srflx := &link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
 	// A stale candidate: 192.0.2.0/24 is TEST-NET-1, never routable.
 	stale := link.Candidate{Type: "srflx", Host: "192.0.2.9", Port: 9}
-	info := proto.ResolveInfo{Candidates: []link.Candidate{stale}, HostKey: node.hostKeyLine}
+	info := proto.ResolveInfo{Candidates: []link.Candidate{stale}, HostKey: node.HostKeyLine}
 
 	a := p.routeWAN(ctx, srflx, stun.NATCone, info)
 	if a.live == nil {
 		t.Fatalf("routeWAN = %+v; want a connected session via the fresh PunchResp candidate", a.res)
 	}
 	defer func() { _ = a.live.close() }()
-	if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.port)); a.detail != want {
+	if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.Port)); a.detail != want {
 		t.Fatalf("routeWAN detail = %q; want the fresh candidate %q", a.detail, want)
 	}
 }
