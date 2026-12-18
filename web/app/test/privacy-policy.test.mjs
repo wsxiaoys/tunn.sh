@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 import worker from "../src/index.ts";
 
 const PRIVACY_HTML_PATH = new URL(
-  "../public/app/privacy-policy.html",
+  "../public/privacy-policy.html",
   import.meta.url,
 );
 
@@ -17,7 +17,7 @@ function makeAssets(body = "<!doctype html><title>Privacy Policy</title>") {
     async fetch(req) {
       const url = new URL(req.url);
       seen.push({ pathname: url.pathname, method: req.method });
-      if (url.pathname === "/app/privacy-policy.html") {
+      if (url.pathname === "/privacy-policy.html") {
         return new Response(req.method === "HEAD" ? null : body, {
           status: 200,
           headers: { "Content-Type": "text/html; charset=utf-8" },
@@ -29,12 +29,12 @@ function makeAssets(body = "<!doctype html><title>Privacy Policy</title>") {
   return { ASSETS, seen };
 }
 
-describe("/app/privacy-policy routing", () => {
-  for (const pathname of ["/app/privacy-policy", "/app/privacy-policy/"]) {
-    it(`serves /app/privacy-policy.html with security headers for GET ${pathname}`, async () => {
+describe("/privacy-policy routing", () => {
+  for (const pathname of ["/privacy-policy", "/privacy-policy/"]) {
+    it(`serves /privacy-policy.html with security headers for GET ${pathname}`, async () => {
       const { ASSETS, seen } = makeAssets();
       const resp = await worker.fetch(
-        new Request(`https://tunn.sh${pathname}`, { method: "GET" }),
+        new Request(`https://app.tunn.sh${pathname}`, { method: "GET" }),
         { ASSETS },
       );
 
@@ -45,16 +45,16 @@ describe("/app/privacy-policy routing", () => {
       assert.equal(resp.headers.get("X-Content-Type-Options"), "nosniff");
       assert.equal(resp.headers.get("Cache-Control"), "public, max-age=300");
       assert.deepEqual(seen, [
-        { pathname: "/app/privacy-policy.html", method: "GET" },
+        { pathname: "/privacy-policy.html", method: "GET" },
       ]);
       assert.match(await resp.text(), /Privacy Policy/);
     });
   }
 
-  it("handles HEAD /app/privacy-policy with HTML headers", async () => {
+  it("handles HEAD /privacy-policy with HTML headers", async () => {
     const { ASSETS, seen } = makeAssets();
     const resp = await worker.fetch(
-      new Request("https://tunn.sh/app/privacy-policy", { method: "HEAD" }),
+      new Request("https://app.tunn.sh/privacy-policy", { method: "HEAD" }),
       { ASSETS },
     );
 
@@ -66,14 +66,14 @@ describe("/app/privacy-policy routing", () => {
     assert.equal(resp.headers.get("Cache-Control"), "public, max-age=300");
     assert.equal(await resp.text(), "");
     assert.deepEqual(seen, [
-      { pathname: "/app/privacy-policy.html", method: "HEAD" },
+      { pathname: "/privacy-policy.html", method: "HEAD" },
     ]);
   });
 
-  it("returns 405 for POST /app/privacy-policy", async () => {
+  it("returns 405 for POST /privacy-policy", async () => {
     const { ASSETS, seen } = makeAssets();
     const resp = await worker.fetch(
-      new Request("https://tunn.sh/app/privacy-policy", { method: "POST" }),
+      new Request("https://app.tunn.sh/privacy-policy", { method: "POST" }),
       { ASSETS },
     );
 
@@ -82,11 +82,11 @@ describe("/app/privacy-policy routing", () => {
   });
 });
 
-describe("public/app/privacy-policy.html content", () => {
+describe("public/privacy-policy.html content", () => {
   it("exists, includes key policy sections, and complies with CSP", async () => {
     const html = await readFile(PRIVACY_HTML_PATH, "utf8");
 
-    assert.match(html, /<link rel="stylesheet" href="\/app\/styles\.css">/);
+    assert.match(html, /<link rel="stylesheet" href="\/styles\.css">/);
     assert.match(html, /Effective date:/i);
     assert.match(html, /sh\.tunn\.ios-app/);
     assert.match(html, /sh\.tunn\.app/);
@@ -99,7 +99,7 @@ describe("public/app/privacy-policy.html content", () => {
     assert.match(html, /X25519/);
     assert.match(html, /ChaCha20-Poly1305/);
     assert.match(html, /Camera/i);
-    assert.match(html, /\/app\/feedback/);
+    assert.match(html, /POST \/feedback/);
     assert.match(html, /Data retention/i);
     assert.match(html, /Children's privacy/i);
     assert.match(html, /https:\/\/github\.com\/wsxiaoys\/tunn\.sh\/issues/);

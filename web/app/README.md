@@ -1,7 +1,7 @@
-# tunn.sh/app
+# tunn.sh app
 
 Static showcase and pairing fallback page for the tunn.sh iOS & Android app,
-packaged as a Cloudflare Worker (Workers Static Assets).
+served on `app.tunn.sh` as a Cloudflare Worker (Workers Static Assets).
 
 ## Local preview
 
@@ -12,10 +12,10 @@ python3 -m http.server 8787 --directory web/app/public
 ```
 
 Then open:
-- `http://127.0.0.1:8787/app/` — App showcase page
-- `http://127.0.0.1:8787/app/#t=demo-secret` — Preview the pairing banner state
+- `http://127.0.0.1:8787/` — App showcase page
+- `http://127.0.0.1:8787/#t=demo-secret` — Preview the pairing banner state
 
-Or with Wrangler (mirrors production routing for `/app`):
+Or with Wrangler (mirrors production routing for `app.tunn.sh`):
 
 ```sh
 cd web/app
@@ -23,9 +23,9 @@ npm install
 npm run dev
 ```
 
-Then open `http://127.0.0.1:8787/app` or `http://127.0.0.1:8787/app#t=demo-secret`.
+Then open `http://127.0.0.1:8787/` or `http://127.0.0.1:8787/#t=demo-secret`.
 
-## Mobile feedback relay (`POST /app/feedback`)
+## Mobile feedback relay (`POST /feedback`)
 
 The Worker relays in-app mobile feedback submissions (message, optional contact,
 redacted diagnostics metadata, and optional screenshot) to a Discord channel via
@@ -38,7 +38,7 @@ cd web/app
 npx wrangler secret put DISCORD_WEBHOOK_URL
 ```
 
-If `DISCORD_WEBHOOK_URL` is not set, `POST /app/feedback` returns `503`.
+If `DISCORD_WEBHOOK_URL` is not set, `POST /feedback` returns `503`.
 
 ## Universal Links & App Links (`/.well-known/*`)
 

@@ -4,10 +4,13 @@ import worker from "../src/index.ts";
 
 const originalFetch = globalThis.fetch;
 
+const EXPECTED_CSP =
+  "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 const dummyAssets = {
   async fetch(req) {
     const url = new URL(req.url);
-    if (url.pathname === "/app/index.html") {
+    if (url.pathname === "/index.html") {
       return new Response("<html>ok</html>", {
         status: 200,
         headers: { "Content-Type": "text/html" },
@@ -41,7 +44,7 @@ function makeFeedbackRequest(fields) {
       form.append(key, value);
     }
   }
-  return new Request("https://tunn.sh/app/feedback", {
+  return new Request("https://app.tunn.sh/feedback", {
     method: "POST",
     body: form,
   });
@@ -51,7 +54,7 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-describe("POST /app/feedback", () => {
+describe("POST /feedback", () => {
   it("returns 503 when DISCORD_WEBHOOK_URL is not configured", async () => {
     const req = makeFeedbackRequest({ message: "hello" });
     const resp = await worker.fetch(req, { ASSETS: dummyAssets });
@@ -63,24 +66,40 @@ describe("POST /app/feedback", () => {
     assert.equal(body.error, "feedback endpoint not configured");
   });
 
-  it("returns 405 for non-POST on /app/feedback and preserves GET on /app", async () => {
+  it("returns 405 for non-POST on /feedback and serves /index.html with security headers on GET /", async () => {
     const getFeedback = await worker.fetch(
-      new Request("https://tunn.sh/app/feedback", { method: "GET" }),
+      new Request("https://app.tunn.sh/feedback", { method: "GET" }),
       makeEnv(),
     );
     assert.equal(getFeedback.status, 405);
 
-    const postOther = await worker.fetch(
-      new Request("https://tunn.sh/app", { method: "POST" }),
+    const postRoot = await worker.fetch(
+      new Request("https://app.tunn.sh/", { method: "POST" }),
       makeEnv(),
     );
-    assert.equal(postOther.status, 405);
+    assert.equal(postRoot.status, 405);
 
-    const getApp = await worker.fetch(
-      new Request("https://tunn.sh/app", { method: "GET" }),
+    const getRoot = await worker.fetch(
+      new Request("https://app.tunn.sh/", { method: "GET" }),
       makeEnv(),
     );
-    assert.equal(getApp.status, 200);
+    assert.equal(getRoot.status, 200);
+    assert.equal(getRoot.headers.get("Content-Type"), "text/html; charset=utf-8");
+    assert.equal(getRoot.headers.get("Content-Security-Policy"), EXPECTED_CSP);
+    assert.equal(getRoot.headers.get("Referrer-Policy"), "no-referrer");
+    assert.equal(getRoot.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.equal(getRoot.headers.get("Cache-Control"), "public, max-age=300");
+    assert.equal(await getRoot.text(), "<html>ok</html>");
+  });
+
+  it("returns 404 for legacy /app and /app/feedback paths", async () => {
+    for (const pathname of ["/app", "/app/feedback"]) {
+      const resp = await worker.fetch(
+        new Request(`https://app.tunn.sh${pathname}`, { method: "GET" }),
+        makeEnv(),
+      );
+      assert.equal(resp.status, 404);
+    }
   });
 
   it("rejects missing, empty, or overly long message with 400", async () => {
@@ -639,7 +658,7 @@ describe("POST /app/feedback", () => {
       },
     };
 
-    const reqBlocked = new Request("https://tunn.sh/app/feedback", {
+    const reqBlocked = new Request("https://app.tunn.sh/feedback", {
       method: "POST",
       headers: { "CF-Connecting-IP": "203.0.113.42" },
       body: (() => {
@@ -685,7 +704,7 @@ describe("POST /app/feedback", () => {
       return new Response(null, { status: 204 });
     };
 
-    const req = new Request("https://tunn.sh/app/feedback", {
+    const req = new Request("https://app.tunn.sh/feedback", {
       method: "POST",
       headers: {
         "Content-Type": "multipart/form-data; boundary=----testboundary",

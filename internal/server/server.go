@@ -63,7 +63,7 @@ type Config struct {
 
 	WebAddr          string   // tunn.sh HTTP listen address ("" = off)
 	WebOrigins       []string // allowed page origins (default: AppURL's origin)
-	AppURL           string   // the page, e.g. "https://tunn.sh" (pairing links)
+	AppURL           string   // the page, e.g. "https://app.tunn.sh" (pairing links)
 	RelayURL         string   // how the page reaches the relay, e.g. "wss://tunn.sh"
 	WebIPHeader      string   // client IP header from a trusted proxy, e.g. "X-Real-IP"
 	SSHProxyProtocol bool     // honour PROXY protocol on the SSH listener; off = raw socket peer
@@ -75,10 +75,6 @@ type Config struct {
 	// ingress preserves the client source IP and port, bind that address so
 	// the mapping survives.
 	STUNAddr string
-	// AppUpstream, when non-empty, is the HTTP(S) origin that serves /app,
-	// /app/*, and the Universal Links / App Links /.well-known files on
-	// tunn.sh via edgehttp's reverse proxy ("" = off).
-	AppUpstream string
 	// RigUpstream, when non-empty, is the HTTP(S) origin for /rig, /rig/*,
 	// and `ssh tunn.sh rig` ("" = off). Requests are signed with the server's
 	// Ed25519 SSH host private key.
@@ -91,7 +87,7 @@ type Config struct {
 // The hosted page and relay. A pairing link names the relay only when it
 // differs from DefaultRelayURL (the page's default).
 const (
-	DefaultAppURL          = "https://tunn.sh"
+	DefaultAppURL          = "https://app.tunn.sh"
 	DefaultRelayURL        = "wss://tunn.sh"
 	DefaultDownloadBaseURL = "https://github.com/wsxiaoys/tunn.sh/releases/download/prod"
 )
@@ -426,13 +422,9 @@ func (s *Server) initWeb(cfg Config, m *metrics.Metrics) error {
 		}
 		origins = []string{u.Scheme + "://" + u.Host}
 	}
-	appUpstream, err := parseUpstreamURL(cfg.AppUpstream, "app")
-	if err != nil {
-		return err
-	}
 	rel := edgehttp.New(edgehttp.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
 		Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
-		HandleSSH: s.HandleConn, AppUpstream: appUpstream, RigUpstream: s.rigUpstream, Metrics: m,
+		HandleSSH: s.HandleConn, RigUpstream: s.rigUpstream, Metrics: m,
 		Installer: httpInstaller{pub: s.Public, clients: s.clients, dlBaseURL: s.DownloadBaseURL}})
 	s.Web = &http.Server{
 		Addr:              cfg.WebAddr,
@@ -562,14 +554,14 @@ func (s *Server) HandleConn(conn net.Conn) {
 	s.SSH.HandleConn(conn)
 }
 
-// PairLink is the pairing URL for secret: the page's /app with the secret
+// PairLink is the pairing URL for secret: the page's root with the secret
 // (and a non-default relay) in the #fragment, so neither reaches a server log.
 func (s *Server) PairLink(secret string) string {
 	frag := url.Values{"t": {secret}}
 	if s.relayURL != "" && s.relayURL != DefaultRelayURL {
 		frag.Set("relay", s.relayURL)
 	}
-	return s.AppURL + "/app#" + frag.Encode()
+	return s.AppURL + "/#" + frag.Encode()
 }
 
 func isProxyProtoError(err error) bool {

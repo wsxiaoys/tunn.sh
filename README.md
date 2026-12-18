@@ -1,8 +1,8 @@
 # tunn.sh
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](LICENSE)
-[![iOS](https://img.shields.io/badge/iOS-TestFlight-3B6E8C?style=flat-square&logo=apple&logoColor=white)](https://tunn.sh/app)
-[![Android](https://img.shields.io/badge/Android-APK-3B7A57?style=flat-square&logo=android&logoColor=3DDC84)](https://tunn.sh/app)
+[![iOS](https://img.shields.io/badge/iOS-TestFlight-3B6E8C?style=flat-square&logo=apple&logoColor=white)](https://app.tunn.sh)
+[![Android](https://img.shields.io/badge/Android-APK-3B7A57?style=flat-square&logo=android&logoColor=3DDC84)](https://app.tunn.sh)
 
 Peer-to-peer SSH for your personal rig — no VPN interface, no account; your SSH
 key is the identity.
@@ -60,7 +60,7 @@ The reasons to use `tunn.sh` are:
 - You want to reach unprivileged environments like containers and ephemeral
   sandboxes where a system VPN won't run.
 - You want a slick native SSH client as a bonus. Our
-  [iOS / Android app](https://tunn.sh/app) is powered by your tunn room with
+  [iOS / Android app](https://app.tunn.sh) is powered by your tunn room with
   native OSC 7501 agent status across your nodes.
 
 `tunn.sh` **is not a general-purpose VPN** and will not try to become one.
