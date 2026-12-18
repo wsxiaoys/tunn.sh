@@ -114,6 +114,8 @@ type PingConfig struct {
 	HasPublicV6 func() bool
 	// hasLocalV6 overrides local IPv6 availability for ULA/link-local candidate filtering (internal test seam).
 	hasLocalV6 func() bool
+	// netMonitor optionally overrides device.NetMonitor() for NAT cache fingerprinting (internal test seam).
+	netMonitor link.NetMonitor
 }
 
 // RouteResult is one route's outcome.
@@ -159,20 +161,28 @@ type PingResult struct {
 // Every step is bounded and the sockets and child ssh processes are closed
 // before it returns (or on ctx cancellation).
 func Ping(ctx context.Context, cfg PingConfig) (PingResult, error) {
+	res := PingResult{Target: cfg.Target}
+	p, err := newPinger(cfg)
+	if err != nil {
+		return res, err
+	}
+	return p.run(ctx, res)
+}
+
+func newPinger(cfg PingConfig) (*pinger, error) {
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
 	}
 	if cfg.Count <= 0 {
 		cfg.Count = 5
 	}
-	res := PingResult{Target: cfg.Target}
 	tr := cfg.Transport
 	if tr == nil {
-		return res, errors.New("tunn.sh: Transport is required")
+		return nil, errors.New("tunn.sh: Transport is required")
 	}
 	dt, ok := tr.(DiagTransport)
 	if !ok {
-		return res, errors.New("tunn.sh: diagnostics are not supported on this transport")
+		return nil, errors.New("tunn.sh: diagnostics are not supported on this transport")
 	}
 	stunPrimary := cfg.StunPrimary
 	if stunPrimary == "" {
@@ -186,25 +196,28 @@ func Ping(ctx context.Context, cfg PingConfig) (PingResult, error) {
 	if cache == nil && cfg.CacheDir != "" {
 		cache = device.NewFileStore(cfg.CacheDir)
 	}
-	newSock := cfg.NewSocket
-	hasPubV6 := cfg.HasPublicV6
-	p := &pinger{
+	netMon := cfg.netMonitor
+	if netMon == nil {
+		netMon = device.NetMonitor()
+	}
+	return &pinger{
 		cfg:       cfg,
 		transport: tr,
 		diagTrans: dt,
 		prober: dial.NewProber(dial.ProberConfig{
-			Relay:         cfg.Relay,
-			StunPrimary:   stunPrimary,
-			StunSecondary: stunSecondary,
-			Cache:         cache,
-			Disable0RTT:   !env.Bool("TUNN_0RTT", true),
-			ListenUDP:     device.ListenUDP,
-			NewSocket:     newSock,
-			HasPublicV6:   hasPubV6,
-			HasLocalV6:    cfg.hasLocalV6,
+			Relay:           cfg.Relay,
+			StunPrimary:     stunPrimary,
+			StunSecondary:   stunSecondary,
+			Cache:           cache,
+			NetMonitor:      netMon,
+			Disable0RTT:     !env.Bool("TUNN_0RTT", true),
+			DisableNATCache: !env.Bool("TUNN_NAT_CACHE", true),
+			ListenUDP:       device.ListenUDP,
+			NewSocket:       cfg.NewSocket,
+			HasPublicV6:     cfg.HasPublicV6,
+			HasLocalV6:      cfg.hasLocalV6,
 		}),
-	}
-	return p.run(ctx, res)
+	}, nil
 }
 
 type pinger struct {

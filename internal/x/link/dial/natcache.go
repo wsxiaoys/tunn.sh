@@ -12,6 +12,7 @@ import (
 
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
+	"tunn.sh/internal/x/stun"
 )
 
 const natCacheNamespace = "nat"
@@ -193,6 +194,59 @@ func ifaceFingerprint() string {
 // another. A NUL separator keeps the fields unambiguous.
 func natCacheKey(fp, primary, secondary string) string {
 	return fp + "\x00" + primary + "\x00" + secondary
+}
+
+// natCacheKeyForLegs derives the NAT cache key from the interface fingerprint
+// and the resolved raw STUN legs (before DNS resolution), normalizing primary
+// and secondary strings identically for both dial and ping.
+func natCacheKeyForLegs(fp, primary string, secondaries []string) string {
+	normPrimary := strings.ToLower(strings.TrimSpace(primary))
+	normSecParts := make([]string, 0, len(secondaries))
+	for _, s := range secondaries {
+		if t := strings.ToLower(strings.TrimSpace(s)); t != "" {
+			normSecParts = append(normSecParts, t)
+		}
+	}
+	return natCacheKey(fp, normPrimary, strings.Join(normSecParts, ","))
+}
+
+// canCacheNATClass reports whether v4 carries a NAT classification safe to
+// record in the NAT cache. A cone without a valid primary mapping was inferred
+// from secondary legs, not the primary, so caching "cone => probe the primary
+// only" would lock every later dial onto a silent primary and lose the srflx.
+func canCacheNATClass(v4 stun.NATResult) bool {
+	return v4.Class != "" && (v4.Mapped.IsValid() || v4.Class != stun.NATCone)
+}
+
+// cacheClass records the classification of a fresh dual-STUN probe under key.
+// It never overwrites a "cone" entry with the weaker "primary_only" one while
+// the primary is still answering: a primary-only hit re-probes with the same
+// single-server shape and comes back NATUnknown, which must not erase the fact
+// that the mapping was proven endpoint-independent. It also preserves NoHairpin
+// when refreshing a valid entry for the same key.
+func cacheClass(cache *natCache, key, class string, hit bool, cached natCacheEntry) {
+	noHairpin := hit && cached.NoHairpin
+	switch class {
+	case stun.NATCone:
+		cache.putEntry(key, natCacheEntry{Class: natCacheCone, NoHairpin: noHairpin})
+	case stun.NATSplitExit:
+		cache.putEntry(key, natCacheEntry{Class: natCacheSplit, NoHairpin: noHairpin})
+	case stun.NATSymmetric:
+		cache.putEntry(key, natCacheEntry{Class: natCacheSymmetric, NoHairpin: noHairpin})
+	case stun.NATUDPBlocked:
+		cache.putEntry(key, natCacheEntry{Class: natCacheBlocked, NoHairpin: noHairpin})
+	case stun.NATStunTimeout:
+		// Transient STUN timeout (e.g. during an interface roam): do not cache
+		// as natCacheBlocked (which would lock out IPv4 STUN for 60s), and
+		// leave any existing non-blocked entry intact.
+		return
+	case stun.NATUnknown:
+		if hit && cached.Class == natCacheCone {
+			cache.putEntry(key, natCacheEntry{Class: natCacheCone, NoHairpin: noHairpin})
+			return
+		}
+		cache.putEntry(key, natCacheEntry{Class: natCachePrimaryOnly, NoHairpin: noHairpin})
+	}
 }
 
 // probeAndCacheHairpin runs a bounded, best-effort hairpinning self-probe from
