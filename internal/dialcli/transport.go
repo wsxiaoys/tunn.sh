@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tunn.sh/internal/diag"
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
@@ -48,7 +49,7 @@ type TransportConfig struct {
 	SSH    []string // ssh command prefix (TUNN_SSH), default ["ssh"]
 }
 
-// Transport is the desktop dial.RelayTransport and dial.DiagTransport: it runs
+// Transport is the desktop dial.RelayTransport and diagnostic transport: it runs
 // stock ssh as a child process, so the caller's existing SSH identity (agent,
 // Keychain, FIDO2) and their ~/.ssh/config keep working with zero extra
 // handshake — the punch connection and the relay fallback share one
@@ -91,10 +92,7 @@ type Transport struct {
 	stderrSeen       chan struct{}
 }
 
-var (
-	_ dial.RelayTransport = (*Transport)(nil)
-	_ dial.DiagTransport  = (*Transport)(nil)
-)
+var _ dial.RelayTransport = (*Transport)(nil)
 
 // NewTransport builds the desktop transport from cfg. It performs zero network
 // I/O; :22 vs :443 ProxyCommand resolution happens lazily on first relay use
@@ -456,7 +454,7 @@ func (t *Transport) diagArgs(proxyCmd string) []string {
 
 // Resolve asks the relay for the target's metadata over the warm `_signal` proxy.
 func (t *Transport) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
-	ctx, cancel := context.WithTimeout(ctx, dial.ResolveTimeout)
+	ctx, cancel := context.WithTimeout(ctx, diag.ResolveTimeout)
 	defer cancel()
 	resp, err := t.signal.request(ctx, t.relay, proto.SignalOpResolve, t.target, nil)
 	if err != nil {
@@ -475,7 +473,7 @@ func (t *Transport) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 // DialDiag starts the relay diagnostic session (`ssh <relay> diag <target>`) and
 // returns its stdin/stdout as a duplex. The child is reaped in the background; a
 // killed loser does not linger as a zombie.
-func (t *Transport) DialDiag(ctx context.Context) (dial.DiagStream, error) {
+func (t *Transport) DialDiag(ctx context.Context) (diag.Stream, error) {
 	pc := t.resolveProxyCmd(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err

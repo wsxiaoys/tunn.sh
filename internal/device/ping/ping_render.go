@@ -1,4 +1,4 @@
-package dial
+package ping
 
 import (
 	"context"

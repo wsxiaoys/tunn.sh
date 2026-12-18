@@ -63,11 +63,11 @@ func (r *runner) ticketCacheFor(hostPub ed25519.PublicKey) *ticketCache {
 		!env.Bool("TUNN_0RTT", true), r.cfg.TicketCachePath, r.cfg.newSocket, r.packetConn(), r.cfg.CacheDir)
 }
 
-// ticketCacheFor is the pinger's twin of runner.ticketCacheFor: `tunn ping`
+// ticketCacheFor is the prober's twin of runner.ticketCacheFor: `tunn ping`
 // must reuse the tickets `tunn dial` minted, and vice versa.
-func (p *pinger) ticketCacheFor(hostPub ed25519.PublicKey) *ticketCache {
+func (p *Prober) ticketCacheFor(hostPub ed25519.PublicKey) *ticketCache {
 	return newTicketCache(hostPub,
-		!env.Bool("TUNN_0RTT", true), p.cfg.TicketCachePath, p.cfg.newSocket, p.packetConn(), p.cfg.CacheDir)
+		!env.Bool("TUNN_0RTT", true), p.cfg.TicketCachePath, p.cfg.NewSocket, p.udp.packetConn(), p.cfg.CacheDir)
 }
 
 // newTicketCache builds the host-key-bound cache from the shared path-resolution

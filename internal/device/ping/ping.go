@@ -1,4 +1,21 @@
-package dial
+// Package ping implements `tunn ping`: an active, non-short-circuiting
+// diagnostic that measures every route to a node — LAN direct (host
+// candidates), WAN hole punch (srflx candidates), in-room Peer Relay (via an R
+// the relay offers), and the Relay — and prints a side-by-side comparison and a
+// verdict.
+//
+// `tunn dial` races those routes and aborts the losers, so it can never tell a
+// user whether LAN/WAN/Peer Relay actually beat the Relay, or why a faster
+// route failed. `tunn ping` runs each route independently on its own one-time
+// punch token (the node consumes a token per accepted direct session, so a
+// shared token could only ever admit one route) and reports RTT (min/avg/p95)
+// and, with --bw, bounded upload/download throughput per route.
+//
+// The diagnostic protocol itself (echo pings and memory-only bandwidth phases)
+// lives in internal/diag and is served identically over a direct QUIC leg
+// (proto.DirectFlagDiag), a peer-relay leg spliced through R, and the relay
+// (proto.StreamDiag) — so there is no route-specific diagnostic code.
+package ping
 
 import (
 	"context"
@@ -10,26 +27,28 @@ import (
 	"sync"
 	"time"
 
+	"tunn.sh/internal/diag"
+	"tunn.sh/internal/dial"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
 )
 
-// This file implements `tunn ping`: an active, non-short-circuiting diagnostic
-// that measures every route to a node — LAN direct (host candidates), WAN hole
-// punch (srflx candidates), in-room Peer Relay (via an R the relay offers), and
-// the Relay — and prints a side-by-side comparison and a verdict.
-//
-// `tunn dial` races those routes and aborts the losers, so it can never tell a
-// user whether LAN/WAN/Peer Relay actually beat the Relay, or why a
-// faster route failed. `tunn ping` runs each route independently on its own
-// one-time punch token (the node consumes a token per accepted direct session,
-// so a shared token could only ever admit one route) and reports RTT
-// (min/avg/p95) and, with --bw, bounded upload/download throughput per route.
-//
-// The diagnostic protocol itself (echo pings and memory-only bandwidth phases)
-// lives in internal/diag and is served identically over a direct QUIC leg
-// (proto.DirectFlagDiag), a peer-relay leg spliced through R, and the relay
-// (proto.StreamDiag) — so there is no route-specific diagnostic code.
+// DiagTransport is the optional relay-side capability the diagnostic runner
+// (`tunn ping`) needs beyond dial.RelayTransport: a per-node metadata lookup
+// and the central-relay diagnostic stream. Both the desktop dialcli.Transport
+// and the embedded relayssh.RelayClient implement it, so `tunn ping` works
+// wherever `tunn dial` does; a dial.RelayTransport that does not is reported as
+// "diagnostics unavailable".
+type DiagTransport interface {
+	// Resolve asks the relay for the target's direct candidates, host key and
+	// diagnostic metadata (NAT class, holding-edge region, served stream
+	// kinds) — one `resolve <target>` line on the relay-authenticated path.
+	Resolve(ctx context.Context) (proto.ResolveInfo, error)
+	// DialDiag opens the relay diagnostic stream (`ssh <relay> diag <target>`)
+	// and returns once the session has started; the caller then speaks the
+	// internal/diag protocol over it (echo pings and bounded bandwidth phases).
+	DialDiag(ctx context.Context) (diag.Stream, error)
+}
 
 // Route names, as printed in the human table and in --json.
 // RouteLAN intentionally uses "direct-lan" (distinct from `tunn dial`'s live
@@ -83,13 +102,13 @@ type PingConfig struct {
 	// $TUNN_CACHE/ticket.json, falling back to $XDG_CACHE_HOME/tunn.sh or
 	// ~/.cache/tunn.sh), shared with `tunn dial` so a ping warms the tickets a
 	// later dial resumes. Tests set it to keep the cache isolated; production
-	// leaves it empty. See ticketcache.go.
+	// leaves it empty.
 	TicketCachePath string
 
 	// Transport provides the relay-side transport (required). Desktop callers
 	// pass internal/dialcli.NewTransport(...); embedded callers pass
-	// NewRelayClient(...).
-	Transport RelayTransport
+	// internal/device/relayssh.NewRelayClient(...).
+	Transport dial.RelayTransport
 	// newSocket overrides the caller's UDP socket (a test seam).
 	newSocket func() (net.PacketConn, error)
 	// hasPublicV6 overrides netiface.HasRoutedPublicIPv6(netiface.List()) (a test seam).
@@ -157,33 +176,41 @@ func Ping(ctx context.Context, cfg PingConfig) (PingResult, error) {
 		return res, errors.New("tunn.sh: diagnostics are not supported on this transport")
 	}
 	p := &pinger{
-		cfg:          cfg,
-		transport:    tr,
-		diagTrans:    dt,
-		udpTransport: udpTransport{newSocket: cfg.newSocket, hasPublicV6: cfg.hasPublicV6, hasLocalV6: cfg.hasLocalV6},
+		cfg:       cfg,
+		transport: tr,
+		diagTrans: dt,
+		prober: dial.NewProber(dial.ProberConfig{
+			Relay:           cfg.Relay,
+			CacheDir:        cfg.CacheDir,
+			StunPrimary:     cfg.StunPrimary,
+			StunSecondary:   cfg.StunSecondary,
+			TicketCachePath: cfg.TicketCachePath,
+			NewSocket:       cfg.newSocket,
+			HasPublicV6:     cfg.hasPublicV6,
+			HasLocalV6:      cfg.hasLocalV6,
+		}),
 	}
 	return p.run(ctx, res)
 }
 
 type pinger struct {
 	cfg       PingConfig
-	transport RelayTransport
+	transport dial.RelayTransport
 	diagTrans DiagTransport
+	prober    *dial.Prober
 
-	udpTransport
-	// waiter signals a route's goroutine when the node's direct PunchPing
-	// arrives on the shared socket, before the relay's PunchResp returns.
-	waiter          punchWaiter
 	srflx6          *proto.Candidate
 	logMu           sync.Mutex
-	dialCandidateFn func(ctx context.Context, tg dialTarget, detail string) (*liveDiag, error)
+	dialCandidateFn func(ctx context.Context, tg dial.ProbeTarget, detail string) (*liveDiag, error)
+	watchPunchFn    func(tok string) <-chan net.Addr
+	unwatchPunchFn  func(tok string)
 }
 
 func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {
-	if err := p.initUDP(ctx, &p.waiter); err != nil {
+	if err := p.prober.Init(ctx); err != nil {
 		return res, fmt.Errorf("tunn.sh: %w", err)
 	}
-	defer p.shutdownUDP()
+	defer p.prober.Close()
 
 	class := ""
 	var srflx *proto.Candidate
@@ -195,7 +222,7 @@ func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {
 	go func() {
 		defer wg.Done()
 		var s6 *proto.Candidate
-		class, srflx, s6 = p.gatherNAT(ctx)
+		class, srflx, s6 = p.prober.GatherNAT(ctx)
 		p.srflx6 = s6
 		p.dbg("stun: gathered in %s (nat=%s)", time.Since(stunStart).Round(time.Millisecond), class)
 	}()

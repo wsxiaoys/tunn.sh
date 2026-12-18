@@ -97,10 +97,8 @@ type activePunchWatch struct {
 	unwatch func()
 }
 
-// watchPunch / unwatchPunch expose the shared waiter on the pinger and the
-// runner, so one helper serves both ends' non-QUIC readers.
-func (p *pinger) watchPunch(tok string) <-chan net.Addr { return p.waiter.watchPunch(tok) }
-func (p *pinger) unwatchPunch(tok string)               { p.waiter.unwatchPunch(tok) }
+// watchPunch / unwatchPunch expose the shared waiter on the runner, so one
+// helper serves the non-QUIC reader.
 func (r *runner) watchPunch(tok string) <-chan net.Addr { return r.waiter.watchPunch(tok) }
 func (r *runner) unwatchPunch(tok string)               { r.waiter.unwatchPunch(tok) }
 func (r *runner) watchPunchCleanup(tok string) (<-chan net.Addr, func()) {

@@ -35,7 +35,20 @@ const (
 	DefaultPhase = 2 * time.Second
 	// MaxPayload bounds one frame's payload: a ping's data or a data chunk.
 	MaxPayload = 64 << 10
+	// ResolveTimeout bounds the resolve metadata lookup.
+	ResolveTimeout = 8 * time.Second
 )
+
+// Stream is a live central-relay diagnostic stream. It is a half-closable
+// duplex byte pipe, plus Reason, which reports any transport diagnostic (the
+// relay's stderr) once the session has ended — the node's client being too old
+// for StreamDiag surfaces there, so `tunn ping` can report it instead of a
+// bare timeout.
+type Stream interface {
+	io.ReadWriteCloser
+	CloseWrite() error
+	Reason() string
+}
 
 // Frame types.
 const (

@@ -1,11 +1,10 @@
-package dial
+package ping
 
 import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
-	"io"
 	"net"
 	"strings"
 	"testing"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"tunn.sh/internal/dial"
 	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
 )
@@ -144,6 +144,28 @@ func startFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS 
 	return pc.LocalAddr().(*net.UDPAddr).Port
 }
 
+// buildPeerRelayProbeTarget builds a single peer-relay dial.ProbeTarget via
+// Prober.PeerRelayTargets and overrides its timeout for fast unit tests.
+func buildPeerRelayProbeTarget(t *testing.T, p *pinger, key ed25519.PrivateKey, vni uint32, tok, bindTok, name string, cands []proto.Candidate, timeout time.Duration) []dial.ProbeTarget {
+	t.Helper()
+	srflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 50000}
+	targets := p.prober.PeerRelayTargets(context.Background(), srflx, []proto.RelayOffer{{
+		Name:          name,
+		VNI:           vni,
+		Token:         bindTok,
+		TargetHostKey: authKeyLine(t, key),
+		PunchToken:    tok,
+		Candidates:    cands,
+	}}, proto.DirectFlagDiag, nil)
+	if len(targets) != len(cands) {
+		t.Fatalf("PeerRelayTargets returned %d targets; want %d", len(targets), len(cands))
+	}
+	for i := range targets {
+		targets[i].Timeout = timeout
+	}
+	return targets
+}
+
 // TestPeerRelayErrorFidelityDistinguishesSurfaces verifies that
 // dialCandidateTarget and raceCandidates report the true phase that ended a
 // Geneve peer-relay dial (Surface 1 relay bind timeout, Surface 2 target
@@ -157,7 +179,6 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 		t.Parallel()
 		p := newTestPinger(t, &fakePingTransport{})
 		key := testHostKey(t)
-		tlsx := pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-s1", proto.DirectFlagDiag)
 
 		// Blackhole UDP port: never answers Geneve BindReq.
 		bh, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -165,15 +186,9 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = bh.Close() })
-		tg := dialTarget{
-			cand:      proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port},
-			token:     "tok-s1",
-			bindToken: "bind-s1",
-			vni:       701,
-			tlsx:      tlsx,
-			timeout:   shortTimeout,
-			relay:     true,
-		}
+		tg := buildPeerRelayProbeTarget(t, p, key, 701, "tok-s1", "bind-s1", "relayR", []proto.Candidate{
+			{Type: "srflx", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port},
+		}, shortTimeout)[0]
 
 		_, err = p.dialCandidateTarget(context.Background(), tg, "via relayR")
 		if err == nil {
@@ -193,16 +208,9 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 		key := testHostKey(t)
 		// Relay answers Geneve Bind, then drops QUIC (target B never bound).
 		port := startFakeGeneveRelay(t, nil, false, nil)
-		tlsx := pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-s2", proto.DirectFlagDiag)
-		tg := dialTarget{
-			cand:      proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: port},
-			token:     "tok-s2",
-			bindToken: "bind-s2",
-			vni:       702,
-			tlsx:      tlsx,
-			timeout:   shortTimeout,
-			relay:     true,
-		}
+		tg := buildPeerRelayProbeTarget(t, p, key, 702, "tok-s2", "bind-s2", "relayR", []proto.Candidate{
+			{Type: "srflx", Host: "127.0.0.1", Port: port},
+		}, shortTimeout)[0]
 
 		_, err := p.dialCandidateTarget(context.Background(), tg, "via relayR")
 		if err == nil {
@@ -225,16 +233,9 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 		p := newTestPinger(t, &fakePingTransport{})
 		key := testHostKey(t)
 		port := startFakeGeneveRelay(t, key, true, nil)
-		tlsx := pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-s2r", proto.DirectFlagDiag)
-		tg := dialTarget{
-			cand:      proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: port},
-			token:     "tok-s2r",
-			bindToken: "bind-s2r",
-			vni:       703,
-			tlsx:      tlsx,
-			timeout:   2 * time.Second,
-			relay:     true,
-		}
+		tg := buildPeerRelayProbeTarget(t, p, key, 703, "tok-s2r", "bind-s2r", "relayR", []proto.Candidate{
+			{Type: "srflx", Host: "127.0.0.1", Port: port},
+		}, 2*time.Second)[0]
 
 		_, err := p.dialCandidateTarget(context.Background(), tg, "via relayR")
 		if err == nil {
@@ -258,16 +259,9 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 			// Connected end-to-end, but target B never answers warmup diag.Ping.
 			<-block
 		})
-		tlsx := pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-s3", proto.DirectFlagDiag)
-		tg := dialTarget{
-			cand:      proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: port},
-			token:     "tok-s3",
-			bindToken: "bind-s3",
-			vni:       704,
-			tlsx:      tlsx,
-			timeout:   shortTimeout,
-			relay:     true,
-		}
+		tg := buildPeerRelayProbeTarget(t, p, key, 704, "tok-s3", "bind-s3", "relayR", []proto.Candidate{
+			{Type: "srflx", Host: "127.0.0.1", Port: port},
+		}, shortTimeout)[0]
 
 		_, err := p.dialCandidateTarget(context.Background(), tg, "via relayR")
 		if err == nil {
@@ -297,31 +291,12 @@ func TestRaceCandidatesPrefersDeepestPhase(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = bh.Close() })
 
-	tlsx := pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-race", proto.DirectFlagDiag)
-	targets := []dialTarget{
-		{
-			// Blackhole finishes LAST (400ms), after the reachable candidate already
-			// failed in pairing (~5ms).
-			cand:      proto.Candidate{Type: "host", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port},
-			token:     "tok-race",
-			bindToken: "bind-race",
-			vni:       705,
-			tlsx:      tlsx,
-			detail:    "via relayR",
-			timeout:   400 * time.Millisecond,
-			relay:     true,
-		},
-		{
-			cand:      proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: port},
-			token:     "tok-race",
-			bindToken: "bind-race",
-			vni:       705,
-			tlsx:      tlsx,
-			detail:    "via relayR",
-			timeout:   400 * time.Millisecond,
-			relay:     true,
-		},
-	}
+	targets := buildPeerRelayProbeTarget(t, p, key, 705, "tok-race", "bind-race", "relayR", []proto.Candidate{
+		// Blackhole finishes LAST (400ms), after the reachable candidate already
+		// failed in pairing (~5ms).
+		{Type: "host", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port},
+		{Type: "srflx", Host: "127.0.0.1", Port: port},
+	}, 400*time.Millisecond)
 
 	_, _, err = p.raceCandidates(context.Background(), targets)
 	if err == nil {
@@ -329,27 +304,5 @@ func TestRaceCandidatesPrefersDeepestPhase(t *testing.T) {
 	}
 	if got := err.Error(); !strings.HasPrefix(got, "via relayR: relay pairing: ") {
 		t.Fatalf("raceCandidates err = %q; want deeper pairing refusal, not blackhole connect timeout", got)
-	}
-}
-
-func TestBetterRaceErrorRanking(t *testing.T) {
-	t.Parallel()
-	cancelErr := &dialPhaseError{phase: phaseCanceled, err: context.Canceled}
-	connTimeout := &dialPhaseError{phase: phaseConnect, relay: true, detail: "via R", timeout: true, err: context.DeadlineExceeded}
-	connRefuse := &dialPhaseError{phase: phaseConnect, relay: true, detail: "via R", err: errors.New("tls: alert")}
-	pairTimeout := &dialPhaseError{phase: phasePair, relay: true, detail: "via R", timeout: true, err: context.DeadlineExceeded}
-	pairRefuse := &dialPhaseError{phase: phasePair, relay: true, detail: "via R", err: io.EOF}
-	diagTimeout := &dialPhaseError{phase: phaseDiag, relay: true, detail: "via R", timeout: true, err: context.DeadlineExceeded}
-
-	ordered := []error{cancelErr, connTimeout, connRefuse, pairTimeout, pairRefuse, diagTimeout}
-	for i := 0; i < len(ordered); i++ {
-		for j := i + 1; j < len(ordered); j++ {
-			if got := betterRaceError(ordered[i], ordered[j]); got != ordered[j] {
-				t.Errorf("betterRaceError(%v, %v) = %v; want %v", ordered[i], ordered[j], got, ordered[j])
-			}
-			if got := betterRaceError(ordered[j], ordered[i]); got != ordered[j] {
-				t.Errorf("betterRaceError(%v, %v) = %v; want %v", ordered[j], ordered[i], got, ordered[j])
-			}
-		}
 	}
 }

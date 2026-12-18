@@ -14,7 +14,6 @@ import (
 
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
 )
 
 // ── rung-3 (tunn-direct/3) caller path ──────────────────────────────────────
@@ -279,40 +278,52 @@ func setDeadline(t *testing.T, w *winner) {
 	_ = p.SetDeadline(time.Now().Add(5 * time.Second))
 }
 
-// pingRunner builds a pinger with a driven QUIC transport.
-func pingRunner(t *testing.T) *pinger {
+// probeRunner builds a Prober wired to a loopback UDP socket.
+func probeRunner(t *testing.T) *Prober {
 	t.Helper()
 	pc := mustLoopback(t)
-	p := &pinger{udpTransport: udpTransport{udpClosed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8)}}
-	p.pc = pc
-	p.tr = &quic.Transport{Conn: pc}
-	t.Cleanup(func() {
-		_ = p.tr.Close()
-		_ = pc.Close()
+	p := NewProber(ProberConfig{
+		NewSocket: func() (net.PacketConn, error) { return pc, nil },
 	})
+	if err := p.Init(context.Background()); err != nil {
+		_ = pc.Close()
+		t.Fatalf("Prober.Init: %v", err)
+	}
+	t.Cleanup(p.Close)
 	return p
 }
 
-// TestDialCandidateRung3 proves ping's dialCandidate takes the rung-3 path (no
-// preface, DirectFlagDiag in the handshake).
-func TestDialCandidateRung3(t *testing.T) {
+// TestProberDialRung3 proves Prober.Dial takes the rung-3 path (no preface,
+// DirectFlagDiag in the handshake).
+func TestProberDialRung3(t *testing.T) {
 	t.Parallel()
 	key := testHostKey(t)
-	pub := key.Public().(ed25519.PublicKey)
+	hostKeyLine := authKeyLine(t, key)
 	diagBackend := func(c net.Conn) { _ = diag.Serve(c) }
 	const tok = "ping-tok"
 
 	sim := startSimV3(t, key, tok, true, 0, 5*time.Second, echoBackend, diagBackend)
-	p := pingRunner(t)
+	p := probeRunner(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
-	live, err := p.dialCandidate(ctx, cand, tok, pinTLSDirect(pub, tok, proto.DirectFlagDiag), 5*time.Second, false, false)
+	var dc *diag.Conn
+	conn, err := p.Dial(ctx, ProbeTarget{
+		Candidate: cand,
+		HostKey:   hostKeyLine,
+		Token:     tok,
+		Flags:     proto.DirectFlagDiag,
+		Timeout:   5 * time.Second,
+	}, func(c ProbeConn) error {
+		dc = diag.NewConn(c)
+		_, err := dc.Ping(nil)
+		return err
+	})
 	if err != nil {
-		t.Fatalf("dialCandidate: %v", err)
+		t.Fatalf("Prober.Dial: %v", err)
 	}
-	defer live.close()
-	if _, err := live.c.Ping([]byte("hi")); err != nil {
+	defer conn.Close()
+	if _, err := dc.Ping([]byte("hi")); err != nil {
 		t.Fatalf("ping over rung3: %v", err)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"tunn.sh/internal/diag"
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/netmon"
@@ -892,8 +893,8 @@ func TestRunSignalProxyPersistentWaitsAfterRealFailure(t *testing.T) {
 // expires (without spawning or retrying for another timeout window).
 func TestSignalRequestRespectsContextDeadlineWithoutRetry(t *testing.T) {
 	t.Parallel()
-	if dial.PunchTimeout != 8*time.Second || dial.RelaySignalTimeout != 8*time.Second || dial.ResolveTimeout != 8*time.Second {
-		t.Fatalf("dial timeouts = (%v, %v, %v), want all 8s", dial.PunchTimeout, dial.RelaySignalTimeout, dial.ResolveTimeout)
+	if dial.PunchTimeout != 8*time.Second || dial.RelaySignalTimeout != 8*time.Second || diag.ResolveTimeout != 8*time.Second {
+		t.Fatalf("timeouts = (%v, %v, %v), want all 8s", dial.PunchTimeout, dial.RelaySignalTimeout, diag.ResolveTimeout)
 	}
 	if signalRequestTimeout != dial.PunchTimeout {
 		t.Fatalf("signalRequestTimeout = %v, want dial.PunchTimeout (%v)", signalRequestTimeout, dial.PunchTimeout)

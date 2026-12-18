@@ -2,19 +2,14 @@ package dial
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/netip"
 	"reflect"
 	"strconv"
-	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
 )
 
 // TestPrepareCandidates verifies the shared candidate preparation pipeline on
@@ -135,181 +130,6 @@ func TestPrepareCandidates(t *testing.T) {
 			if hosts[unroutable] {
 				t.Errorf("preparePeerRelayCandidates admitted unroutable IPv6 %s: %+v", unroutable, got)
 			}
-		}
-	})
-}
-
-// controlledPunchTransport delivers a PunchPing (via onExchange) and holds the
-// PunchResp behind respGate so tests can deterministically order known-candidate
-// dials relative to PunchResp arrival.
-type controlledPunchTransport struct {
-	hostKey    string
-	cands      []proto.Candidate
-	respGate   <-chan struct{}
-	onExchange func(tok string)
-}
-
-func (t *controlledPunchTransport) StartPunch(context.Context) (RelayPunch, error) {
-	return controlledPunch{t: t}, nil
-}
-func (t *controlledPunchTransport) DialRelay(context.Context) (duplex, error) {
-	return nil, errors.New("unused")
-}
-func (t *controlledPunchTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "unused"}, nil
-}
-
-type controlledPunch struct{ t *controlledPunchTransport }
-
-func (p controlledPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
-	if p.t.onExchange != nil {
-		p.t.onExchange(req.Token)
-	}
-	if p.t.respGate != nil {
-		<-p.t.respGate
-	}
-	return proto.PunchResp{
-		OK:         true,
-		HostKey:    p.t.hostKey,
-		Candidates: p.t.cands,
-	}, nil
-}
-func (p controlledPunch) Close() error { return nil }
-
-// TestRouteDirectReadyDeduplicatesKnownAndPunchResp verifies that
-// routeDirectReady's unified launchedSet deduplicates identical candidates
-// across `known` and `PunchResp` both while `known` is still in flight and
-// after `known` has already failed (terminating cleanly without hanging).
-func TestRouteDirectReadyDeduplicatesKnownAndPunchResp(t *testing.T) {
-	t.Parallel()
-
-	t.Run("known_still_inflight", func(t *testing.T) {
-		t.Parallel()
-		hostKey := testHostKeyLine(t)
-		cand := proto.Candidate{Type: "srflx", Host: "198.51.100.5", Port: 4433}
-		candKey := net.JoinHostPort(cand.Host, strconv.Itoa(cand.Port))
-
-		respGate := make(chan struct{})
-		dialStarted := make(chan struct{}, 4)
-		releaseDial := make(chan struct{})
-
-		var p *pinger
-		tr := &controlledPunchTransport{
-			hostKey:  hostKey,
-			cands:    []proto.Candidate{cand},
-			respGate: respGate,
-			onExchange: func(tok string) {
-				p.waiter.signalPunch(tok, &net.UDPAddr{IP: net.ParseIP("198.51.100.5"), Port: 4433})
-			},
-		}
-		p, _ = newRecordingTestPinger(t, tr, false, false, nil)
-
-		var (
-			mu        sync.Mutex
-			dialCount = map[string]int{}
-		)
-		p.dialCandidateFn = func(ctx context.Context, tg dialTarget, _ string) (*liveDiag, error) {
-			k := net.JoinHostPort(tg.cand.Host, strconv.Itoa(tg.cand.Port))
-			mu.Lock()
-			dialCount[k]++
-			mu.Unlock()
-			dialStarted <- struct{}{}
-			<-releaseDial
-			return nil, errors.New("dial failed")
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 50000}
-		info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: hostKey, Candidates: []proto.Candidate{cand}}
-
-		done := make(chan routeAttempt, 1)
-		go func() { done <- p.routeWAN(ctx, srflx, stun.NATCone, info) }()
-
-		<-dialStarted
-		close(respGate)
-		time.Sleep(30 * time.Millisecond)
-		close(releaseDial)
-
-		select {
-		case a := <-done:
-			if a.res.Status != StatusFailed {
-				t.Fatalf("routeWAN = %+v; want status=%s", a.res, StatusFailed)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("routeWAN hung")
-		}
-
-		mu.Lock()
-		got := dialCount[candKey]
-		mu.Unlock()
-		if got != 1 {
-			t.Fatalf("dialCount[%s] = %d; want 1 (no double-dial across known and PunchResp)", candKey, got)
-		}
-	})
-
-	t.Run("known_failed_before_resp", func(t *testing.T) {
-		t.Parallel()
-		hostKey := testHostKeyLine(t)
-		cand := proto.Candidate{Type: "srflx", Host: "198.51.100.6", Port: 4433}
-		candKey := net.JoinHostPort(cand.Host, strconv.Itoa(cand.Port))
-
-		respGate := make(chan struct{})
-		knownFailed := make(chan struct{}, 4)
-
-		var p *pinger
-		tr := &controlledPunchTransport{
-			hostKey:  hostKey,
-			cands:    []proto.Candidate{cand},
-			respGate: respGate,
-			onExchange: func(tok string) {
-				p.waiter.signalPunch(tok, &net.UDPAddr{IP: net.ParseIP("198.51.100.6"), Port: 4433})
-			},
-		}
-		p, _ = newRecordingTestPinger(t, tr, false, false, nil)
-
-		var (
-			mu        sync.Mutex
-			dialCount = map[string]int{}
-		)
-		p.dialCandidateFn = func(ctx context.Context, tg dialTarget, _ string) (*liveDiag, error) {
-			k := net.JoinHostPort(tg.cand.Host, strconv.Itoa(tg.cand.Port))
-			mu.Lock()
-			dialCount[k]++
-			mu.Unlock()
-			knownFailed <- struct{}{}
-			return nil, errors.New("known failed early")
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 50000}
-		info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: hostKey, Candidates: []proto.Candidate{cand}}
-
-		done := make(chan routeAttempt, 1)
-		go func() { done <- p.routeWAN(ctx, srflx, stun.NATCone, info) }()
-
-		<-knownFailed
-		time.Sleep(30 * time.Millisecond)
-		close(respGate)
-
-		select {
-		case a := <-done:
-			if a.res.Status != StatusFailed {
-				t.Fatalf("routeWAN = %+v; want status=%s", a.res, StatusFailed)
-			}
-			if !strings.Contains(a.res.Detail, "known failed early") {
-				t.Fatalf("routeWAN detail = %q; want to preserve known failure error", a.res.Detail)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("routeWAN hung when known failed before PunchResp returned identical candidates")
-		}
-
-		mu.Lock()
-		got := dialCount[candKey]
-		mu.Unlock()
-		if got != 1 {
-			t.Fatalf("dialCount[%s] = %d; want 1 (no double-dial)", candKey, got)
 		}
 	})
 }

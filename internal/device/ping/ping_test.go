@@ -1,4 +1,4 @@
-package dial
+package ping
 
 import (
 	"context"
@@ -19,6 +19,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/diag"
+	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
@@ -51,7 +52,7 @@ type fakePingTransport struct {
 	hostKey      string
 	relays       proto.RelayResp
 	relayErr     error
-	diag         DiagStream
+	diag         diag.Stream
 	diagErr      error
 	// diagDelay makes DialDiag take measurable wall-clock time, the way a real
 	// relay handshake does. Without it the fake returns in well under a
@@ -66,7 +67,7 @@ type fakePingTransport struct {
 	lastPunch  atomic.Pointer[proto.PunchReq]
 }
 
-func (f *fakePingTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (f *fakePingTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
 	f.punchCalls.Add(1)
 	if f.punchErr != nil {
 		return nil, f.punchErr
@@ -76,7 +77,7 @@ func (f *fakePingTransport) StartPunch(context.Context) (RelayPunch, error) {
 		rec:  &f.lastPunch,
 	}, nil
 }
-func (f *fakePingTransport) DialRelay(context.Context) (duplex, error) {
+func (f *fakePingTransport) DialRelay(context.Context) (dial.Duplex, error) {
 	return nil, errors.New("no relay")
 }
 func (f *fakePingTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
@@ -95,7 +96,7 @@ func (f *fakePingTransport) Resolve(ctx context.Context) (proto.ResolveInfo, err
 	}
 	return f.resolve, f.resolveErr
 }
-func (f *fakePingTransport) DialDiag(ctx context.Context) (DiagStream, error) {
+func (f *fakePingTransport) DialDiag(ctx context.Context) (diag.Stream, error) {
 	if f.diagDelay > 0 {
 		select {
 		case <-time.After(f.diagDelay):
@@ -127,26 +128,43 @@ func (p *fakePunch) Close() error { return nil }
 // newTestPinger builds a pinger wired to a real loopback UDP socket + QUIC
 // transport (so routes that dial behave like production) and a scripted
 // transport.
-func newTestPinger(t *testing.T, tr RelayTransport) *pinger {
+func newTestPinger(t *testing.T, tr dial.RelayTransport) *pinger {
+	t.Helper()
+	p, _ := newTestPingerWithAddr(t, tr)
+	return p
+}
+
+func newTestPingerWithAddr(t *testing.T, tr dial.RelayTransport) (*pinger, *net.UDPAddr) {
 	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &pinger{cfg: PingConfig{Target: "gpu", Count: 1, CacheDir: t.TempDir(), Log: io.Discard}, transport: tr}
+	localAddr := pc.LocalAddr().(*net.UDPAddr)
+	cacheDir := t.TempDir()
+	prober := dial.NewProber(dial.ProberConfig{
+		CacheDir:  cacheDir,
+		NewSocket: func() (net.PacketConn, error) { return pc, nil },
+	})
+	if err := prober.Init(context.Background()); err != nil {
+		_ = pc.Close()
+		t.Fatalf("prober.Init: %v", err)
+	}
+	t.Cleanup(func() {
+		prober.Close()
+	})
+	p := &pinger{
+		cfg:       PingConfig{Target: "gpu", Count: 1, CacheDir: cacheDir, Log: io.Discard},
+		transport: tr,
+		prober:    prober,
+	}
 	if f, ok := tr.(*fakePingTransport); ok && f.hostKey == "" {
 		f.hostKey = testHostKeyLine(t)
 	}
 	if dt, ok := tr.(DiagTransport); ok {
 		p.diagTrans = dt
 	}
-	b := wireUDP(context.Background(), pc, nil)
-	p.installLocked(b)
-	go p.readNonQUIC(b.ctx, b.tr, b.stunCh, b.genevePC, b.geneveBinder, &p.waiter)
-	t.Cleanup(func() {
-		p.shutdownUDP()
-	})
-	return p
+	return p, localAddr
 }
 
 // blackholeCands returns n unreachable host candidates (TEST-NET-1), the private
@@ -258,11 +276,10 @@ func TestRouteWANReversePunchNonConeAndIPv6Only(t *testing.T) {
 				cands:   nil,
 				nodeTr:  node.sim.tr,
 			}
-			p := newTestPinger(t, tr)
+			p, callerAddr := newTestPingerWithAddr(t, tr)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
-			callerAddr := p.pc.LocalAddr().(*net.UDPAddr)
 			var srflx *proto.Candidate
 			if tc.useV4 {
 				srflx = &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
@@ -317,10 +334,10 @@ type reversePunchCallbackTransport struct {
 	onPunch func(proto.PunchReq)
 }
 
-func (t *reversePunchCallbackTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (t *reversePunchCallbackTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
 	return reversePunchCallback{t: t}, nil
 }
-func (t *reversePunchCallbackTransport) DialRelay(context.Context) (duplex, error) {
+func (t *reversePunchCallbackTransport) DialRelay(context.Context) (dial.Duplex, error) {
 	return nil, errors.New("unused")
 }
 func (t *reversePunchCallbackTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
@@ -354,7 +371,7 @@ func TestRouteWANConeCallerSymmetricNodeReversePunch(t *testing.T) {
 			t.Parallel()
 			key := testHostKey(t)
 			node := startTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
-			var tr RelayTransport
+			var tr dial.RelayTransport
 			if !afterResp {
 				tr = &wakeNodeTransport{
 					hostKey: node.hostKeyLine,
@@ -369,11 +386,10 @@ func TestRouteWANConeCallerSymmetricNodeReversePunch(t *testing.T) {
 					delay:   30 * time.Millisecond,
 				}
 			}
-			p := newTestPinger(t, tr)
+			p, callerAddr := newTestPingerWithAddr(t, tr)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
-			callerAddr := p.pc.LocalAddr().(*net.UDPAddr)
 			srflx := &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
 			info := proto.ResolveInfo{NAT: stun.NATSymmetric, HostKey: node.hostKeyLine}
 
@@ -401,10 +417,10 @@ type delayedReversePunchTransport struct {
 	delay   time.Duration
 }
 
-func (t *delayedReversePunchTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (t *delayedReversePunchTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
 	return delayedReversePunch{t: t}, nil
 }
-func (t *delayedReversePunchTransport) DialRelay(context.Context) (duplex, error) {
+func (t *delayedReversePunchTransport) DialRelay(context.Context) (dial.Duplex, error) {
 	return nil, errors.New("unused")
 }
 func (t *delayedReversePunchTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
@@ -505,11 +521,11 @@ func TestOpenDirectRacesCandidates(t *testing.T) {
 	t.Parallel()
 	tr := &fakePingTransport{}
 	p := newTestPinger(t, tr)
-	node, nodeKey := diagNodeKey(t, "tok")
+	node, _ := diagNodeKey(t, "tok")
 
 	cands := append(blackholeCands(3), proto.Candidate{Type: "host", Host: "127.0.0.1", Port: node.port})
 	start := time.Now()
-	live, err := p.openDirect(context.Background(), cands, "tok", pinTLSDirect(nodeKey.Public().(ed25519.PublicKey), "tok", proto.DirectFlagDiag), lanDialTimeout)
+	live, err := p.openDirect(context.Background(), cands, "tok", node.hostKeyLine, dial.LANDialTimeout)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("openDirect: %v", err)
@@ -710,8 +726,8 @@ func TestOrchestrateMeasuresFastRouteBeforeSlowConnectSettles(t *testing.T) {
 		slowConnect   = 400 * time.Millisecond
 	)
 	key := testHostKey(t)
-	pub := key.Public().(ed25519.PublicKey)
-	sim := startSimV3(t, key, "fast-tok", true, 0, acceptTimeout, echoBackend, func(c net.Conn) { _ = diag.Serve(c) })
+	hostKeyLine := authKeyLine(t, key)
+	sim := startSimV3(t, key, "fast-tok", true, acceptTimeout, echoBackend, func(c net.Conn) { _ = diag.Serve(c) })
 
 	p := newTestPinger(t, &fakePingTransport{})
 
@@ -729,8 +745,7 @@ func TestOrchestrateMeasuresFastRouteBeforeSlowConnectSettles(t *testing.T) {
 
 	fast := func(ctx context.Context) routeAttempt {
 		start := time.Now()
-		tlsx := pinTLSDirectCached(pub, "fast-tok", proto.DirectFlagDiag, nil)
-		live, err := p.openDirect(ctx, []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}}, "fast-tok", tlsx, 2*time.Second)
+		live, err := p.openDirect(ctx, []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}}, "fast-tok", hostKeyLine, 2*time.Second)
 		if err != nil {
 			return failedAttempt(RouteResult{Route: RouteWAN}, err.Error(), start)
 		}
@@ -781,13 +796,12 @@ func TestPingRung3SurvivesLongMeasureWaitBehindOtherRoute(t *testing.T) {
 		measureWait   = 350 * time.Millisecond
 	)
 	key := testHostKey(t)
-	pub := key.Public().(ed25519.PublicKey)
-	sim := startSimV3(t, key, "warmup-tok", true, 0, acceptTimeout, echoBackend, func(c net.Conn) { _ = diag.Serve(c) })
+	hostKeyLine := authKeyLine(t, key)
+	sim := startSimV3(t, key, "warmup-tok", true, acceptTimeout, echoBackend, func(c net.Conn) { _ = diag.Serve(c) })
 
 	p := newTestPinger(t, &fakePingTransport{})
-	tlsx := pinTLSDirectCached(pub, "warmup-tok", proto.DirectFlagDiag, nil)
 	start := time.Now()
-	live, err := p.openDirect(context.Background(), []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}}, "warmup-tok", tlsx, 2*time.Second)
+	live, err := p.openDirect(context.Background(), []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}}, "warmup-tok", hostKeyLine, 2*time.Second)
 	if err != nil {
 		t.Fatalf("openDirect: %v", err)
 	}
@@ -851,8 +865,10 @@ func TestPingNonDiagTransport(t *testing.T) {
 // plainTransport implements only RelayTransport (no DiagTransport).
 type plainTransport struct{}
 
-func (plainTransport) StartPunch(context.Context) (RelayPunch, error) { return nil, errors.New("x") }
-func (plainTransport) DialRelay(context.Context) (duplex, error)      { return nil, errors.New("x") }
+func (plainTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
+	return nil, errors.New("x")
+}
+func (plainTransport) DialRelay(context.Context) (dial.Duplex, error) { return nil, errors.New("x") }
 func (plainTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
 	return proto.RelayResp{}, errors.New("x")
 }
@@ -911,10 +927,10 @@ type wakeNodeTransport struct {
 	respReturned atomic.Bool
 }
 
-func (t *wakeNodeTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (t *wakeNodeTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
 	return &wakePunch{t: t}, nil
 }
-func (t *wakeNodeTransport) DialRelay(context.Context) (duplex, error) {
+func (t *wakeNodeTransport) DialRelay(context.Context) (dial.Duplex, error) {
 	return nil, errors.New("no relay")
 }
 func (t *wakeNodeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
@@ -966,11 +982,10 @@ func TestRouteWANPunchPingBeatsDelayedPunchResp(t *testing.T) {
 		nodeTr:   node.sim.tr,
 		respGate: gate,
 	}
-	p := newTestPinger(t, tr)
+	p, callerAddr := newTestPingerWithAddr(t, tr)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	callerAddr := p.pc.LocalAddr().(*net.UDPAddr)
 	srflx := &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
 	info := proto.ResolveInfo{Candidates: tr.cands, HostKey: node.hostKeyLine}
 
@@ -1022,11 +1037,10 @@ func TestRouteWANStaleKnownCandidateFallsBackToPunchResp(t *testing.T) {
 		cands:  []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
 		nodeTr: node.sim.tr,
 	}
-	p := newTestPinger(t, tr)
+	p, callerAddr := newTestPingerWithAddr(t, tr)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	callerAddr := p.pc.LocalAddr().(*net.UDPAddr)
 	srflx := &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
 	// A stale candidate: 192.0.2.0/24 is TEST-NET-1, never routable.
 	stale := proto.Candidate{Type: "srflx", Host: "192.0.2.9", Port: 9}
