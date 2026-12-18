@@ -6,6 +6,7 @@ import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_exit_sheet.dart';
 
 /// Opens the modal Web & Browser Hub sheet over Inbox/Room, exposing the
 /// URL bar, active tabs, bookmarks, and recent URLs without needing a
@@ -126,6 +127,20 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
     widget.onOpenBrowser();
   }
 
+  Future<void> _openExitSheet() async {
+    final workspace = widget.workspace;
+    final selection = await showBrowserExitSheet(
+      context,
+      nodes: workspace.nodes,
+      selectedNodeName: workspace.exitNodeName,
+      status: workspace.exitStatus,
+    );
+    if (!mounted || selection == null) {
+      return;
+    }
+    workspace.selectExitNode(selection.nodeName);
+  }
+
   @override
   Widget build(BuildContext context) {
     final maxHeight = MediaQuery.sizeOf(context).height * 0.82;
@@ -204,6 +219,78 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
                 controller: _addressController,
                 focusNode: _addressFocus,
                 onSubmitted: _submitAddress,
+              ),
+              const SizedBox(height: TunnSpace.sm),
+              ListenableBuilder(
+                listenable: widget.workspace.proxyState,
+                builder: (context, _) {
+                  final exitNode = widget.workspace.exitNodeName;
+                  final exitActive = exitNode != null && exitNode.isNotEmpty;
+                  final statusText = exitActive
+                      ? '$exitNode · ${widget.workspace.exitStatus.label}'
+                      : 'Off';
+                  return Material(
+                    key: const ValueKey('hub-exit-row'),
+                    color: scheme.surfaceContainerHighest,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(TunnRadius.control),
+                      side: BorderSide(color: scheme.outlineVariant),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: () => unawaited(_openExitSheet()),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: TunnSpace.md,
+                          vertical: 10,
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.outbound_rounded,
+                              size: 18,
+                              color: exitActive ? scheme.primary : muted,
+                            ),
+                            const SizedBox(width: TunnSpace.sm),
+                            Text(
+                              'Exit',
+                              style: theme.textTheme.labelLarge?.copyWith(
+                                color: scheme.onSurface,
+                              ),
+                            ),
+                            const SizedBox(width: TunnSpace.sm),
+                            Expanded(
+                              child: Text(
+                                statusText,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: exitActive ? scheme.primary : muted,
+                                  fontWeight: exitActive
+                                      ? FontWeight.w600
+                                      : FontWeight.w400,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: TunnSpace.xs),
+                            Text(
+                              exitActive ? 'Change' : 'Select',
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                color: muted,
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            Icon(
+                              Icons.chevron_right_rounded,
+                              size: 18,
+                              color: muted,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
               ),
               const SizedBox(height: TunnSpace.lg),
               if (tabs.isNotEmpty)

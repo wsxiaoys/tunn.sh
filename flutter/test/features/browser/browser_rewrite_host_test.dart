@@ -66,6 +66,7 @@ void main() {
                 onPressed: () async {
                   picked = await showModalBottomSheet<BrowserPageAction>(
                     context: context,
+                    isScrollControlled: true,
                     builder: (_) => const BrowserPageActionsSheet(
                       canCopyUrl: true,
                       canUsePage: true,

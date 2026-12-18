@@ -3,6 +3,31 @@ import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 
+/// Connection status of the Browser's selected exit node.
+enum BrowserExitStatus {
+  off,
+  connecting,
+  direct,
+  directWan,
+  udpBlocked;
+
+  /// Compact user-facing label for this exit status.
+  String get label {
+    switch (this) {
+      case BrowserExitStatus.off:
+        return 'Off';
+      case BrowserExitStatus.connecting:
+        return 'connecting…';
+      case BrowserExitStatus.direct:
+        return 'direct';
+      case BrowserExitStatus.directWan:
+        return 'direct-wan';
+      case BrowserExitStatus.udpBlocked:
+        return 'UDP blocked';
+    }
+  }
+}
+
 /// Lifecycle state of the room's SOCKS5 proxy shared by browser tabs.
 ///
 /// Separated from tab and library state so proxy status transitions only notify
@@ -16,6 +41,8 @@ class BrowserProxyState extends ChangeNotifier {
   BrowserProxyStatus _status = BrowserProxyStatus.idle;
   TunnSocksEndpoint? _endpoint;
   String? _proxyError;
+  String? _exitNodeName;
+  BrowserExitStatus _exitStatus = BrowserExitStatus.off;
   int _proxyGeneration = 0;
   bool _disposed = false;
 
@@ -28,6 +55,30 @@ class BrowserProxyState extends ChangeNotifier {
 
   /// The proxy's startup error, or null.
   String? get proxyError => _proxyError;
+
+  /// The currently selected exit node name, or null when Direct (Off).
+  String? get exitNodeName => _exitNodeName;
+
+  /// The current exit-node connection status.
+  BrowserExitStatus get exitStatus => _exitStatus;
+
+  /// Selects an exit node by [nodeName], or clears the exit node when
+  /// [nodeName] is null or empty.
+  void selectExitNode(String? nodeName) {
+    final trimmed = nodeName?.trim();
+    final nextName = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+    final nextStatus = nextName == null
+        ? BrowserExitStatus.off
+        : BrowserExitStatus.directWan;
+    if (_exitNodeName == nextName && _exitStatus == nextStatus) {
+      return;
+    }
+    _exitNodeName = nextName;
+    _exitStatus = nextStatus;
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
 
   /// The message shown when the proxy could not start.
   String get unavailableMessage =>

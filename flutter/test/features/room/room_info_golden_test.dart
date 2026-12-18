@@ -331,5 +331,28 @@ void main() {
       expect(roundTripped.nodes.single.agents, isEmpty);
       expect(roundTripped.nodes.single.agentsBlob, isNull);
     });
+
+    test('RoomNode parses, serializes, and preserves relay and nat', () {
+      final parsed = RoomNode.fromJson(const {
+        'name': 'tokyo-vps',
+        'online': true,
+        'relay': true,
+        'nat': ' full-cone ',
+      });
+      expect(parsed.relay, isTrue);
+      expect(parsed.nat, 'full-cone');
+      expect(parsed.toJson()['relay'], isTrue);
+      expect(parsed.toJson()['nat'], 'full-cone');
+
+      final withAgents = parsed.withAgents(const [], verified: true);
+      expect(withAgents.relay, isTrue);
+      expect(withAgents.nat, 'full-cone');
+
+      const defaults = RoomNode(name: 'workstation-a', online: true);
+      expect(defaults.relay, isFalse);
+      expect(defaults.nat, '');
+      expect(defaults.toJson().containsKey('relay'), isFalse);
+      expect(defaults.toJson().containsKey('nat'), isFalse);
+    });
   });
 }
