@@ -7,7 +7,6 @@ import 'package:tunn_app/features/browser/presentation/browser_workspace_control
 import 'package:tunn_app/features/browser/presentation/widgets/browser_address_bar.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_exit_sheet.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_hub_sheet.dart';
-import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
@@ -287,7 +286,47 @@ void main() {
       expect(barTapped, 0);
     });
 
-    testWidgets('hidden on *.tunn URLs', (tester) async {
+    testWidgets('shows subtle Exit pill when off on public URL', (
+      tester,
+    ) async {
+      final controller = TextEditingController(text: 'example.com');
+      final focusNode = FocusNode();
+      addTearDown(controller.dispose);
+      addTearDown(focusNode.dispose);
+
+      var badgeTapped = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: _darkTheme(),
+          home: Scaffold(
+            body: BrowserAddressBar(
+              controller: controller,
+              focusNode: focusNode,
+              url: 'https://example.com',
+              accent: AppPalette.tunn.accentFor(Brightness.dark),
+              editing: false,
+              onTapExitBadge: () => badgeTapped += 1,
+              onTap: () {},
+              onSubmitted: (_) {},
+              onChanged: (_) {},
+            ),
+          ),
+        ),
+      );
+
+      final badge = find.byKey(const ValueKey('address-bar-exit-badge'));
+      expect(badge, findsOneWidget);
+      expect(find.descendant(of: badge, matching: find.text('Exit')), findsOneWidget);
+
+      await tester.tap(badge);
+      await tester.pump();
+      expect(badgeTapped, 1);
+    });
+
+    testWidgets('hidden on *.tunn URLs and when onTapExitBadge is null', (
+      tester,
+    ) async {
       final controller = TextEditingController(text: 'workstation-a.tunn:5173');
       final focusNode = FocusNode();
       addTearDown(controller.dispose);
@@ -304,6 +343,7 @@ void main() {
               accent: AppPalette.tunn.accentFor(Brightness.dark),
               editing: false,
               exitNodeName: 'tokyo-vps',
+              onTapExitBadge: () {},
               onTap: () {},
               onSubmitted: (_) {},
               onChanged: (_) {},
@@ -316,54 +356,31 @@ void main() {
         find.byKey(const ValueKey('address-bar-exit-badge')),
         findsNothing,
       );
-    });
-  });
 
-  group('BrowserPageActionsSheet exit row', () {
-    testWidgets('shows Off / active node and pops selectExit on tap', (
-      tester,
-    ) async {
-      BrowserPageAction? picked;
-
+      // Also hidden on public URL when onTapExitBadge is omitted.
+      controller.text = 'example.com';
       await tester.pumpWidget(
         MaterialApp(
           theme: _darkTheme(),
-          home: Builder(
-            builder: (context) => Scaffold(
-              body: ElevatedButton(
-                onPressed: () async {
-                  picked = await showModalBottomSheet<BrowserPageAction>(
-                    context: context,
-                    builder: (_) => const BrowserPageActionsSheet(
-                      canCopyUrl: true,
-                      canUsePage: true,
-                      pageZoom: 1.0,
-                      canZoomIn: true,
-                      canZoomOut: true,
-                      standalone: false,
-                      pageTitle: 'Example',
-                      pageUrl: 'https://example.com',
-                      exitNodeName: 'tokyo-vps',
-                    ),
-                  );
-                },
-                child: const Text('Open'),
-              ),
+          home: Scaffold(
+            body: BrowserAddressBar(
+              controller: controller,
+              focusNode: focusNode,
+              url: 'https://example.com',
+              accent: AppPalette.tunn.accentFor(Brightness.dark),
+              editing: false,
+              onTap: () {},
+              onSubmitted: (_) {},
+              onChanged: (_) {},
             ),
           ),
         ),
       );
 
-      await tester.tap(find.text('Open'));
-      await tester.pumpAndSettle();
-
-      expect(find.byKey(const ValueKey('page-action-exit-node')), findsOneWidget);
-      expect(find.text('Exit node'), findsOneWidget);
-      expect(find.text('tokyo-vps'), findsOneWidget);
-
-      await tester.tap(find.byKey(const ValueKey('page-action-exit-node')));
-      await tester.pumpAndSettle();
-      expect(picked, BrowserPageAction.selectExit);
+      expect(
+        find.byKey(const ValueKey('address-bar-exit-badge')),
+        findsNothing,
+      );
     });
   });
 
@@ -494,24 +511,27 @@ void main() {
 
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
 
-      // Switch to Direct (Off)
+      // Switch to Direct (Off) -> badge stays visible as subtle "Exit" pill
       await tester.tap(find.byKey(const ValueKey('exit-option-direct')));
       await tester.pumpAndSettle();
 
       expect(workspace.exitNodeName, isNull);
-      expect(find.byKey(const ValueKey('address-bar-exit-badge')), findsNothing);
+      expect(badge, findsOneWidget);
+      expect(find.descendant(of: badge, matching: find.text('Exit')), findsOneWidget);
       expect(find.text('Exit off'), findsOneWidget);
 
-      // Reopen via More -> Exit node and pick frankfurt-01
-      await tester.tap(find.byTooltip('More'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('page-action-exit-node')));
+      // Reopen via off-state address bar pill and pick frankfurt-01
+      await tester.tap(badge);
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('exit-option-frankfurt-01')));
       await tester.pumpAndSettle();
 
       expect(workspace.exitNodeName, 'frankfurt-01');
-      expect(find.byKey(const ValueKey('address-bar-exit-badge')), findsOneWidget);
+      expect(badge, findsOneWidget);
+      expect(
+        find.descendant(of: badge, matching: find.text('frankfurt-01')),
+        findsOneWidget,
+      );
       expect(find.text('Exit: frankfurt-01'), findsOneWidget);
     });
   });

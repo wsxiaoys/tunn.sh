@@ -237,48 +237,60 @@ class BrowserAddressBar extends StatelessWidget {
                   ),
                 ),
               ] else if (!_isTunnel &&
-                  exitNodeName != null &&
-                  exitNodeName!.isNotEmpty) ...[
+                  url.isNotEmpty &&
+                  onTapExitBadge != null) ...[
                 const SizedBox(width: TunnSpace.xs),
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: onTapExitBadge,
-                  child: Container(
-                    key: const ValueKey('address-bar-exit-badge'),
-                    constraints: const BoxConstraints(maxWidth: 112),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: accent.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.outbound_rounded,
-                          size: 12,
-                          color: accent,
+                Builder(
+                  builder: (context) {
+                    final exitActive =
+                        exitNodeName != null && exitNodeName!.isNotEmpty;
+                    final fg = exitActive ? accent : scheme.onSurfaceVariant;
+                    return GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: onTapExitBadge,
+                      child: Container(
+                        key: const ValueKey('address-bar-exit-badge'),
+                        constraints: const BoxConstraints(maxWidth: 112),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
                         ),
-                        const SizedBox(width: 3),
-                        Flexible(
-                          child: Text(
-                            exitNodeName!,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: accent,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                              height: 1.2,
+                        decoration: BoxDecoration(
+                          color: exitActive
+                              ? accent.withValues(alpha: 0.14)
+                              : scheme.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(6),
+                          border: exitActive
+                              ? null
+                              : Border.all(color: scheme.outlineVariant),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.outbound_rounded,
+                              size: 12,
+                              color: fg,
                             ),
-                          ),
+                            const SizedBox(width: 3),
+                            Flexible(
+                              child: Text(
+                                exitActive ? exitNodeName! : 'Exit',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: fg,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  height: 1.2,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
-                      ],
-                    ),
-                  ),
+                      ),
+                    );
+                  },
                 ),
               ],
             ],
