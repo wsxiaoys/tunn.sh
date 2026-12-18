@@ -196,6 +196,7 @@ type addNodeInput struct {
 	key        string
 	keyComment string
 	name       string // "" derives the name (or reuses existing device name)
+	restricted bool
 }
 
 // prepareAddNode normalizes keyLine and validates name when given.
@@ -211,12 +212,12 @@ func prepareAddNode(keyLine, name string) (addNodeInput, error) {
 }
 
 // prepareEnrollNode normalizes keyLine for EnrollNode.
-func prepareEnrollNode(keyLine string) (addNodeInput, error) {
+func prepareEnrollNode(keyLine string, restricted bool) (addNodeInput, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
 		return addNodeInput{}, err
 	}
-	return addNodeInput{key: key, keyComment: KeyComment(keyLine)}, nil
+	return addNodeInput{key: key, keyComment: KeyComment(keyLine), restricted: restricted}, nil
 }
 
 // addNode adds in's key as a node of r.
@@ -244,7 +245,7 @@ func (r *Room) addNode(in addNodeInput, keyOwner string, now time.Time) (Node, r
 		return Node{}, roomDelta{}, ErrNameTaken
 	}
 
-	n := Node{Name: name, Key: in.key, Added: now}
+	n := Node{Name: name, Key: in.key, Restricted: in.restricted, Added: now}
 	r.Nodes = append(r.Nodes, n)
 	sortNodes(r.Nodes)
 

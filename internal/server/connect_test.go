@@ -287,3 +287,58 @@ func TestConnectSSHDeviceAlreadyNodeWithCodeRefused(t *testing.T) {
 		t.Fatalf("ssh device Lookup = (%+v, ok=%v, err=%v); want room %q with node + ssh device", gotRes, ok, err, roomB.ID)
 	}
 }
+
+// An unknown key approved through `connect --code` (invite flow) is enrolled
+// with Restricted=false (regression test: only --ticket defaults to restricted).
+func TestConnectInviteCodeStaysUnrestricted(t *testing.T) {
+	t.Parallel()
+	h := newConnectHarness(t)
+
+	link := h.s.Pair.Create(h.room.ID, pair.KindNode)
+	t.Cleanup(link.Cancel)
+
+	nodeSigner, nodeKey := mintSigner(t)
+	c := dialSSH(t, h.addr, nodeSigner)
+	type result struct {
+		out    string
+		stderr string
+		code   int
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, stderr, code := runSSH(t, c, "connect --code "+link.Secret)
+		done <- result{out: out, stderr: stderr, code: code}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, ok := link.Pending(); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("connect --code did not register a pending invite claim")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Simulate TUI approval (link.Approve calls Mesh.Enroll).
+	link.Approve(func(cl pair.Claim) (string, error) {
+		nd, err := h.s.Mesh.Enroll(h.room.ID, cl.Key)
+		if err != nil {
+			return "", err
+		}
+		return nd.Name, nil
+	})
+
+	res := <-done
+	if res.code != 0 || res.stderr != "" || !strings.Contains(res.out, `exec "$bin" connect --relay`) {
+		t.Fatalf("approved invite = (%d, stderr=%q, stdout=%q), want bootstrapScript", res.code, res.stderr, res.out)
+	}
+	lr, ok, err := h.s.Mesh.Store.Lookup(nodeKey)
+	if err != nil || !ok || !lr.IsNode() {
+		t.Fatalf("Lookup = (%+v, ok=%v, err=%v), want enrolled node", lr, ok, err)
+	}
+	if lr.Node.Restricted {
+		t.Fatalf("invite-enrolled node Restricted = true, want false")
+	}
+}

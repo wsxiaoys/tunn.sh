@@ -836,4 +836,73 @@ func TestLocalEnrollNodeAtRev(t *testing.T) {
 	if len(r.Nodes) != 3 {
 		t.Fatalf("room nodes = %d, want 3", len(r.Nodes))
 	}
+	for _, n := range r.Nodes {
+		if n.Restricted {
+			t.Fatalf("EnrollNodeAtRev node %q has Restricted=true, want false", n.Name)
+		}
+	}
+}
+
+func TestLocalEnrollNodeAtRevRestricted(t *testing.T) {
+	t.Parallel()
+	s, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Newly enrolled restricted node has Restricted=true.
+	kRestricted := newKey(t)
+	nd, err := s.EnrollNodeAtRevRestricted(room.ID, room.Rev, kRestricted, true)
+	if err != nil {
+		t.Fatalf("EnrollNodeAtRevRestricted(true): %v", err)
+	}
+	if !nd.Restricted {
+		t.Fatalf("returned node Restricted = false, want true")
+	}
+	if res, ok, err := s.Lookup(kRestricted); err != nil || !ok || !res.IsNode() || !res.Node.Restricted {
+		t.Fatalf("Lookup(kRestricted) = (%+v, ok=%v, err=%v), want Restricted=true", res, ok, err)
+	}
+
+	// Idempotent re-enroll with restricted=false preserves prior Restricted=true and does not advance Rev.
+	rBefore, _, _ := s.Room(room.ID)
+	nd2, err := s.EnrollNodeAtRevRestricted(room.ID, 0, kRestricted, false)
+	if err != nil {
+		t.Fatalf("re-enroll kRestricted(false): %v", err)
+	}
+	if !nd2.Restricted {
+		t.Fatalf("re-enroll kRestricted(false) changed Restricted to false, want preserved true")
+	}
+	rAfter, _, _ := s.Room(room.ID)
+	if rAfter.Rev != rBefore.Rev {
+		t.Fatalf("idempotent re-enroll advanced Rev %d -> %d", rBefore.Rev, rAfter.Rev)
+	}
+
+	// Default EnrollNodeAtRev creates an unrestricted node; re-enrolling with restricted=true preserves false.
+	kUnrestricted := newKey(t)
+	un, err := s.EnrollNodeAtRev(room.ID, 0, kUnrestricted)
+	if err != nil {
+		t.Fatalf("EnrollNodeAtRev: %v", err)
+	}
+	if un.Restricted {
+		t.Fatalf("EnrollNodeAtRev Restricted = true, want false")
+	}
+	rBefore, _, _ = s.Room(room.ID)
+	un2, err := s.EnrollNodeAtRevRestricted(room.ID, 0, kUnrestricted, true)
+	if err != nil {
+		t.Fatalf("re-enroll kUnrestricted(true): %v", err)
+	}
+	if un2.Restricted {
+		t.Fatalf("re-enroll kUnrestricted(true) changed Restricted to true, want preserved false")
+	}
+	rAfter, _, _ = s.Room(room.ID)
+	if rAfter.Rev != rBefore.Rev {
+		t.Fatalf("idempotent re-enroll advanced Rev %d -> %d", rBefore.Rev, rAfter.Rev)
+	}
+	if res, ok, err := s.Lookup(kUnrestricted); err != nil || !ok || !res.IsNode() || res.Node.Restricted {
+		t.Fatalf("Lookup(kUnrestricted) = (%+v, ok=%v, err=%v), want Restricted=false", res, ok, err)
+	}
 }
