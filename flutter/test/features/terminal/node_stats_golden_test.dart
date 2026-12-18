@@ -1,34 +1,12 @@
-import 'dart:convert';
-import 'dart:io';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 
-Map<String, Map<String, Object?>> _indexVectors(Object? rawList) {
-  final list = rawList! as List<Object?>;
-  final out = <String, Map<String, Object?>>{};
-  for (final item in list) {
-    final map = (item! as Map<Object?, Object?>).cast<String, Object?>();
-    final name = map['name']! as String;
-    if (out.containsKey(name)) {
-      throw StateError('duplicate vector "$name"');
-    }
-    out[name] = (map['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-  }
-  return out;
-}
+import '../../support/golden_vectors.dart';
 
 void main() {
-  final doc =
-      (jsonDecode(
-                File(
-                  '../testdata/contracts/node_stats.json',
-                ).readAsStringSync(),
-              )
-              as Map<Object?, Object?>)
-          .cast<String, Object?>();
-  final cases = _indexVectors(doc['cases']);
-  final edgeCases = _indexVectors(doc['edge_cases']);
+  final doc = loadGoldenContractDoc('node_stats');
+  final cases = indexGoldenVectors(doc['cases']);
+  final edgeCases = indexGoldenVectors(doc['edge_cases']);
 
   group('node_stats.json contract vectors', () {
     test('envelope metadata and case inventory match expected vectors', () {

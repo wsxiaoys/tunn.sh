@@ -1,32 +1,15 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
-Map<String, Map<String, Object?>> _indexVectors(Object? rawList) {
-  final list = rawList! as List<Object?>;
-  final out = <String, Map<String, Object?>>{};
-  for (final item in list) {
-    final map = (item! as Map<Object?, Object?>).cast<String, Object?>();
-    final name = map['name']! as String;
-    if (out.containsKey(name)) {
-      throw StateError('duplicate vector "$name"');
-    }
-    out[name] = (map['wire']! as Map<Object?, Object?>).cast<String, Object?>();
-  }
-  return out;
-}
+import '../../support/golden_vectors.dart';
 
 void main() {
-  final doc =
-      (jsonDecode(
-                File('../testdata/contracts/room_info.json').readAsStringSync(),
-              )
-              as Map<Object?, Object?>)
-          .cast<String, Object?>();
-  final cases = _indexVectors(doc['cases']);
-  final edgeCases = _indexVectors(doc['edge_cases']);
+  final doc = loadGoldenContractDoc('room_info');
+  final cases = indexGoldenVectors(doc['cases']);
+  final edgeCases = indexGoldenVectors(doc['edge_cases']);
 
   const expectedWsHostKey =
       'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X';
@@ -258,6 +241,95 @@ void main() {
       final wire = edgeCases['missing_room_field']!;
       expect(() => RoomInfo.fromJson(wire), throwsA(isA<FormatException>()));
       expect(RoomInfo.tryParse(jsonEncode(wire)), isNull);
+    });
+  });
+
+  group('RoomInfo.tryParse and toJson edge behavior', () {
+    const sampleLine =
+        '{"room":"ab12","self":"meng","nodes":['
+        '{"name":"laptop","online":true,"platform":"darwin/arm64",'
+        '"note":"my laptop","host_key":"ssh-ed25519 AAAAC3 test",'
+        '"shell":"herdr"},'
+        '{"name":"gpu","online":false,"note":"build box"}]}';
+
+    test('skips a login banner printed before the JSON object', () {
+      final info = RoomInfo.tryParse('Welcome to tunn.sh\n$sampleLine\n');
+
+      expect(info, isNotNull);
+      expect(info!.room, 'ab12');
+    });
+
+    test('returns null when there is no JSON object', () {
+      expect(RoomInfo.tryParse('ssh: command failed'), isNull);
+      expect(RoomInfo.tryParse(''), isNull);
+    });
+
+    test('toJson uses the relay wire keys', () {
+      final room = RoomInfo.tryParse(sampleLine)!;
+
+      expect(room.toJson(), {
+        'room': 'ab12',
+        'self': 'meng',
+        'nodes': [
+          {
+            'name': 'laptop',
+            'online': true,
+            'platform': 'darwin/arm64',
+            'note': 'my laptop',
+            'host_key': 'ssh-ed25519 AAAAC3 test',
+            'shell': 'herdr',
+          },
+          {
+            'name': 'gpu',
+            'online': false,
+            'platform': '',
+            'note': 'build box',
+            'host_key': '',
+            'shell': '',
+          },
+        ],
+      });
+    });
+
+    test('RoomInfo.toJson and RoomNode.toJson exclude agents and blob', () {
+      const nodeWithAgents = RoomNode(
+        name: 'laptop',
+        online: true,
+        agents: [
+          RoomAgent(
+            tab: 'pane-1',
+            title: 'claude',
+            status: AgentStatus(
+              state: AgentState.blocked,
+              kind: AgentBlockedKind.permission,
+            ),
+          ),
+        ],
+        agentsBlob: RoomAgentsBlob(
+          ct: 'Y3Q=',
+          sig: 'c2ln',
+          keys: {'SHA256:abc': 'a2V5'},
+        ),
+      );
+      const room = RoomInfo(
+        room: 'ab12',
+        self: 'meng',
+        nodes: [nodeWithAgents],
+      );
+
+      final nodeJson = nodeWithAgents.toJson();
+      expect(nodeJson.containsKey('agents'), isFalse);
+      expect(nodeJson.containsKey('blob'), isFalse);
+
+      final roomJson = room.toJson();
+      final nodesJson = roomJson['nodes']! as List<Object?>;
+      final cachedNode = nodesJson.single! as Map<String, Object?>;
+      expect(cachedNode.containsKey('agents'), isFalse);
+      expect(cachedNode.containsKey('blob'), isFalse);
+      // Re-parsing cached JSON never carries a stale agent badge or blob.
+      final roundTripped = RoomInfo.fromJson(roomJson);
+      expect(roundTripped.nodes.single.agents, isEmpty);
+      expect(roundTripped.nodes.single.agentsBlob, isNull);
     });
   });
 }

@@ -3,12 +3,9 @@ import 'dart:async';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -21,25 +18,6 @@ import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
 
-class _RecordingTerminalRepository implements SshTerminalRepository {
-  _RecordingTerminalRepository(this.session);
-
-  final ControllableAuxSession session;
-  final List<({int columns, int rows, bool keepSize})> connectSizes = [];
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize = false,
-  }) async {
-    connectSizes.add((columns: columns, rows: rows, keepSize: keepSize));
-    return session;
-  }
-}
-
 void main() {
   setUp(() {
     addTearDown(installNoopWakelock());
@@ -51,7 +29,7 @@ void main() {
       () {
         fakeAsync((async) {
           final wire = ControllableAuxSession();
-          final repo = _RecordingTerminalRepository(wire);
+          final repo = FakeTerminalRepository.immediate(wire);
           final controller = TerminalSessionController(
             host: buildHost('wide-node'),
             repository: repo,
@@ -66,9 +44,9 @@ void main() {
           unawaited(controller.connect());
           async.flushMicrotasks();
 
-          expect(repo.connectSizes, hasLength(1));
-          expect(repo.connectSizes.single.columns, defaultLockedTerminalColumns);
-          expect(repo.connectSizes.single.keepSize, isTrue);
+          expect(repo.connectCalls, hasLength(1));
+          expect(repo.connectCalls.single.columns, defaultLockedTerminalColumns);
+          expect(repo.connectCalls.single.keepSize, isTrue);
           expect(wire.resizes, isEmpty);
 
           // Suppresses remote window-change across viewport resize, flush,
@@ -105,7 +83,7 @@ void main() {
       () async {
         final wire = ControllableAuxSession()
           ..state = const TermState(muxer: 'hc', cols: 180, rows: 48);
-        final repo = _RecordingTerminalRepository(wire);
+        final repo = FakeTerminalRepository.immediate(wire);
         final controller = TerminalSessionController(
           host: buildHost('wide-node'),
           repository: repo,
@@ -117,7 +95,7 @@ void main() {
         await pumpEventQueue();
 
         // Remote geometry from TermState aligns local VT + lockedColumns with zero SSH resize.
-        expect(repo.connectSizes.single.keepSize, isTrue);
+        expect(repo.connectCalls.single.keepSize, isTrue);
         expect(controller.lockedColumns, 180);
         expect(controller.terminal.cols, 180);
         expect(controller.terminal.rows, 48);
@@ -150,7 +128,7 @@ void main() {
       TerminalWorkspaceController workspace,
       TerminalSessionController session,
       ControllableAuxSession wire,
-      _RecordingTerminalRepository repo,
+      FakeTerminalRepository repo,
       ScrollController verticalScrollController,
     })> pumpPhoneTerminal(
       WidgetTester tester, {
@@ -167,7 +145,7 @@ void main() {
       );
       await themeController.load();
       final wire = ControllableAuxSession();
-      final repo = _RecordingTerminalRepository(wire);
+      final repo = FakeTerminalRepository.immediate(wire);
       final workspace = TerminalWorkspaceController(repo);
       workspace.setAutoResize(initialAutoResize);
       addTearDown(workspace.dispose);

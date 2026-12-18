@@ -881,6 +881,36 @@ void main() {
       socket.probe();
       expect(backend.probes, [101]);
     });
+
+    test('threads RoomTarget.roomId into TunnDialBackend.start', () async {
+      final backend = FakeTunnDialBackend('{"id":102}');
+      const relay = RoomTarget(
+        id: 'tunn.room.relay',
+        name: 'tunn.sh',
+        host: 'tunn.sh',
+        port: 22,
+        roomId: 'room-lan-99',
+      );
+      const node = RoomTarget(
+        id: 'tunn.room.node.gpu',
+        name: 'gpu',
+        host: 'gpu.tunn',
+        port: 22,
+        privateKey: 'KEY',
+        bastionHostId: 'tunn.room.relay',
+        roomId: 'room-lan-99',
+      );
+      final factory = SshClientFactory(
+        resolveBastionHost: (id) => id == relay.id ? relay : null,
+        tunnDial: NativeTunnDial(backend, dartApi: nullptr),
+      );
+      final socket = await factory.tunnDialForTesting(node);
+      expect(socket, isNotNull);
+      addTearDown(socket!.close);
+
+      expect(backend.starts, hasLength(1));
+      expect(backend.starts.single['room'], 'room-lan-99');
+    });
   });
 
   group('DartSshTerminalSession.rehome', () {

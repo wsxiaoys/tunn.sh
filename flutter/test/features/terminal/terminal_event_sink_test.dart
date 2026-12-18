@@ -1,13 +1,11 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/terminal/data/tunn_ctrl_client.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -144,7 +142,9 @@ void main() {
       final events = <TerminalEvent>[];
       final controller = TerminalSessionController(
         host: buildHost('fail'),
-        repository: _FailingRepository(),
+        repository: FakeTerminalRepository.callback(
+          (_, _, _) => throw const AppFailure('Connection refused'),
+        ),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
         eventSink: events.add,
@@ -490,17 +490,4 @@ TerminalSessionController _controllerFor(
     cpuWarmupDelay: const Duration(hours: 1),
     eventSink: eventSink,
   );
-}
-
-class _FailingRepository implements SshTerminalRepository {
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize = false,
-  }) async {
-    throw const AppFailure('Connection refused');
-  }
 }

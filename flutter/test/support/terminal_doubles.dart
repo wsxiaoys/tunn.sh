@@ -92,6 +92,16 @@ class FakeTerminalRepository implements SshTerminalRepository {
       Completer<SshTerminalSession>();
   final List<({String host, String hostKey, String? initialTabId})> connects =
       [];
+  final List<
+    ({
+      RoomTarget host,
+      int columns,
+      int rows,
+      String? initialTabId,
+      bool keepSize,
+    })
+  >
+  connectCalls = [];
   int connectCount = 0;
 
   void complete(SshTerminalSession session) {
@@ -133,6 +143,13 @@ class FakeTerminalRepository implements SshTerminalRepository {
     String? initialTabId,
     bool keepSize = false,
   }) async {
+    connectCalls.add((
+      host: host,
+      columns: columns,
+      rows: rows,
+      initialTabId: initialTabId,
+      keepSize: keepSize,
+    ));
     switch (_mode) {
       case _FakeTerminalRepoMode.noNetwork:
       case _FakeTerminalRepoMode.pending:
@@ -336,6 +353,7 @@ class ControllableAuxSession
     this.updateStateOnSelect = true,
     this.cwdForSelectedTab,
     this.newTabIdPrefix = '',
+    this.onFetchState,
     this.onTabAction,
     this.onExec,
     this.defaultExecOutput = const ExecOutput(
@@ -368,6 +386,7 @@ class ControllableAuxSession
   final bool updateStateOnSelect;
   final String? Function(String tabId)? cwdForSelectedTab;
   final String newTabIdPrefix;
+  FutureOr<TermState?> Function()? onFetchState;
   FutureOr<TermState?> Function(
     TerminalTabAction action, {
     String? id,
@@ -613,6 +632,12 @@ class ControllableAuxSession
   @override
   Future<TermState?> fetchState() {
     fetchStateCalls += 1;
+    if (onFetchState != null) {
+      return Future<TermState?>.sync(onFetchState!).then((resolved) {
+        state = resolved;
+        return resolved;
+      });
+    }
     if (holdFetchState) {
       final completer = Completer<TermState?>();
       pendingStates.add((state, completer));

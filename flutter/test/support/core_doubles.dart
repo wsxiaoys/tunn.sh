@@ -206,6 +206,7 @@ class FakeTunnDialBackend implements TunnDialBackend {
     required String user,
     required String keyPem,
     required String relayHostKey,
+    String room = '',
     required int dartPort,
     required Pointer<Void> dartApi,
   }) {
@@ -216,6 +217,7 @@ class FakeTunnDialBackend implements TunnDialBackend {
       'user': user,
       'keyPem': keyPem,
       'relayHostKey': relayHostKey,
+      'room': room,
       'dartPort': dartPort,
       'dartApi': dartApi,
     });

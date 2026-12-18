@@ -186,6 +186,7 @@ void main() {
       expect(resolved.host, 'relay.example.com');
       expect(resolved.port, 2222);
       expect(resolved.bastionHostId, isEmpty);
+      expect(resolved.hasBastion, isFalse);
     });
 
     test('throws AppFailure when bastion cannot be resolved', () {
@@ -597,6 +598,21 @@ void main() {
       socket.destroy();
       await socket.close();
       expect(bastionCloseCount, 1);
+    });
+
+    test('close times out and destroys a stuck tunnel', () async {
+      final tunnel = FakeSshSocket()..completeClose = false;
+      var bastionClosed = false;
+      final bastion = BastionSshSocket(
+        tunnel: tunnel,
+        closeBastion: () => bastionClosed = true,
+        closeTimeout: const Duration(milliseconds: 20),
+      );
+
+      await bastion.close();
+
+      expect(tunnel.destroyed, isTrue);
+      expect(bastionClosed, isTrue);
     });
   });
 }

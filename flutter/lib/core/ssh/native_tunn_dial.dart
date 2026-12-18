@@ -56,6 +56,7 @@ class NativeTunnDial implements TunnDial {
         user: user,
         keyPem: keyPem,
         relayHostKey: target.relayHostKey,
+        room: target.room,
         dartPort: receivePort.sendPort.nativePort,
         dartApi: _dartApi,
       );

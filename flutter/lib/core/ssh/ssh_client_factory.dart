@@ -88,6 +88,7 @@ class SshClientFactory {
       relayPort: relay.port,
       port: host.port,
       relayHostKey: relay.hostKey,
+      room: host.roomId.trim().isNotEmpty ? host.roomId : relay.roomId,
     );
     final key = host.privateKey.trim();
     if (target == null || key.isEmpty) {

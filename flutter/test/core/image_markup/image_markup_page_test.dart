@@ -7,6 +7,8 @@ import 'package:tunn_app/core/domain/image_markup_model.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 
+import '../../support/pump_helpers.dart';
+
 /// Generates an asymmetric 4-quadrant PNG (default 80x40) so every rotation
 /// (90/180/270) and crop produces distinct dimensions and quadrant colors:
 /// - top-left:     red    (#FF0000)
@@ -94,28 +96,6 @@ Future<Color> _pixelAt(ui.Image image, int x, int y) async {
   return Color.fromARGB(a, r, g, b);
 }
 
-/// Polls real-time engine async work (`instantiateImageCodec` / `toByteData`)
-/// without relying on a fixed sleep duration that flakes on slower CI runners.
-Future<void> _pumpUntilFound(
-  WidgetTester tester,
-  Finder finder, {
-  Duration timeout = const Duration(seconds: 5),
-}) async {
-  final deadline = DateTime.now().add(timeout);
-  while (DateTime.now().isBefore(deadline)) {
-    await tester.pump();
-    if (finder.evaluate().isNotEmpty) {
-      await tester.pumpAndSettle();
-      return;
-    }
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 10)),
-    );
-  }
-  await tester.pumpAndSettle();
-  expect(finder, findsOneWidget);
-}
-
 Future<
   ({TerminalImageMarkupResult? Function() result, bool Function() closed})
 >
@@ -153,7 +133,7 @@ _pumpMarkupLauncher(
     ),
   );
   await tester.tap(find.byKey(const ValueKey('open-markup')));
-  await _pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
+  await pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
   return (result: () => lastResult, closed: () => isClosed);
 }
 
@@ -588,7 +568,7 @@ void main() {
       await tester.pump();
 
       await tester.tap(find.byKey(const ValueKey('markup-confirm')));
-      await _pumpUntilFound(tester, find.byKey(const ValueKey('open-markup')));
+      await pumpUntilFound(tester, find.byKey(const ValueKey('open-markup')));
 
       final result = launcher.result();
       expect(result, isNotNull);
@@ -614,7 +594,7 @@ void main() {
       expect(launcher.result(), isNull);
 
       await tester.tap(find.byKey(const ValueKey('open-markup')));
-      await _pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
+      await pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
 
       await tester.tap(find.byKey(const ValueKey('markup-pick-other')));
       await tester.pumpAndSettle();
@@ -635,7 +615,7 @@ void main() {
             ),
           ),
         );
-        await _pumpUntilFound(
+        await pumpUntilFound(
           tester,
           find.text('Could not load image for markup.'),
         );
@@ -664,7 +644,7 @@ void main() {
           ),
         );
         final canvasFinder = find.byKey(const ValueKey('markup-canvas'));
-        await _pumpUntilFound(tester, canvasFinder);
+        await pumpUntilFound(tester, canvasFinder);
 
         final center = tester.getCenter(canvasFinder);
 
@@ -792,7 +772,7 @@ void main() {
 
         // Confirm and verify exported PNG matches the committed cropped+rotated dimensions.
         await tester.tap(find.byKey(const ValueKey('markup-confirm')));
-        await _pumpUntilFound(tester, find.byKey(const ValueKey('open-markup')));
+        await pumpUntilFound(tester, find.byKey(const ValueKey('open-markup')));
         final result = launcher.result();
         expect(result, isNotNull);
         expect(result!.pngBytes, isNotNull);
@@ -806,7 +786,7 @@ void main() {
 
         // Re-open, rotate + draw, then tap global Reset -> clears both stroke & rotation.
         await tester.tap(find.byKey(const ValueKey('open-markup')));
-        await _pumpUntilFound(tester, canvasFinder);
+        await pumpUntilFound(tester, canvasFinder);
         await tester.dragFrom(center - const Offset(10, 0), const Offset(20, 0));
         await tester.pump();
         await tester.tap(find.byKey(const ValueKey('markup-tool-crop')));
@@ -842,7 +822,7 @@ void main() {
             ),
           ),
         );
-        await _pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
+        await pumpUntilFound(tester, find.byKey(const ValueKey('markup-canvas')));
         expect(tester.takeException(), isNull);
         expect(find.byKey(const ValueKey('markup-tool-crop')), findsOneWidget);
         expect(find.byKey(const ValueKey('markup-confirm')), findsOneWidget);
@@ -875,7 +855,7 @@ void main() {
             ),
           ),
         );
-        await _pumpUntilFound(
+        await pumpUntilFound(
           tester,
           find.byKey(const ValueKey('markup-canvas')),
         );
@@ -972,7 +952,7 @@ void main() {
             ),
           ),
         );
-        await _pumpUntilFound(
+        await pumpUntilFound(
           tester,
           find.byKey(const ValueKey('markup-canvas')),
         );

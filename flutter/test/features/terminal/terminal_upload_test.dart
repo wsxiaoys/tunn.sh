@@ -54,34 +54,6 @@ Future<Uint8List> _createValidPngBytes() async {
   }
 }
 
-/// Connects only once [session] resolves, so a test can hold the
-/// upload in its connecting phase.
-class _GatedSftpRepository implements SftpRepository {
-  _GatedSftpRepository(this.session);
-
-  final Future<SftpSession> session;
-  int connectCalls = 0;
-
-  @override
-  Future<SftpSession> connect(RoomTarget host) {
-    connectCalls += 1;
-    return session;
-  }
-}
-
-class _CountingSftpRepository implements SftpRepository {
-  _CountingSftpRepository(this.session);
-
-  final SftpSession session;
-  int connectCalls = 0;
-
-  @override
-  Future<SftpSession> connect(RoomTarget host) async {
-    connectCalls += 1;
-    return session;
-  }
-}
-
 class _FailOnResolveSftpSession extends FakeSftpSession {
   _FailOnResolveSftpSession() : super(home: '/home/u', tree: {'/home/u': []});
 
@@ -372,7 +344,7 @@ void main() {
         final connect = Completer<SftpSession>();
         final controller = TerminalUploadController(
           host: buildHost('h1'),
-          repository: _GatedSftpRepository(connect.future),
+          repository: FakeSftpRepository.pending(connect.future),
           now: () => fixedNow,
         );
         controller.prepare([
@@ -411,7 +383,7 @@ void main() {
         );
         final controller = TerminalUploadController(
           host: buildHost('h1'),
-          repository: _GatedSftpRepository(Future.value(session)),
+          repository: FakeSftpRepository.pending(Future.value(session)),
           now: () => fixedNow,
         );
         controller.prepare([
@@ -471,7 +443,7 @@ void main() {
           home: '/home/u',
           tree: {'/home/u': []},
         );
-        final repo = _CountingSftpRepository(fallbackSession);
+        final repo = FakeSftpRepository(fallbackSession);
         var openSftpCalls = 0;
         final controller = TerminalUploadController(
           host: buildHost('h1'),
@@ -508,7 +480,7 @@ void main() {
           home: '/home/u',
           tree: {'/home/u': []},
         );
-        final repo = _CountingSftpRepository(fallbackSession);
+        final repo = FakeSftpRepository(fallbackSession);
         final controller = TerminalUploadController(
           host: buildHost('h1'),
           repository: repo,
@@ -539,7 +511,7 @@ void main() {
           home: '/home/u',
           tree: {'/home/u': []},
         );
-        final repo = _CountingSftpRepository(fallbackSession);
+        final repo = FakeSftpRepository(fallbackSession);
         final controller = TerminalUploadController(
           host: buildHost('h1'),
           repository: repo,
@@ -571,7 +543,7 @@ void main() {
           home: '/home/u',
           tree: {'/home/u': []},
         );
-        final repo = _CountingSftpRepository(fallbackSession);
+        final repo = FakeSftpRepository(fallbackSession);
         final controller = TerminalUploadController(
           host: buildHost('h1'),
           repository: repo,
@@ -611,7 +583,7 @@ void main() {
           home: '/home/u',
           tree: {'/home/u': []},
         );
-        final repo = _CountingSftpRepository(fallbackSession);
+        final repo = FakeSftpRepository(fallbackSession);
         final controller = TerminalUploadController(
           host: buildHost('h1'),
           repository: repo,
@@ -645,7 +617,7 @@ void main() {
           home: '/home/u',
           tree: {'/home/u': []},
         );
-        final repo = _CountingSftpRepository(fallbackSession);
+        final repo = FakeSftpRepository(fallbackSession);
         final controller = TerminalUploadController(
           host: buildHost('h1'),
           repository: repo,
@@ -683,7 +655,7 @@ void main() {
           home: '/home/u',
           tree: {'/home/u': []},
         );
-        final repo = _CountingSftpRepository(fallbackSession);
+        final repo = FakeSftpRepository(fallbackSession);
         final controller = TerminalUploadController(
           host: buildHost('h1'),
           repository: repo,
@@ -714,7 +686,7 @@ void main() {
           home: '/home/u',
           tree: {'/home/u': []},
         );
-        final repo = _CountingSftpRepository(fallbackSession);
+        final repo = FakeSftpRepository(fallbackSession);
 
         final writeFailSession = FakeSftpSession(
           home: '/home/u',
@@ -1089,7 +1061,7 @@ void main() {
       final connect = Completer<SftpSession>();
       final env = await _pumpUploadPage(
         tester,
-        sftpRepository: _GatedSftpRepository(connect.future),
+        sftpRepository: FakeSftpRepository.pending(connect.future),
         uploadFilePicker: (_) async => [
           _file('a.txt', [1]),
         ],
@@ -1174,7 +1146,7 @@ void main() {
           home: '/home/u',
           tree: {'/home/u': []},
         );
-        final fallbackRepo = _CountingSftpRepository(fallbackSftp);
+        final fallbackRepo = FakeSftpRepository(fallbackSftp);
         final auxSession = ControllableAuxSession(sftpSession: reusedSftp);
         final workspace = TerminalWorkspaceController(
           FakeTerminalRepository.immediate(auxSession),
@@ -1224,7 +1196,7 @@ void main() {
           home: '/home/u',
           tree: {'/home/u': []},
         );
-        final fallbackRepo = _CountingSftpRepository(fallbackSftp);
+        final fallbackRepo = FakeSftpRepository(fallbackSftp);
         final auxSession = ControllableAuxSession();
         final workspace = TerminalWorkspaceController(
           FakeTerminalRepository.immediate(auxSession),

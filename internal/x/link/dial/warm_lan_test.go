@@ -25,16 +25,36 @@ import (
 // when the handshake resumed (TLS.DidResume). A rotated key (rotate) makes a
 // previously valid ticket stop resuming.
 type warmSim struct {
-	port int
-	pc   net.PacketConn
-	tr   *quic.Transport
-	ln   *quic.EarlyListener
-	v3   *tls.Config
+	port                 int
+	pc                   net.PacketConn
+	tr                   *quic.Transport
+	ln                   *quic.EarlyListener
+	v3                   *tls.Config
+	allowUnresumedTicket bool
+	acceptStreamTimeout  time.Duration
+	active               atomic.Int32
 
 	once sync.Once
 }
 
+type warmSimConfig struct {
+	allow0RTT            bool
+	allowUnresumedTicket bool
+	handshakeIdleTimeout time.Duration
+	acceptStreamTimeout  time.Duration
+}
+
 func startWarmSim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, backend func(net.Conn)) *warmSim {
+	t.Helper()
+	return startWarmSimConfig(t, key, ticketKey, warmSimConfig{allow0RTT: true}, backend)
+}
+
+func startWarmSimOpts(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, allow0RTT bool, backend func(net.Conn)) *warmSim {
+	t.Helper()
+	return startWarmSimConfig(t, key, ticketKey, warmSimConfig{allow0RTT: allow0RTT}, backend)
+}
+
+func startWarmSimConfig(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, cfg warmSimConfig, backend func(net.Conn)) *warmSim {
 	t.Helper()
 	real := mustLoopback(t)
 	cert, err := selfSignedCert(key)
@@ -60,11 +80,26 @@ func startWarmSim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, back
 			}
 			return nil, errors.New("warm sim: no token or ticket in SNI")
 		},
-	}, &quic.Config{Allow0RTT: true})
+	}, &quic.Config{
+		Allow0RTT:            cfg.allow0RTT,
+		HandshakeIdleTimeout: cfg.handshakeIdleTimeout,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &warmSim{port: real.LocalAddr().(*net.UDPAddr).Port, pc: real, tr: tr, ln: ln, v3: v3}
+	acceptStreamTimeout := cfg.acceptStreamTimeout
+	if acceptStreamTimeout <= 0 {
+		acceptStreamTimeout = 5 * time.Second
+	}
+	s := &warmSim{
+		port:                 real.LocalAddr().(*net.UDPAddr).Port,
+		pc:                   real,
+		tr:                   tr,
+		ln:                   ln,
+		v3:                   v3,
+		allowUnresumedTicket: cfg.allowUnresumedTicket,
+		acceptStreamTimeout:  acceptStreamTimeout,
+	}
 	t.Cleanup(func() { s.close() })
 	go s.accept(backend)
 	return s
@@ -88,17 +123,22 @@ func (s *warmSim) accept(backend func(net.Conn)) {
 		if err != nil {
 			return
 		}
+		s.active.Add(1)
+		go func(conn *quic.Conn) {
+			<-conn.Context().Done()
+			s.active.Add(-1)
+		}(conn)
 		go func(conn *quic.Conn) {
 			state := conn.ConnectionState()
 			if _, _, ok := link.ParseDirectSNI(state.TLS.ServerName); !ok {
-				if _, ok := link.ParseDirectTicketSNI(state.TLS.ServerName); !ok || !state.TLS.DidResume {
+				if _, ok := link.ParseDirectTicketSNI(state.TLS.ServerName); !ok || (!state.TLS.DidResume && !s.allowUnresumedTicket) {
 					// A ticket-only name with no resumed session: refuse, as the
 					// real node does.
 					_ = conn.CloseWithError(0x1, "no punch token or resumed session")
 					return
 				}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), s.acceptStreamTimeout)
 			defer cancel()
 			st, err := conn.AcceptStream(ctx)
 			if err != nil {

@@ -2,10 +2,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
-import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
@@ -415,70 +413,6 @@ void main() {
       controller.sendText('\n');
 
       expect(session.sent.map(String.fromCharCodes), ['\r']);
-    });
-  });
-
-  group('SshClientFactory bastion references', () {
-    const jump = RoomTarget(
-      id: 'jump',
-      name: 'Jump',
-      host: 'jump.example.com',
-      port: 2222,
-      username: 'jumper',
-      privateKey: 'jump-key',
-    );
-
-    test('resolves a referenced machine and clears its own bastion', () {
-      final factory = SshClientFactory(
-        resolveBastionHost: (id) => id == 'jump' ? jump : null,
-      );
-      final target = buildHost('target').copyWith(bastionHostId: 'jump');
-
-      final profile = factory.referencedBastionProfileForTesting(target);
-
-      expect(profile?.host, 'jump.example.com');
-      expect(profile?.port, 2222);
-      expect(profile?.username, 'jumper');
-      expect(profile?.bastionHostId, isEmpty);
-      expect(profile?.hasBastion, isFalse);
-    });
-
-    test('throws when the referenced machine is missing', () {
-      final factory = SshClientFactory();
-      final target = buildHost('target').copyWith(bastionHostId: 'missing');
-
-      expect(
-        () => factory.referencedBastionProfileForTesting(target),
-        throwsA(
-          isA<AppFailure>().having(
-            (failure) => failure.message,
-            'message',
-            contains('no longer available'),
-          ),
-        ),
-      );
-    });
-
-    test('rejects self references', () {
-      final selfFactory = SshClientFactory(
-        resolveBastionHost: (id) => id == 'target' ? buildHost('target') : null,
-      );
-
-      expect(
-        () => selfFactory.referencedBastionProfileForTesting(
-          buildHost('target').copyWith(bastionHostId: 'target'),
-        ),
-        throwsA(isA<AppFailure>()),
-      );
-    });
-
-    test('returns null when no bastion machine is referenced', () {
-      final factory = SshClientFactory();
-
-      expect(
-        factory.referencedBastionProfileForTesting(buildHost('target')),
-        isNull,
-      );
     });
   });
 

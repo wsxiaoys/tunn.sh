@@ -405,6 +405,12 @@ func hasLocalLan(local []netiface.Addr, lan []link.Candidate) bool {
 	return false
 }
 
+// HasLocalLAN reports whether any candidate in cands is on the caller's own
+// local link (loopback or sharing a subnet with a local interface).
+func HasLocalLAN(cands []link.Candidate) bool {
+	return hasLocalLan(netiface.List(), cands)
+}
+
 // sleepCtx sleeps for d unless ctx ends first, reporting whether the full sleep
 // elapsed.
 func sleepCtx(ctx context.Context, d time.Duration) bool {

@@ -1,8 +1,15 @@
 package node
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -264,5 +271,174 @@ func TestSessionBoundedCtxCancelsOnHangup(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("protoSource did not return promptly after s.hangup()")
+	}
+}
+
+// startStuckHCServer listens on a Unix socket, completes the framed hc hello
+// and terminal.attach handshake on each accepted connection, and then stops
+// reading so subsequent writes fill the kernel send buffer and block.
+func startStuckHCServer(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "hc-stuck-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "hc.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	t.Cleanup(func() {
+		close(stop)
+		_ = ln.Close()
+	})
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				if _, err := br.ReadBytes('\n'); err != nil {
+					return
+				}
+				_, _ = c.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"generation":1,"version":"test","framed":true,"features":["size_control"]}}` + "\n"))
+				// Read the framed terminal.attach RPC on channel 0.
+				var hdr [9]byte
+				if _, err := io.ReadFull(br, hdr[:]); err != nil {
+					return
+				}
+				length := binary.LittleEndian.Uint32(hdr[5:9])
+				payload := make([]byte, length)
+				if _, err := io.ReadFull(br, payload); err != nil {
+					return
+				}
+				var req struct {
+					ID json.RawMessage `json:"id"`
+				}
+				_ = json.Unmarshal(payload, &req)
+				resp, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"channel":      1,
+						"size_control": true,
+						"terminal":     map[string]any{"address": "t1", "cols": 80, "rows": 24},
+					},
+				})
+				var outHdr [9]byte
+				binary.LittleEndian.PutUint32(outHdr[0:4], 0)
+				outHdr[4] = 0
+				binary.LittleEndian.PutUint32(outHdr[5:9], uint32(len(resp)))
+				_, _ = c.Write(append(outHdr[:], resp...))
+				// Stop reading while keeping the socket open until test cleanup.
+				<-stop
+			}(conn)
+		}
+	}()
+	return sock
+}
+
+// TestHCSessionFocusBlurTimeoutReleasesFocusMu verifies that a stuck hcStream
+// (socket send buffer full, peer not reading) does not wedge session.focus() or
+// session.blur() past ctrlFocusTimeout and releases focusMu on return.
+func TestHCSessionFocusBlurTimeoutReleasesFocusMu(t *testing.T) {
+	origTimeout := ctrlFocusTimeout
+	ctrlFocusTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { ctrlFocusTimeout = origTimeout })
+
+	sock := startStuckHCServer(t)
+	t.Cleanup(muxer.Close)
+	withEnviron(t, []string{"HC_SOCKET=" + sock})
+
+	openStuck := func() (muxer.ProtoStream, <-chan error) {
+		q := muxer.Query{Shell: "hc attach", Cols: 80, Rows: 24}
+		m := muxer.Active(context.Background(), q)
+		src, ok := m.(muxer.ProtoSource)
+		if !ok {
+			t.Fatalf("muxer.Active returned %T, want ProtoSource", m)
+		}
+		ps, err := src.Source(context.Background(), q, "t1")
+		if err != nil {
+			t.Fatalf("Source: %v", err)
+		}
+		t.Cleanup(func() { _ = ps.Close() })
+		if _, ok := ps.(muxer.ProtoContextFocuser); !ok {
+			t.Fatalf("hc stream %T does not implement muxer.ProtoContextFocuser", ps)
+		}
+		// Fill the Unix socket send buffer until Write blocks.
+		chunk := make([]byte, 32*1024)
+		progress := make(chan struct{}, 1)
+		writeDone := make(chan error, 1)
+		go func() {
+			for {
+				if _, err := ps.Write(chunk); err != nil {
+					writeDone <- err
+					return
+				}
+				select {
+				case progress <- struct{}{}:
+				default:
+				}
+			}
+		}()
+		// Wait until no write completes for 25ms, meaning Write is blocked on the full socket.
+		idle := time.NewTimer(25 * time.Millisecond)
+		defer idle.Stop()
+		deadline := time.After(2 * time.Second)
+	waitBlocked:
+		for {
+			select {
+			case <-progress:
+				if !idle.Stop() {
+					select {
+					case <-idle.C:
+					default:
+					}
+				}
+				idle.Reset(25 * time.Millisecond)
+			case <-idle.C:
+				break waitBlocked
+			case err := <-writeDone:
+				t.Fatalf("Write exited early while filling socket buffer: %v", err)
+			case <-deadline:
+				t.Fatal("timed out filling hc Unix socket send buffer")
+			}
+		}
+		return ps, writeDone
+	}
+
+	for _, tc := range []struct {
+		name string
+		call func(*session) error
+	}{
+		{"focus", (*session).focus},
+		{"blur", (*session).blur},
+	} {
+		ps, writeDone := openStuck()
+		sess := &session{srv: newInnerServer(hostKey(t), ""), proto: ps}
+
+		t0 := time.Now()
+		err := tc.call(sess)
+		elapsed := time.Since(t0)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("session.%s() err = %v, want context.DeadlineExceeded", tc.name, err)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("session.%s() blocked for %v, want ~%v", tc.name, elapsed, ctrlFocusTimeout)
+		}
+		if !sess.focusMu.TryLock() {
+			t.Fatalf("session.%s() did not release focusMu", tc.name)
+		}
+		sess.focusMu.Unlock()
+		select {
+		case <-writeDone:
+		case <-time.After(time.Second):
+			t.Fatalf("blocked writer did not unblock after session.%s() timed out", tc.name)
+		}
 	}
 }

@@ -112,6 +112,7 @@ func NewTransport(cfg TransportConfig) *Transport {
 		target:    cfg.Target,
 		port:      port,
 		lazyProxy: true,
+		signal:    signalClient{sshCmd: sshCmd},
 	}
 }
 

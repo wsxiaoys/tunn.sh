@@ -3,7 +3,6 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
@@ -278,8 +277,8 @@ void main() {
           ),
           refuseTabActions: true,
         );
-        final repo = _RecordingTerminalRepository(
-          onConnect: (_) => auxSession,
+        final repo = FakeTerminalRepository.callback(
+          (_, _, _) => auxSession,
         );
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
@@ -296,14 +295,14 @@ void main() {
         final session = workspace.open(laptopHost);
         await session.connect();
         await pumpEventQueue();
-        expect(repo.calls, hasLength(1));
+        expect(repo.connectCalls, hasLength(1));
 
         // Failing last-tab close via closeAgentTab reuses the existing session,
         // rolls back the room tombstone, and does NOT fire
         // onLastTabCloseRolledBack.
         final failedOk = await workspace.closeAgentTab(laptopHost, 'p-1');
         expect(failedOk, isFalse);
-        expect(repo.calls, hasLength(1));
+        expect(repo.connectCalls, hasLength(1));
         expect(auxSession.tabActionCalls, hasLength(1));
         expect(auxSession.tabActionCalls.single.action, TerminalTabAction.close);
         expect(auxSession.tabActionCalls.single.id, 'p-1');
@@ -321,7 +320,7 @@ void main() {
         final ok = await workspace.closeAgentTab(laptopHost, 'p-1');
         await pumpEventQueue();
         expect(ok, isTrue);
-        expect(repo.calls, hasLength(1));
+        expect(repo.connectCalls, hasLength(1));
         expect(workspace.sessions, isEmpty);
       },
     );
@@ -344,8 +343,8 @@ void main() {
             ],
           ),
         );
-        final repo = _RecordingTerminalRepository(
-          onConnect: (_) => connectGate.future,
+        final repo = FakeTerminalRepository.callback(
+          (_, _, _) => connectGate.future,
         );
         final workspace = TerminalWorkspaceController(repo);
         workspace.setAutoResize(true);
@@ -363,8 +362,8 @@ void main() {
         // background cold-start connect forces keepSize: true even when
         // autoResize is enabled.
         expect(events, ['started:laptop:p-a']);
-        expect(repo.calls, hasLength(1));
-        expect(repo.calls.single.keepSize, isTrue);
+        expect(repo.connectCalls, hasLength(1));
+        expect(repo.connectCalls.single.keepSize, isTrue);
 
         connectGate.complete(auxSession);
         expect(await future, isTrue);
@@ -385,7 +384,7 @@ void main() {
         expect(reopened, same(workspace.sessions.single));
         expect(reopened.isConnected, isTrue);
         await reopened.connect();
-        expect(repo.calls, hasLength(1));
+        expect(repo.connectCalls, hasLength(1));
       },
     );
 
@@ -405,14 +404,14 @@ void main() {
             ],
           ),
         );
-        final repo = _RecordingTerminalRepository(onConnect: (_) => auxSession);
+        final repo = FakeTerminalRepository.callback((_, _, _) => auxSession);
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
 
         expect(await workspace.closeAgentTab(laptopHost, 'p-only'), isTrue);
         await pumpEventQueue();
 
-        expect(repo.calls, hasLength(1));
+        expect(repo.connectCalls, hasLength(1));
         expect(workspace.sessions, isEmpty);
         expect(auxSession.closeCount, 1);
       },
@@ -422,8 +421,8 @@ void main() {
       'cold-start closeAgentTab removes failed session and rolls back tombstone when connect fails',
       () async {
         final workspace = TerminalWorkspaceController(
-          _RecordingTerminalRepository(
-            onConnect: (_) =>
+          FakeTerminalRepository.callback(
+            (_, _, _) =>
                 Future<SshTerminalSession>.error(StateError('dial failed')),
           ),
         );
@@ -454,7 +453,7 @@ void main() {
             refuseTabActions: true,
           );
           final workspace = TerminalWorkspaceController(
-            _RecordingTerminalRepository(onConnect: (_) => auxSession),
+            FakeTerminalRepository.callback((_, _, _) => auxSession),
           );
           addTearDown(workspace.dispose);
           final rolledBack = <(String, String)>[];
@@ -478,7 +477,7 @@ void main() {
             failTabActions: true,
           );
           final workspace = TerminalWorkspaceController(
-            _RecordingTerminalRepository(onConnect: (_) => auxSession),
+            FakeTerminalRepository.callback((_, _, _) => auxSession),
           );
           addTearDown(workspace.dispose);
           final rolledBack = <(String, String)>[];
@@ -496,7 +495,7 @@ void main() {
         {
           final plainSession = FakeTerminalSession();
           final workspace = TerminalWorkspaceController(
-            _RecordingTerminalRepository(onConnect: (_) => plainSession),
+            FakeTerminalRepository.callback((_, _, _) => plainSession),
           );
           addTearDown(workspace.dispose);
           final rolledBack = <(String, String)>[];
@@ -527,7 +526,7 @@ void main() {
       () async {
         final connectGate = Completer<SshTerminalSession>();
         final workspace = TerminalWorkspaceController(
-          _RecordingTerminalRepository(onConnect: (_) => connectGate.future),
+          FakeTerminalRepository.callback((_, _, _) => connectGate.future),
         );
         addTearDown(workspace.dispose);
 
@@ -580,8 +579,8 @@ void main() {
         );
         final reconnectGate = Completer<SshTerminalSession>();
         var connectCount = 0;
-        final repo = _RecordingTerminalRepository(
-          onConnect: (_) {
+        final repo = FakeTerminalRepository.callback(
+          (_, _, _) {
             connectCount += 1;
             if (connectCount == 1) {
               return staleAux;
@@ -608,13 +607,13 @@ void main() {
         await pumpEventQueue();
 
         // Only one reconnect dial is issued despite two concurrent closes.
-        expect(repo.calls, hasLength(2));
+        expect(repo.connectCalls, hasLength(2));
         expect(staleAux.closeCount, 1);
 
         reconnectGate.complete(freshAux);
         final results = await Future.wait([f1, f2]);
         expect(results, [true, true]);
-        expect(repo.calls, hasLength(2));
+        expect(repo.connectCalls, hasLength(2));
         expect(
           freshAux.tabActionCalls.map((call) => call.id),
           unorderedEquals(['p-a', 'p-b']),
@@ -622,24 +621,4 @@ void main() {
       },
     );
   });
-}
-
-class _RecordingTerminalRepository implements SshTerminalRepository {
-  _RecordingTerminalRepository({required this.onConnect});
-
-  final FutureOr<SshTerminalSession> Function(RoomTarget host) onConnect;
-  final List<({RoomTarget host, int columns, int rows, bool keepSize})> calls =
-      [];
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize = false,
-  }) async {
-    calls.add((host: host, columns: columns, rows: rows, keepSize: keepSize));
-    return onConnect(host);
-  }
 }

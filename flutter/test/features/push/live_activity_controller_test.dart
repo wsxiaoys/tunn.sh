@@ -15,10 +15,10 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
+import '../../support/push_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
 import '../../support/test_ssh_key.dart';
-import 'push_controller_test.dart';
 
 class _GatedPushService extends FakePushService {
   _GatedPushService({super.status});
@@ -497,7 +497,8 @@ void main() {
       ]);
       expect(pushService.endedLiveActivities, [false]);
 
-      // 3. Android -> never sends --clear-update-token or calls endLiveActivity when idle.
+      // 3. Android -> never sends --clear-update-token, and runs pending idle
+      // cleanup once (no updateToken required on Android).
       final androidPush = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
@@ -525,7 +526,7 @@ void main() {
       expect(relayCmds, [
         'push live --enabled=true --platform android --env prod',
       ]);
-      expect(androidPush.endedLiveActivities, isEmpty);
+      expect(androidPush.endedLiveActivities, [false]);
     });
 
     test('handleForegroundResume defers clearUpdateToken when stale and skips it if fresh snapshot is active', () async {
@@ -690,6 +691,120 @@ void main() {
       await roomController.init();
       await Future<void>.delayed(Duration.zero);
       expect(pushService.endedLiveActivities, [false]);
+    });
+
+    test('Android handleForegroundResume runs pending idle cleanup once on fresh idle snapshot without updateToken', () async {
+      final idleRoom = _room([_agent('t1', AgentState.done)]);
+      roomClient.info = idleRoom;
+      await roomController.init();
+
+      final androidPush = FakePushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+          platform: 'android',
+        ),
+      );
+      final androidController = LiveActivityController(
+        pushService: androidPush,
+        relayClient: relayClient,
+        roomController: roomController,
+        preferences: KvLiveActivityPreferences(MemoryKvStore()),
+      );
+      addTearDown(() {
+        androidController.dispose();
+        androidPush.dispose();
+      });
+
+      await androidController.load();
+      await androidController.setEnabled(true);
+      androidPush.endedLiveActivities.clear();
+
+      // Mark snapshot stale before resuming so cleanup waits for a fresh live snapshot.
+      androidController.markRoomSnapshotStale();
+      await androidController.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
+      expect(androidPush.endedLiveActivities, isEmpty);
+
+      // Fresh idle snapshot arrives -> calls endLiveActivity(dismissImmediately: false) once.
+      await roomController.refresh();
+      await Future<void>.delayed(Duration.zero);
+      expect(androidPush.endedLiveActivities, [false]);
+
+      // Second idle sync does NOT call endLiveActivity again (_pendingIdleCleanup cleared).
+      await roomController.refresh();
+      await Future<void>.delayed(Duration.zero);
+      expect(androidPush.endedLiveActivities, [false]);
+    });
+
+    test('Android cold launch runs pending idle cleanup once when load completes before roomController.init', () async {
+      final androidKv = MemoryKvStore();
+      await androidKv.write(liveActivityEnabledKvKey, 'true');
+      roomClient.info = _room([_agent('t1', AgentState.done)]);
+
+      final androidPush = FakePushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+          platform: 'android',
+        ),
+      );
+      final androidController = LiveActivityController(
+        pushService: androidPush,
+        relayClient: relayClient,
+        roomController: roomController,
+        preferences: KvLiveActivityPreferences(androidKv),
+      );
+      addTearDown(() {
+        androidController.dispose();
+        androidPush.dispose();
+      });
+
+      // load() completes before roomController.init() has delivered a live snapshot.
+      await androidController.load();
+      await Future<void>.delayed(Duration.zero);
+      expect(androidPush.endedLiveActivities, isEmpty);
+
+      // First fresh idle snapshot triggers pending idle cleanup once.
+      await roomController.init();
+      await Future<void>.delayed(Duration.zero);
+      expect(androidPush.endedLiveActivities, [false]);
+
+      // Subsequent idle refresh does NOT call endLiveActivity again.
+      await roomController.refresh();
+      await Future<void>.delayed(Duration.zero);
+      expect(androidPush.endedLiveActivities, [false]);
+    });
+
+    test('Android cold launch runs pending idle cleanup once when roomController.init completes before load', () async {
+      final androidKv = MemoryKvStore();
+      await androidKv.write(liveActivityEnabledKvKey, 'true');
+      roomClient.info = _room([_agent('t1', AgentState.done)]);
+
+      final androidPush = FakePushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+          platform: 'android',
+        ),
+      );
+      final androidController = LiveActivityController(
+        pushService: androidPush,
+        relayClient: relayClient,
+        roomController: roomController,
+        preferences: KvLiveActivityPreferences(androidKv),
+      );
+      addTearDown(() {
+        androidController.dispose();
+        androidPush.dispose();
+      });
+
+      await roomController.init();
+      await androidController.load();
+      await Future<void>.delayed(Duration.zero);
+      expect(androidPush.endedLiveActivities, [false]);
+
+      // Subsequent idle refresh does NOT call endLiveActivity again.
+      await roomController.refresh();
+      await Future<void>.delayed(Duration.zero);
+      expect(androidPush.endedLiveActivities, [false]);
     });
 
     test('serializes concurrent relay sync when update token arrives during foreground clearUpdateToken', () async {

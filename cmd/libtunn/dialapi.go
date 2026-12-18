@@ -56,7 +56,7 @@ var (
 // (`{"event":"status",...}`) and stream termination (`{"event":"closed",...}`)
 // are delivered via postString.
 func dialStart(
-	relay, target, port, user, keyPEM, hostKeyLine string,
+	relay, target, port, user, keyPEM, hostKeyLine, room string,
 	postBytes func([]byte) bool,
 	postString func(string) bool,
 ) string {
@@ -89,6 +89,7 @@ func dialStart(
 		Signer:     cfg.Signer,
 		HostKey:    cfg.HostKey,
 		HostKeyPin: cfg.HostKeyPin,
+		Room:       room,
 		Cache:      libtunnCache,
 		Log:        appDebugLog.writerFor(target),
 		OnData: func(chunk []byte) bool {

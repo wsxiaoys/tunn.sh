@@ -290,6 +290,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   bool _demoPageOpen = false;
   bool _roomInfoPageOpen = false;
   bool _dialRecorderPageOpen = false;
+  bool _pairingConfirmDialogOpen = false;
 
   late final _OwnedSlot<InAppAlertController> _alertSlot =
       _OwnedSlot<InAppAlertController>(
@@ -801,9 +802,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (_lastRoomStatus != RoomStatus.loading &&
         _lastRoomStatus != RoomStatus.needsSetup &&
         status == RoomStatus.needsSetup) {
-      _lastLiveNodeAgentsMap = const <String, List<RoomAgent>>{};
-      _composeDraftStore.clear().ignore();
-      _navigationCoordinator.resetInboxFilter();
+      _teardownRoomWorkspace();
     }
     _lastRoomStatus = status;
     _syncBrowserNodes();
@@ -820,9 +819,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           liveSnapshotChanged,
     );
     final pendingPairingUrl = _pendingPairingDeepLink;
-    if (pendingPairingUrl != null && widget.roomController.identity != null) {
+    if (pendingPairingUrl != null &&
+        widget.roomController.identity != null &&
+        status != RoomStatus.loading) {
       _pendingPairingDeepLink = null;
-      unawaited(widget.roomController.pairWithLink(pendingPairingUrl));
+      _handlePairingDeepLink(pendingPairingUrl);
     }
     if (status == RoomStatus.needsSetup) {
       _pendingDiagnosticDeepLink = null;
@@ -958,11 +959,63 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       return;
     }
     if (isPairingDeepLink(url)) {
-      if (widget.roomController.identity == null) {
-        _pendingPairingDeepLink = url;
-      } else {
-        unawaited(widget.roomController.pairWithLink(url));
-      }
+      _handlePairingDeepLink(url);
     }
+  }
+
+  void _handlePairingDeepLink(String url) {
+    if (!mounted) return;
+    final controller = widget.roomController;
+    if (controller.identity == null ||
+        controller.status == RoomStatus.loading) {
+      _pendingPairingDeepLink = url;
+      return;
+    }
+    if (controller.status == RoomStatus.needsSetup) {
+      Navigator.of(context).popUntil((route) => route.isFirst);
+      unawaited(controller.pairWithLink(url));
+      return;
+    }
+    unawaited(_confirmAndPairWithLink(url));
+  }
+
+  Future<void> _confirmAndPairWithLink(String url) async {
+    if (_pairingConfirmDialogOpen || !mounted) return;
+    _pairingConfirmDialogOpen = true;
+    final currentRoom = widget.roomController.room?.room.trim() ?? '';
+    final message = currentRoom.isNotEmpty
+        ? 'You are currently connected to room "$currentRoom". '
+              'Switching disconnects this room and closes your open terminal '
+              'sessions and browser tabs.'
+        : 'Switching disconnects your current room and closes your open '
+              'terminal sessions and browser tabs.';
+    final bool? confirmed;
+    try {
+      confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Switch rooms?'),
+          content: Text(message),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Switch room'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _pairingConfirmDialogOpen = false;
+    }
+    if (!mounted || confirmed != true) return;
+    _teardownRoomWorkspace();
+    await widget.roomController.disconnect();
+    if (!mounted) return;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    unawaited(widget.roomController.pairWithLink(url));
   }
 }

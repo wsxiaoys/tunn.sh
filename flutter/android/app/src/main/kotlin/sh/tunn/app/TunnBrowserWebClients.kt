@@ -100,6 +100,8 @@ internal class TunnBrowserWebViewClient(
         error: WebResourceError?,
     ) {
         if (request?.isForMainFrame != true || error == null) return
+        // Forward the raw WebViewClient error code (e.g. ERROR_CONNECT == -6)
+        // so Dart's browserLoadErrorHint can match Android codes directly.
         host.onMainFrameLoadError(
             url = request.url?.toString() ?: "",
             code = error.errorCode.toLong(),

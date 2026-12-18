@@ -29,12 +29,12 @@ import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_trac
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../../support/core_doubles.dart';
+import '../../support/push_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
 import '../../support/terminal_test_harness.dart';
 import '../../support/test_ssh_key.dart';
-import '../push/push_controller_test.dart';
 
 RoomIdentity _makeIdentity() {
   final generated = const TestSshKeyService().generateEd25519(

@@ -374,7 +374,69 @@ void main() {
         expect(roamingSession.rehomeCount, 0);
       },
     );
+
+    test(
+      'triggers workspaceController.handleAppResumed once on foreground network roam with a disconnected session',
+      () async {
+        var attempts = 0;
+        final workspace = _CountingResumeWorkspaceController(
+          FakeTerminalRepository.callback((host, initialTabId, callIndex) async {
+            attempts += 1;
+            if (attempts == 1) {
+              throw Exception('network unreachable');
+            }
+            return FakeTerminalSession();
+          }),
+        );
+        addTearDown(workspace.dispose);
+
+        final session = workspace.open(buildHost('node-roam'));
+        await session.connect();
+        expect(session.isConnected, isFalse);
+        expect(attempts, 1);
+
+        final roomController = RoomController(
+          InMemoryRoomRepository(paired: true),
+          FakeRoomClient(
+            info: const RoomInfo(room: 'r1', self: 'ios', nodes: []),
+          ),
+        );
+        addTearDown(roomController.dispose);
+
+        final connectivity = _FakeConnectivity();
+        addTearDown(connectivity.close);
+
+        final coordinator = AppResumeCoordinator(
+          roomController: roomController,
+          workspaceController: workspace,
+          resetRelay: () async {},
+          connectivity: connectivity,
+          initialState: AppLifecycleState.resumed,
+        );
+        addTearDown(coordinator.dispose);
+
+        connectivity.emitChange();
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(workspace.handleAppResumedCount, 1);
+        expect(attempts, 2);
+        expect(session.isConnected, isTrue);
+      },
+    );
   });
+}
+
+class _CountingResumeWorkspaceController extends TerminalWorkspaceController {
+  _CountingResumeWorkspaceController(super.repository);
+
+  int handleAppResumedCount = 0;
+
+  @override
+  Future<void> handleAppResumed() {
+    handleAppResumedCount += 1;
+    return super.handleAppResumed();
+  }
 }
 
 class _ProbingRoamingSession extends FakeRoamingTerminalSession {
