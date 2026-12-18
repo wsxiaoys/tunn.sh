@@ -263,4 +263,125 @@ void main() {
       expect(_pixelMatchRatio(preSyncFrame, releasedFrame), lessThan(0.98));
     },
   );
+
+  testWidgets(
+    'captures sync-hold picture lazily in paint() and skips closed ?2026h/?2026l bursts',
+    (tester) async {
+      const textStyle = TerminalStyle(
+        fontFamily: 'VtSyncHoldMono',
+        fontSize: 14,
+      );
+      final measurePainter = TerminalPainter(
+        theme: _theme,
+        textStyle: textStyle,
+      );
+      final cellSize = measurePainter.cellSize;
+      measurePainter.dispose();
+
+      final viewWidth = (cellSize.width * 120).ceilToDouble();
+      final viewHeight = (cellSize.height * 40).ceilToDouble();
+
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = Size(viewWidth + 32, viewHeight + 32);
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final terminal = VtTerminal(cols: 120, rows: 40);
+      final repaint = _RepaintSignal();
+      final boundaryKey = GlobalKey();
+      final viewKey = GlobalKey<VtTerminalViewState>();
+
+      addTearDown(() {
+        repaint.dispose();
+        terminal.dispose();
+      });
+
+      _writeString(terminal, 'PRE_SYNC_LINE_1\r\nPRE_SYNC_LINE_2\r\n');
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Center(
+            child: SizedBox(
+              width: viewWidth,
+              height: viewHeight,
+              child: RepaintBoundary(
+                key: boundaryKey,
+                child: VtTerminalView(
+                  terminal,
+                  key: viewKey,
+                  theme: _theme,
+                  textStyle: textStyle,
+                  repaint: repaint,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(terminal.cols, 120);
+      expect(terminal.rows, 40);
+      expect(viewKey.currentState!.isHoldingSyncOutput, isFalse);
+      expect(viewKey.currentState!.syncHoldCaptureCount, 0);
+      final preSyncFrame = await _captureBoundary(tester, boundaryKey);
+
+      // One write with 200 closed ?2026h/?2026l pairs without pumping must not
+      // eagerly record any sync-hold picture.
+      final burst = StringBuffer();
+      for (var i = 0; i < 200; i++) {
+        burst.write('\x1b[?2026h\x1b[1;1HLINE $i\x1b[?2026l');
+      }
+      _writeString(terminal, burst.toString());
+      expect(viewKey.currentState!.syncHoldCaptureCount, 0);
+
+      // Enter an unclosed ?2026h without pumping: hold is active, still 0
+      // captures until paint() actually runs.
+      final unclosed = StringBuffer('\x1b[?2026h\x1b[2J\x1b[H');
+      for (var row = 0; row < 40; row++) {
+        unclosed.write(
+          'FINAL_SYNC_ROW_${row.toString().padLeft(2, '0')} '
+          '############################################################\r\n',
+        );
+      }
+      _writeString(terminal, unclosed.toString());
+      expect(viewKey.currentState!.isHoldingSyncOutput, isTrue);
+      expect(viewKey.currentState!.syncHoldCaptureCount, 0);
+
+      // First pump lazily captures the pre-sync frame exactly once.
+      await tester.pump();
+      expect(viewKey.currentState!.isHoldingSyncOutput, isTrue);
+      expect(viewKey.currentState!.syncHoldCaptureCount, 1);
+      final duringHold1 = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(preSyncFrame, duringHold1), 1.0);
+
+      // Second pump (even with a repaint) reuses the cached sync-hold picture.
+      tester
+          .renderObject<RenderObject>(
+            find.descendant(
+              of: find.byKey(viewKey),
+              matching: find.byWidgetPredicate(
+                (w) => w is LeafRenderObjectWidget,
+              ),
+            ),
+          )
+          .markNeedsPaint();
+      await tester.pump();
+      expect(viewKey.currentState!.isHoldingSyncOutput, isTrue);
+      expect(viewKey.currentState!.syncHoldCaptureCount, 1);
+      final duringHold2 = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(preSyncFrame, duringHold2), 1.0);
+
+      // Closing ?2026l + pump releases the hold and paints the final frame.
+      _writeString(terminal, '\x1b[?2026l');
+      repaint.trigger();
+      await tester.pump();
+      expect(viewKey.currentState!.isHoldingSyncOutput, isFalse);
+      final postSyncFrame = await _captureBoundary(tester, boundaryKey);
+      expect(_pixelMatchRatio(preSyncFrame, postSyncFrame), lessThan(0.98));
+    },
+  );
 }

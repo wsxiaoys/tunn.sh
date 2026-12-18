@@ -285,6 +285,10 @@ class _VtViewportRenderBox extends RenderBox {
   bool _syncHoldTimedOut = false;
   Picture? _syncHeldPicture;
   Timer? _syncHoldSafetyTimer;
+  int _syncHoldCaptureCount = 0;
+
+  @visibleForTesting
+  int get syncHoldCaptureCount => _syncHoldCaptureCount;
 
   bool get isHoldingSyncOutput =>
       _synchronizedOutputActive && !_syncHoldTimedOut;
@@ -318,9 +322,6 @@ class _VtViewportRenderBox extends RenderBox {
   }
 
   void _beginSyncHold() {
-    if (_syncHeldPicture == null && hasSize && !size.isEmpty) {
-      _syncHeldPicture = _captureHeldPicture();
-    }
     _syncHoldSafetyTimer?.cancel();
     _syncHoldSafetyTimer = Timer(
       _synchronizedOutputTimeout,
@@ -976,6 +977,14 @@ class _VtViewportRenderBox extends RenderBox {
   void paint(PaintingContext context, Offset offset) {
     final intraScrollY = _intraScrollY(_painter.cellSize.height);
     _lastIntraScrollY = intraScrollY;
+    if (_heldPicture == null &&
+        _syncHeldPicture == null &&
+        isHoldingSyncOutput &&
+        hasSize &&
+        !size.isEmpty) {
+      _syncHeldPicture = _captureHeldPicture();
+      _syncHoldCaptureCount++;
+    }
     final held = _heldPicture ?? _syncHeldPicture;
     if (held != null) {
       final canvas = context.canvas;
