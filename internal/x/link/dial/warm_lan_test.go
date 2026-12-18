@@ -33,11 +33,14 @@ type warmSim struct {
 	allowUnresumedTicket bool
 	acceptStreamTimeout  time.Duration
 	active               atomic.Int32
+	tokenConns           atomic.Int32
+	ticketConns          atomic.Int32
 
 	once sync.Once
 }
 
 type warmSimConfig struct {
+	pc                   net.PacketConn
 	allow0RTT            bool
 	allowUnresumedTicket bool
 	handshakeIdleTimeout time.Duration
@@ -56,7 +59,10 @@ func startWarmSimOpts(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, 
 
 func startWarmSimConfig(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, cfg warmSimConfig, backend func(net.Conn)) *warmSim {
 	t.Helper()
-	real := mustLoopback(t)
+	real := cfg.pc
+	if real == nil {
+		real = mustLoopback(t)
+	}
 	cert, err := selfSignedCert(key)
 	if err != nil {
 		t.Fatal(err)
@@ -130,13 +136,15 @@ func (s *warmSim) accept(backend func(net.Conn)) {
 		}(conn)
 		go func(conn *quic.Conn) {
 			state := conn.ConnectionState()
-			if _, _, ok := link.ParseDirectSNI(state.TLS.ServerName); !ok {
-				if _, ok := link.ParseDirectTicketSNI(state.TLS.ServerName); !ok || (!state.TLS.DidResume && !s.allowUnresumedTicket) {
-					// A ticket-only name with no resumed session: refuse, as the
-					// real node does.
-					_ = conn.CloseWithError(0x1, "no punch token or resumed session")
-					return
-				}
+			if _, _, ok := link.ParseDirectSNI(state.TLS.ServerName); ok {
+				s.tokenConns.Add(1)
+			} else if _, ok := link.ParseDirectTicketSNI(state.TLS.ServerName); !ok || (!state.TLS.DidResume && !s.allowUnresumedTicket) {
+				// A ticket-only name with no resumed session: refuse, as the
+				// real node does.
+				_ = conn.CloseWithError(0x1, "no punch token or resumed session")
+				return
+			} else {
+				s.ticketConns.Add(1)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), s.acceptStreamTimeout)
 			defer cancel()

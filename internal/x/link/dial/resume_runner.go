@@ -8,7 +8,6 @@ import (
 
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/resume"
-	"tunn.sh/internal/x/netiface"
 )
 
 // probeOnNetworkChange watches for a userspace network change or a wake from
@@ -223,18 +222,20 @@ type redialRelayRes struct {
 }
 
 // fastRedial recovers a detached resume session without blocking on learn()
-// (STUN + punch) or peer-relay signaling: when lastPeer has local LAN
-// candidates and a cached TLS ticket, it gives warm ticket-only LAN a short
-// head start, then dials the central relay immediately (racing any still-active
-// warm LAN attempt). It returns ok=true when a transport was acquired or dctx
-// was cancelled, and ok=false when no fast path succeeded so the caller should
-// fall back to learn() + raceRedial().
+// (STUN + punch) or peer-relay signaling: when lastPeer has cached LAN host or
+// srflx-independent WAN-direct candidates and a cached TLS ticket, it starts a
+// warm ticket-only race. Only a local LAN warm receives a short head start
+// ahead of the central relay; a WAN-only warm skips the head start and races
+// alongside the central relay immediately. It returns ok=true when a transport
+// was acquired or dctx was cancelled, and ok=false when no fast path succeeded
+// so the caller should fall back to learn() + raceRedial().
 func (r *runner) fastRedial(ctx, dctx context.Context) (net.Conn, bool, error) {
-	warmCh, warmCancel := r.startRedialWarmLAN(dctx)
+	warm := r.startRedialWarmLAN(dctx)
+	warmCh, warmCancel := warm.ch, warm.cancel
 	if warmCancel != nil {
 		defer warmCancel()
 	}
-	if warmCh != nil {
+	if warmCh != nil && warm.local {
 		headStart := warmHeadStart
 		if r.cfg.HeadStart > 0 && r.cfg.HeadStart < headStart {
 			headStart = r.cfg.HeadStart
@@ -371,7 +372,7 @@ func (r *runner) finishFastRedial(ctx, dctx context.Context, w *winner, conn net
 		return nil, true, dctx.Err()
 	}
 	if early {
-		r.dbg("resume: reattached over %s (warm LAN)", w.kind)
+		r.dbg("resume: reattached over %s (warm)", w.kind)
 	} else {
 		r.dbg("resume: reattached over %s", w.kind)
 	}
@@ -453,27 +454,11 @@ func (r *runner) redialKnownDirect(ctx, dctx context.Context) (net.Conn, bool, e
 	return newTransportConn(w.rw), true, nil
 }
 
-// startRedialWarmLAN launches a ticket-only 0-RTT direct dial against lastPeer's
-// local LAN host candidates when the caller is on the same link and has a
-// cached TLS session ticket.
-func (r *runner) startRedialWarmLAN(ctx context.Context) (<-chan *winner, context.CancelFunc) {
-	if r.lastPeer.hostPub == nil || len(r.lastPeer.cands) == 0 || r.quicTransport() == nil {
-		return nil, nil
-	}
-	host := r.prepareLANCandidates(r.lastPeer.cands)
-	if len(host) == 0 || !hasLocalLan(netiface.List(), host) {
-		return nil, nil
-	}
-	tc := r.ticketCacheFor(r.lastPeer.hostPub)
-	if !tc.hasTicket() {
-		return nil, nil
-	}
-	pub := r.lastPeer.hostPub
-	flags := r.directFlags()
-	wctx, wcancel := context.WithTimeout(ctx, lanDialTimeout)
-	ch := make(chan *winner, 1)
-	go func() { ch <- r.ticketDirectRace(wctx, host, pub, flags, tc) }()
-	return ch, wcancel
+// startRedialWarmLAN launches a ticket-only 0-RTT direct dial against
+// lastPeer's cached LAN host and srflx-independent WAN-direct candidates when a
+// cached TLS session ticket exists.
+func (r *runner) startRedialWarmLAN(ctx context.Context) warmStart {
+	return r.startWarmDirect(ctx, r.lastPeer.cands, r.lastPeer.hostPub, r.lastPeer.resume, lanDialTimeout)
 }
 
 // dialCentralRelay opens a central-relay transport using a detached context so
