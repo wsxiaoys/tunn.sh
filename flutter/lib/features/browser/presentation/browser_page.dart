@@ -11,6 +11,7 @@ import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_exit_sheet.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_page_body.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_page_chrome.dart';
@@ -606,6 +607,7 @@ class _BrowserPageState extends State<BrowserPage>
                     onChanged: _onAddressEdited,
                     onReload: _reloadActive,
                     onStop: _stopActive,
+                    onTapExitBadge: () => unawaited(_openExitPicker()),
                   ),
                 ),
           body: TunnBackdrop(

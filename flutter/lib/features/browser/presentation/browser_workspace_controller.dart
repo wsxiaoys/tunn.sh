@@ -143,6 +143,16 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// The message shown when the proxy could not start.
   String get unavailableMessage => proxyState.unavailableMessage;
 
+  /// The currently selected exit node name, or null when Direct (Off).
+  String? get exitNodeName => proxyState.exitNodeName;
+
+  /// The current exit-node connection status.
+  BrowserExitStatus get exitStatus => proxyState.exitStatus;
+
+  /// Selects an exit node by [nodeName], or clears the exit node when
+  /// [nodeName] is null or empty.
+  void selectExitNode(String? nodeName) => proxyState.selectExitNode(nodeName);
+
   /// The pinned bookmarks, newest first.
   List<BrowserBookmark> get bookmarks => libraryState.bookmarks;
 
