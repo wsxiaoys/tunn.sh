@@ -4,7 +4,7 @@
 // endpoint (dual-STUN), the machine's local host candidates, and the round-trip
 // and landing region of the anycast-reached relay edge.
 //
-// It is stdlib-only plus the tiny internal/stun, internal/netiface and
+// It is stdlib-only plus the tiny internal/x/stun, internal/x/netiface and
 // internal/proto packages, so the static `tunn` client stays small. Every
 // step is best-effort and bounded: a blocked UDP path or no network at all
 // still produces a report (with the failures named) and exits cleanly.

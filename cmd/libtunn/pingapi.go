@@ -33,7 +33,7 @@ const pingTimeout = 25 * time.Second
 // never panics.
 //
 // Unlike the desktop `tunn ping` (which execs stock ssh), this drives the
-// shared in-process dial.RelayClient over DefaultRelayPool() — the same warm
+// shared in-process relayssh.RelayClient over DefaultRelayPool() — the same warm
 // relay connection tunn_dial_start and tunn_room_info reuse — so it works
 // where there is no ssh binary (the iOS sandbox). keyPEM is the caller's
 // OpenSSH/PEM Ed25519 private key; hostKeyLine is the relay's public key in

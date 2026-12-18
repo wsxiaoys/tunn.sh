@@ -10,7 +10,7 @@
 // Request (0x0001) and a Binding Success Response (0x0101) carrying an
 // XOR-MAPPED-ADDRESS — and nothing else. It is hand-written rather than
 // borrowed from github.com/pion/stun so the tiny static `tunn` client grows no
-// dependency for it (the same reason internal/netiface is stdlib-only).
+// dependency for it (the same reason internal/x/netiface is stdlib-only).
 //
 // Only what the mesh needs is implemented: Binding request/response,
 // XOR-MAPPED-ADDRESS (0x0020) and the legacy MAPPED-ADDRESS (0x0001) on decode,

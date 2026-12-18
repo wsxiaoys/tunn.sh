@@ -272,7 +272,7 @@ func dialStatusEventJSON(rt link.Route, hasRoute, linkUp, hasLink bool, reconnec
 	return jsonString(out)
 }
 
-// dialClosedEventJSON renders a pushed close event when dial.Run terminates:
+// dialClosedEventJSON renders a pushed close event when dial.Dial / the bridge session terminates:
 //
 //	{"event":"closed"}                 clean close or context cancellation
 //	{"event":"closed","error":"..."}   non-cancellation failure

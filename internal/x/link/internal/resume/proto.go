@@ -11,7 +11,7 @@
 // and MAC) survives the gap with zero loss and zero duplication.
 //
 // It is deliberately stdlib-only and self-contained: the same package is linked
-// into the node and into the tiny static `tunn` client (internal/dial holds the
+// into the node and into the tiny static `tunn` client (internal/x/link/dial holds the
 // client side), and the wire format is fronted by a fixed 8-byte magic so a node
 // can peek the first 8 bytes of an incoming stream and hand it here without a
 // relay change.

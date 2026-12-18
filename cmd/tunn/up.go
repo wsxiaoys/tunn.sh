@@ -39,7 +39,7 @@ var uiFS embed.FS
 // loopback http.Server hosting the embedded local UI, LocalAPI (/v1/status,
 // /v1/web, /v1/logs), PAC endpoint (/proxy.pac), and the runtime-toggleable
 // `*.tunn` HTTP/CONNECT proxy (internal/webproxy), alongside the persistent
-// `_signal` Unix socket supervisor (internal/dialcli).
+// `_signal` Unix socket supervisor (internal/device/cli).
 const (
 	// upUnitName / upLaunchLabel name the installed user service. They are
 	// distinct from the node daemon's (`tunn` / `sh.tunn.client`) so a machine

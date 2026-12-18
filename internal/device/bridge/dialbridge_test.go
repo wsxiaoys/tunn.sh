@@ -132,7 +132,7 @@ func (o *outputCapture) waitFor(t *testing.T, want string, timeout time.Duration
 }
 
 // blockingTransport accepts DialRelay only when ctx is canceled, keeping
-// dial.Run from reading Stdin so Session.Write can deterministically hit the
+// dial.Dial from returning a conn so Session.Write can deterministically hit the
 // bounded write queue cap.
 type blockingTransport struct{}
 
@@ -226,7 +226,7 @@ func TestSessionServesRelayPath(t *testing.T) {
 }
 
 // TestSessionOnDataFalseStopsSession: returning false from OnData signals a
-// closed consumer port, stopping dial.Run and invoking OnClose once.
+// closed consumer port, stopping the session and invoking OnClose once.
 func TestSessionOnDataFalseStopsSession(t *testing.T) {
 	ft := &fakeTransport{echoAddr: startEcho(t)}
 	withTransport(t, ft)
@@ -293,7 +293,7 @@ func TestSessionCloseIsIdempotentAndRejectsWrites(t *testing.T) {
 	}
 }
 
-// TestSessionWriteBufferFull: Write never blocks even if dial.Run has not
+// TestSessionWriteBufferFull: Write never blocks even if the session has not
 // started draining Stdin, and returns ErrWriteBufferFull once the 4 MiB cap
 // would be exceeded.
 func TestSessionWriteBufferFull(t *testing.T) {
@@ -411,7 +411,7 @@ func (blackholeRelayTransport) Relay(context.Context, link.RelayReq) (link.Relay
 }
 
 // TestSessionCloseUnblocksBlackholedNonResumePipe verifies that Session.Close
-// cancels a non-resume dial.Run even when the remote connection ignores
+// cancels a non-resume dial.Dial session even when the remote connection ignores
 // CloseWrite and only unblocks Read on Close.
 func TestSessionCloseUnblocksBlackholedNonResumePipe(t *testing.T) {
 	withTransport(t, blackholeRelayTransport{})

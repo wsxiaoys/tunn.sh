@@ -67,7 +67,7 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
   }
 
   /// Begins listening to `networkInterfacesEvents` immediately (independent of
-  /// [onNetworkChanged] listeners) so Go's `internal/netiface` has the platform
+  /// [onNetworkChanged] listeners) so Go's `internal/x/netiface` has the platform
   /// interface snapshot before the first dial starts and keeps it fresh across
   /// listener attach/detach cycles until [dispose]. Idempotent.
   void startInterfaceSync() {

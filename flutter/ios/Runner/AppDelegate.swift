@@ -6,7 +6,7 @@ import UserNotifications
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   /// Short background grace window so a brief app switch (~30 s) keeps the live
   /// terminal socket warm without dropping and rebuilding it. The keepalive
-  /// cadence (`PingInterval` in `internal/dial`) is intentionally unchanged:
+  /// cadence (`PingInterval` in `internal/x/link/dial`) is intentionally unchanged:
   /// keeping the process unsuspended for this bounded window lets existing
   /// keepalives hold the socket open without scheduling reconnect or probe work
   /// during the grace, before handing off to the 15-minute resume grace once

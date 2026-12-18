@@ -1,9 +1,9 @@
 // Package cli implements the desktop CLI subprocess transport for
-// internal/dial: stock ssh ControlMaster / `ssh -W` relay fallback, the warm
+// internal/x/link/dial: stock ssh ControlMaster / `ssh -W` relay fallback, the warm
 // `tunn _signal` Unix-socket proxy, SSH-over-HTTPS :443 ProxyCommand bridging,
 // and detached `tunn _sync` spawning.
 //
-// Keeping all os/exec machinery in this package lets internal/dial and
+// Keeping all os/exec machinery in this package lets internal/x/link/dial and
 // cmd/libtunn stay pure Go without linking os/exec.
 package cli
 

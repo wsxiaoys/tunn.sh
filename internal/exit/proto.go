@@ -3,7 +3,7 @@
 // guard, and Stream 1..N outbound TCP forwarding.
 //
 // This package stays dependency-clean (no os/exec, no internal/node, no
-// internal/dial, no server/mesh/Charm imports) so cmd/tunn, internal/node,
+// internal/x/link/dial, no server/mesh/Charm imports) so cmd/tunn, internal/node,
 // and cmd/libtunn can all import it cleanly.
 package exit
 

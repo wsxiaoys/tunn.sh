@@ -1,6 +1,6 @@
 // Package cand provides shared candidate transformations (RFC 6052 NAT64
-// synthesis and IPv6 routability filtering) used by both internal/dial and
-// internal/node.
+// synthesis and IPv6 routability filtering) used by both internal/x/link/dial and
+// internal/x/link/listener.
 package cand
 
 import (

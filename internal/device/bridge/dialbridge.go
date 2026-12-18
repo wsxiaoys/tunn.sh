@@ -2,7 +2,7 @@
 // stream, so a GUI app (Flutter on iOS and macOS) can feed its SSH library
 // (dartssh2) directly over FFI and get LAN direct, WAN UDP/QUIC hole punching,
 // peer relay, central relay fallback, and Eternal Terminal session survival
-// (`internal/resume`) — with no loopback TCP socket, no `exec`, and no
+// (`internal/x/link/internal/resume`) — with no loopback TCP socket, no `exec`, and no
 // VPN/NetworkExtension.
 //
 // Because no 127.0.0.1 TCP socket sits between the UI and the Go engine, iOS
@@ -85,7 +85,7 @@ type Config struct {
 
 // newTransport builds the relay transport. It is a seam so a test can inject a
 // fake relay; production always uses the in-process client, which draws its
-// connection from the process-wide dial.DefaultRelayPool — so every Session
+// connection from the process-wide relayssh.DefaultRelayPool — so every Session
 // (every tunn_dial_start terminal open) for the same relay/identity/pin shares
 // one warm relay *ssh.Client instead of dialing a new TCP + SSH connection
 // apiece.

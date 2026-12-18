@@ -684,7 +684,7 @@ func TestTrySwapOrHandoffDetachMidProbeReusesBrWithoutDoubleMagic(t *testing.T) 
 
 // TestHedgeDialTimeoutBoundsReconnect verifies that a speculative hedged dial
 // that hangs is aborted after hedgeDialTimeout so it cannot hold up Run's
-// reconnect dial past that window (for example, up to internal/dial's 5s
+// reconnect dial past that window (for example, up to internal/device/relayssh's 5s
 // relaySetupTimeout on a half-open pooled relay connection).
 func TestHedgeDialTimeoutBoundsReconnect(t *testing.T) {
 	t.Parallel()
@@ -748,13 +748,13 @@ func TestHedgeDialTimeoutBoundsReconnect(t *testing.T) {
 			t.Fatal("HedgeDial did not start after HedgeDelay")
 		}
 
-		// 5s is internal/dial.relaySetupTimeout, the duration an unbounded
+		// 5s is internal/device/relayssh.relaySetupTimeout, the duration an unbounded
 		// hedged dial stuck on a half-open pooled connection holds Run for.
 		var rStart time.Time
 		select {
 		case rStart = <-redialAt:
 		case <-time.After(5 * time.Second):
-			t.Fatal("Run's reconnect dial stalled past 5s (internal/dial.relaySetupTimeout): hedged dial outlived its bound")
+			t.Fatal("Run's reconnect dial stalled past 5s (internal/device/relayssh.relaySetupTimeout): hedged dial outlived its bound")
 		}
 
 		elapsed := rStart.Sub(hStart)

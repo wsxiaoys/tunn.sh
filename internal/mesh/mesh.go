@@ -77,7 +77,7 @@ type Node struct {
 	// Held behind a pointer so a resolve on another goroutine reads them
 	// without a data race; nil until the first hello candidates are stored.
 	cands atomic.Pointer[[]link.Candidate]
-	// nat is the node's NAT classification (internal/stun taxonomy), from its
+	// nat is the node's NAT classification (internal/x/stun taxonomy), from its
 	// hello and refreshed on a "candidates" control message. Behind a pointer
 	// for the same reason as cands; nil until the first hello.
 	nat   atomic.Pointer[string]
@@ -109,7 +109,7 @@ type Node struct {
 type NodeInfo struct {
 	Name, Key, HostKey, Platform, Shell string
 	Kinds                               []string // stream kinds served
-	// NAT is the node's NAT classification (internal/stun taxonomy), "" when it
+	// NAT is the node's NAT classification (internal/x/stun taxonomy), "" when it
 	// reported none (an old node, or before its first gather).
 	NAT string
 	// Client is the client build the node reported in its hello, or nil when

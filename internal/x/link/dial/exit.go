@@ -123,7 +123,7 @@ func (e *ExitConn) Close() error {
 // cfg.Target over direct or direct-wan paths only.
 //
 // It never falls back to the central TCP relay, never uses in-room peer-relay,
-// never uses internal/resume, and bypasses DirectALPN3 warm-LAN, mDNS, and TLS
+// never uses internal/x/link/internal/resume, and bypasses DirectALPN3 warm-LAN, mDNS, and TLS
 // session-ticket paths.
 func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 	if cfg.Log == nil {

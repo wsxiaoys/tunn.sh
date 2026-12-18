@@ -105,7 +105,7 @@ type PingConfig struct {
 	Log           io.Writer
 
 	// Transport provides the relay-side transport (required). Desktop callers
-	// pass internal/dialcli.NewTransport(...); embedded callers pass
+	// pass internal/device/cli.NewTransport(...); embedded callers pass
 	// internal/device/relayssh.NewRelayClient(...).
 	Transport link.RelayTransport
 	// NewSocket optionally overrides the caller's UDP socket (test seam).

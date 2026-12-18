@@ -146,7 +146,7 @@ func resolveSSHHostname(sshCmd []string, host string) string {
 
 // DialRelayHost proxies OpenSSH's stdio directly to the relay's SSH service
 // (`Host <relay>` ProxyCommand): in auto mode it runs the shared Happy Eyeballs
-// race (dial.DialSSH443Auto, ssh443.SSH443AutoHeadStart) between direct TCP :22
+// race (ssh443.DialSSH443Auto, ssh443.SSH443AutoHeadStart) between direct TCP :22
 // and the relay's :443 WebSocket endpoint, returning the first live connection
 // and closing any late loser. In off mode it dials TCP directly; in always mode
 // it goes straight to :443. It does not start the resume engine or punch/signal

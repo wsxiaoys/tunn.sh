@@ -213,8 +213,8 @@ type Config struct {
 	ColdStartBackoff []time.Duration
 
 	// RelayTransport provides the relay-side signaling and fallback transport.
-	// Required: desktop callers pass internal/dialcli.NewTransport(...), and
-	// embedded callers pass NewRelayClient(...).
+	// Required: desktop callers pass internal/device/cli.NewTransport(...), and
+	// embedded callers pass internal/device/relayssh.NewRelayClient(...).
 	RelayTransport link.RelayTransport
 
 	// OnSync, when non-nil, is called after a successful relay punch so the

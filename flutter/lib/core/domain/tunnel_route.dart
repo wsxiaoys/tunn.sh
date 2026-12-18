@@ -1,5 +1,5 @@
 /// The route-kind vocabulary the Go dial engine assigns to a winning path
-/// (`internal/dial/Route.Kind`). It is the single source of truth the UI maps to
+/// (`internal/x/link/Route.Kind`). It is the single source of truth the UI maps to
 /// labels, so a kind string is never spelled twice.
 ///
 /// [direct] (`'direct'`) is intentionally distinct from `tunn ping`'s

@@ -260,7 +260,7 @@ func (fakePunch) Exchange(link.PunchReq) (link.PunchResp, error) {
 func (fakePunch) Close() error { return nil }
 
 // routeRelay points the dial engine at a fake node through a fake relay, so the
-// package's real dial path (net.Pipe → dial.Run → SSH handshake) runs with no
+// package's real dial path (dial.Dial → SSH handshake) runs with no
 // network.
 func routeRelay(t *testing.T, nodeAddr string) *fakeTransport {
 	t.Helper()

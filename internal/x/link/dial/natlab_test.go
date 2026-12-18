@@ -1,7 +1,7 @@
 package dial
 
 // Integration tests that drive the real dial/STUN/QUIC/resume code paths over
-// the in-process natlab virtual WAN (internal/natlab), rather than a loopback
+// the in-process natlab virtual WAN (internal/x/link/internal/natlab), rather than a loopback
 // socket with a shimmed punch. They exercise real dual-STUN classification,
 // real Cone↔Cone UDP hole punching (the node's own spray opens its pinhole), and
 // the resume engine over an impaired (latency + loss) link.

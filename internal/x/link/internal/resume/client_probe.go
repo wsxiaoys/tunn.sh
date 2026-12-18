@@ -197,7 +197,7 @@ func (c *Client) isCurrentHedge(seq uint64) bool {
 // hedgeDialTimeout bounds a speculative hedged dial: a dial that has not
 // resolved within it is abandoned (its ctx cancelled, aborting the dial) so a
 // stuck one cannot linger indefinitely. It is deliberately below the relay
-// transport's own setup timeout (internal/dial's relaySetupTimeout, 5s).
+// transport's own setup timeout (internal/device/relayssh's relaySetupTimeout, 5s).
 const hedgeDialTimeout = 3 * time.Second
 
 // hedgeHandoffWait bounds how long Run() waits after transport detach for an

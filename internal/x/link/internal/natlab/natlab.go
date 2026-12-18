@@ -4,8 +4,8 @@
 // Symmetric), or a rule-based split-tunnel exit (AddSplit + ProxyRoute, where
 // marked destinations exit through a distinct proxy NAT IP while everything
 // else uses the direct NAT), plus per-link latency, jitter and loss. Each
-// endpoint exposes a net.PacketConn, so production code (internal/dial,
-// internal/node) can be driven over a virtual network with real STUN, punch
+// endpoint exposes a net.PacketConn, so production code (internal/x/link/dial,
+// internal/x/link/listener) can be driven over a virtual network with real STUN, punch
 // spray, QUIC and resume code paths — no root, no CAP_NET_ADMIN, no
 // loopback-only shortcut.
 //

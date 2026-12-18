@@ -92,7 +92,7 @@ func runSSH443Bridge(args []string, stderr io.Writer) int {
 
 // runSignal is the hidden `tunn _signal` subcommand: the local proxy that keeps
 // one persistent `ssh -T <relay> signal` stream open and multiplexes the caller's
-// resolve/punch/relay requests onto it (see internal/dial/signalproxy.go). With
+// resolve/punch/relay requests onto it (see internal/device/cli/signalproxy.go). With
 // --warm it only ensures the detached proxy is running and returns, which the
 // installers call after setup so the very first `tunn ping` is warm.
 func runSignal(args []string, stderr io.Writer) int {

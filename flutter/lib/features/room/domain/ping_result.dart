@@ -4,14 +4,14 @@ import 'dart:convert';
 /// direct path, a WAN hole punch, an in-room Peer Relay, and the relay itself.
 const pingRoutes = <String>['direct-lan', 'direct-wan', 'peer-relay', 'relay'];
 
-/// A route outcome's status, as `internal/dial` names it.
+/// A route outcome's status, as `internal/device/ping` names it.
 abstract final class PingRouteStatus {
   static const ok = 'ok';
   static const skipped = 'skipped';
   static const failed = 'failed';
 }
 
-/// One route's outcome — the client-side twin of `internal/dial.RouteResult`'s
+/// One route's outcome — the client-side twin of `internal/device/ping.RouteResult`'s
 /// JSON. The RTT values are milliseconds; a field the route did not report
 /// (a skipped route has no RTT) parses as 0 / "".
 class PingRouteResult {
@@ -80,7 +80,7 @@ class PingRouteResult {
 }
 
 /// One whole `tunn ping` comparison — the client-side twin of
-/// `internal/dial.PingResult`'s JSON.
+/// `internal/device/ping.PingResult`'s JSON.
 class PingResult {
   const PingResult({
     required this.target,

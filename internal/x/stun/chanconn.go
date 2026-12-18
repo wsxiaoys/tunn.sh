@@ -26,7 +26,7 @@ type Datagram struct {
 // Close is a no-op: the shared socket belongs to the caller (the runner /
 // direct listener), which closes the transport and then the socket.
 //
-// This file is deliberately stdlib-only: internal/stun must not gain a quic-go
+// This file is deliberately stdlib-only: internal/x/stun must not gain a quic-go
 // dependency. The transport is reached through the writeTo/localAddr closures.
 type ChanConn struct {
 	writeTo   func([]byte, net.Addr) (int, error)

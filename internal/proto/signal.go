@@ -85,7 +85,7 @@ type ResolveInfo struct {
 	Name       string           `json:"name"`
 	Candidates []link.Candidate `json:"candidates"`
 	HostKey    string           `json:"host_key,omitempty"`
-	// NAT is the node's NAT classification (internal/stun taxonomy), so a
+	// NAT is the node's NAT classification (internal/x/stun taxonomy), so a
 	// caller can tell why WAN punching is unavailable. Omitted when the node
 	// reported none (an old node).
 	NAT string `json:"nat,omitempty"`

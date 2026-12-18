@@ -484,7 +484,7 @@ class TunnDialLibrary implements TunnDialBackend {
   }
 
   /// Injects a platform-supplied network interface snapshot (JSON array) into
-  /// Go's `internal/netiface` (used on Android 11+ where SELinux blocks Go's
+  /// Go's `internal/x/netiface` (used on Android 11+ where SELinux blocks Go's
   /// `net.Interfaces()`). Returns `false` safely if the symbol is absent or the
   /// native call returns an error.
   bool setNetworkInterfaces(String interfacesJson) {

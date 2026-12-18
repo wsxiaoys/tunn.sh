@@ -130,7 +130,7 @@ type Msg struct {
 	// Additive: an old node omits it and an old server ignores it.
 	Candidates []link.Candidate `json:"candidates,omitempty"`
 	// NAT is the node's NAT classification for its direct socket, from the
-	// internal/stun taxonomy ("cone", "symmetric", "udp-blocked",
+	// internal/x/stun taxonomy ("cone", "symmetric", "udp-blocked",
 	// "stun-timeout", "disabled", "unknown"), so the server and `info` can
 	// say why a node cannot WAN-punch instead of only showing an empty srflx.
 	// Additive and omitempty: an old node omits it (the server shows none)

@@ -888,7 +888,7 @@ func TestRunSignalProxyPersistentWaitsAfterRealFailure(t *testing.T) {
 }
 
 // TestSignalRequestRespectsContextDeadlineWithoutRetry verifies that the
-// desktop signaling timeout constants match internal/dial's canonical 8s bounds
+// desktop signaling timeout constants match internal/x/link/dial's canonical 8s bounds
 // and that a stalled `_signal` proxy fails promptly when the caller context
 // expires (without spawning or retrying for another timeout window).
 func TestSignalRequestRespectsContextDeadlineWithoutRetry(t *testing.T) {

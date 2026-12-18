@@ -73,7 +73,7 @@ type ProbeTarget struct {
 // It owns the caller's UDP socket, STUN gather/classification, QUIC and
 // Geneve peer-relay dialing, direct TLS pinning + 0-RTT ticket cache, and
 // candidate selection/ordering, keeping those transport internals inside
-// internal/dial.
+// internal/x/link/dial.
 type Prober struct {
 	cfg    ProberConfig
 	udp    udpTransport

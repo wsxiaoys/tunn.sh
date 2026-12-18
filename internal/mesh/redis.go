@@ -119,7 +119,7 @@ type nodeLease struct {
 	// reports none, and an old edge that never reads it, both round-trip
 	// unchanged.
 	Candidates []link.Candidate `json:"candidates,omitempty"`
-	// NAT is the node's NAT classification (internal/stun taxonomy), so an edge
+	// NAT is the node's NAT classification (internal/x/stun taxonomy), so an edge
 	// other than the holder shows `info` the same way. Additive and omitempty:
 	// a node that reported none, and an old edge that never reads it, both
 	// round-trip unchanged.

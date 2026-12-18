@@ -6,7 +6,7 @@
 // internet.
 //
 // The node leg is one pooled SSH client per node, dialed with `tunn dial`'s
-// in-process engine (internal/dial), so a browser request gets the same LAN
+// in-process engine (internal/x/link/dial), so a browser request gets the same LAN
 // direct / WAN QUIC punching / peer-relay / relay fallback path the CLI has.
 // A pooled connection that has gone stale is evicted and redialed
 // transparently, and the 127.0.0.1 listener is re-established on a foreground
@@ -178,7 +178,7 @@ func Start(cfg Config) (*Server, error) {
 		// quic-go's buffer-size advisory (which the kernel's rmem_max can force
 		// even on a plain *net.UDPConn) is silenced unless TUNN_DEBUG is true,
 		// so the embedding GUI's stderr stays clean. Same treatment as
-		// internal/dialbridge, whose dial engine this package shares.
+		// internal/device/bridge, whose dial engine this package shares.
 		device.QuietStdLog()
 		d = &dialer{
 			relay: cfg.Relay, user: sshUser(cfg.User),

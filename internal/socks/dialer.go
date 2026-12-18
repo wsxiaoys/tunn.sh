@@ -34,7 +34,7 @@ type dialer struct {
 // newTransport builds the relay transport handed to dial.Dial. It is a seam: it
 // lets a test stand in a fake relay and exercise the whole dial path (the
 // conn, the race, the SSH handshake) with no network. In production the client
-// draws its relay connection from the process-wide dial.DefaultRelayPool, so
+// draws its relay connection from the process-wide relayssh.DefaultRelayPool, so
 // every node dial for the same relay/identity/pin (and the room-info lookup)
 // reuses one warm relay *ssh.Client.
 var newTransport = func(cfg relayssh.RelayClientConfig) link.RelayTransport {
@@ -74,7 +74,7 @@ func (d *dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(d.signer)},
 		HostKeyCallback: ssh.FixedHostKey(hostKey),
 	}
-	cl, err := dialSSHConn(ctx, conn, target, auth)
+	cl, err := dialSSHConn(dialCtx, conn, target, auth)
 	if err != nil {
 		release()
 		return nil, nil, err

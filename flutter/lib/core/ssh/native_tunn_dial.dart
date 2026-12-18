@@ -15,7 +15,7 @@ import 'package:tunn_app/core/ssh/tunn_dial.dart';
 ///
 /// No `127.0.0.1` loopback TCP socket exists between Flutter and Go, so iOS
 /// suspending the app cannot sever the local hop and tear down the underlying
-/// Eternal Terminal (`internal/resume`) session.
+/// Eternal Terminal (`internal/x/link/internal/resume`) session.
 class NativeTunnDial implements TunnDial {
   NativeTunnDial(
     this._backend, {

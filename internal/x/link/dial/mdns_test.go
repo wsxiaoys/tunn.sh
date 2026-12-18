@@ -180,7 +180,7 @@ func runMDNSZeroRelayTest(t *testing.T, hangRelay bool) {
 		},
 	}, bytes.NewBufferString("hello-offline-lan\n"), &stdout)
 	if err != nil {
-		t.Fatalf("dial.Run with dead relay + mDNS failed: %v", err)
+		t.Fatalf("dial.Dial with dead relay + mDNS failed: %v", err)
 	}
 	if stdout.String() != "hello-offline-lan\n" {
 		t.Fatalf("echo = %q, want %q", stdout.String(), "hello-offline-lan\n")
@@ -218,7 +218,7 @@ func TestDialMDNSDisabledFailsWithoutRelay(t *testing.T) {
 		mdnsTransports:   []mdns.Transport{hub.Join()},
 	}, bytes.NewBufferString("hello\n"), &stdout)
 	if err == nil {
-		t.Fatal("expected dial.Run to fail with dead relay and TUNN_MDNS=false")
+		t.Fatal("expected dial.Dial to fail with dead relay and TUNN_MDNS=false")
 	}
 }
 

@@ -14,7 +14,7 @@
 // data plane — node, dial, mesh, interedge — can share one copy of the numbers
 // without pulling a transport implementation into a binary that does not need
 // it. The `quic.Config` built from them stays in internal/node and
-// internal/dial.
+// internal/x/link/dial.
 package netwin
 
 import "time"
