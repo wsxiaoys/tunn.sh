@@ -187,6 +187,54 @@ jobs:
             exit 1
           fi
 
+      # Resolve the actual build number the archive was built with so the dSYM
+      # artifact name matches TestFlight's build number even on the default
+      # `git rev-list --count HEAD` path (where inputs.build_number is empty).
+      - name: resolve the archive build number
+        id: archive_build
+        if: always()
+        shell: bash
+        env:
+          TUNN_IOS_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          plist="flutter/build/ios/archive/Runner.xcarchive/Info.plist"
+          log="$RUNNER_TEMP/release-ios.log"
+          build=""
+
+          if [ -f "$plist" ]; then
+            build=$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleVersion' "$plist" 2>/dev/null || true)
+          fi
+
+          if [ -z "$build" ] && [ -f "$log" ]; then
+            build=$(sed -nE 's/^release-ios: uploaded .+ \(([0-9]+)\) to App Store Connect;.*$/\1/p' "$log" | tail -n 1 || true)
+          fi
+
+          if [ -z "$build" ]; then
+            build="${TUNN_IOS_BUILD_NUMBER:-unknown}"
+          fi
+
+          build=$(printf '%s' "$build" | tr -d '[:space:]')
+          if [ -z "$build" ]; then
+            build="unknown"
+          fi
+
+          echo "archive build number: $build"
+          echo "build_number=$build" >> "$GITHUB_OUTPUT"
+
+      # Keep the archive's dSYMs (App.framework.dSYM, Runner.app.dSYM) so
+      # TestFlight crash Dart frames can be symbolized later: App Store Connect
+      # returns no dSYM download for non-Bitcode uploads, and the runner deletes
+      # Runner.xcarchive when the job ends.
+      - name: upload the archive dSYMs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-dsym-${{ steps.archive_build.outputs.build_number }}
+          path: flutter/build/ios/archive/Runner.xcarchive/dSYMs/
+          if-no-files-found: warn
+          retention-days: 90
+
       - name: delete the temporary keychain
         if: always()
         shell: bash
