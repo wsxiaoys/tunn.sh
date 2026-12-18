@@ -95,6 +95,10 @@ class VtTerminalViewState extends State<VtTerminalView> {
   bool get isHoldingSyncOutput =>
       _renderBox?.isHoldingSyncOutput ?? _renderHoldActive;
 
+  /// Number of times a DEC Mode 2026 sync-hold picture has been captured.
+  @visibleForTesting
+  int get syncHoldCaptureCount => _renderBox?.syncHoldCaptureCount ?? 0;
+
   /// Current active selection in the terminal engine, or `null` if none.
   VtSelection? get selection => widget.terminal.selection;
 
