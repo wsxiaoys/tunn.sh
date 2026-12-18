@@ -376,15 +376,20 @@ extension _AppShellRoutes on _AppShellState {
     );
   }
 
-  /// Disconnects from the room: stops the room's SOCKS5 proxy and returns to
-  /// onboarding at once (via [RoomController.disconnect], which persists the
-  /// disconnected state), while every live terminal session and browser tab is
-  /// torn down in the background so a slow SSH close never freezes the UI.
-  Future<void> _disconnect() async {
+  /// Tears down the active room's workspace: stops the room's SOCKS5 proxy,
+  /// clears compose drafts, closes all live terminal sessions and browser
+  /// tabs (including ephemeral ones), and disconnects the room controller.
+  Future<void> _teardownRoomWorkspace() async {
     _socksSyncCoordinator.stopProxy();
     _composeDraftStore.clear().ignore();
     unawaited(widget.workspaceController.closeAll());
     unawaited(_browserWorkspace.closeAllTabs(includeEphemeral: true));
     await widget.roomController.disconnect();
   }
+
+  /// Disconnects from the room: stops the room's SOCKS5 proxy and returns to
+  /// onboarding at once (via [RoomController.disconnect], which persists the
+  /// disconnected state), while every live terminal session and browser tab is
+  /// torn down in the background so a slow SSH close never freezes the UI.
+  Future<void> _disconnect() => _teardownRoomWorkspace();
 }

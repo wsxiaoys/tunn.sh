@@ -3,10 +3,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
+import 'package:tunn_app/app/socks_sync_coordinator.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
+import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/push/data/kv_live_activity_preferences.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
@@ -14,8 +17,10 @@ import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
+import '../../app/app_shell_test_support.dart';
 import '../../support/core_doubles.dart';
 import '../../support/push_doubles.dart';
 import '../../support/room_doubles.dart';
@@ -28,8 +33,11 @@ const _link = 'https://app.tunn.sh/#t=secret123';
 class _Harness {
   _Harness._(this.controller, this.repository, this.client, this.sockets);
 
-  static Future<_Harness> create({bool initialize = true}) async {
-    final repository = InMemoryRoomRepository();
+  static Future<_Harness> create({
+    bool initialize = true,
+    bool? paired,
+  }) async {
+    final repository = InMemoryRoomRepository(paired: paired);
     final client = FakeRoomClient(
       info: const RoomInfo(
         room: 'ab12',
@@ -334,7 +342,7 @@ void main() {
     testWidgets('a tapped pairing link reaches pairWithLink and pairs', (
       tester,
     ) async {
-      final h = await _Harness.create();
+      final h = await _Harness.create(paired: false);
       final pushService = FakePushService();
       addTearDown(pushService.dispose);
       final liveActivityController = LiveActivityController(
@@ -457,6 +465,197 @@ void main() {
 
         expect(h.controller.status, RoomStatus.ready);
         expect(h.controller.pairingError, isNull);
+      },
+    );
+
+    testWidgets(
+      'paired app gates pairing deep link behind confirmation, preserves state on cancel, and tears down workspace + pops routes on confirm',
+      (tester) async {
+        final h = await _Harness.create(paired: true);
+        addTearDown(h.controller.dispose);
+        final initialIdentity = h.controller.identity;
+        expect(h.controller.status, RoomStatus.ready);
+        expect(initialIdentity, isNotNull);
+
+        final pushService = FakePushService();
+        addTearDown(pushService.dispose);
+        final liveActivityController = LiveActivityController(
+          pushService: pushService,
+          relayClient: NoopPushRelayClient(),
+          roomController: h.controller,
+          preferences: KvLiveActivityPreferences(MemoryKvStore()),
+        );
+        addTearDown(liveActivityController.dispose);
+
+        final socksBackend = FakeSocksBackend();
+        final socksProxy = TunnSocksProxy(socksBackend);
+        final browserStorage = BrowserStorageRepository(MemoryKvStore());
+        late final SocksSyncCoordinator socksSyncCoordinator;
+        final browserWorkspace = BrowserWorkspaceController(
+          startProxy: () => socksSyncCoordinator.ensureProxy(),
+          socksProxy: socksProxy,
+          storage: browserStorage,
+        );
+        socksSyncCoordinator = SocksSyncCoordinator(
+          roomController: h.controller,
+          browserWorkspace: browserWorkspace,
+          socksProxy: socksProxy,
+        );
+        addTearDown(socksSyncCoordinator.dispose);
+        addTearDown(browserWorkspace.dispose);
+
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.noNetwork(),
+        );
+        addTearDown(workspace.dispose);
+
+        await mountAppShell(
+          tester,
+          roomController: h.controller,
+          workspaceController: workspace,
+          browserStorage: browserStorage,
+          deps: AppShellDeps(
+            controllers: AppShellControllers(
+              browserWorkspace: browserWorkspace,
+              socksSyncCoordinator: socksSyncCoordinator,
+            ),
+            socksProxy: socksProxy,
+            liveActivityController: liveActivityController,
+          ),
+        );
+
+        // Open a regular tab, an ephemeral tab, and start the SOCKS5 proxy.
+        await browserWorkspace.openUrl('laptop.tunn:3000', inNewTab: true);
+        browserWorkspace.openEphemeralTab(url: 'laptop.tunn:8080');
+        await browserWorkspace.ensureProxy();
+        expect(browserWorkspace.tabs, hasLength(1));
+        expect(browserWorkspace.ephemeralTabCount, 1);
+        expect(socksProxy.isRunning, isTrue);
+
+        // Navigate to Room tab and open a live terminal session (pushes TerminalPage).
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settleAppShell(tester, frames: 15);
+        await tester.tap(find.text('laptop'));
+        await settleAppShell(tester, frames: 15);
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(workspace.sessions, isNotEmpty);
+
+        // Deliver a pairing deep link while paired with TerminalPage open.
+        pushService.deepLinkController.add(_link);
+        await settleAppShell(tester, frames: 15);
+
+        // Confirmation dialog appears naming the current room.
+        expect(find.byType(AlertDialog), findsOneWidget);
+        expect(find.text('Switch rooms?'), findsOneWidget);
+        expect(find.textContaining('ab12'), findsOneWidget);
+        expect(h.sockets, isEmpty);
+
+        // Cancel leaves room, terminal session, pushed route, browser tabs, and SOCKS untouched.
+        await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+        await settleAppShell(tester, frames: 15);
+
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(h.sockets, isEmpty);
+        expect(h.controller.status, RoomStatus.ready);
+        expect(h.controller.room?.room, 'ab12');
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(workspace.sessions, isNotEmpty);
+        expect(browserWorkspace.tabs, hasLength(1));
+        expect(browserWorkspace.ephemeralTabCount, 1);
+        expect(socksProxy.isRunning, isTrue);
+
+        // Deliver the pairing deep link again and confirm.
+        pushService.deepLinkController.add(_link);
+        await settleAppShell(tester, frames: 15);
+        expect(find.byType(AlertDialog), findsOneWidget);
+
+        await tester.tap(find.widgetWithText(FilledButton, 'Switch room'));
+        await settleAppShell(tester, frames: 30);
+
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(workspace.sessions, isEmpty);
+        expect(browserWorkspace.tabs, isEmpty);
+        expect(browserWorkspace.ephemeralTabCount, 0);
+        expect(socksProxy.isRunning, isFalse);
+        expect(socksBackend.stoppedAddrs, isNotEmpty);
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(find.byType(OnboardingPage), findsOneWidget);
+        expect(h.controller.status, RoomStatus.needsSetup);
+        expect(h.controller.identity, initialIdentity);
+
+        final socket = h.sockets.single;
+        socket
+          ..challenge()
+          ..push({'type': 'pending', 'fingerprint': 'SHA256:newroomFP'});
+        await settleAppShell(tester, frames: 15);
+
+        expect(h.controller.pairingPhase, PairingPhase.pending);
+        expect(find.text('Waiting for approval in ssh tunn.sh…'), findsOneWidget);
+        expect(find.text('SHA256:newroomFP'), findsOneWidget);
+
+        h.controller.cancelPairing();
+        await settleAppShell(tester, frames: 5);
+      },
+    );
+
+    testWidgets(
+      'pairing failure after confirm displays pairingError on OnboardingPage with identity intact',
+      (tester) async {
+        final h = await _Harness.create(paired: true);
+        addTearDown(h.controller.dispose);
+        final initialIdentity = h.controller.identity;
+        expect(h.controller.status, RoomStatus.ready);
+
+        final pushService = FakePushService();
+        addTearDown(pushService.dispose);
+        final liveActivityController = LiveActivityController(
+          pushService: pushService,
+          relayClient: NoopPushRelayClient(),
+          roomController: h.controller,
+          preferences: KvLiveActivityPreferences(MemoryKvStore()),
+        );
+        addTearDown(liveActivityController.dispose);
+
+        await mountAppShell(
+          tester,
+          roomController: h.controller,
+          deps: AppShellDeps(
+            liveActivityController: liveActivityController,
+          ),
+        );
+
+        // Push TerminalPage before the pairing deep link arrives.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settleAppShell(tester, frames: 15);
+        await tester.tap(find.text('laptop'));
+        await settleAppShell(tester, frames: 15);
+        expect(find.byType(TerminalPage), findsOneWidget);
+
+        pushService.deepLinkController.add(_link);
+        await settleAppShell(tester, frames: 15);
+        await tester.tap(find.widgetWithText(FilledButton, 'Switch room'));
+        await settleAppShell(tester, frames: 30);
+
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(find.byType(OnboardingPage), findsOneWidget);
+
+        h.sockets.single
+          ..challenge()
+          ..push({
+            'type': 'error',
+            'code': 'pairing',
+            'error': 'pairing link expired or already used',
+          });
+        await settleAppShell(tester, frames: 15);
+
+        expect(find.byType(OnboardingPage), findsOneWidget);
+        expect(
+          find.text('Pairing link expired or already used'),
+          findsOneWidget,
+        );
+        expect(h.controller.status, RoomStatus.needsSetup);
+        expect(h.controller.room, isNull);
+        expect(h.controller.identity, initialIdentity);
       },
     );
   });
