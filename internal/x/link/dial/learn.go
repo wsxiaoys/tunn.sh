@@ -438,10 +438,10 @@ func (r *runner) startWarmLAN(ctx context.Context, cache *peerCache, key string)
 		return warmStart{}
 	}
 	r.resumeMode = e.Resume && !r.cfg.DisableResume
-	tlsx := pinTLSTicketCached(pub, r.directFlags(), tc)
+	flags := r.directFlags()
 	wctx, wcancel := context.WithCancel(ctx)
 	ch := make(chan *winner, 1)
-	go func() { ch <- r.ticketDirectRace(wctx, host, tlsx) }()
+	go func() { ch <- r.ticketDirectRace(wctx, host, pub, flags, tc) }()
 	return warmStart{
 		ch:     ch,
 		peer:   peer{cands: host, hostPub: pub, resume: e.Resume},

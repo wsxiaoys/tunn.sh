@@ -25,16 +25,22 @@ import (
 // when the handshake resumed (TLS.DidResume). A rotated key (rotate) makes a
 // previously valid ticket stop resuming.
 type warmSim struct {
-	port int
-	pc   net.PacketConn
-	tr   *quic.Transport
-	ln   *quic.EarlyListener
-	v3   *tls.Config
+	port   int
+	pc     net.PacketConn
+	tr     *quic.Transport
+	ln     *quic.EarlyListener
+	v3     *tls.Config
+	active atomic.Int32
 
 	once sync.Once
 }
 
 func startWarmSim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, backend func(net.Conn)) *warmSim {
+	t.Helper()
+	return startWarmSimOpts(t, key, ticketKey, true, backend)
+}
+
+func startWarmSimOpts(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, allow0RTT bool, backend func(net.Conn)) *warmSim {
 	t.Helper()
 	real := mustLoopback(t)
 	cert, err := selfSignedCert(key)
@@ -60,7 +66,7 @@ func startWarmSim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, back
 			}
 			return nil, errors.New("warm sim: no token or ticket in SNI")
 		},
-	}, &quic.Config{Allow0RTT: true})
+	}, &quic.Config{Allow0RTT: allow0RTT})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +94,11 @@ func (s *warmSim) accept(backend func(net.Conn)) {
 		if err != nil {
 			return
 		}
+		s.active.Add(1)
+		go func(conn *quic.Conn) {
+			<-conn.Context().Done()
+			s.active.Add(-1)
+		}(conn)
 		go func(conn *quic.Conn) {
 			state := conn.ConnectionState()
 			if _, _, ok := link.ParseDirectSNI(state.TLS.ServerName); !ok {
