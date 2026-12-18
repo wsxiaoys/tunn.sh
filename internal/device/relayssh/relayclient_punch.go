@@ -1,4 +1,4 @@
-package dial
+package relayssh
 
 import (
 	"context"
@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 
+	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
 )
 
@@ -19,12 +20,12 @@ import (
 // handle's Exchange. The exchange itself is issued over the connection's
 // multiplexed `signal` stream, falling back to a single-shot `punch <target>`
 // session on a relay that does not serve `signal`.
-func (c *RelayClient) StartPunch(ctx context.Context) (RelayPunch, error) {
+func (c *RelayClient) StartPunch(ctx context.Context) (dial.RelayPunch, error) {
 	sctx, cancel := context.WithCancel(ctx)
 	ap := &asyncPunch{cancel: cancel, ready: make(chan struct{})}
 	go func() {
 		_, err := c.connect(sctx)
-		var p RelayPunch
+		var p dial.RelayPunch
 		if err == nil {
 			p = &clientPunch{c: c, ctx: sctx}
 		}
@@ -49,7 +50,7 @@ type asyncPunch struct {
 	ready chan struct{}
 
 	mu       sync.Mutex
-	punch    RelayPunch
+	punch    dial.RelayPunch
 	err      error
 	closed   bool
 	finished bool
@@ -59,7 +60,7 @@ type asyncPunch struct {
 // waiting on it. When the handle was already closed while setup was still
 // running, the channel it produced is closed here, so an abandoned StartPunch
 // leaks no session.
-func (a *asyncPunch) finish(p RelayPunch, err error) {
+func (a *asyncPunch) finish(p dial.RelayPunch, err error) {
 	a.mu.Lock()
 	a.punch, a.err, a.finished = p, err, true
 	closeIt := a.closed && p != nil
@@ -120,7 +121,7 @@ func (p *clientPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
 	// connection its own budget while keeping caller p.ctx expiry distinct from
 	// an op timeout.
 	return withRelay(p.c, p.ctx, func(rc *relayConn) (proto.PunchResp, error) {
-		timeout := PunchTimeout
+		timeout := dial.PunchTimeout
 		if p.c.cfg.punchTimeout > 0 {
 			timeout = p.c.cfg.punchTimeout
 		}

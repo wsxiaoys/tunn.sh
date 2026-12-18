@@ -155,10 +155,15 @@ func TestDialDeps(t *testing.T) {
 	t.Parallel()
 	bad := []string{
 		"os/exec",
+		"golang.org/x/crypto/ssh",
 		"tunn.sh/internal/dialcli",
 		"tunn.sh/internal/selfupdate",
 		"tunn.sh/internal/skill",
 		"tunn.sh/internal/clientsync",
+		"tunn.sh/internal/ssh443",
+		"tunn.sh/internal/prefs",
+		"tunn.sh/internal/httprewrite",
+		"tunn.sh/internal/naming",
 	}
 	for _, d := range deps(t, "./internal/dial") {
 		for _, b := range bad {

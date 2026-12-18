@@ -26,6 +26,7 @@ import (
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/ssh443"
 )
 
 const (
@@ -377,7 +378,7 @@ func (t *Transport) baseArgsFor(goos string, batch bool, proxyCmd string) []stri
 	if batch {
 		args = append(args, "-o", "BatchMode=yes")
 	}
-	_, port := dial.SplitRelay(t.relay)
+	_, port := ssh443.SplitRelay(t.relay)
 	if port != "" && port != "22" {
 		args = append(args, "-p", port)
 	}
@@ -390,7 +391,7 @@ func (t *Transport) baseArgsFor(goos string, batch bool, proxyCmd string) []stri
 // opens a StreamSSHResume node stream and the node routes it without a preface
 // sniff.
 func (t *Transport) relayArgs(proxyCmd string) []string {
-	host, _ := dial.SplitRelay(t.relay)
+	host, _ := ssh443.SplitRelay(t.relay)
 	dest := t.target
 	if t.resumeFallback.Load() {
 		dest = proto.ResumeTargetPrefix + dest
@@ -420,7 +421,7 @@ func (t *Transport) ensureControlMasterFor(goos string, ctx context.Context) {
 		t.proxyMu.Unlock()
 
 		ctrlPath := t.controlPath()
-		host, port := dial.SplitRelay(t.relay)
+		host, port := ssh443.SplitRelay(t.relay)
 		run := func(op string) error {
 			pctx, cancel := context.WithTimeout(ctx, controlMasterProbeTimeout)
 			defer cancel()
@@ -449,7 +450,7 @@ func (t *Transport) ensureControlMasterFor(goos string, ctx context.Context) {
 // session's bytes to the node's StreamDiag, so a caller can run the
 // internal/diag protocol over it.
 func (t *Transport) diagArgs(proxyCmd string) []string {
-	host, _ := dial.SplitRelay(t.relay)
+	host, _ := ssh443.SplitRelay(t.relay)
 	return append(t.baseArgs(true, proxyCmd), host, "diag", t.target)
 }
 

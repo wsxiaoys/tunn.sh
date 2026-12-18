@@ -6,8 +6,6 @@ import (
 	"net"
 	"time"
 
-	"golang.org/x/crypto/ssh"
-
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/resume"
@@ -387,10 +385,10 @@ func (r *runner) finishFastRedial(ctx, dctx context.Context, w *winner, conn net
 // falling through to learn() + raceRedial() against the exact same relay.
 //   - context.DeadlineExceeded: dialCentralRelay already spent relaySetupTimeout
 //     waiting on the relay; running learn() would stack a second 5s stall.
-//   - *ssh.OpenChannelError / definitiveRefusal: the relay is reachable and
-//     explicitly refused the channel (e.g. "node is offline"), so punch over
-//     the same relay would return the same refusal; any local LAN path with a
-//     cached ticket was already raced via startRedialWarmLAN.
+//   - relay refusal (RelayRefused() bool) / definitiveRefusal: the relay is
+//     reachable and explicitly refused the channel (e.g. "node is offline"), so
+//     punch over the same relay would return the same refusal; any local LAN
+//     path with a cached ticket was already raced via startRedialWarmLAN.
 func fastRedialShouldFailFast(err error) bool {
 	if err == nil {
 		return false
@@ -398,8 +396,8 @@ func fastRedialShouldFailFast(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) || definitiveRefusal(err) {
 		return true
 	}
-	var oce *ssh.OpenChannelError
-	return errors.As(err, &oce)
+	var rr interface{ RelayRefused() bool }
+	return errors.As(err, &rr) && rr.RelayRefused()
 }
 
 // redialKnownDirect attempts a direct-only reconnect against r.lastPeer's

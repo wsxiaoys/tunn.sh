@@ -1,4 +1,4 @@
-package dial
+package relayssh
 
 import (
 	"bufio"
@@ -176,7 +176,7 @@ func relayExecWithHostKey(ctx context.Context, cfg RelayClientConfig, cmd string
 			}
 		}
 	}
-	return out, hostKey, err
+	return out, hostKey, wrapRelayRefusal(err)
 }
 
 // roomWatchMaxLine bounds a single `info --json --watch` snapshot line.
@@ -402,5 +402,5 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 		}
 		_, _, err = run()
 	}
-	return err
+	return wrapRelayRefusal(err)
 }

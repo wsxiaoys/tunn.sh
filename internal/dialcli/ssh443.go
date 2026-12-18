@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"tunn.sh/internal/dial"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/naming"
 	"tunn.sh/internal/ssh443"
@@ -23,7 +22,7 @@ const (
 	// ssh443ProbeTimeout bounds probeRelay22's sequential :22 reachability check
 	// when choosing a static ProxyCommand for OpenSSH (`ssh -W`, `ssh diag`,
 	// `ssh signal`). Unlike DialRelayHost's concurrent Happy Eyeballs race
-	// (dial.SSH443AutoHeadStart), an expired probe aborts :22 outright, so it
+	// (ssh443.SSH443AutoHeadStart), an expired probe aborts :22 outright, so it
 	// keeps enough headroom for high-RTT links without stalling 2s on a
 	// blackholed :22.
 	ssh443ProbeTimeout = 750 * time.Millisecond
@@ -48,18 +47,18 @@ type RelayHostConfig struct {
 // (honoring ctx cancellation) and falls back only when that direct connect
 // fails.
 func ssh443Proxy(ctx context.Context, relay string, sshCmd []string) (string, bool) {
-	mode := dial.SSH443Mode()
+	mode := ssh443.SSH443Mode()
 	if mode == "off" {
 		return "", false
 	}
-	url, ok := dial.SSH443URL(relay)
+	url, ok := ssh443.SSH443URL(relay)
 	if !ok {
 		return "", false
 	}
 	if mode == "auto" && probeRelay22(ctx, relay) {
 		return "", false
 	}
-	host, port := dial.SplitRelay(relay)
+	host, port := ssh443.SplitRelay(relay)
 	if port == "" {
 		port = "22"
 	}
@@ -84,7 +83,7 @@ func ssh443Proxy(ctx context.Context, relay string, sshCmd []string) (string, bo
 var probeRelay22 = defaultProbeRelay22
 
 func defaultProbeRelay22(ctx context.Context, relay string) bool {
-	host, port := dial.SplitRelay(relay)
+	host, port := ssh443.SplitRelay(relay)
 	if port == "" {
 		port = "22"
 	}
@@ -103,7 +102,7 @@ func defaultProbeRelay22(ctx context.Context, relay string) bool {
 // on `Host <relay>`, OpenSSH passes that resolved HostName as `%h`, so for a
 // non-`*.tunn` target we also check `ssh -G <relay>`'s resolved hostname.
 func IsRelayTarget(relay, target string, sshCmd []string) bool {
-	relayHost, _ := dial.SplitRelay(relay)
+	relayHost, _ := ssh443.SplitRelay(relay)
 	if relayHost == "" || target == "" {
 		return false
 	}
@@ -147,13 +146,13 @@ func resolveSSHHostname(sshCmd []string, host string) string {
 
 // DialRelayHost proxies OpenSSH's stdio directly to the relay's SSH service
 // (`Host <relay>` ProxyCommand): in auto mode it runs the shared Happy Eyeballs
-// race (dial.DialSSH443Auto, dial.SSH443AutoHeadStart) between direct TCP :22
+// race (dial.DialSSH443Auto, ssh443.SSH443AutoHeadStart) between direct TCP :22
 // and the relay's :443 WebSocket endpoint, returning the first live connection
 // and closing any late loser. In off mode it dials TCP directly; in always mode
 // it goes straight to :443. It does not start the resume engine or punch/signal
 // machinery.
 func DialRelayHost(ctx context.Context, cfg RelayHostConfig) error {
-	relayHost, relayPort := dial.SplitRelay(cfg.Relay)
+	relayHost, relayPort := ssh443.SplitRelay(cfg.Relay)
 	targetPort := cfg.Port
 	if targetPort == "" {
 		targetPort = relayPort
@@ -165,8 +164,8 @@ func DialRelayHost(ctx context.Context, cfg RelayHostConfig) error {
 	if dialHost == "" {
 		dialHost = relayHost
 	}
-	mode := dial.SSH443Mode()
-	wsURL, hasWS := dial.SSH443URL(net.JoinHostPort(relayHost, targetPort))
+	mode := ssh443.SSH443Mode()
+	wsURL, hasWS := ssh443.SSH443URL(net.JoinHostPort(relayHost, targetPort))
 
 	addr := net.JoinHostPort(dialHost, targetPort)
 	dialTCP := func(dctx context.Context) (net.Conn, error) {
@@ -194,7 +193,7 @@ func DialRelayHost(ctx context.Context, cfg RelayHostConfig) error {
 	case mode == "always":
 		conn, err = dialWS(ctx)
 	default:
-		conn, err = dial.DialSSH443Auto(ctx, dialTCP, dialWS)
+		conn, err = ssh443.DialSSH443Auto(ctx, dialTCP, dialWS)
 	}
 	if err != nil {
 		return err

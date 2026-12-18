@@ -1,4 +1,4 @@
-package dial
+package relayssh
 
 import (
 	"context"
@@ -15,6 +15,7 @@ import (
 	"tunn.sh/internal/edgehttp"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/store"
 )
 
@@ -44,8 +45,8 @@ func newSSH443RelayHarness(t *testing.T, mode, relayAddr string, dialTCP func(co
 	}))
 	t.Cleanup(webSrv.Close)
 
-	t.Setenv(dialSSH443Env, mode)
-	t.Setenv(dialSSH443URLEnv, "ws"+strings.TrimPrefix(webSrv.URL, "http"))
+	t.Setenv(ssh443.SSH443Env, mode)
+	t.Setenv(ssh443.SSH443URLEnv, "ws"+strings.TrimPrefix(webSrv.URL, "http"))
 
 	if relayAddr == "" {
 		relayAddr = fr.addr

@@ -1,4 +1,4 @@
-package dial
+package relayssh
 
 import (
 	"crypto/sha256"
@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/ssh443"
 )
 
 // This file adds the process-wide relay connection pool and the multiplexed
@@ -140,7 +142,7 @@ func hasUnkeyedHostKey(cfg RelayClientConfig) bool {
 // production pair on the default port) would key to two different entries and
 // miss the pool, paying a second cold handshake.
 func relayPoolKey(cfg RelayClientConfig) string {
-	host, port := splitRelay(cfg.Relay)
+	host, port := ssh443.SplitRelay(cfg.Relay)
 	if port == "" {
 		port = "22"
 	}

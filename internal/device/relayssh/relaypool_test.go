@@ -1,4 +1,4 @@
-package dial
+package relayssh
 
 import (
 	"bufio"
@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
 )
 
@@ -146,7 +147,7 @@ func writeExitStatus0(ch ssh.Channel) {
 	_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 }
 
-func assertStreamEcho(t *testing.T, rw duplex, msg string) {
+func assertStreamEcho(t *testing.T, rw dial.Duplex, msg string) {
 	t.Helper()
 	if _, err := rw.Write([]byte(msg)); err != nil {
 		t.Fatalf("stream.Write(%q): %v", msg, err)
@@ -3063,5 +3064,88 @@ func TestRoomWatchCancelOnStalledStdoutReleasesRef(t *testing.T) {
 	rc.mu.Unlock()
 	if refs != 0 {
 		t.Fatalf("activeRefs after RoomWatch cancel = %d, want 0", refs)
+	}
+}
+
+// TestRelayPoolRetireStalePoolCutoff proves that RelayClient.RetireStalePool:
+//  1. Retires a stale pooled relay connection for this client's key (created
+//     before the cutoff), closing it when idle.
+//  2. Leaves other pool keys untouched.
+//  3. Does NOT cancel in-flight relay dials started after the cutoff (so
+//     concurrent tabs coalesce onto one fresh dial).
+//  4. Does NOT retire a freshly dialed connection created after the cutoff on
+//     subsequent backoff retries in the same detach cycle.
+func TestRelayPoolRetireStalePoolCutoff(t *testing.T) {
+	t.Parallel()
+	pool := &RelayPool{}
+	defer pool.Close()
+
+	rcTransport := NewRelayClient(RelayClientConfig{
+		Relay:  "relay.example:22",
+		Target: "gpu.tunn",
+		Pool:   pool,
+	})
+	cutoff := time.Now()
+	staleCreated := cutoff.Add(-time.Minute)
+	staleRC := &relayConn{pool: pool, key: rcTransport.key, createdAt: staleCreated}
+	otherRC := &relayConn{pool: pool, key: "other-key", createdAt: staleCreated}
+	inflightCtx, inflightCancel := context.WithCancel(context.Background())
+	defer inflightCancel()
+	inflightCall := &dialCall{
+		done:      make(chan struct{}),
+		cancel:    inflightCancel,
+		startedAt: cutoff.Add(time.Second),
+	}
+	pool.mu.Lock()
+	pool.conns()[staleRC.key] = staleRC
+	pool.conns()[otherRC.key] = otherRC
+	pool.inflights()[rcTransport.key] = inflightCall
+	pool.mu.Unlock()
+
+	rcTransport.RetireStalePool(cutoff)
+
+	if pool.cached(staleRC.key) != nil {
+		t.Fatal("expected stale pooled conn for this key to be retired")
+	}
+	staleRC.mu.Lock()
+	staleRetired, staleClosed := staleRC.retired, staleRC.closed
+	staleRC.mu.Unlock()
+	if !staleRetired || !staleClosed {
+		t.Fatalf("stale idle pooled conn state: retired=%v closed=%v, want true/true", staleRetired, staleClosed)
+	}
+
+	// Other pool keys must remain untouched.
+	if pool.cached(otherRC.key) != otherRC {
+		t.Fatal("RetireStalePool unexpectedly retired another pool key's connection")
+	}
+	otherRC.mu.Lock()
+	otherRetired, otherClosed := otherRC.retired, otherRC.closed
+	otherRC.mu.Unlock()
+	if otherRetired || otherClosed {
+		t.Fatalf("other key pooled conn state: retired=%v closed=%v, want false/false", otherRetired, otherClosed)
+	}
+
+	// Fresh concurrent in-flight dial (started after cutoff) must NOT be cancelled.
+	if err := inflightCtx.Err(); err != nil {
+		t.Fatalf("RetireStalePool cancelled fresh concurrent in-flight relay dial: %v", err)
+	}
+
+	// A freshly dialed conn created after cutoff must survive subsequent
+	// RetireStalePool calls with the same cutoff.
+	freshRC := &relayConn{pool: pool, key: rcTransport.key, createdAt: cutoff.Add(time.Millisecond)}
+	pool.mu.Lock()
+	pool.conns()[freshRC.key] = freshRC
+	pool.mu.Unlock()
+
+	rcTransport.RetireStalePool(cutoff)
+
+	if pool.cached(freshRC.key) != freshRC {
+		t.Fatal("backoff retry retired a freshly dialed relay conn created after cutoff")
+	}
+	freshRC.mu.Lock()
+	freshRetired, freshClosed := freshRC.retired, freshRC.closed
+	freshRC.mu.Unlock()
+	if freshRetired || freshClosed {
+		t.Fatalf("fresh pooled conn state: retired=%v closed=%v, want false/false", freshRetired, freshClosed)
 	}
 }

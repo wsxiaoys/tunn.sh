@@ -19,9 +19,9 @@ import (
 
 	gossh "golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/dial"
 	"tunn.sh/internal/edgehttp"
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/store"
 )
 
@@ -505,7 +505,7 @@ func TestSSH443CLIAvoidsStaleCacheOnRoamRace(t *testing.T) {
 
 // TestDialRelayHostAutoBlackholed22FallsBackAtHeadStart verifies that in auto
 // mode on a silently blackholed :22, DialRelayHost starts :443 after
-// dial.SSH443AutoHeadStart (~250ms) rather than stalling for 2s, cancels the
+// ssh443.SSH443AutoHeadStart (~250ms) rather than stalling for 2s, cancels the
 // stalled :22 dial, and still prefers :22 when :22 answers promptly.
 func TestDialRelayHostAutoBlackholed22FallsBackAtHeadStart(t *testing.T) {
 	wsBackAddr := startEchoTCP(t, "ws443:")
@@ -515,7 +515,7 @@ func TestDialRelayHostAutoBlackholed22FallsBackAtHeadStart(t *testing.T) {
 	t.Setenv(dialSSH443URLEnv, wsURL)
 
 	// 1. Blackholed :22 (blocks until ctx.Done): must fall back to :443 in
-	// ~dial.SSH443AutoHeadStart (250ms), well below 1.2s (nowhere near 2s).
+	// ~ssh443.SSH443AutoHeadStart (250ms), well below 1.2s (nowhere near 2s).
 	tcpCanceled := make(chan struct{}, 1)
 	pr, pw := io.Pipe()
 	go func() { _, _ = io.WriteString(pw, "hello-blackhole\n") }()
@@ -543,8 +543,8 @@ func TestDialRelayHostAutoBlackholed22FallsBackAtHeadStart(t *testing.T) {
 	if out.String() != "ws443:hello-blackhole\n" {
 		t.Fatalf("output = %q, want %q", out.String(), "ws443:hello-blackhole\n")
 	}
-	if elapsed < dial.SSH443AutoHeadStart*3/4 || elapsed > 1200*time.Millisecond {
-		t.Fatalf("fallback elapsed = %v, want ~%v (well under 2s)", elapsed, dial.SSH443AutoHeadStart)
+	if elapsed < ssh443.SSH443AutoHeadStart*3/4 || elapsed > 1200*time.Millisecond {
+		t.Fatalf("fallback elapsed = %v, want ~%v (well under 2s)", elapsed, ssh443.SSH443AutoHeadStart)
 	}
 	select {
 	case <-tcpCanceled:

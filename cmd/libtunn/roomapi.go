@@ -13,7 +13,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/dial"
+	"tunn.sh/internal/device/relayssh"
 )
 
 // roomInfoTimeout bounds the relay's `info --json` exchange.
@@ -21,16 +21,16 @@ const roomInfoTimeout = 20 * time.Second
 
 // relayConfig parses the caller identity and relay pin the room-info path
 // shares with tunn_dial_start / tunn_socks_start.
-func relayConfig(relay, user, keyPEM, hostKeyLine string) (dial.RelayClientConfig, error) {
+func relayConfig(relay, user, keyPEM, hostKeyLine string) (relayssh.RelayClientConfig, error) {
 	signer, err := ssh.ParsePrivateKey([]byte(keyPEM))
 	if err != nil {
-		return dial.RelayClientConfig{}, err
+		return relayssh.RelayClientConfig{}, err
 	}
-	cfg := dial.RelayClientConfig{Relay: relay, User: user, Signer: signer}
+	cfg := relayssh.RelayClientConfig{Relay: relay, User: user, Signer: signer}
 	if hostKeyLine != "" {
 		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(hostKeyLine))
 		if err != nil {
-			return dial.RelayClientConfig{}, err
+			return relayssh.RelayClientConfig{}, err
 		}
 		cfg.HostKey = ssh.FixedHostKey(pub)
 		cfg.HostKeyPin = ssh.FingerprintSHA256(pub)
@@ -55,7 +55,7 @@ func roomInfo(relay, user, keyPEM, hostKeyLine string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), roomInfoTimeout)
 	defer cancel()
-	out, observedHostKey, err := dial.RoomInfoWithHostKey(ctx, cfg)
+	out, observedHostKey, err := relayssh.RoomInfoWithHostKey(ctx, cfg)
 	if err != nil {
 		return errorJSON(err)
 	}
@@ -85,7 +85,7 @@ func relayExec(relay, user, keyPEM, hostKeyLine, cmd string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), roomInfoTimeout)
 	defer cancel()
-	out, err := dial.RelayExec(ctx, cfg, cmd)
+	out, err := relayssh.RelayExec(ctx, cfg, cmd)
 	if err != nil {
 		return jsonString(map[string]any{"ok": false, "error": err.Error()})
 	}
@@ -96,13 +96,13 @@ func relayExec(relay, user, keyPEM, hostKeyLine, cmd string) string {
 // iOS background, or switching networks, does not stall on a half-open socket.
 // The next dial / room-info call dials fresh. It renders {"ok":true}.
 func relayReset() string {
-	dial.DefaultRelayPool().Reset()
+	relayssh.DefaultRelayPool().Reset()
 	return okJSON()
 }
 
 // roomWatchRunner is the underlying watch stream function; tests can swap it to
 // verify line framing and stop semantics without a live SSH relay.
-var roomWatchRunner = dial.RoomWatch
+var roomWatchRunner = relayssh.RoomWatch
 
 var (
 	watchMu      sync.Mutex

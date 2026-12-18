@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/natlab"
 	"tunn.sh/internal/proto"
@@ -872,38 +871,26 @@ func TestRedialEarlyWinnerDefersRouteReport(t *testing.T) {
 	}
 }
 
+type retireStaleStubTransport struct {
+	stubRelayTransport
+	mu      sync.Mutex
+	cutoffs []time.Time
+}
+
+func (s *retireStaleStubTransport) RetireStalePool(before time.Time) {
+	s.mu.Lock()
+	s.cutoffs = append(s.cutoffs, before)
+	s.mu.Unlock()
+}
+
 // TestRedialRebindsUDPAndRetiresStaleRelayPool proves that runner.redial:
 //  1. Always rebinds the UDP socket even when no Probe/netmon signal preceded it.
-//  2. Retires a stale pooled relay connection for this client's key (created
-//     before the detach cycle), closing it when idle.
-//  3. Leaves other pool keys untouched, does NOT cancel in-flight relay dials
-//     (so concurrent tabs coalesce onto one fresh dial), and does NOT retire a
-//     freshly dialed connection created after the detach cutoff on backoff retries.
+//  2. Calls RetireStalePool with a non-zero detach cutoff timestamp.
+//  3. Passes the same detach cutoff timestamp across subsequent backoff redials
+//     in the same detach cycle so freshly dialed relay connections survive.
 func TestRedialRebindsUDPAndRetiresStaleRelayPool(t *testing.T) {
 	t.Parallel()
-	pool := &RelayPool{}
-	defer pool.Close()
-
-	rcTransport := NewRelayClient(RelayClientConfig{
-		Relay:  "relay.example:22",
-		Target: "gpu.tunn",
-		Pool:   pool,
-	})
-	staleCreated := time.Now().Add(-time.Minute)
-	staleRC := &relayConn{pool: pool, key: rcTransport.key, createdAt: staleCreated}
-	otherRC := &relayConn{pool: pool, key: "other-key", createdAt: staleCreated}
-	inflightCtx, inflightCancel := context.WithCancel(context.Background())
-	defer inflightCancel()
-	inflightCall := &dialCall{
-		done:      make(chan struct{}),
-		cancel:    inflightCancel,
-		startedAt: time.Now().Add(time.Second),
-	}
-	pool.mu.Lock()
-	pool.conns()[staleRC.key] = staleRC
-	pool.conns()[otherRC.key] = otherRC
-	pool.inflights()[rcTransport.key] = inflightCall
-	pool.mu.Unlock()
+	tr := &retireStaleStubTransport{}
 
 	var sockCount atomic.Int32
 	newSocket := func() (net.PacketConn, error) {
@@ -930,7 +917,7 @@ func TestRedialRebindsUDPAndRetiresStaleRelayPool(t *testing.T) {
 				return peer{resume: true}, nil
 			},
 		},
-		transport:    rcTransport,
+		transport:    tr,
 		upgradeKick:  make(chan struct{}, 1),
 		udpTransport: udpTransport{newSocket: newSocket},
 	}
@@ -948,6 +935,7 @@ func TestRedialRebindsUDPAndRetiresStaleRelayPool(t *testing.T) {
 		t.Fatal("rebindNeeded unexpectedly true before redial")
 	}
 
+	beforeRedial := time.Now()
 	conn, err := r.redial(ctx)
 	if err != nil {
 		t.Fatalf("redial: %v", err)
@@ -957,54 +945,32 @@ func TestRedialRebindsUDPAndRetiresStaleRelayPool(t *testing.T) {
 	if got := sockCount.Load(); got != 2 {
 		t.Fatalf("sockCount after redial without Probe = %d, want 2 (UDP must always rebind)", got)
 	}
-	if pool.cached(staleRC.key) != nil {
-		t.Fatal("expected stale pooled conn for this key to be retired on redial")
+	tr.mu.Lock()
+	if len(tr.cutoffs) != 1 {
+		tr.mu.Unlock()
+		t.Fatalf("RetireStalePool calls = %d, want 1", len(tr.cutoffs))
 	}
-	staleRC.mu.Lock()
-	staleRetired, staleClosed := staleRC.retired, staleRC.closed
-	staleRC.mu.Unlock()
-	if !staleRetired || !staleClosed {
-		t.Fatalf("stale idle pooled conn state: retired=%v closed=%v, want true/true", staleRetired, staleClosed)
-	}
-
-	// Other pool keys must remain untouched.
-	if pool.cached(otherRC.key) != otherRC {
-		t.Fatal("redial unexpectedly retired another pool key's connection")
-	}
-	otherRC.mu.Lock()
-	otherRetired, otherClosed := otherRC.retired, otherRC.closed
-	otherRC.mu.Unlock()
-	if otherRetired || otherClosed {
-		t.Fatalf("other key pooled conn state: retired=%v closed=%v, want false/false", otherRetired, otherClosed)
+	firstCutoff := tr.cutoffs[0]
+	tr.mu.Unlock()
+	if firstCutoff.IsZero() || firstCutoff.Before(beforeRedial.Add(-time.Second)) {
+		t.Fatalf("first RetireStalePool cutoff = %v, want >= %v", firstCutoff, beforeRedial)
 	}
 
-	// Fresh concurrent in-flight dial (started after the detach cutoff) must
-	// NOT be cancelled.
-	if err := inflightCtx.Err(); err != nil {
-		t.Fatalf("redial cancelled fresh concurrent in-flight relay dial: %v", err)
-	}
-
-	// A freshly dialed conn created after the detach cutoff must survive
-	// subsequent backoff redials in the same detach cycle.
-	freshRC := &relayConn{pool: pool, key: rcTransport.key, createdAt: time.Now().Add(time.Millisecond)}
-	pool.mu.Lock()
-	pool.conns()[freshRC.key] = freshRC
-	pool.mu.Unlock()
-
+	// A second redial in the same detach cycle must pass the same cutoff so
+	// connections dialed after detach survive backoff retries.
 	conn2, err := r.redial(ctx)
 	if err != nil {
 		t.Fatalf("second redial in same detach cycle: %v", err)
 	}
 	defer conn2.Close()
 
-	if pool.cached(freshRC.key) != freshRC {
-		t.Fatal("backoff retry retired a freshly dialed relay conn created after detach")
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if len(tr.cutoffs) != 2 {
+		t.Fatalf("RetireStalePool calls after second redial = %d, want 2", len(tr.cutoffs))
 	}
-	freshRC.mu.Lock()
-	freshRetired, freshClosed := freshRC.retired, freshRC.closed
-	freshRC.mu.Unlock()
-	if freshRetired || freshClosed {
-		t.Fatalf("fresh pooled conn state: retired=%v closed=%v, want false/false", freshRetired, freshClosed)
+	if !tr.cutoffs[1].Equal(firstCutoff) {
+		t.Fatalf("second RetireStalePool cutoff = %v, want %v (same detach cycle)", tr.cutoffs[1], firstCutoff)
 	}
 }
 
@@ -1777,9 +1743,16 @@ func TestRedialFallsBackToLearnWhenCentralRelayFails(t *testing.T) {
 	}
 }
 
+type fakeRelayRefusalErr struct {
+	msg string
+}
+
+func (e *fakeRelayRefusalErr) Error() string      { return e.msg }
+func (e *fakeRelayRefusalErr) RelayRefused() bool { return true }
+
 // TestRedialFailFastOnRelayTimeoutOrRefusal verifies that when fastRedial's
 // central relay fails with a setup timeout (context.DeadlineExceeded) or an
-// explicit relay-level refusal (*ssh.OpenChannelError / definitiveRefusal),
+// explicit relay-level refusal (RelayRefused() bool / definitiveRefusal),
 // redialWithReason logs the failure and returns immediately to resume.Client
 // instead of stacking another 5s learn() against the same relay.
 func TestRedialFailFastOnRelayTimeoutOrRefusal(t *testing.T) {
@@ -1794,11 +1767,8 @@ func TestRedialFailFastOnRelayTimeoutOrRefusal(t *testing.T) {
 			err:  fmt.Errorf("dial relay: %w", context.DeadlineExceeded),
 		},
 		{
-			name: "node_offline_open_channel_error",
-			err: &ssh.OpenChannelError{
-				Reason:  ssh.ConnectionFailed,
-				Message: "node-3.tunn: node is offline for 3s",
-			},
+			name: "node_offline_relay_refused",
+			err:  &fakeRelayRefusalErr{msg: "node-3.tunn: node is offline for 3s"},
 		},
 		{
 			name: "definitive_refusal",
@@ -1863,8 +1833,8 @@ func TestRedialFailFastOnRelayTimeoutOrRefusal(t *testing.T) {
 }
 
 // TestRedialFailFastRecoversViaLastPeerDirectWithoutLearn verifies that when
-// fastRedial's central relay fails with context.DeadlineExceeded or
-// *ssh.OpenChannelError (e.g. node offline on relay) and r.lastPeer already has
+// fastRedial's central relay fails with context.DeadlineExceeded or a relay
+// refusal (e.g. node offline on relay) and r.lastPeer already has
 // reachable direct candidates (even without a cached TLS ticket), redial recovers
 // directly via r.lastPeer without calling learn() against the failing relay.
 func TestRedialFailFastRecoversViaLastPeerDirectWithoutLearn(t *testing.T) {
@@ -1879,11 +1849,8 @@ func TestRedialFailFastRecoversViaLastPeerDirectWithoutLearn(t *testing.T) {
 			err:  fmt.Errorf("dial relay: %w", context.DeadlineExceeded),
 		},
 		{
-			name: "node_offline_open_channel_error",
-			err: &ssh.OpenChannelError{
-				Reason:  ssh.ConnectionFailed,
-				Message: "node-3.tunn: node is offline for 3s",
-			},
+			name: "node_offline_relay_refused",
+			err:  &fakeRelayRefusalErr{msg: "node-3.tunn: node is offline for 3s"},
 		},
 	}
 
@@ -1975,10 +1942,7 @@ func TestRedialFailFastWithUnreachableLastPeerDoesNotDeadlock(t *testing.T) {
 	defer silentPC.Close()
 	silentPort := silentPC.LocalAddr().(*net.UDPAddr).Port
 
-	relayErr := &ssh.OpenChannelError{
-		Reason:  ssh.ConnectionFailed,
-		Message: "node-3.tunn: node is offline for 3s",
-	}
+	relayErr := &fakeRelayRefusalErr{msg: "node-3.tunn: node is offline for 3s"}
 	var learnCalls atomic.Int32
 	tr := &stubRelayTransport{
 		dialRelay: func(ctx context.Context) (duplex, error) {
