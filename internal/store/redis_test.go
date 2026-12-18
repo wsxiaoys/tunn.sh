@@ -614,6 +614,23 @@ func TestRedisEnrollNodeAtRev(t *testing.T) {
 	if res, _, _ := cache.Lookup(k4); res.Node.Restricted {
 		t.Fatalf("Cache.EnrollNodeAtRev set Restricted=true, want false")
 	}
+
+	// Verify EnrollNodeAtRevNamed through Cache.
+	r, _, err = cache.Room(room.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k5 := newKey(t)
+	n5, err := cache.EnrollNodeAtRevNamed(room.ID, r.Rev, k5, "rig-redis")
+	if err != nil || n5.Name != "rig-redis" {
+		t.Fatalf("Cache.EnrollNodeAtRevNamed = (%+v, %v), want rig-redis", n5, err)
+	}
+	if _, err := cache.EnrollNodeNamed(room.ID, newKey(t), "rig-redis"); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("Cache.EnrollNodeNamed(taken) = %v, want ErrNameTaken", err)
+	}
+	if _, err := cache.EnrollNodeNamed(room.ID, newKey(t), "BadName"); !errors.Is(err, ErrBadName) {
+		t.Fatalf("Cache.EnrollNodeNamed(bad) = %v, want ErrBadName", err)
+	}
 }
 
 func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {

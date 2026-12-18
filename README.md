@@ -13,8 +13,10 @@ key is the identity.
 # 1. on your computer: create a room and invite a node in the TUI
 ssh tunn.sh
 
-# 2. on the node: single static binary, outbound-only
+# 2. on the node: single static binary, outbound-only (add --name <name> to set the node name)
 ssh tunn.sh connect --code <code> | sh
+# or non-interactively with an enrollment ticket:
+# ssh tunn.sh connect --name <name> --ticket <ticket> | sh
 
 # 3. back on your computer: list nodes in your room
 ssh tunn.sh info
