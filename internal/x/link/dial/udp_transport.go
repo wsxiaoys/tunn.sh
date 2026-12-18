@@ -761,23 +761,28 @@ func (u *udpTransport) detectSTUNV6(ctx context.Context, primary string, seconda
 // v6Candidate turns an IPv6 STUN mapping into a caller srflx candidate, or nil
 // when the mapping is invalid or not a globally routable IPv6 address.
 func v6Candidate(mapped netip.AddrPort) *link.Candidate {
-	if !mapped.IsValid() {
+	if !mapped.IsValid() || !mapped.Addr().Unmap().Is6() {
 		return nil
 	}
-	ip := mapped.Addr().Unmap()
-	if !ip.Is6() || !netiface.IsPublic(ip) {
-		return nil
-	}
-	return &link.Candidate{Type: "srflx", Host: ip.String(), Port: int(mapped.Port())}
+	return cand.SRFLXCandidate(mapped)
 }
 
 // natCandidate turns a NAT verdict into the srflx candidate the caller offers
 // the node, or nil when no usable mapping was learned (no effective mapping,
 // or a symmetric NAT without a second same-host mapping to form a port-stride
 // pair).
+//
+// Unlike listener's srflxCandidate (which publishes long-lived room-wide WAN
+// candidates via cand.SRFLXCandidate) and v6Candidate (IPv6 has no NAT, so
+// ULA/link-local are already host candidates), natCandidate intentionally
+// retains valid non-public IPv4 mappings (RFC 1918, CGNAT 100.64/10, loopback):
+// a caller's srflx is ephemeral to one punch exchange, may be routable inside a
+// shared CGNAT or enterprise STUN boundary (listener's punch handler accepts
+// it), is needed for natCache hairpin comparison, and is exercised by loopback
+// STUN harnesses.
 func natCandidate(res stun.NATResult) *link.Candidate {
 	mapped := res.EffectiveMapped()
-	if !mapped.IsValid() {
+	if !mapped.IsValid() || mapped.Port() == 0 {
 		return nil
 	}
 	if res.Class == stun.NATSymmetric && !symmetricStridePair(res) {
@@ -789,7 +794,8 @@ func natCandidate(res stun.NATResult) *link.Candidate {
 // natAltCandidate returns the secondary dual-STUN mapping for a symmetric NAT
 // when both mappings share the same IP and differ in port, so the node can
 // predict the caller's next NAT port allocation. Returns nil for cone,
-// split-exit, or single-mapping results.
+// split-exit, or single-mapping results. Uses the same IPv4 address policy as
+// natCandidate so symmetric stride pairs stay consistent.
 func natAltCandidate(res stun.NATResult) *link.Candidate {
 	if res.Class != stun.NATSymmetric || !symmetricStridePair(res) {
 		return nil

@@ -370,6 +370,40 @@ void main() {
     });
   });
 
+  test(
+    'prepareTerminalSession marks expected blocked from explicit expectBlocked '
+    'even when the node snapshot has no blocked agent',
+    () async {
+      const node = RoomNode(
+        name: 'mac',
+        online: true,
+        agents: [
+          RoomAgent(
+            tab: 't1',
+            status: AgentStatus(state: AgentState.working),
+          ),
+        ],
+      );
+      final harness = await createCoordinator(nodes: const [node]);
+
+      final session = harness.coordinator.prepareTerminalSession(
+        node,
+        initialTabId: 't1',
+        expectBlocked: true,
+      );
+      expect(session.isExpectedBlockedTab, isTrue);
+      expect(session.effectiveActiveTabId, 't1');
+
+      final cleared = harness.coordinator.prepareTerminalSession(
+        node,
+        initialTabId: 't1',
+        expectBlocked: false,
+      );
+      expect(identical(cleared, session), isTrue);
+      expect(cleared.isExpectedBlockedTab, isFalse);
+    },
+  );
+
   test('prepareTerminalSession probes a live session whose resume link is down', () async {
     const onlineNode = RoomNode(name: 'mac', online: true);
     final route = ValueNotifier<TunnelRoute?>(

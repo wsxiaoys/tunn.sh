@@ -12,7 +12,9 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/diag"
+	"tunn.sh/internal/metrics"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/store"
 )
 
 // memPipe is a one-way, blocking, in-memory byte pipe: a Read waits until a
@@ -245,5 +247,94 @@ func TestCmdDiagTimeoutCleanup(t *testing.T) {
 	case <-tornDown:
 	case <-time.After(time.Second):
 		t.Fatal("the node's diag stream was not torn down on timeout")
+	}
+}
+
+func TestCmdDiagMetricsAndCallerLifecycle(t *testing.T) {
+	t.Parallel()
+
+	s, room, adminPK, sess := diagFixture(t, []string{proto.StreamSSH, proto.StreamDiag})
+	s.metrics = metrics.New("")
+	s.callers = newCallerSessions(s.Mesh.Store)
+	serveDiagNode(sess)
+
+	// 1. Error paths record diag signal metrics (offline, denied).
+	if _, err := s.Mesh.AddNode(room, testKey(t), "cpu"); err != nil {
+		t.Fatal(err)
+	}
+	errCaller := &diagSession{pk: adminPK, r: newMemPipe(), w: newMemPipe()}
+	if code := s.cmdDiag(errCaller, []string{"cpu"}); code == 0 {
+		t.Fatal("diag of offline node succeeded")
+	}
+	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "diag", "result": "offline"}); got != 1 {
+		t.Fatalf("tunn_signal_total{diag,offline} = %v, want 1", got)
+	}
+
+	strangerPK, _ := sessionKeyPair(t)
+	stranger := &diagSession{pk: strangerPK, r: newMemPipe(), w: newMemPipe()}
+	if code := s.cmdDiag(stranger, []string{"gpu"}); code == 0 {
+		t.Fatal("diag by stranger succeeded")
+	}
+	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "diag", "result": "denied"}); got != 1 {
+		t.Fatalf("tunn_signal_total{diag,denied} = %v, want 1", got)
+	}
+
+	// 2. Active diag session registers in s.callers, completes cleanly on Bye,
+	//    unregisters, and records result="ok".
+	toSrv, srvToTest := newMemPipe(), newMemPipe()
+	defer toSrv.Close()
+	defer srvToTest.Close()
+	caller := &diagSession{pk: adminPK, r: toSrv, w: srvToTest}
+	done := make(chan int, 1)
+	go func() { done <- s.cmdDiag(caller, []string{"gpu"}) }()
+
+	waitFor(t, "diag caller registered", func() bool { return s.callers.Count() == 1 })
+	client := diag.NewConn(duplex{Reader: srvToTest, Writer: toSrv})
+	if _, err := client.Ping([]byte("ok")); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+	if err := client.Bye(); err != nil {
+		t.Fatalf("bye: %v", err)
+	}
+	select {
+	case c := <-done:
+		if c != 0 {
+			t.Fatalf("cmdDiag = %d, want 0", c)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cmdDiag did not return after bye")
+	}
+	if got := s.callers.Count(); got != 0 {
+		t.Fatalf("s.callers.Count() after bye = %d, want 0", got)
+	}
+	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "diag", "result": "ok"}); got != 1 {
+		t.Fatalf("tunn_signal_total{diag,ok} = %v, want 1", got)
+	}
+
+	// 3. Revoking a caller tears down its in-flight diag session via s.callers.recheck.
+	devPK, devKey := sessionKeyPair(t)
+	if _, err := s.Mesh.AddDevice(room, devKey, "phone", store.KindApp); err != nil {
+		t.Fatal(err)
+	}
+	toSrv2, srvToTest2 := newMemPipe(), newMemPipe()
+	defer toSrv2.Close()
+	defer srvToTest2.Close()
+	devCaller := &diagSession{pk: devPK, r: toSrv2, w: srvToTest2}
+	done2 := make(chan int, 1)
+	go func() { done2 <- s.cmdDiag(devCaller, []string{"gpu"}) }()
+
+	waitFor(t, "second diag caller registered", func() bool { return s.callers.Count() == 1 })
+	if err := s.Mesh.RemoveDevice(room, "phone"); err != nil {
+		t.Fatal(err)
+	}
+	s.callers.recheck(room)
+
+	select {
+	case <-done2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cmdDiag did not terminate when caller was revoked")
+	}
+	if got := s.callers.Count(); got != 0 {
+		t.Fatalf("s.callers.Count() after revocation = %d, want 0", got)
 	}
 }

@@ -1,6 +1,6 @@
 // Package cand provides shared candidate transformations (RFC 6052 NAT64
-// synthesis and IPv6 routability filtering) used by both internal/x/link/dial and
-// internal/x/link/listener.
+// synthesis, srflx public-address filtering, and IPv6 routability filtering)
+// used by both internal/x/link/dial and internal/x/link/listener.
 package cand
 
 import (
@@ -9,6 +9,22 @@ import (
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
+
+// SRFLXCandidate builds a server-reflexive candidate from a STUN mapping, or
+// returns nil when mapped is invalid, has a zero port, or is not a globally
+// routable public address (loopback, link-local, RFC 1918 private, CGNAT, ULA,
+// etc.). Shared by dial and listener so IPv4 and IPv6 srflx filtering stay
+// symmetric.
+func SRFLXCandidate(mapped netip.AddrPort) *link.Candidate {
+	if !mapped.IsValid() || mapped.Port() == 0 {
+		return nil
+	}
+	ip := mapped.Addr().Unmap()
+	if !netiface.IsPublic(ip) {
+		return nil
+	}
+	return &link.Candidate{Type: "srflx", Host: ip.String(), Port: int(mapped.Port())}
+}
 
 // SynthesizeNAT64 appends RFC 6052 NAT64-synthesized IPv6 candidates for
 // remote public IPv4 candidates when the local host has no IPv4 route and

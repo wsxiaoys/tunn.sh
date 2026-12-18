@@ -9,6 +9,18 @@ import org.junit.Test
 class TunnBrowserPoliciesTest {
 
     @Test
+    fun isValidLoadUrlMatchesIosBadUrlValidation() {
+        assertTrue(TunnBrowserPolicies.isValidLoadUrl("http://laptop.tunn:8080"))
+        assertTrue(TunnBrowserPolicies.isValidLoadUrl("https://example.com/path?a=1#frag"))
+        assertTrue(TunnBrowserPolicies.isValidLoadUrl("about:blank"))
+        assertFalse(TunnBrowserPolicies.isValidLoadUrl(""))
+        assertFalse(TunnBrowserPolicies.isValidLoadUrl("   "))
+        assertFalse(TunnBrowserPolicies.isValidLoadUrl("http://"))
+        assertFalse(TunnBrowserPolicies.isValidLoadUrl("https://example.com/a b"))
+        assertFalse(TunnBrowserPolicies.isValidLoadUrl("no-scheme"))
+    }
+
+    @Test
     fun isLocalProxyHostMatchesBareHostAndHostWithPort() {
         assertTrue(TunnBrowserPolicies.isLocalProxyHost("127.0.0.1", "127.0.0.1", 8080))
         assertTrue(TunnBrowserPolicies.isLocalProxyHost("127.0.0.1:8080", "127.0.0.1", 8080))

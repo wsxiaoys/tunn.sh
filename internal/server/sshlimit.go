@@ -37,6 +37,14 @@ const (
 	defaultRoomCreateRateGlobal  = rate.Limit(30.0 / 60.0) // 30/minute (1 every 2s)
 	defaultRoomCreateBurstGlobal = 30
 	defaultRoomCreateMaxIPs      = 16384
+
+	// In-memory rate limits for stateless enrollment ticket attempts in
+	// cmdTicket().
+	defaultTicketRatePerIP   = rate.Limit(20.0 / 60.0) // 20/minute per IP bucket
+	defaultTicketBurstPerIP  = 20
+	defaultTicketRateGlobal  = rate.Limit(120.0 / 60.0) // 120/minute per edge
+	defaultTicketBurstGlobal = 120
+	defaultTicketMaxIPs      = 16384
 )
 
 // ipBucket converts a net.Addr into a rate-limiting prefix:
@@ -470,6 +478,16 @@ func defaultRoomCreateLimiter() *roomCreateLimiter {
 		rateGlobal:  rate.Every(2 * time.Second),
 		burstGlobal: defaultRoomCreateBurstGlobal,
 		maxEntries:  defaultRoomCreateMaxIPs,
+	})
+}
+
+func defaultTicketLimiter() *roomCreateLimiter {
+	return newRoomCreateLimiter(roomCreateLimitConfig{
+		ratePerIP:   defaultTicketRatePerIP,
+		burstPerIP:  defaultTicketBurstPerIP,
+		rateGlobal:  defaultTicketRateGlobal,
+		burstGlobal: defaultTicketBurstGlobal,
+		maxEntries:  defaultTicketMaxIPs,
 	})
 }
 
