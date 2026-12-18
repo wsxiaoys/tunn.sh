@@ -157,7 +157,7 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		return 0
 	case ok && res.IsNode() && hasJoin:
 		// Already a node in a room: refuse --code/--ticket without consuming it.
-		fmt.Fprint(sess, alreadyNodeScript(s.Public, res.Room.ID, res.Name()))
+		fmt.Fprint(sess, alreadyNodeScript(s.Public, res.Room.ID, res.Node.Name))
 		return 0
 	case ok && res.IsDevice() && res.Device.Kind == store.KindSSH && !hasJoin:
 		// An ssh device is the room owner's key: it already manages the room

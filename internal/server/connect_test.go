@@ -692,3 +692,54 @@ func TestConnectSSHDeviceSelfEnrollWithName(t *testing.T) {
 		t.Fatalf("after self-enroll Lookup = (%+v, ok=%v, err=%v), want node named my-box", lr, ok, err)
 	}
 }
+
+// A room-owner SSH device that self-enrolled as a node with --name <chosen>
+// gets the chosen node name (not the stale device name) in the already-node
+// refusal script when it later runs `connect --code`.
+func TestConnectSSHDeviceAlreadyNodeRefusalShowsNodeName(t *testing.T) {
+	t.Parallel()
+	h := newConnectHarness(t)
+
+	before, ok, err := h.s.Mesh.Store.Lookup(h.adminKey)
+	if err != nil || !ok || !before.IsDevice() {
+		t.Fatalf("initial admin Lookup = (%+v, ok=%v, err=%v), want ssh device", before, ok, err)
+	}
+	devName := before.Device.Name
+	chosenName := "custom-node"
+	if devName == chosenName {
+		t.Fatalf("unexpected collision with device default name %q", devName)
+	}
+
+	c := dialSSH(t, h.addr, h.adminSigner)
+
+	// Self-enroll with an explicit node name different from the device name.
+	out, stderr, code := runSSH(t, c, "connect --name "+chosenName)
+	if code != 0 || stderr != "" || !strings.Contains(out, `exec "$bin" connect --relay`) {
+		t.Fatalf("device self-enroll --name = (code=%d, stderr=%q, out=%q)", code, stderr, out)
+	}
+	lr, ok, err := h.s.Mesh.Store.Lookup(h.adminKey)
+	if err != nil || !ok || !lr.IsNode() || lr.Node.Name != chosenName {
+		t.Fatalf("after self-enroll Lookup = (%+v, ok=%v, err=%v), want node named %q", lr, ok, err, chosenName)
+	}
+
+	// Running `connect --code` must refuse and display the node name, not the device name.
+	link := h.s.Pair.Create(h.room.ID, pair.KindNode)
+	t.Cleanup(link.Cancel)
+
+	out, stderr, code = runSSH(t, c, "connect --code "+link.Secret)
+	if code != 0 || stderr != "" {
+		t.Fatalf("connect --code exit = %d, stderr %q, stdout:\n%s", code, stderr, out)
+	}
+	if !strings.Contains(out, h.room.ID) || !strings.Contains(out, chosenName) {
+		t.Fatalf("alreadyNodeScript missing room %q or node name %q:\n%s", h.room.ID, chosenName, out)
+	}
+	if strings.Contains(out, devName) {
+		t.Fatalf("alreadyNodeScript leaked stale device name %q instead of node name %q:\n%s", devName, chosenName, out)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(out), "exit 1") {
+		t.Fatalf("expected script ending with exit 1, got:\n%s", out)
+	}
+	if _, pending := link.Pending(); pending || link.Done() {
+		t.Fatalf("invite link should be untouched after refusal: pending=%v done=%v", pending, link.Done())
+	}
+}
