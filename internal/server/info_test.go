@@ -670,56 +670,41 @@ func TestCmdInfoWatch(t *testing.T) {
 	}
 }
 
-func TestClientLabelAndBuildInfoClient(t *testing.T) {
+func TestBuildInfoClient(t *testing.T) {
 	t.Parallel()
 	const shaA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	const shaB = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 	cases := []struct {
-		name      string
-		node      mesh.NodeInfo
-		wantLabel string
-		wantNil   bool
+		name    string
+		node    mesh.NodeInfo
+		wantNil bool
 	}{
 		{
-			name:      "nil_client",
-			node:      mesh.NodeInfo{Client: nil},
-			wantLabel: "-",
-			wantNil:   true,
+			name:    "nil_client",
+			node:    mesh.NodeInfo{Client: nil},
+			wantNil: true,
 		},
 		{
-			name:      "empty_client",
-			node:      mesh.NodeInfo{Client: &proto.ClientBuild{}},
-			wantLabel: "-",
-			wantNil:   true,
+			name:    "empty_client",
+			node:    mesh.NodeInfo{Client: &proto.ClientBuild{}},
+			wantNil: true,
 		},
 		{
 			name: "with_commit",
 			node: mesh.NodeInfo{
 				Client: &proto.ClientBuild{Commit: "c3ce62f339ca", SHA256: shaA},
 			},
-			wantLabel: "c3ce62f339ca",
 		},
 		{
-			name: "no_commit_falls_back_to_sha256_prefix",
+			name: "no_commit_with_sha256",
 			node: mesh.NodeInfo{
 				Client: &proto.ClientBuild{SHA256: shaB},
 			},
-			wantLabel: "fedcba987654",
-		},
-		{
-			name: "no_commit_short_sha256",
-			node: mesh.NodeInfo{
-				Client: &proto.ClientBuild{SHA256: "abc123"},
-			},
-			wantLabel: "abc123",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := clientLabel(tc.node); got != tc.wantLabel {
-				t.Errorf("clientLabel() = %q, want %q", got, tc.wantLabel)
-			}
 			ic := buildInfoClient(tc.node)
 			if tc.wantNil && ic != nil {
 				t.Errorf("buildInfoClient() = %+v, want nil", ic)
@@ -762,11 +747,11 @@ func TestWriteInfoAndJSONClientBuild(t *testing.T) {
 	s.writeInfo(&b, room, adminMe, online)
 	want := `room amber-fox-42 · you are admin (3/4 online)
 
-box-a   linux/amd64    c3ce62f339ca      ssh box-a.tunn
+box-a   linux/amd64       ssh box-a.tunn
 
-box-b   linux/amd64    fedcba987654      ssh box-b.tunn
+box-b   linux/amd64       ssh box-b.tunn
 
-box-c   darwin/arm64   -                 ssh box-c.tunn
+box-c   darwin/arm64      ssh box-c.tunn
 
 box-d   offline
 `

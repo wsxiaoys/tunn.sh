@@ -302,13 +302,9 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, 
 	jump := s.Public.Jump()
 	nodes := infoNodes(room, me)
 	onCount := 0
-	hasClient := false
 	for _, m := range nodes {
-		if node, ok := on[m.Key]; ok {
+		if _, ok := on[m.Key]; ok {
 			onCount++
-			if clientLabel(node) != "-" {
-				hasClient = true
-			}
 		}
 	}
 	if len(nodes) == 0 {
@@ -329,10 +325,10 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, 
 	} else {
 		fmt.Fprintf(w, "room %s · you are %s · nodes you can reach (%d/%d online)\n\n", room.ID, me.Name(), onCount, len(nodes))
 	}
-	nameW, statusW, netW, buildW := 0, 0, 0, 0
+	nameW, statusW, netW := 0, 0, 0
 	maxNote := 0
 	type row struct {
-		name, status, net, build, note, cmd string
+		name, status, net, note, cmd string
 	}
 	rows := make([]row, 0, len(nodes))
 	for _, m := range nodes {
@@ -340,9 +336,6 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, 
 		if node, ok := on[m.Key]; ok {
 			r.status = orDash(node.Platform)
 			r.net = netLabel(node)
-			if hasClient {
-				r.build = clientLabel(node)
-			}
 			r.cmd = mesh.JumpCmd(m.Name)
 		} else {
 			r.status = "offline"
@@ -351,7 +344,6 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, 
 		nameW = max(nameW, utf8.RuneCountInString(r.name))
 		statusW = max(statusW, utf8.RuneCountInString(r.status))
 		netW = max(netW, utf8.RuneCountInString(r.net))
-		buildW = max(buildW, utf8.RuneCountInString(r.build))
 		maxNote = max(maxNote, utf8.RuneCountInString(r.note))
 	}
 	// Short notes stay as an inline column (dense and scannable); a long note
@@ -368,9 +360,6 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, 
 		if netW > 0 {
 			indent += netW + 3
 		}
-		if buildW > 0 {
-			indent += buildW + 3
-		}
 		for i, r := range rows {
 			if i > 0 {
 				fmt.Fprintln(w)
@@ -382,9 +371,6 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, 
 			line := padRight(r.name, nameW) + "   " + padRight(r.status, statusW) + "   "
 			if netW > 0 {
 				line += padRight(r.net, netW) + "   "
-			}
-			if buildW > 0 {
-				line += padRight(r.build, buildW) + "   "
 			}
 			if r.cmd != "" {
 				line += padRight(segs[0], noteW) + "   " + r.cmd
@@ -405,9 +391,6 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, 
 		line := padRight(r.name, nameW) + "   " + padRight(r.status, statusW)
 		if netW > 0 {
 			line += "   " + padRight(r.net, netW)
-		}
-		if buildW > 0 {
-			line += "   " + padRight(r.build, buildW)
 		}
 		if r.cmd != "" {
 			line += "   " + r.cmd
@@ -449,26 +432,6 @@ func buildInfoClient(n mesh.NodeInfo) *infoClient {
 		Commit:  n.Client.Commit,
 		SHA256:  n.Client.SHA256,
 	}
-}
-
-// clientLabel renders a compact build cell for an online node: its commit, or
-// the first 12 chars of sha256 when commit is empty. A node that reported
-// neither renders "-".
-func clientLabel(n mesh.NodeInfo) string {
-	if n.Client == nil {
-		return "-"
-	}
-	id := n.Client.Commit
-	if id == "" {
-		id = n.Client.SHA256
-		if len(id) > 12 {
-			id = id[:12]
-		}
-	}
-	if id == "" {
-		return "-"
-	}
-	return id
 }
 
 // formatUptime renders a duration tersely for the net column: sub-minute as
