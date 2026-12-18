@@ -463,12 +463,26 @@ func (cfg SignalProxyConfig) ensureDir() (string, error) {
 	return dir, nil
 }
 
+func (cfg SignalProxyConfig) resolvedSSH() []string {
+	if len(cfg.SSH) > 0 {
+		return cfg.SSH
+	}
+	return signalSSHCmd()
+}
+
+func (cfg SignalProxyConfig) client() signalClient {
+	return signalClient{
+		runtimeDir: cfg.runtimeDir,
+		sshCmd:     cfg.resolvedSSH(),
+	}
+}
+
 func (cfg SignalProxyConfig) socketPath() string {
-	return filepath.Join(cfg.dir(), "signal-"+signalKey(cfg.Relay)+".sock")
+	return cfg.client().socketPath(cfg.Relay)
 }
 
 func (cfg SignalProxyConfig) lockPath() string {
-	return filepath.Join(cfg.dir(), "signal-"+signalKey(cfg.Relay)+".lock")
+	return cfg.client().lockPath(cfg.Relay)
 }
 
 func (cfg SignalProxyConfig) effectiveReconnectDelay() time.Duration {
@@ -629,13 +643,7 @@ type signalUpstream interface {
 // startSignalUpstream starts the persistent `ssh -T <relay> signal` child and
 // returns it with its stdio as the upstream.
 func startSignalUpstream(ctx context.Context, cfg SignalProxyConfig) (*exec.Cmd, signalUpstream, error) {
-	sshCmd := cfg.SSH
-	if len(sshCmd) == 0 {
-		sshCmd = strings.Fields(os.Getenv("TUNN_SSH"))
-	}
-	if len(sshCmd) == 0 {
-		sshCmd = []string{"ssh"}
-	}
+	sshCmd := cfg.resolvedSSH()
 	proxyCmd := ""
 	if !cfg.disableSSH443 {
 		if pc, ok := ssh443Proxy(ctx, cfg.Relay, sshCmd); ok {

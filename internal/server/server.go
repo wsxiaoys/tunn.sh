@@ -538,9 +538,20 @@ func (s *Server) sshConnCallback(_ ssh.Context, conn net.Conn) net.Conn {
 // HandleConn serves an SSH connection directly (e.g. from edgehttp's :443
 // WebSocket upgrade) without an intermediate loopback TCP socket.
 func (s *Server) HandleConn(conn net.Conn) {
+	ent, ok := s.sshLimiter.admitAll(conn.RemoteAddr())
+	if !ok {
+		s.metrics.IncSSHConnRejected("sshlimit")
+		_ = conn.Close()
+		return
+	}
 	s.metrics.IncSSHConnsActive("ws443")
-	defer s.metrics.DecSSHConnsActive("ws443")
-	s.SSH.HandleConn(conn)
+	s.SSH.HandleConn(&trackedConn{
+		Conn:        conn,
+		limiter:     s.sshLimiter,
+		metrics:     s.metrics,
+		entry:       ent,
+		activeLabel: "ws443",
+	})
 }
 
 // PairLink is the pairing URL for secret: the page's root with the secret

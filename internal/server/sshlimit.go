@@ -286,8 +286,9 @@ func (l *sshConnLimiter) releaseIPOnly(ent *sshIPEntry) {
 // sshConnLimiter and releases it exactly once on Close.
 type trackedConn struct {
 	net.Conn
-	limiter *sshConnLimiter
-	metrics *metrics.Metrics
+	limiter     *sshConnLimiter
+	metrics     *metrics.Metrics
+	activeLabel string // defaults to "tcp22" when empty
 
 	mu         sync.Mutex
 	entry      *sshIPEntry
@@ -337,7 +338,11 @@ func (c *trackedConn) Close() error {
 		c.entry = nil
 		c.mu.Unlock()
 		c.limiter.release(ent)
-		c.metrics.DecSSHConnsActive("tcp22")
+		label := c.activeLabel
+		if label == "" {
+			label = "tcp22"
+		}
+		c.metrics.DecSSHConnsActive(label)
 		err = c.Conn.Close()
 	})
 	return err

@@ -483,7 +483,11 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	defer sigCancel()
 	sigErr := make(chan error, 1)
 	go func() {
-		sigErr <- upRunSignal(sigCtx, cli.SignalProxyConfig{Relay: cfg.Relay, Log: logWriter})
+		sigErr <- upRunSignal(sigCtx, cli.SignalProxyConfig{
+			Relay: cfg.Relay,
+			SSH:   strings.Fields(os.Getenv("TUNN_SSH")),
+			Log:   logWriter,
+		})
 	}()
 
 	exitCode := 0

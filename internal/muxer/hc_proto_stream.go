@@ -12,8 +12,8 @@ import (
 )
 
 // hcStream is an in-process bidirectional terminal stream attached to one hc
-// terminal via framed `terminal.attach`. It implements ProtoStream, protoUnit,
-// protoPixelResizer, and protoFocuser.
+// terminal via framed `terminal.attach`. It implements ProtoStream, ProtoUnit,
+// ProtoPixelResizer, ProtoFocuser, and ProtoContextFocuser.
 type hcStream struct {
 	conn       *hcConn
 	channel    uint32
@@ -442,14 +442,44 @@ func (s *hcStream) ResizePixels(cols, rows, cellW, cellH uint16) error {
 	return nil
 }
 
-// Focus implements protoFocuser by sending FOCUS([1]) on the attach channel.
-func (s *hcStream) Focus() error {
-	return s.conn.SendFrame(s.channel, hcFrameFocus, []byte{1})
+// hcFocusTimeout bounds Focus/Blur frame writes so a stuck herdr-core socket
+// cannot wedge the sequential control loop.
+var hcFocusTimeout = 3 * time.Second
+
+var _ ProtoContextFocuser = (*hcStream)(nil)
+
+// FocusContext implements ProtoContextFocuser by sending FOCUS([1]) on the
+// attach channel within ctx's deadline.
+func (s *hcStream) FocusContext(ctx context.Context) error {
+	if s.conn == nil {
+		return nil
+	}
+	return s.conn.SendFrameContext(ctx, s.channel, hcFrameFocus, []byte{1})
 }
 
-// Blur implements protoFocuser by sending FOCUS([0]) on the attach channel.
+// Focus implements ProtoFocuser by sending FOCUS([1]) on the attach channel,
+// bounded by hcFocusTimeout.
+func (s *hcStream) Focus() error {
+	ctx, cancel := context.WithTimeout(context.Background(), hcFocusTimeout)
+	defer cancel()
+	return s.FocusContext(ctx)
+}
+
+// BlurContext implements ProtoContextFocuser by sending FOCUS([0]) on the
+// attach channel within ctx's deadline.
+func (s *hcStream) BlurContext(ctx context.Context) error {
+	if s.conn == nil {
+		return nil
+	}
+	return s.conn.SendFrameContext(ctx, s.channel, hcFrameFocus, []byte{0})
+}
+
+// Blur implements ProtoFocuser by sending FOCUS([0]) on the attach channel,
+// bounded by hcFocusTimeout.
 func (s *hcStream) Blur() error {
-	return s.conn.SendFrame(s.channel, hcFrameFocus, []byte{0})
+	ctx, cancel := context.WithTimeout(context.Background(), hcFocusTimeout)
+	defer cancel()
+	return s.BlurContext(ctx)
 }
 
 // ReleaseSize implements ProtoSizeReleaser: re-enables keep-size mode, syncs

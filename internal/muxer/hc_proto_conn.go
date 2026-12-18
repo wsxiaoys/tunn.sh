@@ -374,6 +374,39 @@ func (c *hcConn) SendFrame(channel uint32, kind uint8, payload []byte) error {
 	return hcWriteFrame(c.conn, channel, kind, payload)
 }
 
+// SendFrameContext writes one framed message with serialized write access,
+// bounding the write by ctx. If ctx expires or is cancelled while waiting for
+// the write lock or while writing, it closes the underlying connection to
+// unblock the write without risking a half-written frame on the wire, and
+// returns ctx.Err().
+func (c *hcConn) SendFrameContext(ctx context.Context, channel uint32, kind uint8, payload []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.conn == nil {
+		return net.ErrClosed
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = c.conn.Close()
+	})
+	defer stop()
+
+	c.writeMu.Lock()
+	if err := ctx.Err(); err != nil {
+		c.writeMu.Unlock()
+		return err
+	}
+	err := hcWriteFrame(c.conn, channel, kind, payload)
+	c.writeMu.Unlock()
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
 // SendCredit writes a 4-byte little-endian CREDIT frame on channel.
 func (c *hcConn) SendCredit(channel uint32, n uint32) error {
 	if n == 0 {

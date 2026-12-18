@@ -254,6 +254,22 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 	if p.udp.quicTransport() == nil {
 		return nil, errors.New("no direct transport")
 	}
+	if tg.TicketOnly && !tg.relay {
+		if tg.HostKey == "" {
+			return nil, errors.New("no direct transport")
+		}
+		pub, err := parseHostKey(tg.HostKey)
+		if err != nil {
+			return nil, fmt.Errorf("host key: %w", err)
+		}
+		dctx, cancel := context.WithTimeout(ctx, tg.Timeout)
+		defer cancel()
+		pipe, err := warmTicketDial(dctx, &p.udp, tg.Candidate, pub, tg.Flags, p.ticketCacheFor(pub), tg.Allow0RTT, 0)
+		if err != nil {
+			return nil, wrapDialError(ctx, dctx, phaseConnect, false, "", err)
+		}
+		return p.verifyProbePipe(ctx, dctx, pipe, false, "", verify)
+	}
 	tlsx := tg.tlsx
 	if tlsx == nil && tg.HostKey != "" {
 		pub, err := parseHostKey(tg.HostKey)
@@ -261,11 +277,7 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 			return nil, fmt.Errorf("host key: %w", err)
 		}
 		cache := p.ticketCacheFor(pub)
-		if tg.TicketOnly {
-			tlsx = pinTLSTicketCached(pub, tg.Flags, cache)
-		} else {
-			tlsx = pinTLSDirectCached(pub, tg.Token, tg.Flags, cache)
-		}
+		tlsx = pinTLSDirectCached(pub, tg.Token, tg.Flags, cache)
 	}
 	if tlsx == nil {
 		return nil, errors.New("no direct transport")
@@ -305,19 +317,11 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 			return nil, wrapDialError(ctx, dctx, phaseConnect, false, errDetail, err)
 		}
 	}
-	// Bound the stream setup + warmup verify by dctx (not only the parent ctx):
-	// DialEarly (Allow0RTT) returns before any packet arrives from the peer, so
-	// a blackholed 0-RTT candidate would otherwise hang for the full
-	// prefaceTimeout (5s) instead of honoring Timeout (e.g. WarmLANTimeout 300ms).
-	dialDeadline := time.Now().Add(prefaceTimeout)
-	if dl, ok := dctx.Deadline(); ok && dl.Before(dialDeadline) {
-		dialDeadline = dl
-	}
 	// If another candidate wins or timeout elapses while this one is blocked
-	// opening the stream or awaiting verify, close the dialed conn immediately
-	// so race draining does not wait out prefaceTimeout. Bind qc into a local
-	// so the closure closes this conn deterministically instead of reading
-	// qconn, which openDirectRung3 below reassigns.
+	// opening the stream, close the dialed conn immediately so race draining
+	// does not wait out prefaceTimeout. Bind qc into a local so the closure
+	// closes this conn deterministically instead of reading qconn, which
+	// openDirectRung3 below reassigns.
 	qc := qconn
 	stopCancel := context.AfterFunc(dctx, func() { _ = qc.CloseWithError(0, "") })
 	// Rung 3: the TLS handshake carried the token and flags, so the node
@@ -338,6 +342,18 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 		return nil, wrapDialError(ctx, dctx, phase, tg.relay, errDetail, err)
 	}
 	stopCancel()
+	return p.verifyProbePipe(ctx, dctx, pipe, tg.relay, errDetail, verify)
+}
+
+func (p *Prober) verifyProbePipe(ctx, dctx context.Context, pipe *quicPipe, relay bool, errDetail string, verify func(ProbeConn) error) (ProbeConn, error) {
+	// Bound the warmup verify by dctx (not only the parent ctx): DialEarly
+	// (Allow0RTT) returns before any packet arrives from the peer, so a
+	// blackholed 0-RTT candidate would otherwise hang for the full
+	// prefaceTimeout (5s) instead of honoring Timeout (e.g. WarmLANTimeout).
+	dialDeadline := time.Now().Add(prefaceTimeout)
+	if dl, ok := dctx.Deadline(); ok && dl.Before(dialDeadline) {
+		dialDeadline = dl
+	}
 	// pipe is never reassigned after openDirectRung3, so capturing it here is race-free.
 	stopPipe := context.AfterFunc(dctx, func() { _ = pipe.Close() })
 	if verify != nil {
@@ -348,19 +364,19 @@ func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn
 			_ = pipe.Close()
 			phase := phaseDiag
 			if !hsDone {
-				if tg.relay {
+				if relay {
 					phase = phasePair
 				} else {
 					phase = phaseConnect
 				}
 			}
-			return nil, wrapDialError(ctx, dctx, phase, tg.relay, errDetail, err)
+			return nil, wrapDialError(ctx, dctx, phase, relay, errDetail, err)
 		}
 		_ = pipe.SetDeadline(time.Time{})
 	}
 	if !stopPipe() {
 		_ = pipe.Close()
-		return nil, wrapDialError(ctx, dctx, phaseDiag, tg.relay, errDetail, dctx.Err())
+		return nil, wrapDialError(ctx, dctx, phaseDiag, relay, errDetail, dctx.Err())
 	}
 	return pipe, nil
 }

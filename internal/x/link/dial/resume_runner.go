@@ -468,10 +468,11 @@ func (r *runner) startRedialWarmLAN(ctx context.Context) (<-chan *winner, contex
 	if !tc.hasTicket() {
 		return nil, nil
 	}
-	tlsx := pinTLSTicketCached(r.lastPeer.hostPub, r.directFlags(), tc)
+	pub := r.lastPeer.hostPub
+	flags := r.directFlags()
 	wctx, wcancel := context.WithTimeout(ctx, lanDialTimeout)
 	ch := make(chan *winner, 1)
-	go func() { ch <- r.ticketDirectRace(wctx, host, tlsx) }()
+	go func() { ch <- r.ticketDirectRace(wctx, host, pub, flags, tc) }()
 	return ch, wcancel
 }
 
