@@ -1280,15 +1280,21 @@ func TestSignalClientRetireNonStaleReturnsPromptly(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- serveSignalMux(ctx, ln, upLocal, time.Minute, nil) }()
 
-	// Backdate the socket file mtime so the fi.ModTime().Before(before)
-	// pre-check passes while the proxy's p.started is still after before.
-	old := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(sock, old, old); err != nil {
-		t.Fatalf("Chtimes(%s): %v", sock, err)
+	// Derive the cutoff from the socket file's actual mtime and wait until
+	// the clock advances past it before starting the mux, so
+	// fi.ModTime().Before(before) is true while p.started is after before
+	// without modifying file timestamps (which fails on Windows AF_UNIX reparse points).
+	fi, err := os.Stat(sock)
+	if err != nil {
+		t.Fatal(err)
 	}
-	before := time.Now().Add(-30 * time.Minute)
+	before := fi.ModTime().Add(50 * time.Millisecond)
+	for time.Now().Before(before) {
+		time.Sleep(time.Millisecond)
+	}
+
+	go func() { done <- serveSignalMux(ctx, ln, upLocal, time.Minute, nil) }()
 
 	start := time.Now()
 	sc.retire(relay, before)
