@@ -213,11 +213,12 @@ type pinger struct {
 	diagTrans DiagTransport
 	prober    *dial.Prober
 
-	srflx6          *link.Candidate
-	logMu           sync.Mutex
-	dialCandidateFn func(ctx context.Context, tg dial.ProbeTarget, detail string) (*liveDiag, error)
-	watchPunchFn    func(tok string) <-chan net.Addr
-	unwatchPunchFn  func(tok string)
+	srflx6            *link.Candidate
+	logMu             sync.Mutex
+	dialCandidateFn   func(ctx context.Context, tg dial.ProbeTarget, detail string) (*liveDiag, error)
+	watchPunchFn      func(tok string) <-chan net.Addr
+	unwatchPunchFn    func(tok string)
+	hasCachedTicketFn func(hostKey string) bool
 }
 
 func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {

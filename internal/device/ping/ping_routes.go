@@ -77,6 +77,13 @@ func (p *pinger) unwatchPunch(tok string) {
 	p.prober.UnwatchPunch(tok)
 }
 
+func (p *pinger) hasCachedTicket(hostKey string) bool {
+	if p.hasCachedTicketFn != nil {
+		return p.hasCachedTicketFn(hostKey)
+	}
+	return p.prober.HasCachedTicket(hostKey)
+}
+
 // routeLAN connects the node's host candidates: a direct QUIC link that needs no
 // punching (both ends are on the same LAN), authorized by a fresh punch token.
 //
@@ -106,9 +113,12 @@ func (p *pinger) routeLAN(ctx context.Context, info proto.ResolveInfo) routeAtte
 	}
 	start := time.Now()
 	if dial.ValidHostKey(info.HostKey) == nil && len(knownHost) > 0 {
-		// Warm start: cached LAN host candidates + a cached session ticket → dial
-		// ticket-only in 0-RTT, no relay punch.
-		if p.prober.HasCachedTicket(info.HostKey) {
+		// Warm start: cached local LAN host candidates + a cached session ticket →
+		// dial ticket-only in 0-RTT, no relay punch. Skip when no cached host
+		// candidate matches a local interface/subnet (parity with tunn dial) so an
+		// off-LAN caller goes straight to the cold path without burning
+		// WarmLANTimeout.
+		if p.hasCachedTicket(info.HostKey) && dial.HasLocalLAN(knownHost) {
 			p.dbg("direct-lan: warm ticket-only dial (cached session)")
 			if live, detail, err := p.openTicketDirect(ctx, knownHost, info.HostKey, dial.WarmLANTimeout); err == nil {
 				return connectedAttempt(r, live, detail, start)
@@ -247,6 +257,27 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 		p.prober.Spray(ctx, known, tok, wanSprayWindow)
 	}
 
+	// Parallel warm WAN dial: when we already have known WAN candidates and a
+	// cached TLS session ticket, race a ticket-only 0-RTT direct dial in parallel
+	// with the cold punch path (no head-start wait, no punch token). A hit avoids
+	// the relay signaling hop; a miss or silent NAT drop costs zero added latency.
+	var warmCh <-chan wanDial
+	if isWAN && len(known) > 0 && dial.ValidHostKey(knownHostKey) == nil && p.hasCachedTicket(knownHostKey) {
+		p.dbg("%s: starting parallel warm ticket-only dial (cached session)", r.Route)
+		wch := make(chan wanDial, 1)
+		warmCh = wch
+		warmCands := dial.OrderCandidates(known)
+		go func() {
+			live, detail, err := p.openTicketDirect(ctx, warmCands, knownHostKey, dial.WANDialTimeout)
+			wch <- wanDial{live: live, detail: detail, err: err}
+		}()
+	}
+	defer func() {
+		if warmCh != nil {
+			go drainWan(warmCh, 1)
+		}
+	}()
+
 	ch := make(chan wanDial, 64)
 	inflight := 0
 	launched := newLaunchedSet()
@@ -277,25 +308,41 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 		spawn(cand, knownHostKey, true)
 	}
 
-	// Gate the first dial on a direct signal: the node's PunchPing (best — the
-	// path is proven) or, failing that, the relay's PunchResp.
+	// Gate the first cold dial on a direct signal: the node's PunchPing (best —
+	// the path is proven) or, failing that, the relay's PunchResp. The parallel
+	// warm WAN dial (if started) can also win here without waiting for either.
 	woke := false
-	select {
-	case from := <-seen:
-		woke = true
-		if len(known) > 0 {
-			p.dbg("%s: punch ping seen; dialing known candidates early", r.Route)
-			launch(known, knownHostKey, true)
+	for gated := false; !gated; {
+		select {
+		case d := <-warmCh:
+			warmCh = nil
+			if d.err == nil {
+				cancel()
+				go drainWan(ch, inflight)
+				return connectedAttempt(r, d.live, d.detail, start)
+			}
+			if d.live != nil {
+				_ = d.live.close()
+			}
+			p.dbg("%s: warm ticket dial failed: %v (continuing cold punch)", r.Route, d.err)
+		case from := <-seen:
+			woke = true
+			gated = true
+			if len(known) > 0 {
+				p.dbg("%s: punch ping seen; dialing known candidates early", r.Route)
+				launch(known, knownHostKey, true)
+			}
+			launchPrflx(from)
+		case res := <-respCh:
+			respCh = nil
+			gated = true
+			a, done := p.applyDirectResp(r, isWAN, allowReversePrflx, selectCands, res, launch, start)
+			if done {
+				return a
+			}
+		case <-ctx.Done():
+			return failedAttempt(r, failureText(ctx.Err()), start)
 		}
-		launchPrflx(from)
-	case res := <-respCh:
-		respCh = nil
-		a, done := p.applyDirectResp(r, isWAN, allowReversePrflx, selectCands, res, launch, start)
-		if done {
-			return a
-		}
-	case <-ctx.Done():
-		return failedAttempt(r, failureText(ctx.Err()), start)
 	}
 
 	// At least one wave is dialing (or, for allowReversePrflx, we are waiting
@@ -326,6 +373,26 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 	var lastErr error
 	for {
 		select {
+		case d := <-warmCh:
+			warmCh = nil
+			if d.err == nil {
+				cancel()
+				go drainWan(ch, inflight)
+				return connectedAttempt(r, d.live, d.detail, start)
+			}
+			if d.live != nil {
+				_ = d.live.close()
+			}
+			p.dbg("%s: warm ticket dial failed: %v (continuing cold punch)", r.Route, d.err)
+			if inflight == 0 && respDone {
+				if allowReversePrflx && reverseTimeout != nil {
+					continue
+				}
+				if lastErr == nil {
+					lastErr = errors.New("no candidates")
+				}
+				return failedAttempt(r, failureText(lastErr), start)
+			}
 		case from := <-seenCh:
 			launchPrflx(from)
 			if prflxCount >= maxDynamicPrflxProbes {
@@ -343,7 +410,7 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 			if inflight == 0 {
 				if allowReversePrflx {
 					armReverseTimeout()
-				} else {
+				} else if warmCh == nil {
 					if lastErr == nil {
 						lastErr = errors.New("no candidates")
 					}
@@ -363,7 +430,7 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 				return failedAttempt(r, failureText(d.err), start)
 			}
 			lastErr = dial.BetterProbeError(lastErr, d.err)
-			if inflight == 0 && respDone {
+			if inflight == 0 && respDone && warmCh == nil {
 				if allowReversePrflx && reverseTimeout != nil {
 					continue
 				}
@@ -374,7 +441,7 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 			}
 		case <-reverseTimeout:
 			reverseTimeout = nil
-			if inflight == 0 && respDone {
+			if inflight == 0 && respDone && warmCh == nil {
 				if lastErr == nil {
 					return failedAttempt(r, "connect timeout", start)
 				}
