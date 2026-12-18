@@ -209,7 +209,6 @@ func (s *Server) writeHelp(w io.Writer) {
 		{c + " connect [--foreground] [--name <name>] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
 		{c + " connect --code <code> [--name <name>] | sh", "join with an invite code minted in the TUI ([1] nodes → i)"},
 		{c + " install [--ps1] | sh", "install tunn, ssh config, and agent skill on this machine (--ps1 for PowerShell)"},
-		{s.Public.SkillSCP(), "install or refresh the agent skill for coding agents"},
 		{c + " info [--json]", "the nodes you can reach: OS and commands to use"},
 		{"ssh <name>.tunn", "login shell on a node (or its --shell command) (E2EE)"},
 		{"ssh <name>.tunn '<cmd>'", "run a command; scp/sftp/rsync work too"},
@@ -222,8 +221,7 @@ func (s *Server) writeHelp(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "The <name>.tunn target needs the ssh config block once: install it with")
 	fmt.Fprintln(w, "`"+c+" install | sh` (`connect` installs it on a node). Coding agents read")
-	fmt.Fprintln(w, "the room's agent skill, included in `install` and `connect` (or standalone")
-	fmt.Fprintln(w, "with `"+s.Public.SkillSCP()+"`).")
+	fmt.Fprintln(w, "the room's agent skill, included in `install` and `connect`.")
 	fmt.Fprintln(w, "An agent reaches the room as the key of the machine it runs on, so its reach")
 	fmt.Fprintln(w, "is that member's access; enrol a node with a node-only key to bound it.")
 }

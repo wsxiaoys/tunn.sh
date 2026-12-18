@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"strconv"
@@ -444,8 +443,19 @@ func TestSkillSubcommandRemoved(t *testing.T) {
 	if !strings.Contains(stderr, `unknown command "skill"`) {
 		t.Errorf("stderr missing unknown command: %q", stderr)
 	}
-	if !strings.Contains(stderr, fmt.Sprintf("scp -r skills@%s:tunn ~/.agents/skills/", f.s.Public.Host)) {
-		t.Errorf("help stderr missing skills@ scp command:\n%s", stderr)
+	if strings.Contains(stderr, "skills@") {
+		t.Errorf("help stderr should omit skills@ usage:\n%s", stderr)
+	}
+
+	helpOut, helpErr, helpCode := runSSH(t, c, "help")
+	if helpCode != 0 || helpErr != "" {
+		t.Fatalf("ssh tunn.sh help: code=%d out=%q stderr=%q; want exit 0", helpCode, helpOut, helpErr)
+	}
+	if strings.Contains(helpOut, "skills@") {
+		t.Errorf("help should omit skills@ usage:\n%s", helpOut)
+	}
+	if !strings.Contains(helpOut, "agent skill") {
+		t.Errorf("help should still mention agent skill under install/connect:\n%s", helpOut)
 	}
 }
 
