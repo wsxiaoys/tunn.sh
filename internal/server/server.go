@@ -75,9 +75,9 @@ type Config struct {
 	// ingress preserves the client source IP and port, bind that address so
 	// the mapping survives.
 	STUNAddr string
-	// RigUpstream, when non-empty, is the HTTP(S) origin for /rig, /rig/*,
-	// and `ssh rig@tunn.sh` ("" = off). Requests are signed with the server's
-	// Ed25519 SSH host private key.
+	// RigUpstream, when non-empty, is the HTTP(S) origin for `ssh rig@tunn.sh`
+	// ("" = off). Requests are signed with the server's Ed25519 SSH host
+	// private key.
 	RigUpstream string
 	// MetricsAddr is the listen address for the dedicated Prometheus /metrics
 	// HTTP server ("" = off). Never mounted on WebAddr.
@@ -424,7 +424,7 @@ func (s *Server) initWeb(cfg Config, m *metrics.Metrics) error {
 	}
 	rel := edgehttp.New(edgehttp.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
 		Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
-		HandleSSH: s.HandleConn, RigUpstream: s.rigUpstream, Metrics: m,
+		HandleSSH: s.HandleConn, Metrics: m,
 		Installer: httpInstaller{pub: s.Public, clients: s.clients, dlBaseURL: s.DownloadBaseURL}})
 	s.Web = &http.Server{
 		Addr:              cfg.WebAddr,
@@ -436,23 +436,12 @@ func (s *Server) initWeb(cfg Config, m *metrics.Metrics) error {
 	return nil
 }
 
-func parseUpstreamURL(raw, name string) (*url.URL, error) {
+func parseRigUpstreamURL(raw string) (*url.URL, error) {
 	if raw == "" {
 		return nil, nil
 	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" {
-		return nil, fmt.Errorf("bad %s upstream %q", name, raw)
-	}
-	return u, nil
-}
-
-func parseRigUpstreamURL(raw string) (*url.URL, error) {
-	u, err := parseUpstreamURL(raw, "rig")
-	if err != nil || u == nil {
-		return u, err
-	}
-	if u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
 		return nil, fmt.Errorf("bad rig upstream %q", raw)
 	}
 	u.Path = ""
