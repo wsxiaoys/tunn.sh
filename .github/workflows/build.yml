@@ -88,7 +88,7 @@ jobs:
           web_app_changed=false
           web_ui_changed=false
 
-          if grep -qEv '^(flutter|web/app)/' <<< "$files"; then
+          if grep -qEv '^(flutter|web/app|cmd/tunn/webui)/' <<< "$files"; then
             go_changed=true
           fi
           if grep -qE '^(flutter/|cmd/libtunn/|testdata/(envelopes|contracts|relayproto)/|\.github/workflows/build\.yml$)' <<< "$files"; then
@@ -417,15 +417,16 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: cmd/tunn/webui/package-lock.json
+      - name: webui install, typecheck, test, and build
+        working-directory: cmd/tunn/webui
+        run: npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run build && touch dist/.gitkeep
       - uses: actions/setup-go@v7
+        if: needs.changes.outputs.go != 'true'
         with:
           go-version-file: go.mod
           cache: true
-      - name: webui typecheck & unit tests
-        run: make webui-check
-      - name: build webui bundle
-        run: make webui
       - name: go test cmd/tunn with built webui
+        if: needs.changes.outputs.go != 'true'
         run: go test ./cmd/tunn/... -count=1
 
   # Manual-only, non-blocking cross-stack QA matrix (not a required check).
