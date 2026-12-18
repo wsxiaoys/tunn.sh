@@ -51,11 +51,7 @@ extension _BrowserPageActions on _BrowserPageState {
     }
     workspace.selectExitNode(selection.nodeName);
     final selected = workspace.exitNodeName;
-    _showSnackBar(
-      selected != null
-          ? 'Exit: $selected (${workspace.exitStatus.label})'
-          : 'Exit off',
-    );
+    _showSnackBar(selected != null ? 'Exit: $selected' : 'Exit off');
   }
 
   /// Opens the `⋮` page-actions sheet and runs whichever action was picked.
@@ -76,7 +72,6 @@ extension _BrowserPageActions on _BrowserPageState {
         pageTitle: workspace.hasPage ? workspace.title : '',
         pageUrl: pageUrl,
         exitNodeName: workspace.exitNodeName,
-        exitStatusLabel: workspace.exitStatus.label,
         showRewriteHost: workspace.hasPage && isTunnHostUrl(pageUrl),
         canRewriteHost: workspace.hasPage && isRewriteHostSupportedUrl(pageUrl),
         rewriteHostEnabled: workspace.activeRewriteHost,

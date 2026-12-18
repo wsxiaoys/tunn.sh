@@ -31,7 +31,6 @@ class BrowserPageActionsSheet extends StatelessWidget {
     required this.pageTitle,
     required this.pageUrl,
     this.exitNodeName,
-    this.exitStatusLabel,
     this.showRewriteHost = false,
     this.canRewriteHost = false,
     this.rewriteHostEnabled = false,
@@ -44,9 +43,8 @@ class BrowserPageActionsSheet extends StatelessWidget {
   final String pageTitle;
   final String pageUrl;
 
-  /// Active exit node name and compact status label, or null when Direct (Off).
+  /// Active exit node name, or null when Direct (Off).
   final String? exitNodeName;
-  final String? exitStatusLabel;
 
   /// Whether there is a non-empty URL to copy.
   final bool canCopyUrl;
@@ -88,11 +86,7 @@ class BrowserPageActionsSheet extends StatelessWidget {
         ? pageTitle
         : (browserHostOf(pageUrl) ?? 'No page open');
     final hasExit = exitNodeName != null && exitNodeName!.isNotEmpty;
-    final exitSummary = hasExit
-        ? (exitStatusLabel != null && exitStatusLabel!.isNotEmpty
-              ? '$exitNodeName · $exitStatusLabel'
-              : exitNodeName!)
-        : 'Off';
+    final exitSummary = hasExit ? exitNodeName! : 'Off';
     return BrowserSheetBody(
       scrollable: true,
       children: [
@@ -109,7 +103,7 @@ class BrowserPageActionsSheet extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 170),
+                constraints: const BoxConstraints(maxWidth: 140),
                 child: Text(
                   exitSummary,
                   maxLines: 1,
