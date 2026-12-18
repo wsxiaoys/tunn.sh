@@ -318,8 +318,8 @@ type Listener struct {
 	exitHandler  ExitHandler
 	onStatus     func(natClass string, port int, candCount int)
 
-	// OnUpdate is called whenever candidates or NAT classification change.
-	OnUpdate func()
+	// onUpdate is called whenever candidates or NAT classification change.
+	onUpdate func()
 
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -367,7 +367,7 @@ func New(cfg Config) (*Listener, error) {
 		onDiagStream:     cfg.OnDiagStream,
 		exitHandler:      exitHandler,
 		onStatus:         cfg.OnStatus,
-		OnUpdate:         cfg.OnUpdate,
+		onUpdate:         cfg.OnUpdate,
 		closed:           make(chan struct{}),
 	}
 	l.mdns.enabled = !cfg.DisableMDNS
@@ -548,7 +548,7 @@ func (l *Listener) publish() {
 	if l == nil {
 		return
 	}
-	if fn := l.OnUpdate; fn != nil {
+	if fn := l.onUpdate; fn != nil {
 		fn()
 	}
 }
@@ -604,15 +604,16 @@ func (l *Listener) HandlePunch(_ context.Context, req link.PunchReq) link.PunchR
 // HandleRelay processes one StreamRelay control message (role "relay" or
 // "target"). On success it returns the RelayControlResp to write to the relay
 // and an optional cleanup function that the caller must invoke if writing the
-// response fails (so an armed relay slot is never orphaned).
-func (l *Listener) HandleRelay(_ context.Context, ctrl link.RelayControl) (link.RelayControlResp, func(), error) {
+// response fails (so an armed relay slot is never orphaned and an in-flight
+// target bind is aborted).
+func (l *Listener) HandleRelay(_ context.Context, ctrl link.RelayControl) (link.RelayControlResp, func()) {
 	if l == nil || l.port == 0 {
-		return link.RelayControlResp{OK: false, Error: "direct links unavailable"}, nil, nil
+		return link.RelayControlResp{OK: false, Error: "direct links unavailable"}, nil
 	}
 	switch ctrl.Role {
 	case "relay":
 		if l.disablePeerRelay || l.relays == nil {
-			return link.RelayControlResp{OK: false, Error: "relay disabled"}, nil, nil
+			return link.RelayControlResp{OK: false, Error: "relay disabled"}, nil
 		}
 		bindTTL := time.Duration(ctrl.BindLifetimeMs) * time.Millisecond
 		steadyTTL := time.Duration(ctrl.SteadyStateLifetimeMs) * time.Millisecond
@@ -620,7 +621,7 @@ func (l *Listener) HandleRelay(_ context.Context, ctrl link.RelayControl) (link.
 			usableCandidates(ctrl.PeerACands), usableCandidates(ctrl.PeerBCands),
 			bindTTL, steadyTTL)
 		if !ok {
-			return link.RelayControlResp{OK: false, Error: "relay busy"}, nil, nil
+			return link.RelayControlResp{OK: false, Error: "relay busy"}, nil
 		}
 		stopA := l.startSpray(ctrl.TokenA, slot.peerACands)
 		stopB := l.startSpray(ctrl.TokenB, slot.peerBCands)
@@ -629,18 +630,19 @@ func (l *Listener) HandleRelay(_ context.Context, ctrl link.RelayControl) (link.
 			stopB()
 			l.relays.remove(slot.vni)
 		}
-		return link.RelayControlResp{OK: true}, cleanup, nil
+		return link.RelayControlResp{OK: true}, cleanup
 
 	case "target":
 		if ctrl.VNI == 0 || ctrl.VNI > link.GeneveMaxVNI || ctrl.Token == "" || ctrl.PunchToken == "" {
-			return link.RelayControlResp{OK: false, Error: "bad target request"}, nil, nil
+			return link.RelayControlResp{OK: false, Error: "bad target request"}, nil
 		}
 		l.tokens.add(ctrl.PunchToken)
-		go l.bindRelay(ctrl)
-		return link.RelayControlResp{OK: true}, nil, nil
+		bindCtx, cancel := context.WithCancel(context.Background())
+		go l.bindRelayCtx(bindCtx, ctrl)
+		return link.RelayControlResp{OK: true}, cancel
 
 	default:
-		return link.RelayControlResp{OK: false, Error: "unknown role"}, nil, nil
+		return link.RelayControlResp{OK: false, Error: "unknown role"}, nil
 	}
 }
 

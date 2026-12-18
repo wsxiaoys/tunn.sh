@@ -240,13 +240,13 @@ func TestHandleRelayBusyAndCleanup(t *testing.T) {
 
 	var cleanups []func()
 	for i, toks := range [][2]string{{"p1", "p2"}, {"q1", "q2"}} {
-		resp, cleanup, err := dl.HandleRelay(t.Context(), link.RelayControl{Role: "relay", VNI: uint32(i + 1), TokenA: toks[0], TokenB: toks[1]})
-		if err != nil || !resp.OK {
-			t.Fatalf("arm %v refused: %+v %v", toks, resp, err)
+		resp, cleanup := dl.HandleRelay(t.Context(), link.RelayControl{Role: "relay", VNI: uint32(i + 1), TokenA: toks[0], TokenB: toks[1]})
+		if !resp.OK {
+			t.Fatalf("arm %v refused: %+v", toks, resp)
 		}
 		cleanups = append(cleanups, cleanup)
 	}
-	resp, _, _ := dl.HandleRelay(t.Context(), link.RelayControl{Role: "relay", VNI: 3, TokenA: "r1", TokenB: "r2"})
+	resp, _ := dl.HandleRelay(t.Context(), link.RelayControl{Role: "relay", VNI: 3, TokenA: "r1", TokenB: "r2"})
 	if resp.OK || resp.Error != "relay busy" {
 		t.Fatalf("full table resp = %+v, want relay busy", resp)
 	}
@@ -261,25 +261,27 @@ func TestHandleRelayRoles(t *testing.T) {
 	t.Parallel()
 	dl := startListener(t, hostKey(t), StunConfig{Primary: "off"})
 
-	if resp, _, _ := dl.HandleRelay(t.Context(), link.RelayControl{Role: "relay", VNI: 77, TokenA: "sa", TokenB: "sb"}); !resp.OK {
+	if resp, _ := dl.HandleRelay(t.Context(), link.RelayControl{Role: "relay", VNI: 77, TokenA: "sa", TokenB: "sb"}); !resp.OK {
 		t.Fatalf("relay arm refused: %+v", resp)
 	}
 	if !dl.relays.valid("sa") || !dl.relays.valid("sb") {
 		t.Fatal("relay tokens were not armed")
 	}
-	if resp, _, _ := dl.HandleRelay(t.Context(), link.RelayControl{Role: "target", VNI: 0, Token: "t", PunchToken: "p"}); resp.OK {
+	if resp, _ := dl.HandleRelay(t.Context(), link.RelayControl{Role: "target", VNI: 0, Token: "t", PunchToken: "p"}); resp.OK {
 		t.Fatalf("VNI=0 target request was accepted: %+v", resp)
 	}
-	if resp, _, _ := dl.HandleRelay(t.Context(), link.RelayControl{Role: "target", VNI: 77, Token: "t"}); resp.OK {
+	if resp, _ := dl.HandleRelay(t.Context(), link.RelayControl{Role: "target", VNI: 77, Token: "t"}); resp.OK {
 		t.Fatalf("missing PunchToken target request was accepted: %+v", resp)
 	}
-	if resp, _, _ := dl.HandleRelay(t.Context(), link.RelayControl{Role: "target", VNI: 77, Token: "t", PunchToken: "punch77"}); !resp.OK {
-		t.Fatalf("a valid target request was refused: %+v", resp)
+	if resp, cleanup := dl.HandleRelay(t.Context(), link.RelayControl{Role: "target", VNI: 77, Token: "t", PunchToken: "punch77"}); !resp.OK || cleanup == nil {
+		t.Fatalf("a valid target request was refused or returned no bind cleanup: %+v", resp)
+	} else {
+		cleanup() // aborts the in-flight bind on a failed RelayControlResp write
 	}
 	if !dl.tokens.valid("punch77") {
 		t.Fatal("target PunchToken was not admitted into tokenTable")
 	}
-	if resp, _, _ := dl.HandleRelay(t.Context(), link.RelayControl{Role: "nope"}); resp.OK {
+	if resp, _ := dl.HandleRelay(t.Context(), link.RelayControl{Role: "nope"}); resp.OK {
 		t.Fatal("an unknown role was accepted")
 	}
 }

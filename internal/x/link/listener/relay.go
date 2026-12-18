@@ -455,6 +455,13 @@ func (t *relayTable) forward(vni uint32, from net.Addr, rawPkt []byte, writeTo f
 // so R records B's live UDP AddrPort and forwards A's end-to-end tunn-direct/3
 // QUIC packets straight to B's virtual geneve.PacketConn / relayTr.
 func (l *Listener) bindRelay(ctrl link.RelayControl) {
+	l.bindRelayCtx(context.Background(), ctrl)
+}
+
+// bindRelayCtx is bindRelay with a parent context that aborts the in-flight
+// bind (used by HandleRelay to cancel target-role binds whose RelayControlResp
+// could not be written to the relay).
+func (l *Listener) bindRelayCtx(parent context.Context, ctrl link.RelayControl) {
 	if ctrl.VNI == 0 || ctrl.VNI > link.GeneveMaxVNI || ctrl.Token == "" || l.geneveBinder == nil {
 		return
 	}
@@ -466,7 +473,7 @@ func (l *Listener) bindRelay(ctrl link.RelayControl) {
 	if ctrl.BindLifetimeMs > 0 {
 		timeout = time.Duration(ctrl.BindLifetimeMs) * time.Millisecond
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	// Cancel in-flight binds promptly on listener shutdown.

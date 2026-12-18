@@ -149,7 +149,7 @@ func TestExitDirectEchoGuardRevocationAndDisabled(t *testing.T) {
 
 	rt := &fakeExitRelayTransport{
 		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
-			_ = dl.HandlePunch(context.Background(), req)
+			_ = dl.HandlePunch(context.Background(), link.PunchReq{Token: req.Token})
 			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyLine,
@@ -228,7 +228,7 @@ func TestExitDirectEchoGuardRevocationAndDisabled(t *testing.T) {
 	defer stopDisabled()
 	rtDisabled := &fakeExitRelayTransport{
 		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
-			_ = dlDisabled.HandlePunch(context.Background(), req)
+			_ = dlDisabled.HandlePunch(context.Background(), link.PunchReq{Token: req.Token})
 			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyDisabled,
@@ -273,7 +273,7 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 	)
 
 	// Arm Geneve pair on R and bind B -> R (mirroring server StreamRelay signaling).
-	if resp, _, _ := dlR.HandleRelay(context.Background(), link.RelayControl{
+	if resp, _ := dlR.HandleRelay(context.Background(), link.RelayControl{
 		Role:   "relay",
 		VNI:    vni,
 		TokenA: callerToken,
@@ -281,7 +281,7 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 	}); !resp.OK {
 		t.Fatalf("dlR.HandleRelay(relay): %+v", resp)
 	}
-	if resp, _, _ := dlB.HandleRelay(context.Background(), link.RelayControl{
+	if resp, _ := dlB.HandleRelay(context.Background(), link.RelayControl{
 		Role:       "target",
 		VNI:        vni,
 		Token:      targetToken,
@@ -518,7 +518,7 @@ func TestExitDirectUDPAndRevocation(t *testing.T) {
 
 	rt := &fakeExitRelayTransport{
 		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
-			_ = dl.HandlePunch(context.Background(), req)
+			_ = dl.HandlePunch(context.Background(), link.PunchReq{Token: req.Token})
 			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyLine,

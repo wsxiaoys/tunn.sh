@@ -330,7 +330,7 @@ func TestNetworkChangedPublishesImmediatelyAndRefreshesStunAsync(t *testing.T) {
 	go dl.readNonQUIC(ctx)
 
 	published := make(chan publishedSnap, 16)
-	dl.OnUpdate = func() {
+	dl.onUpdate = func() {
 		published <- publishedSnap{cands: dl.Candidates(), nat: dl.NATClass()}
 	}
 
@@ -434,7 +434,7 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 		lastSnap publishedSnap
 		gotFinal = make(chan struct{}, 1)
 	)
-	dl.OnUpdate = func() {
+	dl.onUpdate = func() {
 		snap := publishedSnap{cands: dl.Candidates(), nat: dl.NATClass()}
 		mu.Lock()
 		lastSnap = snap

@@ -143,7 +143,7 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 
 			const vni = uint32(0x102030)
 			// Server arms R and signals B in parallel.
-			armResp, _, _ := dlR.HandleRelay(ctx, link.RelayControl{
+			armResp, _ := dlR.HandleRelay(ctx, link.RelayControl{
 				Role:                  "relay",
 				VNI:                   vni,
 				TokenA:                "tokA1",
@@ -252,7 +252,7 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 
 			// 1. Warm session on VNI 201 to receive B's 0-RTT session ticket.
 			const vni1 = uint32(201)
-			if resp, _, _ := dlR.HandleRelay(ctx, link.RelayControl{
+			if resp, _ := dlR.HandleRelay(ctx, link.RelayControl{
 				Role: "relay", VNI: vni1, TokenA: "warmA", TokenB: "warmB",
 				PeerACands: aCands, PeerBCands: bCands,
 			}); !resp.OK {
@@ -285,7 +285,7 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 
 			// 2. Second session on VNI 202 resumes in 0-RTT directly with B.
 			const vni2 = uint32(202)
-			if resp, _, _ := dlR.HandleRelay(ctx, link.RelayControl{
+			if resp, _ := dlR.HandleRelay(ctx, link.RelayControl{
 				Role: "relay", VNI: vni2, TokenA: "fastA", TokenB: "fastB",
 				PeerACands: aCands, PeerBCands: bCands,
 			}); !resp.OK {

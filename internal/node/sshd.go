@@ -502,7 +502,7 @@ func (s *innerServer) serveRelay(c net.Conn) {
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
-	resp, cleanup, _ := s.direct.HandleRelay(s.ctx, ctrl)
+	resp, cleanup := s.direct.HandleRelay(s.ctx, ctrl)
 	if err := proto.WriteRelayLine(c, resp); err != nil {
 		if cleanup != nil {
 			cleanup()

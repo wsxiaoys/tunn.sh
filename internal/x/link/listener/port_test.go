@@ -147,7 +147,7 @@ func TestNewPortZeroBindFailureReturnsRelayOnlyListener(t *testing.T) {
 	if resp := l.HandlePunch(t.Context(), link.PunchReq{Token: "tok"}); resp.OK {
 		t.Fatalf("HandlePunch on relay-only listener returned OK=true")
 	}
-	if resp, _, _ := l.HandleRelay(t.Context(), link.RelayControl{Role: "relay"}); resp.OK {
+	if resp, _ := l.HandleRelay(t.Context(), link.RelayControl{Role: "relay"}); resp.OK {
 		t.Fatalf("HandleRelay on relay-only listener returned OK=true")
 	}
 	l.RotateTicketKey()

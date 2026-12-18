@@ -314,7 +314,7 @@ func TestCandidatesRefresh(t *testing.T) {
 	dl := startListener(t, hostKey(t), StunConfig{Primary: "off"})
 
 	updates := make(chan publishedSnap, 4)
-	dl.OnUpdate = func() {
+	dl.onUpdate = func() {
 		updates <- publishedSnap{cands: dl.Candidates(), nat: dl.NATClass()}
 	}
 

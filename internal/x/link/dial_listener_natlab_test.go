@@ -193,7 +193,7 @@ func TestDialListenerNatlabEndToEnd(t *testing.T) {
 				)
 				rCands := []link.Candidate{candOf("srflx", relayEP.PublicAddr())}
 				bCands := []link.Candidate{candOf("srflx", calleeEP.PublicAddr())}
-				if armResp, _, _ := rLn.HandleRelay(rctx, link.RelayControl{
+				if armResp, _ := rLn.HandleRelay(rctx, link.RelayControl{
 					Role:                  "relay",
 					VNI:                   vni,
 					TokenA:                tokA,
@@ -205,7 +205,7 @@ func TestDialListenerNatlabEndToEnd(t *testing.T) {
 				}); !armResp.OK {
 					return link.RelayResp{OK: false, Error: armResp.Error}, nil
 				}
-				if tResp, _, _ := bLn.HandleRelay(rctx, link.RelayControl{
+				if tResp, _ := bLn.HandleRelay(rctx, link.RelayControl{
 					Role:           "target",
 					VNI:            vni,
 					Token:          tokB,
