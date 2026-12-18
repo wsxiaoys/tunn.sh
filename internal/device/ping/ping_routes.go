@@ -46,16 +46,21 @@ func (s *launchedSet) mark(ap netip.AddrPort) bool {
 	return true
 }
 
+func (s *launchedSet) markCandidate(c link.Candidate) bool {
+	if c.Port > 0 && c.Port <= 65535 {
+		if ip, err := netip.ParseAddr(c.Host); err == nil {
+			ap := netip.AddrPortFrom(ip.Unmap(), uint16(c.Port))
+			return s.mark(ap)
+		}
+	}
+	return true
+}
+
 func (s *launchedSet) filter(cands []link.Candidate) []link.Candidate {
 	out := make([]link.Candidate, 0, len(cands))
 	for _, c := range cands {
-		if c.Port > 0 && c.Port <= 65535 {
-			if ip, err := netip.ParseAddr(c.Host); err == nil {
-				ap := netip.AddrPortFrom(ip.Unmap(), uint16(c.Port))
-				if !s.mark(ap) {
-					continue
-				}
-			}
+		if !s.markCandidate(c) {
+			continue
 		}
 		out = append(out, c)
 	}
@@ -82,6 +87,14 @@ func (p *pinger) hasCachedTicket(hostKey string) bool {
 		return p.hasCachedTicketFn(hostKey)
 	}
 	return p.prober.HasCachedTicket(hostKey)
+}
+
+func (p *pinger) spray(ctx context.Context, cands []link.Candidate, token string, window time.Duration) {
+	if p.sprayFn != nil {
+		p.sprayFn(ctx, cands, token, window)
+		return
+	}
+	p.prober.Spray(ctx, cands, token, window)
 }
 
 // routeLAN connects the node's host candidates: a direct QUIC link that needs no
@@ -196,7 +209,7 @@ func (p *pinger) routeWAN(ctx context.Context, srflx *link.Candidate, callerClas
 	if len(wan) == 0 {
 		return skippedAttempt(r, "no node srflx")
 	}
-	p.prober.Spray(ctx, wan, pr.token, wanSprayWindow)
+	p.spray(ctx, wan, pr.token, dial.DefaultWanWindow)
 	live, err := p.openDirect(ctx, dial.OrderCandidates(wan), pr.token, pr.hostKey, dial.WANDialTimeout)
 	if err != nil {
 		return failedAttempt(r, failureText(err), start)
@@ -229,14 +242,18 @@ func (p *pinger) routeWANReady(ctx context.Context, r RouteResult, allowReverseP
 // soon as the punch path is provably open. It opens the punch with a
 // caller-minted token and waits for the earliest of two signals: the node's
 // direct PunchPing — proof the node reached us, so the dial starts with no QUIC
-// Initial PTO loss — or the relay's PunchResp, the status-quo trigger. When
-// allowReversePrflx is true (a cone caller against a symmetric node), the
-// source address carried by each arriving PunchPing is also dialed as a dynamic
-// prflx candidate. srflx is the caller's own mapping to offer the node (nil for
-// a LAN/host route, which needs no NAT pinhole). The PunchResp is still
-// observed while the early dial runs: a failure or refusal aborts it, and fresh
-// candidates it names are raced alongside the known ones, so a stale known
-// candidate degrades to the fresh one with no failure.
+// Initial PTO loss — or the relay's PunchResp, the status-quo trigger. On the
+// first PunchPing, dial.EarlyDirectTargets selects the early wave: only the
+// candidate matching the observed source (or that unmatched source itself when
+// valid) gets 0-RTT, matching live dial's earlyDirectRace. When
+// allowReversePrflx is true (a cone caller against a symmetric node), the race
+// also keeps listening for subsequent dynamic prflx PunchPings and waits out
+// dial.DefaultCarryoverTimeout when PunchResp has no srflx candidates. srflx is
+// the caller's own mapping to offer the node (nil for a LAN/host route, which
+// needs no NAT pinhole). The PunchResp is still observed while the early dial
+// runs: a failure or refusal aborts it, and fresh candidates it names are raced
+// alongside the known ones, so a stale known candidate degrades to the fresh
+// one with no failure.
 func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, allowReversePrflx bool, selectCands func([]link.Candidate) []link.Candidate, known []link.Candidate, knownHostKey string, srflx *link.Candidate, dialTimeout time.Duration, start time.Time) routeAttempt {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -254,7 +271,7 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 	// candidates directly once it gets the punch. A WAN route sprays to open the
 	// caller's own NAT pinhole / IPv6 stateful firewall toward the node.
 	if isWAN && len(known) > 0 {
-		p.prober.Spray(ctx, known, tok, wanSprayWindow)
+		p.spray(ctx, known, tok, dial.DefaultWanWindow)
 	}
 
 	// Parallel warm WAN dial: when we already have known WAN candidates and a
@@ -328,11 +345,21 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 		case from := <-seen:
 			woke = true
 			gated = true
-			if len(known) > 0 {
-				p.dbg("%s: punch ping seen; dialing known candidates early", r.Route)
-				launch(known, knownHostKey, true)
+			targets := dial.EarlyDirectTargets(dial.OrderCandidates(known), from, true)
+			scoped := targets[:0]
+			for _, tg := range targets {
+				if earlyTargetInRouteScope(tg, isWAN) {
+					scoped = append(scoped, tg)
+				}
 			}
-			launchPrflx(from)
+			if len(scoped) > 0 {
+				p.dbg("%s: punch ping from %v; dialing %d early target(s)", r.Route, from, len(scoped))
+				for _, tg := range scoped {
+					if launched.markCandidate(tg.Candidate) {
+						spawn(tg.Candidate, knownHostKey, tg.Allow0RTT)
+					}
+				}
+			}
 		case res := <-respCh:
 			respCh = nil
 			gated = true
@@ -455,6 +482,24 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 	}
 }
 
+// earlyTargetInRouteScope restricts dial.EarlyDirectTargets to the current ping
+// route's scope. Live dial intentionally races LAN ("direct") and WAN
+// ("direct-wan") targets together, so EarlyDirectTargets appends any valid
+// unmatched PunchPing source regardless of scope; ping measures routeLAN and
+// routeWAN independently and must not cross-dial a WAN source on routeLAN or a
+// non-loopback LAN source on routeWAN. Loopback "direct" targets stay allowed
+// on routeWAN for same-host test fixtures.
+func earlyTargetInRouteScope(tg dial.EarlyDirectTarget, isWAN bool) bool {
+	if !isWAN {
+		return tg.Kind == "direct"
+	}
+	if tg.Kind != "direct" {
+		return true
+	}
+	ip, err := netip.ParseAddr(tg.Candidate.Host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
 // applyDirectResp folds one punch outcome into an early direct race: a failed or
 // refused punch ends the race with its error, and fresh candidates selected by
 // selectCands are launched alongside the known ones. It returns done=true when
@@ -497,6 +542,9 @@ func drainWan(ch <-chan wanDial, n int) {
 // host candidates are unreachable cannot delay the one whose srflx answers.
 func (p *pinger) routePeer(ctx context.Context, srflx *link.Candidate) routeAttempt {
 	r := RouteResult{Route: RoutePeer}
+	if p.cfg.DisablePeerRelay {
+		return skippedAttempt(r, "peer relay disabled")
+	}
 	start := time.Now()
 	resp, err := p.transport.Relay(ctx, link.RelayReq{Version: 1, Candidates: p.prober.CallerCandidates(srflx, p.srflx6)})
 	if err != nil {

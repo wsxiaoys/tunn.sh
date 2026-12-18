@@ -39,7 +39,7 @@ func (r *runner) earlyDirectRaceFlags(ctx context.Context, cands []link.Candidat
 		r.waiter.signalPunch(tok, from)
 	}
 	allow0RTT := !r.no0RTT.Load()
-	targets := earlyDirectTargets(cands, from, allow0RTT)
+	targets := EarlyDirectTargets(cands, from, allow0RTT)
 	if len(targets) == 0 {
 		return nil
 	}
@@ -49,8 +49,8 @@ func (r *runner) earlyDirectRaceFlags(ctx context.Context, cands []link.Candidat
 	defer cancel()
 	ch := make(chan *winner, len(targets))
 	for _, tg := range targets {
-		go func(tg earlyTarget) {
-			w, err := r.dialWinner(rctx, tg.cand, tg.kind, tok, tlsx, nil, tg.allow0RTT)
+		go func(tg EarlyDirectTarget) {
+			w, err := r.dialWinner(rctx, tg.Candidate, tg.Kind, tok, tlsx, nil, tg.Allow0RTT)
 			if err != nil {
 				ch <- nil
 				return
@@ -74,10 +74,12 @@ func (r *runner) earlyDirectRaceFlags(ctx context.Context, cands []link.Candidat
 	return first
 }
 
-type earlyTarget struct {
-	cand      link.Candidate
-	kind      string
-	allow0RTT bool
+// EarlyDirectTarget is one candidate target produced by EarlyDirectTargets for
+// an early PunchPing-gated direct dial.
+type EarlyDirectTarget struct {
+	Candidate link.Candidate
+	Kind      string
+	Allow0RTT bool
 }
 
 func directKindFor(c link.Candidate) string {
@@ -87,23 +89,27 @@ func directKindFor(c link.Candidate) string {
 	return "direct-wan"
 }
 
-// earlyDirectTargets turns the cached candidates and the observed PunchPing
-// source address into dial targets. Only the proven source address is allowed
-// to use 0-RTT DialEarly; any other cached candidate stays on 1-RTT so an
+// EarlyDirectTargets turns the cached/known candidates and the observed
+// PunchPing source address into dial targets. Only the proven source address is
+// allowed to use 0-RTT DialEarly; any other candidate stays on 1-RTT so an
 // unreachable private LAN IP can never false-win over a live WAN srflx path.
-func earlyDirectTargets(cands []link.Candidate, from net.Addr, allow0RTT bool) []earlyTarget {
-	ap, hasFrom := udpAddrPort(from)
+// When from is a valid UDP address not present in cands, it is appended as a
+// proven target eligible for 0-RTT (for example when the peer's NAT mapping
+// rotated or a symmetric node punched back). When from is nil or invalid,
+// 0-RTT is allowed only if exactly one candidate is present.
+func EarlyDirectTargets(cands []link.Candidate, from net.Addr, allow0RTT bool) []EarlyDirectTarget {
+	ap, hasFrom := validPrflxAddr(from)
 	if !hasFrom {
 		// Synthetic unit tests may signal nil; allow 0-RTT only when a single
 		// candidate is present (no multi-candidate Happy-Eyeballs trap).
 		use0RTT := allow0RTT && len(cands) == 1
-		out := make([]earlyTarget, 0, len(cands))
+		out := make([]EarlyDirectTarget, 0, len(cands))
 		for _, c := range cands {
-			out = append(out, earlyTarget{cand: c, kind: directKindFor(c), allow0RTT: use0RTT})
+			out = append(out, EarlyDirectTarget{Candidate: c, Kind: directKindFor(c), Allow0RTT: use0RTT})
 		}
 		return out
 	}
-	var out []earlyTarget
+	var out []EarlyDirectTarget
 	matched := false
 	for _, c := range cands {
 		cap, ok := candidateAddrPort(c)
@@ -111,10 +117,10 @@ func earlyDirectTargets(cands []link.Candidate, from net.Addr, allow0RTT bool) [
 		if isProven {
 			matched = true
 		}
-		out = append(out, earlyTarget{
-			cand:      c,
-			kind:      directKindFor(c),
-			allow0RTT: allow0RTT && isProven,
+		out = append(out, EarlyDirectTarget{
+			Candidate: c,
+			Kind:      directKindFor(c),
+			Allow0RTT: allow0RTT && isProven,
 		})
 	}
 	if !matched {
@@ -125,7 +131,7 @@ func earlyDirectTargets(cands []link.Candidate, from net.Addr, allow0RTT bool) [
 		if isLocalCandidate(netiface.List(), proven) {
 			proven.Type = "host"
 		}
-		out = append(out, earlyTarget{cand: proven, kind: directKindFor(proven), allow0RTT: allow0RTT})
+		out = append(out, EarlyDirectTarget{Candidate: proven, Kind: directKindFor(proven), Allow0RTT: allow0RTT})
 	}
 	return out
 }
