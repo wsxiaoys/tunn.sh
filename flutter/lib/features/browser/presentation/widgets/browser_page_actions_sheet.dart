@@ -5,7 +5,6 @@ import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart
 
 /// The actions the page-actions (`⋮`) sheet can pop.
 enum BrowserPageAction {
-  selectExit,
   toggleStandalone,
   toggleRewriteHost,
   copyUrl,
@@ -30,7 +29,6 @@ class BrowserPageActionsSheet extends StatelessWidget {
     required this.standalone,
     required this.pageTitle,
     required this.pageUrl,
-    this.exitNodeName,
     this.showRewriteHost = false,
     this.canRewriteHost = false,
     this.rewriteHostEnabled = false,
@@ -42,9 +40,6 @@ class BrowserPageActionsSheet extends StatelessWidget {
   /// actions say which page they act on (both empty without a page).
   final String pageTitle;
   final String pageUrl;
-
-  /// Active exit node name, or null when Direct (Off).
-  final String? exitNodeName;
 
   /// Whether there is a non-empty URL to copy.
   final bool canCopyUrl;
@@ -80,13 +75,9 @@ class BrowserPageActionsSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
     final pageLabel = pageTitle.isNotEmpty
         ? pageTitle
         : (browserHostOf(pageUrl) ?? 'No page open');
-    final hasExit = exitNodeName != null && exitNodeName!.isNotEmpty;
-    final exitSummary = hasExit ? exitNodeName! : 'Off';
     return BrowserSheetBody(
       scrollable: true,
       children: [
@@ -95,36 +86,6 @@ class BrowserPageActionsSheet extends StatelessWidget {
           title: pageLabel,
           subtitle: pageUrl.isEmpty ? null : formatBrowserDisplayUrl(pageUrl),
         ),
-        _SheetActionTile(
-          key: const ValueKey('page-action-exit-node'),
-          icon: Icons.outbound_rounded,
-          label: 'Exit node',
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 140),
-                child: Text(
-                  exitSummary,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: hasExit ? scheme.primary : scheme.onSurfaceVariant,
-                    fontWeight: hasExit ? FontWeight.w600 : FontWeight.w400,
-                  ),
-                ),
-              ),
-              const SizedBox(width: TunnSpace.xs),
-              Icon(
-                Icons.chevron_right_rounded,
-                size: 18,
-                color: scheme.onSurfaceVariant,
-              ),
-            ],
-          ),
-          onTap: () => Navigator.of(context).pop(BrowserPageAction.selectExit),
-        ),
-        const BrowserSheetDivider(key: ValueKey('page-actions-exit-divider')),
         _SheetActionTile(
           enabled: canUsePage,
           icon: Icons.link_rounded,

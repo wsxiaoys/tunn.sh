@@ -71,7 +71,6 @@ extension _BrowserPageActions on _BrowserPageState {
         standalone: workspace.activeStandalone,
         pageTitle: workspace.hasPage ? workspace.title : '',
         pageUrl: pageUrl,
-        exitNodeName: workspace.exitNodeName,
         showRewriteHost: workspace.hasPage && isTunnHostUrl(pageUrl),
         canRewriteHost: workspace.hasPage && isRewriteHostSupportedUrl(pageUrl),
         rewriteHostEnabled: workspace.activeRewriteHost,
@@ -82,8 +81,6 @@ extension _BrowserPageActions on _BrowserPageState {
       return;
     }
     switch (action) {
-      case BrowserPageAction.selectExit:
-        await _openExitPicker();
       case BrowserPageAction.toggleStandalone:
         workspace.setStandalone(!workspace.activeStandalone);
         _syncChrome();
