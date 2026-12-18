@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
@@ -18,44 +17,15 @@ import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
+import '../../support/push_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
 import '../../support/test_ssh_key.dart';
-import 'push_controller_test.dart';
-
-class _RecordingTerminalRepo implements SshTerminalRepository {
-  final List<RoomTarget> openedHosts = [];
-  final List<ControllableAuxSession> sessions = [];
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-    bool keepSize = false,
-  }) async {
-    openedHosts.add(host);
-    final session = ControllableAuxSession(
-      state: const TermState(
-        muxer: 'herdr',
-        tabs: [
-          TerminalTab(id: 'tab-1', title: 'shell', active: true),
-          TerminalTab(id: 'tab-7', title: 'claude'),
-        ],
-      ),
-    );
-    sessions.add(session);
-    return session;
-  }
-}
 
 class _SequencedRoomClient implements RoomClient {
   _SequencedRoomClient(this._responses);
@@ -96,7 +66,8 @@ void main() {
       ThemeController themeController,
       PushController pushController,
       FakePushService pushService,
-      _RecordingTerminalRepo terminalRepo,
+      FakeTerminalRepository terminalRepo,
+      List<ControllableAuxSession> terminalSessions,
       List<String> execCmds,
     })
   >
@@ -118,7 +89,20 @@ void main() {
       repo,
       roomClient ?? FakeRoomClient(info: room),
     );
-    final terminalRepo = _RecordingTerminalRepo();
+    final terminalSessions = <ControllableAuxSession>[];
+    final terminalRepo = FakeTerminalRepository.callback((_, _, _) {
+      final session = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab-1', title: 'shell', active: true),
+            TerminalTab(id: 'tab-7', title: 'claude'),
+          ],
+        ),
+      );
+      terminalSessions.add(session);
+      return session;
+    });
     final workspaceController = TerminalWorkspaceController(terminalRepo);
     final themeController = ThemeController(
       ThemePreferencesRepository(MemoryKvStore()),
@@ -180,6 +164,7 @@ void main() {
       pushController: pushController,
       pushService: pushService,
       terminalRepo: terminalRepo,
+      terminalSessions: terminalSessions,
       execCmds: execCmds,
     );
   }
@@ -259,8 +244,8 @@ void main() {
       );
 
       expect(find.byType(TerminalPage), findsOneWidget);
-      expect(harness.terminalRepo.openedHosts.map((h) => h.name), ['gpu']);
-      expect(harness.terminalRepo.sessions.single.selectedTabs, ['tab-7']);
+      expect(harness.terminalRepo.connectCalls.map((c) => c.host.name), ['gpu']);
+      expect(harness.terminalSessions.single.selectedTabs, ['tab-7']);
       expect(pushService.clearedDeliveries, [
         {'node': 'gpu', 'tab': 'tab-7'},
       ]);
@@ -293,7 +278,7 @@ void main() {
 
       expect(find.byType(TerminalPage), findsNothing);
       expect(find.text('Inbox'), findsWidgets);
-      expect(harness.terminalRepo.openedHosts, isEmpty);
+      expect(harness.terminalRepo.connectCalls, isEmpty);
       expect(pushService.clearedDeliveries, [
         {'node': 'gone-node', 'tab': 'tab-99'},
       ]);
@@ -411,7 +396,7 @@ void main() {
       // the pending tap must wait rather than misrouting against stale state.
       expect(harness.roomController.status, RoomStatus.connecting);
       expect(harness.roomController.room, isNotNull);
-      expect(harness.terminalRepo.openedHosts, isEmpty);
+      expect(harness.terminalRepo.connectCalls, isEmpty);
       expect(pushService.clearedDeliveries, isEmpty);
 
       // Deliver the live room; the tap now flushes and opens the live terminal.
@@ -420,8 +405,8 @@ void main() {
 
       expect(harness.roomController.status, RoomStatus.ready);
       expect(find.byType(TerminalPage), findsOneWidget);
-      expect(harness.terminalRepo.openedHosts.map((h) => h.name), ['gpu']);
-      expect(harness.terminalRepo.sessions.single.selectedTabs, ['tab-7']);
+      expect(harness.terminalRepo.connectCalls.map((c) => c.host.name), ['gpu']);
+      expect(harness.terminalSessions.single.selectedTabs, ['tab-7']);
       expect(pushService.clearedDeliveries, [
         {'node': 'gpu', 'tab': 'tab-7'},
       ]);
@@ -465,7 +450,7 @@ void main() {
 
       expect(harness.roomController.status, RoomStatus.connecting);
       expect(harness.roomController.room, isNotNull);
-      expect(harness.terminalRepo.openedHosts, isEmpty);
+      expect(harness.terminalRepo.connectCalls, isEmpty);
       expect(pushService.clearedDeliveries, isEmpty);
 
       gate.complete();
@@ -474,7 +459,7 @@ void main() {
       expect(harness.roomController.status, RoomStatus.ready);
       expect(find.byType(TerminalPage), findsNothing);
       expect(find.text('Inbox'), findsWidgets);
-      expect(harness.terminalRepo.openedHosts, isEmpty);
+      expect(harness.terminalRepo.connectCalls, isEmpty);
       expect(pushService.clearedDeliveries, [
         {'node': 'gpu', 'tab': 'tab-7'},
       ]);

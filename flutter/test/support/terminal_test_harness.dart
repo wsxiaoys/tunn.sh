@@ -16,45 +16,7 @@ import 'room_doubles.dart';
 import 'sftp_doubles.dart';
 import 'terminal_doubles.dart';
 
-/// Pumps frames until [finder] matches at least one widget, then settles.
-Future<void> pumpUntilFound(
-  WidgetTester tester,
-  Finder finder, {
-  Duration timeout = const Duration(seconds: 5),
-}) async {
-  final deadline = DateTime.now().add(timeout);
-  while (DateTime.now().isBefore(deadline)) {
-    await tester.pump();
-    if (finder.evaluate().isNotEmpty) {
-      await tester.pumpAndSettle();
-      return;
-    }
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 10)),
-    );
-  }
-  await tester.pumpAndSettle();
-  expect(finder, findsOneWidget);
-}
-
-/// Pumps frames until [predicate] returns true.
-Future<void> pumpUntilCondition(
-  WidgetTester tester,
-  bool Function() predicate, {
-  Duration timeout = const Duration(seconds: 5),
-}) async {
-  final deadline = DateTime.now().add(timeout);
-  while (DateTime.now().isBefore(deadline)) {
-    await tester.pump();
-    if (predicate()) {
-      return;
-    }
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 10)),
-    );
-  }
-  expect(predicate(), isTrue);
-}
+export 'pump_helpers.dart';
 
 /// Drains both [FakeAsync] microtasks and root-zone microtasks (such as
 /// `StreamSubscription.cancel()` on an already-closed stream returning Dart's

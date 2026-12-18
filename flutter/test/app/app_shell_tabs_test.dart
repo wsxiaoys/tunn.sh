@@ -18,7 +18,6 @@ import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 
-import '../features/push/push_controller_test.dart';
 import '../support/push_doubles.dart';
 import '../support/room_doubles.dart';
 import 'app_shell_test_support.dart';

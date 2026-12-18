@@ -6,14 +6,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/terminal_dev_preview_native_bridge.dart';
 import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -28,19 +25,6 @@ import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
 import '../../support/terminal_test_harness.dart';
 import 'terminal_dev_preview_test_support.dart';
-
-class _CountingSftpRepository implements SftpRepository {
-  _CountingSftpRepository(this.session);
-
-  final SftpSession session;
-  int connectCalls = 0;
-
-  @override
-  Future<SftpSession> connect(RoomTarget host) async {
-    connectCalls += 1;
-    return session;
-  }
-}
 
 void main() {
   group('TerminalPage Dev Preview host integration', () {
@@ -1028,7 +1012,7 @@ void main() {
           home: '/home/dev',
           listMissingAsEmpty: true,
         );
-        final fallbackRepo = _CountingSftpRepository(fallbackSftp);
+        final fallbackRepo = FakeSftpRepository(fallbackSftp);
         final auxSession = ControllableAuxSession(sftpSession: reusedSftp);
         final (:workspace, controller: sessionController, themeController: _) =
             await pumpTerminalPage(
@@ -1100,7 +1084,7 @@ void main() {
           home: '/home/dev',
           listMissingAsEmpty: true,
         );
-        final fallbackRepo = _CountingSftpRepository(fallbackSftp);
+        final fallbackRepo = FakeSftpRepository(fallbackSftp);
         final auxSession = ControllableAuxSession();
         final (:workspace, controller: sessionController, themeController: _) =
             await pumpTerminalPage(

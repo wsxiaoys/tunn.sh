@@ -19,12 +19,29 @@ class NoNetworkSftpRepository implements SftpRepository {
 }
 
 class FakeSftpRepository implements SftpRepository {
-  FakeSftpRepository(this.session);
+  FakeSftpRepository(SftpSession this.session) : _onConnect = null;
 
-  final FakeSftpSession session;
+  FakeSftpRepository.callback(
+    FutureOr<SftpSession> Function(RoomTarget host) onConnect,
+  ) : session = null,
+      _onConnect = onConnect;
+
+  FakeSftpRepository.pending([Future<SftpSession>? future])
+    : session = null,
+      _onConnect = ((_) => future ?? Completer<SftpSession>().future);
+
+  final SftpSession? session;
+  final FutureOr<SftpSession> Function(RoomTarget host)? _onConnect;
+  int connectCalls = 0;
 
   @override
-  Future<SftpSession> connect(RoomTarget host) async => session;
+  Future<SftpSession> connect(RoomTarget host) async {
+    connectCalls += 1;
+    if (_onConnect != null) {
+      return _onConnect(host);
+    }
+    return session!;
+  }
 }
 
 class ThrowingSftpRepository implements SftpRepository {

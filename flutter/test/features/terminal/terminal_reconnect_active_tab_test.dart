@@ -1,118 +1,23 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/domain/tunnel_route.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
 
-class _ReconnectFakeSession
-    implements SshTerminalSession, SshSessionAux, InitialTabAwareSession {
-  _ReconnectFakeSession({
-    required this.state,
-    required this.initialTabAccepted,
-  });
-
-  final TermState state;
-
-  @override
-  final bool initialTabAccepted;
-
-  final StreamController<Uint8List> _stdout = StreamController<Uint8List>();
-  final StreamController<Uint8List> _stderr = StreamController<Uint8List>();
-  final Completer<void> _done = Completer<void>();
-  bool _alive = true;
-
-  @override
-  Stream<Uint8List> get stdout => _stdout.stream;
-
-  @override
-  Stream<Uint8List> get stderr => _stderr.stream;
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  bool get isAlive => _alive && !_done.isCompleted;
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
-
-  @override
-  Future<void> send(List<int> data) async {}
-
-  @override
-  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
-
-  @override
-  Future<TermState?> fetchState() async => state;
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async => state;
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  Future<void> releaseSize() async {}
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 5),
-    int maxBytes = 64 * 1024,
-  }) async => const ExecOutput(exitCode: 0, stdout: '', stderr: '');
-
-  @override
-  Future<SftpSession> openSftp() =>
-      Future<SftpSession>.error(UnsupportedError('no sftp'));
-
-  @override
-  void resetCtrlBackoff() {}
-
-  void simulateStreamClosed() {
-    _alive = false;
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-  }
-
-  @override
-  Future<void> close() async {
-    simulateStreamClosed();
-    await _stdout.close();
-    await _stderr.close();
-  }
-}
-
 void main() {
   test(
     'unexpected disconnect auto-reconnect passes lastKnownActiveTabId as initialTabId without arming tab-switch scrim',
     () async {
-      late _ReconnectFakeSession firstSession;
-      late _ReconnectFakeSession secondSession;
+      late ControllableAuxSession firstSession;
+      late ControllableAuxSession secondSession;
       final reconnected = Completer<void>();
 
       final repo = FakeTerminalRepository.callback((_, initialTabId, attempt) {
         if (attempt == 0) {
-          firstSession = _ReconnectFakeSession(
-            initialTabAccepted: false,
+          firstSession = ControllableAuxSession(
             state: const TermState(
               muxer: 'hc',
               tabs: [
@@ -124,7 +29,7 @@ void main() {
           );
           return firstSession;
         }
-        secondSession = _ReconnectFakeSession(
+        secondSession = ControllableAuxSession(
           initialTabAccepted: initialTabId == 't2',
           state: TermState(
             muxer: 'hc',
@@ -162,7 +67,7 @@ void main() {
       expect(controller.isSwitchingTab, isFalse);
 
       // Simulate unexpected L1/stream termination (`stream_closed`).
-      firstSession.simulateStreamClosed();
+      firstSession.triggerDrop();
       await reconnected.future.timeout(const Duration(seconds: 2));
       await Future<void>.delayed(Duration.zero);
 

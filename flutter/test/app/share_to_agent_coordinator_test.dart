@@ -5,7 +5,6 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/share_to_agent_coordinator.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/platform/share_handoff_service.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -20,6 +19,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/features/terminal/presentation/widgets/share_to_agent_sheet.dart';
 
 import '../support/core_doubles.dart';
+import '../support/pump_helpers.dart';
 import '../support/room_doubles.dart';
 import '../support/sftp_doubles.dart';
 import '../support/terminal_doubles.dart';
@@ -43,17 +43,15 @@ Future<void> _pumpUntil(
   WidgetTester tester,
   bool Function() predicate, {
   Duration timeout = const Duration(seconds: 2),
-}) async {
-  final deadline = DateTime.now().add(timeout);
-  while (!predicate()) {
-    if (DateTime.now().isAfter(deadline)) {
-      fail('Timed out waiting for async I/O condition');
-    }
-    await tester.pump(const Duration(milliseconds: 50));
-    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-  }
-  await tester.pumpAndSettle();
-}
+}) => pumpUntilCondition(
+  tester,
+  predicate,
+  timeout: timeout,
+  pumpDuration: const Duration(milliseconds: 50),
+  pollInterval: Duration.zero,
+  settle: true,
+  checkFirst: true,
+);
 
 class _FakeShareHandoffService implements ShareHandoffService {
   _FakeShareHandoffService({this.pendingShare});
@@ -124,19 +122,6 @@ class _RecordingAuxSession extends ControllableAuxSession {
       harness: harness,
       prompt: prompt,
     );
-  }
-}
-
-class _CountingSftpRepository implements SftpRepository {
-  _CountingSftpRepository(this.sessionFactory);
-
-  SftpSession Function(RoomTarget host) sessionFactory;
-  int connectCalls = 0;
-
-  @override
-  Future<SftpSession> connect(RoomTarget host) async {
-    connectCalls += 1;
-    return sessionFactory(host);
   }
 }
 
@@ -269,7 +254,7 @@ void main() {
     testWidgets(
       'cold-start takePendingShare skips SFTP for text/URL share, opens target node, calls newTab, and cleans up batch',
       (tester) async {
-        final sftpRepo = _CountingSftpRepository(
+        final sftpRepo = FakeSftpRepository.callback(
           (_) => FakeSftpSession(home: '/home/dev'),
         );
         final harness = await _pumpCoordinatorHost(
@@ -325,7 +310,7 @@ void main() {
           home: '/home/dev',
           listMissingAsEmpty: true,
         );
-        final sftpRepo = _CountingSftpRepository((_) => fakeSftp);
+        final sftpRepo = FakeSftpRepository.callback((_) => fakeSftp);
         final harness = await _pumpCoordinatorHost(
           tester,
           sftpRepository: sftpRepo,
@@ -384,7 +369,7 @@ void main() {
     testWidgets('dismissing the sheet still calls cleanupShareBatch', (
       tester,
     ) async {
-      final sftpRepo = _CountingSftpRepository(
+      final sftpRepo = FakeSftpRepository.callback(
         (_) => FakeSftpSession(home: '/home/dev'),
       );
       final harness = await _pumpCoordinatorHost(
@@ -432,7 +417,7 @@ void main() {
           home: '/home/dev',
           listMissingAsEmpty: true,
         );
-        final sftpRepo = _CountingSftpRepository((_) {
+        final sftpRepo = FakeSftpRepository.callback((_) {
           if (shouldFail) {
             throw StateError('SFTP unreachable');
           }
@@ -525,7 +510,7 @@ void main() {
           home: '/home/dev',
           listMissingAsEmpty: true,
         );
-        final sftpRepo = _CountingSftpRepository((_) => fakeSftp);
+        final sftpRepo = FakeSftpRepository.callback((_) => fakeSftp);
 
         final harness = await _pumpCoordinatorHost(
           tester,
@@ -610,7 +595,7 @@ void main() {
           home: '/home/dev',
           listMissingAsEmpty: true,
         );
-        final sftpRepo = _CountingSftpRepository((_) => fallbackSftp);
+        final sftpRepo = FakeSftpRepository.callback((_) => fallbackSftp);
         final harness = await _pumpCoordinatorHost(
           tester,
           pendingShare: BridgeSharePayload(
@@ -679,7 +664,7 @@ void main() {
           home: '/home/dev',
           listMissingAsEmpty: true,
         );
-        final sftpRepo = _CountingSftpRepository(
+        final sftpRepo = FakeSftpRepository.callback(
           (_) => FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
         );
         final harness = await _pumpCoordinatorHost(
@@ -762,7 +747,7 @@ void main() {
         final logFile = File('${tempDir.path}/err.log')
           ..writeAsStringSync('err');
 
-        final sftpRepo = _CountingSftpRepository(
+        final sftpRepo = FakeSftpRepository.callback(
           (_) => FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
         );
         final harness = await _pumpCoordinatorHost(
@@ -821,7 +806,7 @@ void main() {
           ..writeAsStringSync('slow upload');
 
         final openSftpGate = Completer<SftpSession>();
-        final sftpRepo = _CountingSftpRepository(
+        final sftpRepo = FakeSftpRepository.callback(
           (_) => FakeSftpSession(home: '/home/dev', listMissingAsEmpty: true),
         );
         final harness = await _pumpCoordinatorHost(

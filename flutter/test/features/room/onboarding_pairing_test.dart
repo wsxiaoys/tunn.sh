@@ -26,7 +26,6 @@ import '../../support/push_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
-import '../push/push_controller_test.dart';
 
 const _link = 'https://app.tunn.sh/#t=secret123';
 
