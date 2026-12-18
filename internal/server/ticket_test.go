@@ -17,6 +17,7 @@ import (
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
+	"golang.org/x/time/rate"
 
 	"tunn.sh/internal/mesh"
 )
@@ -349,5 +350,102 @@ func TestConnectTicketDefaultsToRestricted(t *testing.T) {
 	}
 	if lr, ok, err := h.s.Mesh.Store.Lookup(nodeKey); err != nil || !ok || lr.Node.Restricted {
 		t.Fatalf("after repeat ticket on unrestricted node, Lookup = (%+v, ok=%v, err=%v), want Restricted=false", lr, ok, err)
+	}
+}
+
+func TestCmdTicketMetricsAndRateLimit(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	clientBin := filepath.Join(dir, "tunn")
+	if err := os.WriteFile(clientBin, []byte("fake-tunn-client"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := newSSHTestServer(t, Config{
+		HostKeyPath: filepath.Join(dir, "host_ed25519"),
+		RoomsDir:    filepath.Join(dir, "rooms"),
+		ClientPath:  clientBin,
+		MetricsAddr: "127.0.0.1:0",
+	})
+	// Allow 4 attempts from the same IP bucket, then reject the 5th.
+	s.ticketLimiter = newRoomCreateLimiter(roomCreateLimitConfig{
+		ratePerIP:   rate.Every(time.Hour),
+		burstPerIP:  4,
+		rateGlobal:  rate.Every(time.Millisecond),
+		burstGlobal: 100,
+	})
+	addr := listenSSHTest(t, s, false).Addr().String()
+
+	_, adminKey := mintSigner(t)
+	room, err := s.Mesh.Store.CreateRoom(adminKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	singleUse, err := s.mintTicket(room.ID, room.Rev, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, err := s.mintTicketAt(room.ID, 0, time.Now().Add(-10*time.Minute), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Valid single-use ticket -> result="ok".
+	n1Signer, _ := mintSigner(t)
+	n1Client := dialSSH(t, addr, n1Signer)
+	out, _, code := runSSH(t, n1Client, "connect --ticket "+singleUse)
+	if code != 0 || !strings.Contains(out, `exec "$bin" connect --relay`) {
+		t.Fatalf("valid ticket = (%d, %q), want bootstrapScript", code, out)
+	}
+	if got := gatherMetricValue(t, s, "tunn_pair_attempts_total", map[string]string{"result": "ok"}); got != 1 {
+		t.Fatalf("tunn_pair_attempts_total{ok} = %v, want 1", got)
+	}
+
+	// 2. Replayed single-use ticket -> result="rev_mismatch" (exit 0 error script).
+	n2Signer, _ := mintSigner(t)
+	n2Client := dialSSH(t, addr, n2Signer)
+	out, _, code = runSSH(t, n2Client, "connect --ticket "+singleUse)
+	if code != 0 || !strings.HasSuffix(strings.TrimSpace(out), "exit 1") {
+		t.Fatalf("replayed ticket = (%d, %q), want exit-1 script with SSH exit 0", code, out)
+	}
+	if got := gatherMetricValue(t, s, "tunn_pair_attempts_total", map[string]string{"result": "rev_mismatch"}); got != 1 {
+		t.Fatalf("tunn_pair_attempts_total{rev_mismatch} = %v, want 1", got)
+	}
+
+	// 3. Expired ticket -> result="expired".
+	out, _, code = runSSH(t, n2Client, "connect --ticket "+expired)
+	if code != 0 || !strings.Contains(out, "expired") {
+		t.Fatalf("expired ticket = (%d, %q), want expired error script", code, out)
+	}
+	if got := gatherMetricValue(t, s, "tunn_pair_attempts_total", map[string]string{"result": "expired"}); got != 1 {
+		t.Fatalf("tunn_pair_attempts_total{expired} = %v, want 1", got)
+	}
+
+	// 4. Invalid ticket -> result="invalid".
+	out, _, code = runSSH(t, n2Client, "connect --ticket tk_notvalid.sig")
+	if code != 0 || !strings.Contains(out, "invalid") {
+		t.Fatalf("invalid ticket = (%d, %q), want invalid error script", code, out)
+	}
+	if got := gatherMetricValue(t, s, "tunn_pair_attempts_total", map[string]string{"result": "invalid"}); got != 1 {
+		t.Fatalf("tunn_pair_attempts_total{invalid} = %v, want 1", got)
+	}
+
+	// 5. 5th attempt from the same IP hits the per-IP rate limit -> result="rate_limited_ip"
+	//    and does not enroll the key even with a valid reusable ticket.
+	reusable, err := s.mintTicket(room.ID, 0, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n3Signer, n3Key := mintSigner(t)
+	n3Client := dialSSH(t, addr, n3Signer)
+	out, _, code = runSSH(t, n3Client, "connect --ticket "+reusable)
+	if code != 0 || !strings.Contains(out, "too many ticket attempts") || !strings.HasSuffix(strings.TrimSpace(out), "exit 1") {
+		t.Fatalf("rate-limited ticket = (%d, %q), want rate-limit error script", code, out)
+	}
+	if got := gatherMetricValue(t, s, "tunn_pair_attempts_total", map[string]string{"result": "rate_limited_ip"}); got != 1 {
+		t.Fatalf("tunn_pair_attempts_total{rate_limited_ip} = %v, want 1", got)
+	}
+	if _, ok, err := s.Mesh.Store.Lookup(n3Key); err != nil || ok {
+		t.Fatalf("rate-limited key Lookup = (ok=%v, err=%v), want not enrolled", ok, err)
 	}
 }

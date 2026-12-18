@@ -1,5 +1,6 @@
 package sh.tunn.app
 
+import java.net.URI
 import java.util.Locale
 import org.json.JSONTokener
 
@@ -55,6 +56,25 @@ internal object TunnBrowserPolicies {
             in ALLOWED_EXTERNAL_SCHEMES -> BrowserSchemeDecision.OPEN_EXTERNALLY
             else -> BrowserSchemeDecision.BLOCK
         }
+    }
+
+    /**
+     * Validates a URL passed to `TunnBrowserHostApi.loadUrl`, rejecting empty,
+     * whitespace-containing, or malformed URIs (and `http`/`https` URIs with no
+     * authority) so Android rejects bad URLs with `bad-url` just like iOS.
+     */
+    fun isValidLoadUrl(url: String): Boolean {
+        if (url.isBlank() || url.any { it.isWhitespace() }) return false
+        val parsed = runCatching { URI(url) }.getOrNull() ?: return false
+        val scheme = parsed.scheme ?: return false
+        if (scheme.isEmpty()) return false
+        if ((scheme.equals("http", ignoreCase = true) || scheme.equals("https", ignoreCase = true)) &&
+            parsed.host.isNullOrBlank() &&
+            parsed.rawAuthority.isNullOrBlank()
+        ) {
+            return false
+        }
+        return true
     }
 
     fun isLocalProxyHost(host: String?, proxyHost: String, proxyPort: Int): Boolean {

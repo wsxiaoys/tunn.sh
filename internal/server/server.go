@@ -132,6 +132,7 @@ type Server struct {
 	proxyProtocol     bool
 	sshLimiter        *sshConnLimiter
 	roomCreateLimiter *roomCreateLimiter
+	ticketLimiter     *roomCreateLimiter
 	metrics           *metrics.Metrics
 
 	rigUpstream *url.URL
@@ -201,6 +202,7 @@ func New(cfg Config) (*Server, error) {
 		proxyProtocol:     cfg.SSHProxyProtocol,
 		sshLimiter:        defaultSSHConnLimiter(),
 		roomCreateLimiter: defaultRoomCreateLimiter(),
+		ticketLimiter:     defaultTicketLimiter(),
 		metrics:           m,
 		rigUpstream:       rigUpstream,
 		rigClient:         rigClient,

@@ -14,6 +14,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.BinaryMessenger
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URI
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ExecutorService
@@ -226,28 +227,6 @@ class TunnShareBridge internal constructor(
     private fun isAllowedShareUri(uri: Uri): Boolean =
         uri.scheme.equals(ContentResolver.SCHEME_CONTENT, ignoreCase = true)
 
-    private fun classifyTextAndUrl(
-        rawText: String?,
-        rawSubject: String?,
-    ): Pair<String?, String?> {
-        val trimmedText = rawText?.trim()?.takeIf { it.isNotEmpty() }
-        val trimmedSubject = rawSubject?.trim()?.takeIf { it.isNotEmpty() }
-        val candidate = trimmedText ?: trimmedSubject ?: return Pair(null, null)
-
-        if (isSingleHttpUrl(candidate)) {
-            return Pair(null, candidate)
-        }
-        return Pair(candidate, null)
-    }
-
-    private fun isSingleHttpUrl(value: String): Boolean {
-        if (value.any { it.isWhitespace() }) return false
-        val parsed = runCatching { Uri.parse(value) }.getOrNull() ?: return false
-        val scheme = parsed.scheme?.lowercase(Locale.US) ?: return false
-        if (scheme != "http" && scheme != "https") return false
-        return !parsed.host.isNullOrBlank()
-    }
-
     private fun copyUrisToBatch(
         uris: List<Uri>,
         batchDir: File,
@@ -349,5 +328,58 @@ class TunnShareBridge internal constructor(
         private val IMAGE_EXTENSIONS = setOf(
             "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "svg", "avif", "tif", "tiff",
         )
+
+        /**
+         * Classifies incoming `Intent.EXTRA_TEXT` and `Intent.EXTRA_SUBJECT`
+         * into `(sharedText, sharedUrl)`, preserving `rawSubject` as a title
+         * when both extras are present (for example, Android browsers sharing
+         * a page title in `EXTRA_SUBJECT` and its URL in `EXTRA_TEXT`).
+         */
+        internal fun classifyTextAndUrl(
+            rawText: String?,
+            rawSubject: String?,
+        ): Pair<String?, String?> {
+            val trimmedText = rawText?.trim()?.takeIf { it.isNotEmpty() }
+            val trimmedSubject = rawSubject?.trim()?.takeIf { it.isNotEmpty() }
+            if (trimmedText == null && trimmedSubject == null) {
+                return Pair(null, null)
+            }
+            if (trimmedText == null) {
+                return if (isSingleHttpUrl(trimmedSubject!!)) {
+                    Pair(null, trimmedSubject)
+                } else {
+                    Pair(trimmedSubject, null)
+                }
+            }
+            if (trimmedSubject == null) {
+                return if (isSingleHttpUrl(trimmedText)) {
+                    Pair(null, trimmedText)
+                } else {
+                    Pair(trimmedText, null)
+                }
+            }
+            if (isSingleHttpUrl(trimmedText)) {
+                return if (trimmedSubject == trimmedText) {
+                    Pair(null, trimmedText)
+                } else {
+                    Pair(trimmedSubject, trimmedText)
+                }
+            }
+            if (isSingleHttpUrl(trimmedSubject)) {
+                return Pair(trimmedText, trimmedSubject)
+            }
+            if (trimmedText == trimmedSubject || trimmedText.startsWith(trimmedSubject)) {
+                return Pair(trimmedText, null)
+            }
+            return Pair("$trimmedSubject\n$trimmedText", null)
+        }
+
+        internal fun isSingleHttpUrl(value: String): Boolean {
+            if (value.any { it.isWhitespace() }) return false
+            val parsed = runCatching { URI(value) }.getOrNull() ?: return false
+            val scheme = parsed.scheme?.lowercase(Locale.US) ?: return false
+            if (scheme != "http" && scheme != "https") return false
+            return !parsed.host.isNullOrBlank() || !parsed.rawAuthority.isNullOrBlank()
+        }
     }
 }

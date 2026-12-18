@@ -241,4 +241,102 @@ void main() {
       expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'Inbox item tap propagates expectBlocked from item.isLiveBlocked before TermState arrives',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      const initialRoom = RoomInfo(
+        room: 'ab12',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'laptop',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't1',
+                title: 'need-approval',
+                app: 'claude',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                  since: '2026-12-10T10:00:00Z',
+                ),
+              ),
+              RoomAgent(
+                tab: 't2',
+                title: 'build-finished',
+                app: 'codex',
+                status: AgentStatus(
+                  state: AgentState.done,
+                  since: '2026-12-10T10:01:00Z',
+                ),
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomClient = FakeRoomClient(info: initialRoom);
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        roomClient,
+      );
+      addTearDown(roomController.dispose);
+
+      // Keep SSH connect pending (no TermState delivered yet), so frame-1
+      // blocked keypad readiness depends strictly on expectBlockedTab being set.
+      final terminalRepo = FakeTerminalRepository.pending();
+      final workspace = TerminalWorkspaceController(terminalRepo);
+      addTearDown(workspace.dispose);
+
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+      addTearDown(themeController.dispose);
+
+      final inboxRepo = KvInboxRepository(MemoryKvStore());
+
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        terminalRepository: terminalRepo,
+        workspaceController: workspace,
+        themeController: themeController,
+        deps: AppShellDeps(
+          inboxRepository: inboxRepo,
+          clock: () => DateTime.utc(2026, 12, 10, 10, 5),
+        ),
+        frames: 15,
+        step: const Duration(milliseconds: 25),
+      );
+
+      // 1. Tapping a live-blocked Inbox item sets expectBlockedTab('t1').
+      expect(find.text('need-approval'), findsOneWidget);
+      await tester.tap(find.text('need-approval'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(workspace.activeSession?.effectiveActiveTabId, 't1');
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+
+      // Return to Inbox.
+      Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+      await settle(tester);
+
+      // 2. Tapping a non-blocked (`done`) Inbox item clears expectBlockedTab.
+      expect(find.text('build-finished'), findsOneWidget);
+      await tester.tap(find.text('build-finished'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(workspace.activeSession?.effectiveActiveTabId, isNull);
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+    },
+  );
 }

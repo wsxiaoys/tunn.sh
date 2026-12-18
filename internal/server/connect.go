@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -194,19 +195,56 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 // cmdTicket verifies a stateless enrollment ticket and atomically enrolls key
 // into the ticket's room as a restricted node (enforcing Room.Rev when
 // ExpectedRev > 0).
+//
+// Like cmdInvite, alreadyNodeScript, and deniedScript, error paths print a
+// shell script ending in `exit 1` on stdout and return SSH exit code 0 so the
+// `ssh tunn.sh connect --ticket ... | sh` bootstrap pipeline executes the
+// script and surfaces the human-readable error on stderr with shell exit 1.
 func (s *Server) cmdTicket(sess ssh.Session, key string, opts connectOpts) int {
+	if s.ticketLimiter != nil {
+		if allowed, scope := s.ticketLimiter.allow(sess.RemoteAddr()); !allowed {
+			s.metrics.IncPairAttempt("rate_limited_" + scope)
+			slog.Warn("ticket enrollment rate limited", "scope", scope, "ip", clientIP(sess.RemoteAddr()), "fp", fingerprint(sess.PublicKey()))
+			fmt.Fprint(sess, inviteErrorScript(s.Public, "too many ticket attempts; please try again later"))
+			return 0
+		}
+	}
 	claims, err := s.verifyTicket(opts.ticket, time.Now())
 	if err != nil {
+		s.metrics.IncPairAttempt(ticketErrorResult(err))
 		fmt.Fprint(sess, inviteErrorScript(s.Public, ticketReason(err, "")))
 		return 0
 	}
 	if _, err := s.Mesh.EnrollAtRevNamedRestricted(claims.RoomID, claims.ExpectedRev, key, opts.name, true); err != nil {
+		s.metrics.IncPairAttempt(ticketErrorResult(err))
 		roomID := s.inviteRoomID(err, key)
 		fmt.Fprint(sess, inviteErrorScript(s.Public, ticketReason(err, roomID)))
 		return 0
 	}
+	s.metrics.IncPairAttempt("ok")
 	fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 	return 0
+}
+
+func ticketErrorResult(err error) string {
+	switch {
+	case errors.Is(err, errTicketExpired):
+		return "expired"
+	case errors.Is(err, errTicketInvalid):
+		return "invalid"
+	case errors.Is(err, store.ErrRevMismatch):
+		return "rev_mismatch"
+	case errors.Is(err, store.ErrNoRoom):
+		return "no_room"
+	case errors.Is(err, store.ErrKeyTaken):
+		return "key_taken"
+	case errors.Is(err, store.ErrNameTaken):
+		return "name_taken"
+	case errors.Is(err, store.ErrUnavailable):
+		return "unavailable"
+	default:
+		return "error"
+	}
 }
 
 func ticketReason(err error, roomID string) string {

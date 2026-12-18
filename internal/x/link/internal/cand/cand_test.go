@@ -9,6 +9,46 @@ import (
 	"tunn.sh/internal/x/netiface"
 )
 
+func TestSRFLXCandidate(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		mapped netip.AddrPort
+		want   *link.Candidate
+	}{
+		{name: "invalid", mapped: netip.AddrPort{}, want: nil},
+		{name: "zero port", mapped: netip.MustParseAddrPort("203.0.113.5:0"), want: nil},
+		{name: "loopback v4", mapped: netip.MustParseAddrPort("127.0.0.1:40000"), want: nil},
+		{name: "private rfc1918", mapped: netip.MustParseAddrPort("192.168.1.5:40000"), want: nil},
+		{name: "cgnat", mapped: netip.MustParseAddrPort("100.64.1.5:40000"), want: nil},
+		{name: "ula v6", mapped: netip.MustParseAddrPort("[fd00::1]:40000"), want: nil},
+		{
+			name:   "public v4",
+			mapped: netip.MustParseAddrPort("203.0.113.5:40000"),
+			want:   &link.Candidate{Type: "srflx", Host: "203.0.113.5", Port: 40000},
+		},
+		{
+			name:   "ipv4-mapped public v6 unmapped",
+			mapped: netip.MustParseAddrPort("[::ffff:203.0.113.5]:40000"),
+			want:   &link.Candidate{Type: "srflx", Host: "203.0.113.5", Port: 40000},
+		},
+		{
+			name:   "public v6",
+			mapped: netip.MustParseAddrPort("[2001:db8::7]:40000"),
+			want:   &link.Candidate{Type: "srflx", Host: "2001:db8::7", Port: 40000},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SRFLXCandidate(tc.mapped)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("SRFLXCandidate(%v) = %+v, want %+v", tc.mapped, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestSynthesizeNAT64WithPrefix(t *testing.T) {
 	t.Parallel()
 

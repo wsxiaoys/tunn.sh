@@ -180,6 +180,29 @@ void main() {
       expect(calls.single.$1, 'loadUrl');
       expect(calls.single.$2, ['http://gpu.tunn:3000']);
     });
+
+    test('loadUrl surfaces PlatformException(bad-url) from native bridge', () async {
+      controller.attach(7);
+      const channel =
+          'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.loadUrl.7';
+      const codec = TunnBrowserHostApi.pigeonChannelCodec;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockDecodedMessageHandler<Object?>(
+            const BasicMessageChannel<Object?>(channel, codec),
+            (Object? message) async => <Object?>[
+              'bad-url',
+              'loadUrl needs a valid URL string.',
+              null,
+            ],
+          );
+
+      await expectLater(
+        () => controller.loadUrl('not a valid url'),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'bad-url'),
+        ),
+      );
+    });
   });
 
   group('NativeBrowserController events', () {

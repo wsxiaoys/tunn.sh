@@ -100,4 +100,57 @@ class TunnShareBridgeTest {
             cacheDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun classifyTextAndUrlPreservesSubjectWhenBothExtrasPresent() {
+        // Browser share: EXTRA_SUBJECT is the page title, EXTRA_TEXT is the URL.
+        assertEquals(
+            Pair("Example Page Title", "https://example.com/docs"),
+            TunnShareBridge.classifyTextAndUrl(
+                rawText = "  https://example.com/docs  ",
+                rawSubject = "  Example Page Title  ",
+            ),
+        )
+
+        // Duplicate subject matching the URL is not repeated as text.
+        assertEquals(
+            Pair(null, "https://example.com/docs"),
+            TunnShareBridge.classifyTextAndUrl(
+                rawText = "https://example.com/docs",
+                rawSubject = "https://example.com/docs",
+            ),
+        )
+
+        // Subject + body text (neither is a single URL): keep subject as title line.
+        assertEquals(
+            Pair("Weekly summary\nHere are the notes.", null),
+            TunnShareBridge.classifyTextAndUrl(
+                rawText = "Here are the notes.",
+                rawSubject = "Weekly summary",
+            ),
+        )
+
+        // Subject already prefixes the text: avoid duplicating it.
+        assertEquals(
+            Pair("Weekly summary: details", null),
+            TunnShareBridge.classifyTextAndUrl(
+                rawText = "Weekly summary: details",
+                rawSubject = "Weekly summary",
+            ),
+        )
+
+        // Single-extra fallbacks and blank inputs.
+        assertEquals(
+            Pair(null, "https://example.com"),
+            TunnShareBridge.classifyTextAndUrl(rawText = "https://example.com", rawSubject = null),
+        )
+        assertEquals(
+            Pair("Only subject", null),
+            TunnShareBridge.classifyTextAndUrl(rawText = "   ", rawSubject = "Only subject"),
+        )
+        assertEquals(
+            Pair(null, null),
+            TunnShareBridge.classifyTextAndUrl(rawText = " ", rawSubject = ""),
+        )
+    }
 }

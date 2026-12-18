@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/metrics"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 	"tunn.sh/internal/x/link"
@@ -112,6 +113,7 @@ func punchServer(t *testing.T) (s *Server, roomID string, adminPK ssh.PublicKey)
 func TestCmdPunchSameEdge(t *testing.T) {
 	t.Parallel()
 	s, room, adminPK := punchServer(t)
+	s.metrics = metrics.New("")
 	gpuKey := testKey(t)
 	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
 		t.Fatal(err)
@@ -200,6 +202,7 @@ func TestCmdPunchCrossEdge(t *testing.T) {
 // and a missing argument, so the caller falls back to the relay.
 func TestCmdPunchErrors(t *testing.T) {
 	s, room, adminPK := punchServer(t)
+	s.metrics = metrics.New("")
 	gpuKey := testKey(t)
 	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
 		t.Fatal(err)
@@ -248,6 +251,7 @@ func TestCmdPunchTimeoutCleanup(t *testing.T) {
 	defer func() { punchTimeout = old }()
 
 	s, room, adminPK := punchServer(t)
+	s.metrics = metrics.New("")
 	gpuKey := testKey(t)
 	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
 		t.Fatal(err)
@@ -277,11 +281,14 @@ func TestCmdPunchTimeoutCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	if code := s.cmdPunch(caller, []string{"gpu"}); code != 0 {
-		t.Fatalf("cmdPunch = %d, stderr %s", code, caller.err.String())
+	if code := s.cmdPunch(caller, []string{"gpu"}); code == 0 {
+		t.Fatalf("cmdPunch on timeout = 0, want non-zero")
 	}
 	if d := time.Since(start); d > 2*time.Second {
 		t.Fatalf("cmdPunch blocked %v; want it bounded by punchTimeout", d)
+	}
+	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "punch", "result": "timeout"}); got != 1 {
+		t.Fatalf("tunn_signal_total{punch,timeout} = %v, want 1", got)
 	}
 	select {
 	case <-tornDown:
@@ -295,6 +302,7 @@ func TestCmdPunchTimeoutCleanup(t *testing.T) {
 // never writes is bounded by punchTimeout, so neither pins the command.
 func TestCmdPunchRequestLineBounds(t *testing.T) {
 	s, room, adminPK := punchServer(t)
+	s.metrics = metrics.New("")
 	gpuKey := testKey(t)
 	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
 		t.Fatal(err)

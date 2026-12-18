@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"charm.land/ssh"
@@ -38,25 +39,43 @@ func (s *Server) cmdDiag(sess ssh.Session, args []string) int {
 	}
 	_, host, err := resolveTarget(args[0])
 	if err != nil {
+		s.metrics.IncSignal("diag", signalErrorResult(err))
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
-	t, err := s.Mesh.Resolve(sessionKey(sess), host)
+	caller := sessionKey(sess)
+	t, err := s.Mesh.Resolve(caller, host)
 	if err != nil {
+		s.metrics.IncSignal("diag", signalErrorResult(err))
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
 	stream, err := s.Mesh.Open(t, proto.StreamDiag)
 	if err != nil {
+		s.metrics.IncSignal("diag", signalErrorResult(err))
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
 	defer stream.Close()
 
+	// Register the active diagnostic session in s.callers so revoking the
+	// caller or node tears it down promptly, matching handleDirectTCPIP.
+	var cs *callerSession
+	if s.callers != nil {
+		cs = &callerSession{
+			caller: caller, node: t.NodeKey(), fingerprint: fingerprint(sess.PublicKey()),
+			close: func() { go func() { stream.Close(); _ = sess.Close() }() },
+		}
+		remove := s.callers.add(t.Room(), cs)
+		defer remove()
+	}
+
 	// Bound the session. When the timer fires, closing the node stream unblocks
 	// the answer copy below and closing the session unblocks the caller-side
 	// copy.
+	var timedOut atomic.Bool
 	timer := time.AfterFunc(diagTimeout, func() {
+		timedOut.Store(true)
 		stream.Close()
 		_ = sess.Close()
 	})
@@ -68,6 +87,17 @@ func (s *Server) cmdDiag(sess ssh.Session, args []string) int {
 	go func() {
 		_, _ = io.Copy(stream, sess)
 	}()
-	_, _ = io.Copy(sess, stream)
+	_, err = io.Copy(sess, stream)
+	if s.callers != nil && cs != nil {
+		s.callers.closed(t.Room(), cs)
+	}
+	switch {
+	case timedOut.Load():
+		s.metrics.IncSignal("diag", "timeout")
+	case err != nil:
+		s.metrics.IncSignal("diag", signalErrorResult(err))
+	default:
+		s.metrics.IncSignal("diag", "ok")
+	}
 	return 0
 }
