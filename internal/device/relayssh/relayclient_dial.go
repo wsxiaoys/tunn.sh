@@ -26,6 +26,15 @@ func dialRelayClient(ctx context.Context, cfg RelayClientConfig) (*ssh.Client, s
 	if err != nil {
 		return nil, "", err
 	}
+	// Best-effort TCP keepalive on direct TCP connections (wrapped WebSocket
+	// :443 conns may not implement these methods).
+	if tc, ok := conn.(interface {
+		SetKeepAlive(bool) error
+		SetKeepAlivePeriod(time.Duration) error
+	}); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(defaultRelayKeepAliveInterval)
+	}
 	// Bound the SSH handshake too: ssh.NewClientConn takes no context, and a
 	// black-holed TCP never resets, so without a deadline it would stall for
 	// the OS timeout. Clear it once the handshake is done, so the long-lived
@@ -36,6 +45,9 @@ func dialRelayClient(ctx context.Context, cfg RelayClientConfig) (*ssh.Client, s
 	})
 	var observedHostKey string
 	verify := cfg.HostKey
+	// Note: golang.org/x/crypto/ssh.ClientConfig has no KeepAlive field;
+	// application-level "keepalive@openssh.com" global requests are driven by
+	// relayConn.startKeepAlive on the resulting *ssh.Client instead.
 	auth := &ssh.ClientConfig{
 		User: tmp.user(),
 		Auth: []ssh.AuthMethod{ssh.PublicKeys(cfg.Signer)},

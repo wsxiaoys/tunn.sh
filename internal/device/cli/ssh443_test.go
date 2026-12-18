@@ -575,3 +575,139 @@ func TestDialRelayHostAutoBlackholed22FallsBackAtHeadStart(t *testing.T) {
 		t.Fatalf("output = %q, want %q", out2.String(), "direct:hello-fast22\n")
 	}
 }
+
+// TestSSH443ProxyAutoHeadStart verifies that ssh443Proxy in auto mode uses the
+// Happy Eyeballs head start (ssh443.SSH443AutoHeadStart) rather than waiting
+// for the full 750ms probe timeout on a blackholed :22, cancels the stalled
+// probe's context, falls back immediately when :22 fails fast, and never probes
+// when TUNN_SSH_443=off.
+func TestSSH443ProxyAutoHeadStart(t *testing.T) {
+	t.Setenv(dialSSH443URLEnv, "wss://tunn.sh:443")
+
+	// 1. Blackholed :22 (blocks until ctx.Done): falls back at ~250ms, well below 750ms.
+	t.Setenv(dialSSH443Env, "auto")
+	probeCanceled := make(chan struct{}, 1)
+	origProbe := probeRelay22
+	probeRelay22 = func(ctx context.Context, _ string) bool {
+		<-ctx.Done()
+		probeCanceled <- struct{}{}
+		return false
+	}
+	t.Cleanup(func() { probeRelay22 = origProbe })
+
+	start := time.Now()
+	pc, ok := ssh443Proxy(context.Background(), "tunn.sh", []string{"ssh", "-i", "/keys/caller"})
+	elapsed := time.Since(start)
+	if !ok || !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "wss://tunn.sh:443") {
+		t.Fatalf("blackholed :22 ssh443Proxy = %q, %v; want :443 ProxyCommand", pc, ok)
+	}
+	if elapsed < 200*time.Millisecond || elapsed > 700*time.Millisecond {
+		t.Fatalf("blackholed :22 elapsed = %v, want ~%v (comfortably below %v)", elapsed, ssh443.SSH443AutoHeadStart, ssh443ProbeTimeout)
+	}
+	select {
+	case <-probeCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("blackholed :22 probe context was not canceled after head-start expiry")
+	}
+
+	// 2. Fast-failing :22 (returns false immediately): chooses :443 immediately.
+	probeRelay22 = func(context.Context, string) bool { return false }
+	start = time.Now()
+	pc, ok = ssh443Proxy(context.Background(), "tunn.sh", nil)
+	elapsed = time.Since(start)
+	if !ok || !strings.Contains(pc, "_ssh443") {
+		t.Fatalf("fast-fail :22 ssh443Proxy = %q, %v; want :443 ProxyCommand", pc, ok)
+	}
+	if elapsed >= 150*time.Millisecond {
+		t.Fatalf("fast-fail :22 elapsed = %v, want immediate fallback (< 150ms)", elapsed)
+	}
+
+	// 3. TUNN_SSH_443=off: proxy is not chosen and probeRelay22 is never called.
+	t.Setenv(dialSSH443Env, "off")
+	var probes atomic.Int32
+	probeRelay22 = func(context.Context, string) bool {
+		probes.Add(1)
+		return false
+	}
+	if pc, ok := ssh443Proxy(context.Background(), "tunn.sh", nil); ok || pc != "" {
+		t.Fatalf("off ssh443Proxy = %q, %v; want empty, false", pc, ok)
+	}
+	if got := probes.Load(); got != 0 {
+		t.Fatalf("off mode called probeRelay22 %d times, want 0", got)
+	}
+}
+
+// TestRetireStalePoolProxyCacheCutoff verifies that Transport.RetireStalePool
+// honors the before cutoff for the cached :22/:443 proxy decision and
+// resetControlMaster flag, while zero before invalidates unconditionally.
+func TestRetireStalePoolProxyCacheCutoff(t *testing.T) {
+	t.Setenv(dialSSH443Env, "auto")
+	t.Setenv(dialSSH443URLEnv, "wss://tunn.sh:443")
+
+	var reachable atomic.Bool
+	reachable.Store(true)
+	var probes atomic.Int32
+	origProbe := probeRelay22
+	probeRelay22 = func(context.Context, string) bool {
+		probes.Add(1)
+		return reachable.Load()
+	}
+	t.Cleanup(func() { probeRelay22 = origProbe })
+
+	tr := NewTransport(TransportConfig{
+		Relay:  "tunn.sh",
+		Target: "gpu.tunn",
+		Port:   "22",
+		SSH:    []string{"ssh", "-i", "/keys/caller"},
+	})
+	tr.signal.runtimeDir = shortTempDir(t, "retcut")
+
+	// Resolve once (:22 reachable -> direct).
+	if pc := tr.resolveProxyCmd(context.Background()); pc != "" {
+		t.Fatalf("initial resolveProxyCmd = %q, want empty", pc)
+	}
+	if probes.Load() != 1 {
+		t.Fatalf("probes = %d, want 1", probes.Load())
+	}
+
+	// Cutoff BEFORE resolution: cache and resetControlMaster must stay untouched.
+	reachable.Store(false)
+	tr.RetireStalePool(time.Now().Add(-time.Hour))
+	tr.proxyMu.Lock()
+	resetAfterOld := tr.resetControlMaster
+	tr.proxyMu.Unlock()
+	if resetAfterOld {
+		t.Fatal("RetireStalePool(past cutoff) set resetControlMaster = true, want false")
+	}
+	if pc := tr.resolveProxyCmd(context.Background()); pc != "" {
+		t.Fatalf("resolveProxyCmd after past cutoff = %q, want cached empty", pc)
+	}
+	if probes.Load() != 1 {
+		t.Fatalf("probes after past cutoff = %d, want 1 (still cached)", probes.Load())
+	}
+
+	// Cutoff AFTER resolution: invalidates cache and sets resetControlMaster.
+	tr.RetireStalePool(time.Now().Add(time.Second))
+	tr.proxyMu.Lock()
+	resetAfterNew := tr.resetControlMaster
+	tr.proxyMu.Unlock()
+	if !resetAfterNew {
+		t.Fatal("RetireStalePool(future cutoff) left resetControlMaster = false, want true")
+	}
+	if pc := tr.resolveProxyCmd(context.Background()); !strings.Contains(pc, "_ssh443") {
+		t.Fatalf("resolveProxyCmd after future cutoff = %q, want :443 ProxyCommand", pc)
+	}
+	if probes.Load() != 2 {
+		t.Fatalf("probes after future cutoff = %d, want 2", probes.Load())
+	}
+
+	// Zero cutoff: unconditional invalidation.
+	reachable.Store(true)
+	tr.RetireStalePool(time.Time{})
+	if pc := tr.resolveProxyCmd(context.Background()); pc != "" {
+		t.Fatalf("resolveProxyCmd after zero cutoff = %q, want empty", pc)
+	}
+	if probes.Load() != 3 {
+		t.Fatalf("probes after zero cutoff = %d, want 3", probes.Load())
+	}
+}

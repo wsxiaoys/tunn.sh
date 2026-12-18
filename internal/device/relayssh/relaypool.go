@@ -36,6 +36,15 @@ const defaultRelayPoolIdle = 5 * time.Minute
 // relayPoolSweep is how often the reaper checks for idle connections.
 const relayPoolSweep = 30 * time.Second
 
+// defaultRelayKeepAliveInterval is how often a pooled relay SSH connection
+// sends an application-level "keepalive@openssh.com" global request (and the
+// TCP keepalive period when the transport is direct TCP).
+const defaultRelayKeepAliveInterval = 30 * time.Second
+
+// defaultRelayKeepAliveTimeout bounds how long a single keepalive global
+// request may wait for a reply before the connection is declared dead.
+const defaultRelayKeepAliveTimeout = 10 * time.Second
+
 // RelayPool shares warm relay SSH connections across RelayClient instances.
 //
 // The zero value is a usable, empty pool. The process-wide DefaultRelayPool is
@@ -56,6 +65,8 @@ type RelayPool struct {
 	setupTimeout      time.Duration
 	watchSetupTimeout time.Duration
 	muxSetupTimeout   time.Duration
+	keepAliveInterval time.Duration
+	keepAliveTimeout  time.Duration
 	now               func() time.Time
 	onReaperSweep     func()
 	onExecStdout      func(n int)
@@ -106,6 +117,32 @@ func (p *RelayPool) setMuxSetupTimeout(d time.Duration) {
 	p.mu.Lock()
 	p.muxSetupTimeout = d
 	p.mu.Unlock()
+}
+
+func (p *RelayPool) effectiveKeepAliveInterval() time.Duration {
+	if p == nil {
+		return defaultRelayKeepAliveInterval
+	}
+	p.mu.Lock()
+	d := p.keepAliveInterval
+	p.mu.Unlock()
+	if d > 0 {
+		return d
+	}
+	return defaultRelayKeepAliveInterval
+}
+
+func (p *RelayPool) effectiveKeepAliveTimeout() time.Duration {
+	if p == nil {
+		return defaultRelayKeepAliveTimeout
+	}
+	p.mu.Lock()
+	d := p.keepAliveTimeout
+	p.mu.Unlock()
+	if d > 0 {
+		return d
+	}
+	return defaultRelayKeepAliveTimeout
 }
 
 func (p *RelayPool) clockNow() time.Time {

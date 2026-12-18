@@ -19,12 +19,10 @@ import (
 )
 
 const (
-	// ssh443ProbeTimeout bounds probeRelay22's sequential :22 reachability check
-	// when choosing a static ProxyCommand for OpenSSH (`ssh -W`, `ssh diag`,
-	// `ssh signal`). Unlike DialRelayHost's concurrent Happy Eyeballs race
-	// (ssh443.SSH443AutoHeadStart), an expired probe aborts :22 outright, so it
-	// keeps enough headroom for high-RTT links without stalling 2s on a
-	// blackholed :22.
+	// ssh443ProbeTimeout bounds defaultProbeRelay22's direct TCP :22 dial when
+	// called directly. In ssh443Proxy auto mode, probeRelay22HeadStart caps the
+	// wait at ssh443.SSH443AutoHeadStart (Happy Eyeballs head start) and cancels
+	// the probe context if :22 hasn't answered in time.
 	ssh443ProbeTimeout = 750 * time.Millisecond
 	relayDirectTimeout = 10 * time.Second
 )
@@ -43,9 +41,10 @@ type RelayHostConfig struct {
 }
 
 // ssh443Proxy returns the ProxyCommand that tunnels this caller's relay ssh
-// through :443, and whether to use it. In auto mode it probes :22 once
-// (honoring ctx cancellation) and falls back only when that direct connect
-// fails.
+// through :443, and whether to use it. In auto mode it gives direct :22 a
+// Happy Eyeballs head start of ssh443.SSH443AutoHeadStart (honoring ctx
+// cancellation) and falls back to :443 if :22 fails or does not answer before
+// the head start elapses.
 func ssh443Proxy(ctx context.Context, relay string, sshCmd []string) (string, bool) {
 	mode := ssh443.SSH443Mode()
 	if mode == "off" {
@@ -55,7 +54,7 @@ func ssh443Proxy(ctx context.Context, relay string, sshCmd []string) (string, bo
 	if !ok {
 		return "", false
 	}
-	if mode == "auto" && probeRelay22(ctx, relay) {
+	if mode == "auto" && probeRelay22HeadStart(ctx, relay) {
 		return "", false
 	}
 	host, port := ssh443.SplitRelay(relay)
@@ -75,6 +74,35 @@ func ssh443Proxy(ctx context.Context, relay string, sshCmd []string) (string, bo
 		ids = append(ids, id)
 	}
 	return ssh443.ProxyCommand(exe, url, ids), true
+}
+
+// probeRelay22HeadStart runs probeRelay22 concurrently with a timer of
+// ssh443.SSH443AutoHeadStart. It returns true only if :22 answers before the
+// head-start timer expires; on timer expiry or parent ctx cancellation it
+// cancels the probe's child context and returns false so the caller falls back
+// to :443.
+func probeRelay22HeadStart(ctx context.Context, relay string) bool {
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	res := make(chan bool, 1)
+	go func() {
+		res <- probeRelay22(pctx, relay)
+	}()
+
+	timer := time.NewTimer(ssh443.SSH443AutoHeadStart)
+	defer timer.Stop()
+
+	select {
+	case ok := <-res:
+		return ok
+	case <-timer.C:
+		cancel()
+		return false
+	case <-ctx.Done():
+		cancel()
+		return false
+	}
 }
 
 // probeRelay22 reports whether a direct TCP :22 connect to the relay succeeds

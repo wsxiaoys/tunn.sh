@@ -1159,3 +1159,538 @@ func TestSignalMuxServeConnAfterStopDoesNotInsertPending(t *testing.T) {
 		}
 	})
 }
+
+// TestSignalMuxRetireOp verifies the local-only signalOpRetire op: a cutoff
+// before the mux started replies OK without stopping the mux or forwarding
+// upstream; a cutoff after the mux started replies OK and stops serveSignalMux
+// with ErrSignalRetired without forwarding upstream.
+func TestSignalMuxRetireOp(t *testing.T) {
+	t.Parallel()
+	sock := unixTestSock(t)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upLocal, upRemote := net.Pipe()
+	t.Cleanup(func() { _ = upRemote.Close() })
+
+	var upOpsMu sync.Mutex
+	var upOps []string
+	go func() {
+		br := bufio.NewReader(upRemote)
+		for {
+			var r proto.SignalReq
+			if err := proto.ReadSignalReq(br, &r); err != nil {
+				return
+			}
+			upOpsMu.Lock()
+			upOps = append(upOps, r.Op)
+			upOpsMu.Unlock()
+			payload, _ := json.Marshal(proto.ResolveInfo{Name: "gpu.tunn"})
+			_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true, Payload: payload})
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- serveSignalMux(ctx, ln, upLocal, time.Minute, nil) }()
+
+	// 1. Cutoff before mux start: replies OK with retired=false, does not stop mux.
+	rawOld, _ := signalPayload(signalRetireReq{Before: time.Now().Add(-time.Hour)})
+	resp, err := signalRoundTrip(ctx, sock, proto.SignalReq{ID: 1, Op: signalOpRetire, Payload: rawOld})
+	if err != nil || !resp.OK {
+		t.Fatalf("stale-cutoff retire = (%+v, %v), want OK", resp, err)
+	}
+	var rresp signalRetireResp
+	if err := json.Unmarshal(resp.Payload, &rresp); err != nil || rresp.Retired {
+		t.Fatalf("non-retiring payload = %q (err=%v, retired=%v), want retired=false", resp.Payload, err, rresp.Retired)
+	}
+	// Normal request still works against the same mux.
+	resp, err = signalRoundTrip(ctx, sock, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "gpu.tunn"})
+	if err != nil || !resp.OK {
+		t.Fatalf("resolve after non-retiring cutoff = (%+v, %v), want OK", resp, err)
+	}
+
+	// 2. Cutoff after mux start: replies OK with retired=true and stops mux with ErrSignalRetired.
+	rawNew, _ := signalPayload(signalRetireReq{Before: time.Now().Add(time.Second)})
+	resp, err = signalRoundTrip(ctx, sock, proto.SignalReq{ID: 3, Op: signalOpRetire, Payload: rawNew})
+	if err != nil || !resp.OK {
+		t.Fatalf("retiring cutoff = (%+v, %v), want OK", resp, err)
+	}
+	rresp = signalRetireResp{}
+	if err := json.Unmarshal(resp.Payload, &rresp); err != nil || !rresp.Retired {
+		t.Fatalf("retiring payload = %q (err=%v, retired=%v), want retired=true", resp.Payload, err, rresp.Retired)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrSignalRetired) {
+			t.Fatalf("serveSignalMux returned %v, want ErrSignalRetired", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for serveSignalMux to stop on retire")
+	}
+
+	upOpsMu.Lock()
+	gotOps := append([]string(nil), upOps...)
+	upOpsMu.Unlock()
+	for _, op := range gotOps {
+		if op == signalOpRetire {
+			t.Fatalf("retire op was forwarded upstream (saw ops %v)", gotOps)
+		}
+	}
+}
+
+// TestSignalClientRetireNonStaleReturnsPromptly verifies that when the socket
+// mtime predates the cutoff (so signalClient.retire sends signalOpRetire) but
+// the live proxy started after the cutoff and replies retired=false, retire
+// returns immediately instead of polling until signalRetireTimeout, and the
+// proxy keeps serving requests.
+func TestSignalClientRetireNonStaleReturnsPromptly(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigretfast")
+	relay := "tunn.sh"
+	sc := signalClient{
+		runtimeDir: rtDir,
+		sshCmd:     []string{"ssh"},
+		home:       rtDir,
+		hasHome:    true,
+		hasAgent:   true,
+	}
+	sock := sc.socketPath(relay)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upLocal, upRemote := net.Pipe()
+	t.Cleanup(func() { _ = upRemote.Close() })
+
+	go func() {
+		br := bufio.NewReader(upRemote)
+		for {
+			var r proto.SignalReq
+			if err := proto.ReadSignalReq(br, &r); err != nil {
+				return
+			}
+			payload, _ := json.Marshal(proto.ResolveInfo{Name: "gpu.tunn"})
+			_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true, Payload: payload})
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- serveSignalMux(ctx, ln, upLocal, time.Minute, nil) }()
+
+	// Backdate the socket file mtime so the fi.ModTime().Before(before)
+	// pre-check passes while the proxy's p.started is still after before.
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(sock, old, old); err != nil {
+		t.Fatalf("Chtimes(%s): %v", sock, err)
+	}
+	before := time.Now().Add(-30 * time.Minute)
+
+	start := time.Now()
+	sc.retire(relay, before)
+	elapsed := time.Since(start)
+	if elapsed >= 100*time.Millisecond {
+		t.Fatalf("retire on non-stale proxy took %v, want < 100ms (must not wait signalRetireTimeout=%v)", elapsed, signalRetireTimeout)
+	}
+
+	select {
+	case err := <-done:
+		t.Fatalf("proxy exited unexpectedly on non-stale retire: %v", err)
+	default:
+	}
+
+	resp, err := signalRoundTrip(ctx, sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu.tunn"})
+	if err != nil || !resp.OK {
+		t.Fatalf("resolve after non-stale retire = (%+v, %v), want OK", resp, err)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for serveSignalMux to stop on cancel")
+	}
+}
+
+// TestRetireStalePoolRetiresSignalProxyAndRespawns verifies that
+// Transport.RetireStalePool honors before for the warm _signal proxy: a cutoff
+// before the proxy started leaves it intact, a cutoff after it started (or
+// zero) retires it without spawning a replacement, and the next signal request
+// transparently spawns and uses a fresh proxy.
+func TestRetireStalePoolRetiresSignalProxyAndRespawns(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigret")
+	relay := "tunn.sh"
+
+	startProxy := func(sock, tag string) (done chan error, cleanup func()) {
+		_ = os.Remove(sock)
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatalf("listen %s: %v", sock, err)
+		}
+		if ul, ok := ln.(*net.UnixListener); ok {
+			ul.SetUnlinkOnClose(false)
+		}
+		upLocal, upRemote := net.Pipe()
+		go func() {
+			br := bufio.NewReader(upRemote)
+			for {
+				var r proto.SignalReq
+				if err := proto.ReadSignalReq(br, &r); err != nil {
+					return
+				}
+				payload, _ := json.Marshal(proto.ResolveInfo{Name: tag})
+				_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true, Payload: payload})
+			}
+		}()
+		pctx, pcancel := context.WithCancel(context.Background())
+		done = make(chan error, 1)
+		go func() {
+			err := serveSignalMux(pctx, ln, upLocal, time.Minute, nil)
+			_ = os.Remove(sock)
+			_ = upRemote.Close()
+			done <- err
+		}()
+		return done, func() {
+			pcancel()
+			_ = upRemote.Close()
+		}
+	}
+
+	var mu sync.Mutex
+	var spawned int
+	var proxy2Done chan error
+	var cleanups []func()
+	t.Cleanup(func() {
+		mu.Lock()
+		cs := append([]func(){}, cleanups...)
+		mu.Unlock()
+		for _, fn := range cs {
+			fn()
+		}
+	})
+
+	sc := signalClient{
+		runtimeDir: rtDir,
+		sshCmd:     []string{"ssh"},
+		home:       rtDir,
+		hasHome:    true,
+		hasAgent:   true,
+		spawnFn: func(_ string, sock string) error {
+			mu.Lock()
+			spawned++
+			n := spawned
+			mu.Unlock()
+			d, c := startProxy(sock, "proxy-"+strconv.Itoa(n+1))
+			mu.Lock()
+			proxy2Done = d
+			cleanups = append(cleanups, c)
+			mu.Unlock()
+			return nil
+		},
+	}
+
+	sock := sc.socketPath(relay)
+	proxy1Done, c1 := startProxy(sock, "proxy-1")
+	cleanups = append(cleanups, c1)
+
+	tr := &Transport{
+		relay:  relay,
+		target: "gpu.tunn",
+		port:   "22",
+		signal: sc,
+	}
+
+	// 1. Initial Resolve hits proxy-1.
+	info, err := tr.Resolve(context.Background())
+	if err != nil || info.Name != "proxy-1" {
+		t.Fatalf("initial Resolve = (%+v, %v), want Name=proxy-1", info, err)
+	}
+
+	// 2. RetireStalePool with cutoff BEFORE proxy-1 creation: must NOT retire.
+	tr.RetireStalePool(time.Now().Add(-time.Hour))
+	select {
+	case err := <-proxy1Done:
+		t.Fatalf("proxy-1 stopped unexpectedly on past cutoff: %v", err)
+	default:
+	}
+	info, err = tr.Resolve(context.Background())
+	if err != nil || info.Name != "proxy-1" {
+		t.Fatalf("Resolve after past cutoff = (%+v, %v), want Name=proxy-1", info, err)
+	}
+	mu.Lock()
+	if spawned != 0 {
+		mu.Unlock()
+		t.Fatalf("spawnFn called %d times on past cutoff, want 0", spawned)
+	}
+	mu.Unlock()
+
+	// 3. RetireStalePool with cutoff AFTER proxy-1 creation: retires proxy-1
+	//    without spawning a replacement.
+	tr.RetireStalePool(time.Now().Add(time.Second))
+	select {
+	case err := <-proxy1Done:
+		if !errors.Is(err, ErrSignalRetired) {
+			t.Fatalf("proxy-1 exited with %v, want ErrSignalRetired", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for proxy-1 to stop on retire")
+	}
+	mu.Lock()
+	if spawned != 0 {
+		mu.Unlock()
+		t.Fatalf("RetireStalePool spawned a replacement (%d times), want 0", spawned)
+	}
+	mu.Unlock()
+
+	// 4. Next Resolve transparently spawns proxy-2 and succeeds against it.
+	info, err = tr.Resolve(context.Background())
+	if err != nil || info.Name != "proxy-2" {
+		t.Fatalf("post-retire Resolve = (%+v, %v), want Name=proxy-2", info, err)
+	}
+	mu.Lock()
+	gotSpawned := spawned
+	p2Done := proxy2Done
+	mu.Unlock()
+	if gotSpawned != 1 {
+		t.Fatalf("spawnFn called %d times, want 1", gotSpawned)
+	}
+
+	// 5. Zero cutoff unconditionally retires proxy-2.
+	tr.RetireStalePool(time.Time{})
+	select {
+	case err := <-p2Done:
+		if !errors.Is(err, ErrSignalRetired) {
+			t.Fatalf("proxy-2 exited with %v, want ErrSignalRetired", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for proxy-2 to stop on zero-cutoff retire")
+	}
+}
+
+// TestRunSignalProxyPersistentRebuildsOnRetire verifies that
+// RunSignalProxyPersistent treats ErrSignalRetired like ErrSignalNetChanged:
+// rebuilding the upstream immediately without waiting reconnectDelay.
+func TestRunSignalProxyPersistentRebuildsOnRetire(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigrt")
+	logPath := filepath.Join(t.TempDir(), "starts")
+
+	sshCmd := signalStub(t, logPath, "30s")
+	relay := "127.0.0.1:9"
+	cfg := SignalProxyConfig{
+		Relay:          relay,
+		SSH:            sshCmd,
+		runtimeDir:     rtDir,
+		reconnectDelay: 10 * time.Second,
+		disableSSH443:  true,
+	}
+	sock := cfg.socketPath()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunSignalProxyPersistent(ctx, cfg)
+	}()
+
+	if err := waitForSignal(ctx, sock); err != nil {
+		t.Fatalf("proxy never came up: %v", err)
+	}
+	if !waitSignalStarts(t, logPath, 1, 3*time.Second) {
+		t.Fatal("first upstream never started")
+	}
+
+	start := time.Now()
+	cfg.client().retire(relay, time.Now().Add(time.Second))
+	if !waitSignalStarts(t, logPath, 2, 2*time.Second) {
+		t.Fatal("second upstream did not start within 2s of retire (waited reconnectDelay?)")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("second upstream started after %v, want < 2s", d)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunSignalProxyPersistent returned %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("persistent supervisor did not stop after cancel")
+	}
+}
+
+// TestStartPunchBackgroundWarmOverlap verifies that Transport.StartPunch begins
+// warming the _signal proxy in the background before Exchange is called, and
+// that Exchange subsequently succeeds against the warmed proxy.
+func TestStartPunchBackgroundWarmOverlap(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigpunch")
+	relay := "tunn.sh"
+
+	spawnStarted := make(chan struct{})
+	var ln net.Listener
+	t.Cleanup(func() {
+		if ln != nil {
+			_ = ln.Close()
+		}
+	})
+
+	sc := signalClient{
+		runtimeDir: rtDir,
+		sshCmd:     []string{"ssh"},
+		home:       rtDir,
+		hasHome:    true,
+		hasAgent:   true,
+		spawnFn: func(_ string, sock string) error {
+			close(spawnStarted)
+			l, err := net.Listen("unix", sock)
+			if err != nil {
+				return err
+			}
+			ln = l
+			go func() {
+				for {
+					c, err := l.Accept()
+					if err != nil {
+						return
+					}
+					go func(c net.Conn) {
+						defer c.Close()
+						var req proto.SignalReq
+						if err := proto.ReadSignalReq(c, &req); err != nil {
+							return
+						}
+						if req.Op == proto.SignalOpPunch {
+							b, _ := json.Marshal(link.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA-test"})
+							_ = proto.WriteSignalResp(c, proto.SignalResp{ID: req.ID, OK: true, Payload: b})
+						}
+					}(c)
+				}
+			}()
+			return nil
+		},
+	}
+
+	tr := &Transport{
+		relay:  relay,
+		target: "gpu.tunn",
+		port:   "22",
+		signal: sc,
+	}
+
+	p, err := tr.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch: %v", err)
+	}
+	defer p.Close()
+
+	// Warm/spawn must begin BEFORE Exchange is called.
+	select {
+	case <-spawnStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartPunch did not start background warm before Exchange")
+	}
+
+	resp, err := p.Exchange(link.PunchReq{})
+	if err != nil {
+		t.Fatalf("Exchange: %v", err)
+	}
+	if !resp.OK || resp.HostKey != "ssh-ed25519 AAAA-test" {
+		t.Fatalf("Exchange resp = %+v, want OK=true HostKey=ssh-ed25519 AAAA-test", resp)
+	}
+}
+
+// TestStartPunchWarmErrorPropagatesFromExchange verifies that a warm/spawn
+// failure during StartPunch's background setup returns nil from StartPunch and
+// surfaces verbatim from Exchange.
+func TestStartPunchWarmErrorPropagatesFromExchange(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigperr")
+	wantErr := errors.New("boom: spawn failed")
+
+	tr := &Transport{
+		relay:  "tunn.sh",
+		target: "gpu.tunn",
+		port:   "22",
+		signal: signalClient{
+			runtimeDir: rtDir,
+			sshCmd:     []string{"ssh"},
+			home:       rtDir,
+			hasHome:    true,
+			hasAgent:   true,
+			spawnFn:    func(string, string) error { return wantErr },
+		},
+	}
+
+	p, err := tr.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch returned error %v, want nil", err)
+	}
+	defer p.Close()
+
+	_, err = p.Exchange(link.PunchReq{})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("Exchange error = %v, want %v", err, wantErr)
+	}
+}
+
+// TestStartPunchCloseCancelsInFlightWarm verifies that Close promptly cancels
+// an in-flight background warm, is idempotent, and causes a subsequent Exchange
+// to return errPunchClosed.
+func TestStartPunchCloseCancelsInFlightWarm(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigpcls")
+	spawnStarted := make(chan struct{})
+
+	tr := &Transport{
+		relay:  "tunn.sh",
+		target: "gpu.tunn",
+		port:   "22",
+		signal: signalClient{
+			runtimeDir: rtDir,
+			sshCmd:     []string{"ssh"},
+			home:       rtDir,
+			hasHome:    true,
+			hasAgent:   true,
+			spawnFn: func(string, string) error {
+				close(spawnStarted)
+				// Return nil without creating a socket so waitForSignal polls
+				// until the punch handle's context is canceled.
+				return nil
+			},
+		},
+	}
+
+	p, err := tr.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch: %v", err)
+	}
+
+	select {
+	case <-spawnStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartPunch did not start background warm")
+	}
+
+	start := time.Now()
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Close took %v, want prompt cancellation (< 500ms)", elapsed)
+	}
+	// Idempotent second Close must not block or fail.
+	if err := p.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+
+	_, err = p.Exchange(link.PunchReq{})
+	if !errors.Is(err, errPunchClosed) {
+		t.Fatalf("Exchange after Close = %v, want errPunchClosed", err)
+	}
+}
