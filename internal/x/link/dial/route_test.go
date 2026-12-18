@@ -7,8 +7,7 @@ import (
 	"net"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/resume"
 )
 
@@ -18,12 +17,12 @@ func TestOnRouteReportsDirectWinner(t *testing.T) {
 	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
-	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
 
-	routes := make(chan Route, 4)
+	routes := make(chan link.Route, 4)
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
-		OnRoute: func(rt Route) { routes <- rt },
+		OnRoute: func(rt link.Route) { routes <- rt },
 	}, tr)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) {}
 	r.tlsx = pinTLS(key.Public().(ed25519.PublicKey))
@@ -32,7 +31,7 @@ func TestOnRouteReportsDirectWinner(t *testing.T) {
 	defer cancel()
 	w, err := r.race(ctx, peer{
 		hostPub: key.Public().(ed25519.PublicKey),
-		cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+		cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
 	})
 	if err != nil {
 		t.Fatalf("race: %v", err)
@@ -60,16 +59,16 @@ func TestOnRouteIgnoresUpgradeProbe(t *testing.T) {
 	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
-	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
 		UpgradeWindow: 2 * time.Second,
-		OnRoute:       func(rt Route) { t.Errorf("OnRoute fired for a probe candidate: %+v", rt) },
+		OnRoute:       func(rt link.Route) { t.Errorf("OnRoute fired for a probe candidate: %+v", rt) },
 	}, tr)
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
 		return peer{
 			hostPub: key.Public().(ed25519.PublicKey),
-			cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
 		}, nil
 	}
 
@@ -134,17 +133,17 @@ func TestOnRouteFlipsOnBackgroundUpgrade(t *testing.T) {
 		t.Fatal("the resume client never became ready on the relay")
 	}
 
-	routes := make(chan Route, 8)
-	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+	routes := make(chan link.Route, 8)
+	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
 		UpgradeDelay: 30 * time.Millisecond, UpgradeWindow: 2 * time.Second,
-		OnRoute: func(rt Route) { routes <- rt },
+		OnRoute: func(rt link.Route) { routes <- rt },
 	}, tr)
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
 		return peer{
 			hostPub: key.Public().(ed25519.PublicKey),
-			cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
 		}, nil
 	}
 
@@ -181,27 +180,27 @@ func TestOnRoutePeerRelayInitialZeroAndLiveRTT(t *testing.T) {
 	prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) {
 		_ = mgr.Serve(&slowConn{Conn: c, d: targetHopDelay})
 	})
-	off := proto.RelayOffer{
+	off := link.RelayOffer{
 		Name:          "near-r",
 		VNI:           301,
 		Token:         "bind-tok",
 		TargetHostKey: prNode.hostKeyLine,
 		PunchToken:    "tok",
-		Candidates:    []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
+		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
 	}
-	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
+	tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}}
 
-	routes := make(chan Route, 8)
+	routes := make(chan link.Route, 8)
 	stdinR, stdinW := io.Pipe()
 	defer stdinW.Close()
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
-		Stdin:   stdinR,
-		Stdout:  io.Discard,
-		OnRoute: func(rt Route) { routes <- rt },
+		DisableUpgrade: true,
+		Stdin:          stdinR,
+		Stdout:         io.Discard,
+		OnRoute:        func(rt link.Route) { routes <- rt },
 	}, tr)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) {}
-	t.Setenv("TUNN_UPGRADE", "false")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

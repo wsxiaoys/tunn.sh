@@ -31,6 +31,7 @@ type ExitConn struct {
 	closeFn   func() error
 
 	newSocket      func() (net.PacketConn, error)
+	listenUDP      func(network, addr string) (net.PacketConn, error)
 	migrateTimeout time.Duration
 	remoteAddr     net.Addr
 
@@ -140,7 +141,7 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 		transport:    cfg.RelayTransport,
 		port:         port,
 		exitMode:     true,
-		udpTransport: udpTransport{newSocket: cfg.newSocket, hasPublicV6: cfg.hasPublicV6, hasLocalV6: cfg.hasLocalV6},
+		udpTransport: udpTransport{newSocket: cfg.newSocket, listenUDP: cfg.ListenUDP, hasPublicV6: cfg.hasPublicV6, hasLocalV6: cfg.hasLocalV6},
 	}
 
 	// Pass context.Background() (not the bounded dial ctx) to initUDP so the
@@ -193,6 +194,7 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 		Conn:            qconn,
 		PathKind:        w.kind,
 		newSocket:       cfg.newSocket,
+		listenUDP:       cfg.ListenUDP,
 		migrateTimeout:  cfg.ActiveMigrateTimeout,
 		remoteAddr:      qconn.RemoteAddr(),
 		activeLocalAddr: initLocalAddr,

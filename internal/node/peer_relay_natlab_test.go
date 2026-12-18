@@ -14,7 +14,7 @@ import (
 
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/geneve"
 	"tunn.sh/internal/x/link/natlab"
 	"tunn.sh/internal/x/stun"
@@ -61,16 +61,16 @@ func newNatlabGeneveCaller(ctx context.Context, ep *natlab.Endpoint) (*quic.Tran
 				return
 			}
 			raw := buf[:n]
-			et, vni, ok := proto.ParseGeneveHeader(raw)
+			et, vni, ok := link.ParseGeneveHeader(raw)
 			if !ok {
 				continue
 			}
 			switch et {
-			case proto.GeneveProtoControl:
-				binder.HandleControl(vni, addr, raw[proto.GeneveHeaderLen:])
-			case proto.GeneveProtoQUIC:
+			case link.GeneveProtoControl:
+				binder.HandleControl(vni, addr, raw[link.GeneveHeaderLen:])
+			case link.GeneveProtoQUIC:
 				if ap, ok := geneve.UDPAddrPort(addr); ok {
-					gpc.Deliver(vni, ap, raw[proto.GeneveHeaderLen:])
+					gpc.Deliver(vni, ap, raw[link.GeneveHeaderLen:])
 				}
 			}
 		}
@@ -122,20 +122,20 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 			if err != nil {
 				t.Fatalf("DetectNATDual: %v", err)
 			}
-			aCands := []proto.Candidate{
+			aCands := []link.Candidate{
 				{Type: "srflx", Host: res.V4.Mapped.Addr().String(), Port: int(res.V4.Mapped.Port())},
 				{Type: "srflx-alt", Host: res.V4.Mapped2.Addr().String(), Port: int(res.V4.Mapped2.Port())},
 			}
-			bCands := []proto.Candidate{
+			bCands := []link.Candidate{
 				{Type: "srflx", Host: targetEP.PublicAddr().Addr().String(), Port: int(targetEP.PublicAddr().Port())},
 			}
-			rCands := []proto.Candidate{
+			rCands := []link.Candidate{
 				{Type: "srflx", Host: relayEP.PublicAddr().Addr().String(), Port: int(relayEP.PublicAddr().Port())},
 			}
 
 			const vni = uint32(0x102030)
 			// Server arms R and signals B in parallel.
-			armResp := armViaRelay(t, rSrv, proto.RelayControl{
+			armResp := armViaRelay(t, rSrv, link.RelayControl{
 				Role:                  "relay",
 				VNI:                   vni,
 				TokenA:                "tokA1",
@@ -149,7 +149,7 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 				t.Fatalf("armViaRelay: %+v", armResp)
 			}
 			dlB.tokens.add("punch1")
-			go dlB.bindRelay(proto.RelayControl{
+			go dlB.bindRelay(link.RelayControl{
 				Role:           "target",
 				VNI:            vni,
 				RelayCands:     rCands,
@@ -174,7 +174,7 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 			// Caller handshakes tunn-direct/3 end-to-end pinning B's host key!
 			bPub := bSrv.hostPriv.Public().(ed25519.PublicKey)
 			gaddr := geneve.NewAddr(relayEP.PublicAddr(), vni)
-			qconn, err := relayTr.Dial(dctx, gaddr, directClientTLS3(bPub, "punch1", proto.DirectFlagDiag, nil), relayQUICListenerConfig())
+			qconn, err := relayTr.Dial(dctx, gaddr, directClientTLS3(bPub, "punch1", link.DirectFlagDiag, nil), relayQUICListenerConfig())
 			if err != nil {
 				t.Fatalf("caller end-to-end Dial B via R failed after %s: %v", time.Since(t0), err)
 			}
@@ -228,14 +228,14 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 			if err != nil {
 				t.Fatalf("DetectNATDual: %v", err)
 			}
-			aCands := []proto.Candidate{
+			aCands := []link.Candidate{
 				{Type: "srflx", Host: res.V4.Mapped.Addr().String(), Port: int(res.V4.Mapped.Port())},
 				{Type: "srflx-alt", Host: res.V4.Mapped2.Addr().String(), Port: int(res.V4.Mapped2.Port())},
 			}
-			bCands := []proto.Candidate{
+			bCands := []link.Candidate{
 				{Type: "srflx", Host: targetEP.PublicAddr().Addr().String(), Port: int(targetEP.PublicAddr().Port())},
 			}
-			rCands := []proto.Candidate{
+			rCands := []link.Candidate{
 				{Type: "srflx", Host: relayEP.PublicAddr().Addr().String(), Port: int(relayEP.PublicAddr().Port())},
 			}
 			rAddr := net.UDPAddrFromAddrPort(relayEP.PublicAddr())
@@ -246,21 +246,21 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 
 			// 1. Warm session on VNI 201 to receive B's 0-RTT session ticket.
 			const vni1 = uint32(201)
-			if resp := armViaRelay(t, rSrv, proto.RelayControl{
+			if resp := armViaRelay(t, rSrv, link.RelayControl{
 				Role: "relay", VNI: vni1, TokenA: "warmA", TokenB: "warmB",
 				PeerACands: aCands, PeerBCands: bCands,
 			}); !resp.OK {
 				t.Fatalf("arm vni1: %+v", resp)
 			}
 			dlB.tokens.add("warmPunch")
-			go dlB.bindRelay(proto.RelayControl{Role: "target", VNI: vni1, RelayCands: rCands, Token: "warmB", PunchToken: "warmPunch"})
+			go dlB.bindRelay(link.RelayControl{Role: "target", VNI: vni1, RelayCands: rCands, Token: "warmB", PunchToken: "warmPunch"})
 
 			dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
 			defer dcancel()
 			if err := binder.Bind(dctx, rAddr, vni1, "warmA", false); err != nil {
 				t.Fatalf("bind vni1: %v", err)
 			}
-			q1, err := relayTr.Dial(dctx, geneve.NewAddr(relayEP.PublicAddr(), vni1), directClientTLS3(bPub, "warmPunch", proto.DirectFlagDiag, cache), relayQUICListenerConfig())
+			q1, err := relayTr.Dial(dctx, geneve.NewAddr(relayEP.PublicAddr(), vni1), directClientTLS3(bPub, "warmPunch", link.DirectFlagDiag, cache), relayQUICListenerConfig())
 			if err != nil {
 				t.Fatalf("dial vni1: %v", err)
 			}
@@ -279,19 +279,19 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 
 			// 2. Second session on VNI 202 resumes in 0-RTT directly with B.
 			const vni2 = uint32(202)
-			if resp := armViaRelay(t, rSrv, proto.RelayControl{
+			if resp := armViaRelay(t, rSrv, link.RelayControl{
 				Role: "relay", VNI: vni2, TokenA: "fastA", TokenB: "fastB",
 				PeerACands: aCands, PeerBCands: bCands,
 			}); !resp.OK {
 				t.Fatalf("arm vni2: %+v", resp)
 			}
 			dlB.tokens.add("fastPunch")
-			go dlB.bindRelay(proto.RelayControl{Role: "target", VNI: vni2, RelayCands: rCands, Token: "fastB", PunchToken: "fastPunch"})
+			go dlB.bindRelay(link.RelayControl{Role: "target", VNI: vni2, RelayCands: rCands, Token: "fastB", PunchToken: "fastPunch"})
 
 			if err := binder.Bind(dctx, rAddr, vni2, "fastA", false); err != nil {
 				t.Fatalf("bind vni2: %v", err)
 			}
-			q2, err := relayTr.DialEarly(dctx, geneve.NewAddr(relayEP.PublicAddr(), vni2), directClientTLS3(bPub, "fastPunch", proto.DirectFlagDiag, cache), relayQUICListenerConfig())
+			q2, err := relayTr.DialEarly(dctx, geneve.NewAddr(relayEP.PublicAddr(), vni2), directClientTLS3(bPub, "fastPunch", link.DirectFlagDiag, cache), relayQUICListenerConfig())
 			if err != nil {
 				t.Fatalf("dialEarly vni2: %v", err)
 			}

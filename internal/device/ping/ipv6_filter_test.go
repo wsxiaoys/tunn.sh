@@ -15,6 +15,7 @@ import (
 
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/stun"
 )
@@ -52,7 +53,7 @@ func (c *recordingPacketConn) seen() map[string]bool {
 	return out
 }
 
-func newRecordingTestPinger(t *testing.T, tr dial.RelayTransport, hasPublicV6, hasLocalV6 bool, onIP func(string)) (*pinger, *recordingPacketConn) {
+func newRecordingTestPinger(t *testing.T, tr link.RelayTransport, hasPublicV6, hasLocalV6 bool, onIP func(string)) (*pinger, *recordingPacketConn) {
 	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -65,7 +66,6 @@ func newRecordingTestPinger(t *testing.T, tr dial.RelayTransport, hasPublicV6, h
 	}
 	cacheDir := t.TempDir()
 	prober := dial.NewProber(dial.ProberConfig{
-		CacheDir:    cacheDir,
 		NewSocket:   func() (net.PacketConn, error) { return rec, nil },
 		HasPublicV6: func() bool { return hasPublicV6 },
 		HasLocalV6:  func() bool { return hasLocalV6 },
@@ -107,7 +107,7 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 			run: func(p *pinger, tr *fakePingTransport) routeAttempt {
 				return p.routeLAN(context.Background(), proto.ResolveInfo{
 					HostKey:    tr.hostKey,
-					Candidates: []proto.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 4433}},
+					Candidates: []link.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 4433}},
 				})
 			},
 			wantStatus:    StatusSkipped,
@@ -117,7 +117,7 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 		{
 			name: "routeLAN_classic_fallback_only_ULA_skipped",
 			tr: func(*testing.T) *fakePingTransport {
-				return &fakePingTransport{punchCands: []proto.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 4433}}}
+				return &fakePingTransport{punchCands: []link.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 4433}}}
 			},
 			run: func(p *pinger, _ *fakePingTransport) routeAttempt {
 				return p.routeLAN(context.Background(), proto.ResolveInfo{})
@@ -128,7 +128,7 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 		{
 			name: "routeWAN_no_caller_srflx_skips_unroutable_global_v6",
 			tr: func(*testing.T) *fakePingTransport {
-				return &fakePingTransport{punchCands: []proto.Candidate{
+				return &fakePingTransport{punchCands: []link.Candidate{
 					{Type: "srflx", Host: "198.51.100.1", Port: 4433},
 					{Type: "host", Host: "2001:db8::1", Port: 4433},
 					{Type: "srflx", Host: "2001:db8::2", Port: 4433},
@@ -146,7 +146,7 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 		{
 			name: "routeWAN_symmetric_node_skips_unroutable_global_v6",
 			tr: func(*testing.T) *fakePingTransport {
-				return &fakePingTransport{punchCands: []proto.Candidate{
+				return &fakePingTransport{punchCands: []link.Candidate{
 					{Type: "srflx", Host: "198.51.100.1", Port: 4433},
 					{Type: "host", Host: "2001:db8::1", Port: 4433},
 				}}
@@ -162,12 +162,12 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 		{
 			name: "routePeer_only_unroutable_v6_fails_fast",
 			tr: func(t *testing.T) *fakePingTransport {
-				return &fakePingTransport{relays: proto.RelayResp{
+				return &fakePingTransport{relays: link.RelayResp{
 					OK: true,
-					Relays: []proto.RelayOffer{{
+					Relays: []link.RelayOffer{{
 						Name: "r-v6-only", VNI: 78, Token: "bind-tok",
 						TargetHostKey: testHostKeyLine(t), PunchToken: "punch-tok",
-						Candidates: []proto.Candidate{
+						Candidates: []link.Candidate{
 							{Type: "host", Host: "fd00:db8::1", Port: 4433},
 							{Type: "host", Host: "2001:db8::1", Port: 4433},
 						},
@@ -213,7 +213,7 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 			name: "routeLAN_mixed_ULA_and_IPv4_dials_only_IPv4",
 			setup: func(t *testing.T) (*fakePingTransport, func(p *pinger) routeAttempt) {
 				node, _ := diagNodeKey(t, "")
-				cands := []proto.Candidate{
+				cands := []link.Candidate{
 					{Type: "host", Host: "fd00:db8::1", Port: 4433},
 					{Type: "host", Host: "127.0.0.1", Port: node.port},
 				}
@@ -227,12 +227,12 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 			name: "routeWAN_ipv4_punch_usable_dials_only_ipv4_srflx",
 			setup: func(t *testing.T) (*fakePingTransport, func(p *pinger) routeAttempt) {
 				node, _ := diagNodeKey(t, "")
-				cands := []proto.Candidate{
+				cands := []link.Candidate{
 					{Type: "srflx", Host: "127.0.0.1", Port: node.port},
 					{Type: "host", Host: "2001:db8::1", Port: 4433},
 					{Type: "srflx", Host: "2001:db8::2", Port: 4433},
 				}
-				callerSrflx := &proto.Candidate{Type: "srflx", Host: "198.51.100.99", Port: 50000}
+				callerSrflx := &link.Candidate{Type: "srflx", Host: "198.51.100.99", Port: 50000}
 				return &fakePingTransport{hostKey: node.hostKeyLine, punchCands: cands}, func(p *pinger) routeAttempt {
 					return p.routeWAN(context.Background(), callerSrflx, stun.NATCone, proto.ResolveInfo{
 						NAT: stun.NATCone, HostKey: node.hostKeyLine, Candidates: cands,
@@ -253,17 +253,17 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 				relayPort := startFakeGeneveRelay(t, key, false, func(st *quic.Stream, _ *quic.Conn) {
 					_ = diag.Serve(st)
 				})
-				off := proto.RelayOffer{
+				off := link.RelayOffer{
 					Name: "r1", VNI: 77, Token: "bind-tok",
 					TargetHostKey: hostKeyLine, PunchToken: "punch-tok",
-					Candidates: []proto.Candidate{
+					Candidates: []link.Candidate{
 						{Type: "host", Host: "fd00:db8::1", Port: 4433},
 						{Type: "host", Host: "2001:db8::1", Port: 4433},
 						{Type: "srflx", Host: "2001:db8::2", Port: 4433},
 						{Type: "host", Host: "127.0.0.1", Port: relayPort},
 					},
 				}
-				return &fakePingTransport{relays: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}, func(p *pinger) routeAttempt {
+				return &fakePingTransport{relays: link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}}, func(p *pinger) routeAttempt {
 					return p.routePeer(context.Background(), nil)
 				}
 			},
@@ -298,7 +298,7 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 
 	t.Run("routeWAN_with_public_v6_dials_global_v6", func(t *testing.T) {
 		t.Parallel()
-		cands := []proto.Candidate{
+		cands := []link.Candidate{
 			{Type: "srflx", Host: "198.51.100.1", Port: 4433},
 			{Type: "host", Host: "2001:db8::1", Port: 4433},
 		}
@@ -332,13 +332,13 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 				NAT:     stun.NATCone,
 				Streams: []string{proto.StreamDiag},
 				HostKey: testHostKeyLine(t),
-				Candidates: []proto.Candidate{
+				Candidates: []link.Candidate{
 					{Type: "host", Host: "fd00:db8::1", Port: 4433},
 					{Type: "host", Host: "2001:db8::1", Port: 4433},
 					{Type: "srflx", Host: "198.51.100.1", Port: 4433},
 				},
 			},
-			relays:  proto.RelayResp{Error: "no peer relay available"},
+			relays:  link.RelayResp{Error: "no peer relay available"},
 			diagErr: errors.New("relay disabled for test"),
 		}
 		res, err := Ping(context.Background(), PingConfig{

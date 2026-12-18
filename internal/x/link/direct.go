@@ -1,4 +1,4 @@
-package proto
+package link
 
 import (
 	"encoding/hex"

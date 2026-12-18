@@ -18,6 +18,7 @@ import (
 
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )
@@ -43,7 +44,7 @@ func startDirect2(t *testing.T, srv *innerServer, sc StunConfig) *directLink {
 
 // punch runs one StreamPunch exchange against srv over an in-memory pipe and
 // returns the node's answer.
-func punch(t *testing.T, srv *innerServer, req proto.PunchReq) proto.PunchResp {
+func punch(t *testing.T, srv *innerServer, req link.PunchReq) link.PunchResp {
 	t.Helper()
 	node, caller := net.Pipe()
 	done := make(chan struct{})
@@ -54,7 +55,7 @@ func punch(t *testing.T, srv *innerServer, req proto.PunchReq) proto.PunchResp {
 	if err := proto.WritePunchLine(caller, req); err != nil {
 		t.Fatal(err)
 	}
-	var resp proto.PunchResp
+	var resp link.PunchResp
 	if err := proto.ReadPunchLine(caller, &resp); err != nil {
 		t.Fatalf("read punch resp: %v", err)
 	}
@@ -75,8 +76,8 @@ func quicDialErr(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, toke
 	tr := &quic.Transport{Conn: pc}
 	tlsConf := &tls.Config{
 		InsecureSkipVerify: true,
-		NextProtos:         []string{proto.DirectALPN3},
-		ServerName:         proto.EncodeDirectSNI(token, flags),
+		NextProtos:         []string{link.DirectALPN3},
+		ServerName:         link.EncodeDirectSNI(token, flags),
 		MinVersion:         tls.VersionTLS13,
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			c, err := x509.ParseCertificate(raw[0])
@@ -114,8 +115,8 @@ func quicDial(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, token s
 	if err != nil {
 		t.Fatalf("quic dial: %v", err)
 	}
-	if got := conn.ConnectionState().TLS.NegotiatedProtocol; got != proto.DirectALPN3 {
-		t.Fatalf("negotiated ALPN = %q; want %q", got, proto.DirectALPN3)
+	if got := conn.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPN3 {
+		t.Fatalf("negotiated ALPN = %q; want %q", got, link.DirectALPN3)
 	}
 	return conn
 }
@@ -155,7 +156,7 @@ func TestDirectQUICSSHSession(t *testing.T) {
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 
 	// Unauthorized key: the punch admits the link, the inner SSH auth refuses.
-	r1 := punch(t, srv, proto.PunchReq{Token: "tok-bad"})
+	r1 := punch(t, srv, link.PunchReq{Token: "tok-bad"})
 	if !r1.OK {
 		t.Fatalf("punch refused: %+v", r1)
 	}
@@ -164,7 +165,7 @@ func TestDirectQUICSSHSession(t *testing.T) {
 	}
 
 	// Authorized key: end to end.
-	r2 := punch(t, srv, proto.PunchReq{Token: "tok-good"})
+	r2 := punch(t, srv, link.PunchReq{Token: "tok-good"})
 	if !r2.OK || r2.HostKey != srv.hostKeyString() {
 		t.Fatalf("punch resp: %+v (want host key %q)", r2, srv.hostKeyString())
 	}
@@ -191,7 +192,7 @@ func TestDirectQUICRevocation(t *testing.T) {
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 
-	punch(t, srv, proto.PunchReq{Token: "revoke"})
+	punch(t, srv, link.PunchReq{Token: "revoke"})
 	cl, err := quicSSH(t, quicDial(t, dl, srv.hostPriv, "revoke", 0), srv.hostKey.PublicKey(), k)
 	if err != nil {
 		t.Fatal(err)
@@ -243,9 +244,9 @@ func TestPunchReplyAndSpray(t *testing.T) {
 	defer caller.Close()
 	cport := caller.LocalAddr().(*net.UDPAddr).Port
 
-	resp := punch(t, srv, proto.PunchReq{
+	resp := punch(t, srv, link.PunchReq{
 		Token:      "spray-1",
-		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: cport}},
+		Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: cport}},
 	})
 	if !resp.OK {
 		t.Fatalf("punch refused: %+v", resp)
@@ -266,14 +267,14 @@ func TestPunchReplyAndSpray(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no punch probe arrived: %v", err)
 	}
-	if !proto.IsPunchProbe(buf[:n]) || proto.PunchKind(buf[:n]) != proto.PunchKindPing {
+	if !link.IsPunchProbe(buf[:n]) || link.PunchKind(buf[:n]) != link.PunchKindPing {
 		t.Fatalf("probe is not a punch ping: %q", buf[:n])
 	}
-	if got := proto.PunchToken(buf[:n]); got != "spray-1" {
+	if got := link.PunchToken(buf[:n]); got != "spray-1" {
 		t.Fatalf("probe token = %q, want spray-1", got)
 	}
 	// Answer the ping: the node signals the punch and stops spraying.
-	if _, err := caller.WriteToUDP(proto.EncodePunchProbe(proto.PunchKindPong, "spray-1"), from); err != nil {
+	if _, err := caller.WriteToUDP(link.EncodePunchProbe(link.PunchKindPong, "spray-1"), from); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -293,7 +294,7 @@ func TestStartSprayEarlySignalStops(t *testing.T) {
 	defer caller.Close()
 	cport := caller.LocalAddr().(*net.UDPAddr).Port
 
-	stop := dl.startSpray("early", []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: cport}})
+	stop := dl.startSpray("early", []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: cport}})
 	if !sprayRegistered(dl, "early") {
 		t.Fatal("punchSeen was not registered synchronously by startSpray")
 	}
@@ -321,9 +322,9 @@ func TestServePunchWriteErrorCancelsSpray(t *testing.T) {
 		defer close(done)
 		srv.servePunch(node)
 	}()
-	if err := proto.WritePunchLine(caller, proto.PunchReq{
+	if err := proto.WritePunchLine(caller, link.PunchReq{
 		Token:      "werr",
-		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}},
+		Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +351,7 @@ func TestSprayBackoffFirstRetryFasterThanInterval(t *testing.T) {
 	defer caller.Close()
 	cport := caller.LocalAddr().(*net.UDPAddr).Port
 
-	stop := dl.startSpray("backoff", []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: cport}})
+	stop := dl.startSpray("backoff", []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: cport}})
 	defer stop()
 
 	buf := make([]byte, 1024)
@@ -381,7 +382,7 @@ func TestPunchEmptyTokenRefused(t *testing.T) {
 	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	startDirect2(t, srv, StunConfig{Primary: "off"})
-	resp := punch(t, srv, proto.PunchReq{Token: ""})
+	resp := punch(t, srv, link.PunchReq{Token: ""})
 	if resp.OK || resp.Error == "" {
 		t.Fatalf("empty token: %+v, want refusal", resp)
 	}
@@ -398,11 +399,11 @@ func TestCandidatesRefresh(t *testing.T) {
 	dl.setControl(proto.NewConn(nodeSide))
 	defer dl.setControl(nil)
 
-	srflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
+	srflx := &link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
 	if !dl.setSrflx(srflx) {
 		t.Fatal("first srflx should count as a change")
 	}
-	if dl.setSrflx(&proto.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}) {
+	if dl.setSrflx(&link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}) {
 		t.Fatal("an identical srflx should not count as a change")
 	}
 	if !containsCandidate(dl.candidates(), *srflx) {
@@ -518,13 +519,13 @@ func TestBuildCandidatesDedupsSrflx6(t *testing.T) {
 		{IP: netip.MustParseAddr("2001:db8::20")},
 		{IP: netip.MustParseAddr("2001:db8::21")},
 	}
-	srflx4 := &proto.Candidate{Type: "srflx", Host: "203.0.113.20", Port: 41000}
-	srflx6 := &proto.Candidate{Type: "srflx", Host: "2001:db8::20", Port: 55000}
+	srflx4 := &link.Candidate{Type: "srflx", Host: "203.0.113.20", Port: 41000}
+	srflx6 := &link.Candidate{Type: "srflx", Host: "2001:db8::20", Port: 55000}
 
 	got := buildCandidates(addrs, 55000, srflx4, srflx6)
 	// 2001:db8::20:55000 matches srflx6 so it must be emitted once as srflx,
 	// not duplicated as host.
-	want := []proto.Candidate{
+	want := []link.Candidate{
 		{Type: "host", Host: "192.168.1.20", Port: 55000},
 		{Type: "host", Host: "2001:db8::21", Port: 55000},
 		*srflx4,
@@ -549,7 +550,7 @@ func TestClassifyNonQUIC(t *testing.T) {
 	if got := classifyNonQUIC(stunReq); got != packetSTUN {
 		t.Errorf("STUN request classified as %d, want packetSTUN", got)
 	}
-	probe := proto.EncodePunchProbe(proto.PunchKindPing, "tok")
+	probe := link.EncodePunchProbe(link.PunchKindPing, "tok")
 	if got := classifyNonQUIC(probe); got != packetPunch {
 		t.Errorf("punch probe classified as %d, want packetPunch", got)
 	}
@@ -690,7 +691,7 @@ func TestTokenTable(t *testing.T) {
 	})
 }
 
-func containsCandidate(list []proto.Candidate, want proto.Candidate) bool {
+func containsCandidate(list []link.Candidate, want link.Candidate) bool {
 	for _, c := range list {
 		if c == want {
 			return true
@@ -726,13 +727,13 @@ func TestDirectCandidates(t *testing.T) {
 func TestDirectCandidatesAdvertiseOverride(t *testing.T) {
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	srflx := &proto.Candidate{Type: "srflx", Host: "198.51.100.10", Port: 44444}
+	srflx := &link.Candidate{Type: "srflx", Host: "198.51.100.10", Port: 44444}
 	dl.setSrflx(srflx)
 
 	t.Run("valid IPv4 override", func(t *testing.T) {
 		t.Setenv("TUNN_DIRECT_ADVERTISE", " 127.0.0.1:41234 ")
 		got := dl.candidates()
-		want := []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 41234}}
+		want := []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 41234}}
 		if len(got) != 1 || got[0] != want[0] {
 			t.Fatalf("candidates() = %+v, want %+v", got, want)
 		}
@@ -745,7 +746,7 @@ func TestDirectCandidatesAdvertiseOverride(t *testing.T) {
 	t.Run("valid IPv4-mapped IPv6 unmaps", func(t *testing.T) {
 		t.Setenv("TUNN_DIRECT_ADVERTISE", "[::ffff:127.0.0.1]:41235")
 		got := dl.candidates()
-		want := []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 41235}}
+		want := []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 41235}}
 		if len(got) != 1 || got[0] != want[0] {
 			t.Fatalf("candidates() = %+v, want %+v", got, want)
 		}
@@ -754,7 +755,7 @@ func TestDirectCandidatesAdvertiseOverride(t *testing.T) {
 	t.Run("valid IPv6 override", func(t *testing.T) {
 		t.Setenv("TUNN_DIRECT_ADVERTISE", "[::1]:41236")
 		got := dl.candidates()
-		want := []proto.Candidate{{Type: "host", Host: "::1", Port: 41236}}
+		want := []link.Candidate{{Type: "host", Host: "::1", Port: 41236}}
 		if len(got) != 1 || got[0] != want[0] {
 			t.Fatalf("candidates() = %+v, want %+v", got, want)
 		}
@@ -763,7 +764,7 @@ func TestDirectCandidatesAdvertiseOverride(t *testing.T) {
 	t.Run("valid srflx prefix override", func(t *testing.T) {
 		t.Setenv("TUNN_DIRECT_ADVERTISE", "srflx:127.0.0.1:41237")
 		got := dl.candidates()
-		want := []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: 41237}}
+		want := []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: 41237}}
 		if len(got) != 1 || got[0] != want[0] {
 			t.Fatalf("candidates() = %+v, want %+v", got, want)
 		}
@@ -772,7 +773,7 @@ func TestDirectCandidatesAdvertiseOverride(t *testing.T) {
 	t.Run("valid host prefix override", func(t *testing.T) {
 		t.Setenv("TUNN_DIRECT_ADVERTISE", "host:127.0.0.1:41238")
 		got := dl.candidates()
-		want := []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 41238}}
+		want := []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 41238}}
 		if len(got) != 1 || got[0] != want[0] {
 			t.Fatalf("candidates() = %+v, want %+v", got, want)
 		}

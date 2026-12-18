@@ -16,11 +16,12 @@ import (
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
+	"tunn.sh/internal/x/link"
 )
 
 // servePunchNode answers each punch stream with resp and reports the PunchReq
 // it read on reqs (dropped when the test does not read).
-func servePunchNode(sess *yamux.Session, resp proto.PunchResp, reqs chan<- proto.PunchReq) {
+func servePunchNode(sess *yamux.Session, resp link.PunchResp, reqs chan<- link.PunchReq) {
 	go func() {
 		for {
 			st, err := sess.AcceptStream()
@@ -32,7 +33,7 @@ func servePunchNode(sess *yamux.Session, resp proto.PunchResp, reqs chan<- proto
 				st.Close()
 				continue
 			}
-			var req proto.PunchReq
+			var req link.PunchReq
 			if err := proto.ReadPunchLine(st, &req); err != nil {
 				st.Close()
 				continue
@@ -117,20 +118,20 @@ func TestCmdPunchSameEdge(t *testing.T) {
 	}
 	sess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64",
 		Streams: []string{proto.StreamSSH, proto.StreamPunch}, HostKey: fakeNodeHostKey})
-	reqs := make(chan proto.PunchReq, 1)
-	servePunchNode(sess, proto.PunchResp{OK: true, HostKey: fakeNodeHostKey,
-		Candidates: []proto.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 40000}}}, reqs)
+	reqs := make(chan link.PunchReq, 1)
+	servePunchNode(sess, link.PunchResp{OK: true, HostKey: fakeNodeHostKey,
+		Candidates: []link.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 40000}}}, reqs)
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
 
 	caller := &punchSession{pk: adminPK}
-	if err := proto.WritePunchLine(&caller.in, proto.PunchReq{Token: "tok", Version: 1,
-		Candidates: []proto.Candidate{{Type: "srflx", Host: "198.51.100.9", Port: 5000}}}); err != nil {
+	if err := proto.WritePunchLine(&caller.in, link.PunchReq{Token: "tok", Version: 1,
+		Candidates: []link.Candidate{{Type: "srflx", Host: "198.51.100.9", Port: 5000}}}); err != nil {
 		t.Fatal(err)
 	}
 	if code := s.cmdPunch(caller, []string{"gpu"}); code != 0 {
 		t.Fatalf("cmdPunch = %d, stderr %s", code, caller.err.String())
 	}
-	var resp proto.PunchResp
+	var resp link.PunchResp
 	if err := json.Unmarshal([]byte(strings.TrimSpace(caller.out.String())), &resp); err != nil {
 		t.Fatalf("punch response %q: %v", caller.out.String(), err)
 	}
@@ -164,20 +165,20 @@ func TestCmdPunchCrossEdge(t *testing.T) {
 	}
 	sess, _ := connectNodeTunnel(t, a, gpuKey, proto.Msg{Platform: "linux/amd64",
 		Streams: []string{proto.StreamSSH, proto.StreamPunch}, HostKey: fakeNodeHostKey})
-	reqs := make(chan proto.PunchReq, 1)
-	servePunchNode(sess, proto.PunchResp{OK: true, HostKey: fakeNodeHostKey,
-		Candidates: []proto.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 40000}}}, reqs)
+	reqs := make(chan link.PunchReq, 1)
+	servePunchNode(sess, link.PunchResp{OK: true, HostKey: fakeNodeHostKey,
+		Candidates: []link.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 40000}}}, reqs)
 	waitFor(t, "lease registered", func() bool { return leaseIn(t, mr, gpuKey)["edge_id"] != nil })
 
 	// The caller reaches b; b splices to a.
 	caller := &punchSession{pk: adminPK}
-	if err := proto.WritePunchLine(&caller.in, proto.PunchReq{Token: "crosstok"}); err != nil {
+	if err := proto.WritePunchLine(&caller.in, link.PunchReq{Token: "crosstok"}); err != nil {
 		t.Fatal(err)
 	}
 	if code := b.cmdPunch(caller, []string{"gpu"}); code != 0 {
 		t.Fatalf("cmdPunch = %d, stderr %s", code, caller.err.String())
 	}
-	var resp proto.PunchResp
+	var resp link.PunchResp
 	if err := json.Unmarshal([]byte(strings.TrimSpace(caller.out.String())), &resp); err != nil {
 		t.Fatalf("punch response %q: %v", caller.out.String(), err)
 	}
@@ -272,7 +273,7 @@ func TestCmdPunchTimeoutCleanup(t *testing.T) {
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
 
 	caller := &punchSession{pk: adminPK}
-	if err := proto.WritePunchLine(&caller.in, proto.PunchReq{Token: "tok"}); err != nil {
+	if err := proto.WritePunchLine(&caller.in, link.PunchReq{Token: "tok"}); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
@@ -300,7 +301,7 @@ func TestCmdPunchRequestLineBounds(t *testing.T) {
 	}
 	sess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64",
 		Streams: []string{proto.StreamSSH, proto.StreamPunch}, HostKey: fakeNodeHostKey})
-	servePunchNode(sess, proto.PunchResp{OK: true, HostKey: fakeNodeHostKey}, nil)
+	servePunchNode(sess, link.PunchResp{OK: true, HostKey: fakeNodeHostKey}, nil)
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
 
 	// A line with no newline within maxPunchLine is refused before the node.

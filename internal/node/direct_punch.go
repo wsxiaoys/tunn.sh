@@ -7,8 +7,7 @@ import (
 	"strconv"
 	"sync"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/cand"
 )
 
@@ -22,7 +21,7 @@ import (
 type punchTable struct {
 	mu    sync.Mutex
 	seen  map[string]chan struct{}
-	prflx map[string]proto.Candidate
+	prflx map[string]link.Candidate
 }
 
 // register installs a fresh seen channel for token before the spray goroutine
@@ -71,19 +70,19 @@ func (p *punchTable) hasSpray(token string) bool {
 // learnPrflx records the observed source address of a valid-token probe as a
 // prflx candidate for tok, at most once per token and bounded by punchTokenMax.
 // It returns (cand, true) only when tok had no prflx recorded yet.
-func (p *punchTable) learnPrflx(tok string, addr net.Addr, isLive func(string) bool) (proto.Candidate, bool) {
+func (p *punchTable) learnPrflx(tok string, addr net.Addr, isLive func(string) bool) (link.Candidate, bool) {
 	ap, ok := parseProbeAddr(addr)
 	if !ok {
-		return proto.Candidate{}, false
+		return link.Candidate{}, false
 	}
-	c := proto.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
+	c := link.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.prflx == nil {
-		p.prflx = map[string]proto.Candidate{}
+		p.prflx = map[string]link.Candidate{}
 	}
 	if _, exists := p.prflx[tok]; exists {
-		return proto.Candidate{}, false
+		return link.Candidate{}, false
 	}
 	for k := range p.prflx {
 		if !isLive(k) {
@@ -101,7 +100,7 @@ func (p *punchTable) learnPrflx(tok string, addr net.Addr, isLive func(string) b
 }
 
 // getPrflx returns the learned prflx candidate for tok, if any.
-func (p *punchTable) getPrflx(tok string) (proto.Candidate, bool) {
+func (p *punchTable) getPrflx(tok string) (link.Candidate, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	c, ok := p.prflx[tok]
@@ -125,16 +124,16 @@ func (p *punchTable) prflxLen() int {
 // invalid/expired token or oversized probe is ignored, so the node never
 // answers a scanner or a stale peer.
 func (d *directLink) handleProbe(b []byte, addr net.Addr) {
-	tok := proto.PunchToken(b)
+	tok := link.PunchToken(b)
 	if len(tok) == 0 || len(b) > punchProbeMax || (!d.tokens.valid(tok) && !d.relays.valid(tok) && !d.validLANToken(tok, addr)) {
 		return
 	}
 	prflx, learned := d.learnPrflx(tok, addr)
 	d.signalPunch(tok)
-	if proto.PunchKind(b) == proto.PunchKindPing {
-		_, _ = d.quicTr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, tok), addr)
+	if link.PunchKind(b) == link.PunchKindPing {
+		_, _ = d.quicTr.WriteTo(link.EncodePunchProbe(link.PunchKindPong, tok), addr)
 		if learned {
-			d.startSpray(tok, []proto.Candidate{prflx})
+			d.startSpray(tok, []link.Candidate{prflx})
 		}
 	}
 }
@@ -142,7 +141,7 @@ func (d *directLink) handleProbe(b []byte, addr net.Addr) {
 // learnPrflx records the observed source address of a valid-token probe as a
 // prflx candidate for tok, at most once per token and bounded by punchTokenMax.
 // It returns (cand, true) only when tok had no prflx recorded yet.
-func (d *directLink) learnPrflx(tok string, addr net.Addr) (proto.Candidate, bool) {
+func (d *directLink) learnPrflx(tok string, addr net.Addr) (link.Candidate, bool) {
 	return d.punch.learnPrflx(tok, addr, func(k string) bool {
 		return (d.tokens != nil && d.tokens.valid(k)) || (d.relays != nil && d.relays.valid(k))
 	})
@@ -185,7 +184,7 @@ func (d *directLink) signalPunch(tok string) {
 // under punch.mu, *before* the spray goroutine runs, so a probe answered — or a
 // stop() raced — immediately after startSpray never misses the channel. The
 // goroutine owns deregistration.
-func (d *directLink) startSpray(token string, cands []proto.Candidate) func() {
+func (d *directLink) startSpray(token string, cands []link.Candidate) func() {
 	// When TUNN_DIRECT_ADVERTISE steers direct UDP through a test fault proxy,
 	// spraying directly from the node's unproxied UDP socket would leak the raw
 	// port to the caller's punchWaiter and bypass the fault proxy.
@@ -204,7 +203,7 @@ func (d *directLink) startSpray(token string, cands []proto.Candidate) func() {
 // punchSprayDuration, stopping early once a probe is answered, stop is closed,
 // or the QUIC session lands. It runs in its own goroutine (bounded). seen is
 // registered by startSpray; this goroutine only removes it on exit.
-func (d *directLink) spray(token string, cands []proto.Candidate, seen chan struct{}, stop <-chan struct{}) {
+func (d *directLink) spray(token string, cands []link.Candidate, seen chan struct{}, stop <-chan struct{}) {
 	defer d.punch.unregister(token, seen)
 
 	ctx, cancel := context.WithTimeout(context.Background(), punchSprayDuration)
@@ -233,7 +232,7 @@ func (d *directLink) spray(token string, cands []proto.Candidate, seen chan stru
 	if len(addrs) == 0 {
 		return
 	}
-	pkt := proto.EncodePunchProbe(proto.PunchKindPing, token)
+	pkt := link.EncodePunchProbe(link.PunchKindPing, token)
 	fire := func() {
 		for _, a := range addrs {
 			_, _ = d.quicTr.WriteTo(pkt, a)
@@ -288,9 +287,9 @@ const (
 // it expands a bounded port-stride prediction window around p2 + (p2 - p1).
 // The list is capped at maxPunchCandidates both before and after expansion so
 // a hostile PunchReq cannot make the node spray wide.
-func usableCandidates(in []proto.Candidate) []proto.Candidate {
+func usableCandidates(in []link.Candidate) []link.Candidate {
 	in = cand.FilterRoutableLocal(in)
-	out := make([]proto.Candidate, 0, min(len(in), maxPunchCandidates))
+	out := make([]link.Candidate, 0, min(len(in), maxPunchCandidates))
 	for _, c := range in {
 		if len(out) >= maxPunchCandidates {
 			break
@@ -302,7 +301,7 @@ func usableCandidates(in []proto.Candidate) []proto.Candidate {
 		if c.Port <= 0 || c.Port > 65535 {
 			continue
 		}
-		if c.Type != "host" && c.Type != "srflx" && c.Type != proto.CandidateSRFLXAlt {
+		if c.Type != "host" && c.Type != "srflx" && c.Type != link.CandidateSRFLXAlt {
 			continue
 		}
 		out = append(out, c)
@@ -317,7 +316,7 @@ func usableCandidates(in []proto.Candidate) []proto.Candidate {
 // ahead of host candidates so excess local interface addresses cannot crowd out
 // the predicted WAN ports, and the total list is re-capped at
 // maxPunchCandidates.
-func expandPredictedPorts(cands []proto.Candidate) []proto.Candidate {
+func expandPredictedPorts(cands []link.Candidate) []link.Candidate {
 	var (
 		hostStr string
 		p1, p2  int
@@ -333,7 +332,7 @@ func expandPredictedPorts(cands []proto.Candidate) []proto.Candidate {
 		}
 		ip1 = ip1.Unmap()
 		for _, c2 := range cands {
-			if c2.Type != proto.CandidateSRFLXAlt || c2.Port == c1.Port {
+			if c2.Type != link.CandidateSRFLXAlt || c2.Port == c1.Port {
 				continue
 			}
 			ip2, err := netip.ParseAddr(c2.Host)
@@ -358,8 +357,8 @@ func expandPredictedPorts(cands []proto.Candidate) []proto.Candidate {
 		port int
 	}
 	seen := make(map[candKey]struct{}, maxPunchCandidates)
-	out := make([]proto.Candidate, 0, maxPunchCandidates)
-	appendCand := func(c proto.Candidate) {
+	out := make([]link.Candidate, 0, maxPunchCandidates)
+	appendCand := func(c link.Candidate) {
 		if len(out) >= maxPunchCandidates {
 			return
 		}
@@ -390,20 +389,20 @@ func expandPredictedPorts(cands []proto.Candidate) []proto.Candidate {
 	for step := 0; emitted < punchPredictWindow; step++ {
 		if step == 0 {
 			if pred >= 1 && pred <= 65535 {
-				appendCand(proto.Candidate{Type: "srflx", Host: hostStr, Port: pred})
+				appendCand(link.Candidate{Type: "srflx", Host: hostStr, Port: pred})
 			}
 			emitted++
 			continue
 		}
 		if emitted < punchPredictWindow {
 			if p := pred + step; p >= 1 && p <= 65535 {
-				appendCand(proto.Candidate{Type: "srflx", Host: hostStr, Port: p})
+				appendCand(link.Candidate{Type: "srflx", Host: hostStr, Port: p})
 			}
 			emitted++
 		}
 		if emitted < punchPredictWindow {
 			if p := pred - step; p >= 1 && p <= 65535 {
-				appendCand(proto.Candidate{Type: "srflx", Host: hostStr, Port: p})
+				appendCand(link.Candidate{Type: "srflx", Host: hostStr, Port: p})
 			}
 			emitted++
 		}

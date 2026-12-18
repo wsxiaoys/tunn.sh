@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )
@@ -41,10 +41,10 @@ type stunState struct {
 
 	// Published external endpoint & NAT state (guarded by stateMu).
 	stateMu sync.Mutex
-	gen     uint64           // incremented on each networkChanged to fence superseded STUN refreshes
-	srflx   *proto.Candidate // IPv4 srflx; nil when absent or symmetric NAT
-	srflx6  *proto.Candidate // IPv6 srflx; nil when absent
-	nat     string           // NAT classification (internal/stun taxonomy); "" until the first gather
+	gen     uint64          // incremented on each networkChanged to fence superseded STUN refreshes
+	srflx   *link.Candidate // IPv4 srflx; nil when absent or symmetric NAT
+	srflx6  *link.Candidate // IPv6 srflx; nil when absent
+	nat     string          // NAT classification (internal/stun taxonomy); "" until the first gather
 
 	// Steady-state STUN keepalive cache & transaction serialization (guarded by mu).
 	mu             sync.Mutex
@@ -77,7 +77,7 @@ func (s *stunState) enqueue(p stun.Datagram) {
 	}
 }
 
-func (s *stunState) srflxPair() (*proto.Candidate, *proto.Candidate) {
+func (s *stunState) srflxPair() (*link.Candidate, *link.Candidate) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return s.srflx, s.srflx6
@@ -99,7 +99,7 @@ func (s *stunState) setNAT(class string) bool {
 	return true
 }
 
-func (s *stunState) setSrflx(c *proto.Candidate) bool {
+func (s *stunState) setSrflx(c *link.Candidate) bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if sameCandidate(s.srflx, c) {
@@ -109,7 +109,7 @@ func (s *stunState) setSrflx(c *proto.Candidate) bool {
 	return true
 }
 
-func (s *stunState) setSrflx6(c *proto.Candidate) bool {
+func (s *stunState) setSrflx6(c *link.Candidate) bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if sameCandidate(s.srflx6, c) {
@@ -136,7 +136,7 @@ func (s *stunState) resetForNetworkChange() uint64 {
 	return gen
 }
 
-func (s *stunState) commitRefresh(gen uint64, natClass string, newSrflx, newSrflx6 *proto.Candidate) (committed, changed bool) {
+func (s *stunState) commitRefresh(gen uint64, natClass string, newSrflx, newSrflx6 *link.Candidate) (committed, changed bool) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if s.gen != gen {
@@ -407,7 +407,7 @@ func (d *directLink) refreshStunLocked(ctx context.Context, initial bool, gen ui
 	d.refreshStatus()
 }
 
-func sameCandidate(a, b *proto.Candidate) bool {
+func sameCandidate(a, b *link.Candidate) bool {
 	if a == nil && b == nil {
 		return true
 	}
@@ -422,7 +422,7 @@ func sameCandidate(a, b *proto.Candidate) bool {
 // per-destination, so punching cannot work) or a mapping that is not a
 // globally-routable public address. Pure, so the policy is unit-testable
 // without a live STUN server.
-func srflxCandidate(mapped netip.AddrPort, symmetric bool) *proto.Candidate {
+func srflxCandidate(mapped netip.AddrPort, symmetric bool) *link.Candidate {
 	if symmetric || !mapped.IsValid() {
 		return nil
 	}
@@ -430,5 +430,5 @@ func srflxCandidate(mapped netip.AddrPort, symmetric bool) *proto.Candidate {
 	if !netiface.IsPublic(ip) {
 		return nil
 	}
-	return &proto.Candidate{Type: "srflx", Host: ip.String(), Port: int(mapped.Port())}
+	return &link.Candidate{Type: "srflx", Host: ip.String(), Port: int(mapped.Port())}
 }

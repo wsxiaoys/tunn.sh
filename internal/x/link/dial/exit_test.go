@@ -21,7 +21,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 func startFakeExitListener(t *testing.T, wantToken string) (ed25519.PublicKey, *net.UDPAddr, func()) {
@@ -46,16 +46,16 @@ func startFakeExitListener(t *testing.T, wantToken string) (ed25519.PublicKey, *
 	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
 	exitTLS := &tls.Config{
 		Certificates:           []tls.Certificate{cert},
-		NextProtos:             []string{proto.DirectALPNExit},
+		NextProtos:             []string{link.DirectALPNExit},
 		MinVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
 	}
 	tlsConf := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPNExit},
+		NextProtos:   []string{link.DirectALPNExit},
 		MinVersion:   tls.VersionTLS13,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			tok, _, ok := proto.ParseDirectSNI(hello.ServerName)
+			tok, _, ok := link.ParseDirectSNI(hello.ServerName)
 			if !ok || (wantToken != "" && tok != wantToken) {
 				return nil, errors.New("bad token")
 			}
@@ -97,12 +97,12 @@ type noRelayTransport struct {
 	dialRelayCalled atomic.Bool
 }
 
-func (n *noRelayTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (n *noRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return nil, errors.New("unused")
 }
 
-func (n *noRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{OK: false, Code: proto.ErrCodeNoRelay}, nil
+func (n *noRelayTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay}, nil
 }
 
 func (n *noRelayTransport) DialRelay(context.Context) (duplex, error) {
@@ -136,7 +136,7 @@ func TestDialExitQUICDirect(t *testing.T) {
 			return peer{
 				hostPub: pub,
 				token:   tok,
-				cands:   []proto.Candidate{{Type: "host", Host: addr.IP.String(), Port: addr.Port}},
+				cands:   []link.Candidate{{Type: "host", Host: addr.IP.String(), Port: addr.Port}},
 			}, nil
 		},
 	})
@@ -148,8 +148,8 @@ func TestDialExitQUICDirect(t *testing.T) {
 	if ec.PathKind != "direct" {
 		t.Errorf("PathKind = %q, want direct", ec.PathKind)
 	}
-	if got := ec.Conn.ConnectionState().TLS.NegotiatedProtocol; got != proto.DirectALPNExit {
-		t.Errorf("NegotiatedProtocol = %q, want %q", got, proto.DirectALPNExit)
+	if got := ec.Conn.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPNExit {
+		t.Errorf("NegotiatedProtocol = %q, want %q", got, link.DirectALPNExit)
 	}
 	if err := ec.Close(); err != nil {
 		t.Errorf("Close: %v", err)
@@ -214,16 +214,16 @@ func TestDialExitQUICDirectWAN(t *testing.T) {
 	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
 	exitTLS := &tls.Config{
 		Certificates:           []tls.Certificate{cert},
-		NextProtos:             []string{proto.DirectALPNExit},
+		NextProtos:             []string{link.DirectALPNExit},
 		MinVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
 	}
 	tlsConf := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPNExit},
+		NextProtos:   []string{link.DirectALPNExit},
 		MinVersion:   tls.VersionTLS13,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			gotTok, _, ok := proto.ParseDirectSNI(hello.ServerName)
+			gotTok, _, ok := link.ParseDirectSNI(hello.ServerName)
 			if !ok || gotTok != tok {
 				return nil, errors.New("bad token")
 			}
@@ -292,7 +292,7 @@ func TestDialExitQUICDirectWAN(t *testing.T) {
 				hostPub: pub,
 				token:   tok,
 				wan:     true,
-				cands:   []proto.Candidate{{Type: "srflx", Host: addr.IP.String(), Port: addr.Port}},
+				cands:   []link.Candidate{{Type: "srflx", Host: addr.IP.String(), Port: addr.Port}},
 			}, nil
 		},
 	})
@@ -304,8 +304,8 @@ func TestDialExitQUICDirectWAN(t *testing.T) {
 	if ec.PathKind != "direct-wan" {
 		t.Errorf("PathKind = %q, want direct-wan", ec.PathKind)
 	}
-	if got := ec.Conn.ConnectionState().TLS.NegotiatedProtocol; got != proto.DirectALPNExit {
-		t.Errorf("NegotiatedProtocol = %q, want %q", got, proto.DirectALPNExit)
+	if got := ec.Conn.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPNExit {
+		t.Errorf("NegotiatedProtocol = %q, want %q", got, link.DirectALPNExit)
 	}
 
 	signers := func(context.Context) ([]ssh.Signer, func(), error) {
@@ -367,7 +367,7 @@ func TestDialExitQUICNoCentralRelayFallback(t *testing.T) {
 			return peer{
 				hostPub: pub,
 				token:   "unreachable-tok-1234",
-				cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: deadPort}},
+				cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: deadPort}},
 			}, nil
 		},
 	})

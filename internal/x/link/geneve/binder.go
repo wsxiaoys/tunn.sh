@@ -7,8 +7,7 @@ import (
 	"net/netip"
 	"sync"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 const (
@@ -36,17 +35,17 @@ type bindAttempt struct {
 
 	mu       sync.Mutex
 	hasNonce bool
-	nonce    [proto.GeneveNonceLen]byte
+	nonce    [link.GeneveNonceLen]byte
 }
 
-func (a *bindAttempt) setNonce(n [proto.GeneveNonceLen]byte) {
+func (a *bindAttempt) setNonce(n [link.GeneveNonceLen]byte) {
 	a.mu.Lock()
 	a.nonce = n
 	a.hasNonce = true
 	a.mu.Unlock()
 }
 
-func (a *bindAttempt) getNonce() ([proto.GeneveNonceLen]byte, bool) {
+func (a *bindAttempt) getNonce() ([link.GeneveNonceLen]byte, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.nonce, a.hasNonce
@@ -92,7 +91,7 @@ func NewBinder(writeTo func([]byte, net.Addr) (int, error), closed <-chan struct
 // On BindChallenge it immediately replies with BindAnswer and wakes any caller
 // waiting in Bind. On BindAck it marks the bind confirmed so retries stop.
 func (b *Binder) HandleControl(vni uint32, from net.Addr, payload []byte) {
-	if b == nil || len(payload) == 0 || vni == 0 || vni > proto.GeneveMaxVNI {
+	if b == nil || len(payload) == 0 || vni == 0 || vni > link.GeneveMaxVNI {
 		return
 	}
 	ap, ok := UDPAddrPort(from)
@@ -108,8 +107,8 @@ func (b *Binder) HandleControl(vni uint32, from net.Addr, payload []byte) {
 	}
 
 	switch payload[0] {
-	case proto.GeneveBindChallenge:
-		nonce, ok := proto.DecodeGeneveBindChallenge(payload)
+	case link.GeneveBindChallenge:
+		nonce, ok := link.DecodeGeneveBindChallenge(payload)
 		if !ok {
 			return
 		}
@@ -121,12 +120,12 @@ func (b *Binder) HandleControl(vni uint32, from net.Addr, payload []byte) {
 		default:
 		}
 		att.setNonce(nonce)
-		if ans := proto.EncodeGeneveBindAnswer(vni, nonce); ans != nil {
+		if ans := link.EncodeGeneveBindAnswer(vni, nonce); ans != nil {
 			_, _ = b.writeTo(ans, from)
 		}
 		att.markReady()
-	case proto.GeneveBindAck:
-		if !proto.IsGeneveBindAck(payload) {
+	case link.GeneveBindAck:
+		if !link.IsGeneveBindAck(payload) {
 			return
 		}
 		att.markAcked()
@@ -158,7 +157,7 @@ func (b *Binder) BindCancel(ctx context.Context, relayAddr *net.UDPAddr, vni uin
 	if !ok {
 		return nil, errors.New("geneve: invalid relay address")
 	}
-	reqPkt := proto.EncodeGeneveBindReq(vni, token)
+	reqPkt := link.EncodeGeneveBindReq(vni, token)
 	if reqPkt == nil {
 		return nil, errors.New("geneve: invalid vni or token")
 	}
@@ -258,7 +257,7 @@ phase1:
 			if retries%phase2ReqRefreshEvery == 0 {
 				_, _ = b.writeTo(reqPkt, target)
 			} else if nonce, ok := att.getNonce(); ok {
-				if ans := proto.EncodeGeneveBindAnswer(vni, nonce); ans != nil {
+				if ans := link.EncodeGeneveBindAnswer(vni, nonce); ans != nil {
 					_, _ = b.writeTo(ans, target)
 				}
 			} else {
@@ -290,7 +289,7 @@ func (b *Binder) retryAnswerBG(att *bindAttempt, cleanup func()) {
 			default:
 			}
 			if nonce, ok := att.getNonce(); ok {
-				if ans := proto.EncodeGeneveBindAnswer(att.vni, nonce); ans != nil {
+				if ans := link.EncodeGeneveBindAnswer(att.vni, nonce); ans != nil {
 					_, _ = b.writeTo(ans, att.relayAddr)
 				}
 			}

@@ -3,14 +3,13 @@ package node
 import (
 	"slices"
 	"testing"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 func TestExpandPredictedPorts(t *testing.T) {
 	t.Parallel()
 
-	portsOf := func(cands []proto.Candidate, host string) []int {
+	portsOf := func(cands []link.Candidate, host string) []int {
 		var out []int
 		for _, c := range cands {
 			if c.Host == host {
@@ -21,9 +20,9 @@ func TestExpandPredictedPorts(t *testing.T) {
 	}
 
 	t.Run("positive stride", func(t *testing.T) {
-		in := []proto.Candidate{
+		in := []link.Candidate{
 			{Type: "srflx", Host: "203.0.113.10", Port: 40001},
-			{Type: proto.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 40002},
+			{Type: link.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 40002},
 			{Type: "host", Host: "10.0.0.1", Port: 20001},
 		}
 		got := expandPredictedPorts(in)
@@ -50,9 +49,9 @@ func TestExpandPredictedPorts(t *testing.T) {
 	t.Run("negative stride", func(t *testing.T) {
 		// Reversed dual-STUN ordering: p1=40002, p2=40001 => pred=40000.
 		// Window [39995..40005] still covers p3=40003.
-		in := []proto.Candidate{
+		in := []link.Candidate{
 			{Type: "srflx", Host: "203.0.113.10", Port: 40002},
-			{Type: proto.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 40001},
+			{Type: link.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 40001},
 		}
 		got := expandPredictedPorts(in)
 		ports := portsOf(got, "203.0.113.10")
@@ -67,9 +66,9 @@ func TestExpandPredictedPorts(t *testing.T) {
 	})
 
 	t.Run("large negative stride", func(t *testing.T) {
-		in := []proto.Candidate{
+		in := []link.Candidate{
 			{Type: "srflx", Host: "203.0.113.10", Port: 40010},
-			{Type: proto.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 40000},
+			{Type: link.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 40000},
 		}
 		got := expandPredictedPorts(in)
 		ports := portsOf(got, "203.0.113.10")
@@ -81,9 +80,9 @@ func TestExpandPredictedPorts(t *testing.T) {
 	})
 
 	t.Run("clamped at port bounds", func(t *testing.T) {
-		low := expandPredictedPorts([]proto.Candidate{
+		low := expandPredictedPorts([]link.Candidate{
 			{Type: "srflx", Host: "203.0.113.10", Port: 3},
-			{Type: proto.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 2},
+			{Type: link.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 2},
 		})
 		for _, c := range low {
 			if c.Port < 1 || c.Port > 65535 {
@@ -94,9 +93,9 @@ func TestExpandPredictedPorts(t *testing.T) {
 			t.Fatalf("low-bound ports %v missing 1", portsOf(low, "203.0.113.10"))
 		}
 
-		high := expandPredictedPorts([]proto.Candidate{
+		high := expandPredictedPorts([]link.Candidate{
 			{Type: "srflx", Host: "203.0.113.10", Port: 65533},
-			{Type: proto.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 65534},
+			{Type: link.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 65534},
 		})
 		for _, c := range high {
 			if c.Port < 1 || c.Port > 65535 {
@@ -107,9 +106,9 @@ func TestExpandPredictedPorts(t *testing.T) {
 			t.Fatalf("high-bound ports %v missing 65535", portsOf(high, "203.0.113.10"))
 		}
 
-		wild := expandPredictedPorts([]proto.Candidate{
+		wild := expandPredictedPorts([]link.Candidate{
 			{Type: "srflx", Host: "203.0.113.10", Port: 1000},
-			{Type: proto.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 65000},
+			{Type: link.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 65000},
 		})
 		for _, c := range wild {
 			if c.Port < 1 || c.Port > 65535 {
@@ -122,12 +121,12 @@ func TestExpandPredictedPorts(t *testing.T) {
 	})
 
 	t.Run("bounded by maxPunchCandidates", func(t *testing.T) {
-		in := []proto.Candidate{
+		in := []link.Candidate{
 			{Type: "srflx", Host: "203.0.113.10", Port: 40000},
-			{Type: proto.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 40010},
+			{Type: link.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 40010},
 		}
 		for i := 1; i <= 14; i++ {
-			in = append(in, proto.Candidate{Type: "host", Host: "10.0.0.1", Port: 20000 + i})
+			in = append(in, link.Candidate{Type: "host", Host: "10.0.0.1", Port: 20000 + i})
 		}
 		got := usableCandidates(in)
 		if len(got) != maxPunchCandidates {
@@ -140,22 +139,22 @@ func TestExpandPredictedPorts(t *testing.T) {
 
 	t.Run("no expansion without valid pair", func(t *testing.T) {
 		// Single srflx (cone caller).
-		cone := []proto.Candidate{{Type: "srflx", Host: "203.0.113.10", Port: 40001}}
+		cone := []link.Candidate{{Type: "srflx", Host: "203.0.113.10", Port: 40001}}
 		if got := usableCandidates(cone); len(got) != 1 {
 			t.Fatalf("cone got %+v, want 1 candidate", got)
 		}
 		// Different hosts.
-		diffHost := []proto.Candidate{
+		diffHost := []link.Candidate{
 			{Type: "srflx", Host: "203.0.113.10", Port: 40001},
-			{Type: proto.CandidateSRFLXAlt, Host: "203.0.113.11", Port: 40002},
+			{Type: link.CandidateSRFLXAlt, Host: "203.0.113.11", Port: 40002},
 		}
 		if got := usableCandidates(diffHost); len(got) != 2 {
 			t.Fatalf("different hosts got %+v, want 2 candidates", got)
 		}
 		// Same port.
-		samePort := []proto.Candidate{
+		samePort := []link.Candidate{
 			{Type: "srflx", Host: "203.0.113.10", Port: 40001},
-			{Type: proto.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 40001},
+			{Type: link.CandidateSRFLXAlt, Host: "203.0.113.10", Port: 40001},
 		}
 		if got := usableCandidates(samePort); len(got) != 2 {
 			t.Fatalf("same port got %+v, want 2 candidates", got)

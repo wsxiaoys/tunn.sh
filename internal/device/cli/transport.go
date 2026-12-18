@@ -27,7 +27,7 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/ssh443"
-	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link"
 )
 
 const (
@@ -49,7 +49,7 @@ type TransportConfig struct {
 	SSH    []string // ssh command prefix (TUNN_SSH), default ["ssh"]
 }
 
-// Transport is the desktop dial.RelayTransport and diagnostic transport: it runs
+// Transport is the desktop link.RelayTransport and diagnostic transport: it runs
 // stock ssh as a child process, so the caller's existing SSH identity (agent,
 // Keychain, FIDO2) and their ~/.ssh/config keep working with zero extra
 // handshake — the punch connection and the relay fallback share one
@@ -92,7 +92,7 @@ type Transport struct {
 	stderrSeen       chan struct{}
 }
 
-var _ dial.RelayTransport = (*Transport)(nil)
+var _ link.RelayTransport = (*Transport)(nil)
 
 // NewTransport builds the desktop transport from cfg. It performs zero network
 // I/O; :22 vs :443 ProxyCommand resolution happens lazily on first relay use
@@ -181,7 +181,7 @@ func (t *Transport) resolveProxyCmd(ctx context.Context) string {
 
 // StartPunch begins the punch signaling channel, deferring the exchange to the
 // warm `_signal` proxy.
-func (t *Transport) StartPunch(ctx context.Context) (dial.RelayPunch, error) {
+func (t *Transport) StartPunch(ctx context.Context) (link.RelayPunch, error) {
 	return &signalRelayPunch{t: t, ctx: ctx}, nil
 }
 
@@ -191,17 +191,17 @@ type signalRelayPunch struct {
 	ctx context.Context
 }
 
-func (p *signalRelayPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
-	ctx, cancel := context.WithTimeout(p.ctx, dial.PunchTimeout)
+func (p *signalRelayPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
+	ctx, cancel := context.WithTimeout(p.ctx, link.PunchTimeout)
 	defer cancel()
 	resp, err := p.t.signal.request(ctx, p.t.relay, proto.SignalOpPunch, p.t.target, req)
 	if err != nil {
-		return proto.PunchResp{}, err
+		return link.PunchResp{}, err
 	}
 	if !resp.OK {
-		return proto.PunchResp{}, proto.NewSignalError(resp.Code, resp.Error)
+		return link.PunchResp{}, link.NewSignalError(resp.Code, resp.Error)
 	}
-	var out proto.PunchResp
+	var out link.PunchResp
 	if err := json.Unmarshal(resp.Payload, &out); err != nil {
 		return out, err
 	}
@@ -211,19 +211,19 @@ func (p *signalRelayPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error)
 func (p *signalRelayPunch) Close() error { return nil }
 
 // Relay runs the in-room peer-relay signaling over the warm `_signal` proxy.
-func (t *Transport) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
-	ctx, cancel := context.WithTimeout(ctx, dial.RelaySignalTimeout)
+func (t *Transport) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
+	ctx, cancel := context.WithTimeout(ctx, link.RelaySignalTimeout)
 	defer cancel()
 	resp, err := t.signal.request(ctx, t.relay, proto.SignalOpRelay, t.target, req)
 	if err != nil {
-		return proto.RelayResp{}, err
+		return link.RelayResp{}, err
 	}
 	if !resp.OK {
-		return proto.RelayResp{}, proto.NewSignalError(resp.Code, resp.Error)
+		return link.RelayResp{}, link.NewSignalError(resp.Code, resp.Error)
 	}
-	var out proto.RelayResp
+	var out link.RelayResp
 	if err := json.Unmarshal(resp.Payload, &out); err != nil {
-		return proto.RelayResp{}, fmt.Errorf("relay: %w", err)
+		return link.RelayResp{}, fmt.Errorf("relay: %w", err)
 	}
 	return out, nil
 }
@@ -236,7 +236,7 @@ func (t *Transport) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayR
 // never speaks first on a resume stream, so a banner wait would block), and the
 // resume marker on the target opens the resume stream kind so the node routes
 // it explicitly.
-func (t *Transport) DialRelay(ctx context.Context) (dial.Duplex, error) {
+func (t *Transport) DialRelay(ctx context.Context) (link.Duplex, error) {
 	pc := t.resolveProxyCmd(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -461,7 +461,7 @@ func (t *Transport) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 		return proto.ResolveInfo{}, err
 	}
 	if !resp.OK {
-		return proto.ResolveInfo{}, proto.NewSignalError(resp.Code, resp.Error)
+		return proto.ResolveInfo{}, link.NewSignalError(resp.Code, resp.Error)
 	}
 	var info proto.ResolveInfo
 	if err := json.Unmarshal(resp.Payload, &info); err != nil {

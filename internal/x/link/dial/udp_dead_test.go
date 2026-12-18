@@ -8,8 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 func TestUDPTransportDetectsAsyncCloseAndRebinds(t *testing.T) {
@@ -64,7 +63,7 @@ func TestUDPTransportDetectsAsyncCloseAndRebinds(t *testing.T) {
 				learnPeer: func(context.Context) (peer, error) {
 					return peer{
 						hostPub: pub,
-						cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+						cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
 					}, nil
 				},
 			},
@@ -109,7 +108,7 @@ func TestUDPTransportDetectsAsyncCloseAndRebinds(t *testing.T) {
 		var binds atomic.Int32
 		var r *runner
 		r = &runner{
-			transport: &prTransport{resp: proto.RelayResp{Error: "no peer relay"}},
+			transport: &prTransport{resp: link.RelayResp{Error: "no peer relay"}},
 			cfg: Config{
 				Target:       "x",
 				Log:          io.Discard,
@@ -126,7 +125,7 @@ func TestUDPTransportDetectsAsyncCloseAndRebinds(t *testing.T) {
 					}
 					return peer{
 						hostPub: pub,
-						cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+						cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
 					}, nil
 				},
 			},

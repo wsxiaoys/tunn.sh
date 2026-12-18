@@ -13,8 +13,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/mdns"
 )
 
@@ -232,7 +231,7 @@ func TestDirectLANTokenRoomScopeAndPublicRejection(t *testing.T) {
 	if err := probePC.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := probePC.WriteTo(proto.EncodePunchProbe(proto.PunchKindPing, lanTok), addr); err != nil {
+	if _, err := probePC.WriteTo(link.EncodePunchProbe(link.PunchKindPing, lanTok), addr); err != nil {
 		t.Fatal(err)
 	}
 	buf := make([]byte, 256)
@@ -242,16 +241,16 @@ func TestDirectLANTokenRoomScopeAndPublicRejection(t *testing.T) {
 			t.Fatalf("expected Pong for LAN token probe: %v", err)
 		}
 		pkt := buf[:n]
-		if !proto.IsPunchProbe(pkt) || proto.PunchToken(pkt) != lanTok {
+		if !link.IsPunchProbe(pkt) || link.PunchToken(pkt) != lanTok {
 			t.Fatalf("unexpected probe response: len=%d isProbe=%v kind=%d tok=%q hex=%x",
-				n, proto.IsPunchProbe(pkt), proto.PunchKind(pkt), proto.PunchToken(pkt), pkt)
+				n, link.IsPunchProbe(pkt), link.PunchKind(pkt), link.PunchToken(pkt), pkt)
 		}
-		if proto.PunchKind(pkt) == proto.PunchKindPing {
+		if link.PunchKind(pkt) == link.PunchKindPing {
 			continue // handleProbe also starts a prflx spray Ping to our source addr
 		}
-		if proto.PunchKind(pkt) != proto.PunchKindPong {
+		if link.PunchKind(pkt) != link.PunchKindPong {
 			t.Fatalf("unexpected probe kind: len=%d kind=%d tok=%q hex=%x",
-				n, proto.PunchKind(pkt), proto.PunchToken(pkt), pkt)
+				n, link.PunchKind(pkt), link.PunchToken(pkt), pkt)
 		}
 		break
 	}
@@ -314,7 +313,7 @@ func TestDirectLANTokenRejectsDiagFlag(t *testing.T) {
 	t.Run("lan_token_with_diag_rejected", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 		defer cancel()
-		tlsConf := directClientTLS3(pub, lanTok, proto.DirectFlagDiag, nil)
+		tlsConf := directClientTLS3(pub, lanTok, link.DirectFlagDiag, nil)
 		if conn, err := tr.Dial(ctx, addr, tlsConf, &quic.Config{}); err == nil {
 			_ = conn.CloseWithError(0, "")
 			t.Fatal("expected QUIC handshake rejection for LANAuthToken + DirectFlagDiag")
@@ -350,7 +349,7 @@ func TestDirectLANTokenRejectsDiagFlag(t *testing.T) {
 			t.Fatal("LANAuthToken handshake unexpectedly minted a TLS session ticket")
 		}
 
-		ticketTLS := ticketClientTLS(d.srv.hostPriv, proto.DirectFlagDiag)
+		ticketTLS := ticketClientTLS(d.srv.hostPriv, link.DirectFlagDiag)
 		ticketTLS.ClientSessionCache = cache
 		ctx2, cancel2 := context.WithTimeout(t.Context(), 500*time.Millisecond)
 		defer cancel2()
@@ -382,7 +381,7 @@ func TestDirectLANTokenRejectsDiagFlag(t *testing.T) {
 		d.tokens.add(relayTok)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		tlsConf := directClientTLS3(pub, relayTok, proto.DirectFlagDiag, nil)
+		tlsConf := directClientTLS3(pub, relayTok, link.DirectFlagDiag, nil)
 		conn, err := tr.Dial(ctx, addr, tlsConf, &quic.Config{})
 		if err != nil {
 			t.Fatalf("expected punch token + DirectFlagDiag to succeed: %v", err)

@@ -15,6 +15,7 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/redisretry"
 	"tunn.sh/internal/store"
+	"tunn.sh/internal/x/link"
 )
 
 // The redis implementations of the node directory and the event bus share
@@ -117,7 +118,7 @@ type nodeLease struct {
 	// refresh rewrites them in place. Additive and omitempty: a node that
 	// reports none, and an old edge that never reads it, both round-trip
 	// unchanged.
-	Candidates []proto.Candidate `json:"candidates,omitempty"`
+	Candidates []link.Candidate `json:"candidates,omitempty"`
 	// NAT is the node's NAT classification (internal/stun taxonomy), so an edge
 	// other than the holder shows `info` the same way. Additive and omitempty:
 	// a node that reported none, and an old edge that never reads it, both

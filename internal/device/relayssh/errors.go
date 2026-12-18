@@ -6,11 +6,13 @@ import (
 	"sync"
 
 	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/x/link"
 )
 
 // ErrRelayRefused marks an error returned when the relay itself was reachable
 // and explicitly refused to open a channel (e.g. target node offline).
-var ErrRelayRefused = errors.New("tunn.sh: relay refused channel")
+var ErrRelayRefused = link.ErrRelayRefused
 
 type relayRefusedError struct {
 	err error

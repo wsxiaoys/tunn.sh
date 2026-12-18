@@ -48,9 +48,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
-	"tunn.sh/internal/env"
-	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/mdns"
 	"tunn.sh/internal/x/netiface"
 )
@@ -122,55 +120,42 @@ const (
 	punchSprayInterval = 150 * time.Millisecond
 )
 
-// Route is the live path a dial session settled on. Kind is the UI vocabulary
-// the race assigns to a winner ("direct", "direct-wan", "peer-relay", "relay");
-// "direct" is intentionally distinct from `tunn ping`'s RouteLAN ("direct-lan"),
-// which qualifies LAN explicitly to contrast with "direct-wan" in the four-route
-// diagnostic table. RTT is the candidate path's measured latency, 0 when
-// unknown (the central relay carries no measurement).
-type Route struct {
-	Kind string
-	RTT  time.Duration
-}
-
-// ReconnectStatus describes the resume engine's reattach progress while a
-// session's transport is detached and redialing. All fields are zero when
-// connected.
-type ReconnectStatus struct {
-	Phase   string
-	Attempt int
-	LastErr string
-}
-
 // Config configures one `tunn dial` run.
 type Config struct {
 	Relay         string // relay ssh host (or host:port): "tunn.sh"
 	Target        string // the node as ProxyCommand named it: "gpu.tunn"
 	Port          string // inner ssh port (default "22")
-	CacheDir      string // default cache dir (TUNN_CACHE)
-	StateDir      string // state dir (TUNN_STATE); "" derives the default
-	StunPrimary   string // STUN mapping server (TUNN_STUN); "" derives, "off" disables
-	StunSecondary string // second STUN server for symmetric-NAT detection
-	// NATCachePath overrides the interface-fingerprinted NAT cache file ("" =
-	// $TUNN_CACHE/nat.json, falling back to $XDG_CACHE_HOME/tunn.sh or
-	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
-	// leaves it empty. See natcache.go.
-	NATCachePath string
-	// PeerCachePath overrides the local peer cache file ("" =
-	// $TUNN_CACHE/peers.json, falling back to $XDG_CACHE_HOME/tunn.sh or
-	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
-	// leaves it empty. See peercache.go.
-	PeerCachePath string
-	// TicketCachePath overrides the TLS session-ticket cache file ("" =
-	// $TUNN_CACHE/ticket.json, falling back to $XDG_CACHE_HOME/tunn.sh or
-	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
-	// leaves it empty. See ticketcache.go.
-	TicketCachePath string
-	Log             io.Writer
-	Stdin           io.Reader // default os.Stdin (set by cmd/tunn)
-	Stdout          io.Writer // default os.Stdout (set by cmd/tunn)
-	HeadStart       time.Duration
-	WanWindow       time.Duration
+	StunPrimary   string // STUN mapping server; "" derives from Relay, "off" disables
+	StunSecondary string // second STUN server(s) for symmetric-NAT detection; "" uses defaults, "off" disables
+	// Cache persists NAT, peer, and TLS session-ticket caches across dials.
+	// Nil disables all cache persistence.
+	Cache link.CacheStore
+	// NetMonitor observes local network changes and computes interface
+	// fingerprints. Nil disables network-change monitoring (natcache falls
+	// back to netiface.ListMonitor()).
+	NetMonitor link.NetMonitor
+	// ListenUDP binds a local UDP socket (defaults to net.ListenPacket).
+	// Callers outside internal/x typically wrap net.ListenPacket with
+	// internal/netwin.TuneUDPBuffers.
+	ListenUDP func(network, addr string) (net.PacketConn, error)
+
+	// Explicit feature flags (zero value = enabled).
+	DisableResume     bool
+	DisableUpgrade    bool
+	DisableRelayFirst bool
+	DisablePeerRelay  bool
+	DisableMDNS       bool
+	Disable0RTT       bool
+	DisablePeerCache  bool
+	DisableNATCache   bool
+	// Debug enables diagnostic logging on Log (in addition to runtime SetDebug).
+	Debug bool
+
+	Log       io.Writer
+	Stdin     io.Reader // default os.Stdin (set by cmd/tunn)
+	Stdout    io.Writer // default os.Stdout (set by cmd/tunn)
+	HeadStart time.Duration
+	WanWindow time.Duration
 	// CarryoverTimeout bounds how long the Relay-First race (see relayfirst.go)
 	// keeps the in-flight direct-wan attempt alive after the relay wins, so its
 	// settled winner can carry the live session over (0 =
@@ -231,7 +216,7 @@ type Config struct {
 	// RelayTransport provides the relay-side signaling and fallback transport.
 	// Required: desktop callers pass internal/dialcli.NewTransport(...), and
 	// embedded callers pass NewRelayClient(...).
-	RelayTransport RelayTransport
+	RelayTransport link.RelayTransport
 
 	// OnSync, when non-nil, is called after a successful relay punch so the
 	// desktop CLI can trigger a best-effort background refresh (`tunn _sync`).
@@ -248,7 +233,7 @@ type Config struct {
 	// OnRoute is called whenever the session's live path is set or changes: the
 	// initial race winner, a resume reattach, and a background path upgrade. It
 	// must not block (it runs on the race/upgrade goroutine).
-	OnRoute func(Route)
+	OnRoute func(link.Route)
 
 	// OnLink is called with the resume transport's link state: true once the
 	// session is ready on a live transport, false while it is detached and
@@ -263,7 +248,7 @@ type Config struct {
 	// progress while the session's transport is detached ("dial", "reattach",
 	// "backoff"), and with a zero ReconnectStatus once reattached. It must not
 	// block; nil disables it.
-	OnReconnect func(ReconnectStatus)
+	OnReconnect func(link.ReconnectStatus)
 
 	// Probe, when non-nil, triggers an immediate liveness probe of the live
 	// resume transport whenever a signal is received (e.g. mobile foreground
@@ -271,10 +256,10 @@ type Config struct {
 	// rebinding on the next redial.
 	Probe <-chan struct{}
 
-	// Subscribe, when non-nil, overrides the netmon network-change source used by
-	// probeOnNetworkChange. Nil uses netmon.Subscribe; it exists so tests can
-	// inject a netmon.Change (e.g. ReasonIface) deterministically.
-	Subscribe func(context.Context) (<-chan netmon.Change, func())
+	// Subscribe, when non-nil, overrides Config.NetMonitor.Subscribe for
+	// probeOnNetworkChange. It exists so tests can inject link.NetChange events
+	// deterministically.
+	Subscribe func(context.Context) (<-chan link.NetChange, func())
 
 	// Test seams. Nil in production, where Run wires the real implementations.
 	newSocket          func() (net.PacketConn, error)
@@ -297,7 +282,7 @@ type Config struct {
 // LAN): its direct candidates, its pinned host key, whether WAN punching is
 // worth trying, and an optional off-relay LAN admission token.
 type peer struct {
-	cands   []proto.Candidate
+	cands   []link.Candidate
 	hostPub ed25519.PublicKey
 	wan     bool
 	// resume is true when the node accepts a resume-magic preface on its
@@ -309,19 +294,8 @@ type peer struct {
 	token string
 }
 
-// duplex is one live path: a byte stream to the node's inner sshd with a
-// half-close (OpenSSH's channel CloseWrite).
-type duplex interface {
-	io.Reader
-	io.Writer
-	io.Closer
-	CloseWrite() error
-}
-
-// Duplex is the exported name for duplex, so a RelayTransport implemented
-// outside this package (the embedded app bridge, a test) can name the stream
-// type its DialRelay returns. It is a type alias: identical to duplex.
-type Duplex = duplex
+// duplex is an internal alias for link.Duplex.
+type duplex = link.Duplex
 
 // Run resolves the target, races a direct (QUIC) link against the relay
 // fallback, and pipes stdin/stdout to the winner until it ends.
@@ -342,7 +316,7 @@ func Run(ctx context.Context, cfg Config) error {
 		port:         port,
 		upgradeKick:  make(chan struct{}, 1),
 		degradeWake:  make(chan struct{}, 1),
-		udpTransport: udpTransport{newSocket: cfg.newSocket, hasPublicV6: cfg.hasPublicV6, hasLocalV6: cfg.hasLocalV6},
+		udpTransport: udpTransport{newSocket: cfg.newSocket, listenUDP: cfg.ListenUDP, hasPublicV6: cfg.hasPublicV6, hasLocalV6: cfg.hasLocalV6},
 	}
 	return r.run(ctx)
 }
@@ -360,7 +334,7 @@ func Run(ctx context.Context, cfg Config) error {
 //     curRun, no0RTT, noHairpin.
 type runner struct {
 	cfg       Config
-	transport RelayTransport
+	transport link.RelayTransport
 	port      string
 	token     string
 
@@ -475,8 +449,8 @@ type runner struct {
 	// srflx and srflx6 are the caller's own server-reflexive mappings (IPv4 and
 	// IPv6), learned with the punch, so punch signaling and peer-relay signaling
 	// can offer them to the node / R for bidirectional punch spray.
-	srflx  *proto.Candidate
-	srflx6 *proto.Candidate
+	srflx  *link.Candidate
+	srflx6 *link.Candidate
 	// noHairpin is true when natCache reported NoHairpin for this network,
 	// meaning same-public-IPv4 WAN punches cannot loop back through the NAT
 	// and should be skipped.
@@ -493,7 +467,7 @@ type runner struct {
 func (r *runner) directFlags() byte {
 	var flags byte
 	if r.resumeMode {
-		flags = proto.DirectFlagResume
+		flags = link.DirectFlagResume
 	}
 	return flags
 }
@@ -612,9 +586,9 @@ func DebugEnabled() bool {
 	return debugEnabled.Load()
 }
 
-// dbg logs a diagnostic when SetDebug(true) or TUNN_DEBUG is true (never on stdout).
+// dbg logs a diagnostic when Config.Debug or SetDebug(true) is set (never on stdout).
 func (r *runner) dbg(format string, args ...any) {
-	if !DebugEnabled() && !env.Bool("TUNN_DEBUG", false) {
+	if !r.cfg.Debug && !DebugEnabled() {
 		return
 	}
 	r.logMu.Lock()
@@ -632,14 +606,14 @@ func (r *runner) warn(format string, args ...any) {
 
 // warnPunchDenied reports a punch the relay refused for authorization. The dial
 // falls back to the relay either way, but a denial says this caller may not
-// reach that node at all (proto.ErrCodeDenied: the key is in no room, or the
+// reach that node at all (link.ErrCodeDenied: the key is in no room, or the
 // target is not one it may reach) — a configuration fact, not a direct path
 // that merely lost a race — so it is worth one visible line at default
 // verbosity. Every other punch failure stays a dbg line, since a direct-path
 // miss is routine. Without this, a denied punch relays in total silence and
 // looks exactly like a slow direct path.
 func (r *runner) warnPunchDenied(err error) {
-	if !errors.Is(err, proto.ErrTargetDenied) {
+	if !errors.Is(err, link.ErrTargetDenied) {
 		return
 	}
 	r.warn("punch denied by the relay (%v); using the relay", err)

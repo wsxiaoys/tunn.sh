@@ -6,8 +6,7 @@ import (
 	"net/netip"
 	"time"
 
-	"tunn.sh/internal/env"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
 
@@ -62,7 +61,7 @@ func (r *runner) watchPrflx(
 	launched *launchedSet,
 	canDial bool,
 	reserve func() (release func(), ok bool),
-	dial func(ap netip.AddrPort, cand proto.Candidate, kind string) bool,
+	dial func(ap netip.AddrPort, cand link.Candidate, kind string) bool,
 ) {
 	if unwatch != nil {
 		defer unwatch()
@@ -110,7 +109,7 @@ func (r *runner) watchPrflx(
 				}
 				continue
 			}
-			cand := proto.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
+			cand := link.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
 			kind := directKindFor(cand)
 			if !dial(ap, cand, kind) {
 				if release != nil {
@@ -250,7 +249,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			if holdReverse {
 				defer dt.finish()
 			}
-			r.watchPrflx(dt.ctx, dt.done, punchCh, unwatchPunch, launched, tlsx != nil, reserve, func(ap netip.AddrPort, cand proto.Candidate, kind string) bool {
+			r.watchPrflx(dt.ctx, dt.done, punchCh, unwatchPunch, launched, tlsx != nil, reserve, func(ap netip.AddrPort, cand link.Candidate, kind string) bool {
 				r.dbg("prflx punch from %s -> dialing (%s, relay-first)", ap, kind)
 				go func() {
 					defer dt.finish()
@@ -271,7 +270,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	} else {
 		defer unwatchPunch()
 		if punchCh != nil && tlsx != nil {
-			dialPrflx := func(ap netip.AddrPort, cand proto.Candidate, kind string) bool {
+			dialPrflx := func(ap netip.AddrPort, cand link.Candidate, kind string) bool {
 				if run.chosen.Load() != nil {
 					return false
 				}
@@ -290,7 +289,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 					if !ok || !launched.mark(ap) {
 						continue
 					}
-					cand := proto.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
+					cand := link.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
 					if !dialPrflx(ap, cand, directKindFor(cand)) {
 						drained = maxDynamicPrflxProbes
 						break
@@ -470,7 +469,7 @@ func (r *runner) emitRoute(w *winner) {
 	if w == nil || r.cfg.OnRoute == nil || w.rttPending {
 		return
 	}
-	r.cfg.OnRoute(Route{Kind: w.kind, RTT: w.rtt})
+	r.cfg.OnRoute(link.Route{Kind: w.kind, RTT: w.rtt})
 }
 
 // parkRoute records a resume-redial winner's route KIND immediately — engine
@@ -521,7 +520,7 @@ func (r *runner) reportLiveRTT(d time.Duration) {
 	if kind == "" || down {
 		return
 	}
-	r.cfg.OnRoute(Route{Kind: kind, RTT: d})
+	r.cfg.OnRoute(link.Route{Kind: kind, RTT: d})
 }
 
 func (r *runner) wanWindow() time.Duration {
@@ -541,7 +540,7 @@ func (r *runner) peerRelayWindow() time.Duration {
 // peerRelayEnabled reports whether the in-room peer-relay stage runs: it needs
 // a direct UDP path (r.tr) and is off when TUNN_PEER_RELAY=false.
 func (r *runner) peerRelayEnabled() bool {
-	return env.Bool("TUNN_PEER_RELAY", true) && r.quicTransport() != nil
+	return !r.cfg.DisablePeerRelay && r.quicTransport() != nil
 }
 
 func (r *runner) startRelay(ctx context.Context, ch chan<- *winner, cnt *counter, run *raceRun) {
@@ -580,7 +579,7 @@ func (r *runner) startRelayTransport(ch chan<- *winner, cnt *counter, run *raceR
 		// A resume node speaks second: the caller writes the resume magic first,
 		// so tell a banner-gating transport to offer its stream without waiting
 		// for the node's sshd banner (else the node falls through to legacy).
-		if rt, ok := r.transport.(resumeFallbackTransport); ok {
+		if rt, ok := r.transport.(link.ResumeFallbackTransport); ok {
 			rt.SetResumeFallback(r.resumeMode)
 		}
 		rw, err := r.transport.DialRelay(dctx)

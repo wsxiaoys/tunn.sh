@@ -18,8 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/device/relayssh"
-	"tunn.sh/internal/proto"
-	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link"
 )
 
 // ── test scaffolding ────────────────────────────────────────────────────────
@@ -227,11 +226,11 @@ type fakeTransport struct {
 	dials int
 }
 
-func (f *fakeTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
+func (f *fakeTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return fakePunch{}, nil
 }
 
-func (f *fakeTransport) DialRelay(context.Context) (dial.Duplex, error) {
+func (f *fakeTransport) DialRelay(context.Context) (link.Duplex, error) {
 	f.mu.Lock()
 	f.dials++
 	f.mu.Unlock()
@@ -242,8 +241,8 @@ func (f *fakeTransport) DialRelay(context.Context) (dial.Duplex, error) {
 	return c.(*net.TCPConn), nil
 }
 
-func (f *fakeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "no peer relay available"}, nil
+func (f *fakeTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{Error: "no peer relay available"}, nil
 }
 
 // dials counts the fallback streams opened, i.e. the node dials.
@@ -255,8 +254,8 @@ func (f *fakeTransport) dialsDone() int {
 
 type fakePunch struct{}
 
-func (fakePunch) Exchange(proto.PunchReq) (proto.PunchResp, error) {
-	return proto.PunchResp{OK: false, Error: "no direct link"}, nil
+func (fakePunch) Exchange(link.PunchReq) (link.PunchResp, error) {
+	return link.PunchResp{OK: false, Error: "no direct link"}, nil
 }
 func (fakePunch) Close() error { return nil }
 
@@ -267,7 +266,7 @@ func routeRelay(t *testing.T, nodeAddr string) *fakeTransport {
 	t.Helper()
 	ft := &fakeTransport{nodeAddr: nodeAddr}
 	old := newTransport
-	newTransport = func(relayssh.RelayClientConfig) dial.RelayTransport { return ft }
+	newTransport = func(relayssh.RelayClientConfig) link.RelayTransport { return ft }
 	t.Cleanup(func() { newTransport = old })
 	return ft
 }

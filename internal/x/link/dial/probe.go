@@ -12,8 +12,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/geneve"
 	"tunn.sh/internal/x/stun"
 )
@@ -32,11 +31,12 @@ const (
 // ProberConfig configures a Prober for active route and NAT probing (used by
 // internal/device/ping).
 type ProberConfig struct {
-	Relay           string // relay ssh host (or host:port): "tunn.sh"
-	CacheDir        string // cache directory (TUNN_CACHE)
-	StunPrimary     string // STUN mapping server (TUNN_STUN); "" derives, "off" disables
-	StunSecondary   string // second STUN server for symmetric-NAT detection
-	TicketCachePath string // optional TLS session-ticket cache file override
+	Relay         string          // relay ssh host (or host:port): "tunn.sh"
+	StunPrimary   string          // STUN mapping server; "" derives from Relay, "off" disables
+	StunSecondary string          // second STUN server for symmetric-NAT detection
+	Cache         link.CacheStore // optional TLS session-ticket cache store (nil disables)
+	Disable0RTT   bool            // disable 0-RTT TLS session-ticket caching
+	ListenUDP     func(network, addr string) (net.PacketConn, error)
 
 	// Optional test seams (nil in production).
 	NewSocket   func() (net.PacketConn, error)
@@ -53,10 +53,10 @@ type ProbeConn interface {
 
 // ProbeTarget describes one candidate to dial via Prober.Dial.
 type ProbeTarget struct {
-	Candidate  proto.Candidate
+	Candidate  link.Candidate
 	HostKey    string        // authorized_keys line pinned by the direct TLS handshake
 	Token      string        // one-time punch token (empty when TicketOnly is true)
-	Flags      byte          // direct-leg flags (e.g. proto.DirectFlagDiag)
+	Flags      byte          // direct-leg flags (e.g. link.DirectFlagDiag)
 	Detail     string        // endpoint label reported on success/error (e.g. "host:port", "via relay-1")
 	Timeout    time.Duration // per-candidate dial budget
 	Allow0RTT  bool          // permit QUIC DialEarly when a cached ticket exists
@@ -87,6 +87,7 @@ func NewProber(cfg ProberConfig) *Prober {
 		cfg: cfg,
 		udp: udpTransport{
 			newSocket:   cfg.NewSocket,
+			listenUDP:   cfg.ListenUDP,
 			hasPublicV6: cfg.HasPublicV6,
 			hasLocalV6:  cfg.HasLocalV6,
 		},
@@ -112,7 +113,7 @@ func (p *Prober) Ready() bool {
 // GatherNAT classifies the caller's IPv4 NAT and, when usable mappings are
 // learned, returns its IPv4 and IPv6 srflx candidates. A disabled or failing
 // STUN returns a best-effort class and no srflx (the LAN route is unaffected).
-func (p *Prober) GatherNAT(ctx context.Context) (string, *proto.Candidate, *proto.Candidate) {
+func (p *Prober) GatherNAT(ctx context.Context) (string, *link.Candidate, *link.Candidate) {
 	relayHost, _ := splitRelay(p.cfg.Relay)
 	primary, secondaries := stun.ResolveLegs(stun.LegsConfig{
 		Primary:   p.cfg.StunPrimary,
@@ -138,30 +139,30 @@ func (p *Prober) GatherNAT(ctx context.Context) (string, *proto.Candidate, *prot
 
 // CallerCandidates returns the caller's own candidates (host + optional IPv4
 // and IPv6 srflx) to advertise in PunchReq / RelayReq.
-func (p *Prober) CallerCandidates(srflx, srflx6 *proto.Candidate) []proto.Candidate {
+func (p *Prober) CallerCandidates(srflx, srflx6 *link.Candidate) []link.Candidate {
 	return p.udp.callerCandidates(srflx, srflx6)
 }
 
 // SelectLANCandidates filters cands to the non-public host candidates viable
 // for a LAN direct probe.
-func (p *Prober) SelectLANCandidates(cands []proto.Candidate) []proto.Candidate {
+func (p *Prober) SelectLANCandidates(cands []link.Candidate) []link.Candidate {
 	return p.udp.prepareLANCandidates(cands)
 }
 
 // SelectWANCandidates filters cands to the srflx and public-unicast host
 // candidates viable for a WAN probe.
-func (p *Prober) SelectWANCandidates(ctx context.Context, cands []proto.Candidate, ipv4PunchUsable bool, srflx *proto.Candidate) []proto.Candidate {
+func (p *Prober) SelectWANCandidates(ctx context.Context, cands []link.Candidate, ipv4PunchUsable bool, srflx *link.Candidate) []link.Candidate {
 	return p.udp.prepareWANCandidates(ctx, cands, ipv4PunchUsable, srflx, false)
 }
 
 // OrderCandidates orders candidates by dial preference without mutating cands.
-func OrderCandidates(cands []proto.Candidate) []proto.Candidate {
+func OrderCandidates(cands []link.Candidate) []link.Candidate {
 	return orderCandidates(cands)
 }
 
 // CanReversePunch reports whether a caller with the given NAT class and srflx
 // mappings can receive a reverse punch from a symmetric-NAT node.
-func CanReversePunch(callerClass string, srflx, srflx6 *proto.Candidate) bool {
+func CanReversePunch(callerClass string, srflx, srflx6 *link.Candidate) bool {
 	return canReversePunch(callerClass, srflx, srflx6)
 }
 
@@ -189,7 +190,7 @@ func (p *Prober) HasCachedTicket(hostKey string) bool {
 
 // Spray sends UDP punch probes to cands for token over window to open the
 // caller's own NAT pinhole / stateful firewall.
-func (p *Prober) Spray(ctx context.Context, cands []proto.Candidate, token string, window time.Duration) {
+func (p *Prober) Spray(ctx context.Context, cands []link.Candidate, token string, window time.Duration) {
 	p.udp.spray(ctx, cands, token, window)
 }
 
@@ -207,14 +208,14 @@ func (p *Prober) UnwatchPunch(token string) {
 // PeerRelayTargets expands up to maxPeerRelays relay offers into dialable
 // ProbeTargets, filtering unreachable candidates and binding each offer's
 // pinned TLS config and Geneve VNI/token.
-func (p *Prober) PeerRelayTargets(ctx context.Context, srflx *proto.Candidate, offers []proto.RelayOffer, flags byte, dbg func(string, ...any)) []ProbeTarget {
+func (p *Prober) PeerRelayTargets(ctx context.Context, srflx *link.Candidate, offers []link.RelayOffer, flags byte, dbg func(string, ...any)) []ProbeTarget {
 	if len(offers) > maxPeerRelays {
 		offers = offers[:maxPeerRelays]
 	}
 	var targets []ProbeTarget
 	for _, off := range offers {
 		pub, err := parseHostKey(off.TargetHostKey)
-		if err != nil || off.VNI == 0 || off.VNI > proto.GeneveMaxVNI || off.Token == "" || off.PunchToken == "" {
+		if err != nil || off.VNI == 0 || off.VNI > link.GeneveMaxVNI || off.Token == "" || off.PunchToken == "" {
 			continue
 		}
 		cache := p.ticketCacheFor(pub)

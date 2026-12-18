@@ -22,10 +22,12 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"time"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )
@@ -135,9 +137,17 @@ func Run(ctx context.Context, cfg Config) Result {
 	}()
 
 	var r Result
+	stunPrimary := cfg.StunPrimary
+	if stunPrimary == "" {
+		stunPrimary = os.Getenv(stun.EnvPrimary)
+	}
+	stunSecondary := cfg.StunSecondary
+	if stunSecondary == "" {
+		stunSecondary = os.Getenv(stun.EnvSecondary)
+	}
 	primary, secondaries := stun.ResolveLegs(stun.LegsConfig{
-		Primary:   cfg.StunPrimary,
-		Secondary: cfg.StunSecondary,
+		Primary:   stunPrimary,
+		Secondary: stunSecondary,
 		RelayHost: relayHost,
 	})
 	r.STUNServer = primary
@@ -358,7 +368,7 @@ func probeHairpin(ctx context.Context, pc net.PacketConn, mapped netip.AddrPort)
 		return nil
 	}
 
-	payload := proto.EncodePunchProbe(proto.PunchKindPing, randomNonce())
+	payload := link.EncodePunchProbe(link.PunchKindPing, randomNonce())
 	if _, err := pc.WriteTo(payload, net.UDPAddrFromAddrPort(mapped)); err != nil {
 		return nil
 	}

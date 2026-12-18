@@ -5,8 +5,7 @@ import (
 	"crypto/ed25519"
 	"net"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
 
@@ -22,11 +21,11 @@ import (
 // candidates are torn down on return. It is isolated from the runner's main
 // race state (chosen/attempts) because it may complete before run()
 // decides whether to race at all.
-func (r *runner) earlyDirectRace(ctx context.Context, cands []proto.Candidate, pub ed25519.PublicKey, tok string, seen <-chan net.Addr) *winner {
+func (r *runner) earlyDirectRace(ctx context.Context, cands []link.Candidate, pub ed25519.PublicKey, tok string, seen <-chan net.Addr) *winner {
 	return r.earlyDirectRaceFlags(ctx, cands, pub, tok, r.directFlags(), seen)
 }
 
-func (r *runner) earlyDirectRaceFlags(ctx context.Context, cands []proto.Candidate, pub ed25519.PublicKey, tok string, flags byte, seen <-chan net.Addr) *winner {
+func (r *runner) earlyDirectRaceFlags(ctx context.Context, cands []link.Candidate, pub ed25519.PublicKey, tok string, flags byte, seen <-chan net.Addr) *winner {
 	var from net.Addr
 	select {
 	case from = <-seen:
@@ -76,12 +75,12 @@ func (r *runner) earlyDirectRaceFlags(ctx context.Context, cands []proto.Candida
 }
 
 type earlyTarget struct {
-	cand      proto.Candidate
+	cand      link.Candidate
 	kind      string
 	allow0RTT bool
 }
 
-func directKindFor(c proto.Candidate) string {
+func directKindFor(c link.Candidate) string {
 	if isLANHost(netiface.List(), c) {
 		return "direct"
 	}
@@ -92,7 +91,7 @@ func directKindFor(c proto.Candidate) string {
 // source address into dial targets. Only the proven source address is allowed
 // to use 0-RTT DialEarly; any other cached candidate stays on 1-RTT so an
 // unreachable private LAN IP can never false-win over a live WAN srflx path.
-func earlyDirectTargets(cands []proto.Candidate, from net.Addr, allow0RTT bool) []earlyTarget {
+func earlyDirectTargets(cands []link.Candidate, from net.Addr, allow0RTT bool) []earlyTarget {
 	ap, hasFrom := udpAddrPort(from)
 	if !hasFrom {
 		// Synthetic unit tests may signal nil; allow 0-RTT only when a single
@@ -122,7 +121,7 @@ func earlyDirectTargets(cands []proto.Candidate, from net.Addr, allow0RTT bool) 
 		// The node's PunchPing came from a live address/port not in the peer
 		// cache (e.g. its NAT mapping rotated): dial that proven source in
 		// 0-RTT alongside the cached 1-RTT candidates.
-		proven := proto.Candidate{Type: "srflx", Host: ap.Addr().String(), Port: int(ap.Port())}
+		proven := link.Candidate{Type: "srflx", Host: ap.Addr().String(), Port: int(ap.Port())}
 		if isLocalCandidate(netiface.List(), proven) {
 			proven.Type = "host"
 		}

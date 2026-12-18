@@ -31,10 +31,10 @@ import (
 	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/prefs"
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
+	"tunn.sh/internal/x/link"
 )
 
 // saveUpSeams restores every up test seam on cleanup, so a test can swap the
@@ -1340,7 +1340,7 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	})
 	rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer rcancel()
-	resp, err := tr.Relay(rctx, proto.RelayReq{})
+	resp, err := tr.Relay(rctx, link.RelayReq{})
 	if err != nil {
 		t.Fatalf("dialcli Relay over _up signal socket failed: %v", err)
 	}
@@ -1367,7 +1367,7 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "not the tunn client binary") {
 		t.Fatalf("WarmSignal after teardown err = %v, want fallback spawn error", err)
 	}
-	if _, err := tr.Relay(rctx, proto.RelayReq{}); err == nil {
+	if _, err := tr.Relay(rctx, link.RelayReq{}); err == nil {
 		t.Fatal("dialcli Relay succeeded after teardown; expected fallback spawn attempt")
 	} else if !strings.Contains(err.Error(), "not the tunn client binary") {
 		t.Fatalf("dialcli Relay after teardown err = %v, want fallback spawn error", err)

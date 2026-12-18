@@ -6,9 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/resume"
 )
 
@@ -24,12 +22,12 @@ type roamPoolRecordingTransport struct {
 	events []roamPoolEvent
 }
 
-func (t *roamPoolRecordingTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (t *roamPoolRecordingTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return prPunch{}, nil
 }
 
-func (t *roamPoolRecordingTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "no peer relay"}, nil
+func (t *roamPoolRecordingTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{Error: "no peer relay"}, nil
 }
 
 func (t *roamPoolRecordingTransport) RetireStalePool(before time.Time) {
@@ -64,7 +62,7 @@ func (t *roamPoolRecordingTransport) snapshot() []roamPoolEvent {
 }
 
 // TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial verifies that an
-// interface roam (netmon.ReasonIface) retires the cached relay pool strictly
+// interface roam (link.NetChangeIface) retires the cached relay pool strictly
 // before calling ProbeNow (and therefore before ProbeNow's hedged dial dials),
 // while a same-network Probe trigger fires ProbeNow without retiring the pool.
 func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
@@ -74,7 +72,7 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 	fp.Store("pre-roam")
 	subscribed := make(chan struct{})
 	var subOnce sync.Once
-	netChanges := make(chan netmon.Change)
+	netChanges := make(chan link.NetChange)
 	netProbe := make(chan struct{})
 	tr := &roamPoolRecordingTransport{
 		now:    clock.Now,
@@ -87,7 +85,7 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 	r := newPeerRelayRunner(t, Config{
 		Target: "x",
 		Probe:  netProbe,
-		Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+		Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
 			subOnce.Do(func() { close(subscribed) })
 			return netChanges, func() {}
 		},
@@ -114,7 +112,7 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 	roamAt := clock.Now()
 	fp.Store("post-roam")
 	select {
-	case netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
+	case netChanges <- link.NetChange{Reason: link.NetChangeIface}:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out sending ReasonIface")
 	}

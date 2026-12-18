@@ -8,8 +8,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // retryScriptTransport is a scripted RelayTransport whose DialRelay callback
@@ -21,7 +20,7 @@ type retryScriptTransport struct {
 	dials    atomic.Int32
 }
 
-func (t *retryScriptTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (t *retryScriptTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return &retryScriptPunch{err: t.punchErr}, nil
 }
 
@@ -30,14 +29,14 @@ func (t *retryScriptTransport) DialRelay(context.Context) (duplex, error) {
 	return t.dialFn(n)
 }
 
-func (t *retryScriptTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{}, errors.New("no peer relay")
+func (t *retryScriptTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{}, errors.New("no peer relay")
 }
 
 type retryScriptPunch struct{ err error }
 
-func (p *retryScriptPunch) Exchange(proto.PunchReq) (proto.PunchResp, error) {
-	return proto.PunchResp{}, p.err
+func (p *retryScriptPunch) Exchange(link.PunchReq) (link.PunchResp, error) {
+	return link.PunchResp{}, p.err
 }
 
 func (p *retryScriptPunch) Close() error { return nil }
@@ -87,16 +86,16 @@ func TestColdStartNoRetryOnRelayRefusal(t *testing.T) {
 		code string
 		msg  string
 	}{
-		{proto.ErrCodeNotFound, `tunn.sh: unknown node "gpu2"`},
-		{proto.ErrCodeOffline, `tunn.sh: gpu is offline`},
-		{proto.ErrCodeDenied, `tunn.sh: permission denied`},
+		{link.ErrCodeNotFound, `tunn.sh: unknown node "gpu2"`},
+		{link.ErrCodeOffline, `tunn.sh: gpu is offline`},
+		{link.ErrCodeDenied, `tunn.sh: permission denied`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.code, func(t *testing.T) {
 			t.Parallel()
 			tr := &errSurfaceTransport{
 				punchErr: errors.New("ssh: dial tcp: i/o timeout"),
-				dialErr:  proto.NewSignalError(tc.code, tc.msg),
+				dialErr:  link.NewSignalError(tc.code, tc.msg),
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -185,9 +184,9 @@ func TestTransientDialError(t *testing.T) {
 		{"nil", nil, false},
 		{"canceled", context.Canceled, false},
 		{"deadline_exceeded", context.DeadlineExceeded, false},
-		{"refusal_offline", proto.NewSignalError(proto.ErrCodeOffline, "tunn.sh: gpu is offline"), false},
-		{"refusal_not_found", proto.NewSignalError(proto.ErrCodeNotFound, `tunn.sh: unknown node "gpu2"`), false},
-		{"refusal_denied", proto.NewSignalError(proto.ErrCodeDenied, "tunn.sh: permission denied"), false},
+		{"refusal_offline", link.NewSignalError(link.ErrCodeOffline, "tunn.sh: gpu is offline"), false},
+		{"refusal_not_found", link.NewSignalError(link.ErrCodeNotFound, `tunn.sh: unknown node "gpu2"`), false},
+		{"refusal_denied", link.NewSignalError(link.ErrCodeDenied, "tunn.sh: permission denied"), false},
 		{"plain_unknown_node", errors.New(`tunn.sh: unknown node "gpu2"`), false},
 		{"exit_255", errors.New("exit status 255"), false},
 		{"unsupported", errors.New("tunn.sh: unsupported: the node's tunn client is too old for punch streams; update it"), false},

@@ -17,9 +17,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
 
@@ -45,16 +43,16 @@ func fakeExitCertAndTLS(t *testing.T, wantToken string) (ed25519.PublicKey, ed25
 	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
 	exitTLS := &tls.Config{
 		Certificates:           []tls.Certificate{cert},
-		NextProtos:             []string{proto.DirectALPNExit},
+		NextProtos:             []string{link.DirectALPNExit},
 		MinVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
 	}
 	tlsConf := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPNExit},
+		NextProtos:   []string{link.DirectALPNExit},
 		MinVersion:   tls.VersionTLS13,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			tok, _, ok := proto.ParseDirectSNI(hello.ServerName)
+			tok, _, ok := link.ParseDirectSNI(hello.ServerName)
 			if !ok || (wantToken != "" && tok != wantToken) {
 				return nil, errors.New("bad token")
 			}
@@ -128,7 +126,7 @@ func dialTrackedExitDirect(t *testing.T, tok string, pool *exitSockPool, timeout
 			return peer{
 				hostPub: pub,
 				token:   tok,
-				cands:   []proto.Candidate{{Type: "host", Host: addr.IP.String(), Port: addr.Port}},
+				cands:   []link.Candidate{{Type: "host", Host: addr.IP.String(), Port: addr.Port}},
 			}, nil
 		},
 	})
@@ -173,7 +171,7 @@ func TestExitConnMigrateNowAndAutoMigrate(t *testing.T) {
 	}
 
 	// 2. Auto-migrate via RoamCh.
-	roamCh := make(chan netmon.Change, 2)
+	roamCh := make(chan link.NetChange, 2)
 	migratedCh := make(chan time.Duration, 2)
 	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
 		RoamCh:          roamCh,
@@ -183,7 +181,7 @@ func TestExitConnMigrateNowAndAutoMigrate(t *testing.T) {
 		},
 	})
 
-	roamCh <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "wifi->5g"}
+	roamCh <- link.NetChange{Reason: link.NetChangeIface, Fingerprint: "wifi->5g"}
 	select {
 	case gotRTT := <-migratedCh:
 		if gotRTT <= 0 {
@@ -231,7 +229,7 @@ func TestExitConnPeerRelaySkipsMigration(t *testing.T) {
 		t.Fatalf("peer-relay MigrateNow bound %d sockets, want 0", bound.Load())
 	}
 
-	roamCh := make(chan netmon.Change, 1)
+	roamCh := make(chan link.NetChange, 1)
 	var called atomic.Bool
 	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
 		RoamCh:          roamCh,
@@ -246,7 +244,7 @@ func TestExitConnPeerRelaySkipsMigration(t *testing.T) {
 			return quic.ConnectionStats{}
 		},
 	})
-	roamCh <- netmon.Change{Reason: netmon.ReasonIface}
+	roamCh <- link.NetChange{Reason: link.NetChangeIface}
 	if err := ec.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -262,7 +260,7 @@ func TestExitConnAutoMigrateUnreachableRemoteFailsFast(t *testing.T) {
 	defer stopSrv()
 	defer ec.Close()
 
-	roamCh := make(chan netmon.Change, 1)
+	roamCh := make(chan link.NetChange, 1)
 	failedCh := make(chan error, 1)
 	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
 		RoamCh:          roamCh,
@@ -283,7 +281,7 @@ func TestExitConnAutoMigrateUnreachableRemoteFailsFast(t *testing.T) {
 		},
 	})
 
-	roamCh <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "lan->cell"}
+	roamCh <- link.NetChange{Reason: link.NetChangeIface, Fingerprint: "lan->cell"}
 
 	select {
 	case err := <-failedCh:
@@ -317,7 +315,7 @@ func TestExitConnAutoMigrateProbeFailFailsFast(t *testing.T) {
 	defer stopSrv()
 	defer ec.Close()
 
-	roamCh := make(chan netmon.Change, 1)
+	roamCh := make(chan link.NetChange, 1)
 	failedCh := make(chan error, 1)
 	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
 		RoamCh:          roamCh,
@@ -328,7 +326,7 @@ func TestExitConnAutoMigrateProbeFailFailsFast(t *testing.T) {
 		},
 	})
 
-	roamCh <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "roam-blackhole"}
+	roamCh <- link.NetChange{Reason: link.NetChangeIface, Fingerprint: "roam-blackhole"}
 
 	select {
 	case err := <-failedCh:
@@ -369,7 +367,7 @@ func TestExitConnAutoMigratePreemption(t *testing.T) {
 	defer stopSrv()
 	defer ec.Close()
 
-	roamCh := make(chan netmon.Change, 4)
+	roamCh := make(chan link.NetChange, 4)
 	migratedCh := make(chan time.Duration, 2)
 	var failedCnt atomic.Int32
 	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
@@ -385,7 +383,7 @@ func TestExitConnAutoMigratePreemption(t *testing.T) {
 	})
 
 	// Roam #1 triggers a stalled 5s probe on blackholed socket #1.
-	roamCh <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "roam-1-stalled"}
+	roamCh <- link.NetChange{Reason: link.NetChangeIface, Fingerprint: "roam-1-stalled"}
 	select {
 	case <-sock1Bound:
 	case <-time.After(2 * time.Second):
@@ -395,7 +393,7 @@ func TestExitConnAutoMigratePreemption(t *testing.T) {
 	// Roam #2 arrives immediately and must preempt probe #1 and succeed well
 	// before the 5s timeout on socket #2.
 	start := time.Now()
-	roamCh <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "roam-2-good"}
+	roamCh <- link.NetChange{Reason: link.NetChangeIface, Fingerprint: "roam-2-good"}
 	select {
 	case rtt := <-migratedCh:
 		if rtt <= 0 {
@@ -469,7 +467,7 @@ func TestExitConnConcurrentCloseAndAutoMigrateLifecycle(t *testing.T) {
 	ec, stopSrv := dialTrackedExitDirect(t, "exit-close-race-1234", pool, 2*time.Second)
 	defer stopSrv()
 
-	roamCh := make(chan netmon.Change, 4)
+	roamCh := make(chan link.NetChange, 4)
 	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
 		RoamCh:          roamCh,
 		CloseOnRoamFail: false,
@@ -478,7 +476,7 @@ func TestExitConnConcurrentCloseAndAutoMigrateLifecycle(t *testing.T) {
 	})
 	// Calling StartAutoMigrate a second time must be a clean no-op and must not
 	// overwrite timeout or spawn a second goroutine.
-	roamCh2 := make(chan netmon.Change, 1)
+	roamCh2 := make(chan link.NetChange, 1)
 	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
 		RoamCh:  roamCh2,
 		Timeout: 1 * time.Nanosecond,
@@ -493,7 +491,7 @@ func TestExitConnConcurrentCloseAndAutoMigrateLifecycle(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		roamCh <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "race-roam"}
+		roamCh <- link.NetChange{Reason: link.NetChangeIface, Fingerprint: "race-roam"}
 		_ = ec.Close()
 	}()
 	wg.Wait()
@@ -773,7 +771,7 @@ func TestExitConnRoamPreemptsPortHopAndResetsBudget(t *testing.T) {
 
 	clk := &exitFakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 	stats := &fakeExitStats{rtt: 400 * time.Millisecond, degrade: true}
-	roamCh := make(chan netmon.Change, 2)
+	roamCh := make(chan link.NetChange, 2)
 	migratedCh := make(chan time.Duration, 4)
 	hoppedCh := make(chan time.Duration, 4)
 	var failedCnt atomic.Int32
@@ -809,7 +807,7 @@ func TestExitConnRoamPreemptsPortHopAndResetsBudget(t *testing.T) {
 
 	// Roam arrives and must preempt stalled port-hop #1 immediately (well before 5s).
 	start := time.Now()
-	roamCh <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "wifi->5g"}
+	roamCh <- link.NetChange{Reason: link.NetChangeIface, Fingerprint: "wifi->5g"}
 	select {
 	case rtt := <-migratedCh:
 		if rtt <= 0 {

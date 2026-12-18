@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // The warm signal proxy is an *authenticated* upstream stream: it is a detached
@@ -124,7 +125,7 @@ func (f *signalFakeProxy) client(t *testing.T, rtDir, home, sshCmd string, allow
 					}
 					resp := proto.SignalResp{ID: r.ID, OK: true, Payload: []byte(`{"name":"gpu","candidates":[],"host_key":"ssh-ed25519 AAA"}`)}
 					if !granted {
-						resp = proto.SignalResp{ID: r.ID, Error: proto.ErrDenied, Code: proto.ErrCodeDenied}
+						resp = proto.SignalResp{ID: r.ID, Error: link.ErrDenied, Code: link.ErrCodeDenied}
 					}
 					_ = proto.WriteSignalResp(upRemote, resp)
 				}
@@ -171,8 +172,8 @@ func TestSignalProxyPerIdentity(t *testing.T) {
 	if resp.OK {
 		t.Fatalf("identity B obtained a grant it is not entitled to: %+v", resp)
 	}
-	if resp.Error != proto.ErrDenied || resp.Code != proto.ErrCodeDenied {
-		t.Fatalf("identity B resolve error = %q (code %q), want %q (%q)", resp.Error, resp.Code, proto.ErrDenied, proto.ErrCodeDenied)
+	if resp.Error != link.ErrDenied || resp.Code != link.ErrCodeDenied {
+		t.Fatalf("identity B resolve error = %q (code %q), want %q (%q)", resp.Error, resp.Code, link.ErrDenied, link.ErrCodeDenied)
 	}
 
 	// Two identities, two authenticated streams.

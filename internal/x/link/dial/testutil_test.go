@@ -15,9 +15,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/resume"
 )
 
@@ -303,7 +301,7 @@ type fakeRelayTransport struct {
 	relayDialed atomic.Int32
 }
 
-func (f *fakeRelayTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (f *fakeRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return &fakeRelayPunch{respJSON: f.punchResp}, nil
 }
 
@@ -322,21 +320,21 @@ func (f *fakeRelayTransport) DialRelay(context.Context) (duplex, error) {
 	return &halfClosePipe{r: outR, w: inW}, nil
 }
 
-func (f *fakeRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "no peer relay"}, nil
+func (f *fakeRelayTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{Error: "no peer relay"}, nil
 }
 
 type fakeRelayPunch struct {
 	respJSON string
 }
 
-func (p *fakeRelayPunch) Exchange(proto.PunchReq) (proto.PunchResp, error) {
-	var out proto.PunchResp
+func (p *fakeRelayPunch) Exchange(link.PunchReq) (link.PunchResp, error) {
+	var out link.PunchResp
 	if err := json.Unmarshal([]byte(p.respJSON), &out); err != nil {
 		return out, err
 	}
 	if !out.OK {
-		return proto.PunchResp{}, errors.New(out.Error)
+		return link.PunchResp{}, errors.New(out.Error)
 	}
 	return out, nil
 }
@@ -425,14 +423,14 @@ func (w *bufWriter) waitFor(n int, d time.Duration) bool {
 // stubRelayTransport is a configurable RelayTransport (and stalePoolRetirer)
 // for tests that only need to override one or two methods.
 type stubRelayTransport struct {
-	startPunch      func(context.Context) (RelayPunch, error)
+	startPunch      func(context.Context) (link.RelayPunch, error)
 	dialRelay       func(context.Context) (duplex, error)
-	relay           func(context.Context, proto.RelayReq) (proto.RelayResp, error)
+	relay           func(context.Context, link.RelayReq) (link.RelayResp, error)
 	retireStalePool func(time.Time)
 	retires         atomic.Int32
 }
 
-func (s *stubRelayTransport) StartPunch(ctx context.Context) (RelayPunch, error) {
+func (s *stubRelayTransport) StartPunch(ctx context.Context) (link.RelayPunch, error) {
 	if s.startPunch != nil {
 		return s.startPunch(ctx)
 	}
@@ -446,11 +444,11 @@ func (s *stubRelayTransport) DialRelay(ctx context.Context) (duplex, error) {
 	return nopDuplex{}, nil
 }
 
-func (s *stubRelayTransport) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+func (s *stubRelayTransport) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
 	if s.relay != nil {
 		return s.relay(ctx, req)
 	}
-	return proto.RelayResp{Error: "no peer relay"}, nil
+	return link.RelayResp{Error: "no peer relay"}, nil
 }
 
 func (s *stubRelayTransport) RetireStalePool(before time.Time) {
@@ -480,7 +478,7 @@ type roamRunHarness struct {
 	nextBH      atomic.Bool
 	learns      atomic.Int32
 	sockNum     atomic.Int32
-	netChanges  chan netmon.Change
+	netChanges  chan link.NetChange
 	probeCh     chan struct{}
 	subscribed  chan struct{}
 	roamHandled chan struct{}
@@ -507,7 +505,7 @@ func startRoamRun(t *testing.T, opts roamRunOpts) *roamRunHarness {
 	h := &roamRunHarness{
 		key:         key,
 		mgr:         mgr,
-		netChanges:  make(chan netmon.Change),
+		netChanges:  make(chan link.NetChange),
 		probeCh:     make(chan struct{}),
 		subscribed:  make(chan struct{}),
 		roamHandled: make(chan struct{}, 8),
@@ -556,7 +554,6 @@ func startRoamRun(t *testing.T, opts roamRunOpts) *roamRunHarness {
 		Relay:                "relay",
 		Target:               "gpu.tunn",
 		Port:                 "22",
-		CacheDir:             t.TempDir(),
 		StunPrimary:          "off",
 		Stdin:                pr,
 		Stdout:               h.out,
@@ -574,7 +571,7 @@ func startRoamRun(t *testing.T, opts roamRunOpts) *roamRunHarness {
 		onRoamHandled:   func() { h.roamHandled <- struct{}{} },
 	}
 	if opts.subscribe {
-		cfg.Subscribe = func(context.Context) (<-chan netmon.Change, func()) {
+		cfg.Subscribe = func(context.Context) (<-chan link.NetChange, func()) {
 			subOnce.Do(func() { close(h.subscribed) })
 			return h.netChanges, func() {}
 		}

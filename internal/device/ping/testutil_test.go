@@ -19,8 +19,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/geneve"
 )
 
@@ -60,7 +59,7 @@ func selfSignedCert(priv ed25519.PrivateKey) (tls.Certificate, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, nil
 }
 
-func hasCandidateType(cands []proto.Candidate, typ string) bool {
+func hasCandidateType(cands []link.Candidate, typ string) bool {
 	for _, c := range cands {
 		if c.Type == typ {
 			return true
@@ -107,16 +106,16 @@ func startSim(t *testing.T, key ed25519.PrivateKey, token string, pc net.PacketC
 	tr := &quic.Transport{Conn: pc}
 	v3 := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{link.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 	}
 	tlsConf := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{link.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 			if token != "" {
-				tok, _, ok := proto.ParseDirectSNI(h.ServerName)
+				tok, _, ok := link.ParseDirectSNI(h.ServerName)
 				if !ok || tok != token {
 					return nil, errors.New("sim: bad token")
 				}
@@ -180,7 +179,7 @@ func (s *nodeSim) accept(ln *quic.Listener, backend func(net.Conn)) {
 
 func (s *nodeSim) answerProbes(token string) {
 	buf := make([]byte, 65535)
-	var nonce [proto.GeneveNonceLen]byte
+	var nonce [link.GeneveNonceLen]byte
 	for i := range nonce {
 		nonce[i] = byte(i + 1)
 	}
@@ -190,40 +189,40 @@ func (s *nodeSim) answerProbes(token string) {
 			return
 		}
 		b := buf[:n]
-		if et, vni, ok := proto.ParseGeneveHeader(b); ok {
+		if et, vni, ok := link.ParseGeneveHeader(b); ok {
 			switch et {
-			case proto.GeneveProtoControl:
-				payload := b[proto.GeneveHeaderLen:]
+			case link.GeneveProtoControl:
+				payload := b[link.GeneveHeaderLen:]
 				if len(payload) > 0 {
 					switch payload[0] {
-					case proto.GeneveBindReq:
-						if _, ok := proto.DecodeGeneveBindReq(payload); ok {
-							_, _ = s.tr.WriteTo(proto.EncodeGeneveBindChallenge(vni, nonce), addr)
+					case link.GeneveBindReq:
+						if _, ok := link.DecodeGeneveBindReq(payload); ok {
+							_, _ = s.tr.WriteTo(link.EncodeGeneveBindChallenge(vni, nonce), addr)
 						}
-					case proto.GeneveBindAnswer:
-						if got, ok := proto.DecodeGeneveBindAnswer(payload); ok && got == nonce {
-							_, _ = s.tr.WriteTo(proto.EncodeGeneveBindAck(vni), addr)
+					case link.GeneveBindAnswer:
+						if got, ok := link.DecodeGeneveBindAnswer(payload); ok && got == nonce {
+							_, _ = s.tr.WriteTo(link.EncodeGeneveBindAck(vni), addr)
 						}
 					}
 				}
-			case proto.GeneveProtoQUIC:
+			case link.GeneveProtoQUIC:
 				if ap, ok := geneve.UDPAddrPort(addr); ok {
-					s.genevePC.Deliver(vni, ap, b[proto.GeneveHeaderLen:])
+					s.genevePC.Deliver(vni, ap, b[link.GeneveHeaderLen:])
 				}
 			}
 			continue
 		}
-		if !proto.IsPunchProbe(b) {
+		if !link.IsPunchProbe(b) {
 			continue
 		}
-		if (token == "" || proto.PunchToken(b) == token) && proto.PunchKind(b) == proto.PunchKindPing {
-			_, _ = s.tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, proto.PunchToken(b)), addr)
+		if (token == "" || link.PunchToken(b) == token) && link.PunchKind(b) == link.PunchKindPing {
+			_, _ = s.tr.WriteTo(link.EncodePunchProbe(link.PunchKindPong, link.PunchToken(b)), addr)
 		}
 	}
 }
 
 func (s *nodeSim) spray(addrs []*net.UDPAddr) {
-	pkt := proto.EncodePunchProbe(proto.PunchKindPing, "spray")
+	pkt := link.EncodePunchProbe(link.PunchKindPing, "spray")
 	for {
 		for _, a := range addrs {
 			_, _ = s.tr.WriteTo(pkt, a)
@@ -290,7 +289,7 @@ type simV3 struct {
 
 func hasALPN3(protos []string) bool {
 	for _, p := range protos {
-		if p == proto.DirectALPN3 {
+		if p == link.DirectALPN3 {
 			return true
 		}
 	}
@@ -308,17 +307,17 @@ func startSimV3(t *testing.T, key ed25519.PrivateKey, token string, enableV3 boo
 		_ = pc.Close()
 		t.Fatal(err)
 	}
-	v3 := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{proto.DirectALPN3}, MinVersion: tls.VersionTLS13}
+	v3 := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{link.DirectALPN3}, MinVersion: tls.VersionTLS13}
 	tr := &quic.Transport{Conn: pc}
 	ln, err := tr.Listen(&tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{link.DirectALPN3},
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 			if !enableV3 || !hasALPN3(h.SupportedProtos) {
 				return nil, errors.New("sim: unsupported ALPN")
 			}
-			tok, _, ok := proto.ParseDirectSNI(h.ServerName)
+			tok, _, ok := link.ParseDirectSNI(h.ServerName)
 			if !ok || (token != "" && tok != token) {
 				return nil, errors.New("sim: bad token")
 			}
@@ -354,8 +353,8 @@ func startSimV3(t *testing.T, key ed25519.PrivateKey, token string, enableV3 boo
 					return
 				}
 				ss := &simStream{Stream: st, conn: conn}
-				_, flags, _ := proto.ParseDirectSNI(conn.ConnectionState().TLS.ServerName)
-				if flags&proto.DirectFlagDiag != 0 && diagBackend != nil {
+				_, flags, _ := link.ParseDirectSNI(conn.ConnectionState().TLS.ServerName)
+				if flags&link.DirectFlagDiag != 0 && diagBackend != nil {
 					diagBackend(ss)
 					return
 				}

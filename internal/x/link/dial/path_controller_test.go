@@ -5,8 +5,7 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/x/link"
 )
 
 func TestPathControllerSameEpochProbeDedupAndWakeLiveness(t *testing.T) {
@@ -25,7 +24,7 @@ func TestPathControllerSameEpochProbeDedupAndWakeLiveness(t *testing.T) {
 	// Genuine fingerprint change bumps epoch 1, retires pool, runs one action + ProbeNow.
 	dec1 := pc.onRoamEvent(roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonIface,
+		kind:   link.NetChangeIface,
 		fp:     "wifi-2",
 		at:     t0,
 	}, cfg)
@@ -48,7 +47,7 @@ func TestPathControllerSameEpochProbeDedupAndWakeLiveness(t *testing.T) {
 	// Back-to-back trigger inside 150ms probeDebounceWindow suppresses ProbeNow too.
 	dec3 := pc.onRoamEvent(roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonWake,
+		kind:   link.NetChangeWake,
 		fp:     "wifi-2",
 		at:     t0.Add(1550 * time.Millisecond),
 	}, cfg)
@@ -60,7 +59,7 @@ func TestPathControllerSameEpochProbeDedupAndWakeLiveness(t *testing.T) {
 	// ProbeNow runs again while expensive path action stays suppressed.
 	dec4 := pc.onRoamEvent(roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonWake,
+		kind:   link.NetChangeWake,
 		fp:     "wifi-2",
 		at:     t0.Add(10 * time.Second),
 	}, cfg)
@@ -112,7 +111,7 @@ func TestPathControllerMigrateFailureCooldownAccounting(t *testing.T) {
 	}
 	decNew := pc.onRoamEvent(roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonIface,
+		kind:   link.NetChangeIface,
 		fp:     "cell-1",
 		at:     t0.Add(9 * time.Second),
 	}, cfg)
@@ -159,7 +158,7 @@ func TestPathControllerRapidNewEpochHedgeHoldPreservation(t *testing.T) {
 	// minHold and flagging rearmHold so upgradeLoop waits the remaining 15s.
 	dec := pc.onRoamEvent(roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonIface,
+		kind:   link.NetChangeIface,
 		fp:     "net-1",
 		at:     t0.Add(14 * time.Second),
 	}, cfg)
@@ -174,7 +173,7 @@ func TestPathControllerRapidNewEpochHedgeHoldPreservation(t *testing.T) {
 	// clears the expired hedge hold cleanly and defers upgrade kick until probe alive.
 	decLate := pc.onRoamEvent(roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonIface,
+		kind:   link.NetChangeIface,
 		fp:     "net-2",
 		at:     t0.Add(40 * time.Second),
 	}, cfg)
@@ -259,7 +258,7 @@ func TestPathControllerConcurrentRaceAndLeafLock(t *testing.T) {
 					fp := fmt.Sprintf("fp-%d-%d", id, i%4)
 					dec := pc.onRoamEvent(roamEvent{
 						source: roamSourceNetmon,
-						kind:   netmon.ReasonIface,
+						kind:   link.NetChangeIface,
 						fp:     fp,
 						at:     now,
 					}, cfg)
@@ -377,9 +376,9 @@ func TestB2PortHopVsRoamConcurrency(t *testing.T) {
 	// Simulate roamEpoch advancing from 1 -> 2 while a port-hop bound at
 	// bindEpoch=1 succeeds: udpBoundEpoch must advance only to 1 (NOT 2),
 	// and migrateCooldown/lastDirectAt must stay untouched.
-	pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "wifi-2", at: t0.Add(1 * time.Second)}, cfg)
+	pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: link.NetChangeIface, fp: "wifi-2", at: t0.Add(1 * time.Second)}, cfg)
 	bindEp := pc.currentRoamEpoch() // 1
-	pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "cell-1", at: t0.Add(2 * time.Second)}, cfg)
+	pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: link.NetChangeIface, fp: "cell-1", at: t0.Add(2 * time.Second)}, cfg)
 	if pc.currentRoamEpoch() != 2 {
 		t.Fatalf("roamEpoch = %d, want 2", pc.currentRoamEpoch())
 	}
@@ -437,7 +436,7 @@ func TestB4EmptyFingerprintOfflineTransition(t *testing.T) {
 		// Online -> offline ("").
 		decOff := pc.onRoamEvent(roamEvent{
 			source: roamSourceNetmon,
-			kind:   netmon.ReasonIface,
+			kind:   link.NetChangeIface,
 			fp:     "",
 			at:     t0.Add(time.Second),
 		}, cfg)
@@ -464,7 +463,7 @@ func TestB4EmptyFingerprintOfflineTransition(t *testing.T) {
 		// Offline ("") -> back online ("cell-1") -> normal roam recovery.
 		decBack := pc.onRoamEvent(roamEvent{
 			source: roamSourceNetmon,
-			kind:   netmon.ReasonIface,
+			kind:   link.NetChangeIface,
 			fp:     "cell-1",
 			at:     t0.Add(10 * time.Second),
 		}, cfg)
@@ -517,7 +516,7 @@ func TestB17RemHoldSetsLastPathActionEpoch(t *testing.T) {
 	// Roam at +10s: remHold decays to 15s (rearmHold=true, kickUpgrade=false).
 	decRoam := pc.onRoamEvent(roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonIface,
+		kind:   link.NetChangeIface,
 		fp:     "net-1",
 		at:     t0.Add(14 * time.Second),
 	}, cfg)
@@ -528,7 +527,7 @@ func TestB17RemHoldSetsLastPathActionEpoch(t *testing.T) {
 	// Same-epoch Wake 1s later while remHold > 0: must NOT set rebindNeeded or kickUpgrade.
 	decWake1 := pc.onRoamEvent(roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonWake,
+		kind:   link.NetChangeWake,
 		fp:     "net-1",
 		at:     t0.Add(15 * time.Second),
 	}, cfg)
@@ -621,7 +620,7 @@ func TestPathControllerConsumePendingUpgrade(t *testing.T) {
 	var pc pathController
 	pc.initFP("net-0")
 	pc.setPathTier(pathRelay)
-	dec := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "net-1", at: t0}, cfg)
+	dec := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: link.NetChangeIface, fp: "net-1", at: t0}, cfg)
 	if !dec.kickUpgradeOnAlive || dec.kickUpgrade {
 		t.Fatalf("dec = %+v, want kickUpgradeOnAlive=true kickUpgrade=false", dec)
 	}
@@ -638,8 +637,8 @@ func TestPathControllerConsumePendingUpgrade(t *testing.T) {
 	}
 
 	// 2. Epoch superseded by another newEpoch invalidates old epoch's pending upgrade.
-	dec1 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "net-2", at: t0.Add(time.Second)}, cfg)
-	dec2 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "net-3", at: t0.Add(2 * time.Second)}, cfg)
+	dec1 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: link.NetChangeIface, fp: "net-2", at: t0.Add(time.Second)}, cfg)
+	dec2 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: link.NetChangeIface, fp: "net-3", at: t0.Add(2 * time.Second)}, cfg)
 	if pc.consumePendingUpgrade(dec1.epoch, cfg.upgradeCooldown, t0.Add(2*time.Second)) {
 		t.Fatal("consumePendingUpgrade succeeded for superseded epoch")
 	}
@@ -648,7 +647,7 @@ func TestPathControllerConsumePendingUpgrade(t *testing.T) {
 	}
 
 	// 3. onLinkDown clears pendingUpgrade.
-	dec3 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "net-4", at: t0.Add(3 * time.Second)}, cfg)
+	dec3 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: link.NetChangeIface, fp: "net-4", at: t0.Add(3 * time.Second)}, cfg)
 	pc.onLinkDown()
 	if pc.consumePendingUpgrade(dec3.epoch, cfg.upgradeCooldown, t0.Add(3*time.Second)) {
 		t.Fatal("consumePendingUpgrade succeeded after onLinkDown")
@@ -659,7 +658,7 @@ func TestPathControllerConsumePendingUpgrade(t *testing.T) {
 	}
 
 	// 4. Tier changed to pathDirect clears/rejects pendingUpgrade.
-	dec4 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "net-5", at: t0.Add(4 * time.Second)}, cfg)
+	dec4 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: link.NetChangeIface, fp: "net-5", at: t0.Add(4 * time.Second)}, cfg)
 	pc.commitSwap(&winner{kind: "direct-wan"}, t0.Add(4*time.Second))
 	if pc.consumePendingUpgrade(dec4.epoch, cfg.upgradeCooldown, t0.Add(4*time.Second)) {
 		t.Fatal("consumePendingUpgrade succeeded after commitSwap(direct)")
@@ -667,14 +666,14 @@ func TestPathControllerConsumePendingUpgrade(t *testing.T) {
 
 	// 5. commitHedgeFallback clears pendingUpgrade.
 	pc.setPathTier(pathPeerRelay)
-	dec5 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "net-6", at: t0.Add(5 * time.Second)}, cfg)
+	dec5 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: link.NetChangeIface, fp: "net-6", at: t0.Add(5 * time.Second)}, cfg)
 	pc.commitHedgeFallback(&winner{kind: "relay"}, t0.Add(5*time.Second), cfg.upgradeCooldown, func(int) time.Duration { return 0 })
 	if pc.consumePendingUpgrade(dec5.epoch, cfg.upgradeCooldown, t0.Add(5*time.Second)) {
 		t.Fatal("consumePendingUpgrade succeeded after commitHedgeFallback")
 	}
 
 	// 6. commitRedial clears pendingUpgrade.
-	dec6 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "net-7", at: t0.Add(6 * time.Second)}, cfg)
+	dec6 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: link.NetChangeIface, fp: "net-7", at: t0.Add(6 * time.Second)}, cfg)
 	pc.commitRedial(&winner{kind: "relay"}, false, t0.Add(6*time.Second))
 	if pc.consumePendingUpgrade(dec6.epoch, cfg.upgradeCooldown, t0.Add(6*time.Second)) {
 		t.Fatal("consumePendingUpgrade succeeded after commitRedial")

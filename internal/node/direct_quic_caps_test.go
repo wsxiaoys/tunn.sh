@@ -16,8 +16,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"golang.org/x/time/rate"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 func TestDeriveQUICKeysDeterministicAndDistinct(t *testing.T) {
@@ -114,8 +113,8 @@ func TestVerifySourceAddressTriggersRetry(t *testing.T) {
 
 	tlsConf := &tls.Config{
 		InsecureSkipVerify: true,
-		NextProtos:         []string{proto.DirectALPN3},
-		ServerName:         proto.EncodeDirectSNI(tok, 0),
+		NextProtos:         []string{link.DirectALPN3},
+		ServerName:         link.EncodeDirectSNI(tok, 0),
 		MinVersion:         tls.VersionTLS13,
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			c, err := x509.ParseCertificate(raw[0])
@@ -160,8 +159,8 @@ func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 
 	// Open 2 QUIC connections without opening a stream: both pass TLS and wait
 	// in handleQUIC's AcceptStream, holding the 2 unauthenticated slots.
-	c1 := quicDial(t, dl, key, tok1, proto.DirectFlagDiag)
-	c2 := quicDial(t, dl, key, tok2, proto.DirectFlagDiag)
+	c1 := quicDial(t, dl, key, tok1, link.DirectFlagDiag)
+	c2 := quicDial(t, dl, key, tok2, link.DirectFlagDiag)
 
 	eventually(t, 2*time.Second, "unauthHandshakes == 2", func() bool {
 		return dl.admission.unauth.Load() == 2
@@ -177,7 +176,7 @@ func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 		_ = tr3.Close()
 		_ = pc3.Close()
 	}()
-	tls3 := directClientTLS3(key.Public().(ed25519.PublicKey), tok3, proto.DirectFlagDiag, nil)
+	tls3 := directClientTLS3(key.Public().(ed25519.PublicKey), tok3, link.DirectFlagDiag, nil)
 	ctx3, cancel3 := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel3()
 	if c3, err := tr3.Dial(ctx3, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, tls3, testQUICConfig()); err == nil {
@@ -200,7 +199,7 @@ func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 	})
 
 	// Now a 3rd connection must be admitted because c1 released its slot.
-	c3 := quicDial(t, dl, key, tok3, proto.DirectFlagDiag)
+	c3 := quicDial(t, dl, key, tok3, link.DirectFlagDiag)
 	defer c3.CloseWithError(0, "")
 
 	// Close c2 and c3 without authenticating: AfterFunc must release their slots.

@@ -16,7 +16,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/natlab"
 	"tunn.sh/internal/x/stun"
 )
@@ -87,9 +87,9 @@ func TestServePunchSymmetricCallerStrideNatlab(t *testing.T) {
 		}
 
 		const tok = "sym-stride-token"
-		resp := punch(t, srv, proto.PunchReq{
+		resp := punch(t, srv, link.PunchReq{
 			Token: tok,
-			Candidates: []proto.Candidate{
+			Candidates: []link.Candidate{
 				{Type: "srflx", Host: res.V4.Mapped.Addr().String(), Port: int(res.V4.Mapped.Port())},
 				{Type: "srflx-alt", Host: res.V4.Mapped2.Addr().String(), Port: int(res.V4.Mapped2.Port())},
 			},
@@ -110,8 +110,8 @@ func TestServePunchSymmetricCallerStrideNatlab(t *testing.T) {
 		defer dialCancel()
 		qconn, err := callerTr.Dial(dialCtx, net.UDPAddrFromAddrPort(nodeEP.PublicAddr()), &tls.Config{
 			InsecureSkipVerify: true,
-			NextProtos:         []string{proto.DirectALPN3},
-			ServerName:         proto.EncodeDirectSNI(tok, 0),
+			NextProtos:         []string{link.DirectALPN3},
+			ServerName:         link.EncodeDirectSNI(tok, 0),
 			MinVersion:         tls.VersionTLS13,
 			VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 				c, err := x509.ParseCertificate(raw[0])

@@ -7,8 +7,7 @@ import (
 	"reflect"
 	"strconv"
 	"testing"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
 
@@ -22,8 +21,8 @@ func TestPrepareCandidates(t *testing.T) {
 		t.Fatal("NewNAT64Prefix failed")
 	}
 
-	callerSrflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.5", Port: 50000}
-	cands := []proto.Candidate{
+	callerSrflx := &link.Candidate{Type: "srflx", Host: "203.0.113.5", Port: 50000}
+	cands := []link.Candidate{
 		{Type: "host", Host: "192.168.1.20", Port: 4433},
 		{Type: "host", Host: "fd00:db8::1", Port: 4433},
 		{Type: "host", Host: "198.51.100.9", Port: 4433},
@@ -113,7 +112,7 @@ func TestPrepareCandidates(t *testing.T) {
 			hasPublicV6: func() bool { return false },
 			hasLocalV6:  func() bool { return false },
 		}
-		got := u.preparePeerRelayCandidates(context.Background(), []proto.Candidate{
+		got := u.preparePeerRelayCandidates(context.Background(), []link.Candidate{
 			{Type: "host", Host: "10.255.254.1", Port: 4433},
 			{Type: "host", Host: "fd00:db8::1", Port: 4433},
 			{Type: "host", Host: "2001:db8::1", Port: 4433},

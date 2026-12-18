@@ -7,8 +7,6 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/netwin"
 )
 
 var (
@@ -109,14 +107,9 @@ func quicActiveMigrateTimeout(qconn *quic.Conn, override, lastRTT time.Duration)
 	return d
 }
 
-// bindDefaultUDP binds an ephemeral local UDP socket with tuned buffers.
+// bindDefaultUDP binds an ephemeral local UDP socket.
 func bindDefaultUDP() (net.PacketConn, error) {
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{})
-	if err != nil {
-		return nil, err
-	}
-	netwin.TuneUDPBuffers(pc)
-	return pc, nil
+	return net.ListenPacket("udp", ":0")
 }
 
 // prepareQUICPath binds a new UDP socket, wraps it in a *quic.Transport, and

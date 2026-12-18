@@ -9,8 +9,10 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/naming"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 )
 
@@ -26,6 +28,7 @@ type dialer struct {
 	relayKey    ssh.HostKeyCallback
 	relayKeyPin string
 	log         io.Writer
+	cache       link.CacheStore
 }
 
 // newTransport builds the relay transport handed to dial.Run. It is a seam: it
@@ -34,7 +37,7 @@ type dialer struct {
 // its relay connection from the process-wide dial.DefaultRelayPool, so every
 // node dial for the same relay/identity/pin (and the room-info lookup) reuses
 // one warm relay *ssh.Client.
-var newTransport = func(cfg relayssh.RelayClientConfig) dial.RelayTransport {
+var newTransport = func(cfg relayssh.RelayClientConfig) link.RelayTransport {
 	return relayssh.NewRelayClient(cfg)
 }
 
@@ -59,12 +62,14 @@ func (d *dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (
 	}
 	cfg := dial.Config{
 		Relay: d.relay, Target: target, Port: "22", Log: d.log,
+		Cache: d.cache,
 		Stdin: local, Stdout: local,
 		RelayTransport: newTransport(relayssh.RelayClientConfig{
 			Relay: d.relay, User: d.user, Target: target, Port: "22",
 			Signer: d.signer, HostKey: d.relayKey, HostKeyPin: d.relayKeyPin,
 		}),
 	}
+	device.ApplyDialEnv(&cfg, "", "")
 	dialErrCh := make(chan error, 1)
 	go func() {
 		dialErrCh <- dial.Run(runCtx, cfg)

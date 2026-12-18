@@ -2,8 +2,7 @@ package node
 
 import (
 	"testing"
-
-	"tunn.sh/internal/netwin"
+	"tunn.sh/internal/x/link"
 )
 
 // The node's listener and its dial-out both use the shared QUIC windows, so a
@@ -11,29 +10,29 @@ import (
 func TestQUICConfigWindows(t *testing.T) {
 	t.Parallel()
 	c := quicConfig()
-	if c.MaxIdleTimeout != netwin.QUICIdleTimeout {
-		t.Errorf("MaxIdleTimeout = %s, want %s", c.MaxIdleTimeout, netwin.QUICIdleTimeout)
+	if c.MaxIdleTimeout != link.QUICIdleTimeout {
+		t.Errorf("MaxIdleTimeout = %s, want %s", c.MaxIdleTimeout, link.QUICIdleTimeout)
 	}
-	if c.KeepAlivePeriod != netwin.QUICKeepAlive {
-		t.Errorf("KeepAlivePeriod = %s, want %s", c.KeepAlivePeriod, netwin.QUICKeepAlive)
+	if c.KeepAlivePeriod != link.QUICKeepAlive {
+		t.Errorf("KeepAlivePeriod = %s, want %s", c.KeepAlivePeriod, link.QUICKeepAlive)
 	}
-	if c.InitialPacketSize != netwin.QUICInitialPacketSize {
-		t.Errorf("InitialPacketSize = %d, want %d", c.InitialPacketSize, netwin.QUICInitialPacketSize)
+	if c.InitialPacketSize != link.QUICInitialPacketSize {
+		t.Errorf("InitialPacketSize = %d, want %d", c.InitialPacketSize, link.QUICInitialPacketSize)
 	}
 	if c.DisablePathMTUDiscovery {
 		t.Error("DisablePathMTUDiscovery = true, want false (PMTUD must remain enabled)")
 	}
-	if c.InitialStreamReceiveWindow != netwin.QUICStreamWindowInitial {
-		t.Errorf("InitialStreamReceiveWindow = %d, want %d", c.InitialStreamReceiveWindow, netwin.QUICStreamWindowInitial)
+	if c.InitialStreamReceiveWindow != link.QUICStreamWindowInitial {
+		t.Errorf("InitialStreamReceiveWindow = %d, want %d", c.InitialStreamReceiveWindow, link.QUICStreamWindowInitial)
 	}
-	if c.MaxStreamReceiveWindow != netwin.QUICStreamWindowMax {
-		t.Errorf("MaxStreamReceiveWindow = %d, want %d", c.MaxStreamReceiveWindow, netwin.QUICStreamWindowMax)
+	if c.MaxStreamReceiveWindow != link.QUICStreamWindowMax {
+		t.Errorf("MaxStreamReceiveWindow = %d, want %d", c.MaxStreamReceiveWindow, link.QUICStreamWindowMax)
 	}
-	if c.InitialConnectionReceiveWindow != netwin.QUICConnWindowInitial {
-		t.Errorf("InitialConnectionReceiveWindow = %d, want %d", c.InitialConnectionReceiveWindow, netwin.QUICConnWindowInitial)
+	if c.InitialConnectionReceiveWindow != link.QUICConnWindowInitial {
+		t.Errorf("InitialConnectionReceiveWindow = %d, want %d", c.InitialConnectionReceiveWindow, link.QUICConnWindowInitial)
 	}
-	if c.MaxConnectionReceiveWindow != netwin.QUICConnWindowMax {
-		t.Errorf("MaxConnectionReceiveWindow = %d, want %d", c.MaxConnectionReceiveWindow, netwin.QUICConnWindowMax)
+	if c.MaxConnectionReceiveWindow != link.QUICConnWindowMax {
+		t.Errorf("MaxConnectionReceiveWindow = %d, want %d", c.MaxConnectionReceiveWindow, link.QUICConnWindowMax)
 	}
 	if !c.EnableDatagrams {
 		t.Error("EnableDatagrams = false, want true")
@@ -52,31 +51,31 @@ func TestQUICConfigWindows(t *testing.T) {
 func TestQUICListenerConfigCaps(t *testing.T) {
 	t.Parallel()
 	l := quicListenerConfig()
-	if l.MaxIncomingStreams != netwin.QUICMaxIncomingStreams {
-		t.Errorf("listener MaxIncomingStreams = %d, want %d", l.MaxIncomingStreams, netwin.QUICMaxIncomingStreams)
+	if l.MaxIncomingStreams != link.QUICMaxIncomingStreams {
+		t.Errorf("listener MaxIncomingStreams = %d, want %d", l.MaxIncomingStreams, link.QUICMaxIncomingStreams)
 	}
 	if !l.EnableDatagrams {
 		t.Error("listener EnableDatagrams = false, want true")
 	}
-	if l.MaxIncomingUniStreams != netwin.QUICMaxIncomingUniStreams {
-		t.Errorf("listener MaxIncomingUniStreams = %d, want %d", l.MaxIncomingUniStreams, netwin.QUICMaxIncomingUniStreams)
+	if l.MaxIncomingUniStreams != link.QUICMaxIncomingUniStreams {
+		t.Errorf("listener MaxIncomingUniStreams = %d, want %d", l.MaxIncomingUniStreams, link.QUICMaxIncomingUniStreams)
 	}
-	if l.MaxIdleTimeout != netwin.QUICIdleTimeout {
-		t.Errorf("listener MaxIdleTimeout = %s, want %s", l.MaxIdleTimeout, netwin.QUICIdleTimeout)
+	if l.MaxIdleTimeout != link.QUICIdleTimeout {
+		t.Errorf("listener MaxIdleTimeout = %s, want %s", l.MaxIdleTimeout, link.QUICIdleTimeout)
 	}
-	if l.KeepAlivePeriod != netwin.QUICKeepAlive {
-		t.Errorf("listener KeepAlivePeriod = %s, want %s", l.KeepAlivePeriod, netwin.QUICKeepAlive)
+	if l.KeepAlivePeriod != link.QUICKeepAlive {
+		t.Errorf("listener KeepAlivePeriod = %s, want %s", l.KeepAlivePeriod, link.QUICKeepAlive)
 	}
-	if l.InitialStreamReceiveWindow != netwin.QUICStreamWindowInitial {
-		t.Errorf("listener InitialStreamReceiveWindow = %d, want %d", l.InitialStreamReceiveWindow, netwin.QUICStreamWindowInitial)
+	if l.InitialStreamReceiveWindow != link.QUICStreamWindowInitial {
+		t.Errorf("listener InitialStreamReceiveWindow = %d, want %d", l.InitialStreamReceiveWindow, link.QUICStreamWindowInitial)
 	}
-	if l.MaxStreamReceiveWindow != netwin.QUICStreamWindowMax {
-		t.Errorf("listener MaxStreamReceiveWindow = %d, want %d", l.MaxStreamReceiveWindow, netwin.QUICStreamWindowMax)
+	if l.MaxStreamReceiveWindow != link.QUICStreamWindowMax {
+		t.Errorf("listener MaxStreamReceiveWindow = %d, want %d", l.MaxStreamReceiveWindow, link.QUICStreamWindowMax)
 	}
-	if l.InitialConnectionReceiveWindow != netwin.QUICConnWindowInitial {
-		t.Errorf("listener InitialConnectionReceiveWindow = %d, want %d", l.InitialConnectionReceiveWindow, netwin.QUICConnWindowInitial)
+	if l.InitialConnectionReceiveWindow != link.QUICConnWindowInitial {
+		t.Errorf("listener InitialConnectionReceiveWindow = %d, want %d", l.InitialConnectionReceiveWindow, link.QUICConnWindowInitial)
 	}
-	if l.MaxConnectionReceiveWindow != netwin.QUICConnWindowMax {
-		t.Errorf("listener MaxConnectionReceiveWindow = %d, want %d", l.MaxConnectionReceiveWindow, netwin.QUICConnWindowMax)
+	if l.MaxConnectionReceiveWindow != link.QUICConnWindowMax {
+		t.Errorf("listener MaxConnectionReceiveWindow = %d, want %d", l.MaxConnectionReceiveWindow, link.QUICConnWindowMax)
 	}
 }

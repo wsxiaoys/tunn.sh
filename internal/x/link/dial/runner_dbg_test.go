@@ -13,17 +13,16 @@ import (
 	"testing"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // TestRunnerDbgConcurrent proves (*runner).dbg serializes writes to cfg.Log:
 // with TUNN_DEBUG set and a non-thread-safe writer (*bytes.Buffer), concurrent
 // probe/relay goroutines must not race (verified under -race).
 func TestRunnerDbgConcurrent(t *testing.T) {
-	t.Setenv("TUNN_DEBUG", "1")
+	t.Parallel()
 	var buf bytes.Buffer
-	r := &runner{cfg: Config{Log: &buf}}
+	r := &runner{cfg: Config{Log: &buf, Debug: true}}
 
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -45,21 +44,18 @@ func TestRunnerDbgConcurrent(t *testing.T) {
 // `os.Getenv("TUNN_DEBUG") != ""` parser treated TUNN_DEBUG=0/-false as
 // *enabled*, so this pins the fix.
 func TestRunnerDbgOff(t *testing.T) {
-	for _, v := range []string{"0", "false", "no", "off", "FALSE"} {
-		t.Setenv("TUNN_DEBUG", v)
-		var buf bytes.Buffer
-		r := &runner{cfg: Config{Log: &buf}}
-		r.dbg("must not appear")
-		if buf.Len() != 0 {
-			t.Errorf("TUNN_DEBUG=%q emitted diagnostics: %q", v, buf.String())
-		}
+	t.Parallel()
+	var buf bytes.Buffer
+	r := &runner{cfg: Config{Log: &buf, Debug: false}}
+	r.dbg("must not appear")
+	if buf.Len() != 0 {
+		t.Errorf("Debug=false emitted diagnostics: %q", buf.String())
 	}
 }
 
 // TestRunnerDbgDynamicSwitch verifies SetDebug(true) enables runner.dbg output
-// without TUNN_DEBUG set, and SetDebug(false) disables it again.
+// without Config.Debug set, and SetDebug(false) disables it again.
 func TestRunnerDbgDynamicSwitch(t *testing.T) {
-	t.Setenv("TUNN_DEBUG", "")
 	t.Cleanup(func() { SetDebug(false) })
 
 	SetDebug(false)
@@ -107,10 +103,10 @@ func TestRunnerWarnPunchDenied(t *testing.T) {
 		err  error
 		want bool
 	}{
-		{"signal denial", proto.NewSignalError(proto.ErrCodeDenied, proto.ErrDenied), true},
-		{"wrapped signal denial", fmt.Errorf("punch: %w", proto.NewSignalError(proto.ErrCodeDenied, "tunn.sh: "+proto.ErrDenied)), true},
-		{"unstructured english denial", errors.New(proto.ErrDenied), false},
-		{"offline target", proto.NewSignalError(proto.ErrCodeOffline, "node is offline"), false},
+		{"signal denial", link.NewSignalError(link.ErrCodeDenied, link.ErrDenied), true},
+		{"wrapped signal denial", fmt.Errorf("punch: %w", link.NewSignalError(link.ErrCodeDenied, "tunn.sh: "+link.ErrDenied)), true},
+		{"unstructured english denial", errors.New(link.ErrDenied), false},
+		{"offline target", link.NewSignalError(link.ErrCodeOffline, "node is offline"), false},
 		{"unreachable candidate", errors.New("dial: connection refused"), false},
 		{"no error", nil, false},
 	}
@@ -132,14 +128,15 @@ func TestRunnerWarnPunchDenied(t *testing.T) {
 // winner has already been chosen, while still logging cancellations without a
 // winner and non-cancel errors.
 func TestProbeQUICSuppressesCanceledLogAfterWinner(t *testing.T) {
-	t.Setenv("TUNN_DEBUG", "1")
-	cand := proto.Candidate{Type: "host", Host: "127.0.0.1", Port: 4433}
+	t.Parallel()
+	cand := link.Candidate{Type: "host", Host: "127.0.0.1", Port: 4433}
 
 	runCase := func(t *testing.T, hasWinner bool, dialErr error) string {
 		t.Helper()
 		var buf bytes.Buffer
 		r := newProbeRunner(t, 0)
 		r.cfg.Log = &buf
+		r.cfg.Debug = true
 		r.dialFn = func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error) {
 			return nil, dialErr
 		}
@@ -168,7 +165,7 @@ func TestProbeQUICSuppressesCanceledLogAfterWinner(t *testing.T) {
 // reason in the "resume: transport dropped" log line when non-nil and falls
 // back to the plain format when nil.
 func TestRedialLogsDropReason(t *testing.T) {
-	t.Setenv("TUNN_DEBUG", "1")
+	t.Parallel()
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -176,6 +173,7 @@ func TestRedialLogsDropReason(t *testing.T) {
 	var bufWith bytes.Buffer
 	r1 := &runner{cfg: Config{
 		Log:       &bufWith,
+		Debug:     true,
 		learnPeer: func(context.Context) (peer, error) { return peer{}, context.Canceled },
 	}}
 	_, _ = r1.redialWithReason(ctx, fmt.Errorf("read: %w", io.EOF))
@@ -186,6 +184,7 @@ func TestRedialLogsDropReason(t *testing.T) {
 	var bufNil bytes.Buffer
 	r2 := &runner{cfg: Config{
 		Log:       &bufNil,
+		Debug:     true,
 		learnPeer: func(context.Context) (peer, error) { return peer{}, context.Canceled },
 	}}
 	_, _ = r2.redialWithReason(ctx, nil)

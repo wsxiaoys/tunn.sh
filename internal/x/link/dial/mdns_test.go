@@ -15,8 +15,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/mdns"
 )
 
@@ -26,7 +25,7 @@ type deadRelayTransport struct {
 	hang bool
 }
 
-func (d deadRelayTransport) StartPunch(ctx context.Context) (RelayPunch, error) {
+func (d deadRelayTransport) StartPunch(ctx context.Context) (link.RelayPunch, error) {
 	if d.hang {
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -34,7 +33,7 @@ func (d deadRelayTransport) StartPunch(ctx context.Context) (RelayPunch, error) 
 	return nil, errors.New("relay unreachable: connection refused")
 }
 
-func (d deadRelayTransport) DialRelay(ctx context.Context) (Duplex, error) {
+func (d deadRelayTransport) DialRelay(ctx context.Context) (link.Duplex, error) {
 	if d.hang {
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -42,12 +41,12 @@ func (d deadRelayTransport) DialRelay(ctx context.Context) (Duplex, error) {
 	return nil, errors.New("relay unreachable: connection refused")
 }
 
-func (d deadRelayTransport) Relay(ctx context.Context, _ proto.RelayReq) (proto.RelayResp, error) {
+func (d deadRelayTransport) Relay(ctx context.Context, _ link.RelayReq) (link.RelayResp, error) {
 	if d.hang {
 		<-ctx.Done()
-		return proto.RelayResp{}, ctx.Err()
+		return link.RelayResp{}, ctx.Err()
 	}
-	return proto.RelayResp{}, errors.New("relay unreachable")
+	return link.RelayResp{}, errors.New("relay unreachable")
 }
 
 // startMDNSNodeSim starts a rung-3 QUIC echo server that accepts ONLY the
@@ -65,17 +64,17 @@ func startMDNSNodeSim(t *testing.T, hub *mdns.Hub, room, nodeName string) {
 	wantTok := mdns.LANAuthToken(room)
 	v3 := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{link.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 	}
 	pc := mustLoopback(t)
 	tr := &quic.Transport{Conn: pc}
 	ln, err := tr.ListenEarly(&tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{link.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
-			if tok, _, ok := proto.ParseDirectSNI(h.ServerName); ok && tok == wantTok {
+			if tok, _, ok := link.ParseDirectSNI(h.ServerName); ok && tok == wantTok {
 				return v3, nil
 			}
 			return nil, errors.New("mdns sim: unauthorized token")
@@ -153,31 +152,30 @@ func TestDialMDNSZeroRelayHangingRelay(t *testing.T) {
 
 func runMDNSZeroRelayTest(t *testing.T, hangRelay bool) {
 	t.Helper()
-	t.Setenv("TUNN_STUN", "off")
-	t.Setenv("TUNN_PEER_CACHE", "false")
-	t.Setenv("TUNN_MDNS", "true")
 
 	hub := mdns.NewHub()
 	room := "offline-flight-42"
 	startMDNSNodeSim(t, hub, room, "workstation-a")
 
 	var mu sync.Mutex
-	var routes []Route
+	var routes []link.Route
 	var stdout bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	err := Run(ctx, Config{
-		Relay:          "127.0.0.1:1", // dead relay
-		Target:         "workstation-a.tunn",
-		Room:           room,
-		MDNSTimeout:    1 * time.Second,
-		RelayTransport: deadRelayTransport{hang: hangRelay},
-		Stdin:          bytes.NewBufferString("hello-offline-lan\n"),
-		Stdout:         &stdout,
-		Log:            io.Discard,
-		mdnsTransports: []mdns.Transport{hub.Join()},
-		OnRoute: func(rt Route) {
+		Relay:            "127.0.0.1:1", // dead relay
+		Target:           "workstation-a.tunn",
+		StunPrimary:      "off",
+		DisablePeerCache: true,
+		Room:             room,
+		MDNSTimeout:      1 * time.Second,
+		RelayTransport:   deadRelayTransport{hang: hangRelay},
+		Stdin:            bytes.NewBufferString("hello-offline-lan\n"),
+		Stdout:           &stdout,
+		Log:              io.Discard,
+		mdnsTransports:   []mdns.Transport{hub.Join()},
+		OnRoute: func(rt link.Route) {
 			mu.Lock()
 			routes = append(routes, rt)
 			mu.Unlock()
@@ -200,10 +198,7 @@ func runMDNSZeroRelayTest(t *testing.T, hangRelay bool) {
 // the relay is dead with no peercache, the dial fails (proving the zero-relay
 // path depends on mDNS discovery).
 func TestDialMDNSDisabledFailsWithoutRelay(t *testing.T) {
-	t.Setenv("TUNN_STUN", "off")
-	t.Setenv("TUNN_PEER_CACHE", "false")
-	t.Setenv("TUNN_MDNS", "false")
-
+	t.Parallel()
 	hub := mdns.NewHub()
 	room := "offline-flight-42"
 	startMDNSNodeSim(t, hub, room, "workstation-a")
@@ -213,15 +208,18 @@ func TestDialMDNSDisabledFailsWithoutRelay(t *testing.T) {
 	defer cancel()
 
 	err := Run(ctx, Config{
-		Relay:          "127.0.0.1:1",
-		Target:         "workstation-a.tunn",
-		Room:           room,
-		MDNSTimeout:    200 * time.Millisecond,
-		RelayTransport: deadRelayTransport{hang: false},
-		Stdin:          bytes.NewBufferString("hello\n"),
-		Stdout:         &stdout,
-		Log:            io.Discard,
-		mdnsTransports: []mdns.Transport{hub.Join()},
+		Relay:            "127.0.0.1:1",
+		Target:           "workstation-a.tunn",
+		StunPrimary:      "off",
+		DisablePeerCache: true,
+		DisableMDNS:      true,
+		Room:             room,
+		MDNSTimeout:      200 * time.Millisecond,
+		RelayTransport:   deadRelayTransport{hang: false},
+		Stdin:            bytes.NewBufferString("hello\n"),
+		Stdout:           &stdout,
+		Log:              io.Discard,
+		mdnsTransports:   []mdns.Transport{hub.Join()},
 	})
 	if err == nil {
 		t.Fatal("expected dial.Run to fail with dead relay and TUNN_MDNS=false")
@@ -238,7 +236,7 @@ type ctxRecordingRelayTransport struct {
 	closed         bool
 }
 
-func (c *ctxRecordingRelayTransport) StartPunch(ctx context.Context) (RelayPunch, error) {
+func (c *ctxRecordingRelayTransport) StartPunch(ctx context.Context) (link.RelayPunch, error) {
 	c.mu.Lock()
 	c.punchCtx = ctx
 	c.mu.Unlock()
@@ -250,16 +248,16 @@ type ctxRecordingPunch struct {
 	ctx    context.Context
 }
 
-func (p *ctxRecordingPunch) Exchange(proto.PunchReq) (proto.PunchResp, error) {
+func (p *ctxRecordingPunch) Exchange(link.PunchReq) (link.PunchResp, error) {
 	err := p.ctx.Err()
 	p.parent.mu.Lock()
 	p.parent.exchangeCalled = true
 	p.parent.exchangeCtxErr = err
 	p.parent.mu.Unlock()
 	if err != nil {
-		return proto.PunchResp{}, err
+		return link.PunchResp{}, err
 	}
-	return proto.PunchResp{}, errors.New("simulated relay punch exchange error")
+	return link.PunchResp{}, errors.New("simulated relay punch exchange error")
 }
 
 func (p *ctxRecordingPunch) Close() error {
@@ -274,10 +272,7 @@ func (p *ctxRecordingPunch) Close() error {
 // until the returned RelayPunch is closed, not be cancelled immediately when
 // StartPunch returns (real RelayTransports bind Exchange to that context).
 func TestMDNSActiveRelayPunchCtxLiveDuringExchange(t *testing.T) {
-	t.Setenv("TUNN_STUN", "off")
-	t.Setenv("TUNN_PEER_CACHE", "false")
-	t.Setenv("TUNN_MDNS", "true")
-
+	t.Parallel()
 	hub := mdns.NewHub()
 	tr := &ctxRecordingRelayTransport{}
 
@@ -286,15 +281,17 @@ func TestMDNSActiveRelayPunchCtxLiveDuringExchange(t *testing.T) {
 	defer cancel()
 
 	_ = Run(ctx, Config{
-		Relay:          "127.0.0.1:1",
-		Target:         "workstation-a.tunn",
-		Room:           "relay-punch-room-1",
-		MDNSTimeout:    100 * time.Millisecond,
-		RelayTransport: tr,
-		Stdin:          bytes.NewBufferString("hello\n"),
-		Stdout:         &stdout,
-		Log:            io.Discard,
-		mdnsTransports: []mdns.Transport{hub.Join()},
+		Relay:            "127.0.0.1:1",
+		Target:           "workstation-a.tunn",
+		StunPrimary:      "off",
+		DisablePeerCache: true,
+		Room:             "relay-punch-room-1",
+		MDNSTimeout:      100 * time.Millisecond,
+		RelayTransport:   tr,
+		Stdin:            bytes.NewBufferString("hello\n"),
+		Stdout:           &stdout,
+		Log:              io.Discard,
+		mdnsTransports:   []mdns.Transport{hub.Join()},
 	})
 
 	tr.mu.Lock()

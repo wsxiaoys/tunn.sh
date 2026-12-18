@@ -4,22 +4,20 @@ import (
 	"io"
 	"log"
 	"sync"
-
-	"tunn.sh/internal/env"
 )
 
 var quietStdLogOnce sync.Once
 
-// QuietStdLog silences the standard logger once unless TUNN_DEBUG is true, so
-// quic-go's UDP buffer-size advisory does not pollute stderr in embedded
-// callers (dialbridge, socks).
-func QuietStdLog() {
-	quietStdLog(&quietStdLogOnce)
+// QuietStdLog silences the standard logger once unless debug is true (or
+// DebugEnabled() is true), so quic-go's UDP buffer-size advisory does not
+// pollute stderr in embedded callers (dialbridge, socks).
+func QuietStdLog(debug bool) {
+	quietStdLog(&quietStdLogOnce, debug)
 }
 
-func quietStdLog(once *sync.Once) {
+func quietStdLog(once *sync.Once, debug bool) {
 	once.Do(func() {
-		if !env.Bool("TUNN_DEBUG", false) {
+		if !debug && !DebugEnabled() {
 			log.SetOutput(io.Discard)
 		}
 	})

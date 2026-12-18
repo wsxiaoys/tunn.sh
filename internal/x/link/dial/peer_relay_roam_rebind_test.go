@@ -11,9 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/natlab"
 	"tunn.sh/internal/x/link/resume"
 )
@@ -88,8 +86,8 @@ type peerRelayNatlabHarness struct {
 	hostKeyLine string
 	fp          atomic.Value
 	subscribed  chan struct{}
-	routes      chan Route
-	netChanges  chan netmon.Change
+	routes      chan link.Route
+	netChanges  chan link.NetChange
 	pw          *io.PipeWriter
 	out         *bufWriter
 	logBuf      bufWriter
@@ -115,8 +113,8 @@ func newPeerRelayNatlabHarness(t *testing.T, seed int64) *peerRelayNatlabHarness
 		key:         key,
 		hostKeyLine: authKeyLine(t, key),
 		subscribed:  make(chan struct{}),
-		routes:      make(chan Route, 16),
-		netChanges:  make(chan netmon.Change),
+		routes:      make(chan link.Route, 16),
+		netChanges:  make(chan link.NetChange),
 		out:         &bufWriter{},
 	}
 	h.fp.Store("pre-roam")
@@ -136,7 +134,7 @@ func (h *peerRelayNatlabHarness) addRelayEndpoint(t *testing.T, name, tok string
 	return ep
 }
 
-func (h *peerRelayNatlabHarness) start(t *testing.T, upgradeWindow time.Duration, onWriteTo func(localAddr, dstAddr string), relayFn func(context.Context, proto.RelayReq) (proto.RelayResp, error)) {
+func (h *peerRelayNatlabHarness) start(t *testing.T, upgradeWindow time.Duration, onWriteTo func(localAddr, dstAddr string), relayFn func(context.Context, link.RelayReq) (link.RelayResp, error)) {
 	t.Helper()
 	newSocket := func() (net.PacketConn, error) {
 		h.sockMu.Lock()
@@ -162,7 +160,6 @@ func (h *peerRelayNatlabHarness) start(t *testing.T, upgradeWindow time.Duration
 			Relay:           "relay",
 			Target:          "gpu.tunn",
 			Port:            "22",
-			CacheDir:        t.TempDir(),
 			StunPrimary:     "off",
 			Stdin:           pr,
 			Stdout:          h.out,
@@ -173,11 +170,11 @@ func (h *peerRelayNatlabHarness) start(t *testing.T, upgradeWindow time.Duration
 			UpgradeWindow:   upgradeWindow,
 			UpgradeCooldown: 30 * time.Second,
 			RelayTransport:  &natlabRelayTransport{relayFn: relayFn},
-			Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+			Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
 				subOnce.Do(func() { close(h.subscribed) })
 				return h.netChanges, func() {}
 			},
-			OnRoute:    func(rt Route) { h.routes <- rt },
+			OnRoute:    func(rt link.Route) { h.routes <- rt },
 			snapshotFn: func() string { return h.fp.Load().(string) },
 			newSocket:  newSocket,
 			learnPeer: func(context.Context) (peer, error) {
@@ -211,7 +208,7 @@ func (h *peerRelayNatlabHarness) triggerIfaceRoam(t *testing.T, newFP string) {
 	}
 	h.fp.Store(newFP)
 	select {
-	case h.netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
+	case h.netChanges <- link.NetChange{Reason: link.NetChangeIface}:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out sending ReasonIface roam")
 	}
@@ -223,7 +220,7 @@ func (h *peerRelayNatlabHarness) stop() {
 }
 
 // TestPeerRelayRoamProbesOnFreshSocket verifies that when a session is already
-// established on pathPeerRelay and a real interface roam (netmon.ReasonIface)
+// established on pathPeerRelay and a real interface roam (link.NetChangeIface)
 // invalidates the pre-roam socket's reachability to a new same-network peer
 // relay, the post-roam upgrade race probes over a freshly bound temporary UDP
 // socket (without closing the live pre-roam socket) so the same-network peer
@@ -244,30 +241,30 @@ func TestPeerRelayRoamProbesOnFreshSocket(t *testing.T) {
 			fastProbes = append(fastProbes, localAddr)
 			h.sockMu.Unlock()
 		}
-	}, func(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	}, func(context.Context, link.RelayReq) (link.RelayResp, error) {
 		relayCalls.Add(1)
 		if !roamed.Load() {
-			return proto.RelayResp{
+			return link.RelayResp{
 				OK: true,
-				Relays: []proto.RelayOffer{{
+				Relays: []link.RelayOffer{{
 					Name:          "slow-relay",
 					VNI:           601,
 					Token:         "bind-slow",
 					TargetHostKey: h.hostKeyLine,
 					PunchToken:    "tok-slow",
-					Candidates:    []proto.Candidate{candOf("host", slowRelayEP.PublicAddr())},
+					Candidates:    []link.Candidate{candOf("host", slowRelayEP.PublicAddr())},
 				}},
 			}, nil
 		}
-		return proto.RelayResp{
+		return link.RelayResp{
 			OK: true,
-			Relays: []proto.RelayOffer{{
+			Relays: []link.RelayOffer{{
 				Name:          "fast-relay",
 				VNI:           602,
 				Token:         "bind-fast",
 				TargetHostKey: h.hostKeyLine,
 				PunchToken:    "tok-fast",
-				Candidates:    []proto.Candidate{candOf("host", fastRelayEP.PublicAddr())},
+				Candidates:    []link.Candidate{candOf("host", fastRelayEP.PublicAddr())},
 			}},
 		}, nil
 	})
@@ -356,17 +353,17 @@ func TestPeerRelayRoamPreservesLiveSocketWhenProbeFails(t *testing.T) {
 
 	var roamed atomic.Bool
 	probeFinished := make(chan struct{}, 4)
-	h.start(t, 250*time.Millisecond, nil, func(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	h.start(t, 250*time.Millisecond, nil, func(context.Context, link.RelayReq) (link.RelayResp, error) {
 		if !roamed.Load() {
-			return proto.RelayResp{
+			return link.RelayResp{
 				OK: true,
-				Relays: []proto.RelayOffer{{
+				Relays: []link.RelayOffer{{
 					Name:          "live-relay",
 					VNI:           603,
 					Token:         "bind-live",
 					TargetHostKey: h.hostKeyLine,
 					PunchToken:    "tok-live",
-					Candidates:    []proto.Candidate{candOf("host", liveRelayEP.PublicAddr())},
+					Candidates:    []link.Candidate{candOf("host", liveRelayEP.PublicAddr())},
 				}},
 			}, nil
 		}
@@ -374,7 +371,7 @@ func TestPeerRelayRoamPreservesLiveSocketWhenProbeFails(t *testing.T) {
 		case probeFinished <- struct{}{}:
 		default:
 		}
-		return proto.RelayResp{Error: "no peer relay"}, nil
+		return link.RelayResp{Error: "no peer relay"}, nil
 	})
 
 	h.writeAndWait(t, "init\n")
@@ -403,8 +400,8 @@ func TestPeerRelayRoamPreservesLiveSocketWhenProbeFails(t *testing.T) {
 }
 
 // TestPeerRelaySameNetworkProbeDoesNotBindFreshSocket verifies that a
-// same-network Probe or netmon.ReasonWake trigger while on pathPeerRelay does
-// NOT bind a fresh temporary socket; only netmon.ReasonIface triggers one.
+// same-network Probe or link.NetChangeWake trigger while on pathPeerRelay does
+// NOT bind a fresh temporary socket; only link.NetChangeIface triggers one.
 func TestPeerRelaySameNetworkProbeDoesNotBindFreshSocket(t *testing.T) {
 	t.Parallel()
 	probed := make(chan struct{}, 8)
@@ -419,11 +416,11 @@ func TestPeerRelaySameNetworkProbeDoesNotBindFreshSocket(t *testing.T) {
 		return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	}
 
-	netChanges := make(chan netmon.Change)
+	netChanges := make(chan link.NetChange)
 	netProbe := make(chan struct{})
 	probeRan := make(chan struct{}, 8)
 	handled := make(chan struct{}, 8)
-	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
 
 	r := newPeerRelayRunner(t, Config{
 		Target:          "x",
@@ -433,7 +430,7 @@ func TestPeerRelaySameNetworkProbeDoesNotBindFreshSocket(t *testing.T) {
 		UpgradeWindow:   150 * time.Millisecond,
 		UpgradeCooldown: 30 * time.Second,
 		Probe:           netProbe,
-		Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+		Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
 			return netChanges, func() {}
 		},
 		newSocket:     newSocket,
@@ -490,7 +487,7 @@ func TestPeerRelaySameNetworkProbeDoesNotBindFreshSocket(t *testing.T) {
 
 	// Trigger ReasonWake (not a real interface change).
 	select {
-	case netChanges <- netmon.Change{Reason: netmon.ReasonWake}:
+	case netChanges <- link.NetChange{Reason: link.NetChangeWake}:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out sending ReasonWake")
 	}
@@ -533,7 +530,7 @@ func TestB1PeerRelayTempSocketRetriesAfterTransientFailure(t *testing.T) {
 
 	dec := pc.onRoamEvent(roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonIface,
+		kind:   link.NetChangeIface,
 		fp:     "cell-1",
 		at:     t0,
 	}, roamPolicyCfg{migrateCooldown: DefaultActiveMigrateCooldown, upgradeCooldown: DefaultUpgradeCooldown})
@@ -570,7 +567,7 @@ func TestB1PeerRelayTempSocketRetriesAfterTransientFailure(t *testing.T) {
 	r.pathCtrl.syncUDPBoundEpoch()
 	r.pathCtrl.onRoamEvent(roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonIface,
+		kind:   link.NetChangeIface,
 		fp:     "cell-1",
 		at:     t0,
 	}, roamPolicyCfg{migrateCooldown: DefaultActiveMigrateCooldown, upgradeCooldown: DefaultUpgradeCooldown})

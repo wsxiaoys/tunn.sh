@@ -15,9 +15,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/proto"
-	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/resume"
 )
 
@@ -30,11 +28,11 @@ type fakeTransport struct {
 	dialed   atomic.Int32
 }
 
-func (f *fakeTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
+func (f *fakeTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return fakePunch{}, nil
 }
 
-func (f *fakeTransport) DialRelay(context.Context) (dial.Duplex, error) {
+func (f *fakeTransport) DialRelay(context.Context) (link.Duplex, error) {
 	f.dialed.Add(1)
 	c, err := net.Dial("tcp", f.echoAddr)
 	if err != nil {
@@ -45,14 +43,14 @@ func (f *fakeTransport) DialRelay(context.Context) (dial.Duplex, error) {
 
 // Relay answers the in-room peer-relay signaling with no relay, so the race
 // skips its peer-relay window and falls straight to the relay.
-func (f *fakeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "no peer relay available"}, nil
+func (f *fakeTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{Error: "no peer relay available"}, nil
 }
 
 type fakePunch struct{}
 
-func (fakePunch) Exchange(proto.PunchReq) (proto.PunchResp, error) {
-	return proto.PunchResp{OK: false, Error: "no direct link"}, nil
+func (fakePunch) Exchange(link.PunchReq) (link.PunchResp, error) {
+	return link.PunchResp{OK: false, Error: "no direct link"}, nil
 }
 func (fakePunch) Close() error { return nil }
 
@@ -85,10 +83,10 @@ type pipeDuplex struct {
 
 func (p pipeDuplex) CloseWrite() error { return nil }
 
-func withTransport(t *testing.T, tr dial.RelayTransport) {
+func withTransport(t *testing.T, tr link.RelayTransport) {
 	t.Helper()
 	old := newTransport
-	newTransport = func(Config) dial.RelayTransport { return tr }
+	newTransport = func(Config) link.RelayTransport { return tr }
 	t.Cleanup(func() { newTransport = old })
 }
 
@@ -186,11 +184,11 @@ type fakeResumeTransport struct {
 	firstBH     *blackholeablePipeDuplex
 }
 
-func (t *fakeResumeTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
+func (t *fakeResumeTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return fakeResumePunch{hostKey: t.hostKey}, nil
 }
 
-func (t *fakeResumeTransport) DialRelay(ctx context.Context) (dial.Duplex, error) {
+func (t *fakeResumeTransport) DialRelay(ctx context.Context) (link.Duplex, error) {
 	t.mu.Lock()
 	t.dialCount++
 	n := t.dialCount
@@ -206,7 +204,7 @@ func (t *fakeResumeTransport) DialRelay(ctx context.Context) (dial.Duplex, error
 	}
 
 	c1, c2 := net.Pipe()
-	var d dial.Duplex = pipeDuplex{c1}
+	var d link.Duplex = pipeDuplex{c1}
 	t.mu.Lock()
 	t.conns = append(t.conns, c2)
 	if t.blackholeFirst && n == 1 {
@@ -219,8 +217,8 @@ func (t *fakeResumeTransport) DialRelay(ctx context.Context) (dial.Duplex, error
 	return d, nil
 }
 
-func (t *fakeResumeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "no peer relay available"}, nil
+func (t *fakeResumeTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{Error: "no peer relay available"}, nil
 }
 
 func (t *fakeResumeTransport) dropConn(idx int) {
@@ -237,8 +235,8 @@ func (t *fakeResumeTransport) dropConn(idx int) {
 
 type fakeResumePunch struct{ hostKey string }
 
-func (p fakeResumePunch) Exchange(proto.PunchReq) (proto.PunchResp, error) {
-	return proto.PunchResp{OK: true, Resume: true, HostKey: p.hostKey}, nil
+func (p fakeResumePunch) Exchange(link.PunchReq) (link.PunchResp, error) {
+	return link.PunchResp{OK: true, Resume: true, HostKey: p.hostKey}, nil
 }
 func (fakeResumePunch) Close() error { return nil }
 
@@ -247,15 +245,15 @@ func (fakeResumePunch) Close() error { return nil }
 // bounded write queue cap.
 type blockingTransport struct{}
 
-func (blockingTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
+func (blockingTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return fakePunch{}, nil
 }
-func (blockingTransport) DialRelay(ctx context.Context) (dial.Duplex, error) {
+func (blockingTransport) DialRelay(ctx context.Context) (link.Duplex, error) {
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
-func (blockingTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "no peer relay available"}, nil
+func (blockingTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{Error: "no peer relay available"}, nil
 }
 
 // TestSessionSurvivesRemoteTransportDropAndReattaches is the R1 regression
@@ -402,7 +400,7 @@ func TestSessionServesRelayPath(t *testing.T) {
 		dataAfter atomic.Bool
 	)
 	done := make(chan error, 1)
-	routeCh := make(chan dial.Route, 4)
+	routeCh := make(chan link.Route, 4)
 
 	s, err := Start(Config{
 		Relay: "127.0.0.1:2222", Target: "gpu.tunn", Port: "22",
@@ -415,7 +413,7 @@ func TestSessionServesRelayPath(t *testing.T) {
 			mu.Unlock()
 			return true
 		},
-		OnRoute: func(rt dial.Route) { routeCh <- rt },
+		OnRoute: func(rt link.Route) { routeCh <- rt },
 		OnClose: func(err error) {
 			closed.Store(true)
 			done <- err
@@ -642,14 +640,14 @@ func (b *blackholeDuplex) Close() error {
 
 type blackholeRelayTransport struct{}
 
-func (blackholeRelayTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
+func (blackholeRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return fakePunch{}, nil
 }
-func (blackholeRelayTransport) DialRelay(context.Context) (dial.Duplex, error) {
+func (blackholeRelayTransport) DialRelay(context.Context) (link.Duplex, error) {
 	return &blackholeDuplex{closed: make(chan struct{})}, nil
 }
-func (blackholeRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "no peer relay available"}, nil
+func (blackholeRelayTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{Error: "no peer relay available"}, nil
 }
 
 // TestSessionCloseUnblocksBlackholedNonResumePipe verifies that Session.Close
@@ -658,10 +656,10 @@ func (blackholeRelayTransport) Relay(context.Context, proto.RelayReq) (proto.Rel
 func TestSessionCloseUnblocksBlackholedNonResumePipe(t *testing.T) {
 	withTransport(t, blackholeRelayTransport{})
 
-	routeCh := make(chan dial.Route, 1)
+	routeCh := make(chan link.Route, 1)
 	s, err := Start(Config{
 		Relay: "127.0.0.1:2222", Target: "gpu.tunn", Port: "22",
-		OnRoute: func(rt dial.Route) { routeCh <- rt },
+		OnRoute: func(rt link.Route) { routeCh <- rt },
 	})
 	if err != nil {
 		t.Fatalf("Start: %v", err)

@@ -7,8 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 func TestPunchWaiterBufferedAndCleanupSafe(t *testing.T) {
@@ -69,7 +68,7 @@ func TestQuicConfigHasSharedTokenStore(t *testing.T) {
 // source addresses, so extra sends are harmless.
 func sendPingAndWaitPong(t *testing.T, sim *nodeSim, target *net.UDPAddr, token string) {
 	t.Helper()
-	pkt := proto.EncodePunchProbe(proto.PunchKindPing, token)
+	pkt := link.EncodePunchProbe(link.PunchKindPing, token)
 	for i := 0; i < 5; i++ {
 		if _, err := sim.tr.WriteTo(pkt, target); err != nil {
 			return
@@ -82,7 +81,7 @@ func sendPingAndWaitPong(t *testing.T, sim *nodeSim, target *net.UDPAddr, token 
 // (stopping on socket close), mirroring a real node's periodic punch
 // retransmits so heavy -race parallel load cannot miss a short fixed burst.
 func sendPingUntilCancel(ctx context.Context, sim *nodeSim, target *net.UDPAddr, token string) {
-	pkt := proto.EncodePunchProbe(proto.PunchKindPing, token)
+	pkt := link.EncodePunchProbe(link.PunchKindPing, token)
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -132,7 +131,7 @@ func TestRaceModePrflxAndPunchPong(t *testing.T) {
 	p := peer{
 		hostPub: pub,
 		wan:     true,
-		cands: []proto.Candidate{
+		cands: []link.Candidate{
 			{Type: "srflx", Host: "203.0.113.1", Port: 9},
 		},
 	}
@@ -204,7 +203,7 @@ func TestRelayFirstRacePrflxCarryover(t *testing.T) {
 		hostPub: pub,
 		wan:     true,
 		resume:  true,
-		cands: []proto.Candidate{
+		cands: []link.Candidate{
 			{Type: "srflx", Host: "203.0.113.2", Port: 9},
 		},
 	}
@@ -308,24 +307,24 @@ func TestRelayFirstRacePrflxWithoutWan(t *testing.T) {
 // an unreachable candidate so the dialer must rely on the buffered prflx
 // address handed off from learnNoEarly into raceMode.
 type fakePrflxRelayTransport struct {
-	onPunch func(req proto.PunchReq) proto.PunchResp
+	onPunch func(req link.PunchReq) link.PunchResp
 }
 
-func (f *fakePrflxRelayTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (f *fakePrflxRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return &fakePrflxPunch{onPunch: f.onPunch}, nil
 }
-func (f *fakePrflxRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{OK: false}, nil
+func (f *fakePrflxRelayTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{OK: false}, nil
 }
 func (f *fakePrflxRelayTransport) DialRelay(context.Context) (duplex, error) {
 	return nil, io.EOF
 }
 
 type fakePrflxPunch struct {
-	onPunch func(req proto.PunchReq) proto.PunchResp
+	onPunch func(req link.PunchReq) link.PunchResp
 }
 
-func (p *fakePrflxPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+func (p *fakePrflxPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
 	return p.onPunch(req), nil
 }
 func (p *fakePrflxPunch) Close() error { return nil }
@@ -355,17 +354,17 @@ func TestProbeUpgradeLearnNoEarlyWatchPunchAndPrflx(t *testing.T) {
 
 	var r *runner
 	tr := &fakePrflxRelayTransport{
-		onPunch: func(req proto.PunchReq) proto.PunchResp {
+		onPunch: func(req link.PunchReq) link.PunchResp {
 			callerAddr := r.packetConn().LocalAddr().(*net.UDPAddr)
 			pingTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: callerAddr.Port}
 
 			// Send PunchPing from observer socket WHILE PunchResp is still in
 			// flight to prove learnNoEarly armed watchPunch before Exchange!
-			_, _ = obs.WriteTo(proto.EncodePunchProbe(proto.PunchKindPing, req.Token), pingTarget)
+			_, _ = obs.WriteTo(link.EncodePunchProbe(link.PunchKindPing, req.Token), pingTarget)
 			_ = obs.SetReadDeadline(time.Now().Add(time.Second))
 			buf := make([]byte, 256)
 			if n, _, rerr := obs.ReadFrom(buf); rerr == nil {
-				if proto.IsPunchProbe(buf[:n]) && proto.PunchKind(buf[:n]) == proto.PunchKindPong && proto.PunchToken(buf[:n]) == req.Token {
+				if link.IsPunchProbe(buf[:n]) && link.PunchKind(buf[:n]) == link.PunchKindPong && link.PunchToken(buf[:n]) == req.Token {
 					pongSeen.Store(true)
 				}
 			}
@@ -376,10 +375,10 @@ func TestProbeUpgradeLearnNoEarlyWatchPunchAndPrflx(t *testing.T) {
 			// Brief pause so readNonQUIC buffers the address before Exchange returns.
 			time.Sleep(20 * time.Millisecond)
 
-			return proto.PunchResp{
+			return link.PunchResp{
 				OK:      true,
 				HostKey: node.hostKeyLine,
-				Candidates: []proto.Candidate{
+				Candidates: []link.Candidate{
 					{Type: "srflx", Host: "203.0.113.3", Port: 9},
 				},
 			}

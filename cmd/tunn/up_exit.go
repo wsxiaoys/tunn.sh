@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
@@ -149,20 +150,20 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 		if len(sshCmd) == 0 {
 			sshCmd = []string{"ssh"}
 		}
-		ec, err := dial.DialExitQUIC(ctx, dial.Config{
-			Relay:    relay,
-			Target:   target,
-			Port:     "22",
-			CacheDir: env.CacheDir(),
-			StateDir: env.StateDir(),
-			Log:      logw,
+		dcfg := dial.Config{
+			Relay:  relay,
+			Target: target,
+			Port:   "22",
+			Log:    logw,
 			RelayTransport: cli.NewTransport(cli.TransportConfig{
 				Relay:  relay,
 				Target: target,
 				Port:   "22",
 				SSH:    sshCmd,
 			}),
-		})
+		}
+		device.ApplyDialEnv(&dcfg, env.CacheDir(), env.StateDir())
+		ec, err := dial.DialExitQUIC(ctx, dcfg)
 		if err != nil {
 			// When all direct / direct-wan QUIC candidates fail (noPathError),
 			// surface ErrUDPBlocked so exit.Client reports StatusUDPBlocked

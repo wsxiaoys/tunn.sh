@@ -8,8 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/x/link"
 )
 
 type roamArrivalOrder string
@@ -54,7 +53,7 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 		return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	}
 
-	netChanges := make(chan netmon.Change)
+	netChanges := make(chan link.NetChange)
 	netProbe := make(chan struct{})
 	subscribed := make(chan struct{})
 	var subOnce sync.Once
@@ -72,7 +71,7 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 		UpgradeWindow:   150 * time.Millisecond,
 		UpgradeCooldown: 30 * time.Second,
 		Probe:           netProbe,
-		Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+		Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
 			subOnce.Do(func() { close(subscribed) })
 			return netChanges, func() {}
 		},
@@ -168,9 +167,9 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 			t.Fatal("timed out waiting for handleRoamEvent to finish")
 		}
 	}
-	sendNetmon := func(reason netmon.Reason, curFP string) {
+	sendNetmon := func(reason link.NetChangeReason, curFP string) {
 		select {
-		case netChanges <- netmon.Change{Reason: reason, Fingerprint: curFP}:
+		case netChanges <- link.NetChange{Reason: reason, Fingerprint: curFP}:
 		case <-time.After(2 * time.Second):
 			t.Fatalf("timed out sending netmon %q", reason)
 		}
@@ -184,7 +183,7 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 		}
 		waitHandled()
 	}
-	deliverPair := func(reason netmon.Reason, curFP string) {
+	deliverPair := func(reason link.NetChangeReason, curFP string) {
 		switch order {
 		case orderNetmonFirst:
 			sendNetmon(reason, curFP)
@@ -239,13 +238,13 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 		// protection; once those 15s elapse, upgradeLoop probes cleanly.
 		clock.Advance(10 * time.Second)
 		fp.Store("net-1")
-		deliverPair(netmon.ReasonIface, "net-1")
+		deliverPair(link.NetChangeIface, "net-1")
 		finishFirstRoamHold()
 
 	case scenarioSecondRoam1800:
 		clock.Advance(10 * time.Second)
 		fp.Store("net-1")
-		deliverPair(netmon.ReasonIface, "net-1")
+		deliverPair(link.NetChangeIface, "net-1")
 		finishFirstRoamHold()
 
 		// A second genuine roam 1.8s later (inside DefaultActiveMigrateCooldown
@@ -253,7 +252,7 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 		// must bump a second epoch and run a second action immediately.
 		clock.Advance(1800 * time.Millisecond)
 		fp.Store("net-2")
-		deliverPair(netmon.ReasonIface, "net-2")
+		deliverPair(link.NetChangeIface, "net-2")
 		waitUpgradeProbe()
 
 	case scenarioSameNetworkWake:
@@ -261,7 +260,7 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 		// no epoch bump, no invalidation, no migration, no temp-socket probe,
 		// and full ~29s hedge + direct-degrade holds preserved.
 		clock.Advance(1 * time.Second)
-		deliverPair(netmon.ReasonWake, "net-0")
+		deliverPair(link.NetChangeWake, "net-0")
 		if tier != pathDirect {
 			if rem := r.directDegradeHoldRemaining(30 * time.Second); rem <= 0 {
 				t.Fatalf("tier %s order %s: directDegradeHoldRemaining after same-network wake = %s, want > 0", tier, order, rem)

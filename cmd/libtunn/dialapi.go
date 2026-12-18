@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 
 	"tunn.sh/internal/device/bridge"
-	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link"
 )
 
 // dialSession is the minimal interface dialSessions needs from
@@ -74,11 +74,11 @@ func dialStart(
 	var (
 		statusMu     sync.Mutex
 		statusClosed bool
-		curRoute     dial.Route
+		curRoute     link.Route
 		hasRoute     bool
 		curLink      bool
 		hasLink      bool
-		curReconnect dial.ReconnectStatus
+		curReconnect link.ReconnectStatus
 	)
 
 	sess, err := dialStartSession(bridge.Config{
@@ -89,6 +89,7 @@ func dialStart(
 		Signer:     cfg.Signer,
 		HostKey:    cfg.HostKey,
 		HostKeyPin: cfg.HostKeyPin,
+		Cache:      libtunnCache,
 		Log:        appDebugLog.writerFor(target),
 		OnData: func(chunk []byte) bool {
 			if entry.stopped.Load() {
@@ -99,7 +100,7 @@ func dialStart(
 			}
 			return postBytes(chunk)
 		},
-		OnRoute: func(rt dial.Route) {
+		OnRoute: func(rt link.Route) {
 			statusMu.Lock()
 			defer statusMu.Unlock()
 			if statusClosed || entry.stopped.Load() {
@@ -123,13 +124,13 @@ func dialStart(
 			curLink = up
 			hasLink = true
 			if up {
-				curReconnect = dial.ReconnectStatus{}
+				curReconnect = link.ReconnectStatus{}
 			}
 			if postString != nil {
 				postString(dialStatusEventJSON(curRoute, hasRoute, curLink, hasLink, curReconnect))
 			}
 		},
-		OnReconnect: func(st dial.ReconnectStatus) {
+		OnReconnect: func(st link.ReconnectStatus) {
 			statusMu.Lock()
 			defer statusMu.Unlock()
 			if statusClosed || entry.stopped.Load() {
@@ -243,7 +244,7 @@ func dialStop(id uint64) {
 //
 //	{"event":"status","state":"ready","route":"direct","rtt_ms":12,"link":"up"}
 //	{"event":"status","state":"pending","link":"up"}
-func dialStatusEventJSON(rt dial.Route, hasRoute, linkUp, hasLink bool, reconnect dial.ReconnectStatus) string {
+func dialStatusEventJSON(rt link.Route, hasRoute, linkUp, hasLink bool, reconnect link.ReconnectStatus) string {
 	out := map[string]any{
 		"event": "status",
 	}

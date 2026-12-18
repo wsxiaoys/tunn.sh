@@ -14,8 +14,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
-	"tunn.sh/internal/netwin"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/cand"
 	"tunn.sh/internal/x/link/geneve"
 	"tunn.sh/internal/x/netiface"
@@ -152,12 +151,13 @@ type udpTransport struct {
 	udpCancel    context.CancelFunc
 	retired      []*retiredUDP
 	// srflxAlt holds a symmetric caller's secondary dual-STUN mapping
-	// (proto.CandidateSRFLXAlt) for the current UDP socket so callerCandidates
+	// (link.CandidateSRFLXAlt) for the current UDP socket so callerCandidates
 	// can advertise the (srflx, srflx-alt) stride pair to the node.
-	srflxAlt *proto.Candidate
+	srflxAlt *link.Candidate
 
-	// Test seams copied from the owner's config at construction.
+	// Socket binder and test seams copied from the owner's config at construction.
 	newSocket   func() (net.PacketConn, error)
+	listenUDP   func(network, addr string) (net.PacketConn, error)
 	hasPublicV6 func() bool
 	hasLocalV6  func() bool
 }
@@ -168,12 +168,10 @@ func (u *udpTransport) bind() (net.PacketConn, error) {
 	if u.newSocket != nil {
 		return u.newSocket()
 	}
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{})
-	if err != nil {
-		return nil, err
+	if u.listenUDP != nil {
+		return u.listenUDP("udp", ":0")
 	}
-	netwin.TuneUDPBuffers(pc)
-	return pc, nil
+	return net.ListenPacket("udp", ":0")
 }
 
 func (u *udpTransport) installLocked(b udpBundle) {
@@ -571,13 +569,13 @@ func (u *udpTransport) udpContext() context.Context {
 	return ctx
 }
 
-func (u *udpTransport) setSrflxAlt(c *proto.Candidate) {
+func (u *udpTransport) setSrflxAlt(c *link.Candidate) {
 	u.udpMu.Lock()
 	u.srflxAlt = c
 	u.udpMu.Unlock()
 }
 
-func (u *udpTransport) getSrflxAlt() *proto.Candidate {
+func (u *udpTransport) getSrflxAlt() *link.Candidate {
 	u.udpMu.RLock()
 	c := u.srflxAlt
 	u.udpMu.RUnlock()
@@ -609,28 +607,28 @@ func (u *udpTransport) readNonQUIC(ctx context.Context, tr *quic.Transport, stun
 			return
 		}
 		b := buf[:n]
-		if et, vni, ok := proto.ParseGeneveHeader(b); ok {
+		if et, vni, ok := link.ParseGeneveHeader(b); ok {
 			switch et {
-			case proto.GeneveProtoControl:
+			case link.GeneveProtoControl:
 				if geneveBinder != nil {
-					geneveBinder.HandleControl(vni, addr, b[proto.GeneveHeaderLen:])
+					geneveBinder.HandleControl(vni, addr, b[link.GeneveHeaderLen:])
 				}
-			case proto.GeneveProtoQUIC:
+			case link.GeneveProtoQUIC:
 				if genevePC != nil {
 					if ap, ok := geneve.UDPAddrPort(addr); ok {
-						genevePC.Deliver(vni, ap, b[proto.GeneveHeaderLen:])
+						genevePC.Deliver(vni, ap, b[link.GeneveHeaderLen:])
 					}
 				}
 			}
 			continue
 		}
-		if proto.IsPunchProbe(b) {
-			tok := proto.PunchToken(b)
+		if link.IsPunchProbe(b) {
+			tok := link.PunchToken(b)
 			if tok == "" || waiter == nil || !waiter.signalPunch(tok, addr) {
 				continue
 			}
-			if proto.PunchKind(b) == proto.PunchKindPing {
-				_, _ = tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, tok), addr)
+			if link.PunchKind(b) == link.PunchKindPing {
+				_, _ = tr.WriteTo(link.EncodePunchProbe(link.PunchKindPong, tok), addr)
 			}
 			continue
 		}
@@ -678,7 +676,7 @@ func (u *udpTransport) hasLocalIPv6() bool {
 // unicast IPv6 requires hasRoutedPublicIPv6(); ULA (fc00::/7) requires a
 // matching local subnet via netiface.SameSubnet (or the hasLocalV6 test seam
 // when set); other local/link-local IPv6 requires hasLocalIPv6().
-func (u *udpTransport) canRouteCandidate(c proto.Candidate) bool {
+func (u *udpTransport) canRouteCandidate(c link.Candidate) bool {
 	ip, err := netip.ParseAddr(c.Host)
 	if err != nil {
 		return true
@@ -705,7 +703,7 @@ func (u *udpTransport) canRouteCandidate(c proto.Candidate) bool {
 
 // filterRoutableCandidates drops candidates the local host cannot route (e.g.
 // IPv6 candidates on an IPv4-only host) while preserving input order.
-func (u *udpTransport) filterRoutableCandidates(cands []proto.Candidate) []proto.Candidate {
+func (u *udpTransport) filterRoutableCandidates(cands []link.Candidate) []link.Candidate {
 	if u.hasPublicV6 == nil && u.hasLocalV6 == nil {
 		return cand.FilterRoutableLocal(cands)
 	}
@@ -719,7 +717,7 @@ func disabledStun(s string) bool { return s == "" || s == "off" }
 // transport's STUN ChanConn. It returns the raw DualNATResult along with the
 // derived IPv4 and IPv6 srflx candidates, and retains any symmetric secondary
 // mapping on u so callerCandidates can advertise the stride pair.
-func (u *udpTransport) detectSTUNDual(ctx context.Context, primary string, secondaries []string, timeout, v6Grace time.Duration) (stun.DualNATResult, *proto.Candidate, *proto.Candidate, error) {
+func (u *udpTransport) detectSTUNDual(ctx context.Context, primary string, secondaries []string, timeout, v6Grace time.Duration) (stun.DualNATResult, *link.Candidate, *link.Candidate, error) {
 	u.setSrflxAlt(nil)
 	stunPC := u.stunChanConn()
 	if stunPC == nil {
@@ -742,7 +740,7 @@ func (u *udpTransport) detectSTUNDual(ctx context.Context, primary string, secon
 // detectSTUNV6 runs an IPv6-only STUN probe (used on warm natcache hits where
 // IPv4 STUN is skipped). Returns nil when IPv6 is unavailable, resolution
 // fails, or the probe times out.
-func (u *udpTransport) detectSTUNV6(ctx context.Context, primary string, secondaries []string, timeout time.Duration) *proto.Candidate {
+func (u *udpTransport) detectSTUNV6(ctx context.Context, primary string, secondaries []string, timeout time.Duration) *link.Candidate {
 	stunPC := u.stunChanConn()
 	if !u.hasRoutedPublicIPv6() || stunPC == nil {
 		return nil
@@ -762,7 +760,7 @@ func (u *udpTransport) detectSTUNV6(ctx context.Context, primary string, seconda
 
 // v6Candidate turns an IPv6 STUN mapping into a caller srflx candidate, or nil
 // when the mapping is invalid or not a globally routable IPv6 address.
-func v6Candidate(mapped netip.AddrPort) *proto.Candidate {
+func v6Candidate(mapped netip.AddrPort) *link.Candidate {
 	if !mapped.IsValid() {
 		return nil
 	}
@@ -770,14 +768,14 @@ func v6Candidate(mapped netip.AddrPort) *proto.Candidate {
 	if !ip.Is6() || !netiface.IsPublic(ip) {
 		return nil
 	}
-	return &proto.Candidate{Type: "srflx", Host: ip.String(), Port: int(mapped.Port())}
+	return &link.Candidate{Type: "srflx", Host: ip.String(), Port: int(mapped.Port())}
 }
 
 // natCandidate turns a NAT verdict into the srflx candidate the caller offers
 // the node, or nil when no usable mapping was learned (no effective mapping,
 // or a symmetric NAT without a second same-host mapping to form a port-stride
 // pair).
-func natCandidate(res stun.NATResult) *proto.Candidate {
+func natCandidate(res stun.NATResult) *link.Candidate {
 	mapped := res.EffectiveMapped()
 	if !mapped.IsValid() {
 		return nil
@@ -785,19 +783,19 @@ func natCandidate(res stun.NATResult) *proto.Candidate {
 	if res.Class == stun.NATSymmetric && !symmetricStridePair(res) {
 		return nil
 	}
-	return &proto.Candidate{Type: "srflx", Host: mapped.Addr().Unmap().String(), Port: int(mapped.Port())}
+	return &link.Candidate{Type: "srflx", Host: mapped.Addr().Unmap().String(), Port: int(mapped.Port())}
 }
 
 // natAltCandidate returns the secondary dual-STUN mapping for a symmetric NAT
 // when both mappings share the same IP and differ in port, so the node can
 // predict the caller's next NAT port allocation. Returns nil for cone,
 // split-exit, or single-mapping results.
-func natAltCandidate(res stun.NATResult) *proto.Candidate {
+func natAltCandidate(res stun.NATResult) *link.Candidate {
 	if res.Class != stun.NATSymmetric || !symmetricStridePair(res) {
 		return nil
 	}
-	return &proto.Candidate{
-		Type: proto.CandidateSRFLXAlt,
+	return &link.Candidate{
+		Type: link.CandidateSRFLXAlt,
 		Host: res.Mapped2.Addr().Unmap().String(),
 		Port: int(res.Mapped2.Port()),
 	}
@@ -820,14 +818,14 @@ func symmetricStridePair(res stun.NATResult) bool {
 // symmetric srflx-alt companion, and IPv6, when known) and its host addresses,
 // all on the shared socket's port, deduplicated by (Host, Port) with srflx
 // preferred over host.
-func (u *udpTransport) callerCandidates(srflx, srflx6 *proto.Candidate) []proto.Candidate {
+func (u *udpTransport) callerCandidates(srflx, srflx6 *link.Candidate) []link.Candidate {
 	port := 0
 	if pc := u.packetConn(); pc != nil {
 		if ua, ok := pc.LocalAddr().(*net.UDPAddr); ok {
 			port = ua.Port
 		}
 	}
-	var out []proto.Candidate
+	var out []link.Candidate
 	if srflx != nil {
 		out = append(out, *srflx)
 		if alt := u.getSrflxAlt(); alt != nil && alt.Host == srflx.Host && alt.Port != srflx.Port {
@@ -838,7 +836,7 @@ func (u *udpTransport) callerCandidates(srflx, srflx6 *proto.Candidate) []proto.
 		out = append(out, *srflx6)
 	}
 	for _, a := range netiface.List() {
-		out = append(out, proto.Candidate{Type: "host", Host: a.IP.String(), Port: port})
+		out = append(out, link.Candidate{Type: "host", Host: a.IP.String(), Port: port})
 	}
 	return dedupeCandidates(out)
 }
@@ -887,7 +885,7 @@ func (u *udpTransport) dialRelayQUIC(ctx context.Context, addr geneve.Addr, tlsx
 // spray sends punch probes at cands for dur, so the caller's own NAT pinhole
 // opens while the peer does the same. Used for WAN candidates and in-room peer
 // relays.
-func (u *udpTransport) spray(ctx context.Context, cands []proto.Candidate, token string, dur time.Duration) {
+func (u *udpTransport) spray(ctx context.Context, cands []link.Candidate, token string, dur time.Duration) {
 	cands = u.filterRoutableCandidates(cands)
 	tr := u.quicTransport()
 	if u.packetConn() == nil || tr == nil || len(cands) == 0 {
@@ -902,7 +900,7 @@ func (u *udpTransport) spray(ctx context.Context, cands []proto.Candidate, token
 	if len(addrs) == 0 {
 		return
 	}
-	pkt := proto.EncodePunchProbe(proto.PunchKindPing, token)
+	pkt := link.EncodePunchProbe(link.PunchKindPing, token)
 	go func() {
 		fire := func() {
 			for _, a := range addrs {

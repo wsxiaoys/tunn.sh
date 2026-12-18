@@ -12,8 +12,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 func TestHappyEyeballs_MixedFamilyStaggersIPv4(t *testing.T) {
@@ -47,7 +46,7 @@ func TestHappyEyeballs_MixedFamilyStaggersIPv4(t *testing.T) {
 				return nil, errors.New("probe done")
 			}
 
-			cands := []proto.Candidate{
+			cands := []link.Candidate{
 				{Type: "host", Host: "2001:db8::1", Port: 4433},
 				{Type: "host", Host: "198.51.100.1", Port: 4433},
 			}
@@ -120,7 +119,7 @@ func TestHappyEyeballs_FastIPv6FailureCancelsStagger(t *testing.T) {
 				return nil, errors.New("probe done")
 			}
 
-			cands := []proto.Candidate{
+			cands := []link.Candidate{
 				{Type: "host", Host: "2001:db8::2", Port: 4433},
 				{Type: "host", Host: "198.51.100.2", Port: 4433},
 			}
@@ -173,7 +172,7 @@ func TestHappyEyeballs_IPv4OnlyZeroStagger(t *testing.T) {
 				return nil, errors.New("probe done")
 			}
 
-			cands := []proto.Candidate{
+			cands := []link.Candidate{
 				{Type: "host", Host: "198.51.100.3", Port: 4433},
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -3,7 +3,6 @@ package dial
 import (
 	"context"
 	"net/netip"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -38,8 +37,8 @@ func TestNatCacheSplitExitRetainsMappingAndProbesBoth(t *testing.T) {
 		t.Fatalf("validNatCacheClass(%q) = false, want true", natCacheSplit)
 	}
 
-	cachePath := filepath.Join(t.TempDir(), "nat.json")
-	cache := &natCache{path: cachePath}
+	cacheStore := newMemCacheStore()
+	cache := &natCache{store: cacheStore}
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
 	key := natKey(t, primary.addr.String(), secondary.addr.String())
@@ -58,7 +57,7 @@ func TestNatCacheSplitExitRetainsMappingAndProbesBoth(t *testing.T) {
 
 	// Warm hit on natCacheSplit must keep probing BOTH primary and secondary,
 	// return a usable srflx, and report symmetric == false.
-	r := newCacheRunner(t, cachePath, primary.addr.String(), secondary.addr.String())
+	r := newCacheRunner(t, cacheStore, primary.addr.String(), secondary.addr.String())
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	srflx, _, sym := r.gatherStunDual(ctx)

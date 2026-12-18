@@ -8,8 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/natlab"
 	"tunn.sh/internal/x/stun"
 )
@@ -89,7 +88,7 @@ func TestHandleProbeLearnsPrflxAndReachesBack(t *testing.T) {
 
 	// Caller punches with no advertised candidates (or stale/proxy ones); its
 	// real UDP socket is only revealed when its punch ping reaches the node.
-	resp := punch(t, srv, proto.PunchReq{Token: "prflx-1"})
+	resp := punch(t, srv, link.PunchReq{Token: "prflx-1"})
 	if !resp.OK {
 		t.Fatalf("punch refused: %+v", resp)
 	}
@@ -101,7 +100,7 @@ func TestHandleProbeLearnsPrflxAndReachesBack(t *testing.T) {
 	defer caller.Close()
 	cport := caller.LocalAddr().(*net.UDPAddr).Port
 
-	pingPkt := proto.EncodePunchProbe(proto.PunchKindPing, "prflx-1")
+	pingPkt := link.EncodePunchProbe(link.PunchKindPing, "prflx-1")
 
 	// Caller must receive both the immediate pong and at least one spray ping
 	// reaching back to its observed socket address. The probe is re-sent on a
@@ -127,18 +126,18 @@ func TestHandleProbeLearnsPrflxAndReachesBack(t *testing.T) {
 			}
 			t.Fatalf("waiting for pong+ping on observed addr (sawPong=%v sawPing=%v): %v", sawPong, sawPing, err)
 		}
-		if !proto.IsPunchProbe(buf[:n]) || proto.PunchToken(buf[:n]) != "prflx-1" {
+		if !link.IsPunchProbe(buf[:n]) || link.PunchToken(buf[:n]) != "prflx-1" {
 			continue
 		}
-		switch proto.PunchKind(buf[:n]) {
-		case proto.PunchKindPong:
+		switch link.PunchKind(buf[:n]) {
+		case link.PunchKindPong:
 			sawPong = true
-		case proto.PunchKindPing:
+		case link.PunchKindPing:
 			sawPing = true
 		}
 	}
 
-	readPrflx := func(tok string) (proto.Candidate, bool) {
+	readPrflx := func(tok string) (link.Candidate, bool) {
 		return dl.punch.getPrflx(tok)
 	}
 
@@ -158,7 +157,7 @@ func TestHandleProbeLearnsPrflxAndReachesBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	if _, err := other.WriteToUDP(proto.EncodePunchProbe(proto.PunchKindPing, "prflx-1"), nodeAddr); err != nil {
+	if _, err := other.WriteToUDP(link.EncodePunchProbe(link.PunchKindPing, "prflx-1"), nodeAddr); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, time.Second, "spray for token prflx-1 to deregister", func() bool {
@@ -175,10 +174,10 @@ func TestHandleProbeLearnsPrflxAndReachesBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stranger.Close()
-	if _, err := stranger.WriteToUDP(proto.EncodePunchProbe(proto.PunchKindPing, "unknown-tok"), nodeAddr); err != nil {
+	if _, err := stranger.WriteToUDP(link.EncodePunchProbe(link.PunchKindPing, "unknown-tok"), nodeAddr); err != nil {
 		t.Fatal(err)
 	}
-	oversized := proto.EncodePunchProbe(proto.PunchKindPing, strings.Repeat("a", punchTokenMax+8))
+	oversized := link.EncodePunchProbe(link.PunchKindPing, strings.Repeat("a", punchTokenMax+8))
 	if _, err := stranger.WriteToUDP(oversized, nodeAddr); err != nil {
 		t.Fatal(err)
 	}

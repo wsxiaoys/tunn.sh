@@ -6,16 +6,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
-	"tunn.sh/internal/env"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
+
+const natCacheNamespace = "nat"
 
 // natCacheTTL is how long a cached NAT classification stays valid. It is short
 // on purpose: the cache key already changes with the local interfaces (so a
@@ -28,24 +27,13 @@ const natCacheTTL = 60 * time.Second
 // stun.NAT* vocabulary because they exist to choose the *next* probe's shape:
 //
 //   - "cone" / "primary_only": a repeat dial queries the primary STUN server
-//     only. The primary still yields the new socket's fresh srflx port, while
-//     the secondary — the one that stalled or timed out — is skipped entirely.
-//     "cone" is a proven endpoint-independent mapping; "primary_only" is a
-//     primary that answered while the secondary stayed silent (the common
-//     China home-Wi-Fi case where stun.cloudflare.com drops UDP).
-//   - "split": a repeat dial still queries both STUN servers (a split-tunnel
-//     routing rule can change independently of interfaces) while retaining the
-//     primary mapping and never degrading to symmetric.
-//   - "blocked": a repeat dial skips IPv4 STUN completely — no packets and no
-//     wait — because no mapping is obtainable.
-//   - "symmetric": a repeat dial still queries both STUN servers, because a
-//     symmetric caller's port-stride pair (p1, p2) is per-socket and must be
-//     re-learned for the node to predict the caller's next NAT port.
+//     only.
+//   - "split": a repeat dial still queries both STUN servers while retaining
+//     the primary mapping and never degrading to symmetric.
+//   - "blocked": a repeat dial skips IPv4 STUN completely.
+//   - "symmetric": a repeat dial still queries both STUN servers.
 //
-// Hairpinning failure is tracked orthogonally via natCacheEntry.NoHairpin so
-// recording a non-hairpinning NAT never clobbers the underlying NAT class
-// (e.g. "split" keeps probing secondaries while skipping same-public-IPv4 WAN
-// punches).
+// Hairpinning failure is tracked orthogonally via natCacheEntry.NoHairpin.
 const (
 	natCacheCone        = "cone"
 	natCachePrimaryOnly = "primary_only"
@@ -54,61 +42,46 @@ const (
 	natCacheBlocked     = "blocked"
 )
 
-// hairpinProbeTimeout bounds the non-blocking UDP hairpinning self-probe. A
-// hairpinning router reflects the packet in a few milliseconds; silence past
-// this window records NoHairpin on the network key's cache entry.
+// hairpinProbeTimeout bounds the non-blocking UDP hairpinning self-probe.
 const hairpinProbeTimeout = 300 * time.Millisecond
 
 // natCacheEntry is one cached classification: the class, whether the NAT failed
-// the hairpinning self-probe, and when it was written (Unix nanoseconds), so a
-// stale entry is ignored and overwritten on the next probe.
+// the hairpinning self-probe, and when it was written (Unix nanoseconds).
 type natCacheEntry struct {
 	Class     string `json:"class"`
 	NoHairpin bool   `json:"no_hairpin,omitempty"`
 	UpdatedAt int64  `json:"updated_at"`
 }
 
-// natCacheFile is the on-disk shape: a map from cache key to entry, so several
-// networks (interface fingerprints) coexist without clobbering each other.
+// natCacheFile is the serialized shape: a map from cache key to entry, so
+// several networks (interface fingerprints) coexist without clobbering each
+// other.
 type natCacheFile struct {
 	Entries map[string]natCacheEntry `json:"entries"`
 }
 
-// natCache is a best-effort store of NAT classifications that outlives one
-// short-lived `tunn dial` (ProxyCommand) process, keyed by (interface
-// fingerprint, primary, secondary). Every operation is failure-tolerant: a
-// missing, unreadable or corrupt file degrades to an empty cache, and a failed
-// write is ignored, so the cache can never break `tunn dial`.
+// natCache is a best-effort store of NAT classifications keyed by (interface
+// fingerprint, primary, secondary).
 type natCache struct {
-	path string
+	store link.CacheStore
 }
 
 // natCache returns the cache this runner should consult, or nil when caching is
-// disabled. It is disabled when TUNN_NAT_CACHE is false (0/false/no/off), when
-// the path cannot be resolved, or when the runner uses an injected socket (a
-// test) without an explicit Config.NATCachePath — so the existing unit tests
-// never touch the user's real cache, while production and explicitly-configured
-// tests do. Without an override the file lands under Config.CacheDir (else
-// env.CacheDir()), so every client artifact shares one cache directory.
+// disabled or no CacheStore is configured.
 func (r *runner) natCache() *natCache {
-	if !env.Bool("TUNN_NAT_CACHE", true) {
+	if r.cfg.DisableNATCache || r.cfg.Cache == nil {
 		return nil
 	}
-	path := r.cfg.NATCachePath
-	if path == "" {
-		if r.cfg.newSocket != nil {
-			return nil
-		}
-		if _, ok := r.packetConn().(*net.UDPConn); !ok {
-			return nil
-		}
-		dir := r.cfg.CacheDir
-		if dir == "" {
-			dir = env.CacheDir()
-		}
-		path = filepath.Join(dir, "nat.json")
+	return &natCache{store: r.cfg.Cache}
+}
+
+// natFingerprint returns the interface fingerprint for NAT cache keying, using
+// Config.NetMonitor when configured and falling back to netiface.ListMonitor().
+func (r *runner) natFingerprint() string {
+	if r != nil && r.cfg.NetMonitor != nil {
+		return r.cfg.NetMonitor.Fingerprint()
 	}
-	return &natCache{path: path}
+	return ifaceFingerprint()
 }
 
 // get returns the valid (unexpired, known-class) entry for key. A clock that
@@ -126,25 +99,22 @@ func (c *natCache) get(key string, now time.Time) (natCacheEntry, bool) {
 	return e, true
 }
 
-// put records class for key, preserving the file's other entries. It writes a
-// temp file in the same directory and renames it over the target (atomic on
-// every supported platform) with 0600 perms. Any error is swallowed: the cache
-// is an optimization, never a dependency.
+// put records class for key, preserving other entries.
 func (c *natCache) put(key, class string) {
 	c.putEntry(key, natCacheEntry{Class: class})
 }
 
-// putEntry records e for key with a fresh UpdatedAt timestamp, preserving the
-// file's other entries.
+// putEntry records e for key with a fresh UpdatedAt timestamp, preserving other
+// entries.
 func (c *natCache) putEntry(key string, e natCacheEntry) {
-	withCacheLock(c.path, func() {
-		f := c.load()
-		if f.Entries == nil {
-			f.Entries = map[string]natCacheEntry{}
-		}
+	if c == nil || c.store == nil {
+		return
+	}
+	_ = c.store.Update(natCacheNamespace, func(cur []byte) ([]byte, error) {
+		f := decodeNatCacheFile(cur)
 		e.UpdatedAt = time.Now().UnixNano()
 		f.Entries[key] = e
-		c.writeLocked(f)
+		return json.Marshal(f)
 	})
 }
 
@@ -152,60 +122,48 @@ func (c *natCache) putEntry(key string, e natCacheEntry) {
 // entry without overwriting its NAT Class. If no unexpired valid entry exists
 // for key, it is a no-op (never resurrecting an expired entry).
 func (c *natCache) markNoHairpin(key string) {
-	withCacheLock(c.path, func() {
-		f := c.load()
+	if c == nil || c.store == nil {
+		return
+	}
+	_ = c.store.Update(natCacheNamespace, func(cur []byte) ([]byte, error) {
+		f := decodeNatCacheFile(cur)
 		e, ok := f.Entries[key]
 		n := time.Now().UnixNano()
 		if !ok || !validNatCacheClass(e.Class) || e.UpdatedAt > n || n-e.UpdatedAt >= int64(natCacheTTL) {
-			return
+			return nil, nil
 		}
 		e.NoHairpin = true
 		e.UpdatedAt = n
 		f.Entries[key] = e
-		c.writeLocked(f)
+		return json.Marshal(f)
 	})
 }
 
-func (c *natCache) writeLocked(f natCacheFile) {
-	b, err := json.Marshal(f)
-	if err != nil {
-		return
+func decodeNatCacheFile(b []byte) natCacheFile {
+	f := natCacheFile{Entries: map[string]natCacheEntry{}}
+	if len(b) == 0 {
+		return f
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(c.path), "nat-*.tmp")
-	if err != nil {
-		return
-	}
-	name := tmp.Name()
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(name)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(name)
-		return
-	}
-	_ = os.Chmod(name, 0o600)
-	if err := os.Rename(name, c.path); err != nil {
-		_ = os.Remove(name)
-	}
-}
-
-// load reads the cache file, returning an empty cache when it is missing,
-// unreadable or corrupt.
-func (c *natCache) load() natCacheFile {
-	b, err := os.ReadFile(c.path)
-	if err != nil {
-		return natCacheFile{}
-	}
-	var f natCacheFile
 	if err := json.Unmarshal(b, &f); err != nil {
-		return natCacheFile{}
+		return natCacheFile{Entries: map[string]natCacheEntry{}}
 	}
 	if f.Entries == nil {
 		f.Entries = map[string]natCacheEntry{}
 	}
 	return f
+}
+
+// load reads the cache blob, returning an empty cache when it is missing,
+// unreadable or corrupt.
+func (c *natCache) load() natCacheFile {
+	if c == nil || c.store == nil {
+		return natCacheFile{Entries: map[string]natCacheEntry{}}
+	}
+	b, err := c.store.Load(natCacheNamespace)
+	if err != nil {
+		return natCacheFile{Entries: map[string]natCacheEntry{}}
+	}
+	return decodeNatCacheFile(b)
 }
 
 // validNatCacheClass reports whether s is a class the cache may serve.
@@ -219,10 +177,7 @@ func validNatCacheClass(s string) bool {
 
 // ifaceFingerprint is a canonical, order-independent digest of the host's
 // local unicast addresses: the sorted "ip/prefix" set (see netiface.ListMonitor,
-// which retains CGNAT 100.64.0.0/10 cellular/VPN interfaces). Switching Wi-Fi ↔
-// 5G or bringing up a VPN changes it, so the NAT cache key changes with it and
-// a repeat dial probes fresh rather than trusting a classification learned on
-// another link.
+// which retains CGNAT 100.64.0.0/10 cellular/VPN interfaces).
 func ifaceFingerprint() string {
 	addrs := netiface.ListMonitor()
 	parts := make([]string, 0, len(addrs))
@@ -242,9 +197,8 @@ func natCacheKey(fp, primary, secondary string) string {
 
 // probeAndCacheHairpin runs a bounded, best-effort hairpinning self-probe from
 // the main UDP transport against our own IPv4 srflx and marks NoHairpin on
-// key's cache entry when no reply arrives. A canceled context or socket error
-// is simply a miss and never blocks or breaks `tunn dial`.
-func (r *runner) probeAndCacheHairpin(ctx context.Context, cache *natCache, key string, srflx *proto.Candidate) {
+// key's cache entry when no reply arrives.
+func (r *runner) probeAndCacheHairpin(ctx context.Context, cache *natCache, key string, srflx *link.Candidate) {
 	if cache == nil || srflx == nil || srflx.Host == "" || srflx.Port <= 0 || isIPv6Candidate(*srflx) {
 		return
 	}
@@ -263,9 +217,7 @@ func (r *runner) probeAndCacheHairpin(ctx context.Context, cache *natCache, key 
 	ch := r.watchPunch(tok)
 	defer r.unwatchPunch(tok)
 
-	// Send the Ping from the MAIN socket to its own srflx. If the NAT hairpins,
-	// readNonQUIC sees our own watched Ping and signals ch.
-	if _, err := tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPing, tok), &net.UDPAddr{IP: ip, Port: srflx.Port}); err != nil {
+	if _, err := tr.WriteTo(link.EncodePunchProbe(link.PunchKindPing, tok), &net.UDPAddr{IP: ip, Port: srflx.Port}); err != nil {
 		return
 	}
 	timer := time.NewTimer(hairpinProbeTimeout)
@@ -281,14 +233,12 @@ func (r *runner) probeAndCacheHairpin(ctx context.Context, cache *natCache, key 
 }
 
 // filterHairpinCandidates drops IPv4 srflx candidates that share the caller's
-// own public IPv4 address when the NAT is known not to hairpin. Same-public-IP
-// WAN punches cannot loop back through a non-hairpinning NAT, so skipping them
-// avoids burning wanWindow on futile probes when AP isolation blocks the LAN.
-func filterHairpinCandidates(cands []proto.Candidate, srflx *proto.Candidate, noHairpin bool) []proto.Candidate {
+// own public IPv4 address when the NAT is known not to hairpin.
+func filterHairpinCandidates(cands []link.Candidate, srflx *link.Candidate, noHairpin bool) []link.Candidate {
 	if !noHairpin || srflx == nil || srflx.Host == "" {
 		return cands
 	}
-	out := make([]proto.Candidate, 0, len(cands))
+	out := make([]link.Candidate, 0, len(cands))
 	for _, c := range cands {
 		if c.Type == "srflx" && !isIPv6Candidate(c) && c.Host == srflx.Host {
 			continue

@@ -8,8 +8,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/geneve"
 	"tunn.sh/internal/x/netiface"
 )
@@ -31,15 +30,15 @@ func TestUsableCandidatesSkipsUnroutableIPv6BeforeCap(t *testing.T) {
 
 	// Put more than maxPunchCandidates unroutable IPv6 entries ahead of
 	// routable candidates so we verify routability filtering runs before cap.
-	in := make([]proto.Candidate, 0, maxPunchCandidates+4)
+	in := make([]link.Candidate, 0, maxPunchCandidates+4)
 	for i := 1; i <= maxPunchCandidates; i++ {
-		in = append(in, proto.Candidate{Type: "host", Host: "2001:db8::1", Port: 40000 + i})
+		in = append(in, link.Candidate{Type: "host", Host: "2001:db8::1", Port: 40000 + i})
 	}
 	in = append(in,
-		proto.Candidate{Type: "host", Host: "fd00:2::99", Port: 41000},   // foreign ULA: drop
-		proto.Candidate{Type: "host", Host: "fd00:1::99", Port: 41001},   // matching ULA: keep
-		proto.Candidate{Type: "host", Host: "::1", Port: 41002},          // loopback v6: keep
-		proto.Candidate{Type: "srflx", Host: "203.0.113.5", Port: 41003}, // IPv4: keep
+		link.Candidate{Type: "host", Host: "fd00:2::99", Port: 41000},   // foreign ULA: drop
+		link.Candidate{Type: "host", Host: "fd00:1::99", Port: 41001},   // matching ULA: keep
+		link.Candidate{Type: "host", Host: "::1", Port: 41002},          // loopback v6: keep
+		link.Candidate{Type: "srflx", Host: "203.0.113.5", Port: 41003}, // IPv4: keep
 	)
 
 	got := usableCandidates(in)
@@ -133,7 +132,7 @@ func TestSpraySynthesizesNAT64AndSkipsUnroutableIPv6(t *testing.T) {
 		}
 		defer close(dl.closed)
 
-		stop := dl.startSpray("tok-nat64", []proto.Candidate{
+		stop := dl.startSpray("tok-nat64", []link.Candidate{
 			{Type: "srflx", Host: "203.0.113.5", Port: 51234},
 			{Type: "host", Host: "192.168.1.5", Port: 41234},
 			{Type: "host", Host: "fd00:99::1", Port: 41234},
@@ -199,7 +198,7 @@ func TestSpraySynthesizesNAT64AndSkipsUnroutableIPv6(t *testing.T) {
 		}
 		defer close(dl.closed)
 
-		stop := dl.startSpray("tok-v4only", []proto.Candidate{
+		stop := dl.startSpray("tok-v4only", []link.Candidate{
 			{Type: "srflx", Host: "2001:db8::99", Port: 4433},
 			{Type: "host", Host: "fd00:99::1", Port: 4433},
 			{Type: "srflx", Host: "203.0.113.5", Port: 51234},
@@ -267,12 +266,12 @@ func TestBindRelaySynthesizesNAT64AndSkipsUnroutableIPv6(t *testing.T) {
 			geneveBinder: binder,
 			closed:       closed,
 		}
-		dl.bindRelay(proto.RelayControl{
+		dl.bindRelay(link.RelayControl{
 			Role:           "target",
 			VNI:            42,
 			Token:          "bind-tok-nat64",
 			BindLifetimeMs: 2000,
-			RelayCands: []proto.Candidate{
+			RelayCands: []link.Candidate{
 				{Type: "srflx", Host: "203.0.113.5", Port: 51234},
 				{Type: "host", Host: "192.168.1.5", Port: 41234},
 				{Type: "host", Host: "fd00:99::1", Port: 41234},
@@ -328,12 +327,12 @@ func TestBindRelaySynthesizesNAT64AndSkipsUnroutableIPv6(t *testing.T) {
 			geneveBinder: binder,
 			closed:       closed,
 		}
-		dl.bindRelay(proto.RelayControl{
+		dl.bindRelay(link.RelayControl{
 			Role:           "target",
 			VNI:            43,
 			Token:          "bind-tok-v4only",
 			BindLifetimeMs: 2000,
-			RelayCands: []proto.Candidate{
+			RelayCands: []link.Candidate{
 				{Type: "srflx", Host: "2001:db8::99", Port: 4433},
 				{Type: "host", Host: "fd00:99::1", Port: 4433},
 				{Type: "srflx", Host: "203.0.113.5", Port: 51234},

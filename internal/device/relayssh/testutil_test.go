@@ -17,9 +17,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/proto"
-	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link"
 )
 
 // eventually polls cond until it returns true or timeout elapses, using a
@@ -252,16 +250,16 @@ func startTestNode(t *testing.T, key ed25519.PrivateKey, token string, backend f
 	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 	v3 := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{link.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 	}
 	tlsConf := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{link.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 			if token != "" {
-				tok, _, ok := proto.ParseDirectSNI(h.ServerName)
+				tok, _, ok := link.ParseDirectSNI(h.ServerName)
 				if !ok || tok != token {
 					return nil, errors.New("sim: bad token")
 				}
@@ -319,10 +317,10 @@ func (c *testQUICStreamConn) SetDeadline(t time.Time) error      { return c.st.S
 func (c *testQUICStreamConn) SetReadDeadline(t time.Time) error  { return c.st.SetReadDeadline(t) }
 func (c *testQUICStreamConn) SetWriteDeadline(t time.Time) error { return c.st.SetWriteDeadline(t) }
 
-// transportConn adapts dial.Duplex to net.Conn for channelPipe / resume tests.
-type transportConn struct{ d dial.Duplex }
+// transportConn adapts link.Duplex to net.Conn for channelPipe / resume tests.
+type transportConn struct{ d link.Duplex }
 
-func newTransportConn(d dial.Duplex) *transportConn { return &transportConn{d: d} }
+func newTransportConn(d link.Duplex) *transportConn { return &transportConn{d: d} }
 
 func (c *transportConn) Read(b []byte) (int, error)  { return c.d.Read(b) }
 func (c *transportConn) Write(b []byte) (int, error) { return c.d.Write(b) }

@@ -2,14 +2,10 @@ package dial
 
 import (
 	"context"
-	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
-	"tunn.sh/internal/env"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/mdns"
 )
 
@@ -31,34 +27,12 @@ func (r *runner) mdnsTimeout() time.Duration {
 }
 
 // mdnsRoom returns the room ID to use for passive mDNS LAN discovery, or ""
-// when mDNS is disabled (TUNN_MDNS=false) or no room is known. Precedence:
-// Config.Room → TUNN_ROOM env → $StateDir/daemon.json ("room" field).
+// when mDNS is disabled or no room is configured.
 func (r *runner) mdnsRoom() string {
-	if !env.Bool("TUNN_MDNS", true) {
+	if r.cfg.DisableMDNS {
 		return ""
 	}
-	if room := strings.TrimSpace(r.cfg.Room); room != "" {
-		return room
-	}
-	if room := strings.TrimSpace(os.Getenv("TUNN_ROOM")); room != "" {
-		return room
-	}
-	// Avoid reading host-global state in isolated unit tests that inject a
-	// socket without setting Room or mdnsTransports.
-	if r.cfg.StateDir == "" || (r.cfg.newSocket != nil && len(r.cfg.mdnsTransports) == 0) {
-		return ""
-	}
-	b, err := os.ReadFile(filepath.Join(r.cfg.StateDir, "daemon.json"))
-	if err != nil {
-		return ""
-	}
-	var st struct {
-		Room string `json:"room"`
-	}
-	if err := json.Unmarshal(b, &st); err != nil {
-		return ""
-	}
-	return strings.TrimSpace(st.Room)
+	return strings.TrimSpace(r.cfg.Room)
 }
 
 // discoverMDNS passively listens on the LAN multicast group (Advertise: false)
@@ -98,9 +72,9 @@ func (r *runner) discoverMDNS(ctx context.Context, room string) (peer, bool) {
 	if !ok {
 		return peer{}, false
 	}
-	cands := make([]proto.Candidate, 0, len(found.Addrs))
+	cands := make([]link.Candidate, 0, len(found.Addrs))
 	for _, ip := range found.Addrs {
-		cands = append(cands, proto.Candidate{
+		cands = append(cands, link.Candidate{
 			Type: "host",
 			Host: ip.Unmap().String(),
 			Port: int(found.Port),
@@ -125,8 +99,8 @@ func (r *runner) mdnsDirectRace(ctx context.Context, p peer) *winner {
 		return nil
 	}
 	var flags byte
-	if p.resume && env.Bool("TUNN_RESUME", true) {
-		flags = proto.DirectFlagResume
+	if p.resume && !r.cfg.DisableResume {
+		flags = link.DirectFlagResume
 	}
 	tlsx := r.directTLS(p.hostPub, p.token, flags)
 	cands := orderCandidates(p.cands)
@@ -134,7 +108,7 @@ func (r *runner) mdnsDirectRace(ctx context.Context, p peer) *winner {
 	defer cancel()
 	ch := make(chan *winner, len(cands))
 	for _, c := range cands {
-		go func(c proto.Candidate) {
+		go func(c link.Candidate) {
 			cctx, ccancel := context.WithTimeout(rctx, lanDialTimeout)
 			defer ccancel()
 			w, err := r.dialWinner(cctx, c, "direct", p.token, tlsx, nil, false)

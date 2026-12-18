@@ -9,9 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/resume"
 )
 
@@ -227,13 +225,13 @@ func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
 	go func() {
 		done <- Run(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
+			StunPrimary: "off",
+			Stdin:       pr, Stdout: out, Log: io.Discard,
 			HeadStart:       10 * time.Millisecond,
 			UpgradeDelay:    time.Hour,
 			Probe:           probeCh,
 			newSocket:       newSocket,
-			learnPeer:       func(context.Context) (peer, error) { return peer{resume: true, cands: []proto.Candidate{}}, nil },
+			learnPeer:       func(context.Context) (peer, error) { return peer{resume: true, cands: []link.Candidate{}}, nil },
 			startRelayFn:    startRelay,
 			onActiveMigrate: func(bool) { migrated.Add(1) },
 		})
@@ -515,7 +513,7 @@ func TestB3RaceMuContentionReleasesPathAction(t *testing.T) {
 	var pc pathController
 	pc.initFP("wifi-1")
 	pc.setPathTier(pathDirect)
-	dec1 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: netmon.ReasonIface, fp: "wifi-2", at: t0}, cfg)
+	dec1 := pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: link.NetChangeIface, fp: "wifi-2", at: t0}, cfg)
 	if !dec1.tryMigrate || dec1.epoch != 1 {
 		t.Fatalf("dec1 = %+v, want tryMigrate=true epoch=1", dec1)
 	}
@@ -543,7 +541,7 @@ func TestB3RaceMuContentionReleasesPathAction(t *testing.T) {
 	r.raceMu.Lock()
 	r.handleRoamEvent(ctx, cl, roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonIface,
+		kind:   link.NetChangeIface,
 		fp:     "cell-1",
 		at:     t0,
 	})

@@ -7,8 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"tunn.sh/internal/env"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // DefaultCarryoverTimeout bounds how long the relay-first race keeps the
@@ -42,7 +41,7 @@ func (r *runner) carryoverSwapDelay() time.Duration {
 // disabled by TUNN_UPGRADE=false (no background upgrade) or
 // TUNN_RELAY_FIRST=false (opt back into the sequential race).
 func (r *runner) relayFirstEnabled() bool {
-	return r.resumeMode && env.Bool("TUNN_UPGRADE", true) && env.Bool("TUNN_RELAY_FIRST", true)
+	return r.resumeMode && !r.cfg.DisableUpgrade && !r.cfg.DisableRelayFirst
 }
 
 func (r *runner) carryoverTimeout() time.Duration {
@@ -150,7 +149,7 @@ func (r *runner) escalateRelayFirst(
 	raceCtx context.Context,
 	dt *directTracker,
 	wanUsable bool,
-	wanPunch []proto.Candidate,
+	wanPunch []link.Candidate,
 	launched *launchedSet,
 	peerRelay bool,
 	prCh <-chan peerRelayResp,
@@ -222,7 +221,7 @@ func (r *runner) escalateRelayFirst(
 // completed QUIC handshake and a real 1-RTT sample for acceptUpgrade, avoiding
 // 0-RTT false-win swaps and rejected-0-RTT stalls. It also never touches
 // the race counter because it may outlive relayFirstRace after a relay win.
-func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token string, tlsx *tls.Config, run *raceRun, ch, carry chan<- *winner, carrySent *atomic.Bool) bool {
+func (r *runner) directTrack(ctx context.Context, cands []link.Candidate, token string, tlsx *tls.Config, run *raceRun, ch, carry chan<- *winner, carrySent *atomic.Bool) bool {
 	cands = orderCandidates(cands)
 	if len(cands) == 0 {
 		return false
@@ -230,7 +229,7 @@ func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token
 	tctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	res := make(chan *winner, len(cands))
-	dialOne := func(c proto.Candidate) {
+	dialOne := func(c link.Candidate) {
 		// tctx carries a per-attempt timeout, so one unreachable candidate
 		// cannot stall the track past its own dial budget.
 		actx, acancel := context.WithTimeout(tctx, candidateDialTimeout)
@@ -244,14 +243,14 @@ func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token
 		res <- w
 	}
 
-	launchHappyEyeballs(tctx, cands, nil, func(c proto.Candidate, done func()) {
+	launchHappyEyeballs(tctx, cands, nil, func(c link.Candidate, done func()) {
 		go func() {
 			if done != nil {
 				defer done()
 			}
 			dialOne(c)
 		}()
-	}, func(v4 []proto.Candidate) {
+	}, func(v4 []link.Candidate) {
 		for range v4 {
 			res <- nil
 		}

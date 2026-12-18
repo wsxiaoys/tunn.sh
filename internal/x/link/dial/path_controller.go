@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/x/link"
 )
 
 // probeDebounceWindow suppresses duplicate same-network Probe / netmon wake
@@ -23,7 +23,7 @@ const (
 // caller's Probe channel) into one shape for pathController.onRoamEvent.
 type roamEvent struct {
 	source roamSource
-	kind   netmon.Reason
+	kind   link.NetChangeReason
 	fp     string
 	at     time.Time
 }

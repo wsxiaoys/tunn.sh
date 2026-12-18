@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/diag"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 )
 
@@ -31,7 +31,7 @@ func newToken() string {
 // token the caller must present on the direct leg, and the validated node host
 // key line.
 type punched struct {
-	cands   []proto.Candidate
+	cands   []link.Candidate
 	token   string
 	hostKey string
 }
@@ -39,20 +39,20 @@ type punched struct {
 // punch runs the relay-authenticated punch signaling for one direct route,
 // minting a fresh one-time token (the node consumes a token per accepted direct
 // session, so each route needs its own).
-func (p *pinger) punch(ctx context.Context, srflx *proto.Candidate) (punched, error) {
+func (p *pinger) punch(ctx context.Context, srflx *link.Candidate) (punched, error) {
 	return p.punchWithToken(ctx, newToken(), srflx)
 }
 
 // punchWithToken runs the punch signaling with a caller-supplied one-time token,
 // so the caller can register its direct-path watcher and spray its probes at the
 // known candidates before the relay's PunchResp returns.
-func (p *pinger) punchWithToken(ctx context.Context, tok string, srflx *proto.Candidate) (punched, error) {
+func (p *pinger) punchWithToken(ctx context.Context, tok string, srflx *link.Candidate) (punched, error) {
 	pch, err := p.transport.StartPunch(ctx)
 	if err != nil {
 		return punched{}, err
 	}
 	defer pch.Close()
-	resp, err := pch.Exchange(proto.PunchReq{Token: tok, Candidates: p.prober.CallerCandidates(srflx, p.srflx6)})
+	resp, err := pch.Exchange(link.PunchReq{Token: tok, Candidates: p.prober.CallerCandidates(srflx, p.srflx6)})
 	if err != nil {
 		return punched{}, err
 	}
@@ -75,14 +75,14 @@ func (p *pinger) punchWithToken(ctx context.Context, tok string, srflx *proto.Ca
 // in order) is what keeps an unreachable candidate from stalling the route: a
 // LAN host that never answers no longer costs the next candidate a full dial
 // timeout.
-func (p *pinger) openDirect(ctx context.Context, cands []proto.Candidate, token, hostKey string, timeout time.Duration) (*liveDiag, error) {
+func (p *pinger) openDirect(ctx context.Context, cands []link.Candidate, token, hostKey string, timeout time.Duration) (*liveDiag, error) {
 	targets := make([]dial.ProbeTarget, 0, len(cands))
 	for _, c := range cands {
 		targets = append(targets, dial.ProbeTarget{
 			Candidate: c,
 			HostKey:   hostKey,
 			Token:     token,
-			Flags:     proto.DirectFlagDiag,
+			Flags:     link.DirectFlagDiag,
 			Detail:    net.JoinHostPort(c.Host, strconv.Itoa(c.Port)),
 			Timeout:   timeout,
 		})
@@ -96,13 +96,13 @@ func (p *pinger) openDirect(ctx context.Context, cands []proto.Candidate, token,
 // in 0-RTT. It is the warm LAN start: the node serves the diagnostic stream only
 // when a valid session ticket resumed, so a miss — no ticket, a rotated ticket
 // key, an old node — fails fast and the caller falls back to the cold path.
-func (p *pinger) openTicketDirect(ctx context.Context, cands []proto.Candidate, hostKey string, timeout time.Duration) (*liveDiag, string, error) {
+func (p *pinger) openTicketDirect(ctx context.Context, cands []link.Candidate, hostKey string, timeout time.Duration) (*liveDiag, string, error) {
 	targets := make([]dial.ProbeTarget, 0, len(cands))
 	for _, c := range cands {
 		targets = append(targets, dial.ProbeTarget{
 			Candidate:  c,
 			HostKey:    hostKey,
-			Flags:      proto.DirectFlagDiag,
+			Flags:      link.DirectFlagDiag,
 			Detail:     net.JoinHostPort(c.Host, strconv.Itoa(c.Port)),
 			Timeout:    timeout,
 			Allow0RTT:  true,
@@ -176,12 +176,12 @@ func drainRaces(ch <-chan raceResult, n int) {
 // dialCandidate opens one QUIC connection to a candidate, pins the node's host
 // key, exchanges the rung-3 handshake (which carries the token and
 // DirectFlagDiag) and returns the diagnostic session.
-func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token, hostKey string, timeout time.Duration, allow0RTT bool) (*liveDiag, error) {
+func (p *pinger) dialCandidate(ctx context.Context, c link.Candidate, token, hostKey string, timeout time.Duration, allow0RTT bool) (*liveDiag, error) {
 	return p.dialCandidateTarget(ctx, dial.ProbeTarget{
 		Candidate: c,
 		HostKey:   hostKey,
 		Token:     token,
-		Flags:     proto.DirectFlagDiag,
+		Flags:     link.DirectFlagDiag,
 		Detail:    net.JoinHostPort(c.Host, strconv.Itoa(c.Port)),
 		Timeout:   timeout,
 		Allow0RTT: allow0RTT,

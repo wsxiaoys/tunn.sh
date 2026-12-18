@@ -13,8 +13,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/geneve"
 	"tunn.sh/internal/x/netiface"
 )
@@ -22,7 +21,7 @@ import (
 func TestRaceSkipsUnreachableIPv6Candidates(t *testing.T) {
 	t.Parallel()
 
-	cands := []proto.Candidate{
+	cands := []link.Candidate{
 		{Type: "host", Host: "10.255.254.1", Port: 4433},
 		{Type: "host", Host: "::1", Port: 4433},
 		{Type: "host", Host: "fd00:db8::1", Port: 4433},
@@ -109,7 +108,7 @@ func TestRaceSkipsUnreachableIPv6Candidates(t *testing.T) {
 func TestRelayFirstAndPeerRelaySkipUnreachableIPv6(t *testing.T) {
 	t.Parallel()
 
-	cands := []proto.Candidate{
+	cands := []link.Candidate{
 		{Type: "host", Host: "10.255.254.2", Port: 4433},
 		{Type: "host", Host: "::1", Port: 4433},
 		{Type: "host", Host: "fd00:db8::2", Port: 4433},
@@ -123,7 +122,7 @@ func TestRelayFirstAndPeerRelaySkipUnreachableIPv6(t *testing.T) {
 		key := testHostKey(t)
 		pub := key.Public().(ed25519.PublicKey)
 		r := newProbeRunner(t, 0)
-		r.transport = &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+		r.transport = &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
 		r.cfg.HeadStart = 20 * time.Millisecond
 		r.cfg.WanWindow = 20 * time.Millisecond
 		r.cfg.CarryoverTimeout = 150 * time.Millisecond
@@ -193,7 +192,7 @@ func TestRelayFirstAndPeerRelaySkipUnreachableIPv6(t *testing.T) {
 			return nil, errors.New("probe done")
 		}
 
-		off := proto.RelayOffer{
+		off := link.RelayOffer{
 			Name:          "r1",
 			VNI:           42,
 			Token:         "pr-tok",
@@ -301,7 +300,7 @@ func TestCanRouteCandidateIPv6PlatformInterfaces(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			netiface.SetPlatformInterfaces(tc.ifaces)
 			for _, chk := range tc.checks {
-				got := u.canRouteCandidate(proto.Candidate{Type: "host", Host: chk.host, Port: 4433})
+				got := u.canRouteCandidate(link.Candidate{Type: "host", Host: chk.host, Port: 4433})
 				if got != chk.want {
 					t.Errorf("canRouteCandidate(%s) = %v, want %v", chk.host, got, chk.want)
 				}

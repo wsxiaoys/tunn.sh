@@ -5,8 +5,7 @@ import (
 	"net/netip"
 	"reflect"
 	"testing"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
 
@@ -18,7 +17,7 @@ func TestSynthesizeNAT64WithPrefix(t *testing.T) {
 		t.Fatal("NewNAT64Prefix failed")
 	}
 
-	input := []proto.Candidate{
+	input := []link.Candidate{
 		{Type: "host", Host: "127.0.0.1", Port: 41234},          // loopback: skip
 		{Type: "host", Host: "169.254.1.5", Port: 41234},        // link-local: skip
 		{Type: "host", Host: "192.168.1.20", Port: 41234},       // RFC1918: skip
@@ -35,8 +34,8 @@ func TestSynthesizeNAT64WithPrefix(t *testing.T) {
 	if len(got) != len(input)+2 {
 		t.Fatalf("len(got) = %d, want %d: %+v", len(got), len(input)+2, got)
 	}
-	want1 := proto.Candidate{Type: "host", Host: "64:ff9b::c633:6409", Port: 41234}
-	want2 := proto.Candidate{Type: "srflx", Host: "64:ff9b::cb00:7105", Port: 51234}
+	want1 := link.Candidate{Type: "host", Host: "64:ff9b::c633:6409", Port: 41234}
+	want2 := link.Candidate{Type: "srflx", Host: "64:ff9b::cb00:7105", Port: 51234}
 	if got[len(input)] != want1 {
 		t.Errorf("synth[0] = %+v, want %+v", got[len(input)], want1)
 	}
@@ -53,7 +52,7 @@ func TestSynthesizeNAT64WithPrefix(t *testing.T) {
 	}
 
 	// Duplicate public IPv4 entries do not emit duplicate synthesized IPv6 entries.
-	dups := []proto.Candidate{
+	dups := []link.Candidate{
 		{Type: "srflx", Host: "203.0.113.5", Port: 51234},
 		{Type: "host", Host: "::ffff:203.0.113.5", Port: 51234},
 	}
@@ -68,14 +67,14 @@ func TestSynthesizeNAT64(t *testing.T) {
 	if !ok {
 		t.Fatal("NewNAT64Prefix failed")
 	}
-	in := []proto.Candidate{{Type: "srflx", Host: "203.0.113.5", Port: 51234}}
+	in := []link.Candidate{{Type: "srflx", Host: "203.0.113.5", Port: 51234}}
 
 	t.Run("active prefix", func(t *testing.T) {
 		restore := netiface.SetNAT64ForTest(pfx)
 		defer restore()
 
 		got := SynthesizeNAT64(context.Background(), in)
-		want := []proto.Candidate{
+		want := []link.Candidate{
 			{Type: "srflx", Host: "203.0.113.5", Port: 51234},
 			{Type: "srflx", Host: "64:ff9b::cb00:7105", Port: 51234},
 		}
@@ -98,7 +97,7 @@ func TestSynthesizeNAT64(t *testing.T) {
 func TestFilterRoutable(t *testing.T) {
 	t.Parallel()
 
-	cands := []proto.Candidate{
+	cands := []link.Candidate{
 		{Type: "host", Host: "10.0.0.1", Port: 4433},
 		{Type: "host", Host: "::1", Port: 4433},
 		{Type: "host", Host: "fd00:1::1", Port: 4433},
@@ -110,7 +109,7 @@ func TestFilterRoutable(t *testing.T) {
 
 	t.Run("predicate keeps all returns original slice", func(t *testing.T) {
 		t.Parallel()
-		got := FilterRoutable(cands, func(proto.Candidate) bool { return true })
+		got := FilterRoutable(cands, func(link.Candidate) bool { return true })
 		if !reflect.DeepEqual(got, cands) {
 			t.Fatalf("got %+v, want %+v", got, cands)
 		}
@@ -118,10 +117,10 @@ func TestFilterRoutable(t *testing.T) {
 
 	t.Run("predicate filters preserving order", func(t *testing.T) {
 		t.Parallel()
-		got := FilterRoutable(cands, func(c proto.Candidate) bool {
+		got := FilterRoutable(cands, func(c link.Candidate) bool {
 			return c.Host == "10.0.0.1" || c.Host == "2001:db8::1"
 		})
-		want := []proto.Candidate{
+		want := []link.Candidate{
 			{Type: "host", Host: "10.0.0.1", Port: 4433},
 			{Type: "srflx", Host: "2001:db8::1", Port: 4433},
 		}
@@ -136,7 +135,7 @@ func TestFilterRoutable(t *testing.T) {
 			{IP: netip.MustParseAddr("192.168.1.20"), Prefix: netip.MustParsePrefix("192.168.1.0/24"), Iface: "en0", Priority: 0},
 		}
 		got := FilterRoutableAddrs(cands, local)
-		want := []proto.Candidate{
+		want := []link.Candidate{
 			{Type: "host", Host: "10.0.0.1", Port: 4433},
 			{Type: "host", Host: "::1", Port: 4433},
 			{Type: "host", Host: "example.invalid", Port: 4433},
@@ -153,7 +152,7 @@ func TestFilterRoutable(t *testing.T) {
 			{IP: netip.MustParseAddr("fd00:1::20"), Prefix: netip.MustParsePrefix("fd00:1::/64"), Iface: "en0", Priority: 0},
 		}
 		got := FilterRoutableAddrs(cands, local)
-		want := []proto.Candidate{
+		want := []link.Candidate{
 			{Type: "host", Host: "10.0.0.1", Port: 4433},
 			{Type: "host", Host: "::1", Port: 4433},
 			{Type: "host", Host: "fd00:1::1", Port: 4433},

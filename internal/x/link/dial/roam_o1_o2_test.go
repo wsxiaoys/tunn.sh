@@ -8,9 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
 
@@ -136,7 +134,7 @@ func TestPreflightSkipUnreachableLANMigrate(t *testing.T) {
 
 	start := time.Now()
 	h.fp.Store("cell-10")
-	h.netChanges <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "cell-10"}
+	h.netChanges <- link.NetChange{Reason: link.NetChangeIface, Fingerprint: "cell-10"}
 
 	select {
 	case <-h.roamHandled:
@@ -195,7 +193,7 @@ func TestNonBlockingPreemptibleActiveMigrate(t *testing.T) {
 	start1 := time.Now()
 	r.handleRoamEvent(ctx, cl, roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonIface,
+		kind:   link.NetChangeIface,
 		fp:     "dead-net",
 		at:     t0,
 	})
@@ -209,7 +207,7 @@ func TestNonBlockingPreemptibleActiveMigrate(t *testing.T) {
 	start2 := time.Now()
 	r.handleRoamEvent(ctx, cl, roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonIface,
+		kind:   link.NetChangeIface,
 		fp:     "good-net",
 		at:     t0.Add(50 * time.Millisecond),
 	})
@@ -273,7 +271,7 @@ func TestNonBlockingProbeNowOnUDPBlackhole(t *testing.T) {
 
 	start := time.Now()
 	h.fp.Store("udp-blackhole")
-	h.netChanges <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "udp-blackhole"}
+	h.netChanges <- link.NetChange{Reason: link.NetChangeIface, Fingerprint: "udp-blackhole"}
 
 	select {
 	case <-h.roamHandled:
@@ -335,7 +333,7 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 						// stuckIn == "raceRedial": return an unreachable candidate so
 						// raceRedial enters startRelayFn and blocks there until dctx is cancelled.
 						return peer{
-							cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 1}},
+							cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 1}},
 							hostPub: h.key.Public().(ed25519.PublicKey),
 							resume:  true,
 						}, nil
@@ -371,7 +369,7 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 
 			// Offline transition (fp == "") must NOT cancel the in-flight redial.
 			h.fp.Store("")
-			h.netChanges <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: ""}
+			h.netChanges <- link.NetChange{Reason: link.NetChangeIface, Fingerprint: ""}
 			select {
 			case <-h.roamHandled:
 			case <-time.After(2 * time.Second):
@@ -387,7 +385,7 @@ func TestCancelStaleRedialOnNewRoamEpoch(t *testing.T) {
 			allowGood.Store(true)
 			startRecover := time.Now()
 			h.fp.Store("cell-1")
-			h.netChanges <- netmon.Change{Reason: netmon.ReasonIface, Fingerprint: "cell-1"}
+			h.netChanges <- link.NetChange{Reason: link.NetChangeIface, Fingerprint: "cell-1"}
 			select {
 			case <-h.roamHandled:
 			case <-time.After(2 * time.Second):
@@ -442,7 +440,7 @@ func TestActiveMigrateAbortsWhenHedgeFallbackCommitsMidProbe(t *testing.T) {
 	cl, _ := loopbackResumeClient(t)
 	r.handleRoamEvent(ctx, cl, roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonIface,
+		kind:   link.NetChangeIface,
 		fp:     "cell-1",
 		at:     time.Now(),
 	})
