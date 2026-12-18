@@ -242,3 +242,54 @@ func TestSignalKeyNormalizesWinDefaultAgentSock(t *testing.T) {
 		t.Fatalf("unix must leave SSH_AUTH_SOCK untouched, both %q", unixEmpty)
 	}
 }
+
+// TestTransportAndProxyPropagateSSH pins that NewTransport propagates cfg.SSH
+// to its embedded signalClient and SignalProxyConfig derives its socket/lock
+// paths from cfg.SSH rather than ambient TUNN_SSH, while empty cfg.SSH still
+// falls back to TUNN_SSH.
+func TestTransportAndProxyPropagateSSH(t *testing.T) {
+	shortRuntimeDir(t)
+	setIdentity(t, "/tmp/identA", "")
+
+	const relay = "tunn.sh"
+	customSSH := []string{"ssh", "-i", "/tmp/key"}
+
+	tr := NewTransport(TransportConfig{
+		Relay:  relay,
+		Target: "gpu.tunn",
+		SSH:    customSSH,
+	})
+	wantClient := signalClient{sshCmd: customSSH}
+	proxyCfg := SignalProxyConfig{Relay: relay, SSH: customSSH}
+
+	if got, want := tr.signal.identity(relay), wantClient.identity(relay); got != want {
+		t.Fatalf("NewTransport signal identity = %q, want %q", got, want)
+	}
+	if got, want := tr.signal.socketPath(relay), wantClient.socketPath(relay); got != want {
+		t.Fatalf("NewTransport signal socketPath = %q, want %q", got, want)
+	}
+	if got, want := proxyCfg.socketPath(), wantClient.socketPath(relay); got != want {
+		t.Fatalf("SignalProxyConfig.socketPath = %q, want %q", got, want)
+	}
+	if got, want := proxyCfg.lockPath(), wantClient.lockPath(relay); got != want {
+		t.Fatalf("SignalProxyConfig.lockPath = %q, want %q", got, want)
+	}
+
+	defaultSock := signalSocketPath(relay)
+	if tr.signal.socketPath(relay) == defaultSock {
+		t.Fatalf("NewTransport with explicit SSH collapsed to default env socket %q", defaultSock)
+	}
+	if proxyCfg.socketPath() == defaultSock {
+		t.Fatalf("SignalProxyConfig with explicit SSH collapsed to default env socket %q", defaultSock)
+	}
+
+	// Zero-value SSH on SignalProxyConfig still falls back to env TUNN_SSH.
+	t.Setenv("TUNN_SSH", "ssh -i /tmp/env-key")
+	envProxy := SignalProxyConfig{Relay: relay}
+	if got, want := envProxy.socketPath(), signalSocketPath(relay); got != want {
+		t.Fatalf("SignalProxyConfig empty SSH socketPath = %q, want env socket %q", got, want)
+	}
+	if got, want := envProxy.lockPath(), signalLockPath(relay); got != want {
+		t.Fatalf("SignalProxyConfig empty SSH lockPath = %q, want env lock %q", got, want)
+	}
+}
