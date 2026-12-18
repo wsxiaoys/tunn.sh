@@ -1522,7 +1522,8 @@ func TestNodeRestrictedTUI(t *testing.T) {
 		t.Fatalf("submitted node = (%+v, %v), want Restricted=true", nd, ok)
 	}
 
-	// 2) Add an unrestricted peer node too; verify list badge and detail access row.
+	// 2) Add an unrestricted peer node too; verify detail access row (and that
+	// restricted is not appended to the STATUS column).
 	if _, err := ms.AddNode(m.roomID, newKey(t, "dev@gpu"), "gpu"); err != nil {
 		t.Fatal(err)
 	}
@@ -1537,8 +1538,8 @@ func TestNodeRestrictedTUI(t *testing.T) {
 
 	m.cursor = 1
 	sandboxView := plain(m)
-	if !strings.Contains(sandboxView, "○ offline restricted") {
-		t.Errorf("restricted node list row missing restricted badge:\n%s", sandboxView)
+	if strings.Contains(sandboxView, "offline restricted") || strings.Contains(sandboxView, "online restricted") {
+		t.Errorf("restricted node list row should not show restricted in STATUS:\n%s", sandboxView)
 	}
 	if !strings.Contains(sandboxView, "access") || !strings.Contains(sandboxView, "restricted") {
 		t.Errorf("restricted node detail missing access restricted:\n%s", sandboxView)
