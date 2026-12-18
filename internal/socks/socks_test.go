@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/x/link"
 )
@@ -844,5 +845,85 @@ func TestRejectsSelfConnection(t *testing.T) {
 	}
 	if s.isSelfTarget("127.0.0.1", strconv.Itoa(port+1)) {
 		t.Errorf("isSelfTarget(127.0.0.1, %d) = true, want false", port+1)
+	}
+}
+
+type spyCacheStore struct {
+	inner   *device.MemStore
+	mu      sync.Mutex
+	loads   []string
+	updates []string
+}
+
+func (c *spyCacheStore) Load(namespace string) ([]byte, error) {
+	c.mu.Lock()
+	c.loads = append(c.loads, namespace)
+	c.mu.Unlock()
+	return c.inner.Load(namespace)
+}
+
+func (c *spyCacheStore) Update(namespace string, fn func(cur []byte) ([]byte, error)) error {
+	c.mu.Lock()
+	c.updates = append(c.updates, namespace)
+	c.mu.Unlock()
+	return c.inner.Update(namespace, fn)
+}
+
+func (c *spyCacheStore) counts() (loads, updates int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.loads), len(c.updates)
+}
+
+// TestStartUsesInjectedCache verifies that Config.Cache is wired into the
+// production dialer and actually read/written during a node dial, and that a
+// nil Config.Cache falls back to a fresh in-memory store.
+func TestStartUsesInjectedCache(t *testing.T) {
+	signer := testSigner(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	port := startEchoPort(t)
+	routeRelay(t, fn.addr)
+
+	spy := &spyCacheStore{inner: device.NewMemStore()}
+	s, err := Start(Config{
+		Relay:  "127.0.0.1:2222",
+		User:   "tunn",
+		Signer: signer,
+		Nodes:  []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}},
+		Cache:  spy,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	d, ok := s.dialer.(*dialer)
+	if !ok {
+		t.Fatalf("s.dialer = %T, want *dialer", s.dialer)
+	}
+	if d.cache != spy {
+		t.Fatalf("dialer.cache = %p, want injected spy %p", d.cache, spy)
+	}
+
+	echoVia(t, s, "laptop.tunn", port, "cache check\n")
+
+	loads, updates := spy.counts()
+	if loads == 0 && updates == 0 {
+		t.Fatalf("injected CacheStore was never accessed during node dial (loads=%d, updates=%d)", loads, updates)
+	}
+
+	// Nil Cache must fall back to a non-nil in-memory store.
+	sDefault, err := Start(Config{
+		Relay:  "127.0.0.1:2222",
+		User:   "tunn",
+		Signer: signer,
+		Nodes:  []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}},
+	})
+	if err != nil {
+		t.Fatalf("Start (nil cache): %v", err)
+	}
+	t.Cleanup(func() { _ = sDefault.Close() })
+	if dDefault, ok := sDefault.dialer.(*dialer); !ok || dDefault.cache == nil {
+		t.Fatalf("Start with nil Cache should populate fallback MemStore, got %+v", sDefault.dialer)
 	}
 }

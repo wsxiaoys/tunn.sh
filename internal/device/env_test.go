@@ -66,3 +66,17 @@ func TestApplyDialEnvMapsAllKnobs(t *testing.T) {
 		t.Fatalf("expected all Disable* and Debug flags true: %+v", cfg)
 	}
 }
+
+func TestApplyDialEnvPreservesExplicitRoom(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stateDir, "daemon.json"), []byte(`{"room":"from-daemon"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TUNN_ROOM", "from-env")
+
+	cfg := dial.Config{Room: "explicit-room"}
+	ApplyDialEnv(&cfg, "", stateDir)
+	if cfg.Room != "explicit-room" {
+		t.Fatalf("Room = %q, want explicit-room (ApplyDialEnv must not clobber explicit Room)", cfg.Room)
+	}
+}

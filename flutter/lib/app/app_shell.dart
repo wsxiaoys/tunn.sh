@@ -801,9 +801,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (_lastRoomStatus != RoomStatus.loading &&
         _lastRoomStatus != RoomStatus.needsSetup &&
         status == RoomStatus.needsSetup) {
-      _lastLiveNodeAgentsMap = const <String, List<RoomAgent>>{};
-      _composeDraftStore.clear().ignore();
-      _navigationCoordinator.resetInboxFilter();
+      _teardownRoomState();
     }
     _lastRoomStatus = status;
     _syncBrowserNodes();

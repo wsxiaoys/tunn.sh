@@ -125,7 +125,7 @@ class _InboxPageState extends State<InboxPage> {
               widget.controller.errorMessage ?? 'Could not load the room.',
           isHostKeyMismatch: widget.controller.isHostKeyMismatch,
           onRetry: widget.controller.refresh,
-          onReenroll: widget.controller.showOnboarding,
+          onReenroll: widget.actions.onDisconnect,
           onResetHostKey: () => unawaited(
             confirmResetRelayHostKey(context, widget.controller),
           ),

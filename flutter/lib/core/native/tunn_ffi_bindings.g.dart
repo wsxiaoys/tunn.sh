@@ -27,11 +27,13 @@ typedef TunnDialStartNative =
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
+      Pointer<Utf8>,
       Int64,
       Pointer<Void>,
     );
 typedef TunnDialStartDart =
     Pointer<Utf8> Function(
+      Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,

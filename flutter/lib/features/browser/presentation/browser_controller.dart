@@ -116,9 +116,21 @@ enum BrowserProxyStatus {
   unavailable,
 }
 
-/// `NSURLErrorCannotConnectToHost` — "nothing is listening on that host:port",
-/// the common failure when a node's dev server is down.
+/// `NSURLErrorCannotConnectToHost` (iOS/macOS `WKWebView`) — "nothing is
+/// listening on that host:port", the common failure when a node's dev server
+/// is down.
 const int browserCannotConnectToHostErrorCode = -1004;
+
+/// `WebViewClient.ERROR_CONNECT` (Android `WebView`) — the Android counterpart
+/// to [browserCannotConnectToHostErrorCode] when a host refuses a connection.
+const int browserAndroidCannotConnectErrorCode = -6;
+
+/// Whether [code] indicates the host refused or could not accept a connection
+/// on either Apple (`NSURLErrorCannotConnectToHost`, `-1004`) or Android
+/// (`WebViewClient.ERROR_CONNECT`, `-6`) web views.
+bool isBrowserCannotConnectError(int code) =>
+    code == browserCannotConnectToHostErrorCode ||
+    code == browserAndroidCannotConnectErrorCode;
 
 /// The room-node name a `<name>.tunn` host names, when the room reports that
 /// node as offline (or does not know it at all), or null when the host names no
@@ -174,7 +186,7 @@ String? browserLoadErrorHint(
   if (host == null) {
     return null;
   }
-  if (error.code == browserCannotConnectToHostErrorCode) {
+  if (isBrowserCannotConnectError(error.code)) {
     return 'Nothing answered on $host. Check that your server is running on '
         'that port.';
   }

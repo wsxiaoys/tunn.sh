@@ -36,13 +36,15 @@ func cGoString(p *C.char) string {
 // The caller owns the returned string and frees it with tunn_dial_free. keyPEM
 // is the caller's OpenSSH/PEM Ed25519 private key (from the app's Keychain);
 // relayHostKey is the relay's public key in authorized_keys form (the pin), or
-// "" to accept any (not for production).
+// "" to accept any (not for production). cRoom is the room ID used for passive
+// LAN mDNS discovery, or "" when unknown.
 //
 //export tunn_dial_start
-func tunn_dial_start(cRelay, cTarget, cPort, cUser, cKey, cHostKey *C.char, cPortID C.int64_t, cDartAPI unsafe.Pointer) *C.char {
+func tunn_dial_start(cRelay, cTarget, cPort, cUser, cKey, cHostKey, cRoom *C.char, cPortID C.int64_t, cDartAPI unsafe.Pointer) *C.char {
 	return C.CString(dialStartDart(
 		cGoString(cRelay), cGoString(cTarget), cGoString(cPort),
 		cGoString(cUser), cGoString(cKey), cGoString(cHostKey),
+		cGoString(cRoom),
 		int64(cPortID), cDartAPI,
 	))
 }

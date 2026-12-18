@@ -376,15 +376,28 @@ extension _AppShellRoutes on _AppShellState {
     );
   }
 
-  /// Disconnects from the room: stops the room's SOCKS5 proxy and returns to
-  /// onboarding at once (via [RoomController.disconnect], which persists the
-  /// disconnected state), while every live terminal session and browser tab is
-  /// torn down in the background so a slow SSH close never freezes the UI.
-  Future<void> _disconnect() async {
+  /// Tears down all room-scoped live resources when leaving a room (Room menu
+  /// disconnect, error-page re-enroll, or any transition to
+  /// [RoomStatus.needsSetup] such as key regeneration or relay denial).
+  ///
+  /// Idempotent: safe to invoke both before [RoomController.disconnect] and
+  /// again when `_onRoomControllerChanged` observes `-> needsSetup`.
+  void _teardownRoomState() {
+    _lastLiveNodeAgentsMap = const <String, List<RoomAgent>>{};
     _socksSyncCoordinator.stopProxy();
     _composeDraftStore.clear().ignore();
+    _navigationCoordinator.resetInboxFilter();
     unawaited(widget.workspaceController.closeAll());
     unawaited(_browserWorkspace.closeAllTabs(includeEphemeral: true));
+  }
+
+  /// Disconnects from the room: tears down room-scoped state (SOCKS5 proxy,
+  /// compose drafts, terminal sessions, browser tabs) and returns to onboarding
+  /// at once (via [RoomController.disconnect], which persists the disconnected
+  /// state), while every live terminal session and browser tab is torn down in
+  /// the background so a slow SSH close never freezes the UI.
+  Future<void> _disconnect() async {
+    _teardownRoomState();
     await widget.roomController.disconnect();
   }
 }
