@@ -388,29 +388,39 @@ class _HubSheetAddressInput extends StatelessWidget {
                           key: const ValueKey('hub-exit-badge'),
                           constraints: const BoxConstraints(maxWidth: 112),
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
+                            horizontal: 7,
                             vertical: 3,
                           ),
                           decoration: BoxDecoration(
                             color: exitActive
-                                ? scheme.primary.withValues(alpha: 0.14)
+                                ? scheme.onSurface.withValues(alpha: 0.07)
                                 : scheme.surfaceContainerHigh,
                             borderRadius: BorderRadius.circular(6),
-                            border: exitActive
-                                ? null
-                                : Border.all(color: scheme.outlineVariant),
+                            border: Border.all(color: scheme.outlineVariant),
                           ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(
-                                Icons.outbound_rounded,
-                                size: 12,
-                                color: exitActive
-                                    ? scheme.primary
-                                    : scheme.onSurfaceVariant,
-                              ),
-                              const SizedBox(width: 3),
+                              if (exitActive) ...[
+                                Container(
+                                  width: 6,
+                                  height: 6,
+                                  decoration: BoxDecoration(
+                                    color: scheme.primary.withValues(
+                                      alpha: 0.85,
+                                    ),
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                                const SizedBox(width: 5),
+                              ] else ...[
+                                Icon(
+                                  Icons.outbound_rounded,
+                                  size: 12,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                                const SizedBox(width: 3),
+                              ],
                               Flexible(
                                 child: Text(
                                   exitActive ? exitNodeName! : 'Exit',
@@ -418,10 +428,10 @@ class _HubSheetAddressInput extends StatelessWidget {
                                   overflow: TextOverflow.ellipsis,
                                   style: theme.textTheme.labelSmall?.copyWith(
                                     color: exitActive
-                                        ? scheme.primary
+                                        ? scheme.onSurface
                                         : scheme.onSurfaceVariant,
                                     fontSize: 11,
-                                    fontWeight: FontWeight.w600,
+                                    fontWeight: FontWeight.w500,
                                     height: 1.2,
                                   ),
                                 ),

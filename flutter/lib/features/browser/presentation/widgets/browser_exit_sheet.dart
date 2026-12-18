@@ -120,16 +120,16 @@ class BrowserExitSheet extends StatelessWidget {
           contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
           horizontalTitleGap: TunnSpace.md,
           selected: directSelected,
-          leading: TunnIconWell.icon(
-            Icons.public_rounded,
-            tint: directSelected ? accent : null,
-          ),
+          leading: TunnIconWell.icon(Icons.public_rounded),
           title: Text(
             'Direct (Off)',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: directSelected
-                ? rowTitle?.copyWith(color: accent, fontWeight: FontWeight.w600)
+                ? rowTitle?.copyWith(
+                    color: scheme.onSurface,
+                    fontWeight: FontWeight.w600,
+                  )
                 : rowTitle,
           ),
           subtitle: Text(
@@ -141,7 +141,10 @@ class BrowserExitSheet extends StatelessWidget {
             ),
           ),
           trailing: directSelected
-              ? Icon(Icons.check_rounded, color: accent)
+              ? Icon(
+                  Icons.check_rounded,
+                  color: accent.withValues(alpha: 0.85),
+                )
               : null,
           onTap: () =>
               Navigator.of(context).pop(const BrowserExitSelection.direct()),
@@ -211,9 +214,12 @@ class BrowserExitSheet extends StatelessWidget {
       trailing = status == BrowserExitStatus.connecting
           ? SizedBox.square(
               dimension: 18,
-              child: CircularProgressIndicator(strokeWidth: 2, color: accent),
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: accent.withValues(alpha: 0.85),
+              ),
             )
-          : Icon(Icons.check_rounded, color: accent);
+          : Icon(Icons.check_rounded, color: accent.withValues(alpha: 0.85));
     }
     return ListTile(
       key: ValueKey('exit-option-${node.name}'),
@@ -221,16 +227,16 @@ class BrowserExitSheet extends StatelessWidget {
       contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
       horizontalTitleGap: TunnSpace.md,
       selected: selected,
-      leading: TunnIconWell.icon(
-        Icons.outbound_rounded,
-        tint: selected ? accent : null,
-      ),
+      leading: TunnIconWell.icon(Icons.outbound_rounded),
       title: Text(
         node.name,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: selected
-            ? rowTitle?.copyWith(color: accent, fontWeight: FontWeight.w600)
+            ? rowTitle?.copyWith(
+                color: scheme.onSurface,
+                fontWeight: FontWeight.w600,
+              )
             : rowTitle,
       ),
       subtitle: Text(
