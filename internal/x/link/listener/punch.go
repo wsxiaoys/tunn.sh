@@ -1,4 +1,4 @@
-package node
+package listener
 
 import (
 	"context"
@@ -7,8 +7,9 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/cand"
+	"tunn.sh/internal/x/link/internal/cand"
 )
 
 // punchTable tracks active punch sprays (signalled when a probe or QUIC
@@ -21,6 +22,7 @@ import (
 type punchTable struct {
 	mu    sync.Mutex
 	seen  map[string]chan struct{}
+	stops map[string]func() // stop func paired with seen[token]
 	prflx map[string]link.Candidate
 }
 
@@ -37,11 +39,36 @@ func (p *punchTable) register(token string) chan struct{} {
 	return seen
 }
 
+// setStop remembers the stop func for a token's current spray so StopSpray can
+// cancel it by token alone (e.g. when the PunchResp write fails).
+func (p *punchTable) setStop(token string, seen chan struct{}, stop func()) {
+	p.mu.Lock()
+	if p.seen[token] == seen {
+		if p.stops == nil {
+			p.stops = map[string]func(){}
+		}
+		p.stops[token] = stop
+	}
+	p.mu.Unlock()
+}
+
+// stopSpray cancels the current spray for token, if any. Idempotent.
+func (p *punchTable) stopSpray(token string) {
+	p.mu.Lock()
+	stop := p.stops[token]
+	delete(p.stops, token)
+	p.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+}
+
 // unregister removes seen for token if it is still the registered channel.
 func (p *punchTable) unregister(token string, seen chan struct{}) {
 	p.mu.Lock()
 	if p.seen[token] == seen {
 		delete(p.seen, token)
+		delete(p.stops, token)
 	}
 	p.mu.Unlock()
 }
@@ -118,22 +145,22 @@ func (p *punchTable) prflxLen() int {
 // address as a peer-reflexive (prflx) candidate at most once per token, and
 // signals the punch as seen (so any previous spray stops). On the first valid
 // ping for a token it also starts a single bounded spray to the learned prflx
-// address so the node's path reaches back to the caller's actual NAT mapping
-// even if the caller's advertised srflx came from a different (split-tunnel)
-// exit or the initial pong is lost. A pong only records/signals. An
-// invalid/expired token or oversized probe is ignored, so the node never
+// address so the listener's path reaches back to the caller's actual NAT
+// mapping even if the caller's advertised srflx came from a different
+// (split-tunnel) exit or the initial pong is lost. A pong only records/signals.
+// An invalid/expired token or oversized probe is ignored, so the listener never
 // answers a scanner or a stale peer.
-func (d *directLink) handleProbe(b []byte, addr net.Addr) {
+func (l *Listener) handleProbe(b []byte, addr net.Addr) {
 	tok := link.PunchToken(b)
-	if len(tok) == 0 || len(b) > punchProbeMax || (!d.tokens.valid(tok) && !d.relays.valid(tok) && !d.validLANToken(tok, addr)) {
+	if len(tok) == 0 || len(b) > punchProbeMax || (!l.tokens.valid(tok) && !l.relays.valid(tok) && !l.validLANToken(tok, addr)) {
 		return
 	}
-	prflx, learned := d.learnPrflx(tok, addr)
-	d.signalPunch(tok)
+	prflx, learned := l.learnPrflx(tok, addr)
+	l.signalPunch(tok)
 	if link.PunchKind(b) == link.PunchKindPing {
-		_, _ = d.quicTr.WriteTo(link.EncodePunchProbe(link.PunchKindPong, tok), addr)
+		_, _ = l.quicTr.WriteTo(link.EncodePunchProbe(link.PunchKindPong, tok), addr)
 		if learned {
-			d.startSpray(tok, []link.Candidate{prflx})
+			l.startSpray(tok, []link.Candidate{prflx})
 		}
 	}
 }
@@ -141,9 +168,9 @@ func (d *directLink) handleProbe(b []byte, addr net.Addr) {
 // learnPrflx records the observed source address of a valid-token probe as a
 // prflx candidate for tok, at most once per token and bounded by punchTokenMax.
 // It returns (cand, true) only when tok had no prflx recorded yet.
-func (d *directLink) learnPrflx(tok string, addr net.Addr) (link.Candidate, bool) {
-	return d.punch.learnPrflx(tok, addr, func(k string) bool {
-		return (d.tokens != nil && d.tokens.valid(k)) || (d.relays != nil && d.relays.valid(k))
+func (l *Listener) learnPrflx(tok string, addr net.Addr) (link.Candidate, bool) {
+	return l.punch.learnPrflx(tok, addr, func(k string) bool {
+		return (l.tokens != nil && l.tokens.valid(k)) || (l.relays != nil && l.relays.valid(k))
 	})
 }
 
@@ -174,8 +201,8 @@ func parseProbeAddr(addr net.Addr) (netip.AddrPort, bool) {
 }
 
 // signalPunch wakes any spray waiting on tok, non-blocking.
-func (d *directLink) signalPunch(tok string) {
-	d.punch.signal(tok)
+func (l *Listener) signalPunch(tok string) {
+	l.punch.signal(tok)
 }
 
 // startSpray begins spraying punch probes at cands for token and returns a stop
@@ -184,18 +211,31 @@ func (d *directLink) signalPunch(tok string) {
 // under punch.mu, *before* the spray goroutine runs, so a probe answered — or a
 // stop() raced — immediately after startSpray never misses the channel. The
 // goroutine owns deregistration.
-func (d *directLink) startSpray(token string, cands []link.Candidate) func() {
-	// When TUNN_DIRECT_ADVERTISE steers direct UDP through a test fault proxy,
-	// spraying directly from the node's unproxied UDP socket would leak the raw
-	// port to the caller's punchWaiter and bypass the fault proxy.
-	if _, ok := parseDirectAdvertise(); ok {
+func (l *Listener) startSpray(token string, cands []link.Candidate) func() {
+	// When Config.Advertise steers direct UDP through a test fault proxy,
+	// spraying directly from the listener's unproxied UDP socket would leak the
+	// raw port to the caller's punchWaiter and bypass the fault proxy.
+	if l.advertise != nil {
 		return func() {}
 	}
-	seen := d.punch.register(token)
+	seen := l.punch.register(token)
 	stop := make(chan struct{})
-	go d.spray(token, cands, seen, stop)
 	var once sync.Once
-	return func() { once.Do(func() { close(stop) }) }
+	stopFn := func() { once.Do(func() { close(stop) }) }
+	l.punch.setStop(token, seen, stopFn)
+	go l.spray(token, cands, seen, stop)
+	return stopFn
+}
+
+// StopSpray cancels any in-flight punch spray for token promptly. The node
+// calls it when writing the PunchResp fails (the caller hung up), matching the
+// previous servePunch behaviour of stopping the spray on a failed answer write.
+// Idempotent and nil-safe.
+func (l *Listener) StopSpray(token string) {
+	if l == nil || token == "" {
+		return
+	}
+	l.punch.stopSpray(token)
 }
 
 // spray sends punch pings to cands with a capped doubling backoff —
@@ -203,8 +243,8 @@ func (d *directLink) startSpray(token string, cands []link.Candidate) func() {
 // punchSprayDuration, stopping early once a probe is answered, stop is closed,
 // or the QUIC session lands. It runs in its own goroutine (bounded). seen is
 // registered by startSpray; this goroutine only removes it on exit.
-func (d *directLink) spray(token string, cands []link.Candidate, seen chan struct{}, stop <-chan struct{}) {
-	defer d.punch.unregister(token, seen)
+func (l *Listener) spray(token string, cands []link.Candidate, seen chan struct{}, stop <-chan struct{}) {
+	defer l.punch.unregister(token, seen)
 
 	ctx, cancel := context.WithTimeout(context.Background(), punchSprayDuration)
 	stopWatch := make(chan struct{})
@@ -212,7 +252,7 @@ func (d *directLink) spray(token string, cands []link.Candidate, seen chan struc
 		select {
 		case <-stop:
 			cancel()
-		case <-d.closed:
+		case <-l.closed:
 			cancel()
 		case <-stopWatch:
 		}
@@ -235,7 +275,7 @@ func (d *directLink) spray(token string, cands []link.Candidate, seen chan struc
 	pkt := link.EncodePunchProbe(link.PunchKindPing, token)
 	fire := func() {
 		for _, a := range addrs {
-			_, _ = d.quicTr.WriteTo(pkt, a)
+			_, _ = l.quicTr.WriteTo(pkt, a)
 		}
 	}
 	fire()
@@ -252,7 +292,7 @@ func (d *directLink) spray(token string, cands []link.Candidate, seen chan struc
 			return
 		case <-deadline.C:
 			return
-		case <-d.closed:
+		case <-l.closed:
 			return
 		case <-timer.C:
 			fire()
@@ -266,8 +306,8 @@ func (d *directLink) spray(token string, cands []link.Candidate, seen chan struc
 }
 
 const (
-	// maxPunchCandidates caps the total candidate list a node will spray for
-	// one punch token, so a hostile PunchReq cannot amplify outbound probes.
+	// maxPunchCandidates caps the total candidate list a listener will spray
+	// for one punch token, so a hostile PunchReq cannot amplify outbound probes.
 	maxPunchCandidates = 16
 	// punchPredictWindow is the number of ports sprayed around a symmetric
 	// caller's predicted next NAT port (p2 + (p2 - p1)). Centered on the
@@ -277,16 +317,16 @@ const (
 	punchPredictWindow = 11
 )
 
-// usableCandidates keeps only the caller candidates a node may dial: a literal
-// IP, a real port, routable from this host's local interfaces, and not an
-// address that can never be a peer (unspecified, multicast). Loopback is kept:
-// a caller and node on the same host is a real case. Unroutable IPv6
+// usableCandidates keeps only the caller candidates a listener may dial: a
+// literal IP, a real port, routable from this host's local interfaces, and not
+// an address that can never be a peer (unspecified, multicast). Loopback is
+// kept: a caller and listener on the same host is a real case. Unroutable IPv6
 // candidates are dropped before maxPunchCandidates is applied so they cannot
 // crowd out routable candidates. When the filtered set contains a symmetric
 // caller's ("srflx", "srflx-alt") pair on the same host with different ports,
 // it expands a bounded port-stride prediction window around p2 + (p2 - p1).
 // The list is capped at maxPunchCandidates both before and after expansion so
-// a hostile PunchReq cannot make the node spray wide.
+// a hostile PunchReq cannot make the listener spray wide.
 func usableCandidates(in []link.Candidate) []link.Candidate {
 	in = cand.FilterRoutableLocal(in)
 	out := make([]link.Candidate, 0, min(len(in), maxPunchCandidates))

@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/x/link/listener"
 )
 
 // netmonFake stands in for the process-wide shared netmon subscription: each
@@ -88,7 +89,7 @@ func TestRunBackoffWakesOnNetworkChange(t *testing.T) {
 	cfg := retryConfig(t, log, &nodeHooks{
 		initialBackoff:  10 * time.Second,
 		subscribeNetmon: fw.subscribe,
-		connectOnce: func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
+		connectOnce: func(context.Context, Config, *innerServer, *listener.Listener, *bool, bool) error {
 			atomic.AddInt32(&attempts, 1)
 			return errors.New("dial tcp 203.0.113.7:22: network is unreachable")
 		},
@@ -139,7 +140,7 @@ func TestRunPostDisconnectBackoffWakesOnNetworkChange(t *testing.T) {
 	cfg := retryConfig(t, log, &nodeHooks{
 		initialBackoff:  10 * time.Second,
 		subscribeNetmon: fw.subscribe,
-		connectOnce: func(ctx context.Context, _ Config, _ *innerServer, _ *directLink, connected *bool, _ bool) error {
+		connectOnce: func(ctx context.Context, _ Config, _ *innerServer, _ *listener.Listener, connected *bool, _ bool) error {
 			if atomic.AddInt32(&attempts, 1) == 1 {
 				*connected = true // a successful handshake, then a drop
 				return errors.New("relay closed")
@@ -301,7 +302,7 @@ func TestRunReconnectsImmediatelyAfterTunnelTeardown(t *testing.T) {
 		initialBackoff:    10 * time.Second,
 		netmonPingTimeout: 50 * time.Millisecond,
 		subscribeNetmon:   fw.subscribe,
-		connectOnce: func(ctx context.Context, cfg Config, _ *innerServer, _ *directLink, connected *bool, _ bool) error {
+		connectOnce: func(ctx context.Context, cfg Config, _ *innerServer, _ *listener.Listener, connected *bool, _ bool) error {
 			if atomic.AddInt32(&attempts, 1) > 1 {
 				*connected = true
 				<-ctx.Done()

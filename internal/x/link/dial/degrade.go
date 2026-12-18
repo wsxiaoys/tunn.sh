@@ -7,7 +7,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
-	"tunn.sh/internal/x/link/resume"
+	"tunn.sh/internal/x/link/internal/resume"
 )
 
 const (

@@ -59,12 +59,10 @@ func (s *innerServer) busySessions() (int, time.Time) {
 		}
 	}
 	s.mu.RUnlock()
-	if s.resume != nil {
-		if c, t := s.resume.BusySessions(q); c > 0 {
-			n += c
-			if t.After(last) {
-				last = t
-			}
+	if c, t := s.direct.BusyResumeSessions(q); c > 0 {
+		n += c
+		if t.After(last) {
+			last = t
 		}
 	}
 	return n, last

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/resume"
+	"tunn.sh/internal/x/link/internal/resume"
 )
 
 // trackingPacketConn wraps a net.PacketConn to record packet activity,

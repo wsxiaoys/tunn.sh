@@ -1,4 +1,4 @@
-package node
+package listener
 
 import (
 	"context"
@@ -10,10 +10,14 @@ import (
 	"testing"
 	"time"
 
-	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/stun"
 )
+
+type publishedSnap struct {
+	cands []link.Candidate
+	nat   string
+}
 
 // controllableSTUN is a tiny local STUN server whose returned XOR-MAPPED-ADDRESS
 // and drop behavior can be mutated dynamically during a test.
@@ -88,13 +92,17 @@ func TestStunKeepaliveSteadyStateLightweight(t *testing.T) {
 	primary := startControllableSTUN(t, mapped)
 	secondary := startControllableSTUN(t, mapped)
 
-	srv := newInnerServer(hostKey(t), "")
-	dl := listenDirect(srv, io.Discard, StunConfig{
-		Primary:     primary.addr,
-		Secondaries: []string{secondary.addr},
+	dl, err := New(Config{
+		HostKey: hostKey(t),
+		Stun: StunConfig{
+			Primary:     primary.addr,
+			Secondaries: []string{secondary.addr},
+		},
+		DisableMDNS: true,
+		Log:         io.Discard,
 	})
-	if dl == nil {
-		t.Fatal("listenDirect returned nil")
+	if err != nil || dl == nil {
+		t.Fatalf("New returned (%v, %v)", dl, err)
 	}
 	defer dl.Close()
 
@@ -137,13 +145,17 @@ func TestStunKeepaliveMappingChangeTriggersFullRefresh(t *testing.T) {
 	primary := startControllableSTUN(t, mapped1)
 	secondary := startControllableSTUN(t, mapped1)
 
-	srv := newInnerServer(hostKey(t), "")
-	dl := listenDirect(srv, io.Discard, StunConfig{
-		Primary:     primary.addr,
-		Secondaries: []string{secondary.addr},
+	dl, err := New(Config{
+		HostKey: hostKey(t),
+		Stun: StunConfig{
+			Primary:     primary.addr,
+			Secondaries: []string{secondary.addr},
+		},
+		DisableMDNS: true,
+		Log:         io.Discard,
 	})
-	if dl == nil {
-		t.Fatal("listenDirect returned nil")
+	if err != nil || dl == nil {
+		t.Fatalf("New returned (%v, %v)", dl, err)
 	}
 	defer dl.Close()
 
@@ -183,13 +195,17 @@ func TestStunKeepaliveConsecutiveFailuresTriggersFullRefresh(t *testing.T) {
 	primary := startControllableSTUN(t, mapped)
 	secondary := startControllableSTUN(t, mapped)
 
-	srv := newInnerServer(hostKey(t), "")
-	dl := listenDirect(srv, io.Discard, StunConfig{
-		Primary:     primary.addr,
-		Secondaries: []string{secondary.addr},
+	dl, err := New(Config{
+		HostKey: hostKey(t),
+		Stun: StunConfig{
+			Primary:     primary.addr,
+			Secondaries: []string{secondary.addr},
+		},
+		DisableMDNS: true,
+		Log:         io.Discard,
 	})
-	if dl == nil {
-		t.Fatal("listenDirect returned nil")
+	if err != nil || dl == nil {
+		t.Fatalf("New returned (%v, %v)", dl, err)
 	}
 	defer dl.Close()
 
@@ -236,19 +252,23 @@ func TestStunKeepaliveNetmonChangeTriggersFullRefresh(t *testing.T) {
 	primary := startControllableSTUN(t, mapped)
 	secondary := startControllableSTUN(t, mapped)
 
-	srv := newInnerServer(hostKey(t), "")
-	dl := listenDirect(srv, io.Discard, StunConfig{
-		Primary:     primary.addr,
-		Secondaries: []string{secondary.addr},
+	dl, err := New(Config{
+		HostKey: hostKey(t),
+		Stun: StunConfig{
+			Primary:     primary.addr,
+			Secondaries: []string{secondary.addr},
+		},
+		DisableMDNS: true,
+		Log:         io.Discard,
 	})
-	if dl == nil {
-		t.Fatal("listenDirect returned nil")
+	if err != nil || dl == nil {
+		t.Fatalf("New returned (%v, %v)", dl, err)
 	}
 	defer dl.Close()
 
 	dl.stun.keepaliveInterval = time.Hour // prevent timer ticks from interfering
-	changes := make(chan netmon.Change, 1)
-	dl.stun.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
+	changes := make(chan link.NetChange, 1)
+	dl.stun.subscribeNetmon = func(context.Context) (<-chan link.NetChange, func()) {
 		return changes, func() {}
 	}
 
@@ -267,7 +287,7 @@ func TestStunKeepaliveNetmonChangeTriggersFullRefresh(t *testing.T) {
 	})
 
 	// Trigger a netmon change -> must run full refreshStun.
-	changes <- netmon.Change{Reason: netmon.ReasonIface}
+	changes <- link.NetChange{Reason: link.NetChangeIface}
 
 	eventually(t, 2*time.Second, "netmon full refreshStun", func() bool {
 		return dl.stun.refreshCount.Load() >= 2
@@ -291,13 +311,17 @@ func TestNetworkChangedPublishesImmediatelyAndRefreshesStunAsync(t *testing.T) {
 	primary := startControllableSTUN(t, mapped1)
 	secondary := startControllableSTUN(t, mapped1)
 
-	srv := newInnerServer(hostKey(t), "")
-	dl := listenDirect(srv, io.Discard, StunConfig{
-		Primary:     primary.addr,
-		Secondaries: []string{secondary.addr},
+	dl, err := New(Config{
+		HostKey: hostKey(t),
+		Stun: StunConfig{
+			Primary:     primary.addr,
+			Secondaries: []string{secondary.addr},
+		},
+		DisableMDNS: true,
+		Log:         io.Discard,
 	})
-	if dl == nil {
-		t.Fatal("listenDirect returned nil")
+	if err != nil || dl == nil {
+		t.Fatalf("New returned (%v, %v)", dl, err)
 	}
 	defer dl.Close()
 
@@ -305,30 +329,17 @@ func TestNetworkChangedPublishesImmediatelyAndRefreshesStunAsync(t *testing.T) {
 	defer cancel()
 	go dl.readNonQUIC(ctx)
 
-	// Install an in-memory control stream to capture TypeCandidates publishes.
-	nodeConn, peerConn := net.Pipe()
-	defer nodeConn.Close()
-	defer peerConn.Close()
-	dl.setControl(proto.NewConn(nodeConn))
-
-	published := make(chan proto.Msg, 16)
-	go func() {
-		pc := proto.NewConn(peerConn)
-		for {
-			m, err := pc.Recv()
-			if err != nil {
-				return
-			}
-			published <- m
-		}
-	}()
+	published := make(chan publishedSnap, 16)
+	dl.OnUpdate = func() {
+		published <- publishedSnap{cands: dl.Candidates(), nat: dl.NATClass()}
+	}
 
 	// Initial STUN gather learns mapped1.
 	dl.refreshStun(ctx, true)
 	select {
 	case m := <-published:
-		if m.Type != proto.TypeCandidates || m.NAT == "" {
-			t.Fatalf("initial publish = %+v, want TypeCandidates with NAT", m)
+		if m.nat == "" {
+			t.Fatalf("initial publish = %+v, want NAT", m)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for initial publish")
@@ -348,13 +359,10 @@ func TestNetworkChangedPublishesImmediatelyAndRefreshesStunAsync(t *testing.T) {
 	// First publish must have cleared stale srflx and nat.
 	select {
 	case m := <-published:
-		if m.Type != proto.TypeCandidates {
-			t.Fatalf("publish type = %q, want %q", m.Type, proto.TypeCandidates)
+		if m.nat != "" {
+			t.Fatalf("publish after networkChanged kept stale NAT = %q, want empty", m.nat)
 		}
-		if m.NAT != "" {
-			t.Fatalf("publish after networkChanged kept stale NAT = %q, want empty", m.NAT)
-		}
-		for _, c := range m.Candidates {
+		for _, c := range m.cands {
 			if c.Type == "srflx" {
 				t.Fatalf("publish after networkChanged kept stale srflx candidate: %+v", c)
 			}
@@ -371,17 +379,17 @@ func TestNetworkChangedPublishesImmediatelyAndRefreshesStunAsync(t *testing.T) {
 
 	select {
 	case m := <-published:
-		if m.Type != proto.TypeCandidates || m.NAT == "" {
-			t.Fatalf("async STUN publish = %+v, want TypeCandidates with NAT", m)
+		if m.nat == "" {
+			t.Fatalf("async STUN publish = %+v, want NAT", m)
 		}
 		foundNew := false
-		for _, c := range m.Candidates {
+		for _, c := range m.cands {
 			if c.Type == "srflx" && c.Host == "198.51.100.21" && c.Port == 42002 {
 				foundNew = true
 			}
 		}
 		if !foundNew {
-			t.Fatalf("async STUN publish missing new srflx 198.51.100.21:42002: %+v", m.Candidates)
+			t.Fatalf("async STUN publish missing new srflx 198.51.100.21:42002: %+v", m.cands)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for async STUN refresh publish")
@@ -401,52 +409,45 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 	primary := startControllableSTUN(t, mappedOld)
 	secondary := startControllableSTUN(t, mappedOld)
 
-	srv := newInnerServer(hostKey(t), "")
-	dl := listenDirect(srv, io.Discard, StunConfig{
-		Primary:     primary.addr,
-		Secondaries: []string{secondary.addr},
+	dl, err := New(Config{
+		HostKey: hostKey(t),
+		Stun: StunConfig{
+			Primary:     primary.addr,
+			Secondaries: []string{secondary.addr},
+		},
+		DisableMDNS: true,
+		Log:         io.Discard,
 	})
-	if dl == nil {
-		t.Fatal("listenDirect returned nil")
+	if err != nil || dl == nil {
+		t.Fatalf("New returned (%v, %v)", dl, err)
 	}
 	defer dl.Close()
 
 	dl.stun.keepaliveInterval = time.Hour
-	changes := make(chan netmon.Change, 16)
-	dl.stun.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
+	changes := make(chan link.NetChange, 16)
+	dl.stun.subscribeNetmon = func(context.Context) (<-chan link.NetChange, func()) {
 		return changes, func() {}
 	}
 
-	nodeConn, peerConn := net.Pipe()
-	defer nodeConn.Close()
-	defer peerConn.Close()
-	dl.setControl(proto.NewConn(nodeConn))
-
 	var (
 		mu       sync.Mutex
-		lastMsg  proto.Msg
+		lastSnap publishedSnap
 		gotFinal = make(chan struct{}, 1)
 	)
-	go func() {
-		pc := proto.NewConn(peerConn)
-		for {
-			m, err := pc.Recv()
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			lastMsg = m
-			mu.Unlock()
-			for _, c := range m.Candidates {
-				if c.Type == "srflx" && c.Host == "198.51.100.31" && c.Port == 43002 {
-					select {
-					case gotFinal <- struct{}{}:
-					default:
-					}
+	dl.OnUpdate = func() {
+		snap := publishedSnap{cands: dl.Candidates(), nat: dl.NATClass()}
+		mu.Lock()
+		lastSnap = snap
+		mu.Unlock()
+		for _, c := range snap.cands {
+			if c.Type == "srflx" && c.Host == "198.51.100.31" && c.Port == 43002 {
+				select {
+				case gotFinal <- struct{}{}:
+				default:
 				}
 			}
 		}
-	}()
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -467,14 +468,14 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 	primary.setDrop(true)
 	secondary.setDrop(true)
 	for i := 0; i < 5; i++ {
-		changes <- netmon.Change{Reason: netmon.ReasonIface}
+		changes <- link.NetChange{Reason: link.NetChangeIface}
 	}
 	time.Sleep(20 * time.Millisecond)
 	primary.setMapped(mappedNew)
 	secondary.setMapped(mappedNew)
 	primary.setDrop(false)
 	secondary.setDrop(false)
-	changes <- netmon.Change{Reason: netmon.ReasonIface}
+	changes <- link.NetChange{Reason: link.NetChangeIface}
 
 	select {
 	case <-gotFinal:
@@ -486,11 +487,11 @@ func TestNetworkChangedRapidEventsCancelPriorStunRefresh(t *testing.T) {
 	<-loopDone
 
 	mu.Lock()
-	final := lastMsg
+	final := lastSnap
 	mu.Unlock()
-	for _, c := range final.Candidates {
+	for _, c := range final.cands {
 		if c.Type == "srflx" && c.Host == "198.51.100.30" {
-			t.Fatalf("final publish contained stale srflx from old network: %+v", final.Candidates)
+			t.Fatalf("final publish contained stale srflx from old network: %+v", final.cands)
 		}
 	}
 }
@@ -503,13 +504,17 @@ func TestStunKeepaliveSilentPrimaryFallsBackToConsensusSecondary(t *testing.T) {
 	sec1 := startControllableSTUN(t, mapped)
 	sec2 := startControllableSTUN(t, mapped)
 
-	srv := newInnerServer(hostKey(t), "")
-	dl := listenDirect(srv, io.Discard, StunConfig{
-		Primary:     primary.addr,
-		Secondaries: []string{sec1.addr, sec2.addr},
+	dl, err := New(Config{
+		HostKey: hostKey(t),
+		Stun: StunConfig{
+			Primary:     primary.addr,
+			Secondaries: []string{sec1.addr, sec2.addr},
+		},
+		DisableMDNS: true,
+		Log:         io.Discard,
 	})
-	if dl == nil {
-		t.Fatal("listenDirect returned nil")
+	if err != nil || dl == nil {
+		t.Fatalf("New returned (%v, %v)", dl, err)
 	}
 	defer dl.Close()
 
@@ -521,7 +526,7 @@ func TestStunKeepaliveSilentPrimaryFallsBackToConsensusSecondary(t *testing.T) {
 	if got := dl.stun.refreshCount.Load(); got != 1 {
 		t.Fatalf("stunRefreshCount after initial gather = %d, want 1", got)
 	}
-	nat := dl.natClass()
+	nat := dl.NATClass()
 	srflx, _ := dl.stun.srflxPair()
 	if nat != stun.NATCone {
 		t.Fatalf("nat = %q, want %q", nat, stun.NATCone)

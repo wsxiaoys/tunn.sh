@@ -1,4 +1,4 @@
-package node
+package listener
 
 import (
 	"context"
@@ -10,11 +10,11 @@ import (
 	"strings"
 	"sync"
 
-	"tunn.sh/internal/x/link/mdns"
+	"tunn.sh/internal/x/link/internal/mdns"
 	"tunn.sh/internal/x/netiface"
 )
 
-// mdnsState owns the node's room-scoped LAN admission token and mDNS LAN
+// mdnsState owns the listener's room-scoped LAN admission token and mDNS LAN
 // discovery service lifecycle.
 type mdnsState struct {
 	enabled    bool
@@ -77,26 +77,26 @@ func (m *mdnsState) close() {
 	}
 }
 
-// setRoom updates the node's room and name for mDNS LAN discovery and
+// SetRoom updates the listener's room and name for mDNS LAN discovery and
 // room-scoped off-relay direct-link admission. Safe to call before or after
-// serve() starts, and nil-safe.
-func (d *directLink) setRoom(room, nodeName string) {
-	if d == nil {
+// Start(), and nil-safe.
+func (l *Listener) SetRoom(room, nodeName string) {
+	if l == nil {
 		return
 	}
-	d.mdns.setRoom(room, nodeName)
-	d.refreshMDNS()
+	l.mdns.setRoom(room, nodeName)
+	l.refreshMDNS()
 }
 
-// validLANToken reports whether tok matches this node's current room-scoped
+// validLANToken reports whether tok matches this listener's current room-scoped
 // off-relay LAN admission token and remote is a non-public (LAN/loopback)
 // address. Never weakens the relay-minted punch token path and never admits a
-// token outside the node's current room.
-func (d *directLink) validLANToken(tok string, remote net.Addr) bool {
-	if d == nil {
+// token outside the listener's current room.
+func (l *Listener) validLANToken(tok string, remote net.Addr) bool {
+	if l == nil {
 		return false
 	}
-	return d.mdns.validLANToken(tok, remote)
+	return l.mdns.validLANToken(tok, remote)
 }
 
 // isLANRemoteAddr reports whether remote is a non-public address (loopback,
@@ -140,62 +140,66 @@ func isLANRemoteAddr(remote net.Addr) bool {
 	return !netiface.IsPublic(ip.Unmap())
 }
 
-// startMDNS starts the node's mDNS advertiser/listener when enabled. A bind
-// failure is logged and non-fatal so the node keeps serving normally.
-func (d *directLink) startMDNS(ctx context.Context) {
-	if d == nil || !d.mdns.enabled {
+// startMDNS starts the listener's mDNS advertiser/listener when enabled. A bind
+// failure is logged and non-fatal so the listener keeps serving normally.
+func (l *Listener) startMDNS(ctx context.Context) {
+	if l == nil || !l.mdns.enabled {
 		return
 	}
 	svc, err := mdns.New(mdns.Config{
 		Advertise:  true,
-		Transports: d.mdns.transports,
+		Transports: l.mdns.transports,
 	})
 	if err != nil {
-		fmt.Fprintf(d.log, "tunn.sh: mdns: %v (LAN discovery disabled)\n", err)
+		fmt.Fprintf(l.log, "tunn.sh: mdns: %v (LAN discovery disabled)\n", err)
 		return
 	}
-	d.mdns.setService(svc)
-	d.refreshMDNS()
+	l.mdns.setService(svc)
+	l.refreshMDNS()
 	svc.Run(ctx)
 }
 
 // reloadMDNS reloads mDNS multicast transports across the host's current active
 // LAN interfaces and refreshes the advertised Peer record. Called on netmon
 // network changes so newly attached interfaces join the multicast group without
-// restarting the node.
-func (d *directLink) reloadMDNS() {
-	if d == nil {
+// restarting the listener.
+func (l *Listener) reloadMDNS() {
+	if l == nil {
 		return
 	}
-	if svc := d.mdns.service(); svc != nil {
+	if svc := l.mdns.service(); svc != nil {
 		if err := svc.Reload(); err != nil {
-			fmt.Fprintf(d.log, "tunn.sh: mdns reload: %v\n", err)
+			fmt.Fprintf(l.log, "tunn.sh: mdns reload: %v\n", err)
 		}
 	}
-	d.refreshMDNS()
+	l.refreshMDNS()
 }
 
-// refreshMDNS updates the mDNS service's advertised Peer record from the node's
-// current room, node name, ed25519 host key, and local host candidates.
-func (d *directLink) refreshMDNS() {
-	if d == nil {
+// refreshMDNS updates the mDNS service's advertised Peer record from the
+// listener's current room, node name, ed25519 host key, and local host
+// candidates.
+func (l *Listener) refreshMDNS() {
+	if l == nil {
 		return
 	}
-	svc, room, name := d.mdns.snapshot()
+	svc, room, name := l.mdns.snapshot()
 	if svc == nil {
 		return
 	}
 	roomTok := mdns.RoomToken(room)
 	peerTag := mdns.PeerTag(room, name)
-	if roomTok == "" || peerTag == "" || d.port <= 0 || d.port > 65535 {
+	if roomTok == "" || peerTag == "" || l.port <= 0 || l.port > 65535 {
 		svc.SetSelf(mdns.Peer{})
 		return
 	}
-	pub, ok := d.srv.hostPriv.Public().(ed25519.PublicKey)
+	if len(l.hostPriv) != ed25519.PrivateKeySize {
+		return
+	}
+	pub, ok := l.hostPriv.Public().(ed25519.PublicKey)
 	if !ok {
 		return
 	}
-	addrs := d.mdnsHostAddrs()
+	addrs := l.mdnsHostAddrs()
 	if len(addrs) == 0 {
 		return
 	}
@@ -204,20 +208,20 @@ func (d *directLink) refreshMDNS() {
 		PeerTag:   peerTag,
 		HostPub:   pub,
 		Addrs:     addrs,
-		Port:      uint16(d.port),
-		Resume:    d.srv.resume != nil,
+		Port:      uint16(l.port),
+		Resume:    l.resume != nil,
 		TTL:       mdns.DefaultTTL,
 	})
 }
 
 // mdnsHostAddrs returns the local unicast IP addresses to advertise over mDNS.
-// It uses the node's host candidates (honoring TUNN_DIRECT_ADVERTISE when set)
+// It uses the listener's host candidates (honoring Config.Advertise when set)
 // and falls back to 127.0.0.1 only when no non-loopback host address exists
 // (e.g. a loopback-only test container).
-func (d *directLink) mdnsHostAddrs() []netip.Addr {
+func (l *Listener) mdnsHostAddrs() []netip.Addr {
 	var addrs []netip.Addr
 	seen := map[netip.Addr]bool{}
-	for _, c := range d.candidates() {
+	for _, c := range l.Candidates() {
 		if c.Type != "host" {
 			continue
 		}

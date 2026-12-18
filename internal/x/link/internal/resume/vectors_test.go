@@ -11,10 +11,10 @@ import (
 	"testing"
 )
 
-// update rewrites testdata/resume/vectors.json; run `go test ./internal/x/link/resume -update`.
+// update rewrites testdata/resume/vectors.json; run `go test ./internal/x/link/internal/resume -update`.
 var update = flag.Bool("update", false, "rewrite testdata/resume/vectors.json")
 
-const vectorsPath = "../../../../testdata/resume/vectors.json"
+const vectorsPath = "../../../../../testdata/resume/vectors.json"
 
 // vectors records the tunnres! wire contract the resume engine must keep byte
 // for byte: the handshake and every frame encoding exchanged between a node and

@@ -15,8 +15,8 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/natlab"
-	"tunn.sh/internal/x/link/resume"
+	"tunn.sh/internal/x/link/internal/natlab"
+	"tunn.sh/internal/x/link/internal/resume"
 )
 
 // nopDuplex is a do-nothing duplex for a relay winner whose bytes a test never

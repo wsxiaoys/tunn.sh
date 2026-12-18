@@ -1,4 +1,4 @@
-package node
+package listener
 
 import (
 	"context"
@@ -15,9 +15,8 @@ import (
 
 	"github.com/quic-go/quic-go"
 
-	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/natlab"
+	"tunn.sh/internal/x/link/internal/natlab"
 	"tunn.sh/internal/x/stun"
 )
 
@@ -42,35 +41,31 @@ func TestServePunchSymmetricCallerStrideNatlab(t *testing.T) {
 		defer callerEP.Close()
 		defer nodeEP.Close()
 
-		// Bind a real node directLink + innerServer directly onto the cone natlab
-		// endpoint so servePunch runs the real usableCandidates + startSpray path.
+		// Bind a real Listener directly onto the cone natlab endpoint so
+		// HandlePunch runs the real usableCandidates + startSpray path.
 		priv := hostKey(t)
-		srv := newInnerServer(priv, "")
-		dl := &directLink{
-			srv:            srv,
+		dl := &Listener{
+			hostPriv:       priv,
+			hostKeyLine:    formatSSHAuthorizedEd25519(priv),
 			log:            io.Discard,
 			pc:             nodeEP,
 			port:           int(nodeEP.PrivateAddr().Port()),
 			tokens:         newTokenTable(punchTokenTTL, punchTokenMax),
 			relays:         newRelayTable(relayBindLifetime, relaySteadyStateLifetime, relayMaxPairs),
 			prefaceTimeout: directPrefaceTimeout,
+			onStream:       echoStream,
+			onDiagStream:   echoStream,
 			closed:         make(chan struct{}),
 		}
 		dl.stun.init(StunConfig{Primary: "off"})
-		// Keep the keepalive loop's network-change subscription in-process:
-		// the real netmon.Subscribe starts a process-wide watcher goroutine
-		// that is not tied to this context, which a synctest bubble cannot
-		// safely outlive. A never-signalled channel is equivalent here — the
-		// test exercises the punch/spray path, not netmon wakeups.
-		dl.stun.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
-			return make(chan netmon.Change), func() {}
+		dl.stun.subscribeNetmon = func(context.Context) (<-chan link.NetChange, func()) {
+			return make(chan link.NetChange), func() {}
 		}
 		if err := dl.startQUIC(nodeEP); err != nil {
 			t.Fatalf("startQUIC: %v", err)
 		}
 		dl.stun.pc = stun.NewChanConn(dl.quicTr.WriteTo, dl.quicTr.Conn.LocalAddr, dl.stun.ch, dl.closed)
-		srv.direct = dl
-		go dl.serve(ctx)
+		go dl.Start(ctx)
 		t.Cleanup(func() { _ = dl.Close() })
 
 		// Caller runs real dual-STUN on its symmetric endpoint to obtain (p1, p2).
@@ -87,7 +82,7 @@ func TestServePunchSymmetricCallerStrideNatlab(t *testing.T) {
 		}
 
 		const tok = "sym-stride-token"
-		resp := punch(t, srv, link.PunchReq{
+		resp := dl.HandlePunch(ctx, link.PunchReq{
 			Token: tok,
 			Candidates: []link.Candidate{
 				{Type: "srflx", Host: res.V4.Mapped.Addr().String(), Port: int(res.V4.Mapped.Port())},

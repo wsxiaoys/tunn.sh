@@ -13,7 +13,6 @@ import (
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
-	"tunn.sh/internal/x/link/geneve"
 )
 
 // startFakeGeneveRelay spins up a loopback UDP socket that answers Geneve
@@ -29,7 +28,7 @@ func startFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS 
 	}
 	stop := make(chan struct{})
 	var (
-		gpc     *geneve.PacketConn
+		gpc     *testGenevePacketConn
 		relayTr *quic.Transport
 		ln      *quic.EarlyListener
 	)
@@ -39,7 +38,7 @@ func startFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS 
 			_ = pc.Close()
 			t.Fatal(err)
 		}
-		gpc = geneve.NewPacketConn(pc.WriteTo, pc.LocalAddr, stop)
+		gpc = newTestGenevePacketConn(pc.WriteTo, pc.LocalAddr, stop)
 		relayTr = &quic.Transport{Conn: gpc}
 		tlsConf := &tls.Config{
 			Certificates: []tls.Certificate{cert},
@@ -111,7 +110,7 @@ func startFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS 
 				}
 			case link.GeneveProtoQUIC:
 				if gpc != nil {
-					if ap, ok := geneve.UDPAddrPort(addr); ok {
+					if ap, ok := testUDPAddrPort(addr); ok {
 						gpc.Deliver(vni, ap, raw[link.GeneveHeaderLen:])
 					}
 				}

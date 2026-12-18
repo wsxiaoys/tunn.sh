@@ -1,43 +1,30 @@
-package node
+package listener
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"io"
 	"net"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/resume"
+	"tunn.sh/internal/x/link/internal/resume"
 )
 
 // resumeEntry is a DialFunc for a resume.Client that feeds each transport into
-// the node exactly as a real caller would, over one of its entry points. A kind
-// of "" skips the relay stream header and enters at the direct-leg tail (as
-// handleQUIC does after its preface, which declared the resume flag); otherwise
-// it writes a StreamSSHResume header first.
+// a Listener via ServeResume, with optional offline/cut/slowFirstWrite seams.
 type resumeEntry struct {
-	t   *testing.T
-	srv *innerServer
+	dl *Listener
 
-	mu      sync.Mutex
-	kind    string
-	kinds   []string // per-attempt kinds, last repeats (cross-transport tests)
-	attempt int
-	offline bool
-	last    net.Conn
-	// slowFirstWrite, when positive, delays the first transport Write by that
-	// much — a caller whose resume magic arrives after a high-latency RTT.
+	mu             sync.Mutex
+	offline        bool
+	last           net.Conn
 	slowFirstWrite time.Duration
 }
 
@@ -47,33 +34,14 @@ func (d *resumeEntry) dial() (net.Conn, error) {
 		d.mu.Unlock()
 		return nil, errors.New("resumeEntry: offline")
 	}
-	kind := d.kind
-	if len(d.kinds) > 0 {
-		i := d.attempt
-		if i >= len(d.kinds) {
-			i = len(d.kinds) - 1
-		}
-		kind = d.kinds[i]
-	}
-	d.attempt++
+	slow := d.slowFirstWrite
 	d.mu.Unlock()
 
 	cc, sc := net.Pipe()
-	go func() {
-		if kind == "" {
-			d.srv.serveResume(sc, d.srv.resume)
-			return
-		}
-		d.srv.serveStream(sc)
-	}()
-	if kind != "" {
-		if err := proto.WriteStreamHeader(cc, kind); err != nil {
-			return nil, err
-		}
-	}
+	go d.dl.ServeResume(sc)
+
 	d.mu.Lock()
 	d.last = cc
-	slow := d.slowFirstWrite
 	d.mu.Unlock()
 	if slow > 0 {
 		return &slowFirstWrite{Conn: cc, d: slow}, nil
@@ -81,8 +49,6 @@ func (d *resumeEntry) dial() (net.Conn, error) {
 	return cc, nil
 }
 
-// slowFirstWrite delays the first Write by d, simulating a high-RTT link where
-// a caller's first bytes (its resume magic) arrive late.
 type slowFirstWrite struct {
 	net.Conn
 	d    time.Duration
@@ -100,7 +66,6 @@ func (d *resumeEntry) setOffline(v bool) {
 	d.mu.Unlock()
 }
 
-// cut severs the current transport, as a link drop would.
 func (d *resumeEntry) cut() {
 	d.mu.Lock()
 	c := d.last
@@ -110,18 +75,9 @@ func (d *resumeEntry) cut() {
 	}
 }
 
-// runResumeClient starts a resume.Client over d and returns it once its first
-// transport is up.
 func runResumeClient(t *testing.T, d *resumeEntry) (*resume.Client, context.CancelFunc) {
 	t.Helper()
-	return runResumeClientWith(t, d, resume.ClientDefaults())
-}
-
-// runResumeClientWith starts a resume.Client over d using cfg and returns it
-// once its first transport is up.
-func runResumeClientWith(t *testing.T, d *resumeEntry, cfg resume.Config) (*resume.Client, context.CancelFunc) {
-	t.Helper()
-	cl, err := resume.NewClient(d.dial, cfg)
+	cl, err := resume.NewClient(d.dial, resume.ClientDefaults())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,77 +92,60 @@ func runResumeClientWith(t *testing.T, d *resumeEntry, cfg resume.Config) (*resu
 	return cl, cancel
 }
 
-// sshOverResume completes an inner SSH handshake over a resume Client's stream.
-func sshOverResume(t *testing.T, cl *resume.Client, srv *innerServer, key ssh.Signer) *ssh.Client {
+func roundTripEcho(t *testing.T, c io.ReadWriter, msg string) {
 	t.Helper()
-	sc, chans, reqs, err := ssh.NewClientConn(cl.Conn(), "tunn.sh", &ssh.ClientConfig{
-		User:            "x",
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(key)},
-		HostKeyCallback: ssh.FixedHostKey(srv.hostKey.PublicKey()),
+	if _, err := c.Write([]byte(msg)); err != nil {
+		t.Fatalf("write %q: %v", msg, err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(c, got); err != nil {
+		t.Fatalf("read %q: %v", msg, err)
+	}
+	if string(got) != msg {
+		t.Fatalf("echo = %q, want %q", got, msg)
+	}
+}
+
+// TestResumeOverServeResume drops a ServeResume transport mid-session and
+// proves the logical session survives reattach on a fresh stream, with a large
+// 300KB payload crossing the drop delivered byte-for-byte.
+func TestResumeOverServeResume(t *testing.T) {
+	t.Parallel()
+	const bigSize = 300000
+	bigPayload := bytes.Repeat([]byte("z"), bigSize)
+
+	dl := startListenerCfg(t, Config{
+		HostKey:     hostKey(t),
+		Stun:        StunConfig{Primary: "off"},
+		DisableMDNS: true,
+		OnStream: func(_ context.Context, c net.Conn) {
+			defer c.Close()
+			buf := make([]byte, 64)
+			for {
+				n, err := c.Read(buf)
+				if n > 0 {
+					if string(buf[:n]) == "BIG" {
+						_, _ = c.Write(bigPayload)
+					} else {
+						_, _ = c.Write(buf[:n])
+					}
+				}
+				if err != nil {
+					return
+				}
+			}
+		},
 	})
-	if err != nil {
-		t.Fatalf("inner ssh over resume: %v", err)
-	}
-	cl2 := ssh.NewClient(sc, chans, reqs)
-	t.Cleanup(func() { cl2.Close() })
-	return cl2
-}
 
-func mustOutput(t *testing.T, cl *ssh.Client, cmd string) string {
-	t.Helper()
-	s, err := cl.NewSession()
-	if err != nil {
-		t.Fatalf("new session: %v", err)
-	}
-	defer s.Close()
-	out, err := s.Output(cmd)
-	if err != nil {
-		t.Fatalf("run %q: %v", cmd, err)
-	}
-	return string(out)
-}
-
-func newResumeServer(t *testing.T) (*innerServer, ssh.Signer) {
-	t.Helper()
-	t.Setenv("SHELL", "/bin/sh")
-	srv := newInnerServer(hostKey(t), "")
-	srv.enableResume()
-	t.Cleanup(srv.closeResume)
-	k := signer(t)
-	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
-	return srv, k
-}
-
-// TestResumeSSHOverStreamSSH drops a relayed StreamSSH transport mid-session and
-// proves the inner SSH session survives the reattach on a fresh stream, with a
-// large output crossing the drop delivered byte-for-byte.
-func TestResumeSSHOverStreamSSH(t *testing.T) {
-	srv, k := newResumeServer(t)
-
-	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSHResume}
+	d := &resumeEntry{dl: dl}
 	cl, _ := runResumeClient(t, d)
-	client := sshOverResume(t, cl, srv, k)
+	vc := cl.Conn()
 
-	if got := mustOutput(t, client, "echo before"); !strings.Contains(got, "before") {
-		t.Fatalf("pre-drop command output = %q", got)
-	}
+	roundTripEcho(t, vc, "before")
 
-	// A large, deterministic output read while the transport is cut mid-stream:
-	// a correct resume replays the missing tail with no loss or duplication, so
-	// the exact byte count and content must match.
-	s, err := client.NewSession()
-	if err != nil {
+	if _, err := vc.Write([]byte("BIG")); err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-	stdout, err := s.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Start("head -c 300000 /dev/zero | tr '\\0' z"); err != nil {
-		t.Fatal(err)
-	}
-	const n = 300000
 	type res struct {
 		b   []byte
 		err error
@@ -214,29 +153,29 @@ func TestResumeSSHOverStreamSSH(t *testing.T) {
 	started := make(chan struct{})
 	ch := make(chan res, 1)
 	go func() {
-		var buf bytes.Buffer
+		var out bytes.Buffer
 		first := make([]byte, 4096)
-		k, rerr := stdout.Read(first)
+		k, rerr := vc.Read(first)
 		if k > 0 {
-			buf.Write(first[:k])
+			out.Write(first[:k])
 		}
 		close(started)
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
+		if rerr != nil {
 			ch <- res{nil, rerr}
 			return
 		}
-		if rerr == nil {
-			if _, cerr := io.Copy(&buf, stdout); cerr != nil {
-				ch <- res{nil, cerr}
-				return
-			}
+		rest := make([]byte, bigSize-k)
+		if _, rerr := io.ReadFull(vc, rest); rerr != nil {
+			ch <- res{nil, rerr}
+			return
 		}
-		ch <- res{buf.Bytes(), s.Wait()}
+		out.Write(rest)
+		ch <- res{out.Bytes(), nil}
 	}()
 	select {
 	case <-started:
 	case <-time.After(10 * time.Second):
-		t.Fatal("large command never started streaming")
+		t.Fatal("large payload never started streaming")
 	}
 	d.cut()
 
@@ -245,30 +184,29 @@ func TestResumeSSHOverStreamSSH(t *testing.T) {
 		if r.err != nil {
 			t.Fatalf("large output across drop: %v", r.err)
 		}
-		if len(r.b) != n || !bytes.Equal(r.b, bytes.Repeat([]byte("z"), n)) {
+		if len(r.b) != bigSize || !bytes.Equal(r.b, bigPayload) {
 			t.Fatalf("large output across drop: got %d bytes (want %d, exact match=%v)",
-				len(r.b), n, bytes.Equal(r.b, bytes.Repeat([]byte("z"), n)))
+				len(r.b), bigSize, bytes.Equal(r.b, bigPayload))
 		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("large command never completed after reattach")
+	case <-time.After(15 * time.Second):
+		t.Fatal("large output never completed after reattach")
 	}
 
-	if got := mustOutput(t, client, "echo after"); !strings.Contains(got, "after") {
-		t.Fatalf("post-drop command output = %q", got)
-	}
+	roundTripEcho(t, vc, "after")
 }
 
-// TestResumeCrossTransportQUICToStreamSSH opens a resume session over the direct
-// QUIC leg, drops it, and reattaches over the relayed StreamSSH leg — proving
-// both entry points share one SSH resume manager.
-func TestResumeCrossTransportQUICToStreamSSH(t *testing.T) {
-	srv, k := newResumeServer(t)
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	if r := punch(t, srv, link.PunchReq{Token: "resume-quic"}); !r.OK {
+// TestResumeCrossTransportQUICToServeResume opens a resume session over the
+// direct QUIC leg, drops it, and reattaches over ServeResume — proving both
+// entry points share one resume manager.
+func TestResumeCrossTransportQUICToServeResume(t *testing.T) {
+	t.Parallel()
+	priv := hostKey(t)
+	dl := startListener(t, priv, StunConfig{Primary: "off"})
+	if r := dl.HandlePunch(t.Context(), link.PunchReq{Token: "resume-quic"}); !r.OK {
 		t.Fatalf("punch refused: %+v", r)
 	}
 
-	relayed := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSHResume}
+	relayed := &resumeEntry{dl: dl}
 
 	var (
 		mu       sync.Mutex
@@ -287,18 +225,15 @@ func TestResumeCrossTransportQUICToStreamSSH(t *testing.T) {
 		first := attempts == 1
 		mu.Unlock()
 		if first {
-			// First transport: the direct QUIC leg, exactly as a tunn dial
-			// direct session would open it.
-			conn := quicDial(t, dl, srv.hostPriv, "resume-quic", link.DirectFlagResume)
+			conn := quicDial(t, dl, priv, "resume-quic", link.DirectFlagResume)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			st, err := conn.OpenStreamSync(ctx)
 			if err != nil {
 				return nil, err
 			}
-			qc := conn
 			mu.Lock()
-			qconn = qc
+			qconn = conn
 			mu.Unlock()
 			return &quicStreamConn{Stream: st, conn: conn}, nil
 		}
@@ -317,28 +252,39 @@ func TestResumeCrossTransportQUICToStreamSSH(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("resume client never became ready")
 	}
-	client := sshOverResume(t, cl, srv, k)
 
-	if got := mustOutput(t, client, "echo over-quic"); !strings.Contains(got, "over-quic") {
-		t.Fatalf("QUIC-leg command output = %q", got)
-	}
+	roundTripEcho(t, cl.Conn(), "over-quic")
 
-	// Drop the QUIC transport; the session must reattach over StreamSSH.
+	// Drop the QUIC transport; the session must reattach over ServeResume.
 	mu.Lock()
 	qc := qconn
 	mu.Unlock()
 	if qc != nil {
 		_ = qc.CloseWithError(0, "")
 	}
-	if got := mustOutput(t, client, "echo over-relay"); !strings.Contains(got, "over-relay") {
-		t.Fatalf("post-cross-transport command output = %q", got)
-	}
+	roundTripEcho(t, cl.Conn(), "over-relay")
 }
 
 func TestRevokeDetachedResumeSession(t *testing.T) {
-	srv, k := newResumeServer(t)
+	t.Parallel()
+	var dl *Listener
+	dl = startListenerCfg(t, Config{
+		HostKey:     hostKey(t),
+		Stun:        StunConfig{Primary: "off"},
+		DisableMDNS: true,
+		OnStream: func(_ context.Context, c net.Conn) {
+			defer c.Close()
+			if !dl.IsResumedConn(c) {
+				t.Errorf("IsResumedConn = false for accepted resumed conn")
+			}
+			if !dl.AttachResumeOwner(c, "ssh:caller-1") {
+				t.Errorf("AttachResumeOwner returned false")
+			}
+			_, _ = io.Copy(c, c)
+		},
+	})
 
-	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSHResume}
+	d := &resumeEntry{dl: dl}
 	cl, err := resume.NewClient(d.dial, resume.ClientDefaults())
 	if err != nil {
 		t.Fatal(err)
@@ -352,19 +298,17 @@ func TestRevokeDetachedResumeSession(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("resume client never became ready")
 	}
-	client := sshOverResume(t, cl, srv, k)
-	if got := mustOutput(t, client, "echo live"); !strings.Contains(got, "live") {
-		t.Fatalf("live command output = %q", got)
-	}
+	roundTripEcho(t, cl.Conn(), "live")
 
 	// Detach and keep it detached: cut the transport and refuse to reconnect.
 	d.setOffline(true)
 	d.cut()
 	eventually(t, 5*time.Second, "resume session to detach", func() bool {
-		return srv.idle()
+		n, _ := dl.BusyResumeSessions(time.Minute)
+		return n == 0
 	})
 
-	srv.setKeys(nil) // revoke the key
+	dl.CloseResumeByOwner("ssh:caller-1")
 
 	// Let the client try to reattach: it must be told the session is gone.
 	d.setOffline(false)
@@ -378,116 +322,49 @@ func TestRevokeDetachedResumeSession(t *testing.T) {
 	}
 }
 
-// TestServeStreamBareSSHResumeEnabled proves an ordinary relayed SSH stream (no
-// resume preface) is served unchanged when resume is enabled.
-func TestServeStreamBareSSHResumeEnabled(t *testing.T) {
-	t.Parallel()
-	srv := newInnerServer(hostKey(t), `printf ok`)
-	srv.enableResume()
-	defer srv.closeResume()
-	k := signer(t)
-	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
-
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	go func() {
-		if a, err := l.Accept(); err == nil {
-			srv.serveStream(a)
-		}
-	}()
-	b, err := net.Dial("tcp", l.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := proto.WriteStreamHeader(b, proto.StreamSSH); err != nil {
-		t.Fatal(err)
-	}
-	sc, chans, reqs, err := ssh.NewClientConn(b, "tunn.sh", &ssh.ClientConfig{
-		User:            "x",
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(k)},
-		HostKeyCallback: ssh.FixedHostKey(srv.hostKey.PublicKey()),
-	})
-	if err != nil {
-		t.Fatalf("bare ssh with resume enabled: %v", err)
-	}
-	cl := ssh.NewClient(sc, chans, reqs)
-	defer cl.Close()
-	if got := mustOutput(t, cl, "echo plain"); !strings.Contains(got, "plain") {
-		t.Fatalf("bare ssh output = %q", got)
-	}
-}
-
 // TestPunchAdvertisesResume checks the PunchResp.Resume capability is set only
-// when the node actually serves resumed sessions.
+// when the listener's resume manager is enabled.
 func TestPunchAdvertisesResume(t *testing.T) {
 	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	startDirect2(t, srv, StunConfig{Primary: "off"})
-	if r := punch(t, srv, link.PunchReq{Token: "no-resume"}); r.Resume {
+	dlOff := startListenerCfg(t, Config{
+		HostKey:       hostKey(t),
+		Stun:          StunConfig{Primary: "off"},
+		DisableMDNS:   true,
+		DisableResume: true,
+	})
+	if r := dlOff.HandlePunch(t.Context(), link.PunchReq{Token: "no-resume"}); r.Resume {
 		t.Fatal("resume advertised while resume is disabled")
 	}
-	srv.enableResume()
-	defer srv.closeResume()
-	if r := punch(t, srv, link.PunchReq{Token: "resume"}); !r.Resume {
+	dlOn := startListener(t, hostKey(t), StunConfig{Primary: "off"})
+	if r := dlOn.HandlePunch(t.Context(), link.PunchReq{Token: "resume"}); !r.Resume {
 		t.Fatal("resume not advertised with resume enabled")
 	}
 }
 
-// TestServeStreamSilentClientServed guards the legacy server-speaks-first path:
-// a caller that writes nothing (as `tunn dial`'s `ssh -W` relay fallback does,
-// waiting for the node's banner for readiness) is served on a plain StreamSSH
-// with no preface sniff — the node's sshd writes the banner first, immediately.
-func TestServeStreamSilentClientServed(t *testing.T) {
-	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	srv.enableResume()
-	defer srv.closeResume()
-	a, b := net.Pipe()
-	go srv.serveStream(b)
-	if err := proto.WriteStreamHeader(a, proto.StreamSSH); err != nil {
-		t.Fatal(err)
-	}
-	// Write nothing: the node must break the silence with its SSH banner.
-	_ = a.SetReadDeadline(time.Now().Add(3 * time.Second))
-	line, err := bufio.NewReader(a).ReadString('\n')
-	if err != nil {
-		t.Fatalf("node sent no banner to a silent legacy client: %v", err)
-	}
-	if !strings.HasPrefix(line, "SSH-2.0-") {
-		t.Fatalf("first server bytes = %q, want an SSH banner", line)
-	}
-}
-
-// TestResumeRelayedSlowFirstByte proves a resumed StreamSSHResume stream is
-// routed to the resume engine with no timer: even when the caller's resume
-// magic arrives 500ms late — a >250ms RTT the old preface-peek window missed —
-// the session opens on the first try.
+// TestResumeRelayedSlowFirstByte proves ServeResume has no sniff timer: even
+// when the caller's resume magic arrives 500ms late, the session opens on the
+// first try.
 func TestResumeRelayedSlowFirstByte(t *testing.T) {
-	srv, k := newResumeServer(t)
-
-	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSHResume, slowFirstWrite: 500 * time.Millisecond}
+	t.Parallel()
+	dl := startListener(t, hostKey(t), StunConfig{Primary: "off"})
+	d := &resumeEntry{dl: dl, slowFirstWrite: 500 * time.Millisecond}
 	cl, _ := runResumeClient(t, d)
-	client := sshOverResume(t, cl, srv, k)
-	if got := mustOutput(t, client, "echo late"); !strings.Contains(got, "late") {
-		t.Fatalf("slow-first-byte relayed session output = %q", got)
-	}
+	roundTripEcho(t, cl.Conn(), "late")
 }
 
 // TestResumeDirectSlowFirstByte proves the direct-QUIC leg routes a resume-
 // flagged hello straight to the resume engine with no timer: a caller whose
 // resume magic arrives 500ms late still opens on the first try over real QUIC.
 func TestResumeDirectSlowFirstByte(t *testing.T) {
-	srv, k := newResumeServer(t)
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	if r := punch(t, srv, link.PunchReq{Token: "slow-direct"}); !r.OK {
+	t.Parallel()
+	priv := hostKey(t)
+	dl := startListener(t, priv, StunConfig{Primary: "off"})
+	if r := dl.HandlePunch(t.Context(), link.PunchReq{Token: "slow-direct"}); !r.OK {
 		t.Fatalf("punch refused: %+v", r)
 	}
 
 	dial := func() (net.Conn, error) {
-		conn := quicDial(t, dl, srv.hostPriv, "slow-direct", link.DirectFlagResume)
+		conn := quicDial(t, dl, priv, "slow-direct", link.DirectFlagResume)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		st, err := conn.OpenStreamSync(ctx)
@@ -509,10 +386,7 @@ func TestResumeDirectSlowFirstByte(t *testing.T) {
 		t.Fatal("resume client never became ready over the direct leg")
 	}
 
-	client := sshOverResume(t, cl, srv, k)
-	if got := mustOutput(t, client, "echo late-quic"); !strings.Contains(got, "late-quic") {
-		t.Fatalf("slow-first-byte direct-QUIC session output = %q", got)
-	}
+	roundTripEcho(t, cl.Conn(), "late-quic")
 }
 
 // openLoopbackQUICStreamPair creates a loopback QUIC connection pair with a
@@ -590,7 +464,6 @@ func openLoopbackQUICStreamPair(t *testing.T) (server *quicStreamConn, client *q
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
-	// Write one byte so the server observes the stream via AcceptStream.
 	if _, err := cliStream.Write([]byte{1}); err != nil {
 		t.Fatalf("client prime write: %v", err)
 	}
@@ -638,7 +511,6 @@ func TestQUICStreamConnCloseUnblocksFlowControlledWrite(t *testing.T) {
 			}
 		}()
 
-		// Wait until the stream receive window is saturated and Write blocks.
 		quiet := time.NewTimer(100 * time.Millisecond)
 		defer quiet.Stop()
 		deadline := time.After(5 * time.Second)
@@ -662,7 +534,6 @@ func TestQUICStreamConnCloseUnblocksFlowControlledWrite(t *testing.T) {
 			}
 		}
 
-		// Close must wake the blocked Write promptly.
 		_ = srvQC.Close()
 		select {
 		case err := <-writeErr:
@@ -697,26 +568,24 @@ func TestQUICStreamConnCloseUnblocksFlowControlledWrite(t *testing.T) {
 	})
 }
 
-func TestResumeServerConfigGraceTTLEnv(t *testing.T) {
+func TestResumeServerConfigGraceTTL(t *testing.T) {
+	t.Parallel()
 	defaults := resume.ServerDefaults()
 	cases := []struct {
 		name     string
-		raw      string
+		ttl      time.Duration
 		wantTTL  time.Duration
 		wantReap time.Duration
 	}{
-		{"unset", "", defaults.GraceTTL, defaults.ReapInterval},
-		{"valid_short", "2s", 2 * time.Second, 500 * time.Millisecond},
-		{"valid_very_short_clamps_reap", "100ms", 100 * time.Millisecond, 50 * time.Millisecond},
-		{"valid_large_keeps_default_reap", "10m", 10 * time.Minute, defaults.ReapInterval},
-		{"invalid_not-a-duration", "not-a-duration", defaults.GraceTTL, defaults.ReapInterval},
-		{"invalid_0s", "0s", defaults.GraceTTL, defaults.ReapInterval},
-		{"invalid_-2s", "-2s", defaults.GraceTTL, defaults.ReapInterval},
+		{"zero_uses_default", 0, defaults.GraceTTL, defaults.ReapInterval},
+		{"negative_uses_default", -2 * time.Second, defaults.GraceTTL, defaults.ReapInterval},
+		{"valid_short", 2 * time.Second, 2 * time.Second, 500 * time.Millisecond},
+		{"valid_very_short_clamps_reap", 100 * time.Millisecond, 100 * time.Millisecond, 50 * time.Millisecond},
+		{"valid_large_keeps_default_reap", 10 * time.Minute, 10 * time.Minute, defaults.ReapInterval},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("TUNN_RESUME_GRACE_TTL", tc.raw)
-			cfg := resumeServerConfig()
+			cfg := resumeServerConfig(tc.ttl)
 			if cfg.GraceTTL != tc.wantTTL {
 				t.Fatalf("GraceTTL = %v, want %v", cfg.GraceTTL, tc.wantTTL)
 			}

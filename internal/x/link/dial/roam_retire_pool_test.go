@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/resume"
+	"tunn.sh/internal/x/link/internal/resume"
 )
 
 type roamPoolEvent struct {

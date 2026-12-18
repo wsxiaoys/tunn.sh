@@ -1,4 +1,4 @@
-package node
+package listener
 
 import (
 	"context"
@@ -12,36 +12,45 @@ import (
 
 	"github.com/quic-go/quic-go"
 
-	"tunn.sh/internal/diag"
-	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/geneve"
-	"tunn.sh/internal/x/link/natlab"
+	"tunn.sh/internal/x/link/internal/geneve"
+	"tunn.sh/internal/x/link/internal/natlab"
 	"tunn.sh/internal/x/stun"
 )
 
-func newNatlabDirectLink(t *testing.T, ctx context.Context, srv *innerServer, ep *natlab.Endpoint) *directLink {
+func echoPing(st io.ReadWriter, payload []byte) error {
+	if _, err := st.Write(payload); err != nil {
+		return err
+	}
+	got := make([]byte, len(payload))
+	_, err := io.ReadFull(st, got)
+	return err
+}
+
+func newNatlabDirectLink(t *testing.T, ctx context.Context, priv ed25519.PrivateKey, ep *natlab.Endpoint) *Listener {
 	t.Helper()
-	dl := &directLink{
-		srv:            srv,
+	dl := &Listener{
+		hostPriv:       priv,
+		hostKeyLine:    formatSSHAuthorizedEd25519(priv),
 		log:            io.Discard,
 		pc:             ep,
 		port:           int(ep.PrivateAddr().Port()),
 		tokens:         newTokenTable(punchTokenTTL, punchTokenMax),
 		relays:         newRelayTable(relayBindLifetime, relaySteadyStateLifetime, relayMaxPairs),
 		prefaceTimeout: directPrefaceTimeout,
+		onStream:       echoStream,
+		onDiagStream:   echoStream,
 		closed:         make(chan struct{}),
 	}
 	dl.stun.init(StunConfig{Primary: "off"})
-	dl.stun.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
-		return make(chan netmon.Change), func() {}
+	dl.stun.subscribeNetmon = func(context.Context) (<-chan link.NetChange, func()) {
+		return make(chan link.NetChange), func() {}
 	}
 	if err := dl.startQUIC(ep); err != nil {
 		t.Fatalf("startQUIC: %v", err)
 	}
 	dl.stun.pc = stun.NewChanConn(dl.quicTr.WriteTo, dl.quicTr.Conn.LocalAddr, dl.stun.ch, dl.closed)
-	srv.direct = dl
-	go dl.serve(ctx)
+	go dl.Start(ctx)
 	t.Cleanup(func() { _ = dl.Close() })
 	return dl
 }
@@ -108,10 +117,9 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 			relayEP.SetImpairment(natlab.Impairment{Latency: 50 * time.Millisecond})
 			targetEP.SetImpairment(natlab.Impairment{Latency: 75 * time.Millisecond})
 
-			rSrv := newInnerServer(hostKey(t), "")
-			_ = newNatlabDirectLink(t, ctx, rSrv, relayEP)
-			bSrv := newInnerServer(hostKey(t), "")
-			dlB := newNatlabDirectLink(t, ctx, bSrv, targetEP)
+			dlR := newNatlabDirectLink(t, ctx, hostKey(t), relayEP)
+			bPriv := hostKey(t)
+			dlB := newNatlabDirectLink(t, ctx, bPriv, targetEP)
 
 			// Caller dual-STUN.
 			legs := []stun.Leg{
@@ -135,7 +143,7 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 
 			const vni = uint32(0x102030)
 			// Server arms R and signals B in parallel.
-			armResp := armViaRelay(t, rSrv, link.RelayControl{
+			armResp, _, _ := dlR.HandleRelay(ctx, link.RelayControl{
 				Role:                  "relay",
 				VNI:                   vni,
 				TokenA:                "tokA1",
@@ -146,7 +154,7 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 				SteadyStateLifetimeMs: 600000,
 			})
 			if !armResp.OK {
-				t.Fatalf("armViaRelay: %+v", armResp)
+				t.Fatalf("HandleRelay: %+v", armResp)
 			}
 			dlB.tokens.add("punch1")
 			go dlB.bindRelay(link.RelayControl{
@@ -172,7 +180,7 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 			tBind := time.Since(t0)
 
 			// Caller handshakes tunn-direct/3 end-to-end pinning B's host key!
-			bPub := bSrv.hostPriv.Public().(ed25519.PublicKey)
+			bPub := bPriv.Public().(ed25519.PublicKey)
 			gaddr := geneve.NewAddr(relayEP.PublicAddr(), vni)
 			qconn, err := relayTr.Dial(dctx, gaddr, directClientTLS3(bPub, "punch1", link.DirectFlagDiag, nil), relayQUICListenerConfig())
 			if err != nil {
@@ -185,12 +193,11 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 			if err != nil {
 				t.Fatalf("OpenStreamSync: %v", err)
 			}
-			dc := diag.NewConn(st)
-			rtt, err := dc.Ping([]byte("tunn-ping"))
-			if err != nil {
-				t.Fatalf("diag.Ping failed after %s (bind=%s, hs=%s): %v", time.Since(t0), tBind, tHandshake, err)
+			tPing := time.Now()
+			if err := echoPing(st, []byte("tunn-ping")); err != nil {
+				t.Fatalf("echoPing failed after %s (bind=%s, hs=%s): %v", time.Since(t0), tBind, tHandshake, err)
 			}
-			t.Logf("baseline OK: bind=%s hs=%s ping_rtt=%s total=%s", tBind, tHandshake, rtt, time.Since(t0))
+			t.Logf("baseline OK: bind=%s hs=%s ping_rtt=%s total=%s", tBind, tHandshake, time.Since(tPing), time.Since(t0))
 		})
 	})
 
@@ -214,11 +221,10 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 			relayEP.SetImpairment(natlab.Impairment{Latency: 30 * time.Millisecond})
 			targetEP.SetImpairment(natlab.Impairment{Latency: 30 * time.Millisecond})
 
-			rSrv := newInnerServer(hostKey(t), "")
-			_ = newNatlabDirectLink(t, ctx, rSrv, relayEP)
-			bSrv := newInnerServer(hostKey(t), "")
-			dlB := newNatlabDirectLink(t, ctx, bSrv, targetEP)
-			bPub := bSrv.hostPriv.Public().(ed25519.PublicKey)
+			dlR := newNatlabDirectLink(t, ctx, hostKey(t), relayEP)
+			bPriv := hostKey(t)
+			dlB := newNatlabDirectLink(t, ctx, bPriv, targetEP)
+			bPub := bPriv.Public().(ed25519.PublicKey)
 
 			legs := []stun.Leg{
 				{Server: primary.String(), Addr: net.UDPAddrFromAddrPort(primary)},
@@ -246,7 +252,7 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 
 			// 1. Warm session on VNI 201 to receive B's 0-RTT session ticket.
 			const vni1 = uint32(201)
-			if resp := armViaRelay(t, rSrv, link.RelayControl{
+			if resp, _, _ := dlR.HandleRelay(ctx, link.RelayControl{
 				Role: "relay", VNI: vni1, TokenA: "warmA", TokenB: "warmB",
 				PeerACands: aCands, PeerBCands: bCands,
 			}); !resp.OK {
@@ -268,7 +274,7 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 			if err != nil {
 				t.Fatalf("open stream vni1: %v", err)
 			}
-			if _, err := diag.NewConn(st1).Ping([]byte("warm")); err != nil {
+			if err := echoPing(st1, []byte("warm")); err != nil {
 				t.Fatalf("ping vni1: %v", err)
 			}
 			// Wait for B's NewSessionTicket to arrive.
@@ -279,7 +285,7 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 
 			// 2. Second session on VNI 202 resumes in 0-RTT directly with B.
 			const vni2 = uint32(202)
-			if resp := armViaRelay(t, rSrv, link.RelayControl{
+			if resp, _, _ := dlR.HandleRelay(ctx, link.RelayControl{
 				Role: "relay", VNI: vni2, TokenA: "fastA", TokenB: "fastB",
 				PeerACands: aCands, PeerBCands: bCands,
 			}); !resp.OK {
@@ -300,7 +306,7 @@ func TestPeerRelaySymmetricNatlab(t *testing.T) {
 			if err != nil {
 				t.Fatalf("open stream vni2: %v", err)
 			}
-			if _, err := diag.NewConn(st2).Ping([]byte("0rtt")); err != nil {
+			if err := echoPing(st2, []byte("0rtt")); err != nil {
 				t.Fatalf("ping vni2: %v", err)
 			}
 			<-q2.HandshakeComplete()

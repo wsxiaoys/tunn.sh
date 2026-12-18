@@ -25,8 +25,49 @@ import (
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/resume"
+	"tunn.sh/internal/x/link/listener"
 )
+
+// directPrefaceTimeout bounds how long a StreamPunch or StreamRelay stream may
+// take to send its request line before the node hangs up.
+const directPrefaceTimeout = 5 * time.Second
+
+// controlPublisher coordinates the active relay control stream and coalesces
+// candidate refreshes that occur while no control stream is installed (e.g.
+// during the hello↔welcome RTT).
+type controlPublisher struct {
+	mu      sync.Mutex
+	conn    *proto.Conn
+	pending bool
+}
+
+// set installs c (or clears it when nil) and reports whether a deferred
+// candidate publish must be flushed now.
+func (p *controlPublisher) set(c *proto.Conn) (flush bool) {
+	p.mu.Lock()
+	p.conn = c
+	flush = c != nil && p.pending
+	if flush {
+		p.pending = false
+	}
+	p.mu.Unlock()
+	return flush
+}
+
+// takeForPublish returns the active control stream if one is installed;
+// otherwise it records a pending publish so the next non-nil set flushes it.
+func (p *controlPublisher) takeForPublish() *proto.Conn {
+	p.mu.Lock()
+	c := p.conn
+	if c == nil {
+		p.pending = true
+		p.mu.Unlock()
+		return nil
+	}
+	p.pending = false
+	p.mu.Unlock()
+	return c
+}
 
 // sshActivityConn wraps an inner SSH transport and records the last time it
 // carried inbound bytes, so the server can tell a session that is actively in
@@ -35,12 +76,11 @@ type sshActivityConn struct {
 	net.Conn
 	mu      sync.Mutex
 	last    time.Time
-	resumed bool // a resume.VirtualConn: the transport may detach while the entry lives
+	resumed bool // a resumed session: the transport may detach while the entry lives
 }
 
 func newSSHActivityConn(c net.Conn) *sshActivityConn {
-	_, resumed := c.(*resume.VirtualConn)
-	return &sshActivityConn{Conn: c, last: time.Now(), resumed: resumed}
+	return &sshActivityConn{Conn: c, last: time.Now(), resumed: listener.IsResumedConn(c)}
 }
 
 func (a *sshActivityConn) Read(p []byte) (int, error) {
@@ -71,9 +111,14 @@ type innerServer struct {
 	hostPriv ed25519.PrivateKey
 	shell    string // --shell: command for plain interactive logins
 
-	// direct is the node's direct-listener aggregate (rung 1 TCP + rung 2
-	// UDP/QUIC), set in Run. A StreamPunch header is handed to it.
-	direct *directLink
+	// direct is the node's direct-link listener (UDP/QUIC, STUN, mDNS, and
+	// session-resume manager), set in Run. StreamPunch/StreamRelay/StreamSSHResume
+	// streams are delegated to it.
+	direct *listener.Listener
+
+	// ctrl coordinates the active relay control stream for live candidate
+	// refreshes triggered by direct's OnUpdate callback.
+	ctrl controlPublisher
 
 	// agents periodically samples muxer agent state and publishes TypeAgents
 	// snapshots over the active control stream. Set in Run; nil in bare unit
@@ -134,13 +179,6 @@ type innerServer struct {
 	// upgrading is set while a deferred upgrade goroutine owns pendingBuild, so
 	// two session teardowns cannot start the same download twice.
 	upgrading bool
-
-	// resume is the ET-style session-resume manager for inner SSH sessions
-	// (shared by the relayed StreamSSHResume leg and the direct QUIC leg). It is
-	// nil until enableResume (Run calls it; a bare unit-test server may leave it
-	// nil, which simply disables resume). It lives for the process, not one
-	// relay connection, so a session survives a relay reconnect.
-	resume *resume.Manager
 
 	// exitRegistry tracks live DirectALPNExit QUIC connections by caller SSH
 	// key fingerprint so setKeys revocation immediately closes them.
@@ -230,17 +268,19 @@ func (s *innerServer) setKeys(lines []string) {
 	s.agents.setRecipients(edKeys)
 	// Removing a previously authorized caller key invalidates every direct
 	// (rung-3) TLS session ticket minted while it was authorized: rotating the
-	// node's ticket key makes the next ticket-only dial fail to resume and be
-	// refused at once (see handleQUIC3), so a revoked key's warm 0-RTT LAN
-	// path stops working immediately rather than at ticket expiry.
+	// listener's ticket key makes the next ticket-only dial fail to resume and
+	// be refused at once, so a revoked key's warm 0-RTT LAN path stops working
+	// immediately rather than at ticket expiry.
 	if removedKey(prevFps, fps) {
-		if d := s.direct; d != nil {
-			d.rotateTicketKey()
-		}
+		s.direct.RotateTicketKey()
 	}
 	// A revoked key's resumed sessions must die whether they are active or
 	// detached, so they cannot reattach during the grace TTL.
-	s.revokeResume(prevFps, fps)
+	for fp := range prevFps {
+		if !fps[fp] {
+			s.direct.CloseResumeByOwner(sshResumeOwner(fp))
+		}
+	}
 	// A revoked key's live QUIC exit sessions must also be terminated at once.
 	for fp := range prevFps {
 		if !fps[fp] {
@@ -305,15 +345,65 @@ func (s *innerServer) untrackConn(sc *ssh.ServerConn) {
 	s.upgradeIfIdle()
 }
 
+// setControl records the active relay control stream (or clears it on
+// disconnect) so a STUN-driven candidate change can be pushed without
+// reconnecting. If a refresh happened while ctrl was nil (e.g. during the
+// hello↔welcome RTT), it flushes immediately.
+func (s *innerServer) setControl(c *proto.Conn) {
+	if s.ctrl.set(c) {
+		s.publishCandidates()
+	}
+}
+
+// publishCandidates pushes the listener's current candidate set over the active
+// control stream, if any. If called before the control stream is installed, it
+// records a pending flush so setControl sends it once the handshake completes.
+func (s *innerServer) publishCandidates() {
+	if s.direct == nil {
+		return
+	}
+	c := s.ctrl.takeForPublish()
+	if c == nil {
+		return
+	}
+	if err := c.Send(proto.Msg{
+		Type:       proto.TypeCandidates,
+		Candidates: s.direct.Candidates(),
+		NAT:        s.direct.NATClass(),
+	}); err != nil {
+		s.logf("candidates refresh: %v", err)
+	}
+}
+
+// exitHandler returns a listener.ExitHandler wiring exit.Server, authExitConn,
+// and exitRegistry.
+func (s *innerServer) exitHandler(exitSrv *exit.Server) listener.ExitHandler {
+	return listener.ExitHandlerFunc(func(ctx context.Context, conn *quic.Conn, stream0 *quic.Stream, pathKind string, onAuthSuccess func()) {
+		hostPub, _ := s.hostPriv.Public().(ed25519.PublicKey)
+		srv := exitSrv
+		if srv == nil {
+			srv = &exit.Server{}
+		}
+		srv.ServeConn(ctx, conn, stream0, exit.ServeOptions{
+			PrefaceTimeout:  directPrefaceTimeout,
+			HostPub:         hostPub,
+			AuthAndRegister: s.authExitConn,
+			Unregister:      s.exitRegistry.Unregister,
+			OnAuthSuccess:   onAuthSuccess,
+			PathKind:        pathKind,
+		})
+	})
+}
+
+// sshResumeOwner is the SSH resume owner key for a caller fingerprint.
+func sshResumeOwner(fp string) string { return "ssh:" + fp }
+
 // bindSSHResumeOwner tags a resumed inner SSH session with its caller's key
 // fingerprint, so a later setKeys that drops that key can close the logical
-// session even after its transport detaches (CloseByOwner). A non-resume conn
-// (a bare `ssh`/ProxyJump stream, or resume disabled) has no VirtualConn and
-// is skipped — such sessions are still terminated via sshConns if they are
-// active, and never need reattach revocation.
+// session even after its transport detaches (CloseResumeByOwner). A non-resume
+// conn is a no-op.
 func (s *innerServer) bindSSHResumeOwner(c net.Conn, sc *ssh.ServerConn) {
-	vc, ok := c.(*resume.VirtualConn)
-	if !ok || s.resume == nil {
+	if s.direct == nil {
 		return
 	}
 	fp := ""
@@ -321,7 +411,7 @@ func (s *innerServer) bindSSHResumeOwner(c net.Conn, sc *ssh.ServerConn) {
 		fp = sc.Permissions.Extensions["fp"]
 	}
 	if fp != "" {
-		s.resume.AttachOwner(vc.SID(), sshResumeOwner(fp))
+		s.direct.AttachResumeOwner(c, sshResumeOwner(fp))
 	}
 }
 
@@ -341,9 +431,13 @@ func (s *innerServer) serveStream(c net.Conn) {
 		s.serveConn(c)
 	case proto.StreamSSHResume:
 		// A resumed session: the caller wrote the resume magic first, so the
-		// stream goes straight to the resume manager (no sniff, works at any
-		// RTT).
-		s.serveResume(c, s.resume)
+		// stream goes straight to the listener's resume manager (no sniff,
+		// works at any RTT). When no listener is wired, fall back to bare sshd.
+		if s.direct != nil {
+			s.direct.ServeResume(c)
+		} else {
+			s.serveConn(c)
+		}
 	case proto.StreamPunch:
 		s.servePunch(c)
 	case proto.StreamRelay:
@@ -380,30 +474,14 @@ func (s *innerServer) servePunch(c net.Conn) {
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
-	d := s.direct
-	if d == nil || req.Token == "" || len(req.Token) > punchTokenMax {
-		_ = proto.WritePunchLine(c, link.PunchResp{OK: false, Error: "direct links unavailable"})
-		return
+	resp := s.direct.HandlePunch(s.ctx, req)
+	if resp.OK && resp.HostKey == "" {
+		resp.HostKey = s.hostKeyString()
 	}
-	d.tokens.add(req.Token)
-	// Start the spray before answering: the first punch ping then races the
-	// caller's PunchResp read instead of trailing it, and startSpray registers
-	// the token's seen channel synchronously so a probe answered the moment it
-	// arrives is never lost. A failed answer write stops the spray.
-	var stop func()
-	if cands := usableCandidates(req.Candidates); len(cands) > 0 {
-		stop = d.startSpray(req.Token, cands)
-	}
-	if err := proto.WritePunchLine(c, link.PunchResp{
-		OK:         true,
-		HostKey:    s.hostKeyString(),
-		Candidates: d.candidates(),
-		Resume:     s.resume != nil,
-	}); err != nil {
-		if stop != nil {
-			stop()
-		}
-		return
+	if err := proto.WritePunchLine(c, resp); err != nil {
+		// The caller hung up: stop the spray for this token instead of letting
+		// it keep probing for the rest of its duration.
+		s.direct.StopSpray(req.Token)
 	}
 }
 
@@ -424,58 +502,13 @@ func (s *innerServer) serveRelay(c net.Conn) {
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
-	d := s.direct
-	if d == nil {
-		_ = proto.WriteRelayLine(c, link.RelayControlResp{OK: false, Error: "direct links unavailable"})
+	resp, cleanup, _ := s.direct.HandleRelay(s.ctx, ctrl)
+	if err := proto.WriteRelayLine(c, resp); err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
 		return
 	}
-	switch ctrl.Role {
-	case "relay":
-		s.armRelaySlot(c, d, ctrl)
-	case "target":
-		s.dialRelayTarget(c, d, ctrl)
-	default:
-		_ = proto.WriteRelayLine(c, link.RelayControlResp{OK: false, Error: "unknown role"})
-	}
-}
-
-// armRelaySlot installs R's Geneve VNI forwarding slot for a caller ↔ target
-// pair and answers the server. It refuses a malformed VNI/token pair and a full
-// slot table ("relay busy"). Once armed, it sprays punch probes at each peer so
-// R's NAT opens toward both; peers then complete the 3-way Geneve bind and R
-// forwards their QUIC datagrams in place.
-func (s *innerServer) armRelaySlot(c net.Conn, d *directLink, ctrl link.RelayControl) {
-	bindTTL := time.Duration(ctrl.BindLifetimeMs) * time.Millisecond
-	steadyTTL := time.Duration(ctrl.SteadyStateLifetimeMs) * time.Millisecond
-	slot, ok := d.relays.install(ctrl.VNI, ctrl.TokenA, ctrl.TokenB,
-		usableCandidates(ctrl.PeerACands), usableCandidates(ctrl.PeerBCands),
-		bindTTL, steadyTTL)
-	if !ok {
-		_ = proto.WriteRelayLine(c, link.RelayControlResp{OK: false, Error: "relay busy"})
-		return
-	}
-	if err := proto.WriteRelayLine(c, link.RelayControlResp{OK: true}); err != nil {
-		d.relays.remove(slot.vni) // never leave an orphan slot behind
-		return
-	}
-	d.startSpray(ctrl.TokenA, slot.peerACands)
-	d.startSpray(ctrl.TokenB, slot.peerBCands)
-}
-
-// dialRelayTarget admits A's one-time punch token on B, answers the server,
-// and starts B's 3-way Geneve bind with R. Once bound, R forwards A's
-// end-to-end tunn-direct/3 QUIC handshake straight to B's virtual Geneve
-// listener (d.relayLn).
-func (s *innerServer) dialRelayTarget(c net.Conn, d *directLink, ctrl link.RelayControl) {
-	if ctrl.VNI == 0 || ctrl.VNI > link.GeneveMaxVNI || ctrl.Token == "" || ctrl.PunchToken == "" {
-		_ = proto.WriteRelayLine(c, link.RelayControlResp{OK: false, Error: "bad target request"})
-		return
-	}
-	d.tokens.add(ctrl.PunchToken)
-	if err := proto.WriteRelayLine(c, link.RelayControlResp{OK: true}); err != nil {
-		return
-	}
-	go d.bindRelay(ctrl)
 }
 
 // serveConn runs one inner SSH connection on a relayed stream or a direct

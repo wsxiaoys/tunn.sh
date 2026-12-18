@@ -15,8 +15,8 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/cand"
-	"tunn.sh/internal/x/link/geneve"
+	"tunn.sh/internal/x/link/internal/cand"
+	"tunn.sh/internal/x/link/internal/geneve"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )

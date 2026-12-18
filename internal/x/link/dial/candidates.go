@@ -3,7 +3,7 @@ package dial
 import (
 	"context"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/cand"
+	"tunn.sh/internal/x/link/internal/cand"
 	"tunn.sh/internal/x/stun"
 )
 

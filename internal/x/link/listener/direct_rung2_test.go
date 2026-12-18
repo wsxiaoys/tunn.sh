@@ -1,4 +1,4 @@
-package node
+package listener
 
 import (
 	"context"
@@ -14,60 +14,16 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )
 
-// startDirect2 binds and serves a rung-2 direct listener over a cancellable
-// context and wires it onto the inner server (so servePunch finds it).
-func startDirect2(t *testing.T, srv *innerServer, sc StunConfig) *directLink {
-	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	dl := listenDirect(srv, io.Discard, sc)
-	if dl == nil {
-		cancel()
-		t.Fatal("listenDirect returned nil")
-	}
-	srv.direct = dl
-	go dl.serve(ctx)
-	t.Cleanup(func() {
-		cancel()
-		_ = dl.Close()
-	})
-	return dl
-}
-
-// punch runs one StreamPunch exchange against srv over an in-memory pipe and
-// returns the node's answer.
-func punch(t *testing.T, srv *innerServer, req link.PunchReq) link.PunchResp {
-	t.Helper()
-	node, caller := net.Pipe()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		srv.servePunch(node)
-	}()
-	if err := proto.WritePunchLine(caller, req); err != nil {
-		t.Fatal(err)
-	}
-	var resp link.PunchResp
-	if err := proto.ReadPunchLine(caller, &resp); err != nil {
-		t.Fatalf("read punch resp: %v", err)
-	}
-	_ = caller.Close()
-	<-done
-	return resp
-}
-
-// quicDialErr opens a tunn-direct/3 QUIC connection to the node's shared port,
-// pinning the server certificate's ed25519 key against the node's host key and
+// quicDialErr opens a tunn-direct/3 QUIC connection to the listener's shared
+// port, pinning the server certificate's ed25519 key against the host key and
 // carrying token and flags in the TLS 1.3 ServerName.
-func quicDialErr(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, token string, flags byte) (*quic.Conn, error) {
+func quicDialErr(t *testing.T, dl *Listener, hostPriv ed25519.PrivateKey, token string, flags byte) (*quic.Conn, error) {
 	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -86,7 +42,7 @@ func quicDialErr(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, toke
 			}
 			pub, ok := c.PublicKey.(ed25519.PublicKey)
 			if !ok || !pub.Equal(hostPriv.Public()) {
-				return errors.New("node cert key does not match host key")
+				return errors.New("listener cert key does not match host key")
 			}
 			return nil
 		},
@@ -107,9 +63,9 @@ func quicDialErr(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, toke
 	return conn, nil
 }
 
-// quicDial opens a tunn-direct/3 QUIC connection to the node's shared port,
+// quicDial opens a tunn-direct/3 QUIC connection to the listener's shared port,
 // failing the test if the dial fails.
-func quicDial(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, token string, flags byte) *quic.Conn {
+func quicDial(t *testing.T, dl *Listener, hostPriv ed25519.PrivateKey, token string, flags byte) *quic.Conn {
 	t.Helper()
 	conn, err := quicDialErr(t, dl, hostPriv, token, flags)
 	if err != nil {
@@ -121,98 +77,55 @@ func quicDial(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, token s
 	return conn
 }
 
-// quicSSH opens conn's first stream and completes the inner SSH handshake with
-// key.
-func quicSSH(t *testing.T, conn *quic.Conn, hostPub ssh.PublicKey, key ssh.Signer) (*ssh.Client, error) {
-	t.Helper()
+// Direct QUIC stream end-to-end: HandlePunch admits a token, caller pins the
+// listener's cert, OnStream echoes bytes, and a 2nd stream on DirectALPN3 is
+// rejected.
+func TestDirectQUICStreamAndSecondStreamRejected(t *testing.T) {
+	t.Parallel()
+	priv := hostKey(t)
+	dl := startListener(t, priv, StunConfig{Primary: "off"})
+
+	resp := dl.HandlePunch(t.Context(), link.PunchReq{Token: "tok-good"})
+	if !resp.OK || resp.HostKey != dl.hostKeyLine {
+		t.Fatalf("HandlePunch resp: %+v (want host key %q)", resp, dl.hostKeyLine)
+	}
+	if len(resp.Candidates) == 0 {
+		t.Fatal("HandlePunch resp carried no candidates")
+	}
+
+	conn := quicDial(t, dl, priv, "tok-good", 0)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	st, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		t.Fatalf("open stream: %v", err)
+		t.Fatalf("OpenStreamSync: %v", err)
 	}
-	sc, chans, reqs, err := ssh.NewClientConn(&quicStreamConn{Stream: st, conn: conn}, "tunn.sh", &ssh.ClientConfig{
-		User:            "x",
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(key)},
-		HostKeyCallback: ssh.FixedHostKey(hostPub),
-	})
-	if err != nil {
-		_ = st.Close()
-		return nil, err
+	const payload = "hello-direct-quic"
+	if _, err := st.Write([]byte(payload)); err != nil {
+		t.Fatalf("write: %v", err)
 	}
-	cl := ssh.NewClient(sc, chans, reqs)
-	t.Cleanup(func() { cl.Close() })
-	return cl, nil
-}
-
-// A full direct SSH session over QUIC: the node admits a punched token, the
-// caller pins the node's cert, an authorized key is served and a stranger is
-// not.
-func TestDirectQUICSSHSession(t *testing.T) {
-	t.Parallel()
-	srv := newInnerServer(hostKey(t), `printf ok`)
-	good := signer(t)
-	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-
-	// Unauthorized key: the punch admits the link, the inner SSH auth refuses.
-	r1 := punch(t, srv, link.PunchReq{Token: "tok-bad"})
-	if !r1.OK {
-		t.Fatalf("punch refused: %+v", r1)
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(st, got); err != nil {
+		t.Fatalf("read: %v", err)
 	}
-	if _, err := quicSSH(t, quicDial(t, dl, srv.hostPriv, "tok-bad", 0), srv.hostKey.PublicKey(), signer(t)); err == nil {
-		t.Fatal("unauthorized key accepted over QUIC direct link")
+	if string(got) != payload {
+		t.Fatalf("echo = %q, want %q", got, payload)
 	}
 
-	// Authorized key: end to end.
-	r2 := punch(t, srv, link.PunchReq{Token: "tok-good"})
-	if !r2.OK || r2.HostKey != srv.hostKeyString() {
-		t.Fatalf("punch resp: %+v (want host key %q)", r2, srv.hostKeyString())
+	// Opening a second stream on DirectALPN3 must cause the listener to close
+	// the connection with an application error.
+	if st2, err := conn.OpenStreamSync(ctx); err == nil {
+		_, _ = st2.Write([]byte("extra"))
 	}
-	if len(r2.Candidates) == 0 {
-		t.Fatal("punch resp carried no candidates")
-	}
-	cl, err := quicSSH(t, quicDial(t, dl, srv.hostPriv, "tok-good", 0), srv.hostKey.PublicKey(), good)
-	if err != nil {
-		t.Fatalf("authorized quic ssh: %v", err)
-	}
-	s, _ := cl.NewSession()
-	out, err := s.Output("echo hi")
-	if err != nil || string(out) != "hi\n" {
-		t.Fatalf("direct exec over quic: %q %v", out, err)
-	}
-}
-
-// A direct session is revoked on the node: setKeys closes an active QUIC SSH
-// connection whose caller key is no longer authorized.
-func TestDirectQUICRevocation(t *testing.T) {
-	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	k := signer(t)
-	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-
-	punch(t, srv, link.PunchReq{Token: "revoke"})
-	cl, err := quicSSH(t, quicDial(t, dl, srv.hostPriv, "revoke", 0), srv.hostKey.PublicKey(), k)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, _ := cl.NewSession()
-	if out, err := s.Output("echo live"); err != nil || string(out) != "live\n" {
-		t.Fatalf("live session: %q %v", out, err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- cl.Wait() }()
-	srv.setKeys(nil) // revoke
 	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("revoked QUIC direct session stayed open")
+	case <-conn.Context().Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection was not closed after opening a 2nd stream on DirectALPN3")
 	}
 }
 
-// The QUIC server certificate carries the node's ed25519 host key, so a caller
-// can pin it against the host_key learned over the relay.
+// The QUIC server certificate carries the ed25519 host key, so a caller can
+// pin it against the host_key learned over the relay.
 func TestSelfSignedCertMatchesHostKey(t *testing.T) {
 	t.Parallel()
 	priv := hostKey(t)
@@ -226,16 +139,16 @@ func TestSelfSignedCertMatchesHostKey(t *testing.T) {
 	}
 	pub, ok := leaf.PublicKey.(ed25519.PublicKey)
 	if !ok || !pub.Equal(priv.Public()) {
-		t.Fatal("QUIC certificate key does not match the node host key")
+		t.Fatal("QUIC certificate key does not match the host key")
 	}
 }
 
-// servePunch records the token, answers with the host key and candidates, and
+// HandlePunch records the token, answers with the host key and candidates, and
 // sprays a UDP ping at the caller's candidate that the caller can answer.
 func TestPunchReplyAndSpray(t *testing.T) {
 	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	priv := hostKey(t)
+	dl := startListener(t, priv, StunConfig{Primary: "off"})
 
 	caller, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -244,15 +157,15 @@ func TestPunchReplyAndSpray(t *testing.T) {
 	defer caller.Close()
 	cport := caller.LocalAddr().(*net.UDPAddr).Port
 
-	resp := punch(t, srv, link.PunchReq{
+	resp := dl.HandlePunch(t.Context(), link.PunchReq{
 		Token:      "spray-1",
 		Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: cport}},
 	})
 	if !resp.OK {
 		t.Fatalf("punch refused: %+v", resp)
 	}
-	if resp.HostKey != srv.hostKeyString() {
-		t.Fatalf("host key = %q, want %q", resp.HostKey, srv.hostKeyString())
+	if resp.HostKey != dl.hostKeyLine {
+		t.Fatalf("host key = %q, want %q", resp.HostKey, dl.hostKeyLine)
 	}
 	if len(resp.Candidates) == 0 {
 		t.Fatal("punch resp carried no candidates")
@@ -273,7 +186,7 @@ func TestPunchReplyAndSpray(t *testing.T) {
 	if got := link.PunchToken(buf[:n]); got != "spray-1" {
 		t.Fatalf("probe token = %q, want spray-1", got)
 	}
-	// Answer the ping: the node signals the punch and stops spraying.
+	// Answer the ping: the listener signals the punch and stops spraying.
 	if _, err := caller.WriteToUDP(link.EncodePunchProbe(link.PunchKindPong, "spray-1"), from); err != nil {
 		t.Fatal(err)
 	}
@@ -284,8 +197,7 @@ func TestPunchReplyAndSpray(t *testing.T) {
 // and the spray stops cleanly instead of living out its full window.
 func TestStartSprayEarlySignalStops(t *testing.T) {
 	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	dl := startListener(t, hostKey(t), StunConfig{Primary: "off"})
 
 	caller, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -307,33 +219,42 @@ func TestStartSprayEarlySignalStops(t *testing.T) {
 	stop() // idempotent: safe after the spray already stopped
 }
 
-// A WritePunchLine error (the caller hung up after sending its PunchReq)
-// cancels the spray that servePunch started before the answer: the token's seen
-// channel is deregistered far sooner than punchSprayDuration (1.5s), so no
-// spray goroutine lingers.
-func TestServePunchWriteErrorCancelsSpray(t *testing.T) {
+// Calling the stop func returned by startSpray cancels the spray promptly so
+// no spray goroutine lingers.
+func TestStartSprayStopCancelsSpray(t *testing.T) {
 	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	dl := startListener(t, hostKey(t), StunConfig{Primary: "off"})
 
-	node, caller := net.Pipe()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		srv.servePunch(node)
-	}()
-	if err := proto.WritePunchLine(caller, link.PunchReq{
-		Token:      "werr",
-		Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	// Never read the answer; close so the node's WritePunchLine fails.
-	_ = caller.Close()
-	<-done
+	stop := dl.startSpray("werr", []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}})
+	stop()
 	eventually(t, 750*time.Millisecond, "spray for token werr to deregister", func() bool {
 		return !sprayRegistered(dl, "werr")
 	})
+}
+
+// StopSpray cancels the spray started by HandlePunch when the node's PunchResp
+// write fails, so a caller that hangs up does not leave probes running.
+func TestStopSprayCancelsHandlePunchSpray(t *testing.T) {
+	t.Parallel()
+	dl := startListener(t, hostKey(t), StunConfig{Primary: "off"})
+	resp := dl.HandlePunch(t.Context(), link.PunchReq{
+		Token:      "werr",
+		Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}},
+	})
+	if !resp.OK {
+		t.Fatalf("HandlePunch: %+v", resp)
+	}
+	if !sprayRegistered(dl, "werr") {
+		t.Fatal("HandlePunch did not register a spray")
+	}
+	dl.StopSpray("werr")
+	eventually(t, 750*time.Millisecond, "spray for token werr to deregister", func() bool {
+		return !sprayRegistered(dl, "werr")
+	})
+	dl.StopSpray("werr") // idempotent
+	dl.StopSpray("")
+	var nilL *Listener
+	nilL.StopSpray("werr")
 }
 
 // The first spray retry follows at ~25ms rather than the old fixed 100ms: three
@@ -341,8 +262,7 @@ func TestServePunchWriteErrorCancelsSpray(t *testing.T) {
 // (its third probe would not arrive until ~200ms).
 func TestSprayBackoffFirstRetryFasterThanInterval(t *testing.T) {
 	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	dl := startListener(t, hostKey(t), StunConfig{Primary: "off"})
 
 	caller, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -373,31 +293,30 @@ func TestSprayBackoffFirstRetryFasterThanInterval(t *testing.T) {
 }
 
 // sprayRegistered reports whether a spray for token is currently registered.
-func sprayRegistered(d *directLink, token string) bool {
+func sprayRegistered(d *Listener, token string) bool {
 	return d.punch.hasSpray(token)
 }
 
 // An empty token gets an explicit refusal rather than a link.
 func TestPunchEmptyTokenRefused(t *testing.T) {
 	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	startDirect2(t, srv, StunConfig{Primary: "off"})
-	resp := punch(t, srv, link.PunchReq{Token: ""})
+	dl := startListener(t, hostKey(t), StunConfig{Primary: "off"})
+	resp := dl.HandlePunch(t.Context(), link.PunchReq{Token: ""})
 	if resp.OK || resp.Error == "" {
 		t.Fatalf("empty token: %+v, want refusal", resp)
 	}
 }
 
-// A change to the srflx candidate pushes a "candidates" control message over
-// the active control stream, and an unchanged one does not.
+// A change to the srflx candidate triggers OnUpdate, and an unchanged one does
+// not.
 func TestCandidatesRefresh(t *testing.T) {
 	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	dl := startListener(t, hostKey(t), StunConfig{Primary: "off"})
 
-	nodeSide, peerSide := net.Pipe()
-	dl.setControl(proto.NewConn(nodeSide))
-	defer dl.setControl(nil)
+	updates := make(chan publishedSnap, 4)
+	dl.OnUpdate = func() {
+		updates <- publishedSnap{cands: dl.Candidates(), nat: dl.NATClass()}
+	}
 
 	srflx := &link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
 	if !dl.setSrflx(srflx) {
@@ -406,34 +325,31 @@ func TestCandidatesRefresh(t *testing.T) {
 	if dl.setSrflx(&link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}) {
 		t.Fatal("an identical srflx should not count as a change")
 	}
-	if !containsCandidate(dl.candidates(), *srflx) {
-		t.Fatal("candidates() does not include the srflx")
+	if !containsCandidate(dl.Candidates(), *srflx) {
+		t.Fatal("Candidates() does not include the srflx")
 	}
 
-	go dl.publish()
-	_ = peerSide.SetReadDeadline(time.Now().Add(2 * time.Second))
-	m, err := proto.NewConn(peerSide).Recv()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m.Type != proto.TypeCandidates {
-		t.Fatalf("message type = %q, want %q", m.Type, proto.TypeCandidates)
-	}
-	if !containsCandidate(m.Candidates, *srflx) {
-		t.Fatalf("refresh carried no srflx: %+v", m.Candidates)
-	}
-	var host int
-	for _, c := range m.Candidates {
-		if c.Type == "host" {
-			host++
+	dl.publish()
+	select {
+	case m := <-updates:
+		if !containsCandidate(m.cands, *srflx) {
+			t.Fatalf("refresh carried no srflx: %+v", m.cands)
 		}
-	}
-	if host == 0 {
-		t.Fatalf("refresh carried no host candidates: %+v", m.Candidates)
-	}
-	// STUN is off in this listener, so the refresh names the disabled class.
-	if m.NAT != stun.NATDisabled {
-		t.Fatalf("refresh NAT = %q, want %q", m.NAT, stun.NATDisabled)
+		var host int
+		for _, c := range m.cands {
+			if c.Type == "host" {
+				host++
+			}
+		}
+		if host == 0 {
+			t.Fatalf("refresh carried no host candidates: %+v", m.cands)
+		}
+		// STUN is off in this listener, so the refresh names the disabled class.
+		if m.nat != stun.NATDisabled {
+			t.Fatalf("refresh NAT = %q, want %q", m.nat, stun.NATDisabled)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnUpdate")
 	}
 }
 
@@ -441,10 +357,9 @@ func TestCandidatesRefresh(t *testing.T) {
 // gather), and a STUN-driven NAT change counts as a publish-worthy change.
 func TestNATClass(t *testing.T) {
 	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	if got := dl.natClass(); got != stun.NATDisabled {
-		t.Fatalf("disabled listener natClass = %q, want %q", got, stun.NATDisabled)
+	dl := startListener(t, hostKey(t), StunConfig{Primary: "off"})
+	if got := dl.NATClass(); got != stun.NATDisabled {
+		t.Fatalf("disabled listener NATClass = %q, want %q", got, stun.NATDisabled)
 	}
 	if dl.setNAT(stun.NATDisabled) {
 		t.Fatal("setting the same class should not count as a change")
@@ -452,8 +367,8 @@ func TestNATClass(t *testing.T) {
 	if !dl.setNAT(stun.NATCone) {
 		t.Fatal("changing the class should count as a change")
 	}
-	if got := dl.natClass(); got != stun.NATCone {
-		t.Fatalf("natClass = %q, want %q", got, stun.NATCone)
+	if got := dl.NATClass(); got != stun.NATCone {
+		t.Fatalf("NATClass = %q, want %q", got, stun.NATCone)
 	}
 }
 
@@ -470,8 +385,7 @@ func TestStunBindThroughDemux(t *testing.T) {
 	go func() { _ = stun.Serve(sctx, stunPC) }()
 	defer stunPC.Close()
 
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	dl := startListener(t, hostKey(t), StunConfig{Primary: "off"})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -564,53 +478,48 @@ func TestClassifyNonQUIC(t *testing.T) {
 }
 
 // TestNetmonPublishesCandidates proves a netmon change (an interface switch or
-// a wake) republishes the node's candidates immediately, without waiting for the
-// stunKeepalive tick (25s): the LAN host candidates are what a subnet move
-// changes, and they must reach the caller at once.
+// a wake) republishes the listener's candidates immediately, without waiting
+// for the stunKeepalive tick (25s).
 func TestNetmonPublishesCandidates(t *testing.T) {
 	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	dl := listenDirect(srv, io.Discard, StunConfig{Primary: "off"})
-	if dl == nil {
-		t.Fatal("listenDirect returned nil")
+	changes := make(chan link.NetChange, 1)
+	updates := make(chan publishedSnap, 4)
+
+	var dl *Listener
+	dl, err := New(Config{
+		HostKey:     hostKey(t),
+		Stun:        StunConfig{Primary: "off"},
+		DisableMDNS: true,
+		NetMonitor:  chanNetMonitor{ch: changes},
+		Log:         io.Discard,
+		OnUpdate: func() {
+			updates <- publishedSnap{cands: dl.Candidates(), nat: dl.NATClass()}
+		},
+	})
+	if err != nil || dl == nil {
+		t.Fatalf("New returned (%v, %v)", dl, err)
 	}
 	defer dl.Close()
-
-	changes := make(chan netmon.Change, 1)
-	dl.stun.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
-		return changes, func() {}
-	}
-
-	nodeSide, peerSide := net.Pipe()
-	dl.setControl(proto.NewConn(nodeSide))
-	defer dl.setControl(nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go dl.keepaliveLoop(ctx)
 
-	changes <- netmon.Change{Reason: netmon.ReasonIface}
+	changes <- link.NetChange{Reason: link.NetChangeIface}
 
-	// The refresh must arrive promptly (a 2s deadline is far below the 25s
-	// keepalive tick, so a passing read can only come from the netmon path).
-	if err := peerSide.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	m, err := proto.NewConn(peerSide).Recv()
-	if err != nil {
-		t.Fatalf("no candidates refresh after a netmon event: %v", err)
-	}
-	if m.Type != proto.TypeCandidates {
-		t.Fatalf("message type = %q, want %q", m.Type, proto.TypeCandidates)
-	}
-	var host int
-	for _, c := range m.Candidates {
-		if c.Type == "host" {
-			host++
+	select {
+	case m := <-updates:
+		var host int
+		for _, c := range m.cands {
+			if c.Type == "host" {
+				host++
+			}
 		}
-	}
-	if host == 0 {
-		t.Fatalf("refresh carried no host candidates: %+v", m.Candidates)
+		if host == 0 {
+			t.Fatalf("refresh carried no host candidates: %+v", m.cands)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no candidates refresh after a netmon event")
 	}
 }
 
@@ -619,18 +528,20 @@ func TestNetmonPublishesCandidates(t *testing.T) {
 // refreshStun (even across multiple keepalive intervals and netmon events).
 func TestKeepaliveLoopDisabledStunNeverRefreshes(t *testing.T) {
 	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	dl := listenDirect(srv, io.Discard, StunConfig{Primary: "off"})
-	if dl == nil {
-		t.Fatal("listenDirect returned nil")
+	changes := make(chan link.NetChange, 1)
+	dl, err := New(Config{
+		HostKey:     hostKey(t),
+		Stun:        StunConfig{Primary: "off"},
+		DisableMDNS: true,
+		NetMonitor:  chanNetMonitor{ch: changes},
+		Log:         io.Discard,
+	})
+	if err != nil || dl == nil {
+		t.Fatalf("New returned (%v, %v)", dl, err)
 	}
 	defer dl.Close()
 
 	dl.stun.keepaliveInterval = 10 * time.Millisecond
-	changes := make(chan netmon.Change, 1)
-	dl.stun.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
-		return changes, func() {}
-	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -639,7 +550,7 @@ func TestKeepaliveLoopDisabledStunNeverRefreshes(t *testing.T) {
 		dl.keepaliveLoop(ctx)
 	}()
 
-	changes <- netmon.Change{Reason: netmon.ReasonIface}
+	changes <- link.NetChange{Reason: link.NetChangeIface}
 	time.Sleep(60 * time.Millisecond)
 	cancel()
 	<-done
@@ -700,13 +611,12 @@ func containsCandidate(list []link.Candidate, want link.Candidate) bool {
 	return false
 }
 
-// candidates carry the listener's port and only addresses a peer could dial,
+// Candidates carry the listener's port and only addresses a peer could dial,
 // re-enumerated from the host's interfaces; a nil listener reports none.
 func TestDirectCandidates(t *testing.T) {
 	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	for _, c := range dl.candidates() {
+	dl := startListener(t, hostKey(t), StunConfig{Primary: "off"})
+	for _, c := range dl.Candidates() {
 		if c.Type != "host" {
 			t.Errorf("candidate type = %q, want host", c.Type)
 		}
@@ -718,71 +628,101 @@ func TestDirectCandidates(t *testing.T) {
 			t.Errorf("candidate host %q is not a usable address (%v)", c.Host, err)
 		}
 	}
-	var nilLink *directLink
-	if nilLink.candidates() != nil {
+	var nilLink *Listener
+	if nilLink.Candidates() != nil {
 		t.Error("a missing listener must report no candidates")
 	}
 }
 
 func TestDirectCandidatesAdvertiseOverride(t *testing.T) {
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	t.Parallel()
 	srflx := &link.Candidate{Type: "srflx", Host: "198.51.100.10", Port: 44444}
-	dl.setSrflx(srflx)
 
 	t.Run("valid IPv4 override", func(t *testing.T) {
-		t.Setenv("TUNN_DIRECT_ADVERTISE", " 127.0.0.1:41234 ")
-		got := dl.candidates()
+		dl := startListenerCfg(t, Config{
+			HostKey:     hostKey(t),
+			Stun:        StunConfig{Primary: "off"},
+			Advertise:   " 127.0.0.1:41234 ",
+			DisableMDNS: true,
+		})
+		dl.setSrflx(srflx)
+		got := dl.Candidates()
 		want := []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 41234}}
 		if len(got) != 1 || got[0] != want[0] {
-			t.Fatalf("candidates() = %+v, want %+v", got, want)
+			t.Fatalf("Candidates() = %+v, want %+v", got, want)
 		}
-		var nilLink *directLink
-		if nilLink.candidates() != nil {
-			t.Fatal("nil directLink must still return nil when TUNN_DIRECT_ADVERTISE is set")
+		var nilLink *Listener
+		if nilLink.Candidates() != nil {
+			t.Fatal("nil Listener must still return nil")
 		}
 	})
 
 	t.Run("valid IPv4-mapped IPv6 unmaps", func(t *testing.T) {
-		t.Setenv("TUNN_DIRECT_ADVERTISE", "[::ffff:127.0.0.1]:41235")
-		got := dl.candidates()
+		dl := startListenerCfg(t, Config{
+			HostKey:     hostKey(t),
+			Stun:        StunConfig{Primary: "off"},
+			Advertise:   "[::ffff:127.0.0.1]:41235",
+			DisableMDNS: true,
+		})
+		got := dl.Candidates()
 		want := []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 41235}}
 		if len(got) != 1 || got[0] != want[0] {
-			t.Fatalf("candidates() = %+v, want %+v", got, want)
+			t.Fatalf("Candidates() = %+v, want %+v", got, want)
 		}
 	})
 
 	t.Run("valid IPv6 override", func(t *testing.T) {
-		t.Setenv("TUNN_DIRECT_ADVERTISE", "[::1]:41236")
-		got := dl.candidates()
+		dl := startListenerCfg(t, Config{
+			HostKey:     hostKey(t),
+			Stun:        StunConfig{Primary: "off"},
+			Advertise:   "[::1]:41236",
+			DisableMDNS: true,
+		})
+		got := dl.Candidates()
 		want := []link.Candidate{{Type: "host", Host: "::1", Port: 41236}}
 		if len(got) != 1 || got[0] != want[0] {
-			t.Fatalf("candidates() = %+v, want %+v", got, want)
+			t.Fatalf("Candidates() = %+v, want %+v", got, want)
 		}
 	})
 
 	t.Run("valid srflx prefix override", func(t *testing.T) {
-		t.Setenv("TUNN_DIRECT_ADVERTISE", "srflx:127.0.0.1:41237")
-		got := dl.candidates()
+		dl := startListenerCfg(t, Config{
+			HostKey:     hostKey(t),
+			Stun:        StunConfig{Primary: "off"},
+			Advertise:   "srflx:127.0.0.1:41237",
+			DisableMDNS: true,
+		})
+		got := dl.Candidates()
 		want := []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: 41237}}
 		if len(got) != 1 || got[0] != want[0] {
-			t.Fatalf("candidates() = %+v, want %+v", got, want)
+			t.Fatalf("Candidates() = %+v, want %+v", got, want)
 		}
 	})
 
 	t.Run("valid host prefix override", func(t *testing.T) {
-		t.Setenv("TUNN_DIRECT_ADVERTISE", "host:127.0.0.1:41238")
-		got := dl.candidates()
+		dl := startListenerCfg(t, Config{
+			HostKey:     hostKey(t),
+			Stun:        StunConfig{Primary: "off"},
+			Advertise:   "host:127.0.0.1:41238",
+			DisableMDNS: true,
+		})
+		got := dl.Candidates()
 		want := []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 41238}}
 		if len(got) != 1 || got[0] != want[0] {
-			t.Fatalf("candidates() = %+v, want %+v", got, want)
+			t.Fatalf("Candidates() = %+v, want %+v", got, want)
 		}
 	})
 
 	for _, bad := range []string{"not-an-addr", "127.0.0.1:0", "127.0.0.1"} {
 		t.Run("invalid_"+bad, func(t *testing.T) {
-			t.Setenv("TUNN_DIRECT_ADVERTISE", bad)
-			got := dl.candidates()
+			dl := startListenerCfg(t, Config{
+				HostKey:     hostKey(t),
+				Stun:        StunConfig{Primary: "off"},
+				Advertise:   bad,
+				DisableMDNS: true,
+			})
+			dl.setSrflx(srflx)
+			got := dl.Candidates()
 			if !containsCandidate(got, *srflx) {
 				t.Fatalf("invalid override %q did not fall back to normal candidates: %+v", bad, got)
 			}

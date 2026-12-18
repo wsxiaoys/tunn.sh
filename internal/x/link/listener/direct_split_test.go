@@ -1,4 +1,4 @@
-package node
+package listener
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/natlab"
+	"tunn.sh/internal/x/link/internal/natlab"
 	"tunn.sh/internal/x/stun"
 )
 
@@ -82,13 +82,12 @@ func TestSplitExitRetainsSrflxAndSymmetricDropsIt(t *testing.T) {
 // that observed address — while ignoring invalid tokens and oversized probes.
 func TestHandleProbeLearnsPrflxAndReachesBack(t *testing.T) {
 	t.Parallel()
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	dl := startListener(t, hostKey(t), StunConfig{Primary: "off"})
 	nodeAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
 
 	// Caller punches with no advertised candidates (or stale/proxy ones); its
 	// real UDP socket is only revealed when its punch ping reaches the node.
-	resp := punch(t, srv, link.PunchReq{Token: "prflx-1"})
+	resp := dl.HandlePunch(t.Context(), link.PunchReq{Token: "prflx-1"})
 	if !resp.OK {
 		t.Fatalf("punch refused: %+v", resp)
 	}
@@ -195,7 +194,7 @@ func TestHandleProbeLearnsPrflxAndReachesBack(t *testing.T) {
 // at punchTokenMax.
 func TestLearnPrflxBounded(t *testing.T) {
 	t.Parallel()
-	dl := &directLink{
+	dl := &Listener{
 		tokens: newTokenTable(time.Minute, punchTokenMax*2),
 	}
 

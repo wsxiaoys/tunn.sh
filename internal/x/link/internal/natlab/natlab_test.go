@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"tunn.sh/internal/x/link/natlab"
+	"tunn.sh/internal/x/link/internal/natlab"
 	"tunn.sh/internal/x/stun"
 )
 

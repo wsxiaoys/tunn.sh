@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/resume"
+	"tunn.sh/internal/x/link/internal/resume"
 	"tunn.sh/internal/x/netiface"
 )
 

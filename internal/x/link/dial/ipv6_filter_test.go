@@ -14,7 +14,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/geneve"
+	"tunn.sh/internal/x/link/internal/geneve"
 	"tunn.sh/internal/x/netiface"
 )
 

@@ -1,4 +1,4 @@
-package node
+package listener
 
 import (
 	"net"
@@ -9,7 +9,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/geneve"
+	"tunn.sh/internal/x/link/internal/geneve"
 	"tunn.sh/internal/x/netiface"
 )
 
@@ -126,7 +126,7 @@ func TestSpraySynthesizesNAT64AndSkipsUnroutableIPv6(t *testing.T) {
 			_ = tr.Close()
 			_ = pc.Close()
 		}()
-		dl := &directLink{
+		dl := &Listener{
 			quicTr: tr,
 			closed: make(chan struct{}),
 		}
@@ -192,7 +192,7 @@ func TestSpraySynthesizesNAT64AndSkipsUnroutableIPv6(t *testing.T) {
 			_ = tr.Close()
 			_ = pc.Close()
 		}()
-		dl := &directLink{
+		dl := &Listener{
 			quicTr: tr,
 			closed: make(chan struct{}),
 		}
@@ -262,7 +262,7 @@ func TestBindRelaySynthesizesNAT64AndSkipsUnroutableIPv6(t *testing.T) {
 			return len(p), nil
 		}, closed)
 
-		dl := &directLink{
+		dl := &Listener{
 			geneveBinder: binder,
 			closed:       closed,
 		}
@@ -323,7 +323,7 @@ func TestBindRelaySynthesizesNAT64AndSkipsUnroutableIPv6(t *testing.T) {
 			return len(p), nil
 		}, closed)
 
-		dl := &directLink{
+		dl := &Listener{
 			geneveBinder: binder,
 			closed:       closed,
 		}

@@ -1,4 +1,4 @@
-package node
+package listener
 
 import (
 	"context"
@@ -10,13 +10,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )
 
-// stunState owns the node's STUN gather/keepalive machinery, its learned
+// stunState owns the listener's STUN gather/keepalive machinery, its learned
 // external (srflx) candidates and NAT classification, and its async refresh
 // lifecycle.
 //
@@ -32,7 +31,7 @@ type stunState struct {
 	cfg               StunConfig
 	pc                *stun.ChanConn // demultiplexed STUN view (reads non-QUIC packets; writes via quicTr)
 	ch                chan stun.Datagram
-	subscribeNetmon   func(context.Context) (<-chan netmon.Change, func())
+	subscribeNetmon   func(context.Context) (<-chan link.NetChange, func())
 	keepaliveInterval time.Duration // overrides stunKeepalive for tests; zero uses stunKeepalive
 
 	// Observable seams for tests.
@@ -44,7 +43,7 @@ type stunState struct {
 	gen     uint64          // incremented on each networkChanged to fence superseded STUN refreshes
 	srflx   *link.Candidate // IPv4 srflx; nil when absent or symmetric NAT
 	srflx6  *link.Candidate // IPv6 srflx; nil when absent
-	nat     string          // NAT classification (internal/stun taxonomy); "" until the first gather
+	nat     string          // NAT classification (internal/x/stun taxonomy); "" until the first gather
 
 	// Steady-state STUN keepalive cache & transaction serialization (guarded by mu).
 	mu             sync.Mutex
@@ -187,33 +186,31 @@ func (s *stunState) replaceCancel(rcancel context.CancelFunc) {
 
 // ── STUN keepalive ──────────────────────────────────────────────────────────
 
-// keepaliveLoop maintains the node's advertised candidates for the life of the
-// listener: the initial STUN gather, the periodic srflx keepalive, and an
-// immediate re-gather + publish whenever a userspace network change or wake is
-// detected. It always runs, even with WAN STUN disabled, because a LAN switch
-// still changes the host candidates the node advertises to callers, and it is
-// the single goroutine that owns a STUN gather so the shared STUN socket never
-// sees two overlapping transactions. The change stream comes from the
-// process-wide netmon.Subscribe, so this listener shares one poll loop with
-// every other consumer in the process.
-func (d *directLink) keepaliveLoop(ctx context.Context) {
+// keepaliveLoop maintains the listener's advertised candidates for its life:
+// the initial STUN gather, the periodic srflx keepalive, and an immediate
+// re-gather + publish whenever a userspace network change or wake is detected.
+// It always runs, even with WAN STUN disabled, because a LAN switch still
+// changes the host candidates advertised to callers, and it is the single
+// goroutine that owns a STUN gather so the shared STUN socket never sees two
+// overlapping transactions.
+func (l *Listener) keepaliveLoop(ctx context.Context) {
 	defer func() {
-		d.stun.cancelRefresh()
-		d.stun.wg.Wait()
+		l.stun.cancelRefresh()
+		l.stun.wg.Wait()
 	}()
-	sub := d.stun.subscribeNetmon
-	if sub == nil {
-		sub = netmon.Subscribe
-	}
-	changes, unsub := sub(ctx)
-	if unsub != nil {
-		defer unsub()
+	var changes <-chan link.NetChange
+	if sub := l.stun.subscribeNetmon; sub != nil {
+		var unsub func()
+		changes, unsub = sub(ctx)
+		if unsub != nil {
+			defer unsub()
+		}
 	}
 
 	var tickC <-chan time.Time
-	if !d.stun.cfg.disabled() {
-		d.refreshStun(ctx, true)
-		interval := d.stun.keepaliveInterval
+	if !l.stun.cfg.disabled() {
+		l.refreshStun(ctx, true)
+		interval := l.stun.keepaliveInterval
 		if interval <= 0 {
 			interval = stunKeepalive
 		}
@@ -229,36 +226,36 @@ func (d *directLink) keepaliveLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tickC:
-			d.keepaliveStun(ctx)
+			l.keepaliveStun(ctx)
 		case _, ok := <-changes:
 			if !ok {
 				changes = nil
 				continue
 			}
-			d.networkChanged(ctx)
+			l.networkChanged(ctx)
 		}
 	}
 }
 
-func (d *directLink) startAsyncStunRefresh(ctx context.Context, gen uint64) {
+func (l *Listener) startAsyncStunRefresh(ctx context.Context, gen uint64) {
 	select {
-	case <-d.closed:
+	case <-l.closed:
 		return
 	default:
 	}
 	rctx, rcancel := context.WithCancel(ctx)
-	d.stun.replaceCancel(rcancel)
-	d.stun.wg.Add(1)
+	l.stun.replaceCancel(rcancel)
+	l.stun.wg.Add(1)
 	go func() {
-		defer d.stun.wg.Done()
+		defer l.stun.wg.Done()
 		defer rcancel()
-		d.stun.mu.Lock()
-		defer d.stun.mu.Unlock()
+		l.stun.mu.Lock()
+		defer l.stun.mu.Unlock()
 		if rctx.Err() != nil {
 			return
 		}
-		d.stun.clearKeepaliveCacheLocked()
-		d.refreshStunLocked(rctx, false, gen)
+		l.stun.clearKeepaliveCacheLocked()
+		l.refreshStunLocked(rctx, false, gen)
 	}()
 }
 
@@ -266,17 +263,17 @@ func (d *directLink) startAsyncStunRefresh(ctx context.Context, gen uint64) {
 // sleep): it immediately clears stale STUN state, publishes the fresh local
 // host candidates and reloads mDNS without blocking on WAN STUN, then kicks off
 // an asynchronous STUN refresh fenced by stun.gen.
-func (d *directLink) networkChanged(ctx context.Context) {
+func (l *Listener) networkChanged(ctx context.Context) {
 	var gen uint64
-	if !d.stun.cfg.disabled() {
-		d.stun.cancelRefresh()
-		gen = d.stun.resetForNetworkChange()
+	if !l.stun.cfg.disabled() {
+		l.stun.cancelRefresh()
+		gen = l.stun.resetForNetworkChange()
 	}
-	d.publish()
-	d.reloadMDNS()
-	d.refreshStatus()
-	if !d.stun.cfg.disabled() {
-		d.startAsyncStunRefresh(ctx, gen)
+	l.publish()
+	l.reloadMDNS()
+	l.refreshStatus()
+	if !l.stun.cfg.disabled() {
+		l.startAsyncStunRefresh(ctx, gen)
 	}
 }
 
@@ -295,84 +292,84 @@ const stunKeepaliveFailThreshold = 2
 // falls back to a full refreshStun when no primary is cached yet, when the
 // observed mapping changes, or after stunKeepaliveFailThreshold consecutive
 // failures.
-func (d *directLink) keepaliveStun(ctx context.Context) {
-	if !d.stun.mu.TryLock() {
+func (l *Listener) keepaliveStun(ctx context.Context) {
+	if !l.stun.mu.TryLock() {
 		return
 	}
-	defer d.stun.mu.Unlock()
-	if d.stun.primaryV4 == nil || !d.stun.lastV4Mapped.IsValid() || d.natClass() == "" {
-		d.refreshStunLocked(ctx, false, 0)
+	defer l.stun.mu.Unlock()
+	if l.stun.primaryV4 == nil || !l.stun.lastV4Mapped.IsValid() || l.NATClass() == "" {
+		l.refreshStunLocked(ctx, false, 0)
 		return
 	}
-	d.stun.keepaliveCount.Add(1)
+	l.stun.keepaliveCount.Add(1)
 	rctx, cancel := context.WithTimeout(ctx, stunRefreshTimeout)
 	defer cancel()
-	mappedV4, err := stun.Bind(rctx, d.stun.pc, d.stun.primaryV4)
+	mappedV4, err := stun.Bind(rctx, l.stun.pc, l.stun.primaryV4)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
-		d.stun.keepaliveFails++
-		if d.stun.keepaliveFails >= stunKeepaliveFailThreshold {
-			d.stun.clearKeepaliveCacheLocked()
-			d.refreshStunLocked(ctx, false, 0)
+		l.stun.keepaliveFails++
+		if l.stun.keepaliveFails >= stunKeepaliveFailThreshold {
+			l.stun.clearKeepaliveCacheLocked()
+			l.refreshStunLocked(ctx, false, 0)
 		}
 		return
 	}
-	if mappedV4 != d.stun.lastV4Mapped {
-		d.stun.keepaliveFails = 0
-		d.refreshStunLocked(ctx, false, 0)
+	if mappedV4 != l.stun.lastV4Mapped {
+		l.stun.keepaliveFails = 0
+		l.refreshStunLocked(ctx, false, 0)
 		return
 	}
-	if d.stun.primaryV6 != nil && d.stun.lastV6Mapped.IsValid() {
-		mappedV6, v6err := stun.Bind(rctx, d.stun.pc, d.stun.primaryV6)
+	if l.stun.primaryV6 != nil && l.stun.lastV6Mapped.IsValid() {
+		mappedV6, v6err := stun.Bind(rctx, l.stun.pc, l.stun.primaryV6)
 		if v6err != nil {
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return
 			}
-			d.stun.keepaliveFails++
-			if d.stun.keepaliveFails >= stunKeepaliveFailThreshold {
-				d.stun.clearKeepaliveCacheLocked()
-				d.refreshStunLocked(ctx, false, 0)
+			l.stun.keepaliveFails++
+			if l.stun.keepaliveFails >= stunKeepaliveFailThreshold {
+				l.stun.clearKeepaliveCacheLocked()
+				l.refreshStunLocked(ctx, false, 0)
 			}
 			return
 		}
-		if mappedV6 != d.stun.lastV6Mapped {
-			d.stun.keepaliveFails = 0
-			d.refreshStunLocked(ctx, false, 0)
+		if mappedV6 != l.stun.lastV6Mapped {
+			l.stun.keepaliveFails = 0
+			l.refreshStunLocked(ctx, false, 0)
 			return
 		}
 	}
-	d.stun.keepaliveFails = 0
+	l.stun.keepaliveFails = 0
 }
 
-// refreshStun re-learns the node's IPv4 srflx mapping, IPv4 symmetric-NAT
+// refreshStun re-learns the listener's IPv4 srflx mapping, IPv4 symmetric-NAT
 // verdict, and (when a global IPv6 address is present locally) IPv6 srflx
 // mapping, pushing a candidates refresh whenever any of them changed. On an
 // IPv4 symmetric NAT the IPv4 srflx is dropped, while any learned IPv6 srflx
 // is kept.
-func (d *directLink) refreshStun(ctx context.Context, initial bool) {
-	d.stun.mu.Lock()
-	defer d.stun.mu.Unlock()
-	d.refreshStunLocked(ctx, initial, 0)
+func (l *Listener) refreshStun(ctx context.Context, initial bool) {
+	l.stun.mu.Lock()
+	defer l.stun.mu.Unlock()
+	l.refreshStunLocked(ctx, initial, 0)
 }
 
-func (d *directLink) refreshStunLocked(ctx context.Context, initial bool, gen uint64) {
+func (l *Listener) refreshStunLocked(ctx context.Context, initial bool, gen uint64) {
 	if gen == 0 {
-		gen = d.stun.currentGen()
+		gen = l.stun.currentGen()
 	}
-	d.stun.refreshCount.Add(1)
+	l.stun.refreshCount.Add(1)
 	rctx, cancel := context.WithTimeout(ctx, stunRefreshTimeout)
 	defer cancel()
 	wantV6 := netiface.HasRoutedPublicIPv6(netiface.List())
-	v4Legs, v6s, err := stun.ResolveDual(rctx, d.stun.cfg.Primary, d.stun.cfg.Secondaries, wantV6)
+	v4Legs, v6s, err := stun.ResolveDual(rctx, l.stun.cfg.Primary, l.stun.cfg.Secondaries, wantV6)
 	if err != nil {
 		if initial {
-			fmt.Fprintf(d.log, "tunn.sh: stun: %v (srflx disabled)\n", err)
+			fmt.Fprintf(l.log, "tunn.sh: stun: %v (srflx disabled)\n", err)
 		}
 		return
 	}
-	res, err := stun.DetectNATDual(rctx, d.stun.pc, v4Legs, v6s, stunV6Grace)
+	res, err := stun.DetectNATDual(rctx, l.stun.pc, v4Legs, v6s, stunV6Grace)
 	if err != nil {
 		return
 	}
@@ -384,27 +381,27 @@ func (d *directLink) refreshStunLocked(ctx context.Context, initial bool, gen ui
 	newSrflx := srflxCandidate(mappedV4, res.V4.Class == stun.NATSymmetric)
 	newSrflx6 := srflxCandidate(res.V6, false)
 
-	committed, changed := d.stun.commitRefresh(gen, res.V4.Class, newSrflx, newSrflx6)
+	committed, changed := l.stun.commitRefresh(gen, res.V4.Class, newSrflx, newSrflx6)
 	if !committed {
 		return
 	}
 
 	if idx := res.V4.EffectiveLeg(); idx >= 0 && idx < len(v4Legs) && v4Legs[idx].Addr != nil {
-		d.stun.primaryV4 = v4Legs[idx].Addr
+		l.stun.primaryV4 = v4Legs[idx].Addr
 	} else if len(v4Legs) > 0 && v4Legs[0].Addr != nil {
-		d.stun.primaryV4 = v4Legs[0].Addr
+		l.stun.primaryV4 = v4Legs[0].Addr
 	} else {
-		d.stun.primaryV4 = nil
+		l.stun.primaryV4 = nil
 	}
-	d.stun.primaryV6 = v6s
-	d.stun.lastV4Mapped = mappedV4
-	d.stun.lastV6Mapped = res.V6
-	d.stun.keepaliveFails = 0
+	l.stun.primaryV6 = v6s
+	l.stun.lastV4Mapped = mappedV4
+	l.stun.lastV6Mapped = res.V6
+	l.stun.keepaliveFails = 0
 
 	if changed {
-		d.publish()
+		l.publish()
 	}
-	d.refreshStatus()
+	l.refreshStatus()
 }
 
 func sameCandidate(a, b *link.Candidate) bool {
