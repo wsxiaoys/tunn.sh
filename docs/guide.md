@@ -245,21 +245,16 @@ variables to wire `tunn` cleanly into a container image or startup hook:
 ## 7. Use tunn.sh with coding agents
 
 `install` and `connect` offer to install the agent skill (and keep it synced),
-or you can install or refresh it standalone anytime with:
+or you can install or refresh it standalone anytime over SFTP/SCP with:
 
 ```sh
-ssh tunn.sh skill | sh
+mkdir -p ~/.agents/skills && scp -r skills@tunn.sh:tunn ~/.agents/skills/
 ```
 
-On Windows PowerShell:
-
-```powershell
-ssh tunn.sh skill --ps1 | Out-String | iex
-```
-
-This writes `~/.agents/skills/tunn/SKILL.md` and, when `~/.claude` exists,
-symlinks `~/.claude/skills/tunn` on Unix or writes a copy into
-`~/.claude/skills/tunn/SKILL.md` on Windows. The skill teaches coding agents to
+This copies `~/.agents/skills/tunn/SKILL.md` directly from your room (no piped
+shell script needed; works on Unix and Windows OpenSSH). When installed via
+`tunn install` or `tunn connect`, `~/.claude/skills/tunn` is also linked when
+`~/.claude` exists. The skill teaches coding agents to
 discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
 
 - **Help agents pick the right machine:** add a short **note** to each node in

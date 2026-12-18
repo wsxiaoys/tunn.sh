@@ -120,8 +120,8 @@ func TestCmdDownloadRefusedWhenDownloadBaseURLSet(t *testing.T) {
 	}
 }
 
-// A key that is in no room is refused, exactly as cmdSkill/cmdDownload refuse
-// it; a bad argument count is a usage error.
+// A key that is in no room is refused, as cmdDownload refuses it; a bad
+// argument count is a usage error.
 func TestCmdSyncAuth(t *testing.T) {
 	t.Parallel()
 	st, err := store.Open("")

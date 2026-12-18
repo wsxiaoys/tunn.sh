@@ -9,7 +9,7 @@ description: >-
   same target, a node's loopback service via `-L`. Use also when the user
   names a machine or mentions the room ({{room}}).
 metadata:
-  managed-by: tunn.sh   # served by the room; refreshed by `install`, `connect`, or `ssh tunn.sh skill | sh`
+  managed-by: tunn.sh   # served by the room; refreshed by `install`, `connect`, or `mkdir -p ~/.agents/skills && scp -r skills@tunn.sh:tunn ~/.agents/skills/`
 ---
 
 # tunn.sh — another machine is just another cwd
@@ -49,8 +49,8 @@ rsync -az ./dir/ <name>.tunn:~/work/dir/
 The `<name>.tunn` target resolves through the ssh config block
 (`Host *.tunn` → `ProxyCommand` / `ProxyJump tunn.sh`): a node's `connect` installs it, and
 on any other machine install it once with `ssh tunn.sh install | sh`. This
-skill is served by the room the same way; refresh it with
-`ssh tunn.sh skill | sh`.
+skill is served by the room over `skills@tunn.sh`; install or refresh it with
+`mkdir -p ~/.agents/skills && scp -r skills@tunn.sh:tunn ~/.agents/skills/`.
 
 ## A node's loopback service
 

@@ -1,9 +1,7 @@
 package skill
 
 import (
-	"encoding/base64"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -23,7 +21,7 @@ func TestMarkdown(t *testing.T) {
 		"scp ./file <name>.tunn:~/work/",
 		"ssh -N -L <port>:127.0.0.1:<port> <name>.tunn",
 		"ssh tunn.sh install | sh",
-		"ssh tunn.sh skill | sh",
+		"mkdir -p ~/.agents/skills && scp -r skills@tunn.sh:tunn ~/.agents/skills/",
 	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("skill missing %q", want)
@@ -39,56 +37,6 @@ func TestMarkdown(t *testing.T) {
 			t.Errorf("skill must not mention %q", banned)
 		}
 	}
-}
-
-// Snippet installs the room's skill and links it into the agents that are
-// present, leaving an absent agent's home alone — the sh half of the node's
-// Go writer (internal/node).
-func TestSnippet(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX sh installer test; PowerShell installer tested separately")
-	}
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	run := func() string {
-		out, err := exec.Command("sh", "-c", Snippet("hazy-gecko-59")).CombinedOutput()
-		if err != nil {
-			t.Fatalf("snippet: %v\n%s", err, out)
-		}
-		return string(out)
-	}
-	out := run()
-	if !strings.Contains(out, "installed the agent skill") {
-		t.Errorf("snippet did not report success:\n%s", out)
-	}
-	b, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md"))
-	if err != nil {
-		t.Fatalf("main skill: %v", err)
-	}
-	if !strings.Contains(string(b), "(hazy-gecko-59)") {
-		t.Errorf("room not substituted into the skill")
-	}
-	link := filepath.Join(home, ".claude", "skills", "tunn")
-	target, err := os.Readlink(link)
-	if err != nil {
-		t.Fatalf("%s is not a symlink: %v", link, err)
-	}
-	if !strings.HasPrefix(target, "..") {
-		t.Errorf("%s target %q is not relative", link, target)
-	}
-	if _, err := os.Stat(filepath.Join(link, "SKILL.md")); err != nil {
-		t.Errorf("%s does not resolve to the skill: %v", link, err)
-	}
-	// Only the shared skill and the installed agent's link are created; no
-	// other agent's home is touched.
-	if got := tunnEntries(t, home); !slices.Equal(got, wantTunn) {
-		t.Errorf("skill entries = %v, want %v (shared write + .claude link only)", got, wantTunn)
-	}
-	// Idempotent.
-	run()
 }
 
 // wantTunn is the set of skill entries the installer must create under HOME:
@@ -178,37 +126,6 @@ func TestInstall(t *testing.T) {
 		} else if _, statErr := os.Stat(filepath.Join(link, "SKILL.md")); statErr != nil {
 			t.Errorf("skill copy missing after a second install: %v", statErr)
 		}
-	}
-}
-
-func TestSnippetPS1(t *testing.T) {
-	t.Parallel()
-	s := SnippetPS1("hazy-gecko-59")
-	wantB64 := base64.StdEncoding.EncodeToString([]byte(Markdown("hazy-gecko-59")))
-	for _, want := range []string{
-		"\n& {\n",
-		"$ErrorActionPreference = 'Stop'",
-		`Join-Path $env:USERPROFILE '.agents\skills\tunn'`,
-		`[Convert]::FromBase64String('` + wantB64 + `')`,
-		"[IO.File]::WriteAllBytes($tmp, $bytes)",
-		"Move-Item -LiteralPath $tmp -Destination $dest -Force",
-		"Test-Path -LiteralPath $claudeRoot -PathType Container",
-		`Join-Path $claudeRoot 'skills\tunn'`,
-		"[IO.File]::WriteAllBytes($claudeTmp, $bytes)",
-		"Move-Item -LiteralPath $claudeTmp -Destination $claudeDest -Force",
-	} {
-		if !strings.Contains(s, want) {
-			t.Errorf("SnippetPS1 missing %q:\n%s", want, s)
-		}
-	}
-	if strings.Contains(s, "Copy-Item") {
-		t.Errorf("SnippetPS1 must not use Copy-Item (crashes on self-overwrite via symlink):\n%s", s)
-	}
-	if !strings.HasSuffix(s, "\n}\n") {
-		t.Errorf("SnippetPS1 must end with closing scriptblock:\n%s", s)
-	}
-	if strings.Index(s, "& {") > strings.Index(s, "$ErrorActionPreference = 'Stop'") {
-		t.Errorf("$ErrorActionPreference must be scoped inside & { ... }:\n%s", s)
 	}
 }
 

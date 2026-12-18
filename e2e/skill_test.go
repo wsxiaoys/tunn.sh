@@ -57,19 +57,19 @@ func TestSkillAndInstallers(t *testing.T) {
 	})
 
 	// A machine that is not a node (no tunn binary, so `connect` never runs)
-	// installs the room's agent skill from the server: `ssh tunn.sh skill | sh`.
-	// A node fetches the same skill over the control channel, so its installed
-	// copy matches the served one byte for byte (M12).
-	t.Run("skill_installer", func(t *testing.T) {
-		// The admin identity is in the room but is not a node, so only the server
-		// can hand it the skill.
-		r := m.runHome("admin", "sh", "", "-c", "ssh tunn.sh skill | sh")
-		if r.code != 0 || !strings.Contains(r.stderr, "installed the agent skill") {
-			t.Fatalf("skill install: %+v", r)
+	// copies the room's agent skill from the server over SFTP/SCP:
+	// `mkdir -p ~/.agents/skills && scp -r skills@tunn.sh:tunn ~/.agents/skills/`.
+	// A node installs the same skill locally from its room ID, so its copy
+	// matches the served one byte for byte (M12).
+	t.Run("skill_scp", func(t *testing.T) {
+		// 1. Default scp -r (SFTP mode) as admin (room device, not a node).
+		r := m.runHome("admin", "sh", "", "-c", "mkdir -p ~/.agents/skills && scp -r skills@tunn.sh:tunn ~/.agents/skills/")
+		if r.code != 0 {
+			t.Fatalf("scp -r skill: %+v", r)
 		}
 		served, err := os.ReadFile(filepath.Join(m.dir, "home-admin", ".agents", "skills", "tunn", "SKILL.md"))
 		if err != nil {
-			t.Fatalf("served skill not installed: %v", err)
+			t.Fatalf("served skill not copied: %v", err)
 		}
 		if !strings.Contains(string(served), "test-room-01") {
 			t.Errorf("served skill does not name the room:\n%s", served)
@@ -80,6 +80,41 @@ func TestSkillAndInstallers(t *testing.T) {
 		}
 		if string(installed) != string(served) {
 			t.Errorf("node's installed skill differs from the served one:\n--- node ---\n%s\n--- served ---\n%s", installed, served)
+		}
+
+		// 2. Idempotent re-run into existing ~/.agents/skills/.
+		r = m.runHome("admin", "sh", "", "-c", "scp -r skills@tunn.sh:tunn ~/.agents/skills/")
+		if r.code != 0 {
+			t.Fatalf("idempotent scp -r re-run: %+v", r)
+		}
+		again, err := os.ReadFile(filepath.Join(m.dir, "home-admin", ".agents", "skills", "tunn", "SKILL.md"))
+		if err != nil || string(again) != string(served) {
+			t.Fatalf("idempotent re-run corrupted SKILL.md: err=%v", err)
+		}
+
+		// 3. Legacy SCP protocol mode (`scp -O -r`).
+		r = m.runHome("admin", "sh", "", "-c", "mkdir -p ~/.agents/skills-legacy && scp -O -r skills@tunn.sh:tunn ~/.agents/skills-legacy/")
+		if r.code != 0 {
+			t.Fatalf("scp -O -r skill: %+v", r)
+		}
+		legacy, err := os.ReadFile(filepath.Join(m.dir, "home-admin", ".agents", "skills-legacy", "tunn", "SKILL.md"))
+		if err != nil {
+			t.Fatalf("legacy scp skill not copied: %v", err)
+		}
+		if string(legacy) != string(served) {
+			t.Errorf("legacy scp skill differs from SFTP copy")
+		}
+
+		// 4. Non-room key (stranger) is refused.
+		r = m.runHome("stranger", "sh", "", "-c", "mkdir -p ~/.agents/skills && scp -r skills@tunn.sh:tunn ~/.agents/skills/")
+		if r.code == 0 || !strings.Contains(r.stderr, "not in a room") {
+			t.Errorf("stranger scp = %+v, want non-zero with 'not in a room'", r)
+		}
+
+		// 5. Paired app key (browser) is refused.
+		r = m.runHome("browser", "sh", "", "-c", "mkdir -p ~/.agents/skills && scp -r skills@tunn.sh:tunn ~/.agents/skills/")
+		if r.code == 0 || !strings.Contains(r.stderr, "paired app") {
+			t.Errorf("paired app scp = %+v, want non-zero with 'paired app'", r)
 		}
 	})
 

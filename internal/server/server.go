@@ -5,8 +5,9 @@
 //
 // Paired app keys (KindApp) are access-only: they may use the client surface
 // of this SSH front door — `info`, `resolve`, `punch`, `relay`, `signal`,
-// `diag`, `push` and `ssh -J` (direct-tcpip) — but not the room TUI or the
-// node and onboarding commands (connect, download, install, skill, sync).
+// `diag`, `push` and `ssh -J` (direct-tcpip) — but not the room TUI, the
+// `skills@` SFTP/SCP surface, or the node and onboarding commands (connect,
+// download, install, sync).
 // Only ssh device keys (KindSSH) may open the room TUI and administer a room.
 package server
 
@@ -321,6 +322,7 @@ func (s *Server) initSSH(cfg Config) error {
 		}),
 		wish.WithMiddleware(func(ssh.Handler) ssh.Handler { return s.handleSession }),
 		wish.WithSubsystem(proto.Subsystem, s.handleNode),
+		wish.WithSubsystem("sftp", s.handleSFTP),
 	}
 	// One host key source: an inline key lets instances boot with the same
 	// identity and no file on disk. Two sources are ambiguous, not a
@@ -382,7 +384,7 @@ func (s *Server) initSSH(cfg Config) error {
 			},
 		}
 	}
-	// Only sessions (TUI, commands, node subsystem) and ProxyJump forwards.
+	// Only sessions (TUI, commands, node/sftp subsystems) and ProxyJump forwards.
 	srv.ChannelHandlers = map[string]ssh.ChannelHandler{
 		"session":      ssh.DefaultSessionHandler,
 		"direct-tcpip": s.handleDirectTCPIP,
