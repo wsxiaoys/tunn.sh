@@ -263,15 +263,14 @@ class TunnNotificationHelperTest {
         val context = mock(Context::class.java)
         val nm = mock(NotificationManager::class.java)
         `when`(context.getSystemService(Context.NOTIFICATION_SERVICE)).thenReturn(nm)
-        `when`(nm.activeNotifications).thenReturn(
-            arrayOf(
-                fakeStatusBarNotification("mac-studio:tab-1", 42),
-                fakeStatusBarNotification(
-                    TunnNotificationHelper.LIVE_SUMMARY_TAG,
-                    TunnNotificationHelper.LIVE_SUMMARY_NOTIFICATION_ID,
-                ),
+        val activeNotifications = arrayOf(
+            fakeStatusBarNotification("mac-studio:tab-1", 42),
+            fakeStatusBarNotification(
+                TunnNotificationHelper.LIVE_SUMMARY_TAG,
+                TunnNotificationHelper.LIVE_SUMMARY_NOTIFICATION_ID,
             ),
         )
+        `when`(nm.activeNotifications).thenReturn(activeNotifications)
 
         assertTrue(TunnNotificationHelper.isLiveSummaryShown(context))
     }
@@ -287,13 +286,12 @@ class TunnNotificationHelperTest {
         assertFalse(TunnNotificationHelper.isLiveSummaryShown(context))
 
         // Non-matching tag or id.
-        `when`(nm.activeNotifications).thenReturn(
-            arrayOf(
-                fakeStatusBarNotification("other_tag", TunnNotificationHelper.LIVE_SUMMARY_NOTIFICATION_ID),
-                fakeStatusBarNotification(TunnNotificationHelper.LIVE_SUMMARY_TAG, 1234),
-                fakeStatusBarNotification(null, TunnNotificationHelper.LIVE_SUMMARY_NOTIFICATION_ID),
-            ),
+        val nonMatchingNotifications = arrayOf(
+            fakeStatusBarNotification("other_tag", TunnNotificationHelper.LIVE_SUMMARY_NOTIFICATION_ID),
+            fakeStatusBarNotification(TunnNotificationHelper.LIVE_SUMMARY_TAG, 1234),
+            fakeStatusBarNotification(null, TunnNotificationHelper.LIVE_SUMMARY_NOTIFICATION_ID),
         )
+        `when`(nm.activeNotifications).thenReturn(nonMatchingNotifications)
         assertFalse(TunnNotificationHelper.isLiveSummaryShown(context))
 
         // activeNotifications throws -> guarded by runCatching.
