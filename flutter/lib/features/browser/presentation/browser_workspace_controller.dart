@@ -92,6 +92,7 @@ class BrowserWorkspaceController extends ChangeNotifier
   final BrowserSocksProxy? _socksProxy;
 
   bool _storageLoaded = false;
+  bool _exitPendingSync = false;
   bool _disposed = false;
 
   /// Starts (or returns the already-running) room SOCKS5 proxy.
@@ -137,6 +138,7 @@ class BrowserWorkspaceController extends ChangeNotifier
       final lower = selected.toLowerCase();
       final stillPresent = nodes.any((n) => n.name.toLowerCase() == lower);
       if (!stillPresent) {
+        _exitPendingSync = false;
         proxyState.clearExitSelection();
       }
     }
@@ -201,9 +203,11 @@ class BrowserWorkspaceController extends ChangeNotifier
     if (!proxy.isRunning) {
       // Proxy hasn't started yet; ensureProxy() will apply the selected exit
       // node automatically once started.
+      _exitPendingSync = nextName != null;
       return null;
     }
 
+    _exitPendingSync = false;
     try {
       final rawStatus = await proxy.setExitAsync(nextName ?? '');
       final resolved = BrowserExitStatus.fromBridgeStatus(
@@ -217,11 +221,18 @@ class BrowserWorkspaceController extends ChangeNotifier
       );
       return null;
     } catch (error) {
-      proxyState.completeExitState(
+      // Go clears the failed exit selection so traffic stays direct; mirror
+      // that state (Off) rather than rolling back to a closed previous node or
+      // stranding in connecting. If a newer selection already superseded this
+      // call, ignore the stale error so no stale toast appears.
+      final applied = proxyState.completeExitState(
         generation: generation,
-        nodeName: prevName,
-        status: prevStatus,
+        nodeName: null,
+        status: BrowserExitStatus.off,
       );
+      if (!applied) {
+        return null;
+      }
       if (error is AppFailure) {
         return error.cause?.toString() ?? error.message;
       }
@@ -479,15 +490,19 @@ class BrowserWorkspaceController extends ChangeNotifier
     final wasReady = proxyState.status == BrowserProxyStatus.ready;
     await proxyState.ensureProxy();
     _syncRewriteHostsToProxy();
-    if (!wasReady || proxyState.exitStatus == BrowserExitStatus.connecting) {
+    if (!wasReady || _exitPendingSync) {
       await _syncExitNodeToProxy();
     }
   }
 
   Future<void> _syncExitNodeToProxy() async {
     final proxy = _socksProxy;
+    if (_disposed || proxy == null || !proxy.isRunning) {
+      return;
+    }
+    _exitPendingSync = false;
     final selected = proxyState.exitNodeName;
-    if (_disposed || proxy == null || !proxy.isRunning || selected == null) {
+    if (selected == null) {
       return;
     }
     final generation = proxyState.setExitState(

@@ -297,3 +297,139 @@ func TestExitResetUpdateNodesAndClose(t *testing.T) {
 		t.Fatal("third exit session was not closed by Server.Close()")
 	}
 }
+
+func TestExitFailedSetExitClearsSelectionAndHostKeyRotation(t *testing.T) {
+	signer := testSigner(t)
+	fn1 := startFakeNode(t, signer.PublicKey())
+	fn2 := startFakeNode(t, signer.PublicKey())
+	exitEchoAddr := startEcho(t)
+
+	var mu sync.Mutex
+	var sessions []*fakeExitSession
+
+	s, err := Start(Config{
+		Relay:  "127.0.0.1:2222",
+		User:   "tunn",
+		Signer: signer,
+		Nodes: []NodeEntry{
+			{Name: "tokyo-vps", HostKey: fn1.hostKeyLine},
+			{Name: "broken-vps", HostKey: fn1.hostKeyLine},
+		},
+		ExitDial: func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+			if node.Name == "broken-vps" {
+				return exit.DialResult{}, exit.ErrUDPBlocked
+			}
+			sess := &fakeExitSession{backend: exitEchoAddr}
+			mu.Lock()
+			sessions = append(sessions, sess)
+			mu.Unlock()
+			return exit.DialResult{
+				Session:  sess,
+				PathKind: "direct-wan",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	// 1. Failed SetExit clears selection instead of leaving a broken node selected.
+	if _, err := s.SetExit(context.Background(), "broken-vps"); !errors.Is(err, exit.ErrUDPBlocked) {
+		t.Fatalf("SetExit(broken-vps) err = %v, want ErrUDPBlocked", err)
+	}
+	if got := s.exitClient.SelectedNode(); got.Name != "" {
+		t.Fatalf("SelectedNode() after failed SetExit = %+v, want empty", got)
+	}
+	// Direct browsing still works after failed SetExit.
+	directEcho := startEcho(t)
+	_, portStr, _ := net.SplitHostPort(directEcho)
+	port, _ := strconv.Atoi(portStr)
+	c, rep := via(t, s, "127.0.0.1", port)
+	if rep != repSuccess {
+		t.Fatalf("direct CONNECT after failed SetExit rep = %#x, want success", rep)
+	}
+	_ = c.Close()
+
+	// 2. Active exit node whose host key rotates in UpdateNodes is cleared.
+	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit(tokyo-vps): %v", err)
+	}
+	mu.Lock()
+	sess := sessions[0]
+	mu.Unlock()
+	s.UpdateNodes([]NodeEntry{{Name: "tokyo-vps", HostKey: fn2.hostKeyLine}})
+	if !sess.closed.Load() {
+		t.Fatal("exit session was not closed on host key rotation")
+	}
+	if got := s.exitClient.SelectedNode(); got.Name != "" {
+		t.Fatalf("SelectedNode() after host key rotation = %+v, want empty", got)
+	}
+
+	// 3. Special-purpose IPv4/IPv6 prefixes stay direct (aligned with exit.IsAllowedExitIP).
+	for _, host := range []string{"0.0.0.1", "192.0.0.1", "192.88.99.1", "240.0.0.1", "2002::1"} {
+		if !s.shouldBypassExit(host) {
+			t.Errorf("shouldBypassExit(%q) = false, want true", host)
+		}
+	}
+}
+
+type clearOnDialSession struct {
+	client *exit.Client
+}
+
+func (c *clearOnDialSession) DialTCP(context.Context, string, uint16) (net.Conn, error) {
+	c.client.Clear()
+	return nil, exit.ErrNoExitNode
+}
+
+func (c *clearOnDialSession) OpenUDPSession() (exit.ExitUDPSession, error) {
+	return nil, errors.New("unused")
+}
+
+func (c *clearOnDialSession) Close() error { return nil }
+
+func TestExitOpenFallsBackToDirectOnErrNoExitNode(t *testing.T) {
+	signer := testSigner(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	directEcho := startEcho(t)
+	_, portStr, _ := net.SplitHostPort(directEcho)
+
+	var srv *Server
+	var err error
+	srv, err = Start(Config{
+		Relay:  "127.0.0.1:2222",
+		User:   "tunn",
+		Signer: signer,
+		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
+		ExitDial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{
+				Session:  &clearOnDialSession{client: srv.exitClient},
+				PathKind: "direct",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	if _, err := srv.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit: %v", err)
+	}
+
+	// Simulate a domain target that does not bypass exit, where DialTCP races
+	// with Clear() and returns exit.ErrNoExitNode: open() should fall through
+	// to direct net.DialTimeout instead of returning repHostUnreachable.
+	// Using "127.0.0.1.nip.io" or testing open() directly with a host that
+	// bypasses? Instead, verify open() falls through by checking that the error
+	// is NOT a *socksError("exit dial ...") when DialTCP returns ErrNoExitNode.
+	_, openErr := srv.open(request{host: "nonexistent.invalid", port: portStr})
+	if openErr == nil {
+		return
+	}
+	var se *socksError
+	if errors.As(openErr, &se) {
+		t.Fatalf("open() returned socksError %q, expected fallthrough to direct net.DialTimeout", se.msg)
+	}
+}
