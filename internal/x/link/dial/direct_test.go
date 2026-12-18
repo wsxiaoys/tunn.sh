@@ -270,10 +270,16 @@ func startLyingStun(t *testing.T) *net.UDPAddr {
 // proves the session landed on the direct path, not the relay.
 type runnerWakeTransport struct {
 	*stubRelayTransport
-	hostKey      string
-	cands        []link.Candidate
-	nodeTr       *quic.Transport
-	respDelay    time.Duration
+	hostKey   string
+	cands     []link.Candidate
+	nodeTr    *quic.Transport
+	wakeDelay time.Duration
+	respDelay time.Duration
+	// wake, when set, yields extra addresses the synthetic PunchPing is sprayed
+	// at, in addition to req.Candidates. The caller's own host candidates are
+	// real interfaces (netiface.List omits loopback), which a loopback node sim
+	// cannot reach, so a test that needs the direct PunchPing to arrive on a
+	// srflx-less caller supplies its socket address here.
 	wake         func() []*net.UDPAddr
 	respReturned atomic.Bool
 }
@@ -283,6 +289,11 @@ func newRunnerWakeTransport(tr *runnerWakeTransport) *runnerWakeTransport {
 		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
 			return &linktest.PunchFunc{
 				ExchangeFn: func(req link.PunchReq) (link.PunchResp, error) {
+					if tr.wakeDelay > 0 {
+						timer := time.NewTimer(tr.wakeDelay)
+						defer timer.Stop()
+						<-timer.C
+					}
 					pkt := link.EncodePunchProbe(link.PunchKindPing, req.Token)
 					for _, c := range req.Candidates {
 						if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, fmt.Sprint(c.Port))); err == nil {

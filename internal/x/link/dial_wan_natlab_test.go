@@ -13,6 +13,7 @@ import (
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/link/internal/natlab"
+	"tunn.sh/internal/x/link/linktest"
 )
 
 type natlabMemCacheStore struct {
@@ -66,7 +67,7 @@ func waitNatlabTicket(t *testing.T, cache *natlabMemCacheStore) {
 }
 
 type timedSignalTransport struct {
-	*inProcessSignalTransport
+	*linktest.StubRelayTransport
 	startedAt chan time.Time
 	starts    atomic.Int32
 }
@@ -79,7 +80,7 @@ func (t *timedSignalTransport) StartPunch(ctx context.Context) (link.RelayPunch,
 		default:
 		}
 	}
-	return t.inProcessSignalTransport.StartPunch(ctx)
+	return t.StubRelayTransport.StartPunch(ctx)
 }
 
 // TestDialWarmWANNatlab exercises internal/x/link/dial's warm ticket-only WAN
@@ -114,13 +115,14 @@ func TestDialWarmWANNatlab(t *testing.T) {
 		defer cancel()
 
 		// Step 1: cold dial to populate peers + TLS ticket cache.
-		coldTR := &inProcessSignalTransport{
-			punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+		coldTR := newInProcessSignalTransport(
+			func(req link.PunchReq) (link.PunchResp, error) {
 				resp := ln.HandlePunch(ctx, req)
 				resp.Candidates = []link.Candidate{candOf("host", calleeEP.PublicAddr())}
 				return resp, nil
 			},
-		}
+			nil,
+		)
 		conn1, err := dial.Dial(ctx, dial.Config{
 			Relay:          "relay",
 			Target:         "callee.tunn",
@@ -152,8 +154,8 @@ func TestDialWarmWANNatlab(t *testing.T) {
 		// with no relay punch.
 		var punchReturned atomic.Bool
 		warmTR := &timedSignalTransport{
-			inProcessSignalTransport: &inProcessSignalTransport{
-				punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+			StubRelayTransport: newInProcessSignalTransport(
+				func(req link.PunchReq) (link.PunchResp, error) {
 					select {
 					case <-time.After(1500 * time.Millisecond):
 						punchReturned.Store(true)
@@ -162,7 +164,8 @@ func TestDialWarmWANNatlab(t *testing.T) {
 						return link.PunchResp{}, ctx.Err()
 					}
 				},
-			},
+				nil,
+			),
 			startedAt: make(chan time.Time, 4),
 		}
 
@@ -236,8 +239,8 @@ func TestDialWarmWANNatlab(t *testing.T) {
 
 		// Step 1: cold dial to warm the ticket + peer cache (with a cached
 		// WAN-direct host candidate pointing at calleeEP's Cone external addr).
-		coldTR := &inProcessSignalTransport{
-			punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+		coldTR := newInProcessSignalTransport(
+			func(req link.PunchReq) (link.PunchResp, error) {
 				resp := ln.HandlePunch(ctx, req)
 				resp.Candidates = []link.Candidate{
 					candOf("host", calleeEP.PublicAddr()),
@@ -245,7 +248,8 @@ func TestDialWarmWANNatlab(t *testing.T) {
 				}
 				return resp, nil
 			},
-		}
+			nil,
+		)
 		conn1, err := dial.Dial(ctx, dial.Config{
 			Relay:          "relay",
 			Target:         "callee.tunn",
@@ -277,14 +281,15 @@ func TestDialWarmWANNatlab(t *testing.T) {
 		// opens the pinhole and connects.
 		var punchExchanges atomic.Int32
 		fallbackTR := &timedSignalTransport{
-			inProcessSignalTransport: &inProcessSignalTransport{
-				punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+			StubRelayTransport: newInProcessSignalTransport(
+				func(req link.PunchReq) (link.PunchResp, error) {
 					punchExchanges.Add(1)
 					resp := ln.HandlePunch(ctx, req)
 					resp.Candidates = []link.Candidate{candOf("srflx", calleeEP.PublicAddr())}
 					return resp, nil
 				},
-			},
+				nil,
+			),
 			startedAt: make(chan time.Time, 4),
 		}
 

@@ -80,12 +80,12 @@ func TestDialWarmWANHit(t *testing.T) {
 	})
 
 	tr := &countPunchTransport{
-		runnerWakeTransport: &runnerWakeTransport{
+		runnerWakeTransport: newRunnerWakeTransport(&runnerWakeTransport{
 			hostKey:   authKeyLine(t, key),
 			cands:     []link.Candidate{nodeCand},
 			nodeTr:    sim.tr,
 			respDelay: 1500 * time.Millisecond,
-		},
+		}),
 		startedAt: make(chan time.Time, 4),
 	}
 
@@ -172,14 +172,20 @@ func TestDialWarmWANRestrictedConeFallback(t *testing.T) {
 	})
 
 	tr := &countPunchTransport{
-		runnerWakeTransport: &runnerWakeTransport{
+		runnerWakeTransport: newRunnerWakeTransport(&runnerWakeTransport{
 			hostKey: authKeyLine(t, key),
 			cands:   []link.Candidate{nodeCand},
 			nodeTr:  sim.tr,
+			// Delay both the node wake PunchPing and PunchResp well past the
+			// warm handshake RTT (~40ms) so the unsolicited warm QUIC Initial
+			// actually arrives at nodeEP while its Cone pinhole is still closed
+			// to callerEP (and on a Public nodeEP the warm path would win
+			// before wake/PunchResp ever fire).
+			wakeDelay: 250 * time.Millisecond,
 			wake: func() []*net.UDPAddr {
 				return []*net.UDPAddr{net.UDPAddrFromAddrPort(callerEP.PublicAddr())}
 			},
-		},
+		}),
 		startedAt: make(chan time.Time, 4),
 	}
 
@@ -203,6 +209,9 @@ func TestDialWarmWANRestrictedConeFallback(t *testing.T) {
 		}
 	default:
 		t.Fatal("StartPunch was never called")
+	}
+	if got := sim.ticketConns.Load(); got != 0 {
+		t.Fatalf("ticketConns = %d; want 0 (unsolicited warm Initial must be dropped by Restricted Cone NAT)", got)
 	}
 	if got := sim.tokenConns.Load(); got == 0 {
 		t.Fatal("tokenConns = 0; expected cold punch connection after Restricted Cone warm drop")
@@ -241,14 +250,14 @@ func TestDialWarmWANRotatedTicketFallback(t *testing.T) {
 	})
 
 	tr := &countPunchTransport{
-		runnerWakeTransport: &runnerWakeTransport{
+		runnerWakeTransport: newRunnerWakeTransport(&runnerWakeTransport{
 			hostKey: authKeyLine(t, key),
 			cands:   []link.Candidate{nodeCand},
 			nodeTr:  sim.tr,
 			wake: func() []*net.UDPAddr {
 				return []*net.UDPAddr{net.UDPAddrFromAddrPort(callerEP.PublicAddr())}
 			},
-		},
+		}),
 	}
 
 	var out strings.Builder
@@ -307,12 +316,12 @@ func TestDialWarmWAN0RTTRejectedRecovers1RTT(t *testing.T) {
 	})
 
 	tr := &countPunchTransport{
-		runnerWakeTransport: &runnerWakeTransport{
+		runnerWakeTransport: newRunnerWakeTransport(&runnerWakeTransport{
 			hostKey:   authKeyLine(t, key),
 			cands:     []link.Candidate{rejectCand},
 			nodeTr:    simReject.tr,
 			respDelay: 1500 * time.Millisecond,
-		},
+		}),
 	}
 
 	var (
@@ -383,7 +392,7 @@ func TestFastRedialWarmWANNoHeadStart(t *testing.T) {
 
 		relayStarted := make(chan time.Time, 1)
 		tr := &stubRelayTransport{
-			dialRelay: func(ctx context.Context) (duplex, error) {
+			DialRelayFn: func(ctx context.Context) (duplex, error) {
 				select {
 				case relayStarted <- time.Now():
 				default:
@@ -474,7 +483,7 @@ func TestFastRedialWarmWANNoHeadStart(t *testing.T) {
 
 		relayStarted := make(chan time.Time, 1)
 		tr := &stubRelayTransport{
-			dialRelay: func(ctx context.Context) (duplex, error) {
+			DialRelayFn: func(ctx context.Context) (duplex, error) {
 				select {
 				case relayStarted <- time.Now():
 				default:
@@ -555,7 +564,7 @@ func TestDialWarmWANExcludesIPv4Srflx(t *testing.T) {
 	})
 
 	r := earlyRunner(t, 0, cache)
-	warm := r.startWarmLAN(context.Background(), r.peerCache(), "relay|gpu.tunn")
+	warm := r.startWarmLAN(context.Background(), r.peerCache(), peerCacheKey("relay", "gpu.tunn"))
 	if warm.cancel != nil {
 		defer warm.cancel()
 	}
