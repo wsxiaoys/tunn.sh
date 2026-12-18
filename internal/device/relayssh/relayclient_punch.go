@@ -6,8 +6,8 @@ import (
 	"errors"
 	"sync"
 
-	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/dial"
 )
 
 // ── punch ───────────────────────────────────────────────────────────────────

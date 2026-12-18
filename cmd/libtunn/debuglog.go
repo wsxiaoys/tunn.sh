@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"tunn.sh/internal/dial"
+	"tunn.sh/internal/x/link/dial"
 )
 
 const (

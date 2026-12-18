@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 
-	"tunn.sh/internal/mdns"
-	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/x/link/mdns"
+	"tunn.sh/internal/x/netiface"
 )
 
 // mdnsState owns the node's room-scoped LAN admission token and mDNS LAN

@@ -19,7 +19,7 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/redisretry"
 	"tunn.sh/internal/store"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/stun"
 )
 
 // redisFleet is several edges sharing one Redis: the rooms (the redis

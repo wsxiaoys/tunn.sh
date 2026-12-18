@@ -17,11 +17,11 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/device/relayssh"
-	tunndial "tunn.sh/internal/dial"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/server"
+	tunndial "tunn.sh/internal/x/link/dial"
 )
 
 type e2eRedirectUDPConn struct {

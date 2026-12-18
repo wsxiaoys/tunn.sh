@@ -22,8 +22,8 @@ import (
 
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/resume"
 	"tunn.sh/internal/usersvc"
+	"tunn.sh/internal/x/link/resume"
 )
 
 func TestSelfBuildIsSha256(t *testing.T) {

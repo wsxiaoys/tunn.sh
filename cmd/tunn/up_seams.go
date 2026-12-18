@@ -9,7 +9,7 @@ import (
 	"runtime"
 	"time"
 
-	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
@@ -61,7 +61,7 @@ var (
 	upNewProxyHandler = webproxy.NewHandler
 
 	// upRunSignal is the `_signal` supervisor the device runtime hosts.
-	upRunSignal = dialcli.RunSignalProxyPersistent
+	upRunSignal = cli.RunSignalProxyPersistent
 
 	// upOpenBrowser opens the local panel URL in the user's default browser.
 	upOpenBrowser = openBrowser
@@ -110,7 +110,7 @@ type upSeams struct {
 	WaitReady         func(addr string, timeout time.Duration) error
 	FetchStatus       func(addr string) ([]byte, bool)
 	NewProxyHandler   func(cfg webproxy.Config, next http.Handler) (*webproxy.Handler, error)
-	RunSignal         func(ctx context.Context, cfg dialcli.SignalProxyConfig) error
+	RunSignal         func(ctx context.Context, cfg cli.SignalProxyConfig) error
 	OpenBrowser       func(rawURL string) error
 	IsHeadless        func() bool
 	DefaultPort       int

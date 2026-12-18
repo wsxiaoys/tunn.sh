@@ -17,7 +17,7 @@ import (
 
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/push"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/stun"
 )
 
 func gatherMetricValue(t *testing.T, s *Server, name string, wantLabels map[string]string) float64 {

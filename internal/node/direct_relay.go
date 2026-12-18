@@ -11,9 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"tunn.sh/internal/cand"
-	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/cand"
+	"tunn.sh/internal/x/link/geneve"
 )
 
 const (

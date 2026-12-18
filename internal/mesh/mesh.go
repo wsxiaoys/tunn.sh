@@ -30,7 +30,7 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/push"
 	"tunn.sh/internal/store"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/stun"
 )
 
 // Errors returned when resolving targets.

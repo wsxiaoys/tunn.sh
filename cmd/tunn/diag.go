@@ -9,8 +9,8 @@ import (
 	"strings"
 	"syscall"
 
+	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/device/ping"
-	"tunn.sh/internal/dialcli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netcheck"
 )
@@ -75,7 +75,7 @@ func runPing(args []string, stdout, stderr io.Writer) int {
 		Count:    *count,
 		Bw:       *bw,
 		Log:      stderr,
-		Transport: dialcli.NewTransport(dialcli.TransportConfig{
+		Transport: cli.NewTransport(cli.TransportConfig{
 			Relay:  *relay,
 			Target: rest[0],
 			Port:   "22",

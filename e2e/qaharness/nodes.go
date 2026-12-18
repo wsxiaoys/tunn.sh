@@ -14,9 +14,9 @@ import (
 	"syscall"
 	"time"
 
-	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/server"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/netiface"
+	"tunn.sh/internal/x/stun"
 )
 
 // localSTUN is a minimal in-process RFC 5389 Binding responder on 127.0.0.1:0

@@ -18,8 +18,8 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/dial"
 )
 
 // eventually polls cond until it returns true or timeout elapses, using a

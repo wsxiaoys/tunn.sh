@@ -1,0 +1,1161 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"tunn.sh/internal/diag"
+	"tunn.sh/internal/flock"
+	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/dial"
+)
+
+// shortTempDir creates a short temp dir (a Unix socket path is capped near 108
+// bytes, and t.TempDir() can be long) without touching process env vars.
+func shortTempDir(t *testing.T, prefix string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+// shortRuntimeDir points XDG_RUNTIME_DIR at a short temp dir and returns it.
+func shortRuntimeDir(t *testing.T) string {
+	t.Helper()
+	dir := shortTempDir(t, "sigrt")
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	return dir
+}
+
+// unixTestSock returns a socket path in a short temp dir.
+func unixTestSock(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(shortTempDir(t, "sigsock"), "s.sock")
+}
+
+// pipeListener is an in-memory net.Listener backed by net.Pipe so
+// serveSignalMux tests can run inside a testing/synctest bubble.
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{
+		conns:  make(chan net.Conn),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
+
+func (l *pipeListener) dial() (net.Conn, error) {
+	client, server := net.Pipe()
+	select {
+	case l.conns <- server:
+		return client, nil
+	case <-l.closed:
+		_ = client.Close()
+		_ = server.Close()
+		return nil, net.ErrClosed
+	}
+}
+
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "pipe" }
+
+// fakeNetWatch is a controllable netmon change source for tests: serveSignalMux
+// watches changes directly, fire pushes one change by hand, and subscribe is the
+// process-wide seam override RunSignalProxy calls (its returned release closes
+// stopped, so a test can assert the shared subscription was released).
+type fakeNetWatch struct {
+	changes  chan netmon.Change
+	stopOnce sync.Once
+	stopped  chan struct{}
+}
+
+func newFakeSignalNetWatch() *fakeNetWatch {
+	return &fakeNetWatch{
+		changes: make(chan netmon.Change, 1),
+		stopped: make(chan struct{}),
+	}
+}
+
+func (f *fakeNetWatch) subscribe(context.Context) (<-chan netmon.Change, func()) {
+	return f.changes, f.stop
+}
+
+func (f *fakeNetWatch) stop() { f.stopOnce.Do(func() { close(f.stopped) }) }
+
+// fire delivers one change to the proxy's select loop.
+func (f *fakeNetWatch) fire(reason netmon.Reason) { f.changes <- netmon.Change{Reason: reason} }
+
+// TestRuntimeDir pins the runtime-directory rule: TUNN_RUNTIME wins verbatim,
+// then $XDG_RUNTIME_DIR/tunn.sh when it is non-empty and absolute, else
+// /tmp/tunn-<uid>; the signal socket and lock live inside it.
+func TestRuntimeDir(t *testing.T) {
+	t.Setenv("TUNN_RUNTIME", "") // hermetic: observe only what this test sets
+	abs := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", abs)
+	if got, want := runtimeDir(), filepath.Join(abs, "tunn.sh"); got != want {
+		t.Fatalf("runtimeDir = %q, want %q", got, want)
+	}
+
+	// TUNN_RUNTIME wins verbatim over an absolute XDG_RUNTIME_DIR, and the
+	// signal socket/lock follow it — this is the override the dial client needs
+	// to place ephemeral sockets outside the systemd runtime dir.
+	run := t.TempDir()
+	t.Setenv("TUNN_RUNTIME", run)
+	if got := runtimeDir(); got != run {
+		t.Fatalf("runtimeDir with TUNN_RUNTIME=%q = %q, want %q", run, got, run)
+	}
+	sockRT, lockRT := signalSocketPath("tunn.sh"), signalLockPath("tunn.sh")
+	if filepath.Dir(sockRT) != run || filepath.Dir(lockRT) != run {
+		t.Fatalf("signal paths not under TUNN_RUNTIME: %q %q", sockRT, lockRT)
+	}
+	t.Setenv("TUNN_RUNTIME", "")
+
+	fallback := filepath.Join("/tmp", "tunn-"+strconv.Itoa(os.Getuid()))
+	if runtime.GOOS == "windows" {
+		fallback = filepath.Join(os.TempDir(), "tunn")
+	}
+	for _, v := range []string{"", "relative/dir", "  "} {
+		t.Setenv("XDG_RUNTIME_DIR", v)
+		if got := runtimeDir(); got != fallback {
+			t.Fatalf("runtimeDir with XDG_RUNTIME_DIR=%q = %q, want %q", v, got, fallback)
+		}
+	}
+	// The signal socket and lock live inside runtimeDir(), named by the relay.
+	t.Setenv("XDG_RUNTIME_DIR", abs)
+	sock, lock := signalSocketPath("tunn.sh"), signalLockPath("tunn.sh")
+	if filepath.Dir(sock) != filepath.Join(abs, "tunn.sh") || filepath.Dir(lock) != filepath.Join(abs, "tunn.sh") {
+		t.Fatalf("signal paths not under runtimeDir(): %q %q", sock, lock)
+	}
+	if !strings.HasSuffix(sock, ".sock") || !strings.HasSuffix(lock, ".lock") || signalKey("tunn.sh") == signalKey("other") {
+		t.Fatalf("signal paths malformed: %q %q", sock, lock)
+	}
+}
+
+// TestServeSignalMuxConcurrent proves two concurrent requests over one upstream
+// are multiplexed, not serialized: the upstream reads BOTH requests before
+// answering either (which would deadlock if serialized) and answers out of
+// order, and each caller still gets its own response by id.
+func TestServeSignalMuxConcurrent(t *testing.T) {
+	t.Parallel()
+	sock := unixTestSock(t)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upLocal, upRemote := net.Pipe()
+	t.Cleanup(func() { upRemote.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- serveSignalMux(ctx, ln, upLocal, time.Minute, nil) }()
+
+	go func() {
+		br := bufio.NewReader(upRemote)
+		var reqs []proto.SignalReq
+		for i := 0; i < 2; i++ {
+			var r proto.SignalReq
+			if err := proto.ReadSignalReq(br, &r); err != nil {
+				return
+			}
+			reqs = append(reqs, r)
+		}
+		// Answer in reverse order: the mux must route by id, not by arrival.
+		for i := len(reqs) - 1; i >= 0; i-- {
+			payload := json.RawMessage(`{"up":` + strconv.FormatUint(reqs[i].ID, 10) + `}`)
+			_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: reqs[i].ID, OK: true, Payload: payload})
+		}
+	}()
+
+	type result struct {
+		resp proto.SignalResp
+		err  error
+	}
+	call := func(localID uint64) result {
+		c, err := net.Dial("unix", sock)
+		if err != nil {
+			return result{err: err}
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := proto.WriteSignalReq(c, proto.SignalReq{ID: localID, Op: proto.SignalOpResolve, Target: "x"}); err != nil {
+			return result{err: err}
+		}
+		var resp proto.SignalResp
+		err = proto.ReadSignalResp(c, &resp)
+		return result{resp, err}
+	}
+
+	results := make([]result, 2)
+	// Local ids differ from the upstream ids the mux assigns (1, 2), so a
+	// response only matches its caller if the mux rewrites the id back.
+	localIDs := []uint64{11, 22}
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); results[i] = call(localIDs[i]) }(i)
+	}
+	wg.Wait()
+	for i, r := range results {
+		if r.err != nil {
+			t.Fatalf("call %d: %v", i, r.err)
+		}
+		if r.resp.ID != localIDs[i] || !r.resp.OK {
+			t.Fatalf("call %d response = %+v, want id %d", i, r.resp, localIDs[i])
+		}
+		if !strings.Contains(string(r.resp.Payload), `"up":`) {
+			t.Fatalf("call %d payload = %s", i, r.resp.Payload)
+		}
+	}
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("serveSignalMux returned %v", err)
+	}
+}
+
+// TestServeSignalMuxIdleTimeout proves the idle timer stops the mux and that a
+// request resets it: the mux is armed for 200ms, a request arrives at ~150ms, and
+// it must survive past the original 200ms deadline (reset to ~350ms) before it
+// stops with ErrSignalIdle.
+func TestServeSignalMuxIdleTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ln := newPipeListener()
+		defer ln.Close()
+		upLocal, upRemote := net.Pipe()
+		defer upRemote.Close()
+		done := make(chan error, 1)
+		go func() { done <- serveSignalMux(context.Background(), ln, upLocal, 200*time.Millisecond, nil) }()
+
+		go func() {
+			br := bufio.NewReader(upRemote)
+			for {
+				var r proto.SignalReq
+				if err := proto.ReadSignalReq(br, &r); err != nil {
+					return
+				}
+				if err := proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true}); err != nil {
+					return
+				}
+			}
+		}()
+
+		// A request at ~150ms must reset the 200ms deadline.
+		select {
+		case err := <-done:
+			t.Fatalf("mux stopped before first request: %v", err)
+		case <-time.After(150 * time.Millisecond):
+		}
+		c, err := ln.dial()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if err := proto.WriteSignalReq(c, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve}); err != nil {
+			t.Fatal(err)
+		}
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(c, &resp); err != nil || !resp.OK {
+			t.Fatalf("read response: %+v, %v", resp, err)
+		}
+
+		// Past the original 200ms deadline: only the reset keeps it alive.
+		select {
+		case err := <-done:
+			t.Fatalf("mux stopped before the reset deadline: %v", err)
+		case <-time.After(120 * time.Millisecond):
+		}
+		// Then it stops once genuinely idle.
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrSignalIdle) {
+				t.Fatalf("serveSignalMux returned %v, want ErrSignalIdle", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("idle timeout did not fire")
+		}
+	})
+}
+
+// TestServeSignalMuxUpstreamDeath proves an upstream EOF fails an in-flight
+// request cleanly with the SignalUnavailable marker.
+func TestServeSignalMuxUpstreamDeath(t *testing.T) {
+	t.Parallel()
+	sock := unixTestSock(t)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upLocal, upRemote := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil) }()
+
+	// The upstream reads one request, then dies without answering.
+	got := make(chan struct{})
+	go func() {
+		var r proto.SignalReq
+		_ = proto.ReadSignalReq(upRemote, &r)
+		close(got)
+		_ = upRemote.Close()
+	}()
+
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = proto.WriteSignalReq(c, proto.SignalReq{ID: 7, Op: proto.SignalOpResolve})
+	var resp proto.SignalResp
+	if err := proto.ReadSignalResp(c, &resp); err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	<-got
+	if resp.ID != 7 || resp.Error != proto.SignalUnavailable {
+		t.Fatalf("in-flight response = %+v, want id 7 with SignalUnavailable", resp)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("serveSignalMux returned nil after upstream death")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("mux did not stop after upstream death")
+	}
+}
+
+// TestServeSignalMuxNetChange proves a netmon event tears the mux down at once,
+// for both a host wake and an interface switch: an in-flight request fails
+// promptly with the SignalUnavailable marker instead of waiting out the caller's
+// signalRequestTimeout, the mux returns ErrSignalNetChanged, and the watcher is
+// stopped.
+func TestServeSignalMuxNetChange(t *testing.T) {
+	t.Parallel()
+	for _, reason := range []netmon.Reason{netmon.ReasonWake, netmon.ReasonIface} {
+		t.Run(string(reason), func(t *testing.T) {
+			t.Parallel()
+			sock := unixTestSock(t)
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			upLocal, upRemote := net.Pipe()
+			t.Cleanup(func() { upRemote.Close() })
+
+			fw := newFakeSignalNetWatch()
+			done := make(chan error, 1)
+			go func() { done <- serveSignalMux(context.Background(), ln, upLocal, time.Minute, fw.changes) }()
+
+			// The upstream answers the first request it sees (the warm-up) and
+			// deliberately leaves the second in-flight; `echo` reports each
+			// request the upstream saw.
+			echo := make(chan struct{}, 2)
+			go func() {
+				br := bufio.NewReader(upRemote)
+				n := 0
+				for {
+					var r proto.SignalReq
+					if err := proto.ReadSignalReq(br, &r); err != nil {
+						return
+					}
+					n++
+					if n == 1 {
+						_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true})
+						continue
+					}
+					echo <- struct{}{}
+				}
+			}()
+
+			c, err := net.Dial("unix", sock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+
+			// A normal request round-trips first: the mux is known healthy.
+			if err := proto.WriteSignalReq(c, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve}); err != nil {
+				t.Fatal(err)
+			}
+			var resp proto.SignalResp
+			if err := proto.ReadSignalResp(c, &resp); err != nil || !resp.OK {
+				t.Fatalf("warm request = %+v, %v", resp, err)
+			}
+
+			// A second request the upstream never answers stays in-flight;
+			// seeing it on echo proves the mux registered it as pending (its
+			// rewritten id reaches the upstream only after the pending entry is
+			// recorded), so the teardown below has something to fail.
+			if err := proto.WriteSignalReq(c, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-echo:
+			case <-time.After(2 * time.Second):
+				t.Fatal("upstream never saw the second request")
+			}
+
+			// Fire the wake/iface event: the in-flight request must fail with
+			// SignalUnavailable well under the production request timeout.
+			start := time.Now()
+			fw.fire(reason)
+			if err := proto.ReadSignalResp(c, &resp); err != nil {
+				t.Fatalf("in-flight read after %s: %v", time.Since(start), err)
+			}
+			if resp.ID != 2 || resp.Error != proto.SignalUnavailable {
+				t.Fatalf("in-flight response = %+v, want id 2 with SignalUnavailable", resp)
+			}
+			if d := time.Since(start); d > 2*time.Second {
+				t.Fatalf("teardown took %v, want prompt", d)
+			}
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrSignalNetChanged) {
+					t.Fatalf("serveSignalMux returned %v, want ErrSignalNetChanged", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("serveSignalMux did not stop after net change")
+			}
+		})
+	}
+}
+
+// TestRunSignalProxyNetChangeCleanExit proves RunSignalProxy wires the watcher
+// in: a netmon event makes it exit cleanly (ErrSignalNetChanged, which the CLI
+// maps to exit 0) and unlink its Unix socket, so the next call respawns a fresh
+// proxy instead of dialing a stale one.
+func TestRunSignalProxyNetChangeCleanExit(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigrt")
+
+	// A stand-in ssh that outlives the test: the proxy holds its upstream open
+	// until the netmon event tears it down.
+	fw := newFakeSignalNetWatch()
+	relay := "netchange.example"
+	cfg := SignalProxyConfig{
+		Relay:           relay,
+		SSH:             []string{testExe(t), dialCLITestHelperArg + "sleep", "30s", "--"},
+		runtimeDir:      rtDir,
+		subscribeNetmon: fw.subscribe,
+		disableSSH443:   true,
+	}
+	sock := cfg.socketPath()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunSignalProxy(ctx, cfg)
+	}()
+
+	if err := waitForSignal(ctx, sock); err != nil {
+		t.Fatalf("proxy never came up: %v", err)
+	}
+
+	fw.fire(netmon.ReasonWake)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrSignalNetChanged) {
+			t.Fatalf("RunSignalProxy returned %v, want ErrSignalNetChanged", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunSignalProxy did not exit after net change")
+	}
+	if _, err := os.Stat(sock); !os.IsNotExist(err) {
+		t.Fatalf("socket %s still present after teardown: %v", sock, err)
+	}
+	select {
+	case <-fw.stopped:
+	case <-time.After(time.Second):
+		t.Fatal("watcher was not stopped")
+	}
+}
+
+// TestRunSignalProxyDoesNotDeleteReplacedSocket verifies B24: if cfg.Sock is
+// replaced by a new socket (new inode) before the old RunSignalProxy finishes
+// cleanup, the old proxy does NOT delete the new socket (both when the spawn
+// lock is released and checked via os.SameFile, and when the spawn lock is
+// currently held).
+func TestRunSignalProxyDoesNotDeleteReplacedSocket(t *testing.T) {
+	t.Parallel()
+	for _, holdLock := range []bool{false, true} {
+		name := "samefile_guard"
+		if holdLock {
+			name = "trylock_guard"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rtDir := shortTempDir(t, "sigrep")
+			fw := newFakeSignalNetWatch()
+			cfg := SignalProxyConfig{
+				Relay:           "replace-" + name + ".example",
+				SSH:             []string{testExe(t), dialCLITestHelperArg + "sleep", "30s", "--"},
+				runtimeDir:      rtDir,
+				subscribeNetmon: fw.subscribe,
+				disableSSH443:   true,
+			}
+			sock := cfg.socketPath()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- RunSignalProxy(ctx, cfg)
+			}()
+
+			if err := waitForSignal(ctx, sock); err != nil {
+				t.Fatalf("proxy never came up: %v", err)
+			}
+
+			// Simulate a concurrent spawner replacing sock with a fresh listener
+			// (new inode) before the old proxy's defer cleanup runs.
+			guard, err := flock.TryLock(cfg.lockPath(), 0o644)
+			if err != nil {
+				t.Fatalf("failed to acquire spawn lock: %v", err)
+			}
+			release := func() { _ = guard.Release() }
+			if err := os.Remove(sock); err != nil {
+				release()
+				t.Fatalf("remove old sock: %v", err)
+			}
+			newLn, err := net.Listen("unix", sock)
+			if err != nil {
+				release()
+				t.Fatalf("listen replacement sock: %v", err)
+			}
+			defer newLn.Close()
+			newInfo, err := os.Stat(sock)
+			if err != nil {
+				release()
+				t.Fatalf("stat replacement sock: %v", err)
+			}
+			if !holdLock {
+				release()
+			} else {
+				defer release()
+			}
+
+			// Trigger teardown of the old proxy.
+			fw.fire(netmon.ReasonWake)
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrSignalNetChanged) {
+					t.Fatalf("RunSignalProxy returned %v, want ErrSignalNetChanged", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("RunSignalProxy did not exit after net change")
+			}
+
+			curInfo, err := os.Stat(sock)
+			if err != nil {
+				t.Fatalf("replacement socket was deleted by old proxy: %v", err)
+			}
+			if !os.SameFile(newInfo, curInfo) {
+				t.Fatal("socket inode changed unexpectedly")
+			}
+			if !signalDialable(sock) {
+				t.Fatal("replacement socket is no longer dialable")
+			}
+		})
+	}
+}
+
+// TestSignalRequestRespawns proves the caller half: after the upstream dies and
+// the proxy is gone, the next request transparently respawns a fresh proxy and
+// succeeds.
+func TestSignalRequestRespawns(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigrt")
+
+	var (
+		mu    sync.Mutex
+		kills []func()
+		spawn int
+	)
+	sig := signalClient{
+		runtimeDir: rtDir,
+		spawnFn: func(relay, sock string) error {
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				return err
+			}
+			upLocal, upRemote := net.Pipe()
+			mu.Lock()
+			spawn++
+			kills = append(kills, func() { upRemote.Close() })
+			mu.Unlock()
+			t.Cleanup(func() {
+				_ = upRemote.Close()
+				_ = ln.Close()
+			})
+			go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
+			go func() {
+				br := bufio.NewReader(upRemote)
+				for {
+					var r proto.SignalReq
+					if err := proto.ReadSignalReq(br, &r); err != nil {
+						return
+					}
+					_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true,
+						Payload: json.RawMessage(`{"name":"gpu","candidates":[]}`)})
+				}
+			}()
+			return nil
+		},
+	}
+
+	relay := "tunn.sh"
+	resp, err := sig.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+	if err != nil || !resp.OK {
+		t.Fatalf("first signalRequest: %+v, %v", resp, err)
+	}
+	// Kill the upstream: the proxy stops; its stale socket file is left behind.
+	mu.Lock()
+	kills[0]()
+	mu.Unlock()
+	eventually(t, 2*time.Second, "stale socket to clear", func() bool {
+		return !signalDialable(sig.socketPath(relay))
+	})
+
+	resp, err = sig.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+	if err != nil || !resp.OK {
+		t.Fatalf("respawned signalRequest: %+v, %v", resp, err)
+	}
+	mu.Lock()
+	n := spawn
+	mu.Unlock()
+	if n != 2 {
+		t.Fatalf("spawned %d proxies, want 2", n)
+	}
+}
+
+// TestServeSignalMuxNoIdleTimeout proves a negative idle disables the timer (the
+// `tunn _up` case): the mux survives well past what a short positive timeout
+// would allow, and still stops on upstream close.
+func TestServeSignalMuxNoIdleTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ln := newPipeListener()
+		defer ln.Close()
+		upLocal, upRemote := net.Pipe()
+		defer upRemote.Close()
+		done := make(chan error, 1)
+		go func() { done <- serveSignalMux(context.Background(), ln, upLocal, PersistentSignalIdle, nil) }()
+
+		go func() {
+			br := bufio.NewReader(upRemote)
+			for {
+				var r proto.SignalReq
+				if err := proto.ReadSignalReq(br, &r); err != nil {
+					return
+				}
+				if err := proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true}); err != nil {
+					return
+				}
+			}
+		}()
+
+		select {
+		case err := <-done:
+			t.Fatalf("mux stopped with a disabled idle timer: %v", err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		c, err := ln.dial()
+		if err != nil {
+			t.Fatalf("mux listener not serving with the idle timer disabled: %v", err)
+		}
+		if err := proto.WriteSignalReq(c, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve}); err != nil {
+			_ = c.Close()
+			t.Fatalf("write probe request: %v", err)
+		}
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(c, &resp); err != nil || !resp.OK {
+			_ = c.Close()
+			t.Fatalf("probe response = %+v, %v", resp, err)
+		}
+		_ = c.Close()
+
+		_ = upRemote.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("mux did not stop after upstream close")
+		}
+	})
+}
+
+// signalStub returns a stand-in ssh command that appends one line to logPath on
+// every invocation and then sleeps for sleepFor as a single process so the
+// supervisor's teardown kills it outright (no orphaned child).
+func signalStub(t *testing.T, logPath, sleepFor string) []string {
+	t.Helper()
+	return []string{testExe(t), dialCLITestHelperArg + "signal-stub", logPath, sleepFor, "--"}
+}
+
+// signalStarts counts upstream starts recorded by the stand-in ssh.
+func signalStarts(t *testing.T, path string) int {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		t.Fatal(err)
+	}
+	return strings.Count(string(b), "\n")
+}
+
+// waitSignalStarts polls until at least want upstream starts are recorded, or
+// within elapses.
+func waitSignalStarts(t *testing.T, path string, want int, within time.Duration) bool {
+	t.Helper()
+	if signalStarts(t, path) >= want {
+		return true
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(within)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if signalStarts(t, path) >= want {
+				return true
+			}
+		case <-timer.C:
+			return signalStarts(t, path) >= want
+		}
+	}
+}
+
+// TestRunSignalProxyPersistentRebuildsNowOnNetChange proves the supervisor
+// rebuilds the upstream stream immediately (not after reconnectDelay)
+// when RunSignalProxy returns ErrSignalNetChanged. The reconnect delay is set
+// to 10s, so only an immediate rebuild can produce the second upstream inside
+// the 2s window; a wake or interface switch is a deliberately torn-down
+// stream, and the caller must not be left without a warm socket for seconds.
+func TestRunSignalProxyPersistentRebuildsNowOnNetChange(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigrt")
+	logPath := filepath.Join(t.TempDir(), "starts")
+
+	fw := newFakeSignalNetWatch()
+
+	// An upstream that stays alive until the netmon teardown kills it.
+	sshCmd := signalStub(t, logPath, "30s")
+
+	relay := "127.0.0.1:9"
+	cfg := SignalProxyConfig{
+		Relay:           relay,
+		SSH:             sshCmd,
+		runtimeDir:      rtDir,
+		reconnectDelay:  10 * time.Second,
+		subscribeNetmon: fw.subscribe,
+		disableSSH443:   true,
+	}
+	sock := cfg.socketPath()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunSignalProxyPersistent(ctx, cfg)
+	}()
+
+	if err := waitForSignal(ctx, sock); err != nil {
+		t.Fatalf("proxy never came up: %v", err)
+	}
+	if !waitSignalStarts(t, logPath, 1, 3*time.Second) {
+		t.Fatal("the first upstream never started")
+	}
+
+	// Fire a wake: the mux exits with ErrSignalNetChanged and the supervisor
+	// must rebuild at once, well inside the 10s reconnect delay.
+	start := time.Now()
+	fw.fire(netmon.ReasonWake)
+	if !waitSignalStarts(t, logPath, 2, 2*time.Second) {
+		t.Fatalf("second upstream did not start within 2s of the net change (waited reconnectDelay?)")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("second upstream started after %v, want < 2s", d)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunSignalProxyPersistent returned %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("persistent supervisor did not stop after cancel")
+	}
+}
+
+// TestRunSignalProxyPersistentWaitsAfterRealFailure proves the reconnect delay
+// is kept for a genuine upstream failure: an upstream that dies on its own is
+// not rebuilt until reconnectDelay has elapsed, so an unreachable relay
+// cannot spin-loop ssh.
+func TestRunSignalProxyPersistentWaitsAfterRealFailure(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigrt")
+	logPath := filepath.Join(t.TempDir(), "starts")
+
+	const delay = 700 * time.Millisecond
+
+	// An upstream that exits on its own: RunSignalProxy returns a plain
+	// "upstream ended" error, not ErrSignalNetChanged.
+	sshCmd := signalStub(t, logPath, "50ms")
+
+	relay := "127.0.0.1:9"
+	cfg := SignalProxyConfig{
+		Relay:          relay,
+		SSH:            sshCmd,
+		runtimeDir:     rtDir,
+		reconnectDelay: delay,
+		disableSSH443:  true,
+	}
+	sock := cfg.socketPath()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunSignalProxyPersistent(ctx, cfg)
+	}()
+
+	if !waitSignalStarts(t, logPath, 1, 3*time.Second) {
+		t.Fatal("the first upstream never started")
+	}
+	first := time.Now()
+	if err := waitForSignal(ctx, sock); err != nil {
+		t.Fatalf("proxy never came up: %v", err)
+	}
+	if !waitSignalStarts(t, logPath, 2, 3*time.Second) {
+		t.Fatal("the supervisor never rebuilt the upstream after a real failure")
+	}
+	if d := time.Since(first); d < delay*3/4 {
+		t.Fatalf("second upstream started %v after the first, want >= ~%v (must wait reconnectDelay)", d, delay)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunSignalProxyPersistent returned %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("persistent supervisor did not stop after cancel")
+	}
+	if signalDialable(sock) {
+		t.Error("socket still dialable after cancel")
+	}
+}
+
+// TestSignalRequestRespectsContextDeadlineWithoutRetry verifies that the
+// desktop signaling timeout constants match internal/dial's canonical 8s bounds
+// and that a stalled `_signal` proxy fails promptly when the caller context
+// expires (without spawning or retrying for another timeout window).
+func TestSignalRequestRespectsContextDeadlineWithoutRetry(t *testing.T) {
+	t.Parallel()
+	if dial.PunchTimeout != 8*time.Second || dial.RelaySignalTimeout != 8*time.Second || diag.ResolveTimeout != 8*time.Second {
+		t.Fatalf("timeouts = (%v, %v, %v), want all 8s", dial.PunchTimeout, dial.RelaySignalTimeout, diag.ResolveTimeout)
+	}
+	if signalRequestTimeout != dial.PunchTimeout {
+		t.Fatalf("signalRequestTimeout = %v, want dial.PunchTimeout (%v)", signalRequestTimeout, dial.PunchTimeout)
+	}
+
+	rtDir := shortTempDir(t, "sigstall")
+	relay := "tunn.sh"
+	spawned := 0
+	sc := signalClient{
+		runtimeDir: rtDir,
+		sshCmd:     []string{"ssh"},
+		home:       rtDir,
+		hasHome:    true,
+		hasAgent:   true,
+		spawnFn: func(string, string) error {
+			spawned++
+			return errors.New("unexpected spawn after ctx deadline")
+		},
+	}
+	sock := sc.socketPath(relay)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	// Accept connections and read requests, but never answer (simulating a
+	// half-open upstream `_signal` stream).
+	var accepted []net.Conn
+	var mu sync.Mutex
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			accepted = append(accepted, c)
+			mu.Unlock()
+			go func(c net.Conn) {
+				var req proto.SignalReq
+				_ = proto.ReadSignalReq(c, &req)
+			}(c)
+		}
+	}()
+	t.Cleanup(func() {
+		mu.Lock()
+		for _, c := range accepted {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	})
+
+	tr := &Transport{
+		relay:  relay,
+		target: "gpu.tunn",
+		port:   "22",
+		signal: sc,
+	}
+
+	// Verify Resolve, Relay, and StartPunch().Exchange all fail at the caller's
+	// deadline without triggering a spawn/retry.
+	for _, tc := range []struct {
+		name string
+		call func(context.Context) error
+	}{
+		{"Resolve", func(ctx context.Context) error { _, err := tr.Resolve(ctx); return err }},
+		{"Relay", func(ctx context.Context) error { _, err := tr.Relay(ctx, proto.RelayReq{}); return err }},
+		{"Exchange", func(ctx context.Context) error {
+			p, err := tr.StartPunch(ctx)
+			if err != nil {
+				return err
+			}
+			defer p.Close()
+			_, err = p.Exchange(proto.PunchReq{})
+			return err
+		}},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		start := time.Now()
+		err := tc.call(ctx)
+		elapsed := time.Since(start)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("%s error = %v, want context.DeadlineExceeded", tc.name, err)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("%s took %v, want ~60ms", tc.name, elapsed)
+		}
+	}
+	if spawned != 0 {
+		t.Fatalf("spawnFn called %d times after context deadline, want 0", spawned)
+	}
+}
+
+// TestSignalMuxTouchAndArmIdleAfterStop verifies that calling touch() or
+// armIdle() after stop() does not re-arm the idle timer.
+func TestSignalMuxTouchAndArmIdleAfterStop(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ln := newPipeListener()
+		defer ln.Close()
+		upLocal, upRemote := net.Pipe()
+		defer upRemote.Close()
+
+		p := &signalMux{
+			ln:      ln,
+			up:      upLocal,
+			idle:    100 * time.Millisecond,
+			conns:   map[*signalClientConn]struct{}{},
+			pending: map[uint64]pendingSignal{},
+			done:    make(chan struct{}),
+		}
+		p.armIdle()
+		p.stop(errors.New("stopped"))
+
+		p.touch()
+		p.armIdle()
+
+		p.mu.Lock()
+		stopped := p.stopped
+		timer := p.idleTimer
+		p.mu.Unlock()
+		if !stopped {
+			t.Fatal("p.stopped = false after stop")
+		}
+		if timer != nil {
+			t.Fatal("p.idleTimer != nil after touch/armIdle post-stop")
+		}
+
+		// Advance past the idle interval: no timer should remain armed.
+		time.Sleep(250 * time.Millisecond)
+	})
+}
+
+// raceAcceptListener delivers a single accepted connection only after release
+// is closed, reproducing the window where stop() runs between ln.Accept()
+// returning and acceptLoop() locking p.mu.
+type raceAcceptListener struct {
+	entered chan struct{}
+	release chan struct{}
+	conn    net.Conn
+	once    sync.Once
+}
+
+func (l *raceAcceptListener) Accept() (net.Conn, error) {
+	var c net.Conn
+	l.once.Do(func() {
+		close(l.entered)
+		<-l.release
+		c = l.conn
+	})
+	if c != nil {
+		return c, nil
+	}
+	return nil, net.ErrClosed
+}
+
+func (l *raceAcceptListener) Close() error   { return nil }
+func (l *raceAcceptListener) Addr() net.Addr { return pipeAddr{} }
+
+// TestSignalMuxAcceptAfterStopDoesNotLeakConn verifies that a connection
+// returned by ln.Accept() concurrently with or right after stop() is closed
+// immediately and is not inserted into p.conns.
+func TestSignalMuxAcceptAfterStopDoesNotLeakConn(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		upLocal, upRemote := net.Pipe()
+		defer upRemote.Close()
+
+		ln := &raceAcceptListener{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+			conn:    server,
+		}
+		p := &signalMux{
+			ln:      ln,
+			up:      upLocal,
+			idle:    time.Minute,
+			conns:   map[*signalClientConn]struct{}{},
+			pending: map[uint64]pendingSignal{},
+			done:    make(chan struct{}),
+		}
+
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			p.acceptLoop()
+		}()
+
+		<-ln.entered
+		p.stop(errors.New("stopped"))
+		close(ln.release)
+
+		<-loopDone
+
+		p.mu.Lock()
+		nConns := len(p.conns)
+		p.mu.Unlock()
+		if nConns != 0 {
+			t.Fatalf("len(p.conns) = %d after stop, want 0", nConns)
+		}
+
+		// The server side must have been closed by acceptLoop.
+		var buf [1]byte
+		if _, err := client.Read(buf[:]); err == nil {
+			t.Fatal("client.Read succeeded; expected closed connection")
+		}
+	})
+}
+
+// TestSignalMuxServeConnAfterStopDoesNotInsertPending verifies that a request
+// read by serveConn after stop() receives SignalUnavailable and is not inserted
+// into p.pending.
+func TestSignalMuxServeConnAfterStopDoesNotInsertPending(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ln := newPipeListener()
+		defer ln.Close()
+		upLocal, upRemote := net.Pipe()
+		defer upRemote.Close()
+
+		p := &signalMux{
+			ln:      ln,
+			up:      upLocal,
+			idle:    time.Minute,
+			conns:   map[*signalClientConn]struct{}{},
+			pending: map[uint64]pendingSignal{},
+			done:    make(chan struct{}),
+		}
+		p.stop(errors.New("stopped"))
+
+		client, server := net.Pipe()
+		defer client.Close()
+		serveDone := make(chan struct{})
+		go func() {
+			defer close(serveDone)
+			p.serveConn(&signalClientConn{Conn: server})
+		}()
+
+		if err := proto.WriteSignalReq(client, proto.SignalReq{ID: 42, Op: proto.SignalOpResolve}); err != nil {
+			t.Fatalf("WriteSignalReq: %v", err)
+		}
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(client, &resp); err != nil {
+			t.Fatalf("ReadSignalResp: %v", err)
+		}
+		if resp.ID != 42 || resp.Error != proto.SignalUnavailable {
+			t.Fatalf("resp = %+v, want id 42 with SignalUnavailable", resp)
+		}
+
+		<-serveDone
+
+		p.mu.Lock()
+		nPending := len(p.pending)
+		nConns := len(p.conns)
+		p.mu.Unlock()
+		if nPending != 0 || nConns != 0 {
+			t.Fatalf("after serveConn exit: pending=%d conns=%d, want 0/0", nPending, nConns)
+		}
+	})
+}

@@ -15,8 +15,8 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/dial"
 )
 
 type testSSHRelay struct {

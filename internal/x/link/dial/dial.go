@@ -1,0 +1,694 @@
+// Package dial implements `tunn dial`, the caller-side ProxyCommand agent for
+// direct links. OpenSSH execs it as the `ProxyCommand` of the managed
+// `Host *.tunn` block and talks to its stdin/stdout; everything tunn adds on
+// the wire is the versioned, UDP/QUIC direct link (proto).
+//
+// It runs in three steps:
+//
+//  1. punch — shell out to stock ssh (`ssh <relay> punch <target>`) over a
+//     short-lived ControlMaster. The node answers with its current direct
+//     candidates and its inner SSH host key, and records a one-time punch token
+//     the caller must present on the direct link. In parallel the caller
+//     gathers its own server-reflexive mapping with STUN (a dual-STUN check
+//     detects a symmetric NAT), so it can offer the node a WAN candidate.
+//  2. race — dial the candidates over QUIC on the caller's own UDP socket
+//     (shared with STUN and the punch probes, so LAN and WAN use the same NAT
+//     mapping). Stage 1 races the node's host (LAN) candidates with a short
+//     head start; stage 2 races the srflx (WAN) candidates whenever the node
+//     advertises any and the caller has a srflx mapping of its own or is itself
+//     symmetric — a symmetric caller has no mapping to offer, so it sprays
+//     probes at the node's endpoint-independent mapping instead, which works
+//     only when the node does not filter by source port; stage 3
+//     asks the relay for in-room peer relays (`ssh <relay> relay <target>`) and
+//     races the top ones, which splice the caller to the node without the
+//     relay's data plane seeing a byte; the `ssh -W` relay fallback starts once
+//     the windows elapse (or at once when WAN punching cannot help, or when the
+//     relay names no in-room relay). The first path ready wins, the losers
+//     closed. TUNN_PEER_RELAY=false disables stage 3.
+//  3. pipe — copy the caller's stdin/stdout to the winning path, byte for byte.
+//     The bytes are the caller's own end-to-end SSH stream; tunn never parses
+//     them.
+//
+// The node's QUIC certificate is pinned against the host key learned over the
+// relay, so a LAN or WAN impostor is rejected without trusting the network.
+package dial
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"tunn.sh/internal/env"
+	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/mdns"
+	"tunn.sh/internal/x/netiface"
+)
+
+// DefaultHeadStart is how long the direct LAN candidates get before the race
+// escalates (to WAN punching, or straight to the relay). On a real LAN
+// (1–20ms) a candidate answers well within it, so the relay is never touched.
+const DefaultHeadStart = 150 * time.Millisecond
+
+// DefaultWanWindow is how long WAN punching gets (spray + QUIC) before the
+// relay fallback starts. It is only spent when the TARGET node advertises srflx
+// candidates — a symmetric node advertises none and skips the stage entirely —
+// while a symmetric CALLER still spends it against a cone node.
+const DefaultWanWindow = 700 * time.Millisecond
+
+// DefaultPeerRelayWindow is how long the in-room peer-relay stage gets (dial the
+// top relays in parallel) before the central relay fallback starts. A room with
+// no eligible relay answers the signaling after a single round trip, so the
+// stage skips the wait entirely and the central relay starts at once.
+const DefaultPeerRelayWindow = 600 * time.Millisecond
+
+// DefaultActiveMigrateTimeout is the minimum 1-RTT QUIC path probe deadline
+// during make-before-break active connection migration on a network change;
+// higher live path RTTs scale the deadline above this floor.
+const DefaultActiveMigrateTimeout = 700 * time.Millisecond
+
+// DefaultActiveMigrateCooldown suppresses redundant active migration attempts
+// immediately after a direct path was just established or migrated.
+const DefaultActiveMigrateCooldown = 5 * time.Second
+
+// maxPeerRelays is how many in-room relays the caller races in parallel: the
+// server signals up to this many and the first whose leg completes wins.
+const maxPeerRelays = 2
+
+const (
+	candidateDialTimeout = 4 * time.Second // one QUIC candidate: handshake + preface
+	// lanDialTimeout bounds one LAN (host-candidate) dial: a same-LAN peer
+	// answers in milliseconds, so a host candidate that does not is unreachable
+	// and waiting the full WAN timeout per candidate only stalls the route.
+	lanDialTimeout = 1 * time.Second
+	// warmHeadStart bounds how long the warm ticket-only LAN dial (learnPeer)
+	// runs ahead of the relay punch before the cold start begins: an on-LAN
+	// warm hit lands in ~10–20ms, while an off-LAN caller whose cached host
+	// candidates are now unreachable must not stall for lanDialTimeout first.
+	warmHeadStart = 150 * time.Millisecond
+	// warmLanTimeout bounds `tunn ping`'s warm ticket-only LAN dial (routeLAN):
+	// an unreachable cached host with a stale ticket then fails fast into the
+	// cold start instead of burning two lanDialTimeouts back to back.
+	warmLanTimeout = 300 * time.Millisecond
+	prefaceTimeout = 5 * time.Second // the direct-link preface exchange (rung 2)
+	// rttReportTimeout bounds how long a 0-RTT winner waits for its handshake
+	// to settle before the route's RTT is published (see dialWinner); past it
+	// the route is reported by the next race instead of a stale sample.
+	rttReportTimeout = 10 * time.Second
+	// stunGatherTimeout bounds the caller's STUN gather so a slow or
+	// unreachable STUN server never delays the LAN race for long: the caller
+	// punches with whatever mapping (if any) it has by then.
+	stunGatherTimeout = 700 * time.Millisecond
+	// v6StunGrace caps how much longer IPv6 STUN may run after IPv4 STUN
+	// finishes on the caller connect path, so a blackholed IPv6 path never
+	// stalls IPv4 dials.
+	v6StunGrace = 150 * time.Millisecond
+	// v6CacheStunTimeout bounds the IPv6-only STUN probe on warm natcache hits
+	// where IPv4 STUN is skipped (natCacheSymmetric / natCacheBlocked), so a
+	// blackholed IPv6 network never waits the full stunGatherTimeout.
+	v6CacheStunTimeout = 250 * time.Millisecond
+	// punchSprayInterval paces the caller's punch probes at the node's WAN
+	// candidates while it tries to open its own NAT pinhole.
+	punchSprayInterval = 150 * time.Millisecond
+)
+
+// Route is the live path a dial session settled on. Kind is the UI vocabulary
+// the race assigns to a winner ("direct", "direct-wan", "peer-relay", "relay");
+// "direct" is intentionally distinct from `tunn ping`'s RouteLAN ("direct-lan"),
+// which qualifies LAN explicitly to contrast with "direct-wan" in the four-route
+// diagnostic table. RTT is the candidate path's measured latency, 0 when
+// unknown (the central relay carries no measurement).
+type Route struct {
+	Kind string
+	RTT  time.Duration
+}
+
+// ReconnectStatus describes the resume engine's reattach progress while a
+// session's transport is detached and redialing. All fields are zero when
+// connected.
+type ReconnectStatus struct {
+	Phase   string
+	Attempt int
+	LastErr string
+}
+
+// Config configures one `tunn dial` run.
+type Config struct {
+	Relay         string // relay ssh host (or host:port): "tunn.sh"
+	Target        string // the node as ProxyCommand named it: "gpu.tunn"
+	Port          string // inner ssh port (default "22")
+	CacheDir      string // default cache dir (TUNN_CACHE)
+	StateDir      string // state dir (TUNN_STATE); "" derives the default
+	StunPrimary   string // STUN mapping server (TUNN_STUN); "" derives, "off" disables
+	StunSecondary string // second STUN server for symmetric-NAT detection
+	// NATCachePath overrides the interface-fingerprinted NAT cache file ("" =
+	// $TUNN_CACHE/nat.json, falling back to $XDG_CACHE_HOME/tunn.sh or
+	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
+	// leaves it empty. See natcache.go.
+	NATCachePath string
+	// PeerCachePath overrides the local peer cache file ("" =
+	// $TUNN_CACHE/peers.json, falling back to $XDG_CACHE_HOME/tunn.sh or
+	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
+	// leaves it empty. See peercache.go.
+	PeerCachePath string
+	// TicketCachePath overrides the TLS session-ticket cache file ("" =
+	// $TUNN_CACHE/ticket.json, falling back to $XDG_CACHE_HOME/tunn.sh or
+	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
+	// leaves it empty. See ticketcache.go.
+	TicketCachePath string
+	Log             io.Writer
+	Stdin           io.Reader // default os.Stdin (set by cmd/tunn)
+	Stdout          io.Writer // default os.Stdout (set by cmd/tunn)
+	HeadStart       time.Duration
+	WanWindow       time.Duration
+	// CarryoverTimeout bounds how long the Relay-First race (see relayfirst.go)
+	// keeps the in-flight direct-wan attempt alive after the relay wins, so its
+	// settled winner can carry the live session over (0 =
+	// DefaultCarryoverTimeout).
+	CarryoverTimeout time.Duration
+	// CarryoverSwapDelay is how long carryoverSwap waits after cl.Ready()
+	// before swapping an in-flight direct-wan winner onto the live session, so
+	// initial SSH key exchange and auth finish on the relay without a mid-auth
+	// freeze (0 = DefaultCarryoverSwapDelay; negative disables the delay).
+	CarryoverSwapDelay time.Duration
+	// PeerRelayWindow is how long the in-room peer-relay stage gets before the
+	// central relay fallback starts (0 = DefaultPeerRelayWindow).
+	PeerRelayWindow time.Duration
+
+	// UpgradeDelay is how long the background path upgrade waits after landing
+	// on the relay before its first probe (0 = DefaultUpgradeDelay).
+	UpgradeDelay time.Duration
+	// UpgradeWindow bounds one background upgrade race (0 = DefaultUpgradeWindow).
+	UpgradeWindow time.Duration
+	// UpgradeBackoff is the retry schedule after a failed upgrade probe; the
+	// last entry repeats (0 = DefaultUpgradeBackoff).
+	UpgradeBackoff []time.Duration
+	// UpgradeCooldown is the re-arm delay after the session is detached when a
+	// probe is due (0 = DefaultUpgradeCooldown).
+	UpgradeCooldown time.Duration
+
+	// PingInterval overrides the resume keepalive PING interval when > 0 and
+	// less than DeadTimeout (0 = resume.ClientDefaults().PingInterval).
+	PingInterval time.Duration
+	// DegradeCheckInterval is how often live direct QUIC stats are polled
+	// while riding a direct path (0 = DefaultDegradeCheckInterval).
+	DegradeCheckInterval time.Duration
+	// DegradeConfirmDelay is how long upgradeLoop waits after direct health
+	// turns suspect before running a confirming SampleRTT probe (0 =
+	// DefaultDegradeConfirmDelay).
+	DegradeConfirmDelay time.Duration
+	// DegradeBackoff is the retry schedule after a confirmed degradation could
+	// not swap to a better relay/peer-relay; the last entry repeats (nil =
+	// DefaultDegradeBackoff).
+	DegradeBackoff []time.Duration
+
+	// ActiveMigrateTimeout bounds the 1-RTT QUIC path probe during active
+	// connection migration on a network change; a non-zero value overrides the
+	// RTT-aware default (0 = scales with live RTT, floored at
+	// DefaultActiveMigrateTimeout and capped at maxActiveMigrateTimeout).
+	ActiveMigrateTimeout time.Duration
+
+	// ActiveMigrateCooldown suppresses active migration on network-change /
+	// Probe signals shortly after a direct link was established or migrated
+	// (0 = DefaultActiveMigrateCooldown, < 0 disables cooldown).
+	ActiveMigrateCooldown time.Duration
+
+	// ColdStartBackoff is the retry schedule for transient cold-start failures
+	// before a session is established (nil = defaultColdStartBackoff: 250ms, 1s;
+	// an empty non-nil slice disables cold-start retries).
+	ColdStartBackoff []time.Duration
+
+	// RelayTransport provides the relay-side signaling and fallback transport.
+	// Required: desktop callers pass internal/dialcli.NewTransport(...), and
+	// embedded callers pass NewRelayClient(...).
+	RelayTransport RelayTransport
+
+	// OnSync, when non-nil, is called after a successful relay punch so the
+	// desktop CLI can trigger a best-effort background refresh (`tunn _sync`).
+	OnSync func()
+
+	// Room optionally names the room for passive mDNS LAN discovery when the
+	// relay is unreachable (fallback: TUNN_ROOM env, then $StateDir/daemon.json).
+	Room string
+
+	// MDNSTimeout bounds how long mDNS LAN discovery waits after a fast relay
+	// failure (0 = defaultMDNSTimeout).
+	MDNSTimeout time.Duration
+
+	// OnRoute is called whenever the session's live path is set or changes: the
+	// initial race winner, a resume reattach, and a background path upgrade. It
+	// must not block (it runs on the race/upgrade goroutine).
+	OnRoute func(Route)
+
+	// OnLink is called with the resume transport's link state: true once the
+	// session is ready on a live transport, false while it is detached and
+	// redialing, and true again when it reattaches. It is level-triggered, so
+	// only transitions are reported — the session survives the whole time and
+	// the caller (the GUI bridge) renders "reconnecting", not "lost". It must
+	// not block; nil disables it. It is never called for a session that does
+	// not run on the resume engine.
+	OnLink func(up bool)
+
+	// OnReconnect, when set, is called with the resume engine's reattach
+	// progress while the session's transport is detached ("dial", "reattach",
+	// "backoff"), and with a zero ReconnectStatus once reattached. It must not
+	// block; nil disables it.
+	OnReconnect func(ReconnectStatus)
+
+	// Probe, when non-nil, triggers an immediate liveness probe of the live
+	// resume transport whenever a signal is received (e.g. mobile foreground
+	// wake or connectivity change) and marks the runner's UDP socket for
+	// rebinding on the next redial.
+	Probe <-chan struct{}
+
+	// Subscribe, when non-nil, overrides the netmon network-change source used by
+	// probeOnNetworkChange. Nil uses netmon.Subscribe; it exists so tests can
+	// inject a netmon.Change (e.g. ReasonIface) deterministically.
+	Subscribe func(context.Context) (<-chan netmon.Change, func())
+
+	// Test seams. Nil in production, where Run wires the real implementations.
+	newSocket          func() (net.PacketConn, error)
+	learnPeer          func(ctx context.Context) (peer, error)
+	startRelayFn       func(ctx context.Context, ch chan<- *winner)
+	hasPublicV6        func() bool
+	hasLocalV6         func() bool
+	mdnsTransports     []mdns.Transport
+	now                func() time.Time
+	newTimer           func(time.Duration) (<-chan time.Time, func() bool)
+	snapshotFn         func() string
+	localAddrsFn       func() []netiface.Addr
+	directRemoteAddrFn func() net.Addr
+	onActiveMigrate    func(ok bool)
+	onTempSocketProbe  func()
+	onRoamHandled      func()
+}
+
+// peer is what the caller learned about the node over the relay (or mDNS on the
+// LAN): its direct candidates, its pinned host key, whether WAN punching is
+// worth trying, and an optional off-relay LAN admission token.
+type peer struct {
+	cands   []proto.Candidate
+	hostPub ed25519.PublicKey
+	wan     bool
+	// resume is true when the node accepts a resume-magic preface on its
+	// StreamSSH and direct-QUIC legs, so the caller may hold its session in a
+	// resume.Client and survive a transport drop.
+	resume bool
+	// token, when non-empty, overrides r.token for direct dials (used by
+	// off-relay mDNS LAN discovery to carry mdns.LANAuthToken(room)).
+	token string
+}
+
+// duplex is one live path: a byte stream to the node's inner sshd with a
+// half-close (OpenSSH's channel CloseWrite).
+type duplex interface {
+	io.Reader
+	io.Writer
+	io.Closer
+	CloseWrite() error
+}
+
+// Duplex is the exported name for duplex, so a RelayTransport implemented
+// outside this package (the embedded app bridge, a test) can name the stream
+// type its DialRelay returns. It is a type alias: identical to duplex.
+type Duplex = duplex
+
+// Run resolves the target, races a direct (QUIC) link against the relay
+// fallback, and pipes stdin/stdout to the winner until it ends.
+func Run(ctx context.Context, cfg Config) error {
+	if cfg.Log == nil {
+		cfg.Log = io.Discard
+	}
+	if cfg.RelayTransport == nil && (cfg.learnPeer == nil || cfg.startRelayFn == nil) {
+		return errors.New("tunn.sh: RelayTransport is required")
+	}
+	port := cfg.Port
+	if port == "" {
+		port = "22"
+	}
+	r := &runner{
+		cfg:          cfg,
+		transport:    cfg.RelayTransport,
+		port:         port,
+		upgradeKick:  make(chan struct{}, 1),
+		degradeWake:  make(chan struct{}, 1),
+		udpTransport: udpTransport{newSocket: cfg.newSocket, hasPublicV6: cfg.hasPublicV6, hasLocalV6: cfg.hasLocalV6},
+	}
+	return r.run(ctx)
+}
+
+// runner holds the state for one `tunn dial` invocation.
+//
+// Lock hierarchy:
+//   - Outer lock: raceMu (serializes transport races, upgrades, migrations, and
+//     downgrades).
+//   - Leaf locks (never nested with each other, never call back into runner or
+//     resume.Client): logMu, udpTransport.udpMu, waiter.mu, health.mu,
+//     upgradeProbeMu, activeMigrateMu, redialMu, pathCtrl.mu.
+//   - Per-race lock: raceRun.mu (independent per-race state).
+//   - Lock-free atomics: activeDirect, portHops, rebindNeeded, detachAt,
+//     curRun, no0RTT, noHairpin.
+type runner struct {
+	cfg       Config
+	transport RelayTransport
+	port      string
+	token     string
+
+	udpTransport
+	// activeDirect holds the live pathDirect *quicPipe (nil when the session is
+	// on relay/peer-relay or detached).
+	activeDirect atomic.Pointer[quicPipe]
+	// portHops counts source-port hops attempted on the current direct-path
+	// lifetime, bounding the degrade-time hop before the relay downgrade.
+	portHops atomic.Int32
+	// rebindNeeded requests a fresh UDP socket before the next resume redial
+	// (set on wake/network-change probes and on redial race failures).
+	rebindNeeded atomic.Bool
+	// pathCtrl owns path tier, routeKind, parkedRoute, linkDown, strategic cooldowns,
+	// roam epoch dedup, and single route publication exit (leaf lock pathCtrl.mu).
+	pathCtrl pathController
+	// detachAt holds the UnixNano timestamp when the current detached reconnect
+	// cycle began (0 while connected), so repeated backoff redials against an
+	// offline node do not retire a healthy relay connection dialed after the
+	// detach.
+	detachAt atomic.Int64
+	// waiter signals a route's goroutine when the node's direct PunchPing
+	// arrives on the shared socket, before the relay's PunchResp returns.
+	waiter punchWaiter
+	tlsx   *tls.Config
+	// dialFn overrides the QUIC dial in probeQUIC; nil uses tr.Dial. It exists
+	// so a test can inject a slow handshake and pin the RTT measurement window
+	// to the preface exchange that follows it.
+	dialFn func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error)
+	// now, newTimer, snapshotFn, localAddrsFn, directRemoteAddrFn,
+	// onStunGather, and invalidateNAT64 are optional test seams (default
+	// time.Now, time.NewTimer, netmon.Fingerprint, netiface.ListMonitor, nil,
+	// nil, netiface.InvalidateNAT64).
+	now                func() time.Time
+	newTimer           func(time.Duration) (<-chan time.Time, func() bool)
+	snapshotFn         func() string
+	localAddrsFn       func() []netiface.Addr
+	directRemoteAddrFn func() net.Addr
+	onStunGather       func(context.Context)
+	invalidateNAT64    func()
+
+	// curRun is the active raceRun, replaced whenever a race (or early-winner
+	// adoption) starts. Late goroutines from an earlier race keep their own
+	// *raceRun pointer and never touch curRun.
+	curRun atomic.Pointer[raceRun]
+
+	// raceMu serializes transport races (the resume reconnect and the
+	// background path upgrade) so they never overlap on runner state.
+	raceMu sync.Mutex
+	// logMu serializes writes to cfg.Log: several probe/relay goroutines call
+	// dbg concurrently, and cfg.Log may be a non-thread-safe writer (a test's
+	// *bytes.Buffer).
+	logMu sync.Mutex
+	// upgradeKick wakes the background upgrade loop immediately (buffered 1)
+	// when the live path falls back to a slower tier, so the re-probe does not
+	// wait out the loop's current backoff or cooldown. Nil when no loop is
+	// running; kickUpgrade tolerates that.
+	upgradeKick chan struct{}
+	// degradeWake wakes upgradeLoop immediately (buffered 1) when
+	// observeDirectRTT sees a degraded RTT sample on pathDirect. Nil-safe.
+	degradeWake chan struct{}
+	// health tracks transient direct link liveness and packet-loss sampling
+	// (internally guarded by health.mu, strictly a leaf lock).
+	health directHealth
+
+	// upgradeProbeMu guards the active probeUpgrade's cancel func (leaf lock)
+	// so a transport detach or foreground redial can abort an in-flight
+	// background upgrade probe immediately instead of blocking on raceMu.
+	upgradeProbeMu     sync.Mutex
+	upgradeProbeSeq    uint64
+	upgradeProbeCancel context.CancelFunc
+
+	// activeMigrateMu guards the in-flight background active migration's
+	// cancel func and completion channel (leaf lock) so a new roam epoch,
+	// foreground redial, or shutdown can preempt path.Probe immediately and
+	// release raceMu.
+	activeMigrateMu     sync.Mutex
+	activeMigrateSeq    uint64
+	activeMigrateCancel context.CancelFunc
+	activeMigrateDone   chan struct{}
+
+	// redialMu guards the active redialWithReason's cancel func (leaf lock) so
+	// a new non-empty roamEpoch can abort a stale redial immediately instead
+	// of waiting out learn/race timeouts on a dead network.
+	redialMu     sync.Mutex
+	redialSeq    uint64
+	redialCancel context.CancelFunc
+
+	// resumeMode is set once the punch has confirmed the node supports the
+	// resume engine: the caller then holds its stdio with a resume.Client and
+	// re-races on every transport drop.
+	resumeMode bool
+	// exitMode is set by DialExitQUIC: dials use DirectALPNExit with
+	// SessionTicketsDisabled, skip openDirectRung3, and return the raw
+	// *quic.Conn on winner.qconn without central relay or resume.
+	exitMode bool
+	// lastPeer is the most recently learned peer, kept so a resume reconnect can
+	// still try its known candidates when a re-punch fails (a transient relay
+	// outage, or the caller having been revoked) rather than retrying the relay
+	// until the grace window expires.
+	lastPeer peer
+	// earlyW is a winner learnPeer established from the local peer cache: the
+	// node's direct PunchPing proved the path open before the relay's PunchResp
+	// returned. run() takes it and skips the race; nil otherwise.
+	earlyW *winner
+	// no0RTT disables 0-RTT DialEarly for subsequent dials in this runner once
+	// an unsettled 0-RTT winner failed to complete its handshake within
+	// wanWindow (e.g. a VPN/MTU blackhole that passes small PunchPing packets
+	// but drops QUIC handshake datagrams), so redial does not repeat the false
+	// win.
+	no0RTT atomic.Bool
+	// srflx and srflx6 are the caller's own server-reflexive mappings (IPv4 and
+	// IPv6), learned with the punch, so punch signaling and peer-relay signaling
+	// can offer them to the node / R for bidirectional punch spray.
+	srflx  *proto.Candidate
+	srflx6 *proto.Candidate
+	// noHairpin is true when natCache reported NoHairpin for this network,
+	// meaning same-public-IPv4 WAN punches cannot loop back through the NAT
+	// and should be skipped.
+	noHairpin atomic.Bool
+	// carryoverEpoch captures the roamEpoch at the start of relayFirstRace so
+	// carryoverSwap can abort immediately if a network roam occurred before the
+	// carryover swap lands.
+	carryoverEpoch    atomic.Uint64
+	carryoverEpochSet atomic.Bool
+}
+
+// directFlags is the flags byte this caller writes in a direct-link hello:
+// DirectFlagResume when it holds its stdio with the resume engine.
+func (r *runner) directFlags() byte {
+	var flags byte
+	if r.resumeMode {
+		flags = proto.DirectFlagResume
+	}
+	return flags
+}
+
+// counter tracks launched vs finished attempts and whether the relay fallback
+// has been reached, so the race can report "no path to the node" instead of
+// blocking forever when every candidate and the relay fail.
+type counter struct {
+	mu        sync.Mutex
+	launched  int
+	finished  int
+	relayDone bool
+	closed    bool
+	done      chan struct{}
+}
+
+func newCounter() *counter { return &counter{done: make(chan struct{})} }
+
+func (c *counter) launch() {
+	c.mu.Lock()
+	c.launched++
+	c.mu.Unlock()
+}
+
+func (c *counter) finish() {
+	c.mu.Lock()
+	c.finished++
+	c.maybeDone()
+	c.mu.Unlock()
+}
+
+func (c *counter) relayStarted() {
+	c.mu.Lock()
+	c.relayDone = true
+	c.maybeDone()
+	c.mu.Unlock()
+}
+
+func (c *counter) maybeDone() {
+	if !c.closed && c.relayDone && c.finished >= c.launched {
+		c.closed = true
+		close(c.done)
+	}
+}
+
+// winner is a ready path.
+type winner struct {
+	kind      string
+	relayName string
+	rw        duplex
+	// qconn holds the raw QUIC connection when runner.exitMode is true (rw is
+	// nil in that case).
+	qconn *quic.Conn
+	// rtt is the candidate path's measured latency: the post-handshake direct
+	// preface round trip (WriteDirectHello → ReadDirectAck) on the already
+	// established QUIC connection, i.e. one end-to-end RTT. It deliberately
+	// excludes the QUIC + TLS handshake so it is comparable to the live relay's
+	// 1-RTT resume PING/PONG sample (resume.Client.SampleRTT), which the
+	// background upgrade's speed-selection policy compares it against.
+	rtt time.Duration
+	// rttPending marks a winner whose rtt is not a latency sample yet: a 0-RTT
+	// dial returns before the handshake settles, so its elapsed time is not the
+	// path's RTT. The connect itself is done — the caller's first byte rode the
+	// 0-RTT flight — so reportRoute defers the route report until the handshake
+	// finishes and the real value is known (see bind0RTTRouteReport).
+	rttPending bool
+	// dialStart records when the QUIC handshake started for an unsettled 0-RTT
+	// winner so bind0RTTRouteReport can compute the settled handshake RTT once
+	// the winner is actually adopted as the active direct transport.
+	dialStart time.Time
+	// handshakeDone and earlySettled are set on an unsettled 0-RTT winner so a
+	// caller can bound how long it waits for the peer's QUIC handshake (or a
+	// 0-RTT-rejected 1-RTT recovery) before closing the dead link and falling
+	// back to the relay. Both are nil once the handshake is already complete.
+	handshakeDone <-chan struct{}
+	earlySettled  <-chan struct{}
+	// tempRetired and tempBindEpoch are set when a winner was produced on a
+	// temporary UDP socket (probeUpgradeOnTempSocket) so upgradeLoop can
+	// promote the direct UDP bundle and advance udpBoundEpoch once the
+	// transport swap succeeds.
+	tempRetired   *retiredUDP
+	tempBindEpoch uint64
+}
+
+func (w *winner) close() {
+	if w == nil {
+		return
+	}
+	if w.rw != nil {
+		_ = w.rw.Close()
+		return
+	}
+	if w.qconn != nil {
+		_ = w.qconn.CloseWithError(0, "")
+	}
+}
+
+type attempt struct {
+	cancel context.CancelFunc
+	w      atomic.Pointer[winner]
+	quic   atomic.Pointer[quic.Conn]
+}
+
+// debugEnabled is a process-wide dynamic debug switch (controlled via SetDebug)
+// that enables runner.dbg output alongside the TUNN_DEBUG environment variable.
+var debugEnabled atomic.Bool
+
+// SetDebug dynamically enables or disables diagnostic logging in runner.dbg
+// without requiring the TUNN_DEBUG environment variable.
+func SetDebug(on bool) {
+	debugEnabled.Store(on)
+}
+
+// DebugEnabled reports whether dynamic diagnostic logging is enabled.
+func DebugEnabled() bool {
+	return debugEnabled.Load()
+}
+
+// dbg logs a diagnostic when SetDebug(true) or TUNN_DEBUG is true (never on stdout).
+func (r *runner) dbg(format string, args ...any) {
+	if !DebugEnabled() && !env.Bool("TUNN_DEBUG", false) {
+		return
+	}
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
+	fmt.Fprintf(r.cfg.Log, "tunn.sh: "+format+"\n", args...)
+}
+
+// warn logs a line unconditionally (never on stdout): for the few fallbacks
+// whose reason a user has to see without TUNN_DEBUG.
+func (r *runner) warn(format string, args ...any) {
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
+	fmt.Fprintf(r.cfg.Log, "tunn.sh: "+format+"\n", args...)
+}
+
+// warnPunchDenied reports a punch the relay refused for authorization. The dial
+// falls back to the relay either way, but a denial says this caller may not
+// reach that node at all (proto.ErrCodeDenied: the key is in no room, or the
+// target is not one it may reach) — a configuration fact, not a direct path
+// that merely lost a race — so it is worth one visible line at default
+// verbosity. Every other punch failure stays a dbg line, since a direct-path
+// miss is routine. Without this, a denied punch relays in total silence and
+// looks exactly like a slow direct path.
+func (r *runner) warnPunchDenied(err error) {
+	if !errors.Is(err, proto.ErrTargetDenied) {
+		return
+	}
+	r.warn("punch denied by the relay (%v); using the relay", err)
+}
+
+// raceRun holds the per-race mutable state for a single transport race. Each
+// race creates a fresh raceRun so late goroutines from an earlier race (probes,
+// relay fallback, or Relay-First direct tracks) only ever touch their own dead
+// run and can never disturb a later race.
+type raceRun struct {
+	mu       sync.Mutex
+	attempts []*attempt
+	aborted  bool
+	chosen   atomic.Pointer[winner]
+	// relayErr is the relay fallback's own failure for this race, so a race
+	// that ends with no winner can surface the server's real message
+	// (unknown/offline/denied target) instead of a generic "no path" line.
+	// Guarded by mu (set from the relay goroutine, read on the race goroutine).
+	relayErr error
+	// acceptDirect is an optional immutable filter set by runRace before any
+	// probe goroutine starts; when non-nil, direct/direct-wan probes that fail
+	// it are discarded without claiming chosen or aborting in-flight peers.
+	acceptDirect func(*winner) bool
+	// skipPeerRelay, when non-empty, names the currently active peer relay to
+	// omit during background upgrade probes so we never re-dial the same relay.
+	skipPeerRelay string
+}
+
+// newRace installs a fresh raceRun as the runner's active run and returns it.
+func (r *runner) newRace() *raceRun {
+	run := &raceRun{}
+	r.curRun.Store(run)
+	return run
+}
+
+// relayFailure returns the relay fallback's own error when it carries a message
+// worth surfacing, and nil when it says nothing more than "the relay did not
+// answer" (bare io.EOF, a canceled/expired context, or an empty message). The
+// race uses a non-nil result in place of its generic "no path" error, so the
+// server's real refusal (unknown/offline/denied target) reaches the user.
+func (run *raceRun) relayFailure() error {
+	run.mu.Lock()
+	err := run.relayErr
+	run.mu.Unlock()
+	if err == nil || strings.TrimSpace(err.Error()) == "" {
+		return nil
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil
+	}
+	return err
+}

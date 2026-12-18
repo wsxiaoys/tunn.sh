@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"tunn.sh/internal/diag"
-	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/dial"
 )
 
 // Connect plumbing for `tunn ping`: relay-authenticated punch signaling and the

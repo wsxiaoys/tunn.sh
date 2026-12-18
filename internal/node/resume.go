@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"tunn.sh/internal/resume"
+	"tunn.sh/internal/x/link/resume"
 )
 
 func resumeServerConfig() resume.Config {

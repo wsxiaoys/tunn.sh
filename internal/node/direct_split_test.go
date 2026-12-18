@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"tunn.sh/internal/natlab"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/link/natlab"
+	"tunn.sh/internal/x/stun"
 )
 
 // TestSplitExitRetainsSrflxAndSymmetricDropsIt drives the real dual-STUN

@@ -118,7 +118,7 @@ func TestLibtunnDeps(t *testing.T) {
 	t.Parallel()
 	bad := []string{
 		"os/exec",
-		"tunn.sh/internal/dialcli",
+		"tunn.sh/internal/device/cli",
 		"tunn.sh/internal/mesh",
 		"tunn.sh/internal/store",
 		"tunn.sh/internal/server",
@@ -148,8 +148,8 @@ func TestLibtunnDeps(t *testing.T) {
 	}
 }
 
-// internal/dial is linked into the embedded mobile/desktop library and must not
-// pull in CLI-only subprocesses (os/exec, dialcli), diagnostic protocol code
+// internal/x/link/dial is linked into the embedded mobile/desktop library and must not
+// pull in CLI-only subprocesses (os/exec, device/cli), diagnostic protocol code
 // (internal/diag), self-update, skill installation, or background client sync.
 func TestDialDeps(t *testing.T) {
 	t.Parallel()
@@ -157,7 +157,7 @@ func TestDialDeps(t *testing.T) {
 		"os/exec",
 		"golang.org/x/crypto/ssh",
 		"tunn.sh/internal/diag",
-		"tunn.sh/internal/dialcli",
+		"tunn.sh/internal/device/cli",
 		"tunn.sh/internal/selfupdate",
 		"tunn.sh/internal/skill",
 		"tunn.sh/internal/clientsync",
@@ -166,10 +166,10 @@ func TestDialDeps(t *testing.T) {
 		"tunn.sh/internal/httprewrite",
 		"tunn.sh/internal/naming",
 	}
-	for _, d := range deps(t, "./internal/dial") {
+	for _, d := range deps(t, "./internal/x/link/dial") {
 		for _, b := range bad {
 			if matchesBadDep(d, b) {
-				t.Errorf("internal/dial links %s", d)
+				t.Errorf("internal/x/link/dial links %s", d)
 			}
 		}
 	}
@@ -187,7 +187,7 @@ func TestProtoStdlibOnly(t *testing.T) {
 		"./internal/buildinfo",
 		"./internal/proto",
 		"./internal/relayproto",
-		"./internal/resume",
+		"./internal/x/link/resume",
 		"./internal/diag",
 		"./internal/netmon",
 		"./internal/usersvc",
@@ -200,10 +200,10 @@ func TestProtoStdlibOnly(t *testing.T) {
 		"tunn.sh/internal/buildinfo",
 		"tunn.sh/internal/proto",
 		"tunn.sh/internal/relayproto",
-		"tunn.sh/internal/resume",
+		"tunn.sh/internal/x/link/resume",
 		"tunn.sh/internal/diag",
 		"tunn.sh/internal/netmon",
-		"tunn.sh/internal/netiface",
+		"tunn.sh/internal/x/netiface",
 		"tunn.sh/internal/usersvc",
 		"tunn.sh/internal/naming",
 		"tunn.sh/internal/env",
@@ -267,7 +267,7 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/metrics",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
-				"tunn.sh/internal/dial",
+				"tunn.sh/internal/x/link/dial",
 				"tunn.sh/web/site",
 				"github.com/prometheus/client_golang",
 				"github.com/coder/websocket",
@@ -287,7 +287,7 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/metrics",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
-				"tunn.sh/internal/dial",
+				"tunn.sh/internal/x/link/dial",
 				"tunn.sh/web/site",
 				"github.com/prometheus/client_golang",
 				"github.com/coder/websocket",
@@ -306,7 +306,7 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/push",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
-				"tunn.sh/internal/dial",
+				"tunn.sh/internal/x/link/dial",
 				"github.com/redis/go-redis",
 			},
 		},
@@ -320,7 +320,7 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/tui",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
-				"tunn.sh/internal/dial",
+				"tunn.sh/internal/x/link/dial",
 			},
 		},
 		{
@@ -331,7 +331,7 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/tui",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
-				"tunn.sh/internal/dial",
+				"tunn.sh/internal/x/link/dial",
 			},
 		},
 		{
@@ -342,8 +342,8 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/tui",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
-				"tunn.sh/internal/dial",
-				"tunn.sh/internal/dialcli",
+				"tunn.sh/internal/x/link/dial",
+				"tunn.sh/internal/device/cli",
 				"tunn.sh/internal/selfupdate",
 				"tunn.sh/internal/skill",
 				"tunn.sh/internal/clientsync",
@@ -358,8 +358,8 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/edgehttp",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
-				"tunn.sh/internal/dial",
-				"tunn.sh/internal/dialcli",
+				"tunn.sh/internal/x/link/dial",
+				"tunn.sh/internal/device/cli",
 				"tunn.sh/internal/selfupdate",
 				"tunn.sh/internal/skill",
 				"tunn.sh/internal/clientsync",
@@ -424,6 +424,46 @@ func TestNoTestingDeps(t *testing.T) {
 			if matchesBadDep(d, "testing") {
 				t.Errorf("%s links %s", pkg, d)
 			}
+		}
+	}
+}
+
+// TestXBoundaryDeps guards the internal/x foundation zone: no package under
+// tunn.sh/internal/x/... may import a tunn.sh/internal/... package outside
+// tunn.sh/internal/x/..., except for a temporary allowlist that card 4a will
+// remove once those dependencies are decoupled.
+func TestXBoundaryDeps(t *testing.T) {
+	t.Parallel()
+	out, err := exec.Command("go", "list", "./internal/x/...").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkgs := strings.Fields(string(out))
+	if len(pkgs) == 0 {
+		t.Fatal("go list ./internal/x/... returned no packages")
+	}
+	// Temporary allowlist: removed by card 4a once internal/x is decoupled from
+	// these packages.
+	tempAllowed := []string{
+		"tunn.sh/internal/proto",
+		"tunn.sh/internal/env",
+		"tunn.sh/internal/flock",
+		"tunn.sh/internal/netmon",
+		"tunn.sh/internal/netwin",
+	}
+	for _, pkg := range pkgs {
+		relPkg := "./" + strings.TrimPrefix(pkg, "tunn.sh/")
+		for _, d := range deps(t, relPkg) {
+			if !strings.HasPrefix(d, "tunn.sh/internal/") {
+				continue
+			}
+			if d == "tunn.sh/internal/x" || strings.HasPrefix(d, "tunn.sh/internal/x/") {
+				continue
+			}
+			if hasAnyPrefix(d, tempAllowed) {
+				continue
+			}
+			t.Errorf("%s links %s (outside tunn.sh/internal/x/)", pkg, d)
 		}
 	}
 }

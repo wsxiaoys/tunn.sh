@@ -12,9 +12,9 @@ import (
 
 	"github.com/quic-go/quic-go"
 
-	"tunn.sh/internal/dial"
-	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link/geneve"
 )
 
 // startFakeGeneveRelay spins up a loopback UDP socket that answers Geneve

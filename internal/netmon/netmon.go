@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/x/netiface"
 )
 
 // Reason names why a Change was reported.

@@ -23,9 +23,9 @@ import (
 	"time"
 
 	tunnmesh "tunn.sh/internal/mesh"
-	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/server"
+	"tunn.sh/internal/x/netiface"
 
 	"github.com/alicebob/miniredis/v2"
 )

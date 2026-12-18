@@ -28,9 +28,9 @@ import (
 	"time"
 
 	"tunn.sh/internal/diag"
-	"tunn.sh/internal/dial"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/dial"
 )
 
 // DiagTransport is the optional relay-side capability the diagnostic runner

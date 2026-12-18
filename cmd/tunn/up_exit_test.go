@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/prefs"
@@ -113,7 +113,7 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 	// Live serveUp on 127.0.0.1:23879 binds the exit Mixed proxy on 127.0.0.1:23880,
 	// writes only {"port":23879} to up.json, leaves prefs.json untouched, and reports
 	// 127.0.0.1:23880 in /v1/status without a separate exit port key on device.
-	upRunSignal = func(ctx context.Context, _ dialcli.SignalProxyConfig) error {
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -247,7 +247,7 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
 
-	upRunSignal = func(ctx context.Context, _ dialcli.SignalProxyConfig) error {
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -494,7 +494,7 @@ func TestUpExitBindFailureReturnsExitErr(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
 
-	upRunSignal = func(ctx context.Context, _ dialcli.SignalProxyConfig) error {
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -519,7 +519,7 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
 
-	upRunSignal = func(ctx context.Context, _ dialcli.SignalProxyConfig) error {
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -737,7 +737,7 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 
 	upLocalNodeName = func() string { return "self-box" }
 	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
-	upRunSignal = func(ctx context.Context, _ dialcli.SignalProxyConfig) error {
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -848,7 +848,7 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
 
-	upRunSignal = func(ctx context.Context, _ dialcli.SignalProxyConfig) error {
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -900,7 +900,7 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 
 func TestFetchRoomNodesArgsFor(t *testing.T) {
 	statusEnv(t)
-	wantControlPath := "ControlPath=" + dialcli.ControlSocketPath()
+	wantControlPath := "ControlPath=" + cli.ControlSocketPath()
 
 	hasPair := func(args []string, k, v string) bool {
 		for i := 0; i+1 < len(args); i++ {

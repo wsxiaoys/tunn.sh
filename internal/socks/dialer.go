@@ -10,8 +10,8 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/device/relayssh"
-	"tunn.sh/internal/dial"
 	"tunn.sh/internal/naming"
+	"tunn.sh/internal/x/link/dial"
 )
 
 // dialer is the production Dialer. A node's inner sshd is reached the way the

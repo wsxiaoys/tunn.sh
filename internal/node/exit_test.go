@@ -18,10 +18,10 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
-	tunndial "tunn.sh/internal/dial"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
+	tunndial "tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link/geneve"
 )
 
 type fakeExitRelayTransport struct {
