@@ -25,7 +25,7 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 	t.Run("OnlyActiveOffered", func(t *testing.T) {
 		t.Parallel()
 		sim := startSimV3(t, key, "tok-r1", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
-		tr := &prTransport{resp: link.RelayResp{
+		tr := newPRTransport(link.RelayResp{
 			OK: true,
 			Relays: []link.RelayOffer{{
 				Name:          "r1",
@@ -33,9 +33,9 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 				VNI:           101,
 				PunchToken:    "tok-r1",
 				TargetHostKey: hostKeyLine,
-				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}},
+				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.Port}},
 			}},
-		}}
+		}, 0)
 		r := newPeerRelayRunner(t, Config{
 			Target:          "x",
 			PeerRelayWindow: 800 * time.Millisecond,
@@ -47,7 +47,7 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 		var dialCalls atomic.Int32
 		r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 			dialCalls.Add(1)
-			return r.tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim.port}, tlsCfg, qc)
+			return r.tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim.Port}, tlsCfg, qc)
 		}
 		r.setPathTier(pathPeerRelay)
 		r.pathCtrl.setActivePeerRelay("r1")
@@ -74,7 +74,7 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 		t.Parallel()
 		sim1 := startSimV3(t, key, "tok-r1", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
 		sim2 := startSimV3(t, key, "tok-r2", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
-		tr := &prTransport{resp: link.RelayResp{
+		tr := newPRTransport(link.RelayResp{
 			OK: true,
 			Relays: []link.RelayOffer{
 				{
@@ -83,7 +83,7 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 					VNI:           101,
 					PunchToken:    "tok-r1",
 					TargetHostKey: hostKeyLine,
-					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim1.port}},
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim1.Port}},
 				},
 				{
 					Name:          "r2",
@@ -91,10 +91,10 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 					VNI:           102,
 					PunchToken:    "tok-r2",
 					TargetHostKey: hostKeyLine,
-					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim2.port}},
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim2.Port}},
 				},
 			},
-		}}
+		}, 0)
 		r := newPeerRelayRunner(t, Config{
 			Target:          "x",
 			PeerRelayWindow: 800 * time.Millisecond,
@@ -116,9 +116,9 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 			dialMu.Lock()
 			dialVNIs = append(dialVNIs, ga.VNI)
 			dialMu.Unlock()
-			port := sim1.port
+			port := sim1.Port
 			if ga.VNI == 102 {
-				port = sim2.port
+				port = sim2.Port
 			}
 			return r.tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, tlsCfg, qc)
 		}
@@ -152,7 +152,7 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 		sim1 := startSimV3(t, key, "tok-r1", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
 		sim2 := startSimV3(t, key, "tok-r2", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
 
-		tr := &prTransport{resp: link.RelayResp{
+		tr := newPRTransport(link.RelayResp{
 			OK: true,
 			Relays: []link.RelayOffer{
 				{
@@ -161,7 +161,7 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 					VNI:           201,
 					PunchToken:    "tok-r1",
 					TargetHostKey: hostKeyLine,
-					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim1.port}},
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim1.Port}},
 				},
 				{
 					Name:          "r2",
@@ -169,10 +169,10 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 					VNI:           202,
 					PunchToken:    "tok-r2",
 					TargetHostKey: hostKeyLine,
-					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim2.port}},
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim2.Port}},
 				},
 			},
-		}}
+		}, 0)
 		var tempProbes atomic.Int32
 		r := newPeerRelayRunner(t, Config{
 			Target:            "x",
@@ -199,9 +199,9 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 			dialMu.Lock()
 			dialVNIs = append(dialVNIs, ga.VNI)
 			dialMu.Unlock()
-			port := sim1.port
+			port := sim1.Port
 			if ga.VNI == 202 {
-				port = sim2.port
+				port = sim2.Port
 			}
 			return r.tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, tlsCfg, qc)
 		}

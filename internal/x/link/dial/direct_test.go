@@ -1,17 +1,11 @@
 package dial
 
 import (
-	"bufio"
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/netip"
 	"strings"
@@ -21,289 +15,10 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"golang.org/x/crypto/ssh"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/internal/geneve"
+	"tunn.sh/internal/x/link/linktest"
 	"tunn.sh/internal/x/stun"
 )
-
-// ── test node (a stand-in for the real node's QUIC direct listener) ─────────
-
-// testHostKey generates an ed25519 host key for the test node.
-func testHostKey(t *testing.T) ed25519.PrivateKey {
-	t.Helper()
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return priv
-}
-
-// authKeyLine renders priv's public key in authorized_keys form, the same value
-// the node returns as host_key and the caller pins.
-func authKeyLine(t *testing.T, priv ed25519.PrivateKey) string {
-	t.Helper()
-	pub, err := ssh.NewPublicKey(priv.Public())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
-}
-
-// echoBackend echoes whatever the caller sends, then half-closes its write
-// side, so a direct link round-trips and the caller sees a clean EOF.
-func echoBackend(c net.Conn) {
-	_, _ = io.Copy(c, c)
-	if cw, ok := c.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-		return
-	}
-	_ = c.Close()
-}
-
-// testNode is a node sim bound on loopback.
-type testNode struct {
-	hostKeyLine string
-	port        int
-	sim         *nodeSim
-}
-
-// startTestNode starts a plain (unfiltered) node sim answering the rung-2
-// preface with token and running backend per stream.
-func startTestNode(t *testing.T, key ed25519.PrivateKey, token string, backend func(net.Conn)) *testNode {
-	t.Helper()
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sim := startSim(t, key, token, pc, nil, backend)
-	return &testNode{hostKeyLine: authKeyLine(t, key), port: sim.port, sim: sim}
-}
-
-// nodeSim is a minimal node direct listener: a raw UDP socket handed to
-// quic.Transport that answers the non-QUIC punch pings it reads back, optionally
-// sprays probes at caller candidates, and serves the rung-2 QUIC preface into
-// backend.
-type nodeSim struct {
-	port     int
-	pc       net.PacketConn
-	tr       *quic.Transport
-	ln       *quic.Listener
-	genevePC *geneve.PacketConn
-	relayTr  *quic.Transport
-	relayLn  *quic.Listener
-	stop     chan struct{}
-	once     sync.Once
-}
-
-func startSim(t *testing.T, key ed25519.PrivateKey, token string, pc net.PacketConn, sprayAt []*net.UDPAddr, backend func(net.Conn)) *nodeSim {
-	t.Helper()
-	cert, err := selfSignedCert(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The raw socket goes straight to the transport; punch pings and Geneve
-	// datagrams arrive through ReadNonQUICPacket (answerProbes).
-	tr := &quic.Transport{Conn: pc}
-	v3 := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{link.DirectALPN3},
-		MinVersion:   tls.VersionTLS13,
-	}
-	tlsConf := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{link.DirectALPN3},
-		MinVersion:   tls.VersionTLS13,
-		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
-			if token != "" {
-				tok, _, ok := link.ParseDirectSNI(h.ServerName)
-				if !ok || tok != token {
-					return nil, errors.New("sim: bad token")
-				}
-			}
-			return v3, nil
-		},
-	}
-	ln, err := tr.Listen(tlsConf, &quic.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	stop := make(chan struct{})
-	genevePC := geneve.NewPacketConn(tr.WriteTo, pc.LocalAddr, stop)
-	relayTr := &quic.Transport{Conn: genevePC}
-	relayLn, err := relayTr.Listen(tlsConf, relayQUICConfig())
-	if err != nil {
-		_ = relayTr.Close()
-		_ = genevePC.Close()
-		_ = ln.Close()
-		_ = tr.Close()
-		t.Fatal(err)
-	}
-	sim := &nodeSim{
-		port:     pc.LocalAddr().(*net.UDPAddr).Port,
-		pc:       pc,
-		tr:       tr,
-		ln:       ln,
-		genevePC: genevePC,
-		relayTr:  relayTr,
-		relayLn:  relayLn,
-		stop:     stop,
-	}
-	t.Cleanup(func() {
-		sim.close()
-	})
-	go sim.accept(ln, token, backend)
-	go sim.accept(relayLn, token, backend)
-	go sim.answerProbes(token)
-	if len(sprayAt) > 0 {
-		go sim.spray(sprayAt)
-	}
-	return sim
-}
-
-func (s *nodeSim) accept(ln *quic.Listener, token string, backend func(net.Conn)) {
-	for {
-		conn, err := ln.Accept(context.Background())
-		if err != nil {
-			return
-		}
-		go func(conn *quic.Conn) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			st, err := conn.AcceptStream(ctx)
-			if err != nil {
-				return
-			}
-			br := bufio.NewReader(st)
-			backend(&simStream{Stream: st, r: br, conn: conn})
-		}(conn)
-	}
-}
-
-// answerProbes reads the datagrams quic.Transport classifies as non-QUIC,
-// answering punch pings with pongs and serving Geneve Bind + QUIC forwarding
-// into the sim's virtual Geneve listener.
-func (s *nodeSim) answerProbes(token string) {
-	buf := make([]byte, 65535)
-	var nonce [link.GeneveNonceLen]byte
-	for i := range nonce {
-		nonce[i] = byte(i + 1)
-	}
-	for {
-		n, addr, err := s.tr.ReadNonQUICPacket(context.Background(), buf)
-		if err != nil {
-			return
-		}
-		b := buf[:n]
-		if et, vni, ok := link.ParseGeneveHeader(b); ok {
-			switch et {
-			case link.GeneveProtoControl:
-				payload := b[link.GeneveHeaderLen:]
-				if len(payload) > 0 {
-					switch payload[0] {
-					case link.GeneveBindReq:
-						if _, ok := link.DecodeGeneveBindReq(payload); ok {
-							_, _ = s.tr.WriteTo(link.EncodeGeneveBindChallenge(vni, nonce), addr)
-						}
-					case link.GeneveBindAnswer:
-						if got, ok := link.DecodeGeneveBindAnswer(payload); ok && got == nonce {
-							_, _ = s.tr.WriteTo(link.EncodeGeneveBindAck(vni), addr)
-						}
-					}
-				}
-			case link.GeneveProtoQUIC:
-				if ap, ok := geneve.UDPAddrPort(addr); ok {
-					s.genevePC.Deliver(vni, ap, b[link.GeneveHeaderLen:])
-				}
-			}
-			continue
-		}
-		if !link.IsPunchProbe(b) {
-			continue
-		}
-		if (token == "" || link.PunchToken(b) == token) && link.PunchKind(b) == link.PunchKindPing {
-			_, _ = s.tr.WriteTo(link.EncodePunchProbe(link.PunchKindPong, link.PunchToken(b)), addr)
-		}
-	}
-}
-
-// spray sends punch pings at the caller's candidates periodically, opening the
-// node's NAT pinhole (the restricted-cone case).
-func (s *nodeSim) spray(addrs []*net.UDPAddr) {
-	pkt := link.EncodePunchProbe(link.PunchKindPing, "spray")
-	for {
-		for _, a := range addrs {
-			_, _ = s.tr.WriteTo(pkt, a)
-		}
-		select {
-		case <-s.stop:
-			return
-		case <-time.After(80 * time.Millisecond):
-		}
-	}
-}
-
-func (s *nodeSim) close() {
-	s.once.Do(func() {
-		close(s.stop)
-		if s.relayLn != nil {
-			_ = s.relayLn.Close()
-		}
-		if s.relayTr != nil {
-			_ = s.relayTr.Close()
-		}
-		if s.genevePC != nil {
-			_ = s.genevePC.Close()
-		}
-		_ = s.ln.Close()
-		_ = s.tr.Close()
-		_ = s.pc.Close()
-	})
-}
-
-// simStream adapts a QUIC stream to net.Conn for the backend.
-type simStream struct {
-	*quic.Stream
-	r    io.Reader
-	conn *quic.Conn
-}
-
-func (s *simStream) Read(p []byte) (int, error) {
-	if s.r != nil {
-		return s.r.Read(p)
-	}
-	return s.Stream.Read(p)
-}
-
-func (s *simStream) LocalAddr() net.Addr  { return s.conn.LocalAddr() }
-func (s *simStream) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
-func (s *simStream) CloseWrite() error    { return s.Stream.Close() }
-func (s *simStream) Close() error {
-	s.Stream.CancelRead(0)
-	err := s.Stream.Close()
-	_ = s.conn.CloseWithError(0, "")
-	return err
-}
-
-// selfSignedCert builds a TLS cert whose key is priv (ed25519), the same shape
-// the node mints for its QUIC listener.
-func selfSignedCert(priv ed25519.PrivateKey) (tls.Certificate, error) {
-	pub := priv.Public().(ed25519.PublicKey)
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "tunn.sh test"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, nil
-}
 
 // ── restricted-cone NAT simulator ───────────────────────────────────────────
 
@@ -391,7 +106,7 @@ func TestWANPunchThroughRestrictedConeNAT(t *testing.T) {
 			return peer{
 				wan:     true,
 				hostPub: pub,
-				cands:   []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
+				cands:   []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.Port}},
 			}, nil
 		},
 		startRelayFn: func(context.Context, chan<- *winner) {},
@@ -411,8 +126,8 @@ func TestHostKeyPinRejectsImpostor(t *testing.T) {
 	t.Parallel()
 	node := startTestNode(t, testHostKey(t), "", echoBackend)
 	impostorKey := testHostKey(t) // a key the node does NOT have
-	resp := punchRespJSON(authKeyLine(t, impostorKey), "host", "127.0.0.1", node.port)
-	tr := &fakeRelayTransport{punchResp: resp, relayBanner: true}
+	resp := punchRespJSON(authKeyLine(t, impostorKey), "host", "127.0.0.1", node.Port)
+	tr := newFakeRelayTransport(resp, true)
 
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -554,52 +269,48 @@ func startLyingStun(t *testing.T) *net.UDPAddr {
 // (after respDelay) returns the PunchResp. DialRelay and Relay fail, so a test
 // proves the session landed on the direct path, not the relay.
 type runnerWakeTransport struct {
-	hostKey   string
-	cands     []link.Candidate
-	nodeTr    *quic.Transport
-	respDelay time.Duration
-	// wake, when set, yields extra addresses the synthetic PunchPing is sprayed
-	// at, in addition to req.Candidates. The caller's own host candidates are
-	// real interfaces (netiface.List omits loopback), which a loopback node sim
-	// cannot reach, so a test that needs the direct PunchPing to arrive on a
-	// srflx-less caller supplies its socket address here.
+	*stubRelayTransport
+	hostKey      string
+	cands        []link.Candidate
+	nodeTr       *quic.Transport
+	respDelay    time.Duration
 	wake         func() []*net.UDPAddr
 	respReturned atomic.Bool
 }
 
-func (t *runnerWakeTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return &runnerWakePunch{t: t}, nil
-}
-func (t *runnerWakeTransport) DialRelay(context.Context) (duplex, error) {
-	return nil, errors.New("no relay")
-}
-func (t *runnerWakeTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{}, errors.New("no relay")
-}
-
-type runnerWakePunch struct{ t *runnerWakeTransport }
-
-func (p *runnerWakePunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
-	pkt := link.EncodePunchProbe(link.PunchKindPing, req.Token)
-	for _, c := range req.Candidates {
-		if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, fmt.Sprint(c.Port))); err == nil {
-			_, _ = p.t.nodeTr.WriteTo(pkt, a)
-		}
+func newRunnerWakeTransport(tr *runnerWakeTransport) *runnerWakeTransport {
+	tr.stubRelayTransport = &stubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(req link.PunchReq) (link.PunchResp, error) {
+					pkt := link.EncodePunchProbe(link.PunchKindPing, req.Token)
+					for _, c := range req.Candidates {
+						if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, fmt.Sprint(c.Port))); err == nil {
+							_, _ = tr.nodeTr.WriteTo(pkt, a)
+						}
+					}
+					if tr.wake != nil {
+						for _, a := range tr.wake() {
+							_, _ = tr.nodeTr.WriteTo(pkt, a)
+						}
+					}
+					if tr.respDelay > 0 {
+						timer := time.NewTimer(tr.respDelay)
+						defer timer.Stop()
+						<-timer.C
+					}
+					tr.respReturned.Store(true)
+					return link.PunchResp{OK: true, HostKey: tr.hostKey, Candidates: tr.cands}, nil
+				},
+			}, nil
+		},
+		DialRelayFn: func(context.Context) (duplex, error) { return nil, errors.New("no relay") },
+		RelayFn: func(context.Context, link.RelayReq) (link.RelayResp, error) {
+			return link.RelayResp{}, errors.New("no relay")
+		},
 	}
-	if p.t.wake != nil {
-		for _, a := range p.t.wake() {
-			_, _ = p.t.nodeTr.WriteTo(pkt, a)
-		}
-	}
-	if p.t.respDelay > 0 {
-		timer := time.NewTimer(p.t.respDelay)
-		defer timer.Stop()
-		<-timer.C
-	}
-	p.t.respReturned.Store(true)
-	return link.PunchResp{OK: true, HostKey: p.t.hostKey, Candidates: p.t.cands}, nil
+	return tr
 }
-func (p *runnerWakePunch) Close() error { return nil }
 
 // dialConfigFor builds a Config that drives a real tunnel Run against a node sim
 // over the given transport and a counting STUN server (so the caller has a
@@ -635,7 +346,7 @@ func TestDialStalePeerCacheFallsBackToPunchResp(t *testing.T) {
 			entry: func(node *testNode, _ string) peerCacheEntry {
 				return peerCacheEntry{
 					Candidates: []link.Candidate{{Type: "srflx", Host: "192.0.2.9", Port: 9}},
-					HostKey:    node.hostKeyLine,
+					HostKey:    node.HostKeyLine,
 				}
 			},
 		},
@@ -643,7 +354,7 @@ func TestDialStalePeerCacheFallsBackToPunchResp(t *testing.T) {
 			name: "rotated host key",
 			entry: func(node *testNode, impostor string) peerCacheEntry {
 				return peerCacheEntry{
-					Candidates: []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
+					Candidates: []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.Port}},
 					HostKey:    impostor,
 				}
 			},
@@ -655,14 +366,14 @@ func TestDialStalePeerCacheFallsBackToPunchResp(t *testing.T) {
 			key := testHostKey(t)
 			node := startTestNode(t, key, "", echoBackend)
 			stunSrv := startCountingStun(t, 0)
-			tr := &runnerWakeTransport{
-				hostKey: node.hostKeyLine,
+			tr := newRunnerWakeTransport(&runnerWakeTransport{
+				hostKey: node.HostKeyLine,
 				cands: []link.Candidate{
-					{Type: "host", Host: "127.0.0.1", Port: node.port},
-					{Type: "srflx", Host: "127.0.0.1", Port: node.port},
+					{Type: "host", Host: "127.0.0.1", Port: node.Port},
+					{Type: "srflx", Host: "127.0.0.1", Port: node.Port},
 				},
-				nodeTr: node.sim.tr,
-			}
+				nodeTr: node.Sim.Tr,
+			})
 			cache := newMemCacheStore()
 			seedPeerCache(t, cache, "relay", "gpu.tunn", tc.entry(node, authKeyLine(t, testHostKey(t))))
 
@@ -687,19 +398,19 @@ func TestDialPeerCacheEarlyPunchPingBeatsDelayedPunchResp(t *testing.T) {
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
 	stunSrv := startCountingStun(t, 0)
-	tr := &runnerWakeTransport{
-		hostKey: node.hostKeyLine,
+	tr := newRunnerWakeTransport(&runnerWakeTransport{
+		hostKey: node.HostKeyLine,
 		cands: []link.Candidate{
-			{Type: "host", Host: "127.0.0.1", Port: node.port},
-			{Type: "srflx", Host: "127.0.0.1", Port: node.port},
+			{Type: "host", Host: "127.0.0.1", Port: node.Port},
+			{Type: "srflx", Host: "127.0.0.1", Port: node.Port},
 		},
-		nodeTr:    node.sim.tr,
+		nodeTr:    node.Sim.Tr,
 		respDelay: 1500 * time.Millisecond,
-	}
+	})
 	cache := newMemCacheStore()
 	seedPeerCache(t, cache, "relay", "gpu.tunn", peerCacheEntry{
-		Candidates: []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
-		HostKey:    node.hostKeyLine,
+		Candidates: []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.Port}},
+		HostKey:    node.HostKeyLine,
 	})
 
 	var out strings.Builder

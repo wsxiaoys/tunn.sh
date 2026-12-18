@@ -19,6 +19,7 @@ import (
 
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/linktest"
 )
 
 // ── test scaffolding ────────────────────────────────────────────────────────
@@ -220,29 +221,33 @@ func (fn *fakeNode) kill() {
 // candidates (so the race goes straight to the relay) and its fallback stream
 // dials the fake node, exactly as the real relay's direct-tcpip would.
 type fakeTransport struct {
-	nodeAddr string
-
+	*linktest.StubRelayTransport
 	mu    sync.Mutex
 	dials int
 }
 
-func (f *fakeTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return fakePunch{}, nil
-}
-
-func (f *fakeTransport) DialRelay(context.Context) (link.Duplex, error) {
-	f.mu.Lock()
-	f.dials++
-	f.mu.Unlock()
-	c, err := net.Dial("tcp", f.nodeAddr)
-	if err != nil {
-		return nil, err
+func newFakeTransport(nodeAddr string) *fakeTransport {
+	f := &fakeTransport{}
+	f.StubRelayTransport = &linktest.StubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
+					return link.PunchResp{OK: false, Error: "no direct link"}, nil
+				},
+			}, nil
+		},
+		DialRelayFn: func(context.Context) (link.Duplex, error) {
+			f.mu.Lock()
+			f.dials++
+			f.mu.Unlock()
+			c, err := net.Dial("tcp", nodeAddr)
+			if err != nil {
+				return nil, err
+			}
+			return c.(*net.TCPConn), nil
+		},
 	}
-	return c.(*net.TCPConn), nil
-}
-
-func (f *fakeTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{Error: "no peer relay available"}, nil
+	return f
 }
 
 // dials counts the fallback streams opened, i.e. the node dials.
@@ -252,19 +257,12 @@ func (f *fakeTransport) dialsDone() int {
 	return f.dials
 }
 
-type fakePunch struct{}
-
-func (fakePunch) Exchange(link.PunchReq) (link.PunchResp, error) {
-	return link.PunchResp{OK: false, Error: "no direct link"}, nil
-}
-func (fakePunch) Close() error { return nil }
-
 // routeRelay points the dial engine at a fake node through a fake relay, so the
 // package's real dial path (dial.Dial → SSH handshake) runs with no
 // network.
 func routeRelay(t *testing.T, nodeAddr string) *fakeTransport {
 	t.Helper()
-	ft := &fakeTransport{nodeAddr: nodeAddr}
+	ft := newFakeTransport(nodeAddr)
 	old := newTransport
 	newTransport = func(relayssh.RelayClientConfig) link.RelayTransport { return ft }
 	t.Cleanup(func() { newTransport = old })

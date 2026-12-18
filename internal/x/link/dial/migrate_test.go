@@ -281,7 +281,7 @@ func TestTeardownUDPCleansUpRetiredTransports(t *testing.T) {
 
 	// Establish a real QUIC connection so qconn.Context().Done() stays open.
 	pub := key.Public().(ed25519.PublicKey)
-	qconn, err := r.quicTransport().Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.port}, pinTLSDirect(pub, newToken(), 0), quicConfig())
+	qconn, err := r.quicTransport().Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.Port}, pinTLSDirect(pub, newToken(), 0), quicConfig())
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -345,7 +345,7 @@ func TestActiveMigrateGateRejectReturnsMeasuredProbeRTT(t *testing.T) {
 	defer r.shutdownUDP()
 
 	pub := key.Public().(ed25519.PublicKey)
-	qconn, err := r.quicTransport().Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.port}, pinTLSDirect(pub, newToken(), 0), quicConfig())
+	qconn, err := r.quicTransport().Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.Port}, pinTLSDirect(pub, newToken(), 0), quicConfig())
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}

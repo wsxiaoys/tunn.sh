@@ -22,8 +22,8 @@ import (
 func TestRunDirect(t *testing.T) {
 	t.Parallel()
 	node := startTestNode(t, testHostKey(t), "", echoBackend)
-	resp := punchRespJSON(node.hostKeyLine, "host", "127.0.0.1", node.port)
-	tr := &fakeRelayTransport{punchResp: resp, relayBanner: true}
+	resp := punchRespJSON(node.HostKeyLine, "host", "127.0.0.1", node.Port)
+	tr := newFakeRelayTransport(resp, true)
 
 	var out bytes.Buffer
 	start := time.Now()
@@ -53,8 +53,8 @@ func TestRunDirect(t *testing.T) {
 func TestRunFallback(t *testing.T) {
 	t.Parallel()
 	node := startTestNode(t, testHostKey(t), "", echoBackend)
-	resp := punchRespJSON(node.hostKeyLine, "host", "127.0.0.1", 1) // an unreachable port
-	tr := &fakeRelayTransport{punchResp: resp, relayBanner: true}
+	resp := punchRespJSON(node.HostKeyLine, "host", "127.0.0.1", 1) // an unreachable port
+	tr := newFakeRelayTransport(resp, true)
 
 	var out bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -81,7 +81,7 @@ func TestRunFallback(t *testing.T) {
 // error instead of hanging.
 func TestRunNoPath(t *testing.T) {
 	t.Parallel()
-	tr := &fakeRelayTransport{punchResp: `{"ok":false,"error":"no such node"}`, relayBanner: false}
+	tr := newFakeRelayTransport(`{"ok":false,"error":"no such node"}`, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -308,27 +308,32 @@ func punchRespJSON(hostKeyLine, typ, host string, port int) string {
 }
 
 // blockingRelayTransport records when DialRelay starts and blocks until its
-// detached context is cancelled (or an optional release channel fires).
+// detached context is cancelled.
 type blockingRelayTransport struct {
+	*stubRelayTransport
 	started   chan struct{}
 	ctxDone   chan struct{}
 	startOnce sync.Once
 	doneOnce  sync.Once
 }
 
-func (b *blockingRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return nil, errors.New("unused")
-}
-
-func (b *blockingRelayTransport) DialRelay(ctx context.Context) (duplex, error) {
-	b.startOnce.Do(func() { close(b.started) })
-	<-ctx.Done()
-	b.doneOnce.Do(func() { close(b.ctxDone) })
-	return nil, ctx.Err()
-}
-
-func (b *blockingRelayTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{Error: "no peer relay"}, nil
+func newBlockingRelayTransport() *blockingRelayTransport {
+	b := &blockingRelayTransport{
+		started: make(chan struct{}),
+		ctxDone: make(chan struct{}),
+	}
+	b.stubRelayTransport = &stubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return nil, errors.New("unused")
+		},
+		DialRelayFn: func(ctx context.Context) (duplex, error) {
+			b.startOnce.Do(func() { close(b.started) })
+			<-ctx.Done()
+			b.doneOnce.Do(func() { close(b.ctxDone) })
+			return nil, ctx.Err()
+		},
+	}
+	return b
 }
 
 // TestRaceModeCancelAbortsDetachedRelay verifies that cancelling the race
@@ -336,10 +341,7 @@ func (b *blockingRelayTransport) Relay(context.Context, link.RelayReq) (link.Rel
 // it.
 func TestRaceModeCancelAbortsDetachedRelay(t *testing.T) {
 	t.Parallel()
-	tr := &blockingRelayTransport{
-		started: make(chan struct{}),
-		ctxDone: make(chan struct{}),
-	}
+	tr := newBlockingRelayTransport()
 	r := &runner{
 		cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond, DisablePeerRelay: true},
 		transport: tr,

@@ -3,8 +3,6 @@ package dial
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/tls"
-	"errors"
 	"io"
 	"net"
 	"strings"
@@ -12,163 +10,40 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/internal/geneve"
 )
-
-// startFakeGeneveRelay spins up a loopback UDP socket that answers Geneve
-// 3-way Bind handshakes. When targetKey is non-nil it also runs a virtual
-// Geneve QUIC listener (modeling target B) and hands accepted streams to
-// handle; when targetKey is nil it drops GeneveProtoQUIC packets (modeling a
-// target B that never bound to R).
-func startFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS bool, handle func(*quic.Stream, *quic.Conn)) int {
-	t.Helper()
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	stop := make(chan struct{})
-	var (
-		gpc     *geneve.PacketConn
-		relayTr *quic.Transport
-		ln      *quic.EarlyListener
-	)
-	if targetKey != nil {
-		cert, err := selfSignedCert(targetKey)
-		if err != nil {
-			_ = pc.Close()
-			t.Fatal(err)
-		}
-		gpc = geneve.NewPacketConn(pc.WriteTo, pc.LocalAddr, stop)
-		relayTr = &quic.Transport{Conn: gpc}
-		tlsConf := &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			NextProtos:   []string{link.DirectALPN3},
-			MinVersion:   tls.VersionTLS13,
-		}
-		if rejectTLS {
-			tlsConf.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
-				return nil, errors.New("rejected")
-			}
-		}
-		ln, err = relayTr.ListenEarly(tlsConf, &quic.Config{Allow0RTT: true, DisablePathMTUDiscovery: true, InitialPacketSize: 1200})
-		if err != nil {
-			_ = relayTr.Close()
-			_ = gpc.Close()
-			_ = pc.Close()
-			t.Fatal(err)
-		}
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() {
-		cancel()
-		close(stop)
-		if ln != nil {
-			_ = ln.Close()
-		}
-		if relayTr != nil {
-			_ = relayTr.Close()
-		}
-		if gpc != nil {
-			_ = gpc.Close()
-		}
-		_ = pc.Close()
-	})
-
-	go func() {
-		buf := make([]byte, 65535)
-		var nonce [link.GeneveNonceLen]byte
-		for i := range nonce {
-			nonce[i] = byte(i + 1)
-		}
-		for {
-			n, addr, err := pc.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			raw := buf[:n]
-			et, vni, ok := link.ParseGeneveHeader(raw)
-			if !ok {
-				continue
-			}
-			switch et {
-			case link.GeneveProtoControl:
-				payload := raw[link.GeneveHeaderLen:]
-				if len(payload) == 0 {
-					continue
-				}
-				switch payload[0] {
-				case link.GeneveBindReq:
-					if _, ok := link.DecodeGeneveBindReq(payload); ok {
-						_, _ = pc.WriteTo(link.EncodeGeneveBindChallenge(vni, nonce), addr)
-					}
-				case link.GeneveBindAnswer:
-					if got, ok := link.DecodeGeneveBindAnswer(payload); ok && got == nonce {
-						_, _ = pc.WriteTo(link.EncodeGeneveBindAck(vni), addr)
-					}
-				}
-			case link.GeneveProtoQUIC:
-				if gpc != nil {
-					if ap, ok := geneve.UDPAddrPort(addr); ok {
-						gpc.Deliver(vni, ap, raw[link.GeneveHeaderLen:])
-					}
-				}
-			}
-		}
-	}()
-
-	if ln != nil {
-		go func() {
-			for {
-				conn, err := ln.Accept(ctx)
-				if err != nil {
-					return
-				}
-				go func(c *quic.Conn) {
-					defer c.CloseWithError(0, "")
-					st, err := c.AcceptStream(ctx)
-					if err != nil {
-						return
-					}
-					if handle != nil {
-						handle(st, c)
-					}
-				}(conn)
-			}
-		}()
-	}
-
-	return pc.LocalAddr().(*net.UDPAddr).Port
-}
 
 // prTransport is a scripted RelayTransport for the peer-relay race tests: it
 // answers the signaling with a fixed RelayResp (optionally after a delay),
 // counts the calls, and never wins through punch or the relay itself.
 type prTransport struct {
+	*stubRelayTransport
 	resp  link.RelayResp
 	delay time.Duration
 	calls atomic.Int32
 }
 
-func (t *prTransport) StartPunch(context.Context) (link.RelayPunch, error) { return prPunch{}, nil }
-
-func (t *prTransport) DialRelay(ctx context.Context) (duplex, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-func (t *prTransport) Relay(ctx context.Context, _ link.RelayReq) (link.RelayResp, error) {
-	t.calls.Add(1)
-	if t.delay > 0 {
-		select {
-		case <-time.After(t.delay):
-		case <-ctx.Done():
-			return link.RelayResp{}, ctx.Err()
-		}
+func newPRTransport(resp link.RelayResp, delay time.Duration) *prTransport {
+	t := &prTransport{resp: resp, delay: delay}
+	t.stubRelayTransport = &stubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) { return prPunch{}, nil },
+		DialRelayFn: func(ctx context.Context) (duplex, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		RelayFn: func(ctx context.Context, _ link.RelayReq) (link.RelayResp, error) {
+			t.calls.Add(1)
+			if t.delay > 0 {
+				select {
+				case <-time.After(t.delay):
+				case <-ctx.Done():
+					return link.RelayResp{}, ctx.Err()
+				}
+			}
+			return t.resp, nil
+		},
 	}
-	return t.resp, nil
+	return t
 }
 
 type prPunch struct{}
@@ -214,7 +89,7 @@ func newPeerRelayRunner(t *testing.T, cfg Config, tr link.RelayTransport) *runne
 // central relay starts at once (the 1-RTT fast-fail).
 func TestRaceFallsToRelayWithoutPeerRelays(t *testing.T) {
 	t.Parallel()
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay available"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay available"}, 0)
 	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond}, tr)
 	relayCh := make(chan struct{}, 1)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
@@ -238,7 +113,7 @@ func TestRaceFallsToRelayWithoutPeerRelays(t *testing.T) {
 // entirely — the signaling never runs.
 func TestRaceSkipsPeerRelayWhenDisabled(t *testing.T) {
 	t.Parallel()
-	tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r", Token: "t"}}}}
+	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r", Token: "t"}}}, 0)
 	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond, DisablePeerRelay: true}, tr)
 	relayCh := make(chan struct{}, 1)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
@@ -271,7 +146,7 @@ func TestRaceHoldsWindowWhenRelayOffered(t *testing.T) {
 		PunchToken:    "punch-tok",
 		Candidates:    []link.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
 	}
-	tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}}
+	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
 	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 400 * time.Millisecond}, tr)
 	relayCh := make(chan struct{}, 1)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
@@ -292,7 +167,7 @@ func TestRaceHoldsWindowWhenRelayOffered(t *testing.T) {
 // window, the stage gives up and the central relay starts.
 func TestRaceDelaysSignalingAnswerStillFalls(t *testing.T) {
 	t.Parallel()
-	tr := &prTransport{delay: time.Second, resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r", Token: "t"}}}}
+	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{{Name: "r", Token: "t"}}}, time.Second)
 	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 10 * time.Millisecond, PeerRelayWindow: 200 * time.Millisecond}, tr)
 	relayCh := make(chan struct{}, 1)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
@@ -314,11 +189,11 @@ func TestRunPeerRelayWins(t *testing.T) {
 		Name:          "r1",
 		VNI:           102,
 		Token:         "bindA",
-		TargetHostKey: relay.hostKeyLine,
+		TargetHostKey: relay.HostKeyLine,
 		PunchToken:    "tokA",
-		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.port}},
+		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.Port}},
 	}
-	tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}}
+	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
 
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -356,11 +231,11 @@ func TestRunPeerRelayTop2Racing(t *testing.T) {
 		Name:          "live",
 		VNI:           104,
 		Token:         "bindB",
-		TargetHostKey: relay.hostKeyLine,
+		TargetHostKey: relay.HostKeyLine,
 		PunchToken:    "tokB",
-		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.port}},
+		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.Port}},
 	}
-	tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{dead, live}}}
+	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{dead, live}}, 0)
 
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -388,7 +263,7 @@ func TestRunPeerRelayTop2Racing(t *testing.T) {
 // waits, but the signaling must already be in flight either way.
 func TestRaceSignalsPeerRelayImmediately(t *testing.T) {
 	t.Parallel()
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay available"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay available"}, 0)
 	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 2 * time.Second, WanWindow: 2 * time.Second}, tr)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) {}
 
@@ -460,7 +335,7 @@ func TestPeerRelayWarmTicketFailsOverWhenR1TargetUnbound(t *testing.T) {
 	warmTLS := pinTLSDirectCached(bPub, "tokB", 0, cache)
 	wctx, wcancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer wcancel()
-	wc, err := warmRunner.dialQUIC(wctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: r2.port}, warmTLS, quicConfig(), false)
+	wc, err := warmRunner.dialQUIC(wctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: r2.Port}, warmTLS, quicConfig(), false)
 	if err != nil {
 		t.Fatalf("warm dial B: %v", err)
 	}
@@ -471,7 +346,7 @@ func TestPeerRelayWarmTicketFailsOverWhenR1TargetUnbound(t *testing.T) {
 		Name:          "r1-unbound-b",
 		VNI:           801,
 		Token:         "bind-r1",
-		TargetHostKey: r2.hostKeyLine,
+		TargetHostKey: r2.HostKeyLine,
 		PunchToken:    "tokB",
 		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: r1Port}},
 	}
@@ -479,11 +354,11 @@ func TestPeerRelayWarmTicketFailsOverWhenR1TargetUnbound(t *testing.T) {
 		Name:          "r2-live",
 		VNI:           802,
 		Token:         "bind-r2",
-		TargetHostKey: r2.hostKeyLine,
+		TargetHostKey: r2.HostKeyLine,
 		PunchToken:    "tokB",
-		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: r2.port}},
+		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: r2.Port}},
 	}
-	tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{off1, off2}}}
+	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off1, off2}}, 0)
 
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

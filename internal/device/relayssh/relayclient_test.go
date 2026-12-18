@@ -1,11 +1,7 @@
 package relayssh
 
 import (
-	"bufio"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,252 +16,10 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link/linktest"
 )
-
-// ── fake relay (an x/crypto/ssh server standing in for tunn.sh) ─────────────
-
-// fakeRelay is a minimal relay: it authenticates any caller, answers a `punch
-// <target>` session with one PunchResp line, and serves every direct-tcpip
-// channel into direct. It records how many fallback channels it opened, so a
-// test can assert the relay carried no data on a direct link.
-type fakeRelay struct {
-	addr    string
-	pub     ssh.PublicKey
-	punch   link.PunchResp
-	resolve proto.ResolveInfo
-	direct  func(net.Conn)
-	opened  atomic.Int32
-	session atomic.Int32
-	// sessionClosed counts the signaling sessions this relay has seen end, so a
-	// test can wait for a session it abandoned to be gone from the relay's side.
-	sessionClosed atomic.Int32
-
-	// answerRelay, when set, makes the `signal` session answer a `relay` op
-	// (with an empty OK RelayResp) instead of leaving it in flight. The
-	// abandonment tests leave it off, so a relay op stays pending.
-	answerRelay atomic.Bool
-
-	// refuseDirect, when set, makes the relay reject a direct-tcpip channel
-	// with an *ssh.OpenChannelError — a relay-level refusal on a healthy
-	// connection (an offline or denied node), the case that must NOT drop the
-	// shared connection.
-	refuseDirect atomic.Bool
-
-	// hangPunch, when set, makes the relay leave a single-shot `punch <target>`
-	// unanswered, standing in for a silent or hung node: the client must bound
-	// the exchange with punchTimeout / ctx.Done rather than pin the caller.
-	hangPunch atomic.Bool
-
-	// signalReqSeen receives the op name whenever the relay reads a signaling
-	// request, so abandonment tests can wait deterministically instead of sleeping.
-	signalReqSeen chan string
-}
-
-func startFakeRelay(t *testing.T, punch link.PunchResp, direct func(net.Conn)) *fakeRelay {
-	t.Helper()
-	signer, err := ssh.NewSignerFromKey(testHostKey(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := &ssh.ServerConfig{
-		PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
-			return nil, nil // accept any key: the test drives one known caller
-		},
-	}
-	cfg.AddHostKey(signer)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	fr := &fakeRelay{
-		addr:          ln.Addr().String(),
-		pub:           signer.PublicKey(),
-		punch:         punch,
-		direct:        direct,
-		signalReqSeen: make(chan string, 16),
-	}
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go fr.serve(c, cfg)
-		}
-	}()
-	return fr
-}
-
-func (f *fakeRelay) serve(c net.Conn, cfg *ssh.ServerConfig) {
-	sc, chans, reqs, err := ssh.NewServerConn(c, cfg)
-	if err != nil {
-		_ = c.Close()
-		return
-	}
-	defer sc.Close()
-	go ssh.DiscardRequests(reqs)
-	for nc := range chans {
-		switch nc.ChannelType() {
-		case "session":
-			f.session.Add(1)
-			ch, sreqs, err := nc.Accept()
-			if err != nil {
-				continue
-			}
-			go f.serveSession(ch, sreqs)
-		case "direct-tcpip":
-			if f.refuseDirect.Load() {
-				_ = nc.Reject(ssh.Prohibited, "node offline")
-				continue
-			}
-			ch, dreqs, err := nc.Accept()
-			if err != nil {
-				continue
-			}
-			go ssh.DiscardRequests(dreqs)
-			f.opened.Add(1)
-			// Serve the stream on its own goroutine: the real relay keeps
-			// accepting channels on the connection while a data stream is
-			// live, and a blocking handler here would hide any concurrent
-			// session (the punch, the peer-relay signaling) the test drives
-			// on the same connection.
-			go f.direct(chanConn{Channel: ch})
-		default:
-			_ = nc.Reject(ssh.UnknownChannelType, "unsupported")
-		}
-	}
-}
-
-func (f *fakeRelay) serveSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
-	defer f.sessionClosed.Add(1) // the session is gone from the relay's side
-	defer ch.Close()
-	for req := range reqs {
-		if req.Type != "exec" {
-			if req.WantReply {
-				_ = req.Reply(false, nil)
-			}
-			continue
-		}
-		var p struct{ Command string }
-		_ = ssh.Unmarshal(req.Payload, &p)
-		if req.WantReply {
-			_ = req.Reply(true, nil)
-		}
-		switch {
-		case p.Command == "signal":
-			f.serveSignal(ch)
-			return
-		case strings.HasPrefix(p.Command, "punch "):
-			select {
-			case f.signalReqSeen <- proto.SignalOpPunch:
-			default:
-			}
-			if f.hangPunch.Load() {
-				// A silent node: leave the punch unanswered, so the client's
-				// read blocks until its own watchdog closes the session.
-				continue
-			}
-			_ = proto.WritePunchLine(ch, f.punch)
-		case strings.HasPrefix(p.Command, "resolve "):
-			b, _ := json.Marshal(f.resolve)
-			_, _ = ch.Write(append(b, '\n'))
-			// Report a clean exit, the way the real relay's sess.Exit(0)
-			// would: a bare channel close without an exit status makes the
-			// client's Wait() report a spurious error.
-			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
-			return
-		}
-	}
-}
-
-// serveSignal serves the multiplexed `signal` session the way internal/server's
-// cmdSignal does: read NDJSON SignalReq lines, answer punch and resolve, and —
-// like the real relay on a `relay` op with no eligible peer — leave a request
-// the test drives as in-flight unanswered.
-func (f *fakeRelay) serveSignal(ch ssh.Channel) {
-	br := bufio.NewReader(ch)
-	for {
-		var req proto.SignalReq
-		if err := proto.ReadSignalReq(br, &req); err != nil {
-			return
-		}
-		select {
-		case f.signalReqSeen <- req.Op:
-		default:
-		}
-		resp := proto.SignalResp{ID: req.ID}
-		switch req.Op {
-		case proto.SignalOpPunch:
-			if f.hangPunch.Load() {
-				continue
-			}
-			b, _ := json.Marshal(f.punch)
-			resp.OK, resp.Payload = true, b
-		case proto.SignalOpResolve:
-			b, _ := json.Marshal(f.resolve)
-			resp.OK, resp.Payload = true, b
-		case proto.SignalOpRelay:
-			if !f.answerRelay.Load() {
-				// No eligible peer: leave the request in flight, the state the
-				// abandonment tests exercise.
-				continue
-			}
-			b, _ := json.Marshal(link.RelayResp{OK: true})
-			resp.OK, resp.Payload = true, b
-		default:
-			// An unknown op: no answer, so the caller's request stays in
-			// flight.
-			continue
-		}
-		if err := proto.WriteSignalResp(ch, resp); err != nil {
-			return
-		}
-	}
-}
-
-// chanConn adapts an ssh.Channel to net.Conn for a backend (echoBackend etc.).
-type chanConn struct{ ssh.Channel }
-
-func (chanConn) LocalAddr() net.Addr              { return relayAddr{} }
-func (chanConn) RemoteAddr() net.Addr             { return relayAddr{} }
-func (chanConn) SetDeadline(time.Time) error      { return nil }
-func (chanConn) SetReadDeadline(time.Time) error  { return nil }
-func (chanConn) SetWriteDeadline(time.Time) error { return nil }
-
-type relayAddr struct{}
-
-func (relayAddr) Network() string { return "tcp" }
-func (relayAddr) String() string  { return "relay" }
-
-// relayBannerBackend is the node's inner sshd stand-in on the fallback stream:
-// it sends a banner then echoes, so a test can see the relay path carried data.
-func relayBannerBackend(c net.Conn) {
-	_, _ = c.Write([]byte("SSH-2.0-fake\r\n"))
-	_, _ = io.Copy(c, c)
-	if cw, ok := c.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-		return
-	}
-	_ = c.Close()
-}
-
-// testSigner is a fresh ed25519 caller key.
-func testSigner(t *testing.T) ssh.Signer {
-	t.Helper()
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := ssh.NewSignerFromKey(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
 
 // ── transport unit tests ────────────────────────────────────────────────────
 
@@ -327,7 +81,7 @@ func TestRelayClientDialRelay(t *testing.T) {
 func TestRelayClientRejectsWrongHostKey(t *testing.T) {
 	t.Parallel()
 	fr := startFakeRelay(t, link.PunchResp{OK: true}, func(net.Conn) {})
-	other := testHostKey(t)
+	other := linktest.TestHostKey(t)
 	otherSigner, err := ssh.NewSignerFromKey(other)
 	if err != nil {
 		t.Fatal(err)
@@ -344,66 +98,6 @@ func TestRelayClientRejectsWrongHostKey(t *testing.T) {
 }
 
 // ── async StartPunch (overlap the relay handshake with the STUN gather) ──────
-
-// gatedProxy is a TCP forwarder in front of the fake relay that pauses before
-// opening each upstream connection until gate is closed, so tests can assert
-// deterministically whether StartPunch returns before the SSH handshake runs.
-type gatedProxy struct {
-	ln       net.Listener
-	addr     string
-	upstream string
-	accepted chan struct{}
-	gate     chan struct{}
-	gateOnce sync.Once
-}
-
-func startGatedProxy(t *testing.T, upstream string) *gatedProxy {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := &gatedProxy{
-		ln:       ln,
-		addr:     ln.Addr().String(),
-		upstream: upstream,
-		accepted: make(chan struct{}, 8),
-		gate:     make(chan struct{}),
-	}
-	t.Cleanup(func() {
-		p.release()
-		_ = ln.Close()
-	})
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			select {
-			case p.accepted <- struct{}{}:
-			default:
-			}
-			go p.serve(c)
-		}
-	}()
-	return p
-}
-
-func (p *gatedProxy) release() {
-	p.gateOnce.Do(func() { close(p.gate) })
-}
-
-func (p *gatedProxy) serve(c net.Conn) {
-	<-p.gate
-	u, err := net.Dial("tcp", p.upstream)
-	if err != nil {
-		_ = c.Close()
-		return
-	}
-	go func() { _, _ = io.Copy(u, c); _ = u.Close() }()
-	go func() { _, _ = io.Copy(c, u); _ = c.Close() }()
-}
 
 // TestRelayClientStartPunchAsyncOverlap: StartPunch must return before the relay
 // handshake finishes, so the caller's STUN gather runs in parallel with it. While
@@ -757,8 +451,8 @@ func TestRelayClientAbandonedPunchKeepsSharedConnection(t *testing.T) {
 // much as the dial, and reds the test under load while the link is healthy.
 func TestRunInProcessDirectWins(t *testing.T) {
 	t.Parallel()
-	node := startTestNode(t, testHostKey(t), "", echoBackend)
-	resp := link.PunchResp{OK: true, HostKey: node.hostKeyLine, Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}}}
+	node := linktest.StartTestNode(t, linktest.TestHostKey(t), "", linktest.EchoBackend)
+	resp := link.PunchResp{OK: true, HostKey: node.HostKeyLine, Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}}}
 	fr := startFakeRelay(t, resp, relayBannerBackend)
 
 	conn, err := dial.Dial(context.Background(), dial.Config{
@@ -801,8 +495,8 @@ func TestRunInProcessDirectWins(t *testing.T) {
 // echoed bytes come back.
 func TestRunInProcessRelayFallback(t *testing.T) {
 	t.Parallel()
-	node := startTestNode(t, testHostKey(t), "", echoBackend)
-	resp := link.PunchResp{OK: true, HostKey: node.hostKeyLine, Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 1}}}
+	node := linktest.StartTestNode(t, linktest.TestHostKey(t), "", linktest.EchoBackend)
+	resp := link.PunchResp{OK: true, HostKey: node.HostKeyLine, Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 1}}}
 	fr := startFakeRelay(t, resp, relayBannerBackend)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -839,66 +533,6 @@ func TestRunInProcessRelayFallback(t *testing.T) {
 }
 
 // ── connection-rebuild tests (the network-change recovery the GUI needs) ─────
-
-// killableProxy is a TCP forwarder in front of the fake relay whose every live
-// connection can be severed at once, standing in for an interface change /
-// airplane-mode window that kills the caller's established relay TCP.
-type killableProxy struct {
-	ln    net.Listener
-	addr  string
-	mu    sync.Mutex
-	conns map[net.Conn]struct{}
-	total int
-}
-
-func startKillableProxy(t *testing.T, upstream string) *killableProxy {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := &killableProxy{ln: ln, addr: ln.Addr().String(), conns: map[net.Conn]struct{}{}}
-	t.Cleanup(func() {
-		_ = ln.Close()
-		p.killAll()
-	})
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			u, err := net.Dial("tcp", upstream)
-			if err != nil {
-				_ = c.Close()
-				continue
-			}
-			p.mu.Lock()
-			p.conns[c] = struct{}{}
-			p.conns[u] = struct{}{}
-			p.total++
-			p.mu.Unlock()
-			go func() { _, _ = io.Copy(u, c); _ = u.Close() }()
-			go func() { _, _ = io.Copy(c, u); _ = c.Close() }()
-		}
-	}()
-	return p
-}
-
-func (p *killableProxy) killAll() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for c := range p.conns {
-		_ = c.Close()
-		delete(p.conns, c)
-	}
-}
-
-func (p *killableProxy) connTotal() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.total
-}
 
 // TestRelayClientRebuildsDeadConn: a network blip kills the cached relay
 // connection, and the next StartPunch must drop the dead client, re-dial and
@@ -1158,7 +792,7 @@ func TestChannelPipeSetDeadline(t *testing.T) {
 		}
 		defer rw.Close()
 
-		clock := newFakeClock(time.Unix(1_700_000_000, 0))
+		clock := linktest.NewFakeClock(time.Unix(1_700_000_000, 0))
 		cp := rw.(*channelPipe)
 		cp.now = clock.Now
 		cp.afterFunc = clock.AfterFunc
@@ -1213,7 +847,7 @@ func TestChannelPipeSetDeadline(t *testing.T) {
 		}
 		defer rw.Close()
 
-		clock := newFakeClock(time.Unix(1_700_000_000, 0))
+		clock := linktest.NewFakeClock(time.Unix(1_700_000_000, 0))
 		cp := rw.(*channelPipe)
 		cp.now = clock.Now
 		cp.afterFunc = clock.AfterFunc

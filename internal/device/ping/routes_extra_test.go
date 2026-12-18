@@ -13,6 +13,7 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link/linktest"
 	"tunn.sh/internal/x/stun"
 )
 
@@ -71,42 +72,36 @@ func TestRoutePeerFailsFastWithoutCallerSrflx(t *testing.T) {
 	}
 }
 
-// controlledPunchTransport delivers a PunchPing (via onExchange) and holds the
-// PunchResp behind respGate so tests can deterministically order known-candidate
-// dials relative to PunchResp arrival.
-type controlledPunchTransport struct {
-	hostKey    string
-	cands      []link.Candidate
-	respGate   <-chan struct{}
-	onExchange func(tok string)
-}
-
-func (t *controlledPunchTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return controlledPunch{t: t}, nil
-}
-func (t *controlledPunchTransport) DialRelay(context.Context) (link.Duplex, error) {
-	return nil, errors.New("unused")
-}
-func (t *controlledPunchTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{Error: "unused"}, nil
-}
-
-type controlledPunch struct{ t *controlledPunchTransport }
-
-func (p controlledPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
-	if p.t.onExchange != nil {
-		p.t.onExchange(req.Token)
+// newControlledPunchTransport delivers a PunchPing (via onExchange) and holds
+// the PunchResp behind respGate so tests can deterministically order
+// known-candidate dials relative to PunchResp arrival.
+func newControlledPunchTransport(hostKey string, cands []link.Candidate, respGate <-chan struct{}, onExchange func(tok string)) *linktest.StubRelayTransport {
+	return &linktest.StubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(req link.PunchReq) (link.PunchResp, error) {
+					if onExchange != nil {
+						onExchange(req.Token)
+					}
+					if respGate != nil {
+						<-respGate
+					}
+					return link.PunchResp{
+						OK:         true,
+						HostKey:    hostKey,
+						Candidates: cands,
+					}, nil
+				},
+			}, nil
+		},
+		DialRelayFn: func(context.Context) (link.Duplex, error) {
+			return nil, errors.New("unused")
+		},
+		RelayFn: func(context.Context, link.RelayReq) (link.RelayResp, error) {
+			return link.RelayResp{Error: "unused"}, nil
+		},
 	}
-	if p.t.respGate != nil {
-		<-p.t.respGate
-	}
-	return link.PunchResp{
-		OK:         true,
-		HostKey:    p.t.hostKey,
-		Candidates: p.t.cands,
-	}, nil
 }
-func (p controlledPunch) Close() error { return nil }
 
 // TestRouteDirectReadyDeduplicatesKnownAndPunchResp verifies that
 // routeDirectReady's unified launchedSet deduplicates identical candidates
@@ -126,14 +121,9 @@ func TestRouteDirectReadyDeduplicatesKnownAndPunchResp(t *testing.T) {
 		releaseDial := make(chan struct{})
 		punchCh := make(chan net.Addr, 4)
 
-		tr := &controlledPunchTransport{
-			hostKey:  hostKey,
-			cands:    []link.Candidate{cand},
-			respGate: respGate,
-			onExchange: func(string) {
-				punchCh <- &net.UDPAddr{IP: net.ParseIP("198.51.100.5"), Port: 4433}
-			},
-		}
+		tr := newControlledPunchTransport(hostKey, []link.Candidate{cand}, respGate, func(string) {
+			punchCh <- &net.UDPAddr{IP: net.ParseIP("198.51.100.5"), Port: 4433}
+		})
 		p, _ := newRecordingTestPinger(t, tr, false, false, nil)
 		p.watchPunchFn = func(string) <-chan net.Addr { return punchCh }
 		p.unwatchPunchFn = func(string) {}
@@ -192,14 +182,9 @@ func TestRouteDirectReadyDeduplicatesKnownAndPunchResp(t *testing.T) {
 		knownFailed := make(chan struct{}, 4)
 		punchCh := make(chan net.Addr, 4)
 
-		tr := &controlledPunchTransport{
-			hostKey:  hostKey,
-			cands:    []link.Candidate{cand},
-			respGate: respGate,
-			onExchange: func(string) {
-				punchCh <- &net.UDPAddr{IP: net.ParseIP("198.51.100.6"), Port: 4433}
-			},
-		}
+		tr := newControlledPunchTransport(hostKey, []link.Candidate{cand}, respGate, func(string) {
+			punchCh <- &net.UDPAddr{IP: net.ParseIP("198.51.100.6"), Port: 4433}
+		})
 		p, _ := newRecordingTestPinger(t, tr, false, false, nil)
 		p.watchPunchFn = func(string) <-chan net.Addr { return punchCh }
 		p.unwatchPunchFn = func(string) {}

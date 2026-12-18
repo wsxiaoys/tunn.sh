@@ -16,7 +16,7 @@ func TestOnRouteReportsDirectWinner(t *testing.T) {
 	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 
 	routes := make(chan link.Route, 4)
 	r := newPeerRelayRunner(t, Config{
@@ -30,7 +30,7 @@ func TestOnRouteReportsDirectWinner(t *testing.T) {
 	defer cancel()
 	w, err := r.race(ctx, peer{
 		hostPub: key.Public().(ed25519.PublicKey),
-		cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+		cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 	})
 	if err != nil {
 		t.Fatalf("race: %v", err)
@@ -58,7 +58,7 @@ func TestOnRouteIgnoresUpgradeProbe(t *testing.T) {
 	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
 		UpgradeWindow: 2 * time.Second,
@@ -67,7 +67,7 @@ func TestOnRouteIgnoresUpgradeProbe(t *testing.T) {
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
 		return peer{
 			hostPub: key.Public().(ed25519.PublicKey),
-			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 		}, nil
 	}
 
@@ -133,7 +133,7 @@ func TestOnRouteFlipsOnBackgroundUpgrade(t *testing.T) {
 	}
 
 	routes := make(chan link.Route, 8)
-	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
 		UpgradeDelay: 30 * time.Millisecond, UpgradeWindow: 2 * time.Second,
@@ -142,7 +142,7 @@ func TestOnRouteFlipsOnBackgroundUpgrade(t *testing.T) {
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
 		return peer{
 			hostPub: key.Public().(ed25519.PublicKey),
-			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
 		}, nil
 	}
 
@@ -183,11 +183,11 @@ func TestOnRoutePeerRelayInitialZeroAndLiveRTT(t *testing.T) {
 		Name:          "near-r",
 		VNI:           301,
 		Token:         "bind-tok",
-		TargetHostKey: prNode.hostKeyLine,
+		TargetHostKey: prNode.HostKeyLine,
 		PunchToken:    "tok",
-		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
+		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.Port}},
 	}
-	tr := &prTransport{resp: link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}}
+	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
 
 	routes := make(chan link.Route, 8)
 	r := newPeerRelayRunner(t, Config{

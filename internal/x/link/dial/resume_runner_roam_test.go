@@ -291,7 +291,7 @@ func TestB7ColdStartWindowRoamDetection(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("probeOnNetworkChange did not detect cold-start roam")
 	}
-	if got := tr.retires.Load(); got != 1 {
+	if got := tr.Retires.Load(); got != 1 {
 		t.Fatalf("stalePoolRetires = %d, want 1", got)
 	}
 	if ep := r.pathCtrl.currentRoamEpoch(); ep != 1 {

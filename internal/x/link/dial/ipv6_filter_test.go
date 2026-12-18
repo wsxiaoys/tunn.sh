@@ -122,7 +122,7 @@ func TestRelayFirstAndPeerRelaySkipUnreachableIPv6(t *testing.T) {
 		key := testHostKey(t)
 		pub := key.Public().(ed25519.PublicKey)
 		r := newProbeRunner(t, 0)
-		r.transport = &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
+		r.transport = newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 		r.cfg.HeadStart = 20 * time.Millisecond
 		r.cfg.WanWindow = 20 * time.Millisecond
 		r.cfg.CarryoverTimeout = 150 * time.Millisecond

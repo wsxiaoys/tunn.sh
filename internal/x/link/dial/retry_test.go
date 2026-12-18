@@ -9,37 +9,37 @@ import (
 	"testing"
 	"time"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/linktest"
 )
 
 // retryScriptTransport is a scripted RelayTransport whose DialRelay callback
 // receives the 1-based call count so a test can fail the first attempt with a
 // transient error and succeed on the retry.
 type retryScriptTransport struct {
-	punchErr error
-	dialFn   func(call int32) (duplex, error)
-	dials    atomic.Int32
+	*stubRelayTransport
+	dials atomic.Int32
 }
 
-func (t *retryScriptTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return &retryScriptPunch{err: t.punchErr}, nil
+func newRetryScriptTransport(punchErr error, dialFn func(call int32) (duplex, error)) *retryScriptTransport {
+	t := &retryScriptTransport{}
+	t.stubRelayTransport = &stubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
+					return link.PunchResp{}, punchErr
+				},
+			}, nil
+		},
+		DialRelayFn: func(context.Context) (duplex, error) {
+			n := t.dials.Add(1)
+			return dialFn(n)
+		},
+		RelayFn: func(context.Context, link.RelayReq) (link.RelayResp, error) {
+			return link.RelayResp{}, errors.New("no peer relay")
+		},
+	}
+	return t
 }
-
-func (t *retryScriptTransport) DialRelay(context.Context) (duplex, error) {
-	n := t.dials.Add(1)
-	return t.dialFn(n)
-}
-
-func (t *retryScriptTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{}, errors.New("no peer relay")
-}
-
-type retryScriptPunch struct{ err error }
-
-func (p *retryScriptPunch) Exchange(link.PunchReq) (link.PunchResp, error) {
-	return link.PunchResp{}, p.err
-}
-
-func (p *retryScriptPunch) Close() error { return nil }
 
 // TestColdStartRetriesTransientRelayFailure proves that a transient TCP or DNS
 // failure on the initial cold-start relay dial is retried and succeeds once
@@ -56,15 +56,15 @@ func TestColdStartRetriesTransientRelayFailure(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			tr := &retryScriptTransport{
-				punchErr: errors.New("ssh: dial tcp: i/o timeout"),
-				dialFn: func(call int32) (duplex, error) {
+			tr := newRetryScriptTransport(
+				errors.New("ssh: dial tcp: i/o timeout"),
+				func(call int32) (duplex, error) {
 					if call == 1 {
 						return nil, tc.firstErr
 					}
 					return eofDuplex{}, nil
 				},
-			}
+			)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			conn, err := Dial(ctx, errSurfaceConfig(t, tr))
@@ -95,10 +95,11 @@ func TestColdStartNoRetryOnRelayRefusal(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.code, func(t *testing.T) {
 			t.Parallel()
-			tr := &errSurfaceTransport{
-				punchErr: errors.New("ssh: dial tcp: i/o timeout"),
-				dialErr:  link.NewSignalError(tc.code, tc.msg),
-			}
+			tr := newErrSurfaceTransport(
+				errors.New("ssh: dial tcp: i/o timeout"),
+				link.NewSignalError(tc.code, tc.msg),
+				nil,
+			)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_, err := Dial(ctx, errSurfaceConfig(t, tr))
@@ -122,10 +123,11 @@ func TestColdStartBackoffBudget(t *testing.T) {
 	t.Parallel()
 	t.Run("disabled", func(t *testing.T) {
 		t.Parallel()
-		tr := &errSurfaceTransport{
-			punchErr: errors.New("ssh: dial tcp: i/o timeout"),
-			dialErr:  syscall.ECONNREFUSED,
-		}
+		tr := newErrSurfaceTransport(
+			errors.New("ssh: dial tcp: i/o timeout"),
+			syscall.ECONNREFUSED,
+			nil,
+		)
 		cfg := errSurfaceConfig(t, tr)
 		cfg.ColdStartBackoff = []time.Duration{}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -140,10 +142,11 @@ func TestColdStartBackoffBudget(t *testing.T) {
 	})
 	t.Run("exhausted", func(t *testing.T) {
 		t.Parallel()
-		tr := &errSurfaceTransport{
-			punchErr: errors.New("ssh: dial tcp: i/o timeout"),
-			dialErr:  syscall.ECONNREFUSED,
-		}
+		tr := newErrSurfaceTransport(
+			errors.New("ssh: dial tcp: i/o timeout"),
+			syscall.ECONNREFUSED,
+			nil,
+		)
 		cfg := errSurfaceConfig(t, tr)
 		cfg.ColdStartBackoff = []time.Duration{2 * time.Millisecond, 2 * time.Millisecond}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -20,16 +20,40 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/natlab"
+	"tunn.sh/internal/x/link/linktest"
 	"tunn.sh/internal/x/link/listener"
 	"tunn.sh/internal/x/stun"
 )
 
 type pingNatlabTransport struct {
-	hostKey    string
-	resolve    proto.ResolveInfo
-	punchCands []link.Candidate
-	diagErr    error
-	onPunch    func(link.PunchReq) link.PunchResp
+	*linktest.StubRelayTransport
+	resolve proto.ResolveInfo
+	diagErr error
+}
+
+func newPingNatlabTransport(hostKey string, resolve proto.ResolveInfo, punchCands []link.Candidate, diagErr error, onPunch func(link.PunchReq) link.PunchResp) *pingNatlabTransport {
+	return &pingNatlabTransport{
+		resolve: resolve,
+		diagErr: diagErr,
+		StubRelayTransport: &linktest.StubRelayTransport{
+			StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+				return &linktest.PunchFunc{
+					ExchangeFn: func(req link.PunchReq) (link.PunchResp, error) {
+						if onPunch != nil {
+							return onPunch(req), nil
+						}
+						return link.PunchResp{OK: true, HostKey: hostKey, Candidates: punchCands}, nil
+					},
+				}, nil
+			},
+			DialRelayFn: func(context.Context) (link.Duplex, error) {
+				return nil, errors.New("no relay")
+			},
+			RelayFn: func(context.Context, link.RelayReq) (link.RelayResp, error) {
+				return link.RelayResp{Error: "no relay"}, nil
+			},
+		},
+	}
 }
 
 func (f *pingNatlabTransport) Resolve(context.Context) (proto.ResolveInfo, error) {
@@ -38,25 +62,6 @@ func (f *pingNatlabTransport) Resolve(context.Context) (proto.ResolveInfo, error
 func (f *pingNatlabTransport) DialDiag(context.Context) (diag.Stream, error) {
 	return nil, f.diagErr
 }
-func (f *pingNatlabTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return &pingNatlabPunch{tr: f}, nil
-}
-func (f *pingNatlabTransport) DialRelay(context.Context) (link.Duplex, error) {
-	return nil, errors.New("no relay")
-}
-func (f *pingNatlabTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{Error: "no relay"}, nil
-}
-
-type pingNatlabPunch struct{ tr *pingNatlabTransport }
-
-func (p *pingNatlabPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
-	if p.tr.onPunch != nil {
-		return p.tr.onPunch(req), nil
-	}
-	return link.PunchResp{OK: true, HostKey: p.tr.hostKey, Candidates: p.tr.punchCands}, nil
-}
-func (p *pingNatlabPunch) Close() error { return nil }
 
 func candOf(kind string, ap netip.AddrPort) link.Candidate {
 	return link.Candidate{Type: kind, Host: ap.Addr().String(), Port: int(ap.Port())}
@@ -122,23 +127,23 @@ func TestDualStackIPv6PingClassifiesAsWAN(t *testing.T) {
 		candOf("host", nodeEP.PrivateAddr()),
 		candOf("host", nodeV6),
 	}
-	tr := &pingNatlabTransport{
-		hostKey: hostKeyLine,
-		resolve: proto.ResolveInfo{
+	tr := newPingNatlabTransport(
+		hostKeyLine,
+		proto.ResolveInfo{
 			NAT:        stun.NATSymmetric,
 			Region:     "test",
 			Streams:    []string{proto.StreamDiag},
 			HostKey:    hostKeyLine,
 			Candidates: cands,
 		},
-		punchCands: cands,
-		diagErr:    fmt.Errorf("no relay in test"),
-		onPunch: func(req link.PunchReq) link.PunchResp {
+		cands,
+		fmt.Errorf("no relay in test"),
+		func(req link.PunchReq) link.PunchResp {
 			resp := ln.HandlePunch(lnCtx, req)
 			resp.Candidates = cands
 			return resp
 		},
-	}
+	)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

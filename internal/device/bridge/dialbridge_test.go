@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/linktest"
 )
 
 // fakeTransport stands in for the in-process relay client: its punch answers
@@ -19,35 +20,47 @@ import (
 // dials a local echo server, so the test exercises the session wiring without a
 // node.
 type fakeTransport struct {
-	echoAddr string
-	dialed   atomic.Int32
+	*linktest.StubRelayTransport
+	dialed atomic.Int32
 }
 
-func (f *fakeTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return fakePunch{}, nil
-}
-
-func (f *fakeTransport) DialRelay(context.Context) (link.Duplex, error) {
-	f.dialed.Add(1)
-	c, err := net.Dial("tcp", f.echoAddr)
-	if err != nil {
-		return nil, err
+func newFakeTransport(echoAddr string) *fakeTransport {
+	f := &fakeTransport{}
+	f.StubRelayTransport = &linktest.StubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
+					return link.PunchResp{OK: false, Error: "no direct link"}, nil
+				},
+			}, nil
+		},
+		DialRelayFn: func(context.Context) (link.Duplex, error) {
+			f.dialed.Add(1)
+			c, err := net.Dial("tcp", echoAddr)
+			if err != nil {
+				return nil, err
+			}
+			return c.(*net.TCPConn), nil // *net.TCPConn has Read/Write/Close/CloseWrite
+		},
 	}
-	return c.(*net.TCPConn), nil // *net.TCPConn has Read/Write/Close/CloseWrite
+	return f
 }
 
-// Relay answers the in-room peer-relay signaling with no relay, so the race
-// skips its peer-relay window and falls straight to the relay.
-func (f *fakeTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{Error: "no peer relay available"}, nil
+func newBlockingTransport() *linktest.StubRelayTransport {
+	return &linktest.StubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
+					return link.PunchResp{OK: false, Error: "no direct link"}, nil
+				},
+			}, nil
+		},
+		DialRelayFn: func(ctx context.Context) (link.Duplex, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
 }
-
-type fakePunch struct{}
-
-func (fakePunch) Exchange(link.PunchReq) (link.PunchResp, error) {
-	return link.PunchResp{OK: false, Error: "no direct link"}, nil
-}
-func (fakePunch) Close() error { return nil }
 
 // startEcho runs a loopback echo server and returns its address.
 func startEcho(t *testing.T) string {
@@ -131,26 +144,10 @@ func (o *outputCapture) waitFor(t *testing.T, want string, timeout time.Duration
 	}
 }
 
-// blockingTransport accepts DialRelay only when ctx is canceled, keeping
-// dial.Dial from returning a conn so Session.Write can deterministically hit the
-// bounded write queue cap.
-type blockingTransport struct{}
-
-func (blockingTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return fakePunch{}, nil
-}
-func (blockingTransport) DialRelay(ctx context.Context) (link.Duplex, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-func (blockingTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{Error: "no peer relay available"}, nil
-}
-
 // TestSessionServesRelayPath: a caller writing to Session.Write and calling
 // CloseWrite gets the relay path echo back through OnData, followed by OnClose.
 func TestSessionServesRelayPath(t *testing.T) {
-	ft := &fakeTransport{echoAddr: startEcho(t)}
+	ft := newFakeTransport(startEcho(t))
 	withTransport(t, ft)
 
 	var (
@@ -228,7 +225,7 @@ func TestSessionServesRelayPath(t *testing.T) {
 // TestSessionOnDataFalseStopsSession: returning false from OnData signals a
 // closed consumer port, stopping the session and invoking OnClose once.
 func TestSessionOnDataFalseStopsSession(t *testing.T) {
-	ft := &fakeTransport{echoAddr: startEcho(t)}
+	ft := newFakeTransport(startEcho(t))
 	withTransport(t, ft)
 
 	var closedCnt atomic.Int32
@@ -268,7 +265,7 @@ func TestSessionOnDataFalseStopsSession(t *testing.T) {
 // TestSessionCloseIsIdempotentAndRejectsWrites: Close stops the session
 // cleanly, tolerates repeated calls, and rejects subsequent writes.
 func TestSessionCloseIsIdempotentAndRejectsWrites(t *testing.T) {
-	withTransport(t, blockingTransport{})
+	withTransport(t, newBlockingTransport())
 
 	var closedCnt atomic.Int32
 	s, err := Start(Config{
@@ -297,7 +294,7 @@ func TestSessionCloseIsIdempotentAndRejectsWrites(t *testing.T) {
 // started draining Stdin, and returns ErrWriteBufferFull once the 4 MiB cap
 // would be exceeded.
 func TestSessionWriteBufferFull(t *testing.T) {
-	withTransport(t, blockingTransport{})
+	withTransport(t, newBlockingTransport())
 
 	s, err := Start(Config{
 		Relay: "127.0.0.1:2222", Target: "gpu.tunn", Port: "22",
@@ -325,7 +322,7 @@ func TestSessionWriteBufferFull(t *testing.T) {
 // TestSessionLinkReportsState: the dial engine reports the resume transport's
 // state through Config.OnLink; the session caches it and forwards it.
 func TestSessionLinkReportsState(t *testing.T) {
-	withTransport(t, blockingTransport{})
+	withTransport(t, newBlockingTransport())
 
 	var (
 		mu       sync.Mutex
@@ -398,23 +395,22 @@ func (b *blackholeDuplex) Close() error {
 	return nil
 }
 
-type blackholeRelayTransport struct{}
-
-func (blackholeRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return fakePunch{}, nil
-}
-func (blackholeRelayTransport) DialRelay(context.Context) (link.Duplex, error) {
-	return &blackholeDuplex{closed: make(chan struct{})}, nil
-}
-func (blackholeRelayTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
-	return link.RelayResp{Error: "no peer relay available"}, nil
-}
-
 // TestSessionCloseUnblocksBlackholedNonResumePipe verifies that Session.Close
 // cancels a non-resume dial.Dial session even when the remote connection ignores
 // CloseWrite and only unblocks Read on Close.
 func TestSessionCloseUnblocksBlackholedNonResumePipe(t *testing.T) {
-	withTransport(t, blackholeRelayTransport{})
+	withTransport(t, &linktest.StubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &linktest.PunchFunc{
+				ExchangeFn: func(link.PunchReq) (link.PunchResp, error) {
+					return link.PunchResp{OK: false, Error: "no direct link"}, nil
+				},
+			}, nil
+		},
+		DialRelayFn: func(context.Context) (link.Duplex, error) {
+			return &blackholeDuplex{closed: make(chan struct{})}, nil
+		},
+	})
 
 	routeCh := make(chan link.Route, 1)
 	s, err := Start(Config{

@@ -909,9 +909,9 @@ func TestLearnPeerOptsCancelsStunOnEarlyReturn(t *testing.T) {
 	r := newCacheRunner(t, nil, silent.addr.String(), silent.addr.String())
 	punchErr := errors.New("punch failed")
 	r.transport = &stubRelayTransport{
-		startPunch: func(context.Context) (link.RelayPunch, error) { return nil, punchErr },
-		dialRelay:  func(context.Context) (duplex, error) { return nil, punchErr },
-		relay:      func(context.Context, link.RelayReq) (link.RelayResp, error) { return link.RelayResp{}, punchErr },
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) { return nil, punchErr },
+		DialRelayFn:  func(context.Context) (duplex, error) { return nil, punchErr },
+		RelayFn:      func(context.Context, link.RelayReq) (link.RelayResp, error) { return link.RelayResp{}, punchErr },
 	}
 
 	stunCtxCh := make(chan context.Context, 1)

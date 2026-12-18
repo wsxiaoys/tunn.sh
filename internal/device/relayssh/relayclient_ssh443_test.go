@@ -17,6 +17,7 @@ import (
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/store"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/linktest"
 )
 
 // newSSH443RelayHarness builds the shared :443-vs-:22 fixture: a fake relay,
@@ -117,7 +118,7 @@ func TestRelayClientAutoFallsBackWhen22Blackholed(t *testing.T) {
 		t.Fatal("the relay saw no session")
 	}
 	// Verify the losing :22 dial context was cancelled promptly.
-	eventually(t, time.Second, "losing :22 dial context cancelled after :443 won", tcpCancelled.Load)
+	linktest.Eventually(t, time.Second, "losing :22 dial context cancelled after :443 won", tcpCancelled.Load)
 }
 
 // TestRelayClientAutoPrefers22WhenPrompt verifies that in auto mode, when TCP

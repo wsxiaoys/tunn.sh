@@ -14,34 +14,20 @@ import (
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/link/internal/natlab"
+	"tunn.sh/internal/x/link/linktest"
 	"tunn.sh/internal/x/link/listener"
 )
 
-type inProcessSignalTransport struct {
-	punchFn func(link.PunchReq) (link.PunchResp, error)
-	relayFn func(context.Context, link.RelayReq) (link.RelayResp, error)
-}
-
-type inProcessPunch struct {
-	fn func(link.PunchReq) (link.PunchResp, error)
-}
-
-func (p *inProcessPunch) Exchange(req link.PunchReq) (link.PunchResp, error) { return p.fn(req) }
-func (p *inProcessPunch) Close() error                                       { return nil }
-
-func (t *inProcessSignalTransport) StartPunch(context.Context) (link.RelayPunch, error) {
-	return &inProcessPunch{fn: t.punchFn}, nil
-}
-
-func (t *inProcessSignalTransport) DialRelay(context.Context) (link.Duplex, error) {
-	return nil, errors.New("central relay disabled in natlab e2e test")
-}
-
-func (t *inProcessSignalTransport) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
-	if t.relayFn == nil {
-		return link.RelayResp{OK: false, Error: "no peer relay"}, nil
+func newInProcessSignalTransport(punchFn func(link.PunchReq) (link.PunchResp, error), relayFn func(context.Context, link.RelayReq) (link.RelayResp, error)) *linktest.StubRelayTransport {
+	return &linktest.StubRelayTransport{
+		StartPunchFn: func(context.Context) (link.RelayPunch, error) {
+			return &linktest.PunchFunc{ExchangeFn: punchFn}, nil
+		},
+		DialRelayFn: func(context.Context) (link.Duplex, error) {
+			return nil, errors.New("central relay disabled in natlab e2e test")
+		},
+		RelayFn: relayFn,
 	}
-	return t.relayFn(ctx, req)
 }
 
 func genEd25519(t *testing.T) ed25519.PrivateKey {
@@ -102,13 +88,14 @@ func TestDialListenerNatlabEndToEnd(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		tr := &inProcessSignalTransport{
-			punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+		tr := newInProcessSignalTransport(
+			func(req link.PunchReq) (link.PunchResp, error) {
 				resp := ln.HandlePunch(ctx, req)
 				resp.Candidates = []link.Candidate{candOf("srflx", calleeEP.PublicAddr())}
 				return resp, nil
 			},
-		}
+			nil,
+		)
 
 		var (
 			mu    sync.Mutex
@@ -176,15 +163,15 @@ func TestDialListenerNatlabEndToEnd(t *testing.T) {
 		defer cancel()
 
 		var bHostKey string
-		tr := &inProcessSignalTransport{
-			punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+		tr := newInProcessSignalTransport(
+			func(req link.PunchReq) (link.PunchResp, error) {
 				resp := bLn.HandlePunch(ctx, req)
 				bHostKey = resp.HostKey
 				// Symmetric callee has no usable direct srflx candidate.
 				resp.Candidates = nil
 				return resp, nil
 			},
-			relayFn: func(rctx context.Context, req link.RelayReq) (link.RelayResp, error) {
+			func(rctx context.Context, req link.RelayReq) (link.RelayResp, error) {
 				const (
 					vni      = uint32(0x223344)
 					tokA     = "natlab-e2e-tokA-0123456789abcdef"
@@ -227,7 +214,7 @@ func TestDialListenerNatlabEndToEnd(t *testing.T) {
 					}},
 				}, nil
 			},
-		}
+		)
 
 		var (
 			mu    sync.Mutex

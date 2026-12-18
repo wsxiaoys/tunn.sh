@@ -484,6 +484,7 @@ func TestXBoundaryDeps(t *testing.T) {
 	directThirdPartyAllowed := map[string][]string{
 		"tunn.sh/internal/x/link/dial":     {"github.com/quic-go/quic-go"},
 		"tunn.sh/internal/x/link/listener": {"github.com/quic-go/quic-go"},
+		"tunn.sh/internal/x/link/linktest": {"github.com/quic-go/quic-go"},
 		"tunn.sh/internal/x/netiface":      {"golang.org/x/sys"},
 	}
 	forbiddenOSCalls := map[string]bool{

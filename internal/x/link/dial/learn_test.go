@@ -54,7 +54,7 @@ func TestWanDirectUsable(t *testing.T) {
 // instead of discarding it and returning nil immediately.
 func TestRunPipesRelayWhenUDPInitFails(t *testing.T) {
 	t.Parallel()
-	tr := &fakeRelayTransport{relayBanner: true}
+	tr := newFakeRelayTransport("", true)
 	var out bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
