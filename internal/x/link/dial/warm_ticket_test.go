@@ -31,6 +31,13 @@ func newTestProber(t *testing.T, cache link.CacheStore) *Prober {
 	return p
 }
 
+func newWarmedCache(t *testing.T, sim *warmSim, key ed25519.PrivateKey, pub ed25519.PublicKey) *memCacheStore {
+	t.Helper()
+	cache := newMemCacheStore()
+	warmTicketCache(t, sim, key, pub, cache)
+	return cache
+}
+
 func assertEcho(t *testing.T, rw io.ReadWriter, msg string) {
 	t.Helper()
 	if _, err := rw.Write([]byte(msg)); err != nil {
@@ -196,8 +203,11 @@ func TestWarmTicketClientDidResumeGateBothSurfaces(t *testing.T) {
 		allowUnresumedTicket: true,
 	}, echoBackend)
 
-	cache := newMemCacheStore()
-	warmTicketCache(t, sim, key, pub, cache)
+	// Warm separate caches before rotating the ticket key so any post-handshake
+	// NewSessionTicket delivered during Surface 1's non-resumed 1-RTT handshake
+	// cannot pollute Surface 2's cache.
+	cache1 := newWarmedCache(t, sim, key, pub)
+	cache2 := newWarmedCache(t, sim, key, pub)
 	sim.rotate(tk2)
 
 	cand := link.Candidate{Type: "host", Host: "127.0.0.1", Port: sim.port}
@@ -205,7 +215,7 @@ func TestWarmTicketClientDidResumeGateBothSurfaces(t *testing.T) {
 
 	// Surface 1: (*Prober).Dial with TicketOnly must reject the non-resumed
 	// 1-RTT connection client-side with errWarmNoResume.
-	p := newTestProber(t, cache)
+	p := newTestProber(t, cache1)
 	conn, err := p.Dial(
 		ctx5(t),
 		ProbeTarget{
@@ -228,7 +238,7 @@ func TestWarmTicketClientDidResumeGateBothSurfaces(t *testing.T) {
 
 	// Surface 2: runner.ticketDirectRace must return nil (never a non-resumed
 	// 1-RTT winner) even when the server allows unresumed ticket-only sessions.
-	r := earlyRunner(t, 0, cache)
+	r := earlyRunner(t, 0, cache2)
 	tc := r.ticketCacheFor(pub)
 	if w := r.ticketDirectRace(ctx5(t), []link.Candidate{cand}, pub, 0, tc); w != nil {
 		_ = w.rw.Close()
@@ -248,10 +258,13 @@ func TestWarmTicket0RTTRejectedRecovers1RTTBothSurfaces(t *testing.T) {
 	var tk [32]byte
 	tk[0] = 44
 
-	// Mint a 0-RTT-capable ticket from a listener with Allow0RTT: true.
+	// Mint 0-RTT-capable tickets from a listener with Allow0RTT: true into
+	// separate stores so post-handshake non-0RTT tickets from simReject cannot
+	// leak across the sanity check and the two surfaces.
 	simWarm := startWarmSimOpts(t, key, tk, true, echoBackend)
-	cache := newMemCacheStore()
-	warmTicketCache(t, simWarm, key, pub, cache)
+	cacheCheck := newWarmedCache(t, simWarm, key, pub)
+	cache1 := newWarmedCache(t, simWarm, key, pub)
+	cache2 := newWarmedCache(t, simWarm, key, pub)
 
 	// Target listener shares key + ticket key (so TLS resumption succeeds with
 	// DidResume == true) but disables Allow0RTT (so 0-RTT early data is
@@ -263,7 +276,7 @@ func TestWarmTicket0RTTRejectedRecovers1RTTBothSurfaces(t *testing.T) {
 	// Sanity check: confirm a raw DialEarly + OpenStreamSync against simReject
 	// actually observes DidResume == true and quic.Err0RTTRejected.
 	{
-		rCheck := earlyRunner(t, 0, cache)
+		rCheck := earlyRunner(t, 0, cacheCheck)
 		tcCheck := rCheck.ticketCacheFor(pub)
 		addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: simReject.port}
 		qc, err := rCheck.udpTransport.dialQUIC(ctx5(t), addr, pinTLSTicketCached(pub, 0, tcCheck), quicConfig(), true)
@@ -283,7 +296,7 @@ func TestWarmTicket0RTTRejectedRecovers1RTTBothSurfaces(t *testing.T) {
 	}
 
 	// Surface 1: (*Prober).Dial with TicketOnly: true recovers via NextConnection.
-	p := newTestProber(t, cache)
+	p := newTestProber(t, cache1)
 	conn, err := p.Dial(
 		ctx5(t),
 		ProbeTarget{
@@ -315,7 +328,7 @@ func TestWarmTicket0RTTRejectedRecovers1RTTBothSurfaces(t *testing.T) {
 	_ = conn.Close()
 
 	// Surface 2: runner.ticketDirectRace recovers via NextConnection.
-	r := earlyRunner(t, 0, cache)
+	r := earlyRunner(t, 0, cache2)
 	tc := r.ticketCacheFor(pub)
 	w := r.ticketDirectRace(ctx5(t), []link.Candidate{cand}, pub, 0, tc)
 	if w == nil {
