@@ -277,6 +277,7 @@ type Store interface {
 	RemoveNode(roomID, name string) (Node, error)
 	EnrollNode(roomID, key string) (Node, error)
 	EnrollNodeAtRev(roomID string, expectedRev uint64, keyLine string) (Node, error)
+	EnrollNodeAtRevRestricted(roomID string, expectedRev uint64, keyLine string, restricted bool) (Node, error)
 
 	CloseRoom(roomID string) (Room, error)
 	// Warnings found while loading (skipped entries, device-less rooms).
@@ -657,7 +658,14 @@ func (s *Local) EnrollNode(roomID, keyLine string) (Node, error) {
 // expectedRev (or any revision when expectedRev == 0), failing with
 // ErrRevMismatch otherwise.
 func (s *Local) EnrollNodeAtRev(roomID string, expectedRev uint64, keyLine string) (Node, error) {
-	in, err := prepareEnrollNode(keyLine)
+	return s.EnrollNodeAtRevRestricted(roomID, expectedRev, keyLine, false)
+}
+
+// EnrollNodeAtRevRestricted is like EnrollNodeAtRev, setting Restricted on a
+// newly enrolled node. If keyLine is already a node of roomID, its existing
+// Restricted value is left unchanged.
+func (s *Local) EnrollNodeAtRevRestricted(roomID string, expectedRev uint64, keyLine string, restricted bool) (Node, error) {
+	in, err := prepareEnrollNode(keyLine, restricted)
 	if err != nil {
 		return Node{}, err
 	}

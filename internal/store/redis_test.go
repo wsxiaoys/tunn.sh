@@ -611,4 +611,81 @@ func TestRedisEnrollNodeAtRev(t *testing.T) {
 	if res, ok, err := cache.Lookup(k4); err != nil || !ok || !res.IsNode() {
 		t.Fatalf("Cache.Lookup(k4) = (%+v, ok=%v, err=%v), want enrolled node", res, ok, err)
 	}
+	if res, _, _ := cache.Lookup(k4); res.Node.Restricted {
+		t.Fatalf("Cache.EnrollNodeAtRev set Restricted=true, want false")
+	}
+}
+
+func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {
+	t.Parallel()
+	_, s := newRedis(t)
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Newly enrolled restricted node has Restricted=true.
+	kRestricted := newKey(t)
+	nd, err := s.EnrollNodeAtRevRestricted(room.ID, room.Rev, kRestricted, true)
+	if err != nil {
+		t.Fatalf("EnrollNodeAtRevRestricted(true): %v", err)
+	}
+	if !nd.Restricted {
+		t.Fatalf("returned node Restricted = false, want true")
+	}
+	if res, ok, err := s.Lookup(kRestricted); err != nil || !ok || !res.IsNode() || !res.Node.Restricted {
+		t.Fatalf("Lookup(kRestricted) = (%+v, ok=%v, err=%v), want Restricted=true", res, ok, err)
+	}
+
+	// Idempotent re-enroll with restricted=false preserves prior Restricted=true and does not advance Rev.
+	rBefore, _, _ := s.Room(room.ID)
+	nd2, err := s.EnrollNodeAtRevRestricted(room.ID, 0, kRestricted, false)
+	if err != nil {
+		t.Fatalf("re-enroll kRestricted(false): %v", err)
+	}
+	if !nd2.Restricted {
+		t.Fatalf("re-enroll kRestricted(false) changed Restricted to false, want preserved true")
+	}
+	rAfter, _, _ := s.Room(room.ID)
+	if rAfter.Rev != rBefore.Rev {
+		t.Fatalf("idempotent re-enroll advanced Rev %d -> %d", rBefore.Rev, rAfter.Rev)
+	}
+
+	// Default EnrollNodeAtRev creates an unrestricted node; re-enrolling with restricted=true preserves false.
+	kUnrestricted := newKey(t)
+	un, err := s.EnrollNodeAtRev(room.ID, 0, kUnrestricted)
+	if err != nil {
+		t.Fatalf("EnrollNodeAtRev: %v", err)
+	}
+	if un.Restricted {
+		t.Fatalf("EnrollNodeAtRev Restricted = true, want false")
+	}
+	rBefore, _, _ = s.Room(room.ID)
+	un2, err := s.EnrollNodeAtRevRestricted(room.ID, 0, kUnrestricted, true)
+	if err != nil {
+		t.Fatalf("re-enroll kUnrestricted(true): %v", err)
+	}
+	if un2.Restricted {
+		t.Fatalf("re-enroll kUnrestricted(true) changed Restricted to true, want preserved false")
+	}
+	rAfter, _, _ = s.Room(room.ID)
+	if rAfter.Rev != rBefore.Rev {
+		t.Fatalf("idempotent re-enroll advanced Rev %d -> %d", rBefore.Rev, rAfter.Rev)
+	}
+
+	// Cache embeds and persists Restricted=true on EnrollNodeAtRevRestricted.
+	cache := NewCache(s.(*Redis))
+	cache.Resync()
+	kCached := newKey(t)
+	rNow, _, _ := cache.Room(room.ID)
+	cnd, err := cache.EnrollNodeAtRevRestricted(room.ID, rNow.Rev, kCached, true)
+	if err != nil {
+		t.Fatalf("Cache.EnrollNodeAtRevRestricted(true): %v", err)
+	}
+	if !cnd.Restricted {
+		t.Fatalf("Cache.EnrollNodeAtRevRestricted returned Restricted=false, want true")
+	}
+	if res, ok, err := cache.Lookup(kCached); err != nil || !ok || !res.IsNode() || !res.Node.Restricted {
+		t.Fatalf("Cache.Lookup(kCached) = (%+v, ok=%v, err=%v), want Restricted=true", res, ok, err)
+	}
 }

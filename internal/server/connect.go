@@ -153,14 +153,15 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 }
 
 // cmdTicket verifies a stateless enrollment ticket and atomically enrolls key
-// into the ticket's room (enforcing Room.Rev when ExpectedRev > 0).
+// into the ticket's room as a restricted node (enforcing Room.Rev when
+// ExpectedRev > 0).
 func (s *Server) cmdTicket(sess ssh.Session, key string, opts connectOpts) int {
 	claims, err := s.verifyTicket(opts.ticket, time.Now())
 	if err != nil {
 		fmt.Fprint(sess, inviteErrorScript(s.Public, ticketReason(err, "")))
 		return 0
 	}
-	if _, err := s.Mesh.EnrollAtRev(claims.RoomID, claims.ExpectedRev, key); err != nil {
+	if _, err := s.Mesh.EnrollAtRevRestricted(claims.RoomID, claims.ExpectedRev, key, true); err != nil {
 		roomID := s.inviteRoomID(err, key)
 		fmt.Fprint(sess, inviteErrorScript(s.Public, ticketReason(err, roomID)))
 		return 0

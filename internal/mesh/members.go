@@ -124,7 +124,13 @@ func (m *Mesh) Enroll(roomID, key string) (store.Node, error) {
 // EnrollAtRev authorizes key as a node when the room is at expectedRev (or
 // any revision when expectedRev == 0).
 func (m *Mesh) EnrollAtRev(roomID string, expectedRev uint64, key string) (store.Node, error) {
-	nd, err := m.Store.EnrollNodeAtRev(roomID, expectedRev, key)
+	return m.EnrollAtRevRestricted(roomID, expectedRev, key, false)
+}
+
+// EnrollAtRevRestricted is like EnrollAtRev, setting Restricted on a newly
+// enrolled node. An already-enrolled node keeps its existing Restricted value.
+func (m *Mesh) EnrollAtRevRestricted(roomID string, expectedRev uint64, key string, restricted bool) (store.Node, error) {
+	nd, err := m.Store.EnrollNodeAtRevRestricted(roomID, expectedRev, key, restricted)
 	if err != nil {
 		return nd, err
 	}

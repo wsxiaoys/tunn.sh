@@ -17,6 +17,8 @@ import (
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/mesh"
 )
 
 func TestTicketMintVerify(t *testing.T) {
@@ -191,6 +193,9 @@ func TestConnectTicketE2E(t *testing.T) {
 	if err != nil || !ok || !res.IsNode() || res.Room.ID != room.ID {
 		t.Fatalf("node1 Lookup = (%+v, ok=%v, err=%v), want enrolled node in room %s", res, ok, err, room.ID)
 	}
+	if !res.Node.Restricted {
+		t.Fatalf("ticket-enrolled node1 Restricted = false, want true")
+	}
 
 	// 4. A second unknown SSH key replaying the same ticket is rejected (single-use via Room.Rev).
 	node2Signer, node2Key := mintSigner(t)
@@ -226,5 +231,123 @@ func TestConnectTicketE2E(t *testing.T) {
 	out, _, code = runSSH(t, node2Client, "connect --code ABCD-EFGH --ticket "+ticket)
 	if code != 2 || !strings.Contains(out, "cannot be used together") {
 		t.Fatalf("--code + --ticket = (%d, %q), want exit 2 rejection", code, out)
+	}
+}
+
+func TestConnectTicketDefaultsToRestricted(t *testing.T) {
+	t.Parallel()
+	h := newConnectHarness(t)
+
+	// Add an existing unrestricted node in the room so we can verify visibility
+	// and Resolve isolation for a newly ticket-enrolled node.
+	_, peerKey := mintSigner(t)
+	if _, err := h.s.Mesh.AddNode(h.room.ID, peerKey, "peer"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mint a reusable ticket (expectedRev=0) for this room.
+	ticket, err := h.s.mintTicket(h.room.ID, 0, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unknown key enrolling via `connect --ticket` becomes Restricted=true.
+	nodeSigner, nodeKey := mintSigner(t)
+	nodeClient := dialSSH(t, h.addr, nodeSigner)
+	out, stderr, code := runSSH(t, nodeClient, "connect --ticket "+ticket)
+	if code != 0 || stderr != "" || !strings.Contains(out, `exec "$bin" connect --relay`) {
+		t.Fatalf("connect --ticket = (%d, stderr=%q, stdout=%q), want bootstrapScript", code, stderr, out)
+	}
+	res, ok, err := h.s.Mesh.Store.Lookup(nodeKey)
+	if err != nil || !ok || !res.IsNode() || !res.Node.Restricted {
+		t.Fatalf("ticket-enrolled node Lookup = (%+v, ok=%v, err=%v), want Restricted=true", res, ok, err)
+	}
+	nodeName := res.Node.Name
+
+	// 2. `ssh tunn.sh info --json` from the ticket-enrolled node reports only
+	//    itself with restricted: true (hiding peer).
+	infoOut, infoErr, infoCode := runSSH(t, nodeClient, "info --json")
+	if infoCode != 0 || infoErr != "" {
+		t.Fatalf("info --json = (%d, stderr=%q, stdout=%q)", infoCode, infoErr, infoOut)
+	}
+	var gotInfo infoOutput
+	if err := json.Unmarshal([]byte(infoOut), &gotInfo); err != nil {
+		t.Fatalf("unmarshal info --json: %v\n%s", err, infoOut)
+	}
+	if len(gotInfo.Nodes) != 1 || gotInfo.Nodes[0].Name != nodeName || !gotInfo.Nodes[0].Restricted {
+		t.Fatalf("ticket-enrolled info --json nodes = %+v, want only %q with restricted=true", gotInfo.Nodes, nodeName)
+	}
+
+	// 3. Restricted ticket-enrolled node cannot resolve other nodes (ErrRestricted).
+	if _, err := h.s.Mesh.Resolve(nodeKey, "peer"); !errors.Is(err, mesh.ErrRestricted) {
+		t.Fatalf("Resolve(restricted node -> peer) = %v, want mesh.ErrRestricted", err)
+	}
+
+	// 4. Re-running `connect --ticket` (and direct EnrollAtRevRestricted) on an
+	//    already-enrolled restricted node preserves Restricted=true.
+	out, _, code = runSSH(t, nodeClient, "connect --ticket "+ticket)
+	if code != 0 || !strings.HasSuffix(strings.TrimSpace(out), "exit 1") {
+		t.Fatalf("already-enrolled restricted node connect --ticket = (%d, %q), want alreadyNodeScript", code, out)
+	}
+	if nd, err := h.s.Mesh.EnrollAtRevRestricted(h.room.ID, 0, nodeKey, false); err != nil || !nd.Restricted {
+		t.Fatalf("EnrollAtRevRestricted(existing restricted, false) = (%+v, %v), want preserved Restricted=true", nd, err)
+	}
+	if lr, ok, err := h.s.Mesh.Store.Lookup(nodeKey); err != nil || !ok || !lr.Node.Restricted {
+		t.Fatalf("after repeat ticket, Lookup = (%+v, ok=%v, err=%v), want Restricted=true", lr, ok, err)
+	}
+
+	// 5. Manual SetNodeRestricted(false) turns the ticket-enrolled node back to
+	//    unrestricted; it now sees peer in info --json and is no longer blocked
+	//    with ErrRestricted on Resolve.
+	if nd, err := h.s.Mesh.SetNodeRestricted(h.room.ID, nodeName, false); err != nil || nd.Restricted {
+		t.Fatalf("SetNodeRestricted(false) = (%+v, %v), want Restricted=false", nd, err)
+	}
+	infoOut, infoErr, infoCode = runSSH(t, nodeClient, "info --json")
+	if infoCode != 0 || infoErr != "" {
+		t.Fatalf("unrestricted info --json = (%d, stderr=%q, stdout=%q)", infoCode, infoErr, infoOut)
+	}
+	gotInfo = infoOutput{}
+	if err := json.Unmarshal([]byte(infoOut), &gotInfo); err != nil {
+		t.Fatalf("unmarshal unrestricted info --json: %v\n%s", err, infoOut)
+	}
+	if len(gotInfo.Nodes) != 1 || gotInfo.Nodes[0].Name != "peer" {
+		t.Fatalf("unrestricted node info --json nodes = %+v, want [peer]", gotInfo.Nodes)
+	}
+	adminClient := dialSSH(t, h.addr, h.adminSigner)
+	adminInfoOut, adminInfoErr, adminInfoCode := runSSH(t, adminClient, "info --json")
+	if adminInfoCode != 0 || adminInfoErr != "" {
+		t.Fatalf("admin info --json = (%d, stderr=%q, stdout=%q)", adminInfoCode, adminInfoErr, adminInfoOut)
+	}
+	var adminInfo infoOutput
+	if err := json.Unmarshal([]byte(adminInfoOut), &adminInfo); err != nil {
+		t.Fatalf("unmarshal admin info --json: %v\n%s", err, adminInfoOut)
+	}
+	foundUnrestricted := false
+	for _, n := range adminInfo.Nodes {
+		if n.Name == nodeName {
+			foundUnrestricted = true
+			if n.Restricted {
+				t.Fatalf("unrestricted node %q still has restricted=true in admin info --json", nodeName)
+			}
+		}
+	}
+	if !foundUnrestricted {
+		t.Fatalf("admin info --json missing node %q: %+v", nodeName, adminInfo.Nodes)
+	}
+	if _, err := h.s.Mesh.Resolve(nodeKey, "peer"); errors.Is(err, mesh.ErrRestricted) {
+		t.Fatalf("Resolve(unrestricted node -> peer) = %v, should not be ErrRestricted", err)
+	}
+
+	// 6. Re-running `connect --ticket` (and direct EnrollAtRevRestricted with true)
+	//    on an already-enrolled unrestricted node preserves Restricted=false.
+	out, _, code = runSSH(t, nodeClient, "connect --ticket "+ticket)
+	if code != 0 || !strings.HasSuffix(strings.TrimSpace(out), "exit 1") {
+		t.Fatalf("already-enrolled unrestricted node connect --ticket = (%d, %q), want alreadyNodeScript", code, out)
+	}
+	if nd, err := h.s.Mesh.EnrollAtRevRestricted(h.room.ID, 0, nodeKey, true); err != nil || nd.Restricted {
+		t.Fatalf("EnrollAtRevRestricted(existing unrestricted, true) = (%+v, %v), want preserved Restricted=false", nd, err)
+	}
+	if lr, ok, err := h.s.Mesh.Store.Lookup(nodeKey); err != nil || !ok || lr.Node.Restricted {
+		t.Fatalf("after repeat ticket on unrestricted node, Lookup = (%+v, ok=%v, err=%v), want Restricted=false", lr, ok, err)
 	}
 }
