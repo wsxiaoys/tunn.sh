@@ -92,24 +92,36 @@ func startSSHTestServer(t *testing.T) (*Server, string) {
 	return s, listenSSHTest(t, s, false).Addr().String()
 }
 
-func sshClientConfig(signer gossh.Signer) *gossh.ClientConfig {
+func sshClientConfigForUser(user string, signer gossh.Signer) *gossh.ClientConfig {
 	return &gossh.ClientConfig{
-		User:            "tunn",
+		User:            user,
 		Auth:            []gossh.AuthMethod{gossh.PublicKeys(signer)},
 		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
 		Timeout:         5 * time.Second,
 	}
 }
 
-// dialSSH connects an SSH client to addr using signer and closes it on cleanup.
-func dialSSH(t *testing.T, addr string, signer gossh.Signer) *gossh.Client {
+func sshClientConfig(signer gossh.Signer) *gossh.ClientConfig {
+	return sshClientConfigForUser("tunn", signer)
+}
+
+// dialSSHAs connects an SSH client to addr as user using signer and closes it
+// on cleanup.
+func dialSSHAs(t *testing.T, addr, user string, signer gossh.Signer) *gossh.Client {
 	t.Helper()
-	c, err := gossh.Dial("tcp", addr, sshClientConfig(signer))
+	c, err := gossh.Dial("tcp", addr, sshClientConfigForUser(user, signer))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("ssh dial %s@%s: %v", user, addr, err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
 	return c
+}
+
+// dialSSH connects an SSH client to addr as "tunn" using signer and closes it
+// on cleanup.
+func dialSSH(t *testing.T, addr string, signer gossh.Signer) *gossh.Client {
+	t.Helper()
+	return dialSSHAs(t, addr, "tunn", signer)
 }
 
 // dialSSHWithPrefix connects TCP to addr, writes prefix (e.g. a PROXY v1
