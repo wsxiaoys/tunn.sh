@@ -18,40 +18,40 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
-	tunndial "tunn.sh/internal/dial"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/geneve"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
+	tunndial "tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link/listener"
 )
 
 type fakeExitRelayTransport struct {
-	punchFn func(req proto.PunchReq) (proto.PunchResp, error)
-	relayFn func(req proto.RelayReq) (proto.RelayResp, error)
+	punchFn func(req link.PunchReq) (link.PunchResp, error)
+	relayFn func(req link.RelayReq) (link.RelayResp, error)
 	called  atomic.Bool
 }
 
 type fakeExitPunch struct {
-	fn func(proto.PunchReq) (proto.PunchResp, error)
+	fn func(link.PunchReq) (link.PunchResp, error)
 }
 
-func (p *fakeExitPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) { return p.fn(req) }
-func (p *fakeExitPunch) Close() error                                         { return nil }
+func (p *fakeExitPunch) Exchange(req link.PunchReq) (link.PunchResp, error) { return p.fn(req) }
+func (p *fakeExitPunch) Close() error                                       { return nil }
 
-func (f *fakeExitRelayTransport) StartPunch(context.Context) (tunndial.RelayPunch, error) {
+func (f *fakeExitRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	if f.punchFn == nil {
 		return nil, errors.New("no punchFn")
 	}
 	return &fakeExitPunch{fn: f.punchFn}, nil
 }
 
-func (f *fakeExitRelayTransport) Relay(_ context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+func (f *fakeExitRelayTransport) Relay(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
 	if f.relayFn == nil {
-		return proto.RelayResp{OK: false, Code: proto.ErrCodeNoRelay}, nil
+		return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay}, nil
 	}
 	return f.relayFn(req)
 }
 
-func (f *fakeExitRelayTransport) DialRelay(context.Context) (tunndial.Duplex, error) {
+func (f *fakeExitRelayTransport) DialRelay(context.Context) (link.Duplex, error) {
 	f.called.Store(true)
 	return nil, errors.New("central relay must never be called")
 }
@@ -91,12 +91,12 @@ func newTestCallerKey(t *testing.T) (ssh.Signer, string) {
 	return s, authLine
 }
 
-func newTestDirectNode(t *testing.T, echoAddr string, callerAuthLines []string) (*innerServer, *directLink, string, context.CancelFunc) {
+func newTestDirectNode(t *testing.T, echoAddr string, callerAuthLines []string) (*innerServer, *listener.Listener, string, context.CancelFunc) {
 	t.Helper()
-	return newTestDirectNodeWithExit(t, echoAddr, callerAuthLines, true)
+	return newTestDirectNodeWithExit(t, echoAddr, callerAuthLines, true, nil)
 }
 
-func newTestDirectNodeWithExit(t *testing.T, echoAddr string, callerAuthLines []string, exitEnabled bool) (*innerServer, *directLink, string, context.CancelFunc) {
+func newTestDirectNodeWithExit(t *testing.T, echoAddr string, callerAuthLines []string, exitEnabled bool, exitSrv *exit.Server) (*innerServer, *listener.Listener, string, context.CancelFunc) {
 	t.Helper()
 	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -106,12 +106,8 @@ func newTestDirectNodeWithExit(t *testing.T, echoAddr string, callerAuthLines []
 	srv.setKeys(callerAuthLines)
 	hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(srv.hostKey.PublicKey())))
 
-	dl, err := listenDirectWithExit(srv, io.Discard, StunConfig{Primary: "off"}, exitEnabled, 0)
-	if err != nil || dl == nil {
-		t.Fatalf("listenDirectWithExit returned (%v, %v)", dl, err)
-	}
-	if echoAddr != "" {
-		dl.exitSrv = &exit.Server{
+	if exitSrv == nil && echoAddr != "" {
+		exitSrv = &exit.Server{
 			DialTCP: func(ctx context.Context, ap netip.AddrPort) (net.Conn, error) {
 				// Guard already verified ap is strictly public; redirect to local echo.
 				var d net.Dialer
@@ -119,9 +115,23 @@ func newTestDirectNodeWithExit(t *testing.T, echoAddr string, callerAuthLines []
 			},
 		}
 	}
+	dl, err := listener.New(listener.Config{
+		HostKey:          hostPriv,
+		StunPrimary:      "off",
+		DisableMDNS:      true,
+		DisablePeerRelay: !exitEnabled,
+		DisableExit:      !exitEnabled,
+		Log:              io.Discard,
+		OnStream:         func(_ context.Context, c net.Conn) { srv.serveConn(c) },
+		OnDiagStream:     func(_ context.Context, c net.Conn) { srv.serveDiag(c) },
+		ExitHandler:      srv.exitHandler(exitSrv),
+	})
+	if err != nil || dl == nil {
+		t.Fatalf("listener.New returned (%v, %v)", dl, err)
+	}
 	srv.direct = dl
 	ctx, cancel := context.WithCancel(context.Background())
-	go dl.serve(ctx)
+	go dl.Start(ctx)
 	return srv, dl, hostKeyLine, func() {
 		cancel()
 		_ = dl.Close()
@@ -138,12 +148,12 @@ func TestExitDirectEchoGuardRevocationAndDisabled(t *testing.T) {
 	defer stopNode()
 
 	rt := &fakeExitRelayTransport{
-		punchFn: func(req proto.PunchReq) (proto.PunchResp, error) {
-			dl.tokens.add(req.Token)
-			return proto.PunchResp{
+		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+			_ = dl.HandlePunch(context.Background(), link.PunchReq{Token: req.Token})
+			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyLine,
-				Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: dl.port}},
+				Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dl.Port()}},
 			}, nil
 		},
 	}
@@ -214,15 +224,15 @@ func TestExitDirectEchoGuardRevocationAndDisabled(t *testing.T) {
 
 	// 4. Non-StreamRelay node (exitEnabled == false, i.e. NoRelay: true / --peer-relay=false)
 	// refuses DirectALPNExit at the TLS handshake before Stream 0 is ever opened.
-	_, dlDisabled, hostKeyDisabled, stopDisabled := newTestDirectNodeWithExit(t, "", []string{callerAuth}, false)
+	_, dlDisabled, hostKeyDisabled, stopDisabled := newTestDirectNodeWithExit(t, "", []string{callerAuth}, false, nil)
 	defer stopDisabled()
 	rtDisabled := &fakeExitRelayTransport{
-		punchFn: func(req proto.PunchReq) (proto.PunchResp, error) {
-			dlDisabled.tokens.add(req.Token)
-			return proto.PunchResp{
+		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+			_ = dlDisabled.HandlePunch(context.Background(), link.PunchReq{Token: req.Token})
+			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyDisabled,
-				Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlDisabled.port}},
+				Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlDisabled.Port()}},
 			}, nil
 		},
 	}
@@ -263,17 +273,23 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 	)
 
 	// Arm Geneve pair on R and bind B -> R (mirroring server StreamRelay signaling).
-	if _, ok := dlR.relays.install(vni, callerToken, targetToken, nil, nil, 0, 0); !ok {
-		t.Fatal("dlR.relays.install failed")
+	if resp, _ := dlR.HandleRelay(context.Background(), link.RelayControl{
+		Role:   "relay",
+		VNI:    vni,
+		TokenA: callerToken,
+		TokenB: targetToken,
+	}); !resp.OK {
+		t.Fatalf("dlR.HandleRelay(relay): %+v", resp)
 	}
-	dlB.tokens.add(punchToken)
-	go dlB.bindRelay(proto.RelayControl{
+	if resp, _ := dlB.HandleRelay(context.Background(), link.RelayControl{
 		Role:       "target",
 		VNI:        vni,
 		Token:      targetToken,
 		PunchToken: punchToken,
-		RelayCands: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.port}},
-	})
+		RelayCands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.Port()}},
+	}); !resp.OK {
+		t.Fatalf("dlB.HandleRelay(target): %+v", resp)
+	}
 
 	// Bind and close a dead port for B's direct candidate so direct fails.
 	deadPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -286,24 +302,24 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 	// 1. Client: DialExitQUIC must never attempt peer-relay even when direct fails.
 	var relayCalled atomic.Bool
 	rt := &fakeExitRelayTransport{
-		punchFn: func(req proto.PunchReq) (proto.PunchResp, error) {
-			return proto.PunchResp{
+		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyB,
-				Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: deadPort}},
+				Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: deadPort}},
 			}, nil
 		},
-		relayFn: func(req proto.RelayReq) (proto.RelayResp, error) {
+		relayFn: func(req link.RelayReq) (link.RelayResp, error) {
 			relayCalled.Store(true)
-			return proto.RelayResp{
+			return link.RelayResp{
 				OK: true,
-				Relays: []proto.RelayOffer{{
+				Relays: []link.RelayOffer{{
 					Name:          "relay-r",
 					VNI:           vni,
 					Token:         callerToken,
 					PunchToken:    punchToken,
 					TargetHostKey: hostKeyB,
-					Candidates:    []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.port}},
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.Port()}},
 				}},
 			}, nil
 		},
@@ -332,75 +348,13 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 
 	// 2. Server (listener/ALPN): dialing DirectALPNExit over Geneve peer-relay
 	// must be refused by B's relayLn TLS handshake.
-	cpc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cpc.Close()
-	cClosed := make(chan struct{})
-	defer close(cClosed)
-	writeTo := func(b []byte, dst net.Addr) (int, error) {
-		return cpc.WriteTo(b, dst)
-	}
-	gpc := geneve.NewPacketConn(writeTo, cpc.LocalAddr, cClosed)
-	defer gpc.Close()
-	binder := geneve.NewBinder(writeTo, cClosed)
-	go func() {
-		buf := make([]byte, 65536)
-		for {
-			n, from, err := cpc.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			et, v, ok := proto.ParseGeneveHeader(buf[:n])
-			if !ok {
-				continue
-			}
-			payload := buf[proto.GeneveHeaderLen:n]
-			switch et {
-			case proto.GeneveProtoControl:
-				binder.HandleControl(v, from, payload)
-			case proto.GeneveProtoQUIC:
-				if ap, ok := geneve.UDPAddrPort(from); ok {
-					gpc.Deliver(v, ap, payload)
-				}
-			}
-		}
-	}()
-
-	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.port}
-	bindCtx, cancelBind := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancelBind()
-	if err := binder.Bind(bindCtx, relayAddr, vni, callerToken, true); err != nil {
-		t.Fatalf("caller Geneve Bind: %v", err)
-	}
-
-	gtr := &quic.Transport{Conn: gpc}
-	defer gtr.Close()
-	ap, _ := geneve.UDPAddrPort(relayAddr)
-	gaddr := geneve.NewAddr(ap, vni)
+	cl := newNodeGeneveTestClient(t)
+	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.Port()}
 	gCtx, cancelG := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancelG()
-	if gc, err := gtr.Dial(gCtx, gaddr, &tls.Config{
-		InsecureSkipVerify:     true,
-		NextProtos:             []string{proto.DirectALPNExit},
-		MinVersion:             tls.VersionTLS13,
-		SessionTicketsDisabled: true,
-		ServerName:             proto.EncodeDirectSNI(punchToken, 0),
-	}, relayQUICListenerConfig()); err == nil {
+	if gc, err := cl.dial(gCtx, relayAddr, vni, callerToken, nil, punchToken, 0, link.DirectALPNExit); err == nil {
 		_ = gc.CloseWithError(0, "")
 		t.Fatal("DirectALPNExit over Geneve peer-relay succeeded, want TLS/ALPN refusal")
-	}
-
-	// 3. Server (handleExitQUIC defense-in-depth): pathKind == "peer-relay"
-	// returns immediately without consuming the punch token.
-	directTok := "exit-handle-peer-relay-reject-tok"
-	dlB.tokens.add(directTok)
-	dlB.handleExitQUIC(context.Background(), nil, quic.ConnectionState{
-		TLS: tls.ConnectionState{ServerName: proto.EncodeDirectSNI(directTok, 0)},
-	}, "peer-relay")
-	if !dlB.tokens.valid(directTok) {
-		t.Fatal("handleExitQUIC(peer-relay) consumed punch token instead of returning immediately")
 	}
 }
 
@@ -410,7 +364,7 @@ func TestDirectALPN3RefusesSecondStream(t *testing.T) {
 	defer stopNode()
 
 	tok := "alpn3-second-stream-tok"
-	dl.tokens.add(tok)
+	_ = dl.HandlePunch(context.Background(), link.PunchReq{Token: tok})
 
 	cpc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -423,12 +377,12 @@ func TestDirectALPN3RefusesSecondStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	cc, err := ctr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, &tls.Config{
+	cc, err := ctr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.Port()}, &tls.Config{
 		InsecureSkipVerify: true,
-		NextProtos:         []string{proto.DirectALPN3},
+		NextProtos:         []string{link.DirectALPN3},
 		MinVersion:         tls.VersionTLS13,
-		ServerName:         proto.EncodeDirectSNI(tok, 0),
-	}, quicConfig())
+		ServerName:         link.EncodeDirectSNI(tok, 0),
+	}, &quic.Config{EnableDatagrams: true})
 	if err != nil {
 		t.Fatalf("Dial(DirectALPN3): %v", err)
 	}
@@ -463,7 +417,7 @@ func TestDirectALPNExitRefusesPreAuthStream1(t *testing.T) {
 	defer stopNode()
 
 	tok := "exit-preauth-stream1-tok"
-	dl.tokens.add(tok)
+	_ = dl.HandlePunch(context.Background(), link.PunchReq{Token: tok})
 
 	cpc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -476,13 +430,13 @@ func TestDirectALPNExitRefusesPreAuthStream1(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	cc, err := ctr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, &tls.Config{
+	cc, err := ctr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.Port()}, &tls.Config{
 		InsecureSkipVerify:     true,
-		NextProtos:             []string{proto.DirectALPNExit},
+		NextProtos:             []string{link.DirectALPNExit},
 		MinVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
-		ServerName:             proto.EncodeDirectSNI(tok, 0),
-	}, quicConfig())
+		ServerName:             link.EncodeDirectSNI(tok, 0),
+	}, &quic.Config{EnableDatagrams: true})
 	if err != nil {
 		t.Fatalf("Dial(DirectALPNExit): %v", err)
 	}
@@ -550,9 +504,6 @@ func TestExitDirectUDPAndRevocation(t *testing.T) {
 	defer stopEcho()
 
 	callerSigner, callerAuth := newTestCallerKey(t)
-	srv, dl, hostKeyLine, stopNode := newTestDirectNode(t, "", []string{callerAuth})
-	defer stopNode()
-
 	exitSrv := &exit.Server{
 		ListenUDP: func() (net.PacketConn, error) {
 			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -562,15 +513,16 @@ func TestExitDirectUDPAndRevocation(t *testing.T) {
 			return &nodeRedirectUDPConn{UDPConn: pc, echoAddr: echoAddr}, nil
 		},
 	}
-	dl.exitSrv = exitSrv
+	srv, dl, hostKeyLine, stopNode := newTestDirectNodeWithExit(t, "", []string{callerAuth}, true, exitSrv)
+	defer stopNode()
 
 	rt := &fakeExitRelayTransport{
-		punchFn: func(req proto.PunchReq) (proto.PunchResp, error) {
-			dl.tokens.add(req.Token)
-			return proto.PunchResp{
+		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
+			_ = dl.HandlePunch(context.Background(), link.PunchReq{Token: req.Token})
+			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyLine,
-				Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: dl.port}},
+				Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dl.Port()}},
 			}, nil
 		},
 	}

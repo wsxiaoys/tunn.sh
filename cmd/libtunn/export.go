@@ -109,7 +109,7 @@ func tunn_netcheck(cRelay *C.char) *C.char {
 //	{"error":"..."}                                           on failure
 //
 // Unlike the desktop `tunn ping`, it does not exec ssh: it drives the shared
-// in-process dial.RelayClient over the relay connection pool, so it works in the
+// in-process relayssh.RelayClient over the relay connection pool, so it works in the
 // iOS sandbox where no ssh binary exists. It is BLOCKING (up to ~25s), so the
 // caller must run it off its UI thread (a background isolate on the Dart side).
 // keyPEM is the caller's OpenSSH/PEM Ed25519 private key; relayHostKey is the
@@ -305,7 +305,7 @@ func tunn_debug_log_clear() *C.char {
 
 // tunn_netiface_set installs a platform-supplied network interface snapshot
 // (JSON array of {name, addrs, is_default, is_up, is_loopback,
-// is_point_to_point}) for internal/netiface on platforms where Go's
+// is_point_to_point}) for internal/x/netiface on platforms where Go's
 // net.Interfaces() is blocked by SELinux (Android 11+). Passing NULL, "", or
 // "null" clears the snapshot back to OS enumeration. Returns {"ok":true} or
 // {"error":"..."}. The caller owns the returned string and frees it with

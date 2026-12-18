@@ -39,7 +39,7 @@ type liveStatus struct {
 func statusFilePath(state string) string { return filepath.Join(state, "daemon.json") }
 
 // statusWriter owns $state/daemon.json: it serializes writers (the Run loop and
-// the directLink's NAT/candidate refresh goroutine), and every write is
+// the listener's NAT/candidate refresh goroutine), and every write is
 // atomic — a temp file in the state dir renamed over daemon.json — so a reader
 // never observes a half-written file. Every write is best-effort: a failure
 // (e.g. a read-only state dir) is dropped, never propagated, so the status file

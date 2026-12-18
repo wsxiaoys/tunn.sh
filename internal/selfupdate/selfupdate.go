@@ -1,6 +1,6 @@
 // Package selfupdate implements the shared binary self-update primitives used
 // by both the node daemon (internal/node) and the caller-side background sync
-// (internal/dial).
+// (internal/clientsync).
 package selfupdate
 
 import (

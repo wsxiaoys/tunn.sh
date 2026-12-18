@@ -5,7 +5,7 @@ import (
 	"net/netip"
 	"strings"
 
-	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/x/netiface"
 )
 
 type netifaceEntryJSON struct {
@@ -18,7 +18,7 @@ type netifaceEntryJSON struct {
 }
 
 // netifaceSet installs or clears the platform-supplied network interface
-// snapshot in internal/netiface (used on Android 11+ where Go's
+// snapshot in internal/x/netiface (used on Android 11+ where Go's
 // net.Interfaces() fails with SELinux EACCES). An empty string or "null" clears
 // the snapshot back to OS enumeration. Returns {"ok":true} or {"error":"..."}.
 func netifaceSet(rawJSON string) string {

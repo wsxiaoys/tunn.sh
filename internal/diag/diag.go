@@ -1,6 +1,6 @@
 // Package diag is the wire protocol for a tunn.sh diagnostic stream: a
 // transport-agnostic echo-ping and bounded bandwidth session that the node
-// serves identically over a direct QUIC leg (proto.DirectFlagDiag), a
+// serves identically over a direct QUIC leg (link.DirectFlagDiag), a
 // peer-relay leg (spliced through R), and the central relay (proto.StreamDiag).
 // One handler on the node therefore gives uniform continuous RTT/jitter and
 // throughput measurement across every route, with no route-specific diag code.
@@ -35,7 +35,20 @@ const (
 	DefaultPhase = 2 * time.Second
 	// MaxPayload bounds one frame's payload: a ping's data or a data chunk.
 	MaxPayload = 64 << 10
+	// ResolveTimeout bounds the resolve metadata lookup.
+	ResolveTimeout = 8 * time.Second
 )
+
+// Stream is a live central-relay diagnostic stream. It is a half-closable
+// duplex byte pipe, plus Reason, which reports any transport diagnostic (the
+// relay's stderr) once the session has ended — the node's client being too old
+// for StreamDiag surfaces there, so `tunn ping` can report it instead of a
+// bare timeout.
+type Stream interface {
+	io.ReadWriteCloser
+	CloseWrite() error
+	Reason() string
+}
 
 // Frame types.
 const (

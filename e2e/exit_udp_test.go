@@ -16,11 +16,12 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	tunndial "tunn.sh/internal/dial"
+	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/node"
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/server"
+	"tunn.sh/internal/x/link"
+	tunndial "tunn.sh/internal/x/link/dial"
 )
 
 type e2eRedirectUDPConn struct {
@@ -126,29 +127,29 @@ func waitE2EActiveUDPSessions(t *testing.T, srv *exit.Server, want int) {
 // unreachable direct candidate (simulating symmetric NAT), allowing tests to
 // verify DialExitQUIC refuses to fall back to the in-room peer-relay node.
 type forcePeerRelayTransport struct {
-	inner       tunndial.RelayTransport
+	inner       link.RelayTransport
 	deadPort    int
 	relayCalled atomic.Bool
 }
 
 type deadPunch struct {
-	inner    tunndial.RelayPunch
+	inner    link.RelayPunch
 	deadPort int
 }
 
-func (p *deadPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
-	req.Candidates = []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: p.deadPort}}
+func (p *deadPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
+	req.Candidates = []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: p.deadPort}}
 	resp, err := p.inner.Exchange(req)
 	if err != nil {
 		return resp, err
 	}
-	resp.Candidates = []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: p.deadPort}}
+	resp.Candidates = []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: p.deadPort}}
 	return resp, nil
 }
 
 func (p *deadPunch) Close() error { return p.inner.Close() }
 
-func (f *forcePeerRelayTransport) StartPunch(ctx context.Context) (tunndial.RelayPunch, error) {
+func (f *forcePeerRelayTransport) StartPunch(ctx context.Context) (link.RelayPunch, error) {
 	p, err := f.inner.StartPunch(ctx)
 	if err != nil {
 		return nil, err
@@ -156,12 +157,12 @@ func (f *forcePeerRelayTransport) StartPunch(ctx context.Context) (tunndial.Rela
 	return &deadPunch{inner: p, deadPort: f.deadPort}, nil
 }
 
-func (f *forcePeerRelayTransport) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+func (f *forcePeerRelayTransport) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
 	f.relayCalled.Store(true)
 	return f.inner.Relay(ctx, req)
 }
 
-func (f *forcePeerRelayTransport) DialRelay(ctx context.Context) (tunndial.Duplex, error) {
+func (f *forcePeerRelayTransport) DialRelay(ctx context.Context) (link.Duplex, error) {
 	return f.inner.DialRelay(ctx)
 }
 
@@ -190,9 +191,9 @@ func TestExitUDPDirect(t *testing.T) {
 	m.startExitRoomNode(t, target, exitSrv)
 
 	callerSigner := loadSSHSigner(t, m.adminKey)
-	pool := &tunndial.RelayPool{}
+	pool := &relayssh.RelayPool{}
 	defer pool.Close()
-	rc := tunndial.NewRelayClient(tunndial.RelayClientConfig{
+	rc := relayssh.NewRelayClient(relayssh.RelayClientConfig{
 		Relay:  fmt.Sprintf("127.0.0.1:%d", m.holderPort),
 		User:   "admin",
 		Target: "exit-direct.tunn",
@@ -299,9 +300,9 @@ func TestExitNoPeerRelayFallback(t *testing.T) {
 	_ = deadPC.Close()
 
 	callerSigner := loadSSHSigner(t, m.adminKey)
-	pool := &tunndial.RelayPool{}
+	pool := &relayssh.RelayPool{}
 	defer pool.Close()
-	rc := tunndial.NewRelayClient(tunndial.RelayClientConfig{
+	rc := relayssh.NewRelayClient(relayssh.RelayClientConfig{
 		Relay:  fmt.Sprintf("127.0.0.1:%d", m.holderPort),
 		User:   "admin",
 		Target: "exit-target.tunn",
@@ -371,14 +372,14 @@ func TestExitStreamRelayGating(t *testing.T) {
 	m.startExitRoomNodeWithNoRelay(t, noRelayNode, exitSrv, true)
 
 	callerSigner := loadSSHSigner(t, m.adminKey)
-	pool := &tunndial.RelayPool{}
+	pool := &relayssh.RelayPool{}
 	defer pool.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	// 1. info --json reports "relay": true for the default node and omits relay for the NoRelay node.
-	rawInfo, err := tunndial.RelayExec(ctx, tunndial.RelayClientConfig{
+	rawInfo, err := relayssh.RelayExec(ctx, relayssh.RelayClientConfig{
 		Relay:  fmt.Sprintf("127.0.0.1:%d", m.holderPort),
 		User:   "admin",
 		Signer: callerSigner,
@@ -417,7 +418,7 @@ func TestExitStreamRelayGating(t *testing.T) {
 	}
 
 	// 2. NoRelay node refuses DirectALPNExit at the TLS handshake.
-	rcOff := tunndial.NewRelayClient(tunndial.RelayClientConfig{
+	rcOff := relayssh.NewRelayClient(relayssh.RelayClientConfig{
 		Relay:  fmt.Sprintf("127.0.0.1:%d", m.holderPort),
 		User:   "admin",
 		Target: "exit-off.tunn",
@@ -436,7 +437,7 @@ func TestExitStreamRelayGating(t *testing.T) {
 	}
 
 	// 3. Default node (NoRelay=false) passes authenticated TCP echo e2e.
-	rcOn := tunndial.NewRelayClient(tunndial.RelayClientConfig{
+	rcOn := relayssh.NewRelayClient(relayssh.RelayClientConfig{
 		Relay:  fmt.Sprintf("127.0.0.1:%d", m.holderPort),
 		User:   "admin",
 		Target: "exit-on.tunn",

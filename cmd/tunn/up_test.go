@@ -28,13 +28,13 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/prefs"
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
+	"tunn.sh/internal/x/link"
 )
 
 // saveUpSeams restores every up test seam on cleanup, so a test can swap the
@@ -433,7 +433,7 @@ func TestDownIdempotent(t *testing.T) {
 func startTestUpServer(t *testing.T, foreground bool, onShutdown ...func()) (addr string, cancel context.CancelFunc, done <-chan int, signalStarts *atomic.Int32) {
 	t.Helper()
 	signalStarts = &atomic.Int32{}
-	upRunSignal = func(ctx context.Context, cfg dialcli.SignalProxyConfig) error {
+	upRunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
 		signalStarts.Add(1)
 		<-ctx.Done()
 		return ctx.Err()
@@ -992,7 +992,7 @@ func TestUpRestoresPACOnSIGINTAndSIGTERM(t *testing.T) {
 				restored.Add(1)
 				return []string{"Wi-Fi"}, nil, nil
 			}
-			upRunSignal = func(ctx context.Context, cfg dialcli.SignalProxyConfig) error {
+			upRunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
 				<-ctx.Done()
 				return ctx.Err()
 			}
@@ -1279,7 +1279,7 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 
 	saveUpSeams(t)
 	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
-	// upRunSignal stays the real dialcli.RunSignalProxyPersistent.
+	// upRunSignal stays the real cli.RunSignalProxyPersistent.
 
 	ctx, cancel := context.WithCancel(context.Background())
 	logBuf := &syncBuffer{}
@@ -1332,15 +1332,15 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	}
 
 	// Exercise the real `tunn dial` caller path: a signaling request through
-	// dialcli.Transport must reuse `_up`'s socket and complete end-to-end.
-	tr := dialcli.NewTransport(dialcli.TransportConfig{
+	// cli.Transport must reuse `_up`'s socket and complete end-to-end.
+	tr := cli.NewTransport(cli.TransportConfig{
 		Relay:  relay,
 		Target: "peer",
 		SSH:    []string{script},
 	})
 	rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer rcancel()
-	resp, err := tr.Relay(rctx, proto.RelayReq{})
+	resp, err := tr.Relay(rctx, link.RelayReq{})
 	if err != nil {
 		t.Fatalf("dialcli Relay over _up signal socket failed: %v", err)
 	}
@@ -1362,12 +1362,12 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	// After teardown, the `tunn dial` caller path must fall back to attempting
 	// to spawn an ephemeral `tunn _signal` (which fails here in defaultSignalExec
 	// because the test binary is not named `tunn`).
-	if err := dialcli.WarmSignal(rctx, relay); err == nil {
+	if err := cli.WarmSignal(rctx, relay); err == nil {
 		t.Fatal("WarmSignal succeeded after teardown; expected fallback spawn attempt")
 	} else if !strings.Contains(err.Error(), "not the tunn client binary") {
 		t.Fatalf("WarmSignal after teardown err = %v, want fallback spawn error", err)
 	}
-	if _, err := tr.Relay(rctx, proto.RelayReq{}); err == nil {
+	if _, err := tr.Relay(rctx, link.RelayReq{}); err == nil {
 		t.Fatal("dialcli Relay succeeded after teardown; expected fallback spawn attempt")
 	} else if !strings.Contains(err.Error(), "not the tunn client binary") {
 		t.Fatalf("dialcli Relay after teardown err = %v, want fallback spawn error", err)
@@ -1375,7 +1375,7 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 }
 
 // waitForUpSignalSocket polls until a persistent signal-*.sock in dir is bound
-// and accepts a Unix connection, without invoking dialcli.WarmSignal.
+// and accepts a Unix connection, without invoking cli.WarmSignal.
 func waitForUpSignalSocket(t *testing.T, dir string, logBuf *syncBuffer) {
 	t.Helper()
 	glob := filepath.Join(dir, "signal-*.sock")
@@ -1419,7 +1419,7 @@ func TestUpDaemonLogFlag(t *testing.T) {
 	detached := 0
 	upDetachConsole = func() { detached++ }
 	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
-	upRunSignal = func(ctx context.Context, cfg dialcli.SignalProxyConfig) error {
+	upRunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
 		return nil // clean exit triggers immediate return from serveUp
 	}
 
@@ -1449,7 +1449,7 @@ func TestUpDaemonLogFlag(t *testing.T) {
 	}
 
 	// Verify that a signal error is also captured in the log file.
-	upRunSignal = func(ctx context.Context, cfg dialcli.SignalProxyConfig) error {
+	upRunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
 		return errors.New("boom")
 	}
 	if code := runUpDaemon([]string{"--port", port, "--log", logPath}, &errb); code != exitErr {

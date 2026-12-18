@@ -19,7 +19,8 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/redisretry"
 	"tunn.sh/internal/store"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/stun"
 )
 
 // redisFleet is several edges sharing one Redis: the rooms (the redis
@@ -244,7 +245,7 @@ func TestRedisLeaseCandidatesRefresh(t *testing.T) {
 	}
 	n := connectHello(t, a, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
 		Streams: []string{proto.StreamSSH},
-		Candidates: []proto.Candidate{
+		Candidates: []link.Candidate{
 			{Type: "host", Host: "192.168.1.20", Port: 2222},
 			{Type: "host", Host: "127.0.0.1", Port: 2222}, // sanitized away
 		}})
@@ -254,7 +255,7 @@ func TestRedisLeaseCandidatesRefresh(t *testing.T) {
 	})
 
 	l, ok := leaseOf(t, b, key)
-	if !ok || len(l.Candidates) != 1 || l.Candidates[0] != (proto.Candidate{Type: "host", Host: "192.168.1.20", Port: 2222}) {
+	if !ok || len(l.Candidates) != 1 || l.Candidates[0] != (link.Candidate{Type: "host", Host: "192.168.1.20", Port: 2222}) {
 		t.Fatalf("b's lease candidates = %+v", l.Candidates)
 	}
 
@@ -275,14 +276,14 @@ func TestRedisLeaseCandidatesRefresh(t *testing.T) {
 		t.Fatalf("a's initial candidates = %+v", got)
 	}
 
-	if err := n.ctrl.Send(proto.Msg{Type: proto.TypeCandidates, Candidates: []proto.Candidate{
+	if err := n.ctrl.Send(proto.Msg{Type: proto.TypeCandidates, Candidates: []link.Candidate{
 		{Type: "srflx", Host: "203.0.113.7", Port: 40000},
 	}}); err != nil {
 		t.Fatal(err)
 	}
 
 	// A reads the refreshed set off the live node; B reads it off the lease.
-	want := proto.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
+	want := link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
 	waitFor(t, "a's node candidates refreshed", func() bool {
 		tg, err := a.Resolve(f.admin, "gpu.tunn")
 		return err == nil && tg.node != nil && len(tg.Candidates()) == 1 && tg.Candidates()[0] == want

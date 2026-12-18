@@ -10,22 +10,22 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"tunn.sh/internal/dial"
-	"tunn.sh/internal/dialbridge"
+	"tunn.sh/internal/device/bridge"
+	"tunn.sh/internal/x/link"
 )
 
 // dialSession is the minimal interface dialSessions needs from
-// *dialbridge.Session, allowing unit tests to swap dialStartSession.
+// *bridge.Session, allowing unit tests to swap dialStartSession.
 type dialSession interface {
 	Write(p []byte) error
 	Probe()
 	Close() error
 }
 
-// dialStartSession starts one in-process dialbridge.Session; tests can swap it
+// dialStartSession starts one in-process bridge.Session; tests can swap it
 // to exercise the C-API framing and lifecycle without dialing a network.
-var dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
-	return dialbridge.Start(cfg)
+var dialStartSession = func(cfg bridge.Config) (dialSession, error) {
+	return bridge.Start(cfg)
 }
 
 // dialBeforeOnLinkLock is an optional test hook called right before OnLink
@@ -74,14 +74,14 @@ func dialStart(
 	var (
 		statusMu     sync.Mutex
 		statusClosed bool
-		curRoute     dial.Route
+		curRoute     link.Route
 		hasRoute     bool
 		curLink      bool
 		hasLink      bool
-		curReconnect dial.ReconnectStatus
+		curReconnect link.ReconnectStatus
 	)
 
-	sess, err := dialStartSession(dialbridge.Config{
+	sess, err := dialStartSession(bridge.Config{
 		Relay:      cfg.Relay,
 		User:       cfg.User,
 		Target:     target,
@@ -89,6 +89,7 @@ func dialStart(
 		Signer:     cfg.Signer,
 		HostKey:    cfg.HostKey,
 		HostKeyPin: cfg.HostKeyPin,
+		Cache:      libtunnCache,
 		Log:        appDebugLog.writerFor(target),
 		OnData: func(chunk []byte) bool {
 			if entry.stopped.Load() {
@@ -99,7 +100,7 @@ func dialStart(
 			}
 			return postBytes(chunk)
 		},
-		OnRoute: func(rt dial.Route) {
+		OnRoute: func(rt link.Route) {
 			statusMu.Lock()
 			defer statusMu.Unlock()
 			if statusClosed || entry.stopped.Load() {
@@ -123,13 +124,13 @@ func dialStart(
 			curLink = up
 			hasLink = true
 			if up {
-				curReconnect = dial.ReconnectStatus{}
+				curReconnect = link.ReconnectStatus{}
 			}
 			if postString != nil {
 				postString(dialStatusEventJSON(curRoute, hasRoute, curLink, hasLink, curReconnect))
 			}
 		},
-		OnReconnect: func(st dial.ReconnectStatus) {
+		OnReconnect: func(st link.ReconnectStatus) {
 			statusMu.Lock()
 			defer statusMu.Unlock()
 			if statusClosed || entry.stopped.Load() {
@@ -192,7 +193,7 @@ func dialWrite(id uint64, data []byte) int32 {
 	if err == nil {
 		return 0
 	}
-	if errors.Is(err, dialbridge.ErrWriteBufferFull) {
+	if errors.Is(err, bridge.ErrWriteBufferFull) {
 		return -2
 	}
 	return -1
@@ -243,7 +244,7 @@ func dialStop(id uint64) {
 //
 //	{"event":"status","state":"ready","route":"direct","rtt_ms":12,"link":"up"}
 //	{"event":"status","state":"pending","link":"up"}
-func dialStatusEventJSON(rt dial.Route, hasRoute, linkUp, hasLink bool, reconnect dial.ReconnectStatus) string {
+func dialStatusEventJSON(rt link.Route, hasRoute, linkUp, hasLink bool, reconnect link.ReconnectStatus) string {
 	out := map[string]any{
 		"event": "status",
 	}
@@ -271,7 +272,7 @@ func dialStatusEventJSON(rt dial.Route, hasRoute, linkUp, hasLink bool, reconnec
 	return jsonString(out)
 }
 
-// dialClosedEventJSON renders a pushed close event when dial.Run terminates:
+// dialClosedEventJSON renders a pushed close event when dial.Dial / the bridge session terminates:
 //
 //	{"event":"closed"}                 clean close or context cancellation
 //	{"event":"closed","error":"..."}   non-cancellation failure

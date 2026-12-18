@@ -8,6 +8,7 @@ import (
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // resolveOutput is the one JSON line `resolve` prints: the node's name, its
@@ -62,7 +63,7 @@ func (s *Server) resolveInfo(key, arg string) (resolveOutput, error) {
 	s.metrics.IncSignal("resolve", "ok")
 	cands := t.Candidates()
 	if cands == nil {
-		cands = []proto.Candidate{}
+		cands = []link.Candidate{}
 	}
 	out := resolveOutput{
 		Name:       name,

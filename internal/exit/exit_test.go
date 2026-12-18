@@ -23,8 +23,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 func testQUICPair(t *testing.T, srv *Server, optsFn func(hostPub ed25519.PublicKey) ServeOptions) (*quic.Conn, ed25519.PublicKey, func()) {
@@ -49,13 +48,13 @@ func testQUICPair(t *testing.T, srv *Server, optsFn func(hostPub ed25519.PublicK
 	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: hostPriv}
 	srvTLS := &tls.Config{
 		Certificates:           []tls.Certificate{cert},
-		NextProtos:             []string{proto.DirectALPNExit},
+		NextProtos:             []string{link.DirectALPNExit},
 		MinVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
 	}
 	cliTLS := &tls.Config{
 		InsecureSkipVerify:     true,
-		NextProtos:             []string{proto.DirectALPNExit},
+		NextProtos:             []string{link.DirectALPNExit},
 		MinVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
 	}
@@ -494,7 +493,7 @@ func TestCtxCancelWithoutDeadline(t *testing.T) {
 		defer str.Close()
 		ln, err := str.Listen(&tls.Config{
 			Certificates:           []tls.Certificate{cert},
-			NextProtos:             []string{proto.DirectALPNExit},
+			NextProtos:             []string{link.DirectALPNExit},
 			MinVersion:             tls.VersionTLS13,
 			SessionTicketsDisabled: true,
 		}, &quic.Config{EnableDatagrams: true})
@@ -532,7 +531,7 @@ func TestCtxCancelWithoutDeadline(t *testing.T) {
 		defer dcancel()
 		cc, err := ctr.Dial(dctx, spc.LocalAddr(), &tls.Config{
 			InsecureSkipVerify:     true,
-			NextProtos:             []string{proto.DirectALPNExit},
+			NextProtos:             []string{link.DirectALPNExit},
 			MinVersion:             tls.VersionTLS13,
 			SessionTicketsDisabled: true,
 		}, &quic.Config{EnableDatagrams: true})

@@ -22,9 +22,10 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/dial"
-	"tunn.sh/internal/dialbridge"
-	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/device/bridge"
+	"tunn.sh/internal/device/relayssh"
+	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/netiface"
 )
 
 // These tests pin the JSON contract the Swift and Dart sides bind to. They call
@@ -135,10 +136,10 @@ func TestDialStartBadInputs(t *testing.T) {
 // an optional error.
 func TestDialStatusEventJSON(t *testing.T) {
 	t.Parallel()
-	rt := dial.Route{Kind: "direct", RTT: 12 * time.Millisecond}
+	rt := link.Route{Kind: "direct", RTT: 12 * time.Millisecond}
 
-	up := decodeReply(t, dialStatusEventJSON(rt, true, true, true, dial.ReconnectStatus{}))
-	down := decodeReply(t, dialStatusEventJSON(rt, true, false, true, dial.ReconnectStatus{}))
+	up := decodeReply(t, dialStatusEventJSON(rt, true, true, true, link.ReconnectStatus{}))
+	down := decodeReply(t, dialStatusEventJSON(rt, true, false, true, link.ReconnectStatus{}))
 	if up["event"] != "status" || down["event"] != "status" {
 		t.Fatalf("status event missing event:\"status\": up=%v down=%v", up, down)
 	}
@@ -165,17 +166,17 @@ func TestDialStatusEventJSON(t *testing.T) {
 			"event": "status", "state": "ready", "route": "relay", "rtt_ms": float64(0),
 		},
 	}
-	got := decodeReply(t, dialStatusEventJSON(dial.Route{}, false, true, true, dial.ReconnectStatus{}))
+	got := decodeReply(t, dialStatusEventJSON(link.Route{}, false, true, true, link.ReconnectStatus{}))
 	if !sameReply(got, cases["pending with a live link"]) {
 		t.Fatalf("pending reply = %v, want %v", got, cases["pending with a live link"])
 	}
-	got = decodeReply(t, dialStatusEventJSON(dial.Route{Kind: "relay"}, true, false, false, dial.ReconnectStatus{}))
+	got = decodeReply(t, dialStatusEventJSON(link.Route{Kind: "relay"}, true, false, false, link.ReconnectStatus{}))
 	if !sameReply(got, cases["route known, link unknown"]) {
 		t.Fatalf("unknown-link reply = %v, want %v", got, cases["route known, link unknown"])
 	}
 
 	// Reconnect diagnostics appear only when link is down and Phase is non-empty.
-	reconn := dial.ReconnectStatus{Phase: "backoff", Attempt: 2, LastErr: "dial tcp: timeout"}
+	reconn := link.ReconnectStatus{Phase: "backoff", Attempt: 2, LastErr: "dial tcp: timeout"}
 	gotDown := decodeReply(t, dialStatusEventJSON(rt, true, false, true, reconn))
 	wantDown := map[string]any{
 		"event":             "status",
@@ -190,7 +191,7 @@ func TestDialStatusEventJSON(t *testing.T) {
 	if !sameReply(gotDown, wantDown) {
 		t.Fatalf("down+reconnect reply = %v, want %v", gotDown, wantDown)
 	}
-	gotDownNoErr := decodeReply(t, dialStatusEventJSON(rt, true, false, true, dial.ReconnectStatus{Phase: "dial", Attempt: 1}))
+	gotDownNoErr := decodeReply(t, dialStatusEventJSON(rt, true, false, true, link.ReconnectStatus{Phase: "dial", Attempt: 1}))
 	if _, hasErr := gotDownNoErr["reconnect_error"]; hasErr {
 		t.Fatalf("unexpected reconnect_error when LastErr is empty: %v", gotDownNoErr)
 	}
@@ -224,7 +225,7 @@ type fakeDialSess struct {
 	writeErr error
 	probes   int
 	closed   bool
-	cfg      dialbridge.Config
+	cfg      bridge.Config
 }
 
 func (f *fakeDialSess) Probe() {
@@ -281,7 +282,7 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 	t.Cleanup(func() { dialStartSession = origStart })
 
 	var sess *fakeDialSess
-	dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
+	dialStartSession = func(cfg bridge.Config) (dialSession, error) {
 		sess = &fakeDialSess{cfg: cfg}
 		return sess, nil
 	}
@@ -322,7 +323,7 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 		t.Fatalf("dialWrite(unknown) = %d, want -1", rc)
 	}
 	sess.mu.Lock()
-	sess.writeErr = dialbridge.ErrWriteBufferFull
+	sess.writeErr = bridge.ErrWriteBufferFull
 	sess.mu.Unlock()
 	if rc := dialWrite(id, []byte("overflow")); rc != -2 {
 		t.Fatalf("dialWrite(buffer full) = %d, want -2", rc)
@@ -339,10 +340,10 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 	// Combined status push: OnLink before route -> pending+link; OnRoute -> ready+link; OnLink(false) -> ready+cached route+down;
 	// OnReconnect while down -> includes reconnect_* fields; OnLink(true) -> clears reconnect_* fields; OnReconnect while up -> suppressed.
 	sess.cfg.OnLink(true)
-	sess.cfg.OnRoute(dial.Route{Kind: "direct", RTT: 9 * time.Millisecond})
-	sess.cfg.OnReconnect(dial.ReconnectStatus{Phase: "dial", Attempt: 1}) // suppressed while link is up
+	sess.cfg.OnRoute(link.Route{Kind: "direct", RTT: 9 * time.Millisecond})
+	sess.cfg.OnReconnect(link.ReconnectStatus{Phase: "dial", Attempt: 1}) // suppressed while link is up
 	sess.cfg.OnLink(false)
-	sess.cfg.OnReconnect(dial.ReconnectStatus{Phase: "backoff", Attempt: 2, LastErr: "no route"})
+	sess.cfg.OnReconnect(link.ReconnectStatus{Phase: "backoff", Attempt: 2, LastErr: "no route"})
 	sess.cfg.OnLink(true)
 
 	mu.Lock()
@@ -421,7 +422,7 @@ func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
 	t.Cleanup(func() { dialStartSession = origStart })
 
 	var sess *fakeDialSess
-	dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
+	dialStartSession = func(cfg bridge.Config) (dialSession, error) {
 		sess = &fakeDialSess{cfg: cfg}
 		return sess, nil
 	}
@@ -477,7 +478,7 @@ func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		sess.cfg.OnRoute(dial.Route{Kind: "direct", RTT: 5 * time.Millisecond})
+		sess.cfg.OnRoute(link.Route{Kind: "direct", RTT: 5 * time.Millisecond})
 	}()
 
 	select {
@@ -524,7 +525,7 @@ func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
 		t.Fatalf("close event = %v, want {event:closed}", closeEvt)
 	}
 
-	sess.cfg.OnRoute(dial.Route{Kind: "relay"})
+	sess.cfg.OnRoute(link.Route{Kind: "relay"})
 	sess.cfg.OnLink(false)
 	mu.Lock()
 	countAfterLate := len(events)
@@ -535,7 +536,7 @@ func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
 }
 
 type blockingCloseSess struct {
-	cfg          dialbridge.Config
+	cfg          bridge.Config
 	closeStarted chan struct{}
 	releaseClose chan struct{}
 	closeDone    chan struct{}
@@ -560,7 +561,7 @@ func TestDialStopIsNonBlockingAndAbortsData(t *testing.T) {
 	t.Cleanup(func() { dialStartSession = origStart })
 
 	var sess *blockingCloseSess
-	dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
+	dialStartSession = func(cfg bridge.Config) (dialSession, error) {
 		sess = &blockingCloseSess{
 			cfg:          cfg,
 			closeStarted: make(chan struct{}),
@@ -628,7 +629,7 @@ func TestDialProbeSingleAndAll(t *testing.T) {
 	t.Cleanup(func() { dialStartSession = origStart })
 
 	var created []*fakeDialSess
-	dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
+	dialStartSession = func(cfg bridge.Config) (dialSession, error) {
 		s := &fakeDialSess{cfg: cfg}
 		created = append(created, s)
 		return s, nil
@@ -772,7 +773,7 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 	t.Cleanup(func() { roomWatchRunner = orig })
 
 	cancelled := make(chan struct{}, 1)
-	roomWatchRunner = func(ctx context.Context, _ dial.RelayClientConfig, onLine func([]byte)) error {
+	roomWatchRunner = func(ctx context.Context, _ relayssh.RelayClientConfig, onLine func([]byte)) error {
 		onLine([]byte(`{"room":"r1","self":"me","nodes":[]}`))
 		onLine([]byte(`{"room":"r1","self":"me","nodes":[{"name":"gpu","online":true}]}`))
 		<-ctx.Done()
@@ -828,7 +829,7 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 
 	// Clean server-side stream end (runner emits a line and returns nil without
 	// stopping) must still post an error/EOF message so the client reconnects.
-	roomWatchRunner = func(_ context.Context, _ dial.RelayClientConfig, onLine func([]byte)) error {
+	roomWatchRunner = func(_ context.Context, _ relayssh.RelayClientConfig, onLine func([]byte)) error {
 		onLine([]byte(`{"room":"r1","self":"me","nodes":[]}`))
 		return nil
 	}
@@ -922,7 +923,7 @@ func startTestSSHExecServer(t *testing.T, hostSigner ssh.Signer, onExec func(cmd
 // observed host key on TOFU and matching-pin calls, and rejects a mismatched
 // pin.
 func TestRoomInfoHostKeyPinning(t *testing.T) {
-	t.Cleanup(func() { dial.DefaultRelayPool().Reset() })
+	t.Cleanup(func() { relayssh.DefaultRelayPool().Reset() })
 
 	hostKeyPEM, wantHostKey := testKeyPEM(t)
 	hostSigner, err := ssh.ParsePrivateKey([]byte(hostKeyPEM))
@@ -975,7 +976,7 @@ func TestRoomInfoHostKeyPinning(t *testing.T) {
 // pool, returns {"ok":true,"stdout":"..."} on success, and returns
 // {"ok":false,"error":"..."} on invalid inputs or relay failures.
 func TestRelayExec(t *testing.T) {
-	t.Cleanup(func() { dial.DefaultRelayPool().Reset() })
+	t.Cleanup(func() { relayssh.DefaultRelayPool().Reset() })
 
 	hostKeyPEM, wantHostKey := testKeyPEM(t)
 	hostSigner, err := ssh.ParsePrivateKey([]byte(hostKeyPEM))

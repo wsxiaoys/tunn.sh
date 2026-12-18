@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/server"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/stun"
 )
 
 // pingJSON mirrors dial.PingResult — the shape `tunn ping --json` prints.
@@ -147,7 +147,7 @@ func TestPingLANRelayAndTickets(t *testing.T) {
 	// this asserts the deterministic, meaningful property instead — the verdict
 	// agrees with the measurements it just took. The fixed-ranking cases (direct-lan
 	// wins, relay wins, relay down) are covered deterministically by TestVerdict*
-	// in internal/dial with synthetic RTTs.
+	// in internal/device/ping with synthetic RTTs.
 	t.Run("lan_and_relay", func(t *testing.T) {
 		home := m.callerHome("")
 		pj, res := m.ping(home)

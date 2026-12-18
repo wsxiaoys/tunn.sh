@@ -21,7 +21,7 @@ final class TunnDialStatusEvent extends TunnDialEvent {
   final TunnelRoute? route;
 }
 
-/// Terminal event pushed once after Go's `dial.Run` exits (strictly after the
+/// Terminal event pushed once after Go's `dial.Dial` session exits (strictly after the
 /// final data chunk): `{"event":"closed"}` or `{"event":"closed","error":"..."}`.
 final class TunnDialClosedEvent extends TunnDialEvent {
   const TunnDialClosedEvent({this.error});

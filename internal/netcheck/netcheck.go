@@ -4,7 +4,7 @@
 // endpoint (dual-STUN), the machine's local host candidates, and the round-trip
 // and landing region of the anycast-reached relay edge.
 //
-// It is stdlib-only plus the tiny internal/stun, internal/netiface and
+// It is stdlib-only plus the tiny internal/x/stun, internal/x/netiface and
 // internal/proto packages, so the static `tunn` client stays small. Every
 // step is best-effort and bounded: a blocked UDP path or no network at all
 // still produces a report (with the failures named) and exits cleanly.
@@ -22,12 +22,14 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"time"
 
-	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/netiface"
+	"tunn.sh/internal/x/stun"
 )
 
 // DefaultRelay is the relay `tunn netcheck` probes when none is given.
@@ -135,9 +137,17 @@ func Run(ctx context.Context, cfg Config) Result {
 	}()
 
 	var r Result
+	stunPrimary := cfg.StunPrimary
+	if stunPrimary == "" {
+		stunPrimary = os.Getenv(stun.EnvPrimary)
+	}
+	stunSecondary := cfg.StunSecondary
+	if stunSecondary == "" {
+		stunSecondary = os.Getenv(stun.EnvSecondary)
+	}
 	primary, secondaries := stun.ResolveLegs(stun.LegsConfig{
-		Primary:   cfg.StunPrimary,
-		Secondary: cfg.StunSecondary,
+		Primary:   stunPrimary,
+		Secondary: stunSecondary,
 		RelayHost: relayHost,
 	})
 	r.STUNServer = primary
@@ -358,7 +368,7 @@ func probeHairpin(ctx context.Context, pc net.PacketConn, mapped netip.AddrPort)
 		return nil
 	}
 
-	payload := proto.EncodePunchProbe(proto.PunchKindPing, randomNonce())
+	payload := link.EncodePunchProbe(link.PunchKindPing, randomNonce())
 	if _, err := pc.WriteTo(payload, net.UDPAddrFromAddrPort(mapped)); err != nil {
 		return nil
 	}

@@ -18,6 +18,8 @@ import (
 	"errors"
 	"io"
 	"sync"
+
+	"tunn.sh/internal/x/link"
 )
 
 // Subsystem is the SSH subsystem name the `tunn` client requests.
@@ -66,27 +68,6 @@ const (
 	TypeAlertDismiss = "alert_dismiss"
 	TypeError        = "error" // server → node, fatal; the server hangs up
 )
-
-// Candidate is one way to reach a node directly, as the node reports it in
-// its hello (and refreshes on a "candidates" control message) so that a
-// `tunn`-installed caller can dial it without the relay. Type uses ICE naming:
-// "host" (a local interface address), "srflx" (a server-reflexive, i.e.
-// STUN-discovered, public mapping), and CandidateSRFLXAlt ("srflx-alt", a
-// symmetric caller's secondary dual-STUN mapping so the node can estimate the
-// caller's port stride); "relay" is a later rung. Host is a literal IP address
-// (never a name) and Port the listening socket's port, so a candidate always
-// names the ip:port a peer must reach.
-type Candidate struct {
-	Type string `json:"type"`
-	Host string `json:"host"`
-	Port int    `json:"port"`
-}
-
-// CandidateSRFLXAlt is the Candidate.Type for a symmetric caller's secondary
-// dual-STUN mapping. Paired with the caller's primary "srflx" candidate on the
-// same host, it lets a cone node estimate the caller's NAT port stride and
-// spray a small bounded window around the predicted next port.
-const CandidateSRFLXAlt = "srflx-alt"
 
 // AgentsBlob is an end-to-end encrypted and host-signed agent snapshot carried
 // in TypeAgents and `info --json`. The edge relays and stores it without
@@ -147,9 +128,9 @@ type Msg struct {
 	// initial set; in a "candidates" control message they replace it. Empty
 	// when the node reports none; the server sanitizes them before storing.
 	// Additive: an old node omits it and an old server ignores it.
-	Candidates []Candidate `json:"candidates,omitempty"`
+	Candidates []link.Candidate `json:"candidates,omitempty"`
 	// NAT is the node's NAT classification for its direct socket, from the
-	// internal/stun taxonomy ("cone", "symmetric", "udp-blocked",
+	// internal/x/stun taxonomy ("cone", "symmetric", "udp-blocked",
 	// "stun-timeout", "disabled", "unknown"), so the server and `info` can
 	// say why a node cannot WAN-punch instead of only showing an empty srflx.
 	// Additive and omitempty: an old node omits it (the server shows none)

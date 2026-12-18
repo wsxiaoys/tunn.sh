@@ -17,8 +17,8 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/dial"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/device/relayssh"
+	"tunn.sh/internal/x/link"
 )
 
 // ── test scaffolding ────────────────────────────────────────────────────────
@@ -226,11 +226,11 @@ type fakeTransport struct {
 	dials int
 }
 
-func (f *fakeTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
+func (f *fakeTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return fakePunch{}, nil
 }
 
-func (f *fakeTransport) DialRelay(context.Context) (dial.Duplex, error) {
+func (f *fakeTransport) DialRelay(context.Context) (link.Duplex, error) {
 	f.mu.Lock()
 	f.dials++
 	f.mu.Unlock()
@@ -241,8 +241,8 @@ func (f *fakeTransport) DialRelay(context.Context) (dial.Duplex, error) {
 	return c.(*net.TCPConn), nil
 }
 
-func (f *fakeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "no peer relay available"}, nil
+func (f *fakeTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{Error: "no peer relay available"}, nil
 }
 
 // dials counts the fallback streams opened, i.e. the node dials.
@@ -254,19 +254,19 @@ func (f *fakeTransport) dialsDone() int {
 
 type fakePunch struct{}
 
-func (fakePunch) Exchange(proto.PunchReq) (proto.PunchResp, error) {
-	return proto.PunchResp{OK: false, Error: "no direct link"}, nil
+func (fakePunch) Exchange(link.PunchReq) (link.PunchResp, error) {
+	return link.PunchResp{OK: false, Error: "no direct link"}, nil
 }
 func (fakePunch) Close() error { return nil }
 
 // routeRelay points the dial engine at a fake node through a fake relay, so the
-// package's real dial path (net.Pipe → dial.Run → SSH handshake) runs with no
+// package's real dial path (dial.Dial → SSH handshake) runs with no
 // network.
 func routeRelay(t *testing.T, nodeAddr string) *fakeTransport {
 	t.Helper()
 	ft := &fakeTransport{nodeAddr: nodeAddr}
 	old := newTransport
-	newTransport = func(dial.RelayClientConfig) dial.RelayTransport { return ft }
+	newTransport = func(relayssh.RelayClientConfig) link.RelayTransport { return ft }
 	t.Cleanup(func() { newTransport = old })
 	return ft
 }

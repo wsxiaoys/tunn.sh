@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // signalSession is an ssh.Session whose stdin carries pipelined SignalReq lines
@@ -78,13 +79,13 @@ func serveSlowPunchNode(sess *yamux.Session, delay time.Duration) {
 					st.Close()
 					return
 				}
-				var req proto.PunchReq
+				var req link.PunchReq
 				if err := proto.ReadPunchLine(st, &req); err != nil {
 					st.Close()
 					return
 				}
 				time.Sleep(delay)
-				_ = proto.WritePunchLine(st, proto.PunchResp{OK: true, HostKey: fakeNodeHostKey})
+				_ = proto.WritePunchLine(st, link.PunchResp{OK: true, HostKey: fakeNodeHostKey})
 				st.Close()
 			}(st)
 		}
@@ -109,8 +110,8 @@ func TestCmdSignalMultiplexes(t *testing.T) {
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
 
 	caller := &signalSession{pk: adminPK}
-	punchPayload, _ := json.Marshal(proto.PunchReq{Token: "tok", Version: 1})
-	relayPayload, _ := json.Marshal(proto.RelayReq{})
+	punchPayload, _ := json.Marshal(link.PunchReq{Token: "tok", Version: 1})
+	relayPayload, _ := json.Marshal(link.RelayReq{})
 	caller.writeSignalReq(t, proto.SignalReq{ID: 1, Op: proto.SignalOpPunch, Target: "gpu", Payload: punchPayload})
 	caller.writeSignalReq(t, proto.SignalReq{ID: 2, Op: proto.SignalOpPunch, Target: "gpu", Payload: punchPayload})
 	caller.writeSignalReq(t, proto.SignalReq{ID: 3, Op: proto.SignalOpResolve, Target: "gpu"})
@@ -138,7 +139,7 @@ func TestCmdSignalMultiplexes(t *testing.T) {
 		if r, ok := byID[id]; !ok || !r.OK {
 			t.Fatalf("punch %d response = %+v", id, r)
 		} else {
-			var pr proto.PunchResp
+			var pr link.PunchResp
 			if err := json.Unmarshal(r.Payload, &pr); err != nil || !pr.OK || pr.HostKey != fakeNodeHostKey {
 				t.Fatalf("punch %d payload = %s (%v)", id, r.Payload, err)
 			}
@@ -155,7 +156,7 @@ func TestCmdSignalMultiplexes(t *testing.T) {
 	if r := byID[4]; !r.OK {
 		t.Fatalf("relay response = %+v", r)
 	} else {
-		var rr proto.RelayResp
+		var rr link.RelayResp
 		if err := json.Unmarshal(r.Payload, &rr); err != nil || rr.OK || !strings.Contains(rr.Error, "no peer relay available") {
 			t.Fatalf("relay payload = %s (%v)", r.Payload, err)
 		}
@@ -222,8 +223,8 @@ func TestCmdSignalErrorCodes(t *testing.T) {
 	connectNodeTunnel(t, s, oldKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})
 	waitFor(t, "old online", func() bool { return len(s.Mesh.Online(room)) == 1 })
 
-	punchPayload, _ := json.Marshal(proto.PunchReq{Token: "tok", Version: 1})
-	relayPayload, _ := json.Marshal(proto.RelayReq{})
+	punchPayload, _ := json.Marshal(link.PunchReq{Token: "tok", Version: 1})
+	relayPayload, _ := json.Marshal(link.RelayReq{})
 
 	caller := &signalSession{pk: adminPK}
 	caller.writeSignalReq(t, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "cpu"})
@@ -240,11 +241,11 @@ func TestCmdSignalErrorCodes(t *testing.T) {
 		byID[r.ID] = r
 	}
 	wantCodes := map[uint64]string{
-		1: proto.ErrCodeOffline,
-		2: proto.ErrCodeNotFound,
-		3: proto.ErrCodeBadTarget,
-		4: proto.ErrCodeOffline,
-		5: proto.ErrCodeUnsupported,
+		1: link.ErrCodeOffline,
+		2: link.ErrCodeNotFound,
+		3: link.ErrCodeBadTarget,
+		4: link.ErrCodeOffline,
+		5: link.ErrCodeUnsupported,
 	}
 	for id, want := range wantCodes {
 		r := byID[id]
@@ -255,9 +256,9 @@ func TestCmdSignalErrorCodes(t *testing.T) {
 	if r := byID[6]; !r.OK {
 		t.Fatalf("req 6 (no peer relay): resp = %+v, want OK=true with RelayResp.Code", r)
 	} else {
-		var rr proto.RelayResp
-		if err := json.Unmarshal(r.Payload, &rr); err != nil || rr.OK || rr.Code != proto.ErrCodeNoRelay {
-			t.Errorf("req 6 payload = %s (%v), want RelayResp.Code=%q", r.Payload, err, proto.ErrCodeNoRelay)
+		var rr link.RelayResp
+		if err := json.Unmarshal(r.Payload, &rr); err != nil || rr.OK || rr.Code != link.ErrCodeNoRelay {
+			t.Errorf("req 6 payload = %s (%v), want RelayResp.Code=%q", r.Payload, err, link.ErrCodeNoRelay)
 		}
 	}
 
@@ -271,8 +272,8 @@ func TestCmdSignalErrorCodes(t *testing.T) {
 		t.Fatalf("stranger cmdSignal = %d", code)
 	}
 	for _, r := range stranger.readSignalResps(t) {
-		if r.OK || r.Code != proto.ErrCodeDenied {
-			t.Errorf("stranger req %d: resp = %+v, want OK=false Code=%q", r.ID, r, proto.ErrCodeDenied)
+		if r.OK || r.Code != link.ErrCodeDenied {
+			t.Errorf("stranger req %d: resp = %+v, want OK=false Code=%q", r.ID, r, link.ErrCodeDenied)
 		}
 	}
 
@@ -281,23 +282,23 @@ func TestCmdSignalErrorCodes(t *testing.T) {
 	if code := s.cmdPunch(pSess, []string{"cpu"}); code == 0 {
 		t.Fatal("cmdPunch(cpu) succeeded")
 	}
-	var pr proto.PunchResp
+	var pr link.PunchResp
 	if err := proto.ReadPunchLine(&pSess.out, &pr); err != nil {
 		t.Fatalf("cmdPunch(cpu) stdout did not carry PunchResp: %v", err)
 	}
-	if pr.OK || pr.Code != proto.ErrCodeOffline {
-		t.Errorf("cmdPunch(cpu) PunchResp = %+v, want OK=false Code=%q", pr, proto.ErrCodeOffline)
+	if pr.OK || pr.Code != link.ErrCodeOffline {
+		t.Errorf("cmdPunch(cpu) PunchResp = %+v, want OK=false Code=%q", pr, link.ErrCodeOffline)
 	}
 
 	rSess := &relaySession{pk: strangerPK}
 	if code := s.cmdRelay(rSess, []string{"old"}); code == 0 {
 		t.Fatal("cmdRelay(stranger) succeeded")
 	}
-	var rr proto.RelayResp
+	var rr link.RelayResp
 	if err := proto.ReadRelayLine(&rSess.out, &rr); err != nil {
 		t.Fatalf("cmdRelay(stranger) stdout did not carry RelayResp: %v", err)
 	}
-	if rr.OK || rr.Code != proto.ErrCodeDenied {
-		t.Errorf("cmdRelay(stranger) RelayResp = %+v, want OK=false Code=%q", rr, proto.ErrCodeDenied)
+	if rr.OK || rr.Code != link.ErrCodeDenied {
+		t.Errorf("cmdRelay(stranger) RelayResp = %+v, want OK=false Code=%q", rr, link.ErrCodeDenied)
 	}
 }

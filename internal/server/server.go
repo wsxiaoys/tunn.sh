@@ -41,8 +41,8 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/push"
 	"tunn.sh/internal/store"
-	"tunn.sh/internal/stun"
 	"tunn.sh/internal/tui"
+	"tunn.sh/internal/x/stun"
 )
 
 // Config configures the server.

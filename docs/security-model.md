@@ -119,7 +119,7 @@ flowchart LR
 
 ### Session Resume
 
-- Resumable sessions (`internal/resume`) wrap the inner SSH stream in a
+- Resumable sessions (`internal/x/link/internal/resume`) wrap the inner SSH stream in a
   transport-agnostic, EternalTerminal-style dual-buffer byte stream so SSH
   sequence numbers and MACs survive laptop sleep/wake, network roams, and
   in-place path upgrades (`relay` → `peer-relay` → `direct-wan` / `direct`)
@@ -273,12 +273,12 @@ We prefer to be explicit about where trust still exists today:
 | Security Property | Source Files |
 | --- | --- |
 | Embedded `sshd`, `host_ed25519`, key revocation, loopback-only `-L`, `-R` refusal | [internal/node/sshd.go](../internal/node/sshd.go) |
-| Node QUIC TLS 1.3 cert minted from `host_ed25519`, punch token SNI, 0-RTT ticket rotation | [internal/node/direct_quic.go](../internal/node/direct_quic.go), [internal/node/quic.go](../internal/node/quic.go) |
-| Caller QUIC Ed25519 host-key pinning (`pinTLS`), punch token generation | [internal/dial/util.go](../internal/dial/util.go), [internal/dial/race.go](../internal/dial/race.go) |
-| In-room peer-relay blind QUIC splicing & pairing slots | [internal/node/direct_relay.go](../internal/node/direct_relay.go), [internal/server/relay.go](../internal/server/relay.go) |
+| Node QUIC TLS 1.3 cert minted from `host_ed25519`, punch token SNI, 0-RTT ticket rotation | [internal/x/link/listener/quic.go](../internal/x/link/listener/quic.go), [internal/x/link/quic.go](../internal/x/link/quic.go) |
+| Caller QUIC Ed25519 host-key pinning (`pinTLS`), punch token generation | [internal/x/link/dial/util.go](../internal/x/link/dial/util.go), [internal/x/link/dial/race.go](../internal/x/link/dial/race.go) |
+| In-room peer-relay blind QUIC splicing & pairing slots | [internal/x/link/listener/relay.go](../internal/x/link/listener/relay.go), [internal/server/relay.go](../internal/server/relay.go) |
 | Blind punch signaling & host-key resolution | [internal/server/punch.go](../internal/server/punch.go), [internal/server/resolve.go](../internal/server/resolve.go) |
 | `:443` WebSocket fallback & signed `X-Tunn-Auth` upgrade | [internal/ssh443/ssh443.go](../internal/ssh443/ssh443.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
-| Session resume 1-RTT HMAC-SHA256 reattach & owner revocation | [internal/resume/proto.go](../internal/resume/proto.go), [internal/resume/manager.go](../internal/resume/manager.go) |
+| Session resume 1-RTT HMAC-SHA256 reattach & owner revocation | [internal/x/link/internal/resume/proto.go](../internal/x/link/internal/resume/proto.go), [internal/x/link/internal/resume/manager.go](../internal/x/link/internal/resume/manager.go) |
 | Room roles (`ssh`, `app`, `node`) & membership store | [internal/store/store.go](../internal/store/store.go) |
 | Device pairing (`#fragment` token, challenge signature) & node invite codes | [internal/pair/pair.go](../internal/pair/pair.go), [internal/relayproto/relayproto.go](../internal/relayproto/relayproto.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
 | E2EE push alert sealing (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519 sig) | [internal/node/alert.go](../internal/node/alert.go) |

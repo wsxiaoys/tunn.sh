@@ -11,6 +11,7 @@ import (
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // punchTimeout bounds one punch signaling exchange: a caller that never sends
@@ -187,7 +188,7 @@ func readPunchReq(sess ssh.Session, timeout time.Duration) ([]byte, error) {
 // parsing stderr) and as a human-readable line on stderr.
 func writePunchErr(sess ssh.Session, err error) {
 	msg := fmt.Sprintf("tunn.sh: %v", err)
-	_ = proto.WritePunchLine(sess, proto.PunchResp{
+	_ = proto.WritePunchLine(sess, link.PunchResp{
 		OK:    false,
 		Error: msg,
 		Code:  signalErrorCode(err),

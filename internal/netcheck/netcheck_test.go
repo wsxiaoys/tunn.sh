@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/stun"
 )
 
 // stunResponder starts a scripted STUN server on loopback that answers every
@@ -861,19 +861,19 @@ func TestPortalBlackholeTimeout(t *testing.T) {
 	}
 }
 
-// TestPortalNotOnDialPath pins the HARD constraint: neither internal/dial nor
+// TestPortalNotOnDialPath pins the HARD constraint: neither internal/x/link/dial nor
 // cmd/tunn's connect/dial entrypoints may import internal/netcheck or reference
 // the :80 captive-portal probe.
 func TestPortalNotOnDialPath(t *testing.T) {
 	t.Parallel()
 	var files []string
-	dialEntries, err := os.ReadDir("../../internal/dial")
+	dialEntries, err := os.ReadDir("../../internal/x/link/dial")
 	if err != nil {
-		t.Fatalf("readdir internal/dial: %v", err)
+		t.Fatalf("readdir internal/x/link/dial: %v", err)
 	}
 	for _, e := range dialEntries {
 		if !e.IsDir() && strings.HasSuffix(e.Name(), ".go") && !strings.HasSuffix(e.Name(), "_test.go") {
-			files = append(files, filepath.Join("../../internal/dial", e.Name()))
+			files = append(files, filepath.Join("../../internal/x/link/dial", e.Name()))
 		}
 	}
 	files = append(files, "../../cmd/tunn/connect.go", "../../cmd/tunn/dial.go")

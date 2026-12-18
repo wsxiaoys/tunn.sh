@@ -18,6 +18,7 @@ import (
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/listener"
 )
 
 // errTunnelNetChanged is returned by runOnce when watchTunnel tore the live
@@ -138,7 +139,7 @@ func yamuxConfig() *yamux.Config {
 	return cfg
 }
 
-func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLink, connected *bool, fallback bool) error {
+func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener.Listener, connected *bool, fallback bool) error {
 	cmd := exec.CommandContext(ctx, cfg.SSH[0], sshArgs(cfg, fallback)...)
 	cmd.Stderr = cfg.Log
 	stdin, err := cmd.StdinPipe()
@@ -219,7 +220,7 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLi
 }
 
 // handshake runs the control stream and the accept loop.
-func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *directLink, connected *bool, fallback bool) error {
+func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listener.Listener, connected *bool, fallback bool) error {
 	st, err := sess.OpenStream()
 	if err != nil {
 		return err
@@ -231,9 +232,9 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 		HostKey:    srv.hostKeyString(),
 		Platform:   runtime.GOOS + "/" + runtime.GOARCH,
 		Shell:      cfg.Shell,
-		Streams:    advertisedStreams(direct, cfg.NoRelay, srv.resume != nil),
-		Candidates: direct.candidates(),
-		NAT:        direct.natClass(),
+		Streams:    advertisedStreams(direct, cfg.NoRelay, direct.ResumeEnabled()),
+		Candidates: direct.Candidates(),
+		NAT:        direct.NATClass(),
 		Client:     clientBuild(cfg),
 	}); err != nil {
 		return err
@@ -251,13 +252,13 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	}
 	// From here a STUN-driven srflx change can push a live candidates refresh
 	// on this stream; clear it when the connection ends.
-	direct.setControl(ctrl)
-	defer direct.setControl(nil)
+	srv.setControl(ctrl)
+	defer srv.setControl(nil)
 	// Inject room ID, live-counts opt-in, and authorized recipients BEFORE
 	// attaching the control stream so the initial sealed agent snapshot has
 	// them populated.
 	srv.agents.setRoom(w.Room, w.Name)
-	direct.setRoom(w.Room, w.Name)
+	direct.SetRoom(w.Room, w.Name)
 	srv.agents.setLiveCounts(w.LiveCounts)
 	srv.setKeys(w.AuthorizedKeys)
 	srv.agents.setControl(ctrl)
@@ -268,11 +269,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	// keepalive via statusWriter.updateDirect, so a not-yet-complete first
 	// gather here just shows the port with no NAT class yet.
 	if srv.status != nil {
-		nat, port, cands := "", 0, 0
-		if direct != nil {
-			nat, port = direct.natClass(), direct.port
-			cands = len(direct.candidates())
-		}
+		nat, port, cands := direct.NATClass(), direct.Port(), len(direct.Candidates())
 		srv.status.connected(liveStatus{
 			Room:       w.Room,
 			Node:       w.Name,
@@ -361,16 +358,17 @@ func clientBuild(cfg Config) *proto.ClientBuild {
 // advertisedStreams is the stream-kind set a node puts in its hello: the base
 // kinds it always serves (StreamSSHResume only when resume is enabled; the
 // diagnostic stream always), plus the in-room peer-relay capability when its
-// direct listener is up and it has not opted out (--peer-relay=false). A node
-// without the capability is never picked as R. Resume is advertised exactly when
-// enableResume ran, so the punch's PunchResp.Resume and this set agree.
-func advertisedStreams(direct *directLink, noRelay, resume bool) []string {
+// direct listener has a bound UDP port and it has not opted out
+// (--peer-relay=false). A node without the capability is never picked as R.
+// Resume is advertised exactly when the listener's resume manager is active, so
+// the punch's PunchResp.Resume and this set agree.
+func advertisedStreams(direct *listener.Listener, noRelay, resume bool) []string {
 	streams := []string{proto.StreamSSH}
 	if resume {
 		streams = append(streams, proto.StreamSSHResume)
 	}
 	streams = append(streams, proto.StreamPunch, proto.StreamDiag)
-	if direct != nil && !noRelay {
+	if direct != nil && direct.Port() > 0 && !noRelay {
 		streams = append(streams, proto.StreamRelay)
 	}
 	return streams

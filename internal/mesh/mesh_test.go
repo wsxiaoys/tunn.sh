@@ -18,6 +18,7 @@ import (
 
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
+	"tunn.sh/internal/x/link"
 )
 
 func newKey(t *testing.T) string {
@@ -706,7 +707,7 @@ func TestDropSeenWhileConnectedDoesNotResurrect(t *testing.T) {
 // "host" candidate may be a LAN address.
 func TestCleanCandidates(t *testing.T) {
 	t.Parallel()
-	got := cleanCandidates([]proto.Candidate{
+	got := cleanCandidates([]link.Candidate{
 		{Type: "host", Host: "192.168.1.20", Port: 2222},        // kept: LAN host
 		{Type: "host", Host: "10.0.0.5", Port: 2222},            // kept: LAN host
 		{Type: "host", Host: "fd00::1", Port: 2222},             // kept: ULA host
@@ -732,7 +733,7 @@ func TestCleanCandidates(t *testing.T) {
 		{Type: "host", Host: "192.168.1.20", Port: 70000},       // dropped: port
 		{Type: "host", Host: "192.168.1.20", Port: 2222},        // dropped: duplicate
 	})
-	want := []proto.Candidate{
+	want := []link.Candidate{
 		{Type: "host", Host: "192.168.1.20", Port: 2222},
 		{Type: "host", Host: "10.0.0.5", Port: 2222},
 		{Type: "host", Host: "fd00::1", Port: 2222},
@@ -754,9 +755,9 @@ func TestCleanCandidates(t *testing.T) {
 // resolve response.
 func TestCleanCandidatesCaps(t *testing.T) {
 	t.Parallel()
-	var in []proto.Candidate
+	var in []link.Candidate
 	for i := 0; i < maxCandidates+8; i++ {
-		in = append(in, proto.Candidate{Type: "host", Host: "10.1." + itoa(i/256) + "." + itoa(i%256), Port: 2222})
+		in = append(in, link.Candidate{Type: "host", Host: "10.1." + itoa(i/256) + "." + itoa(i%256), Port: 2222})
 	}
 	if got := cleanCandidates(in); len(got) != maxCandidates {
 		t.Fatalf("cleanCandidates kept %d, want the cap %d", len(got), maxCandidates)
@@ -781,7 +782,7 @@ func TestResolveReadsNodeCandidates(t *testing.T) {
 	f := newFixture(t)
 	connectHello(t, f.m, f.gpu, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
 		Streams: []string{proto.StreamSSH},
-		Candidates: []proto.Candidate{
+		Candidates: []link.Candidate{
 			{Type: "host", Host: "192.168.1.20", Port: 2222},
 			{Type: "host", Host: "127.0.0.1", Port: 2222},
 		}})
@@ -806,7 +807,7 @@ func TestCandidatesRefreshUpdatesNode(t *testing.T) {
 	f := newFixture(t)
 	n := connectHello(t, f.m, f.gpu, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
 		Streams:    []string{proto.StreamSSH, proto.StreamPunch},
-		Candidates: []proto.Candidate{{Type: "host", Host: "192.168.1.20", Port: 2222}}})
+		Candidates: []link.Candidate{{Type: "host", Host: "192.168.1.20", Port: 2222}}})
 	waitOnline(t, f.m, f.room, 1)
 	tg, err := f.m.Resolve(f.admin, "gpu.tunn")
 	if err != nil || tg.node == nil {
@@ -815,14 +816,14 @@ func TestCandidatesRefreshUpdatesNode(t *testing.T) {
 	if got := tg.Candidates(); len(got) != 1 || got[0].Type != "host" {
 		t.Fatalf("initial candidates = %+v", got)
 	}
-	if err := n.ctrl.Send(proto.Msg{Type: proto.TypeCandidates, Candidates: []proto.Candidate{
+	if err := n.ctrl.Send(proto.Msg{Type: proto.TypeCandidates, Candidates: []link.Candidate{
 		{Type: "srflx", Host: "203.0.113.7", Port: 40000},
 		{Type: "host", Host: "192.168.1.20", Port: 2222},
 		{Type: "srflx", Host: "192.168.1.20", Port: 40000}, // private srflx: dropped
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	want := []proto.Candidate{
+	want := []link.Candidate{
 		{Type: "srflx", Host: "203.0.113.7", Port: 40000},
 		{Type: "host", Host: "192.168.1.20", Port: 2222},
 	}

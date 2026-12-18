@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // relayPeer is one online node of a room as a peer-relay pick sees it,
@@ -17,7 +18,7 @@ import (
 type relayPeer struct {
 	Key        string
 	Kinds      []string
-	Candidates []proto.Candidate
+	Candidates []link.Candidate
 	PublicIP   string // observed TCP source IP at the holding edge ("" = unknown)
 	HostKey    string
 	Platform   string
@@ -31,7 +32,7 @@ type RelayPeer struct {
 	Name       string
 	Key        string
 	HostKey    string
-	Candidates []proto.Candidate
+	Candidates []link.Candidate
 }
 
 // relayAnchors is the proximity data a pick ranks a relay against: the
@@ -58,7 +59,7 @@ type relayAnchors struct {
 //
 // It returns nil when the room cannot be read or holds no eligible relay, so a
 // caller can report "no peer relay available" after one round trip.
-func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerCands []proto.Candidate, max int) []RelayPeer {
+func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerCands []link.Candidate, max int) []RelayPeer {
 	if max <= 0 {
 		return nil
 	}
@@ -206,7 +207,7 @@ func regionScore(region, aRegion, bRegion string) int {
 
 // hostAddrs parses a public IP and the host addresses of a candidate set into
 // unmapped IPs, skipping anything unparseable.
-func hostAddrs(publicIP string, cands []proto.Candidate) []netip.Addr {
+func hostAddrs(publicIP string, cands []link.Candidate) []netip.Addr {
 	var out []netip.Addr
 	if publicIP != "" {
 		if ip, err := netip.ParseAddr(publicIP); err == nil {
@@ -222,8 +223,8 @@ func hostAddrs(publicIP string, cands []proto.Candidate) []netip.Addr {
 }
 
 // hasSrflx reports whether a candidate set has a server-reflexive candidate.
-func hasSrflx(cands []proto.Candidate) bool {
-	return slices.ContainsFunc(cands, func(c proto.Candidate) bool { return c.Type == "srflx" })
+func hasSrflx(cands []link.Candidate) bool {
+	return slices.ContainsFunc(cands, func(c link.Candidate) bool { return c.Type == "srflx" })
 }
 
 // directPublic reports whether a node sits on a public IP with no NAT: one of

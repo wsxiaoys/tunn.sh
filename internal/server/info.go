@@ -170,7 +170,7 @@ type infoNode struct {
 	Note       string `json:"note"`
 	Restricted bool   `json:"restricted,omitempty"`
 	HostKey    string `json:"host_key,omitempty"`
-	// NAT is the node's NAT classification (internal/stun taxonomy), so a
+	// NAT is the node's NAT classification (internal/x/stun taxonomy), so a
 	// caller can tell why WAN punching is unavailable. Omitted when the node
 	// reported none (an old node).
 	NAT string `json:"nat,omitempty"`

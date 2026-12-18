@@ -1,0 +1,1041 @@
+package dial
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/netiface"
+	"tunn.sh/internal/x/stun"
+)
+
+// countingStun is a STUN endpoint on loopback that answers every Binding
+// Request with the request's own source address (a normal STUN reply) and counts
+// the requests it received, so a test can assert "no packets were sent to this
+// server". Reporting the source means two counting servers agree on the mapping
+// (a cone), exactly as a public STUN pair would.
+type countingStun struct {
+	addr   *net.UDPAddr
+	reqs   atomic.Int64
+	silent bool // when true, count Binding Requests but never reply
+}
+
+// startCountingStun starts a counting STUN endpoint on 127.0.0.1:port (0 picks
+// a free port).
+func startCountingStun(t *testing.T, port int) *countingStun {
+	t.Helper()
+	return newCountingStun(t, port, false)
+}
+
+// startSilentStun starts a counting STUN endpoint that records every Binding
+// Request but never replies. From the client it is indistinguishable from a
+// drop-only blackhole (the probe is answered by silence), yet the request
+// counter proves deterministically whether it was contacted at all — so a test
+// can assert "this server was skipped" without a wall-clock bound on how long a
+// stall against it would take.
+func startSilentStun(t *testing.T, port int) *countingStun {
+	t.Helper()
+	return newCountingStun(t, port, true)
+}
+
+func newCountingStun(t *testing.T, port int, silent bool) *countingStun {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	cs := &countingStun{addr: pc.LocalAddr().(*net.UDPAddr), silent: silent}
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			msg, err := stun.Decode(buf[:n])
+			if err != nil || msg.Type != stun.BindingRequest {
+				continue
+			}
+			cs.reqs.Add(1)
+			if cs.silent {
+				continue
+			}
+			mapped, err := netip.ParseAddrPort(from.String())
+			if err != nil {
+				continue
+			}
+			_, _ = pc.WriteToUDP(stun.EncodeBindingResponse(msg.TransactionID, mapped), from)
+		}
+	}()
+	return cs
+}
+
+// lyingCountingStun is a STUN endpoint that reports every request's source as a
+// fixed forged mapping (127.0.0.1:<its own listen port>) and counts the requests
+// it received. Two of them report different ports on the same IP, which the
+// dual-STUN probe reads as a symmetric (per-destination) NAT, while the counter
+// proves whether a repeat dial actually re-contacted the server.
+type lyingCountingStun struct {
+	addr *net.UDPAddr
+	reqs atomic.Int64
+}
+
+func startLyingCountingStun(t *testing.T) *lyingCountingStun {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	port := pc.LocalAddr().(*net.UDPAddr).Port
+	ls := &lyingCountingStun{addr: pc.LocalAddr().(*net.UDPAddr)}
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			msg, err := stun.Decode(buf[:n])
+			if err != nil || msg.Type != stun.BindingRequest {
+				continue
+			}
+			ls.reqs.Add(1)
+			mapped := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(port))
+			_, _ = pc.WriteToUDP(stun.EncodeBindingResponse(msg.TransactionID, mapped), from)
+		}
+	}()
+	return ls
+}
+
+// natKey computes the cache key gatherStun uses for a (primary, secondary) STUN
+// pair on the current host, so a test can seed the cache exactly where
+// gatherStun will look. It keys on the normalized *raw* server strings (no DNS
+// resolution), exactly as gatherStun does; secondary may be "" or "off" for
+// "no secondary".
+func natKey(t *testing.T, primary, secondary string) string {
+	t.Helper()
+	norm := func(s string) string {
+		if s == "" || s == "off" {
+			return ""
+		}
+		return strings.ToLower(strings.TrimSpace(s))
+	}
+	return natCacheKey(ifaceFingerprint(), norm(primary), norm(secondary))
+}
+
+// seedNatCache writes entries to store.
+func seedNatCache(t *testing.T, store *memCacheStore, entries map[string]natCacheEntry) {
+	t.Helper()
+	b, err := json.Marshal(natCacheFile{Entries: entries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.setRaw(natCacheNamespace, b)
+}
+
+// newCacheRunner builds a runner with an explicit NAT CacheStore and a bound UDP
+// socket wired to a quic.Transport, the non-QUIC reader running, so gatherStun
+// can STUN against the given servers while consulting the cache.
+func newCacheRunner(t *testing.T, store link.CacheStore, primary, secondary string) *runner {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary, Cache: store}}
+	r.pc = pc
+	r.tr = &quic.Transport{Conn: pc}
+	r.stunCh = make(chan stun.Datagram, 32)
+	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
+	go r.readNonQUIC(ctx, r.tr, r.stunCh, nil, nil, &r.waiter)
+	t.Cleanup(func() {
+		cancel()
+		close(closed)
+		_ = r.tr.Close()
+		_ = pc.Close()
+	})
+	// Wait until readNonQUIC has entered ReadNonQUICPacket so STUN replies
+	// arriving immediately after newCacheRunner returns are not dropped.
+	la := pc.LocalAddr().(*net.UDPAddr)
+	warmCh, unwatch := r.watchPunchCleanup("warmup")
+	func() {
+		defer unwatch()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			_, _ = r.tr.WriteTo(link.EncodePunchProbe(link.PunchKindPing, "warmup"), la)
+			select {
+			case <-warmCh:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		t.Fatal("readNonQUIC did not become ready")
+	}()
+	return r
+}
+
+// gatherNow runs gatherStun with a bounded context and returns the result. The
+// callers assert the contract on the STUN request counters, never on how long
+// the gather took, so no duration is returned.
+func gatherNow(t *testing.T, r *runner) (*link.Candidate, bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return r.gatherStun(ctx)
+}
+
+// A cached "symmetric" entry must NOT short-circuit STUN: a symmetric caller's
+// port-stride pair (p1, p2) is per-socket, so a repeat dial has to re-learn the
+// fresh pair or the node has nothing to predict the caller's next NAT port from
+// and the session falls back to the relay. The re-probe contacts BOTH servers and
+// the caller again advertises the (srflx, srflx-alt) pair. Request counters are
+// the contract — no wall-clock bound.
+func TestNATCacheSymmetricReprobesDualStun(t *testing.T) {
+	path := newMemCacheStore()
+	primary := startLyingCountingStun(t)
+	secondary := startLyingCountingStun(t)
+	seedNatCache(t, path, map[string]natCacheEntry{
+		natKey(t, primary.addr.String(), secondary.addr.String()): {Class: natCacheSymmetric, UpdatedAt: time.Now().UnixNano()},
+	})
+	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
+
+	srflx, symmetric := gatherNow(t, r)
+	if !symmetric {
+		t.Fatalf("gatherStun symmetric = false; want true (the cache must not mask the NAT class)")
+	}
+	if srflx == nil || srflx.Type != "srflx" {
+		t.Fatalf("gatherStun srflx = %+v; want a fresh srflx from the re-probe", srflx)
+	}
+	if primary.reqs.Load() == 0 {
+		t.Fatal("primary was not queried; a symmetric hit must re-probe it")
+	}
+	if secondary.reqs.Load() == 0 {
+		t.Fatal("secondary was not queried; a symmetric hit must re-probe it for the stride pair")
+	}
+	var sawAlt bool
+	for _, c := range r.callerCandidates(srflx, nil) {
+		if c.Type == link.CandidateSRFLXAlt && c.Host == srflx.Host && c.Port != srflx.Port {
+			sawAlt = true
+		}
+	}
+	if !sawAlt {
+		t.Fatalf("callerCandidates(%+v) lacks a %q companion", srflx, link.CandidateSRFLXAlt)
+	}
+}
+
+// A cached "blocked" entry likewise returns (nil, false) with no STUN packets;
+// the zero request counters carry that contract without a wall-clock bound.
+func TestNATCacheBlockedBypassesStun(t *testing.T) {
+	path := newMemCacheStore()
+	primary := startCountingStun(t, 0)
+	secondary := startCountingStun(t, 0)
+	seedNatCache(t, path, map[string]natCacheEntry{
+		natKey(t, primary.addr.String(), secondary.addr.String()): {Class: natCacheBlocked, UpdatedAt: time.Now().UnixNano()},
+	})
+	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
+
+	srflx, symmetric := gatherNow(t, r)
+	if symmetric || srflx != nil {
+		t.Fatalf("gatherStun = (%+v, %v); want (nil, false) from the cache", srflx, symmetric)
+	}
+	if n := primary.reqs.Load() + secondary.reqs.Load(); n != 0 {
+		t.Fatalf("STUN requests = %d; want 0 (cached)", n)
+	}
+}
+
+// A cached "cone" entry queries the primary only and never resolves or contacts
+// the secondary (whether literal IP, resolvable hostname, or unresolvable
+// hostname), yet still returns the new socket's fresh srflx mapping.
+func TestNATCacheConeHit(t *testing.T) {
+	cases := []struct {
+		name      string
+		secondary func(t *testing.T) (addr string, srv *countingStun)
+	}{
+		{
+			name: "literal_ip",
+			secondary: func(t *testing.T) (string, *countingStun) {
+				s := startCountingStun(t, 0)
+				return s.addr.String(), s
+			},
+		},
+		{
+			name: "hostname_localhost",
+			secondary: func(t *testing.T) (string, *countingStun) {
+				s := startCountingStun(t, 0)
+				return net.JoinHostPort("localhost", strconv.Itoa(s.addr.Port)), s
+			},
+		},
+		{
+			name: "unresolvable_hostname",
+			secondary: func(t *testing.T) (string, *countingStun) {
+				return "stun-secondary.invalid:3478", nil
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := newMemCacheStore()
+			primary := startCountingStun(t, 0)
+			secAddr, secondary := tc.secondary(t)
+			seedNatCache(t, path, map[string]natCacheEntry{
+				natKey(t, primary.addr.String(), secAddr): {Class: natCacheCone, UpdatedAt: time.Now().UnixNano()},
+			})
+			r := newCacheRunner(t, path, primary.addr.String(), secAddr)
+
+			srflx, symmetric := gatherNow(t, r)
+			if symmetric || srflx == nil || srflx.Type != "srflx" {
+				t.Fatalf("gatherStun = (%+v, %v); want a fresh srflx from the primary", srflx, symmetric)
+			}
+			if primary.reqs.Load() == 0 {
+				t.Fatal("primary was not queried; a cone hit must still fetch the fresh mapping")
+			}
+			if secondary != nil {
+				if n := secondary.reqs.Load(); n != 0 {
+					t.Fatalf("secondary STUN requests = %d; want 0 (cone hit skips it)", n)
+				}
+			}
+		})
+	}
+}
+
+// A cached "primary_only" entry with a blackholed secondary skips the secondary
+// entirely instead of stalling for stunGatherTimeout waiting on a dead server —
+// the China home-Wi-Fi case. The secondary is a counting endpoint that answers
+// silence (a drop-only blackhole from the client's view), so the test proves
+// "never contacted" from its request counter, with no wall-clock bound.
+func TestNATCachePrimaryOnlySkipsBlackholedSecondary(t *testing.T) {
+	path := newMemCacheStore()
+	primary := startCountingStun(t, 0)
+	blackhole := startSilentStun(t, 0)
+	seedNatCache(t, path, map[string]natCacheEntry{
+		natKey(t, primary.addr.String(), blackhole.addr.String()): {Class: natCachePrimaryOnly, UpdatedAt: time.Now().UnixNano()},
+	})
+	r := newCacheRunner(t, path, primary.addr.String(), blackhole.addr.String())
+
+	srflx, symmetric := gatherNow(t, r)
+	if symmetric || srflx == nil {
+		t.Fatalf("gatherStun = (%+v, %v); want a srflx from the primary only", srflx, symmetric)
+	}
+	if primary.reqs.Load() == 0 {
+		t.Fatal("primary was not queried")
+	}
+	if n := blackhole.reqs.Load(); n != 0 {
+		t.Fatalf("blackholed secondary STUN requests = %d; want 0 (primary_only hit skips it)", n)
+	}
+}
+
+// Changing the interface fingerprint misses the cache: a classification learned
+// on another link never applies here, so the dial probes fresh.
+func TestNATCacheInterfaceFingerprintMiss(t *testing.T) {
+	t.Parallel()
+	path := newMemCacheStore()
+	primary := startCountingStun(t, 0)
+	secondary := startCountingStun(t, 0)
+	p, _ := net.ResolveUDPAddr("udp", primary.addr.String())
+	s, _ := net.ResolveUDPAddr("udp", secondary.addr.String())
+	seedNatCache(t, path, map[string]natCacheEntry{
+		natCacheKey("some-other-network-fingerprint", p.String(), s.String()): {Class: natCacheSymmetric, UpdatedAt: time.Now().UnixNano()},
+	})
+	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
+
+	srflx, symmetric := gatherNow(t, r)
+	if symmetric || srflx == nil {
+		t.Fatalf("gatherStun = (%+v, %v); want a live dual-STUN result (fingerprint miss)", srflx, symmetric)
+	}
+	if primary.reqs.Load() == 0 || secondary.reqs.Load() == 0 {
+		t.Fatalf("both servers must be probed on a fingerprint miss (primary=%d secondary=%d)",
+			primary.reqs.Load(), secondary.reqs.Load())
+	}
+}
+
+// An entry past the 60s TTL is ignored and overwritten by a live probe.
+func TestNATCacheTTLExpiryMiss(t *testing.T) {
+	t.Parallel()
+	path := newMemCacheStore()
+	primary := startCountingStun(t, 0)
+	secondary := startCountingStun(t, 0)
+	seedNatCache(t, path, map[string]natCacheEntry{
+		natKey(t, primary.addr.String(), secondary.addr.String()): {Class: natCacheSymmetric, UpdatedAt: time.Now().Add(-61 * time.Second).UnixNano()},
+	})
+	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
+
+	srflx, symmetric := gatherNow(t, r)
+	if symmetric || srflx == nil {
+		t.Fatalf("gatherStun = (%+v, %v); want a live dual-STUN result (TTL miss)", srflx, symmetric)
+	}
+	if primary.reqs.Load() == 0 || secondary.reqs.Load() == 0 {
+		t.Fatalf("both servers must be probed after TTL expiry (primary=%d secondary=%d)",
+			primary.reqs.Load(), secondary.reqs.Load())
+	}
+}
+
+// DisableNATCache disables reads: a seeded entry is ignored and the dial
+// probes live.
+func TestNATCacheEnvFalseDisablesReads(t *testing.T) {
+	t.Parallel()
+	store := newMemCacheStore()
+	primary := startCountingStun(t, 0)
+	secondary := startCountingStun(t, 0)
+	seedNatCache(t, store, map[string]natCacheEntry{
+		natKey(t, primary.addr.String(), secondary.addr.String()): {Class: natCacheSymmetric, UpdatedAt: time.Now().UnixNano()},
+	})
+	r := newCacheRunner(t, store, primary.addr.String(), secondary.addr.String())
+	r.cfg.DisableNATCache = true
+
+	_, symmetric := gatherNow(t, r)
+	if symmetric {
+		t.Fatal("a seeded symmetric entry was honored with DisableNATCache=true")
+	}
+	if primary.reqs.Load() == 0 {
+		t.Fatal("the primary was not probed with DisableNATCache=true")
+	}
+}
+
+// DisableNATCache disables writes: no cache blob is written even after a probe.
+func TestNATCacheEnvFalseDisablesWrites(t *testing.T) {
+	t.Parallel()
+	store := newMemCacheStore()
+	primary := startCountingStun(t, 0)
+	secondary := startCountingStun(t, 0)
+	r := newCacheRunner(t, store, primary.addr.String(), secondary.addr.String())
+	r.cfg.DisableNATCache = true
+
+	if _, _ = gatherNow(t, r); primary.reqs.Load() == 0 {
+		t.Fatal("the primary was not probed")
+	}
+	if b, err := store.Load(natCacheNamespace); err != nil || b != nil {
+		t.Fatalf("cache blob exists after a probe with DisableNATCache=true: %q (err=%v)", b, err)
+	}
+}
+
+// A corrupt cache blob degrades to an uncached probe: gatherStun never fails on
+// bad cache bytes.
+func TestNATCacheCorruptFileDegrades(t *testing.T) {
+	t.Parallel()
+	store := newMemCacheStore()
+	store.setRaw(natCacheNamespace, []byte("not json {{{"))
+	primary := startCountingStun(t, 0)
+	secondary := startCountingStun(t, 0)
+	r := newCacheRunner(t, store, primary.addr.String(), secondary.addr.String())
+
+	srflx, symmetric := gatherNow(t, r)
+	if symmetric || srflx == nil {
+		t.Fatalf("gatherStun = (%+v, %v); want a live result despite the corrupt cache", srflx, symmetric)
+	}
+	if primary.reqs.Load() == 0 || secondary.reqs.Load() == 0 {
+		t.Fatalf("both servers must be probed with a corrupt cache (primary=%d secondary=%d)",
+			primary.reqs.Load(), secondary.reqs.Load())
+	}
+}
+
+// tunn ping must probe live ground truth, never the dial NAT cache: a seeded
+// "symmetric" entry in the shared cache is ignored and the caller's NAT is
+// reported from the live STUN exchange.
+func TestPingIgnoresNATCache(t *testing.T) {
+	t.Parallel()
+	primary := startCountingStun(t, 0)
+	store := newMemCacheStore()
+	seedNatCache(t, store, map[string]natCacheEntry{
+		natKey(t, primary.addr.String(), ""): {Class: natCacheSymmetric, UpdatedAt: time.Now().UnixNano()},
+	})
+
+	p := NewProber(ProberConfig{
+		StunPrimary:   primary.addr.String(),
+		StunSecondary: "off",
+		Cache:         store,
+		NewSocket:     func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
+	})
+	if err := p.Init(context.Background()); err != nil {
+		t.Fatalf("Prober.Init: %v", err)
+	}
+	defer p.Close()
+	callerNAT, _, _ := p.GatherNAT(context.Background())
+	if callerNAT == stun.NATSymmetric {
+		t.Fatal("prober reported the cached symmetric NAT instead of probing live")
+	}
+	if primary.reqs.Load() == 0 {
+		t.Fatal("prober did not probe the STUN server live")
+	}
+}
+
+// ── natcache unit tests ──────────────────────────────────────────────────────
+
+// put/get round-trips through the file, and a stale entry is dropped.
+func TestNatCachePutGetTTL(t *testing.T) {
+	t.Parallel()
+	c := &natCache{store: newMemCacheStore()}
+	c.put("k", natCacheCone)
+	now := time.Now()
+	if e, ok := c.get("k", now); !ok || e.Class != natCacheCone {
+		t.Fatalf("get after put = (%+v, %v); want the cone entry", e, ok)
+	}
+	if _, ok := c.get("k", now.Add(natCacheTTL)); ok {
+		t.Fatal("entry served at exactly the TTL; want it expired")
+	}
+	if _, ok := c.get("missing", now); ok {
+		t.Fatal("unknown key reported a hit")
+	}
+	// An unrecognized class is never served.
+	c.put("k2", "bogus")
+	if _, ok := c.get("k2", now); ok {
+		t.Fatal("an unknown class was served")
+	}
+}
+
+// A second put preserves the first entry (several networks coexist).
+func TestNatCachePutPreservesOtherEntries(t *testing.T) {
+	t.Parallel()
+	c := &natCache{store: newMemCacheStore()}
+	c.put("a", natCacheCone)
+	c.put("b", natCacheBlocked)
+	if e, ok := c.get("a", time.Now()); !ok || e.Class != natCacheCone {
+		t.Fatal("putting b dropped a")
+	}
+	if e, ok := c.get("b", time.Now()); !ok || e.Class != natCacheBlocked {
+		t.Fatal("b was not stored")
+	}
+}
+
+// ifaceFingerprint is stable across calls (order-independent canonical form).
+func TestIfaceFingerprintStable(t *testing.T) {
+	t.Parallel()
+	if a, b := ifaceFingerprint(), ifaceFingerprint(); a != b {
+		t.Fatalf("fingerprint flapped: %q vs %q", a, b)
+	}
+}
+
+func TestNatCacheDisabled(t *testing.T) {
+	t.Parallel()
+	r := &runner{cfg: Config{Cache: newMemCacheStore()}}
+	if r.natCache() == nil {
+		t.Fatal("Cache != nil with DisableNATCache=false must enable natCache")
+	}
+	r.cfg.DisableNATCache = true
+	if r.natCache() != nil {
+		t.Fatal("DisableNATCache=true must disable natCache")
+	}
+	r.cfg.DisableNATCache = false
+	r.cfg.Cache = nil
+	if r.natCache() != nil {
+		t.Fatal("Cache == nil must disable natCache")
+	}
+}
+
+// ── hairpin probe & cache tests ──────────────────────────────────────────────
+
+// TestNATCacheHairpinProbe pins the main-transport hairpinning detection
+// contract through a real quic.Transport and readNonQUIC loop:
+//   - when the probe sent from the main socket loops back, readNonQUIC signals
+//     the watcher and NoHairpin is NOT recorded;
+//   - when the probe goes to a silent blackhole and times out, NoHairpin IS
+//     recorded under the network key without clobbering the underlying Class.
+func TestNATCacheHairpinProbe(t *testing.T) {
+	const key = "fp\x00primary\x00secondary"
+
+	t.Run("hairpins does not record hairpin", func(t *testing.T) {
+		path := newMemCacheStore()
+		cache := &natCache{store: path}
+		cache.put(key, natCacheCone)
+		r := newCacheRunner(t, path, "", "")
+
+		la := r.packetConn().LocalAddr().(*net.UDPAddr)
+
+		srflx := &link.Candidate{Type: "srflx", Host: la.IP.String(), Port: la.Port}
+		r.probeAndCacheHairpin(context.Background(), cache, key, srflx)
+
+		e, ok := cache.get(key, time.Now())
+		if !ok || e.Class != natCacheCone || e.NoHairpin {
+			t.Fatalf("cache.get after hairpinned probe = (%+v, %v), want preserved class %q with NoHairpin=false", e, ok, natCacheCone)
+		}
+	})
+
+	t.Run("no hairpin records NoHairpin without clobbering Class", func(t *testing.T) {
+		path := newMemCacheStore()
+		cache := &natCache{store: path}
+		cache.put(key, natCacheCone)
+		r := newCacheRunner(t, path, "", "")
+
+		// A separate silent loopback UDP socket accepts the packet without
+		// delivering it back to r's main socket, simulating a non-hairpinning
+		// NAT hermetically without relying on external routing.
+		bh, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatalf("listen blackhole: %v", err)
+		}
+		t.Cleanup(func() { _ = bh.Close() })
+		ba := bh.LocalAddr().(*net.UDPAddr)
+		srflx := &link.Candidate{Type: "srflx", Host: ba.IP.String(), Port: ba.Port}
+		r.probeAndCacheHairpin(context.Background(), cache, key, srflx)
+
+		e, ok := cache.get(key, time.Now())
+		if !ok || e.Class != natCacheCone || !e.NoHairpin {
+			t.Fatalf("cache.get after no-hairpin probe = (%+v, %v), want class %q with NoHairpin=true", e, ok, natCacheCone)
+		}
+	})
+}
+
+// TestNATCacheHairpinHitAndFilter verifies that a cached cone+NoHairpin entry
+// queries primary STUN only, sets r.noHairpin, preserves both Class and
+// NoHairpin on re-probe, and filterHairpinCandidates drops same-public-IPv4
+// srflx candidates while keeping different-public-IPv4 srflx, IPv6 srflx, and
+// LAN host candidates.
+func TestNATCacheHairpinHitAndFilter(t *testing.T) {
+	path := newMemCacheStore()
+	primary := startCountingStun(t, 0)
+	secondary := startCountingStun(t, 0)
+	key := natKey(t, primary.addr.String(), secondary.addr.String())
+	seedNatCache(t, path, map[string]natCacheEntry{
+		key: {Class: natCacheCone, NoHairpin: true, UpdatedAt: time.Now().UnixNano()},
+	})
+	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
+
+	srflx, symmetric := gatherNow(t, r)
+	if symmetric || srflx == nil {
+		t.Fatalf("gatherStun = (%+v, %v); want fresh srflx on cone+noHairpin cache hit", srflx, symmetric)
+	}
+	if primary.reqs.Load() == 0 {
+		t.Fatal("primary was not queried on cone+noHairpin cache hit")
+	}
+	if n := secondary.reqs.Load(); n != 0 {
+		t.Fatalf("secondary STUN requests = %d; want 0 (cone hit skips secondary)", n)
+	}
+	if !r.noHairpin.Load() {
+		t.Fatal("r.noHairpin = false; want true after NoHairpin cache hit")
+	}
+	if e, ok := (&natCache{store: path}).get(key, time.Now()); !ok || e.Class != natCacheCone || !e.NoHairpin {
+		t.Fatalf("re-probe overwrote cone+NoHairpin entry: got (%+v, %v)", e, ok)
+	}
+
+	mySrflx := &link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
+	cands := []link.Candidate{
+		{Type: "host", Host: "192.168.1.50", Port: 50000},
+		{Type: "srflx", Host: "203.0.113.7", Port: 50001},  // same public IPv4 -> drop
+		{Type: "srflx", Host: "198.51.100.9", Port: 50002}, // different public IPv4 -> keep
+		{Type: "srflx", Host: "2001:db8::9", Port: 50003},  // IPv6 -> keep
+	}
+	filtered := filterHairpinCandidates(cands, mySrflx, true)
+	if len(filtered) != 3 {
+		t.Fatalf("filterHairpinCandidates(noHairpin=true) = %+v, want 3 candidates", filtered)
+	}
+	for _, c := range filtered {
+		if c.Type == "srflx" && c.Host == "203.0.113.7" {
+			t.Fatalf("same-public-IP srflx was not dropped: %+v", filtered)
+		}
+	}
+	// When noHairpin is false, nothing is dropped.
+	if all := filterHairpinCandidates(cands, mySrflx, false); len(all) != len(cands) {
+		t.Fatalf("filterHairpinCandidates(noHairpin=false) = %d, want %d", len(all), len(cands))
+	}
+}
+
+// A silent primary paired with two agreeing secondaries yields NATCone with an
+// invalid Mapped address (no primary substitution on NATResult.Mapped) while
+// still producing a usable srflx via EffectiveMapped. That verdict must NOT be
+// cached as natCacheCone, or subsequent dials would skip the secondaries and
+// probe only the silent primary forever.
+func TestNATCacheSkipsUnusableConeWithoutPrimaryMapping(t *testing.T) {
+	path := newMemCacheStore()
+	primary := startSilentStun(t, 0)
+	sec1 := startCountingStun(t, 0)
+	sec2 := startCountingStun(t, 0)
+	secList := sec1.addr.String() + "," + sec2.addr.String()
+	r := newCacheRunner(t, path, primary.addr.String(), secList)
+
+	// Confirm the raw dual-STUN probe produces NATCone with an invalid Mapped
+	// address while still surfacing the consensus secondary mapping as srflx.
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer probeCancel()
+	// 2s is a retry/deadline budget (not a wall-clock assertion) exceeding
+	// defaultBindTimeout*defaultBindRetries with headroom under -race.
+	dual, rawSrflx, _, err := r.detectSTUNDual(probeCtx, primary.addr.String(), []string{sec1.addr.String(), sec2.addr.String()}, 2*time.Second, 0)
+	if err != nil {
+		t.Fatalf("detectSTUNDual error = %v", err)
+	}
+	if dual.V4.Class != stun.NATCone {
+		t.Fatalf("detectSTUNDual V4.Class = %q; want %q", dual.V4.Class, stun.NATCone)
+	}
+	if dual.V4.Mapped.IsValid() {
+		t.Fatalf("detectSTUNDual V4.Mapped = %v; want invalid (silent primary)", dual.V4.Mapped)
+	}
+	wantMapped := dual.V4.EffectiveMapped()
+	if !wantMapped.IsValid() {
+		t.Fatalf("detectSTUNDual V4.EffectiveMapped() = %v; want valid consensus mapping", wantMapped)
+	}
+	if rawSrflx == nil || rawSrflx.Host != wantMapped.Addr().Unmap().String() || rawSrflx.Port != int(wantMapped.Port()) {
+		t.Fatalf("detectSTUNDual srflx = %+v; want %v", rawSrflx, wantMapped)
+	}
+
+	// Run gatherStun through the cache path: it must return the consensus srflx
+	// and must NOT cache natCacheCone (otherwise the next dial would probe only
+	// the silent primary and lose its srflx).
+	srflx, symmetric := gatherNow(t, r)
+	if srflx == nil || symmetric {
+		t.Fatalf("gatherStun = (%+v, %v); want (non-nil srflx, false)", srflx, symmetric)
+	}
+	key := natKey(t, primary.addr.String(), secList)
+	if e, ok := (&natCache{store: path}).get(key, time.Now()); ok && e.Class == natCacheCone {
+		t.Fatalf("NAT cache stored unusable %q entry for silent primary: %+v", natCacheCone, e)
+	}
+
+	// A second gather must still probe secondaries and return a valid srflx.
+	srflx2, symmetric2 := gatherNow(t, r)
+	if srflx2 == nil || symmetric2 {
+		t.Fatalf("second gatherStun = (%+v, %v); want (non-nil srflx, false)", srflx2, symmetric2)
+	}
+}
+
+// startMappedStun starts a STUN endpoint on 127.0.0.1:0 that answers every
+// Binding Request with the fixed mapped address.
+func startMappedStun(t *testing.T, mapped netip.AddrPort) *net.UDPAddr {
+	t.Helper()
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			msg, err := stun.Decode(buf[:n])
+			if err != nil || msg.Type != stun.BindingRequest {
+				continue
+			}
+			_, _ = pc.WriteToUDP(stun.EncodeBindingResponse(msg.TransactionID, mapped), from)
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr)
+}
+
+// TestNATCacheSilentPrimaryDoesNotResurrectExpiredCone verifies that a
+// silent-primary cone gather does not trigger probeAndCacheHairpin and that
+// markNoHairpin never resurrects an expired natCacheCone entry on disk.
+func TestNATCacheSilentPrimaryDoesNotResurrectExpiredCone(t *testing.T) {
+	path := newMemCacheStore()
+	cache := &natCache{store: path}
+
+	// Primary is silent; two secondaries agree on a silent blackhole address
+	// that does not hairpin back to the runner's socket.
+	bh, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen blackhole: %v", err)
+	}
+	t.Cleanup(func() { _ = bh.Close() })
+	ba := netip.MustParseAddrPort(bh.LocalAddr().String())
+
+	primary := startSilentStun(t, 0)
+	s1 := startMappedStun(t, ba)
+	s2 := startMappedStun(t, ba)
+	secList := s1.String() + "," + s2.String()
+	key := natKey(t, primary.addr.String(), secList)
+
+	// Seed an expired natCacheCone entry directly on disk.
+	expired := natCacheFile{
+		Entries: map[string]natCacheEntry{
+			key: {
+				Class:     natCacheCone,
+				UpdatedAt: time.Now().Add(-2 * natCacheTTL).UnixNano(),
+			},
+		},
+	}
+	b, err := json.Marshal(expired)
+	if err != nil {
+		t.Fatalf("marshal expired cache: %v", err)
+	}
+	path.setRaw(natCacheNamespace, b)
+
+	// Defense in depth: markNoHairpin itself must ignore expired entries.
+	cache.markNoHairpin(key)
+	if e, ok := cache.get(key, time.Now()); ok {
+		t.Fatalf("markNoHairpin resurrected expired entry: %+v", e)
+	}
+
+	// Running gatherStun with silent primary + agreeing secondaries must return
+	// srflx and must not resurrect the expired natCacheCone entry via hairpin probe.
+	r := newCacheRunner(t, path, primary.addr.String(), secList)
+	srflx, symmetric := gatherNow(t, r)
+	if srflx == nil || symmetric {
+		t.Fatalf("gatherStun = (%+v, %v); want (non-nil srflx, false)", srflx, symmetric)
+	}
+	time.Sleep(hairpinProbeTimeout + 150*time.Millisecond)
+	if e, ok := cache.get(key, time.Now()); ok {
+		t.Fatalf("silent-primary cone resurrected expired cache entry: %+v", e)
+	}
+}
+
+func TestNatCandidateSilentPrimaryConsensus(t *testing.T) {
+	a := netip.MustParseAddrPort("203.0.113.5:50000")
+	b := netip.MustParseAddrPort("203.0.113.5:50001")
+	far := netip.MustParseAddrPort("198.51.100.9:50000")
+
+	// Silent leg 0 + disagreeing leg 1 + agreeing legs 2 & 3 -> picks consensus a.
+	cone := stun.NATResult{
+		Class:   stun.NATCone,
+		Mapped2: far,
+		Legs: []stun.LegOutcome{
+			{Server: "l0", Err: stun.ErrNoResponse},
+			{Server: "l1", Mapped: far},
+			{Server: "l2", Mapped: a},
+			{Server: "l3", Mapped: a},
+		},
+	}
+	got := natCandidate(cone)
+	if got == nil || got.Host != "203.0.113.5" || got.Port != 50000 {
+		t.Fatalf("natCandidate(silent-primary cone) = %+v, want 203.0.113.5:50000", got)
+	}
+
+	// Non-cone classes with silent leg 0 must still return nil.
+	for _, tc := range []stun.NATResult{
+		{Class: stun.NATUnknown, Mapped2: a, Legs: []stun.LegOutcome{{Err: stun.ErrNoResponse}, {Mapped: a}}},
+		{Class: stun.NATSplitExit, Mapped2: a, Legs: []stun.LegOutcome{{Err: stun.ErrNoResponse}, {Mapped: a}, {Mapped: far}}},
+		{Class: stun.NATSymmetric, Mapped2: a, Legs: []stun.LegOutcome{{Err: stun.ErrNoResponse}, {Mapped: a}, {Mapped: b}}},
+	} {
+		if c := natCandidate(tc); c != nil {
+			t.Errorf("natCandidate(%q with silent primary) = %+v, want nil", tc.Class, c)
+		}
+	}
+}
+
+// TestNATCacheSplitPreservedWithNoHairpin verifies that recording NoHairpin on
+// a split-exit network does not overwrite natCacheSplit: subsequent dials still
+// probe secondaries AND set r.noHairpin = true, and cacheClass preserves
+// NoHairpin when refreshing the split entry.
+func TestNATCacheSplitPreservedWithNoHairpin(t *testing.T) {
+	path := newMemCacheStore()
+	cache := &natCache{store: path}
+	primary := startCountingStun(t, 0)
+	secondary := startCountingStun(t, 0)
+	key := natKey(t, primary.addr.String(), secondary.addr.String())
+
+	// Seed a split-exit entry and run probeAndCacheHairpin against a silent
+	// blackhole: NoHairpin must be recorded while Class stays natCacheSplit.
+	cache.put(key, natCacheSplit)
+	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
+
+	bh, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen blackhole: %v", err)
+	}
+	t.Cleanup(func() { _ = bh.Close() })
+	ba := bh.LocalAddr().(*net.UDPAddr)
+	r.probeAndCacheHairpin(context.Background(), cache, key, &link.Candidate{
+		Type: "srflx", Host: ba.IP.String(), Port: ba.Port,
+	})
+
+	e, ok := cache.get(key, time.Now())
+	if !ok || e.Class != natCacheSplit || !e.NoHairpin {
+		t.Fatalf("after hairpin probe on split entry: got (%+v, %v), want Class=%q NoHairpin=true", e, ok, natCacheSplit)
+	}
+
+	// Next dial on the same network must probe BOTH primary and secondary (not
+	// downgrade to primary-only) AND set r.noHairpin = true.
+	srflx, sym := gatherNow(t, r)
+	if sym || srflx == nil {
+		t.Fatalf("gatherStun = (%+v, %v); want (non-nil, false)", srflx, sym)
+	}
+	if primary.reqs.Load() == 0 {
+		t.Fatal("primary STUN was not queried on split+NoHairpin hit")
+	}
+	if secondary.reqs.Load() == 0 {
+		t.Fatal("secondary STUN was skipped on split+NoHairpin hit; want secondary probed")
+	}
+	if !r.noHairpin.Load() {
+		t.Fatal("r.noHairpin = false; want true after split+NoHairpin cache hit")
+	}
+
+	// Refreshing via cacheClass with stun.NATSplitExit must preserve NoHairpin.
+	cacheClass(cache, key, stun.NATSplitExit, true, e)
+	refreshed, ok := cache.get(key, time.Now())
+	if !ok || refreshed.Class != natCacheSplit || !refreshed.NoHairpin {
+		t.Fatalf("cacheClass(NATSplitExit) = (%+v, %v), want Class=%q NoHairpin=true", refreshed, ok, natCacheSplit)
+	}
+}
+
+// TestIfaceFingerprintIncludesCGNAT verifies that ifaceFingerprint uses
+// netiface.ListMonitor so CGNAT (100.64.0.0/10) cellular/VPN interface switches
+// invalidate the NAT cache key.
+func TestIfaceFingerprintIncludesCGNAT(t *testing.T) {
+	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
+
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "pdp_ip0",
+			Addrs:     []netip.Prefix{netip.MustParsePrefix("100.64.1.2/10")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+	})
+	fp1 := ifaceFingerprint()
+	if !strings.Contains(fp1, "100.64.1.2/") {
+		t.Fatalf("ifaceFingerprint() = %q, want CGNAT address 100.64.1.2 included", fp1)
+	}
+
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "pdp_ip0",
+			Addrs:     []netip.Prefix{netip.MustParsePrefix("100.64.2.3/10")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+	})
+	fp2 := ifaceFingerprint()
+	if fp1 == fp2 {
+		t.Fatalf("ifaceFingerprint did not change across CGNAT switch: both %q", fp1)
+	}
+}
+
+// TestLearnPeerOptsCancelsStunOnEarlyReturn verifies that when learnPeerOpts
+// exits early (e.g. StartPunch error or warm-LAN win), the context passed to
+// gatherStunDual is canceled immediately so no orphan STUN gather lingers.
+func TestLearnPeerOptsCancelsStunOnEarlyReturn(t *testing.T) {
+	t.Parallel()
+	silent := startSilentStun(t, 0)
+	r := newCacheRunner(t, nil, silent.addr.String(), silent.addr.String())
+	punchErr := errors.New("punch failed")
+	r.transport = &stubRelayTransport{
+		startPunch: func(context.Context) (link.RelayPunch, error) { return nil, punchErr },
+		dialRelay:  func(context.Context) (duplex, error) { return nil, punchErr },
+		relay:      func(context.Context, link.RelayReq) (link.RelayResp, error) { return link.RelayResp{}, punchErr },
+	}
+
+	stunCtxCh := make(chan context.Context, 1)
+	r.onStunGather = func(ctx context.Context) {
+		select {
+		case stunCtxCh <- ctx:
+		default:
+		}
+	}
+
+	parentCtx, parentCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer parentCancel()
+
+	_, err := r.learnPeerOpts(parentCtx, false)
+	if err == nil {
+		t.Fatal("learnPeerOpts unexpectedly succeeded")
+	}
+
+	var stunCtx context.Context
+	select {
+	case stunCtx = <-stunCtxCh:
+	case <-time.After(time.Second):
+		t.Fatal("gatherStunDual was never invoked")
+	}
+
+	select {
+	case <-stunCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("stunCtx was not canceled when learnPeerOpts returned early")
+	}
+	if !errors.Is(stunCtx.Err(), context.Canceled) {
+		t.Fatalf("stunCtx.Err() = %v, want context.Canceled", stunCtx.Err())
+	}
+	if parentCtx.Err() != nil {
+		t.Fatalf("parentCtx was unexpectedly canceled: %v", parentCtx.Err())
+	}
+}
+
+// TestNATCacheDoesNotPoisonBlockedOnStunTimeout verifies that a transient
+// stun.NATStunTimeout does NOT write natCacheBlocked (which would lock out
+// IPv4 STUN for 60s), preserves any existing non-blocked cache entry, and only
+// an explicit stun.NATUDPBlocked writes natCacheBlocked.
+func TestNATCacheDoesNotPoisonBlockedOnStunTimeout(t *testing.T) {
+	t.Parallel()
+	path := newMemCacheStore()
+	cache := &natCache{store: path}
+
+	// Cold cache: NATStunTimeout must not populate natCacheBlocked.
+	cacheClass(cache, "cold", stun.NATStunTimeout, false, natCacheEntry{})
+	if e, ok := cache.get("cold", time.Now()); ok {
+		t.Fatalf("cold cache after NATStunTimeout = (%+v, true), want miss", e)
+	}
+
+	// Warm cone cache: NATStunTimeout must preserve the existing cone entry.
+	cache.putEntry("warm", natCacheEntry{Class: natCacheCone, NoHairpin: true})
+	existing, ok := cache.get("warm", time.Now())
+	if !ok {
+		t.Fatal("warm entry missing before NATStunTimeout")
+	}
+	cacheClass(cache, "warm", stun.NATStunTimeout, true, existing)
+	after, ok := cache.get("warm", time.Now())
+	if !ok || after.Class != natCacheCone || !after.NoHairpin {
+		t.Fatalf("warm cache after NATStunTimeout = (%+v, %v), want Class=%q NoHairpin=true", after, ok, natCacheCone)
+	}
+
+	// Explicit NATUDPBlocked must still write natCacheBlocked.
+	cacheClass(cache, "blocked", stun.NATUDPBlocked, false, natCacheEntry{})
+	blocked, ok := cache.get("blocked", time.Now())
+	if !ok || blocked.Class != natCacheBlocked {
+		t.Fatalf("cache after NATUDPBlocked = (%+v, %v), want Class=%q", blocked, ok, natCacheBlocked)
+	}
+}
+
+// TestGatherStunRecoversAfterTransientTimeout verifies end-to-end that when an
+// IPv4 STUN gather times out (NATStunTimeout) with TUNN_NAT_CACHE enabled, the
+// next gather on the same network still queries STUN and returns a fresh srflx
+// instead of being locked out by natCacheBlocked for 60s.
+func TestGatherStunRecoversAfterTransientTimeout(t *testing.T) {
+	path := newMemCacheStore()
+
+	// Start a STUN socket that initially drops all packets (simulating a roam
+	// transient timeout), then starts replying.
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	var respond atomic.Bool
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, from, rerr := pc.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			if !respond.Load() {
+				continue
+			}
+			msg, derr := stun.Decode(buf[:n])
+			if derr != nil || msg.Type != stun.BindingRequest {
+				continue
+			}
+			mapped, perr := netip.ParseAddrPort(from.String())
+			if perr != nil {
+				continue
+			}
+			_, _ = pc.WriteToUDP(stun.EncodeBindingResponse(msg.TransactionID, mapped), from)
+		}
+	}()
+
+	addr := pc.LocalAddr().String()
+	r := newCacheRunner(t, path, addr, addr)
+
+	// Gather #1: silent server -> NATStunTimeout, must NOT cache natCacheBlocked.
+	srflx1, sym1 := gatherNow(t, r)
+	if srflx1 != nil || sym1 {
+		t.Fatalf("gather #1 = (%+v, %v), want (nil, false)", srflx1, sym1)
+	}
+
+	// Server comes back online: Gather #2 on the same key must query STUN and
+	// succeed immediately.
+	respond.Store(true)
+	srflx2, sym2 := gatherNow(t, r)
+	if srflx2 == nil || srflx2.Type != "srflx" || sym2 {
+		t.Fatalf("gather #2 after timeout = (%+v, %v), want fresh srflx (not blocked by natCache)", srflx2, sym2)
+	}
+}

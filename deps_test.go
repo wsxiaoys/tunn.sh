@@ -1,8 +1,16 @@
 package tunn_test
 
 import (
+	"bytes"
+	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -118,7 +126,7 @@ func TestLibtunnDeps(t *testing.T) {
 	t.Parallel()
 	bad := []string{
 		"os/exec",
-		"tunn.sh/internal/dialcli",
+		"tunn.sh/internal/device/cli",
 		"tunn.sh/internal/mesh",
 		"tunn.sh/internal/store",
 		"tunn.sh/internal/server",
@@ -148,22 +156,28 @@ func TestLibtunnDeps(t *testing.T) {
 	}
 }
 
-// internal/dial is linked into the embedded mobile/desktop library and must not
-// pull in CLI-only subprocesses (os/exec, dialcli), self-update, skill
-// installation, or background client sync.
+// internal/x/link/dial is linked into the embedded mobile/desktop library and must not
+// pull in CLI-only subprocesses (os/exec, device/cli), diagnostic protocol code
+// (internal/diag), self-update, skill installation, or background client sync.
 func TestDialDeps(t *testing.T) {
 	t.Parallel()
 	bad := []string{
 		"os/exec",
-		"tunn.sh/internal/dialcli",
+		"golang.org/x/crypto/ssh",
+		"tunn.sh/internal/diag",
+		"tunn.sh/internal/device/cli",
 		"tunn.sh/internal/selfupdate",
 		"tunn.sh/internal/skill",
 		"tunn.sh/internal/clientsync",
+		"tunn.sh/internal/ssh443",
+		"tunn.sh/internal/prefs",
+		"tunn.sh/internal/httprewrite",
+		"tunn.sh/internal/naming",
 	}
-	for _, d := range deps(t, "./internal/dial") {
+	for _, d := range deps(t, "./internal/x/link/dial") {
 		for _, b := range bad {
 			if matchesBadDep(d, b) {
-				t.Errorf("internal/dial links %s", d)
+				t.Errorf("internal/x/link/dial links %s", d)
 			}
 		}
 	}
@@ -181,7 +195,8 @@ func TestProtoStdlibOnly(t *testing.T) {
 		"./internal/buildinfo",
 		"./internal/proto",
 		"./internal/relayproto",
-		"./internal/resume",
+		"./internal/x/link",
+		"./internal/x/link/internal/resume",
 		"./internal/diag",
 		"./internal/netmon",
 		"./internal/usersvc",
@@ -194,10 +209,11 @@ func TestProtoStdlibOnly(t *testing.T) {
 		"tunn.sh/internal/buildinfo",
 		"tunn.sh/internal/proto",
 		"tunn.sh/internal/relayproto",
-		"tunn.sh/internal/resume",
+		"tunn.sh/internal/x/link",
+		"tunn.sh/internal/x/link/internal/resume",
 		"tunn.sh/internal/diag",
 		"tunn.sh/internal/netmon",
-		"tunn.sh/internal/netiface",
+		"tunn.sh/internal/x/netiface",
 		"tunn.sh/internal/usersvc",
 		"tunn.sh/internal/naming",
 		"tunn.sh/internal/env",
@@ -261,7 +277,7 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/metrics",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
-				"tunn.sh/internal/dial",
+				"tunn.sh/internal/x/link/dial",
 				"tunn.sh/web/site",
 				"github.com/prometheus/client_golang",
 				"github.com/coder/websocket",
@@ -281,7 +297,7 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/metrics",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
-				"tunn.sh/internal/dial",
+				"tunn.sh/internal/x/link/dial",
 				"tunn.sh/web/site",
 				"github.com/prometheus/client_golang",
 				"github.com/coder/websocket",
@@ -300,7 +316,7 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/push",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
-				"tunn.sh/internal/dial",
+				"tunn.sh/internal/x/link/dial",
 				"github.com/redis/go-redis",
 			},
 		},
@@ -314,7 +330,7 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/tui",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
-				"tunn.sh/internal/dial",
+				"tunn.sh/internal/x/link/dial",
 			},
 		},
 		{
@@ -325,7 +341,7 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/tui",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
-				"tunn.sh/internal/dial",
+				"tunn.sh/internal/x/link/dial",
 			},
 		},
 		{
@@ -336,8 +352,8 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/tui",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
-				"tunn.sh/internal/dial",
-				"tunn.sh/internal/dialcli",
+				"tunn.sh/internal/x/link/dial",
+				"tunn.sh/internal/device/cli",
 				"tunn.sh/internal/selfupdate",
 				"tunn.sh/internal/skill",
 				"tunn.sh/internal/clientsync",
@@ -352,8 +368,8 @@ func TestServerBoundaryDeps(t *testing.T) {
 				"tunn.sh/internal/edgehttp",
 				"tunn.sh/internal/node",
 				"tunn.sh/internal/muxer",
-				"tunn.sh/internal/dial",
-				"tunn.sh/internal/dialcli",
+				"tunn.sh/internal/x/link/dial",
+				"tunn.sh/internal/device/cli",
 				"tunn.sh/internal/selfupdate",
 				"tunn.sh/internal/skill",
 				"tunn.sh/internal/clientsync",
@@ -418,6 +434,173 @@ func TestNoTestingDeps(t *testing.T) {
 			if matchesBadDep(d, "testing") {
 				t.Errorf("%s links %s", pkg, d)
 			}
+		}
+	}
+}
+
+// TestXBoundaryDeps guards the internal/x foundation zone:
+//   - zero tunn.sh/internal/* imports outside tunn.sh/internal/x/;
+//   - direct third-party imports limited to github.com/quic-go/quic-go
+//     (x/link/dial, x/link/listener) and golang.org/x/sys (x/netiface);
+//   - transitive .Deps forbid golang.org/x/crypto/{ssh,nacl,curve25519,hkdf}
+//     and golang.org/x/time/rate;
+//   - zero os.Getenv / env reads and zero user-filesystem I/O in non-test files
+//     under internal/x/... (only os.Open("/proc/net/...") in x/netiface).
+func TestXBoundaryDeps(t *testing.T) {
+	t.Parallel()
+	out, err := exec.Command("go", "list", "-json", "./internal/x/...").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	type pkgInfo struct {
+		ImportPath string
+		Dir        string
+		GoFiles    []string
+		Imports    []string
+		Deps       []string
+	}
+	var pkgs []pkgInfo
+	dec := json.NewDecoder(bytes.NewReader(out))
+	for {
+		var p pkgInfo
+		if err := dec.Decode(&p); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		pkgs = append(pkgs, p)
+	}
+	if len(pkgs) == 0 {
+		t.Fatal("go list ./internal/x/... returned no packages")
+	}
+
+	forbiddenDeps := []string{
+		"golang.org/x/crypto/ssh",
+		"golang.org/x/crypto/nacl",
+		"golang.org/x/crypto/curve25519",
+		"golang.org/x/crypto/hkdf",
+		"golang.org/x/time/rate",
+	}
+	directThirdPartyAllowed := map[string][]string{
+		"tunn.sh/internal/x/link/dial":     {"github.com/quic-go/quic-go"},
+		"tunn.sh/internal/x/link/listener": {"github.com/quic-go/quic-go"},
+		"tunn.sh/internal/x/netiface":      {"golang.org/x/sys"},
+	}
+	forbiddenOSCalls := map[string]bool{
+		"Getenv":        true,
+		"LookupEnv":     true,
+		"Setenv":        true,
+		"Unsetenv":      true,
+		"Environ":       true,
+		"UserHomeDir":   true,
+		"UserCacheDir":  true,
+		"UserConfigDir": true,
+		"ReadFile":      true,
+		"WriteFile":     true,
+		"Create":        true,
+		"CreateTemp":    true,
+		"Mkdir":         true,
+		"MkdirAll":      true,
+		"Remove":        true,
+		"RemoveAll":     true,
+		"Rename":        true,
+		"OpenFile":      true,
+		"Stat":          true,
+		"Lstat":         true,
+		"ReadDir":       true,
+		"Chmod":         true,
+	}
+
+	fset := token.NewFileSet()
+	for _, p := range pkgs {
+		for _, imp := range p.Imports {
+			if strings.HasPrefix(imp, "tunn.sh/internal/") &&
+				imp != "tunn.sh/internal/x" && !strings.HasPrefix(imp, "tunn.sh/internal/x/") {
+				t.Errorf("%s directly imports %s (outside tunn.sh/internal/x/)", p.ImportPath, imp)
+			}
+			first := strings.Split(imp, "/")[0]
+			if strings.Contains(first, ".") && !strings.HasPrefix(imp, "tunn.sh/") {
+				if !hasAnyPrefix(imp, directThirdPartyAllowed[p.ImportPath]) {
+					t.Errorf("%s has disallowed direct third-party import %s", p.ImportPath, imp)
+				}
+			}
+		}
+		for _, d := range p.Deps {
+			if strings.HasPrefix(d, "tunn.sh/internal/") &&
+				d != "tunn.sh/internal/x" && !strings.HasPrefix(d, "tunn.sh/internal/x/") {
+				t.Errorf("%s links %s (outside tunn.sh/internal/x/)", p.ImportPath, d)
+			}
+			for _, bad := range forbiddenDeps {
+				if matchesBadDep(d, bad) {
+					t.Errorf("%s links forbidden dep %s", p.ImportPath, d)
+				}
+			}
+		}
+
+		// Scan all non-test .go files in the package directory (across all OS
+		// build tags) for forbidden os.* env/filesystem calls.
+		entries, err := os.ReadDir(p.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ent := range entries {
+			name := ent.Name()
+			if ent.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			full := filepath.Join(p.Dir, name)
+			f, err := parser.ParseFile(fset, full, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", full, err)
+			}
+			osNames := map[string]bool{}
+			for _, imp := range f.Imports {
+				val, err := strconv.Unquote(imp.Path.Value)
+				if err != nil || val != "os" {
+					continue
+				}
+				if imp.Name != nil {
+					osNames[imp.Name.Name] = true
+				} else {
+					osNames["os"] = true
+				}
+			}
+			if len(osNames) == 0 {
+				continue
+			}
+			ast.Inspect(f, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				ident, ok := sel.X.(*ast.Ident)
+				if !ok || !osNames[ident.Name] {
+					return true
+				}
+				fn := sel.Sel.Name
+				if forbiddenOSCalls[fn] {
+					t.Errorf("%s: forbidden call %s.%s", fset.Position(call.Pos()), ident.Name, fn)
+					return true
+				}
+				if fn == "Open" {
+					allowed := false
+					if p.ImportPath == "tunn.sh/internal/x/netiface" && len(call.Args) == 1 {
+						if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+							if s, err := strconv.Unquote(lit.Value); err == nil && strings.HasPrefix(s, "/proc/net/") {
+								allowed = true
+							}
+						}
+					}
+					if !allowed {
+						t.Errorf("%s: forbidden call %s.Open (only /proc/net/* in internal/x/netiface is allowed)", fset.Position(call.Pos()), ident.Name)
+					}
+				}
+				return true
+			})
 		}
 	}
 }

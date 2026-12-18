@@ -17,6 +17,7 @@ import (
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // relayAddr is a fake net.Addr for the caller's observed TCP source IP.
@@ -48,7 +49,7 @@ func (f *relaySession) Close() error                { return nil }
 func relayHello(port int) proto.Msg {
 	return proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64", HostKey: fakeNodeHostKey,
 		Streams:    []string{proto.StreamSSH, proto.StreamRelay},
-		Candidates: []proto.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: port}}}
+		Candidates: []link.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: port}}}
 }
 
 // relayNodeAck is what a fake relay node does after reading a RelayControl:
@@ -64,7 +65,7 @@ const (
 
 // serveRelayNode answers every StreamRelay with RelayControlResp{OK:true} and
 // reports each RelayControl it read on ctrls (dropped when nil).
-func serveRelayNode(sess *yamux.Session, ctrls chan<- proto.RelayControl) {
+func serveRelayNode(sess *yamux.Session, ctrls chan<- link.RelayControl) {
 	serveRelayNodeHook(sess, ctrls, nil)
 }
 
@@ -75,7 +76,7 @@ func serveRelayNode(sess *yamux.Session, ctrls chan<- proto.RelayControl) {
 // delays that stream's ack; tests use it to prove signaling concurrency, that
 // the offer does not wait on B, and that a ready relay is not stalled by a slow
 // one.
-func serveRelayNodeHook(sess *yamux.Session, ctrls chan<- proto.RelayControl, hook func(proto.RelayControl) relayNodeAck) {
+func serveRelayNodeHook(sess *yamux.Session, ctrls chan<- link.RelayControl, hook func(link.RelayControl) relayNodeAck) {
 	go func() {
 		for {
 			st, err := sess.AcceptStream()
@@ -87,7 +88,7 @@ func serveRelayNodeHook(sess *yamux.Session, ctrls chan<- proto.RelayControl, ho
 				st.Close()
 				continue
 			}
-			var c proto.RelayControl
+			var c link.RelayControl
 			if err := proto.ReadRelayLine(st, &c); err != nil {
 				st.Close()
 				continue
@@ -100,19 +101,19 @@ func serveRelayNodeHook(sess *yamux.Session, ctrls chan<- proto.RelayControl, ho
 			}
 			// Answer on its own goroutine, so a delaying hook never stalls the
 			// accept loop while a test keeps one node's peer pending.
-			go func(st *yamux.Stream, c proto.RelayControl) {
+			go func(st *yamux.Stream, c link.RelayControl) {
 				ack := relayAckOK
 				if hook != nil {
 					ack = hook(c)
 				}
 				switch ack {
 				case relayAckRefuse:
-					_ = proto.WriteRelayLine(st, proto.RelayControlResp{OK: false, Error: "relay busy"})
+					_ = proto.WriteRelayLine(st, link.RelayControlResp{OK: false, Error: "relay busy"})
 					st.Close()
 				case relayAckSilent:
 					// Leave the stream open; the server's relayTimeout must close it.
 				default:
-					_ = proto.WriteRelayLine(st, proto.RelayControlResp{OK: true})
+					_ = proto.WriteRelayLine(st, link.RelayControlResp{OK: true})
 					st.Close()
 				}
 			}(st, c)
@@ -123,17 +124,17 @@ func serveRelayNodeHook(sess *yamux.Session, ctrls chan<- proto.RelayControl, ho
 // ackAfter answers a RelayControl OK after d, so the server's setup of that peer
 // stays pending for d — long enough for setupRelays to return early in a
 // fast-return test, yet bounded so the setup goroutine always finishes.
-func ackAfter(d time.Duration) func(proto.RelayControl) relayNodeAck {
-	return func(proto.RelayControl) relayNodeAck {
+func ackAfter(d time.Duration) func(link.RelayControl) relayNodeAck {
+	return func(link.RelayControl) relayNodeAck {
 		time.Sleep(d)
 		return relayAckOK
 	}
 }
 
 // readRelayResp decodes the one JSON line the caller captured.
-func readRelayResp(t *testing.T, f *relaySession) proto.RelayResp {
+func readRelayResp(t *testing.T, f *relaySession) link.RelayResp {
 	t.Helper()
-	var resp proto.RelayResp
+	var resp link.RelayResp
 	if err := json.Unmarshal([]byte(strings.TrimSpace(f.out.String())), &resp); err != nil {
 		t.Fatalf("relay response %q: %v", f.out.String(), err)
 	}
@@ -144,8 +145,8 @@ func readRelayResp(t *testing.T, f *relaySession) proto.RelayResp {
 // srflx candidate the caller gathered, as a real client does. A caller with no
 // srflx candidate of its own is symmetric and cannot punch an in-room relay's
 // NAT, so the fixtures that mean to exercise relay setup must present one.
-func coneCallerReq() proto.RelayReq {
-	return proto.RelayReq{Version: 1, Candidates: []proto.Candidate{{Type: "srflx", Host: "198.51.100.5", Port: 51000}}}
+func coneCallerReq() link.RelayReq {
+	return link.RelayReq{Version: 1, Candidates: []link.Candidate{{Type: "srflx", Host: "198.51.100.5", Port: 51000}}}
 }
 
 // An authorized caller relays to a same-edge target through a same-edge relay:
@@ -163,14 +164,14 @@ func TestCmdRelaySameEdge(t *testing.T) {
 	}
 	sessB, _ := connectNodeTunnel(t, s, targetKey, relayHello(40001))
 	sessR, _ := connectNodeTunnel(t, s, relayKey, relayHello(40002))
-	bCtrls, rCtrls := make(chan proto.RelayControl, 4), make(chan proto.RelayControl, 4)
+	bCtrls, rCtrls := make(chan link.RelayControl, 4), make(chan link.RelayControl, 4)
 	serveRelayNode(sessB, bCtrls)
 	serveRelayNode(sessR, rCtrls)
 	waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room)) == 2 })
 
 	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-	if err := proto.WriteRelayLine(&caller.in, proto.RelayReq{Version: 1,
-		Candidates: []proto.Candidate{{Type: "srflx", Host: "198.51.100.5", Port: 51000}}}); err != nil {
+	if err := proto.WriteRelayLine(&caller.in, link.RelayReq{Version: 1,
+		Candidates: []link.Candidate{{Type: "srflx", Host: "198.51.100.5", Port: 51000}}}); err != nil {
 		t.Fatal(err)
 	}
 	if code := s.cmdRelay(caller, []string{"gpu"}); code != 0 {
@@ -218,7 +219,7 @@ func TestCmdRelayCrossEdge(t *testing.T) {
 	}
 	sessB, _ := connectNodeTunnel(t, a, targetKey, relayHello(40001))
 	sessR, _ := connectNodeTunnel(t, a, relayKey, relayHello(40002))
-	bCtrls, rCtrls := make(chan proto.RelayControl, 4), make(chan proto.RelayControl, 4)
+	bCtrls, rCtrls := make(chan link.RelayControl, 4), make(chan link.RelayControl, 4)
 	serveRelayNode(sessB, bCtrls)
 	serveRelayNode(sessR, rCtrls)
 	waitFor(t, "leases registered", func() bool {
@@ -259,7 +260,7 @@ func TestCmdRelayErrors(t *testing.T) {
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
 
 	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-	if err := proto.WriteRelayLine(&caller.in, proto.RelayReq{}); err != nil {
+	if err := proto.WriteRelayLine(&caller.in, link.RelayReq{}); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
@@ -317,7 +318,7 @@ func TestCmdRelayTimeoutCleanup(t *testing.T) {
 			close(tornDown)
 			return
 		}
-		var c proto.RelayControl
+		var c link.RelayControl
 		_ = proto.ReadRelayLine(st, &c)
 		_, _ = io.Copy(io.Discard, st) // read the control, never answer
 		close(tornDown)
@@ -384,14 +385,14 @@ func TestRelaySignalsTargetConcurrently(t *testing.T) {
 	var once sync.Once
 	release := func() { once.Do(func() { close(rRelease) }) }
 	defer release()
-	serveRelayNodeHook(relays["relay"], nil, func(c proto.RelayControl) relayNodeAck {
+	serveRelayNodeHook(relays["relay"], nil, func(c link.RelayControl) relayNodeAck {
 		if c.Role == "relay" {
 			rGot <- struct{}{}
 			<-rRelease
 		}
 		return relayAckOK
 	})
-	serveRelayNodeHook(sessB, nil, func(c proto.RelayControl) relayNodeAck {
+	serveRelayNodeHook(sessB, nil, func(c link.RelayControl) relayNodeAck {
 		if c.Role == "target" {
 			bGot <- struct{}{}
 		}
@@ -437,7 +438,7 @@ func TestRelayReturnsOfferBeforeTargetAck(t *testing.T) {
 	var once sync.Once
 	release := func() { once.Do(func() { close(bRelease) }) }
 	defer release()
-	serveRelayNodeHook(sessB, nil, func(c proto.RelayControl) relayNodeAck {
+	serveRelayNodeHook(sessB, nil, func(c link.RelayControl) relayNodeAck {
 		if c.Role == "target" {
 			bGot <- struct{}{}
 			<-bRelease
@@ -486,7 +487,7 @@ func TestSetupRelaysReturnsAfterFirstOffer(t *testing.T) {
 	var once sync.Once
 	release := func() { once.Do(func() { close(slowRelease) }) }
 	defer release()
-	serveRelayNodeHook(relays["relay-slow"], nil, func(c proto.RelayControl) relayNodeAck {
+	serveRelayNodeHook(relays["relay-slow"], nil, func(c link.RelayControl) relayNodeAck {
 		if c.Role == "relay" {
 			<-slowRelease
 		}
@@ -590,6 +591,6 @@ func TestSetupRelaysNoGoroutineLeakOnEarlyReturn(t *testing.T) {
 func TestSetupRelaysNoGoroutineLeakOnRelayFailure(t *testing.T) {
 	s, sessB, adminPK, relays := relayPairServer(t, "relay-refuse")
 	serveRelayNodeHook(sessB, nil, ackAfter(250*time.Millisecond))
-	serveRelayNodeHook(relays["relay-refuse"], nil, func(proto.RelayControl) relayNodeAck { return relayAckRefuse })
+	serveRelayNodeHook(relays["relay-refuse"], nil, func(link.RelayControl) relayNodeAck { return relayAckRefuse })
 	assertNoRelayLeak(t, s, adminPK)
 }

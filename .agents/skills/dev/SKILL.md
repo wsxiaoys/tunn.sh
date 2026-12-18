@@ -172,9 +172,10 @@ Explicitly judge whether `e2e/qaharness` applies, and record the decision (pass
 summary or one-line skip reason) in the PR body:
 
 - **Run it** when the change touches the live end-to-end path: `internal/node`
-  (muxers, `sshd`, `session`, `ctrl`, `direct`, `resume`, `agents`),
-  `internal/dial`, `cmd/libtunn`, `internal/server` relay/info/watch, or client
-  transport / reconnect / control-channel layers.
+  (muxers, `sshd`, `session`, `ctrl`, `agents`), `internal/x/link/dial`,
+  `internal/x/link/listener`, `internal/device/{cli,relayssh,ping}`,
+  `cmd/libtunn`, `internal/server` relay/info/watch, or client transport /
+  reconnect / control-channel layers.
 - **Skip it** for pure UI/layout work, docs, or isolated refactors with no live
   transport, muxer, or end-to-end behavior change.
 

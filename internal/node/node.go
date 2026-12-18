@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"os"
 	"strings"
 	"syscall"
@@ -18,13 +19,14 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/ssh443/sshresolve"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/listener"
 )
 
 // Config configures a node.
@@ -99,7 +101,7 @@ const (
 // implementation via the nil-safe accessor methods below.
 type nodeHooks struct {
 	initialBackoff    time.Duration
-	connectOnce       func(context.Context, Config, *innerServer, *directLink, *bool, bool) error
+	connectOnce       func(context.Context, Config, *innerServer, *listener.Listener, *bool, bool) error
 	subscribeNetmon   func(context.Context) (<-chan netmon.Change, func())
 	netmonPingTimeout time.Duration
 	ssh443Mode        func() string
@@ -110,7 +112,6 @@ type nodeHooks struct {
 	preflightCheck    func(context.Context, string) error
 	renameFile        func(string, string) error
 	reapChildren      func(time.Duration)
-	mdnsTransports    []mdns.Transport
 }
 
 func (h *nodeHooks) backoff() time.Duration {
@@ -120,7 +121,7 @@ func (h *nodeHooks) backoff() time.Duration {
 	return defaultInitialBackoff
 }
 
-func (h *nodeHooks) connect() func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
+func (h *nodeHooks) connect() func(context.Context, Config, *innerServer, *listener.Listener, *bool, bool) error {
 	if h != nil && h.connectOnce != nil {
 		return h.connectOnce
 	}
@@ -279,47 +280,60 @@ func Run(ctx context.Context, cfg Config) error {
 	srv.log = cfg.Log
 	srv.status = status
 
-	// Session resume lives for the whole process (not one relay connection), so
-	// a resumed session survives a relay reconnect. Start it before dialing.
-	srv.enableResume()
-	defer srv.closeResume()
-
-	// Bind the direct listener once for the process lifetime, before dialing
-	// the relay, so the candidate port is known at hello time and a caller's
-	// direct session survives a relay reconnect. The rung-2 UDP/QUIC socket
-	// and the rung-1 TCP shim share one port. With DirectPort == 0, a bind
-	// failure is non-fatal (no direct candidates; relay still works); with a
-	// fixed DirectPort > 0, a bind failure aborts startup instead of silently
-	// falling back to a random port.
-	direct, err := listenDirectWithExit(srv, cfg.Log, stunConfigFor(cfg), !cfg.NoRelay, cfg.DirectPort)
+	// Bind the direct listener (and session-resume manager) once for the
+	// process lifetime, before dialing the relay, so the candidate port is
+	// known at hello time and a caller's direct or resumed session survives a
+	// relay reconnect. With DirectPort == 0, a UDP/QUIC bind failure is
+	// non-fatal and returns a relay-only listener (Port() == 0,
+	// Candidates() == nil) so central-relay ServeResume and revocation still
+	// operate; with a fixed DirectPort > 0, a bind failure aborts startup.
+	stunPrimary := cfg.StunPrimary
+	if stunPrimary == "" {
+		stunPrimary = os.Getenv("TUNN_STUN")
+	}
+	stunSecondary := cfg.StunSecondary
+	if stunSecondary == "" {
+		stunSecondary = os.Getenv("TUNN_STUN_SECONDARY")
+	}
+	direct, err := listener.New(listener.Config{
+		HostKey:          hostKey,
+		Port:             cfg.DirectPort,
+		StunPrimary:      stunPrimary,
+		StunSecondary:    stunSecondary,
+		RelayHost:        RelayHost(cfg.Server),
+		Advertise:        os.Getenv("TUNN_DIRECT_ADVERTISE"),
+		DisablePeerRelay: cfg.NoRelay,
+		DisableExit:      cfg.NoRelay,
+		DisableMDNS:      cfg.NoMDNS || !env.Bool("TUNN_MDNS", true),
+		ResumeGraceTTL:   parseResumeGraceTTL(),
+		NetMonitor:       netmonAdapter{sub: cfg.hooks.netmon()},
+		ListenUDP:        listenUDPWithTune,
+		Log:              cfg.Log,
+		OnStream:         func(_ context.Context, c net.Conn) { srv.serveConn(c) },
+		OnDiagStream:     func(_ context.Context, c net.Conn) { srv.serveDiag(c) },
+		ExitHandler:      srv.exitHandler(cfg.ExitServer),
+		OnStatus: func(natClass string, port int, candCount int) {
+			status.updateDirect(natClass, port, candCount)
+		},
+		OnUpdate: func() { srv.publishCandidates() },
+	})
 	if err != nil {
 		return err
 	}
-	if direct != nil {
-		direct.status = status
-		direct.stun.subscribeNetmon = cfg.hooks.netmon()
-		direct.mdns.enabled = !cfg.NoMDNS && env.Bool("TUNN_MDNS", true)
-		if cfg.ExitServer != nil {
-			direct.exitSrv = cfg.ExitServer
-		}
-		if cfg.hooks != nil && len(cfg.hooks.mdnsTransports) > 0 {
-			direct.mdns.transports = cfg.hooks.mdnsTransports
-		}
-		initRoom := strings.TrimSpace(cfg.Room)
-		if initRoom == "" {
-			initRoom = strings.TrimSpace(os.Getenv("TUNN_ROOM"))
-		}
-		initName := strings.TrimSpace(cfg.NodeName)
-		if initName == "" {
-			initName = strings.TrimSpace(os.Getenv("TUNN_NODE"))
-		}
-		if initRoom != "" || initName != "" {
-			direct.setRoom(initRoom, initName)
-		}
-		srv.direct = direct
-		defer direct.Close()
-		go direct.serve(ctx)
+	initRoom := strings.TrimSpace(cfg.Room)
+	if initRoom == "" {
+		initRoom = strings.TrimSpace(os.Getenv("TUNN_ROOM"))
 	}
+	initName := strings.TrimSpace(cfg.NodeName)
+	if initName == "" {
+		initName = strings.TrimSpace(os.Getenv("TUNN_NODE"))
+	}
+	if initRoom != "" || initName != "" {
+		direct.SetRoom(initRoom, initName)
+	}
+	srv.direct = direct
+	defer direct.Close()
+	go direct.Start(ctx)
 
 	// Start the muxer agent observer for the process lifetime so per-tab since
 	// timestamps survive a relay reconnect.
@@ -507,17 +521,40 @@ func splitServer(server string) (host, port string) {
 	return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"), port
 }
 
-// stunConfigFor derives the node's STUN configuration from Config and the
-// environment via internal/stun, the one derivation the node, `tunn dial` and
-// `tunn netcheck` share. A loopback relay (a test or a local run) disables WAN
-// STUN: the relay host is not a STUN server and no public mapping exists.
-func stunConfigFor(cfg Config) StunConfig {
-	primary, secondaries := stun.ResolveLegs(stun.LegsConfig{
-		Primary:   cfg.StunPrimary,
-		Secondary: cfg.StunSecondary,
-		RelayHost: RelayHost(cfg.Server),
-	})
-	return StunConfig{Primary: primary, Secondaries: secondaries}
+// netmonAdapter adapts a netmon subscribe function to link.NetMonitor for
+// listener.Config.
+type netmonAdapter struct {
+	sub func(context.Context) (<-chan netmon.Change, func())
+}
+
+func (a netmonAdapter) Subscribe(ctx context.Context) (<-chan link.NetChange, func()) {
+	if a.sub == nil {
+		return nil, nil
+	}
+	return a.sub(ctx)
+}
+
+func (a netmonAdapter) Fingerprint() string { return "" }
+
+// listenUDPWithTune binds a UDP socket and tunes its OS send/receive buffers.
+func listenUDPWithTune(network, address string) (net.PacketConn, error) {
+	pc, err := net.ListenPacket(network, address)
+	if err != nil {
+		return nil, err
+	}
+	netwin.TuneUDPBuffers(pc)
+	return pc, nil
+}
+
+// parseResumeGraceTTL reads TUNN_RESUME_GRACE_TTL (returning 0 when unset or
+// invalid so listener uses its default).
+func parseResumeGraceTTL() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("TUNN_RESUME_GRACE_TTL")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 // shQuote single-quotes s for /bin/sh.

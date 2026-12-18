@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/stun"
 )
 
 // newStunTestServer builds a server with a STUN listener on an ephemeral

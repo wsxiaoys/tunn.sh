@@ -16,6 +16,7 @@ import (
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/listener"
 )
 
 // The fallback policy: TUNN_SSH_443 selects off/auto/always, default auto.
@@ -223,7 +224,7 @@ func TestRunSSH443FallbackAfterRoamToBlocked22(t *testing.T) {
 				initialBackoff:  10 * time.Second,
 				subscribeNetmon: fw.subscribe,
 				ssh443Mode:      func() string { return "auto" },
-				connectOnce: func(ctx context.Context, _ Config, _ *innerServer, _ *directLink, connected *bool, fallback bool) error {
+				connectOnce: func(ctx context.Context, _ Config, _ *innerServer, _ *listener.Listener, connected *bool, fallback bool) error {
 					mu.Lock()
 					attempt++
 					n := attempt
@@ -319,7 +320,7 @@ func TestRunSSH443Recovers22AfterRoamToOpenNetwork(t *testing.T) {
 				initialBackoff:  10 * time.Second,
 				subscribeNetmon: fw.subscribe,
 				ssh443Mode:      func() string { return "auto" },
-				connectOnce: func(ctx context.Context, _ Config, _ *innerServer, _ *directLink, connected *bool, fallback bool) error {
+				connectOnce: func(ctx context.Context, _ Config, _ *innerServer, _ *listener.Listener, connected *bool, fallback bool) error {
 					mu.Lock()
 					attempt++
 					n := attempt
@@ -445,7 +446,7 @@ func TestHandshakeAndRunConnectReconnectWording(t *testing.T) {
 	cfg := retryConfig(t, runLog, &nodeHooks{
 		initialBackoff: time.Millisecond,
 		ssh443Mode:     func() string { return "off" },
-		connectOnce: func(ctx context.Context, _ Config, _ *innerServer, _ *directLink, connected *bool, _ bool) error {
+		connectOnce: func(ctx context.Context, _ Config, _ *innerServer, _ *listener.Listener, connected *bool, _ bool) error {
 			attempt++
 			switch attempt {
 			case 1:

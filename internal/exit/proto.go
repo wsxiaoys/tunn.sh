@@ -3,7 +3,7 @@
 // guard, and Stream 1..N outbound TCP forwarding.
 //
 // This package stays dependency-clean (no os/exec, no internal/node, no
-// internal/dial, no server/mesh/Charm imports) so cmd/tunn, internal/node,
+// internal/x/link/dial, no server/mesh/Charm imports) so cmd/tunn, internal/node,
 // and cmd/libtunn can all import it cleanly.
 package exit
 
@@ -14,8 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 const (
@@ -130,8 +129,8 @@ func ErrorStatus(err error) byte {
 //
 //	"tunn-exit/1" || nodeHostPub || nonce
 func BuildAuthPayload(nodeHostPub ed25519.PublicKey, nonce []byte) []byte {
-	out := make([]byte, 0, len(proto.DirectALPNExit)+len(nodeHostPub)+len(nonce))
-	out = append(out, proto.DirectALPNExit...)
+	out := make([]byte, 0, len(link.DirectALPNExit)+len(nodeHostPub)+len(nonce))
+	out = append(out, link.DirectALPNExit...)
 	out = append(out, nodeHostPub...)
 	out = append(out, nonce...)
 	return out

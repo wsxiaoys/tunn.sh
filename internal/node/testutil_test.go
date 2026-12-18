@@ -11,8 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // eventually polls cond until it returns true or timeout elapses, using a
@@ -135,7 +134,7 @@ func waitOutput(t *testing.T, ch *fakeSSHChannel, want string) {
 func directClientTLS(hostPub ed25519.PublicKey) *tls.Config {
 	return &tls.Config{
 		InsecureSkipVerify: true,
-		NextProtos:         []string{proto.DirectALPN3},
+		NextProtos:         []string{link.DirectALPN3},
 		MinVersion:         tls.VersionTLS13,
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			if len(raw) == 0 {
@@ -156,11 +155,11 @@ func directClientTLS(hostPub ed25519.PublicKey) *tls.Config {
 
 // directClientTLS3 builds the QUIC client TLS config for a rung-3 leg: it pins
 // the peer's host key exactly like directClientTLS and carries the one-time
-// token and the leg's flags in the TLS 1.3 ServerName (proto.EncodeDirectSNI)
+// token and the leg's flags in the TLS 1.3 ServerName (link.EncodeDirectSNI)
 // while offering tunn-direct/3. cache, when non-nil, enables 0-RTT resumption.
 func directClientTLS3(hostPub ed25519.PublicKey, token string, flags byte, cache tls.ClientSessionCache) *tls.Config {
 	c := directClientTLS(hostPub)
-	sni := proto.EncodeDirectSNI(token, flags)
+	sni := link.EncodeDirectSNI(token, flags)
 	if sni == "" {
 		return c
 	}

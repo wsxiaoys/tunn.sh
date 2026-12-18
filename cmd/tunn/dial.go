@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strings"
 
-	"tunn.sh/internal/dial"
-	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/device"
+	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/x/link/dial"
 )
 
 // runDial is the ProxyCommand agent (`tunn dial`): it resolves the target's
@@ -35,8 +37,8 @@ func runDial(args []string, stderr io.Writer) int {
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
 	}
-	if dialcli.IsRelayTarget(*relay, target, sshCmd) {
-		err := dialcli.DialRelayHost(context.Background(), dialcli.RelayHostConfig{
+	if cli.IsRelayTarget(*relay, target, sshCmd) {
+		err := cli.DialRelayHost(context.Background(), cli.RelayHostConfig{
 			Relay:  *relay,
 			Target: target,
 			Port:   port,
@@ -52,28 +54,47 @@ func runDial(args []string, stderr io.Writer) int {
 	}
 	cacheDir := env.CacheDir()
 	stateDir := env.StateDir()
-	err := dial.Run(context.Background(), dial.Config{
-		Relay:    *relay,
-		Target:   target,
-		Port:     port,
-		CacheDir: cacheDir,
-		StateDir: stateDir,
-		Log:      stderr,
-		Stdin:    os.Stdin,
-		Stdout:   os.Stdout,
-		RelayTransport: dialcli.NewTransport(dialcli.TransportConfig{
+	cfg := dial.Config{
+		Relay:  *relay,
+		Target: target,
+		Port:   port,
+		Log:    stderr,
+		RelayTransport: cli.NewTransport(cli.TransportConfig{
 			Relay:  *relay,
 			Target: target,
 			Port:   port,
 			SSH:    sshCmd,
 		}),
-		OnSync: func() { dialcli.SpawnSync(*relay, cacheDir, stateDir) },
-	})
+		OnSync: func() { cli.SpawnSync(*relay, cacheDir, stateDir) },
+	}
+	device.ApplyDialEnv(&cfg, cacheDir, stateDir)
+	conn, err := dial.Dial(context.Background(), cfg)
 	if err != nil {
 		fmt.Fprintln(stderr, dialErrorLine(err))
 		return exitErr
 	}
+	if err := spliceStdio(conn, os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintln(stderr, dialErrorLine(err))
+		return exitErr
+	}
 	return 0
+}
+
+// spliceStdio copies OpenSSH's stdin/stdout to conn until the remote side
+// closes. On stdin EOF it half-closes conn (via CloseWrite when supported). It
+// does NOT wait for the stdin copy goroutine after remote EOF: on an abrupt
+// disconnect (e.g. revocation), OpenSSH will not close stdin until the
+// ProxyCommand exits and closes stdout.
+func spliceStdio(conn net.Conn, stdin io.Reader, stdout io.Writer) error {
+	defer conn.Close()
+	go func() {
+		_, _ = io.Copy(conn, stdin)
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	_, err := io.Copy(stdout, conn)
+	return err
 }
 
 // dialErrorLine renders a dial failure for stderr without double-prefixing a

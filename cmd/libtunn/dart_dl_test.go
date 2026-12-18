@@ -9,8 +9,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"tunn.sh/internal/dial"
-	"tunn.sh/internal/dialbridge"
+	"tunn.sh/internal/device/bridge"
+	"tunn.sh/internal/device/relayssh"
 )
 
 // TestRoomWatchStartDartRejectsBadPortAndUninitializedAPI verifies that
@@ -22,7 +22,7 @@ func TestRoomWatchStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
 	origRunner := roomWatchRunner
 	t.Cleanup(func() { roomWatchRunner = origRunner })
 	var dialed atomic.Int32
-	roomWatchRunner = func(ctx context.Context, _ dial.RelayClientConfig, _ func([]byte)) error {
+	roomWatchRunner = func(ctx context.Context, _ relayssh.RelayClientConfig, _ func([]byte)) error {
 		dialed.Add(1)
 		<-ctx.Done()
 		return ctx.Err()
@@ -67,7 +67,7 @@ func TestDialStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
 	origStart := dialStartSession
 	t.Cleanup(func() { dialStartSession = origStart })
 	var started atomic.Int32
-	dialStartSession = func(dialbridge.Config) (dialSession, error) {
+	dialStartSession = func(bridge.Config) (dialSession, error) {
 		started.Add(1)
 		return nil, nil
 	}

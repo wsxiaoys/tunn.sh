@@ -9,8 +9,11 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/dial"
+	"tunn.sh/internal/device"
+	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/naming"
+	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/dial"
 )
 
 // dialer is the production Dialer. A node's inner sshd is reached the way the
@@ -25,66 +28,55 @@ type dialer struct {
 	relayKey    ssh.HostKeyCallback
 	relayKeyPin string
 	log         io.Writer
+	cache       link.CacheStore
 }
 
-// newTransport builds the relay transport handed to dial.Run. It is a seam: it
-// lets a test stand in a fake relay and exercise the whole dial path (the pipe,
-// the race, the SSH handshake) with no network. In production the client draws
-// its relay connection from the process-wide dial.DefaultRelayPool, so every
-// node dial for the same relay/identity/pin (and the room-info lookup) reuses
-// one warm relay *ssh.Client.
-var newTransport = func(cfg dial.RelayClientConfig) dial.RelayTransport {
-	return dial.NewRelayClient(cfg)
+// newTransport builds the relay transport handed to dial.Dial. It is a seam: it
+// lets a test stand in a fake relay and exercise the whole dial path (the
+// conn, the race, the SSH handshake) with no network. In production the client
+// draws its relay connection from the process-wide relayssh.DefaultRelayPool, so
+// every node dial for the same relay/identity/pin (and the room-info lookup)
+// reuses one warm relay *ssh.Client.
+var newTransport = func(cfg relayssh.RelayClientConfig) link.RelayTransport {
+	return relayssh.NewRelayClient(cfg)
 }
 
 // Dial implements Dialer.
 //
-// dial.Run owns one end of a net.Pipe and pipes it to the node's inner ssh port
-// (the `Port: "22"` target); the SSH handshake runs on the other end, pinning
-// hostKey as the node's host key. The returned client's streams therefore land
-// on the node's own loopback.
+// dial.Dial returns a net.Conn directly to the node's inner ssh port (the
+// `Port: "22"` target); the SSH handshake runs on that conn, pinning hostKey as
+// the node's host key. The returned client's streams therefore land on the
+// node's own loopback, and release closes the conn (synchronously tearing down
+// the link session and UDP transport).
 func (d *dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (*ssh.Client, func(), error) {
 	target := node + naming.TargetSuffix
-	local, remote := net.Pipe()
-	// runCtx governs the long-lived dial.Run session after Dial returns; it is
-	// decoupled from the dial-scoped ctx so cancelling ctx once openNode
-	// finishes does not tear down the pooled connection. While the handshake is
-	// in flight, any failure or ctx cancellation tears down runCtx via release.
-	runCtx, runCancel := context.WithCancel(context.Background())
-	release := func() {
-		runCancel()
-		_ = local.Close()
-		_ = remote.Close()
-	}
 	cfg := dial.Config{
 		Relay: d.relay, Target: target, Port: "22", Log: d.log,
-		Stdin: local, Stdout: local,
-		RelayTransport: newTransport(dial.RelayClientConfig{
+		Cache: d.cache,
+		RelayTransport: newTransport(relayssh.RelayClientConfig{
 			Relay: d.relay, User: d.user, Target: target, Port: "22",
 			Signer: d.signer, HostKey: d.relayKey, HostKeyPin: d.relayKeyPin,
 		}),
 	}
-	dialErrCh := make(chan error, 1)
-	go func() {
-		dialErrCh <- dial.Run(runCtx, cfg)
-		_ = local.Close()
-	}()
+	device.ApplyDialEnv(&cfg, "", "")
+	dialCtx, dialCancel := context.WithTimeout(ctx, nodeDialTimeout)
+	defer dialCancel()
+	conn, err := dial.Dial(dialCtx, cfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("dial(relay=%s target=%s): %w", d.relay, target, err)
+	}
+	release := func() {
+		_ = conn.Close()
+	}
 
 	auth := &ssh.ClientConfig{
 		User:            d.user,
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(d.signer)},
 		HostKeyCallback: ssh.FixedHostKey(hostKey),
 	}
-	cl, err := dialSSHConn(ctx, remote, target, auth)
+	cl, err := dialSSHConn(dialCtx, conn, target, auth)
 	if err != nil {
 		release()
-		select {
-		case derr := <-dialErrCh:
-			if derr != nil {
-				return nil, nil, fmt.Errorf("dial(relay=%s target=%s): %w (ssh: %v)", d.relay, target, derr, err)
-			}
-		default:
-		}
 		return nil, nil, err
 	}
 	return cl, release, nil
@@ -94,8 +86,8 @@ func (d *dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (
 // and context cancellation. ssh.ClientConfig.Timeout is only honoured by
 // ssh.Dial (for the TCP dial) and ignored by ssh.NewClientConn, so the deadline
 // must be enforced directly on conn and cleared once the handshake succeeds.
-// On any error (including deadline or cancellation), conn is closed so the
-// remote end of a net.Pipe unblocks immediately.
+// On any error (including deadline or cancellation), conn is closed so any
+// blocked handshake Read/Write unblocks immediately.
 func dialSSHConn(ctx context.Context, conn net.Conn, addr string, cfg *ssh.ClientConfig) (*ssh.Client, error) {
 	if err := ctx.Err(); err != nil {
 		_ = conn.Close()

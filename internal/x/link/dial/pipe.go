@@ -1,0 +1,463 @@
+package dial
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/internal/resume"
+)
+
+// openDirect wraps a non-resume winning path as a net.Conn (with CloseWrite)
+// whose Close synchronously cancels the runner's session context, closes the
+// underlying path, and shuts down the runner's UDP transport.
+func (r *runner) openDirect(w *winner) net.Conn {
+	cancel := r.sessCancel
+	if cancel == nil {
+		cancel = func() {}
+	}
+	return &directConn{
+		transportConn: newTransportConn(w.rw),
+		r:             r,
+		cancel:        cancel,
+	}
+}
+
+type directConn struct {
+	*transportConn
+	r         *runner
+	cancel    context.CancelFunc
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (c *directConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.cancel()
+		c.closeErr = c.transportConn.Close()
+		c.r.shutdownUDP()
+	})
+	return c.closeErr
+}
+
+// ── resume (transport-agnostic session survival) ─────────────────────────────
+
+// openResume starts a resume.Client on the already-raced winner so the inner
+// SSH session survives a transport drop, waits for <-cl.Ready() under ctx, and
+// returns a net.Conn (with a no-op CloseWrite) backed by the client's
+// VirtualConn.
+//
+// Once openResume returns a conn, ctx is no longer observed: cl.Run,
+// probeOnNetworkChange, startUpgradeWithCarry, Probe, and udpTransport run
+// under the runner's internal sessCtx, which conn.Close() tears down
+// synchronously (calling shutdownUDP) with zero goroutine or socket leaks.
+//
+// carry is the Relay-First carryover channel (see relayfirst.go): when the race
+// landed on the relay with a direct-wan attempt still in flight, a non-nil carry
+// is drained after Ready() and its settled winner is swapped in with zero
+// interruption. A nil carry (the sequential race, or a non-punchable node)
+// leaves the background upgrade loop to find a better path on its own schedule.
+func (r *runner) openResume(ctx context.Context, w *winner, carry <-chan *winner) (net.Conn, error) {
+	sessCtx, sessCancel := r.sessCtx, r.sessCancel
+	if sessCtx == nil {
+		sessCtx, sessCancel = context.WithCancel(context.Background())
+		r.sessCtx, r.sessCancel = sessCtx, sessCancel
+	}
+	cleanupSetup := func() {
+		sessCancel()
+		r.shutdownUDP()
+	}
+
+	var mu sync.Mutex
+	var cl *resume.Client
+	first := true
+	dial := func() (net.Conn, error) {
+		mu.Lock()
+		if first {
+			first = false
+			mu.Unlock()
+			return newTransportConn(w.rw), nil
+		}
+		mu.Unlock()
+		var dropErr error
+		if cl != nil {
+			dropErr = cl.LastDropErr()
+		}
+		return r.redialWithReason(sessCtx, dropErr)
+	}
+
+	r.setRouteKind(w.kind)
+	rcfg := resume.ClientDefaults()
+	if r.cfg.PingInterval > 0 && r.cfg.PingInterval < rcfg.DeadTimeout {
+		rcfg.PingInterval = r.cfg.PingInterval
+	}
+	rcfg.OnRTT = r.reportLiveRTT
+	rcfg.HedgeDial = func(hctx context.Context) (net.Conn, func(), error) {
+		dctx, hcancel := context.WithCancel(sessCtx)
+		defer hcancel()
+		stop := context.AfterFunc(hctx, hcancel)
+		defer stop()
+		return r.hedgeDial(dctx)
+	}
+	if onReconnect := r.cfg.OnReconnect; onReconnect != nil {
+		rcfg.OnReconnect = func(st resume.ReconnectState) {
+			if sessCtx.Err() != nil {
+				return
+			}
+			onReconnect(link.ReconnectStatus{
+				Phase:   st.Phase,
+				Attempt: st.Attempt,
+				LastErr: st.LastErr,
+			})
+		}
+	}
+	var err error
+	cl, err = resume.NewClient(dial, rcfg)
+	if err != nil {
+		_ = w.rw.Close()
+		cleanupSetup()
+		return nil, err
+	}
+	runDone := make(chan error, 1)
+	go func() { runDone <- cl.Run(sessCtx) }()
+
+	select {
+	case <-cl.Ready():
+	case rerr := <-runDone:
+		sessCancel()
+		_ = cl.Close()
+		r.shutdownUDP()
+		return nil, rerr
+	case <-ctx.Done():
+		sessCancel()
+		_ = cl.Close()
+		<-runDone
+		r.shutdownUDP()
+		return nil, ctx.Err()
+	}
+
+	// Record the tier and active direct link before starting the network-change
+	// watcher and upgrade loop so an immediate path change sees the live state.
+	r.setPathTier(tierForKind(w.kind))
+	if tierForKind(w.kind) == pathPeerRelay {
+		r.pathCtrl.setActivePeerRelay(w.relayName)
+	}
+	r.setActiveDirect(w)
+	if w.rttPending && tierForKind(w.kind) == pathDirect {
+		if rtt, ok := cl.LastRTT(); ok && rtt > 0 {
+			r.observeDirectRTT(rtt)
+		}
+	}
+
+	var bgWG sync.WaitGroup
+	// A userspace network change or a wake from sleep can strand the live
+	// transport on a dead path: watch for one and try 1-RTT QUIC active
+	// migration (when direct) or probe the transport at once, so Run redials
+	// within the probe window instead of waiting the full DeadTimeout.
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		r.probeOnNetworkChange(sessCtx, cl)
+	}()
+
+	// Report the link state to the caller for the life of the session via
+	// event-driven callbacks (replacing the old 500ms ticker), and track the
+	// current detach cycle's start time so runner.redial only retires pooled
+	// relay connections created before the drop. Registered only now, after
+	// Ready(): before that the session is still being established and the caller
+	// shows its own "connecting" state, so a not-yet-up transport must not be
+	// reported as a drop. Client.OnTransport synchronously delivers the
+	// authoritative current state (true or false) serialized under onConnMu, and
+	// OnTransport(nil) fences any in-flight callback before returning.
+	{
+		onLink := r.cfg.OnLink
+		var (
+			linkMu      sync.Mutex
+			hasReported bool
+			lastUp      bool
+		)
+		emitLink := func(up bool) {
+			if up {
+				r.detachAt.Store(0)
+				p := r.pathCtrl.onLinkUp()
+				if sessCtx.Err() == nil && p != nil {
+					r.emitRoute(p)
+				}
+			} else {
+				r.detachAt.CompareAndSwap(0, time.Now().UnixNano())
+				r.cancelUpgradeProbe()
+				r.pathCtrl.onLinkDown()
+			}
+			if onLink != nil {
+				linkMu.Lock()
+				if sessCtx.Err() == nil {
+					if !hasReported {
+						hasReported = true
+						if !up {
+							// Detached in the brief instant between <-cl.Ready() and
+							// cl.OnTransport(...): report the initial "up" before "down"
+							// so callers observe the full transition without missing an
+							// early drop.
+							onLink(true)
+						}
+						lastUp = up
+						onLink(up)
+					} else if lastUp != up {
+						lastUp = up
+						onLink(up)
+					}
+				}
+				linkMu.Unlock()
+			}
+		}
+		cl.OnTransport(emitLink)
+	}
+
+	// Always run the background path upgrade: a session that lands on direct
+	// stays idle, one on peer-relay upgrades to direct when it appears, and a
+	// later fall back to the relay re-arms the probe (redial kicks it).
+	upgradeDone := r.startUpgradeWithCarry(sessCtx, cl, carry)
+
+	return &resumeConn{
+		Conn:        cl.Conn(),
+		cl:          cl,
+		r:           r,
+		cancel:      sessCancel,
+		runDone:     runDone,
+		upgradeDone: upgradeDone,
+		bgWG:        &bgWG,
+	}, nil
+}
+
+type resumeConn struct {
+	net.Conn    // *resume.VirtualConn
+	cl          *resume.Client
+	r           *runner
+	cancel      context.CancelFunc
+	runDone     <-chan error
+	upgradeDone <-chan struct{}
+	bgWG        *sync.WaitGroup
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// CloseWrite is a strict no-op on a resume session: the inner SSH protocol
+// carries the half-close, never the underlying resume VirtualConn.
+func (c *resumeConn) CloseWrite() error { return nil }
+
+func (c *resumeConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.cl.OnTransport(nil)
+		c.cancel()
+		c.closeErr = c.cl.Close()
+		<-c.runDone
+		<-c.upgradeDone
+		c.bgWG.Wait()
+		c.r.clearActiveDirect()
+		c.r.shutdownUDP()
+	})
+	return c.closeErr
+}
+
+// transportConn adapts a raced duplex path to net.Conn for the resume engine,
+// which owns a transport as an opaque net.Conn. Deadlines are forwarded to the
+// underlying path when it supports them (a QUIC stream and an ssh child's
+// pipes do), so the resume handshake timeout is enforced on every transport.
+type transportConn struct{ d duplex }
+
+func newTransportConn(d duplex) *transportConn { return &transportConn{d: d} }
+
+func (c *transportConn) Read(b []byte) (int, error) {
+	n, err := c.d.Read(b)
+	var ae *quic.ApplicationError
+	if errors.As(err, &ae) && ae.ErrorCode == 0 {
+		err = io.EOF
+	}
+	return n, err
+}
+
+func (c *transportConn) Write(b []byte) (int, error) { return c.d.Write(b) }
+func (c *transportConn) Close() error                { return c.d.Close() }
+func (c *transportConn) CloseWrite() error           { return c.d.CloseWrite() }
+
+func (c *transportConn) LocalAddr() net.Addr {
+	if a, ok := c.d.(interface{ LocalAddr() net.Addr }); ok {
+		if addr := a.LocalAddr(); addr != nil {
+			return addr
+		}
+	}
+	return resumeAddr{}
+}
+
+func (c *transportConn) RemoteAddr() net.Addr {
+	if a, ok := c.d.(interface{ RemoteAddr() net.Addr }); ok {
+		if addr := a.RemoteAddr(); addr != nil {
+			return addr
+		}
+	}
+	return resumeAddr{}
+}
+
+func (c *transportConn) SetDeadline(t time.Time) error {
+	if ds, ok := c.d.(interface{ SetDeadline(time.Time) error }); ok {
+		return ds.SetDeadline(t)
+	}
+	return nil
+}
+
+func (c *transportConn) SetReadDeadline(t time.Time) error {
+	if ds, ok := c.d.(interface{ SetReadDeadline(time.Time) error }); ok {
+		return ds.SetReadDeadline(t)
+	}
+	return nil
+}
+
+func (c *transportConn) SetWriteDeadline(t time.Time) error {
+	if ds, ok := c.d.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		return ds.SetWriteDeadline(t)
+	}
+	return nil
+}
+
+// resumeAddr is a placeholder address for a transport whose endpoints are the
+// resume engine's concern, not the caller's.
+type resumeAddr struct{}
+
+func (resumeAddr) Network() string { return "tunn" }
+func (resumeAddr) String() string  { return "tunn" }
+
+// quicPipe is a QUIC direct link: the stream carries the caller's end-to-end
+// SSH bytes, the connection is closed with it. early is non-nil when the dial
+// attempted 0-RTT resumption, in which case every operation goes through the
+// link so a server-side rejection recovers transparently (see earlylink.go).
+type quicPipe struct {
+	st    *quic.Stream
+	conn  *quic.Conn
+	early *earlyLink
+}
+
+func (p *quicPipe) Read(b []byte) (int, error) {
+	var (
+		n   int
+		err error
+	)
+	if p.early != nil {
+		n, err = p.early.read(b)
+	} else {
+		n, err = p.st.Read(b)
+	}
+	// A QUIC application close with code 0 is the peer's normal end-of-stream
+	// (both ends use it); read it as a clean EOF, not a failure.
+	var ae *quic.ApplicationError
+	if errors.As(err, &ae) && ae.ErrorCode == 0 {
+		err = io.EOF
+	}
+	return n, err
+}
+
+func (p *quicPipe) Write(b []byte) (int, error) {
+	if p.early != nil {
+		return p.early.write(b)
+	}
+	return p.st.Write(b)
+}
+
+func (p *quicPipe) LocalAddr() net.Addr {
+	if c := p.activeConn(); c != nil {
+		return c.LocalAddr()
+	}
+	return resumeAddr{}
+}
+
+func (p *quicPipe) RemoteAddr() net.Addr {
+	if c := p.activeConn(); c != nil {
+		return c.RemoteAddr()
+	}
+	return resumeAddr{}
+}
+
+// SetDeadline forwards the deadline to the QUIC stream.
+func (p *quicPipe) SetDeadline(t time.Time) error {
+	if p.early != nil {
+		return p.early.setDeadline(t)
+	}
+	return p.st.SetDeadline(t)
+}
+
+// SetReadDeadline forwards the read deadline to the QUIC stream.
+func (p *quicPipe) SetReadDeadline(t time.Time) error {
+	if p.early != nil {
+		return p.early.setReadDeadline(t)
+	}
+	return p.st.SetReadDeadline(t)
+}
+
+// SetWriteDeadline forwards the write deadline to the QUIC stream.
+func (p *quicPipe) SetWriteDeadline(t time.Time) error {
+	if p.early != nil {
+		return p.early.setWriteDeadline(t)
+	}
+	return p.st.SetWriteDeadline(t)
+}
+
+// CloseWrite half-closes the stream (OpenSSH's channel CloseWrite); QUIC's
+// Stream.Close ends the write direction.
+func (p *quicPipe) CloseWrite() error {
+	if p.early != nil {
+		return p.early.closeWrite()
+	}
+	return p.st.Close()
+}
+
+// activeConn returns the live QUIC connection backing this pipe. When the dial
+// attempted 0-RTT resumption, earlyLink may have transparently replaced the
+// connection on 0-RTT rejection, so it is read under early.mu.
+func (p *quicPipe) activeConn() *quic.Conn {
+	if p == nil {
+		return nil
+	}
+	if p.early != nil {
+		p.early.mu.Lock()
+		c := p.early.conn
+		p.early.mu.Unlock()
+		return c
+	}
+	return p.conn
+}
+
+// handshakeComplete reports whether the pipe's live QUIC connection has
+// completed its TLS handshake. A 0-RTT DialEarly returns before any peer packet
+// arrives, so callers use this to distinguish "peer never answered" from
+// "handshake succeeded and a later stream exchange stalled".
+func (p *quicPipe) handshakeComplete() bool {
+	c := p.activeConn()
+	return c != nil && c.ConnectionState().TLS.HandshakeComplete
+}
+
+// Close terminates both directions of the stream and the connection, so a
+// blocked read against a stalled peer unblocks.
+func (p *quicPipe) Close() error {
+	if p.early != nil {
+		return p.early.close()
+	}
+	p.st.CancelRead(0)
+	err := p.st.Close()
+	_ = p.conn.CloseWithError(0, "")
+	return err
+}
+
+var (
+	_ net.Conn                        = (*directConn)(nil)
+	_ net.Conn                        = (*resumeConn)(nil)
+	_ net.Conn                        = (*transportConn)(nil)
+	_ net.Conn                        = (*quicPipe)(nil)
+	_ interface{ CloseWrite() error } = (*directConn)(nil)
+	_ interface{ CloseWrite() error } = (*resumeConn)(nil)
+)

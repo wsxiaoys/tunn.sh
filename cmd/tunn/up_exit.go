@@ -15,11 +15,12 @@ import (
 	"strings"
 	"time"
 
-	"tunn.sh/internal/dial"
-	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/device"
+	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/x/link/dial"
 )
 
 const (
@@ -149,20 +150,20 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 		if len(sshCmd) == 0 {
 			sshCmd = []string{"ssh"}
 		}
-		ec, err := dial.DialExitQUIC(ctx, dial.Config{
-			Relay:    relay,
-			Target:   target,
-			Port:     "22",
-			CacheDir: env.CacheDir(),
-			StateDir: env.StateDir(),
-			Log:      logw,
-			RelayTransport: dialcli.NewTransport(dialcli.TransportConfig{
+		dcfg := dial.Config{
+			Relay:  relay,
+			Target: target,
+			Port:   "22",
+			Log:    logw,
+			RelayTransport: cli.NewTransport(cli.TransportConfig{
 				Relay:  relay,
 				Target: target,
 				Port:   "22",
 				SSH:    sshCmd,
 			}),
-		})
+		}
+		device.ApplyDialEnv(&dcfg, env.CacheDir(), env.StateDir())
+		ec, err := dial.DialExitQUIC(ctx, dcfg)
 		if err != nil {
 			// When all direct / direct-wan QUIC candidates fail (noPathError),
 			// surface ErrUDPBlocked so exit.Client reports StatusUDPBlocked
@@ -204,7 +205,7 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 }
 
 // fetchRoomNodesArgsFor builds the OpenSSH arguments for `ssh <relay> info --json`.
-// On Unix it reuses dialcli.ControlSocketPath() with ControlMaster=auto and
+// On Unix it reuses cli.ControlSocketPath() with ControlMaster=auto and
 // ControlPersist=300 so room discovery rides the warm relay ControlMaster
 // alongside `tunn dial` and `tunn _sync`. On Windows, Win32-OpenSSH does not
 // support ControlMaster, so those flags are omitted.
@@ -220,7 +221,7 @@ func fetchRoomNodesArgsFor(goos, relay string) []string {
 	if goos != "windows" {
 		args = append(args,
 			"-o", "ControlMaster=auto",
-			"-o", "ControlPath="+dialcli.ControlSocketPath(),
+			"-o", "ControlPath="+cli.ControlSocketPath(),
 			"-o", "ControlPersist=300",
 		)
 	}

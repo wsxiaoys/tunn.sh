@@ -23,7 +23,7 @@ import (
 	"syscall"
 	"time"
 
-	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/httprewrite"
@@ -39,7 +39,7 @@ var uiFS embed.FS
 // loopback http.Server hosting the embedded local UI, LocalAPI (/v1/status,
 // /v1/web, /v1/logs), PAC endpoint (/proxy.pac), and the runtime-toggleable
 // `*.tunn` HTTP/CONNECT proxy (internal/webproxy), alongside the persistent
-// `_signal` Unix socket supervisor (internal/dialcli).
+// `_signal` Unix socket supervisor (internal/device/cli).
 const (
 	// upUnitName / upLaunchLabel name the installed user service. They are
 	// distinct from the node daemon's (`tunn` / `sh.tunn.client`) so a machine
@@ -483,7 +483,7 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	defer sigCancel()
 	sigErr := make(chan error, 1)
 	go func() {
-		sigErr <- upRunSignal(sigCtx, dialcli.SignalProxyConfig{Relay: cfg.Relay, Log: logWriter})
+		sigErr <- upRunSignal(sigCtx, cli.SignalProxyConfig{Relay: cfg.Relay, Log: logWriter})
 	}()
 
 	exitCode := 0
