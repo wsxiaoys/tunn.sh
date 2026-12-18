@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
@@ -13,8 +12,6 @@ import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
@@ -34,22 +31,6 @@ import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
 import '../../support/terminal_test_harness.dart';
-
-class _HangingConnectSftpRepo implements SftpRepository {
-  @override
-  Future<SftpSession> connect(RoomTarget host) =>
-      Completer<SftpSession>().future;
-}
-
-class _SlowWriteSftpRepo implements SftpRepository {
-  @override
-  Future<SftpSession> connect(RoomTarget host) async => FakeSftpSession(
-    home: '/home/dev',
-    hangWrite: true,
-    hangWriteProgressFraction: 0.5,
-    listMissingAsEmpty: true,
-  );
-}
 
 void main() {
   setUp(() {
@@ -379,7 +360,7 @@ void main() {
       (tester) async {
         final connectingCtrl = TerminalUploadController(
           host: buildHost('workstation-a'),
-          repository: _HangingConnectSftpRepo(),
+          repository: FakeSftpRepository.pending(),
         );
         addTearDown(connectingCtrl.dispose);
         connectingCtrl.prepare([
@@ -412,7 +393,14 @@ void main() {
         // active file; subsequent files show Queued.
         final uploadingCtrl = TerminalUploadController(
           host: buildHost('workstation-a'),
-          repository: _SlowWriteSftpRepo(),
+          repository: FakeSftpRepository.callback(
+            (_) => FakeSftpSession(
+              home: '/home/dev',
+              hangWrite: true,
+              hangWriteProgressFraction: 0.5,
+              listMissingAsEmpty: true,
+            ),
+          ),
         );
         addTearDown(uploadingCtrl.dispose);
         uploadingCtrl.prepare([

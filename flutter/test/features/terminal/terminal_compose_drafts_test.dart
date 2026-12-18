@@ -18,8 +18,6 @@ import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart';
 import 'package:tunn_app/features/terminal/data/kv_compose_draft_repository.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_repository.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
@@ -32,89 +30,25 @@ import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
 import '../../support/test_ssh_key.dart';
 
-class _TabbedAuxSession extends FakeTerminalSession
-    implements SshSessionAux {
-  _TabbedAuxSession({
-    required this.state,
-    this.fetchGate,
-    this.newTabGate,
-    this.sftp,
-  });
-
-  TermState? state;
-  Completer<TermState?>? fetchGate;
-  Completer<TermState?>? newTabGate;
-  final SftpSession? sftp;
-
-  @override
-  Future<TermState?> fetchState() async {
-    final gate = fetchGate;
-    if (gate != null) {
-      final resolved = await gate.future;
-      state = resolved;
-      return resolved;
-    }
-    return state;
-  }
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async {
-    final current = state;
-    if (current == null) {
-      return null;
-    }
-    if (action == TerminalTabAction.select && id != null) {
-      state = TermState(
-        cwd: current.cwd,
-        muxer: current.muxer,
-        tabs: [
-          for (final tab in current.tabs)
-            TerminalTab(
-              id: tab.id,
-              title: tab.title,
-              active: tab.id == id,
-            ),
-        ],
-      );
-    } else if (action == TerminalTabAction.newTab) {
-      final gate = newTabGate;
-      if (gate != null) {
-        final resolved = await gate.future;
-        state = resolved;
-        return resolved;
-      }
-    }
-    return state;
-  }
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  Future<void> releaseSize() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1);
-
-  @override
-  Future<SftpSession> openSftp() async =>
-      sftp ?? FakeSftpSession(home: '/home/u', tree: {'/home/u': <SftpEntry>[]});
-}
+ControllableAuxSession _tabbedAuxSession({
+  required TermState? state,
+  Completer<TermState?>? fetchGate,
+  Completer<TermState?>? newTabGate,
+  SftpSession? sftp,
+}) => ControllableAuxSession(
+  state: state,
+  onFetchState: fetchGate == null ? null : () => fetchGate.future,
+  onTabAction: newTabGate == null
+      ? null
+      : (action, {id, cwd, harness, prompt}) async {
+          if (action == TerminalTabAction.newTab) {
+            return newTabGate.future;
+          }
+          return state;
+        },
+  sftpSession:
+      sftp ?? FakeSftpSession(home: '/home/u', tree: {'/home/u': <SftpEntry>[]}),
+);
 
 class _DelayedLoadDraftRepository implements ComposeDraftRepository {
   _DelayedLoadDraftRepository(this._inner, this.loadGate);
@@ -242,7 +176,7 @@ void main() {
     (tester) async {
       final drafts = await createDraftStore();
       final workspace = createWorkspace(
-        FakeTerminalRepository.counting((_) => _TabbedAuxSession(state: _twoTabState())),
+        FakeTerminalRepository.counting((_) => _tabbedAuxSession(state: _twoTabState())),
       );
       final controller = workspace.open(buildHost('workstation-a'));
 
@@ -294,8 +228,8 @@ void main() {
       final drafts = await createDraftStore();
       final hostA = buildHost('box-a');
       final hostB = buildHost('box-b');
-      final sessionA = _TabbedAuxSession(state: _twoTabState());
-      final sessionB = _TabbedAuxSession(state: _twoTabState());
+      final sessionA = _tabbedAuxSession(state: _twoTabState());
+      final sessionB = _tabbedAuxSession(state: _twoTabState());
       final workspace = createWorkspace(
         FakeTerminalRepository.mapped(
           <String, SshTerminalSession>{hostA.id: sessionA, hostB.id: sessionB},
@@ -338,7 +272,7 @@ void main() {
     (tester) async {
       final drafts = await createDraftStore();
       final fetchGate = Completer<TermState?>();
-      final session = _TabbedAuxSession(state: null, fetchGate: fetchGate);
+      final session = _tabbedAuxSession(state: null, fetchGate: fetchGate);
       final workspace = createWorkspace(FakeTerminalRepository.immediate(session));
       workspace.open(buildHost('host-1'));
 
@@ -372,7 +306,7 @@ void main() {
         initial: <String, String>{'host-1:tab-1': 'saved tab draft'},
       );
       final fetchGate = Completer<TermState?>();
-      final session = _TabbedAuxSession(state: null, fetchGate: fetchGate);
+      final session = _tabbedAuxSession(state: null, fetchGate: fetchGate);
       final workspace = createWorkspace(FakeTerminalRepository.immediate(session));
       workspace.open(buildHost('host-1'));
 
@@ -407,7 +341,7 @@ void main() {
         loadGate: loadGate,
       );
       final fetchGate = Completer<TermState?>();
-      final session = _TabbedAuxSession(state: null, fetchGate: fetchGate);
+      final session = _tabbedAuxSession(state: null, fetchGate: fetchGate);
       final workspace = createWorkspace(FakeTerminalRepository.immediate(session));
       workspace.open(buildHost('host-1'));
 
@@ -450,7 +384,7 @@ void main() {
         },
         loadGate: loadGate,
       );
-      final session = _TabbedAuxSession(state: _twoTabState());
+      final session = _tabbedAuxSession(state: _twoTabState());
       final workspace = createWorkspace(FakeTerminalRepository.immediate(session));
       final ctrl = workspace.open(buildHost('host-1'));
 
@@ -495,7 +429,7 @@ void main() {
         loadGate: loadGate,
       );
       final fetchGate = Completer<TermState?>();
-      final session = _TabbedAuxSession(state: null, fetchGate: fetchGate);
+      final session = _tabbedAuxSession(state: null, fetchGate: fetchGate);
       final workspace = createWorkspace(FakeTerminalRepository.immediate(session));
       final ctrl = workspace.open(buildHost('host-1'));
 
@@ -536,7 +470,7 @@ void main() {
     (tester) async {
       final drafts = await createDraftStore();
       final newTabGate = Completer<TermState?>();
-      final session = _TabbedAuxSession(
+      final session = _tabbedAuxSession(
         state: _twoTabState(),
         newTabGate: newTabGate,
       );
@@ -595,8 +529,8 @@ void main() {
       final workspace = createWorkspace(
         FakeTerminalRepository.counting(
           (count) => count == 0
-              ? _TabbedAuxSession(state: _twoTabState())
-              : _TabbedAuxSession(state: null, fetchGate: reconnectFetchGate),
+              ? _tabbedAuxSession(state: _twoTabState())
+              : _tabbedAuxSession(state: null, fetchGate: reconnectFetchGate),
         ),
       );
       final ctrl = workspace.open(buildHost('host-1'));
@@ -652,8 +586,8 @@ void main() {
     'clear while TerminalPage is open immediately clears field and never resurrects draft',
     (tester) async {
       final drafts = await createDraftStore();
-      final sessionA = _TabbedAuxSession(state: _twoTabState());
-      final sessionB = _TabbedAuxSession(state: _twoTabState());
+      final sessionA = _tabbedAuxSession(state: _twoTabState());
+      final sessionB = _tabbedAuxSession(state: _twoTabState());
       final workspace = createWorkspace(
         FakeTerminalRepository.mapped(
           {'box-a': sessionA, 'box-b': sessionB},
@@ -731,7 +665,7 @@ void main() {
     (tester) async {
       final drafts = await createDraftStore();
       final workspace = createWorkspace(
-        FakeTerminalRepository.counting((_) => _TabbedAuxSession(state: _twoTabState())),
+        FakeTerminalRepository.counting((_) => _tabbedAuxSession(state: _twoTabState())),
       );
       workspace.open(buildHost('host-1'));
 
@@ -771,7 +705,7 @@ void main() {
     (tester) async {
       final drafts = await createDraftStore();
       final workspace = createWorkspace(
-        FakeTerminalRepository.counting((_) => _TabbedAuxSession(state: _twoTabState())),
+        FakeTerminalRepository.counting((_) => _tabbedAuxSession(state: _twoTabState())),
       );
       workspace.open(buildHost('host-1'));
 
@@ -802,7 +736,7 @@ void main() {
         home: '/home/u',
         tree: {'/home/u': <SftpEntry>[]},
       );
-      final session = _TabbedAuxSession(
+      final session = _tabbedAuxSession(
         state: _twoTabState(),
         sftp: sftpSession,
       );
@@ -877,7 +811,7 @@ void main() {
         debounceDuration: const Duration(seconds: 5),
       );
       final workspace = createWorkspace(
-        FakeTerminalRepository.counting((_) => _TabbedAuxSession(state: _twoTabState())),
+        FakeTerminalRepository.counting((_) => _tabbedAuxSession(state: _twoTabState())),
       );
       workspace.open(buildHost('host-1'));
 
@@ -908,7 +842,7 @@ void main() {
         debounceDuration: const Duration(seconds: 5),
       );
       final workspace = createWorkspace(
-        FakeTerminalRepository.counting((_) => _TabbedAuxSession(state: _twoTabState())),
+        FakeTerminalRepository.counting((_) => _tabbedAuxSession(state: _twoTabState())),
       );
       workspace.open(buildHost('host-1'));
 

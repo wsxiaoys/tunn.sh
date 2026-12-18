@@ -22,6 +22,7 @@ import 'package:tunn_app/main.dart';
 
 import '../../support/core_doubles.dart';
 import '../../support/feedback_doubles.dart';
+import '../../support/pump_helpers.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
@@ -63,28 +64,6 @@ Widget _buildHarness({
       child: const Scaffold(body: Center(child: Text('Terminal content'))),
     ),
   );
-}
-
-/// Polls real-time engine async work (`instantiateImageCodec` / `toByteData`)
-/// without relying on a fixed sleep duration that flakes on slower CI runners.
-Future<void> _pumpUntilFound(
-  WidgetTester tester,
-  Finder finder, {
-  Duration timeout = const Duration(seconds: 5),
-}) async {
-  final deadline = DateTime.now().add(timeout);
-  while (DateTime.now().isBefore(deadline)) {
-    await tester.pump();
-    if (finder.evaluate().isNotEmpty) {
-      await tester.pumpAndSettle();
-      return;
-    }
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 10)),
-    );
-  }
-  await tester.pumpAndSettle();
-  expect(finder, findsOneWidget);
 }
 
 void main() {
@@ -203,7 +182,7 @@ void main() {
       // Tap first screenshot tile to open markup editor and wait for PNG decode.
       await tester.tap(find.byKey(const ValueKey('feedback-screenshot-tile-0')));
       final canvasFinder = find.byKey(const ValueKey('markup-canvas'));
-      await _pumpUntilFound(tester, canvasFinder);
+      await pumpUntilFound(tester, canvasFinder);
       final center = tester.getCenter(canvasFinder);
       await tester.dragFrom(center - const Offset(30, 0), const Offset(60, 0));
       await tester.pumpAndSettle();
@@ -216,7 +195,7 @@ void main() {
 
       await tester.tap(find.byKey(const ValueKey('markup-confirm')));
       final addTileFinder = find.byKey(const ValueKey('feedback-add-screenshot'));
-      await _pumpUntilFound(tester, addTileFinder);
+      await pumpUntilFound(tester, addTileFinder);
 
       // Add a 3rd screenshot via the + Add tile.
       await tester.ensureVisible(addTileFinder);
@@ -290,7 +269,7 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey('feedback-screenshot-tile-0')));
     final canvasFinder = find.byKey(const ValueKey('markup-canvas'));
-    await _pumpUntilFound(tester, canvasFinder);
+    await pumpUntilFound(tester, canvasFinder);
     final center = tester.getCenter(canvasFinder);
     await tester.dragFrom(center - const Offset(30, 0), const Offset(60, 0));
     await tester.pumpAndSettle();
@@ -951,7 +930,7 @@ void main() {
     expect(sendFeedbackItem, findsOneWidget);
     await tester.tap(sendFeedbackItem);
 
-    await _pumpUntilFound(
+    await pumpUntilFound(
       tester,
       find.byKey(const ValueKey('feedback-screenshot-strip')),
     );

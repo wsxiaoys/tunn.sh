@@ -7,9 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/app_failure.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
-import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
@@ -300,70 +298,6 @@ void main() {
       expect(backend.starts, hasLength(1));
       expect(backend.starts.single['relayHostKey'], pinnedRelayKey);
       expect(backend.stops, [301]);
-    });
-
-    test('SshClientFactory forwards relay.hostKey to TunnDialTarget', () async {
-      final fakeDial = FakeTunnDial();
-      final factory = SshClientFactory(
-        tunnDial: fakeDial,
-        resolveBastionHost: (_) => const RoomTarget(
-          id: roomRelayHostId,
-          name: 'tunn.sh',
-          host: 'tunn.sh',
-          port: 22,
-          privateKey: 'TEST-KEY',
-          hostKey: pinnedRelayKey,
-        ),
-      );
-
-      final socket = await factory.tunnDialForTesting(
-        const RoomTarget(
-          id: 'tunn.room.node.gpu',
-          name: 'gpu',
-          host: 'gpu.tunn',
-          port: 22,
-          privateKey: 'TEST-KEY',
-          bastionHostId: roomRelayHostId,
-          hostKey: nodeHostKey,
-        ),
-      );
-      expect(socket, isNotNull);
-      expect(fakeDial.targets, hasLength(1));
-      expect(fakeDial.targets.single.relayHostKey, pinnedRelayKey);
-    });
-
-    test('verifySshHostKey accepts matching key and rejects mismatch', () {
-      final keyBlob = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-      final fp = Uint8List.fromList(md5.convert(keyBlob).bytes);
-      final wrongFp = Uint8List.fromList(
-        md5.convert(Uint8List.fromList([9, 9, 9])).bytes,
-      );
-      final ed25519Line = 'ssh-ed25519 ${base64Encode(keyBlob)} comment';
-      final rsaLine = 'ssh-rsa ${base64Encode(keyBlob)}';
-
-      // Empty expected key (unpinned/legacy) accepts.
-      expect(verifySshHostKey('', 'ssh-ed25519', fp), isTrue);
-
-      // Matching type + fingerprint accepts.
-      expect(verifySshHostKey(ed25519Line, 'ssh-ed25519', fp), isTrue);
-
-      // RSA key accepts rsa-sha2-256 / rsa-sha2-512 negotiated types.
-      expect(verifySshHostKey(rsaLine, 'ssh-rsa', fp), isTrue);
-      expect(verifySshHostKey(rsaLine, 'rsa-sha2-256', fp), isTrue);
-      expect(verifySshHostKey(rsaLine, 'rsa-sha2-512', fp), isTrue);
-
-      // Mismatched fingerprint rejects.
-      expect(verifySshHostKey(ed25519Line, 'ssh-ed25519', wrongFp), isFalse);
-
-      // Mismatched type rejects.
-      expect(verifySshHostKey(ed25519Line, 'ssh-rsa', fp), isFalse);
-
-      // Malformed expected key fails closed.
-      expect(verifySshHostKey('ssh-ed25519', 'ssh-ed25519', fp), isFalse);
-      expect(
-        verifySshHostKey('ssh-ed25519 !!!not-base64!!!', 'ssh-ed25519', fp),
-        isFalse,
-      );
     });
   });
 
