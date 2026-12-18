@@ -17,7 +17,7 @@ import '../../support/terminal_doubles.dart';
 /// iPhone 13/14 portrait, in physical pixels (3x device pixel ratio).
 const _iphonePortraitPhysical = Size(390 * 3, 844 * 3);
 
-const _link = 'https://tunn.sh/app#t=secret123';
+const _link = 'https://app.tunn.sh/#t=secret123';
 
 void _setIphonePortrait(WidgetTester tester, {double keyboardInset = 0}) {
   tester.view.physicalSize = _iphonePortraitPhysical;

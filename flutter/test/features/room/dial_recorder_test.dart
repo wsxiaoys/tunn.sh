@@ -1179,7 +1179,7 @@ void main() {
         isNull,
       );
       expect(parseNetworkDiagnosticDeepLink('tunn://inbox'), isNull);
-      expect(parseNetworkDiagnosticDeepLink('https://tunn.sh/app'), isNull);
+      expect(parseNetworkDiagnosticDeepLink('https://app.tunn.sh/#t=abc'), isNull);
       expect(
         parseNetworkDiagnosticDeepLink('tunn://network-diagnostic/extra'),
         isNull,

@@ -52,8 +52,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:scheme="https"
-                    android:host="tunn.sh"
-                    android:pathPrefix="/app" />
+                    android:host="app.tunn.sh" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

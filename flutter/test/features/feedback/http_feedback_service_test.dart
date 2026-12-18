@@ -23,7 +23,7 @@ void main() {
       responseBody = '{"ok":true}';
 
       server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      endpoint = Uri.parse('http://127.0.0.1:${server.port}/app/feedback');
+      endpoint = Uri.parse('http://127.0.0.1:${server.port}/feedback');
       server.listen((request) async {
         capturedContentType = request.headers.value(
           HttpHeaders.contentTypeHeader,
@@ -44,6 +44,13 @@ void main() {
 
     tearDown(() async {
       await server.close(force: true);
+    });
+
+    test('defaultEndpoint points at https://app.tunn.sh/feedback', () {
+      expect(
+        HttpFeedbackService.defaultEndpoint.toString(),
+        'https://app.tunn.sh/feedback',
+      );
     });
 
     test(

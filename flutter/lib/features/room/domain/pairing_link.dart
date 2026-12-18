@@ -7,7 +7,7 @@ const String defaultPairingRelay = 'wss://tunn.sh';
 const String pairPath = '/v1/pair';
 
 /// A pairing link the room TUI shows as a QR code and copies to the clipboard:
-/// `https://<app-host>/app#t=<secret>[&relay=<ws-url>]`.
+/// `https://app.tunn.sh/#t=<secret>[&relay=<ws-url>]`.
 ///
 /// The secret and the relay ride in the `#fragment`, so neither ever reaches
 /// a server log; the app host only supplies the page [origin] the relay checks
@@ -29,20 +29,12 @@ class PairingLink {
     }
     final uri = Uri.tryParse(text);
     if (uri == null ||
-        (uri.scheme != 'https' && uri.scheme != 'http') ||
-        uri.host.isEmpty) {
+        uri.scheme != 'https' ||
+        uri.host.toLowerCase() != 'app.tunn.sh' ||
+        (uri.path.isNotEmpty && uri.path != '/')) {
       throw const PairingLinkException(
         'This is not a tunn.sh pairing link. It should look like '
-        'https://tunn.sh/app#t=…',
-      );
-    }
-    final path = uri.path.endsWith('/')
-        ? uri.path.substring(0, uri.path.length - 1)
-        : uri.path;
-    if (path != '/app') {
-      throw const PairingLinkException(
-        'This is not a tunn.sh pairing link. It should look like '
-        'https://tunn.sh/app#t=…',
+        'https://app.tunn.sh/#t=…',
       );
     }
     final Map<String, String> fragment;

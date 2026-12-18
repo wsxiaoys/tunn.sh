@@ -395,17 +395,19 @@ object TunnNotificationHelper {
             (path.isNullOrEmpty() || path == "/")
     }
 
-    private fun isPairingAppLink(uri: Uri?): Boolean =
-        uri != null &&
-            uri.scheme.equals("https", ignoreCase = true) &&
-            uri.host.equals("tunn.sh", ignoreCase = true) &&
-            (uri.path == "/app" || uri.path == "/app/")
+    private fun isPairingAppLink(uri: Uri?): Boolean {
+        if (uri == null) return false
+        val path = uri.path
+        return uri.scheme.equals("https", ignoreCase = true) &&
+            uri.host.equals("app.tunn.sh", ignoreCase = true) &&
+            (path.isNullOrEmpty() || path == "/")
+    }
 
     /**
      * Extracts a `tunn://inbox` deep link from a Live Status notification tap
      * ([EXTRA_OPEN_INBOX]) or a `tunn://inbox` URI launch intent, a
      * `tunn://network-diagnostic` URI launch intent (verbatim, preserving query
-     * parameters), or an `https://tunn.sh/app` pairing App Link URI (verbatim,
+     * parameters), or an `https://app.tunn.sh` pairing App Link URI (verbatim,
      * preserving the `#fragment`).
      */
     fun extractDeepLink(intent: Intent?): String? {

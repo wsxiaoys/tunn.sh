@@ -116,6 +116,60 @@ class TunnNotificationHelperTest {
     }
 
     @Test
+    fun extractPairingAppLinkAcceptsRootAndEmptyPathAndClearsData() {
+        val slashRaw = "https://app.tunn.sh/#t=abc"
+        val slashIntent = fakeIntent(
+            initialData = fakeUri(
+                raw = slashRaw,
+                scheme = "https",
+                host = "app.tunn.sh",
+                path = "/",
+            ),
+        )
+        assertEquals(slashRaw, TunnNotificationHelper.extractDeepLink(slashIntent))
+        TunnNotificationHelper.clearDeepLinkExtras(slashIntent)
+        assertNull(slashIntent.data)
+
+        val emptyRaw = "https://app.tunn.sh#t=abc"
+        val emptyIntent = fakeIntent(
+            initialData = fakeUri(
+                raw = emptyRaw,
+                scheme = "https",
+                host = "app.tunn.sh",
+                path = "",
+            ),
+        )
+        assertEquals(emptyRaw, TunnNotificationHelper.extractDeepLink(emptyIntent))
+        TunnNotificationHelper.clearDeepLinkExtras(emptyIntent)
+        assertNull(emptyIntent.data)
+    }
+
+    @Test
+    fun extractPairingAppLinkRejectsLegacyAppPathAndHost() {
+        val legacyPathUri = fakeUri(
+            raw = "https://app.tunn.sh/app#t=abc",
+            scheme = "https",
+            host = "app.tunn.sh",
+            path = "/app",
+        )
+        val legacyPathIntent = fakeIntent(initialData = legacyPathUri)
+        assertNull(TunnNotificationHelper.extractDeepLink(legacyPathIntent))
+        TunnNotificationHelper.clearDeepLinkExtras(legacyPathIntent)
+        assertEquals(legacyPathUri, legacyPathIntent.data)
+
+        val legacyHostUri = fakeUri(
+            raw = "https://tunn.sh/app#t=abc",
+            scheme = "https",
+            host = "tunn.sh",
+            path = "/app",
+        )
+        val legacyHostIntent = fakeIntent(initialData = legacyHostUri)
+        assertNull(TunnNotificationHelper.extractDeepLink(legacyHostIntent))
+        TunnNotificationHelper.clearDeepLinkExtras(legacyHostIntent)
+        assertEquals(legacyHostUri, legacyHostIntent.data)
+    }
+
+    @Test
     fun richAlertTapPayloadIncludesRoomAndClearsAllTapExtras() {
         val envelope = PushAlertEnvelope(
             room = "hazy-gecko-59",

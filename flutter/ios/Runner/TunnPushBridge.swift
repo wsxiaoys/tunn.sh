@@ -46,7 +46,7 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate, TunnPush
       outgoing = "tunn://inbox"
     } else if scheme == "tunn" && host == "network-diagnostic" && (url.path.isEmpty || url.path == "/") {
       outgoing = url.absoluteString
-    } else if scheme == "https" && host == "tunn.sh" && (url.path == "/app" || url.path == "/app/") {
+    } else if scheme == "https" && host == "app.tunn.sh" && (url.path == "/" || url.path.isEmpty) {
       outgoing = url.absoluteString
     } else {
       return false

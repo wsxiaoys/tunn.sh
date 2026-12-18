@@ -6,7 +6,7 @@
 	<string>$(APS_ENVIRONMENT)</string>
 	<key>com.apple.developer.associated-domains</key>
 	<array>
-		<string>applinks:tunn.sh</string>
+		<string>applinks:app.tunn.sh</string>
 	</array>
 	<key>com.apple.security.application-groups</key>
 	<array>
