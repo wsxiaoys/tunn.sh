@@ -49,6 +49,7 @@ type Config struct {
 	Signer     ssh.Signer          // the app's key
 	HostKey    ssh.HostKeyCallback // relay host-key pin; nil accepts any (the app must pin)
 	HostKeyPin string              // canonical relay host-key pin identity for RelayPool keying
+	Room       string              // room ID for passive LAN mDNS discovery; "" disables mDNS unless TUNN_ROOM is set
 	Log        io.Writer           // diagnostics; nil discards
 	Cache      link.CacheStore     // optional cache store (nil disables persistence)
 	Transport  link.RelayTransport // optional relay transport override (nil uses default relayssh client)
@@ -154,6 +155,7 @@ func Start(cfg Config) (*Session, error) {
 		Relay:          cfg.Relay,
 		Target:         cfg.Target,
 		Port:           cfg.Port,
+		Room:           cfg.Room,
 		Cache:          cfg.Cache,
 		Log:            logw,
 		RelayTransport: tr,

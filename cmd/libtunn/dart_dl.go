@@ -243,7 +243,7 @@ func roomWatchStartDart(relay, user, keyPEM, hostKeyLine string, port int64, dar
 }
 
 // dialStartDart is the testable Go implementation behind tunn_dial_start.
-func dialStartDart(relay, target, port, user, keyPEM, hostKeyLine string, dartPort int64, dartAPI unsafe.Pointer) string {
+func dialStartDart(relay, target, port, user, keyPEM, hostKeyLine, room string, dartPort int64, dartAPI unsafe.Pointer) string {
 	if dartPort == 0 {
 		return errorJSON(errors.New("dial: invalid port"))
 	}
@@ -255,7 +255,7 @@ func dialStartDart(relay, target, port, user, keyPEM, hostKeyLine string, dartPo
 		return errorJSON(errors.New("dial: dart api not initialized"))
 	}
 	return dialStart(
-		relay, target, port, user, keyPEM, hostKeyLine,
+		relay, target, port, user, keyPEM, hostKeyLine, room,
 		func(chunk []byte) bool { return postDartBytes(dartPort, chunk) },
 		func(msg string) bool { return postDartString(dartPort, msg) },
 	)

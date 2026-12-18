@@ -19,6 +19,7 @@ class RoomTarget {
     this.shell = '',
     this.platform = '',
     this.hostKey = '',
+    this.roomId = '',
   });
 
   final String id;
@@ -56,6 +57,10 @@ class RoomTarget {
   /// (`ssh-ed25519 AAAA…`). Empty for unpinned/legacy targets.
   final String hostKey;
 
+  /// The room ID this target belongs to, passed to the embedded dial bridge for
+  /// passive LAN mDNS discovery. Empty when unknown.
+  final String roomId;
+
   bool get hasBastion => bastionHostId.trim().isNotEmpty;
 
   String get endpoint {
@@ -81,6 +86,7 @@ class RoomTarget {
     String? shell,
     String? platform,
     String? hostKey,
+    String? roomId,
   }) {
     return RoomTarget(
       id: id ?? this.id,
@@ -97,6 +103,7 @@ class RoomTarget {
       shell: shell ?? this.shell,
       platform: platform ?? this.platform,
       hostKey: hostKey ?? this.hostKey,
+      roomId: roomId ?? this.roomId,
     );
   }
 }

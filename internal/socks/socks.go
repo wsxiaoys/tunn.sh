@@ -41,6 +41,7 @@ import (
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
+	"tunn.sh/internal/x/link"
 )
 
 // SOCKS5 constants (RFC 1928 §3, RFC 1929 §2).
@@ -118,6 +119,7 @@ type Config struct {
 	RelayHostKeyPin string              // canonical relay host-key pin identity for RelayPool keying
 	Nodes           []NodeEntry         // the room's nodes
 	Log             io.Writer           // diagnostics; nil discards
+	Cache           link.CacheStore     // optional peer/ticket cache store; nil falls back to a fresh in-memory store
 
 	// Dialer overrides how a node's inner sshd is reached. Nil selects the
 	// production dialer (the in-process `tunn dial` engine); see Dialer.
@@ -180,10 +182,14 @@ func Start(cfg Config) (*Server, error) {
 		// so the embedding GUI's stderr stays clean. Same treatment as
 		// internal/device/bridge, whose dial engine this package shares.
 		device.QuietStdLog()
+		cache := cfg.Cache
+		if cache == nil {
+			cache = device.NewMemStore()
+		}
 		d = &dialer{
 			relay: cfg.Relay, user: sshUser(cfg.User),
 			signer: cfg.Signer, relayKey: cfg.RelayHostKey, relayKeyPin: cfg.RelayHostKeyPin,
-			log: cfg.Log, cache: device.NewMemStore(),
+			log: cfg.Log, cache: cache,
 		}
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

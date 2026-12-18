@@ -78,14 +78,14 @@ func TestDialStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
 	})
 
 	// Uninitialized Dart API with a non-zero port must fail synchronously.
-	got := decodeReply(t, dialStartDart("127.0.0.1:22", "gpu.tunn", "22", "tunn", key, "", 42, nil))
+	got := decodeReply(t, dialStartDart("127.0.0.1:22", "gpu.tunn", "22", "tunn", key, "", "", 42, nil))
 	if got["error"] == nil {
 		t.Fatalf("uninitialized dartAPI = %v, want synchronous error", got)
 	}
 
 	// port == 0 must fail synchronously even if the Dart API is initialized.
 	dartAPIInit.Store(true)
-	got = decodeReply(t, dialStartDart("127.0.0.1:22", "gpu.tunn", "22", "tunn", key, "", 0, nil))
+	got = decodeReply(t, dialStartDart("127.0.0.1:22", "gpu.tunn", "22", "tunn", key, "", "", 0, nil))
 	if got["error"] == nil {
 		t.Fatalf("port == 0 = %v, want synchronous error", got)
 	}

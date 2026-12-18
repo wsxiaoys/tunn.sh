@@ -21,6 +21,7 @@ abstract interface class TunnDialBackend {
     required String user,
     required String keyPem,
     required String relayHostKey,
+    String room = '',
     required int dartPort,
     required Pointer<Void> dartApi,
   });
@@ -257,6 +258,7 @@ class TunnDialLibrary implements TunnDialBackend {
     required String user,
     required String keyPem,
     required String relayHostKey,
+    String room = '',
     required int dartPort,
     required Pointer<Void> dartApi,
   }) {
@@ -267,6 +269,7 @@ class TunnDialLibrary implements TunnDialBackend {
       final userC = user.toNativeUtf8(allocator: arena);
       final keyC = keyPem.toNativeUtf8(allocator: arena);
       final hostKeyC = relayHostKey.toNativeUtf8(allocator: arena);
+      final roomC = room.toNativeUtf8(allocator: arena);
       return consumeNativeUtf8(
         _start(
           relayC,
@@ -275,6 +278,7 @@ class TunnDialLibrary implements TunnDialBackend {
           userC,
           keyC,
           hostKeyC,
+          roomC,
           dartPort,
           dartApi,
         ),

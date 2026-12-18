@@ -206,6 +206,18 @@ void main() {
       expect(hint, contains('laptop.tunn'));
     });
 
+    test('points at the port for Android WebView ERROR_CONNECT (-6)', () {
+      final hint = browserLoadErrorHint(
+        const BrowserLoadError(
+          url: 'http://laptop.tunn:8080',
+          code: browserAndroidCannotConnectErrorCode,
+          message: 'net::ERR_CONNECTION_REFUSED',
+        ),
+        offline,
+      );
+      expect(hint, contains('Nothing answered on laptop.tunn'));
+    });
+
     test('gives no hint for an unrelated error code', () {
       expect(
         browserLoadErrorHint(

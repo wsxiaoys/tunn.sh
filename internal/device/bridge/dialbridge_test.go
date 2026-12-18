@@ -495,3 +495,24 @@ func (b *blackholeablePipeDuplex) Close() error {
 	b.once.Do(func() { close(b.closed) })
 	return b.Conn.Close()
 }
+
+// TestStartThreadsRoomToDialConfig verifies that a non-empty Config.Room
+// survives device.ApplyDialEnv and reaches dial.Config.Room for LAN mDNS.
+func TestStartThreadsRoomToDialConfig(t *testing.T) {
+	t.Setenv("TUNN_ROOM", "env-room-should-not-win")
+	s, err := Start(Config{
+		Relay:     "127.0.0.1:2222",
+		Target:    "gpu.tunn",
+		Port:      "22",
+		Room:      "room-lan-42",
+		Transport: blockingTransport{},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if s.cfg.Room != "room-lan-42" {
+		t.Fatalf("dial.Config.Room = %q, want %q", s.cfg.Room, "room-lan-42")
+	}
+}

@@ -376,20 +376,35 @@ extension _AppShellRoutes on _AppShellState {
     );
   }
 
-  /// Tears down the active room's workspace: stops the room's SOCKS5 proxy,
-  /// clears compose drafts, closes all live terminal sessions and browser
-  /// tabs (including ephemeral ones), and disconnects the room controller.
-  Future<void> _teardownRoomWorkspace() async {
+  /// Tears down all room-scoped live resources when leaving a room: stops the
+  /// room's SOCKS5 proxy, clears compose drafts and inbox filter state, closes
+  /// all live terminal sessions and browser tabs (including ephemeral ones),
+  /// and drops the live node map.
+  ///
+  /// Invoked on every path that leaves a room — Room menu disconnect,
+  /// error-page re-enroll, pairing-link room switch, and any transition to
+  /// [RoomStatus.needsSetup] such as key regeneration or relay denial.
+  ///
+  /// Synchronous and idempotent: it does NOT call
+  /// [RoomController.disconnect], so the `-> needsSetup` observer in
+  /// `_onRoomControllerChanged` cannot re-enter `disconnect()`. Callers that
+  /// leave a room await `disconnect()` separately after this helper returns.
+  void _teardownRoomWorkspace() {
+    _lastLiveNodeAgentsMap = const <String, List<RoomAgent>>{};
     _socksSyncCoordinator.stopProxy();
     _composeDraftStore.clear().ignore();
+    _navigationCoordinator.resetInboxFilter();
     unawaited(widget.workspaceController.closeAll());
     unawaited(_browserWorkspace.closeAllTabs(includeEphemeral: true));
-    await widget.roomController.disconnect();
   }
 
-  /// Disconnects from the room: stops the room's SOCKS5 proxy and returns to
+  /// Disconnects from the room: tears down the active room's workspace (SOCKS5
+  /// proxy, compose drafts, terminal sessions, browser tabs) and returns to
   /// onboarding at once (via [RoomController.disconnect], which persists the
   /// disconnected state), while every live terminal session and browser tab is
   /// torn down in the background so a slow SSH close never freezes the UI.
-  Future<void> _disconnect() => _teardownRoomWorkspace();
+  Future<void> _disconnect() async {
+    _teardownRoomWorkspace();
+    await widget.roomController.disconnect();
+  }
 }

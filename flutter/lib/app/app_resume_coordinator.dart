@@ -169,6 +169,7 @@ class AppResumeCoordinator {
     }
 
     unawaited(roomController.refreshSilently());
+    unawaited(workspaceController.handleAppResumed());
     (_onForegroundNetworkReset ?? _onResumedAfterReset)?.call();
   }
 

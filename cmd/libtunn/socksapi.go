@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"tunn.sh/internal/socks"
+	"tunn.sh/internal/x/link"
 )
 
 // socksMu guards socksServers: a live SOCKS5 proxy is looked up by the loopback
@@ -40,6 +41,10 @@ func socksStart(relay, user, keyPEM, hostKeyLine, nodesJSON string) string {
 	if err != nil {
 		return errorJSON(err)
 	}
+	var cache link.CacheStore
+	if libtunnCache != nil {
+		cache = libtunnCache
+	}
 	srv, err := socks.Start(socks.Config{
 		Relay:           cfg.Relay,
 		User:            cfg.User,
@@ -47,6 +52,7 @@ func socksStart(relay, user, keyPEM, hostKeyLine, nodesJSON string) string {
 		RelayHostKey:    cfg.HostKey,
 		RelayHostKeyPin: cfg.HostKeyPin,
 		Nodes:           nodes,
+		Cache:           cache,
 	})
 	if err != nil {
 		return errorJSON(err)

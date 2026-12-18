@@ -802,9 +802,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (_lastRoomStatus != RoomStatus.loading &&
         _lastRoomStatus != RoomStatus.needsSetup &&
         status == RoomStatus.needsSetup) {
-      _lastLiveNodeAgentsMap = const <String, List<RoomAgent>>{};
-      _composeDraftStore.clear().ignore();
-      _navigationCoordinator.resetInboxFilter();
+      _teardownRoomWorkspace();
     }
     _lastRoomStatus = status;
     _syncBrowserNodes();
@@ -1014,7 +1012,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       _pairingConfirmDialogOpen = false;
     }
     if (!mounted || confirmed != true) return;
-    await _teardownRoomWorkspace();
+    _teardownRoomWorkspace();
+    await widget.roomController.disconnect();
     if (!mounted) return;
     Navigator.of(context).popUntil((route) => route.isFirst);
     unawaited(widget.roomController.pairWithLink(url));

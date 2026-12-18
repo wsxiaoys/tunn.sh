@@ -134,6 +134,7 @@ class RoomController extends ChangeNotifier {
     port: _relay.port,
     privateKey: _identity?.privateKeyPem ?? '',
     hostKey: _relay.hostKey,
+    roomId: _room?.room ?? '',
   );
 
   bool isRelayHost(String id) => id == roomRelayHostId;
@@ -155,6 +156,7 @@ class RoomController extends ChangeNotifier {
     shell: node.shell,
     platform: node.platform,
     hostKey: node.hostKey,
+    roomId: _room?.room ?? '',
   );
 
   /// Loads the persisted identity and relay, generating a keypair on the very

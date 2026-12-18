@@ -123,10 +123,10 @@ func TestSocksStartReplyShape(t *testing.T) {
 func TestDialStartBadInputs(t *testing.T) {
 	t.Parallel()
 	key, _ := testKeyPEM(t)
-	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", "dev", "not-a-key", "", nil, nil)); got["error"] == nil {
+	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", "dev", "not-a-key", "", "", nil, nil)); got["error"] == nil {
 		t.Fatalf("dialStart(bad key) = %v, want an error", got)
 	}
-	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", "dev", key, "not-a-host-key", nil, nil)); got["error"] == nil {
+	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", "dev", key, "not-a-host-key", "", nil, nil)); got["error"] == nil {
 		t.Fatalf("dialStart(bad host key) = %v, want an error", got)
 	}
 }
@@ -293,7 +293,7 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 		events []string
 	)
 	reply := decodeReply(t, dialStart(
-		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "",
+		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "", "room-42",
 		func(b []byte) bool {
 			mu.Lock()
 			chunks = append(chunks, append([]byte(nil), b...))
@@ -308,6 +308,9 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 		},
 	))
 	id := decodeDialID(t, reply)
+	if sess.cfg.Room != "room-42" {
+		t.Fatalf("bridge.Config.Room = %q, want %q", sess.cfg.Room, "room-42")
+	}
 
 	// Writes: normal -> 0, empty -> 0, buffer full -> -2, unknown/zero ID -> -1.
 	if rc := dialWrite(id, []byte("hello")); rc != 0 {
@@ -388,7 +391,7 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 	events = nil
 	mu.Unlock()
 	reply2 := decodeReply(t, dialStart(
-		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "",
+		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "", "",
 		func([]byte) bool { return true },
 		func(msg string) bool {
 			mu.Lock()
@@ -435,7 +438,7 @@ func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
 		releaseRoute  = make(chan struct{})
 	)
 	reply := decodeReply(t, dialStart(
-		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "",
+		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "", "",
 		func([]byte) bool { return true },
 		func(msg string) bool {
 			mu.Lock()
@@ -573,7 +576,7 @@ func TestDialStopIsNonBlockingAndAbortsData(t *testing.T) {
 
 	var dataCalls int
 	reply := decodeReply(t, dialStart(
-		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "",
+		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "", "",
 		func([]byte) bool {
 			dataCalls++
 			return true
@@ -635,8 +638,8 @@ func TestDialProbeSingleAndAll(t *testing.T) {
 		return s, nil
 	}
 
-	r1 := decodeReply(t, dialStart("127.0.0.1:2222", "a.tunn", "22", "tunn", key, "", nil, nil))
-	r2 := decodeReply(t, dialStart("127.0.0.1:2222", "b.tunn", "22", "tunn", key, "", nil, nil))
+	r1 := decodeReply(t, dialStart("127.0.0.1:2222", "a.tunn", "22", "tunn", key, "", "", nil, nil))
+	r2 := decodeReply(t, dialStart("127.0.0.1:2222", "b.tunn", "22", "tunn", key, "", "", nil, nil))
 	id1 := decodeDialID(t, r1)
 	id2 := decodeDialID(t, r2)
 	defer dialStop(id1)

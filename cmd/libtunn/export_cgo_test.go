@@ -13,7 +13,7 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 	}
 	for name, call := range map[string]func() string{
 		"tunn_dial_start": func() string {
-			p := tunn_dial_start(nil, nil, nil, nil, nil, nil, 0, nil)
+			p := tunn_dial_start(nil, nil, nil, nil, nil, nil, nil, 0, nil)
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
