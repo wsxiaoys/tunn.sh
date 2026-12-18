@@ -46,6 +46,18 @@ func (p Public) SSH() string {
 	return "ssh -p " + p.Port + " " + p.Host
 }
 
+// SkillSCP is the command to copy the tunn agent skill from skills@<host>.
+func (p Public) SkillSCP() string {
+	host := p.Host
+	if host == "" {
+		host = "tunn.sh"
+	}
+	if p.Port == "22" || p.Port == "" {
+		return "mkdir -p ~/.agents/skills && scp -r skills@" + host + ":tunn ~/.agents/skills/"
+	}
+	return "mkdir -p ~/.agents/skills && scp -P " + p.Port + " -r skills@" + host + ":tunn ~/.agents/skills/"
+}
+
 // ── client binaries ────────────────────────────────────────────────────────
 
 // client is one `tunn` binary known to this server, either present on disk

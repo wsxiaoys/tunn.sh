@@ -3,9 +3,9 @@
 // that gives every caller the short `ssh <name>.tunn` form. Both the node
 // client (via `connect`, which pins the node's identity) and the server
 // (which serves the block to any machine with `ssh tunn.sh install | sh`)
-// build the same block, so there is one format and one installer. It is the
-// ssh-config half of the room's two served installers; internal/skill serves
-// the agent skill the same way, with `ssh tunn.sh skill | sh`.
+// build the same block, so there is one format and one installer. For the
+// agent skill, internal/skill embeds the template served over `skills@tunn.sh`
+// via SFTP/SCP (`mkdir -p ~/.agents/skills && scp -r skills@tunn.sh:tunn ~/.agents/skills/`).
 //
 // The `Host *.tunn` entry has two modes. The default (what `install`
 // and `tunn connect` install) writes a `ProxyCommand` that runs the tunn

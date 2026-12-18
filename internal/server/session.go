@@ -52,9 +52,10 @@ func (s *Server) refusedAtDoor(sess ssh.Session) (res store.LookupResult, ok, re
 // run: the client discovery, dial, and push registration surface, plus help.
 // A paired app is access-only: it cannot open the room TUI or administer the
 // room, and the node and onboarding commands (connect, download, install,
-// skill, sync) are refused. `ssh -J` to a node is handleDirectTCPIP's. An ssh
-// device (a key added from the TUI, kind "ssh") is not limited here: it is the
-// room owner's key, manages the room, and may also be a node.
+// sync) as well as `skills@` SFTP/SCP are refused. `ssh -J` to a node is
+// handleDirectTCPIP's. An ssh device (a key added from the TUI, kind "ssh") is
+// not limited here: it is the room owner's key, manages the room, and may also
+// be a node.
 var appCommands = map[string]bool{
 	"info": true, "resolve": true, "punch": true, "relay": true, "signal": true, "diag": true, "push": true,
 	"help": true, "--help": true, "-h": true,
@@ -84,6 +85,10 @@ func (s *Server) handleSession(sess ssh.Session) {
 	if refused {
 		return
 	}
+	if sess.User() == skillsUser {
+		s.handleSkillsSession(sess, res, ok)
+		return
+	}
 	args := sess.Command()
 	if ok && res.IsApp() && refusedApp(sess, res, args) {
 		return
@@ -102,8 +107,6 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdDownloadWithLookup(sess, args[1:], ok)
 	case "install":
 		code = s.cmdInstall(sess, args[1:])
-	case "skill":
-		code = s.cmdSkillWithLookup(sess, args[1:], res, ok)
 	case "sync":
 		code = s.cmdSyncWithLookup(sess, args[1:], res, ok)
 	case "resolve":
@@ -210,7 +213,7 @@ func (s *Server) writeHelp(w io.Writer) {
 		{c + " connect [--foreground] [--name <name>] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
 		{c + " connect --code <code> [--name <name>] | sh", "join with an invite code minted in the TUI ([1] nodes → i)"},
 		{c + " install [--ps1] | sh", "install tunn, ssh config, and agent skill on this machine (--ps1 for PowerShell)"},
-		{c + " skill [--ps1] | sh", "install the agent skill for coding agents (once; --ps1 for PowerShell)"},
+		{s.Public.SkillSCP(), "install or refresh the agent skill for coding agents"},
 		{c + " info [--json]", "the nodes you can reach: OS and commands to use"},
 		{"ssh <name>.tunn", "login shell on a node (or its --shell command) (E2EE)"},
 		{"ssh <name>.tunn '<cmd>'", "run a command; scp/sftp/rsync work too"},
@@ -224,7 +227,7 @@ func (s *Server) writeHelp(w io.Writer) {
 	fmt.Fprintln(w, "The <name>.tunn target needs the ssh config block once: install it with")
 	fmt.Fprintln(w, "`"+c+" install | sh` (`connect` installs it on a node). Coding agents read")
 	fmt.Fprintln(w, "the room's agent skill, included in `install` and `connect` (or standalone")
-	fmt.Fprintln(w, "with `"+c+" skill | sh`).")
+	fmt.Fprintln(w, "with `"+s.Public.SkillSCP()+"`).")
 	fmt.Fprintln(w, "An agent reaches the room as the key of the machine it runs on, so its reach")
 	fmt.Fprintln(w, "is that member's access; enrol a node with a node-only key to bound it.")
 }

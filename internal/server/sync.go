@@ -13,8 +13,8 @@ import (
 // An authorized room member (a caller running `tunn dial`) asks the relay what
 // the current client build and room ID are, so it can refresh `$cache/tunn`,
 // ~/.ssh/config and its locally rendered agent skill in the background —
-// decoupled from the relay's own punch path. It authenticates exactly like
-// cmdSkill/cmdDownload: a key that is in no room is refused. The reply is
+// decoupled from the relay's own punch path. It authenticates like
+// cmdDownload: a key that is in no room is refused. The reply is
 // compact JSON:
 //
 //	{"build":"<sha256>","download_url":"<https-url>","room":"<room-id>"}

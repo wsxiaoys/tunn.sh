@@ -19,16 +19,15 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/selfupdate"
-	"tunn.sh/internal/skill"
 	"tunn.sh/internal/sshconfig"
 	"tunn.sh/internal/store"
 )
 
 // TestWindowsPS1InstallersLive exercises the real generated PowerShell
-// installers (`install --ps1`, `install --dial=false --ps1`, and
-// `skill --ps1`) against a live in-process tunn.sh SSH server using real
-// Win32-OpenSSH (`ssh.exe`), Windows PowerShell 5.1 (`powershell.exe`), and
-// PowerShell 7 (`pwsh.exe`) when present.
+// installers (`install --ps1` and `install --dial=false --ps1`) against a
+// live in-process tunn.sh SSH server using real Win32-OpenSSH (`ssh.exe`),
+// Windows PowerShell 5.1 (`powershell.exe`), and PowerShell 7 (`pwsh.exe`)
+// when present.
 func TestWindowsPS1InstallersLive(t *testing.T) {
 	t.Parallel()
 	sshExe, err := exec.LookPath("ssh")
@@ -73,8 +72,8 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close() })
 	go func() { _ = srv.SSH.Serve(ln) }()
 
-	// Generate a throwaway caller SSH key and register it in a room so `skill`
-	// succeeds as well as `install` and `download`.
+	// Generate a throwaway caller SSH key and register it in a room so `install`
+	// and `download` succeed.
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -83,8 +82,7 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	room, err := srv.Mesh.Store.CreateRoom(store.KeyString(sshPub))
-	if err != nil {
+	if _, err := srv.Mesh.Store.CreateRoom(store.KeyString(sshPub)); err != nil {
 		t.Fatalf("CreateRoom: %v", err)
 	}
 
@@ -139,11 +137,6 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 			t.Cleanup(func() {
 				stopExeProcesses(installedBin)
 			})
-			// Pre-create .claude so `skill --ps1` exercises the Claude copy path.
-			claudeRoot := filepath.Join(home, ".claude")
-			if err := os.MkdirAll(claudeRoot, 0o755); err != nil {
-				t.Fatal(err)
-			}
 
 			env := replaceEnv(os.Environ(), map[string]string{
 				"USERPROFILE":  home,
@@ -261,52 +254,6 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 			}
 			if strings.Count(string(jumpCfg), sshconfig.BlockStart) != 1 {
 				t.Fatalf("expected exactly 1 managed block:\n%s", jumpCfg)
-			}
-
-			// 3. Run `skill --ps1 | Out-String | iex`, then replace .claude\skills\tunn
-			//    with a directory junction to .agents\skills\tunn and re-run to prove
-			//    symlink/junction safety.
-			skillCmd := fmt.Sprintf(
-				`$ErrorActionPreference = 'Continue'; `+
-					`%s -p %s 127.0.0.1 skill --ps1 | Out-String | iex; `+
-					`Write-Output ("EAP=" + $ErrorActionPreference); `+
-					`Write-Output ("LEAK_BYTES=" + (Test-Path variable:bytes))`,
-				sshBase, port,
-			)
-			skillOut := runPS(t, sh.exe, env, skillCmd)
-			if !strings.Contains(skillOut, "EAP=Continue") || !strings.Contains(skillOut, "LEAK_BYTES=False") {
-				t.Fatalf("skill installer scope check failed:\n%s", skillOut)
-			}
-			wantSkill := skill.Markdown(room.ID)
-			agentsSkill := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
-			claudeSkill := filepath.Join(home, ".claude", "skills", "tunn", "SKILL.md")
-			for _, p := range []string{agentsSkill, claudeSkill} {
-				b, err := os.ReadFile(p)
-				if err != nil {
-					t.Fatalf("read %s: %v", p, err)
-				}
-				if bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF}) {
-					t.Fatalf("%s has UTF-8 BOM", p)
-				}
-				if string(b) != wantSkill {
-					t.Fatalf("%s content mismatch", p)
-				}
-			}
-
-			// Turn .claude\skills\tunn into a directory junction to .agents\skills\tunn
-			// and re-run skill --ps1 (exercises Finding 3 fix on real NTFS).
-			claudeLink := filepath.Join(home, ".claude", "skills", "tunn")
-			if err := os.RemoveAll(claudeLink); err != nil {
-				t.Fatal(err)
-			}
-			mklink := exec.Command("cmd", "/c", "mklink", "/J", claudeLink, filepath.Dir(agentsSkill))
-			if out, err := mklink.CombinedOutput(); err != nil {
-				t.Fatalf("mklink /J: %v\n%s", err, out)
-			}
-			runPS(t, sh.exe, env, skillCmd)
-			b, err := os.ReadFile(agentsSkill)
-			if err != nil || string(b) != wantSkill {
-				t.Fatalf("skill corrupted after junction re-run: err=%v", err)
 			}
 		})
 	}

@@ -56,7 +56,7 @@ func Reachable(r store.Room, caller store.LookupResult) []store.Node {
 // which resolves through the managed ssh config block (`Host *.tunn` →
 // `ProxyCommand` / `ProxyJump tunn.sh`) that `connect` installs, or
 // `ssh tunn.sh install | sh` on any other machine. The agent skill is
-// served the same way, with `ssh tunn.sh skill | sh`.
+// served by the room over `skills@tunn.sh` via SFTP/SCP.
 const TargetSuffix = naming.TargetSuffix
 
 // TargetHost returns the canonical one-token target host for node name

@@ -261,7 +261,7 @@ We prefer to be explicit about where trust still exists today:
    older official GitHub Release asset (rollback) until Ed25519 release signing
    with a monotonic timestamp/version floor is added. Separately, the manual
    zero-install shell helpers (`curl ... | sh`, `ssh tunn.sh connect | sh`,
-   `ssh tunn.sh install | sh`, `ssh tunn.sh skill | sh`) execute scripts fetched
+   `ssh tunn.sh install | sh`) execute scripts fetched
    from the relay at bootstrap time; users who prefer not to pipe remote scripts
    to a shell can install the `tunn` binary directly from GitHub Releases and
    run `tunn install` / `tunn connect`.

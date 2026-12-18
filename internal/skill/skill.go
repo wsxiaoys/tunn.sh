@@ -1,6 +1,6 @@
 // Package skill is the agent skill tunn.sh installs: the markdown a coding
-// agent reads to reach the machines in a room. Both the server (for the manual
-// `ssh tunn.sh skill | sh` installer) and the `tunn` client embed the template,
+// agent reads to reach the machines in a room. Both the server (served over
+// `skills@tunn.sh` via SFTP/SCP) and the `tunn` client embed the template,
 // so this package is the one source of truth. Connected nodes and caller sync
 // render the embedded SKILL.md locally from the validated room ID instead of
 // accepting raw markdown from the server. It is the skill counterpart of
@@ -9,7 +9,6 @@ package skill
 
 import (
 	_ "embed"
-	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -187,86 +186,4 @@ func writeFileAtomic(path string, b []byte, mode os.FileMode) error {
 		return err
 	}
 	return nil
-}
-
-// snippetDelim ends the heredoc that carries the skill body. It is quoted
-// (<<'TUNN_SKILL') so the shell writes the markdown verbatim — no `$` or
-// backtick expansion — and it must never appear as a line in SKILL.md.
-const snippetDelim = "TUNN_SKILL"
-
-// Snippet is a self-contained POSIX sh program that installs the room's agent
-// skill: it writes ~/.agents/skills/tunn/SKILL.md and links it into each
-// coding agent that is actually installed (~/.claude),
-// preferring a symlink and falling back to a copy — the same rules as the
-// node's Go writer (internal/node). It needs no tunn binary: the caller pipes
-// it to its own shell (`ssh tunn.sh skill | sh`). It is idempotent.
-func Snippet(room string) string {
-	return `#!/bin/sh
-# tunn.sh agent-skill installer — pipe me to sh:  ssh tunn.sh skill | sh
-set -eu
-main="$HOME/.agents/skills/tunn"
-mkdir -p "$main"
-tmp="$main/SKILL.md.tmp.$$"
-trap 'rm -f "$tmp"' EXIT
-cat > "$tmp" <<'` + snippetDelim + `'
-` + Markdown(room) + snippetDelim + `
-mv "$tmp" "$main/SKILL.md"
-# Link the skill into each coding agent that is actually installed (its config
-# dir exists); an absent agent's home is left alone. A symlink keeps the two in
-# step; where symlinks are unavailable a copy stands in.
-for spec in ".claude:../../.agents/skills/tunn"; do
-  agent=${spec%%:*}
-  rel=${spec#*:}
-  [ -d "$HOME/$agent" ] || continue
-  mkdir -p "$HOME/$agent/skills"
-  dir="$HOME/$agent/skills/tunn"
-  rm -rf "$dir"
-  ln -s "$rel" "$dir" 2>/dev/null || { mkdir -p "$dir"; cp "$main/SKILL.md" "$dir/SKILL.md"; }
-done
-echo "tunn.sh: installed the agent skill in $main" >&2
-`
-}
-
-// SnippetPS1 is a self-contained PowerShell (5.1 and 7+) program that installs
-// the room's agent skill into %USERPROFILE%\.agents\skills\tunn\SKILL.md as
-// UTF-8 without BOM and writes a copy into %USERPROFILE%\.claude\skills\tunn\SKILL.md
-// when %USERPROFILE%\.claude is a directory. Wrapped in `& { ... }` so local
-// variables and `$ErrorActionPreference` never leak into the caller's shell.
-// It is idempotent and safe even if `.claude\skills\tunn` is a symlink.
-func SnippetPS1(room string) string {
-	b64 := base64.StdEncoding.EncodeToString([]byte(Markdown(room)))
-	return `# tunn.sh agent-skill installer (PowerShell) — run:  ssh tunn.sh skill --ps1 | Out-String | iex
-& {
-$ErrorActionPreference = 'Stop'
-$main = Join-Path $env:USERPROFILE '.agents\skills\tunn'
-if (-not (Test-Path -LiteralPath $main)) {
-  New-Item -ItemType Directory -Path $main -Force | Out-Null
-}
-$bytes = [Convert]::FromBase64String('` + b64 + `')
-$dest = Join-Path $main 'SKILL.md'
-$tmp = "$dest.tmp.$PID"
-try {
-  [IO.File]::WriteAllBytes($tmp, $bytes)
-  Move-Item -LiteralPath $tmp -Destination $dest -Force
-} finally {
-  if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
-}
-$claudeRoot = Join-Path $env:USERPROFILE '.claude'
-if (Test-Path -LiteralPath $claudeRoot -PathType Container) {
-  $claudeDir = Join-Path $claudeRoot 'skills\tunn'
-  if (-not (Test-Path -LiteralPath $claudeDir)) {
-    New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null
-  }
-  $claudeDest = Join-Path $claudeDir 'SKILL.md'
-  $claudeTmp = "$claudeDest.tmp.$PID"
-  try {
-    [IO.File]::WriteAllBytes($claudeTmp, $bytes)
-    Move-Item -LiteralPath $claudeTmp -Destination $claudeDest -Force
-  } finally {
-    if (Test-Path -LiteralPath $claudeTmp) { Remove-Item -LiteralPath $claudeTmp -Force -ErrorAction SilentlyContinue }
-  }
-}
-[Console]::Error.WriteLine("tunn.sh: installed the agent skill in $main")
-}
-`
 }
