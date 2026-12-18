@@ -316,12 +316,7 @@ func (s *Server) SetExit(ctx context.Context, nodeName string) (exit.Status, err
 		Name:    ns.entry.Name,
 		HostKey: ns.hostKey,
 	}
-	st, err := s.exitClient.Select(ctx, target)
-	if err != nil {
-		s.exitClient.ClearIfSelected(target)
-		return st, err
-	}
-	return st, nil
+	return s.exitClient.SelectOrClear(ctx, target)
 }
 
 // SetRewriteHosts atomically replaces the set of <node>.tunn:<port> origins

@@ -298,5 +298,68 @@ void main() {
       expect(workspace.exitNodeName, isNull);
       expect(workspace.exitStatus, BrowserExitStatus.off);
     });
+
+    test(
+      'updateNodes clears selected exit node when its pinned host key rotates or empties',
+      () async {
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final endpoint = proxy.start(
+          relay: 'tunn.sh',
+          user: 'tunn',
+          keyPem: 'k',
+        );
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async => endpoint,
+          socksProxy: proxy,
+        );
+        addTearDown(workspace.dispose);
+        await workspace.ensureProxy();
+
+        workspace.updateNodes(const [
+          RoomNode(
+            name: 'tokyo-vps',
+            online: true,
+            relay: true,
+            hostKey: 'ssh-ed25519 AAAA1',
+          ),
+        ]);
+        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+
+        // Same hostKey -> kept.
+        workspace.updateNodes(const [
+          RoomNode(
+            name: 'tokyo-vps',
+            online: true,
+            relay: true,
+            hostKey: 'ssh-ed25519 AAAA1',
+          ),
+        ]);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+
+        // Host key rotated -> cleared.
+        workspace.updateNodes(const [
+          RoomNode(
+            name: 'tokyo-vps',
+            online: true,
+            relay: true,
+            hostKey: 'ssh-ed25519 AAAA2',
+          ),
+        ]);
+        expect(workspace.exitNodeName, isNull);
+        expect(workspace.exitStatus, BrowserExitStatus.off);
+
+        // Re-select with new key, then empty host key -> cleared.
+        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+        workspace.updateNodes(const [
+          RoomNode(name: 'tokyo-vps', online: true, relay: true, hostKey: ''),
+        ]);
+        expect(workspace.exitNodeName, isNull);
+        expect(workspace.exitStatus, BrowserExitStatus.off);
+      },
+    );
   });
 }

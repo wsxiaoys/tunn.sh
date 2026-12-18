@@ -93,6 +93,7 @@ class BrowserWorkspaceController extends ChangeNotifier
 
   bool _storageLoaded = false;
   bool _exitPendingSync = false;
+  String? _selectedExitHostKey;
   bool _disposed = false;
 
   /// Starts (or returns the already-running) room SOCKS5 proxy.
@@ -130,15 +131,33 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// Updates the room's nodes (the page keeps this in step with the room
   /// controller), so node refreshes reach the Browser Hub and the address bar's
   /// node auto-qualification. If the currently selected exit node was removed
-  /// from the room, clears the exit selection cleanly.
+  /// from the room or its pinned host key rotated/emptied, clears the exit
+  /// selection cleanly to match Go's `socks.Server.UpdateNodes`.
   void updateNodes(List<RoomNode> nodes) {
     libraryState.updateNodes(nodes);
     final selected = proxyState.exitNodeName;
     if (selected != null) {
       final lower = selected.toLowerCase();
-      final stillPresent = nodes.any((n) => n.name.toLowerCase() == lower);
-      if (!stillPresent) {
+      RoomNode? match;
+      for (final node in nodes) {
+        if (node.name.toLowerCase() == lower) {
+          match = node;
+          break;
+        }
+      }
+      if (match == null) {
         _exitPendingSync = false;
+        _selectedExitHostKey = null;
+        proxyState.clearExitSelection();
+        return;
+      }
+      final pinned = _selectedExitHostKey;
+      if (pinned == null) {
+        _selectedExitHostKey = match.hostKey;
+      } else if (pinned.isNotEmpty &&
+          (match.hostKey.trim().isEmpty || match.hostKey != pinned)) {
+        _exitPendingSync = false;
+        _selectedExitHostKey = null;
         proxyState.clearExitSelection();
       }
     }
@@ -170,16 +189,30 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// [BrowserSocksProxy.setExitAsync] off the UI isolate with a monotonic
   /// generation guard so stale out-of-order completions are ignored. Returns
   /// `null` on success, or an error message string if the proxy failed to
-  /// dial the exit node (in which case the previous exit state is restored).
+  /// dial the exit node (in which case exit is cleared to Off).
   Future<String?> selectExitNode(String? nodeName) async {
     final trimmed = nodeName?.trim();
     final nextName = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
     final prevName = proxyState.exitNodeName;
     final prevStatus = proxyState.exitStatus;
 
+    String? lookupHostKey(String? name) {
+      if (name == null) {
+        return null;
+      }
+      final lower = name.toLowerCase();
+      for (final node in libraryState.nodes) {
+        if (node.name.toLowerCase() == lower) {
+          return node.hostKey;
+        }
+      }
+      return null;
+    }
+
     final proxy = _socksProxy;
     if (proxy == null) {
       // No native proxy wired (e.g. UI-only tests): update local state directly.
+      _selectedExitHostKey = lookupHostKey(nextName);
       proxyState.selectExitNode(nextName);
       return null;
     }
@@ -192,6 +225,7 @@ class BrowserWorkspaceController extends ChangeNotifier
       return null;
     }
 
+    _selectedExitHostKey = lookupHostKey(nextName);
     final optimisticStatus = nextName == null
         ? BrowserExitStatus.off
         : BrowserExitStatus.connecting;
@@ -233,6 +267,7 @@ class BrowserWorkspaceController extends ChangeNotifier
       if (!applied) {
         return null;
       }
+      _selectedExitHostKey = null;
       if (error is AppFailure) {
         return error.cause?.toString() ?? error.message;
       }

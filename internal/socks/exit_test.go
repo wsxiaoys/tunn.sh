@@ -433,3 +433,75 @@ func TestExitOpenFallsBackToDirectOnErrNoExitNode(t *testing.T) {
 		t.Fatalf("open() returned socksError %q, expected fallthrough to direct net.DialTimeout", se.msg)
 	}
 }
+
+func TestExitConcurrentSameNodeRetryPreservesHealthySession(t *testing.T) {
+	signer := testSigner(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	exitEchoAddr := startEcho(t)
+
+	call1Started := make(chan struct{})
+	releaseCall1 := make(chan struct{})
+	var dialNum atomic.Int32
+	var healthySess *fakeExitSession
+
+	s, err := Start(Config{
+		Relay:  "127.0.0.1:2222",
+		User:   "tunn",
+		Signer: signer,
+		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
+		ExitDial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+			n := dialNum.Add(1)
+			if n == 1 {
+				close(call1Started)
+				<-releaseCall1
+				return exit.DialResult{}, exit.ErrUDPBlocked
+			}
+			healthySess = &fakeExitSession{backend: exitEchoAddr}
+			return exit.DialResult{
+				Session:  healthySess,
+				PathKind: "direct-wan",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	// Call 1 starts dialing tokyo-vps and stalls.
+	call1Done := make(chan error, 1)
+	go func() {
+		_, err := s.SetExit(context.Background(), "tokyo-vps")
+		call1Done <- err
+	}()
+	<-call1Started
+
+	// Call 2 clears, then Call 3 retries tokyo-vps and succeeds.
+	if _, err := s.SetExit(context.Background(), ""); err != nil {
+		t.Fatalf("SetExit(clear): %v", err)
+	}
+	st, err := s.SetExit(context.Background(), "tokyo-vps")
+	if err != nil {
+		t.Fatalf("SetExit(retry tokyo-vps): %v", err)
+	}
+	if st != exit.StatusDirectWAN {
+		t.Fatalf("retry status = %q, want %q", st, exit.StatusDirectWAN)
+	}
+
+	// Now unblock stale Call 1 so it fails; it must NOT clear or close Call 3's
+	// healthy session for the same node!
+	close(releaseCall1)
+	if err := <-call1Done; !errors.Is(err, exit.ErrUDPBlocked) {
+		t.Fatalf("stale call 1 err = %v, want ErrUDPBlocked", err)
+	}
+
+	if got := s.exitClient.SelectedNode().Name; got != "tokyo-vps" {
+		t.Fatalf("SelectedNode().Name after stale failure = %q, want tokyo-vps", got)
+	}
+	if got := s.exitClient.Status(); got != exit.StatusDirectWAN {
+		t.Fatalf("Status() after stale failure = %q, want %q", got, exit.StatusDirectWAN)
+	}
+	if healthySess.closed.Load() {
+		t.Fatal("stale failed SetExit closed the newer healthy session")
+	}
+}
