@@ -32,8 +32,8 @@ func TestSocksSetExit(t *testing.T) {
 
 	_, hostKey := testKeyPEM(t)
 	srv, err := socks.Start(socks.Config{
-		Relay: "127.0.0.1:2222",
-		Nodes: []socks.NodeEntry{{Name: "tokyo-vps", HostKey: hostKey}},
+		Relay:  "127.0.0.1:2222",
+		Nodes:  []socks.NodeEntry{{Name: "tokyo-vps", HostKey: hostKey}},
 		Dialer: stubSocksDialer{},
 		ExitDial: func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
 			if node.Name == "blocked" {
