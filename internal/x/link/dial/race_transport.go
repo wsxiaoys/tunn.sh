@@ -2,6 +2,7 @@ package dial
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
 	"net"
@@ -281,55 +282,6 @@ func openDirectRung3(ctx context.Context, qconn *quic.Conn, early bool) (*quic.C
 	return qconn, pipe, nil
 }
 
-// dialTicketWinner opens a warm (ticket-only) direct link to one candidate: a
-// 0-RTT dial that resumes the cached TLS session. It fails — never falling back
-// to 1-RTT — when the node rejects the 0-RTT data (a stale or rotated ticket) or
-// the handshake did not resume, so a warm miss falls through to the cold start
-// instead of handing run() a dead stream.
-//
-// Waiting on HandshakeComplete before opening the stream (verified on quic-go
-// v0.66.0) is required by the warm-start contract, not just a stream-map race
-// workaround: DialEarly returns before any packet arrives from the peer, so
-// returning a winner early would let a blackholed/off-LAN cached IP or a
-// rotated-ticket node false-win ticketDirectRace and skip the cold-start relay
-// punch (ticket-only SNI carries no punch token, so earlyLink cannot recover a
-// rejected 0-RTT connection onto 1-RTT). Waiting for HandshakeComplete keeps a
-// warm LAN connect at one LAN RTT, guarantees DidResume is settled before
-// claiming the race, and avoids creating/tearing down early streams on misses.
-func (r *runner) dialTicketWinner(ctx context.Context, c link.Candidate, tlsx *tls.Config, allow0RTT bool) (*winner, error) {
-	if r.quicTransport() == nil || tlsx == nil {
-		return nil, errors.New("no transport")
-	}
-	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
-	if err != nil {
-		return nil, err
-	}
-	dialStart := time.Now()
-	qconn, err := r.dialQUIC(ctx, addr, tlsx, quicConfig(), allow0RTT)
-	if err != nil {
-		return nil, err
-	}
-	select {
-	case <-qconn.HandshakeComplete():
-	case <-ctx.Done():
-		_ = qconn.CloseWithError(0, "")
-		return nil, ctx.Err()
-	}
-	if !qconn.ConnectionState().TLS.DidResume {
-		_ = qconn.CloseWithError(0, "")
-		return nil, errors.New("warm: session did not resume")
-	}
-	sctx, cancel := context.WithTimeout(ctx, prefaceTimeout)
-	st, err := qconn.OpenStreamSync(sctx)
-	cancel()
-	if err != nil {
-		_ = qconn.CloseWithError(0, "")
-		return nil, err
-	}
-	_ = st.SetDeadline(time.Time{})
-	return &winner{kind: directKindFor(c), rw: &quicPipe{st: st, conn: qconn}, rtt: clampRTT(time.Since(dialStart))}, nil
-}
-
 // clampRTT ensures a completed round-trip measurement is strictly positive even
 // when a coarse monotonic clock (e.g. Windows loopback) reports 0s.
 func clampRTT(d time.Duration) time.Duration {
@@ -340,44 +292,20 @@ func clampRTT(d time.Duration) time.Duration {
 }
 
 // ticketDirectRace dials the given host candidates with a ticket-only SNI (no
-// punch token) and allow0RTT, resuming a cached TLS session in 0-RTT. It returns
-// the first winner, closing the losers, or nil when every candidate fails. It is
-// the warm LAN start for `tunn dial`: a hit beats the relay punch entirely, and
-// a miss (no ticket, rotated key, old node, moved port) returns nil so the caller
-// falls through to the cold start. It is isolated from the runner's main race
-// state because it may complete before run() decides whether to race at all.
-func (r *runner) ticketDirectRace(ctx context.Context, cands []link.Candidate, tlsx *tls.Config) *winner {
-	if len(cands) == 0 {
+// punch token) and allow0RTT via warmTicketRace, resuming a cached TLS session
+// in 0-RTT (or 1-RTT if the node resumed the session but rejected early data).
+// It returns the first winner, closing the losers, or nil when every candidate
+// fails. It is the warm LAN start for `tunn dial`: a hit beats the relay punch
+// entirely, and a miss (no ticket, rotated key, old node, moved port) returns
+// nil so the caller falls through to the cold start. It is isolated from the
+// runner's main race state because it may complete before run() decides
+// whether to race at all.
+func (r *runner) ticketDirectRace(ctx context.Context, cands []link.Candidate, hostPub ed25519.PublicKey, flags byte, cache *ticketCache) *winner {
+	w := warmTicketRace(ctx, &r.udpTransport, cands, hostPub, flags, cache, !r.no0RTT.Load(), 0)
+	if w == nil {
 		return nil
 	}
-	rctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	ch := make(chan *winner, len(cands))
-	allow0RTT := !r.no0RTT.Load()
-	for _, c := range cands {
-		go func(c link.Candidate) {
-			w, err := r.dialTicketWinner(rctx, c, tlsx, allow0RTT)
-			if err != nil {
-				ch <- nil
-				return
-			}
-			ch <- w
-		}(c)
-	}
-	var first *winner
-	for i := 0; i < len(cands); i++ {
-		w := <-ch
-		if w == nil {
-			continue
-		}
-		if first == nil {
-			first = w
-			cancel() // stop the remaining candidates once one wins
-			continue
-		}
-		_ = w.rw.Close()
-	}
-	return first
+	return &winner{kind: directKindFor(w.cand), rw: w.pipe, rtt: w.rtt}
 }
 
 func udpAddrPort(a net.Addr) (netip.AddrPort, bool) {
