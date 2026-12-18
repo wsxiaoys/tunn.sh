@@ -202,9 +202,6 @@ func (m Model) nodesView(W int) string {
 		if on {
 			status = "● online"
 		}
-		if mem.Restricted {
-			status += " restricted"
-		}
 		if !on {
 			return []string{m.you(mem), "", status}, false
 		}
