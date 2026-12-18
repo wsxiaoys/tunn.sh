@@ -37,6 +37,27 @@ extension _BrowserPageActions on _BrowserPageState {
     );
   }
 
+  /// Opens the Exit Node picker sheet and updates the workspace exit state.
+  Future<void> _openExitPicker() async {
+    final workspace = widget.workspace;
+    final selection = await showBrowserExitSheet(
+      context,
+      nodes: workspace.nodes,
+      selectedNodeName: workspace.exitNodeName,
+      status: workspace.exitStatus,
+    );
+    if (!mounted || selection == null) {
+      return;
+    }
+    workspace.selectExitNode(selection.nodeName);
+    final selected = workspace.exitNodeName;
+    _showSnackBar(
+      selected != null
+          ? 'Exit: $selected (${workspace.exitStatus.label})'
+          : 'Exit off',
+    );
+  }
+
   /// Opens the `⋮` page-actions sheet and runs whichever action was picked.
   Future<void> _openPageActions() async {
     final workspace = widget.workspace;
@@ -54,6 +75,8 @@ extension _BrowserPageActions on _BrowserPageState {
         standalone: workspace.activeStandalone,
         pageTitle: workspace.hasPage ? workspace.title : '',
         pageUrl: pageUrl,
+        exitNodeName: workspace.exitNodeName,
+        exitStatusLabel: workspace.exitStatus.label,
         showRewriteHost: workspace.hasPage && isTunnHostUrl(pageUrl),
         canRewriteHost: workspace.hasPage && isRewriteHostSupportedUrl(pageUrl),
         rewriteHostEnabled: workspace.activeRewriteHost,
@@ -64,6 +87,8 @@ extension _BrowserPageActions on _BrowserPageState {
       return;
     }
     switch (action) {
+      case BrowserPageAction.selectExit:
+        await _openExitPicker();
       case BrowserPageAction.toggleStandalone:
         workspace.setStandalone(!workspace.activeStandalone);
         _syncChrome();

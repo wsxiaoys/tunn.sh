@@ -83,6 +83,7 @@ class BrowserPageAppBar extends StatelessWidget {
     required this.onChanged,
     required this.onReload,
     required this.onStop,
+    this.onTapExitBadge,
     super.key,
   });
 
@@ -97,6 +98,7 @@ class BrowserPageAppBar extends StatelessWidget {
   final ValueChanged<String> onChanged;
   final Future<void> Function() onReload;
   final Future<void> Function() onStop;
+  final VoidCallback? onTapExitBadge;
 
   BrowserSurfaceState _surfaceState() {
     return resolveBrowserSurfaceState(
@@ -120,7 +122,10 @@ class BrowserPageAppBar extends StatelessWidget {
       automaticallyImplyLeading: false,
       titleSpacing: TunnSpace.md,
       title: ListenableBuilder(
-        listenable: workspace.tabState,
+        listenable: Listenable.merge([
+          workspace.tabState,
+          workspace.proxyState,
+        ]),
         builder: (context, _) => BrowserAddressBar(
           controller: addressController,
           focusNode: addressFocus,
@@ -128,6 +133,8 @@ class BrowserPageAppBar extends StatelessWidget {
           accent: palette.accentFor(Theme.of(context).brightness),
           editing: editing,
           rewriteHostActive: workspace.activeRewriteHost,
+          exitNodeName: workspace.exitNodeName,
+          onTapExitBadge: onTapExitBadge,
           onTap: onBeginEditing,
           onSubmitted: onSubmitted,
           onChanged: onChanged,

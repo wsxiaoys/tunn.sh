@@ -312,6 +312,8 @@ class RoomNode {
     this.platform = '',
     this.note = '',
     this.restricted = false,
+    this.relay = false,
+    this.nat = '',
     this.hostKey = '',
     this.shell = '',
     this.agents = const [],
@@ -327,6 +329,13 @@ class RoomNode {
   /// True when the node accepts inbound connections but cannot dial or reach
   /// other nodes in the room.
   final bool restricted;
+
+  /// True when the node advertises exit-node relay capability.
+  final bool relay;
+
+  /// The node's detected NAT type (e.g. `full-cone`, `symmetric`), or empty
+  /// when unreported.
+  final String nat;
 
   /// The node's inner SSH host key, as an OpenSSH `authorized_keys` line
   /// (`ssh-ed25519 AAAA…`). Shown to the caller for out-of-band verification;
@@ -357,6 +366,7 @@ class RoomNode {
     final name = json['name'];
     final platform = json['platform'];
     final note = json['note'];
+    final nat = json['nat'];
     final hostKey = json['host_key'];
     final shell = json['shell'];
     return RoomNode(
@@ -365,6 +375,8 @@ class RoomNode {
       platform: platform is String ? platform : '',
       note: note is String ? note : '',
       restricted: json['restricted'] == true,
+      relay: json['relay'] == true,
+      nat: nat is String ? nat.trim() : '',
       hostKey: hostKey is String ? hostKey : '',
       shell: shell is String ? shell : '',
       agentsBlob: RoomAgentsBlob.fromJson(json['blob']),
@@ -378,6 +390,8 @@ class RoomNode {
     platform: platform,
     note: note,
     restricted: restricted,
+    relay: relay,
+    nat: nat,
     hostKey: hostKey,
     shell: shell,
     agents: List<RoomAgent>.unmodifiable(agents),
@@ -395,6 +409,8 @@ class RoomNode {
     'platform': platform,
     'note': note,
     if (restricted) 'restricted': true,
+    if (relay) 'relay': true,
+    if (nat.isNotEmpty) 'nat': nat,
     'host_key': hostKey,
     'shell': shell,
   };

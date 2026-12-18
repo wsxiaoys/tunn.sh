@@ -29,6 +29,8 @@ class BrowserAddressBar extends StatelessWidget {
     required this.onSubmitted,
     required this.onChanged,
     this.rewriteHostActive = false,
+    this.exitNodeName,
+    this.onTapExitBadge,
     super.key,
   });
 
@@ -44,6 +46,12 @@ class BrowserAddressBar extends StatelessWidget {
   /// Whether "Rewrite Host to localhost" is active for the current page, so
   /// the read-only capsule displays a compact `localhost` badge.
   final bool rewriteHostActive;
+
+  /// Active exit node name for public (non-`*.tunn`) URLs, or null when off.
+  final String? exitNodeName;
+
+  /// Called when the user taps the exit badge in the read-only display bar.
+  final VoidCallback? onTapExitBadge;
 
   /// Enters the editable form (tapping the read-only display).
   final VoidCallback onTap;
@@ -225,6 +233,50 @@ class BrowserAddressBar extends StatelessWidget {
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
                       height: 1.2,
+                    ),
+                  ),
+                ),
+              ] else if (!_isTunnel &&
+                  exitNodeName != null &&
+                  exitNodeName!.isNotEmpty) ...[
+                const SizedBox(width: TunnSpace.xs),
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onTapExitBadge,
+                  child: Container(
+                    key: const ValueKey('address-bar-exit-badge'),
+                    constraints: const BoxConstraints(maxWidth: 112),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.outbound_rounded,
+                          size: 12,
+                          color: accent,
+                        ),
+                        const SizedBox(width: 3),
+                        Flexible(
+                          child: Text(
+                            exitNodeName!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: accent,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              height: 1.2,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
