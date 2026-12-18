@@ -23,7 +23,7 @@ import (
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/ssh443"
-	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link"
 )
 
 // This file implements the persistent multiplexed signaling path that removes
@@ -66,8 +66,8 @@ const (
 	// proxy's socket to become dialable.
 	signalSpawnWait = 3 * time.Second
 	// signalRequestTimeout bounds one request against the proxy when the caller
-	// context carries no tighter deadline (aligned with dial.PunchTimeout).
-	signalRequestTimeout = dial.PunchTimeout
+	// context carries no tighter deadline (aligned with link.PunchTimeout).
+	signalRequestTimeout = link.PunchTimeout
 	// defaultSignalReconnectDelay is the backoff between upstream reconnect
 	// attempts of a persistent proxy. It is deliberately unhurried: a
 	// persistent upstream that cannot authenticate would otherwise respawn ssh

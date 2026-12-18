@@ -2,14 +2,12 @@ package dial
 
 import (
 	"encoding/json"
-	"net"
-	"os"
-	"path/filepath"
 	"time"
 
-	"tunn.sh/internal/env"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
+
+const peerCacheNamespace = "peers"
 
 // peerCacheTTL is how long a cached peer stays valid. It is long — a node keeps
 // one UDP socket alive with a 25s STUN keepalive, so its srflx mapping and host
@@ -25,14 +23,14 @@ const peerCacheTTL = 24 * time.Hour
 // token only authorizes one relay-mediated punch, so it is minted fresh on every
 // dial and must never be persisted.
 type peerCacheEntry struct {
-	Candidates []proto.Candidate `json:"candidates,omitempty"`
-	HostKey    string            `json:"host_key,omitempty"`
-	Resume     bool              `json:"resume,omitempty"`
-	UpdatedAt  int64             `json:"updated_at"`
+	Candidates []link.Candidate `json:"candidates,omitempty"`
+	HostKey    string           `json:"host_key,omitempty"`
+	Resume     bool             `json:"resume,omitempty"`
+	UpdatedAt  int64            `json:"updated_at"`
 }
 
-// peerCacheFile is the on-disk shape: a map from cache key to entry, so several
-// (relay, target) pairs coexist without clobbering each other.
+// peerCacheFile is the serialized shape: a map from cache key to entry, so
+// several (relay, target) pairs coexist without clobbering each other.
 type peerCacheFile struct {
 	Entries map[string]peerCacheEntry `json:"entries"`
 }
@@ -40,38 +38,19 @@ type peerCacheFile struct {
 // peerCache is a best-effort store of a peer's direct-link candidates and host
 // key, so a repeat `tunn dial` can spray its punch probes and wake on the node's
 // direct PunchPing before the relay's PunchResp returns. Every operation is
-// failure-tolerant: a missing, unreadable or corrupt file degrades to an empty
+// failure-tolerant: a missing, unreadable or corrupt blob degrades to an empty
 // cache, and a failed write is ignored, so the cache can never break a dial.
 type peerCache struct {
-	path string
+	store link.CacheStore
 }
 
-// peerCache returns the cache this runner should consult, or nil when caching is
-// disabled. It is disabled when TUNN_PEER_CACHE is false (0/false/no/off), when
-// the path cannot be resolved, or when the runner uses an injected socket (a
-// test) without an explicit Config.PeerCachePath — so the existing unit tests
-// never touch the user's real cache, while production and explicitly-configured
-// tests do. Without an override the file lands under Config.CacheDir (else
-// env.CacheDir()), so every client artifact shares one cache directory.
+// peerCache returns the cache this runner should consult, or nil when caching
+// is disabled or no CacheStore is configured.
 func (r *runner) peerCache() *peerCache {
-	if !env.Bool("TUNN_PEER_CACHE", true) {
+	if r.cfg.DisablePeerCache || r.cfg.Cache == nil {
 		return nil
 	}
-	path := r.cfg.PeerCachePath
-	if path == "" {
-		if r.cfg.newSocket != nil {
-			return nil
-		}
-		if _, ok := r.packetConn().(*net.UDPConn); !ok {
-			return nil
-		}
-		dir := r.cfg.CacheDir
-		if dir == "" {
-			dir = env.CacheDir()
-		}
-		path = filepath.Join(dir, "peers.json")
-	}
-	return &peerCache{path: path}
+	return &peerCache{store: r.cfg.Cache}
 }
 
 // peerCacheKey combines the relay and the target, so a hint learned for one pair
@@ -101,58 +80,45 @@ func (c *peerCache) get(key string, now time.Time) (peerCacheEntry, bool) {
 	return e, true
 }
 
-// put records e for key, preserving the file's other entries. It writes a temp
-// file in the same directory and renames it over the target (atomic on every
-// supported platform) with 0600 perms. Any error is swallowed: the cache is an
-// optimization, never a dependency.
+// put records e for key, preserving the cache's other entries. Any error is
+// swallowed: the cache is an optimization, never a dependency.
 func (c *peerCache) put(key string, e peerCacheEntry) {
+	if c == nil || c.store == nil {
+		return
+	}
 	e.UpdatedAt = time.Now().UnixNano()
-	withCacheLock(c.path, func() {
-		f := c.load()
-		if f.Entries == nil {
-			f.Entries = map[string]peerCacheEntry{}
-		}
+	_ = c.store.Update(peerCacheNamespace, func(cur []byte) ([]byte, error) {
+		f := decodePeerCacheFile(cur)
 		f.Entries[key] = e
-		b, err := json.Marshal(f)
-		if err != nil {
-			return
-		}
-		tmp, err := os.CreateTemp(filepath.Dir(c.path), "peers-*.tmp")
-		if err != nil {
-			return
-		}
-		name := tmp.Name()
-		if _, err := tmp.Write(b); err != nil {
-			_ = tmp.Close()
-			_ = os.Remove(name)
-			return
-		}
-		if err := tmp.Close(); err != nil {
-			_ = os.Remove(name)
-			return
-		}
-		_ = os.Chmod(name, 0o600)
-		if err := os.Rename(name, c.path); err != nil {
-			_ = os.Remove(name)
-		}
+		return json.Marshal(f)
 	})
 }
 
-// load reads the cache file, returning an empty cache when it is missing,
-// unreadable or corrupt.
-func (c *peerCache) load() peerCacheFile {
-	b, err := os.ReadFile(c.path)
-	if err != nil {
-		return peerCacheFile{}
+func decodePeerCacheFile(b []byte) peerCacheFile {
+	f := peerCacheFile{Entries: map[string]peerCacheEntry{}}
+	if len(b) == 0 {
+		return f
 	}
-	var f peerCacheFile
 	if err := json.Unmarshal(b, &f); err != nil {
-		return peerCacheFile{}
+		return peerCacheFile{Entries: map[string]peerCacheEntry{}}
 	}
 	if f.Entries == nil {
 		f.Entries = map[string]peerCacheEntry{}
 	}
 	return f
+}
+
+// load reads the cache blob, returning an empty cache when it is missing,
+// unreadable or corrupt.
+func (c *peerCache) load() peerCacheFile {
+	if c == nil || c.store == nil {
+		return peerCacheFile{Entries: map[string]peerCacheEntry{}}
+	}
+	b, err := c.store.Load(peerCacheNamespace)
+	if err != nil {
+		return peerCacheFile{Entries: map[string]peerCacheEntry{}}
+	}
+	return decodePeerCacheFile(b)
 }
 
 // usablePeerCacheEntry reports whether e is usable as a dial hint: it must name

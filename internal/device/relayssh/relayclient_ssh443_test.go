@@ -14,9 +14,9 @@ import (
 
 	"tunn.sh/internal/edgehttp"
 	"tunn.sh/internal/mesh"
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/store"
+	"tunn.sh/internal/x/link"
 )
 
 // newSSH443RelayHarness builds the shared :443-vs-:22 fixture: a fake relay,
@@ -26,7 +26,7 @@ import (
 // dialTCP may be nil). The WebSocket server and client are Closed at cleanup.
 func newSSH443RelayHarness(t *testing.T, mode, relayAddr string, dialTCP func(context.Context, string) (net.Conn, error)) (*fakeRelay, *atomic.Int32, *RelayClient) {
 	t.Helper()
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	fr := startFakeRelay(t, link.PunchResp{OK: true}, func(net.Conn) {})
 	key := testSigner(t)
 
 	st, err := store.Open("")
@@ -77,7 +77,7 @@ func TestRelayClientFallsBackToSSH443(t *testing.T) {
 	defer p.Close()
 	// StartPunch is async, so the session opens in the background: drive the
 	// exchange (which waits for it) before checking the relay saw it.
-	if _, err := p.Exchange(proto.PunchReq{Token: "t"}); err != nil {
+	if _, err := p.Exchange(link.PunchReq{Token: "t"}); err != nil {
 		t.Fatalf("Exchange over :443: %v", err)
 	}
 	if fr.session.Load() == 0 {
@@ -103,7 +103,7 @@ func TestRelayClientAutoFallsBackWhen22Blackholed(t *testing.T) {
 	}
 	defer p.Close()
 
-	if _, err := p.Exchange(proto.PunchReq{Token: "t"}); err != nil {
+	if _, err := p.Exchange(link.PunchReq{Token: "t"}); err != nil {
 		t.Fatalf("Exchange over :443 fallback when :22 blackholed: %v", err)
 	}
 	elapsed := time.Since(start)
@@ -131,7 +131,7 @@ func TestRelayClientAutoPrefers22WhenPrompt(t *testing.T) {
 	}
 	defer p.Close()
 
-	if _, err := p.Exchange(proto.PunchReq{Token: "t"}); err != nil {
+	if _, err := p.Exchange(link.PunchReq{Token: "t"}); err != nil {
 		t.Fatalf("Exchange over direct :22: %v", err)
 	}
 	if wsHits.Load() != 0 {

@@ -13,6 +13,7 @@ import (
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // maxSignalInflight bounds the concurrent in-flight RPCs one signal session may
@@ -107,7 +108,7 @@ func (s *Server) handleSignal(key, ip string, req proto.SignalReq) proto.SignalR
 		resp.OK, resp.Payload = true, line
 
 	case proto.SignalOpRelay:
-		var rreq proto.RelayReq
+		var rreq link.RelayReq
 		if len(req.Payload) > 0 {
 			if err := json.Unmarshal(req.Payload, &rreq); err != nil {
 				s.metrics.IncSignal("peer_relay_arm", "error")
@@ -138,15 +139,15 @@ func (s *Server) handleSignal(key, ip string, req proto.SignalReq) proto.SignalR
 func signalErrorCode(err error) string {
 	switch {
 	case errors.Is(err, mesh.ErrOffline):
-		return proto.ErrCodeOffline
+		return link.ErrCodeOffline
 	case errors.Is(err, mesh.ErrUnknownNode):
-		return proto.ErrCodeNotFound
+		return link.ErrCodeNotFound
 	case errors.Is(err, mesh.ErrDenied):
-		return proto.ErrCodeDenied
+		return link.ErrCodeDenied
 	case errors.Is(err, mesh.ErrBadTarget):
-		return proto.ErrCodeBadTarget
+		return link.ErrCodeBadTarget
 	case errors.Is(err, mesh.ErrUnsupported):
-		return proto.ErrCodeUnsupported
+		return link.ErrCodeUnsupported
 	default:
 		return ""
 	}

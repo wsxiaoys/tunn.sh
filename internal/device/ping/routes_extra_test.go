@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/stun"
 )
@@ -21,12 +22,12 @@ import (
 func TestRouteWANAllowsSplitExit(t *testing.T) {
 	t.Parallel()
 	p := newTestPinger(t, &fakePingTransport{})
-	srflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 42000}
+	srflx := &link.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 42000}
 
 	// Node with NATSymmetric and no caller srflx skips immediately with "node symmetric NAT".
 	sym := p.routeWAN(context.Background(), nil, stun.NATSplitExit, proto.ResolveInfo{
 		NAT:        stun.NATSymmetric,
-		Candidates: []proto.Candidate{{Type: "srflx", Host: "203.0.113.20", Port: 43000}},
+		Candidates: []link.Candidate{{Type: "srflx", Host: "203.0.113.20", Port: 43000}},
 	})
 	if sym.res.Status != StatusSkipped || sym.res.Detail != "node symmetric NAT" {
 		t.Fatalf("symmetric node: got %+v, want skipped/node symmetric NAT", sym.res)
@@ -36,7 +37,7 @@ func TestRouteWANAllowsSplitExit(t *testing.T) {
 	// (NOT "node symmetric NAT"), proving ipv4PunchUsable is true for split-exit.
 	split := p.routeWAN(context.Background(), srflx, stun.NATSplitExit, proto.ResolveInfo{
 		NAT:        stun.NATSplitExit,
-		Candidates: []proto.Candidate{},
+		Candidates: []link.Candidate{},
 	})
 	if split.res.Status != StatusSkipped || split.res.Detail != "no node srflx" {
 		t.Fatalf("split-exit node (no cands): got %+v, want skipped/no node srflx", split.res)
@@ -49,13 +50,13 @@ func TestRouteWANAllowsSplitExit(t *testing.T) {
 // full candidate timeout.
 func TestRoutePeerFailsFastWithoutCallerSrflx(t *testing.T) {
 	t.Parallel()
-	tr := &fakePingTransport{relays: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{{
+	tr := &fakePingTransport{relays: link.RelayResp{OK: true, Relays: []link.RelayOffer{{
 		Name:          "coneR",
 		VNI:           105,
 		Token:         "tok",
 		TargetHostKey: testHostKeyLine(t),
 		PunchToken:    "punchConeR",
-		Candidates:    []proto.Candidate{{Type: "srflx", Host: "198.51.100.7", Port: 9}},
+		Candidates:    []link.Candidate{{Type: "srflx", Host: "198.51.100.7", Port: 9}},
 	}}}}
 	p := newTestPinger(t, tr)
 
@@ -75,31 +76,31 @@ func TestRoutePeerFailsFastWithoutCallerSrflx(t *testing.T) {
 // dials relative to PunchResp arrival.
 type controlledPunchTransport struct {
 	hostKey    string
-	cands      []proto.Candidate
+	cands      []link.Candidate
 	respGate   <-chan struct{}
 	onExchange func(tok string)
 }
 
-func (t *controlledPunchTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
+func (t *controlledPunchTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return controlledPunch{t: t}, nil
 }
-func (t *controlledPunchTransport) DialRelay(context.Context) (dial.Duplex, error) {
+func (t *controlledPunchTransport) DialRelay(context.Context) (link.Duplex, error) {
 	return nil, errors.New("unused")
 }
-func (t *controlledPunchTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "unused"}, nil
+func (t *controlledPunchTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{Error: "unused"}, nil
 }
 
 type controlledPunch struct{ t *controlledPunchTransport }
 
-func (p controlledPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+func (p controlledPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
 	if p.t.onExchange != nil {
 		p.t.onExchange(req.Token)
 	}
 	if p.t.respGate != nil {
 		<-p.t.respGate
 	}
-	return proto.PunchResp{
+	return link.PunchResp{
 		OK:         true,
 		HostKey:    p.t.hostKey,
 		Candidates: p.t.cands,
@@ -117,7 +118,7 @@ func TestRouteDirectReadyDeduplicatesKnownAndPunchResp(t *testing.T) {
 	t.Run("known_still_inflight", func(t *testing.T) {
 		t.Parallel()
 		hostKey := testHostKeyLine(t)
-		cand := proto.Candidate{Type: "srflx", Host: "198.51.100.5", Port: 4433}
+		cand := link.Candidate{Type: "srflx", Host: "198.51.100.5", Port: 4433}
 		candKey := net.JoinHostPort(cand.Host, strconv.Itoa(cand.Port))
 
 		respGate := make(chan struct{})
@@ -127,7 +128,7 @@ func TestRouteDirectReadyDeduplicatesKnownAndPunchResp(t *testing.T) {
 
 		tr := &controlledPunchTransport{
 			hostKey:  hostKey,
-			cands:    []proto.Candidate{cand},
+			cands:    []link.Candidate{cand},
 			respGate: respGate,
 			onExchange: func(string) {
 				punchCh <- &net.UDPAddr{IP: net.ParseIP("198.51.100.5"), Port: 4433}
@@ -153,8 +154,8 @@ func TestRouteDirectReadyDeduplicatesKnownAndPunchResp(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		srflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 50000}
-		info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: hostKey, Candidates: []proto.Candidate{cand}}
+		srflx := &link.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 50000}
+		info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: hostKey, Candidates: []link.Candidate{cand}}
 
 		done := make(chan routeAttempt, 1)
 		go func() { done <- p.routeWAN(ctx, srflx, stun.NATCone, info) }()
@@ -184,7 +185,7 @@ func TestRouteDirectReadyDeduplicatesKnownAndPunchResp(t *testing.T) {
 	t.Run("known_failed_before_resp", func(t *testing.T) {
 		t.Parallel()
 		hostKey := testHostKeyLine(t)
-		cand := proto.Candidate{Type: "srflx", Host: "198.51.100.6", Port: 4433}
+		cand := link.Candidate{Type: "srflx", Host: "198.51.100.6", Port: 4433}
 		candKey := net.JoinHostPort(cand.Host, strconv.Itoa(cand.Port))
 
 		respGate := make(chan struct{})
@@ -193,7 +194,7 @@ func TestRouteDirectReadyDeduplicatesKnownAndPunchResp(t *testing.T) {
 
 		tr := &controlledPunchTransport{
 			hostKey:  hostKey,
-			cands:    []proto.Candidate{cand},
+			cands:    []link.Candidate{cand},
 			respGate: respGate,
 			onExchange: func(string) {
 				punchCh <- &net.UDPAddr{IP: net.ParseIP("198.51.100.6"), Port: 4433}
@@ -218,8 +219,8 @@ func TestRouteDirectReadyDeduplicatesKnownAndPunchResp(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		srflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 50000}
-		info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: hostKey, Candidates: []proto.Candidate{cand}}
+		srflx := &link.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 50000}
+		info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: hostKey, Candidates: []link.Candidate{cand}}
 
 		done := make(chan routeAttempt, 1)
 		go func() { done <- p.routeWAN(ctx, srflx, stun.NATCone, info) }()

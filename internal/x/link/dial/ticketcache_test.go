@@ -8,9 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
-	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -18,7 +15,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/diag"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // ── a rung-3 stand-in node with 0-RTT ────────────────────────────────────────
@@ -52,18 +49,18 @@ func startEarlySim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, all
 	if err != nil {
 		t.Fatal(err)
 	}
-	v3 := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{proto.DirectALPN3}, MinVersion: tls.VersionTLS13}
+	v3 := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{link.DirectALPN3}, MinVersion: tls.VersionTLS13}
 	v3.SetSessionTicketKeys([][32]byte{ticketKey})
 	tr := &quic.Transport{Conn: pc}
 	ln, err := tr.ListenEarly(&tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{link.DirectALPN3},
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 			if !hasALPN3(h.SupportedProtos) {
 				return nil, errors.New("sim: unsupported ALPN")
 			}
-			tok, _, ok := proto.ParseDirectSNI(h.ServerName)
+			tok, _, ok := link.ParseDirectSNI(h.ServerName)
 			if !ok || tok == "" {
 				return nil, errors.New("sim: no punch token in SNI")
 			}
@@ -134,7 +131,7 @@ func (s *earlySim) awaitUsed(t *testing.T) bool {
 // earlyRunner builds a runner with a delayed client socket and an explicit,
 // isolated ticket cache path (the documented test seam that re-enables the
 // cache over a synthetic PacketConn).
-func earlyRunner(t *testing.T, d time.Duration, cachePath string) *runner {
+func earlyRunner(t *testing.T, d time.Duration, store link.CacheStore) *runner {
 	t.Helper()
 	real, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -144,7 +141,7 @@ func earlyRunner(t *testing.T, d time.Duration, cachePath string) *runner {
 	if d > 0 {
 		pc = newDelayPC(real, d)
 	}
-	r := &runner{cfg: Config{Log: io.Discard, TicketCachePath: cachePath}}
+	r := &runner{cfg: Config{Log: io.Discard, Cache: store}}
 	r.pc = pc
 	r.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
@@ -173,7 +170,7 @@ func waitTicket(t *testing.T, c *ticketCache) {
 
 // echoTrip dials one candidate, echoes one line over the returned stream, and
 // reports the wall time from dial start through the echo.
-func echoTrip(t *testing.T, r *runner, cand proto.Candidate, token string, tlsx *tls.Config) (*winner, time.Duration, error) {
+func echoTrip(t *testing.T, r *runner, cand link.Candidate, token string, tlsx *tls.Config) (*winner, time.Duration, error) {
 	t.Helper()
 	t0 := time.Now()
 	w, err := r.dialWinner(ctx5(t), cand, "direct", token, tlsx, nil, true)
@@ -213,13 +210,13 @@ func TestDirectQUIC0RTTSavesOneRTT(t *testing.T) {
 	tk[0] = 1
 	sim := startEarlySim(t, key, tk, true, d, echoBackend)
 
-	cachePath := filepath.Join(t.TempDir(), "ticket.json")
+	cachePath := newMemCacheStore()
 	r := earlyRunner(t, d, cachePath)
 	cache := r.ticketCacheFor(pub)
 	if cache == nil {
 		t.Fatal("no ticket cache for a direct node")
 	}
-	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	cand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
 
 	// First dial warms the cache: a 1-RTT handshake with no cached ticket.
 	w1, warm, err := echoTrip(t, r, cand, "tok-warm", pinTLSDirectCached(pub, "tok-warm", 0, cache))
@@ -279,12 +276,12 @@ func TestDirect0RTTDefersRouteRTT(t *testing.T) {
 	tk[0] = 3
 	sim := startEarlySim(t, key, tk, true, d, echoBackend)
 
-	cachePath := filepath.Join(t.TempDir(), "ticket.json")
+	cachePath := newMemCacheStore()
 	r := earlyRunner(t, d, cachePath)
 	cache := r.ticketCacheFor(pub)
-	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
-	routes := make(chan Route, 8)
-	r.cfg.OnRoute = func(rt Route) { routes <- rt }
+	cand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	routes := make(chan link.Route, 8)
+	r.cfg.OnRoute = func(rt link.Route) { routes <- rt }
 
 	// Warm the ticket with a plain 1-RTT dial (no cached session yet).
 	if _, _, err := echoTrip(t, r, cand, "tok-warm", pinTLSDirectCached(pub, "tok-warm", 0, cache)); err != nil {
@@ -334,12 +331,12 @@ func TestDirect0RTTParksRouteWhileLinkDown(t *testing.T) {
 	tk[0] = 4
 	sim := startEarlySim(t, key, tk, true, d, echoBackend)
 
-	cachePath := filepath.Join(t.TempDir(), "ticket.json")
+	cachePath := newMemCacheStore()
 	r := earlyRunner(t, d, cachePath)
 	cache := r.ticketCacheFor(pub)
-	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
-	routes := make(chan Route, 8)
-	r.cfg.OnRoute = func(rt Route) { routes <- rt }
+	cand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	routes := make(chan link.Route, 8)
+	r.cfg.OnRoute = func(rt link.Route) { routes <- rt }
 
 	// 1. Warm the ticket with a plain 1-RTT dial (no cached session yet).
 	if _, _, err := echoTrip(t, r, cand, "tok-warm", pinTLSDirectCached(pub, "tok-warm", 0, cache)); err != nil {
@@ -414,11 +411,11 @@ func TestDirectQUIC0RTTRejectedFallsBack(t *testing.T) {
 	tk2[0] = 2
 
 	simA := startEarlySim(t, key, tk1, true, d, echoBackend)
-	cachePath := filepath.Join(t.TempDir(), "ticket.json")
+	cachePath := newMemCacheStore()
 	r := earlyRunner(t, d, cachePath)
 	cache := r.ticketCacheFor(pub)
 
-	w, _, err := echoTrip(t, r, proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: simA.port}, "tok-a", pinTLSDirectCached(pub, "tok-a", 0, cache))
+	w, _, err := echoTrip(t, r, link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: simA.port}, "tok-a", pinTLSDirectCached(pub, "tok-a", 0, cache))
 	if err != nil {
 		t.Fatalf("warm dial: %v", err)
 	}
@@ -430,7 +427,7 @@ func TestDirectQUIC0RTTRejectedFallsBack(t *testing.T) {
 	// A restarted node: same host key, a different session-ticket key, so the
 	// cached ticket cannot be decrypted and the 0-RTT attempt is rejected.
 	simB := startEarlySim(t, key, tk2, true, d, echoBackend)
-	w2, _, err := echoTrip(t, r, proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: simB.port}, "tok-b", pinTLSDirectCached(pub, "tok-b", 0, cache))
+	w2, _, err := echoTrip(t, r, link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: simB.port}, "tok-b", pinTLSDirectCached(pub, "tok-b", 0, cache))
 	if err != nil {
 		t.Fatalf("dial after the node rotated its ticket key: %v", err)
 	}
@@ -452,11 +449,11 @@ func TestPingConsecutive0RTT(t *testing.T) {
 	tk[0] = 5
 	sim := startEarlySim(t, key, tk, true, d, func(c net.Conn) { _ = diag.Serve(c) })
 
-	cachePath := filepath.Join(t.TempDir(), "ticket.json")
+	cachePath := newMemCacheStore()
 	pc := newDelayPC(mustLoopback(t), d)
 	p := NewProber(ProberConfig{
-		TicketCachePath: cachePath,
-		NewSocket:       func() (net.PacketConn, error) { return pc, nil },
+		Cache:     cachePath,
+		NewSocket: func() (net.PacketConn, error) { return pc, nil },
 	})
 	if err := p.Init(context.Background()); err != nil {
 		_ = pc.Close()
@@ -464,15 +461,15 @@ func TestPingConsecutive0RTT(t *testing.T) {
 	}
 	t.Cleanup(p.Close)
 	hostKeyLine := authKeyLine(t, key)
-	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	cand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
 
-	dialDiag := func(c proto.Candidate, tok string, timeout time.Duration, allow0RTT bool) (*diag.Conn, ProbeConn, error) {
+	dialDiag := func(c link.Candidate, tok string, timeout time.Duration, allow0RTT bool) (*diag.Conn, ProbeConn, error) {
 		var dc *diag.Conn
 		conn, err := p.Dial(ctx5(t), ProbeTarget{
 			Candidate: c,
 			HostKey:   hostKeyLine,
 			Token:     tok,
-			Flags:     proto.DirectFlagDiag,
+			Flags:     link.DirectFlagDiag,
 			Timeout:   timeout,
 			Allow0RTT: allow0RTT,
 		}, func(pc ProbeConn) error {
@@ -503,7 +500,7 @@ func TestPingConsecutive0RTT(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sink.Close()
-	blackhole := proto.Candidate{Type: "host", Host: "127.0.0.1", Port: sink.LocalAddr().(*net.UDPAddr).Port}
+	blackhole := link.Candidate{Type: "host", Host: "127.0.0.1", Port: sink.LocalAddr().(*net.UDPAddr).Port}
 
 	// Runs 2, 3, 4: every single one must use 0-RTT despite the racing blackhole.
 	for i := 2; i <= 4; i++ {
@@ -595,20 +592,9 @@ func TestTicketCacheRoundTripIgnoresSessionKey(t *testing.T) {
 		t.Fatalf("ResumptionState: %v", err)
 	}
 
-	path := filepath.Join(t.TempDir(), "ticket.json")
-	c := &ticketCache{path: path, key: ticketCacheKey(pub)}
+	store := newMemCacheStore()
+	c := &ticketCache{store: store, key: ticketCacheKey(pub)}
 	c.Put("sni-a.tunn", cs)
-
-	// The file is 0600 and holds this node's entry.
-	fi, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("stat: %v", err)
-	}
-	if runtime.GOOS != "windows" {
-		if perm := fi.Mode().Perm(); perm != 0o600 {
-			t.Fatalf("cache perms = %o; want 600", perm)
-		}
-	}
 
 	// A Get with a DIFFERENT session key (the rotating punch-token SNI) still
 	// hits: this is the whole point of keying by hostPub.
@@ -624,13 +610,13 @@ func TestTicketCacheRoundTripIgnoresSessionKey(t *testing.T) {
 		t.Fatal("round-trip ticket differs from the stored one")
 	}
 
-	// A fresh cache object (a new process) reads it back.
-	c2 := &ticketCache{path: path, key: ticketCacheKey(pub)}
+	// A fresh cache object sharing the store reads it back.
+	c2 := &ticketCache{store: store, key: ticketCacheKey(pub)}
 	if _, ok := c2.Get("sni-c.tunn"); !ok {
-		t.Fatal("cache miss after reload from disk")
+		t.Fatal("cache miss after reload from store")
 	}
 
-	// Put(_, nil) must not evict an existing on-disk ticket (crypto/tls calls
+	// Put(_, nil) must not evict an existing ticket (crypto/tls calls
 	// Put(_, nil) optimistically when starting a TLS 1.3 resumption attempt).
 	c.Put("sni-a.tunn", nil)
 	if _, ok := c.Get("sni-a.tunn"); !ok {
@@ -639,7 +625,7 @@ func TestTicketCacheRoundTripIgnoresSessionKey(t *testing.T) {
 
 	// Another node's host-key fingerprint does not see it.
 	other := testHostKey(t).Public().(ed25519.PublicKey)
-	c3 := &ticketCache{path: path, key: ticketCacheKey(other)}
+	c3 := &ticketCache{store: store, key: ticketCacheKey(other)}
 	if _, ok := c3.Get("sni-d.tunn"); ok {
 		t.Fatal("a different node's fingerprint read this node's ticket")
 	}
@@ -647,56 +633,36 @@ func TestTicketCacheRoundTripIgnoresSessionKey(t *testing.T) {
 
 func TestTicketCacheCorruptFileDegrades(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(t.TempDir(), "ticket.json")
-	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	c := &ticketCache{path: path, key: "k"}
+	store := newMemCacheStore()
+	store.setRaw(ticketCacheNamespace, []byte("{not json"))
+	c := &ticketCache{store: store, key: "k"}
 	if _, ok := c.Get("x"); ok {
-		t.Fatal("a corrupt file must degrade to a miss, not an error")
+		t.Fatal("a corrupt blob must degrade to a miss, not an error")
 	}
-	// A Put over the corrupt file must not panic and must leave a valid file.
+	// A Put over the corrupt blob must not panic.
 	c.Put("x", nil)
 }
 
 func TestTicketCacheDisabled(t *testing.T) {
+	t.Parallel()
 	pub := testHostKey(t).Public().(ed25519.PublicKey)
-	pc := mustLoopback(t)
-	defer pc.Close()
-	dir := t.TempDir()
-	r := &runner{cfg: Config{CacheDir: dir}, udpTransport: udpTransport{pc: pc}}
+	r := &runner{cfg: Config{Cache: newMemCacheStore()}}
 
-	got := r.ticketCacheFor(pub)
-	if got == nil {
-		t.Fatal("a production-style runner must enable the cache")
-	}
-	if want := filepath.Join(dir, "ticket.json"); got.path != want {
-		t.Fatalf("cache path = %q; want %q", got.path, want)
-	}
-
-	// An injected socket disables it, unless a path is explicit.
-	r.cfg.newSocket = func() (net.PacketConn, error) { return pc, nil }
-	if r.ticketCacheFor(pub) != nil {
-		t.Fatal("an injected socket must disable the cache")
-	}
-	r.cfg.newSocket = nil
-
-	// A non-*net.UDPConn socket disables it too.
-	r.pc = &fakePC{}
-	if r.ticketCacheFor(pub) != nil {
-		t.Fatal("a synthetic PacketConn must disable the cache")
-	}
-
-	// An explicit path re-enables it over any socket.
-	r.cfg.TicketCachePath = filepath.Join(dir, "explicit.json")
 	if r.ticketCacheFor(pub) == nil {
-		t.Fatal("an explicit TicketCachePath must re-enable the cache")
+		t.Fatal("Cache != nil with Disable0RTT=false must enable ticketCache")
 	}
 
-	// TUNN_0RTT=false disables 0-RTT entirely.
-	t.Setenv("TUNN_0RTT", "0")
+	// Disable0RTT disables 0-RTT entirely.
+	r.cfg.Disable0RTT = true
 	if r.ticketCacheFor(pub) != nil {
-		t.Fatal("TUNN_0RTT=0 must disable the cache")
+		t.Fatal("Disable0RTT=true must disable the cache")
+	}
+	r.cfg.Disable0RTT = false
+
+	// Nil Cache disables persistence.
+	r.cfg.Cache = nil
+	if r.ticketCacheFor(pub) != nil {
+		t.Fatal("Cache == nil must disable the cache")
 	}
 }
 
@@ -720,13 +686,13 @@ func TestGuardEarly0RTTClosesBlackholedAndDisables0RTT(t *testing.T) {
 	tk[0] = 9
 	sim := startEarlySim(t, key, tk, true, 0, echoBackend)
 
-	cachePath := filepath.Join(t.TempDir(), "ticket.json")
+	cachePath := newMemCacheStore()
 	r := earlyRunner(t, 0, cachePath)
 	r.cfg.WanWindow = 120 * time.Millisecond
 	cache := r.ticketCacheFor(pub)
 
 	// Warm the session-ticket cache against the live sim.
-	wWarm, _, err := echoTrip(t, r, proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}, "tok-warm", pinTLSDirectCached(pub, "tok-warm", 0, cache))
+	wWarm, _, err := echoTrip(t, r, link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}, "tok-warm", pinTLSDirectCached(pub, "tok-warm", 0, cache))
 	if err != nil {
 		t.Fatalf("warm dial: %v", err)
 	}
@@ -738,11 +704,11 @@ func TestGuardEarly0RTTClosesBlackholedAndDisables0RTT(t *testing.T) {
 	// Bind a silent UDP socket standing in for a QUIC-blackholed WAN peer.
 	blackhole := mustLoopback(t)
 	defer blackhole.Close()
-	bhCand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: blackhole.LocalAddr().(*net.UDPAddr).Port}
+	bhCand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: blackhole.LocalAddr().(*net.UDPAddr).Port}
 
 	seen := make(chan net.Addr, 1)
 	seen <- blackhole.LocalAddr()
-	w := r.earlyDirectRace(ctx5(t), []proto.Candidate{bhCand}, pub, "tok-bh-1", seen)
+	w := r.earlyDirectRace(ctx5(t), []link.Candidate{bhCand}, pub, "tok-bh-1", seen)
 	if w == nil || w.handshakeDone == nil {
 		t.Fatalf("expected an unsettled 0-RTT winner from earlyDirectRace; got %+v", w)
 	}
@@ -773,7 +739,7 @@ func TestGuardEarly0RTTClosesBlackholedAndDisables0RTT(t *testing.T) {
 	defer rcancel()
 	seen2 := make(chan net.Addr, 1)
 	seen2 <- blackhole.LocalAddr()
-	if w2 := r.earlyDirectRace(rctx, []proto.Candidate{bhCand}, pub, "tok-bh-2", seen2); w2 != nil {
+	if w2 := r.earlyDirectRace(rctx, []link.Candidate{bhCand}, pub, "tok-bh-2", seen2); w2 != nil {
 		_ = w2.rw.Close()
 		t.Fatal("second earlyDirectRace returned a false 0-RTT winner after no0RTT was set")
 	}
@@ -791,12 +757,12 @@ func TestAwaitEarly0RTTFallsBackOnBlackholeAndPassesOnHealthy(t *testing.T) {
 	tk[0] = 10
 	sim := startEarlySim(t, key, tk, true, 0, echoBackend)
 
-	cachePath := filepath.Join(t.TempDir(), "ticket.json")
+	cachePath := newMemCacheStore()
 	r := earlyRunner(t, 0, cachePath)
 	r.cfg.WanWindow = 120 * time.Millisecond
 	cache := r.ticketCacheFor(pub)
 
-	liveCand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	liveCand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
 	wWarm, _, err := echoTrip(t, r, liveCand, "tok-w", pinTLSDirectCached(pub, "tok-w", 0, cache))
 	if err != nil {
 		t.Fatalf("warm dial: %v", err)
@@ -808,7 +774,7 @@ func TestAwaitEarly0RTTFallsBackOnBlackholeAndPassesOnHealthy(t *testing.T) {
 	// Healthy 0-RTT winner settles well within WanWindow.
 	seen := make(chan net.Addr, 1)
 	seen <- &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim.port}
-	wOK := r.earlyDirectRace(ctx5(t), []proto.Candidate{liveCand}, pub, "tok-ok", seen)
+	wOK := r.earlyDirectRace(ctx5(t), []link.Candidate{liveCand}, pub, "tok-ok", seen)
 	if wOK == nil {
 		t.Fatal("expected healthy 0-RTT winner")
 	}
@@ -824,10 +790,10 @@ func TestAwaitEarly0RTTFallsBackOnBlackholeAndPassesOnHealthy(t *testing.T) {
 	// Blackholed 0-RTT winner fails within WanWindow, clears chosen, and sets no0RTT.
 	blackhole := mustLoopback(t)
 	defer blackhole.Close()
-	bhCand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: blackhole.LocalAddr().(*net.UDPAddr).Port}
+	bhCand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: blackhole.LocalAddr().(*net.UDPAddr).Port}
 	seen2 := make(chan net.Addr, 1)
 	seen2 <- blackhole.LocalAddr()
-	wBH := r.earlyDirectRace(ctx5(t), []proto.Candidate{bhCand}, pub, "tok-bh", seen2)
+	wBH := r.earlyDirectRace(ctx5(t), []link.Candidate{bhCand}, pub, "tok-bh", seen2)
 	if wBH == nil {
 		t.Fatal("expected unsettled 0-RTT winner against blackhole")
 	}
@@ -863,12 +829,12 @@ func TestEarlyDirectRace0RTTOnlyOnProvenPunchSource(t *testing.T) {
 	sim := startEarlySim(t, key, tk, true, 0, echoBackend)
 	defer sim.close()
 
-	cachePath := filepath.Join(t.TempDir(), "ticket.json")
+	cachePath := newMemCacheStore()
 	r := earlyRunner(t, 0, cachePath)
 	r.cfg.WanWindow = 300 * time.Millisecond
 	cache := r.ticketCacheFor(pub)
 
-	liveCand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	liveCand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
 	wWarm, _, err := echoTrip(t, r, liveCand, "tok-warm-mix", pinTLSDirectCached(pub, "tok-warm-mix", 0, cache))
 	if err != nil {
 		t.Fatalf("warm dial: %v", err)
@@ -879,11 +845,11 @@ func TestEarlyDirectRace0RTTOnlyOnProvenPunchSource(t *testing.T) {
 
 	// Three silent sockets standing in for unreachable remote LAN host IPs,
 	// placed AHEAD of the live srflx candidate just as learnPeer builds cached.cands.
-	var cands []proto.Candidate
+	var cands []link.Candidate
 	for i := 0; i < 3; i++ {
 		bh := mustLoopback(t)
 		defer bh.Close()
-		cands = append(cands, proto.Candidate{Type: "host", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port})
+		cands = append(cands, link.Candidate{Type: "host", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port})
 	}
 	cands = append(cands, liveCand)
 

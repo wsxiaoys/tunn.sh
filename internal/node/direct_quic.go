@@ -20,7 +20,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/geneve"
 )
 
@@ -172,7 +172,7 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 	// flags in the TLS 1.3 ServerName.
 	v3 := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{link.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 	}
 	// Sibling config for LANAuthToken admission: never mint TLS session tickets
@@ -180,7 +180,7 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 	// a resumption ticket and immediately reconnect with DirectFlagDiag.
 	v3NoTicket := &tls.Config{
 		Certificates:           []tls.Certificate{cert},
-		NextProtos:             []string{proto.DirectALPN3},
+		NextProtos:             []string{link.DirectALPN3},
 		MinVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
 	}
@@ -202,27 +202,27 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 	// bypass Stream 0 SSH-key challenge-response auth.
 	exitTLS := &tls.Config{
 		Certificates:           []tls.Certificate{cert},
-		NextProtos:             []string{proto.DirectALPNExit},
+		NextProtos:             []string{link.DirectALPNExit},
 		MinVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
 	}
 	buildTLSConf := func(allowExit bool) *tls.Config {
-		protos := []string{proto.DirectALPN3}
+		protos := []string{link.DirectALPN3}
 		if allowExit {
-			protos = append(protos, proto.DirectALPNExit)
+			protos = append(protos, link.DirectALPNExit)
 		}
 		return &tls.Config{
 			Certificates: []tls.Certificate{cert},
 			NextProtos:   protos,
 			MinVersion:   tls.VersionTLS13,
 			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-				if offersProto(hello.SupportedProtos, proto.DirectALPNExit) {
+				if offersProto(hello.SupportedProtos, link.DirectALPNExit) {
 					if !allowExit || !d.exitEnabled {
 						return nil, errors.New("direct: unsupported ALPN")
 					}
 					// Exit connections require a valid punch token (or LAN token)
 					// in EncodeDirectSNI; ticket-only SNIs are never admitted.
-					if tok, _, ok := proto.ParseDirectSNI(hello.ServerName); ok {
+					if tok, _, ok := link.ParseDirectSNI(hello.ServerName); ok {
 						if d.tokens.valid(tok) {
 							return exitTLS, nil
 						}
@@ -236,7 +236,7 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 					}
 					return nil, errors.New("direct: unknown or missing punch token in SNI")
 				}
-				if !offersProto(hello.SupportedProtos, proto.DirectALPN3) {
+				if !offersProto(hello.SupportedProtos, link.DirectALPN3) {
 					return nil, errors.New("direct: unsupported ALPN")
 				}
 				// A token SNI (EncodeDirectSNI) authorizes a fresh punch — a
@@ -247,7 +247,7 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 				// before the handshake completes. handleQUIC consumes a direct
 				// token once the handshake is done, matches a relay token to its
 				// pairing slot, and enforces DidResume for the ticket-only name.
-				if tok, flags, ok := proto.ParseDirectSNI(hello.ServerName); ok {
+				if tok, flags, ok := link.ParseDirectSNI(hello.ServerName); ok {
 					if d.tokens.valid(tok) {
 						return v3, nil
 					}
@@ -255,11 +255,11 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 					if hello.Conn != nil {
 						remote = hello.Conn.RemoteAddr()
 					}
-					if flags&proto.DirectFlagDiag == 0 && d.validLANToken(tok, remote) {
+					if flags&link.DirectFlagDiag == 0 && d.validLANToken(tok, remote) {
 						return v3NoTicket, nil
 					}
 				}
-				if _, ok := proto.ParseDirectTicketSNI(hello.ServerName); ok {
+				if _, ok := link.ParseDirectTicketSNI(hello.ServerName); ok {
 					return v3, nil
 				}
 				return nil, errors.New("direct: unknown or missing punch token in SNI")
@@ -368,14 +368,14 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind s
 		_ = conn.CloseWithError(0, "")
 	}()
 	state := conn.ConnectionState()
-	if state.TLS.NegotiatedProtocol == proto.DirectALPNExit {
+	if state.TLS.NegotiatedProtocol == link.DirectALPNExit {
 		d.handleExitQUIC(ctx, conn, state, pathKind)
 		return
 	}
-	tok, flags, ok := proto.ParseDirectSNI(state.TLS.ServerName)
+	tok, flags, ok := link.ParseDirectSNI(state.TLS.ServerName)
 	ticketOnly := false
 	if !ok {
-		tflags, tok := proto.ParseDirectTicketSNI(state.TLS.ServerName)
+		tflags, tok := link.ParseDirectTicketSNI(state.TLS.ServerName)
 		if !tok {
 			return
 		}
@@ -397,7 +397,7 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind s
 	if !ticketOnly {
 		if d.tokens.use(tok) {
 			d.signalPunch(tok)
-		} else if flags&proto.DirectFlagDiag == 0 && d.validLANToken(tok, conn.RemoteAddr()) {
+		} else if flags&link.DirectFlagDiag == 0 && d.validLANToken(tok, conn.RemoteAddr()) {
 			d.signalPunch(tok)
 		} else {
 			_ = stream.Close()
@@ -425,9 +425,9 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind s
 
 	qc := &quicStreamConn{Stream: stream, conn: conn}
 	switch {
-	case flags&proto.DirectFlagDiag != 0:
+	case flags&link.DirectFlagDiag != 0:
 		d.srv.serveDiag(qc)
-	case flags&proto.DirectFlagResume != 0:
+	case flags&link.DirectFlagResume != 0:
 		d.srv.serveResume(qc, d.srv.resume)
 		// Allow quic-go to flush any buffered frameInvalid + FIN to the peer
 		// before defer conn.CloseWithError(0, "") sends CONNECTION_CLOSE and
@@ -450,7 +450,7 @@ func (d *directLink) handleExitQUIC(ctx context.Context, conn *quic.Conn, state 
 	if !d.exitEnabled || pathKind == "peer-relay" {
 		return
 	}
-	tok, _, ok := proto.ParseDirectSNI(state.TLS.ServerName)
+	tok, _, ok := link.ParseDirectSNI(state.TLS.ServerName)
 	if !ok {
 		return
 	}

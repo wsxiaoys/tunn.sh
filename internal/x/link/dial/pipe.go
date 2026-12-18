@@ -10,6 +10,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/resume"
 )
 
@@ -99,7 +100,7 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 			if rctx.Err() != nil {
 				return
 			}
-			onReconnect(ReconnectStatus{
+			onReconnect(link.ReconnectStatus{
 				Phase:   st.Phase,
 				Attempt: st.Attempt,
 				LastErr: st.LastErr,

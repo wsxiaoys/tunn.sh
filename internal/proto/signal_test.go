@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"tunn.sh/internal/x/link"
 )
 
 // The signal envelope round-trips as one bounded newline-delimited JSON line,
@@ -70,86 +71,86 @@ func TestSignalErrorCodesAndMatching(t *testing.T) {
 		code string
 		want bool
 	}{
-		{ErrCodeOffline, true},
-		{ErrCodeNotFound, true},
-		{ErrCodeDenied, true},
-		{ErrCodeNoRoom, true},
-		{ErrCodeDeviceOnly, true},
-		{ErrCodeBadTarget, true},
-		{ErrCodeUnsupported, false},
-		{ErrCodeNoRelay, false},
+		{link.ErrCodeOffline, true},
+		{link.ErrCodeNotFound, true},
+		{link.ErrCodeDenied, true},
+		{link.ErrCodeNoRoom, true},
+		{link.ErrCodeDeviceOnly, true},
+		{link.ErrCodeBadTarget, true},
+		{link.ErrCodeUnsupported, false},
+		{link.ErrCodeNoRelay, false},
 		{"", false},
 		{"transient", false},
 	} {
-		if got := IsDefinitiveRefusalCode(tc.code); got != tc.want {
+		if got := link.IsDefinitiveRefusalCode(tc.code); got != tc.want {
 			t.Errorf("IsDefinitiveRefusalCode(%q) = %v, want %v", tc.code, got, tc.want)
 		}
 	}
 
 	// SignalError preserves message, exposes Code, and matches via errors.Is.
-	denied := NewSignalError(ErrCodeDenied, "tunn.sh: permission denied")
+	denied := link.NewSignalError(link.ErrCodeDenied, "tunn.sh: permission denied")
 	if denied.Error() != "tunn.sh: permission denied" {
 		t.Errorf("Error() = %q", denied.Error())
 	}
-	if got := ErrorCode(denied); got != ErrCodeDenied {
-		t.Errorf("ErrorCode(denied) = %q, want %q", got, ErrCodeDenied)
+	if got := link.ErrorCode(denied); got != link.ErrCodeDenied {
+		t.Errorf("ErrorCode(denied) = %q, want %q", got, link.ErrCodeDenied)
 	}
-	if !errors.Is(denied, ErrTargetDenied) {
+	if !errors.Is(denied, link.ErrTargetDenied) {
 		t.Error("errors.Is(denied, ErrTargetDenied) = false, want true")
 	}
 	wrapped := fmt.Errorf("outer: %w", denied)
-	if !errors.Is(wrapped, ErrTargetDenied) {
+	if !errors.Is(wrapped, link.ErrTargetDenied) {
 		t.Error("errors.Is(wrapped denied, ErrTargetDenied) = false, want true")
 	}
-	if got := ErrorCode(wrapped); got != ErrCodeDenied {
-		t.Errorf("ErrorCode(wrapped) = %q, want %q", got, ErrCodeDenied)
+	if got := link.ErrorCode(wrapped); got != link.ErrCodeDenied {
+		t.Errorf("ErrorCode(wrapped) = %q, want %q", got, link.ErrCodeDenied)
 	}
 
-	offline := NewSignalError(ErrCodeOffline, "gpu is offline")
-	if errors.Is(offline, ErrTargetDenied) {
+	offline := link.NewSignalError(link.ErrCodeOffline, "gpu is offline")
+	if errors.Is(offline, link.ErrTargetDenied) {
 		t.Error("errors.Is(offline, ErrTargetDenied) = true, want false")
 	}
-	if got := ErrorCode(errors.New("plain error")); got != "" {
+	if got := link.ErrorCode(errors.New("plain error")); got != "" {
 		t.Errorf("ErrorCode(plain) = %q, want empty", got)
 	}
-	if got := (&SignalError{Code: ErrCodeOffline}).Error(); got != ErrCodeOffline {
-		t.Errorf("empty-message SignalError.Error() = %q, want %q", got, ErrCodeOffline)
+	if got := (&link.SignalError{Code: link.ErrCodeOffline}).Error(); got != link.ErrCodeOffline {
+		t.Errorf("empty-message SignalError.Error() = %q, want %q", got, link.ErrCodeOffline)
 	}
 
 	// Wire JSON round-trip of Code on SignalResp, PunchResp, and RelayResp.
 	var sb bytes.Buffer
-	if err := WriteSignalResp(&sb, SignalResp{ID: 7, OK: false, Error: "gpu is offline", Code: ErrCodeOffline}); err != nil {
+	if err := WriteSignalResp(&sb, SignalResp{ID: 7, OK: false, Error: "gpu is offline", Code: link.ErrCodeOffline}); err != nil {
 		t.Fatal(err)
 	}
 	var gotSig SignalResp
 	if err := ReadSignalResp(&sb, &gotSig); err != nil {
 		t.Fatal(err)
 	}
-	if gotSig.Code != ErrCodeOffline || gotSig.Error != "gpu is offline" {
+	if gotSig.Code != link.ErrCodeOffline || gotSig.Error != "gpu is offline" {
 		t.Errorf("SignalResp round-trip = %+v", gotSig)
 	}
 
 	var pb bytes.Buffer
-	if err := WritePunchLine(&pb, PunchResp{OK: false, Error: "denied", Code: ErrCodeDenied}); err != nil {
+	if err := WritePunchLine(&pb, link.PunchResp{OK: false, Error: "denied", Code: link.ErrCodeDenied}); err != nil {
 		t.Fatal(err)
 	}
-	var gotPunch PunchResp
+	var gotPunch link.PunchResp
 	if err := ReadPunchLine(&pb, &gotPunch); err != nil {
 		t.Fatal(err)
 	}
-	if gotPunch.Code != ErrCodeDenied || gotPunch.Error != "denied" {
+	if gotPunch.Code != link.ErrCodeDenied || gotPunch.Error != "denied" {
 		t.Errorf("PunchResp round-trip = %+v", gotPunch)
 	}
 
 	var rb bytes.Buffer
-	if err := WriteRelayLine(&rb, RelayResp{OK: false, Error: "no peer relay available", Code: ErrCodeNoRelay}); err != nil {
+	if err := WriteRelayLine(&rb, link.RelayResp{OK: false, Error: "no peer relay available", Code: link.ErrCodeNoRelay}); err != nil {
 		t.Fatal(err)
 	}
-	var gotRelay RelayResp
+	var gotRelay link.RelayResp
 	if err := ReadRelayLine(&rb, &gotRelay); err != nil {
 		t.Fatal(err)
 	}
-	if gotRelay.Code != ErrCodeNoRelay || gotRelay.Error != "no peer relay available" {
+	if gotRelay.Code != link.ErrCodeNoRelay || gotRelay.Error != "no peer relay available" {
 		t.Errorf("RelayResp round-trip = %+v", gotRelay)
 	}
 }

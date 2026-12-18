@@ -11,8 +11,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/link/geneve"
 )
@@ -44,7 +43,7 @@ func startFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS 
 		relayTr = &quic.Transport{Conn: gpc}
 		tlsConf := &tls.Config{
 			Certificates: []tls.Certificate{cert},
-			NextProtos:   []string{proto.DirectALPN3},
+			NextProtos:   []string{link.DirectALPN3},
 			MinVersion:   tls.VersionTLS13,
 		}
 		if rejectTLS {
@@ -80,7 +79,7 @@ func startFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS 
 	// Serve Geneve control + optional QUIC delivery.
 	go func() {
 		buf := make([]byte, 65535)
-		var nonce [proto.GeneveNonceLen]byte
+		var nonce [link.GeneveNonceLen]byte
 		for i := range nonce {
 			nonce[i] = byte(i + 1)
 		}
@@ -90,30 +89,30 @@ func startFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS 
 				return
 			}
 			raw := buf[:n]
-			et, vni, ok := proto.ParseGeneveHeader(raw)
+			et, vni, ok := link.ParseGeneveHeader(raw)
 			if !ok {
 				continue
 			}
 			switch et {
-			case proto.GeneveProtoControl:
-				payload := raw[proto.GeneveHeaderLen:]
+			case link.GeneveProtoControl:
+				payload := raw[link.GeneveHeaderLen:]
 				if len(payload) == 0 {
 					continue
 				}
 				switch payload[0] {
-				case proto.GeneveBindReq:
-					if _, ok := proto.DecodeGeneveBindReq(payload); ok {
-						_, _ = pc.WriteTo(proto.EncodeGeneveBindChallenge(vni, nonce), addr)
+				case link.GeneveBindReq:
+					if _, ok := link.DecodeGeneveBindReq(payload); ok {
+						_, _ = pc.WriteTo(link.EncodeGeneveBindChallenge(vni, nonce), addr)
 					}
-				case proto.GeneveBindAnswer:
-					if got, ok := proto.DecodeGeneveBindAnswer(payload); ok && got == nonce {
-						_, _ = pc.WriteTo(proto.EncodeGeneveBindAck(vni), addr)
+				case link.GeneveBindAnswer:
+					if got, ok := link.DecodeGeneveBindAnswer(payload); ok && got == nonce {
+						_, _ = pc.WriteTo(link.EncodeGeneveBindAck(vni), addr)
 					}
 				}
-			case proto.GeneveProtoQUIC:
+			case link.GeneveProtoQUIC:
 				if gpc != nil {
 					if ap, ok := geneve.UDPAddrPort(addr); ok {
-						gpc.Deliver(vni, ap, raw[proto.GeneveHeaderLen:])
+						gpc.Deliver(vni, ap, raw[link.GeneveHeaderLen:])
 					}
 				}
 			}
@@ -146,17 +145,17 @@ func startFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS 
 
 // buildPeerRelayProbeTarget builds a single peer-relay dial.ProbeTarget via
 // Prober.PeerRelayTargets and overrides its timeout for fast unit tests.
-func buildPeerRelayProbeTarget(t *testing.T, p *pinger, key ed25519.PrivateKey, vni uint32, tok, bindTok, name string, cands []proto.Candidate, timeout time.Duration) []dial.ProbeTarget {
+func buildPeerRelayProbeTarget(t *testing.T, p *pinger, key ed25519.PrivateKey, vni uint32, tok, bindTok, name string, cands []link.Candidate, timeout time.Duration) []dial.ProbeTarget {
 	t.Helper()
-	srflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 50000}
-	targets := p.prober.PeerRelayTargets(context.Background(), srflx, []proto.RelayOffer{{
+	srflx := &link.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 50000}
+	targets := p.prober.PeerRelayTargets(context.Background(), srflx, []link.RelayOffer{{
 		Name:          name,
 		VNI:           vni,
 		Token:         bindTok,
 		TargetHostKey: authKeyLine(t, key),
 		PunchToken:    tok,
 		Candidates:    cands,
-	}}, proto.DirectFlagDiag, nil)
+	}}, link.DirectFlagDiag, nil)
 	if len(targets) != len(cands) {
 		t.Fatalf("PeerRelayTargets returned %d targets; want %d", len(targets), len(cands))
 	}
@@ -186,7 +185,7 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = bh.Close() })
-		tg := buildPeerRelayProbeTarget(t, p, key, 701, "tok-s1", "bind-s1", "relayR", []proto.Candidate{
+		tg := buildPeerRelayProbeTarget(t, p, key, 701, "tok-s1", "bind-s1", "relayR", []link.Candidate{
 			{Type: "srflx", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port},
 		}, shortTimeout)[0]
 
@@ -208,7 +207,7 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 		key := testHostKey(t)
 		// Relay answers Geneve Bind, then drops QUIC (target B never bound).
 		port := startFakeGeneveRelay(t, nil, false, nil)
-		tg := buildPeerRelayProbeTarget(t, p, key, 702, "tok-s2", "bind-s2", "relayR", []proto.Candidate{
+		tg := buildPeerRelayProbeTarget(t, p, key, 702, "tok-s2", "bind-s2", "relayR", []link.Candidate{
 			{Type: "srflx", Host: "127.0.0.1", Port: port},
 		}, shortTimeout)[0]
 
@@ -233,7 +232,7 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 		p := newTestPinger(t, &fakePingTransport{})
 		key := testHostKey(t)
 		port := startFakeGeneveRelay(t, key, true, nil)
-		tg := buildPeerRelayProbeTarget(t, p, key, 703, "tok-s2r", "bind-s2r", "relayR", []proto.Candidate{
+		tg := buildPeerRelayProbeTarget(t, p, key, 703, "tok-s2r", "bind-s2r", "relayR", []link.Candidate{
 			{Type: "srflx", Host: "127.0.0.1", Port: port},
 		}, 2*time.Second)[0]
 
@@ -259,7 +258,7 @@ func TestPeerRelayErrorFidelityDistinguishesSurfaces(t *testing.T) {
 			// Connected end-to-end, but target B never answers warmup diag.Ping.
 			<-block
 		})
-		tg := buildPeerRelayProbeTarget(t, p, key, 704, "tok-s3", "bind-s3", "relayR", []proto.Candidate{
+		tg := buildPeerRelayProbeTarget(t, p, key, 704, "tok-s3", "bind-s3", "relayR", []link.Candidate{
 			{Type: "srflx", Host: "127.0.0.1", Port: port},
 		}, shortTimeout)[0]
 
@@ -291,7 +290,7 @@ func TestRaceCandidatesPrefersDeepestPhase(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = bh.Close() })
 
-	targets := buildPeerRelayProbeTarget(t, p, key, 705, "tok-race", "bind-race", "relayR", []proto.Candidate{
+	targets := buildPeerRelayProbeTarget(t, p, key, 705, "tok-race", "bind-race", "relayR", []link.Candidate{
 		// Blackhole finishes LAST (400ms), after the reachable candidate already
 		// failed in pairing (~5ms).
 		{Type: "host", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port},

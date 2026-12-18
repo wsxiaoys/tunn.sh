@@ -13,15 +13,12 @@ import (
 	randv2 "math/rand/v2"
 	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"tunn.sh/internal/flock"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
 
@@ -74,7 +71,7 @@ func parseHostKey(line string) (ed25519.PublicKey, error) {
 func pinTLS(hostPub ed25519.PublicKey) *tls.Config {
 	return &tls.Config{
 		InsecureSkipVerify: true,
-		NextProtos:         []string{proto.DirectALPN3},
+		NextProtos:         []string{link.DirectALPN3},
 		MinVersion:         tls.VersionTLS13,
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			if len(raw) == 0 {
@@ -99,7 +96,7 @@ func pinTLS(hostPub ed25519.PublicKey) *tls.Config {
 // connect completes in one RTT with no stream preface.
 func pinTLSDirect(hostPub ed25519.PublicKey, token string, flags byte) *tls.Config {
 	c := pinTLS(hostPub)
-	if sni := proto.EncodeDirectSNI(token, flags); sni != "" {
+	if sni := link.EncodeDirectSNI(token, flags); sni != "" {
 		c.ServerName = sni
 	}
 	return c
@@ -132,10 +129,10 @@ func (r *runner) directTLS(hostPub ed25519.PublicKey, token string, flags byte) 
 // so exit never uses 0-RTT or DirectALPN3 ticket resumption.
 func pinTLSExit(hostPub ed25519.PublicKey, token string) *tls.Config {
 	c := pinTLS(hostPub)
-	c.NextProtos = []string{proto.DirectALPNExit}
+	c.NextProtos = []string{link.DirectALPNExit}
 	c.SessionTicketsDisabled = true
 	c.ClientSessionCache = nil
-	if sni := proto.EncodeDirectSNI(token, 0); sni != "" {
+	if sni := link.EncodeDirectSNI(token, 0); sni != "" {
 		c.ServerName = sni
 	}
 	return c
@@ -149,14 +146,14 @@ func pinTLSExit(hostPub ed25519.PublicKey, token string) *tls.Config {
 // pinTLSTicketCached for the dial to succeed.
 func pinTLSTicket(hostPub ed25519.PublicKey, flags byte) *tls.Config {
 	c := pinTLS(hostPub)
-	c.ServerName = proto.EncodeDirectTicketSNI(flags)
+	c.ServerName = link.EncodeDirectTicketSNI(flags)
 	// Offer ONLY rung 3: a ticket-only name carries no punch token, so a node
 	// that cannot speak tunn-direct/3 can never admit it. Offering rung 2 as
 	// well would let an old node select it and then hang the caller in the
 	// rung-2 preface until prefaceTimeout; restricting to rung 3 makes such a
 	// node fail the TLS handshake in one RTT, so the warm miss falls through to
 	// the cold start immediately.
-	c.NextProtos = []string{proto.DirectALPN3}
+	c.NextProtos = []string{link.DirectALPN3}
 	return c
 }
 
@@ -183,8 +180,8 @@ func newToken() string {
 // ── candidate helpers ───────────────────────────────────────────────────────
 
 // candidatesOfType returns the candidates of one ICE type, in input order.
-func candidatesOfType(cands []proto.Candidate, typ string) []proto.Candidate {
-	var out []proto.Candidate
+func candidatesOfType(cands []link.Candidate, typ string) []link.Candidate {
+	var out []link.Candidate
 	for _, c := range cands {
 		if c.Type == typ {
 			out = append(out, c)
@@ -193,7 +190,7 @@ func candidatesOfType(cands []proto.Candidate, typ string) []proto.Candidate {
 	return out
 }
 
-func hasCandidateType(cands []proto.Candidate, typ string) bool {
+func hasCandidateType(cands []link.Candidate, typ string) bool {
 	for _, c := range cands {
 		if c.Type == typ {
 			return true
@@ -205,7 +202,7 @@ func hasCandidateType(cands []proto.Candidate, typ string) bool {
 // isPublicCandidate reports whether c's Host is a globally routable public
 // unicast IP (global IPv6 or public IPv4 — not RFC1918, ULA, loopback, CGNAT,
 // or link-local).
-func isPublicCandidate(c proto.Candidate) bool {
+func isPublicCandidate(c link.Candidate) bool {
 	ip, err := netip.ParseAddr(c.Host)
 	if err != nil {
 		return false
@@ -219,7 +216,7 @@ const happyEyeballsDelay = 50 * time.Millisecond
 
 // isIPv6Candidate reports whether c's Host is a native IPv6 address (after
 // unmapping IPv4-mapped IPv6 forms).
-func isIPv6Candidate(c proto.Candidate) bool {
+func isIPv6Candidate(c link.Candidate) bool {
 	ip, err := netip.ParseAddr(c.Host)
 	if err != nil {
 		return false
@@ -229,7 +226,7 @@ func isIPv6Candidate(c proto.Candidate) bool {
 
 // splitByIPFamily partitions cands into IPv6 and non-IPv6 (IPv4) slices while
 // preserving relative input order.
-func splitByIPFamily(cands []proto.Candidate) (v6, v4 []proto.Candidate) {
+func splitByIPFamily(cands []link.Candidate) (v6, v4 []link.Candidate) {
 	for _, c := range cands {
 		if isIPv6Candidate(c) {
 			v6 = append(v6, c)
@@ -263,7 +260,7 @@ func waitHappyEyeballs(ctx context.Context, v6Done <-chan struct{}, delay time.D
 // isLANHost reports whether c is a LAN host candidate: type "host" and either
 // non-public (RFC1918, ULA, loopback, unparseable) or sharing a subnet with one
 // of the caller's local interfaces.
-func isLANHost(local []netiface.Addr, c proto.Candidate) bool {
+func isLANHost(local []netiface.Addr, c link.Candidate) bool {
 	if c.Type != "host" {
 		return false
 	}
@@ -272,7 +269,7 @@ func isLANHost(local []netiface.Addr, c proto.Candidate) bool {
 
 // isPublicWANHost reports whether c is a remotely routable public-unicast host
 // candidate (global IPv6 or public IPv4 not on any of the caller's own subnets).
-func isPublicWANHost(local []netiface.Addr, c proto.Candidate) bool {
+func isPublicWANHost(local []netiface.Addr, c link.Candidate) bool {
 	if c.Type != "host" {
 		return false
 	}
@@ -283,9 +280,9 @@ func isPublicWANHost(local []netiface.Addr, c proto.Candidate) bool {
 // same-subnet): addresses probed on the LAN path. Remote public-unicast host
 // candidates (global IPv6, public IPv4) are excluded so they are routed and
 // timed as WAN direct paths instead.
-func lanHostCandidates(cands []proto.Candidate) []proto.Candidate {
+func lanHostCandidates(cands []link.Candidate) []link.Candidate {
 	local := netiface.List()
-	var out []proto.Candidate
+	var out []link.Candidate
 	for _, c := range cands {
 		if isLANHost(local, c) {
 			out = append(out, c)
@@ -298,9 +295,9 @@ func lanHostCandidates(cands []proto.Candidate) []proto.Candidate {
 // IPv4 NAT hole-punching: remote public-unicast host candidates (global IPv6 /
 // public IPv4) and IPv6 srflx candidates. They are never gated on IPv4 STUN or
 // IPv4 symmetric-NAT checks.
-func wanDirectCandidates(cands []proto.Candidate) []proto.Candidate {
+func wanDirectCandidates(cands []link.Candidate) []link.Candidate {
 	local := netiface.List()
-	var out []proto.Candidate
+	var out []link.Candidate
 	for _, c := range cands {
 		if c.Type == "srflx" && isIPv6Candidate(c) {
 			out = append(out, c)
@@ -316,8 +313,8 @@ func wanDirectCandidates(cands []proto.Candidate) []proto.Candidate {
 
 // wanPunchCandidates returns IPv4 srflx candidates that require IPv4 NAT
 // hole-punching and remain subject to IPv4 NAT classification gates.
-func wanPunchCandidates(cands []proto.Candidate) []proto.Candidate {
-	var out []proto.Candidate
+func wanPunchCandidates(cands []link.Candidate) []link.Candidate {
+	var out []link.Candidate
 	for _, c := range cands {
 		if c.Type == "srflx" && !isIPv6Candidate(c) {
 			out = append(out, c)
@@ -328,7 +325,7 @@ func wanPunchCandidates(cands []proto.Candidate) []proto.Candidate {
 
 // dedupeCandidates removes duplicate (Host, Port) entries while preserving
 // input order, normalizing valid IP literals (e.g. unmapping 4-in-6 forms).
-func dedupeCandidates(cands []proto.Candidate) []proto.Candidate {
+func dedupeCandidates(cands []link.Candidate) []link.Candidate {
 	if len(cands) <= 1 {
 		return cands
 	}
@@ -337,7 +334,7 @@ func dedupeCandidates(cands []proto.Candidate) []proto.Candidate {
 		port int
 	}
 	seen := make(map[candKey]struct{}, len(cands))
-	out := make([]proto.Candidate, 0, len(cands))
+	out := make([]link.Candidate, 0, len(cands))
 	for _, c := range cands {
 		h := c.Host
 		if ip, err := netip.ParseAddr(h); err == nil {
@@ -356,16 +353,16 @@ func dedupeCandidates(cands []proto.Candidate) []proto.Candidate {
 // orderCandidates deduplicates by (Host, Port) and sorts candidates so local
 // (same-subnet/loopback) addresses come first, then public unicast addresses,
 // then other private addresses, then unparseable hosts.
-func orderCandidates(cands []proto.Candidate) []proto.Candidate {
+func orderCandidates(cands []link.Candidate) []link.Candidate {
 	local := netiface.List()
-	out := dedupeCandidates(append([]proto.Candidate(nil), cands...))
+	out := dedupeCandidates(append([]link.Candidate(nil), cands...))
 	sort.SliceStable(out, func(i, j int) bool {
 		return rank(local, out[i]) < rank(local, out[j])
 	})
 	return out
 }
 
-func rank(local []netiface.Addr, c proto.Candidate) int {
+func rank(local []netiface.Addr, c link.Candidate) int {
 	if isLocalCandidate(local, c) {
 		return 0
 	}
@@ -385,7 +382,7 @@ func rank(local []netiface.Addr, c proto.Candidate) int {
 // candidate is worth racing first, and — for `host` candidates — the LAN head
 // start; a private address in a different subnet is not (it can still answer
 // over a routed VLAN/VPN, just not via the local link).
-func isLocalCandidate(local []netiface.Addr, c proto.Candidate) bool {
+func isLocalCandidate(local []netiface.Addr, c link.Candidate) bool {
 	ip, err := netip.ParseAddr(c.Host)
 	if err != nil {
 		return false
@@ -399,7 +396,7 @@ func isLocalCandidate(local []netiface.Addr, c proto.Candidate) bool {
 
 // hasLocalLan reports whether any LAN (host) candidate is on the caller's own
 // link (see isLocalCandidate).
-func hasLocalLan(local []netiface.Addr, lan []proto.Candidate) bool {
+func hasLocalLan(local []netiface.Addr, lan []link.Candidate) bool {
 	for _, c := range lan {
 		if isLocalCandidate(local, c) {
 			return true
@@ -429,20 +426,6 @@ func jitterBackoff(d time.Duration) time.Duration {
 		return d
 	}
 	return time.Duration(float64(d) * (0.8 + randv2.Float64()*0.4))
-}
-
-// withCacheLock serializes a read-modify-write on cachePath across processes
-// and goroutines using an exclusive flock on a sidecar "<cachePath>.lock" file.
-// If the cache directory cannot be created, fn is skipped; if locking fails,
-// fn still runs best-effort so caches never break a dial.
-func withCacheLock(cachePath string, fn func()) {
-	if os.MkdirAll(filepath.Dir(cachePath), 0o700) != nil {
-		return
-	}
-	if guard, err := flock.Lock(cachePath+".lock", 0o600); err == nil {
-		defer guard.Release()
-	}
-	fn()
 }
 
 // ── duplex paths ────────────────────────────────────────────────────────────

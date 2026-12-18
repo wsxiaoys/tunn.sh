@@ -5,13 +5,11 @@ import (
 	"errors"
 	"io"
 	"net"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // errSurfaceTransport is a scripted RelayTransport for the dial error-surface
@@ -26,7 +24,7 @@ type errSurfaceTransport struct {
 	dials    atomic.Int32
 }
 
-func (t *errSurfaceTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (t *errSurfaceTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return &errSurfacePunch{t: t}, nil
 }
 
@@ -41,14 +39,14 @@ func (t *errSurfaceTransport) DialRelay(context.Context) (duplex, error) {
 	return t.relay, nil
 }
 
-func (t *errSurfaceTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{}, errors.New("no peer relay")
+func (t *errSurfaceTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{}, errors.New("no peer relay")
 }
 
 type errSurfacePunch struct{ t *errSurfaceTransport }
 
-func (p *errSurfacePunch) Exchange(proto.PunchReq) (proto.PunchResp, error) {
-	return proto.PunchResp{}, p.t.punchErr
+func (p *errSurfacePunch) Exchange(link.PunchReq) (link.PunchResp, error) {
+	return link.PunchResp{}, p.t.punchErr
 }
 
 func (p *errSurfacePunch) Close() error { return nil }
@@ -64,15 +62,12 @@ func (eofDuplex) CloseWrite() error           { return nil }
 
 // errSurfaceConfig drives a real Run against the scripted transport with STUN
 // and both on-disk caches disabled, over a loopback UDP socket.
-func errSurfaceConfig(t *testing.T, tr RelayTransport) Config {
+func errSurfaceConfig(t *testing.T, tr link.RelayTransport) Config {
 	t.Helper()
-	dir := t.TempDir()
 	return Config{
 		Relay: "relay", Target: "gpu2.tunn", Port: "22",
 		StunPrimary: "off", StunSecondary: "off",
-		NATCachePath:  filepath.Join(dir, "nat.json"),
-		PeerCachePath: filepath.Join(dir, "peers.json"),
-		Stdin:         strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
+		Stdin: strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
 		HeadStart: 20 * time.Millisecond, WanWindow: 50 * time.Millisecond,
 		ColdStartBackoff: []time.Duration{5 * time.Millisecond, 5 * time.Millisecond},
 		RelayTransport:   tr,
@@ -92,16 +87,16 @@ func TestDefinitiveRefusal(t *testing.T) {
 		err  error
 		want bool
 	}{
-		{"not_found", proto.NewSignalError(proto.ErrCodeNotFound, `tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`), true},
-		{"offline", proto.NewSignalError(proto.ErrCodeOffline, `tunn.sh: gpu is offline`), true},
-		{"denied", proto.NewSignalError(proto.ErrCodeDenied, `tunn.sh: permission denied`), true},
-		{"no_room", proto.NewSignalError(proto.ErrCodeNoRoom, `tunn.sh: permission denied (this key is not in a room)`), true},
-		{"device_only", proto.NewSignalError(proto.ErrCodeDeviceOnly, `tunn.sh: this key is browser device mac; it only works in the web app`), true},
-		{"bad_target", proto.NewSignalError(proto.ErrCodeBadTarget, `tunn.sh: unknown target`), true},
+		{"not_found", link.NewSignalError(link.ErrCodeNotFound, `tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`), true},
+		{"offline", link.NewSignalError(link.ErrCodeOffline, `tunn.sh: gpu is offline`), true},
+		{"denied", link.NewSignalError(link.ErrCodeDenied, `tunn.sh: permission denied`), true},
+		{"no_room", link.NewSignalError(link.ErrCodeNoRoom, `tunn.sh: permission denied (this key is not in a room)`), true},
+		{"device_only", link.NewSignalError(link.ErrCodeDeviceOnly, `tunn.sh: this key is browser device mac; it only works in the web app`), true},
+		{"bad_target", link.NewSignalError(link.ErrCodeBadTarget, `tunn.sh: unknown target`), true},
 		// Not refusals: an old node without punch, no peer relay, a flaky
 		// transport, a canceled dial, or an unstructured plain string error.
-		{"unsupported", proto.NewSignalError(proto.ErrCodeUnsupported, `tunn.sh: unsupported: the node's tunn client is too old for punch streams; update it`), false},
-		{"no_relay", proto.NewSignalError(proto.ErrCodeNoRelay, `no peer relay available`), false},
+		{"unsupported", link.NewSignalError(link.ErrCodeUnsupported, `tunn.sh: unsupported: the node's tunn client is too old for punch streams; update it`), false},
+		{"no_relay", link.NewSignalError(link.ErrCodeNoRelay, `no peer relay available`), false},
 		{"unstructured_english_offline", errors.New(`tunn.sh: gpu is offline`), false},
 		{"timeout", errors.New(`ssh: connect to host relay port 22: connection timed out`), false},
 		{"exit_255", errors.New(`exit status 255`), false},
@@ -124,13 +119,13 @@ func TestRunShortCircuitsDefinitivePunchRefusal(t *testing.T) {
 		code string
 		msg  string
 	}{
-		{proto.ErrCodeNotFound, `tunn.sh: no node "gpu2"; did you mean "gpu-2"?`},
-		{proto.ErrCodeOffline, `tunn.sh: gpu is offline`},
-		{proto.ErrCodeDenied, `tunn.sh: permission denied`},
+		{link.ErrCodeNotFound, `tunn.sh: no node "gpu2"; did you mean "gpu-2"?`},
+		{link.ErrCodeOffline, `tunn.sh: gpu is offline`},
+		{link.ErrCodeDenied, `tunn.sh: permission denied`},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			t.Parallel()
-			tr := &errSurfaceTransport{punchErr: proto.NewSignalError(tc.code, tc.msg)}
+			tr := &errSurfaceTransport{punchErr: link.NewSignalError(tc.code, tc.msg)}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			err := Run(ctx, errSurfaceConfig(t, tr))
@@ -153,7 +148,7 @@ func TestRunShortCircuitsDefinitivePunchRefusal(t *testing.T) {
 func TestRunFallsBackToRelayOnTransportPunchError(t *testing.T) {
 	t.Parallel()
 	tr := &errSurfaceTransport{
-		punchErr: proto.NewSignalError(proto.ErrCodeUnsupported, `tunn.sh: unsupported: the node's tunn client is too old for punch streams; update it`),
+		punchErr: link.NewSignalError(link.ErrCodeUnsupported, `tunn.sh: unsupported: the node's tunn client is too old for punch streams; update it`),
 		relay:    eofDuplex{},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -215,7 +210,7 @@ func TestRaceGenericNoPathOnBareRelayEOF(t *testing.T) {
 func TestRunSurfacesOfflineDuration(t *testing.T) {
 	t.Parallel()
 	msg := `tunn.sh: gpu.tunn: node is offline for 10m`
-	tr := &errSurfaceTransport{punchErr: proto.NewSignalError(proto.ErrCodeOffline, msg)}
+	tr := &errSurfaceTransport{punchErr: link.NewSignalError(link.ErrCodeOffline, msg)}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	err := Run(ctx, errSurfaceConfig(t, tr))

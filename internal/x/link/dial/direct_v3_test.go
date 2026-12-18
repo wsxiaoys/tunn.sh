@@ -13,7 +13,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/diag"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // ── rung-3 (tunn-direct/3) caller path ──────────────────────────────────────
@@ -38,7 +38,7 @@ type simV3 struct {
 
 func hasALPN3(protos []string) bool {
 	for _, p := range protos {
-		if p == proto.DirectALPN3 {
+		if p == link.DirectALPN3 {
 			return true
 		}
 	}
@@ -60,17 +60,17 @@ func startSimV3(t *testing.T, key ed25519.PrivateKey, token string, enableV3 boo
 	if err != nil {
 		t.Fatal(err)
 	}
-	v3 := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{proto.DirectALPN3}, MinVersion: tls.VersionTLS13}
+	v3 := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{link.DirectALPN3}, MinVersion: tls.VersionTLS13}
 	tr := &quic.Transport{Conn: pc}
 	ln, err := tr.Listen(&tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{link.DirectALPN3},
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 			if !enableV3 || !hasALPN3(h.SupportedProtos) {
 				return nil, errors.New("sim: unsupported ALPN")
 			}
-			tok, _, ok := proto.ParseDirectSNI(h.ServerName)
+			tok, _, ok := link.ParseDirectSNI(h.ServerName)
 			if !ok || (token != "" && tok != token) {
 				return nil, errors.New("sim: bad token")
 			}
@@ -114,8 +114,8 @@ func (s *simV3) accept(token string, backend, diagBackend func(net.Conn)) {
 				return
 			}
 			ss := &simStream{Stream: st, conn: conn}
-			_, flags, _ := proto.ParseDirectSNI(conn.ConnectionState().TLS.ServerName)
-			if flags&proto.DirectFlagDiag != 0 && diagBackend != nil {
+			_, flags, _ := link.ParseDirectSNI(conn.ConnectionState().TLS.ServerName)
+			if flags&link.DirectFlagDiag != 0 && diagBackend != nil {
 				diagBackend(ss)
 				return
 			}
@@ -159,7 +159,7 @@ func (c *delayPC) Close() error {
 
 // probeOnce runs the real probeQUIC once and returns the winner plus the wall
 // time from launching it to the winner landing (the connect).
-func probeOnce(t *testing.T, r *runner, cand proto.Candidate, kind, token string, tlsx *tls.Config) (*winner, time.Duration) {
+func probeOnce(t *testing.T, r *runner, cand link.Candidate, kind, token string, tlsx *tls.Config) (*winner, time.Duration) {
 	t.Helper()
 	ch := make(chan *winner, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -215,7 +215,7 @@ func TestProbeQUICRung3ConnectsInOneRTT(t *testing.T) {
 
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
-	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1"}
+	cand := link.Candidate{Type: "srflx", Host: "127.0.0.1"}
 
 	t.Run("rung3", func(t *testing.T) {
 		sim := startSimV3(t, key, "tok-v3", true, d, 5*time.Second, echoBackend, nil)
@@ -258,7 +258,7 @@ func TestProbeQUICRung3RejectsBadToken(t *testing.T) {
 	defer cancel()
 	run := r.newRace()
 	a := run.register(cancel)
-	go r.probeQUIC(ctx, a, proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}, "direct", ch, "wrong", pinTLSDirect(pub, "wrong", 0), false, nil, run)
+	go r.probeQUIC(ctx, a, link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}, "direct", ch, "wrong", pinTLSDirect(pub, "wrong", 0), false, nil, run)
 	select {
 	case w := <-ch:
 		_ = w.rw.Close()
@@ -306,13 +306,13 @@ func TestProberDialRung3(t *testing.T) {
 	p := probeRunner(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	cand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
 	var dc *diag.Conn
 	conn, err := p.Dial(ctx, ProbeTarget{
 		Candidate: cand,
 		HostKey:   hostKeyLine,
 		Token:     tok,
-		Flags:     proto.DirectFlagDiag,
+		Flags:     link.DirectFlagDiag,
 		Timeout:   5 * time.Second,
 	}, func(c ProbeConn) error {
 		dc = diag.NewConn(c)

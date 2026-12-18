@@ -6,23 +6,27 @@ import (
 	"net"
 	"time"
 
-	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/resume"
 	"tunn.sh/internal/x/netiface"
 )
 
 // probeOnNetworkChange watches for a userspace network change or a wake from
-// sleep (internal/netmon), as well as explicit caller-triggered Probe signals
+// sleep (Config.NetMonitor), as well as explicit caller-triggered Probe signals
 // (mobile foreground wake / OS connectivity callbacks), normalising both
 // sources into roamEvents for r.handleRoamEvent.
 func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 	subscribe := r.cfg.Subscribe
-	if subscribe == nil {
-		subscribe = netmon.Subscribe
+	if subscribe == nil && r.cfg.NetMonitor != nil {
+		subscribe = r.cfg.NetMonitor.Subscribe
 	}
-	changes, unsub := subscribe(ctx)
-	if unsub != nil {
-		defer unsub()
+	var changes <-chan link.NetChange
+	if subscribe != nil {
+		var unsub func()
+		changes, unsub = subscribe(ctx)
+		if unsub != nil {
+			defer unsub()
+		}
 	}
 	defer r.cancelActiveMigrate()
 	if fp := r.snapshotFP(); r.pathCtrl.initFP(fp) {
@@ -130,7 +134,7 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	r.clearActiveDirect()
 	r.rebindNeeded.Store(false)
 	r.rebind(ctx)
-	if pr, ok := r.transport.(stalePoolRetirer); ok {
+	if pr, ok := r.transport.(link.StalePoolRetirer); ok {
 		pr.RetireStalePool(r.ensureDetachTime())
 	}
 	r.token = newToken()
@@ -519,7 +523,7 @@ func (r *runner) dialCentralRelay(ctx context.Context) (*winner, net.Conn, error
 	if r.transport == nil {
 		return nil, nil, errors.New("no relay transport")
 	}
-	if rt, ok := r.transport.(resumeFallbackTransport); ok {
+	if rt, ok := r.transport.(link.ResumeFallbackTransport); ok {
 		rt.SetResumeFallback(r.resumeMode)
 	}
 	dctx, dcancel := context.WithCancel(context.Background())

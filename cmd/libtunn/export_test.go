@@ -24,7 +24,7 @@ import (
 
 	"tunn.sh/internal/device/bridge"
 	"tunn.sh/internal/device/relayssh"
-	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
 
@@ -136,10 +136,10 @@ func TestDialStartBadInputs(t *testing.T) {
 // an optional error.
 func TestDialStatusEventJSON(t *testing.T) {
 	t.Parallel()
-	rt := dial.Route{Kind: "direct", RTT: 12 * time.Millisecond}
+	rt := link.Route{Kind: "direct", RTT: 12 * time.Millisecond}
 
-	up := decodeReply(t, dialStatusEventJSON(rt, true, true, true, dial.ReconnectStatus{}))
-	down := decodeReply(t, dialStatusEventJSON(rt, true, false, true, dial.ReconnectStatus{}))
+	up := decodeReply(t, dialStatusEventJSON(rt, true, true, true, link.ReconnectStatus{}))
+	down := decodeReply(t, dialStatusEventJSON(rt, true, false, true, link.ReconnectStatus{}))
 	if up["event"] != "status" || down["event"] != "status" {
 		t.Fatalf("status event missing event:\"status\": up=%v down=%v", up, down)
 	}
@@ -166,17 +166,17 @@ func TestDialStatusEventJSON(t *testing.T) {
 			"event": "status", "state": "ready", "route": "relay", "rtt_ms": float64(0),
 		},
 	}
-	got := decodeReply(t, dialStatusEventJSON(dial.Route{}, false, true, true, dial.ReconnectStatus{}))
+	got := decodeReply(t, dialStatusEventJSON(link.Route{}, false, true, true, link.ReconnectStatus{}))
 	if !sameReply(got, cases["pending with a live link"]) {
 		t.Fatalf("pending reply = %v, want %v", got, cases["pending with a live link"])
 	}
-	got = decodeReply(t, dialStatusEventJSON(dial.Route{Kind: "relay"}, true, false, false, dial.ReconnectStatus{}))
+	got = decodeReply(t, dialStatusEventJSON(link.Route{Kind: "relay"}, true, false, false, link.ReconnectStatus{}))
 	if !sameReply(got, cases["route known, link unknown"]) {
 		t.Fatalf("unknown-link reply = %v, want %v", got, cases["route known, link unknown"])
 	}
 
 	// Reconnect diagnostics appear only when link is down and Phase is non-empty.
-	reconn := dial.ReconnectStatus{Phase: "backoff", Attempt: 2, LastErr: "dial tcp: timeout"}
+	reconn := link.ReconnectStatus{Phase: "backoff", Attempt: 2, LastErr: "dial tcp: timeout"}
 	gotDown := decodeReply(t, dialStatusEventJSON(rt, true, false, true, reconn))
 	wantDown := map[string]any{
 		"event":             "status",
@@ -191,7 +191,7 @@ func TestDialStatusEventJSON(t *testing.T) {
 	if !sameReply(gotDown, wantDown) {
 		t.Fatalf("down+reconnect reply = %v, want %v", gotDown, wantDown)
 	}
-	gotDownNoErr := decodeReply(t, dialStatusEventJSON(rt, true, false, true, dial.ReconnectStatus{Phase: "dial", Attempt: 1}))
+	gotDownNoErr := decodeReply(t, dialStatusEventJSON(rt, true, false, true, link.ReconnectStatus{Phase: "dial", Attempt: 1}))
 	if _, hasErr := gotDownNoErr["reconnect_error"]; hasErr {
 		t.Fatalf("unexpected reconnect_error when LastErr is empty: %v", gotDownNoErr)
 	}
@@ -340,10 +340,10 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 	// Combined status push: OnLink before route -> pending+link; OnRoute -> ready+link; OnLink(false) -> ready+cached route+down;
 	// OnReconnect while down -> includes reconnect_* fields; OnLink(true) -> clears reconnect_* fields; OnReconnect while up -> suppressed.
 	sess.cfg.OnLink(true)
-	sess.cfg.OnRoute(dial.Route{Kind: "direct", RTT: 9 * time.Millisecond})
-	sess.cfg.OnReconnect(dial.ReconnectStatus{Phase: "dial", Attempt: 1}) // suppressed while link is up
+	sess.cfg.OnRoute(link.Route{Kind: "direct", RTT: 9 * time.Millisecond})
+	sess.cfg.OnReconnect(link.ReconnectStatus{Phase: "dial", Attempt: 1}) // suppressed while link is up
 	sess.cfg.OnLink(false)
-	sess.cfg.OnReconnect(dial.ReconnectStatus{Phase: "backoff", Attempt: 2, LastErr: "no route"})
+	sess.cfg.OnReconnect(link.ReconnectStatus{Phase: "backoff", Attempt: 2, LastErr: "no route"})
 	sess.cfg.OnLink(true)
 
 	mu.Lock()
@@ -478,7 +478,7 @@ func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		sess.cfg.OnRoute(dial.Route{Kind: "direct", RTT: 5 * time.Millisecond})
+		sess.cfg.OnRoute(link.Route{Kind: "direct", RTT: 5 * time.Millisecond})
 	}()
 
 	select {
@@ -525,7 +525,7 @@ func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
 		t.Fatalf("close event = %v, want {event:closed}", closeEvt)
 	}
 
-	sess.cfg.OnRoute(dial.Route{Kind: "relay"})
+	sess.cfg.OnRoute(link.Route{Kind: "relay"})
 	sess.cfg.OnLink(false)
 	mu.Lock()
 	countAfterLate := len(events)

@@ -2,8 +2,7 @@ package node
 
 import (
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/netwin"
+	"tunn.sh/internal/x/link"
 )
 
 // quicConfig is the QUIC configuration for a direct or peer-relay connection on
@@ -12,19 +11,19 @@ import (
 // and the caller's dialer use the same values.
 func quicConfig() *quic.Config {
 	return &quic.Config{
-		MaxIdleTimeout:                 netwin.QUICIdleTimeout,
-		KeepAlivePeriod:                netwin.QUICKeepAlive,
-		InitialPacketSize:              netwin.QUICInitialPacketSize,
-		InitialStreamReceiveWindow:     netwin.QUICStreamWindowInitial,
-		MaxStreamReceiveWindow:         netwin.QUICStreamWindowMax,
-		InitialConnectionReceiveWindow: netwin.QUICConnWindowInitial,
-		MaxConnectionReceiveWindow:     netwin.QUICConnWindowMax,
+		MaxIdleTimeout:                 link.QUICIdleTimeout,
+		KeepAlivePeriod:                link.QUICKeepAlive,
+		InitialPacketSize:              link.QUICInitialPacketSize,
+		InitialStreamReceiveWindow:     link.QUICStreamWindowInitial,
+		MaxStreamReceiveWindow:         link.QUICStreamWindowMax,
+		InitialConnectionReceiveWindow: link.QUICConnWindowInitial,
+		MaxConnectionReceiveWindow:     link.QUICConnWindowMax,
 		EnableDatagrams:                true,
 	}
 }
 
 // quicListenerConfig is quicConfig plus the incoming-stream caps for the node's
-// QUIC listener. MaxIncomingStreams is set to netwin.QUICMaxIncomingStreams
+// QUIC listener. MaxIncomingStreams is set to link.QUICMaxIncomingStreams
 // (513 = Stream 0 + 512 outbound exit TCP streams), while handleQUIC still
 // enforces at most 1 stream on DirectALPN3 connections and requires Stream 0
 // SSH auth before accepting streams 1..N on DirectALPNExit connections.
@@ -35,8 +34,8 @@ func quicConfig() *quic.Config {
 // 0-RTT never applies to exit connections.
 func quicListenerConfig() *quic.Config {
 	c := quicConfig()
-	c.MaxIncomingStreams = netwin.QUICMaxIncomingStreams
-	c.MaxIncomingUniStreams = netwin.QUICMaxIncomingUniStreams
+	c.MaxIncomingStreams = link.QUICMaxIncomingStreams
+	c.MaxIncomingUniStreams = link.QUICMaxIncomingUniStreams
 	c.Allow0RTT = true
 	return c
 }

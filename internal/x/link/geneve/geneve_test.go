@@ -11,8 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 func TestPacketConnReadWriteAndDeadlines(t *testing.T) {
@@ -47,12 +46,12 @@ func TestPacketConnReadWriteAndDeadlines(t *testing.T) {
 	gotWire := written
 	gotDst := dstAddr
 	mu.Unlock()
-	et, vni, ok := proto.ParseGeneveHeader(gotWire)
-	if !ok || et != proto.GeneveProtoQUIC || vni != 0x112233 {
+	et, vni, ok := link.ParseGeneveHeader(gotWire)
+	if !ok || et != link.GeneveProtoQUIC || vni != 0x112233 {
 		t.Fatalf("wire header = (%x, %x, %v)", et, vni, ok)
 	}
-	if !bytes.Equal(gotWire[proto.GeneveHeaderLen:], payload) {
-		t.Fatalf("wire payload = %q; want %q", gotWire[proto.GeneveHeaderLen:], payload)
+	if !bytes.Equal(gotWire[link.GeneveHeaderLen:], payload) {
+		t.Fatalf("wire payload = %q; want %q", gotWire[link.GeneveHeaderLen:], payload)
 	}
 	if gotDst.String() != "198.51.100.10:4433" {
 		t.Fatalf("dst = %v; want 198.51.100.10:4433", gotDst)
@@ -102,7 +101,7 @@ func TestBinder3WayHandshakeAndLossRetry(t *testing.T) {
 	const vni = uint32(0x424242)
 	const tok = "0123456789abcdef0123456789abcdef"
 	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9000}
-	var nonce [proto.GeneveNonceLen]byte
+	var nonce [link.GeneveNonceLen]byte
 	for i := range nonce {
 		nonce[i] = byte(i + 7)
 	}
@@ -116,14 +115,14 @@ func TestBinder3WayHandshakeAndLossRetry(t *testing.T) {
 	defer close(closedCh)
 
 	writeTo := func(p []byte, a net.Addr) (int, error) {
-		et, gotVNI, ok := proto.ParseGeneveHeader(p)
-		if !ok || et != proto.GeneveProtoControl || gotVNI != vni {
+		et, gotVNI, ok := link.ParseGeneveHeader(p)
+		if !ok || et != link.GeneveProtoControl || gotVNI != vni {
 			return len(p), nil
 		}
-		payload := p[proto.GeneveHeaderLen:]
+		payload := p[link.GeneveHeaderLen:]
 		switch payload[0] {
-		case proto.GeneveBindReq:
-			gotTok, ok := proto.DecodeGeneveBindReq(payload)
+		case link.GeneveBindReq:
+			gotTok, ok := link.DecodeGeneveBindReq(payload)
 			if !ok || gotTok != tok {
 				t.Errorf("bad BindReq token: %q, %v", gotTok, ok)
 				return len(p), nil
@@ -134,10 +133,10 @@ func TestBinder3WayHandshakeAndLossRetry(t *testing.T) {
 			}
 			// Reply from an IPv4-mapped IPv6 UDPAddr to test unmapping!
 			mappedFrom := &net.UDPAddr{IP: net.ParseIP("::ffff:127.0.0.1"), Port: 9000}
-			chal := proto.EncodeGeneveBindChallenge(vni, nonce)
-			go binder.HandleControl(vni, mappedFrom, chal[proto.GeneveHeaderLen:])
-		case proto.GeneveBindAnswer:
-			gotNonce, ok := proto.DecodeGeneveBindAnswer(payload)
+			chal := link.EncodeGeneveBindChallenge(vni, nonce)
+			go binder.HandleControl(vni, mappedFrom, chal[link.GeneveHeaderLen:])
+		case link.GeneveBindAnswer:
+			gotNonce, ok := link.DecodeGeneveBindAnswer(payload)
 			if !ok || gotNonce != nonce {
 				t.Errorf("bad BindAnswer nonce: %x, %v", gotNonce, ok)
 				return len(p), nil
@@ -146,8 +145,8 @@ func TestBinder3WayHandshakeAndLossRetry(t *testing.T) {
 			if ansCount.Add(1) == 1 {
 				return len(p), nil
 			}
-			ack := proto.EncodeGeneveBindAck(vni)
-			go binder.HandleControl(vni, relayAddr, ack[proto.GeneveHeaderLen:])
+			ack := link.EncodeGeneveBindAck(vni)
+			go binder.HandleControl(vni, relayAddr, ack[link.GeneveHeaderLen:])
 		}
 		return len(p), nil
 	}
@@ -191,7 +190,7 @@ func TestBinderBindCancelStopsBackgroundRetry(t *testing.T) {
 	const vni = uint32(0x535353)
 	const tok = "0123456789abcdef0123456789abcdef"
 	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9001}
-	var nonce [proto.GeneveNonceLen]byte
+	var nonce [link.GeneveNonceLen]byte
 	for i := range nonce {
 		nonce[i] = byte(i + 1)
 	}
@@ -204,16 +203,16 @@ func TestBinderBindCancelStopsBackgroundRetry(t *testing.T) {
 	defer close(closedCh)
 
 	writeTo := func(p []byte, _ net.Addr) (int, error) {
-		et, gotVNI, ok := proto.ParseGeneveHeader(p)
-		if !ok || et != proto.GeneveProtoControl || gotVNI != vni {
+		et, gotVNI, ok := link.ParseGeneveHeader(p)
+		if !ok || et != link.GeneveProtoControl || gotVNI != vni {
 			return len(p), nil
 		}
-		payload := p[proto.GeneveHeaderLen:]
+		payload := p[link.GeneveHeaderLen:]
 		switch payload[0] {
-		case proto.GeneveBindReq:
-			chal := proto.EncodeGeneveBindChallenge(vni, nonce)
-			go binder.HandleControl(vni, relayAddr, chal[proto.GeneveHeaderLen:])
-		case proto.GeneveBindAnswer:
+		case link.GeneveBindReq:
+			chal := link.EncodeGeneveBindChallenge(vni, nonce)
+			go binder.HandleControl(vni, relayAddr, chal[link.GeneveHeaderLen:])
+		case link.GeneveBindAnswer:
 			// Never send BindAck so only cancel() can stop retryAnswerBG.
 			ansCount.Add(1)
 		}
@@ -247,7 +246,7 @@ func TestBinderWaitAckRefreshesChallengeAfterRejection(t *testing.T) {
 	const vni = uint32(0x646464)
 	const tok = "0123456789abcdef0123456789abcdef"
 	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9002}
-	var nonce1, nonce2 [proto.GeneveNonceLen]byte
+	var nonce1, nonce2 [link.GeneveNonceLen]byte
 	for i := range nonce1 {
 		nonce1[i] = byte(i + 1)
 		nonce2[i] = byte(i + 101)
@@ -261,30 +260,30 @@ func TestBinderWaitAckRefreshesChallengeAfterRejection(t *testing.T) {
 	defer close(closedCh)
 
 	writeTo := func(p []byte, _ net.Addr) (int, error) {
-		et, gotVNI, ok := proto.ParseGeneveHeader(p)
-		if !ok || et != proto.GeneveProtoControl || gotVNI != vni {
+		et, gotVNI, ok := link.ParseGeneveHeader(p)
+		if !ok || et != link.GeneveProtoControl || gotVNI != vni {
 			return len(p), nil
 		}
-		payload := p[proto.GeneveHeaderLen:]
+		payload := p[link.GeneveHeaderLen:]
 		switch payload[0] {
-		case proto.GeneveBindReq:
+		case link.GeneveBindReq:
 			n := reqCount.Add(1)
 			nonce := nonce1
 			if n >= 2 {
 				nonce = nonce2
 			}
-			chal := proto.EncodeGeneveBindChallenge(vni, nonce)
-			go binder.HandleControl(vni, relayAddr, chal[proto.GeneveHeaderLen:])
-		case proto.GeneveBindAnswer:
-			gotNonce, ok := proto.DecodeGeneveBindAnswer(payload)
+			chal := link.EncodeGeneveBindChallenge(vni, nonce)
+			go binder.HandleControl(vni, relayAddr, chal[link.GeneveHeaderLen:])
+		case link.GeneveBindAnswer:
+			gotNonce, ok := link.DecodeGeneveBindAnswer(payload)
 			if !ok {
 				return len(p), nil
 			}
 			// Simulate R consuming and rejecting nonce1 (e.g. stale dataSeq
 			// during roam), then accepting the refreshed nonce2.
 			if gotNonce == nonce2 {
-				ack := proto.EncodeGeneveBindAck(vni)
-				go binder.HandleControl(vni, relayAddr, ack[proto.GeneveHeaderLen:])
+				ack := link.EncodeGeneveBindAck(vni)
+				go binder.HandleControl(vni, relayAddr, ack[link.GeneveHeaderLen:])
 			}
 		}
 		return len(p), nil

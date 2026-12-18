@@ -6,8 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // TestHedgeFallbackDefaultBackoffSchedule verifies the production hedge-fallback
@@ -189,7 +188,7 @@ func TestHedgeFallbackFromNonDirectKicksUpgrade(t *testing.T) {
 
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 	probeCh := make(chan struct{}, 4)
-	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
 	r := newPeerRelayRunner(t, Config{
 		Target:          "x",
 		UpgradeDelay:    10 * time.Second,
@@ -387,7 +386,7 @@ func TestProbeOnNetworkChangeRespectsUpgradeBackoff(t *testing.T) {
 // alive after probeUpgrade returns.
 func TestProbeUpgradeRebindKeepsUDPCtxAlive(t *testing.T) {
 	t.Parallel()
-	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+	tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
 	r := newPeerRelayRunner(t, Config{
 		Target:        "x",
 		UpgradeWindow: 200 * time.Millisecond,
@@ -426,7 +425,7 @@ func TestProbeUpgradeCancelsOnRedialAndDetach(t *testing.T) {
 
 	t.Run("redial-cancels-inflight-probe", func(t *testing.T) {
 		t.Parallel()
-		tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+		tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
 		r := newPeerRelayRunner(t, Config{
 			Target:          "x",
 			HeadStart:       20 * time.Millisecond,
@@ -438,7 +437,7 @@ func TestProbeUpgradeCancelsOnRedialAndDetach(t *testing.T) {
 		// Populate lastPeer so a buggy probeUpgrade that ignores pctx.Err()
 		// would fall back to lastPeer and stall inside raceMode.
 		r.lastPeer = peer{
-			cands: []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
+			cands: []link.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
 		}
 
 		probeInLearn := make(chan struct{})
@@ -510,7 +509,7 @@ func TestProbeUpgradeCancelsOnRedialAndDetach(t *testing.T) {
 
 	t.Run("detachAt-set-before-probeUpgrade", func(t *testing.T) {
 		t.Parallel()
-		tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+		tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
 		r := newPeerRelayRunner(t, Config{
 			Target:        "x",
 			UpgradeWindow: 5 * time.Second,
@@ -538,7 +537,7 @@ func TestProbeUpgradeCancelsOnRedialAndDetach(t *testing.T) {
 
 	t.Run("detach-while-waiting-for-raceMu", func(t *testing.T) {
 		t.Parallel()
-		tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+		tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
 		r := newPeerRelayRunner(t, Config{
 			Target:        "x",
 			UpgradeWindow: 5 * time.Second,
@@ -578,7 +577,7 @@ func TestProbeUpgradeCancelsOnRedialAndDetach(t *testing.T) {
 
 	t.Run("already-direct-after-raceMu", func(t *testing.T) {
 		t.Parallel()
-		tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+		tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
 		r := newPeerRelayRunner(t, Config{
 			Target:        "x",
 			UpgradeWindow: 5 * time.Second,

@@ -14,6 +14,7 @@ import (
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // maxRelays is how many in-room relays the server signals in parallel: the
@@ -109,7 +110,7 @@ func (s *Server) cmdRelay(sess ssh.Session, args []string) int {
 		writeRelayErr(sess, err)
 		return 1
 	}
-	var req proto.RelayReq
+	var req link.RelayReq
 	if err := proto.ReadRelayLine(sess, &req); err != nil {
 		s.metrics.IncSignal("peer_relay_arm", "error")
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: relay: %v\n", err)
@@ -141,25 +142,25 @@ func (s *Server) relayTarget(caller, arg string) (*mesh.Target, error) {
 // available" error after a single round trip). It is shared by the single-shot
 // `relay` command and the multiplexed `signal` command's relay op; ip is the
 // caller's observed source IP (the proximity anchor in a relay pick).
-func (s *Server) relaySignal(caller, ip, arg string, req proto.RelayReq) (proto.RelayResp, error) {
+func (s *Server) relaySignal(caller, ip, arg string, req link.RelayReq) (link.RelayResp, error) {
 	t, err := s.relayTarget(caller, arg)
 	if err != nil {
-		return proto.RelayResp{}, err
+		return link.RelayResp{}, err
 	}
 	return s.relayOffers(caller, ip, t, req), nil
 }
 
 // relayOffers picks the in-room relays for a resolved target and arms them,
 // building the caller's RelayResp.
-func (s *Server) relayOffers(caller, ip string, t *mesh.Target, req proto.RelayReq) proto.RelayResp {
+func (s *Server) relayOffers(caller, ip string, t *mesh.Target, req link.RelayReq) link.RelayResp {
 	peers := s.Mesh.PickRelays(t.Room(), caller, t.NodeKey(), ip, req.Candidates, maxRelays)
 	offers := s.setupRelays(caller, t, peers, req.Candidates)
 	if len(offers) == 0 {
 		s.metrics.IncSignal("peer_relay_arm", "no_relay")
-		return proto.RelayResp{Error: "no peer relay available", Code: proto.ErrCodeNoRelay}
+		return link.RelayResp{Error: "no peer relay available", Code: link.ErrCodeNoRelay}
 	}
 	s.metrics.IncSignal("peer_relay_arm", "ok")
-	return proto.RelayResp{OK: true, Relays: offers}
+	return link.RelayResp{OK: true, Relays: offers}
 }
 
 // setupRelays arms each picked relay in parallel and returns the offers that
@@ -170,14 +171,14 @@ func (s *Server) relayOffers(caller, ip string, t *mesh.Target, req proto.RelayR
 // finishes in its own bounded goroutine, so it neither leaks nor blocks the
 // caller. Offers are returned in the picker's best-first order regardless of
 // arrival order.
-func (s *Server) setupRelays(caller string, tB *mesh.Target, peers []mesh.RelayPeer, aCands []proto.Candidate) []proto.RelayOffer {
+func (s *Server) setupRelays(caller string, tB *mesh.Target, peers []mesh.RelayPeer, aCands []link.Candidate) []link.RelayOffer {
 	n := len(peers)
 	if n == 0 {
 		return nil
 	}
 	type result struct {
 		idx   int
-		offer proto.RelayOffer
+		offer link.RelayOffer
 		ok    bool
 	}
 	// A buffered channel sized to the peer count means a setup goroutine that
@@ -192,7 +193,7 @@ func (s *Server) setupRelays(caller string, tB *mesh.Target, peers []mesh.RelayP
 
 	var (
 		got       = make([]bool, n)
-		at        = make([]proto.RelayOffer, n)
+		at        = make([]link.RelayOffer, n)
 		count     int
 		remaining = n
 		window    <-chan time.Time
@@ -223,7 +224,7 @@ func (s *Server) setupRelays(caller string, tB *mesh.Target, peers []mesh.RelayP
 	if count == 0 {
 		return nil
 	}
-	offers := make([]proto.RelayOffer, 0, count)
+	offers := make([]link.RelayOffer, 0, count)
 	for i := 0; i < n; i++ {
 		if got[i] {
 			offers = append(offers, at[i])
@@ -237,18 +238,18 @@ func (s *Server) setupRelays(caller string, tB *mesh.Target, peers []mesh.RelayP
 // R's confirmation gates the offer — it is the relay the caller's own leg dials
 // and pins — so the caller never waits on B's round trip; B's leg is under way
 // in its own bounded goroutine by then.
-func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aCands []proto.Candidate) (proto.RelayOffer, bool) {
+func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aCands []link.Candidate) (link.RelayOffer, bool) {
 	// The relay node is reached as the caller reaches any other node (the
 	// same Allowed check): a node caller can only relay through a node it may
 	// reach, a device through any.
 	tR, err := s.Mesh.Resolve(caller, mesh.TargetHost(p.Name))
 	if err != nil {
-		return proto.RelayOffer{}, false
+		return link.RelayOffer{}, false
 	}
 	vni := newRelayVNI()
 	tokA, tokB, punchTok := newRelayToken(), newRelayToken(), newRelayToken()
 	if vni == 0 || tokA == "" || tokB == "" || punchTok == "" {
-		return proto.RelayOffer{}, false
+		return link.RelayOffer{}, false
 	}
 	// Read the bound once, here in setupRelay's own goroutine: a test that
 	// shortens relayTimeout joins this goroutine, so the read cannot race the
@@ -261,7 +262,7 @@ func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aC
 	// it never leaks whether or not R confirms; a B that fails or is torn down
 	// leaves R's slot unused and the caller simply never uses that token.
 	go func() {
-		stB, err := s.openRelay(tB, proto.RelayControl{
+		stB, err := s.openRelay(tB, link.RelayControl{
 			Role:           "target",
 			VNI:            vni,
 			RelayCands:     tR.Candidates(),
@@ -274,7 +275,7 @@ func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aC
 		}
 	}()
 
-	stR, err := s.openRelay(tR, proto.RelayControl{
+	stR, err := s.openRelay(tR, link.RelayControl{
 		Role:                  "relay",
 		VNI:                   vni,
 		TokenA:                tokA,
@@ -287,7 +288,7 @@ func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aC
 	if err != nil {
 		// R is the forwarding authority, so without it the B leg is moot; B's
 		// goroutine terminates on its own bound and closes its stream.
-		return proto.RelayOffer{}, false
+		return link.RelayOffer{}, false
 	}
 	// The relay control stream carries only the arm/ack; the forwarding slot
 	// lives on R's table, so the stream is closed here, not held for B.
@@ -295,7 +296,7 @@ func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aC
 
 	// Caller A binds with R using (vni, tokA) and then handshakes tunn-direct/3
 	// end-to-end with B using (TargetHostKey, PunchToken).
-	return proto.RelayOffer{
+	return link.RelayOffer{
 		Name:          p.Name,
 		Candidates:    tR.Candidates(),
 		VNI:           vni,
@@ -310,7 +311,7 @@ func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aC
 // inter-edge round trip, not two, and awaits the node's confirmation. The wait
 // is bounded by timeout: on the timer it closes the stream, which unblocks the
 // read.
-func (s *Server) openRelay(t *mesh.Target, ctrl proto.RelayControl, timeout time.Duration) (*mesh.Stream, error) {
+func (s *Server) openRelay(t *mesh.Target, ctrl link.RelayControl, timeout time.Duration) (*mesh.Stream, error) {
 	var buf bytes.Buffer
 	if err := proto.WriteRelayLine(&buf, ctrl); err != nil {
 		return nil, err
@@ -321,7 +322,7 @@ func (s *Server) openRelay(t *mesh.Target, ctrl proto.RelayControl, timeout time
 	}
 	timer := time.AfterFunc(timeout, st.Close)
 	defer timer.Stop()
-	var resp proto.RelayControlResp
+	var resp link.RelayControlResp
 	if err := proto.ReadRelayLine(st, &resp); err != nil {
 		st.Close()
 		return nil, err
@@ -337,7 +338,7 @@ func (s *Server) openRelay(t *mesh.Target, ctrl proto.RelayControl, timeout time
 }
 
 // writeRelayResp writes the one-line RelayResp to the caller.
-func (s *Server) writeRelayResp(sess ssh.Session, resp proto.RelayResp) int {
+func (s *Server) writeRelayResp(sess ssh.Session, resp link.RelayResp) int {
 	if err := proto.WriteRelayLine(sess, resp); err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: relay: %v\n", err)
 		return 1
@@ -349,7 +350,7 @@ func (s *Server) writeRelayResp(sess ssh.Session, resp proto.RelayResp) int {
 // RelayResp line on stdout and as a human-readable line on stderr.
 func writeRelayErr(sess ssh.Session, err error) {
 	msg := fmt.Sprintf("tunn.sh: %v", err)
-	_ = proto.WriteRelayLine(sess, proto.RelayResp{
+	_ = proto.WriteRelayLine(sess, link.RelayResp{
 		OK:    false,
 		Error: msg,
 		Code:  signalErrorCode(err),

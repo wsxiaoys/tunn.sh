@@ -16,7 +16,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/diag"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/geneve"
 	"tunn.sh/internal/x/stun"
 )
@@ -48,8 +48,8 @@ func pinClientTLS(hostPriv ed25519.PrivateKey, v3 bool, token string, flags byte
 		},
 	}
 	if v3 {
-		cfg.NextProtos = []string{proto.DirectALPN3}
-		if sni := proto.EncodeDirectSNI(token, flags); sni != "" {
+		cfg.NextProtos = []string{link.DirectALPN3}
+		if sni := link.EncodeDirectSNI(token, flags); sni != "" {
 			cfg.ServerName = sni
 		}
 	}
@@ -155,7 +155,7 @@ func TestDirectV3RejectsBadToken(t *testing.T) {
 	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	if r := punch(t, srv, proto.PunchReq{Token: "v3-good"}); !r.OK {
+	if r := punch(t, srv, link.PunchReq{Token: "v3-good"}); !r.OK {
 		t.Fatalf("punch refused: %+v", r)
 	}
 
@@ -167,7 +167,7 @@ func TestDirectV3RejectsBadToken(t *testing.T) {
 	}
 
 	// A good token admits one stream, then is spent.
-	conn, _ := dialDirect(t, loopbackPacketConn(t), dl, clientTLS3(t, srv.hostPriv, "v3-good", proto.DirectFlagDiag))
+	conn, _ := dialDirect(t, loopbackPacketConn(t), dl, clientTLS3(t, srv.hostPriv, "v3-good", link.DirectFlagDiag))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	st, err := conn.OpenStreamSync(ctx)
@@ -197,13 +197,13 @@ func TestDirectV3UnopenedConnDoesNotBurnToken(t *testing.T) {
 	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	if r := punch(t, srv, proto.PunchReq{Token: "v3-race"}); !r.OK {
+	if r := punch(t, srv, link.PunchReq{Token: "v3-race"}); !r.OK {
 		t.Fatalf("punch refused: %+v", r)
 	}
 
 	// Simulate a losing / half-open parallel race candidate: completes QUIC
 	// handshake on the node, never writes a stream, and closes.
-	loser, _ := dialDirect(t, loopbackPacketConn(t), dl, clientTLS3(t, srv.hostPriv, "v3-race", proto.DirectFlagDiag))
+	loser, _ := dialDirect(t, loopbackPacketConn(t), dl, clientTLS3(t, srv.hostPriv, "v3-race", link.DirectFlagDiag))
 	_ = loser.CloseWithError(0, "")
 
 	// Wait until the node's accept goroutine observes the loser's AcceptStream
@@ -216,7 +216,7 @@ func TestDirectV3UnopenedConnDoesNotBurnToken(t *testing.T) {
 	}
 
 	// The winning parallel candidate with the same token must succeed.
-	winner, _ := dialDirect(t, loopbackPacketConn(t), dl, clientTLS3(t, srv.hostPriv, "v3-race", proto.DirectFlagDiag))
+	winner, _ := dialDirect(t, loopbackPacketConn(t), dl, clientTLS3(t, srv.hostPriv, "v3-race", link.DirectFlagDiag))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	st, err := winner.OpenStreamSync(ctx)
@@ -232,7 +232,7 @@ func TestDirectV3UnopenedConnDoesNotBurnToken(t *testing.T) {
 	eventually(t, 2*time.Second, "v3-race token to be spent", func() bool {
 		return !dl.tokens.valid("v3-race")
 	})
-	if err := dialErr(t, dl, srv.hostPriv, "v3-race", proto.DirectFlagDiag); err == nil {
+	if err := dialErr(t, dl, srv.hostPriv, "v3-race", link.DirectFlagDiag); err == nil {
 		t.Fatal("rung-3 dial after winning stream succeeded; want refusal")
 	}
 }
@@ -242,7 +242,7 @@ func TestDirectV3RejectsV2Caller(t *testing.T) {
 	t.Parallel()
 	srv := newInnerServer(hostKey(t), `printf ok`)
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	if r := punch(t, srv, proto.PunchReq{Token: "v2-tok"}); !r.OK {
+	if r := punch(t, srv, link.PunchReq{Token: "v2-tok"}); !r.OK {
 		t.Fatalf("punch refused: %+v", r)
 	}
 	pc := loopbackPacketConn(t)
@@ -305,7 +305,7 @@ func TestDirectV3ConnectsInOneRTT(t *testing.T) {
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirectOn(t, srv, newDelayConn(loopbackPacketConn(t), d))
 	for _, tok := range []string{"rtt-v3", "rtt-v2"} {
-		if r := punch(t, srv, proto.PunchReq{Token: tok}); !r.OK {
+		if r := punch(t, srv, link.PunchReq{Token: tok}); !r.OK {
 			t.Fatalf("punch refused: %+v", r)
 		}
 	}
@@ -324,8 +324,8 @@ func TestDirectV3ConnectsInOneRTT(t *testing.T) {
 		t.Fatalf("rung-3 dial: %v", err)
 	}
 	defer conn3.CloseWithError(0, "")
-	if got := conn3.ConnectionState().TLS.NegotiatedProtocol; got != proto.DirectALPN3 {
-		t.Fatalf("negotiated ALPN = %q; want %q", got, proto.DirectALPN3)
+	if got := conn3.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPN3 {
+		t.Fatalf("negotiated ALPN = %q; want %q", got, link.DirectALPN3)
 	}
 	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
 	st3, err := conn3.OpenStreamSync(sctx)
@@ -388,7 +388,7 @@ func TestDirectV30RTT(t *testing.T) {
 	dl := startDirectOn(t, srv, newDelayConn(loopbackPacketConn(t), d))
 	tokens := []string{"v3-0rtt-a", "v3-0rtt-b"}
 	for _, tok := range tokens {
-		if r := punch(t, srv, proto.PunchReq{Token: tok}); !r.OK {
+		if r := punch(t, srv, link.PunchReq{Token: tok}); !r.OK {
 			t.Fatalf("punch refused: %+v", r)
 		}
 	}
@@ -406,7 +406,7 @@ func TestDirectV30RTT(t *testing.T) {
 	defer dcancel()
 
 	// Warm: a plain 1-RTT rung-3 connect that receives the session ticket.
-	warmTLS := clientTLS3(t, srv.hostPriv, tokens[0], proto.DirectFlagDiag)
+	warmTLS := clientTLS3(t, srv.hostPriv, tokens[0], link.DirectFlagDiag)
 	warmTLS.ClientSessionCache = cache
 	warm, err := tr.Dial(dctx, addr, warmTLS, testQUICConfig())
 	if err != nil {
@@ -419,7 +419,7 @@ func TestDirectV30RTT(t *testing.T) {
 	_ = warm.CloseWithError(0, "")
 
 	// 0-RTT: a NEW punch token (new SNI) resumed from the cached ticket.
-	earlyTLS := clientTLS3(t, srv.hostPriv, tokens[1], proto.DirectFlagDiag)
+	earlyTLS := clientTLS3(t, srv.hostPriv, tokens[1], link.DirectFlagDiag)
 	earlyTLS.ClientSessionCache = cache
 	t0 := time.Now()
 	conn, err := tr.DialEarly(dctx, addr, earlyTLS, testQUICConfig())
@@ -452,14 +452,14 @@ func TestDirectV30RTT(t *testing.T) {
 // ── ticket-only (warm LAN) resumption ────────────────────────────────────────
 
 // ticketClientTLS builds a caller TLS config for a ticket-only dial: the SNI is
-// proto.EncodeDirectTicketSNI(flags) (no punch token), the node's host key is
+// link.EncodeDirectTicketSNI(flags) (no punch token), the node's host key is
 // pinned, and tunn-direct/3 is offered.
 func ticketClientTLS(hostPriv ed25519.PrivateKey, flags byte) *tls.Config {
 	return &tls.Config{
 		InsecureSkipVerify: true,
-		NextProtos:         []string{proto.DirectALPN3},
+		NextProtos:         []string{link.DirectALPN3},
 		MinVersion:         tls.VersionTLS13,
-		ServerName:         proto.EncodeDirectTicketSNI(flags),
+		ServerName:         link.EncodeDirectTicketSNI(flags),
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			if len(raw) == 0 {
 				return errors.New("no certificate")
@@ -482,7 +482,7 @@ func ticketClientTLS(hostPriv ed25519.PrivateKey, flags byte) *tls.Config {
 // receive the TLS session ticket.
 func warmTicket(t *testing.T, tr *quic.Transport, addr *net.UDPAddr, srv *innerServer, token string, cache tls.ClientSessionCache) {
 	t.Helper()
-	tlsWarm := pinClientTLS(srv.hostPriv, true, token, proto.DirectFlagDiag)
+	tlsWarm := pinClientTLS(srv.hostPriv, true, token, link.DirectFlagDiag)
 	tlsWarm.ClientSessionCache = cache
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -545,7 +545,7 @@ func TestDirectV3TicketOnlyResumption(t *testing.T) {
 	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirectOn(t, srv, loopbackPacketConn(t))
-	if r := punch(t, srv, proto.PunchReq{Token: "tix-warm"}); !r.OK {
+	if r := punch(t, srv, link.PunchReq{Token: "tix-warm"}); !r.OK {
 		t.Fatalf("punch refused: %+v", r)
 	}
 
@@ -558,7 +558,7 @@ func TestDirectV3TicketOnlyResumption(t *testing.T) {
 	warmTicket(t, tr, addr, srv, "tix-warm", cache)
 
 	// Warm resume: a cached ticket + a ticket-only SNI → DidResume → served.
-	hitTLS := ticketClientTLS(srv.hostPriv, proto.DirectFlagDiag)
+	hitTLS := ticketClientTLS(srv.hostPriv, link.DirectFlagDiag)
 	hitTLS.ClientSessionCache = cache
 	if !servedDiag(t, tr, addr, hitTLS, false) {
 		t.Fatal("ticket-only dial with a cached session was not served")
@@ -567,14 +567,14 @@ func TestDirectV3TicketOnlyResumption(t *testing.T) {
 	// Warm resume in 0-RTT: the same cached ticket dialed with DialEarly is
 	// served too — the node's DidResume gate sees the resumption from the
 	// ClientHello onward, before the handshake completes.
-	earlyTLS := ticketClientTLS(srv.hostPriv, proto.DirectFlagDiag)
+	earlyTLS := ticketClientTLS(srv.hostPriv, link.DirectFlagDiag)
 	earlyTLS.ClientSessionCache = cache
 	if !servedDiag(t, tr, addr, earlyTLS, true) {
 		t.Fatal("0-RTT ticket-only dial with a cached session was not served")
 	}
 
 	// Cold miss: a ticket-only SNI with NO cached ticket → !DidResume → refused.
-	if servedDiag(t, tr, addr, ticketClientTLS(srv.hostPriv, proto.DirectFlagDiag), false) {
+	if servedDiag(t, tr, addr, ticketClientTLS(srv.hostPriv, link.DirectFlagDiag), false) {
 		t.Fatal("ticket-only dial without a session ticket was served; want refusal")
 	}
 }
@@ -589,7 +589,7 @@ func TestDirectV3TicketOnlyRefusedAfterKeyRotation(t *testing.T) {
 	good := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
 	dl := startDirectOn(t, srv, loopbackPacketConn(t))
-	if r := punch(t, srv, proto.PunchReq{Token: "tix-rot"}); !r.OK {
+	if r := punch(t, srv, link.PunchReq{Token: "tix-rot"}); !r.OK {
 		t.Fatalf("punch refused: %+v", r)
 	}
 
@@ -602,7 +602,7 @@ func TestDirectV3TicketOnlyRefusedAfterKeyRotation(t *testing.T) {
 	warmTicket(t, tr, addr, srv, "tix-rot", cache)
 
 	// Sanity: the ticket resumes before rotation.
-	preTLS := ticketClientTLS(srv.hostPriv, proto.DirectFlagDiag)
+	preTLS := ticketClientTLS(srv.hostPriv, link.DirectFlagDiag)
 	preTLS.ClientSessionCache = cache
 	if !servedDiag(t, tr, addr, preTLS, false) {
 		t.Fatal("ticket-only dial was not served before rotation")
@@ -612,7 +612,7 @@ func TestDirectV3TicketOnlyRefusedAfterKeyRotation(t *testing.T) {
 	other := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(other.PublicKey()))})
 
-	postTLS := ticketClientTLS(srv.hostPriv, proto.DirectFlagDiag)
+	postTLS := ticketClientTLS(srv.hostPriv, link.DirectFlagDiag)
 	postTLS.ClientSessionCache = cache
 	if servedDiag(t, tr, addr, postTLS, false) {
 		t.Fatal("a ticket minted before the key was revoked still resumes; want refusal")
@@ -651,16 +651,16 @@ func newGeneveTestClient(t *testing.T, pc net.PacketConn) *geneveTestClient {
 				return
 			}
 			raw := buf[:n]
-			et, vni, ok := proto.ParseGeneveHeader(raw)
+			et, vni, ok := link.ParseGeneveHeader(raw)
 			if !ok {
 				continue
 			}
 			switch et {
-			case proto.GeneveProtoControl:
-				binder.HandleControl(vni, addr, raw[proto.GeneveHeaderLen:])
-			case proto.GeneveProtoQUIC:
+			case link.GeneveProtoControl:
+				binder.HandleControl(vni, addr, raw[link.GeneveHeaderLen:])
+			case link.GeneveProtoQUIC:
 				if ap, ok := geneve.UDPAddrPort(addr); ok {
-					gpc.Deliver(vni, ap, raw[proto.GeneveHeaderLen:])
+					gpc.Deliver(vni, ap, raw[link.GeneveHeaderLen:])
 				}
 			}
 		}
@@ -748,10 +748,10 @@ func TestRelayLeg0RTTResume(t *testing.T) {
 			t.Fatalf("install relay slot vni=%d", vni)
 		}
 		dlB.tokens.add(punchTok)
-		go dlB.bindRelay(proto.RelayControl{
+		go dlB.bindRelay(link.RelayControl{
 			Role:       "target",
 			VNI:        vni,
-			RelayCands: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.port}},
+			RelayCands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.port}},
 			Token:      tokB,
 			PunchToken: punchTok,
 		})
@@ -768,11 +768,11 @@ func TestRelayLeg0RTTResume(t *testing.T) {
 	defer cancel()
 
 	// Warm: 1-RTT end-to-end QUIC handshake with B through R that receives B's ticket.
-	warm, err := cl.dial(ctx, rAddr, 101, "rl0warmA", b.hostPriv, "rl0punch1", proto.DirectFlagDiag, cache, false)
+	warm, err := cl.dial(ctx, rAddr, 101, "rl0warmA", b.hostPriv, "rl0punch1", link.DirectFlagDiag, cache, false)
 	if err != nil {
 		t.Fatalf("warm geneve relay dial: %v", err)
 	}
-	if got := warm.ConnectionState().TLS.NegotiatedProtocol; got != proto.DirectALPN3 {
+	if got := warm.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPN3 {
 		t.Fatalf("warm relay leg negotiated %q; want tunn-direct/3", got)
 	}
 	if warm.ConnectionState().Used0RTT {
@@ -782,7 +782,7 @@ func TestRelayLeg0RTTResume(t *testing.T) {
 	_ = warm.CloseWithError(0, "")
 
 	// 0-RTT: a NEW VNI + punch token resumed from B's cached ticket.
-	conn, err := cl.dial(ctx, rAddr, 102, "rl0earlyA", b.hostPriv, "rl0punch2", proto.DirectFlagDiag, cache, true)
+	conn, err := cl.dial(ctx, rAddr, 102, "rl0earlyA", b.hostPriv, "rl0punch2", link.DirectFlagDiag, cache, true)
 	if err != nil {
 		t.Fatalf("0-RTT geneve relay dial: %v", err)
 	}

@@ -16,7 +16,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link"
 )
 
 type testSSHRelay struct {
@@ -147,7 +147,7 @@ func writeExitStatus0(ch ssh.Channel) {
 	_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 }
 
-func assertStreamEcho(t *testing.T, rw dial.Duplex, msg string) {
+func assertStreamEcho(t *testing.T, rw link.Duplex, msg string) {
 	t.Helper()
 	if _, err := rw.Write([]byte(msg)); err != nil {
 		t.Fatalf("stream.Write(%q): %v", msg, err)
@@ -178,7 +178,7 @@ func assertStreamEcho(t *testing.T, rw dial.Duplex, msg string) {
 // second client opens no new TCP/SSH connection.
 func TestRelayPoolSharesOneConnection(t *testing.T) {
 	t.Parallel()
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	fr := startFakeRelay(t, link.PunchResp{OK: true}, func(net.Conn) {})
 	proxy := startKillableProxy(t, fr.addr)
 	pool := newTestPool(t)
 	signer := testSigner(t)
@@ -204,14 +204,14 @@ func TestRelayPoolSharesOneConnection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartPunch a: %v", err)
 	}
-	if _, err := pa.Exchange(proto.PunchReq{Token: "a"}); err != nil {
+	if _, err := pa.Exchange(link.PunchReq{Token: "a"}); err != nil {
 		t.Fatalf("Exchange a: %v", err)
 	}
 	pb, err := b.StartPunch(context.Background())
 	if err != nil {
 		t.Fatalf("StartPunch b: %v", err)
 	}
-	if _, err := pb.Exchange(proto.PunchReq{Token: "b"}); err != nil {
+	if _, err := pb.Exchange(link.PunchReq{Token: "b"}); err != nil {
 		t.Fatalf("Exchange b: %v", err)
 	}
 
@@ -228,7 +228,7 @@ func TestRelayPoolSharesOneConnection(t *testing.T) {
 // of one session per op.
 func TestRelayPoolSignalMultiplex(t *testing.T) {
 	t.Parallel()
-	fr := startFakeRelay(t, proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA test"}, func(net.Conn) {})
+	fr := startFakeRelay(t, link.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA test"}, func(net.Conn) {})
 	fr.answerRelay.Store(true)
 	pool := newTestPool(t)
 	c := NewRelayClient(RelayClientConfig{
@@ -253,7 +253,7 @@ func TestRelayPoolSignalMultiplex(t *testing.T) {
 			defer wg.Done()
 			p, err := c.StartPunch(ctx)
 			if err == nil {
-				_, err = p.Exchange(proto.PunchReq{Token: "t"})
+				_, err = p.Exchange(link.PunchReq{Token: "t"})
 			}
 			record(err)
 		}()
@@ -264,7 +264,7 @@ func TestRelayPoolSignalMultiplex(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			_, err := c.Relay(ctx, proto.RelayReq{Version: 1})
+			_, err := c.Relay(ctx, link.RelayReq{Version: 1})
 			record(err)
 		}()
 	}
@@ -283,7 +283,7 @@ func TestRelayPoolSignalMultiplex(t *testing.T) {
 // not share a pooled connection.
 func TestRelayPoolKeyDiscriminatesIdentity(t *testing.T) {
 	t.Parallel()
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	fr := startFakeRelay(t, link.PunchResp{OK: true}, func(net.Conn) {})
 	pool := newTestPool(t)
 	mk := func(s ssh.Signer, relay string) *RelayClient {
 		return NewRelayClient(RelayClientConfig{
@@ -344,7 +344,7 @@ func TestRelayPoolKeyNormalizesDefaults(t *testing.T) {
 // same key still dial exactly one connection.
 func TestRelayPoolConcurrentGetIsSingleDial(t *testing.T) {
 	t.Parallel()
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	fr := startFakeRelay(t, link.PunchResp{OK: true}, func(net.Conn) {})
 	proxy := startKillableProxy(t, fr.addr)
 	pool := newTestPool(t)
 	signer := testSigner(t)
@@ -842,7 +842,7 @@ func TestRelayPoolDialRelaySurvivesIdleReap(t *testing.T) {
 	t.Parallel()
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(c net.Conn) {
+	fr := startFakeRelay(t, link.PunchResp{OK: true}, func(c net.Conn) {
 		defer c.Close()
 		_, _ = io.Copy(c, c)
 	})
@@ -918,7 +918,7 @@ func TestRelayPoolSlowDialDoesNotBlockOtherKeysOrReset(t *testing.T) {
 	}()
 
 	// Fast fake relay for key B.
-	frB := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	frB := startFakeRelay(t, link.PunchResp{OK: true}, func(net.Conn) {})
 
 	pool := &RelayPool{}
 	t.Cleanup(func() { _ = pool.Close() })
@@ -1056,7 +1056,7 @@ func TestRelayPoolSlowDialDoesNotBlockOtherKeysOrReset(t *testing.T) {
 // first connection.
 func TestRelayPoolHostKeyPinPreventsCollision(t *testing.T) {
 	t.Parallel()
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	fr := startFakeRelay(t, link.PunchResp{OK: true}, func(net.Conn) {})
 	wrongPub := testSigner(t).PublicKey()
 	pool := &RelayPool{}
 	t.Cleanup(func() { _ = pool.Close() })
@@ -1102,7 +1102,7 @@ func TestRelayPoolHostKeyPinPreventsCollision(t *testing.T) {
 // closing/completing such calls leaves no leaked connections or pool entries.
 func TestRelayPoolUnkeyedHostKeyCallbackNeverCollides(t *testing.T) {
 	t.Parallel()
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	fr := startFakeRelay(t, link.PunchResp{OK: true}, func(net.Conn) {})
 	wrongPub := testSigner(t).PublicKey()
 	pool := &RelayPool{}
 	t.Cleanup(func() { _ = pool.Close() })
@@ -1308,7 +1308,7 @@ func TestRoomInfoUnkeyedHostKeyNoCollisionNoLeak(t *testing.T) {
 // rejects subsequent get calls.
 func TestRelayPoolCloseStopsReaperAndClosesConns(t *testing.T) {
 	t.Parallel()
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	fr := startFakeRelay(t, link.PunchResp{OK: true}, func(net.Conn) {})
 	pool := &RelayPool{}
 	c := NewRelayClient(RelayClientConfig{
 		Relay:      fr.addr,
@@ -1443,7 +1443,7 @@ func TestRoomInfoWithHostKey(t *testing.T) {
 // connections immediately and the next op dials fresh.
 func TestRelayPoolResetRetiresActiveStream(t *testing.T) {
 	t.Parallel()
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(c net.Conn) {
+	fr := startFakeRelay(t, link.PunchResp{OK: true}, func(c net.Conn) {
 		defer c.Close()
 		_, _ = io.Copy(c, c)
 	})
@@ -1488,7 +1488,7 @@ func TestRelayPoolResetRetiresActiveStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartPunch after Reset: %v", err)
 	}
-	if _, err := p.Exchange(proto.PunchReq{Token: "fresh"}); err != nil {
+	if _, err := p.Exchange(link.PunchReq{Token: "fresh"}); err != nil {
 		t.Fatalf("Exchange after Reset: %v", err)
 	}
 	if got := proxy.connTotal(); got != 2 {
@@ -1520,7 +1520,7 @@ func TestRelayPoolResetRetiresActiveStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartPunch after idle Reset: %v", err)
 	}
-	if _, err := p3.Exchange(proto.PunchReq{Token: "after-idle-reset"}); err != nil {
+	if _, err := p3.Exchange(link.PunchReq{Token: "after-idle-reset"}); err != nil {
 		t.Fatalf("Exchange after idle Reset: %v", err)
 	}
 	if got := proxy.connTotal(); got != 3 {
@@ -1551,7 +1551,7 @@ func TestEnsureMuxTimeoutAndDoesNotBlockReset(t *testing.T) {
 		},
 		onExec: func(_ int32, _ string, ch ssh.Channel, r *ssh.Request) {
 			_ = r.Reply(true, nil)
-			fr := &fakeRelay{punch: proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA ok"}}
+			fr := &fakeRelay{punch: link.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA ok"}}
 			fr.serveSignal(ch)
 		},
 	})
@@ -1605,7 +1605,7 @@ func TestEnsureMuxTimeoutAndDoesNotBlockReset(t *testing.T) {
 		t.Fatalf("StartPunch: %v", err)
 	}
 	defer p.Close()
-	resp, err := p.Exchange(proto.PunchReq{Token: "tok"})
+	resp, err := p.Exchange(link.PunchReq{Token: "tok"})
 	if err != nil {
 		t.Fatalf("Exchange after stalled ensureMux on conn #2: %v", err)
 	}
@@ -1646,7 +1646,7 @@ func TestRelaySignalMuxTimeoutDropsDeadConnAndRetries(t *testing.T) {
 					}
 				}
 			}
-			fr := &fakeRelay{punch: proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA fresh"}}
+			fr := &fakeRelay{punch: link.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA fresh"}}
 			fr.serveSignal(ch)
 		},
 	})
@@ -1662,7 +1662,7 @@ func TestRelaySignalMuxTimeoutDropsDeadConnAndRetries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartPunch #1: %v", err)
 	}
-	resp1, err := p1.Exchange(proto.PunchReq{Token: "t1"})
+	resp1, err := p1.Exchange(link.PunchReq{Token: "t1"})
 	_ = p1.Close()
 	if err != nil || !resp1.OK {
 		t.Fatalf("Exchange #1 = %+v, %v", resp1, err)
@@ -1679,7 +1679,7 @@ func TestRelaySignalMuxTimeoutDropsDeadConnAndRetries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartPunch #2: %v", err)
 	}
-	resp2, err := p2.Exchange(proto.PunchReq{Token: "t2"})
+	resp2, err := p2.Exchange(link.PunchReq{Token: "t2"})
 	_ = p2.Close()
 	if err != nil {
 		t.Fatalf("Exchange #2 after half-open mux timeout: %v", err)
@@ -1741,7 +1741,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 
 	t.Run("caller-deadline-during-rpc-keeps-stream", func(t *testing.T) {
 		t.Parallel()
-		fr := startFakeRelay(t, proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA ok"}, func(c net.Conn) {
+		fr := startFakeRelay(t, link.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA ok"}, func(c net.Conn) {
 			defer c.Close()
 			_, _ = io.Copy(c, c)
 		})
@@ -1771,7 +1771,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 		// short deadline expires during m.do.
 		probeCtx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
 		defer cancel()
-		_, err = c.Relay(probeCtx, proto.RelayReq{Version: 1})
+		_, err = c.Relay(probeCtx, link.RelayReq{Version: 1})
 		if !errors.Is(err, errSessionAbandoned) {
 			t.Fatalf("Relay err = %v, want errSessionAbandoned", err)
 		}
@@ -1786,7 +1786,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 			t.Fatalf("StartPunch: %v", err)
 		}
 		defer p.Close()
-		if _, err := p.Exchange(proto.PunchReq{Token: "still-healthy"}); err != nil {
+		if _, err := p.Exchange(link.PunchReq{Token: "still-healthy"}); err != nil {
 			t.Fatalf("Exchange after caller deadline: %v", err)
 		}
 		if got := proxy.connTotal(); got != 1 {
@@ -1798,7 +1798,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 		echoDirectTCPIP: true,
 		onExec: func(n int32, _ string, ch ssh.Channel, r *ssh.Request) {
 			_ = r.Reply(true, nil)
-			fr := &fakeRelay{punch: proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA fresh"}}
+			fr := &fakeRelay{punch: link.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA fresh"}}
 			if n == 1 {
 				fr.hangPunch.Store(true)
 			}
@@ -1831,7 +1831,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 			t.Fatalf("StartPunch: %v", err)
 		}
 		defer p.Close()
-		resp, err := p.Exchange(proto.PunchReq{Token: "retry-fresh"})
+		resp, err := p.Exchange(link.PunchReq{Token: "retry-fresh"})
 		if err != nil {
 			t.Fatalf("Exchange after op timeout on active rc: %v", err)
 		}
@@ -1890,7 +1890,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 					return
 				}
 				defer p.Close()
-				resp, err := p.Exchange(proto.PunchReq{Token: fmt.Sprintf("concurrent-%d", idx)})
+				resp, err := p.Exchange(link.PunchReq{Token: fmt.Sprintf("concurrent-%d", idx)})
 				if err != nil {
 					errs <- err
 					return
@@ -2422,7 +2422,7 @@ func TestRelayExecCancelOnHalfOpenSocketUnblocksResetAndReturns(t *testing.T) {
 // generation and returns a healthy pooled connection.
 func TestRelayPoolGetRetriesOnResetDuringDial(t *testing.T) {
 	t.Parallel()
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	fr := startFakeRelay(t, link.PunchResp{OK: true}, func(net.Conn) {})
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

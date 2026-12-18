@@ -14,12 +14,13 @@ import (
 
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/natlab"
 	"tunn.sh/internal/x/stun"
 )
 
-func candOf(kind string, ap netip.AddrPort) proto.Candidate {
-	return proto.Candidate{Type: kind, Host: ap.Addr().String(), Port: int(ap.Port())}
+func candOf(kind string, ap netip.AddrPort) link.Candidate {
+	return link.Candidate{Type: kind, Host: ap.Addr().String(), Port: int(ap.Port())}
 }
 
 func natStunServers(w *natlab.WAN) (primary, secondary string) {
@@ -58,7 +59,7 @@ func TestDualStackIPv6PingClassifiesAsWAN(t *testing.T) {
 		_ = diag.Serve(c)
 	})
 
-	cands := []proto.Candidate{
+	cands := []link.Candidate{
 		candOf("host", nodeEP.PrivateAddr()),
 		candOf("host", nodeV6),
 	}
@@ -78,17 +79,16 @@ func TestDualStackIPv6PingClassifiesAsWAN(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	res, err := Ping(ctx, PingConfig{
-		Relay:           "relay",
-		Target:          "gpu",
-		Count:           2,
-		CacheDir:        t.TempDir(),
-		TicketCachePath: t.TempDir() + "/ticket.json",
-		StunPrimary:     primary,
-		StunSecondary:   secondary,
-		Log:             io.Discard,
-		Transport:       tr,
-		newSocket:       func() (net.PacketConn, error) { return callerEP, nil },
-		hasPublicV6:     func() bool { return true },
+		Relay:         "relay",
+		Target:        "gpu",
+		Count:         2,
+		CacheDir:      t.TempDir(),
+		StunPrimary:   primary,
+		StunSecondary: secondary,
+		Log:           io.Discard,
+		Transport:     tr,
+		newSocket:     func() (net.PacketConn, error) { return callerEP, nil },
+		hasPublicV6:   func() bool { return true },
 	})
 	if err != nil {
 		t.Fatalf("Ping: %v", err)

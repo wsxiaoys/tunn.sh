@@ -11,11 +11,10 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
-func (r *runner) launchProbe(ctx context.Context, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, cnt *counter, run *raceRun) {
+func (r *runner) launchProbe(ctx context.Context, c link.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, cnt *counter, run *raceRun) {
 	r.launchProbeOpts(ctx, c, kind, ch, token, tlsx, candidateDialTimeout, false, cnt, run)
 }
 
@@ -31,10 +30,10 @@ func (r *runner) launchProbe(ctx context.Context, c proto.Candidate, kind string
 // stagger goroutine is accounted for in cnt.
 func launchHappyEyeballs(
 	ctx context.Context,
-	cands []proto.Candidate,
+	cands []link.Candidate,
 	cnt *counter,
-	launch func(c proto.Candidate, done func()),
-	onV4Cancel func(v4 []proto.Candidate),
+	launch func(c link.Candidate, done func()),
+	onV4Cancel func(v4 []link.Candidate),
 ) {
 	v6, v4 := splitByIPFamily(cands)
 	if len(v6) == 0 || len(v4) == 0 {
@@ -76,8 +75,8 @@ func launchHappyEyeballs(
 // both IPv6 and IPv4 addresses, IPv6 starts immediately and IPv4 waits up to
 // happyEyeballsDelay, canceling the stagger immediately if all IPv6 probes
 // finish early or ctx cancels. Single-family lists have zero stagger.
-func (r *runner) launchWANDirect(ctx context.Context, cands []proto.Candidate, ch chan<- *winner, token string, tlsx *tls.Config, cnt *counter, run *raceRun) {
-	launchHappyEyeballs(ctx, cands, cnt, func(c proto.Candidate, done func()) {
+func (r *runner) launchWANDirect(ctx context.Context, cands []link.Candidate, ch chan<- *winner, token string, tlsx *tls.Config, cnt *counter, run *raceRun) {
+	launchHappyEyeballs(ctx, cands, cnt, func(c link.Candidate, done func()) {
 		if done == nil && run.chosen.Load() != nil {
 			return
 		}
@@ -99,7 +98,7 @@ func (r *runner) launchWANDirect(ctx context.Context, cands []proto.Candidate, c
 // 0-RTT policy. A peer-relay host candidate uses lanDialTimeout (a same-LAN R
 // answers in milliseconds); a peer-relay leg may use allow0RTT so a cached
 // session ticket resumes.
-func (r *runner) launchProbeOpts(ctx context.Context, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool, cnt *counter, run *raceRun) {
+func (r *runner) launchProbeOpts(ctx context.Context, c link.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool, cnt *counter, run *raceRun) {
 	actx, acancel := context.WithTimeout(ctx, timeout)
 	a := run.register(acancel)
 	if cnt != nil {
@@ -126,7 +125,7 @@ func (r *runner) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, 
 // probeQUIC opens a QUIC connection to one candidate, pins the node's host key,
 // exchanges the rung-2 preface (which carries the punch token), and offers the
 // stream as a winner.
-func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, allow0RTT bool, cnt *counter, run *raceRun) {
+func (r *runner) probeQUIC(ctx context.Context, a *attempt, c link.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, allow0RTT bool, cnt *counter, run *raceRun) {
 	if cnt != nil {
 		defer cnt.finish()
 	}
@@ -165,7 +164,7 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 // completes, so a caller racing many candidates can tear down a loser still
 // blocked in the preface. Callers own the returned winner and must close it on a
 // loss.
-func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool) (*winner, error) {
+func (r *runner) dialWinner(ctx context.Context, c link.Candidate, kind, token string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool) (*winner, error) {
 	if r.quicTransport() == nil || tlsx == nil {
 		return nil, errors.New("no transport")
 	}
@@ -297,7 +296,7 @@ func openDirectRung3(ctx context.Context, qconn *quic.Conn, early bool) (*quic.C
 // rejected 0-RTT connection onto 1-RTT). Waiting for HandshakeComplete keeps a
 // warm LAN connect at one LAN RTT, guarantees DidResume is settled before
 // claiming the race, and avoids creating/tearing down early streams on misses.
-func (r *runner) dialTicketWinner(ctx context.Context, c proto.Candidate, tlsx *tls.Config, allow0RTT bool) (*winner, error) {
+func (r *runner) dialTicketWinner(ctx context.Context, c link.Candidate, tlsx *tls.Config, allow0RTT bool) (*winner, error) {
 	if r.quicTransport() == nil || tlsx == nil {
 		return nil, errors.New("no transport")
 	}
@@ -347,7 +346,7 @@ func clampRTT(d time.Duration) time.Duration {
 // a miss (no ticket, rotated key, old node, moved port) returns nil so the caller
 // falls through to the cold start. It is isolated from the runner's main race
 // state because it may complete before run() decides whether to race at all.
-func (r *runner) ticketDirectRace(ctx context.Context, cands []proto.Candidate, tlsx *tls.Config) *winner {
+func (r *runner) ticketDirectRace(ctx context.Context, cands []link.Candidate, tlsx *tls.Config) *winner {
 	if len(cands) == 0 {
 		return nil
 	}
@@ -356,7 +355,7 @@ func (r *runner) ticketDirectRace(ctx context.Context, cands []proto.Candidate, 
 	ch := make(chan *winner, len(cands))
 	allow0RTT := !r.no0RTT.Load()
 	for _, c := range cands {
-		go func(c proto.Candidate) {
+		go func(c link.Candidate) {
 			w, err := r.dialTicketWinner(rctx, c, tlsx, allow0RTT)
 			if err != nil {
 				ch <- nil
@@ -393,7 +392,7 @@ func udpAddrPort(a net.Addr) (netip.AddrPort, bool) {
 	return netip.AddrPortFrom(ip.Unmap(), uint16(ua.Port)), true
 }
 
-func candidateAddrPort(c proto.Candidate) (netip.AddrPort, bool) {
+func candidateAddrPort(c link.Candidate) (netip.AddrPort, bool) {
 	if c.Port <= 0 || c.Port > 65535 {
 		return netip.AddrPort{}, false
 	}

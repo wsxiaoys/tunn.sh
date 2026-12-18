@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 const signalShimEnv = "TUNN_E2E_SIGNAL_SHIM"
@@ -129,7 +130,7 @@ func runSignalShim() {
 				switch op {
 				case proto.SignalOpPunch:
 					if spec.SymmetricCaller {
-						var pr proto.PunchResp
+						var pr link.PunchResp
 						if err := json.Unmarshal(resp.Payload, &pr); err == nil {
 							for i := range pr.Candidates {
 								if pr.Candidates[i].Type == "host" {
@@ -187,9 +188,9 @@ func runSignalShim() {
 			}
 		}
 		if req.Op == proto.SignalOpPunch && spec.SymmetricCaller {
-			var pr proto.PunchReq
+			var pr link.PunchReq
 			if err := json.Unmarshal(req.Payload, &pr); err == nil {
-				pr.Candidates = []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}}
+				pr.Candidates = []link.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}}
 				if b, err := json.Marshal(pr); err == nil {
 					req.Payload = b
 				}

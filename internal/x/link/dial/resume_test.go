@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,8 +18,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/natlab"
 	"tunn.sh/internal/x/link/resume"
 )
@@ -43,7 +41,7 @@ func resumePeerSeam(key ed25519.PrivateKey, port int, wantResume bool) func(cont
 		return peer{
 			resume:  wantResume,
 			hostPub: key.Public().(ed25519.PublicKey),
-			cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: port}},
+			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: port}},
 		}, nil
 	}
 }
@@ -134,7 +132,7 @@ func startResumeRun(t *testing.T, owner string, serve func(*resume.Manager, net.
 
 	out := &bufWriter{}
 	cfg.Relay, cfg.Target, cfg.Port = "relay", "gpu.tunn", "22"
-	cfg.CacheDir, cfg.StunPrimary = t.TempDir(), "off"
+	cfg.StunPrimary = "off"
 	cfg.Stdout, cfg.Log = out, io.Discard
 	cfg.learnPeer = resumePeerSeam(key, node.port, true)
 	if cfg.startRelayFn == nil && cfg.RelayTransport == nil {
@@ -230,7 +228,7 @@ func TestRunResumeRedialDefersRouteReport(t *testing.T) {
 	type ev struct {
 		isLink bool
 		up     bool
-		route  Route
+		route  link.Route
 	}
 
 	var (
@@ -268,7 +266,7 @@ func TestRunResumeRedialDefersRouteReport(t *testing.T) {
 			}
 			mu.Unlock()
 		},
-		OnRoute: func(rt Route) {
+		OnRoute: func(rt link.Route) {
 			mu.Lock()
 			events = append(events, ev{isLink: false, route: rt})
 			mu.Unlock()
@@ -360,7 +358,7 @@ func TestRunResumeRedialDefersRouteReport(t *testing.T) {
 // speak the resume protocol) round-trips the bytes verbatim, whereas a resume
 // session would have sent the tunnres! magic and echoed it back mangled.
 func TestRunResumeDisabled(t *testing.T) {
-	t.Setenv("TUNN_RESUME", "0")
+	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
 
@@ -369,7 +367,7 @@ func TestRunResumeDisabled(t *testing.T) {
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		CacheDir: t.TempDir(), StunPrimary: "off",
+		StunPrimary: "off", DisableResume: true,
 		Stdin: strings.NewReader("raw\n"), Stdout: &out, Log: io.Discard,
 		HeadStart:    3 * time.Second,
 		learnPeer:    resumePeerSeam(key, node.port, true),
@@ -450,14 +448,14 @@ func (b *breakablePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 
 type failingRelayTransport struct{}
 
-func (failingRelayTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (failingRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return nil, errors.New("relay disabled")
 }
 func (failingRelayTransport) DialRelay(context.Context) (duplex, error) {
 	return nil, errors.New("relay disabled")
 }
-func (failingRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "no peer relay"}, nil
+func (failingRelayTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{Error: "no peer relay"}, nil
 }
 
 // TestRunResumeRebindsBrokenUDPSocketOnRedial (R2) proves that when the initial
@@ -661,8 +659,8 @@ func TestRunResumeBlackholeRecoveryWithProbe(t *testing.T) {
 		go func() {
 			done <- Run(ctx, Config{
 				Relay: "relay", Target: "gpu.tunn", Port: "22",
-				CacheDir: t.TempDir(), StunPrimary: "off",
-				Stdin: pr, Stdout: out, Log: io.Discard,
+				StunPrimary: "off",
+				Stdin:       pr, Stdout: out, Log: io.Discard,
 				HeadStart:      10 * time.Millisecond,
 				OnLink:         func(up bool) { linkCh <- up },
 				Probe:          probeCh,
@@ -814,7 +812,7 @@ func TestRedialEarlyWinnerDefersRouteReport(t *testing.T) {
 	t.Parallel()
 	var (
 		mu     sync.Mutex
-		routes []Route
+		routes []link.Route
 	)
 	c1, c2 := net.Pipe()
 	defer c1.Close()
@@ -824,7 +822,7 @@ func TestRedialEarlyWinnerDefersRouteReport(t *testing.T) {
 	r = &runner{
 		cfg: Config{
 			Log: io.Discard,
-			OnRoute: func(rt Route) {
+			OnRoute: func(rt link.Route) {
 				mu.Lock()
 				routes = append(routes, rt)
 				mu.Unlock()
@@ -850,7 +848,7 @@ func TestRedialEarlyWinnerDefersRouteReport(t *testing.T) {
 
 	// The route must NOT be published while the link is still down.
 	mu.Lock()
-	got := append([]Route(nil), routes...)
+	got := append([]link.Route(nil), routes...)
 	mu.Unlock()
 	if len(got) != 0 {
 		t.Fatalf("OnRoute fired before link-up: %+v", got)
@@ -864,7 +862,7 @@ func TestRedialEarlyWinnerDefersRouteReport(t *testing.T) {
 	r.flushParkedRoute()
 
 	mu.Lock()
-	got = append([]Route(nil), routes...)
+	got = append([]link.Route(nil), routes...)
 	mu.Unlock()
 	if len(got) != 1 || got[0].Kind != "direct-wan" || got[0].RTT != 14*time.Millisecond {
 		t.Fatalf("OnRoute after link-up = %+v, want [{Kind:direct-wan RTT:14ms}]", got)
@@ -1000,19 +998,19 @@ func (g *gatedRelayTransport) DialRelay(context.Context) (duplex, error) {
 	return call.rw, call.err
 }
 
-func (g *gatedRelayTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (g *gatedRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return nil, errors.New("unused")
 }
 
-func (g *gatedRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "no peer relay"}, nil
+func (g *gatedRelayTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{Error: "no peer relay"}, nil
 }
 
 // TestRacePerRaceCounterAndSeqIsolation proves that a delayed goroutine from an
 // earlier race finishing after a new race starts neither closes the new race's
 // counter prematurely ("no path") nor steals its chosen winner.
 func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
-	t.Setenv("TUNN_PEER_RELAY", "0")
+	t.Parallel()
 
 	newGatedCall := func(rw duplex, err error) *gatedRelayCall {
 		return &gatedRelayCall{
@@ -1079,7 +1077,7 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 
 			tr := &gatedRelayTransport{calls: []*gatedRelayCall{call1, call2}}
 			r := &runner{
-				cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
+				cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond, DisablePeerRelay: true},
 				transport: tr,
 			}
 
@@ -1176,7 +1174,7 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 			defer cancel2()
 			err2Ch := make(chan error, 1)
 			go func() {
-				_, err := r.race(ctx2, peer{cands: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}}})
+				_, err := r.race(ctx2, peer{cands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}}})
 				err2Ch <- err
 			}()
 
@@ -1250,7 +1248,7 @@ func TestHedgeFallbackPublishesRouteBeforeLinkUp(t *testing.T) {
 		type routeOrLink struct {
 			isLink bool
 			up     bool
-			route  Route
+			route  link.Route
 		}
 		var (
 			evMu       sync.Mutex
@@ -1274,7 +1272,6 @@ func TestHedgeFallbackPublishesRouteBeforeLinkUp(t *testing.T) {
 		go func() {
 			err := Run(ctx, Config{
 				Relay: "relay", Target: "gpu.tunn", Port: "22",
-				CacheDir:              t.TempDir(),
 				StunPrimary:           primary,
 				StunSecondary:         secondary,
 				HeadStart:             150 * time.Millisecond,
@@ -1302,7 +1299,7 @@ func TestHedgeFallbackPublishesRouteBeforeLinkUp(t *testing.T) {
 					}
 					evMu.Unlock()
 				},
-				OnRoute: func(rt Route) {
+				OnRoute: func(rt link.Route) {
 					evMu.Lock()
 					events = append(events, routeOrLink{isLink: false, route: rt})
 					evMu.Unlock()
@@ -1317,7 +1314,7 @@ func TestHedgeFallbackPublishesRouteBeforeLinkUp(t *testing.T) {
 						wan:     true,
 						resume:  true,
 						hostPub: key.Public().(ed25519.PublicKey),
-						cands:   []proto.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+						cands:   []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
 					}, nil
 				},
 				startRelayFn: func(rctx context.Context, ch chan<- *winner) {
@@ -1458,10 +1455,10 @@ func TestRedialFastCentralRelaySkipsLearnAndPeerRelay(t *testing.T) {
 		dialRelay: func(ctx context.Context) (duplex, error) {
 			return pipeDuplexResume{c1}, nil
 		},
-		relay: func(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+		relay: func(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
 			peerRelayCalls.Add(1)
 			<-ctx.Done()
-			return proto.RelayResp{}, ctx.Err()
+			return link.RelayResp{}, ctx.Err()
 		},
 	}
 
@@ -1524,10 +1521,10 @@ func TestRaceRedialSkipsPeerRelayAndWanWindow(t *testing.T) {
 		dialRelay: func(ctx context.Context) (duplex, error) {
 			return pipeDuplexResume{c1}, nil
 		},
-		relay: func(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+		relay: func(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
 			peerRelayCalls.Add(1)
 			<-ctx.Done()
-			return proto.RelayResp{}, ctx.Err()
+			return link.RelayResp{}, ctx.Err()
 		},
 	}
 
@@ -1548,7 +1545,7 @@ func TestRaceRedialSkipsPeerRelayAndWanWindow(t *testing.T) {
 	start := time.Now()
 	w, err := r.raceRedial(ctx, peer{
 		wan:   true,
-		cands: []proto.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}},
+		cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}},
 	})
 	elapsed := time.Since(start)
 	if err != nil {
@@ -1590,10 +1587,10 @@ func TestRedialWarmLANHeadStartBeatsRelay(t *testing.T) {
 
 	r := &runner{
 		cfg: Config{
-			Target:          "warm-lan-redial",
-			Log:             io.Discard,
-			HeadStart:       150 * time.Millisecond,
-			TicketCachePath: filepath.Join(t.TempDir(), "ticket.json"),
+			Target:    "warm-lan-redial",
+			Log:       io.Discard,
+			HeadStart: 150 * time.Millisecond,
+			Cache:     newMemCacheStore(),
 		},
 		transport:   tr,
 		upgradeKick: make(chan struct{}, 1),
@@ -1601,7 +1598,7 @@ func TestRedialWarmLANHeadStartBeatsRelay(t *testing.T) {
 		lastPeer: peer{
 			hostPub: pub,
 			resume:  true,
-			cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
 		},
 	}
 	if err := r.initUDP(ctx, &r.waiter); err != nil {
@@ -1612,7 +1609,7 @@ func TestRedialWarmLANHeadStartBeatsRelay(t *testing.T) {
 	// Seed the TLS ticket cache via one cold token dial so warm LAN can run 0-RTT.
 	tok := newToken()
 	seedTLS := r.directTLS(pub, tok, r.directFlags())
-	seedW, err := r.dialWinner(ctx, proto.Candidate{Type: "host", Host: "127.0.0.1", Port: node.port}, "direct", tok, seedTLS, nil, false)
+	seedW, err := r.dialWinner(ctx, link.Candidate{Type: "host", Host: "127.0.0.1", Port: node.port}, "direct", tok, seedTLS, nil, false)
 	if err != nil {
 		t.Fatalf("seed direct dial: %v", err)
 	}
@@ -1671,7 +1668,7 @@ func TestRaceRedialImmediateRelayFailureStillDialsWanPunch(t *testing.T) {
 	w, err := r.raceRedial(ctx, peer{
 		wan:     true,
 		hostPub: pub,
-		cands:   []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
+		cands:   []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
 	})
 	if err != nil {
 		t.Fatalf("raceRedial failed despite reachable wanPunch candidate: %v", err)
@@ -1713,7 +1710,7 @@ func TestRedialFallsBackToLearnWhenCentralRelayFails(t *testing.T) {
 				return peer{
 					hostPub: pub,
 					resume:  true,
-					cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+					cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
 				}, nil
 			},
 		},
@@ -1756,7 +1753,7 @@ func (e *fakeRelayRefusalErr) RelayRefused() bool { return true }
 // redialWithReason logs the failure and returns immediately to resume.Client
 // instead of stacking another 5s learn() against the same relay.
 func TestRedialFailFastOnRelayTimeoutOrRefusal(t *testing.T) {
-	t.Setenv("TUNN_DEBUG", "1")
+	t.Parallel()
 
 	cases := []struct {
 		name string
@@ -1772,7 +1769,7 @@ func TestRedialFailFastOnRelayTimeoutOrRefusal(t *testing.T) {
 		},
 		{
 			name: "definitive_refusal",
-			err:  proto.NewSignalError(proto.ErrCodeDenied, "access revoked"),
+			err:  link.NewSignalError(link.ErrCodeDenied, "access revoked"),
 		},
 	}
 
@@ -1796,6 +1793,7 @@ func TestRedialFailFastOnRelayTimeoutOrRefusal(t *testing.T) {
 				cfg: Config{
 					Target:    "fail-fast-target",
 					Log:       &logBuf,
+					Debug:     true,
 					HeadStart: 50 * time.Millisecond,
 					learnPeer: func(ctx context.Context) (peer, error) {
 						learnCalls.Add(1)
@@ -1891,7 +1889,7 @@ func TestRedialFailFastRecoversViaLastPeerDirectWithoutLearn(t *testing.T) {
 					hostPub: pub,
 					token:   tok,
 					resume:  true,
-					cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+					cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
 				},
 			}
 			if err := r.initUDP(ctx, &r.waiter); err != nil {
@@ -1971,7 +1969,7 @@ func TestRedialFailFastWithUnreachableLastPeerDoesNotDeadlock(t *testing.T) {
 			hostPub: pub,
 			token:   "stale-token",
 			resume:  true,
-			cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: silentPort}},
+			cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: silentPort}},
 		},
 	}
 	if err := r.initUDP(ctx, &r.waiter); err != nil {

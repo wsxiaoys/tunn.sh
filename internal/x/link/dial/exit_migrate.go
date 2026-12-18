@@ -8,7 +8,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
-	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
 
@@ -17,9 +17,9 @@ import (
 // source-port hopping.
 type ExitMigrateConfig struct {
 	// RoamCh receives network change / host wake events (for example from a
-	// shared netmon.Subscribe). When nil and EnablePortHop is false,
+	// shared NetMonitor.Subscribe). When nil and EnablePortHop is false,
 	// StartAutoMigrate is a no-op.
-	RoamCh <-chan netmon.Change
+	RoamCh <-chan link.NetChange
 
 	// EnablePortHop enables periodic QUIC stats monitoring for sustained soft
 	// degradation (e.g. per-5-tuple UDP QoS throttling) and make-before-break
@@ -83,6 +83,9 @@ func (e *ExitConn) migratable() bool {
 func (e *ExitConn) bindSocket() (net.PacketConn, error) {
 	if e.newSocket != nil {
 		return e.newSocket()
+	}
+	if e.listenUDP != nil {
+		return e.listenUDP("udp", ":0")
 	}
 	return bindDefaultUDP()
 }

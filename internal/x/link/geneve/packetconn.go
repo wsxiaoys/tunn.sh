@@ -8,8 +8,7 @@ import (
 	"os"
 	"sync"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 const (
@@ -130,7 +129,7 @@ func (c *PacketConn) isClosed() bool {
 // It copies payload so callers may safely reuse their read buffer, and drops
 // the datagram without blocking if the receive queue is full or closed.
 func (c *PacketConn) Deliver(vni uint32, relay netip.AddrPort, payload []byte) {
-	if c == nil || len(payload) == 0 || vni == 0 || vni > proto.GeneveMaxVNI || !relay.IsValid() {
+	if c == nil || len(payload) == 0 || vni == 0 || vni > link.GeneveMaxVNI || !relay.IsValid() {
 		return
 	}
 	if c.isClosed() {
@@ -218,11 +217,11 @@ func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	default:
 		return 0, fmt.Errorf("geneve: unsupported address type %T", addr)
 	}
-	if ga.VNI == 0 || ga.VNI > proto.GeneveMaxVNI || !ga.Relay.IsValid() {
+	if ga.VNI == 0 || ga.VNI > link.GeneveMaxVNI || !ga.Relay.IsValid() {
 		return 0, errors.New("geneve: invalid address")
 	}
 
-	total := proto.GeneveHeaderLen + len(p)
+	total := link.GeneveHeaderLen + len(p)
 	bp := writeBufPool.Get().(*[]byte)
 	buf := *bp
 	var pooled bool
@@ -234,8 +233,8 @@ func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		buf = make([]byte, total)
 	}
 
-	proto.WriteGeneveHeader(buf, proto.GeneveProtoQUIC, ga.VNI)
-	copy(buf[proto.GeneveHeaderLen:], p)
+	link.WriteGeneveHeader(buf, link.GeneveProtoQUIC, ga.VNI)
+	copy(buf[link.GeneveHeaderLen:], p)
 
 	_, err := c.writeTo(buf, ga.RelayUDPAddr())
 	if pooled {

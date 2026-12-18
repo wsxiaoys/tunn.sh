@@ -3,8 +3,7 @@ package dial
 import (
 	"net/netip"
 	"sync"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // raceOpts selects the escalation and carryover policy for runRace.
@@ -55,8 +54,8 @@ func (s *launchedSet) mark(ap netip.AddrPort) bool {
 	return true
 }
 
-func (s *launchedSet) filter(cands []proto.Candidate) []proto.Candidate {
-	out := make([]proto.Candidate, 0, len(cands))
+func (s *launchedSet) filter(cands []link.Candidate) []link.Candidate {
+	out := make([]link.Candidate, 0, len(cands))
 	for _, c := range cands {
 		if ap, ok := candidateAddrPort(c); ok && !s.mark(ap) {
 			continue

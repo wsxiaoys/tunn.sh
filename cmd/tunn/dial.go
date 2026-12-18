@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/x/link/dial"
@@ -52,15 +53,13 @@ func runDial(args []string, stderr io.Writer) int {
 	}
 	cacheDir := env.CacheDir()
 	stateDir := env.StateDir()
-	err := dial.Run(context.Background(), dial.Config{
-		Relay:    *relay,
-		Target:   target,
-		Port:     port,
-		CacheDir: cacheDir,
-		StateDir: stateDir,
-		Log:      stderr,
-		Stdin:    os.Stdin,
-		Stdout:   os.Stdout,
+	cfg := dial.Config{
+		Relay:  *relay,
+		Target: target,
+		Port:   port,
+		Log:    stderr,
+		Stdin:  os.Stdin,
+		Stdout: os.Stdout,
 		RelayTransport: cli.NewTransport(cli.TransportConfig{
 			Relay:  *relay,
 			Target: target,
@@ -68,7 +67,9 @@ func runDial(args []string, stderr io.Writer) int {
 			SSH:    sshCmd,
 		}),
 		OnSync: func() { cli.SpawnSync(*relay, cacheDir, stateDir) },
-	})
+	}
+	device.ApplyDialEnv(&cfg, cacheDir, stateDir)
+	err := dial.Run(context.Background(), cfg)
 	if err != nil {
 		fmt.Fprintln(stderr, dialErrorLine(err))
 		return exitErr

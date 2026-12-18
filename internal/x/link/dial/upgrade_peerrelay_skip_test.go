@@ -11,9 +11,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/geneve"
 	"tunn.sh/internal/x/link/resume"
 )
@@ -27,15 +25,15 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 	t.Run("OnlyActiveOffered", func(t *testing.T) {
 		t.Parallel()
 		sim := startSimV3(t, key, "tok-r1", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
-		tr := &prTransport{resp: proto.RelayResp{
+		tr := &prTransport{resp: link.RelayResp{
 			OK: true,
-			Relays: []proto.RelayOffer{{
+			Relays: []link.RelayOffer{{
 				Name:          "r1",
 				Token:         "bind-r1",
 				VNI:           101,
 				PunchToken:    "tok-r1",
 				TargetHostKey: hostKeyLine,
-				Candidates:    []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}},
+				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}},
 			}},
 		}}
 		r := newPeerRelayRunner(t, Config{
@@ -76,16 +74,16 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 		t.Parallel()
 		sim1 := startSimV3(t, key, "tok-r1", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
 		sim2 := startSimV3(t, key, "tok-r2", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
-		tr := &prTransport{resp: proto.RelayResp{
+		tr := &prTransport{resp: link.RelayResp{
 			OK: true,
-			Relays: []proto.RelayOffer{
+			Relays: []link.RelayOffer{
 				{
 					Name:          "r1",
 					Token:         "bind-r1",
 					VNI:           101,
 					PunchToken:    "tok-r1",
 					TargetHostKey: hostKeyLine,
-					Candidates:    []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim1.port}},
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim1.port}},
 				},
 				{
 					Name:          "r2",
@@ -93,7 +91,7 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 					VNI:           102,
 					PunchToken:    "tok-r2",
 					TargetHostKey: hostKeyLine,
-					Candidates:    []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim2.port}},
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim2.port}},
 				},
 			},
 		}}
@@ -154,16 +152,16 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 		sim1 := startSimV3(t, key, "tok-r1", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
 		sim2 := startSimV3(t, key, "tok-r2", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
 
-		tr := &prTransport{resp: proto.RelayResp{
+		tr := &prTransport{resp: link.RelayResp{
 			OK: true,
-			Relays: []proto.RelayOffer{
+			Relays: []link.RelayOffer{
 				{
 					Name:          "r1",
 					Token:         "bind-r1",
 					VNI:           201,
 					PunchToken:    "tok-r1",
 					TargetHostKey: hostKeyLine,
-					Candidates:    []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim1.port}},
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim1.port}},
 				},
 				{
 					Name:          "r2",
@@ -171,7 +169,7 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 					VNI:           202,
 					PunchToken:    "tok-r2",
 					TargetHostKey: hostKeyLine,
-					Candidates:    []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim2.port}},
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim2.port}},
 				},
 			},
 		}}
@@ -213,7 +211,7 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 		r.pathCtrl.syncUDPBoundEpoch()
 		r.pathCtrl.onRoamEvent(roamEvent{
 			source: roamSourceNetmon,
-			kind:   netmon.ReasonIface,
+			kind:   link.NetChangeIface,
 			fp:     "cell-1",
 			at:     time.Unix(1_700_000_000, 0),
 		}, roamPolicyCfg{migrateCooldown: DefaultActiveMigrateCooldown, upgradeCooldown: DefaultUpgradeCooldown})
@@ -357,7 +355,7 @@ func TestRoamNonDirectDefersKickUpgradeUntilProbeAlive(t *testing.T) {
 
 				r.handleRoamEvent(ctx, cl, roamEvent{
 					source: roamSourceNetmon,
-					kind:   netmon.ReasonIface,
+					kind:   link.NetChangeIface,
 					fp:     "net-2",
 					at:     time.Now(),
 				})
@@ -391,7 +389,7 @@ func TestRoamNonDirectDefersKickUpgradeUntilProbeAlive(t *testing.T) {
 
 				r.handleRoamEvent(context.Background(), cl, roamEvent{
 					source: roamSourceNetmon,
-					kind:   netmon.ReasonIface,
+					kind:   link.NetChangeIface,
 					fp:     "net-2",
 					at:     time.Now(),
 				})

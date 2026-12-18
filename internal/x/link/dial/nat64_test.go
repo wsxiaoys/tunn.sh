@@ -4,8 +4,7 @@ import (
 	"context"
 	"net/netip"
 	"testing"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/cand"
 	"tunn.sh/internal/x/netiface"
 )
@@ -16,7 +15,7 @@ func TestSynthesizeNAT64Candidates(t *testing.T) {
 		t.Fatal("NewNAT64Prefix failed")
 	}
 
-	input := []proto.Candidate{
+	input := []link.Candidate{
 		{Type: "host", Host: "127.0.0.1", Port: 41234},          // loopback: skip
 		{Type: "host", Host: "169.254.1.5", Port: 41234},        // link-local: skip
 		{Type: "host", Host: "192.168.1.20", Port: 41234},       // RFC1918: skip

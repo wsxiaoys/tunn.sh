@@ -12,6 +12,7 @@ import (
 
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/x/link"
 )
 
 // TestSSH443PreservesClientIP verifies end-to-end through server.Server
@@ -49,7 +50,7 @@ func TestSSH443PreservesClientIP(t *testing.T) {
 	connectNodeHello(t, s, remoteNodeKey, proto.Msg{
 		Platform: "linux/amd64",
 		Streams:  []string{proto.StreamSSH, proto.StreamRelay},
-		Candidates: []proto.Candidate{
+		Candidates: []link.Candidate{
 			{Type: "host", Host: "198.51.100.1", Port: 40000},
 			{Type: "srflx", Host: "198.51.100.1", Port: 40000},
 		},
@@ -90,7 +91,7 @@ func TestSSH443PreservesClientIP(t *testing.T) {
 		// Give ws-node a direct public candidate at a different IP so it is an
 		// eligible relay for target-node, while its observed PublicIP (from
 		// sess.RemoteAddr()) is the ONLY signal matching callerIP=wantIP.
-		Candidates: []proto.Candidate{
+		Candidates: []link.Candidate{
 			{Type: "host", Host: "198.51.100.55", Port: 40000},
 			{Type: "srflx", Host: "198.51.100.55", Port: 40000},
 		},

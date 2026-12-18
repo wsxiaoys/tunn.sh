@@ -7,14 +7,14 @@ import (
 	"time"
 
 	"tunn.sh/internal/diag"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // openDiagStream opens a direct QUIC stream to dl with tok and DirectFlagDiag
 // in the TLS 1.3 ServerName and returns a diag.Conn for the stream.
 func openDiagStream(t *testing.T, dl *directLink, tok string) *diag.Conn {
 	t.Helper()
-	conn := quicDial(t, dl, dl.srv.hostPriv, tok, proto.DirectFlagDiag)
+	conn := quicDial(t, dl, dl.srv.hostPriv, tok, link.DirectFlagDiag)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	st, err := conn.OpenStreamSync(ctx)
@@ -31,7 +31,7 @@ func TestDirectQUICDiag(t *testing.T) {
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 
-	if r := punch(t, srv, proto.PunchReq{Token: "diag-tok"}); !r.OK {
+	if r := punch(t, srv, link.PunchReq{Token: "diag-tok"}); !r.OK {
 		t.Fatalf("punch refused: %+v", r)
 	}
 	c := openDiagStream(t, dl, "diag-tok")
@@ -70,7 +70,7 @@ func TestPeerRelayDiag(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	rAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.port}
-	conn, err := cl.dial(ctx, rAddr, vni, "diagA", b.hostPriv, "diagPunch", proto.DirectFlagDiag, nil, false)
+	conn, err := cl.dial(ctx, rAddr, vni, "diagA", b.hostPriv, "diagPunch", link.DirectFlagDiag, nil, false)
 	if err != nil {
 		t.Fatalf("geneve relay dial: %v", err)
 	}

@@ -16,6 +16,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/geneve"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
@@ -32,7 +33,7 @@ const (
 	// token must not reopen a path.
 	punchTokenTTL = 15 * time.Second
 	// punchTokenMax bounds a recorded token and a token presented on the wire.
-	punchTokenMax = proto.MaxPunchToken
+	punchTokenMax = link.MaxPunchToken
 	// punchSprayInitial and punchSprayInterval pace the node's probe spray at
 	// the caller's candidates: the first retry follows after punchSprayInitial
 	// (25ms), then the interval doubles (50ms), then it caps at
@@ -45,7 +46,7 @@ const (
 	punchSprayDuration = 1500 * time.Millisecond
 	// punchProbeMax bounds a received probe datagram (magic + version + kind +
 	// token).
-	punchProbeMax = len(proto.PunchMagic) + 2 + punchTokenMax
+	punchProbeMax = len(link.PunchMagic) + 2 + punchTokenMax
 
 	// stunKeepalive is how often the node re-binds its srflx mapping so the NAT
 	// keeps the pinhole open and the lease stays current.
@@ -333,10 +334,10 @@ func bindUDPPort(directPort int) (net.PacketConn, int, error) {
 // single candidate instead (used by fault-injection test harnesses to steer
 // direct QUIC traffic through a userspace UDP proxy). Nil when the listener is
 // absent.
-func parseDirectAdvertise() (proto.Candidate, bool) {
+func parseDirectAdvertise() (link.Candidate, bool) {
 	adv := strings.TrimSpace(os.Getenv("TUNN_DIRECT_ADVERTISE"))
 	if adv == "" {
-		return proto.Candidate{}, false
+		return link.Candidate{}, false
 	}
 	candType := "host"
 	if rest, ok := strings.CutPrefix(adv, "srflx:"); ok {
@@ -347,21 +348,21 @@ func parseDirectAdvertise() (proto.Candidate, bool) {
 	}
 	ap, err := netip.ParseAddrPort(adv)
 	if err != nil || ap.Port() == 0 {
-		return proto.Candidate{}, false
+		return link.Candidate{}, false
 	}
-	return proto.Candidate{
+	return link.Candidate{
 		Type: candType,
 		Host: ap.Addr().Unmap().String(),
 		Port: int(ap.Port()),
 	}, true
 }
 
-func (d *directLink) candidates() []proto.Candidate {
+func (d *directLink) candidates() []link.Candidate {
 	if d == nil {
 		return nil
 	}
 	if cand, ok := parseDirectAdvertise(); ok {
-		return []proto.Candidate{cand}
+		return []link.Candidate{cand}
 	}
 	addrs := netiface.List()
 	s4, s6 := d.stun.srflxPair()
@@ -371,14 +372,14 @@ func (d *directLink) candidates() []proto.Candidate {
 // buildCandidates merges local host addresses with optional IPv4 and IPv6
 // server-reflexive mappings. When srflx6 matches a local host IPv6 (Host, Port),
 // that endpoint is emitted once as srflx (STUN-verified) instead of duplicated.
-func buildCandidates(addrs []netiface.Addr, port int, srflx4, srflx6 *proto.Candidate) []proto.Candidate {
-	out := make([]proto.Candidate, 0, len(addrs)+2)
+func buildCandidates(addrs []netiface.Addr, port int, srflx4, srflx6 *link.Candidate) []link.Candidate {
+	out := make([]link.Candidate, 0, len(addrs)+2)
 	for _, a := range addrs {
 		h := a.IP.Unmap().String()
 		if srflx6 != nil && srflx6.Host == h && srflx6.Port == port {
 			continue
 		}
-		out = append(out, proto.Candidate{Type: "host", Host: h, Port: port})
+		out = append(out, link.Candidate{Type: "host", Host: h, Port: port})
 	}
 	if srflx4 != nil {
 		out = append(out, *srflx4)
@@ -444,12 +445,12 @@ func (d *directLink) setNAT(class string) bool {
 
 // setSrflx records the IPv4 srflx candidate (nil for none/symmetric) and reports
 // whether it changed.
-func (d *directLink) setSrflx(c *proto.Candidate) bool {
+func (d *directLink) setSrflx(c *link.Candidate) bool {
 	return d.stun.setSrflx(c)
 }
 
 // setSrflx6 records the IPv6 srflx candidate and reports whether it changed.
-func (d *directLink) setSrflx6(c *proto.Candidate) bool {
+func (d *directLink) setSrflx6(c *link.Candidate) bool {
 	return d.stun.setSrflx6(c)
 }
 
@@ -479,9 +480,9 @@ func (d *directLink) readNonQUIC(ctx context.Context) {
 			return
 		}
 		raw := buf[:n]
-		if et, vni, ok := proto.ParseGeneveHeader(raw); ok {
+		if et, vni, ok := link.ParseGeneveHeader(raw); ok {
 			switch et {
-			case proto.GeneveProtoQUIC:
+			case link.GeneveProtoQUIC:
 				// Hot path on R: forward in place without copying or rewriting
 				// the 8-byte Geneve header.
 				if d.relays != nil && d.relays.forward(vni, addr, raw, d.quicTr.WriteTo) {
@@ -491,18 +492,18 @@ func (d *directLink) readNonQUIC(ctx context.Context) {
 				// the virtual Geneve PacketConn feeding d.relayTr.
 				if d.genevePC != nil {
 					if ap, ok := geneve.UDPAddrPort(addr); ok {
-						d.genevePC.Deliver(vni, ap, raw[proto.GeneveHeaderLen:])
+						d.genevePC.Deliver(vni, ap, raw[link.GeneveHeaderLen:])
 					}
 				}
-			case proto.GeneveProtoControl:
-				payload := raw[proto.GeneveHeaderLen:]
+			case link.GeneveProtoControl:
+				payload := raw[link.GeneveHeaderLen:]
 				if len(payload) > 0 {
 					switch payload[0] {
-					case proto.GeneveBindReq, proto.GeneveBindAnswer:
+					case link.GeneveBindReq, link.GeneveBindAnswer:
 						if d.relays != nil {
 							d.relays.handleControl(vni, addr, payload, d.quicTr.WriteTo)
 						}
-					case proto.GeneveBindChallenge, proto.GeneveBindAck:
+					case link.GeneveBindChallenge, link.GeneveBindAck:
 						if d.geneveBinder != nil {
 							d.geneveBinder.HandleControl(vni, addr, payload)
 						}
@@ -538,7 +539,7 @@ func classifyNonQUIC(b []byte) packetClass {
 	switch {
 	case stun.IsPacket(b):
 		return packetSTUN
-	case proto.IsPunchProbe(b):
+	case link.IsPunchProbe(b):
 		return packetPunch
 	default:
 		return packetOther

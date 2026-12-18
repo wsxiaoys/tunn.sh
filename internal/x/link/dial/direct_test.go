@@ -14,7 +14,6 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,8 +22,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/geneve"
 	"tunn.sh/internal/x/stun"
 )
@@ -109,16 +107,16 @@ func startSim(t *testing.T, key ed25519.PrivateKey, token string, pc net.PacketC
 	tr := &quic.Transport{Conn: pc}
 	v3 := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{link.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 	}
 	tlsConf := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{link.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 			if token != "" {
-				tok, _, ok := proto.ParseDirectSNI(h.ServerName)
+				tok, _, ok := link.ParseDirectSNI(h.ServerName)
 				if !ok || tok != token {
 					return nil, errors.New("sim: bad token")
 				}
@@ -187,7 +185,7 @@ func (s *nodeSim) accept(ln *quic.Listener, token string, backend func(net.Conn)
 // into the sim's virtual Geneve listener.
 func (s *nodeSim) answerProbes(token string) {
 	buf := make([]byte, 65535)
-	var nonce [proto.GeneveNonceLen]byte
+	var nonce [link.GeneveNonceLen]byte
 	for i := range nonce {
 		nonce[i] = byte(i + 1)
 	}
@@ -197,34 +195,34 @@ func (s *nodeSim) answerProbes(token string) {
 			return
 		}
 		b := buf[:n]
-		if et, vni, ok := proto.ParseGeneveHeader(b); ok {
+		if et, vni, ok := link.ParseGeneveHeader(b); ok {
 			switch et {
-			case proto.GeneveProtoControl:
-				payload := b[proto.GeneveHeaderLen:]
+			case link.GeneveProtoControl:
+				payload := b[link.GeneveHeaderLen:]
 				if len(payload) > 0 {
 					switch payload[0] {
-					case proto.GeneveBindReq:
-						if _, ok := proto.DecodeGeneveBindReq(payload); ok {
-							_, _ = s.tr.WriteTo(proto.EncodeGeneveBindChallenge(vni, nonce), addr)
+					case link.GeneveBindReq:
+						if _, ok := link.DecodeGeneveBindReq(payload); ok {
+							_, _ = s.tr.WriteTo(link.EncodeGeneveBindChallenge(vni, nonce), addr)
 						}
-					case proto.GeneveBindAnswer:
-						if got, ok := proto.DecodeGeneveBindAnswer(payload); ok && got == nonce {
-							_, _ = s.tr.WriteTo(proto.EncodeGeneveBindAck(vni), addr)
+					case link.GeneveBindAnswer:
+						if got, ok := link.DecodeGeneveBindAnswer(payload); ok && got == nonce {
+							_, _ = s.tr.WriteTo(link.EncodeGeneveBindAck(vni), addr)
 						}
 					}
 				}
-			case proto.GeneveProtoQUIC:
+			case link.GeneveProtoQUIC:
 				if ap, ok := geneve.UDPAddrPort(addr); ok {
-					s.genevePC.Deliver(vni, ap, b[proto.GeneveHeaderLen:])
+					s.genevePC.Deliver(vni, ap, b[link.GeneveHeaderLen:])
 				}
 			}
 			continue
 		}
-		if !proto.IsPunchProbe(b) {
+		if !link.IsPunchProbe(b) {
 			continue
 		}
-		if (token == "" || proto.PunchToken(b) == token) && proto.PunchKind(b) == proto.PunchKindPing {
-			_, _ = s.tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, proto.PunchToken(b)), addr)
+		if (token == "" || link.PunchToken(b) == token) && link.PunchKind(b) == link.PunchKindPing {
+			_, _ = s.tr.WriteTo(link.EncodePunchProbe(link.PunchKindPong, link.PunchToken(b)), addr)
 		}
 	}
 }
@@ -232,7 +230,7 @@ func (s *nodeSim) answerProbes(token string) {
 // spray sends punch pings at the caller's candidates periodically, opening the
 // node's NAT pinhole (the restricted-cone case).
 func (s *nodeSim) spray(addrs []*net.UDPAddr) {
-	pkt := proto.EncodePunchProbe(proto.PunchKindPing, "spray")
+	pkt := link.EncodePunchProbe(link.PunchKindPing, "spray")
 	for {
 		for _, a := range addrs {
 			_, _ = s.tr.WriteTo(pkt, a)
@@ -393,7 +391,7 @@ func TestWANPunchThroughRestrictedConeNAT(t *testing.T) {
 			return peer{
 				wan:     true,
 				hostPub: pub,
-				cands:   []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
+				cands:   []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
 			}, nil
 		},
 		startRelayFn: func(context.Context, chan<- *winner) {},
@@ -421,8 +419,8 @@ func TestHostKeyPinRejectsImpostor(t *testing.T) {
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		CacheDir: t.TempDir(), StunPrimary: "off",
-		Stdin: strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
+		StunPrimary: "off",
+		Stdin:       strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
 		HeadStart:      50 * time.Millisecond,
 		RelayTransport: tr,
 	})
@@ -460,13 +458,13 @@ func TestGatherStunSymmetric(t *testing.T) {
 	}
 	var sawAlt bool
 	for _, c := range r.callerCandidates(srflx, nil) {
-		if c.Type == proto.CandidateSRFLXAlt && c.Host == srflx.Host && c.Port != srflx.Port {
+		if c.Type == link.CandidateSRFLXAlt && c.Host == srflx.Host && c.Port != srflx.Port {
 			sawAlt = true
 		}
 	}
 	if !sawAlt {
 		t.Fatalf("expected %q companion in callerCandidates(%+v), got %+v",
-			proto.CandidateSRFLXAlt, srflx, r.callerCandidates(srflx, nil))
+			link.CandidateSRFLXAlt, srflx, r.callerCandidates(srflx, nil))
 	}
 
 	// The same server twice: non-symmetric, with a single srflx and no alt.
@@ -481,7 +479,7 @@ func TestGatherStunSymmetric(t *testing.T) {
 		t.Fatalf("expected a srflx candidate, got %+v", srflx2)
 	}
 	for _, c := range r2.callerCandidates(srflx2, nil) {
-		if c.Type == proto.CandidateSRFLXAlt {
+		if c.Type == link.CandidateSRFLXAlt {
 			t.Fatalf("non-symmetric NAT unexpectedly advertised %+v", c)
 		}
 	}
@@ -504,7 +502,7 @@ func newStunRunner(t *testing.T, primary, secondary string) *runner {
 	r := &runner{cfg: Config{
 		StunPrimary:   primary,
 		StunSecondary: secondary,
-		NATCachePath:  filepath.Join(t.TempDir(), "nat.json"),
+		Cache:         newMemCacheStore(),
 	}}
 	r.pc = pc
 	r.tr = &quic.Transport{Conn: pc}
@@ -557,7 +555,7 @@ func startLyingStun(t *testing.T) *net.UDPAddr {
 // proves the session landed on the direct path, not the relay.
 type runnerWakeTransport struct {
 	hostKey   string
-	cands     []proto.Candidate
+	cands     []link.Candidate
 	nodeTr    *quic.Transport
 	respDelay time.Duration
 	// wake, when set, yields extra addresses the synthetic PunchPing is sprayed
@@ -569,20 +567,20 @@ type runnerWakeTransport struct {
 	respReturned atomic.Bool
 }
 
-func (t *runnerWakeTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (t *runnerWakeTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return &runnerWakePunch{t: t}, nil
 }
 func (t *runnerWakeTransport) DialRelay(context.Context) (duplex, error) {
 	return nil, errors.New("no relay")
 }
-func (t *runnerWakeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{}, errors.New("no relay")
+func (t *runnerWakeTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{}, errors.New("no relay")
 }
 
 type runnerWakePunch struct{ t *runnerWakeTransport }
 
-func (p *runnerWakePunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
-	pkt := proto.EncodePunchProbe(proto.PunchKindPing, req.Token)
+func (p *runnerWakePunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
+	pkt := link.EncodePunchProbe(link.PunchKindPing, req.Token)
 	for _, c := range req.Candidates {
 		if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, fmt.Sprint(c.Port))); err == nil {
 			_, _ = p.t.nodeTr.WriteTo(pkt, a)
@@ -599,20 +597,21 @@ func (p *runnerWakePunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) 
 		<-timer.C
 	}
 	p.t.respReturned.Store(true)
-	return proto.PunchResp{OK: true, HostKey: p.t.hostKey, Candidates: p.t.cands}, nil
+	return link.PunchResp{OK: true, HostKey: p.t.hostKey, Candidates: p.t.cands}, nil
 }
 func (p *runnerWakePunch) Close() error { return nil }
 
 // dialConfigFor builds a Config that drives a real tunnel Run against a node sim
 // over the given transport and a counting STUN server (so the caller has a
 // non-symmetric srflx and WAN punching is eligible).
-func dialConfigFor(t *testing.T, tr RelayTransport, stunAddr, peerCachePath string, in string, out *strings.Builder) Config {
+func dialConfigFor(t *testing.T, tr link.RelayTransport, stunAddr string, cache link.CacheStore, in string, out *strings.Builder) Config {
 	t.Helper()
 	return Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		StunPrimary: stunAddr, StunSecondary: "off",
-		PeerCachePath: peerCachePath,
-		Stdin:         strings.NewReader(in), Stdout: out, Log: io.Discard,
+		Cache:           cache,
+		DisableNATCache: true,
+		Stdin:           strings.NewReader(in), Stdout: out, Log: io.Discard,
 		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
 		RelayTransport: tr,
 		newSocket: func() (net.PacketConn, error) {
@@ -635,7 +634,7 @@ func TestDialStalePeerCacheFallsBackToPunchResp(t *testing.T) {
 			name: "wrong port",
 			entry: func(node *testNode, _ string) peerCacheEntry {
 				return peerCacheEntry{
-					Candidates: []proto.Candidate{{Type: "srflx", Host: "192.0.2.9", Port: 9}},
+					Candidates: []link.Candidate{{Type: "srflx", Host: "192.0.2.9", Port: 9}},
 					HostKey:    node.hostKeyLine,
 				}
 			},
@@ -644,7 +643,7 @@ func TestDialStalePeerCacheFallsBackToPunchResp(t *testing.T) {
 			name: "rotated host key",
 			entry: func(node *testNode, impostor string) peerCacheEntry {
 				return peerCacheEntry{
-					Candidates: []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
+					Candidates: []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
 					HostKey:    impostor,
 				}
 			},
@@ -652,26 +651,25 @@ func TestDialStalePeerCacheFallsBackToPunchResp(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("TUNN_NAT_CACHE", "0")
-			t.Setenv("TUNN_PEER_CACHE", "1")
+			t.Parallel()
 			key := testHostKey(t)
 			node := startTestNode(t, key, "", echoBackend)
 			stunSrv := startCountingStun(t, 0)
 			tr := &runnerWakeTransport{
 				hostKey: node.hostKeyLine,
-				cands: []proto.Candidate{
+				cands: []link.Candidate{
 					{Type: "host", Host: "127.0.0.1", Port: node.port},
 					{Type: "srflx", Host: "127.0.0.1", Port: node.port},
 				},
 				nodeTr: node.sim.tr,
 			}
-			path := filepath.Join(t.TempDir(), "peers.json")
-			seedPeerCache(t, path, "relay", "gpu.tunn", tc.entry(node, authKeyLine(t, testHostKey(t))))
+			cache := newMemCacheStore()
+			seedPeerCache(t, cache, "relay", "gpu.tunn", tc.entry(node, authKeyLine(t, testHostKey(t))))
 
 			var out strings.Builder
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			if err := Run(ctx, dialConfigFor(t, tr, stunSrv.addr.String(), path, "stale\n", &out)); err != nil {
+			if err := Run(ctx, dialConfigFor(t, tr, stunSrv.addr.String(), cache, "stale\n", &out)); err != nil {
 				t.Fatalf("Run: %v", err)
 			}
 			if out.String() != "stale\n" {
@@ -685,30 +683,29 @@ func TestDialStalePeerCacheFallsBackToPunchResp(t *testing.T) {
 // wake: with the relay's PunchResp delayed 400ms, a warm peer cache lets the dial
 // land on the node's direct PunchPing well before the relay answers.
 func TestDialPeerCacheEarlyPunchPingBeatsDelayedPunchResp(t *testing.T) {
-	t.Setenv("TUNN_NAT_CACHE", "0")
-	t.Setenv("TUNN_PEER_CACHE", "1")
+	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
 	stunSrv := startCountingStun(t, 0)
 	tr := &runnerWakeTransport{
 		hostKey: node.hostKeyLine,
-		cands: []proto.Candidate{
+		cands: []link.Candidate{
 			{Type: "host", Host: "127.0.0.1", Port: node.port},
 			{Type: "srflx", Host: "127.0.0.1", Port: node.port},
 		},
 		nodeTr:    node.sim.tr,
 		respDelay: 1500 * time.Millisecond,
 	}
-	path := filepath.Join(t.TempDir(), "peers.json")
-	seedPeerCache(t, path, "relay", "gpu.tunn", peerCacheEntry{
-		Candidates: []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
+	cache := newMemCacheStore()
+	seedPeerCache(t, cache, "relay", "gpu.tunn", peerCacheEntry{
+		Candidates: []link.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
 		HostKey:    node.hostKeyLine,
 	})
 
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := Run(ctx, dialConfigFor(t, tr, stunSrv.addr.String(), path, "early\n", &out)); err != nil {
+	if err := Run(ctx, dialConfigFor(t, tr, stunSrv.addr.String(), cache, "early\n", &out)); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if out.String() != "early\n" {

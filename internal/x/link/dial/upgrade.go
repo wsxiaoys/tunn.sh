@@ -7,7 +7,6 @@ import (
 
 	"github.com/quic-go/quic-go"
 
-	"tunn.sh/internal/env"
 	"tunn.sh/internal/x/link/resume"
 )
 
@@ -200,7 +199,7 @@ func (r *runner) startUpgrade(ctx context.Context, cl *resume.Client) {
 }
 
 func (r *runner) startUpgradeWithCarry(ctx context.Context, cl *resume.Client, carry <-chan *winner) {
-	if !env.Bool("TUNN_UPGRADE", true) {
+	if r.cfg.DisableUpgrade {
 		if carry != nil {
 			go func() {
 				for dw := range carry {

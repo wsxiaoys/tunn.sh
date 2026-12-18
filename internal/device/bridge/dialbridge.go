@@ -20,7 +20,9 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/relayssh"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 )
 
@@ -48,6 +50,7 @@ type Config struct {
 	HostKey    ssh.HostKeyCallback // relay host-key pin; nil accepts any (the app must pin)
 	HostKeyPin string              // canonical relay host-key pin identity for RelayPool keying
 	Log        io.Writer           // diagnostics; nil discards
+	Cache      link.CacheStore     // optional cache store (nil disables persistence)
 
 	// OnData, when set, is called with each non-empty chunk read from dial.Run's
 	// Stdout. The slice is owned by the callback (not reused by the bridge).
@@ -62,7 +65,7 @@ type Config struct {
 	// OnRoute, when set, is called with the live session's route each time it is
 	// set or changes (initial race, resume reattach, background upgrade). It must
 	// not block; the Session records the latest route before forwarding.
-	OnRoute func(dial.Route)
+	OnRoute func(link.Route)
 
 	// OnLink, when set, is called with the resume transport's link state each
 	// time it changes: false while it is detached and redialing, true again on
@@ -76,7 +79,7 @@ type Config struct {
 	// progress while the session's transport is detached ("dial", "reattach",
 	// "backoff"), and with a zero ReconnectStatus once reattached. It must not
 	// block.
-	OnReconnect func(dial.ReconnectStatus)
+	OnReconnect func(link.ReconnectStatus)
 }
 
 // newTransport builds the relay transport. It is a seam so a test can inject a
@@ -85,7 +88,7 @@ type Config struct {
 // (every tunn_dial_start terminal open) for the same relay/identity/pin shares
 // one warm relay *ssh.Client instead of dialing a new TCP + SSH connection
 // apiece.
-var newTransport = func(cfg Config) dial.RelayTransport {
+var newTransport = func(cfg Config) link.RelayTransport {
 	return relayssh.NewRelayClient(relayssh.RelayClientConfig{
 		Relay: cfg.Relay, User: cfg.User, Target: cfg.Target, Port: cfg.Port,
 		Signer: cfg.Signer, HostKey: cfg.HostKey, HostKeyPin: cfg.HostKeyPin,
@@ -105,7 +108,7 @@ type Session struct {
 	mu sync.Mutex
 	// route is the live session's most recent route; hasRoute distinguishes "no
 	// route chosen yet" (a session still racing) from a zero Route.
-	route    dial.Route
+	route    link.Route
 	hasRoute bool
 	// linkUp is the resume transport's latest state for the live session;
 	// hasLink distinguishes "no session has reported yet" (unknown, so status
@@ -123,7 +126,7 @@ type Session struct {
 // the kernel's rmem_max can force even on a plain *net.UDPConn) is silenced
 // unless TUNN_DEBUG is true, so the embedding GUI's stderr stays clean.
 func Start(cfg Config) (*Session, error) {
-	dial.QuietStdLog()
+	device.QuietStdLog()
 	logw := cfg.Log
 	if logw == nil {
 		logw = io.Discard
@@ -144,11 +147,12 @@ func Start(cfg Config) (*Session, error) {
 		Relay:          cfg.Relay,
 		Target:         cfg.Target,
 		Port:           cfg.Port,
+		Cache:          cfg.Cache,
 		Log:            logw,
 		Stdin:          q,
 		Stdout:         &stdoutWriter{onData: cfg.OnData, cancel: cancel},
 		RelayTransport: newTransport(cfg),
-		OnRoute: func(rt dial.Route) {
+		OnRoute: func(rt link.Route) {
 			s.mu.Lock()
 			s.route = rt
 			s.hasRoute = true
@@ -161,6 +165,7 @@ func Start(cfg Config) (*Session, error) {
 		OnReconnect: cfg.OnReconnect,
 		Probe:       probeCh,
 	}
+	device.ApplyDialEnv(&s.cfg, "", "")
 	s.wg.Add(1)
 	go s.run()
 	return s, nil
@@ -202,7 +207,7 @@ func (s *Session) Probe() {
 // Route returns the most recent route the live session settled on and whether a
 // route has been chosen yet. Before the first winner the second result is false
 // (the caller reports "pending").
-func (s *Session) Route() (dial.Route, bool) {
+func (s *Session) Route() (link.Route, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.route, s.hasRoute

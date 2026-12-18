@@ -19,8 +19,8 @@ import (
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/node"
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/server"
+	"tunn.sh/internal/x/link"
 	tunndial "tunn.sh/internal/x/link/dial"
 )
 
@@ -127,29 +127,29 @@ func waitE2EActiveUDPSessions(t *testing.T, srv *exit.Server, want int) {
 // unreachable direct candidate (simulating symmetric NAT), allowing tests to
 // verify DialExitQUIC refuses to fall back to the in-room peer-relay node.
 type forcePeerRelayTransport struct {
-	inner       tunndial.RelayTransport
+	inner       link.RelayTransport
 	deadPort    int
 	relayCalled atomic.Bool
 }
 
 type deadPunch struct {
-	inner    tunndial.RelayPunch
+	inner    link.RelayPunch
 	deadPort int
 }
 
-func (p *deadPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
-	req.Candidates = []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: p.deadPort}}
+func (p *deadPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
+	req.Candidates = []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: p.deadPort}}
 	resp, err := p.inner.Exchange(req)
 	if err != nil {
 		return resp, err
 	}
-	resp.Candidates = []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: p.deadPort}}
+	resp.Candidates = []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: p.deadPort}}
 	return resp, nil
 }
 
 func (p *deadPunch) Close() error { return p.inner.Close() }
 
-func (f *forcePeerRelayTransport) StartPunch(ctx context.Context) (tunndial.RelayPunch, error) {
+func (f *forcePeerRelayTransport) StartPunch(ctx context.Context) (link.RelayPunch, error) {
 	p, err := f.inner.StartPunch(ctx)
 	if err != nil {
 		return nil, err
@@ -157,12 +157,12 @@ func (f *forcePeerRelayTransport) StartPunch(ctx context.Context) (tunndial.Rela
 	return &deadPunch{inner: p, deadPort: f.deadPort}, nil
 }
 
-func (f *forcePeerRelayTransport) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+func (f *forcePeerRelayTransport) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
 	f.relayCalled.Store(true)
 	return f.inner.Relay(ctx, req)
 }
 
-func (f *forcePeerRelayTransport) DialRelay(ctx context.Context) (tunndial.Duplex, error) {
+func (f *forcePeerRelayTransport) DialRelay(ctx context.Context) (link.Duplex, error) {
 	return f.inner.DialRelay(ctx)
 }
 

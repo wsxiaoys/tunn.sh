@@ -10,8 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/cand"
 	"tunn.sh/internal/x/link/geneve"
 )
@@ -49,7 +48,7 @@ const (
 type pendingChallenge struct {
 	addr        netip.AddrPort
 	side        relaySide
-	nonce       [proto.GeneveNonceLen]byte
+	nonce       [link.GeneveNonceLen]byte
 	expiresAt   time.Time
 	sideBindSeq uint64
 	sideDataSeq uint64
@@ -65,8 +64,8 @@ type pendingChallenge struct {
 type relaySlot struct {
 	vni                 uint32
 	tokenA, tokenB      string
-	peerACands          []proto.Candidate
-	peerBCands          []proto.Candidate
+	peerACands          []link.Candidate
+	peerBCands          []link.Candidate
 	bindLifetime        time.Duration
 	steadyStateLifetime time.Duration
 	createdAt           time.Time
@@ -84,9 +83,9 @@ type relaySlot struct {
 	boundB        bool
 	bindSeqA      uint64
 	bindSeqB      uint64
-	lastNonceA    [proto.GeneveNonceLen]byte
+	lastNonceA    [link.GeneveNonceLen]byte
 	hasLastNonceA bool
-	lastNonceB    [proto.GeneveNonceLen]byte
+	lastNonceB    [link.GeneveNonceLen]byte
 	hasLastNonceB bool
 	pending       []pendingChallenge
 }
@@ -179,10 +178,10 @@ func (t *relayTable) sweepLocked(now time.Time) {
 // install arms a Geneve forwarding slot for (vni, tokA, tokB). It returns
 // false when the VNI or tokens are invalid, the VNI is already in use, or the
 // live slot cap is reached.
-func (t *relayTable) install(vni uint32, tokA, tokB string, aC, bC []proto.Candidate, bindTTL, steadyTTL time.Duration) (*relaySlot, bool) {
-	if vni == 0 || vni > proto.GeneveMaxVNI ||
+func (t *relayTable) install(vni uint32, tokA, tokB string, aC, bC []link.Candidate, bindTTL, steadyTTL time.Duration) (*relaySlot, bool) {
+	if vni == 0 || vni > link.GeneveMaxVNI ||
 		tokA == "" || tokB == "" || tokA == tokB ||
-		len(tokA) > proto.MaxDirectSNIToken || len(tokB) > proto.MaxDirectSNIToken {
+		len(tokA) > link.MaxDirectSNIToken || len(tokB) > link.MaxDirectSNIToken {
 		return nil, false
 	}
 	now := time.Now()
@@ -275,8 +274,8 @@ func (t *relayTable) handleControl(vni uint32, from net.Addr, payload []byte, wr
 	}
 
 	switch payload[0] {
-	case proto.GeneveBindReq:
-		tok, ok := proto.DecodeGeneveBindReq(payload)
+	case link.GeneveBindReq:
+		tok, ok := link.DecodeGeneveBindReq(payload)
 		if !ok {
 			return true
 		}
@@ -289,7 +288,7 @@ func (t *relayTable) handleControl(vni uint32, from net.Addr, payload []byte, wr
 		default:
 			return true
 		}
-		var nonce [proto.GeneveNonceLen]byte
+		var nonce [link.GeneveNonceLen]byte
 		if _, err := rand.Read(nonce[:]); err != nil {
 			return true
 		}
@@ -324,13 +323,13 @@ func (t *relayTable) handleControl(vni uint32, from net.Addr, payload []byte, wr
 		})
 		slot.mu.Unlock()
 		slot.lastActivity.Store(now.UnixNano())
-		if chal := proto.EncodeGeneveBindChallenge(vni, nonce); chal != nil {
+		if chal := link.EncodeGeneveBindChallenge(vni, nonce); chal != nil {
 			_, _ = writeTo(chal, from)
 		}
 		return true
 
-	case proto.GeneveBindAnswer:
-		nonce, ok := proto.DecodeGeneveBindAnswer(payload)
+	case link.GeneveBindAnswer:
+		nonce, ok := link.DecodeGeneveBindAnswer(payload)
 		if !ok {
 			return true
 		}
@@ -401,7 +400,7 @@ func (t *relayTable) handleControl(vni uint32, from net.Addr, payload []byte, wr
 			return true
 		}
 		slot.lastActivity.Store(now.UnixNano())
-		if ack := proto.EncodeGeneveBindAck(vni); ack != nil {
+		if ack := link.EncodeGeneveBindAck(vni); ack != nil {
 			_, _ = writeTo(ack, from)
 		}
 		return true
@@ -454,8 +453,8 @@ func (t *relayTable) forward(vni uint32, from net.Addr, rawPkt []byte, writeTo f
 // candidates with the 3-way anti-amplification Bind handshake (waitAck=true)
 // so R records B's live UDP AddrPort and forwards A's end-to-end tunn-direct/3
 // QUIC packets straight to B's virtual geneve.PacketConn / relayTr.
-func (d *directLink) bindRelay(ctrl proto.RelayControl) {
-	if ctrl.VNI == 0 || ctrl.VNI > proto.GeneveMaxVNI || ctrl.Token == "" || d.geneveBinder == nil {
+func (d *directLink) bindRelay(ctrl link.RelayControl) {
+	if ctrl.VNI == 0 || ctrl.VNI > link.GeneveMaxVNI || ctrl.Token == "" || d.geneveBinder == nil {
 		return
 	}
 	cands := usableCandidates(ctrl.RelayCands)

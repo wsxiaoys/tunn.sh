@@ -512,9 +512,17 @@ func splitServer(server string) (host, port string) {
 // `tunn netcheck` share. A loopback relay (a test or a local run) disables WAN
 // STUN: the relay host is not a STUN server and no public mapping exists.
 func stunConfigFor(cfg Config) StunConfig {
+	stunPrimary := cfg.StunPrimary
+	if stunPrimary == "" {
+		stunPrimary = os.Getenv(stun.EnvPrimary)
+	}
+	stunSecondary := cfg.StunSecondary
+	if stunSecondary == "" {
+		stunSecondary = os.Getenv(stun.EnvSecondary)
+	}
 	primary, secondaries := stun.ResolveLegs(stun.LegsConfig{
-		Primary:   cfg.StunPrimary,
-		Secondary: cfg.StunSecondary,
+		Primary:   stunPrimary,
+		Secondary: stunSecondary,
 		RelayHost: RelayHost(cfg.Server),
 	})
 	return StunConfig{Primary: primary, Secondaries: secondaries}

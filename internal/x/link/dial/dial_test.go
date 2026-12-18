@@ -11,8 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )
@@ -30,8 +29,8 @@ func TestRunDirect(t *testing.T) {
 	start := time.Now()
 	err := Run(context.Background(), Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		CacheDir: t.TempDir(), StunPrimary: "off",
-		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
+		StunPrimary: "off",
+		Stdin:       strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
 		HeadStart:      3 * time.Second,
 		RelayTransport: tr,
 	})
@@ -62,8 +61,8 @@ func TestRunFallback(t *testing.T) {
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		CacheDir: t.TempDir(), StunPrimary: "off",
-		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
+		StunPrimary: "off",
+		Stdin:       strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
 		HeadStart:      50 * time.Millisecond,
 		RelayTransport: tr,
 	})
@@ -88,8 +87,8 @@ func TestRunNoPath(t *testing.T) {
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		CacheDir: t.TempDir(), StunPrimary: "off",
-		Stdin: strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
+		StunPrimary: "off",
+		Stdin:       strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
 		HeadStart:      20 * time.Millisecond,
 		RelayTransport: tr,
 	})
@@ -115,12 +114,12 @@ func TestRunRequiresRelayTransport(t *testing.T) {
 func TestOrderCandidates(t *testing.T) {
 	t.Parallel()
 	local := netiface.List()
-	cands := []proto.Candidate{
+	cands := []link.Candidate{
 		{Type: "host", Host: "203.0.113.5", Port: 22},
 		{Type: "host", Host: "not-an-ip", Port: 22},
 	}
 	if len(local) > 0 {
-		cands = append(cands, proto.Candidate{Type: "host", Host: local[0].IP.String(), Port: 22})
+		cands = append(cands, link.Candidate{Type: "host", Host: local[0].IP.String(), Port: 22})
 	}
 	got := orderCandidates(cands)
 	if len(got) != len(cands) {
@@ -135,9 +134,10 @@ func TestOrderCandidates(t *testing.T) {
 }
 
 // TestStunLegs: dial's relay splitting feeds stun.ResolveLegs so an explicit
-// server wins, then the environment, then (for the primary) the relay host or
-// "off" for a loopback relay; secondaries fall back to DefaultSecondaries.
+// server wins, then (for the primary) the relay host or "off" for a loopback
+// relay; secondaries fall back to DefaultSecondaries.
 func TestStunLegs(t *testing.T) {
+	t.Parallel()
 	host, _ := splitRelay("tunn.sh")
 	p, secs := stun.ResolveLegs(stun.LegsConfig{RelayHost: host})
 	if p != "tunn.sh:3478" {
@@ -155,10 +155,9 @@ func TestStunLegs(t *testing.T) {
 	if p != "off" {
 		t.Errorf("loopback primary = %q, want off", p)
 	}
-	t.Setenv("TUNN_STUN", "9.9.9.9:3478")
-	p, _ = stun.ResolveLegs(stun.LegsConfig{RelayHost: loopHost})
+	p, _ = stun.ResolveLegs(stun.LegsConfig{Primary: "9.9.9.9:3478", RelayHost: loopHost})
 	if p != "9.9.9.9:3478" {
-		t.Errorf("env primary = %q", p)
+		t.Errorf("explicit primary over loopback = %q", p)
 	}
 }
 
@@ -171,7 +170,7 @@ func TestRaceSkipsWanWhenNotPunchable(t *testing.T) {
 	relayCh := make(chan struct{}, 1)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
-	p := peer{wan: false, cands: []proto.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
+	p := peer{wan: false, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -195,7 +194,7 @@ func TestRaceUsesWanWindowWhenPunchable(t *testing.T) {
 	relayCh := make(chan struct{}, 1)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
-	p := peer{wan: true, cands: []proto.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
+	p := peer{wan: true, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -221,7 +220,7 @@ func TestRaceSkipsHeadStartWithoutLocalLan(t *testing.T) {
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
 	// A private address that cannot share a subnet with any real interface.
-	p := peer{cands: []proto.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 9}}}
+	p := peer{cands: []link.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 9}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -252,7 +251,7 @@ func TestRaceKeepsHeadStartForLocalLan(t *testing.T) {
 			relayCh := make(chan struct{}, 1)
 			r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
-			p := peer{cands: []proto.Candidate{{Type: "host", Host: host, Port: 9}}}
+			p := peer{cands: []link.Candidate{{Type: "host", Host: host, Port: 9}}}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			start := time.Now()
@@ -289,15 +288,15 @@ func TestIsLocalCandidate(t *testing.T) {
 		{"not-an-ip", false},
 	}
 	for _, tc := range cases {
-		got := isLocalCandidate(local, proto.Candidate{Type: "host", Host: tc.host, Port: 9})
+		got := isLocalCandidate(local, link.Candidate{Type: "host", Host: tc.host, Port: 9})
 		if got != tc.want {
 			t.Errorf("isLocalCandidate(%q) = %v, want %v", tc.host, got, tc.want)
 		}
 	}
-	if !hasLocalLan(local, []proto.Candidate{{Type: "host", Host: "192.0.2.1"}, {Type: "host", Host: "::1"}}) {
+	if !hasLocalLan(local, []link.Candidate{{Type: "host", Host: "192.0.2.1"}, {Type: "host", Host: "::1"}}) {
 		t.Error("hasLocalLan missed a loopback candidate in the set")
 	}
-	if hasLocalLan(local, []proto.Candidate{{Type: "host", Host: "192.0.2.1"}}) {
+	if hasLocalLan(local, []link.Candidate{{Type: "host", Host: "192.0.2.1"}}) {
 		t.Error("hasLocalLan reported a local match for an off-subnet address")
 	}
 }
@@ -317,7 +316,7 @@ type blockingRelayTransport struct {
 	doneOnce  sync.Once
 }
 
-func (b *blockingRelayTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (b *blockingRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return nil, errors.New("unused")
 }
 
@@ -328,21 +327,21 @@ func (b *blockingRelayTransport) DialRelay(ctx context.Context) (duplex, error) 
 	return nil, ctx.Err()
 }
 
-func (b *blockingRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{Error: "no peer relay"}, nil
+func (b *blockingRelayTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{Error: "no peer relay"}, nil
 }
 
 // TestRaceModeCancelAbortsDetachedRelay verifies that cancelling the race
 // context aborts an in-flight detached DialRelay transport rather than leaking
 // it.
 func TestRaceModeCancelAbortsDetachedRelay(t *testing.T) {
-	t.Setenv("TUNN_PEER_RELAY", "0")
+	t.Parallel()
 	tr := &blockingRelayTransport{
 		started: make(chan struct{}),
 		ctxDone: make(chan struct{}),
 	}
 	r := &runner{
-		cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
+		cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond, DisablePeerRelay: true},
 		transport: tr,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -376,7 +375,7 @@ func TestRaceModeCancelAbortsDetachedRelay(t *testing.T) {
 
 func TestOrderCandidatesRankAndDedupe(t *testing.T) {
 	t.Parallel()
-	in := []proto.Candidate{
+	in := []link.Candidate{
 		{Type: "host", Host: "not-an-ip", Port: 5000},
 		{Type: "host", Host: "10.255.254.1", Port: 5000},
 		{Type: "host", Host: "2001:db8::1", Port: 5000},
@@ -397,7 +396,7 @@ func TestOrderCandidatesRankAndDedupe(t *testing.T) {
 
 func TestCandidatePartitionPublicHostAndV6Srflx(t *testing.T) {
 	t.Parallel()
-	cands := []proto.Candidate{
+	cands := []link.Candidate{
 		{Type: "host", Host: "10.255.254.2", Port: 5000},
 		{Type: "host", Host: "fd00::1", Port: 5000},
 		{Type: "host", Host: "2001:db8::2", Port: 5000},

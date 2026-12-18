@@ -9,8 +9,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
-
-	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/resume"
 	"tunn.sh/internal/x/netiface"
 )
@@ -83,7 +82,7 @@ func TestPipeResumeNoGoroutineLeakOnEOF(t *testing.T) {
 				Stdin:  strings.NewReader(""),
 				Stdout: out,
 				Log:    io.Discard,
-				Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+				Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
 					return nil, func() {}
 				},
 			},

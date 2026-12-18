@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/stun"
 )
 
@@ -22,13 +23,13 @@ import (
 // not STUN's magic cookie).
 func TestPunchProbeIsNonQUIC(t *testing.T) {
 	t.Parallel()
-	if PunchMagic[0]&0xc0 != 0 {
-		t.Fatalf("PunchMagic starts 0x%02x; quic.Transport.ReadNonQUICPacket needs b[0]&0xc0 == 0", PunchMagic[0])
+	if link.PunchMagic[0]&0xc0 != 0 {
+		t.Fatalf("PunchMagic starts 0x%02x; quic.Transport.ReadNonQUICPacket needs b[0]&0xc0 == 0", link.PunchMagic[0])
 	}
-	for _, tok := range []string{"", "tok", strings.Repeat("t", MaxPunchToken)} {
-		for _, kind := range []byte{PunchKindPing, PunchKindPong} {
-			p := EncodePunchProbe(kind, tok)
-			if !IsPunchProbe(p) {
+	for _, tok := range []string{"", "tok", strings.Repeat("t", link.MaxPunchToken)} {
+		for _, kind := range []byte{link.PunchKindPing, link.PunchKindPong} {
+			p := link.EncodePunchProbe(kind, tok)
+			if !link.IsPunchProbe(p) {
 				t.Fatalf("EncodePunchProbe(%q, %d-byte token) is not a probe: %x", kind, len(tok), p)
 			}
 			if stun.IsPacket(p) {
@@ -42,7 +43,7 @@ func TestPunchProbeIsNonQUIC(t *testing.T) {
 // omits the field entirely (so an old edge's lease is unchanged).
 func TestCandidateJSON(t *testing.T) {
 	t.Parallel()
-	m := Msg{Type: TypeHello, Version: 1, Candidates: []Candidate{
+	m := Msg{Type: TypeHello, Version: 1, Candidates: []link.Candidate{
 		{Type: "host", Host: "192.168.1.20", Port: 2222},
 		{Type: "host", Host: "10.8.0.3", Port: 2222},
 	}}
@@ -75,7 +76,7 @@ func TestCandidateJSON(t *testing.T) {
 func TestPunchSignalingJSON(t *testing.T) {
 	t.Parallel()
 	// A live candidates refresh reuses the hello's Candidates field.
-	b, err := json.Marshal(Msg{Type: TypeCandidates, Candidates: []Candidate{
+	b, err := json.Marshal(Msg{Type: TypeCandidates, Candidates: []link.Candidate{
 		{Type: "srflx", Host: "203.0.113.7", Port: 40000},
 	}})
 	if err != nil {
@@ -89,7 +90,7 @@ func TestPunchSignalingJSON(t *testing.T) {
 		t.Fatalf("candidates refresh round-trip: %+v", gotMsg)
 	}
 
-	req := PunchReq{Token: "AQIDBA", Version: 1, Candidates: []Candidate{
+	req := link.PunchReq{Token: "AQIDBA", Version: 1, Candidates: []link.Candidate{
 		{Type: "host", Host: "10.0.0.5", Port: 2222},
 		{Type: "srflx", Host: "198.51.100.9", Port: 5000},
 	}}
@@ -100,7 +101,7 @@ func TestPunchSignalingJSON(t *testing.T) {
 	if !strings.HasSuffix(buf.String(), "\n") {
 		t.Fatalf("punch line is not newline-delimited: %q", buf.String())
 	}
-	var gotReq PunchReq
+	var gotReq link.PunchReq
 	if err := ReadPunchLine(&buf, &gotReq); err != nil {
 		t.Fatal(err)
 	}
@@ -109,14 +110,14 @@ func TestPunchSignalingJSON(t *testing.T) {
 		t.Fatalf("PunchReq round-trip: %+v", gotReq)
 	}
 
-	resp := PunchResp{OK: true, HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI", Candidates: []Candidate{
+	resp := link.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI", Candidates: []link.Candidate{
 		{Type: "srflx", Host: "203.0.113.7", Port: 40000},
 	}}
 	buf.Reset()
 	if err := WritePunchLine(&buf, resp); err != nil {
 		t.Fatal(err)
 	}
-	var gotResp PunchResp
+	var gotResp link.PunchResp
 	if err := ReadPunchLine(&buf, &gotResp); err != nil {
 		t.Fatal(err)
 	}
@@ -126,10 +127,10 @@ func TestPunchSignalingJSON(t *testing.T) {
 
 	// An error response round-trips too.
 	buf.Reset()
-	if err := WritePunchLine(&buf, PunchResp{OK: false, Error: "no punch"}); err != nil {
+	if err := WritePunchLine(&buf, link.PunchResp{OK: false, Error: "no punch"}); err != nil {
 		t.Fatal(err)
 	}
-	var gotErr PunchResp
+	var gotErr link.PunchResp
 	if err := ReadPunchLine(&buf, &gotErr); err != nil {
 		t.Fatal(err)
 	}
@@ -143,34 +144,34 @@ func TestPunchSignalingJSON(t *testing.T) {
 func TestRelayLineRoundTrip(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer
-	req := RelayReq{Version: 1, Candidates: []Candidate{{Type: "srflx", Host: "198.51.100.9", Port: 5000}}}
+	req := link.RelayReq{Version: 1, Candidates: []link.Candidate{{Type: "srflx", Host: "198.51.100.9", Port: 5000}}}
 	if err := WriteRelayLine(&buf, req); err != nil {
 		t.Fatal(err)
 	}
-	var gotReq RelayReq
+	var gotReq link.RelayReq
 	if err := ReadRelayLine(&buf, &gotReq); err != nil || gotReq.Version != 1 || len(gotReq.Candidates) != 1 {
 		t.Fatalf("RelayReq round-trip = %+v, %v", gotReq, err)
 	}
 
-	resp := RelayResp{OK: true, Relays: []RelayOffer{{
+	resp := link.RelayResp{OK: true, Relays: []link.RelayOffer{{
 		Name: "relay", VNI: 0x123456, Token: "tok_a",
 		TargetHostKey: "ssh-ed25519 AAAA", PunchToken: "punch_1",
-		Candidates: []Candidate{{Type: "host", Host: "10.0.0.4", Port: 2222}},
+		Candidates: []link.Candidate{{Type: "host", Host: "10.0.0.4", Port: 2222}},
 	}}}
 	buf.Reset()
 	if err := WriteRelayLine(&buf, resp); err != nil {
 		t.Fatal(err)
 	}
-	var gotResp RelayResp
+	var gotResp link.RelayResp
 	if err := ReadRelayLine(&buf, &gotResp); err != nil || !gotResp.OK || len(gotResp.Relays) != 1 ||
 		gotResp.Relays[0].Token != "tok_a" || gotResp.Relays[0].VNI != 0x123456 ||
 		gotResp.Relays[0].TargetHostKey != "ssh-ed25519 AAAA" || gotResp.Relays[0].PunchToken != "punch_1" {
 		t.Fatalf("RelayResp round-trip = %+v, %v", gotResp, err)
 	}
 
-	ctrl := RelayControl{
+	ctrl := link.RelayControl{
 		Role: "relay", VNI: 0x123456, TokenA: "a", TokenB: "b",
-		PeerBCands:            []Candidate{{Type: "srflx", Host: "203.0.113.1", Port: 9}},
+		PeerBCands:            []link.Candidate{{Type: "srflx", Host: "203.0.113.1", Port: 9}},
 		BindLifetimeMs:        15000,
 		SteadyStateLifetimeMs: 600000,
 	}
@@ -178,15 +179,15 @@ func TestRelayLineRoundTrip(t *testing.T) {
 	if err := WriteRelayLine(&buf, ctrl); err != nil {
 		t.Fatal(err)
 	}
-	var gotCtrl RelayControl
+	var gotCtrl link.RelayControl
 	if err := ReadRelayLine(&buf, &gotCtrl); err != nil || gotCtrl.Role != "relay" ||
 		gotCtrl.VNI != 0x123456 || gotCtrl.TokenA != "a" || gotCtrl.TokenB != "b" ||
 		gotCtrl.BindLifetimeMs != 15000 || gotCtrl.SteadyStateLifetimeMs != 600000 {
 		t.Fatalf("RelayControl round-trip = %+v, %v", gotCtrl, err)
 	}
-	var ack RelayControlResp
+	var ack link.RelayControlResp
 	buf.Reset()
-	if err := WriteRelayLine(&buf, RelayControlResp{OK: true}); err != nil {
+	if err := WriteRelayLine(&buf, link.RelayControlResp{OK: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := ReadRelayLine(&buf, &ack); err != nil || !ack.OK {
@@ -194,7 +195,7 @@ func TestRelayLineRoundTrip(t *testing.T) {
 	}
 
 	// A line over the bound is refused rather than buffered without limit.
-	big := RelayResp{Relays: []RelayOffer{{Name: strings.Repeat("x", maxPunchLine)}}}
+	big := link.RelayResp{Relays: []link.RelayOffer{{Name: strings.Repeat("x", maxPunchLine)}}}
 	if err := WriteRelayLine(&bytes.Buffer{}, big); err == nil {
 		t.Error("over-long relay line was written; want an error")
 	}
@@ -208,12 +209,12 @@ func TestDirectSNIRoundTrip(t *testing.T) {
 	tokens := []string{
 		"t",
 		"0123456789abcdef0123456789abcdef", // 16 bytes, 32 hex chars
-		strings.Repeat("a", MaxDirectSNIToken),
+		strings.Repeat("a", link.MaxDirectSNIToken),
 	}
-	flags := []byte{0, DirectFlagResume, DirectFlagDiag, DirectFlagResume | DirectFlagDiag, 0xff}
+	flags := []byte{0, link.DirectFlagResume, link.DirectFlagDiag, link.DirectFlagResume | link.DirectFlagDiag, 0xff}
 	for _, tok := range tokens {
 		for _, f := range flags {
-			sni := EncodeDirectSNI(tok, f)
+			sni := link.EncodeDirectSNI(tok, f)
 			if sni == "" {
 				t.Fatalf("EncodeDirectSNI(%q, %d) = \"\"; want a ServerName", tok, f)
 			}
@@ -222,7 +223,7 @@ func TestDirectSNIRoundTrip(t *testing.T) {
 					t.Fatalf("EncodeDirectSNI(%q, %d) = %q; label %q exceeds 63 chars", tok, f, sni, label)
 				}
 			}
-			gotTok, gotFlags, ok := ParseDirectSNI(sni)
+			gotTok, gotFlags, ok := link.ParseDirectSNI(sni)
 			if !ok || gotTok != tok || gotFlags != f {
 				t.Fatalf("ParseDirectSNI(%q) = (%q, %d, %v); want (%q, %d, true)", sni, gotTok, gotFlags, ok, tok, f)
 			}
@@ -234,10 +235,10 @@ func TestDirectSNIRoundTrip(t *testing.T) {
 // yields no ServerName, so the caller falls back to the rung-2 stream preface.
 func TestDirectSNIEncodeRejectsUntransportable(t *testing.T) {
 	t.Parallel()
-	if got := EncodeDirectSNI("", 0); got != "" {
+	if got := link.EncodeDirectSNI("", 0); got != "" {
 		t.Errorf("EncodeDirectSNI(\"\", 0) = %q; want \"\"", got)
 	}
-	if got := EncodeDirectSNI(strings.Repeat("z", MaxDirectSNIToken+1), 0); got != "" {
+	if got := link.EncodeDirectSNI(strings.Repeat("z", link.MaxDirectSNIToken+1), 0); got != "" {
 		t.Errorf("EncodeDirectSNI(oversized) = %q; want \"\"", got)
 	}
 }
@@ -246,7 +247,7 @@ func TestDirectSNIEncodeRejectsUntransportable(t *testing.T) {
 // so a foreign SNI is never mistaken for a tunn handshake token.
 func TestDirectSNIParseRejectsMalformed(t *testing.T) {
 	t.Parallel()
-	oversized := strings.Repeat("ab", MaxDirectSNIToken+1) + ".00.tunn"
+	oversized := strings.Repeat("ab", link.MaxDirectSNIToken+1) + ".00.tunn"
 	bad := []string{
 		"",
 		"tunn",
@@ -265,7 +266,7 @@ func TestDirectSNIParseRejectsMalformed(t *testing.T) {
 		oversized,          // token hex too long
 	}
 	for _, sni := range bad {
-		if tok, f, ok := ParseDirectSNI(sni); ok {
+		if tok, f, ok := link.ParseDirectSNI(sni); ok {
 			t.Errorf("ParseDirectSNI(%q) = (%q, %d, true); want ok=false", sni, tok, f)
 		}
 	}
@@ -276,10 +277,10 @@ func TestDirectSNIParseRejectsMalformed(t *testing.T) {
 func TestDirectSNIBinaryTokenRoundTrip(t *testing.T) {
 	t.Parallel()
 	tok := string([]byte{0x00, 0xff, 0x10, 0xab, 0x7f, 0x01})
-	sni := EncodeDirectSNI(tok, DirectFlagDiag)
-	gotTok, gotFlags, ok := ParseDirectSNI(sni)
-	if !ok || gotTok != tok || gotFlags != DirectFlagDiag {
-		t.Fatalf("binary token round-trip = (%q, %d, %v); want (%q, %d, true)", gotTok, gotFlags, ok, tok, DirectFlagDiag)
+	sni := link.EncodeDirectSNI(tok, link.DirectFlagDiag)
+	gotTok, gotFlags, ok := link.ParseDirectSNI(sni)
+	if !ok || gotTok != tok || gotFlags != link.DirectFlagDiag {
+		t.Fatalf("binary token round-trip = (%q, %d, %v); want (%q, %d, true)", gotTok, gotFlags, ok, tok, link.DirectFlagDiag)
 	}
 }
 
@@ -289,23 +290,23 @@ func TestDirectSNIBinaryTokenRoundTrip(t *testing.T) {
 // literally "74", the encoding of the "t" label).
 func TestDirectTicketSNIRoundTripAndNonCollision(t *testing.T) {
 	t.Parallel()
-	flags := []byte{0, DirectFlagResume, DirectFlagDiag, DirectFlagResume | DirectFlagDiag, 0xff}
+	flags := []byte{0, link.DirectFlagResume, link.DirectFlagDiag, link.DirectFlagResume | link.DirectFlagDiag, 0xff}
 	for _, f := range flags {
-		sni := EncodeDirectTicketSNI(f)
-		gotFlags, ok := ParseDirectTicketSNI(sni)
+		sni := link.EncodeDirectTicketSNI(f)
+		gotFlags, ok := link.ParseDirectTicketSNI(sni)
 		if !ok || gotFlags != f {
 			t.Fatalf("ParseDirectTicketSNI(%q) = (%d, %v); want (%d, true)", sni, gotFlags, ok, f)
 		}
 		// A ticket name is never a token name.
-		if tok, ff, ok := ParseDirectSNI(sni); ok {
+		if tok, ff, ok := link.ParseDirectSNI(sni); ok {
 			t.Fatalf("ParseDirectSNI(%q) = (%q, %d, true); a ticket SNI must not parse as a token", sni, tok, ff)
 		}
 	}
 
 	// A token SNI is never a ticket name — even the "t" token, whose hex is 74.
 	for _, tok := range []string{"t", "0123456789abcdef0123456789abcdef"} {
-		sni := EncodeDirectSNI(tok, DirectFlagDiag)
-		if f, ok := ParseDirectTicketSNI(sni); ok {
+		sni := link.EncodeDirectSNI(tok, link.DirectFlagDiag)
+		if f, ok := link.ParseDirectTicketSNI(sni); ok {
 			t.Fatalf("ParseDirectTicketSNI(%q, from token %q) = (%d, true); want ok=false", sni, tok, f)
 		}
 	}
@@ -325,7 +326,7 @@ func TestDirectTicketSNIRoundTripAndNonCollision(t *testing.T) {
 		"x.00.tunn",
 	}
 	for _, sni := range bad {
-		if f, ok := ParseDirectTicketSNI(sni); ok {
+		if f, ok := link.ParseDirectTicketSNI(sni); ok {
 			t.Errorf("ParseDirectTicketSNI(%q) = (%d, true); want ok=false", sni, f)
 		}
 	}

@@ -2,8 +2,7 @@ package dial
 
 import (
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/netwin"
+	"tunn.sh/internal/x/link"
 )
 
 // defaultTokenStore caches QUIC address-validation tokens across dials so
@@ -16,13 +15,13 @@ var defaultTokenStore = quic.NewLRUTokenStore(64, 4)
 // throttles the other on a high-BDP WAN link.
 func quicConfig() *quic.Config {
 	return &quic.Config{
-		MaxIdleTimeout:                 netwin.QUICIdleTimeout,
-		KeepAlivePeriod:                netwin.QUICKeepAlive,
-		InitialPacketSize:              netwin.QUICInitialPacketSize,
-		InitialStreamReceiveWindow:     netwin.QUICStreamWindowInitial,
-		MaxStreamReceiveWindow:         netwin.QUICStreamWindowMax,
-		InitialConnectionReceiveWindow: netwin.QUICConnWindowInitial,
-		MaxConnectionReceiveWindow:     netwin.QUICConnWindowMax,
+		MaxIdleTimeout:                 link.QUICIdleTimeout,
+		KeepAlivePeriod:                link.QUICKeepAlive,
+		InitialPacketSize:              link.QUICInitialPacketSize,
+		InitialStreamReceiveWindow:     link.QUICStreamWindowInitial,
+		MaxStreamReceiveWindow:         link.QUICStreamWindowMax,
+		InitialConnectionReceiveWindow: link.QUICConnWindowInitial,
+		MaxConnectionReceiveWindow:     link.QUICConnWindowMax,
 		TokenStore:                     defaultTokenStore,
 		EnableDatagrams:                true,
 	}

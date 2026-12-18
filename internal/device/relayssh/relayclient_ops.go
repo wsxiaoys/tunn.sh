@@ -12,25 +12,25 @@ import (
 
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link"
 )
 
 // ── peer-relay signaling ─────────────────────────────────────────────────────
 
 // Relay runs the in-room peer-relay signaling on the shared relay connection
 // over the multiplexed `signal` stream.
-func (c *RelayClient) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
-	return withRelay(c, ctx, func(rc *relayConn) (proto.RelayResp, error) {
-		resp, err := c.signalOp(rc, ctx, dial.RelaySignalTimeout, proto.SignalOpRelay, c.cfg.Target, req)
+func (c *RelayClient) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
+	return withRelay(c, ctx, func(rc *relayConn) (link.RelayResp, error) {
+		resp, err := c.signalOp(rc, ctx, link.RelaySignalTimeout, proto.SignalOpRelay, c.cfg.Target, req)
 		if err != nil {
-			return proto.RelayResp{}, err
+			return link.RelayResp{}, err
 		}
 		if !resp.OK {
-			return proto.RelayResp{}, proto.NewSignalError(resp.Code, resp.Error)
+			return link.RelayResp{}, link.NewSignalError(resp.Code, resp.Error)
 		}
-		var out proto.RelayResp
+		var out link.RelayResp
 		if err := json.Unmarshal(resp.Payload, &out); err != nil {
-			return proto.RelayResp{}, fmt.Errorf("relay: %w", err)
+			return link.RelayResp{}, fmt.Errorf("relay: %w", err)
 		}
 		return out, nil
 	})
@@ -40,8 +40,8 @@ func (c *RelayClient) Relay(ctx context.Context, req proto.RelayReq) (proto.Rela
 // target's inner ssh port. OpenChannel returns only once the relay has accepted
 // the channel, which it does only after the node stream is open, so a returned
 // stream is a ready path.
-func (c *RelayClient) DialRelay(ctx context.Context) (dial.Duplex, error) {
-	return withRelay(c, ctx, func(rc *relayConn) (dial.Duplex, error) {
+func (c *RelayClient) DialRelay(ctx context.Context) (link.Duplex, error) {
+	return withRelay(c, ctx, func(rc *relayConn) (link.Duplex, error) {
 		dest := c.cfg.Target
 		if c.resumeFallback.Load() {
 			dest = proto.ResumeTargetPrefix + dest
@@ -74,7 +74,7 @@ func (c *RelayClient) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 			return proto.ResolveInfo{}, err
 		}
 		if !resp.OK {
-			return proto.ResolveInfo{}, proto.NewSignalError(resp.Code, resp.Error)
+			return proto.ResolveInfo{}, link.NewSignalError(resp.Code, resp.Error)
 		}
 		var info proto.ResolveInfo
 		if err := json.Unmarshal(resp.Payload, &info); err != nil {

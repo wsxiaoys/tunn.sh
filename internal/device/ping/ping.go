@@ -13,7 +13,7 @@
 //
 // The diagnostic protocol itself (echo pings and memory-only bandwidth phases)
 // lives in internal/diag and is served identically over a direct QUIC leg
-// (proto.DirectFlagDiag), a peer-relay leg spliced through R, and the relay
+// (link.DirectFlagDiag), a peer-relay leg spliced through R, and the relay
 // (proto.StreamDiag) — so there is no route-specific diagnostic code.
 package ping
 
@@ -23,21 +23,25 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"sync"
 	"time"
 
+	"tunn.sh/internal/device"
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/stun"
 )
 
 // DiagTransport is the optional relay-side capability the diagnostic runner
-// (`tunn ping`) needs beyond dial.RelayTransport: a per-node metadata lookup
+// (`tunn ping`) needs beyond link.RelayTransport: a per-node metadata lookup
 // and the central-relay diagnostic stream. Both the desktop dialcli.Transport
 // and the embedded relayssh.RelayClient implement it, so `tunn ping` works
-// wherever `tunn dial` does; a dial.RelayTransport that does not is reported as
+// wherever `tunn dial` does; a link.RelayTransport that does not is reported as
 // "diagnostics unavailable".
 type DiagTransport interface {
 	// Resolve asks the relay for the target's direct candidates, host key and
@@ -90,25 +94,20 @@ var errUnsupported = errors.New("unsupported (old node)")
 
 // PingConfig configures one `tunn ping` run.
 type PingConfig struct {
-	Relay         string // relay ssh host (or host:port): "tunn.sh"
-	Target        string // the node as the user named it: "gpu" or "gpu.tunn"
-	CacheDir      string // cache directory (TUNN_CACHE)
-	StunPrimary   string // STUN mapping server (TUNN_STUN); "" derives, "off" disables
-	StunSecondary string // second STUN server for symmetric-NAT detection
-	Count         int    // echo probes per route (default 5)
-	Bw            bool   // also measure bounded upload/download throughput
+	Relay         string          // relay ssh host (or host:port): "tunn.sh"
+	Target        string          // the node as the user named it: "gpu" or "gpu.tunn"
+	Cache         link.CacheStore // optional TLS session-ticket cache store (nil disables)
+	CacheDir      string          // optional cache directory fallback when Cache is nil
+	StunPrimary   string          // STUN mapping server (TUNN_STUN); "" derives, "off" disables
+	StunSecondary string          // second STUN server for symmetric-NAT detection
+	Count         int             // echo probes per route (default 5)
+	Bw            bool            // also measure bounded upload/download throughput
 	Log           io.Writer
-	// TicketCachePath overrides the TLS session-ticket cache file ("" =
-	// $TUNN_CACHE/ticket.json, falling back to $XDG_CACHE_HOME/tunn.sh or
-	// ~/.cache/tunn.sh), shared with `tunn dial` so a ping warms the tickets a
-	// later dial resumes. Tests set it to keep the cache isolated; production
-	// leaves it empty.
-	TicketCachePath string
 
 	// Transport provides the relay-side transport (required). Desktop callers
 	// pass internal/dialcli.NewTransport(...); embedded callers pass
 	// internal/device/relayssh.NewRelayClient(...).
-	Transport dial.RelayTransport
+	Transport link.RelayTransport
 	// newSocket overrides the caller's UDP socket (a test seam).
 	newSocket func() (net.PacketConn, error)
 	// hasPublicV6 overrides netiface.HasRoutedPublicIPv6(netiface.List()) (a test seam).
@@ -175,19 +174,32 @@ func Ping(ctx context.Context, cfg PingConfig) (PingResult, error) {
 	if !ok {
 		return res, errors.New("tunn.sh: diagnostics are not supported on this transport")
 	}
+	stunPrimary := cfg.StunPrimary
+	if stunPrimary == "" {
+		stunPrimary = os.Getenv(stun.EnvPrimary)
+	}
+	stunSecondary := cfg.StunSecondary
+	if stunSecondary == "" {
+		stunSecondary = os.Getenv(stun.EnvSecondary)
+	}
+	cache := cfg.Cache
+	if cache == nil && cfg.CacheDir != "" {
+		cache = device.NewFileStore(cfg.CacheDir)
+	}
 	p := &pinger{
 		cfg:       cfg,
 		transport: tr,
 		diagTrans: dt,
 		prober: dial.NewProber(dial.ProberConfig{
-			Relay:           cfg.Relay,
-			CacheDir:        cfg.CacheDir,
-			StunPrimary:     cfg.StunPrimary,
-			StunSecondary:   cfg.StunSecondary,
-			TicketCachePath: cfg.TicketCachePath,
-			NewSocket:       cfg.newSocket,
-			HasPublicV6:     cfg.hasPublicV6,
-			HasLocalV6:      cfg.hasLocalV6,
+			Relay:         cfg.Relay,
+			StunPrimary:   stunPrimary,
+			StunSecondary: stunSecondary,
+			Cache:         cache,
+			Disable0RTT:   !env.Bool("TUNN_0RTT", true),
+			ListenUDP:     device.ListenUDP,
+			NewSocket:     cfg.newSocket,
+			HasPublicV6:   cfg.hasPublicV6,
+			HasLocalV6:    cfg.hasLocalV6,
 		}),
 	}
 	return p.run(ctx, res)
@@ -195,11 +207,11 @@ func Ping(ctx context.Context, cfg PingConfig) (PingResult, error) {
 
 type pinger struct {
 	cfg       PingConfig
-	transport dial.RelayTransport
+	transport link.RelayTransport
 	diagTrans DiagTransport
 	prober    *dial.Prober
 
-	srflx6          *proto.Candidate
+	srflx6          *link.Candidate
 	logMu           sync.Mutex
 	dialCandidateFn func(ctx context.Context, tg dial.ProbeTarget, detail string) (*liveDiag, error)
 	watchPunchFn    func(tok string) <-chan net.Addr
@@ -213,7 +225,7 @@ func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {
 	defer p.prober.Close()
 
 	class := ""
-	var srflx *proto.Candidate
+	var srflx *link.Candidate
 	var info proto.ResolveInfo
 	var resolveErr error
 	var wg sync.WaitGroup
@@ -221,7 +233,7 @@ func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {
 	stunStart := time.Now()
 	go func() {
 		defer wg.Done()
-		var s6 *proto.Candidate
+		var s6 *link.Candidate
 		class, srflx, s6 = p.prober.GatherNAT(ctx)
 		p.srflx6 = s6
 		p.dbg("stun: gathered in %s (nat=%s)", time.Since(stunStart).Round(time.Millisecond), class)

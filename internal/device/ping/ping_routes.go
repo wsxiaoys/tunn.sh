@@ -11,6 +11,7 @@ import (
 
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/stun"
 )
@@ -45,8 +46,8 @@ func (s *launchedSet) mark(ap netip.AddrPort) bool {
 	return true
 }
 
-func (s *launchedSet) filter(cands []proto.Candidate) []proto.Candidate {
-	out := make([]proto.Candidate, 0, len(cands))
+func (s *launchedSet) filter(cands []link.Candidate) []link.Candidate {
+	out := make([]link.Candidate, 0, len(cands))
 	for _, c := range cands {
 		if c.Port > 0 && c.Port <= 65535 {
 			if ip, err := netip.ParseAddr(c.Host); err == nil {
@@ -155,11 +156,11 @@ func (p *pinger) routeLAN(ctx context.Context, info proto.ResolveInfo) routeAtte
 // as soon as the node's direct PunchPing arrives — which precedes the relay's
 // PunchResp by the relay's round trip (see routeWANReady). Otherwise it falls
 // back to the classic punch-then-dial order.
-func (p *pinger) routeWAN(ctx context.Context, srflx *proto.Candidate, callerClass string, info proto.ResolveInfo) routeAttempt {
+func (p *pinger) routeWAN(ctx context.Context, srflx *link.Candidate, callerClass string, info proto.ResolveInfo) routeAttempt {
 	r := RouteResult{Route: RouteWAN}
 	ipv4PunchUsable := info.NAT != stun.NATSymmetric && (srflx != nil || callerClass == stun.NATSymmetric)
 	reversePunchUsable := info.NAT == stun.NATSymmetric && dial.CanReversePunch(callerClass, srflx, p.srflx6)
-	selectWAN := func(cands []proto.Candidate) []proto.Candidate {
+	selectWAN := func(cands []link.Candidate) []link.Candidate {
 		return p.prober.SelectWANCandidates(ctx, cands, ipv4PunchUsable, srflx)
 	}
 	knownWAN := selectWAN(info.Candidates)
@@ -209,7 +210,7 @@ type wanDial struct {
 
 // routeWANReady dials the node's WAN candidates as soon as the punch path is
 // provably open (see routeDirectReady).
-func (p *pinger) routeWANReady(ctx context.Context, r RouteResult, allowReversePrflx bool, selectWAN func([]proto.Candidate) []proto.Candidate, srflx *proto.Candidate, knownWAN []proto.Candidate, knownHostKey string, start time.Time) routeAttempt {
+func (p *pinger) routeWANReady(ctx context.Context, r RouteResult, allowReversePrflx bool, selectWAN func([]link.Candidate) []link.Candidate, srflx *link.Candidate, knownWAN []link.Candidate, knownHostKey string, start time.Time) routeAttempt {
 	return p.routeDirectReady(ctx, r, true, allowReversePrflx, selectWAN, knownWAN, knownHostKey, srflx, dial.WANDialTimeout, start)
 }
 
@@ -226,7 +227,7 @@ func (p *pinger) routeWANReady(ctx context.Context, r RouteResult, allowReverseP
 // observed while the early dial runs: a failure or refusal aborts it, and fresh
 // candidates it names are raced alongside the known ones, so a stale known
 // candidate degrades to the fresh one with no failure.
-func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, allowReversePrflx bool, selectCands func([]proto.Candidate) []proto.Candidate, known []proto.Candidate, knownHostKey string, srflx *proto.Candidate, dialTimeout time.Duration, start time.Time) routeAttempt {
+func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, allowReversePrflx bool, selectCands func([]link.Candidate) []link.Candidate, known []link.Candidate, knownHostKey string, srflx *link.Candidate, dialTimeout time.Duration, start time.Time) routeAttempt {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -249,14 +250,14 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 	ch := make(chan wanDial, 64)
 	inflight := 0
 	launched := newLaunchedSet()
-	spawn := func(c proto.Candidate, hostKey string, allow0RTT bool) {
+	spawn := func(c link.Candidate, hostKey string, allow0RTT bool) {
 		inflight++
 		go func() {
 			live, err := p.dialCandidate(ctx, c, tok, hostKey, dialTimeout, allow0RTT)
 			ch <- wanDial{live: live, detail: net.JoinHostPort(c.Host, strconv.Itoa(c.Port)), err: err}
 		}()
 	}
-	launch := func(cands []proto.Candidate, hostKey string, allow0RTT bool) {
+	launch := func(cands []link.Candidate, hostKey string, allow0RTT bool) {
 		for _, c := range launched.filter(dial.OrderCandidates(cands)) {
 			spawn(c, hostKey, allow0RTT)
 		}
@@ -271,7 +272,7 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 			return
 		}
 		prflxCount++
-		cand := proto.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
+		cand := link.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
 		p.dbg("%s: prflx punch from %s -> dialing", r.Route, ap)
 		spawn(cand, knownHostKey, true)
 	}
@@ -391,7 +392,7 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, isWAN, all
 // refused punch ends the race with its error, and fresh candidates selected by
 // selectCands are launched alongside the known ones. It returns done=true when
 // the race must end now.
-func (p *pinger) applyDirectResp(r RouteResult, isWAN, allowReversePrflx bool, selectCands func([]proto.Candidate) []proto.Candidate, res wanOutcome, launch func([]proto.Candidate, string, bool), start time.Time) (routeAttempt, bool) {
+func (p *pinger) applyDirectResp(r RouteResult, isWAN, allowReversePrflx bool, selectCands func([]link.Candidate) []link.Candidate, res wanOutcome, launch func([]link.Candidate, string, bool), start time.Time) (routeAttempt, bool) {
 	if res.err != nil {
 		return failedAttempt(r, "punch: "+res.err.Error(), start), true
 	}
@@ -427,17 +428,17 @@ func drainWan(ch <-chan wanDial, n int) {
 // the session — it only spliced the two QUIC legs. Up to maxPeerRelays offers
 // are raced together with every candidate of each, so an offer whose private
 // host candidates are unreachable cannot delay the one whose srflx answers.
-func (p *pinger) routePeer(ctx context.Context, srflx *proto.Candidate) routeAttempt {
+func (p *pinger) routePeer(ctx context.Context, srflx *link.Candidate) routeAttempt {
 	r := RouteResult{Route: RoutePeer}
 	start := time.Now()
-	resp, err := p.transport.Relay(ctx, proto.RelayReq{Version: 1, Candidates: p.prober.CallerCandidates(srflx, p.srflx6)})
+	resp, err := p.transport.Relay(ctx, link.RelayReq{Version: 1, Candidates: p.prober.CallerCandidates(srflx, p.srflx6)})
 	if err != nil {
 		return failedAttempt(r, "relay: "+err.Error(), start)
 	}
 	if !resp.OK || len(resp.Relays) == 0 {
 		return skippedAttempt(r, "no peer relay available")
 	}
-	targets := p.prober.PeerRelayTargets(ctx, srflx, resp.Relays, proto.DirectFlagDiag, p.dbg)
+	targets := p.prober.PeerRelayTargets(ctx, srflx, resp.Relays, link.DirectFlagDiag, p.dbg)
 	if len(targets) == 0 {
 		return failedAttempt(r, "peer relay: bad offer", start)
 	}

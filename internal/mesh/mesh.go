@@ -30,12 +30,13 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/push"
 	"tunn.sh/internal/store"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/stun"
 )
 
 // Errors returned when resolving targets.
 var (
-	ErrDenied         = errors.New(proto.ErrDenied)
+	ErrDenied         = errors.New(link.ErrDenied)
 	ErrRestricted     = fmt.Errorf("%w: node is restricted", ErrDenied)
 	ErrBadTarget      = errors.New("unknown target: use ssh -J tunn.sh <name>, or ssh <name>.tunn; install the ssh config block once with `ssh tunn.sh install | sh`")
 	ErrUnknownNode    = errors.New("unknown node")
@@ -75,7 +76,7 @@ type Node struct {
 	// its hello and hot-updated when it sends a "candidates" control message.
 	// Held behind a pointer so a resolve on another goroutine reads them
 	// without a data race; nil until the first hello candidates are stored.
-	cands atomic.Pointer[[]proto.Candidate]
+	cands atomic.Pointer[[]link.Candidate]
 	// nat is the node's NAT classification (internal/stun taxonomy), from its
 	// hello and refreshed on a "candidates" control message. Behind a pointer
 	// for the same reason as cands; nil until the first hello.
@@ -146,7 +147,7 @@ func (n *Node) setNAT(class string) { n.nat.Store(&class) }
 // Candidates returns the node's current direct-link candidates (ip:port),
 // sanitized. It is safe to call while the node hot-updates them (a live
 // "candidates" control message).
-func (n *Node) Candidates() []proto.Candidate {
+func (n *Node) Candidates() []link.Candidate {
 	if p := n.cands.Load(); p != nil {
 		return *p
 	}
@@ -154,7 +155,7 @@ func (n *Node) Candidates() []proto.Candidate {
 }
 
 // setCandidates replaces the node's candidates with the sanitized set c.
-func (n *Node) setCandidates(c []proto.Candidate) { n.cands.Store(&c) }
+func (n *Node) setCandidates(c []link.Candidate) { n.cands.Store(&c) }
 
 // pushWelcome sends the initial TypeWelcome message and flushes any control
 // messages queued while the node was registered before its welcome went out.
@@ -540,9 +541,9 @@ const maxCandidates = 16
 // routable, so a private (RFC 1918) or ULA address is dropped — only a "host"
 // candidate may be a LAN address. IPv4 and IPv6 are both kept (IPv4 in IPv6
 // form is unmapped), and duplicates collapse.
-func cleanCandidates(in []proto.Candidate) []proto.Candidate {
-	var out []proto.Candidate
-	seen := map[proto.Candidate]bool{}
+func cleanCandidates(in []link.Candidate) []link.Candidate {
+	var out []link.Candidate
+	seen := map[link.Candidate]bool{}
 	for _, c := range in {
 		if len(out) >= maxCandidates {
 			break
@@ -564,7 +565,7 @@ func cleanCandidates(in []proto.Candidate) []proto.Candidate {
 		if c.Type == "srflx" && ip.IsPrivate() {
 			continue // a server-reflexive address must be globally routable
 		}
-		cand := proto.Candidate{Type: c.Type, Host: ip.String(), Port: c.Port}
+		cand := link.Candidate{Type: c.Type, Host: ip.String(), Port: c.Port}
 		if seen[cand] {
 			continue
 		}

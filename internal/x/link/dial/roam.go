@@ -3,7 +3,7 @@ package dial
 import (
 	"context"
 
-	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/resume"
 	"tunn.sh/internal/x/netiface"
 )
@@ -16,8 +16,11 @@ func (r *runner) snapshotFP() string {
 		if r.cfg.snapshotFn != nil {
 			return r.cfg.snapshotFn()
 		}
+		if r.cfg.NetMonitor != nil {
+			return r.cfg.NetMonitor.Fingerprint()
+		}
 	}
-	return netmon.Fingerprint()
+	return ifaceFingerprint()
 }
 
 // handleRoamEvent consults pathController.onRoamEvent under its leaf lock and
@@ -58,7 +61,7 @@ func (r *runner) handleRoamEvent(ctx context.Context, cl *resume.Client, ev roam
 		// borrows the pool) opens a fresh connection instead of stalling on the
 		// pre-roam one — the same defence redialWithReason already applies to
 		// its own dial. activeRefs-aware: in-flight streams keep running.
-		if pr, ok := r.transport.(stalePoolRetirer); ok {
+		if pr, ok := r.transport.(link.StalePoolRetirer); ok {
 			pr.RetireStalePool(r.clockNow())
 		}
 	}

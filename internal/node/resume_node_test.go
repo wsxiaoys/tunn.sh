@@ -17,6 +17,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/resume"
 )
 
@@ -263,7 +264,7 @@ func TestResumeSSHOverStreamSSH(t *testing.T) {
 func TestResumeCrossTransportQUICToStreamSSH(t *testing.T) {
 	srv, k := newResumeServer(t)
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	if r := punch(t, srv, proto.PunchReq{Token: "resume-quic"}); !r.OK {
+	if r := punch(t, srv, link.PunchReq{Token: "resume-quic"}); !r.OK {
 		t.Fatalf("punch refused: %+v", r)
 	}
 
@@ -288,7 +289,7 @@ func TestResumeCrossTransportQUICToStreamSSH(t *testing.T) {
 		if first {
 			// First transport: the direct QUIC leg, exactly as a tunn dial
 			// direct session would open it.
-			conn := quicDial(t, dl, srv.hostPriv, "resume-quic", proto.DirectFlagResume)
+			conn := quicDial(t, dl, srv.hostPriv, "resume-quic", link.DirectFlagResume)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			st, err := conn.OpenStreamSync(ctx)
@@ -425,12 +426,12 @@ func TestPunchAdvertisesResume(t *testing.T) {
 	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	startDirect2(t, srv, StunConfig{Primary: "off"})
-	if r := punch(t, srv, proto.PunchReq{Token: "no-resume"}); r.Resume {
+	if r := punch(t, srv, link.PunchReq{Token: "no-resume"}); r.Resume {
 		t.Fatal("resume advertised while resume is disabled")
 	}
 	srv.enableResume()
 	defer srv.closeResume()
-	if r := punch(t, srv, proto.PunchReq{Token: "resume"}); !r.Resume {
+	if r := punch(t, srv, link.PunchReq{Token: "resume"}); !r.Resume {
 		t.Fatal("resume not advertised with resume enabled")
 	}
 }
@@ -481,12 +482,12 @@ func TestResumeRelayedSlowFirstByte(t *testing.T) {
 func TestResumeDirectSlowFirstByte(t *testing.T) {
 	srv, k := newResumeServer(t)
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	if r := punch(t, srv, proto.PunchReq{Token: "slow-direct"}); !r.OK {
+	if r := punch(t, srv, link.PunchReq{Token: "slow-direct"}); !r.OK {
 		t.Fatalf("punch refused: %+v", r)
 	}
 
 	dial := func() (net.Conn, error) {
-		conn := quicDial(t, dl, srv.hostPriv, "slow-direct", proto.DirectFlagResume)
+		conn := quicDial(t, dl, srv.hostPriv, "slow-direct", link.DirectFlagResume)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		st, err := conn.OpenStreamSync(ctx)

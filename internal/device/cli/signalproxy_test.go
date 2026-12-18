@@ -20,7 +20,7 @@ import (
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link"
 )
 
 // shortTempDir creates a short temp dir (a Unix socket path is capped near 108
@@ -893,11 +893,11 @@ func TestRunSignalProxyPersistentWaitsAfterRealFailure(t *testing.T) {
 // expires (without spawning or retrying for another timeout window).
 func TestSignalRequestRespectsContextDeadlineWithoutRetry(t *testing.T) {
 	t.Parallel()
-	if dial.PunchTimeout != 8*time.Second || dial.RelaySignalTimeout != 8*time.Second || diag.ResolveTimeout != 8*time.Second {
-		t.Fatalf("timeouts = (%v, %v, %v), want all 8s", dial.PunchTimeout, dial.RelaySignalTimeout, diag.ResolveTimeout)
+	if link.PunchTimeout != 8*time.Second || link.RelaySignalTimeout != 8*time.Second || diag.ResolveTimeout != 8*time.Second {
+		t.Fatalf("timeouts = (%v, %v, %v), want all 8s", link.PunchTimeout, link.RelaySignalTimeout, diag.ResolveTimeout)
 	}
-	if signalRequestTimeout != dial.PunchTimeout {
-		t.Fatalf("signalRequestTimeout = %v, want dial.PunchTimeout (%v)", signalRequestTimeout, dial.PunchTimeout)
+	if signalRequestTimeout != link.PunchTimeout {
+		t.Fatalf("signalRequestTimeout = %v, want link.PunchTimeout (%v)", signalRequestTimeout, link.PunchTimeout)
 	}
 
 	rtDir := shortTempDir(t, "sigstall")
@@ -962,14 +962,14 @@ func TestSignalRequestRespectsContextDeadlineWithoutRetry(t *testing.T) {
 		call func(context.Context) error
 	}{
 		{"Resolve", func(ctx context.Context) error { _, err := tr.Resolve(ctx); return err }},
-		{"Relay", func(ctx context.Context) error { _, err := tr.Relay(ctx, proto.RelayReq{}); return err }},
+		{"Relay", func(ctx context.Context) error { _, err := tr.Relay(ctx, link.RelayReq{}); return err }},
 		{"Exchange", func(ctx context.Context) error {
 			p, err := tr.StartPunch(ctx)
 			if err != nil {
 				return err
 			}
 			defer p.Close()
-			_, err = p.Exchange(proto.PunchReq{})
+			_, err = p.Exchange(link.PunchReq{})
 			return err
 		}},
 	} {

@@ -1,6 +1,6 @@
 // Package diag is the wire protocol for a tunn.sh diagnostic stream: a
 // transport-agnostic echo-ping and bounded bandwidth session that the node
-// serves identically over a direct QUIC leg (proto.DirectFlagDiag), a
+// serves identically over a direct QUIC leg (link.DirectFlagDiag), a
 // peer-relay leg (spliced through R), and the central relay (proto.StreamDiag).
 // One handler on the node therefore gives uniform continuous RTT/jitter and
 // throughput measurement across every route, with no route-specific diag code.

@@ -38,9 +38,9 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/device"
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
-	"tunn.sh/internal/x/link/dial"
 )
 
 // SOCKS5 constants (RFC 1928 §3, RFC 1929 §2).
@@ -179,10 +179,11 @@ func Start(cfg Config) (*Server, error) {
 		// even on a plain *net.UDPConn) is silenced unless TUNN_DEBUG is true,
 		// so the embedding GUI's stderr stays clean. Same treatment as
 		// internal/dialbridge, whose dial engine this package shares.
-		dial.QuietStdLog()
+		device.QuietStdLog()
 		d = &dialer{
 			relay: cfg.Relay, user: sshUser(cfg.User),
-			signer: cfg.Signer, relayKey: cfg.RelayHostKey, relayKeyPin: cfg.RelayHostKeyPin, log: cfg.Log,
+			signer: cfg.Signer, relayKey: cfg.RelayHostKey, relayKeyPin: cfg.RelayHostKeyPin,
+			log: cfg.Log, cache: device.NewMemStore(),
 		}
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

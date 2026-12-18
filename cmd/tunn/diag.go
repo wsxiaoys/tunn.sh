@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 
+	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
@@ -69,12 +70,12 @@ func runPing(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	res, err := ping.Ping(ctx, ping.PingConfig{
-		Relay:    *relay,
-		Target:   rest[0],
-		CacheDir: env.CacheDir(),
-		Count:    *count,
-		Bw:       *bw,
-		Log:      stderr,
+		Relay:  *relay,
+		Target: rest[0],
+		Cache:  device.NewFileStore(env.CacheDir()),
+		Count:  *count,
+		Bw:     *bw,
+		Log:    stderr,
 		Transport: cli.NewTransport(cli.TransportConfig{
 			Relay:  *relay,
 			Target: rest[0],

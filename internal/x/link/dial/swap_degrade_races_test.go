@@ -7,16 +7,13 @@ import (
 	"crypto/tls"
 	"io"
 	"net"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // trackedDuplex wraps a net.Conn as a duplex and records Close calls.
@@ -192,7 +189,7 @@ func TestB10AtomicSwapCommitBeforeAttach(t *testing.T) {
 				_ = c.Close()
 			}
 		})
-		tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+		tr := &prTransport{resp: link.RelayResp{Error: "no peer relay"}}
 		r := newPeerRelayRunner(t, Config{
 			Target:          "x",
 			HeadStart:       20 * time.Millisecond,
@@ -208,7 +205,7 @@ func TestB10AtomicSwapCommitBeforeAttach(t *testing.T) {
 			return peer{
 				resume:  true,
 				hostPub: key.Public().(ed25519.PublicKey),
-				cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+				cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
 			}, nil
 		}
 
@@ -378,7 +375,7 @@ func TestB11DirectDegradeAbortsOnConcurrentRoamOrMigration(t *testing.T) {
 		// Roam bumps roamEpoch before trySwapDowngrade runs.
 		r.pathCtrl.onRoamEvent(roamEvent{
 			source: roamSourceNetmon,
-			kind:   netmon.ReasonIface,
+			kind:   link.NetChangeIface,
 			fp:     "cell-1",
 			at:     time.Now(),
 		}, roamPolicyCfg{})
@@ -412,9 +409,9 @@ func warmEarlyTicket(t *testing.T, key ed25519.PrivateKey, tk [32]byte, d time.D
 	t.Helper()
 	pub := key.Public().(ed25519.PublicKey)
 	sim := startEarlySim(t, key, tk, true, d, echoBackend)
-	r := earlyRunner(t, d, filepath.Join(t.TempDir(), "ticket.json"))
+	r := earlyRunner(t, d, newMemCacheStore())
 	cache := r.ticketCacheFor(pub)
-	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	cand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
 	wWarm, _, err := echoTrip(t, r, cand, tok, pinTLSDirectCached(pub, tok, 0, cache))
 	if err != nil {
 		t.Fatalf("warm dial: %v", err)
@@ -437,10 +434,10 @@ func TestB12UnadoptedAndSuperseded0RTTNeverOverwritesRoute(t *testing.T) {
 	var tk [32]byte
 	tk[0] = 12
 	r, cache, sim := warmEarlyTicket(t, key, tk, d, "tok-b12-warm")
-	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	cand := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
 
-	routes := make(chan Route, 8)
-	r.cfg.OnRoute = func(rt Route) { routes <- rt }
+	routes := make(chan link.Route, 8)
+	r.cfg.OnRoute = func(rt link.Route) { routes <- rt }
 
 	// (a) Unadopted 0-RTT winner completes handshake: must NOT emit OnRoute or
 	// overwrite pathCtrl.routeKind.
@@ -549,7 +546,7 @@ func TestB13CarryoverSwapAborts(t *testing.T) {
 			setup: func(r *runner) {
 				r.pathCtrl.onRoamEvent(roamEvent{
 					source: roamSourceNetmon,
-					kind:   netmon.ReasonIface,
+					kind:   link.NetChangeIface,
 					fp:     "cell-1",
 					at:     time.Now(),
 				}, roamPolicyCfg{})
@@ -712,13 +709,13 @@ func TestB16EarlyLinkCloseDuringRecoveryAndConcurrentIO(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		v3 := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{proto.DirectALPN3}, MinVersion: tls.VersionTLS13}
+		v3 := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{link.DirectALPN3}, MinVersion: tls.VersionTLS13}
 		v3.SetSessionTicketKeys([][32]byte{tk2})
 		trB := &quic.Transport{Conn: pcB}
 		lnB, err := trB.ListenEarly(&tls.Config{
 			Certificates: []tls.Certificate{cert},
 			MinVersion:   tls.VersionTLS13,
-			NextProtos:   []string{proto.DirectALPN3},
+			NextProtos:   []string{link.DirectALPN3},
 			GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 				return v3, nil
 			},
@@ -743,7 +740,7 @@ func TestB16EarlyLinkCloseDuringRecoveryAndConcurrentIO(t *testing.T) {
 			}
 		}()
 
-		candB := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: pcB.LocalAddr().(*net.UDPAddr).Port}
+		candB := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: pcB.LocalAddr().(*net.UDPAddr).Port}
 		w, err := r.dialWinner(ctx5(t), candB, "direct", "tok-b16-b", pinTLSDirectCached(pub, "tok-b16-b", 0, cache), nil, true)
 		if err != nil {
 			t.Fatalf("0-RTT dial to simB: %v", err)
@@ -791,7 +788,7 @@ func TestB16EarlyLinkCloseDuringRecoveryAndConcurrentIO(t *testing.T) {
 		simA.close()
 
 		simB := startEarlySim(t, key, tk2, true, d, echoBackend)
-		candB := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: simB.port}
+		candB := link.Candidate{Type: "srflx", Host: "127.0.0.1", Port: simB.port}
 		w, err := r.dialWinner(ctx5(t), candB, "direct", "tok-b16-d", pinTLSDirectCached(pub, "tok-b16-d", 0, cache), nil, true)
 		if err != nil {
 			t.Fatalf("0-RTT dial: %v", err)

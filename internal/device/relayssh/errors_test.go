@@ -7,8 +7,7 @@ import (
 	"testing"
 
 	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 func TestRelayRefusedClassification(t *testing.T) {
@@ -59,7 +58,7 @@ func TestRelayRefusedClassification(t *testing.T) {
 func TestDialRelayRefusalWrapsOpenChannelError(t *testing.T) {
 	t.Parallel()
 
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, nil)
+	fr := startFakeRelay(t, link.PunchResp{OK: true}, nil)
 	fr.refuseDirect.Store(true)
 	c := NewRelayClient(RelayClientConfig{
 		Relay:   fr.addr,

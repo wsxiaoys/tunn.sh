@@ -6,8 +6,7 @@ package cand
 import (
 	"context"
 	"net/netip"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
 
@@ -20,7 +19,7 @@ import (
 // link-local, RFC1918 private, and CGNAT 100.64/10 are skipped since NAT64
 // gateways only route public IPv4). Candidate metadata (Type, Port, etc.) is
 // preserved and duplicates against existing IPv6 candidates are omitted.
-func SynthesizeNAT64(ctx context.Context, cands []proto.Candidate) []proto.Candidate {
+func SynthesizeNAT64(ctx context.Context, cands []link.Candidate) []link.Candidate {
 	if len(cands) == 0 {
 		return cands
 	}
@@ -34,7 +33,7 @@ func SynthesizeNAT64(ctx context.Context, cands []proto.Candidate) []proto.Candi
 // SynthesizeNAT64WithPrefix appends RFC 6052 NAT64-synthesized IPv6 candidates
 // for remote public IPv4 candidates in cands using pfx, preserving candidate
 // metadata and deduplicating against existing (Host, Port) pairs.
-func SynthesizeNAT64WithPrefix(cands []proto.Candidate, pfx netiface.NAT64Prefix) []proto.Candidate {
+func SynthesizeNAT64WithPrefix(cands []link.Candidate, pfx netiface.NAT64Prefix) []link.Candidate {
 	if len(cands) == 0 || !pfx.IsValid() {
 		return cands
 	}
@@ -50,7 +49,7 @@ func SynthesizeNAT64WithPrefix(cands []proto.Candidate, pfx netiface.NAT64Prefix
 		}
 		seen[candKey{host: h, port: c.Port}] = struct{}{}
 	}
-	var added []proto.Candidate
+	var added []link.Candidate
 	for _, c := range cands {
 		ip, err := netip.ParseAddr(c.Host)
 		if err != nil {
@@ -77,7 +76,7 @@ func SynthesizeNAT64WithPrefix(cands []proto.Candidate, pfx netiface.NAT64Prefix
 	if len(added) == 0 {
 		return cands
 	}
-	out := make([]proto.Candidate, 0, len(cands)+len(added))
+	out := make([]link.Candidate, 0, len(cands)+len(added))
 	out = append(out, cands...)
 	out = append(out, added...)
 	return out
@@ -86,7 +85,7 @@ func SynthesizeNAT64WithPrefix(cands []proto.Candidate, pfx netiface.NAT64Prefix
 // CanRoute reports whether a host with local addresses local can plausibly
 // route c. Non-IP hostnames, IPv4, and loopback IPv6 (::1) are always allowed;
 // IPv6 addresses are checked with netiface.CanRoute.
-func CanRoute(local []netiface.Addr, c proto.Candidate) bool {
+func CanRoute(local []netiface.Addr, c link.Candidate) bool {
 	ip, err := netip.ParseAddr(c.Host)
 	if err != nil {
 		return true
@@ -97,15 +96,15 @@ func CanRoute(local []netiface.Addr, c proto.Candidate) bool {
 // FilterRoutable drops candidates for which canRoute returns false, preserving
 // input order and returning cands unchanged with no allocations when every
 // candidate is kept.
-func FilterRoutable(cands []proto.Candidate, canRoute func(proto.Candidate) bool) []proto.Candidate {
+func FilterRoutable(cands []link.Candidate, canRoute func(link.Candidate) bool) []link.Candidate {
 	if len(cands) == 0 || canRoute == nil {
 		return cands
 	}
-	var out []proto.Candidate
+	var out []link.Candidate
 	for i, c := range cands {
 		if !canRoute(c) {
 			if out == nil {
-				out = make([]proto.Candidate, 0, len(cands)-1)
+				out = make([]link.Candidate, 0, len(cands)-1)
 				out = append(out, cands[:i]...)
 			}
 			continue
@@ -122,8 +121,8 @@ func FilterRoutable(cands []proto.Candidate, canRoute func(proto.Candidate) bool
 
 // FilterRoutableAddrs drops candidates that a host with local addresses local
 // cannot route, preserving input order.
-func FilterRoutableAddrs(cands []proto.Candidate, local []netiface.Addr) []proto.Candidate {
-	return FilterRoutable(cands, func(c proto.Candidate) bool {
+func FilterRoutableAddrs(cands []link.Candidate, local []netiface.Addr) []link.Candidate {
+	return FilterRoutable(cands, func(c link.Candidate) bool {
 		return CanRoute(local, c)
 	})
 }
@@ -132,14 +131,14 @@ func FilterRoutableAddrs(cands []proto.Candidate, local []netiface.Addr) []proto
 // to netiface.List(), preserving input order. When cands contains no
 // non-loopback IPv6 addresses it returns cands unchanged without enumerating
 // local interfaces.
-func FilterRoutableLocal(cands []proto.Candidate) []proto.Candidate {
+func FilterRoutableLocal(cands []link.Candidate) []link.Candidate {
 	if !hasNonLoopbackIPv6(cands) {
 		return cands
 	}
 	return FilterRoutableAddrs(cands, netiface.List())
 }
 
-func hasNonLoopbackIPv6(cands []proto.Candidate) bool {
+func hasNonLoopbackIPv6(cands []link.Candidate) bool {
 	for _, c := range cands {
 		ip, err := netip.ParseAddr(c.Host)
 		if err != nil {

@@ -4,8 +4,7 @@ import (
 	"net"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 const (
@@ -35,13 +34,13 @@ func TestBindRelayCancelsStalledLoserOnWin(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = bh.Close() })
 
-	ctrl := proto.RelayControl{
+	ctrl := link.RelayControl{
 		Role:           "target",
 		VNI:            vni,
 		Token:          "cancelB",
 		PunchToken:     "cancelPunch",
 		BindLifetimeMs: 15000,
-		RelayCands: []proto.Candidate{
+		RelayCands: []link.Candidate{
 			{Type: "host", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port},
 			{Type: "host", Host: "127.0.0.1", Port: dlR.port},
 		},
@@ -73,13 +72,13 @@ func TestBindRelayShutdownAbortsInFlight(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = bh.Close() })
 
-	ctrl := proto.RelayControl{
+	ctrl := link.RelayControl{
 		Role:           "target",
 		VNI:            0x778899,
 		Token:          "shutTok",
 		PunchToken:     "shutPunch",
 		BindLifetimeMs: 15000,
-		RelayCands:     []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port}},
+		RelayCands:     []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port}},
 	}
 	done := make(chan struct{})
 	go func() {

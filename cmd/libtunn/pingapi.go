@@ -9,9 +9,14 @@ import (
 	"errors"
 	"time"
 
+	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/device/relayssh"
 )
+
+// libtunnCache is the process-wide in-memory CacheStore shared by libtunn's
+// embedded dial and ping sessions (no filesystem I/O inside mobile sandboxes).
+var libtunnCache = device.NewMemStore()
 
 // errNoTarget is the reply for a ping with no node name.
 var errNoTarget = errors.New("tunn.sh: ping needs a target node")
@@ -52,6 +57,7 @@ func pingNode(relay, target, user, keyPEM, hostKeyLine string) string {
 	res, err := ping.Ping(ctx, ping.PingConfig{
 		Relay:     relay,
 		Target:    target,
+		Cache:     libtunnCache,
 		Count:     5,
 		Bw:        false,
 		Transport: rc,

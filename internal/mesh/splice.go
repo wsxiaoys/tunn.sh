@@ -15,6 +15,7 @@ import (
 	"tunn.sh/internal/metrics"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
+	"tunn.sh/internal/x/link"
 )
 
 // relayDrain is how long a relay waits, once the node's side has ended, for
@@ -55,7 +56,7 @@ func (t *Target) Serves(kind string) bool {
 // resolves them). Empty when the node reports none. It is metadata only — the
 // relay never carries direct-link bytes — so a caller can try the candidates
 // directly and fall back to the relay.
-func (t *Target) Candidates() []proto.Candidate {
+func (t *Target) Candidates() []link.Candidate {
 	if t.node != nil {
 		return t.node.Candidates()
 	}

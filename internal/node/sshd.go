@@ -24,6 +24,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/resume"
 )
 
@@ -374,14 +375,14 @@ func (s *innerServer) serveDiag(c net.Conn) {
 func (s *innerServer) servePunch(c net.Conn) {
 	defer c.Close()
 	_ = c.SetReadDeadline(time.Now().Add(directPrefaceTimeout))
-	var req proto.PunchReq
+	var req link.PunchReq
 	if err := proto.ReadPunchLine(c, &req); err != nil {
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
 	d := s.direct
 	if d == nil || req.Token == "" || len(req.Token) > punchTokenMax {
-		_ = proto.WritePunchLine(c, proto.PunchResp{OK: false, Error: "direct links unavailable"})
+		_ = proto.WritePunchLine(c, link.PunchResp{OK: false, Error: "direct links unavailable"})
 		return
 	}
 	d.tokens.add(req.Token)
@@ -393,7 +394,7 @@ func (s *innerServer) servePunch(c net.Conn) {
 	if cands := usableCandidates(req.Candidates); len(cands) > 0 {
 		stop = d.startSpray(req.Token, cands)
 	}
-	if err := proto.WritePunchLine(c, proto.PunchResp{
+	if err := proto.WritePunchLine(c, link.PunchResp{
 		OK:         true,
 		HostKey:    s.hostKeyString(),
 		Candidates: d.candidates(),
@@ -418,14 +419,14 @@ func (s *innerServer) hostKeyString() string {
 func (s *innerServer) serveRelay(c net.Conn) {
 	defer c.Close()
 	_ = c.SetReadDeadline(time.Now().Add(directPrefaceTimeout))
-	var ctrl proto.RelayControl
+	var ctrl link.RelayControl
 	if err := proto.ReadRelayLine(c, &ctrl); err != nil {
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
 	d := s.direct
 	if d == nil {
-		_ = proto.WriteRelayLine(c, proto.RelayControlResp{OK: false, Error: "direct links unavailable"})
+		_ = proto.WriteRelayLine(c, link.RelayControlResp{OK: false, Error: "direct links unavailable"})
 		return
 	}
 	switch ctrl.Role {
@@ -434,7 +435,7 @@ func (s *innerServer) serveRelay(c net.Conn) {
 	case "target":
 		s.dialRelayTarget(c, d, ctrl)
 	default:
-		_ = proto.WriteRelayLine(c, proto.RelayControlResp{OK: false, Error: "unknown role"})
+		_ = proto.WriteRelayLine(c, link.RelayControlResp{OK: false, Error: "unknown role"})
 	}
 }
 
@@ -443,17 +444,17 @@ func (s *innerServer) serveRelay(c net.Conn) {
 // slot table ("relay busy"). Once armed, it sprays punch probes at each peer so
 // R's NAT opens toward both; peers then complete the 3-way Geneve bind and R
 // forwards their QUIC datagrams in place.
-func (s *innerServer) armRelaySlot(c net.Conn, d *directLink, ctrl proto.RelayControl) {
+func (s *innerServer) armRelaySlot(c net.Conn, d *directLink, ctrl link.RelayControl) {
 	bindTTL := time.Duration(ctrl.BindLifetimeMs) * time.Millisecond
 	steadyTTL := time.Duration(ctrl.SteadyStateLifetimeMs) * time.Millisecond
 	slot, ok := d.relays.install(ctrl.VNI, ctrl.TokenA, ctrl.TokenB,
 		usableCandidates(ctrl.PeerACands), usableCandidates(ctrl.PeerBCands),
 		bindTTL, steadyTTL)
 	if !ok {
-		_ = proto.WriteRelayLine(c, proto.RelayControlResp{OK: false, Error: "relay busy"})
+		_ = proto.WriteRelayLine(c, link.RelayControlResp{OK: false, Error: "relay busy"})
 		return
 	}
-	if err := proto.WriteRelayLine(c, proto.RelayControlResp{OK: true}); err != nil {
+	if err := proto.WriteRelayLine(c, link.RelayControlResp{OK: true}); err != nil {
 		d.relays.remove(slot.vni) // never leave an orphan slot behind
 		return
 	}
@@ -465,13 +466,13 @@ func (s *innerServer) armRelaySlot(c net.Conn, d *directLink, ctrl proto.RelayCo
 // and starts B's 3-way Geneve bind with R. Once bound, R forwards A's
 // end-to-end tunn-direct/3 QUIC handshake straight to B's virtual Geneve
 // listener (d.relayLn).
-func (s *innerServer) dialRelayTarget(c net.Conn, d *directLink, ctrl proto.RelayControl) {
-	if ctrl.VNI == 0 || ctrl.VNI > proto.GeneveMaxVNI || ctrl.Token == "" || ctrl.PunchToken == "" {
-		_ = proto.WriteRelayLine(c, proto.RelayControlResp{OK: false, Error: "bad target request"})
+func (s *innerServer) dialRelayTarget(c net.Conn, d *directLink, ctrl link.RelayControl) {
+	if ctrl.VNI == 0 || ctrl.VNI > link.GeneveMaxVNI || ctrl.Token == "" || ctrl.PunchToken == "" {
+		_ = proto.WriteRelayLine(c, link.RelayControlResp{OK: false, Error: "bad target request"})
 		return
 	}
 	d.tokens.add(ctrl.PunchToken)
-	if err := proto.WriteRelayLine(c, proto.RelayControlResp{OK: true}); err != nil {
+	if err := proto.WriteRelayLine(c, link.RelayControlResp{OK: true}); err != nil {
 		return
 	}
 	go d.bindRelay(ctrl)

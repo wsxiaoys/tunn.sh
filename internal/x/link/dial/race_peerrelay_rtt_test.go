@@ -9,8 +9,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 )
 
 // TestDialPeerRelayWinnerReportsNoDialTimeRTT proves that a peer-relay
@@ -26,7 +25,7 @@ func TestDialPeerRelayWinnerReportsNoDialTimeRTT(t *testing.T) {
 	pub := key.Public().(ed25519.PublicKey)
 	sim := startSimV3(t, key, "tok-pr", true, d, 5*time.Second, echoBackend, nil)
 	r := newProbeRunner(t, d)
-	cand := proto.Candidate{Type: "host", Host: "127.0.0.1", Port: sim.port}
+	cand := link.Candidate{Type: "host", Host: "127.0.0.1", Port: sim.port}
 
 	// Measure the harness's steady 1-RTT path latency before injecting the
 	// slow handshake so both durations are verified distinct even under

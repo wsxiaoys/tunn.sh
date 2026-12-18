@@ -8,8 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"tunn.sh/internal/env"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )
@@ -86,7 +85,7 @@ func (r *runner) acquire(ctx context.Context) (*winner, <-chan *winner, error) {
 	// Resume mode is opt-in per node (its punch names the capability) and per
 	// run (TUNN_RESUME=false forces the legacy raw pipe). A punch failure is not a
 	// resume-capable peer, so it keeps the exact previous behavior.
-	r.resumeMode = p.resume && env.Bool("TUNN_RESUME", true)
+	r.resumeMode = p.resume && !r.cfg.DisableResume
 	if p.token != "" {
 		r.token = p.token
 	}
@@ -162,7 +161,7 @@ func (r *runner) learnNoEarly(ctx context.Context) (peer, error) {
 // failure, a timeout, a canceled context, or an old server without `punch` is
 // NOT a refusal: those still fall back to the relay.
 func definitiveRefusal(err error) bool {
-	return proto.IsDefinitiveRefusalCode(proto.ErrorCode(err))
+	return link.IsDefinitiveRefusalCode(link.ErrorCode(err))
 }
 
 // rebind replaces the runner's UDP socket and QUIC transport so a defunct
@@ -197,7 +196,7 @@ func (r *runner) rebind(ctx context.Context) {
 // The allowance is bounded by the node's NAT *filtering*: STUN's "cone" verdict
 // proves endpoint-independent mapping only, so a port-restricted-cone node
 // still drops the caller's first punch (no port prediction is attempted).
-func wanDirectUsable(nodeCands []proto.Candidate, srflx *proto.Candidate, symmetric bool) bool {
+func wanDirectUsable(nodeCands []link.Candidate, srflx *link.Candidate, symmetric bool) bool {
 	return len(wanPunchCandidates(nodeCands)) > 0 && (srflx != nil || symmetric)
 }
 
@@ -339,7 +338,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	// pre-empt the relay round trip.
 	ech := make(chan punchResult, 1)
 	go func() {
-		resp, err := pch.Exchange(proto.PunchReq{Token: r.token, Candidates: r.callerCandidates(srflx, srflx6)})
+		resp, err := pch.Exchange(link.PunchReq{Token: r.token, Candidates: r.callerCandidates(srflx, srflx6)})
 		ech <- punchResult{resp: resp, err: err}
 	}()
 
@@ -372,8 +371,8 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 }
 
 type natRes struct {
-	srflx     *proto.Candidate
-	srflx6    *proto.Candidate
+	srflx     *link.Candidate
+	srflx6    *link.Candidate
 	symmetric bool
 }
 
@@ -385,7 +384,7 @@ type warmStart struct {
 }
 
 type punchStart struct {
-	pch       RelayPunch
+	pch       link.RelayPunch
 	cancel    context.CancelFunc
 	mdnsCh    <-chan mdnsResult
 	earlyPeer peer
@@ -393,7 +392,7 @@ type punchStart struct {
 }
 
 type startPunchRes struct {
-	pch RelayPunch
+	pch link.RelayPunch
 	err error
 }
 
@@ -430,7 +429,7 @@ func (r *runner) startWarmLAN(ctx context.Context, cache *peerCache, key string)
 	if !tc.hasTicket() {
 		return warmStart{}
 	}
-	r.resumeMode = e.Resume && env.Bool("TUNN_RESUME", true)
+	r.resumeMode = e.Resume && !r.cfg.DisableResume
 	tlsx := pinTLSTicketCached(pub, r.directFlags(), tc)
 	wctx, wcancel := context.WithCancel(ctx)
 	ch := make(chan *winner, 1)
@@ -503,7 +502,7 @@ func (r *runner) startPunchWithMDNS(ctx context.Context, mdnsCh <-chan mdnsResul
 		sch <- startPunchRes{pch: p, err: e}
 	}()
 
-	var pch RelayPunch
+	var pch link.RelayPunch
 	var err error
 	select {
 	case mr := <-mdnsCh:
@@ -573,7 +572,7 @@ func (r *runner) startPunchWithMDNS(ctx context.Context, mdnsCh <-chan mdnsResul
 // endpoint-independent mapping and relies on the node's pong to the observed
 // source; STUN's "cone" proves EIM only, so a port-restricted-cone node
 // still drops the caller's first punch).
-func (r *runner) lookupColdEarlyPeer(ctx context.Context, cache *peerCache, key string, srflx *proto.Candidate, symmetric bool) (peer, bool) {
+func (r *runner) lookupColdEarlyPeer(ctx context.Context, cache *peerCache, key string, srflx *link.Candidate, symmetric bool) (peer, bool) {
 	if cache == nil {
 		return peer{}, false
 	}
@@ -587,7 +586,7 @@ func (r *runner) lookupColdEarlyPeer(ctx context.Context, cache *peerCache, key 
 	}
 	dc := r.prepareDirectCandidates(ctx, e.Candidates, srflx, r.noHairpin.Load())
 	wanUsable := srflx != nil || symmetric
-	all := append(append([]proto.Candidate(nil), dc.LAN...), dc.WANDirect...)
+	all := append(append([]link.Candidate(nil), dc.LAN...), dc.WANDirect...)
 	if wanUsable {
 		all = append(all, dc.WANPunch...)
 	}
@@ -607,7 +606,7 @@ func (r *runner) startColdEarlyRace(ctx context.Context, cached peer, punchCh <-
 	// LAN host candidates are reachable without one.
 	r.spray(ctx, r.prepareWANCandidates(ctx, cached.cands, cached.wan, r.srflx, r.noHairpin.Load()), r.token, r.wanWindow())
 	if !r.resumeMode {
-		r.resumeMode = cached.resume && env.Bool("TUNN_RESUME", true)
+		r.resumeMode = cached.resume && !r.cfg.DisableResume
 	}
 	earlyCh := make(chan *winner, 1)
 	ectx, ecancel := context.WithCancel(ctx)
@@ -773,7 +772,7 @@ func (r *runner) claimSimultaneousEarly(pr *punchRace, res punchResult, putCache
 // finishPunchResp validates and parses the relay's PunchResp, surfaces
 // punch-denied warnings, computes WAN direct usability, and updates the peer
 // cache.
-func (r *runner) finishPunchResp(res punchResult, srflx *proto.Candidate, symmetric bool, cache *peerCache, key string) (peer, error) {
+func (r *runner) finishPunchResp(res punchResult, srflx *link.Candidate, symmetric bool, cache *peerCache, key string) (peer, error) {
 	if res.err != nil {
 		r.warnPunchDenied(res.err)
 		return peer{}, res.err
@@ -783,7 +782,7 @@ func (r *runner) finishPunchResp(res punchResult, srflx *proto.Candidate, symmet
 		if msg == "" {
 			msg = "punch refused"
 		}
-		err := proto.NewSignalError(res.resp.Code, msg)
+		err := link.NewSignalError(res.resp.Code, msg)
 		r.warnPunchDenied(err)
 		return peer{}, err
 	}
@@ -810,14 +809,14 @@ func (r *runner) finishPunchResp(res punchResult, srflx *proto.Candidate, symmet
 // punchResult is one PunchResp (or its transport error), delivered on a channel
 // so the exchange can overlap the early dial.
 type punchResult struct {
-	resp proto.PunchResp
+	resp link.PunchResp
 	err  error
 }
 
 // gatherStun learns the caller's IPv4 server-reflexive mapping and whether its
 // IPv4 NAT is symmetric. Kept as a convenience wrapper over gatherStunDual for
 // tests that only inspect IPv4 classification.
-func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
+func (r *runner) gatherStun(ctx context.Context) (*link.Candidate, bool) {
 	s4, _, sym := r.gatherStunDual(ctx)
 	return s4, sym
 }
@@ -830,7 +829,7 @@ func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
 // It consults the interface-fingerprinted short-TTL NAT cache first (see
 // natcache.go): a repeat dial on the same network skips the dual-STUN wait that
 // a blocked or throttled secondary server would otherwise cost every time.
-func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.Candidate, bool) {
+func (r *runner) gatherStunDual(ctx context.Context) (*link.Candidate, *link.Candidate, bool) {
 	if r.onStunGather != nil {
 		r.onStunGather(ctx)
 	}
@@ -864,7 +863,7 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 	var cached natCacheEntry
 	var hit bool
 	if cache != nil {
-		key = natCacheKey(ifaceFingerprint(), normPrimary, normSecondary)
+		key = natCacheKey(r.natFingerprint(), normPrimary, normSecondary)
 		cached, hit = cache.get(key, time.Now())
 	}
 

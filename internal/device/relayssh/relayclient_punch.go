@@ -7,7 +7,7 @@ import (
 	"sync"
 
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link"
 )
 
 // ── punch ───────────────────────────────────────────────────────────────────
@@ -20,12 +20,12 @@ import (
 // handle's Exchange. The exchange itself is issued over the connection's
 // multiplexed `signal` stream, falling back to a single-shot `punch <target>`
 // session on a relay that does not serve `signal`.
-func (c *RelayClient) StartPunch(ctx context.Context) (dial.RelayPunch, error) {
+func (c *RelayClient) StartPunch(ctx context.Context) (link.RelayPunch, error) {
 	sctx, cancel := context.WithCancel(ctx)
 	ap := &asyncPunch{cancel: cancel, ready: make(chan struct{})}
 	go func() {
 		_, err := c.connect(sctx)
-		var p dial.RelayPunch
+		var p link.RelayPunch
 		if err == nil {
 			p = &clientPunch{c: c, ctx: sctx}
 		}
@@ -50,7 +50,7 @@ type asyncPunch struct {
 	ready chan struct{}
 
 	mu       sync.Mutex
-	punch    dial.RelayPunch
+	punch    link.RelayPunch
 	err      error
 	closed   bool
 	finished bool
@@ -60,7 +60,7 @@ type asyncPunch struct {
 // waiting on it. When the handle was already closed while setup was still
 // running, the channel it produced is closed here, so an abandoned StartPunch
 // leaks no session.
-func (a *asyncPunch) finish(p dial.RelayPunch, err error) {
+func (a *asyncPunch) finish(p link.RelayPunch, err error) {
 	a.mu.Lock()
 	a.punch, a.err, a.finished = p, err, true
 	closeIt := a.closed && p != nil
@@ -71,16 +71,16 @@ func (a *asyncPunch) finish(p dial.RelayPunch, err error) {
 	close(a.ready)
 }
 
-func (a *asyncPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+func (a *asyncPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
 	<-a.ready
 	a.mu.Lock()
 	p, err, closed := a.punch, a.err, a.closed
 	a.mu.Unlock()
 	if err != nil {
-		return proto.PunchResp{}, err
+		return link.PunchResp{}, err
 	}
 	if closed || p == nil {
-		return proto.PunchResp{}, errPunchClosed
+		return link.PunchResp{}, errPunchClosed
 	}
 	return p.Exchange(req)
 }
@@ -114,25 +114,25 @@ type clientPunch struct {
 	ctx context.Context
 }
 
-func (p *clientPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+func (p *clientPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
 	// Bound each attempt: a relay that accepts the op and then never answers (a
 	// silent node or half-open TCP socket) must not pin the caller. Deriving
 	// the op timeout inside signalOp gives a retry on a freshly dialed
 	// connection its own budget while keeping caller p.ctx expiry distinct from
 	// an op timeout.
-	return withRelay(p.c, p.ctx, func(rc *relayConn) (proto.PunchResp, error) {
-		timeout := dial.PunchTimeout
+	return withRelay(p.c, p.ctx, func(rc *relayConn) (link.PunchResp, error) {
+		timeout := link.PunchTimeout
 		if p.c.cfg.punchTimeout > 0 {
 			timeout = p.c.cfg.punchTimeout
 		}
 		resp, err := p.c.signalOp(rc, p.ctx, timeout, proto.SignalOpPunch, p.c.cfg.Target, req)
 		if err != nil {
-			return proto.PunchResp{}, err
+			return link.PunchResp{}, err
 		}
 		if !resp.OK {
-			return proto.PunchResp{}, proto.NewSignalError(resp.Code, resp.Error)
+			return link.PunchResp{}, link.NewSignalError(resp.Code, resp.Error)
 		}
-		var out proto.PunchResp
+		var out link.PunchResp
 		if err := json.Unmarshal(resp.Payload, &out); err != nil {
 			return out, err
 		}

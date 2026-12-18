@@ -15,19 +15,20 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
 
 // Reason names why a Change was reported.
-type Reason string
+type Reason = link.NetChangeReason
 
 const (
 	// ReasonIface is a change in the local interface/address fingerprint (a
 	// Wi-Fi↔5G roam, a new subnet, a link coming up or going down).
-	ReasonIface Reason = "iface"
+	ReasonIface Reason = link.NetChangeIface
 	// ReasonWake is a wall-clock jump that the monotonic clock did not follow,
 	// i.e. the host slept and resumed.
-	ReasonWake Reason = "wake"
+	ReasonWake Reason = link.NetChangeWake
 )
 
 // DefaultInterval is how often the fingerprint and the clocks are sampled.
@@ -66,10 +67,7 @@ type Config struct {
 
 // Change is one detected network event. Fingerprint is the canonical local
 // interface/address fingerprint observed when the event was published.
-type Change struct {
-	Reason      Reason
-	Fingerprint string
-}
+type Change = link.NetChange
 
 // Watcher polls for network changes and sleep/wake and reports them on a
 // coalescing channel. Create it with New, drive it with Start, and release it

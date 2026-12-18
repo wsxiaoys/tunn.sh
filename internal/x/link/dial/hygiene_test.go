@@ -1,14 +1,9 @@
 package dial
 
 import (
-	"fmt"
-	"path/filepath"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/proto"
 )
 
 func TestBackoffJitterBoundsAndDeterminism(t *testing.T) {
@@ -82,100 +77,4 @@ func TestBackoffJitterBoundsAndDeterminism(t *testing.T) {
 			t.Fatalf("custom degradeBackoff = %v, want 29ms", d)
 		}
 	}
-}
-
-func TestCacheConcurrentWritesPreserveAllEntries(t *testing.T) {
-	t.Parallel()
-	const workers = 16
-
-	t.Run("peerCache", func(t *testing.T) {
-		t.Parallel()
-		path := filepath.Join(t.TempDir(), "peers.json")
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for i := 0; i < workers; i++ {
-			go func(i int) {
-				defer wg.Done()
-				c := &peerCache{path: path}
-				key := peerCacheKey("relay", fmt.Sprintf("node-%d", i))
-				c.put(key, peerCacheEntry{
-					Candidates: []proto.Candidate{{Type: "host", Host: "10.0.0.1", Port: 4000 + i}},
-					HostKey:    fmt.Sprintf("key-%d", i),
-				})
-			}(i)
-		}
-		wg.Wait()
-
-		c := &peerCache{path: path}
-		now := time.Now()
-		for i := 0; i < workers; i++ {
-			key := peerCacheKey("relay", fmt.Sprintf("node-%d", i))
-			e, ok := c.get(key, now)
-			if !ok {
-				t.Fatalf("missing peerCache entry for %q after concurrent puts", key)
-			}
-			if e.HostKey != fmt.Sprintf("key-%d", i) {
-				t.Fatalf("entry %q HostKey = %q, want %q", key, e.HostKey, fmt.Sprintf("key-%d", i))
-			}
-		}
-	})
-
-	t.Run("natCache", func(t *testing.T) {
-		t.Parallel()
-		path := filepath.Join(t.TempDir(), "nat.json")
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for i := 0; i < workers; i++ {
-			go func(i int) {
-				defer wg.Done()
-				c := &natCache{path: path}
-				key := natCacheKey(fmt.Sprintf("fp-%d", i), "p1", "p2")
-				c.put(key, natCacheCone)
-			}(i)
-		}
-		wg.Wait()
-
-		c := &natCache{path: path}
-		now := time.Now()
-		for i := 0; i < workers; i++ {
-			key := natCacheKey(fmt.Sprintf("fp-%d", i), "p1", "p2")
-			e, ok := c.get(key, now)
-			if !ok || e.Class != natCacheCone {
-				t.Fatalf("missing or wrong natCache entry for %q: (%+v, %v)", key, e, ok)
-			}
-		}
-	})
-
-	t.Run("ticketCache", func(t *testing.T) {
-		t.Parallel()
-		path := filepath.Join(t.TempDir(), "ticket.json")
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for i := 0; i < workers; i++ {
-			go func(i int) {
-				defer wg.Done()
-				k := fmt.Sprintf("node-key-%d", i)
-				c := &ticketCache{path: path, key: k}
-				c.save(ticketFile{
-					Entries: map[string]ticketEntry{
-						k: {Ticket: []byte(fmt.Sprintf("t-%d", i)), State: []byte(fmt.Sprintf("s-%d", i))},
-					},
-				})
-			}(i)
-		}
-		wg.Wait()
-
-		c := &ticketCache{path: path}
-		f := c.load()
-		for i := 0; i < workers; i++ {
-			k := fmt.Sprintf("node-key-%d", i)
-			e, ok := f.Entries[k]
-			if !ok {
-				t.Fatalf("missing ticketCache entry for %q after concurrent saves", k)
-			}
-			if string(e.Ticket) != fmt.Sprintf("t-%d", i) || string(e.State) != fmt.Sprintf("s-%d", i) {
-				t.Fatalf("entry %q = %+v, want t-%d/s-%d", k, e, i, i)
-			}
-		}
-	})
 }

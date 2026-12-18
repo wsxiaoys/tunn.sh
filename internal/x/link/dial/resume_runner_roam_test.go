@@ -7,12 +7,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/x/link"
 )
 
 // TestReasonIfaceRoamBeatsMigrateCooldown verifies that a genuine interface
-// change (netmon.ReasonIface) bypasses DefaultActiveMigrateCooldown and triggers
+// change (link.NetChangeIface) bypasses DefaultActiveMigrateCooldown and triggers
 // active QUIC connection migration even when lastDirectChange is within the 5s
 // cooldown window.
 func TestReasonIfaceRoamBeatsMigrateCooldown(t *testing.T) {
@@ -27,7 +26,7 @@ func TestReasonIfaceRoamBeatsMigrateCooldown(t *testing.T) {
 	h.clock.Advance(1 * time.Second)
 	h.fp.Store("post-roam")
 	select {
-	case h.netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
+	case h.netChanges <- link.NetChange{Reason: link.NetChangeIface}:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out sending ReasonIface change")
 	}
@@ -76,7 +75,7 @@ func TestRoamOnBothSourcesMigratesOnce(t *testing.T) {
 	h.clock.Advance(1 * time.Second)
 	h.fp.Store("post-roam")
 	select {
-	case h.netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
+	case h.netChanges <- link.NetChange{Reason: link.NetChangeIface}:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out sending ReasonIface change")
 	}
@@ -117,7 +116,7 @@ func TestRoamOnBothSourcesMigratesOnce(t *testing.T) {
 }
 
 // TestReasonIfaceRoamClearsHedgeHoldAcrossRoams verifies that a genuine
-// interface change (netmon.ReasonIface) resets hedgeStreak and hedgeHoldUntil
+// interface change (link.NetChangeIface) resets hedgeStreak and hedgeHoldUntil
 // so a hedged fallback caused by one roam is not counted against a subsequent
 // roam ~30s later.
 func TestReasonIfaceRoamClearsHedgeHoldAcrossRoams(t *testing.T) {
@@ -125,14 +124,14 @@ func TestReasonIfaceRoamClearsHedgeHoldAcrossRoams(t *testing.T) {
 	cl, _ := loopbackResumeClient(t)
 
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
-	netChanges := make(chan netmon.Change)
+	netChanges := make(chan link.NetChange)
 	netProbe := make(chan struct{})
 	subscribed := make(chan struct{})
 	var subOnce sync.Once
 	r := newPeerRelayRunner(t, Config{
 		Target: "x",
 		Probe:  netProbe,
-		Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+		Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
 			subOnce.Do(func() { close(subscribed) })
 			return netChanges, func() {}
 		},
@@ -164,7 +163,7 @@ func TestReasonIfaceRoamClearsHedgeHoldAcrossRoams(t *testing.T) {
 		r.pathCtrl.setDirectSince(clock.Now())
 
 		select {
-		case netChanges <- netmon.Change{Reason: netmon.ReasonIface}:
+		case netChanges <- link.NetChange{Reason: link.NetChangeIface}:
 		case <-time.After(2 * time.Second):
 			t.Fatalf("iteration %d: timed out sending ReasonIface", i+1)
 		}
@@ -218,7 +217,7 @@ func TestB6InvalidateNAT64OnNewEpoch(t *testing.T) {
 	// New-epoch roam: MUST invalidate NAT64.
 	r.handleRoamEvent(ctx, cl, roamEvent{
 		source: roamSourceNetmon,
-		kind:   netmon.ReasonIface,
+		kind:   link.NetChangeIface,
 		fp:     "cell-1",
 		at:     t0.Add(time.Second),
 	})
@@ -258,9 +257,9 @@ func TestB7ColdStartWindowRoamDetection(t *testing.T) {
 	handled := make(chan bool, 2)
 	r := newPeerRelayRunner(t, Config{
 		Target: "x",
-		Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+		Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
 			subscribed.Store(true)
-			return make(chan netmon.Change), func() {}
+			return make(chan link.NetChange), func() {}
 		},
 		onRoamHandled: func() {
 			handled <- subscribed.Load()

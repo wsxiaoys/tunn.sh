@@ -15,7 +15,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -26,9 +25,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/netmon"
-	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/natlab"
 	"tunn.sh/internal/x/link/resume"
 	"tunn.sh/internal/x/stun"
@@ -39,8 +36,8 @@ import (
 func natAddr(ap netip.AddrPort) *net.UDPAddr { return net.UDPAddrFromAddrPort(ap) }
 
 // candOf builds a punch candidate for a virtual endpoint address.
-func candOf(kind string, ap netip.AddrPort) proto.Candidate {
-	return proto.Candidate{Type: kind, Host: ap.Addr().String(), Port: int(ap.Port())}
+func candOf(kind string, ap netip.AddrPort) link.Candidate {
+	return link.Candidate{Type: kind, Host: ap.Addr().String(), Port: int(ap.Port())}
 }
 
 // natStunServers registers two public STUN responders on w and returns their
@@ -82,7 +79,6 @@ func TestWANPunchThroughConeNATs(t *testing.T) {
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		CacheDir:    t.TempDir(),
 		StunPrimary: primary, StunSecondary: secondary,
 		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
 		Stdin: strings.NewReader("wan\n"), Stdout: &out, Log: io.Discard,
@@ -91,7 +87,7 @@ func TestWANPunchThroughConeNATs(t *testing.T) {
 			return peer{
 				wan:     true,
 				hostPub: key.Public().(ed25519.PublicKey),
-				cands:   []proto.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+				cands:   []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
 			}, nil
 		},
 		startRelayFn: func(context.Context, chan<- *winner) {},
@@ -130,7 +126,7 @@ func TestGatherStunConeVsSymmetric(t *testing.T) {
 		t.Fatalf("cone NAT srflx = %+v, want a candidate", srflx)
 	}
 	for _, c := range coneRunner.callerCandidates(srflx, nil) {
-		if c.Type == proto.CandidateSRFLXAlt {
+		if c.Type == link.CandidateSRFLXAlt {
 			t.Fatalf("cone NAT unexpectedly advertised %+v", c)
 		}
 	}
@@ -147,13 +143,13 @@ func TestGatherStunConeVsSymmetric(t *testing.T) {
 	}
 	var sawAlt bool
 	for _, c := range symRunner.callerCandidates(srflx2, nil) {
-		if c.Type == proto.CandidateSRFLXAlt && c.Host == srflx2.Host && c.Port != srflx2.Port {
+		if c.Type == link.CandidateSRFLXAlt && c.Host == srflx2.Host && c.Port != srflx2.Port {
 			sawAlt = true
 		}
 	}
 	if !sawAlt {
 		t.Fatalf("symmetric NAT callerCandidates = %+v, want %q companion on host %s with port != %d",
-			symRunner.callerCandidates(srflx2, nil), proto.CandidateSRFLXAlt, srflx2.Host, srflx2.Port)
+			symRunner.callerCandidates(srflx2, nil), link.CandidateSRFLXAlt, srflx2.Host, srflx2.Port)
 	}
 }
 
@@ -172,15 +168,15 @@ func TestSymmetricNATFallsBackToRelay(t *testing.T) {
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		CacheDir: t.TempDir(), StunPrimary: "off",
-		HeadStart: 50 * time.Millisecond,
-		Stdin:     strings.NewReader("relay\n"), Stdout: &out, Log: io.Discard,
+		StunPrimary: "off",
+		HeadStart:   50 * time.Millisecond,
+		Stdin:       strings.NewReader("relay\n"), Stdout: &out, Log: io.Discard,
 		newSocket: func() (net.PacketConn, error) { return callerEP, nil },
 		learnPeer: func(context.Context) (peer, error) {
 			// The symmetric classification leaves wan=false: no WAN punch.
 			return peer{
 				hostPub: key.Public().(ed25519.PublicKey),
-				cands:   []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
+				cands:   []link.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
 			}, nil
 		},
 		startRelayFn: func(_ context.Context, ch chan<- *winner) {
@@ -261,15 +257,15 @@ func TestResumeOverImpairedWAN(t *testing.T) {
 	go func() {
 		done <- Run(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			Stdin: pr, Stdout: out, Log: io.Discard,
+			StunPrimary: "off",
+			Stdin:       pr, Stdout: out, Log: io.Discard,
 			HeadStart: 3 * time.Second,
 			newSocket: newCallerSocket,
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{
 					resume:  true,
 					hostPub: key.Public().(ed25519.PublicKey),
-					cands:   []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
+					cands:   []link.Candidate{candOf("host", nodeEP.PublicAddr())},
 				}, nil
 			},
 			startRelayFn: func(context.Context, chan<- *winner) {},
@@ -352,8 +348,7 @@ func TestResumeOverImpairedWAN(t *testing.T) {
 // upgrade probe races the node's direct candidate — a real QUIC handshake over
 // natlab — wins, and swaps the live session onto it without dropping bytes.
 func TestUpgradeToDirectOverWAN(t *testing.T) {
-	t.Setenv("TUNN_PEER_RELAY", "0")
-	cacheDir := t.TempDir()
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		w := natlab.New(9)
 		key := testHostKey(t)
@@ -387,12 +382,12 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 		go func() {
 			done <- Run(ctx, Config{
 				Relay: "relay", Target: "gpu.tunn", Port: "22",
-				CacheDir: cacheDir, StunPrimary: "off",
+				StunPrimary: "off", DisablePeerRelay: true,
 				Stdin: pr, Stdout: out, Log: io.Discard,
 				HeadStart:     500 * time.Millisecond,
 				UpgradeDelay:  150 * time.Millisecond,
 				UpgradeWindow: 3 * time.Second,
-				OnRoute: func(rt Route) {
+				OnRoute: func(rt link.Route) {
 					mu.Lock()
 					kinds = append(kinds, rt.Kind)
 					mu.Unlock()
@@ -408,7 +403,7 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 					return peer{
 						resume:  true,
 						hostPub: key.Public().(ed25519.PublicKey),
-						cands:   []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
+						cands:   []link.Candidate{candOf("host", nodeEP.PublicAddr())},
 					}, nil
 				},
 				startRelayFn: func(_ context.Context, ch chan<- *winner) {
@@ -495,11 +490,10 @@ func TestDualStackIPv6DialRunWANKindAndRTT(t *testing.T) {
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		CacheDir:    t.TempDir(),
 		StunPrimary: primary, StunSecondary: secondary,
 		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
 		Stdin: strings.NewReader("v6wan\n"), Stdout: &out, Log: io.Discard,
-		OnRoute: func(rt Route) {
+		OnRoute: func(rt link.Route) {
 			mu.Lock()
 			routeKinds = append(routeKinds, rt.Kind)
 			mu.Unlock()
@@ -510,7 +504,7 @@ func TestDualStackIPv6DialRunWANKindAndRTT(t *testing.T) {
 			return peer{
 				wan:     false, // IPv4 symmetric NAT disables IPv4 srflx punching
 				hostPub: key.Public().(ed25519.PublicKey),
-				cands: []proto.Candidate{
+				cands: []link.Candidate{
 					candOf("host", nodeEP.PrivateAddr()),
 					candOf("host", nodeV6),
 				},
@@ -601,12 +595,11 @@ func TestDualStackIPv6STUNAndBidirectionalFirewallPunch(t *testing.T) {
 	defer cancel2()
 	err := Run(ctx2, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		CacheDir:    t.TempDir(),
 		StunPrimary: v4Stun.String(), StunSecondary: v6Stun.String(),
 		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
 		Stdin: strings.NewReader("fw6\n"), Stdout: &out, Log: io.Discard,
 		hasPublicV6: func() bool { return true },
-		OnRoute: func(rt Route) {
+		OnRoute: func(rt link.Route) {
 			mu.Lock()
 			routeKinds = append(routeKinds, rt.Kind)
 			mu.Unlock()
@@ -616,7 +609,7 @@ func TestDualStackIPv6STUNAndBidirectionalFirewallPunch(t *testing.T) {
 			return peer{
 				wan:     false,
 				hostPub: key.Public().(ed25519.PublicKey),
-				cands:   []proto.Candidate{candOf("srflx", nodeV6)},
+				cands:   []link.Candidate{candOf("srflx", nodeV6)},
 			}, nil
 		},
 		startRelayFn: func(context.Context, chan<- *winner) {},
@@ -641,7 +634,7 @@ func TestDualStackIPv6STUNAndBidirectionalFirewallPunch(t *testing.T) {
 // seamlessly swaps the live resumed session onto "direct-wan" without waiting
 // for the background upgrade loop.
 func TestRelayFirstIPv6Carryover(t *testing.T) {
-	t.Setenv("TUNN_PEER_RELAY", "0")
+	t.Parallel()
 	w := natlab.New(45)
 	key := testHostKey(t)
 
@@ -679,13 +672,13 @@ func TestRelayFirstIPv6Carryover(t *testing.T) {
 	go func() {
 		done <- Run(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir: t.TempDir(), StunPrimary: "off",
+			StunPrimary: "off", DisablePeerRelay: true,
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart:          50 * time.Millisecond,
 			CarryoverTimeout:   3 * time.Second,
 			CarryoverSwapDelay: -1, // swap immediately once Ready + carry settles
 			UpgradeDelay:       30 * time.Second,
-			OnRoute: func(rt Route) {
+			OnRoute: func(rt link.Route) {
 				mu.Lock()
 				routeKinds = append(routeKinds, rt.Kind)
 				mu.Unlock()
@@ -703,7 +696,7 @@ func TestRelayFirstIPv6Carryover(t *testing.T) {
 					wan:     false, // IPv4 symmetric NAT disables IPv4 srflx punching
 					resume:  true,
 					hostPub: key.Public().(ed25519.PublicKey),
-					cands: []proto.Candidate{
+					cands: []link.Candidate{
 						candOf("host", nodeEP.PrivateAddr()),
 						candOf("host", nodeV6),
 					},
@@ -783,15 +776,15 @@ func TestNatlabNATPortDriftAndHighLoss(t *testing.T) {
 	go func() {
 		done <- Run(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir: t.TempDir(), StunPrimary: "off",
-			HeadStart: 200 * time.Millisecond,
-			Stdin:     pr, Stdout: out, Log: io.Discard,
+			StunPrimary: "off",
+			HeadStart:   200 * time.Millisecond,
+			Stdin:       pr, Stdout: out, Log: io.Discard,
 			newSocket: func() (net.PacketConn, error) { return callerEP, nil },
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{
 					resume:  true,
 					hostPub: key.Public().(ed25519.PublicKey),
-					cands:   []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
+					cands:   []link.Candidate{candOf("host", nodeEP.PublicAddr())},
 				}, nil
 			},
 			startRelayFn: func(context.Context, chan<- *winner) {},
@@ -895,11 +888,11 @@ func TestNatlabActiveMigrateMultiRoam(t *testing.T) {
 	go func() {
 		done <- Run(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir: t.TempDir(), StunPrimary: "off",
+			StunPrimary:           "off",
 			HeadStart:             200 * time.Millisecond,
 			ActiveMigrateCooldown: -1,
 			Probe:                 probeCh,
-			Subscribe: func(context.Context) (<-chan netmon.Change, func()) {
+			Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
 				subOnce.Do(func() { close(subscribed) })
 				return nil, func() {}
 			},
@@ -917,7 +910,7 @@ func TestNatlabActiveMigrateMultiRoam(t *testing.T) {
 				return peer{
 					resume:  true,
 					hostPub: key.Public().(ed25519.PublicKey),
-					cands:   []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
+					cands:   []link.Candidate{candOf("host", nodeEP.PublicAddr())},
 				}, nil
 			},
 			startRelayFn: func(context.Context, chan<- *winner) {},
@@ -1002,12 +995,12 @@ func stunRunnerOn(t *testing.T, ep *natlab.Endpoint, primary, secondary string) 
 // the real runner.learnPeer (including dual-STUN gatherStun, peerCache, and
 // warm/early punch paths) over natlab without shelling out to ssh.
 type natlabRelayTransport struct {
-	punchFn     func(req proto.PunchReq) (proto.PunchResp, error)
-	relayFn     func(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error)
+	punchFn     func(req link.PunchReq) (link.PunchResp, error)
+	relayFn     func(ctx context.Context, req link.RelayReq) (link.RelayResp, error)
 	dialRelayFn func(ctx context.Context) (duplex, error)
 }
 
-func (n *natlabRelayTransport) StartPunch(context.Context) (RelayPunch, error) {
+func (n *natlabRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
 	return natlabRelayPunch{fn: n.punchFn}, nil
 }
 
@@ -1018,18 +1011,18 @@ func (n *natlabRelayTransport) DialRelay(ctx context.Context) (duplex, error) {
 	return nil, errors.New("natlab: relay disabled")
 }
 
-func (n *natlabRelayTransport) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+func (n *natlabRelayTransport) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
 	if n.relayFn != nil {
 		return n.relayFn(ctx, req)
 	}
-	return proto.RelayResp{Error: "no peer relay"}, nil
+	return link.RelayResp{Error: "no peer relay"}, nil
 }
 
 type natlabRelayPunch struct {
-	fn func(req proto.PunchReq) (proto.PunchResp, error)
+	fn func(req link.PunchReq) (link.PunchResp, error)
 }
 
-func (p natlabRelayPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+func (p natlabRelayPunch) Exchange(req link.PunchReq) (link.PunchResp, error) {
 	return p.fn(req)
 }
 
@@ -1047,7 +1040,7 @@ func startNatlabEarlySim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byt
 	}
 	v3 := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{link.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 	}
 	v3.SetSessionTicketKeys([][32]byte{ticketKey})
@@ -1055,12 +1048,12 @@ func startNatlabEarlySim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byt
 	ln, err := tr.ListenEarly(&tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{proto.DirectALPN3},
+		NextProtos:   []string{link.DirectALPN3},
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 			if !hasALPN3(h.SupportedProtos) {
 				return nil, errors.New("sim: unsupported ALPN")
 			}
-			tok, _, ok := proto.ParseDirectSNI(h.ServerName)
+			tok, _, ok := link.ParseDirectSNI(h.ServerName)
 			if !ok || tok == "" {
 				return nil, errors.New("sim: no punch token in SNI")
 			}
@@ -1091,9 +1084,7 @@ func startNatlabEarlySim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byt
 // Track B punches Cone↔Cone and carryoverSwap seamlessly upgrades the live
 // resume session to "direct-wan" with zero dropped bytes and 1 server session.
 func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
-	t.Setenv("TUNN_UPGRADE", "1")
-	t.Setenv("TUNN_RELAY_FIRST", "1")
-	t.Setenv("TUNN_PEER_RELAY", "0")
+	t.Parallel()
 
 	w := natlab.New(51)
 	primary, secondary := natStunServers(w)
@@ -1131,17 +1122,17 @@ func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
 	)
 
 	tr := &natlabRelayTransport{
-		punchFn: func(req proto.PunchReq) (proto.PunchResp, error) {
+		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
 			for _, c := range req.Candidates {
 				if c.Type == "srflx" {
 					stunSeen.Store(true)
 				}
 			}
-			return proto.PunchResp{
+			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyLine,
 				Resume:     true,
-				Candidates: []proto.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+				Candidates: []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
 			}, nil
 		},
 	}
@@ -1154,9 +1145,9 @@ func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
 	go func() {
 		done <- Run(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir:           t.TempDir(),
 			StunPrimary:        primary,
 			StunSecondary:      secondary,
+			DisablePeerRelay:   true,
 			HeadStart:          50 * time.Millisecond,
 			WanWindow:          3 * time.Second,
 			CarryoverTimeout:   5 * time.Second,
@@ -1166,7 +1157,7 @@ func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
 			Stdin:              pr,
 			Stdout:             out,
 			Log:                io.Discard,
-			OnRoute: func(rt Route) {
+			OnRoute: func(rt link.Route) {
 				rtMu.Lock()
 				routes = append(routes, rt.Kind)
 				rtMu.Unlock()
@@ -1240,11 +1231,7 @@ func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
 // 400ms RTT, far exceeding DirectRTTMargin=50ms), rejects it in favor of the
 // fast 0ms relay, stays on "relay", and keeps echoing cleanly.
 func TestNatlabAcceptUpgradeRejectsSlowDirect(t *testing.T) {
-	t.Setenv("TUNN_UPGRADE", "1")
-	t.Setenv("TUNN_PEER_RELAY", "0")
-	t.Setenv("TUNN_RELAY_FIRST", "0")
-	t.Setenv("TUNN_DEBUG", "1")
-	cacheDir := t.TempDir()
+	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		w := natlab.New(52)
@@ -1284,16 +1271,18 @@ func TestNatlabAcceptUpgradeRejectsSlowDirect(t *testing.T) {
 		go func() {
 			done <- Run(ctx, Config{
 				Relay: "relay", Target: "gpu.tunn", Port: "22",
-				CacheDir:       cacheDir,
-				StunPrimary:    "off",
-				HeadStart:      50 * time.Millisecond,
-				UpgradeDelay:   150 * time.Millisecond,
-				UpgradeWindow:  3 * time.Second,
-				UpgradeBackoff: []time.Duration{2 * time.Second},
-				Stdin:          pr,
-				Stdout:         out,
-				Log:            &logBuf,
-				OnRoute: func(rt Route) {
+				StunPrimary:       "off",
+				DisablePeerRelay:  true,
+				DisableRelayFirst: true,
+				Debug:             true,
+				HeadStart:         50 * time.Millisecond,
+				UpgradeDelay:      150 * time.Millisecond,
+				UpgradeWindow:     3 * time.Second,
+				UpgradeBackoff:    []time.Duration{2 * time.Second},
+				Stdin:             pr,
+				Stdout:            out,
+				Log:               &logBuf,
+				OnRoute: func(rt link.Route) {
 					rtMu.Lock()
 					routes = append(routes, rt.Kind)
 					rtMu.Unlock()
@@ -1303,7 +1292,7 @@ func TestNatlabAcceptUpgradeRejectsSlowDirect(t *testing.T) {
 					return peer{
 						resume:  true,
 						hostPub: key.Public().(ed25519.PublicKey),
-						cands:   []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
+						cands:   []link.Candidate{candOf("host", nodeEP.PublicAddr())},
 					}, nil
 				},
 				startRelayFn: func(_ context.Context, ch chan<- *winner) {
@@ -1422,7 +1411,6 @@ func TestNatlabAsymmetricOnewayBlackhole(t *testing.T) {
 			go func() {
 				done <- Run(ctx, Config{
 					Relay: "relay", Target: "gpu.tunn", Port: "22",
-					CacheDir:              t.TempDir(),
 					StunPrimary:           "off",
 					HeadStart:             150 * time.Millisecond,
 					UpgradeDelay:          30 * time.Second,
@@ -1432,7 +1420,7 @@ func TestNatlabAsymmetricOnewayBlackhole(t *testing.T) {
 					Stdin:                 pr,
 					Stdout:                out,
 					Log:                   io.Discard,
-					OnRoute: func(rt Route) {
+					OnRoute: func(rt link.Route) {
 						rtMu.Lock()
 						routes = append(routes, rt.Kind)
 						rtMu.Unlock()
@@ -1448,7 +1436,7 @@ func TestNatlabAsymmetricOnewayBlackhole(t *testing.T) {
 						return peer{
 							resume:  true,
 							hostPub: key.Public().(ed25519.PublicKey),
-							cands:   []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
+							cands:   []link.Candidate{candOf("host", nodeEP.PublicAddr())},
 						}, nil
 					},
 					startRelayFn: func(rctx context.Context, ch chan<- *winner) {
@@ -1576,7 +1564,6 @@ func TestNatlabRapidFlapBlackholeStorm(t *testing.T) {
 	go func() {
 		done <- Run(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir:              t.TempDir(),
 			StunPrimary:           "off",
 			HeadStart:             200 * time.Millisecond,
 			ActiveMigrateTimeout:  200 * time.Millisecond,
@@ -1590,7 +1577,7 @@ func TestNatlabRapidFlapBlackholeStorm(t *testing.T) {
 				return peer{
 					resume:  true,
 					hostPub: key.Public().(ed25519.PublicKey),
-					cands:   []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
+					cands:   []link.Candidate{candOf("host", nodeEP.PublicAddr())},
 				}, nil
 			},
 			startRelayFn: func(context.Context, chan<- *winner) {},
@@ -1641,9 +1628,7 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 	pub := key.Public().(ed25519.PublicKey)
 	hostKeyLine := authKeyLine(t, key)
 
-	cacheDir := t.TempDir()
-	peerCachePath := filepath.Join(cacheDir, "peers.json")
-	ticketCachePath := filepath.Join(cacheDir, "ticket.json")
+	cacheStore := newMemCacheStore()
 
 	// ── Run 1: populate peerCache and 0-RTT ticketCache against nodeEP1 ──────
 	nodeEP1 := w.Add("node-1", natlab.Public)
@@ -1655,11 +1640,11 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 	sim1 := startNatlabEarlySim(t, key, ticketKey1, nodeEP1, echoBackend)
 
 	tr1 := &natlabRelayTransport{
-		punchFn: func(proto.PunchReq) (proto.PunchResp, error) {
-			return proto.PunchResp{
+		punchFn: func(link.PunchReq) (link.PunchResp, error) {
+			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyLine,
-				Candidates: []proto.Candidate{candOf("host", nodeEP1.PublicAddr())},
+				Candidates: []link.Candidate{candOf("host", nodeEP1.PublicAddr())},
 			}, nil
 		},
 	}
@@ -1672,17 +1657,15 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 	go func() {
 		done1 <- Run(ctx1, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir:        cacheDir,
-			PeerCachePath:   peerCachePath,
-			TicketCachePath: ticketCachePath,
-			StunPrimary:     "off",
-			HeadStart:       500 * time.Millisecond,
-			RelayTransport:  tr1,
-			Stdin:           pr1,
-			Stdout:          out1,
-			Log:             io.Discard,
-			newSocket:       func() (net.PacketConn, error) { return callerEP1, nil },
-			startRelayFn:    func(context.Context, chan<- *winner) {},
+			Cache:          cacheStore,
+			StunPrimary:    "off",
+			HeadStart:      500 * time.Millisecond,
+			RelayTransport: tr1,
+			Stdin:          pr1,
+			Stdout:         out1,
+			Log:            io.Discard,
+			newSocket:      func() (net.PacketConn, error) { return callerEP1, nil },
+			startRelayFn:   func(context.Context, chan<- *winner) {},
 		})
 	}()
 
@@ -1694,7 +1677,7 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 	}
 
 	// Wait for the server's post-handshake NewSessionTicket to land in ticketCache.
-	tc := &ticketCache{path: ticketCachePath, key: ticketCacheKey(pub)}
+	tc := &ticketCache{store: cacheStore, key: ticketCacheKey(pub)}
 	eventually(t, 5*time.Second, "Run 1 populating ticketCache", tc.hasTicket)
 	_ = pw1.Close()
 	if err := <-done1; err != nil {
@@ -1702,7 +1685,7 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 	}
 
 	// Verify peerCache was populated with nodeEP1's address.
-	pc := &peerCache{path: peerCachePath}
+	pc := &peerCache{store: cacheStore}
 	ent1, ok := pc.get(peerCacheKey("relay", "gpu.tunn"), time.Now())
 	if !ok || len(ent1.Candidates) == 0 || ent1.Candidates[0].Host != nodeEP1.PublicAddr().Addr().String() {
 		t.Fatalf("peerCache after Run 1 = (%+v, %v), want nodeEP1 %s", ent1, ok, nodeEP1.PublicAddr())
@@ -1722,11 +1705,11 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 	_ = startNatlabEarlySim(t, key, ticketKey2, nodeEP2, echoBackend)
 
 	tr2 := &natlabRelayTransport{
-		punchFn: func(proto.PunchReq) (proto.PunchResp, error) {
-			return proto.PunchResp{
+		punchFn: func(link.PunchReq) (link.PunchResp, error) {
+			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyLine,
-				Candidates: []proto.Candidate{candOf("host", nodeEP2.PublicAddr())},
+				Candidates: []link.Candidate{candOf("host", nodeEP2.PublicAddr())},
 			}, nil
 		},
 	}
@@ -1738,17 +1721,15 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 	defer cancel2()
 	err := Run(ctx2, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		CacheDir:        cacheDir,
-		PeerCachePath:   peerCachePath,
-		TicketCachePath: ticketCachePath,
-		StunPrimary:     "off",
-		HeadStart:       500 * time.Millisecond,
-		RelayTransport:  tr2,
-		Stdin:           strings.NewReader("session-2\n"),
-		Stdout:          &out2,
-		Log:             io.Discard,
-		newSocket:       func() (net.PacketConn, error) { return callerEP2, nil },
-		startRelayFn:    func(context.Context, chan<- *winner) {},
+		Cache:          cacheStore,
+		StunPrimary:    "off",
+		HeadStart:      500 * time.Millisecond,
+		RelayTransport: tr2,
+		Stdin:          strings.NewReader("session-2\n"),
+		Stdout:         &out2,
+		Log:            io.Discard,
+		newSocket:      func() (net.PacketConn, error) { return callerEP2, nil },
+		startRelayFn:   func(context.Context, chan<- *winner) {},
 	})
 	elapsed := time.Since(start)
 	if err != nil {
@@ -1778,6 +1759,7 @@ type directFallbackOpts struct {
 	relayDelay           time.Duration
 	countRelayCallsOnly  bool
 	trackFirstEPClose    bool
+	disablePeerRelay     bool
 }
 
 type directFallbackHarness struct {
@@ -1872,9 +1854,9 @@ func newDirectFallbackHarness(t *testing.T, opts directFallbackOpts) *directFall
 	go func() {
 		h.done <- Run(ctx, Config{
 			Relay: relay, Target: "gpu.tunn", Port: "22",
-			CacheDir:              t.TempDir(),
 			StunPrimary:           primary,
 			StunSecondary:         secondary,
+			DisablePeerRelay:      opts.disablePeerRelay,
 			HeadStart:             150 * time.Millisecond,
 			WanWindow:             opts.wanWindow,
 			UpgradeDelay:          30 * time.Second,
@@ -1884,7 +1866,7 @@ func newDirectFallbackHarness(t *testing.T, opts directFallbackOpts) *directFall
 			Stdin:                 pr,
 			Stdout:                h.out,
 			Log:                   io.Discard,
-			OnRoute: func(rt Route) {
+			OnRoute: func(rt link.Route) {
 				h.rtMu.Lock()
 				h.routes = append(h.routes, rt.Kind)
 				h.rtMu.Unlock()
@@ -1901,7 +1883,7 @@ func newDirectFallbackHarness(t *testing.T, opts directFallbackOpts) *directFall
 					wan:     true,
 					resume:  true,
 					hostPub: key.Public().(ed25519.PublicKey),
-					cands:   []proto.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+					cands:   []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
 				}, nil
 			},
 			startRelayFn: func(rctx context.Context, ch chan<- *winner) {
@@ -1979,13 +1961,14 @@ func (h *directFallbackHarness) stop() {
 // liveness probe and fails over to the relay far faster than DeadTimeout (15s)
 // with zero byte loss, zero duplication, and the same server session reattached.
 func TestNatlabWriteTriggeredProbeSilentBlackhole(t *testing.T) {
-	t.Setenv("TUNN_PEER_RELAY", "0")
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := newDirectFallbackHarness(t, directFallbackOpts{
 			seed:                 57,
 			relay:                "relay",
 			impairment:           degradeCleanImpairment,
 			activeMigrateTimeout: 200 * time.Millisecond,
+			disablePeerRelay:     true,
 		})
 		defer h.stop()
 
@@ -2142,7 +2125,7 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 		_ = nodeEP.Close()
 	})
 
-	var relayFn func(context.Context, proto.RelayReq) (proto.RelayResp, error)
+	var relayFn func(context.Context, link.RelayReq) (link.RelayResp, error)
 	if opts.withPeerRelay {
 		prKey := testHostKey(t)
 		prHostKeyLine := authKeyLine(t, prKey)
@@ -2153,19 +2136,19 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 			_ = mgr.Serve(softClose{c})
 		})
 		h.prEP = prEP
-		relayFn = func(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+		relayFn = func(context.Context, link.RelayReq) (link.RelayResp, error) {
 			if !h.ready.Load() {
-				return proto.RelayResp{Error: "no peer relay"}, nil
+				return link.RelayResp{Error: "no peer relay"}, nil
 			}
-			return proto.RelayResp{
+			return link.RelayResp{
 				OK: true,
-				Relays: []proto.RelayOffer{{
+				Relays: []link.RelayOffer{{
 					Name:          "pr-clean",
 					VNI:           501,
 					Token:         "bind-pr",
 					TargetHostKey: prHostKeyLine,
 					PunchToken:    "tok-pr",
-					Candidates:    []proto.Candidate{candOf("host", prEP.PublicAddr()), candOf("srflx", prEP.PublicAddr())},
+					Candidates:    []link.Candidate{candOf("host", prEP.PublicAddr()), candOf("srflx", prEP.PublicAddr())},
 				}},
 			}, nil
 		}
@@ -2176,7 +2159,7 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 		sprayed = map[string]bool{callerCand.String(): true}
 	)
 	tr := &natlabRelayTransport{
-		punchFn: func(req proto.PunchReq) (proto.PunchResp, error) {
+		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
 			var newAddrs []*net.UDPAddr
 			sprayMu.Lock()
 			for _, c := range req.Candidates {
@@ -2194,11 +2177,11 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 			if len(newAddrs) > 0 {
 				go sim.spray(newAddrs)
 			}
-			return proto.PunchResp{
+			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyLine,
 				Resume:     true,
-				Candidates: []proto.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+				Candidates: []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
 			}, nil
 		},
 		relayFn: relayFn,
@@ -2246,7 +2229,6 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 	go func() {
 		err := Run(ctx, Config{
 			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			CacheDir:            t.TempDir(),
 			StunPrimary:         primary,
 			StunSecondary:       secondary,
 			HeadStart:           50 * time.Millisecond,
@@ -2261,7 +2243,7 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 			Stdin:               pr,
 			Stdout:              h.out,
 			Log:                 &h.logBuf,
-			OnRoute: func(rt Route) {
+			OnRoute: func(rt link.Route) {
 				h.recordEvent(fmt.Sprintf("route %s rtt=%s", rt.Kind, rt.RTT))
 				h.rtMu.Lock()
 				if len(h.routeKinds) == 0 || h.routeKinds[len(h.routeKinds)-1] != rt.Kind {
@@ -2279,7 +2261,7 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 					h.downs.Add(1)
 				}
 			},
-			OnReconnect: func(st ReconnectStatus) {
+			OnReconnect: func(st link.ReconnectStatus) {
 				h.recordEvent(fmt.Sprintf("reconnect phase=%q attempt=%d err=%q", st.Phase, st.Attempt, st.LastErr))
 			},
 			newSocket: newSocketFn,
@@ -2945,15 +2927,15 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 
 	var (
 		punchMu    sync.Mutex
-		punchCands []proto.Candidate
+		punchCands []link.Candidate
 		routeMu    sync.Mutex
 		gotRoute   string
 	)
 
 	tr := &natlabRelayTransport{
-		punchFn: func(req proto.PunchReq) (proto.PunchResp, error) {
+		punchFn: func(req link.PunchReq) (link.PunchResp, error) {
 			punchMu.Lock()
-			punchCands = append([]proto.Candidate(nil), req.Candidates...)
+			punchCands = append([]link.Candidate(nil), req.Candidates...)
 			punchMu.Unlock()
 
 			// Mirror the node's servePunch spray: spray any advertised srflx
@@ -2961,8 +2943,8 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 			// expand a bounded window around p2 + (p2 - p1).
 			var (
 				addrs   []*net.UDPAddr
-				primary *proto.Candidate
-				alt     *proto.Candidate
+				primary *link.Candidate
+				alt     *link.Candidate
 			)
 			for i := range req.Candidates {
 				c := &req.Candidates[i]
@@ -2992,10 +2974,10 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 				go sim.spray(addrs)
 			}
 
-			return proto.PunchResp{
+			return link.PunchResp{
 				OK:         true,
 				HostKey:    hostKeyLine,
-				Candidates: []proto.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+				Candidates: []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
 			}, nil
 		},
 	}
@@ -3005,7 +2987,6 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 	defer cancel()
 	err = Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		CacheDir:       t.TempDir(),
 		StunPrimary:    primary,
 		StunSecondary:  secondary,
 		HeadStart:      50 * time.Millisecond,
@@ -3014,7 +2995,7 @@ func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
 		Stdin:          strings.NewReader("sym-stride\n"),
 		Stdout:         &out,
 		Log:            io.Discard,
-		OnRoute: func(rt Route) {
+		OnRoute: func(rt link.Route) {
 			routeMu.Lock()
 			gotRoute = rt.Kind
 			routeMu.Unlock()
@@ -3100,11 +3081,10 @@ func TestNatlabQUIC0RTTFirstEchoSingleRTT(t *testing.T) {
 		})
 		defer sim.close()
 
-		cachePath := filepath.Join(t.TempDir(), "ticket.json")
 		r := &runner{
 			cfg: Config{
-				Log:             io.Discard,
-				TicketCachePath: cachePath,
+				Log:   io.Discard,
+				Cache: newMemCacheStore(),
 			},
 			udpTransport: udpTransport{
 				udpClosed: make(chan struct{}),
@@ -3357,7 +3337,7 @@ func (c *closeTrackPacketConn) Close() error {
 //  4. Unblocks UDP on natlab.WAN and verifies the session upgrades back to
 //     direct QUIC with zero lost bytes.
 func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
-	t.Setenv("TUNN_PEER_RELAY", "0")
+	t.Parallel()
 
 	w := natlab.New(88)
 	primary, secondary := natStunServers(w)
@@ -3405,11 +3385,11 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 	// roaming to :443 WS.
 	refuseDirect.Store(true)
 
-	punchResp := proto.PunchResp{
+	punchResp := link.PunchResp{
 		OK:         true,
 		Resume:     true,
 		HostKey:    hostKeyLine,
-		Candidates: []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
+		Candidates: []link.Candidate{candOf("host", nodeEP.PublicAddr())},
 	}
 	rc := &roam443FakeTransport{
 		punchResp:    punchResp,
@@ -3441,9 +3421,9 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 			Relay:                 "relay.example:22",
 			Target:                "gpu.tunn",
 			Port:                  "22",
-			CacheDir:              t.TempDir(),
 			StunPrimary:           primary,
 			StunSecondary:         secondary,
+			DisablePeerRelay:      true,
 			Stdin:                 pr,
 			Stdout:                out,
 			Log:                   io.Discard,
@@ -3455,7 +3435,7 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 			RelayTransport:        rc,
 			Probe:                 probeCh,
 			newSocket:             newCallerSocket,
-			OnRoute: func(rt Route) {
+			OnRoute: func(rt link.Route) {
 				routeMu.Lock()
 				routes = append(routes, rt.Kind)
 				routeMu.Unlock()
@@ -3559,7 +3539,7 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 // roam443FakeTransport is a local :22/:443 RelayTransport fake for
 // TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack.
 type roam443FakeTransport struct {
-	punchResp     proto.PunchResp
+	punchResp     link.PunchResp
 	refuseDirect  *atomic.Bool
 	block22       *atomic.Bool
 	wsHits        *atomic.Int32
@@ -3585,12 +3565,12 @@ func (f *roam443FakeTransport) sever22() {
 	}
 }
 
-type roamStaticPunch struct{ resp proto.PunchResp }
+type roamStaticPunch struct{ resp link.PunchResp }
 
-func (p roamStaticPunch) Exchange(proto.PunchReq) (proto.PunchResp, error) { return p.resp, nil }
-func (p roamStaticPunch) Close() error                                     { return nil }
+func (p roamStaticPunch) Exchange(link.PunchReq) (link.PunchResp, error) { return p.resp, nil }
+func (p roamStaticPunch) Close() error                                   { return nil }
 
-func (f *roam443FakeTransport) StartPunch(ctx context.Context) (RelayPunch, error) {
+func (f *roam443FakeTransport) StartPunch(ctx context.Context) (link.RelayPunch, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -3622,6 +3602,6 @@ func (f *roam443FakeTransport) DialRelay(ctx context.Context) (duplex, error) {
 	return pipeDuplexResume{clientSide}, nil
 }
 
-func (f *roam443FakeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
-	return proto.RelayResp{OK: false}, nil
+func (f *roam443FakeTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
+	return link.RelayResp{OK: false}, nil
 }
