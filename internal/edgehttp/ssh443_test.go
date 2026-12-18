@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -70,8 +71,9 @@ func upgradeRequest() *http.Request {
 	return r
 }
 
-// TestSSHUpgradeAuth: the root upgrade credential (M-ssh-443) accepts only a
-// fresh signature by a key the room knows and that is not a browser device.
+// TestSSHUpgradeAuth: the root upgrade credential (M-ssh-443) accepts a fresh
+// signature by any single-role key the room knows, including paired app keys
+// (store.KindApp), and rejects unknown or tampered credentials.
 func TestSSHUpgradeAuth(t *testing.T) {
 	t.Parallel()
 	st, _ := store.Open("")
@@ -133,7 +135,7 @@ func TestSSHUpgradeAuth(t *testing.T) {
 			return r
 		}(), true},
 		{"skew within window", signed(admin, ts(-25*time.Second)), true},
-		{"device key", signed(device, ts(0)), false},
+		{"paired app key", signed(device, ts(0)), true},
 		{"unknown key", signed(stranger, ts(0)), false},
 		{"stale timestamp", signed(admin, ts(-time.Hour)), false},
 		{"future timestamp", signed(admin, ts(time.Hour)), false},
@@ -170,10 +172,95 @@ func TestSSHUpgradeAuth(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := s.verifyUpgradeAuth(tc.req); got != tc.want {
+			res, got := s.verifyUpgradeAuth(tc.req)
+			if got != tc.want {
 				t.Fatalf("verifyUpgradeAuth = %v, want %v", got, tc.want)
 			}
+			if tc.want && res.Room.ID != room.ID {
+				t.Fatalf("verifyUpgradeAuth room = %q, want %q", res.Room.ID, room.ID)
+			}
+			if !tc.want && (res.Room.ID != "" || res.Device != nil || res.Node != nil) {
+				t.Fatalf("verifyUpgradeAuth failure returned non-zero LookupResult: %+v", res)
+			}
 		})
+	}
+}
+
+// TestUpgradeAuthDualRole verifies the defense-in-depth rule that a key holding
+// both paired-app (KindApp) and node roles is rejected by upgradeAuthAllowed,
+// and that the store itself refuses to create that state.
+func TestUpgradeAuthDualRole(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		res  store.LookupResult
+		want bool
+	}{
+		{
+			name: "paired app only",
+			res:  store.LookupResult{Device: &store.Device{Name: "ios", Kind: store.KindApp}},
+			want: true,
+		},
+		{
+			name: "node only",
+			res:  store.LookupResult{Node: &store.Node{Name: "box"}},
+			want: true,
+		},
+		{
+			name: "ssh device only",
+			res:  store.LookupResult{Device: &store.Device{Name: "laptop", Kind: store.KindSSH}},
+			want: true,
+		},
+		{
+			name: "ssh device and node",
+			res: store.LookupResult{
+				Device: &store.Device{Name: "laptop", Kind: store.KindSSH},
+				Node:   &store.Node{Name: "laptop"},
+			},
+			want: true,
+		},
+		{
+			name: "paired app and node",
+			res: store.LookupResult{
+				Device: &store.Device{Name: "ios", Kind: store.KindApp},
+				Node:   &store.Node{Name: "box"},
+			},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := upgradeAuthAllowed(tc.res); got != tc.want {
+				t.Fatalf("upgradeAuthAllowed(%+v) = %v, want %v", tc.res, got, tc.want)
+			}
+		})
+	}
+
+	// Store invariant: a node key cannot also be added as KindApp, and a
+	// KindApp key cannot also be added as a node.
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := signer(t)
+	room, err := st.CreateRoom(store.KeyString(admin.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := signer(t)
+	if _, err := st.AddNode(room.ID, store.KeyString(node.PublicKey()), "box"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddDevice(room.ID, store.KeyString(node.PublicKey()), "app", store.KindApp); !errors.Is(err, store.ErrNoAccess) {
+		t.Fatalf("AddDevice(node key, KindApp) = %v, want ErrNoAccess", err)
+	}
+	app := signer(t)
+	if _, err := st.AddDevice(room.ID, store.KeyString(app.PublicKey()), "app", store.KindApp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddNode(room.ID, store.KeyString(app.PublicKey()), "box"); !errors.Is(err, store.ErrNoAccess) {
+		t.Fatalf("AddNode(app key) = %v, want ErrNoAccess", err)
 	}
 }
 

@@ -110,7 +110,7 @@ func (s *Server) Handler() http.Handler {
 // — the landing page (or the relay's pointer) with 200, never an upgrade.
 func (s *Server) root(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.HandleSSH != nil && isWebSocketUpgrade(r) {
-		if s.verifyUpgradeAuth(r) {
+		if _, ok := s.verifyUpgradeAuth(r); ok {
 			s.serveSSH(w, r)
 			return
 		}
@@ -412,9 +412,6 @@ func sshAuthMessage(r *http.Request, ts string) string {
 	return "tunn.sh-ssh-443\n" + r.Method + "\n" + r.URL.Path + "\n" + r.Host + "\n" + ts
 }
 
-// verifyUpgradeAuth checks the signed upgrade header: a fresh signature by a
-// key the relay already knows for a room and that is not a paired app. It runs
-// before websocket.Accept(), so an unauthenticated request never starts SSH.
 // upgradeToken is the root upgrade's credential: the X-Tunn-Auth header, or —
 // since a browser cannot set arbitrary headers on a WebSocket, only offer
 // subprotocols — the first Sec-WebSocket-Protocol token.
@@ -428,43 +425,60 @@ func upgradeToken(r *http.Request) string {
 	return ""
 }
 
-func (s *Server) verifyUpgradeAuth(r *http.Request) bool {
+// upgradeAuthAllowed reports whether a resolved room key is permitted to
+// upgrade on :443. Any single-role key (ssh device, node, or paired app) is
+// allowed; a key that is both a paired app and a node is rejected as
+// defense-in-depth (the store also forbids creating that state).
+func upgradeAuthAllowed(res store.LookupResult) bool {
+	return !(res.IsApp() && res.IsNode())
+}
+
+// verifyUpgradeAuth checks the signed upgrade header: a fresh signature by a
+// key the relay already knows for a room. Paired app keys (store.KindApp) are
+// accepted on :443 because their access-only command allowlist is enforced
+// inside the SSH session by refusedApp for every transport, matching :22. It
+// runs before websocket.Accept(), so an unauthenticated request never starts
+// SSH.
+func (s *Server) verifyUpgradeAuth(r *http.Request) (store.LookupResult, bool) {
 	pubB64, rest, ok := strings.Cut(upgradeToken(r), ".")
 	if !ok {
-		return false
+		return store.LookupResult{}, false
 	}
 	ts, sigB64, ok := strings.Cut(rest, ".")
 	if !ok {
-		return false
+		return store.LookupResult{}, false
 	}
 	pubBlob, err := base64.RawURLEncoding.DecodeString(pubB64)
 	if err != nil {
-		return false
+		return store.LookupResult{}, false
 	}
 	secs, err := strconv.ParseInt(ts, 10, 64)
 	if err != nil {
-		return false
+		return store.LookupResult{}, false
 	}
 	sigWire, err := base64.RawURLEncoding.DecodeString(sigB64)
 	if err != nil {
-		return false
+		return store.LookupResult{}, false
 	}
 	if d := time.Now().Unix() - secs; d < -sshAuthWindow || d > sshAuthWindow {
-		return false
+		return store.LookupResult{}, false
 	}
 	pub, err := gossh.ParsePublicKey(pubBlob)
 	if err != nil {
-		return false
+		return store.LookupResult{}, false
 	}
 	var sig gossh.Signature
 	if err := gossh.Unmarshal(sigWire, &sig); err != nil {
-		return false
+		return store.LookupResult{}, false
 	}
 	if err := pub.Verify([]byte(sshAuthMessage(r, ts)), &sig); err != nil {
-		return false
+		return store.LookupResult{}, false
 	}
 	res, ok, err := s.cfg.Mesh.Store.Lookup(store.KeyString(pub))
-	return err == nil && ok && !res.IsApp()
+	if err != nil || !ok || !upgradeAuthAllowed(res) {
+		return store.LookupResult{}, false
+	}
+	return res, true
 }
 
 // isWebSocketUpgrade reports whether r is the HTTP/1.1 WebSocket upgrade that
