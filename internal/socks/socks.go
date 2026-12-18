@@ -228,7 +228,7 @@ func Start(cfg Config) (*Server, error) {
 	s := &Server{
 		ln: ln, user: user, pass: pass, dialer: d,
 		exitClient: exit.NewClient(exit.ClientConfig{Dial: exitDial, Log: logw}),
-		ctx: ctx, cancel: cancel, log: logw,
+		ctx:        ctx, cancel: cancel, log: logw,
 		nodes: map[string]*nodeState{}, conns: map[net.Conn]*activeConn{},
 		rewriteHosts: map[string]struct{}{},
 	}
