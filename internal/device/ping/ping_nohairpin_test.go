@@ -3,17 +3,18 @@ package ping
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"tunn.sh/internal/device"
+	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
-	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )
 
@@ -53,23 +54,43 @@ func (m *memPingCacheStore) Update(namespace string, fn func(cur []byte) ([]byte
 	return nil
 }
 
-func testIfaceFingerprint() string {
-	addrs := netiface.ListMonitor()
-	parts := make([]string, 0, len(addrs))
-	for _, a := range addrs {
-		parts = append(parts, a.IP.String()+"/"+a.Prefix.String())
-	}
-	sort.Strings(parts)
-	return strings.Join(parts, ",")
+type staticPingNetMonitor struct {
+	fp string
 }
 
-func seedPingNATCache(t *testing.T, store *memPingCacheStore, primary, secondary string, noHairpin bool) {
+func (m staticPingNetMonitor) Subscribe(context.Context) (<-chan link.NetChange, func()) {
+	return nil, func() {}
+}
+
+func (m staticPingNetMonitor) Fingerprint() string {
+	return m.fp
+}
+
+type diagPunchTransport struct {
+	*blockingPunchTransport
+}
+
+func (d *diagPunchTransport) Resolve(context.Context) (proto.ResolveInfo, error) {
+	return proto.ResolveInfo{}, errors.New("unused in routeWAN unit test")
+}
+
+func (d *diagPunchTransport) DialDiag(context.Context) (diag.Stream, error) {
+	return nil, errors.New("unused in routeWAN unit test")
+}
+
+func seedPingNATCache(t *testing.T, store *memPingCacheStore, fp, primary, secondary string, noHairpin bool) {
 	t.Helper()
-	normSec := secondary
-	if normSec == "off" {
-		normSec = ""
+	resolvedPrimary, resolvedSecondaries := stun.ResolveLegs(stun.LegsConfig{
+		Primary:   primary,
+		Secondary: secondary,
+	})
+	normSecParts := make([]string, 0, len(resolvedSecondaries))
+	for _, s := range resolvedSecondaries {
+		if trimmed := strings.ToLower(strings.TrimSpace(s)); trimmed != "" {
+			normSecParts = append(normSecParts, trimmed)
+		}
 	}
-	key := testIfaceFingerprint() + "\x00" + strings.ToLower(strings.TrimSpace(primary)) + "\x00" + strings.ToLower(strings.TrimSpace(normSec))
+	key := fp + "\x00" + strings.ToLower(strings.TrimSpace(resolvedPrimary)) + "\x00" + strings.Join(normSecParts, ",")
 	payload := struct {
 		Entries map[string]struct {
 			Class     string `json:"class"`
@@ -98,34 +119,39 @@ func seedPingNATCache(t *testing.T, store *memPingCacheStore, primary, secondary
 	}
 }
 
-func newTestPingerWithCache(t *testing.T, tr link.RelayTransport, store link.CacheStore, stunPrimary, stunSecondary string) *pinger {
+func newTestPingerWithCache(t *testing.T, tr *blockingPunchTransport, store link.CacheStore, netMon link.NetMonitor, stunPrimary, stunSecondary string) *pinger {
 	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	prober := dial.NewProber(dial.ProberConfig{
+	p, err := newPinger(PingConfig{
+		Count:         1,
+		Cache:         store,
 		StunPrimary:   stunPrimary,
 		StunSecondary: stunSecondary,
-		Cache:         store,
+		Transport:     &diagPunchTransport{blockingPunchTransport: tr},
 		NewSocket:     func() (net.PacketConn, error) { return pc, nil },
+		netMonitor:    netMon,
 	})
-	if err := prober.Init(context.Background()); err != nil {
+	if err != nil {
 		_ = pc.Close()
 		t.Fatal(err)
 	}
-	t.Cleanup(prober.Close)
-	return &pinger{
-		cfg:       PingConfig{Count: 1, Cache: store, StunPrimary: stunPrimary, StunSecondary: stunSecondary},
-		transport: tr,
-		prober:    prober,
+	if err := p.prober.Init(context.Background()); err != nil {
+		_ = pc.Close()
+		t.Fatal(err)
 	}
+	t.Cleanup(p.prober.Close)
+	return p
 }
 
-// TestRouteWANHonorsCachedNoHairpin verifies that routeWAN drops same-public-IP
-// IPv4 srflx candidates when the shared NAT cache records NoHairpin=true,
-// dialing only non-hairpin WAN candidates (or skipping when none remain), and
-// still dials the candidate when NoHairpin=false.
+// TestRouteWANHonorsCachedNoHairpin verifies that ping.Ping's ProberConfig
+// wiring passes NetMonitor into dial.Prober and that routeWAN drops
+// same-public-IP IPv4 srflx candidates when the shared NAT cache records
+// NoHairpin=true under NetMonitor.Fingerprint(), dialing only non-hairpin WAN
+// candidates (or skipping when none remain), and still dials the candidate when
+// NoHairpin=false.
 func TestRouteWANHonorsCachedNoHairpin(t *testing.T) {
 	t.Parallel()
 
@@ -134,6 +160,7 @@ func TestRouteWANHonorsCachedNoHairpin(t *testing.T) {
 		stunSecondary = "off"
 	)
 
+	monitor := staticPingNetMonitor{fp: "eth0:172.16.0.6/30;def4=eth0/172.16.0.5;"}
 	callerSrflx := &link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
 	hairpinCand := link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 50001}
 	otherCand := link.Candidate{Type: "srflx", Host: "198.51.100.9", Port: 50002}
@@ -142,13 +169,13 @@ func TestRouteWANHonorsCachedNoHairpin(t *testing.T) {
 		t.Parallel()
 		hostKey := testHostKeyLine(t)
 		store := newMemPingCacheStore()
-		seedPingNATCache(t, store, stunPrimary, stunSecondary, true)
+		seedPingNATCache(t, store, monitor.Fingerprint(), stunPrimary, stunSecondary, true)
 
 		tr := &blockingPunchTransport{
 			hostKey:    hostKey,
 			punchCands: []link.Candidate{hairpinCand, otherCand},
 		}
-		p := newTestPingerWithCache(t, tr, store, stunPrimary, stunSecondary)
+		p := newTestPingerWithCache(t, tr, store, monitor, stunPrimary, stunSecondary)
 		p.hasCachedTicketFn = func(string) bool { return false }
 		p.watchPunchFn = func(string) <-chan net.Addr { return make(chan net.Addr) }
 		p.unwatchPunchFn = func(string) {}
@@ -184,13 +211,13 @@ func TestRouteWANHonorsCachedNoHairpin(t *testing.T) {
 		t.Parallel()
 		hostKey := testHostKeyLine(t)
 		store := newMemPingCacheStore()
-		seedPingNATCache(t, store, stunPrimary, stunSecondary, true)
+		seedPingNATCache(t, store, monitor.Fingerprint(), stunPrimary, stunSecondary, true)
 
 		tr := &blockingPunchTransport{
 			hostKey:    hostKey,
 			punchCands: []link.Candidate{hairpinCand},
 		}
-		p := newTestPingerWithCache(t, tr, store, stunPrimary, stunSecondary)
+		p := newTestPingerWithCache(t, tr, store, monitor, stunPrimary, stunSecondary)
 		p.dialCandidateFn = func(_ context.Context, _ dial.ProbeTarget, detail string) (*liveDiag, error) {
 			t.Errorf("unexpected dial of %s when only hairpin candidate exists", detail)
 			return newCountedLiveDiag(detail, nil), nil
@@ -210,13 +237,13 @@ func TestRouteWANHonorsCachedNoHairpin(t *testing.T) {
 		t.Parallel()
 		hostKey := testHostKeyLine(t)
 		store := newMemPingCacheStore()
-		seedPingNATCache(t, store, stunPrimary, stunSecondary, false)
+		seedPingNATCache(t, store, monitor.Fingerprint(), stunPrimary, stunSecondary, false)
 
 		tr := &blockingPunchTransport{
 			hostKey:    hostKey,
 			punchCands: []link.Candidate{hairpinCand},
 		}
-		p := newTestPingerWithCache(t, tr, store, stunPrimary, stunSecondary)
+		p := newTestPingerWithCache(t, tr, store, monitor, stunPrimary, stunSecondary)
 		p.hasCachedTicketFn = func(string) bool { return false }
 		p.watchPunchFn = func(string) <-chan net.Addr { return make(chan net.Addr) }
 		p.unwatchPunchFn = func(string) {}
@@ -235,4 +262,70 @@ func TestRouteWANHonorsCachedNoHairpin(t *testing.T) {
 			t.Fatalf("routeWAN detail = %q; want 203.0.113.7:50001", a.detail)
 		}
 	})
+
+	t.Run("default_device_netmonitor_wiring", func(t *testing.T) {
+		t.Parallel()
+		hostKey := testHostKeyLine(t)
+		store := newMemPingCacheStore()
+		seedPingNATCache(t, store, device.NetMonitor().Fingerprint(), stunPrimary, stunSecondary, true)
+
+		tr := &blockingPunchTransport{
+			hostKey:    hostKey,
+			punchCands: []link.Candidate{hairpinCand},
+		}
+		// Pass nil netMon so newPinger exercises its production default: device.NetMonitor().
+		p := newTestPingerWithCache(t, tr, store, nil, stunPrimary, stunSecondary)
+		p.dialCandidateFn = func(_ context.Context, _ dial.ProbeTarget, detail string) (*liveDiag, error) {
+			t.Errorf("unexpected dial of %s when device.NetMonitor() cache has NoHairpin=true", detail)
+			return newCountedLiveDiag(detail, nil), nil
+		}
+
+		info := proto.ResolveInfo{HostKey: hostKey, Candidates: []link.Candidate{hairpinCand}}
+		a := p.routeWAN(context.Background(), callerSrflx, stun.NATCone, info)
+		if a.live != nil || a.res.Status != StatusSkipped {
+			t.Fatalf("routeWAN = %+v; want skipped under default device.NetMonitor() wiring", a.res)
+		}
+	})
+}
+
+// TestRouteWANHonorsDisableNATCacheEnv verifies that TUNN_NAT_CACHE=0 disables
+// NAT cache lookups in ping's Prober, keeping same-public-IP srflx candidates
+// even when the cache holds NoHairpin=true.
+func TestRouteWANHonorsDisableNATCacheEnv(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "0")
+
+	const (
+		stunPrimary   = "203.0.113.1:3478"
+		stunSecondary = "off"
+	)
+
+	monitor := staticPingNetMonitor{fp: "eth0:172.16.0.6/30;def4=eth0/172.16.0.5;"}
+	callerSrflx := &link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
+	hairpinCand := link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 50001}
+
+	hostKey := testHostKeyLine(t)
+	store := newMemPingCacheStore()
+	seedPingNATCache(t, store, monitor.Fingerprint(), stunPrimary, stunSecondary, true)
+
+	tr := &blockingPunchTransport{
+		hostKey:    hostKey,
+		punchCands: []link.Candidate{hairpinCand},
+	}
+	p := newTestPingerWithCache(t, tr, store, monitor, stunPrimary, stunSecondary)
+	p.hasCachedTicketFn = func(string) bool { return false }
+	p.watchPunchFn = func(string) <-chan net.Addr { return make(chan net.Addr) }
+	p.unwatchPunchFn = func(string) {}
+	p.dialCandidateFn = func(_ context.Context, _ dial.ProbeTarget, detail string) (*liveDiag, error) {
+		return newCountedLiveDiag(detail, nil), nil
+	}
+
+	info := proto.ResolveInfo{HostKey: hostKey, Candidates: []link.Candidate{hairpinCand}}
+	a := p.routeWAN(context.Background(), callerSrflx, stun.NATCone, info)
+	if a.live == nil {
+		t.Fatalf("routeWAN = %+v; want connected session when TUNN_NAT_CACHE=0", a.res)
+	}
+	_ = a.live.close()
+	if a.detail != "203.0.113.7:50001" {
+		t.Fatalf("routeWAN detail = %q; want 203.0.113.7:50001", a.detail)
+	}
 }

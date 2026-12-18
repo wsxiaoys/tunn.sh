@@ -31,12 +31,14 @@ const (
 // ProberConfig configures a Prober for active route and NAT probing (used by
 // internal/device/ping).
 type ProberConfig struct {
-	Relay         string          // relay ssh host (or host:port): "tunn.sh"
-	StunPrimary   string          // STUN mapping server; "" derives from Relay, "off" disables
-	StunSecondary string          // second STUN server for symmetric-NAT detection
-	Cache         link.CacheStore // optional shared cache store for TLS tickets and NAT hints (nil disables)
-	Disable0RTT   bool            // disable 0-RTT TLS session-ticket caching
-	ListenUDP     func(network, addr string) (net.PacketConn, error)
+	Relay           string          // relay ssh host (or host:port): "tunn.sh"
+	StunPrimary     string          // STUN mapping server; "" derives from Relay, "off" disables
+	StunSecondary   string          // second STUN server for symmetric-NAT detection
+	Cache           link.CacheStore // optional shared cache store for TLS tickets and NAT hints (nil disables)
+	NetMonitor      link.NetMonitor // optional network monitor for NAT cache fingerprinting (nil falls back to netiface)
+	Disable0RTT     bool            // disable 0-RTT TLS session-ticket caching
+	DisableNATCache bool            // disable reading/writing the shared NAT cache
+	ListenUDP       func(network, addr string) (net.PacketConn, error)
 
 	// Optional test seams (nil in production).
 	NewSocket   func() (net.PacketConn, error)
@@ -111,10 +113,17 @@ func (p *Prober) Ready() bool {
 }
 
 func (p *Prober) natCache() *natCache {
-	if p.cfg.Cache == nil {
+	if p.cfg.DisableNATCache || p.cfg.Cache == nil {
 		return nil
 	}
 	return &natCache{store: p.cfg.Cache}
+}
+
+func (p *Prober) natFingerprint() string {
+	if p != nil && p.cfg.NetMonitor != nil {
+		return p.cfg.NetMonitor.Fingerprint()
+	}
+	return ifaceFingerprint()
 }
 
 func (p *Prober) resolveStunLegs() (primary string, secondaries []string) {
@@ -135,7 +144,7 @@ func (p *Prober) cachedNoHairpin() bool {
 	if disabledStun(primary) {
 		return false
 	}
-	key := natCacheKeyForLegs(ifaceFingerprint(), primary, secondaries)
+	key := natCacheKeyForLegs(p.natFingerprint(), primary, secondaries)
 	cached, hit := cache.get(key, time.Now())
 	return hit && cached.NoHairpin
 }
@@ -156,7 +165,7 @@ func (p *Prober) GatherNAT(ctx context.Context) (string, *link.Candidate, *link.
 	var cached natCacheEntry
 	var hit bool
 	if cache != nil {
-		key = natCacheKeyForLegs(ifaceFingerprint(), primary, secondaries)
+		key = natCacheKeyForLegs(p.natFingerprint(), primary, secondaries)
 		cached, hit = cache.get(key, time.Now())
 	}
 	dual, srflx, srflx6, err := p.udp.detectSTUNDual(ctx, primary, secondaries, stunGatherTimeout, v6StunGrace)

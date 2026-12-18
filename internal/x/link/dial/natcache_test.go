@@ -1040,19 +1040,30 @@ func TestGatherStunRecoversAfterTransientTimeout(t *testing.T) {
 	}
 }
 
+type staticNetMonitor struct {
+	fp string
+}
+
+func (m staticNetMonitor) Subscribe(context.Context) (<-chan link.NetChange, func()) {
+	return nil, func() {}
+}
+
+func (m staticNetMonitor) Fingerprint() string {
+	return m.fp
+}
+
 // TestNATCacheProberSelectWANCandidatesNoHairpin verifies that
 // Prober.SelectWANCandidates consults the shared NAT cache entry keyed by
-// (ifaceFingerprint, normalized primary, normalized secondaries) and filters
-// same-public-IPv4 srflx candidates when an unexpired entry has NoHairpin=true,
-// while keeping them when NoHairpin=false, missing, nil cache, or expired.
+// (NetMonitor.Fingerprint() or ifaceFingerprint fallback, normalized primary,
+// normalized secondaries) and filters same-public-IPv4 srflx candidates when an
+// unexpired entry has NoHairpin=true, while keeping them when NoHairpin=false,
+// missing, nil cache, expired, or DisableNATCache=true.
 func TestNATCacheProberSelectWANCandidatesNoHairpin(t *testing.T) {
 	t.Parallel()
 
 	const (
 		primaryCfg   = "  STUN.Example.Test:3478 "
 		secondaryCfg = " STUN-A.Example.Test:3478 , STUN-B.Example.Test:3478 "
-		normPrimary  = "stun.example.test:3478"
-		normSec      = "stun-a.example.test:3478,stun-b.example.test:3478"
 	)
 
 	callerSrflx := &link.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
@@ -1070,19 +1081,84 @@ func TestNATCacheProberSelectWANCandidatesNoHairpin(t *testing.T) {
 		return false
 	}
 
-	key := natCacheKey(ifaceFingerprint(), normPrimary, normSec)
+	resolvedPrimary, resolvedSecondaries := stun.ResolveLegs(stun.LegsConfig{
+		Primary:   primaryCfg,
+		Secondary: secondaryCfg,
+	})
+	fallbackKey := natCacheKeyForLegs(ifaceFingerprint(), resolvedPrimary, resolvedSecondaries)
+	monitor := staticNetMonitor{fp: "eth0:172.16.0.6/30;def4=eth0/172.16.0.5;"}
+	monitorKey := natCacheKeyForLegs(monitor.Fingerprint(), resolvedPrimary, resolvedSecondaries)
 
 	cases := []struct {
-		name        string
-		setupStore  func() link.CacheStore
-		wantHairpin bool
+		name            string
+		netMonitor      link.NetMonitor
+		disableNATCache bool
+		setupStore      func() link.CacheStore
+		wantHairpin     bool
 	}{
+		{
+			name:       "netmon_no_hairpin_true_filters_same_ip_srflx",
+			netMonitor: monitor,
+			setupStore: func() link.CacheStore {
+				store := newMemCacheStore()
+				seedNatCache(t, store, map[string]natCacheEntry{
+					monitorKey: {Class: natCacheCone, NoHairpin: true, UpdatedAt: time.Now().UnixNano()},
+				})
+				return store
+			},
+			wantHairpin: false,
+		},
+		{
+			name:       "netmon_no_hairpin_false_keeps_same_ip_srflx",
+			netMonitor: monitor,
+			setupStore: func() link.CacheStore {
+				store := newMemCacheStore()
+				seedNatCache(t, store, map[string]natCacheEntry{
+					monitorKey: {Class: natCacheCone, NoHairpin: false, UpdatedAt: time.Now().UnixNano()},
+				})
+				return store
+			},
+			wantHairpin: true,
+		},
+		{
+			name:       "netmon_missing_entry_keeps_same_ip_srflx",
+			netMonitor: monitor,
+			setupStore: func() link.CacheStore {
+				return newMemCacheStore()
+			},
+			wantHairpin: true,
+		},
+		{
+			name:       "netmon_expired_entry_keeps_same_ip_srflx",
+			netMonitor: monitor,
+			setupStore: func() link.CacheStore {
+				store := newMemCacheStore()
+				seedNatCache(t, store, map[string]natCacheEntry{
+					monitorKey: {Class: natCacheCone, NoHairpin: true, UpdatedAt: time.Now().Add(-(natCacheTTL + time.Second)).UnixNano()},
+				})
+				return store
+			},
+			wantHairpin: true,
+		},
+		{
+			name:            "disable_nat_cache_ignores_no_hairpin_entry",
+			netMonitor:      monitor,
+			disableNATCache: true,
+			setupStore: func() link.CacheStore {
+				store := newMemCacheStore()
+				seedNatCache(t, store, map[string]natCacheEntry{
+					monitorKey: {Class: natCacheCone, NoHairpin: true, UpdatedAt: time.Now().UnixNano()},
+				})
+				return store
+			},
+			wantHairpin: true,
+		},
 		{
 			name: "no_hairpin_true_filters_same_ip_srflx",
 			setupStore: func() link.CacheStore {
 				store := newMemCacheStore()
 				seedNatCache(t, store, map[string]natCacheEntry{
-					key: {Class: natCacheCone, NoHairpin: true, UpdatedAt: time.Now().UnixNano()},
+					fallbackKey: {Class: natCacheCone, NoHairpin: true, UpdatedAt: time.Now().UnixNano()},
 				})
 				return store
 			},
@@ -1093,7 +1169,7 @@ func TestNATCacheProberSelectWANCandidatesNoHairpin(t *testing.T) {
 			setupStore: func() link.CacheStore {
 				store := newMemCacheStore()
 				seedNatCache(t, store, map[string]natCacheEntry{
-					key: {Class: natCacheCone, NoHairpin: false, UpdatedAt: time.Now().UnixNano()},
+					fallbackKey: {Class: natCacheCone, NoHairpin: false, UpdatedAt: time.Now().UnixNano()},
 				})
 				return store
 			},
@@ -1118,7 +1194,7 @@ func TestNATCacheProberSelectWANCandidatesNoHairpin(t *testing.T) {
 			setupStore: func() link.CacheStore {
 				store := newMemCacheStore()
 				seedNatCache(t, store, map[string]natCacheEntry{
-					key: {Class: natCacheCone, NoHairpin: true, UpdatedAt: time.Now().Add(-(natCacheTTL + time.Second)).UnixNano()},
+					fallbackKey: {Class: natCacheCone, NoHairpin: true, UpdatedAt: time.Now().Add(-(natCacheTTL + time.Second)).UnixNano()},
 				})
 				return store
 			},
@@ -1130,10 +1206,12 @@ func TestNATCacheProberSelectWANCandidatesNoHairpin(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			p := NewProber(ProberConfig{
-				StunPrimary:   primaryCfg,
-				StunSecondary: secondaryCfg,
-				Cache:         tc.setupStore(),
-				HasPublicV6:   func() bool { return true },
+				StunPrimary:     primaryCfg,
+				StunSecondary:   secondaryCfg,
+				Cache:           tc.setupStore(),
+				NetMonitor:      tc.netMonitor,
+				DisableNATCache: tc.disableNATCache,
+				HasPublicV6:     func() bool { return true },
 			})
 			got := p.SelectWANCandidates(context.Background(), nodeCands, true, callerSrflx)
 			if containsCand(got, hairpinCand) != tc.wantHairpin {
@@ -1152,51 +1230,80 @@ func TestNATCacheProberSelectWANCandidatesNoHairpin(t *testing.T) {
 // TestNATCacheProberGatherNATPreservesNoHairpin verifies that Prober.GatherNAT
 // probes live STUN servers (never skipping legs from the cache) and preserves
 // an existing valid NoHairpin=true hint while refreshing the entry's timestamp,
-// so a subsequent SelectWANCandidates still filters hairpin candidates.
+// using NetMonitor.Fingerprint() when configured and falling back to
+// ifaceFingerprint() when nil.
 func TestNATCacheProberGatherNATPreservesNoHairpin(t *testing.T) {
 	t.Parallel()
 
-	primary := startCountingStun(t, 0)
-	secondary := startCountingStun(t, 0)
-	store := newMemCacheStore()
-	key := natKey(t, primary.addr.String(), secondary.addr.String())
-	oldTS := time.Now().Add(-30 * time.Second).UnixNano()
-	seedNatCache(t, store, map[string]natCacheEntry{
-		key: {Class: natCacheCone, NoHairpin: true, UpdatedAt: oldTS},
-	})
-
-	p := NewProber(ProberConfig{
-		StunPrimary:   primary.addr.String(),
-		StunSecondary: secondary.addr.String(),
-		Cache:         store,
-		NewSocket:     func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
-	})
-	if err := p.Init(context.Background()); err != nil {
-		t.Fatalf("Prober.Init: %v", err)
-	}
-	defer p.Close()
-
-	class, srflx, _ := p.GatherNAT(context.Background())
-	if class != stun.NATCone || srflx == nil {
-		t.Fatalf("GatherNAT = (%q, %+v); want (%q, non-nil)", class, srflx, stun.NATCone)
-	}
-	if primary.reqs.Load() == 0 || secondary.reqs.Load() == 0 {
-		t.Fatalf("GatherNAT must probe both STUN legs live (primary=%d secondary=%d)",
-			primary.reqs.Load(), secondary.reqs.Load())
+	cases := []struct {
+		name       string
+		netMonitor link.NetMonitor
+	}{
+		{
+			name:       "with_netmonitor",
+			netMonitor: staticNetMonitor{fp: "eth0:172.16.0.6/30;def4=eth0/172.16.0.5;"},
+		},
+		{
+			name:       "nil_netmonitor_fallback",
+			netMonitor: nil,
+		},
 	}
 
-	e, ok := (&natCache{store: store}).get(key, time.Now())
-	if !ok || e.Class != natCacheCone || !e.NoHairpin {
-		t.Fatalf("natCache entry after GatherNAT = (%+v, %v); want Class=%q NoHairpin=true", e, ok, natCacheCone)
-	}
-	if e.UpdatedAt <= oldTS {
-		t.Fatalf("natCache UpdatedAt = %d; want refreshed (> %d)", e.UpdatedAt, oldTS)
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			primary := startCountingStun(t, 0)
+			secondary := startCountingStun(t, 0)
+			store := newMemCacheStore()
+			fp := ifaceFingerprint()
+			if tc.netMonitor != nil {
+				fp = tc.netMonitor.Fingerprint()
+			}
+			resolvedPrimary, resolvedSecondaries := stun.ResolveLegs(stun.LegsConfig{
+				Primary:   primary.addr.String(),
+				Secondary: secondary.addr.String(),
+			})
+			key := natCacheKeyForLegs(fp, resolvedPrimary, resolvedSecondaries)
+			oldTS := time.Now().Add(-30 * time.Second).UnixNano()
+			seedNatCache(t, store, map[string]natCacheEntry{
+				key: {Class: natCacheCone, NoHairpin: true, UpdatedAt: oldTS},
+			})
 
-	hairpinCand := link.Candidate{Type: "srflx", Host: srflx.Host, Port: srflx.Port + 1}
-	otherCand := link.Candidate{Type: "srflx", Host: "198.51.100.9", Port: 50002}
-	selected := p.SelectWANCandidates(context.Background(), []link.Candidate{hairpinCand, otherCand}, true, srflx)
-	if len(selected) != 1 || selected[0].Host != otherCand.Host || selected[0].Port != otherCand.Port {
-		t.Fatalf("SelectWANCandidates after GatherNAT = %+v; want only [%+v]", selected, otherCand)
+			p := NewProber(ProberConfig{
+				StunPrimary:   primary.addr.String(),
+				StunSecondary: secondary.addr.String(),
+				Cache:         store,
+				NetMonitor:    tc.netMonitor,
+				NewSocket:     func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
+			})
+			if err := p.Init(context.Background()); err != nil {
+				t.Fatalf("Prober.Init: %v", err)
+			}
+			defer p.Close()
+
+			class, srflx, _ := p.GatherNAT(context.Background())
+			if class != stun.NATCone || srflx == nil {
+				t.Fatalf("GatherNAT = (%q, %+v); want (%q, non-nil)", class, srflx, stun.NATCone)
+			}
+			if primary.reqs.Load() == 0 || secondary.reqs.Load() == 0 {
+				t.Fatalf("GatherNAT must probe both STUN legs live (primary=%d secondary=%d)",
+					primary.reqs.Load(), secondary.reqs.Load())
+			}
+
+			e, ok := (&natCache{store: store}).get(key, time.Now())
+			if !ok || e.Class != natCacheCone || !e.NoHairpin {
+				t.Fatalf("natCache entry after GatherNAT = (%+v, %v); want Class=%q NoHairpin=true", e, ok, natCacheCone)
+			}
+			if e.UpdatedAt <= oldTS {
+				t.Fatalf("natCache UpdatedAt = %d; want refreshed (> %d)", e.UpdatedAt, oldTS)
+			}
+
+			hairpinCand := link.Candidate{Type: "srflx", Host: srflx.Host, Port: srflx.Port + 1}
+			otherCand := link.Candidate{Type: "srflx", Host: "198.51.100.9", Port: 50002}
+			selected := p.SelectWANCandidates(context.Background(), []link.Candidate{hairpinCand, otherCand}, true, srflx)
+			if len(selected) != 1 || selected[0].Host != otherCand.Host || selected[0].Port != otherCand.Port {
+				t.Fatalf("SelectWANCandidates after GatherNAT = %+v; want only [%+v]", selected, otherCand)
+			}
+		})
 	}
 }
