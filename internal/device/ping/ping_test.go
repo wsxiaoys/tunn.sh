@@ -83,6 +83,9 @@ func (f *fakePingTransport) StartPunch(context.Context) (link.RelayPunch, error)
 func (f *fakePingTransport) Relay(context.Context, link.RelayReq) (link.RelayResp, error) {
 	return f.relays, f.relayErr
 }
+func (f *fakePingTransport) DialRelay(context.Context) (link.Duplex, error) {
+	return nil, errors.New("no relay")
+}
 func (f *fakePingTransport) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 	if f.resolveHook != nil {
 		f.resolveHook(ctx)
