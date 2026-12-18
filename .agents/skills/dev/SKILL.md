@@ -79,10 +79,11 @@ Keep the PR body honest about anything unverified. Do **not** report the PR as
 ready or merge until Step 6 passes clean.
 
 **Open the PR as a draft and keep it draft until review has passed.** Every PR
-stays `--draft` while the review gate runs; only flip it ready with
-`gh pr ready <n>` once the review verdict is clean, immediately before merging.
-Never mark a draft ready just to signal "implementation done" — the flip to
-ready is the signal that review is finished.
+stays `--draft` while the review gate runs; flip it ready with `gh pr ready <n>`
+once the review verdict is clean (or immediately for trivial edits where review
+is skipped), before reporting the PR to the user. Never mark a draft ready just
+to signal "implementation done" — the flip to ready is the signal that review is
+finished.
 
 ### Nothing unpublished
 
@@ -181,13 +182,13 @@ Run it via `make qa` (supports `QA_MUXERS=hc,rex,herdr,tuios`,
 `QA_NETS=clean,slow`, `QA_RACE=1`) or `bin/qaharness` directly; the review
 subagent can run it as part of its pass.
 
-Once the review loop and QA gate are clean, report the PR URL and **stop** — no
-merge, no deploy.
+Once the review loop and QA gate are clean, flip the PR from draft to ready
+(`gh pr ready <n>`, confirming `gh pr view <n> --json isDraft` is `false`),
+report the PR URL, and **stop** — no merge, no deploy.
 
 ### Merging (only when told)
 
-A reviewed PR is still a draft; mark it ready first (`gh pr ready <n>`, then
-confirm `gh pr view <n> --json isDraft` is `false`), then
+Confirm the PR is no longer a draft (`gh pr ready <n>` if still draft), then run
 `gh pr merge <n> --rebase`. From a worktree its local step can error because
 `master` is checked out in the main checkout, but the remote merge has already
 happened: verify with `gh pr view <n> --json state,mergedAt,mergeCommit`, then
