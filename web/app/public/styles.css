@@ -106,6 +106,18 @@ main {
 .crumb a:hover { color: var(--accent); }
 .crumb .sep, .crumb .cur { color: var(--muted); }
 
+.app-tag {
+  font-family: var(--mono);
+  font-size: 0.85em;
+  color: var(--accent);
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+  border-radius: 4px;
+  padding: 0.05rem 0.35rem;
+  letter-spacing: 0;
+  line-height: 1.2;
+}
+
 .navlinks {
   display: flex;
   gap: 1.1rem;
