@@ -1,4 +1,4 @@
-package node
+package listener
 
 import (
 	"bytes"
@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"golang.org/x/time/rate"
 	"tunn.sh/internal/x/link"
 )
 
@@ -57,11 +56,10 @@ func TestDeriveQUICKeysDeterministicAndDistinct(t *testing.T) {
 		t.Fatal("different host keys produced identical TokenGeneratorKey")
 	}
 
-	// Verify listenDirect installs the derived keys on quicTr.
-	srv := newInnerServer(k1, "")
-	dl := listenDirect(srv, io.Discard, StunConfig{Primary: "off"})
-	if dl == nil {
-		t.Fatal("listenDirect returned nil")
+	// Verify New installs the derived keys on quicTr.
+	dl, err := New(Config{HostKey: k1, Stun: StunConfig{Primary: "off"}, DisableMDNS: true, Log: io.Discard})
+	if err != nil || dl == nil {
+		t.Fatalf("New returned (%v, %v)", dl, err)
 	}
 	defer dl.Close()
 	if dl.quicTr.StatelessResetKey == nil || *dl.quicTr.StatelessResetKey != rk1a {
@@ -90,12 +88,11 @@ func (c *retrySniffConn) ReadFrom(p []byte) (int, net.Addr, error) {
 func TestVerifySourceAddressTriggersRetry(t *testing.T) {
 	t.Parallel()
 	key := hostKey(t)
-	srv := newInnerServer(key, "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	dl := startListener(t, key, StunConfig{Primary: "off"})
 
 	// Rate limit of 0 with burst 0 forces VerifySourceAddress to return true
 	// on every incoming handshake, triggering a QUIC Retry round-trip.
-	dl.admission.setVerifyLimiter(rate.NewLimiter(0, 0))
+	dl.admission.setVerifyLimiter(newTokenBucket(0, 0))
 
 	tok := "retry-test-tok"
 	dl.tokens.add(tok)
@@ -145,8 +142,7 @@ func TestVerifySourceAddressTriggersRetry(t *testing.T) {
 func TestUnauthHandshakeCapRejectsExcessAndReleases(t *testing.T) {
 	t.Parallel()
 	key := hostKey(t)
-	srv := newInnerServer(key, "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	dl := startListener(t, key, StunConfig{Primary: "off"})
 
 	dl.admission.setMaxUnauth(2)
 

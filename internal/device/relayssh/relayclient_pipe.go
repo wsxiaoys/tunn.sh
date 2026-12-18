@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/x/link"
 )
 
 // directTCPIP is the direct-tcpip channel payload the relay's handleDirectTCPIP
@@ -87,6 +89,11 @@ type channelPipe struct {
 	writeCh   chan writeReq
 	writeDone chan struct{}
 	writeErr  error
+}
+
+// NewChannelPipe wraps an ssh.Channel in a deadline-capable link.Duplex.
+func NewChannelPipe(ch ssh.Channel, onClose func()) link.Duplex {
+	return newChannelPipe(ch, onClose)
 }
 
 func newChannelPipe(ch ssh.Channel, onClose func()) *channelPipe {

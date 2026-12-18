@@ -16,7 +16,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/resume"
+	"tunn.sh/internal/x/link/internal/resume"
 )
 
 // eventually polls cond until it returns true or timeout elapses, using a

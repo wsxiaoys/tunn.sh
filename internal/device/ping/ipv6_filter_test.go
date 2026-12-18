@@ -347,7 +347,7 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 			CacheDir:    t.TempDir(),
 			StunPrimary: "off",
 			Transport:   tr,
-			newSocket: func() (net.PacketConn, error) {
+			NewSocket: func() (net.PacketConn, error) {
 				pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 				if err != nil {
 					return nil, err
@@ -355,7 +355,7 @@ func TestPingRoutesSkipUnreachableIPv6(t *testing.T) {
 				rec = &recordingPacketConn{PacketConn: pc, dialed: map[string]bool{}}
 				return rec, nil
 			},
-			hasPublicV6: func() bool { return false },
+			HasPublicV6: func() bool { return false },
 			hasLocalV6:  func() bool { return false },
 		})
 		if err != nil {

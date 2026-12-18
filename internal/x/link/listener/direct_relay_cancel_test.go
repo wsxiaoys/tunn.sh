@@ -1,4 +1,4 @@
-package node
+package listener
 
 import (
 	"net"
@@ -17,10 +17,8 @@ const (
 // candidate answers BindAck.
 func TestBindRelayCancelsStalledLoserOnWin(t *testing.T) {
 	t.Parallel()
-	r := newInnerServer(hostKey(t), "")
-	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
-	b := newInnerServer(hostKey(t), "")
-	dlB := startDirect2(t, b, StunConfig{Primary: "off"})
+	dlR := startListener(t, hostKey(t), StunConfig{Primary: "off"})
+	dlB := startListener(t, hostKey(t), StunConfig{Primary: "off"})
 
 	const vni = uint32(0x556677)
 	if _, ok := dlR.relays.install(vni, "cancelA", "cancelB", nil, nil, 0, 0); !ok {
@@ -63,8 +61,7 @@ func TestBindRelayCancelsStalledLoserOnWin(t *testing.T) {
 // leaving it blocked until BindLifetimeMs.
 func TestBindRelayShutdownAbortsInFlight(t *testing.T) {
 	t.Parallel()
-	b := newInnerServer(hostKey(t), "")
-	dlB := startDirect2(t, b, StunConfig{Primary: "off"})
+	dlB := startListener(t, hostKey(t), StunConfig{Primary: "off"})
 
 	bh, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {

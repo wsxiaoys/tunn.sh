@@ -50,7 +50,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/mdns"
+	"tunn.sh/internal/x/link/internal/mdns"
 	"tunn.sh/internal/x/netiface"
 )
 

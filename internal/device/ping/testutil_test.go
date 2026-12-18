@@ -12,6 +12,8 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,8 +22,111 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/geneve"
 )
+
+// testGeneveAddr identifies a Geneve peer by (VNI, UDP AddrPort) for ping tests.
+type testGeneveAddr struct {
+	vni uint32
+	ap  netip.AddrPort
+}
+
+func (a testGeneveAddr) Network() string { return "geneve" }
+func (a testGeneveAddr) String() string {
+	return strconv.FormatUint(uint64(a.vni), 10) + "@" + a.ap.String()
+}
+
+func testUDPAddrPort(addr net.Addr) (netip.AddrPort, bool) {
+	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil {
+		ip, ok := netip.AddrFromSlice(ua.IP)
+		if !ok || ua.Port <= 0 || ua.Port > 65535 {
+			return netip.AddrPort{}, false
+		}
+		return netip.AddrPortFrom(ip.Unmap(), uint16(ua.Port)), true
+	}
+	ap, err := netip.ParseAddrPort(addr.String())
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
+}
+
+type testGenevePkt struct {
+	addr testGeneveAddr
+	data []byte
+}
+
+// testGenevePacketConn is a minimal virtual net.PacketConn for ping tests that
+// strips/prepends the 8-byte Geneve QUIC header without importing the private
+// internal/x/link/internal/geneve package.
+type testGenevePacketConn struct {
+	writeTo   func([]byte, net.Addr) (int, error)
+	localAddr func() net.Addr
+	in        chan testGenevePkt
+	closed    chan struct{}
+	once      sync.Once
+}
+
+func newTestGenevePacketConn(writeTo func([]byte, net.Addr) (int, error), localAddr func() net.Addr, stop <-chan struct{}) *testGenevePacketConn {
+	g := &testGenevePacketConn{
+		writeTo:   writeTo,
+		localAddr: localAddr,
+		in:        make(chan testGenevePkt, 256),
+		closed:    make(chan struct{}),
+	}
+	if stop != nil {
+		go func() {
+			select {
+			case <-stop:
+				_ = g.Close()
+			case <-g.closed:
+			}
+		}()
+	}
+	return g
+}
+
+func (g *testGenevePacketConn) Deliver(vni uint32, ap netip.AddrPort, payload []byte) {
+	cp := make([]byte, len(payload))
+	copy(cp, payload)
+	select {
+	case g.in <- testGenevePkt{addr: testGeneveAddr{vni: vni, ap: ap}, data: cp}:
+	case <-g.closed:
+	default:
+	}
+}
+
+func (g *testGenevePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case pkt := <-g.in:
+		return copy(p, pkt.data), pkt.addr, nil
+	case <-g.closed:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (g *testGenevePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	ga, ok := addr.(testGeneveAddr)
+	if !ok {
+		return 0, errors.New("testGenevePacketConn: unexpected addr type")
+	}
+	buf := make([]byte, link.GeneveHeaderLen+len(p))
+	link.WriteGeneveHeader(buf, link.GeneveProtoQUIC, ga.vni)
+	copy(buf[link.GeneveHeaderLen:], p)
+	if _, err := g.writeTo(buf, net.UDPAddrFromAddrPort(ga.ap)); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (g *testGenevePacketConn) Close() error {
+	g.once.Do(func() { close(g.closed) })
+	return nil
+}
+
+func (g *testGenevePacketConn) LocalAddr() net.Addr              { return g.localAddr() }
+func (g *testGenevePacketConn) SetDeadline(time.Time) error      { return nil }
+func (g *testGenevePacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (g *testGenevePacketConn) SetWriteDeadline(time.Time) error { return nil }
 
 func testHostKey(t *testing.T) ed25519.PrivateKey {
 	t.Helper()
@@ -90,7 +195,7 @@ type nodeSim struct {
 	pc       net.PacketConn
 	tr       *quic.Transport
 	ln       *quic.Listener
-	genevePC *geneve.PacketConn
+	genevePC *testGenevePacketConn
 	relayTr  *quic.Transport
 	relayLn  *quic.Listener
 	stop     chan struct{}
@@ -128,7 +233,7 @@ func startSim(t *testing.T, key ed25519.PrivateKey, token string, pc net.PacketC
 		t.Fatal(err)
 	}
 	stop := make(chan struct{})
-	genevePC := geneve.NewPacketConn(tr.WriteTo, pc.LocalAddr, stop)
+	genevePC := newTestGenevePacketConn(tr.WriteTo, pc.LocalAddr, stop)
 	relayTr := &quic.Transport{Conn: genevePC}
 	relayLn, err := relayTr.Listen(tlsConf, &quic.Config{DisablePathMTUDiscovery: true, InitialPacketSize: 1200})
 	if err != nil {
@@ -206,7 +311,7 @@ func (s *nodeSim) answerProbes(token string) {
 					}
 				}
 			case link.GeneveProtoQUIC:
-				if ap, ok := geneve.UDPAddrPort(addr); ok {
+				if ap, ok := testUDPAddrPort(addr); ok {
 					s.genevePC.Deliver(vni, ap, b[link.GeneveHeaderLen:])
 				}
 			}

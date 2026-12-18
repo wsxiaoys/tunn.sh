@@ -636,7 +636,7 @@ func TestStartupGatherAndResolveOverlap(t *testing.T) {
 		Transport:     tr,
 		StunPrimary:   stunAddr,
 		StunSecondary: "off",
-		newSocket:     func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
+		NewSocket:     func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
 	})
 	if err != nil {
 		t.Fatalf("Ping: %v", err)
@@ -823,7 +823,7 @@ func TestPingOldNodeAllRoutesUnsupported(t *testing.T) {
 		Target:    "gpu",
 		Count:     1,
 		Transport: tr,
-		newSocket: func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
+		NewSocket: func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
 	})
 	if err != nil {
 		t.Fatalf("Ping: %v", err)
@@ -847,7 +847,7 @@ func TestPingResolveError(t *testing.T) {
 	_, err := Ping(context.Background(), PingConfig{
 		Target:    "gpu",
 		Transport: tr,
-		newSocket: func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
+		NewSocket: func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
 	})
 	if err == nil || !strings.Contains(err.Error(), "no such node") {
 		t.Fatalf("Ping err = %v; want the resolve error", err)

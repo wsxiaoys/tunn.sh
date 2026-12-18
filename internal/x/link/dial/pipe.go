@@ -11,7 +11,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/resume"
+	"tunn.sh/internal/x/link/internal/resume"
 )
 
 // openDirect wraps a non-resume winning path as a net.Conn (with CloseWrite)

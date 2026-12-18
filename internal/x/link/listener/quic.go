@@ -1,4 +1,4 @@
-package node
+package listener
 
 import (
 	"context"
@@ -17,11 +17,9 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"golang.org/x/time/rate"
 
-	"tunn.sh/internal/exit"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/geneve"
+	"tunn.sh/internal/x/link/internal/geneve"
 )
 
 const (
@@ -29,9 +27,54 @@ const (
 	hkdfInfoTokenGenerator = "tunn.sh/quic/token-generator/v1"
 )
 
+// quicConfig is the QUIC configuration for a direct or peer-relay connection on
+// either end of the link. The receive windows are sized for a high-BDP WAN
+// link so neither end throttles the other; the listener and the dialer use the
+// same values.
+func quicConfig() *quic.Config {
+	return &quic.Config{
+		MaxIdleTimeout:                 link.QUICIdleTimeout,
+		KeepAlivePeriod:                link.QUICKeepAlive,
+		InitialPacketSize:              link.QUICInitialPacketSize,
+		InitialStreamReceiveWindow:     link.QUICStreamWindowInitial,
+		MaxStreamReceiveWindow:         link.QUICStreamWindowMax,
+		InitialConnectionReceiveWindow: link.QUICConnWindowInitial,
+		MaxConnectionReceiveWindow:     link.QUICConnWindowMax,
+		EnableDatagrams:                true,
+	}
+}
+
+// quicListenerConfig is quicConfig plus the incoming-stream caps for the
+// QUIC listener. MaxIncomingStreams is set to link.QUICMaxIncomingStreams
+// (513 = Stream 0 + 512 outbound exit TCP streams), while handleQUIC still
+// enforces at most 1 stream on DirectALPN3 connections and requires Stream 0
+// authentication before accepting streams 1..N on DirectALPNExit connections.
+//
+// Allow0RTT lets a repeat DirectALPN3 caller resume its TLS session and send
+// the first byte in 0-RTT. DirectALPNExit uses an isolated TLS config with
+// SessionTicketsDisabled so 0-RTT never applies to exit connections.
+func quicListenerConfig() *quic.Config {
+	c := quicConfig()
+	c.MaxIncomingStreams = link.QUICMaxIncomingStreams
+	c.MaxIncomingUniStreams = link.QUICMaxIncomingUniStreams
+	c.Allow0RTT = true
+	return c
+}
+
+// relayQUICListenerConfig is quicListenerConfig tuned for the virtual Geneve
+// PacketConn (relayTr): the 8-byte Geneve header shrinks path MTU by 8 bytes
+// and the virtual PacketConn cannot set DF or run kernel PMTUD, so PMTUD is
+// disabled and InitialPacketSize is capped conservatively at 1200 bytes.
+func relayQUICListenerConfig() *quic.Config {
+	c := quicListenerConfig()
+	c.DisablePathMTUDiscovery = true
+	c.InitialPacketSize = 1200
+	return c
+}
+
 // deriveQUICKeys derives deterministic 32-byte QUIC StatelessResetKey and
 // TokenGeneratorKey values from the node's persistent ed25519 host key seed
-// via HKDF-SHA256, so a node restart can still send valid stateless resets for
+// via HKDF-SHA256, so a restart can still send valid stateless resets for
 // pre-restart connections and decrypt prior address-validation tokens.
 func deriveQUICKeys(hostPriv ed25519.PrivateKey) (quic.StatelessResetKey, quic.TokenGeneratorKey, error) {
 	var (
@@ -80,13 +123,59 @@ func (t *ticketKeyState) rotate() {
 	conf.SetSessionTicketKeys([][32]byte{key})
 }
 
+// tokenBucket is a stdlib-only token-bucket rate limiter matching
+// x/time/rate.Limiter.Allow semantics.
+type tokenBucket struct {
+	mu     sync.Mutex
+	rate   float64 // tokens per second
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func newTokenBucket(ratePerSec float64, burst int) *tokenBucket {
+	b := float64(burst)
+	if b < 0 {
+		b = 0
+	}
+	return &tokenBucket{
+		rate:   ratePerSec,
+		burst:  b,
+		tokens: b,
+		last:   time.Now(),
+	}
+}
+
+func (tb *tokenBucket) Allow() bool {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	if tb.burst <= 0 {
+		return false
+	}
+	now := time.Now()
+	if tb.rate > 0 {
+		if elapsed := now.Sub(tb.last).Seconds(); elapsed > 0 {
+			tb.tokens += elapsed * tb.rate
+			if tb.tokens > tb.burst {
+				tb.tokens = tb.burst
+			}
+			tb.last = now
+		}
+	}
+	if tb.tokens < 1.0 {
+		return false
+	}
+	tb.tokens -= 1.0
+	return true
+}
+
 // quicAdmission bounds unvalidated and unauthenticated QUIC handshakes:
 // verifyLimiter triggers QUIC Retry via Transport.VerifySourceAddress, and
 // maxUnauth / unauth cap concurrent connections that have not yet completed
 // authentication.
 type quicAdmission struct {
 	mu               sync.Mutex
-	verifyLimiter    *rate.Limiter
+	verifyLimiter    *tokenBucket
 	maxUnauth        int
 	unauth           atomic.Int64
 	acceptStreamErrs atomic.Int64
@@ -95,7 +184,7 @@ type quicAdmission struct {
 func (a *quicAdmission) ensureDefaultLimiter() {
 	a.mu.Lock()
 	if a.verifyLimiter == nil {
-		a.verifyLimiter = rate.NewLimiter(defaultVerifyRate, defaultVerifyBurst)
+		a.verifyLimiter = newTokenBucket(defaultVerifyRate, defaultVerifyBurst)
 	}
 	a.mu.Unlock()
 }
@@ -110,7 +199,7 @@ func (a *quicAdmission) shouldVerify() bool {
 	return !lim.Allow()
 }
 
-func (a *quicAdmission) setVerifyLimiter(lim *rate.Limiter) {
+func (a *quicAdmission) setVerifyLimiter(lim *tokenBucket) {
 	a.mu.Lock()
 	a.verifyLimiter = lim
 	a.mu.Unlock()
@@ -162,8 +251,8 @@ func releaseUnauthSlot(ctx context.Context) {
 
 // startQUIC mints a TLS 1.3 certificate from the node's ed25519 host key and
 // starts a QUIC listener on the demultiplexed QUIC view of the shared socket.
-func (d *directLink) startQUIC(pc net.PacketConn) error {
-	cert, err := selfSignedCert(d.srv.hostPriv)
+func (l *Listener) startQUIC(pc net.PacketConn) error {
+	cert, err := selfSignedCert(l.hostPriv)
 	if err != nil {
 		return err
 	}
@@ -184,19 +273,17 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 		MinVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
 	}
-	// One session-ticket key for the whole directLink lifetime, set explicitly so
+	// One session-ticket key for the whole Listener lifetime, set explicitly so
 	// tickets minted on one tunn-direct/3 connection decrypt on the next (a
-	// 0-RTT resumption). crypto/tls auto-generates keys lazily per *tls.Config;
-	// with a per-connection clone (older quic-go / Go workarounds) that would
-	// seed a fresh key per handshake and no ticket would ever resume.
+	// 0-RTT resumption).
 	var ticketKey [32]byte
 	if _, err := rand.Read(ticketKey[:]); err != nil {
 		return err
 	}
 	v3.SetSessionTicketKeys([][32]byte{ticketKey})
 	// Keep the rung-3 config reachable so a revoked caller key can rotate the
-	// ticket key (rotateTicketKey), invalidating every ticket minted under it.
-	d.tickets.setConfig(v3)
+	// ticket key (RotateTicketKey), invalidating every ticket minted under it.
+	l.tickets.setConfig(v3)
 	// Dedicated TLS config for DirectALPNExit ("tunn-exit/1"): isolated from
 	// v3 with SessionTicketsDisabled so 0-RTT tickets can never cross ALPNs or
 	// bypass Stream 0 SSH-key challenge-response auth.
@@ -217,20 +304,20 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 			MinVersion:   tls.VersionTLS13,
 			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 				if offersProto(hello.SupportedProtos, link.DirectALPNExit) {
-					if !allowExit || !d.exitEnabled {
+					if !allowExit || !l.exitEnabled {
 						return nil, errors.New("direct: unsupported ALPN")
 					}
 					// Exit connections require a valid punch token (or LAN token)
 					// in EncodeDirectSNI; ticket-only SNIs are never admitted.
 					if tok, _, ok := link.ParseDirectSNI(hello.ServerName); ok {
-						if d.tokens.valid(tok) {
+						if l.tokens.valid(tok) {
 							return exitTLS, nil
 						}
 						var remote net.Addr
 						if hello.Conn != nil {
 							remote = hello.Conn.RemoteAddr()
 						}
-						if d.validLANToken(tok, remote) {
+						if l.validLANToken(tok, remote) {
 							return exitTLS, nil
 						}
 					}
@@ -248,14 +335,14 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 				// token once the handshake is done, matches a relay token to its
 				// pairing slot, and enforces DidResume for the ticket-only name.
 				if tok, flags, ok := link.ParseDirectSNI(hello.ServerName); ok {
-					if d.tokens.valid(tok) {
+					if l.tokens.valid(tok) {
 						return v3, nil
 					}
 					var remote net.Addr
 					if hello.Conn != nil {
 						remote = hello.Conn.RemoteAddr()
 					}
-					if flags&link.DirectFlagDiag == 0 && d.validLANToken(tok, remote) {
+					if flags&link.DirectFlagDiag == 0 && l.validLANToken(tok, remote) {
 						return v3NoTicket, nil
 					}
 				}
@@ -268,50 +355,50 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 	}
 	tlsConf := buildTLSConf(true)
 	relayTLSConf := buildTLSConf(false)
-	resetKey, tokenKey, err := deriveQUICKeys(d.srv.hostPriv)
+	resetKey, tokenKey, err := deriveQUICKeys(l.hostPriv)
 	if err != nil {
 		return err
 	}
-	d.admission.ensureDefaultLimiter()
+	l.admission.ensureDefaultLimiter()
 	qconf := quicListenerConfig()
-	d.quicTr = &quic.Transport{
+	l.quicTr = &quic.Transport{
 		Conn:              pc,
 		StatelessResetKey: &resetKey,
 		TokenGeneratorKey: &tokenKey,
 		VerifySourceAddress: func(_ net.Addr) bool {
-			return d.admission.shouldVerify()
+			return l.admission.shouldVerify()
 		},
 		ConnContext: func(ctx context.Context, _ *quic.ClientInfo) (context.Context, error) {
-			return d.admission.acquireUnauthSlot(ctx)
+			return l.admission.acquireUnauthSlot(ctx)
 		},
 	}
 	// ListenEarly (with Allow0RTT on qconf) lets a repeat caller resume and send
 	// its first byte in 0-RTT; Accept still returns an ordinary *quic.Conn, and
 	// a 1-RTT connection is served exactly as before.
-	ln, err := d.quicTr.ListenEarly(tlsConf, qconf)
+	ln, err := l.quicTr.ListenEarly(tlsConf, qconf)
 	if err != nil {
 		return err
 	}
-	d.quicLn = ln
+	l.quicLn = ln
 
 	// Second quic.Transport over the virtual Geneve PacketConn so relayed
-	// peers handshake tunn-direct/3 end-to-end with this node (reusing the
+	// peers handshake tunn-direct/3 end-to-end with this listener (reusing the
 	// exact same v3 TLS config / 0-RTT ticket key while refusing
-	// DirectALPNExit) while direct paths keep full GSO/ECN/DF on d.quicTr.
-	d.genevePC = geneve.NewPacketConn(d.quicTr.WriteTo, d.quicTr.Conn.LocalAddr, d.closed)
-	d.geneveBinder = geneve.NewBinder(d.quicTr.WriteTo, d.closed)
-	d.relayTr = &quic.Transport{
-		Conn:                d.genevePC,
+	// DirectALPNExit) while direct paths keep full GSO/ECN/DF on l.quicTr.
+	l.genevePC = geneve.NewPacketConn(l.quicTr.WriteTo, l.quicTr.Conn.LocalAddr, l.closed)
+	l.geneveBinder = geneve.NewBinder(l.quicTr.WriteTo, l.closed)
+	l.relayTr = &quic.Transport{
+		Conn:                l.genevePC,
 		StatelessResetKey:   &resetKey,
 		TokenGeneratorKey:   &tokenKey,
-		VerifySourceAddress: d.quicTr.VerifySourceAddress,
-		ConnContext:         d.quicTr.ConnContext,
+		VerifySourceAddress: l.quicTr.VerifySourceAddress,
+		ConnContext:         l.quicTr.ConnContext,
 	}
-	relayLn, err := d.relayTr.ListenEarly(relayTLSConf, relayQUICListenerConfig())
+	relayLn, err := l.relayTr.ListenEarly(relayTLSConf, relayQUICListenerConfig())
 	if err != nil {
 		return err
 	}
-	d.relayLn = relayLn
+	l.relayLn = relayLn
 	return nil
 }
 
@@ -327,20 +414,20 @@ func offersProto(protos []string, want string) bool {
 
 // acceptQUIC accepts QUIC connections from both the direct and Geneve relay
 // listeners until ctx is done.
-func (d *directLink) acceptQUIC(ctx context.Context) {
-	if d.relayLn != nil {
-		go d.acceptQUICListener(ctx, d.relayLn, "peer-relay")
+func (l *Listener) acceptQUIC(ctx context.Context) {
+	if l.relayLn != nil {
+		go l.acceptQUICListener(ctx, l.relayLn, "peer-relay")
 	}
-	d.acceptQUICListener(ctx, d.quicLn, "direct")
+	l.acceptQUICListener(ctx, l.quicLn, "direct")
 }
 
-func (d *directLink) acceptQUICListener(ctx context.Context, ln *quic.EarlyListener, pathKind string) {
+func (l *Listener) acceptQUICListener(ctx context.Context, ln *quic.EarlyListener, pathKind string) {
 	for {
 		conn, err := ln.Accept(ctx)
 		if err != nil {
 			return
 		}
-		go d.handleQUIC(ctx, conn, pathKind)
+		go l.handleQUIC(ctx, conn, pathKind)
 	}
 }
 
@@ -352,7 +439,7 @@ func (d *directLink) acceptQUICListener(ctx context.Context, ln *quic.EarlyListe
 //     at all. It is admitted ONLY when the TLS handshake resumed a prior
 //     tunn-direct/3 session (TLS.DidResume); otherwise the connection is closed
 //     without serving anything, so a caller with no ticket — or one whose
-//     ticket the node just invalidated via rotateTicketKey — cannot open a
+//     ticket the listener just invalidated via RotateTicketKey — cannot open a
 //     session.
 //
 // The punch token is validated during the TLS handshake (see startQUIC), so
@@ -362,14 +449,14 @@ func (d *directLink) acceptQUICListener(ctx context.Context, ln *quic.EarlyListe
 // candidates in parallel with the same token, so consuming before AcceptStream
 // would let a half-open or losing candidate burn the token and reject every
 // working candidate.
-func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind string) {
+func (l *Listener) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind string) {
 	defer func() {
 		releaseUnauthSlot(conn.Context())
 		_ = conn.CloseWithError(0, "")
 	}()
 	state := conn.ConnectionState()
 	if state.TLS.NegotiatedProtocol == link.DirectALPNExit {
-		d.handleExitQUIC(ctx, conn, state, pathKind)
+		l.handleExitQUIC(ctx, conn, state, pathKind)
 		return
 	}
 	tok, flags, ok := link.ParseDirectSNI(state.TLS.ServerName)
@@ -387,18 +474,18 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind s
 		flags = tflags
 		ticketOnly = true
 	}
-	sctx, cancel := context.WithTimeout(ctx, d.prefaceTimeout)
+	sctx, cancel := context.WithTimeout(ctx, l.prefaceTimeout)
 	defer cancel()
 	stream, err := conn.AcceptStream(sctx)
 	if err != nil {
-		d.admission.acceptStreamErrs.Add(1)
+		l.admission.acceptStreamErrs.Add(1)
 		return
 	}
 	if !ticketOnly {
-		if d.tokens.use(tok) {
-			d.signalPunch(tok)
-		} else if flags&link.DirectFlagDiag == 0 && d.validLANToken(tok, conn.RemoteAddr()) {
-			d.signalPunch(tok)
+		if l.tokens.use(tok) {
+			l.signalPunch(tok)
+		} else if flags&link.DirectFlagDiag == 0 && l.validLANToken(tok, conn.RemoteAddr()) {
+			l.signalPunch(tok)
 		} else {
 			_ = stream.Close()
 			return
@@ -426,9 +513,13 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind s
 	qc := &quicStreamConn{Stream: stream, conn: conn}
 	switch {
 	case flags&link.DirectFlagDiag != 0:
-		d.srv.serveDiag(qc)
+		if l.onDiagStream != nil {
+			l.onDiagStream(ctx, qc)
+		} else {
+			_ = qc.Close()
+		}
 	case flags&link.DirectFlagResume != 0:
-		d.srv.serveResume(qc, d.srv.resume)
+		l.ServeResume(qc)
 		// Allow quic-go to flush any buffered frameInvalid + FIN to the peer
 		// before defer conn.CloseWithError(0, "") sends CONNECTION_CLOSE and
 		// drops undelivered stream bytes (which would otherwise mask
@@ -438,67 +529,62 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind s
 		case <-time.After(250 * time.Millisecond):
 		}
 	default:
-		d.srv.serveConn(qc)
+		if l.onStream != nil {
+			l.onStream(ctx, qc)
+		} else {
+			_ = qc.Close()
+		}
 	}
 }
 
 // handleExitQUIC serves a DirectALPNExit ("tunn-exit/1") QUIC connection:
 // accepts ONLY Stream 0 (client-writes-first hello), validates and consumes the
-// punch token, keeps unauthSlot held until Stream 0 SSH-key authentication
-// succeeds, and only then accepts outbound TCP streams 1..N.
-func (d *directLink) handleExitQUIC(ctx context.Context, conn *quic.Conn, state quic.ConnectionState, pathKind string) {
-	if !d.exitEnabled || pathKind == "peer-relay" {
+// punch token, keeps unauthSlot held until Stream 0 authentication succeeds,
+// and dispatches to the injected ExitHandler.
+func (l *Listener) handleExitQUIC(ctx context.Context, conn *quic.Conn, state quic.ConnectionState, pathKind string) {
+	if !l.exitEnabled || pathKind == "peer-relay" {
 		return
 	}
 	tok, _, ok := link.ParseDirectSNI(state.TLS.ServerName)
 	if !ok {
 		return
 	}
-	sctx, cancel := context.WithTimeout(ctx, d.prefaceTimeout)
+	sctx, cancel := context.WithTimeout(ctx, l.prefaceTimeout)
 	defer cancel()
 	stream0, err := conn.AcceptStream(sctx)
 	if err != nil {
-		d.admission.acceptStreamErrs.Add(1)
+		l.admission.acceptStreamErrs.Add(1)
 		return
 	}
-	if d.tokens.use(tok) {
-		d.signalPunch(tok)
-	} else if d.validLANToken(tok, conn.RemoteAddr()) {
-		d.signalPunch(tok)
+	if l.tokens.use(tok) {
+		l.signalPunch(tok)
+	} else if l.validLANToken(tok, conn.RemoteAddr()) {
+		l.signalPunch(tok)
 	} else {
 		_ = stream0.Close()
 		return
 	}
-	hostPub, _ := d.srv.hostPriv.Public().(ed25519.PublicKey)
-	srv := d.exitSrv
-	if srv == nil {
-		srv = &exit.Server{}
+	if l.exitHandler == nil {
+		_ = stream0.Close()
+		return
 	}
-	srv.ServeConn(ctx, conn, stream0, exit.ServeOptions{
-		PrefaceTimeout:  d.prefaceTimeout,
-		HostPub:         hostPub,
-		AuthAndRegister: d.srv.authExitConn,
-		Unregister:      d.srv.exitRegistry.Unregister,
-		OnAuthSuccess:   func() { releaseUnauthSlot(conn.Context()) },
-		PathKind:        pathKind,
+	l.exitHandler.ServeExit(ctx, conn, stream0, pathKind, func() {
+		releaseUnauthSlot(conn.Context())
 	})
 }
 
-// rotateTicketKey installs a fresh 32-byte TLS 1.3 session-ticket key on the
+// RotateTicketKey installs a fresh 32-byte TLS 1.3 session-ticket key on the
 // rung-3 listener, immediately invalidating every ticket minted under the
-// previous key. It is called from innerServer.setKeys when a previously
-// authorized caller key is removed, so a revoked key's warm 0-RTT LAN path
-// stops working at once (handleQUIC3 then sees DidResume == false and closes).
-// A nil listener or a failed key read is a no-op.
-func (d *directLink) rotateTicketKey() {
-	if d == nil {
+// previous key. A nil listener or a failed key read is a no-op.
+func (l *Listener) RotateTicketKey() {
+	if l == nil {
 		return
 	}
-	d.tickets.rotate()
+	l.tickets.rotate()
 }
 
-// quicStreamConn adapts a QUIC stream to net.Conn for the inner SSH server: the
-// stream's Read/Write/Close/deadlines, plus the connection's addresses.
+// quicStreamConn adapts a QUIC stream to net.Conn: the stream's
+// Read/Write/Close/deadlines, plus the connection's addresses.
 type quicStreamConn struct {
 	*quic.Stream
 	conn *quic.Conn
@@ -529,6 +615,9 @@ func (c *quicStreamConn) Close() error {
 // ed25519 host key, so a caller can pin the QUIC cert against the host_key it
 // learned over the relay.
 func selfSignedCert(priv ed25519.PrivateKey) (tls.Certificate, error) {
+	if len(priv) != ed25519.PrivateKeySize {
+		return tls.Certificate{}, errors.New("direct: host key is not ed25519")
+	}
 	pub, ok := priv.Public().(ed25519.PublicKey)
 	if !ok {
 		return tls.Certificate{}, errors.New("direct: host key is not ed25519")

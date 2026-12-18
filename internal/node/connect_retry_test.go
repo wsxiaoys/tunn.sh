@@ -18,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/x/link/listener"
 )
 
 // retryConfig builds a Config that touches no network: a loopback relay string
@@ -60,7 +61,7 @@ func TestRunRetriesTransientInitialConnect(t *testing.T) {
 	connectedCh := make(chan struct{}, 1)
 	cfg := retryConfig(t, &lockedBuf{}, &nodeHooks{
 		initialBackoff: time.Millisecond,
-		connectOnce: func(ctx context.Context, _ Config, _ *innerServer, _ *directLink, connected *bool, _ bool) error {
+		connectOnce: func(ctx context.Context, _ Config, _ *innerServer, _ *listener.Listener, connected *bool, _ bool) error {
 			n := atomic.AddInt32(&attempts, 1)
 			if n <= 2 {
 				return errors.New("dial tcp 203.0.113.7:22: network is unreachable")
@@ -113,7 +114,7 @@ func TestRunDoesNotRetryFatalError(t *testing.T) {
 	var attempts int32
 	cfg := retryConfig(t, &lockedBuf{}, &nodeHooks{
 		initialBackoff: time.Millisecond,
-		connectOnce: func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
+		connectOnce: func(context.Context, Config, *innerServer, *listener.Listener, *bool, bool) error {
 			atomic.AddInt32(&attempts, 1)
 			return &FatalError{Msg: "not authorized"}
 		},
@@ -140,7 +141,7 @@ func TestRunCancelDuringInitialBackoff(t *testing.T) {
 	log := &lockedBuf{}
 	cfg := retryConfig(t, log, &nodeHooks{
 		initialBackoff: 30 * time.Second,
-		connectOnce: func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
+		connectOnce: func(context.Context, Config, *innerServer, *listener.Listener, *bool, bool) error {
 			return errors.New("dial tcp 203.0.113.7:22: network is unreachable")
 		},
 	})
@@ -181,7 +182,7 @@ func TestRunPublishesLiveStatus(t *testing.T) {
 		hooks: &nodeHooks{
 			initialBackoff: time.Hour,
 			ssh443Mode:     func() string { return "off" },
-			connectOnce: func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
+			connectOnce: func(context.Context, Config, *innerServer, *listener.Listener, *bool, bool) error {
 				return errors.New("dial tcp 203.0.113.7:22: connection refused")
 			},
 		},
@@ -242,7 +243,7 @@ func TestRunKeepsHostKeyInDataDir(t *testing.T) {
 		hooks: &nodeHooks{
 			initialBackoff: time.Hour,
 			ssh443Mode:     func() string { return "off" },
-			connectOnce: func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
+			connectOnce: func(context.Context, Config, *innerServer, *listener.Listener, *bool, bool) error {
 				return errors.New("dial tcp 203.0.113.7:22: connection refused")
 			},
 		},

@@ -1,4 +1,4 @@
-package node
+package listener
 
 import (
 	"context"
@@ -10,9 +10,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/cand"
-	"tunn.sh/internal/x/link/geneve"
+	"tunn.sh/internal/x/link/internal/cand"
+	"tunn.sh/internal/x/link/internal/geneve"
 )
 
 const (
@@ -215,7 +216,7 @@ func (t *relayTable) install(vni uint32, tokA, tokB string, aC, bC []link.Candid
 	return s, true
 }
 
-// remove deletes the slot for vni (used if armRelaySlot fails to send its OK).
+// remove deletes the slot for vni (used if HandleRelay's caller fails to send its OK).
 func (t *relayTable) remove(vni uint32) {
 	t.mu.Lock()
 	delete(t.slots, vni)
@@ -234,7 +235,7 @@ func (t *relayTable) activeCount() int {
 // valid reports whether tok belongs to any live slot (used by handleProbe so
 // pinhole punch probes carrying a relay token are accepted).
 func (t *relayTable) valid(tok string) bool {
-	if tok == "" {
+	if t == nil || tok == "" {
 		return false
 	}
 	now := time.Now()
@@ -453,8 +454,15 @@ func (t *relayTable) forward(vni uint32, from net.Addr, rawPkt []byte, writeTo f
 // candidates with the 3-way anti-amplification Bind handshake (waitAck=true)
 // so R records B's live UDP AddrPort and forwards A's end-to-end tunn-direct/3
 // QUIC packets straight to B's virtual geneve.PacketConn / relayTr.
-func (d *directLink) bindRelay(ctrl link.RelayControl) {
-	if ctrl.VNI == 0 || ctrl.VNI > link.GeneveMaxVNI || ctrl.Token == "" || d.geneveBinder == nil {
+func (l *Listener) bindRelay(ctrl link.RelayControl) {
+	l.bindRelayCtx(context.Background(), ctrl)
+}
+
+// bindRelayCtx is bindRelay with a parent context that aborts the in-flight
+// bind (used by HandleRelay to cancel target-role binds whose RelayControlResp
+// could not be written to the relay).
+func (l *Listener) bindRelayCtx(parent context.Context, ctrl link.RelayControl) {
+	if ctrl.VNI == 0 || ctrl.VNI > link.GeneveMaxVNI || ctrl.Token == "" || l.geneveBinder == nil {
 		return
 	}
 	cands := usableCandidates(ctrl.RelayCands)
@@ -465,15 +473,15 @@ func (d *directLink) bindRelay(ctrl link.RelayControl) {
 	if ctrl.BindLifetimeMs > 0 {
 		timeout = time.Duration(ctrl.BindLifetimeMs) * time.Millisecond
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
-	// Cancel in-flight binds promptly on node shutdown.
+	// Cancel in-flight binds promptly on listener shutdown.
 	stopClosed := make(chan struct{})
 	defer close(stopClosed)
 	go func() {
 		select {
-		case <-d.closed:
+		case <-l.closed:
 			cancel()
 		case <-stopClosed:
 		}
@@ -486,15 +494,15 @@ func (d *directLink) bindRelay(ctrl link.RelayControl) {
 
 	win := make(chan struct{}, 1)
 	var wg sync.WaitGroup
-	for _, cand := range cands {
-		addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(cand.Host, strconv.Itoa(cand.Port)))
+	for _, c := range cands {
+		addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
 		if err != nil {
 			continue
 		}
 		wg.Add(1)
 		go func(addr *net.UDPAddr) {
 			defer wg.Done()
-			if err := d.geneveBinder.Bind(ctx, addr, ctrl.VNI, ctrl.Token, true); err == nil {
+			if err := l.geneveBinder.Bind(ctx, addr, ctrl.VNI, ctrl.Token, true); err == nil {
 				select {
 				case win <- struct{}{}:
 				default:

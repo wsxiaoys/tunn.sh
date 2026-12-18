@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/mdns"
+	"tunn.sh/internal/x/link/internal/mdns"
 )
 
 // defaultMDNSTimeout bounds how long learnPeer waits for mDNS LAN discovery

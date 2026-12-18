@@ -41,8 +41,8 @@ func TestRunnerDbgConcurrent(t *testing.T) {
 }
 
 // TestRunnerDbgOff proves the false spellings keep diagnostics off: the old
-// `os.Getenv("TUNN_DEBUG") != ""` parser treated TUNN_DEBUG=0/-false as
-// *enabled*, so this pins the fix.
+// non-empty env-var check treated TUNN_DEBUG=0/-false as *enabled*, so this
+// pins the fix.
 func TestRunnerDbgOff(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer

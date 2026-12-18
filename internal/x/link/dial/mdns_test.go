@@ -16,7 +16,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/mdns"
+	"tunn.sh/internal/x/link/internal/mdns"
 )
 
 // deadRelayTransport simulates a completely unreachable relay: StartPunch and

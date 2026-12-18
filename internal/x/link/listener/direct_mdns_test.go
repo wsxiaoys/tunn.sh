@@ -1,86 +1,59 @@
-package node
+package listener
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"io"
 	"net"
-	"strconv"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"golang.org/x/crypto/ssh"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/mdns"
+	"tunn.sh/internal/x/link/internal/mdns"
 )
 
-func testDirectNode(t *testing.T, hub *mdns.Hub, room, name string, authorized ...ssh.PublicKey) (*directLink, ssh.Signer) {
+func testDirectNode(t *testing.T, hub *mdns.Hub, room, name string) *Listener {
 	t.Helper()
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
+	priv := hostKey(t)
+	d, err := New(Config{
+		HostKey:        priv,
+		Stun:           StunConfig{Primary: "off"},
+		DisableMDNS:    false,
+		Log:            io.Discard,
+		OnStream:       echoStream,
+		OnDiagStream:   echoStream,
+		mdnsTransports: []mdns.Transport{hub.Join()},
+	})
+	if err != nil || d == nil {
+		t.Fatalf("New returned (%v, %v)", d, err)
 	}
-	signer, err := ssh.NewSignerFromKey(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := newInnerServer(priv, "")
-	srv.ctx = t.Context()
-	srv.log = io.Discard
-	if len(authorized) > 0 {
-		var lines []string
-		for _, k := range authorized {
-			lines = append(lines, string(bytes.TrimSpace(ssh.MarshalAuthorizedKey(k))))
-		}
-		srv.setKeys(lines)
-	}
-	d := listenDirect(srv, io.Discard, StunConfig{Primary: "off"})
-	if d == nil {
-		t.Fatal("listenDirect returned nil")
-	}
-	d.mdns.enabled = true
-	d.mdns.transports = []mdns.Transport{hub.Join()}
-	d.setRoom(room, name)
+	d.SetRoom(room, name)
 	t.Cleanup(func() { _ = d.Close() })
-	go d.serve(t.Context())
-	return d, signer
+	go d.Start(t.Context())
+	return d
 }
 
-// TestMDNSTwoNodesZeroRelayLANDirect is the card's two-node zero-relay
-// acceptance test: Node A and Node B run with NO relay at all, discover each
-// other over an injected in-process multicast group, and establish a real
-// QUIC + pinned-host-key + room-scoped LAN-token direct SSH connection.
+// TestMDNSTwoNodesZeroRelayLANDirect is the two-node zero-relay acceptance
+// test: Node A and Node B run with NO relay at all, discover each other over an
+// injected in-process multicast group, and establish a real QUIC +
+// pinned-host-key + room-scoped LAN-token direct connection.
 func TestMDNSTwoNodesZeroRelayLANDirect(t *testing.T) {
-	// Point TUNN_DIRECT_ADVERTISE to loopback? No — each node binds its own
-	// ephemeral UDP port, so we let each node advertise its real local port.
 	hub := mdns.NewHub()
 	room := "airgap-lab-7"
 
-	// Create a shared caller SSH keypair authorized on both nodes (as in a room).
-	_, callerPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	callerSigner, err := ssh.NewSignerFromKey(callerPriv)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	nodeA, _ := testDirectNode(t, hub, room, "node-a", callerSigner.PublicKey())
-	nodeB, _ := testDirectNode(t, hub, room, "node-b", callerSigner.PublicKey())
+	nodeA := testDirectNode(t, hub, room, "node-a")
+	nodeB := testDirectNode(t, hub, room, "node-b")
 
 	// Wait for nodeA's mDNS service to discover nodeB (and vice versa) with zero
 	// relay involvement.
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 
-	waitSvc := func(d *directLink) *mdns.Service {
+	waitSvc := func(d *Listener) *mdns.Service {
 		t.Helper()
 		var svc *mdns.Service
-		eventually(t, time.Second, "directLink to start mDNS service", func() bool {
+		eventually(t, time.Second, "Listener to start mDNS service", func() bool {
 			svc = d.mdns.service()
 			return svc != nil
 		})
@@ -123,37 +96,24 @@ func TestMDNSTwoNodesZeroRelayLANDirect(t *testing.T) {
 	qc := &quicStreamConn{Stream: st, conn: qconn}
 	defer qc.Close()
 
-	// Complete an end-to-end SSH handshake over the discovered LAN direct link,
-	// pinning nodeB's SSH host key to the same key learned via mDNS.
-	sshConf := &ssh.ClientConfig{
-		User: "dev",
-		Auth: []ssh.AuthMethod{ssh.PublicKeys(callerSigner)},
-		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
-			cp, ok := key.(ssh.CryptoPublicKey)
-			if !ok {
-				t.Fatal("not a crypto key")
-			}
-			pub, ok := cp.CryptoPublicKey().(ed25519.PublicKey)
-			if !ok || !pub.Equal(peerB.HostPub) {
-				t.Fatalf("SSH host key does not match mDNS-pinned key")
-			}
-			return nil
-		},
-		Timeout: 2 * time.Second,
+	const msg = "hello-zero-relay-mdns"
+	if _, err := qc.Write([]byte(msg)); err != nil {
+		t.Fatalf("write over mDNS-discovered direct link: %v", err)
 	}
-	cc, chans, reqs, err := ssh.NewClientConn(qc, net.JoinHostPort(targetAddr.IP.String(), strconv.Itoa(targetAddr.Port)), sshConf)
-	if err != nil {
-		t.Fatalf("SSH handshake over mDNS-discovered direct link failed: %v", err)
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(qc, got); err != nil {
+		t.Fatalf("read over mDNS-discovered direct link: %v", err)
 	}
-	client := ssh.NewClient(cc, chans, reqs)
-	defer client.Close()
+	if string(got) != msg {
+		t.Fatalf("echo = %q, want %q", got, msg)
+	}
 }
 
 func TestDirectLANTokenRoomScopeAndPublicRejection(t *testing.T) {
 	hub := mdns.NewHub()
 	room := "scope-room-1"
-	d, _ := testDirectNode(t, hub, room, "node-s")
-	pub := d.srv.hostPriv.Public().(ed25519.PublicKey)
+	d := testDirectNode(t, hub, room, "node-s")
+	pub := d.hostPriv.Public().(ed25519.PublicKey)
 
 	// 1. Public WAN IP and nil addresses must be rejected by validLANToken even with the right token.
 	lanTok := mdns.LANAuthToken(room)
@@ -259,7 +219,7 @@ func TestDirectLANTokenRoomScopeAndPublicRejection(t *testing.T) {
 func TestDirectMDNSReloadOnNetworkChange(t *testing.T) {
 	hub := mdns.NewHub()
 	room := "reload-netmon-room"
-	d, _ := testDirectNode(t, hub, room, "node-r")
+	d := testDirectNode(t, hub, room, "node-r")
 
 	eventually(t, 2*time.Second, "mdnsSvc to start", func() bool {
 		return d.mdns.service() != nil
@@ -295,8 +255,8 @@ func TestDirectMDNSReloadOnNetworkChange(t *testing.T) {
 func TestDirectLANTokenRejectsDiagFlag(t *testing.T) {
 	hub := mdns.NewHub()
 	room := "diag-lan-room"
-	d, _ := testDirectNode(t, hub, room, "node-diag")
-	pub := d.srv.hostPriv.Public().(ed25519.PublicKey)
+	d := testDirectNode(t, hub, room, "node-diag")
+	pub := d.hostPriv.Public().(ed25519.PublicKey)
 	lanTok := mdns.LANAuthToken(room)
 
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -349,7 +309,7 @@ func TestDirectLANTokenRejectsDiagFlag(t *testing.T) {
 			t.Fatal("LANAuthToken handshake unexpectedly minted a TLS session ticket")
 		}
 
-		ticketTLS := ticketClientTLS(d.srv.hostPriv, link.DirectFlagDiag)
+		ticketTLS := ticketClientTLS(d.hostPriv, link.DirectFlagDiag)
 		ticketTLS.ClientSessionCache = cache
 		ctx2, cancel2 := context.WithTimeout(t.Context(), 500*time.Millisecond)
 		defer cancel2()

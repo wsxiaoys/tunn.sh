@@ -10,7 +10,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/geneve"
+	"tunn.sh/internal/x/link/internal/geneve"
 	"tunn.sh/internal/x/netiface"
 )
 

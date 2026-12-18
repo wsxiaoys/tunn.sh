@@ -108,11 +108,11 @@ type PingConfig struct {
 	// pass internal/dialcli.NewTransport(...); embedded callers pass
 	// internal/device/relayssh.NewRelayClient(...).
 	Transport link.RelayTransport
-	// newSocket overrides the caller's UDP socket (a test seam).
-	newSocket func() (net.PacketConn, error)
-	// hasPublicV6 overrides netiface.HasRoutedPublicIPv6(netiface.List()) (a test seam).
-	hasPublicV6 func() bool
-	// hasLocalV6 overrides local IPv6 availability for ULA/link-local candidate filtering (a test seam).
+	// NewSocket optionally overrides the caller's UDP socket (test seam).
+	NewSocket func() (net.PacketConn, error)
+	// HasPublicV6 optionally overrides netiface.HasRoutedPublicIPv6 (test seam).
+	HasPublicV6 func() bool
+	// hasLocalV6 overrides local IPv6 availability for ULA/link-local candidate filtering (internal test seam).
 	hasLocalV6 func() bool
 }
 
@@ -186,6 +186,8 @@ func Ping(ctx context.Context, cfg PingConfig) (PingResult, error) {
 	if cache == nil && cfg.CacheDir != "" {
 		cache = device.NewFileStore(cfg.CacheDir)
 	}
+	newSock := cfg.NewSocket
+	hasPubV6 := cfg.HasPublicV6
 	p := &pinger{
 		cfg:       cfg,
 		transport: tr,
@@ -197,8 +199,8 @@ func Ping(ctx context.Context, cfg PingConfig) (PingResult, error) {
 			Cache:         cache,
 			Disable0RTT:   !env.Bool("TUNN_0RTT", true),
 			ListenUDP:     device.ListenUDP,
-			NewSocket:     cfg.newSocket,
-			HasPublicV6:   cfg.hasPublicV6,
+			NewSocket:     newSock,
+			HasPublicV6:   hasPubV6,
 			HasLocalV6:    cfg.hasLocalV6,
 		}),
 	}

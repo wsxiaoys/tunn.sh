@@ -2,26 +2,28 @@ package node
 
 import (
 	"context"
+	"crypto/ed25519"
 	"net"
 	"testing"
 	"time"
 
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/listener"
 )
 
 // openDiagStream opens a direct QUIC stream to dl with tok and DirectFlagDiag
 // in the TLS 1.3 ServerName and returns a diag.Conn for the stream.
-func openDiagStream(t *testing.T, dl *directLink, tok string) *diag.Conn {
+func openDiagStream(t *testing.T, dl *listener.Listener, hostPriv ed25519.PrivateKey, tok string) *diag.Conn {
 	t.Helper()
-	conn := quicDial(t, dl, dl.srv.hostPriv, tok, link.DirectFlagDiag)
+	conn := quicDial(t, dl, hostPriv, tok, link.DirectFlagDiag)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	st, err := conn.OpenStreamSync(ctx)
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
-	return diag.NewConn(&quicStreamConn{Stream: st, conn: conn})
+	return diag.NewConn(&nodeQUICStreamConn{Stream: st, conn: conn})
 }
 
 // A direct QUIC diagnostic stream is served by the node's diagnostic handler:
@@ -29,12 +31,12 @@ func openDiagStream(t *testing.T, dl *directLink, tok string) *diag.Conn {
 func TestDirectQUICDiag(t *testing.T) {
 	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	dl := startNodeListener(t, srv)
 
 	if r := punch(t, srv, link.PunchReq{Token: "diag-tok"}); !r.OK {
 		t.Fatalf("punch refused: %+v", r)
 	}
-	c := openDiagStream(t, dl, "diag-tok")
+	c := openDiagStream(t, dl, srv.hostPriv, "diag-tok")
 	for i := 0; i < 3; i++ {
 		if _, err := c.Ping([]byte("hello-diag")); err != nil {
 			t.Fatalf("ping %d: %v", i, err)
@@ -56,21 +58,29 @@ func TestDirectQUICDiag(t *testing.T) {
 func TestPeerRelayDiag(t *testing.T) {
 	t.Parallel()
 	r := newInnerServer(hostKey(t), "")
-	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
+	dlR := startNodeListener(t, r)
 	b := newInnerServer(hostKey(t), "")
-	dlB := startDirect2(t, b, StunConfig{Primary: "off"})
+	_ = startNodeListener(t, b)
 
 	const vni = uint32(0x102030)
-	if _, ok := dlR.relays.install(vni, "diagA", "diagB", nil, nil, 0, 0); !ok {
-		t.Fatal("install relay slot")
+	if resp := armViaRelay(t, r, link.RelayControl{Role: "relay", VNI: vni, TokenA: "diagA", TokenB: "diagB"}); !resp.OK {
+		t.Fatalf("arm relay slot: %+v", resp)
 	}
-	relayTarget(dlB, dlR, vni, "diagB", "diagPunch")
+	if resp := armViaRelay(t, b, link.RelayControl{
+		Role:       "target",
+		VNI:        vni,
+		RelayCands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.Port()}},
+		Token:      "diagB",
+		PunchToken: "diagPunch",
+	}); !resp.OK {
+		t.Fatalf("arm target: %+v", resp)
+	}
 
-	cl := newGeneveTestClient(t, nil)
+	cl := newNodeGeneveTestClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	rAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.port}
-	conn, err := cl.dial(ctx, rAddr, vni, "diagA", b.hostPriv, "diagPunch", link.DirectFlagDiag, nil, false)
+	rAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.Port()}
+	conn, err := cl.dial(ctx, rAddr, vni, "diagA", b.hostPriv, "diagPunch", link.DirectFlagDiag, "")
 	if err != nil {
 		t.Fatalf("geneve relay dial: %v", err)
 	}
@@ -80,7 +90,7 @@ func TestPeerRelayDiag(t *testing.T) {
 		t.Fatalf("OpenStreamSync: %v", err)
 	}
 
-	c := diag.NewConn(&quicStreamConn{Stream: st, conn: conn})
+	c := diag.NewConn(&nodeQUICStreamConn{Stream: st, conn: conn})
 	for i := 0; i < 3; i++ {
 		if _, err := c.Ping([]byte("peer-relay-diag")); err != nil {
 			t.Fatalf("ping %d through peer relay: %v", i, err)

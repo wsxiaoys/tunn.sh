@@ -51,6 +51,7 @@ type Config struct {
 	HostKeyPin string              // canonical relay host-key pin identity for RelayPool keying
 	Log        io.Writer           // diagnostics; nil discards
 	Cache      link.CacheStore     // optional cache store (nil disables persistence)
+	Transport  link.RelayTransport // optional relay transport override (nil uses default relayssh client)
 
 	// OnData, when set, is called with each non-empty chunk read from the
 	// dialed connection. The slice is owned by the callback (not reused by the
@@ -145,13 +146,17 @@ func Start(cfg Config) (*Session, error) {
 		onClose: cfg.OnClose,
 	}
 	onRoute := cfg.OnRoute
+	tr := cfg.Transport
+	if tr == nil {
+		tr = newTransport(cfg)
+	}
 	s.cfg = dial.Config{
 		Relay:          cfg.Relay,
 		Target:         cfg.Target,
 		Port:           cfg.Port,
 		Cache:          cfg.Cache,
 		Log:            logw,
-		RelayTransport: newTransport(cfg),
+		RelayTransport: tr,
 		OnRoute: func(rt link.Route) {
 			s.mu.Lock()
 			s.route = rt

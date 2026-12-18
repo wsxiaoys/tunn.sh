@@ -11,10 +11,10 @@ import (
 	"testing"
 )
 
-// update rewrites testdata/resume/vectors.json; run `go test ./internal/x/link/resume -update`.
+// update rewrites testdata/resume/vectors.json; run `go test ./internal/x/link/internal/resume -update`.
 var update = flag.Bool("update", false, "rewrite testdata/resume/vectors.json")
 
-const vectorsPath = "../../../../testdata/resume/vectors.json"
+const vectorsPath = "../../../../../testdata/resume/vectors.json"
 
 // vectors records the tunnres! wire contract the resume engine must keep byte
 // for byte: the handshake and every frame encoding exchanged between a node and
@@ -121,7 +121,7 @@ func buildVectors(t *testing.T) vectors {
 }
 
 // TestVectors keeps testdata/resume/vectors.json in sync with the Go engine as
-// a wire-format compatibility golden for internal/resume.
+// a wire-format compatibility golden for internal/x/link/internal/resume.
 func TestVectors(t *testing.T) {
 	v := buildVectors(t)
 	got, err := json.MarshalIndent(v, "", "  ")
@@ -140,11 +140,11 @@ func TestVectors(t *testing.T) {
 	}
 	want, err := os.ReadFile(vectorsPath)
 	if err != nil {
-		t.Fatalf("%v (run go test ./internal/resume -update)", err)
+		t.Fatalf("%v (run go test ./internal/x/link/internal/resume -update)", err)
 	}
 	want = bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))
 	if !bytes.Equal(got, want) {
-		t.Fatalf("vectors changed; if intended, run go test ./internal/resume -update")
+		t.Fatalf("vectors changed; if intended, run go test ./internal/x/link/internal/resume -update")
 	}
 }
 
