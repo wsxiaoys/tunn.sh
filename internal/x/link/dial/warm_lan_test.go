@@ -149,7 +149,7 @@ func TestDialLANEarlyPunchWithoutSrflx(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cfg := dialConfigFor(t, tr, "off", cache, "lan\n", &out) // StunPrimary "off" → no srflx
+	cfg := dialConfigFor(t, tr, "off", cache) // StunPrimary "off" → no srflx
 	cfg.newSocket = func() (net.PacketConn, error) {
 		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
@@ -158,8 +158,8 @@ func TestDialLANEarlyPunchWithoutSrflx(t *testing.T) {
 		callerAddr.Store(pc.LocalAddr().(*net.UDPAddr))
 		return pc, nil
 	}
-	if err := Run(ctx, cfg); err != nil {
-		t.Fatalf("Run: %v", err)
+	if err := runDialSplice(ctx, cfg, strings.NewReader("lan\n"), &out); err != nil {
+		t.Fatalf("Dial: %v", err)
 	}
 	if out.String() != "lan\n" {
 		t.Fatalf("echo = %q; want %q (the cached host candidate)", out.String(), "lan\n")
@@ -238,9 +238,9 @@ func TestDialWarmLANZeroPunch(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cfg := dialConfigFor(t, tr, "off", cache, "warm\n", &out)
-	if err := Run(ctx, cfg); err != nil {
-		t.Fatalf("Run: %v", err)
+	cfg := dialConfigFor(t, tr, "off", cache)
+	if err := runDialSplice(ctx, cfg, strings.NewReader("warm\n"), &out); err != nil {
+		t.Fatalf("Dial: %v", err)
 	}
 	if out.String() != "warm\n" {
 		t.Fatalf("warm echo = %q; want %q", out.String(), "warm\n")
@@ -283,9 +283,9 @@ func TestDialWarmLANFallsBackOnRotatedTicket(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cfg := dialConfigFor(t, tr, "off", cache, "fallback\n", &out)
-	if err := Run(ctx, cfg); err != nil {
-		t.Fatalf("Run: %v", err)
+	cfg := dialConfigFor(t, tr, "off", cache)
+	if err := runDialSplice(ctx, cfg, strings.NewReader("fallback\n"), &out); err != nil {
+		t.Fatalf("Dial: %v", err)
 	}
 	if out.String() != "fallback\n" {
 		t.Fatalf("fallback echo = %q; want %q", out.String(), "fallback\n")
@@ -337,10 +337,10 @@ func TestDialWarmLANOffLanNoStall(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cfg := dialConfigFor(t, tr, "off", cache, "offlan\n", &out)
+	cfg := dialConfigFor(t, tr, "off", cache)
 	begin := time.Now()
-	if err := Run(ctx, cfg); err != nil {
-		t.Fatalf("Run: %v", err)
+	if err := runDialSplice(ctx, cfg, strings.NewReader("offlan\n"), &out); err != nil {
+		t.Fatalf("Dial: %v", err)
 	}
 	if out.String() != "offlan\n" {
 		t.Fatalf("echo = %q; want %q (the fresh PunchResp candidate)", out.String(), "offlan\n")

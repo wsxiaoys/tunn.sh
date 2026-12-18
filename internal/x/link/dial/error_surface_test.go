@@ -67,7 +67,7 @@ func errSurfaceConfig(t *testing.T, tr link.RelayTransport) Config {
 	return Config{
 		Relay: "relay", Target: "gpu2.tunn", Port: "22",
 		StunPrimary: "off", StunSecondary: "off",
-		Stdin: strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
+		Log:       io.Discard,
 		HeadStart: 20 * time.Millisecond, WanWindow: 50 * time.Millisecond,
 		ColdStartBackoff: []time.Duration{5 * time.Millisecond, 5 * time.Millisecond},
 		RelayTransport:   tr,
@@ -128,7 +128,7 @@ func TestRunShortCircuitsDefinitivePunchRefusal(t *testing.T) {
 			tr := &errSurfaceTransport{punchErr: link.NewSignalError(tc.code, tc.msg)}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			err := Run(ctx, errSurfaceConfig(t, tr))
+			err := runDialSplice(ctx, errSurfaceConfig(t, tr), strings.NewReader(""), io.Discard)
 			if err == nil {
 				t.Fatalf("Run returned nil; want the refusal %q", tc.msg)
 			}
@@ -153,7 +153,7 @@ func TestRunFallsBackToRelayOnTransportPunchError(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := Run(ctx, errSurfaceConfig(t, tr)); err != nil {
+	if err := runDialSplice(ctx, errSurfaceConfig(t, tr), strings.NewReader(""), io.Discard); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if n := tr.dials.Load(); n != 1 {
@@ -172,7 +172,7 @@ func TestRaceSurfacesRelayError(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := Run(ctx, errSurfaceConfig(t, tr))
+	err := runDialSplice(ctx, errSurfaceConfig(t, tr), strings.NewReader(""), io.Discard)
 	if err == nil {
 		t.Fatal("Run returned nil; want the relay's error")
 	}
@@ -195,7 +195,7 @@ func TestRaceGenericNoPathOnBareRelayEOF(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := Run(ctx, errSurfaceConfig(t, tr))
+	err := runDialSplice(ctx, errSurfaceConfig(t, tr), strings.NewReader(""), io.Discard)
 	if err == nil {
 		t.Fatal("Run returned nil; want a no-path error")
 	}
@@ -213,7 +213,7 @@ func TestRunSurfacesOfflineDuration(t *testing.T) {
 	tr := &errSurfaceTransport{punchErr: link.NewSignalError(link.ErrCodeOffline, msg)}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := Run(ctx, errSurfaceConfig(t, tr))
+	err := runDialSplice(ctx, errSurfaceConfig(t, tr), strings.NewReader(""), io.Discard)
 	if err == nil {
 		t.Fatalf("Run returned nil; want %q", msg)
 	}

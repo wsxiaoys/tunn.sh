@@ -67,9 +67,11 @@ func TestColdStartRetriesTransientRelayFailure(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if err := Run(ctx, errSurfaceConfig(t, tr)); err != nil {
-				t.Fatalf("Run returned %v; want nil after retrying transient failure", err)
+			conn, err := Dial(ctx, errSurfaceConfig(t, tr))
+			if err != nil {
+				t.Fatalf("Dial returned %v; want nil after retrying transient failure", err)
 			}
+			_ = conn.Close()
 			if n := tr.dials.Load(); n != 2 {
 				t.Fatalf("DialRelay called %d time(s), want 2", n)
 			}
@@ -99,7 +101,7 @@ func TestColdStartNoRetryOnRelayRefusal(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			err := Run(ctx, errSurfaceConfig(t, tr))
+			_, err := Dial(ctx, errSurfaceConfig(t, tr))
 			if err == nil {
 				t.Fatalf("Run returned nil; want refusal %q", tc.msg)
 			}
@@ -128,7 +130,7 @@ func TestColdStartBackoffBudget(t *testing.T) {
 		cfg.ColdStartBackoff = []time.Duration{}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		err := Run(ctx, cfg)
+		_, err := Dial(ctx, cfg)
 		if !errors.Is(err, syscall.ECONNREFUSED) {
 			t.Fatalf("Run error = %v, want ECONNREFUSED", err)
 		}
@@ -146,7 +148,7 @@ func TestColdStartBackoffBudget(t *testing.T) {
 		cfg.ColdStartBackoff = []time.Duration{2 * time.Millisecond, 2 * time.Millisecond}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		err := Run(ctx, cfg)
+		_, err := Dial(ctx, cfg)
 		if !errors.Is(err, syscall.ECONNREFUSED) {
 			t.Fatalf("Run error = %v, want ECONNREFUSED", err)
 		}

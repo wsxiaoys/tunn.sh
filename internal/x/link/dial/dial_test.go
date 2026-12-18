@@ -27,15 +27,15 @@ func TestRunDirect(t *testing.T) {
 
 	var out bytes.Buffer
 	start := time.Now()
-	err := Run(context.Background(), Config{
+	err := runDialSplice(context.Background(), Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		StunPrimary: "off",
-		Stdin:       strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
+		StunPrimary:    "off",
+		Log:            io.Discard,
 		HeadStart:      3 * time.Second,
 		RelayTransport: tr,
-	})
+	}, strings.NewReader("hello\n"), &out)
 	if err != nil {
-		t.Fatalf("Run: %v", err)
+		t.Fatalf("Dial: %v", err)
 	}
 	if out.String() != "hello\n" {
 		t.Fatalf("echo = %q, want %q", out.String(), "hello\n")
@@ -59,15 +59,15 @@ func TestRunFallback(t *testing.T) {
 	var out bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := Run(ctx, Config{
+	err := runDialSplice(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		StunPrimary: "off",
-		Stdin:       strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
+		StunPrimary:    "off",
+		Log:            io.Discard,
 		HeadStart:      50 * time.Millisecond,
 		RelayTransport: tr,
-	})
+	}, strings.NewReader("hello\n"), &out)
 	if err != nil {
-		t.Fatalf("Run: %v", err)
+		t.Fatalf("Dial: %v", err)
 	}
 	if !strings.Contains(out.String(), "SSH-2.0-fake") || !strings.Contains(out.String(), "hello\n") {
 		t.Fatalf("relay output = %q", out.String())
@@ -85,27 +85,27 @@ func TestRunNoPath(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := Run(ctx, Config{
+	err := runDialSplice(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		StunPrimary: "off",
-		Stdin:       strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
+		StunPrimary:    "off",
+		Log:            io.Discard,
 		HeadStart:      20 * time.Millisecond,
 		RelayTransport: tr,
-	})
+	}, strings.NewReader(""), io.Discard)
 	if err == nil {
-		t.Fatal("Run with no path returned nil")
+		t.Fatal("Dial with no path returned nil")
 	}
 }
 
-// TestRunRequiresRelayTransport verifies that Run rejects a nil RelayTransport.
+// TestRunRequiresRelayTransport verifies that Dial rejects a nil RelayTransport.
 func TestRunRequiresRelayTransport(t *testing.T) {
 	t.Parallel()
-	err := Run(context.Background(), Config{
+	_, err := Dial(context.Background(), Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		Stdin: strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
+		Log: io.Discard,
 	})
 	if err == nil || !strings.Contains(err.Error(), "RelayTransport") {
-		t.Fatalf("Run(nil RelayTransport) = %v, want RelayTransport required error", err)
+		t.Fatalf("Dial(nil RelayTransport) = %v, want RelayTransport required error", err)
 	}
 }
 

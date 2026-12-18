@@ -555,8 +555,6 @@ func startRoamRun(t *testing.T, opts roamRunOpts) *roamRunHarness {
 		Target:               "gpu.tunn",
 		Port:                 "22",
 		StunPrimary:          "off",
-		Stdin:                pr,
-		Stdout:               h.out,
 		Log:                  io.Discard,
 		HeadStart:            3 * time.Second,
 		ActiveMigrateTimeout: 2 * time.Second,
@@ -588,8 +586,39 @@ func startRoamRun(t *testing.T, opts roamRunOpts) *roamRunHarness {
 	h.ctx, h.cancel = context.WithCancel(context.Background())
 	t.Cleanup(h.cancel)
 	h.done = make(chan error, 1)
-	go func() { h.done <- Run(h.ctx, cfg) }()
+	go func() { h.done <- runDialSplice(h.ctx, cfg, pr, h.out) }()
 	return h
+}
+
+// runDialSplice dials cfg via Dial and splices stdin/stdout to the returned
+// net.Conn until the remote side closes or ctx is canceled, mirroring the
+// legacy Run(ctx, cfg) stdio behaviour for tests.
+func runDialSplice(ctx context.Context, cfg Config, stdin io.Reader, stdout io.Writer) error {
+	conn, err := Dial(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
+	defer conn.Close()
+
+	if stdin != nil {
+		go func() {
+			_, _ = io.Copy(conn, stdin)
+			if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			}
+		}()
+	}
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	_, err = io.Copy(stdout, conn)
+	_ = conn.Close()
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 func (h *roamRunHarness) writeAndWait(t *testing.T, msg string, timeout time.Duration) {

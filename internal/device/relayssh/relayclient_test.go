@@ -762,10 +762,9 @@ func TestRunInProcessDirectWins(t *testing.T) {
 	resp := link.PunchResp{OK: true, HostKey: node.hostKeyLine, Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}}}
 	fr := startFakeRelay(t, resp, relayBannerBackend)
 
-	var out strings.Builder
-	err := dial.Run(context.Background(), dial.Config{
+	conn, err := dial.Dial(context.Background(), dial.Config{
 		Relay: fr.addr, Target: "gpu.tunn", Port: "22", StunPrimary: "off",
-		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
+		Log: io.Discard,
 		// Defer the relay fallback far past a loopback direct handshake: the
 		// ordering gate the assertions below rely on.
 		HeadStart: 3 * time.Second,
@@ -775,7 +774,18 @@ func TestRunInProcessDirectWins(t *testing.T) {
 		}),
 	})
 	if err != nil {
-		t.Fatalf("Run: %v", err)
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	go func() {
+		_, _ = io.WriteString(conn, "hello\n")
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	var out strings.Builder
+	if _, err := io.Copy(&out, conn); err != nil {
+		t.Fatalf("Copy: %v", err)
 	}
 	// The relay's node stand-in sends an "SSH-2.0-fake" banner before echoing,
 	// so a bare "hello\n" proves the bytes came over the direct link.
@@ -796,12 +806,11 @@ func TestRunInProcessRelayFallback(t *testing.T) {
 	resp := link.PunchResp{OK: true, HostKey: node.hostKeyLine, Candidates: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: 1}}}
 	fr := startFakeRelay(t, resp, relayBannerBackend)
 
-	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := dial.Run(ctx, dial.Config{
+	conn, err := dial.Dial(ctx, dial.Config{
 		Relay: fr.addr, Target: "gpu.tunn", Port: "22", StunPrimary: "off",
-		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
+		Log:       io.Discard,
 		HeadStart: 50 * time.Millisecond,
 		RelayTransport: NewRelayClient(RelayClientConfig{
 			Relay: fr.addr, Target: "gpu.tunn", Port: "22",
@@ -809,7 +818,18 @@ func TestRunInProcessRelayFallback(t *testing.T) {
 		}),
 	})
 	if err != nil {
-		t.Fatalf("Run: %v", err)
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	go func() {
+		_, _ = io.WriteString(conn, "hello\n")
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	var out strings.Builder
+	if _, err := io.Copy(&out, conn); err != nil {
+		t.Fatalf("Copy: %v", err)
 	}
 	if !strings.Contains(out.String(), "SSH-2.0-fake") || !strings.Contains(out.String(), "hello\n") {
 		t.Fatalf("relay output = %q", out.String())

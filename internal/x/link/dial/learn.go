@@ -13,21 +13,27 @@ import (
 	"tunn.sh/internal/x/stun"
 )
 
-func (r *runner) run(ctx context.Context) error {
+func (r *runner) dial(ctx context.Context) (net.Conn, error) {
+	r.sessCtx, r.sessCancel = context.WithCancel(context.Background())
+	cleanup := func() {
+		r.sessCancel()
+		r.shutdownUDP()
+	}
+
 	r.pathCtrl.initFP(r.snapshotFP())
-	if err := r.initUDP(ctx, &r.waiter); err != nil {
+	if err := r.initUDP(r.sessCtx, &r.waiter); err != nil {
 		// No local UDP socket: the relay is the only path.
 		w, rerr := r.race(ctx, peer{})
 		if rerr != nil {
-			return rerr
+			cleanup()
+			return nil, rerr
 		}
 		if r.resumeMode {
-			return r.pipeResume(ctx, w, nil)
+			return r.openResume(ctx, w, nil)
 		}
-		return r.pipe(ctx, w)
+		return r.openDirect(w), nil
 	}
 	r.pathCtrl.syncUDPBoundEpoch()
-	defer r.shutdownUDP()
 
 	var (
 		w     *winner
@@ -41,17 +47,19 @@ func (r *runner) run(ctx context.Context) error {
 		}
 		delay, ok := r.coldStartRetry(err, attempt)
 		if !ok {
-			return err
+			cleanup()
+			return nil, err
 		}
 		r.dbg("cold start: %v (retrying in %s)", err, delay)
 		if !sleepCtx(ctx, delay) {
-			return ctx.Err()
+			cleanup()
+			return nil, ctx.Err()
 		}
 	}
 	if r.resumeMode {
-		return r.pipeResume(ctx, w, carry)
+		return r.openResume(ctx, w, carry)
 	}
-	return r.pipe(ctx, w)
+	return r.openDirect(w), nil
 }
 
 // acquire runs one cold-start transport acquisition (peer discovery + early
@@ -105,7 +113,7 @@ func (r *runner) acquire(ctx context.Context) (*winner, <-chan *winner, error) {
 		if r.resumeMode {
 			r.dbg("%s link (early punch)", w.kind)
 			r.reportRoute(w)
-			r.guardEarly0RTT(ctx, w)
+			r.guardEarly0RTT(r.sessionCtx(ctx), w)
 			return w, nil, nil
 		}
 		if r.awaitEarly0RTT(ctx, w) {

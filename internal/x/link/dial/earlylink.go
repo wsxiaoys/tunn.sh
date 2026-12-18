@@ -57,9 +57,15 @@ type earlyLink struct {
 	// even if 0-RTT was rejected and replaced via NextConnection.
 	settled    chan struct{}
 	settleOnce sync.Once
-	// deadline is the last stream deadline the caller set, re-applied to the
-	// recovered stream so a bounded read stays bounded across a rejection.
-	deadline time.Time
+	// readDeadline and writeDeadline are the last stream deadlines the caller
+	// set, re-applied separately to the recovered stream so bounded reads and
+	// writes stay bounded across a 0-RTT rejection.
+	readDeadline  time.Time
+	writeDeadline time.Time
+	// writeClosed records whether closeWrite was called before 0-RTT recovery
+	// finished so the recovered stream also receives the half-close after wbuf
+	// is replayed.
+	writeClosed bool
 }
 
 // newEarlyLink wraps a freshly opened direct stream that may have carried 0-RTT
@@ -249,8 +255,11 @@ func (l *earlyLink) runRecovery(rctx context.Context, origConn *quic.Conn) (*qui
 		return nil, net.ErrClosed
 	}
 	l.recoveringSt = newSt
-	if !l.deadline.IsZero() {
-		_ = newSt.SetDeadline(l.deadline)
+	if !l.readDeadline.IsZero() {
+		_ = newSt.SetReadDeadline(l.readDeadline)
+	}
+	if !l.writeDeadline.IsZero() {
+		_ = newSt.SetWriteDeadline(l.writeDeadline)
 	}
 	replayed := 0
 	for {
@@ -264,9 +273,13 @@ func (l *earlyLink) runRecovery(rctx context.Context, origConn *quic.Conn) (*qui
 			return nil, net.ErrClosed
 		}
 		if replayed >= len(l.wbuf) {
+			writeClosed := l.writeClosed
 			l.conn, l.st, l.wbuf, l.done = conn, newSt, nil, true
 			l.markSettled()
 			l.mu.Unlock()
+			if writeClosed {
+				_ = newSt.Close()
+			}
 			return newSt, nil
 		}
 		chunk := make([]byte, len(l.wbuf)-replayed)
@@ -290,17 +303,40 @@ func (l *earlyLink) runRecovery(rctx context.Context, origConn *quic.Conn) (*qui
 func (l *earlyLink) setDeadline(t time.Time) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.deadline = t
+	l.readDeadline = t
+	l.writeDeadline = t
 	if l.recoveringSt != nil {
 		_ = l.recoveringSt.SetDeadline(t)
 	}
 	return l.st.SetDeadline(t)
 }
 
-func (l *earlyLink) closeWrite() error {
+func (l *earlyLink) setReadDeadline(t time.Time) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.st.Close()
+	l.readDeadline = t
+	if l.recoveringSt != nil {
+		_ = l.recoveringSt.SetReadDeadline(t)
+	}
+	return l.st.SetReadDeadline(t)
+}
+
+func (l *earlyLink) setWriteDeadline(t time.Time) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.writeDeadline = t
+	if l.recoveringSt != nil {
+		_ = l.recoveringSt.SetWriteDeadline(t)
+	}
+	return l.st.SetWriteDeadline(t)
+}
+
+func (l *earlyLink) closeWrite() error {
+	l.mu.Lock()
+	l.writeClosed = true
+	st := l.st
+	l.mu.Unlock()
+	return st.Close()
 }
 
 func (l *earlyLink) close() error {

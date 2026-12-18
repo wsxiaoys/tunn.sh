@@ -116,10 +116,10 @@ type resumeRunHarness struct {
 	done   chan error
 }
 
-// startResumeRun builds the shared resume Run() fixture. cfg carries the
-// per-test overrides (Stdin, HeadStart, RelayTransport, newSocket, Probe,
+// startResumeRun builds the shared resume Dial() fixture. cfg carries the
+// per-test overrides (HeadStart, RelayTransport, newSocket, Probe,
 // startRelayFn, OnLink, ...); the helper fills the fields every test shares.
-func startResumeRun(t *testing.T, owner string, serve func(*resume.Manager, net.Conn), cfg Config) *resumeRunHarness {
+func startResumeRun(t *testing.T, owner string, serve func(*resume.Manager, net.Conn), stdin io.Reader, cfg Config) *resumeRunHarness {
 	t.Helper()
 	key := testHostKey(t)
 	mgr := resume.NewManager(resume.ServerDefaults())
@@ -133,7 +133,7 @@ func startResumeRun(t *testing.T, owner string, serve func(*resume.Manager, net.
 	out := &bufWriter{}
 	cfg.Relay, cfg.Target, cfg.Port = "relay", "gpu.tunn", "22"
 	cfg.StunPrimary = "off"
-	cfg.Stdout, cfg.Log = out, io.Discard
+	cfg.Log = io.Discard
 	cfg.learnPeer = resumePeerSeam(key, node.port, true)
 	if cfg.startRelayFn == nil && cfg.RelayTransport == nil {
 		cfg.startRelayFn = func(context.Context, chan<- *winner) {}
@@ -142,7 +142,7 @@ func startResumeRun(t *testing.T, owner string, serve func(*resume.Manager, net.
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, cfg) }()
+	go func() { done <- runDialSplice(ctx, cfg, stdin, out) }()
 	return &resumeRunHarness{mgr: mgr, node: node, out: out, ctx: ctx, cancel: cancel, done: done}
 }
 
@@ -152,8 +152,7 @@ func startResumeRun(t *testing.T, owner string, serve func(*resume.Manager, net.
 // the wiring from PunchResp.Resume to resume.Client to the byte pipe.
 func TestRunResumeEcho(t *testing.T) {
 	t.Parallel()
-	h := startResumeRun(t, "", nil, Config{
-		Stdin:     strings.NewReader("hello-resume\n"),
+	h := startResumeRun(t, "", nil, strings.NewReader("hello-resume\n"), Config{
 		HeadStart: 3 * time.Second,
 	})
 
@@ -179,8 +178,7 @@ func TestRunResumeReconnect(t *testing.T) {
 		}
 	}}
 	pr, pw := io.Pipe()
-	h := startResumeRun(t, "", rec.serve, Config{
-		Stdin:     pr,
+	h := startResumeRun(t, "", rec.serve, pr, Config{
 		HeadStart: 3 * time.Second,
 	})
 
@@ -249,8 +247,7 @@ func TestRunResumeRedialDefersRouteReport(t *testing.T) {
 	}}
 
 	pr, pw := io.Pipe()
-	h := startResumeRun(t, "", rec.serve, Config{
-		Stdin:     pr,
+	h := startResumeRun(t, "", rec.serve, pr, Config{
 		HeadStart: 3 * time.Second,
 		OnLink: func(up bool) {
 			mu.Lock()
@@ -365,14 +362,14 @@ func TestRunResumeDisabled(t *testing.T) {
 	var out bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := Run(ctx, Config{
+	err := runDialSplice(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		StunPrimary: "off", DisableResume: true,
-		Stdin: strings.NewReader("raw\n"), Stdout: &out, Log: io.Discard,
+		Log:          io.Discard,
 		HeadStart:    3 * time.Second,
 		learnPeer:    resumePeerSeam(key, node.port, true),
 		startRelayFn: func(context.Context, chan<- *winner) {},
-	})
+	}, strings.NewReader("raw\n"), &out)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -398,8 +395,7 @@ func TestRunResumeReattachRevoked(t *testing.T) {
 		// connection down, which would discard the manager's frameInvalid
 		// rejection before the client can read it.
 		_ = m.Serve(softClose{c})
-	}, Config{
-		Stdin:     pr,
+	}, pr, Config{
 		HeadStart: 3 * time.Second,
 	})
 
@@ -488,8 +484,7 @@ func TestRunResumeRebindsBrokenUDPSocketOnRedial(t *testing.T) {
 	}
 
 	pr, pw := io.Pipe()
-	h := startResumeRun(t, "", rec.serve, Config{
-		Stdin:          pr,
+	h := startResumeRun(t, "", rec.serve, pr, Config{
 		HeadStart:      300 * time.Millisecond,
 		RelayTransport: failingRelayTransport{},
 		newSocket:      newSocket,
@@ -657,10 +652,10 @@ func TestRunResumeBlackholeRecoveryWithProbe(t *testing.T) {
 		defer cancel()
 		done := make(chan error, 1)
 		go func() {
-			done <- Run(ctx, Config{
+			done <- runDialSplice(ctx, Config{
 				Relay: "relay", Target: "gpu.tunn", Port: "22",
-				StunPrimary: "off",
-				Stdin:       pr, Stdout: out, Log: io.Discard,
+				StunPrimary:    "off",
+				Log:            io.Discard,
 				HeadStart:      10 * time.Millisecond,
 				OnLink:         func(up bool) { linkCh <- up },
 				Probe:          probeCh,
@@ -670,7 +665,7 @@ func TestRunResumeBlackholeRecoveryWithProbe(t *testing.T) {
 					return peer{resume: true, hostPub: key.Public().(ed25519.PublicKey)}, nil
 				},
 				startRelayFn: startRelay,
-			})
+			}, pr, out)
 		}()
 
 		if _, err := pw.Write([]byte("live\n")); err != nil {
@@ -757,8 +752,7 @@ func TestRunResumeRebindUDPFailsFallsBackToRelay(t *testing.T) {
 
 	probeCh := make(chan struct{})
 	pr, pw := io.Pipe()
-	h = startResumeRun(t, "", rec.serve, Config{
-		Stdin:        pr,
+	h = startResumeRun(t, "", rec.serve, pr, Config{
 		HeadStart:    200 * time.Millisecond,
 		Probe:        probeCh,
 		newSocket:    newSocket,
@@ -1270,7 +1264,7 @@ func TestHedgeFallbackPublishesRouteBeforeLinkUp(t *testing.T) {
 		defer cancel()
 		done := make(chan error, 1)
 		go func() {
-			err := Run(ctx, Config{
+			err := runDialSplice(ctx, Config{
 				Relay: "relay", Target: "gpu.tunn", Port: "22",
 				StunPrimary:           primary,
 				StunSecondary:         secondary,
@@ -1280,8 +1274,6 @@ func TestHedgeFallbackPublishesRouteBeforeLinkUp(t *testing.T) {
 				ActiveMigrateCooldown: -1,
 				RelayTransport:        failingRelayTransport{},
 				Probe:                 probeCh,
-				Stdin:                 pr,
-				Stdout:                out,
 				Log:                   io.Discard,
 				newSocket:             newEP,
 				OnLink: func(up bool) {
@@ -1337,7 +1329,7 @@ func TestHedgeFallbackPublishesRouteBeforeLinkUp(t *testing.T) {
 						_ = c.Close()
 					}
 				},
-			})
+			}, pr, out)
 			_ = pr.Close()
 			done <- err
 		}()

@@ -25,7 +25,8 @@
 //     the windows elapse (or at once when WAN punching cannot help, or when the
 //     relay names no in-room relay). The first path ready wins, the losers
 //     closed. TUNN_PEER_RELAY=false disables stage 3.
-//  3. pipe — copy the caller's stdin/stdout to the winning path, byte for byte.
+//  3. conn — return the winning path as a net.Conn (with CloseWrite) to the
+//     caller (for `tunn dial`, cmd/tunn splices OpenSSH's stdin/stdout to it).
 //     The bytes are the caller's own end-to-end SSH stream; tunn never parses
 //     them.
 //
@@ -152,8 +153,6 @@ type Config struct {
 	Debug bool
 
 	Log       io.Writer
-	Stdin     io.Reader // default os.Stdin (set by cmd/tunn)
-	Stdout    io.Writer // default os.Stdout (set by cmd/tunn)
 	HeadStart time.Duration
 	WanWindow time.Duration
 	// CarryoverTimeout bounds how long the Relay-First race (see relayfirst.go)
@@ -261,7 +260,7 @@ type Config struct {
 	// deterministically.
 	Subscribe func(context.Context) (<-chan link.NetChange, func())
 
-	// Test seams. Nil in production, where Run wires the real implementations.
+	// Test seams. Nil in production, where Dial wires the real implementations.
 	newSocket          func() (net.PacketConn, error)
 	learnPeer          func(ctx context.Context) (peer, error)
 	startRelayFn       func(ctx context.Context, ch chan<- *winner)
@@ -297,14 +296,19 @@ type peer struct {
 // duplex is an internal alias for link.Duplex.
 type duplex = link.Duplex
 
-// Run resolves the target, races a direct (QUIC) link against the relay
-// fallback, and pipes stdin/stdout to the winner until it ends.
-func Run(ctx context.Context, cfg Config) error {
+// Dial resolves the target, races a direct (QUIC) link against the relay
+// fallback, and returns the live path as a net.Conn (with CloseWrite() error).
+//
+// ctx governs only setup (punch, race, and resume readiness). Once Dial returns
+// a conn, the session's background loops (resume client, network-change
+// watcher, path upgrade, Probe, and UDP transport) run under an internal
+// session context torn down synchronously by conn.Close().
+func Dial(ctx context.Context, cfg Config) (net.Conn, error) {
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
 	}
 	if cfg.RelayTransport == nil && (cfg.learnPeer == nil || cfg.startRelayFn == nil) {
-		return errors.New("tunn.sh: RelayTransport is required")
+		return nil, errors.New("tunn.sh: RelayTransport is required")
 	}
 	port := cfg.Port
 	if port == "" {
@@ -318,7 +322,7 @@ func Run(ctx context.Context, cfg Config) error {
 		degradeWake:  make(chan struct{}, 1),
 		udpTransport: udpTransport{newSocket: cfg.newSocket, listenUDP: cfg.ListenUDP, hasPublicV6: cfg.hasPublicV6, hasLocalV6: cfg.hasLocalV6},
 	}
-	return r.run(ctx)
+	return r.dial(ctx)
 }
 
 // runner holds the state for one `tunn dial` invocation.
@@ -460,6 +464,22 @@ type runner struct {
 	// carryover swap lands.
 	carryoverEpoch    atomic.Uint64
 	carryoverEpochSet atomic.Bool
+
+	// sessCtx and sessCancel govern long-lived session background work (UDP
+	// transport, resume client, network-change watcher, upgrade loop, carryover
+	// direct tracks, 0-RTT watchdog) independently of the setup ctx passed to
+	// Dial. Cancelled synchronously by conn.Close() or on setup failure.
+	sessCtx    context.Context
+	sessCancel context.CancelFunc
+}
+
+// sessionCtx returns r.sessCtx when set (during Dial), or fallback otherwise
+// (e.g. unit tests constructing a runner directly).
+func (r *runner) sessionCtx(fallback context.Context) context.Context {
+	if r.sessCtx != nil {
+		return r.sessCtx
+	}
+	return fallback
 }
 
 // directFlags is the flags byte this caller writes in a direct-link hello:

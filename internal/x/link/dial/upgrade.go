@@ -198,25 +198,31 @@ func (r *runner) startUpgrade(ctx context.Context, cl *resume.Client) {
 	r.startUpgradeWithCarry(ctx, cl, nil)
 }
 
-func (r *runner) startUpgradeWithCarry(ctx context.Context, cl *resume.Client, carry <-chan *winner) {
+func (r *runner) startUpgradeWithCarry(ctx context.Context, cl *resume.Client, carry <-chan *winner) <-chan struct{} {
+	done := make(chan struct{})
 	if r.cfg.DisableUpgrade {
 		if carry != nil {
 			go func() {
+				defer close(done)
 				for dw := range carry {
 					if dw != nil {
 						_ = dw.rw.Close()
 					}
 				}
 			}()
+			return done
 		}
-		return
+		close(done)
+		return done
 	}
 	go func() {
+		defer close(done)
 		if carry != nil {
 			r.carryoverSwap(ctx, cl, carry)
 		}
 		r.upgradeLoop(ctx, cl)
 	}()
+	return done
 }
 
 // carryoverSwap promotes a Relay-First session from the relay to the settled
