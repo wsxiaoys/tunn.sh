@@ -16,6 +16,7 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/metrics"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 )
@@ -593,4 +594,84 @@ func TestSetupRelaysNoGoroutineLeakOnRelayFailure(t *testing.T) {
 	serveRelayNodeHook(sessB, nil, ackAfter(250*time.Millisecond))
 	serveRelayNodeHook(relays["relay-refuse"], nil, func(link.RelayControl) relayNodeAck { return relayAckRefuse })
 	assertNoRelayLeak(t, s, adminPK)
+}
+
+// silentRelaySession blocks in Read until Close is called, modelling a caller
+// that opens `ssh tunn.sh relay <target>` and never writes its RelayReq.
+type silentRelaySession struct {
+	relaySession
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (f *silentRelaySession) Read([]byte) (int, error) {
+	<-f.closed
+	return 0, io.EOF
+}
+
+func (f *silentRelaySession) Close() error {
+	f.closeOnce.Do(func() { close(f.closed) })
+	return nil
+}
+
+// TestCmdRelaySilentCaller verifies that a caller that connects and sends
+// nothing exits non-zero within relayTimeout, bumps the timeout metric, and
+// leaks no goroutines. Not t.Parallel(): mutates package var relayTimeout and
+// inspects runtime.NumGoroutine().
+func TestCmdRelaySilentCaller(t *testing.T) {
+	old := relayTimeout
+	relayTimeout = 80 * time.Millisecond
+	defer func() { relayTimeout = old }()
+
+	s, room, adminPK := punchServer(t)
+	s.metrics = metrics.New("test")
+	gpuKey := testKey(t)
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	connectNodeTunnel(t, s, gpuKey, relayHello(40001))
+	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
+
+	silent := &silentRelaySession{
+		relaySession: relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")},
+		closed:       make(chan struct{}),
+	}
+	start := time.Now()
+	code := s.cmdRelay(silent, []string{"gpu"})
+	elapsed := time.Since(start)
+	if code == 0 {
+		t.Fatal("cmdRelay with a silent caller succeeded")
+	}
+	if elapsed < relayTimeout || elapsed > relayTimeout+2*time.Second {
+		t.Fatalf("silent caller took %v; want it bounded by relayTimeout (%v)", elapsed, relayTimeout)
+	}
+	if !strings.Contains(silent.err.String(), "timed out") {
+		t.Fatalf("silent stderr = %q; want the timeout reason", silent.err.String())
+	}
+	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "peer_relay_arm", "result": "timeout"}); got != 1 {
+		t.Fatalf("tunn_signal_total{peer_relay_arm,timeout} = %v, want 1", got)
+	}
+
+	// Verify repeated silent callers do not leak goroutines.
+	relayTimeout = 20 * time.Millisecond
+	settleGoroutines()
+	base := runtime.NumGoroutine()
+	for i := 0; i < 10; i++ {
+		c := &silentRelaySession{
+			relaySession: relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")},
+			closed:       make(chan struct{}),
+		}
+		if code := s.cmdRelay(c, []string{"gpu"}); code == 0 {
+			t.Fatalf("round %d: cmdRelay with silent caller succeeded", i)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if g := runtime.NumGoroutine(); g <= base+2 {
+			return
+		} else if time.Now().After(deadline) {
+			t.Fatalf("goroutines grew from %d to %d after silent relay callers", base, g)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

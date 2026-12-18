@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -844,5 +845,131 @@ func TestHCStreamInitSyncOutput(t *testing.T) {
 				t.Fatal("timers still active after stream close")
 			}
 		})
+	})
+}
+
+func TestHCStreamFocusBlurContextBounded(t *testing.T) {
+	newPipeStream := func(t *testing.T) (*hcStream, net.Conn) {
+		t.Helper()
+		clientConn, peerConn := net.Pipe()
+		t.Cleanup(func() {
+			_ = clientConn.Close()
+			_ = peerConn.Close()
+		})
+		s := &hcStream{
+			conn:       &hcConn{conn: clientConn},
+			channel:    1,
+			terminalID: "t1",
+		}
+		return s, peerConn
+	}
+
+	t.Run("FocusContext and BlurContext deliver frames", func(t *testing.T) {
+		s, peer := newPipeStream(t)
+		gotCh := make(chan []byte, 2)
+		go func() {
+			br := bufio.NewReader(peer)
+			for i := 0; i < 2; i++ {
+				ch, kind, payload, err := hcReadFrame(br)
+				if err != nil || ch != 1 || kind != hcFrameFocus {
+					gotCh <- nil
+					return
+				}
+				gotCh <- payload
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := s.FocusContext(ctx); err != nil {
+			t.Fatalf("FocusContext: %v", err)
+		}
+		if err := s.BlurContext(ctx); err != nil {
+			t.Fatalf("BlurContext: %v", err)
+		}
+		if p := <-gotCh; !bytes.Equal(p, []byte{1}) {
+			t.Fatalf("FocusContext payload = %v, want [1]", p)
+		}
+		if p := <-gotCh; !bytes.Equal(p, []byte{0}) {
+			t.Fatalf("BlurContext payload = %v, want [0]", p)
+		}
+	})
+
+	t.Run("FocusContext and BlurContext time out on stuck socket", func(t *testing.T) {
+		for _, op := range []struct {
+			name string
+			fn   func(*hcStream, context.Context) error
+		}{
+			{"focus", (*hcStream).FocusContext},
+			{"blur", (*hcStream).BlurContext},
+		} {
+			s, _ := newPipeStream(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			start := time.Now()
+			err := op.fn(s, ctx)
+			elapsed := time.Since(start)
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("%s err = %v, want context.DeadlineExceeded", op.name, err)
+			}
+			if elapsed > time.Second {
+				t.Fatalf("%s blocked for %v, want ~50ms", op.name, elapsed)
+			}
+		}
+	})
+
+	t.Run("FocusContext unblocks when another writer holds writeMu", func(t *testing.T) {
+		s, _ := newPipeStream(t)
+		writeDone := make(chan error, 1)
+		go func() {
+			_, err := s.Write([]byte("blocked-write"))
+			writeDone <- err
+		}()
+		// Wait briefly for Write to acquire writeMu and block on net.Pipe().
+		time.Sleep(15 * time.Millisecond)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err := s.FocusContext(ctx)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("FocusContext err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("FocusContext blocked for %v, want ~50ms", elapsed)
+		}
+		select {
+		case werr := <-writeDone:
+			if werr == nil {
+				t.Fatal("blocked Write unexpectedly succeeded")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("blocked Write did not unblock after FocusContext timed out")
+		}
+	})
+
+	t.Run("Focus and Blur delegate to bounded hcFocusTimeout", func(t *testing.T) {
+		orig := hcFocusTimeout
+		hcFocusTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { hcFocusTimeout = orig })
+
+		s1, _ := newPipeStream(t)
+		start := time.Now()
+		if err := s1.Focus(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Focus() err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("Focus() blocked for %v, want ~50ms", elapsed)
+		}
+
+		s2, _ := newPipeStream(t)
+		start = time.Now()
+		if err := s2.Blur(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Blur() err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("Blur() blocked for %v, want ~50ms", elapsed)
+		}
 	})
 }

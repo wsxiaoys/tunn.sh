@@ -31,10 +31,12 @@ const (
 	relaySteadyStateLifetimeMs = 600000
 )
 
-// relayTimeout bounds one relay setup (signaling R and B, both ways). A relay
-// or a target that never answers must not pin a node stream. It is a variable
-// so a test can shorten it.
+// relayTimeout bounds one relay setup (caller request read and signaling R and
+// B, both ways). A silent caller, relay, or target must not pin a session or
+// node stream. It is a variable so a test can shorten it.
 var relayTimeout = 5 * time.Second
+
+var errRelayTimeout = errors.New("timed out reading the relay request")
 
 // relayMergeWindow is how long setupRelays keeps collecting offers after the
 // first relay confirms, so another relay that is nearly ready is folded in
@@ -111,12 +113,35 @@ func (s *Server) cmdRelay(sess ssh.Session, args []string) int {
 		return 1
 	}
 	var req link.RelayReq
-	if err := proto.ReadRelayLine(sess, &req); err != nil {
-		s.metrics.IncSignal("peer_relay_arm", "error")
+	if err := readRelayReq(sess, relayTimeout, &req); err != nil {
+		if errors.Is(err, errRelayTimeout) {
+			s.metrics.IncSignal("peer_relay_arm", "timeout")
+		} else {
+			s.metrics.IncSignal("peer_relay_arm", "error")
+		}
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: relay: %v\n", err)
 		return 1
 	}
 	return s.writeRelayResp(sess, s.relayOffers(caller, clientIP(sess.RemoteAddr()), t, req))
+}
+
+// readRelayReq reads the caller's one-line RelayReq bounded by timeout, so a
+// caller that never writes does not pin the command. On the timer it closes
+// the session, which unblocks the read.
+func readRelayReq(sess ssh.Session, timeout time.Duration, req *link.RelayReq) error {
+	timedOut := make(chan struct{})
+	timer := time.AfterFunc(timeout, func() {
+		close(timedOut)
+		_ = sess.Close()
+	})
+	defer timer.Stop()
+	err := proto.ReadRelayLine(sess, req)
+	select {
+	case <-timedOut:
+		return errRelayTimeout
+	default:
+	}
+	return err
 }
 
 // relayTarget authorizes caller against arg with the same Mesh.Resolve check
