@@ -1196,11 +1196,15 @@ func TestSignalMuxRetireOp(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- serveSignalMux(ctx, ln, upLocal, time.Minute, nil) }()
 
-	// 1. Cutoff before mux start: replies OK, does not stop mux.
+	// 1. Cutoff before mux start: replies OK with retired=false, does not stop mux.
 	rawOld, _ := signalPayload(signalRetireReq{Before: time.Now().Add(-time.Hour)})
 	resp, err := signalRoundTrip(ctx, sock, proto.SignalReq{ID: 1, Op: signalOpRetire, Payload: rawOld})
 	if err != nil || !resp.OK {
 		t.Fatalf("stale-cutoff retire = (%+v, %v), want OK", resp, err)
+	}
+	var rresp signalRetireResp
+	if err := json.Unmarshal(resp.Payload, &rresp); err != nil || rresp.Retired {
+		t.Fatalf("non-retiring payload = %q (err=%v, retired=%v), want retired=false", resp.Payload, err, rresp.Retired)
 	}
 	// Normal request still works against the same mux.
 	resp, err = signalRoundTrip(ctx, sock, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "gpu.tunn"})
@@ -1208,11 +1212,15 @@ func TestSignalMuxRetireOp(t *testing.T) {
 		t.Fatalf("resolve after non-retiring cutoff = (%+v, %v), want OK", resp, err)
 	}
 
-	// 2. Cutoff after mux start: replies OK and stops mux with ErrSignalRetired.
+	// 2. Cutoff after mux start: replies OK with retired=true and stops mux with ErrSignalRetired.
 	rawNew, _ := signalPayload(signalRetireReq{Before: time.Now().Add(time.Second)})
 	resp, err = signalRoundTrip(ctx, sock, proto.SignalReq{ID: 3, Op: signalOpRetire, Payload: rawNew})
 	if err != nil || !resp.OK {
 		t.Fatalf("retiring cutoff = (%+v, %v), want OK", resp, err)
+	}
+	rresp = signalRetireResp{}
+	if err := json.Unmarshal(resp.Payload, &rresp); err != nil || !rresp.Retired {
+		t.Fatalf("retiring payload = %q (err=%v, retired=%v), want retired=true", resp.Payload, err, rresp.Retired)
 	}
 	select {
 	case err := <-done:
@@ -1230,6 +1238,81 @@ func TestSignalMuxRetireOp(t *testing.T) {
 		if op == signalOpRetire {
 			t.Fatalf("retire op was forwarded upstream (saw ops %v)", gotOps)
 		}
+	}
+}
+
+// TestSignalClientRetireNonStaleReturnsPromptly verifies that when the socket
+// mtime predates the cutoff (so signalClient.retire sends signalOpRetire) but
+// the live proxy started after the cutoff and replies retired=false, retire
+// returns immediately instead of polling until signalRetireTimeout, and the
+// proxy keeps serving requests.
+func TestSignalClientRetireNonStaleReturnsPromptly(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigretfast")
+	relay := "tunn.sh"
+	sc := signalClient{
+		runtimeDir: rtDir,
+		sshCmd:     []string{"ssh"},
+		home:       rtDir,
+		hasHome:    true,
+		hasAgent:   true,
+	}
+	sock := sc.socketPath(relay)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upLocal, upRemote := net.Pipe()
+	t.Cleanup(func() { _ = upRemote.Close() })
+
+	go func() {
+		br := bufio.NewReader(upRemote)
+		for {
+			var r proto.SignalReq
+			if err := proto.ReadSignalReq(br, &r); err != nil {
+				return
+			}
+			payload, _ := json.Marshal(proto.ResolveInfo{Name: "gpu.tunn"})
+			_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true, Payload: payload})
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- serveSignalMux(ctx, ln, upLocal, time.Minute, nil) }()
+
+	// Backdate the socket file mtime so the fi.ModTime().Before(before)
+	// pre-check passes while the proxy's p.started is still after before.
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(sock, old, old); err != nil {
+		t.Fatalf("Chtimes(%s): %v", sock, err)
+	}
+	before := time.Now().Add(-30 * time.Minute)
+
+	start := time.Now()
+	sc.retire(relay, before)
+	elapsed := time.Since(start)
+	if elapsed >= 100*time.Millisecond {
+		t.Fatalf("retire on non-stale proxy took %v, want < 100ms (must not wait signalRetireTimeout=%v)", elapsed, signalRetireTimeout)
+	}
+
+	select {
+	case err := <-done:
+		t.Fatalf("proxy exited unexpectedly on non-stale retire: %v", err)
+	default:
+	}
+
+	resp, err := signalRoundTrip(ctx, sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu.tunn"})
+	if err != nil || !resp.OK {
+		t.Fatalf("resolve after non-stale retire = (%+v, %v), want OK", resp, err)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for serveSignalMux to stop on cancel")
 	}
 }
 

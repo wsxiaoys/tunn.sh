@@ -87,6 +87,11 @@ type signalRetireReq struct {
 	Before time.Time `json:"before"`
 }
 
+// signalRetireResp is the JSON payload returned by signalOpRetire.
+type signalRetireResp struct {
+	Retired bool `json:"retired"`
+}
+
 // ── paths ───────────────────────────────────────────────────────────────────
 
 // signalSSHCmd is the ssh command prefix the upstream `ssh <relay> signal` runs
@@ -352,7 +357,12 @@ func (c signalClient) retire(relay string, before time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), signalRetireTimeout)
 	defer cancel()
 	req := proto.SignalReq{ID: 1, Op: signalOpRetire, Payload: raw}
-	if _, err := signalRoundTrip(ctx, sock, req); err != nil {
+	resp, err := signalRoundTrip(ctx, sock, req)
+	if err != nil || !resp.OK {
+		return
+	}
+	var rresp signalRetireResp
+	if err := json.Unmarshal(resp.Payload, &rresp); err != nil || !rresp.Retired {
 		return
 	}
 	// Wait until the retired proxy has actually closed its listener (plain
@@ -1005,7 +1015,8 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 				_ = json.Unmarshal(req.Payload, &rreq)
 			}
 			stale := p.started.IsZero() || rreq.Before.IsZero() || p.started.Before(rreq.Before)
-			_ = c.writeResp(proto.SignalResp{ID: req.ID, OK: true})
+			payload, _ := json.Marshal(signalRetireResp{Retired: stale})
+			_ = c.writeResp(proto.SignalResp{ID: req.ID, OK: true, Payload: payload})
 			if stale {
 				p.stop(ErrSignalRetired)
 				return
