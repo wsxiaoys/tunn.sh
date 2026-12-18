@@ -61,6 +61,42 @@ void main() {
       expect(workspace.exitStatus, BrowserExitStatus.off);
       expect(proxyNotifications, 2);
     });
+
+    test('setExitRoute normalizes values and notifies only on change', () {
+      final workspace = BrowserWorkspaceController(
+        startProxy: () async => testSocksEndpoint,
+      );
+      addTearDown(workspace.dispose);
+
+      var proxyNotifications = 0;
+      workspace.proxyState.addListener(() => proxyNotifications += 1);
+
+      expect(workspace.exitRoute, '');
+
+      // Normalizing whitespace or 'all' when already '' is a no-op.
+      workspace.setExitRoute('  ');
+      workspace.setExitRoute('all');
+      workspace.setExitRoute('ALL');
+      expect(workspace.exitRoute, '');
+      expect(proxyNotifications, 0);
+
+      workspace.setExitRoute('bypass:86');
+      expect(workspace.exitRoute, 'bypass:86');
+      expect(proxyNotifications, 1);
+
+      // Same value does not notify again.
+      workspace.setExitRoute(' bypass:86 ');
+      expect(proxyNotifications, 1);
+
+      workspace.setExitRoute('only:81');
+      expect(workspace.exitRoute, 'only:81');
+      expect(proxyNotifications, 2);
+
+      // 'all' normalizes back to ''.
+      workspace.setExitRoute('all');
+      expect(workspace.exitRoute, '');
+      expect(proxyNotifications, 3);
+    });
   });
 
   group('BrowserExitSheet', () {
@@ -242,6 +278,146 @@ void main() {
         findsOneWidget,
       );
     });
+
+    testWidgets(
+      'routing section is hidden by default, stays hidden after 4 taps, and unlocks on 5th tap',
+      (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            home: const Scaffold(
+              body: BrowserExitSheet(
+                nodes: _sampleNodes,
+                selectedNodeName: 'tokyo-vps',
+                status: BrowserExitStatus.directWan,
+              ),
+            ),
+          ),
+        );
+
+        final header = find.byKey(const ValueKey('exit-sheet-header'));
+        final routeSection = find.byKey(const ValueKey('exit-route-section'));
+
+        expect(header, findsOneWidget);
+        expect(routeSection, findsNothing);
+
+        for (var i = 0; i < BrowserExitSheet.routeUnlockTaps - 1; i++) {
+          await tester.tap(header);
+          await tester.pump();
+          expect(routeSection, findsNothing);
+        }
+
+        await tester.tap(header);
+        await tester.pump();
+        expect(routeSection, findsOneWidget);
+        expect(find.text('ROUTING'), findsOneWidget);
+        expect(find.byKey(const ValueKey('exit-route-mode-all')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('exit-route-mode-bypass')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('exit-route-mode-only')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('exit-route-code-row')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'switching routing mode and editing region code emits canonical routes',
+      (tester) async {
+        final emitted = <String>[];
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            home: Scaffold(
+              body: BrowserExitSheet(
+                nodes: _sampleNodes,
+                selectedNodeName: 'tokyo-vps',
+                status: BrowserExitStatus.directWan,
+                onExitRouteChanged: emitted.add,
+              ),
+            ),
+          ),
+        );
+
+        final header = find.byKey(const ValueKey('exit-sheet-header'));
+        for (var i = 0; i < BrowserExitSheet.routeUnlockTaps; i++) {
+          await tester.tap(header);
+          await tester.pump();
+        }
+        expect(
+          find.byKey(const ValueKey('exit-route-section')),
+          findsOneWidget,
+        );
+
+        // All -> Bypass emits 'bypass:86'
+        await tester.tap(find.byKey(const ValueKey('exit-route-mode-bypass')));
+        await tester.pump();
+        expect(emitted, ['bypass:86']);
+        expect(
+          find.byKey(const ValueKey('exit-route-code-row')),
+          findsOneWidget,
+        );
+        expect(find.text('Region code'), findsOneWidget);
+        expect(find.text('Bypass matching traffic'), findsOneWidget);
+
+        // Bypass -> Only emits 'only:86'
+        await tester.tap(find.byKey(const ValueKey('exit-route-mode-only')));
+        await tester.pump();
+        expect(emitted, ['bypass:86', 'only:86']);
+        expect(find.text('Exit only matching traffic'), findsOneWidget);
+
+        // Editing code to '81' emits 'only:81'
+        await tester.enterText(
+          find.byKey(const ValueKey('exit-route-code-input')),
+          '81',
+        );
+        await tester.pump();
+        expect(emitted, ['bypass:86', 'only:86', 'only:81']);
+
+        // Switching back to All emits '' and hides code row
+        await tester.tap(find.byKey(const ValueKey('exit-route-mode-all')));
+        await tester.pump();
+        expect(emitted, ['bypass:86', 'only:86', 'only:81', '']);
+        expect(find.byKey(const ValueKey('exit-route-code-row')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'reopening with non-default exitRoute shows routing section immediately',
+      (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            home: const Scaffold(
+              body: BrowserExitSheet(
+                nodes: _sampleNodes,
+                selectedNodeName: 'tokyo-vps',
+                status: BrowserExitStatus.directWan,
+                exitRoute: 'bypass:86',
+              ),
+            ),
+          ),
+        );
+
+        expect(
+          find.byKey(const ValueKey('exit-route-section')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('exit-route-code-row')),
+          findsOneWidget,
+        );
+        expect(find.text('Bypass matching traffic'), findsOneWidget);
+        final input = tester.widget<TextField>(
+          find.byKey(const ValueKey('exit-route-code-input')),
+        );
+        expect(input.controller?.text, '86');
+      },
+    );
   });
 
   group('BrowserAddressBar exit badge', () {

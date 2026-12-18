@@ -26,6 +26,27 @@ enum BrowserExitStatus {
         return 'UDP blocked';
     }
   }
+
+  /// Maps a Go `exit.Status` string returned by `tunn_socks_set_exit` to a
+  /// [BrowserExitStatus].
+  static BrowserExitStatus fromBridgeStatus(
+    String raw, {
+    required bool hasNode,
+  }) {
+    switch (raw.trim().toLowerCase()) {
+      case 'direct':
+        return BrowserExitStatus.direct;
+      case 'direct-wan':
+        return BrowserExitStatus.directWan;
+      case 'udp blocked':
+        return BrowserExitStatus.udpBlocked;
+      case 'idle':
+      case '':
+        return hasNode ? BrowserExitStatus.connecting : BrowserExitStatus.off;
+      default:
+        return hasNode ? BrowserExitStatus.directWan : BrowserExitStatus.off;
+    }
+  }
 }
 
 /// Lifecycle state of the room's SOCKS5 proxy shared by browser tabs.
@@ -43,7 +64,9 @@ class BrowserProxyState extends ChangeNotifier {
   String? _proxyError;
   String? _exitNodeName;
   BrowserExitStatus _exitStatus = BrowserExitStatus.off;
+  String _exitRoute = '';
   int _proxyGeneration = 0;
+  int _exitGeneration = 0;
   bool _disposed = false;
 
   /// The startup state of the proxy the tabs route through.
@@ -62,19 +85,80 @@ class BrowserProxyState extends ChangeNotifier {
   /// The current exit-node connection status.
   BrowserExitStatus get exitStatus => _exitStatus;
 
+  /// The active split-routing specification for exit traffic:
+  /// `''` for All, `'bypass:<code>'`, or `'only:<code>'`.
+  String get exitRoute => _exitRoute;
+
+  /// Current monotonic exit-selection generation (used by callers to ignore
+  /// stale out-of-order `setExitAsync` completions).
+  int get exitGeneration => _exitGeneration;
+
+  /// Advances the exit-selection generation and updates the cached exit node
+  /// name and status, notifying listeners if either changed.
+  int setExitState({
+    required String? nodeName,
+    required BrowserExitStatus status,
+  }) {
+    final generation = ++_exitGeneration;
+    if (_exitNodeName == nodeName && _exitStatus == status) {
+      return generation;
+    }
+    _exitNodeName = nodeName;
+    _exitStatus = status;
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return generation;
+  }
+
+  /// Applies a completion for [generation], ignoring it if a newer exit
+  /// selection has superseded it or if the state has been disposed.
+  bool completeExitState({
+    required int generation,
+    required String? nodeName,
+    required BrowserExitStatus status,
+  }) {
+    if (_disposed || _exitGeneration != generation) {
+      return false;
+    }
+    if (_exitNodeName == nodeName && _exitStatus == status) {
+      return true;
+    }
+    _exitNodeName = nodeName;
+    _exitStatus = status;
+    notifyListeners();
+    return true;
+  }
+
+  /// Clears any selected exit node back to [BrowserExitStatus.off].
+  void clearExitSelection() {
+    setExitState(nodeName: null, status: BrowserExitStatus.off);
+  }
+
   /// Selects an exit node by [nodeName], or clears the exit node when
-  /// [nodeName] is null or empty.
+  /// [nodeName] is null or empty (local-only helper for tests without a proxy).
   void selectExitNode(String? nodeName) {
     final trimmed = nodeName?.trim();
     final nextName = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
     final nextStatus = nextName == null
         ? BrowserExitStatus.off
         : BrowserExitStatus.directWan;
-    if (_exitNodeName == nextName && _exitStatus == nextStatus) {
+    setExitState(nodeName: nextName, status: nextStatus);
+  }
+
+  /// Updates the split-routing specification for exit traffic.
+  ///
+  /// Normalizes `'all'` and whitespace-only values to `''`, and notifies
+  /// listeners only when the value changes.
+  void setExitRoute(String route) {
+    final trimmed = route.trim();
+    final normalized = (trimmed.isEmpty || trimmed.toLowerCase() == 'all')
+        ? ''
+        : trimmed;
+    if (_exitRoute == normalized) {
       return;
     }
-    _exitNodeName = nextName;
-    _exitStatus = nextStatus;
+    _exitRoute = normalized;
     if (!_disposed) {
       notifyListeners();
     }

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/dev_preview_host.dart';
 import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
@@ -127,8 +128,19 @@ class BrowserWorkspaceController extends ChangeNotifier
 
   /// Updates the room's nodes (the page keeps this in step with the room
   /// controller), so node refreshes reach the Browser Hub and the address bar's
-  /// node auto-qualification.
-  void updateNodes(List<RoomNode> nodes) => libraryState.updateNodes(nodes);
+  /// node auto-qualification. If the currently selected exit node was removed
+  /// from the room, clears the exit selection cleanly.
+  void updateNodes(List<RoomNode> nodes) {
+    libraryState.updateNodes(nodes);
+    final selected = proxyState.exitNodeName;
+    if (selected != null) {
+      final lower = selected.toLowerCase();
+      final stillPresent = nodes.any((n) => n.name.toLowerCase() == lower);
+      if (!stillPresent) {
+        proxyState.clearExitSelection();
+      }
+    }
+  }
 
   /// The startup state of the proxy the tabs route through.
   BrowserProxyStatus get status => proxyState.status;
@@ -151,7 +163,78 @@ class BrowserWorkspaceController extends ChangeNotifier
 
   /// Selects an exit node by [nodeName], or clears the exit node when
   /// [nodeName] is null or empty.
-  void selectExitNode(String? nodeName) => proxyState.selectExitNode(nodeName);
+  ///
+  /// When a live SOCKS5 proxy is attached and running, invokes
+  /// [BrowserSocksProxy.setExitAsync] off the UI isolate with a monotonic
+  /// generation guard so stale out-of-order completions are ignored. Returns
+  /// `null` on success, or an error message string if the proxy failed to
+  /// dial the exit node (in which case the previous exit state is restored).
+  Future<String?> selectExitNode(String? nodeName) async {
+    final trimmed = nodeName?.trim();
+    final nextName = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+    final prevName = proxyState.exitNodeName;
+    final prevStatus = proxyState.exitStatus;
+
+    final proxy = _socksProxy;
+    if (proxy == null) {
+      // No native proxy wired (e.g. UI-only tests): update local state directly.
+      proxyState.selectExitNode(nextName);
+      return null;
+    }
+
+    if (nextName == prevName &&
+        ((nextName == null && prevStatus == BrowserExitStatus.off) ||
+            (nextName != null &&
+                prevStatus != BrowserExitStatus.off &&
+                prevStatus != BrowserExitStatus.udpBlocked))) {
+      return null;
+    }
+
+    final optimisticStatus = nextName == null
+        ? BrowserExitStatus.off
+        : BrowserExitStatus.connecting;
+    final generation = proxyState.setExitState(
+      nodeName: nextName,
+      status: optimisticStatus,
+    );
+
+    if (!proxy.isRunning) {
+      // Proxy hasn't started yet; ensureProxy() will apply the selected exit
+      // node automatically once started.
+      return null;
+    }
+
+    try {
+      final rawStatus = await proxy.setExitAsync(nextName ?? '');
+      final resolved = BrowserExitStatus.fromBridgeStatus(
+        rawStatus,
+        hasNode: nextName != null,
+      );
+      proxyState.completeExitState(
+        generation: generation,
+        nodeName: nextName,
+        status: resolved,
+      );
+      return null;
+    } catch (error) {
+      proxyState.completeExitState(
+        generation: generation,
+        nodeName: prevName,
+        status: prevStatus,
+      );
+      if (error is AppFailure) {
+        return error.cause?.toString() ?? error.message;
+      }
+      return '$error';
+    }
+  }
+
+  /// The active split-routing specification for exit traffic (`''` for All,
+  /// `'bypass:<code>'`, or `'only:<code>'`).
+  String get exitRoute => proxyState.exitRoute;
+
+  /// Updates the split-routing specification for exit traffic.
+  void setExitRoute(String route) => proxyState.setExitRoute(route);
 
   /// The pinned bookmarks, newest first.
   List<BrowserBookmark> get bookmarks => libraryState.bookmarks;
@@ -396,11 +479,46 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// Clears every site's cookies, cache, and local storage.
   Future<void> clearSiteData() => tabState.clearSiteData();
 
-  /// Starts the room's SOCKS5 proxy (once), records its endpoint, and pushes
-  /// the effective Host-rewrite origin set to the running proxy.
+  /// Starts the room's SOCKS5 proxy (once), records its endpoint, pushes the
+  /// effective Host-rewrite origin set, and applies any selected exit node to
+  /// the running proxy.
   Future<void> ensureProxy() async {
+    final wasReady = proxyState.status == BrowserProxyStatus.ready;
     await proxyState.ensureProxy();
     _syncRewriteHostsToProxy();
+    if (!wasReady || proxyState.exitStatus == BrowserExitStatus.connecting) {
+      await _syncExitNodeToProxy();
+    }
+  }
+
+  Future<void> _syncExitNodeToProxy() async {
+    final proxy = _socksProxy;
+    final selected = proxyState.exitNodeName;
+    if (_disposed || proxy == null || !proxy.isRunning || selected == null) {
+      return;
+    }
+    final generation = proxyState.setExitState(
+      nodeName: selected,
+      status: BrowserExitStatus.connecting,
+    );
+    try {
+      final rawStatus = await proxy.setExitAsync(selected);
+      final resolved = BrowserExitStatus.fromBridgeStatus(
+        rawStatus,
+        hasNode: true,
+      );
+      proxyState.completeExitState(
+        generation: generation,
+        nodeName: selected,
+        status: resolved,
+      );
+    } catch (_) {
+      proxyState.completeExitState(
+        generation: generation,
+        nodeName: null,
+        status: BrowserExitStatus.off,
+      );
+    }
   }
 
   void _syncRewriteHostsToProxy() {
