@@ -56,11 +56,17 @@ class _FakeSocksProxy implements BrowserSocksProxy {
   }
 
   final List<String> exitUpdates = <String>[];
+  final List<String> exitRouteUpdates = <String>[];
 
   @override
   Future<String> setExitAsync(String nodeName) async {
     exitUpdates.add(nodeName);
     return nodeName.isEmpty ? 'idle' : 'direct-wan';
+  }
+
+  @override
+  void setExitRoute(String route) {
+    exitRouteUpdates.add(route);
   }
 
   @override

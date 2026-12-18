@@ -94,6 +94,19 @@ String parseTunnSocksSetExit(String json) {
   return 'idle';
 }
 
+/// Parses the reply `tunn_socks_set_exit_route` returns:
+///
+///   `{"ok":true,"route":"<canonical>"}` on success
+///   `{"error":"..."}`                   on failure
+///
+/// Returns the canonical route string (empty when omitted), or throws
+/// [AppFailure] on an error or a malformed reply.
+String parseTunnSocksSetExitRoute(String json) {
+  final decoded = _decodeAck(json);
+  final route = decoded['route'];
+  return route is String ? route : '';
+}
+
 /// Decodes a `{"ok":true[,"addr":"..."]}` reply, throwing [AppFailure] on a
 /// bridge error or a malformed/missing confirmation.
 Map<Object?, Object?> _decodeAck(String json) {
@@ -195,6 +208,12 @@ class TunnSocksProxy implements BrowserSocksProxy {
       reply = _backend.setExit(endpoint.addr, nodeName);
     }
     return parseTunnSocksSetExit(reply);
+  }
+
+  @override
+  void setExitRoute(String route) {
+    final endpoint = _requireEndpoint('set exit route on');
+    parseTunnSocksSetExitRoute(_backend.setExitRoute(endpoint.addr, route));
   }
 
   @override

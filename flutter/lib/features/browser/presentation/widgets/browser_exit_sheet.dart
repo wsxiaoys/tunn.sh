@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
 import 'package:tunn_app/features/browser/presentation/browser_proxy_state.dart';
@@ -39,6 +42,8 @@ Future<BrowserExitSelection?> showBrowserExitSheet(
   required List<RoomNode> nodes,
   required String? selectedNodeName,
   required BrowserExitStatus status,
+  String exitRoute = '',
+  ValueChanged<String>? onExitRouteChanged,
 }) {
   return showModalBottomSheet<BrowserExitSelection>(
     context: context,
@@ -49,26 +54,149 @@ Future<BrowserExitSelection?> showBrowserExitSheet(
       nodes: nodes,
       selectedNodeName: selectedNodeName,
       status: status,
+      exitRoute: exitRoute,
+      onExitRouteChanged: onExitRouteChanged,
     ),
   );
 }
 
+enum _ExitRouteMode { all, bypass, only }
+
 /// Bottom sheet for choosing whether public browser traffic goes directly
 /// from this device or exits via an eligible room node over direct QUIC.
-class BrowserExitSheet extends StatelessWidget {
+class BrowserExitSheet extends StatefulWidget {
   const BrowserExitSheet({
     required this.nodes,
     required this.selectedNodeName,
     required this.status,
+    this.exitRoute = '',
+    this.onExitRouteChanged,
     super.key,
   });
 
   final List<RoomNode> nodes;
   final String? selectedNodeName;
   final BrowserExitStatus status;
+  final String exitRoute;
+  final ValueChanged<String>? onExitRouteChanged;
 
   static bool isEligible(RoomNode node) =>
       node.online && node.relay && node.nat.toLowerCase() != 'symmetric';
+
+  @override
+  State<BrowserExitSheet> createState() => _BrowserExitSheetState();
+}
+
+class _BrowserExitSheetState extends State<BrowserExitSheet> {
+  static const String _defaultRegionCode = '86';
+  static const int _unlockTapCount = 5;
+  static const Duration _unlockTapWindow = Duration(milliseconds: 1500);
+
+  late bool _routingUnlocked;
+  late _ExitRouteMode _routeMode;
+  late final TextEditingController _codeController;
+  final List<DateTime> _headerTaps = <DateTime>[];
+
+  @override
+  void initState() {
+    super.initState();
+    final parsed = _parseExitRoute(widget.exitRoute);
+    _routeMode = parsed.mode;
+    _routingUnlocked = widget.exitRoute.trim().isNotEmpty;
+    _codeController = TextEditingController(text: parsed.code);
+  }
+
+  @override
+  void dispose() {
+    _codeController.dispose();
+    super.dispose();
+  }
+
+  static ({_ExitRouteMode mode, String code}) _parseExitRoute(String raw) {
+    final trimmed = raw.trim();
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('bypass:')) {
+      final code = _parseValidCode(trimmed.substring('bypass:'.length));
+      return (mode: _ExitRouteMode.bypass, code: code ?? _defaultRegionCode);
+    }
+    if (lower.startsWith('only:')) {
+      final code = _parseValidCode(trimmed.substring('only:'.length));
+      return (mode: _ExitRouteMode.only, code: code ?? _defaultRegionCode);
+    }
+    return (mode: _ExitRouteMode.all, code: _defaultRegionCode);
+  }
+
+  static String? _parseValidCode(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      return null;
+    }
+    final int? parsed;
+    if (trimmed.startsWith('0x') || trimmed.startsWith('0X')) {
+      parsed = int.tryParse(trimmed.substring(2), radix: 16);
+    } else {
+      parsed = int.tryParse(trimmed, radix: 10);
+    }
+    if (parsed == null || parsed < 1 || parsed > 65535) {
+      return null;
+    }
+    return parsed.toString();
+  }
+
+  void _handleHeaderTap() {
+    if (_routingUnlocked) {
+      return;
+    }
+    final now = DateTime.now();
+    _headerTaps.removeWhere((t) => now.difference(t) > _unlockTapWindow);
+    _headerTaps.add(now);
+    if (_headerTaps.length >= _unlockTapCount) {
+      _headerTaps.clear();
+      unawaited(HapticFeedback.lightImpact());
+      setState(() => _routingUnlocked = true);
+    }
+  }
+
+  void _selectRouteMode(_ExitRouteMode mode) {
+    if (_routeMode == mode) {
+      return;
+    }
+    setState(() {
+      _routeMode = mode;
+      if (mode != _ExitRouteMode.all &&
+          _parseValidCode(_codeController.text) == null) {
+        _codeController.text = _defaultRegionCode;
+      }
+    });
+    _emitRoute();
+  }
+
+  void _handleCodeChanged(String value) {
+    if (_routeMode == _ExitRouteMode.all) {
+      return;
+    }
+    final valid = _parseValidCode(value);
+    if (valid != null) {
+      _emitRoute();
+    }
+  }
+
+  void _emitRoute() {
+    final onChanged = widget.onExitRouteChanged;
+    if (onChanged == null) {
+      return;
+    }
+    if (_routeMode == _ExitRouteMode.all) {
+      onChanged('');
+      return;
+    }
+    final valid = _parseValidCode(_codeController.text);
+    if (valid == null) {
+      return;
+    }
+    final prefix = _routeMode == _ExitRouteMode.bypass ? 'bypass' : 'only';
+    onChanged('$prefix:$valid');
+  }
 
   static String _ineligibleReason(RoomNode node) {
     if (!node.online) {
@@ -93,108 +221,196 @@ class BrowserExitSheet extends StatelessWidget {
       fontWeight: FontWeight.w500,
     );
     final directSelected =
-        selectedNodeName == null || selectedNodeName!.isEmpty;
+        widget.selectedNodeName == null || widget.selectedNodeName!.isEmpty;
 
     final eligible = <RoomNode>[];
     final ineligible = <RoomNode>[];
-    for (final node in nodes) {
-      if (isEligible(node)) {
+    for (final node in widget.nodes) {
+      if (BrowserExitSheet.isEligible(node)) {
         eligible.add(node);
       } else {
         ineligible.add(node);
       }
     }
 
-    return BrowserSheetBody(
-      key: const ValueKey('browser-exit-sheet'),
-      scrollable: true,
-      children: [
-        BrowserSheetHeader(
-          leading: TunnIconWell.icon(Icons.outbound_rounded),
-          title: 'Exit node',
-          subtitle: 'Route public sites through a room node',
-        ),
-        ListTile(
-          key: const ValueKey('exit-option-direct'),
-          minTileHeight: tunnRowMinHeight,
-          contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
-          horizontalTitleGap: TunnSpace.md,
-          selected: directSelected,
-          leading: TunnIconWell.icon(Icons.public_rounded),
-          title: Text(
-            'Direct (Off)',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: directSelected
-                ? rowTitle?.copyWith(
-                    color: scheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                  )
-                : rowTitle,
-          ),
-          subtitle: Text(
-            "Use this device's network",
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: scheme.onSurfaceVariant,
+    return Padding(
+      padding: EdgeInsets.only(
+        bottom: MediaQuery.viewInsetsOf(context).bottom,
+      ),
+      child: BrowserSheetBody(
+        key: const ValueKey('browser-exit-sheet'),
+        scrollable: true,
+        children: [
+          GestureDetector(
+            key: const ValueKey('exit-sheet-header'),
+            behavior: HitTestBehavior.opaque,
+            onTap: _handleHeaderTap,
+            child: BrowserSheetHeader(
+              leading: TunnIconWell.icon(Icons.outbound_rounded),
+              title: 'Exit node',
+              subtitle: 'Route public sites through a room node',
             ),
           ),
-          trailing: directSelected
-              ? Icon(
-                  Icons.check_rounded,
-                  color: accent.withValues(alpha: 0.85),
-                )
-              : null,
-          onTap: () =>
-              Navigator.of(context).pop(const BrowserExitSelection.direct()),
-        ),
-        const BrowserSheetDivider(),
-        const Padding(
-          padding: EdgeInsets.fromLTRB(
-            TunnSpace.lg,
-            TunnSpace.xs,
-            TunnSpace.lg,
-            TunnSpace.xs,
-          ),
-          child: TunnSectionLabel('Room nodes'),
-        ),
-        if (nodes.isEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              TunnSpace.lg,
-              TunnSpace.sm,
-              TunnSpace.lg,
-              TunnSpace.md,
+          ListTile(
+            key: const ValueKey('exit-option-direct'),
+            minTileHeight: tunnRowMinHeight,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: TunnSpace.lg,
             ),
-            child: Text(
-              'No nodes in this room yet',
-              style: theme.textTheme.bodyMedium?.copyWith(
+            horizontalTitleGap: TunnSpace.md,
+            selected: directSelected,
+            leading: TunnIconWell.icon(Icons.public_rounded),
+            title: Text(
+              'Direct (Off)',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: directSelected
+                  ? rowTitle?.copyWith(
+                      color: scheme.onSurface,
+                      fontWeight: FontWeight.w600,
+                    )
+                  : rowTitle,
+            ),
+            subtitle: Text(
+              "Use this device's network",
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
                 color: scheme.onSurfaceVariant,
               ),
             ),
-          )
-        else ...[
-          for (final node in eligible)
-            _buildEligibleRow(
+            trailing: directSelected
+                ? Icon(
+                    Icons.check_rounded,
+                    color: accent.withValues(alpha: 0.85),
+                  )
+                : null,
+            onTap: () => Navigator.of(
               context,
-              node: node,
-              selected: selectedNodeName == node.name,
-              rowTitle: rowTitle,
-              accent: accent,
-              theme: theme,
-              scheme: scheme,
+            ).pop(const BrowserExitSelection.direct()),
+          ),
+          const BrowserSheetDivider(),
+          const Padding(
+            padding: EdgeInsets.fromLTRB(
+              TunnSpace.lg,
+              TunnSpace.xs,
+              TunnSpace.lg,
+              TunnSpace.xs,
             ),
-          for (final node in ineligible)
-            _buildIneligibleRow(
-              node: node,
-              selected: selectedNodeName == node.name,
-              rowTitle: rowTitle,
-              theme: theme,
-              scheme: scheme,
-            ),
+            child: TunnSectionLabel('Room nodes'),
+          ),
+          if (widget.nodes.isEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                TunnSpace.lg,
+                TunnSpace.sm,
+                TunnSpace.lg,
+                TunnSpace.md,
+              ),
+              child: Text(
+                'No nodes in this room yet',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            )
+          else ...[
+            for (final node in eligible)
+              _buildEligibleRow(
+                context,
+                node: node,
+                selected: widget.selectedNodeName == node.name,
+                rowTitle: rowTitle,
+                accent: accent,
+                theme: theme,
+                scheme: scheme,
+              ),
+            for (final node in ineligible)
+              _buildIneligibleRow(
+                node: node,
+                selected: widget.selectedNodeName == node.name,
+                rowTitle: rowTitle,
+                theme: theme,
+                scheme: scheme,
+              ),
+          ],
+          if (_routingUnlocked) ...[
+            const BrowserSheetDivider(),
+            _buildRoutingSection(theme, scheme),
+          ],
         ],
-      ],
+      ),
+    );
+  }
+
+  Widget _buildRoutingSection(ThemeData theme, ColorScheme scheme) {
+    return Padding(
+      key: const ValueKey('exit-route-section'),
+      padding: const EdgeInsets.fromLTRB(
+        TunnSpace.lg,
+        TunnSpace.xs,
+        TunnSpace.lg,
+        TunnSpace.md,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const TunnSectionLabel('Routing'),
+          const SizedBox(height: TunnSpace.sm),
+          SegmentedButton<_ExitRouteMode>(
+            showSelectedIcon: false,
+            segments: const <ButtonSegment<_ExitRouteMode>>[
+              ButtonSegment<_ExitRouteMode>(
+                value: _ExitRouteMode.all,
+                label: Text('All', key: ValueKey('exit-route-mode-all')),
+              ),
+              ButtonSegment<_ExitRouteMode>(
+                value: _ExitRouteMode.bypass,
+                label: Text('Bypass', key: ValueKey('exit-route-mode-bypass')),
+              ),
+              ButtonSegment<_ExitRouteMode>(
+                value: _ExitRouteMode.only,
+                label: Text('Only', key: ValueKey('exit-route-mode-only')),
+              ),
+            ],
+            selected: <_ExitRouteMode>{_routeMode},
+            onSelectionChanged: (selection) {
+              if (selection.isNotEmpty) {
+                _selectRouteMode(selection.first);
+              }
+            },
+          ),
+          if (_routeMode != _ExitRouteMode.all) ...[
+            const SizedBox(height: TunnSpace.md),
+            TextField(
+              key: const ValueKey('exit-route-code-input'),
+              controller: _codeController,
+              keyboardType: TextInputType.number,
+              inputFormatters: <TextInputFormatter>[
+                FilteringTextInputFormatter.digitsOnly,
+                LengthLimitingTextInputFormatter(5),
+              ],
+              onChanged: _handleCodeChanged,
+              style: theme.textTheme.bodyMedium,
+              decoration: InputDecoration(
+                isDense: true,
+                filled: true,
+                fillColor: scheme.surfaceContainerHighest,
+                labelText: 'Region code',
+                hintText: _defaultRegionCode,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: TunnSpace.md,
+                  vertical: 10,
+                ),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(TunnRadius.control),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -207,11 +423,11 @@ class BrowserExitSheet extends StatelessWidget {
     required ThemeData theme,
     required ColorScheme scheme,
   }) {
-    final subtitleText = selected ? _selectedSubtitle(status) : 'Online';
+    final subtitleText = selected ? _selectedSubtitle(widget.status) : 'Online';
     final subtitleColor = scheme.onSurfaceVariant;
     Widget? trailing;
     if (selected) {
-      trailing = status == BrowserExitStatus.connecting
+      trailing = widget.status == BrowserExitStatus.connecting
           ? SizedBox.square(
               dimension: 18,
               child: CircularProgressIndicator(

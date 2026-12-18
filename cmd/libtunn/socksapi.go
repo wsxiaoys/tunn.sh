@@ -125,6 +125,26 @@ func socksSetExit(addr, nodeName string) string {
 	})
 }
 
+// socksSetExitRoute updates the exit routing policy on the running SOCKS5 proxy
+// at addr (e.g. "", "all", "bypass:86", "only:86"). It returns:
+//
+//	{"ok":true,"route":"<canonical>"}   on success
+//	{"error":"..."}                     on failure
+func socksSetExitRoute(addr, route string) string {
+	srv := lookupSocks(addr)
+	if srv == nil {
+		return errorJSON(errUnknownSocks)
+	}
+	canonical, err := srv.SetExitRoute(route)
+	if err != nil {
+		return errorJSON(err)
+	}
+	return jsonString(map[string]any{
+		"ok":    true,
+		"route": canonical,
+	})
+}
+
 // socksReset drops the proxy's pooled node connections, closes its stale
 // loopback connections, and re-binds its listener, rendering the reply the C API
 // returns:

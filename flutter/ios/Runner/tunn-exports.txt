@@ -55,6 +55,7 @@ _tunn_room_watch_start
 _tunn_room_watch_stop
 _tunn_socks_reset
 _tunn_socks_set_exit
+_tunn_socks_set_exit_route
 _tunn_socks_set_rewrite_hosts
 _tunn_socks_start
 _tunn_socks_stop

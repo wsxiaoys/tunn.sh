@@ -23,6 +23,7 @@ class BrowserStorageRepository implements BrowserStorage {
   static const String recentsKey = 'tunn.browser_recents.v1';
   static const String tabsKey = 'tunn.browser_tabs.v1';
   static const String rewriteHostsKey = 'tunn.browser_rewrite_host.v1';
+  static const String exitRouteKey = 'tunn.browser_exit_route.v1';
 
   final KvStore _storage;
 
@@ -117,6 +118,28 @@ class BrowserStorageRepository implements BrowserStorage {
   Future<void> saveRewriteHosts(Map<String, bool> overrides) {
     final cleaned = _cleanRewriteHosts(overrides);
     return _storage.write(rewriteHostsKey, jsonEncode(cleaned));
+  }
+
+  @override
+  Future<String> loadExitRoute() async {
+    final raw = await _storage.read(exitRouteKey);
+    if (raw == null) {
+      return '';
+    }
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed.toLowerCase() == 'all') {
+      return '';
+    }
+    return trimmed;
+  }
+
+  @override
+  Future<void> saveExitRoute(String route) {
+    final trimmed = route.trim();
+    if (trimmed.isEmpty || trimmed.toLowerCase() == 'all') {
+      return _storage.delete(exitRouteKey);
+    }
+    return _storage.write(exitRouteKey, trimmed);
   }
 
   /// Normalizes and caps per-origin Host-rewrite entries to the last

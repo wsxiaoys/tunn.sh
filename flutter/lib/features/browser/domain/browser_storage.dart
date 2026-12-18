@@ -191,4 +191,11 @@ abstract interface class BrowserStorage {
 
   /// Saves the per-origin Host-rewrite [overrides].
   Future<void> saveRewriteHosts(Map<String, bool> overrides);
+
+  /// The stored exit routing policy string (e.g. `""`, `"bypass:86"`,
+  /// `"only:86"`). Empty means route all public traffic via the exit node.
+  Future<String> loadExitRoute();
+
+  /// Saves the exit routing policy [route], removing the key when empty.
+  Future<void> saveExitRoute(String route);
 }

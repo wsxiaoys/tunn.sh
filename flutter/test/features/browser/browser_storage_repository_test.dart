@@ -460,6 +460,44 @@ void main() {
     });
   });
 
+  group('exit route', () {
+    test('missing key loads empty string', () async {
+      expect(await BrowserStorageRepository(store).loadExitRoute(), '');
+    });
+
+    test('round-trips non-empty policies and removes key when cleared', () async {
+      final repository = BrowserStorageRepository(store);
+
+      await repository.saveExitRoute('bypass:86');
+      expect(
+        await store.read(BrowserStorageRepository.exitRouteKey),
+        'bypass:86',
+      );
+      expect(await BrowserStorageRepository(store).loadExitRoute(), 'bypass:86');
+
+      await repository.saveExitRoute('only:86');
+      expect(await BrowserStorageRepository(store).loadExitRoute(), 'only:86');
+
+      // Saving empty or "all" deletes the stored key.
+      await repository.saveExitRoute('');
+      expect(await store.read(BrowserStorageRepository.exitRouteKey), isNull);
+      expect(await BrowserStorageRepository(store).loadExitRoute(), '');
+
+      await repository.saveExitRoute('bypass:86');
+      await repository.saveExitRoute(' ALL ');
+      expect(await store.read(BrowserStorageRepository.exitRouteKey), isNull);
+      expect(await BrowserStorageRepository(store).loadExitRoute(), '');
+    });
+
+    test('normalizes stored "all" or whitespace to empty string on load', () async {
+      await store.write(BrowserStorageRepository.exitRouteKey, ' all ');
+      expect(await BrowserStorageRepository(store).loadExitRoute(), '');
+
+      await store.write(BrowserStorageRepository.exitRouteKey, '   ');
+      expect(await BrowserStorageRepository(store).loadExitRoute(), '');
+    });
+  });
+
   group('corrupt storage', () {
     test('unreadable JSON loads as empty lists', () async {
       final repository = BrowserStorageRepository(store);

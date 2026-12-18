@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -359,6 +361,54 @@ void main() {
         ]);
         expect(workspace.exitNodeName, isNull);
         expect(workspace.exitStatus, BrowserExitStatus.off);
+      },
+    );
+
+    test(
+      'setExitRoute persists, syncs to running proxy, and hydrates on loadPersisted + ensureProxy',
+      () async {
+        final kv = MemoryKvStore();
+        final storage = BrowserStorageRepository(kv);
+        await storage.saveExitRoute('bypass:86');
+
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async =>
+              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+          socksProxy: proxy,
+          storage: storage,
+        );
+        addTearDown(workspace.dispose);
+
+        await workspace.loadPersisted();
+        expect(workspace.exitRoute, 'bypass:86');
+        expect(backend.exitRouteCalls, isEmpty);
+
+        // Starting proxy pushes persisted non-empty exitRoute automatically.
+        await workspace.ensureProxy();
+        expect(backend.exitRouteCalls, [
+          {'addr': backend.addr, 'route': 'bypass:86'},
+        ]);
+
+        // Changing route pushes immediately and persists.
+        workspace.setExitRoute('only:86');
+        expect(workspace.exitRoute, 'only:86');
+        expect(backend.exitRouteCalls.last, {
+          'addr': backend.addr,
+          'route': 'only:86',
+        });
+        expect(await storage.loadExitRoute(), 'only:86');
+
+        // Clearing via "all" normalizes to "" and deletes stored key.
+        workspace.setExitRoute('all');
+        expect(workspace.exitRoute, '');
+        expect(backend.exitRouteCalls.last, {
+          'addr': backend.addr,
+          'route': '',
+        });
+        expect(await kv.read(BrowserStorageRepository.exitRouteKey), isNull);
       },
     );
   });

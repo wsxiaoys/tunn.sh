@@ -64,6 +64,7 @@ class BrowserProxyState extends ChangeNotifier {
   String? _proxyError;
   String? _exitNodeName;
   BrowserExitStatus _exitStatus = BrowserExitStatus.off;
+  String _exitRoute = '';
   int _proxyGeneration = 0;
   int _exitGeneration = 0;
   bool _disposed = false;
@@ -83,6 +84,33 @@ class BrowserProxyState extends ChangeNotifier {
 
   /// The current exit-node connection status.
   BrowserExitStatus get exitStatus => _exitStatus;
+
+  /// The canonical exit routing policy string (`""` for all, `"bypass:<code>"`,
+  /// or `"only:<code>"`).
+  String get exitRoute => _exitRoute;
+
+  /// Normalizes a raw exit route string (`""` or `"all"` -> `""`).
+  static String normalizeExitRoute(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed.toLowerCase() == 'all') {
+      return '';
+    }
+    return trimmed;
+  }
+
+  /// Updates the cached exit routing policy and notifies listeners if it
+  /// changed. Returns `true` iff the policy actually changed.
+  bool setExitRoute(String route) {
+    final normalized = normalizeExitRoute(route);
+    if (_exitRoute == normalized) {
+      return false;
+    }
+    _exitRoute = normalized;
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return true;
+  }
 
   /// Current monotonic exit-selection generation (used by callers to ignore
   /// stale out-of-order `setExitAsync` completions).

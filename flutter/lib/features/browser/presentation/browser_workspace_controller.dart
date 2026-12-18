@@ -182,6 +182,24 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// The current exit-node connection status.
   BrowserExitStatus get exitStatus => proxyState.exitStatus;
 
+  /// The active exit routing policy (`""` for all, `"bypass:<code>"`, or
+  /// `"only:<code>"`).
+  String get exitRoute => proxyState.exitRoute;
+
+  /// Updates the exit routing policy, pushes it to the running SOCKS5 proxy,
+  /// and persists it to storage.
+  void setExitRoute(String route) {
+    final normalized = BrowserProxyState.normalizeExitRoute(route);
+    if (!proxyState.setExitRoute(normalized)) {
+      return;
+    }
+    _syncExitRouteToProxy();
+    final storage = _storage;
+    if (storage != null) {
+      unawaited(storage.saveExitRoute(normalized));
+    }
+  }
+
   /// Selects an exit node by [nodeName], or clears the exit node when
   /// [nodeName] is null or empty.
   ///
@@ -315,13 +333,18 @@ class BrowserWorkspaceController extends ChangeNotifier
     final recents = await storage.loadRecents();
     final tabs = await storage.loadTabSession();
     final rewriteHosts = await storage.loadRewriteHosts();
+    final exitRoute = await storage.loadExitRoute();
     if (_disposed) {
       return;
     }
     libraryState.applyLoaded(bookmarks: bookmarks, recents: recents);
     tabState.restoreTabs(tabs);
     tabState.hydrateRewriteHostOverrides(rewriteHosts);
+    proxyState.setExitRoute(exitRoute);
     _syncRewriteHostsToProxy();
+    if (proxyState.exitRoute.isNotEmpty) {
+      _syncExitRouteToProxy();
+    }
   }
 
   /// Pins [url] (with [title] as its name, falling back to the URL, and
@@ -525,6 +548,9 @@ class BrowserWorkspaceController extends ChangeNotifier
     final wasReady = proxyState.status == BrowserProxyStatus.ready;
     await proxyState.ensureProxy();
     _syncRewriteHostsToProxy();
+    if (proxyState.exitRoute.isNotEmpty) {
+      _syncExitRouteToProxy();
+    }
     if (!wasReady || _exitPendingSync) {
       await _syncExitNodeToProxy();
     }
@@ -573,6 +599,18 @@ class BrowserWorkspaceController extends ChangeNotifier
       proxy.setRewriteHosts(tabState.effectiveRewriteHostOrigins);
     } catch (_) {
       // Best-effort sync; the next proxy start or toggle retries.
+    }
+  }
+
+  void _syncExitRouteToProxy() {
+    final proxy = _socksProxy;
+    if (_disposed || proxy == null || !proxy.isRunning) {
+      return;
+    }
+    try {
+      proxy.setExitRoute(proxyState.exitRoute);
+    } catch (_) {
+      // Best-effort sync; the next proxy start or policy change retries.
     }
   }
 
