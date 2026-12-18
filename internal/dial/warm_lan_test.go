@@ -399,35 +399,42 @@ func TestPingWarmLANBlackholeRespectsTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pc.Close()
-	p := &pinger{
-		cfg: PingConfig{
-			Target:          "gpu",
-			Count:           1,
-			TicketCachePath: ticketPath,
-		},
-		udpTransport: udpTransport{
-			pc: pc,
-			tr: &quic.Transport{Conn: pc},
-		},
+	p := NewProber(ProberConfig{
+		TicketCachePath: ticketPath,
+		NewSocket:       func() (net.PacketConn, error) { return pc, nil },
+	})
+	if err := p.Init(context.Background()); err != nil {
+		_ = pc.Close()
+		t.Fatalf("Prober.Init: %v", err)
 	}
-	defer p.tr.Close()
+	defer p.Close()
 
-	cache := p.ticketCacheFor(pub)
-	if !cache.hasTicket() {
+	hostKeyLine := authKeyLine(t, key)
+	if !p.HasCachedTicket(hostKeyLine) {
 		t.Fatal("expected cached ticket")
 	}
 	begin := time.Now()
-	_, _, err = p.openTicketDirect(
+	_, err = p.Dial(
 		context.Background(),
-		[]proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: silentPort}},
-		pinTLSTicketCached(pub, proto.DirectFlagDiag, cache),
-		warmLanTimeout,
+		ProbeTarget{
+			Candidate:  proto.Candidate{Type: "host", Host: "127.0.0.1", Port: silentPort},
+			HostKey:    hostKeyLine,
+			Flags:      proto.DirectFlagDiag,
+			Timeout:    WarmLANTimeout,
+			Allow0RTT:  true,
+			TicketOnly: true,
+		},
+		func(c ProbeConn) error {
+			// Mirror ping's warmup diag.Ping: a silent peer never answers.
+			var b [1]byte
+			_, err := c.Read(b[:])
+			return err
+		},
 	)
 	if err == nil {
 		t.Fatal("expected error dialing silent UDP socket")
 	}
 	if d := time.Since(begin); d > 1500*time.Millisecond {
-		t.Fatalf("openTicketDirect took %s (want ~%s, not prefaceTimeout 5s)", d, warmLanTimeout)
+		t.Fatalf("Prober.Dial took %s (want ~%s, not prefaceTimeout 5s)", d, warmLanTimeout)
 	}
 }

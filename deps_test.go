@@ -149,13 +149,14 @@ func TestLibtunnDeps(t *testing.T) {
 }
 
 // internal/dial is linked into the embedded mobile/desktop library and must not
-// pull in CLI-only subprocesses (os/exec, dialcli), self-update, skill
-// installation, or background client sync.
+// pull in CLI-only subprocesses (os/exec, dialcli), diagnostic protocol code
+// (internal/diag), self-update, skill installation, or background client sync.
 func TestDialDeps(t *testing.T) {
 	t.Parallel()
 	bad := []string{
 		"os/exec",
 		"golang.org/x/crypto/ssh",
+		"tunn.sh/internal/diag",
 		"tunn.sh/internal/dialcli",
 		"tunn.sh/internal/selfupdate",
 		"tunn.sh/internal/skill",

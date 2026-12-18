@@ -9,7 +9,7 @@ import (
 	"strings"
 	"syscall"
 
-	"tunn.sh/internal/dial"
+	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/dialcli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netcheck"
@@ -68,7 +68,7 @@ func runPing(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	res, err := dial.Ping(ctx, dial.PingConfig{
+	res, err := ping.Ping(ctx, ping.PingConfig{
 		Relay:    *relay,
 		Target:   rest[0],
 		CacheDir: env.CacheDir(),

@@ -3,6 +3,8 @@ package dial
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"path/filepath"
@@ -11,8 +13,137 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go"
+
+	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
 )
+
+// startFakeGeneveRelay spins up a loopback UDP socket that answers Geneve
+// 3-way Bind handshakes. When targetKey is non-nil it also runs a virtual
+// Geneve QUIC listener (modeling target B) and hands accepted streams to
+// handle; when targetKey is nil it drops GeneveProtoQUIC packets (modeling a
+// target B that never bound to R).
+func startFakeGeneveRelay(t *testing.T, targetKey ed25519.PrivateKey, rejectTLS bool, handle func(*quic.Stream, *quic.Conn)) int {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	var (
+		gpc     *geneve.PacketConn
+		relayTr *quic.Transport
+		ln      *quic.EarlyListener
+	)
+	if targetKey != nil {
+		cert, err := selfSignedCert(targetKey)
+		if err != nil {
+			_ = pc.Close()
+			t.Fatal(err)
+		}
+		gpc = geneve.NewPacketConn(pc.WriteTo, pc.LocalAddr, stop)
+		relayTr = &quic.Transport{Conn: gpc}
+		tlsConf := &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   []string{proto.DirectALPN3},
+			MinVersion:   tls.VersionTLS13,
+		}
+		if rejectTLS {
+			tlsConf.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				return nil, errors.New("rejected")
+			}
+		}
+		ln, err = relayTr.ListenEarly(tlsConf, &quic.Config{Allow0RTT: true, DisablePathMTUDiscovery: true, InitialPacketSize: 1200})
+		if err != nil {
+			_ = relayTr.Close()
+			_ = gpc.Close()
+			_ = pc.Close()
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		close(stop)
+		if ln != nil {
+			_ = ln.Close()
+		}
+		if relayTr != nil {
+			_ = relayTr.Close()
+		}
+		if gpc != nil {
+			_ = gpc.Close()
+		}
+		_ = pc.Close()
+	})
+
+	go func() {
+		buf := make([]byte, 65535)
+		var nonce [proto.GeneveNonceLen]byte
+		for i := range nonce {
+			nonce[i] = byte(i + 1)
+		}
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			raw := buf[:n]
+			et, vni, ok := proto.ParseGeneveHeader(raw)
+			if !ok {
+				continue
+			}
+			switch et {
+			case proto.GeneveProtoControl:
+				payload := raw[proto.GeneveHeaderLen:]
+				if len(payload) == 0 {
+					continue
+				}
+				switch payload[0] {
+				case proto.GeneveBindReq:
+					if _, ok := proto.DecodeGeneveBindReq(payload); ok {
+						_, _ = pc.WriteTo(proto.EncodeGeneveBindChallenge(vni, nonce), addr)
+					}
+				case proto.GeneveBindAnswer:
+					if got, ok := proto.DecodeGeneveBindAnswer(payload); ok && got == nonce {
+						_, _ = pc.WriteTo(proto.EncodeGeneveBindAck(vni), addr)
+					}
+				}
+			case proto.GeneveProtoQUIC:
+				if gpc != nil {
+					if ap, ok := geneve.UDPAddrPort(addr); ok {
+						gpc.Deliver(vni, ap, raw[proto.GeneveHeaderLen:])
+					}
+				}
+			}
+		}
+	}()
+
+	if ln != nil {
+		go func() {
+			for {
+				conn, err := ln.Accept(ctx)
+				if err != nil {
+					return
+				}
+				go func(c *quic.Conn) {
+					defer c.CloseWithError(0, "")
+					st, err := c.AcceptStream(ctx)
+					if err != nil {
+						return
+					}
+					if handle != nil {
+						handle(st, c)
+					}
+				}(conn)
+			}
+		}()
+	}
+
+	return pc.LocalAddr().(*net.UDPAddr).Port
+}
 
 // prTransport is a scripted RelayTransport for the peer-relay race tests: it
 // answers the signaling with a fixed RelayResp (optionally after a delay),
@@ -305,33 +436,6 @@ func TestPeerRelayTargetTimeoutFastFail(t *testing.T) {
 	}
 	if relayHasPublicIP(coneR) {
 		t.Fatal("relayHasPublicIP(coneR) = true; want false (no host candidate)")
-	}
-}
-
-// TestRoutePeerFailsFastWithoutCallerSrflx: a caller with no srflx and a cone-NAT
-// R that advertises no public IP has no plausible path to the peer relay, so
-// routePeer gives up at once (the srflx dial is skipped) instead of stalling the
-// full candidate timeout.
-func TestRoutePeerFailsFastWithoutCallerSrflx(t *testing.T) {
-	t.Parallel()
-	tr := &fakePingTransport{relays: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{{
-		Name:          "coneR",
-		VNI:           105,
-		Token:         "tok",
-		TargetHostKey: testHostKeyLine(t),
-		PunchToken:    "punchConeR",
-		Candidates:    []proto.Candidate{{Type: "srflx", Host: "198.51.100.7", Port: 9}},
-	}}}}
-	p := newTestPinger(t, tr)
-
-	start := time.Now()
-	a := p.routePeer(context.Background(), nil)
-	elapsed := time.Since(start)
-	if a.live != nil {
-		t.Fatal("routePeer connected to an unreachable relay")
-	}
-	if elapsed >= time.Second {
-		t.Fatalf("routePeer took %s; want a fast fail well under the 4.4s stall", elapsed)
 	}
 }
 

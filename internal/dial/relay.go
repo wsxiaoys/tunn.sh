@@ -14,8 +14,6 @@ const (
 	PunchTimeout = 8 * time.Second
 	// RelaySignalTimeout bounds the peer-relay signaling exchange.
 	RelaySignalTimeout = 8 * time.Second
-	// ResolveTimeout bounds the resolve metadata lookup.
-	ResolveTimeout = 8 * time.Second
 )
 
 // RelayTransport is the relay-side half of `tunn dial`: the punch signaling
@@ -65,32 +63,6 @@ type resumeFallbackTransport interface{ SetResumeFallback(bool) }
 // dialcli.Transport (to re-evaluate :22 vs :443 ProxyCommand reachability on
 // roam and tear down any stale ControlMaster).
 type stalePoolRetirer interface{ RetireStalePool(before time.Time) }
-
-// DiagTransport is the optional relay-side capability the diagnostic runner
-// (`tunn ping`) needs beyond RelayTransport: a per-node metadata lookup and the
-// central-relay diagnostic stream. Both the desktop dialcli.Transport and the
-// embedded RelayClient implement it, so `tunn ping` works wherever `tunn dial`
-// does; a RelayTransport that does not is reported as "diagnostics unavailable".
-type DiagTransport interface {
-	// Resolve asks the relay for the target's direct candidates, host key and
-	// diagnostic metadata (NAT class, holding-edge region, served stream
-	// kinds) — one `resolve <target>` line on the relay-authenticated path.
-	Resolve(ctx context.Context) (proto.ResolveInfo, error)
-	// DialDiag opens the relay diagnostic stream (`ssh <relay> diag <target>`)
-	// and returns once the session has started; the caller then speaks the
-	// internal/diag protocol over it (echo pings and bounded bandwidth phases).
-	DialDiag(ctx context.Context) (DiagStream, error)
-}
-
-// DiagStream is a live central-relay diagnostic stream. It is a duplex byte
-// pipe, plus Reason, which reports any transport diagnostic (the relay's
-// stderr) once the session has ended — the node's client being too old for
-// StreamDiag surfaces there, so `tunn ping` can report it instead of a bare
-// timeout.
-type DiagStream interface {
-	duplex
-	Reason() string
-}
 
 // RelayPunch is one live punch signaling channel: the caller writes a PunchReq
 // (its one-time token and its own candidates) and reads the node's PunchResp.

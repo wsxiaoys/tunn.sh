@@ -1,0 +1,494 @@
+package dial
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"strconv"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"tunn.sh/internal/geneve"
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/stun"
+)
+
+// Route-probing timeouts shared with internal/device/ping so diagnostic probes
+// use the exact same per-candidate budgets as live dialing.
+const (
+	// WarmLANTimeout bounds a warm ticket-only 0-RTT LAN dial.
+	WarmLANTimeout = warmLanTimeout
+	// LANDialTimeout bounds one LAN (host-candidate) dial.
+	LANDialTimeout = lanDialTimeout
+	// WANDialTimeout bounds one WAN (srflx/public-host) candidate dial.
+	WANDialTimeout = candidateDialTimeout
+)
+
+// ProberConfig configures a Prober for active route and NAT probing (used by
+// internal/device/ping).
+type ProberConfig struct {
+	Relay           string // relay ssh host (or host:port): "tunn.sh"
+	CacheDir        string // cache directory (TUNN_CACHE)
+	StunPrimary     string // STUN mapping server (TUNN_STUN); "" derives, "off" disables
+	StunSecondary   string // second STUN server for symmetric-NAT detection
+	TicketCachePath string // optional TLS session-ticket cache file override
+
+	// Optional test seams (nil in production).
+	NewSocket   func() (net.PacketConn, error)
+	HasPublicV6 func() bool
+	HasLocalV6  func() bool
+}
+
+// ProbeConn is one established direct or peer-relay QUIC stream returned by
+// Prober.Dial.
+type ProbeConn interface {
+	io.ReadWriteCloser
+	SetDeadline(time.Time) error
+}
+
+// ProbeTarget describes one candidate to dial via Prober.Dial.
+type ProbeTarget struct {
+	Candidate  proto.Candidate
+	HostKey    string        // authorized_keys line pinned by the direct TLS handshake
+	Token      string        // one-time punch token (empty when TicketOnly is true)
+	Flags      byte          // direct-leg flags (e.g. proto.DirectFlagDiag)
+	Detail     string        // endpoint label reported on success/error (e.g. "host:port", "via relay-1")
+	Timeout    time.Duration // per-candidate dial budget
+	Allow0RTT  bool          // permit QUIC DialEarly when a cached ticket exists
+	TicketOnly bool          // warm ticket-only 0-RTT dial (no punch token)
+
+	// Unexported peer-relay fields populated by Prober.PeerRelayTargets.
+	relay     bool
+	vni       uint32
+	bindToken string
+	tlsx      *tls.Config
+}
+
+// Prober is the narrow route/NAT probe seam exposed to internal/device/ping.
+// It owns the caller's UDP socket, STUN gather/classification, QUIC and
+// Geneve peer-relay dialing, direct TLS pinning + 0-RTT ticket cache, and
+// candidate selection/ordering, keeping those transport internals inside
+// internal/dial.
+type Prober struct {
+	cfg    ProberConfig
+	udp    udpTransport
+	waiter punchWaiter
+}
+
+// NewProber constructs a Prober from cfg. Call Init before probing and Close
+// when done.
+func NewProber(cfg ProberConfig) *Prober {
+	return &Prober{
+		cfg: cfg,
+		udp: udpTransport{
+			newSocket:   cfg.NewSocket,
+			hasPublicV6: cfg.HasPublicV6,
+			hasLocalV6:  cfg.HasLocalV6,
+		},
+	}
+}
+
+// Init opens the caller's UDP socket and starts the QUIC transport and
+// non-QUIC demux reader.
+func (p *Prober) Init(ctx context.Context) error {
+	return p.udp.initUDP(ctx, &p.waiter)
+}
+
+// Close tears down the UDP socket and QUIC transport opened by Init.
+func (p *Prober) Close() {
+	p.udp.shutdownUDP()
+}
+
+// Ready reports whether the prober's direct QUIC transport is initialized.
+func (p *Prober) Ready() bool {
+	return p.udp.quicTransport() != nil
+}
+
+// GatherNAT classifies the caller's IPv4 NAT and, when usable mappings are
+// learned, returns its IPv4 and IPv6 srflx candidates. A disabled or failing
+// STUN returns a best-effort class and no srflx (the LAN route is unaffected).
+func (p *Prober) GatherNAT(ctx context.Context) (string, *proto.Candidate, *proto.Candidate) {
+	relayHost, _ := splitRelay(p.cfg.Relay)
+	primary, secondaries := stun.ResolveLegs(stun.LegsConfig{
+		Primary:   p.cfg.StunPrimary,
+		Secondary: p.cfg.StunSecondary,
+		RelayHost: relayHost,
+	})
+	if disabledStun(primary) {
+		return stun.NATDisabled, nil, nil
+	}
+	dual, srflx, srflx6, err := p.udp.detectSTUNDual(ctx, primary, secondaries, stunGatherTimeout, v6StunGrace)
+	if err != nil {
+		if errors.Is(err, errStunResolve) {
+			return stun.NATUnknown, nil, nil
+		}
+		return stun.NATStunTimeout, nil, nil
+	}
+	class := dual.V4.Class
+	if class == "" {
+		class = stun.NATUnknown
+	}
+	return class, srflx, srflx6
+}
+
+// CallerCandidates returns the caller's own candidates (host + optional IPv4
+// and IPv6 srflx) to advertise in PunchReq / RelayReq.
+func (p *Prober) CallerCandidates(srflx, srflx6 *proto.Candidate) []proto.Candidate {
+	return p.udp.callerCandidates(srflx, srflx6)
+}
+
+// SelectLANCandidates filters cands to the non-public host candidates viable
+// for a LAN direct probe.
+func (p *Prober) SelectLANCandidates(cands []proto.Candidate) []proto.Candidate {
+	return p.udp.prepareLANCandidates(cands)
+}
+
+// SelectWANCandidates filters cands to the srflx and public-unicast host
+// candidates viable for a WAN probe.
+func (p *Prober) SelectWANCandidates(ctx context.Context, cands []proto.Candidate, ipv4PunchUsable bool, srflx *proto.Candidate) []proto.Candidate {
+	return p.udp.prepareWANCandidates(ctx, cands, ipv4PunchUsable, srflx, false)
+}
+
+// OrderCandidates orders candidates by dial preference without mutating cands.
+func OrderCandidates(cands []proto.Candidate) []proto.Candidate {
+	return orderCandidates(cands)
+}
+
+// CanReversePunch reports whether a caller with the given NAT class and srflx
+// mappings can receive a reverse punch from a symmetric-NAT node.
+func CanReversePunch(callerClass string, srflx, srflx6 *proto.Candidate) bool {
+	return canReversePunch(callerClass, srflx, srflx6)
+}
+
+// ValidPrflxAddr validates a UDP peer-reflexive source address observed on a
+// punch probe.
+func ValidPrflxAddr(from net.Addr) (netip.AddrPort, bool) {
+	return validPrflxAddr(from)
+}
+
+// ValidHostKey checks that hostKey is a valid ed25519 authorized_keys line.
+func ValidHostKey(hostKey string) error {
+	_, err := parseHostKey(hostKey)
+	return err
+}
+
+// HasCachedTicket reports whether the prober's shared TLS session-ticket cache
+// holds a resumable ticket for the node identified by hostKey.
+func (p *Prober) HasCachedTicket(hostKey string) bool {
+	pub, err := parseHostKey(hostKey)
+	if err != nil {
+		return false
+	}
+	return p.ticketCacheFor(pub).hasTicket()
+}
+
+// Spray sends UDP punch probes to cands for token over window to open the
+// caller's own NAT pinhole / stateful firewall.
+func (p *Prober) Spray(ctx context.Context, cands []proto.Candidate, token string, window time.Duration) {
+	p.udp.spray(ctx, cands, token, window)
+}
+
+// WatchPunch registers a watcher for incoming direct PunchPing probes matching
+// token. Call UnwatchPunch when done.
+func (p *Prober) WatchPunch(token string) <-chan net.Addr {
+	return p.waiter.watchPunch(token)
+}
+
+// UnwatchPunch removes a watcher registered with WatchPunch.
+func (p *Prober) UnwatchPunch(token string) {
+	p.waiter.unwatchPunch(token)
+}
+
+// PeerRelayTargets expands up to maxPeerRelays relay offers into dialable
+// ProbeTargets, filtering unreachable candidates and binding each offer's
+// pinned TLS config and Geneve VNI/token.
+func (p *Prober) PeerRelayTargets(ctx context.Context, srflx *proto.Candidate, offers []proto.RelayOffer, flags byte, dbg func(string, ...any)) []ProbeTarget {
+	if len(offers) > maxPeerRelays {
+		offers = offers[:maxPeerRelays]
+	}
+	var targets []ProbeTarget
+	for _, off := range offers {
+		pub, err := parseHostKey(off.TargetHostKey)
+		if err != nil || off.VNI == 0 || off.VNI > proto.GeneveMaxVNI || off.Token == "" || off.PunchToken == "" {
+			continue
+		}
+		cache := p.ticketCacheFor(pub)
+		tlsx := pinTLSDirectCached(pub, off.PunchToken, flags, cache)
+		offerCands := p.udp.preparePeerRelayCandidates(ctx, off.Candidates)
+		for _, c := range orderCandidates(offerCands) {
+			timeout, ok := peerRelayTargetTimeout(srflx, offerCands, c)
+			if !ok {
+				if dbg != nil {
+					dbg("peer-relay %s: skipping unreachable %s candidate %s", off.Name, c.Type, c.Host)
+				}
+				continue
+			}
+			targets = append(targets, ProbeTarget{
+				Candidate: c,
+				Token:     off.PunchToken,
+				Flags:     flags,
+				Detail:    "via " + off.Name,
+				Timeout:   timeout,
+				Allow0RTT: cache.hasTicket(),
+				relay:     true,
+				vni:       off.VNI,
+				bindToken: off.Token,
+				tlsx:      tlsx,
+			})
+		}
+	}
+	return targets
+}
+
+// Dial opens one direct or Geneve peer-relay QUIC stream to tg, runs the
+// rung-3 handshake, and (when verify != nil) runs verify under the dial
+// deadline to confirm reachability before returning the stream. Any error is
+// wrapped with phase attribution suitable for BetterProbeError.
+func (p *Prober) Dial(ctx context.Context, tg ProbeTarget, verify func(ProbeConn) error) (ProbeConn, error) {
+	if p.udp.quicTransport() == nil {
+		return nil, errors.New("no direct transport")
+	}
+	tlsx := tg.tlsx
+	if tlsx == nil && tg.HostKey != "" {
+		pub, err := parseHostKey(tg.HostKey)
+		if err != nil {
+			return nil, fmt.Errorf("host key: %w", err)
+		}
+		cache := p.ticketCacheFor(pub)
+		if tg.TicketOnly {
+			tlsx = pinTLSTicketCached(pub, tg.Flags, cache)
+		} else {
+			tlsx = pinTLSDirectCached(pub, tg.Token, tg.Flags, cache)
+		}
+	}
+	if tlsx == nil {
+		return nil, errors.New("no direct transport")
+	}
+	errDetail := ""
+	if tg.relay {
+		errDetail = tg.Detail
+	}
+	host := net.JoinHostPort(tg.Candidate.Host, strconv.Itoa(tg.Candidate.Port))
+	addr, err := net.ResolveUDPAddr("udp", host)
+	if err != nil {
+		return nil, err
+	}
+	dctx, cancel := context.WithTimeout(ctx, tg.Timeout)
+	defer cancel()
+
+	var qconn *quic.Conn
+	if tg.relay {
+		ap, ok := geneve.UDPAddrPort(addr)
+		if !ok {
+			return nil, errors.New("invalid relay address")
+		}
+		cancelBind, err := p.udp.bindGeneve(dctx, addr, tg.vni, tg.bindToken)
+		if err != nil {
+			return nil, wrapDialError(ctx, dctx, phaseConnect, true, errDetail, err)
+		}
+		defer cancelBind()
+		stopBindCancel := context.AfterFunc(dctx, cancelBind)
+		defer stopBindCancel()
+		qconn, err = p.udp.dialRelayQUIC(dctx, geneve.NewAddr(ap, tg.vni), tlsx, relayQUICConfig(), tg.Allow0RTT)
+		if err != nil {
+			return nil, wrapDialError(ctx, dctx, phasePair, true, errDetail, err)
+		}
+	} else {
+		qconn, err = p.udp.dialQUIC(dctx, addr, tlsx, quicConfig(), tg.Allow0RTT)
+		if err != nil {
+			return nil, wrapDialError(ctx, dctx, phaseConnect, false, errDetail, err)
+		}
+	}
+	// Bound the stream setup + warmup verify by dctx (not only the parent ctx):
+	// DialEarly (Allow0RTT) returns before any packet arrives from the peer, so
+	// a blackholed 0-RTT candidate would otherwise hang for the full
+	// prefaceTimeout (5s) instead of honoring Timeout (e.g. WarmLANTimeout 300ms).
+	dialDeadline := time.Now().Add(prefaceTimeout)
+	if dl, ok := dctx.Deadline(); ok && dl.Before(dialDeadline) {
+		dialDeadline = dl
+	}
+	// If another candidate wins or timeout elapses while this one is blocked
+	// opening the stream or awaiting verify, close the dialed conn immediately
+	// so race draining does not wait out prefaceTimeout. Bind qc into a local
+	// so the closure closes this conn deterministically instead of reading
+	// qconn, which openDirectRung3 below reassigns.
+	qc := qconn
+	stopCancel := context.AfterFunc(dctx, func() { _ = qc.CloseWithError(0, "") })
+	// Rung 3: the TLS handshake carried the token and flags, so the node
+	// already routed the stream to its handler; open it with no preface. A
+	// rejected 0-RTT attempt falls back to the 1-RTT connection.
+	var pipe *quicPipe
+	qconn, pipe, err = openDirectRung3(dctx, qconn, tg.Allow0RTT && tlsx.ClientSessionCache != nil)
+	if err != nil {
+		stopCancel()
+		_ = qconn.CloseWithError(0, "")
+		if qc != qconn {
+			_ = qc.CloseWithError(0, "")
+		}
+		phase := phaseConnect
+		if tg.relay {
+			phase = phasePair
+		}
+		return nil, wrapDialError(ctx, dctx, phase, tg.relay, errDetail, err)
+	}
+	stopCancel()
+	// pipe is never reassigned after openDirectRung3, so capturing it here is race-free.
+	stopPipe := context.AfterFunc(dctx, func() { _ = pipe.Close() })
+	if verify != nil {
+		_ = pipe.SetDeadline(dialDeadline)
+		if err := verify(pipe); err != nil {
+			hsDone := pipe.handshakeComplete()
+			stopPipe()
+			_ = pipe.Close()
+			phase := phaseDiag
+			if !hsDone {
+				if tg.relay {
+					phase = phasePair
+				} else {
+					phase = phaseConnect
+				}
+			}
+			return nil, wrapDialError(ctx, dctx, phase, tg.relay, errDetail, err)
+		}
+		_ = pipe.SetDeadline(time.Time{})
+	}
+	if !stopPipe() {
+		_ = pipe.Close()
+		return nil, wrapDialError(ctx, dctx, phaseDiag, tg.relay, errDetail, dctx.Err())
+	}
+	return pipe, nil
+}
+
+// dialPhase orders how far a candidate dial progressed before failing, so
+// candidate races surface the deepest stall rather than an arbitrary loser's
+// abort (such as an unreachable LAN host candidate timing out after a WAN
+// candidate already connected and failed in pairing or diagnostics).
+type dialPhase int
+
+const (
+	phaseCanceled dialPhase = iota
+	phaseConnect            // QUIC + TLS handshake to the peer or relay R
+	phasePair               // peer-relay leg-open + DirectAck (waiting for R to pair A and B)
+	phaseDiag               // warmup diag probe to the target B
+)
+
+// dialPhaseError attributes a candidate dial failure to the phase that ended it
+// and distinguishes our own per-candidate budget expiring (timeout=true) from a
+// peer refusal/disconnect (timeout=false) or parent cancellation.
+type dialPhaseError struct {
+	phase   dialPhase
+	relay   bool
+	detail  string // e.g. "via relay-1" for peer-relay, "" for direct
+	timeout bool
+	err     error
+}
+
+func (e *dialPhaseError) Error() string {
+	prefix := ""
+	if e.relay && e.detail != "" {
+		prefix = e.detail + ": "
+	}
+	switch e.phase {
+	case phaseConnect:
+		if e.relay {
+			if e.timeout {
+				return prefix + "connecting to peer relay: timeout"
+			}
+			return prefix + "connecting to peer relay: " + e.err.Error()
+		}
+		if e.timeout {
+			return "connect timeout"
+		}
+		return e.err.Error()
+	case phasePair:
+		if e.timeout {
+			return prefix + "waiting for relay pairing: timeout"
+		}
+		return prefix + "relay pairing: " + e.err.Error()
+	case phaseDiag:
+		if e.relay {
+			if e.timeout {
+				return prefix + "target diag probe: timeout"
+			}
+			return prefix + "target diag probe: " + e.err.Error()
+		}
+		if e.timeout {
+			return "diag probe: timeout"
+		}
+		return "diag probe: " + e.err.Error()
+	default:
+		if e.err != nil {
+			return e.err.Error()
+		}
+		return "canceled"
+	}
+}
+
+func (e *dialPhaseError) Unwrap() error { return e.err }
+
+func isDialTimeout(ctx, dctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(dctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func wrapDialError(ctx, dctx context.Context, phase dialPhase, relay bool, detail string, err error) error {
+	if ctx.Err() != nil {
+		return &dialPhaseError{phase: phaseCanceled, relay: relay, detail: detail, err: ctx.Err()}
+	}
+	if isDialTimeout(ctx, dctx, err) {
+		return &dialPhaseError{phase: phase, relay: relay, detail: detail, timeout: true, err: context.DeadlineExceeded}
+	}
+	return &dialPhaseError{phase: phase, relay: relay, detail: detail, err: err}
+}
+
+func raceErrorRank(err error) (phase dialPhase, nonTimeout bool) {
+	if err == nil {
+		return phaseCanceled, false
+	}
+	var pe *dialPhaseError
+	if errors.As(err, &pe) {
+		return pe.phase, !pe.timeout
+	}
+	if errors.Is(err, context.Canceled) {
+		return phaseCanceled, false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return phaseConnect, false
+	}
+	return phaseConnect, true
+}
+
+// BetterProbeError picks the more informative failure between two losing
+// candidates: the deeper phase reached always wins (diag > pairing > connect >
+// canceled), and within the same phase a peer refusal/error beats a timeout.
+func BetterProbeError(best, next error) error {
+	if best == nil {
+		return next
+	}
+	if next == nil {
+		return best
+	}
+	bp, bnt := raceErrorRank(best)
+	np, nnt := raceErrorRank(next)
+	if np != bp {
+		if np > bp {
+			return next
+		}
+		return best
+	}
+	if nnt && !bnt {
+		return next
+	}
+	return best
+}

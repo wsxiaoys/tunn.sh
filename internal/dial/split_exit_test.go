@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
 
@@ -27,34 +26,6 @@ func TestNatCandidateRetainsSplitExit(t *testing.T) {
 	}
 	if sym := natCandidate(stun.NATResult{Class: stun.NATSymmetric, Mapped: pub}); sym != nil {
 		t.Fatalf("natCandidate = %+v, want nil for NATSymmetric", sym)
-	}
-}
-
-// TestRouteWANAllowsSplitExit pins that routeWAN treats NATSplitExit on the
-// node or caller as punch-usable (never skipping with "node symmetric NAT"),
-// while still skipping NATSymmetric on the node.
-func TestRouteWANAllowsSplitExit(t *testing.T) {
-	t.Parallel()
-	p := newTestPinger(t, &fakePingTransport{})
-	srflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.10", Port: 42000}
-
-	// Node with NATSymmetric and no caller srflx skips immediately with "node symmetric NAT".
-	sym := p.routeWAN(context.Background(), nil, stun.NATSplitExit, proto.ResolveInfo{
-		NAT:        stun.NATSymmetric,
-		Candidates: []proto.Candidate{{Type: "srflx", Host: "203.0.113.20", Port: 43000}},
-	})
-	if sym.res.Status != StatusSkipped || sym.res.Detail != "node symmetric NAT" {
-		t.Fatalf("symmetric node: got %+v, want skipped/node symmetric NAT", sym.res)
-	}
-
-	// Node with NATSplitExit and empty candidates skips only for "no node srflx"
-	// (NOT "node symmetric NAT"), proving ipv4PunchUsable is true for split-exit.
-	split := p.routeWAN(context.Background(), srflx, stun.NATSplitExit, proto.ResolveInfo{
-		NAT:        stun.NATSplitExit,
-		Candidates: []proto.Candidate{},
-	})
-	if split.res.Status != StatusSkipped || split.res.Detail != "no node srflx" {
-		t.Fatalf("split-exit node (no cands): got %+v, want skipped/no node srflx", split.res)
 	}
 }
 

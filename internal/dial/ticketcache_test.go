@@ -19,7 +19,6 @@ import (
 
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
 )
 
 // ── a rung-3 stand-in node with 0-RTT ────────────────────────────────────────
@@ -455,27 +454,48 @@ func TestPingConsecutive0RTT(t *testing.T) {
 
 	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	pc := newDelayPC(mustLoopback(t), d)
-	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, udpTransport: udpTransport{udpClosed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}}
-	p.tr = &quic.Transport{Conn: pc}
-	t.Cleanup(func() {
-		_ = p.tr.Close()
-		_ = pc.Close()
+	p := NewProber(ProberConfig{
+		TicketCachePath: cachePath,
+		NewSocket:       func() (net.PacketConn, error) { return pc, nil },
 	})
+	if err := p.Init(context.Background()); err != nil {
+		_ = pc.Close()
+		t.Fatalf("Prober.Init: %v", err)
+	}
+	t.Cleanup(p.Close)
+	hostKeyLine := authKeyLine(t, key)
 	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
 
+	dialDiag := func(c proto.Candidate, tok string, timeout time.Duration, allow0RTT bool) (*diag.Conn, ProbeConn, error) {
+		var dc *diag.Conn
+		conn, err := p.Dial(ctx5(t), ProbeTarget{
+			Candidate: c,
+			HostKey:   hostKeyLine,
+			Token:     tok,
+			Flags:     proto.DirectFlagDiag,
+			Timeout:   timeout,
+			Allow0RTT: allow0RTT,
+		}, func(pc ProbeConn) error {
+			dc = diag.NewConn(pc)
+			_, err := dc.Ping(nil)
+			return err
+		})
+		return dc, conn, err
+	}
+
 	// Run 1: cold 1-RTT warms the ticket cache.
-	live1, err := p.dialCandidate(ctx5(t), cand, "tok-1", p.directTLS(pub, "tok-1", proto.DirectFlagDiag), 5*time.Second, false, false)
+	dc1, conn1, err := dialDiag(cand, "tok-1", 5*time.Second, false)
 	if err != nil {
 		t.Fatalf("warm: %v", err)
 	}
-	if _, err := live1.c.Ping([]byte("1")); err != nil {
+	if _, err := dc1.Ping([]byte("1")); err != nil {
 		t.Fatalf("warm ping: %v", err)
 	}
 	if sim.awaitUsed(t) {
 		t.Fatal("warm run unexpectedly reported 0-RTT")
 	}
 	waitTicket(t, p.ticketCacheFor(pub))
-	live1.close()
+	_ = conn1.Close()
 
 	// Unreachable LAN candidate (simulates routeLAN on a remote caller).
 	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -488,23 +508,23 @@ func TestPingConsecutive0RTT(t *testing.T) {
 	// Runs 2, 3, 4: every single one must use 0-RTT despite the racing blackhole.
 	for i := 2; i <= 4; i++ {
 		tok := "tok-" + string(rune('0'+i))
-		live, err := p.dialCandidate(ctx5(t), cand, tok, p.directTLS(pub, tok, proto.DirectFlagDiag), 5*time.Second, true, false)
+		dc, conn, err := dialDiag(cand, tok, 5*time.Second, true)
 		if err != nil {
 			t.Fatalf("dial %d: %v", i, err)
 		}
-		if _, err := live.c.Ping([]byte(tok)); err != nil {
-			live.close()
+		if _, err := dc.Ping([]byte(tok)); err != nil {
+			_ = conn.Close()
 			t.Fatalf("ping %d: %v", i, err)
 		}
 		if !sim.awaitUsed(t) {
-			live.close()
+			_ = conn.Close()
 			t.Fatalf("dial %d did NOT use 0-RTT", i)
 		}
-		live.close()
-		bhLive, err := p.dialCandidate(ctx5(t), blackhole, "tok-lan", p.directTLS(pub, "tok-lan", proto.DirectFlagDiag), 80*time.Millisecond, false, false)
+		_ = conn.Close()
+		_, bhConn, err := dialDiag(blackhole, "tok-lan", 80*time.Millisecond, false)
 		if err == nil {
-			bhLive.close()
-			t.Fatalf("dial %d: unverified dialCandidate unexpectedly succeeded against blackhole with cached ticket", i)
+			_ = bhConn.Close()
+			t.Fatalf("dial %d: unverified Prober.Dial unexpectedly succeeded against blackhole with cached ticket", i)
 		}
 	}
 }

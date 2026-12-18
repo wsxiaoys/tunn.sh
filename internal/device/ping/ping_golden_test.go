@@ -1,4 +1,4 @@
-package dial
+package ping
 
 import (
 	"bytes"
@@ -13,10 +13,10 @@ import (
 )
 
 // updateContractVectors rewrites testdata/contracts/ping_result.json;
-// run `go test ./internal/dial -run TestPingResultGolden -update`.
+// run `go test ./internal/device/ping -run TestPingResultGolden -update`.
 var updateContractVectors = flag.Bool("update", false, "rewrite testdata/contracts/ping_result.json")
 
-const pingResultContractPath = "../../testdata/contracts/ping_result.json"
+const pingResultContractPath = "../../../testdata/contracts/ping_result.json"
 
 type pingResultContractDoc struct {
 	Version   int                      `json:"version"`

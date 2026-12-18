@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/diag"
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
 )
@@ -68,7 +69,7 @@ func (c *RelayClient) DialRelay(ctx context.Context) (dial.Duplex, error) {
 // `signal` stream.
 func (c *RelayClient) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 	return withRelay(c, ctx, func(rc *relayConn) (proto.ResolveInfo, error) {
-		resp, err := c.signalOp(rc, ctx, dial.ResolveTimeout, proto.SignalOpResolve, c.cfg.Target, nil)
+		resp, err := c.signalOp(rc, ctx, diag.ResolveTimeout, proto.SignalOpResolve, c.cfg.Target, nil)
 		if err != nil {
 			return proto.ResolveInfo{}, err
 		}
@@ -85,8 +86,8 @@ func (c *RelayClient) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 
 // DialDiag opens the relay diagnostic session (`diag <target>`) on the shared
 // relay connection and returns its stdin/stdout as a duplex.
-func (c *RelayClient) DialDiag(ctx context.Context) (dial.DiagStream, error) {
-	return withRelay(c, ctx, func(rc *relayConn) (dial.DiagStream, error) {
+func (c *RelayClient) DialDiag(ctx context.Context) (diag.Stream, error) {
+	return withRelay(c, ctx, func(rc *relayConn) (diag.Stream, error) {
 		rc.acquire()
 		ok := false
 		defer func() {

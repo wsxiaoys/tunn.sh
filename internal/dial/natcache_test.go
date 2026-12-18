@@ -467,23 +467,21 @@ func TestPingIgnoresNATCache(t *testing.T) {
 		natKey(t, primary.addr.String(), ""): {Class: natCacheSymmetric, UpdatedAt: time.Now().UnixNano()},
 	})
 
-	tr := &fakePingTransport{resolve: proto.ResolveInfo{Name: "gpu", Streams: []string{proto.StreamSSH}}}
-	res, err := Ping(context.Background(), PingConfig{
-		Target:        "gpu",
-		Count:         1,
-		Transport:     tr,
+	p := NewProber(ProberConfig{
 		StunPrimary:   primary.addr.String(),
 		StunSecondary: "off",
-		newSocket:     func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
+		NewSocket:     func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
 	})
-	if err != nil {
-		t.Fatalf("Ping: %v", err)
+	if err := p.Init(context.Background()); err != nil {
+		t.Fatalf("Prober.Init: %v", err)
 	}
-	if res.CallerNAT == stun.NATSymmetric {
-		t.Fatal("ping reported the cached symmetric NAT instead of probing live")
+	defer p.Close()
+	callerNAT, _, _ := p.GatherNAT(context.Background())
+	if callerNAT == stun.NATSymmetric {
+		t.Fatal("prober reported the cached symmetric NAT instead of probing live")
 	}
 	if primary.reqs.Load() == 0 {
-		t.Fatal("ping did not probe the STUN server live")
+		t.Fatal("prober did not probe the STUN server live")
 	}
 }
 

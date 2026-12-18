@@ -9,8 +9,8 @@ import (
 	"errors"
 	"time"
 
+	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/device/relayssh"
-	"tunn.sh/internal/dial"
 )
 
 // errNoTarget is the reply for a ping with no node name.
@@ -49,7 +49,7 @@ func pingNode(relay, target, user, keyPEM, hostKeyLine string) string {
 
 	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
 	defer cancel()
-	res, err := dial.Ping(ctx, dial.PingConfig{
+	res, err := ping.Ping(ctx, ping.PingConfig{
 		Relay:     relay,
 		Target:    target,
 		Count:     5,
