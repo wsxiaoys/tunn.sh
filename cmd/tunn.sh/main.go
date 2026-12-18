@@ -43,7 +43,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 
 		webAddr          = fs.String("web-addr", "", `tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = off)`)
 		appURL           = fs.String("app-url", server.DefaultAppURL, "the mobile app URL pairing links point to")
-		rigUpstream      = fs.String("rig-upstream", getenv("TUNN_RIG_UPSTREAM"), `HTTP(S) upstream origin for /rig, /rig/*, and 'ssh rig@tunn.sh' ("" = off)`)
+		rigUpstream      = fs.String("rig-upstream", getenv("TUNN_RIG_UPSTREAM"), `HTTP(S) upstream origin for 'ssh rig@tunn.sh' ("" = off)`)
 		relayURL         = fs.String("relay-url", server.DefaultRelayURL, "how the mobile app reaches --web-addr (put in pairing links when not the default)")
 		webOrigins       = fs.String("web-origins", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
 		webIP            = fs.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "X-Real-IP"`)

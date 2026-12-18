@@ -149,53 +149,6 @@ func TestRigConfigValidation(t *testing.T) {
 	})
 }
 
-func TestRigHTTPProxyThroughServer(t *testing.T) {
-	t.Parallel()
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "ok:"+r.Method+":"+r.URL.Path)
-	}))
-	t.Cleanup(upstream.Close)
-
-	t.Run("unconfigured_returns_404", func(t *testing.T) {
-		t.Parallel()
-		s := newSSHTestServer(t, Config{WebAddr: "127.0.0.1:0"})
-		for _, path := range []string{"/rig", "/rig/pay/abc"} {
-			req := httptest.NewRequest(http.MethodGet, "https://tunn.sh"+path, nil)
-			req.Host = "tunn.sh"
-			rec := httptest.NewRecorder()
-			s.Web.Handler.ServeHTTP(rec, req)
-			if rec.Code != http.StatusNotFound {
-				t.Errorf("GET %s without RigUpstream = %d, want 404", path, rec.Code)
-			}
-		}
-	})
-
-	t.Run("configured_proxies", func(t *testing.T) {
-		t.Parallel()
-		s := newSSHTestServer(t, Config{
-			WebAddr:     "127.0.0.1:0",
-			RigUpstream: upstream.URL,
-		})
-		for _, tc := range []struct {
-			method string
-			path   string
-		}{
-			{http.MethodGet, "/rig"},
-			{http.MethodGet, "/rig/pay/abc"},
-			{http.MethodPost, "/rig/pay/abc"},
-		} {
-			req := httptest.NewRequest(tc.method, "https://tunn.sh"+tc.path, nil)
-			req.Host = "tunn.sh"
-			rec := httptest.NewRecorder()
-			s.Web.Handler.ServeHTTP(rec, req)
-			want := "ok:" + tc.method + ":" + tc.path
-			if rec.Code != http.StatusOK || rec.Body.String() != want {
-				t.Errorf("%s %s = (%d, %q), want (200, %q)", tc.method, tc.path, rec.Code, rec.Body.String(), want)
-			}
-		}
-	})
-}
-
 func TestRigSSHUnconfigured(t *testing.T) {
 	t.Parallel()
 	s, addr := startSSHTestServer(t)
