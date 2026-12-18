@@ -105,6 +105,7 @@ var wireErrors = map[string]error{
 	"denied":            ErrDenied,
 	"canceled":          ErrCanceled,
 	"key_taken":         store.ErrKeyTaken,
+	"name_taken":        store.ErrNameTaken,
 	"context_canceled":  context.Canceled,
 	"deadline_exceeded": context.DeadlineExceeded,
 }

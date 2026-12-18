@@ -940,6 +940,49 @@ func TestInviteNode(t *testing.T) {
 	}
 }
 
+// When a joining node supplies --name (carried in Claim.Label), the invite
+// dialog displays it and approval enrolls the node under that exact name.
+func TestInviteNodeWithLabel(t *testing.T) {
+	t.Parallel()
+	m, ms := newTestModel(t, 100, 40)
+	reg := pair.New()
+	m = m.WithPairing(reg, func(s string) string { return "https://app.example/app#t=" + s })
+	m = send(m, keyPress("i"))
+	code := m.link.Secret
+
+	nodeKey := newKey(t, "")
+	result := make(chan string, 1)
+	pending := make(chan struct{})
+	go func() {
+		_, name, err := reg.Claim(context.Background(), pair.GroupCode(code),
+			pair.Claim{Kind: pair.KindNode, Key: nodeKey, Label: "rig-451b92", Fingerprint: "SHA256:rig"},
+			func(string) { close(pending) })
+		if err != nil {
+			name = err.Error()
+		}
+		result <- name
+	}()
+	select {
+	case <-pending:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pending node claim")
+	}
+
+	v := plain(send(m, tea.WindowSizeMsg{Width: frameMaxW + 4, Height: 40}))
+	if !strings.Contains(v, "rig-451b92") {
+		t.Errorf("invite claim view missing requested name rig-451b92:\n%s", v)
+	}
+
+	m = send(m, keyPress("y"))
+	name := <-result
+	if name != "rig-451b92" {
+		t.Fatalf("approved name = %q, want rig-451b92", name)
+	}
+	if mem := member(t, ms, m.roomID, "rig-451b92"); !mem.Node || mem.Kind != "" {
+		t.Fatalf("enrolled = %+v, want node rig-451b92", mem)
+	}
+}
+
 // i without a pairing registry (no web) is a no-op.
 func TestInviteOff(t *testing.T) {
 	t.Parallel()

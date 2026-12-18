@@ -906,3 +906,41 @@ func TestLocalEnrollNodeAtRevRestricted(t *testing.T) {
 		t.Fatalf("Lookup(kUnrestricted) = (%+v, ok=%v, err=%v), want Restricted=false", res, ok, err)
 	}
 }
+
+func TestLocalEnrollNodeNamed(t *testing.T) {
+	t.Parallel()
+	s, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	k1 := newKey(t)
+	n1, err := s.EnrollNodeAtRevNamed(room.ID, room.Rev, k1, "rig-1")
+	if err != nil || n1.Name != "rig-1" {
+		t.Fatalf("EnrollNodeAtRevNamed = (%+v, %v), want rig-1", n1, err)
+	}
+
+	// Bad name fails with ErrBadName.
+	if _, err := s.EnrollNodeNamed(room.ID, newKey(t), "bad_name"); !errors.Is(err, ErrBadName) {
+		t.Fatalf("EnrollNodeNamed(bad_name) = %v, want ErrBadName", err)
+	}
+
+	// Duplicate name fails with ErrNameTaken (never suffixes with -1).
+	k2 := newKey(t)
+	if _, err := s.EnrollNodeNamed(room.ID, k2, "rig-1"); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("EnrollNodeNamed(taken) = %v, want ErrNameTaken", err)
+	}
+	if _, ok, err := s.Lookup(k2); err != nil || ok {
+		t.Fatalf("conflicting key Lookup = (ok=%v, err=%v), want not enrolled", ok, err)
+	}
+
+	// Re-enrolling an already-enrolled key is an idempotent no-op (does not rename).
+	n1Again, err := s.EnrollNodeNamed(room.ID, k1, "rig-other")
+	if err != nil || n1Again.Name != "rig-1" {
+		t.Fatalf("re-enroll existing node = (%+v, %v), want idempotent rig-1", n1Again, err)
+	}
+}

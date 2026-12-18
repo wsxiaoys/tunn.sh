@@ -118,19 +118,40 @@ func (m *Mesh) RemoveNode(roomID, name string) error {
 
 // Enroll authorizes key as a node: the invite flow's approve step.
 func (m *Mesh) Enroll(roomID, key string) (store.Node, error) {
-	return m.EnrollAtRev(roomID, 0, key)
+	return m.EnrollAtRevNamed(roomID, 0, key, "")
+}
+
+// EnrollNamed authorizes key as a node with an explicit name (or derived name
+// when name is empty).
+func (m *Mesh) EnrollNamed(roomID, key, name string) (store.Node, error) {
+	return m.EnrollAtRevNamed(roomID, 0, key, name)
 }
 
 // EnrollAtRev authorizes key as a node when the room is at expectedRev (or
 // any revision when expectedRev == 0).
 func (m *Mesh) EnrollAtRev(roomID string, expectedRev uint64, key string) (store.Node, error) {
-	return m.EnrollAtRevRestricted(roomID, expectedRev, key, false)
+	return m.EnrollAtRevNamedRestricted(roomID, expectedRev, key, "", false)
 }
 
 // EnrollAtRevRestricted is like EnrollAtRev, setting Restricted on a newly
 // enrolled node. An already-enrolled node keeps its existing Restricted value.
 func (m *Mesh) EnrollAtRevRestricted(roomID string, expectedRev uint64, key string, restricted bool) (store.Node, error) {
-	nd, err := m.Store.EnrollNodeAtRevRestricted(roomID, expectedRev, key, restricted)
+	return m.EnrollAtRevNamedRestricted(roomID, expectedRev, key, "", restricted)
+}
+
+// EnrollAtRevNamed authorizes key as a node with an explicit name (or derived
+// name when name is empty) when the room is at expectedRev (or any revision
+// when expectedRev == 0).
+func (m *Mesh) EnrollAtRevNamed(roomID string, expectedRev uint64, key, name string) (store.Node, error) {
+	return m.EnrollAtRevNamedRestricted(roomID, expectedRev, key, name, false)
+}
+
+// EnrollAtRevNamedRestricted authorizes key as a node with an explicit name
+// (or derived name when name is empty) and Restricted flag when the room is at
+// expectedRev (or any revision when expectedRev == 0). An already-enrolled
+// node keeps its existing Restricted value.
+func (m *Mesh) EnrollAtRevNamedRestricted(roomID string, expectedRev uint64, key, name string, restricted bool) (store.Node, error) {
+	nd, err := m.Store.EnrollNodeAtRevNamedRestricted(roomID, expectedRev, key, name, restricted)
 	if err != nil {
 		return nd, err
 	}

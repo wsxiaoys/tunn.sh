@@ -211,13 +211,14 @@ func prepareAddNode(keyLine, name string) (addNodeInput, error) {
 	return addNodeInput{key: key, keyComment: KeyComment(keyLine), name: name}, nil
 }
 
-// prepareEnrollNode normalizes keyLine for EnrollNode.
-func prepareEnrollNode(keyLine string, restricted bool) (addNodeInput, error) {
-	key, err := NormalizeKey(keyLine)
+// prepareEnrollNode normalizes keyLine and validates name (when non-empty) for EnrollNode.
+func prepareEnrollNode(keyLine, name string, restricted bool) (addNodeInput, error) {
+	in, err := prepareAddNode(keyLine, name)
 	if err != nil {
 		return addNodeInput{}, err
 	}
-	return addNodeInput{key: key, keyComment: KeyComment(keyLine), restricted: restricted}, nil
+	in.restricted = restricted
+	return in, nil
 }
 
 // addNode adds in's key as a node of r.

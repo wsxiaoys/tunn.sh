@@ -11,6 +11,7 @@ import (
 
 	"charm.land/ssh"
 
+	"tunn.sh/internal/naming"
 	"tunn.sh/internal/pair"
 	"tunn.sh/internal/store"
 )
@@ -21,6 +22,7 @@ type connectOpts struct {
 	shell      string
 	code       string // invite code; server-only, never forwarded to the node
 	ticket     string // stateless enrollment ticket; server-only, never forwarded to the node
+	name       string // node name; server-only, never forwarded to the node
 }
 
 // parseConnectArgs parses `connect …` from the raw SSH exec string. ssh
@@ -40,12 +42,13 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 	}
 	isFlag := func(w string) bool {
 		switch w {
-		case "--foreground", "-foreground", "--shell", "-shell", "--code", "-code", "--ticket", "-ticket":
+		case "--foreground", "-foreground", "--shell", "-shell", "--code", "-code", "--ticket", "-ticket", "--name", "-name":
 			return true
 		}
 		return strings.HasPrefix(w, "--shell=") || strings.HasPrefix(w, "-shell=") ||
 			strings.HasPrefix(w, "--code=") || strings.HasPrefix(w, "-code=") ||
-			strings.HasPrefix(w, "--ticket=") || strings.HasPrefix(w, "-ticket=")
+			strings.HasPrefix(w, "--ticket=") || strings.HasPrefix(w, "-ticket=") ||
+			strings.HasPrefix(w, "--name=") || strings.HasPrefix(w, "-name=")
 	}
 	for i := 1; i < len(words); i++ {
 		w := words[i].s
@@ -87,6 +90,29 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 			}
 			o.ticket = words[i+1].s
 			i++
+		case strings.HasPrefix(w, "--name=") || strings.HasPrefix(w, "-name="):
+			_, rawName, _ := strings.Cut(w, "=")
+			rawName = strings.TrimSpace(rawName)
+			if rawName == "" {
+				return o, errors.New("--name needs a name")
+			}
+			if !naming.ValidName(rawName) {
+				return o, fmt.Errorf("--name %q: %s", rawName, store.ErrBadName)
+			}
+			o.name = rawName
+		case w == "--name" || w == "-name":
+			if i+1 >= len(words) {
+				return o, errors.New("--name needs a name")
+			}
+			rawName := strings.TrimSpace(words[i+1].s)
+			if rawName == "" || strings.HasPrefix(rawName, "-") {
+				return o, errors.New("--name needs a name")
+			}
+			if !naming.ValidName(rawName) {
+				return o, fmt.Errorf("--name %q: %s", rawName, store.ErrBadName)
+			}
+			o.name = rawName
+			i++
 		default:
 			return o, fmt.Errorf("unknown connect flag %s", w)
 		}
@@ -119,20 +145,33 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 	hasJoin := opts.code != "" || opts.ticket != ""
 	switch {
 	case ok && res.IsNode() && !hasJoin:
-		// Already a node: a retried connect prints the bootstrapper.
+		// Already a node: rename if --name requests a different name, then
+		// print the bootstrapper.
+		if opts.name != "" && opts.name != res.Node.Name {
+			if _, err := s.Mesh.UpdateNode(res.Room.ID, res.Node.Name, opts.name); err != nil {
+				fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: "+err.Error()))
+				return 1
+			}
+		}
 		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 		return 0
 	case ok && res.IsNode() && hasJoin:
 		// Already a node in a room: refuse --code/--ticket without consuming it.
-		fmt.Fprint(sess, alreadyNodeScript(s.Public, res.Room.ID, res.Name()))
+		fmt.Fprint(sess, alreadyNodeScript(s.Public, res.Room.ID, res.Node.Name))
 		return 0
 	case ok && res.IsDevice() && res.Device.Kind == store.KindSSH && !hasJoin:
 		// An ssh device is the room owner's key: it already manages the room
 		// and reaches every node, so it may enroll as a node without an
 		// invite. Only an unknown key needs a code. (A paired app never
 		// reaches here: refusedApp refuses `connect` at the door.)
-		if _, err := s.Mesh.Enroll(res.Room.ID, key); err != nil {
-			fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: "+err.Error()))
+		var enrollErr error
+		if opts.name != "" {
+			_, enrollErr = s.Mesh.EnrollNamed(res.Room.ID, key, opts.name)
+		} else {
+			_, enrollErr = s.Mesh.Enroll(res.Room.ID, key)
+		}
+		if enrollErr != nil {
+			fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: "+enrollErr.Error()))
 			return 1
 		}
 		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts))
@@ -161,7 +200,7 @@ func (s *Server) cmdTicket(sess ssh.Session, key string, opts connectOpts) int {
 		fmt.Fprint(sess, inviteErrorScript(s.Public, ticketReason(err, "")))
 		return 0
 	}
-	if _, err := s.Mesh.EnrollAtRevRestricted(claims.RoomID, claims.ExpectedRev, key, true); err != nil {
+	if _, err := s.Mesh.EnrollAtRevNamedRestricted(claims.RoomID, claims.ExpectedRev, key, opts.name, true); err != nil {
 		roomID := s.inviteRoomID(err, key)
 		fmt.Fprint(sess, inviteErrorScript(s.Public, ticketReason(err, roomID)))
 		return 0
@@ -185,6 +224,8 @@ func ticketReason(err error, roomID string) string {
 			return "this machine's key already belongs to room " + roomID + "; close that room in its TUI (x) to release the key"
 		}
 		return "this machine's key already belongs to another room"
+	case errors.Is(err, store.ErrNameTaken):
+		return "that node name is already used in this room"
 	case errors.Is(err, store.ErrUnavailable):
 		return store.ErrUnavailable.Error()
 	}
@@ -196,7 +237,7 @@ func ticketReason(err error, roomID string) string {
 // as the pairing dialog adds a device; here we only confirm it happened. The
 // wait is tied to the SSH session, so hanging up cancels the join.
 func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
-	claim := pair.Claim{Kind: pair.KindNode, Key: key, Fingerprint: fingerprint(sess.PublicKey())}
+	claim := pair.Claim{Kind: pair.KindNode, Key: key, Label: opts.name, Fingerprint: fingerprint(sess.PublicKey())}
 	_, _, err := s.Pair.Claim(sess.Context(), opts.code, claim, nil)
 	if err == nil {
 		if res, ok, lerr := s.Mesh.Store.Lookup(key); lerr != nil {
@@ -226,6 +267,8 @@ func inviteErrorResult(err error) string {
 		return "canceled"
 	case errors.Is(err, store.ErrKeyTaken):
 		return "key_taken"
+	case errors.Is(err, store.ErrNameTaken):
+		return "name_taken"
 	case errors.Is(err, store.ErrUnavailable):
 		return "unavailable"
 	default:
@@ -262,6 +305,8 @@ func inviteReason(err error, roomID string) string {
 			return "this machine's key already belongs to room " + roomID + "; close that room in its TUI (x) to release the key"
 		}
 		return "this machine's key already belongs to another room"
+	case errors.Is(err, store.ErrNameTaken):
+		return "that node name is already used in this room"
 	case errors.Is(err, context.Canceled):
 		return "the connection ended before the invite was decided"
 	}

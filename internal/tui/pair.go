@@ -138,7 +138,15 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		var name string
 		err := l.Approve(func(c pair.Claim) (string, error) {
 			if node {
-				nd, err := m.mesh.Enroll(m.roomID, c.Key)
+				var (
+					nd  store.Node
+					err error
+				)
+				if c.Label != "" {
+					nd, err = m.mesh.EnrollNamed(m.roomID, c.Key, c.Label)
+				} else {
+					nd, err = m.mesh.Enroll(m.roomID, c.Key)
+				}
 				name = nd.Name
 				return nd.Name, err
 			}
@@ -261,11 +269,16 @@ func (m Model) inviteView() string {
 		status = []string{
 			t.Accent.Render("A node wants to join:"),
 			"",
-			t.Muted.Render(padRight("key", 8)) + t.Text.Render(claim.Fingerprint),
+		}
+		if claim.Label != "" {
+			status = append(status, t.Muted.Render(padRight("name", 8))+t.Text.Render(claim.Label))
+		}
+		status = append(status,
+			t.Muted.Render(padRight("key", 8))+t.Text.Render(claim.Fingerprint),
 			"",
 			t.Muted.Render("Approve only if you started this join."),
-			t.Key.Render("y") + t.Muted.Render(" approve   ") + t.Key.Render("n") + t.Muted.Render(" deny"),
-		}
+			t.Key.Render("y")+t.Muted.Render(" approve   ")+t.Key.Render("n")+t.Muted.Render(" deny"),
+		)
 	case l.Done():
 		status = []string{t.Bad.Render("This invite expired."), "", t.Key.Render("r") + t.Muted.Render(" new code   ") + t.Key.Render("esc") + t.Muted.Render(" close")}
 	default:

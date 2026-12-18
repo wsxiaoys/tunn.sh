@@ -187,14 +187,18 @@ func TestRedisDecisionsAcrossEdges(t *testing.T) {
 	t.Parallel()
 	_, a, b := redisEdges(t)
 	for _, c := range []struct {
-		act  func(*Link)
-		want error
+		act      func(*Link)
+		want     error
+		wantText string
 	}{
-		{(*Link).Deny, ErrDenied},
-		{(*Link).Cancel, ErrCanceled},
+		{(*Link).Deny, ErrDenied, ""},
+		{(*Link).Cancel, ErrCanceled, ""},
 		{func(l *Link) {
 			_ = l.Approve(func(Claim) (string, error) { return "", fmt.Errorf("enroll: %w", store.ErrKeyTaken) })
-		}, store.ErrKeyTaken},
+		}, store.ErrKeyTaken, "enroll: " + store.ErrKeyTaken.Error()},
+		{func(l *Link) {
+			_ = l.Approve(func(Claim) (string, error) { return "", fmt.Errorf("enroll: %w", store.ErrNameTaken) })
+		}, store.ErrNameTaken, "enroll: " + store.ErrNameTaken.Error()},
 	} {
 		l := a.Create("room-1", KindNode)
 		got := claimAsync(context.Background(), b, l.Secret, Claim{Kind: KindNode, Key: "node-key"})
@@ -204,8 +208,8 @@ func TestRedisDecisionsAcrossEdges(t *testing.T) {
 		if !errors.Is(res.err, c.want) {
 			t.Fatalf("got %v want %v", res.err, c.want)
 		}
-		if c.want == store.ErrKeyTaken && res.err.Error() != "enroll: "+store.ErrKeyTaken.Error() {
-			t.Fatalf("approval error text = %q", res.err)
+		if c.wantText != "" && res.err.Error() != c.wantText {
+			t.Fatalf("approval error text = %q want %q", res.err, c.wantText)
 		}
 		if !l.Done() {
 			t.Fatal("decided link not done")

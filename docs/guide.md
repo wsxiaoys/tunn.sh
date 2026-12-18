@@ -32,6 +32,10 @@ empty passphrase, or load the key into an `ssh-agent` the node can reach.
    ssh tunn.sh connect --code <code> | sh
    ```
 
+   Pass `--name <name>` (1–32 chars of `a-z`, `0-9`, and interior `-`) to set the
+   node's name instead of deriving it from the SSH key comment, or re-run
+   `ssh tunn.sh connect --name <name> | sh` on an enrolled node to rename it.
+
 3. Keep the invite dialog open. Check the incoming key fingerprint and approve
    the request. Each code is single-use and expires after 10 minutes.
 4. Back on your computer, run `ssh tunn.sh info` to find the node name and see
@@ -206,7 +210,13 @@ variables to wire `tunn` cleanly into a container image or startup hook:
   let your entrypoint or supervisor own the process:
 
   ```sh
-  ssh tunn.sh connect --foreground --shell bash | sh
+  ssh tunn.sh connect --foreground --name <name> --shell bash | sh
+  ```
+
+  With a stateless enrollment ticket, pass `--ticket <t>` alongside `--name`:
+
+  ```sh
+  ssh tunn.sh connect --name <name> --ticket <t> | sh
   ```
 
 - **Detached mode caveat:** without `systemd --user` or `launchd`, `connect`

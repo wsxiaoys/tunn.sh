@@ -207,8 +207,8 @@ func (s *Server) writeHelp(w io.Writer) {
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
 	lines := [][2]string{
 		{c, "the room TUI (creates a room for a new key)"},
-		{c + " connect [--foreground] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
-		{c + " connect --code <code> | sh", "join with an invite code minted in the TUI ([1] nodes → i)"},
+		{c + " connect [--foreground] [--name <name>] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
+		{c + " connect --code <code> [--name <name>] | sh", "join with an invite code minted in the TUI ([1] nodes → i)"},
 		{c + " install [--ps1] | sh", "install tunn, ssh config, and agent skill on this machine (--ps1 for PowerShell)"},
 		{c + " skill [--ps1] | sh", "install the agent skill for coding agents (once; --ps1 for PowerShell)"},
 		{c + " info [--json]", "the nodes you can reach: OS and commands to use"},
