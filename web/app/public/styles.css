@@ -85,38 +85,22 @@ main {
 
 .crumb {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   gap: 0.55rem;
+  font-family: var(--mono);
 }
 
-.mark {
-  display: inline-grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 5px;
-  background: #161616;
-  border: 1px solid var(--border-strong);
-  color: #7dd3a8;
-  font: 700 11px/1 var(--mono);
-  letter-spacing: -0.05em;
+.app-label {
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 0.82em;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
 }
 
 .crumb a { font-weight: 700; }
 .crumb a:hover { color: var(--accent); }
 .crumb .sep, .crumb .cur { color: var(--muted); }
-
-.app-tag {
-  font-family: var(--mono);
-  font-size: 0.85em;
-  color: var(--accent);
-  background: var(--accent-bg);
-  border: 1px solid var(--accent-border);
-  border-radius: 4px;
-  padding: 0.05rem 0.35rem;
-  letter-spacing: 0;
-  line-height: 1.2;
-}
 
 .navlinks {
   display: flex;
