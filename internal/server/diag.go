@@ -88,6 +88,9 @@ func (s *Server) cmdDiag(sess ssh.Session, args []string) int {
 		_, _ = io.Copy(stream, sess)
 	}()
 	_, err = io.Copy(sess, stream)
+	// Disarm before s.callers.closed, whose store lookup can span the timeout
+	// boundary and would otherwise flip a clean finish into "timeout".
+	timer.Stop()
 	if s.callers != nil && cs != nil {
 		s.callers.closed(t.Room(), cs)
 	}

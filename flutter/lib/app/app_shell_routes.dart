@@ -74,6 +74,14 @@ extension _AppShellRoutes on _AppShellState {
     AgentState? previewAlertState,
   }) async {
     if (_terminalPageOpen) return;
+    widget.deps.onTerminalOpenObserved?.call((
+      node: node,
+      initialTabId: initialTabId,
+      expectBlocked: expectBlocked,
+      previewSnippet: previewSnippet,
+      previewTimestamp: previewTimestamp,
+      previewAlertState: previewAlertState,
+    ));
     _terminalPageOpen = true;
     _navigationCoordinator.runPreparingTerminal(() {
       _navigationCoordinator.prepareTerminalSession(
