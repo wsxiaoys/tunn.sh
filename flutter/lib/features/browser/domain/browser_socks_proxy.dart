@@ -84,6 +84,12 @@ abstract interface class BrowserSocksProxy {
   /// `Host` header is rewritten to `localhost:<port>`.
   void setRewriteHosts(List<String> origins);
 
+  /// Selects (or clears, when [nodeName] is empty) the exit node used for
+  /// outbound public traffic, running off the UI isolate. Returns the bridge's
+  /// reported exit status string (e.g. `direct`, `direct-wan`, `UDP blocked`,
+  /// `idle`).
+  Future<String> setExitAsync(String nodeName);
+
   /// Drops pooled connections and rebinds the listener synchronously.
   TunnSocksEndpoint reset();
 

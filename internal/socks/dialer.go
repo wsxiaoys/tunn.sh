@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/relayssh"
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/naming"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
@@ -136,4 +139,109 @@ func dialSSHConn(ctx context.Context, conn net.Conn, addr string, cfg *ssh.Clien
 		_ = conn.Close()
 		return nil, ctx.Err()
 	}
+}
+
+// exitConnSession wraps an authenticated *exit.Session and its owning
+// *dial.ExitConn so Close tears down both the session and underlying UDP/QUIC
+// transports cleanly.
+type exitConnSession struct {
+	sess *exit.Session
+	ec   *dial.ExitConn
+}
+
+func (w *exitConnSession) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	return w.sess.DialTCP(ctx, host, port)
+}
+
+func (w *exitConnSession) OpenUDPSession() (exit.ExitUDPSession, error) {
+	return w.sess.OpenUDP()
+}
+
+func (w *exitConnSession) RemoteIP() netip.Addr {
+	if w == nil || w.ec == nil || w.ec.Conn == nil {
+		return netip.Addr{}
+	}
+	return netAddrIP(w.ec.Conn.RemoteAddr())
+}
+
+func (w *exitConnSession) Close() error {
+	serr := w.sess.Close()
+	cerr := w.ec.Close()
+	if serr != nil {
+		return serr
+	}
+	return cerr
+}
+
+func netAddrIP(addr net.Addr) netip.Addr {
+	if addr == nil {
+		return netip.Addr{}
+	}
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		if a != nil && a.Zone == "" {
+			if ip, ok := netip.AddrFromSlice(a.IP); ok {
+				return ip.Unmap()
+			}
+		}
+	case *net.TCPAddr:
+		if a != nil && a.Zone == "" {
+			if ip, ok := netip.AddrFromSlice(a.IP); ok {
+				return ip.Unmap()
+			}
+		}
+	default:
+		if host, _, err := net.SplitHostPort(addr.String()); err == nil {
+			if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
+				return ip.Unmap()
+			}
+		}
+	}
+	return netip.Addr{}
+}
+
+// DialExit establishes an authenticated QUIC exit session to node using the
+// in-process relay transport pool and the caller's SSH signer directly (no
+// os/exec), matching cmd/tunn/up_exit.go.
+func (d *dialer) DialExit(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
+	target := strings.TrimSpace(node.Name)
+	if target == "" {
+		return exit.DialResult{}, exit.ErrNoExitNode
+	}
+	if !strings.HasSuffix(strings.ToLower(target), naming.TargetSuffix) {
+		target += naming.TargetSuffix
+	}
+	dcfg := dial.Config{
+		Relay:  d.relay,
+		Target: target,
+		Port:   "22",
+		Log:    d.log,
+		Cache:  d.cache,
+		RelayTransport: newTransport(relayssh.RelayClientConfig{
+			Relay: d.relay, User: d.user, Target: target, Port: "22",
+			Signer: d.signer, HostKey: d.relayKey, HostKeyPin: d.relayKeyPin,
+		}),
+	}
+	device.ApplyDialEnv(&dcfg, "", "")
+	ec, err := dial.DialExitQUIC(ctx, dcfg)
+	if err != nil {
+		if strings.Contains(err.Error(), "no path to ") {
+			return exit.DialResult{}, fmt.Errorf("%w: %v", exit.ErrUDPBlocked, err)
+		}
+		return exit.DialResult{}, err
+	}
+	signerSource := func(context.Context) ([]ssh.Signer, func(), error) {
+		return []ssh.Signer{d.signer}, nil, nil
+	}
+	sess, err := exit.DialSession(ctx, ec.Conn, nil, signerSource)
+	if err != nil {
+		_ = ec.Close()
+		return exit.DialResult{}, err
+	}
+	sess.SetPathKind(ec.PathKind)
+	return exit.DialResult{
+		Session:  &exitConnSession{sess: sess, ec: ec},
+		PathKind: ec.PathKind,
+		RemoteIP: netAddrIP(ec.Conn.RemoteAddr()),
+	}, nil
 }

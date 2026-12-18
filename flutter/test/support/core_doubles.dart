@@ -90,6 +90,7 @@ class FakeSocksBackend implements TunnSocksBackend {
     this.startReply,
     this.updateReply = '{"ok":true}',
     this.setRewriteHostsReply = '{"ok":true}',
+    this.setExitReply,
     this.resetReply = '{"ok":true}',
   });
 
@@ -97,6 +98,7 @@ class FakeSocksBackend implements TunnSocksBackend {
   String? startReply;
   String updateReply;
   String setRewriteHostsReply;
+  String? setExitReply;
   String resetReply;
   final List<Map<String, String>> starts = <Map<String, String>>[];
   final List<String> resets = <String>[];
@@ -106,6 +108,7 @@ class FakeSocksBackend implements TunnSocksBackend {
   final List<String> rewriteHostUpdates = <String>[];
   final List<Map<String, String>> rewriteHostUpdateCalls =
       <Map<String, String>>[];
+  final List<Map<String, String>> exitCalls = <Map<String, String>>[];
 
   @override
   String start({
@@ -137,6 +140,16 @@ class FakeSocksBackend implements TunnSocksBackend {
     rewriteHostUpdates.add(originsJson);
     rewriteHostUpdateCalls.add({'addr': addr, 'originsJson': originsJson});
     return setRewriteHostsReply;
+  }
+
+  @override
+  String setExit(String addr, String nodeName) {
+    exitCalls.add({'addr': addr, 'node': nodeName});
+    if (setExitReply != null) {
+      return setExitReply!;
+    }
+    final status = nodeName.isEmpty ? 'idle' : 'direct-wan';
+    return '{"ok":true,"node":"$nodeName","status":"$status"}';
   }
 
   @override

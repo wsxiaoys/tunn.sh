@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
@@ -138,7 +139,16 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
     if (!mounted || selection == null) {
       return;
     }
-    workspace.selectExitNode(selection.nodeName);
+    final error = await workspace.selectExitNode(selection.nodeName);
+    if (!mounted) {
+      return;
+    }
+    if (error != null) {
+      showTunnToast(context, 'Exit failed: $error');
+      return;
+    }
+    final selected = workspace.exitNodeName;
+    showTunnToast(context, selected != null ? 'Exit: $selected' : 'Exit off');
   }
 
   @override

@@ -487,3 +487,76 @@ func TestClientRemoteIPLifecycle(t *testing.T) {
 		t.Fatalf("RemoteIP() after Close() = %v, want invalid", got)
 	}
 }
+
+func TestClientResetDropsSessionAndLazilyRedials(t *testing.T) {
+	var mu sync.Mutex
+	var dialCount int
+	var sessions []*fakeExitSession
+
+	c := NewClient(ClientConfig{
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			mu.Lock()
+			dialCount++
+			s := &fakeExitSession{node: node.Name}
+			sessions = append(sessions, s)
+			mu.Unlock()
+			return DialResult{
+				Session:  s,
+				PathKind: "direct-wan",
+				RemoteIP: netip.MustParseAddr("93.184.216.34"),
+			}, nil
+		},
+	})
+	defer c.Close()
+
+	node := ExitNode{Name: "tokyo-vps", HostKey: "ssh-ed25519 AAAA"}
+	st, err := c.Select(context.Background(), node)
+	if err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	if st != StatusDirectWAN {
+		t.Fatalf("Select status = %q, want %q", st, StatusDirectWAN)
+	}
+
+	c.Reset()
+
+	if got := c.SelectedNode(); got != node {
+		t.Fatalf("SelectedNode() after Reset() = %+v, want %+v", got, node)
+	}
+	if got := c.Status(); got != StatusIdle {
+		t.Fatalf("Status() after Reset() = %q, want %q", got, StatusIdle)
+	}
+	mu.Lock()
+	firstSess := sessions[0]
+	mu.Unlock()
+	if firstSess.closed.Load() == 0 {
+		t.Fatal("first session was not closed by Reset()")
+	}
+
+	// Next DialTCP should lazily re-dial the same selected node.
+	conn, err := c.DialTCP(context.Background(), "example.com", 443)
+	if err != nil {
+		t.Fatalf("DialTCP after Reset(): %v", err)
+	}
+	_ = conn.Close()
+
+	mu.Lock()
+	gotDials := dialCount
+	secondSess := sessions[1]
+	mu.Unlock()
+	if gotDials != 2 {
+		t.Fatalf("dialCount = %d, want 2", gotDials)
+	}
+	if secondSess.closed.Load() != 0 {
+		t.Fatal("second session unexpectedly closed")
+	}
+	if got := c.Status(); got != StatusDirectWAN {
+		t.Fatalf("Status() after lazy re-dial = %q, want %q", got, StatusDirectWAN)
+	}
+
+	// Reset on a closed client is a safe no-op.
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	c.Reset()
+}

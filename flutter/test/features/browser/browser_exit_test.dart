@@ -34,7 +34,7 @@ void main() {
       expect(BrowserExitStatus.udpBlocked.label, 'UDP blocked');
     });
 
-    test('selectExitNode toggles exit state and notifies listeners', () {
+    test('selectExitNode toggles exit state and notifies listeners', () async {
       final workspace = BrowserWorkspaceController(
         startProxy: () async => testSocksEndpoint,
       );
@@ -46,17 +46,17 @@ void main() {
       expect(workspace.exitNodeName, isNull);
       expect(workspace.exitStatus, BrowserExitStatus.off);
 
-      workspace.selectExitNode('tokyo-vps');
+      await workspace.selectExitNode('tokyo-vps');
       expect(workspace.exitNodeName, 'tokyo-vps');
       expect(workspace.exitStatus, BrowserExitStatus.directWan);
       expect(proxyNotifications, 1);
 
       // Selecting the same node is a no-op.
-      workspace.selectExitNode('tokyo-vps');
+      await workspace.selectExitNode('tokyo-vps');
       expect(proxyNotifications, 1);
 
       // Clearing with null or empty resets to Off.
-      workspace.selectExitNode('');
+      await workspace.selectExitNode('');
       expect(workspace.exitNodeName, isNull);
       expect(workspace.exitStatus, BrowserExitStatus.off);
       expect(proxyNotifications, 2);
@@ -479,7 +479,7 @@ void main() {
       addTearDown(roomController.dispose);
 
       workspace.updateNodes(_sampleNodes);
-      workspace.selectExitNode('tokyo-vps');
+      await workspace.selectExitNode('tokyo-vps');
       await workspace.ensureProxy();
       await workspace.openUrl('https://example.com');
       driverFactory.last.navigation.value = navigationState(

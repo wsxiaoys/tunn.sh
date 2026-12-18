@@ -78,6 +78,22 @@ TunnSocksEndpoint parseTunnSocksReset(String json, TunnSocksEndpoint current) {
   return current;
 }
 
+/// Parses the reply `tunn_socks_set_exit` returns:
+///
+///   `{"ok":true,"node":"<name>","status":"<status>"}` on success
+///   `{"error":"..."}`                                 on failure
+///
+/// Returns the reported status string (defaulting to `'idle'` when omitted),
+/// or throws [AppFailure] on an error or a malformed reply.
+String parseTunnSocksSetExit(String json) {
+  final decoded = _decodeAck(json);
+  final status = decoded['status'];
+  if (status is String && status.isNotEmpty) {
+    return status;
+  }
+  return 'idle';
+}
+
 /// Decodes a `{"ok":true[,"addr":"..."]}` reply, throwing [AppFailure] on a
 /// bridge error or a malformed/missing confirmation.
 Map<Object?, Object?> _decodeAck(String json) {
@@ -104,6 +120,10 @@ Map<Object?, Object?> _decodeAck(String json) {
 /// production, or via an injectable fake in tests).
 typedef SocksResetInvoker = Future<String> Function(String addr);
 
+/// Runs `tunn_socks_set_exit` for [addr] and [nodeName] asynchronously (off the
+/// UI isolate in production, or via an injectable fake in tests).
+typedef SocksSetExitInvoker = Future<String> Function(String addr, String nodeName);
+
 /// The lifecycle of the app's single in-process SOCKS5 proxy: start it once for
 /// the current room, keep its node list current, drop pooled connections when
 /// the app returns to the foreground ([reset] / [resetAsync]), and stop it when
@@ -112,10 +132,11 @@ typedef SocksResetInvoker = Future<String> Function(String addr);
 /// The backend is injectable so Card 3 and the unit tests can drive the manager
 /// with a fake, with no native library present.
 class TunnSocksProxy implements BrowserSocksProxy {
-  TunnSocksProxy(this._backend, {this.resetInvoker});
+  TunnSocksProxy(this._backend, {this.resetInvoker, this.setExitInvoker});
 
   final TunnSocksBackend _backend;
   final SocksResetInvoker? resetInvoker;
+  final SocksSetExitInvoker? setExitInvoker;
 
   TunnSocksEndpoint? _endpoint;
 
@@ -159,6 +180,21 @@ class TunnSocksProxy implements BrowserSocksProxy {
     parseTunnSocksAck(
       _backend.setRewriteHosts(endpoint.addr, jsonEncode(origins)),
     );
+  }
+
+  @override
+  Future<String> setExitAsync(String nodeName) async {
+    final endpoint = _requireEndpoint('set exit node on');
+    final String reply;
+    final invoker = setExitInvoker;
+    if (invoker != null) {
+      reply = await invoker(endpoint.addr, nodeName);
+    } else if (_backend is TunnSocksLibrary) {
+      reply = await isolateSocksSetExit(endpoint.addr, nodeName);
+    } else {
+      reply = _backend.setExit(endpoint.addr, nodeName);
+    }
+    return parseTunnSocksSetExit(reply);
   }
 
   @override

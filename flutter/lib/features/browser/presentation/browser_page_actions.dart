@@ -49,7 +49,14 @@ extension _BrowserPageActions on _BrowserPageState {
     if (!mounted || selection == null) {
       return;
     }
-    workspace.selectExitNode(selection.nodeName);
+    final error = await workspace.selectExitNode(selection.nodeName);
+    if (!mounted) {
+      return;
+    }
+    if (error != null) {
+      _showSnackBar('Exit failed: $error');
+      return;
+    }
     final selected = workspace.exitNodeName;
     _showSnackBar(selected != null ? 'Exit: $selected' : 'Exit off');
   }

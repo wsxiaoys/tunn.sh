@@ -39,9 +39,11 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/device"
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/netiface"
 )
 
 // SOCKS5 constants (RFC 1928 §3, RFC 1929 §2).
@@ -124,6 +126,11 @@ type Config struct {
 	// Dialer overrides how a node's inner sshd is reached. Nil selects the
 	// production dialer (the in-process `tunn dial` engine); see Dialer.
 	Dialer Dialer
+
+	// ExitDial overrides how an exit node QUIC session is established. Nil
+	// selects the production exit dialer (dial.DialExitQUIC + exit.DialSession)
+	// when Signer is non-nil.
+	ExitDial exit.DialFunc
 }
 
 // Server is a running SOCKS5 proxy. Start listens on 127.0.0.1:0. The address
@@ -136,9 +143,10 @@ type Server struct {
 	lnMu sync.Mutex
 	ln   net.Listener
 
-	user   string
-	pass   string
-	dialer Dialer
+	user       string
+	pass       string
+	dialer     Dialer
+	exitClient *exit.Client
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -172,6 +180,7 @@ func Start(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	var prodDialer *dialer
 	d := cfg.Dialer
 	if d == nil {
 		if cfg.Signer == nil {
@@ -186,11 +195,27 @@ func Start(cfg Config) (*Server, error) {
 		if cache == nil {
 			cache = device.NewMemStore()
 		}
-		d = &dialer{
+		prodDialer = &dialer{
 			relay: cfg.Relay, user: sshUser(cfg.User),
 			signer: cfg.Signer, relayKey: cfg.RelayHostKey, relayKeyPin: cfg.RelayHostKeyPin,
 			log: cfg.Log, cache: cache,
 		}
+		d = prodDialer
+	}
+	exitDial := cfg.ExitDial
+	if exitDial == nil && cfg.Signer != nil {
+		if prodDialer == nil {
+			cache := cfg.Cache
+			if cache == nil {
+				cache = device.NewMemStore()
+			}
+			prodDialer = &dialer{
+				relay: cfg.Relay, user: sshUser(cfg.User),
+				signer: cfg.Signer, relayKey: cfg.RelayHostKey, relayKeyPin: cfg.RelayHostKeyPin,
+				log: cfg.Log, cache: cache,
+			}
+		}
+		exitDial = prodDialer.DialExit
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -203,6 +228,7 @@ func Start(cfg Config) (*Server, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		ln: ln, user: user, pass: pass, dialer: d,
+		exitClient: exit.NewClient(exit.ClientConfig{Dial: exitDial, Log: logw}),
 		ctx: ctx, cancel: cancel, log: logw,
 		nodes: map[string]*nodeState{}, conns: map[net.Conn]*activeConn{},
 		rewriteHosts: map[string]struct{}{},
@@ -253,6 +279,42 @@ func (s *Server) UpdateNodes(nodes []NodeEntry) {
 			old.close()
 		}
 	}
+	// If the currently selected exit node was removed or lost its pinned host
+	// key, clear the exit selection.
+	if s.exitClient != nil {
+		if sel := s.exitClient.SelectedNode(); sel.Name != "" {
+			ns := next[nodeKey(sel.Name)]
+			if ns == nil || ns.pub == nil || strings.TrimSpace(ns.hostKey) == "" {
+				_, _ = s.exitClient.Select(context.Background(), exit.ExitNode{})
+			}
+		}
+	}
+}
+
+// SetExit selects (or clears, when nodeName is empty) the exit node used for
+// outbound public traffic. Selecting a node verifies it exists in the room with
+// a pinned host key and immediately dials its QUIC exit transport.
+func (s *Server) SetExit(ctx context.Context, nodeName string) (exit.Status, error) {
+	if s.exitClient == nil {
+		return exit.StatusIdle, errors.New("socks: exit client unavailable")
+	}
+	trimmed := strings.TrimSpace(nodeName)
+	if trimmed == "" {
+		return s.exitClient.Select(ctx, exit.ExitNode{})
+	}
+	s.mu.Lock()
+	ns := s.nodes[nodeKey(trimmed)]
+	s.mu.Unlock()
+	if ns == nil {
+		return s.exitClient.Status(), fmt.Errorf("socks: unknown exit node %q", trimmed)
+	}
+	if ns.pub == nil || strings.TrimSpace(ns.hostKey) == "" {
+		return s.exitClient.Status(), fmt.Errorf("socks: exit node %q has no pinned host key", ns.entry.Name)
+	}
+	return s.exitClient.Select(ctx, exit.ExitNode{
+		Name:    ns.entry.Name,
+		HostKey: ns.hostKey,
+	})
 }
 
 // SetRewriteHosts atomically replaces the set of <node>.tunn:<port> origins
@@ -363,6 +425,9 @@ func (s *Server) Reset() (string, error) {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+	if s.exitClient != nil {
+		s.exitClient.Reset()
+	}
 
 	s.lnMu.Lock()
 	defer s.lnMu.Unlock()
@@ -411,6 +476,9 @@ func (s *Server) Close() error {
 	}
 	for _, c := range conns {
 		_ = c.Close()
+	}
+	if s.exitClient != nil {
+		_ = s.exitClient.Close()
 	}
 	s.wg.Wait()
 	return err
@@ -659,7 +727,39 @@ func (s *Server) isSelfTarget(host, port string) bool {
 	return err == nil && ip.Unmap().IsLoopback()
 }
 
-// open routes one request: a ".tunn" host goes to its node's loopback, anything
+// shouldBypassExit reports whether host should stay on the local direct path
+// even when an exit node is active: local/private domains (localhost, *.local,
+// *.lan, tunn.sh), non-public or zoned IP literals, and the active exit node's
+// own remote IP (preventing hairpinning on NAT/EIP hosts).
+func (s *Server) shouldBypassExit(host string) bool {
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".lan") ||
+		h == "tunn.sh" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		if ip.Zone() != "" {
+			return true
+		}
+		unmapped := ip.Unmap()
+		if !netiface.IsPublic(unmapped) {
+			return true
+		}
+		if s.exitClient != nil {
+			if exitIP := s.exitClient.RemoteIP(); exitIP.IsValid() && unmapped == exitIP {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// open routes one request: a ".tunn" host goes to its node's loopback, public
+// targets go through the active exit node when one is selected, and everything
 // else is dialed directly.
 func (s *Server) open(req request) (io.ReadWriteCloser, error) {
 	if strings.HasSuffix(req.host, naming.TargetSuffix) {
@@ -671,6 +771,19 @@ func (s *Server) open(req request) (io.ReadWriteCloser, error) {
 	}
 	if s.isSelfTarget(req.host, req.port) {
 		return nil, &socksError{code: repConnectionNotAllowed, msg: "refusing self-connection"}
+	}
+	if s.exitClient != nil && s.exitClient.SelectedNode().Name != "" && !s.shouldBypassExit(req.host) {
+		portNum, err := strconv.ParseUint(strings.TrimSpace(req.port), 10, 16)
+		if err != nil || portNum == 0 {
+			return nil, &socksError{code: repGeneralFailure, msg: "invalid port: " + req.port}
+		}
+		dctx, cancel := context.WithTimeout(s.ctx, directDialTimeout)
+		defer cancel()
+		c, err := s.exitClient.DialTCP(dctx, req.host, uint16(portNum))
+		if err != nil {
+			return nil, &socksError{code: repHostUnreachable, msg: "exit dial " + req.host + ":" + req.port + ": " + err.Error()}
+		}
+		return c, nil
 	}
 	c, err := net.DialTimeout("tcp", net.JoinHostPort(req.host, req.port), directDialTimeout)
 	if err != nil {

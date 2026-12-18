@@ -368,6 +368,29 @@ func (c *Client) Clear() {
 	}
 }
 
+// Reset closes any active exit transport while keeping the currently selected
+// exit node intact, so the next DialTCP/OpenUDP call lazily re-dials it.
+// Intended for mobile foreground resume when the OS may have reclaimed UDP
+// sockets.
+func (c *Client) Reset() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.gen++
+	oldSess := c.sess
+	c.sess = nil
+	c.activeStreams = 0
+	c.status = StatusIdle
+	c.lastErr = nil
+	c.mu.Unlock()
+
+	if oldSess != nil {
+		_ = oldSess.Close()
+	}
+}
+
 // DialTCP opens an outbound TCP stream through the currently selected exit node.
 // If the transport was reaped due to idleness (or not yet connected), DialTCP
 // lazily re-dials the selected node. Returns ErrNoExitNode when no node is selected.
