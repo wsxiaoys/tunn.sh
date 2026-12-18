@@ -7,7 +7,6 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
@@ -15,8 +14,8 @@ import 'package:vt/vt.dart';
 
 import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 void main() {
   setUp(() {
@@ -134,47 +133,36 @@ void main() {
       WidgetTester tester, {
       bool initialAutoResize = false,
     }) async {
-      final themeController = ThemeController(
-        InMemoryThemePreferences(
+      final wire = ControllableAuxSession();
+      final repo = FakeTerminalRepository.immediate(wire);
+      final workspace = TerminalWorkspaceController(repo);
+      workspace.setAutoResize(initialAutoResize);
+      addTearDown(workspace.dispose);
+
+      final harness = await pumpTerminalPage(
+        tester,
+        workspace: workspace,
+        host: buildHost('phone-node'),
+        themePreferences: InMemoryThemePreferences(
           ThemePreferences(
             themeMode: ThemeMode.dark,
             palette: ThemeController(InMemoryThemePreferences()).palette,
             terminalAutoResize: initialAutoResize,
           ),
         ),
-      );
-      await themeController.load();
-      final wire = ControllableAuxSession();
-      final repo = FakeTerminalRepository.immediate(wire);
-      final workspace = TerminalWorkspaceController(repo);
-      workspace.setAutoResize(initialAutoResize);
-      addTearDown(workspace.dispose);
-      final session = workspace.open(buildHost('phone-node'));
-
-      await tester.pumpWidget(
-        MaterialApp(
+        wrapApp: (page) => MaterialApp(
           theme: ThemeData(platform: TargetPlatform.iOS),
-          home: SizedBox(
-            width: 390,
-            height: 600,
-            child: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
+          home: SizedBox(width: 390, height: 600, child: page),
         ),
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
 
       final verticalScrollController = tester
           .widget<VtTerminalView>(find.byType(VtTerminalView))
           .scrollController!;
       return (
-        themeController: themeController,
-        workspace: workspace,
-        session: session,
+        themeController: harness.themeController,
+        workspace: harness.workspace,
+        session: harness.controller,
         wire: wire,
         repo: repo,
         verticalScrollController: verticalScrollController,

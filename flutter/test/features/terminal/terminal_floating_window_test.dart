@@ -13,7 +13,6 @@ import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
@@ -27,6 +26,7 @@ import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 class _AuxTerminalSession extends ControllableAuxSession {
   _AuxTerminalSession({
@@ -106,39 +106,26 @@ void main() {
     Size size = const Size(390, 720),
     double bottomInset = 0,
   }) async {
-    final themeController = ThemeController(InMemoryThemePreferences());
-    await themeController.load();
-    final workspace = TerminalWorkspaceController(
-      FakeTerminalRepository.mapped(sessions, fallback: (_) => FakeTerminalSession()),
-    );
-    addTearDown(workspace.dispose);
-    workspace.open(buildHost(initialHostId));
-
-    tester.view.physicalSize = size;
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(() {
-      tester.view.resetPhysicalSize();
-      tester.view.resetDevicePixelRatio();
-    });
-
-    await tester.pumpWidget(
-      MediaQuery(
+    final harness = await pumpTerminalPage(
+      tester,
+      repository: FakeTerminalRepository.mapped(
+        sessions,
+        fallback: (_) => FakeTerminalSession(),
+      ),
+      host: buildHost(initialHostId),
+      viewportSize: size,
+      wrapApp: (page) => MediaQuery(
         data: MediaQueryData(
           size: size,
           viewInsets: EdgeInsets.only(bottom: bottomInset),
         ),
-        child: MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-          ),
-        ),
+        child: MaterialApp(home: page),
       ),
     );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    return (workspace: workspace, themeController: themeController);
+    return (
+      workspace: harness.workspace,
+      themeController: harness.themeController,
+    );
   }
 
   testWidgets(
@@ -681,22 +668,18 @@ void main() {
       expect(bubbleRect.bottom, lessThanOrEqualTo(scrollBtnRect.top));
 
       // Now simulate soft keyboard opening (bottom viewInset = 280).
-      await tester.pumpWidget(
-        MediaQuery(
+      await pumpTerminalPage(
+        tester,
+        workspace: env.workspace,
+        themeController: env.themeController,
+        settleDuration: Duration.zero,
+        wrapApp: (page) => MediaQuery(
           data: const MediaQueryData(
             size: Size(390, 720),
             viewInsets: EdgeInsets.only(bottom: 280),
           ),
           child: MaterialApp(
-            home: SizedBox(
-              width: 390,
-              height: 720,
-              child: TerminalPage(
-                workspace: env.workspace,
-                themeController: env.themeController,
-                sftpRepository: NoNetworkSftpRepository(),
-              ),
-            ),
+            home: SizedBox(width: 390, height: 720, child: page),
           ),
         ),
       );

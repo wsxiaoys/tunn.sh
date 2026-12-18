@@ -3,16 +3,11 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
 import '../../support/core_doubles.dart';
-import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
-import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 
 class _VtBox {
@@ -302,31 +297,15 @@ void main() {
   testWidgets(
     'iOS: external entry onto already-open tab snaps to bottom and re-arms follow without a tab change',
     (tester) async {
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-      final wireSession = FakeTerminalSession();
-      final workspace = TerminalWorkspaceController(
-        FakeTerminalRepository.immediate(wireSession),
-      );
-      addTearDown(workspace.dispose);
-      final session = workspace.open(buildHost('agent-node'));
-
-      await tester.pumpWidget(
-        MaterialApp(
+      final harness = await pumpTerminalPage(
+        tester,
+        hostName: 'agent-node',
+        wrapApp: (page) => MaterialApp(
           theme: ThemeData(platform: TargetPlatform.iOS),
-          home: SizedBox(
-            width: 390,
-            height: 600,
-            child: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
+          home: SizedBox(width: 390, height: 600, child: page),
         ),
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+      final session = harness.controller;
 
       writeSessionLines(session, 155, prefix: 'agent');
       await tester.pump();
@@ -446,20 +425,13 @@ void main() {
     (tester) async {
       addTearDown(installNoopWakelock());
 
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-      final wireSession = FakeTerminalSession();
-      final workspace = TerminalWorkspaceController(
-        FakeTerminalRepository.immediate(wireSession),
-      );
-      addTearDown(workspace.dispose);
-      final session = workspace.open(buildHost('agent-node'));
-
       final viewInsetsBottom = ValueNotifier<double>(0);
       addTearDown(viewInsetsBottom.dispose);
 
-      await tester.pumpWidget(
-        MaterialApp(
+      final harness = await pumpTerminalPage(
+        tester,
+        hostName: 'agent-node',
+        wrapApp: (page) => MaterialApp(
           theme: ThemeData(platform: TargetPlatform.iOS),
           home: SizedBox(
             width: 390,
@@ -471,19 +443,14 @@ void main() {
                   data: MediaQuery.of(context).copyWith(
                     viewInsets: EdgeInsets.only(bottom: bottomInset),
                   ),
-                  child: TerminalPage(
-                    workspace: workspace,
-                    themeController: themeController,
-                    sftpRepository: NoNetworkSftpRepository(),
-                  ),
+                  child: page,
                 );
               },
             ),
           ),
         ),
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+      final session = harness.controller;
 
       writeSessionLines(session, 120);
       await tester.pump();
@@ -669,31 +636,15 @@ void main() {
     (tester) async {
       addTearDown(installNoopWakelock());
 
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-      final wireSession = FakeTerminalSession();
-      final workspace = TerminalWorkspaceController(
-        FakeTerminalRepository.immediate(wireSession),
-      );
-      addTearDown(workspace.dispose);
-      final session = workspace.open(buildHost('agent-node'));
-
-      await tester.pumpWidget(
-        MaterialApp(
+      final harness = await pumpTerminalPage(
+        tester,
+        hostName: 'agent-node',
+        wrapApp: (page) => MaterialApp(
           theme: ThemeData(platform: TargetPlatform.iOS),
-          home: SizedBox(
-            width: 390,
-            height: 600,
-            child: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
+          home: SizedBox(width: 390, height: 600, child: page),
         ),
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+      final session = harness.controller;
 
       final scrollController = tester
           .widget<VtTerminalView>(find.byType(VtTerminalView))

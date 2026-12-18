@@ -1,8 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
@@ -12,18 +10,9 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_next_bl
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_scroll_to_bottom_button.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/core_doubles.dart';
-import '../../support/sftp_doubles.dart';
+import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
-
-RoomTarget _namedHost(String name) => RoomTarget(
-  id: 'room-node-$name',
-  name: name,
-  host: '192.168.1.1',
-  port: 22,
-  username: 'user',
-  privateKey: 'test-key',
-);
+import '../../support/terminal_test_harness.dart';
 
 const _blockedStatus = AgentStatus(
   state: AgentState.blocked,
@@ -37,12 +26,6 @@ const _workingStatus = AgentStatus(
 );
 
 void main() {
-  void useCompactPhoneViewport(WidgetTester tester, {double width = 360}) {
-    tester.view.physicalSize = Size(width, 800);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.reset);
-  }
-
   Future<
     ({
       TerminalWorkspaceController workspace,
@@ -73,10 +56,6 @@ void main() {
       ),
     ],
   }) async {
-    useCompactPhoneViewport(tester);
-    final themeController = ThemeController(InMemoryThemePreferences());
-    await themeController.load();
-
     final laptopAux = ControllableAuxSession(
       state: const TermState(
         muxer: 'herdr',
@@ -113,9 +92,6 @@ void main() {
       {'laptop': laptopAux, 'server': serverAux},
       byName: true,
     );
-    final workspace = TerminalWorkspaceController(repo);
-    addTearDown(workspace.dispose);
-    workspace.open(_namedHost('laptop'));
 
     final blockedTargets = ValueNotifier<List<BlockedAgentTarget>>(
       initialTargets,
@@ -123,39 +99,38 @@ void main() {
     addTearDown(blockedTargets.dispose);
     final selected = <BlockedAgentTarget>[];
 
-    Widget buildMediaQuery(double bottom) => MediaQuery(
-      data: MediaQueryData(
-        size: const Size(360, 800),
-        viewInsets: EdgeInsets.only(bottom: bottom),
+    final harness = await pumpTerminalPage(
+      tester,
+      repository: repo,
+      host: buildHost('room-node-laptop', name: 'laptop'),
+      viewportSize: const Size(360, 800),
+      deps: TerminalPageDeps(
+        blockedTargets: blockedTargets,
+        onSelectBlockedTarget: selected.add,
+        nextBlockedPillDuration: pillDuration,
       ),
-      child: TerminalPage(
-        workspace: workspace,
-        themeController: themeController,
-        sftpRepository: NoNetworkSftpRepository(),
-        deps: TerminalPageDeps(
-          blockedTargets: blockedTargets,
-          onSelectBlockedTarget: selected.add,
-          nextBlockedPillDuration: pillDuration,
-        ),
-      ),
+      wrapApp: (page) {
+        Widget buildMediaQuery(double bottom) => MediaQuery(
+          data: MediaQueryData(
+            size: const Size(360, 800),
+            viewInsets: EdgeInsets.only(bottom: bottom),
+          ),
+          child: page,
+        );
+        return MaterialApp(
+          theme: ThemeData(brightness: brightness),
+          home: viewInsetsBottomListenable != null
+              ? ValueListenableBuilder<double>(
+                  valueListenable: viewInsetsBottomListenable,
+                  builder: (_, bottom, _) => buildMediaQuery(bottom),
+                )
+              : buildMediaQuery(viewInsetsBottom),
+        );
+      },
     );
-
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: ThemeData(brightness: brightness),
-        home: viewInsetsBottomListenable != null
-            ? ValueListenableBuilder<double>(
-                valueListenable: viewInsetsBottomListenable,
-                builder: (_, bottom, _) => buildMediaQuery(bottom),
-              )
-            : buildMediaQuery(viewInsetsBottom),
-      ),
-    );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
 
     return (
-      workspace: workspace,
+      workspace: harness.workspace,
       laptopAux: laptopAux,
       serverAux: serverAux,
       blockedTargets: blockedTargets,
@@ -572,7 +547,7 @@ void main() {
             ),
           ],
         );
-        env.workspace.open(_namedHost('server'));
+        env.workspace.open(buildHost('room-node-server', name: 'server'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
 

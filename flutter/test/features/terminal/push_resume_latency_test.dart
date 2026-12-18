@@ -10,9 +10,7 @@ import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
-import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
@@ -28,10 +26,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_tracker.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
+import '../../app/app_shell_test_support.dart';
 import '../../support/core_doubles.dart';
 import '../../support/push_doubles.dart';
 import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
 import '../../support/terminal_test_harness.dart';
 import '../../support/test_ssh_key.dart';
@@ -527,26 +525,18 @@ void main() {
         latencyTracker: tracker,
       );
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: roomController,
-            terminalRepository: terminalRepo,
-            workspaceController: workspaceController,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            deps: AppShellDeps(
-              inboxRepository: KvInboxRepository(MemoryKvStore()),
-              pushController: pushController,
-              latencyTracker: tracker,
-            ),
-          ),
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        terminalRepository: terminalRepo,
+        workspaceController: workspaceController,
+        deps: AppShellDeps(
+          inboxRepository: KvInboxRepository(MemoryKvStore()),
+          pushController: pushController,
+          latencyTracker: tracker,
         ),
+        frames: 6,
       );
-      for (var i = 0; i < 6; i++) {
-        await tester.pump(const Duration(milliseconds: 20));
-      }
 
       return (
         roomController: roomController,

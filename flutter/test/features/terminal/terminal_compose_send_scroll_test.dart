@@ -2,16 +2,12 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
 import '../../support/core_doubles.dart';
-import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 void main() {
   void writeLines(
@@ -33,34 +29,20 @@ void main() {
     ScrollController scrollController,
     VtTerminalViewState viewState,
     TerminalSessionController session,
-  })> pumpTerminalPage(WidgetTester tester) async {
+  })> pumpComposeTerminal(WidgetTester tester) async {
     addTearDown(installNoopWakelock());
 
-    final themeController = ThemeController(InMemoryThemePreferences());
-    await themeController.load();
     final wireSession = FakeTerminalSession();
-    final workspace = TerminalWorkspaceController(
-      FakeTerminalRepository.immediate(wireSession),
-    );
-    addTearDown(workspace.dispose);
-    final session = workspace.open(buildHost('agent-node'));
-
-    await tester.pumpWidget(
-      MaterialApp(
+    final harness = await pumpTerminalPage(
+      tester,
+      session: wireSession,
+      hostName: 'agent-node',
+      wrapApp: (page) => MaterialApp(
         theme: ThemeData(platform: TargetPlatform.iOS),
-        home: SizedBox(
-          width: 390,
-          height: 600,
-          child: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-          ),
-        ),
+        home: SizedBox(width: 390, height: 600, child: page),
       ),
     );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
+    final session = harness.controller;
 
     writeLines(session, 140, prefix: 'history');
     await tester.pump();
@@ -90,7 +72,7 @@ void main() {
   testWidgets(
     'compose Send snaps viewport to bottom, re-arms follow-bottom, and sends text + Enter',
     (tester) async {
-      final harness = await pumpTerminalPage(tester);
+      final harness = await pumpComposeTerminal(tester);
       final scrollController = harness.scrollController;
       final viewState = harness.viewState;
       final initialMax = scrollController.position.maxScrollExtent;
@@ -135,7 +117,7 @@ void main() {
   testWidgets(
     'compose Insert without Enter snaps viewport to bottom, re-arms follow-bottom, and sends text',
     (tester) async {
-      final harness = await pumpTerminalPage(tester);
+      final harness = await pumpComposeTerminal(tester);
       final scrollController = harness.scrollController;
       final viewState = harness.viewState;
       final initialMax = scrollController.position.maxScrollExtent;
@@ -176,7 +158,7 @@ void main() {
   testWidgets(
     'compose Send cancels pending delayed Enter when TerminalPage is disposed',
     (tester) async {
-      final harness = await pumpTerminalPage(tester);
+      final harness = await pumpComposeTerminal(tester);
 
       await tester.enterText(find.byType(TextField), 'before dispose');
       await tester.pump();
@@ -196,7 +178,7 @@ void main() {
   testWidgets(
     'rapid consecutive compose Sends flush pending Enter before the second line',
     (tester) async {
-      final harness = await pumpTerminalPage(tester);
+      final harness = await pumpComposeTerminal(tester);
 
       await tester.enterText(find.byType(TextField), 'first line');
       await tester.pump();

@@ -14,6 +14,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/main.dart';
 
 import 'support/core_doubles.dart';
+import 'support/pump_helpers.dart';
 import 'support/room_doubles.dart';
 import 'support/sftp_doubles.dart';
 import 'support/terminal_doubles.dart';
@@ -37,25 +38,6 @@ void main() {
     await tester.pump();
     await tester.runAsync(() => Future<void>.microtask(() {}));
     await tester.pump();
-  }
-
-  /// Pumps until [condition] holds, failing if it is not reached within
-  /// [maxSteps] microtask/frame turns.
-  Future<void> pumpUntil(
-    WidgetTester tester,
-    bool Function() condition, {
-    required String reason,
-    int maxSteps = 50,
-  }) async {
-    for (var i = 0; i < maxSteps; i++) {
-      if (condition()) {
-        return;
-      }
-      await pumpOnce(tester);
-    }
-    if (!condition()) {
-      fail('Timed out after $maxSteps pump steps waiting for: $reason');
-    }
   }
 
   /// Drains pending FakeAsync and root-zone microtasks for negative assertions
@@ -140,9 +122,11 @@ void main() {
         roomWatch: watchSource,
       ),
     );
-    await pumpUntil(
+    await pumpUntilCondition(
       tester,
       () => roomClient.fetchCount >= 1 && watchSource.handles.isNotEmpty,
+      checkFirst: true,
+      pollInterval: Duration.zero,
       reason: 'initial room load and RoomWatch startup',
     );
 
@@ -230,13 +214,15 @@ void main() {
 
       // Completing relay reset unblocks Phase 2 even while SOCKS reset is pending.
       relayResetGate.complete();
-      await pumpUntil(
+      await pumpUntilCondition(
         tester,
         () =>
             h.events.contains('relay_reset_done') &&
             h.events.contains('room_refresh') &&
             h.events.contains('terminal_reconnect') &&
             h.events.contains('room_watch_start'),
+        checkFirst: true,
+        pollInterval: Duration.zero,
         reason: 'Phase 2 refresh, reconnect, and RoomWatch after relay reset',
       );
 
@@ -256,9 +242,11 @@ void main() {
       expect(h.watchSource.handles[1].stopCount, 0);
 
       socksResetGate.complete('{"ok":true}');
-      await pumpUntil(
+      await pumpUntilCondition(
         tester,
         () => h.events.contains('socks_reset_done'),
+        checkFirst: true,
+        pollInterval: Duration.zero,
         reason: 'background SOCKS reset completion',
       );
 
@@ -284,13 +272,15 @@ void main() {
       expect(h.watchSource.handles[1].stopCount, 1);
 
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await pumpUntil(
+      await pumpUntilCondition(
         tester,
         () =>
             h.events.contains('relay_reset_done') &&
             h.events.contains('room_refresh') &&
             h.events.contains('room_watch_start') &&
             h.watchSource.handles.length >= 3,
+        checkFirst: true,
+        pollInterval: Duration.zero,
         reason: 'hidden -> resumed Phase 1 and Phase 2 completion',
       );
 
@@ -344,11 +334,13 @@ void main() {
       await tester.pump();
       expect(resetCount, 2);
       secondResetGate.complete();
-      await pumpUntil(
+      await pumpUntilCondition(
         tester,
         () =>
             h.events.contains('room_refresh') &&
             h.events.contains('room_watch_start'),
+        checkFirst: true,
+        pollInterval: Duration.zero,
         reason: 'second resume Phase 2 completion',
       );
 
@@ -370,11 +362,13 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pump();
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await pumpUntil(
+      await pumpUntilCondition(
         tester,
         () =>
             h.events.contains('room_refresh') &&
             h.events.contains('room_watch_start'),
+        checkFirst: true,
+        pollInterval: Duration.zero,
         reason: 'Phase 2 completion after non-fatal reset errors',
       );
 
@@ -414,12 +408,14 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       await tester.pump();
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await pumpUntil(
+      await pumpUntilCondition(
         tester,
         () =>
             dialBackend.probes.isNotEmpty &&
             dialEvents.contains('relay_reset') &&
             dialEvents.contains('dial_probe:0'),
+        checkFirst: true,
+        pollInterval: Duration.zero,
         reason: 'resetRelay followed by dialLibrary.probe(0)',
       );
 

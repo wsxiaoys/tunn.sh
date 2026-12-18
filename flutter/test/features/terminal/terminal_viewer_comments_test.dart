@@ -24,6 +24,7 @@ import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 import 'terminal_dev_preview_test_support.dart';
 
 const String _testRepo = '/home/u/repo';
@@ -772,34 +773,23 @@ Specific detail sentence here.
       Size size = const Size(390, 844),
       TerminalDevPreviewBridgeFactory? devPreviewBridgeFactory,
     }) async {
-      final themeController = ThemeController(InMemoryThemePreferences());
-      await themeController.load();
-      final workspace = TerminalWorkspaceController(
-        FakeTerminalRepository.immediate(session),
-      );
-      addTearDown(workspace.dispose);
-      workspace.open(buildHost(initialHostId));
-
-      setMobileViewport(tester, size);
-
-      await tester.pumpWidget(
-        MediaQuery(
+      final harness = await pumpTerminalPage(
+        tester,
+        session: session,
+        host: buildHost(initialHostId),
+        viewportSize: size,
+        deps: TerminalPageDeps(
+          devPreviewBridgeFactory: devPreviewBridgeFactory,
+        ),
+        wrapApp: (page) => MediaQuery(
           data: MediaQueryData(size: size),
-          child: MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: NoNetworkSftpRepository(),
-              deps: TerminalPageDeps(
-                devPreviewBridgeFactory: devPreviewBridgeFactory,
-              ),
-            ),
-          ),
+          child: MaterialApp(home: page),
         ),
       );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
-      return (workspace: workspace, themeController: themeController);
+      return (
+        workspace: harness.workspace,
+        themeController: harness.themeController,
+      );
     }
 
     testWidgets(

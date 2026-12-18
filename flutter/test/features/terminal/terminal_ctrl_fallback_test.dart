@@ -23,8 +23,8 @@ import 'package:vt/vt.dart';
 
 import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 class _RoamingControllableAuxSession extends ControllableAuxSession
     implements RoamingTerminalSession {
@@ -106,36 +106,28 @@ _pumpTerminalPage(
     workspace.syncRoomNodes(roomNodes);
   }
   final host = useRoomNodeHost
-      ? buildHost('workstation-a').copyWith(
-          id: roomNodeHostId('workstation-a'),
-          name: 'workstation-a',
-        )
+      ? buildHost(roomNodeHostId('workstation-a'), name: 'workstation-a')
       : buildHost('workstation-a');
-  final session = workspace.open(host);
-  if (connectBeforePump) {
-    await session.connect();
-  }
-
   final theme = ThemeController(InMemoryThemePreferences());
   await theme.load();
   addTearDown(theme.dispose);
 
-  await tester.pumpWidget(
-    MaterialApp(
-      home: TerminalPage(
-        workspace: workspace,
-        themeController: theme,
-        sftpRepository: NoNetworkSftpRepository(),
-      ),
-    ),
+  final harness = await pumpTerminalPage(
+    tester,
+    workspace: workspace,
+    host: host,
+    themeController: theme,
+    connectSynchronously: connectBeforePump,
+    settleDuration: postPumpDuration ?? Duration.zero,
   );
-  await tester.pump();
-  if (postPumpDuration != null) {
-    await tester.pump(postPumpDuration);
-  } else {
+  if (postPumpDuration == null) {
     await tester.pump();
   }
-  return (workspace: workspace, session: session, theme: theme);
+  return (
+    workspace: harness.workspace,
+    session: harness.controller,
+    theme: harness.themeController,
+  );
 }
 
 void main() {

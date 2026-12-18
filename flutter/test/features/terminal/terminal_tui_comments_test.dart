@@ -15,10 +15,8 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_vi
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
 import 'package:vt/vt.dart';
 
-import '../../support/core_doubles.dart';
-import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 TermState _twoTabState({String activeId = 'tab-1'}) {
   return TermState(
@@ -41,46 +39,26 @@ void main() {
       ThemeController themeController,
     })
   >
-  pumpTerminalPage(
+  pumpCommentTerminalPage(
     WidgetTester tester, {
     TermState? initialState,
     String output = 'ERROR: connection refused on :8080\r\nretrying in 2s...',
   }) async {
-    tester.view.physicalSize = const Size(420, 844);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(() {
-      tester.view.resetPhysicalSize();
-      tester.view.resetDevicePixelRatio();
-    });
-
-    final themeController = ThemeController(InMemoryThemePreferences());
-    await themeController.load();
     final session = ControllableAuxSession(state: initialState);
-    final workspace = TerminalWorkspaceController(
-      FakeTerminalRepository.immediate(session),
+    final harness = await pumpTerminalPage(
+      tester,
+      session: session,
+      hostName: 'node-1',
+      viewportSize: const Size(420, 844),
     );
-    addTearDown(workspace.dispose);
-    workspace.open(buildHost('node-1'));
-
-    await tester.pumpWidget(
-      MaterialApp(
-        home: TerminalPage(
-          workspace: workspace,
-          themeController: themeController,
-          sftpRepository: NoNetworkSftpRepository(),
-        ),
-      ),
-    );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
 
     session.emitStdout(output);
     await tester.pump();
 
     return (
-      workspace: workspace,
+      workspace: harness.workspace,
       session: session,
-      themeController: themeController,
+      themeController: harness.themeController,
     );
   }
 
@@ -511,7 +489,7 @@ void main() {
     testWidgets(
       'direct Send to agent sends single comment without queueing or auto-opening Compose Bar',
       (tester) async {
-        final h = await pumpTerminalPage(tester);
+        final h = await pumpCommentTerminalPage(tester);
 
         // Hide Compose Bar first (starts ON by default).
         expect(find.byType(TerminalComposeInputBar), findsOneWidget);
@@ -549,7 +527,7 @@ void main() {
     testWidgets(
       'Add comment auto-opens Compose Bar unfocused, isolates per tab, and ReviewTray sends comments + summary',
       (tester) async {
-        final h = await pumpTerminalPage(tester, initialState: _twoTabState());
+        final h = await pumpCommentTerminalPage(tester, initialState: _twoTabState());
 
         // Hide Compose Bar first.
         await tester.tap(find.byTooltip('Hide input line'));
@@ -668,7 +646,7 @@ void main() {
     testWidgets(
       'editing a queued comment and tapping Send to agent sends updated queue + summary and clears both',
       (tester) async {
-        final h = await pumpTerminalPage(tester, initialState: _twoTabState());
+        final h = await pumpCommentTerminalPage(tester, initialState: _twoTabState());
 
         await selectFirstRowAndTapComment(tester);
         await tester.enterText(

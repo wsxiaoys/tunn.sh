@@ -6,7 +6,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/secure_room_repository.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -24,10 +23,12 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import '../../app/app_shell_test_support.dart';
 import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 import '../../support/test_ssh_key.dart';
 
 ControllableAuxSession _tabbedAuxSession({
@@ -146,29 +147,18 @@ void main() {
     TerminalUploadFilePicker? uploadFilePicker,
     Duration? settle = const Duration(milliseconds: 100),
   }) async {
-    final theme =
-        themeController ?? ThemeController(InMemoryThemePreferences());
-    if (themeController == null) {
-      await theme.load();
-    }
-    await tester.pumpWidget(
-      MaterialApp(
-        home: TerminalPage(
-          workspace: workspace,
-          themeController: theme,
-          sftpRepository: sftpRepository ?? NoNetworkSftpRepository(),
-          deps: TerminalPageDeps(
-            draftStore: draftStore,
-            uploadFilePicker: uploadFilePicker,
-          ),
-        ),
+    final harness = await pumpTerminalPage(
+      tester,
+      workspace: workspace,
+      themeController: themeController,
+      sftpRepository: sftpRepository,
+      deps: TerminalPageDeps(
+        draftStore: draftStore,
+        uploadFilePicker: uploadFilePicker,
       ),
+      settleDuration: settle ?? Duration.zero,
     );
-    await tester.pump();
-    if (settle != null) {
-      await tester.pump(settle);
-    }
-    return theme;
+    return harness.themeController;
   }
 
   testWidgets(
@@ -943,24 +933,15 @@ void main() {
 
       final workspace = createWorkspace(FakeTerminalRepository.noNetwork());
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AppShell(
-            roomController: roomController,
-            terminalRepository: FakeTerminalRepository.noNetwork(),
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            deps: AppShellDeps(
-              controllers: AppShellControllers(composeDraftStore: drafts.store),
-            ),
-          ),
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        workspaceController: workspace,
+        deps: AppShellDeps(
+          controllers: AppShellControllers(composeDraftStore: drafts.store),
         ),
+        frames: 10,
       );
-      for (var i = 0; i < 10; i++) {
-        await tester.pump(const Duration(milliseconds: 20));
-      }
       expect(roomController.status, RoomStatus.ready);
 
       // Disconnecting via RoomController transitions status -> needsSetup and

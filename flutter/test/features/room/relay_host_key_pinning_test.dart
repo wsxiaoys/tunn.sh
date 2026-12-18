@@ -9,20 +9,15 @@ import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
-import 'package:tunn_app/core/storage/local_kv_store.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/room/data/native_room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
+import '../../app/app_shell_test_support.dart';
 import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
-import '../../support/terminal_doubles.dart';
 
 void main() {
   const pinnedRelayKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestRelayKey123';
@@ -330,22 +325,13 @@ void main() {
         );
 
         await tester.pumpWidget(
-          MaterialApp(
-            home: AppShell(
-              roomController: controller,
-              terminalRepository: FakeTerminalRepository.noNetwork(),
-              workspaceController: TerminalWorkspaceController(
-                FakeTerminalRepository.noNetwork(),
-              ),
-              themeController: ThemeController(InMemoryThemePreferences()),
-              sftpRepository: NoNetworkSftpRepository(),
-              browserStorage: BrowserStorageRepository(MemoryKvStore()),
-              deps: AppShellDeps(
-                socksProxy: socksProxy,
-                roomWatch: watchSource,
-                netcheckProbe: FakeNetcheckProbe(),
-                pingProbe: pingProbe,
-              ),
+          buildAppShell(
+            roomController: controller,
+            deps: AppShellDeps(
+              socksProxy: socksProxy,
+              roomWatch: watchSource,
+              netcheckProbe: FakeNetcheckProbe(),
+              pingProbe: pingProbe,
             ),
           ),
         );

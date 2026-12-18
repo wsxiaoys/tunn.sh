@@ -22,12 +22,13 @@ import 'test_ssh_key.dart';
 
 RoomTarget buildHost(
   String id, {
+  String? name,
   String username = 'user',
   String platform = '',
 }) {
   return RoomTarget(
     id: id,
-    name: 'Host $id',
+    name: name ?? 'Host $id',
     host: '192.168.1.1',
     port: 22,
     username: username,

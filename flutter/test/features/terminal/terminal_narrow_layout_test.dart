@@ -2,16 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 
-import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 void main() {
   Future<void> pumpTerminalChrome(
@@ -146,31 +143,17 @@ void main() {
   testWidgets('Input line page fits an iPhone portrait with the keyboard up', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(390 * 3, 844 * 3);
-    tester.view.devicePixelRatio = 3.0;
     tester.view.padding = const FakeViewPadding(top: 47 * 3, bottom: 34 * 3);
     tester.view.viewInsets = const FakeViewPadding(bottom: 336 * 3);
     addTearDown(tester.view.reset);
 
-    final themeController = ThemeController(InMemoryThemePreferences());
-    await themeController.load();
-    final workspace = TerminalWorkspaceController(
-      FakeTerminalRepository.noNetwork(),
+    await pumpTerminalPage(
+      tester,
+      repository: FakeTerminalRepository.noNetwork(),
+      host: buildHost('input-line-narrow'),
+      viewportSize: const Size(390 * 3, 844 * 3),
+      devicePixelRatio: 3.0,
     );
-    addTearDown(workspace.dispose);
-    workspace.open(buildHost('input-line-narrow'));
-
-    await tester.pumpWidget(
-      MaterialApp(
-        home: TerminalPage(
-          workspace: workspace,
-          themeController: themeController,
-          sftpRepository: NoNetworkSftpRepository(),
-        ),
-      ),
-    );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
 
     expect(tester.takeException(), isNull);
     expect(find.byType(TextField), findsOneWidget);
