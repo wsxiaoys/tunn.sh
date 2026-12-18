@@ -10,10 +10,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/netiface"
+	"tunn.sh/internal/x/stun"
 )
 
 // stunState owns the node's STUN gather/keepalive machinery, its learned

@@ -18,13 +18,13 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/ssh443/sshresolve"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/link/mdns"
+	"tunn.sh/internal/x/stun"
 )
 
 // Config configures a node.

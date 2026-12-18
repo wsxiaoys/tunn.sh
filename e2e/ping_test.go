@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/server"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/stun"
 )
 
 // pingJSON mirrors dial.PingResult — the shape `tunn ping --json` prints.

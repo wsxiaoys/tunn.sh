@@ -38,9 +38,9 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/dial"
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
+	"tunn.sh/internal/x/link/dial"
 )
 
 // SOCKS5 constants (RFC 1928 §3, RFC 1929 §2).

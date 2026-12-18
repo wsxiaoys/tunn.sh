@@ -16,10 +16,10 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/netiface"
+	"tunn.sh/internal/x/stun"
 )
 
 // startDirect2 binds and serves a rung-2 direct listener over a cancellable

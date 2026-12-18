@@ -10,7 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/x/netiface"
 )
 
 // stepClock is a deterministic clock: every read advances the wall and the

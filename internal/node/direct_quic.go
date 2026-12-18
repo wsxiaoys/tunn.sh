@@ -20,8 +20,8 @@ import (
 	"golang.org/x/time/rate"
 
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/geneve"
 )
 
 const (

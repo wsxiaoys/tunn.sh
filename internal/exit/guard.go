@@ -6,7 +6,7 @@ import (
 	"net/netip"
 	"strings"
 
-	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/x/netiface"
 )
 
 var (

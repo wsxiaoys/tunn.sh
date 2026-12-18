@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"tunn.sh/internal/cand"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/cand"
 )
 
 // punchTable tracks active punch sprays (signalled when a probe or QUIC

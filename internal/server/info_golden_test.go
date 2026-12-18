@@ -17,7 +17,7 @@ import (
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/stun"
 )
 
 // updateContractVectors rewrites testdata/contracts/room_info.json;

@@ -13,11 +13,11 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/diag"
-	"tunn.sh/internal/geneve"
-	"tunn.sh/internal/natlab"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/link/geneve"
+	"tunn.sh/internal/x/link/natlab"
+	"tunn.sh/internal/x/stun"
 )
 
 func newNatlabDirectLink(t *testing.T, ctx context.Context, srv *innerServer, ep *natlab.Endpoint) *directLink {

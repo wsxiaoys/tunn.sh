@@ -14,8 +14,8 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/mdns"
 )
 
 func testDirectNode(t *testing.T, hub *mdns.Hub, room, name string, authorized ...ssh.PublicKey) (*directLink, ssh.Signer) {

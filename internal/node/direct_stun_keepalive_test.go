@@ -12,7 +12,7 @@ import (
 
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/stun"
 )
 
 // controllableSTUN is a tiny local STUN server whose returned XOR-MAPPED-ADDRESS

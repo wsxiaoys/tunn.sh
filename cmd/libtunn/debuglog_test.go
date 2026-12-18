@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"tunn.sh/internal/dial"
+	"tunn.sh/internal/x/link/dial"
 )
 
 func TestRollingDebugLogEnableDisable(t *testing.T) {

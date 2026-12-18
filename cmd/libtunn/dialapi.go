@@ -10,22 +10,22 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"tunn.sh/internal/dial"
-	"tunn.sh/internal/dialbridge"
+	"tunn.sh/internal/device/bridge"
+	"tunn.sh/internal/x/link/dial"
 )
 
 // dialSession is the minimal interface dialSessions needs from
-// *dialbridge.Session, allowing unit tests to swap dialStartSession.
+// *bridge.Session, allowing unit tests to swap dialStartSession.
 type dialSession interface {
 	Write(p []byte) error
 	Probe()
 	Close() error
 }
 
-// dialStartSession starts one in-process dialbridge.Session; tests can swap it
+// dialStartSession starts one in-process bridge.Session; tests can swap it
 // to exercise the C-API framing and lifecycle without dialing a network.
-var dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
-	return dialbridge.Start(cfg)
+var dialStartSession = func(cfg bridge.Config) (dialSession, error) {
+	return bridge.Start(cfg)
 }
 
 // dialBeforeOnLinkLock is an optional test hook called right before OnLink
@@ -81,7 +81,7 @@ func dialStart(
 		curReconnect dial.ReconnectStatus
 	)
 
-	sess, err := dialStartSession(dialbridge.Config{
+	sess, err := dialStartSession(bridge.Config{
 		Relay:      cfg.Relay,
 		User:       cfg.User,
 		Target:     target,
@@ -192,7 +192,7 @@ func dialWrite(id uint64, data []byte) int32 {
 	if err == nil {
 		return 0
 	}
-	if errors.Is(err, dialbridge.ErrWriteBufferFull) {
+	if errors.Is(err, bridge.ErrWriteBufferFull) {
 		return -2
 	}
 	return -1

@@ -20,8 +20,8 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/geneve"
 )
 
 func testHostKey(t *testing.T) ed25519.PrivateKey {

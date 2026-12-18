@@ -13,8 +13,8 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/geneve"
 )
 
 // armViaRelay drives one RelayControl through srv.serveRelay over an in-memory

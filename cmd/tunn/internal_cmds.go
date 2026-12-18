@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/clientsync"
-	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sshconfig"
@@ -109,7 +109,7 @@ func runSignal(args []string, stderr io.Writer) int {
 	defer stop()
 
 	if *warm {
-		if err := dialcli.WarmSignal(ctx, *relay); err != nil {
+		if err := cli.WarmSignal(ctx, *relay); err != nil {
 			fmt.Fprintln(stderr, "tunn.sh: _signal --warm:", err)
 			return exitErr
 		}
@@ -120,7 +120,7 @@ func runSignal(args []string, stderr io.Writer) int {
 	if idleDur == 0 {
 		idleDur = signalIdleDefault()
 	}
-	if err := dialcli.RunSignalProxy(ctx, dialcli.SignalProxyConfig{
+	if err := cli.RunSignalProxy(ctx, cli.SignalProxyConfig{
 		Relay: *relay,
 		Sock:  *sock,
 		Idle:  idleDur,
@@ -128,7 +128,7 @@ func runSignal(args []string, stderr io.Writer) int {
 	}); err != nil {
 		// An idle exit, a network-change teardown and a signal-driven shutdown
 		// are all clean, not errors.
-		if errors.Is(err, dialcli.ErrSignalIdle) || errors.Is(err, dialcli.ErrSignalNetChanged) || errors.Is(err, context.Canceled) {
+		if errors.Is(err, cli.ErrSignalIdle) || errors.Is(err, cli.ErrSignalNetChanged) || errors.Is(err, context.Canceled) {
 			return 0
 		}
 		fmt.Fprintln(stderr, "tunn.sh: _signal:", err)
@@ -145,7 +145,7 @@ func signalIdleDefault() time.Duration {
 			return d
 		}
 	}
-	return dialcli.SignalIdleDefault
+	return cli.SignalIdleDefault
 }
 
 // repeatedFlag collects a repeatable string flag.

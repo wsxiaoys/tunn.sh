@@ -25,9 +25,9 @@ import (
 	"strings"
 	"time"
 
-	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/netiface"
+	"tunn.sh/internal/x/stun"
 )
 
 // DefaultRelay is the relay `tunn netcheck` probes when none is given.

@@ -1,0 +1,602 @@
+package dial
+
+import (
+	"context"
+	"errors"
+	"net"
+	"time"
+
+	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/x/link/resume"
+	"tunn.sh/internal/x/netiface"
+)
+
+// probeOnNetworkChange watches for a userspace network change or a wake from
+// sleep (internal/netmon), as well as explicit caller-triggered Probe signals
+// (mobile foreground wake / OS connectivity callbacks), normalising both
+// sources into roamEvents for r.handleRoamEvent.
+func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
+	subscribe := r.cfg.Subscribe
+	if subscribe == nil {
+		subscribe = netmon.Subscribe
+	}
+	changes, unsub := subscribe(ctx)
+	if unsub != nil {
+		defer unsub()
+	}
+	defer r.cancelActiveMigrate()
+	if fp := r.snapshotFP(); r.pathCtrl.initFP(fp) {
+		r.handleRoamEvent(ctx, cl, roamEvent{
+			source: roamSourceProbe,
+			fp:     fp,
+			at:     r.clockNow(),
+		})
+	}
+	probe := r.cfg.Probe
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case c, ok := <-changes:
+			if !ok {
+				changes = nil
+				continue
+			}
+			r.handleRoamEvent(ctx, cl, roamEvent{
+				source: roamSourceNetmon,
+				kind:   c.Reason,
+				fp:     c.Fingerprint,
+				at:     r.clockNow(),
+			})
+		case _, ok := <-probe:
+			if !ok {
+				probe = nil
+				continue
+			}
+			r.handleRoamEvent(ctx, cl, roamEvent{
+				source: roamSourceProbe,
+				at:     r.clockNow(),
+			})
+		}
+	}
+}
+
+// ensureDetachTime returns the cutoff timestamp for the current detached
+// reconnect cycle, latching time.Now() once if OnTransport(false) has not
+// already recorded it (e.g. direct redial calls in unit tests).
+func (r *runner) ensureDetachTime() time.Time {
+	if ns := r.detachAt.Load(); ns != 0 {
+		return time.Unix(0, ns)
+	}
+	now := time.Now()
+	if r.detachAt.CompareAndSwap(0, now.UnixNano()) {
+		return now
+	}
+	return time.Unix(0, r.detachAt.Load())
+}
+
+// redial acquires a fresh transport for a resume reconnect: always rebinding
+// the UDP socket (cheap, and ensures recovery even when a network switch was
+// missed by netmon/Probe), retiring this target's stale pooled relay connection
+// (created before this detach cycle, without cancelling in-flight dials or
+// touching other pool keys), then a new punch (so the node issues a new
+// one-time token and current candidates) and a fresh race.
+func (r *runner) redial(ctx context.Context) (net.Conn, error) {
+	return r.redialWithReason(ctx, nil)
+}
+
+func (r *runner) beginRedial(ctx context.Context) (context.Context, func()) {
+	dctx, dcancel := context.WithCancel(ctx)
+	r.redialMu.Lock()
+	r.redialSeq++
+	seq := r.redialSeq
+	r.redialCancel = dcancel
+	r.redialMu.Unlock()
+	return dctx, func() {
+		r.redialMu.Lock()
+		if r.redialSeq == seq {
+			r.redialCancel = nil
+		}
+		r.redialMu.Unlock()
+		dcancel()
+	}
+}
+
+func (r *runner) cancelRedial() {
+	r.redialMu.Lock()
+	cancel := r.redialCancel
+	r.redialCancel = nil
+	r.redialMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn, error) {
+	dctx, cleanup := r.beginRedial(ctx)
+	defer cleanup()
+	r.cancelUpgradeProbe()
+	r.cancelActiveMigrate()
+	if dropErr != nil {
+		r.dbg("resume: transport dropped (%v); reconnecting", dropErr)
+	} else {
+		r.dbg("resume: transport dropped; reconnecting")
+	}
+	r.raceMu.Lock()
+	defer r.raceMu.Unlock()
+	if dctx.Err() != nil {
+		return nil, dctx.Err()
+	}
+	r.clearActiveDirect()
+	r.rebindNeeded.Store(false)
+	r.rebind(ctx)
+	if pr, ok := r.transport.(stalePoolRetirer); ok {
+		pr.RetireStalePool(r.ensureDetachTime())
+	}
+	r.token = newToken()
+	r.earlyW = nil
+	r.curRun.Store(nil)
+	r.pathCtrl.clearParkedRoute()
+	defer r.clearPendingPunch()
+
+	// Recover the link via central relay (with a short warm-LAN head start when
+	// lastPeer has local LAN candidates + a cached TLS ticket) without letting
+	// learn() (STUN + punch signaling) or peer-relay signaling block recovery.
+	// Once reattached over relay, kickUpgrade() promotes to direct/peer-relay
+	// in the background.
+	if conn, ok, err := r.fastRedial(ctx, dctx); ok {
+		return conn, err
+	}
+
+	p, err := r.learn(dctx)
+	if err != nil {
+		if dctx.Err() != nil {
+			r.rebindNeeded.Store(true)
+			return nil, dctx.Err()
+		}
+		// A failed re-punch (a transient relay outage, or the caller having been
+		// revoked) must not strand an established session retrying the relay:
+		// fall back to the candidates already learned, so the reattach can still
+		// be attempted — and a revoked session learns INVALID_SESSION from the
+		// node instead of hanging until the grace window.
+		if len(r.lastPeer.cands) == 0 {
+			return nil, err
+		}
+		r.dbg("resume: punch failed (%v); retrying known candidates", err)
+		p = r.lastPeer
+	} else {
+		r.lastPeer = p
+	}
+	if p.token != "" {
+		r.token = p.token
+	}
+	if p.hostPub != nil {
+		r.tlsx = r.directTLS(p.hostPub, r.token, r.directFlags())
+	}
+	// A peer-cache hit may have reestablished the direct link from the node's
+	// PunchPing before the relay's PunchResp; use it and skip the race.
+	if w := r.takeEarlyWinner(); w != nil {
+		if dctx.Err() != nil {
+			_ = w.rw.Close()
+			r.rebindNeeded.Store(true)
+			return nil, dctx.Err()
+		}
+		r.dbg("resume: reattached over %s (early punch)", w.kind)
+		r.pathCtrl.commitRedial(w, true, r.clockNow())
+		r.setActiveDirect(w)
+		r.kickUpgrade()
+		r.guardEarly0RTT(ctx, w)
+		return newTransportConn(w.rw), nil
+	}
+	if r.transportDead() {
+		r.dbg("resume: UDP transport died during learn; rebinding before race")
+		r.rebind(ctx)
+	}
+	w, err := r.raceRedial(dctx, p)
+	if err != nil {
+		r.rebindNeeded.Store(true)
+		return nil, err
+	}
+	if dctx.Err() != nil {
+		_ = w.rw.Close()
+		r.rebindNeeded.Store(true)
+		return nil, dctx.Err()
+	}
+	r.dbg("resume: reattached over %s", w.kind)
+	// Record the path the reconnect landed on and wake the upgrade loop at
+	// once: a fall back to the relay (or peer-relay) re-arms the probe without
+	// waiting out the loop's current backoff, and landing on direct idles it.
+	r.pathCtrl.commitRedial(w, false, r.clockNow())
+	r.setActiveDirect(w)
+	r.kickUpgrade()
+	return newTransportConn(w.rw), nil
+}
+
+type redialRelayRes struct {
+	w    *winner
+	conn net.Conn
+	err  error
+}
+
+// fastRedial recovers a detached resume session without blocking on learn()
+// (STUN + punch) or peer-relay signaling: when lastPeer has local LAN
+// candidates and a cached TLS ticket, it gives warm ticket-only LAN a short
+// head start, then dials the central relay immediately (racing any still-active
+// warm LAN attempt). It returns ok=true when a transport was acquired or dctx
+// was cancelled, and ok=false when no fast path succeeded so the caller should
+// fall back to learn() + raceRedial().
+func (r *runner) fastRedial(ctx, dctx context.Context) (net.Conn, bool, error) {
+	warmCh, warmCancel := r.startRedialWarmLAN(dctx)
+	if warmCancel != nil {
+		defer warmCancel()
+	}
+	if warmCh != nil {
+		headStart := warmHeadStart
+		if r.cfg.HeadStart > 0 && r.cfg.HeadStart < headStart {
+			headStart = r.cfg.HeadStart
+		}
+		t := time.NewTimer(headStart)
+		select {
+		case w := <-warmCh:
+			t.Stop()
+			warmCh = nil
+			if w != nil {
+				return r.finishFastRedial(ctx, dctx, w, newTransportConn(w.rw), true)
+			}
+		case <-t.C:
+			// Still pending: keep warmCh racing alongside the central relay.
+		case <-dctx.Done():
+			t.Stop()
+			warmCancel()
+			go drainEarlyWinner(warmCh)
+			r.rebindNeeded.Store(true)
+			return nil, true, dctx.Err()
+		}
+	}
+
+	if r.cfg.startRelayFn == nil && r.transport == nil {
+		if warmCh != nil {
+			warmCancel()
+			go drainEarlyWinner(warmCh)
+		}
+		return nil, false, nil
+	}
+
+	relayCtx, relayCancel := context.WithCancel(dctx)
+	relayCh := make(chan redialRelayRes, 1)
+	go func() {
+		w, conn, err := r.dialCentralRelay(relayCtx)
+		relayCh <- redialRelayRes{w: w, conn: conn, err: err}
+	}()
+	drainRelay := func() {
+		go func() {
+			if res := <-relayCh; res.conn != nil {
+				_ = res.conn.Close()
+			}
+		}()
+	}
+
+	for {
+		select {
+		case w := <-warmCh:
+			warmCh = nil
+			if w == nil {
+				continue
+			}
+			relayCancel()
+			drainRelay()
+			return r.finishFastRedial(ctx, dctx, w, newTransportConn(w.rw), true)
+		case res := <-relayCh:
+			relayCancel()
+			if res.err == nil && res.w != nil && res.conn != nil {
+				if warmCancel != nil {
+					warmCancel()
+				}
+				go drainEarlyWinner(warmCh)
+				return r.finishFastRedial(ctx, dctx, res.w, res.conn, false)
+			}
+			if dctx.Err() != nil {
+				if warmCancel != nil {
+					warmCancel()
+				}
+				go drainEarlyWinner(warmCh)
+				r.rebindNeeded.Store(true)
+				return nil, true, dctx.Err()
+			}
+			r.dbg("resume: fast redial relay failed (%v)", res.err)
+			if fastRedialShouldFailFast(res.err) {
+				// The central relay already timed out or explicitly refused the
+				// channel, so falling through to learn() would only hit the
+				// same relay again. Let any in-flight warm LAN dial finish
+				// first, then try known direct candidates from lastPeer without
+				// touching the relay, before returning the relay error to
+				// resume.Client's retry loop.
+				if warmCh != nil {
+					select {
+					case w := <-warmCh:
+						warmCh = nil
+						warmCancel()
+						if w != nil {
+							return r.finishFastRedial(ctx, dctx, w, newTransportConn(w.rw), true)
+						}
+					case <-dctx.Done():
+						warmCancel()
+						go drainEarlyWinner(warmCh)
+						r.rebindNeeded.Store(true)
+						return nil, true, dctx.Err()
+					}
+				}
+				if conn, ok, err := r.redialKnownDirect(ctx, dctx); ok {
+					return conn, true, err
+				}
+				r.rebindNeeded.Store(true)
+				return nil, true, res.err
+			}
+			// Central relay failed or is unavailable: check if warm LAN landed
+			// simultaneously, otherwise fall back to learn() + raceRedial().
+			if warmCh != nil {
+				select {
+				case w := <-warmCh:
+					warmCh = nil
+					if w != nil {
+						return r.finishFastRedial(ctx, dctx, w, newTransportConn(w.rw), true)
+					}
+				default:
+				}
+				warmCancel()
+				go drainEarlyWinner(warmCh)
+			}
+			return nil, false, nil
+		case <-dctx.Done():
+			relayCancel()
+			drainRelay()
+			if warmCancel != nil {
+				warmCancel()
+			}
+			go drainEarlyWinner(warmCh)
+			r.rebindNeeded.Store(true)
+			return nil, true, dctx.Err()
+		}
+	}
+}
+
+func (r *runner) finishFastRedial(ctx, dctx context.Context, w *winner, conn net.Conn, early bool) (net.Conn, bool, error) {
+	if dctx.Err() != nil {
+		_ = conn.Close()
+		r.rebindNeeded.Store(true)
+		return nil, true, dctx.Err()
+	}
+	if early {
+		r.dbg("resume: reattached over %s (warm LAN)", w.kind)
+	} else {
+		r.dbg("resume: reattached over %s", w.kind)
+	}
+	r.pathCtrl.commitRedial(w, true, r.clockNow())
+	r.setActiveDirect(w)
+	r.kickUpgrade()
+	if early {
+		r.guardEarly0RTT(ctx, w)
+	}
+	return conn, true, nil
+}
+
+// fastRedialShouldFailFast reports whether a central-relay error during
+// fastRedial should return straight to resume.Client's retry loop instead of
+// falling through to learn() + raceRedial() against the exact same relay.
+//   - context.DeadlineExceeded: dialCentralRelay already spent relaySetupTimeout
+//     waiting on the relay; running learn() would stack a second 5s stall.
+//   - relay refusal (RelayRefused() bool) / definitiveRefusal: the relay is
+//     reachable and explicitly refused the channel (e.g. "node is offline"), so
+//     punch over the same relay would return the same refusal; any local LAN
+//     path with a cached ticket was already raced via startRedialWarmLAN.
+func fastRedialShouldFailFast(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || definitiveRefusal(err) {
+		return true
+	}
+	var rr interface{ RelayRefused() bool }
+	return errors.As(err, &rr) && rr.RelayRefused()
+}
+
+// redialKnownDirect attempts a direct-only reconnect against r.lastPeer's
+// cached candidates without calling learn(), peer-relay signaling, or the
+// central relay. Used when fastRedial's central relay already timed out or
+// refused the channel so reachable LAN/direct peers (or revoked sessions that
+// need INVALID_SESSION from the node) still recover without stacking a second
+// relay round trip.
+func (r *runner) redialKnownDirect(ctx, dctx context.Context) (net.Conn, bool, error) {
+	p := r.lastPeer
+	if len(p.cands) == 0 {
+		return nil, false, nil
+	}
+	if p.token != "" {
+		r.token = p.token
+	}
+	if p.hostPub != nil {
+		r.tlsx = r.directTLS(p.hostPub, r.token, r.directFlags())
+	}
+	if r.transportDead() {
+		r.dbg("resume: UDP transport died during fast redial; rebinding before direct retry")
+		r.rebind(ctx)
+	}
+	if r.quicTransport() == nil && r.dialFn == nil {
+		return nil, false, nil
+	}
+	rctx, rcancel := context.WithTimeout(dctx, r.upgradeWindow())
+	defer rcancel()
+	w, _, err := r.runRace(rctx, p, raceOpts{
+		allowRelay:     false,
+		allowPeerRelay: false,
+	})
+	if err != nil {
+		if dctx.Err() != nil {
+			r.rebindNeeded.Store(true)
+			return nil, true, dctx.Err()
+		}
+		return nil, false, nil
+	}
+	if dctx.Err() != nil {
+		_ = w.rw.Close()
+		r.rebindNeeded.Store(true)
+		return nil, true, dctx.Err()
+	}
+	r.dbg("resume: reattached over %s (known candidates)", w.kind)
+	r.pathCtrl.commitRedial(w, true, r.clockNow())
+	r.setActiveDirect(w)
+	r.kickUpgrade()
+	return newTransportConn(w.rw), true, nil
+}
+
+// startRedialWarmLAN launches a ticket-only 0-RTT direct dial against lastPeer's
+// local LAN host candidates when the caller is on the same link and has a
+// cached TLS session ticket.
+func (r *runner) startRedialWarmLAN(ctx context.Context) (<-chan *winner, context.CancelFunc) {
+	if r.lastPeer.hostPub == nil || len(r.lastPeer.cands) == 0 || r.quicTransport() == nil {
+		return nil, nil
+	}
+	host := r.prepareLANCandidates(r.lastPeer.cands)
+	if len(host) == 0 || !hasLocalLan(netiface.List(), host) {
+		return nil, nil
+	}
+	tc := r.ticketCacheFor(r.lastPeer.hostPub)
+	if !tc.hasTicket() {
+		return nil, nil
+	}
+	tlsx := pinTLSTicketCached(r.lastPeer.hostPub, r.directFlags(), tc)
+	wctx, wcancel := context.WithTimeout(ctx, lanDialTimeout)
+	ch := make(chan *winner, 1)
+	go func() { ch <- r.ticketDirectRace(wctx, host, tlsx) }()
+	return ch, wcancel
+}
+
+// dialCentralRelay opens a central-relay transport using a detached context so
+// cancelling ctx after dial completion does not tear down an active ssh -W
+// child process. Used by both fastRedial and hedgeDial.
+func (r *runner) dialCentralRelay(ctx context.Context) (*winner, net.Conn, error) {
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	if start := r.cfg.startRelayFn; start != nil {
+		ch := make(chan *winner, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			start(ctx, ch)
+		}()
+		var w *winner
+		select {
+		case w = <-ch:
+		case <-done:
+			select {
+			case w = <-ch:
+			default:
+				return nil, nil, errors.New("relay unavailable")
+			}
+		case <-ctx.Done():
+			go func() {
+				<-done
+				select {
+				case stale := <-ch:
+					if stale != nil && stale.rw != nil {
+						_ = stale.rw.Close()
+					}
+				default:
+				}
+			}()
+			return nil, nil, ctx.Err()
+		}
+		if w == nil || w.rw == nil {
+			return nil, nil, errors.New("relay unavailable")
+		}
+		if ctx.Err() != nil {
+			_ = w.rw.Close()
+			return nil, nil, ctx.Err()
+		}
+		return w, newTransportConn(w.rw), nil
+	}
+	if r.transport == nil {
+		return nil, nil, errors.New("no relay transport")
+	}
+	if rt, ok := r.transport.(resumeFallbackTransport); ok {
+		rt.SetResumeFallback(r.resumeMode)
+	}
+	dctx, dcancel := context.WithCancel(context.Background())
+	dialDone := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+			dcancel()
+		case <-dialDone:
+		}
+	}()
+	rw, err := r.transport.DialRelay(dctx)
+	close(dialDone)
+	<-watchDone
+	if err != nil {
+		dcancel()
+		return nil, nil, err
+	}
+	if dctx.Err() != nil {
+		_ = rw.Close()
+		dcancel()
+		return nil, nil, ctx.Err()
+	}
+	w := &winner{kind: "relay", rw: rw}
+	return w, &cancelOnCloseConn{Conn: newTransportConn(rw), cancel: dcancel}, nil
+}
+
+// hedgeDial opens a fresh central-relay transport for ProbeNow's speculative
+// hedged dial without touching the live UDP socket, active direct link, pooled
+// relay connections, or runner route state. The returned commit closure updates
+// runner tier/route state and kicks the upgrade loop only once the resume
+// engine has actually installed the hedged transport.
+func (r *runner) hedgeDial(ctx context.Context) (net.Conn, func(), error) {
+	w, conn, err := r.dialCentralRelay(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	commit := func() {
+		r.commitHedgeFallback(w)
+	}
+	return conn, commit, nil
+}
+
+func (r *runner) commitHedgeFallback(w *winner) {
+	toPublish, hold := r.pathCtrl.commitHedgeFallback(w, r.clockNow(), r.upgradeCooldown(), r.hedgeHoldForStreak)
+	r.clearActiveDirect()
+	r.rebindNeeded.Store(true)
+	r.emitRoute(toPublish)
+	if hold > 0 {
+		r.dbg("resume: hedged reattach over %s (holding direct upgrade for %s)", w.kind, hold)
+		return
+	}
+	r.dbg("resume: hedged reattach over %s", w.kind)
+	r.kickUpgrade()
+}
+
+type cancelOnCloseConn struct {
+	net.Conn
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnCloseConn) Close() error {
+	err := c.Conn.Close()
+	c.cancel()
+	return err
+}
+
+// takeEarlyWinner returns and clears any winner learnPeer established from the
+// local peer cache, recording it as the chosen path on a fresh raceRun.
+func (r *runner) takeEarlyWinner() *winner {
+	w := r.earlyW
+	r.earlyW = nil
+	if w != nil {
+		run := r.newRace()
+		run.chosen.Store(w)
+	}
+	return w
+}

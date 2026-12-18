@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/stun"
 )
 
 // A punch probe must survive the rung-2 demux quic.Transport performs: its

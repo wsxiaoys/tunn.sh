@@ -16,9 +16,9 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/diag"
-	"tunn.sh/internal/geneve"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/link/geneve"
+	"tunn.sh/internal/x/stun"
 )
 
 // ── rung-3 (tunn-direct/3) direct handshake auth ─────────────────────────────

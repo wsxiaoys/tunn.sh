@@ -9,7 +9,7 @@ import (
 	"reflect"
 	"testing"
 
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/stun"
 )
 
 // updateContractVectors rewrites testdata/contracts/netcheck_result.json;

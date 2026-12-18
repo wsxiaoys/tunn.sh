@@ -14,11 +14,11 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/geneve"
-	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/link/geneve"
+	"tunn.sh/internal/x/netiface"
+	"tunn.sh/internal/x/stun"
 )
 
 const (

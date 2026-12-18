@@ -14,9 +14,9 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/diag"
-	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/stun"
 )
 
 type recordingPacketConn struct {

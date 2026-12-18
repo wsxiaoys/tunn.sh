@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
@@ -35,7 +35,7 @@ type setupContext struct {
 var (
 	chooseSetup = ChooseSetup
 	fetchRoom   = fetchRoomID
-	warmSignal  = dialcli.WarmSignal
+	warmSignal  = cli.WarmSignal
 )
 
 // runInstall implements `tunn install [--relay <host[:port]>]`: asks the user

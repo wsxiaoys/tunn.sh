@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/webproxy"
@@ -49,7 +49,7 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	upNewProxyHandler = func(webproxy.Config, http.Handler) (*webproxy.Handler, error) {
 		return nil, errA
 	}
-	upRunSignal = func(context.Context, dialcli.SignalProxyConfig) error { return errA }
+	upRunSignal = func(context.Context, cli.SignalProxyConfig) error { return errA }
 	upOpenBrowser = func(string) error { return errA }
 	upIsHeadless = func() bool { headlessMarker = "A"; return true }
 	upDefaultPort = 11111
@@ -90,7 +90,7 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	upNewProxyHandler = func(webproxy.Config, http.Handler) (*webproxy.Handler, error) {
 		return nil, errB
 	}
-	upRunSignal = func(context.Context, dialcli.SignalProxyConfig) error { return errB }
+	upRunSignal = func(context.Context, cli.SignalProxyConfig) error { return errB }
 	upOpenBrowser = func(string) error { return errB }
 	upIsHeadless = func() bool { headlessMarker = "B"; return false }
 	upDefaultPort = 22222
@@ -155,7 +155,7 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	if _, err := upNewProxyHandler(webproxy.Config{}, nil); err != errA {
 		t.Errorf("upNewProxyHandler() = %v, want %v", err, errA)
 	}
-	if err := upRunSignal(context.Background(), dialcli.SignalProxyConfig{}); err != errA {
+	if err := upRunSignal(context.Background(), cli.SignalProxyConfig{}); err != errA {
 		t.Errorf("upRunSignal() = %v, want %v", err, errA)
 	}
 	if err := upOpenBrowser(""); err != errA {

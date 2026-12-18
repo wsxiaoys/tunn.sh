@@ -22,10 +22,10 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/device/bridge"
 	"tunn.sh/internal/device/relayssh"
-	"tunn.sh/internal/dial"
-	"tunn.sh/internal/dialbridge"
-	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/netiface"
 )
 
 // These tests pin the JSON contract the Swift and Dart sides bind to. They call
@@ -225,7 +225,7 @@ type fakeDialSess struct {
 	writeErr error
 	probes   int
 	closed   bool
-	cfg      dialbridge.Config
+	cfg      bridge.Config
 }
 
 func (f *fakeDialSess) Probe() {
@@ -282,7 +282,7 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 	t.Cleanup(func() { dialStartSession = origStart })
 
 	var sess *fakeDialSess
-	dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
+	dialStartSession = func(cfg bridge.Config) (dialSession, error) {
 		sess = &fakeDialSess{cfg: cfg}
 		return sess, nil
 	}
@@ -323,7 +323,7 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 		t.Fatalf("dialWrite(unknown) = %d, want -1", rc)
 	}
 	sess.mu.Lock()
-	sess.writeErr = dialbridge.ErrWriteBufferFull
+	sess.writeErr = bridge.ErrWriteBufferFull
 	sess.mu.Unlock()
 	if rc := dialWrite(id, []byte("overflow")); rc != -2 {
 		t.Fatalf("dialWrite(buffer full) = %d, want -2", rc)
@@ -422,7 +422,7 @@ func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
 	t.Cleanup(func() { dialStartSession = origStart })
 
 	var sess *fakeDialSess
-	dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
+	dialStartSession = func(cfg bridge.Config) (dialSession, error) {
 		sess = &fakeDialSess{cfg: cfg}
 		return sess, nil
 	}
@@ -536,7 +536,7 @@ func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
 }
 
 type blockingCloseSess struct {
-	cfg          dialbridge.Config
+	cfg          bridge.Config
 	closeStarted chan struct{}
 	releaseClose chan struct{}
 	closeDone    chan struct{}
@@ -561,7 +561,7 @@ func TestDialStopIsNonBlockingAndAbortsData(t *testing.T) {
 	t.Cleanup(func() { dialStartSession = origStart })
 
 	var sess *blockingCloseSess
-	dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
+	dialStartSession = func(cfg bridge.Config) (dialSession, error) {
 		sess = &blockingCloseSess{
 			cfg:          cfg,
 			closeStarted: make(chan struct{}),
@@ -629,7 +629,7 @@ func TestDialProbeSingleAndAll(t *testing.T) {
 	t.Cleanup(func() { dialStartSession = origStart })
 
 	var created []*fakeDialSess
-	dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
+	dialStartSession = func(cfg bridge.Config) (dialSession, error) {
 		s := &fakeDialSess{cfg: cfg}
 		created = append(created, s)
 		return s, nil

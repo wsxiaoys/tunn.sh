@@ -9,9 +9,9 @@ import (
 
 	"github.com/quic-go/quic-go"
 
-	"tunn.sh/internal/geneve"
-	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link/geneve"
+	"tunn.sh/internal/x/netiface"
 )
 
 func TestUsableCandidatesSkipsUnroutableIPv6BeforeCap(t *testing.T) {

@@ -7,9 +7,9 @@ import (
 	"os"
 	"strings"
 
-	"tunn.sh/internal/dial"
-	"tunn.sh/internal/dialcli"
+	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/x/link/dial"
 )
 
 // runDial is the ProxyCommand agent (`tunn dial`): it resolves the target's
@@ -35,8 +35,8 @@ func runDial(args []string, stderr io.Writer) int {
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
 	}
-	if dialcli.IsRelayTarget(*relay, target, sshCmd) {
-		err := dialcli.DialRelayHost(context.Background(), dialcli.RelayHostConfig{
+	if cli.IsRelayTarget(*relay, target, sshCmd) {
+		err := cli.DialRelayHost(context.Background(), cli.RelayHostConfig{
 			Relay:  *relay,
 			Target: target,
 			Port:   port,
@@ -61,13 +61,13 @@ func runDial(args []string, stderr io.Writer) int {
 		Log:      stderr,
 		Stdin:    os.Stdin,
 		Stdout:   os.Stdout,
-		RelayTransport: dialcli.NewTransport(dialcli.TransportConfig{
+		RelayTransport: cli.NewTransport(cli.TransportConfig{
 			Relay:  *relay,
 			Target: target,
 			Port:   port,
 			SSH:    sshCmd,
 		}),
-		OnSync: func() { dialcli.SpawnSync(*relay, cacheDir, stateDir) },
+		OnSync: func() { cli.SpawnSync(*relay, cacheDir, stateDir) },
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, dialErrorLine(err))

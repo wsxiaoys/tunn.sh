@@ -13,9 +13,9 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/diag"
-	"tunn.sh/internal/natlab"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/link/natlab"
+	"tunn.sh/internal/x/stun"
 )
 
 func candOf(kind string, ap netip.AddrPort) proto.Candidate {

@@ -20,9 +20,9 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/resume"
+	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link/resume"
 )
 
 // ── fake relay (an x/crypto/ssh server standing in for tunn.sh) ─────────────

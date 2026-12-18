@@ -17,7 +17,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/resume"
+	"tunn.sh/internal/x/link/resume"
 )
 
 // resumeEntry is a DialFunc for a resume.Client that feeds each transport into

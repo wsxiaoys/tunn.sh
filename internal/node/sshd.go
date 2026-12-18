@@ -24,7 +24,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/resume"
+	"tunn.sh/internal/x/link/resume"
 )
 
 // sshActivityConn wraps an inner SSH transport and records the last time it

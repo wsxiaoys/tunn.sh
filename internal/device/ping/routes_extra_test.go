@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
+	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/stun"
 )
 
 // TestRouteWANAllowsSplitExit pins that routeWAN treats NATSplitExit on the
