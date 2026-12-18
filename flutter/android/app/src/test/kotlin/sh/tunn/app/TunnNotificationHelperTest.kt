@@ -1,10 +1,15 @@
 package sh.tunn.app
 
+import android.app.NotificationManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.service.notification.StatusBarNotification
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.ArgumentMatchers.anyBoolean
 import org.mockito.ArgumentMatchers.anyString
@@ -244,5 +249,59 @@ class TunnNotificationHelperTest {
         assertEquals("mac-studio", payload.node)
         assertEquals("alert-456", payload.id)
         assertNull(payload.tab)
+    }
+
+    private fun fakeStatusBarNotification(tag: String?, id: Int): StatusBarNotification {
+        val sbn = mock(StatusBarNotification::class.java)
+        `when`(sbn.tag).thenReturn(tag)
+        `when`(sbn.id).thenReturn(id)
+        return sbn
+    }
+
+    @Test
+    fun isLiveSummaryShownReturnsTrueWhenMatchingNotificationIsActive() {
+        val context = mock(Context::class.java)
+        val nm = mock(NotificationManager::class.java)
+        `when`(context.getSystemService(Context.NOTIFICATION_SERVICE)).thenReturn(nm)
+        `when`(nm.activeNotifications).thenReturn(
+            arrayOf(
+                fakeStatusBarNotification("mac-studio:tab-1", 42),
+                fakeStatusBarNotification(
+                    TunnNotificationHelper.LIVE_SUMMARY_TAG,
+                    TunnNotificationHelper.LIVE_SUMMARY_NOTIFICATION_ID,
+                ),
+            ),
+        )
+
+        assertTrue(TunnNotificationHelper.isLiveSummaryShown(context))
+    }
+
+    @Test
+    fun isLiveSummaryShownReturnsFalseWhenNoMatchingNotificationIsActive() {
+        val context = mock(Context::class.java)
+        val nm = mock(NotificationManager::class.java)
+        `when`(context.getSystemService(Context.NOTIFICATION_SERVICE)).thenReturn(nm)
+
+        // Empty active notifications list.
+        `when`(nm.activeNotifications).thenReturn(emptyArray())
+        assertFalse(TunnNotificationHelper.isLiveSummaryShown(context))
+
+        // Non-matching tag or id.
+        `when`(nm.activeNotifications).thenReturn(
+            arrayOf(
+                fakeStatusBarNotification("other_tag", TunnNotificationHelper.LIVE_SUMMARY_NOTIFICATION_ID),
+                fakeStatusBarNotification(TunnNotificationHelper.LIVE_SUMMARY_TAG, 1234),
+                fakeStatusBarNotification(null, TunnNotificationHelper.LIVE_SUMMARY_NOTIFICATION_ID),
+            ),
+        )
+        assertFalse(TunnNotificationHelper.isLiveSummaryShown(context))
+
+        // activeNotifications throws -> guarded by runCatching.
+        `when`(nm.activeNotifications).thenThrow(SecurityException("denied"))
+        assertFalse(TunnNotificationHelper.isLiveSummaryShown(context))
+
+        // Missing NotificationManager service.
+        `when`(context.getSystemService(Context.NOTIFICATION_SERVICE)).thenReturn(null)
+        assertFalse(TunnNotificationHelper.isLiveSummaryShown(context))
     }
 }

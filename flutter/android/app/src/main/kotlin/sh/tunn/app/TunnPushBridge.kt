@@ -25,6 +25,33 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 
+internal interface LiveSummaryNotifier {
+    fun show(working: Int, blocked: Int, error: Int, done: Int, isEnd: Boolean)
+    fun cancel()
+    fun isShown(): Boolean
+}
+
+internal class AndroidLiveSummaryNotifier(
+    private val appContext: Context,
+) : LiveSummaryNotifier {
+    override fun show(working: Int, blocked: Int, error: Int, done: Int, isEnd: Boolean) {
+        TunnNotificationHelper.showLiveSummaryNotification(
+            context = appContext,
+            working = working,
+            blocked = blocked,
+            error = error,
+            done = done,
+            isEnd = isEnd,
+        )
+    }
+
+    override fun cancel() {
+        TunnNotificationHelper.cancelLiveSummaryNotification(appContext)
+    }
+
+    override fun isShown(): Boolean = TunnNotificationHelper.isLiveSummaryShown(appContext)
+}
+
 /**
  * Bridges FCM registration, Android notification permissions/taps, and
  * encrypted local push keychain/inbox storage over the Pigeon-generated
@@ -39,6 +66,7 @@ class TunnPushBridge internal constructor(
         Handler(Looper.getMainLooper()).post(runnable)
     },
     private val pushKeyStore: PushKeyStore = PushKeyStore(appContext),
+    private val liveSummaryNotifier: LiveSummaryNotifier = AndroidLiveSummaryNotifier(appContext),
 ) : TunnPushHostApi {
     constructor(activity: Activity) : this(activity = activity, appContext = activity.applicationContext)
 
@@ -401,7 +429,7 @@ class TunnPushBridge internal constructor(
     override fun setLiveActivityEnabled(enabled: Boolean) {
         pushKeyStore.setLiveActivityEnabled(enabled)
         if (!enabled) {
-            TunnNotificationHelper.cancelLiveSummaryNotification(appContext)
+            liveSummaryNotifier.cancel()
         }
     }
 
@@ -409,8 +437,7 @@ class TunnPushBridge internal constructor(
         if (!pushKeyStore.isLiveActivityEnabled()) {
             return
         }
-        TunnNotificationHelper.showLiveSummaryNotification(
-            context = appContext,
+        liveSummaryNotifier.show(
             working = counts.working.toInt(),
             blocked = counts.blocked.toInt(),
             error = counts.error.toInt(),
@@ -421,10 +448,9 @@ class TunnPushBridge internal constructor(
 
     override fun endLiveActivity(dismissImmediately: Boolean) {
         if (dismissImmediately || !pushKeyStore.isLiveActivityEnabled()) {
-            TunnNotificationHelper.cancelLiveSummaryNotification(appContext)
-        } else {
-            TunnNotificationHelper.showLiveSummaryNotification(
-                context = appContext,
+            liveSummaryNotifier.cancel()
+        } else if (liveSummaryNotifier.isShown()) {
+            liveSummaryNotifier.show(
                 working = 0,
                 blocked = 0,
                 error = 0,

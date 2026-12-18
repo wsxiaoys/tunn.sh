@@ -143,6 +143,13 @@ object TunnNotificationHelper {
         nm.cancel(LIVE_SUMMARY_TAG, LIVE_SUMMARY_NOTIFICATION_ID)
     }
 
+    fun isLiveSummaryShown(context: Context): Boolean {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return false
+        val active = runCatching { nm.activeNotifications }.getOrNull() ?: return false
+        return active.any { sbn -> isLiveSummaryNotification(sbn.tag, sbn.id) }
+    }
+
     private fun isLiveSummaryNotification(tag: String?, id: Int): Boolean =
         tag == LIVE_SUMMARY_TAG && id == LIVE_SUMMARY_NOTIFICATION_ID
 

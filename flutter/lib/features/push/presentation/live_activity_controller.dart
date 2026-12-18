@@ -278,7 +278,7 @@ class LiveActivityController extends ChangeNotifier {
   /// Marks the currently held [RoomController.room] snapshot as stale (e.g.
   /// when the app enters the background or locks) so foreground resume waits
   /// for a fresh live [RoomInfo] before deciding whether an iOS Live Activity
-  /// should be cleaned up as idle.
+  /// or Android Live Status notification should be cleaned up as idle.
   void markRoomSnapshotStale() {
     if (_disposed) return;
     _staleSnapshotVersion = _roomController.liveSnapshotVersion;
@@ -505,7 +505,10 @@ class LiveActivityController extends ChangeNotifier {
         unawaited(_safeEndLiveActivity(dismissImmediately: false));
       } else if (_pendingIdleCleanup && _roomController.liveSnapshotVersion > 0) {
         _pendingIdleCleanup = false;
-        if (_platform == 'ios' && _updateToken != null) {
+        final shouldEnd =
+            (_platform == 'ios' && _updateToken != null) ||
+            _platform == 'android';
+        if (shouldEnd) {
           _lastSyncedCounts = counts;
           unawaited(_safeEndLiveActivity(dismissImmediately: false));
         }

@@ -9,6 +9,7 @@ import io.flutter.plugin.common.BinaryMessenger
 import kotlinx.coroutines.Dispatchers
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -70,13 +71,34 @@ class TunnPushBridgeTest {
         bridge.detach()
     }
 
-    @Test
-    fun clearSharedPushKeychainClearsKeychainAndQueuesWithoutResettingLiveActivityFlag() {
-        val activity = mock(Activity::class.java)
-        val appContext = mock(Context::class.java)
-        `when`(activity.applicationContext).thenReturn(appContext)
-        `when`(appContext.applicationContext).thenReturn(appContext)
+    private data class LiveSummaryShowCall(
+        val working: Int,
+        val blocked: Int,
+        val error: Int,
+        val done: Int,
+        val isEnd: Boolean,
+    )
 
+    private class FakeLiveSummaryNotifier(
+        var shown: Boolean = false,
+    ) : LiveSummaryNotifier {
+        val showCalls = mutableListOf<LiveSummaryShowCall>()
+        var cancelCalls = 0
+
+        override fun show(working: Int, blocked: Int, error: Int, done: Int, isEnd: Boolean) {
+            showCalls.add(LiveSummaryShowCall(working, blocked, error, done, isEnd))
+            shown = true
+        }
+
+        override fun cancel() {
+            cancelCalls += 1
+            shown = false
+        }
+
+        override fun isShown(): Boolean = shown
+    }
+
+    private fun inMemoryPushKeyStore(): PushKeyStore {
         val values = LinkedHashMap<String, Any>()
         val backend = object : PushStoreBackend {
             override fun allKeys(): Set<String> = values.keys.toSet()
@@ -104,7 +126,30 @@ class TunnPushBridgeTest {
             override fun decrypt(encoded: String): DecryptResult =
                 DecryptResult.Ok(Base64.getDecoder().decode(encoded))
         }
-        val store = PushKeyStore(backend, cipher)
+        return PushKeyStore(backend, cipher)
+    }
+
+    private fun makeBridge(
+        store: PushKeyStore = inMemoryPushKeyStore(),
+        notifier: FakeLiveSummaryNotifier = FakeLiveSummaryNotifier(),
+    ): TunnPushBridge {
+        val activity = mock(Activity::class.java)
+        val appContext = mock(Context::class.java)
+        `when`(activity.applicationContext).thenReturn(appContext)
+        `when`(appContext.applicationContext).thenReturn(appContext)
+        return TunnPushBridge(
+            activity = activity,
+            appContext = appContext,
+            mainDispatcher = Dispatchers.Unconfined,
+            postToMain = { it.run() },
+            pushKeyStore = store,
+            liveSummaryNotifier = notifier,
+        )
+    }
+
+    @Test
+    fun clearSharedPushKeychainClearsKeychainAndQueuesWithoutResettingLiveActivityFlag() {
+        val store = inMemoryPushKeyStore()
         store.writeKeychainData("secret".toByteArray(Charsets.UTF_8))
         store.setLiveActivityEnabled(true)
         store.enqueueAlert(
@@ -118,17 +163,65 @@ class TunnPushBridgeTest {
             ),
         )
 
-        val bridge = TunnPushBridge(
-            activity = activity,
-            appContext = appContext,
-            mainDispatcher = Dispatchers.Unconfined,
-            postToMain = { it.run() },
-            pushKeyStore = store,
-        )
+        val bridge = makeBridge(store = store)
 
         assertTrue(bridge.clearSharedPushKeychain())
         assertNull(store.readKeychainData())
         assertTrue(store.drainAll().isEmpty())
         assertTrue("clearSharedPushKeychain must preserve liveActivityEnabled", store.isLiveActivityEnabled())
+    }
+
+    @Test
+    fun endLiveActivitySoftIsNoOpWhenSummaryNotShown() {
+        val store = inMemoryPushKeyStore().apply { setLiveActivityEnabled(true) }
+        val notifier = FakeLiveSummaryNotifier(shown = false)
+        val bridge = makeBridge(store = store, notifier = notifier)
+
+        bridge.endLiveActivity(dismissImmediately = false)
+
+        assertTrue("expected no notification posted when summary is not shown", notifier.showCalls.isEmpty())
+        assertEquals(0, notifier.cancelCalls)
+        assertFalse(notifier.shown)
+    }
+
+    @Test
+    fun endLiveActivitySoftTransitionsToDoneSummaryWhenShown() {
+        val store = inMemoryPushKeyStore().apply { setLiveActivityEnabled(true) }
+        val notifier = FakeLiveSummaryNotifier(shown = true)
+        val bridge = makeBridge(store = store, notifier = notifier)
+
+        bridge.endLiveActivity(dismissImmediately = false)
+
+        assertEquals(
+            listOf(LiveSummaryShowCall(working = 0, blocked = 0, error = 0, done = 1, isEnd = true)),
+            notifier.showCalls,
+        )
+        assertEquals(0, notifier.cancelCalls)
+    }
+
+    @Test
+    fun endLiveActivityImmediateCancelsNotification() {
+        val store = inMemoryPushKeyStore().apply { setLiveActivityEnabled(true) }
+        val notifier = FakeLiveSummaryNotifier(shown = true)
+        val bridge = makeBridge(store = store, notifier = notifier)
+
+        bridge.endLiveActivity(dismissImmediately = true)
+
+        assertTrue(notifier.showCalls.isEmpty())
+        assertEquals(1, notifier.cancelCalls)
+        assertFalse(notifier.shown)
+    }
+
+    @Test
+    fun endLiveActivitySoftCancelsWhenLiveActivityDisabled() {
+        val store = inMemoryPushKeyStore().apply { setLiveActivityEnabled(false) }
+        val notifier = FakeLiveSummaryNotifier(shown = true)
+        val bridge = makeBridge(store = store, notifier = notifier)
+
+        bridge.endLiveActivity(dismissImmediately = false)
+
+        assertTrue(notifier.showCalls.isEmpty())
+        assertEquals(1, notifier.cancelCalls)
+        assertFalse(notifier.shown)
     }
 }
