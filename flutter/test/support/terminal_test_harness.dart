@@ -42,6 +42,7 @@ Future<TerminalPageHarness> pumpTerminalPage(
   WidgetTester tester, {
   SshTerminalSession? session,
   SshTerminalRepository? repository,
+  TerminalWorkspaceController? workspace,
   RoomTarget? host,
   String hostName = 'workstation-a',
   ThemeController? themeController,
@@ -72,21 +73,27 @@ Future<TerminalPageHarness> pumpTerminalPage(
     await theme.load();
   }
 
-  final repo =
-      repository ??
-      FakeTerminalRepository.immediate(session ?? FakeTerminalSession());
-  final workspace = TerminalWorkspaceController(repo);
-  addTearDown(workspace.dispose);
+  final effectiveWorkspace =
+      workspace ??
+      (() {
+        final repo =
+            repository ??
+            FakeTerminalRepository.immediate(session ?? FakeTerminalSession());
+        final created = TerminalWorkspaceController(repo);
+        addTearDown(created.dispose);
+        return created;
+      })();
 
-  final target = host ?? buildHost(hostName).copyWith(name: hostName);
-  final controller = workspace.open(target);
+  final controller =
+      effectiveWorkspace.activeSession ??
+      effectiveWorkspace.open(host ?? buildHost(hostName, name: hostName));
   if (connectSynchronously) {
     await tester.runAsync(controller.connect);
   }
-  beforePump?.call(workspace);
+  beforePump?.call(effectiveWorkspace);
 
   final Widget page = TerminalPage(
-    workspace: workspace,
+    workspace: effectiveWorkspace,
     themeController: theme,
     sftpRepository: sftpRepository ?? NoNetworkSftpRepository(),
     deps: deps,
@@ -100,7 +107,7 @@ Future<TerminalPageHarness> pumpTerminalPage(
   }
 
   return (
-    workspace: workspace,
+    workspace: effectiveWorkspace,
     controller: controller,
     themeController: theme,
   );

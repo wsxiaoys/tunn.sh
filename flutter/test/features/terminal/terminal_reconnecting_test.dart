@@ -12,7 +12,6 @@ import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
@@ -25,8 +24,8 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_recover
 
 import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 /// The embedded dial bridge detaches its transport on a drop but holds the
 /// session in the resume engine, so the terminal must show a non-destructive
@@ -54,9 +53,6 @@ void main() {
     Duration? settleDelay,
     GlobalKey<NavigatorState>? pushOverRoot,
   }) async {
-    final themeController = ThemeController(InMemoryThemePreferences());
-    await themeController.load();
-
     final route = ValueNotifier<TunnelRoute?>(initialRoute);
     addTearDown(route.dispose);
     final sessions = <FakeTerminalSession>[];
@@ -70,37 +66,32 @@ void main() {
       eventSink: eventSink,
     );
     addTearDown(workspace.dispose);
-    final controller = workspace.open(buildHost(hostId));
 
-    Widget buildPage() => TerminalPage(
+    final harness = await pumpTerminalPage(
+      tester,
       workspace: workspace,
-      themeController: themeController,
-      sftpRepository: NoNetworkSftpRepository(),
+      host: buildHost(hostId),
+      settleDuration: settleDelay ?? const Duration(milliseconds: 300),
+      wrapApp: pushOverRoot != null
+          ? (page) => MaterialApp(
+              navigatorKey: pushOverRoot,
+              onGenerateRoute: (_) =>
+                  MaterialPageRoute<void>(builder: (_) => page),
+              onGenerateInitialRoutes: (_) => [
+                MaterialPageRoute<void>(
+                  builder: (_) => const Scaffold(body: Text('RoomRoot')),
+                ),
+                MaterialPageRoute<void>(builder: (_) => page),
+              ],
+            )
+          : null,
     );
-
-    if (pushOverRoot != null) {
-      await tester.pumpWidget(
-        MaterialApp(
-          navigatorKey: pushOverRoot,
-          home: const Scaffold(body: Text('RoomRoot')),
-        ),
-      );
-      unawaited(
-        pushOverRoot.currentState!.push<void>(
-          MaterialPageRoute<void>(builder: (_) => buildPage()),
-        ),
-      );
-    } else {
-      await tester.pumpWidget(MaterialApp(home: buildPage()));
-    }
-    await tester.pump();
-    await tester.pump(settleDelay ?? const Duration(milliseconds: 300));
 
     return (
       route: route,
       repository: repository,
       sessions: sessions,
-      controller: controller,
+      controller: harness.controller,
     );
   }
 

@@ -3,13 +3,9 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
-import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -20,9 +16,8 @@ import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
-import '../../support/core_doubles.dart';
+import '../../app/app_shell_test_support.dart';
 import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
 
 class _HangingRoomRepository extends InMemoryRoomRepository {
@@ -244,21 +239,12 @@ void main() {
         final ws = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
         addTearDown(ws.dispose);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: AppShell(
-              roomController: controller,
-              terminalRepository: FakeTerminalRepository.noNetwork(),
-              workspaceController: ws,
-              themeController: ThemeController(InMemoryThemePreferences()),
-              sftpRepository: NoNetworkSftpRepository(),
-              browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            ),
-          ),
+        await mountAppShell(
+          tester,
+          roomController: controller,
+          workspaceController: ws,
+          frames: 10,
         );
-        for (var i = 0; i < 10; i++) {
-          await tester.pump(const Duration(milliseconds: 20));
-        }
         expect(find.byType(OnboardingPage), findsOneWidget);
 
         final pairDone = controller.pairWithLink(
@@ -276,9 +262,7 @@ void main() {
           'name': 'dev',
           'jump': 'tunn.sh',
         });
-        for (var i = 0; i < 10; i++) {
-          await tester.pump(const Duration(milliseconds: 20));
-        }
+        await settleAppShell(tester, frames: 10);
 
         // Still on OnboardingPage with its dedicated _ConnectingStatus (never
         // snapped to a blank bare-spinner Scaffold).
@@ -289,9 +273,7 @@ void main() {
 
         client.gate!.complete();
         await pairDone;
-        for (var i = 0; i < 10; i++) {
-          await tester.pump(const Duration(milliseconds: 20));
-        }
+        await settleAppShell(tester, frames: 10);
         expect(find.byType(OnboardingPage), findsNothing);
       },
     );
@@ -378,15 +360,9 @@ void main() {
         addTearDown(ws.dispose);
 
         await tester.pumpWidget(
-          MaterialApp(
-            home: AppShell(
-              roomController: controller,
-              terminalRepository: FakeTerminalRepository.noNetwork(),
-              workspaceController: ws,
-              themeController: ThemeController(InMemoryThemePreferences()),
-              sftpRepository: NoNetworkSftpRepository(),
-              browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            ),
+          buildAppShell(
+            roomController: controller,
+            workspaceController: ws,
           ),
         );
         await tester.pump();

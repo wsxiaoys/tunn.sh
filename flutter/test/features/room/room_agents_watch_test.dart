@@ -19,9 +19,9 @@ import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.da
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
+import '../../app/app_shell_test_support.dart';
 import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
 
 String _sealedWatchLine({
@@ -70,11 +70,8 @@ class _FakeRoomWatchSource extends FakeRoomWatchSource {
 }
 
 void main() {
-  Future<void> settle(WidgetTester tester) async {
-    for (var i = 0; i < 10; i++) {
-      await tester.pump(const Duration(milliseconds: 20));
-    }
-  }
+  Future<void> settle(WidgetTester tester) =>
+      settleAppShell(tester, frames: 10);
 
   Future<void> openRoomTab(WidgetTester tester) async {
     await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
@@ -103,20 +100,14 @@ void main() {
     final workspace = TerminalWorkspaceController(repo);
     addTearDown(workspace.dispose);
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: AppShell(
-          roomController: controller,
-          terminalRepository: repo,
-          workspaceController: workspace,
-          themeController: ThemeController(InMemoryThemePreferences()),
-          sftpRepository: NoNetworkSftpRepository(),
-          browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          deps: AppShellDeps(roomWatch: roomWatch),
-        ),
-      ),
+    await mountAppShell(
+      tester,
+      roomController: controller,
+      terminalRepository: repo,
+      workspaceController: workspace,
+      deps: AppShellDeps(roomWatch: roomWatch),
+      frames: 10,
     );
-    await settle(tester);
     if (openRoom) {
       await openRoomTab(tester);
     }
@@ -640,18 +631,14 @@ void main() {
       Widget buildShell({
         required RoomWatchSource? roomWatch,
         required String relayHostKey,
-      }) => MaterialApp(
-        home: AppShell(
-          roomController: controller,
-          terminalRepository: FakeTerminalRepository.noNetwork(),
-          workspaceController: workspace,
-          themeController: themeController,
-          sftpRepository: NoNetworkSftpRepository(),
-          browserStorage: browserStorage,
-          deps: AppShellDeps(
-            roomWatch: roomWatch,
-            relayHostKey: relayHostKey,
-          ),
+      }) => buildAppShell(
+        roomController: controller,
+        workspaceController: workspace,
+        themeController: themeController,
+        browserStorage: browserStorage,
+        deps: AppShellDeps(
+          roomWatch: roomWatch,
+          relayHostKey: relayHostKey,
         ),
       );
 

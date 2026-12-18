@@ -2,13 +2,10 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
-import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
@@ -26,6 +23,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
+import '../../app/app_shell_test_support.dart';
 import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
@@ -276,21 +274,13 @@ void main() {
           ),
         );
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: AppShell(
-              roomController: roomController,
-              terminalRepository: repo,
-              workspaceController: workspace,
-              themeController: ThemeController(InMemoryThemePreferences()),
-              sftpRepository: NoNetworkSftpRepository(),
-              browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            ),
-          ),
+        await mountAppShell(
+          tester,
+          roomController: roomController,
+          terminalRepository: repo,
+          workspaceController: workspace,
+          frames: 10,
         );
-        for (var i = 0; i < 10; i++) {
-          await tester.pump(const Duration(milliseconds: 20));
-        }
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
         await tester.pump();
         await tester.tap(

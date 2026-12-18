@@ -20,6 +20,7 @@ import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/main.dart';
 
+import '../../app/app_shell_test_support.dart';
 import '../../support/core_doubles.dart';
 import '../../support/feedback_doubles.dart';
 import '../../support/pump_helpers.dart';
@@ -901,15 +902,11 @@ void main() {
     if (flushAsyncBeforePump) {
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
     }
-    for (var i = 0; i < 15; i++) {
-      await tester.pump(const Duration(milliseconds: 20));
-    }
+    await settleAppShell(tester, frames: 15);
 
     // Switch to the Room tab and open its ⋮ overflow menu.
     await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-    for (var i = 0; i < 15; i++) {
-      await tester.pump(const Duration(milliseconds: 20));
-    }
+    await settleAppShell(tester, frames: 15);
     expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
 
     await tester.tap(
@@ -958,24 +955,19 @@ void main() {
           required workspaceController,
           required feedbackService,
           required screenshotSignal,
-        }) => MaterialApp(
+        }) => buildAppShell(
+          roomController: roomController,
+          terminalRepository: terminalRepository,
+          workspaceController: workspaceController,
           theme: AppTheme.build(
             brightness: Brightness.dark,
             palette: AppPalette.tunn,
           ),
-          home: AppShell(
-            roomController: roomController,
-            terminalRepository: terminalRepository,
-            workspaceController: workspaceController,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            deps: AppShellDeps(
-              inboxRepository: KvInboxRepository(MemoryKvStore()),
-              feedbackService: feedbackService,
-              screenshotSignal: screenshotSignal,
-              clock: () => DateTime.utc(2026, 12, 5, 12),
-            ),
+          deps: AppShellDeps(
+            inboxRepository: KvInboxRepository(MemoryKvStore()),
+            feedbackService: feedbackService,
+            screenshotSignal: screenshotSignal,
+            clock: () => DateTime.utc(2026, 12, 5, 12),
           ),
         ),
       );

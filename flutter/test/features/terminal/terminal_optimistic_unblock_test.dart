@@ -7,7 +7,6 @@ import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -20,9 +19,9 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_blocked_keypad.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_next_blocked_pill.dart';
 
+import '../../app/app_shell_test_support.dart';
 import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
 import '../../support/terminal_test_harness.dart';
 
@@ -491,35 +490,23 @@ void main() {
         );
         addTearDown(roomController.dispose);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: AppShell(
-              roomController: roomController,
-              terminalRepository: terminalRepo,
-              workspaceController: workspace,
-              themeController: ThemeController(InMemoryThemePreferences()),
-              sftpRepository: NoNetworkSftpRepository(),
-              browserStorage: BrowserStorageRepository(MemoryKvStore()),
-              deps: AppShellDeps(
-                inboxRepository: KvInboxRepository(MemoryKvStore()),
-                clock: () => DateTime.utc(2026, 12, 11, 12),
-              ),
-            ),
+        await mountAppShell(
+          tester,
+          roomController: roomController,
+          terminalRepository: terminalRepo,
+          workspaceController: workspace,
+          deps: AppShellDeps(
+            inboxRepository: KvInboxRepository(MemoryKvStore()),
+            clock: () => DateTime.utc(2026, 12, 11, 12),
           ),
+          frames: 15,
         );
-        for (var i = 0; i < 15; i++) {
-          await tester.pump(const Duration(milliseconds: 20));
-        }
 
         // Open Terminal via Room tab -> approve-pr.
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-        for (var i = 0; i < 10; i++) {
-          await tester.pump(const Duration(milliseconds: 20));
-        }
+        await settleAppShell(tester, frames: 10);
         await tester.tap(find.text('approve-pr'));
-        for (var i = 0; i < 15; i++) {
-          await tester.pump(const Duration(milliseconds: 20));
-        }
+        await settleAppShell(tester, frames: 15);
 
         expect(find.byType(TerminalPage), findsOneWidget);
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
