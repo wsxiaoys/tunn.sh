@@ -34,7 +34,7 @@ type ProberConfig struct {
 	Relay         string          // relay ssh host (or host:port): "tunn.sh"
 	StunPrimary   string          // STUN mapping server; "" derives from Relay, "off" disables
 	StunSecondary string          // second STUN server for symmetric-NAT detection
-	Cache         link.CacheStore // optional TLS session-ticket cache store (nil disables)
+	Cache         link.CacheStore // optional shared cache store for TLS tickets and NAT hints (nil disables)
 	Disable0RTT   bool            // disable 0-RTT TLS session-ticket caching
 	ListenUDP     func(network, addr string) (net.PacketConn, error)
 
@@ -110,18 +110,54 @@ func (p *Prober) Ready() bool {
 	return p.udp.quicTransport() != nil
 }
 
-// GatherNAT classifies the caller's IPv4 NAT and, when usable mappings are
-// learned, returns its IPv4 and IPv6 srflx candidates. A disabled or failing
-// STUN returns a best-effort class and no srflx (the LAN route is unaffected).
-func (p *Prober) GatherNAT(ctx context.Context) (string, *link.Candidate, *link.Candidate) {
+func (p *Prober) natCache() *natCache {
+	if p.cfg.Cache == nil {
+		return nil
+	}
+	return &natCache{store: p.cfg.Cache}
+}
+
+func (p *Prober) resolveStunLegs() (primary string, secondaries []string) {
 	relayHost, _ := splitRelay(p.cfg.Relay)
-	primary, secondaries := stun.ResolveLegs(stun.LegsConfig{
+	return stun.ResolveLegs(stun.LegsConfig{
 		Primary:   p.cfg.StunPrimary,
 		Secondary: p.cfg.StunSecondary,
 		RelayHost: relayHost,
 	})
+}
+
+func (p *Prober) cachedNoHairpin() bool {
+	cache := p.natCache()
+	if cache == nil {
+		return false
+	}
+	primary, secondaries := p.resolveStunLegs()
+	if disabledStun(primary) {
+		return false
+	}
+	key := natCacheKeyForLegs(ifaceFingerprint(), primary, secondaries)
+	cached, hit := cache.get(key, time.Now())
+	return hit && cached.NoHairpin
+}
+
+// GatherNAT classifies the caller's IPv4 NAT and, when usable mappings are
+// learned, returns its IPv4 and IPv6 srflx candidates. A disabled or failing
+// STUN returns a best-effort class and no srflx (the LAN route is unaffected).
+// It always probes live STUN legs without short-circuiting from the NAT cache,
+// and refreshes the shared NAT cache entry while preserving any valid cached
+// NoHairpin hint.
+func (p *Prober) GatherNAT(ctx context.Context) (string, *link.Candidate, *link.Candidate) {
+	primary, secondaries := p.resolveStunLegs()
 	if disabledStun(primary) {
 		return stun.NATDisabled, nil, nil
+	}
+	cache := p.natCache()
+	var key string
+	var cached natCacheEntry
+	var hit bool
+	if cache != nil {
+		key = natCacheKeyForLegs(ifaceFingerprint(), primary, secondaries)
+		cached, hit = cache.get(key, time.Now())
 	}
 	dual, srflx, srflx6, err := p.udp.detectSTUNDual(ctx, primary, secondaries, stunGatherTimeout, v6StunGrace)
 	if err != nil {
@@ -129,6 +165,9 @@ func (p *Prober) GatherNAT(ctx context.Context) (string, *link.Candidate, *link.
 			return stun.NATUnknown, nil, nil
 		}
 		return stun.NATStunTimeout, nil, nil
+	}
+	if cache != nil && canCacheNATClass(dual.V4) {
+		cacheClass(cache, key, dual.V4.Class, hit, cached)
 	}
 	class := dual.V4.Class
 	if class == "" {
@@ -150,9 +189,10 @@ func (p *Prober) SelectLANCandidates(cands []link.Candidate) []link.Candidate {
 }
 
 // SelectWANCandidates filters cands to the srflx and public-unicast host
-// candidates viable for a WAN probe.
+// candidates viable for a WAN probe, honoring any unexpired NoHairpin hint in
+// the shared NAT cache.
 func (p *Prober) SelectWANCandidates(ctx context.Context, cands []link.Candidate, ipv4PunchUsable bool, srflx *link.Candidate) []link.Candidate {
-	return p.udp.prepareWANCandidates(ctx, cands, ipv4PunchUsable, srflx, false)
+	return p.udp.prepareWANCandidates(ctx, cands, ipv4PunchUsable, srflx, p.cachedNoHairpin())
 }
 
 // OrderCandidates orders candidates by dial preference without mutating cands.

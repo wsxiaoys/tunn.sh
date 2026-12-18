@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"time"
 
 	"tunn.sh/internal/x/link"
@@ -858,20 +857,12 @@ func (r *runner) gatherStunDual(ctx context.Context) (*link.Candidate, *link.Can
 	// With the raw key, a warm cache decides the probe's shape — or skips it
 	// entirely — with zero resolver work, so a slow or poisoned secondary
 	// resolver never costs a dial.
-	normPrimary := strings.ToLower(strings.TrimSpace(primary))
-	normSecParts := make([]string, 0, len(secondaries))
-	for _, s := range secondaries {
-		if t := strings.ToLower(strings.TrimSpace(s)); t != "" {
-			normSecParts = append(normSecParts, t)
-		}
-	}
-	normSecondary := strings.Join(normSecParts, ",")
 	cache := r.natCache()
 	var key string
 	var cached natCacheEntry
 	var hit bool
 	if cache != nil {
-		key = natCacheKey(r.natFingerprint(), normPrimary, normSecondary)
+		key = natCacheKeyForLegs(r.natFingerprint(), primary, secondaries)
 		cached, hit = cache.get(key, time.Now())
 	}
 
@@ -909,21 +900,14 @@ func (r *runner) gatherStunDual(ctx context.Context) (*link.Candidate, *link.Can
 		// Only a canceled, expired, or unresolved probe reaches here: no verdict to cache.
 		return nil, nil, false
 	}
-	if cache != nil && res.V4.Class != "" {
-		// A cone without a valid primary mapping was inferred from secondary legs,
-		// not the primary, so caching "cone => probe the primary only" would lock
-		// every later dial onto a silent primary and lose the srflx. Every other
-		// class caches as before.
-		canCache := res.V4.Mapped.IsValid() || res.V4.Class != stun.NATCone
-		if canCache {
-			cacheClass(cache, key, res.V4.Class, hit, cached)
-		}
+	if cache != nil && canCacheNATClass(res.V4) {
+		cacheClass(cache, key, res.V4.Class, hit, cached)
 		// On a fresh (non-hairpin) IPv4 srflx mapping, asynchronously test
 		// whether the NAT supports hairpinning. Best-effort and never blocks
 		// the dial; a non-reply records NoHairpin for subsequent dials.
-		// Gate on canCache so a silent-primary cone neither sends a wasted
-		// probe nor risks touching a stale cache entry.
-		if canCache && srflx != nil && res.V4.Class != stun.NATSymmetric && (!hit || !cached.NoHairpin) {
+		// Gate on canCacheNATClass so a silent-primary cone neither sends a
+		// wasted probe nor risks touching a stale cache entry.
+		if srflx != nil && res.V4.Class != stun.NATSymmetric && (!hit || !cached.NoHairpin) {
 			probeCtx := r.udpContext()
 			if probeCtx == nil {
 				probeCtx = ctx
@@ -932,37 +916,6 @@ func (r *runner) gatherStunDual(ctx context.Context) (*link.Candidate, *link.Can
 		}
 	}
 	return srflx, srflx6, res.V4.Class == stun.NATSymmetric
-}
-
-// cacheClass records the classification of a fresh dual-STUN probe under key.
-// It never overwrites a "cone" entry with the weaker "primary_only" one while
-// the primary is still answering: a primary-only hit re-probes with the same
-// single-server shape and comes back NATUnknown, which must not erase the fact
-// that the mapping was proven endpoint-independent. It also preserves NoHairpin
-// when refreshing a valid entry for the same key.
-func cacheClass(cache *natCache, key, class string, hit bool, cached natCacheEntry) {
-	noHairpin := hit && cached.NoHairpin
-	switch class {
-	case stun.NATCone:
-		cache.putEntry(key, natCacheEntry{Class: natCacheCone, NoHairpin: noHairpin})
-	case stun.NATSplitExit:
-		cache.putEntry(key, natCacheEntry{Class: natCacheSplit, NoHairpin: noHairpin})
-	case stun.NATSymmetric:
-		cache.putEntry(key, natCacheEntry{Class: natCacheSymmetric, NoHairpin: noHairpin})
-	case stun.NATUDPBlocked:
-		cache.putEntry(key, natCacheEntry{Class: natCacheBlocked, NoHairpin: noHairpin})
-	case stun.NATStunTimeout:
-		// Transient STUN timeout (e.g. during an interface roam): do not cache
-		// as natCacheBlocked (which would lock out IPv4 STUN for 60s), and
-		// leave any existing non-blocked entry intact.
-		return
-	case stun.NATUnknown:
-		if hit && cached.Class == natCacheCone {
-			cache.putEntry(key, natCacheEntry{Class: natCacheCone, NoHairpin: noHairpin})
-			return
-		}
-		cache.putEntry(key, natCacheEntry{Class: natCachePrimaryOnly, NoHairpin: noHairpin})
-	}
 }
 
 // ── race ────────────────────────────────────────────────────────────────────
