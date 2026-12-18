@@ -2,6 +2,7 @@ package dial
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net"
@@ -243,11 +244,12 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 		natCh <- natRes{srflx: s4, srflx6: s6, symmetric: sym}
 	}()
 
-	// Warm LAN start (ticket-only): cached host candidates + a pinned host key +
-	// a cached TLS session ticket → dial ticket-only in 0-RTT with NO relay
-	// punch at all. It runs AHEAD of the punch: a hit returns without ever
-	// starting the relay, and a miss (node restarted, port changed, ticket
-	// rotated) falls through to the cold start below.
+	// Warm direct start (ticket-only): cached LAN host and srflx-independent
+	// WAN-direct candidates + a pinned host key + a cached TLS session ticket
+	// → dial ticket-only in 0-RTT with NO relay punch token. Local LAN warms
+	// get a short head start ahead of StartPunch; WAN-only warms skip the head
+	// start and race in parallel with StartPunch. A miss (node restarted, port
+	// changed, ticket rotated, restricted NAT) falls through to the cold start.
 	var warm warmStart
 	if allowEarly && cache != nil {
 		warm = r.startWarmLAN(ctx, cache, key)
@@ -417,9 +419,61 @@ type punchRace struct {
 	closePunch func()
 }
 
+// startWarmDirect prepares cached LAN host and srflx-independent WAN-direct
+// candidates for a warm ticket-only 0-RTT race and launches ticketDirectRace
+// when at least one candidate and a cached TLS session ticket exist.
+//
+// When timeout > 0, the race context is bounded by context.WithTimeout(ctx,
+// timeout); otherwise it inherits ctx via context.WithCancel(ctx).
+//
+// warmStart.local is true only when at least one prepared LAN host candidate is
+// on the caller's own link, so WAN-only warm starts never take the LAN head
+// start. The caller owns the returned cancel func and must defer it for the
+// lifetime of the race.
+func (r *runner) startWarmDirect(ctx context.Context, cands []link.Candidate, pub ed25519.PublicKey, resume bool, timeout time.Duration) warmStart {
+	if len(pub) == 0 || len(cands) == 0 || r.quicTransport() == nil {
+		return warmStart{}
+	}
+	lan := r.prepareLANCandidates(cands)
+	wan := r.prepareWANCandidates(ctx, cands, false, nil, false)
+	all := make([]link.Candidate, 0, len(lan)+len(wan))
+	all = append(all, lan...)
+	all = append(all, wan...)
+	all = dedupeCandidates(all)
+	if len(all) == 0 {
+		return warmStart{}
+	}
+	tc := r.ticketCacheFor(pub)
+	if !tc.hasTicket() {
+		return warmStart{}
+	}
+	if resume && !r.cfg.DisableResume {
+		r.resumeMode = true
+	}
+	flags := r.directFlags()
+	var (
+		wctx    context.Context
+		wcancel context.CancelFunc
+	)
+	if timeout > 0 {
+		wctx, wcancel = context.WithTimeout(ctx, timeout)
+	} else {
+		wctx, wcancel = context.WithCancel(ctx)
+	}
+	ch := make(chan *winner, 1)
+	go func() { ch <- r.ticketDirectRace(wctx, all, pub, flags, tc) }()
+	return warmStart{
+		ch:     ch,
+		peer:   peer{cands: all, hostPub: pub, resume: resume},
+		local:  hasLocalLan(netiface.List(), lan),
+		cancel: wcancel,
+	}
+}
+
 // startWarmLAN launches a ticket-only 0-RTT direct dial against cached LAN host
-// candidates when a usable cache entry and TLS session ticket exist. The caller
-// owns the returned cancel func and must defer it for the lifetime of the race.
+// and srflx-independent WAN-direct candidates when a usable cache entry and TLS
+// session ticket exist. The caller owns the returned cancel func and must defer
+// it for the lifetime of the race.
 func (r *runner) startWarmLAN(ctx context.Context, cache *peerCache, key string) warmStart {
 	e, ok := cache.get(key, time.Now())
 	if !ok || !usablePeerCacheEntry(e) {
@@ -429,25 +483,7 @@ func (r *runner) startWarmLAN(ctx context.Context, cache *peerCache, key string)
 	if err != nil {
 		return warmStart{}
 	}
-	host := r.prepareLANCandidates(e.Candidates)
-	if len(host) == 0 {
-		return warmStart{}
-	}
-	tc := r.ticketCacheFor(pub)
-	if !tc.hasTicket() {
-		return warmStart{}
-	}
-	r.resumeMode = e.Resume && !r.cfg.DisableResume
-	flags := r.directFlags()
-	wctx, wcancel := context.WithCancel(ctx)
-	ch := make(chan *winner, 1)
-	go func() { ch <- r.ticketDirectRace(wctx, host, pub, flags, tc) }()
-	return warmStart{
-		ch:     ch,
-		peer:   peer{cands: host, hostPub: pub, resume: e.Resume},
-		local:  hasLocalLan(netiface.List(), host),
-		cancel: wcancel,
-	}
+	return r.startWarmDirect(ctx, e.Candidates, pub, e.Resume, 0)
 }
 
 // waitWarmHeadStart gives an on-LAN warm ticket-only dial a short head start
