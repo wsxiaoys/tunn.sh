@@ -43,7 +43,6 @@ import (
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/netiface"
 )
 
 // SOCKS5 constants (RFC 1928 §3, RFC 1929 §2).
@@ -279,13 +278,13 @@ func (s *Server) UpdateNodes(nodes []NodeEntry) {
 			old.close()
 		}
 	}
-	// If the currently selected exit node was removed or lost its pinned host
-	// key, clear the exit selection.
+	// If the currently selected exit node was removed, lost its pinned host
+	// key, or rotated its host key, clear the exit selection.
 	if s.exitClient != nil {
 		if sel := s.exitClient.SelectedNode(); sel.Name != "" {
 			ns := next[nodeKey(sel.Name)]
-			if ns == nil || ns.pub == nil || strings.TrimSpace(ns.hostKey) == "" {
-				_, _ = s.exitClient.Select(context.Background(), exit.ExitNode{})
+			if ns == nil || ns.pub == nil || strings.TrimSpace(ns.hostKey) == "" || ns.hostKey != sel.HostKey {
+				s.exitClient.ClearIfSelected(sel)
 			}
 		}
 	}
@@ -293,7 +292,9 @@ func (s *Server) UpdateNodes(nodes []NodeEntry) {
 
 // SetExit selects (or clears, when nodeName is empty) the exit node used for
 // outbound public traffic. Selecting a node verifies it exists in the room with
-// a pinned host key and immediately dials its QUIC exit transport.
+// a pinned host key and immediately dials its QUIC exit transport. On dial
+// failure, the failed selection is cleared so public traffic falls back to
+// direct instead of wedging on a broken exit node.
 func (s *Server) SetExit(ctx context.Context, nodeName string) (exit.Status, error) {
 	if s.exitClient == nil {
 		return exit.StatusIdle, errors.New("socks: exit client unavailable")
@@ -311,10 +312,16 @@ func (s *Server) SetExit(ctx context.Context, nodeName string) (exit.Status, err
 	if ns.pub == nil || strings.TrimSpace(ns.hostKey) == "" {
 		return s.exitClient.Status(), fmt.Errorf("socks: exit node %q has no pinned host key", ns.entry.Name)
 	}
-	return s.exitClient.Select(ctx, exit.ExitNode{
+	target := exit.ExitNode{
 		Name:    ns.entry.Name,
 		HostKey: ns.hostKey,
-	})
+	}
+	st, err := s.exitClient.Select(ctx, target)
+	if err != nil {
+		s.exitClient.ClearIfSelected(target)
+		return st, err
+	}
+	return st, nil
 }
 
 // SetRewriteHosts atomically replaces the set of <node>.tunn:<port> origins
@@ -742,15 +749,11 @@ func (s *Server) shouldBypassExit(host string) bool {
 		return true
 	}
 	if ip, err := netip.ParseAddr(h); err == nil {
-		if ip.Zone() != "" {
-			return true
-		}
-		unmapped := ip.Unmap()
-		if !netiface.IsPublic(unmapped) {
+		if ip.Zone() != "" || !exit.IsAllowedExitIP(ip) {
 			return true
 		}
 		if s.exitClient != nil {
-			if exitIP := s.exitClient.RemoteIP(); exitIP.IsValid() && unmapped == exitIP {
+			if exitIP := s.exitClient.RemoteIP(); exitIP.IsValid() && ip.Unmap() == exitIP {
 				return true
 			}
 		}
@@ -780,10 +783,14 @@ func (s *Server) open(req request) (io.ReadWriteCloser, error) {
 		dctx, cancel := context.WithTimeout(s.ctx, directDialTimeout)
 		defer cancel()
 		c, err := s.exitClient.DialTCP(dctx, req.host, uint16(portNum))
-		if err != nil {
+		if err == nil {
+			return c, nil
+		}
+		if !errors.Is(err, exit.ErrNoExitNode) {
 			return nil, &socksError{code: repHostUnreachable, msg: "exit dial " + req.host + ":" + req.port + ": " + err.Error()}
 		}
-		return c, nil
+		// Exit node was cleared between SelectedNode() and DialTCP(); fall
+		// through to direct dial.
 	}
 	c, err := net.DialTimeout("tcp", net.JoinHostPort(req.host, req.port), directDialTimeout)
 	if err != nil {

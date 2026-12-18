@@ -66,21 +66,22 @@ void main() {
 
   group('BrowserWorkspaceController exit wiring with TunnSocksProxy', () {
     test(
-      'selectExitNode transitions connecting -> resolved status and reverts on error',
+      'selectExitNode transitions connecting -> resolved status and rolls back to off on error',
       () async {
         final backend = FakeSocksBackend();
-        final firstCompleter = Completer<String>();
-        final secondCompleter = Completer<String>();
+        final completers = <Completer<String>>[
+          Completer<String>(),
+          Completer<String>(),
+          Completer<String>(),
+        ];
         var callCount = 0;
 
         final proxy = TunnSocksProxy(
           backend,
           setExitInvoker: (addr, node) {
+            final idx = callCount;
             callCount += 1;
-            if (callCount == 1) {
-              return firstCompleter.future;
-            }
-            return secondCompleter.future;
+            return completers[idx].future;
           },
         );
         final endpoint = proxy.start(
@@ -96,67 +97,148 @@ void main() {
         addTearDown(workspace.dispose);
         await workspace.ensureProxy();
 
-        // Start selecting tokyo-vps: immediately enters connecting state.
-        final firstFuture = workspace.selectExitNode('tokyo-vps');
+        // Failing from Off rolls back to (null, off) and returns error.
+        final offFailFuture = workspace.selectExitNode('bad-initial');
+        expect(workspace.exitNodeName, 'bad-initial');
+        expect(workspace.exitStatus, BrowserExitStatus.connecting);
+        completers[0].complete('{"error":"exit: dial failed"}');
+        expect(await offFailFuture, 'exit: dial failed');
+        expect(workspace.exitNodeName, isNull);
+        expect(workspace.exitStatus, BrowserExitStatus.off);
+
+        // Selecting tokyo-vps: immediately enters connecting, then resolves.
+        final okFuture = workspace.selectExitNode('tokyo-vps');
         expect(workspace.exitNodeName, 'tokyo-vps');
         expect(workspace.exitStatus, BrowserExitStatus.connecting);
 
-        firstCompleter.complete(
+        completers[1].complete(
           '{"ok":true,"node":"tokyo-vps","status":"direct"}',
         );
-        expect(await firstFuture, isNull);
+        expect(await okFuture, isNull);
         expect(workspace.exitNodeName, 'tokyo-vps');
         expect(workspace.exitStatus, BrowserExitStatus.direct);
 
-        // Switching to a failing node reverts back to tokyo-vps / direct.
-        final secondFuture = workspace.selectExitNode('bad-node');
+        // Failing from an active node rolls back to (null, off) matching Go's
+        // cleared state (never restoring the closed previous node).
+        final activeFailFuture = workspace.selectExitNode('bad-node');
         expect(workspace.exitNodeName, 'bad-node');
         expect(workspace.exitStatus, BrowserExitStatus.connecting);
 
-        secondCompleter.complete('{"error":"exit: UDP blocked"}');
-        final err = await secondFuture;
+        completers[2].complete('{"error":"exit: UDP blocked"}');
+        final err = await activeFailFuture;
         expect(err, 'exit: UDP blocked');
-        expect(workspace.exitNodeName, 'tokyo-vps');
-        expect(workspace.exitStatus, BrowserExitStatus.direct);
+        expect(workspace.exitNodeName, isNull);
+        expect(workspace.exitStatus, BrowserExitStatus.off);
       },
     );
 
-    test('ignores stale out-of-order setExitAsync completions', () async {
-      final backend = FakeSocksBackend();
-      final completers = <String, Completer<String>>{
-        'tokyo-vps': Completer<String>(),
-        'frankfurt-01': Completer<String>(),
-      };
-      final proxy = TunnSocksProxy(
-        backend,
-        setExitInvoker: (addr, node) => completers[node]!.future,
-      );
-      final endpoint = proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k');
+    test(
+      'racing selectExitNode calls: superseded failure returns null and second failure rolls back to off',
+      () async {
+        final backend = FakeSocksBackend();
+        final completers = <String, Completer<String>>{
+          'tokyo-vps': Completer<String>(),
+          'frankfurt-01': Completer<String>(),
+          'sydney-01': Completer<String>(),
+          'london-01': Completer<String>(),
+        };
+        final proxy = TunnSocksProxy(
+          backend,
+          setExitInvoker: (addr, node) => completers[node]!.future,
+        );
+        final endpoint = proxy.start(
+          relay: 'tunn.sh',
+          user: 'tunn',
+          keyPem: 'k',
+        );
 
-      final workspace = BrowserWorkspaceController(
-        startProxy: () async => endpoint,
-        socksProxy: proxy,
-      );
-      addTearDown(workspace.dispose);
-      await workspace.ensureProxy();
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async => endpoint,
+          socksProxy: proxy,
+        );
+        addTearDown(workspace.dispose);
+        await workspace.ensureProxy();
 
-      final f1 = workspace.selectExitNode('tokyo-vps');
-      final f2 = workspace.selectExitNode('frankfurt-01');
+        // Case A: first fails after second succeeds -> superseded failure
+        // returns null (no stale error toast) and keeps second node active.
+        final f1 = workspace.selectExitNode('tokyo-vps');
+        final f2 = workspace.selectExitNode('frankfurt-01');
 
-      // Second completes first.
-      completers['frankfurt-01']!.complete(
-        '{"ok":true,"node":"frankfurt-01","status":"direct-wan"}',
-      );
-      expect(await f2, isNull);
-      expect(workspace.exitNodeName, 'frankfurt-01');
-      expect(workspace.exitStatus, BrowserExitStatus.directWan);
+        completers['frankfurt-01']!.complete(
+          '{"ok":true,"node":"frankfurt-01","status":"direct-wan"}',
+        );
+        expect(await f2, isNull);
+        expect(workspace.exitNodeName, 'frankfurt-01');
+        expect(workspace.exitStatus, BrowserExitStatus.directWan);
 
-      // Stale first completion arrives late and must be ignored.
-      completers['tokyo-vps']!.complete('{"error":"timed out"}');
-      await f1;
-      expect(workspace.exitNodeName, 'frankfurt-01');
-      expect(workspace.exitStatus, BrowserExitStatus.directWan);
-    });
+        completers['tokyo-vps']!.complete('{"error":"timed out"}');
+        expect(await f1, isNull);
+        expect(workspace.exitNodeName, 'frankfurt-01');
+        expect(workspace.exitStatus, BrowserExitStatus.directWan);
+
+        // Case B: two racing calls where the second fails -> rolls back cleanly
+        // to (null, off) and never strands UI in connecting.
+        final f3 = workspace.selectExitNode('sydney-01');
+        final f4 = workspace.selectExitNode('london-01');
+
+        completers['london-01']!.complete('{"error":"exit: UDP blocked"}');
+        expect(await f4, 'exit: UDP blocked');
+        expect(workspace.exitNodeName, isNull);
+        expect(workspace.exitStatus, BrowserExitStatus.off);
+
+        completers['sydney-01']!.complete(
+          '{"ok":true,"node":"sydney-01","status":"direct"}',
+        );
+        expect(await f3, isNull);
+        expect(workspace.exitNodeName, isNull);
+        expect(workspace.exitStatus, BrowserExitStatus.off);
+      },
+    );
+
+    test(
+      'ensureProxy called while selectExitNode is already connecting does not fire duplicate setExitAsync',
+      () async {
+        final backend = FakeSocksBackend();
+        final completer = Completer<String>();
+        var setExitCalls = 0;
+        final proxy = TunnSocksProxy(
+          backend,
+          setExitInvoker: (addr, node) {
+            setExitCalls += 1;
+            return completer.future;
+          },
+        );
+        final endpoint = proxy.start(
+          relay: 'tunn.sh',
+          user: 'tunn',
+          keyPem: 'k',
+        );
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async => endpoint,
+          socksProxy: proxy,
+        );
+        addTearDown(workspace.dispose);
+        await workspace.ensureProxy();
+
+        // Start dialing an exit node -> status is connecting.
+        final pending = workspace.selectExitNode('tokyo-vps');
+        expect(workspace.exitStatus, BrowserExitStatus.connecting);
+        expect(setExitCalls, 1);
+
+        // Calling ensureProxy() while selectExitNode is in flight must NOT
+        // issue a second setExitAsync call.
+        await workspace.ensureProxy();
+        expect(setExitCalls, 1);
+
+        completer.complete(
+          '{"ok":true,"node":"tokyo-vps","status":"direct-wan"}',
+        );
+        expect(await pending, isNull);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+        expect(workspace.exitStatus, BrowserExitStatus.directWan);
+      },
+    );
 
     test('ensureProxy applies pre-selected exit node once started', () async {
       final backend = FakeSocksBackend();

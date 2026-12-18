@@ -368,6 +368,29 @@ func (c *Client) Clear() {
 	}
 }
 
+// ClearIfSelected clears the exit node selection and closes any active
+// transport only if the currently selected node equals node.
+func (c *Client) ClearIfSelected(node ExitNode) {
+	c.mu.Lock()
+	if c.node != node {
+		c.mu.Unlock()
+		return
+	}
+	c.gen++
+	c.node = ExitNode{}
+	oldSess := c.sess
+	c.sess = nil
+	c.remoteIP = netip.Addr{}
+	c.activeStreams = 0
+	c.status = StatusIdle
+	c.lastErr = nil
+	c.mu.Unlock()
+
+	if oldSess != nil {
+		_ = oldSess.Close()
+	}
+}
+
 // Reset closes any active exit transport while keeping the currently selected
 // exit node intact, so the next DialTCP/OpenUDP call lazily re-dials it.
 // Intended for mobile foreground resume when the OS may have reclaimed UDP
