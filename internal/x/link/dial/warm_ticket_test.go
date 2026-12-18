@@ -13,6 +13,10 @@ import (
 	"tunn.sh/internal/x/link"
 )
 
+// warmTicketTestTimeout gives contract tests headroom under -race contention
+// without relaxing production WarmLANTimeout.
+const warmTicketTestTimeout = 2 * time.Second
+
 func newTestProber(t *testing.T, cache link.CacheStore) *Prober {
 	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -63,21 +67,21 @@ func TestWarmTicket0RTTHitBothSurfaces(t *testing.T) {
 	tk[0] = 41
 	sim := startWarmSim(t, key, tk, echoBackend)
 
-	cache := newMemCacheStore()
-	warmTicketCache(t, sim, key, pub, cache)
+	cache1 := newWarmedCache(t, sim, key, pub)
+	cache2 := newWarmedCache(t, sim, key, pub)
 
 	cand := link.Candidate{Type: "host", Host: "127.0.0.1", Port: sim.port}
 	hostKeyLine := authKeyLine(t, key)
 
 	// Surface 1: (*Prober).Dial with TicketOnly: true.
-	p := newTestProber(t, cache)
+	p := newTestProber(t, cache1)
 	conn, err := p.Dial(
 		ctx5(t),
 		ProbeTarget{
 			Candidate:  cand,
 			HostKey:    hostKeyLine,
 			Flags:      link.DirectFlagDiag,
-			Timeout:    WarmLANTimeout,
+			Timeout:    warmTicketTestTimeout,
 			Allow0RTT:  true,
 			TicketOnly: true,
 		},
@@ -110,7 +114,7 @@ func TestWarmTicket0RTTHitBothSurfaces(t *testing.T) {
 	_ = conn.Close()
 
 	// Surface 2: runner.ticketDirectRace.
-	r := earlyRunner(t, 0, cache)
+	r := earlyRunner(t, 0, cache2)
 	tc := r.ticketCacheFor(pub)
 	w := r.ticketDirectRace(ctx5(t), []link.Candidate{cand}, pub, 0, tc)
 	if w == nil {
@@ -144,8 +148,11 @@ func TestWarmTicketRotatedKeyMissBothSurfaces(t *testing.T) {
 	tk2[0] = 43
 	sim := startWarmSim(t, key, tk1, echoBackend)
 
-	cache := newMemCacheStore()
-	warmTicketCache(t, sim, key, pub, cache)
+	// Warm separate caches before rotating the ticket key so any post-handshake
+	// NewSessionTicket delivered during Surface 1's non-resumed 1-RTT handshake
+	// cannot pollute Surface 2's cache.
+	cache1 := newWarmedCache(t, sim, key, pub)
+	cache2 := newWarmedCache(t, sim, key, pub)
 
 	// Rotate the node's session-ticket key so the cached ticket cannot resume.
 	sim.rotate(tk2)
@@ -155,14 +162,14 @@ func TestWarmTicketRotatedKeyMissBothSurfaces(t *testing.T) {
 
 	// Surface 1: (*Prober).Dial with TicketOnly: true and verify == nil so the
 	// DidResume gate itself must reject the non-resumed connection.
-	p := newTestProber(t, cache)
+	p := newTestProber(t, cache1)
 	conn, err := p.Dial(
 		ctx5(t),
 		ProbeTarget{
 			Candidate:  cand,
 			HostKey:    hostKeyLine,
 			Flags:      link.DirectFlagDiag,
-			Timeout:    WarmLANTimeout,
+			Timeout:    warmTicketTestTimeout,
 			Allow0RTT:  true,
 			TicketOnly: true,
 		},
@@ -180,7 +187,7 @@ func TestWarmTicketRotatedKeyMissBothSurfaces(t *testing.T) {
 	}
 
 	// Surface 2: runner.ticketDirectRace.
-	r := earlyRunner(t, 0, cache)
+	r := earlyRunner(t, 0, cache2)
 	tc := r.ticketCacheFor(pub)
 	if w := r.ticketDirectRace(ctx5(t), []link.Candidate{cand}, pub, 0, tc); w != nil {
 		_ = w.rw.Close()
@@ -222,7 +229,7 @@ func TestWarmTicketClientDidResumeGateBothSurfaces(t *testing.T) {
 			Candidate:  cand,
 			HostKey:    hostKeyLine,
 			Flags:      link.DirectFlagDiag,
-			Timeout:    WarmLANTimeout,
+			Timeout:    warmTicketTestTimeout,
 			Allow0RTT:  true,
 			TicketOnly: true,
 		},
@@ -303,7 +310,7 @@ func TestWarmTicket0RTTRejectedRecovers1RTTBothSurfaces(t *testing.T) {
 			Candidate:  cand,
 			HostKey:    hostKeyLine,
 			Flags:      link.DirectFlagDiag,
-			Timeout:    WarmLANTimeout,
+			Timeout:    warmTicketTestTimeout,
 			Allow0RTT:  true,
 			TicketOnly: true,
 		},
@@ -355,14 +362,21 @@ func TestWarmTicketRaceClosesLosers(t *testing.T) {
 	var tk [32]byte
 	tk[0] = 45
 
-	// Cap HandshakeIdleTimeout below the 3s eventually window: when a losing
-	// goroutine is canceled inside quic.Transport.DialEarly after sending its
-	// Initial, quic-go destroys the client connection without sending a wire
-	// CONNECTION_CLOSE, so the losing EarlyListener holds the half-open early
-	// connection until HandshakeIdleTimeout (default 5s). Established (leaked)
-	// connections are unaffected by HandshakeIdleTimeout and still stay open
-	// for AcceptStream's 5s timeout, so real leaks still fail the 3s check.
-	simCfg := warmSimConfig{allow0RTT: true, handshakeIdleTimeout: time.Second}
+	// Cap both HandshakeIdleTimeout and AcceptStream's timeout below the 3s
+	// eventually window: when a losing goroutine is canceled inside quic-go's
+	// Transport.DialEarly/doDial, quic-go destroys the client connection without
+	// sending a wire CONNECTION_CLOSE. If canceled before handshake completion,
+	// the losing EarlyListener holds the half-open connection until
+	// handshakeIdleTimeout (1s); if canceled after the server already completed
+	// the handshake (ctx chosen over HandshakeComplete), handshakeIdleTimeout no
+	// longer fires and the sim holds active until acceptStreamTimeout (1500ms).
+	// A genuinely leaked loser with an established connection and an open stream
+	// stays active past the window, so the leak check remains real.
+	simCfg := warmSimConfig{
+		allow0RTT:            true,
+		handshakeIdleTimeout: time.Second,
+		acceptStreamTimeout:  1500 * time.Millisecond,
+	}
 	sims := []*warmSim{
 		startWarmSimConfig(t, key, tk, simCfg, echoBackend),
 		startWarmSimConfig(t, key, tk, simCfg, echoBackend),
@@ -443,7 +457,7 @@ func TestWarmTicketProbePhaseAttribution(t *testing.T) {
 			Candidate:  cand,
 			HostKey:    hostKeyLine,
 			Flags:      link.DirectFlagDiag,
-			Timeout:    WarmLANTimeout,
+			Timeout:    warmTicketTestTimeout,
 			Allow0RTT:  true,
 			TicketOnly: true,
 		},

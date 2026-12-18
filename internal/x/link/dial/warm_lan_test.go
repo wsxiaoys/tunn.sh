@@ -31,6 +31,7 @@ type warmSim struct {
 	ln                   *quic.EarlyListener
 	v3                   *tls.Config
 	allowUnresumedTicket bool
+	acceptStreamTimeout  time.Duration
 	active               atomic.Int32
 
 	once sync.Once
@@ -40,6 +41,7 @@ type warmSimConfig struct {
 	allow0RTT            bool
 	allowUnresumedTicket bool
 	handshakeIdleTimeout time.Duration
+	acceptStreamTimeout  time.Duration
 }
 
 func startWarmSim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, backend func(net.Conn)) *warmSim {
@@ -85,6 +87,10 @@ func startWarmSimConfig(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte
 	if err != nil {
 		t.Fatal(err)
 	}
+	acceptStreamTimeout := cfg.acceptStreamTimeout
+	if acceptStreamTimeout <= 0 {
+		acceptStreamTimeout = 5 * time.Second
+	}
 	s := &warmSim{
 		port:                 real.LocalAddr().(*net.UDPAddr).Port,
 		pc:                   real,
@@ -92,6 +98,7 @@ func startWarmSimConfig(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte
 		ln:                   ln,
 		v3:                   v3,
 		allowUnresumedTicket: cfg.allowUnresumedTicket,
+		acceptStreamTimeout:  acceptStreamTimeout,
 	}
 	t.Cleanup(func() { s.close() })
 	go s.accept(backend)
@@ -131,7 +138,7 @@ func (s *warmSim) accept(backend func(net.Conn)) {
 					return
 				}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), s.acceptStreamTimeout)
 			defer cancel()
 			st, err := conn.AcceptStream(ctx)
 			if err != nil {
