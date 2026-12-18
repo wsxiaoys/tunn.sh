@@ -450,7 +450,7 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    if (path === "/app/feedback") {
+    if (path === "/feedback") {
       if (request.method !== "POST") {
         return new Response("method not allowed\n", { status: 405 });
       }
@@ -461,30 +461,22 @@ export default {
       return new Response("method not allowed\n", { status: 405 });
     }
 
-    // Serve the app HTML for / and /app; client JS reads location.hash (#t=...)
+    // Serve the app HTML at /; client JS reads location.hash (#t=...)
     // to show the pairing banner without ever sending the pairing secret to the
     // server.
-    if (path === "/" || path === "/app" || path === "/app/") {
-      const assetReq = new Request(new URL("/app/index.html", url.origin), request);
+    if (path === "/") {
+      const assetReq = new Request(new URL("/index.html", url.origin), request);
       const resp = await env.ASSETS.fetch(assetReq);
       return withHeaders(resp, "text/html; charset=utf-8");
     }
 
-    if (path === "/app/privacy-policy" || path === "/app/privacy-policy/") {
+    if (path === "/privacy-policy" || path === "/privacy-policy/") {
       const assetReq = new Request(
-        new URL("/app/privacy-policy.html", url.origin),
+        new URL("/privacy-policy.html", url.origin),
         request,
       );
       const resp = await env.ASSETS.fetch(assetReq);
       return withHeaders(resp, "text/html; charset=utf-8");
-    }
-
-    if (path.startsWith("/app/")) {
-      const resp = await env.ASSETS.fetch(request);
-      if (resp.status === 404) {
-        return new Response("not found\n", { status: 404 });
-      }
-      return withHeaders(resp);
     }
 
     if (path === "/.well-known/apple-app-site-association") {
@@ -492,7 +484,7 @@ export default {
       if (!teamId) {
         return new Response("not found\n", { status: 404 });
       }
-      const body = `{"applinks":{"details":[{"appIDs":[${JSON.stringify(`${teamId}.sh.tunn.ios-app`)}],"components":[{"\\/":"\\/app*"}]}]}}`;
+      const body = `{"applinks":{"details":[{"appIDs":[${JSON.stringify(`${teamId}.sh.tunn.ios-app`)}],"components":[{"\\/":"\\/*"}]}]}}`;
       return withHeaders(
         new Response(request.method === "HEAD" ? null : body, {
           status: 200,
@@ -529,6 +521,14 @@ export default {
       );
     }
 
-    return new Response("not found\n", { status: 404 });
+    if (path === "/.well-known" || path.startsWith("/.well-known/")) {
+      return new Response("not found\n", { status: 404 });
+    }
+
+    const resp = await env.ASSETS.fetch(request);
+    if (resp.status === 404) {
+      return new Response("not found\n", { status: 404 });
+    }
+    return withHeaders(resp);
   },
 };

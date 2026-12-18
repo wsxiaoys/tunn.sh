@@ -764,7 +764,7 @@ func TestPreview(t *testing.T) {
 		fmt.Println(v.render())
 	}
 	big := send(m, tea.WindowSizeMsg{Width: 100, Height: 40})
-	big = big.WithPairing(pair.New(), func(s string) string { return "https://tunn.sh/app#t=" + s }).WithBrowser(true)
+	big = big.WithPairing(pair.New(), func(s string) string { return "https://app.tunn.sh/#t=" + s }).WithBrowser(true)
 	fmt.Println(send(big, keyPress("2"), keyPress("a")).render())
 	fmt.Println(send(big, keyPress("2"), keyPress("a"), keyPress("down"), keyPress("enter")).render())
 }
@@ -844,7 +844,7 @@ func TestPairBrowser(t *testing.T) {
 // The pairing QR code is shown whole or not at all: a clipped code doesn't scan.
 func TestPairQRWhole(t *testing.T) {
 	t.Parallel()
-	link := func(s string) string { return "https://tunn.sh/app#t=" + s }
+	link := func(s string) string { return "https://app.tunn.sh/#t=" + s }
 	rows := lipgloss.Height(qrBlock(link("L5UHzfIr7sIRU3CcG7dkYQ")))
 	for _, h := range []int{26, 40} {
 		m, _ := newTestModel(t, 100, h)

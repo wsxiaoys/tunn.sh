@@ -230,7 +230,7 @@ web-app-dev:
 	@if [ -x web/app/node_modules/.bin/wrangler ]; then \
 		cd web/app && npx wrangler dev; \
 	else \
-		echo "Preview: http://127.0.0.1:8787/app/  (pair: http://127.0.0.1:8787/app/#t=demo)"; \
+		echo "Preview: http://127.0.0.1:8787/  (pair: http://127.0.0.1:8787/#t=demo)"; \
 		python3 -m http.server 8787 --bind 127.0.0.1 --directory web/app/public; \
 	fi
 

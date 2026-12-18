@@ -17,7 +17,7 @@ func TestPairLink(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := s.PairLink("s3cret")
-		const want = "https://tunn.sh/app#t=s3cret"
+		const want = "https://app.tunn.sh/#t=s3cret"
 		if got != want {
 			t.Fatalf("PairLink = %q, want %q", got, want)
 		}
@@ -39,6 +39,9 @@ func TestPairLink(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := s.PairLink("s3cret")
+		if !strings.HasPrefix(got, "https://app.tunn.sh/#") {
+			t.Fatalf("PairLink = %q, want prefix %q", got, "https://app.tunn.sh/#")
+		}
 		const wantFrag = "relay=wss%3A%2F%2Frelay.example"
 		if !strings.Contains(got, wantFrag) {
 			t.Fatalf("PairLink = %q, want substring %q", got, wantFrag)

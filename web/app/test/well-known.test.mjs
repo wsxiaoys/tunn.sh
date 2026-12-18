@@ -18,7 +18,7 @@ function makeEnv(overrides = {}) {
 describe("/.well-known association files", () => {
   it("serves exact AASA bytes and headers when TUNN_ASC_TEAM_ID is set", async () => {
     const resp = await worker.fetch(
-      new Request("https://tunn.sh/.well-known/apple-app-site-association", {
+      new Request("https://app.tunn.sh/.well-known/apple-app-site-association", {
         method: "GET",
       }),
       makeEnv({ TUNN_ASC_TEAM_ID: "TEAMID1234" }),
@@ -30,13 +30,13 @@ describe("/.well-known association files", () => {
     assert.equal(resp.headers.get("X-Content-Type-Options"), "nosniff");
     assert.equal(
       await resp.text(),
-      '{"applinks":{"details":[{"appIDs":["TEAMID1234.sh.tunn.ios-app"],"components":[{"\\/":"\\/app*"}]}]}}',
+      '{"applinks":{"details":[{"appIDs":["TEAMID1234.sh.tunn.ios-app"],"components":[{"\\/":"\\/*"}]}]}}',
     );
   });
 
   it("serves exact assetlinks.json bytes for a single fingerprint", async () => {
     const resp = await worker.fetch(
-      new Request("https://tunn.sh/.well-known/assetlinks.json", {
+      new Request("https://app.tunn.sh/.well-known/assetlinks.json", {
         method: "GET",
       }),
       makeEnv({ TUNN_ANDROID_CERT_SHA256: "AA:BB" }),
@@ -54,7 +54,7 @@ describe("/.well-known association files", () => {
 
   it("serves exact assetlinks.json bytes for comma-separated fingerprints trimmed", async () => {
     const resp = await worker.fetch(
-      new Request("https://tunn.sh/.well-known/assetlinks.json", {
+      new Request("https://app.tunn.sh/.well-known/assetlinks.json", {
         method: "GET",
       }),
       makeEnv({ TUNN_ANDROID_CERT_SHA256: "aa, bb" }),
@@ -70,7 +70,7 @@ describe("/.well-known association files", () => {
 
   it("returns 404 when bindings are unset", async () => {
     const aasa = await worker.fetch(
-      new Request("https://tunn.sh/.well-known/apple-app-site-association", {
+      new Request("https://app.tunn.sh/.well-known/apple-app-site-association", {
         method: "GET",
       }),
       makeEnv(),
@@ -78,7 +78,7 @@ describe("/.well-known association files", () => {
     assert.equal(aasa.status, 404);
 
     const assetlinks = await worker.fetch(
-      new Request("https://tunn.sh/.well-known/assetlinks.json", {
+      new Request("https://app.tunn.sh/.well-known/assetlinks.json", {
         method: "GET",
       }),
       makeEnv(),
@@ -94,7 +94,7 @@ describe("/.well-known association files", () => {
 
     for (const pathname of ["/.well-known", "/.well-known/other.json"]) {
       const resp = await worker.fetch(
-        new Request(`https://tunn.sh${pathname}`, { method: "GET" }),
+        new Request(`https://app.tunn.sh${pathname}`, { method: "GET" }),
         env,
       );
       assert.equal(resp.status, 404);
@@ -108,7 +108,7 @@ describe("/.well-known association files", () => {
     });
 
     const aasa = await worker.fetch(
-      new Request("https://tunn.sh/.well-known/apple-app-site-association", {
+      new Request("https://app.tunn.sh/.well-known/apple-app-site-association", {
         method: "HEAD",
       }),
       env,
@@ -119,7 +119,7 @@ describe("/.well-known association files", () => {
     assert.equal(await aasa.text(), "");
 
     const assetlinks = await worker.fetch(
-      new Request("https://tunn.sh/.well-known/assetlinks.json", {
+      new Request("https://app.tunn.sh/.well-known/assetlinks.json", {
         method: "HEAD",
       }),
       env,
@@ -130,7 +130,7 @@ describe("/.well-known association files", () => {
     assert.equal(await assetlinks.text(), "");
 
     const unset = await worker.fetch(
-      new Request("https://tunn.sh/.well-known/apple-app-site-association", {
+      new Request("https://app.tunn.sh/.well-known/apple-app-site-association", {
         method: "HEAD",
       }),
       makeEnv(),

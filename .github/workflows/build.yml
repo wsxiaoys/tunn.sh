@@ -393,8 +393,8 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/app/package-lock.json
-      - name: syntax check public/app/app.js
-        run: node --check public/app/app.js
+      - name: syntax check public/app.js
+        run: node --check public/app.js
       - name: web app unit tests
         run: npm test
       - name: install web app dependencies
