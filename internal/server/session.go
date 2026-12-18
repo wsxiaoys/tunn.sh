@@ -216,9 +216,6 @@ func (s *Server) writeHelp(w io.Writer) {
 		{"ssh <name>.tunn '<cmd>'", "run a command; scp/sftp/rsync work too"},
 		{"ssh -N -L <port>:127.0.0.1:<port> <name>.tunn", "forward a node's loopback port to your machine"},
 	}
-	if s.rigUpstream != nil {
-		lines = append(lines, [2]string{c + " rig ...", "manage rigs (run `" + c + " rig --help` for usage)"})
-	}
 	for _, l := range lines {
 		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
 	}

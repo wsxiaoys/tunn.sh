@@ -299,15 +299,15 @@ func TestRigSSHConfigured(t *testing.T) {
 	}
 	unknownSigner, _ := mintSigner(t)
 
-	// Help lists rig when configured.
+	// Help omits rig even when configured (kept hidden until mature).
 	{
 		cl := dialSSH(t, addr, sshSigner)
 		out, errOut, code := runSSH(t, cl, "help")
 		if code != 0 || errOut != "" {
 			t.Fatalf("help = (%d, %q, %q), want exit 0", code, out, errOut)
 		}
-		if !strings.Contains(out, "rig --help") {
-			t.Errorf("help when configured missing rig pointer:\n%s", out)
+		if strings.Contains(out, " rig ") {
+			t.Errorf("help when configured should omit rig, got:\n%s", out)
 		}
 	}
 
