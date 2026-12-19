@@ -1,0 +1,438 @@
+package exitdial
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/exit"
+	"tunn.sh/internal/naming"
+)
+
+// NodeEntry names one room node and pins its inner SSH host key (an
+// authorized_keys line). HostKey is required: a node without a pinned key is
+// not routed, since the relay's answer alone must not decide who the node is.
+type NodeEntry struct {
+	Name    string `json:"name"`
+	HostKey string `json:"host_key"`
+}
+
+// NodeDialer reaches one node's inner sshd. Dial returns a connected SSH client
+// plus a release func that tears down the dialer's own machinery (the link dial
+// session feeding the client); closing the client alone would leave it alive.
+type NodeDialer interface {
+	Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (client *ssh.Client, release func(), err error)
+}
+
+// NodeErrorKind categorizes failures returned by NodePool.DialNode so callers
+// (e.g. SOCKS5 reply codes) can map them without string matching.
+type NodeErrorKind int
+
+const (
+	NodeErrUnknown NodeErrorKind = iota + 1
+	NodeErrNoHostKey
+	NodeErrDial
+	NodeErrReplaced
+	NodeErrChannel
+)
+
+// NodeError is a structured error returned by NodePool.DialNode.
+type NodeError struct {
+	Kind NodeErrorKind
+	Node string
+	Port string
+	Err  error
+}
+
+func (e *NodeError) Error() string {
+	switch e.Kind {
+	case NodeErrUnknown:
+		return fmt.Sprintf("unknown node %q", e.Node)
+	case NodeErrNoHostKey:
+		return fmt.Sprintf("node %q has no pinned host key", e.Node)
+	case NodeErrReplaced:
+		return fmt.Sprintf("node %s changed while dialing", e.Node)
+	case NodeErrChannel:
+		return fmt.Sprintf("node %s port %s: %v", e.Node, e.Port, e.Err)
+	default:
+		return fmt.Sprintf("node %s: %v", e.Node, e.Err)
+	}
+}
+
+func (e *NodeError) Unwrap() error { return e.Err }
+
+// NodeKey normalizes a node name (with or without a trailing ".tunn" or ".")
+// into the canonical map key used by NodePool.
+func NodeKey(name string) string {
+	k := strings.ToLower(strings.TrimRight(strings.TrimSpace(name), "."))
+	k = strings.TrimSuffix(k, naming.TargetSuffix)
+	return strings.TrimSpace(k)
+}
+
+// NodePoolConfig configures a NodePool.
+type NodePoolConfig struct {
+	Dialer NodeDialer
+	// DialTimeout returns the timeout for a single node dial and SSH channel
+	// open. Optional; defaults to DefaultNodeDialTimeout (15s).
+	DialTimeout func() time.Duration
+	// DialChannel overrides opening a direct-tcpip channel on a pooled SSH
+	// client. Optional; defaults to DialSSHChannel (cl.DialContext with a
+	// bounded timeout). Exposed for unit testing.
+	DialChannel func(ctx context.Context, cl *ssh.Client, port string, timeout time.Duration) (net.Conn, error)
+}
+
+// NodePool manages one pooled *ssh.Client per room node, serializing concurrent
+// dials for the same node without holding a mutex across network I/O. Calling
+// Reset, Close, or UpdateNodes immediately cancels any in-flight dials rather
+// than blocking behind a stalled 15s network dial.
+type NodePool struct {
+	dialer      NodeDialer
+	dialTimeout func() time.Duration
+	dialChannel func(ctx context.Context, cl *ssh.Client, port string, timeout time.Duration) (net.Conn, error)
+
+	mu    sync.Mutex
+	nodes map[string]*nodeState
+}
+
+// NewNodePool creates an empty NodePool.
+func NewNodePool(cfg NodePoolConfig) *NodePool {
+	dialCh := cfg.DialChannel
+	if dialCh == nil {
+		dialCh = DialSSHChannel
+	}
+	return &NodePool{
+		dialer:      cfg.Dialer,
+		dialTimeout: cfg.DialTimeout,
+		dialChannel: dialCh,
+		nodes:       map[string]*nodeState{},
+	}
+}
+
+func (p *NodePool) timeout() time.Duration {
+	if p.dialTimeout != nil {
+		if d := p.dialTimeout(); d > 0 {
+			return d
+		}
+	}
+	return DefaultNodeDialTimeout
+}
+
+// DialSSHChannel opens a direct-tcpip channel to 127.0.0.1:<port> on cl using
+// cl.DialContext bounded by timeout (and ctx), so a half-open mobile SSH
+// connection cannot wedge callers indefinitely.
+func DialSSHChannel(ctx context.Context, cl *ssh.Client, port string, timeout time.Duration) (net.Conn, error) {
+	if timeout <= 0 {
+		timeout = DefaultNodeDialTimeout
+	}
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return cl.DialContext(dctx, "tcp", net.JoinHostPort("127.0.0.1", port))
+}
+
+// UpdateNodes replaces the node map atomically. A node that is removed, or
+// whose host key changed, has its pooled SSH client closed and any in-flight
+// dial cancelled immediately without blocking; a node that keeps its host key
+// keeps its pool.
+func (p *NodePool) UpdateNodes(nodes []NodeEntry) {
+	next := make(map[string]*nodeState, len(nodes))
+	p.mu.Lock()
+	prev := p.nodes
+	for _, e := range nodes {
+		key := NodeKey(e.Name)
+		if key == "" {
+			continue
+		}
+		if old := prev[key]; old != nil && old.hostKey == e.HostKey {
+			next[key] = old
+			continue
+		}
+		next[key] = newNodeState(e)
+	}
+	p.nodes = next
+	p.mu.Unlock()
+
+	for key, old := range prev {
+		if next[key] != old {
+			old.close()
+		}
+	}
+}
+
+// SyncExit clears exitClient's selected exit node if it is no longer present in
+// the pool, lost its pinned host key, or rotated its host key.
+func (p *NodePool) SyncExit(exitClient *exit.Client) {
+	if exitClient == nil {
+		return
+	}
+	sel := exitClient.SelectedNode()
+	if sel.Name == "" {
+		return
+	}
+	entry, pub, ok := p.Lookup(sel.Name)
+	if !ok || pub == nil || strings.TrimSpace(entry.HostKey) == "" || entry.HostKey != sel.HostKey {
+		exitClient.ClearIfSelected(sel)
+	}
+}
+
+// Lookup returns the current NodeEntry and parsed public key for name.
+func (p *NodePool) Lookup(name string) (NodeEntry, ssh.PublicKey, bool) {
+	key := NodeKey(name)
+	if key == "" {
+		return NodeEntry{}, nil, false
+	}
+	p.mu.Lock()
+	ns := p.nodes[key]
+	p.mu.Unlock()
+	if ns == nil {
+		return NodeEntry{}, nil, false
+	}
+	return ns.entry, ns.pub, true
+}
+
+func (p *NodePool) isCurrent(key string, ns *nodeState) bool {
+	p.mu.Lock()
+	cur := p.nodes[key]
+	p.mu.Unlock()
+	return cur == ns
+}
+
+// Reset cancels all in-flight node dials and closes all pooled SSH clients
+// without blocking on network I/O, while keeping the registered node entries.
+func (p *NodePool) Reset() {
+	p.mu.Lock()
+	states := make([]*nodeState, 0, len(p.nodes))
+	for _, ns := range p.nodes {
+		states = append(states, ns)
+	}
+	p.mu.Unlock()
+	for _, ns := range states {
+		ns.reset()
+	}
+}
+
+// Close cancels all in-flight node dials, closes all pooled SSH clients, and
+// clears the node map without blocking on network I/O.
+func (p *NodePool) Close() {
+	p.mu.Lock()
+	prev := p.nodes
+	p.nodes = nil
+	p.mu.Unlock()
+	for _, ns := range prev {
+		ns.close()
+	}
+}
+
+// DialNode returns a direct-tcpip stream to 127.0.0.1:<port> on the named node,
+// reusing or establishing that node's pooled SSH client.
+func (p *NodePool) DialNode(ctx context.Context, node, port string) (net.Conn, error) {
+	key := NodeKey(node)
+	p.mu.Lock()
+	ns := p.nodes[key]
+	p.mu.Unlock()
+	if ns == nil {
+		return nil, &NodeError{Kind: NodeErrUnknown, Node: node}
+	}
+	if ns.pub == nil {
+		return nil, &NodeError{Kind: NodeErrNoHostKey, Node: ns.entry.Name}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, &NodeError{Kind: NodeErrDial, Node: ns.entry.Name, Err: err}
+	}
+
+	timeout := p.timeout()
+
+	// Fast path: reuse an already-pooled SSH client concurrently.
+	if cl := ns.current(); cl != nil {
+		if conn, err := p.dialChannel(ctx, cl, port, timeout); err == nil {
+			return conn, nil
+		}
+		ns.drop(cl)
+	}
+
+	// Slow path: serialize per-node SSH dials without holding ns.mu across
+	// network I/O, so Reset/Close/UpdateNodes can cancel in-flight dials
+	// immediately.
+	for {
+		ns.mu.Lock()
+		if ns.closed {
+			ns.mu.Unlock()
+			return nil, &NodeError{
+				Kind: NodeErrReplaced,
+				Node: ns.entry.Name,
+				Err:  errors.New("node reset or replaced during dial"),
+			}
+		}
+		if cl := ns.client; cl != nil {
+			ns.mu.Unlock()
+			conn, err := p.dialChannel(ctx, cl, port, timeout)
+			if err == nil {
+				return conn, nil
+			}
+			ns.drop(cl)
+			return nil, &NodeError{Kind: NodeErrChannel, Node: ns.entry.Name, Port: port, Err: err}
+		}
+		if ns.dialing {
+			done := ns.dialDone
+			ns.mu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return nil, &NodeError{Kind: NodeErrDial, Node: ns.entry.Name, Err: ctx.Err()}
+			}
+		}
+
+		// We are the single in-flight dialer for this node.
+		gen := ns.gen
+		dctx, cancel := context.WithTimeout(ctx, timeout)
+		done := make(chan struct{})
+		ns.dialing = true
+		ns.dialDone = done
+		ns.dialCancel = cancel
+		ns.mu.Unlock()
+
+		cl, release, err := p.dialer.Dial(dctx, ns.entry.Name, ns.pub)
+		cancel()
+
+		if err != nil {
+			ns.mu.Lock()
+			ns.dialing = false
+			ns.dialCancel = nil
+			close(done)
+			ns.dialDone = nil
+			ns.mu.Unlock()
+			return nil, &NodeError{Kind: NodeErrDial, Node: ns.entry.Name, Err: err}
+		}
+
+		stale := !p.isCurrent(key, ns)
+		ns.mu.Lock()
+		if stale || ns.closed || ns.gen != gen {
+			ns.dialing = false
+			ns.dialCancel = nil
+			close(done)
+			ns.dialDone = nil
+			ns.mu.Unlock()
+			_ = cl.Close()
+			if release != nil {
+				release()
+			}
+			return nil, &NodeError{
+				Kind: NodeErrReplaced,
+				Node: ns.entry.Name,
+				Err:  errors.New("node reset or replaced during dial"),
+			}
+		}
+		ns.client = cl
+		ns.release = release
+		ns.dialing = false
+		ns.dialCancel = nil
+		close(done)
+		ns.dialDone = nil
+		ns.mu.Unlock()
+
+		conn, err := p.dialChannel(ctx, cl, port, timeout)
+		if err != nil {
+			ns.drop(cl)
+			return nil, &NodeError{Kind: NodeErrChannel, Node: ns.entry.Name, Port: port, Err: err}
+		}
+		return conn, nil
+	}
+}
+
+type nodeState struct {
+	entry   NodeEntry
+	hostKey string
+	pub     ssh.PublicKey
+
+	mu         sync.Mutex
+	client     *ssh.Client
+	release    func()
+	gen        uint64
+	closed     bool
+	dialing    bool
+	dialDone   chan struct{}
+	dialCancel context.CancelFunc
+}
+
+func newNodeState(e NodeEntry) *nodeState {
+	ns := &nodeState{
+		entry:   e,
+		hostKey: e.HostKey,
+	}
+	if strings.TrimSpace(e.HostKey) != "" {
+		if pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(e.HostKey)); err == nil {
+			ns.pub = pub
+		}
+	}
+	return ns
+}
+
+func (ns *nodeState) current() *ssh.Client {
+	ns.mu.Lock()
+	cl := ns.client
+	ns.mu.Unlock()
+	return cl
+}
+
+func (ns *nodeState) drop(cl *ssh.Client) {
+	ns.mu.Lock()
+	var rel func()
+	if ns.client == cl {
+		ns.client = nil
+		rel = ns.release
+		ns.release = nil
+	} else {
+		cl = nil
+	}
+	ns.mu.Unlock()
+
+	if rel != nil {
+		rel()
+	}
+	if cl != nil {
+		_ = cl.Close()
+	}
+}
+
+// reset bumps the generation, immediately cancels any in-flight dial, and
+// closes any pooled SSH client without holding ns.mu across I/O. Subsequent
+// dials on this nodeState remain allowed (e.g. after a network roam).
+func (ns *nodeState) reset() {
+	ns.teardown(false)
+}
+
+// close permanently tombstones this nodeState (used on eviction by UpdateNodes
+// or pool Close) in addition to cancelling any in-flight dial and closing any
+// pooled SSH client.
+func (ns *nodeState) close() {
+	ns.teardown(true)
+}
+
+func (ns *nodeState) teardown(markClosed bool) {
+	ns.mu.Lock()
+	if markClosed {
+		ns.closed = true
+	}
+	ns.gen++
+	cl, rel := ns.client, ns.release
+	ns.client, ns.release = nil, nil
+	cancel := ns.dialCancel
+	ns.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if rel != nil {
+		rel()
+	}
+	if cl != nil {
+		_ = cl.Close()
+	}
+}

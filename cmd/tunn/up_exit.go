@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/netip"
 	"os"
 	"os/exec"
 	"runtime"
@@ -17,6 +16,7 @@ import (
 
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/cli"
+	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/netmon"
@@ -61,75 +61,13 @@ type exitStatus struct {
 	NodesFetchError string         `json:"nodes_fetch_error,omitempty"`
 }
 
-// exitConnSession wraps an authenticated *exit.Session and its owning
-// *dial.ExitConn so Close tears down both the session and underlying UDP/QUIC
-// transports cleanly.
-type exitConnSession struct {
-	sess        *exit.Session
-	ec          *dial.ExitConn
-	releaseRoam func()
-}
-
-func (w *exitConnSession) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
-	return w.sess.DialTCP(ctx, host, port)
-}
-
-func (w *exitConnSession) OpenUDPSession() (exit.ExitUDPSession, error) {
-	return w.sess.OpenUDP()
-}
-
-func netAddrIP(addr net.Addr) netip.Addr {
-	if addr == nil {
-		return netip.Addr{}
-	}
-	switch a := addr.(type) {
-	case *net.UDPAddr:
-		if a != nil && a.Zone == "" {
-			if ip, ok := netip.AddrFromSlice(a.IP); ok {
-				return ip.Unmap()
-			}
-		}
-	case *net.TCPAddr:
-		if a != nil && a.Zone == "" {
-			if ip, ok := netip.AddrFromSlice(a.IP); ok {
-				return ip.Unmap()
-			}
-		}
-	default:
-		if host, _, err := net.SplitHostPort(addr.String()); err == nil {
-			if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
-				return ip.Unmap()
-			}
-		}
-	}
-	return netip.Addr{}
-}
-
-func (w *exitConnSession) RemoteIP() netip.Addr {
-	if w == nil || w.ec == nil || w.ec.Conn == nil {
-		return netip.Addr{}
-	}
-	return netAddrIP(w.ec.Conn.RemoteAddr())
-}
-
-func (w *exitConnSession) Close() error {
-	serr := w.sess.Close()
-	cerr := w.ec.Close()
-	if w.releaseRoam != nil {
-		w.releaseRoam()
-	}
-	if serr != nil {
-		return serr
-	}
-	return cerr
-}
-
 func defaultExitListenAddr(port int) string {
 	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 }
 
 // defaultUpExitDial builds the production exit.DialFunc using
-// dial.DialExitQUIC and exit.DialSession with desktop SSH signer discovery.
+// exitdial.DialExit (dial.DialExitQUIC + exit.DialSession) with desktop SSH
+// signer discovery and netmon-driven QUIC auto-migration.
 func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
@@ -139,68 +77,48 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 	}
 	signerSource := newDesktopExitSignerSource(relay)
 	return func(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
-		target := strings.TrimSpace(node.Name)
-		if target == "" {
-			return exit.DialResult{}, exit.ErrNoExitNode
-		}
-		if !strings.HasSuffix(strings.ToLower(target), ".tunn") {
-			target += ".tunn"
-		}
 		sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
 		if len(sshCmd) == 0 {
 			sshCmd = []string{"ssh"}
 		}
-		dcfg := dial.Config{
-			Relay:  relay,
-			Target: target,
-			Port:   "22",
-			Log:    logw,
-			RelayTransport: cli.NewTransport(cli.TransportConfig{
-				Relay:  relay,
-				Target: target,
-				Port:   "22",
-				SSH:    sshCmd,
-			}),
-		}
-		device.ApplyDialEnv(&dcfg, env.CacheDir(), env.StateDir())
-		ec, err := dial.DialExitQUIC(ctx, dcfg)
-		if err != nil {
-			// When all direct / direct-wan QUIC candidates fail (noPathError),
-			// surface ErrUDPBlocked so exit.Client reports StatusUDPBlocked
-			// ("UDP blocked").
-			if strings.Contains(err.Error(), "no path to ") {
-				return exit.DialResult{}, fmt.Errorf("%w: %v", exit.ErrUDPBlocked, err)
-			}
-			return exit.DialResult{}, err
-		}
-		sess, err := exit.DialSession(ctx, ec.Conn, nil, signerSource)
-		if err != nil {
-			_ = ec.Close()
-			return exit.DialResult{}, err
-		}
-		sess.SetPathKind(ec.PathKind)
-		var releaseRoam func()
-		if ec.PathKind == "direct" || ec.PathKind == "direct-wan" {
-			var roamCh <-chan netmon.Change
-			roamCh, releaseRoam = netmon.Subscribe(ec.Conn.Context())
-			ec.StartAutoMigrate(ec.Conn.Context(), dial.ExitMigrateConfig{
-				RoamCh:          roamCh,
-				CloseOnRoamFail: true,
-				EnablePortHop:   env.Bool("TUNN_EXIT_PORT_HOP", true),
-				OnMigrated: func(probeRTT time.Duration) {
-					sess.SetPathKind(ec.PathKind)
-					fmt.Fprintf(logw, "tunn up: exit QUIC migrated in %s (%s)\n", probeRTT.Round(time.Millisecond), ec.PathKind)
-				},
-				OnFailed: func(err error) {
-					fmt.Fprintf(logw, "tunn up: exit QUIC roam migrate failed (closing for redial): %v\n", err)
-				},
-			})
-		}
-		return exit.DialResult{
-			Session:  &exitConnSession{sess: sess, ec: ec, releaseRoam: releaseRoam},
-			PathKind: ec.PathKind,
-			RemoteIP: netAddrIP(ec.Conn.RemoteAddr()),
-		}, nil
+		return exitdial.DialExit(ctx, exitdial.ExitDialConfig{
+			BuildDialConfig: func(_ context.Context, target string) dial.Config {
+				dcfg := dial.Config{
+					Relay:  relay,
+					Target: target,
+					Port:   "22",
+					Log:    logw,
+					RelayTransport: cli.NewTransport(cli.TransportConfig{
+						Relay:  relay,
+						Target: target,
+						Port:   "22",
+						SSH:    sshCmd,
+					}),
+				}
+				device.ApplyDialEnv(&dcfg, env.CacheDir(), env.StateDir())
+				return dcfg
+			},
+			SignerSource: signerSource,
+			OnConnected: func(ec *dial.ExitConn, sess *exit.Session) func() {
+				if ec.PathKind != "direct" && ec.PathKind != "direct-wan" {
+					return nil
+				}
+				roamCh, releaseRoam := netmon.Subscribe(ec.Conn.Context())
+				ec.StartAutoMigrate(ec.Conn.Context(), dial.ExitMigrateConfig{
+					RoamCh:          roamCh,
+					CloseOnRoamFail: true,
+					EnablePortHop:   env.Bool("TUNN_EXIT_PORT_HOP", true),
+					OnMigrated: func(probeRTT time.Duration) {
+						sess.SetPathKind(ec.PathKind)
+						fmt.Fprintf(logw, "tunn up: exit QUIC migrated in %s (%s)\n", probeRTT.Round(time.Millisecond), ec.PathKind)
+					},
+					OnFailed: func(err error) {
+						fmt.Fprintf(logw, "tunn up: exit QUIC roam migrate failed (closing for redial): %v\n", err)
+					},
+				})
+				return releaseRoam
+			},
+		}, node)
 	}
 }
 
