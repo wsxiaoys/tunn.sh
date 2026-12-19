@@ -49,40 +49,33 @@ func (s *Server) wakeWaitTimeout() time.Duration {
 	return defaultWakeTimeout
 }
 
-// wakeOffline resolves host for callerKey. When Mesh.Resolve fails with
-// mesh.ErrOffline and the target node has a non-empty Upstream configured in
-// s.execUpstreams, it wakes the node via a deduplicated signed POST /v1/exec
-// ("touch", <node_name>) and waits for it to attach before re-resolving.
-// All other errors (including authorization failures, unknown nodes, and nodes
-// without a configured upstream) are returned unchanged.
-func (s *Server) wakeOffline(ctx context.Context, callerKey, host string) (*mesh.Target, error) {
+// wakeIfOffline wakes the node named by host when it has a configured Upstream
+// in s.execUpstreams and waits for it to attach, returning nil on success. When
+// waking is not configured for the node (or the upstream answers 501 Not
+// Implemented), offlineErr is returned unchanged. Any other wake failure
+// (timeout, 4xx/5xx body, or caller cancellation) is returned directly.
+func (s *Server) wakeIfOffline(ctx context.Context, callerKey, host string, offlineErr error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	t, err := s.Mesh.Resolve(callerKey, host)
-	if err == nil || !errors.Is(err, mesh.ErrOffline) {
-		return t, err
-	}
-	offlineErr := err
-
 	if len(s.execUpstreams) == 0 || s.execClient == nil {
-		return nil, offlineErr
+		return offlineErr
 	}
 	nodeName, err := mesh.ParseTarget(host)
 	if err != nil {
-		return nil, offlineErr
+		return offlineErr
 	}
 	res, ok, err := s.Mesh.Store.Lookup(callerKey)
 	if err != nil || !ok {
-		return nil, offlineErr
+		return offlineErr
 	}
 	nd, ok := res.Room.Node(nodeName)
 	if !ok || nd.Upstream == "" {
-		return nil, offlineErr
+		return offlineErr
 	}
 	upstreamURL, ok := s.execUpstreams[nd.Upstream]
 	if !ok {
-		return nil, offlineErr
+		return offlineErr
 	}
 
 	sfKey := res.Room.ID + "\x00" + nd.Name
@@ -91,14 +84,31 @@ func (s *Server) wakeOffline(ctx context.Context, callerKey, host string) (*mesh
 	})
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return ctx.Err()
 	case r := <-ch:
 		if r.Err != nil {
 			if errors.Is(r.Err, errWakeUnsupported) {
-				return nil, offlineErr
+				return offlineErr
 			}
-			return nil, r.Err
+			return r.Err
 		}
+	}
+	return nil
+}
+
+// wakeOffline resolves host for callerKey. When Mesh.Resolve fails with
+// mesh.ErrOffline and the target node has a non-empty Upstream configured in
+// s.execUpstreams, it wakes the node via a deduplicated signed POST /v1/exec
+// ("touch", <node_name>) and waits for it to attach before re-resolving.
+// All other errors (including authorization failures, unknown nodes, and nodes
+// without a configured upstream) are returned unchanged.
+func (s *Server) wakeOffline(ctx context.Context, callerKey, host string) (*mesh.Target, error) {
+	t, err := s.Mesh.Resolve(callerKey, host)
+	if err == nil || !errors.Is(err, mesh.ErrOffline) {
+		return t, err
+	}
+	if err := s.wakeIfOffline(ctx, callerKey, host, err); err != nil {
+		return nil, err
 	}
 	return s.Mesh.Resolve(callerKey, host)
 }

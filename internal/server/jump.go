@@ -86,13 +86,25 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 }
 
 // openTarget resolves host for key (waking an offline upstream-backed node
-// if configured) and opens a stream of kind to it.
+// if configured) and opens a stream of kind to it. If Open reports
+// mesh.ErrOffline (for example after an inter-edge splice hit a stale lease),
+// it attempts one wake, re-resolves, and re-opens once.
 func (s *Server) openTarget(ctx context.Context, key, host, kind string) (*mesh.Target, *mesh.Stream, error) {
 	t, err := s.wakeOffline(ctx, key, host)
 	if err != nil {
 		return nil, nil, err
 	}
 	st, err := s.Mesh.Open(t, kind)
+	if err != nil && errors.Is(err, mesh.ErrOffline) {
+		if werr := s.wakeIfOffline(ctx, key, host, err); werr != nil {
+			return nil, nil, werr
+		}
+		t, err = s.Mesh.Resolve(key, host)
+		if err != nil {
+			return nil, nil, err
+		}
+		st, err = s.Mesh.Open(t, kind)
+	}
 	return t, st, err
 }
 
