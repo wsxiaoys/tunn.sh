@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	tunSetExitTimeout = 15 * time.Second
+	tunSetExitTimeout  = 15 * time.Second
 	tunNodeDialTimeout = 15 * time.Second
 )
 

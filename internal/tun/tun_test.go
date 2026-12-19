@@ -88,10 +88,10 @@ func (p *pipeTUN) Write(bufs [][]byte, offset int) (int, error) {
 	return written, nil
 }
 
-func (p *pipeTUN) MTU() (int, error)          { return p.mtu, nil }
-func (p *pipeTUN) Name() (string, error)      { return "pipe-tun", nil }
-func (p *pipeTUN) Events() <-chan tun.Event   { return p.events }
-func (p *pipeTUN) BatchSize() int             { return 1 }
+func (p *pipeTUN) MTU() (int, error)        { return p.mtu, nil }
+func (p *pipeTUN) Name() (string, error)    { return "pipe-tun", nil }
+func (p *pipeTUN) Events() <-chan tun.Event { return p.events }
+func (p *pipeTUN) BatchSize() int           { return 1 }
 func (p *pipeTUN) Close() error {
 	p.closeOnce.Do(func() {
 		close(p.closed)
