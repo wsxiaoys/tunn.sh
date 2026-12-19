@@ -119,6 +119,7 @@ class BrowserWorkspaceController extends ChangeNotifier
   bool _storageLoaded = false;
   bool _exitPendingSync = false;
   bool _vpnRunning = false;
+  bool _vpnConnected = false;
   bool _vpnTransitionInFlight = false;
   String? _selectedExitHostKey;
   bool _disposed = false;
@@ -1005,6 +1006,7 @@ class BrowserWorkspaceController extends ChangeNotifier
     }
     proxyState.setVpnProfileInstalled(snapshot.profileInstalled);
     _vpnRunning = snapshot.status.isActive;
+    _vpnConnected = snapshot.status == SystemVpnStatus.connected;
     if (snapshot.status.isActive &&
         snapshot.exitNodeName != null &&
         proxyState.exitNodeName == null) {
@@ -1021,7 +1023,7 @@ class BrowserWorkspaceController extends ChangeNotifier
         status: resolved,
       );
     }
-    if (snapshot.status.isActive &&
+    if (_vpnConnected &&
         (proxyState.vpnModeEnabled ||
             tabState.effectiveRewriteHostOrigins.isNotEmpty)) {
       unawaited(
@@ -1040,7 +1042,9 @@ class BrowserWorkspaceController extends ChangeNotifier
       proxyState.setVpnProfileInstalled(true);
     }
     final wasRunning = _vpnRunning;
+    final wasConnected = _vpnConnected;
     _vpnRunning = snapshot.status.isActive;
+    _vpnConnected = snapshot.status == SystemVpnStatus.connected;
 
     if ((snapshot.status == SystemVpnStatus.disconnected ||
             snapshot.status == SystemVpnStatus.invalid) &&
@@ -1061,7 +1065,7 @@ class BrowserWorkspaceController extends ChangeNotifier
 
     if (snapshot.status == SystemVpnStatus.connected) {
       proxyState.setVpnLastError(null);
-      if (!wasRunning && proxyState.vpnModeEnabled && _systemVpn != null) {
+      if (!wasConnected && proxyState.vpnModeEnabled && _systemVpn != null) {
         unawaited(
           _systemVpn
               .setRewriteHosts(tabState.effectiveRewriteHostOrigins)
@@ -1095,6 +1099,7 @@ class BrowserWorkspaceController extends ChangeNotifier
     );
     _vpnTransitionInFlight = true;
     try {
+      final startingFresh = !_vpnRunning;
       final SystemVpnSnapshot snapshot;
       if (_vpnRunning) {
         snapshot = await vpn.setExit(nodeName);
@@ -1117,6 +1122,14 @@ class BrowserWorkspaceController extends ChangeNotifier
         snapshot = await vpn.start(config);
       }
       _vpnRunning = snapshot.status.isActive;
+      _vpnConnected = snapshot.status == SystemVpnStatus.connected;
+      if (startingFresh && _vpnConnected) {
+        unawaited(
+          vpn
+              .setRewriteHosts(tabState.effectiveRewriteHostOrigins)
+              .catchError((_) {}),
+        );
+      }
       final resolved = snapshot.exitStatus.isNotEmpty
           ? BrowserExitStatus.fromBridgeStatus(
               snapshot.exitStatus,
@@ -1133,6 +1146,7 @@ class BrowserWorkspaceController extends ChangeNotifier
       return null;
     } catch (error) {
       _vpnRunning = false;
+      _vpnConnected = false;
       final applied = proxyState.completeExitState(
         generation: generation,
         nodeName: null,
@@ -1164,6 +1178,7 @@ class BrowserWorkspaceController extends ChangeNotifier
       } finally {
         _vpnTransitionInFlight = false;
         _vpnRunning = false;
+        _vpnConnected = false;
       }
     }
     _restoreSocksProxyOnTabs();
