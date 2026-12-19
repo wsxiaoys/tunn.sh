@@ -126,6 +126,9 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 	if libtunnCache != nil {
 		cache = libtunnCache
 	}
+	logw := appDebugLog.writerFor("tun")
+	applyTUNMemoryLimit(logw)
+
 	sess, err := tunsession.Start(tunsession.Config{
 		Device:          dev,
 		MTU:             mtu,
@@ -140,7 +143,7 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		UpstreamDNS:     upstreamDNS,
 		Cache:           cache,
 		SetExitTimeout:  tunSetExitTimeout,
-		Log:             appDebugLog.writerFor("tun"),
+		Log:             logw,
 		ProtectOverride: currentTunProtectCallback,
 		ExitDialFactory: tunExitDialFactory,
 		NodeDialFactory: tunNodeDialFactory,

@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import Network
 import NetworkExtension
+import os
 
 // MARK: - C FFI declarations matching cmd/libtunn/export.go
 
@@ -91,6 +92,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   // Traffic is terminated at L4 and re-originated over QUIC/TCP (never
   // forwarded as raw IP), so 4064 cuts utun syscalls and packet allocs by ~3x.
   private static let tunnelMTU: Int32 = 4064
+  private static let memLogIntervalSeconds: Int = 60
   private static let afSysControl: UInt16 = 2 // AF_SYS_CONTROL (<sys/sys_domain.h>)
   private static let sysprotoControl: Int32 = 2 // SYSPROTO_CONTROL (<sys/sys_domain.h>)
   private static let utunOptIfname: Int32 = 2 // UTUN_OPT_IFNAME (<net/if_utun.h>)
@@ -108,6 +110,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   private let workQueue = DispatchQueue(label: "sh.tunn.packet-tunnel.work")
   private var pathMonitor: NWPathMonitor?
+  private var memLogTimer: DispatchSourceTimer?
   private var tunID: String?
   private var activeLaunchID: String?
   private var lastBoundInterfaceIndex: UInt32 = 0
@@ -142,7 +145,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return
       }
 
-      TunnVpnShared.appendDebugLog("startTunnel exit=\(config.exitNode) policy=\(config.routePolicy)")
+      TunnVpnShared.appendDebugLog(
+        "startTunnel exit=\(config.exitNode) policy=\(config.routePolicy) \(Self.formatMemorySummary())"
+      )
 
       let settings = self.buildNetworkSettings()
       self.setTunnelNetworkSettings(settings) { [weak self] settingsError in
@@ -220,12 +225,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           _ = consumeCString(c_tunn_tun_set_default_interface(id, initialIfIndex))
         }
         self.startPathMonitor()
+        self.startMemLogTimer()
 
         let trimmedExit = config.exitNode.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedExit.isEmpty {
           let exitReply = consumeCString(c_tunn_tun_set_exit(id, trimmedExit))
           let exitDict = parseJSONDict(exitReply)
           if let errMsg = exitDict["error"] as? String, !errMsg.isEmpty {
+            self.stopMemLogTimer()
             self.stopPathMonitor()
             _ = consumeCString(c_tunn_tun_stop(id))
             self.tunID = nil
@@ -251,7 +258,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler()
         return
       }
-      TunnVpnShared.appendDebugLog("stopTunnel reason=\(Self.describeStopReason(reason)) (\(reason.rawValue))")
+      TunnVpnShared.appendDebugLog(
+        "stopTunnel reason=\(Self.describeStopReason(reason)) (\(reason.rawValue)) \(Self.formatMemorySummary())"
+      )
+      self.stopMemLogTimer()
       self.stopPathMonitor()
       if let id = self.tunID {
         _ = consumeCString(c_tunn_tun_stop(id))
@@ -266,12 +276,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   }
 
   override func sleep(completionHandler: @escaping () -> Void) {
-    TunnVpnShared.appendDebugLog("sleep")
+    TunnVpnShared.appendDebugLog("sleep \(Self.formatMemorySummary())")
     super.sleep(completionHandler: completionHandler)
   }
 
   override func wake() {
-    TunnVpnShared.appendDebugLog("wake")
+    TunnVpnShared.appendDebugLog("wake \(Self.formatMemorySummary())")
     super.wake()
   }
 
@@ -440,7 +450,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
     let ifIndex = Self.pickPhysicalInterfaceIndex(from: path)
     TunnVpnShared.appendDebugLog(
-      "pathUpdate status=\(path.status) ifIndex=\(ifIndex?.description ?? "nil") prev=\(lastBoundInterfaceIndex)"
+      "pathUpdate status=\(path.status) ifIndex=\(ifIndex?.description ?? "nil") prev=\(lastBoundInterfaceIndex) \(Self.formatMemorySummary())"
     )
     guard let ifIndex = ifIndex else {
       return
@@ -509,6 +519,66 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       }
     }
     return fallbackIdx
+  }
+
+  // MARK: - Memory watermark logging
+
+  private func startMemLogTimer() {
+    stopMemLogTimer()
+    let timer = DispatchSource.makeTimerSource(queue: workQueue)
+    timer.schedule(
+      deadline: .now() + .seconds(Self.memLogIntervalSeconds),
+      repeating: .seconds(Self.memLogIntervalSeconds),
+      leeway: .seconds(5)
+    )
+    timer.setEventHandler { [weak self] in
+      guard self?.tunID != nil else {
+        return
+      }
+      TunnVpnShared.appendDebugLog("mem \(Self.formatMemorySummary())")
+    }
+    memLogTimer = timer
+    timer.resume()
+  }
+
+  private func stopMemLogTimer() {
+    memLogTimer?.cancel()
+    memLogTimer = nil
+  }
+
+  private static func formatMemorySummary() -> String {
+    let physStr: String
+    if let physBytes = currentPhysicalFootprintBytes() {
+      physStr = String(format: "%.1fMiB", Double(physBytes) / 1_048_576.0)
+    } else {
+      physStr = "?"
+    }
+
+    let availBytes = os_proc_available_memory()
+    let availStr: String
+    if availBytes > 0 {
+      availStr = String(format: "%.1fMiB", Double(availBytes) / 1_048_576.0)
+    } else {
+      availStr = "?"
+    }
+
+    return "phys=\(physStr) avail=\(availStr)"
+  }
+
+  private static func currentPhysicalFootprintBytes() -> UInt64? {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(
+      MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size
+    )
+    let kr = withUnsafeMutablePointer(to: &info) { infoPtr in
+      infoPtr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+        task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+      }
+    }
+    guard kr == KERN_SUCCESS else {
+      return nil
+    }
+    return info.phys_footprint
   }
 
   // MARK: - Helpers
