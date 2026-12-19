@@ -236,11 +236,7 @@ func (r *runner) fastRedial(ctx, dctx context.Context) (net.Conn, bool, error) {
 		defer warmCancel()
 	}
 	if warmCh != nil && warm.local {
-		headStart := warmHeadStart
-		if r.cfg.HeadStart > 0 && r.cfg.HeadStart < headStart {
-			headStart = r.cfg.HeadStart
-		}
-		t := time.NewTimer(headStart)
+		t := time.NewTimer(r.warmHeadStart())
 		select {
 		case w := <-warmCh:
 			t.Stop()
