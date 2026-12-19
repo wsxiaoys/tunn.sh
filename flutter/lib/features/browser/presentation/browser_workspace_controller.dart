@@ -373,6 +373,7 @@ class BrowserWorkspaceController extends ChangeNotifier
   Future<void> stopSystemVpn() async {
     _exitPendingSync = false;
     _selectedExitHostKey = null;
+    proxyState.setVpnLastError(null);
     proxyState.clearExitSelection();
     if (_systemVpn != null) {
       await _stopVpnAndRestoreProxy();

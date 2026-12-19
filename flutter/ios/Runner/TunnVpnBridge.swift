@@ -19,6 +19,7 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
   private var lastRoutePolicy: String = ""
   private var lastError: String?
   private var stopRequested: Bool = false
+  private var statusGeneration: UInt64 = 0
 
   deinit {
     stopObservingStatus()
@@ -204,6 +205,7 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     let upstreamDNS = (args["upstreamDNS"] as? String) ?? ""
     let nodesJSON = Self.encodeNodesJSON(args["nodes"])
 
+    statusGeneration &+= 1
     stopRequested = false
     lastError = nil
     TunnVpnShared.clearLastError()
@@ -314,6 +316,7 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
   }
 
   private func handleStop(result: @escaping FlutterResult) {
+    statusGeneration &+= 1
     stopRequested = true
     lastError = nil
     TunnVpnShared.clearLastError()
@@ -322,7 +325,12 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
       self.activeManager = manager
       self.lastExitNode = nil
       self.lastExitStatus = ""
-      manager?.connection.stopVPNTunnel()
+      let status = manager?.connection.status ?? .invalid
+      if status == .disconnected || status == .invalid {
+        self.stopRequested = false
+      } else {
+        manager?.connection.stopVPNTunnel()
+      }
       result(nil)
     }
   }
@@ -512,6 +520,19 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
         if let active = self.activeManager?.connection, active !== connection {
           return
         }
+        self.statusGeneration &+= 1
+        let gen = self.statusGeneration
+        if connection.status == .connecting || connection.status == .reasserting {
+          self.stopRequested = false
+          self.lastError = nil
+          self.eventSink?(
+            self.snapshotMap(
+              status: connection.status,
+              profileInstalled: self.activeManager != nil
+            )
+          )
+          return
+        }
         if connection.status == .connected {
           self.stopRequested = false
           self.lastError = nil
@@ -553,7 +574,10 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
             connection.fetchLastDisconnectError { [weak self] err in
               DispatchQueue.main.async {
                 guard let self = self else { return }
-                guard connection.status == .disconnected || connection.status == .invalid else {
+                guard self.statusGeneration == gen,
+                      !self.stopRequested,
+                      connection.status == .disconnected || connection.status == .invalid
+                else {
                   return
                 }
                 if let err = err {
