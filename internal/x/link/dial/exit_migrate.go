@@ -87,7 +87,7 @@ func (e *ExitConn) bindSocket() (net.PacketConn, error) {
 	if e.listenUDP != nil {
 		return e.listenUDP("udp", ":0")
 	}
-	return bindDefaultUDP()
+	return listenUDPWithControl("udp", ":0", e.socketControl)
 }
 
 func (e *ExitConn) trackTransport(tr *quic.Transport, pc net.PacketConn) {

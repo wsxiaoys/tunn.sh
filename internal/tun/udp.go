@@ -1,0 +1,247 @@
+package tun
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"sync"
+	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
+
+	"tunn.sh/internal/exit"
+	"tunn.sh/internal/exitroute"
+)
+
+const (
+	udpDNSIdleTimeout = 5 * time.Second
+	udpReadBufSize    = 65535
+)
+
+func (e *Engine) handleUDP(r *udp.ForwarderRequest) bool {
+	if e.ctx.Err() != nil {
+		return false
+	}
+
+	id := r.ID()
+	dstIP := id.Local.Addr().Unmap()
+	dstPort := id.Local.Port()
+	if !dstIP.IsValid() || dstPort == 0 {
+		return false
+	}
+
+	var wq waiter.Queue
+	ep, err := r.CreateEndpoint(&wq)
+	if err != nil {
+		return false
+	}
+	clientConn := gonet.NewUDPConn(&wq, ep)
+
+	// Intercept UDP/53 targeting the virtual DNS IP directly.
+	if dstIP == e.cfg.DNSAddr && dstPort == 53 {
+		e.wg.Add(1)
+		go func() {
+			defer e.wg.Done()
+			e.serveUDPDNS(clientConn)
+		}()
+		return true
+	}
+
+	target, ok := e.resolveTarget(dstIP)
+	if !ok {
+		_ = clientConn.Close()
+		return true
+	}
+
+	action := e.router.Match(target)
+	switch action {
+	case exitroute.ActionNode:
+		// Room nodes (<node>.tunn) are TCP-only; drop UDP cleanly.
+		_ = clientConn.Close()
+		return true
+	case exitroute.ActionExit:
+		if e.cfg.Exit == nil {
+			_ = clientConn.Close()
+			return true
+		}
+		e.wg.Add(1)
+		go func() {
+			defer e.wg.Done()
+			e.serveUDPExit(clientConn, target, dstPort)
+		}()
+		return true
+	default: // ActionDirect
+		e.wg.Add(1)
+		go func() {
+			defer e.wg.Done()
+			e.serveUDPDirect(clientConn, dstIP, dstPort)
+		}()
+		return true
+	}
+}
+
+func (e *Engine) serveUDPDNS(clientConn *gonet.UDPConn) {
+	defer clientConn.Close()
+	stopClose := context.AfterFunc(e.ctx, func() { _ = clientConn.Close() })
+	defer stopClose()
+
+	buf := make([]byte, dnsMaxUDPSize)
+	for {
+		_ = clientConn.SetReadDeadline(time.Now().Add(udpDNSIdleTimeout))
+		n, err := clientConn.Read(buf)
+		if err != nil {
+			return
+		}
+		resp, err := e.dns.HandleQuery(e.ctx, buf[:n], false)
+		if err != nil || len(resp) == 0 {
+			continue
+		}
+		_ = clientConn.SetWriteDeadline(time.Now().Add(udpDNSIdleTimeout))
+		if _, err := clientConn.Write(resp); err != nil {
+			return
+		}
+	}
+}
+
+func (e *Engine) serveUDPExit(clientConn *gonet.UDPConn, targetHost string, dstPort uint16) {
+	defer clientConn.Close()
+
+	targetAddr, err := exit.TargetAddrFromHostPort(targetHost, dstPort)
+	if err != nil {
+		return
+	}
+
+	sessCtx, sessCancel := context.WithCancel(e.ctx)
+	defer sessCancel()
+
+	udpSess, err := e.cfg.Exit.OpenUDP(sessCtx)
+	if err != nil {
+		return
+	}
+	defer udpSess.Close()
+
+	e.activeUDP.Add(1)
+	e.totalUDP.Add(1)
+	defer e.activeUDP.Add(-1)
+
+	stopClose := context.AfterFunc(sessCtx, func() {
+		_ = clientConn.Close()
+		_ = udpSess.Close()
+	})
+	defer stopClose()
+
+	idleTimeout := e.cfg.UDPIdleTimeout
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Client -> Exit
+	go func() {
+		defer wg.Done()
+		defer sessCancel()
+		buf := make([]byte, udpReadBufSize)
+		for {
+			_ = clientConn.SetReadDeadline(time.Now().Add(idleTimeout))
+			n, err := clientConn.Read(buf)
+			if err != nil {
+				return
+			}
+			if err := udpSess.SendTarget(targetAddr, buf[:n]); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Exit -> Client
+	go func() {
+		defer wg.Done()
+		defer sessCancel()
+		for {
+			rctx, rcancel := context.WithTimeout(sessCtx, idleTimeout)
+			_, payload, err := udpSess.Receive(rctx)
+			rcancel()
+			if err != nil {
+				return
+			}
+			_ = clientConn.SetWriteDeadline(time.Now().Add(idleTimeout))
+			if _, err := clientConn.Write(payload); err != nil {
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+}
+
+func (e *Engine) serveUDPDirect(clientConn *gonet.UDPConn, dstIP netip.Addr, dstPort uint16) {
+	defer clientConn.Close()
+
+	network := "udp4"
+	if dstIP.Is6() {
+		network = "udp6"
+	}
+
+	sessCtx, sessCancel := context.WithCancel(e.ctx)
+	defer sessCancel()
+
+	pc, err := listenDirectUDP(sessCtx, network, e.cfg.ProtectFD)
+	if err != nil {
+		return
+	}
+	defer pc.Close()
+
+	e.activeUDP.Add(1)
+	e.totalUDP.Add(1)
+	defer e.activeUDP.Add(-1)
+
+	stopClose := context.AfterFunc(sessCtx, func() {
+		_ = clientConn.Close()
+		_ = pc.Close()
+	})
+	defer stopClose()
+
+	dstUDP := net.UDPAddrFromAddrPort(netip.AddrPortFrom(dstIP, dstPort))
+	idleTimeout := e.cfg.UDPIdleTimeout
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Client -> Direct
+	go func() {
+		defer wg.Done()
+		defer sessCancel()
+		buf := make([]byte, udpReadBufSize)
+		for {
+			_ = clientConn.SetReadDeadline(time.Now().Add(idleTimeout))
+			n, err := clientConn.Read(buf)
+			if err != nil {
+				return
+			}
+			_ = pc.SetWriteDeadline(time.Now().Add(idleTimeout))
+			if _, err := pc.WriteTo(buf[:n], dstUDP); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Direct -> Client
+	go func() {
+		defer wg.Done()
+		defer sessCancel()
+		buf := make([]byte, udpReadBufSize)
+		for {
+			_ = pc.SetReadDeadline(time.Now().Add(idleTimeout))
+			n, _, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_ = clientConn.SetWriteDeadline(time.Now().Add(idleTimeout))
+			if _, err := clientConn.Write(buf[:n]); err != nil {
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+}

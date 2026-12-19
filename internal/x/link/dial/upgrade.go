@@ -791,9 +791,11 @@ func (r *runner) probeUpgradeOnTempSocket(ctx, pctx context.Context, allowPeerRe
 		now:        r.now,
 		newTimer:   r.newTimer,
 		udpTransport: udpTransport{
-			newSocket:   r.udpTransport.newSocket,
-			hasPublicV6: r.udpTransport.hasPublicV6,
-			hasLocalV6:  r.udpTransport.hasLocalV6,
+			newSocket:     r.udpTransport.newSocket,
+			listenUDP:     r.udpTransport.listenUDP,
+			socketControl: r.udpTransport.socketControl,
+			hasPublicV6:   r.udpTransport.hasPublicV6,
+			hasLocalV6:    r.udpTransport.hasLocalV6,
 		},
 	}
 	pr.no0RTT.Store(r.no0RTT.Load())
