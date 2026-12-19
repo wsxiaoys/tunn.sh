@@ -5,6 +5,7 @@ import (
 	"net"
 	"strconv"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -40,6 +41,11 @@ type RelayClientConfig struct {
 	// (relay, user, key, pin) shares one warm *ssh.Client. A private pool is
 	// for tests that need isolation.
 	Pool *RelayPool
+
+	// SocketControl, when non-nil, is passed to net.Dialer.Control when
+	// opening direct TCP connections to the relay (for mobile VPN socket
+	// protection: Android VpnService.protect / Darwin IP_BOUND_IF).
+	SocketControl func(network, address string, c syscall.RawConn) error
 
 	// punchTimeout overrides the per-attempt punch signaling timeout in tests
 	// (0 defaults to PunchTimeout).

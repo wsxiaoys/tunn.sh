@@ -60,3 +60,11 @@ _tunn_socks_set_rewrite_hosts
 _tunn_socks_start
 _tunn_socks_stop
 _tunn_socks_update_nodes
+_tunn_tun_set_default_interface
+_tunn_tun_set_exit
+_tunn_tun_set_protect_callback
+_tunn_tun_set_route_policy
+_tunn_tun_start
+_tunn_tun_status
+_tunn_tun_stop
+_tunn_tun_update_nodes
