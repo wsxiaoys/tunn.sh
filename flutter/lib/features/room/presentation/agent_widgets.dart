@@ -324,10 +324,10 @@ class AgentListRow extends StatelessWidget {
   }
 }
 
-enum RoomMenuAction { appearance, feedback, disconnect }
+enum RoomMenuAction { network, appearance, feedback, disconnect }
 
-/// Shared AppBar actions (Refresh + Appearance / Send feedback / Disconnect
-/// menu) for the Room, Inbox, and Browser tabs.
+/// Shared AppBar actions (Refresh + Network / Appearance / Send feedback /
+/// Disconnect menu) for the Room, Inbox, and Browser tabs.
 ///
 /// Pass [bodyOwnsInitialLoading] = true when the tab renders a full-surface
 /// loading overlay while `controller.room == null`, so the AppBar refresh
@@ -338,6 +338,8 @@ List<Widget> buildRoomAppBarActions({
   required bool Function() hasOpenWork,
   required VoidCallback onOpenAppearance,
   required VoidCallback onDisconnect,
+  VoidCallback? onOpenNetwork,
+  String? networkSubtitle,
   VoidCallback? onSendFeedback,
   int activeWebTabCount = 0,
   VoidCallback? onOpenWebHub,
@@ -379,6 +381,8 @@ List<Widget> buildRoomAppBarActions({
       menuPadding: const EdgeInsets.symmetric(vertical: 6),
       onSelected: (action) {
         switch (action) {
+          case RoomMenuAction.network:
+            onOpenNetwork?.call();
           case RoomMenuAction.appearance:
             onOpenAppearance();
           case RoomMenuAction.feedback:
@@ -393,25 +397,56 @@ List<Widget> buildRoomAppBarActions({
             );
         }
       },
-      itemBuilder: (context) => [
-        const PopupMenuItem(
-          value: RoomMenuAction.appearance,
-          padding: EdgeInsets.symmetric(horizontal: 18),
-          child: Text('Appearance'),
-        ),
-        if (onSendFeedback != null)
+      itemBuilder: (context) {
+        final theme = Theme.of(context);
+        final scheme = theme.colorScheme;
+        return [
+          if (onOpenNetwork != null)
+            PopupMenuItem<RoomMenuAction>(
+              key: const ValueKey('room-menu-network'),
+              value: RoomMenuAction.network,
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('Network'),
+                  if (networkSubtitle != null &&
+                      networkSubtitle.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      networkSubtitle,
+                      key: const ValueKey('room-menu-network-subtitle'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
           const PopupMenuItem(
-            key: ValueKey('room-menu-send-feedback'),
-            value: RoomMenuAction.feedback,
+            key: ValueKey('room-menu-appearance'),
+            value: RoomMenuAction.appearance,
             padding: EdgeInsets.symmetric(horizontal: 18),
-            child: Text('Send feedback'),
+            child: Text('Appearance'),
           ),
-        const PopupMenuItem(
-          value: RoomMenuAction.disconnect,
-          padding: EdgeInsets.symmetric(horizontal: 18),
-          child: Text('Disconnect'),
-        ),
-      ],
+          if (onSendFeedback != null)
+            const PopupMenuItem(
+              key: ValueKey('room-menu-send-feedback'),
+              value: RoomMenuAction.feedback,
+              padding: EdgeInsets.symmetric(horizontal: 18),
+              child: Text('Send feedback'),
+            ),
+          const PopupMenuItem(
+            value: RoomMenuAction.disconnect,
+            padding: EdgeInsets.symmetric(horizontal: 18),
+            child: Text('Disconnect'),
+          ),
+        ];
+      },
     ),
   ];
 }

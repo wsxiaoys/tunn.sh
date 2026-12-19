@@ -92,6 +92,8 @@ class _InboxPageState extends State<InboxPage> {
                 controller: widget.controller,
                 hasOpenWork: widget.hasOpenWork,
                 onOpenAppearance: widget.actions.onOpenAppearance,
+                onOpenNetwork: widget.actions.onOpenNetwork,
+                networkSubtitle: widget.actions.networkSubtitle,
                 onSendFeedback: widget.actions.onSendFeedback,
                 onDisconnect: widget.actions.onDisconnect,
                 activeWebTabCount: widget.actions.activeWebTabCount,

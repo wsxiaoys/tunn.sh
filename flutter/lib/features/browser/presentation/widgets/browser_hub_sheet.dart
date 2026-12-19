@@ -2,12 +2,11 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
-import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:tunn_app/features/browser/presentation/widgets/browser_exit_sheet.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
 
 /// Opens the modal Web & Browser Hub sheet over Inbox/Room, exposing the
 /// URL bar, active tabs, bookmarks, and recent URLs without needing a
@@ -128,43 +127,8 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
     widget.onOpenBrowser();
   }
 
-  Future<void> _openExitSheet() async {
-    final workspace = widget.workspace;
-    final selection = await showBrowserExitSheet(
-      context,
-      nodes: workspace.nodes,
-      selectedNodeName: workspace.exitNodeName,
-      status: workspace.exitStatus,
-      exitRoute: workspace.exitRoute,
-      onExitRouteChanged: workspace.setExitRoute,
-      vpnModeEnabled: workspace.vpnModeEnabled,
-      vpnProfileInstalled: workspace.vpnProfileInstalled,
-      vpnPermissionDenied: workspace.vpnPermissionDenied,
-      vpnBusy: workspace.vpnBusy,
-      onToggleVpnMode: workspace.toggleVpnMode,
-      refreshListenable: workspace.proxyState,
-      readSelectedNodeName: () => workspace.exitNodeName,
-      readStatus: () => workspace.exitStatus,
-      readExitRoute: () => workspace.exitRoute,
-      readVpnModeEnabled: () => workspace.vpnModeEnabled,
-      readVpnProfileInstalled: () => workspace.vpnProfileInstalled,
-      readVpnPermissionDenied: () => workspace.vpnPermissionDenied,
-      readVpnBusy: () => workspace.vpnBusy,
-    );
-    if (!mounted || selection == null) {
-      return;
-    }
-    final error = await workspace.selectExitNode(selection.nodeName);
-    if (!mounted) {
-      return;
-    }
-    if (error != null) {
-      showTunnToast(context, 'Exit failed: $error');
-      return;
-    }
-    final selected = workspace.exitNodeName;
-    showTunnToast(context, selected != null ? 'Exit: $selected' : 'Exit off');
-  }
+  Future<void> _openExitSheet() =>
+      showWorkspaceNetworkSheet(context, workspace: widget.workspace);
 
   @override
   Widget build(BuildContext context) {

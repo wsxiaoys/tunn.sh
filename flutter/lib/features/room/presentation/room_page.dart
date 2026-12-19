@@ -35,6 +35,8 @@ class RoomPage extends StatefulWidget {
     required this.onOpenAppearance,
     required this.onOpenRoomInfo,
     required this.onDisconnect,
+    this.onOpenNetwork,
+    this.networkSubtitle,
     this.onCloseAgentTab,
     this.onSendFeedback,
     this.activeWebTabCount = 0,
@@ -58,6 +60,14 @@ class RoomPage extends StatefulWidget {
   final CloseAgentTabCallback? onCloseAgentTab;
 
   final VoidCallback onOpenAppearance;
+
+  /// Opens the shared app-wide Network sheet (exit node, System VPN, routing,
+  /// and Host rewrite overrides).
+  final VoidCallback? onOpenNetwork;
+
+  /// Concise live status subtitle shown under `Network` in the Room settings
+  /// menu (e.g. `Direct`, `tokyo-vps`, `VPN · tokyo-vps`, or `System VPN`).
+  final String? networkSubtitle;
 
   /// Opens the Room info page (netcheck + per-node ping). The room header
   /// card is its only entry.
@@ -221,6 +231,8 @@ class _RoomPageState extends State<RoomPage> {
           controller: widget.controller,
           hasOpenWork: widget.hasOpenWork,
           onOpenAppearance: widget.onOpenAppearance,
+          onOpenNetwork: widget.onOpenNetwork,
+          networkSubtitle: widget.networkSubtitle,
           onSendFeedback: widget.onSendFeedback,
           onDisconnect: widget.onDisconnect,
           activeWebTabCount: widget.activeWebTabCount,
