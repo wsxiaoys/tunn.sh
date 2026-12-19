@@ -41,9 +41,7 @@ type signalResult struct {
 	err  error
 }
 
-// newRelaySignalMux opens the `signal` session on cl. A relay that rejects the
-// exec (an ssh request failure) returns an error, which the caller records as
-// "this relay does not support signal".
+// newRelaySignalMux opens the `signal` session on cl.
 func newRelaySignalMux(cl *ssh.Client) (*relaySignalMux, error) {
 	if cl == nil {
 		return nil, net.ErrClosed

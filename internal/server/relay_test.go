@@ -1,10 +1,8 @@
 package server
 
 import (
-	"bytes"
 	"encoding/json"
 	"io"
-	"net"
 	"runtime"
 	"strings"
 	"sync"
@@ -16,35 +14,10 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/mesh"
-	"tunn.sh/internal/metrics"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/store"
 	"tunn.sh/internal/x/link"
 )
-
-// relayAddr is a fake net.Addr for the caller's observed TCP source IP.
-type relayAddr string
-
-func (a relayAddr) Network() string { return "tcp" }
-func (a relayAddr) String() string  { return string(a) }
-
-// relaySession is an ssh.Session whose stdin carries the caller's RelayReq and
-// whose stdout captures the RelayResp; RemoteAddr is its observed source.
-type relaySession struct {
-	ssh.Session
-	pk   ssh.PublicKey
-	addr net.Addr
-	in   bytes.Buffer
-	out  bytes.Buffer
-	err  bytes.Buffer
-}
-
-func (f *relaySession) Read(p []byte) (int, error)  { return f.in.Read(p) }
-func (f *relaySession) Write(p []byte) (int, error) { return f.out.Write(p) }
-func (f *relaySession) Stderr() io.ReadWriter       { return &f.err }
-func (f *relaySession) PublicKey() ssh.PublicKey    { return f.pk }
-func (f *relaySession) RemoteAddr() net.Addr        { return f.addr }
-func (f *relaySession) Close() error                { return nil }
-func (f *relaySession) Context() ssh.Context        { return nil }
 
 // relayHello is a node hello advertising the relay kind with one srflx
 // candidate, as a direct-listener node reports.
@@ -133,16 +106,6 @@ func ackAfter(d time.Duration) func(link.RelayControl) relayNodeAck {
 	}
 }
 
-// readRelayResp decodes the one JSON line the caller captured.
-func readRelayResp(t *testing.T, f *relaySession) link.RelayResp {
-	t.Helper()
-	var resp link.RelayResp
-	if err := json.Unmarshal([]byte(strings.TrimSpace(f.out.String())), &resp); err != nil {
-		t.Fatalf("relay response %q: %v", f.out.String(), err)
-	}
-	return resp
-}
-
 // coneCallerReq is a relay request from a cone-NAT caller: it advertises the
 // srflx candidate the caller gathered, as a real client does. A caller with no
 // srflx candidate of its own is symmetric and cannot punch an in-room relay's
@@ -154,7 +117,7 @@ func coneCallerReq() link.RelayReq {
 // An authorized caller relays to a same-edge target through a same-edge relay:
 // the server signals both R and B over StreamRelay and returns one offer whose
 // token is the one R armed for the caller.
-func TestCmdRelaySameEdge(t *testing.T) {
+func TestRelaySameEdge(t *testing.T) {
 	t.Parallel()
 	s, room, adminPK := punchServer(t)
 	targetKey, relayKey := testKey(t), testKey(t)
@@ -171,15 +134,20 @@ func TestCmdRelaySameEdge(t *testing.T) {
 	serveRelayNode(sessR, rCtrls)
 	waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room)) == 2 })
 
-	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-	if err := proto.WriteRelayLine(&caller.in, link.RelayReq{Version: 1,
-		Candidates: []link.Candidate{{Type: "srflx", Host: "198.51.100.5", Port: 51000}}}); err != nil {
+	payload, err := json.Marshal(coneCallerReq())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if code := s.cmdRelay(caller, []string{"gpu"}); code != 0 {
-		t.Fatalf("cmdRelay = %d, stderr %s", code, caller.err.String())
+	sigResp := s.handleSignal(t.Context(), store.KeyString(adminPK), "198.51.100.5", proto.SignalReq{
+		ID: 1, Op: proto.SignalOpRelay, Target: "gpu", Payload: payload,
+	})
+	if !sigResp.OK {
+		t.Fatalf("signal relay = %+v", sigResp)
 	}
-	resp := readRelayResp(t, caller)
+	var resp link.RelayResp
+	if err := json.Unmarshal(sigResp.Payload, &resp); err != nil {
+		t.Fatalf("relay response %q: %v", sigResp.Payload, err)
+	}
 	if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "relay" || resp.Relays[0].Token == "" {
 		t.Fatalf("RelayResp = %+v", resp)
 	}
@@ -204,10 +172,10 @@ func TestCmdRelaySameEdge(t *testing.T) {
 
 // A caller on one edge relays through a relay and target another edge holds:
 // both StreamRelay streams are spliced across the inter-edge path.
-func TestCmdRelayCrossEdge(t *testing.T) {
+func TestRelayCrossEdge(t *testing.T) {
 	mr := miniredis.RunT(t)
 	a, b := newRedisServer(t, mr, freeEdgeAddr(t)), newRedisServer(t, mr, freeEdgeAddr(t))
-	adminPK, adminKey := sessionKeyPair(t)
+	_, adminKey := sessionKeyPair(t)
 	room, err := a.Mesh.Store.CreateRoom(adminKey)
 	if err != nil {
 		t.Fatal(err)
@@ -230,14 +198,10 @@ func TestCmdRelayCrossEdge(t *testing.T) {
 	// B's presence view must show both of A's nodes before a pick can see them.
 	waitFor(t, "b sees the nodes", func() bool { return len(b.Mesh.Online(room.ID)) == 2 })
 
-	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-	if err := proto.WriteRelayLine(&caller.in, coneCallerReq()); err != nil {
-		t.Fatal(err)
+	resp, err := b.relaySignal(t.Context(), adminKey, "198.51.100.5", "gpu", coneCallerReq())
+	if err != nil {
+		t.Fatalf("relaySignal: %v", err)
 	}
-	if code := b.cmdRelay(caller, []string{"gpu"}); code != 0 {
-		t.Fatalf("cmdRelay = %d, stderr %s", code, caller.err.String())
-	}
-	resp := readRelayResp(t, caller)
 	if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "relay" || resp.Relays[0].Token == "" {
 		t.Fatalf("cross-edge RelayResp = %+v", resp)
 	}
@@ -249,9 +213,10 @@ func TestCmdRelayCrossEdge(t *testing.T) {
 	}
 }
 
-// relay fails cleanly — a non-zero exit for an unauthorized caller and a
-// missing argument, a fast OK:false for a room with no eligible relay.
-func TestCmdRelayErrors(t *testing.T) {
+// relay fails cleanly — an application error for an unauthorized caller or
+// empty target, and a fast OK:false RelayResp for a room with no eligible
+// relay.
+func TestRelayErrors(t *testing.T) {
 	s, room, adminPK := punchServer(t)
 	gpuKey := testKey(t)
 	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
@@ -261,38 +226,48 @@ func TestCmdRelayErrors(t *testing.T) {
 	connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
 
-	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-	if err := proto.WriteRelayLine(&caller.in, link.RelayReq{}); err != nil {
-		t.Fatal(err)
-	}
+	adminKey := store.KeyString(adminPK)
 	start := time.Now()
-	if code := s.cmdRelay(caller, []string{"gpu"}); code != 0 {
-		t.Fatalf("cmdRelay = %d, stderr %s", code, caller.err.String())
-	}
+	sigResp := s.handleSignal(t.Context(), adminKey, "198.51.100.5", proto.SignalReq{
+		ID: 1, Op: proto.SignalOpRelay, Target: "gpu",
+	})
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("no in-room relay room took %v; want a fast error", d)
 	}
-	if resp := readRelayResp(t, caller); resp.OK || !strings.Contains(resp.Error, "no peer relay available") {
+	if !sigResp.OK {
+		t.Fatalf("signal relay = %+v, want OK=true with RelayResp error", sigResp)
+	}
+	var resp link.RelayResp
+	if err := json.Unmarshal(sigResp.Payload, &resp); err != nil {
+		t.Fatalf("relay response %q: %v", sigResp.Payload, err)
+	}
+	if resp.OK || !strings.Contains(resp.Error, "no peer relay available") || resp.Code != link.ErrCodeNoRelay {
 		t.Fatalf("no in-room relay RelayResp = %+v", resp)
 	}
 
-	strangerPK, _ := sessionKeyPair(t)
-	stranger := &relaySession{pk: strangerPK, addr: relayAddr("198.51.100.6:50001")}
-	if code := s.cmdRelay(stranger, []string{"gpu"}); code == 0 {
-		t.Fatal("relay by a key in no room succeeded")
-	}
-	if !strings.Contains(stranger.err.String(), mesh.ErrDenied.Error()) {
-		t.Fatalf("denied stderr = %q", stranger.err.String())
+	_, strangerKey := sessionKeyPair(t)
+	if r := s.handleSignal(t.Context(), strangerKey, "198.51.100.6", proto.SignalReq{
+		ID: 2, Op: proto.SignalOpRelay, Target: "gpu",
+	}); r.OK || !strings.Contains(r.Error, mesh.ErrDenied.Error()) || r.Code != link.ErrCodeDenied {
+		t.Fatalf("stranger relay = %+v, want denied", r)
 	}
 
-	if code := s.cmdRelay(caller, nil); code != 2 {
-		t.Fatalf("relay with no args = %d, want 2", code)
+	if r := s.handleSignal(t.Context(), adminKey, "198.51.100.5", proto.SignalReq{
+		ID: 3, Op: proto.SignalOpRelay, Target: "",
+	}); r.OK || r.Code != link.ErrCodeBadTarget {
+		t.Fatalf("empty target relay = %+v, want bad_target", r)
+	}
+
+	if r := s.handleSignal(t.Context(), adminKey, "198.51.100.5", proto.SignalReq{
+		ID: 4, Op: proto.SignalOpRelay, Target: "gpu", Payload: []byte("{bad"),
+	}); r.OK || !strings.Contains(r.Error, "relay:") {
+		t.Fatalf("malformed payload relay = %+v, want error", r)
 	}
 }
 
 // A relay node that accepts the stream and never answers does not pin it: the
 // exchange is bounded by relayTimeout and the node stream is torn down.
-func TestCmdRelayTimeoutCleanup(t *testing.T) {
+func TestRelayTimeoutCleanup(t *testing.T) {
 	old := relayTimeout
 	relayTimeout = 100 * time.Millisecond
 	defer func() { relayTimeout = old }()
@@ -327,18 +302,15 @@ func TestCmdRelayTimeoutCleanup(t *testing.T) {
 	}()
 	waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room)) == 2 })
 
-	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-	if err := proto.WriteRelayLine(&caller.in, coneCallerReq()); err != nil {
-		t.Fatal(err)
-	}
 	start := time.Now()
-	if code := s.cmdRelay(caller, []string{"gpu"}); code != 0 {
-		t.Fatalf("cmdRelay = %d, stderr %s", code, caller.err.String())
+	resp, err := s.relaySignal(t.Context(), store.KeyString(adminPK), "198.51.100.5", "gpu", coneCallerReq())
+	if err != nil {
+		t.Fatalf("relaySignal: %v", err)
 	}
 	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("cmdRelay blocked %v; want it bounded by relayTimeout", d)
+		t.Fatalf("relaySignal blocked %v; want it bounded by relayTimeout", d)
 	}
-	if resp := readRelayResp(t, caller); resp.OK {
+	if resp.OK {
 		t.Fatalf("RelayResp = %+v; want not ok after a silent relay", resp)
 	}
 	select {
@@ -401,12 +373,11 @@ func TestRelaySignalsTargetConcurrently(t *testing.T) {
 		return relayAckOK
 	})
 
-	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-	if err := proto.WriteRelayLine(&caller.in, coneCallerReq()); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan int, 1)
-	go func() { done <- s.cmdRelay(caller, []string{"gpu"}) }()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.relaySignal(t.Context(), store.KeyString(adminPK), "198.51.100.5", "gpu", coneCallerReq())
+		done <- err
+	}()
 
 	select {
 	case <-rGot:
@@ -420,17 +391,17 @@ func TestRelaySignalsTargetConcurrently(t *testing.T) {
 	}
 	release()
 	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("cmdRelay = %d, stderr %s", code, caller.err.String())
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("relaySignal: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("cmdRelay did not return after R answered")
+		t.Fatal("relaySignal did not return after R answered")
 	}
 }
 
 // TestRelayReturnsOfferBeforeTargetAck proves the offer does not wait on B: R
-// answers at once, B keeps its ack, and cmdRelay still returns the offer.
+// answers at once, B keeps its ack, and relaySignal still returns the offer.
 func TestRelayReturnsOfferBeforeTargetAck(t *testing.T) {
 	s, sessB, adminPK, relays := relayPairServer(t, "relay")
 	serveRelayNode(relays["relay"], nil) // R answers at once
@@ -448,16 +419,12 @@ func TestRelayReturnsOfferBeforeTargetAck(t *testing.T) {
 		return relayAckOK
 	})
 
-	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-	if err := proto.WriteRelayLine(&caller.in, coneCallerReq()); err != nil {
-		t.Fatal(err)
-	}
 	start := time.Now()
-	if code := s.cmdRelay(caller, []string{"gpu"}); code != 0 {
-		t.Fatalf("cmdRelay = %d, stderr %s", code, caller.err.String())
-	}
+	resp, err := s.relaySignal(t.Context(), store.KeyString(adminPK), "198.51.100.5", "gpu", coneCallerReq())
 	elapsed := time.Since(start)
-	resp := readRelayResp(t, caller)
+	if err != nil {
+		t.Fatalf("relaySignal: %v", err)
+	}
 	if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "relay" {
 		t.Fatalf("RelayResp = %+v", resp)
 	}
@@ -469,7 +436,7 @@ func TestRelayReturnsOfferBeforeTargetAck(t *testing.T) {
 	// B is still holding its ack (bRelease is not closed), so the offer came
 	// back without it.
 	if elapsed > 500*time.Millisecond {
-		t.Fatalf("cmdRelay took %v; the offer waited on B's ack", elapsed)
+		t.Fatalf("relaySignal took %v; the offer waited on B's ack", elapsed)
 	}
 }
 
@@ -496,27 +463,30 @@ func TestSetupRelaysReturnsAfterFirstOffer(t *testing.T) {
 		return relayAckOK
 	})
 
-	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-	if err := proto.WriteRelayLine(&caller.in, coneCallerReq()); err != nil {
-		t.Fatal(err)
+	type result struct {
+		resp link.RelayResp
+		err  error
 	}
 	start := time.Now()
-	done := make(chan int, 1)
-	go func() { done <- s.cmdRelay(caller, []string{"gpu"}) }()
+	done := make(chan result, 1)
+	go func() {
+		resp, err := s.relaySignal(t.Context(), store.KeyString(adminPK), "198.51.100.5", "gpu", coneCallerReq())
+		done <- result{resp, err}
+	}()
+	var res result
 	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("cmdRelay = %d, stderr %s", code, caller.err.String())
+	case res = <-done:
+		if res.err != nil {
+			t.Fatalf("relaySignal: %v", res.err)
 		}
 		if d := time.Since(start); d > time.Second {
-			t.Fatalf("cmdRelay took %v with a slow second relay; want it back near the merge window", d)
+			t.Fatalf("relaySignal took %v with a slow second relay; want it back near the merge window", d)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("cmdRelay did not return while a second relay was still setting up: it waited for every relay")
+		t.Fatal("relaySignal did not return while a second relay was still setting up: it waited for every relay")
 	}
-	resp := readRelayResp(t, caller)
-	if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "relay-fast" {
-		t.Fatalf("RelayResp = %+v; want just the fast relay", resp)
+	if !res.resp.OK || len(res.resp.Relays) != 1 || res.resp.Relays[0].Name != "relay-fast" {
+		t.Fatalf("RelayResp = %+v; want just the fast relay", res.resp)
 	}
 }
 
@@ -542,18 +512,15 @@ func settleGoroutines() {
 	}
 }
 
-// assertNoRelayLeak runs a relay command relayLeakRounds times and fails if the
+// assertNoRelayLeak runs relaySignal relayLeakRounds times and fails if the
 // goroutine count does not fall back near base once the runs settle. Every
 // branch setupRelays abandons is bounded by relayTimeout, so a real leak — an
 // unbounded goroutine per round — shows as growth that never recedes.
 func assertNoRelayLeak(t *testing.T, s *Server, adminPK ssh.PublicKey) {
 	t.Helper()
+	adminKey := store.KeyString(adminPK)
 	call := func() {
-		c := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-		if err := proto.WriteRelayLine(&c.in, coneCallerReq()); err != nil {
-			t.Fatal(err)
-		}
-		_ = s.cmdRelay(c, []string{"gpu"})
+		_, _ = s.relaySignal(t.Context(), adminKey, "198.51.100.5", "gpu", coneCallerReq())
 	}
 	call()
 	settleGoroutines()
@@ -595,84 +562,4 @@ func TestSetupRelaysNoGoroutineLeakOnRelayFailure(t *testing.T) {
 	serveRelayNodeHook(sessB, nil, ackAfter(250*time.Millisecond))
 	serveRelayNodeHook(relays["relay-refuse"], nil, func(link.RelayControl) relayNodeAck { return relayAckRefuse })
 	assertNoRelayLeak(t, s, adminPK)
-}
-
-// silentRelaySession blocks in Read until Close is called, modelling a caller
-// that opens `ssh tunn.sh relay <target>` and never writes its RelayReq.
-type silentRelaySession struct {
-	relaySession
-	closed    chan struct{}
-	closeOnce sync.Once
-}
-
-func (f *silentRelaySession) Read([]byte) (int, error) {
-	<-f.closed
-	return 0, io.EOF
-}
-
-func (f *silentRelaySession) Close() error {
-	f.closeOnce.Do(func() { close(f.closed) })
-	return nil
-}
-
-// TestCmdRelaySilentCaller verifies that a caller that connects and sends
-// nothing exits non-zero within relayTimeout, bumps the timeout metric, and
-// leaks no goroutines. Not t.Parallel(): mutates package var relayTimeout and
-// inspects runtime.NumGoroutine().
-func TestCmdRelaySilentCaller(t *testing.T) {
-	old := relayTimeout
-	relayTimeout = 80 * time.Millisecond
-	defer func() { relayTimeout = old }()
-
-	s, room, adminPK := punchServer(t)
-	s.metrics = metrics.New("test")
-	gpuKey := testKey(t)
-	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
-		t.Fatal(err)
-	}
-	connectNodeTunnel(t, s, gpuKey, relayHello(40001))
-	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
-
-	silent := &silentRelaySession{
-		relaySession: relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")},
-		closed:       make(chan struct{}),
-	}
-	start := time.Now()
-	code := s.cmdRelay(silent, []string{"gpu"})
-	elapsed := time.Since(start)
-	if code == 0 {
-		t.Fatal("cmdRelay with a silent caller succeeded")
-	}
-	if elapsed < relayTimeout || elapsed > relayTimeout+2*time.Second {
-		t.Fatalf("silent caller took %v; want it bounded by relayTimeout (%v)", elapsed, relayTimeout)
-	}
-	if !strings.Contains(silent.err.String(), "timed out") {
-		t.Fatalf("silent stderr = %q; want the timeout reason", silent.err.String())
-	}
-	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "peer_relay_arm", "result": "timeout"}); got != 1 {
-		t.Fatalf("tunn_signal_total{peer_relay_arm,timeout} = %v, want 1", got)
-	}
-
-	// Verify repeated silent callers do not leak goroutines.
-	relayTimeout = 20 * time.Millisecond
-	settleGoroutines()
-	base := runtime.NumGoroutine()
-	for i := 0; i < 10; i++ {
-		c := &silentRelaySession{
-			relaySession: relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")},
-			closed:       make(chan struct{}),
-		}
-		if code := s.cmdRelay(c, []string{"gpu"}); code == 0 {
-			t.Fatalf("round %d: cmdRelay with silent caller succeeded", i)
-		}
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if g := runtime.NumGoroutine(); g <= base+2 {
-			return
-		} else if time.Now().After(deadline) {
-			t.Fatalf("goroutines grew from %d to %d after silent relay callers", base, g)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
 }

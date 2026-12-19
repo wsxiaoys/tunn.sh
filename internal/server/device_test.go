@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net"
@@ -106,26 +107,43 @@ func TestDeviceCommands(t *testing.T) {
 	if info.Room != d.room || len(info.Nodes) != 1 || info.Nodes[0].Name != "gpu" || !info.Nodes[0].Online {
 		t.Fatalf("info --json = %+v", info)
 	}
-	if out, stderr, code := d.run(t, c, "resolve gpu"); code != 0 || !strings.Contains(out, `"gpu"`) {
-		t.Fatalf("resolve gpu = %d, %q, stderr %q", code, out, stderr)
-	}
 	if out, _, code := d.run(t, c, "help"); code != 0 || !strings.Contains(out, "tunn.sh") {
 		t.Fatalf("help = %d, %q", code, out)
 	}
-	// punch, relay and diag reach their handler: a node without that stream
-	// kind is refused by the handler (exit 1), not by the app gate, and a
-	// usage error is the handler's own exit 2.
-	for _, cmd := range []string{"punch gpu", "relay gpu", "diag gpu"} {
-		if _, stderr, _ := d.run(t, c, cmd); strings.Contains(stderr, "this key is a paired app") {
-			t.Errorf("%s refused at the app gate: %q", cmd, stderr)
-		}
+	// diag reaches its handler: a node without that stream kind is refused by
+	// the handler (exit 1), not by the app gate, and a usage error is the
+	// handler's own exit 2.
+	if _, stderr, _ := d.run(t, c, "diag gpu"); strings.Contains(stderr, "this key is a paired app") {
+		t.Errorf("diag gpu refused at the app gate: %q", stderr)
 	}
-	if _, stderr, code := d.run(t, c, "punch"); code != 2 || strings.Contains(stderr, "this key is a paired app") {
-		t.Errorf("punch with no args = %d, %q; want the handler's usage error", code, stderr)
+	if _, stderr, code := d.run(t, c, "diag"); code != 2 || strings.Contains(stderr, "this key is a paired app") {
+		t.Errorf("diag with no args = %d, %q; want the handler's usage error", code, stderr)
 	}
 	// signal reads requests until EOF: closing stdin ends it with 0.
 	if _, stderr, code := d.run(t, c, "signal"); code != 0 {
 		t.Errorf("signal = %d, %q", code, stderr)
+	}
+	// signal serves resolve/punch/relay for a paired app.
+	{
+		sess, err := c.NewSession()
+		if err != nil {
+			t.Fatalf("signal session: %v", err)
+		}
+		var reqBuf bytes.Buffer
+		if err := proto.WriteSignalReq(&reqBuf, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"}); err != nil {
+			t.Fatal(err)
+		}
+		sess.Stdin = &reqBuf
+		var outBuf, errBuf bytes.Buffer
+		sess.Stdout, sess.Stderr = &outBuf, &errBuf
+		if err := sess.Run("signal"); err != nil {
+			t.Fatalf("signal resolve gpu: %v (stderr %q)", err, errBuf.String())
+		}
+		_ = sess.Close()
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(&outBuf, &resp); err != nil || !resp.OK || !strings.Contains(string(resp.Payload), `"gpu"`) {
+			t.Fatalf("signal resolve gpu resp = %+v, err=%v", resp, err)
+		}
 	}
 
 	// A paired app may not open the room TUI (empty args / shell).

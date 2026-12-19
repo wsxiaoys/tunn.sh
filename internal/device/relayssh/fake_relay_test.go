@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"io"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -273,23 +272,8 @@ func (f *fakeRelay) serveSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 		if req.WantReply {
 			_ = req.Reply(true, nil)
 		}
-		switch {
-		case p.Command == "signal":
+		if p.Command == "signal" {
 			f.serveSignal(ch)
-			return
-		case strings.HasPrefix(p.Command, "punch "):
-			select {
-			case f.signalReqSeen <- proto.SignalOpPunch:
-			default:
-			}
-			if f.hangPunch.Load() {
-				continue
-			}
-			_ = proto.WritePunchLine(ch, f.punch)
-		case strings.HasPrefix(p.Command, "resolve "):
-			b, _ := json.Marshal(f.resolve)
-			_, _ = ch.Write(append(b, '\n'))
-			writeExitStatus0(ch)
 			return
 		}
 	}

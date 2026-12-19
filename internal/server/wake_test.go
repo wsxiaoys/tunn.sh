@@ -713,7 +713,7 @@ func TestWakeResolvePunchRelayAndCancel(t *testing.T) {
 		}
 	})
 
-	t.Run("ssh_doors_429_body", func(t *testing.T) {
+	t.Run("signal_ssh_door_429_body", func(t *testing.T) {
 		t.Parallel()
 		const wantBody = "now: monthly free beta budget reached"
 		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
@@ -722,51 +722,46 @@ func TestWakeResolvePunchRelayAndCancel(t *testing.T) {
 		})
 		cl := dialSSH(t, f.addr, f.adminSigner)
 
-		stdout, stderr, code := runSSH(t, cl, "resolve "+f.nodeName)
-		if code != 1 {
-			t.Fatalf("resolve exit = %d, want 1 (stdout=%q stderr=%q)", code, stdout, stderr)
+		sess, err := cl.NewSession()
+		if err != nil {
+			t.Fatalf("new signal session: %v", err)
 		}
-		if stdout != "" {
-			t.Fatalf("resolve stdout = %q, want empty", stdout)
+		defer sess.Close()
+		punchPayload, _ := json.Marshal(link.PunchReq{Token: "tok", Version: 1})
+		relayPayload, _ := json.Marshal(link.RelayReq{})
+		var inBuf, outBuf, errBuf bytes.Buffer
+		for _, req := range []proto.SignalReq{
+			{ID: 1, Op: proto.SignalOpResolve, Target: f.nodeName},
+			{ID: 2, Op: proto.SignalOpPunch, Target: f.nodeName, Payload: punchPayload},
+			{ID: 3, Op: proto.SignalOpRelay, Target: f.nodeName, Payload: relayPayload},
+		} {
+			if err := proto.WriteSignalReq(&inBuf, req); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if got := strings.TrimSpace(stderr); got != wantBody {
-			t.Fatalf("resolve stderr = %q, want %q", got, wantBody)
-		}
-
-		stdout, stderr, code = runSSH(t, cl, "punch "+f.nodeName)
-		if code != 1 {
-			t.Fatalf("punch exit = %d, want 1 (stdout=%q stderr=%q)", code, stdout, stderr)
-		}
-		if got := strings.TrimSpace(stderr); got != wantBody {
-			t.Fatalf("punch stderr = %q, want %q", got, wantBody)
-		}
-		if !strings.HasSuffix(stdout, "\n") || strings.Count(stdout, "\n") != 1 {
-			t.Fatalf("punch stdout = %q, want one JSON line", stdout)
-		}
-		var punchResp link.PunchResp
-		if err := json.Unmarshal([]byte(stdout), &punchResp); err != nil {
-			t.Fatalf("unmarshal punch stdout %q: %v", stdout, err)
-		}
-		if punchResp.OK || punchResp.Error != wantBody {
-			t.Fatalf("punch stdout resp = %+v, want OK=false Error=%q", punchResp, wantBody)
+		sess.Stdin = &inBuf
+		sess.Stdout, sess.Stderr = &outBuf, &errBuf
+		if err := sess.Run("signal"); err != nil {
+			t.Fatalf("ssh signal: %v (stderr=%q)", err, errBuf.String())
 		}
 
-		stdout, stderr, code = runSSH(t, cl, "relay "+f.nodeName)
-		if code != 1 {
-			t.Fatalf("relay exit = %d, want 1 (stdout=%q stderr=%q)", code, stdout, stderr)
+		byID := map[uint64]proto.SignalResp{}
+		r := bytes.NewReader(outBuf.Bytes())
+		for {
+			var resp proto.SignalResp
+			if err := proto.ReadSignalResp(r, &resp); err != nil {
+				break
+			}
+			byID[resp.ID] = resp
 		}
-		if got := strings.TrimSpace(stderr); got != wantBody {
-			t.Fatalf("relay stderr = %q, want %q", got, wantBody)
+		if len(byID) != 3 {
+			t.Fatalf("got %d signal responses, want 3: %+v", len(byID), byID)
 		}
-		if !strings.HasSuffix(stdout, "\n") || strings.Count(stdout, "\n") != 1 {
-			t.Fatalf("relay stdout = %q, want one JSON line", stdout)
-		}
-		var relayResp link.RelayResp
-		if err := json.Unmarshal([]byte(stdout), &relayResp); err != nil {
-			t.Fatalf("unmarshal relay stdout %q: %v", stdout, err)
-		}
-		if relayResp.OK || relayResp.Error != wantBody {
-			t.Fatalf("relay stdout resp = %+v, want OK=false Error=%q", relayResp, wantBody)
+		for _, id := range []uint64{1, 2, 3} {
+			resp := byID[id]
+			if resp.OK || resp.Error != wantBody {
+				t.Fatalf("signal req %d 429 = %+v, want OK=false Error=%q", id, resp, wantBody)
+			}
 		}
 	})
 

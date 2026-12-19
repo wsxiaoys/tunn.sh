@@ -57,7 +57,7 @@ func (s *Server) refusedAtDoor(sess ssh.Session) (res store.LookupResult, ok, re
 // not limited here: it is the room owner's key, manages the room, and may also
 // be a node.
 var appCommands = map[string]bool{
-	"info": true, "resolve": true, "punch": true, "relay": true, "signal": true, "diag": true, "push": true,
+	"info": true, "signal": true, "diag": true, "push": true,
 	"help": true, "--help": true, "-h": true,
 }
 
@@ -74,7 +74,7 @@ func refusedApp(sess ssh.Session, res store.LookupResult, args []string) bool {
 	if len(args) == 0 {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s) and is access-only; it cannot open the room TUI or administer the room (use an ssh device key instead)%s", res.Name(), nl)
 	} else {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s); it may not run %q (an app is access-only: it may run info, resolve, punch, relay, signal, diag, push, and ssh -J to a node)%s", res.Name(), args[0], nl)
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s); it may not run %q (an app is access-only: it may run info, signal, diag, push, and ssh -J to a node)%s", res.Name(), args[0], nl)
 	}
 	_ = sess.Exit(1)
 	return true
@@ -113,12 +113,6 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdInstall(sess, args[1:])
 	case "sync":
 		code = s.cmdSyncWithLookup(sess, args[1:], res, ok)
-	case "resolve":
-		code = s.cmdResolve(sess, args[1:])
-	case "punch":
-		code = s.cmdPunch(sess, args[1:])
-	case "relay":
-		code = s.cmdRelay(sess, args[1:])
 	case "signal":
 		code = s.cmdSignal(sess)
 	case "diag":

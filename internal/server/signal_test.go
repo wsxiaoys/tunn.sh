@@ -276,29 +276,4 @@ func TestCmdSignalErrorCodes(t *testing.T) {
 			t.Errorf("stranger req %d: resp = %+v, want OK=false Code=%q", r.ID, r, link.ErrCodeDenied)
 		}
 	}
-
-	// Single-shot cmdPunch and cmdRelay also emit structured Code on stdout.
-	pSess := &punchSession{pk: adminPK}
-	if code := s.cmdPunch(pSess, []string{"cpu"}); code == 0 {
-		t.Fatal("cmdPunch(cpu) succeeded")
-	}
-	var pr link.PunchResp
-	if err := proto.ReadPunchLine(&pSess.out, &pr); err != nil {
-		t.Fatalf("cmdPunch(cpu) stdout did not carry PunchResp: %v", err)
-	}
-	if pr.OK || pr.Code != link.ErrCodeOffline {
-		t.Errorf("cmdPunch(cpu) PunchResp = %+v, want OK=false Code=%q", pr, link.ErrCodeOffline)
-	}
-
-	rSess := &relaySession{pk: strangerPK}
-	if code := s.cmdRelay(rSess, []string{"old"}); code == 0 {
-		t.Fatal("cmdRelay(stranger) succeeded")
-	}
-	var rr link.RelayResp
-	if err := proto.ReadRelayLine(&rSess.out, &rr); err != nil {
-		t.Fatalf("cmdRelay(stranger) stdout did not carry RelayResp: %v", err)
-	}
-	if rr.OK || rr.Code != link.ErrCodeDenied {
-		t.Errorf("cmdRelay(stranger) RelayResp = %+v, want OK=false Code=%q", rr, link.ErrCodeDenied)
-	}
 }

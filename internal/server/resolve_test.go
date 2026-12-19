@@ -11,23 +11,23 @@ import (
 	"tunn.sh/internal/x/link"
 )
 
-// TestCmdResolve verifies `resolve`: authorized candidate resolution (bare and
-// `.tunn` suffix, empty candidate list, legacy plus-form rejection), access
-// denial (self-resolve and stranger key), offline/unknown node errors, and
-// missing-argument usage exit 2.
-func TestCmdResolve(t *testing.T) {
+// TestResolveInfo verifies `signal` resolve: authorized candidate resolution
+// (bare and `.tunn` suffix, empty candidate list, legacy plus-form rejection),
+// access denial (self-resolve and stranger key), offline/unknown node errors,
+// and empty-target rejection.
+func TestResolveInfo(t *testing.T) {
 	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	adminPK, adminKey := sessionKeyPair(t)
+	_, adminKey := sessionKeyPair(t)
 	room, err := st.CreateRoom(adminKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := &Server{Mesh: mesh.New(st), Public: ParsePublic("tunn.sh")}
-	gpuPK, gpuKey := sessionKeyPair(t)
+	_, gpuKey := sessionKeyPair(t)
 	boxKey := testKey(t)
 	for _, n := range []struct{ key, name string }{
 		{gpuKey, "gpu"},
@@ -45,13 +45,17 @@ func TestCmdResolve(t *testing.T) {
 	connectNodeHello(t, s, boxKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})
 	waitFor(t, "nodes online", func() bool { return len(s.Mesh.Online(room.ID)) == 2 })
 
+	resolve := func(key, target string) proto.SignalResp {
+		return s.handleSignal(t.Context(), key, "", proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: target})
+	}
+
 	t.Run("authorized", func(t *testing.T) {
-		sess := &keyedSession{pk: adminPK}
-		if code := s.cmdResolve(sess, []string{"gpu"}); code != 0 {
-			t.Fatalf("cmdResolve gpu = %d, stderr %s", code, sess.err.String())
+		resp := resolve(adminKey, "gpu")
+		if !resp.OK {
+			t.Fatalf("resolve gpu = %+v", resp)
 		}
 		var out resolveOutput
-		if err := json.Unmarshal([]byte(strings.TrimSpace(sess.out.String())), &out); err != nil {
+		if err := json.Unmarshal(resp.Payload, &out); err != nil {
 			t.Fatal(err)
 		}
 		if out.Name != "gpu" || out.HostKey != "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGpuHostKeyForTests" ||
@@ -62,70 +66,52 @@ func TestCmdResolve(t *testing.T) {
 		}
 
 		// The `.tunn` suffixed form answers the same.
-		sess.out.Reset()
-		if code := s.cmdResolve(sess, []string{"gpu.tunn"}); code != 0 {
-			t.Fatalf("cmdResolve gpu.tunn = %d, stderr %s", code, sess.err.String())
-		}
-		if !strings.Contains(sess.out.String(), `"name":"gpu"`) || !strings.Contains(sess.out.String(), `192.168.1.20`) {
-			t.Fatalf("suffixed resolve output = %s", sess.out.String())
+		resp = resolve(adminKey, "gpu.tunn")
+		if !resp.OK || !strings.Contains(string(resp.Payload), `"name":"gpu"`) || !strings.Contains(string(resp.Payload), `192.168.1.20`) {
+			t.Fatalf("suffixed resolve = %+v, payload = %s", resp, resp.Payload)
 		}
 
 		// Legacy plus-prefixed forms are rejected.
 		for _, bad := range []string{"tunn.sh+gpu", "node+gpu"} {
-			sess.out.Reset()
-			sess.err.Reset()
-			if code := s.cmdResolve(sess, []string{bad}); code == 0 {
-				t.Fatalf("cmdResolve %q succeeded unexpectedly: %s", bad, sess.out.String())
+			if r := resolve(adminKey, bad); r.OK || r.Code != link.ErrCodeBadTarget {
+				t.Fatalf("resolve %q = %+v, want bad_target error", bad, r)
 			}
 		}
 
-		// A node reporting no candidates prints an empty list, not null, with served streams.
-		sess.out.Reset()
-		if code := s.cmdResolve(sess, []string{"box"}); code != 0 {
-			t.Fatalf("cmdResolve box = %d, stderr %s", code, sess.err.String())
+		// A node reporting no candidates encodes an empty list, not null, with served streams.
+		resp = resolve(adminKey, "box")
+		if !resp.OK {
+			t.Fatalf("resolve box = %+v", resp)
 		}
-		if got := strings.TrimSpace(sess.out.String()); got != `{"name":"box","candidates":[],"streams":["ssh"]}` {
+		if got := string(resp.Payload); got != `{"name":"box","candidates":[],"streams":["ssh"]}` {
 			t.Fatalf("empty candidates output = %s", got)
 		}
 	})
 
 	t.Run("denied", func(t *testing.T) {
-		node := &keyedSession{pk: gpuPK}
-		if code := s.cmdResolve(node, []string{"gpu"}); code == 0 {
-			t.Fatal("resolve allowed a node to resolve itself")
-		}
-		if !strings.Contains(node.err.String(), mesh.ErrDenied.Error()) {
-			t.Fatalf("denied stderr = %q", node.err.String())
+		if r := resolve(gpuKey, "gpu"); r.OK || !strings.Contains(r.Error, mesh.ErrDenied.Error()) {
+			t.Fatalf("self-resolve = %+v, want denied", r)
 		}
 
-		strangerPK, _ := sessionKeyPair(t)
-		stranger := &keyedSession{pk: strangerPK}
-		if code := s.cmdResolve(stranger, []string{"gpu"}); code == 0 {
-			t.Fatal("resolve allowed a key in no room")
+		_, strangerKey := sessionKeyPair(t)
+		if r := resolve(strangerKey, "gpu"); r.OK || r.Code != link.ErrCodeDenied {
+			t.Fatalf("stranger resolve = %+v, want denied", r)
 		}
 	})
 
 	t.Run("offline_and_unknown", func(t *testing.T) {
-		sess := &keyedSession{pk: adminPK}
-		if code := s.cmdResolve(sess, []string{"cpu"}); code == 0 {
-			t.Fatal("resolve of an offline node succeeded")
-		}
-		if !strings.Contains(sess.err.String(), mesh.ErrOffline.Error()) {
-			t.Fatalf("offline stderr = %q", sess.err.String())
+		if r := resolve(adminKey, "cpu"); r.OK || !strings.Contains(r.Error, mesh.ErrOffline.Error()) {
+			t.Fatalf("offline resolve = %+v, want offline", r)
 		}
 
-		sess.err.Reset()
-		if code := s.cmdResolve(sess, []string{"nope"}); code == 0 {
-			t.Fatal("resolve of an unknown node succeeded")
-		}
-		if !strings.Contains(sess.err.String(), mesh.ErrUnknownNode.Error()) {
-			t.Fatalf("unknown stderr = %q", sess.err.String())
+		if r := resolve(adminKey, "nope"); r.OK || !strings.Contains(r.Error, mesh.ErrUnknownNode.Error()) {
+			t.Fatalf("unknown resolve = %+v, want unknown", r)
 		}
 	})
 
-	t.Run("usage", func(t *testing.T) {
-		if code := s.cmdResolve(&keyedSession{}, nil); code != 2 {
-			t.Fatalf("resolve with no args = %d, want 2", code)
+	t.Run("empty_target", func(t *testing.T) {
+		if r := resolve(adminKey, ""); r.OK || r.Code != link.ErrCodeBadTarget {
+			t.Fatalf("resolve empty target = %+v, want bad_target", r)
 		}
 	})
 }
