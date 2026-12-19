@@ -6,12 +6,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 	"time"
-
-	"charm.land/ssh"
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
@@ -32,12 +29,10 @@ const (
 	relaySteadyStateLifetimeMs = 600000
 )
 
-// relayTimeout bounds one relay setup (caller request read and signaling R and
-// B, both ways). A silent caller, relay, or target must not pin a session or
-// node stream. It is a variable so a test can shorten it.
+// relayTimeout bounds one relay setup (signaling R and B, both ways). A silent
+// relay or target must not pin a node stream. It is a variable so a test can
+// shorten it.
 var relayTimeout = 5 * time.Second
-
-var errRelayTimeout = errors.New("timed out reading the relay request")
 
 // relayMergeWindow is how long setupRelays keeps collecting offers after the
 // first relay confirms, so another relay that is nearly ready is folded in
@@ -89,62 +84,6 @@ func newRelayVNI() uint32 {
 	return 1
 }
 
-// cmdRelay is `ssh tunn.sh relay <target>`: the in-room peer-relay signaling
-// of a `tunn dial` caller's rung 3. It authorizes the caller against targetKey
-// with the same Mesh.Resolve check `punch` uses, reads the caller's RelayReq
-// (its candidates), picks up to maxRelays in-room relays, and signals each
-// relay R and the target B over StreamRelay in parallel. The caller gets one
-// RelayResp naming the relays it may race; a room with no eligible relay gets
-// "no peer relay available" after a single round trip, so the caller falls
-// straight back to the central relay.
-//
-// Every stream is bounded by relayTimeout and the node streams are closed on
-// the way out, so a silent node never pins one.
-func (s *Server) cmdRelay(sess ssh.Session, args []string) int {
-	if len(args) != 1 {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: relay <name>")
-		return 2
-	}
-	caller := sessionKey(sess)
-	// Authorize the caller before reading its request, so a denied or unknown
-	// target fails without waiting on input (matching cmdPunch).
-	t, err := s.relayTarget(sess.Context(), caller, args[0])
-	if err != nil {
-		writeRelayErr(sess, err)
-		return 1
-	}
-	var req link.RelayReq
-	if err := readRelayReq(sess, relayTimeout, &req); err != nil {
-		if errors.Is(err, errRelayTimeout) {
-			s.metrics.IncSignal("peer_relay_arm", "timeout")
-		} else {
-			s.metrics.IncSignal("peer_relay_arm", "error")
-		}
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: relay: %v\n", err)
-		return 1
-	}
-	return s.writeRelayResp(sess, s.relayOffers(caller, clientIP(sess.RemoteAddr()), t, req))
-}
-
-// readRelayReq reads the caller's one-line RelayReq bounded by timeout, so a
-// caller that never writes does not pin the command. On the timer it closes
-// the session, which unblocks the read.
-func readRelayReq(sess ssh.Session, timeout time.Duration, req *link.RelayReq) error {
-	timedOut := make(chan struct{})
-	timer := time.AfterFunc(timeout, func() {
-		close(timedOut)
-		_ = sess.Close()
-	})
-	defer timer.Stop()
-	err := proto.ReadRelayLine(sess, req)
-	select {
-	case <-timedOut:
-		return errRelayTimeout
-	default:
-	}
-	return err
-}
-
 // relayTarget authorizes caller against arg with the same Mesh.Resolve check
 // punch uses (waking an offline upstream-backed node if configured) and returns
 // the resolved target.
@@ -162,13 +101,13 @@ func (s *Server) relayTarget(ctx context.Context, caller, arg string) (*mesh.Tar
 	return t, nil
 }
 
-// relaySignal runs the in-room peer-relay signaling for a caller's target: it
-// authorizes the caller, picks up to maxRelays in-room relays and signals each
-// relay R and the target B over StreamRelay in parallel, answering with one
-// RelayResp naming the relays the caller may race (or a "no peer relay
-// available" error after a single round trip). It is shared by the single-shot
-// `relay` command and the multiplexed `signal` command's relay op; ip is the
-// caller's observed source IP (the proximity anchor in a relay pick).
+// relaySignal runs the in-room peer-relay signaling for a caller's target over
+// the multiplexed `signal` stream: it authorizes the caller, picks up to
+// maxRelays in-room relays and signals each relay R and the target B over
+// StreamRelay in parallel, answering with one RelayResp naming the relays the
+// caller may race (or a "no peer relay available" error after a single round
+// trip). ip is the caller's observed source IP (the proximity anchor in a relay
+// pick).
 func (s *Server) relaySignal(ctx context.Context, caller, ip, arg string, req link.RelayReq) (link.RelayResp, error) {
 	t, err := s.relayTarget(ctx, caller, arg)
 	if err != nil {
@@ -362,25 +301,4 @@ func (s *Server) openRelay(t *mesh.Target, ctrl link.RelayControl, timeout time.
 		return nil, errors.New("relay refused the pairing")
 	}
 	return st, nil
-}
-
-// writeRelayResp writes the one-line RelayResp to the caller.
-func (s *Server) writeRelayResp(sess ssh.Session, resp link.RelayResp) int {
-	if err := proto.WriteRelayLine(sess, resp); err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: relay: %v\n", err)
-		return 1
-	}
-	return 0
-}
-
-// writeRelayErr reports a single-shot relay refusal both as a structured
-// RelayResp line on stdout and as a human-readable line on stderr.
-func writeRelayErr(sess ssh.Session, err error) {
-	msg := formatServerErr(err)
-	_ = proto.WriteRelayLine(sess, link.RelayResp{
-		OK:    false,
-		Error: msg,
-		Code:  signalErrorCode(err),
-	})
-	fmt.Fprintln(sess.Stderr(), msg)
 }

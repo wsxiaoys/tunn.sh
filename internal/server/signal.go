@@ -21,16 +21,13 @@ import (
 const maxSignalInflight = 16
 
 // cmdSignal serves `ssh -T <relay> signal`: the persistent, multiplexed
-// signaling session a `tunn dial` caller keeps open instead of forking stock ssh
-// once per resolve/punch/relay call. It reads NDJSON SignalReq lines until the
+// signaling session a `tunn dial` or embedded caller keeps open for resolve,
+// punch, and peer-relay signaling. It reads NDJSON SignalReq lines until the
 // caller half-closes (EOF) or the session's context ends, runs each request in
-// its own goroutine (bounded by maxSignalInflight) reusing the same
-// resolveInfo/punchExchange/relaySignal paths the single-shot commands use, and
-// writes each SignalResp back as it completes — out of order, matched by id, with
-// writes serialized so concurrent responses never interleave.
-//
-// The existing single-shot `resolve`, `punch` and `relay` commands are kept
-// intact for backwards compatibility and Flutter's in-process RelayClient.
+// its own goroutine (bounded by maxSignalInflight) via resolveInfo,
+// punchExchange, and relaySignal, and writes each SignalResp back as it
+// completes — out of order, matched by id, with writes serialized so concurrent
+// responses never interleave.
 func (s *Server) cmdSignal(sess ssh.Session) int {
 	return s.cmdSignalWith(sess.Context(), sess)
 }

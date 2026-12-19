@@ -47,7 +47,7 @@ func (s *Server) checkSkillsAccess(sess ssh.Session, res store.LookupResult, ok 
 		return false
 	}
 	if res.IsApp() {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s); it may not access %s (an app is access-only: it may run info, resolve, punch, relay, signal, diag, push, and ssh -J to a node)%s",
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s); it may not access %s (an app is access-only: it may run info, signal, diag, push, and ssh -J to a node)%s",
 			res.Name(), s.skillsTarget(), nl)
 		_ = sess.Exit(1)
 		return false

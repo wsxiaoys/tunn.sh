@@ -18,8 +18,7 @@ import (
 // with its own local STUN gather (the RelayTransport contract); any setup
 // failure — a dial error or a relay refusal — surfaces verbatim from the
 // handle's Exchange. The exchange itself is issued over the connection's
-// multiplexed `signal` stream, falling back to a single-shot `punch <target>`
-// session on a relay that does not serve `signal`.
+// multiplexed `signal` stream.
 func (c *RelayClient) StartPunch(ctx context.Context) (link.RelayPunch, error) {
 	sctx, cancel := context.WithCancel(ctx)
 	ap := &asyncPunch{cancel: cancel, ready: make(chan struct{})}

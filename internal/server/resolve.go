@@ -2,54 +2,24 @@ package server
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-
-	"charm.land/ssh"
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 )
 
-// resolveOutput is the one JSON line `resolve` prints: the node's name, its
-// direct-link candidates, its inner SSH host key, and the diagnostic metadata
-// `tunn ping` reports (NAT class, holding-edge region, served stream kinds).
-// Candidates is never null in the output — a node reporting none prints an
-// empty list — so the caller always parses a list. It is proto.ResolveInfo so
-// the caller decodes exactly what the server wrote.
+// resolveOutput is the JSON payload the `signal` command's `resolve` op
+// returns: the node's name, its direct-link candidates, its inner SSH host key,
+// and the diagnostic metadata `tunn ping` reports (NAT class, holding-edge
+// region, served stream kinds). Candidates is never null in the output — a node
+// reporting none encodes an empty list — so the caller always parses a list. It
+// is proto.ResolveInfo so the caller decodes exactly what the server wrote.
 type resolveOutput = proto.ResolveInfo
 
-// cmdResolve prints the direct-link candidates (and host key) of a node as one
-// JSON line on stdout, so `tunn dial` can try them before falling back to the
-// relay. It authorizes the caller with the same Mesh.Resolve check
-// `direct-tcpip` uses, so a caller only learns the candidates of a node it may
-// reach; an unknown, offline or denied target is an error on stderr and a
-// non-zero exit. The target may be a bare name or the `<name>.tunn` form.
-func (s *Server) cmdResolve(sess ssh.Session, args []string) int {
-	if len(args) != 1 {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: resolve <name>")
-		return 2
-	}
-	out, err := s.resolveInfo(sess.Context(), sessionKey(sess), args[0])
-	if err != nil {
-		fmt.Fprintln(sess.Stderr(), formatServerErr(err))
-		return 1
-	}
-	b, err := json.Marshal(out)
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-		return 1
-	}
-	fmt.Fprintln(sess, string(b))
-	return 0
-}
-
-// resolveInfo builds the metadata a `resolve` answers with for arg: the node's
-// name, direct-link candidates, inner SSH host key and diagnostic metadata. It
-// is shared by the single-shot `resolve` command and the multiplexed `signal`
-// command's resolve op. It authorizes the caller with the same Mesh.Resolve
-// check `direct-tcpip` uses.
+// resolveInfo builds the metadata a `signal` `resolve` op answers with for arg:
+// the node's name, direct-link candidates, inner SSH host key and diagnostic
+// metadata. It authorizes the caller with the same Mesh.Resolve check
+// `direct-tcpip` uses.
 func (s *Server) resolveInfo(ctx context.Context, key, arg string) (resolveOutput, error) {
 	name, host, err := resolveTarget(arg)
 	if err != nil {

@@ -25,9 +25,7 @@ import (
 // RelayPool shares one *ssh.Client per (relay, user, caller key, host-key pin)
 // across every RelayClient in the process, and each pooled connection carries a
 // single lazily-opened `signal` session that multiplexes resolve/punch/relay by
-// ID (the same NDJSON protocol internal/server/signal.go serves). A relay that
-// does not speak `signal` is remembered per connection and the caller
-// transparently falls back to the legacy single-shot sessions.
+// ID (the same NDJSON protocol internal/server/signal.go serves).
 
 // defaultRelayPoolIdle is how long a pooled connection may sit unused before
 // the reaper closes it. It matches the desktop ControlMaster's ControlPersist=300.

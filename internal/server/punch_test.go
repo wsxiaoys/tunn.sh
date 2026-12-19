@@ -1,11 +1,9 @@
 package server
 
 import (
-	"bytes"
 	"encoding/json"
 	"io"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -51,49 +49,6 @@ func servePunchNode(sess *yamux.Session, resp link.PunchResp, reqs chan<- link.P
 	}()
 }
 
-// punchSession is an ssh.Session whose stdin is the caller's PunchReq and whose
-// stdout captures the PunchResp. The remaining methods are promoted from the
-// embedded (nil) interface or stubbed, as keyedSession does.
-type punchSession struct {
-	ssh.Session
-	pk          ssh.PublicKey
-	in          bytes.Buffer
-	out         bytes.Buffer
-	err         bytes.Buffer
-	writeClosed bool
-}
-
-func (f *punchSession) Read(p []byte) (int, error) { return f.in.Read(p) }
-func (f *punchSession) Write(p []byte) (int, error) {
-	if f.writeClosed {
-		return 0, io.ErrClosedPipe
-	}
-	return f.out.Write(p)
-}
-func (f *punchSession) Stderr() io.ReadWriter    { return &f.err }
-func (f *punchSession) PublicKey() ssh.PublicKey { return f.pk }
-func (f *punchSession) CloseWrite() error        { f.writeClosed = true; return nil }
-func (f *punchSession) Close() error             { return nil }
-func (f *punchSession) Context() ssh.Context     { return nil }
-
-// silentPunchSession's stdin never yields a byte: Read blocks until Close, so a
-// test can prove cmdPunch's read of the caller's request line is bounded.
-type silentPunchSession struct {
-	punchSession
-	closed chan struct{}
-	once   sync.Once
-}
-
-func (f *silentPunchSession) Read([]byte) (int, error) {
-	<-f.closed
-	return 0, io.EOF
-}
-
-func (f *silentPunchSession) Close() error {
-	f.once.Do(func() { close(f.closed) })
-	return nil
-}
-
 // punchServer builds a local-mesh server with a room owned by a fresh admin.
 func punchServer(t *testing.T) (s *Server, roomID string, adminPK ssh.PublicKey) {
 	t.Helper()
@@ -109,9 +64,9 @@ func punchServer(t *testing.T) (s *Server, roomID string, adminPK ssh.PublicKey)
 	return &Server{Mesh: mesh.New(st), Public: ParsePublic("tunn.sh")}, room.ID, adminPK
 }
 
-// An authorized caller punches a same-edge node: the PunchReq reaches the
-// node and the PunchResp comes back as one JSON line on the caller's stdout.
-func TestCmdPunchSameEdge(t *testing.T) {
+// An authorized caller punches a same-edge node over `signal`: the PunchReq
+// reaches the node and the PunchResp comes back in SignalResp.Payload.
+func TestPunchSameEdge(t *testing.T) {
 	t.Parallel()
 	s, room, adminPK := punchServer(t)
 	s.metrics = metrics.New("")
@@ -126,17 +81,20 @@ func TestCmdPunchSameEdge(t *testing.T) {
 		Candidates: []link.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 40000}}}, reqs)
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
 
-	caller := &punchSession{pk: adminPK}
-	if err := proto.WritePunchLine(&caller.in, link.PunchReq{Token: "tok", Version: 1,
-		Candidates: []link.Candidate{{Type: "srflx", Host: "198.51.100.9", Port: 5000}}}); err != nil {
+	payload, err := json.Marshal(link.PunchReq{Token: "tok", Version: 1,
+		Candidates: []link.Candidate{{Type: "srflx", Host: "198.51.100.9", Port: 5000}}})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if code := s.cmdPunch(caller, []string{"gpu"}); code != 0 {
-		t.Fatalf("cmdPunch = %d, stderr %s", code, caller.err.String())
+	sigResp := s.handleSignal(t.Context(), store.KeyString(adminPK), "", proto.SignalReq{
+		ID: 1, Op: proto.SignalOpPunch, Target: "gpu", Payload: payload,
+	})
+	if !sigResp.OK {
+		t.Fatalf("signal punch = %+v", sigResp)
 	}
 	var resp link.PunchResp
-	if err := json.Unmarshal([]byte(strings.TrimSpace(caller.out.String())), &resp); err != nil {
-		t.Fatalf("punch response %q: %v", caller.out.String(), err)
+	if err := json.Unmarshal(sigResp.Payload, &resp); err != nil {
+		t.Fatalf("punch response %q: %v", sigResp.Payload, err)
 	}
 	if !resp.OK || resp.HostKey != fakeNodeHostKey || len(resp.Candidates) != 1 || resp.Candidates[0].Port != 40000 {
 		t.Fatalf("PunchResp = %+v", resp)
@@ -153,11 +111,11 @@ func TestCmdPunchSameEdge(t *testing.T) {
 
 // A caller on one edge punches a node another edge holds: the punch stream is
 // spliced through the inter-edge path, and the node's answer still comes back.
-func TestCmdPunchCrossEdge(t *testing.T) {
+func TestPunchCrossEdge(t *testing.T) {
 	mr := miniredis.RunT(t)
 	addrA, addrB := freeEdgeAddr(t), freeEdgeAddr(t)
 	a, b := newRedisServer(t, mr, addrA), newRedisServer(t, mr, addrB)
-	adminPK, adminKey := sessionKeyPair(t)
+	_, adminKey := sessionKeyPair(t)
 	room, err := a.Mesh.Store.CreateRoom(adminKey)
 	if err != nil {
 		t.Fatal(err)
@@ -174,16 +132,19 @@ func TestCmdPunchCrossEdge(t *testing.T) {
 	waitFor(t, "lease registered", func() bool { return leaseIn(t, mr, gpuKey)["edge_id"] != nil })
 
 	// The caller reaches b; b splices to a.
-	caller := &punchSession{pk: adminPK}
-	if err := proto.WritePunchLine(&caller.in, link.PunchReq{Token: "crosstok"}); err != nil {
+	payload, err := json.Marshal(link.PunchReq{Token: "crosstok"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if code := b.cmdPunch(caller, []string{"gpu"}); code != 0 {
-		t.Fatalf("cmdPunch = %d, stderr %s", code, caller.err.String())
+	sigResp := b.handleSignal(t.Context(), adminKey, "", proto.SignalReq{
+		ID: 1, Op: proto.SignalOpPunch, Target: "gpu", Payload: payload,
+	})
+	if !sigResp.OK {
+		t.Fatalf("signal punch = %+v", sigResp)
 	}
 	var resp link.PunchResp
-	if err := json.Unmarshal([]byte(strings.TrimSpace(caller.out.String())), &resp); err != nil {
-		t.Fatalf("punch response %q: %v", caller.out.String(), err)
+	if err := json.Unmarshal(sigResp.Payload, &resp); err != nil {
+		t.Fatalf("punch response %q: %v", sigResp.Payload, err)
 	}
 	if !resp.OK || resp.HostKey != fakeNodeHostKey {
 		t.Fatalf("PunchResp = %+v", resp)
@@ -198,10 +159,10 @@ func TestCmdPunchCrossEdge(t *testing.T) {
 	}
 }
 
-// punch fails cleanly — a non-zero exit and the reason on stderr — for a node
-// without StreamPunch (an old client), an offline node, an unauthorized caller
-// and a missing argument, so the caller falls back to the relay.
-func TestCmdPunchErrors(t *testing.T) {
+// punch fails cleanly for a node without StreamPunch (an old client), an
+// offline node, an unauthorized caller, and an empty target, so the caller
+// falls back to the relay.
+func TestPunchErrors(t *testing.T) {
 	s, room, adminPK := punchServer(t)
 	s.metrics = metrics.New("")
 	gpuKey := testKey(t)
@@ -211,42 +172,38 @@ func TestCmdPunchErrors(t *testing.T) {
 	connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
 
-	caller := &punchSession{pk: adminPK}
-	if code := s.cmdPunch(caller, []string{"gpu"}); code == 0 {
-		t.Fatal("punch of a node without StreamPunch succeeded")
+	adminKey := store.KeyString(adminPK)
+	payload, _ := json.Marshal(link.PunchReq{Token: "tok"})
+	punch := func(key, target string) proto.SignalResp {
+		return s.handleSignal(t.Context(), key, "", proto.SignalReq{
+			ID: 1, Op: proto.SignalOpPunch, Target: target, Payload: payload,
+		})
 	}
-	if !strings.Contains(caller.err.String(), "too old") {
-		t.Fatalf("old-node stderr = %q; want the too-old reason", caller.err.String())
+
+	if r := punch(adminKey, "gpu"); r.OK || !strings.Contains(r.Error, "too old") || r.Code != link.ErrCodeUnsupported {
+		t.Fatalf("old-node punch = %+v; want too-old / unsupported", r)
 	}
 
 	if _, err := s.Mesh.AddNode(room, testKey(t), "cpu"); err != nil {
 		t.Fatal(err)
 	}
-	caller.err.Reset()
-	if code := s.cmdPunch(caller, []string{"cpu"}); code == 0 {
-		t.Fatal("punch of an offline node succeeded")
-	}
-	if !strings.Contains(caller.err.String(), mesh.ErrOffline.Error()) {
-		t.Fatalf("offline stderr = %q", caller.err.String())
+	if r := punch(adminKey, "cpu"); r.OK || !strings.Contains(r.Error, mesh.ErrOffline.Error()) || r.Code != link.ErrCodeOffline {
+		t.Fatalf("offline punch = %+v; want offline", r)
 	}
 
-	strangerPK, _ := sessionKeyPair(t)
-	stranger := &punchSession{pk: strangerPK}
-	if code := s.cmdPunch(stranger, []string{"gpu"}); code == 0 {
-		t.Fatal("punch by a key in no room succeeded")
-	}
-	if !strings.Contains(stranger.err.String(), mesh.ErrDenied.Error()) {
-		t.Fatalf("denied stderr = %q", stranger.err.String())
+	_, strangerKey := sessionKeyPair(t)
+	if r := punch(strangerKey, "gpu"); r.OK || !strings.Contains(r.Error, mesh.ErrDenied.Error()) || r.Code != link.ErrCodeDenied {
+		t.Fatalf("stranger punch = %+v; want denied", r)
 	}
 
-	if code := s.cmdPunch(caller, nil); code != 2 {
-		t.Fatalf("punch with no args = %d, want 2", code)
+	if r := punch(adminKey, ""); r.OK || r.Code != link.ErrCodeBadTarget {
+		t.Fatalf("empty-target punch = %+v; want bad_target", r)
 	}
 }
 
 // A node that accepts the punch stream and never answers does not pin it: the
 // exchange is bounded by punchTimeout, which tears the node stream down.
-func TestCmdPunchTimeoutCleanup(t *testing.T) {
+func TestPunchTimeoutCleanup(t *testing.T) {
 	old := punchTimeout
 	punchTimeout = 100 * time.Millisecond
 	defer func() { punchTimeout = old }()
@@ -277,16 +234,15 @@ func TestCmdPunchTimeoutCleanup(t *testing.T) {
 	}()
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
 
-	caller := &punchSession{pk: adminPK}
-	if err := proto.WritePunchLine(&caller.in, link.PunchReq{Token: "tok"}); err != nil {
-		t.Fatal(err)
-	}
+	payload, _ := json.Marshal(link.PunchReq{Token: "tok"})
 	start := time.Now()
-	if code := s.cmdPunch(caller, []string{"gpu"}); code == 0 {
-		t.Fatalf("cmdPunch on timeout = 0, want non-zero")
+	if r := s.handleSignal(t.Context(), store.KeyString(adminPK), "", proto.SignalReq{
+		ID: 1, Op: proto.SignalOpPunch, Target: "gpu", Payload: payload,
+	}); r.OK {
+		t.Fatalf("signal punch on timeout = %+v, want error", r)
 	}
 	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("cmdPunch blocked %v; want it bounded by punchTimeout", d)
+		t.Fatalf("punchExchange blocked %v; want it bounded by punchTimeout", d)
 	}
 	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "punch", "result": "timeout"}); got != 1 {
 		t.Fatalf("tunn_signal_total{punch,timeout} = %v, want 1", got)
@@ -295,51 +251,5 @@ func TestCmdPunchTimeoutCleanup(t *testing.T) {
 	case <-tornDown:
 	case <-time.After(time.Second):
 		t.Fatal("the node's punch stream was not torn down on timeout")
-	}
-}
-
-// cmdPunch reads the caller's PunchReq raw and bounded: a line longer than
-// maxPunchLine is refused at once, before the node is reached, and a caller that
-// never writes is bounded by punchTimeout, so neither pins the command.
-func TestCmdPunchRequestLineBounds(t *testing.T) {
-	s, room, adminPK := punchServer(t)
-	s.metrics = metrics.New("")
-	gpuKey := testKey(t)
-	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
-		t.Fatal(err)
-	}
-	sess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64",
-		Streams: []string{proto.StreamSSH, proto.StreamPunch}, HostKey: fakeNodeHostKey})
-	servePunchNode(sess, link.PunchResp{OK: true, HostKey: fakeNodeHostKey}, nil)
-	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
-
-	// A line with no newline within maxPunchLine is refused before the node.
-	oversized := &punchSession{pk: adminPK}
-	oversized.in.WriteString(strings.Repeat("x", 9000))
-	start := time.Now()
-	if code := s.cmdPunch(oversized, []string{"gpu"}); code == 0 {
-		t.Fatal("punch with an oversized request line succeeded")
-	}
-	if d := time.Since(start); d > time.Second {
-		t.Fatalf("oversized request line took %v; want an immediate refusal", d)
-	}
-	if !strings.Contains(oversized.err.String(), "too long") {
-		t.Fatalf("oversized stderr = %q; want the line-too-long reason", oversized.err.String())
-	}
-
-	// A caller that never writes is bounded by punchTimeout.
-	old := punchTimeout
-	punchTimeout = 100 * time.Millisecond
-	defer func() { punchTimeout = old }()
-	silent := &silentPunchSession{punchSession: punchSession{pk: adminPK}, closed: make(chan struct{})}
-	start = time.Now()
-	if code := s.cmdPunch(silent, []string{"gpu"}); code == 0 {
-		t.Fatal("punch with a silent caller succeeded")
-	}
-	if d := time.Since(start); d < punchTimeout || d > punchTimeout+2*time.Second {
-		t.Fatalf("silent caller took %v; want it bounded by punchTimeout (%v)", d, punchTimeout)
-	}
-	if !strings.Contains(silent.err.String(), "timed out") {
-		t.Fatalf("silent stderr = %q; want the timeout reason", silent.err.String())
 	}
 }

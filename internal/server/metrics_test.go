@@ -433,18 +433,21 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 	}
 
 	// Signal ops: resolve (ok + not_found), punch (unsupported), peer_relay_arm (no_relay).
-	runSSH(t, cl, "resolve "+node.Name)
-	runSSH(t, cl, "resolve nonexistent")
-	runSSH(t, cl, "punch "+node.Name)
 	if resp := s.handleSignal(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: node.Name}); !resp.OK {
 		t.Fatalf("handleSignal resolve failed: %+v", resp)
 	}
-	if resp := s.handleSignal(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 2, Op: proto.SignalOpRelay, Target: node.Name}); !resp.OK {
+	if resp := s.handleSignal(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "nonexistent"}); resp.OK {
+		t.Fatalf("handleSignal resolve nonexistent succeeded: %+v", resp)
+	}
+	if resp := s.handleSignal(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 3, Op: proto.SignalOpPunch, Target: node.Name}); resp.OK {
+		t.Fatalf("handleSignal punch unsupported succeeded: %+v", resp)
+	}
+	if resp := s.handleSignal(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 4, Op: proto.SignalOpRelay, Target: node.Name}); !resp.OK {
 		t.Fatalf("handleSignal relay failed: %+v", resp)
 	}
 
-	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "resolve", "result": "ok"}); got != 2 {
-		t.Errorf("tunn_signal_total{resolve,ok} = %v, want 2 (1 single-shot + 1 multiplexed, no double-count)", got)
+	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "resolve", "result": "ok"}); got != 1 {
+		t.Errorf("tunn_signal_total{resolve,ok} = %v, want 1", got)
 	}
 	if got := gatherMetricValue(t, s, "tunn_signal_total", map[string]string{"op": "resolve", "result": "not_found"}); got != 1 {
 		t.Errorf("tunn_signal_total{resolve,not_found} = %v, want 1", got)
