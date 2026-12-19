@@ -68,6 +68,7 @@ class BrowserProxyState extends ChangeNotifier {
   bool _vpnModeEnabled = false;
   bool _vpnProfileInstalled = false;
   bool _vpnPermissionDenied = false;
+  bool _vpnBusy = false;
   int _proxyGeneration = 0;
   int _exitGeneration = 0;
   bool _disposed = false;
@@ -92,14 +93,24 @@ class BrowserProxyState extends ChangeNotifier {
   /// or `"only:<code>"`).
   String get exitRoute => _exitRoute;
 
-  /// Whether System VPN (TUN) mode is enabled (UI mock state).
+  /// Whether System VPN (TUN) mode is enabled.
   bool get vpnModeEnabled => _vpnModeEnabled;
 
-  /// Whether the mock system VPN profile has been installed in this session.
+  /// Whether the OS VPN profile is currently installed.
   bool get vpnProfileInstalled => _vpnProfileInstalled;
 
-  /// Whether the user explicitly denied the mock VPN profile install prompt.
+  /// Whether the user explicitly denied the OS VPN profile install prompt.
   bool get vpnPermissionDenied => _vpnPermissionDenied;
+
+  /// Whether a System VPN profile installation or transition is in flight.
+  bool get vpnBusy => _vpnBusy;
+
+  /// Whether System VPN mode is actively routing traffic through an exit node
+  /// (so the built-in browser should bypass its loopback SOCKS5 proxy).
+  bool get isSystemVpnActive =>
+      _vpnModeEnabled &&
+      _exitNodeName != null &&
+      _exitStatus != BrowserExitStatus.off;
 
   /// Updates the System VPN mode flag and notifies listeners if it changed.
   /// Enabling clears any prior permission-denied state.
@@ -116,27 +127,45 @@ class BrowserProxyState extends ChangeNotifier {
     return true;
   }
 
-  /// Marks the mock system VPN profile as installed and clears any prior
-  /// permission-denied state.
-  bool markVpnProfileInstalled() {
-    if (_vpnProfileInstalled && !_vpnPermissionDenied) {
+  /// Updates whether the OS VPN profile is installed and clears any prior
+  /// permission-denied state when installed.
+  bool setVpnProfileInstalled(bool installed) {
+    final nextDenied = installed ? false : _vpnPermissionDenied;
+    if (_vpnProfileInstalled == installed &&
+        _vpnPermissionDenied == nextDenied) {
       return false;
     }
-    _vpnProfileInstalled = true;
-    _vpnPermissionDenied = false;
+    _vpnProfileInstalled = installed;
+    _vpnPermissionDenied = nextDenied;
     if (!_disposed) {
       notifyListeners();
     }
     return true;
   }
 
-  /// Updates the mock VPN permission-denied flag and notifies listeners if it
+  /// Marks the OS VPN profile as installed and clears any prior
+  /// permission-denied state.
+  bool markVpnProfileInstalled() => setVpnProfileInstalled(true);
+
+  /// Updates the VPN permission-denied flag and notifies listeners if it
   /// changed.
   bool setVpnPermissionDenied(bool denied) {
     if (_vpnPermissionDenied == denied) {
       return false;
     }
     _vpnPermissionDenied = denied;
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return true;
+  }
+
+  /// Updates whether a VPN profile install or start transition is in flight.
+  bool setVpnBusy(bool busy) {
+    if (_vpnBusy == busy) {
+      return false;
+    }
+    _vpnBusy = busy;
     if (!_disposed) {
       notifyListeners();
     }

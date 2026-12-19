@@ -24,6 +24,7 @@ class BrowserStorageRepository implements BrowserStorage {
   static const String tabsKey = 'tunn.browser_tabs.v1';
   static const String rewriteHostsKey = 'tunn.browser_rewrite_host.v1';
   static const String exitRouteKey = 'tunn.browser_exit_route.v1';
+  static const String vpnModeKey = 'tunn.browser_vpn_mode.v1';
 
   final KvStore _storage;
 
@@ -140,6 +141,20 @@ class BrowserStorageRepository implements BrowserStorage {
       return _storage.delete(exitRouteKey);
     }
     return _storage.write(exitRouteKey, trimmed);
+  }
+
+  @override
+  Future<bool> loadVpnModeEnabled() async {
+    final raw = await _storage.read(vpnModeKey);
+    return raw?.trim().toLowerCase() == 'true';
+  }
+
+  @override
+  Future<void> saveVpnModeEnabled(bool enabled) {
+    if (!enabled) {
+      return _storage.delete(vpnModeKey);
+    }
+    return _storage.write(vpnModeKey, 'true');
   }
 
   /// Normalizes and caps per-origin Host-rewrite entries to the last

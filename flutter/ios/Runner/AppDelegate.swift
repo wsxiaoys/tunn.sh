@@ -18,6 +18,7 @@ import UserNotifications
   private let networkPathMonitor = TunnNetworkPathMonitor()
   private let feedbackBridge = TunnFeedbackBridge()
   private let shareBridge = TunnShareBridge()
+  private let vpnBridge = TunnVpnBridge()
   private var backgroundGraceTask: UIBackgroundTaskIdentifier = .invalid
   private var backgroundGraceEndWorkItem: DispatchWorkItem?
 
@@ -162,6 +163,7 @@ import UserNotifications
     networkPathMonitor.register(with: engineBridge.pluginRegistry)
     feedbackBridge.register(with: engineBridge.pluginRegistry)
     shareBridge.register(with: engineBridge.pluginRegistry)
+    vpnBridge.register(with: engineBridge.pluginRegistry)
   }
 
   /// Registers Pigeon's `TunnExternalUrlHostApi` (`lib/core/platform/external_url_opener.dart`):

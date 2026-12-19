@@ -23,6 +23,8 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     case .reused(let pooledWebView, let pooledStore, _):
       if let proxy = BrowserProxyConfig.socksProxy(from: params) {
         pooledStore.proxyConfigurations = [proxy]
+      } else {
+        pooledStore.proxyConfigurations = []
       }
       pooledWebView.removeFromSuperview()
       pooledWebView.frame = frame
@@ -273,6 +275,8 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     let store = WKWebsiteDataStore.default()
     if let proxy = BrowserProxyConfig.socksProxy(from: params) {
       store.proxyConfigurations = [proxy]
+    } else {
+      store.proxyConfigurations = []
     }
     configuration.websiteDataStore = store
     // Play embedded HTML5 media in place instead of jumping to the system

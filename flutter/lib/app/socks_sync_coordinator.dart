@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
@@ -66,12 +67,14 @@ class SocksSyncCoordinator {
   void sync() {
     if (_disposed) return;
     if (_roomController.status == RoomStatus.needsSetup) {
-      // Disconnected or re-enrolled: tear the proxy down and drop every tab,
-      // even when this build has no embedded engine (socksProxy == null).
+      // Disconnected or re-enrolled: tear the proxy and any active System VPN
+      // down and drop every tab, even when this build has no embedded engine
+      // (socksProxy == null).
       _socksProxy?.stop();
       _socksNodesSynced = null;
       _endpointNotifier.value = null;
       _browserWorkspace.resetProxy();
+      unawaited(_browserWorkspace.stopSystemVpn());
       unawaited(_browserWorkspace.closeAllTabs(includeEphemeral: true));
       return;
     }
@@ -140,6 +143,30 @@ class SocksSyncCoordinator {
       _endpointNotifier.value = endpoint;
     }
     return endpoint;
+  }
+
+  /// Builds the [SystemVpnStartConfig] for starting the OS System VPN tunnel
+  /// against the current room's relay, identity, nodes, and routing policy.
+  /// Returns `null` when room credentials are not available.
+  SystemVpnStartConfig? buildVpnStartConfig(String exitNode) {
+    final keyPem = _roomController.identity?.privateKeyPem ?? '';
+    if (keyPem.trim().isEmpty) {
+      return null;
+    }
+    final relay = _roomController.relay;
+    final nodes = <Map<String, String>>[
+      for (final node in _roomController.room?.nodes ?? const <RoomNode>[])
+        <String, String>{'name': node.name, 'host_key': node.hostKey},
+    ];
+    return SystemVpnStartConfig(
+      relay: _relayAddress(relay),
+      user: 'tunn.sh',
+      keyPem: keyPem,
+      relayHostKey: _effectiveRelayHostKey,
+      nodes: nodes,
+      exitNode: exitNode,
+      routePolicy: _browserWorkspace.exitRoute,
+    );
   }
 
   /// Propagates a rebound loopback proxy endpoint to open browser tabs.

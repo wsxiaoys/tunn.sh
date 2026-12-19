@@ -24,3 +24,7 @@ TUNN_NSE_CODE_SIGN_STYLE = Manual
 TUNN_NSE_PROFILE_SPECIFIER = <NotificationService App Store profile name>
 TUNN_LA_CODE_SIGN_STYLE = Manual
 TUNN_LA_PROFILE_SPECIFIER = <LiveActivity App Store profile name>
+TUNN_SE_CODE_SIGN_STYLE = Manual
+TUNN_SE_PROFILE_SPECIFIER = <ShareExtension App Store profile name>
+TUNN_PT_CODE_SIGN_STYLE = Manual
+TUNN_PT_PROFILE_SPECIFIER = <PacketTunnel App Store profile name>
