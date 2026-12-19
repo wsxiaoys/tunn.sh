@@ -140,9 +140,16 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
       vpnModeEnabled: workspace.vpnModeEnabled,
       vpnProfileInstalled: workspace.vpnProfileInstalled,
       vpnPermissionDenied: workspace.vpnPermissionDenied,
-      onVpnModeChanged: workspace.setVpnModeEnabled,
-      onVpnProfileInstalled: workspace.markVpnProfileInstalled,
-      onVpnPermissionDeniedChanged: workspace.setVpnPermissionDenied,
+      vpnBusy: workspace.vpnBusy,
+      onToggleVpnMode: workspace.toggleVpnMode,
+      refreshListenable: workspace.proxyState,
+      readSelectedNodeName: () => workspace.exitNodeName,
+      readStatus: () => workspace.exitStatus,
+      readExitRoute: () => workspace.exitRoute,
+      readVpnModeEnabled: () => workspace.vpnModeEnabled,
+      readVpnProfileInstalled: () => workspace.vpnProfileInstalled,
+      readVpnPermissionDenied: () => workspace.vpnPermissionDenied,
+      readVpnBusy: () => workspace.vpnBusy,
     );
     if (!mounted || selection == null) {
       return;

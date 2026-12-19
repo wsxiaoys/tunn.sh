@@ -76,6 +76,13 @@
 		78F500842EC4000100C636F1 /* ShareStaging.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F500812EC4000100C636F1 /* ShareStaging.swift */; };
 		78F500922EC4000100C636F1 /* ShareStagingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F500912EC4000100C636F1 /* ShareStagingTests.swift */; };
 		78F500172EC4000100C636F1 /* TunnShareExtension.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 78F500062EC4000100C636F1 /* TunnShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		78F700122EC4000100C636F1 /* TunnVpnBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700022EC4000100C636F1 /* TunnVpnBridge.swift */; };
+		78F700152EC4000100C636F1 /* PacketTunnelProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700032EC4000100C636F1 /* PacketTunnelProvider.swift */; };
+		78F700172EC4000100C636F1 /* PacketTunnel.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 78F700062EC4000100C636F1 /* PacketTunnel.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		78F700192EC4000100C636F1 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 78F700082EC4000100C636F1 /* NetworkExtension.framework */; };
+		78F7001A2EC4000100C636F1 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 78F700082EC4000100C636F1 /* NetworkExtension.framework */; };
+		78F700822EC4000100C636F1 /* TunnVpnShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700812EC4000100C636F1 /* TunnVpnShared.swift */; };
+		78F700832EC4000100C636F1 /* TunnVpnShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700812EC4000100C636F1 /* TunnVpnShared.swift */; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
@@ -110,6 +117,13 @@
 			remoteGlobalIDString = 78F500502EC4000100C636F1;
 			remoteInfo = TunnShareExtension;
 		};
+		78F700412EC4000100C636F1 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 97C146E61CF9000F007C117D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 78F700502EC4000100C636F1;
+			remoteInfo = PacketTunnel;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -121,6 +135,7 @@
 			files = (
 				78F100172EC4000100C636F1 /* NotificationService.appex in Embed App Extensions */,
 				78F500172EC4000100C636F1 /* TunnShareExtension.appex in Embed App Extensions */,
+				78F700172EC4000100C636F1 /* PacketTunnel.appex in Embed App Extensions */,
 			);
 			name = "Embed App Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -204,6 +219,13 @@
 		78F500062EC4000100C636F1 /* TunnShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = TunnShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		78F500812EC4000100C636F1 /* ShareStaging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareStaging.swift; sourceTree = "<group>"; };
 		78F500912EC4000100C636F1 /* ShareStagingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareStagingTests.swift; sourceTree = "<group>"; };
+		78F700022EC4000100C636F1 /* TunnVpnBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnVpnBridge.swift; sourceTree = "<group>"; };
+		78F700032EC4000100C636F1 /* PacketTunnelProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTunnelProvider.swift; sourceTree = "<group>"; };
+		78F700042EC4000100C636F1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		78F700052EC4000100C636F1 /* PacketTunnel.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PacketTunnel.entitlements; sourceTree = "<group>"; };
+		78F700062EC4000100C636F1 /* PacketTunnel.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PacketTunnel.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		78F700082EC4000100C636F1 /* NetworkExtension.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = NetworkExtension.framework; path = System/Library/Frameworks/NetworkExtension.framework; sourceTree = SDKROOT; };
+		78F700812EC4000100C636F1 /* TunnVpnShared.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnVpnShared.swift; sourceTree = "<group>"; };
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
 		9740EEB31CF90195004384FC /* Generated.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Generated.xcconfig; path = Flutter/Generated.xcconfig; sourceTree = "<group>"; };
@@ -238,11 +260,20 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		78F700322EC4000100C636F1 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				78F700192EC4000100C636F1 /* NetworkExtension.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		97C146EB1CF9000F007C117D /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 				78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */,
+				78F7001A2EC4000100C636F1 /* NetworkExtension.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -272,6 +303,7 @@
 				78F200012EC4000100C636F1 /* LiveActivityAttributes.swift */,
 				78F100712EC4000100C636F1 /* BrowserNavigationPolicy.swift */,
 				78F500812EC4000100C636F1 /* ShareStaging.swift */,
+				78F700812EC4000100C636F1 /* TunnVpnShared.swift */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -306,11 +338,22 @@
 			path = TunnShareExtension;
 			sourceTree = "<group>";
 		};
+		78F700222EC4000100C636F1 /* PacketTunnel */ = {
+			isa = PBXGroup;
+			children = (
+				78F700032EC4000100C636F1 /* PacketTunnelProvider.swift */,
+				78F700042EC4000100C636F1 /* Info.plist */,
+				78F700052EC4000100C636F1 /* PacketTunnel.entitlements */,
+			);
+			path = PacketTunnel;
+			sourceTree = "<group>";
+		};
 		78F200232EC4000100C636F1 /* Frameworks */ = {
 			isa = PBXGroup;
 			children = (
 				78F200082EC4000100C636F1 /* WidgetKit.framework */,
 				78F200092EC4000100C636F1 /* SwiftUI.framework */,
+				78F700082EC4000100C636F1 /* NetworkExtension.framework */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -336,6 +379,7 @@
 				78F100222EC4000100C636F1 /* NotificationService */,
 				78F200222EC4000100C636F1 /* TunnLiveActivity */,
 				78F500222EC4000100C636F1 /* TunnShareExtension */,
+				78F700222EC4000100C636F1 /* PacketTunnel */,
 				78F200232EC4000100C636F1 /* Frameworks */,
 				97C146EF1CF9000F007C117D /* Products */,
 				331C8082294A63A400263BE5 /* RunnerTests */,
@@ -350,6 +394,7 @@
 				78F100062EC4000100C636F1 /* NotificationService.appex */,
 				78F200062EC4000100C636F1 /* TunnLiveActivity.appex */,
 				78F500062EC4000100C636F1 /* TunnShareExtension.appex */,
+				78F700062EC4000100C636F1 /* PacketTunnel.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -381,6 +426,7 @@
 				78F300052EC4000100C636F1 /* NetworkBridge.g.swift */,
 				78F500012EC4000100C636F1 /* ShareBridge.g.swift */,
 				78F500022EC4000100C636F1 /* TunnShareBridge.swift */,
+				78F700022EC4000100C636F1 /* TunnVpnBridge.swift */,
 				78F200022EC4000100C636F1 /* TunnLiveActivityManager.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 				7884E8702EC3CC0700C636F3 /* PrivacyInfo.xcprivacy */,
@@ -461,6 +507,23 @@
 			productReference = 78F500062EC4000100C636F1 /* TunnShareExtension.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		78F700502EC4000100C636F1 /* PacketTunnel */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 78F700512EC4000100C636F1 /* Build configuration list for PBXNativeTarget "PacketTunnel" */;
+			buildPhases = (
+				78F700312EC4000100C636F1 /* Sources */,
+				78F700322EC4000100C636F1 /* Frameworks */,
+				78F700332EC4000100C636F1 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = PacketTunnel;
+			productName = PacketTunnel;
+			productReference = 78F700062EC4000100C636F1 /* PacketTunnel.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 		97C146ED1CF9000F007C117D /* Runner */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 97C147051CF9000F007C117D /* Build configuration list for PBXNativeTarget "Runner" */;
@@ -480,6 +543,7 @@
 				78F100422EC4000100C636F1 /* PBXTargetDependency */,
 				78F200422EC4000100C636F1 /* PBXTargetDependency */,
 				78F500422EC4000100C636F1 /* PBXTargetDependency */,
+				78F700422EC4000100C636F1 /* PBXTargetDependency */,
 			);
 			name = Runner;
 			packageProductDependencies = (
@@ -512,6 +576,9 @@
 					78F500502EC4000100C636F1 = {
 						CreatedOnToolsVersion = 15.0;
 					};
+					78F700502EC4000100C636F1 = {
+						CreatedOnToolsVersion = 15.0;
+					};
 					97C146ED1CF9000F007C117D = {
 						CreatedOnToolsVersion = 7.3.1;
 						LastSwiftMigration = 1100;
@@ -539,6 +606,7 @@
 				78F100502EC4000100C636F1 /* NotificationService */,
 				78F200502EC4000100C636F1 /* TunnLiveActivity */,
 				78F500502EC4000100C636F1 /* TunnShareExtension */,
+				78F700502EC4000100C636F1 /* PacketTunnel */,
 			);
 		};
 /* End PBXProject section */
@@ -566,6 +634,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		78F500332EC4000100C636F1 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		78F700332EC4000100C636F1 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -684,6 +759,15 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		78F700312EC4000100C636F1 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				78F700152EC4000100C636F1 /* PacketTunnelProvider.swift in Sources */,
+				78F700832EC4000100C636F1 /* TunnVpnShared.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		97C146EA1CF9000F007C117D /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -707,6 +791,7 @@
 				78F300152EC4000100C636F1 /* NetworkBridge.g.swift in Sources */,
 				78F500112EC4000100C636F1 /* ShareBridge.g.swift in Sources */,
 				78F500122EC4000100C636F1 /* TunnShareBridge.swift in Sources */,
+				78F700122EC4000100C636F1 /* TunnVpnBridge.swift in Sources */,
 				78F200142EC4000100C636F1 /* TunnLiveActivityManager.swift in Sources */,
 				78F100842EC4000100C636F1 /* PushAlertModels.swift in Sources */,
 				78F100942EC4000100C636F1 /* PushAlertCrypto.swift in Sources */,
@@ -714,6 +799,7 @@
 				78F200112EC4000100C636F1 /* LiveActivityAttributes.swift in Sources */,
 				78F100722EC4000100C636F1 /* BrowserNavigationPolicy.swift in Sources */,
 				78F500822EC4000100C636F1 /* ShareStaging.swift in Sources */,
+				78F700822EC4000100C636F1 /* TunnVpnShared.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -739,6 +825,11 @@
 			isa = PBXTargetDependency;
 			target = 78F500502EC4000100C636F1 /* TunnShareExtension */;
 			targetProxy = 78F500412EC4000100C636F1 /* PBXContainerItemProxy */;
+		};
+		78F700422EC4000100C636F1 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 78F700502EC4000100C636F1 /* PacketTunnel */;
+			targetProxy = 78F700412EC4000100C636F1 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1133,6 +1224,114 @@
 			};
 			name = Profile;
 		};
+		78F700612EC4000100C636F1 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 9740EEB21CF90195004384FC /* Debug.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = PacketTunnel/PacketTunnel.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = PacketTunnel/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64/libtunn.a",
+					"-lresolv",
+				);
+				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64_x86_64-simulator/libtunn.a",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(TUNN_BUNDLE_ID).PacketTunnel";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		78F700622EC4000100C636F1 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7AFA3C8E1D35360C0083082E /* Release.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = PacketTunnel/PacketTunnel.entitlements;
+				CODE_SIGN_STYLE = "$(TUNN_PT_CODE_SIGN_STYLE)";
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = PacketTunnel/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64/libtunn.a",
+					"-lresolv",
+				);
+				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64_x86_64-simulator/libtunn.a",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(TUNN_BUNDLE_ID).PacketTunnel";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_PT_PROFILE_SPECIFIER)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		78F700632EC4000100C636F1 /* Profile */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7AFA3C8E1D35360C0083082E /* Release.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = PacketTunnel/PacketTunnel.entitlements;
+				CODE_SIGN_STYLE = "$(TUNN_PT_CODE_SIGN_STYLE)";
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = PacketTunnel/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64/libtunn.a",
+					"-lresolv",
+				);
+				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64_x86_64-simulator/libtunn.a",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(TUNN_BUNDLE_ID).PacketTunnel";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_PT_PROFILE_SPECIFIER)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Profile;
+		};
 		97C147031CF9000F007C117D /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -1365,6 +1564,16 @@
 				78F500612EC4000100C636F1 /* Debug */,
 				78F500622EC4000100C636F1 /* Release */,
 				78F500632EC4000100C636F1 /* Profile */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		78F700512EC4000100C636F1 /* Build configuration list for PBXNativeTarget "PacketTunnel" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				78F700612EC4000100C636F1 /* Debug */,
+				78F700622EC4000100C636F1 /* Release */,
+				78F700632EC4000100C636F1 /* Profile */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
