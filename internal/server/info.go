@@ -161,11 +161,14 @@ type infoClient struct {
 	SHA256  string `json:"sha256,omitempty"`
 }
 
-// infoNode is one reachable node: its name and note always; its platform and
-// host key while it is online. HostKey is omitted when the node reported none.
+// infoNode is one reachable node: its name, online/wakeable state, and note
+// always; its platform and host key while it is online. Wakeable is true when
+// the node is backed by an exec upstream so dialing it wakes it on demand.
+// HostKey is omitted when the node reported none.
 type infoNode struct {
 	Name       string `json:"name"`
 	Online     bool   `json:"online"`
+	Wakeable   bool   `json:"wakeable"`
 	Platform   string `json:"platform,omitempty"`
 	Note       string `json:"note"`
 	Restricted bool   `json:"restricted,omitempty"`
@@ -254,7 +257,12 @@ func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []
 	nodes := infoNodes(room, me)
 	out := infoOutput{Room: room.ID, Self: me.Name(), Nodes: make([]infoNode, 0, len(nodes))}
 	for _, m := range nodes {
-		n := infoNode{Name: m.Name, Note: store.NormalizeNote(m.Note), Restricted: m.Restricted}
+		n := infoNode{
+			Name:       m.Name,
+			Wakeable:   m.Upstream != "",
+			Note:       store.NormalizeNote(m.Note),
+			Restricted: m.Restricted,
+		}
 		if node, ok := on[m.Key]; ok {
 			n.Online = true
 			n.Platform = node.Platform

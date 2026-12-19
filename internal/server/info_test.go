@@ -918,3 +918,77 @@ func TestInfoRestrictedNode(t *testing.T) {
 		t.Fatalf("dual-key JSON nodes = %+v, want 2 nodes", dualOut.Nodes)
 	}
 }
+
+func TestInfoJSONWakeable(t *testing.T) {
+	dev := store.Device{Name: "dev", Key: "k-dev", Kind: store.KindSSH}
+	room := store.Room{
+		ID:      "calm-otter-42",
+		Devices: []store.Device{dev},
+		Nodes: []store.Node{
+			{Name: "now-sleep", Key: "k-now-sleep", Upstream: "now"},
+			{Name: "rig-sleep", Key: "k-rig-sleep", Upstream: "rig", Restricted: true},
+			{Name: "now-awake", Key: "k-now-awake", Upstream: "now"},
+			{Name: "plain-off", Key: "k-plain-off"},
+			{Name: "plain-on", Key: "k-plain-on"},
+		},
+	}
+	me := store.LookupResult{Room: room, Device: &dev}
+	online := []mesh.NodeInfo{
+		{Name: "now-awake", Key: "k-now-awake", Platform: "linux/amd64"},
+		{Name: "plain-on", Key: "k-plain-on", Platform: "darwin/arm64"},
+	}
+
+	raw, err := marshalInfoJSONWithAgents(room, me, online, nil)
+	if err != nil {
+		t.Fatalf("marshalInfoJSONWithAgents: %v", err)
+	}
+
+	var decoded infoOutput
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal infoOutput: %v", err)
+	}
+	byName := map[string]infoNode{}
+	for _, n := range decoded.Nodes {
+		byName[n.Name] = n
+	}
+
+	want := map[string]struct {
+		online   bool
+		wakeable bool
+	}{
+		"now-sleep": {online: false, wakeable: true},
+		"rig-sleep": {online: false, wakeable: true},
+		"now-awake": {online: true, wakeable: true},
+		"plain-off": {online: false, wakeable: false},
+		"plain-on":  {online: true, wakeable: false},
+	}
+	for name, exp := range want {
+		got, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing node %q in output", name)
+		}
+		if got.Online != exp.online || got.Wakeable != exp.wakeable {
+			t.Errorf("node %q: got online=%v wakeable=%v, want online=%v wakeable=%v",
+				name, got.Online, got.Wakeable, exp.online, exp.wakeable)
+		}
+	}
+
+	// Verify the "wakeable" key is always present in raw JSON, even when false.
+	var rawMap struct {
+		Nodes []map[string]any `json:"nodes"`
+	}
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		t.Fatalf("unmarshal raw JSON: %v", err)
+	}
+	for _, n := range rawMap.Nodes {
+		val, present := n["wakeable"]
+		if !present {
+			t.Errorf("node %v missing required \"wakeable\" key in raw JSON: %s", n["name"], raw)
+			continue
+		}
+		exp := want[n["name"].(string)]
+		if val != exp.wakeable {
+			t.Errorf("node %v raw wakeable = %v, want %v", n["name"], val, exp.wakeable)
+		}
+	}
+}

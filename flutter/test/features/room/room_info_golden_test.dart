@@ -28,6 +28,7 @@ void main() {
         'online_node_with_empty_blob_keys',
         'minimal_room_empty_self',
         'restricted_node',
+        'sleeping_wakeable_node',
       ]);
       expect(edgeCases.keys.toList(), const [
         'null_nodes_and_cached_relay_host_key',
@@ -52,6 +53,7 @@ void main() {
         final buildBox = parsed.nodes[0];
         expect(buildBox.name, 'build-box');
         expect(buildBox.online, isFalse);
+        expect(buildBox.wakeable, isFalse);
         expect(buildBox.platform, isEmpty);
         expect(buildBox.note, isEmpty);
         expect(buildBox.hostKey, isEmpty);
@@ -63,6 +65,7 @@ void main() {
         final legacyBox = parsed.nodes[1];
         expect(legacyBox.name, 'legacy-box');
         expect(legacyBox.online, isTrue);
+        expect(legacyBox.wakeable, isFalse);
         expect(legacyBox.platform, 'darwin/arm64');
         expect(legacyBox.note, 'plain shell');
         expect(legacyBox.hostKey, isEmpty);
@@ -74,6 +77,7 @@ void main() {
         final ws = parsed.nodes[2];
         expect(ws.name, 'workstation-a');
         expect(ws.online, isTrue);
+        expect(ws.wakeable, isFalse);
         expect(ws.platform, 'linux/amd64');
         expect(ws.note, 'primary dev box');
         expect(ws.hostKey, expectedWsHostKey);
@@ -98,6 +102,7 @@ void main() {
       for (var i = 0; i < info.nodes.length; i++) {
         expect(roundTripped.nodes[i].name, info.nodes[i].name);
         expect(roundTripped.nodes[i].online, info.nodes[i].online);
+        expect(roundTripped.nodes[i].wakeable, info.nodes[i].wakeable);
         expect(roundTripped.nodes[i].platform, info.nodes[i].platform);
         expect(roundTripped.nodes[i].note, info.nodes[i].note);
         expect(roundTripped.nodes[i].hostKey, info.nodes[i].hostKey);
@@ -187,6 +192,39 @@ void main() {
       expect(roundTripped.nodes[1].restricted, isFalse);
     });
 
+    test('sleeping_wakeable_node', () {
+      final wire = cases['sleeping_wakeable_node']!;
+      final info = RoomInfo.fromJson(wire);
+      expect(info.room, 'calm-otter-42');
+      expect(info.self, 'dev');
+      expect(info.nodes, hasLength(2));
+
+      final sandbox = info.nodes[0];
+      expect(sandbox.name, 'sb-a1b2');
+      expect(sandbox.online, isFalse);
+      expect(sandbox.wakeable, isTrue);
+      expect(sandbox.note, 'on-demand sandbox');
+
+      final worker = info.nodes[1];
+      expect(worker.name, 'worker');
+      expect(worker.online, isFalse);
+      expect(worker.wakeable, isFalse);
+
+      // Verify toJson always includes wakeable and round-trips cleanly.
+      final encoded = info.toJson();
+      final encodedNodes = encoded['nodes']! as List<Object?>;
+      expect((encodedNodes[0]! as Map<String, Object?>)['wakeable'], isTrue);
+      expect((encodedNodes[1]! as Map<String, Object?>)['wakeable'], isFalse);
+
+      final roundTripped = RoomInfo.fromJson(encoded);
+      expect(roundTripped.nodes[0].wakeable, isTrue);
+      expect(roundTripped.nodes[1].wakeable, isFalse);
+
+      // withAgents must preserve wakeable.
+      final copied = sandbox.withAgents(const [], verified: true);
+      expect(copied.wakeable, isTrue);
+    });
+
     test('edge: null_nodes_and_cached_relay_host_key', () {
       final wire = edgeCases['null_nodes_and_cached_relay_host_key']!;
       final info = RoomInfo.fromJson(wire);
@@ -274,6 +312,7 @@ void main() {
           {
             'name': 'laptop',
             'online': true,
+            'wakeable': false,
             'platform': 'darwin/arm64',
             'note': 'my laptop',
             'host_key': 'ssh-ed25519 AAAAC3 test',
@@ -282,6 +321,7 @@ void main() {
           {
             'name': 'gpu',
             'online': false,
+            'wakeable': false,
             'platform': '',
             'note': 'build box',
             'host_key': '',

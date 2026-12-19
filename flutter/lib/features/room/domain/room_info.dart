@@ -309,6 +309,7 @@ class RoomNode {
   const RoomNode({
     required this.name,
     required this.online,
+    this.wakeable = false,
     this.platform = '',
     this.note = '',
     this.restricted = false,
@@ -323,6 +324,11 @@ class RoomNode {
 
   final String name;
   final bool online;
+
+  /// True when the node is backed by an exec upstream so dialing it wakes it
+  /// on demand while offline.
+  final bool wakeable;
+
   final String platform;
   final String note;
 
@@ -372,6 +378,7 @@ class RoomNode {
     return RoomNode(
       name: name is String ? name : '',
       online: json['online'] == true,
+      wakeable: json['wakeable'] == true,
       platform: platform is String ? platform : '',
       note: note is String ? note : '',
       restricted: json['restricted'] == true,
@@ -387,6 +394,7 @@ class RoomNode {
   RoomNode withAgents(List<RoomAgent> agents, {bool? verified}) => RoomNode(
     name: name,
     online: online,
+    wakeable: wakeable,
     platform: platform,
     note: note,
     restricted: restricted,
@@ -406,6 +414,7 @@ class RoomNode {
   Map<String, Object?> toJson() => {
     'name': name,
     'online': online,
+    'wakeable': wakeable,
     'platform': platform,
     'note': note,
     if (restricted) 'restricted': true,

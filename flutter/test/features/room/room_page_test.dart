@@ -40,6 +40,7 @@ void main() {
   Widget wrap(
     RoomController controller, {
     OpenTerminalCallback? onTerminal,
+    ValueChanged<RoomNode>? onOpenNodeWeb,
     CloseAgentTabCallback? onCloseAgentTab,
     VoidCallback? onAppearance,
     VoidCallback? onSendFeedback,
@@ -60,6 +61,7 @@ void main() {
         hasOpenWork: () => ws.sessions.isNotEmpty || bws.tabCount > 0,
         palette: AppPalette.catppuccin,
         onOpenTerminal: onTerminal ?? (_, {String? initialTabId}) {},
+        onOpenNodeWeb: onOpenNodeWeb,
         onCloseAgentTab: onCloseAgentTab,
         onOpenAppearance: onAppearance ?? () {},
         onSendFeedback: onSendFeedback,
@@ -94,6 +96,128 @@ void main() {
       await tester.tap(find.text('laptop'));
       await tester.pump();
       expect(opened?.name, 'laptop');
+    },
+  );
+
+  testWidgets(
+    'online, wakeable sleeping, and plain offline nodes render distinct states',
+    (tester) async {
+      final opened = <String>[];
+      final controller = await readyController(const [
+        RoomNode(
+          name: 'laptop',
+          online: true,
+          wakeable: true,
+          platform: 'darwin/arm64',
+        ),
+        RoomNode(
+          name: 'sb-a1b2',
+          online: false,
+          wakeable: true,
+          note: 'on-demand sandbox',
+        ),
+        RoomNode(name: 'gpu', online: false, wakeable: false),
+      ]);
+
+      await tester.pumpWidget(
+        wrap(
+          controller,
+          onTerminal: (node, {String? initialTabId}) => opened.add(node.name),
+          onOpenNodeWeb: (_) {},
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Header counts only online nodes (sleeping node is not counted online).
+      expect(find.text('3 nodes · 1 online'), findsOneWidget);
+
+      final colorScheme = Theme.of(
+        tester.element(find.byType(RoomPage)),
+      ).colorScheme;
+
+      Finder cardFor(String name) =>
+          find.ancestor(of: find.text(name), matching: find.byType(Card));
+      Container dotFor(String name) => tester.widget<Container>(
+        find.descendant(
+          of: cardFor(name),
+          matching: find.byKey(const ValueKey('node-status-dot')),
+        ),
+      );
+      Opacity opacityFor(String name) => tester.widget<Opacity>(
+        find.ancestor(of: cardFor(name), matching: find.byType(Opacity)).first,
+      );
+
+      // (a) Online (+ wakeable) node: green dot, full opacity, web action +
+      // chevron, tappable.
+      expect(
+        (dotFor('laptop').decoration! as BoxDecoration).color,
+        const Color(0xFF22C55E),
+      );
+      expect(opacityFor('laptop').opacity, 1.0);
+      expect(
+        find.byKey(const ValueKey('room-node-web:laptop')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: cardFor('laptop'),
+          matching: find.byIcon(Icons.chevron_right_rounded),
+        ),
+        findsOneWidget,
+      );
+
+      // (b) Wakeable + sleeping node: amber dot, full opacity, sleeping
+      // subtitle + note, chevron without web action, tappable.
+      expect(
+        (dotFor('sb-a1b2').decoration! as BoxDecoration).color,
+        const Color(0xFFF59E0B),
+      );
+      expect(opacityFor('sb-a1b2').opacity, 1.0);
+      expect(
+        find.descendant(
+          of: cardFor('sb-a1b2'),
+          matching: find.text('sleeps · wakes on connect · on-demand sandbox'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('room-node-web:sb-a1b2')), findsNothing);
+      expect(
+        find.descendant(
+          of: cardFor('sb-a1b2'),
+          matching: find.byIcon(Icons.chevron_right_rounded),
+        ),
+        findsOneWidget,
+      );
+
+      // (c) Plain offline node: gray dot, dimmed 0.55, no chevron, no web
+      // action, not tappable.
+      expect(
+        (dotFor('gpu').decoration! as BoxDecoration).color,
+        colorScheme.outline,
+      );
+      expect(opacityFor('gpu').opacity, 0.55);
+      expect(find.byKey(const ValueKey('room-node-web:gpu')), findsNothing);
+      expect(
+        find.descendant(
+          of: cardFor('gpu'),
+          matching: find.byIcon(Icons.chevron_right_rounded),
+        ),
+        findsNothing,
+      );
+
+      // Tapping plain offline does nothing; tapping sleeping and online invoke
+      // onOpenTerminal.
+      await tester.tap(find.text('gpu'));
+      await tester.pump();
+      expect(opened, isEmpty);
+
+      await tester.tap(find.text('sb-a1b2'));
+      await tester.pump();
+      expect(opened, ['sb-a1b2']);
+
+      await tester.tap(find.text('laptop'));
+      await tester.pump();
+      expect(opened, ['sb-a1b2', 'laptop']);
     },
   );
 

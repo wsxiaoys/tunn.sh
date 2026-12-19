@@ -186,6 +186,28 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 					},
 				},
 			},
+			{
+				Name:        "sleeping_wakeable_node",
+				Description: "Room with an offline upstream-backed wakeable node (wakeable: true) and an offline plain node (wakeable: false)",
+				Wire: infoOutput{
+					Room: "calm-otter-42",
+					Self: "dev",
+					Nodes: []infoNode{
+						{
+							Name:     "sb-a1b2",
+							Online:   false,
+							Wakeable: true,
+							Note:     "on-demand sandbox",
+						},
+						{
+							Name:     "worker",
+							Online:   false,
+							Wakeable: false,
+							Note:     "",
+						},
+					},
+				},
+			},
 		},
 		EdgeCases: []roomInfoEdgeCase{
 			{
@@ -414,6 +436,21 @@ func TestRoomInfoGolden(t *testing.T) {
 		t.Fatalf("marshalInfoJSONWithAgents(restricted): %v", err)
 	}
 	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/restricted_node", restrictedWire, parsed.Cases[4].Wire)
+
+	sleepingRoom := store.Room{
+		ID:      "calm-otter-42",
+		Devices: []store.Device{dev},
+		Nodes: []store.Node{
+			{Name: "sb-a1b2", Key: "k-sb", Note: "on-demand sandbox", Upstream: "now"},
+			{Name: "worker", Key: "k-worker"},
+		},
+	}
+	sleepingMe := store.LookupResult{Room: sleepingRoom, Device: &dev}
+	sleepingWire, err := marshalInfoJSONWithAgents(sleepingRoom, sleepingMe, nil, nil)
+	if err != nil {
+		t.Fatalf("marshalInfoJSONWithAgents(sleeping_wakeable_node): %v", err)
+	}
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/sleeping_wakeable_node", sleepingWire, parsed.Cases[5].Wire)
 }
 
 func assertJSONSemanticallyEqual(t *testing.T, label string, got, want []byte) {
