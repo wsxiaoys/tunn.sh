@@ -20,6 +20,7 @@ import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
@@ -198,9 +199,13 @@ void main() {
   );
 
   late final SocksSyncCoordinator socksSyncCoordinator;
+  final systemVpnService = MethodChannelSystemVpnService();
   final browserWorkspace = BrowserWorkspaceController(
     startProxy: () => socksSyncCoordinator.ensureProxy(),
     socksProxy: socksProxy,
+    systemVpn: systemVpnService,
+    buildVpnStartConfig: (exitNode) =>
+        socksSyncCoordinator.buildVpnStartConfig(exitNode),
     storage: browserStorage,
     devPreviewViews: devPreviewViewPool,
   );

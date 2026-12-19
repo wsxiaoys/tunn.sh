@@ -47,28 +47,44 @@ Future<BrowserExitSelection?> showBrowserExitSheet(
   bool vpnModeEnabled = false,
   bool vpnProfileInstalled = false,
   bool vpnPermissionDenied = false,
+  bool vpnBusy = false,
+  Future<String?> Function(bool enabled)? onToggleVpnMode,
   ValueChanged<bool>? onVpnModeChanged,
-  VoidCallback? onVpnProfileInstalled,
-  ValueChanged<bool>? onVpnPermissionDeniedChanged,
+  Listenable? refreshListenable,
+  String? Function()? readSelectedNodeName,
+  BrowserExitStatus Function()? readStatus,
+  String Function()? readExitRoute,
+  bool Function()? readVpnModeEnabled,
+  bool Function()? readVpnProfileInstalled,
+  bool Function()? readVpnPermissionDenied,
+  bool Function()? readVpnBusy,
 }) {
+  Widget buildSheet() => BrowserExitSheet(
+    nodes: nodes,
+    selectedNodeName: readSelectedNodeName?.call() ?? selectedNodeName,
+    status: readStatus?.call() ?? status,
+    exitRoute: readExitRoute?.call() ?? exitRoute,
+    onExitRouteChanged: onExitRouteChanged,
+    vpnModeEnabled: readVpnModeEnabled?.call() ?? vpnModeEnabled,
+    vpnProfileInstalled:
+        readVpnProfileInstalled?.call() ?? vpnProfileInstalled,
+    vpnPermissionDenied:
+        readVpnPermissionDenied?.call() ?? vpnPermissionDenied,
+    vpnBusy: readVpnBusy?.call() ?? vpnBusy,
+    onToggleVpnMode: onToggleVpnMode,
+    onVpnModeChanged: onVpnModeChanged,
+  );
   return showModalBottomSheet<BrowserExitSelection>(
     context: context,
     showDragHandle: true,
     isScrollControlled: true,
     useSafeArea: true,
-    builder: (context) => BrowserExitSheet(
-      nodes: nodes,
-      selectedNodeName: selectedNodeName,
-      status: status,
-      exitRoute: exitRoute,
-      onExitRouteChanged: onExitRouteChanged,
-      vpnModeEnabled: vpnModeEnabled,
-      vpnProfileInstalled: vpnProfileInstalled,
-      vpnPermissionDenied: vpnPermissionDenied,
-      onVpnModeChanged: onVpnModeChanged,
-      onVpnProfileInstalled: onVpnProfileInstalled,
-      onVpnPermissionDeniedChanged: onVpnPermissionDeniedChanged,
-    ),
+    builder: (context) => refreshListenable != null
+        ? ListenableBuilder(
+            listenable: refreshListenable,
+            builder: (context, _) => buildSheet(),
+          )
+        : buildSheet(),
   );
 }
 
@@ -86,9 +102,9 @@ class BrowserExitSheet extends StatefulWidget {
     this.vpnModeEnabled = false,
     this.vpnProfileInstalled = false,
     this.vpnPermissionDenied = false,
+    this.vpnBusy = false,
+    this.onToggleVpnMode,
     this.onVpnModeChanged,
-    this.onVpnProfileInstalled,
-    this.onVpnPermissionDeniedChanged,
     super.key,
   });
 
@@ -100,9 +116,9 @@ class BrowserExitSheet extends StatefulWidget {
   final bool vpnModeEnabled;
   final bool vpnProfileInstalled;
   final bool vpnPermissionDenied;
+  final bool vpnBusy;
+  final Future<String?> Function(bool enabled)? onToggleVpnMode;
   final ValueChanged<bool>? onVpnModeChanged;
-  final VoidCallback? onVpnProfileInstalled;
-  final ValueChanged<bool>? onVpnPermissionDeniedChanged;
 
   static bool isEligible(RoomNode node) =>
       node.online && node.relay && node.nat.toLowerCase() != 'symmetric';
@@ -121,7 +137,8 @@ class _BrowserExitSheetState extends State<BrowserExitSheet> {
   late bool _vpnModeEnabled;
   late bool _vpnProfileInstalled;
   late bool _vpnPermissionDenied;
-  bool _promptingVpnInstall = false;
+  bool _togglingVpn = false;
+  String? _vpnError;
   late final TextEditingController _codeController;
   final List<DateTime> _headerTaps = <DateTime>[];
 
@@ -133,8 +150,7 @@ class _BrowserExitSheetState extends State<BrowserExitSheet> {
     _vpnModeEnabled = widget.vpnModeEnabled;
     _vpnProfileInstalled = widget.vpnProfileInstalled;
     _vpnPermissionDenied = widget.vpnPermissionDenied;
-    _routingUnlocked =
-        widget.exitRoute.trim().isNotEmpty || widget.vpnModeEnabled;
+    _routingUnlocked = widget.exitRoute.trim().isNotEmpty;
     _codeController = TextEditingController(text: parsed.code);
   }
 
@@ -143,9 +159,6 @@ class _BrowserExitSheetState extends State<BrowserExitSheet> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.vpnModeEnabled != widget.vpnModeEnabled) {
       _vpnModeEnabled = widget.vpnModeEnabled;
-      if (_vpnModeEnabled) {
-        _routingUnlocked = true;
-      }
     }
     if (oldWidget.vpnProfileInstalled != widget.vpnProfileInstalled) {
       _vpnProfileInstalled = widget.vpnProfileInstalled;
@@ -247,85 +260,56 @@ class _BrowserExitSheetState extends State<BrowserExitSheet> {
     onChanged('$prefix:$valid');
   }
 
+  bool get _isVpnBusy => _togglingVpn || widget.vpnBusy;
+
   Future<void> _handleVpnToggle(bool nextValue) async {
-    if (!nextValue) {
+    if (_isVpnBusy) {
+      return;
+    }
+    final onToggle = widget.onToggleVpnMode;
+    if (onToggle != null) {
       setState(() {
-        _vpnModeEnabled = false;
-        _vpnPermissionDenied = false;
+        _togglingVpn = true;
+        _vpnError = null;
       });
-      widget.onVpnPermissionDeniedChanged?.call(false);
-      widget.onVpnModeChanged?.call(false);
-      return;
-    }
-
-    if (_vpnPermissionDenied) {
-      setState(() => _vpnPermissionDenied = false);
-      widget.onVpnPermissionDeniedChanged?.call(false);
-    }
-
-    if (_vpnProfileInstalled) {
-      setState(() => _vpnModeEnabled = true);
-      widget.onVpnModeChanged?.call(true);
-      return;
-    }
-
-    if (_promptingVpnInstall) {
-      return;
-    }
-    _promptingVpnInstall = true;
-    try {
-      final allowed = await showDialog<bool>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          key: const ValueKey('vpn-profile-install-dialog'),
-          title: const Text('Add VPN configuration?'),
-          content: const Text(
-            'Mock preview: iOS will ask to install the tunn.sh VPN profile '
-            'so all device traffic routes through your selected exit node.',
-          ),
-          actions: [
-            TextButton(
-              key: const ValueKey('vpn-profile-deny'),
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text("Don't Allow"),
-            ),
-            FilledButton(
-              key: const ValueKey('vpn-profile-allow'),
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('Allow'),
-            ),
-          ],
-        ),
-      );
-      if (!mounted) {
-        return;
-      }
-      if (allowed == true) {
+      try {
+        final error = await onToggle(nextValue);
+        if (!mounted) {
+          return;
+        }
         setState(() {
-          _vpnProfileInstalled = true;
-          _vpnPermissionDenied = false;
-          _vpnModeEnabled = true;
+          _vpnError = (error != null && error.trim().isNotEmpty) ? error : null;
         });
-        widget.onVpnProfileInstalled?.call();
-        widget.onVpnPermissionDeniedChanged?.call(false);
-        widget.onVpnModeChanged?.call(true);
-      } else if (allowed == false) {
-        setState(() {
-          _vpnModeEnabled = false;
-          _vpnPermissionDenied = true;
-        });
-        widget.onVpnPermissionDeniedChanged?.call(true);
-        widget.onVpnModeChanged?.call(false);
+      } finally {
+        if (mounted) {
+          setState(() => _togglingVpn = false);
+        }
       }
-    } finally {
-      _promptingVpnInstall = false;
+      return;
     }
+
+    setState(() {
+      _vpnModeEnabled = nextValue;
+      _vpnError = null;
+      if (nextValue) {
+        _vpnPermissionDenied = false;
+      }
+    });
+    widget.onVpnModeChanged?.call(nextValue);
   }
 
   String _vpnSubtitle({required bool directSelected}) {
+    if (_isVpnBusy) {
+      return !_vpnProfileInstalled
+          ? 'Installing VPN profile…'
+          : 'Connecting…';
+    }
     if (!_vpnModeEnabled) {
       if (_vpnPermissionDenied) {
         return 'Permission denied';
+      }
+      if (_vpnError != null) {
+        return _vpnError!;
       }
       if (!_vpnProfileInstalled) {
         return 'Route all device traffic · Installs VPN profile';
@@ -334,6 +318,9 @@ class _BrowserExitSheetState extends State<BrowserExitSheet> {
     }
     if (directSelected) {
       return 'Profile ready · Select a node to connect';
+    }
+    if (widget.status == BrowserExitStatus.connecting) {
+      return 'Connecting…';
     }
     return 'Active · All device traffic';
   }
@@ -476,14 +463,14 @@ class _BrowserExitSheetState extends State<BrowserExitSheet> {
                 scheme: scheme,
               ),
           ],
+          const BrowserSheetDivider(),
+          _buildVpnModeRow(
+            theme: theme,
+            scheme: scheme,
+            rowTitle: rowTitle,
+            directSelected: directSelected,
+          ),
           if (_routingUnlocked) ...[
-            const BrowserSheetDivider(),
-            _buildVpnModeRow(
-              theme: theme,
-              scheme: scheme,
-              rowTitle: rowTitle,
-              directSelected: directSelected,
-            ),
             const BrowserSheetDivider(),
             _buildRoutingSection(theme, scheme),
           ],
@@ -498,9 +485,13 @@ class _BrowserExitSheetState extends State<BrowserExitSheet> {
     required TextStyle? rowTitle,
     required bool directSelected,
   }) {
-    final subtitleColor = !_vpnModeEnabled && _vpnPermissionDenied
+    final subtitleColor =
+        !_isVpnBusy &&
+            !_vpnModeEnabled &&
+            (_vpnPermissionDenied || _vpnError != null)
         ? scheme.error
         : scheme.onSurfaceVariant;
+    final busy = _isVpnBusy;
     return ListTile(
       key: const ValueKey('exit-vpn-mode-row'),
       minTileHeight: tunnRowMinHeight,
@@ -524,12 +515,21 @@ class _BrowserExitSheetState extends State<BrowserExitSheet> {
         overflow: TextOverflow.ellipsis,
         style: theme.textTheme.bodySmall?.copyWith(color: subtitleColor),
       ),
-      trailing: Switch.adaptive(
-        key: const ValueKey('exit-vpn-mode-switch'),
-        value: _vpnModeEnabled,
-        onChanged: (value) => unawaited(_handleVpnToggle(value)),
-      ),
-      onTap: () => unawaited(_handleVpnToggle(!_vpnModeEnabled)),
+      trailing: busy
+          ? SizedBox.square(
+              key: const ValueKey('exit-vpn-mode-loading'),
+              dimension: 20,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: scheme.primary.withValues(alpha: 0.85),
+              ),
+            )
+          : Switch.adaptive(
+              key: const ValueKey('exit-vpn-mode-switch'),
+              value: _vpnModeEnabled,
+              onChanged: (value) => unawaited(_handleVpnToggle(value)),
+            ),
+      onTap: busy ? null : () => unawaited(_handleVpnToggle(!_vpnModeEnabled)),
     );
   }
 

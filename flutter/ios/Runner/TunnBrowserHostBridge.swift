@@ -187,6 +187,13 @@ extension TunnBrowserPlatformView {
 
   @MainActor
   func updateProxy(proxy: BridgeBrowserProxyConfig) throws {
+    // An empty host or non-positive port clears WKWebsiteDataStore's proxy
+    // configuration so traffic flows directly through the OS stack (used when
+    // System VPN mode is active and handles routing at L3).
+    if proxy.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || proxy.port <= 0 {
+      dataStore.proxyConfigurations = []
+      return
+    }
     // The room's SOCKS5 engine re-bound its loopback listener on a foreground
     // resume and the port may have changed; re-point this view at the new
     // endpoint. WebKit reads the proxy when a load starts, so the new port

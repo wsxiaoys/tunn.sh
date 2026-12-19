@@ -313,6 +313,31 @@ class BrowserTabState extends ChangeNotifier {
     }
   }
 
+  /// Clears the SOCKS5 proxy on every live persistent and ephemeral tab so
+  /// built-in browser traffic bypasses SOCKS when System VPN is active.
+  Future<void> clearProxyOnTabs() async {
+    final tabs = List<BrowserTab>.of(_tabs);
+    for (final tab in tabs) {
+      if (_disposed) break;
+      if (!_tabs.contains(tab)) continue;
+      try {
+        await tab.clearProxy();
+      } catch (_) {
+        // Best-effort clear.
+      }
+    }
+    final ephemeralTabs = List<BrowserTab>.of(_ephemeralTabs.values);
+    for (final tab in ephemeralTabs) {
+      if (_disposed) break;
+      if (_ephemeralTabs[tab.id] != tab) continue;
+      try {
+        await tab.clearProxy();
+      } catch (_) {
+        // Best-effort clear.
+      }
+    }
+  }
+
   /// Opens an ephemeral tab (e.g. for an in-terminal Dev Preview) owned by this
   /// workspace so its WebView survives leaving `TerminalPage`. Ephemeral tabs
   /// are excluded from [tabs], [tabCount], and persisted sessions, and are
