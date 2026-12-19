@@ -52,6 +52,7 @@ flowchart LR
 | --- | --- | --- |
 | **Interactive sessions & files** | Terminal I/O, shell commands, environment variables, SFTP file contents, and SSH agent forwarding traffic. | Connection timing, source IPs, which caller reached which node, and byte volume when using the central relay fallback. |
 | **Port forwarding & `tunn up`** | Loopback HTTP/HTTPS/WebSocket traffic forwarded via `ssh -L`, `ssh -D`, `tunn up`, or the in-app browser. | None beyond the outer SSH tunnel metadata above (local loopback targets are only visible inside the encrypted SSH channel). |
+| **Exit Node & Mobile System VPN** | Outbound TCP/UDP payloads and target destinations routed over `tunn-exit/1` direct QUIC to the user's chosen exit node. Exit traffic never traverses the central relay or an in-room peer relay. | Direct-link punch signaling metadata only (which caller requested direct candidates for which exit node). |
 | **Identity & keys** | SSH private keys (device, app, and node `host_ed25519` private keys never leave their host). | SSH public keys and SHA-256 fingerprints, room membership, and member roles (`ssh`, `app`, `node`). |
 | **Node directory & presence** | Local filesystem, running processes, or shell contents. | Node names, optional notes (up to 240 runes), OS/arch platform, NAT class, holding-edge region, online/offline status, and direct-link candidates during signaling. |
 | **Device pairing** | Pairing URL secret in the `#fragment` is never sent in HTTP `GET` requests to the web origin; the app presents it only over the `/v1/pair` WebSocket after signing a challenge. | Pending pairing claims (device public key, fingerprint, label) while awaiting TUI approval, and pairing rate-limit counters by IP. |
@@ -79,10 +80,13 @@ flowchart LR
   the updated authorized-key set to online nodes (`setKeys`). Each node:
   1. Immediately closes all active inner SSH connections authenticated by the
      revoked fingerprint (covering direct paths that bypass the relay).
-  2. Rotates its QUIC TLS 1.3 session-ticket key (`rotateTicketKey`), invalidating
+  2. Rotates its QUIC TLS 1.3 session-ticket key (`RotateTicketKey`), invalidating
      any warm 0-RTT LAN resumption tickets at once.
   3. Terminates all active and detached resumable sessions owned by that
      fingerprint (`CloseByOwner`), preventing reattach during the grace window.
+  4. Immediately terminates all live QUIC Exit Node connections owned by that
+     fingerprint (`exitRegistry.CloseByOwner`), sending a `NoticeRevoked`
+     control frame on Stream 0 before closing the QUIC connection.
 
 ### Transport & Direct Path Security
 
@@ -185,25 +189,69 @@ content:
    decrypt the payload locally. Any signature, room, or decryption mismatch
    fails closed to a generic notification.
 
-### Port Forwarding & Browser Proxy Boundaries
+### Port Forwarding, Exit Node & Unified Proxy Boundaries
 
-- **Loopback-only forwarding, no `-R`:** The node's embedded `sshd` accepts only
-  `session` and `direct-tcpip` channels and rejects all reverse-forwarding (`-R`)
-  global requests (`handleGlobalRequests` succeeds only for
+- **Loopback-only SSH forwarding, no `-R`:** The node's embedded `sshd` accepts
+  only `session` and `direct-tcpip` channels and rejects all reverse-forwarding
+  (`-R`) global requests (`handleGlobalRequests` succeeds only for
   `keepalive@openssh.com`). Every `direct-tcpip` request (`ssh -L`, `ssh -D`,
-  or browser proxy traffic) is validated by `isLoopback` and permitted only to
-  `127.0.0.1`, `::1`, or `localhost` on the node—preventing lateral pivoting to
-  other hosts on the node's network.
-- **Local browser proxy (`tunn up`):**
-  - Binds strictly to loopback (`127.0.0.1:22879` by default; non-loopback
-    listen addresses are rejected).
-  - Serves a string-matching `/proxy.pac` script (no `dnsResolve()`) that routes
-    only `*.tunn` hosts through the proxy and leaves all other traffic `DIRECT`.
-  - Rejects non-`*.tunn` targets and tunnels HTTPS/WSS `CONNECT` opaquely.
-  - Backs each node with a pooled system `ssh -N -o BatchMode=yes -D 127.0.0.1:<port> -- <node>.tunn`
-    child. Because `BatchMode=yes` is enforced, OpenSSH requires the node's host
-    key to already be verified in `~/.ssh/known_hosts` before proxying any
-    browser traffic.
+  or `*.tunn` browser proxy traffic) is validated by `isLoopback` and permitted
+  only to `127.0.0.1`, `::1`, or `localhost` on the node—preventing lateral
+  pivoting to other hosts on the node's network.
+- **Exit Node (`tunn-exit/1`):** A room node can serve as an outbound internet
+  Exit Node over a dedicated direct-only QUIC ALPN (`tunn-exit/1`):
+  - **Direct QUIC only, pinned to `host_ed25519`:** Exit connections reuse the
+    node's host-key-pinned QUIC listener (`pinTLS`) and one-time punch token
+    SNI, and never fall back to the central relay or an in-room peer relay.
+    Nodes started with `--peer-relay=false` / `TUNN_PEER_RELAY=false` do not
+    advertise or serve Exit Node connections.
+  - **Stream 0 SSH-key challenge-response authentication:** Any extra stream
+    opened before authentication completes immediately closes the connection.
+    On Stream 0, the node issues a 32-byte random nonce and the caller signs
+    `"tunn-exit/1" || nodeHostPub || nonce` with its room-authorized SSH key
+    (up to 16 proofs). On verification, the node atomically checks room
+    membership and registers the connection in `exitRegistry` under its
+    authorization lock (`authExitConn`), closing the TOCTOU window with
+    `setKeys` revocation (`exitRegistry.CloseByOwner`).
+  - **Public-only egress guard & DNS-rebinding protection (`internal/exit/guard.go`):**
+    Every outbound TCP stream (Streams 1..N) and RFC 9221 QUIC Datagram UDP
+    session is validated by `IsAllowedExitIP` before dialing. Invalid and zoned
+    addresses are rejected, 4-in-6 addresses are unmapped, and all non-public
+    ranges are blocked (loopback, link-local, multicast, unspecified, RFC 1918,
+    ULA `fc00::/7`, CGNAT `100.64.0.0/10`, RFC 2544 `198.18.0.0/15`, IPv4
+    special-purpose prefixes `0.0.0.0/8`, `192.0.0.0/24`, `192.88.99.0/24`,
+    `240.0.0.0/4`, and IPv6 outside `2000::/3` or in `2002::/16`, `2001::/32`,
+    `2001:2::/48`, `2001:10::/28`, `2001:20::/28`). Domain targets are resolved
+    once, filtered through `IsAllowedExitIP`, and dialed directly by the
+    approved literal IP (`resolveAndFilter`), preventing DNS-rebinding bypasses
+    into loopback or private LAN hosts.
+- **Unified `:22880` Mixed proxy & local control panel (`tunn up`):**
+  - The local control panel, LocalAPI, and `/proxy.pac` bind strictly to
+    loopback (`127.0.0.1:22879` by default). `/proxy.pac` uses string matching
+    (no `dnsResolve()`) to route only `*.tunn` hosts to `127.0.0.1:22880` and
+    leaves all other traffic `DIRECT`.
+  - The unified Mixed proxy (`internal/exit/mixed.go`) binds strictly to
+    loopback (`127.0.0.1:22880` by default; non-loopback addresses are rejected
+    before listening) and accepts HTTP/1.1 (`CONNECT` + plain HTTP), SOCKS5 TCP
+    (`socks5h`), and SOCKS5 UDP ASSOCIATE on one port.
+  - **Split routing:** Single-label `<node>.tunn:<port>` requests are routed to
+    the target node's loopback over a pooled system
+    `ssh -N -o BatchMode=yes -D 127.0.0.1:<port> -- <node>.tunn` child (so
+    OpenSSH requires the node's host key to already be verified in
+    `~/.ssh/known_hosts`). Public internet destinations are routed through the
+    active Exit Node over `tunn-exit/1` (and rejected when no Exit Node is
+    selected).
+- **Mobile System VPN (`internal/tun`):** On iOS (`NEPacketTunnelProvider`) and
+  Android (`VpnService`), the optional, user-initiated System VPN hands the OS
+  TUN file descriptor to an in-process gVisor userspace netstack with built-in
+  Fake-IP DNS (`198.18.0.0/15`). L4 TCP/UDP flows are terminated in userspace
+  and re-originated over `tunn-exit/1` (public destinations, or directly over
+  protected sockets when bypassed by optional `internal/exitroute` split-routing
+  policy) or SSH (TCP `*.tunn` loopback; UDP `*.tunn` is dropped). Private/LAN
+  subnets never traverse the Exit Node: iOS excludes them from OS tunnel routes
+  via `NEIPv4Settings.excludedRoutes`, while Android routes them directly via
+  `internal/exitroute` and `VpnService.protect(fd)`. The desktop CLI/node binary
+  (`cmd/tunn`) never links `internal/tun` or gVisor (enforced by `deps_test.go`).
 
 ### Client Self-Update & Local Agent Skill Rendering
 
@@ -247,10 +295,12 @@ We prefer to be explicit about where trust still exists today:
    mediates signaling. A compromised control plane cannot decrypt an active
    session or impersonate a node whose host key is already pinned, but could
    attempt to add an unauthorized key to a room or deny service.
-3. **Node OS user boundary:** `tunn` runs as an unprivileged user-space binary
-   with no root or `/dev/net/tun`. Commands, interactive shells, and SFTP run
-   with the exact permissions of the OS user running `tunn`; `tunn.sh` does not
-   add an extra OS sandbox beyond the host user or container boundary.
+3. **Node OS user boundary:** The desktop CLI/node binary (`cmd/tunn`) runs as
+   an unprivileged user-space binary with no root or `/dev/net/tun` (mobile
+   System VPN runs inside the app using the OS-provided `NEPacketTunnelProvider`
+   / `VpnService` tunnel fd). Commands, interactive shells, and SFTP run with
+   the exact permissions of the OS user running `tunn`; `tunn.sh` does not add
+   an extra OS sandbox beyond the host user or container boundary.
 4. **Opt-in Live Activity counts:** Enabling Live Activities / Live Status
    intentionally shares room-level aggregate agent counts (`working`, `blocked`,
    `error`, `done`) with the relay and APNs/FCM. Leaving the feature disabled
@@ -284,6 +334,8 @@ We prefer to be explicit about where trust still exists today:
 | E2EE push alert sealing (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519 sig) | [internal/node/alert.go](../internal/node/alert.go) |
 | Relay push dispatch (APNs/FCM) & opt-in desensitized Live Summary | [internal/push/router.go](../internal/push/router.go), [internal/push/apns.go](../internal/push/apns.go), [internal/push/fcm.go](../internal/push/fcm.go), [internal/push/live.go](../internal/push/live.go), [internal/server/push.go](../internal/server/push.go) |
 | Mobile E2EE push decryption (iOS NSE & Android) | [flutter/ios/Shared/PushAlertCrypto.swift](../flutter/ios/Shared/PushAlertCrypto.swift), [flutter/ios/NotificationService/NotificationService.swift](../flutter/ios/NotificationService/NotificationService.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt), [flutter/lib/features/push/domain/push_keychain_material.dart](../flutter/lib/features/push/domain/push_keychain_material.dart) |
-| `tunn up` loopback binding, `*.tunn` scope, `BatchMode=yes` host-key enforcement | [internal/webproxy/proxy.go](../internal/webproxy/proxy.go), [internal/webproxy/pool.go](../internal/webproxy/pool.go) |
+| `tunn up` loopback binding, `*.tunn` PAC scope, `BatchMode=yes` host-key enforcement | [internal/webproxy/proxy.go](../internal/webproxy/proxy.go), [internal/webproxy/pac.go](../internal/webproxy/pac.go), [internal/webproxy/pool.go](../internal/webproxy/pool.go) |
+| Exit Node (`tunn-exit/1` Stream 0 SSH auth, `exitRegistry` revocation, public-only egress guard, `:22880` Mixed proxy) | [internal/exit/proto.go](../internal/exit/proto.go), [internal/exit/server.go](../internal/exit/server.go), [internal/exit/guard.go](../internal/exit/guard.go), [internal/exit/registry.go](../internal/exit/registry.go), [internal/exit/mixed.go](../internal/exit/mixed.go) |
+| Mobile System VPN (gVisor userspace netstack, Fake-IP DNS, OS TUN fd bridge) | [internal/tun/engine.go](../internal/tun/engine.go), [internal/tun/stack.go](../internal/tun/stack.go), [internal/tun/dns.go](../internal/tun/dns.go), [internal/tun/device.go](../internal/tun/device.go) |
 | Self-update URL prefix pinning (`DefaultAllowedURLPrefix`, `ValidateDownloadURL`, SSH fallback refusal) | [internal/selfupdate/selfupdate.go](../internal/selfupdate/selfupdate.go) |
 | Locally rendered built-in `SKILL.md` & room ID validation (`ValidRoom`, `InstallRoom`) | [internal/skill/skill.go](../internal/skill/skill.go), [internal/node/skill.go](../internal/node/skill.go), [internal/clientsync/sync.go](../internal/clientsync/sync.go), [cmd/tunn/install.go](../cmd/tunn/install.go) |

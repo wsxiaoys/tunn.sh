@@ -178,10 +178,21 @@ routed (multi-label names like `a.b.tunn` are rejected).
   owns the system proxy, `tunn` leaves it untouched; configure your proxy or
   browser to route `*.tunn` through `127.0.0.1:22880` directly (or point your
   browser at `http://127.0.0.1:22879/proxy.pac`).
-- **Turn it off:** toggle the browser proxy off in the local panel (keeping the
-  panel and persistent signal socket running), or run `tunn down` to restore
-  only the system PAC settings that `tunn` applied and stop and remove the user
-  service.
+- **Exit Node & unified `127.0.0.1:22880` proxy:** `tunn up` runs a single
+  loopback proxy on `127.0.0.1:22880` that speaks both `socks5h://127.0.0.1:22880`
+  (TCP and UDP ASSOCIATE) and `http://127.0.0.1:22880` (HTTP CONNECT and plain
+  HTTP). Single-label `<node>.tunn:<port>` requests always route to that node's
+  loopback. To route outbound public internet traffic through one of your room
+  nodes over direct QUIC (`tunn-exit/1`), select an online **Exit Node** in the
+  `http://127.0.0.1:22879/` panel and point your app, browser, or CLI tool at
+  `socks5h://127.0.0.1:22880` or `http://127.0.0.1:22880` (for example,
+  `curl --proxy socks5h://127.0.0.1:22880 https://ifconfig.me`). Exit Nodes
+  allow public internet destinations only and block private/LAN ranges on the
+  exit host.
+- **Turn it off:** toggle the browser proxy or Exit Node off in the local panel
+  (keeping the panel and persistent signal socket running), or run `tunn down`
+  to restore only the system PAC settings that `tunn` applied and stop and
+  remove the user service.
 
 ## 5. Access from a phone or Mac
 
@@ -233,9 +244,10 @@ variables to wire `tunn` cleanly into a container image or startup hook:
   ssh -i /path/to/key tunn.sh connect --foreground --shell bash | TUNN_SSH='ssh -i /path/to/key' sh
   ```
 
-- **Opt out of peer relay:** on ephemeral or bandwidth-capped containers, set
-  `TUNN_PEER_RELAY=false` (or pass `--peer-relay=false` to `tunn connect`) so
-  the container doesn't relay traffic for other nodes in the room.
+- **Opt out of peer relay and Exit Node:** on ephemeral or bandwidth-capped
+  containers, set `TUNN_PEER_RELAY=false` (or pass `--peer-relay=false` to
+  `tunn connect`) so the container neither relays traffic for other nodes in
+  the room nor serves as an Exit Node.
 - **Pin the direct UDP listen port:** behind a NAT with static port forwarding
   or DNAT, set `TUNN_DIRECT_PORT=<port>` (or pass `--direct-port <port>` to
   `tunn connect`) to bind a fixed UDP port (`1`–`65535`; `0` or unset picks a
