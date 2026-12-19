@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +31,10 @@ import (
 	"tunn.sh/internal/x/stun"
 )
 
-const defaultSetExitTimeout = 15 * time.Second
+const (
+	defaultSetExitTimeout = 15 * time.Second
+	defaultMemLogInterval = 60 * time.Second
+)
 
 // Config configures a managed TUN VPN session.
 type Config struct {
@@ -47,6 +51,11 @@ type Config struct {
 	UpstreamDNS     string
 	Cache           link.CacheStore
 	SetExitTimeout  time.Duration
+	// MemLogInterval controls how often the session logs Go heap, goroutine,
+	// and active TUN connection watermarks to Log. Zero defaults to 60s;
+	// negative values disable periodic ticks (the final watermark on Close
+	// is still emitted).
+	MemLogInterval  time.Duration
 	Log             io.Writer
 
 	// ProtectOverride, if non-nil, is queried on every ProtectFD call. When it
@@ -79,8 +88,9 @@ type Session struct {
 	protectOverride func() func(int) error
 	logw            io.Writer
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx        context.Context
+	cancel     context.CancelFunc
+	memLogDone chan struct{}
 
 	closeOnce sync.Once
 }
@@ -208,6 +218,28 @@ func Start(cfg Config) (*Session, error) {
 			s.Close()
 			return nil, err
 		}
+	}
+
+	memInterval := cfg.MemLogInterval
+	if memInterval == 0 {
+		memInterval = defaultMemLogInterval
+	}
+	if memInterval > 0 {
+		done := make(chan struct{})
+		s.memLogDone = done
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(memInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-ticker.C:
+					s.logMemStats()
+				}
+			}
+		}()
 	}
 
 	return s, nil
@@ -359,6 +391,10 @@ func (s *Session) Close() {
 	}
 	s.closeOnce.Do(func() {
 		s.cancel()
+		if s.memLogDone != nil {
+			<-s.memLogDone
+		}
+		s.logMemStats()
 		if eng := s.engine.Load(); eng != nil {
 			_ = eng.Close()
 		}
@@ -390,6 +426,32 @@ func defaultDirectHosts() []string {
 		}
 	}
 	return hosts
+}
+
+func (s *Session) logMemStats() {
+	if s.logw == nil || s.logw == io.Discard {
+		return
+	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	var stats tun.Stats
+	if eng := s.engine.Load(); eng != nil {
+		stats = eng.Stats()
+	}
+	const mib = 1024 * 1024
+	sessionLogf(
+		s.logw,
+		"tun: mem heap_alloc=%.1fMiB heap_inuse=%.1fMiB heap_idle=%.1fMiB sys=%.1fMiB gc=%d goroutines=%d tcp=%d udp=%d fakeip=%d",
+		float64(ms.HeapAlloc)/mib,
+		float64(ms.HeapInuse)/mib,
+		float64(ms.HeapIdle)/mib,
+		float64(ms.Sys)/mib,
+		ms.NumGC,
+		runtime.NumGoroutine(),
+		stats.ActiveTCP,
+		stats.ActiveUDP,
+		stats.FakeIPAlloc,
+	)
 }
 
 func sessionLogf(w io.Writer, format string, args ...any) {
