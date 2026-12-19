@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -75,10 +76,10 @@ type Config struct {
 	// ingress preserves the client source IP and port, bind that address so
 	// the mapping survives.
 	STUNAddr string
-	// RigUpstream, when non-empty, is the HTTP(S) origin for `ssh rig@tunn.sh`
-	// ("" = off). Requests are signed with the server's Ed25519 SSH host
-	// private key.
-	RigUpstream string
+	// ExecUpstreams, when non-empty, maps SSH usernames to HTTP(S) upstream
+	// origins for `ssh <user>@tunn.sh`. Requests are signed with the server's
+	// Ed25519 SSH host private key.
+	ExecUpstreams map[string]string
 	// MetricsAddr is the listen address for the dedicated Prometheus /metrics
 	// HTTP server ("" = off). Never mounted on WebAddr.
 	MetricsAddr string
@@ -135,10 +136,10 @@ type Server struct {
 	ticketLimiter     *roomCreateLimiter
 	metrics           *metrics.Metrics
 
-	rigUpstream *url.URL
-	rigSigner   ed25519.PrivateKey
-	rigClient   *http.Client
-	ticketKey   []byte
+	execUpstreams map[string]*url.URL
+	execSigner    ed25519.PrivateKey
+	execClient    *http.Client
+	ticketKey     []byte
 }
 
 // New builds a tunn.sh server. Call ListenAndServeSSH or SSH.Serve(WrapSSHListener(ln)).
@@ -177,13 +178,13 @@ func New(cfg Config) (*Server, error) {
 		cfg.AppURL = DefaultAppURL
 	}
 	cfg.AppURL = strings.TrimRight(cfg.AppURL, "/")
-	rigUpstream, err := parseRigUpstreamURL(cfg.RigUpstream)
+	execUpstreams, err := parseExecUpstreams(cfg.ExecUpstreams)
 	if err != nil {
 		return nil, err
 	}
-	var rigClient *http.Client
-	if rigUpstream != nil {
-		rigClient = newRigHTTPClient()
+	var execClient *http.Client
+	if len(execUpstreams) > 0 {
+		execClient = newExecHTTPClient()
 	}
 	s = &Server{
 		Mesh:              lv.mesh,
@@ -204,8 +205,8 @@ func New(cfg Config) (*Server, error) {
 		roomCreateLimiter: defaultRoomCreateLimiter(),
 		ticketLimiter:     defaultTicketLimiter(),
 		metrics:           m,
-		rigUpstream:       rigUpstream,
-		rigClient:         rigClient,
+		execUpstreams:     execUpstreams,
+		execClient:        execClient,
 	}
 	s.Mesh.Metrics = m
 	s.initMetrics(cfg, m)
@@ -349,15 +350,15 @@ func (s *Server) initSSH(cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("build ssh server: %w", err)
 	}
-	ticketKey, rigSigner, err := loadHostKeyMaterial(keyCfg)
+	ticketKey, execSigner, err := loadHostKeyMaterial(keyCfg)
 	if err != nil {
 		return fmt.Errorf("load host key material: %w", err)
 	}
-	if s.rigUpstream != nil && len(rigSigner) != ed25519.PrivateKeySize {
-		return errors.New("config: --rig-upstream requires an Ed25519 SSH host key")
+	if len(s.execUpstreams) > 0 && len(execSigner) != ed25519.PrivateKeySize {
+		return errors.New("config: --exec-upstreams requires an Ed25519 SSH host key")
 	}
 	s.ticketKey = ticketKey
-	s.rigSigner = rigSigner
+	s.execSigner = execSigner
 	// Presence for the TUI's devices tab: attach only after the client proves
 	// possession of a known room member's key (VerifiedPublicKeyCallback), not
 	// during PublicKeyCallback which also runs on unauthenticated key-query
@@ -438,17 +439,54 @@ func (s *Server) initWeb(cfg Config, m *metrics.Metrics) error {
 	return nil
 }
 
-func parseRigUpstreamURL(raw string) (*url.URL, error) {
-	if raw == "" {
+func validExecUser(user string) bool {
+	if user == "" {
+		return false
+	}
+	for i := 0; i < len(user); i++ {
+		c := user[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlnum {
+				return false
+			}
+			continue
+		}
+		if !isAlnum && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseExecUpstreams(raw map[string]string) (map[string]*url.URL, error) {
+	if len(raw) == 0 {
 		return nil, nil
 	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
-		return nil, fmt.Errorf("bad rig upstream %q", raw)
+	users := make([]string, 0, len(raw))
+	for user := range raw {
+		users = append(users, user)
 	}
-	u.Path = ""
-	u.RawPath = ""
-	return u, nil
+	sort.Strings(users)
+
+	out := make(map[string]*url.URL, len(raw))
+	for _, user := range users {
+		if !validExecUser(user) {
+			return nil, fmt.Errorf("bad exec upstream user %q: must match ^[a-z0-9][a-z0-9_-]*$", user)
+		}
+		if user == skillsUser {
+			return nil, fmt.Errorf("bad exec upstream user %q: reserved username", user)
+		}
+		rawURL := raw[user]
+		u, err := url.Parse(rawURL)
+		if rawURL == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
+			return nil, fmt.Errorf("bad exec upstream for %q: %q", user, rawURL)
+		}
+		u.Path = ""
+		u.RawPath = ""
+		out[user] = u
+	}
+	return out, nil
 }
 
 // initSTUN starts the optional STUN server for the direct (rung 2) path. It

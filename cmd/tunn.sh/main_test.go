@@ -505,7 +505,7 @@ func TestParseConfigMetricsAddr(t *testing.T) {
 	})
 }
 
-func TestParseConfigRigUpstream(t *testing.T) {
+func TestParseConfigExecUpstreams(t *testing.T) {
 	t.Parallel()
 	t.Run("default_empty", func(t *testing.T) {
 		t.Parallel()
@@ -518,44 +518,119 @@ func TestParseConfigRigUpstream(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseConfig() unexpected error: %v", err)
 		}
-		if cfg.RigUpstream != "" {
-			t.Errorf("RigUpstream=%q, want empty", cfg.RigUpstream)
+		if cfg.ExecUpstreams != nil {
+			t.Errorf("ExecUpstreams = %#v, want nil", cfg.ExecUpstreams)
 		}
 	})
 
-	t.Run("env_default", func(t *testing.T) {
+	t.Run("whitespace_only_disabled", func(t *testing.T) {
 		t.Parallel()
 		var stderr bytes.Buffer
 		cfg, err := parseConfig(
 			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519"},
 			mapEnv(map[string]string{
-				"TUNN_RIG_UPSTREAM": "https://rig-env.example",
+				"TUNN_EXEC_UPSTREAMS": "   \t\n  ",
 			}),
 			&stderr,
 		)
 		if err != nil {
 			t.Fatalf("parseConfig() unexpected error: %v", err)
 		}
-		if cfg.RigUpstream != "https://rig-env.example" {
-			t.Errorf("RigUpstream = %q, want https://rig-env.example", cfg.RigUpstream)
+		if cfg.ExecUpstreams != nil {
+			t.Errorf("ExecUpstreams = %#v, want nil", cfg.ExecUpstreams)
 		}
 	})
 
-	t.Run("flag_overrides_env", func(t *testing.T) {
+	t.Run("empty_object_disabled", func(t *testing.T) {
 		t.Parallel()
 		var stderr bytes.Buffer
 		cfg, err := parseConfig(
-			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519", "--rig-upstream", "https://rig-flag.example"},
+			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519", "--exec-upstreams", "{}"},
+			mapEnv(nil),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		if cfg.ExecUpstreams != nil {
+			t.Errorf("ExecUpstreams = %#v, want nil", cfg.ExecUpstreams)
+		}
+	})
+
+	t.Run("env_default_single", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519"},
 			mapEnv(map[string]string{
-				"TUNN_RIG_UPSTREAM": "https://rig-env.example",
+				"TUNN_EXEC_UPSTREAMS": `{"ops":"https://ops-env.example"}`,
 			}),
 			&stderr,
 		)
 		if err != nil {
 			t.Fatalf("parseConfig() unexpected error: %v", err)
 		}
-		if cfg.RigUpstream != "https://rig-flag.example" {
-			t.Errorf("RigUpstream = %q, want https://rig-flag.example", cfg.RigUpstream)
+		want := map[string]string{"ops": "https://ops-env.example"}
+		if !reflect.DeepEqual(cfg.ExecUpstreams, want) {
+			t.Errorf("ExecUpstreams = %#v, want %#v", cfg.ExecUpstreams, want)
 		}
 	})
+
+	t.Run("flag_overrides_env_multi", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{
+				"--rooms", "/tmp/rooms",
+				"--key", "/tmp/host_ed25519",
+				"--exec-upstreams", `{"alpha":"http://127.0.0.1:8090","beta":"https://beta.example"}`,
+			},
+			mapEnv(map[string]string{
+				"TUNN_EXEC_UPSTREAMS": `{"ops":"https://ops-env.example"}`,
+			}),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		want := map[string]string{
+			"alpha": "http://127.0.0.1:8090",
+			"beta":  "https://beta.example",
+		}
+		if !reflect.DeepEqual(cfg.ExecUpstreams, want) {
+			t.Errorf("ExecUpstreams = %#v, want %#v", cfg.ExecUpstreams, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "malformed_json", raw: `{ops:http://127.0.0.1:8090}`},
+		{name: "truncated_json", raw: `{"ops":`},
+		{name: "json_array", raw: `["http://127.0.0.1:8090"]`},
+		{name: "json_string", raw: `"http://127.0.0.1:8090"`},
+		{name: "json_null", raw: `null`},
+		{name: "non_string_value", raw: `{"ops":8090}`},
+		{name: "trailing_garbage", raw: `{"ops":"http://127.0.0.1:8090"} extra`},
+	} {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			var stderr bytes.Buffer
+			_, err := parseConfig(
+				[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519", "--exec-upstreams", tc.raw},
+				mapEnv(nil),
+				&stderr,
+			)
+			if err == nil {
+				t.Fatalf("parseConfig(%q) succeeded, want error", tc.raw)
+			}
+			if errors.Is(err, errUsage) {
+				t.Fatalf("parseConfig(%q) returned errUsage: %v", tc.raw, err)
+			}
+			if !strings.Contains(err.Error(), "--exec-upstreams") {
+				t.Errorf("parseConfig(%q) error = %q, want --exec-upstreams context", tc.raw, err.Error())
+			}
+		})
+	}
 }
