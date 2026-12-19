@@ -275,6 +275,11 @@ class _NetworkSheetState extends State<NetworkSheet> {
       final nextError = widget.vpnError?.trim();
       _vpnError = (nextError == null || nextError.isEmpty) ? null : nextError;
     }
+    if (oldWidget.selectedNodeName != widget.selectedNodeName &&
+        widget.selectedNodeName != null) {
+      _failedExitNodeName = null;
+      _exitError = null;
+    }
     if (!mapEquals(oldWidget.rewriteHostOrigins, widget.rewriteHostOrigins)) {
       _rewriteHostOrigins = Map<String, bool>.of(widget.rewriteHostOrigins);
       if (_rewriteHostOrigins.isEmpty && _showingRewriteHosts) {
@@ -430,6 +435,8 @@ class _NetworkSheetState extends State<NetworkSheet> {
       setState(() {
         _togglingVpn = true;
         _vpnError = null;
+        _failedExitNodeName = null;
+        _exitError = null;
       });
       try {
         final error = await onToggle(nextValue);

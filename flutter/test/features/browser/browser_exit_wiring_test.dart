@@ -898,5 +898,55 @@ void main() {
         expect(workspace.vpnLastError, isNull);
       },
     );
+
+    test(
+      'toggling System VPN OFF starts local SOCKS5 proxy on demand when never started yet',
+      () async {
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final vpn = _FakeSystemVpnService();
+        addTearDown(vpn.close);
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async =>
+              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+          socksProxy: proxy,
+          systemVpn: vpn,
+          buildVpnStartConfig: (node) => SystemVpnStartConfig(
+            relay: 'tunn.sh',
+            user: 'tunn',
+            keyPem: 'KEY',
+            relayHostKey: 'ssh-ed25519 RELAY',
+            nodes: const <Map<String, String>>[],
+            exitNode: node,
+          ),
+        );
+        addTearDown(workspace.dispose);
+        workspace.updateNodes(const <RoomNode>[
+          RoomNode(
+            name: 'tokyo-vps',
+            online: true,
+            relay: true,
+            nat: 'full-cone',
+            hostKey: 'ssh-ed25519 TOKYO',
+          ),
+        ]);
+
+        // Enable VPN and connect to tokyo-vps without ever starting SOCKS5.
+        expect(await workspace.toggleVpnMode(true), isNull);
+        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
+        expect(proxy.isRunning, isFalse);
+
+        // Toggling VPN OFF starts SOCKS5 on demand and syncs tokyo-vps to it.
+        expect(await workspace.toggleVpnMode(false), isNull);
+        expect(vpn.stopCalls, 1);
+        expect(proxy.isRunning, isTrue);
+        expect(backend.exitCalls, [
+          {'addr': backend.addr, 'node': 'tokyo-vps'},
+        ]);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+        expect(workspace.exitStatus, BrowserExitStatus.directWan);
+      },
+    );
   });
 }

@@ -287,11 +287,22 @@ class BrowserWorkspaceController extends ChangeNotifier
       }
       final selected = proxyState.exitNodeName;
       if (selected != null && _socksProxy != null) {
-        if (_socksProxy.isRunning) {
-          await _syncExitNodeToProxy();
-        } else {
-          _exitPendingSync = true;
+        if (!_socksProxy.isRunning) {
+          await proxyState.ensureProxy();
+          if (_disposed) {
+            return null;
+          }
+          _syncRewriteHostsToProxy();
+          if (proxyState.exitRoute.isNotEmpty) {
+            _syncExitRouteToProxy();
+          }
+          if (!_socksProxy.isRunning) {
+            _selectedExitHostKey = null;
+            proxyState.clearExitSelection();
+            return proxyState.proxyError ?? 'Proxy unavailable';
+          }
         }
+        return await _syncExitNodeToProxy();
       }
       return null;
     }
@@ -808,15 +819,15 @@ class BrowserWorkspaceController extends ChangeNotifier
     }
   }
 
-  Future<void> _syncExitNodeToProxy() async {
+  Future<String?> _syncExitNodeToProxy() async {
     final proxy = _socksProxy;
     if (_disposed || proxy == null || !proxy.isRunning) {
-      return;
+      return null;
     }
     _exitPendingSync = false;
     final selected = proxyState.exitNodeName;
     if (selected == null) {
-      return;
+      return null;
     }
     final generation = proxyState.setExitState(
       nodeName: selected,
@@ -833,13 +844,22 @@ class BrowserWorkspaceController extends ChangeNotifier
         nodeName: selected,
         status: resolved,
       );
+      return null;
     } catch (error) {
       debugPrint('tunn.sh: sync exit node to proxy failed: $error');
-      proxyState.completeExitState(
+      final applied = proxyState.completeExitState(
         generation: generation,
         nodeName: null,
         status: BrowserExitStatus.off,
       );
+      if (!applied) {
+        return null;
+      }
+      _selectedExitHostKey = null;
+      if (error is AppFailure) {
+        return error.cause?.toString() ?? error.message;
+      }
+      return '$error';
     }
   }
 
