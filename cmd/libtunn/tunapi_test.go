@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -345,15 +346,30 @@ func TestTunStartClosesOwnedFDOnValidationError(t *testing.T) {
 	if err := syscall.Pipe(fds[:]); err != nil {
 		t.Fatalf("syscall.Pipe: %v", err)
 	}
-	t.Cleanup(func() { _ = syscall.Close(fds[1]) })
+	// Record which fds tunStart hands to closeOwnedTUNFD instead of probing the
+	// process-wide fd table with a second close+EBADF: anything in the test
+	// binary that opens a file/socket/pipe between the defer's close and the
+	// probe can reuse the freed number, making the probe return nil even though
+	// tunStart did close the fd (observed on macOS).
+	origClose := closeOwnedTUNFD
+	var closed []int
+	closeOwnedTUNFD = func(fd int) {
+		closed = append(closed, fd)
+		origClose(fd)
+	}
+	t.Cleanup(func() {
+		closeOwnedTUNFD = origClose
+		_ = syscall.Close(fds[0])
+		_ = syscall.Close(fds[1])
+	})
 
 	// Pass fds[0] to tunStart with an invalid private key; tunStart must close
 	// fds[0] unconditionally on error so callers never leak it.
 	if got := decodeReply(t, tunStart(fds[0], 1360, "127.0.0.1:2222", "tunn", "not-a-key", "", "", "", "", "")); got["error"] == nil {
 		t.Fatalf("tunStart(bad key) = %v, want error", got)
 	}
-	if err := syscall.Close(fds[0]); !errors.Is(err, syscall.EBADF) {
-		t.Fatalf("expected fds[0] to already be closed (EBADF), got err=%v", err)
+	if !slices.Contains(closed, fds[0]) {
+		t.Fatalf("closeOwnedTUNFD calls = %v, want fds[0]=%d closed", closed, fds[0])
 	}
 }
 
