@@ -569,6 +569,8 @@ void main() {
 
         File('${tunDir.path}/debug.log').writeAsStringSync('tun line\n');
         File('${tunDir.path}/debug.1.log').writeAsStringSync('old tun line\n');
+        File('${tunDir.path}/ext.log').writeAsStringSync('ext line\n');
+        File('${tunDir.path}/ext.1.log').writeAsStringSync('old ext line\n');
 
         final store = DebugLogStore.persistent(
           kvStore: MemoryKvStore(),
@@ -581,12 +583,16 @@ void main() {
         expect(store.files.map((f) => f.name).toList(), <String>[
           'tun.log',
           'tun.1.log',
+          'tun-ext.log',
+          'tun-ext.1.log',
         ]);
 
         store.clear();
         expect(store.files, isEmpty);
         expect(File('${tunDir.path}/debug.log').existsSync(), isFalse);
         expect(File('${tunDir.path}/debug.1.log').existsSync(), isFalse);
+        expect(File('${tunDir.path}/ext.log').existsSync(), isFalse);
+        expect(File('${tunDir.path}/ext.1.log').existsSync(), isFalse);
       },
     );
 

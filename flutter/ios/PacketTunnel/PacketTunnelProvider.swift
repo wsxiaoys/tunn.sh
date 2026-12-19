@@ -109,37 +109,52 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private let workQueue = DispatchQueue(label: "sh.tunn.packet-tunnel.work")
   private var pathMonitor: NWPathMonitor?
   private var tunID: String?
+  private var activeLaunchID: String?
   private var lastBoundInterfaceIndex: UInt32 = 0
 
   override func startTunnel(
     options: [String: NSObject]?,
     completionHandler: @escaping (Error?) -> Void
   ) {
-    TunnVpnShared.clearLastError()
-    configureDebugLog(enabled: TunnVpnShared.readDebugLogEnabled())
-
-    guard let config = loadStartConfig(options: options) else {
-      failStart(
-        makeError(code: 1001, message: "Missing tunn.sh VPN start configuration."),
-        completionHandler: completionHandler
-      )
-      return
-    }
-
-    TunnVpnShared.appendDebugLog("startTunnel exit=\(config.exitNode) policy=\(config.routePolicy)")
-
-    let settings = buildNetworkSettings()
-    setTunnelNetworkSettings(settings) { [weak self] settingsError in
+    workQueue.async { [weak self] in
       guard let self = self else {
         completionHandler(nil)
         return
       }
-      if let settingsError = settingsError {
-        self.failStart(settingsError, completionHandler: completionHandler)
+      self.activeLaunchID = nil
+      TunnVpnShared.clearLastError()
+      self.configureDebugLog(enabled: TunnVpnShared.readDebugLogEnabled())
+
+      guard let config = self.loadStartConfig() else {
+        self.failStart(
+          self.makeError(code: 1001, message: "Missing tunn.sh VPN start configuration."),
+          completionHandler: completionHandler
+        )
+        return
+      }
+      let launchID = config.launchID
+      self.activeLaunchID = launchID.isEmpty ? nil : launchID
+      guard let keyPEM = TunnVpnKeychainStore.readKeyPEM(launchID: launchID), !keyPEM.isEmpty else {
+        self.failStart(
+          self.makeError(code: 1007, message: "Missing tunn.sh VPN key in shared keychain."),
+          completionHandler: completionHandler
+        )
         return
       }
 
-      self.workQueue.async {
+      TunnVpnShared.appendDebugLog("startTunnel exit=\(config.exitNode) policy=\(config.routePolicy)")
+
+      let settings = self.buildNetworkSettings()
+      self.setTunnelNetworkSettings(settings) { [weak self] settingsError in
+        guard let self = self else {
+          completionHandler(nil)
+          return
+        }
+        self.workQueue.async {
+          if let settingsError = settingsError {
+            self.failStart(settingsError, completionHandler: completionHandler)
+            return
+          }
         guard let rawFd = self.resolveUtunFileDescriptor() else {
           self.failStart(
             self.makeError(code: 1002, message: "Could not locate utun file descriptor."),
@@ -169,7 +184,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             Self.tunnelMTU,
             config.relay,
             config.user,
-            config.keyPEM,
+            keyPEM,
             config.hostKeyLine,
             config.nodesJSON,
             "",
@@ -222,6 +237,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           }
         }
         completionHandler(nil)
+        }
       }
     }
   }
@@ -241,6 +257,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         _ = consumeCString(c_tunn_tun_stop(id))
         self.tunID = nil
       }
+      if reason != .superceded, let launchID = self.activeLaunchID {
+        TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+      }
+      self.activeLaunchID = nil
       completionHandler()
     }
   }
@@ -278,9 +298,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return
       case .clearDebugLog:
         _ = consumeCString(c_tunn_debug_log_clear())
+        TunnVpnShared.clearExtDebugLogs()
         self.reply(TunnVpnIpcResponse(ok: true), to: completionHandler)
         return
-      case .setExit, .setRoutePolicy, .updateNodes, .status:
+      case .setExit, .setRoutePolicy, .setRewriteHosts, .updateNodes, .status:
         break
       }
       guard let id = self.tunID else {
@@ -350,37 +371,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   // MARK: - Start configuration loading
 
-  private func loadStartConfig(options: [String: NSObject]?) -> TunnVpnStartConfig? {
-    if let shared = TunnVpnShared.readStartConfig() {
-      return shared
-    }
-    if let proto = protocolConfiguration as? NETunnelProviderProtocol,
-       let providerConfig = proto.providerConfiguration
-    {
-      let relay = (providerConfig["relay"] as? String) ?? ""
-      let user = (providerConfig["user"] as? String) ?? "tunn.sh"
-      let keyPEM = (providerConfig["keyPEM"] as? String) ?? ""
-      let hostKeyLine = (providerConfig["hostKeyLine"] as? String) ?? ""
-      let nodesJSON = (providerConfig["nodesJSON"] as? String) ?? "[]"
-      let exitNode = (options?["exitNode"] as? String)
-        ?? (providerConfig["exitNode"] as? String)
-        ?? ""
-      let routePolicy = (providerConfig["routePolicy"] as? String) ?? ""
-      let upstreamDNS = (providerConfig["upstreamDNS"] as? String) ?? ""
-      if !relay.isEmpty && !keyPEM.isEmpty {
-        return TunnVpnStartConfig(
-          relay: relay,
-          user: user,
-          keyPEM: keyPEM,
-          hostKeyLine: hostKeyLine,
-          nodesJSON: nodesJSON,
-          exitNode: exitNode,
-          routePolicy: routePolicy,
-          upstreamDNS: upstreamDNS
-        )
-      }
-    }
-    return nil
+  private func loadStartConfig() -> TunnVpnStartConfig? {
+    TunnVpnShared.readStartConfig()
   }
 
   // MARK: - utun file descriptor discovery
@@ -583,6 +575,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   private func failStart(_ error: Error, completionHandler: (Error?) -> Void) {
     TunnVpnShared.appendDebugLog("startTunnel failed: \(error.localizedDescription)")
+    if let launchID = activeLaunchID {
+      TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+      activeLaunchID = nil
+    }
     TunnVpnShared.writeLastError(error.localizedDescription)
     completionHandler(error)
   }

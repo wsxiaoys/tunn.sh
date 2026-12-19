@@ -1,6 +1,7 @@
 import Flutter
 import Foundation
 import NetworkExtension
+import Security
 
 /// Bridges Flutter's `tunn.sh/system_vpn` MethodChannel and
 /// `tunn.sh/system_vpn/events` EventChannel to iOS `NETunnelProviderManager`.
@@ -104,16 +105,12 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
       guard let self = self else { return }
       self.activeManager = manager
       guard let manager = manager else {
+        self.reconcileStateForGetState(status: .invalid, profileInstalled: false)
         result(self.snapshotMap(status: .invalid, profileInstalled: false))
         return
       }
       let status = manager.connection.status
-      if (status == .disconnected || status == .invalid),
-         !self.stopRequested,
-         let sharedErr = TunnVpnShared.readLastError()
-      {
-        self.lastError = sharedErr
-      }
+      self.reconcileStateForGetState(status: status, profileInstalled: true)
       if status == .connected, let session = manager.connection as? NETunnelProviderSession {
         self.sendIpc(
           session: session,
@@ -129,6 +126,47 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
         return
       }
       result(self.snapshotMap(status: status, profileInstalled: true))
+    }
+  }
+
+  /// Updates cached bridge state (`lastError`, `lastExitNode`, `lastExitStatus`,
+  /// `stopRequested`) to reflect an observed `NEVPNStatus` during `getState` or
+  /// initial event-stream attachment.
+  ///
+  /// Consumes `TunnVpnShared.readLastError()` once (clearing the shared file)
+  /// when disconnected without a pending stop, and clears stale errors when the
+  /// tunnel is active or no profile is installed.
+  func reconcileStateForGetState(status: NEVPNStatus, profileInstalled: Bool) {
+    guard profileInstalled else {
+      stopRequested = false
+      lastError = nil
+      lastExitNode = nil
+      lastExitStatus = ""
+      TunnVpnShared.clearLastError()
+      return
+    }
+    switch status {
+    case .connected:
+      stopRequested = false
+      lastError = nil
+      TunnVpnShared.clearLastError()
+    case .connecting, .reasserting:
+      lastError = nil
+    case .disconnected, .invalid:
+      lastExitNode = nil
+      lastExitStatus = ""
+      if stopRequested {
+        stopRequested = false
+        lastError = nil
+        TunnVpnShared.clearLastError()
+      } else if let sharedErr = TunnVpnShared.readLastError() {
+        lastError = sharedErr
+        TunnVpnShared.clearLastError()
+      }
+    case .disconnecting:
+      break
+    @unknown default:
+      break
     }
   }
 
@@ -219,6 +257,11 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     let nodesJSON = Self.encodeNodesJSON(args["nodes"])
     let rewriteHosts = (args["rewriteHosts"] as? [String]) ?? []
 
+    guard !keyPEM.isEmpty else {
+      result(FlutterError(code: "bad_args", message: "Missing VPN SSH key.", details: nil))
+      return
+    }
+
     statusGeneration &+= 1
     commandGeneration &+= 1
     let cmdGen = commandGeneration
@@ -226,10 +269,11 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     lastError = nil
     TunnVpnShared.clearLastError()
 
+    let launchID = UUID().uuidString
     let config = TunnVpnStartConfig(
+      launchID: launchID,
       relay: relay,
       user: user,
-      keyPEM: keyPEM,
       hostKeyLine: hostKeyLine,
       nodesJSON: nodesJSON,
       exitNode: exitNode,
@@ -237,19 +281,6 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
       upstreamDNS: upstreamDNS,
       rewriteHosts: rewriteHosts
     )
-
-    do {
-      try TunnVpnShared.writeStartConfig(config)
-    } catch {
-      result(
-        FlutterError(
-          code: "config_write_failed",
-          message: error.localizedDescription,
-          details: nil
-        )
-      )
-      return
-    }
 
     loadManager { [weak self] manager, loadError in
       guard let self = self else { return }
@@ -277,6 +308,34 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
         )
         return
       }
+
+      let keyStatus = TunnVpnKeychainStore.writeKeyPEM(keyPEM, launchID: launchID)
+      guard keyStatus == errSecSuccess else {
+        TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+        result(
+          FlutterError(
+            code: "key_write_failed",
+            message: "Failed to store VPN key in shared keychain (OSStatus \(keyStatus)).",
+            details: nil
+          )
+        )
+        return
+      }
+
+      do {
+        try TunnVpnShared.writeStartConfig(config)
+      } catch {
+        TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+        result(
+          FlutterError(
+            code: "config_write_failed",
+            message: error.localizedDescription,
+            details: nil
+          )
+        )
+        return
+      }
+
       self.activeManager = manager
       self.lastExitNode = exitNode.isEmpty ? nil : exitNode
       self.lastRoutePolicy = routePolicy
@@ -284,6 +343,7 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
 
       let startTunnel = {
         guard self.commandGeneration == cmdGen else {
+          TunnVpnShared.clearStartState(matchingLaunchID: launchID)
           result(self.snapshotMap(status: manager.connection.status, profileInstalled: true))
           return
         }
@@ -293,6 +353,7 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
           ])
           result(self.snapshotMap(status: manager.connection.status, profileInstalled: true))
         } catch {
+          TunnVpnShared.clearStartState(matchingLaunchID: launchID)
           result(
             FlutterError(
               code: "start_failed",
@@ -307,7 +368,13 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
         manager.isEnabled = true
         manager.saveToPreferences { saveError in
           DispatchQueue.main.async {
+            guard self.commandGeneration == cmdGen else {
+              TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+              result(self.snapshotMap(status: manager.connection.status, profileInstalled: true))
+              return
+            }
             if let saveError = saveError {
+              TunnVpnShared.clearStartState(matchingLaunchID: launchID)
               result(
                 FlutterError(
                   code: "enable_failed",
@@ -319,7 +386,13 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
             }
             manager.loadFromPreferences { reloadError in
               DispatchQueue.main.async {
+                guard self.commandGeneration == cmdGen else {
+                  TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+                  result(self.snapshotMap(status: manager.connection.status, profileInstalled: true))
+                  return
+                }
                 if let reloadError = reloadError {
+                  TunnVpnShared.clearStartState(matchingLaunchID: launchID)
                   result(
                     FlutterError(
                       code: "reload_failed",
@@ -347,6 +420,7 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     stopRequested = true
     lastError = nil
     TunnVpnShared.clearLastError()
+    TunnVpnShared.clearAllStartState()
     loadManager { [weak self] manager, _ in
       guard let self = self else { return }
       guard self.commandGeneration == cmdGen else {
@@ -465,14 +539,16 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
       // Read the latest persisted setting at dispatch time so out-of-order
       // loadManager callbacks cannot deliver a stale toggle to PacketTunnel.
       TunnVpnIpcRequest(cmd: .setDebugLog, enabled: TunnVpnShared.readDebugLogEnabled())
-    }) {
+    }) { _ in
       result(logDirPath)
     }
   }
 
   private func handleClearDebugLog(result: @escaping FlutterResult) {
-    sendBestEffortIpc({ TunnVpnIpcRequest(cmd: .clearDebugLog) }) {
-      Self.removeTunnelDebugLogFiles()
+    sendBestEffortIpc({ TunnVpnIpcRequest(cmd: .clearDebugLog) }) { clearedByExtension in
+      if !clearedByExtension {
+        Self.removeTunnelDebugLogFiles()
+      }
       result(true)
     }
   }
@@ -508,21 +584,21 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
 
   private func sendBestEffortIpc(
     _ makeRequest: @escaping () -> TunnVpnIpcRequest,
-    completion: @escaping () -> Void
+    completion: @escaping (Bool) -> Void
   ) {
     if let manager = activeManager,
        let session = manager.connection as? NETunnelProviderSession,
        Self.isTunnelProcessActive(manager.connection.status)
     {
-      sendIpc(session: session, request: makeRequest()) { _ in
-        completion()
+      sendIpc(session: session, request: makeRequest()) { response in
+        completion(response?.ok == true)
       }
       return
     }
     if activeManager == nil {
       loadManager { [weak self] manager, _ in
         guard let self = self else {
-          completion()
+          completion(false)
           return
         }
         self.activeManager = manager
@@ -530,27 +606,20 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
            let session = manager.connection as? NETunnelProviderSession,
            Self.isTunnelProcessActive(manager.connection.status)
         {
-          self.sendIpc(session: session, request: makeRequest()) { _ in
-            completion()
+          self.sendIpc(session: session, request: makeRequest()) { response in
+            completion(response?.ok == true)
           }
           return
         }
-        completion()
+        completion(false)
       }
       return
     }
-    completion()
+    completion(false)
   }
 
   private static func removeTunnelDebugLogFiles() {
-    guard let dirURL = TunnVpnShared.debugLogDirURL else {
-      return
-    }
-    let fm = FileManager.default
-    for name in ["debug.log", "debug.1.log", "debug.2.log"] {
-      let fileURL = dirURL.appendingPathComponent(name)
-      try? fm.removeItem(at: fileURL)
-    }
+    TunnVpnShared.removeAllDebugLogFiles()
   }
 
   // MARK: - NETunnelProviderManager helpers
@@ -681,6 +750,7 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
           if self.stopRequested {
             self.stopRequested = false
             self.lastError = nil
+            TunnVpnShared.clearLastError()
             self.eventSink?(
               self.snapshotMap(
                 status: connection.status,
@@ -755,11 +825,13 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
 
   private func emitCurrentState() {
     guard let sink = eventSink else { return }
+    let profileInstalled = activeManager != nil
     let status = activeManager?.connection.status ?? .invalid
-    sink(snapshotMap(status: status, profileInstalled: activeManager != nil))
+    reconcileStateForGetState(status: status, profileInstalled: profileInstalled)
+    sink(snapshotMap(status: status, profileInstalled: profileInstalled))
   }
 
-  private func snapshotMap(status: NEVPNStatus, profileInstalled: Bool) -> [String: Any] {
+  func snapshotMap(status: NEVPNStatus, profileInstalled: Bool) -> [String: Any] {
     var map: [String: Any] = [
       "status": Self.wireStatus(status),
       "profileInstalled": profileInstalled,
@@ -769,7 +841,10 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     if let exitNode = lastExitNode, !exitNode.isEmpty {
       map["exitNode"] = exitNode
     }
-    if let lastError = lastError, !lastError.isEmpty {
+    if !Self.isTunnelProcessActive(status),
+       let lastError = lastError,
+       !lastError.isEmpty
+    {
       map["lastError"] = lastError
     }
     return map
