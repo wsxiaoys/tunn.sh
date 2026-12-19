@@ -1,63 +1,36 @@
 package exitroute
 
 import (
+	"net"
 	"net/netip"
 	"strings"
 	"sync/atomic"
 
 	"tunn.sh/internal/naming"
 	"tunn.sh/internal/x/netiface"
+	"tunn.sh/internal/x/stun"
 )
 
-var (
-	// Extra IPv4 special-purpose prefixes routed direct (aligned with internal/exit).
-	nonExitV4Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),      // RFC 1122 "this network"
-		netip.MustParsePrefix("192.0.0.0/24"),   // RFC 6890 IETF protocol assignments
-		netip.MustParsePrefix("192.88.99.0/24"), // RFC 7526 deprecated 6to4 relay anycast
-		netip.MustParsePrefix("240.0.0.0/4"),    // RFC 1112 reserved / future use
-	}
+// defaultDirectSTUNHosts holds the default STUN hostnames (derived from
+// stun.DefaultSecondaries plus known alternates) that always route direct so
+// NAT discovery probes never hairpin through an exit node.
+var defaultDirectSTUNHosts = buildDefaultDirectSTUNHosts()
 
-	// Global unicast IPv6 allocation prefix required for non-4-in-6 IPv6 exit traffic.
-	exitV6Global = netip.MustParsePrefix("2000::/3")
-
-	// Special-purpose IPv6 prefixes inside 2000::/3 routed direct.
-	nonExitV6Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("2002::/16"),    // RFC 3056 6to4
-		netip.MustParsePrefix("2001::/32"),    // RFC 4380 Teredo
-		netip.MustParsePrefix("2001:2::/48"),  // RFC 5180 benchmarking
-		netip.MustParsePrefix("2001:10::/28"), // RFC 4843 ORCHID
-		netip.MustParsePrefix("2001:20::/28"), // RFC 7343 ORCHIDv2
+func buildDefaultDirectSTUNHosts() map[string]struct{} {
+	m := map[string]struct{}{
+		"stun.miwifi.com": {}, // documented alternate in stun.DefaultSecondaries
 	}
-)
-
-// isAllowedExitIP mirrors internal/exit.IsAllowedExitIP so any destination an
-// exit node would reject is routed direct before consulting region tables.
-func isAllowedExitIP(ip netip.Addr) bool {
-	if !ip.IsValid() || ip.Zone() != "" {
-		return false
-	}
-	ip = ip.Unmap()
-	if !netiface.IsPublic(ip) {
-		return false
-	}
-	if ip.Is4() {
-		for _, p := range nonExitV4Prefixes {
-			if p.Contains(ip) {
-				return false
-			}
+	for _, addr := range stun.DefaultSecondaries {
+		h := addr
+		if host, _, err := net.SplitHostPort(addr); err == nil {
+			h = host
 		}
-		return true
-	}
-	if !exitV6Global.Contains(ip) {
-		return false
-	}
-	for _, p := range nonExitV6Prefixes {
-		if p.Contains(ip) {
-			return false
+		h = strings.ToLower(strings.TrimRight(strings.TrimSpace(h), "."))
+		if h != "" {
+			m[h] = struct{}{}
 		}
 	}
-	return true
+	return m
 }
 
 func hasLabelSuffix(h, suffix string) bool {
@@ -172,10 +145,11 @@ func (r *Router) Match(host string) Action {
 		return ActionNode
 	}
 
-	if h == "stun.cloudflare.com" ||
-		h == "stun.chat.bilibili.com" ||
-		h == "stun.miwifi.com" ||
-		h == "localhost" ||
+	if _, ok := defaultDirectSTUNHosts[h]; ok {
+		return ActionDirect
+	}
+
+	if h == "localhost" ||
 		hasLabelSuffix(h, ".localhost") ||
 		hasLabelSuffix(h, ".local") ||
 		hasLabelSuffix(h, ".lan") ||
@@ -190,7 +164,7 @@ func (r *Router) Match(host string) Action {
 	}
 
 	if ip, err := netip.ParseAddr(h); err == nil {
-		if !isAllowedExitIP(ip) {
+		if !netiface.IsAllowedExitIP(ip) {
 			return ActionDirect
 		}
 		ip = ip.Unmap()
