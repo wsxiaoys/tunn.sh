@@ -764,6 +764,66 @@ func TestPolicyHotSwap(t *testing.T) {
 	}
 }
 
+func TestStaleFakeIPRejectedAfterPolicyHotSwap(t *testing.T) {
+	t.Parallel()
+
+	var protCalls atomic.Int32
+	exitMock := &mockExitDialer{}
+
+	h := newTestHarness(t, Config{
+		Router: exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit:   exitMock,
+		ProtectFD: func(fd int) error {
+			protCalls.Add(1)
+			return nil
+		},
+	})
+
+	// Resolve stale.example.com under ModeAll (ActionExit) -> Fake-IP.
+	m := h.queryDNSUDP(t, "stale.example.com", dnsmessage.TypeA)
+	staleFakeIP := netip.AddrFrom4(m.Answers[0].Body.(*dnsmessage.AResource).A)
+	if !DefaultFakeIPPrefix.Contains(staleFakeIP) {
+		t.Fatalf("expected Fake-IP, got %v", staleFakeIP)
+	}
+
+	// Hot-swap policy so stale.example.com is now ActionDirect.
+	h.engine.SetRoutePolicy(exitroute.Policy{Mode: exitroute.ModeOnly, Code: 86})
+
+	// TCP connect to the stale Fake-IP must fail fast (RST) without dialing direct or calling ProtectFD.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	c, err := h.dialTCP(ctx, staleFakeIP, 443)
+	elapsed := time.Since(start)
+	if err == nil {
+		_ = c.Close()
+		t.Fatal("expected TCP dial to stale Fake-IP to fail")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("stale Fake-IP TCP dial took %v, expected fast RST rejection", elapsed)
+	}
+	if got := protCalls.Load(); got != 0 {
+		t.Fatalf("ProtectFD called %d times for stale Fake-IP TCP, want 0", got)
+	}
+
+	// UDP send to the stale Fake-IP must be dropped cleanly without opening a direct socket or calling ProtectFD.
+	uc, err := h.dialUDP(staleFakeIP, 443)
+	if err != nil {
+		t.Fatalf("dialUDP stale Fake-IP: %v", err)
+	}
+	defer uc.Close()
+	if _, err := uc.Write([]byte("stale-udp")); err != nil {
+		t.Fatalf("write stale UDP: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := protCalls.Load(); got != 0 {
+		t.Fatalf("ProtectFD called %d times for stale Fake-IP UDP, want 0", got)
+	}
+	if st := h.engine.Stats(); st.TotalUDP != 0 {
+		t.Fatalf("TotalUDP = %d after stale Fake-IP UDP, want 0", st.TotalUDP)
+	}
+}
+
 func TestCloseIdempotentAndCleanUnderRace(t *testing.T) {
 	t.Parallel()
 
