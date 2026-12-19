@@ -20,6 +20,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val networkPathMonitor: TunnNetworkPathMonitor by lazy { TunnNetworkPathMonitor(this) }
     private val feedbackBridge: TunnFeedbackBridge by lazy { TunnFeedbackBridge(this) }
     private val shareBridge: TunnShareBridge by lazy { TunnShareBridge(this) }
+    private val vpnBridge: TunnVpnBridge by lazy { TunnVpnBridge(this) }
     private var privacyOverlay: View? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -43,6 +44,7 @@ class MainActivity : FlutterFragmentActivity() {
         shareBridge.register(flutterEngine)
         networkPathMonitor.register(flutterEngine)
         feedbackBridge.register(flutterEngine)
+        vpnBridge.register(flutterEngine)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
@@ -50,6 +52,7 @@ class MainActivity : FlutterFragmentActivity() {
         TunnBrowserViewPoolHostApi.setUp(messenger, null)
         TunnBrowserViewPool.detach()
         TunnExternalUrlHostApi.setUp(messenger, null)
+        vpnBridge.detach()
         feedbackBridge.detach()
         networkPathMonitor.detach()
         shareBridge.detach()
@@ -73,6 +76,14 @@ class MainActivity : FlutterFragmentActivity() {
             return
         }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (vpnBridge.onActivityResult(requestCode, resultCode)) {
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onStart() {
