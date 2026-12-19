@@ -123,8 +123,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           return
         }
 
-        // Duplicate the utun descriptor so Go's TUN device owns and closes its
-        // own fd without invalidating NEPacketTunnelFlow's underlying socket.
+        // Duplicate the utun descriptor and transfer ownership unconditionally
+        // to tunn_tun_start: Go closes dupFd on every error path as well as on
+        // tunn_tun_stop, leaving NEPacketTunnelFlow's original fd untouched.
         let dupFd = dup(rawFd)
         guard dupFd >= 0 else {
           completionHandler(
@@ -133,6 +134,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           return
         }
 
+        // Start the engine with exitNode="" first so we can bind Darwin's
+        // physical interface (IP_BOUND_IF) BEFORE dialing the initial exit node
+        // over QUIC.
         let startReply = consumeCString(
           c_tunn_tun_start(
             dupFd,
@@ -142,7 +146,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             config.keyPEM,
             config.hostKeyLine,
             config.nodesJSON,
-            config.exitNode,
+            "",
             config.routePolicy,
             config.upstreamDNS
           )
@@ -160,7 +164,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         self.tunID = id
+        if let initialIfIndex = Self.detectInitialPhysicalInterfaceIndex() {
+          self.lastBoundInterfaceIndex = initialIfIndex
+          _ = consumeCString(c_tunn_tun_set_default_interface(id, initialIfIndex))
+        }
         self.startPathMonitor()
+
+        let trimmedExit = config.exitNode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedExit.isEmpty {
+          let exitReply = consumeCString(c_tunn_tun_set_exit(id, trimmedExit))
+          let exitDict = parseJSONDict(exitReply)
+          if let errMsg = exitDict["error"] as? String, !errMsg.isEmpty {
+            self.stopPathMonitor()
+            _ = consumeCString(c_tunn_tun_stop(id))
+            self.tunID = nil
+            completionHandler(self.makeError(code: 1006, message: errMsg))
+            return
+          }
+        }
         completionHandler(nil)
       }
     }
@@ -383,6 +404,49 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       }
     }
     return nil
+  }
+
+  /// Synchronously inspects active non-tunnel, non-loopback interfaces via
+  /// `getifaddrs` so `IP_BOUND_IF` is bound before the first exit QUIC dial
+  /// (without waiting for `NWPathMonitor`'s asynchronous first callback).
+  private static func detectInitialPhysicalInterfaceIndex() -> UInt32? {
+    var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
+      return nil
+    }
+    defer { freeifaddrs(ifaddrPtr) }
+
+    var fallbackIdx: UInt32?
+    var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+    while let entry = cursor?.pointee {
+      cursor = entry.ifa_next
+      let flags = Int32(entry.ifa_flags)
+      guard (flags & IFF_UP) != 0,
+            (flags & IFF_RUNNING) != 0,
+            (flags & IFF_LOOPBACK) == 0,
+            let sa = entry.ifa_addr
+      else {
+        continue
+      }
+      let family = Int32(sa.pointee.sa_family)
+      guard family == AF_INET || family == AF_INET6 else {
+        continue
+      }
+      let name = String(cString: entry.ifa_name)
+      if name.hasPrefix("utun") || name.hasPrefix("lo") || name.hasPrefix("awdl") || name.hasPrefix("llw") {
+        continue
+      }
+      let idx = if_nametoindex(name)
+      guard idx > 0 else { continue }
+      // Prefer Wi-Fi / Ethernet (`en*`) over cellular (`pdp_ip*`) when both are up.
+      if name.hasPrefix("en") {
+        return idx
+      }
+      if fallbackIdx == nil {
+        fallbackIdx = idx
+      }
+    }
+    return fallbackIdx
   }
 
   // MARK: - Helpers
