@@ -400,10 +400,10 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 	}
 	go gossh.DiscardRequests(reqs)
 
-	if got := gatherMetricValue(t, s, "tunn_callers_active", nil); got != 1 {
+	if got := waitMetric(t, s, "tunn_callers_active", nil, time.Second, func(v float64) bool { return v == 1 }); got != 1 {
 		t.Errorf("tunn_callers_active = %v, want 1", got)
 	}
-	if got := gatherMetricValue(t, s, "tunn_relay_streams_active", map[string]string{"scope": "local"}); got != 1 {
+	if got := waitMetric(t, s, "tunn_relay_streams_active", map[string]string{"scope": "local"}, time.Second, func(v float64) bool { return v == 1 }); got != 1 {
 		t.Errorf("tunn_relay_streams_active{local} = %v, want 1", got)
 	}
 
