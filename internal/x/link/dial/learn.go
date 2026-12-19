@@ -257,7 +257,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 		}
 	}
 	if warm.ch != nil && warm.local {
-		w, done, err := waitWarmHeadStart(ctx, warm.ch)
+		w, done, err := waitWarmHeadStart(ctx, warm.ch, r.warmHeadStart())
 		if err != nil {
 			return peer{}, err
 		}
@@ -485,12 +485,19 @@ func (r *runner) startWarmLAN(ctx context.Context, cache *peerCache, key string)
 	return r.startWarmDirect(ctx, e.Candidates, pub, e.Resume, 0)
 }
 
+func (r *runner) warmHeadStart() time.Duration {
+	if r.cfg.HeadStart > 0 {
+		return r.cfg.HeadStart
+	}
+	return warmHeadStart
+}
+
 // waitWarmHeadStart gives an on-LAN warm ticket-only dial a short head start
 // before starting the relay punch: an on-LAN warm hit lands in ~10–20ms, while
 // an off-LAN caller skips this wait and starts the relay punch immediately
 // (warmCh still races alongside).
-func waitWarmHeadStart(ctx context.Context, warmCh <-chan *winner) (w *winner, done bool, err error) {
-	t := time.NewTimer(warmHeadStart)
+func waitWarmHeadStart(ctx context.Context, warmCh <-chan *winner, headStart time.Duration) (w *winner, done bool, err error) {
+	t := time.NewTimer(headStart)
 	defer t.Stop()
 	select {
 	case w = <-warmCh:

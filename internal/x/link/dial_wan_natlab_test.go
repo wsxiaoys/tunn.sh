@@ -305,6 +305,7 @@ func TestDialWarmWANNatlab(t *testing.T) {
 			StunSecondary:  secondary,
 			DisableMDNS:    true,
 			Log:            io.Discard,
+			HeadStart:      3 * time.Second,
 			Cache:          cache,
 			ListenUDP:      func(string, string) (net.PacketConn, error) { return callerEP, nil },
 			RelayTransport: fallbackTR,
@@ -332,8 +333,8 @@ func TestDialWarmWANNatlab(t *testing.T) {
 		}
 		select {
 		case first := <-fallbackTR.startedAt:
-			if d := first.Sub(begin); d >= 100*time.Millisecond {
-				t.Fatalf("StartPunch delayed by %s; WAN warm must not wait warmHeadStart", d)
+			if d := first.Sub(begin); d >= time.Second {
+				t.Fatalf("StartPunch delayed by %s; WAN warm must not wait HeadStart (%s)", d, 3*time.Second)
 			}
 		default:
 			t.Fatal("StartPunch was never called")

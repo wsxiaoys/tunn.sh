@@ -97,6 +97,7 @@ func TestDialWarmWANHit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cfg := dialConfigFor(t, tr, "off", cache)
+	cfg.HeadStart = 3 * time.Second
 	cfg.newSocket = func() (net.PacketConn, error) { return callerEP, nil }
 	cfg.OnRoute = func(rt link.Route) {
 		mu.Lock()
@@ -128,8 +129,8 @@ func TestDialWarmWANHit(t *testing.T) {
 	}
 	select {
 	case first := <-tr.startedAt:
-		if d := first.Sub(begin); d >= 100*time.Millisecond {
-			t.Fatalf("StartPunch delayed by %s; WAN warm must not take warmHeadStart (%s)", d, warmHeadStart)
+		if d := first.Sub(begin); d >= time.Second {
+			t.Fatalf("StartPunch delayed by %s; WAN warm must not take HeadStart (%s)", d, cfg.HeadStart)
 		}
 	default:
 		t.Fatal("StartPunch was not started in parallel with WAN warm")
@@ -193,6 +194,7 @@ func TestDialWarmWANRestrictedConeFallback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cfg := dialConfigFor(t, tr, "off", cache)
+	cfg.HeadStart = 3 * time.Second
 	cfg.newSocket = func() (net.PacketConn, error) { return callerEP, nil }
 
 	begin := time.Now()
@@ -204,8 +206,8 @@ func TestDialWarmWANRestrictedConeFallback(t *testing.T) {
 	}
 	select {
 	case first := <-tr.startedAt:
-		if d := first.Sub(begin); d >= 100*time.Millisecond {
-			t.Fatalf("StartPunch delayed by %s; Restricted Cone WAN warm must not wait warmHeadStart (%s)", d, warmHeadStart)
+		if d := first.Sub(begin); d >= time.Second {
+			t.Fatalf("StartPunch delayed by %s; Restricted Cone WAN warm must not wait HeadStart (%s)", d, cfg.HeadStart)
 		}
 	default:
 		t.Fatal("StartPunch was never called")
@@ -415,7 +417,7 @@ func TestFastRedialWarmWANNoHeadStart(t *testing.T) {
 			cfg: Config{
 				Target:    "warm-wan-redial",
 				Log:       io.Discard,
-				HeadStart: warmHeadStart,
+				HeadStart: 3 * time.Second,
 				Cache:     cache,
 				newSocket: newSock,
 			},
@@ -443,8 +445,8 @@ func TestFastRedialWarmWANNoHeadStart(t *testing.T) {
 
 		select {
 		case at := <-relayStarted:
-			if d := at.Sub(begin); d >= 100*time.Millisecond {
-				t.Fatalf("central relay dial delayed by %s; WAN warm must not wait warmHeadStart (%s)", d, warmHeadStart)
+			if d := at.Sub(begin); d >= time.Second {
+				t.Fatalf("central relay dial delayed by %s; WAN warm must not wait HeadStart (%s)", d, r.cfg.HeadStart)
 			}
 		case <-time.After(time.Second):
 			t.Fatal("central relay dial was not started in parallel with WAN warm")
@@ -506,7 +508,7 @@ func TestFastRedialWarmWANNoHeadStart(t *testing.T) {
 			cfg: Config{
 				Target:    "warm-wan-redial-drop",
 				Log:       io.Discard,
-				HeadStart: warmHeadStart,
+				HeadStart: 3 * time.Second,
 				Cache:     cache,
 				newSocket: newSock,
 			},
@@ -534,8 +536,10 @@ func TestFastRedialWarmWANNoHeadStart(t *testing.T) {
 
 		select {
 		case at := <-relayStarted:
-			if d := at.Sub(begin); d >= 100*time.Millisecond {
-				t.Fatalf("central relay dial delayed by %s; WAN warm must not wait warmHeadStart (%s)", d, warmHeadStart)
+			// Keep this clearly under the 1s lanDialTimeout bound on the warm
+			// race, so a stalled head-start regression misses by a wide margin.
+			if d := at.Sub(begin); d >= 500*time.Millisecond {
+				t.Fatalf("central relay dial delayed by %s; WAN warm must not wait HeadStart (%s)", d, r.cfg.HeadStart)
 			}
 		default:
 			t.Fatal("central relay dial was never started")
