@@ -1,6 +1,7 @@
 package sh.tunn.app
 
 import android.net.VpnService
+import android.os.ParcelFileDescriptor
 import android.util.Log
 
 /**
@@ -82,6 +83,9 @@ object TunnVpnNative : TunnVpnNativeApi {
         upstreamDNS: String,
     ): String {
         if (!ensureLoaded()) {
+            if (fd >= 0) {
+                runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+            }
             return """{"error":"native VPN libraries unavailable"}"""
         }
         return nativeStart(

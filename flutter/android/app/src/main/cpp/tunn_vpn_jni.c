@@ -165,10 +165,9 @@ static jstring take_go_json(JNIEnv *env, char *raw) {
 
 static const char *borrow_utf(JNIEnv *env, jstring s) {
     if (s == NULL) {
-        return "";
+        return NULL;
     }
-    const char *chars = (*env)->GetStringUTFChars(env, s, NULL);
-    return chars != NULL ? chars : "";
+    return (*env)->GetStringUTFChars(env, s, NULL);
 }
 
 static void release_utf(JNIEnv *env, jstring s, const char *chars) {
@@ -231,8 +230,15 @@ Java_sh_tunn_app_TunnVpnNative_nativeRegisterProtect(JNIEnv *env, jobject thiz, 
 JNIEXPORT void JNICALL
 Java_sh_tunn_app_TunnVpnNative_nativeClearProtect(JNIEnv *env, jobject thiz) {
     (void)thiz;
-    if (g_fn_set_protect != NULL) {
-        g_fn_set_protect(NULL);
+    tunn_tun_set_protect_callback_fn fn_set_protect = NULL;
+    pthread_mutex_lock(&g_lib_mu);
+    if (g_lib_resolved) {
+        fn_set_protect = g_fn_set_protect;
+    }
+    pthread_mutex_unlock(&g_lib_mu);
+
+    if (fn_set_protect != NULL) {
+        fn_set_protect(NULL);
     }
 
     pthread_mutex_lock(&g_protect_mu);
