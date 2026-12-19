@@ -7,8 +7,8 @@ import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_address_bar.dart';
-import 'package:tunn_app/features/browser/presentation/widgets/browser_exit_sheet.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_hub_sheet.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
@@ -103,7 +103,7 @@ void main() {
     });
   });
 
-  group('BrowserExitSheet', () {
+  group('NetworkSheet', () {
     testWidgets('lists eligible nodes first and ineligible nodes disabled below', (
       tester,
     ) async {
@@ -111,10 +111,12 @@ void main() {
         MaterialApp(
           theme: _darkTheme(),
           home: const Scaffold(
-            body: BrowserExitSheet(
-              nodes: _sampleNodes,
-              selectedNodeName: 'tokyo-vps',
-              status: BrowserExitStatus.directWan,
+            body: NetworkSheet(
+              state: NetworkSheetStateData(
+                nodes: _sampleNodes,
+                selectedNodeName: 'tokyo-vps',
+                status: BrowserExitStatus.directWan,
+              ),
             ),
           ),
         ),
@@ -166,10 +168,12 @@ void main() {
         MaterialApp(
           theme: _darkTheme(),
           home: const Scaffold(
-            body: BrowserExitSheet(
-              nodes: <RoomNode>[],
-              selectedNodeName: null,
-              status: BrowserExitStatus.off,
+            body: NetworkSheet(
+              state: NetworkSheetStateData(
+                nodes: <RoomNode>[],
+                selectedNodeName: null,
+                status: BrowserExitStatus.off,
+              ),
             ),
           ),
         ),
@@ -193,11 +197,13 @@ void main() {
                   child: ElevatedButton(
                     onPressed: () async {
                       completed = false;
-                      result = await showBrowserExitSheet(
+                      result = await showNetworkSheet(
                         context,
-                        nodes: _sampleNodes,
-                        selectedNodeName: 'tokyo-vps',
-                        status: BrowserExitStatus.directWan,
+                        state: const NetworkSheetStateData(
+                          nodes: _sampleNodes,
+                          selectedNodeName: 'tokyo-vps',
+                          status: BrowserExitStatus.directWan,
+                        ),
                       );
                       completed = true;
                     },
@@ -243,10 +249,12 @@ void main() {
         MaterialApp(
           theme: _darkTheme(),
           home: const Scaffold(
-            body: BrowserExitSheet(
-              nodes: _sampleNodes,
-              selectedNodeName: 'tokyo-vps',
-              status: BrowserExitStatus.connecting,
+            body: NetworkSheet(
+              state: NetworkSheetStateData(
+                nodes: _sampleNodes,
+                selectedNodeName: 'tokyo-vps',
+                status: BrowserExitStatus.connecting,
+              ),
             ),
           ),
         ),
@@ -263,10 +271,12 @@ void main() {
         MaterialApp(
           theme: _darkTheme(),
           home: const Scaffold(
-            body: BrowserExitSheet(
-              nodes: _sampleNodes,
-              selectedNodeName: 'archive-01',
-              status: BrowserExitStatus.directWan,
+            body: NetworkSheet(
+              state: NetworkSheetStateData(
+                nodes: _sampleNodes,
+                selectedNodeName: 'archive-01',
+                status: BrowserExitStatus.directWan,
+              ),
             ),
           ),
         ),
@@ -291,11 +301,15 @@ void main() {
           MaterialApp(
             theme: _darkTheme(),
             home: Scaffold(
-              body: BrowserExitSheet(
-                nodes: _sampleNodes,
-                selectedNodeName: 'tokyo-vps',
-                status: BrowserExitStatus.directWan,
-                onExitRouteChanged: routes.add,
+              body: NetworkSheet(
+                state: const NetworkSheetStateData(
+                  nodes: _sampleNodes,
+                  selectedNodeName: 'tokyo-vps',
+                  status: BrowserExitStatus.directWan,
+                ),
+                callbacks: NetworkSheetCallbacks(
+                  onExitRouteChanged: routes.add,
+                ),
               ),
             ),
           ),
@@ -361,11 +375,13 @@ void main() {
         MaterialApp(
           theme: _darkTheme(),
           home: const Scaffold(
-            body: BrowserExitSheet(
-              nodes: _sampleNodes,
-              selectedNodeName: 'tokyo-vps',
-              status: BrowserExitStatus.directWan,
-              exitRoute: 'only:86',
+            body: NetworkSheet(
+              state: NetworkSheetStateData(
+                nodes: _sampleNodes,
+                selectedNodeName: 'tokyo-vps',
+                status: BrowserExitStatus.directWan,
+                exitRoute: 'only:86',
+              ),
             ),
           ),
         ),
@@ -385,10 +401,12 @@ void main() {
           MaterialApp(
             theme: _darkTheme(),
             home: const Scaffold(
-              body: BrowserExitSheet(
-                nodes: _sampleNodes,
-                selectedNodeName: 'tokyo-vps',
-                status: BrowserExitStatus.directWan,
+              body: NetworkSheet(
+                state: NetworkSheetStateData(
+                  nodes: _sampleNodes,
+                  selectedNodeName: 'tokyo-vps',
+                  status: BrowserExitStatus.directWan,
+                ),
               ),
             ),
           ),
@@ -428,12 +446,14 @@ void main() {
           MaterialApp(
             theme: _darkTheme(),
             home: const Scaffold(
-              body: BrowserExitSheet(
-                nodes: _sampleNodes,
-                selectedNodeName: null,
-                status: BrowserExitStatus.off,
-                vpnModeEnabled: true,
-                vpnProfileInstalled: true,
+              body: NetworkSheet(
+                state: NetworkSheetStateData(
+                  nodes: _sampleNodes,
+                  selectedNodeName: null,
+                  status: BrowserExitStatus.off,
+                  vpnModeEnabled: true,
+                  vpnProfileInstalled: true,
+                ),
               ),
             ),
           ),
@@ -469,17 +489,21 @@ void main() {
               body: StatefulBuilder(
                 builder: (context, setState) {
                   rebuild = setState;
-                  return BrowserExitSheet(
-                    nodes: _sampleNodes,
-                    selectedNodeName: 'tokyo-vps',
-                    status: BrowserExitStatus.directWan,
-                    vpnModeEnabled: vpnEnabled,
-                    vpnProfileInstalled: profileInstalled,
-                    vpnPermissionDenied: permissionDenied,
-                    onToggleVpnMode: (next) async {
-                      calls.add(next);
-                      return completer.future;
-                    },
+                  return NetworkSheet(
+                    state: NetworkSheetStateData(
+                      nodes: _sampleNodes,
+                      selectedNodeName: 'tokyo-vps',
+                      status: BrowserExitStatus.directWan,
+                      vpnModeEnabled: vpnEnabled,
+                      vpnProfileInstalled: profileInstalled,
+                      vpnPermissionDenied: permissionDenied,
+                    ),
+                    callbacks: NetworkSheetCallbacks(
+                      onToggleVpnMode: (next) async {
+                        calls.add(next);
+                        return completer.future;
+                      },
+                    ),
                   );
                 },
               ),
@@ -538,13 +562,13 @@ void main() {
           MaterialApp(
             theme: _darkTheme(),
             home: const Scaffold(
-              body: BrowserExitSheet(
-                nodes: _sampleNodes,
-                selectedNodeName: null,
-                status: BrowserExitStatus.off,
-                vpnModeEnabled: false,
-                vpnProfileInstalled: false,
-                vpnPermissionDenied: true,
+              body: NetworkSheet(
+                state: NetworkSheetStateData(
+                  nodes: _sampleNodes,
+                  selectedNodeName: null,
+                  status: BrowserExitStatus.off,
+                  vpnPermissionDenied: true,
+                ),
               ),
             ),
           ),
@@ -569,13 +593,17 @@ void main() {
           MaterialApp(
             theme: _darkTheme(),
             home: Scaffold(
-              body: BrowserExitSheet(
-                nodes: _sampleNodes,
-                selectedNodeName: 'tokyo-vps',
-                status: BrowserExitStatus.off,
-                vpnModeEnabled: true,
-                vpnProfileInstalled: true,
-                onToggleVpnMode: (_) async => 'Room credentials unavailable.',
+              body: NetworkSheet(
+                state: const NetworkSheetStateData(
+                  nodes: _sampleNodes,
+                  selectedNodeName: 'tokyo-vps',
+                  status: BrowserExitStatus.off,
+                  vpnModeEnabled: true,
+                  vpnProfileInstalled: true,
+                ),
+                callbacks: NetworkSheetCallbacks(
+                  onToggleVpnMode: (_) async => 'Room credentials unavailable.',
+                ),
               ),
             ),
           ),
