@@ -158,21 +158,11 @@ func TestUpServiceEnvOmitsSSHAuthSock(t *testing.T) {
 	}
 }
 
-// `tunn up` on Linux installs `tunn-up.service`, removes a leftover old unit,
-// and opens the browser only when not headless and not --no-open.
-func TestUpInstallsSystemdAndRemovesLegacy(t *testing.T) {
+// `tunn up` on Linux installs `tunn-up.service` and opens the browser only
+// when not headless and not --no-open.
+func TestUpInstallsSystemd(t *testing.T) {
 	home, _ := statusEnv(t)
 	calls := stubUpOS(t, "linux")
-
-	// Plant a leftover pre-rename unit to verify opportunistic cleanup.
-	legacyUnit := strings.Join([]string{"tunn", "web"}, "-")
-	legacyPath := usersvc.UnitPath(home, legacyUnit)
-	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(legacyPath, []byte("[Unit]\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
 	var opened []string
 	upIsHeadless = func() bool { return false }
@@ -193,12 +183,6 @@ func TestUpInstallsSystemdAndRemovesLegacy(t *testing.T) {
 	}
 	if !hasCall(*calls, "systemctl", "--user", "enable", "--now", upUnitName) {
 		t.Errorf("up did not enable %s: %v", upUnitName, *calls)
-	}
-	if !hasCall(*calls, "systemctl", "--user", "disable", "--now", legacyUnit) {
-		t.Errorf("up did not disable legacy unit %s: %v", legacyUnit, *calls)
-	}
-	if usersvc.FileExists(legacyPath) {
-		t.Errorf("legacy unit file still present at %s", legacyPath)
 	}
 
 	unitBytes, err := os.ReadFile(usersvc.UnitPath(home, upUnitName))
