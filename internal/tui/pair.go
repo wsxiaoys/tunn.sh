@@ -138,15 +138,7 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		var name string
 		err := l.Approve(func(c pair.Claim) (string, error) {
 			if node {
-				var (
-					nd  store.Node
-					err error
-				)
-				if c.Label != "" {
-					nd, err = m.mesh.EnrollNamed(m.roomID, c.Key, c.Label)
-				} else {
-					nd, err = m.mesh.Enroll(m.roomID, c.Key)
-				}
+				nd, err := m.mesh.EnrollNode(m.roomID, c.Key, store.EnrollNodeOptions{Name: c.Label})
 				name = nd.Name
 				return nd.Name, err
 			}

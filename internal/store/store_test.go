@@ -404,7 +404,7 @@ func TestDevices(t *testing.T) {
 	if _, err := s.AddNode(room.ID, dk, ""); !errors.Is(err, ErrNoAccess) {
 		t.Fatalf("AddNode(app) = %v, want ErrNoAccess", err)
 	}
-	if _, err := s.EnrollNode(room.ID, dk); !errors.Is(err, ErrNoAccess) {
+	if _, err := s.EnrollNode(room.ID, dk, EnrollNodeOptions{}); !errors.Is(err, ErrNoAccess) {
 		t.Fatalf("EnrollNode(app) = %v, want ErrNoAccess", err)
 	}
 	if d, err := s.RenameDevice(room.ID, "chrome-macos", "laptop-chrome"); err != nil || d.Kind != KindApp || d.Name != "laptop-chrome" {
@@ -808,26 +808,26 @@ func TestLocalEnrollNodeAtRev(t *testing.T) {
 	}
 
 	k1 := newKey(t)
-	if _, err := s.EnrollNodeAtRev(room.ID, room.Rev, k1); err != nil {
-		t.Fatalf("EnrollNodeAtRev(matching rev %d): %v", room.Rev, err)
+	if _, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{ExpectedRev: room.Rev}); err != nil {
+		t.Fatalf("EnrollNode(matching rev %d): %v", room.Rev, err)
 	}
 
 	// Replaying the same expectedRev must fail with ErrRevMismatch.
 	k2 := newKey(t)
-	if _, err := s.EnrollNodeAtRev(room.ID, room.Rev, k2); !errors.Is(err, ErrRevMismatch) {
-		t.Fatalf("EnrollNodeAtRev(replayed rev %d) = %v, want ErrRevMismatch", room.Rev, err)
+	if _, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{ExpectedRev: room.Rev}); !errors.Is(err, ErrRevMismatch) {
+		t.Fatalf("EnrollNode(replayed rev %d) = %v, want ErrRevMismatch", room.Rev, err)
 	}
 	if _, ok, err := s.Lookup(k2); err != nil || ok {
 		t.Fatalf("replayed key Lookup = (ok=%v, err=%v), want not enrolled", ok, err)
 	}
 
 	// expectedRev == 0 allows multiple enrollments regardless of current Rev.
-	if _, err := s.EnrollNodeAtRev(room.ID, 0, k2); err != nil {
-		t.Fatalf("EnrollNodeAtRev(rev=0, k2): %v", err)
+	if _, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{}); err != nil {
+		t.Fatalf("EnrollNode(rev=0, k2): %v", err)
 	}
 	k3 := newKey(t)
-	if _, err := s.EnrollNodeAtRev(room.ID, 0, k3); err != nil {
-		t.Fatalf("EnrollNodeAtRev(rev=0, k3): %v", err)
+	if _, err := s.EnrollNode(room.ID, k3, EnrollNodeOptions{}); err != nil {
+		t.Fatalf("EnrollNode(rev=0, k3): %v", err)
 	}
 	r, ok, err := s.Room(room.ID)
 	if err != nil || !ok {
@@ -838,7 +838,7 @@ func TestLocalEnrollNodeAtRev(t *testing.T) {
 	}
 	for _, n := range r.Nodes {
 		if n.Restricted {
-			t.Fatalf("EnrollNodeAtRev node %q has Restricted=true, want false", n.Name)
+			t.Fatalf("EnrollNode node %q has Restricted=true, want false", n.Name)
 		}
 	}
 }
@@ -856,9 +856,9 @@ func TestLocalEnrollNodeAtRevRestricted(t *testing.T) {
 
 	// Newly enrolled restricted node has Restricted=true.
 	kRestricted := newKey(t)
-	nd, err := s.EnrollNodeAtRevRestricted(room.ID, room.Rev, kRestricted, true)
+	nd, err := s.EnrollNode(room.ID, kRestricted, EnrollNodeOptions{ExpectedRev: room.Rev, Restricted: true})
 	if err != nil {
-		t.Fatalf("EnrollNodeAtRevRestricted(true): %v", err)
+		t.Fatalf("EnrollNode(restricted=true): %v", err)
 	}
 	if !nd.Restricted {
 		t.Fatalf("returned node Restricted = false, want true")
@@ -869,7 +869,7 @@ func TestLocalEnrollNodeAtRevRestricted(t *testing.T) {
 
 	// Idempotent re-enroll with restricted=false preserves prior Restricted=true and does not advance Rev.
 	rBefore, _, _ := s.Room(room.ID)
-	nd2, err := s.EnrollNodeAtRevRestricted(room.ID, 0, kRestricted, false)
+	nd2, err := s.EnrollNode(room.ID, kRestricted, EnrollNodeOptions{})
 	if err != nil {
 		t.Fatalf("re-enroll kRestricted(false): %v", err)
 	}
@@ -881,17 +881,17 @@ func TestLocalEnrollNodeAtRevRestricted(t *testing.T) {
 		t.Fatalf("idempotent re-enroll advanced Rev %d -> %d", rBefore.Rev, rAfter.Rev)
 	}
 
-	// Default EnrollNodeAtRev creates an unrestricted node; re-enrolling with restricted=true preserves false.
+	// Default EnrollNode creates an unrestricted node; re-enrolling with restricted=true preserves false.
 	kUnrestricted := newKey(t)
-	un, err := s.EnrollNodeAtRev(room.ID, 0, kUnrestricted)
+	un, err := s.EnrollNode(room.ID, kUnrestricted, EnrollNodeOptions{})
 	if err != nil {
-		t.Fatalf("EnrollNodeAtRev: %v", err)
+		t.Fatalf("EnrollNode: %v", err)
 	}
 	if un.Restricted {
-		t.Fatalf("EnrollNodeAtRev Restricted = true, want false")
+		t.Fatalf("EnrollNode Restricted = true, want false")
 	}
 	rBefore, _, _ = s.Room(room.ID)
-	un2, err := s.EnrollNodeAtRevRestricted(room.ID, 0, kUnrestricted, true)
+	un2, err := s.EnrollNode(room.ID, kUnrestricted, EnrollNodeOptions{Restricted: true})
 	if err != nil {
 		t.Fatalf("re-enroll kUnrestricted(true): %v", err)
 	}
@@ -919,27 +919,27 @@ func TestLocalEnrollNodeNamed(t *testing.T) {
 	}
 
 	k1 := newKey(t)
-	n1, err := s.EnrollNodeAtRevNamed(room.ID, room.Rev, k1, "rig-1")
+	n1, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{ExpectedRev: room.Rev, Name: "rig-1"})
 	if err != nil || n1.Name != "rig-1" {
-		t.Fatalf("EnrollNodeAtRevNamed = (%+v, %v), want rig-1", n1, err)
+		t.Fatalf("EnrollNode(named) = (%+v, %v), want rig-1", n1, err)
 	}
 
 	// Bad name fails with ErrBadName.
-	if _, err := s.EnrollNodeNamed(room.ID, newKey(t), "bad_name"); !errors.Is(err, ErrBadName) {
-		t.Fatalf("EnrollNodeNamed(bad_name) = %v, want ErrBadName", err)
+	if _, err := s.EnrollNode(room.ID, newKey(t), EnrollNodeOptions{Name: "bad_name"}); !errors.Is(err, ErrBadName) {
+		t.Fatalf("EnrollNode(bad_name) = %v, want ErrBadName", err)
 	}
 
 	// Duplicate name fails with ErrNameTaken (never suffixes with -1).
 	k2 := newKey(t)
-	if _, err := s.EnrollNodeNamed(room.ID, k2, "rig-1"); !errors.Is(err, ErrNameTaken) {
-		t.Fatalf("EnrollNodeNamed(taken) = %v, want ErrNameTaken", err)
+	if _, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{Name: "rig-1"}); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("EnrollNode(taken) = %v, want ErrNameTaken", err)
 	}
 	if _, ok, err := s.Lookup(k2); err != nil || ok {
 		t.Fatalf("conflicting key Lookup = (ok=%v, err=%v), want not enrolled", ok, err)
 	}
 
 	// Re-enrolling an already-enrolled key is an idempotent no-op (does not rename).
-	n1Again, err := s.EnrollNodeNamed(room.ID, k1, "rig-other")
+	n1Again, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{Name: "rig-other"})
 	if err != nil || n1Again.Name != "rig-1" {
 		t.Fatalf("re-enroll existing node = (%+v, %v), want idempotent rig-1", n1Again, err)
 	}
@@ -958,7 +958,13 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 	}
 
 	k1 := newKey(t)
-	n1, err := s.EnrollNodeAtRevNamedRestricted(room.ID, room.Rev, k1, "sb-a1b2", true, "now")
+	n1, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{
+		ExpectedRev:   room.Rev,
+		Name:          "sb-a1b2",
+		Restricted:    true,
+		Upstream:      "now",
+		SuffixOnClash: true,
+	})
 	if err != nil {
 		t.Fatalf("first ticket enroll: %v", err)
 	}
@@ -968,7 +974,12 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 
 	// Ticket door suffixes on name clash with another key.
 	k2 := newKey(t)
-	n2, err := s.EnrollNodeAtRevNamedRestricted(room.ID, 0, k2, "sb-a1b2", true, "now")
+	n2, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{
+		Name:          "sb-a1b2",
+		Restricted:    true,
+		Upstream:      "now",
+		SuffixOnClash: true,
+	})
 	if err != nil {
 		t.Fatalf("second ticket enroll: %v", err)
 	}
@@ -977,7 +988,12 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 	}
 
 	// Reconnect of existing key is an idempotent no-op and preserves name & upstream.
-	n1Again, err := s.EnrollNodeAtRevNamedRestricted(room.ID, 0, k1, "sb-a1b2", true, "other")
+	n1Again, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{
+		Name:          "sb-a1b2",
+		Restricted:    true,
+		Upstream:      "other",
+		SuffixOnClash: true,
+	})
 	if err != nil {
 		t.Fatalf("re-enroll k1: %v", err)
 	}
@@ -985,9 +1001,9 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 		t.Fatalf("re-enroll k1 = %+v, want preserved name=sb-a1b2 upstream=now", n1Again)
 	}
 
-	// Non-ticket door (EnrollNodeNamed) still rejects a taken name with ErrNameTaken.
-	if _, err := s.EnrollNodeNamed(room.ID, newKey(t), "sb-a1b2"); !errors.Is(err, ErrNameTaken) {
-		t.Fatalf("EnrollNodeNamed(taken) = %v, want ErrNameTaken", err)
+	// Non-ticket door (SuffixOnClash=false) still rejects a taken name with ErrNameTaken.
+	if _, err := s.EnrollNode(room.ID, newKey(t), EnrollNodeOptions{Name: "sb-a1b2"}); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("EnrollNode(taken) = %v, want ErrNameTaken", err)
 	}
 
 	// Reload from disk preserves Upstream.

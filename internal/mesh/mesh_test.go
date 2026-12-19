@@ -467,7 +467,7 @@ func TestEnrollExistingDeviceBecomesNode(t *testing.T) {
 		t.Fatal("fixture has no admin device")
 	}
 
-	nd, err := f.m.Enroll(f.room, f.admin)
+	nd, err := f.m.EnrollNode(f.room, f.admin, store.EnrollNodeOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -491,7 +491,7 @@ func TestEnrollKeyOfAnotherRoom(t *testing.T) {
 	if _, err := f.m.Store.CreateRoom(other); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.m.Enroll(f.room, other); !errors.Is(err, store.ErrKeyTaken) {
+	if _, err := f.m.EnrollNode(f.room, other, store.EnrollNodeOptions{}); !errors.Is(err, store.ErrKeyTaken) {
 		t.Fatalf("cross-room enroll: %v", err)
 	}
 }
@@ -501,7 +501,7 @@ func TestEnrollFreshKeyIsNodeOnly(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	k := newKey(t)
-	nd, err := f.m.Enroll(f.room, k)
+	nd, err := f.m.EnrollNode(f.room, k, store.EnrollNodeOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

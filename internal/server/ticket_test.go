@@ -20,6 +20,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/store"
 )
 
 func TestTicketMintVerify(t *testing.T) {
@@ -193,7 +194,7 @@ func TestConnectTicketE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	existingNodeSigner, existingNodeKey := mintSigner(t)
-	existingNode, err := s.Mesh.Enroll(roomB.ID, existingNodeKey)
+	existingNode, err := s.Mesh.EnrollNode(roomB.ID, existingNodeKey, store.EnrollNodeOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,8 +317,8 @@ func TestConnectTicketDefaultsToRestricted(t *testing.T) {
 	if code != 0 || !strings.HasSuffix(strings.TrimSpace(out), "exit 1") {
 		t.Fatalf("already-enrolled restricted node connect --ticket = (%d, %q), want alreadyNodeScript", code, out)
 	}
-	if nd, err := h.s.Mesh.EnrollAtRevRestricted(h.room.ID, 0, nodeKey, false); err != nil || !nd.Restricted {
-		t.Fatalf("EnrollAtRevRestricted(existing restricted, false) = (%+v, %v), want preserved Restricted=true", nd, err)
+	if nd, err := h.s.Mesh.EnrollNode(h.room.ID, nodeKey, store.EnrollNodeOptions{}); err != nil || !nd.Restricted {
+		t.Fatalf("EnrollNode(existing restricted, restricted=false) = (%+v, %v), want preserved Restricted=true", nd, err)
 	}
 	if lr, ok, err := h.s.Mesh.Store.Lookup(nodeKey); err != nil || !ok || !lr.Node.Restricted {
 		t.Fatalf("after repeat ticket, Lookup = (%+v, ok=%v, err=%v), want Restricted=true", lr, ok, err)
@@ -371,8 +372,8 @@ func TestConnectTicketDefaultsToRestricted(t *testing.T) {
 	if code != 0 || !strings.HasSuffix(strings.TrimSpace(out), "exit 1") {
 		t.Fatalf("already-enrolled unrestricted node connect --ticket = (%d, %q), want alreadyNodeScript", code, out)
 	}
-	if nd, err := h.s.Mesh.EnrollAtRevRestricted(h.room.ID, 0, nodeKey, true); err != nil || nd.Restricted {
-		t.Fatalf("EnrollAtRevRestricted(existing unrestricted, true) = (%+v, %v), want preserved Restricted=false", nd, err)
+	if nd, err := h.s.Mesh.EnrollNode(h.room.ID, nodeKey, store.EnrollNodeOptions{Restricted: true}); err != nil || nd.Restricted {
+		t.Fatalf("EnrollNode(existing unrestricted, restricted=true) = (%+v, %v), want preserved Restricted=false", nd, err)
 	}
 	if lr, ok, err := h.s.Mesh.Store.Lookup(nodeKey); err != nil || !ok || lr.Node.Restricted {
 		t.Fatalf("after repeat ticket on unrestricted node, Lookup = (%+v, ok=%v, err=%v), want Restricted=false", lr, ok, err)

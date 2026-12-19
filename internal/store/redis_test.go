@@ -569,26 +569,26 @@ func TestRedisEnrollNodeAtRev(t *testing.T) {
 	}
 
 	k1 := newKey(t)
-	if _, err := s.EnrollNodeAtRev(room.ID, room.Rev, k1); err != nil {
-		t.Fatalf("EnrollNodeAtRev(matching rev %d): %v", room.Rev, err)
+	if _, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{ExpectedRev: room.Rev}); err != nil {
+		t.Fatalf("EnrollNode(matching rev %d): %v", room.Rev, err)
 	}
 
 	// Replaying the same expectedRev must fail with ErrRevMismatch.
 	k2 := newKey(t)
-	if _, err := s.EnrollNodeAtRev(room.ID, room.Rev, k2); !errors.Is(err, ErrRevMismatch) {
-		t.Fatalf("EnrollNodeAtRev(replayed rev %d) = %v, want ErrRevMismatch", room.Rev, err)
+	if _, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{ExpectedRev: room.Rev}); !errors.Is(err, ErrRevMismatch) {
+		t.Fatalf("EnrollNode(replayed rev %d) = %v, want ErrRevMismatch", room.Rev, err)
 	}
 	if _, ok, err := s.Lookup(k2); err != nil || ok {
 		t.Fatalf("replayed key Lookup = (ok=%v, err=%v), want not enrolled", ok, err)
 	}
 
 	// expectedRev == 0 allows multiple enrollments regardless of current Rev.
-	if _, err := s.EnrollNodeAtRev(room.ID, 0, k2); err != nil {
-		t.Fatalf("EnrollNodeAtRev(rev=0, k2): %v", err)
+	if _, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{}); err != nil {
+		t.Fatalf("EnrollNode(rev=0, k2): %v", err)
 	}
 	k3 := newKey(t)
-	if _, err := s.EnrollNodeAtRev(room.ID, 0, k3); err != nil {
-		t.Fatalf("EnrollNodeAtRev(rev=0, k3): %v", err)
+	if _, err := s.EnrollNode(room.ID, k3, EnrollNodeOptions{}); err != nil {
+		t.Fatalf("EnrollNode(rev=0, k3): %v", err)
 	}
 	r, ok, err := s.Room(room.ID)
 	if err != nil || !ok {
@@ -598,38 +598,38 @@ func TestRedisEnrollNodeAtRev(t *testing.T) {
 		t.Fatalf("room nodes = %d, want 3", len(r.Nodes))
 	}
 
-	// Also verify Cache embeds and updates on EnrollNodeAtRev.
+	// Also verify Cache embeds and updates on EnrollNode.
 	cache := NewCache(s.(*Redis))
 	cache.Resync()
 	k4 := newKey(t)
-	if _, err := cache.EnrollNodeAtRev(room.ID, r.Rev, k4); err != nil {
-		t.Fatalf("Cache.EnrollNodeAtRev(rev %d): %v", r.Rev, err)
+	if _, err := cache.EnrollNode(room.ID, k4, EnrollNodeOptions{ExpectedRev: r.Rev}); err != nil {
+		t.Fatalf("Cache.EnrollNode(rev %d): %v", r.Rev, err)
 	}
-	if _, err := cache.EnrollNodeAtRev(room.ID, r.Rev, newKey(t)); !errors.Is(err, ErrRevMismatch) {
-		t.Fatalf("Cache.EnrollNodeAtRev(replayed rev %d) = %v, want ErrRevMismatch", r.Rev, err)
+	if _, err := cache.EnrollNode(room.ID, newKey(t), EnrollNodeOptions{ExpectedRev: r.Rev}); !errors.Is(err, ErrRevMismatch) {
+		t.Fatalf("Cache.EnrollNode(replayed rev %d) = %v, want ErrRevMismatch", r.Rev, err)
 	}
 	if res, ok, err := cache.Lookup(k4); err != nil || !ok || !res.IsNode() {
 		t.Fatalf("Cache.Lookup(k4) = (%+v, ok=%v, err=%v), want enrolled node", res, ok, err)
 	}
 	if res, _, _ := cache.Lookup(k4); res.Node.Restricted {
-		t.Fatalf("Cache.EnrollNodeAtRev set Restricted=true, want false")
+		t.Fatalf("Cache.EnrollNode set Restricted=true, want false")
 	}
 
-	// Verify EnrollNodeAtRevNamed through Cache.
+	// Verify named EnrollNode through Cache.
 	r, _, err = cache.Room(room.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	k5 := newKey(t)
-	n5, err := cache.EnrollNodeAtRevNamed(room.ID, r.Rev, k5, "rig-redis")
+	n5, err := cache.EnrollNode(room.ID, k5, EnrollNodeOptions{ExpectedRev: r.Rev, Name: "rig-redis"})
 	if err != nil || n5.Name != "rig-redis" {
-		t.Fatalf("Cache.EnrollNodeAtRevNamed = (%+v, %v), want rig-redis", n5, err)
+		t.Fatalf("Cache.EnrollNode(named) = (%+v, %v), want rig-redis", n5, err)
 	}
-	if _, err := cache.EnrollNodeNamed(room.ID, newKey(t), "rig-redis"); !errors.Is(err, ErrNameTaken) {
-		t.Fatalf("Cache.EnrollNodeNamed(taken) = %v, want ErrNameTaken", err)
+	if _, err := cache.EnrollNode(room.ID, newKey(t), EnrollNodeOptions{Name: "rig-redis"}); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("Cache.EnrollNode(taken) = %v, want ErrNameTaken", err)
 	}
-	if _, err := cache.EnrollNodeNamed(room.ID, newKey(t), "BadName"); !errors.Is(err, ErrBadName) {
-		t.Fatalf("Cache.EnrollNodeNamed(bad) = %v, want ErrBadName", err)
+	if _, err := cache.EnrollNode(room.ID, newKey(t), EnrollNodeOptions{Name: "BadName"}); !errors.Is(err, ErrBadName) {
+		t.Fatalf("Cache.EnrollNode(bad) = %v, want ErrBadName", err)
 	}
 }
 
@@ -643,9 +643,9 @@ func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {
 
 	// Newly enrolled restricted node has Restricted=true.
 	kRestricted := newKey(t)
-	nd, err := s.EnrollNodeAtRevRestricted(room.ID, room.Rev, kRestricted, true)
+	nd, err := s.EnrollNode(room.ID, kRestricted, EnrollNodeOptions{ExpectedRev: room.Rev, Restricted: true})
 	if err != nil {
-		t.Fatalf("EnrollNodeAtRevRestricted(true): %v", err)
+		t.Fatalf("EnrollNode(restricted=true): %v", err)
 	}
 	if !nd.Restricted {
 		t.Fatalf("returned node Restricted = false, want true")
@@ -656,7 +656,7 @@ func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {
 
 	// Idempotent re-enroll with restricted=false preserves prior Restricted=true and does not advance Rev.
 	rBefore, _, _ := s.Room(room.ID)
-	nd2, err := s.EnrollNodeAtRevRestricted(room.ID, 0, kRestricted, false)
+	nd2, err := s.EnrollNode(room.ID, kRestricted, EnrollNodeOptions{})
 	if err != nil {
 		t.Fatalf("re-enroll kRestricted(false): %v", err)
 	}
@@ -668,17 +668,17 @@ func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {
 		t.Fatalf("idempotent re-enroll advanced Rev %d -> %d", rBefore.Rev, rAfter.Rev)
 	}
 
-	// Default EnrollNodeAtRev creates an unrestricted node; re-enrolling with restricted=true preserves false.
+	// Default EnrollNode creates an unrestricted node; re-enrolling with restricted=true preserves false.
 	kUnrestricted := newKey(t)
-	un, err := s.EnrollNodeAtRev(room.ID, 0, kUnrestricted)
+	un, err := s.EnrollNode(room.ID, kUnrestricted, EnrollNodeOptions{})
 	if err != nil {
-		t.Fatalf("EnrollNodeAtRev: %v", err)
+		t.Fatalf("EnrollNode: %v", err)
 	}
 	if un.Restricted {
-		t.Fatalf("EnrollNodeAtRev Restricted = true, want false")
+		t.Fatalf("EnrollNode Restricted = true, want false")
 	}
 	rBefore, _, _ = s.Room(room.ID)
-	un2, err := s.EnrollNodeAtRevRestricted(room.ID, 0, kUnrestricted, true)
+	un2, err := s.EnrollNode(room.ID, kUnrestricted, EnrollNodeOptions{Restricted: true})
 	if err != nil {
 		t.Fatalf("re-enroll kUnrestricted(true): %v", err)
 	}
@@ -690,17 +690,17 @@ func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {
 		t.Fatalf("idempotent re-enroll advanced Rev %d -> %d", rBefore.Rev, rAfter.Rev)
 	}
 
-	// Cache embeds and persists Restricted=true on EnrollNodeAtRevRestricted.
+	// Cache embeds and persists Restricted=true on EnrollNode.
 	cache := NewCache(s.(*Redis))
 	cache.Resync()
 	kCached := newKey(t)
 	rNow, _, _ := cache.Room(room.ID)
-	cnd, err := cache.EnrollNodeAtRevRestricted(room.ID, rNow.Rev, kCached, true)
+	cnd, err := cache.EnrollNode(room.ID, kCached, EnrollNodeOptions{ExpectedRev: rNow.Rev, Restricted: true})
 	if err != nil {
-		t.Fatalf("Cache.EnrollNodeAtRevRestricted(true): %v", err)
+		t.Fatalf("Cache.EnrollNode(restricted=true): %v", err)
 	}
 	if !cnd.Restricted {
-		t.Fatalf("Cache.EnrollNodeAtRevRestricted returned Restricted=false, want true")
+		t.Fatalf("Cache.EnrollNode returned Restricted=false, want true")
 	}
 	if res, ok, err := cache.Lookup(kCached); err != nil || !ok || !res.IsNode() || !res.Node.Restricted {
 		t.Fatalf("Cache.Lookup(kCached) = (%+v, ok=%v, err=%v), want Restricted=true", res, ok, err)
@@ -720,26 +720,41 @@ func TestRedisTicketDoorSuffixAndUpstream(t *testing.T) {
 	}
 
 	k1 := newKey(t)
-	n1, err := s.EnrollNodeAtRevNamedRestricted(room.ID, room.Rev, k1, "sb-a1b2", true, "now")
+	n1, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{
+		ExpectedRev:   room.Rev,
+		Name:          "sb-a1b2",
+		Restricted:    true,
+		Upstream:      "now",
+		SuffixOnClash: true,
+	})
 	if err != nil || n1.Name != "sb-a1b2" || !n1.Restricted || n1.Upstream != "now" {
 		t.Fatalf("n1 = (%+v, %v), want name=sb-a1b2 restricted=true upstream=now", n1, err)
 	}
 
 	k2 := newKey(t)
-	n2, err := s.EnrollNodeAtRevNamedRestricted(room.ID, 0, k2, "sb-a1b2", true, "now")
+	n2, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{
+		Name:          "sb-a1b2",
+		Restricted:    true,
+		Upstream:      "now",
+		SuffixOnClash: true,
+	})
 	if err != nil || n2.Name != "sb-a1b2-1" || !n2.Restricted || n2.Upstream != "now" {
 		t.Fatalf("n2 = (%+v, %v), want name=sb-a1b2-1 restricted=true upstream=now", n2, err)
 	}
 
 	// Reconnect keeps original name & upstream.
-	n1Again, err := s.EnrollNodeAtRevNamedRestricted(room.ID, 0, k1, "sb-a1b2", true, "")
+	n1Again, err := s.EnrollNode(room.ID, k1, EnrollNodeOptions{
+		Name:          "sb-a1b2",
+		Restricted:    true,
+		SuffixOnClash: true,
+	})
 	if err != nil || n1Again.Name != "sb-a1b2" || n1Again.Upstream != "now" {
 		t.Fatalf("re-enroll k1 = (%+v, %v), want preserved name=sb-a1b2 upstream=now", n1Again, err)
 	}
 
 	// Non-ticket door still rejects with ErrNameTaken.
-	if _, err := s.EnrollNodeNamed(room.ID, newKey(t), "sb-a1b2"); !errors.Is(err, ErrNameTaken) {
-		t.Fatalf("EnrollNodeNamed(taken) = %v, want ErrNameTaken", err)
+	if _, err := s.EnrollNode(room.ID, newKey(t), EnrollNodeOptions{Name: "sb-a1b2"}); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("EnrollNode(taken) = %v, want ErrNameTaken", err)
 	}
 
 	// Persisted in Redis.

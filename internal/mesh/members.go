@@ -116,49 +116,10 @@ func (m *Mesh) RemoveNode(roomID, name string) error {
 	return nil
 }
 
-// Enroll authorizes key as a node: the invite flow's approve step.
-func (m *Mesh) Enroll(roomID, key string) (store.Node, error) {
-	return m.EnrollAtRevNamed(roomID, 0, key, "")
-}
-
-// EnrollNamed authorizes key as a node with an explicit name (or derived name
-// when name is empty).
-func (m *Mesh) EnrollNamed(roomID, key, name string) (store.Node, error) {
-	return m.EnrollAtRevNamed(roomID, 0, key, name)
-}
-
-// EnrollAtRev authorizes key as a node when the room is at expectedRev (or
-// any revision when expectedRev == 0).
-func (m *Mesh) EnrollAtRev(roomID string, expectedRev uint64, key string) (store.Node, error) {
-	nd, err := m.Store.EnrollNodeAtRev(roomID, expectedRev, key)
-	return m.finishEnroll(roomID, nd, err)
-}
-
-// EnrollAtRevRestricted is like EnrollAtRev, setting Restricted on a newly
-// enrolled node. An already-enrolled node keeps its existing Restricted value.
-func (m *Mesh) EnrollAtRevRestricted(roomID string, expectedRev uint64, key string, restricted bool) (store.Node, error) {
-	nd, err := m.Store.EnrollNodeAtRevRestricted(roomID, expectedRev, key, restricted)
-	return m.finishEnroll(roomID, nd, err)
-}
-
-// EnrollAtRevNamed authorizes key as a node with an explicit name (or derived
-// name when name is empty) when the room is at expectedRev (or any revision
-// when expectedRev == 0).
-func (m *Mesh) EnrollAtRevNamed(roomID string, expectedRev uint64, key, name string) (store.Node, error) {
-	nd, err := m.Store.EnrollNodeAtRevNamed(roomID, expectedRev, key, name)
-	return m.finishEnroll(roomID, nd, err)
-}
-
-// EnrollAtRevNamedRestricted authorizes key as a node on the ticket door:
-// explicit name (suffixing on clash), Restricted flag, and optional exec
-// Upstream key when the room is at expectedRev (or any revision when
-// expectedRev == 0). An already-enrolled node keeps its existing record.
-func (m *Mesh) EnrollAtRevNamedRestricted(roomID string, expectedRev uint64, key, name string, restricted bool, upstream string) (store.Node, error) {
-	nd, err := m.Store.EnrollNodeAtRevNamedRestricted(roomID, expectedRev, key, name, restricted, upstream)
-	return m.finishEnroll(roomID, nd, err)
-}
-
-func (m *Mesh) finishEnroll(roomID string, nd store.Node, err error) (store.Node, error) {
+// EnrollNode authorizes key as a node of roomID according to opts, pushes
+// updated caller-key sets to online nodes, and notifies room watchers.
+func (m *Mesh) EnrollNode(roomID, key string, opts store.EnrollNodeOptions) (store.Node, error) {
+	nd, err := m.Store.EnrollNode(roomID, key, opts)
 	if err != nil {
 		return nd, err
 	}

@@ -566,56 +566,19 @@ func (s *Redis) RemoveNode(roomID, name string) (Node, error) {
 	}, redisRoomKey(roomID))
 }
 
-// EnrollNode enrolls key as a node of roomID (the invite approve step).
-func (s *Redis) EnrollNode(roomID, keyLine string) (Node, error) {
-	return s.EnrollNodeAtRevNamed(roomID, 0, keyLine, "")
-}
-
-// EnrollNodeNamed enrolls key as a node of roomID with an explicit name (or
-// derived name when name is empty).
-func (s *Redis) EnrollNodeNamed(roomID, keyLine, name string) (Node, error) {
-	return s.EnrollNodeAtRevNamed(roomID, 0, keyLine, name)
-}
-
-// EnrollNodeAtRev enrolls key as a node of roomID when the room is at
-// expectedRev (or any revision when expectedRev == 0), failing with
-// ErrRevMismatch otherwise.
-func (s *Redis) EnrollNodeAtRev(roomID string, expectedRev uint64, keyLine string) (Node, error) {
-	return s.enrollNodeAtRev(roomID, expectedRev, keyLine, "", false, "", false)
-}
-
-// EnrollNodeAtRevRestricted is like EnrollNodeAtRev, setting Restricted on a
-// newly enrolled node. If keyLine is already a node of roomID, its existing
-// Restricted value is left unchanged.
-func (s *Redis) EnrollNodeAtRevRestricted(roomID string, expectedRev uint64, keyLine string, restricted bool) (Node, error) {
-	return s.enrollNodeAtRev(roomID, expectedRev, keyLine, "", restricted, "", false)
-}
-
-// EnrollNodeAtRevNamed enrolls key as a node of roomID with an explicit name
-// (or derived name when name is empty) when the room is at expectedRev (or any
-// revision when expectedRev == 0), failing with ErrRevMismatch otherwise.
-func (s *Redis) EnrollNodeAtRevNamed(roomID string, expectedRev uint64, keyLine, name string) (Node, error) {
-	return s.enrollNodeAtRev(roomID, expectedRev, keyLine, name, false, "", false)
-}
-
-// EnrollNodeAtRevNamedRestricted enrolls key as a node of roomID on the ticket
-// door: explicit name (suffixing on clash with another key instead of failing
-// with ErrNameTaken), Restricted flag, and optional exec Upstream key when the
-// room is at expectedRev (or any revision when expectedRev == 0). If keyLine is
-// already a node of roomID, its existing record is returned unchanged.
-func (s *Redis) EnrollNodeAtRevNamedRestricted(roomID string, expectedRev uint64, keyLine, name string, restricted bool, upstream string) (Node, error) {
-	return s.enrollNodeAtRev(roomID, expectedRev, keyLine, name, restricted, upstream, true)
-}
-
-func (s *Redis) enrollNodeAtRev(roomID string, expectedRev uint64, keyLine, name string, restricted bool, upstream string, suffixOnClash bool) (Node, error) {
-	in, err := prepareEnrollNode(keyLine, name, restricted, upstream, suffixOnClash)
+// EnrollNode enrolls keyLine as a node of roomID according to opts.
+// If keyLine is already a node of roomID, its existing record is returned
+// unchanged. When opts.ExpectedRev > 0, enrollment fails with ErrRevMismatch
+// unless the room is at opts.ExpectedRev.
+func (s *Redis) EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (Node, error) {
+	in, err := prepareEnrollNode(keyLine, opts)
 	if err != nil {
 		return Node{}, err
 	}
 	ctx, cancel := redisCtx()
 	defer cancel()
 	return writeRoom(s, ctx, roomID, in.key, func(r *Room, keyOwner string) (Node, roomDelta, error) {
-		return r.enrollNodeAtRev(in, expectedRev, keyOwner, time.Now().UTC())
+		return r.enrollNodeAtRev(in, opts.ExpectedRev, keyOwner, time.Now().UTC())
 	}, redisRoomKey(roomID), redisKeyKey(in.key))
 }
 
