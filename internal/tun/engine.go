@@ -154,7 +154,11 @@ func (e *Engine) addBypassIP(ip netip.Addr) {
 	e.bypassMu.Unlock()
 }
 
-func (e *Engine) directResolver() *net.Resolver {
+// DirectResolver returns a *net.Resolver that queries the engine's effective
+// upstream DNS directly over the protected physical interface (bypassing the
+// TUN stack and Fake-IP pool). Callers inside a VPN extension (such as
+// tunDialer) use this so relay/STUN dials never resolve to Fake-IPs.
+func (e *Engine) DirectResolver() *net.Resolver {
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -171,16 +175,16 @@ func (e *Engine) directResolver() *net.Resolver {
 	}
 }
 
-// resolveDirectIP resolves host directly over the protected physical interface
+// ResolveDirectIP resolves host directly over the protected physical interface
 // (bypassing the TUN stack and Fake-IP pool) and returns the first IPv4 (or
 // IPv6 fallback) address.
-func (e *Engine) resolveDirectIP(ctx context.Context, host string) (netip.Addr, error) {
+func (e *Engine) ResolveDirectIP(ctx context.Context, host string) (netip.Addr, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return ip.Unmap(), nil
 	}
 	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	addrs, err := e.directResolver().LookupNetIP(rctx, "ip", host)
+	addrs, err := e.DirectResolver().LookupNetIP(rctx, "ip", host)
 	if err != nil {
 		return netip.Addr{}, err
 	}
@@ -194,6 +198,20 @@ func (e *Engine) resolveDirectIP(ctx context.Context, host string) (netip.Addr, 
 		return addrs[0].Unmap(), nil
 	}
 	return netip.Addr{}, errors.New("tun: no direct IP resolved")
+}
+
+func (e *Engine) resolveDirectIP(ctx context.Context, host string) (netip.Addr, error) {
+	return e.ResolveDirectIP(ctx, host)
+}
+
+// RefreshDirectHosts re-resolves Config.DirectHosts over the protected
+// physical interface and updates bypassIPs. Call after binding or switching
+// the physical interface (e.g. Darwin IP_BOUND_IF on initial start or roam).
+func (e *Engine) RefreshDirectHosts() {
+	if e == nil || len(e.cfg.DirectHosts) == 0 {
+		return
+	}
+	e.seedDirectHosts(e.cfg.DirectHosts)
 }
 
 func (e *Engine) seedDirectHosts(hosts []string) {
@@ -229,7 +247,7 @@ func (e *Engine) seedDirectHosts(hosts []string) {
 	}
 	go func() {
 		defer e.wg.Done()
-		resolver := e.directResolver()
+		resolver := e.DirectResolver()
 		for _, host := range toResolve {
 			if e.ctx.Err() != nil {
 				return

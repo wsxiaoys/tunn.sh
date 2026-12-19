@@ -203,7 +203,6 @@ func (e *tunLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.
 		}
 	}()
 
-	var totalBytes uint64
 	for _, pkt := range pkts.AsSlice() {
 		sz := pkt.Size()
 		if sz == 0 {
@@ -224,7 +223,6 @@ func (e *tunLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.
 		}
 		if off > tunPacketOffset {
 			bufs = append(bufs, buf[:off])
-			totalBytes += uint64(off - tunPacketOffset)
 		}
 	}
 	if len(bufs) == 0 {
@@ -238,11 +236,17 @@ func (e *tunLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.
 	}
 	written, err := e.writeWithENOBUFSRetry(bufs)
 	e.writeMu.Unlock()
+	if e.txBytes != nil && written > 0 {
+		var writtenBytes uint64
+		for i := 0; i < written && i < len(bufs); i++ {
+			if n := len(bufs[i]) - tunPacketOffset; n > 0 {
+				writtenBytes += uint64(n)
+			}
+		}
+		e.txBytes.Add(writtenBytes)
+	}
 	if err != nil {
 		return written, &tcpip.ErrClosedForSend{}
-	}
-	if e.txBytes != nil {
-		e.txBytes.Add(totalBytes)
 	}
 	return count, nil
 }

@@ -47,6 +47,10 @@ type RelayClientConfig struct {
 	// protection: Android VpnService.protect / Darwin IP_BOUND_IF).
 	SocketControl func(network, address string, c syscall.RawConn) error
 
+	// Resolver, when non-nil, is passed to net.Dialer.Resolver when dialing
+	// the relay (:22 and :443 fallback) so VPN extensions bypass Fake-IP DNS.
+	Resolver *net.Resolver
+
 	// punchTimeout overrides the per-attempt punch signaling timeout in tests
 	// (0 defaults to PunchTimeout).
 	punchTimeout time.Duration

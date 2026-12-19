@@ -7,6 +7,7 @@ import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
@@ -946,6 +947,95 @@ void main() {
         ]);
         expect(workspace.exitNodeName, 'tokyo-vps');
         expect(workspace.exitStatus, BrowserExitStatus.directWan);
+      },
+    );
+
+    test(
+      'selectExitNode awaits in-flight ensureProxy startup instead of returning Proxy unavailable',
+      () async {
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final startCompleter = Completer<TunnSocksEndpoint>();
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () => startCompleter.future,
+          socksProxy: proxy,
+        );
+        addTearDown(workspace.dispose);
+
+        // Kick off ensureProxy() so proxyState enters `starting`.
+        final ensureFuture = workspace.ensureProxy();
+        expect(workspace.status, BrowserProxyStatus.starting);
+
+        // Select an exit node while ensureProxy() is still in flight.
+        final selectFuture = workspace.selectExitNode('tokyo-vps');
+        expect(workspace.exitNodeName, 'tokyo-vps');
+        expect(workspace.exitStatus, BrowserExitStatus.connecting);
+
+        // Complete proxy startup: selectExitNode must await it and succeed.
+        final endpoint = proxy.start(
+          relay: 'tunn.sh',
+          user: 'tunn',
+          keyPem: 'k',
+        );
+        startCompleter.complete(endpoint);
+
+        expect(await selectFuture, isNull);
+        await ensureFuture;
+        expect(workspace.exitNodeName, 'tokyo-vps');
+        expect(workspace.exitStatus, BrowserExitStatus.directWan);
+        expect(backend.exitCalls.length, 1);
+      },
+    );
+
+    test(
+      'toggling System VPN OFF restores SOCKS5 proxy on already-open tabs after on-demand ensureProxy',
+      () async {
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final vpn = _FakeSystemVpnService();
+        addTearDown(vpn.close);
+
+        final driverFactory = FakeBrowserDriverFactory();
+        addTearDown(driverFactory.disposeAll);
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async =>
+              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+          socksProxy: proxy,
+          systemVpn: vpn,
+          createDriver: driverFactory.call,
+          buildVpnStartConfig: (node) => SystemVpnStartConfig(
+            relay: 'tunn.sh',
+            user: 'tunn',
+            keyPem: 'KEY',
+            relayHostKey: 'ssh-ed25519 RELAY',
+            nodes: const <Map<String, String>>[],
+            exitNode: node,
+          ),
+        );
+        addTearDown(workspace.dispose);
+        workspace.updateNodes(const <RoomNode>[
+          RoomNode(
+            name: 'tokyo-vps',
+            online: true,
+            relay: true,
+            nat: 'full-cone',
+            hostKey: 'ssh-ed25519 TOKYO',
+          ),
+        ]);
+
+        // Open a tab while VPN is ON and SOCKS5 has never been started.
+        expect(await workspace.toggleVpnMode(true), isNull);
+        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
+        await workspace.openUrl('https://example.com');
+        expect(driverFactory.last.proxyUpdates, isEmpty);
+
+        // Toggle VPN OFF -> starts SOCKS5 on demand AND pushes proxy to open tab.
+        expect(await workspace.toggleVpnMode(false), isNull);
+        expect(proxy.isRunning, isTrue);
+        expect(driverFactory.last.proxyUpdates, isNotEmpty);
+        expect(driverFactory.last.proxyUpdates.last.$2, greaterThan(0));
       },
     );
   });

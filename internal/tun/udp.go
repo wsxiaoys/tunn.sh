@@ -2,9 +2,11 @@ package tun
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
+	"syscall"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -59,6 +61,18 @@ func (e *Engine) handleUDP(r *udp.ForwarderRequest) bool {
 		return true
 	}
 
+	action := exitroute.ActionDirect
+	if !e.isBypassIP(dstIP) {
+		action = e.router.Match(target)
+	}
+
+	// Room nodes (<node>.tunn) are TCP-only; drop UDP cleanly before STUN
+	// handling so *.tunn names never leak to public DNS.
+	if action == exitroute.ActionNode {
+		_ = clientConn.Close()
+		return true
+	}
+
 	// Always send STUN probes (UDP/3478) directly over the physical interface
 	// so NAT detection and P2P hole-punching measure the device's real WAN
 	// mapping rather than the exit node's IP — even when the target hostname
@@ -75,15 +89,7 @@ func (e *Engine) handleUDP(r *udp.ForwarderRequest) bool {
 		return true
 	}
 
-	action := exitroute.ActionDirect
-	if !e.isBypassIP(dstIP) {
-		action = e.router.Match(target)
-	}
 	switch action {
-	case exitroute.ActionNode:
-		// Room nodes (<node>.tunn) are TCP-only; drop UDP cleanly.
-		_ = clientConn.Close()
-		return true
 	case exitroute.ActionExit:
 		if e.cfg.Exit == nil || !e.tryAddWorker() {
 			_ = clientConn.Close()
@@ -260,6 +266,12 @@ func (e *Engine) serveUDPDirect(clientConn *gonet.UDPConn, dstIP netip.Addr, dst
 			}
 			_ = pc.SetWriteDeadline(time.Now().Add(idleTimeout))
 			if _, err := pc.WriteTo(buf[:n], dstUDP); err != nil {
+				// Oversized UDP datagrams (e.g. QUIC DPLPMTUD probes exceeding
+				// physical WAN MTU when local utun MTU is 4064) trigger
+				// EMSGSIZE; drop the probe without tearing down the session.
+				if errors.Is(err, syscall.EMSGSIZE) {
+					continue
+				}
 				return
 			}
 		}

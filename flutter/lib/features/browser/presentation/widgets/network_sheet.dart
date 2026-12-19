@@ -234,6 +234,7 @@ class _NetworkSheetState extends State<NetworkSheet> {
   late Map<String, bool> _rewriteHostOrigins;
   bool _showingRewriteHosts = false;
   bool _togglingVpn = false;
+  bool _togglingVpnTarget = false;
   String? _vpnError;
   bool _selectingExit = false;
   String? _pendingExitNodeName;
@@ -385,6 +386,8 @@ class _NetworkSheetState extends State<NetworkSheet> {
 
   bool get _isVpnBusy => _togglingVpn || widget.vpnBusy;
 
+  bool get _isNetworkBusy => _isVpnBusy || _selectingExit;
+
   Future<void> _handleExitTap(BuildContext context, String? nodeName) async {
     final onSelect = widget.onSelectExitNode;
     if (onSelect == null) {
@@ -395,7 +398,7 @@ class _NetworkSheetState extends State<NetworkSheet> {
       );
       return;
     }
-    if (_selectingExit) {
+    if (_isNetworkBusy) {
       return;
     }
     setState(() {
@@ -427,13 +430,14 @@ class _NetworkSheetState extends State<NetworkSheet> {
   }
 
   Future<void> _handleVpnToggle(bool nextValue) async {
-    if (_isVpnBusy) {
+    if (_isNetworkBusy) {
       return;
     }
     final onToggle = widget.onToggleVpnMode;
     if (onToggle != null) {
       setState(() {
         _togglingVpn = true;
+        _togglingVpnTarget = nextValue;
         _vpnError = null;
         _failedExitNodeName = null;
         _exitError = null;
@@ -466,6 +470,9 @@ class _NetworkSheetState extends State<NetworkSheet> {
 
   String _vpnSubtitle({required bool directSelected}) {
     if (_isVpnBusy) {
+      if (_togglingVpn && !_togglingVpnTarget) {
+        return 'Disconnecting…';
+      }
       return !_vpnProfileInstalled
           ? 'Installing VPN profile…'
           : 'Connecting…';
@@ -844,9 +851,13 @@ class _NetworkSheetState extends State<NetworkSheet> {
           : Switch.adaptive(
               key: const ValueKey('exit-vpn-mode-switch'),
               value: _vpnModeEnabled,
-              onChanged: (value) => unawaited(_handleVpnToggle(value)),
+              onChanged: _isNetworkBusy
+                  ? null
+                  : (value) => unawaited(_handleVpnToggle(value)),
             ),
-      onTap: busy ? null : () => unawaited(_handleVpnToggle(!_vpnModeEnabled)),
+      onTap: _isNetworkBusy
+          ? null
+          : () => unawaited(_handleVpnToggle(!_vpnModeEnabled)),
     );
   }
 
@@ -988,7 +999,7 @@ class _NetworkSheetState extends State<NetworkSheet> {
         ),
       ),
       trailing: trailing,
-      onTap: _selectingExit
+      onTap: _isNetworkBusy
           ? null
           : () => unawaited(_handleExitTap(context, null)),
     );
@@ -1073,7 +1084,7 @@ class _NetworkSheetState extends State<NetworkSheet> {
         style: theme.textTheme.bodySmall?.copyWith(color: subtitleColor),
       ),
       trailing: trailing,
-      onTap: _selectingExit
+      onTap: _isNetworkBusy
           ? null
           : () => unawaited(_handleExitTap(context, node.name)),
     );

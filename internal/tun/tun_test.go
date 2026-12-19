@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -985,5 +986,85 @@ func TestIsBypassIPDirectHostsAndExitRemoteIP(t *testing.T) {
 	}
 	if eng.isBypassIP(otherIP) {
 		t.Fatalf("did not expect unrelated IP %s to be bypassed", otherIP)
+	}
+}
+
+type enobufsStubTUN struct {
+	*pipeTUN
+	mu      sync.Mutex
+	results []struct {
+		n   int
+		err error
+	}
+	calls int
+}
+
+func (s *enobufsStubTUN) Write(bufs [][]byte, offset int) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.calls
+	s.calls++
+	if idx < len(s.results) {
+		return s.results[idx].n, s.results[idx].err
+	}
+	return len(bufs), nil
+}
+
+func TestWriteWithENOBUFSRetry(t *testing.T) {
+	t.Parallel()
+	base, _ := newPipeTUNPair(DefaultMTU)
+	defer base.Close()
+
+	// 1. Partial write + transient ENOBUFS succeeds on retry.
+	stub := &enobufsStubTUN{
+		pipeTUN: base,
+		results: []struct {
+			n   int
+			err error
+		}{
+			{n: 1, err: syscall.ENOBUFS},
+			{n: 1, err: nil},
+		},
+	}
+	ep := newTUNLinkEndpoint(stub, DefaultMTU, nil, nil)
+	bufs := [][]byte{make([]byte, tunPacketOffset+20), make([]byte, tunPacketOffset+20)}
+	n, err := ep.writeWithENOBUFSRetry(bufs)
+	if err != nil || n != 2 {
+		t.Fatalf("partial ENOBUFS retry = (%d, %v), want (2, nil)", n, err)
+	}
+
+	// 2. Persistent ENOBUFS drops silently (returns nil, not ErrClosedForSend).
+	stubDrop := &enobufsStubTUN{
+		pipeTUN: base,
+		results: []struct {
+			n   int
+			err error
+		}{
+			{0, syscall.ENOBUFS},
+			{0, syscall.ENOBUFS},
+			{0, syscall.ENOBUFS},
+			{0, syscall.ENOBUFS},
+			{0, syscall.ENOBUFS},
+		},
+	}
+	epDrop := newTUNLinkEndpoint(stubDrop, DefaultMTU, nil, nil)
+	n, err = epDrop.writeWithENOBUFSRetry(bufs[:1])
+	if err != nil || n != 0 {
+		t.Fatalf("persistent ENOBUFS = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// 3. Fatal error propagates immediately without retry.
+	stubFatal := &enobufsStubTUN{
+		pipeTUN: base,
+		results: []struct {
+			n   int
+			err error
+		}{
+			{0, os.ErrClosed},
+		},
+	}
+	epFatal := newTUNLinkEndpoint(stubFatal, DefaultMTU, nil, nil)
+	if _, err := epFatal.writeWithENOBUFSRetry(bufs[:1]); err != os.ErrClosed {
+		t.Fatalf("fatal write err = %v, want os.ErrClosed", err)
 	}
 }

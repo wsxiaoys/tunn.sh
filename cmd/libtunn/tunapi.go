@@ -79,6 +79,8 @@ type tunDialerConfig struct {
 	cache         link.CacheStore
 	pool          *relayssh.RelayPool
 	socketControl func(network, address string, c syscall.RawConn) error
+	resolver      func() *net.Resolver
+	resolveDirect func(ctx context.Context, host string) (netip.Addr, error)
 	log           io.Writer
 }
 
@@ -158,7 +160,7 @@ func (ns *tunNodeState) close() {
 }
 
 type tunInstance struct {
-	engine     *tun.Engine
+	engine     atomic.Pointer[tun.Engine]
 	exitClient *exit.Client
 	binder     *tun.InterfaceBinder
 	pool       *relayssh.RelayPool
@@ -311,8 +313,8 @@ func (inst *tunInstance) close() {
 	}
 	inst.closeOnce.Do(func() {
 		inst.cancel()
-		if inst.engine != nil {
-			_ = inst.engine.Close()
+		if eng := inst.engine.Load(); eng != nil {
+			_ = eng.Close()
 		}
 		if inst.exitClient != nil {
 			_ = inst.exitClient.Close()
@@ -341,7 +343,7 @@ func lookupTUN(id string) *tunInstance {
 // exit node even when OS-cached DNS IPs are reused. The relay host itself
 // (e.g. tunn.sh) is intentionally omitted here so TCP/HTTPS/SSH to tunn.sh can
 // be accelerated by the exit node, while UDP/3478 STUN is always sent direct.
-func tunDirectHosts(_ string) []string {
+func tunDirectHosts() []string {
 	hosts := make([]string, 0, len(stun.DefaultSecondaries))
 	for _, raw := range stun.DefaultSecondaries {
 		h := strings.TrimSpace(raw)
@@ -426,7 +428,19 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		cache:         cache,
 		pool:          inst.pool,
 		socketControl: tun.ProtectControl(inst.protectFD),
-		log:           logw,
+		resolver: func() *net.Resolver {
+			if eng := inst.engine.Load(); eng != nil {
+				return eng.DirectResolver()
+			}
+			return nil
+		},
+		resolveDirect: func(ctx context.Context, host string) (netip.Addr, error) {
+			if eng := inst.engine.Load(); eng != nil {
+				return eng.ResolveDirectIP(ctx, host)
+			}
+			return netip.Addr{}, errors.New("tun: engine unavailable")
+		},
+		log: logw,
 	}
 	inst.nodeDialer = tunNodeDialFactory(dcfg)
 	inst.exitClient = exit.NewClient(exit.ClientConfig{
@@ -435,7 +449,7 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 	})
 	inst.updateNodes(nodes)
 
-	directHosts := tunDirectHosts(cfg.Relay)
+	directHosts := tunDirectHosts()
 	router := exitroute.New(policy)
 	router.SetDirectHosts(directHosts)
 	eng, err := tun.Start(tun.Config{
@@ -454,7 +468,7 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		inst.close()
 		return errorJSON(err)
 	}
-	inst.engine = eng
+	inst.engine.Store(eng)
 
 	if strings.TrimSpace(exitNode) != "" {
 		selCtx, selCancel := context.WithTimeout(ctx, tunSetExitTimeout)
@@ -536,7 +550,9 @@ func tunSetRoutePolicy(id, policy string) string {
 	if err != nil {
 		return errorJSON(err)
 	}
-	inst.engine.SetRoutePolicy(p)
+	if eng := inst.engine.Load(); eng != nil {
+		eng.SetRoutePolicy(p)
+	}
 	return jsonString(map[string]any{
 		"ok":     true,
 		"policy": p.String(),
@@ -556,6 +572,13 @@ func tunSetDefaultInterface(id string, ifIndex uint32) string {
 	}
 	prev := inst.binder.InterfaceIndex()
 	inst.binder.SetInterfaceIndex(ifIndex)
+	if ifIndex != 0 && prev != ifIndex {
+		if eng := inst.engine.Load(); eng != nil {
+			// Re-seed direct STUN host IPs once a physical interface is bound
+			// (both on initial Darwin startup and after Wi-Fi <-> Cellular roam).
+			eng.RefreshDirectHosts()
+		}
+	}
 	if prev != 0 && prev != ifIndex {
 		if inst.pool != nil {
 			inst.pool.Reset()
@@ -582,12 +605,13 @@ func tunStatus(id string) string {
 	if inst == nil {
 		return errorJSON(errUnknownTUN)
 	}
-	st := inst.engine.Stats()
+	eng := inst.engine.Load()
+	st := eng.Stats()
 	return jsonString(map[string]any{
 		"ok":     true,
 		"node":   inst.exitClient.SelectedNode().Name,
 		"status": string(inst.exitClient.Status()),
-		"policy": inst.engine.Policy().String(),
+		"policy": eng.Policy().String(),
 		"stats": map[string]any{
 			"active_tcp":    st.ActiveTCP,
 			"total_tcp":     st.TotalTCP,
@@ -605,6 +629,40 @@ func tunStatus(id string) string {
 // the TUN engine, threading SocketControl through both UDP and relay TCP sockets.
 type tunDialer struct {
 	cfg tunDialerConfig
+}
+
+func (d *tunDialer) directResolver() *net.Resolver {
+	if d.cfg.resolver != nil {
+		return d.cfg.resolver()
+	}
+	return nil
+}
+
+// resolveDirectStunPrimary resolves the relay host's primary STUN address
+// (<relayHost>:3478) over the protected direct resolver so dial never looks up
+// tunn.sh through the TUN's own 198.18.0.1 Fake-IP DNS.
+func (d *tunDialer) resolveDirectStunPrimary(ctx context.Context, dcfg *dial.Config) {
+	if dcfg.StunPrimary != "" || d.cfg.resolveDirect == nil {
+		return
+	}
+	relayHost := strings.TrimSpace(dcfg.Relay)
+	if h, _, err := net.SplitHostPort(relayHost); err == nil {
+		relayHost = h
+	}
+	relayHost = strings.Trim(strings.TrimSpace(relayHost), "[]")
+	if relayHost == "" || strings.EqualFold(relayHost, "localhost") {
+		return
+	}
+	if ip, err := netip.ParseAddr(relayHost); err == nil {
+		if ip.IsLoopback() {
+			return
+		}
+		dcfg.StunPrimary = net.JoinHostPort(ip.Unmap().String(), "3478")
+		return
+	}
+	if ip, err := d.cfg.resolveDirect(ctx, relayHost); err == nil && ip.IsValid() {
+		dcfg.StunPrimary = net.JoinHostPort(ip.Unmap().String(), "3478")
+	}
 }
 
 func (d *tunDialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (*ssh.Client, func(), error) {
@@ -629,11 +687,13 @@ func (d *tunDialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey
 			HostKeyPin:    d.cfg.relayKeyPin,
 			Pool:          d.cfg.pool,
 			SocketControl: d.cfg.socketControl,
+			Resolver:      d.directResolver(),
 		}),
 	}
 	device.ApplyDialEnv(&dcfg, "", "")
 	dialCtx, dialCancel := context.WithTimeout(ctx, tunNodeDialTimeout)
 	defer dialCancel()
+	d.resolveDirectStunPrimary(dialCtx, &dcfg)
 	conn, err := dial.Dial(dialCtx, dcfg)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dial(relay=%s target=%s): %w", d.cfg.relay, target, err)
@@ -786,9 +846,11 @@ func (d *tunDialer) DialExit(ctx context.Context, node exit.ExitNode) (exit.Dial
 			HostKeyPin:    d.cfg.relayKeyPin,
 			Pool:          d.cfg.pool,
 			SocketControl: d.cfg.socketControl,
+			Resolver:      d.directResolver(),
 		}),
 	}
 	device.ApplyDialEnv(&dcfg, "", "")
+	d.resolveDirectStunPrimary(ctx, &dcfg)
 	ec, err := dial.DialExitQUIC(ctx, dcfg)
 	if err != nil {
 		if strings.Contains(err.Error(), "no path to ") {

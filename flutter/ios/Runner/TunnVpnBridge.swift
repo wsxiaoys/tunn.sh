@@ -20,6 +20,7 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
   private var lastError: String?
   private var stopRequested: Bool = false
   private var statusGeneration: UInt64 = 0
+  private var commandGeneration: UInt64 = 0
 
   deinit {
     stopObservingStatus()
@@ -101,6 +102,12 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
         return
       }
       let status = manager.connection.status
+      if (status == .disconnected || status == .invalid),
+         !self.stopRequested,
+         let sharedErr = TunnVpnShared.readLastError()
+      {
+        self.lastError = sharedErr
+      }
       if status == .connected, let session = manager.connection as? NETunnelProviderSession {
         self.sendIpc(
           session: session,
@@ -206,6 +213,8 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     let nodesJSON = Self.encodeNodesJSON(args["nodes"])
 
     statusGeneration &+= 1
+    commandGeneration &+= 1
+    let cmdGen = commandGeneration
     stopRequested = false
     lastError = nil
     TunnVpnShared.clearLastError()
@@ -236,6 +245,10 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
 
     loadManager { [weak self] manager, loadError in
       guard let self = self else { return }
+      guard self.commandGeneration == cmdGen else {
+        result(self.snapshotMap(status: manager?.connection.status ?? .invalid, profileInstalled: manager != nil))
+        return
+      }
       if let loadError = loadError {
         result(
           FlutterError(
@@ -262,6 +275,10 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
       self.lastExitStatus = ""
 
       let startTunnel = {
+        guard self.commandGeneration == cmdGen else {
+          result(self.snapshotMap(status: manager.connection.status, profileInstalled: true))
+          return
+        }
         do {
           try manager.connection.startVPNTunnel(options: [
             "exitNode": exitNode as NSObject,
@@ -317,11 +334,17 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
 
   private func handleStop(result: @escaping FlutterResult) {
     statusGeneration &+= 1
+    commandGeneration &+= 1
+    let cmdGen = commandGeneration
     stopRequested = true
     lastError = nil
     TunnVpnShared.clearLastError()
     loadManager { [weak self] manager, _ in
       guard let self = self else { return }
+      guard self.commandGeneration == cmdGen else {
+        result(nil)
+        return
+      }
       self.activeManager = manager
       self.lastExitNode = nil
       self.lastExitStatus = ""
@@ -523,7 +546,9 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
         self.statusGeneration &+= 1
         let gen = self.statusGeneration
         if connection.status == .connecting || connection.status == .reasserting {
-          self.stopRequested = false
+          // Do not clear stopRequested here: a queued .connecting notification
+          // from before handleStop() must not erase an explicit stop request
+          // before the resulting .disconnected arrives.
           self.lastError = nil
           self.eventSink?(
             self.snapshotMap(

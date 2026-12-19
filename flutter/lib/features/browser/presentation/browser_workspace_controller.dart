@@ -274,37 +274,53 @@ class BrowserWorkspaceController extends ChangeNotifier
     }
     final storage = _storage;
     if (!enabled) {
+      final exitGen = proxyState.exitGeneration;
       proxyState.setVpnModeEnabled(false);
       proxyState.setVpnPermissionDenied(false);
       proxyState.setVpnLastError(null);
       if (storage != null) {
         unawaited(storage.saveVpnModeEnabled(false));
       }
-      if (_systemVpn != null) {
-        await _stopVpnAndRestoreProxy();
-      } else {
-        _restoreSocksProxyOnTabs();
-      }
-      final selected = proxyState.exitNodeName;
-      if (selected != null && _socksProxy != null) {
-        if (!_socksProxy.isRunning) {
-          await proxyState.ensureProxy();
-          if (_disposed) {
-            return null;
-          }
-          _syncRewriteHostsToProxy();
-          if (proxyState.exitRoute.isNotEmpty) {
-            _syncExitRouteToProxy();
-          }
-          if (!_socksProxy.isRunning) {
-            _selectedExitHostKey = null;
-            proxyState.clearExitSelection();
-            return proxyState.proxyError ?? 'Proxy unavailable';
-          }
+      proxyState.setVpnBusy(true);
+      try {
+        if (_systemVpn != null) {
+          await _stopVpnAndRestoreProxy();
+        } else {
+          _restoreSocksProxyOnTabs();
         }
-        return await _syncExitNodeToProxy();
+        if (_disposed ||
+            proxyState.vpnModeEnabled ||
+            proxyState.exitGeneration != exitGen) {
+          return null;
+        }
+        final selected = proxyState.exitNodeName;
+        if (selected != null && _socksProxy != null) {
+          if (!_socksProxy.isRunning) {
+            await proxyState.ensureProxy();
+            if (_disposed ||
+                proxyState.vpnModeEnabled ||
+                proxyState.exitGeneration != exitGen) {
+              return null;
+            }
+            _syncRewriteHostsToProxy();
+            if (proxyState.exitRoute.isNotEmpty) {
+              _syncExitRouteToProxy();
+            }
+            if (!_socksProxy.isRunning) {
+              _selectedExitHostKey = null;
+              proxyState.clearExitSelection();
+              return proxyState.proxyError ?? 'Proxy unavailable';
+            }
+            _restoreSocksProxyOnTabs();
+          }
+          return await _syncExitNodeToProxy();
+        }
+        return null;
+      } finally {
+        if (!_disposed) {
+          proxyState.setVpnBusy(false);
+        }
       }
-      return null;
     }
 
     proxyState.setVpnPermissionDenied(false);
@@ -507,6 +523,7 @@ class BrowserWorkspaceController extends ChangeNotifier
         _selectedExitHostKey = null;
         return proxyState.proxyError ?? 'Proxy unavailable';
       }
+      _restoreSocksProxyOnTabs();
     }
 
     _exitPendingSync = false;
@@ -814,7 +831,9 @@ class BrowserWorkspaceController extends ChangeNotifier
     if (proxyState.exitRoute.isNotEmpty) {
       _syncExitRouteToProxy();
     }
-    if ((!wasReady || _exitPendingSync) && !proxyState.vpnModeEnabled) {
+    if ((!wasReady && proxyState.exitStatus != BrowserExitStatus.connecting ||
+            _exitPendingSync) &&
+        !proxyState.vpnModeEnabled) {
       await _syncExitNodeToProxy();
     }
   }
