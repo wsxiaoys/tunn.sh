@@ -283,11 +283,24 @@ func (e *tunLinkEndpoint) writeWithENOBUFSRetry(bufs [][]byte) (int, error) {
 	}
 }
 
+func (e *tunLinkEndpoint) isStarted() bool {
+	e.mu.RLock()
+	started := e.started
+	e.mu.RUnlock()
+	return started
+}
+
 func (e *tunLinkEndpoint) Close() {
+	e.closeEndpoint(true)
+}
+
+func (e *tunLinkEndpoint) closeEndpoint(closeDev bool) {
 	var onClose func()
 	e.closeOnce.Do(func() {
 		e.closed.Store(true)
-		_ = e.dev.Close()
+		if closeDev {
+			_ = e.dev.Close()
+		}
 		e.mu.RLock()
 		onClose = e.onCloseAction
 		e.mu.RUnlock()

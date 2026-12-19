@@ -3,6 +3,7 @@ package tun
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -49,6 +50,11 @@ type Engine struct {
 	linkEP *tunLinkEndpoint
 	stack  *stack.Stack
 	tcpSem chan struct{}
+	udpSem chan struct{}
+
+	logMu             sync.Mutex
+	lastTCPLimitLogNS atomic.Int64
+	lastUDPLimitLogNS atomic.Int64
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -75,10 +81,13 @@ type trackedNodeConn struct {
 }
 
 // Start creates and starts a TUN Engine using cfg.Device (or opening cfg.FD).
+// On failure, a caller-provided cfg.Device is left open; a device opened from
+// cfg.FD is closed before returning. Once Start succeeds, Engine.Close closes
+// the underlying device.
 func Start(cfg Config) (*Engine, error) {
-	explicitUpstreamDNS := strings.TrimSpace(cfg.UpstreamDNS)
 	cfg.applyDefaults()
 
+	ownsDev := cfg.Device == nil
 	dev := cfg.Device
 	if dev == nil {
 		if cfg.FD <= 0 {
@@ -93,7 +102,7 @@ func Start(cfg Config) (*Engine, error) {
 
 	fakeIPs, err := newFakeIPPool(cfg.FakeIPPrefix, cfg.DNSAddr, cfg.FakeIPPoolSize)
 	if err != nil {
-		if cfg.Device == nil {
+		if ownsDev {
 			_ = dev.Close()
 		}
 		return nil, err
@@ -110,6 +119,7 @@ func Start(cfg Config) (*Engine, error) {
 		rewriteHosts: make(map[string]struct{}),
 		nodeConns:    make(map[*trackedNodeConn]struct{}),
 		tcpSem:       make(chan struct{}, cfg.MaxInFlightTCP),
+		udpSem:       make(chan struct{}, cfg.MaxInFlightUDP),
 		ctx:          ctx,
 		cancel:       cancel,
 	}
@@ -117,24 +127,55 @@ func Start(cfg Config) (*Engine, error) {
 		router:      e.router,
 		fakeIPs:     fakeIPs,
 		realIPs:     realIPs,
-		upstreamDNS: explicitUpstreamDNS,
+		upstreamDNS: cfg.UpstreamDNS,
 		protectFD:   cfg.ProtectFD,
 		queries:     &e.dnsQueries,
 		fakeAllocs:  &e.fakeAllocs,
+		logf:        e.logf,
 	}
 
 	linkEP := newTUNLinkEndpoint(dev, cfg.MTU, &e.rxBytes, &e.txBytes)
 	s, err := e.buildStack(linkEP)
 	if err != nil {
+		e.logf("start failed: %v", err)
 		cancel()
-		linkEP.Close()
-		linkEP.Wait()
+		linkEP.closeEndpoint(ownsDev)
+		if ownsDev || !linkEP.isStarted() {
+			linkEP.Wait()
+		}
 		return nil, err
 	}
 	e.linkEP = linkEP
 	e.stack = s
 	e.seedDirectHosts(cfg.DirectHosts)
+	e.logf("started mtu=%d dns=%s fakeip=%s max_tcp=%d max_udp=%d", cfg.MTU, cfg.DNSAddr, cfg.FakeIPPrefix, cfg.MaxInFlightTCP, cfg.MaxInFlightUDP)
 	return e, nil
+}
+
+const limitLogInterval = time.Second
+
+func (e *Engine) logf(format string, args ...any) {
+	if e == nil || e.cfg.Log == nil || e.cfg.Log == io.Discard {
+		return
+	}
+	e.logMu.Lock()
+	_, _ = fmt.Fprintf(e.cfg.Log, "tun: "+format+"\n", args...)
+	e.logMu.Unlock()
+}
+
+func (e *Engine) logfRateLimited(lastNS *atomic.Int64, interval time.Duration, format string, args ...any) {
+	if e == nil || e.cfg.Log == nil || e.cfg.Log == io.Discard {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := lastNS.Load()
+	if prev != 0 && now-prev < int64(interval) {
+		return
+	}
+	if !lastNS.CompareAndSwap(prev, now) {
+		return
+	}
+	e.logf(format, args...)
 }
 
 // isBypassIP reports whether dstIP must always be routed ActionDirect without
@@ -412,6 +453,7 @@ func (e *Engine) Close() error {
 			e.linkEP.Wait()
 		}
 		e.wg.Wait()
+		e.logf("stopped")
 	})
 	return nil
 }

@@ -3,10 +3,12 @@ package tun
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -1066,5 +1068,249 @@ func TestWriteWithENOBUFSRetry(t *testing.T) {
 	epFatal := newTUNLinkEndpoint(stubFatal, DefaultMTU, nil, nil)
 	if _, err := epFatal.writeWithENOBUFSRetry(bufs[:1]); err != os.ErrClosed {
 		t.Fatalf("fatal write err = %v, want os.ErrClosed", err)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestMaxInFlightUDPEnforcement(t *testing.T) {
+	t.Parallel()
+
+	exitMock := &mockExitDialer{udpReplyPref: "ok:"}
+	var logBuf syncBuffer
+
+	h := newTestHarness(t, Config{
+		Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit:           exitMock,
+		MaxInFlightUDP: 2,
+		UDPIdleTimeout: 250 * time.Millisecond,
+		Log:            &logBuf,
+	})
+
+	dnsMsg := h.queryDNSUDP(t, "cap.example.com", dnsmessage.TypeA)
+	fakeIP := netip.AddrFrom4(dnsMsg.Answers[0].Body.(*dnsmessage.AResource).A)
+
+	// Open 2 concurrent UDP sessions (filling MaxInFlightUDP=2).
+	u1, err := h.dialUDP(fakeIP, 443)
+	if err != nil {
+		t.Fatalf("dialUDP u1: %v", err)
+	}
+	defer u1.Close()
+	u2, err := h.dialUDP(fakeIP, 444)
+	if err != nil {
+		t.Fatalf("dialUDP u2: %v", err)
+	}
+	defer u2.Close()
+
+	buf := make([]byte, 256)
+	for i, u := range []*gonet.UDPConn{u1, u2} {
+		_ = u.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := u.Write([]byte("ping")); err != nil {
+			t.Fatalf("u%d write: %v", i+1, err)
+		}
+		n, err := u.Read(buf)
+		if err != nil || string(buf[:n]) != "ok:ping" {
+			t.Fatalf("u%d read = (%q, %v), want (ok:ping, nil)", i+1, buf[:n], err)
+		}
+	}
+
+	if st := h.engine.Stats(); st.ActiveUDP != 2 || st.TotalUDP != 2 {
+		t.Fatalf("Stats = %+v, want ActiveUDP=2 TotalUDP=2", st)
+	}
+
+	// 3rd concurrent UDP session must be dropped cleanly without exceeding the cap.
+	// Send multiple packets to also verify semaphore-exhaustion logs are rate-limited.
+	u3, err := h.dialUDP(fakeIP, 445)
+	if err != nil {
+		t.Fatalf("dialUDP u3: %v", err)
+	}
+	defer u3.Close()
+	_ = u3.SetDeadline(time.Now().Add(100 * time.Millisecond))
+	for i := 0; i < 5; i++ {
+		if _, err := u3.Write([]byte("over-cap")); err != nil {
+			t.Fatalf("u3 write #%d: %v", i, err)
+		}
+	}
+	if n, err := u3.Read(buf); err == nil {
+		t.Fatalf("u3 unexpectedly received %q while at MaxInFlightUDP=2", buf[:n])
+	}
+	if st := h.engine.Stats(); st.ActiveUDP != 2 || st.TotalUDP != 2 {
+		t.Fatalf("Stats after excess UDP = %+v, want ActiveUDP=2 TotalUDP=2", st)
+	}
+	if got := strings.Count(logBuf.String(), "udp session limit (2) reached"); got != 1 {
+		t.Fatalf("UDP limit log count = %d, want 1 (rate-limited); log:\n%s", got, logBuf.String())
+	}
+
+	// Virtual DNS UDP/53 remains exempt from udpSem while at capacity.
+	dnsMsg2 := h.queryDNSUDP(t, "still-works.example.com", dnsmessage.TypeA)
+	if dnsMsg2.RCode != dnsmessage.RCodeSuccess || len(dnsMsg2.Answers) != 1 {
+		t.Fatalf("DNS query while UDP cap full failed: rcode=%v answers=%d", dnsMsg2.RCode, len(dnsMsg2.Answers))
+	}
+
+	// Wait for u1 and u2 to expire on UDPIdleTimeout so slots are released.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if h.engine.Stats().ActiveUDP == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := h.engine.Stats().ActiveUDP; got != 0 {
+		t.Fatalf("ActiveUDP after idle timeout = %d, want 0", got)
+	}
+
+	// After slots are released, a new UDP session succeeds.
+	u4, err := h.dialUDP(fakeIP, 446)
+	if err != nil {
+		t.Fatalf("dialUDP u4: %v", err)
+	}
+	defer u4.Close()
+	_ = u4.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := u4.Write([]byte("after-release")); err != nil {
+		t.Fatalf("u4 write: %v", err)
+	}
+	n, err := u4.Read(buf)
+	if err != nil || string(buf[:n]) != "ok:after-release" {
+		t.Fatalf("u4 read = (%q, %v), want (ok:after-release, nil)", buf[:n], err)
+	}
+}
+
+func TestConfigLogLifecycleAndErrors(t *testing.T) {
+	t.Parallel()
+
+	var logBuf syncBuffer
+	exitMock := &mockExitDialer{
+		tcpHandler: func(context.Context, string, uint16) (net.Conn, error) {
+			return nil, errors.New("mock exit dial failure")
+		},
+	}
+
+	h := newTestHarness(t, Config{
+		Router:      exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit:        exitMock,
+		UpstreamDNS: "invalid-upstream-without-port",
+		Log:         &logBuf,
+	})
+
+	if !strings.Contains(logBuf.String(), "tun: started ") {
+		t.Fatalf("expected start log line, got:\n%s", logBuf.String())
+	}
+
+	// Trigger exit TCP dial error via Fake-IP.
+	dnsMsg := h.queryDNSUDP(t, "fail-tcp.example.com", dnsmessage.TypeA)
+	fakeIP := netip.AddrFrom4(dnsMsg.Answers[0].Body.(*dnsmessage.AResource).A)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if c, err := h.dialTCP(ctx, fakeIP, 443); err == nil {
+		_ = c.Close()
+		t.Fatal("expected dialTCP to fail")
+	}
+
+	// Trigger upstream DNS error via ActionDirect domain (stun.cloudflare.com).
+	directDNS := h.queryDNSUDP(t, "stun.cloudflare.com", dnsmessage.TypeA)
+	if directDNS.RCode != dnsmessage.RCodeServerFailure {
+		t.Fatalf("expected SERVFAIL for broken upstream DNS, got %v", directDNS.RCode)
+	}
+
+	// Close engine and verify lifecycle + error log lines.
+	if err := h.engine.Close(); err != nil {
+		t.Fatalf("engine.Close: %v", err)
+	}
+
+	logs := logBuf.String()
+	for _, want := range []string{
+		"tun: started ",
+		"mock exit dial failure",
+		"dns upstream invalid-upstream-without-port query stun.cloudflare.com failed",
+		"tun: stopped",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("log output missing %q; full log:\n%s", want, logs)
+		}
+	}
+}
+
+func TestStartFailureDoesNotCloseCallerDevice(t *testing.T) {
+	t.Parallel()
+
+	isClosed := func(d *pipeTUN) bool {
+		select {
+		case <-d.closed:
+			return true
+		default:
+			return false
+		}
+	}
+
+	// 1. Failure during fakeIPPool setup must leave caller-provided Device open.
+	dev1, peer1 := newPipeTUNPair(DefaultMTU)
+	defer dev1.Close()
+	defer peer1.Close()
+	if _, err := Start(Config{
+		Device:       dev1,
+		FakeIPPrefix: netip.MustParsePrefix("198.18.0.0/32"), // too small -> error
+	}); err == nil {
+		t.Fatal("expected Start to fail on /32 FakeIPPrefix")
+	}
+	if isClosed(dev1) {
+		t.Fatal("Start closed caller-provided Device on fakeIPPool failure")
+	}
+
+	// 2. Failure during buildStack must also leave caller-provided Device open.
+	dev2, peer2 := newPipeTUNPair(DefaultMTU)
+	defer dev2.Close()
+	defer peer2.Close()
+	var logBuf syncBuffer
+	if _, err := Start(Config{
+		Device:               dev2,
+		TCPReceiveBufferSize: 1, // below gVisor 4 KiB minimum -> buildStack error
+		Log:                  &logBuf,
+	}); err == nil {
+		t.Fatal("expected Start to fail on invalid TCPReceiveBufferSize")
+	}
+	if isClosed(dev2) {
+		t.Fatal("Start closed caller-provided Device on buildStack failure")
+	}
+	if !strings.Contains(logBuf.String(), "tun: start failed:") {
+		t.Fatalf("expected start failure log line, got:\n%s", logBuf.String())
+	}
+}
+
+func TestUpstreamDNSDefaultPreservesDynamicPolicy(t *testing.T) {
+	t.Parallel()
+
+	dev, peer := newPipeTUNPair(DefaultMTU)
+	defer peer.Close()
+
+	router := exitroute.New(exitroute.Policy{Mode: exitroute.ModeBypass, Code: 86})
+	eng, err := Start(Config{
+		Device: dev,
+		Router: router,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	if eng.cfg.UpstreamDNS != "" {
+		t.Fatalf("cfg.UpstreamDNS = %q, want empty when unset", eng.cfg.UpstreamDNS)
+	}
+	if got := eng.dns.effectiveUpstreamDNS(); got != DefaultCNUpstreamDNS {
+		t.Fatalf("effectiveUpstreamDNS(bypass:86) = %q, want %q", got, DefaultCNUpstreamDNS)
 	}
 }

@@ -285,16 +285,16 @@ func (s *Server) ServeConn(ctx context.Context, conn *quic.Conn, stream0 *quic.S
 	// Start UDP datagram NAT manager ONLY after Stream 0 auth succeeded.
 	udpMgr := newUDPNATManager(s, conn, opts)
 
-	// Drain Stream 0 control frames (CtrlCloseUDP) until Stream 0 or conn closes.
-	go func() {
-		s.serveStream0Control(connCtx, stream0, udpMgr)
-	}()
-
-	// Accept outbound TCP streams 1..N, bounded by maxStreams(), and serve
-	// outbound UDP datagrams concurrently until conn closes.
+	// Accept outbound TCP streams 1..N, bounded by maxStreams(), serve
+	// outbound UDP datagrams, and drain Stream 0 control frames concurrently
+	// until conn closes.
 	sem := make(chan struct{}, s.maxStreams())
 	var wg sync.WaitGroup
-	wg.Add(1)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		s.serveStream0Control(connCtx, stream0, udpMgr)
+	}()
 	go func() {
 		defer wg.Done()
 		udpMgr.run(connCtx)
@@ -389,6 +389,11 @@ func (s *Server) handleStream0Auth(ctx context.Context, conn *quic.Conn, stream0
 // CtrlCloseUDP (0x01) + SessionID (2B) immediately closes the remote UDP NAT socket;
 // any unknown opcode terminates the control reader.
 func (s *Server) serveStream0Control(ctx context.Context, stream0 *quic.Stream, udpMgr *udpNATManager) {
+	stopCancel := context.AfterFunc(ctx, func() {
+		stream0.CancelRead(0)
+	})
+	defer stopCancel()
+
 	var op [1]byte
 	for {
 		if ctx.Err() != nil {

@@ -881,3 +881,221 @@ func TestDatagramSenderSetPathKindResetsSizeAndUnsupported(t *testing.T) {
 		t.Fatalf("MaxSize after SetPathKind(direct-wan) = %d, want %d", got, DefaultUDPMaxDatagramDirect)
 	}
 }
+
+func TestUDPNATManagerNonBlockingDNS(t *testing.T) {
+	t.Parallel()
+
+	echoAddr, stopEcho := startLocalUDPEcho(t)
+	defer stopEcho()
+
+	slowStarted := make(chan struct{})
+	slowRelease := make(chan struct{})
+	stuckStarted := make(chan struct{})
+	var slowOnce, stuckOnce sync.Once
+
+	srv := &Server{
+		LookupIP: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			switch host {
+			case "slow.example":
+				slowOnce.Do(func() { close(slowStarted) })
+				select {
+				case <-slowRelease:
+					return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			case "stuck.example":
+				stuckOnce.Do(func() { close(stuckStarted) })
+				<-ctx.Done()
+				return nil, ctx.Err()
+			case "cached.example":
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			default:
+				return nil, errors.New("unexpected host: " + host)
+			}
+		},
+		ListenUDP: func() (net.PacketConn, error) {
+			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				return nil, err
+			}
+			return &redirectUDPPacketConn{UDPConn: pc, echoAddr: echoAddr}, nil
+		},
+	}
+
+	key := newTestSigner(t)
+	cc, hostPub, cleanup := testQUICPair(t, srv, func(ed25519.PublicKey) ServeOptions {
+		return ServeOptions{
+			PrefaceTimeout: 5 * time.Second,
+			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
+				return true
+			},
+		}
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := DialSession(ctx, cc, hostPub, staticSigners(key))
+	if err != nil {
+		t.Fatalf("DialSession: %v", err)
+	}
+	defer sess.Close()
+
+	// Warm the DNS cache for cached.example before starting the blocked lookup.
+	uCached, err := sess.OpenUDP()
+	if err != nil {
+		t.Fatalf("OpenUDP(cached): %v", err)
+	}
+	defer uCached.Close()
+	if err := uCached.SendTo("cached.example", 53, []byte("warm")); err != nil {
+		t.Fatalf("SendTo(cached warm): %v", err)
+	}
+	if _, got, err := uCached.Receive(ctx); err != nil || string(got) != "warm" {
+		t.Fatalf("Receive(cached warm) = (%q, %v), want (warm, nil)", got, err)
+	}
+
+	// Trigger a blocking DNS lookup on uSlow.
+	uSlow, err := sess.OpenUDP()
+	if err != nil {
+		t.Fatalf("OpenUDP(slow): %v", err)
+	}
+	defer uSlow.Close()
+	if err := uSlow.SendTo("slow.example", 53, []byte("slow-msg")); err != nil {
+		t.Fatalf("SendTo(slow): %v", err)
+	}
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow.example LookupIP did not start")
+	}
+
+	// While slow.example is blocked in DNS, an IPv4 literal target and an
+	// already-cached domain must both forward immediately with no HOL blocking.
+	uFast, err := sess.OpenUDP()
+	if err != nil {
+		t.Fatalf("OpenUDP(fast): %v", err)
+	}
+	defer uFast.Close()
+
+	fastCtx, fastCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer fastCancel()
+	if err := uFast.SendTo("93.184.216.34", 5353, []byte("fast-ip")); err != nil {
+		t.Fatalf("SendTo(fast-ip): %v", err)
+	}
+	if _, got, err := uFast.Receive(fastCtx); err != nil || string(got) != "fast-ip" {
+		t.Fatalf("Receive(fast-ip) while DNS blocked = (%q, %v), want (fast-ip, nil)", got, err)
+	}
+
+	if err := uCached.SendTo("cached.example", 53, []byte("fast-cached")); err != nil {
+		t.Fatalf("SendTo(fast-cached): %v", err)
+	}
+	if _, got, err := uCached.Receive(fastCtx); err != nil || string(got) != "fast-cached" {
+		t.Fatalf("Receive(fast-cached) while DNS blocked = (%q, %v), want (fast-cached, nil)", got, err)
+	}
+
+	// Unblocking slow.example delivers its reply cleanly.
+	close(slowRelease)
+	if _, got, err := uSlow.Receive(ctx); err != nil || string(got) != "slow-msg" {
+		t.Fatalf("Receive(slow) after release = (%q, %v), want (slow-msg, nil)", got, err)
+	}
+
+	// Start a permanently stuck DNS lookup and verify connection close cancels
+	// it promptly rather than hanging for udpDNSResolveTimeout (5s).
+	uStuck, err := sess.OpenUDP()
+	if err != nil {
+		t.Fatalf("OpenUDP(stuck): %v", err)
+	}
+	if err := uStuck.SendTo("stuck.example", 53, []byte("stuck-msg")); err != nil {
+		t.Fatalf("SendTo(stuck): %v", err)
+	}
+	select {
+	case <-stuckStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stuck.example LookupIP did not start")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		cleanup()
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cleanup hung waiting for stuck async UDP DNS lookup")
+	}
+}
+
+func TestUDPAsyncResolveClonesPayload(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	written := make(chan []byte, 1)
+
+	srv := &Server{
+		LookupIP: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			close(started)
+			select {
+			case <-release:
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+		ListenUDP: func() (net.PacketConn, error) {
+			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				return nil, err
+			}
+			return &captureWritePacketConn{UDPConn: pc, written: written}, nil
+		},
+	}
+
+	mgr := newUDPNATManager(srv, nil, ServeOptions{})
+	defer mgr.CloseAll()
+
+	origPayload := []byte("immutable-payload")
+	target := TargetAddr{ATYP: AtypDomain, Domain: "clone.example", Port: 53}
+	frags, err := FragmentUDP(1, 1, target, origPayload, DefaultUDPMaxDatagramDirect)
+	if err != nil || len(frags) != 1 {
+		t.Fatalf("FragmentUDP = (%d frags, %v), want (1, nil)", len(frags), err)
+	}
+	raw := frags[0]
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	mgr.handleDatagram(ctx, raw)
+
+	<-started
+	// Mutate caller's raw frame buffer while async DNS is still in flight.
+	for i := range raw {
+		raw[i] = 'X'
+	}
+	close(release)
+
+	select {
+	case got := <-written:
+		if !bytes.Equal(got, origPayload) {
+			t.Fatalf("forwarded payload = %q, want %q", got, origPayload)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for async UDP write")
+	}
+}
+
+type captureWritePacketConn struct {
+	*net.UDPConn
+	written chan []byte
+}
+
+func (c *captureWritePacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	cp := bytes.Clone(p)
+	select {
+	case c.written <- cp:
+	default:
+	}
+	return len(p), nil
+}
