@@ -6,6 +6,7 @@ import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
+import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
@@ -727,6 +728,69 @@ void main() {
         ]);
         expect(workspace.exitNodeName, 'tokyo-vps');
         expect(workspace.exitStatus, BrowserExitStatus.directWan);
+      },
+    );
+
+    test(
+      'updateProxyEndpoint skips pushing SOCKS onto tabs while System VPN is active, then restores updated endpoint when VPN stops',
+      () async {
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final initialEndpoint = proxy.start(
+          relay: 'tunn.sh',
+          user: 'tunn',
+          keyPem: 'KEY',
+        );
+        final vpn = _FakeSystemVpnService();
+        addTearDown(vpn.close);
+        final driverFactory = FakeBrowserDriverFactory();
+        addTearDown(driverFactory.disposeAll);
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async => initialEndpoint,
+          socksProxy: proxy,
+          systemVpn: vpn,
+          buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
+            relay: 'tunn.sh',
+            user: 'tunn.sh',
+            keyPem: 'KEY',
+            relayHostKey: 'HK',
+            nodes: const [
+              {'name': 'tokyo-vps', 'host_key': 'ssh-ed25519 AAAA'},
+            ],
+            exitNode: exitNode,
+          ),
+          createDriver: driverFactory.call,
+        );
+        addTearDown(workspace.dispose);
+        await workspace.ensureProxy();
+        await workspace.openUrl('https://example.com');
+
+        expect(await workspace.toggleVpnMode(true), isNull);
+        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
+        expect(workspace.isSystemVpnActive, isTrue);
+        expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+        final updatesBeforeRebind = driverFactory.last.proxyUpdates.length;
+
+        // Foreground resume re-binds SOCKS5 on a new port while VPN is active:
+        // cached endpoint updates, but tabs MUST stay cleared (bypassing SOCKS).
+        const reboundEndpoint = TunnSocksEndpoint(
+          addr: '127.0.0.1:59999',
+          user: 'rebound-u',
+          password: 'rebound-p',
+        );
+        await workspace.updateProxyEndpoint(reboundEndpoint);
+        expect(workspace.endpoint, reboundEndpoint);
+        expect(driverFactory.last.proxyUpdates.length, updatesBeforeRebind);
+
+        // Once System VPN stops, tabs receive the updated rebound endpoint.
+        expect(await workspace.selectExitNode(null), isNull);
+        expect(driverFactory.last.proxyUpdates.last, (
+          '127.0.0.1',
+          59999,
+          'rebound-u',
+          'rebound-p',
+        ));
       },
     );
   });

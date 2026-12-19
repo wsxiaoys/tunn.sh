@@ -563,6 +563,32 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'System VPN renders error subtitle even when vpnModeEnabled is true',
+      (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            home: Scaffold(
+              body: BrowserExitSheet(
+                nodes: _sampleNodes,
+                selectedNodeName: 'tokyo-vps',
+                status: BrowserExitStatus.off,
+                vpnModeEnabled: true,
+                vpnProfileInstalled: true,
+                onToggleVpnMode: (_) async => 'Room credentials unavailable.',
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(const ValueKey('exit-vpn-mode-switch')));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Room credentials unavailable.'), findsOneWidget);
+      },
+    );
   });
 
   group('BrowserAddressBar exit badge', () {

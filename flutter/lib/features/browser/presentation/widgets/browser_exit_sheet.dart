@@ -304,12 +304,12 @@ class _BrowserExitSheetState extends State<BrowserExitSheet> {
           ? 'Installing VPN profile…'
           : 'Connecting…';
     }
+    if (_vpnError != null) {
+      return _vpnError!;
+    }
     if (!_vpnModeEnabled) {
       if (_vpnPermissionDenied) {
         return 'Permission denied';
-      }
-      if (_vpnError != null) {
-        return _vpnError!;
       }
       if (!_vpnProfileInstalled) {
         return 'Route all device traffic · Installs VPN profile';
@@ -487,8 +487,7 @@ class _BrowserExitSheetState extends State<BrowserExitSheet> {
   }) {
     final subtitleColor =
         !_isVpnBusy &&
-            !_vpnModeEnabled &&
-            (_vpnPermissionDenied || _vpnError != null)
+            (_vpnError != null || (!_vpnModeEnabled && _vpnPermissionDenied))
         ? scheme.error
         : scheme.onSurfaceVariant;
     final busy = _isVpnBusy;

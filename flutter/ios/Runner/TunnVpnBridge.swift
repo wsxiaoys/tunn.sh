@@ -144,40 +144,44 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
       manager.isEnabled = true
 
       manager.saveToPreferences { saveError in
-        if let saveError = saveError as NSError? {
-          if saveError.domain == NEVPNErrorDomain &&
-             (saveError.code == NEVPNError.configurationReadWriteFailed.rawValue ||
-              saveError.code == NEVPNError.configurationInvalid.rawValue)
-          {
-            result("denied")
-            return
-          }
-          result(
-            FlutterError(
-              code: "save_failed",
-              message: saveError.localizedDescription,
-              details: nil
-            )
-          )
-          return
-        }
-
-        // Apple requires loadFromPreferences after saveToPreferences before
-        // calling startVPNTunnel().
-        manager.loadFromPreferences { reloadError in
-          if let reloadError = reloadError {
+        DispatchQueue.main.async {
+          if let saveError = saveError as NSError? {
+            if saveError.domain == NEVPNErrorDomain &&
+               (saveError.code == NEVPNError.configurationReadWriteFailed.rawValue ||
+                saveError.code == NEVPNError.configurationInvalid.rawValue)
+            {
+              result("denied")
+              return
+            }
             result(
               FlutterError(
-                code: "reload_failed",
-                message: reloadError.localizedDescription,
+                code: "save_failed",
+                message: saveError.localizedDescription,
                 details: nil
               )
             )
             return
           }
-          self.activeManager = manager
-          self.emitCurrentState()
-          result("installed")
+
+          // Apple requires loadFromPreferences after saveToPreferences before
+          // calling startVPNTunnel().
+          manager.loadFromPreferences { reloadError in
+            DispatchQueue.main.async {
+              if let reloadError = reloadError {
+                result(
+                  FlutterError(
+                    code: "reload_failed",
+                    message: reloadError.localizedDescription,
+                    details: nil
+                  )
+                )
+                return
+              }
+              self.activeManager = manager
+              self.emitCurrentState()
+              result("installed")
+            }
+          }
         }
       }
     }
@@ -269,18 +273,32 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
       if !manager.isEnabled {
         manager.isEnabled = true
         manager.saveToPreferences { saveError in
-          if let saveError = saveError {
-            result(
-              FlutterError(
-                code: "enable_failed",
-                message: saveError.localizedDescription,
-                details: nil
+          DispatchQueue.main.async {
+            if let saveError = saveError {
+              result(
+                FlutterError(
+                  code: "enable_failed",
+                  message: saveError.localizedDescription,
+                  details: nil
+                )
               )
-            )
-            return
-          }
-          manager.loadFromPreferences { _ in
-            startTunnel()
+              return
+            }
+            manager.loadFromPreferences { reloadError in
+              DispatchQueue.main.async {
+                if let reloadError = reloadError {
+                  result(
+                    FlutterError(
+                      code: "reload_failed",
+                      message: reloadError.localizedDescription,
+                      details: nil
+                    )
+                  )
+                  return
+                }
+                startTunnel()
+              }
+            }
           }
         }
       } else {
@@ -428,7 +446,10 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     loadManager { [weak self] manager, _ in
       guard let self = self else { return }
       self.activeManager = manager
-      guard let session = manager?.connection as? NETunnelProviderSession else {
+      guard let manager = manager,
+            let session = manager.connection as? NETunnelProviderSession,
+            manager.connection.status == .connected || manager.connection.status == .connecting
+      else {
         result(
           FlutterError(
             code: "not_running",

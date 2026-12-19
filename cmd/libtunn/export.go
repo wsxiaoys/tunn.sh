@@ -409,6 +409,11 @@ func tunn_tun_set_protect_callback(fn C.tunn_protect_fd_fn) {
 //	{"id":"tun-1","node":"<exitNode>","status":"<status>"}   on success
 //	{"error":"..."}                                          on failure
 //
+// Ownership of fd (> 0) transfers unconditionally to tunn_tun_start: Go closes
+// fd on every error path as well as when tunn_tun_stop is called, so native
+// callers (e.g. dup(utunFd) on iOS or detachFd() on Android) must NOT close fd
+// after invoking tunn_tun_start.
+//
 // When exitNode is non-empty, the exit node is selected before returning
 // (blocking up to 15s while dialing its QUIC transport). The caller owns the
 // returned string and frees it with tunn_dial_free.
