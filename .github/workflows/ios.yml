@@ -166,6 +166,7 @@ jobs:
           TUNN_IOS_NSE_PROFILE_NAME: ${{ secrets.IOS_NSE_PROFILE_NAME }}
           TUNN_IOS_LA_PROFILE_NAME: ${{ secrets.IOS_LA_PROFILE_NAME }}
           TUNN_IOS_SE_PROFILE_NAME: ${{ secrets.IOS_SE_PROFILE_NAME }}
+          TUNN_IOS_PT_PROFILE_NAME: ${{ secrets.IOS_PT_PROFILE_NAME }}
           TUNN_IOS_BUILD_NUMBER: ${{ inputs.build_number }}
           TUNN_IOS_SKIP_DIAL: "1"
         run: |
