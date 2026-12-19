@@ -100,9 +100,7 @@ pigeon:
 ## dial-lib: build the embedded dial library (libtunn.dylib + libtunn.h) for the Flutter macOS app (run on macOS; override GOARCH=...)
 .PHONY: dial-lib
 dial-lib:
-	@mkdir -p flutter/macos/Frameworks
-	CGO_ENABLED=1 GOOS=darwin GOARCH=$(if $(GOARCH),$(GOARCH),$$($(GO) env GOARCH)) $(GO) build -buildmode=c-shared -o flutter/macos/Frameworks/libtunn.dylib ./cmd/libtunn
-	@ls -lh flutter/macos/Frameworks/libtunn.dylib
+	sh flutter/tool/build_tunn_dial.sh
 
 ## dial-lib-ios: build the embedded dial engine (TunnDial.xcframework) for the Flutter iOS app (run on macOS)
 .PHONY: dial-lib-ios

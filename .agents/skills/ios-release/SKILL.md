@@ -110,19 +110,28 @@ installs it into `~/Library/MobileDevice/Provisioning Profiles/`, and drives
 `Release.xcconfig`, removed when the run ends) that pins
 `CODE_SIGN_STYLE`/specifier per target so `xcodebuild archive` signs manually
 (`project.pbxproj` sets `CODE_SIGN_STYLE = "$(TUNN_CODE_SIGN_STYLE)"` for the app
-and `"$(TUNN_NSE_CODE_SIGN_STYLE)"` for the extension, because a plain xcconfig
-assignment loses to the pbxproj's own setting), and exports
-with a generated `signingStyle=manual` plist. The manual plist is written at run
-time into `flutter/build/ios/`; `flutter/ios/ExportOptions.plist` (automatic) is
-left untouched. `TUNN_IOS_PROFILE_UUID` is optional: when set, the profile
-already installed under that UUID is verified against the name instead of being
-resolved by name. To also sign the `NotificationService` app extension manually,
-set `TUNN_IOS_NSE_PROFILE_NAME` (and optionally `TUNN_IOS_NSE_PROFILE_UUID`);
-the script resolves-or-creates that profile for `<bundle>.NotificationService`,
-writes its specifier into `ReleaseSigning.xcconfig`, and adds a second entry to
-the generated manual plist. The extension is only forced to manual signing when
-that profile is given, so an app-only run leaves it on Xcode automatic signing
-(and never Manual with an empty specifier). All four variables are operator
+and `"$(TUNN_NSE_CODE_SIGN_STYLE)"` / `"$(TUNN_LA_CODE_SIGN_STYLE)"` /
+`"$(TUNN_SE_CODE_SIGN_STYLE)"` / `"$(TUNN_PT_CODE_SIGN_STYLE)"` for the four
+app extensions, because a plain xcconfig assignment loses to the pbxproj's own
+setting), and exports with a generated `signingStyle=manual` plist. The manual
+plist is written at run time into `flutter/build/ios/`;
+`flutter/ios/ExportOptions.plist` (automatic) is left untouched.
+`TUNN_IOS_PROFILE_UUID` is optional: when set, the profile already installed
+under that UUID is verified against the name instead of being resolved by name.
+To also sign the four app extensions manually, set their corresponding profile
+env vars (and optional `*_UUID` pins):
+
+- `TUNN_IOS_NSE_PROFILE_NAME` / `TUNN_IOS_NSE_PROFILE_UUID` — `NotificationService` (`<bundle>.NotificationService`)
+- `TUNN_IOS_LA_PROFILE_NAME` / `TUNN_IOS_LA_PROFILE_UUID` — `TunnLiveActivity` (`<bundle>.LiveActivity`)
+- `TUNN_IOS_SE_PROFILE_NAME` / `TUNN_IOS_SE_PROFILE_UUID` — `TunnShareExtension` (`<bundle>.ShareExtension`)
+- `TUNN_IOS_PT_PROFILE_NAME` / `TUNN_IOS_PT_PROFILE_UUID` — `PacketTunnel` (`<bundle>.PacketTunnel`)
+
+For each extension whose `*_PROFILE_NAME` is set alongside
+`TUNN_IOS_PROFILE_NAME`, the script resolves-or-creates that profile, writes its
+specifier into `ReleaseSigning.xcconfig`, and adds its entry to the generated
+manual plist. Each extension is only forced to manual signing when its profile
+is given, so omitting it leaves that extension on Xcode automatic signing (and
+never Manual with an empty specifier). All ten profile variables are operator
 values — unset by default, never committed.
 
 **No login, but the keychain still asks.** Removing the Apple-ID login does not
@@ -284,9 +293,11 @@ plain-HTTP load, not a remote cleartext fetch — which is why
   capability` (or `doesn't include the aps-environment entitlement`).** The
   app's App ID gained a capability (Push Notifications) and automatic signing on
   a Mac with no signed-in Xcode account falls back to a cached Xcode-managed
-  team profile whose entitlements lag. Fix: set `TUNN_IOS_PROFILE_NAME` (and
-  `TUNN_IOS_NSE_PROFILE_NAME` for the extension), which forces the archive to
-  manual signing via `ReleaseSigning.xcconfig`. If an existing App Store profile
+  team profile whose entitlements lag. Fix: set `TUNN_IOS_PROFILE_NAME` (and the
+  extension profile vars `TUNN_IOS_NSE_PROFILE_NAME`,
+  `TUNN_IOS_LA_PROFILE_NAME`, `TUNN_IOS_SE_PROFILE_NAME`,
+  `TUNN_IOS_PT_PROFILE_NAME` as needed), which forces the archive to manual
+  signing via `ReleaseSigning.xcconfig`. If an existing App Store profile
   has gone `INVALID` after the capability change, re-create and install it
   before re-running.
 - **Archive fails with no signing identity.** Nothing in the login keychain can

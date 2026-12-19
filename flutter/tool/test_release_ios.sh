@@ -19,7 +19,9 @@ set -eu
 for v in TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_APP_ID \
 	TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID \
 	TUNN_IOS_NSE_PROFILE_NAME TUNN_IOS_NSE_PROFILE_UUID \
-	TUNN_IOS_LA_PROFILE_NAME TUNN_IOS_LA_PROFILE_UUID TUNN_IOS_UPLOADER \
+	TUNN_IOS_LA_PROFILE_NAME TUNN_IOS_LA_PROFILE_UUID \
+	TUNN_IOS_SE_PROFILE_NAME TUNN_IOS_SE_PROFILE_UUID \
+	TUNN_IOS_PT_PROFILE_NAME TUNN_IOS_PT_PROFILE_UUID TUNN_IOS_UPLOADER \
 	TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL DRY_RUN \
 	FLUTTER XCRUN MAKE GIT UNAME PYTHON; do
 	unset "$v"
@@ -102,6 +104,8 @@ for v in TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_UPLOADER
 	TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID \
 	TUNN_IOS_NSE_PROFILE_NAME TUNN_IOS_NSE_PROFILE_UUID \
 	TUNN_IOS_LA_PROFILE_NAME TUNN_IOS_LA_PROFILE_UUID \
+	TUNN_IOS_SE_PROFILE_NAME TUNN_IOS_SE_PROFILE_UUID \
+	TUNN_IOS_PT_PROFILE_NAME TUNN_IOS_PT_PROFILE_UUID \
 	DRY_RUN altool itms; do
 	if grep -q "$v" "$work/help.out"; then ok "help documents $v"; else bad "help omits $v"; fi
 done
@@ -282,6 +286,16 @@ if grep -q "TUNN_LA_CODE_SIGN_STYLE = Automatic" "$work/manual.out"; then
 else
 	bad "app-only DRY_RUN did not keep TunnLiveActivity on automatic signing"
 fi
+if grep -q "TUNN_SE_CODE_SIGN_STYLE = Automatic" "$work/manual.out"; then
+	ok "app-only DRY_RUN keeps TunnShareExtension on automatic signing"
+else
+	bad "app-only DRY_RUN did not keep TunnShareExtension on automatic signing"
+fi
+if grep -q "TUNN_PT_CODE_SIGN_STYLE = Automatic" "$work/manual.out"; then
+	ok "app-only DRY_RUN keeps PacketTunnel on automatic signing"
+else
+	bad "app-only DRY_RUN did not keep PacketTunnel on automatic signing"
+fi
 want "--export-options-plist=$manual_plist" "passes the generated manual plist to flutter build ipa"
 if [ -f "$manual_plist" ]; then
 	ok "the manual ExportOptions.plist is generated at run time"
@@ -400,6 +414,77 @@ if grep -q "TUNN_LA_CODE_SIGN_STYLE = Manual" "$work/manual-triple.out"; then
 else
 	bad "DRY_RUN did not set TUNN_LA_CODE_SIGN_STYLE = Manual"
 fi
+if grep -q "TUNN_SE_CODE_SIGN_STYLE = Automatic" "$work/manual-triple.out"; then
+	ok "app+NSE+LA DRY_RUN keeps TunnShareExtension on automatic signing"
+else
+	bad "app+NSE+LA DRY_RUN did not keep TunnShareExtension on automatic signing"
+fi
+if grep -q "TUNN_PT_CODE_SIGN_STYLE = Automatic" "$work/manual-triple.out"; then
+	ok "app+NSE+LA DRY_RUN keeps PacketTunnel on automatic signing"
+else
+	bad "app+NSE+LA DRY_RUN did not keep PacketTunnel on automatic signing"
+fi
+rm -f "$manual_plist"
+
+# --- 4e2c. five-profile manual signing with SE and PT profiles --------------
+
+test_se_profile=test-se-app-store-profile
+test_pt_profile=test-pt-app-store-profile
+if TUNN_TEST_LOG="$log" HOME="$home" \
+	TUNN_ASC_KEY_FILE="$keyfile" TUNN_ASC_KEY_ID="$keyid" TUNN_ASC_KEY_ISSUER="$issuer" \
+	TUNN_IOS_PROFILE_NAME="$test_profile" \
+	TUNN_IOS_NSE_PROFILE_NAME="$test_nse_profile" \
+	TUNN_IOS_LA_PROFILE_NAME="$test_la_profile" \
+	TUNN_IOS_SE_PROFILE_NAME="$test_se_profile" \
+	TUNN_IOS_PT_PROFILE_NAME="$test_pt_profile" \
+	DRY_RUN=1 PATH="$bins:$PATH" \
+	sh "$script" > "$work/manual-five.out" 2>&1; then
+	ok "DRY_RUN with TUNN_IOS_SE_PROFILE_NAME and TUNN_IOS_PT_PROFILE_NAME set exits 0"
+else
+	bad "DRY_RUN with TUNN_IOS_SE_PROFILE_NAME and TUNN_IOS_PT_PROFILE_NAME set exited non-zero"
+fi
+if python3 - "$manual_plist" "$bundle_id" "$test_profile" "$test_nse_profile" "$test_la_profile" "$test_se_profile" "$test_pt_profile" <<'PY'
+import plistlib, sys
+path, bundle, app_profile, nse_profile, la_profile, se_profile, pt_profile = sys.argv[1:8]
+doc = plistlib.load(open(path, "rb"))
+key = "provisioning" + "Profiles"
+want = {
+    bundle: app_profile,
+    bundle + ".NotificationService": nse_profile,
+    bundle + ".LiveActivity": la_profile,
+    bundle + ".ShareExtension": se_profile,
+    bundle + ".PacketTunnel": pt_profile,
+}
+if doc.get("signingStyle") != "manual":
+    raise SystemExit("signingStyle is %r" % doc.get("signingStyle"))
+if doc.get(key) != want:
+    raise SystemExit("mapping is %r, want %r" % (doc.get(key), want))
+PY
+then
+	ok "the five-profile manual plist maps Runner, NotificationService, LiveActivity, ShareExtension, and PacketTunnel"
+else
+	bad "the five-profile manual plist does not carry all five profile mappings"
+fi
+if grep -q "TUNN_SE_PROFILE_SPECIFIER = $test_se_profile" "$work/manual-five.out"; then
+	ok "DRY_RUN sets TUNN_SE_PROFILE_SPECIFIER when ShareExtension profile is given"
+else
+	bad "DRY_RUN did not set TUNN_SE_PROFILE_SPECIFIER"
+fi
+if grep -q "TUNN_SE_CODE_SIGN_STYLE = Manual" "$work/manual-five.out"; then
+	ok "DRY_RUN sets TUNN_SE_CODE_SIGN_STYLE = Manual when ShareExtension profile is given"
+else
+	bad "DRY_RUN did not set TUNN_SE_CODE_SIGN_STYLE = Manual"
+fi
+if grep -q "TUNN_PT_PROFILE_SPECIFIER = $test_pt_profile" "$work/manual-five.out"; then
+	ok "DRY_RUN sets TUNN_PT_PROFILE_SPECIFIER when PacketTunnel profile is given"
+else
+	bad "DRY_RUN did not set TUNN_PT_PROFILE_SPECIFIER"
+fi
+if grep -q "TUNN_PT_CODE_SIGN_STYLE = Manual" "$work/manual-five.out"; then
+	ok "DRY_RUN sets TUNN_PT_CODE_SIGN_STYLE = Manual when PacketTunnel profile is given"
+else
+	bad "DRY_RUN did not set TUNN_PT_CODE_SIGN_STYLE = Manual"
+fi
 rm -f "$manual_plist"
 
 # --- 4e3. automatic path leaves ReleaseSigning.xcconfig untouched -----------
@@ -441,6 +526,20 @@ else
 	bad "expected 2 CODE_SIGN_STYLE = \"\$(TUNN_LA_CODE_SIGN_STYLE)\" entries in project.pbxproj, found $n_la_style"
 fi
 # shellcheck disable=SC2016 # $(TUNN_*) are Xcode build-setting references, not shell
+n_se_style=$(grep -cF 'CODE_SIGN_STYLE = "$(TUNN_SE_CODE_SIGN_STYLE)";' "$pbxproj" || true)
+if [ "$n_se_style" = 2 ]; then
+	ok "project.pbxproj has 2 CODE_SIGN_STYLE = \"\$(TUNN_SE_CODE_SIGN_STYLE)\" configs (TunnShareExtension Release/Profile)"
+else
+	bad "expected 2 CODE_SIGN_STYLE = \"\$(TUNN_SE_CODE_SIGN_STYLE)\" entries in project.pbxproj, found $n_se_style"
+fi
+# shellcheck disable=SC2016 # $(TUNN_*) are Xcode build-setting references, not shell
+n_pt_style=$(grep -cF 'CODE_SIGN_STYLE = "$(TUNN_PT_CODE_SIGN_STYLE)";' "$pbxproj" || true)
+if [ "$n_pt_style" = 2 ]; then
+	ok "project.pbxproj has 2 CODE_SIGN_STYLE = \"\$(TUNN_PT_CODE_SIGN_STYLE)\" configs (PacketTunnel Release/Profile)"
+else
+	bad "expected 2 CODE_SIGN_STYLE = \"\$(TUNN_PT_CODE_SIGN_STYLE)\" entries in project.pbxproj, found $n_pt_style"
+fi
+# shellcheck disable=SC2016 # $(TUNN_*) are Xcode build-setting references, not shell
 n_app_spec=$(grep -cF 'PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_APP_PROFILE_SPECIFIER)";' "$pbxproj" || true)
 if [ "$n_app_spec" = 2 ]; then
 	ok "project.pbxproj has 2 PROVISIONING_PROFILE_SPECIFIER = \"\$(TUNN_APP_PROFILE_SPECIFIER)\" configs"
@@ -461,8 +560,24 @@ if [ "$n_la_spec" = 2 ]; then
 else
 	bad "expected 2 TUNN_LA_PROFILE_SPECIFIER entries in project.pbxproj, found $n_la_spec"
 fi
+# shellcheck disable=SC2016 # $(TUNN_*) are Xcode build-setting references, not shell
+n_se_spec=$(grep -cF 'PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_SE_PROFILE_SPECIFIER)";' "$pbxproj" || true)
+if [ "$n_se_spec" = 2 ]; then
+	ok "project.pbxproj has 2 PROVISIONING_PROFILE_SPECIFIER = \"\$(TUNN_SE_PROFILE_SPECIFIER)\" configs"
+else
+	bad "expected 2 TUNN_SE_PROFILE_SPECIFIER entries in project.pbxproj, found $n_se_spec"
+fi
+# shellcheck disable=SC2016 # $(TUNN_*) are Xcode build-setting references, not shell
+n_pt_spec=$(grep -cF 'PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_PT_PROFILE_SPECIFIER)";' "$pbxproj" || true)
+if [ "$n_pt_spec" = 2 ]; then
+	ok "project.pbxproj has 2 PROVISIONING_PROFILE_SPECIFIER = \"\$(TUNN_PT_PROFILE_SPECIFIER)\" configs"
+else
+	bad "expected 2 TUNN_PT_PROFILE_SPECIFIER entries in project.pbxproj, found $n_pt_spec"
+fi
 for k in TUNN_CODE_SIGN_STYLE TUNN_NSE_CODE_SIGN_STYLE TUNN_LA_CODE_SIGN_STYLE \
-	TUNN_APP_PROFILE_SPECIFIER TUNN_NSE_PROFILE_SPECIFIER TUNN_LA_PROFILE_SPECIFIER; do
+	TUNN_SE_CODE_SIGN_STYLE TUNN_PT_CODE_SIGN_STYLE \
+	TUNN_APP_PROFILE_SPECIFIER TUNN_NSE_PROFILE_SPECIFIER TUNN_LA_PROFILE_SPECIFIER \
+	TUNN_SE_PROFILE_SPECIFIER TUNN_PT_PROFILE_SPECIFIER; do
 	if grep -qE "^[[:space:]]*${k}[[:space:]]*=" "$xcconfig_dir/SigningDefaults.xcconfig"; then
 		ok "SigningDefaults.xcconfig declares $k"
 	else
@@ -486,7 +601,9 @@ p_brand="tunn.sh"
 p_app="App Store"
 p_nse="Notification""Service"
 p_la="Live""Activity"
-forbidden_pat="$p_brand $p_app|$p_brand $p_nse|$p_brand $p_la"
+p_se="Share""Extension"
+p_pt="Packet""Tunnel"
+forbidden_pat="$p_brand $p_app|$p_brand $p_nse|$p_brand $p_la|$p_brand $p_se|$p_brand $p_pt"
 if git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 	if git -C "$repo" grep -nE "$forbidden_pat" -- . >/dev/null 2>&1; then
 		bad "committed operator profile name found in tree"

@@ -11,7 +11,8 @@ name: android-play
 # and the failure would look like a Play-side error. Keeping versionCode
 # assignment on a dispatch-only, serialized workflow makes it an operator
 # decision. The sideloadable APK now comes from this workflow too (release.yml
-# no longer builds one), so Play and the `prod` GitHub release carry the exact
+# no longer builds one) and is uploaded as a workflow artifact
+# (`tunn-android.apk`), so the Play bundle and sideloadable APK carry the exact
 # same versionCode and upload-key signature.
 #
 # The FIRST bundle of an app has to be uploaded by hand in the Play Console:
