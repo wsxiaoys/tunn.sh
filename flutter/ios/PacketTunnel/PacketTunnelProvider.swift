@@ -97,9 +97,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     options: [String: NSObject]?,
     completionHandler: @escaping (Error?) -> Void
   ) {
+    TunnVpnShared.clearLastError()
+
     guard let config = loadStartConfig(options: options) else {
-      completionHandler(
-        makeError(code: 1001, message: "Missing tunn.sh VPN start configuration.")
+      failStart(
+        makeError(code: 1001, message: "Missing tunn.sh VPN start configuration."),
+        completionHandler: completionHandler
       )
       return
     }
@@ -111,14 +114,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return
       }
       if let settingsError = settingsError {
-        completionHandler(settingsError)
+        self.failStart(settingsError, completionHandler: completionHandler)
         return
       }
 
       self.workQueue.async {
         guard let rawFd = self.resolveUtunFileDescriptor() else {
-          completionHandler(
-            self.makeError(code: 1002, message: "Could not locate utun file descriptor.")
+          self.failStart(
+            self.makeError(code: 1002, message: "Could not locate utun file descriptor."),
+            completionHandler: completionHandler
           )
           return
         }
@@ -128,8 +132,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // tunn_tun_stop, leaving NEPacketTunnelFlow's original fd untouched.
         let dupFd = dup(rawFd)
         guard dupFd >= 0 else {
-          completionHandler(
-            self.makeError(code: 1003, message: "dup(utun) failed with errno \(errno).")
+          self.failStart(
+            self.makeError(code: 1003, message: "dup(utun) failed with errno \(errno)."),
+            completionHandler: completionHandler
           )
           return
         }
@@ -153,12 +158,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         )
         let dict = parseJSONDict(startReply)
         if let errMsg = dict["error"] as? String, !errMsg.isEmpty {
-          completionHandler(self.makeError(code: 1004, message: errMsg))
+          self.failStart(
+            self.makeError(code: 1004, message: errMsg),
+            completionHandler: completionHandler
+          )
           return
         }
         guard let id = dict["id"] as? String, !id.isEmpty else {
-          completionHandler(
-            self.makeError(code: 1005, message: "tunn_tun_start returned no tunnel id.")
+          self.failStart(
+            self.makeError(code: 1005, message: "tunn_tun_start returned no tunnel id."),
+            completionHandler: completionHandler
           )
           return
         }
@@ -178,7 +187,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.stopPathMonitor()
             _ = consumeCString(c_tunn_tun_stop(id))
             self.tunID = nil
-            completionHandler(self.makeError(code: 1006, message: errMsg))
+            self.failStart(
+              self.makeError(code: 1006, message: errMsg),
+              completionHandler: completionHandler
+            )
             return
           }
         }
@@ -460,6 +472,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
     let data = try? JSONEncoder().encode(response)
     completionHandler(data)
+  }
+
+  private func failStart(_ error: Error, completionHandler: (Error?) -> Void) {
+    TunnVpnShared.writeLastError(error.localizedDescription)
+    completionHandler(error)
   }
 
   private func makeError(code: Int, message: String) -> NSError {

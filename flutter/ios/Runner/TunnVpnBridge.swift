@@ -17,6 +17,8 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
   private var lastExitNode: String?
   private var lastExitStatus: String = ""
   private var lastRoutePolicy: String = ""
+  private var lastError: String?
+  private var stopRequested: Bool = false
 
   deinit {
     stopObservingStatus()
@@ -202,6 +204,10 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     let upstreamDNS = (args["upstreamDNS"] as? String) ?? ""
     let nodesJSON = Self.encodeNodesJSON(args["nodes"])
 
+    stopRequested = false
+    lastError = nil
+    TunnVpnShared.clearLastError()
+
     let config = TunnVpnStartConfig(
       relay: relay,
       user: user,
@@ -308,6 +314,9 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
   }
 
   private func handleStop(result: @escaping FlutterResult) {
+    stopRequested = true
+    lastError = nil
+    TunnVpnShared.clearLastError()
     loadManager { [weak self] manager, _ in
       guard let self = self else { return }
       self.activeManager = manager
@@ -503,9 +512,73 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
         if let active = self.activeManager?.connection, active !== connection {
           return
         }
+        if connection.status == .connected {
+          self.stopRequested = false
+          self.lastError = nil
+          TunnVpnShared.clearLastError()
+          self.eventSink?(
+            self.snapshotMap(
+              status: connection.status,
+              profileInstalled: self.activeManager != nil
+            )
+          )
+          return
+        }
         if connection.status == .disconnected || connection.status == .invalid {
           self.lastExitNode = nil
           self.lastExitStatus = ""
+          if self.stopRequested {
+            self.stopRequested = false
+            self.lastError = nil
+            self.eventSink?(
+              self.snapshotMap(
+                status: connection.status,
+                profileInstalled: self.activeManager != nil
+              )
+            )
+            return
+          }
+          if let sharedErr = TunnVpnShared.readLastError() {
+            self.lastError = sharedErr
+            TunnVpnShared.clearLastError()
+            self.eventSink?(
+              self.snapshotMap(
+                status: connection.status,
+                profileInstalled: self.activeManager != nil
+              )
+            )
+            return
+          }
+          if #available(iOS 16.0, *) {
+            connection.fetchLastDisconnectError { [weak self] err in
+              DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard connection.status == .disconnected || connection.status == .invalid else {
+                  return
+                }
+                if let err = err {
+                  let desc = err.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+                  if !desc.isEmpty {
+                    self.lastError = desc
+                  }
+                }
+                self.eventSink?(
+                  self.snapshotMap(
+                    status: connection.status,
+                    profileInstalled: self.activeManager != nil
+                  )
+                )
+              }
+            }
+            return
+          }
+          self.eventSink?(
+            self.snapshotMap(
+              status: connection.status,
+              profileInstalled: self.activeManager != nil
+            )
+          )
+          return
         }
         self.eventSink?(
           self.snapshotMap(
@@ -541,6 +614,9 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     ]
     if let exitNode = lastExitNode, !exitNode.isEmpty {
       map["exitNode"] = exitNode
+    }
+    if let lastError = lastError, !lastError.isEmpty {
+      map["lastError"] = lastError
     }
     return map
   }

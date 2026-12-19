@@ -69,6 +69,7 @@ Future<BrowserExitSelection?> showNetworkSheet(
   bool vpnProfileInstalled = false,
   bool vpnPermissionDenied = false,
   bool vpnBusy = false,
+  String? vpnError,
   Future<String?> Function(bool enabled)? onToggleVpnMode,
   ValueChanged<bool>? onVpnModeChanged,
   Map<String, bool> rewriteHostOrigins = const <String, bool>{},
@@ -82,6 +83,7 @@ Future<BrowserExitSelection?> showNetworkSheet(
   bool Function()? readVpnProfileInstalled,
   bool Function()? readVpnPermissionDenied,
   bool Function()? readVpnBusy,
+  String? Function()? readVpnError,
   Map<String, bool> Function()? readRewriteHostOrigins,
 }) {
   Widget buildSheet() => NetworkSheet(
@@ -96,6 +98,7 @@ Future<BrowserExitSelection?> showNetworkSheet(
     vpnPermissionDenied:
         readVpnPermissionDenied?.call() ?? vpnPermissionDenied,
     vpnBusy: readVpnBusy?.call() ?? vpnBusy,
+    vpnError: readVpnError?.call() ?? vpnError,
     onToggleVpnMode: onToggleVpnMode,
     onVpnModeChanged: onVpnModeChanged,
     rewriteHostOrigins:
@@ -134,6 +137,7 @@ Future<void> showWorkspaceNetworkSheet(
     vpnProfileInstalled: workspace.vpnProfileInstalled,
     vpnPermissionDenied: workspace.vpnPermissionDenied,
     vpnBusy: workspace.vpnBusy,
+    vpnError: workspace.vpnLastError,
     onToggleVpnMode: workspace.toggleVpnMode,
     rewriteHostOrigins: workspace.rewriteHostOrigins,
     onToggleRewriteHostOrigin: workspace.setRewriteHostForOrigin,
@@ -146,6 +150,7 @@ Future<void> showWorkspaceNetworkSheet(
     readVpnProfileInstalled: () => workspace.vpnProfileInstalled,
     readVpnPermissionDenied: () => workspace.vpnPermissionDenied,
     readVpnBusy: () => workspace.vpnBusy,
+    readVpnError: () => workspace.vpnLastError,
     readRewriteHostOrigins: () => workspace.rewriteHostOrigins,
   );
   if (!context.mounted || selection == null) {
@@ -179,6 +184,7 @@ class NetworkSheet extends StatefulWidget {
     this.vpnProfileInstalled = false,
     this.vpnPermissionDenied = false,
     this.vpnBusy = false,
+    this.vpnError,
     this.onToggleVpnMode,
     this.onVpnModeChanged,
     this.rewriteHostOrigins = const <String, bool>{},
@@ -195,6 +201,7 @@ class NetworkSheet extends StatefulWidget {
   final bool vpnProfileInstalled;
   final bool vpnPermissionDenied;
   final bool vpnBusy;
+  final String? vpnError;
   final Future<String?> Function(bool enabled)? onToggleVpnMode;
   final ValueChanged<bool>? onVpnModeChanged;
 
@@ -237,6 +244,10 @@ class _NetworkSheetState extends State<NetworkSheet> {
     _vpnModeEnabled = widget.vpnModeEnabled;
     _vpnProfileInstalled = widget.vpnProfileInstalled;
     _vpnPermissionDenied = widget.vpnPermissionDenied;
+    final initialError = widget.vpnError?.trim();
+    _vpnError = (initialError == null || initialError.isEmpty)
+        ? null
+        : initialError;
     _rewriteHostOrigins = Map<String, bool>.of(widget.rewriteHostOrigins);
     _routingUnlocked = widget.exitRoute.trim().isNotEmpty;
     _codeController = TextEditingController(text: parsed.code);
@@ -253,6 +264,10 @@ class _NetworkSheetState extends State<NetworkSheet> {
     }
     if (oldWidget.vpnPermissionDenied != widget.vpnPermissionDenied) {
       _vpnPermissionDenied = widget.vpnPermissionDenied;
+    }
+    if (oldWidget.vpnError != widget.vpnError) {
+      final nextError = widget.vpnError?.trim();
+      _vpnError = (nextError == null || nextError.isEmpty) ? null : nextError;
     }
     if (!mapEquals(oldWidget.rewriteHostOrigins, widget.rewriteHostOrigins)) {
       _rewriteHostOrigins = Map<String, bool>.of(widget.rewriteHostOrigins);

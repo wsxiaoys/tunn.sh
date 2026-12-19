@@ -69,6 +69,7 @@ class BrowserProxyState extends ChangeNotifier {
   bool _vpnProfileInstalled = false;
   bool _vpnPermissionDenied = false;
   bool _vpnBusy = false;
+  String? _vpnLastError;
   int _proxyGeneration = 0;
   int _exitGeneration = 0;
   bool _disposed = false;
@@ -104,6 +105,9 @@ class BrowserProxyState extends ChangeNotifier {
 
   /// Whether a System VPN profile installation or transition is in flight.
   bool get vpnBusy => _vpnBusy;
+
+  /// The last System VPN startup or disconnect error, or null.
+  String? get vpnLastError => _vpnLastError;
 
   /// Whether System VPN mode is actively routing traffic through an exit node
   /// (so the built-in browser should bypass its loopback SOCKS5 proxy).
@@ -166,6 +170,21 @@ class BrowserProxyState extends ChangeNotifier {
       return false;
     }
     _vpnBusy = busy;
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return true;
+  }
+
+  /// Updates the last System VPN startup/disconnect error and notifies
+  /// listeners if it changed. Normalizes empty/whitespace strings to `null`.
+  bool setVpnLastError(String? error) {
+    final trimmed = error?.trim();
+    final normalized = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+    if (_vpnLastError == normalized) {
+      return false;
+    }
+    _vpnLastError = normalized;
     if (!_disposed) {
       notifyListeners();
     }

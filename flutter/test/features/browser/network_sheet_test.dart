@@ -209,6 +209,67 @@ void main() {
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
     });
   });
+
+  group('NetworkSheet System VPN error surfacing', () {
+    testWidgets(
+      'shows async vpnError in red under System VPN row and clears when error resolves',
+      (tester) async {
+        final notifier = ValueNotifier<String?>(null);
+        addTearDown(notifier.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      showNetworkSheet(
+                        context,
+                        nodes: _sampleNodes,
+                        selectedNodeName: null,
+                        status: BrowserExitStatus.off,
+                        vpnModeEnabled: true,
+                        vpnProfileInstalled: true,
+                        vpnError: notifier.value,
+                        refreshListenable: notifier,
+                        readVpnError: () => notifier.value,
+                      );
+                    },
+                    child: const Text('Open Network'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Open Network'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Profile ready · Select a node to connect'), findsOneWidget);
+
+        // Async VPN failure updates the open sheet live.
+        notifier.value = 'tun: CreateTUNFromFile: operation not permitted';
+        await tester.pumpAndSettle();
+
+        final errorTextFinder = find.text(
+          'tun: CreateTUNFromFile: operation not permitted',
+        );
+        expect(errorTextFinder, findsOneWidget);
+        final errorText = tester.widget<Text>(errorTextFinder);
+        expect(errorText.style?.color, _darkTheme().colorScheme.error);
+
+        // Clearing the error restores the normal subtitle.
+        notifier.value = null;
+        await tester.pumpAndSettle();
+
+        expect(errorTextFinder, findsNothing);
+        expect(find.text('Profile ready · Select a node to connect'), findsOneWidget);
+      },
+    );
+  });
 }
 
 class _CountingObserver extends NavigatorObserver {

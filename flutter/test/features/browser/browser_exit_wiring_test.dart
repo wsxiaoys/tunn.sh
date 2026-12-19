@@ -793,5 +793,88 @@ void main() {
         ));
       },
     );
+
+    test(
+      'async disconnected snapshot with lastError populates vpnLastError and clears on reconnect or toggle off',
+      () async {
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final endpoint = proxy.start(
+          relay: 'tunn.sh',
+          user: 'tunn',
+          keyPem: 'KEY',
+        );
+        final vpn = _FakeSystemVpnService();
+        addTearDown(vpn.close);
+        final driverFactory = FakeBrowserDriverFactory();
+        addTearDown(driverFactory.disposeAll);
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async => endpoint,
+          socksProxy: proxy,
+          systemVpn: vpn,
+          buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
+            relay: 'tunn.sh',
+            user: 'tunn.sh',
+            keyPem: 'KEY',
+            relayHostKey: 'HK',
+            nodes: const [
+              {'name': 'tokyo-vps', 'host_key': 'ssh-ed25519 AAAA'},
+            ],
+            exitNode: exitNode,
+          ),
+          createDriver: driverFactory.call,
+        );
+        addTearDown(workspace.dispose);
+        await workspace.ensureProxy();
+
+        expect(await workspace.toggleVpnMode(true), isNull);
+        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
+        expect(workspace.vpnLastError, isNull);
+
+        // Async failure from PacketTunnelProvider surfaces via lastError.
+        vpn.emit(
+          const SystemVpnSnapshot(
+            status: SystemVpnStatus.disconnected,
+            profileInstalled: true,
+            lastError: 'tun: CreateTUNFromFile: operation not permitted',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        expect(workspace.exitNodeName, isNull);
+        expect(workspace.exitStatus, BrowserExitStatus.off);
+        expect(
+          workspace.vpnLastError,
+          'tun: CreateTUNFromFile: operation not permitted',
+        );
+
+        // Reconnect clears vpnLastError.
+        vpn.emit(
+          const SystemVpnSnapshot(
+            status: SystemVpnStatus.connected,
+            profileInstalled: true,
+            exitNodeName: 'tokyo-vps',
+            exitStatus: 'direct-wan',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(workspace.vpnLastError, isNull);
+
+        // Another async error is cleared when toggling System VPN off.
+        vpn.emit(
+          const SystemVpnSnapshot(
+            status: SystemVpnStatus.disconnected,
+            profileInstalled: true,
+            lastError: 'Exit dial timed out',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(workspace.vpnLastError, 'Exit dial timed out');
+
+        expect(await workspace.toggleVpnMode(false), isNull);
+        expect(workspace.vpnLastError, isNull);
+      },
+    );
   });
 }
