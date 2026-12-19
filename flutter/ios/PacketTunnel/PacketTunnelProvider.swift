@@ -280,7 +280,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         _ = consumeCString(c_tunn_debug_log_clear())
         self.reply(TunnVpnIpcResponse(ok: true), to: completionHandler)
         return
-      case .setExit, .setRoutePolicy, .updateNodes, .status:
+      case .setExit, .setRoutePolicy, .setRewriteHosts, .updateNodes, .status:
         break
       }
       guard let id = self.tunID else {
