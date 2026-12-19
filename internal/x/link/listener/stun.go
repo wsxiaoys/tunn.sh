@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/internal/cand"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )
@@ -420,12 +421,8 @@ func sameCandidate(a, b *link.Candidate) bool {
 // globally-routable public address. Pure, so the policy is unit-testable
 // without a live STUN server.
 func srflxCandidate(mapped netip.AddrPort, symmetric bool) *link.Candidate {
-	if symmetric || !mapped.IsValid() {
+	if symmetric {
 		return nil
 	}
-	ip := mapped.Addr().Unmap()
-	if !netiface.IsPublic(ip) {
-		return nil
-	}
-	return &link.Candidate{Type: "srflx", Host: ip.String(), Port: int(mapped.Port())}
+	return cand.SRFLXCandidate(mapped)
 }

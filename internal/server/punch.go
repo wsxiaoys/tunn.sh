@@ -102,12 +102,16 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 	switch {
 	case timedOut.Load():
 		s.metrics.IncSignal("punch", "timeout")
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: punch: timed out waiting for node response")
+		return 1
 	case err != nil:
 		s.metrics.IncSignal("punch", signalErrorResult(err))
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: punch: %v\n", err)
+		return 1
 	default:
 		s.metrics.IncSignal("punch", "ok")
+		return 0
 	}
-	return 0
 }
 
 // punchExchange runs one punch signaling exchange for a caller that reached the

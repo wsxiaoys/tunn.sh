@@ -8,7 +8,6 @@ import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_banner.dart';
-import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
@@ -21,6 +20,7 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
+import '../../app/app_shell_test_support.dart';
 import '../../support/push_doubles.dart';
 import '../../support/room_doubles.dart';
 import '../../support/sftp_doubles.dart';
@@ -135,18 +135,15 @@ void main() {
     });
 
     await tester.pumpWidget(
-      MaterialApp(
-        home: AppShell(
-          roomController: roomController,
-          terminalRepository: terminalRepo,
-          workspaceController: workspaceController,
-          themeController: themeController,
-          sftpRepository: ThrowingSftpRepository(),
-          browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          deps: AppShellDeps(
-            inboxRepository: KvInboxRepository(MemoryKvStore()),
-            pushController: pushController,
-          ),
+      buildAppShell(
+        roomController: roomController,
+        terminalRepository: terminalRepo,
+        workspaceController: workspaceController,
+        themeController: themeController,
+        sftpRepository: ThrowingSftpRepository(),
+        deps: AppShellDeps(
+          inboxRepository: KvInboxRepository(MemoryKvStore()),
+          pushController: pushController,
         ),
       ),
     );

@@ -3,13 +3,9 @@ import 'dart:async';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/presentation/agent_status_dot.dart';
-import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
@@ -23,10 +19,10 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 
-import '../../support/core_doubles.dart';
+import '../../app/app_shell_test_support.dart';
 import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 ControllableAuxSession _switchableSession({required TermState state}) =>
     ControllableAuxSession(
@@ -538,19 +534,13 @@ void main() {
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: AppShell(
-              roomController: controller,
-              terminalRepository: repo,
-              workspaceController: workspace,
-              themeController: ThemeController(InMemoryThemePreferences()),
-              sftpRepository: NoNetworkSftpRepository(),
-              browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            ),
-          ),
+        await mountAppShell(
+          tester,
+          roomController: controller,
+          terminalRepository: repo,
+          workspaceController: workspace,
+          frames: 15,
         );
-        await settle(tester);
 
         // Switch from Inbox to Room tab.
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
@@ -1216,24 +1206,14 @@ void main() {
             ],
           ),
         );
-        final repo = FakeTerminalRepository.immediate(fakeSession);
-        final workspace = TerminalWorkspaceController(repo);
-        final themeController = ThemeController(InMemoryThemePreferences());
-        addTearDown(() {
-          workspace.dispose();
-          themeController.dispose();
-        });
-
-        final controller = workspace.open(buildHost('workstation'));
-        await tester.pumpWidget(
-          MaterialApp(
-            home: TerminalPage(
-              workspace: workspace,
-              themeController: themeController,
-              sftpRepository: NoNetworkSftpRepository(),
-            ),
-          ),
+        final harness = await pumpTerminalPage(
+          tester,
+          session: fakeSession,
+          host: buildHost('workstation'),
+          loadTheme: false,
+          settleDuration: Duration.zero,
         );
+        final controller = harness.controller;
         await settle(tester);
 
         expect(

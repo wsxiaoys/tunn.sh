@@ -33,14 +33,15 @@ type relayConn struct {
 	hostKey   string
 	createdAt time.Time
 
-	mu         sync.Mutex
-	mux        *relaySignalMux
-	muxOpening *muxCall
-	closed     bool
-	lastUsed   time.Time
-	activeRefs int
-	retired    bool
-	closeOnce  sync.Once
+	mu            sync.Mutex
+	mux           *relaySignalMux
+	muxOpening    *muxCall
+	closed        bool
+	lastUsed      time.Time
+	activeRefs    int
+	retired       bool
+	keepAliveStop chan struct{}
+	closeOnce     sync.Once
 }
 
 // touch marks the connection as recently used.
@@ -172,6 +173,68 @@ func (rc *relayConn) openMux(call *muxCall) {
 	close(call.done)
 }
 
+// startKeepAlive launches a background goroutine that periodically probes the
+// underlying SSH connection with "keepalive@openssh.com" global requests. On
+// send error or reply timeout it drops and closes rc so subsequent operations
+// dial fresh. A server reply with ok=false and err=nil still indicates a live
+// connection.
+func (rc *relayConn) startKeepAlive() {
+	if rc.client == nil {
+		return
+	}
+	interval := rc.pool.effectiveKeepAliveInterval()
+	timeout := rc.pool.effectiveKeepAliveTimeout()
+	stop := make(chan struct{})
+	rc.mu.Lock()
+	if rc.closed {
+		rc.mu.Unlock()
+		return
+	}
+	rc.keepAliveStop = stop
+	rc.mu.Unlock()
+	go rc.keepAliveLoop(interval, timeout, stop)
+}
+
+func (rc *relayConn) keepAliveLoop(interval, timeout time.Duration, stop <-chan struct{}) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, err := rc.client.SendRequest("keepalive@openssh.com", true, nil)
+			errCh <- err
+		}()
+		timer := time.NewTimer(timeout)
+		select {
+		case err := <-errCh:
+			timer.Stop()
+			if err != nil {
+				rc.dropDead()
+				return
+			}
+		case <-timer.C:
+			rc.dropDead()
+			return
+		case <-stop:
+			timer.Stop()
+			return
+		}
+	}
+}
+
+func (rc *relayConn) dropDead() {
+	if rc.pool != nil {
+		rc.pool.drop(rc)
+	} else {
+		rc.close()
+	}
+}
+
 // close tears down the connection and its mux. It is idempotent.
 func (rc *relayConn) close() {
 	rc.closeOnce.Do(func() {
@@ -179,7 +242,12 @@ func (rc *relayConn) close() {
 		rc.closed = true
 		m := rc.mux
 		rc.mux = nil
+		stop := rc.keepAliveStop
+		rc.keepAliveStop = nil
 		rc.mu.Unlock()
+		if stop != nil {
+			close(stop)
+		}
 		if m != nil {
 			m.close()
 		}

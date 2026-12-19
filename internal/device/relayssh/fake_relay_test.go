@@ -51,6 +51,10 @@ type testSSHRelayOpts struct {
 	// stall or delay channel-open). Return true if handled; false falls through
 	// to Accept + onExec.
 	onSession func(connNum int32, nc ssh.NewChannel) bool
+	// onGlobalRequest handles incoming SSH global requests when set (e.g.
+	// "keepalive@openssh.com"). When nil, requests are discarded via
+	// ssh.DiscardRequests.
+	onGlobalRequest func(connNum int32, req *ssh.Request)
 	// onExec handles the "exec" request on an accepted session channel.
 	// The channel is closed when onExec returns.
 	onExec func(connNum int32, cmd string, ch ssh.Channel, r *ssh.Request)
@@ -111,7 +115,15 @@ func startTestSSHRelay(t *testing.T, opts testSSHRelayOpts) *testSSHRelay {
 					return
 				}
 				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
+				if opts.onGlobalRequest != nil {
+					go func(n int32, reqs <-chan *ssh.Request) {
+						for r := range reqs {
+							opts.onGlobalRequest(n, r)
+						}
+					}(n, reqs)
+				} else {
+					go ssh.DiscardRequests(reqs)
+				}
 				for nc := range chans {
 					switch nc.ChannelType() {
 					case "direct-tcpip":

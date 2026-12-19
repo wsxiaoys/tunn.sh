@@ -171,6 +171,8 @@ func (p *RelayPool) runDial(ctx context.Context, cfg RelayClientConfig, key stri
 			} else {
 				err = errRelayPoolReset
 			}
+		} else if rc != nil {
+			rc.startKeepAlive()
 		}
 	} else {
 		p.mu.Lock()
@@ -210,13 +212,15 @@ func (p *RelayPool) dialUnpooled(ctx context.Context, cfg RelayClientConfig) (*r
 		return nil, err
 	}
 	now := p.clockNow()
-	return &relayConn{
+	rc := &relayConn{
 		pool:      p,
 		client:    client,
 		hostKey:   hostKey,
 		createdAt: startedAt,
 		lastUsed:  now,
-	}, nil
+	}
+	rc.startKeepAlive()
+	return rc, nil
 }
 
 // cached returns the pooled connection for key without dialing, or nil.

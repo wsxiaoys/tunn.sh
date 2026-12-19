@@ -79,10 +79,6 @@ var pingPayload = []byte("tunn-ping")
 const (
 	// bwPhase is the length of each --bw upload and download phase.
 	bwPhase = 2 * time.Second
-	// wanSprayWindow is how long the caller sprays punch probes at a WAN
-	// (srflx) or peer-relay candidate before dialing it, opening its own NAT
-	// pinhole and the peer's.
-	wanSprayWindow = 500 * time.Millisecond
 	// perProbeTimeout bounds each echo probe once a session is open.
 	perProbeTimeout = 3 * time.Second
 )
@@ -94,15 +90,17 @@ var errUnsupported = errors.New("unsupported (old node)")
 
 // PingConfig configures one `tunn ping` run.
 type PingConfig struct {
-	Relay         string          // relay ssh host (or host:port): "tunn.sh"
-	Target        string          // the node as the user named it: "gpu" or "gpu.tunn"
-	Cache         link.CacheStore // optional TLS session-ticket cache store (nil disables)
-	CacheDir      string          // optional cache directory fallback when Cache is nil
-	StunPrimary   string          // STUN mapping server (TUNN_STUN); "" derives, "off" disables
-	StunSecondary string          // second STUN server for symmetric-NAT detection
-	Count         int             // echo probes per route (default 5)
-	Bw            bool            // also measure bounded upload/download throughput
-	Log           io.Writer
+	Relay            string          // relay ssh host (or host:port): "tunn.sh"
+	Target           string          // the node as the user named it: "gpu" or "gpu.tunn"
+	Cache            link.CacheStore // optional TLS session-ticket cache store (nil disables)
+	CacheDir         string          // optional cache directory fallback when Cache is nil
+	StunPrimary      string          // STUN mapping server (TUNN_STUN); "" derives, "off" disables
+	StunSecondary    string          // second STUN server for symmetric-NAT detection
+	Count            int             // echo probes per route (default 5)
+	Bw               bool            // also measure bounded upload/download throughput
+	DisablePeerRelay bool            // skip the in-room peer-relay route (also set when TUNN_PEER_RELAY=false)
+	Debug            bool            // enable diagnostic logging on Log (in addition to TUNN_DEBUG and dial.SetDebug)
+	Log              io.Writer
 
 	// Transport provides the relay-side transport (required). Desktop callers
 	// pass internal/device/cli.NewTransport(...); embedded callers pass
@@ -176,6 +174,9 @@ func newPinger(cfg PingConfig) (*pinger, error) {
 	if cfg.Count <= 0 {
 		cfg.Count = 5
 	}
+	if !cfg.DisablePeerRelay && !env.Bool("TUNN_PEER_RELAY", true) {
+		cfg.DisablePeerRelay = true
+	}
 	tr := cfg.Transport
 	if tr == nil {
 		return nil, errors.New("tunn.sh: Transport is required")
@@ -232,6 +233,7 @@ type pinger struct {
 	watchPunchFn      func(tok string) <-chan net.Addr
 	unwatchPunchFn    func(tok string)
 	hasCachedTicketFn func(hostKey string) bool
+	sprayFn           func(ctx context.Context, cands []link.Candidate, token string, window time.Duration)
 }
 
 func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {
@@ -372,11 +374,13 @@ func connectedAttempt(r RouteResult, live *liveDiag, detail string, start time.T
 	return routeAttempt{res: r, live: live, detail: detail}
 }
 
-// dbg logs a phase or per-route timing when TUNN_DEBUG is true (never on stdout).
+// dbg logs a phase or per-route timing when PingConfig.Debug, TUNN_DEBUG, or
+// dial.DebugEnabled() is true (never on stdout).
 func (p *pinger) dbg(format string, args ...any) {
-	if env.Bool("TUNN_DEBUG", false) {
-		p.logMu.Lock()
-		fmt.Fprintf(p.cfg.Log, "tunn.sh: "+format+"\n", args...)
-		p.logMu.Unlock()
+	if !p.cfg.Debug && !dial.DebugEnabled() && !env.Bool("TUNN_DEBUG", false) {
+		return
 	}
+	p.logMu.Lock()
+	fmt.Fprintf(p.cfg.Log, "tunn.sh: "+format+"\n", args...)
+	p.logMu.Unlock()
 }

@@ -155,6 +155,18 @@ class AppShellControllers {
   final DebugLogStore? debugLogStore;
 }
 
+/// Explicit arguments of one shell `_openTerminal` call, captured before
+/// `ShellNavigationCoordinator.prepareTerminalSession` derives fallback blocked
+/// state from the node's live agent snapshot.
+typedef TerminalOpenCall = ({
+  RoomNode node,
+  String? initialTabId,
+  bool expectBlocked,
+  String? previewSnippet,
+  String? previewTimestamp,
+  AgentState? previewAlertState,
+});
+
 /// Optional dependencies and configuration for [AppShell].
 class AppShellDeps {
   const AppShellDeps({
@@ -176,7 +188,16 @@ class AppShellDeps {
     this.relayHostKey = '',
     this.clock = DateTime.now,
     this.alertAutoDismissAfter = const Duration(seconds: 5),
+    this.onTerminalOpenObserved,
   });
+
+  /// Test-only observer invoked at the top of `_openTerminal` with the explicit
+  /// arguments the caller passed. Unlike the resulting session state, this is
+  /// not masked by `prepareTerminalSession` deriving blocked state from
+  /// `RoomNode.agents`, so a test can pin that a caller (e.g. an Inbox item
+  /// tap) actually propagated `expectBlocked`.
+  @visibleForTesting
+  final void Function(TerminalOpenCall call)? onTerminalOpenObserved;
 
   /// Optional pre-constructed controllers borrowed from the parent; any omitted
   /// controller is created, owned, and disposed by [AppShell].

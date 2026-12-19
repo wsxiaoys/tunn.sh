@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.fail
 import org.junit.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
@@ -131,5 +132,39 @@ class TunnBrowserHostBridgeTest {
         target.isDisposed = true
         bridge.reload()
         assertEquals(1, target.reloadRequests)
+    }
+
+    @Test
+    fun loadUrlRejectsInvalidUrlsWithBadUrlErrorAndAcceptsValidUrls() {
+        val target = FakeBridgeTarget()
+        val bridge = TunnBrowserHostBridge(
+            messenger = mock(BinaryMessenger::class.java),
+            viewId = 3,
+            mainHandler = mock(Handler::class.java),
+            target = target,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        for (bad in listOf("", "   ", "not a url", "http://", "https://example.com/a b")) {
+            try {
+                bridge.loadUrl(bad)
+                fail("expected BrowserBridgeError(bad-url) for '$bad'")
+            } catch (e: BrowserBridgeError) {
+                assertEquals("bad-url", e.code)
+            }
+        }
+        assertEquals(emptyList<String>(), target.requestedUrls)
+
+        bridge.loadUrl("https://workstation-a.tunn:8080/logs?follow=1")
+        bridge.loadUrl("about:blank")
+        assertEquals(
+            listOf("https://workstation-a.tunn:8080/logs?follow=1", "about:blank"),
+            target.requestedUrls,
+        )
+
+        // Disposed target is a no-op even for invalid input.
+        target.isDisposed = true
+        bridge.loadUrl("")
+        assertEquals(2, target.requestedUrls.size)
     }
 }

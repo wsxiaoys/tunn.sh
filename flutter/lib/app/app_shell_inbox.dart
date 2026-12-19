@@ -51,6 +51,7 @@ extension _AppShellInbox on _AppShellState {
         _openTerminal(
           node,
           initialTabId: item.entry.tab,
+          expectBlocked: item.isLiveBlocked,
           previewSnippet: item.entry.snippet,
           previewTimestamp: item.effectiveTimestamp,
           previewAlertState: item.entry.alertState,

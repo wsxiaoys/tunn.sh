@@ -34,6 +34,7 @@ Future<void> pumpUntilCondition(
   Duration pollInterval = const Duration(milliseconds: 10),
   bool settle = false,
   bool checkFirst = false,
+  String? reason,
 }) async {
   final deadline = DateTime.now().add(timeout);
   while (DateTime.now().isBefore(deadline)) {
@@ -55,5 +56,5 @@ Future<void> pumpUntilCondition(
   if (settle) {
     await tester.pumpAndSettle();
   }
-  expect(predicate(), isTrue);
+  expect(predicate(), isTrue, reason: reason);
 }

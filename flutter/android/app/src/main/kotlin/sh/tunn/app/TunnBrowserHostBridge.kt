@@ -137,7 +137,14 @@ internal class TunnBrowserHostBridge(
     // MARK: - TunnBrowserHostApi
 
     override fun loadUrl(url: String) {
-        if (target.isDisposed || url.isEmpty()) return
+        if (target.isDisposed) return
+        if (!TunnBrowserPolicies.isValidLoadUrl(url)) {
+            throw BrowserBridgeError(
+                code = "bad-url",
+                message = "loadUrl needs a valid URL string.",
+                details = null,
+            )
+        }
         target.requestLoadUrl(url)
     }
 

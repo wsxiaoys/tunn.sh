@@ -1,7 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
@@ -11,8 +9,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switchi
 import 'package:vt/vt.dart';
 import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
-import '../../support/terminal_doubles.dart';
+import '../../support/terminal_test_harness.dart';
 
 void main() {
   setUp(() {
@@ -35,39 +32,22 @@ void main() {
     TerminalWorkspaceController workspace,
     TerminalSessionController session,
     ScrollController scrollController,
-  })> pumpTerminalPage(WidgetTester tester) async {
-    final themeController = ThemeController(InMemoryThemePreferences());
-    await themeController.load();
-    final wireSession = FakeTerminalSession();
-    final workspace = TerminalWorkspaceController(
-      FakeTerminalRepository.immediate(wireSession),
-    );
-    addTearDown(workspace.dispose);
-    final session = workspace.open(buildHost('agent-node'));
-
-    await tester.pumpWidget(
-      MaterialApp(
+  })> pumpScrollTerminal(WidgetTester tester) async {
+    final harness = await pumpTerminalPage(
+      tester,
+      hostName: 'agent-node',
+      wrapApp: (page) => MaterialApp(
         theme: ThemeData(platform: TargetPlatform.iOS),
-        home: SizedBox(
-          width: 390,
-          height: 600,
-          child: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: NoNetworkSftpRepository(),
-          ),
-        ),
+        home: SizedBox(width: 390, height: 600, child: page),
       ),
     );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
 
     final scrollController = tester
         .widget<VtTerminalView>(find.byType(VtTerminalView))
         .scrollController!;
     return (
-      workspace: workspace,
-      session: session,
+      workspace: harness.workspace,
+      session: harness.controller,
       scrollController: scrollController,
     );
   }
@@ -83,7 +63,7 @@ void main() {
   testWidgets('hidden when at bottom even with long scrollback', (
     tester,
   ) async {
-    final env = await pumpTerminalPage(tester);
+    final env = await pumpScrollTerminal(tester);
 
     writeSessionLines(env.session, 160, prefix: 'history');
     await tester.pump();
@@ -100,7 +80,7 @@ void main() {
   testWidgets('hidden on tiny scroll nudge below threshold (< 80px)', (
     tester,
   ) async {
-    final env = await pumpTerminalPage(tester);
+    final env = await pumpScrollTerminal(tester);
 
     writeSessionLines(env.session, 160, prefix: 'history');
     await tester.pump();
@@ -118,7 +98,7 @@ void main() {
   testWidgets('visible when scrolled up past threshold (>= 80px)', (
     tester,
   ) async {
-    final env = await pumpTerminalPage(tester);
+    final env = await pumpScrollTerminal(tester);
 
     writeSessionLines(env.session, 160, prefix: 'history');
     await tester.pump();
@@ -140,7 +120,7 @@ void main() {
   testWidgets(
     'tapping button snaps to bottom, re-arms follow-bottom, and hides button',
     (tester) async {
-      final env = await pumpTerminalPage(tester);
+      final env = await pumpScrollTerminal(tester);
 
       writeSessionLines(env.session, 160, prefix: 'history');
       await tester.pump();
@@ -175,7 +155,7 @@ void main() {
   testWidgets('manually scrolling back to bottom hides the button', (
     tester,
   ) async {
-    final env = await pumpTerminalPage(tester);
+    final env = await pumpScrollTerminal(tester);
 
     writeSessionLines(env.session, 160, prefix: 'history');
     await tester.pump();
@@ -194,7 +174,7 @@ void main() {
   testWidgets(
     'clearing scrollback or entering alternate screen hides the button',
     (tester) async {
-      final env = await pumpTerminalPage(tester);
+      final env = await pumpScrollTerminal(tester);
 
       writeSessionLines(env.session, 160, prefix: 'history');
       await tester.pump();
@@ -228,7 +208,7 @@ void main() {
   testWidgets(
     'new output arriving while scrolled up pushes distance past threshold and reveals button',
     (tester) async {
-      final env = await pumpTerminalPage(tester);
+      final env = await pumpScrollTerminal(tester);
 
       writeSessionLines(env.session, 160, prefix: 'history');
       await tester.pump();
@@ -262,7 +242,7 @@ void main() {
   testWidgets('hidden while switching or disconnected overlay is shown', (
     tester,
   ) async {
-    final env = await pumpTerminalPage(tester);
+    final env = await pumpScrollTerminal(tester);
 
     writeSessionLines(env.session, 160, prefix: 'history');
     await tester.pump();
@@ -297,7 +277,7 @@ void main() {
   testWidgets(
     'iOS top overscroll with short scrollback does not flash button',
     (tester) async {
-      final env = await pumpTerminalPage(tester);
+      final env = await pumpScrollTerminal(tester);
 
       // Write just enough lines to create a small scrollback (< 80px).
       writeSessionLines(env.session, 26, prefix: 'short');
@@ -321,7 +301,7 @@ void main() {
   testWidgets(
     'hysteresis band keeps button visible between 16px and 80px until within 16px',
     (tester) async {
-      final env = await pumpTerminalPage(tester);
+      final env = await pumpScrollTerminal(tester);
 
       writeSessionLines(env.session, 160, prefix: 'history');
       await tester.pump();
@@ -347,7 +327,7 @@ void main() {
   testWidgets(
     'tapping button preserves compose field focus and does not focus terminal',
     (tester) async {
-      final env = await pumpTerminalPage(tester);
+      final env = await pumpScrollTerminal(tester);
 
       writeSessionLines(env.session, 160, prefix: 'history');
       await tester.pump();
@@ -388,7 +368,7 @@ void main() {
   testWidgets('switching active session resets button visibility', (
     tester,
   ) async {
-    final env = await pumpTerminalPage(tester);
+    final env = await pumpScrollTerminal(tester);
 
     writeSessionLines(env.session, 160, prefix: 'history');
     await tester.pump();
