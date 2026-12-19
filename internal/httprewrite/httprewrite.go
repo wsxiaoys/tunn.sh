@@ -1,10 +1,11 @@
 // Package httprewrite provides shared HTTP Host, Origin, Referer, and Location
 // header rewriting and canonical <node>.tunn:<port> origin normalization for
-// both the mobile SOCKS/HTTP proxy (internal/socks) and the desktop browser
-// proxy (internal/webproxy).
+// the mobile SOCKS/HTTP proxy (internal/socks), the system VPN TUN engine
+// (internal/tun), and the desktop browser proxy (internal/webproxy).
 package httprewrite
 
 import (
+	"bufio"
 	"io"
 	"net"
 	"net/http"
@@ -147,6 +148,94 @@ func Splice(client net.Conn, clientReader io.Reader, remote io.ReadWriteCloser, 
 	}
 	<-done
 	_ = remote.Close()
+}
+
+// SpliceOrRewriteHTTP peeks the first byte of the tunnelled stream: non-HTTP
+// traffic (such as a TLS ClientHello 0x16) falls straight through to Splice,
+// while HTTP/1.1 traffic is parsed in a keep-alive loop so Host, same-origin
+// Origin/Referer, and localhost Location headers are rewritten. A 101 Switching
+// Protocols upgrade hands off to Splice for bidirectional WebSocket frames.
+// When br is nil, c is wrapped in a new bufio.Reader.
+func SpliceOrRewriteHTTP(c net.Conn, br *bufio.Reader, remote io.ReadWriteCloser, origHost, port string) {
+	if br == nil {
+		br = bufio.NewReader(c)
+	}
+	head, err := br.Peek(1)
+	if err != nil {
+		_ = remote.Close()
+		return
+	}
+	if head[0] < 'A' || head[0] > 'Z' {
+		Splice(&bufConn{Conn: c, r: br}, nil, remote, 0)
+		return
+	}
+
+	rbr := bufio.NewReader(remote)
+	for {
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			break
+		}
+		upgrade := IsUpgrade(req.Header)
+		RewriteRequestHeaders(req, origHost, port)
+		req.RequestURI = ""
+		if err := req.Write(remote); err != nil {
+			_ = req.Body.Close()
+			break
+		}
+		_ = req.Body.Close()
+
+		resp, err := http.ReadResponse(rbr, req)
+		if err != nil {
+			break
+		}
+		RewriteResponseHeaders(resp, origHost, port)
+		if upgrade && resp.StatusCode == http.StatusSwitchingProtocols {
+			writeErr := resp.Write(c)
+			_ = resp.Body.Close()
+			if writeErr != nil {
+				_ = remote.Close()
+				return
+			}
+			Splice(&bufConn{Conn: c, r: br}, nil, &bufRWC{ReadWriteCloser: remote, r: rbr}, 0)
+			return
+		}
+		writeErr := resp.Write(c)
+		_ = resp.Body.Close()
+		if writeErr != nil || req.Close || resp.Close {
+			break
+		}
+	}
+	_ = remote.Close()
+	_ = c.Close()
+}
+
+type bufConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b *bufConn) Read(p []byte) (int, error) { return b.r.Read(p) }
+
+func (b *bufConn) CloseWrite() error {
+	if hc, ok := b.Conn.(interface{ CloseWrite() error }); ok {
+		return hc.CloseWrite()
+	}
+	return b.Conn.Close()
+}
+
+type bufRWC struct {
+	io.ReadWriteCloser
+	r *bufio.Reader
+}
+
+func (b *bufRWC) Read(p []byte) (int, error) { return b.r.Read(p) }
+
+func (b *bufRWC) CloseWrite() error {
+	if hc, ok := b.ReadWriteCloser.(interface{ CloseWrite() error }); ok {
+		return hc.CloseWrite()
+	}
+	return b.ReadWriteCloser.Close()
 }
 
 // closeWrite half-closes w when it can (an ssh channel, a TCP conn), and

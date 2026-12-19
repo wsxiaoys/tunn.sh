@@ -57,6 +57,7 @@ void main() {
         exitNode: 'tokyo-vps',
         routePolicy: 'bypass:86',
         upstreamDns: '1.1.1.1:53',
+        rewriteHosts: ['laptop.tunn:22879'],
       );
       expect(config.toMap(), {
         'relay': 'tunn.sh',
@@ -69,6 +70,7 @@ void main() {
         'exitNode': 'tokyo-vps',
         'routePolicy': 'bypass:86',
         'upstreamDNS': '1.1.1.1:53',
+        'rewriteHosts': ['laptop.tunn:22879'],
       });
     });
   });
@@ -97,6 +99,7 @@ void main() {
       await service.setRoutePolicy('bypass:86');
       expect(await service.configureTunnelDebugLog(enabled: true), isNull);
       await service.clearTunnelDebugLog();
+      await service.setRewriteHosts(const ['laptop.tunn:22879']);
 
       await expectLater(
         service.start(
@@ -151,6 +154,7 @@ void main() {
               case 'stop':
               case 'updateNodes':
               case 'setRoutePolicy':
+              case 'setRewriteHosts':
                 return null;
               case 'configureDebugLog':
                 return '/var/mobile/Containers/Shared/AppGroup/tun-logs';
@@ -207,6 +211,7 @@ void main() {
         {'name': 'frankfurt-01', 'host_key': 'ssh-ed25519 BBBB'},
       ]);
       await service.setRoutePolicy('only:86');
+      await service.setRewriteHosts(const ['laptop.tunn:22879', 'mac.tunn:5173']);
       await service.stop();
       final logDir = await service.configureTunnelDebugLog(enabled: true);
       expect(logDir, '/var/mobile/Containers/Shared/AppGroup/tun-logs');
@@ -219,11 +224,15 @@ void main() {
         'setExit',
         'updateNodes',
         'setRoutePolicy',
+        'setRewriteHosts',
         'stop',
         'configureDebugLog',
         'clearDebugLog',
       ]);
-      expect(calls[7].arguments, {'enabled': true});
+      expect(calls[6].arguments, {
+        'origins': ['laptop.tunn:22879', 'mac.tunn:5173'],
+      });
+      expect(calls[8].arguments, {'enabled': true});
 
       final received = <SystemVpnSnapshot>[];
       final sub = service.stateStream.listen(received.add);

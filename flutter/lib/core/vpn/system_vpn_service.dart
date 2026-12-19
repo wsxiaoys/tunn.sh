@@ -154,6 +154,7 @@ class SystemVpnStartConfig {
     required this.exitNode,
     this.routePolicy = '',
     this.upstreamDns = '',
+    this.rewriteHosts = const <String>[],
   });
 
   final String relay;
@@ -164,6 +165,7 @@ class SystemVpnStartConfig {
   final String exitNode;
   final String routePolicy;
   final String upstreamDns;
+  final List<String> rewriteHosts;
 
   Map<String, Object?> toMap() => <String, Object?>{
     'relay': relay,
@@ -174,6 +176,7 @@ class SystemVpnStartConfig {
     'exitNode': exitNode,
     'routePolicy': routePolicy,
     'upstreamDNS': upstreamDns,
+    'rewriteHosts': rewriteHosts,
   };
 }
 
@@ -200,6 +203,11 @@ abstract interface class SystemVpnService {
   /// Updates the exit routing policy (`""`, `"bypass:86"`, `"only:86"`) on the
   /// running tunnel.
   Future<void> setRoutePolicy(String policy);
+
+  /// Replaces the set of `<node>.tunn:<port>` origins whose HTTP
+  /// Host/Origin/Referer/Location headers are rewritten to `localhost` on the
+  /// running tunnel.
+  Future<void> setRewriteHosts(List<String> origins);
 
   /// Broadcast stream of native VPN status changes (including external
   /// disconnects from OS Settings or preemption by another VPN).
@@ -386,6 +394,22 @@ class MethodChannelSystemVpnService implements SystemVpnService {
       // Unsupported platform; no-op.
     } on PlatformException {
       // Best-effort clear.
+    }
+  }
+
+  @override
+  Future<void> setRewriteHosts(List<String> origins) async {
+    try {
+      await _methodChannel.invokeMethod<void>(
+        'setRewriteHosts',
+        <String, Object?>{'origins': origins},
+      );
+    } on MissingPluginException {
+      // Unsupported platform; no-op.
+    } on UnsupportedError {
+      // Unsupported platform; no-op.
+    } on PlatformException {
+      // Best-effort rewrite-hosts update.
     }
   }
 

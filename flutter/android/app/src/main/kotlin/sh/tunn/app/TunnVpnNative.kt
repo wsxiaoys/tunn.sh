@@ -28,6 +28,7 @@ internal interface TunnVpnNativeApi {
     fun updateNodes(id: String, nodesJSON: String): String
     fun setExit(id: String, nodeName: String): String
     fun setRoutePolicy(id: String, policy: String): String
+    fun setRewriteHosts(id: String, originsJSON: String): String
     fun status(id: String): String
 }
 
@@ -122,6 +123,11 @@ object TunnVpnNative : TunnVpnNativeApi {
         return nativeSetRoutePolicy(id, policy)
     }
 
+    override fun setRewriteHosts(id: String, originsJSON: String): String {
+        if (!ensureLoaded()) return """{"error":"native VPN libraries unavailable"}"""
+        return nativeSetRewriteHosts(id, originsJSON)
+    }
+
     override fun status(id: String): String {
         if (!ensureLoaded()) return """{"error":"native VPN libraries unavailable"}"""
         return nativeStatus(id)
@@ -146,5 +152,6 @@ object TunnVpnNative : TunnVpnNativeApi {
     private external fun nativeUpdateNodes(id: String, nodesJSON: String): String
     private external fun nativeSetExit(id: String, nodeName: String): String
     private external fun nativeSetRoutePolicy(id: String, policy: String): String
+    private external fun nativeSetRewriteHosts(id: String, originsJSON: String): String
     private external fun nativeStatus(id: String): String
 }

@@ -223,6 +223,16 @@ typedef TunnTunSetProtectCallbackDart =
     void Function(
       Pointer<NativeFunction<Int Function(Int)>>,
     );
+typedef TunnTunSetRewriteHostsNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnTunSetRewriteHostsDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
 typedef TunnTunSetRoutePolicyNative =
     Pointer<Utf8> Function(
       Pointer<Utf8>,
@@ -413,6 +423,11 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnTunSetProtectCallbackNative, TunnTunSetProtectCallbackDart>('tunn_tun_set_protect_callback');
 
   TunnTunSetProtectCallbackDart? tryLookupTunnTunSetProtectCallback() => _tryLookup(lookupTunnTunSetProtectCallback);
+
+  TunnTunSetRewriteHostsDart lookupTunnTunSetRewriteHosts() =>
+      _lib.lookupFunction<TunnTunSetRewriteHostsNative, TunnTunSetRewriteHostsDart>('tunn_tun_set_rewrite_hosts');
+
+  TunnTunSetRewriteHostsDart? tryLookupTunnTunSetRewriteHosts() => _tryLookup(lookupTunnTunSetRewriteHosts);
 
   TunnTunSetRoutePolicyDart lookupTunnTunSetRoutePolicy() =>
       _lib.lookupFunction<TunnTunSetRoutePolicyNative, TunnTunSetRoutePolicyDart>('tunn_tun_set_route_policy');

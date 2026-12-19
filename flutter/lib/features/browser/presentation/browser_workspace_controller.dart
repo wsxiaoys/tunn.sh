@@ -883,14 +883,20 @@ class BrowserWorkspaceController extends ChangeNotifier
   }
 
   void _syncRewriteHostsToProxy() {
-    final proxy = _socksProxy;
-    if (_disposed || proxy == null || !proxy.isRunning) {
+    if (_disposed) {
       return;
     }
-    try {
-      proxy.setRewriteHosts(tabState.effectiveRewriteHostOrigins);
-    } catch (_) {
-      // Best-effort sync; the next proxy start or toggle retries.
+    final origins = tabState.effectiveRewriteHostOrigins;
+    final proxy = _socksProxy;
+    if (proxy != null && proxy.isRunning) {
+      try {
+        proxy.setRewriteHosts(origins);
+      } catch (_) {
+        // Best-effort sync; the next proxy start or toggle retries.
+      }
+    }
+    if (proxyState.vpnModeEnabled && _systemVpn != null && _vpnRunning) {
+      unawaited(_systemVpn.setRewriteHosts(origins).catchError((_) {}));
     }
   }
 
@@ -1015,6 +1021,15 @@ class BrowserWorkspaceController extends ChangeNotifier
         status: resolved,
       );
     }
+    if (snapshot.status.isActive &&
+        (proxyState.vpnModeEnabled ||
+            tabState.effectiveRewriteHostOrigins.isNotEmpty)) {
+      unawaited(
+        vpn
+            .setRewriteHosts(tabState.effectiveRewriteHostOrigins)
+            .catchError((_) {}),
+      );
+    }
   }
 
   void _handleVpnSnapshot(SystemVpnSnapshot snapshot) {
@@ -1046,6 +1061,13 @@ class BrowserWorkspaceController extends ChangeNotifier
 
     if (snapshot.status == SystemVpnStatus.connected) {
       proxyState.setVpnLastError(null);
+      if (!wasRunning && proxyState.vpnModeEnabled && _systemVpn != null) {
+        unawaited(
+          _systemVpn
+              .setRewriteHosts(tabState.effectiveRewriteHostOrigins)
+              .catchError((_) {}),
+        );
+      }
       if (proxyState.vpnModeEnabled && proxyState.exitNodeName != null) {
         final current = proxyState.exitNodeName!;
         if (snapshot.exitNodeName == null ||

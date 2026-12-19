@@ -92,6 +92,8 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
       handleConfigureDebugLog(arguments: call.arguments, result: result)
     case "clearDebugLog":
       handleClearDebugLog(result: result)
+    case "setRewriteHosts":
+      handleSetRewriteHosts(arguments: call.arguments, result: result)
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -215,6 +217,7 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     let routePolicy = (args["routePolicy"] as? String) ?? ""
     let upstreamDNS = (args["upstreamDNS"] as? String) ?? ""
     let nodesJSON = Self.encodeNodesJSON(args["nodes"])
+    let rewriteHosts = (args["rewriteHosts"] as? [String]) ?? []
 
     statusGeneration &+= 1
     commandGeneration &+= 1
@@ -231,7 +234,8 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
       nodesJSON: nodesJSON,
       exitNode: exitNode,
       routePolicy: routePolicy,
-      upstreamDNS: upstreamDNS
+      upstreamDNS: upstreamDNS,
+      rewriteHosts: rewriteHosts
     )
 
     do {
@@ -470,6 +474,31 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     sendBestEffortIpc({ TunnVpnIpcRequest(cmd: .clearDebugLog) }) {
       Self.removeTunnelDebugLogFiles()
       result(true)
+    }
+  }
+
+  private func handleSetRewriteHosts(arguments: Any?, result: @escaping FlutterResult) {
+    let args = arguments as? [String: Any]
+    let origins = (args?["origins"] as? [String]) ?? []
+    let originsJSON = Self.encodeStringArrayJSON(origins)
+    withActiveSession(result: result) { [weak self] session in
+      guard let self = self else { return }
+      self.sendIpc(
+        session: session,
+        request: TunnVpnIpcRequest(cmd: .setRewriteHosts, rewriteHostsJSON: originsJSON)
+      ) { response in
+        if let response = response, !response.ok {
+          result(
+            FlutterError(
+              code: "set_rewrite_hosts_failed",
+              message: response.error ?? "Failed to update rewrite hosts.",
+              details: nil
+            )
+          )
+          return
+        }
+        result(nil)
+      }
     }
   }
 
@@ -768,6 +797,15 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
   private static func encodeNodesJSON(_ raw: Any?) -> String {
     guard let array = raw as? [[String: Any]],
           let data = try? JSONSerialization.data(withJSONObject: array),
+          let str = String(data: data, encoding: .utf8)
+    else {
+      return "[]"
+    }
+    return str
+  }
+
+  private static func encodeStringArrayJSON(_ array: [String]) -> String {
+    guard let data = try? JSONEncoder().encode(array),
           let str = String(data: data, encoding: .utf8)
     else {
       return "[]"

@@ -577,6 +577,24 @@ func tunSetRoutePolicy(id, policy string) string {
 	})
 }
 
+// tunSetRewriteHosts replaces the set of <node>.tunn:<port> origins whose HTTP
+// Host/Origin/Referer/Location headers are rewritten to localhost on the
+// running TUN engine. An empty originsJSON or "[]" clears the set.
+func tunSetRewriteHosts(id, originsJSON string) string {
+	inst := lookupTUN(id)
+	if inst == nil {
+		return errorJSON(errUnknownTUN)
+	}
+	origins, err := parseOrigins(originsJSON)
+	if err != nil {
+		return errorJSON(err)
+	}
+	if eng := inst.engine.Load(); eng != nil {
+		eng.SetRewriteHosts(origins)
+	}
+	return okJSON()
+}
+
 // tunSetDefaultInterface updates the Darwin InterfaceBinder physical interface
 // index (IP_BOUND_IF / IPV6_BOUND_IF) on the running TUN engine. On an actual
 // interface switch (Wi-Fi <-> Cellular), it also resets the private relay pool,

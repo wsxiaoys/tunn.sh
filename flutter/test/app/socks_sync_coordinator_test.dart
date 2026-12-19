@@ -291,4 +291,40 @@ void main() {
       ['a.tunn:5173'],
     ]);
   });
+
+  test('buildVpnStartConfig includes effectiveRewriteHostOrigins', () async {
+    final roomController = RoomController(
+      InMemoryRoomRepository(paired: true),
+      FakeRoomClient(
+        info: const RoomInfo(
+          room: 'r1',
+          self: 'me',
+          nodes: [
+            RoomNode(name: 'tokyo', online: true, hostKey: 'ssh-ed25519 KEY'),
+          ],
+        ),
+      ),
+    );
+    addTearDown(roomController.dispose);
+    await roomController.init();
+
+    late final SocksSyncCoordinator coordinator;
+    final browserWorkspace = BrowserWorkspaceController(
+      startProxy: () => coordinator.ensureProxy(),
+      createDriver: FakeBrowserWebViewDriver.new,
+    );
+    addTearDown(browserWorkspace.dispose);
+    coordinator = SocksSyncCoordinator(
+      roomController: roomController,
+      browserWorkspace: browserWorkspace,
+    );
+    addTearDown(coordinator.dispose);
+
+    browserWorkspace.setRewriteHostForOrigin('laptop.tunn:22879', true);
+    browserWorkspace.resolveDevPreviewRewriteHost('http://mac.tunn:5173/app');
+
+    final config = coordinator.buildVpnStartConfig('tokyo');
+    expect(config, isNotNull);
+    expect(config!.rewriteHosts, ['laptop.tunn:22879', 'mac.tunn:5173']);
+  });
 }
