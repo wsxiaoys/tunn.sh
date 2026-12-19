@@ -99,8 +99,7 @@ func (e *Engine) buildStack(ep stack.LinkEndpoint) (*stack.Stack, error) {
 	tcpFwd := tcp.NewForwarder(s, rcvBuf, e.cfg.MaxInFlightTCP, e.handleTCP)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
-	udpFwd := udp.NewForwarder(s, e.handleUDP)
-	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
+	s.SetTransportProtocolHandler(udp.ProtocolNumber, e.handleUDPPacket)
 
 	return s, nil
 }
