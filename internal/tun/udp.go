@@ -41,7 +41,10 @@ func (e *Engine) handleUDP(r *udp.ForwarderRequest) bool {
 
 	// Intercept UDP/53 targeting the virtual DNS IP directly.
 	if dstIP == e.cfg.DNSAddr && dstPort == 53 {
-		e.wg.Add(1)
+		if !e.tryAddWorker() {
+			_ = clientConn.Close()
+			return true
+		}
 		go func() {
 			defer e.wg.Done()
 			e.serveUDPDNS(clientConn)
@@ -62,18 +65,22 @@ func (e *Engine) handleUDP(r *udp.ForwarderRequest) bool {
 		_ = clientConn.Close()
 		return true
 	case exitroute.ActionExit:
-		if e.cfg.Exit == nil {
+		if e.cfg.Exit == nil || !e.tryAddWorker() {
 			_ = clientConn.Close()
 			return true
 		}
-		e.wg.Add(1)
 		go func() {
 			defer e.wg.Done()
 			e.serveUDPExit(clientConn, target, dstPort)
 		}()
 		return true
 	default: // ActionDirect
-		e.wg.Add(1)
+		// Never send directly to an unroutable Fake-IP (e.g. stale Fake-IP
+		// after a live SetRoutePolicy switch); drop cleanly so client re-resolves.
+		if e.fakeIPs.Contains(dstIP) || !e.tryAddWorker() {
+			_ = clientConn.Close()
+			return true
+		}
 		go func() {
 			defer e.wg.Done()
 			e.serveUDPDirect(clientConn, dstIP, dstPort)

@@ -58,15 +58,19 @@ func (e *Engine) handleTCP(r *tcp.ForwarderRequest) {
 
 	// Intercept TCP/53 targeting the virtual DNS IP directly.
 	if dstIP == e.cfg.DNSAddr && dstPort == 53 {
+		if !e.tryAddWorker() {
+			r.Complete(true)
+			return
+		}
 		var wq waiter.Queue
 		ep, err := r.CreateEndpoint(&wq)
 		if err != nil {
+			e.wg.Done()
 			r.Complete(true)
 			return
 		}
 		r.Complete(false)
 		clientConn := gonet.NewTCPConn(&wq, ep)
-		e.wg.Add(1)
 		go func() {
 			defer e.wg.Done()
 			e.dns.HandleTCPConn(e.ctx, clientConn)
@@ -81,7 +85,11 @@ func (e *Engine) handleTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 
-	e.wg.Add(1)
+	if !e.tryAddWorker() {
+		<-e.tcpSem
+		r.Complete(true)
+		return
+	}
 	go func() {
 		defer e.wg.Done()
 		defer func() { <-e.tcpSem }()
@@ -123,6 +131,12 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 		}
 		upstream, err = e.cfg.DialNode(dialCtx, node, dstPort)
 	default: // ActionDirect
+		// Never dial an unroutable Fake-IP directly (e.g. stale Fake-IP after
+		// a live SetRoutePolicy switch); reject with RST so the client re-resolves.
+		if e.fakeIPs.Contains(dstIP) {
+			r.Complete(true)
+			return
+		}
 		addr := net.JoinHostPort(dstIP.String(), strconv.Itoa(int(dstPort)))
 		upstream, err = dialDirectTCP(dialCtx, addr, e.cfg.ProtectFD)
 	}
