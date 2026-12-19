@@ -224,6 +224,9 @@ void main() {
         : (dir, enabled) =>
               dialLibrary.configureDebugLog(dir: dir, enabled: enabled),
     clearNative: dialLibrary?.clearDebugLog,
+    configureExtraNative: (enabled) =>
+        systemVpnService.configureTunnelDebugLog(enabled: enabled),
+    clearExtraNative: systemVpnService.clearTunnelDebugLog,
   );
 
   unawaited(themeController.load());

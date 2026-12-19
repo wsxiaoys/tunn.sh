@@ -88,6 +88,10 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
       handleSetExit(arguments: call.arguments, result: result)
     case "setRoutePolicy":
       handleSetRoutePolicy(arguments: call.arguments, result: result)
+    case "configureDebugLog":
+      handleConfigureDebugLog(arguments: call.arguments, result: result)
+    case "clearDebugLog":
+      handleClearDebugLog(result: result)
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -445,6 +449,78 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
         }
         result(nil)
       }
+    }
+  }
+
+  private func handleConfigureDebugLog(arguments: Any?, result: @escaping FlutterResult) {
+    let args = arguments as? [String: Any]
+    let enabled = (args?["enabled"] as? Bool) ?? false
+    TunnVpnShared.writeDebugLogEnabled(enabled)
+    let logDirPath = TunnVpnShared.debugLogDirURL?.path
+    sendBestEffortIpc({
+      // Read the latest persisted setting at dispatch time so out-of-order
+      // loadManager callbacks cannot deliver a stale toggle to PacketTunnel.
+      TunnVpnIpcRequest(cmd: .setDebugLog, enabled: TunnVpnShared.readDebugLogEnabled())
+    }) {
+      result(logDirPath)
+    }
+  }
+
+  private func handleClearDebugLog(result: @escaping FlutterResult) {
+    sendBestEffortIpc({ TunnVpnIpcRequest(cmd: .clearDebugLog) }) {
+      Self.removeTunnelDebugLogFiles()
+      result(true)
+    }
+  }
+
+  private static func isTunnelProcessActive(_ status: NEVPNStatus) -> Bool {
+    status == .connected || status == .connecting || status == .reasserting
+  }
+
+  private func sendBestEffortIpc(
+    _ makeRequest: @escaping () -> TunnVpnIpcRequest,
+    completion: @escaping () -> Void
+  ) {
+    if let manager = activeManager,
+       let session = manager.connection as? NETunnelProviderSession,
+       Self.isTunnelProcessActive(manager.connection.status)
+    {
+      sendIpc(session: session, request: makeRequest()) { _ in
+        completion()
+      }
+      return
+    }
+    if activeManager == nil {
+      loadManager { [weak self] manager, _ in
+        guard let self = self else {
+          completion()
+          return
+        }
+        self.activeManager = manager
+        if let manager = manager,
+           let session = manager.connection as? NETunnelProviderSession,
+           Self.isTunnelProcessActive(manager.connection.status)
+        {
+          self.sendIpc(session: session, request: makeRequest()) { _ in
+            completion()
+          }
+          return
+        }
+        completion()
+      }
+      return
+    }
+    completion()
+  }
+
+  private static func removeTunnelDebugLogFiles() {
+    guard let dirURL = TunnVpnShared.debugLogDirURL else {
+      return
+    }
+    let fm = FileManager.default
+    for name in ["debug.log", "debug.1.log", "debug.2.log"] {
+      let fileURL = dirURL.appendingPathComponent(name)
+      try? fm.removeItem(at: fileURL)
     }
   }
 

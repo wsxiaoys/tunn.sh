@@ -356,6 +356,39 @@ class MethodChannelSystemVpnService implements SystemVpnService {
     }
   }
 
+  /// Configures rolling debug logging in the System VPN tunnel extension (e.g.
+  /// iOS `PacketTunnel`) and returns the shared log directory path when
+  /// available, or `null` on unsupported platforms.
+  Future<String?> configureTunnelDebugLog({required bool enabled}) async {
+    try {
+      final path = await _methodChannel.invokeMethod<String?>(
+        'configureDebugLog',
+        <String, Object?>{'enabled': enabled},
+      );
+      final trimmed = path?.trim();
+      return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+    } on MissingPluginException {
+      return null;
+    } on UnsupportedError {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Clears rolling debug log files owned by the System VPN tunnel extension.
+  Future<void> clearTunnelDebugLog() async {
+    try {
+      await _methodChannel.invokeMethod<void>('clearDebugLog');
+    } on MissingPluginException {
+      // Unsupported platform; no-op.
+    } on UnsupportedError {
+      // Unsupported platform; no-op.
+    } on PlatformException {
+      // Best-effort clear.
+    }
+  }
+
   @override
   Stream<SystemVpnSnapshot> get stateStream {
     return _stateStream ??= _createSafeStateStream();
