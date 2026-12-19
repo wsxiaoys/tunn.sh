@@ -540,10 +540,15 @@ private class TunnBrowserPlatformView(
             }
             onDone?.invoke()
         }
-        if (proxyHost.isEmpty() || proxyPort <= 0 ||
-            !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
-        ) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
             complete()
+            return
+        }
+        if (proxyHost.isEmpty() || proxyPort <= 0) {
+            ProxyController.getInstance().clearProxyOverride(
+                mainExecutor,
+                Runnable { complete() },
+            )
             return
         }
         val config = ProxyConfig.Builder()
