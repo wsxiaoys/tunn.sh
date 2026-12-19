@@ -30,6 +30,13 @@ type NodeDialer interface {
 	Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (client *ssh.Client, release func(), err error)
 }
 
+// RawNodeDialer is an optional interface implemented by NodeDialers that can
+// establish a raw transport connection directly to a node's inner sshd (port
+// 22) without performing an inner SSH handshake.
+type RawNodeDialer interface {
+	DialRaw(ctx context.Context, node string) (net.Conn, error)
+}
+
 // NodeErrorKind categorizes failures returned by NodePool.DialNode so callers
 // (e.g. SOCKS5 reply codes) can map them without string matching.
 type NodeErrorKind int
@@ -228,8 +235,10 @@ func (p *NodePool) Close() {
 	}
 }
 
-// DialNode returns a direct-tcpip stream to 127.0.0.1:<port> on the named node,
-// reusing or establishing that node's pooled SSH client.
+// DialNode connects to <port> on the named node. Port 22 connects directly to
+// the node's inner sshd over a raw transport connection when the dialer
+// implements RawNodeDialer; all other ports open a direct-tcpip stream to
+// 127.0.0.1:<port> over the node's pooled SSH client.
 func (p *NodePool) DialNode(ctx context.Context, node, port string) (net.Conn, error) {
 	key := NodeKey(node)
 	p.mu.Lock()
@@ -247,6 +256,12 @@ func (p *NodePool) DialNode(ctx context.Context, node, port string) (net.Conn, e
 	}
 
 	timeout := p.timeout()
+
+	if port == "22" {
+		if rawDialer, ok := p.dialer.(RawNodeDialer); ok {
+			return p.dialRaw(ctx, key, ns, rawDialer, timeout)
+		}
+	}
 
 	// Fast path: reuse an already-pooled SSH client concurrently.
 	if cl := ns.current(); cl != nil {
@@ -346,6 +361,59 @@ func (p *NodePool) DialNode(ctx context.Context, node, port string) (net.Conn, e
 	}
 }
 
+func (p *NodePool) dialRaw(ctx context.Context, key string, ns *nodeState, rawDialer RawNodeDialer, timeout time.Duration) (net.Conn, error) {
+	ns.mu.Lock()
+	if ns.closed {
+		ns.mu.Unlock()
+		return nil, &NodeError{
+			Kind: NodeErrReplaced,
+			Node: ns.entry.Name,
+			Err:  errors.New("node reset or replaced during dial"),
+		}
+	}
+	gen := ns.gen
+	genCtx := ns.genCtx
+	ns.mu.Unlock()
+
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	stop := context.AfterFunc(genCtx, cancel)
+	defer stop()
+	defer cancel()
+
+	conn, err := rawDialer.DialRaw(dctx, ns.entry.Name)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, &NodeError{Kind: NodeErrDial, Node: ns.entry.Name, Err: ctx.Err()}
+		}
+		stale := !p.isCurrent(key, ns)
+		ns.mu.Lock()
+		replaced := stale || ns.closed || ns.gen != gen
+		ns.mu.Unlock()
+		if replaced {
+			return nil, &NodeError{
+				Kind: NodeErrReplaced,
+				Node: ns.entry.Name,
+				Err:  errors.New("node reset or replaced during dial"),
+			}
+		}
+		return nil, &NodeError{Kind: NodeErrDial, Node: ns.entry.Name, Err: err}
+	}
+
+	stale := !p.isCurrent(key, ns)
+	ns.mu.Lock()
+	replaced := stale || ns.closed || ns.gen != gen
+	ns.mu.Unlock()
+	if replaced {
+		_ = conn.Close()
+		return nil, &NodeError{
+			Kind: NodeErrReplaced,
+			Node: ns.entry.Name,
+			Err:  errors.New("node reset or replaced during dial"),
+		}
+	}
+	return conn, nil
+}
+
 type nodeState struct {
 	entry   NodeEntry
 	hostKey string
@@ -355,6 +423,8 @@ type nodeState struct {
 	client     *ssh.Client
 	release    func()
 	gen        uint64
+	genCtx     context.Context
+	genCancel  context.CancelFunc
 	closed     bool
 	dialing    bool
 	dialDone   chan struct{}
@@ -362,9 +432,12 @@ type nodeState struct {
 }
 
 func newNodeState(e NodeEntry) *nodeState {
+	genCtx, genCancel := context.WithCancel(context.Background())
 	ns := &nodeState{
-		entry:   e,
-		hostKey: e.HostKey,
+		entry:     e,
+		hostKey:   e.HostKey,
+		genCtx:    genCtx,
+		genCancel: genCancel,
 	}
 	if strings.TrimSpace(e.HostKey) != "" {
 		if pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(e.HostKey)); err == nil {
@@ -424,10 +497,19 @@ func (ns *nodeState) teardown(markClosed bool) {
 	cl, rel := ns.client, ns.release
 	ns.client, ns.release = nil, nil
 	cancel := ns.dialCancel
+	genCancel := ns.genCancel
+	if !markClosed {
+		ns.genCtx, ns.genCancel = context.WithCancel(context.Background())
+	} else {
+		ns.genCancel = nil
+	}
 	ns.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
+	}
+	if genCancel != nil {
+		genCancel()
 	}
 	if rel != nil {
 		rel()

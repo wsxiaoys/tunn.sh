@@ -42,11 +42,13 @@ type DialerConfig struct {
 	LogPrefix       string
 }
 
-// Dialer implements both NodeDialer (for pooled room-node SSH connections) and
-// exit.DialFunc (for DirectALPNExit QUIC sessions).
+// Dialer implements NodeDialer, RawNodeDialer (for direct port-22 sshd
+// connections), and exit.DialFunc (for DirectALPNExit QUIC sessions).
 type Dialer struct {
 	cfg DialerConfig
 }
+
+var _ RawNodeDialer = (*Dialer)(nil)
 
 // NewDialer constructs a Dialer with the given configuration.
 func NewDialer(cfg DialerConfig) *Dialer {
@@ -131,6 +133,23 @@ func (d *Dialer) buildDialConfig(ctx context.Context, target string) dial.Config
 	device.ApplyDialEnv(&dcfg, "", "")
 	d.resolveDirectStunPrimary(ctx, &dcfg)
 	return dcfg
+}
+
+// DialRaw implements RawNodeDialer: it establishes a raw P2P/relay transport
+// connection directly to node's inner sshd (port 22) without performing the
+// VPN's own inner SSH handshake.
+func (d *Dialer) DialRaw(ctx context.Context, node string) (net.Conn, error) {
+	target := NormalizeTarget(node)
+	timeout := d.nodeDialTimeout()
+	dialCtx, dialCancel := context.WithTimeout(ctx, timeout)
+	defer dialCancel()
+
+	dcfg := d.buildDialConfig(dialCtx, target)
+	conn, err := dial.Dial(dialCtx, dcfg)
+	if err != nil {
+		return nil, fmt.Errorf("dial(relay=%s target=%s): %w", d.cfg.Relay, target, err)
+	}
+	return conn, nil
 }
 
 // Dial implements NodeDialer: it establishes a transport connection to node's

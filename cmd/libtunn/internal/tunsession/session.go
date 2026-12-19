@@ -341,8 +341,9 @@ func (s *Session) LogWriter() io.Writer {
 	return s.logw
 }
 
-// DialNode opens a direct-tcpip stream to 127.0.0.1:<port> on the named room
-// node via the shared NodePool.
+// DialNode connects to <port> on the named room node via the shared NodePool:
+// port 22 connects directly to the node's inner sshd, while other ports open a
+// direct-tcpip stream to 127.0.0.1:<port>.
 func (s *Session) DialNode(ctx context.Context, node string, port uint16) (net.Conn, error) {
 	conn, err := s.nodes.DialNode(ctx, node, strconv.Itoa(int(port)))
 	if err != nil {

@@ -594,3 +594,418 @@ func TestNodePoolAlreadyCancelledContextDoesNotEvictHealthyClient(t *testing.T) 
 		t.Fatalf("Dial called %d times, want 1 (healthy client should have been reused)", got)
 	}
 }
+
+type rawFuncDialer struct {
+	dial    func(ctx context.Context, node string, hostKey ssh.PublicKey) (*ssh.Client, func(), error)
+	dialRaw func(ctx context.Context, node string) (net.Conn, error)
+}
+
+func (r *rawFuncDialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (*ssh.Client, func(), error) {
+	if r.dial == nil {
+		return nil, nil, errors.New("unexpected Dial call")
+	}
+	return r.dial(ctx, node, hostKey)
+}
+
+func (r *rawFuncDialer) DialRaw(ctx context.Context, node string) (net.Conn, error) {
+	if r.dialRaw == nil {
+		return nil, errors.New("unexpected DialRaw call")
+	}
+	return r.dialRaw(ctx, node)
+}
+
+// TestNodePoolPort22RoutesToDialRaw verifies that port "22" routes directly to
+// RawNodeDialer.DialRaw without invoking Dial/DialChannel or populating the SSH
+// client pool, while non-22 ports still use pooled Dial + DialChannel.
+func TestNodePoolPort22RoutesToDialRaw(t *testing.T) {
+	_, hk := testSignerAndHostKey(t)
+	cl, cleanup := startSilentChannelSSHClient(t)
+	t.Cleanup(cleanup)
+
+	var dialCalls, rawCalls, chanCalls atomic.Int32
+	var rawNode atomic.Value
+	d := &rawFuncDialer{
+		dial: func(_ context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
+			dialCalls.Add(1)
+			return cl, func() {}, nil
+		},
+		dialRaw: func(_ context.Context, node string) (net.Conn, error) {
+			rawCalls.Add(1)
+			rawNode.Store(node)
+			c1, c2 := net.Pipe()
+			go func() {
+				_, _ = c2.Write([]byte("SSH-2.0-inner\r\n"))
+				_ = c2.Close()
+			}()
+			return c1, nil
+		},
+	}
+
+	pool := NewNodePool(NodePoolConfig{
+		Dialer: d,
+		DialChannel: func(_ context.Context, _ *ssh.Client, port string, _ time.Duration) (net.Conn, error) {
+			chanCalls.Add(1)
+			c1, c2 := net.Pipe()
+			go func() {
+				_, _ = c2.Write([]byte("chan:" + port))
+				_ = c2.Close()
+			}()
+			return c1, nil
+		},
+	})
+	pool.UpdateNodes([]NodeEntry{{Name: "workstation-a", HostKey: hk}})
+
+	// Port 22 must go through DialRaw and not populate the SSH client pool.
+	conn22, err := pool.DialNode(context.Background(), "workstation-a.tunn", "22")
+	if err != nil {
+		t.Fatalf("DialNode(port 22): %v", err)
+	}
+	buf := make([]byte, 32)
+	n, _ := conn22.Read(buf)
+	_ = conn22.Close()
+	if got := string(buf[:n]); got != "SSH-2.0-inner\r\n" {
+		t.Fatalf("port 22 banner = %q, want %q", got, "SSH-2.0-inner\r\n")
+	}
+	if rawCalls.Load() != 1 || dialCalls.Load() != 0 || chanCalls.Load() != 0 {
+		t.Fatalf("counts after port 22: raw=%d dial=%d chan=%d, want 1/0/0", rawCalls.Load(), dialCalls.Load(), chanCalls.Load())
+	}
+	if got, _ := rawNode.Load().(string); got != "workstation-a" {
+		t.Fatalf("DialRaw node = %q, want %q", got, "workstation-a")
+	}
+	pool.mu.Lock()
+	ns := pool.nodes["workstation-a"]
+	pool.mu.Unlock()
+	if ns.current() != nil {
+		t.Fatal("port 22 dial unexpectedly populated pooled *ssh.Client")
+	}
+
+	// Non-22 port must use pooled Dial + DialChannel.
+	conn8080, err := pool.DialNode(context.Background(), "workstation-a", "8080")
+	if err != nil {
+		t.Fatalf("DialNode(port 8080): %v", err)
+	}
+	n, _ = conn8080.Read(buf)
+	_ = conn8080.Close()
+	if got := string(buf[:n]); got != "chan:8080" {
+		t.Fatalf("port 8080 payload = %q, want %q", got, "chan:8080")
+	}
+	if rawCalls.Load() != 1 || dialCalls.Load() != 1 || chanCalls.Load() != 1 {
+		t.Fatalf("counts after port 8080: raw=%d dial=%d chan=%d, want 1/1/1", rawCalls.Load(), dialCalls.Load(), chanCalls.Load())
+	}
+}
+
+// TestNodePoolPort22UnknownAndMissingHostKey verifies that port "22" preserves
+// unknown-node and missing-host-key validation before calling DialRaw.
+func TestNodePoolPort22UnknownAndMissingHostKey(t *testing.T) {
+	var rawCalls atomic.Int32
+	d := &rawFuncDialer{
+		dialRaw: func(_ context.Context, _ string) (net.Conn, error) {
+			rawCalls.Add(1)
+			return nil, errors.New("should not be called")
+		},
+	}
+	pool := NewNodePool(NodePoolConfig{Dialer: d})
+	pool.UpdateNodes([]NodeEntry{{Name: "unpinned-node", HostKey: ""}})
+
+	_, err := pool.DialNode(context.Background(), "missing-node", "22")
+	var ne *NodeError
+	if !errors.As(err, &ne) || ne.Kind != NodeErrUnknown {
+		t.Fatalf("unknown node err = %v, want *NodeError{Kind: NodeErrUnknown}", err)
+	}
+
+	_, err = pool.DialNode(context.Background(), "unpinned-node", "22")
+	if !errors.As(err, &ne) || ne.Kind != NodeErrNoHostKey {
+		t.Fatalf("missing host key err = %v, want *NodeError{Kind: NodeErrNoHostKey}", err)
+	}
+
+	if rawCalls.Load() != 0 {
+		t.Fatalf("DialRaw called %d times, want 0", rawCalls.Load())
+	}
+}
+
+// TestNodePoolPort22LifecycleCancelsInFlightRawDial verifies that Reset(),
+// Close(), and UpdateNodes() (removal or host-key rotation) promptly cancel an
+// in-flight port "22" raw dial and return NodeErrReplaced.
+func TestNodePoolPort22LifecycleCancelsInFlightRawDial(t *testing.T) {
+	_, hk1 := testSignerAndHostKey(t)
+	_, hk2 := testSignerAndHostKey(t)
+
+	cases := []struct {
+		name     string
+		trigger  func(p *NodePool)
+		redialOK bool
+	}{
+		{
+			name:     "reset",
+			trigger:  func(p *NodePool) { p.Reset() },
+			redialOK: true,
+		},
+		{
+			name:    "close",
+			trigger: func(p *NodePool) { p.Close() },
+		},
+		{
+			name:    "update_remove",
+			trigger: func(p *NodePool) { p.UpdateNodes(nil) },
+		},
+		{
+			name:     "update_rotate_key",
+			trigger:  func(p *NodePool) { p.UpdateNodes([]NodeEntry{{Name: "workstation-a", HostKey: hk2}}) },
+			redialOK: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{}, 2)
+			var blockFirst atomic.Bool
+			blockFirst.Store(true)
+			d := &rawFuncDialer{
+				dialRaw: func(ctx context.Context, _ string) (net.Conn, error) {
+					if blockFirst.Swap(false) {
+						started <- struct{}{}
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					c1, c2 := net.Pipe()
+					_ = c2.Close()
+					return c1, nil
+				},
+			}
+
+			pool := NewNodePool(NodePoolConfig{
+				Dialer:      d,
+				DialTimeout: func() time.Duration { return 15 * time.Second },
+			})
+			pool.UpdateNodes([]NodeEntry{{Name: "workstation-a", HostKey: hk1}})
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := pool.DialNode(context.Background(), "workstation-a", "22")
+				errCh <- err
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("DialRaw did not start within 2s")
+			}
+
+			trigStart := time.Now()
+			tc.trigger(pool)
+			if elapsed := time.Since(trigStart); elapsed > 500*time.Millisecond {
+				t.Fatalf("%s blocked for %v while DialRaw was in flight, want <500ms", tc.name, elapsed)
+			}
+
+			select {
+			case err := <-errCh:
+				var ne *NodeError
+				if !errors.As(err, &ne) || ne.Kind != NodeErrReplaced {
+					t.Fatalf("DialNode err = %v, want *NodeError{Kind: NodeErrReplaced}", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("in-flight DialRaw did not unblock promptly")
+			}
+
+			if tc.redialOK {
+				conn, err := pool.DialNode(context.Background(), "workstation-a", "22")
+				if err != nil {
+					t.Fatalf("follow-up DialNode(port 22) after %s: %v", tc.name, err)
+				}
+				_ = conn.Close()
+			}
+		})
+	}
+}
+
+type closeTrackingConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *closeTrackingConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+// TestNodePoolPort22RejectsLateRawConn verifies that if DialRaw ignores
+// cancellation and returns a connection after Reset/Close/UpdateNodes, NodePool
+// closes the late connection and returns NodeErrReplaced.
+func TestNodePoolPort22RejectsLateRawConn(t *testing.T) {
+	_, hk1 := testSignerAndHostKey(t)
+	_, hk2 := testSignerAndHostKey(t)
+
+	for _, tc := range []struct {
+		name    string
+		trigger func(p *NodePool)
+	}{
+		{"reset", func(p *NodePool) { p.Reset() }},
+		{"close", func(p *NodePool) { p.Close() }},
+		{"update_remove", func(p *NodePool) { p.UpdateNodes(nil) }},
+		{"update_rotate_key", func(p *NodePool) { p.UpdateNodes([]NodeEntry{{Name: "workstation-a", HostKey: hk2}}) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{})
+			proceed := make(chan struct{})
+			c1, c2 := net.Pipe()
+			t.Cleanup(func() { _ = c2.Close() })
+			tracked := &closeTrackingConn{Conn: c1}
+
+			d := &rawFuncDialer{
+				dialRaw: func(_ context.Context, _ string) (net.Conn, error) {
+					close(started)
+					<-proceed
+					return tracked, nil
+				},
+			}
+			pool := NewNodePool(NodePoolConfig{Dialer: d})
+			pool.UpdateNodes([]NodeEntry{{Name: "workstation-a", HostKey: hk1}})
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := pool.DialNode(context.Background(), "workstation-a", "22")
+				errCh <- err
+			}()
+
+			<-started
+			tc.trigger(pool)
+			close(proceed)
+
+			select {
+			case err := <-errCh:
+				var ne *NodeError
+				if !errors.As(err, &ne) || ne.Kind != NodeErrReplaced {
+					t.Fatalf("DialNode err = %v, want *NodeError{Kind: NodeErrReplaced}", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("DialNode did not return promptly")
+			}
+			if !tracked.closed.Load() {
+				t.Fatal("expected late-returned raw conn to be closed")
+			}
+		})
+	}
+}
+
+// TestNodePoolPort22CallerCancelReturnsDialError verifies that cancelling the
+// caller's context during a port "22" raw dial returns NodeErrDial wrapping
+// context.Canceled.
+func TestNodePoolPort22CallerCancelReturnsDialError(t *testing.T) {
+	_, hk := testSignerAndHostKey(t)
+	started := make(chan struct{})
+	d := &rawFuncDialer{
+		dialRaw: func(ctx context.Context, _ string) (net.Conn, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	pool := NewNodePool(NodePoolConfig{
+		Dialer:      d,
+		DialTimeout: func() time.Duration { return 15 * time.Second },
+	})
+	pool.UpdateNodes([]NodeEntry{{Name: "workstation-a", HostKey: hk}})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := pool.DialNode(ctx, "workstation-a", "22")
+		errCh <- err
+	}()
+
+	<-started
+	cancel()
+
+	select {
+	case err := <-errCh:
+		var ne *NodeError
+		if !errors.As(err, &ne) || ne.Kind != NodeErrDial {
+			t.Fatalf("DialNode err = %v, want *NodeError{Kind: NodeErrDial}", err)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("DialNode err = %v, want wrapped context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("DialNode did not unblock promptly after caller cancel")
+	}
+}
+
+// TestNodePoolPort22ConcurrentDialsRunInParallel verifies that concurrent port
+// "22" dials to the same node execute concurrently without blocking each other.
+func TestNodePoolPort22ConcurrentDialsRunInParallel(t *testing.T) {
+	_, hk := testSignerAndHostKey(t)
+
+	const n = 3
+	var entered atomic.Int32
+	allEntered := make(chan struct{})
+	d := &rawFuncDialer{
+		dialRaw: func(_ context.Context, _ string) (net.Conn, error) {
+			if entered.Add(1) == n {
+				close(allEntered)
+			}
+			select {
+			case <-allEntered:
+			case <-time.After(2 * time.Second):
+				return nil, errors.New("concurrent port 22 dials serialized")
+			}
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+	}
+	pool := NewNodePool(NodePoolConfig{Dialer: d})
+	pool.UpdateNodes([]NodeEntry{{Name: "workstation-a", HostKey: hk}})
+
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			conn, err := pool.DialNode(context.Background(), "workstation-a", "22")
+			if conn != nil {
+				_ = conn.Close()
+			}
+			errs <- err
+		}()
+	}
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent DialNode(port 22) #%d: %v", i, err)
+		}
+	}
+}
+
+// TestNodePoolPort22FallbackWithoutRawNodeDialer verifies that when the
+// configured NodeDialer does not implement RawNodeDialer, port "22" falls back
+// to the pooled Dial + DialChannel path.
+func TestNodePoolPort22FallbackWithoutRawNodeDialer(t *testing.T) {
+	_, hk := testSignerAndHostKey(t)
+	cl, cleanup := startSilentChannelSSHClient(t)
+	t.Cleanup(cleanup)
+
+	var dialCalls, chanCalls atomic.Int32
+	d := funcDialer(func(_ context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
+		dialCalls.Add(1)
+		return cl, func() {}, nil
+	})
+	pool := NewNodePool(NodePoolConfig{
+		Dialer: d,
+		DialChannel: func(_ context.Context, _ *ssh.Client, port string, _ time.Duration) (net.Conn, error) {
+			chanCalls.Add(1)
+			if port != "22" {
+				return nil, fmt.Errorf("unexpected port %q", port)
+			}
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+	})
+	pool.UpdateNodes([]NodeEntry{{Name: "workstation-a", HostKey: hk}})
+
+	conn, err := pool.DialNode(context.Background(), "workstation-a", "22")
+	if err != nil {
+		t.Fatalf("DialNode(port 22 fallback): %v", err)
+	}
+	_ = conn.Close()
+	if dialCalls.Load() != 1 || chanCalls.Load() != 1 {
+		t.Fatalf("fallback counts: dial=%d chan=%d, want 1/1", dialCalls.Load(), chanCalls.Load())
+	}
+}
