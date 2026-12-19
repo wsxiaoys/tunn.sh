@@ -89,35 +89,6 @@ func uninstallUpService() ([]string, error) {
 	return nil, nil
 }
 
-// removeLegacyWebService opportunistically stops and removes a leftover
-// pre-rename caller web unit if one is installed on disk.
-func removeLegacyWebService() ([]string, error) {
-	legacyUnit := strings.Join([]string{"tunn", "web"}, "-")
-	legacyLabel := strings.Join([]string{"sh", "tunn", "web"}, ".")
-	home, err := upUserHome()
-	if err != nil || home == "" {
-		return nil, nil
-	}
-	switch upGOOS {
-	case "linux":
-		if !usersvc.FileExists(usersvc.UnitPath(home, legacyUnit)) {
-			return nil, nil
-		}
-		return usersvc.UninstallSystemd(home, legacyUnit, upRunService)
-	case "darwin":
-		if !usersvc.FileExists(usersvc.PlistPath(home, legacyLabel)) {
-			return nil, nil
-		}
-		return usersvc.UninstallLaunchd(home, legacyLabel, upRunService)
-	case "windows":
-		if !usersvc.FileExists(usersvc.TaskXMLPath(env.StateDir(), legacyUnit)) {
-			return nil, nil
-		}
-		return usersvc.UninstallSchtasks(env.StateDir(), legacyUnit, upRunService)
-	}
-	return nil, nil
-}
-
 // upServiceEnv is the environment carried into the unit. It deliberately does
 // NOT include SSH_AUTH_SOCK: the daemon relies on the standard user environment
 // and ~/.ssh/config.
