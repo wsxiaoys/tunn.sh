@@ -15,6 +15,11 @@ extension _AppShellInbox on _AppShellState {
         onOpenItem: _onOpenInboxItem,
         onOpenRoomTab: () => _navigationCoordinator.selectTab(1),
         onOpenAppearance: _openAppearance,
+        onOpenNetwork: () => unawaited(_openNetwork()),
+        networkSubtitle: formatNetworkSummary(
+          exitNodeName: _browserWorkspace.exitNodeName,
+          vpnModeEnabled: _browserWorkspace.vpnModeEnabled,
+        ),
         onSendFeedback: _openFeedback,
         activeWebTabCount: _browserWorkspace.tabCount,
         onOpenWebHub: () => unawaited(_openWebHub()),

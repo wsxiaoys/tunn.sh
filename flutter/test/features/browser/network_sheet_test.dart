@@ -1,0 +1,224 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/features/browser/presentation/browser_proxy_state.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+
+const List<RoomNode> _sampleNodes = <RoomNode>[
+  RoomNode(name: 'tokyo-vps', online: true, relay: true, nat: 'full-cone'),
+  RoomNode(name: 'frankfurt-01', online: true, relay: true, nat: 'cone'),
+  RoomNode(name: 'archive-01', online: false, relay: true),
+];
+
+ThemeData _darkTheme() =>
+    AppTheme.build(brightness: Brightness.dark, palette: AppPalette.tunn);
+
+void main() {
+  group('formatNetworkSummary', () {
+    test('formats all four Exit / System VPN combinations concisely', () {
+      expect(
+        formatNetworkSummary(exitNodeName: null, vpnModeEnabled: false),
+        'Direct',
+      );
+      expect(
+        formatNetworkSummary(exitNodeName: 'tokyo-vps', vpnModeEnabled: false),
+        'tokyo-vps',
+      );
+      expect(
+        formatNetworkSummary(exitNodeName: 'tokyo-vps', vpnModeEnabled: true),
+        'VPN · tokyo-vps',
+      );
+      expect(
+        formatNetworkSummary(exitNodeName: null, vpnModeEnabled: true),
+        'System VPN',
+      );
+    });
+  });
+
+  group('NetworkSheet Host rewrite sub-view', () {
+    testWidgets('omits Host rewrite row when rewriteHostOrigins is empty', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: _darkTheme(),
+          home: Scaffold(
+            body: NetworkSheet(
+              nodes: _sampleNodes,
+              selectedNodeName: null,
+              status: BrowserExitStatus.off,
+              rewriteHostOrigins: const <String, bool>{},
+              onToggleRewriteHostOrigin: (_, _) {},
+            ),
+          ),
+        ),
+      );
+
+      expect(
+        find.byKey(const ValueKey('network-host-rewrite-row')),
+        findsNothing,
+      );
+    });
+
+    testWidgets(
+      'switches in-sheet to Host rewrite view, toggles origin, and returns via back header without pushing a 3rd modal',
+      (tester) async {
+        final origins = <String, bool>{
+          'dev-box.tunn:5173': false,
+          'mac-studio.tunn:3000': true,
+        };
+        final toggled = <(String, bool)>[];
+        var pushedRoutes = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            navigatorObservers: [_CountingObserver(() => pushedRoutes += 1)],
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      showNetworkSheet(
+                        context,
+                        nodes: _sampleNodes,
+                        selectedNodeName: 'tokyo-vps',
+                        status: BrowserExitStatus.directWan,
+                        rewriteHostOrigins: origins,
+                        onToggleRewriteHostOrigin: (origin, enabled) {
+                          origins[origin] = enabled;
+                          toggled.add((origin, enabled));
+                        },
+                      );
+                    },
+                    child: const Text('Open Network'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final initialRoutes = pushedRoutes;
+        await tester.tap(find.text('Open Network'));
+        await tester.pumpAndSettle();
+        // Opening NetworkSheet pushed exactly 1 modal route.
+        expect(pushedRoutes, initialRoutes + 1);
+
+        final rewriteRow = find.byKey(
+          const ValueKey('network-host-rewrite-row'),
+        );
+        expect(rewriteRow, findsOneWidget);
+        expect(find.text('Host rewrite'), findsOneWidget);
+        expect(find.text('2 origins'), findsOneWidget);
+
+        await tester.ensureVisible(rewriteRow);
+        await tester.pumpAndSettle();
+        await tester.tap(rewriteRow);
+        await tester.pumpAndSettle();
+
+        // No additional modal route was pushed — it switched in-sheet!
+        expect(pushedRoutes, initialRoutes + 1);
+        expect(
+          find.byKey(const ValueKey('network-host-rewrite-view')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('network-host-rewrite-back')),
+          findsOneWidget,
+        );
+        expect(find.text('Network'), findsOneWidget);
+        expect(find.text('mac-studio.tunn:3000'), findsOneWidget);
+        expect(find.text('dev-box.tunn:5173'), findsOneWidget);
+
+        // Toggle dev-box.tunn:5173 ON.
+        final devBoxSwitch = find.byKey(
+          const ValueKey('network-rewrite-switch-dev-box.tunn:5173'),
+        );
+        expect(tester.widget<Switch>(devBoxSwitch).value, isFalse);
+        await tester.tap(devBoxSwitch);
+        await tester.pumpAndSettle();
+
+        expect(toggled, [('dev-box.tunn:5173', true)]);
+        expect(tester.widget<Switch>(devBoxSwitch).value, isTrue);
+
+        // Return to main Network view via `< Network` back header.
+        await tester.tap(
+          find.byKey(const ValueKey('network-host-rewrite-back')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('browser-exit-sheet')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('network-host-rewrite-view')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets('showNetworkSheet presents on the root navigator', (
+      tester,
+    ) async {
+      final rootKey = GlobalKey<NavigatorState>();
+      final nestedKey = GlobalKey<NavigatorState>();
+      var rootPushes = 0;
+      var nestedPushes = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: rootKey,
+          navigatorObservers: [_CountingObserver(() => rootPushes += 1)],
+          theme: _darkTheme(),
+          home: Navigator(
+            key: nestedKey,
+            observers: [_CountingObserver(() => nestedPushes += 1)],
+            onGenerateRoute: (_) => MaterialPageRoute<void>(
+              builder: (nestedContext) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      showNetworkSheet(
+                        nestedContext,
+                        nodes: _sampleNodes,
+                        selectedNodeName: null,
+                        status: BrowserExitStatus.off,
+                      );
+                    },
+                    child: const Text('Open From Nested'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final rootBefore = rootPushes;
+      final nestedBefore = nestedPushes;
+
+      await tester.tap(find.text('Open From Nested'));
+      await tester.pumpAndSettle();
+
+      expect(rootPushes, rootBefore + 1);
+      expect(nestedPushes, nestedBefore);
+      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+    });
+  });
+}
+
+class _CountingObserver extends NavigatorObserver {
+  _CountingObserver(this.onPush);
+
+  final VoidCallback onPush;
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    super.didPush(route, previousRoute);
+    onPush();
+  }
+}

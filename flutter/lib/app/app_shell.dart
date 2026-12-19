@@ -33,6 +33,7 @@ import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_hub_sheet.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
 import 'package:tunn_app/features/demo/presentation/demo_terminal_page.dart';
 import 'package:tunn_app/features/feedback/data/http_feedback_service.dart';
 import 'package:tunn_app/features/feedback/data/platform_feedback_bridge.dart';

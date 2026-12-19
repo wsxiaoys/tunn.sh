@@ -294,6 +294,11 @@ extension _AppShellRoutes on _AppShellState {
     }
   }
 
+  Future<void> _openNetwork() async {
+    if (!mounted) return;
+    await showWorkspaceNetworkSheet(context, workspace: _browserWorkspace);
+  }
+
   Future<void> _openAppearance() async {
     final liveActivity = widget.deps.liveActivityController;
     final showLiveActivity = liveActivity != null && liveActivity.isSupported;

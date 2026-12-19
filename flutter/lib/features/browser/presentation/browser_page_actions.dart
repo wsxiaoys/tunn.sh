@@ -37,44 +37,9 @@ extension _BrowserPageActions on _BrowserPageState {
     );
   }
 
-  /// Opens the Exit Node picker sheet and updates the workspace exit state.
-  Future<void> _openExitPicker() async {
-    final workspace = widget.workspace;
-    final selection = await showBrowserExitSheet(
-      context,
-      nodes: workspace.nodes,
-      selectedNodeName: workspace.exitNodeName,
-      status: workspace.exitStatus,
-      exitRoute: workspace.exitRoute,
-      onExitRouteChanged: workspace.setExitRoute,
-      vpnModeEnabled: workspace.vpnModeEnabled,
-      vpnProfileInstalled: workspace.vpnProfileInstalled,
-      vpnPermissionDenied: workspace.vpnPermissionDenied,
-      vpnBusy: workspace.vpnBusy,
-      onToggleVpnMode: workspace.toggleVpnMode,
-      refreshListenable: workspace.proxyState,
-      readSelectedNodeName: () => workspace.exitNodeName,
-      readStatus: () => workspace.exitStatus,
-      readExitRoute: () => workspace.exitRoute,
-      readVpnModeEnabled: () => workspace.vpnModeEnabled,
-      readVpnProfileInstalled: () => workspace.vpnProfileInstalled,
-      readVpnPermissionDenied: () => workspace.vpnPermissionDenied,
-      readVpnBusy: () => workspace.vpnBusy,
-    );
-    if (!mounted || selection == null) {
-      return;
-    }
-    final error = await workspace.selectExitNode(selection.nodeName);
-    if (!mounted) {
-      return;
-    }
-    if (error != null) {
-      _showSnackBar('Exit failed: $error');
-      return;
-    }
-    final selected = workspace.exitNodeName;
-    _showSnackBar(selected != null ? 'Exit: $selected' : 'Exit off');
-  }
+  /// Opens the shared Network sheet and updates the workspace exit state.
+  Future<void> _openExitPicker() =>
+      showWorkspaceNetworkSheet(context, workspace: widget.workspace);
 
   /// Opens the `⋮` page-actions sheet and runs whichever action was picked.
   Future<void> _openPageActions() async {

@@ -171,6 +171,20 @@ class BrowserTabState extends ChangeNotifier {
   Map<String, bool> get rewriteHostOverrides =>
       Map<String, bool>.unmodifiable(_rewriteHostOverrides);
 
+  /// Sorted map of all known `<host>:<port>` Host-rewrite origins (explicit
+  /// overrides plus active Dev Preview defaults) to their current enabled
+  /// state.
+  Map<String, bool> get rewriteHostOrigins {
+    final merged = <String, bool>{
+      for (final key in _devPreviewDefaultRewriteOrigins) key: true,
+      ..._rewriteHostOverrides,
+    };
+    final keys = merged.keys.toList()..sort();
+    return Map<String, bool>.unmodifiable({
+      for (final key in keys) key: merged[key]!,
+    });
+  }
+
   /// Sorted list of `<host>:<port>` origins that should currently rewrite
   /// `Host` to `localhost`: every explicit `true` override plus every active
   /// Dev Preview origin without an explicit override.

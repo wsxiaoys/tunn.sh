@@ -19,7 +19,10 @@ extension _AppShellPages on _AppShellState {
         children: [
           _buildInboxPage(controller),
           ListenableBuilder(
-            listenable: _browserWorkspace.tabState,
+            listenable: Listenable.merge([
+              _browserWorkspace.tabState,
+              _browserWorkspace.proxyState,
+            ]),
             builder: (context, _) => RoomPage(
               controller: controller,
               hasOpenWork: _hasOpenWork,
@@ -27,6 +30,11 @@ extension _AppShellPages on _AppShellState {
               onOpenTerminal: _openTerminal,
               onCloseAgentTab: _closeRoomAgentTab,
               onOpenAppearance: _openAppearance,
+              onOpenNetwork: () => unawaited(_openNetwork()),
+              networkSubtitle: formatNetworkSummary(
+                exitNodeName: _browserWorkspace.exitNodeName,
+                vpnModeEnabled: _browserWorkspace.vpnModeEnabled,
+              ),
               onSendFeedback: _openFeedback,
               onOpenRoomInfo: () => unawaited(_openRoomInfo()),
               onDisconnect: _disconnect,
