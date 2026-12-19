@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -43,7 +44,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 
 		webAddr          = fs.String("web-addr", "", `tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = off)`)
 		appURL           = fs.String("app-url", server.DefaultAppURL, "the mobile app URL pairing links point to")
-		rigUpstream      = fs.String("rig-upstream", getenv("TUNN_RIG_UPSTREAM"), `HTTP(S) upstream origin for 'ssh rig@tunn.sh' ("" = off)`)
+		execUpstreamsRaw = fs.String("exec-upstreams", getenv("TUNN_EXEC_UPSTREAMS"), `JSON map of SSH username to HTTP(S) upstream origin, e.g. {"ops":"http://127.0.0.1:8090"} (env: TUNN_EXEC_UPSTREAMS; "" = off)`)
 		relayURL         = fs.String("relay-url", server.DefaultRelayURL, "how the mobile app reaches --web-addr (put in pairing links when not the default)")
 		webOrigins       = fs.String("web-origins", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
 		webIP            = fs.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "X-Real-IP"`)
@@ -122,6 +123,11 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		*public = net.JoinHostPort("127.0.0.1", port)
 	}
 
+	execUpstreams, err := parseExecUpstreams(*execUpstreamsRaw)
+	if err != nil {
+		return server.Config{}, err
+	}
+
 	return server.Config{
 		Addr:             *addr,
 		HostKeyPath:      *key,
@@ -134,7 +140,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		Public:           *public,
 		WebAddr:          *webAddr,
 		AppURL:           *appURL,
-		RigUpstream:      *rigUpstream,
+		ExecUpstreams:    execUpstreams,
 		RelayURL:         *relayURL,
 		WebOrigins:       splitList(*webOrigins),
 		WebIPHeader:      *webIP,
@@ -306,6 +312,24 @@ func main() {
 	}
 	stop() // a second signal is not caught: it ends the process at once
 	srv.Drain()
+}
+
+func parseExecUpstreams(raw string) (map[string]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var m map[string]string
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return nil, fmt.Errorf("--exec-upstreams: invalid JSON: %w", err)
+	}
+	if m == nil {
+		return nil, errors.New("--exec-upstreams: expected JSON object")
+	}
+	if len(m) == 0 {
+		return nil, nil
+	}
+	return m, nil
 }
 
 func splitList(s string) []string {

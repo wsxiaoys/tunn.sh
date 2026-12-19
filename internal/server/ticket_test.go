@@ -116,9 +116,11 @@ func TestConnectTicketE2E(t *testing.T) {
 	t.Parallel()
 
 	var capturedTicket string
+	var capturedUser string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		var req struct {
+			User   string   `json:"user"`
 			RoomID string   `json:"room_id"`
 			Args   []string `json:"args"`
 			Ticket string   `json:"ticket"`
@@ -127,9 +129,10 @@ func TestConnectTicketE2E(t *testing.T) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		capturedUser = req.User
 		capturedTicket = req.Ticket
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "rig ok\n")
+		_, _ = io.WriteString(w, "exec ok\n")
 	}))
 	t.Cleanup(upstream.Close)
 
@@ -139,10 +142,10 @@ func TestConnectTicketE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newSSHTestServer(t, Config{
-		HostKeyPath: filepath.Join(dir, "host_ed25519"),
-		RoomsDir:    filepath.Join(dir, "rooms"),
-		ClientPath:  clientBin,
-		RigUpstream: upstream.URL,
+		HostKeyPath:   filepath.Join(dir, "host_ed25519"),
+		RoomsDir:      filepath.Join(dir, "rooms"),
+		ClientPath:    clientBin,
+		ExecUpstreams: map[string]string{"ops": upstream.URL},
 	})
 	addr := listenSSHTest(t, s, false).Addr().String()
 
@@ -152,11 +155,14 @@ func TestConnectTicketE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. `ssh rig@tunn.sh new` delivers a tk_... ticket in POST /v1/exec.
-	adminClient := dialSSHAs(t, addr, rigUser, adminSigner)
+	// 1. `ssh ops@tunn.sh new` delivers a tk_... ticket in POST /v1/exec.
+	adminClient := dialSSHAs(t, addr, "ops", adminSigner)
 	out, errOut, code := runSSH(t, adminClient, "new")
-	if code != 0 || out != "rig ok\n" || errOut != "" {
-		t.Fatalf("rig new = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "rig ok\n")
+	if code != 0 || out != "exec ok\n" || errOut != "" {
+		t.Fatalf("ops new = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "exec ok\n")
+	}
+	if capturedUser != "ops" {
+		t.Fatalf("capturedUser = %q, want %q", capturedUser, "ops")
 	}
 	if !strings.HasPrefix(capturedTicket, ticketPrefix) {
 		t.Fatalf("capturedTicket = %q, want %q prefix", capturedTicket, ticketPrefix)

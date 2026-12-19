@@ -37,7 +37,7 @@ type ticketClaims struct {
 // loadHostKeyMaterial derives the 32-byte HMAC-SHA256 signing key for stateless
 // enrollment tickets from the SSH host private key (so every edge sharing the
 // same host key mints and verifies the same tickets) and, when the host key is
-// Ed25519, returns the private key for signing rig upstream requests.
+// Ed25519, returns the private key for signing exec upstream requests.
 func loadHostKeyMaterial(cfg Config) ([]byte, ed25519.PrivateKey, error) {
 	switch {
 	case len(cfg.HostKeyPEM) > 0:
@@ -67,16 +67,16 @@ func hostKeyMaterialFromPEM(pemBytes []byte) ([]byte, ed25519.PrivateKey, error)
 		return nil, nil, fmt.Errorf("parse host private key: %w", err)
 	}
 	var (
-		ikm       []byte
-		rigSigner ed25519.PrivateKey
+		ikm        []byte
+		execSigner ed25519.PrivateKey
 	)
 	switch k := raw.(type) {
 	case ed25519.PrivateKey:
 		ikm = k.Seed()
-		rigSigner = append(ed25519.PrivateKey(nil), k...)
+		execSigner = append(ed25519.PrivateKey(nil), k...)
 	case *ed25519.PrivateKey:
 		ikm = k.Seed()
-		rigSigner = append(ed25519.PrivateKey(nil), (*k)...)
+		execSigner = append(ed25519.PrivateKey(nil), (*k)...)
 	default:
 		ikm, err = x509.MarshalPKCS8PrivateKey(raw)
 		if err != nil {
@@ -87,7 +87,7 @@ func hostKeyMaterialFromPEM(pemBytes []byte) ([]byte, ed25519.PrivateKey, error)
 	if err != nil {
 		return nil, nil, err
 	}
-	return tk, rigSigner, nil
+	return tk, execSigner, nil
 }
 
 func (s *Server) mintTicket(roomID string, expectedRev uint64, ttl time.Duration) (string, error) {

@@ -89,8 +89,8 @@ func (s *Server) handleSession(sess ssh.Session) {
 		s.handleSkillsSession(sess, res, ok)
 		return
 	}
-	if sess.User() == rigUser {
-		s.handleRigSession(sess, res, ok)
+	if upstream, routed := s.execUpstreams[sess.User()]; routed {
+		s.handleExecSession(sess, sess.User(), upstream, res, ok)
 		return
 	}
 	args := sess.Command()
