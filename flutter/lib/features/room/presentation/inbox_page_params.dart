@@ -13,6 +13,8 @@ class InboxPageActions {
     required this.onOpenRoomTab,
     required this.onOpenAppearance,
     required this.onDisconnect,
+    this.onOpenNetwork,
+    this.networkSubtitle,
     this.onSendFeedback,
     this.activeWebTabCount = 0,
     this.onOpenWebHub,
@@ -25,6 +27,8 @@ class InboxPageActions {
   final VoidCallback onOpenRoomTab;
   final VoidCallback onOpenAppearance;
   final VoidCallback onDisconnect;
+  final VoidCallback? onOpenNetwork;
+  final String? networkSubtitle;
   final VoidCallback? onSendFeedback;
   final int activeWebTabCount;
   final VoidCallback? onOpenWebHub;

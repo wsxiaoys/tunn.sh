@@ -695,6 +695,17 @@ class BrowserWorkspaceController extends ChangeNotifier
   List<String> get effectiveRewriteHostOrigins =>
       tabState.effectiveRewriteHostOrigins;
 
+  /// Sorted map of all known `<host>:<port>` Host-rewrite origins (explicit
+  /// overrides plus active Dev Preview defaults) to their current enabled
+  /// state.
+  Map<String, bool> get rewriteHostOrigins => tabState.rewriteHostOrigins;
+
+  /// Sets an explicit Host-rewrite override for a `<host>:<port>` [origin]
+  /// (e.g. `mac-studio.tunn:3000`), syncs the running SOCKS5 proxy, and
+  /// persists overrides.
+  bool? setRewriteHostForOrigin(String origin, bool enabled) =>
+      setRewriteHostForUrl('http://$origin', enabled);
+
   /// Whether "Rewrite Host to localhost" is enabled for [url]'s origin.
   /// Always `false` unless [url] is a supported `http://*.tunn` URL and either
   /// an explicit override is `true` or the origin is an active Dev Preview
