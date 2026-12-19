@@ -186,6 +186,25 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// `"only:<code>"`).
   String get exitRoute => proxyState.exitRoute;
 
+  /// Whether System VPN (TUN) mode is enabled (UI mock state).
+  bool get vpnModeEnabled => proxyState.vpnModeEnabled;
+
+  /// Whether the mock system VPN profile has been installed in this session.
+  bool get vpnProfileInstalled => proxyState.vpnProfileInstalled;
+
+  /// Whether the user explicitly denied the mock VPN profile install prompt.
+  bool get vpnPermissionDenied => proxyState.vpnPermissionDenied;
+
+  /// Updates the System VPN mode flag (UI mock state).
+  void setVpnModeEnabled(bool enabled) => proxyState.setVpnModeEnabled(enabled);
+
+  /// Marks the mock system VPN profile as installed.
+  void markVpnProfileInstalled() => proxyState.markVpnProfileInstalled();
+
+  /// Updates the mock VPN permission-denied flag.
+  void setVpnPermissionDenied(bool denied) =>
+      proxyState.setVpnPermissionDenied(denied);
+
   /// Updates the exit routing policy, pushes it to the running SOCKS5 proxy,
   /// and persists it to storage.
   void setExitRoute(String route) {
