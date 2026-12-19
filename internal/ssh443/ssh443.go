@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -58,19 +59,19 @@ var errUnauthorized = errors.New("ssh443: relay rejected the credential")
 // relay knows (including a paired app key, store.KindApp; app permissions are
 // enforced inside the SSH session).
 func Dial(ctx context.Context, addr string, signer ssh.Signer) (net.Conn, error) {
-	return dial(ctx, "wss", addr, signer, nil)
+	return dial(ctx, "wss", addr, signer, nil, nil)
 }
 
 // DialWS is Dial over plaintext (ws://), for a local relay or a test where TLS
 // is provided out of band. It never negotiates TLS.
 func DialWS(ctx context.Context, addr string, signer ssh.Signer) (net.Conn, error) {
-	return dial(ctx, "ws", addr, signer, nil)
+	return dial(ctx, "ws", addr, signer, nil, nil)
 }
 
 // DialTLS is Dial with an explicit TLS configuration (a pinned CA, a test
 // certificate). A nil cfg derives a default (ServerName from addr).
 func DialTLS(ctx context.Context, addr string, signer ssh.Signer, cfg *tls.Config) (net.Conn, error) {
-	return dial(ctx, "wss", addr, signer, cfg)
+	return dial(ctx, "wss", addr, signer, cfg, nil)
 }
 
 // withHandshakeTimeout returns a context bounded by handshakeTimeout unless
@@ -84,7 +85,7 @@ func withHandshakeTimeout(ctx context.Context) (context.Context, context.CancelF
 	return context.WithTimeout(ctx, handshakeTimeout)
 }
 
-func dial(ctx context.Context, scheme, addr string, signer ssh.Signer, tlsCfg *tls.Config) (net.Conn, error) {
+func dial(ctx context.Context, scheme, addr string, signer ssh.Signer, tlsCfg *tls.Config, ctrl func(network, address string, c syscall.RawConn) error) (net.Conn, error) {
 	if signer == nil {
 		return nil, errors.New("ssh443: no signer")
 	}
@@ -106,7 +107,7 @@ func dial(ctx context.Context, scheme, addr string, signer ssh.Signer, tlsCfg *t
 		port = defaultPort
 	}
 	targetAddr := net.JoinHostPort(host, port)
-	var d net.Dialer
+	d := net.Dialer{Control: ctrl}
 	proxyURL, err := proxyFromEnv(scheme, targetAddr)
 	if err != nil {
 		return nil, err
@@ -289,15 +290,20 @@ func acceptKey(key string) string {
 // DialURL is Dial for a ws:// or wss:// URL (the form the ProxyCommand bridge
 // and the ssh config use).
 func DialURL(ctx context.Context, raw string, signer ssh.Signer) (net.Conn, error) {
+	return DialURLWithControl(ctx, raw, signer, nil)
+}
+
+// DialURLWithControl is DialURL with an optional net.Dialer.Control hook (e.g.
+// mobile VPN socket protection via Android VpnService.protect or Darwin
+// IP_BOUND_IF) applied to the underlying TCP socket before connect.
+func DialURLWithControl(ctx context.Context, raw string, signer ssh.Signer, ctrl func(network, address string, c syscall.RawConn) error) (net.Conn, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil, err
 	}
 	switch u.Scheme {
-	case "ws":
-		return DialWS(ctx, u.Host, signer)
-	case "wss":
-		return Dial(ctx, u.Host, signer)
+	case "ws", "wss":
+		return dial(ctx, u.Scheme, u.Host, signer, nil, ctrl)
 	default:
 		return nil, fmt.Errorf("ssh443: unsupported scheme %q", u.Scheme)
 	}

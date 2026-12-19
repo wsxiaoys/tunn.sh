@@ -230,8 +230,8 @@ func tunn_socks_stop(cAddr *C.char) {
 
 // tunn_dial_free releases a string returned by tunn_dial_start, tunn_netcheck,
 // tunn_ping, tunn_room_info, tunn_room_watch_start, tunn_relay_exec,
-// tunn_relay_reset, tunn_open_room_agents_blob, tunn_ed25519_generate or any
-// tunn_socks_* call.
+// tunn_relay_reset, tunn_open_room_agents_blob, tunn_ed25519_generate, any
+// tunn_socks_* call, or any tunn_tun_* call.
 //
 //export tunn_dial_free
 func tunn_dial_free(c *C.char) {
@@ -382,8 +382,10 @@ func tunn_ed25519_generate(cRequest *C.char) *C.char {
 // tunn_tun_set_protect_callback registers (or clears with NULL) the process-wide
 // C callback `int (*)(int fd)` used on Android (VpnService.protect(fd)) to
 // exempt outbound sockets from the VPN interface. Returning 0 indicates success;
-// any non-zero value is treated as an error. When unset (NULL), Darwin falls
-// back to the per-instance InterfaceBinder (IP_BOUND_IF / IPV6_BOUND_IF).
+// any non-zero value is treated as an error. The callback is invoked
+// synchronously from arbitrary Go OS threads (so JNI callers must attach/detach
+// the current thread or cache the JavaVM safely). When unset (NULL), Darwin
+// falls back to the per-instance InterfaceBinder (IP_BOUND_IF / IPV6_BOUND_IF).
 //
 //export tunn_tun_set_protect_callback
 func tunn_tun_set_protect_callback(fn C.tunn_protect_fd_fn) {
