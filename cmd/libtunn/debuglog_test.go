@@ -229,3 +229,33 @@ func TestDebugLogJSONAPI(t *testing.T) {
 		t.Fatalf("debugLogConfigure(dir, false) = %v, want ok:true", disableResp)
 	}
 }
+
+func TestDebugLogWriterEnabled(t *testing.T) {
+	t.Cleanup(func() { dial.SetDebug(false) })
+
+	dir := t.TempDir()
+	l := newRollingDebugLog(defaultDebugLogMaxBytes, defaultDebugLogMaxFiles)
+	w := l.writerFor("tun")
+
+	ec, ok := w.(interface{ Enabled() bool })
+	if !ok {
+		t.Fatalf("writerFor(\"tun\") (%T) does not implement Enabled() bool", w)
+	}
+	if ec.Enabled() {
+		t.Fatal("Enabled() = true before configure, want false")
+	}
+
+	if err := l.configure(dir, true); err != nil {
+		t.Fatalf("configure(true): %v", err)
+	}
+	if !ec.Enabled() {
+		t.Fatal("Enabled() = false after configure(true), want true")
+	}
+
+	if err := l.configure(dir, false); err != nil {
+		t.Fatalf("configure(false): %v", err)
+	}
+	if ec.Enabled() {
+		t.Fatal("Enabled() = true after configure(false), want false")
+	}
+}
