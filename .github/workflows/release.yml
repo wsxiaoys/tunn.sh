@@ -7,8 +7,9 @@ name: release
 # image pushed to GHCR as `:latest` (which ships the server binary plus
 # SHA256SUMS, and runs after `clients` so release assets are live before the
 # image referencing their checksums is pushed). (The sideloadable Android APK
-# is built by android.yml alongside the Play bundle and published to the `prod`
-# release.) The image packages the built artifacts (the Dockerfile is
+# is built by android.yml alongside the Play bundle and uploaded as a workflow
+# artifact (`tunn-android.apk`), not published here.) The image packages the
+# built artifacts (the Dockerfile is
 # package-only); it does not rebuild them.
 on:
   workflow_run:
@@ -181,9 +182,9 @@ jobs:
           path: dist
 
       # The release carries the five Go client binaries, not the server (the
-      # sideloadable Android APK is built by android.yml and published to the
-      # `prod` release), so pin a checksum file over exactly those five assets
-      # instead of the eight-binary one.
+      # sideloadable Android APK is built by android.yml and uploaded as a
+      # workflow artifact), so pin a checksum file over exactly those five
+      # assets instead of the eight-binary one.
       - name: checksum the client assets
         run: |
           cd dist
