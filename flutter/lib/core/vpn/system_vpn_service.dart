@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/platform/vpn_bridge.g.dart';
 
 /// Lifecycle status of the OS-level System VPN (iOS NEPacketTunnelProvider /
 /// Android VpnService).
@@ -17,24 +18,16 @@ enum SystemVpnStatus {
   bool get isActive =>
       this == SystemVpnStatus.connecting || this == SystemVpnStatus.connected;
 
-  static SystemVpnStatus fromWire(String? raw) {
-    switch (raw?.trim().toLowerCase()) {
-      case 'disconnected':
-        return SystemVpnStatus.disconnected;
-      case 'connecting':
-      case 'reasserting':
-        return SystemVpnStatus.connecting;
-      case 'connected':
-        return SystemVpnStatus.connected;
-      case 'disconnecting':
-        return SystemVpnStatus.disconnecting;
-      case 'invalid':
-        return SystemVpnStatus.invalid;
-      case 'unavailable':
-        return SystemVpnStatus.unavailable;
-      default:
-        return SystemVpnStatus.disconnected;
-    }
+  static SystemVpnStatus fromBridge(BridgeVpnStatus status) {
+    return switch (status) {
+      BridgeVpnStatus.disconnected => SystemVpnStatus.disconnected,
+      BridgeVpnStatus.connecting ||
+      BridgeVpnStatus.reasserting => SystemVpnStatus.connecting,
+      BridgeVpnStatus.connected => SystemVpnStatus.connected,
+      BridgeVpnStatus.disconnecting => SystemVpnStatus.disconnecting,
+      BridgeVpnStatus.invalid => SystemVpnStatus.invalid,
+      BridgeVpnStatus.unavailable => SystemVpnStatus.unavailable,
+    };
   }
 }
 
@@ -49,21 +42,14 @@ enum SystemVpnInstallResult {
       this == SystemVpnInstallResult.installed ||
       this == SystemVpnInstallResult.alreadyInstalled;
 
-  static SystemVpnInstallResult fromWire(String? raw) {
-    switch (raw?.trim().toLowerCase()) {
-      case 'installed':
-        return SystemVpnInstallResult.installed;
-      case 'already_installed':
-      case 'alreadyinstalled':
-        return SystemVpnInstallResult.alreadyInstalled;
-      case 'denied':
-      case 'permission_denied':
-        return SystemVpnInstallResult.denied;
-      case 'unavailable':
-        return SystemVpnInstallResult.unavailable;
-      default:
-        return SystemVpnInstallResult.unavailable;
-    }
+  static SystemVpnInstallResult fromBridge(BridgeVpnInstallResult result) {
+    return switch (result) {
+      BridgeVpnInstallResult.installed => SystemVpnInstallResult.installed,
+      BridgeVpnInstallResult.alreadyInstalled =>
+        SystemVpnInstallResult.alreadyInstalled,
+      BridgeVpnInstallResult.denied => SystemVpnInstallResult.denied,
+      BridgeVpnInstallResult.unavailable => SystemVpnInstallResult.unavailable,
+    };
   }
 }
 
@@ -96,21 +82,16 @@ class SystemVpnSnapshot {
   final String routePolicy;
   final String? lastError;
 
-  factory SystemVpnSnapshot.fromMap(Map<Object?, Object?>? map) {
-    if (map == null) {
-      return SystemVpnSnapshot.disconnected;
-    }
-    final rawNode = (map['exitNode'] ?? map['node']) as String?;
-    final trimmedNode = rawNode?.trim();
-    final rawError = map['lastError'] as String?;
-    final trimmedError = rawError?.trim();
+  factory SystemVpnSnapshot.fromBridge(BridgeVpnSnapshot snapshot) {
+    final trimmedNode = snapshot.exitNode?.trim();
+    final trimmedError = snapshot.lastError?.trim();
     return SystemVpnSnapshot(
-      status: SystemVpnStatus.fromWire(map['status'] as String?),
-      profileInstalled: map['profileInstalled'] == true,
+      status: SystemVpnStatus.fromBridge(snapshot.status),
+      profileInstalled: snapshot.profileInstalled,
       exitNodeName:
           (trimmedNode == null || trimmedNode.isEmpty) ? null : trimmedNode,
-      exitStatus: (map['exitStatus'] as String?)?.trim() ?? '',
-      routePolicy: (map['routePolicy'] as String?)?.trim() ?? '',
+      exitStatus: snapshot.exitStatus.trim(),
+      routePolicy: snapshot.routePolicy.trim(),
       lastError:
           (trimmedError == null || trimmedError.isEmpty) ? null : trimmedError,
     );
@@ -167,17 +148,24 @@ class SystemVpnStartConfig {
   final String upstreamDns;
   final List<String> rewriteHosts;
 
-  Map<String, Object?> toMap() => <String, Object?>{
-    'relay': relay,
-    'user': user,
-    'keyPEM': keyPem,
-    'hostKeyLine': relayHostKey,
-    'nodes': nodes,
-    'exitNode': exitNode,
-    'routePolicy': routePolicy,
-    'upstreamDNS': upstreamDns,
-    'rewriteHosts': rewriteHosts,
-  };
+  BridgeVpnStartConfig toBridge() => BridgeVpnStartConfig(
+    relay: relay,
+    user: user,
+    keyPem: keyPem,
+    hostKeyLine: relayHostKey,
+    nodes: nodes
+        .map(
+          (node) => BridgeVpnNode(
+            name: node['name'] ?? '',
+            hostKey: node['host_key'] ?? '',
+          ),
+        )
+        .toList(growable: false),
+    exitNode: exitNode,
+    routePolicy: routePolicy,
+    upstreamDns: upstreamDns,
+    rewriteHosts: rewriteHosts,
+  );
 }
 
 /// Platform-agnostic contract for controlling the device-wide System VPN (TUN).
@@ -209,37 +197,63 @@ abstract interface class SystemVpnService {
   /// running tunnel.
   Future<void> setRewriteHosts(List<String> origins);
 
+  /// Configures rolling debug logging in the System VPN tunnel extension (e.g.
+  /// iOS `PacketTunnel`) and returns the shared log directory path when
+  /// available, or `null` on platforms that share the main process logger or
+  /// do not support System VPN.
+  Future<String?> configureTunnelDebugLog({required bool enabled});
+
+  /// Clears rolling debug log files owned by the System VPN tunnel extension.
+  Future<void> clearTunnelDebugLog();
+
   /// Broadcast stream of native VPN status changes (including external
   /// disconnects from OS Settings or preemption by another VPN).
   Stream<SystemVpnSnapshot> get stateStream;
 }
 
-/// Default MethodChannel + EventChannel implementation backed by iOS
-/// `TunnVpnBridge.swift` (`tunn.sh/system_vpn` & `tunn.sh/system_vpn/events`).
+/// Pigeon-backed implementation of [SystemVpnService] targeting
+/// `TunnVpnHostApi` and `TunnVpnFlutterApi` on iOS (`TunnVpnBridge.swift`) and
+/// Android (`TunnVpnBridge.kt`).
 ///
 /// Degrades gracefully on unsupported platforms (e.g. desktop / headless tests)
-/// where `MissingPluginException` is raised.
-class MethodChannelSystemVpnService implements SystemVpnService {
-  MethodChannelSystemVpnService({
-    MethodChannel? methodChannel,
-    EventChannel? eventChannel,
-  }) : _methodChannel = methodChannel ?? const MethodChannel(methodChannelName),
-       _eventChannel = eventChannel ?? const EventChannel(eventChannelName);
+/// where `MissingPluginException` or Pigeon's `channel-error` is raised.
+class PigeonSystemVpnService implements SystemVpnService {
+  PigeonSystemVpnService({
+    TunnVpnHostApi? hostApi,
+    BinaryMessenger? binaryMessenger,
+    String messageChannelSuffix = '',
+  }) : _binaryMessenger = binaryMessenger,
+       _messageChannelSuffix = messageChannelSuffix,
+       _hostApi =
+           hostApi ??
+           TunnVpnHostApi(
+             binaryMessenger: binaryMessenger,
+             messageChannelSuffix: messageChannelSuffix,
+           ) {
+    TunnVpnFlutterApi.setUp(
+      _PigeonVpnFlutterApiHandler(this),
+      binaryMessenger: binaryMessenger,
+      messageChannelSuffix: messageChannelSuffix,
+    );
+  }
 
-  static const String methodChannelName = 'tunn.sh/system_vpn';
-  static const String eventChannelName = 'tunn.sh/system_vpn/events';
+  final BinaryMessenger? _binaryMessenger;
+  final String _messageChannelSuffix;
+  final TunnVpnHostApi _hostApi;
+  final StreamController<SystemVpnSnapshot> _stateController =
+      StreamController<SystemVpnSnapshot>.broadcast();
+  bool _disposed = false;
 
-  final MethodChannel _methodChannel;
-  final EventChannel _eventChannel;
-  Stream<SystemVpnSnapshot>? _stateStream;
+  void _handleStateChanged(BridgeVpnSnapshot snapshot) {
+    if (_disposed || _stateController.isClosed) return;
+    _stateController.add(SystemVpnSnapshot.fromBridge(snapshot));
+  }
 
   @override
   Future<SystemVpnSnapshot> getState() async {
     try {
-      final result = await _methodChannel.invokeMapMethod<Object?, Object?>(
-        'getState',
-      );
-      return SystemVpnSnapshot.fromMap(result);
+      final result = await _hostApi.getState();
+      return SystemVpnSnapshot.fromBridge(result);
     } on MissingPluginException {
       return SystemVpnSnapshot.unavailable;
     } on UnsupportedError {
@@ -252,14 +266,8 @@ class MethodChannelSystemVpnService implements SystemVpnService {
   @override
   Future<SystemVpnInstallResult> installProfile() async {
     try {
-      final raw = await _methodChannel.invokeMethod<Object?>('installProfile');
-      if (raw is String) {
-        return SystemVpnInstallResult.fromWire(raw);
-      }
-      if (raw is Map) {
-        return SystemVpnInstallResult.fromWire(raw['result'] as String?);
-      }
-      return SystemVpnInstallResult.unavailable;
+      final result = await _hostApi.installProfile();
+      return SystemVpnInstallResult.fromBridge(result);
     } on MissingPluginException {
       return SystemVpnInstallResult.unavailable;
     } on UnsupportedError {
@@ -269,7 +277,7 @@ class MethodChannelSystemVpnService implements SystemVpnService {
       if (code == 'denied' || code == 'permission_denied') {
         return SystemVpnInstallResult.denied;
       }
-      if (code == 'unavailable') {
+      if (code == 'unavailable' || code == 'channel-error') {
         return SystemVpnInstallResult.unavailable;
       }
       throw AppFailure(
@@ -282,16 +290,16 @@ class MethodChannelSystemVpnService implements SystemVpnService {
   @override
   Future<SystemVpnSnapshot> start(SystemVpnStartConfig config) async {
     try {
-      final result = await _methodChannel.invokeMapMethod<Object?, Object?>(
-        'start',
-        config.toMap(),
-      );
-      return SystemVpnSnapshot.fromMap(result);
+      final result = await _hostApi.start(config.toBridge());
+      return SystemVpnSnapshot.fromBridge(result);
     } on MissingPluginException {
       throw const AppFailure('System VPN is not available on this platform.');
     } on UnsupportedError {
       throw const AppFailure('System VPN is not available on this platform.');
     } on PlatformException catch (error) {
+      if (error.code == 'channel-error') {
+        throw const AppFailure('System VPN is not available on this platform.');
+      }
       throw AppFailure(
         error.message ?? 'System VPN failed to start.',
         error.message ?? error.code,
@@ -302,7 +310,7 @@ class MethodChannelSystemVpnService implements SystemVpnService {
   @override
   Future<void> stop() async {
     try {
-      await _methodChannel.invokeMethod<void>('stop');
+      await _hostApi.stop();
     } on MissingPluginException {
       // Unsupported platform; no-op.
     } on UnsupportedError {
@@ -315,10 +323,15 @@ class MethodChannelSystemVpnService implements SystemVpnService {
   @override
   Future<void> updateNodes(List<Map<String, String>> nodes) async {
     try {
-      await _methodChannel.invokeMethod<void>(
-        'updateNodes',
-        <String, Object?>{'nodes': nodes},
-      );
+      final bridgeNodes = nodes
+          .map(
+            (node) => BridgeVpnNode(
+              name: node['name'] ?? '',
+              hostKey: node['host_key'] ?? '',
+            ),
+          )
+          .toList(growable: false);
+      await _hostApi.updateNodes(bridgeNodes);
     } on MissingPluginException {
       // Unsupported platform; no-op.
     } on UnsupportedError {
@@ -331,16 +344,16 @@ class MethodChannelSystemVpnService implements SystemVpnService {
   @override
   Future<SystemVpnSnapshot> setExit(String nodeName) async {
     try {
-      final result = await _methodChannel.invokeMapMethod<Object?, Object?>(
-        'setExit',
-        <String, Object?>{'node': nodeName},
-      );
-      return SystemVpnSnapshot.fromMap(result);
+      final result = await _hostApi.setExit(nodeName);
+      return SystemVpnSnapshot.fromBridge(result);
     } on MissingPluginException {
       throw const AppFailure('System VPN is not available on this platform.');
     } on UnsupportedError {
       throw const AppFailure('System VPN is not available on this platform.');
     } on PlatformException catch (error) {
+      if (error.code == 'channel-error') {
+        throw const AppFailure('System VPN is not available on this platform.');
+      }
       throw AppFailure(
         error.message ?? 'System VPN exit switch failed.',
         error.message ?? error.code,
@@ -351,10 +364,7 @@ class MethodChannelSystemVpnService implements SystemVpnService {
   @override
   Future<void> setRoutePolicy(String policy) async {
     try {
-      await _methodChannel.invokeMethod<void>(
-        'setRoutePolicy',
-        <String, Object?>{'policy': policy},
-      );
+      await _hostApi.setRoutePolicy(policy);
     } on MissingPluginException {
       // Unsupported platform; no-op.
     } on UnsupportedError {
@@ -364,15 +374,10 @@ class MethodChannelSystemVpnService implements SystemVpnService {
     }
   }
 
-  /// Configures rolling debug logging in the System VPN tunnel extension (e.g.
-  /// iOS `PacketTunnel`) and returns the shared log directory path when
-  /// available, or `null` on unsupported platforms.
+  @override
   Future<String?> configureTunnelDebugLog({required bool enabled}) async {
     try {
-      final path = await _methodChannel.invokeMethod<String?>(
-        'configureDebugLog',
-        <String, Object?>{'enabled': enabled},
-      );
+      final path = await _hostApi.configureDebugLog(enabled);
       final trimmed = path?.trim();
       return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
     } on MissingPluginException {
@@ -384,10 +389,10 @@ class MethodChannelSystemVpnService implements SystemVpnService {
     }
   }
 
-  /// Clears rolling debug log files owned by the System VPN tunnel extension.
+  @override
   Future<void> clearTunnelDebugLog() async {
     try {
-      await _methodChannel.invokeMethod<void>('clearDebugLog');
+      await _hostApi.clearDebugLog();
     } on MissingPluginException {
       // Unsupported platform; no-op.
     } on UnsupportedError {
@@ -400,10 +405,7 @@ class MethodChannelSystemVpnService implements SystemVpnService {
   @override
   Future<void> setRewriteHosts(List<String> origins) async {
     try {
-      await _methodChannel.invokeMethod<void>(
-        'setRewriteHosts',
-        <String, Object?>{'origins': origins},
-      );
+      await _hostApi.setRewriteHosts(origins);
     } on MissingPluginException {
       // Unsupported platform; no-op.
     } on UnsupportedError {
@@ -414,41 +416,27 @@ class MethodChannelSystemVpnService implements SystemVpnService {
   }
 
   @override
-  Stream<SystemVpnSnapshot> get stateStream {
-    return _stateStream ??= _createSafeStateStream();
-  }
+  Stream<SystemVpnSnapshot> get stateStream => _stateController.stream;
 
-  Stream<SystemVpnSnapshot> _createSafeStateStream() {
-    late StreamController<SystemVpnSnapshot> controller;
-    StreamSubscription<dynamic>? sub;
-    controller = StreamController<SystemVpnSnapshot>.broadcast(
-      onListen: () {
-        try {
-          sub = _eventChannel.receiveBroadcastStream().listen(
-            (event) {
-              if (event is Map) {
-                controller.add(SystemVpnSnapshot.fromMap(event));
-              }
-            },
-            onError: (Object error, StackTrace stackTrace) {
-              if (error is MissingPluginException ||
-                  error is UnsupportedError) {
-                // Gracefully treat as unavailable on unsupported platforms.
-                return;
-              }
-            },
-          );
-        } on MissingPluginException {
-          // Unsupported platform; leave stream quiet.
-        } on UnsupportedError {
-          // Unsupported platform; leave stream quiet.
-        }
-      },
-      onCancel: () {
-        unawaited(sub?.cancel());
-        sub = null;
-      },
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    TunnVpnFlutterApi.setUp(
+      null,
+      binaryMessenger: _binaryMessenger,
+      messageChannelSuffix: _messageChannelSuffix,
     );
-    return controller.stream;
+    unawaited(_stateController.close());
+  }
+}
+
+class _PigeonVpnFlutterApiHandler implements TunnVpnFlutterApi {
+  _PigeonVpnFlutterApiHandler(this._service);
+
+  final PigeonSystemVpnService _service;
+
+  @override
+  void onStateChanged(BridgeVpnSnapshot snapshot) {
+    _service._handleStateChanged(snapshot);
   }
 }

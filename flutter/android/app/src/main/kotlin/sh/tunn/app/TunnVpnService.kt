@@ -21,13 +21,22 @@ import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
-internal enum class TunnVpnStatus(val wire: String) {
-    DISCONNECTED("disconnected"),
-    CONNECTING("connecting"),
-    CONNECTED("connected"),
-    DISCONNECTING("disconnecting"),
-    INVALID("invalid"),
-    UNAVAILABLE("unavailable"),
+internal enum class TunnVpnStatus {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    DISCONNECTING,
+    INVALID,
+    UNAVAILABLE;
+
+    fun toBridge(): BridgeVpnStatus = when (this) {
+        DISCONNECTED -> BridgeVpnStatus.DISCONNECTED
+        CONNECTING -> BridgeVpnStatus.CONNECTING
+        CONNECTED -> BridgeVpnStatus.CONNECTED
+        DISCONNECTING -> BridgeVpnStatus.DISCONNECTING
+        INVALID -> BridgeVpnStatus.INVALID
+        UNAVAILABLE -> BridgeVpnStatus.UNAVAILABLE
+    }
 }
 
 internal data class TunnVpnSnapshot(
@@ -38,20 +47,14 @@ internal data class TunnVpnSnapshot(
     val routePolicy: String = "",
     val lastError: String? = null,
 ) {
-    fun toMap(): Map<String, Any> {
-        val map = LinkedHashMap<String, Any>(6)
-        map["status"] = status.wire
-        map["profileInstalled"] = profileInstalled
-        map["exitStatus"] = exitStatus
-        map["routePolicy"] = routePolicy
-        if (!exitNode.isNullOrEmpty()) {
-            map["exitNode"] = exitNode
-        }
-        if (!lastError.isNullOrEmpty()) {
-            map["lastError"] = lastError
-        }
-        return map
-    }
+    fun toBridge(): BridgeVpnSnapshot = BridgeVpnSnapshot(
+        status = status.toBridge(),
+        profileInstalled = profileInstalled,
+        exitNode = exitNode?.takeIf { it.isNotEmpty() },
+        exitStatus = exitStatus,
+        routePolicy = routePolicy,
+        lastError = lastError?.takeIf { it.isNotEmpty() },
+    )
 }
 
 internal data class TunnVpnStartParams(
@@ -66,52 +69,35 @@ internal data class TunnVpnStartParams(
     val rewriteHostsJSON: String = "[]",
 ) {
     companion object {
-        fun fromMap(raw: Map<*, *>?): TunnVpnStartParams? {
-            if (raw == null) return null
-            val relay = (raw["relay"] as? String).orEmpty()
-            val user = (raw["user"] as? String)?.takeIf { it.isNotEmpty() } ?: "tunn.sh"
-            val keyPEM = (raw["keyPEM"] as? String).orEmpty()
-            val hostKeyLine = (raw["hostKeyLine"] as? String).orEmpty()
-            val nodesJSON = encodeNodesJson(raw["nodes"])
-            val exitNode = (raw["exitNode"] as? String).orEmpty()
-            val routePolicy = (raw["routePolicy"] as? String).orEmpty()
-            val upstreamDNS = (raw["upstreamDNS"] as? String).orEmpty()
-            val rewriteHostsJSON = encodeStringListJson(raw["rewriteHosts"])
+        fun fromBridge(config: BridgeVpnStartConfig): TunnVpnStartParams {
+            val user = config.user.takeIf { it.isNotEmpty() } ?: "tunn.sh"
             return TunnVpnStartParams(
-                relay = relay,
+                relay = config.relay,
                 user = user,
-                keyPEM = keyPEM,
-                hostKeyLine = hostKeyLine,
-                nodesJSON = nodesJSON,
-                exitNode = exitNode,
-                routePolicy = routePolicy,
-                upstreamDNS = upstreamDNS,
-                rewriteHostsJSON = rewriteHostsJSON,
+                keyPEM = config.keyPem,
+                hostKeyLine = config.hostKeyLine,
+                nodesJSON = encodeNodesJson(config.nodes),
+                exitNode = config.exitNode,
+                routePolicy = config.routePolicy,
+                upstreamDNS = config.upstreamDns,
+                rewriteHostsJSON = encodeStringListJson(config.rewriteHosts),
             )
         }
 
-        fun encodeStringListJson(raw: Any?): String {
-            val list = raw as? List<*> ?: return "[]"
+        fun encodeStringListJson(list: List<String>): String {
             val array = JSONArray()
             for (item in list) {
-                val str = item as? String ?: continue
-                array.put(str)
+                array.put(item)
             }
             return array.toString()
         }
 
-        fun encodeNodesJson(raw: Any?): String {
-            val list = raw as? List<*> ?: return "[]"
+        fun encodeNodesJson(nodes: List<BridgeVpnNode>): String {
             val array = JSONArray()
-            for (item in list) {
-                val map = item as? Map<*, *> ?: continue
+            for (node in nodes) {
                 val obj = JSONObject()
-                for ((k, v) in map) {
-                    val key = k as? String ?: continue
-                    if (v != null) {
-                        obj.put(key, v)
-                    }
-                }
+                obj.put("name", node.name)
+                obj.put("host_key", node.hostKey)
                 array.put(obj)
             }
             return array.toString()

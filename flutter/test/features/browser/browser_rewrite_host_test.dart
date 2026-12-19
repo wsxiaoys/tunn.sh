@@ -518,5 +518,12 @@ class _RewriteFakeSystemVpnService implements SystemVpnService {
   }
 
   @override
+  Future<String?> configureTunnelDebugLog({required bool enabled}) async =>
+      null;
+
+  @override
+  Future<void> clearTunnelDebugLog() async {}
+
+  @override
   Stream<SystemVpnSnapshot> get stateStream => _controller.stream;
 }
