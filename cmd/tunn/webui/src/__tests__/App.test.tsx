@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import type { ExitStatus, RewritePrompt, StatusReport } from "../api";
+import { formatDirectLine, formatSince } from "../utils";
 
 class MockEventSource {
   static instances: MockEventSource[] = [];
@@ -197,14 +198,19 @@ describe("tunn up React panel", () => {
       screen.getByRole("button", { name: "Show less" }),
     ).toBeInTheDocument();
 
-    // Device + Node Daemon cards
+    // Device card is visible on default Device tab; Node card is hidden until switched
+    expect(screen.getByRole("tab", { name: "Device" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByRole("tab", { name: "Node" })).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
     expect(screen.getByText("Running")).toBeInTheDocument();
     expect(screen.getByText("Enabled")).toBeInTheDocument();
-    expect(screen.getByText("Online")).toBeInTheDocument();
-    expect(screen.getByText("pid 1234")).toBeInTheDocument();
-    expect(screen.getByText("devbox")).toBeInTheDocument();
-    expect(screen.getByText("myroom")).toBeInTheDocument();
-    expect(screen.getByText("quic")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Node" })).not.toBeInTheDocument();
+    expect(screen.queryByText("devbox")).not.toBeInTheDocument();
 
     // Rewrite rows: recent origin with HTTP 403 pill & override badge, extra sorted origin
     expect(within(proxyCard).getByText("vite.tunn:5173")).toBeInTheDocument();
@@ -217,6 +223,22 @@ describe("tunn up React panel", () => {
         name: "Rewrite Host for vite.tunn:5173",
       }),
     ).toHaveAttribute("aria-checked", "true");
+
+    // Switch to Node tab
+    fireEvent.click(screen.getByRole("tab", { name: "Node" }));
+    expect(screen.getByRole("tab", { name: "Node" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByRole("heading", { name: "Node" })).toBeInTheDocument();
+    expect(screen.getByText("Online")).toBeInTheDocument();
+    expect(screen.getByText("pid 1234")).toBeInTheDocument();
+    expect(screen.getByText("devbox")).toBeInTheDocument();
+    expect(screen.getByText("myroom")).toBeInTheDocument();
+    expect(screen.getByText("quic")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Proxy" }),
+    ).not.toBeInTheDocument();
   });
 
   it("toggles web proxy via POST /v1/web, refetches status, and displays errors on failure", async () => {
@@ -653,5 +675,231 @@ describe("tunn up React panel", () => {
     });
     expect(copyButtons[0]).toHaveTextContent("Copy");
     expect(copyButtons[0]).not.toHaveClass("is-copied");
+  });
+
+  it("syncs active tab with URL hash and handles hashchange", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") return jsonResponse(makeStatus());
+        if (url.startsWith("/v1/exit")) return jsonResponse(makeExit());
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    // Start directly on #node
+    window.history.replaceState({}, "", "/#node");
+    const { unmount } = render(<App />);
+
+    expect(await screen.findByText("devbox")).toBeInTheDocument();
+    const tablist = screen.getByRole("tablist", { name: "Panel sections" });
+    const deviceTab = within(tablist).getByRole("tab", { name: "Device" });
+    const nodeTab = within(tablist).getByRole("tab", { name: "Node" });
+
+    expect(nodeTab).toHaveAttribute("aria-selected", "true");
+    expect(nodeTab).toHaveAttribute("aria-controls", "panel-node");
+    expect(deviceTab).toHaveAttribute("aria-selected", "false");
+    expect(deviceTab).toHaveAttribute("aria-controls", "panel-device");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute(
+      "aria-labelledby",
+      "tab-node",
+    );
+
+    // Clicking Device updates hash to #device
+    fireEvent.click(deviceTab);
+    expect(window.location.hash).toBe("#device");
+    expect(deviceTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("region", { name: "Proxy" })).toBeInTheDocument();
+
+    // External hashchange back to #node
+    act(() => {
+      window.location.hash = "#node";
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    expect(nodeTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("devbox")).toBeInTheDocument();
+    unmount();
+
+    // Unknown hash defaults to Device tab
+    window.history.replaceState({}, "", "/#unknown");
+    render(<App />);
+    expect(await screen.findByText("127.0.0.1:22879")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Device" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("renders all Node tab fields for connected, reconnecting, and stopped states", async () => {
+    const sinceISO = "2026-04-01T10:30:00Z";
+    const connectedStatus = makeStatus({
+      status: {
+        running: true,
+        pid: 4242,
+        state: "connected",
+        node: "workstation-a",
+        room: "example-room",
+        relay: "tunn.sh",
+        transport: ":443",
+        nat: "cone",
+        direct_port: 54321,
+        candidates: 3,
+        shell: "/bin/zsh",
+        since: sinceISO,
+        mode: "launchd",
+        unit_path: "/Users/alice/Library/LaunchAgents/sh.tunn.node.plist",
+        binary: "/Users/alice/.local/bin/tunn",
+        state_dir: "/Users/alice/.local/state/tunn",
+        log_path: "/Users/alice/.local/state/tunn/node.log",
+      },
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") return jsonResponse(connectedStatus);
+        if (url.startsWith("/v1/exit"))
+          return jsonResponse(connectedStatus.device.exit);
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    window.history.replaceState({}, "", "/#node");
+    const { unmount } = render(<App />);
+
+    expect(await screen.findByText("workstation-a")).toBeInTheDocument();
+    expect(screen.getByText("Connected")).toHaveClass("pill-ok");
+    expect(screen.getByText("pid 4242")).toBeInTheDocument();
+    expect(screen.getByText("example-room")).toBeInTheDocument();
+    expect(screen.getByText(":443")).toBeInTheDocument();
+    expect(
+      screen.getByText("cone · udp :54321 (3 candidates)"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("/bin/zsh")).toBeInTheDocument();
+    expect(screen.getByTitle(sinceISO)).toBeInTheDocument();
+    expect(screen.getByText("~/.local/bin/tunn")).toBeInTheDocument();
+    expect(screen.getByText("~/.local/state/tunn")).toBeInTheDocument();
+    expect(screen.getByText("~/.local/state/tunn/node.log")).toBeInTheDocument();
+    expect(document.getElementById("tab-node-dot")).toHaveClass("ok");
+    unmount();
+
+    // Reconnecting state with last_error & retry_in
+    const reconnectingStatus = makeStatus({
+      status: {
+        running: true,
+        pid: 4242,
+        state: "reconnecting",
+        last_error: "dial tcp: connection refused",
+        retry_in: "8s",
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") return jsonResponse(reconnectingStatus);
+        if (url.startsWith("/v1/exit"))
+          return jsonResponse(reconnectingStatus.device.exit);
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    const { unmount: unmount2 } = render(<App />);
+    expect(await screen.findByText("Reconnecting")).toHaveClass("pill-warn");
+    expect(screen.getByText("retry in 8s")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "dial tcp: connection refused",
+    );
+    expect(document.getElementById("tab-node-dot")).toHaveClass("warn");
+    unmount2();
+
+    // Stopped state
+    const stoppedStatus = makeStatus({
+      status: {
+        running: false,
+        pid: 0,
+        state: "",
+        node: "",
+        room: "",
+        relay: "",
+        transport: "",
+        nat: "",
+        direct_port: 0,
+        candidates: 0,
+        shell: "",
+        since: "",
+        last_error: "",
+        retry_in: "",
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") return jsonResponse(stoppedStatus);
+        if (url.startsWith("/v1/exit"))
+          return jsonResponse(stoppedStatus.device.exit);
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    expect(await screen.findByText("Stopped")).toHaveClass("pill-muted");
+    expect(screen.queryByText("Direct")).not.toBeInTheDocument();
+    expect(screen.queryByText("Shell")).not.toBeInTheDocument();
+    expect(screen.queryByText("Since")).not.toBeInTheDocument();
+    expect(document.getElementById("tab-node-dot")).not.toHaveClass("ok");
+    expect(document.getElementById("tab-node-dot")).not.toHaveClass("warn");
+  });
+
+  it("supports keyboard navigation (Arrow/Home/End) across tabs", async () => {
+    const status = makeStatus();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") return jsonResponse(status);
+        if (url.startsWith("/v1/exit")) return jsonResponse(status.device.exit);
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    expect(await screen.findByText("127.0.0.1:22879")).toBeInTheDocument();
+
+    const deviceTab = screen.getByRole("tab", { name: "Device" });
+    const nodeTab = screen.getByRole("tab", { name: "Node" });
+
+    deviceTab.focus();
+    fireEvent.keyDown(deviceTab, { key: "ArrowRight" });
+    expect(nodeTab).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(nodeTab);
+
+    fireEvent.keyDown(nodeTab, { key: "Home" });
+    expect(deviceTab).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(deviceTab);
+
+    fireEvent.keyDown(deviceTab, { key: "End" });
+    expect(nodeTab).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(nodeTab);
+
+    fireEvent.keyDown(nodeTab, { key: "ArrowLeft" });
+    expect(deviceTab).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(deviceTab);
+  });
+
+  it("formats direct path and since timestamps for edge cases", () => {
+    expect(formatDirectLine("", 0, 0)).toBe("");
+    expect(formatDirectLine("", 0, 3)).toBe("3 candidates");
+    expect(formatDirectLine("", 54321, 0)).toBe("udp :54321");
+    expect(formatDirectLine("cone", 0, 1)).toBe("cone (1 candidates)");
+    expect(formatDirectLine("symmetric", 40000, 2)).toBe(
+      "symmetric · udp :40000 (2 candidates)",
+    );
+    expect(formatSince("")).toBe("");
+    expect(formatSince("not-a-date")).toBe("not-a-date");
+    expect(formatSince("2026-04-01T10:30:00Z")).not.toBe("");
   });
 });

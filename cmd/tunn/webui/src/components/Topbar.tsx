@@ -1,12 +1,27 @@
+import type { KeyboardEvent } from "react";
 import type { ConnectionState } from "../store";
+
+export type PanelTab = "device" | "node";
 
 export interface TopbarProps {
   connection: ConnectionState;
   listen?: string;
+  activeTab: PanelTab;
+  nodeDotClass: string;
+  onSelectTab: (tab: PanelTab) => void;
+  onTabKeyDown: (e: KeyboardEvent<HTMLButtonElement>) => void;
   onRefresh: () => void;
 }
 
-export function Topbar({ connection, listen, onRefresh }: TopbarProps) {
+export function Topbar({
+  connection,
+  listen,
+  activeTab,
+  nodeDotClass,
+  onSelectTab,
+  onTabKeyDown,
+  onRefresh,
+}: TopbarProps) {
   const dotClass =
     connection === "ok"
       ? "dot ok"
@@ -15,12 +30,12 @@ export function Topbar({ connection, listen, onRefresh }: TopbarProps) {
         : "dot";
 
   let endpointText = "connecting…";
-  let endpointTitle = "Local device panel endpoint";
+  let endpointTitle = "Local panel endpoint";
   let endpointClass = "endpoint-pill";
 
   if (connection === "ok") {
     endpointText = listen || "local";
-    endpointTitle = listen ? `http://${listen}` : "Local device panel";
+    endpointTitle = listen ? `http://${listen}` : "Local panel";
   } else if (connection === "error") {
     endpointText = "disconnected";
     endpointClass = "endpoint-pill is-disconnected";
@@ -38,7 +53,39 @@ export function Topbar({ connection, listen, onRefresh }: TopbarProps) {
           <span className="sep" aria-hidden="true">
             /
           </span>
-          <span className="subtitle">device panel</span>
+          <div className="tab-bar" role="tablist" aria-label="Panel sections">
+            <button
+              id="tab-device"
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={activeTab === "device"}
+              aria-controls="panel-device"
+              tabIndex={activeTab === "device" ? 0 : -1}
+              onClick={() => onSelectTab("device")}
+              onKeyDown={onTabKeyDown}
+            >
+              Device
+            </button>
+            <button
+              id="tab-node"
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={activeTab === "node"}
+              aria-controls="panel-node"
+              tabIndex={activeTab === "node" ? 0 : -1}
+              onClick={() => onSelectTab("node")}
+              onKeyDown={onTabKeyDown}
+            >
+              <span
+                className={nodeDotClass}
+                id="tab-node-dot"
+                aria-hidden="true"
+              />
+              Node
+            </button>
+          </div>
         </div>
         <div className="topbar-right">
           <span

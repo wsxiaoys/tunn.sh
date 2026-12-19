@@ -65,3 +65,31 @@ export function formatExitNodeOption(n: {
   }
   return `${n.name} (${parts.join(", ")})`;
 }
+
+export function formatDirectLine(
+  nat?: string,
+  directPort?: number,
+  candidates?: number,
+): string {
+  const parts: string[] = [];
+  if (nat) {
+    parts.push(nat);
+  }
+  if (directPort) {
+    parts.push(`udp :${directPort}`);
+  }
+  let line = parts.join(" · ");
+  if (candidates && candidates > 0) {
+    line = line
+      ? `${line} (${candidates} candidates)`
+      : `${candidates} candidates`;
+  }
+  return line;
+}
+
+export function formatSince(raw?: string): string {
+  if (!raw) return "";
+  const ms = Date.parse(raw);
+  if (Number.isNaN(ms)) return raw;
+  return new Date(ms).toLocaleString();
+}
