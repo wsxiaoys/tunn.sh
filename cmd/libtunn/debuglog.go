@@ -223,6 +223,10 @@ type debugLogWriter struct {
 	target string
 }
 
+func (w *debugLogWriter) Enabled() bool {
+	return w.log.enabledFlag.Load()
+}
+
 func (w *debugLogWriter) Write(p []byte) (int, error) {
 	if !w.log.enabledFlag.Load() || len(p) == 0 {
 		return len(p), nil

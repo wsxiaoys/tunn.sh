@@ -111,6 +111,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private let workQueue = DispatchQueue(label: "sh.tunn.packet-tunnel.work")
   private var pathMonitor: NWPathMonitor?
   private var memLogTimer: DispatchSourceTimer?
+  private var debugLogEnabled: Bool = false
   private var tunID: String?
   private var activeLaunchID: String?
   private var lastBoundInterfaceIndex: UInt32 = 0
@@ -225,7 +226,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           _ = consumeCString(c_tunn_tun_set_default_interface(id, initialIfIndex))
         }
         self.startPathMonitor()
-        self.startMemLogTimer()
+        self.syncMemLogTimer()
 
         let trimmedExit = config.exitNode.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedExit.isEmpty {
@@ -523,6 +524,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   // MARK: - Memory watermark logging
 
+  private func syncMemLogTimer() {
+    if debugLogEnabled && tunID != nil {
+      if memLogTimer == nil {
+        startMemLogTimer()
+      }
+    } else {
+      stopMemLogTimer()
+    }
+  }
+
   private func startMemLogTimer() {
     stopMemLogTimer()
     let timer = DispatchSource.makeTimerSource(queue: workQueue)
@@ -532,7 +543,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       leeway: .seconds(5)
     )
     timer.setEventHandler { [weak self] in
-      guard self?.tunID != nil else {
+      guard let self = self, self.debugLogEnabled, self.tunID != nil else {
         return
       }
       TunnVpnShared.appendDebugLog("mem \(Self.formatMemorySummary())")
@@ -584,11 +595,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   // MARK: - Helpers
 
   private func configureDebugLog(enabled: Bool) {
+    debugLogEnabled = enabled
     if enabled, let dirPath = TunnVpnShared.debugLogDirURL?.path, !dirPath.isEmpty {
       _ = consumeCString(c_tunn_debug_log_configure(dirPath, 1))
     } else {
       _ = consumeCString(c_tunn_debug_log_configure("", 0))
     }
+    syncMemLogTimer()
   }
 
   private static func describeStopReason(_ reason: NEProviderStopReason) -> String {

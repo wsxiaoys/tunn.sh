@@ -197,3 +197,84 @@ func TestSessionDisabledPeriodicMemLogStillLogsOnClose(t *testing.T) {
 		t.Errorf("mem log line %q does not match expected format", lines[0])
 	}
 }
+
+type toggleLogWriter struct {
+	enabled atomic.Bool
+	buf     syncBuffer
+}
+
+func (w *toggleLogWriter) Enabled() bool {
+	return w.enabled.Load()
+}
+
+func (w *toggleLogWriter) Write(p []byte) (int, error) {
+	return w.buf.Write(p)
+}
+
+func TestSessionMemLogRespectsEnabledWriter(t *testing.T) {
+	// 1. Disabled for entire lifetime: no periodic or Close watermark logs.
+	disabledLog := &toggleLogWriter{}
+	sess1, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		MemLogInterval: 20 * time.Millisecond,
+		Log:            disabledLog,
+		ExitDialFactory: func(exitdial.DialerConfig) exit.DialFunc {
+			return func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+				return exit.DialResult{}, errors.New("unused")
+			}
+		},
+		NodeDialFactory: func(exitdial.DialerConfig) exitdial.NodeDialer {
+			return stubNodeDialer{}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start(disabled): %v", err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	sess1.Close()
+	if got := memLogLines(disabledLog.buf.String()); len(got) != 0 {
+		t.Fatalf("expected 0 mem log lines while disabled, got %d: %v", len(got), got)
+	}
+
+	// 2. Starts disabled, then enabled dynamically: emits periodic and Close watermarks.
+	toggleLog := &toggleLogWriter{}
+	sess2, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		MemLogInterval: 20 * time.Millisecond,
+		Log:            toggleLog,
+		ExitDialFactory: func(exitdial.DialerConfig) exit.DialFunc {
+			return func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+				return exit.DialResult{}, errors.New("unused")
+			}
+		},
+		NodeDialFactory: func(exitdial.DialerConfig) exitdial.NodeDialer {
+			return stubNodeDialer{}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start(toggle): %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := memLogLines(toggleLog.buf.String()); len(got) != 0 {
+		sess2.Close()
+		t.Fatalf("expected 0 mem log lines before enabling, got %d: %v", len(got), got)
+	}
+
+	toggleLog.enabled.Store(true)
+	deadline := time.Now().Add(2 * time.Second)
+	for len(memLogLines(toggleLog.buf.String())) == 0 {
+		if time.Now().After(deadline) {
+			sess2.Close()
+			t.Fatalf("timed out waiting for mem log after enabling; log:\n%s", toggleLog.buf.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	beforeClose := len(memLogLines(toggleLog.buf.String()))
+	sess2.Close()
+	afterClose := memLogLines(toggleLog.buf.String())
+	if len(afterClose) <= beforeClose {
+		t.Fatalf("expected final mem log line on Close after enabling: before=%d after=%d", beforeClose, len(afterClose))
+	}
+}
