@@ -234,6 +234,8 @@ class DebugLogStore extends ChangeNotifier {
     ('debug.log', 'tun.log'),
     ('debug.1.log', 'tun.1.log'),
     ('debug.2.log', 'tun.2.log'),
+    ('ext.log', 'tun-ext.log'),
+    ('ext.1.log', 'tun-ext.1.log'),
   ];
 
   /// Default directory for rotated debug logs, matching [FileKvStore]'s base
@@ -410,7 +412,10 @@ class DebugLogStore extends ChangeNotifier {
       if (clearExtra != null) {
         unawaited(_clearExtraLog(clearExtra, extraDir));
       } else if (extraDir != null && extraDir.isNotEmpty) {
-        _deleteLogFilesInDir(extraDir);
+        _deleteLogFilesInDir(
+          extraDir,
+          _extraLogFileNames.map((entry) => entry.$1),
+        );
       }
       _files.clear();
       _notify();
@@ -430,13 +435,19 @@ class DebugLogStore extends ChangeNotifier {
     } catch (_) {
       // Fallback: remove files directly if the native bridge failed.
       if (extraDir != null && extraDir.isNotEmpty) {
-        _deleteLogFilesInDir(extraDir);
+        _deleteLogFilesInDir(
+          extraDir,
+          _extraLogFileNames.map((entry) => entry.$1),
+        );
       }
     }
   }
 
-  void _deleteLogFilesInDir(String dir) {
-    for (final name in _logFileNames) {
+  void _deleteLogFilesInDir(
+    String dir, [
+    Iterable<String> fileNames = _logFileNames,
+  ]) {
+    for (final name in fileNames) {
       final file = File('$dir${Platform.pathSeparator}$name');
       try {
         if (file.existsSync()) {

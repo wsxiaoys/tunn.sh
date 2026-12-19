@@ -83,6 +83,9 @@
 		78F7001A2EC4000100C636F1 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 78F700082EC4000100C636F1 /* NetworkExtension.framework */; };
 		78F700822EC4000100C636F1 /* TunnVpnShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700812EC4000100C636F1 /* TunnVpnShared.swift */; };
 		78F700832EC4000100C636F1 /* TunnVpnShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700812EC4000100C636F1 /* TunnVpnShared.swift */; };
+		78F700842EC4000100C636F1 /* TunnVpnShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700812EC4000100C636F1 /* TunnVpnShared.swift */; };
+		78F700852EC4000100C636F1 /* TunnVpnBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700022EC4000100C636F1 /* TunnVpnBridge.swift */; };
+		78F700922EC4000100C636F1 /* TunnVpnTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700912EC4000100C636F1 /* TunnVpnTests.swift */; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
@@ -226,6 +229,7 @@
 		78F700062EC4000100C636F1 /* PacketTunnel.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PacketTunnel.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		78F700082EC4000100C636F1 /* NetworkExtension.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = NetworkExtension.framework; path = System/Library/Frameworks/NetworkExtension.framework; sourceTree = SDKROOT; };
 		78F700812EC4000100C636F1 /* TunnVpnShared.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnVpnShared.swift; sourceTree = "<group>"; };
+		78F700912EC4000100C636F1 /* TunnVpnTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnVpnTests.swift; sourceTree = "<group>"; };
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
 		9740EEB31CF90195004384FC /* Generated.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Generated.xcconfig; path = Flutter/Generated.xcconfig; sourceTree = "<group>"; };
@@ -290,6 +294,7 @@
 				78F500912EC4000100C636F1 /* ShareStagingTests.swift */,
 				78F600052EC4000100C636F1 /* TunnBrowserViewPoolTests.swift */,
 				78F600062EC4000100C636F1 /* TunnBrowserPoliciesTests.swift */,
+				78F700912EC4000100C636F1 /* TunnVpnTests.swift */,
 			);
 			path = RunnerTests;
 			sourceTree = "<group>";
@@ -708,6 +713,7 @@
 				78F500922EC4000100C636F1 /* ShareStagingTests.swift in Sources */,
 				78F600152EC4000100C636F1 /* TunnBrowserViewPoolTests.swift in Sources */,
 				78F600162EC4000100C636F1 /* TunnBrowserPoliciesTests.swift in Sources */,
+				78F700922EC4000100C636F1 /* TunnVpnTests.swift in Sources */,
 				78F100832EC4000100C636F1 /* PushAlertModels.swift in Sources */,
 				78F100932EC4000100C636F1 /* PushAlertCrypto.swift in Sources */,
 				78F100432EC4000100C636F1 /* PushKeychainStore.swift in Sources */,
@@ -726,6 +732,8 @@
 				A11F00012F00000000000001 /* TunnPushBridge.swift in Sources */,
 				A11F00022F00000000000002 /* PushBridge.g.swift in Sources */,
 				A11F00032F00000000000003 /* TunnLiveActivityManager.swift in Sources */,
+				78F700842EC4000100C636F1 /* TunnVpnShared.swift in Sources */,
+				78F700852EC4000100C636F1 /* TunnVpnBridge.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

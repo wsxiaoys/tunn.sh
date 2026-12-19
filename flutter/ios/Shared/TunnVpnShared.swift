@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Shared constants, configuration payload, and IPC message definitions
 /// compiled into both the host `Runner` app and the `PacketTunnel` extension.
@@ -9,8 +10,33 @@ enum TunnVpnShared {
   static let lastErrorFileName = "vpn_last_error.txt"
   static let debugLogDirName = "tun-logs"
   static let debugLogEnabledFileName = "debug_log_enabled.txt"
+  static let extDebugLogFileName = "ext.log"
+  static let extDebugLogRotatedFileName = "ext.1.log"
+  static let extDebugLogMaxBytes: UInt64 = 256 * 1024
+  static let tunnelDebugLogFileNames = [
+    "debug.log",
+    "debug.1.log",
+    "debug.2.log",
+    extDebugLogFileName,
+    extDebugLogRotatedFileName,
+  ]
   static let profileLocalizedDescription = "tunn.sh"
   static let tunnelServerAddress = "tunn.sh"
+
+  /// Test seam for overriding the App Group container directory in unit tests.
+  static var appGroupContainerURLResolver: () -> URL? = {
+    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)
+  }
+
+  /// Test seam for overriding `ext.log` rotation threshold in unit tests.
+  static var extDebugLogMaxBytesForTesting: UInt64?
+
+  static func resetTestSeamsForTesting() {
+    appGroupContainerURLResolver = {
+      FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)
+    }
+    extDebugLogMaxBytesForTesting = nil
+  }
 
   /// Resolves the host bundle identifier from either the host app or the
   /// `PacketTunnel` extension.
@@ -42,7 +68,7 @@ enum TunnVpnShared {
 
   /// Returns the URL of the shared App Group container directory, if available.
   static var appGroupContainerURL: URL? {
-    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)
+    appGroupContainerURLResolver()
   }
 
   /// Returns the URL of the start configuration JSON file in the App Group container.
@@ -95,8 +121,13 @@ enum TunnVpnShared {
     return raw.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
   }
 
-  /// Appends a timestamped `[tun-ext]` diagnostic line to `tun-logs/debug.log`
-  /// when debug logging is enabled.
+  /// Appends a timestamped `[tun-ext]` diagnostic line to `tun-logs/ext.log`
+  /// when debug logging is enabled, rotating `ext.log` -> `ext.1.log` when it
+  /// exceeds `extDebugLogMaxBytes`.
+  ///
+  /// Uses a dedicated file separate from Go's rolling `debug.log` series so
+  /// Swift extension lifecycle logs never race with Go's open file descriptor
+  /// or log rotation.
   static func appendDebugLog(_ line: String) {
     guard readDebugLogEnabled() else {
       return
@@ -120,10 +151,22 @@ enum TunnVpnShared {
       )
     }
 
-    let fileURL = dirURL.appendingPathComponent("debug.log")
+    let fileURL = dirURL.appendingPathComponent(extDebugLogFileName)
+    let rotatedURL = dirURL.appendingPathComponent(extDebugLogRotatedFileName)
     let ts = debugLogTimestampFormatter.string(from: Date())
     guard let data = "\(ts) [tun-ext] \(trimmed)\n".data(using: .utf8) else {
       return
+    }
+
+    let maxBytes = extDebugLogMaxBytesForTesting ?? extDebugLogMaxBytes
+    if fm.fileExists(atPath: fileURL.path),
+       let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+       let currentSize = (attrs[.size] as? NSNumber)?.uint64Value,
+       currentSize > 0,
+       currentSize + UInt64(data.count) > maxBytes
+    {
+      try? fm.removeItem(at: rotatedURL)
+      try? fm.moveItem(at: fileURL, to: rotatedURL)
     }
 
     if !fm.fileExists(atPath: fileURL.path) {
@@ -141,6 +184,60 @@ enum TunnVpnShared {
       try? handle.write(contentsOf: data)
     }
     try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+  }
+
+  /// Reads all present tunnel debug log files (Go's `debug*.log` and Swift's
+  /// `ext*.log`) from `tun-logs/`, keyed by file name.
+  static func readDebugLogs() -> [String: String] {
+    guard let dirURL = debugLogDirURL else {
+      return [:]
+    }
+    debugLogLock.lock()
+    defer { debugLogLock.unlock() }
+
+    var logs: [String: String] = [:]
+    for name in tunnelDebugLogFileNames {
+      let fileURL = dirURL.appendingPathComponent(name)
+      guard let data = try? Data(contentsOf: fileURL),
+            let text = String(data: data, encoding: .utf8),
+            !text.isEmpty
+      else {
+        continue
+      }
+      logs[name] = text
+    }
+    return logs
+  }
+
+  /// Removes only Swift's extension log files (`ext.log`, `ext.1.log`) under
+  /// `debugLogLock`. Used by `PacketTunnelProvider`'s `.clearDebugLog` IPC
+  /// handler alongside `tunn_debug_log_clear()`.
+  static func clearExtDebugLogs() {
+    guard let dirURL = debugLogDirURL else {
+      return
+    }
+    debugLogLock.lock()
+    defer { debugLogLock.unlock() }
+
+    let fm = FileManager.default
+    for name in [extDebugLogFileName, extDebugLogRotatedFileName] {
+      try? fm.removeItem(at: dirURL.appendingPathComponent(name))
+    }
+  }
+
+  /// Removes all tunnel debug log files (`debug*.log` and `ext*.log`) from
+  /// `tun-logs/`.
+  static func removeAllDebugLogFiles() {
+    guard let dirURL = debugLogDirURL else {
+      return
+    }
+    debugLogLock.lock()
+    defer { debugLogLock.unlock() }
+
+    let fm = FileManager.default
+    for name in tunnelDebugLogFileNames {
+      try? fm.removeItem(at: dirURL.appendingPathComponent(name))
+    }
   }
 
   /// Writes [message] as trimmed UTF-8 text to the shared App Group container
@@ -210,13 +307,213 @@ enum TunnVpnShared {
     }
     try? FileManager.default.removeItem(at: url)
   }
+
+  /// Removes the Keychain key for `launchID` and removes `vpn_start_config.json`
+  /// only if the file on disk still belongs to `launchID`. If `launchID` is
+  /// empty, nothing is removed so an uninitialized extension can never clobber
+  /// a newer launch's config or key.
+  static func clearStartState(matchingLaunchID launchID: String) {
+    guard !launchID.isEmpty else {
+      return
+    }
+    _ = TunnVpnKeychainStore.clear(launchID: launchID)
+    if readStartConfig()?.launchID == launchID {
+      removeStartConfig()
+    }
+  }
+
+  /// Removes `vpn_start_config.json` and all VPN SSH keys under
+  /// `TunnVpnKeychainStore.service`. Safe to call from `Runner`'s serialized
+  /// `handleStop` path because any subsequent `handleStart` uses a fresh
+  /// `launchID`.
+  static func clearAllStartState() {
+    removeStartConfig()
+    _ = TunnVpnKeychainStore.clearAll()
+  }
 }
 
-/// Start configuration written by `Runner` and read by `PacketTunnelProvider`.
+/// Reads and writes the VPN SSH private key PEM in the shared Keychain access
+/// group (`$(AppIdentifierPrefix)$(TUNN_BUNDLE_ID).shared`) keyed by per-launch
+/// `launchID`, so keys are shared between `Runner` and `PacketTunnel` without
+/// ever touching disk in plaintext and without cross-launch cleanup races.
+///
+/// Uses `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` and fails closed
+/// when the shared access group cannot be resolved.
+enum TunnVpnKeychainStore {
+  static let service = "sh.tunn.vpn"
+
+  private static let sharedSuffix = ".shared"
+  private static let probeService = "sh.tunn.vpn.group-probe"
+  private static let probeAccount = "prefix"
+
+  private static let cacheLock = NSLock()
+  private static var cachedAccessGroup: String?
+
+  /// Source of the shared access-group string. In production this probes the
+  /// binary's entitlements; tests override it to force fail-closed paths or
+  /// supply an entitled test group.
+  static var accessGroupResolver: () -> String? = { resolveSharedAccessGroup() }
+
+  @discardableResult
+  static func writeKeyPEM(_ keyPEM: String, launchID: String) -> OSStatus {
+    guard let group = sharedAccessGroup() else {
+      return errSecMissingEntitlement
+    }
+    guard !launchID.isEmpty, !keyPEM.isEmpty, let data = keyPEM.data(using: .utf8) else {
+      return errSecParam
+    }
+    let query = itemQuery(group: group, launchID: launchID)
+    let updateAttributes: [String: Any] = [
+      kSecValueData as String: data,
+      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+    ]
+    let updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
+    if updateStatus == errSecSuccess {
+      return errSecSuccess
+    }
+    if updateStatus != errSecItemNotFound {
+      return updateStatus
+    }
+    var addQuery = query
+    addQuery[kSecValueData as String] = data
+    addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    return SecItemAdd(addQuery as CFDictionary, nil)
+  }
+
+  static func readKeyPEM(launchID: String) -> String? {
+    guard !launchID.isEmpty, let group = sharedAccessGroup() else {
+      return nil
+    }
+    var query = itemQuery(group: group, launchID: launchID)
+    query[kSecReturnData as String] = true
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    var result: AnyObject?
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    guard status == errSecSuccess,
+          let data = result as? Data,
+          let keyPEM = String(data: data, encoding: .utf8),
+          !keyPEM.isEmpty
+    else {
+      return nil
+    }
+    return keyPEM
+  }
+
+  @discardableResult
+  static func clear(launchID: String) -> OSStatus {
+    guard let group = sharedAccessGroup() else {
+      return errSecMissingEntitlement
+    }
+    guard !launchID.isEmpty else {
+      return errSecParam
+    }
+    let status = SecItemDelete(itemQuery(group: group, launchID: launchID) as CFDictionary)
+    return status == errSecItemNotFound ? errSecSuccess : status
+  }
+
+  @discardableResult
+  static func clearAll() -> OSStatus {
+    guard let group = sharedAccessGroup() else {
+      return errSecMissingEntitlement
+    }
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccessGroup as String: group,
+    ]
+    let status = SecItemDelete(query as CFDictionary)
+    return status == errSecItemNotFound ? errSecSuccess : status
+  }
+
+  /// Resolves the shared access group, caching only a successful resolution so
+  /// transient failures (e.g. before first unlock) are retried later.
+  static func sharedAccessGroup() -> String? {
+    cacheLock.lock()
+    defer { cacheLock.unlock() }
+    if let cached = cachedAccessGroup {
+      return cached
+    }
+    guard let resolved = accessGroupResolver() else {
+      return nil
+    }
+    cachedAccessGroup = resolved
+    return resolved
+  }
+
+  /// Test seam: clears the cached access group so a test can re-drive resolution.
+  static func resetCacheForTesting() {
+    cacheLock.lock()
+    cachedAccessGroup = nil
+    cacheLock.unlock()
+  }
+
+  /// Test seam: returns the process default keychain access group iOS assigns
+  /// this binary, or `nil` when it cannot be probed. Uses a unique per-probe
+  /// account so concurrent probes from `Runner` and `PacketTunnel` never
+  /// collide with `errSecDuplicateItem`.
+  static func defaultAccessGroupForTesting() -> String? {
+    let probeAccountName = "\(probeAccount)-\(UUID().uuidString)"
+    let base: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: probeService,
+      kSecAttrAccount as String: probeAccountName,
+    ]
+    var addQuery = base
+    addQuery[kSecValueData as String] = Data([0])
+    addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    addQuery[kSecReturnAttributes as String] = true
+
+    var item: AnyObject?
+    let status = SecItemAdd(addQuery as CFDictionary, &item)
+    defer {
+      SecItemDelete(base as CFDictionary)
+    }
+    guard status == errSecSuccess,
+          let attrs = item as? [String: Any],
+          let group = attrs[kSecAttrAccessGroup as String] as? String
+    else {
+      return nil
+    }
+    return group
+  }
+
+  private static func itemQuery(group: String, launchID: String) -> [String: Any] {
+    [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: launchID,
+      kSecAttrAccessGroup as String: group,
+    ]
+  }
+
+  private static func resolveSharedAccessGroup() -> String? {
+    guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else {
+      return nil
+    }
+    let baseBundleID = TunnVpnShared.hostBundleIdentifier(forBundleIdentifier: bundleID)
+    guard let teamPrefix = discoverAppIdentifierPrefix() else {
+      return nil
+    }
+    return "\(teamPrefix)\(baseBundleID)\(sharedSuffix)"
+  }
+
+  private static func discoverAppIdentifierPrefix() -> String? {
+    guard let accessGroup = defaultAccessGroupForTesting(),
+          let dotIndex = accessGroup.firstIndex(of: ".")
+    else {
+      return nil
+    }
+    return String(accessGroup[...dotIndex])
+  }
+}
+
+/// Non-secret start configuration written by `Runner` and read by
+/// `PacketTunnelProvider`. The SSH private key is stored separately in
+/// `TunnVpnKeychainStore` keyed by `launchID`.
 struct TunnVpnStartConfig: Codable, Equatable {
+  let launchID: String
   let relay: String
   let user: String
-  let keyPEM: String
   let hostKeyLine: String
   let nodesJSON: String
   let exitNode: String
@@ -225,9 +522,9 @@ struct TunnVpnStartConfig: Codable, Equatable {
   let rewriteHosts: [String]
 
   init(
+    launchID: String = "",
     relay: String,
     user: String,
-    keyPEM: String,
     hostKeyLine: String,
     nodesJSON: String,
     exitNode: String,
@@ -235,9 +532,9 @@ struct TunnVpnStartConfig: Codable, Equatable {
     upstreamDNS: String,
     rewriteHosts: [String] = []
   ) {
+    self.launchID = launchID
     self.relay = relay
     self.user = user
-    self.keyPEM = keyPEM
     self.hostKeyLine = hostKeyLine
     self.nodesJSON = nodesJSON
     self.exitNode = exitNode
@@ -248,9 +545,9 @@ struct TunnVpnStartConfig: Codable, Equatable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
+    self.launchID = try container.decodeIfPresent(String.self, forKey: .launchID) ?? ""
     self.relay = try container.decode(String.self, forKey: .relay)
     self.user = try container.decode(String.self, forKey: .user)
-    self.keyPEM = try container.decode(String.self, forKey: .keyPEM)
     self.hostKeyLine = try container.decode(String.self, forKey: .hostKeyLine)
     self.nodesJSON = try container.decode(String.self, forKey: .nodesJSON)
     self.exitNode = try container.decode(String.self, forKey: .exitNode)
