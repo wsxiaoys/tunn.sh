@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -32,6 +33,7 @@ type ExitConn struct {
 
 	newSocket      func() (net.PacketConn, error)
 	listenUDP      func(network, addr string) (net.PacketConn, error)
+	socketControl  func(network, address string, c syscall.RawConn) error
 	migrateTimeout time.Duration
 	remoteAddr     net.Addr
 
@@ -141,7 +143,7 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 		transport:    cfg.RelayTransport,
 		port:         port,
 		exitMode:     true,
-		udpTransport: udpTransport{newSocket: cfg.newSocket, listenUDP: cfg.ListenUDP, hasPublicV6: cfg.hasPublicV6, hasLocalV6: cfg.hasLocalV6},
+		udpTransport: udpTransport{newSocket: cfg.newSocket, listenUDP: cfg.ListenUDP, socketControl: cfg.SocketControl, hasPublicV6: cfg.hasPublicV6, hasLocalV6: cfg.hasLocalV6},
 	}
 
 	// Pass context.Background() (not the bounded dial ctx) to initUDP so the
@@ -195,6 +197,7 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 		PathKind:        w.kind,
 		newSocket:       cfg.newSocket,
 		listenUDP:       cfg.ListenUDP,
+		socketControl:   cfg.SocketControl,
 		migrateTimeout:  cfg.ActiveMigrateTimeout,
 		remoteAddr:      qconn.RemoteAddr(),
 		activeLocalAddr: initLocalAddr,

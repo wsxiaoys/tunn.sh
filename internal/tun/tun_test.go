@@ -1,0 +1,855 @@
+package tun
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+	"golang.zx2c4.com/wireguard/tun"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+
+	"tunn.sh/internal/exit"
+	"tunn.sh/internal/exitroute"
+)
+
+// pipeTUN is an in-memory wireguard-go tun.Device backed by buffered channels.
+type pipeTUN struct {
+	rxCh      chan []byte
+	txCh      chan []byte
+	events    chan tun.Event
+	mtu       int
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+func newPipeTUNPair(mtu int) (*pipeTUN, *pipeTUN) {
+	a2b := make(chan []byte, 256)
+	b2a := make(chan []byte, 256)
+	a := &pipeTUN{
+		rxCh:   b2a,
+		txCh:   a2b,
+		events: make(chan tun.Event, 1),
+		mtu:    mtu,
+		closed: make(chan struct{}),
+	}
+	b := &pipeTUN{
+		rxCh:   a2b,
+		txCh:   b2a,
+		events: make(chan tun.Event, 1),
+		mtu:    mtu,
+		closed: make(chan struct{}),
+	}
+	return a, b
+}
+
+func (p *pipeTUN) File() *os.File { return nil }
+
+func (p *pipeTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	select {
+	case <-p.closed:
+		return 0, os.ErrClosed
+	case pkt := <-p.rxCh:
+		n := copy(bufs[0][offset:], pkt)
+		sizes[0] = n
+		return 1, nil
+	}
+}
+
+func (p *pipeTUN) Write(bufs [][]byte, offset int) (int, error) {
+	written := 0
+	for _, b := range bufs {
+		if offset > len(b) {
+			continue
+		}
+		cp := make([]byte, len(b)-offset)
+		copy(cp, b[offset:])
+		select {
+		case <-p.closed:
+			return written, os.ErrClosed
+		case p.txCh <- cp:
+			written++
+		}
+	}
+	return written, nil
+}
+
+func (p *pipeTUN) MTU() (int, error)          { return p.mtu, nil }
+func (p *pipeTUN) Name() (string, error)      { return "pipe-tun", nil }
+func (p *pipeTUN) Events() <-chan tun.Event   { return p.events }
+func (p *pipeTUN) BatchSize() int             { return 1 }
+func (p *pipeTUN) Close() error {
+	p.closeOnce.Do(func() {
+		close(p.closed)
+		close(p.events)
+	})
+	return nil
+}
+
+// testHarness wires a client-side gVisor stack to an Engine over an in-memory
+// pipeTUN pair so tests exercise the full real L3/L4 TCP/UDP/DNS dataplane.
+type testHarness struct {
+	engine      *Engine
+	clientStack *stack.Stack
+	clientEP    *tunLinkEndpoint
+	clientDev   *pipeTUN
+	engineDev   *pipeTUN
+}
+
+func newTestHarness(t *testing.T, cfg Config) *testHarness {
+	t.Helper()
+	mtu := cfg.MTU
+	if mtu <= 0 {
+		mtu = DefaultMTU
+	}
+	engineDev, clientDev := newPipeTUNPair(mtu)
+	cfg.Device = engineDev
+	eng, err := Start(cfg)
+	if err != nil {
+		t.Fatalf("Engine.Start: %v", err)
+	}
+
+	cs := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{
+			ipv4.NewProtocolWithOptions(ipv4.Options{
+				AllowExternalLoopbackTraffic: true,
+			}),
+			ipv6.NewProtocolWithOptions(ipv6.Options{
+				AllowExternalLoopbackTraffic: true,
+			}),
+		},
+		TransportProtocols: []stack.TransportProtocolFactory{
+			tcp.NewProtocol,
+			udp.NewProtocol,
+		},
+	})
+	clientEP := newTUNLinkEndpoint(clientDev, mtu, nil, nil)
+	if err := cs.CreateNIC(1, clientEP); err != nil {
+		_ = eng.Close()
+		t.Fatalf("client CreateNIC: %s", err)
+	}
+	clientPrefix := netip.MustParsePrefix("10.0.0.2/24")
+	if err := cs.AddProtocolAddress(1, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: clientPrefix,
+	}, stack.AddressProperties{}); err != nil {
+		_ = eng.Close()
+		t.Fatalf("client AddProtocolAddress: %s", err)
+	}
+	cs.SetRouteTable([]tcpip.Route{
+		{Destination: header.IPv4EmptySubnet, NIC: 1},
+		{Destination: header.IPv6EmptySubnet, NIC: 1},
+	})
+
+	h := &testHarness{
+		engine:      eng,
+		clientStack: cs,
+		clientEP:    clientEP,
+		clientDev:   clientDev,
+		engineDev:   engineDev,
+	}
+	t.Cleanup(h.Close)
+	return h
+}
+
+func (h *testHarness) Close() {
+	if h.clientEP != nil {
+		h.clientEP.Close()
+	}
+	if h.clientStack != nil {
+		h.clientStack.Close()
+		h.clientStack.Wait()
+	}
+	if h.clientEP != nil {
+		h.clientEP.Wait()
+	}
+	if h.engine != nil {
+		_ = h.engine.Close()
+	}
+}
+
+func (h *testHarness) dialTCP(ctx context.Context, ip netip.Addr, port uint16) (*gonet.TCPConn, error) {
+	addr := tcpip.FullAddress{
+		NIC:  1,
+		Addr: tcpip.AddrFromSlice(ip.AsSlice()),
+		Port: port,
+	}
+	proto := ipv4.ProtocolNumber
+	if ip.Is6() {
+		proto = ipv6.ProtocolNumber
+	}
+	return gonet.DialContextTCP(ctx, h.clientStack, addr, proto)
+}
+
+func (h *testHarness) dialUDP(ip netip.Addr, port uint16) (*gonet.UDPConn, error) {
+	raddr := &tcpip.FullAddress{
+		NIC:  1,
+		Addr: tcpip.AddrFromSlice(ip.AsSlice()),
+		Port: port,
+	}
+	proto := ipv4.ProtocolNumber
+	if ip.Is6() {
+		proto = ipv6.ProtocolNumber
+	}
+	return gonet.DialUDP(h.clientStack, nil, raddr, proto)
+}
+
+func (h *testHarness) queryDNSUDP(t *testing.T, domain string, qtype dnsmessage.Type) dnsmessage.Message {
+	t.Helper()
+	conn, err := h.dialUDP(DefaultDNSAddr, 53)
+	if err != nil {
+		t.Fatalf("dialUDP DNS: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	raw := buildDNSQuery(t, domain, qtype)
+	if _, err := conn.Write(raw); err != nil {
+		t.Fatalf("write DNS query: %v", err)
+	}
+	buf := make([]byte, 4096)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("read DNS response: %v", err)
+	}
+	var msg dnsmessage.Message
+	if err := msg.Unpack(buf[:n]); err != nil {
+		t.Fatalf("unpack DNS response: %v", err)
+	}
+	return msg
+}
+
+func (h *testHarness) queryDNSTCP(t *testing.T, domain string, qtype dnsmessage.Type) dnsmessage.Message {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := h.dialTCP(ctx, DefaultDNSAddr, 53)
+	if err != nil {
+		t.Fatalf("dialTCP DNS: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	raw := buildDNSQuery(t, domain, qtype)
+	if err := writeDNSMessageTCP(conn, raw); err != nil {
+		t.Fatalf("write TCP DNS query: %v", err)
+	}
+	resp, err := readDNSMessageTCP(conn)
+	if err != nil {
+		t.Fatalf("read TCP DNS response: %v", err)
+	}
+	var msg dnsmessage.Message
+	if err := msg.Unpack(resp); err != nil {
+		t.Fatalf("unpack TCP DNS response: %v", err)
+	}
+	return msg
+}
+
+func buildDNSQuery(t *testing.T, domain string, qtype dnsmessage.Type) []byte {
+	t.Helper()
+	name := domain
+	if len(name) == 0 || name[len(name)-1] != '.' {
+		name += "."
+	}
+	mustName, err := dnsmessage.NewName(name)
+	if err != nil {
+		t.Fatalf("dnsmessage.NewName(%q): %v", name, err)
+	}
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+		ID:               0x1234,
+		RecursionDesired: true,
+	})
+	if err := b.StartQuestions(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Question(dnsmessage.Question{
+		Name:  mustName,
+		Type:  qtype,
+		Class: dnsmessage.ClassINET,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func startMockUpstreamDNS(t *testing.T, answerIP [4]byte) (string, *atomic.Int32) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock DNS: %v", err)
+	}
+	var count atomic.Int32
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			count.Add(1)
+			var p dnsmessage.Parser
+			hdr, err := p.Start(buf[:n])
+			if err != nil {
+				continue
+			}
+			q, err := p.Question()
+			if err != nil {
+				continue
+			}
+			resp, err := buildAResponse(hdr, q, answerIP, 60)
+			if err != nil {
+				continue
+			}
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+	t.Cleanup(func() { _ = pc.Close() })
+	return pc.LocalAddr().String(), &count
+}
+
+type mockExitDialer struct {
+	mu           sync.Mutex
+	tcpTargets   []string
+	udpTargets   []exit.TargetAddr
+	tcpHandler   func(ctx context.Context, host string, port uint16) (net.Conn, error)
+	udpReplyPref string
+}
+
+func (m *mockExitDialer) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	m.mu.Lock()
+	m.tcpTargets = append(m.tcpTargets, host)
+	fn := m.tcpHandler
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, host, port)
+	}
+	c1, c2 := net.Pipe()
+	go func() {
+		defer c2.Close()
+		_, _ = io.Copy(c2, c2)
+	}()
+	return c1, nil
+}
+
+func (m *mockExitDialer) OpenUDP(_ context.Context) (exit.ExitUDPSession, error) {
+	return &mockExitUDPSession{
+		parent: m,
+		ch:     make(chan udpPacket, 16),
+		closed: make(chan struct{}),
+	}, nil
+}
+
+type udpPacket struct {
+	target  exit.TargetAddr
+	payload []byte
+}
+
+type mockExitUDPSession struct {
+	parent    *mockExitDialer
+	ch        chan udpPacket
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (s *mockExitUDPSession) ID() uint16 { return 1 }
+
+func (s *mockExitUDPSession) SendTarget(target exit.TargetAddr, payload []byte) error {
+	s.parent.mu.Lock()
+	s.parent.udpTargets = append(s.parent.udpTargets, target)
+	pref := s.parent.udpReplyPref
+	s.parent.mu.Unlock()
+
+	reply := append([]byte(pref), payload...)
+	select {
+	case <-s.closed:
+		return io.ErrClosedPipe
+	case s.ch <- udpPacket{target: target, payload: reply}:
+		return nil
+	}
+}
+
+func (s *mockExitUDPSession) Receive(ctx context.Context) (exit.TargetAddr, []byte, error) {
+	select {
+	case <-ctx.Done():
+		return exit.TargetAddr{}, nil, ctx.Err()
+	case <-s.closed:
+		return exit.TargetAddr{}, nil, io.EOF
+	case pkt := <-s.ch:
+		return pkt.target, pkt.payload, nil
+	}
+}
+
+func (s *mockExitUDPSession) Close() error {
+	s.closeOnce.Do(func() { close(s.closed) })
+	return nil
+}
+
+func TestFakeIPPoolLRUAndReserved(t *testing.T) {
+	t.Parallel()
+	prefix := netip.MustParsePrefix("198.18.0.0/29") // 8 IPs: .0 (net), .1 (dns), .2..6 (usable = 5), .7 (bcast)
+	dnsIP := netip.MustParseAddr("198.18.0.1")
+	pool, err := newFakeIPPool(prefix, dnsIP, 3)
+	if err != nil {
+		t.Fatalf("newFakeIPPool: %v", err)
+	}
+
+	ipA, ok := pool.Allocate("a.example.com.")
+	if !ok {
+		t.Fatal("allocate a failed")
+	}
+	if ipA == netip.MustParseAddr("198.18.0.0") || ipA == dnsIP || ipA == netip.MustParseAddr("198.18.0.7") {
+		t.Fatalf("allocated reserved IP %v", ipA)
+	}
+	ipA2, ok := pool.Allocate("A.EXAMPLE.COM")
+	if !ok || ipA2 != ipA {
+		t.Fatalf("expected stable IP %v, got %v (ok=%v)", ipA, ipA2, ok)
+	}
+
+	ipB, _ := pool.Allocate("b.example.com")
+	ipC, _ := pool.Allocate("c.example.com")
+	if ipB == ipA || ipC == ipA || ipC == ipB {
+		t.Fatalf("duplicate IPs allocated: %v %v %v", ipA, ipB, ipC)
+	}
+
+	// Touch A so B becomes the LRU entry.
+	if dom, ok := pool.LookupIP(ipA); !ok || dom != "a.example.com" {
+		t.Fatalf("LookupIP(%v) = (%q, %v)", ipA, dom, ok)
+	}
+
+	// Capacity is 3, so allocating D must evict B and reuse ipB.
+	ipD, ok := pool.Allocate("d.example.com")
+	if !ok || ipD != ipB {
+		t.Fatalf("expected LRU reuse of %v, got %v (ok=%v)", ipB, ipD, ok)
+	}
+	if dom, ok := pool.LookupIP(ipD); !ok || dom != "d.example.com" {
+		t.Fatalf("LookupIP(%v) = (%q, %v), want d.example.com", ipD, dom, ok)
+	}
+}
+
+func TestDNSExitNodeAndDirect(t *testing.T) {
+	t.Parallel()
+	realIP := [4]byte{93, 184, 216, 34}
+	upstreamAddr, upstreamHits := startMockUpstreamDNS(t, realIP)
+
+	var protectCalls atomic.Int32
+	h := newTestHarness(t, Config{
+		UpstreamDNS: upstreamAddr,
+		Router:      exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		ProtectFD: func(fd int) error {
+			protectCalls.Add(1)
+			return nil
+		},
+	})
+
+	// 1. ActionExit TypeA -> Fake-IP
+	msgExitA := h.queryDNSUDP(t, "example.com", dnsmessage.TypeA)
+	if msgExitA.RCode != dnsmessage.RCodeSuccess || len(msgExitA.Answers) != 1 {
+		t.Fatalf("exit A response: rcode=%v answers=%d", msgExitA.RCode, len(msgExitA.Answers))
+	}
+	ar, ok := msgExitA.Answers[0].Body.(*dnsmessage.AResource)
+	if !ok {
+		t.Fatalf("expected AResource, got %T", msgExitA.Answers[0].Body)
+	}
+	fakeIP := netip.AddrFrom4(ar.A)
+	if !DefaultFakeIPPrefix.Contains(fakeIP) || fakeIP == DefaultDNSAddr {
+		t.Fatalf("unexpected Fake-IP %v", fakeIP)
+	}
+
+	// 2. ActionExit TypeAAAA -> NOERROR empty
+	msgExitAAAA := h.queryDNSUDP(t, "example.com", dnsmessage.TypeAAAA)
+	if msgExitAAAA.RCode != dnsmessage.RCodeSuccess || len(msgExitAAAA.Answers) != 0 {
+		t.Fatalf("exit AAAA response: rcode=%v answers=%d, want NOERROR empty", msgExitAAAA.RCode, len(msgExitAAAA.Answers))
+	}
+
+	// 3. ActionNode TypeA -> Fake-IP
+	msgNode := h.queryDNSUDP(t, "laptop.tunn", dnsmessage.TypeA)
+	if msgNode.RCode != dnsmessage.RCodeSuccess || len(msgNode.Answers) != 1 {
+		t.Fatalf("node A response: rcode=%v answers=%d", msgNode.RCode, len(msgNode.Answers))
+	}
+	nodeIP := netip.AddrFrom4(msgNode.Answers[0].Body.(*dnsmessage.AResource).A)
+	if !DefaultFakeIPPrefix.Contains(nodeIP) || nodeIP == fakeIP {
+		t.Fatalf("unexpected node Fake-IP %v", nodeIP)
+	}
+
+	// 4. ActionDirect (tunn.sh) -> forwarded to mock upstream DNS with ProtectFD
+	msgDirect := h.queryDNSUDP(t, "tunn.sh", dnsmessage.TypeA)
+	if msgDirect.RCode != dnsmessage.RCodeSuccess || len(msgDirect.Answers) != 1 {
+		t.Fatalf("direct A response: rcode=%v answers=%d", msgDirect.RCode, len(msgDirect.Answers))
+	}
+	gotReal := msgDirect.Answers[0].Body.(*dnsmessage.AResource).A
+	if gotReal != realIP {
+		t.Fatalf("direct IP = %v, want %v", gotReal, realIP)
+	}
+	if upstreamHits.Load() < 1 {
+		t.Fatalf("expected mock upstream DNS to be queried")
+	}
+	if protectCalls.Load() < 1 {
+		t.Fatalf("expected ProtectFD to be invoked for ActionDirect DNS")
+	}
+	if dom, ok := h.engine.realIPs.Lookup(netip.AddrFrom4(realIP)); !ok || dom != "tunn.sh" {
+		t.Fatalf("realIPs.Lookup = (%q, %v), want (tunn.sh, true)", dom, ok)
+	}
+
+	// 5. TCP/53 query for ActionExit -> Fake-IP
+	msgTCP := h.queryDNSTCP(t, "tcp-exit.example.com", dnsmessage.TypeA)
+	if msgTCP.RCode != dnsmessage.RCodeSuccess || len(msgTCP.Answers) != 1 {
+		t.Fatalf("TCP DNS response: rcode=%v answers=%d", msgTCP.RCode, len(msgTCP.Answers))
+	}
+}
+
+func TestTCPRoutingExitNodeAndDirect(t *testing.T) {
+	t.Parallel()
+
+	// Local direct TCP echo server.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen direct echo: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(c)
+		}
+	}()
+	directPort := uint16(ln.Addr().(*net.TCPAddr).Port)
+
+	exitMock := &mockExitDialer{}
+	var (
+		nodeMu    sync.Mutex
+		gotNode   string
+		gotPort   uint16
+		protCalls atomic.Int32
+	)
+
+	h := newTestHarness(t, Config{
+		Router: exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit:   exitMock,
+		DialNode: func(_ context.Context, node string, port uint16) (net.Conn, error) {
+			nodeMu.Lock()
+			gotNode = node
+			gotPort = port
+			nodeMu.Unlock()
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				_, _ = io.Copy(c2, c2)
+			}()
+			return c1, nil
+		},
+		ProtectFD: func(fd int) error {
+			protCalls.Add(1)
+			return nil
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. ActionExit via Fake-IP -> DialTCP receives domain, not Fake-IP
+	exitDNS := h.queryDNSUDP(t, "api.example.com", dnsmessage.TypeA)
+	exitFakeIP := netip.AddrFrom4(exitDNS.Answers[0].Body.(*dnsmessage.AResource).A)
+
+	connExit, err := h.dialTCP(ctx, exitFakeIP, 443)
+	if err != nil {
+		t.Fatalf("dialTCP exit: %v", err)
+	}
+	_ = connExit.SetDeadline(time.Now().Add(5 * time.Second))
+	wantExit := []byte("hello-exit-tcp")
+	if _, err := connExit.Write(wantExit); err != nil {
+		t.Fatalf("write exit TCP: %v", err)
+	}
+	gotBuf := make([]byte, len(wantExit))
+	if _, err := io.ReadFull(connExit, gotBuf); err != nil {
+		t.Fatalf("read exit TCP: %v", err)
+	}
+	_ = connExit.Close()
+	if !bytes.Equal(gotBuf, wantExit) {
+		t.Fatalf("exit TCP echo = %q, want %q", gotBuf, wantExit)
+	}
+	exitMock.mu.Lock()
+	if len(exitMock.tcpTargets) != 1 || exitMock.tcpTargets[0] != "api.example.com" {
+		exitMock.mu.Unlock()
+		t.Fatalf("exit DialTCP targets = %v, want [api.example.com]", exitMock.tcpTargets)
+	}
+	exitMock.mu.Unlock()
+
+	// 2. ActionNode via Fake-IP -> DialNode receives "laptop" and port 2222
+	nodeDNS := h.queryDNSUDP(t, "laptop.tunn", dnsmessage.TypeA)
+	nodeFakeIP := netip.AddrFrom4(nodeDNS.Answers[0].Body.(*dnsmessage.AResource).A)
+
+	connNode, err := h.dialTCP(ctx, nodeFakeIP, 2222)
+	if err != nil {
+		t.Fatalf("dialTCP node: %v", err)
+	}
+	_ = connNode.SetDeadline(time.Now().Add(5 * time.Second))
+	wantNode := []byte("hello-node-tcp")
+	if _, err := connNode.Write(wantNode); err != nil {
+		t.Fatalf("write node TCP: %v", err)
+	}
+	gotBuf = make([]byte, len(wantNode))
+	if _, err := io.ReadFull(connNode, gotBuf); err != nil {
+		t.Fatalf("read node TCP: %v", err)
+	}
+	_ = connNode.Close()
+	if !bytes.Equal(gotBuf, wantNode) {
+		t.Fatalf("node TCP echo = %q, want %q", gotBuf, wantNode)
+	}
+	nodeMu.Lock()
+	if gotNode != "laptop" || gotPort != 2222 {
+		nodeMu.Unlock()
+		t.Fatalf("DialNode got (%q, %d), want (laptop, 2222)", gotNode, gotPort)
+	}
+	nodeMu.Unlock()
+
+	// 3. ActionDirect via bare loopback IP -> invokes ProtectFD
+	connDirect, err := h.dialTCP(ctx, netip.MustParseAddr("127.0.0.1"), directPort)
+	if err != nil {
+		t.Fatalf("dialTCP direct: %v", err)
+	}
+	_ = connDirect.SetDeadline(time.Now().Add(5 * time.Second))
+	wantDirect := []byte("hello-direct-tcp")
+	if _, err := connDirect.Write(wantDirect); err != nil {
+		t.Fatalf("write direct TCP: %v", err)
+	}
+	gotBuf = make([]byte, len(wantDirect))
+	if _, err := io.ReadFull(connDirect, gotBuf); err != nil {
+		t.Fatalf("read direct TCP: %v", err)
+	}
+	_ = connDirect.Close()
+	if !bytes.Equal(gotBuf, wantDirect) {
+		t.Fatalf("direct TCP echo = %q, want %q", gotBuf, wantDirect)
+	}
+	if protCalls.Load() < 1 {
+		t.Fatalf("expected ProtectFD to be invoked for ActionDirect TCP")
+	}
+}
+
+func TestUDPRoutingExitAndDirect(t *testing.T) {
+	t.Parallel()
+
+	// Local direct UDP echo server.
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen direct UDP echo: %v", err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteTo(buf[:n], addr)
+		}
+	}()
+	directPort := uint16(pc.LocalAddr().(*net.UDPAddr).Port)
+
+	exitMock := &mockExitDialer{udpReplyPref: "exit:"}
+	var protCalls atomic.Int32
+
+	h := newTestHarness(t, Config{
+		Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit:           exitMock,
+		UDPIdleTimeout: 2 * time.Second,
+		ProtectFD: func(fd int) error {
+			protCalls.Add(1)
+			return nil
+		},
+	})
+
+	// 1. ActionExit via Fake-IP
+	dnsMsg := h.queryDNSUDP(t, "quic.example.com", dnsmessage.TypeA)
+	fakeIP := netip.AddrFrom4(dnsMsg.Answers[0].Body.(*dnsmessage.AResource).A)
+
+	uExit, err := h.dialUDP(fakeIP, 443)
+	if err != nil {
+		t.Fatalf("dialUDP exit: %v", err)
+	}
+	defer uExit.Close()
+	_ = uExit.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := uExit.Write([]byte("ping-exit")); err != nil {
+		t.Fatalf("write exit UDP: %v", err)
+	}
+	buf := make([]byte, 1024)
+	n, err := uExit.Read(buf)
+	if err != nil {
+		t.Fatalf("read exit UDP: %v", err)
+	}
+	if string(buf[:n]) != "exit:ping-exit" {
+		t.Fatalf("exit UDP reply = %q, want %q", buf[:n], "exit:ping-exit")
+	}
+	exitMock.mu.Lock()
+	if len(exitMock.udpTargets) != 1 || exitMock.udpTargets[0].Domain != "quic.example.com" || exitMock.udpTargets[0].Port != 443 {
+		exitMock.mu.Unlock()
+		t.Fatalf("exit UDP targets = %+v", exitMock.udpTargets)
+	}
+	exitMock.mu.Unlock()
+
+	// 2. ActionDirect via bare loopback IP -> invokes ProtectFD
+	uDirect, err := h.dialUDP(netip.MustParseAddr("127.0.0.1"), directPort)
+	if err != nil {
+		t.Fatalf("dialUDP direct: %v", err)
+	}
+	defer uDirect.Close()
+	_ = uDirect.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := uDirect.Write([]byte("ping-direct")); err != nil {
+		t.Fatalf("write direct UDP: %v", err)
+	}
+	n, err = uDirect.Read(buf)
+	if err != nil {
+		t.Fatalf("read direct UDP: %v", err)
+	}
+	if string(buf[:n]) != "ping-direct" {
+		t.Fatalf("direct UDP reply = %q, want %q", buf[:n], "ping-direct")
+	}
+	if protCalls.Load() < 1 {
+		t.Fatalf("expected ProtectFD to be invoked for ActionDirect UDP")
+	}
+}
+
+func TestPolicyHotSwap(t *testing.T) {
+	t.Parallel()
+	realIP := [4]byte{198, 51, 100, 42}
+	upstreamAddr, _ := startMockUpstreamDNS(t, realIP)
+
+	h := newTestHarness(t, Config{
+		UpstreamDNS: upstreamAddr,
+		Router:      exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+	})
+
+	// Under ModeAll, hot.example.com -> ActionExit -> Fake-IP.
+	m1 := h.queryDNSUDP(t, "hot.example.com", dnsmessage.TypeA)
+	ip1 := netip.AddrFrom4(m1.Answers[0].Body.(*dnsmessage.AResource).A)
+	if !DefaultFakeIPPrefix.Contains(ip1) {
+		t.Fatalf("ModeAll expected Fake-IP, got %v", ip1)
+	}
+
+	// Hot-swap to ModeOnly with code 86 (hot.example.com is not in region 86 -> ActionDirect).
+	newPol := exitroute.Policy{Mode: exitroute.ModeOnly, Code: 86}
+	h.engine.SetRoutePolicy(newPol)
+	if got := h.engine.Policy(); got != newPol {
+		t.Fatalf("Policy() = %+v, want %+v", got, newPol)
+	}
+
+	m2 := h.queryDNSUDP(t, "hot.example.com", dnsmessage.TypeA)
+	ip2 := m2.Answers[0].Body.(*dnsmessage.AResource).A
+	if ip2 != realIP {
+		t.Fatalf("after hot-swap expected real IP %v, got %v", realIP, ip2)
+	}
+}
+
+func TestCloseIdempotentAndCleanUnderRace(t *testing.T) {
+	t.Parallel()
+
+	exitMock := &mockExitDialer{
+		tcpHandler: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			go func() {
+				<-ctx.Done()
+				_ = c2.Close()
+			}()
+			return c1, nil
+		},
+	}
+
+	h := newTestHarness(t, Config{
+		Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit:           exitMock,
+		UDPIdleTimeout: 5 * time.Second,
+	})
+
+	// Open active TCP and UDP flows before closing Engine.
+	dnsMsg := h.queryDNSUDP(t, "hang.example.com", dnsmessage.TypeA)
+	fakeIP := netip.AddrFrom4(dnsMsg.Answers[0].Body.(*dnsmessage.AResource).A)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tc, err := h.dialTCP(ctx, fakeIP, 80)
+	if err != nil {
+		t.Fatalf("dialTCP: %v", err)
+	}
+	defer tc.Close()
+
+	uc, err := h.dialUDP(fakeIP, 5353)
+	if err != nil {
+		t.Fatalf("dialUDP: %v", err)
+	}
+	defer uc.Close()
+	_, _ = uc.Write([]byte("keepalive"))
+
+	// Wait briefly so ActiveTCP/ActiveUDP goroutines are running.
+	time.Sleep(50 * time.Millisecond)
+
+	// Close Engine twice concurrently to verify idempotency and race-free shutdown.
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := h.engine.Close(); err != nil {
+				t.Errorf("Engine.Close: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	st := h.engine.Stats()
+	if st.ActiveTCP != 0 || st.ActiveUDP != 0 {
+		t.Fatalf("after Close expected 0 active flows, got TCP=%d UDP=%d", st.ActiveTCP, st.ActiveUDP)
+	}
+}
+
+func TestProtectControlAndInterfaceBinder(t *testing.T) {
+	t.Parallel()
+	if ProtectControl(nil) != nil {
+		t.Fatal("ProtectControl(nil) should return nil")
+	}
+
+	var b InterfaceBinder
+	if b.InterfaceIndex() != 0 {
+		t.Fatalf("initial InterfaceIndex = %d, want 0", b.InterfaceIndex())
+	}
+	if err := b.ProtectFD(0); err != nil {
+		t.Fatalf("ProtectFD with index 0: %v", err)
+	}
+	b.SetInterfaceIndex(42)
+	if b.InterfaceIndex() != 42 {
+		t.Fatalf("InterfaceIndex = %d, want 42", b.InterfaceIndex())
+	}
+}
+
+func TestOpenTUNFromFDInvalid(t *testing.T) {
+	t.Parallel()
+	if _, err := OpenTUNFromFD(0, 1360); err == nil {
+		t.Fatal("expected error for fd=0")
+	}
+	if _, err := Start(Config{}); err == nil {
+		t.Fatal("expected error for empty Config")
+	}
+}

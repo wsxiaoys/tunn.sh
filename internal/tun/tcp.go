@@ -1,0 +1,184 @@
+package tun
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/waiter"
+
+	"tunn.sh/internal/exitroute"
+	"tunn.sh/internal/naming"
+)
+
+const tcpUpstreamDialTimeout = 15 * time.Second
+
+func (e *Engine) resolveTarget(dstIP netip.Addr) (target string, ok bool) {
+	if e.fakeIPs.Contains(dstIP) {
+		dom, found := e.fakeIPs.LookupIP(dstIP)
+		if !found {
+			return "", false
+		}
+		return dom, true
+	}
+	if dom, found := e.realIPs.Lookup(dstIP); found {
+		return dom, true
+	}
+	return dstIP.String(), true
+}
+
+func extractNodeName(host string) string {
+	h := normalizeDomain(host)
+	if strings.HasSuffix(h, naming.TargetSuffix) {
+		return strings.TrimSuffix(h, naming.TargetSuffix)
+	}
+	return h
+}
+
+func (e *Engine) handleTCP(r *tcp.ForwarderRequest) {
+	if e.ctx.Err() != nil {
+		r.Complete(true)
+		return
+	}
+
+	id := r.ID()
+	dstIP := id.Local.Addr().Unmap()
+	dstPort := id.Local.Port()
+	if !dstIP.IsValid() || dstPort == 0 {
+		r.Complete(true)
+		return
+	}
+
+	// Intercept TCP/53 targeting the virtual DNS IP directly.
+	if dstIP == e.cfg.DNSAddr && dstPort == 53 {
+		var wq waiter.Queue
+		ep, err := r.CreateEndpoint(&wq)
+		if err != nil {
+			r.Complete(true)
+			return
+		}
+		r.Complete(false)
+		clientConn := gonet.NewTCPConn(&wq, ep)
+		e.wg.Add(1)
+		go func() {
+			defer e.wg.Done()
+			e.dns.HandleTCPConn(e.ctx, clientConn)
+		}()
+		return
+	}
+
+	select {
+	case e.tcpSem <- struct{}{}:
+	default:
+		r.Complete(true)
+		return
+	}
+
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		defer func() { <-e.tcpSem }()
+		e.serveTCP(r, dstIP, dstPort)
+	}()
+}
+
+func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uint16) {
+	target, ok := e.resolveTarget(dstIP)
+	if !ok {
+		r.Complete(true)
+		return
+	}
+
+	action := e.router.Match(target)
+	dialCtx, dialCancel := context.WithTimeout(e.ctx, tcpUpstreamDialTimeout)
+	defer dialCancel()
+
+	var (
+		upstream net.Conn
+		err      error
+	)
+	switch action {
+	case exitroute.ActionExit:
+		if e.cfg.Exit == nil {
+			r.Complete(true)
+			return
+		}
+		upstream, err = e.cfg.Exit.DialTCP(dialCtx, target, dstPort)
+	case exitroute.ActionNode:
+		if e.cfg.DialNode == nil {
+			r.Complete(true)
+			return
+		}
+		node := extractNodeName(target)
+		if node == "" {
+			r.Complete(true)
+			return
+		}
+		upstream, err = e.cfg.DialNode(dialCtx, node, dstPort)
+	default: // ActionDirect
+		addr := net.JoinHostPort(dstIP.String(), strconv.Itoa(int(dstPort)))
+		upstream, err = dialDirectTCP(dialCtx, addr, e.cfg.ProtectFD)
+	}
+	if err != nil {
+		r.Complete(true)
+		return
+	}
+
+	var wq waiter.Queue
+	ep, terr := r.CreateEndpoint(&wq)
+	if terr != nil {
+		_ = upstream.Close()
+		r.Complete(true)
+		return
+	}
+	r.Complete(false)
+
+	clientConn := gonet.NewTCPConn(&wq, ep)
+
+	e.activeTCP.Add(1)
+	e.totalTCP.Add(1)
+	defer e.activeTCP.Add(-1)
+
+	stopClose := context.AfterFunc(e.ctx, func() {
+		_ = clientConn.Close()
+		_ = upstream.Close()
+	})
+	defer stopClose()
+
+	defer clientConn.Close()
+	defer upstream.Close()
+
+	spliceTCP(clientConn, upstream)
+}
+
+func closeWrite(c net.Conn) {
+	type closeWriter interface {
+		CloseWrite() error
+	}
+	if cw, ok := c.(closeWriter); ok {
+		_ = cw.CloseWrite()
+	}
+}
+
+func spliceTCP(a, b net.Conn) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(b, a)
+		closeWrite(b)
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(a, b)
+		closeWrite(a)
+	}()
+	wg.Wait()
+}

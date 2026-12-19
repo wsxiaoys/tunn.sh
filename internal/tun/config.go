@@ -1,0 +1,123 @@
+package tun
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/netip"
+	"time"
+
+	"golang.zx2c4.com/wireguard/tun"
+
+	"tunn.sh/internal/exit"
+	"tunn.sh/internal/exitroute"
+)
+
+const (
+	DefaultMTU                  = 1360
+	DefaultFakeIPPoolSize       = 4096
+	DefaultUpstreamDNS          = "1.1.1.1:53"
+	DefaultTCPReceiveBufferSize = 128 << 10
+	DefaultTCPSendBufferSize    = 128 << 10
+	DefaultMaxInFlightTCP       = 512
+	DefaultUDPIdleTimeout       = 60 * time.Second
+)
+
+var (
+	DefaultDNSAddr      = netip.MustParseAddr("198.18.0.1")
+	DefaultFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
+)
+
+// ExitDialer is the minimal interface required from an exit client.
+// *exit.Client satisfies this interface directly.
+type ExitDialer interface {
+	DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error)
+	OpenUDP(ctx context.Context) (exit.ExitUDPSession, error)
+}
+
+var _ ExitDialer = (*exit.Client)(nil)
+
+// Config configures a pure-Go TUN engine instance.
+type Config struct {
+	// Device is a pre-opened wireguard-go TUN device (used in tests or callers
+	// that open TUN themselves). When nil, FD must be > 0.
+	Device tun.Device
+	// FD is an existing TUN file descriptor (e.g. iOS NEPacketTunnelProvider or
+	// Android VpnService.Builder.establish()). Ignored when Device != nil.
+	FD int
+	// MTU is the interface MTU (defaults to DefaultMTU = 1360).
+	MTU int
+	// DNSAddr is the virtual DNS server IP intercepted on UDP/53 and TCP/53
+	// (defaults to 198.18.0.1).
+	DNSAddr netip.Addr
+	// FakeIPPrefix is the CIDR range used to allocate synthetic IPv4 addresses
+	// for ActionExit and ActionNode domains (defaults to 198.18.0.0/15).
+	FakeIPPrefix netip.Prefix
+	// FakeIPPoolSize caps the LRU Fake-IP pool (defaults to 4096).
+	FakeIPPoolSize int
+	// UpstreamDNS is the direct upstream DNS server (host:port) used for
+	// ActionDirect queries (defaults to "1.1.1.1:53").
+	UpstreamDNS string
+	// ProtectFD is an optional socket protection hook invoked on outbound
+	// ActionDirect TCP, UDP, and DNS sockets to bypass the VPN interface.
+	ProtectFD func(fd int) error
+	// Router decides ActionDirect / ActionExit / ActionNode per target.
+	// Defaults to exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}).
+	Router *exitroute.Router
+	// Exit dials outbound TCP and UDP flows for ActionExit destinations.
+	Exit ExitDialer
+	// DialNode dials pure L4 TCP connections to room nodes (<node>.tunn) for
+	// ActionNode destinations.
+	DialNode func(ctx context.Context, node string, port uint16) (net.Conn, error)
+	// TCPReceiveBufferSize configures gVisor's TCP receive buffer size
+	// (defaults to 128 KiB).
+	TCPReceiveBufferSize int
+	// TCPSendBufferSize configures gVisor's TCP send buffer size
+	// (defaults to 128 KiB).
+	TCPSendBufferSize int
+	// MaxInFlightTCP caps concurrent TCP connections handled by the engine
+	// (defaults to 512).
+	MaxInFlightTCP int
+	// UDPIdleTimeout bounds how long an idle UDP NAT session is retained
+	// (defaults to 60s).
+	UDPIdleTimeout time.Duration
+	// Log receives optional diagnostic lines; nil discards them.
+	Log io.Writer
+}
+
+func (c *Config) applyDefaults() {
+	if c.MTU <= 0 {
+		c.MTU = DefaultMTU
+	}
+	if !c.DNSAddr.IsValid() {
+		c.DNSAddr = DefaultDNSAddr
+	}
+	if !c.FakeIPPrefix.IsValid() {
+		c.FakeIPPrefix = DefaultFakeIPPrefix
+	}
+	c.FakeIPPrefix = c.FakeIPPrefix.Masked()
+	if c.FakeIPPoolSize <= 0 {
+		c.FakeIPPoolSize = DefaultFakeIPPoolSize
+	}
+	if c.UpstreamDNS == "" {
+		c.UpstreamDNS = DefaultUpstreamDNS
+	}
+	if c.Router == nil {
+		c.Router = exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll})
+	}
+	if c.TCPReceiveBufferSize <= 0 {
+		c.TCPReceiveBufferSize = DefaultTCPReceiveBufferSize
+	}
+	if c.TCPSendBufferSize <= 0 {
+		c.TCPSendBufferSize = DefaultTCPSendBufferSize
+	}
+	if c.MaxInFlightTCP <= 0 {
+		c.MaxInFlightTCP = DefaultMaxInFlightTCP
+	}
+	if c.UDPIdleTimeout <= 0 {
+		c.UDPIdleTimeout = DefaultUDPIdleTimeout
+	}
+	if c.Log == nil {
+		c.Log = io.Discard
+	}
+}
