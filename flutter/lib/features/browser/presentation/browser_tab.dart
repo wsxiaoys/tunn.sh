@@ -278,6 +278,11 @@ class BrowserTab extends ChangeNotifier {
     password: endpoint.password,
   );
 
+  /// Clears this tab's SOCKS5 proxy configuration so traffic flows directly
+  /// through the OS network stack (used when System VPN mode is active).
+  Future<void> clearProxy() =>
+      driver.updateProxy(host: '', port: 0, user: '', password: '');
+
   /// Clears the last load error and re-navigates to the failed URL (or the
   /// current one), so the Retry button recovers a transient failure.
   Future<void> retry() {

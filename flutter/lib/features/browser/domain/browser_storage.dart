@@ -198,4 +198,10 @@ abstract interface class BrowserStorage {
 
   /// Saves the exit routing policy [route], removing the key when empty.
   Future<void> saveExitRoute(String route);
+
+  /// Whether System VPN (TUN) mode is enabled across app restarts.
+  Future<bool> loadVpnModeEnabled();
+
+  /// Persists whether System VPN (TUN) mode is enabled.
+  Future<void> saveVpnModeEnabled(bool enabled);
 }

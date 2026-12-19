@@ -498,6 +498,35 @@ void main() {
     });
   });
 
+  group('vpn mode', () {
+    test('missing key loads false', () async {
+      expect(await BrowserStorageRepository(store).loadVpnModeEnabled(), isFalse);
+    });
+
+    test('round-trips true and removes key when disabled', () async {
+      final repository = BrowserStorageRepository(store);
+
+      await repository.saveVpnModeEnabled(true);
+      expect(
+        await store.read(BrowserStorageRepository.vpnModeKey),
+        'true',
+      );
+      expect(await BrowserStorageRepository(store).loadVpnModeEnabled(), isTrue);
+
+      await repository.saveVpnModeEnabled(false);
+      expect(await store.read(BrowserStorageRepository.vpnModeKey), isNull);
+      expect(
+        await BrowserStorageRepository(store).loadVpnModeEnabled(),
+        isFalse,
+      );
+    });
+
+    test('unexpected stored values load false', () async {
+      await store.write(BrowserStorageRepository.vpnModeKey, 'yes');
+      expect(await BrowserStorageRepository(store).loadVpnModeEnabled(), isFalse);
+    });
+  });
+
   group('corrupt storage', () {
     test('unreadable JSON loads as empty lists', () async {
       final repository = BrowserStorageRepository(store);

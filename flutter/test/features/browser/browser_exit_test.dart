@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -379,7 +381,7 @@ void main() {
     });
 
     testWidgets(
-      'System VPN toggle is hidden by default and unlocks after 5 taps on header',
+      'System VPN toggle is always visible without 5-tap while Routing stays hidden behind 5-tap',
       (tester) async {
         await tester.pumpWidget(
           MaterialApp(
@@ -394,19 +396,7 @@ void main() {
           ),
         );
 
-        expect(find.byKey(const ValueKey('exit-vpn-mode-row')), findsNothing);
-        expect(find.byKey(const ValueKey('exit-vpn-mode-switch')), findsNothing);
-
-        final header = find.byKey(const ValueKey('exit-sheet-header'));
-        for (var i = 0; i < 4; i++) {
-          await tester.tap(header);
-          await tester.pump();
-        }
-        expect(find.byKey(const ValueKey('exit-vpn-mode-row')), findsNothing);
-
-        await tester.tap(header);
-        await tester.pumpAndSettle();
-
+        // System VPN is immediately visible without tapping the header.
         expect(find.byKey(const ValueKey('exit-vpn-mode-row')), findsOneWidget);
         expect(
           find.byKey(const ValueKey('exit-vpn-mode-switch')),
@@ -417,11 +407,24 @@ void main() {
           find.text('Route all device traffic · Installs VPN profile'),
           findsOneWidget,
         );
+        // Routing remains hidden until 5 taps.
+        expect(find.byKey(const ValueKey('exit-route-section')), findsNothing);
+
+        final header = find.byKey(const ValueKey('exit-sheet-header'));
+        for (var i = 0; i < 4; i++) {
+          await tester.tap(header);
+          await tester.pump();
+        }
+        expect(find.byKey(const ValueKey('exit-route-section')), findsNothing);
+
+        await tester.tap(header);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('exit-route-section')), findsOneWidget);
       },
     );
 
     testWidgets(
-      'System VPN auto-unlocks when vpnModeEnabled is true even with empty exitRoute',
+      'vpnModeEnabled true keeps Routing hidden when exitRoute is empty',
       (tester) async {
         await tester.pumpWidget(
           MaterialApp(
@@ -439,7 +442,7 @@ void main() {
         );
 
         expect(find.byKey(const ValueKey('exit-vpn-mode-row')), findsOneWidget);
-        expect(find.byKey(const ValueKey('exit-route-section')), findsOneWidget);
+        expect(find.byKey(const ValueKey('exit-route-section')), findsNothing);
         expect(
           find.text('Route device traffic through a room node'),
           findsOneWidget,
@@ -452,82 +455,66 @@ void main() {
     );
 
     testWidgets(
-      'first-time VPN toggle shows install dialog, handles Deny and Allow, then skips dialog once installed',
+      'System VPN toggle calls onToggleVpnMode directly with loading indicator and no mock dialog',
       (tester) async {
-        final modeChanges = <bool>[];
-        final deniedChanges = <bool>[];
-        var installedCount = 0;
+        final completer = Completer<String?>();
+        final calls = <bool>[];
+        var vpnEnabled = false;
+        var profileInstalled = false;
+        var permissionDenied = false;
 
+        late StateSetter rebuild;
         await tester.pumpWidget(
           MaterialApp(
             theme: _darkTheme(),
             home: Scaffold(
-              body: BrowserExitSheet(
-                nodes: _sampleNodes,
-                selectedNodeName: 'tokyo-vps',
-                status: BrowserExitStatus.directWan,
-                onVpnModeChanged: modeChanges.add,
-                onVpnProfileInstalled: () => installedCount += 1,
-                onVpnPermissionDeniedChanged: deniedChanges.add,
+              body: StatefulBuilder(
+                builder: (context, setState) {
+                  rebuild = setState;
+                  return BrowserExitSheet(
+                    nodes: _sampleNodes,
+                    selectedNodeName: 'tokyo-vps',
+                    status: BrowserExitStatus.directWan,
+                    vpnModeEnabled: vpnEnabled,
+                    vpnProfileInstalled: profileInstalled,
+                    vpnPermissionDenied: permissionDenied,
+                    onToggleVpnMode: (next) async {
+                      calls.add(next);
+                      return completer.future;
+                    },
+                  );
+                },
               ),
             ),
           ),
         );
 
-        // Unlock advanced section.
-        final header = find.byKey(const ValueKey('exit-sheet-header'));
-        for (var i = 0; i < 5; i++) {
-          await tester.tap(header);
-          await tester.pump();
-        }
-        await tester.pumpAndSettle();
-
-        expect(
-          find.text('Route public sites through a room node'),
-          findsOneWidget,
-        );
-
-        // First toggle ON -> opens mock profile install dialog.
         await tester.tap(find.byKey(const ValueKey('exit-vpn-mode-switch')));
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('vpn-profile-install-dialog')),
-          findsOneWidget,
-        );
-        expect(find.text('Add VPN configuration?'), findsOneWidget);
+        await tester.pump();
 
-        // Tap Don't Allow -> stays OFF and shows Permission denied.
-        await tester.tap(find.byKey(const ValueKey('vpn-profile-deny')));
-        await tester.pumpAndSettle();
+        // No mock dialog is shown; loading indicator is shown while awaiting.
         expect(
           find.byKey(const ValueKey('vpn-profile-install-dialog')),
           findsNothing,
         );
-        expect(find.text('Permission denied'), findsOneWidget);
         expect(
-          tester
-              .widget<Switch>(
-                find.byKey(const ValueKey('exit-vpn-mode-switch')),
-              )
-              .value,
-          isFalse,
-        );
-        expect(installedCount, 0);
-        expect(deniedChanges.last, isTrue);
-        expect(modeChanges.last, isFalse);
-
-        // Toggle ON again -> clears denied and re-opens dialog; tap Allow.
-        await tester.tap(find.byKey(const ValueKey('exit-vpn-mode-switch')));
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('vpn-profile-install-dialog')),
+          find.byKey(const ValueKey('exit-vpn-mode-loading')),
           findsOneWidget,
         );
-        await tester.tap(find.byKey(const ValueKey('vpn-profile-allow')));
+        expect(find.text('Installing VPN profile…'), findsOneWidget);
+        expect(calls, [true]);
+
+        // Simulate user approving OS prompt -> state updates to enabled.
+        rebuild(() {
+          profileInstalled = true;
+          vpnEnabled = true;
+          permissionDenied = false;
+        });
+        completer.complete(null);
         await tester.pumpAndSettle();
 
         expect(
-          find.byKey(const ValueKey('vpn-profile-install-dialog')),
+          find.byKey(const ValueKey('exit-vpn-mode-loading')),
           findsNothing,
         );
         expect(
@@ -538,58 +525,16 @@ void main() {
               .value,
           isTrue,
         );
-        expect(installedCount, 1);
-        expect(modeChanges.last, isTrue);
         expect(
           find.text('Route device traffic through a room node'),
           findsOneWidget,
         );
-        expect(
-          find.text('Active · All device traffic'),
-          findsOneWidget,
-        );
-
-        // Toggle OFF -> updates subtitle to installed-off copy.
-        await tester.tap(find.byKey(const ValueKey('exit-vpn-mode-switch')));
-        await tester.pumpAndSettle();
-        expect(
-          tester
-              .widget<Switch>(
-                find.byKey(const ValueKey('exit-vpn-mode-switch')),
-              )
-              .value,
-          isFalse,
-        );
-        expect(
-          find.text('Route all device traffic instead of in-app browser'),
-          findsOneWidget,
-        );
-        expect(
-          find.text('Route public sites through a room node'),
-          findsOneWidget,
-        );
-
-        // Toggle ON again -> does NOT re-show install dialog.
-        await tester.tap(find.byKey(const ValueKey('exit-vpn-mode-switch')));
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const ValueKey('vpn-profile-install-dialog')),
-          findsNothing,
-        );
-        expect(
-          tester
-              .widget<Switch>(
-                find.byKey(const ValueKey('exit-vpn-mode-switch')),
-              )
-              .value,
-          isTrue,
-        );
-        expect(installedCount, 1);
+        expect(find.text('Active · All device traffic'), findsOneWidget);
       },
     );
 
     testWidgets(
-      'VPN toggle with Direct (Off) selected shows profile ready subtitle after Allow',
+      'System VPN permission denied state shows error subtitle',
       (tester) async {
         await tester.pumpWidget(
           MaterialApp(
@@ -599,30 +544,22 @@ void main() {
                 nodes: _sampleNodes,
                 selectedNodeName: null,
                 status: BrowserExitStatus.off,
+                vpnModeEnabled: false,
+                vpnProfileInstalled: false,
+                vpnPermissionDenied: true,
               ),
             ),
           ),
         );
 
-        final header = find.byKey(const ValueKey('exit-sheet-header'));
-        for (var i = 0; i < 5; i++) {
-          await tester.tap(header);
-          await tester.pump();
-        }
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.byKey(const ValueKey('exit-vpn-mode-switch')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('vpn-profile-allow')));
-        await tester.pumpAndSettle();
-
+        expect(find.text('Permission denied'), findsOneWidget);
         expect(
-          find.text('Profile ready · Select a node to connect'),
-          findsOneWidget,
-        );
-        expect(
-          find.text('Route device traffic through a room node'),
-          findsOneWidget,
+          tester
+              .widget<Switch>(
+                find.byKey(const ValueKey('exit-vpn-mode-switch')),
+              )
+              .value,
+          isFalse,
         );
       },
     );

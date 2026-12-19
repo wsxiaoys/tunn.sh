@@ -84,12 +84,13 @@ class BrowserPageBody extends StatelessWidget {
     if (native == null || endpoint == null) {
       return const UnsupportedBrowserBody();
     }
+    final bypassSocks = workspace.isSystemVpnActive;
     return NativeBrowserView(
       controller: native,
-      proxyHost: endpoint.host,
-      proxyPort: endpoint.port,
-      proxyUser: endpoint.user,
-      proxyPass: endpoint.password,
+      proxyHost: bypassSocks ? '' : endpoint.host,
+      proxyPort: bypassSocks ? 0 : endpoint.port,
+      proxyUser: bypassSocks ? '' : endpoint.user,
+      proxyPass: bypassSocks ? '' : endpoint.password,
       initialUrl: tab.url.isEmpty ? null : tab.url,
     );
   }

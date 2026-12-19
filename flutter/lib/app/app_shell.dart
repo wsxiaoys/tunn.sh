@@ -350,6 +350,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           return BrowserWorkspaceController(
             startProxy: () => _socksSyncCoordinator.ensureProxy(),
             socksProxy: widget.deps.socksProxy,
+            buildVpnStartConfig: (exitNode) =>
+                _socksSyncCoordinator.buildVpnStartConfig(exitNode),
             storage: widget.browserStorage,
             devPreviewViews: pool,
           );
