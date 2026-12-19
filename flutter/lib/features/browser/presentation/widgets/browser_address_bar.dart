@@ -179,6 +179,11 @@ class BrowserAddressBar extends StatelessWidget {
     final scheme = theme.colorScheme;
     final text = controller.text;
     final style = _addressTextStyle(theme);
+    final showExitIcon =
+        !rewriteHostActive &&
+        !_isTunnel &&
+        url.isNotEmpty &&
+        onTapExitBadge != null;
     return Material(
       key: const ValueKey('address-display'),
       color: scheme.surfaceContainerHighest,
@@ -188,7 +193,10 @@ class BrowserAddressBar extends StatelessWidget {
         onTap: onTap,
         child: Container(
           height: _addressBarHeight,
-          padding: const EdgeInsets.symmetric(horizontal: TunnSpace.md),
+          padding: EdgeInsets.only(
+            left: TunnSpace.md,
+            right: showExitIcon ? TunnSpace.xs : TunnSpace.md,
+          ),
           child: Row(
             children: [
               Icon(
@@ -236,75 +244,56 @@ class BrowserAddressBar extends StatelessWidget {
                     ),
                   ),
                 ),
-              ] else if (!_isTunnel &&
-                  url.isNotEmpty &&
-                  onTapExitBadge != null) ...[
+              ] else if (showExitIcon) ...[
                 const SizedBox(width: TunnSpace.xs),
-                Builder(
-                  builder: (context) {
-                    final exitActive =
-                        exitNodeName != null && exitNodeName!.isNotEmpty;
-                    return GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: onTapExitBadge,
-                      child: Container(
-                        key: const ValueKey('address-bar-exit-badge'),
-                        constraints: const BoxConstraints(maxWidth: 112),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 7,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: exitActive
-                              ? scheme.onSurface.withValues(alpha: 0.07)
-                              : scheme.surfaceContainerHigh,
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: scheme.outlineVariant),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (exitActive) ...[
-                              Container(
-                                width: 6,
-                                height: 6,
-                                decoration: BoxDecoration(
-                                  color: accent.withValues(alpha: 0.85),
-                                  shape: BoxShape.circle,
-                                ),
-                              ),
-                              const SizedBox(width: 5),
-                            ] else ...[
-                              Icon(
-                                Icons.outbound_rounded,
-                                size: 12,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                              const SizedBox(width: 3),
-                            ],
-                            Flexible(
-                              child: Text(
-                                exitActive ? exitNodeName! : 'Exit',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: exitActive
-                                      ? scheme.onSurface
-                                      : scheme.onSurfaceVariant,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w500,
-                                  height: 1.2,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
+                BrowserExitIconButton(
+                  key: const ValueKey('address-bar-exit-badge'),
+                  exitNodeName: exitNodeName,
+                  accent: accent,
+                  onTap: onTapExitBadge,
                 ),
               ],
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Compact icon button indicating whether public traffic goes direct or routes
+/// through an exit node.
+class BrowserExitIconButton extends StatelessWidget {
+  const BrowserExitIconButton({
+    required this.exitNodeName,
+    required this.accent,
+    required this.onTap,
+    super.key,
+  });
+
+  final String? exitNodeName;
+  final Color accent;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final exitActive = exitNodeName != null && exitNodeName!.isNotEmpty;
+    return Tooltip(
+      message: exitActive ? 'Exit: $exitNodeName' : 'Direct',
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: SizedBox.square(
+          dimension: 32,
+          child: Center(
+            child: Icon(
+              exitActive ? Icons.outbound_rounded : Icons.outbound_outlined,
+              size: 18,
+              color: exitActive
+                  ? accent
+                  : scheme.onSurfaceVariant.withValues(alpha: 0.7),
+            ),
           ),
         ),
       ),

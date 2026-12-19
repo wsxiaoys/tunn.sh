@@ -7,6 +7,7 @@ import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_address_bar.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_exit_sheet.dart';
 
 /// Opens the modal Web & Browser Hub sheet over Inbox/Room, exposing the
@@ -355,7 +356,6 @@ class _HubSheetAddressInput extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final exitActive = exitNodeName != null && exitNodeName!.isNotEmpty;
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
@@ -392,65 +392,12 @@ class _HubSheetAddressInput extends StatelessWidget {
                 ? Center(
                     widthFactor: 1.0,
                     child: Padding(
-                      padding: const EdgeInsets.only(right: TunnSpace.sm),
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
+                      padding: const EdgeInsets.only(right: TunnSpace.xs),
+                      child: BrowserExitIconButton(
+                        key: const ValueKey('hub-exit-badge'),
+                        exitNodeName: exitNodeName,
+                        accent: scheme.primary,
                         onTap: onTapExit,
-                        child: Container(
-                          key: const ValueKey('hub-exit-badge'),
-                          constraints: const BoxConstraints(maxWidth: 112),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
-                            color: exitActive
-                                ? scheme.onSurface.withValues(alpha: 0.07)
-                                : scheme.surfaceContainerHigh,
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: scheme.outlineVariant),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (exitActive) ...[
-                                Container(
-                                  width: 6,
-                                  height: 6,
-                                  decoration: BoxDecoration(
-                                    color: scheme.primary.withValues(
-                                      alpha: 0.85,
-                                    ),
-                                    shape: BoxShape.circle,
-                                  ),
-                                ),
-                                const SizedBox(width: 5),
-                              ] else ...[
-                                Icon(
-                                  Icons.outbound_rounded,
-                                  size: 12,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                                const SizedBox(width: 3),
-                              ],
-                              Flexible(
-                                child: Text(
-                                  exitActive ? exitNodeName! : 'Exit',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    color: exitActive
-                                        ? scheme.onSurface
-                                        : scheme.onSurfaceVariant,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w500,
-                                    height: 1.2,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
                       ),
                     ),
                   )
