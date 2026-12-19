@@ -833,6 +833,11 @@ class BrowserWorkspaceController extends ChangeNotifier
     if (!proxyState.updateEndpoint(endpoint)) {
       return;
     }
+    // Keep the cached endpoint updated for when System VPN stops, but do not
+    // re-apply a SOCKS5 proxy onto open tabs while System VPN is active.
+    if (proxyState.isSystemVpnActive) {
+      return;
+    }
     await tabState.updateProxyOnTabs(endpoint);
   }
 

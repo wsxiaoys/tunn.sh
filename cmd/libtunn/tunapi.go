@@ -43,6 +43,15 @@ var errUnknownTUN = errors.New("unknown tun instance")
 // Package var so unit tests can substitute an in-memory mock tun.Device.
 var openTUNFromFD = tun.OpenTUNFromFD
 
+// closeOwnedTUNFD closes an OS TUN file descriptor owned by tunStart when
+// validation fails before openTUNFromFD takes ownership. Package var so unit
+// tests using synthetic fd numbers can stub it.
+var closeOwnedTUNFD = func(fd int) {
+	if fd > 0 {
+		_ = syscall.Close(fd)
+	}
+}
+
 // tunProtectCallback stores the optional process-wide socket protection hook
 // registered by Android (VpnService.protect(fd)) via tunn_tun_set_protect_callback.
 // When non-nil, it takes precedence over Darwin's per-instance InterfaceBinder.
@@ -330,7 +339,18 @@ func lookupTUN(id string) *tunInstance {
 //
 //	{"id":"tun-1","node":"<exitNode>","status":"<status>"}   on success
 //	{"error":"..."}                                          on failure
+//
+// Ownership of fd (> 0) transfers unconditionally to tunStart: on any error
+// path (including argument validation before openTUNFromFD), fd is closed so
+// native callers never leak or double-close the descriptor.
 func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode, routePolicy, upstreamDNS string) string {
+	fdOwned := true
+	defer func() {
+		if fdOwned && fd > 0 {
+			closeOwnedTUNFD(fd)
+		}
+	}()
+
 	cfg, err := relayConfig(relay, user, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
@@ -343,6 +363,7 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 	if err != nil {
 		return errorJSON(err)
 	}
+	fdOwned = false
 	dev, err := openTUNFromFD(fd, mtu)
 	if err != nil {
 		return errorJSON(err)
