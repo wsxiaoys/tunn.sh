@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -5,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
@@ -424,5 +426,97 @@ void main() {
         isTrue,
       );
     });
+
+    test('syncs rewrite hosts to active SystemVpnService even without running SOCKS5 proxy', () async {
+      final vpn = _RewriteFakeSystemVpnService();
+      addTearDown(vpn.close);
+
+      final workspace = BrowserWorkspaceController(
+        startProxy: () async => const TunnSocksEndpoint(
+          addr: '127.0.0.1:41000',
+          user: 'u',
+          password: 'p',
+        ),
+        systemVpn: vpn,
+        createDriver: FakeBrowserWebViewDriver.new,
+        buildVpnStartConfig: (node) => SystemVpnStartConfig(
+          relay: 'tunn.sh',
+          user: 'tunn',
+          keyPem: 'KEY',
+          relayHostKey: 'ssh-ed25519 RELAY',
+          nodes: const <Map<String, String>>[],
+          exitNode: node,
+        ),
+      );
+      addTearDown(workspace.dispose);
+
+      expect(await workspace.toggleVpnMode(true), isNull);
+      expect(await workspace.selectExitNode('tokyo-vps'), isNull);
+
+      workspace.setRewriteHostForUrl('http://laptop.tunn:22879/app', true);
+      await Future<void>.delayed(Duration.zero);
+      expect(vpn.rewriteHostUpdates.last, ['laptop.tunn:22879']);
+
+      workspace.setRewriteHostForUrl('http://laptop.tunn:22879/app', false);
+      await Future<void>.delayed(Duration.zero);
+      expect(vpn.rewriteHostUpdates.last, isEmpty);
+    });
   });
+}
+
+class _RewriteFakeSystemVpnService implements SystemVpnService {
+  final List<List<String>> rewriteHostUpdates = <List<String>>[];
+  final StreamController<SystemVpnSnapshot> _controller =
+      StreamController<SystemVpnSnapshot>.broadcast();
+  SystemVpnSnapshot _state = SystemVpnSnapshot.disconnected;
+
+  Future<void> close() => _controller.close();
+
+  @override
+  Future<SystemVpnSnapshot> getState() async => _state;
+
+  @override
+  Future<SystemVpnInstallResult> installProfile() async =>
+      SystemVpnInstallResult.installed;
+
+  @override
+  Future<SystemVpnSnapshot> start(SystemVpnStartConfig config) async {
+    _state = SystemVpnSnapshot(
+      status: SystemVpnStatus.connected,
+      profileInstalled: true,
+      exitNodeName: config.exitNode,
+      exitStatus: 'direct-wan',
+    );
+    return _state;
+  }
+
+  @override
+  Future<void> stop() async {
+    _state = SystemVpnSnapshot.disconnected;
+  }
+
+  @override
+  Future<void> updateNodes(List<Map<String, String>> nodes) async {}
+
+  @override
+  Future<SystemVpnSnapshot> setExit(String nodeName) async {
+    _state = SystemVpnSnapshot(
+      status: SystemVpnStatus.connected,
+      profileInstalled: true,
+      exitNodeName: nodeName,
+      exitStatus: 'direct-wan',
+    );
+    return _state;
+  }
+
+  @override
+  Future<void> setRoutePolicy(String policy) async {}
+
+  @override
+  Future<void> setRewriteHosts(List<String> origins) async {
+    rewriteHostUpdates.add(List<String>.of(origins));
+  }
+
+  @override
+  Stream<SystemVpnSnapshot> get stateStream => _controller.stream;
 }

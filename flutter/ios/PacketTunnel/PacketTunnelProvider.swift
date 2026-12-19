@@ -40,6 +40,12 @@ private func c_tunn_tun_set_route_policy(
   _ policy: UnsafePointer<CChar>?
 ) -> UnsafeMutablePointer<CChar>?
 
+@_silgen_name("tunn_tun_set_rewrite_hosts")
+private func c_tunn_tun_set_rewrite_hosts(
+  _ id: UnsafePointer<CChar>?,
+  _ originsJSON: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
 @_silgen_name("tunn_tun_set_default_interface")
 private func c_tunn_tun_set_default_interface(
   _ id: UnsafePointer<CChar>?,
@@ -188,6 +194,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         self.tunID = id
+        if !config.rewriteHosts.isEmpty,
+           let rewriteData = try? JSONEncoder().encode(config.rewriteHosts),
+           let rewriteJSON = String(data: rewriteData, encoding: .utf8)
+        {
+          _ = consumeCString(c_tunn_tun_set_rewrite_hosts(id, rewriteJSON))
+        }
         if let initialIfIndex = Self.detectInitialPhysicalInterfaceIndex() {
           self.lastBoundInterfaceIndex = initialIfIndex
           _ = consumeCString(c_tunn_tun_set_default_interface(id, initialIfIndex))
@@ -285,6 +297,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         rawJSON = consumeCString(c_tunn_tun_set_exit(id, request.node ?? ""))
       case .setRoutePolicy:
         rawJSON = consumeCString(c_tunn_tun_set_route_policy(id, request.policy ?? ""))
+      case .setRewriteHosts:
+        rawJSON = consumeCString(c_tunn_tun_set_rewrite_hosts(id, request.rewriteHostsJSON ?? "[]"))
       case .updateNodes:
         rawJSON = consumeCString(c_tunn_tun_update_nodes(id, request.nodesJSON ?? "[]"))
       case .status:

@@ -173,6 +173,16 @@ func TestTunAPILifecycle(t *testing.T) {
 		t.Fatalf("tunSetRoutePolicy(invalid) = %v, want error", got)
 	}
 
+	// Rewrite hosts updates (valid, empty, clearing, invalid JSON).
+	for _, raw := range []string{`["laptop.tunn:22879","mac.tunn:5173"]`, `[]`, ``} {
+		if got := decodeReply(t, tunSetRewriteHosts(id, raw)); got["ok"] != true {
+			t.Fatalf("tunSetRewriteHosts(%q) = %v, want ok:true", raw, got)
+		}
+	}
+	if got := decodeReply(t, tunSetRewriteHosts(id, "{bad json")); got["error"] == nil {
+		t.Fatalf("tunSetRewriteHosts(bad json) = %v, want error", got)
+	}
+
 	// Default interface index update.
 	if got := decodeReply(t, tunSetDefaultInterface(id, 7)); got["ok"] != true {
 		t.Fatalf("tunSetDefaultInterface(7) = %v, want ok:true", got)
@@ -247,6 +257,7 @@ func TestTunAPILifecycle(t *testing.T) {
 		"tunUpdateNodes":         tunUpdateNodes(id, "[]"),
 		"tunSetExit":             tunSetExit(id, "tokyo-vps"),
 		"tunSetRoutePolicy":      tunSetRoutePolicy(id, "all"),
+		"tunSetRewriteHosts":     tunSetRewriteHosts(id, `["laptop.tunn:22879"]`),
 		"tunSetDefaultInterface": tunSetDefaultInterface(id, 1),
 	} {
 		if got := decodeReply(t, reply); got["error"] == nil {

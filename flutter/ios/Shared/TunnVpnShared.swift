@@ -222,6 +222,42 @@ struct TunnVpnStartConfig: Codable, Equatable {
   let exitNode: String
   let routePolicy: String
   let upstreamDNS: String
+  let rewriteHosts: [String]
+
+  init(
+    relay: String,
+    user: String,
+    keyPEM: String,
+    hostKeyLine: String,
+    nodesJSON: String,
+    exitNode: String,
+    routePolicy: String,
+    upstreamDNS: String,
+    rewriteHosts: [String] = []
+  ) {
+    self.relay = relay
+    self.user = user
+    self.keyPEM = keyPEM
+    self.hostKeyLine = hostKeyLine
+    self.nodesJSON = nodesJSON
+    self.exitNode = exitNode
+    self.routePolicy = routePolicy
+    self.upstreamDNS = upstreamDNS
+    self.rewriteHosts = rewriteHosts
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    self.relay = try container.decode(String.self, forKey: .relay)
+    self.user = try container.decode(String.self, forKey: .user)
+    self.keyPEM = try container.decode(String.self, forKey: .keyPEM)
+    self.hostKeyLine = try container.decode(String.self, forKey: .hostKeyLine)
+    self.nodesJSON = try container.decode(String.self, forKey: .nodesJSON)
+    self.exitNode = try container.decode(String.self, forKey: .exitNode)
+    self.routePolicy = try container.decode(String.self, forKey: .routePolicy)
+    self.upstreamDNS = try container.decode(String.self, forKey: .upstreamDNS)
+    self.rewriteHosts = try container.decodeIfPresent([String].self, forKey: .rewriteHosts) ?? []
+  }
 }
 
 /// IPC command keys exchanged between `Runner` (`sendProviderMessage`) and
@@ -229,6 +265,7 @@ struct TunnVpnStartConfig: Codable, Equatable {
 enum TunnVpnIpcCommandType: String, Codable {
   case setExit
   case setRoutePolicy
+  case setRewriteHosts
   case updateNodes
   case status
   case setDebugLog
@@ -241,19 +278,22 @@ struct TunnVpnIpcRequest: Codable {
   let policy: String?
   let nodesJSON: String?
   let enabled: Bool?
+  let rewriteHostsJSON: String?
 
   init(
     cmd: TunnVpnIpcCommandType,
     node: String? = nil,
     policy: String? = nil,
     nodesJSON: String? = nil,
-    enabled: Bool? = nil
+    enabled: Bool? = nil,
+    rewriteHostsJSON: String? = nil
   ) {
     self.cmd = cmd
     self.node = node
     self.policy = policy
     self.nodesJSON = nodesJSON
     self.enabled = enabled
+    self.rewriteHostsJSON = rewriteHostsJSON
   }
 }
 

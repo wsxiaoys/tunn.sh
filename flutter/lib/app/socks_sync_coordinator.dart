@@ -166,6 +166,7 @@ class SocksSyncCoordinator {
       nodes: nodes,
       exitNode: exitNode,
       routePolicy: _browserWorkspace.exitRoute,
+      rewriteHosts: _browserWorkspace.effectiveRewriteHostOrigins,
     );
   }
 

@@ -15,6 +15,7 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 
 	"tunn.sh/internal/exitroute"
+	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
 )
 
@@ -171,6 +172,16 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 
 	defer clientConn.Close()
 	defer upstream.Close()
+
+	if action == exitroute.ActionNode {
+		portStr := strconv.Itoa(int(dstPort))
+		rewrite, unregister := e.registerNodeConnOrigin(target, portStr, clientConn, upstream)
+		defer unregister()
+		if rewrite {
+			httprewrite.SpliceOrRewriteHTTP(clientConn, nil, upstream, httprewrite.NormalizeHost(target), portStr)
+			return
+		}
+	}
 
 	spliceTCP(clientConn, upstream)
 }

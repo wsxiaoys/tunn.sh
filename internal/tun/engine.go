@@ -3,6 +3,7 @@ package tun
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
 	"tunn.sh/internal/exitroute"
+	"tunn.sh/internal/httprewrite"
 )
 
 // Stats holds a point-in-time snapshot of Engine counters.
@@ -40,6 +42,10 @@ type Engine struct {
 	bypassMu  sync.RWMutex
 	bypassIPs map[netip.Addr]struct{}
 
+	rewriteMu    sync.Mutex
+	rewriteHosts map[string]struct{}
+	nodeConns    map[*trackedNodeConn]struct{}
+
 	linkEP *tunLinkEndpoint
 	stack  *stack.Stack
 	tcpSem chan struct{}
@@ -60,6 +66,12 @@ type Engine struct {
 	txBytes    atomic.Uint64
 
 	closeOnce sync.Once
+}
+
+type trackedNodeConn struct {
+	origin   string
+	client   io.Closer
+	upstream io.Closer
 }
 
 // Start creates and starts a TUN Engine using cfg.Device (or opening cfg.FD).
@@ -90,14 +102,16 @@ func Start(cfg Config) (*Engine, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
-		cfg:       cfg,
-		router:    cfg.Router,
-		fakeIPs:   fakeIPs,
-		realIPs:   realIPs,
-		bypassIPs: make(map[netip.Addr]struct{}),
-		tcpSem:    make(chan struct{}, cfg.MaxInFlightTCP),
-		ctx:       ctx,
-		cancel:    cancel,
+		cfg:          cfg,
+		router:       cfg.Router,
+		fakeIPs:      fakeIPs,
+		realIPs:      realIPs,
+		bypassIPs:    make(map[netip.Addr]struct{}),
+		rewriteHosts: make(map[string]struct{}),
+		nodeConns:    make(map[*trackedNodeConn]struct{}),
+		tcpSem:       make(chan struct{}, cfg.MaxInFlightTCP),
+		ctx:          ctx,
+		cancel:       cancel,
 	}
 	e.dns = &dnsHandler{
 		router:      e.router,
@@ -271,6 +285,73 @@ func (e *Engine) SetRoutePolicy(p exitroute.Policy) {
 		return
 	}
 	e.router.SetPolicy(p)
+}
+
+// SetRewriteHosts atomically replaces the set of <node>.tunn:<port> origins
+// whose HTTP Host/Origin/Referer/Location headers are rewritten to localhost.
+// Invalid or empty entries are ignored. Active ActionNode TCP connections for
+// any origin whose rewrite state changed are closed immediately so pooled
+// HTTP/1.1 keep-alive sockets re-dial under the new mode.
+func (e *Engine) SetRewriteHosts(origins []string) {
+	if e == nil {
+		return
+	}
+	next := make(map[string]struct{}, len(origins))
+	for _, raw := range origins {
+		if key := httprewrite.NormalizeOrigin(raw); key != "" {
+			next[key] = struct{}{}
+		}
+	}
+	var toClose []io.Closer
+	e.rewriteMu.Lock()
+	prev := e.rewriteHosts
+	e.rewriteHosts = next
+	for tc := range e.nodeConns {
+		if tc.origin == "" {
+			continue
+		}
+		_, was := prev[tc.origin]
+		_, now := next[tc.origin]
+		if was != now {
+			if tc.client != nil {
+				toClose = append(toClose, tc.client)
+			}
+			if tc.upstream != nil {
+				toClose = append(toClose, tc.upstream)
+			}
+		}
+	}
+	e.rewriteMu.Unlock()
+	for _, cl := range toClose {
+		_ = cl.Close()
+	}
+}
+
+// registerNodeConnOrigin atomically records an active ActionNode TCP
+// connection's canonical .tunn origin and closers and returns whether HTTP
+// Host-header rewriting is currently enabled for that origin, plus an
+// unregister callback to defer when the connection finishes. Doing both under
+// rewriteMu prevents a concurrent SetRewriteHosts from toggling the origin
+// without evicting the connection.
+func (e *Engine) registerNodeConnOrigin(host, port string, client, upstream io.Closer) (rewrite bool, unregister func()) {
+	key := httprewrite.NormalizeOrigin(net.JoinHostPort(httprewrite.NormalizeHost(host), port))
+	if key == "" {
+		return false, func() {}
+	}
+	tc := &trackedNodeConn{
+		origin:   key,
+		client:   client,
+		upstream: upstream,
+	}
+	e.rewriteMu.Lock()
+	e.nodeConns[tc] = struct{}{}
+	_, rewrite = e.rewriteHosts[key]
+	e.rewriteMu.Unlock()
+	return rewrite, func() {
+		e.rewriteMu.Lock()
+		delete(e.nodeConns, tc)
+		e.rewriteMu.Unlock()
+	}
 }
 
 // Policy returns the engine's current routing policy.

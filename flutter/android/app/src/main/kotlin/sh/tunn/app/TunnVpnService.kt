@@ -63,6 +63,7 @@ internal data class TunnVpnStartParams(
     val exitNode: String,
     val routePolicy: String,
     val upstreamDNS: String,
+    val rewriteHostsJSON: String = "[]",
 ) {
     companion object {
         fun fromMap(raw: Map<*, *>?): TunnVpnStartParams? {
@@ -75,6 +76,7 @@ internal data class TunnVpnStartParams(
             val exitNode = (raw["exitNode"] as? String).orEmpty()
             val routePolicy = (raw["routePolicy"] as? String).orEmpty()
             val upstreamDNS = (raw["upstreamDNS"] as? String).orEmpty()
+            val rewriteHostsJSON = encodeStringListJson(raw["rewriteHosts"])
             return TunnVpnStartParams(
                 relay = relay,
                 user = user,
@@ -84,7 +86,18 @@ internal data class TunnVpnStartParams(
                 exitNode = exitNode,
                 routePolicy = routePolicy,
                 upstreamDNS = upstreamDNS,
+                rewriteHostsJSON = rewriteHostsJSON,
             )
+        }
+
+        fun encodeStringListJson(raw: Any?): String {
+            val list = raw as? List<*> ?: return "[]"
+            val array = JSONArray()
+            for (item in list) {
+                val str = item as? String ?: continue
+                array.put(str)
+            }
+            return array.toString()
         }
 
         fun encodeNodesJson(raw: Any?): String {
@@ -489,6 +502,24 @@ internal object TunnVpnRuntime {
         }
     }
 
+    fun setRewriteHosts(originsJSON: String, callback: (Result<Unit>) -> Unit) {
+        val tunId = synchronized(lock) { activeTunId }
+        if (tunId == null) {
+            postMain { callback(Result.failure(IllegalStateException("System VPN tunnel is not active."))) }
+            return
+        }
+        runOnWorker {
+            val parsed = TunnVpnJson.parseOk(nativeApi.setRewriteHosts(tunId, originsJSON))
+            if (!parsed.ok) {
+                postMain {
+                    callback(Result.failure(IllegalStateException(parsed.error ?: "Failed to update rewrite hosts.")))
+                }
+                return@runOnWorker
+            }
+            postMain { callback(Result.success(Unit)) }
+        }
+    }
+
     internal fun onServiceStart(service: TunnVpnService) {
         val pending: PendingStart?
         val currentGen: Long
@@ -576,6 +607,10 @@ internal object TunnVpnRuntime {
                 }
                 failPendingStart(service, pending, parsed.error ?: "System VPN failed to start.")
                 return@runOnWorker
+            }
+
+            if (params.rewriteHostsJSON.isNotEmpty() && params.rewriteHostsJSON != "[]") {
+                runCatching { nativeApi.setRewriteHosts(parsed.id, params.rewriteHostsJSON) }
             }
 
             var superseded = false

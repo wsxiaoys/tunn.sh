@@ -63,6 +63,7 @@ _tunn_socks_update_nodes
 _tunn_tun_set_default_interface
 _tunn_tun_set_exit
 _tunn_tun_set_protect_callback
+_tunn_tun_set_rewrite_hosts
 _tunn_tun_set_route_policy
 _tunn_tun_start
 _tunn_tun_status

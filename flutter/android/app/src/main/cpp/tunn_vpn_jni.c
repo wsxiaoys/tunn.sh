@@ -28,6 +28,7 @@ typedef char *(*tunn_tun_stop_fn)(const char *id);
 typedef char *(*tunn_tun_update_nodes_fn)(const char *id, const char *nodesJSON);
 typedef char *(*tunn_tun_set_exit_fn)(const char *id, const char *nodeName);
 typedef char *(*tunn_tun_set_route_policy_fn)(const char *id, const char *policy);
+typedef char *(*tunn_tun_set_rewrite_hosts_fn)(const char *id, const char *originsJSON);
 typedef char *(*tunn_tun_status_fn)(const char *id);
 typedef void (*tunn_dial_free_fn)(char *c);
 
@@ -43,6 +44,7 @@ static tunn_tun_stop_fn g_fn_tun_stop = NULL;
 static tunn_tun_update_nodes_fn g_fn_tun_update_nodes = NULL;
 static tunn_tun_set_exit_fn g_fn_tun_set_exit = NULL;
 static tunn_tun_set_route_policy_fn g_fn_tun_set_route_policy = NULL;
+static tunn_tun_set_rewrite_hosts_fn g_fn_tun_set_rewrite_hosts = NULL;
 static tunn_tun_status_fn g_fn_tun_status = NULL;
 static tunn_dial_free_fn g_fn_dial_free = NULL;
 
@@ -74,12 +76,14 @@ static bool resolve_libtunn_locked(void) {
     g_fn_tun_update_nodes = (tunn_tun_update_nodes_fn)dlsym(g_lib_handle, "tunn_tun_update_nodes");
     g_fn_tun_set_exit = (tunn_tun_set_exit_fn)dlsym(g_lib_handle, "tunn_tun_set_exit");
     g_fn_tun_set_route_policy = (tunn_tun_set_route_policy_fn)dlsym(g_lib_handle, "tunn_tun_set_route_policy");
+    g_fn_tun_set_rewrite_hosts = (tunn_tun_set_rewrite_hosts_fn)dlsym(g_lib_handle, "tunn_tun_set_rewrite_hosts");
     g_fn_tun_status = (tunn_tun_status_fn)dlsym(g_lib_handle, "tunn_tun_status");
     g_fn_dial_free = (tunn_dial_free_fn)dlsym(g_lib_handle, "tunn_dial_free");
 
     if (!g_fn_set_protect || !g_fn_tun_start || !g_fn_tun_stop ||
         !g_fn_tun_update_nodes || !g_fn_tun_set_exit ||
-        !g_fn_tun_set_route_policy || !g_fn_tun_status || !g_fn_dial_free) {
+        !g_fn_tun_set_route_policy || !g_fn_tun_set_rewrite_hosts ||
+        !g_fn_tun_status || !g_fn_dial_free) {
         LOGE("dlsym failed while resolving tunn_tun_* symbols from libtunn.so");
         return false;
     }
@@ -370,6 +374,24 @@ Java_sh_tunn_app_TunnVpnNative_nativeSetRoutePolicy(
     char *raw = g_fn_tun_set_route_policy(id, policy);
     release_utf(env, j_id, id);
     release_utf(env, j_policy, policy);
+    return take_go_json(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_sh_tunn_app_TunnVpnNative_nativeSetRewriteHosts(
+    JNIEnv *env,
+    jobject thiz,
+    jstring j_id,
+    jstring j_origins_json) {
+    (void)thiz;
+    if (!ensure_libtunn()) {
+        return (*env)->NewStringUTF(env, "{\"error\":\"libtunn.so unavailable\"}");
+    }
+    const char *id = borrow_utf(env, j_id);
+    const char *origins_json = borrow_utf(env, j_origins_json);
+    char *raw = g_fn_tun_set_rewrite_hosts(id, origins_json);
+    release_utf(env, j_id, id);
+    release_utf(env, j_origins_json, origins_json);
     return take_go_json(env, raw);
 }
 

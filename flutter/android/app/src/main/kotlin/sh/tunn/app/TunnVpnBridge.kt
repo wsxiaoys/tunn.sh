@@ -29,6 +29,7 @@ internal interface TunnVpnController {
         callback: (Result<TunnVpnSnapshot>) -> Unit,
     )
     fun setRoutePolicy(policy: String, callback: (Result<Unit>) -> Unit)
+    fun setRewriteHosts(originsJSON: String, callback: (Result<Unit>) -> Unit)
 }
 
 internal class AndroidTunnVpnController(
@@ -63,6 +64,9 @@ internal class AndroidTunnVpnController(
 
     override fun setRoutePolicy(policy: String, callback: (Result<Unit>) -> Unit) =
         TunnVpnRuntime.setRoutePolicy(policy, callback)
+
+    override fun setRewriteHosts(originsJSON: String, callback: (Result<Unit>) -> Unit) =
+        TunnVpnRuntime.setRewriteHosts(originsJSON, callback)
 }
 
 /**
@@ -181,6 +185,7 @@ class TunnVpnBridge internal constructor(
             "updateNodes" -> handleUpdateNodes(call.arguments, result)
             "setExit" -> handleSetExit(call.arguments, result)
             "setRoutePolicy" -> handleSetRoutePolicy(call.arguments, result)
+            "setRewriteHosts" -> handleSetRewriteHosts(call.arguments, result)
             else -> result.notImplemented()
         }
     }
@@ -298,6 +303,25 @@ class TunnVpnBridge internal constructor(
                         result.error(
                             "set_route_policy_failed",
                             err.message ?: "Failed to update route policy.",
+                            null,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    private fun handleSetRewriteHosts(arguments: Any?, result: MethodChannel.Result) {
+        val args = arguments as? Map<*, *>
+        val originsJSON = TunnVpnStartParams.encodeStringListJson(args?.get("origins"))
+        controller.setRewriteHosts(originsJSON) { outcome ->
+            postMain {
+                outcome.fold(
+                    onSuccess = { result.success(null) },
+                    onFailure = { err ->
+                        result.error(
+                            "set_rewrite_hosts_failed",
+                            err.message ?: "Failed to update rewrite hosts.",
                             null,
                         )
                     },

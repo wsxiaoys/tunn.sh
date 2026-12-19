@@ -84,6 +84,7 @@ class TunnVpnBridgeTest {
             ),
         )
         var lastRoutePolicy: String? = null
+        var lastRewriteHostsJson: String? = null
 
         override fun addListener(listener: (TunnVpnSnapshot) -> Unit) {
             listeners.add(listener)
@@ -132,6 +133,11 @@ class TunnVpnBridgeTest {
 
         override fun setRoutePolicy(policy: String, callback: (Result<Unit>) -> Unit) {
             lastRoutePolicy = policy
+            callback(Result.success(Unit))
+        }
+
+        override fun setRewriteHosts(originsJSON: String, callback: (Result<Unit>) -> Unit) {
+            lastRewriteHostsJson = originsJSON
             callback(Result.success(Unit))
         }
 
@@ -186,6 +192,7 @@ class TunnVpnBridgeTest {
                 "exitNode" to "tokyo",
                 "routePolicy" to "only:86",
                 "upstreamDNS" to "1.1.1.1:53",
+                "rewriteHosts" to listOf("laptop.tunn:22879", "mac.tunn:5173"),
             ),
         )!!
         assertEquals("tunn.sh:22", params.relay)
@@ -201,7 +208,13 @@ class TunnVpnBridgeTest {
         assertEquals("tokyo", arr.getJSONObject(0).getString("name"))
         assertEquals("ssh-ed25519 BBBB", arr.getJSONObject(0).getString("host_key"))
 
+        val rewriteArr = JSONArray(params.rewriteHostsJSON)
+        assertEquals(2, rewriteArr.length())
+        assertEquals("laptop.tunn:22879", rewriteArr.getString(0))
+        assertEquals("mac.tunn:5173", rewriteArr.getString(1))
+
         assertEquals("[]", TunnVpnStartParams.encodeNodesJson(null))
+        assertEquals("[]", TunnVpnStartParams.encodeStringListJson(null))
     }
 
     @Test
@@ -307,6 +320,7 @@ class TunnVpnBridgeTest {
                     "nodes" to listOf(mapOf("name" to "tokyo", "host_key" to "ssh-ed25519 BBBB")),
                     "exitNode" to "tokyo",
                     "routePolicy" to "bypass:86",
+                    "rewriteHosts" to listOf("laptop.tunn:22879"),
                 ),
             ),
             resStart,
@@ -318,8 +332,9 @@ class TunnVpnBridgeTest {
         assertEquals("tokyo", startMap["exitNode"])
         assertEquals("direct_wan", startMap["exitStatus"])
         assertEquals("tokyo", controller.startParams?.exitNode)
+        assertEquals("""["laptop.tunn:22879"]""", controller.startParams?.rewriteHostsJSON)
 
-        // updateNodes, setExit, setRoutePolicy.
+        // updateNodes, setExit, setRoutePolicy, setRewriteHosts.
         val resNodes = RecordingResult()
         bridge.onMethodCall(
             MethodCall("updateNodes", mapOf("nodes" to listOf(mapOf("name" to "london", "host_key" to "k")))),
@@ -339,6 +354,17 @@ class TunnVpnBridgeTest {
         bridge.onMethodCall(MethodCall("setRoutePolicy", mapOf("policy" to "only:86")), resPolicy)
         assertTrue(resPolicy.successCalled)
         assertEquals("only:86", controller.lastRoutePolicy)
+
+        val resRewrite = RecordingResult()
+        bridge.onMethodCall(
+            MethodCall("setRewriteHosts", mapOf("origins" to listOf("laptop.tunn:22879", "mac.tunn:3000"))),
+            resRewrite,
+        )
+        assertTrue(resRewrite.successCalled)
+        val rewriteJson = JSONArray(controller.lastRewriteHostsJson)
+        assertEquals(2, rewriteJson.length())
+        assertEquals("laptop.tunn:22879", rewriteJson.getString(0))
+        assertEquals("mac.tunn:3000", rewriteJson.getString(1))
 
         // Event stream forwards external disconnect (e.g. VpnService.onRevoke()).
         val sink = RecordingEventSink()
@@ -434,6 +460,7 @@ class TunnVpnBridgeTest {
                 override fun updateNodes(id: String, nodesJSON: String): String = """{"ok":true}"""
                 override fun setExit(id: String, nodeName: String): String = """{"ok":true}"""
                 override fun setRoutePolicy(id: String, policy: String): String = """{"ok":true}"""
+                override fun setRewriteHosts(id: String, originsJSON: String): String = """{"ok":true}"""
                 override fun status(id: String): String = """{"ok":true}"""
             }
 

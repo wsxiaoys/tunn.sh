@@ -22,6 +22,7 @@ class _FakeSystemVpnService implements SystemVpnService {
   final List<List<Map<String, String>>> updateNodesCalls =
       <List<Map<String, String>>>[];
   final List<String> setRoutePolicyCalls = <String>[];
+  final List<List<String>> setRewriteHostsCalls = <List<String>>[];
   int installCalls = 0;
   int stopCalls = 0;
 
@@ -94,6 +95,11 @@ class _FakeSystemVpnService implements SystemVpnService {
   @override
   Future<void> setRoutePolicy(String policy) async {
     setRoutePolicyCalls.add(policy);
+  }
+
+  @override
+  Future<void> setRewriteHosts(List<String> origins) async {
+    setRewriteHostsCalls.add(List<String>.of(origins));
   }
 
   @override
@@ -1036,6 +1042,77 @@ void main() {
         expect(proxy.isRunning, isTrue);
         expect(driverFactory.last.proxyUpdates, isNotEmpty);
         expect(driverFactory.last.proxyUpdates.last.$2, greaterThan(0));
+      },
+    );
+
+    test(
+      'System VPN receives rewriteHosts on toggle, restart hydration, and reconnect',
+      () async {
+        final kv = MemoryKvStore();
+        final storage = BrowserStorageRepository(kv);
+        await storage.saveVpnModeEnabled(true);
+        await storage.saveRewriteHosts({'laptop.tunn:22879': true});
+
+        final vpn = _FakeSystemVpnService()
+          ..currentState = const SystemVpnSnapshot(
+            status: SystemVpnStatus.connected,
+            profileInstalled: true,
+            exitNodeName: 'tokyo-vps',
+            exitStatus: 'direct-wan',
+          );
+        addTearDown(vpn.close);
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async => const TunnSocksEndpoint(
+            addr: '127.0.0.1:41000',
+            user: 'u',
+            password: 'p',
+          ),
+          systemVpn: vpn,
+          storage: storage,
+          createDriver: FakeBrowserWebViewDriver.new,
+        );
+        addTearDown(workspace.dispose);
+
+        // Wait for _hydrateVpnState() microtask, then loadPersisted().
+        await Future<void>.delayed(Duration.zero);
+        await workspace.loadPersisted();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(vpn.setRewriteHostsCalls, isNotEmpty);
+        expect(vpn.setRewriteHostsCalls.last, ['laptop.tunn:22879']);
+
+        // Toggling another origin while VPN is active syncs immediately.
+        workspace.setRewriteHostForOrigin('mac.tunn:5173', true);
+        await Future<void>.delayed(Duration.zero);
+        expect(vpn.setRewriteHostsCalls.last, [
+          'laptop.tunn:22879',
+          'mac.tunn:5173',
+        ]);
+
+        // External disconnect followed by reconnect re-syncs rewriteHosts.
+        final callsBeforeReconnect = vpn.setRewriteHostsCalls.length;
+        vpn.emit(
+          const SystemVpnSnapshot(
+            status: SystemVpnStatus.disconnected,
+            profileInstalled: true,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        vpn.emit(
+          const SystemVpnSnapshot(
+            status: SystemVpnStatus.connected,
+            profileInstalled: true,
+            exitNodeName: 'tokyo-vps',
+            exitStatus: 'direct-wan',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(vpn.setRewriteHostsCalls.length, greaterThan(callsBeforeReconnect));
+        expect(vpn.setRewriteHostsCalls.last, [
+          'laptop.tunn:22879',
+          'mac.tunn:5173',
+        ]);
       },
     );
   });
