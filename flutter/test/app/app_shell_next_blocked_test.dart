@@ -35,7 +35,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't1',
@@ -61,7 +61,7 @@ void main() {
           ),
           RoomNode(
             name: 'server',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 's1',
@@ -255,7 +255,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't1',

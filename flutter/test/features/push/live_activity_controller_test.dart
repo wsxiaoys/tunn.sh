@@ -72,7 +72,7 @@ RoomInfo _room(List<RoomAgent> agents) => RoomInfo(
   nodes: [
     RoomNode(
       name: 'workstation-a',
-      online: true,
+      status: NodeStatus.online,
       agents: agents,
     ),
   ],
@@ -109,7 +109,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               _agent('t1', AgentState.working),
               _agent('t2', AgentState.working),
@@ -121,7 +121,7 @@ void main() {
           ),
           RoomNode(
             name: 'workstation-b',
-            online: false,
+            status: NodeStatus.offline,
             agents: [
               _agent('t7', AgentState.blocked),
               _agent('t8', AgentState.error),

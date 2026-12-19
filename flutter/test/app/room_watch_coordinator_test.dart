@@ -17,7 +17,7 @@ void main() {
         info: const RoomInfo(
           room: 'room-1',
           self: 'phone',
-          nodes: [RoomNode(name: 'mac', online: true)],
+          nodes: [RoomNode(name: 'mac', status: NodeStatus.online)],
         ),
       ),
     );
@@ -48,8 +48,8 @@ void main() {
         'room': 'room-1',
         'self': 'phone',
         'nodes': [
-          {'name': 'mac', 'online': true},
-          {'name': 'linux', 'online': true},
+          {'name': 'mac', 'status': 'online'},
+          {'name': 'linux', 'status': 'online'},
         ],
       }),
     );

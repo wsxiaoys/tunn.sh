@@ -100,7 +100,7 @@ function applyExitData(
     ? ex.nodes.filter((n) => Boolean(n && n.relay && n.name))
     : [];
   const nodesSig = JSON.stringify(
-    relayNodes.map((n) => [n.name, Boolean(n.online), n.nat || ""]),
+    relayNodes.map((n) => [n.name, n.status || "", n.nat || ""]),
   );
 
   let draftNode = prev.draftNode;

@@ -391,7 +391,7 @@ func TestExitStreamRelayGating(t *testing.T) {
 	var parsed struct {
 		Nodes []struct {
 			Name   string `json:"name"`
-			Online bool   `json:"online"`
+			Status string `json:"status"`
 			Relay  *bool  `json:"relay"`
 		} `json:"nodes"`
 	}
@@ -403,13 +403,13 @@ func TestExitStreamRelayGating(t *testing.T) {
 		switch n.Name {
 		case "exit-on":
 			seenOn = true
-			if !n.Online || n.Relay == nil || !*n.Relay {
-				t.Fatalf("exit-on in info --json = %+v, want online=true relay=true", n)
+			if n.Status != "online" || n.Relay == nil || !*n.Relay {
+				t.Fatalf("exit-on in info --json = %+v, want status=online relay=true", n)
 			}
 		case "exit-off":
 			seenOff = true
-			if !n.Online || (n.Relay != nil && *n.Relay) {
-				t.Fatalf("exit-off in info --json = %+v, want online=true relay omitted/false", n)
+			if n.Status != "online" || (n.Relay != nil && *n.Relay) {
+				t.Fatalf("exit-off in info --json = %+v, want status=online relay omitted/false", n)
 			}
 		}
 	}

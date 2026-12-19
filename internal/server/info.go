@@ -161,14 +161,21 @@ type infoClient struct {
 	SHA256  string `json:"sha256,omitempty"`
 }
 
-// infoNode is one reachable node: its name, online/wakeable state, and note
-// always; its platform and host key while it is online. Wakeable is true when
-// the node is backed by an exec upstream so dialing it wakes it on demand.
+// nodeStatus values emitted on infoNode.Status and in plain-text `info`.
+const (
+	nodeStatusOnline   = "online"
+	nodeStatusSleeping = "sleeping"
+	nodeStatusOffline  = "offline"
+)
+
+// infoNode is one reachable node: its name, status ("online", "sleeping", or
+// "offline"), and note always; its platform and host key while it is online.
+// Status is "sleeping" when the node is offline and backed by a configured
+// exec upstream so dialing it wakes it on demand.
 // HostKey is omitted when the node reported none.
 type infoNode struct {
 	Name       string `json:"name"`
-	Online     bool   `json:"online"`
-	Wakeable   bool   `json:"wakeable"`
+	Status     string `json:"status"`
 	Platform   string `json:"platform,omitempty"`
 	Note       string `json:"note"`
 	Restricted bool   `json:"restricted,omitempty"`
@@ -215,9 +222,15 @@ func (s *Server) onlineAgents(online []mesh.NodeInfo) map[string]*proto.AgentsBl
 	return s.Mesh.Agents(keys)
 }
 
+// nodeWakeable reports whether m is backed by a configured exec upstream that
+// can wake it on demand.
+func (s *Server) nodeWakeable(m store.Node) bool {
+	return m.Upstream != "" && s.execUpstreams[m.Upstream] != nil
+}
+
 // marshalInfoJSON builds and marshals one infoOutput JSON line.
 func (s *Server) marshalInfoJSON(room store.Room, me store.LookupResult, online []mesh.NodeInfo) ([]byte, error) {
-	return marshalInfoJSONWithAgents(room, me, online, s.onlineAgents(online))
+	return marshalInfoJSONWithAgents(room, me, online, s.onlineAgents(online), s.nodeWakeable)
 }
 
 // trimBlobForCaller returns a copy of b containing only the caller's single
@@ -248,7 +261,7 @@ func infoNodes(room store.Room, me store.LookupResult) []store.Node {
 	return mesh.Reachable(room, me)
 }
 
-func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob) ([]byte, error) {
+func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob, wakeable func(store.Node) bool) ([]byte, error) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
 		on[n.Key] = n
@@ -259,12 +272,12 @@ func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []
 	for _, m := range nodes {
 		n := infoNode{
 			Name:       m.Name,
-			Wakeable:   m.Upstream != "",
+			Status:     nodeStatusOffline,
 			Note:       store.NormalizeNote(m.Note),
 			Restricted: m.Restricted,
 		}
 		if node, ok := on[m.Key]; ok {
-			n.Online = true
+			n.Status = nodeStatusOnline
 			n.Platform = node.Platform
 			n.HostKey = node.HostKey
 			n.NAT = node.NAT
@@ -279,6 +292,8 @@ func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []
 			if b := trimBlobForCaller(blobs[m.Key], callerFP); b != nil {
 				n.Blob = b
 			}
+		} else if wakeable != nil && wakeable(m) {
+			n.Status = nodeStatusSleeping
 		}
 		out.Nodes = append(out.Nodes, n)
 	}
@@ -345,8 +360,10 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, 
 			r.status = orDash(node.Platform)
 			r.net = netLabel(node)
 			r.cmd = mesh.JumpCmd(m.Name)
+		} else if s.nodeWakeable(m) {
+			r.status = nodeStatusSleeping
 		} else {
-			r.status = "offline"
+			r.status = nodeStatusOffline
 		}
 		rows = append(rows, r)
 		nameW = max(nameW, utf8.RuneCountInString(r.name))

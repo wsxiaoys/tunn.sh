@@ -257,10 +257,10 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 	upFetchExitNodes = func(_ context.Context, _ string) ([]exitNodeInfo, error) {
 		fetchCalls.Add(1)
 		return []exitNodeInfo{
-			{Name: "plain", Online: true, Relay: false, HostKey: "hk-plain"},
-			{Name: "sym-node", Online: true, Relay: true, NAT: "symmetric", HostKey: "hk-sym"},
-			{Name: "offline-relay", Online: false, Relay: true, HostKey: "hk-off"},
-			{Name: "gpu", Online: true, Relay: true, NAT: "full-cone", HostKey: "hk-gpu"},
+			{Name: "plain", Status: "online", Relay: false, HostKey: "hk-plain"},
+			{Name: "sym-node", Status: "online", Relay: true, NAT: "symmetric", HostKey: "hk-sym"},
+			{Name: "offline-relay", Status: "offline", Relay: true, HostKey: "hk-off"},
+			{Name: "gpu", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-gpu"},
 		}, nil
 	}
 
@@ -526,8 +526,8 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
 	upFetchExitNodes = func(_ context.Context, _ string) ([]exitNodeInfo, error) {
 		return []exitNodeInfo{
-			{Name: "gpu", Online: true, Relay: true, NAT: "full-cone", HostKey: "hk-gpu"},
-			{Name: "sym-node", Online: true, Relay: true, NAT: "symmetric", HostKey: "hk-sym"},
+			{Name: "gpu", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-gpu"},
+			{Name: "sym-node", Status: "online", Relay: true, NAT: "symmetric", HostKey: "hk-sym"},
 		}, nil
 	}
 	upExitDial = func(_ string, _ io.Writer) exit.DialFunc {
@@ -746,9 +746,9 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 	upLoadPACState = func(string) (sysproxy.State, bool, error) { return sysproxy.State{}, false, nil }
 
 	rawNodes := []exitNodeInfo{
-		{Name: "self-box", Online: true, Relay: true, NAT: "cone"},
-		{Name: "peer-relay", Online: true, Relay: true, NAT: "cone"},
-		{Name: "peer-client", Online: true, Relay: false},
+		{Name: "self-box", Status: "online", Relay: true, NAT: "cone"},
+		{Name: "peer-relay", Status: "online", Relay: true, NAT: "cone"},
+		{Name: "peer-client", Status: "online", Relay: false},
 	}
 
 	// 1. defaultExitNode skips the local node even when it is first and highest-ranked.
@@ -983,8 +983,8 @@ func TestRefreshExitNodesDeduplicatesConcurrentCalls(t *testing.T) {
 		started <- struct{}{}
 		<-release
 		return []exitNodeInfo{
-			{Name: "plain", Online: true, Relay: false},
-			{Name: "gpu", Online: true, Relay: true, NAT: "full-cone"},
+			{Name: "plain", Status: "online", Relay: false},
+			{Name: "gpu", Status: "online", Relay: true, NAT: "full-cone"},
 		}, nil
 	}
 
@@ -1044,7 +1044,7 @@ func TestRefreshExitNodesCancelledWaiterDoesNotCorruptSharedFetch(t *testing.T) 
 			return nil, err
 		}
 		return []exitNodeInfo{
-			{Name: "gpu", Online: true, Relay: true, NAT: "full-cone"},
+			{Name: "gpu", Status: "online", Relay: true, NAT: "full-cone"},
 		}, nil
 	}
 

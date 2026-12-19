@@ -156,9 +156,9 @@ _pumpCoordinatorHost(
         room: 'test-room',
         self: 'phone',
         nodes: <RoomNode>[
-          RoomNode(name: 'dev-mini', online: false),
-          RoomNode(name: 'workstation-a', online: true),
-          RoomNode(name: 'build-box', online: true),
+          RoomNode(name: 'dev-mini', status: NodeStatus.offline),
+          RoomNode(name: 'workstation-a', status: NodeStatus.online),
+          RoomNode(name: 'build-box', status: NodeStatus.online),
         ],
       ),
     ),

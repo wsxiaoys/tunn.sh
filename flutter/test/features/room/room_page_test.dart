@@ -77,8 +77,8 @@ void main() {
     (tester) async {
       RoomNode? opened;
       final controller = await readyController(const [
-        RoomNode(name: 'laptop', online: true),
-        RoomNode(name: 'gpu', online: false),
+        RoomNode(name: 'laptop', status: NodeStatus.online),
+        RoomNode(name: 'gpu', status: NodeStatus.offline),
       ]);
 
       await tester.pumpWidget(
@@ -100,23 +100,21 @@ void main() {
   );
 
   testWidgets(
-    'online, wakeable sleeping, and plain offline nodes render distinct states',
+    'online, sleeping, and offline nodes render distinct states',
     (tester) async {
       final opened = <String>[];
       final controller = await readyController(const [
         RoomNode(
           name: 'laptop',
-          online: true,
-          wakeable: true,
+          status: NodeStatus.online,
           platform: 'darwin/arm64',
         ),
         RoomNode(
           name: 'sb-a1b2',
-          online: false,
-          wakeable: true,
+          status: NodeStatus.sleeping,
           note: 'on-demand sandbox',
         ),
-        RoomNode(name: 'gpu', online: false, wakeable: false),
+        RoomNode(name: 'gpu', status: NodeStatus.offline),
       ]);
 
       await tester.pumpWidget(
@@ -147,8 +145,8 @@ void main() {
         find.ancestor(of: cardFor(name), matching: find.byType(Opacity)).first,
       );
 
-      // (a) Online (+ wakeable) node: green dot, full opacity, web action +
-      // chevron, tappable.
+      // (a) Online node: green dot, full opacity, web action + chevron,
+      // tappable.
       expect(
         (dotFor('laptop').decoration! as BoxDecoration).color,
         const Color(0xFF22C55E),
@@ -166,8 +164,8 @@ void main() {
         findsOneWidget,
       );
 
-      // (b) Wakeable + sleeping node: amber dot, full opacity, sleeping
-      // subtitle + note, chevron without web action, tappable.
+      // (b) Sleeping node: amber dot, full opacity, sleeping subtitle + note,
+      // chevron without web action, tappable.
       expect(
         (dotFor('sb-a1b2').decoration! as BoxDecoration).color,
         const Color(0xFFF59E0B),
@@ -227,11 +225,11 @@ void main() {
     (tester) async {
       const onlineNode = RoomNode(
         name: 'laptop',
-        online: true,
+        status: NodeStatus.online,
         platform: 'darwin/arm64',
         note: 'primary workstation',
       );
-      const offlineNode = RoomNode(name: 'gpu', online: false);
+      const offlineNode = RoomNode(name: 'gpu', status: NodeStatus.offline);
       final controller = await readyController(const [onlineNode, offlineNode]);
       final workspace = TerminalWorkspaceController(
         FakeTerminalRepository.noNetwork(),
@@ -302,7 +300,7 @@ void main() {
     (tester) async {
       var appearanceOpened = 0;
       final controller = await readyController(const [
-        RoomNode(name: 'laptop', online: true),
+        RoomNode(name: 'laptop', status: NodeStatus.online),
       ]);
 
       await tester.pumpWidget(
@@ -335,9 +333,9 @@ void main() {
     tester,
   ) async {
     final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true, platform: 'darwin/arm64'),
-      RoomNode(name: 'nas', online: true),
-      RoomNode(name: 'gpu', online: false),
+      RoomNode(name: 'laptop', status: NodeStatus.online, platform: 'darwin/arm64'),
+      RoomNode(name: 'nas', status: NodeStatus.online),
+      RoomNode(name: 'gpu', status: NodeStatus.offline),
     ]);
 
     await tester.pumpWidget(wrap(controller));
@@ -393,7 +391,7 @@ void main() {
     tester,
   ) async {
     final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: false),
+      RoomNode(name: 'laptop', status: NodeStatus.offline),
     ]);
 
     await tester.pumpWidget(wrap(controller));
@@ -406,7 +404,7 @@ void main() {
   testWidgets('tapping the room header opens Room info', (tester) async {
     var roomInfoOpened = 0;
     final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'laptop', status: NodeStatus.online),
     ]);
 
     await tester.pumpWidget(
@@ -432,7 +430,7 @@ void main() {
   ) async {
     var disconnects = 0;
     final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'laptop', status: NodeStatus.online),
     ]);
 
     await tester.pumpWidget(
@@ -455,7 +453,7 @@ void main() {
   testWidgets('disconnecting with a live session confirms first', (
     tester,
   ) async {
-    const node = RoomNode(name: 'laptop', online: true);
+    const node = RoomNode(name: 'laptop', status: NodeStatus.online);
     final controller = await readyController(const [node]);
     final workspace = TerminalWorkspaceController(
       FakeTerminalRepository.noNetwork(),
@@ -503,7 +501,7 @@ void main() {
     tester,
   ) async {
     final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'laptop', status: NodeStatus.online),
     ]);
     final browser = BrowserWorkspaceController(
       startProxy: () async => throw StateError('no proxy in this test'),
@@ -534,13 +532,13 @@ void main() {
       final controller = await readyController(const [
         RoomNode(
           name: 'gpu-box',
-          online: true,
+          status: NodeStatus.online,
           platform: 'linux/amd64',
           note:
               'A long description that runs on and on well past the second '
               'line, clipping mid-sentence without an ellipsis if unhandled',
         ),
-        RoomNode(name: 'raspberry', online: false),
+        RoomNode(name: 'raspberry', status: NodeStatus.offline),
       ]);
 
       await tester.pumpWidget(wrap(controller));
@@ -588,7 +586,7 @@ void main() {
   group('cross-node Agents section', () {
     testWidgets('is hidden when there are no agents', (tester) async {
       final controller = await readyController(const [
-        RoomNode(name: 'laptop', online: true),
+        RoomNode(name: 'laptop', status: NodeStatus.online),
       ]);
 
       await tester.pumpWidget(wrap(controller));
@@ -614,7 +612,7 @@ void main() {
         final controller = await readyController(const [
           RoomNode(
             name: 'gpu',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't-idle',
@@ -635,7 +633,7 @@ void main() {
           ),
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't-err',
@@ -710,7 +708,7 @@ void main() {
       final controller = await readyController(const [
         RoomNode(
           name: 'laptop',
-          online: true,
+          status: NodeStatus.online,
           agents: [
             RoomAgent(
               tab: 'pane-42',
@@ -754,7 +752,7 @@ void main() {
         final controller = await readyController(const [
           RoomNode(
             name: 'zebra',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 'tab-2',
@@ -770,7 +768,7 @@ void main() {
           ),
           RoomNode(
             name: 'alpha',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 'tab-9',
@@ -814,7 +812,7 @@ void main() {
         final controller = await readyController(const [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             platform: 'linux/amd64',
             agents: [
               RoomAgent(
@@ -874,7 +872,7 @@ void main() {
         final controller = await readyController(const [
           RoomNode(
             name: 'workstation-a',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't-blk',
@@ -1031,7 +1029,7 @@ void main() {
         final controller = await readyNeutralController(const [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't-1',
@@ -1131,7 +1129,7 @@ void main() {
         final controller = await readyNeutralController(const [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't-1',
@@ -1191,7 +1189,7 @@ void main() {
         final controller = await readyNeutralController(const [
           RoomNode(
             name: 'workstation-a',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't-2',
@@ -1255,7 +1253,7 @@ void main() {
         final controller = await readyNeutralController(const [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't-err',
@@ -1303,7 +1301,7 @@ void main() {
         final controller = await readyNeutralController(const [
           RoomNode(
             name: 'workstation-b',
-            online: false,
+            status: NodeStatus.offline,
             agents: [
               RoomAgent(
                 tab: 't-off',
@@ -1314,7 +1312,7 @@ void main() {
           ),
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't-on',
@@ -1390,7 +1388,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'workstation-a',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   RoomAgent(
                     tab: 't-1',
@@ -1433,7 +1431,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: false,
+              status: NodeStatus.offline,
               agents: [
                 RoomAgent(
                   tab: 't-1',
@@ -1475,7 +1473,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'laptop',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   RoomAgent(
                     tab: 't-1',
@@ -1506,7 +1504,7 @@ void main() {
         client.info = const RoomInfo(
           room: 'ab12',
           self: 'alice',
-          nodes: [RoomNode(name: 'laptop', online: true)],
+          nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
         );
         await controller.refresh();
         await tester.pumpAndSettle();
@@ -1518,7 +1516,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'laptop',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 't-1',
@@ -1547,7 +1545,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'laptop',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   RoomAgent(
                     tab: 't-1',
@@ -1578,7 +1576,7 @@ void main() {
         client.info = const RoomInfo(
           room: 'ab12',
           self: 'alice',
-          nodes: [RoomNode(name: 'laptop', online: true)],
+          nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
         );
         await controller.refresh();
         await tester.pump();
@@ -1594,7 +1592,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'laptop',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 't-1',
@@ -1623,7 +1621,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'laptop',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   RoomAgent(
                     tab: 't-1',
@@ -1663,7 +1661,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'laptop',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 't-1',
@@ -1709,7 +1707,7 @@ void main() {
         final nextController = await readyNeutralController(const [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't-1',

@@ -59,7 +59,7 @@ void main() {
         bookmarks: const [],
         recents: const [],
         nodes: const [
-          RoomNode(name: 'laptop', online: true, platform: 'darwin/arm64'),
+          RoomNode(name: 'laptop', status: NodeStatus.online, platform: 'darwin/arm64'),
         ],
       );
 
@@ -77,8 +77,8 @@ void main() {
         bookmarks: const [],
         recents: const [],
         nodes: const [
-          RoomNode(name: 'gpu', online: false),
-          RoomNode(name: 'laptop', online: true),
+          RoomNode(name: 'gpu', status: NodeStatus.offline),
+          RoomNode(name: 'laptop', status: NodeStatus.online),
         ],
       );
 
@@ -102,7 +102,7 @@ void main() {
         query: 't',
         bookmarks: [bookmark('http://box.tunn:3000', 'Box')],
         recents: const ['http://prom.tunn:9090'],
-        nodes: const [RoomNode(name: 'laptop', online: true)],
+        nodes: const [RoomNode(name: 'laptop', status: NodeStatus.online)],
       );
 
       expect(
@@ -140,8 +140,8 @@ void main() {
         bookmarks: [bookmark('http://box.tunn:3000', 'Box dev')],
         recents: const ['http://prom.tunn:9090'],
         nodes: const [
-          RoomNode(name: 'laptop', online: true),
-          RoomNode(name: 'gpu', online: false),
+          RoomNode(name: 'laptop', status: NodeStatus.online),
+          RoomNode(name: 'gpu', status: NodeStatus.offline),
         ],
       );
 

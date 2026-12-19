@@ -11,7 +11,7 @@ export interface RecentOrigin {
 
 export interface ExitNodeInfo {
   name: string;
-  online: boolean;
+  status: string;
   platform?: string;
   note?: string;
   host_key?: string;

@@ -19,7 +19,7 @@ void main() {
         cachedRoom: const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          nodes: [RoomNode(name: 'cached-laptop', online: true)],
+          nodes: [RoomNode(name: 'cached-laptop', status: NodeStatus.online)],
         ),
       );
       await repository.createIdentity();
@@ -27,7 +27,7 @@ void main() {
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          nodes: [RoomNode(name: 'fresh-gpu', online: true)],
+          nodes: [RoomNode(name: 'fresh-gpu', status: NodeStatus.online)],
         ),
       )..gate = Completer<void>();
       final controller = RoomController(repository, client);

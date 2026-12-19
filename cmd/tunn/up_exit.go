@@ -39,7 +39,7 @@ const (
 // exposed in LocalAPI exit responses.
 type exitNodeInfo struct {
 	Name     string `json:"name"`
-	Online   bool   `json:"online"`
+	Status   string `json:"status"`
 	Platform string `json:"platform,omitempty"`
 	Note     string `json:"note,omitempty"`
 	HostKey  string `json:"host_key,omitempty"`
@@ -190,7 +190,7 @@ func exitNodeRank(n exitNodeInfo) int {
 	if !n.Relay {
 		return 3
 	}
-	if !n.Online {
+	if n.Status != "online" {
 		return 2
 	}
 	if strings.EqualFold(strings.TrimSpace(n.NAT), "symmetric") {

@@ -42,7 +42,7 @@ RoomInfo _room({
   self: self,
   nodes:
       nodes ??
-      [RoomNode(name: node, online: online, agents: agents ?? const [])],
+      [RoomNode(name: node, status: online ? NodeStatus.online : NodeStatus.offline, agents: agents ?? const [])],
 );
 
 InboxEntry _entry(
@@ -156,7 +156,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               _agent('t-blk', AgentState.blocked, kind: AgentBlockedKind.permission, title: 'blocked-agent', since: '2026-12-05T10:00:00Z'),
               _agent('t-err', AgentState.error, title: 'error-agent', since: '2026-12-05T10:05:00Z'),
@@ -168,7 +168,7 @@ void main() {
           ),
           RoomNode(
             name: 'offline-box',
-            online: false,
+            status: NodeStatus.offline,
             agents: [
               _agent('t-off', AgentState.blocked, title: 'offline-blocked', since: '2026-12-05T09:00:00Z'),
             ],
@@ -211,7 +211,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'zebra',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               _agent('b-new', AgentState.blocked, since: '2026-12-05T11:00:00Z'),
               _agent('b-tie', AgentState.blocked, since: '2026-12-05T10:00:00Z'),
@@ -223,7 +223,7 @@ void main() {
           ),
           RoomNode(
             name: 'alpha',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               _agent('b-tie', AgentState.blocked, since: '2026-12-05T10:00:00Z'),
               _agent('b-oldest', AgentState.blocked, since: '2026-12-05T09:30:00Z'),
@@ -537,12 +537,12 @@ void main() {
         nodes: [
           RoomNode(
             name: 'online-box',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               _agent('t-1', AgentState.working, title: 'Build', since: '2026-12-05T12:00:00Z'),
             ],
           ),
-          const RoomNode(name: 'offline-box', online: false),
+          const RoomNode(name: 'offline-box', status: NodeStatus.offline),
         ],
       );
 

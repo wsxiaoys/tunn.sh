@@ -26,7 +26,7 @@ import '../../support/feedback_doubles.dart';
 import '../../support/room_doubles.dart';
 
 const _singleOnlineNode = [
-  RoomNode(name: 'workstation-a', online: true, platform: 'linux/amd64'),
+  RoomNode(name: 'workstation-a', status: NodeStatus.online, platform: 'linux/amd64'),
 ];
 
 FakePingProbe _defaultPingProbe() => FakePingProbe(
@@ -70,9 +70,9 @@ FakePingProbe _defaultPingProbe() => FakePingProbe(
 
 Future<RoomController> _readyRoomController({
   List<RoomNode> nodes = const [
-    RoomNode(name: 'workstation-a', online: true, platform: 'linux/amd64'),
-    RoomNode(name: 'offline-box', online: false, platform: 'linux/amd64'),
-    RoomNode(name: 'build-01', online: true, platform: 'darwin/arm64'),
+    RoomNode(name: 'workstation-a', status: NodeStatus.online, platform: 'linux/amd64'),
+    RoomNode(name: 'offline-box', status: NodeStatus.offline, platform: 'linux/amd64'),
+    RoomNode(name: 'build-01', status: NodeStatus.online, platform: 'darwin/arm64'),
   ],
 }) async {
   final repo = InMemoryRoomRepository(paired: true);
@@ -412,15 +412,15 @@ void main() {
           nodes: const [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               platform: 'linux/amd64',
             ),
             RoomNode(
               name: 'offline-box',
-              online: false,
+              status: NodeStatus.offline,
               platform: 'linux/amd64',
             ),
-            RoomNode(name: 'build-01', online: true, platform: 'darwin/arm64'),
+            RoomNode(name: 'build-01', status: NodeStatus.online, platform: 'darwin/arm64'),
           ],
           debugLogStore: logEnv.store,
           withFeedbackSubmitter: true,
@@ -575,7 +575,7 @@ void main() {
           nodes: const [
             RoomNode(
               name: 'offline-box',
-              online: false,
+              status: NodeStatus.offline,
               platform: 'linux/amd64',
             ),
           ],

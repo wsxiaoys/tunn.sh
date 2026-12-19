@@ -84,7 +84,7 @@ void main() {
       'nodes': [
         {
           'name': 'laptop',
-          'online': true,
+          'status': 'online',
           'host_key': hostKeyLine,
           'blob': validBlob,
         },
@@ -130,7 +130,7 @@ void main() {
       'nodes': [
         {
           'name': 'laptop',
-          'online': true,
+          'status': 'online',
           'host_key': hostKeyLine,
           'blob': fakeAgentsBlobJson(
             roomId: roomId,

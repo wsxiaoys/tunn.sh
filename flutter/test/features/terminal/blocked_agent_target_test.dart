@@ -13,7 +13,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'node-b',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't-new',
@@ -44,7 +44,7 @@ void main() {
           ),
           RoomNode(
             name: 'node-a',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't-old',
@@ -80,7 +80,7 @@ void main() {
           ),
           RoomNode(
             name: 'node-offline',
-            online: false,
+            status: NodeStatus.offline,
             agents: [
               RoomAgent(
                 tab: 't-off',
@@ -132,7 +132,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't1',
@@ -154,7 +154,7 @@ void main() {
           ),
           RoomNode(
             name: 'server',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't1',
@@ -189,7 +189,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't-stale',
@@ -271,7 +271,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'server',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 't1',
@@ -351,7 +351,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'laptop',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'p-1',
@@ -366,7 +366,7 @@ void main() {
             ),
             RoomNode(
               name: 'server',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'p-2',
@@ -406,7 +406,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 'p-1',

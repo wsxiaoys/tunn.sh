@@ -40,7 +40,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             hostKey: 'ssh-ed25519 LAPTOP',
           ),
         ],
@@ -167,8 +167,8 @@ void main() {
       room: 'ab12',
       self: 'meng',
       nodes: [
-        RoomNode(name: 'laptop', online: true, hostKey: 'ssh-ed25519 LAPTOP'),
-        RoomNode(name: 'gpu', online: true, hostKey: 'ssh-ed25519 GPU'),
+        RoomNode(name: 'laptop', status: NodeStatus.online, hostKey: 'ssh-ed25519 LAPTOP'),
+        RoomNode(name: 'gpu', status: NodeStatus.online, hostKey: 'ssh-ed25519 GPU'),
       ],
     );
     await controller.refresh();

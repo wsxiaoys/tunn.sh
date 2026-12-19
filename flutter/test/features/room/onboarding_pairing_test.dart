@@ -41,7 +41,7 @@ class _Harness {
       info: const RoomInfo(
         room: 'ab12',
         self: 'iphone',
-        nodes: [RoomNode(name: 'laptop', online: true)],
+        nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
       ),
     );
     final sockets = <ScriptedPairingSocket>[];

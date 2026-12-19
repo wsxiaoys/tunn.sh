@@ -65,7 +65,7 @@ void main() {
       final controller = await readyController(const [
         RoomNode(
           name: 'workstation-a',
-          online: true,
+          status: NodeStatus.online,
           agents: [
             RoomAgent(
               tab: 'p-blk',
@@ -98,7 +98,7 @@ void main() {
             ),
           ],
         ),
-        RoomNode(name: 'workstation-b', online: false),
+        RoomNode(name: 'workstation-b', status: NodeStatus.offline),
       ]);
 
       final entries = [
@@ -266,7 +266,7 @@ void main() {
     tester,
   ) async {
     final controller = await readyController(const [
-      RoomNode(name: 'workstation-a', online: true),
+      RoomNode(name: 'workstation-a', status: NodeStatus.online),
     ]);
     final entries = [
       InboxEntry(
@@ -329,7 +329,7 @@ void main() {
     final controller = await readyController(const [
       RoomNode(
         name: 'workstation-a',
-        online: true,
+        status: NodeStatus.online,
         agents: [
           RoomAgent(
             tab: 'p-blk',
@@ -459,7 +459,7 @@ void main() {
     final controller = await readyController(const [
       RoomNode(
         name: 'workstation-a',
-        online: true,
+        status: NodeStatus.online,
         agents: [
           RoomAgent(tab: 'w1', status: AgentStatus(state: AgentState.working)),
           RoomAgent(tab: 'w2', status: AgentStatus(state: AgentState.working)),
@@ -505,7 +505,7 @@ void main() {
     final controller = await readyController(const [
       RoomNode(
         name: 'workstation-a-long-hostname',
-        online: true,
+        status: NodeStatus.online,
         agents: [
           RoomAgent(
             tab: 'p-1',
@@ -528,7 +528,7 @@ void main() {
           ),
         ],
       ),
-      RoomNode(name: 'workstation-b-long-hostname', online: false),
+      RoomNode(name: 'workstation-b-long-hostname', status: NodeStatus.offline),
     ]);
     final entries = [
       ...reconcileInboxWithRoom(const [], controller.room!, now: fixedNow),
@@ -600,7 +600,7 @@ void main() {
       final controller = await readyController(const [
         RoomNode(
           name: 'workstation-a',
-          online: true,
+          status: NodeStatus.online,
           agents: [
             RoomAgent(
               tab: 'p-1',
@@ -686,7 +686,7 @@ void main() {
       final controller = await readyController(const [
         RoomNode(
           name: 'workstation-a',
-          online: true,
+          status: NodeStatus.online,
           agents: [
             RoomAgent(
               tab: 'p-live',
@@ -833,7 +833,7 @@ void main() {
       final controller = await readyController(const [
         RoomNode(
           name: 'workstation-a',
-          online: true,
+          status: NodeStatus.online,
           agents: [
             RoomAgent(
               tab: 'p-blk-read',
@@ -913,7 +913,7 @@ void main() {
       final controller = await readyController(const [
         RoomNode(
           name: 'workstation-a',
-          online: true,
+          status: NodeStatus.online,
           agents: [
             RoomAgent(
               tab: 'p-done',

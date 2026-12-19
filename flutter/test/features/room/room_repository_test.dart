@@ -99,7 +99,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             hostKey: 'ssh-ed25519 LAPTOP',
             shell: 'herdr',
           ),

@@ -38,7 +38,7 @@ func TestInfoJSONRelayField(t *testing.T) {
 		},
 	}
 
-	raw, err := marshalInfoJSONWithAgents(room, me, online, nil)
+	raw, err := marshalInfoJSONWithAgents(room, me, online, nil, nil)
 	if err != nil {
 		t.Fatalf("marshalInfoJSONWithAgents: %v", err)
 	}

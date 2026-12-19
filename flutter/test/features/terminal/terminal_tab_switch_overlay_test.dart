@@ -479,7 +479,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'workstation',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   RoomAgent(
                     tab: 'tab1',

@@ -489,7 +489,7 @@ class QaSessionHarness {
     );
     await roomController.init();
     final nodeHost = roomController.hostFor(
-      RoomNode(name: targetNodeName, online: true),
+      RoomNode(name: targetNodeName, status: NodeStatus.online),
     );
 
     RoomTarget? resolve(String id) {

@@ -34,7 +34,7 @@ void main() {
           info: const RoomInfo(
             room: 'ab12',
             self: 'dev',
-            nodes: [RoomNode(name: 'workstation-a', online: true)],
+            nodes: [RoomNode(name: 'workstation-a', status: NodeStatus.online)],
           ),
         );
         final controller = RoomController(
@@ -92,7 +92,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'workstation-a',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   RoomAgent(
                     tab: 't1',
@@ -171,9 +171,9 @@ void main() {
               room: 'ab12',
               self: 'dev',
               nodes: [
-                RoomNode(name: 'workstation-a', online: true),
-                RoomNode(name: 'gpu-box', online: true),
-                RoomNode(name: 'build-host', online: true),
+                RoomNode(name: 'workstation-a', status: NodeStatus.online),
+                RoomNode(name: 'gpu-box', status: NodeStatus.online),
+                RoomNode(name: 'build-host', status: NodeStatus.online),
               ],
             ),
           ),
@@ -225,7 +225,7 @@ void main() {
           info: const RoomInfo(
             room: 'ab12',
             self: 'dev',
-            nodes: [RoomNode(name: 'workstation-a', online: true)],
+            nodes: [RoomNode(name: 'workstation-a', status: NodeStatus.online)],
           ),
         )..gate = Completer<void>();
         final socket = ScriptedPairingSocket();

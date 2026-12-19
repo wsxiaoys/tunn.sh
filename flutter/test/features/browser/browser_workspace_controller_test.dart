@@ -258,7 +258,7 @@ void main() {
         () async {
       final controller = build();
       controller.updateNodes(const [
-        RoomNode(name: 'laptop', online: true),
+        RoomNode(name: 'laptop', status: NodeStatus.online),
       ]);
 
       await controller.openUrl('laptop:8080');
@@ -272,7 +272,7 @@ void main() {
 
     test('leaves a non-node host unqualified', () async {
       final controller = build();
-      controller.updateNodes(const [RoomNode(name: 'laptop', online: true)]);
+      controller.updateNodes(const [RoomNode(name: 'laptop', status: NodeStatus.online)]);
 
       await controller.openUrl('example.com');
 
@@ -1049,7 +1049,7 @@ void main() {
           storage: storage,
         );
         controller.updateNodes(const [
-          RoomNode(name: 'workstation-a', online: true, platform: 'linux'),
+          RoomNode(name: 'workstation-a', status: NodeStatus.online, platform: 'linux'),
         ]);
 
         final ephemeral = controller.openEphemeralTab(
@@ -1372,7 +1372,7 @@ void main() {
         await controller.clearRecents();
         expect(libraryNotifies, 7);
 
-        const nodes = <RoomNode>[RoomNode(name: 'laptop', online: true)];
+        const nodes = <RoomNode>[RoomNode(name: 'laptop', status: NodeStatus.online)];
         controller.updateNodes(nodes);
         expect(libraryNotifies, 8);
         // Identical node list does not redundantly notify.

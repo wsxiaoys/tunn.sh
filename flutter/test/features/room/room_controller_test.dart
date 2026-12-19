@@ -24,7 +24,7 @@ String _sealedWatchLine({
     'nodes': [
       {
         'name': nodeName,
-        'online': true,
+        'status': 'online',
         'host_key': 'ssh-ed25519 AAAA',
         'blob': fakeAgentsBlobJson(
           roomId: roomId,
@@ -67,7 +67,7 @@ void main() {
       info: const RoomInfo(
         room: 'ab12',
         self: 'meng',
-        nodes: [RoomNode(name: 'laptop', online: true)],
+        nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
       ),
     );
     final controller = build(repository, client);
@@ -90,7 +90,7 @@ void main() {
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          nodes: [RoomNode(name: 'laptop', online: true)],
+          nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
         ),
       );
       final controller = build(repository, client);
@@ -191,7 +191,7 @@ void main() {
       await controller.init();
 
       final host = controller.hostFor(
-        const RoomNode(name: 'gpu', online: true),
+        const RoomNode(name: 'gpu', status: NodeStatus.online),
       );
 
       expect(host.host, 'gpu.tunn');
@@ -210,14 +210,14 @@ void main() {
       final host = controller.hostFor(
         const RoomNode(
           name: 'gpu',
-          online: true,
+          status: NodeStatus.online,
           shell: 'zellij attach -c tunn',
         ),
       );
 
       expect(host.shell, 'zellij attach -c tunn');
       expect(
-        controller.hostFor(const RoomNode(name: 'gpu', online: true)).shell,
+        controller.hostFor(const RoomNode(name: 'gpu', status: NodeStatus.online)).shell,
         '',
       );
     });
@@ -232,7 +232,7 @@ void main() {
             .hostFor(
               const RoomNode(
                 name: 'gpu',
-                online: true,
+                status: NodeStatus.online,
                 platform: 'darwin/arm64',
               ),
             )
@@ -262,7 +262,7 @@ void main() {
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          nodes: [RoomNode(name: 'laptop', online: true)],
+          nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
         ),
       );
       final controller = build(repository, client);
@@ -276,8 +276,8 @@ void main() {
         room: 'ab12',
         self: 'meng',
         nodes: [
-          RoomNode(name: 'gpu', online: true),
-          RoomNode(name: 'laptop', online: false),
+          RoomNode(name: 'gpu', status: NodeStatus.online),
+          RoomNode(name: 'laptop', status: NodeStatus.offline),
         ],
       );
 
@@ -299,7 +299,7 @@ void main() {
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          nodes: [RoomNode(name: 'laptop', online: true)],
+          nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
         ),
       );
       final controller = build(repository, client);
@@ -613,10 +613,10 @@ void main() {
       nodes: [
         RoomNode(
           name: 'laptop',
-          online: true,
+          status: NodeStatus.online,
           agents: [blockedAgent, workingAgent],
         ),
-        RoomNode(name: 'server', online: false, agents: [offlineAgent]),
+        RoomNode(name: 'server', status: NodeStatus.offline, agents: [offlineAgent]),
       ],
     );
 
@@ -746,7 +746,7 @@ void main() {
             room: 'ab12',
             self: 'meng',
             nodes: [
-              RoomNode(name: 'laptop', online: true, agents: [workingAgent]),
+              RoomNode(name: 'laptop', status: NodeStatus.online, agents: [workingAgent]),
             ],
           ),
         );
@@ -829,7 +829,7 @@ void main() {
             room: 'cd34',
             self: 'meng',
             nodes: [
-              RoomNode(name: 'laptop', online: true, agents: [blockedAgent]),
+              RoomNode(name: 'laptop', status: NodeStatus.online, agents: [blockedAgent]),
             ],
           ),
         );
@@ -1023,14 +1023,14 @@ void main() {
 const _cachedRoom = RoomInfo(
   room: 'ab12',
   self: 'meng',
-  nodes: [RoomNode(name: 'laptop', online: true)],
+  nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
 );
 
 const _freshRoom = RoomInfo(
   room: 'ab12',
   self: 'meng',
   nodes: [
-    RoomNode(name: 'gpu', online: true),
-    RoomNode(name: 'laptop', online: false),
+    RoomNode(name: 'gpu', status: NodeStatus.online),
+    RoomNode(name: 'laptop', status: NodeStatus.offline),
   ],
 );

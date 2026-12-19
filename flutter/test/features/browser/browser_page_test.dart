@@ -259,7 +259,7 @@ void main() {
       (tester) async {
     await pumpBrowser(
       tester,
-      nodes: const [RoomNode(name: 'laptop', online: true)],
+      nodes: const [RoomNode(name: 'laptop', status: NodeStatus.online)],
     );
 
     // A bare room node name is auto-qualified against the live node list.
@@ -534,7 +534,7 @@ void main() {
 
   testWidgets('the port sheet offers quick ports and stays above the soft keyboard',
       (tester) async {
-    const node = RoomNode(name: 'laptop', online: true);
+    const node = RoomNode(name: 'laptop', status: NodeStatus.online);
     // A keyboard takes the bottom third of the screen (values are physical px).
     tester.view.viewInsets = const FakeViewPadding(bottom: 900);
     addTearDown(tester.view.reset);
@@ -894,7 +894,7 @@ void main() {
       storage: storage,
       loadPersisted: true,
       nodes: const [
-        RoomNode(name: 'laptop', online: true, platform: 'darwin/arm64'),
+        RoomNode(name: 'laptop', status: NodeStatus.online, platform: 'darwin/arm64'),
       ],
     );
 
@@ -929,7 +929,7 @@ void main() {
   testWidgets('a node suggestion opens the port picker', (tester) async {
     await pumpBrowser(
       tester,
-      nodes: const [RoomNode(name: 'laptop', online: true)],
+      nodes: const [RoomNode(name: 'laptop', status: NodeStatus.online)],
     );
 
     await focusAddress(tester);
@@ -984,7 +984,7 @@ void main() {
       storage: storage,
       loadPersisted: true,
       nodes: const [
-        RoomNode(name: 'laptop', online: true, platform: 'darwin/arm64'),
+        RoomNode(name: 'laptop', status: NodeStatus.online, platform: 'darwin/arm64'),
       ],
     );
     browserWorkspace.newTab(url: 'http://grafana.tunn:3000/dashboards');
@@ -1136,7 +1136,7 @@ void main() {
       (tester) async {
     final browserWorkspace = await pumpBrowser(
       tester,
-      nodes: const [RoomNode(name: 'gpu', online: false)],
+      nodes: const [RoomNode(name: 'gpu', status: NodeStatus.offline)],
     );
 
     browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
@@ -1168,8 +1168,8 @@ void main() {
     final browserWorkspace = await pumpBrowser(
       tester,
       nodes: const [
-        RoomNode(name: 'laptop', online: true),
-        RoomNode(name: 'gpu', online: false),
+        RoomNode(name: 'laptop', status: NodeStatus.online),
+        RoomNode(name: 'gpu', status: NodeStatus.offline),
       ],
     );
 
@@ -1344,7 +1344,7 @@ void main() {
     final exits = <bool>[];
     final browserWorkspace = await pumpBrowser(
       tester,
-      nodes: const [RoomNode(name: 'workstation-a', online: true)],
+      nodes: const [RoomNode(name: 'workstation-a', status: NodeStatus.online)],
       onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
     );
     browserWorkspace.newTab(url: 'http://workstation-a.tunn:3000');
@@ -1557,7 +1557,7 @@ void main() {
       final browserWorkspace = workspace();
       await browserWorkspace.ensureProxy();
       final roomController = await room(const [
-        RoomNode(name: 'gpu', online: true),
+        RoomNode(name: 'gpu', status: NodeStatus.online),
       ]);
       final first = browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
       final second = browserWorkspace.newTab(
@@ -1610,8 +1610,8 @@ void main() {
       await tester.pump();
 
       browserWorkspace.updateNodes(const [
-        RoomNode(name: 'gpu', online: true),
-        RoomNode(name: 'laptop', online: true),
+        RoomNode(name: 'gpu', status: NodeStatus.online),
+        RoomNode(name: 'laptop', status: NodeStatus.online),
       ]);
       await tester.pump();
 
@@ -1666,9 +1666,9 @@ void main() {
       workspaceA.newTab(url: 'http://alpha.tunn:3000');
       workspaceB.newTab(url: 'http://beta.tunn:8080');
 
-      final roomA = await room(const [RoomNode(name: 'alpha', online: true)]);
+      final roomA = await room(const [RoomNode(name: 'alpha', status: NodeStatus.online)]);
       addTearDown(roomA.dispose);
-      final roomB = await room(const [RoomNode(name: 'beta', online: true)]);
+      final roomB = await room(const [RoomNode(name: 'beta', status: NodeStatus.online)]);
       addTearDown(roomB.dispose);
 
       await tester.pumpWidget(wrap(workspaceA, roomA));
@@ -1688,7 +1688,7 @@ void main() {
         const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          nodes: [RoomNode(name: 'stale', online: true)],
+          nodes: [RoomNode(name: 'stale', status: NodeStatus.online)],
         ),
       );
       workspaceA.newTab(url: 'http://stale.tunn:9000');
@@ -1701,7 +1701,7 @@ void main() {
         const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          nodes: [RoomNode(name: 'gamma', online: true)],
+          nodes: [RoomNode(name: 'gamma', status: NodeStatus.online)],
         ),
       );
       workspaceB.newTab(url: 'http://gamma.tunn:5173');

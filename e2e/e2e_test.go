@@ -389,7 +389,7 @@ type infoJSON struct {
 
 type infoNodeJSON struct {
 	Name     string `json:"name"`
-	Online   bool   `json:"online"`
+	Status   string `json:"status"`
 	Platform string `json:"platform"`
 	Note     string `json:"note"`
 	HostKey  string `json:"host_key"`
@@ -516,7 +516,7 @@ func TestMesh(t *testing.T) {
 		for _, n := range out.Nodes {
 			byName[n.Name] = n
 		}
-		if len(byName) != 3 || !byName["gpu"].Online || !byName["mac"].Online || byName["node-auto"].Online {
+		if len(byName) != 3 || byName["gpu"].Status != "online" || byName["mac"].Status != "online" || byName["node-auto"].Status != "offline" {
 			t.Fatalf("admin nodes: %+v", out.Nodes)
 		}
 		// gpu is a node this test starts on the host, so its reported

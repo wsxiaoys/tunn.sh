@@ -103,7 +103,7 @@ void main() {
               'nodes': [
                 {
                   'name': 'gpu',
-                  'online': true,
+                  'status': 'online',
                   'host_key': nodeHostKey,
                 },
               ],
@@ -234,7 +234,7 @@ void main() {
               'room': 'ab12',
               'self': 'meng',
               'nodes': [
-                {'name': 'gpu', 'online': true, 'host_key': nodeHostKey},
+                {'name': 'gpu', 'status': 'online', 'host_key': nodeHostKey},
               ],
             }),
             'relay_host_key': rotatedRelayKey,
@@ -313,7 +313,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'gpu',
-                online: true,
+                status: NodeStatus.online,
                 hostKey: nodeHostKey,
               ),
             ],

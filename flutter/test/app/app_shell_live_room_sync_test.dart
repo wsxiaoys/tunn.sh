@@ -194,7 +194,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 'p-blk',
@@ -325,7 +325,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             hostKey: 'ssh-ed25519 AAAA',
             agents: [
               RoomAgent(
@@ -407,7 +407,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'laptop',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 'p-blk',

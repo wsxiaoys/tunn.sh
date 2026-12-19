@@ -180,7 +180,7 @@ void main() {
         room: const RoomInfo(
           room: 'room-1',
           self: 'ios',
-          nodes: [RoomNode(name: 'gpu', online: true)],
+          nodes: [RoomNode(name: 'gpu', status: NodeStatus.online)],
         ),
         pushService: pushService,
       );
@@ -222,7 +222,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'gpu',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'tab-7',
@@ -268,7 +268,7 @@ void main() {
         room: const RoomInfo(
           room: 'room-1',
           self: 'ios',
-          nodes: [RoomNode(name: 'gpu', online: true)],
+          nodes: [RoomNode(name: 'gpu', status: NodeStatus.online)],
         ),
         pushService: pushService,
       );
@@ -295,7 +295,7 @@ void main() {
         room: const RoomInfo(
           room: 'room-1',
           self: 'ios',
-          nodes: [RoomNode(name: 'gpu', online: true)],
+          nodes: [RoomNode(name: 'gpu', status: NodeStatus.online)],
         ),
         pushService: pushService,
       );
@@ -312,7 +312,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'gpu',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'tab-1',
@@ -344,7 +344,7 @@ void main() {
       const staleCachedRoom = RoomInfo(
         room: 'room-1',
         self: 'ios',
-        nodes: [RoomNode(name: 'gpu', online: false)],
+        nodes: [RoomNode(name: 'gpu', status: NodeStatus.offline)],
       );
       const liveRoom = RoomInfo(
         room: 'room-1',
@@ -352,7 +352,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'gpu',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 'tab-7',
@@ -416,12 +416,12 @@ void main() {
       const staleCachedRoom = RoomInfo(
         room: 'room-1',
         self: 'ios',
-        nodes: [RoomNode(name: 'gpu', online: true)],
+        nodes: [RoomNode(name: 'gpu', status: NodeStatus.online)],
       );
       const liveRoom = RoomInfo(
         room: 'room-1',
         self: 'ios',
-        nodes: [RoomNode(name: 'gpu', online: false)],
+        nodes: [RoomNode(name: 'gpu', status: NodeStatus.offline)],
       );
       final gate = Completer<void>();
       final roomClient = FakeRoomClient(info: liveRoom)..gate = gate;
@@ -472,7 +472,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 'tab-9',
@@ -552,7 +552,7 @@ void main() {
       nodes: [
         RoomNode(
           name: 'workstation-a',
-          online: true,
+          status: NodeStatus.online,
           agents: [
             RoomAgent(
               tab: 'tab-live',
@@ -699,7 +699,7 @@ void main() {
               nodes: [
                 RoomNode(
                   name: 'workstation-a',
-                  online: true,
+                  status: NodeStatus.online,
                   agents: [
                     RoomAgent(
                       tab: 'tab-live',

@@ -118,7 +118,7 @@ void main() {
       () async {
         final fake = FakeAsync();
         // Node snapshot has NO agents (empty/stale).
-        const node = RoomNode(name: 'gpu', online: true);
+        const node = RoomNode(name: 'gpu', status: NodeStatus.online);
         final roomController = RoomController(
           InMemoryRoomRepository(paired: true),
           FakeRoomClient(
@@ -351,7 +351,7 @@ void main() {
     test(
       'reusing connected session with hasCtrl fires optimistic selectTab without extra fetchState and stays silent on refusal',
       () async {
-        const node = RoomNode(name: 'mac', online: true);
+        const node = RoomNode(name: 'mac', status: NodeStatus.online);
         final roomController = RoomController(
           InMemoryRoomRepository(paired: true),
           FakeRoomClient(
@@ -558,7 +558,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'gpu',
-              online: true,
+              status: NodeStatus.online,
               hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGPUKEY',
             ),
           ],
@@ -605,7 +605,7 @@ void main() {
         harness.roomClient.info = const RoomInfo(
           room: 'room-1',
           self: 'ios',
-          nodes: [RoomNode(name: 'gpu', online: false)],
+          nodes: [RoomNode(name: 'gpu', status: NodeStatus.offline)],
         );
         harness.roomClient.gate!.complete();
         await tester.pumpAndSettle();
@@ -624,7 +624,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'gpu',
-              online: true,
+              status: NodeStatus.online,
               hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGPUKEY',
             ),
           ],
@@ -660,7 +660,7 @@ void main() {
         harness.roomClient.info = const RoomInfo(
           room: 'room-1',
           self: 'ios',
-          nodes: [RoomNode(name: 'gpu', online: false)],
+          nodes: [RoomNode(name: 'gpu', status: NodeStatus.offline)],
         );
         harness.roomClient.gate!.complete();
         await tester.pumpAndSettle();
@@ -679,7 +679,7 @@ void main() {
         const cachedRoom = RoomInfo(
           room: 'room-1',
           self: 'ios',
-          nodes: [RoomNode(name: 'gpu', online: true, hostKey: oldKey)],
+          nodes: [RoomNode(name: 'gpu', status: NodeStatus.online, hostKey: oldKey)],
         );
         final firstConnect = Completer<SshTerminalSession>();
         final harness = await pumpColdStart(
@@ -729,7 +729,7 @@ void main() {
         harness.roomClient.info = const RoomInfo(
           room: 'room-1',
           self: 'ios',
-          nodes: [RoomNode(name: 'gpu', online: true, hostKey: newKey)],
+          nodes: [RoomNode(name: 'gpu', status: NodeStatus.online, hostKey: newKey)],
         );
         harness.roomClient.gate!.complete();
         await tester.pumpAndSettle();
@@ -754,12 +754,12 @@ void main() {
           nodes: [
             RoomNode(
               name: 'gpu',
-              online: true,
+              status: NodeStatus.online,
               hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGPUKEY',
             ),
             RoomNode(
               name: 'mac',
-              online: true,
+              status: NodeStatus.online,
               hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMACKEY',
             ),
           ],
@@ -811,10 +811,10 @@ void main() {
           room: 'room-1',
           self: 'ios',
           nodes: [
-            RoomNode(name: 'gpu', online: false),
+            RoomNode(name: 'gpu', status: NodeStatus.offline),
             RoomNode(
               name: 'mac',
-              online: true,
+              status: NodeStatus.online,
               hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMACKEY',
             ),
           ],
