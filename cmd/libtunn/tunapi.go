@@ -159,12 +159,20 @@ func (ns *tunNodeState) close() {
 	ns.mu.Unlock()
 }
 
+func tunLogf(w io.Writer, format string, args ...any) {
+	if w == nil || w == io.Discard {
+		return
+	}
+	_, _ = fmt.Fprintf(w, format+"\n", args...)
+}
+
 type tunInstance struct {
 	engine     atomic.Pointer[tun.Engine]
 	exitClient *exit.Client
 	binder     *tun.InterfaceBinder
 	pool       *relayssh.RelayPool
 	nodeDialer tunNodeDialer
+	logw       io.Writer
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -405,11 +413,13 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 	if logw == nil {
 		logw = io.Discard
 	}
+	tunLogf(logw, "tun: start mtu=%d policy=%s exit=%s", mtu, policy.String(), strings.TrimSpace(exitNode))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	inst := &tunInstance{
 		binder: &tun.InterfaceBinder{},
 		pool:   &relayssh.RelayPool{},
+		logw:   logw,
 		ctx:    ctx,
 		cancel: cancel,
 		nodes:  map[string]*tunNodeState{},
@@ -464,6 +474,7 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		Log:         logw,
 	})
 	if err != nil {
+		tunLogf(logw, "tun: start failed err=%v", err)
 		_ = dev.Close()
 		inst.close()
 		return errorJSON(err)
@@ -475,6 +486,7 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		_, err := inst.setExit(selCtx, exitNode)
 		selCancel()
 		if err != nil {
+			tunLogf(logw, "tun: start set exit failed node=%s err=%v", strings.TrimSpace(exitNode), err)
 			inst.close()
 			return errorJSON(err)
 		}
@@ -500,6 +512,7 @@ func tunStop(id string) string {
 	delete(tunInstances, id)
 	tunMu.Unlock()
 	if inst != nil {
+		tunLogf(inst.logw, "tun: stop")
 		inst.close()
 	}
 	return okJSON()
@@ -526,15 +539,20 @@ func tunSetExit(id, nodeName string) string {
 	if inst == nil {
 		return errorJSON(errUnknownTUN)
 	}
+	trimmed := strings.TrimSpace(nodeName)
+	tunLogf(inst.logw, "tun: set exit node=%s", trimmed)
 	ctx, cancel := context.WithTimeout(inst.ctx, tunSetExitTimeout)
 	defer cancel()
 	st, err := inst.setExit(ctx, nodeName)
 	if err != nil {
+		tunLogf(inst.logw, "tun: set exit failed node=%s err=%v", trimmed, err)
 		return errorJSON(err)
 	}
+	selected := inst.exitClient.SelectedNode().Name
+	tunLogf(inst.logw, "tun: set exit ok node=%s status=%s", selected, st)
 	return jsonString(map[string]any{
 		"ok":     true,
-		"node":   inst.exitClient.SelectedNode().Name,
+		"node":   selected,
 		"status": string(st),
 	})
 }
@@ -572,6 +590,8 @@ func tunSetDefaultInterface(id string, ifIndex uint32) string {
 	}
 	prev := inst.binder.InterfaceIndex()
 	inst.binder.SetInterfaceIndex(ifIndex)
+	willReset := prev != 0 && prev != ifIndex
+	tunLogf(inst.logw, "tun: default interface %d -> %d reset=%t", prev, ifIndex, willReset)
 	if ifIndex != 0 && prev != ifIndex {
 		if eng := inst.engine.Load(); eng != nil {
 			// Re-seed direct STUN host IPs once a physical interface is bound
@@ -579,7 +599,7 @@ func tunSetDefaultInterface(id string, ifIndex uint32) string {
 			eng.RefreshDirectHosts()
 		}
 	}
-	if prev != 0 && prev != ifIndex {
+	if willReset {
 		if inst.pool != nil {
 			inst.pool.Reset()
 		}
@@ -851,8 +871,10 @@ func (d *tunDialer) DialExit(ctx context.Context, node exit.ExitNode) (exit.Dial
 	}
 	device.ApplyDialEnv(&dcfg, "", "")
 	d.resolveDirectStunPrimary(ctx, &dcfg)
+	tunLogf(d.cfg.log, "tun: dial exit target=%s", target)
 	ec, err := dial.DialExitQUIC(ctx, dcfg)
 	if err != nil {
+		tunLogf(d.cfg.log, "tun: dial exit quic failed target=%s err=%v", target, err)
 		if strings.Contains(err.Error(), "no path to ") {
 			return exit.DialResult{}, fmt.Errorf("%w: %v", exit.ErrUDPBlocked, err)
 		}
@@ -863,13 +885,20 @@ func (d *tunDialer) DialExit(ctx context.Context, node exit.ExitNode) (exit.Dial
 	}
 	sess, err := exit.DialSession(ctx, ec.Conn, nil, signerSource)
 	if err != nil {
+		tunLogf(d.cfg.log, "tun: dial exit auth failed target=%s err=%v", target, err)
 		_ = ec.Close()
 		return exit.DialResult{}, err
 	}
 	sess.SetPathKind(ec.PathKind)
+	remoteIP := tunNetAddrIP(ec.Conn.RemoteAddr())
+	remoteStr := "none"
+	if remoteIP.IsValid() {
+		remoteStr = remoteIP.String()
+	}
+	tunLogf(d.cfg.log, "tun: dial exit connected target=%s path=%s remote=%s", target, ec.PathKind, remoteStr)
 	return exit.DialResult{
 		Session:  &tunExitConnSession{sess: sess, ec: ec},
 		PathKind: ec.PathKind,
-		RemoteIP: tunNetAddrIP(ec.Conn.RemoteAddr()),
+		RemoteIP: remoteIP,
 	}, nil
 }

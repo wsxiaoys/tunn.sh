@@ -476,5 +476,82 @@ void main() {
       expect(store.files, hasLength(1));
       expect(store.latestFile, isNull);
     });
+
+    test(
+      'scans extra tunnel log dir as tun.log/tun.1.log/tun.2.log, toggles, and clears',
+      () async {
+        final primaryDir = Directory.systemTemp.createTempSync(
+          'debug_log_primary_',
+        );
+        final tunDir = Directory.systemTemp.createTempSync('debug_log_tun_');
+        addTearDown(() {
+          if (primaryDir.existsSync()) primaryDir.deleteSync(recursive: true);
+          if (tunDir.existsSync()) tunDir.deleteSync(recursive: true);
+        });
+
+        File(
+          '${primaryDir.path}/debug.log',
+        ).writeAsStringSync('10:00:00.000 [dial] primary line\n');
+        File(
+          '${tunDir.path}/debug.log',
+        ).writeAsStringSync('10:00:01.000 [tun] active tun line\n');
+        File(
+          '${tunDir.path}/debug.1.log',
+        ).writeAsStringSync('09:55:00.000 [tun] rotated tun line\n');
+
+        final extraConfigureCalls = <bool>[];
+        var extraClearCalls = 0;
+
+        final store = DebugLogStore.persistent(
+          kvStore: MemoryKvStore(),
+          logDir: primaryDir.path,
+          configureExtraNative: (enabled) async {
+            extraConfigureCalls.add(enabled);
+            return tunDir.path;
+          },
+          clearExtraNative: () async {
+            extraClearCalls++;
+          },
+        );
+        addTearDown(store.dispose);
+
+        await store.load();
+        expect(extraConfigureCalls, <bool>[false]);
+        expect(store.files.map((f) => f.name).toList(), <String>[
+          'debug.log',
+          'tun.log',
+          'tun.1.log',
+        ]);
+        expect(store.files[1].lines, <String>[
+          '10:00:01.000 [tun] active tun line',
+        ]);
+        expect(store.files[2].lines, <String>[
+          '09:55:00.000 [tun] rotated tun line',
+        ]);
+
+        // Toggling setEnabled notifies configureExtraNative and refreshes.
+        File('${tunDir.path}/debug.2.log').writeAsStringSync(
+          '09:00:00.000 [tun] oldest tun line\n',
+        );
+        store.setEnabled(true);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(extraConfigureCalls, <bool>[false, true]);
+        expect(store.files.map((f) => f.name).toList(), <String>[
+          'debug.log',
+          'tun.log',
+          'tun.1.log',
+          'tun.2.log',
+        ]);
+
+        // clear() invokes clearExtraNative and removes extra dir files.
+        store.clear();
+        expect(extraClearCalls, 1);
+        expect(store.files, isEmpty);
+        expect(File('${primaryDir.path}/debug.log').existsSync(), isFalse);
+        expect(File('${tunDir.path}/debug.log').existsSync(), isFalse);
+        expect(File('${tunDir.path}/debug.1.log').existsSync(), isFalse);
+        expect(File('${tunDir.path}/debug.2.log').existsSync(), isFalse);
+      },
+    );
   });
 }

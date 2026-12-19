@@ -49,6 +49,15 @@ private func c_tunn_tun_set_default_interface(
 @_silgen_name("tunn_tun_status")
 private func c_tunn_tun_status(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 
+@_silgen_name("tunn_debug_log_configure")
+private func c_tunn_debug_log_configure(
+  _ dir: UnsafePointer<CChar>?,
+  _ enabled: Int32
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_debug_log_clear")
+private func c_tunn_debug_log_clear() -> UnsafeMutablePointer<CChar>?
+
 @_silgen_name("tunn_dial_free")
 private func c_tunn_dial_free(_ ptr: UnsafeMutablePointer<CChar>?)
 
@@ -101,6 +110,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     completionHandler: @escaping (Error?) -> Void
   ) {
     TunnVpnShared.clearLastError()
+    configureDebugLog(enabled: TunnVpnShared.readDebugLogEnabled())
 
     guard let config = loadStartConfig(options: options) else {
       failStart(
@@ -109,6 +119,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       )
       return
     }
+
+    TunnVpnShared.appendDebugLog("startTunnel exit=\(config.exitNode) policy=\(config.routePolicy)")
 
     let settings = buildNetworkSettings()
     setTunnelNetworkSettings(settings) { [weak self] settingsError in
@@ -211,6 +223,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler()
         return
       }
+      TunnVpnShared.appendDebugLog("stopTunnel reason=\(Self.describeStopReason(reason)) (\(reason.rawValue))")
       self.stopPathMonitor()
       if let id = self.tunID {
         _ = consumeCString(c_tunn_tun_stop(id))
@@ -218,6 +231,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       }
       completionHandler()
     }
+  }
+
+  override func sleep(completionHandler: @escaping () -> Void) {
+    TunnVpnShared.appendDebugLog("sleep")
+    super.sleep(completionHandler: completionHandler)
+  }
+
+  override func wake() {
+    TunnVpnShared.appendDebugLog("wake")
+    super.wake()
   }
 
   override func handleAppMessage(
@@ -235,6 +258,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           to: completionHandler
         )
         return
+      }
+      switch request.cmd {
+      case .setDebugLog:
+        self.configureDebugLog(enabled: request.enabled ?? false)
+        self.reply(TunnVpnIpcResponse(ok: true), to: completionHandler)
+        return
+      case .clearDebugLog:
+        _ = consumeCString(c_tunn_debug_log_clear())
+        self.reply(TunnVpnIpcResponse(ok: true), to: completionHandler)
+        return
+      case .setExit, .setRoutePolicy, .updateNodes, .status:
+        break
       }
       guard let id = self.tunID else {
         self.reply(
@@ -254,6 +289,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         rawJSON = consumeCString(c_tunn_tun_update_nodes(id, request.nodesJSON ?? "[]"))
       case .status:
         rawJSON = consumeCString(c_tunn_tun_status(id))
+      case .setDebugLog, .clearDebugLog:
+        return
       }
 
       let dict = parseJSONDict(rawJSON)
@@ -395,7 +432,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     guard let id = tunID else {
       return
     }
-    guard let ifIndex = Self.pickPhysicalInterfaceIndex(from: path) else {
+    let ifIndex = Self.pickPhysicalInterfaceIndex(from: path)
+    TunnVpnShared.appendDebugLog(
+      "pathUpdate status=\(path.status) ifIndex=\(ifIndex?.description ?? "nil") prev=\(lastBoundInterfaceIndex)"
+    )
+    guard let ifIndex = ifIndex else {
       return
     }
     if ifIndex == lastBoundInterfaceIndex {
@@ -466,6 +507,55 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   // MARK: - Helpers
 
+  private func configureDebugLog(enabled: Bool) {
+    if enabled, let dirPath = TunnVpnShared.debugLogDirURL?.path, !dirPath.isEmpty {
+      _ = consumeCString(c_tunn_debug_log_configure(dirPath, 1))
+    } else {
+      _ = consumeCString(c_tunn_debug_log_configure("", 0))
+    }
+  }
+
+  private static func describeStopReason(_ reason: NEProviderStopReason) -> String {
+    switch reason {
+    case .none:
+      return "none"
+    case .userInitiated:
+      return "userInitiated"
+    case .providerFailed:
+      return "providerFailed"
+    case .noNetworkAvailable:
+      return "noNetworkAvailable"
+    case .unrecoverableNetworkChange:
+      return "unrecoverableNetworkChange"
+    case .providerDisabled:
+      return "providerDisabled"
+    case .authenticationCanceled:
+      return "authenticationCanceled"
+    case .configurationFailed:
+      return "configurationFailed"
+    case .idleTimeout:
+      return "idleTimeout"
+    case .configurationDisabled:
+      return "configurationDisabled"
+    case .configurationRemoved:
+      return "configurationRemoved"
+    case .superceded:
+      return "superceded"
+    case .userLogout:
+      return "userLogout"
+    case .userSwitch:
+      return "userSwitch"
+    case .connectionFailed:
+      return "connectionFailed"
+    case .sleep:
+      return "sleep"
+    case .appUpdate:
+      return "appUpdate"
+    @unknown default:
+      return "unknown"
+    }
+  }
+
   private func reply(
     _ response: TunnVpnIpcResponse,
     to completionHandler: ((Data?) -> Void)?
@@ -478,6 +568,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   }
 
   private func failStart(_ error: Error, completionHandler: (Error?) -> Void) {
+    TunnVpnShared.appendDebugLog("startTunnel failed: \(error.localizedDescription)")
     TunnVpnShared.writeLastError(error.localizedDescription)
     completionHandler(error)
   }

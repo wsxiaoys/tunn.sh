@@ -1,11 +1,13 @@
 package exit
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -559,4 +561,143 @@ func TestClientResetDropsSessionAndLazilyRedials(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	c.Reset()
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestClientLifecycleDebugLogs(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		now      = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		failDial atomic.Bool
+		failTCP  atomic.Bool
+		logBuf   syncBuffer
+	)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	c := NewClient(ClientConfig{
+		IdleTimeout:  15 * time.Minute,
+		ReapInterval: 10 * time.Millisecond,
+		Now:          nowFn,
+		Log:          &logBuf,
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			if failDial.Load() || node.Name == "blocked" {
+				return DialResult{}, ErrUDPBlocked
+			}
+			s := &fakeExitSession{
+				node: node.Name,
+				dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
+					if failTCP.Load() {
+						return nil, errors.New("quic: connection lost")
+					}
+					c1, c2 := net.Pipe()
+					go func() { _ = c2.Close() }()
+					return c1, nil
+				},
+			}
+			return DialResult{
+				Session:  s,
+				PathKind: "direct-wan",
+				RemoteIP: netip.MustParseAddr("93.184.216.34"),
+			}, nil
+		},
+	})
+	defer c.Close()
+
+	// 1. Select failure.
+	if _, err := c.Select(context.Background(), ExitNode{Name: "blocked"}); !errors.Is(err, ErrUDPBlocked) {
+		t.Fatalf("Select(blocked) err = %v, want ErrUDPBlocked", err)
+	}
+
+	// 2. Select success.
+	if _, err := c.Select(context.Background(), ExitNode{Name: "tokyo"}); err != nil {
+		t.Fatalf("Select(tokyo): %v", err)
+	}
+
+	// 3. Reset active transport -> lazy re-dial failure -> lazy re-dial success.
+	c.Reset()
+	failDial.Store(true)
+	if _, err := c.DialTCP(context.Background(), "example.com", 443); !errors.Is(err, ErrUDPBlocked) {
+		t.Fatalf("DialTCP redial fail = %v, want ErrUDPBlocked", err)
+	}
+	failDial.Store(false)
+	conn, err := c.DialTCP(context.Background(), "example.com", 443)
+	if err != nil {
+		t.Fatalf("DialTCP redial ok: %v", err)
+	}
+	_ = conn.Close()
+
+	// 4. Transport error -> session eviction.
+	failTCP.Store(true)
+	if _, err := c.DialTCP(context.Background(), "example.com", 443); err == nil {
+		t.Fatal("expected transport error")
+	}
+	failTCP.Store(false)
+
+	// Re-dial so we have a live session to reap.
+	conn, err = c.DialTCP(context.Background(), "example.com", 443)
+	if err != nil {
+		t.Fatalf("DialTCP before reap: %v", err)
+	}
+	_ = conn.Close()
+
+	// 5. Idle reap.
+	advance(16 * time.Minute)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c.Status() == StatusIdle && strings.Contains(logBuf.String(), "exit: idle session reaped") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.Status() != StatusIdle {
+		t.Fatalf("status after idle reap = %q, want idle", c.Status())
+	}
+
+	// 6. Clear non-empty node.
+	c.Clear()
+
+	got := logBuf.String()
+	wantSubstrings := []string{
+		"exit: select node=blocked",
+		"exit: select failed node=blocked status=UDP blocked",
+		"exit: select node=tokyo",
+		"exit: selected node=tokyo path=direct-wan remote=93.184.216.34",
+		"exit: reset transport node=tokyo",
+		"exit: redialing node=tokyo",
+		"exit: redial failed node=tokyo status=UDP blocked",
+		"exit: redialed node=tokyo path=direct-wan remote=93.184.216.34",
+		"exit: session evicted node=tokyo err=quic: connection lost",
+		"exit: idle session reaped node=tokyo idle=16m0s",
+		"exit: cleared node=tokyo",
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(got, want) {
+			t.Errorf("log missing %q\nfull log:\n%s", want, got)
+		}
+	}
 }

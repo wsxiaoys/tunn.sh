@@ -95,6 +95,8 @@ void main() {
       await service.stop();
       await service.updateNodes(const []);
       await service.setRoutePolicy('bypass:86');
+      expect(await service.configureTunnelDebugLog(enabled: true), isNull);
+      await service.clearTunnelDebugLog();
 
       await expectLater(
         service.start(
@@ -150,6 +152,10 @@ void main() {
               case 'updateNodes':
               case 'setRoutePolicy':
                 return null;
+              case 'configureDebugLog':
+                return '/var/mobile/Containers/Shared/AppGroup/tun-logs';
+              case 'clearDebugLog':
+                return true;
               default:
                 return null;
             }
@@ -202,6 +208,9 @@ void main() {
       ]);
       await service.setRoutePolicy('only:86');
       await service.stop();
+      final logDir = await service.configureTunnelDebugLog(enabled: true);
+      expect(logDir, '/var/mobile/Containers/Shared/AppGroup/tun-logs');
+      await service.clearTunnelDebugLog();
 
       expect(calls.map((c) => c.method).toList(), [
         'getState',
@@ -211,7 +220,10 @@ void main() {
         'updateNodes',
         'setRoutePolicy',
         'stop',
+        'configureDebugLog',
+        'clearDebugLog',
       ]);
+      expect(calls[7].arguments, {'enabled': true});
 
       final received = <SystemVpnSnapshot>[];
       final sub = service.stateStream.listen(received.add);

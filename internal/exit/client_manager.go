@@ -3,6 +3,7 @@ package exit
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -162,6 +163,20 @@ func NewClient(cfg ClientConfig) *Client {
 	}
 }
 
+func (c *Client) logf(format string, args ...any) {
+	if c == nil || c.logw == nil || c.logw == io.Discard {
+		return
+	}
+	_, _ = fmt.Fprintf(c.logw, format+"\n", args...)
+}
+
+func formatRemoteIP(ip netip.Addr) string {
+	if !ip.IsValid() {
+		return "none"
+	}
+	return ip.String()
+}
+
 // SetIdleTimeout updates the idle timeout used by the reaper. Safe to call
 // concurrently with traffic.
 func (c *Client) SetIdleTimeout(d time.Duration) {
@@ -310,6 +325,7 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 		_ = oldSess.Close()
 	}
 
+	c.logf("exit: select node=%s", node.Name)
 	res, err := c.dialFn(ctx, node)
 	var dialRemoteIP netip.Addr
 	if err == nil && res.Session != nil {
@@ -347,17 +363,20 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 			c.status = st
 		}
 		c.mu.Unlock()
+		c.logf("exit: select failed node=%s status=%s err=%v", node.Name, st, err)
 		return st, err
 	}
 	if res.Session == nil {
-		c.lastErr = errors.New("exit: dial returned nil session")
+		nilErr := errors.New("exit: dial returned nil session")
+		c.lastErr = nilErr
 		if clearOnFail {
 			c.node = ExitNode{}
 			c.remoteIP = netip.Addr{}
 		}
 		c.status = StatusIdle
 		c.mu.Unlock()
-		return StatusIdle, c.lastErr
+		c.logf("exit: select failed node=%s status=%s err=%v", node.Name, StatusIdle, nilErr)
+		return StatusIdle, nilErr
 	}
 
 	c.sess = res.Session
@@ -368,6 +387,7 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 	c.ensureReaperLocked()
 	st := c.status
 	c.mu.Unlock()
+	c.logf("exit: selected node=%s path=%s remote=%s", node.Name, st, formatRemoteIP(dialRemoteIP))
 	return st, nil
 }
 
@@ -376,6 +396,7 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 func (c *Client) Clear() {
 	c.mu.Lock()
 	c.gen++
+	prevNode := c.node.Name
 	c.node = ExitNode{}
 	oldSess := c.sess
 	c.sess = nil
@@ -385,6 +406,9 @@ func (c *Client) Clear() {
 	c.lastErr = nil
 	c.mu.Unlock()
 
+	if prevNode != "" {
+		c.logf("exit: cleared node=%s", prevNode)
+	}
 	if oldSess != nil {
 		_ = oldSess.Close()
 	}
@@ -399,6 +423,7 @@ func (c *Client) ClearIfSelected(node ExitNode) {
 		return
 	}
 	c.gen++
+	prevNode := c.node.Name
 	c.node = ExitNode{}
 	oldSess := c.sess
 	c.sess = nil
@@ -408,6 +433,9 @@ func (c *Client) ClearIfSelected(node ExitNode) {
 	c.lastErr = nil
 	c.mu.Unlock()
 
+	if prevNode != "" {
+		c.logf("exit: cleared node=%s", prevNode)
+	}
 	if oldSess != nil {
 		_ = oldSess.Close()
 	}
@@ -424,6 +452,7 @@ func (c *Client) Reset() {
 		return
 	}
 	c.gen++
+	nodeName := c.node.Name
 	oldSess := c.sess
 	c.sess = nil
 	c.activeStreams = 0
@@ -432,6 +461,7 @@ func (c *Client) Reset() {
 	c.mu.Unlock()
 
 	if oldSess != nil {
+		c.logf("exit: reset transport node=%s", nodeName)
 		_ = oldSess.Close()
 	}
 }
@@ -528,6 +558,7 @@ func (c *Client) acquireSession(ctx context.Context) (ExitSession, uint64, error
 		c.dialWait = waitCh
 		c.mu.Unlock()
 
+		c.logf("exit: redialing node=%s", node.Name)
 		res, err := c.dialFn(ctx, node)
 		var dialRemoteIP netip.Addr
 		if err == nil && res.Session != nil {
@@ -558,14 +589,18 @@ func (c *Client) acquireSession(ctx context.Context) (ExitSession, uint64, error
 			} else {
 				c.status = StatusIdle
 			}
+			st := c.status
 			c.mu.Unlock()
+			c.logf("exit: redial failed node=%s status=%s err=%v", node.Name, st, err)
 			return nil, 0, err
 		}
 		if res.Session == nil {
-			c.lastErr = errors.New("exit: dial returned nil session")
+			nilErr := errors.New("exit: dial returned nil session")
+			c.lastErr = nilErr
 			c.status = StatusIdle
 			c.mu.Unlock()
-			return nil, 0, c.lastErr
+			c.logf("exit: redial failed node=%s status=%s err=%v", node.Name, StatusIdle, nilErr)
+			return nil, 0, nilErr
 		}
 
 		c.sess = res.Session
@@ -578,7 +613,10 @@ func (c *Client) acquireSession(ctx context.Context) (ExitSession, uint64, error
 		c.activeStreams++
 		c.ensureReaperLocked()
 		sess := c.sess
+		st := c.status
+		remoteIP := c.remoteIP
 		c.mu.Unlock()
+		c.logf("exit: redialed node=%s path=%s remote=%s", node.Name, st, formatRemoteIP(remoteIP))
 		return sess, myGen, nil
 	}
 }
@@ -604,9 +642,11 @@ func (c *Client) releaseStreamNoTouch(gen uint64) {
 
 func (c *Client) evictSession(gen uint64, sess ExitSession, err error) {
 	var oldSess ExitSession
+	var nodeName string
 	c.mu.Lock()
 	if c.gen == gen && c.sess == sess {
 		c.gen++
+		nodeName = c.node.Name
 		oldSess = c.sess
 		c.sess = nil
 		c.activeStreams = 0
@@ -618,6 +658,7 @@ func (c *Client) evictSession(gen uint64, sess ExitSession, err error) {
 	c.mu.Unlock()
 
 	if oldSess != nil {
+		c.logf("exit: session evicted node=%s err=%v", nodeName, err)
 		_ = oldSess.Close()
 	}
 }
@@ -688,16 +729,19 @@ func (c *Client) reapOnce() {
 		c.mu.Unlock()
 		return
 	}
-	if c.now().Sub(c.lastActive) < c.idleTimeout {
+	idle := c.now().Sub(c.lastActive)
+	if idle < c.idleTimeout {
 		c.mu.Unlock()
 		return
 	}
+	nodeName := c.node.Name
 	oldSess := c.sess
 	c.sess = nil
 	c.status = StatusIdle
 	c.mu.Unlock()
 
 	if oldSess != nil {
+		c.logf("exit: idle session reaped node=%s idle=%s", nodeName, idle)
 		_ = oldSess.Close()
 	}
 }

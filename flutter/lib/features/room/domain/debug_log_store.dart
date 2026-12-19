@@ -155,23 +155,34 @@ class DebugLogStore extends ChangeNotifier {
        _files = List<DebugLogFile>.of(files),
        _kvStore = null,
        _logDir = null,
+       _extraLogDir = null,
        _configureNative = null,
-       _clearNative = null;
+       _clearNative = null,
+       _configureExtraNative = null,
+       _clearExtraNative = null;
 
   /// Creates a disk- and [KvStore]-backed store for production use.
   DebugLogStore.persistent({
     required KvStore kvStore,
     String? logDir,
+    String? extraLogDir,
     bool Function(String dir, bool enabled)? configureNative,
     bool Function()? clearNative,
+    Future<String?> Function(bool enabled)? configureExtraNative,
+    Future<void> Function()? clearExtraNative,
   }) : _enabled = false,
        _files = <DebugLogFile>[],
        _kvStore = kvStore,
        _logDir = (logDir != null && logDir.isNotEmpty)
            ? logDir
            : defaultLogDir(),
+       _extraLogDir = (extraLogDir != null && extraLogDir.isNotEmpty)
+           ? extraLogDir
+           : null,
        _configureNative = configureNative,
-       _clearNative = clearNative;
+       _clearNative = clearNative,
+       _configureExtraNative = configureExtraNative,
+       _clearExtraNative = clearExtraNative;
 
   /// Creates a store pre-populated with three realistic rotated `tunn.sh` log
   /// files (newest first) using neutral hostnames and RFC 5737 / RFC 1918 IPs.
@@ -212,6 +223,13 @@ class DebugLogStore extends ChangeNotifier {
     'debug.2.log',
   ];
 
+  /// Rotated tunnel extension file names mapped from disk name to viewer name.
+  static const List<(String, String)> _extraLogFileNames = <(String, String)>[
+    ('debug.log', 'tun.log'),
+    ('debug.1.log', 'tun.1.log'),
+    ('debug.2.log', 'tun.2.log'),
+  ];
+
   /// Default directory for rotated debug logs, matching [FileKvStore]'s base
   /// directory convention.
   static String defaultLogDir() {
@@ -224,8 +242,11 @@ class DebugLogStore extends ChangeNotifier {
 
   final KvStore? _kvStore;
   final String? _logDir;
+  String? _extraLogDir;
   final bool Function(String dir, bool enabled)? _configureNative;
   final bool Function()? _clearNative;
+  final Future<String?> Function(bool enabled)? _configureExtraNative;
+  final Future<void> Function()? _clearExtraNative;
 
   bool _enabled;
   bool _userToggled = false;
@@ -263,37 +284,44 @@ class DebugLogStore extends ChangeNotifier {
       _enabled = raw == 'true';
     }
     _configureNative?.call(dir, _enabled);
+    final configureExtra = _configureExtraNative;
+    if (configureExtra != null) {
+      final extraPath = await configureExtra(_enabled);
+      if (_disposed) return;
+      final trimmed = extraPath?.trim();
+      if (trimmed != null && trimmed.isNotEmpty) {
+        _extraLogDir = trimmed;
+      }
+    }
     await refresh();
   }
 
-  /// Rescans rotated log files (`debug.log`, `debug.1.log`, `debug.2.log`)
-  /// from disk in newest-first order. No-op for in-memory/mock stores.
+  /// Rescans rotated log files (`debug.log`, `debug.1.log`, `debug.2.log`, and
+  /// `tun.log`, `tun.1.log`, `tun.2.log` when a tunnel extension log directory
+  /// is configured) from disk in newest-first order. No-op for in-memory/mock
+  /// stores.
   Future<void> refresh() async {
     final dir = _logDir;
     if (dir == null) return;
     final gen = _generation;
     final loaded = <DebugLogFile>[];
     for (final name in _logFileNames) {
-      final file = File('$dir${Platform.pathSeparator}$name');
-      try {
-        if (!await file.exists()) continue;
-        final stat = await file.stat();
-        final bytes = await file.readAsBytes();
-        final decoded = utf8.decode(bytes, allowMalformed: true);
-        final lines = decoded
-            .split(RegExp(r'\r?\n'))
-            .where((line) => line.isNotEmpty)
-            .toList(growable: false);
-        loaded.add(
-          DebugLogFile(
-            name: name,
-            updatedAt: stat.modified,
-            sizeBytes: stat.size,
-            lines: lines,
-          ),
+      final entry = await _readLogFile(dir, name, displayName: name);
+      if (entry != null) {
+        loaded.add(entry);
+      }
+    }
+    final extraDir = _extraLogDir;
+    if (extraDir != null && extraDir.isNotEmpty) {
+      for (final (diskName, displayName) in _extraLogFileNames) {
+        final entry = await _readLogFile(
+          extraDir,
+          diskName,
+          displayName: displayName,
         );
-      } on FileSystemException {
-        // Ignore files rotated or deleted concurrently during scan.
+        if (entry != null) {
+          loaded.add(entry);
+        }
       }
     }
     if (_disposed || gen != _generation) return;
@@ -301,6 +329,46 @@ class DebugLogStore extends ChangeNotifier {
       ..clear()
       ..addAll(loaded);
     _notify();
+  }
+
+  Future<DebugLogFile?> _readLogFile(
+    String dir,
+    String diskName, {
+    required String displayName,
+  }) async {
+    final file = File('$dir${Platform.pathSeparator}$diskName');
+    try {
+      if (!await file.exists()) return null;
+      final stat = await file.stat();
+      final bytes = await file.readAsBytes();
+      final decoded = utf8.decode(bytes, allowMalformed: true);
+      final lines = decoded
+          .split(RegExp(r'\r?\n'))
+          .where((line) => line.isNotEmpty)
+          .toList(growable: false);
+      return DebugLogFile(
+        name: displayName,
+        updatedAt: stat.modified,
+        sizeBytes: stat.size,
+        lines: lines,
+      );
+    } on FileSystemException {
+      // Ignore files rotated or deleted concurrently during scan.
+      return null;
+    }
+  }
+
+  Future<void> _configureExtraAndRefresh(bool value) async {
+    final configureExtra = _configureExtraNative;
+    if (configureExtra != null) {
+      final extraPath = await configureExtra(value);
+      if (_disposed) return;
+      final trimmed = extraPath?.trim();
+      if (trimmed != null && trimmed.isNotEmpty) {
+        _extraLogDir = trimmed;
+      }
+    }
+    await refresh();
   }
 
   void setEnabled(bool value) {
@@ -315,7 +383,11 @@ class DebugLogStore extends ChangeNotifier {
     final dir = _logDir;
     if (dir != null) {
       _configureNative?.call(dir, value);
-      unawaited(refresh());
+      if (_configureExtraNative != null) {
+        unawaited(_configureExtraAndRefresh(value));
+      } else {
+        unawaited(refresh());
+      }
     }
   }
 
@@ -325,16 +397,15 @@ class DebugLogStore extends ChangeNotifier {
     if (dir != null) {
       final clearedNative = _clearNative?.call() ?? false;
       if (!clearedNative) {
-        for (final name in _logFileNames) {
-          final file = File('$dir${Platform.pathSeparator}$name');
-          try {
-            if (file.existsSync()) {
-              file.deleteSync();
-            }
-          } on FileSystemException {
-            // Ignore missing or concurrently removed files.
-          }
-        }
+        _deleteLogFilesInDir(dir);
+      }
+      final clearExtra = _clearExtraNative;
+      if (clearExtra != null) {
+        unawaited(clearExtra());
+      }
+      final extraDir = _extraLogDir;
+      if (extraDir != null && extraDir.isNotEmpty) {
+        _deleteLogFilesInDir(extraDir);
       }
       _files.clear();
       _notify();
@@ -343,6 +414,19 @@ class DebugLogStore extends ChangeNotifier {
     if (_files.isEmpty) return;
     _files.clear();
     _notify();
+  }
+
+  void _deleteLogFilesInDir(String dir) {
+    for (final name in _logFileNames) {
+      final file = File('$dir${Platform.pathSeparator}$name');
+      try {
+        if (file.existsSync()) {
+          file.deleteSync();
+        }
+      } on FileSystemException {
+        // Ignore missing or concurrently removed files.
+      }
+    }
   }
 
   void _notify() {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -387,5 +388,69 @@ func TestTunProtectCallbackDispatchOrder(t *testing.T) {
 	}
 	if calledFD != 0 {
 		t.Fatalf("custom callback should not be invoked after clearing, got fd=%d", calledFD)
+	}
+}
+
+func TestTunAPIDebugLogging(t *testing.T) {
+	logDir := t.TempDir()
+	if reply := decodeReply(t, debugLogConfigure(logDir, true)); reply["ok"] != true {
+		t.Fatalf("debugLogConfigure failed: %v", reply)
+	}
+	t.Cleanup(func() {
+		_ = debugLogConfigure("", false)
+	})
+
+	installTunTestSeams(t,
+		func(fd, mtu int) (wgtun.Device, error) {
+			return newMockTUNDevice(mtu), nil
+		},
+		func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+			if node.Name == "blocked" {
+				return exit.DialResult{}, exit.ErrUDPBlocked
+			}
+			return exit.DialResult{
+				Session:  stubExitSession{},
+				PathKind: "direct-wan",
+			}, nil
+		},
+	)
+
+	key, hostKey := testKeyPEM(t)
+	nodes := `[{"name":"tokyo-vps","host_key":"` + hostKey + `"},{"name":"blocked","host_key":"` + hostKey + `"}]`
+
+	reply := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "", "bypass:86", ""))
+	id, _ := reply["id"].(string)
+	if id == "" {
+		t.Fatalf("tunStart failed: %v", reply)
+	}
+
+	_ = tunSetDefaultInterface(id, 7)
+	_ = tunSetExit(id, "tokyo-vps")
+	_ = tunSetDefaultInterface(id, 12)
+	_ = tunSetExit(id, "blocked")
+	_ = tunStop(id)
+
+	data, err := os.ReadFile(filepath.Join(logDir, "debug.log"))
+	if err != nil {
+		t.Fatalf("read debug.log: %v", err)
+	}
+	got := string(data)
+	wantLines := []string{
+		"[tun] tun: start mtu=1360 policy=bypass:86 exit=",
+		"[tun] tun: default interface 0 -> 7 reset=false",
+		"[tun] tun: set exit node=tokyo-vps",
+		"[tun] exit: select node=tokyo-vps",
+		"[tun] exit: selected node=tokyo-vps path=direct-wan",
+		"[tun] tun: set exit ok node=tokyo-vps status=direct-wan",
+		"[tun] tun: default interface 7 -> 12 reset=true",
+		"[tun] exit: reset transport node=tokyo-vps",
+		"[tun] tun: set exit node=blocked",
+		"[tun] tun: set exit failed node=blocked",
+		"[tun] tun: stop",
+	}
+	for _, want := range wantLines {
+		if !strings.Contains(got, want) {
+			t.Errorf("debug.log missing %q\nfull log:\n%s", want, got)
+		}
 	}
 }
