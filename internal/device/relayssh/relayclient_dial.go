@@ -104,7 +104,7 @@ func (c *RelayClient) dial(ctx context.Context) (net.Conn, error) {
 		if c.cfg.Signer == nil {
 			return nil, errors.New("relay: no caller key for the :443 fallback")
 		}
-		return ssh443.DialURL(ctx, url, c.cfg.Signer)
+		return ssh443.DialURLWithControl(ctx, url, c.cfg.Signer, c.cfg.SocketControl)
 	}
 	return c.dialAuto(ctx, url)
 }
@@ -120,7 +120,7 @@ func (c *RelayClient) dialAuto(ctx context.Context, url string) (net.Conn, error
 			if c.cfg.Signer == nil {
 				return nil, errors.New("relay: no caller key for the :443 fallback")
 			}
-			return ssh443.DialURL(dctx, url, c.cfg.Signer)
+			return ssh443.DialURLWithControl(dctx, url, c.cfg.Signer, c.cfg.SocketControl)
 		},
 	)
 }

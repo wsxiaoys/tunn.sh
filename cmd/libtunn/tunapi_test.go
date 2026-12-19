@@ -194,6 +194,15 @@ func TestTunAPILifecycle(t *testing.T) {
 		t.Fatalf("tunStatus after setExit = %v, want node:'tokyo-vps' status:'direct-wan'", got)
 	}
 
+	// Interface switch (12 -> 15) resets the active exit transport while keeping
+	// the selected exit node name intact so traffic re-dials on the new interface.
+	if got := decodeReply(t, tunSetDefaultInterface(id, 15)); got["ok"] != true {
+		t.Fatalf("tunSetDefaultInterface(15) = %v, want ok:true", got)
+	}
+	if got := decodeReply(t, tunStatus(id)); got["node"] != "tokyo-vps" || got["status"] != "idle" {
+		t.Fatalf("tunStatus after interface switch = %v, want node:'tokyo-vps' status:'idle'", got)
+	}
+
 	// Updating nodes with rotated host key clears active exit node.
 	nodesRotated := `[{"name":"tokyo-vps","host_key":"` + hostKey2 + `"}]`
 	if got := decodeReply(t, tunUpdateNodes(id, nodesRotated)); got["ok"] != true {
