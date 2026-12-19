@@ -61,6 +61,41 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
+		"tunn_tun_start": func() string {
+			p := tunn_tun_start(0, 0, nil, nil, nil, nil, nil, nil, nil, nil)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_tun_stop": func() string {
+			p := tunn_tun_stop(nil)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_tun_update_nodes": func() string {
+			p := tunn_tun_update_nodes(nil, nil)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_tun_set_exit": func() string {
+			p := tunn_tun_set_exit(nil, nil)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_tun_set_route_policy": func() string {
+			p := tunn_tun_set_route_policy(nil, nil)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_tun_set_default_interface": func() string {
+			p := tunn_tun_set_default_interface(nil, 0)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
+		"tunn_tun_status": func() string {
+			p := tunn_tun_status(nil)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
 	} {
 		if call() == "" {
 			t.Errorf("%s returned empty JSON reply", name)
@@ -73,5 +108,6 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 	tunn_dial_probe(0)
 	tunn_socks_stop(nil)
 	tunn_room_watch_stop(nil)
+	tunn_tun_set_protect_callback(nil)
 	tunn_dial_free(nil)
 }

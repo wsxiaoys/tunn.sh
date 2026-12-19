@@ -5,11 +5,17 @@ package main
 /*
 #include <stdint.h>
 #include <stdlib.h>
+
+typedef int (*tunn_protect_fd_fn)(int fd);
+static inline int tunn_call_protect_fd(tunn_protect_fd_fn fn, int fd) {
+	return fn(fd);
+}
 */
 import "C"
 
 import (
 	"context"
+	"fmt"
 	"time"
 	"unsafe"
 
@@ -371,4 +377,111 @@ func tunn_open_room_agents_blob(cBlobJSON, cRoomID, cHostKey, cRecipientSeedB64 
 //export tunn_ed25519_generate
 func tunn_ed25519_generate(cRequest *C.char) *C.char {
 	return C.CString(ed25519Generate(cGoString(cRequest)))
+}
+
+// tunn_tun_set_protect_callback registers (or clears with NULL) the process-wide
+// C callback `int (*)(int fd)` used on Android (VpnService.protect(fd)) to
+// exempt outbound sockets from the VPN interface. Returning 0 indicates success;
+// any non-zero value is treated as an error. When unset (NULL), Darwin falls
+// back to the per-instance InterfaceBinder (IP_BOUND_IF / IPV6_BOUND_IF).
+//
+//export tunn_tun_set_protect_callback
+func tunn_tun_set_protect_callback(fn C.tunn_protect_fd_fn) {
+	if fn == nil {
+		setTunProtectCallback(nil)
+		return
+	}
+	cb := fn
+	setTunProtectCallback(func(fd int) error {
+		if rc := C.tunn_call_protect_fd(cb, C.int(fd)); rc != 0 {
+			return fmt.Errorf("tun: protect fd %d failed (rc=%d)", fd, int(rc))
+		}
+		return nil
+	})
+}
+
+// tunn_tun_start starts a pure-Go L3/L4 TUN engine on an existing OS TUN file
+// descriptor (e.g. from iOS NEPacketTunnelProvider or Android VpnService) and
+// returns:
+//
+//	{"id":"tun-1","node":"<exitNode>","status":"<status>"}   on success
+//	{"error":"..."}                                          on failure
+//
+// When exitNode is non-empty, the exit node is selected before returning
+// (blocking up to 15s while dialing its QUIC transport). The caller owns the
+// returned string and frees it with tunn_dial_free.
+//
+//export tunn_tun_start
+func tunn_tun_start(fd C.int, mtu C.int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode, routePolicy, upstreamDNS *C.char) *C.char {
+	return C.CString(tunStart(
+		int(fd), int(mtu),
+		cGoString(relay), cGoString(user), cGoString(keyPEM), cGoString(hostKeyLine),
+		cGoString(nodesJSON), cGoString(exitNode), cGoString(routePolicy), cGoString(upstreamDNS),
+	))
+}
+
+// tunn_tun_stop idempotently stops and removes the TUN engine identified by id,
+// closing its gVisor stack, TUN device, exit client, and node dialer. Returns
+// {"ok":true}. The caller owns the returned string and frees it with
+// tunn_dial_free.
+//
+//export tunn_tun_stop
+func tunn_tun_stop(id *C.char) *C.char {
+	return C.CString(tunStop(cGoString(id)))
+}
+
+// tunn_tun_update_nodes replaces the room node list on the running TUN engine
+// identified by id, clearing the active exit node if its host key rotated or it
+// left the room. Returns {"ok":true} or {"error":"..."}. The caller owns the
+// returned string and frees it with tunn_dial_free.
+//
+//export tunn_tun_update_nodes
+func tunn_tun_update_nodes(id, nodesJSON *C.char) *C.char {
+	return C.CString(tunUpdateNodes(cGoString(id), cGoString(nodesJSON)))
+}
+
+// tunn_tun_set_exit selects (or clears, when nodeName is empty) the exit node
+// on the running TUN engine identified by id. Blocking (up to 15s while dialing
+// the exit node's QUIC transport). Returns
+// {"ok":true,"node":"<name>","status":"<status>"} or {"error":"..."}. The caller
+// owns the returned string and frees it with tunn_dial_free.
+//
+//export tunn_tun_set_exit
+func tunn_tun_set_exit(id, nodeName *C.char) *C.char {
+	return C.CString(tunSetExit(cGoString(id), cGoString(nodeName)))
+}
+
+// tunn_tun_set_route_policy parses and atomically updates the exit routing
+// policy (e.g. "", "all", "bypass:86", "only:86") on the running TUN engine
+// identified by id. Returns {"ok":true,"policy":"<canonical>"} or
+// {"error":"..."}. The caller owns the returned string and frees it with
+// tunn_dial_free.
+//
+//export tunn_tun_set_route_policy
+func tunn_tun_set_route_policy(id, policy *C.char) *C.char {
+	return C.CString(tunSetRoutePolicy(cGoString(id), cGoString(policy)))
+}
+
+// tunn_tun_set_default_interface updates the Darwin InterfaceBinder physical
+// interface index (IP_BOUND_IF / IPV6_BOUND_IF) on the running TUN engine
+// identified by id when NWPathMonitor reports a network switch. Returns
+// {"ok":true} or {"error":"..."}. The caller owns the returned string and frees
+// it with tunn_dial_free.
+//
+//export tunn_tun_set_default_interface
+func tunn_tun_set_default_interface(id *C.char, ifIndex C.uint) *C.char {
+	return C.CString(tunSetDefaultInterface(cGoString(id), uint32(ifIndex)))
+}
+
+// tunn_tun_status returns a live JSON status snapshot for the running TUN engine
+// identified by id:
+//
+//	{"ok":true,"node":"...","status":"...","policy":"...","stats":{...}}
+//
+// Returns {"error":"..."} if id is unknown. The caller owns the returned string
+// and frees it with tunn_dial_free.
+//
+//export tunn_tun_status
+func tunn_tun_status(id *C.char) *C.char {
+	return C.CString(tunStatus(cGoString(id)))
 }

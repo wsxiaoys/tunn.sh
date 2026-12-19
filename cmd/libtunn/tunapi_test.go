@@ -1,0 +1,361 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"golang.org/x/crypto/ssh"
+	wgtun "golang.zx2c4.com/wireguard/tun"
+
+	"tunn.sh/internal/exit"
+)
+
+type mockTUNDevice struct {
+	mtu       int
+	events    chan wgtun.Event
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	closed    atomic.Bool
+}
+
+func newMockTUNDevice(mtu int) *mockTUNDevice {
+	if mtu <= 0 {
+		mtu = 1360
+	}
+	return &mockTUNDevice{
+		mtu:     mtu,
+		events:  make(chan wgtun.Event, 1),
+		closeCh: make(chan struct{}),
+	}
+}
+
+func (m *mockTUNDevice) File() *os.File { return nil }
+
+func (m *mockTUNDevice) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	<-m.closeCh
+	return 0, os.ErrClosed
+}
+
+func (m *mockTUNDevice) Write(bufs [][]byte, offset int) (int, error) {
+	if m.closed.Load() {
+		return 0, os.ErrClosed
+	}
+	return len(bufs), nil
+}
+
+func (m *mockTUNDevice) MTU() (int, error) { return m.mtu, nil }
+
+func (m *mockTUNDevice) Name() (string, error) { return "mock-tun0", nil }
+
+func (m *mockTUNDevice) Events() <-chan wgtun.Event { return m.events }
+
+func (m *mockTUNDevice) Close() error {
+	m.closeOnce.Do(func() {
+		m.closed.Store(true)
+		close(m.closeCh)
+		close(m.events)
+	})
+	return nil
+}
+
+func (m *mockTUNDevice) BatchSize() int { return 1 }
+
+type stubTunNodeDialer struct{}
+
+func (stubTunNodeDialer) Dial(context.Context, string, ssh.PublicKey) (*ssh.Client, func(), error) {
+	return nil, nil, errors.New("unused")
+}
+
+func installTunTestSeams(t *testing.T, devFactory func(fd, mtu int) (wgtun.Device, error), exitDial exit.DialFunc) *[]tunDialerConfig {
+	t.Helper()
+	origOpen := openTUNFromFD
+	origExit := tunExitDialFactory
+	origNode := tunNodeDialFactory
+	var seen []tunDialerConfig
+	var seenMu sync.Mutex
+
+	openTUNFromFD = devFactory
+	tunExitDialFactory = func(cfg tunDialerConfig) exit.DialFunc {
+		seenMu.Lock()
+		seen = append(seen, cfg)
+		seenMu.Unlock()
+		return exitDial
+	}
+	tunNodeDialFactory = func(cfg tunDialerConfig) tunNodeDialer {
+		return stubTunNodeDialer{}
+	}
+	t.Cleanup(func() {
+		openTUNFromFD = origOpen
+		tunExitDialFactory = origExit
+		tunNodeDialFactory = origNode
+		setTunProtectCallback(nil)
+	})
+	return &seen
+}
+
+func TestTunAPILifecycle(t *testing.T) {
+	var mockDev *mockTUNDevice
+	seenCfgs := installTunTestSeams(t,
+		func(fd, mtu int) (wgtun.Device, error) {
+			mockDev = newMockTUNDevice(mtu)
+			return mockDev, nil
+		},
+		func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+			if node.Name == "blocked" {
+				return exit.DialResult{}, exit.ErrUDPBlocked
+			}
+			return exit.DialResult{
+				Session:  stubExitSession{},
+				PathKind: "direct-wan",
+			}, nil
+		},
+	)
+
+	key, hostKey1 := testKeyPEM(t)
+	_, hostKey2 := testKeyPEM(t)
+	nodes1 := `[{"name":"tokyo-vps","host_key":"` + hostKey1 + `"},{"name":"blocked","host_key":"` + hostKey1 + `"}]`
+
+	start := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", nodes1, "", "bypass:86", "1.1.1.1:53"))
+	id, _ := start["id"].(string)
+	if !strings.HasPrefix(id, "tun-") {
+		t.Fatalf("tunStart reply = %v, want id with tun- prefix", start)
+	}
+	if start["node"] != "" || start["status"] != "idle" {
+		t.Fatalf("tunStart reply = %v, want node:'' status:'idle'", start)
+	}
+	t.Cleanup(func() { _ = tunStop(id) })
+
+	if len(*seenCfgs) != 1 || (*seenCfgs)[0].socketControl == nil {
+		t.Fatalf("expected SocketControl to be wired into tunDialerConfig, got %d cfgs", len(*seenCfgs))
+	}
+
+	// Status snapshot.
+	st := decodeReply(t, tunStatus(id))
+	if st["ok"] != true || st["node"] != "" || st["status"] != "idle" || st["policy"] != "bypass:86" {
+		t.Fatalf("tunStatus = %v, want ok:true node:'' status:'idle' policy:'bypass:86'", st)
+	}
+	statsMap, ok := st["stats"].(map[string]any)
+	if !ok {
+		t.Fatalf("tunStatus stats = %T, want map", st["stats"])
+	}
+	for _, k := range []string{"active_tcp", "total_tcp", "active_udp", "total_udp", "dns_queries", "fake_ip_alloc", "rx_bytes", "tx_bytes"} {
+		if _, exists := statsMap[k]; !exists {
+			t.Fatalf("tunStatus stats missing key %q: %v", k, statsMap)
+		}
+	}
+
+	// Route policy updates (valid and invalid).
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"only:86", "only:86"},
+		{"bypass:0x56", "bypass:86"},
+		{"all", ""},
+		{"", ""},
+	} {
+		got := decodeReply(t, tunSetRoutePolicy(id, tc.raw))
+		if got["ok"] != true || got["policy"] != tc.want {
+			t.Fatalf("tunSetRoutePolicy(%q) = %v, want ok:true policy:%q", tc.raw, got, tc.want)
+		}
+	}
+	if got := decodeReply(t, tunSetRoutePolicy(id, "invalid:policy")); got["error"] == nil {
+		t.Fatalf("tunSetRoutePolicy(invalid) = %v, want error", got)
+	}
+
+	// Default interface index update.
+	if got := decodeReply(t, tunSetDefaultInterface(id, 7)); got["ok"] != true {
+		t.Fatalf("tunSetDefaultInterface(7) = %v, want ok:true", got)
+	}
+	inst := lookupTUN(id)
+	if inst == nil || inst.binder.InterfaceIndex() != 7 {
+		t.Fatalf("binder interface index = %d, want 7", inst.binder.InterfaceIndex())
+	}
+	if got := decodeReply(t, tunSetDefaultInterface(id, 12)); got["ok"] != true {
+		t.Fatalf("tunSetDefaultInterface(12) = %v, want ok:true", got)
+	}
+	if inst.binder.InterfaceIndex() != 12 {
+		t.Fatalf("binder interface index = %d, want 12", inst.binder.InterfaceIndex())
+	}
+
+	// Exit selection: unknown node fails, known node succeeds.
+	if got := decodeReply(t, tunSetExit(id, "missing")); got["error"] == nil {
+		t.Fatalf("tunSetExit(missing) = %v, want error", got)
+	}
+	if got := decodeReply(t, tunSetExit(id, "tokyo-vps")); got["ok"] != true || got["node"] != "tokyo-vps" || got["status"] != "direct-wan" {
+		t.Fatalf("tunSetExit(tokyo-vps) = %v, want ok:true node:'tokyo-vps' status:'direct-wan'", got)
+	}
+	if got := decodeReply(t, tunStatus(id)); got["node"] != "tokyo-vps" || got["status"] != "direct-wan" {
+		t.Fatalf("tunStatus after setExit = %v, want node:'tokyo-vps' status:'direct-wan'", got)
+	}
+
+	// Updating nodes with rotated host key clears active exit node.
+	nodesRotated := `[{"name":"tokyo-vps","host_key":"` + hostKey2 + `"}]`
+	if got := decodeReply(t, tunUpdateNodes(id, nodesRotated)); got["ok"] != true {
+		t.Fatalf("tunUpdateNodes(rotated) = %v, want ok:true", got)
+	}
+	if got := decodeReply(t, tunStatus(id)); got["node"] != "" || got["status"] != "idle" {
+		t.Fatalf("tunStatus after host-key rotation = %v, want node:'' status:'idle'", got)
+	}
+
+	// Re-select and explicitly clear exit.
+	if got := decodeReply(t, tunSetExit(id, "tokyo-vps")); got["ok"] != true || got["node"] != "tokyo-vps" {
+		t.Fatalf("tunSetExit(tokyo-vps after rotation) = %v, want ok:true", got)
+	}
+	if got := decodeReply(t, tunSetExit(id, "")); got["ok"] != true || got["node"] != "" || got["status"] != "idle" {
+		t.Fatalf("tunSetExit(clear) = %v, want ok:true node:'' status:'idle'", got)
+	}
+
+	// Bad nodes JSON rejected.
+	if got := decodeReply(t, tunUpdateNodes(id, "{bad json")); got["error"] == nil {
+		t.Fatalf("tunUpdateNodes(bad json) = %v, want error", got)
+	}
+
+	// Stop is idempotent and closes the TUN device.
+	if got := decodeReply(t, tunStop(id)); got["ok"] != true {
+		t.Fatalf("tunStop = %v, want ok:true", got)
+	}
+	if !mockDev.closed.Load() {
+		t.Fatal("expected mock TUN device to be closed after tunStop")
+	}
+	if got := decodeReply(t, tunStop(id)); got["ok"] != true {
+		t.Fatalf("second tunStop = %v, want ok:true", got)
+	}
+
+	// Unknown / stopped handle errors on every verb.
+	for name, reply := range map[string]string{
+		"tunStatus":              tunStatus(id),
+		"tunUpdateNodes":         tunUpdateNodes(id, "[]"),
+		"tunSetExit":             tunSetExit(id, "tokyo-vps"),
+		"tunSetRoutePolicy":      tunSetRoutePolicy(id, "all"),
+		"tunSetDefaultInterface": tunSetDefaultInterface(id, 1),
+	} {
+		if got := decodeReply(t, reply); got["error"] == nil {
+			t.Errorf("%s(stopped id) = %v, want error", name, got)
+		}
+	}
+}
+
+func TestTunStartWithExitNode(t *testing.T) {
+	var lastDev *mockTUNDevice
+	installTunTestSeams(t,
+		func(fd, mtu int) (wgtun.Device, error) {
+			lastDev = newMockTUNDevice(mtu)
+			return lastDev, nil
+		},
+		func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+			if node.Name == "blocked" {
+				return exit.DialResult{}, exit.ErrUDPBlocked
+			}
+			return exit.DialResult{
+				Session:  stubExitSession{},
+				PathKind: "direct-wan",
+			}, nil
+		},
+	)
+
+	key, hostKey := testKeyPEM(t)
+	nodes := `[{"name":"tokyo-vps","host_key":"` + hostKey + `"},{"name":"blocked","host_key":"` + hostKey + `"}]`
+
+	// Failing initial exit selection cleans up the device and returns error.
+	tunMu.Lock()
+	beforeCount := len(tunInstances)
+	tunMu.Unlock()
+
+	failReply := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "blocked", "all", ""))
+	if failReply["error"] == nil {
+		t.Fatalf("tunStart(blocked exit) = %v, want error", failReply)
+	}
+	if lastDev == nil || !lastDev.closed.Load() {
+		t.Fatal("expected mock TUN device to be closed on failed initial exit selection")
+	}
+	tunMu.Lock()
+	afterFailCount := len(tunInstances)
+	tunMu.Unlock()
+	if afterFailCount != beforeCount {
+		t.Fatalf("tunInstances leaked after failed start: got %d, want %d", afterFailCount, beforeCount)
+	}
+
+	// Successful initial exit selection returns handle + node + status.
+	okReply := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "tokyo-vps", "all", ""))
+	id, _ := okReply["id"].(string)
+	if !strings.HasPrefix(id, "tun-") || okReply["node"] != "tokyo-vps" || okReply["status"] != "direct-wan" {
+		t.Fatalf("tunStart(tokyo-vps) = %v, want id/node/status", okReply)
+	}
+	defer tunStop(id)
+}
+
+func TestTunStartBadInputs(t *testing.T) {
+	installTunTestSeams(t,
+		func(fd, mtu int) (wgtun.Device, error) {
+			return nil, errors.New("bad fd")
+		},
+		func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{}, errors.New("unused")
+		},
+	)
+	key, _ := testKeyPEM(t)
+
+	if got := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", "not-a-key", "", "", "", "", "")); got["error"] == nil {
+		t.Fatalf("tunStart(bad key) = %v, want error", got)
+	}
+	if got := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", "{bad", "", "", "")); got["error"] == nil {
+		t.Fatalf("tunStart(bad nodes) = %v, want error", got)
+	}
+	if got := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", "[]", "", "bad:policy", "")); got["error"] == nil {
+		t.Fatalf("tunStart(bad policy) = %v, want error", got)
+	}
+	if got := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", "[]", "", "all", "")); got["error"] == nil {
+		t.Fatalf("tunStart(openTUNFromFD err) = %v, want error", got)
+	}
+}
+
+func TestTunProtectCallbackDispatchOrder(t *testing.T) {
+	installTunTestSeams(t,
+		func(fd, mtu int) (wgtun.Device, error) {
+			return newMockTUNDevice(mtu), nil
+		},
+		func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
+		},
+	)
+
+	key, _ := testKeyPEM(t)
+	reply := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", "[]", "", "all", ""))
+	id, _ := reply["id"].(string)
+	if id == "" {
+		t.Fatalf("tunStart failed: %v", reply)
+	}
+	defer tunStop(id)
+
+	inst := lookupTUN(id)
+	if inst == nil {
+		t.Fatal("lookupTUN returned nil")
+	}
+
+	// Custom callback takes precedence when set.
+	var calledFD int
+	sentinelErr := errors.New("protect failed")
+	setTunProtectCallback(func(fd int) error {
+		calledFD = fd
+		return sentinelErr
+	})
+	if err := inst.protectFD(42); !errors.Is(err, sentinelErr) || calledFD != 42 {
+		t.Fatalf("protectFD(42) with custom callback: err=%v fd=%d, want sentinelErr and 42", err, calledFD)
+	}
+
+	// Clearing custom callback falls back to InterfaceBinder (no-op when ifIndex == 0).
+	calledFD = 0
+	setTunProtectCallback(nil)
+	if err := inst.protectFD(43); err != nil {
+		t.Fatalf("protectFD(43) without custom callback (ifIndex=0): %v, want nil", err)
+	}
+	if calledFD != 0 {
+		t.Fatalf("custom callback should not be invoked after clearing, got fd=%d", calledFD)
+	}
+}

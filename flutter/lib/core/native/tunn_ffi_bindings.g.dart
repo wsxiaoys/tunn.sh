@@ -195,6 +195,84 @@ typedef TunnSocksUpdateNodesDart =
       Pointer<Utf8>,
       Pointer<Utf8>,
     );
+typedef TunnTunSetDefaultInterfaceNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      UnsignedInt,
+    );
+typedef TunnTunSetDefaultInterfaceDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      int,
+    );
+typedef TunnTunSetExitNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnTunSetExitDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnTunSetProtectCallbackNative =
+    Void Function(
+      Pointer<NativeFunction<Int Function(Int)>>,
+    );
+typedef TunnTunSetProtectCallbackDart =
+    void Function(
+      Pointer<NativeFunction<Int Function(Int)>>,
+    );
+typedef TunnTunSetRoutePolicyNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnTunSetRoutePolicyDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnTunStartNative =
+    Pointer<Utf8> Function(
+      Int,
+      Int,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnTunStartDart =
+    Pointer<Utf8> Function(
+      int,
+      int,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnTunStatusNative = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnTunStatusDart = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnTunStopNative = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnTunStopDart = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef TunnTunUpdateNodesNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef TunnTunUpdateNodesDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
 
 class TunnFfiBindings {
   const TunnFfiBindings(this._lib);
@@ -320,6 +398,46 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnSocksUpdateNodesNative, TunnSocksUpdateNodesDart>('tunn_socks_update_nodes');
 
   TunnSocksUpdateNodesDart? tryLookupTunnSocksUpdateNodes() => _tryLookup(lookupTunnSocksUpdateNodes);
+
+  TunnTunSetDefaultInterfaceDart lookupTunnTunSetDefaultInterface() =>
+      _lib.lookupFunction<TunnTunSetDefaultInterfaceNative, TunnTunSetDefaultInterfaceDart>('tunn_tun_set_default_interface');
+
+  TunnTunSetDefaultInterfaceDart? tryLookupTunnTunSetDefaultInterface() => _tryLookup(lookupTunnTunSetDefaultInterface);
+
+  TunnTunSetExitDart lookupTunnTunSetExit() =>
+      _lib.lookupFunction<TunnTunSetExitNative, TunnTunSetExitDart>('tunn_tun_set_exit');
+
+  TunnTunSetExitDart? tryLookupTunnTunSetExit() => _tryLookup(lookupTunnTunSetExit);
+
+  TunnTunSetProtectCallbackDart lookupTunnTunSetProtectCallback() =>
+      _lib.lookupFunction<TunnTunSetProtectCallbackNative, TunnTunSetProtectCallbackDart>('tunn_tun_set_protect_callback');
+
+  TunnTunSetProtectCallbackDart? tryLookupTunnTunSetProtectCallback() => _tryLookup(lookupTunnTunSetProtectCallback);
+
+  TunnTunSetRoutePolicyDart lookupTunnTunSetRoutePolicy() =>
+      _lib.lookupFunction<TunnTunSetRoutePolicyNative, TunnTunSetRoutePolicyDart>('tunn_tun_set_route_policy');
+
+  TunnTunSetRoutePolicyDart? tryLookupTunnTunSetRoutePolicy() => _tryLookup(lookupTunnTunSetRoutePolicy);
+
+  TunnTunStartDart lookupTunnTunStart() =>
+      _lib.lookupFunction<TunnTunStartNative, TunnTunStartDart>('tunn_tun_start');
+
+  TunnTunStartDart? tryLookupTunnTunStart() => _tryLookup(lookupTunnTunStart);
+
+  TunnTunStatusDart lookupTunnTunStatus() =>
+      _lib.lookupFunction<TunnTunStatusNative, TunnTunStatusDart>('tunn_tun_status');
+
+  TunnTunStatusDart? tryLookupTunnTunStatus() => _tryLookup(lookupTunnTunStatus);
+
+  TunnTunStopDart lookupTunnTunStop() =>
+      _lib.lookupFunction<TunnTunStopNative, TunnTunStopDart>('tunn_tun_stop');
+
+  TunnTunStopDart? tryLookupTunnTunStop() => _tryLookup(lookupTunnTunStop);
+
+  TunnTunUpdateNodesDart lookupTunnTunUpdateNodes() =>
+      _lib.lookupFunction<TunnTunUpdateNodesNative, TunnTunUpdateNodesDart>('tunn_tun_update_nodes');
+
+  TunnTunUpdateNodesDart? tryLookupTunnTunUpdateNodes() => _tryLookup(lookupTunnTunUpdateNodes);
 
   T? _tryLookup<T>(T Function() lookup) {
     try {
