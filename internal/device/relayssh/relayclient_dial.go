@@ -86,7 +86,7 @@ func (c *RelayClient) dialTCP(ctx context.Context, addr string) (net.Conn, error
 	if c.cfg.dialTCP != nil {
 		return c.cfg.dialTCP(ctx, addr)
 	}
-	var d net.Dialer
+	d := net.Dialer{Control: c.cfg.SocketControl}
 	return d.DialContext(ctx, "tcp", addr)
 }
 
