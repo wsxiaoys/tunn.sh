@@ -1,7 +1,10 @@
 package sh.tunn.app
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.net.VpnService
+import android.os.ParcelFileDescriptor
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -12,6 +15,11 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
+import org.mockito.Mockito.verify
+import org.mockito.Mockito.`when`
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class TunnVpnBridgeTest {
 
@@ -357,5 +365,148 @@ class TunnVpnBridgeTest {
         assertEquals(1, controller.stopCount)
 
         bridge.onCancel(null)
+    }
+
+    @Test
+    fun installProfileReturnsUnavailableWhenPrepareVpnThrows() {
+        val controller = FakeVpnController()
+        val bridge = TunnVpnBridge(
+            prepareVpn = { throw SecurityException("VPN disabled by policy") },
+            launchPrepareIntent = { _, _ -> },
+            controller = controller,
+            postMain = { it() },
+        )
+
+        val resInstall = RecordingResult()
+        bridge.onMethodCall(MethodCall("installProfile", null), resInstall)
+        assertFalse(resInstall.successCalled)
+        assertEquals("unavailable", resInstall.errorCode)
+
+        val resState = RecordingResult()
+        bridge.onMethodCall(MethodCall("getState", null), resState)
+        assertTrue(resState.successCalled)
+        @Suppress("UNCHECKED_CAST")
+        assertEquals(false, (resState.successValue as Map<String, Any>)["profileInstalled"])
+
+        val resStart = RecordingResult()
+        bridge.onMethodCall(
+            MethodCall("start", mapOf("relay" to "tunn.sh:22", "exitNode" to "tokyo")),
+            resStart,
+        )
+        assertEquals("not_installed", resStart.errorCode)
+    }
+
+    @Test
+    fun runtimeSupersedesStaleStartOnOverlappingStopAndSuppressesStaleServiceStop() {
+        TunnVpnRuntime.resetForTest()
+        try {
+            val startEntered = CountDownLatch(1)
+            val releaseStart = CountDownLatch(1)
+            val stoppedIds = mutableListOf<String>()
+            val workerQueue = mutableListOf<Runnable>()
+            val mainQueue = mutableListOf<() -> Unit>()
+
+            TunnVpnRuntime.nativeApi = object : TunnVpnNativeApi {
+                override fun registerProtect(vpnService: VpnService): Boolean = true
+                override fun clearProtect() = Unit
+                override fun start(
+                    fd: Int,
+                    mtu: Int,
+                    relay: String,
+                    user: String,
+                    keyPEM: String,
+                    hostKeyLine: String,
+                    nodesJSON: String,
+                    exitNode: String,
+                    routePolicy: String,
+                    upstreamDNS: String,
+                ): String {
+                    startEntered.countDown()
+                    releaseStart.await(5, TimeUnit.SECONDS)
+                    return """{"id":"tun-stale","node":"tokyo","status":"direct_wan"}"""
+                }
+
+                override fun stop(id: String): String {
+                    synchronized(stoppedIds) { stoppedIds.add(id) }
+                    return """{"ok":true}"""
+                }
+
+                override fun updateNodes(id: String, nodesJSON: String): String = """{"ok":true}"""
+                override fun setExit(id: String, nodeName: String): String = """{"ok":true}"""
+                override fun setRoutePolicy(id: String, policy: String): String = """{"ok":true}"""
+                override fun status(id: String): String = """{"ok":true}"""
+            }
+
+            TunnVpnRuntime.postMainOverride = { block -> synchronized(mainQueue) { mainQueue.add(block) } }
+            TunnVpnRuntime.executorOverride = { task -> synchronized(workerQueue) { workerQueue.add(task) } }
+            TunnVpnRuntime.startForegroundServiceOverride = { _, _ -> }
+            TunnVpnRuntime.isProfileInstalledOverride = { true }
+
+            val context = mock(Context::class.java)
+            `when`(context.applicationContext).thenReturn(context)
+
+            val pfd = mock(ParcelFileDescriptor::class.java)
+            `when`(pfd.detachFd()).thenReturn(42)
+
+            val service = mock(TunnVpnService::class.java)
+            `when`(service.establishTun()).thenReturn(pfd)
+
+            val params = TunnVpnStartParams(
+                relay = "tunn.sh:22",
+                user = "tunn.sh",
+                keyPEM = "KEY",
+                hostKeyLine = "ssh-ed25519 AAAA",
+                nodesJSON = "[]",
+                exitNode = "tokyo",
+                routePolicy = "",
+                upstreamDNS = "",
+            )
+
+            // 1. Start (gen 1) and run its worker on a background thread so it blocks in nativeApi.start().
+            var start1Outcome: Result<TunnVpnSnapshot>? = null
+            TunnVpnRuntime.requestStart(context, params) { start1Outcome = it }
+            TunnVpnRuntime.onServiceStart(service)
+            val start1Worker = synchronized(workerQueue) { workerQueue.removeAt(0) }
+            val t = Thread(start1Worker)
+            t.start()
+            assertTrue(startEntered.await(5, TimeUnit.SECONDS))
+
+            // 2. While gen 1 is blocked inside nativeApi.start(), requestStop (gen 2) arrives.
+            var stopDone = false
+            TunnVpnRuntime.requestStop(context) { stopDone = true }
+            val stopWorker = synchronized(workerQueue) { workerQueue.removeAt(0) }
+
+            // 3. Release gen 1: it must detect superseding, immediately stop "tun-stale",
+            //    and fail gen 1's callback without transitioning to CONNECTED.
+            releaseStart.countDown()
+            t.join(5_000)
+
+            synchronized(stoppedIds) {
+                assertEquals(listOf("tun-stale"), stoppedIds)
+            }
+            assertEquals(TunnVpnStatus.CONNECTING, TunnVpnRuntime.currentSnapshot(true).status)
+
+            // 4. Run gen 2's stop worker (queues stopForegroundAndSelf on mainQueue),
+            //    then start gen 3 BEFORE draining mainQueue — stale stop must NOT kill the service!
+            stopWorker.run()
+            assertEquals(TunnVpnStatus.DISCONNECTED, TunnVpnRuntime.currentSnapshot(true).status)
+
+            TunnVpnRuntime.requestStart(context, params) {}
+            val queuedMain = synchronized(mainQueue) {
+                val copy = mainQueue.toList()
+                mainQueue.clear()
+                copy
+            }
+            for (block in queuedMain) {
+                block()
+            }
+
+            assertTrue(stopDone)
+            assertTrue(start1Outcome?.isFailure == true)
+            verify(service, never()).stopForegroundAndSelf()
+            assertEquals(TunnVpnStatus.CONNECTING, TunnVpnRuntime.currentSnapshot(true).status)
+        } finally {
+            TunnVpnRuntime.resetForTest()
+        }
     }
 }

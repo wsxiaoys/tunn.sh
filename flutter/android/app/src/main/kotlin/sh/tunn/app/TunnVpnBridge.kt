@@ -77,7 +77,7 @@ class TunnVpnBridge internal constructor(
 ) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
 
     constructor(activity: Activity) : this(
-        prepareVpn = { runCatching { VpnService.prepare(activity) }.getOrNull() },
+        prepareVpn = { VpnService.prepare(activity) },
         launchPrepareIntent = { intent, reqCode ->
             @Suppress("DEPRECATION")
             activity.startActivityForResult(intent, reqCode)
@@ -310,8 +310,7 @@ class TunnVpnBridge internal constructor(
         runCatching { prepareVpn() == null }.getOrDefault(false)
 
     private fun emitCurrentState(profileInstalled: Boolean) {
-        val sink = eventSink ?: return
         val snap = controller.currentSnapshot(profileInstalled)
-        postMain { sink.success(snap.toMap()) }
+        postMain { eventSink?.success(snap.toMap()) }
     }
 }
