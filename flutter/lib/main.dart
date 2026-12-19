@@ -199,7 +199,7 @@ void main() {
   );
 
   late final SocksSyncCoordinator socksSyncCoordinator;
-  final systemVpnService = MethodChannelSystemVpnService();
+  final systemVpnService = PigeonSystemVpnService();
   final browserWorkspace = BrowserWorkspaceController(
     startProxy: () => socksSyncCoordinator.ensureProxy(),
     socksProxy: socksProxy,

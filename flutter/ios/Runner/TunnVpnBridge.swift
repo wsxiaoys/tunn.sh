@@ -3,15 +3,10 @@ import Foundation
 import NetworkExtension
 import Security
 
-/// Bridges Flutter's `tunn.sh/system_vpn` MethodChannel and
-/// `tunn.sh/system_vpn/events` EventChannel to iOS `NETunnelProviderManager`.
-final class TunnVpnBridge: NSObject, FlutterStreamHandler {
-  private static let methodChannelName = "tunn.sh/system_vpn"
-  private static let eventChannelName = "tunn.sh/system_vpn/events"
-
-  private var methodChannel: FlutterMethodChannel?
-  private var eventChannel: FlutterEventChannel?
-  private var eventSink: FlutterEventSink?
+/// Bridges Flutter's Pigeon `TunnVpnHostApi` / `TunnVpnFlutterApi` contract to
+/// iOS `NETunnelProviderManager`.
+final class TunnVpnBridge: NSObject, TunnVpnHostApi {
+  private var flutterApi: TunnVpnFlutterApi?
   private var statusObserver: NSObjectProtocol?
 
   private var activeManager: NETunnelProviderManager?
@@ -32,106 +27,70 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
       return
     }
     let messenger = registrar.messenger()
-
-    methodChannel?.setMethodCallHandler(nil)
-    let mChannel = FlutterMethodChannel(
-      name: Self.methodChannelName,
-      binaryMessenger: messenger
-    )
-    mChannel.setMethodCallHandler { [weak self] call, result in
-      self?.handleMethodCall(call, result: result)
-    }
-    methodChannel = mChannel
-
-    eventChannel?.setStreamHandler(nil)
-    let eChannel = FlutterEventChannel(
-      name: Self.eventChannelName,
-      binaryMessenger: messenger
-    )
-    eChannel.setStreamHandler(self)
-    eventChannel = eChannel
-  }
-
-  // MARK: - FlutterStreamHandler
-
-  func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
-    eventSink = events
+    TunnVpnHostApiSetup.setUp(binaryMessenger: messenger, api: self)
+    flutterApi = TunnVpnFlutterApi(binaryMessenger: messenger)
     startObservingStatus()
     loadManager { [weak self] manager, _ in
       guard let self = self else { return }
       self.activeManager = manager
-      self.emitCurrentState()
-    }
-    return nil
-  }
-
-  func onCancel(withArguments arguments: Any?) -> FlutterError? {
-    stopObservingStatus()
-    eventSink = nil
-    return nil
-  }
-
-  // MARK: - MethodChannel dispatch
-
-  private func handleMethodCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
-    switch call.method {
-    case "getState":
-      handleGetState(result: result)
-    case "installProfile":
-      handleInstallProfile(result: result)
-    case "start":
-      handleStart(arguments: call.arguments, result: result)
-    case "stop":
-      handleStop(result: result)
-    case "updateNodes":
-      handleUpdateNodes(arguments: call.arguments, result: result)
-    case "setExit":
-      handleSetExit(arguments: call.arguments, result: result)
-    case "setRoutePolicy":
-      handleSetRoutePolicy(arguments: call.arguments, result: result)
-    case "configureDebugLog":
-      handleConfigureDebugLog(arguments: call.arguments, result: result)
-    case "clearDebugLog":
-      handleClearDebugLog(result: result)
-    case "setRewriteHosts":
-      handleSetRewriteHosts(arguments: call.arguments, result: result)
-    default:
-      result(FlutterMethodNotImplemented)
     }
   }
 
-  private func handleGetState(result: @escaping FlutterResult) {
-    loadManager { [weak self] manager, _ in
-      guard let self = self else { return }
-      self.activeManager = manager
-      guard let manager = manager else {
-        self.reconcileStateForGetState(status: .invalid, profileInstalled: false)
-        result(self.snapshotMap(status: .invalid, profileInstalled: false))
-        return
-      }
-      let status = manager.connection.status
-      self.reconcileStateForGetState(status: status, profileInstalled: true)
-      if status == .connected, let session = manager.connection as? NETunnelProviderSession {
-        self.sendIpc(
-          session: session,
-          request: TunnVpnIpcRequest(cmd: .status)
-        ) { response in
-          if let response = response, response.ok {
-            self.lastExitNode = response.node ?? self.lastExitNode
-            self.lastExitStatus = response.status ?? self.lastExitStatus
-            self.lastRoutePolicy = response.policy ?? self.lastRoutePolicy
-          }
-          result(self.snapshotMap(status: status, profileInstalled: true))
+  // MARK: - TunnVpnHostApi
+
+  @MainActor
+  func getState() async throws -> BridgeVpnSnapshot {
+    await withCheckedContinuation { continuation in
+      loadManager { [weak self] manager, _ in
+        guard let self = self else {
+          continuation.resume(
+            returning: BridgeVpnSnapshot(
+              status: .invalid,
+              profileInstalled: false,
+              exitNode: nil,
+              exitStatus: "",
+              routePolicy: "",
+              lastError: nil
+            )
+          )
+          return
         }
-        return
+        self.activeManager = manager
+        guard let manager = manager else {
+          self.reconcileStateForGetState(status: .invalid, profileInstalled: false)
+          continuation.resume(
+            returning: self.snapshot(status: .invalid, profileInstalled: false)
+          )
+          return
+        }
+        let status = manager.connection.status
+        self.reconcileStateForGetState(status: status, profileInstalled: true)
+        if status == .connected, let session = manager.connection as? NETunnelProviderSession {
+          self.sendIpc(
+            session: session,
+            request: TunnVpnIpcRequest(cmd: .status)
+          ) { response in
+            if let response = response, response.ok {
+              self.lastExitNode = response.node ?? self.lastExitNode
+              self.lastExitStatus = response.status ?? self.lastExitStatus
+              self.lastRoutePolicy = response.policy ?? self.lastRoutePolicy
+            }
+            continuation.resume(
+              returning: self.snapshot(status: status, profileInstalled: true)
+            )
+          }
+          return
+        }
+        continuation.resume(
+          returning: self.snapshot(status: status, profileInstalled: true)
+        )
       }
-      result(self.snapshotMap(status: status, profileInstalled: true))
     }
   }
 
   /// Updates cached bridge state (`lastError`, `lastExitNode`, `lastExitStatus`,
   /// `stopRequested`) to reflect an observed `NEVPNStatus` during `getState` or
-  /// initial event-stream attachment.
+  /// status notification handling.
   ///
   /// Consumes `TunnVpnShared.readLastError()` once (clearing the shared file)
   /// when disconnected without a pending stop, and clears stale errors when the
@@ -170,70 +129,76 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     }
   }
 
-  private func handleInstallProfile(result: @escaping FlutterResult) {
-    loadManager { [weak self] existing, loadError in
-      guard let self = self else { return }
-      if let loadError = loadError {
-        result(
-          FlutterError(
-            code: "load_failed",
-            message: loadError.localizedDescription,
-            details: nil
-          )
-        )
-        return
-      }
-      if let existing = existing {
-        self.activeManager = existing
-        result("already_installed")
-        return
-      }
-
-      let manager = NETunnelProviderManager()
-      manager.localizedDescription = TunnVpnShared.profileLocalizedDescription
-      let proto = NETunnelProviderProtocol()
-      proto.providerBundleIdentifier = TunnVpnShared.providerBundleIdentifier
-      proto.serverAddress = TunnVpnShared.tunnelServerAddress
-      manager.protocolConfiguration = proto
-      manager.isEnabled = true
-
-      manager.saveToPreferences { saveError in
-        DispatchQueue.main.async {
-          if let saveError = saveError as NSError? {
-            if saveError.domain == NEVPNErrorDomain &&
-               (saveError.code == NEVPNError.configurationReadWriteFailed.rawValue ||
-                saveError.code == NEVPNError.configurationInvalid.rawValue)
-            {
-              result("denied")
-              return
-            }
-            result(
-              FlutterError(
-                code: "save_failed",
-                message: saveError.localizedDescription,
-                details: nil
-              )
+  @MainActor
+  func installProfile() async throws -> BridgeVpnInstallResult {
+    try await withCheckedThrowingContinuation { continuation in
+      loadManager { [weak self] existing, loadError in
+        guard let self = self else {
+          continuation.resume(returning: .unavailable)
+          return
+        }
+        if let loadError = loadError {
+          continuation.resume(
+            throwing: VpnBridgeError(
+              code: "load_failed",
+              message: loadError.localizedDescription,
+              details: nil
             )
-            return
-          }
+          )
+          return
+        }
+        if let existing = existing {
+          self.activeManager = existing
+          continuation.resume(returning: .alreadyInstalled)
+          return
+        }
 
-          // Apple requires loadFromPreferences after saveToPreferences before
-          // calling startVPNTunnel().
-          manager.loadFromPreferences { reloadError in
-            DispatchQueue.main.async {
-              if let reloadError = reloadError {
-                result(
-                  FlutterError(
-                    code: "reload_failed",
-                    message: reloadError.localizedDescription,
-                    details: nil
-                  )
-                )
+        let manager = NETunnelProviderManager()
+        manager.localizedDescription = TunnVpnShared.profileLocalizedDescription
+        let proto = NETunnelProviderProtocol()
+        proto.providerBundleIdentifier = TunnVpnShared.providerBundleIdentifier
+        proto.serverAddress = TunnVpnShared.tunnelServerAddress
+        manager.protocolConfiguration = proto
+        manager.isEnabled = true
+
+        manager.saveToPreferences { saveError in
+          DispatchQueue.main.async {
+            if let saveError = saveError as NSError? {
+              if saveError.domain == NEVPNErrorDomain &&
+                 (saveError.code == NEVPNError.configurationReadWriteFailed.rawValue ||
+                  saveError.code == NEVPNError.configurationInvalid.rawValue)
+              {
+                continuation.resume(returning: .denied)
                 return
               }
-              self.activeManager = manager
-              self.emitCurrentState()
-              result("installed")
+              continuation.resume(
+                throwing: VpnBridgeError(
+                  code: "save_failed",
+                  message: saveError.localizedDescription,
+                  details: nil
+                )
+              )
+              return
+            }
+
+            // Apple requires loadFromPreferences after saveToPreferences before
+            // calling startVPNTunnel().
+            manager.loadFromPreferences { reloadError in
+              DispatchQueue.main.async {
+                if let reloadError = reloadError {
+                  continuation.resume(
+                    throwing: VpnBridgeError(
+                      code: "reload_failed",
+                      message: reloadError.localizedDescription,
+                      details: nil
+                    )
+                  )
+                  return
+                }
+                self.activeManager = manager
+                self.emitCurrentState()
+                continuation.resume(returning: .installed)
+              }
             }
           }
         }
@@ -241,25 +206,20 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     }
   }
 
-  private func handleStart(arguments: Any?, result: @escaping FlutterResult) {
-    guard let args = arguments as? [String: Any] else {
-      result(FlutterError(code: "bad_args", message: "Missing start arguments.", details: nil))
-      return
-    }
-
-    let relay = (args["relay"] as? String) ?? ""
-    let user = (args["user"] as? String) ?? "tunn.sh"
-    let keyPEM = (args["keyPEM"] as? String) ?? ""
-    let hostKeyLine = (args["hostKeyLine"] as? String) ?? ""
-    let exitNode = (args["exitNode"] as? String) ?? ""
-    let routePolicy = (args["routePolicy"] as? String) ?? ""
-    let upstreamDNS = (args["upstreamDNS"] as? String) ?? ""
-    let nodesJSON = Self.encodeNodesJSON(args["nodes"])
-    let rewriteHosts = (args["rewriteHosts"] as? [String]) ?? []
+  @MainActor
+  func start(config: BridgeVpnStartConfig) async throws -> BridgeVpnSnapshot {
+    let relay = config.relay
+    let user = config.user.isEmpty ? "tunn.sh" : config.user
+    let keyPEM = config.keyPem
+    let hostKeyLine = config.hostKeyLine
+    let exitNode = config.exitNode
+    let routePolicy = config.routePolicy
+    let upstreamDNS = config.upstreamDns
+    let nodesJSON = Self.encodeNodesJSON(config.nodes)
+    let rewriteHosts = config.rewriteHosts
 
     guard !keyPEM.isEmpty else {
-      result(FlutterError(code: "bad_args", message: "Missing VPN SSH key.", details: nil))
-      return
+      throw VpnBridgeError(code: "bad_args", message: "Missing VPN SSH key.", details: nil)
     }
 
     statusGeneration &+= 1
@@ -270,7 +230,7 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     TunnVpnShared.clearLastError()
 
     let launchID = UUID().uuidString
-    let config = TunnVpnStartConfig(
+    let startConfig = TunnVpnStartConfig(
       launchID: launchID,
       relay: relay,
       user: user,
@@ -282,138 +242,163 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
       rewriteHosts: rewriteHosts
     )
 
-    loadManager { [weak self] manager, loadError in
-      guard let self = self else { return }
-      guard self.commandGeneration == cmdGen else {
-        result(self.snapshotMap(status: manager?.connection.status ?? .invalid, profileInstalled: manager != nil))
-        return
-      }
-      if let loadError = loadError {
-        result(
-          FlutterError(
-            code: "load_failed",
-            message: loadError.localizedDescription,
-            details: nil
+    return try await withCheckedThrowingContinuation { continuation in
+      loadManager { [weak self] manager, loadError in
+        guard let self = self else {
+          continuation.resume(
+            throwing: VpnBridgeError(
+              code: "cancelled",
+              message: "VPN bridge was deallocated.",
+              details: nil
+            )
           )
-        )
-        return
-      }
-      guard let manager = manager else {
-        result(
-          FlutterError(
-            code: "not_installed",
-            message: "VPN profile is not installed.",
-            details: nil
-          )
-        )
-        return
-      }
-
-      let keyStatus = TunnVpnKeychainStore.writeKeyPEM(keyPEM, launchID: launchID)
-      guard keyStatus == errSecSuccess else {
-        TunnVpnShared.clearStartState(matchingLaunchID: launchID)
-        result(
-          FlutterError(
-            code: "key_write_failed",
-            message: "Failed to store VPN key in shared keychain (OSStatus \(keyStatus)).",
-            details: nil
-          )
-        )
-        return
-      }
-
-      do {
-        try TunnVpnShared.writeStartConfig(config)
-      } catch {
-        TunnVpnShared.clearStartState(matchingLaunchID: launchID)
-        result(
-          FlutterError(
-            code: "config_write_failed",
-            message: error.localizedDescription,
-            details: nil
-          )
-        )
-        return
-      }
-
-      self.activeManager = manager
-      self.lastExitNode = exitNode.isEmpty ? nil : exitNode
-      self.lastRoutePolicy = routePolicy
-      self.lastExitStatus = ""
-
-      let startTunnel = {
-        guard self.commandGeneration == cmdGen else {
-          TunnVpnShared.clearStartState(matchingLaunchID: launchID)
-          result(self.snapshotMap(status: manager.connection.status, profileInstalled: true))
           return
         }
+        guard self.commandGeneration == cmdGen else {
+          continuation.resume(
+            returning: self.snapshot(
+              status: manager?.connection.status ?? .invalid,
+              profileInstalled: manager != nil
+            )
+          )
+          return
+        }
+        if let loadError = loadError {
+          continuation.resume(
+            throwing: VpnBridgeError(
+              code: "load_failed",
+              message: loadError.localizedDescription,
+              details: nil
+            )
+          )
+          return
+        }
+        guard let manager = manager else {
+          continuation.resume(
+            throwing: VpnBridgeError(
+              code: "not_installed",
+              message: "VPN profile is not installed.",
+              details: nil
+            )
+          )
+          return
+        }
+
+        let keyStatus = TunnVpnKeychainStore.writeKeyPEM(keyPEM, launchID: launchID)
+        guard keyStatus == errSecSuccess else {
+          TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+          continuation.resume(
+            throwing: VpnBridgeError(
+              code: "key_write_failed",
+              message: "Failed to store VPN key in shared keychain (OSStatus \(keyStatus)).",
+              details: nil
+            )
+          )
+          return
+        }
+
         do {
-          try manager.connection.startVPNTunnel(options: [
-            "exitNode": exitNode as NSObject,
-          ])
-          result(self.snapshotMap(status: manager.connection.status, profileInstalled: true))
+          try TunnVpnShared.writeStartConfig(startConfig)
         } catch {
           TunnVpnShared.clearStartState(matchingLaunchID: launchID)
-          result(
-            FlutterError(
-              code: "start_failed",
+          continuation.resume(
+            throwing: VpnBridgeError(
+              code: "config_write_failed",
               message: error.localizedDescription,
               details: nil
             )
           )
+          return
         }
-      }
 
-      if !manager.isEnabled {
-        manager.isEnabled = true
-        manager.saveToPreferences { saveError in
-          DispatchQueue.main.async {
-            guard self.commandGeneration == cmdGen else {
-              TunnVpnShared.clearStartState(matchingLaunchID: launchID)
-              result(self.snapshotMap(status: manager.connection.status, profileInstalled: true))
-              return
-            }
-            if let saveError = saveError {
-              TunnVpnShared.clearStartState(matchingLaunchID: launchID)
-              result(
-                FlutterError(
-                  code: "enable_failed",
-                  message: saveError.localizedDescription,
-                  details: nil
-                )
+        self.activeManager = manager
+        self.lastExitNode = exitNode.isEmpty ? nil : exitNode
+        self.lastRoutePolicy = routePolicy
+        self.lastExitStatus = ""
+
+        let startTunnel = {
+          guard self.commandGeneration == cmdGen else {
+            TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+            continuation.resume(
+              returning: self.snapshot(status: manager.connection.status, profileInstalled: true)
+            )
+            return
+          }
+          do {
+            try manager.connection.startVPNTunnel(options: [
+              "exitNode": exitNode as NSObject,
+            ])
+            continuation.resume(
+              returning: self.snapshot(status: manager.connection.status, profileInstalled: true)
+            )
+          } catch {
+            TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+            continuation.resume(
+              throwing: VpnBridgeError(
+                code: "start_failed",
+                message: error.localizedDescription,
+                details: nil
               )
-              return
-            }
-            manager.loadFromPreferences { reloadError in
-              DispatchQueue.main.async {
-                guard self.commandGeneration == cmdGen else {
-                  TunnVpnShared.clearStartState(matchingLaunchID: launchID)
-                  result(self.snapshotMap(status: manager.connection.status, profileInstalled: true))
-                  return
-                }
-                if let reloadError = reloadError {
-                  TunnVpnShared.clearStartState(matchingLaunchID: launchID)
-                  result(
-                    FlutterError(
-                      code: "reload_failed",
-                      message: reloadError.localizedDescription,
-                      details: nil
-                    )
+            )
+          }
+        }
+
+        if !manager.isEnabled {
+          manager.isEnabled = true
+          manager.saveToPreferences { saveError in
+            DispatchQueue.main.async {
+              guard self.commandGeneration == cmdGen else {
+                TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+                continuation.resume(
+                  returning: self.snapshot(status: manager.connection.status, profileInstalled: true)
+                )
+                return
+              }
+              if let saveError = saveError {
+                TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+                continuation.resume(
+                  throwing: VpnBridgeError(
+                    code: "enable_failed",
+                    message: saveError.localizedDescription,
+                    details: nil
                   )
-                  return
+                )
+                return
+              }
+              manager.loadFromPreferences { reloadError in
+                DispatchQueue.main.async {
+                  guard self.commandGeneration == cmdGen else {
+                    TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+                    continuation.resume(
+                      returning: self.snapshot(status: manager.connection.status, profileInstalled: true)
+                    )
+                    return
+                  }
+                  if let reloadError = reloadError {
+                    TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+                    continuation.resume(
+                      throwing: VpnBridgeError(
+                        code: "reload_failed",
+                        message: reloadError.localizedDescription,
+                        details: nil
+                      )
+                    )
+                    return
+                  }
+                  startTunnel()
                 }
-                startTunnel()
               }
             }
           }
+        } else {
+          startTunnel()
         }
-      } else {
-        startTunnel()
       }
     }
   }
 
-  private func handleStop(result: @escaping FlutterResult) {
+  @MainActor
+  func stop() async throws {
     statusGeneration &+= 1
     commandGeneration &+= 1
     let cmdGen = commandGeneration
@@ -421,37 +406,43 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     lastError = nil
     TunnVpnShared.clearLastError()
     TunnVpnShared.clearAllStartState()
-    loadManager { [weak self] manager, _ in
-      guard let self = self else { return }
-      guard self.commandGeneration == cmdGen else {
-        result(nil)
-        return
+
+    await withCheckedContinuation { continuation in
+      loadManager { [weak self] manager, _ in
+        guard let self = self else {
+          continuation.resume()
+          return
+        }
+        guard self.commandGeneration == cmdGen else {
+          continuation.resume()
+          return
+        }
+        self.activeManager = manager
+        self.lastExitNode = nil
+        self.lastExitStatus = ""
+        let status = manager?.connection.status ?? .invalid
+        if status == .disconnected || status == .invalid {
+          self.stopRequested = false
+        } else {
+          manager?.connection.stopVPNTunnel()
+        }
+        continuation.resume()
       }
-      self.activeManager = manager
-      self.lastExitNode = nil
-      self.lastExitStatus = ""
-      let status = manager?.connection.status ?? .invalid
-      if status == .disconnected || status == .invalid {
-        self.stopRequested = false
-      } else {
-        manager?.connection.stopVPNTunnel()
-      }
-      result(nil)
     }
   }
 
-  private func handleUpdateNodes(arguments: Any?, result: @escaping FlutterResult) {
-    let args = arguments as? [String: Any]
-    let nodesJSON = Self.encodeNodesJSON(args?["nodes"])
-    withActiveSession(result: result) { [weak self] session in
-      guard let self = self else { return }
+  @MainActor
+  func updateNodes(nodes: [BridgeVpnNode]) async throws {
+    let nodesJSON = Self.encodeNodesJSON(nodes)
+    let session = try await activeSession()
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
       self.sendIpc(
         session: session,
         request: TunnVpnIpcRequest(cmd: .updateNodes, nodesJSON: nodesJSON)
       ) { response in
         if let response = response, !response.ok {
-          result(
-            FlutterError(
+          continuation.resume(
+            throwing: VpnBridgeError(
               code: "update_nodes_failed",
               message: response.error ?? "Failed to update tunnel nodes.",
               details: nil
@@ -459,23 +450,32 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
           )
           return
         }
-        result(nil)
+        continuation.resume()
       }
     }
   }
 
-  private func handleSetExit(arguments: Any?, result: @escaping FlutterResult) {
-    let args = arguments as? [String: Any]
-    let node = (args?["node"] as? String) ?? ""
-    withActiveSession(result: result) { [weak self] session in
-      guard let self = self else { return }
+  @MainActor
+  func setExit(nodeName: String) async throws -> BridgeVpnSnapshot {
+    let session = try await activeSession()
+    return try await withCheckedThrowingContinuation { continuation in
       self.sendIpc(
         session: session,
-        request: TunnVpnIpcRequest(cmd: .setExit, node: node)
-      ) { response in
+        request: TunnVpnIpcRequest(cmd: .setExit, node: nodeName)
+      ) { [weak self] response in
+        guard let self = self else {
+          continuation.resume(
+            throwing: VpnBridgeError(
+              code: "cancelled",
+              message: "VPN bridge was deallocated.",
+              details: nil
+            )
+          )
+          return
+        }
         guard let response = response else {
-          result(
-            FlutterError(
+          continuation.resume(
+            throwing: VpnBridgeError(
               code: "set_exit_failed",
               message: "No response from PacketTunnel extension.",
               details: nil
@@ -484,8 +484,8 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
           return
         }
         if !response.ok {
-          result(
-            FlutterError(
+          continuation.resume(
+            throwing: VpnBridgeError(
               code: "set_exit_failed",
               message: response.error ?? "Failed to switch exit node.",
               details: nil
@@ -493,10 +493,10 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
           )
           return
         }
-        self.lastExitNode = response.node ?? (node.isEmpty ? nil : node)
+        self.lastExitNode = response.node ?? (nodeName.isEmpty ? nil : nodeName)
         self.lastExitStatus = response.status ?? ""
-        result(
-          self.snapshotMap(
+        continuation.resume(
+          returning: self.snapshot(
             status: self.activeManager?.connection.status ?? .connected,
             profileInstalled: true
           )
@@ -505,19 +505,18 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     }
   }
 
-  private func handleSetRoutePolicy(arguments: Any?, result: @escaping FlutterResult) {
-    let args = arguments as? [String: Any]
-    let policy = (args?["policy"] as? String) ?? ""
+  @MainActor
+  func setRoutePolicy(policy: String) async throws {
     lastRoutePolicy = policy
-    withActiveSession(result: result) { [weak self] session in
-      guard let self = self else { return }
+    let session = try await activeSession()
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
       self.sendIpc(
         session: session,
         request: TunnVpnIpcRequest(cmd: .setRoutePolicy, policy: policy)
       ) { response in
         if let response = response, !response.ok {
-          result(
-            FlutterError(
+          continuation.resume(
+            throwing: VpnBridgeError(
               code: "set_route_policy_failed",
               message: response.error ?? "Failed to update route policy.",
               details: nil
@@ -525,47 +524,23 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
           )
           return
         }
-        result(nil)
+        continuation.resume()
       }
     }
   }
 
-  private func handleConfigureDebugLog(arguments: Any?, result: @escaping FlutterResult) {
-    let args = arguments as? [String: Any]
-    let enabled = (args?["enabled"] as? Bool) ?? false
-    TunnVpnShared.writeDebugLogEnabled(enabled)
-    let logDirPath = TunnVpnShared.debugLogDirURL?.path
-    sendBestEffortIpc({
-      // Read the latest persisted setting at dispatch time so out-of-order
-      // loadManager callbacks cannot deliver a stale toggle to PacketTunnel.
-      TunnVpnIpcRequest(cmd: .setDebugLog, enabled: TunnVpnShared.readDebugLogEnabled())
-    }) { _ in
-      result(logDirPath)
-    }
-  }
-
-  private func handleClearDebugLog(result: @escaping FlutterResult) {
-    sendBestEffortIpc({ TunnVpnIpcRequest(cmd: .clearDebugLog) }) { clearedByExtension in
-      if !clearedByExtension {
-        Self.removeTunnelDebugLogFiles()
-      }
-      result(true)
-    }
-  }
-
-  private func handleSetRewriteHosts(arguments: Any?, result: @escaping FlutterResult) {
-    let args = arguments as? [String: Any]
-    let origins = (args?["origins"] as? [String]) ?? []
+  @MainActor
+  func setRewriteHosts(origins: [String]) async throws {
     let originsJSON = Self.encodeStringArrayJSON(origins)
-    withActiveSession(result: result) { [weak self] session in
-      guard let self = self else { return }
+    let session = try await activeSession()
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
       self.sendIpc(
         session: session,
         request: TunnVpnIpcRequest(cmd: .setRewriteHosts, rewriteHostsJSON: originsJSON)
       ) { response in
         if let response = response, !response.ok {
-          result(
-            FlutterError(
+          continuation.resume(
+            throwing: VpnBridgeError(
               code: "set_rewrite_hosts_failed",
               message: response.error ?? "Failed to update rewrite hosts.",
               details: nil
@@ -573,7 +548,34 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
           )
           return
         }
-        result(nil)
+        continuation.resume()
+      }
+    }
+  }
+
+  @MainActor
+  func configureDebugLog(enabled: Bool) async throws -> String? {
+    TunnVpnShared.writeDebugLogEnabled(enabled)
+    let logDirPath = TunnVpnShared.debugLogDirURL?.path
+    return await withCheckedContinuation { continuation in
+      sendBestEffortIpc({
+        // Read the latest persisted setting at dispatch time so out-of-order
+        // loadManager callbacks cannot deliver a stale toggle to PacketTunnel.
+        TunnVpnIpcRequest(cmd: .setDebugLog, enabled: TunnVpnShared.readDebugLogEnabled())
+      }) { _ in
+        continuation.resume(returning: logDirPath)
+      }
+    }
+  }
+
+  @MainActor
+  func clearDebugLog() async throws {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      sendBestEffortIpc({ TunnVpnIpcRequest(cmd: .clearDebugLog) }) { clearedByExtension in
+        if !clearedByExtension {
+          Self.removeTunnelDebugLogFiles()
+        }
+        continuation.resume()
       }
     }
   }
@@ -582,6 +584,7 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     status == .connected || status == .connecting || status == .reasserting
   }
 
+  @MainActor
   private func sendBestEffortIpc(
     _ makeRequest: @escaping () -> TunnVpnIpcRequest,
     completion: @escaping (Bool) -> Void
@@ -647,33 +650,41 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     }
   }
 
-  private func withActiveSession(
-    result: @escaping FlutterResult,
-    action: @escaping (NETunnelProviderSession) -> Void
-  ) {
+  @MainActor
+  private func activeSession() async throws -> NETunnelProviderSession {
     if let session = activeManager?.connection as? NETunnelProviderSession,
        activeManager?.connection.status == .connected || activeManager?.connection.status == .connecting
     {
-      action(session)
-      return
+      return session
     }
-    loadManager { [weak self] manager, _ in
-      guard let self = self else { return }
-      self.activeManager = manager
-      guard let manager = manager,
-            let session = manager.connection as? NETunnelProviderSession,
-            manager.connection.status == .connected || manager.connection.status == .connecting
-      else {
-        result(
-          FlutterError(
-            code: "not_running",
-            message: "System VPN tunnel is not active.",
-            details: nil
+    return try await withCheckedThrowingContinuation { continuation in
+      loadManager { [weak self] manager, _ in
+        guard let self = self else {
+          continuation.resume(
+            throwing: VpnBridgeError(
+              code: "not_running",
+              message: "System VPN tunnel is not active.",
+              details: nil
+            )
           )
-        )
-        return
+          return
+        }
+        self.activeManager = manager
+        guard let manager = manager,
+              let session = manager.connection as? NETunnelProviderSession,
+              manager.connection.status == .connected || manager.connection.status == .connecting
+        else {
+          continuation.resume(
+            throwing: VpnBridgeError(
+              code: "not_running",
+              message: "System VPN tunnel is not active.",
+              details: nil
+            )
+          )
+          return
+        }
+        continuation.resume(returning: session)
       }
-      action(session)
     }
   }
 
@@ -721,11 +732,11 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
         let gen = self.statusGeneration
         if connection.status == .connecting || connection.status == .reasserting {
           // Do not clear stopRequested here: a queued .connecting notification
-          // from before handleStop() must not erase an explicit stop request
+          // from before stop() must not erase an explicit stop request
           // before the resulting .disconnected arrives.
           self.lastError = nil
-          self.eventSink?(
-            self.snapshotMap(
+          self.pushSnapshot(
+            self.snapshot(
               status: connection.status,
               profileInstalled: self.activeManager != nil
             )
@@ -736,8 +747,8 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
           self.stopRequested = false
           self.lastError = nil
           TunnVpnShared.clearLastError()
-          self.eventSink?(
-            self.snapshotMap(
+          self.pushSnapshot(
+            self.snapshot(
               status: connection.status,
               profileInstalled: self.activeManager != nil
             )
@@ -751,8 +762,8 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
             self.stopRequested = false
             self.lastError = nil
             TunnVpnShared.clearLastError()
-            self.eventSink?(
-              self.snapshotMap(
+            self.pushSnapshot(
+              self.snapshot(
                 status: connection.status,
                 profileInstalled: self.activeManager != nil
               )
@@ -762,8 +773,8 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
           if let sharedErr = TunnVpnShared.readLastError() {
             self.lastError = sharedErr
             TunnVpnShared.clearLastError()
-            self.eventSink?(
-              self.snapshotMap(
+            self.pushSnapshot(
+              self.snapshot(
                 status: connection.status,
                 profileInstalled: self.activeManager != nil
               )
@@ -786,8 +797,8 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
                     self.lastError = desc
                   }
                 }
-                self.eventSink?(
-                  self.snapshotMap(
+                self.pushSnapshot(
+                  self.snapshot(
                     status: connection.status,
                     profileInstalled: self.activeManager != nil
                   )
@@ -796,16 +807,16 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
             }
             return
           }
-          self.eventSink?(
-            self.snapshotMap(
+          self.pushSnapshot(
+            self.snapshot(
               status: connection.status,
               profileInstalled: self.activeManager != nil
             )
           )
           return
         }
-        self.eventSink?(
-          self.snapshotMap(
+        self.pushSnapshot(
+          self.snapshot(
             status: connection.status,
             profileInstalled: self.activeManager != nil
           )
@@ -823,55 +834,59 @@ final class TunnVpnBridge: NSObject, FlutterStreamHandler {
     }
   }
 
+  private func pushSnapshot(_ snapshot: BridgeVpnSnapshot) {
+    guard let api = flutterApi else { return }
+    Task { @MainActor in
+      try? await api.onStateChanged(snapshot: snapshot)
+    }
+  }
+
   private func emitCurrentState() {
-    guard let sink = eventSink else { return }
     let profileInstalled = activeManager != nil
     let status = activeManager?.connection.status ?? .invalid
     reconcileStateForGetState(status: status, profileInstalled: profileInstalled)
-    sink(snapshotMap(status: status, profileInstalled: profileInstalled))
+    pushSnapshot(snapshot(status: status, profileInstalled: profileInstalled))
   }
 
-  func snapshotMap(status: NEVPNStatus, profileInstalled: Bool) -> [String: Any] {
-    var map: [String: Any] = [
-      "status": Self.wireStatus(status),
-      "profileInstalled": profileInstalled,
-      "exitStatus": lastExitStatus,
-      "routePolicy": lastRoutePolicy,
-    ]
-    if let exitNode = lastExitNode, !exitNode.isEmpty {
-      map["exitNode"] = exitNode
-    }
-    if !Self.isTunnelProcessActive(status),
-       let lastError = lastError,
-       !lastError.isEmpty
-    {
-      map["lastError"] = lastError
-    }
-    return map
+  func snapshot(status: NEVPNStatus, profileInstalled: Bool) -> BridgeVpnSnapshot {
+    let exitNode: String? = (lastExitNode?.isEmpty == false) ? lastExitNode : nil
+    let err: String? = (!Self.isTunnelProcessActive(status) && lastError?.isEmpty == false)
+      ? lastError
+      : nil
+    return BridgeVpnSnapshot(
+      status: Self.bridgeStatus(status),
+      profileInstalled: profileInstalled,
+      exitNode: exitNode,
+      exitStatus: lastExitStatus,
+      routePolicy: lastRoutePolicy,
+      lastError: err
+    )
   }
 
-  private static func wireStatus(_ status: NEVPNStatus) -> String {
+  private static func bridgeStatus(_ status: NEVPNStatus) -> BridgeVpnStatus {
     switch status {
     case .invalid:
-      return "invalid"
+      return .invalid
     case .disconnected:
-      return "disconnected"
+      return .disconnected
     case .connecting:
-      return "connecting"
+      return .connecting
     case .connected:
-      return "connected"
+      return .connected
     case .reasserting:
-      return "connecting"
+      return .reasserting
     case .disconnecting:
-      return "disconnecting"
+      return .disconnecting
     @unknown default:
-      return "disconnected"
+      return .disconnected
     }
   }
 
-  private static func encodeNodesJSON(_ raw: Any?) -> String {
-    guard let array = raw as? [[String: Any]],
-          let data = try? JSONSerialization.data(withJSONObject: array),
+  private static func encodeNodesJSON(_ nodes: [BridgeVpnNode]) -> String {
+    let payload: [[String: String]] = nodes.map { node in
+      ["name": node.name, "host_key": node.hostKey]
+    }
+    guard let data = try? JSONSerialization.data(withJSONObject: payload),
           let str = String(data: data, encoding: .utf8)
     else {
       return "[]"

@@ -114,6 +114,13 @@ class _FakeSystemVpnService implements SystemVpnService {
   }
 
   @override
+  Future<String?> configureTunnelDebugLog({required bool enabled}) async =>
+      null;
+
+  @override
+  Future<void> clearTunnelDebugLog() async {}
+
+  @override
   Future<void> setRewriteHosts(List<String> origins) async {
     setRewriteHostsCalls.add(List<String>.of(origins));
   }

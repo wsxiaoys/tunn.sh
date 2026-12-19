@@ -5,14 +5,14 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
-import io.flutter.plugin.common.EventChannel
-import io.flutter.plugin.common.MethodCall
-import io.flutter.plugin.common.MethodChannel
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
@@ -22,38 +22,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class TunnVpnBridgeTest {
-
-    private class RecordingResult : MethodChannel.Result {
-        var successValue: Any? = null
-        var successCalled = false
-        var errorCode: String? = null
-        var errorMessage: String? = null
-        var notImplementedCalled = false
-
-        override fun success(result: Any?) {
-            successCalled = true
-            successValue = result
-        }
-
-        override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
-            this.errorCode = errorCode
-            this.errorMessage = errorMessage
-        }
-
-        override fun notImplemented() {
-            notImplementedCalled = true
-        }
-    }
-
-    private class RecordingEventSink : EventChannel.EventSink {
-        val events = mutableListOf<Any?>()
-        override fun success(event: Any?) {
-            events.add(event)
-        }
-
-        override fun error(errorCode: String?, errorMessage: String?, errorDetails: Any?) = Unit
-        override fun endOfStream() = Unit
-    }
 
     private class FakeVpnController : TunnVpnController {
         private val listeners = mutableSetOf<(TunnVpnSnapshot) -> Unit>()
@@ -150,17 +118,17 @@ class TunnVpnBridgeTest {
     }
 
     @Test
-    fun snapshotToMapMatchesFlutterContract() {
+    fun snapshotToBridgeMatchesFlutterContract() {
         val disconnected = TunnVpnSnapshot(
             status = TunnVpnStatus.DISCONNECTED,
             profileInstalled = false,
-        ).toMap()
-        assertEquals("disconnected", disconnected["status"])
-        assertEquals(false, disconnected["profileInstalled"])
-        assertEquals("", disconnected["exitStatus"])
-        assertEquals("", disconnected["routePolicy"])
-        assertFalse(disconnected.containsKey("exitNode"))
-        assertFalse(disconnected.containsKey("lastError"))
+        ).toBridge()
+        assertEquals(BridgeVpnStatus.DISCONNECTED, disconnected.status)
+        assertEquals(false, disconnected.profileInstalled)
+        assertEquals("", disconnected.exitStatus)
+        assertEquals("", disconnected.routePolicy)
+        assertNull(disconnected.exitNode)
+        assertNull(disconnected.lastError)
 
         val connected = TunnVpnSnapshot(
             status = TunnVpnStatus.CONNECTED,
@@ -169,32 +137,32 @@ class TunnVpnBridgeTest {
             exitStatus = "direct_wan",
             routePolicy = "bypass:86",
             lastError = "transient",
-        ).toMap()
-        assertEquals("connected", connected["status"])
-        assertEquals(true, connected["profileInstalled"])
-        assertEquals("tokyo", connected["exitNode"])
-        assertEquals("direct_wan", connected["exitStatus"])
-        assertEquals("bypass:86", connected["routePolicy"])
-        assertEquals("transient", connected["lastError"])
+        ).toBridge()
+        assertEquals(BridgeVpnStatus.CONNECTED, connected.status)
+        assertEquals(true, connected.profileInstalled)
+        assertEquals("tokyo", connected.exitNode)
+        assertEquals("direct_wan", connected.exitStatus)
+        assertEquals("bypass:86", connected.routePolicy)
+        assertEquals("transient", connected.lastError)
     }
 
     @Test
     fun startParamsAndNodesJsonEncoding() {
-        val params = TunnVpnStartParams.fromMap(
-            mapOf(
-                "relay" to "tunn.sh:22",
-                "user" to "",
-                "keyPEM" to "KEY",
-                "hostKeyLine" to "ssh-ed25519 AAAA",
-                "nodes" to listOf(
-                    mapOf("name" to "tokyo", "host_key" to "ssh-ed25519 BBBB"),
+        val params = TunnVpnStartParams.fromBridge(
+            BridgeVpnStartConfig(
+                relay = "tunn.sh:22",
+                user = "",
+                keyPem = "KEY",
+                hostKeyLine = "ssh-ed25519 AAAA",
+                nodes = listOf(
+                    BridgeVpnNode(name = "tokyo", hostKey = "ssh-ed25519 BBBB"),
                 ),
-                "exitNode" to "tokyo",
-                "routePolicy" to "only:86",
-                "upstreamDNS" to "1.1.1.1:53",
-                "rewriteHosts" to listOf("laptop.tunn:22879", "mac.tunn:5173"),
+                exitNode = "tokyo",
+                routePolicy = "only:86",
+                upstreamDns = "1.1.1.1:53",
+                rewriteHosts = listOf("laptop.tunn:22879", "mac.tunn:5173"),
             ),
-        )!!
+        )
         assertEquals("tunn.sh:22", params.relay)
         assertEquals("tunn.sh", params.user)
         assertEquals("KEY", params.keyPEM)
@@ -213,8 +181,8 @@ class TunnVpnBridgeTest {
         assertEquals("laptop.tunn:22879", rewriteArr.getString(0))
         assertEquals("mac.tunn:5173", rewriteArr.getString(1))
 
-        assertEquals("[]", TunnVpnStartParams.encodeNodesJson(null))
-        assertEquals("[]", TunnVpnStartParams.encodeStringListJson(null))
+        assertEquals("[]", TunnVpnStartParams.encodeNodesJson(emptyList()))
+        assertEquals("[]", TunnVpnStartParams.encodeStringListJson(emptyList()))
     }
 
     @Test
@@ -245,130 +213,119 @@ class TunnVpnBridgeTest {
     }
 
     @Test
-    fun installProfileAlreadyInstalledAndPermissionFlow() {
+    fun installProfileAlreadyInstalledAndPermissionFlow() = runBlocking {
         val controller = FakeVpnController()
         var prepareIntent: Intent? = null
         val launched = mutableListOf<Pair<Intent, Int>>()
+        val events = mutableListOf<BridgeVpnSnapshot>()
         val bridge = TunnVpnBridge(
             prepareVpn = { prepareIntent },
             launchPrepareIntent = { intent, code -> launched.add(intent to code) },
             controller = controller,
             postMain = { it() },
+            onStateChangedOverride = { events.add(it) },
         )
 
         // Already granted when prepareVpn() returns null.
-        val resAlready = RecordingResult()
-        bridge.onMethodCall(MethodCall("installProfile", null), resAlready)
-        assertTrue(resAlready.successCalled)
-        assertEquals("already_installed", resAlready.successValue)
+        assertEquals(BridgeVpnInstallResult.ALREADY_INSTALLED, bridge.installProfile())
         assertTrue(launched.isEmpty())
 
-        // Needs user confirmation: grant -> "installed" and emits snapshot.
+        // Needs user confirmation: grant -> INSTALLED and emits snapshot.
         prepareIntent = mock(Intent::class.java)
-        val sink = RecordingEventSink()
-        bridge.onListen(null, sink)
-        val resInstall = RecordingResult()
-        bridge.onMethodCall(MethodCall("installProfile", null), resInstall)
-        assertFalse(resInstall.successCalled)
+        val grantDeferred = async { bridge.installProfile() }
+        // Yield so installProfile launches the intent and suspends.
+        kotlinx.coroutines.yield()
         assertEquals(1, launched.size)
         assertEquals(TunnVpnBridge.VPN_PREPARE_REQUEST_CODE, launched[0].second)
 
         assertTrue(bridge.onActivityResult(TunnVpnBridge.VPN_PREPARE_REQUEST_CODE, Activity.RESULT_OK))
-        assertTrue(resInstall.successCalled)
-        assertEquals("installed", resInstall.successValue)
-        @Suppress("UNCHECKED_CAST")
-        val lastEvent = sink.events.last() as Map<String, Any>
-        assertEquals(true, lastEvent["profileInstalled"])
+        assertEquals(BridgeVpnInstallResult.INSTALLED, grantDeferred.await())
+        assertEquals(true, events.last().profileInstalled)
 
-        // Denied -> "denied".
-        val resDenied = RecordingResult()
-        bridge.onMethodCall(MethodCall("installProfile", null), resDenied)
+        // Denied -> DENIED.
+        val denyDeferred = async { bridge.installProfile() }
+        kotlinx.coroutines.yield()
         assertTrue(bridge.onActivityResult(TunnVpnBridge.VPN_PREPARE_REQUEST_CODE, Activity.RESULT_CANCELED))
-        assertEquals("denied", resDenied.successValue)
+        assertEquals(BridgeVpnInstallResult.DENIED, denyDeferred.await())
+
+        bridge.detach()
     }
 
     @Test
-    fun methodChannelLifecycleAndExternalDisconnectEvent() {
+    fun hostApiLifecycleAndExternalDisconnectEvent() = runBlocking {
         val controller = FakeVpnController()
         var installed = false
+        val events = mutableListOf<BridgeVpnSnapshot>()
         val bridge = TunnVpnBridge(
             prepareVpn = { if (installed) null else mock(Intent::class.java) },
             launchPrepareIntent = { _, _ -> },
             controller = controller,
             postMain = { it() },
+            onStateChangedOverride = { events.add(it) },
         )
 
         // Start fails with not_installed before permission is granted.
-        val resNotInstalled = RecordingResult()
-        bridge.onMethodCall(
-            MethodCall("start", mapOf("relay" to "tunn.sh:22", "exitNode" to "tokyo")),
-            resNotInstalled,
-        )
-        assertEquals("not_installed", resNotInstalled.errorCode)
+        try {
+            bridge.start(
+                BridgeVpnStartConfig(
+                    relay = "tunn.sh:22",
+                    user = "tunn.sh",
+                    keyPem = "PEM",
+                    hostKeyLine = "",
+                    nodes = emptyList(),
+                    exitNode = "tokyo",
+                    routePolicy = "",
+                    upstreamDns = "",
+                    rewriteHosts = emptyList(),
+                ),
+            )
+            fail("Expected VpnBridgeError(not_installed)")
+        } catch (err: VpnBridgeError) {
+            assertEquals("not_installed", err.code)
+        }
 
         // Grant permission and start.
         installed = true
-        val resStart = RecordingResult()
-        bridge.onMethodCall(
-            MethodCall(
-                "start",
-                mapOf(
-                    "relay" to "tunn.sh:22",
-                    "user" to "tunn.sh",
-                    "keyPEM" to "PEM",
-                    "hostKeyLine" to "ssh-ed25519 AAAA",
-                    "nodes" to listOf(mapOf("name" to "tokyo", "host_key" to "ssh-ed25519 BBBB")),
-                    "exitNode" to "tokyo",
-                    "routePolicy" to "bypass:86",
-                    "rewriteHosts" to listOf("laptop.tunn:22879"),
-                ),
+        val startSnap = bridge.start(
+            BridgeVpnStartConfig(
+                relay = "tunn.sh:22",
+                user = "tunn.sh",
+                keyPem = "PEM",
+                hostKeyLine = "ssh-ed25519 AAAA",
+                nodes = listOf(BridgeVpnNode(name = "tokyo", hostKey = "ssh-ed25519 BBBB")),
+                exitNode = "tokyo",
+                routePolicy = "bypass:86",
+                upstreamDns = "",
+                rewriteHosts = listOf("laptop.tunn:22879"),
             ),
-            resStart,
         )
-        assertTrue(resStart.successCalled)
-        @Suppress("UNCHECKED_CAST")
-        val startMap = resStart.successValue as Map<String, Any>
-        assertEquals("connected", startMap["status"])
-        assertEquals("tokyo", startMap["exitNode"])
-        assertEquals("direct_wan", startMap["exitStatus"])
+        assertEquals(BridgeVpnStatus.CONNECTED, startSnap.status)
+        assertEquals("tokyo", startSnap.exitNode)
+        assertEquals("direct_wan", startSnap.exitStatus)
         assertEquals("tokyo", controller.startParams?.exitNode)
         assertEquals("""["laptop.tunn:22879"]""", controller.startParams?.rewriteHostsJSON)
 
-        // updateNodes, setExit, setRoutePolicy, setRewriteHosts.
-        val resNodes = RecordingResult()
-        bridge.onMethodCall(
-            MethodCall("updateNodes", mapOf("nodes" to listOf(mapOf("name" to "london", "host_key" to "k")))),
-            resNodes,
-        )
-        assertTrue(resNodes.successCalled)
+        // updateNodes, setExit, setRoutePolicy, setRewriteHosts, debug log no-ops.
+        bridge.updateNodes(listOf(BridgeVpnNode(name = "london", hostKey = "k")))
         assertEquals("london", JSONArray(controller.lastUpdatedNodesJson).getJSONObject(0).getString("name"))
 
-        val resExit = RecordingResult()
-        bridge.onMethodCall(MethodCall("setExit", mapOf("node" to "london")), resExit)
-        assertTrue(resExit.successCalled)
+        val exitSnap = bridge.setExit("london")
         assertEquals("london", controller.lastSetExitNode)
-        @Suppress("UNCHECKED_CAST")
-        assertEquals("london", (resExit.successValue as Map<String, Any>)["exitNode"])
+        assertEquals("london", exitSnap.exitNode)
 
-        val resPolicy = RecordingResult()
-        bridge.onMethodCall(MethodCall("setRoutePolicy", mapOf("policy" to "only:86")), resPolicy)
-        assertTrue(resPolicy.successCalled)
+        bridge.setRoutePolicy("only:86")
         assertEquals("only:86", controller.lastRoutePolicy)
 
-        val resRewrite = RecordingResult()
-        bridge.onMethodCall(
-            MethodCall("setRewriteHosts", mapOf("origins" to listOf("laptop.tunn:22879", "mac.tunn:3000"))),
-            resRewrite,
-        )
-        assertTrue(resRewrite.successCalled)
+        bridge.setRewriteHosts(listOf("laptop.tunn:22879", "mac.tunn:3000"))
         val rewriteJson = JSONArray(controller.lastRewriteHostsJson)
         assertEquals(2, rewriteJson.length())
         assertEquals("laptop.tunn:22879", rewriteJson.getString(0))
         assertEquals("mac.tunn:3000", rewriteJson.getString(1))
 
-        // Event stream forwards external disconnect (e.g. VpnService.onRevoke()).
-        val sink = RecordingEventSink()
-        bridge.onListen(null, sink)
+        assertNull(bridge.configureDebugLog(true))
+        bridge.clearDebugLog()
+
+        // State listener forwards external disconnect (e.g. VpnService.onRevoke()).
         controller.emitExternal(
             TunnVpnSnapshot(
                 status = TunnVpnStatus.DISCONNECTED,
@@ -377,24 +334,21 @@ class TunnVpnBridgeTest {
                 exitStatus = "",
             ),
         )
-        @Suppress("UNCHECKED_CAST")
-        val disconnectedEvent = sink.events.last() as Map<String, Any>
-        assertEquals("disconnected", disconnectedEvent["status"])
-        assertEquals(false, disconnectedEvent["profileInstalled"])
-        assertNull(disconnectedEvent["exitNode"])
-        assertEquals("", disconnectedEvent["exitStatus"])
+        val disconnectedEvent = events.last()
+        assertEquals(BridgeVpnStatus.DISCONNECTED, disconnectedEvent.status)
+        assertEquals(false, disconnectedEvent.profileInstalled)
+        assertNull(disconnectedEvent.exitNode)
+        assertEquals("", disconnectedEvent.exitStatus)
 
         // Stop.
-        val resStop = RecordingResult()
-        bridge.onMethodCall(MethodCall("stop", null), resStop)
-        assertTrue(resStop.successCalled)
+        bridge.stop()
         assertEquals(1, controller.stopCount)
 
-        bridge.onCancel(null)
+        bridge.detach()
     }
 
     @Test
-    fun installProfileReturnsUnavailableWhenPrepareVpnThrows() {
+    fun installProfileReturnsUnavailableWhenPrepareVpnThrows() = runBlocking {
         val controller = FakeVpnController()
         val bridge = TunnVpnBridge(
             prepareVpn = { throw SecurityException("VPN disabled by policy") },
@@ -403,23 +357,34 @@ class TunnVpnBridgeTest {
             postMain = { it() },
         )
 
-        val resInstall = RecordingResult()
-        bridge.onMethodCall(MethodCall("installProfile", null), resInstall)
-        assertFalse(resInstall.successCalled)
-        assertEquals("unavailable", resInstall.errorCode)
+        try {
+            bridge.installProfile()
+            fail("Expected VpnBridgeError(unavailable)")
+        } catch (err: VpnBridgeError) {
+            assertEquals("unavailable", err.code)
+        }
 
-        val resState = RecordingResult()
-        bridge.onMethodCall(MethodCall("getState", null), resState)
-        assertTrue(resState.successCalled)
-        @Suppress("UNCHECKED_CAST")
-        assertEquals(false, (resState.successValue as Map<String, Any>)["profileInstalled"])
+        val stateSnap = bridge.getState()
+        assertEquals(false, stateSnap.profileInstalled)
 
-        val resStart = RecordingResult()
-        bridge.onMethodCall(
-            MethodCall("start", mapOf("relay" to "tunn.sh:22", "exitNode" to "tokyo")),
-            resStart,
-        )
-        assertEquals("not_installed", resStart.errorCode)
+        try {
+            bridge.start(
+                BridgeVpnStartConfig(
+                    relay = "tunn.sh:22",
+                    user = "tunn.sh",
+                    keyPem = "PEM",
+                    hostKeyLine = "",
+                    nodes = emptyList(),
+                    exitNode = "tokyo",
+                    routePolicy = "",
+                    upstreamDns = "",
+                    rewriteHosts = emptyList(),
+                ),
+            )
+            fail("Expected VpnBridgeError(not_installed)")
+        } catch (err: VpnBridgeError) {
+            assertEquals("not_installed", err.code)
+        }
     }
 
     @Test

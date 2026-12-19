@@ -221,19 +221,22 @@ final class TunnVpnTests: XCTestCase {
     // Shared file must be consumed so it cannot resurface later.
     XCTAssertNil(TunnVpnShared.readLastError())
 
-    let disconnectedSnap = bridge.snapshotMap(status: .disconnected, profileInstalled: true)
-    XCTAssertEqual(disconnectedSnap["lastError"] as? String, "exit dial timed out")
+    let disconnectedSnap = bridge.snapshot(status: .disconnected, profileInstalled: true)
+    XCTAssertEqual(disconnectedSnap.status, .disconnected)
+    XCTAssertEqual(disconnectedSnap.lastError, "exit dial timed out")
 
     // Transitioning to connecting/connected clears the stale error.
     bridge.reconcileStateForGetState(status: .connecting, profileInstalled: true)
-    let connectingSnap = bridge.snapshotMap(status: .connecting, profileInstalled: true)
-    XCTAssertNil(connectingSnap["lastError"])
+    let connectingSnap = bridge.snapshot(status: .connecting, profileInstalled: true)
+    XCTAssertEqual(connectingSnap.status, .connecting)
+    XCTAssertNil(connectingSnap.lastError)
 
     TunnVpnShared.writeLastError("stale file error")
     bridge.reconcileStateForGetState(status: .connected, profileInstalled: true)
     XCTAssertNil(TunnVpnShared.readLastError())
-    let connectedSnap = bridge.snapshotMap(status: .connected, profileInstalled: true)
-    XCTAssertNil(connectedSnap["lastError"])
+    let connectedSnap = bridge.snapshot(status: .connected, profileInstalled: true)
+    XCTAssertEqual(connectedSnap.status, .connected)
+    XCTAssertNil(connectedSnap.lastError)
   }
 
   func testBridgeGetStateClearsLastErrorWhenProfileNotInstalled() {
@@ -242,13 +245,13 @@ final class TunnVpnTests: XCTestCase {
     TunnVpnShared.writeLastError("old error")
     bridge.reconcileStateForGetState(status: .disconnected, profileInstalled: true)
     XCTAssertEqual(
-      bridge.snapshotMap(status: .disconnected, profileInstalled: true)["lastError"] as? String,
+      bridge.snapshot(status: .disconnected, profileInstalled: true).lastError,
       "old error"
     )
 
     TunnVpnShared.writeLastError("stale error after removal")
     bridge.reconcileStateForGetState(status: .invalid, profileInstalled: false)
     XCTAssertNil(TunnVpnShared.readLastError())
-    XCTAssertNil(bridge.snapshotMap(status: .invalid, profileInstalled: false)["lastError"])
+    XCTAssertNil(bridge.snapshot(status: .invalid, profileInstalled: false).lastError)
   }
 }
