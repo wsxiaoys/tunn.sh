@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -142,7 +143,8 @@ func TestRuntimeDir(t *testing.T) {
 	if got := runtimeDir(); got != run {
 		t.Fatalf("runtimeDir with TUNN_RUNTIME=%q = %q, want %q", run, got, run)
 	}
-	sockRT, lockRT := signalSocketPath("tunn.sh"), signalLockPath("tunn.sh")
+	var sc signalClient
+	sockRT, lockRT := sc.socketPath("tunn.sh"), sc.lockPath("tunn.sh")
 	if filepath.Dir(sockRT) != run || filepath.Dir(lockRT) != run {
 		t.Fatalf("signal paths not under TUNN_RUNTIME: %q %q", sockRT, lockRT)
 	}
@@ -160,11 +162,11 @@ func TestRuntimeDir(t *testing.T) {
 	}
 	// The signal socket and lock live inside runtimeDir(), named by the relay.
 	t.Setenv("XDG_RUNTIME_DIR", abs)
-	sock, lock := signalSocketPath("tunn.sh"), signalLockPath("tunn.sh")
+	sock, lock := sc.socketPath("tunn.sh"), sc.lockPath("tunn.sh")
 	if filepath.Dir(sock) != filepath.Join(abs, "tunn.sh") || filepath.Dir(lock) != filepath.Join(abs, "tunn.sh") {
 		t.Fatalf("signal paths not under runtimeDir(): %q %q", sock, lock)
 	}
-	if !strings.HasSuffix(sock, ".sock") || !strings.HasSuffix(lock, ".lock") || signalKey("tunn.sh") == signalKey("other") {
+	if !strings.HasSuffix(sock, ".sock") || !strings.HasSuffix(lock, ".lock") || sc.key("tunn.sh") == sc.key("other") {
 		t.Fatalf("signal paths malformed: %q %q", sock, lock)
 	}
 }
@@ -1698,5 +1700,88 @@ func TestStartPunchCloseCancelsInFlightWarm(t *testing.T) {
 	_, err = p.Exchange(link.PunchReq{})
 	if !errors.Is(err, errPunchClosed) {
 		t.Fatalf("Exchange after Close = %v, want errPunchClosed", err)
+	}
+}
+
+type countingUpstream struct {
+	signalUpstream
+	reads atomic.Int64
+}
+
+func (u *countingUpstream) Read(b []byte) (int, error) {
+	u.reads.Add(1)
+	return u.signalUpstream.Read(b)
+}
+
+// TestSignalMuxReadLoopBuffered verifies that signalMux.readLoop wraps the
+// upstream reader in a bufio.Reader so reading a multi-byte NDJSON response
+// does not issue one Read syscall per byte.
+func TestSignalMuxReadLoopBuffered(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ln := newPipeListener()
+		defer ln.Close()
+		upLocal, upRemote := net.Pipe()
+		defer upRemote.Close()
+		counted := &countingUpstream{signalUpstream: upLocal}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- serveSignalMux(ctx, ln, counted, time.Minute, nil) }()
+
+		payload := json.RawMessage(`{"name":"gpu","candidates":["10.0.0.1:12345","192.168.1.2:54321"],"host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"}`)
+		go func() {
+			br := bufio.NewReader(upRemote)
+			var r proto.SignalReq
+			if err := proto.ReadSignalReq(br, &r); err != nil {
+				return
+			}
+			_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true, Payload: payload})
+		}()
+
+		c, err := ln.dial()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if err := proto.WriteSignalReq(c, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"}); err != nil {
+			t.Fatal(err)
+		}
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(c, &resp); err != nil || !resp.OK {
+			t.Fatalf("read response: %+v, %v", resp, err)
+		}
+
+		// With bufio.NewReader, one ~180-byte response takes 1 Read (plus at
+		// most 1 blocked Read waiting for the next line), never ~180 Reads.
+		if n := counted.reads.Load(); n > 4 {
+			t.Fatalf("upstream Read called %d times for one response, want <= 4 (unbuffered byte-by-byte reads?)", n)
+		}
+
+		cancel()
+		<-done
+	})
+}
+
+// TestStartSignalUpstreamDiscardsStderr verifies that startSignalUpstream leaves
+// child stderr nil (attached directly to os.DevNull by os/exec) rather than an
+// unbounded in-memory buffer or io.Discard pipe.
+func TestStartSignalUpstreamDiscardsStderr(t *testing.T) {
+	t.Parallel()
+	cmd, up, err := startSignalUpstream(context.Background(), SignalProxyConfig{
+		Relay:         "relay",
+		SSH:           []string{testExe(t), dialCLITestHelperArg + "sleep", "5s", "--"},
+		disableSSH443: true,
+	})
+	if err != nil {
+		t.Fatalf("startSignalUpstream: %v", err)
+	}
+	defer func() {
+		_ = up.Close()
+		_ = cmd.Wait()
+	}()
+	if cmd.Stderr != nil {
+		t.Fatalf("cmd.Stderr = %T, want nil", cmd.Stderr)
 	}
 }

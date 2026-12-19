@@ -40,34 +40,35 @@ func TestSignalKeyKeysOnIdentity(t *testing.T) {
 	shortRuntimeDir(t)
 	setIdentity(t, "/tmp/identA", "ssh")
 
-	base := signalKey("tunn.sh")
-	if again := signalKey("tunn.sh"); again != base {
+	var sc signalClient
+	base := sc.key("tunn.sh")
+	if again := sc.key("tunn.sh"); again != base {
 		t.Fatalf("key not stable for one identity: %q vs %q", base, again)
 	}
-	if other := signalKey("other-relay"); other == base {
+	if other := sc.key("other-relay"); other == base {
 		t.Fatalf("key must differ across relays, both %q", base)
 	}
 	// A second $HOME is a second identity.
 	t.Setenv("HOME", "/tmp/identB")
-	if k := signalKey("tunn.sh"); k == base {
+	if k := sc.key("tunn.sh"); k == base {
 		t.Fatalf("key must differ across identities with different HOME: both %q", base)
 	}
 	// On Windows (PowerShell), HOME may be unset and USERPROFILE carries the home dir.
 	t.Setenv("HOME", "")
 	t.Setenv("USERPROFILE", "/tmp/identA")
-	if k := signalKey("tunn.sh"); k != base {
+	if k := sc.key("tunn.sh"); k != base {
 		t.Fatalf("USERPROFILE fallback key = %q, want %q", k, base)
 	}
 	t.Setenv("USERPROFILE", "")
 	// A second key via the ssh prefix is a second identity.
 	setIdentity(t, "/tmp/identA", "ssh -i /tmp/identB/key")
-	if k := signalKey("tunn.sh"); k == base {
+	if k := sc.key("tunn.sh"); k == base {
 		t.Fatalf("key must differ across identities with a different key (-i): both %q", base)
 	}
 	// A second agent is a second identity.
 	setIdentity(t, "/tmp/identA", "ssh")
 	t.Setenv("SSH_AUTH_SOCK", "/tmp/identB/agent.sock")
-	if k := signalKey("tunn.sh"); k == base {
+	if k := sc.key("tunn.sh"); k == base {
 		t.Fatalf("key must differ across identities with a different agent: both %q", base)
 	}
 }
@@ -275,7 +276,8 @@ func TestTransportAndProxyPropagateSSH(t *testing.T) {
 		t.Fatalf("SignalProxyConfig.lockPath = %q, want %q", got, want)
 	}
 
-	defaultSock := signalSocketPath(relay)
+	var defaultClient signalClient
+	defaultSock := defaultClient.socketPath(relay)
 	if tr.signal.socketPath(relay) == defaultSock {
 		t.Fatalf("NewTransport with explicit SSH collapsed to default env socket %q", defaultSock)
 	}
@@ -286,10 +288,10 @@ func TestTransportAndProxyPropagateSSH(t *testing.T) {
 	// Zero-value SSH on SignalProxyConfig still falls back to env TUNN_SSH.
 	t.Setenv("TUNN_SSH", "ssh -i /tmp/env-key")
 	envProxy := SignalProxyConfig{Relay: relay}
-	if got, want := envProxy.socketPath(), signalSocketPath(relay); got != want {
+	if got, want := envProxy.socketPath(), defaultClient.socketPath(relay); got != want {
 		t.Fatalf("SignalProxyConfig empty SSH socketPath = %q, want env socket %q", got, want)
 	}
-	if got, want := envProxy.lockPath(), signalLockPath(relay); got != want {
+	if got, want := envProxy.lockPath(), defaultClient.lockPath(relay); got != want {
 		t.Fatalf("SignalProxyConfig empty SSH lockPath = %q, want env lock %q", got, want)
 	}
 }
