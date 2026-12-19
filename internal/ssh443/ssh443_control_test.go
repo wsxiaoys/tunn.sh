@@ -14,7 +14,7 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-func TestDialURLWithControlInvokesCallback(t *testing.T) {
+func TestDialURLWithOptionsInvokesControlCallback(t *testing.T) {
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -50,12 +50,12 @@ func TestDialURLWithControlInvokesCallback(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, err := DialURLWithControl(ctx, "ws://"+ln.Addr().String(), signer, ctrl)
+		conn, err := DialURLWithOptions(ctx, "ws://"+ln.Addr().String(), signer, ctrl, nil)
 		if conn != nil {
 			_ = conn.Close()
 		}
 		if !errors.Is(err, sentinel) {
-			t.Fatalf("DialURLWithControl(ws) err = %v, want %v", err, sentinel)
+			t.Fatalf("DialURLWithOptions(ws) err = %v, want %v", err, sentinel)
 		}
 		if calls.Load() != 1 {
 			t.Fatalf("ctrl called %d times, want 1", calls.Load())
@@ -71,12 +71,12 @@ func TestDialURLWithControlInvokesCallback(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, err := DialURLWithControl(ctx, "wss://"+ln.Addr().String(), signer, ctrl)
+		conn, err := DialURLWithOptions(ctx, "wss://"+ln.Addr().String(), signer, ctrl, nil)
 		if conn != nil {
 			_ = conn.Close()
 		}
 		if !errors.Is(err, sentinel) {
-			t.Fatalf("DialURLWithControl(wss) err = %v, want %v", err, sentinel)
+			t.Fatalf("DialURLWithOptions(wss) err = %v, want %v", err, sentinel)
 		}
 		if calls.Load() != 1 {
 			t.Fatalf("ctrl called %d times, want 1", calls.Load())

@@ -26,6 +26,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	"tunn.sh/internal/device"
@@ -106,6 +107,10 @@ type PingConfig struct {
 	// pass internal/device/cli.NewTransport(...); embedded callers pass
 	// internal/device/relayssh.NewRelayClient(...).
 	Transport link.RelayTransport
+	// SocketControl, when non-nil, is applied to the caller's UDP socket before
+	// binding (e.g. mobile VPN socket protection via Android VpnService.protect
+	// or Darwin IP_BOUND_IF).
+	SocketControl func(network, address string, c syscall.RawConn) error
 	// NewSocket optionally overrides the caller's UDP socket (test seam).
 	NewSocket func() (net.PacketConn, error)
 	// HasPublicV6 optionally overrides netiface.HasRoutedPublicIPv6 (test seam).
@@ -213,7 +218,8 @@ func newPinger(cfg PingConfig) (*pinger, error) {
 			NetMonitor:      netMon,
 			Disable0RTT:     !env.Bool("TUNN_0RTT", true),
 			DisableNATCache: !env.Bool("TUNN_NAT_CACHE", true),
-			ListenUDP:       device.ListenUDP,
+			ListenUDP:       device.ListenUDPWithControl(cfg.SocketControl),
+			SocketControl:   cfg.SocketControl,
 			NewSocket:       cfg.NewSocket,
 			HasPublicV6:     cfg.HasPublicV6,
 			HasLocalV6:      cfg.hasLocalV6,

@@ -290,19 +290,14 @@ func acceptKey(key string) string {
 // DialURL is Dial for a ws:// or wss:// URL (the form the ProxyCommand bridge
 // and the ssh config use).
 func DialURL(ctx context.Context, raw string, signer ssh.Signer) (net.Conn, error) {
-	return DialURLWithControl(ctx, raw, signer, nil)
+	return DialURLWithOptions(ctx, raw, signer, nil, nil)
 }
 
-// DialURLWithControl is DialURL with an optional net.Dialer.Control hook (e.g.
+// DialURLWithOptions is DialURL with an optional net.Dialer.Control hook (e.g.
 // mobile VPN socket protection via Android VpnService.protect or Darwin
-// IP_BOUND_IF) applied to the underlying TCP socket before connect.
-func DialURLWithControl(ctx context.Context, raw string, signer ssh.Signer, ctrl func(network, address string, c syscall.RawConn) error) (net.Conn, error) {
-	return DialURLWithOptions(ctx, raw, signer, ctrl, nil)
-}
-
-// DialURLWithOptions is DialURLWithControl with an optional custom *net.Resolver
-// (e.g. a protected direct DNS resolver inside a VPN extension so the relay
-// hostname never resolves through the tunnel's own Fake-IP DNS).
+// IP_BOUND_IF) and an optional custom *net.Resolver (e.g. a protected direct
+// DNS resolver inside a VPN extension so the relay hostname never resolves
+// through the tunnel's own Fake-IP DNS).
 func DialURLWithOptions(ctx context.Context, raw string, signer ssh.Signer, ctrl func(network, address string, c syscall.RawConn) error, resolver *net.Resolver) (net.Conn, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
