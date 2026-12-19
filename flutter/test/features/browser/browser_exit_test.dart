@@ -333,7 +333,7 @@ void main() {
   });
 
   group('BrowserAddressBar exit badge', () {
-    testWidgets('shown on public URL and triggers onTapExitBadge', (
+    testWidgets('shows active exit icon on public URL and isolates tap', (
       tester,
     ) async {
       final controller = TextEditingController(text: 'example.com');
@@ -341,6 +341,7 @@ void main() {
       addTearDown(controller.dispose);
       addTearDown(focusNode.dispose);
 
+      final accent = AppPalette.tunn.accentFor(Brightness.dark);
       var badgeTapped = 0;
       var barTapped = 0;
 
@@ -352,7 +353,7 @@ void main() {
               controller: controller,
               focusNode: focusNode,
               url: 'https://example.com',
-              accent: AppPalette.tunn.accentFor(Brightness.dark),
+              accent: accent,
               editing: false,
               exitNodeName: 'tokyo-vps',
               onTapExitBadge: () => badgeTapped += 1,
@@ -366,7 +367,19 @@ void main() {
 
       final badge = find.byKey(const ValueKey('address-bar-exit-badge'));
       expect(badge, findsOneWidget);
-      expect(find.text('tokyo-vps'), findsOneWidget);
+      expect(
+        find.descendant(of: badge, matching: find.byType(Text)),
+        findsNothing,
+      );
+      final icon = tester.widget<Icon>(
+        find.descendant(of: badge, matching: find.byType(Icon)),
+      );
+      expect(icon.icon, Icons.outbound_rounded);
+      expect(icon.color, accent);
+      final tooltip = tester.widget<Tooltip>(
+        find.descendant(of: badge, matching: find.byType(Tooltip)),
+      );
+      expect(tooltip.message, 'Exit: tokyo-vps');
 
       await tester.tap(badge);
       await tester.pump();
@@ -374,7 +387,7 @@ void main() {
       expect(barTapped, 0);
     });
 
-    testWidgets('shows subtle Exit pill when off on public URL', (
+    testWidgets('shows outlined Direct icon when off on public URL', (
       tester,
     ) async {
       final controller = TextEditingController(text: 'example.com');
@@ -382,17 +395,19 @@ void main() {
       addTearDown(controller.dispose);
       addTearDown(focusNode.dispose);
 
+      final theme = _darkTheme();
+      final accent = AppPalette.tunn.accentFor(Brightness.dark);
       var badgeTapped = 0;
 
       await tester.pumpWidget(
         MaterialApp(
-          theme: _darkTheme(),
+          theme: theme,
           home: Scaffold(
             body: BrowserAddressBar(
               controller: controller,
               focusNode: focusNode,
               url: 'https://example.com',
-              accent: AppPalette.tunn.accentFor(Brightness.dark),
+              accent: accent,
               editing: false,
               onTapExitBadge: () => badgeTapped += 1,
               onTap: () {},
@@ -405,7 +420,19 @@ void main() {
 
       final badge = find.byKey(const ValueKey('address-bar-exit-badge'));
       expect(badge, findsOneWidget);
-      expect(find.descendant(of: badge, matching: find.text('Exit')), findsOneWidget);
+      expect(
+        find.descendant(of: badge, matching: find.byType(Text)),
+        findsNothing,
+      );
+      final icon = tester.widget<Icon>(
+        find.descendant(of: badge, matching: find.byType(Icon)),
+      );
+      expect(icon.icon, Icons.outbound_outlined);
+      expect(icon.color, isNot(accent));
+      final tooltip = tester.widget<Tooltip>(
+        find.descendant(of: badge, matching: find.byType(Tooltip)),
+      );
+      expect(tooltip.message, 'Direct');
 
       await tester.tap(badge);
       await tester.pump();
@@ -473,71 +500,97 @@ void main() {
   });
 
   group('BrowserHubSheet exit badge', () {
-    testWidgets('shows off/active pill in URL bar, updates workspace, and survives dismiss', (
-      tester,
-    ) async {
-      final workspace = BrowserWorkspaceController(
-        startProxy: () async => testSocksEndpoint,
-      );
-      workspace.updateNodes(_sampleNodes);
-      addTearDown(workspace.dispose);
+    testWidgets(
+      'shows direct/active icon in URL bar, updates workspace, and survives dismiss',
+      (tester) async {
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async => testSocksEndpoint,
+        );
+        workspace.updateNodes(_sampleNodes);
+        addTearDown(workspace.dispose);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: _darkTheme(),
-          home: Scaffold(
-            body: BrowserHubSheet(
-              workspace: workspace,
-              onOpenBrowser: () {},
+        final theme = _darkTheme();
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: theme,
+            home: Scaffold(
+              body: BrowserHubSheet(workspace: workspace, onOpenBrowser: () {}),
             ),
           ),
-        ),
-      );
+        );
 
-      final badge = find.byKey(const ValueKey('hub-exit-badge'));
-      expect(badge, findsOneWidget);
-      expect(
-        find.descendant(of: badge, matching: find.text('Exit')),
-        findsOneWidget,
-      );
+        final badge = find.byKey(const ValueKey('hub-exit-badge'));
+        expect(badge, findsOneWidget);
+        expect(
+          find.descendant(of: badge, matching: find.byType(Text)),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: badge,
+            matching: find.byIcon(Icons.outbound_outlined),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          tester
+              .widget<Tooltip>(
+                find.descendant(of: badge, matching: find.byType(Tooltip)),
+              )
+              .message,
+          'Direct',
+        );
 
-      // Open sheet and select tokyo-vps
-      await tester.tap(badge);
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('exit-option-tokyo-vps')));
-      await tester.pumpAndSettle();
+        // Open sheet and select tokyo-vps
+        await tester.tap(badge);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('exit-option-tokyo-vps')));
+        await tester.pumpAndSettle();
 
-      expect(workspace.exitNodeName, 'tokyo-vps');
-      expect(
-        find.descendant(of: badge, matching: find.text('tokyo-vps')),
-        findsOneWidget,
-      );
+        expect(workspace.exitNodeName, 'tokyo-vps');
+        final activeIcon = tester.widget<Icon>(
+          find.descendant(of: badge, matching: find.byType(Icon)),
+        );
+        expect(activeIcon.icon, Icons.outbound_rounded);
+        expect(activeIcon.color, theme.colorScheme.primary);
+        expect(
+          tester
+              .widget<Tooltip>(
+                find.descendant(of: badge, matching: find.byType(Tooltip)),
+              )
+              .message,
+          'Exit: tokyo-vps',
+        );
 
-      // Reopen sheet and dismiss on scrim -> keeps tokyo-vps
-      await tester.tap(badge);
-      await tester.pumpAndSettle();
-      await tester.tapAt(const Offset(10, 10));
-      await tester.pumpAndSettle();
+        // Reopen sheet and dismiss on scrim -> keeps tokyo-vps
+        await tester.tap(badge);
+        await tester.pumpAndSettle();
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
 
-      expect(workspace.exitNodeName, 'tokyo-vps');
-      expect(
-        find.descendant(of: badge, matching: find.text('tokyo-vps')),
-        findsOneWidget,
-      );
+        expect(workspace.exitNodeName, 'tokyo-vps');
+        expect(
+          find.descendant(
+            of: badge,
+            matching: find.byIcon(Icons.outbound_rounded),
+          ),
+          findsOneWidget,
+        );
 
-      // Typing text swaps the badge for the Clear button; clearing restores it.
-      await tester.enterText(
-        find.byKey(const ValueKey('browser-hub-sheet-address-input')),
-        'example.com',
-      );
-      await tester.pump();
-      expect(badge, findsNothing);
-      expect(find.byTooltip('Clear'), findsOneWidget);
+        // Typing text swaps the badge for the Clear button; clearing restores it.
+        await tester.enterText(
+          find.byKey(const ValueKey('browser-hub-sheet-address-input')),
+          'example.com',
+        );
+        await tester.pump();
+        expect(badge, findsNothing);
+        expect(find.byTooltip('Clear'), findsOneWidget);
 
-      await tester.tap(find.byTooltip('Clear'));
-      await tester.pump();
-      expect(badge, findsOneWidget);
-    });
+        await tester.tap(find.byTooltip('Clear'));
+        await tester.pump();
+        expect(badge, findsOneWidget);
+      },
+    );
   });
 
   group('BrowserPage exit picker wiring', () {
@@ -599,16 +652,30 @@ void main() {
 
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
 
-      // Switch to Direct (Off) -> badge stays visible as subtle "Exit" pill
+      // Switch to Direct (Off) -> badge stays visible as outlined Direct icon
       await tester.tap(find.byKey(const ValueKey('exit-option-direct')));
       await tester.pumpAndSettle();
 
       expect(workspace.exitNodeName, isNull);
       expect(badge, findsOneWidget);
-      expect(find.descendant(of: badge, matching: find.text('Exit')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: badge,
+          matching: find.byIcon(Icons.outbound_outlined),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<Tooltip>(
+              find.descendant(of: badge, matching: find.byType(Tooltip)),
+            )
+            .message,
+        'Direct',
+      );
       expect(find.text('Exit off'), findsOneWidget);
 
-      // Reopen via off-state address bar pill and pick frankfurt-01
+      // Reopen via off-state address bar icon and pick frankfurt-01
       await tester.tap(badge);
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('exit-option-frankfurt-01')));
@@ -617,8 +684,19 @@ void main() {
       expect(workspace.exitNodeName, 'frankfurt-01');
       expect(badge, findsOneWidget);
       expect(
-        find.descendant(of: badge, matching: find.text('frankfurt-01')),
+        find.descendant(
+          of: badge,
+          matching: find.byIcon(Icons.outbound_rounded),
+        ),
         findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<Tooltip>(
+              find.descendant(of: badge, matching: find.byType(Tooltip)),
+            )
+            .message,
+        'Exit: frankfurt-01',
       );
       expect(find.text('Exit: frankfurt-01'), findsOneWidget);
     });
