@@ -29,6 +29,7 @@ import (
 	"tunn.sh/internal/tun"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/stun"
 )
 
 const (
@@ -335,6 +336,29 @@ func lookupTUN(id string) *tunInstance {
 	return tunInstances[id]
 }
 
+// tunDirectHosts builds the list of tunn infrastructure hosts (the configured
+// relay host, tunn.sh, and default STUN servers) that must always bypass the
+// exit node so control-plane and NAT-detection traffic never hairpins.
+func tunDirectHosts(relay string) []string {
+	hosts := make([]string, 0, 2+len(stun.DefaultSecondaries))
+	addHost := func(raw string) {
+		h := strings.TrimSpace(raw)
+		if hostOnly, _, err := net.SplitHostPort(h); err == nil {
+			h = hostOnly
+		}
+		h = strings.TrimSpace(h)
+		if h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	addHost(relay)
+	addHost("tunn.sh")
+	for _, s := range stun.DefaultSecondaries {
+		addHost(s)
+	}
+	return hosts
+}
+
 // tunStart starts a pure-Go L3/L4 TUN engine on fd and returns:
 //
 //	{"id":"tun-1","node":"<exitNode>","status":"<status>"}   on success
@@ -414,7 +438,9 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 	})
 	inst.updateNodes(nodes)
 
+	directHosts := tunDirectHosts(cfg.Relay)
 	router := exitroute.New(policy)
+	router.SetDirectHosts(directHosts)
 	eng, err := tun.Start(tun.Config{
 		Device:      dev,
 		MTU:         mtu,
@@ -423,6 +449,7 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		Router:      router,
 		Exit:        inst.exitClient,
 		DialNode:    inst.dialNode,
+		DirectHosts: directHosts,
 		Log:         logw,
 	})
 	if err != nil {

@@ -944,3 +944,46 @@ func TestEffectiveUpstreamDNSByPolicy(t *testing.T) {
 		t.Fatalf("explicit upstream DNS = %q, want 9.9.9.9:53", got)
 	}
 }
+
+type fakeRemoteIPExit struct {
+	remoteIP netip.Addr
+}
+
+func (f *fakeRemoteIPExit) DialTCP(context.Context, string, uint16) (net.Conn, error) {
+	return nil, io.EOF
+}
+
+func (f *fakeRemoteIPExit) OpenUDP(context.Context) (exit.ExitUDPSession, error) {
+	return nil, io.EOF
+}
+
+func (f *fakeRemoteIPExit) RemoteIP() netip.Addr { return f.remoteIP }
+
+func TestIsBypassIPDirectHostsAndExitRemoteIP(t *testing.T) {
+	t.Parallel()
+	exitIP := netip.MustParseAddr("38.55.96.70")
+	relayIP := netip.MustParseAddr("198.51.100.10")
+	otherIP := netip.MustParseAddr("1.1.1.1")
+
+	engDev, _ := newPipeTUNPair(DefaultMTU)
+	eng, err := Start(Config{
+		Device:      engDev,
+		Router:      exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit:        &fakeRemoteIPExit{remoteIP: exitIP},
+		DirectHosts: []string{relayIP.String() + ":22"},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	if !eng.isBypassIP(relayIP) {
+		t.Fatalf("expected DirectHosts IP %s to be bypassed", relayIP)
+	}
+	if !eng.isBypassIP(exitIP) {
+		t.Fatalf("expected active exit RemoteIP %s to be bypassed", exitIP)
+	}
+	if eng.isBypassIP(otherIP) {
+		t.Fatalf("did not expect unrelated IP %s to be bypassed", otherIP)
+	}
+}

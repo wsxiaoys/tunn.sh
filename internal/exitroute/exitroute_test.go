@@ -625,3 +625,32 @@ func TestEmbeddedRegionsValid(t *testing.T) {
 		t.Fatalf("bucket 0x56 has empty sections: v4=%d v6=%d domains=%d", v4, v6, doms)
 	}
 }
+
+func TestSTUNAndCustomDirectHostsAlwaysDirect(t *testing.T) {
+	t.Parallel()
+	r := New(Policy{Mode: ModeAll})
+
+	for _, host := range []string{
+		"tunn.sh",
+		"relay.tunn.sh",
+		"stun.cloudflare.com",
+		"stun.chat.bilibili.com",
+		"stun.miwifi.com",
+	} {
+		if got := r.Match(host); got != ActionDirect {
+			t.Errorf("Match(%q) under ModeAll = %v, want ActionDirect", host, got)
+		}
+	}
+
+	if got := r.Match("relay.selfhosted.example"); got != ActionExit {
+		t.Fatalf("before SetDirectHosts: Match = %v, want ActionExit", got)
+	}
+	r.SetDirectHosts([]string{"relay.selfhosted.example."})
+	if got := r.Match("RELAY.SELFHOSTED.EXAMPLE"); got != ActionDirect {
+		t.Fatalf("after SetDirectHosts: Match = %v, want ActionDirect", got)
+	}
+	r.SetDirectHosts(nil)
+	if got := r.Match("relay.selfhosted.example"); got != ActionExit {
+		t.Fatalf("after clearing SetDirectHosts: Match = %v, want ActionExit", got)
+	}
+}

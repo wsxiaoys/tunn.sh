@@ -20,7 +20,7 @@ import (
 
 const (
 	fakeIPTTL        = 5
-	realIPCacheTTL   = 60 * time.Second
+	realIPCacheTTL   = 10 * time.Minute
 	realIPCacheLimit = 4096
 	dnsUpstreamWait  = 5 * time.Second
 	dnsTCPIdleWait   = 10 * time.Second

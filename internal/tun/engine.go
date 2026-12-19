@@ -3,9 +3,12 @@ package tun
 import (
 	"context"
 	"errors"
+	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
@@ -33,6 +36,9 @@ type Engine struct {
 	fakeIPs *fakeIPPool
 	realIPs *realIPCache
 	dns     *dnsHandler
+
+	bypassMu  sync.RWMutex
+	bypassIPs map[netip.Addr]struct{}
 
 	linkEP *tunLinkEndpoint
 	stack  *stack.Stack
@@ -84,13 +90,14 @@ func Start(cfg Config) (*Engine, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
-		cfg:     cfg,
-		router:  cfg.Router,
-		fakeIPs: fakeIPs,
-		realIPs: realIPs,
-		tcpSem:  make(chan struct{}, cfg.MaxInFlightTCP),
-		ctx:     ctx,
-		cancel:  cancel,
+		cfg:       cfg,
+		router:    cfg.Router,
+		fakeIPs:   fakeIPs,
+		realIPs:   realIPs,
+		bypassIPs: make(map[netip.Addr]struct{}),
+		tcpSem:    make(chan struct{}, cfg.MaxInFlightTCP),
+		ctx:       ctx,
+		cancel:    cancel,
 	}
 	e.dns = &dnsHandler{
 		router:      e.router,
@@ -112,7 +119,103 @@ func Start(cfg Config) (*Engine, error) {
 	}
 	e.linkEP = linkEP
 	e.stack = s
+	e.seedDirectHosts(cfg.DirectHosts)
 	return e, nil
+}
+
+// isBypassIP reports whether dstIP must always be routed ActionDirect without
+// consulting region tables (e.g. pre-seeded relay/STUN IPs or the active exit
+// node's own remote IP to prevent routing loops).
+func (e *Engine) isBypassIP(dstIP netip.Addr) bool {
+	if !dstIP.IsValid() {
+		return false
+	}
+	ip := dstIP.Unmap()
+	if e.cfg.Exit != nil {
+		if rp, ok := e.cfg.Exit.(interface{ RemoteIP() netip.Addr }); ok {
+			if rip := rp.RemoteIP(); rip.IsValid() && rip.Unmap() == ip {
+				return true
+			}
+		}
+	}
+	e.bypassMu.RLock()
+	_, ok := e.bypassIPs[ip]
+	e.bypassMu.RUnlock()
+	return ok
+}
+
+func (e *Engine) addBypassIP(ip netip.Addr) {
+	if !ip.IsValid() {
+		return
+	}
+	u := ip.Unmap()
+	e.bypassMu.Lock()
+	e.bypassIPs[u] = struct{}{}
+	e.bypassMu.Unlock()
+}
+
+func (e *Engine) seedDirectHosts(hosts []string) {
+	if len(hosts) == 0 {
+		return
+	}
+	var toResolve []string
+	seen := make(map[string]struct{}, len(hosts))
+	for _, raw := range hosts {
+		h := strings.TrimSpace(raw)
+		if hostOnly, _, err := net.SplitHostPort(h); err == nil {
+			h = hostOnly
+		}
+		if len(h) >= 2 && h[0] == '[' && h[len(h)-1] == ']' {
+			h = h[1 : len(h)-1]
+		}
+		h = strings.ToLower(strings.TrimRight(h, "."))
+		if h == "" {
+			continue
+		}
+		if ip, err := netip.ParseAddr(h); err == nil {
+			e.addBypassIP(ip)
+			continue
+		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		toResolve = append(toResolve, h)
+	}
+	if len(toResolve) == 0 || !e.tryAddWorker() {
+		return
+	}
+	go func() {
+		defer e.wg.Done()
+		resolver := &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				addr := e.dns.effectiveUpstreamDNS()
+				if strings.HasPrefix(network, "tcp") {
+					return dialDirectTCP(ctx, addr, e.cfg.ProtectFD)
+				}
+				d := net.Dialer{
+					Timeout: dnsUpstreamWait,
+					Control: ProtectControl(e.cfg.ProtectFD),
+				}
+				return d.DialContext(ctx, "udp", addr)
+			},
+		}
+		for _, host := range toResolve {
+			if e.ctx.Err() != nil {
+				return
+			}
+			rctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+			addrs, err := resolver.LookupNetIP(rctx, "ip", host)
+			cancel()
+			if err != nil {
+				continue
+			}
+			for _, ip := range addrs {
+				e.addBypassIP(ip)
+			}
+		}
+	}()
 }
 
 // SetRoutePolicy atomically updates the routing policy without restarting Engine.

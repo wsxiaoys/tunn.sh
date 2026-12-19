@@ -82,6 +82,11 @@ type Config struct {
 	// UDPIdleTimeout bounds how long an idle UDP NAT session is retained
 	// (defaults to 60s).
 	UDPIdleTimeout time.Duration
+	// DirectHosts lists hostnames or IP literals (e.g. the relay host and STUN
+	// servers) whose resolved IPs are pre-seeded as always-direct in the TUN
+	// engine so traffic using OS-cached DNS entries from before VPN startup
+	// never hairpins through the exit node.
+	DirectHosts []string
 	// Log receives optional diagnostic lines; nil discards them.
 	Log io.Writer
 }

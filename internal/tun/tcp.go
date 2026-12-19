@@ -104,7 +104,10 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 		return
 	}
 
-	action := e.router.Match(target)
+	action := exitroute.ActionDirect
+	if !e.isBypassIP(dstIP) {
+		action = e.router.Match(target)
+	}
 	dialCtx, dialCancel := context.WithTimeout(e.ctx, tcpUpstreamDialTimeout)
 	defer dialCancel()
 

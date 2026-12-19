@@ -58,7 +58,10 @@ func (e *Engine) handleUDP(r *udp.ForwarderRequest) bool {
 		return true
 	}
 
-	action := e.router.Match(target)
+	action := exitroute.ActionDirect
+	if !e.isBypassIP(dstIP) {
+		action = e.router.Match(target)
+	}
 	switch action {
 	case exitroute.ActionNode:
 		// Room nodes (<node>.tunn) are TCP-only; drop UDP cleanly.
