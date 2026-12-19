@@ -55,8 +55,8 @@ type Config struct {
 	// and active TUN connection watermarks to Log. Zero defaults to 60s;
 	// negative values disable periodic ticks (the final watermark on Close
 	// is still emitted).
-	MemLogInterval  time.Duration
-	Log             io.Writer
+	MemLogInterval time.Duration
+	Log            io.Writer
 
 	// ProtectOverride, if non-nil, is queried on every ProtectFD call. When it
 	// returns a non-nil callback (e.g. Android VpnService.protect), that
