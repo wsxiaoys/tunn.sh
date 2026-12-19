@@ -172,9 +172,7 @@ func (r *Router) Match(host string) Action {
 		return ActionNode
 	}
 
-	if h == "tunn.sh" ||
-		hasLabelSuffix(h, ".tunn.sh") ||
-		h == "stun.cloudflare.com" ||
+	if h == "stun.cloudflare.com" ||
 		h == "stun.chat.bilibili.com" ||
 		h == "stun.miwifi.com" ||
 		h == "localhost" ||

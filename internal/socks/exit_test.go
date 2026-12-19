@@ -177,8 +177,8 @@ func TestExitRoutingPublicPrivateTunnAndClear(t *testing.T) {
 		"foo.localhost",
 		"printer.local",
 		"nas.lan",
-		"tunn.sh",
-		"app.tunn.sh",
+		"stun.cloudflare.com",
+		"stun.chat.bilibili.com",
 		"127.0.0.1",
 		"10.0.0.5",
 		"192.168.1.2",
@@ -190,7 +190,7 @@ func TestExitRoutingPublicPrivateTunnAndClear(t *testing.T) {
 			t.Errorf("shouldUseExit(%q) = true, want false", host)
 		}
 	}
-	for _, host := range []string{"example.com", "93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"} {
+	for _, host := range []string{"tunn.sh", "app.tunn.sh", "example.com", "93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"} {
 		if !s.shouldUseExit(host) {
 			t.Errorf("shouldUseExit(%q) = false, want true", host)
 		}
@@ -663,7 +663,8 @@ func TestSetExitRouteParsingAndSplitRouting(t *testing.T) {
 		t.Fatalf("only:86 exit targets = %v, want %v", got, wantExit)
 	}
 
-	// 3. ModeAll -> all public hosts go via exit; private, tunn.sh, and exit self-IP stay direct.
+	// 3. ModeAll -> all public hosts (including tunn.sh:443) go via exit;
+	// private, STUN hosts, and exit self-IP stay direct.
 	if _, err := s.SetExitRoute("all"); err != nil {
 		t.Fatalf("SetExitRoute(all): %v", err)
 	}
@@ -672,14 +673,15 @@ func TestSetExitRouteParsingAndSplitRouting(t *testing.T) {
 	connect("example.com", 443)
 	connect("10.0.0.5", 80)
 	connect("tunn.sh", 443)
+	connect("stun.cloudflare.com", 3478)
 	connect(exitRemoteIP.String(), 443)
 
-	wantDirect = []string{"10.0.0.5:80", "tunn.sh:443", exitRemoteIP.String() + ":443"}
-	wantExit = []string{"223.5.5.5:443", "example.com:443"}
+	wantDirect = []string{"10.0.0.5:80", "stun.cloudflare.com:3478", exitRemoteIP.String() + ":443"}
+	wantExit = []string{"223.5.5.5:443", "example.com:443", "tunn.sh:443"}
 	if got := getDirect(); len(got) != len(wantDirect) || got[0] != wantDirect[0] || got[1] != wantDirect[1] || got[2] != wantDirect[2] {
 		t.Fatalf("ModeAll direct targets = %v, want %v", got, wantDirect)
 	}
-	if got := exitSess.dialed(); len(got) != len(wantExit) || got[0] != wantExit[0] || got[1] != wantExit[1] {
+	if got := exitSess.dialed(); len(got) != len(wantExit) || got[0] != wantExit[0] || got[1] != wantExit[1] || got[2] != wantExit[2] {
 		t.Fatalf("ModeAll exit targets = %v, want %v", got, wantExit)
 	}
 }

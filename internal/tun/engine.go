@@ -154,6 +154,48 @@ func (e *Engine) addBypassIP(ip netip.Addr) {
 	e.bypassMu.Unlock()
 }
 
+func (e *Engine) directResolver() *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			addr := e.dns.effectiveUpstreamDNS()
+			if strings.HasPrefix(network, "tcp") {
+				return dialDirectTCP(ctx, addr, e.cfg.ProtectFD)
+			}
+			d := net.Dialer{
+				Timeout: dnsUpstreamWait,
+				Control: ProtectControl(e.cfg.ProtectFD),
+			}
+			return d.DialContext(ctx, "udp", addr)
+		},
+	}
+}
+
+// resolveDirectIP resolves host directly over the protected physical interface
+// (bypassing the TUN stack and Fake-IP pool) and returns the first IPv4 (or
+// IPv6 fallback) address.
+func (e *Engine) resolveDirectIP(ctx context.Context, host string) (netip.Addr, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Unmap(), nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	addrs, err := e.directResolver().LookupNetIP(rctx, "ip", host)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	for _, a := range addrs {
+		u := a.Unmap()
+		if u.Is4() {
+			return u, nil
+		}
+	}
+	if len(addrs) > 0 {
+		return addrs[0].Unmap(), nil
+	}
+	return netip.Addr{}, errors.New("tun: no direct IP resolved")
+}
+
 func (e *Engine) seedDirectHosts(hosts []string) {
 	if len(hosts) == 0 {
 		return
@@ -187,20 +229,7 @@ func (e *Engine) seedDirectHosts(hosts []string) {
 	}
 	go func() {
 		defer e.wg.Done()
-		resolver := &net.Resolver{
-			PreferGo: true,
-			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				addr := e.dns.effectiveUpstreamDNS()
-				if strings.HasPrefix(network, "tcp") {
-					return dialDirectTCP(ctx, addr, e.cfg.ProtectFD)
-				}
-				d := net.Dialer{
-					Timeout: dnsUpstreamWait,
-					Control: ProtectControl(e.cfg.ProtectFD),
-				}
-				return d.DialContext(ctx, "udp", addr)
-			},
-		}
+		resolver := e.directResolver()
 		for _, host := range toResolve {
 			if e.ctx.Err() != nil {
 				return

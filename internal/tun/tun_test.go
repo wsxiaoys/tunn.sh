@@ -489,8 +489,8 @@ func TestDNSExitNodeAndDirect(t *testing.T) {
 		t.Fatalf("unexpected node Fake-IP %v", nodeIP)
 	}
 
-	// 4. ActionDirect (tunn.sh) -> forwarded to mock upstream DNS with ProtectFD
-	msgDirect := h.queryDNSUDP(t, "tunn.sh", dnsmessage.TypeA)
+	// 4. ActionDirect (stun.cloudflare.com) -> forwarded to mock upstream DNS with ProtectFD
+	msgDirect := h.queryDNSUDP(t, "stun.cloudflare.com", dnsmessage.TypeA)
 	if msgDirect.RCode != dnsmessage.RCodeSuccess || len(msgDirect.Answers) != 1 {
 		t.Fatalf("direct A response: rcode=%v answers=%d", msgDirect.RCode, len(msgDirect.Answers))
 	}
@@ -504,8 +504,8 @@ func TestDNSExitNodeAndDirect(t *testing.T) {
 	if protectCalls.Load() < 1 {
 		t.Fatalf("expected ProtectFD to be invoked for ActionDirect DNS")
 	}
-	if dom, ok := h.engine.realIPs.Lookup(netip.AddrFrom4(realIP)); !ok || dom != "tunn.sh" {
-		t.Fatalf("realIPs.Lookup = (%q, %v), want (tunn.sh, true)", dom, ok)
+	if dom, ok := h.engine.realIPs.Lookup(netip.AddrFrom4(realIP)); !ok || dom != "stun.cloudflare.com" {
+		t.Fatalf("realIPs.Lookup = (%q, %v), want (stun.cloudflare.com, true)", dom, ok)
 	}
 
 	// 5. TCP/53 query for ActionExit -> Fake-IP

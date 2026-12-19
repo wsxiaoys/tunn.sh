@@ -18,6 +18,7 @@ import (
 const (
 	udpDNSIdleTimeout = 5 * time.Second
 	udpReadBufSize    = 65535
+	stunUDPPort       = 3478
 )
 
 func (e *Engine) handleUDP(r *udp.ForwarderRequest) bool {
@@ -55,6 +56,22 @@ func (e *Engine) handleUDP(r *udp.ForwarderRequest) bool {
 	target, ok := e.resolveTarget(dstIP)
 	if !ok {
 		_ = clientConn.Close()
+		return true
+	}
+
+	// Always send STUN probes (UDP/3478) directly over the physical interface
+	// so NAT detection and P2P hole-punching measure the device's real WAN
+	// mapping rather than the exit node's IP — even when the target hostname
+	// (e.g. tunn.sh) routes TCP/HTTPS through the exit node via a Fake-IP.
+	if dstPort == stunUDPPort {
+		if !e.tryAddWorker() {
+			_ = clientConn.Close()
+			return true
+		}
+		go func() {
+			defer e.wg.Done()
+			e.serveUDPDirectTarget(clientConn, dstIP, target, dstPort)
+		}()
 		return true
 	}
 
@@ -182,6 +199,19 @@ func (e *Engine) serveUDPExit(clientConn *gonet.UDPConn, targetHost string, dstP
 	}()
 
 	wg.Wait()
+}
+
+func (e *Engine) serveUDPDirectTarget(clientConn *gonet.UDPConn, dstIP netip.Addr, target string, dstPort uint16) {
+	resolvedIP := dstIP
+	if e.fakeIPs.Contains(dstIP) {
+		ip, err := e.resolveDirectIP(e.ctx, target)
+		if err != nil || !ip.IsValid() {
+			_ = clientConn.Close()
+			return
+		}
+		resolvedIP = ip
+	}
+	e.serveUDPDirect(clientConn, resolvedIP, dstPort)
 }
 
 func (e *Engine) serveUDPDirect(clientConn *gonet.UDPConn, dstIP netip.Addr, dstPort uint16) {

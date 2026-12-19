@@ -336,12 +336,14 @@ func lookupTUN(id string) *tunInstance {
 	return tunInstances[id]
 }
 
-// tunDirectHosts builds the list of tunn infrastructure hosts (the configured
-// relay host, tunn.sh, and default STUN servers) that must always bypass the
-// exit node so control-plane and NAT-detection traffic never hairpins.
-func tunDirectHosts(relay string) []string {
-	hosts := make([]string, 0, 2+len(stun.DefaultSecondaries))
-	addHost := func(raw string) {
+// tunDirectHosts builds the list of dedicated STUN server hostnames whose IPs
+// are pre-seeded as always-direct so NAT detection never hairpins through the
+// exit node even when OS-cached DNS IPs are reused. The relay host itself
+// (e.g. tunn.sh) is intentionally omitted here so TCP/HTTPS/SSH to tunn.sh can
+// be accelerated by the exit node, while UDP/3478 STUN is always sent direct.
+func tunDirectHosts(_ string) []string {
+	hosts := make([]string, 0, len(stun.DefaultSecondaries))
+	for _, raw := range stun.DefaultSecondaries {
 		h := strings.TrimSpace(raw)
 		if hostOnly, _, err := net.SplitHostPort(h); err == nil {
 			h = hostOnly
@@ -350,11 +352,6 @@ func tunDirectHosts(relay string) []string {
 		if h != "" {
 			hosts = append(hosts, h)
 		}
-	}
-	addHost(relay)
-	addHost("tunn.sh")
-	for _, s := range stun.DefaultSecondaries {
-		addHost(s)
 	}
 	return hosts
 }
