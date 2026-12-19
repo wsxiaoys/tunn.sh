@@ -166,12 +166,6 @@ button:focus-visible {
   user-select: none;
 }
 
-.subtitle {
-  color: var(--muted);
-  font-size: 0.86rem;
-  white-space: nowrap;
-}
-
 .dot {
   width: 8px;
   height: 8px;
@@ -230,17 +224,49 @@ button:focus-visible {
   gap: 1rem;
 }
 
-.status-row {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1rem;
-  align-items: stretch;
+/* Tabs (in topbar navbar) */
+.tab-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  padding: 0.16rem;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
 }
 
-@media (max-width: 700px) {
-  .status-row {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.2rem 0.65rem;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease;
+}
+
+.tab-btn:hover {
+  color: var(--text);
+}
+
+.tab-btn[aria-selected="true"] {
+  color: var(--text);
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  font-weight: 600;
+}
+
+.tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
 }
 
 /* Cards */
@@ -398,10 +424,6 @@ button:focus-visible {
   grid-template-columns: 6.25rem minmax(0, 1fr);
 }
 
-.kv-compact {
-  grid-template-columns: 4.75rem minmax(0, 1fr);
-}
-
 .kv dt {
   color: var(--muted);
   font-size: 0.82rem;
@@ -518,6 +540,10 @@ button:focus-visible {
 
 .mini-dot.ok {
   background: var(--accent);
+}
+
+.mini-dot.warn {
+  background: var(--warn);
 }
 
 /* Semantic pills */
@@ -722,6 +748,11 @@ button:focus-visible {
   background: var(--err-dim);
   border: 1px solid var(--err-border);
   color: var(--err-text);
+}
+
+.node-error {
+  margin-top: 0;
+  margin-bottom: 0.9rem;
 }
 
 /* Live Logs */
@@ -1057,11 +1088,7 @@ button:focus-visible {
 @media (max-width: 560px) {
   .topbar-inner {
     padding: 0.65rem 1rem;
-  }
-
-  .subtitle,
-  .sep {
-    display: none;
+    flex-wrap: wrap;
   }
 
   .container {
