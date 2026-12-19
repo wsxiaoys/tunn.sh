@@ -287,6 +287,10 @@ func TestDialWarmLANZeroPunch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cfg := dialConfigFor(t, tr, "off", cache)
+	// dialConfigFor's 50ms HeadStart is for the post-learn race; the warm LAN
+	// head start must keep its 150ms default so a slow 0-RTT handshake on a
+	// loaded runner does not fall through to StartPunch.
+	cfg.HeadStart = 0
 	if err := runDialSplice(ctx, cfg, strings.NewReader("warm\n"), &out); err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -386,6 +390,9 @@ func TestDialWarmLANOffLanNoStall(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cfg := dialConfigFor(t, tr, "off", cache)
+	// Keep the 150ms warmHeadStart default (not dialConfigFor's 50ms race head
+	// start): this test bounds the pre-punch warm head start at warmHeadStart.
+	cfg.HeadStart = 0
 	begin := time.Now()
 	if err := runDialSplice(ctx, cfg, strings.NewReader("offlan\n"), &out); err != nil {
 		t.Fatalf("Dial: %v", err)

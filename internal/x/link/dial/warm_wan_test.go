@@ -536,7 +536,9 @@ func TestFastRedialWarmWANNoHeadStart(t *testing.T) {
 
 		select {
 		case at := <-relayStarted:
-			if d := at.Sub(begin); d >= time.Second {
+			// Keep this clearly under the 1s lanDialTimeout bound on the warm
+			// race, so a stalled head-start regression misses by a wide margin.
+			if d := at.Sub(begin); d >= 500*time.Millisecond {
 				t.Fatalf("central relay dial delayed by %s; WAN warm must not wait HeadStart (%s)", d, r.cfg.HeadStart)
 			}
 		default:
