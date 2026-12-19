@@ -104,8 +104,11 @@ func TestClientDeps(t *testing.T) {
 }
 
 // cmd/tunn and cmd/tunn.sh must never link the mobile TUN stack (gVisor /
-// wireguard-go), and internal/tun must stay free of os/exec and CLI/server/HTTP
-// rewrite layers so cmd/libtunn can import it cleanly.
+// wireguard-go), and internal/tun must stay free of os/exec and CLI/server
+// layers so cmd/libtunn can import it cleanly. internal/httprewrite is allowed:
+// it is a stdlib-only shared header-rewrite leaf (naming + stdlib) that
+// internal/tun needs for Rewrite Host over the system VPN, and libtunn already
+// links it through internal/socks.
 func TestTunDeps(t *testing.T) {
 	t.Parallel()
 	noTun := []string{
@@ -125,7 +128,6 @@ func TestTunDeps(t *testing.T) {
 
 	tunBad := []string{
 		"os/exec",
-		"tunn.sh/internal/httprewrite",
 		"tunn.sh/internal/server",
 		"tunn.sh/internal/device/cli",
 		"charm.land/",
