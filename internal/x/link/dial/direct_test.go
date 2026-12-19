@@ -275,6 +275,13 @@ type runnerWakeTransport struct {
 	nodeTr    *quic.Transport
 	wakeDelay time.Duration
 	respDelay time.Duration
+	// respGate, when non-nil, blocks PunchResp until closed (or respGateTimeout
+	// elapses). Tests that assert an early punch beat PunchResp leave it open
+	// until after Run returns and respReturned is checked, so a passing run
+	// never depends on wall-clock timing while a regressed one times out and
+	// sets respReturned.
+	respGate        <-chan struct{}
+	respGateTimeout time.Duration
 	// wake, when set, yields extra addresses the synthetic PunchPing is sprayed
 	// at, in addition to req.Candidates. The caller's own host candidates are
 	// real interfaces (netiface.List omits loopback), which a loopback node sim
@@ -305,7 +312,18 @@ func newRunnerWakeTransport(tr *runnerWakeTransport) *runnerWakeTransport {
 							_, _ = tr.nodeTr.WriteTo(pkt, a)
 						}
 					}
-					if tr.respDelay > 0 {
+					if tr.respGate != nil {
+						timeout := tr.respGateTimeout
+						if timeout <= 0 {
+							timeout = 5 * time.Second
+						}
+						timer := time.NewTimer(timeout)
+						defer timer.Stop()
+						select {
+						case <-tr.respGate:
+						case <-timer.C:
+						}
+					} else if tr.respDelay > 0 {
 						timer := time.NewTimer(tr.respDelay)
 						defer timer.Stop()
 						<-timer.C

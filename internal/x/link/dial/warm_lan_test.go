@@ -176,11 +176,14 @@ func TestDialLANEarlyPunchWithoutSrflx(t *testing.T) {
 	// aimed at it: with srflx == nil the caller's candidates are its real
 	// interfaces, which a loopback node sim cannot reach.
 	var callerAddr atomic.Pointer[net.UDPAddr]
+	respGate := make(chan struct{})
+	defer close(respGate)
 	tr := newRunnerWakeTransport(&runnerWakeTransport{
-		hostKey:   node.HostKeyLine,
-		cands:     []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
-		nodeTr:    node.Sim.Tr,
-		respDelay: 1500 * time.Millisecond,
+		hostKey:         node.HostKeyLine,
+		cands:           []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
+		nodeTr:          node.Sim.Tr,
+		respGate:        respGate,
+		respGateTimeout: 5 * time.Second,
 		wake: func() []*net.UDPAddr {
 			if a := callerAddr.Load(); a != nil {
 				return []*net.UDPAddr{a}

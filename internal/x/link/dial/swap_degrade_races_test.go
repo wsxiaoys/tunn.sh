@@ -182,7 +182,10 @@ func TestB10AtomicSwapCommitBeforeAttach(t *testing.T) {
 
 	t.Run("upgradeLoop-does-not-clobber-subsequent-redial", func(t *testing.T) {
 		t.Parallel()
-		cl, mgr := loopbackResumeClient(t)
+		// 100ms one-way delay (~200ms relay RTT) keeps the relay slower than a
+		// loopback QUIC handshake even under heavy -race scheduling jitter,
+		// while UpgradeBackoff avoids a 30s sleep on any transient probe miss.
+		cl, mgr := loopbackResumeClientDelayed(t, 100*time.Millisecond)
 		key := testHostKey(t)
 		node := startTestNode(t, key, "", func(c net.Conn) {
 			if err := mgr.Serve(c); err != nil {
@@ -197,6 +200,7 @@ func TestB10AtomicSwapCommitBeforeAttach(t *testing.T) {
 			UpgradeDelay:    10 * time.Millisecond,
 			UpgradeWindow:   2 * time.Second,
 			UpgradeCooldown: 50 * time.Millisecond,
+			UpgradeBackoff:  []time.Duration{20 * time.Millisecond},
 		}, tr)
 		r.resumeMode = true
 		r.setPathTier(pathRelay)
