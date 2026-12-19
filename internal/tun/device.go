@@ -20,6 +20,8 @@ const tunPacketOffset = 16
 
 // OpenTUNFromFD wraps an existing OS TUN file descriptor (e.g. from iOS
 // NEPacketTunnelProvider or Android VpnService) as a wireguard-go tun.Device.
+// Ownership of fd (> 0) transfers unconditionally to OpenTUNFromFD: if
+// wrapping fails, the underlying file descriptor is closed before returning.
 func OpenTUNFromFD(fd int, mtu int) (tun.Device, error) {
 	if fd <= 0 {
 		return nil, fmt.Errorf("tun: invalid file descriptor %d", fd)
@@ -33,6 +35,7 @@ func OpenTUNFromFD(fd int, mtu int) (tun.Device, error) {
 	}
 	dev, err := tun.CreateTUNFromFile(f, mtu)
 	if err != nil {
+		_ = f.Close()
 		return nil, fmt.Errorf("tun: CreateTUNFromFile: %w", err)
 	}
 	return dev, nil

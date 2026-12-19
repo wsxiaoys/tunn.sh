@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
@@ -74,12 +75,14 @@ func (stubTunNodeDialer) Dial(context.Context, string, ssh.PublicKey) (*ssh.Clie
 func installTunTestSeams(t *testing.T, devFactory func(fd, mtu int) (wgtun.Device, error), exitDial exit.DialFunc) *[]tunDialerConfig {
 	t.Helper()
 	origOpen := openTUNFromFD
+	origCloseFD := closeOwnedTUNFD
 	origExit := tunExitDialFactory
 	origNode := tunNodeDialFactory
 	var seen []tunDialerConfig
 	var seenMu sync.Mutex
 
 	openTUNFromFD = devFactory
+	closeOwnedTUNFD = func(int) {}
 	tunExitDialFactory = func(cfg tunDialerConfig) exit.DialFunc {
 		seenMu.Lock()
 		seen = append(seen, cfg)
@@ -91,6 +94,7 @@ func installTunTestSeams(t *testing.T, devFactory func(fd, mtu int) (wgtun.Devic
 	}
 	t.Cleanup(func() {
 		openTUNFromFD = origOpen
+		closeOwnedTUNFD = origCloseFD
 		tunExitDialFactory = origExit
 		tunNodeDialFactory = origNode
 		setTunProtectCallback(nil)
@@ -321,6 +325,23 @@ func TestTunStartBadInputs(t *testing.T) {
 	}
 	if got := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", "[]", "", "all", "")); got["error"] == nil {
 		t.Fatalf("tunStart(openTUNFromFD err) = %v, want error", got)
+	}
+}
+
+func TestTunStartClosesOwnedFDOnValidationError(t *testing.T) {
+	var fds [2]int
+	if err := syscall.Pipe(fds[:]); err != nil {
+		t.Fatalf("syscall.Pipe: %v", err)
+	}
+	t.Cleanup(func() { _ = syscall.Close(fds[1]) })
+
+	// Pass fds[0] to tunStart with an invalid private key; tunStart must close
+	// fds[0] unconditionally on error so callers never leak it.
+	if got := decodeReply(t, tunStart(fds[0], 1360, "127.0.0.1:2222", "tunn", "not-a-key", "", "", "", "", "")); got["error"] == nil {
+		t.Fatalf("tunStart(bad key) = %v, want error", got)
+	}
+	if err := syscall.Close(fds[0]); !errors.Is(err, syscall.EBADF) {
+		t.Fatalf("expected fds[0] to already be closed (EBADF), got err=%v", err)
 	}
 }
 
