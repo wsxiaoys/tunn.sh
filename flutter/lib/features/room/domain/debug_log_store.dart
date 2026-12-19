@@ -55,34 +55,40 @@ String? sliceRecordedDebugLog(
   List<DebugLogFile> before,
   List<DebugLogFile> after,
 ) {
-  if (after.isEmpty) return null;
+  final primaryBefore = before
+      .where((file) => DebugLogStore._logFileNames.contains(file.name))
+      .toList(growable: false);
+  final primaryAfter = after
+      .where((file) => DebugLogStore._logFileNames.contains(file.name))
+      .toList(growable: false);
+  if (primaryAfter.isEmpty) return null;
 
-  final beforeActive = _fileNamed(before, 'debug.log');
+  final beforeActive = _fileNamed(primaryBefore, 'debug.log');
   final collected = <String>[];
 
   if (beforeActive != null && beforeActive.lines.isNotEmpty) {
     var matchIndex = -1;
-    for (var i = 0; i < after.length; i++) {
-      if (_hasLinePrefix(after[i].lines, beforeActive.lines)) {
+    for (var i = 0; i < primaryAfter.length; i++) {
+      if (_hasLinePrefix(primaryAfter[i].lines, beforeActive.lines)) {
         matchIndex = i;
         break;
       }
     }
     if (matchIndex != -1) {
       collected.addAll(
-        after[matchIndex].lines.sublist(beforeActive.lines.length),
+        primaryAfter[matchIndex].lines.sublist(beforeActive.lines.length),
       );
       for (var i = matchIndex - 1; i >= 0; i--) {
-        collected.addAll(after[i].lines);
+        collected.addAll(primaryAfter[i].lines);
       }
     } else {
-      for (var i = after.length - 1; i >= 0; i--) {
-        collected.addAll(after[i].lines);
+      for (var i = primaryAfter.length - 1; i >= 0; i--) {
+        collected.addAll(primaryAfter[i].lines);
       }
     }
   } else {
     DebugLogFile? beforeRotated;
-    for (final file in before) {
+    for (final file in primaryBefore) {
       if (file.name != 'debug.log' && file.lines.isNotEmpty) {
         beforeRotated = file;
         break;
@@ -90,24 +96,24 @@ String? sliceRecordedDebugLog(
     }
     if (beforeRotated != null) {
       var matchIndex = -1;
-      for (var i = 0; i < after.length; i++) {
-        if (_linesEqual(after[i].lines, beforeRotated.lines)) {
+      for (var i = 0; i < primaryAfter.length; i++) {
+        if (_linesEqual(primaryAfter[i].lines, beforeRotated.lines)) {
           matchIndex = i;
           break;
         }
       }
       if (matchIndex != -1) {
         for (var i = matchIndex - 1; i >= 0; i--) {
-          collected.addAll(after[i].lines);
+          collected.addAll(primaryAfter[i].lines);
         }
       } else {
-        for (var i = after.length - 1; i >= 0; i--) {
-          collected.addAll(after[i].lines);
+        for (var i = primaryAfter.length - 1; i >= 0; i--) {
+          collected.addAll(primaryAfter[i].lines);
         }
       }
     } else {
-      for (var i = after.length - 1; i >= 0; i--) {
-        collected.addAll(after[i].lines);
+      for (var i = primaryAfter.length - 1; i >= 0; i--) {
+        collected.addAll(primaryAfter[i].lines);
       }
     }
   }
@@ -400,11 +406,10 @@ class DebugLogStore extends ChangeNotifier {
         _deleteLogFilesInDir(dir);
       }
       final clearExtra = _clearExtraNative;
-      if (clearExtra != null) {
-        unawaited(clearExtra());
-      }
       final extraDir = _extraLogDir;
-      if (extraDir != null && extraDir.isNotEmpty) {
+      if (clearExtra != null) {
+        unawaited(_clearExtraLog(clearExtra, extraDir));
+      } else if (extraDir != null && extraDir.isNotEmpty) {
         _deleteLogFilesInDir(extraDir);
       }
       _files.clear();
@@ -414,6 +419,20 @@ class DebugLogStore extends ChangeNotifier {
     if (_files.isEmpty) return;
     _files.clear();
     _notify();
+  }
+
+  Future<void> _clearExtraLog(
+    Future<void> Function() clearExtra,
+    String? extraDir,
+  ) async {
+    try {
+      await clearExtra();
+    } catch (_) {
+      // Fallback: remove files directly if the native bridge failed.
+      if (extraDir != null && extraDir.isNotEmpty) {
+        _deleteLogFilesInDir(extraDir);
+      }
+    }
   }
 
   void _deleteLogFilesInDir(String dir) {

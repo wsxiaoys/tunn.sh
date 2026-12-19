@@ -543,14 +543,87 @@ void main() {
           'tun.2.log',
         ]);
 
-        // clear() invokes clearExtraNative and removes extra dir files.
+        // clear() delegates extra dir removal to clearExtraNative so it does not
+        // unlink tun-logs/debug.log out from under an open extension fd.
         store.clear();
         expect(extraClearCalls, 1);
         expect(store.files, isEmpty);
         expect(File('${primaryDir.path}/debug.log').existsSync(), isFalse);
+        expect(File('${tunDir.path}/debug.log').existsSync(), isTrue);
+      },
+    );
+
+    test(
+      'clear falls back to deleting extra dir files when clearExtraNative is null',
+      () async {
+        final primaryDir = Directory.systemTemp.createTempSync(
+          'debug_log_primary_fallback_',
+        );
+        final tunDir = Directory.systemTemp.createTempSync(
+          'debug_log_tun_fallback_',
+        );
+        addTearDown(() {
+          if (primaryDir.existsSync()) primaryDir.deleteSync(recursive: true);
+          if (tunDir.existsSync()) tunDir.deleteSync(recursive: true);
+        });
+
+        File('${tunDir.path}/debug.log').writeAsStringSync('tun line\n');
+        File('${tunDir.path}/debug.1.log').writeAsStringSync('old tun line\n');
+
+        final store = DebugLogStore.persistent(
+          kvStore: MemoryKvStore(),
+          logDir: primaryDir.path,
+          extraLogDir: tunDir.path,
+        );
+        addTearDown(store.dispose);
+
+        await store.load();
+        expect(store.files.map((f) => f.name).toList(), <String>[
+          'tun.log',
+          'tun.1.log',
+        ]);
+
+        store.clear();
+        expect(store.files, isEmpty);
         expect(File('${tunDir.path}/debug.log').existsSync(), isFalse);
         expect(File('${tunDir.path}/debug.1.log').existsSync(), isFalse);
-        expect(File('${tunDir.path}/debug.2.log').existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'sliceRecordedDebugLog ignores tun.log series when slicing dial recordings',
+      () {
+        final t0 = DateTime(2026, 1, 1, 10, 0);
+        final before = <DebugLogFile>[
+          DebugLogFile(
+            name: 'tun.log',
+            updatedAt: t0,
+            sizeBytes: 32,
+            lines: const <String>['10:00:00.000 [tun] historical line'],
+          ),
+        ];
+        final after = <DebugLogFile>[
+          DebugLogFile(
+            name: 'debug.log',
+            updatedAt: t0.add(const Duration(seconds: 5)),
+            sizeBytes: 32,
+            lines: const <String>['10:00:05.000 [dial] recorded line'],
+          ),
+          DebugLogFile(
+            name: 'tun.log',
+            updatedAt: t0.add(const Duration(seconds: 5)),
+            sizeBytes: 64,
+            lines: const <String>[
+              '10:00:00.000 [tun] historical line',
+              '10:00:05.000 [tun] concurrent tun line',
+            ],
+          ),
+        ];
+
+        expect(
+          sliceRecordedDebugLog(before, after),
+          '10:00:05.000 [dial] recorded line',
+        );
       },
     );
   });
