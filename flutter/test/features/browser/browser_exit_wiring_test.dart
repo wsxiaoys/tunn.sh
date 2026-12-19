@@ -331,31 +331,53 @@ void main() {
       },
     );
 
-    test('ensureProxy applies pre-selected exit node once started', () async {
-      final backend = FakeSocksBackend();
-      final proxy = TunnSocksProxy(backend);
+    test(
+      'selectExitNode starts proxy on demand and connects immediately when proxy is not yet running',
+      () async {
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
 
-      final workspace = BrowserWorkspaceController(
-        startProxy: () async =>
-            proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
-        socksProxy: proxy,
-      );
-      addTearDown(workspace.dispose);
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async =>
+              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+          socksProxy: proxy,
+        );
+        addTearDown(workspace.dispose);
 
-      // Select before proxy starts -> stays connecting, no FFI call yet.
-      expect(await workspace.selectExitNode('tokyo-vps'), isNull);
-      expect(workspace.exitNodeName, 'tokyo-vps');
-      expect(workspace.exitStatus, BrowserExitStatus.connecting);
-      expect(backend.exitCalls, isEmpty);
+        // Select before proxy starts -> starts proxy on demand and connects.
+        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
+        expect(proxy.isRunning, isTrue);
+        expect(backend.exitCalls, [
+          {'addr': backend.addr, 'node': 'tokyo-vps'},
+        ]);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+        expect(workspace.exitStatus, BrowserExitStatus.directWan);
 
-      // Starting proxy automatically pushes the selected exit node.
-      await workspace.ensureProxy();
-      expect(backend.exitCalls, [
-        {'addr': backend.addr, 'node': 'tokyo-vps'},
-      ]);
-      expect(workspace.exitNodeName, 'tokyo-vps');
-      expect(workspace.exitStatus, BrowserExitStatus.directWan);
-    });
+        // Subsequent ensureProxy() does not issue a duplicate setExit call.
+        await workspace.ensureProxy();
+        expect(backend.exitCalls.length, 1);
+      },
+    );
+
+    test(
+      'selectExitNode rolls back to off and returns error if on-demand proxy start fails',
+      () async {
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async => throw StateError('keychain locked'),
+          socksProxy: proxy,
+        );
+        addTearDown(workspace.dispose);
+
+        final err = await workspace.selectExitNode('tokyo-vps');
+        expect(err, contains('keychain locked'));
+        expect(workspace.exitNodeName, isNull);
+        expect(workspace.exitStatus, BrowserExitStatus.off);
+        expect(backend.exitCalls, isEmpty);
+      },
+    );
 
     test('updateNodes clears selected exit node when removed from room', () async {
       final backend = FakeSocksBackend();

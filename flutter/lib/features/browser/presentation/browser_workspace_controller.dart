@@ -469,10 +469,33 @@ class BrowserWorkspaceController extends ChangeNotifier
     );
 
     if (!proxy.isRunning) {
-      // Proxy hasn't started yet; ensureProxy() will apply the selected exit
-      // node automatically once started.
-      _exitPendingSync = nextName != null;
-      return null;
+      if (nextName == null) {
+        _exitPendingSync = false;
+        return null;
+      }
+      // Start the local SOCKS5 proxy on demand so selecting an exit node from
+      // the Room NetworkSheet (before opening BrowserPage) actually connects
+      // instead of staying stuck in connecting.
+      await proxyState.ensureProxy();
+      if (_disposed || proxyState.exitGeneration != generation) {
+        return null;
+      }
+      _syncRewriteHostsToProxy();
+      if (proxyState.exitRoute.isNotEmpty) {
+        _syncExitRouteToProxy();
+      }
+      if (!proxy.isRunning) {
+        final applied = proxyState.completeExitState(
+          generation: generation,
+          nodeName: null,
+          status: BrowserExitStatus.off,
+        );
+        if (!applied) {
+          return null;
+        }
+        _selectedExitHostKey = null;
+        return proxyState.proxyError ?? 'Proxy unavailable';
+      }
     }
 
     _exitPendingSync = false;
