@@ -105,10 +105,11 @@ func TestClientDeps(t *testing.T) {
 
 // cmd/tunn and cmd/tunn.sh must never link the mobile TUN stack (gVisor /
 // wireguard-go), and internal/tun must stay free of os/exec and CLI/server
-// layers so cmd/libtunn can import it cleanly. internal/httprewrite is allowed:
-// it is a stdlib-only shared header-rewrite leaf (naming + stdlib) that
-// internal/tun needs for Rewrite Host over the system VPN, and libtunn already
-// links it through internal/socks.
+// layers so cmd/libtunn can import it cleanly. internal/tun may link
+// internal/httprewrite for Rewrite Host over the system VPN (TUN): it is a
+// stdlib-only shared header-rewrite leaf (naming + stdlib), already linked by
+// libtunn through internal/socks, and its leaf-dependency property is guarded
+// by TestProtoStdlibOnly.
 func TestTunDeps(t *testing.T) {
 	t.Parallel()
 	noTun := []string{
@@ -225,8 +226,9 @@ func TestDialDeps(t *testing.T) {
 	}
 }
 
-// buildinfo, relayproto, resume, diag, usersvc, naming, env, skill, and
-// redisretry are dependency-free (standard library only). netmon is stdlib-only
+// buildinfo, relayproto, resume, diag, usersvc, naming, httprewrite, env, skill,
+// and redisretry are dependency-free (standard library only; httprewrite may
+// also use naming). netmon is stdlib-only
 // except for the one OS-specific job it does (see modAllowed below), and
 // additionally uses netiface (stdlib-only on Unix, golang.org/x/sys/windows on
 // Windows for IP Helper route lookup). proto is stdlib-only except for the
@@ -243,6 +245,7 @@ func TestProtoStdlibOnly(t *testing.T) {
 		"./internal/netmon",
 		"./internal/usersvc",
 		"./internal/naming",
+		"./internal/httprewrite",
 		"./internal/env",
 		"./internal/skill",
 		"./internal/redisretry",
@@ -258,6 +261,7 @@ func TestProtoStdlibOnly(t *testing.T) {
 		"tunn.sh/internal/x/netiface",
 		"tunn.sh/internal/usersvc",
 		"tunn.sh/internal/naming",
+		"tunn.sh/internal/httprewrite",
 		"tunn.sh/internal/env",
 		"tunn.sh/internal/skill",
 		"tunn.sh/internal/redisretry",
