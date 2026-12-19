@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -200,5 +201,15 @@ func TestTransientDialError(t *testing.T) {
 		if got := transientDialError(tc.err); got != tc.want {
 			t.Errorf("transientDialError(%s: %v) = %v, want %v", tc.name, tc.err, got, tc.want)
 		}
+	}
+}
+
+func TestNoPathErrorMatchesErrNoDirectPath(t *testing.T) {
+	err := &noPathError{target: "gpu2.tunn"}
+	if !errors.Is(err, ErrNoDirectPath) {
+		t.Fatalf("errors.Is(%v, ErrNoDirectPath) = false, want true", err)
+	}
+	if !strings.Contains(err.Error(), "no path to gpu2.tunn") {
+		t.Fatalf("noPathError.Error() = %q, want substring %q", err.Error(), "no path to gpu2.tunn")
 	}
 }

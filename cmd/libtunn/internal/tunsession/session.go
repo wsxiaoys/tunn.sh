@@ -1,0 +1,400 @@
+// Package tunsession orchestrates a managed mobile/desktop TUN VPN session,
+// wiring internal/tun.Engine with exit.Client, the shared exitdial.NodePool and
+// exitdial.Dialer, a private relayssh.RelayPool, and socket protection /
+// Darwin interface binding.
+package tunsession
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	wgtun "golang.zx2c4.com/wireguard/tun"
+
+	"tunn.sh/internal/device"
+	"tunn.sh/internal/device/exitdial"
+	"tunn.sh/internal/device/relayssh"
+	"tunn.sh/internal/exit"
+	"tunn.sh/internal/exitroute"
+	"tunn.sh/internal/tun"
+	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/stun"
+)
+
+const defaultSetExitTimeout = 15 * time.Second
+
+// Config configures a managed TUN VPN session.
+type Config struct {
+	Device          wgtun.Device
+	MTU             int
+	Relay           string
+	User            string
+	Signer          ssh.Signer
+	RelayHostKey    ssh.HostKeyCallback
+	RelayHostKeyPin string
+	Nodes           []exitdial.NodeEntry
+	ExitNode        string
+	RoutePolicy     exitroute.Policy
+	UpstreamDNS     string
+	Cache           link.CacheStore
+	SetExitTimeout  time.Duration
+	Log             io.Writer
+
+	// ProtectOverride, if non-nil, is queried on every ProtectFD call. When it
+	// returns a non-nil callback (e.g. Android VpnService.protect), that
+	// callback takes precedence over Darwin's InterfaceBinder.
+	ProtectOverride func() func(int) error
+
+	// ExitDialFactory and NodeDialFactory override the production exitdial
+	// dialers. Optional; intended for unit tests.
+	ExitDialFactory func(exitdial.DialerConfig) exit.DialFunc
+	NodeDialFactory func(exitdial.DialerConfig) exitdial.NodeDialer
+}
+
+// Status is a live snapshot of a running Session.
+type Status struct {
+	Node   string
+	Status exit.Status
+	Policy string
+	Stats  tun.Stats
+}
+
+// Session owns a running TUN Engine together with its exit client, room-node
+// SSH pool, private relay pool, and socket protection / interface binder.
+type Session struct {
+	engine          atomic.Pointer[tun.Engine]
+	exitClient      *exit.Client
+	binder          *tun.InterfaceBinder
+	pool            *relayssh.RelayPool
+	nodes           *exitdial.NodePool
+	protectOverride func() func(int) error
+	logw            io.Writer
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	closeOnce sync.Once
+}
+
+// Start starts a managed TUN Session on cfg.Device. On error, cfg.Device is
+// closed before returning.
+func Start(cfg Config) (*Session, error) {
+	if cfg.Device == nil {
+		return nil, errors.New("tun: nil device")
+	}
+	device.QuietStdLog()
+
+	cache := cfg.Cache
+	if cache == nil {
+		cache = device.NewMemStore()
+	}
+	logw := cfg.Log
+	if logw == nil {
+		logw = io.Discard
+	}
+	setExitTimeout := cfg.SetExitTimeout
+	if setExitTimeout <= 0 {
+		setExitTimeout = defaultSetExitTimeout
+	}
+
+	sessionLogf(logw, "tun: start mtu=%d policy=%s exit=%s", cfg.MTU, cfg.RoutePolicy.String(), strings.TrimSpace(cfg.ExitNode))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Session{
+		binder:          &tun.InterfaceBinder{},
+		pool:            &relayssh.RelayPool{},
+		protectOverride: cfg.ProtectOverride,
+		logw:            logw,
+		ctx:             ctx,
+		cancel:          cancel,
+	}
+
+	sshUser := cfg.User
+	if sshUser == "" {
+		sshUser = "tunn"
+	}
+	dcfg := exitdial.DialerConfig{
+		Relay:           cfg.Relay,
+		User:            sshUser,
+		Signer:          cfg.Signer,
+		RelayHostKey:    cfg.RelayHostKey,
+		RelayHostKeyPin: cfg.RelayHostKeyPin,
+		Cache:           cache,
+		Pool:            s.pool,
+		SocketControl:   tun.ProtectControl(s.ProtectFD),
+		Resolver: func() *net.Resolver {
+			if eng := s.engine.Load(); eng != nil {
+				return eng.DirectResolver()
+			}
+			return nil
+		},
+		ResolveDirect: func(ctx context.Context, host string) (netip.Addr, error) {
+			if eng := s.engine.Load(); eng != nil {
+				return eng.ResolveDirectIP(ctx, host)
+			}
+			return netip.Addr{}, errors.New("tun: engine unavailable")
+		},
+		Log:       logw,
+		LogPrefix: "tun",
+	}
+
+	var prodDialer *exitdial.Dialer
+	getProdDialer := func() *exitdial.Dialer {
+		if prodDialer == nil {
+			prodDialer = exitdial.NewDialer(dcfg)
+		}
+		return prodDialer
+	}
+
+	var nodeDialer exitdial.NodeDialer
+	if cfg.NodeDialFactory != nil {
+		nodeDialer = cfg.NodeDialFactory(dcfg)
+	} else {
+		nodeDialer = getProdDialer()
+	}
+	var exitDial exit.DialFunc
+	if cfg.ExitDialFactory != nil {
+		exitDial = cfg.ExitDialFactory(dcfg)
+	} else {
+		exitDial = getProdDialer().DialExit
+	}
+
+	s.nodes = exitdial.NewNodePool(exitdial.NodePoolConfig{
+		Dialer: nodeDialer,
+	})
+	s.exitClient = exit.NewClient(exit.ClientConfig{
+		Dial: exitDial,
+		Log:  logw,
+	})
+	s.UpdateNodes(cfg.Nodes)
+
+	directHosts := defaultDirectHosts()
+	router := exitroute.New(cfg.RoutePolicy)
+	router.SetDirectHosts(directHosts)
+	eng, err := tun.Start(tun.Config{
+		Device:      cfg.Device,
+		MTU:         cfg.MTU,
+		UpstreamDNS: strings.TrimSpace(cfg.UpstreamDNS),
+		ProtectFD:   s.ProtectFD,
+		Router:      router,
+		Exit:        s.exitClient,
+		DialNode:    s.DialNode,
+		DirectHosts: directHosts,
+		Log:         logw,
+	})
+	if err != nil {
+		sessionLogf(logw, "tun: start failed err=%v", err)
+		_ = cfg.Device.Close()
+		s.Close()
+		return nil, err
+	}
+	s.engine.Store(eng)
+
+	if strings.TrimSpace(cfg.ExitNode) != "" {
+		selCtx, selCancel := context.WithTimeout(ctx, setExitTimeout)
+		_, _, err := s.SetExit(selCtx, cfg.ExitNode)
+		selCancel()
+		if err != nil {
+			sessionLogf(logw, "tun: start set exit failed node=%s err=%v", strings.TrimSpace(cfg.ExitNode), err)
+			s.Close()
+			return nil, err
+		}
+	}
+
+	return s, nil
+}
+
+// Context returns the session's lifecycle context, cancelled on Close.
+func (s *Session) Context() context.Context { return s.ctx }
+
+// ProtectFD protects an outbound socket file descriptor from VPN routing loops.
+func (s *Session) ProtectFD(fd int) error {
+	if s.protectOverride != nil {
+		if fn := s.protectOverride(); fn != nil {
+			return fn(fd)
+		}
+	}
+	return s.binder.ProtectFD(fd)
+}
+
+// InterfaceIndex returns the currently bound Darwin physical interface index.
+func (s *Session) InterfaceIndex() uint32 {
+	return s.binder.InterfaceIndex()
+}
+
+// UpdateNodes replaces the room node list atomically, cancelling any in-flight
+// dials and evicting pooled SSH clients for removed or rotated nodes, and
+// clearing the active exit selection if its host key changed or disappeared.
+func (s *Session) UpdateNodes(nodes []exitdial.NodeEntry) {
+	s.nodes.UpdateNodes(nodes)
+	s.nodes.SyncExit(s.exitClient)
+}
+
+// SetExit selects (or clears, when nodeName is empty) the exit node.
+func (s *Session) SetExit(ctx context.Context, nodeName string) (string, exit.Status, error) {
+	if s.exitClient == nil {
+		return "", exit.StatusIdle, errors.New("tun: exit client unavailable")
+	}
+	trimmed := strings.TrimSpace(nodeName)
+	if trimmed == "" {
+		st, err := s.exitClient.Select(ctx, exit.ExitNode{})
+		return s.exitClient.SelectedNode().Name, st, err
+	}
+	entry, pub, ok := s.nodes.Lookup(trimmed)
+	if !ok {
+		return s.exitClient.SelectedNode().Name, s.exitClient.Status(), fmt.Errorf("tun: unknown exit node %q", trimmed)
+	}
+	if pub == nil || strings.TrimSpace(entry.HostKey) == "" {
+		return s.exitClient.SelectedNode().Name, s.exitClient.Status(), fmt.Errorf("tun: exit node %q has no pinned host key", entry.Name)
+	}
+	target := exit.ExitNode{
+		Name:    entry.Name,
+		HostKey: entry.HostKey,
+	}
+	st, err := s.exitClient.SelectOrClear(ctx, target)
+	return s.exitClient.SelectedNode().Name, st, err
+}
+
+// SetRoutePolicy parses and atomically updates the exit routing policy.
+func (s *Session) SetRoutePolicy(raw string) (string, error) {
+	p, err := exitroute.ParsePolicy(raw)
+	if err != nil {
+		return "", err
+	}
+	if eng := s.engine.Load(); eng != nil {
+		eng.SetRoutePolicy(p)
+	}
+	return p.String(), nil
+}
+
+// SetRewriteHosts replaces the set of <node>.tunn:<port> origins whose HTTP
+// Host/Origin/Referer/Location headers are rewritten to localhost on the
+// running TUN engine.
+func (s *Session) SetRewriteHosts(origins []string) {
+	if eng := s.engine.Load(); eng != nil {
+		eng.SetRewriteHosts(origins)
+	}
+}
+
+// SetDefaultInterface updates the Darwin InterfaceBinder physical interface
+// index (IP_BOUND_IF / IPV6_BOUND_IF). On an actual interface switch
+// (Wi-Fi <-> Cellular), it resets the private relay pool, cancels in-flight
+// node dials and evicts pooled node SSH clients without blocking, and resets
+// the active exit transport (keeping the selected exit node intact).
+func (s *Session) SetDefaultInterface(ifIndex uint32) {
+	prev := s.binder.InterfaceIndex()
+	s.binder.SetInterfaceIndex(ifIndex)
+	willReset := prev != 0 && prev != ifIndex
+	sessionLogf(s.logw, "tun: default interface %d -> %d reset=%t", prev, ifIndex, willReset)
+	if ifIndex != 0 && prev != ifIndex {
+		if eng := s.engine.Load(); eng != nil {
+			// Re-seed direct STUN host IPs once a physical interface is bound
+			// (both on initial Darwin startup and after Wi-Fi <-> Cellular roam).
+			eng.RefreshDirectHosts()
+		}
+	}
+	if willReset {
+		if s.pool != nil {
+			s.pool.Reset()
+		}
+		if s.nodes != nil {
+			s.nodes.Reset()
+		}
+		if s.exitClient != nil {
+			s.exitClient.Reset()
+		}
+	}
+}
+
+// Status returns a live status snapshot of the running Session.
+func (s *Session) Status() Status {
+	eng := s.engine.Load()
+	return Status{
+		Node:   s.exitClient.SelectedNode().Name,
+		Status: s.exitClient.Status(),
+		Policy: eng.Policy().String(),
+		Stats:  eng.Stats(),
+	}
+}
+
+// SelectedExitNode returns the currently selected exit node name, or "".
+func (s *Session) SelectedExitNode() string {
+	return s.exitClient.SelectedNode().Name
+}
+
+// ExitStatus returns the current exit client status.
+func (s *Session) ExitStatus() exit.Status {
+	return s.exitClient.Status()
+}
+
+// LogWriter returns the session's diagnostic log writer.
+func (s *Session) LogWriter() io.Writer {
+	return s.logw
+}
+
+// DialNode opens a direct-tcpip stream to 127.0.0.1:<port> on the named room
+// node via the shared NodePool.
+func (s *Session) DialNode(ctx context.Context, node string, port uint16) (net.Conn, error) {
+	conn, err := s.nodes.DialNode(ctx, node, strconv.Itoa(int(port)))
+	if err != nil {
+		return nil, fmt.Errorf("tun: %w", err)
+	}
+	return conn, nil
+}
+
+// Close idempotently stops the TUN engine, exit client, node pool, and relay
+// pool without blocking on in-flight node dials.
+func (s *Session) Close() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		s.cancel()
+		if eng := s.engine.Load(); eng != nil {
+			_ = eng.Close()
+		}
+		if s.exitClient != nil {
+			_ = s.exitClient.Close()
+		}
+		if s.nodes != nil {
+			s.nodes.Close()
+		}
+		if s.pool != nil {
+			_ = s.pool.Close()
+		}
+	})
+}
+
+// defaultDirectHosts builds the list of dedicated STUN server hostnames whose
+// IPs are pre-seeded as always-direct so NAT detection never hairpins through
+// the exit node even when OS-cached DNS IPs are reused.
+func defaultDirectHosts() []string {
+	hosts := make([]string, 0, len(stun.DefaultSecondaries))
+	for _, raw := range stun.DefaultSecondaries {
+		h := strings.TrimSpace(raw)
+		if hostOnly, _, err := net.SplitHostPort(h); err == nil {
+			h = hostOnly
+		}
+		h = strings.TrimSpace(h)
+		if h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	return hosts
+}
+
+func sessionLogf(w io.Writer, format string, args ...any) {
+	if w == nil || w == io.Discard {
+		return
+	}
+	_, _ = fmt.Fprintf(w, format+"\n", args...)
+}

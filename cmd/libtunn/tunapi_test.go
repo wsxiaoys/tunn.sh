@@ -10,10 +10,12 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	wgtun "golang.zx2c4.com/wireguard/tun"
 
+	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/exit"
 )
 
@@ -73,24 +75,24 @@ func (stubTunNodeDialer) Dial(context.Context, string, ssh.PublicKey) (*ssh.Clie
 	return nil, nil, errors.New("unused")
 }
 
-func installTunTestSeams(t *testing.T, devFactory func(fd, mtu int) (wgtun.Device, error), exitDial exit.DialFunc) *[]tunDialerConfig {
+func installTunTestSeams(t *testing.T, devFactory func(fd, mtu int) (wgtun.Device, error), exitDial exit.DialFunc) *[]exitdial.DialerConfig {
 	t.Helper()
 	origOpen := openTUNFromFD
 	origCloseFD := closeOwnedTUNFD
 	origExit := tunExitDialFactory
 	origNode := tunNodeDialFactory
-	var seen []tunDialerConfig
+	var seen []exitdial.DialerConfig
 	var seenMu sync.Mutex
 
 	openTUNFromFD = devFactory
 	closeOwnedTUNFD = func(int) {}
-	tunExitDialFactory = func(cfg tunDialerConfig) exit.DialFunc {
+	tunExitDialFactory = func(cfg exitdial.DialerConfig) exit.DialFunc {
 		seenMu.Lock()
 		seen = append(seen, cfg)
 		seenMu.Unlock()
 		return exitDial
 	}
-	tunNodeDialFactory = func(cfg tunDialerConfig) tunNodeDialer {
+	tunNodeDialFactory = func(cfg exitdial.DialerConfig) exitdial.NodeDialer {
 		return stubTunNodeDialer{}
 	}
 	t.Cleanup(func() {
@@ -135,8 +137,8 @@ func TestTunAPILifecycle(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = tunStop(id) })
 
-	if len(*seenCfgs) != 1 || (*seenCfgs)[0].socketControl == nil {
-		t.Fatalf("expected SocketControl to be wired into tunDialerConfig, got %d cfgs", len(*seenCfgs))
+	if len(*seenCfgs) != 1 || (*seenCfgs)[0].SocketControl == nil {
+		t.Fatalf("expected SocketControl to be wired into exitdial.DialerConfig, got %d cfgs", len(*seenCfgs))
 	}
 
 	// Status snapshot.
@@ -188,14 +190,14 @@ func TestTunAPILifecycle(t *testing.T) {
 		t.Fatalf("tunSetDefaultInterface(7) = %v, want ok:true", got)
 	}
 	inst := lookupTUN(id)
-	if inst == nil || inst.binder.InterfaceIndex() != 7 {
-		t.Fatalf("binder interface index = %d, want 7", inst.binder.InterfaceIndex())
+	if inst == nil || inst.InterfaceIndex() != 7 {
+		t.Fatalf("binder interface index = %d, want 7", inst.InterfaceIndex())
 	}
 	if got := decodeReply(t, tunSetDefaultInterface(id, 12)); got["ok"] != true {
 		t.Fatalf("tunSetDefaultInterface(12) = %v, want ok:true", got)
 	}
-	if inst.binder.InterfaceIndex() != 12 {
-		t.Fatalf("binder interface index = %d, want 12", inst.binder.InterfaceIndex())
+	if inst.InterfaceIndex() != 12 {
+		t.Fatalf("binder interface index = %d, want 12", inst.InterfaceIndex())
 	}
 
 	// Exit selection: unknown node fails, known node succeeds.
@@ -387,15 +389,15 @@ func TestTunProtectCallbackDispatchOrder(t *testing.T) {
 		calledFD = fd
 		return sentinelErr
 	})
-	if err := inst.protectFD(42); !errors.Is(err, sentinelErr) || calledFD != 42 {
-		t.Fatalf("protectFD(42) with custom callback: err=%v fd=%d, want sentinelErr and 42", err, calledFD)
+	if err := inst.ProtectFD(42); !errors.Is(err, sentinelErr) || calledFD != 42 {
+		t.Fatalf("ProtectFD(42) with custom callback: err=%v fd=%d, want sentinelErr and 42", err, calledFD)
 	}
 
 	// Clearing custom callback falls back to InterfaceBinder (no-op when ifIndex == 0).
 	calledFD = 0
 	setTunProtectCallback(nil)
-	if err := inst.protectFD(43); err != nil {
-		t.Fatalf("protectFD(43) without custom callback (ifIndex=0): %v, want nil", err)
+	if err := inst.ProtectFD(43); err != nil {
+		t.Fatalf("ProtectFD(43) without custom callback (ifIndex=0): %v, want nil", err)
 	}
 	if calledFD != 0 {
 		t.Fatalf("custom callback should not be invoked after clearing, got fd=%d", calledFD)
@@ -463,5 +465,107 @@ func TestTunAPIDebugLogging(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("debug.log missing %q\nfull log:\n%s", want, got)
 		}
+	}
+}
+
+type blockingTunNodeDialer struct {
+	started chan struct{}
+	errCh   chan error
+}
+
+func (b *blockingTunNodeDialer) Dial(ctx context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
+	b.started <- struct{}{}
+	<-ctx.Done()
+	b.errCh <- ctx.Err()
+	return nil, nil, ctx.Err()
+}
+
+// TestTunSetDefaultInterfaceDoesNotStallBehindInFlightNodeDial verifies that an
+// interface switch (roam) cancels an in-flight node dial immediately and resets
+// exitClient without blocking for the 15s node dial timeout.
+func TestTunSetDefaultInterfaceDoesNotStallBehindInFlightNodeDial(t *testing.T) {
+	bd := &blockingTunNodeDialer{
+		started: make(chan struct{}, 1),
+		errCh:   make(chan error, 1),
+	}
+
+	origOpen := openTUNFromFD
+	origCloseFD := closeOwnedTUNFD
+	origExit := tunExitDialFactory
+	origNode := tunNodeDialFactory
+	openTUNFromFD = func(fd, mtu int) (wgtun.Device, error) { return newMockTUNDevice(mtu), nil }
+	closeOwnedTUNFD = func(int) {}
+	tunExitDialFactory = func(exitdial.DialerConfig) exit.DialFunc {
+		return func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
+		}
+	}
+	tunNodeDialFactory = func(exitdial.DialerConfig) exitdial.NodeDialer { return bd }
+	t.Cleanup(func() {
+		openTUNFromFD = origOpen
+		closeOwnedTUNFD = origCloseFD
+		tunExitDialFactory = origExit
+		tunNodeDialFactory = origNode
+		setTunProtectCallback(nil)
+	})
+
+	key, hostKey := testKeyPEM(t)
+	nodes := `[{"name":"tokyo-vps","host_key":"` + hostKey + `"},{"name":"laptop","host_key":"` + hostKey + `"}]`
+
+	start := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "tokyo-vps", "all", ""))
+	id, _ := start["id"].(string)
+	if id == "" {
+		t.Fatalf("tunStart failed: %v", start)
+	}
+	t.Cleanup(func() { _ = tunStop(id) })
+
+	// Bind initial interface (0 -> 7, no reset).
+	if got := decodeReply(t, tunSetDefaultInterface(id, 7)); got["ok"] != true {
+		t.Fatalf("tunSetDefaultInterface(7) = %v, want ok:true", got)
+	}
+
+	// Start an in-flight node dial that would otherwise block for 15s.
+	sess := lookupTUN(id)
+	dialDone := make(chan error, 1)
+	go func() {
+		_, err := sess.DialNode(context.Background(), "laptop", 8080)
+		dialDone <- err
+	}()
+	select {
+	case <-bd.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight node dial did not start within 2s")
+	}
+
+	// Trigger interface switch (7 -> 15): must return promptly, cancel the
+	// in-flight node dial, and reset exitClient.
+	roamStart := time.Now()
+	if got := decodeReply(t, tunSetDefaultInterface(id, 15)); got["ok"] != true {
+		t.Fatalf("tunSetDefaultInterface(15) = %v, want ok:true", got)
+	}
+	if elapsed := time.Since(roamStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("tunSetDefaultInterface blocked for %v behind in-flight node dial, want <500ms", elapsed)
+	}
+
+	// exitClient must have been reset immediately (status=idle, node retained).
+	if st := decodeReply(t, tunStatus(id)); st["node"] != "tokyo-vps" || st["status"] != "idle" {
+		t.Fatalf("tunStatus after roam = %v, want node:'tokyo-vps' status:'idle'", st)
+	}
+
+	select {
+	case err := <-dialDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("in-flight DialNode err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight DialNode did not unblock promptly after roam")
+	}
+	select {
+	case err := <-bd.errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("blockingTunNodeDialer saw err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blockingTunNodeDialer did not observe cancellation")
 	}
 }

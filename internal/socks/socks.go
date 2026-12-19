@@ -39,6 +39,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/device"
+	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/httprewrite"
@@ -82,11 +83,8 @@ const (
 )
 
 // nodeDialTimeout bounds a single .tunn node dial (transport setup + inner SSH
-// handshake). The dial runs while nodeState.mu is held so a burst of requests
-// opens at most one pooled SSH client per node; bounding it prevents a
-// black-holed network path from wedging every subsequent request for that node
-// as well as UpdateNodes/Close. Package var so tests can shorten it.
-var nodeDialTimeout = 15 * time.Second
+// handshake) and SSH channel open. Package var so tests can shorten it.
+var nodeDialTimeout = exitdial.DefaultNodeDialTimeout
 
 // errClosed is returned by Reset after Close: the server is gone, so there is
 // nothing left to re-listen for.
@@ -95,10 +93,7 @@ var errClosed = errors.New("socks: server is closed")
 // NodeEntry names one room node and pins its inner SSH host key (an
 // authorized_keys line). HostKey is required: a node without a pinned key is
 // not routed, since the relay's answer alone must not decide who the node is.
-type NodeEntry struct {
-	Name    string `json:"name"`
-	HostKey string `json:"host_key"`
-}
+type NodeEntry = exitdial.NodeEntry
 
 // Dialer reaches one node's inner sshd. Dial returns a connected SSH client
 // plus a release func that tears down the dialer's own machinery (the
@@ -108,9 +103,7 @@ type NodeEntry struct {
 // It is a seam: production uses the `tunn dial` engine, while a test injects a
 // fake so the package's behaviour can be exercised with no relay and no
 // network.
-type Dialer interface {
-	Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (client *ssh.Client, release func(), err error)
-}
+type Dialer = exitdial.NodeDialer
 
 // Config configures one SOCKS5 proxy.
 type Config struct {
@@ -146,6 +139,7 @@ type Server struct {
 	user       string
 	pass       string
 	dialer     Dialer
+	nodePool   *exitdial.NodePool
 	exitClient *exit.Client
 	exitRouter *exitroute.Router
 	directDial func(network, address string, timeout time.Duration) (net.Conn, error)
@@ -158,7 +152,6 @@ type Server struct {
 	log   io.Writer
 
 	mu           sync.Mutex
-	nodes        map[string]*nodeState
 	conns        map[net.Conn]*activeConn
 	rewriteHosts map[string]struct{}
 }
@@ -230,11 +223,15 @@ func Start(cfg Config) (*Server, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		ln: ln, user: user, pass: pass, dialer: d,
+		nodePool: exitdial.NewNodePool(exitdial.NodePoolConfig{
+			Dialer:      d,
+			DialTimeout: func() time.Duration { return nodeDialTimeout },
+		}),
 		exitClient: exit.NewClient(exit.ClientConfig{Dial: exitDial, Log: logw}),
 		exitRouter: exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
 		directDial: net.DialTimeout,
 		ctx:        ctx, cancel: cancel, log: logw,
-		nodes: map[string]*nodeState{}, conns: map[net.Conn]*activeConn{},
+		conns:        map[net.Conn]*activeConn{},
 		rewriteHosts: map[string]struct{}{},
 	}
 	s.UpdateNodes(cfg.Nodes)
@@ -258,41 +255,11 @@ func (s *Server) Username() string { return s.user }
 func (s *Server) Password() string { return s.pass }
 
 // UpdateNodes replaces the node map atomically. A node that is removed, or
-// whose host key changed, has its pooled SSH client closed at once; a node that
-// keeps its host key keeps its pool.
+// whose host key changed, has its pooled SSH client closed and any in-flight
+// dial cancelled at once; a node that keeps its host key keeps its pool.
 func (s *Server) UpdateNodes(nodes []NodeEntry) {
-	next := make(map[string]*nodeState, len(nodes))
-	s.mu.Lock()
-	prev := s.nodes
-	for _, e := range nodes {
-		key := nodeKey(e.Name)
-		if key == "" {
-			continue
-		}
-		if old := prev[key]; old != nil && old.hostKey == e.HostKey {
-			next[key] = old
-			continue
-		}
-		next[key] = newNodeState(e)
-	}
-	s.nodes = next
-	s.mu.Unlock()
-	// Close the pool of every node that did not survive the update.
-	for key, old := range prev {
-		if next[key] != old {
-			old.close()
-		}
-	}
-	// If the currently selected exit node was removed, lost its pinned host
-	// key, or rotated its host key, clear the exit selection.
-	if s.exitClient != nil {
-		if sel := s.exitClient.SelectedNode(); sel.Name != "" {
-			ns := next[nodeKey(sel.Name)]
-			if ns == nil || ns.pub == nil || strings.TrimSpace(ns.hostKey) == "" || ns.hostKey != sel.HostKey {
-				s.exitClient.ClearIfSelected(sel)
-			}
-		}
-	}
+	s.nodePool.UpdateNodes(nodes)
+	s.nodePool.SyncExit(s.exitClient)
 }
 
 // SetExit selects (or clears, when nodeName is empty) the exit node used for
@@ -308,18 +275,16 @@ func (s *Server) SetExit(ctx context.Context, nodeName string) (exit.Status, err
 	if trimmed == "" {
 		return s.exitClient.Select(ctx, exit.ExitNode{})
 	}
-	s.mu.Lock()
-	ns := s.nodes[nodeKey(trimmed)]
-	s.mu.Unlock()
-	if ns == nil {
+	entry, pub, ok := s.nodePool.Lookup(trimmed)
+	if !ok {
 		return s.exitClient.Status(), fmt.Errorf("socks: unknown exit node %q", trimmed)
 	}
-	if ns.pub == nil || strings.TrimSpace(ns.hostKey) == "" {
-		return s.exitClient.Status(), fmt.Errorf("socks: exit node %q has no pinned host key", ns.entry.Name)
+	if pub == nil || strings.TrimSpace(entry.HostKey) == "" {
+		return s.exitClient.Status(), fmt.Errorf("socks: exit node %q has no pinned host key", entry.Name)
 	}
 	target := exit.ExitNode{
-		Name:    ns.entry.Name,
-		HostKey: ns.hostKey,
+		Name:    entry.Name,
+		HostKey: entry.HostKey,
 	}
 	return s.exitClient.SelectOrClear(ctx, target)
 }
@@ -439,18 +404,12 @@ func (s *Server) registerConnOrigin(c net.Conn, host, port string, remote io.Clo
 // an error after Close, so it never leaks a listener nothing would close.
 func (s *Server) Reset() (string, error) {
 	s.mu.Lock()
-	states := make([]*nodeState, 0, len(s.nodes))
-	for _, ns := range s.nodes {
-		states = append(states, ns)
-	}
 	conns := make([]net.Conn, 0, len(s.conns))
 	for c := range s.conns {
 		conns = append(conns, c)
 	}
 	s.mu.Unlock()
-	for _, ns := range states {
-		ns.close()
-	}
+	s.nodePool.Reset()
 	for _, c := range conns {
 		_ = c.Close()
 	}
@@ -491,18 +450,12 @@ func (s *Server) Close() error {
 	s.lnMu.Unlock()
 	err := ln.Close()
 	s.mu.Lock()
-	states := make([]*nodeState, 0, len(s.nodes))
-	for _, ns := range s.nodes {
-		states = append(states, ns)
-	}
 	conns := make([]net.Conn, 0, len(s.conns))
 	for c := range s.conns {
 		conns = append(conns, c)
 	}
 	s.mu.Unlock()
-	for _, ns := range states {
-		ns.close()
-	}
+	s.nodePool.Close()
 	for _, c := range conns {
 		_ = c.Close()
 	}
@@ -828,67 +781,16 @@ func (s *Server) open(req request) (io.ReadWriteCloser, error) {
 // evicted and dialed once more, so a connection the network dropped while the
 // app was backgrounded heals on the next request.
 func (s *Server) openNode(name, port string) (io.ReadWriteCloser, error) {
-	s.mu.Lock()
-	ns := s.nodes[nodeKey(name)]
-	s.mu.Unlock()
-	if ns == nil {
-		return nil, &socksError{code: repHostUnreachable, msg: "unknown node " + name}
+	conn, err := s.nodePool.DialNode(s.ctx, name, port)
+	if err == nil {
+		return conn, nil
 	}
-	if ns.pub == nil {
-		return nil, &socksError{code: repHostUnreachable, msg: "node " + name + " has no pinned host key"}
+	code := byte(repHostUnreachable)
+	var ne *exitdial.NodeError
+	if errors.As(err, &ne) && ne.Kind == exitdial.NodeErrChannel {
+		code = repConnectionRefused
 	}
-
-	// Fast path: a pooled client is normally live, and opening a channel on it
-	// is concurrent, so parallel browser streams to one node do not serialize.
-	if cl := ns.current(); cl != nil {
-		if ch, err := dialChannel(cl, port); err == nil {
-			return ch, nil
-		}
-		ns.drop(cl)
-	}
-
-	// Slow path: dial (or redial) this node's one client, serialized on the
-	// node so a burst of requests opens exactly one connection.
-	ns.mu.Lock()
-	defer ns.mu.Unlock()
-	if cl := ns.client; cl != nil {
-		if ch, err := dialChannel(cl, port); err == nil {
-			return ch, nil
-		}
-		ns.evictLocked()
-	}
-	dctx, cancel := context.WithTimeout(s.ctx, nodeDialTimeout)
-	defer cancel()
-	cl, release, err := s.dialer.Dial(dctx, ns.entry.Name, ns.pub)
-	if err != nil {
-		return nil, &socksError{code: repHostUnreachable, msg: "node " + name + ": " + err.Error()}
-	}
-	// A concurrent UpdateNodes may have replaced the node while we dialed.
-	s.mu.Lock()
-	cur := s.nodes[nodeKey(name)]
-	s.mu.Unlock()
-	if cur != ns {
-		release()
-		_ = cl.Close()
-		return nil, &socksError{code: repHostUnreachable, msg: "node " + name + " changed while dialing"}
-	}
-	ns.client, ns.release = cl, release
-	ch, err := dialChannel(cl, port)
-	if err != nil {
-		ns.evictLocked()
-		return nil, &socksError{
-			code: repConnectionRefused,
-			msg:  "node " + name + " port " + port + ": " + err.Error(),
-		}
-	}
-	return ch, nil
-}
-
-// dialChannel opens the node-side byte stream: a direct-tcpip channel to the
-// node's own loopback, which its sshd dials. `client.Dial` is the ssh client's
-// wrapper for exactly that channel type.
-func dialChannel(cl *ssh.Client, port string) (io.ReadWriteCloser, error) {
-	return cl.Dial("tcp", net.JoinHostPort("127.0.0.1", port))
+	return nil, &socksError{code: code, msg: err.Error()}
 }
 
 // writeReply writes a SOCKS5 reply with the conventional 0.0.0.0:0 bound
@@ -918,63 +820,6 @@ func replyCode(err error) byte {
 	return repConnectionRefused
 }
 
-// nodeState is one known node and its pooled client. Server.mu guards the map;
-// nodeState.mu guards the pool entry and serializes dials for this node, so a
-// burst of requests opens one connection.
-type nodeState struct {
-	entry   NodeEntry
-	hostKey string
-	pub     ssh.PublicKey
-
-	mu      sync.Mutex
-	client  *ssh.Client
-	release func()
-}
-
-func newNodeState(e NodeEntry) *nodeState {
-	ns := &nodeState{entry: e, hostKey: e.HostKey}
-	if pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(e.HostKey)); err == nil {
-		ns.pub = pub
-	}
-	return ns
-}
-
-// current returns the pooled client, if any.
-func (ns *nodeState) current() *ssh.Client {
-	ns.mu.Lock()
-	defer ns.mu.Unlock()
-	return ns.client
-}
-
-// drop closes the pooled client if it is still the one the caller used (a
-// concurrent redial may already have replaced it).
-func (ns *nodeState) drop(cl *ssh.Client) {
-	ns.mu.Lock()
-	defer ns.mu.Unlock()
-	if ns.client == cl {
-		ns.evictLocked()
-	}
-}
-
-// evictLocked tears down the pooled client. The caller holds ns.mu.
-func (ns *nodeState) evictLocked() {
-	cl, release := ns.client, ns.release
-	ns.client, ns.release = nil, nil
-	if release != nil {
-		release()
-	}
-	if cl != nil {
-		_ = cl.Close()
-	}
-}
-
-// close tears down the pooled client, whatever its state.
-func (ns *nodeState) close() {
-	ns.mu.Lock()
-	defer ns.mu.Unlock()
-	ns.evictLocked()
-}
-
 // tunnNode reports whether host addresses a room node, and returns its name.
 // Only a valid single-label "laptop.tunn" form routes: bare ".tunn",
 // multi-label "a.b.tunn", and invalid labels are rejected.
@@ -987,11 +832,6 @@ func tunnNode(host string) (string, bool) {
 		return "", false
 	}
 	return name, true
-}
-
-// nodeKey is the map key one node name is stored under.
-func nodeKey(name string) string {
-	return strings.ToLower(strings.TrimRight(strings.TrimSpace(name), "."))
 }
 
 // sshUser is the ssh user for both hops: the relay auths by key, and a node's

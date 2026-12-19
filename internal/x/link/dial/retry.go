@@ -20,17 +20,26 @@ var defaultColdStartBackoff = []time.Duration{
 	time.Second,
 }
 
+// ErrNoDirectPath is matched by errors.Is when a transport race finishes
+// without any candidate path answering (e.g. direct / direct-wan UDP is
+// blocked).
+var ErrNoDirectPath = errors.New("no path")
+
 // noPathError is returned by a transport race when no candidate answered and
 // the relay failed without a specific message of its own (e.g. a bare EOF or a
-// silently timed-out connect). Keeping it typed lets the cold-start retry loop
-// recognize it as a transport failure without string matching while preserving
-// the exact user-visible error text.
+// silently timed-out connect). Keeping it typed lets callers and the cold-start
+// retry loop recognize it via errors.Is(err, ErrNoDirectPath) without string
+// matching while preserving the exact user-visible error text.
 type noPathError struct {
 	target string
 }
 
 func (e *noPathError) Error() string {
 	return fmt.Sprintf("tunn.sh: no path to %s (no candidate answered and the relay failed)", e.target)
+}
+
+func (e *noPathError) Is(target error) bool {
+	return target == ErrNoDirectPath
 }
 
 func (r *runner) coldStartBackoff() []time.Duration {
