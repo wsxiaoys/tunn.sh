@@ -16,8 +16,13 @@ scope and phases, and is removed once shipped (git history keeps the record).
   standard `HTTP_PROXY` / `HTTPS_PROXY` (`HTTP CONNECT` + Basic auth) is supported
   on `ssh443`, while corporate NTLM/Kerberos/SOCKS5 proxy auth remains low ROI
   for target users relative to its edge-case surface.
-- **TUN / userspace netstack / L3 routing / eBPF interception** — violates the
-  zero-root, no-`/dev/net/tun`, single-static-binary contract.
+- **Desktop CLI/node TUN / userspace netstack / L3 routing / eBPF interception** —
+  violates `cmd/tunn`'s zero-root, no-`/dev/net/tun`, single-static-binary
+  contract (enforced by `deps_test.go`, which forbids `cmd/tunn` and
+  `cmd/tunn.sh` from linking `internal/tun`, `gvisor`, or `wireguard-go`).
+  Mobile System VPN (`internal/tun`, using gVisor userspace netstack over the
+  OS-provided `NEPacketTunnelProvider` / `VpnService` tunnel fd) has shipped
+  for iOS and Android via `cmd/libtunn`.
 - **UPnP IGD / NAT-PMP / PCP port mapping** — low ROI: residential networks
   that fail STUN are overwhelmingly behind carrier CGNAT (where router port
   mapping still yields a private/100.64 address), while public-IP routers are
@@ -263,7 +268,7 @@ Related: `internal/server/drain.go`, `internal/interedge/interedge.go`,
 
 Deferred items from the December 2026 codebase-wide technical debt review — worth doing on demand, not urgent:
 
-- **Split remaining large Go packages & Flutter files on demand**: On the Go side, `internal/muxer`, `internal/dial`, `internal/node`, `internal/server`, and `internal/push` have been split/decomposed; the only remaining >1k-LOC non-test/non-generated Go files are `internal/resume/session.go` (1,103 LOC) and `internal/stun/conn.go` (1,059 LOC). On the Flutter side, `app_palette.dart`, `app_shell.dart`, `browser_page.dart`, `theme_sheet.dart`, `terminal_video_player.dart`, `room_info_page.dart`, `terminal_floating_dock.dart`, `terminal_dev_preview_overlay.dart`, and `inbox_page.dart` have been split/decomposed; remaining >1k-LOC non-generated Dart files are `terminal_file_viewer.dart` (1,160 LOC), `terminal_page.dart` (1,151 LOC), `feedback_sheet.dart` (1,052 LOC), `viewport_render_object.dart` (1,023 LOC), and `terminal_inline_comments.dart` (1,008 LOC).
+- **Split remaining large Go packages & Flutter files on demand**: On the Go side, `internal/muxer`, `internal/x/link/dial`, `internal/node`, `internal/server`, and `internal/push` have been split/decomposed; remaining >1k-LOC non-test/non-generated Go files include `internal/x/link/internal/resume/session.go` and `internal/x/stun/conn.go`. On the Flutter side, `app_palette.dart`, `app_shell.dart`, `browser_page.dart`, `theme_sheet.dart`, `terminal_video_player.dart`, `room_info_page.dart`, `terminal_floating_dock.dart`, `terminal_dev_preview_overlay.dart`, and `inbox_page.dart` have been split/decomposed; remaining >1k-LOC non-generated Dart files include `terminal_file_viewer.dart`, `terminal_page.dart`, `feedback_sheet.dart`, `viewport_render_object.dart`, and `terminal_inline_comments.dart`.
 - **Third-party fork hygiene & build scripts**: Document/upstream `dartssh2_conduit` fork deltas, and remove the private `markdown_engine_flutter/src/built_in_mermaid.dart` import when exported upstream.
 - **Flutter `material_ui` migration**: Migrate `package:flutter/material.dart` imports to `package:material_ui/material_ui.dart` once the ecosystem stabilizes.
 
@@ -341,8 +346,8 @@ worth.
   needs a fork of the package or vendoring it (~20k lines); `//go:linkname` is
   blocked by Go 1.23+ `-checklinkname` and is unreviewable anyway.
 - **The granting edge races it anyway.** On revocation the edge closes the
-  caller's channel first — `internal/server/server.go:689`
-  (`go func(){ ch.Close(); stream.Close() }()`). Edge and node react to the same
+  caller's channel and stream directly in `internal/server/`. Edge and node
+  react to the same
   `room.changed` in different processes, so the node's packet cannot reliably
   reach the client first; a reliable reason needs the edge changed too, beyond a
   node-only scope.

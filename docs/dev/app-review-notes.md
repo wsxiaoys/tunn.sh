@@ -7,20 +7,34 @@ are checked against the app's own demo command table
 bundled demo tree (`flutter/lib/features/sftp/data/demo_sftp_session.dart`), so
 the steps name only commands and files the demo implements.
 
-## Not a VPN
+## Optional System VPN (NEPacketTunnelProvider)
 
-This app is not a VPN. It does not use NetworkExtension, has no Packet Tunnel
-Provider, does not create or manage a VPN configuration or profile, and does not
-route device traffic through a tunnel. It opens ordinary SSH connections (with
-SFTP transfers and loopback HTTP forwards carried inside them) to servers the
-user explicitly configures and runs the tunn.sh agent on.
+The app's primary function is an SSH client (terminal, SFTP file browser, and
+in-app loopback web preview) for machines the user owns and runs the tunn.sh
+agent on.
 
-No user information is collected via VPN functionality, because the app has no
-VPN functionality: no VPN data is collected or used, and none is shared with any
-third party. There are no third-party analytics or tracking SDKs. Session
-traffic is SSH-encrypted end to end between the device and the user's machines;
-the relay only forwards ciphertext it cannot read. No account is needed and no
-personal data is collected by the developer.
+In addition, the app includes an **optional, user-initiated** System VPN (Exit
+Node) mode implemented via an `NEPacketTunnelProvider` extension
+(`PacketTunnel`). The VPN profile is **never** installed or activated
+automatically on launch, during pairing, or on the demo path. It is only
+installed and enabled if the user pairs a room and explicitly toggles **System
+VPN** in the app's Network settings.
+
+When enabled by the user:
+
+- The tunnel routes device traffic (excluding local/private LAN ranges) through
+  an in-process userspace network stack and forwards it end-to-end encrypted
+  over QUIC directly to the user's own chosen room node, authenticated with the
+  device's Ed25519 SSH key and pinned to the node's Ed25519 host key.
+- There is no developer-operated VPN server or exit infrastructure: traffic
+  exits only through the user's own machine.
+- **Zero data collection or logging:** No VPN or session traffic is logged,
+  inspected, collected, or shared with any third party. There are no
+  third-party analytics or tracking SDKs. Session traffic is encrypted end to
+  end between the device and the user's machines; the room relay only forwards
+  opaque ciphertext it cannot read (and Exit Node traffic connects directly to
+  the user's node without traversing the relay). No account is needed and no
+  personal data is collected by the developer.
 
 ## About tunn.sh
 
@@ -70,9 +84,13 @@ appears on the demo path.
 
 ### Permissions and why they exist
 
-Camera: only when the user taps **Scan QR** to pair a room. Photo library: only
-to choose files to upload over SFTP. Notifications: only after a room is paired,
-for agent alerts. None of these is needed for the demo.
+Camera: only when the user taps **Scan QR** to pair a room (or captures a file
+to upload over SFTP). Photo library: only to choose files to upload over SFTP.
+Local Network: only after pairing a room, for direct LAN QUIC connections to the
+user's machines. Notifications: only after a room is paired, for agent alerts.
+VPN configuration (`NEPacketTunnelProvider`): only if the user explicitly
+toggles **System VPN** in Network settings after pairing a room. None of these
+is needed for the demo.
 
 ## The real product, and why it cannot be exercised from review
 
@@ -84,18 +102,21 @@ above is the substitute.
 
 ### The browser tab and the ATS exception
 
-The app's Browser opens `http://127.0.0.1:<port>`: a loopback address served
-*by the app itself*, forwarding through its own SSH connection to the user's
-machine. Because a web view loads that plain-HTTP loopback origin, the app sets
-`NSAllowsArbitraryLoadsInWebContent` in `flutter/ios/Runner/Info.plist`. The
-exception is scoped to web content and is required for local-forward browsing;
-no other cleartext traffic is allowed, and no remote HTTP origin is loaded.
+The app's Browser (`WKWebView`) opens plain-HTTP developer services running on
+the user's own machines (`http://<node>.tunn:<port>`, forwarded over SSH through
+an in-app loopback SOCKS5 proxy or the optional System VPN) as well as
+user-entered web URLs. Because `WKWebView` must load plain-HTTP developer
+origins and arbitrary user-entered URLs, the app sets
+`NSAllowsArbitraryLoadsInWebContent` in `flutter/ios/Runner/Info.plist`. That
+exception is scoped strictly to `WKWebView` web content while standard ATS
+remains enforced for all native app networking.
 
 ### Encryption
 
 `flutter/ios/Runner/Info.plist` sets `ITSAppUsesNonExemptEncryption` to
-`false`: the app uses SSH (a standard, exempt protocol) and the platform's own
-crypto, and it implements no proprietary or non-exempt cryptography of its own.
+`false`: the app uses standard, exempt protocols (SSH and TLS 1.3 over QUIC)
+and the platform's own crypto, and it implements no proprietary or non-exempt
+cryptography of its own.
 
 ## Build flag
 
