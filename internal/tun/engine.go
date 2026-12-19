@@ -51,6 +51,11 @@ type Engine struct {
 	stack  *stack.Stack
 	tcpSem chan struct{}
 	udpSem chan struct{}
+	dnsSem chan struct{}
+
+	udpMu             sync.Mutex
+	directUDPSessions map[directUDPKey]*directUDPSession
+	exitUDPSessions   map[exitUDPKey]*exitUDPSession
 
 	logMu             sync.Mutex
 	lastTCPLimitLogNS atomic.Int64
@@ -111,17 +116,20 @@ func Start(cfg Config) (*Engine, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
-		cfg:          cfg,
-		router:       cfg.Router,
-		fakeIPs:      fakeIPs,
-		realIPs:      realIPs,
-		bypassIPs:    make(map[netip.Addr]struct{}),
-		rewriteHosts: make(map[string]struct{}),
-		nodeConns:    make(map[*trackedNodeConn]struct{}),
-		tcpSem:       make(chan struct{}, cfg.MaxInFlightTCP),
-		udpSem:       make(chan struct{}, cfg.MaxInFlightUDP),
-		ctx:          ctx,
-		cancel:       cancel,
+		cfg:               cfg,
+		router:            cfg.Router,
+		fakeIPs:           fakeIPs,
+		realIPs:           realIPs,
+		bypassIPs:         make(map[netip.Addr]struct{}),
+		rewriteHosts:      make(map[string]struct{}),
+		nodeConns:         make(map[*trackedNodeConn]struct{}),
+		tcpSem:            make(chan struct{}, cfg.MaxInFlightTCP),
+		udpSem:            make(chan struct{}, cfg.MaxInFlightUDP),
+		dnsSem:            make(chan struct{}, defaultMaxInFlightDNS),
+		directUDPSessions: make(map[directUDPKey]*directUDPSession),
+		exitUDPSessions:   make(map[exitUDPKey]*exitUDPSession),
+		ctx:               ctx,
+		cancel:            cancel,
 	}
 	e.dns = &dnsHandler{
 		router:      e.router,
