@@ -457,30 +457,30 @@ class _NodeCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final online = node.online;
-    final sleeping = node.wakeable && !online;
-    final tappable = online || sleeping;
+    final status = node.status;
+    final tappable =
+        status == NodeStatus.online || status == NodeStatus.sleeping;
+    final statusSubtitle = switch (status) {
+      NodeStatus.online => node.platform.isEmpty ? 'online' : node.platform,
+      NodeStatus.sleeping => 'sleeps · wakes on connect',
+      NodeStatus.offline => 'offline',
+    };
     return Opacity(
       opacity: tappable ? 1.0 : 0.55,
       child: TunnListRow(
         onTap: tappable ? onOpenTerminal : null,
-        leading: _NodeStatusIndicator(online: online, wakeable: node.wakeable),
+        leading: _NodeStatusIndicator(status: status),
         title: node.name,
         subtitle: [
-          if (online)
-            (node.platform.isEmpty ? 'online' : node.platform)
-          else if (sleeping)
-            'sleeps · wakes on connect'
-          else
-            'offline',
+          statusSubtitle,
           if (node.note.isNotEmpty) node.note,
         ].join(' · '),
         subtitleMaxLines: 2,
-        // A tappable node (online or sleeping wakeable) reads as a disclosure
-        // row; online nodes also expose a direct 🌐 port launcher so HTTP
-        // services are 1 tap away without opening a terminal first.
+        // A tappable node (online or sleeping) reads as a disclosure row;
+        // online nodes also expose a direct 🌐 port launcher so HTTP services
+        // are 1 tap away without opening a terminal first.
         trailing: [
-          if (online && onOpenNodeWeb != null)
+          if (status == NodeStatus.online && onOpenNodeWeb != null)
             TunnRowAction(
               key: ValueKey('room-node-web:${node.name}'),
               tooltip: 'Open web service on ${node.name}',
@@ -550,13 +550,12 @@ List<_AgentEntry> _allAgents(RoomInfo room) {
 }
 
 /// The node card's leading well: the same machine glyph as Browser Home's
-/// node rows, with a status dot at its corner — green online, amber sleeping
-/// (offline but wakeable on connect), gray offline.
+/// node rows, with a status dot at its corner — green online, amber sleeping,
+/// gray offline.
 class _NodeStatusIndicator extends StatelessWidget {
-  const _NodeStatusIndicator({required this.online, this.wakeable = false});
+  const _NodeStatusIndicator({required this.status});
 
-  final bool online;
-  final bool wakeable;
+  final NodeStatus status;
 
   static const Color _online = Color(0xFF22C55E);
   static const Color _sleeping = Color(0xFFF59E0B);
@@ -564,9 +563,11 @@ class _NodeStatusIndicator extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    final dotColor = online
-        ? _online
-        : (wakeable ? _sleeping : colorScheme.outline);
+    final dotColor = switch (status) {
+      NodeStatus.online => _online,
+      NodeStatus.sleeping => _sleeping,
+      NodeStatus.offline => colorScheme.outline,
+    };
     return SizedBox.square(
       dimension: 36,
       child: Stack(

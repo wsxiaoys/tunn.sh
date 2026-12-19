@@ -11,21 +11,18 @@
         "nodes": [
           {
             "name": "build-box",
-            "online": false,
-            "wakeable": false,
+            "status": "offline",
             "note": ""
           },
           {
             "name": "legacy-box",
-            "online": true,
-            "wakeable": false,
+            "status": "online",
             "platform": "darwin/arm64",
             "note": "plain shell"
           },
           {
             "name": "workstation-a",
-            "online": true,
-            "wakeable": false,
+            "status": "online",
             "platform": "linux/amd64",
             "note": "primary dev box",
             "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X",
@@ -66,8 +63,7 @@
         "nodes": [
           {
             "name": "workstation-a",
-            "online": true,
-            "wakeable": false,
+            "status": "online",
             "platform": "linux/amd64",
             "note": "",
             "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X",
@@ -92,8 +88,7 @@
         "nodes": [
           {
             "name": "edge-node",
-            "online": false,
-            "wakeable": false,
+            "status": "offline",
             "note": "standby edge"
           }
         ]
@@ -108,38 +103,34 @@
         "nodes": [
           {
             "name": "sandbox",
-            "online": true,
-            "wakeable": false,
+            "status": "online",
             "platform": "linux/amd64",
             "note": "isolated runner",
             "restricted": true
           },
           {
             "name": "worker",
-            "online": false,
-            "wakeable": false,
+            "status": "offline",
             "note": ""
           }
         ]
       }
     },
     {
-      "name": "sleeping_wakeable_node",
-      "description": "Room with an offline upstream-backed wakeable node (wakeable: true) and an offline plain node (wakeable: false)",
+      "name": "sleeping_node",
+      "description": "Room with a sleeping upstream-backed node (status: sleeping) and an offline plain node (status: offline)",
       "wire": {
         "room": "calm-otter-42",
         "self": "dev",
         "nodes": [
           {
             "name": "sb-a1b2",
-            "online": false,
-            "wakeable": true,
+            "status": "sleeping",
             "note": "on-demand sandbox"
           },
           {
             "name": "worker",
-            "online": false,
-            "wakeable": false,
+            "status": "offline",
             "note": ""
           }
         ]
@@ -177,7 +168,7 @@
             },
             "name": "workstation-a",
             "note": "legacy fields",
-            "online": true
+            "status": "online"
           },
           {
             "host_key": [
@@ -185,11 +176,11 @@
             ],
             "name": 123,
             "note": false,
-            "online": "true",
             "platform": 456,
             "shell": {
               "cmd": "herdr"
-            }
+            },
+            "status": 999
           }
         ],
         "relay_host_key": 99,

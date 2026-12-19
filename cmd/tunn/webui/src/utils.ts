@@ -55,11 +55,11 @@ export function exitStatusVariant(status: string): PillVariant {
 
 export function formatExitNodeOption(n: {
   name: string;
-  online: boolean;
+  status: string;
   nat?: string;
 }): string {
   const parts: string[] = [];
-  parts.push(n.online ? "online" : "offline");
+  parts.push(n.status || "offline");
   if (n.nat && n.nat.toLowerCase() === "symmetric") {
     parts.push("symmetric NAT");
   }

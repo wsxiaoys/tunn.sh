@@ -444,7 +444,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'laptop',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'p-blk',

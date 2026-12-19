@@ -14,14 +14,14 @@ void main() {
   const roomNodes = <RoomNode>[
     RoomNode(
       name: 'tokyo-vps',
-      online: true,
+      status: NodeStatus.online,
       relay: true,
       nat: 'full-cone',
       hostKey: 'ssh-ed25519 TOKYO',
     ),
     RoomNode(
       name: 'frankfurt-01',
-      online: true,
+      status: NodeStatus.online,
       relay: true,
       nat: 'cone',
       hostKey: 'ssh-ed25519 FRANKFURT',

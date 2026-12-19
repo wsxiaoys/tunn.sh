@@ -239,7 +239,7 @@ void main() {
             info: const RoomInfo(
               room: 'ab12',
               self: 'meng',
-              nodes: [RoomNode(name: 'laptop', online: true)],
+              nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
             ),
           ),
         );

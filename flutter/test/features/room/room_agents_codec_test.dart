@@ -105,7 +105,7 @@ void main() {
           'nodes': [
             {
               'name': 'workstation-a',
-              'online': true,
+              'status': 'online',
               'host_key': hostKeyLine,
             },
           ],
@@ -379,13 +379,13 @@ void main() {
         'nodes': [
           {
             'name': 'workstation-a',
-            'online': true,
+            'status': 'online',
             'host_key': hostKeyLine,
             'blob': {'ct': ct, 'sig': sig, 'keys': keys},
           },
           {
             'name': 'legacy-node',
-            'online': true,
+            'status': 'online',
             'host_key': hostKeyLine,
             'agents': [
               {'tab': 'p1', 'title': 'plaintext-spoof', 'state': 'working'},

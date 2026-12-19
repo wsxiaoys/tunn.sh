@@ -7,7 +7,7 @@ import 'package:tunn_app/features/room/domain/room_identity.dart';
 
 const _roomLine =
     '{"room":"ab12","self":"meng","nodes":['
-    '{"name":"laptop","online":true,"host_key":"ssh-ed25519 AAAAC3 test"}]}';
+    '{"name":"laptop","status":"online","host_key":"ssh-ed25519 AAAAC3 test"}]}';
 
 const _identity = RoomIdentity(
   privateKeyPem: 'KEY-PEM',

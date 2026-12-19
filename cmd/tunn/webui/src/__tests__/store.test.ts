@@ -9,9 +9,9 @@ function makeExit(overrides: Partial<ExitStatus> = {}): ExitStatus {
     socks5_url: "socks5h://127.0.0.1:22880",
     http_url: "http://127.0.0.1:22880",
     nodes: [
-      { name: "alpha", online: true, relay: true },
-      { name: "beta", online: true, relay: true, nat: "symmetric" },
-      { name: "norelay", online: true, relay: false },
+      { name: "alpha", status: "online", relay: true },
+      { name: "beta", status: "online", relay: true, nat: "symmetric" },
+      { name: "norelay", status: "online", relay: false },
     ],
     ...overrides,
   };

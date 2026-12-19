@@ -100,7 +100,7 @@ void main() {
   setUpAll(() async {
     controller = RoomController(_LiveRoomRepository(identity), _UnusedClient());
     await controller.init();
-    nodeHost = controller.hostFor(RoomNode(name: nodeName, online: true));
+    nodeHost = controller.hostFor(RoomNode(name: nodeName, status: NodeStatus.online));
   });
 
   RoomTarget? resolve(String id) {

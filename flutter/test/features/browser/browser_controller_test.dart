@@ -152,8 +152,8 @@ void main() {
 
   group('browserLoadErrorHint', () {
     const offline = [
-      RoomNode(name: 'gpu', online: false),
-      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'gpu', status: NodeStatus.offline),
+      RoomNode(name: 'laptop', status: NodeStatus.online),
     ];
 
     test('points at the Room screen for an offline node', () {
@@ -265,8 +265,8 @@ void main() {
 
   group('browserLoadErrorTitle', () {
     const nodes = [
-      RoomNode(name: 'gpu', online: false),
-      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'gpu', status: NodeStatus.offline),
+      RoomNode(name: 'laptop', status: NodeStatus.online),
     ];
 
     test('names a room node the room reports as offline', () {
@@ -353,8 +353,8 @@ void main() {
 
   group('browserOfflineNodeName', () {
     const nodes = [
-      RoomNode(name: 'gpu', online: false),
-      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'gpu', status: NodeStatus.offline),
+      RoomNode(name: 'laptop', status: NodeStatus.online),
     ];
 
     test('is null for an online node, a non-node host, and a blank URL', () {

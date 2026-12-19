@@ -38,8 +38,8 @@ void main() {
     'RoomPage keeps body pure (no Web Apps section) with AppBar web hub badge and online node web shortcut',
     (tester) async {
       final controller = await readyRoom(const [
-        RoomNode(name: 'workstation-a', platform: 'linux', online: true),
-        RoomNode(name: 'studio-b', platform: 'darwin', online: false),
+        RoomNode(name: 'workstation-a', platform: 'linux', status: NodeStatus.online),
+        RoomNode(name: 'studio-b', platform: 'darwin', status: NodeStatus.offline),
       ]);
       addTearDown(controller.dispose);
 
@@ -102,7 +102,7 @@ void main() {
     tester,
   ) async {
     final controller = await readyRoom(const [
-      RoomNode(name: 'workstation-a', platform: 'linux', online: true),
+      RoomNode(name: 'workstation-a', platform: 'linux', status: NodeStatus.online),
     ]);
     addTearDown(controller.dispose);
 
@@ -221,7 +221,7 @@ void main() {
     'BrowserPage stays a pure room browser without Inspect/Agent chrome even on online .tunn URLs',
     (tester) async {
       final room = await readyRoom(const [
-        RoomNode(name: 'workstation-a', platform: 'linux', online: true),
+        RoomNode(name: 'workstation-a', platform: 'linux', status: NodeStatus.online),
       ]);
       addTearDown(room.dispose);
 

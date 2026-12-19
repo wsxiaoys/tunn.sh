@@ -9,9 +9,9 @@ import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dar
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
 const List<RoomNode> _sampleNodes = <RoomNode>[
-  RoomNode(name: 'tokyo-vps', online: true, relay: true, nat: 'full-cone'),
-  RoomNode(name: 'frankfurt-01', online: true, relay: true, nat: 'cone'),
-  RoomNode(name: 'archive-01', online: false, relay: true),
+  RoomNode(name: 'tokyo-vps', status: NodeStatus.online, relay: true, nat: 'full-cone'),
+  RoomNode(name: 'frankfurt-01', status: NodeStatus.online, relay: true, nat: 'cone'),
+  RoomNode(name: 'archive-01', status: NodeStatus.offline, relay: true),
 ];
 
 ThemeData _darkTheme() =>

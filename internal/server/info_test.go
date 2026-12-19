@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/url"
 	"os/exec"
 	"strings"
 	"testing"
@@ -249,10 +250,10 @@ func TestWriteInfoJSON(t *testing.T) {
 	if len(out.Nodes) != 2 || out.Nodes[0].Name != "mac" || out.Nodes[1].Name != "tinybox" {
 		t.Fatalf("nodes = %+v", out.Nodes)
 	}
-	if m := out.Nodes[0]; m.Online || m.Platform != "" || m.HostKey != "" || m.Region != "" || m.Since != nil || m.Note != fullNote {
+	if m := out.Nodes[0]; m.Status != nodeStatusOffline || m.Platform != "" || m.HostKey != "" || m.Region != "" || m.Since != nil || m.Note != fullNote {
 		t.Fatalf("offline mac = %+v; want untruncated %d-rune note and no online fields", m, store.MaxNote)
 	}
-	if tb := out.Nodes[1]; !tb.Online || tb.Platform != "linux/amd64" || tb.HostKey != "ssh-ed25519 KEY" ||
+	if tb := out.Nodes[1]; tb.Status != nodeStatusOnline || tb.Platform != "linux/amd64" || tb.HostKey != "ssh-ed25519 KEY" ||
 		tb.NAT != "symmetric" || tb.Shell != "zellij attach -c tunn" || tb.Region != "sjc" || tb.Since == nil || !tb.Since.Equal(since) {
 		t.Fatalf("online tinybox = %+v", tb)
 	}
@@ -321,7 +322,7 @@ func TestCmdInfoFlags(t *testing.T) {
 		t.Fatalf("info --json = %+v", out)
 	}
 	n := out.Nodes[0]
-	if n.Name != "gpu" || !n.Online || n.Platform != "linux/amd64" || n.HostKey != fakeNodeHostKey {
+	if n.Name != "gpu" || n.Status != nodeStatusOnline || n.Platform != "linux/amd64" || n.HostKey != fakeNodeHostKey {
 		t.Fatalf("gpu = %+v", n)
 	}
 
@@ -493,7 +494,7 @@ mac   offline
 		t.Errorf("plain info must not contain agents: line:\n%s", b.String())
 	}
 
-	rawBytes, err := marshalInfoJSONWithAgents(room, adminMe, online, blobs)
+	rawBytes, err := marshalInfoJSONWithAgents(room, adminMe, online, blobs, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -763,9 +764,6 @@ box-d   offline
 	if code := s.writeInfoJSON(&b, room, adminMe, online); code != 0 {
 		t.Fatalf("writeInfoJSON = %d", code)
 	}
-	if strings.Contains(b.String(), `"status"`) {
-		t.Errorf("info JSON must not contain status field:\n%s", b.String())
-	}
 	var out infoOutput
 	if err := json.Unmarshal(b.Bytes(), &out); err != nil {
 		t.Fatalf("unmarshal info JSON: %v\n%s", err, b.String())
@@ -831,7 +829,7 @@ func TestInfoRestrictedNode(t *testing.T) {
 	}
 
 	// 2) Restricted node-only caller sees ONLY itself in info --json, with "restricted": true.
-	raw, err := marshalInfoJSONWithAgents(r, sandboxRes, online, nil)
+	raw, err := marshalInfoJSONWithAgents(r, sandboxRes, online, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -844,7 +842,7 @@ func TestInfoRestrictedNode(t *testing.T) {
 	}
 
 	// 3) Admin sees all nodes; restricted is present only on sandbox and omitted on gpu.
-	adminRaw, err := marshalInfoJSONWithAgents(r, adminRes, online, nil)
+	adminRaw, err := marshalInfoJSONWithAgents(r, adminRes, online, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -906,7 +904,7 @@ func TestInfoRestrictedNode(t *testing.T) {
 	if !strings.Contains(textBuf.String(), "sandbox") || !strings.Contains(textBuf.String(), "gpu") {
 		t.Errorf("dual-key restricted node text info should show all nodes, got:\n%s", textBuf.String())
 	}
-	dualRaw, err := marshalInfoJSONWithAgents(rDual, dualRes, online, nil)
+	dualRaw, err := marshalInfoJSONWithAgents(rDual, dualRes, online, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -919,14 +917,23 @@ func TestInfoRestrictedNode(t *testing.T) {
 	}
 }
 
-func TestInfoJSONWakeable(t *testing.T) {
+func TestInfoStatus(t *testing.T) {
+	t.Parallel()
+	nowURL, err := url.Parse("http://now.internal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{
+		Public:        ParsePublic("tunn.sh"),
+		execUpstreams: map[string]*url.URL{"now": nowURL},
+	}
 	dev := store.Device{Name: "dev", Key: "k-dev", Kind: store.KindSSH}
 	room := store.Room{
 		ID:      "calm-otter-42",
 		Devices: []store.Device{dev},
 		Nodes: []store.Node{
 			{Name: "now-sleep", Key: "k-now-sleep", Upstream: "now"},
-			{Name: "rig-sleep", Key: "k-rig-sleep", Upstream: "rig", Restricted: true},
+			{Name: "rig-unconfigured", Key: "k-rig-unconfigured", Upstream: "rig", Restricted: true},
 			{Name: "now-awake", Key: "k-now-awake", Upstream: "now"},
 			{Name: "plain-off", Key: "k-plain-off"},
 			{Name: "plain-on", Key: "k-plain-on"},
@@ -938,9 +945,9 @@ func TestInfoJSONWakeable(t *testing.T) {
 		{Name: "plain-on", Key: "k-plain-on", Platform: "darwin/arm64"},
 	}
 
-	raw, err := marshalInfoJSONWithAgents(room, me, online, nil)
+	raw, err := s.marshalInfoJSON(room, me, online)
 	if err != nil {
-		t.Fatalf("marshalInfoJSONWithAgents: %v", err)
+		t.Fatalf("marshalInfoJSON: %v", err)
 	}
 
 	var decoded infoOutput
@@ -952,28 +959,24 @@ func TestInfoJSONWakeable(t *testing.T) {
 		byName[n.Name] = n
 	}
 
-	want := map[string]struct {
-		online   bool
-		wakeable bool
-	}{
-		"now-sleep": {online: false, wakeable: true},
-		"rig-sleep": {online: false, wakeable: true},
-		"now-awake": {online: true, wakeable: true},
-		"plain-off": {online: false, wakeable: false},
-		"plain-on":  {online: true, wakeable: false},
+	want := map[string]string{
+		"now-sleep":        nodeStatusSleeping,
+		"rig-unconfigured": nodeStatusOffline,
+		"now-awake":        nodeStatusOnline,
+		"plain-off":        nodeStatusOffline,
+		"plain-on":         nodeStatusOnline,
 	}
 	for name, exp := range want {
 		got, ok := byName[name]
 		if !ok {
 			t.Fatalf("missing node %q in output", name)
 		}
-		if got.Online != exp.online || got.Wakeable != exp.wakeable {
-			t.Errorf("node %q: got online=%v wakeable=%v, want online=%v wakeable=%v",
-				name, got.Online, got.Wakeable, exp.online, exp.wakeable)
+		if got.Status != exp {
+			t.Errorf("node %q: got status=%q, want %q", name, got.Status, exp)
 		}
 	}
 
-	// Verify the "wakeable" key is always present in raw JSON, even when false.
+	// Verify the "status" key is always present in raw JSON and removed fields are absent.
 	var rawMap struct {
 		Nodes []map[string]any `json:"nodes"`
 	}
@@ -981,14 +984,42 @@ func TestInfoJSONWakeable(t *testing.T) {
 		t.Fatalf("unmarshal raw JSON: %v", err)
 	}
 	for _, n := range rawMap.Nodes {
-		val, present := n["wakeable"]
+		name := n["name"].(string)
+		val, present := n["status"]
 		if !present {
-			t.Errorf("node %v missing required \"wakeable\" key in raw JSON: %s", n["name"], raw)
+			t.Errorf("node %v missing required \"status\" key in raw JSON: %s", name, raw)
 			continue
 		}
-		exp := want[n["name"].(string)]
-		if val != exp.wakeable {
-			t.Errorf("node %v raw wakeable = %v, want %v", n["name"], val, exp.wakeable)
+		if val != want[name] {
+			t.Errorf("node %v raw status = %v, want %q", name, val, want[name])
+		}
+		if _, hasOnline := n["online"]; hasOnline {
+			t.Errorf("node %v must not emit legacy \"online\" key: %s", name, raw)
+		}
+		if _, hasWakeable := n["wakeable"]; hasWakeable {
+			t.Errorf("node %v must not emit legacy \"wakeable\" key: %s", name, raw)
+		}
+	}
+
+	// Verify plain-text `info` prints "sleeping" for offline configured-upstream nodes
+	// and "offline" for unconfigured-upstream and plain offline nodes.
+	var textBuf bytes.Buffer
+	s.writeInfo(&textBuf, room, me, online)
+	text := textBuf.String()
+	for _, line := range strings.Split(text, "\n") {
+		switch {
+		case strings.HasPrefix(line, "now-sleep "):
+			if !strings.Contains(line, "sleeping") {
+				t.Errorf("now-sleep line = %q, want sleeping", line)
+			}
+		case strings.HasPrefix(line, "rig-unconfigured "):
+			if !strings.Contains(line, "offline") {
+				t.Errorf("rig-unconfigured line = %q, want offline", line)
+			}
+		case strings.HasPrefix(line, "plain-off "):
+			if !strings.Contains(line, "offline") {
+				t.Errorf("plain-off line = %q, want offline", line)
+			}
 		}
 	}
 }

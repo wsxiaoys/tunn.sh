@@ -140,7 +140,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'gpu',
-                online: true,
+                status: NodeStatus.online,
                 hostKey: _sampleEd25519HostKey(List<int>.filled(32, 0xab)),
               ),
             ],
@@ -306,7 +306,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'gpu',
-                online: true,
+                status: NodeStatus.online,
                 hostKey: _sampleEd25519HostKey(hostPub),
               ),
             ],
@@ -429,7 +429,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'node-online',
-                online: true,
+                status: NodeStatus.online,
                 hasVerifiedAgentsSnapshot: true,
                 hostKey: _sampleEd25519HostKey(List<int>.filled(32, 0x11)),
                 agents: const [
@@ -470,7 +470,7 @@ void main() {
               ),
               RoomNode(
                 name: 'node-offline',
-                online: false,
+                status: NodeStatus.offline,
                 hasVerifiedAgentsSnapshot: true,
                 hostKey: _sampleEd25519HostKey(List<int>.filled(32, 0x22)),
                 agents: const [
@@ -584,18 +584,18 @@ void main() {
           nodes: [
             RoomNode(
               name: 'node-no-blob',
-              online: true,
+              status: NodeStatus.online,
               hostKey: _sampleEd25519HostKey(List<int>.filled(32, 0x33)),
             ),
             RoomNode(
               name: 'node-tampered-blob',
-              online: true,
+              status: NodeStatus.online,
               hostKey: hostKeyVerified,
               agentsBlob: tamperedBlob,
             ),
             RoomNode(
               name: 'node-verified-empty',
-              online: true,
+              status: NodeStatus.online,
               hostKey: hostKeyVerified,
               agentsBlob: validBlob,
             ),

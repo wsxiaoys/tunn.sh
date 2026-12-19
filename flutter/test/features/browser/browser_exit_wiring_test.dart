@@ -422,21 +422,21 @@ void main() {
       await workspace.ensureProxy();
 
       workspace.updateNodes(const [
-        RoomNode(name: 'tokyo-vps', online: true, relay: true),
-        RoomNode(name: 'frankfurt-01', online: true, relay: true),
+        RoomNode(name: 'tokyo-vps', status: NodeStatus.online, relay: true),
+        RoomNode(name: 'frankfurt-01', status: NodeStatus.online, relay: true),
       ]);
       expect(await workspace.selectExitNode('tokyo-vps'), isNull);
       expect(workspace.exitNodeName, 'tokyo-vps');
 
       // Node still present (case-insensitive) -> kept.
       workspace.updateNodes(const [
-        RoomNode(name: 'TOKYO-VPS', online: true, relay: true),
+        RoomNode(name: 'TOKYO-VPS', status: NodeStatus.online, relay: true),
       ]);
       expect(workspace.exitNodeName, 'tokyo-vps');
 
       // Node removed -> cleared back to off.
       workspace.updateNodes(const [
-        RoomNode(name: 'frankfurt-01', online: true, relay: true),
+        RoomNode(name: 'frankfurt-01', status: NodeStatus.online, relay: true),
       ]);
       expect(workspace.exitNodeName, isNull);
       expect(workspace.exitStatus, BrowserExitStatus.off);
@@ -463,7 +463,7 @@ void main() {
         workspace.updateNodes(const [
           RoomNode(
             name: 'tokyo-vps',
-            online: true,
+            status: NodeStatus.online,
             relay: true,
             hostKey: 'ssh-ed25519 AAAA1',
           ),
@@ -475,7 +475,7 @@ void main() {
         workspace.updateNodes(const [
           RoomNode(
             name: 'tokyo-vps',
-            online: true,
+            status: NodeStatus.online,
             relay: true,
             hostKey: 'ssh-ed25519 AAAA1',
           ),
@@ -486,7 +486,7 @@ void main() {
         workspace.updateNodes(const [
           RoomNode(
             name: 'tokyo-vps',
-            online: true,
+            status: NodeStatus.online,
             relay: true,
             hostKey: 'ssh-ed25519 AAAA2',
           ),
@@ -498,7 +498,7 @@ void main() {
         expect(await workspace.selectExitNode('tokyo-vps'), isNull);
         expect(workspace.exitNodeName, 'tokyo-vps');
         workspace.updateNodes(const [
-          RoomNode(name: 'tokyo-vps', online: true, relay: true, hostKey: ''),
+          RoomNode(name: 'tokyo-vps', status: NodeStatus.online, relay: true, hostKey: ''),
         ]);
         expect(workspace.exitNodeName, isNull);
         expect(workspace.exitStatus, BrowserExitStatus.off);
@@ -596,13 +596,13 @@ void main() {
         workspace.updateNodes(const [
           RoomNode(
             name: 'tokyo-vps',
-            online: true,
+            status: NodeStatus.online,
             relay: true,
             hostKey: 'ssh-ed25519 AAAA',
           ),
           RoomNode(
             name: 'frankfurt-01',
-            online: true,
+            status: NodeStatus.online,
             relay: true,
             hostKey: 'ssh-ed25519 BBBB',
           ),
@@ -648,7 +648,7 @@ void main() {
         workspace.updateNodes(const [
           RoomNode(
             name: 'frankfurt-01',
-            online: true,
+            status: NodeStatus.online,
             relay: true,
             hostKey: 'ssh-ed25519 BBBB',
           ),
@@ -955,7 +955,7 @@ void main() {
         workspace.updateNodes(const <RoomNode>[
           RoomNode(
             name: 'tokyo-vps',
-            online: true,
+            status: NodeStatus.online,
             relay: true,
             nat: 'full-cone',
             hostKey: 'ssh-ed25519 TOKYO',
@@ -1047,7 +1047,7 @@ void main() {
         workspace.updateNodes(const <RoomNode>[
           RoomNode(
             name: 'tokyo-vps',
-            online: true,
+            status: NodeStatus.online,
             relay: true,
             nat: 'full-cone',
             hostKey: 'ssh-ed25519 TOKYO',

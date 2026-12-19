@@ -49,12 +49,12 @@ RoomInfo _buildRoom({
   nodes: [
     RoomNode(
       name: 'workstation-a',
-      online: workstationOnline,
+      status: workstationOnline ? NodeStatus.online : NodeStatus.offline,
       agents: workstationAgents,
     ),
     RoomNode(
       name: 'build-box',
-      online: buildBoxOnline,
+      status: buildBoxOnline ? NodeStatus.online : NodeStatus.offline,
       agents: buildBoxAgents,
     ),
   ],
@@ -823,9 +823,9 @@ void main() {
           room: 'room-a',
           self: 'dev-user',
           nodes: [
-            RoomNode(name: 'workstation-a', online: true),
-            RoomNode(name: 'build-box', online: true),
-            RoomNode(name: 'dev-node', online: true),
+            RoomNode(name: 'workstation-a', status: NodeStatus.online),
+            RoomNode(name: 'build-box', status: NodeStatus.online),
+            RoomNode(name: 'dev-node', status: NodeStatus.online),
           ],
         ),
         sessions: {
@@ -851,10 +851,10 @@ void main() {
           room: 'room-a',
           self: 'dev-user',
           nodes: [
-            const RoomNode(name: 'workstation-a', online: true),
+            const RoomNode(name: 'workstation-a', status: NodeStatus.online),
             RoomNode(
               name: 'build-box',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   'p2',
@@ -864,7 +864,7 @@ void main() {
                 ),
               ],
             ),
-            const RoomNode(name: 'dev-node', online: true),
+            const RoomNode(name: 'dev-node', status: NodeStatus.online),
           ],
         ),
       );
@@ -885,11 +885,11 @@ void main() {
           room: 'room-a',
           self: 'dev-user',
           nodes: [
-            const RoomNode(name: 'workstation-a', online: true),
-            const RoomNode(name: 'build-box', online: true),
+            const RoomNode(name: 'workstation-a', status: NodeStatus.online),
+            const RoomNode(name: 'build-box', status: NodeStatus.online),
             RoomNode(
               name: 'dev-node',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   'p3',

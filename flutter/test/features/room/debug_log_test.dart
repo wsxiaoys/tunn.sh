@@ -68,7 +68,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
+            status: NodeStatus.online,
             platform: 'linux/amd64',
           ),
         ],

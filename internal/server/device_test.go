@@ -104,7 +104,7 @@ func TestDeviceCommands(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &info); err != nil {
 		t.Fatalf("info --json not JSON: %v\n%s", err, out)
 	}
-	if info.Room != d.room || len(info.Nodes) != 1 || info.Nodes[0].Name != "gpu" || !info.Nodes[0].Online {
+	if info.Room != d.room || len(info.Nodes) != 1 || info.Nodes[0].Name != "gpu" || info.Nodes[0].Status != nodeStatusOnline {
 		t.Fatalf("info --json = %+v", info)
 	}
 	if out, _, code := d.run(t, c, "help"); code != 0 || !strings.Contains(out, "tunn.sh") {

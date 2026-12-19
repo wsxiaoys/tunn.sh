@@ -10,7 +10,7 @@ import 'package:tunn_app/features/room/domain/room_identity.dart';
 /// The relay prints exactly one JSON object on stdout:
 ///
 ///   {"room":"ab12","self":"meng",
-///    "nodes":[{"name":"laptop","online":true,"platform":"darwin/arm64",
+///    "nodes":[{"name":"laptop","status":"online","platform":"darwin/arm64",
 ///              "note":"","host_key":"ssh-ed25519 AAAA…"}]}
 ///
 /// This model is the client-side twin of `internal/server/info.go`'s
@@ -303,13 +303,29 @@ class RoomAgentsBlob {
   }
 }
 
-/// One node in the room: its name and note always; its platform and host key
-/// while it is online.
+/// Wire status of a node in `ssh tunn.sh info --json`.
+enum NodeStatus {
+  online('online'),
+  sleeping('sleeping'),
+  offline('offline');
+
+  const NodeStatus(this.wireName);
+
+  final String wireName;
+
+  static NodeStatus fromWire(Object? raw) => switch (raw) {
+    'online' => NodeStatus.online,
+    'sleeping' => NodeStatus.sleeping,
+    _ => NodeStatus.offline,
+  };
+}
+
+/// One node in the room: its name, status, and note always; its platform and
+/// host key while it is online.
 class RoomNode {
   const RoomNode({
     required this.name,
-    required this.online,
-    this.wakeable = false,
+    required this.status,
     this.platform = '',
     this.note = '',
     this.restricted = false,
@@ -323,11 +339,10 @@ class RoomNode {
   });
 
   final String name;
-  final bool online;
+  final NodeStatus status;
 
-  /// True when the node is backed by an exec upstream so dialing it wakes it
-  /// on demand while offline.
-  final bool wakeable;
+  bool get online => status == NodeStatus.online;
+  bool get sleeping => status == NodeStatus.sleeping;
 
   final String platform;
   final String note;
@@ -377,8 +392,7 @@ class RoomNode {
     final shell = json['shell'];
     return RoomNode(
       name: name is String ? name : '',
-      online: json['online'] == true,
-      wakeable: json['wakeable'] == true,
+      status: NodeStatus.fromWire(json['status']),
       platform: platform is String ? platform : '',
       note: note is String ? note : '',
       restricted: json['restricted'] == true,
@@ -393,8 +407,7 @@ class RoomNode {
   /// Returns a copy of this node with [agents] replaced by the decoded list.
   RoomNode withAgents(List<RoomAgent> agents, {bool? verified}) => RoomNode(
     name: name,
-    online: online,
-    wakeable: wakeable,
+    status: status,
     platform: platform,
     note: note,
     restricted: restricted,
@@ -413,8 +426,7 @@ class RoomNode {
   /// cold-start cache never persists sealed or stale agent state.
   Map<String, Object?> toJson() => {
     'name': name,
-    'online': online,
-    'wakeable': wakeable,
+    'status': status.wireName,
     'platform': platform,
     'note': note,
     if (restricted) 'restricted': true,

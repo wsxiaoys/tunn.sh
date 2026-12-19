@@ -37,7 +37,7 @@ String _sealedWatchLine({
     'nodes': [
       {
         'name': nodeName,
-        'online': true,
+        'status': 'online',
         'host_key': 'ssh-ed25519 AAAA',
         'blob': fakeAgentsBlobJson(
           roomId: roomId,
@@ -126,7 +126,7 @@ void main() {
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          nodes: [RoomNode(name: 'laptop', online: true)],
+          nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
         ),
         roomWatch: watchSource,
       );
@@ -176,7 +176,7 @@ void main() {
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          nodes: [RoomNode(name: 'laptop', online: true)],
+          nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
         ),
         terminalRepository: FakeTerminalRepository.completing(),
         roomWatch: watchSource,
@@ -240,7 +240,7 @@ void main() {
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          nodes: [RoomNode(name: 'laptop', online: true)],
+          nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
         ),
         roomWatch: nativeWatch,
       );
@@ -315,7 +315,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'laptop',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'pane-2',
@@ -379,7 +379,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'laptop',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'pane-2',
@@ -440,7 +440,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'laptop',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'pane-2',
@@ -499,7 +499,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'laptop',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'pane-2',
@@ -565,7 +565,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'laptop',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'pane-2',
@@ -615,7 +615,7 @@ void main() {
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          nodes: [RoomNode(name: 'laptop', online: true)],
+          nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
         ),
       );
       final controller = RoomController(repository, client);

@@ -243,7 +243,7 @@ func TestRoomWatchSurvivesIdleReap(t *testing.T) {
 			case <-ctx.Done():
 				return
 			}
-			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"online\":true}]}\n"))
+			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"status\":\"online\"}]}\n"))
 			<-ctx.Done()
 		},
 	})
@@ -286,7 +286,7 @@ func TestRoomWatchSurvivesIdleReap(t *testing.T) {
 	close(sendSecond)
 	select {
 	case l := <-got:
-		if l != `{"room":"r1","self":"a","nodes":[{"name":"gpu","online":true}]}` {
+		if l != `{"room":"r1","self":"a","nodes":[{"name":"gpu","status":"online"}]}` {
 			t.Fatalf("second line = %q, want updated snapshot", l)
 		}
 	case <-time.After(2 * time.Second):
@@ -394,7 +394,7 @@ func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
 			case <-testDone:
 				return
 			}
-			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"online\":true}]}\n"))
+			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"status\":\"online\"}]}\n"))
 			<-testDone
 		},
 	})
@@ -487,7 +487,7 @@ func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
 	close(sendSecondLine)
 	select {
 	case l := <-got1:
-		if l != `{"room":"r1","self":"a","nodes":[{"name":"gpu","online":true}]}` {
+		if l != `{"room":"r1","self":"a","nodes":[{"name":"gpu","status":"online"}]}` {
 			t.Fatalf("watch1 second line = %q, want updated snapshot", l)
 		}
 	case <-time.After(2 * time.Second):

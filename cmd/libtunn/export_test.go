@@ -778,7 +778,7 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 	cancelled := make(chan struct{}, 1)
 	roomWatchRunner = func(ctx context.Context, _ relayssh.RelayClientConfig, onLine func([]byte)) error {
 		onLine([]byte(`{"room":"r1","self":"me","nodes":[]}`))
-		onLine([]byte(`{"room":"r1","self":"me","nodes":[{"name":"gpu","online":true}]}`))
+		onLine([]byte(`{"room":"r1","self":"me","nodes":[{"name":"gpu","status":"online"}]}`))
 		<-ctx.Done()
 		cancelled <- struct{}{}
 		return ctx.Err()
@@ -796,7 +796,7 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 
 	for i, want := range []string{
 		`{"room":"r1","self":"me","nodes":[]}`,
-		`{"room":"r1","self":"me","nodes":[{"name":"gpu","online":true}]}`,
+		`{"room":"r1","self":"me","nodes":[{"name":"gpu","status":"online"}]}`,
 	} {
 		select {
 		case got := <-lines:

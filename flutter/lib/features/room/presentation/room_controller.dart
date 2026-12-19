@@ -668,7 +668,7 @@ class RoomController extends ChangeNotifier {
       final na = a.nodes[i];
       final nb = b.nodes[i];
       if (na.name != nb.name ||
-          na.online != nb.online ||
+          na.status != nb.status ||
           na.platform != nb.platform ||
           na.note != nb.note ||
           na.hostKey != nb.hostKey ||

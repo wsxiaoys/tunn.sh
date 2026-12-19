@@ -75,7 +75,7 @@ func TestNodeFallsBackToSSH443(t *testing.T) {
 			found := false
 			for _, n := range info.Nodes {
 				if n.Name == "mac" {
-					found = n.Online
+					found = n.Status == "online"
 				}
 			}
 			if !found {

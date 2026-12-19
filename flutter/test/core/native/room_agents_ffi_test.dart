@@ -155,7 +155,7 @@ void main() {
         'nodes': [
           {
             'name': 'workstation-a',
-            'online': true,
+            'status': 'online',
             'host_key': hostKeyLine,
             'blob': {
               'ct': firstValid['ct'],

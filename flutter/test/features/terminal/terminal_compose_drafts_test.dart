@@ -923,7 +923,7 @@ void main() {
             RoomNode(
               name: 'workstation-a',
               platform: 'linux',
-              online: true,
+              status: NodeStatus.online,
             ),
           ],
         ),

@@ -66,13 +66,13 @@ void main() {
     final controller = await readyController(const [
       RoomNode(
         name: 'a-very-long-node-name-that-would-overflow-a-single-line-row',
-        online: true,
+        status: NodeStatus.online,
         platform: 'darwin/arm64',
         note: 'a deliberately long note to exercise the two-line subtitle '
             'with ellipsis on a narrow phone',
       ),
-      RoomNode(name: 'gpu', online: false),
-      RoomNode(name: 'laptop', online: true, note: 'my laptop'),
+      RoomNode(name: 'gpu', status: NodeStatus.offline),
+      RoomNode(name: 'laptop', status: NodeStatus.online, note: 'my laptop'),
     ]);
 
     await tester.pumpWidget(roomPage(controller));
@@ -87,7 +87,7 @@ void main() {
   testWidgets('room list fits with a soft-keyboard inset', (tester) async {
     _setIphonePortrait(tester, keyboardInset: 336);
     final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'laptop', status: NodeStatus.online),
     ]);
 
     await tester.pumpWidget(roomPage(controller));

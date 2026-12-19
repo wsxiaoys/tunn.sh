@@ -57,7 +57,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'laptop',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'p-blk',
@@ -166,7 +166,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'p-done',
@@ -254,7 +254,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'p-done',
@@ -286,7 +286,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'p-blk',
@@ -345,7 +345,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 RoomAgent(
                   tab: 'p-blk',
@@ -410,7 +410,7 @@ void main() {
         info: const RoomInfo(
           room: 'ab12',
           self: 'dev',
-          nodes: [RoomNode(name: 'workstation-b', online: false)],
+          nodes: [RoomNode(name: 'workstation-b', status: NodeStatus.offline)],
         ),
       );
       final controller = RoomController(
@@ -457,7 +457,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'workstation-a',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   RoomAgent(
                     tab: 't-a',
@@ -482,7 +482,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'workstation-b',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   RoomAgent(
                     tab: 't-b',
@@ -533,7 +533,7 @@ void main() {
           info: const RoomInfo(
             room: 'ab12',
             self: 'dev',
-            nodes: [RoomNode(name: 'laptop', online: true)],
+            nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
           ),
         ),
       );
@@ -594,7 +594,7 @@ void main() {
           info: const RoomInfo(
             room: 'ab12',
             self: 'dev',
-            nodes: [RoomNode(name: 'laptop', online: true)],
+            nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
           ),
         ),
       );
@@ -775,7 +775,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'workstation-a',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   RoomAgent(
                     tab: 'p-done',
@@ -932,7 +932,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               RoomAgent(
                 tab: 'pane-clock',

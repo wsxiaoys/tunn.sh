@@ -112,7 +112,7 @@ void main() {
         room: 'r1',
         self: 'me',
         nodes: [
-          RoomNode(name: 'a', online: true, hostKey: 'ssh-ed25519 KEYA'),
+          RoomNode(name: 'a', status: NodeStatus.online, hostKey: 'ssh-ed25519 KEYA'),
         ],
       ),
     );
@@ -155,8 +155,8 @@ void main() {
         room: 'r1',
         self: 'me',
         nodes: [
-          RoomNode(name: 'a', online: true, hostKey: 'ssh-ed25519 KEYA'),
-          RoomNode(name: 'b', online: true, hostKey: 'ssh-ed25519 KEYB'),
+          RoomNode(name: 'a', status: NodeStatus.online, hostKey: 'ssh-ed25519 KEYA'),
+          RoomNode(name: 'b', status: NodeStatus.online, hostKey: 'ssh-ed25519 KEYB'),
         ],
       ),
     );
@@ -185,7 +185,7 @@ void main() {
           room: 'r1',
           self: 'me',
           nodes: [
-            RoomNode(name: 'a', online: true, hostKey: 'ssh-ed25519 KEYA'),
+            RoomNode(name: 'a', status: NodeStatus.online, hostKey: 'ssh-ed25519 KEYA'),
           ],
         ),
       ),
@@ -300,7 +300,7 @@ void main() {
           room: 'r1',
           self: 'me',
           nodes: [
-            RoomNode(name: 'tokyo', online: true, hostKey: 'ssh-ed25519 KEY'),
+            RoomNode(name: 'tokyo', status: NodeStatus.online, hostKey: 'ssh-ed25519 KEY'),
           ],
         ),
       ),

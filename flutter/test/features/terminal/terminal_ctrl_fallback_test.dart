@@ -392,7 +392,7 @@ void main() {
       workspace.syncRoomNodes([
         const RoomNode(
           name: 'workstation-a',
-          online: true,
+          status: NodeStatus.online,
           agents: _sampleAgents,
         ),
       ]);
@@ -413,7 +413,7 @@ void main() {
       workspace.syncRoomNodes([
         RoomNode(
           name: 'workstation-a',
-          online: true,
+          status: NodeStatus.online,
           agents: [_sampleAgents.first],
         ),
       ]);
@@ -543,7 +543,7 @@ void main() {
           roomNodes: const [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: _sampleAgents,
             ),
           ],

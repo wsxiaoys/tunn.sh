@@ -109,7 +109,7 @@ RoomInfo _room({
 }) => RoomInfo(
   room: room,
   self: 'dev',
-  nodes: nodes ?? [RoomNode(name: node, online: online, agents: agents)],
+  nodes: nodes ?? [RoomNode(name: node, status: online ? NodeStatus.online : NodeStatus.offline, agents: agents)],
 );
 
 DeliveredPushAlert _push({
@@ -382,13 +382,13 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               _agent(tab: 'tab-live', state: AgentState.blocked, title: 'Live blocker'),
               _agent(tab: 'tab-bg', state: AgentState.working, title: 'Recovered worker', since: '2026-12-06T11:59:00Z'),
             ],
           ),
-          const RoomNode(name: 'workstation-b', online: false),
+          const RoomNode(name: 'workstation-b', status: NodeStatus.offline),
         ],
       );
 
@@ -669,10 +669,10 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
+            status: NodeStatus.online,
             agents: [_agent(tab: 'tab-1', title: 'Build done')],
           ),
-          const RoomNode(name: 'workstation-b', online: false),
+          const RoomNode(name: 'workstation-b', status: NodeStatus.offline),
         ],
       );
       final pushService = _GatedPushService();
@@ -1164,8 +1164,8 @@ void main() {
       final h = await createInboxHarness(
         room: _room(
           nodes: const [
-            RoomNode(name: 'workstation-a', online: false),
-            RoomNode(name: 'workstation-b', online: false),
+            RoomNode(name: 'workstation-a', status: NodeStatus.offline),
+            RoomNode(name: 'workstation-b', status: NodeStatus.offline),
           ],
         ),
         pushService: pushService,
@@ -1210,7 +1210,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'node-live',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               _agent(tab: 'tab-done', state: AgentState.working, title: 'Deploy'),
               _agent(tab: 'tab-err', state: AgentState.working, title: 'Tests'),
@@ -1219,7 +1219,7 @@ void main() {
           ),
           RoomNode(
             name: 'node-off',
-            online: true,
+            status: NodeStatus.online,
             agents: [_agent(tab: 'tab-off', state: AgentState.working, title: 'Migration')],
           ),
         ],
@@ -1288,14 +1288,14 @@ void main() {
         nodes: [
           RoomNode(
             name: 'node-live',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               _agent(tab: 'tab-done', title: 'Deploy', since: '2026-12-06T12:01:00Z'),
               _agent(tab: 'tab-err', state: AgentState.error, title: 'Tests', since: '2026-12-06T12:02:00Z'),
               _agent(tab: 'tab-recovered', state: AgentState.working, title: 'Linter', since: '2026-12-06T12:03:30Z'),
             ],
           ),
-          const RoomNode(name: 'node-off', online: false),
+          const RoomNode(name: 'node-off', status: NodeStatus.offline),
         ],
       );
       clockNow = baseNow.add(const Duration(minutes: 5));

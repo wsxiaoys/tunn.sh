@@ -28,7 +28,7 @@ void main() {
         'online_node_with_empty_blob_keys',
         'minimal_room_empty_self',
         'restricted_node',
-        'sleeping_wakeable_node',
+        'sleeping_node',
       ]);
       expect(edgeCases.keys.toList(), const [
         'null_nodes_and_cached_relay_host_key',
@@ -52,8 +52,9 @@ void main() {
 
         final buildBox = parsed.nodes[0];
         expect(buildBox.name, 'build-box');
+        expect(buildBox.status, NodeStatus.offline);
         expect(buildBox.online, isFalse);
-        expect(buildBox.wakeable, isFalse);
+        expect(buildBox.sleeping, isFalse);
         expect(buildBox.platform, isEmpty);
         expect(buildBox.note, isEmpty);
         expect(buildBox.hostKey, isEmpty);
@@ -64,8 +65,9 @@ void main() {
 
         final legacyBox = parsed.nodes[1];
         expect(legacyBox.name, 'legacy-box');
+        expect(legacyBox.status, NodeStatus.online);
         expect(legacyBox.online, isTrue);
-        expect(legacyBox.wakeable, isFalse);
+        expect(legacyBox.sleeping, isFalse);
         expect(legacyBox.platform, 'darwin/arm64');
         expect(legacyBox.note, 'plain shell');
         expect(legacyBox.hostKey, isEmpty);
@@ -76,8 +78,9 @@ void main() {
 
         final ws = parsed.nodes[2];
         expect(ws.name, 'workstation-a');
+        expect(ws.status, NodeStatus.online);
         expect(ws.online, isTrue);
-        expect(ws.wakeable, isFalse);
+        expect(ws.sleeping, isFalse);
         expect(ws.platform, 'linux/amd64');
         expect(ws.note, 'primary dev box');
         expect(ws.hostKey, expectedWsHostKey);
@@ -101,8 +104,8 @@ void main() {
       expect(roundTripped.nodes, hasLength(3));
       for (var i = 0; i < info.nodes.length; i++) {
         expect(roundTripped.nodes[i].name, info.nodes[i].name);
+        expect(roundTripped.nodes[i].status, info.nodes[i].status);
         expect(roundTripped.nodes[i].online, info.nodes[i].online);
-        expect(roundTripped.nodes[i].wakeable, info.nodes[i].wakeable);
         expect(roundTripped.nodes[i].platform, info.nodes[i].platform);
         expect(roundTripped.nodes[i].note, info.nodes[i].note);
         expect(roundTripped.nodes[i].hostKey, info.nodes[i].hostKey);
@@ -192,8 +195,8 @@ void main() {
       expect(roundTripped.nodes[1].restricted, isFalse);
     });
 
-    test('sleeping_wakeable_node', () {
-      final wire = cases['sleeping_wakeable_node']!;
+    test('sleeping_node', () {
+      final wire = cases['sleeping_node']!;
       final info = RoomInfo.fromJson(wire);
       expect(info.room, 'calm-otter-42');
       expect(info.self, 'dev');
@@ -201,28 +204,34 @@ void main() {
 
       final sandbox = info.nodes[0];
       expect(sandbox.name, 'sb-a1b2');
+      expect(sandbox.status, NodeStatus.sleeping);
       expect(sandbox.online, isFalse);
-      expect(sandbox.wakeable, isTrue);
+      expect(sandbox.sleeping, isTrue);
       expect(sandbox.note, 'on-demand sandbox');
 
       final worker = info.nodes[1];
       expect(worker.name, 'worker');
+      expect(worker.status, NodeStatus.offline);
       expect(worker.online, isFalse);
-      expect(worker.wakeable, isFalse);
+      expect(worker.sleeping, isFalse);
 
-      // Verify toJson always includes wakeable and round-trips cleanly.
+      // Verify toJson always writes status and omits legacy online/wakeable keys.
       final encoded = info.toJson();
       final encodedNodes = encoded['nodes']! as List<Object?>;
-      expect((encodedNodes[0]! as Map<String, Object?>)['wakeable'], isTrue);
-      expect((encodedNodes[1]! as Map<String, Object?>)['wakeable'], isFalse);
+      final n0 = encodedNodes[0]! as Map<String, Object?>;
+      final n1 = encodedNodes[1]! as Map<String, Object?>;
+      expect(n0['status'], 'sleeping');
+      expect(n1['status'], 'offline');
+      expect(n0.containsKey('online'), isFalse);
+      expect(n0.containsKey('wakeable'), isFalse);
 
       final roundTripped = RoomInfo.fromJson(encoded);
-      expect(roundTripped.nodes[0].wakeable, isTrue);
-      expect(roundTripped.nodes[1].wakeable, isFalse);
+      expect(roundTripped.nodes[0].status, NodeStatus.sleeping);
+      expect(roundTripped.nodes[1].status, NodeStatus.offline);
 
-      // withAgents must preserve wakeable.
+      // withAgents must preserve status.
       final copied = sandbox.withAgents(const [], verified: true);
-      expect(copied.wakeable, isTrue);
+      expect(copied.status, NodeStatus.sleeping);
     });
 
     test('edge: null_nodes_and_cached_relay_host_key', () {
@@ -260,6 +269,7 @@ void main() {
 
       final n1 = info.nodes[1];
       expect(n1.name, isEmpty);
+      expect(n1.status, NodeStatus.offline);
       expect(n1.online, isFalse);
       expect(n1.platform, isEmpty);
       expect(n1.note, isEmpty);
@@ -285,10 +295,10 @@ void main() {
   group('RoomInfo.tryParse and toJson edge behavior', () {
     const sampleLine =
         '{"room":"ab12","self":"meng","nodes":['
-        '{"name":"laptop","online":true,"platform":"darwin/arm64",'
+        '{"name":"laptop","status":"online","platform":"darwin/arm64",'
         '"note":"my laptop","host_key":"ssh-ed25519 AAAAC3 test",'
         '"shell":"herdr"},'
-        '{"name":"gpu","online":false,"note":"build box"}]}';
+        '{"name":"gpu","status":"offline","note":"build box"}]}';
 
     test('skips a login banner printed before the JSON object', () {
       final info = RoomInfo.tryParse('Welcome to tunn.sh\n$sampleLine\n');
@@ -311,8 +321,7 @@ void main() {
         'nodes': [
           {
             'name': 'laptop',
-            'online': true,
-            'wakeable': false,
+            'status': 'online',
             'platform': 'darwin/arm64',
             'note': 'my laptop',
             'host_key': 'ssh-ed25519 AAAAC3 test',
@@ -320,8 +329,7 @@ void main() {
           },
           {
             'name': 'gpu',
-            'online': false,
-            'wakeable': false,
+            'status': 'offline',
             'platform': '',
             'note': 'build box',
             'host_key': '',
@@ -334,7 +342,7 @@ void main() {
     test('RoomInfo.toJson and RoomNode.toJson exclude agents and blob', () {
       const nodeWithAgents = RoomNode(
         name: 'laptop',
-        online: true,
+        status: NodeStatus.online,
         agents: [
           RoomAgent(
             tab: 'pane-1',
@@ -375,7 +383,7 @@ void main() {
     test('RoomNode parses, serializes, and preserves relay and nat', () {
       final parsed = RoomNode.fromJson(const {
         'name': 'tokyo-vps',
-        'online': true,
+        'status': 'online',
         'relay': true,
         'nat': ' full-cone ',
       });
@@ -388,11 +396,30 @@ void main() {
       expect(withAgents.relay, isTrue);
       expect(withAgents.nat, 'full-cone');
 
-      const defaults = RoomNode(name: 'workstation-a', online: true);
+      const defaults = RoomNode(
+        name: 'workstation-a',
+        status: NodeStatus.online,
+      );
       expect(defaults.relay, isFalse);
       expect(defaults.nat, '');
       expect(defaults.toJson().containsKey('relay'), isFalse);
       expect(defaults.toJson().containsKey('nat'), isFalse);
+    });
+
+    test('NodeStatus.fromWire falls back to offline for unknown or missing values', () {
+      expect(NodeStatus.fromWire('online'), NodeStatus.online);
+      expect(NodeStatus.fromWire('sleeping'), NodeStatus.sleeping);
+      expect(NodeStatus.fromWire('offline'), NodeStatus.offline);
+      expect(NodeStatus.fromWire('rebooting'), NodeStatus.offline);
+      expect(NodeStatus.fromWire(null), NodeStatus.offline);
+      expect(NodeStatus.fromWire(true), NodeStatus.offline);
+
+      // Legacy boolean fields without status are ignored.
+      final legacyOnly = RoomNode.fromJson(const {
+        'name': 'legacy',
+        'online': true,
+      });
+      expect(legacyOnly.status, NodeStatus.offline);
     });
   });
 }

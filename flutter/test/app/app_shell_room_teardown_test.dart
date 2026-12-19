@@ -125,7 +125,7 @@ void main() {
               nodes: [
                 RoomNode(
                   name: 'gpu',
-                  online: true,
+                  status: NodeStatus.online,
                   hostKey: 'ssh-ed25519 AAAA',
                 ),
               ],

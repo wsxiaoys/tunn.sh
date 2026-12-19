@@ -81,18 +81,18 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 					Nodes: []infoNode{
 						{
 							Name:   "build-box",
-							Online: false,
+							Status: nodeStatusOffline,
 							Note:   "",
 						},
 						{
 							Name:     "legacy-box",
-							Online:   true,
+							Status:   nodeStatusOnline,
 							Platform: "darwin/arm64",
 							Note:     "plain shell",
 						},
 						{
 							Name:     "workstation-a",
-							Online:   true,
+							Status:   nodeStatusOnline,
 							Platform: "linux/amd64",
 							Note:     "primary dev box",
 							HostKey:  wsHostKey,
@@ -133,7 +133,7 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 					Nodes: []infoNode{
 						{
 							Name:     "workstation-a",
-							Online:   true,
+							Status:   nodeStatusOnline,
 							Platform: "linux/amd64",
 							Note:     "",
 							HostKey:  wsHostKey,
@@ -158,7 +158,7 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 					Nodes: []infoNode{
 						{
 							Name:   "edge-node",
-							Online: false,
+							Status: nodeStatusOffline,
 							Note:   "standby edge",
 						},
 					},
@@ -173,37 +173,35 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 					Nodes: []infoNode{
 						{
 							Name:       "sandbox",
-							Online:     true,
+							Status:     nodeStatusOnline,
 							Platform:   "linux/amd64",
 							Note:       "isolated runner",
 							Restricted: true,
 						},
 						{
 							Name:   "worker",
-							Online: false,
+							Status: nodeStatusOffline,
 							Note:   "",
 						},
 					},
 				},
 			},
 			{
-				Name:        "sleeping_wakeable_node",
-				Description: "Room with an offline upstream-backed wakeable node (wakeable: true) and an offline plain node (wakeable: false)",
+				Name:        "sleeping_node",
+				Description: "Room with a sleeping upstream-backed node (status: sleeping) and an offline plain node (status: offline)",
 				Wire: infoOutput{
 					Room: "calm-otter-42",
 					Self: "dev",
 					Nodes: []infoNode{
 						{
-							Name:     "sb-a1b2",
-							Online:   false,
-							Wakeable: true,
-							Note:     "on-demand sandbox",
+							Name:   "sb-a1b2",
+							Status: nodeStatusSleeping,
+							Note:   "on-demand sandbox",
 						},
 						{
-							Name:     "worker",
-							Online:   false,
-							Wakeable: false,
-							Note:     "",
+							Name:   "worker",
+							Status: nodeStatusOffline,
+							Note:   "",
 						},
 					},
 				},
@@ -230,7 +228,7 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 					"nodes": []any{
 						map[string]any{
 							"name":   "workstation-a",
-							"online": true,
+							"status": "online",
 							"note":   "legacy fields",
 							"agents": []any{
 								map[string]any{
@@ -247,7 +245,7 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 						},
 						map[string]any{
 							"name":     123,
-							"online":   "true",
+							"status":   999,
 							"platform": 456,
 							"note":     false,
 							"host_key": []any{"bad"},
@@ -402,7 +400,7 @@ func TestRoomInfoGolden(t *testing.T) {
 		},
 	}
 	fullMe := store.LookupResult{Room: fullRoom, Device: &dev}
-	fullWire, err := marshalInfoJSONWithAgents(fullRoom, fullMe, fullOnline, fullBlobs)
+	fullWire, err := marshalInfoJSONWithAgents(fullRoom, fullMe, fullOnline, fullBlobs, nil)
 	if err != nil {
 		t.Fatalf("marshalInfoJSONWithAgents(full): %v", err)
 	}
@@ -413,7 +411,7 @@ func TestRoomInfoGolden(t *testing.T) {
 		Devices: []store.Device{dev},
 	}
 	emptyMe := store.LookupResult{Room: emptyRoom, Device: &dev}
-	emptyWire, err := marshalInfoJSONWithAgents(emptyRoom, emptyMe, nil, nil)
+	emptyWire, err := marshalInfoJSONWithAgents(emptyRoom, emptyMe, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("marshalInfoJSONWithAgents(empty): %v", err)
 	}
@@ -431,7 +429,7 @@ func TestRoomInfoGolden(t *testing.T) {
 	restrictedOnline := []mesh.NodeInfo{
 		{Name: "sandbox", Key: "k-sandbox", Platform: "linux/amd64"},
 	}
-	restrictedWire, err := marshalInfoJSONWithAgents(restrictedRoom, restrictedMe, restrictedOnline, nil)
+	restrictedWire, err := marshalInfoJSONWithAgents(restrictedRoom, restrictedMe, restrictedOnline, nil, nil)
 	if err != nil {
 		t.Fatalf("marshalInfoJSONWithAgents(restricted): %v", err)
 	}
@@ -446,11 +444,13 @@ func TestRoomInfoGolden(t *testing.T) {
 		},
 	}
 	sleepingMe := store.LookupResult{Room: sleepingRoom, Device: &dev}
-	sleepingWire, err := marshalInfoJSONWithAgents(sleepingRoom, sleepingMe, nil, nil)
+	sleepingWire, err := marshalInfoJSONWithAgents(sleepingRoom, sleepingMe, nil, nil, func(m store.Node) bool {
+		return m.Upstream == "now"
+	})
 	if err != nil {
-		t.Fatalf("marshalInfoJSONWithAgents(sleeping_wakeable_node): %v", err)
+		t.Fatalf("marshalInfoJSONWithAgents(sleeping_node): %v", err)
 	}
-	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/sleeping_wakeable_node", sleepingWire, parsed.Cases[5].Wire)
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/sleeping_node", sleepingWire, parsed.Cases[5].Wire)
 }
 
 func assertJSONSemanticallyEqual(t *testing.T, label string, got, want []byte) {

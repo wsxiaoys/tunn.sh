@@ -33,7 +33,7 @@ void main() {
     })
   >
   createCoordinator({
-    List<RoomNode> nodes = const [RoomNode(name: 'mac', online: false)],
+    List<RoomNode> nodes = const [RoomNode(name: 'mac', status: NodeStatus.offline)],
     SshTerminalRepository? terminalRepository,
     bool Function()? isTerminalOpen,
     Future<void> Function(
@@ -157,7 +157,7 @@ void main() {
   test('navigateToAgentTarget reuses open terminal route and prepares session', () async {
     const targetNode = RoomNode(
       name: 'mac',
-      online: true,
+      status: NodeStatus.online,
       agents: [
         RoomAgent(
           tab: 't-2',
@@ -192,7 +192,7 @@ void main() {
   test('scheduleTabJump clears switching state on timeout and on disconnect', () {
     const targetNode = RoomNode(
       name: 'mac',
-      online: true,
+      status: NodeStatus.online,
       agents: [
         RoomAgent(
           tab: 't-missing',
@@ -376,7 +376,7 @@ void main() {
     () async {
       const node = RoomNode(
         name: 'mac',
-        online: true,
+        status: NodeStatus.online,
         agents: [
           RoomAgent(
             tab: 't1',
@@ -405,7 +405,7 @@ void main() {
   );
 
   test('prepareTerminalSession probes a live session whose resume link is down', () async {
-    const onlineNode = RoomNode(name: 'mac', online: true);
+    const onlineNode = RoomNode(name: 'mac', status: NodeStatus.online);
     final route = ValueNotifier<TunnelRoute?>(
       const TunnelRoute(
         kind: TunnelRouteKind.direct,

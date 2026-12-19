@@ -99,7 +99,7 @@ void main() {
       controller.ingestSnapshot(
         status: RoomStatus.connecting,
         room: _room(
-          nodes: const [RoomNode(name: 'workstation-a', online: true)],
+          nodes: const [RoomNode(name: 'workstation-a', status: NodeStatus.online)],
         ),
       );
       expect(controller.isVisible, isFalse);
@@ -111,7 +111,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   tab: 'pane-1',
@@ -132,7 +132,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   tab: 'pane-1',
@@ -164,8 +164,8 @@ void main() {
         status: RoomStatus.ready,
         room: _room(
           nodes: const [
-            RoomNode(name: 'workstation-a', online: true),
-            RoomNode(name: 'build-box', online: false),
+            RoomNode(name: 'workstation-a', status: NodeStatus.online),
+            RoomNode(name: 'build-box', status: NodeStatus.offline),
           ],
         ),
       );
@@ -176,7 +176,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(tab: 'p-done', state: AgentState.done),
                 _agent(tab: 'p-work', state: AgentState.working),
@@ -185,7 +185,7 @@ void main() {
             ),
             RoomNode(
               name: 'build-box',
-              online: false,
+              status: NodeStatus.offline,
               agents: [
                 _agent(
                   tab: 'p-off',
@@ -205,7 +205,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   tab: 'p-blk',
@@ -229,7 +229,7 @@ void main() {
       controller.ingestSnapshot(
         status: RoomStatus.ready,
         room: _room(
-          nodes: const [RoomNode(name: 'workstation-a', online: true)],
+          nodes: const [RoomNode(name: 'workstation-a', status: NodeStatus.online)],
         ),
       );
 
@@ -237,7 +237,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               _agent(
                 tab: 'pane-1',
@@ -266,7 +266,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   tab: 'pane-1',
@@ -293,8 +293,8 @@ void main() {
           status: RoomStatus.ready,
           room: _room(
             nodes: const [
-              RoomNode(name: 'workstation-a', online: true),
-              RoomNode(name: 'build-box', online: true),
+              RoomNode(name: 'workstation-a', status: NodeStatus.online),
+              RoomNode(name: 'build-box', status: NodeStatus.online),
             ],
           ),
         );
@@ -306,7 +306,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'workstation-a',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   _agent(
                     tab: 'pane-1',
@@ -315,7 +315,7 @@ void main() {
                   ),
                 ],
               ),
-              const RoomNode(name: 'build-box', online: true),
+              const RoomNode(name: 'build-box', status: NodeStatus.online),
             ],
           ),
         );
@@ -330,7 +330,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'workstation-a',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   _agent(
                     tab: 'pane-1',
@@ -341,7 +341,7 @@ void main() {
               ),
               RoomNode(
                 name: 'build-box',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   _agent(
                     tab: 'pane-9',
@@ -369,7 +369,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'workstation-a',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   _agent(
                     tab: 'pane-1',
@@ -381,7 +381,7 @@ void main() {
               ),
               RoomNode(
                 name: 'build-box',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   _agent(
                     tab: 'pane-9',
@@ -414,8 +414,8 @@ void main() {
         status: RoomStatus.ready,
         room: _room(
           nodes: const [
-            RoomNode(name: 'workstation-a', online: true),
-            RoomNode(name: 'build-box', online: true),
+            RoomNode(name: 'workstation-a', status: NodeStatus.online),
+            RoomNode(name: 'build-box', status: NodeStatus.online),
           ],
         ),
       );
@@ -427,7 +427,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   tab: 'p1',
@@ -438,7 +438,7 @@ void main() {
             ),
             RoomNode(
               name: 'build-box',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   tab: 'p2',
@@ -460,7 +460,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   tab: 'p1',
@@ -471,7 +471,7 @@ void main() {
             ),
             RoomNode(
               name: 'build-box',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   tab: 'p2',
@@ -494,7 +494,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: false,
+              status: NodeStatus.offline,
               agents: [
                 _agent(
                   tab: 'p1',
@@ -503,7 +503,7 @@ void main() {
                 ),
               ],
             ),
-            const RoomNode(name: 'build-box', online: true),
+            const RoomNode(name: 'build-box', status: NodeStatus.online),
           ],
         ),
       );
@@ -518,7 +518,7 @@ void main() {
       controller.ingestSnapshot(
         status: RoomStatus.ready,
         room: _room(
-          nodes: const [RoomNode(name: 'workstation-a', online: true)],
+          nodes: const [RoomNode(name: 'workstation-a', status: NodeStatus.online)],
         ),
       );
 
@@ -526,7 +526,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               _agent(
                 tab: 'p1',
@@ -558,7 +558,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               _agent(
                 tab: 'p2',
@@ -598,7 +598,7 @@ void main() {
       addTearDown(controller.dispose);
 
       final baseline = _room(
-        nodes: const [RoomNode(name: 'workstation-a', online: true)],
+        nodes: const [RoomNode(name: 'workstation-a', status: NodeStatus.online)],
       );
       controller.ingestSnapshot(status: RoomStatus.ready, room: baseline);
 
@@ -606,7 +606,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               _agent(
                 tab: 'p1',
@@ -634,7 +634,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
+            status: NodeStatus.online,
             agents: [
               _agent(
                 tab: 'p1',
@@ -660,7 +660,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   tab: 'p2',
@@ -688,7 +688,7 @@ void main() {
       controller.ingestSnapshot(
         status: RoomStatus.ready,
         room: _room(
-          nodes: const [RoomNode(name: 'workstation-a', online: true)],
+          nodes: const [RoomNode(name: 'workstation-a', status: NodeStatus.online)],
         ),
       );
       controller.ingestSnapshot(
@@ -697,7 +697,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   tab: 'p1',
@@ -719,7 +719,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'dev-node',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   tab: 'p9',
@@ -745,7 +745,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'dev-node',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   tab: 'p9',
@@ -767,7 +767,7 @@ void main() {
         addTearDown(controller.dispose);
 
         final r1 = _room(
-          nodes: const [RoomNode(name: 'workstation-a', online: true)],
+          nodes: const [RoomNode(name: 'workstation-a', status: NodeStatus.online)],
         );
         controller.ingestSnapshot(status: RoomStatus.ready, room: r1);
 
@@ -776,7 +776,7 @@ void main() {
 
         // An in-flight pre-background refresh completes while still suspended.
         final r2 = _room(
-          nodes: const [RoomNode(name: 'workstation-a', online: true)],
+          nodes: const [RoomNode(name: 'workstation-a', status: NodeStatus.online)],
         );
         controller.ingestSnapshot(
           status: RoomStatus.ready,
@@ -791,7 +791,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   tab: 'p-bg',
@@ -810,7 +810,7 @@ void main() {
           nodes: [
             RoomNode(
               name: 'workstation-a',
-              online: true,
+              status: NodeStatus.online,
               agents: [
                 _agent(
                   tab: 'p-bg',
@@ -840,7 +840,7 @@ void main() {
         controller.ingestSnapshot(
           status: RoomStatus.ready,
           room: _room(
-            nodes: const [RoomNode(name: 'workstation-a', online: true)],
+            nodes: const [RoomNode(name: 'workstation-a', status: NodeStatus.online)],
           ),
         );
 
@@ -851,7 +851,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'workstation-a',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   _agent(tab: 'p1', state: AgentState.blocked, since: ''),
                 ],
@@ -869,7 +869,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'workstation-a',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   _agent(tab: 'p1', state: AgentState.working, since: ''),
                 ],
@@ -885,7 +885,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'workstation-a',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   _agent(tab: 'p1', state: AgentState.blocked, since: ''),
                 ],
@@ -906,7 +906,7 @@ void main() {
             nodes: [
               RoomNode(
                 name: 'workstation-a',
-                online: true,
+                status: NodeStatus.online,
                 agents: [
                   _agent(
                     tab: 'p2',

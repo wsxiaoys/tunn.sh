@@ -106,9 +106,9 @@ void main() {
     tester,
   ) async {
     final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
-      RoomNode(name: 'gpu', online: false),
-      RoomNode(name: 'nas', online: true),
+      RoomNode(name: 'laptop', status: NodeStatus.online),
+      RoomNode(name: 'gpu', status: NodeStatus.offline),
+      RoomNode(name: 'nas', status: NodeStatus.online),
     ]);
     final netcheck = FakeNetcheckProbe.manual();
     final ping = FakePingProbe.manual();
@@ -199,8 +199,8 @@ void main() {
     tester,
   ) async {
     final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
-      RoomNode(name: 'nas', online: true),
+      RoomNode(name: 'laptop', status: NodeStatus.online),
+      RoomNode(name: 'nas', status: NodeStatus.online),
     ]);
     final netcheck = FakeNetcheckProbe.manual();
     final ping = FakePingProbe.manual();
@@ -251,7 +251,7 @@ void main() {
   ) async {
     final names = ['a', 'b', 'c', 'd', 'e', 'f'];
     final controller = await readyController([
-      for (final n in names) RoomNode(name: n, online: true),
+      for (final n in names) RoomNode(name: n, status: NodeStatus.online),
     ]);
     final netcheck = FakeNetcheckProbe.manual();
     final ping = FakePingProbe.manual();
@@ -301,9 +301,9 @@ void main() {
     'updates each card as soon as its own ping settles, in any order',
     (tester) async {
       final controller = await readyController(const [
-        RoomNode(name: 'alpha', online: true),
-        RoomNode(name: 'beta', online: true),
-        RoomNode(name: 'gamma', online: true),
+        RoomNode(name: 'alpha', status: NodeStatus.online),
+        RoomNode(name: 'beta', status: NodeStatus.online),
+        RoomNode(name: 'gamma', status: NodeStatus.online),
       ]);
       final netcheck = FakeNetcheckProbe.manual();
       final ping = FakePingProbe.manual();
@@ -370,7 +370,7 @@ void main() {
     tester,
   ) async {
     final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'laptop', status: NodeStatus.online),
     ]);
     final netcheck = FakeNetcheckProbe.manual();
     final ping = FakePingProbe.manual();
@@ -428,8 +428,8 @@ void main() {
 
   testWidgets('retrying one node re-pings only that node', (tester) async {
     final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
-      RoomNode(name: 'nas', online: true),
+      RoomNode(name: 'laptop', status: NodeStatus.online),
+      RoomNode(name: 'nas', status: NodeStatus.online),
     ]);
     final netcheck = FakeNetcheckProbe.manual();
     final ping = FakePingProbe.manual();
@@ -477,7 +477,7 @@ void main() {
     tester,
   ) async {
     final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'laptop', status: NodeStatus.online),
     ]);
     final netcheck = FakeNetcheckProbe.manual();
     final ping = FakePingProbe.manual();
@@ -843,7 +843,7 @@ void main() {
     tester,
   ) async {
     final controller = await readyController(const [
-      RoomNode(name: 'gpu', online: false),
+      RoomNode(name: 'gpu', status: NodeStatus.offline),
     ]);
     final netcheck = FakeNetcheckProbe.manual();
     final ping = FakePingProbe.manual();
@@ -872,7 +872,7 @@ void main() {
   testWidgets('leaving the page with probes pending is safe', (tester) async {
     final names = ['a', 'b', 'c', 'd', 'e'];
     final controller = await readyController([
-      for (final n in names) RoomNode(name: n, online: true),
+      for (final n in names) RoomNode(name: n, status: NodeStatus.online),
     ]);
     final netcheck = FakeNetcheckProbe.manual();
     final ping = FakePingProbe.manual();
@@ -908,8 +908,8 @@ void main() {
 
     const longName = 'a-very-long-node-name-that-would-overflow-a-narrow-row';
     final controller = await readyController(const [
-      RoomNode(name: longName, online: true),
-      RoomNode(name: 'nas', online: true),
+      RoomNode(name: longName, status: NodeStatus.online),
+      RoomNode(name: 'nas', status: NodeStatus.online),
     ]);
     final netcheck = FakeNetcheckProbe.manual();
     final ping = FakePingProbe.manual();
