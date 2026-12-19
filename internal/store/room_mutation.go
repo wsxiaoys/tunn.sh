@@ -193,10 +193,12 @@ func (r *Room) removeDevice(name string) (Device, roomDelta, error) {
 
 // addNodeInput is a validated AddNode / EnrollNode request.
 type addNodeInput struct {
-	key        string
-	keyComment string
-	name       string // "" derives the name (or reuses existing device name)
-	restricted bool
+	key           string
+	keyComment    string
+	name          string // "" derives the name (or reuses existing device name)
+	restricted    bool
+	upstream      string
+	suffixOnClash bool
 }
 
 // prepareAddNode normalizes keyLine and validates name when given.
@@ -212,12 +214,14 @@ func prepareAddNode(keyLine, name string) (addNodeInput, error) {
 }
 
 // prepareEnrollNode normalizes keyLine and validates name (when non-empty) for EnrollNode.
-func prepareEnrollNode(keyLine, name string, restricted bool) (addNodeInput, error) {
+func prepareEnrollNode(keyLine, name string, restricted bool, upstream string, suffixOnClash bool) (addNodeInput, error) {
 	in, err := prepareAddNode(keyLine, name)
 	if err != nil {
 		return addNodeInput{}, err
 	}
 	in.restricted = restricted
+	in.upstream = upstream
+	in.suffixOnClash = suffixOnClash
 	return in, nil
 }
 
@@ -243,10 +247,14 @@ func (r *Room) addNode(in addNodeInput, keyOwner string, now time.Time) (Node, r
 	if name == "" {
 		name = uniqueName(*r, DeriveName(in.keyComment, in.key, true), in.key)
 	} else if r.nameTakenByOther(name, in.key) {
-		return Node{}, roomDelta{}, ErrNameTaken
+		if in.suffixOnClash {
+			name = uniqueName(*r, name, in.key)
+		} else {
+			return Node{}, roomDelta{}, ErrNameTaken
+		}
 	}
 
-	n := Node{Name: name, Key: in.key, Restricted: in.restricted, Added: now}
+	n := Node{Name: name, Key: in.key, Restricted: in.restricted, Upstream: in.upstream, Added: now}
 	r.Nodes = append(r.Nodes, n)
 	sortNodes(r.Nodes)
 

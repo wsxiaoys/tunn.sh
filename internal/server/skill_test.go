@@ -32,6 +32,7 @@ type keyedSession struct {
 func (f *keyedSession) Write(p []byte) (int, error) { return f.out.Write(p) }
 func (f *keyedSession) Stderr() io.ReadWriter       { return &f.err }
 func (f *keyedSession) PublicKey() ssh.PublicKey    { return f.pk }
+func (f *keyedSession) Context() ssh.Context        { return nil }
 
 type skillsTestFixture struct {
 	s        *Server

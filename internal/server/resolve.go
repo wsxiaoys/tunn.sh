@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
@@ -30,9 +31,9 @@ func (s *Server) cmdResolve(sess ssh.Session, args []string) int {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: resolve <name>")
 		return 2
 	}
-	out, err := s.resolveInfo(sessionKey(sess), args[0])
+	out, err := s.resolveInfo(sess.Context(), sessionKey(sess), args[0])
 	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		fmt.Fprintln(sess.Stderr(), formatServerErr(err))
 		return 1
 	}
 	b, err := json.Marshal(out)
@@ -49,13 +50,13 @@ func (s *Server) cmdResolve(sess ssh.Session, args []string) int {
 // is shared by the single-shot `resolve` command and the multiplexed `signal`
 // command's resolve op. It authorizes the caller with the same Mesh.Resolve
 // check `direct-tcpip` uses.
-func (s *Server) resolveInfo(key, arg string) (resolveOutput, error) {
+func (s *Server) resolveInfo(ctx context.Context, key, arg string) (resolveOutput, error) {
 	name, host, err := resolveTarget(arg)
 	if err != nil {
 		s.metrics.IncSignal("resolve", signalErrorResult(err))
 		return resolveOutput{}, err
 	}
-	t, err := s.Mesh.Resolve(key, host)
+	t, err := s.wakeOffline(ctx, key, host)
 	if err != nil {
 		s.metrics.IncSignal("resolve", signalErrorResult(err))
 		return resolveOutput{}, err

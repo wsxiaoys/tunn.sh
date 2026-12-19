@@ -49,7 +49,7 @@ func TestTicketMintVerify(t *testing.T) {
 	defer s2.Close()
 
 	now := time.Unix(1700000000, 0)
-	tok, err := s1.mintTicketAt("amber-otter-123456", 7, now, 5*time.Minute)
+	tok, err := s1.mintTicketAt("amber-otter-123456", 7, "", now, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("mintTicketAt: %v", err)
 	}
@@ -61,12 +61,25 @@ func TestTicketMintVerify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verifyTicket on peer edge: %v", err)
 	}
-	if claims.RoomID != "amber-otter-123456" || claims.ExpectedRev != 7 || claims.Exp != now.Add(5*time.Minute).Unix() {
-		t.Fatalf("claims = %+v, want room=amber-otter-123456 rev=7 exp=%d", claims, now.Add(5*time.Minute).Unix())
+	if claims.RoomID != "amber-otter-123456" || claims.ExpectedRev != 7 || claims.Exp != now.Add(5*time.Minute).Unix() || claims.Upstream != "" {
+		t.Fatalf("claims = %+v, want room=amber-otter-123456 rev=7 exp=%d upstream=\"\"", claims, now.Add(5*time.Minute).Unix())
+	}
+
+	// Ticket with upstream claim `u` round-trips through verifyTicket.
+	upTok, err := s1.mintTicketAt("amber-otter-123456", 7, "now", now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("mintTicketAt(upstream): %v", err)
+	}
+	upClaims, err := s2.verifyTicket(upTok, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("verifyTicket(upstream): %v", err)
+	}
+	if upClaims.Upstream != "now" || upClaims.RoomID != "amber-otter-123456" || upClaims.ExpectedRev != 7 {
+		t.Fatalf("upClaims = %+v, want upstream=now room=amber-otter-123456 rev=7", upClaims)
 	}
 
 	// Reusable ticket (expectedRev == 0).
-	reusable, err := s1.mintTicketAt("amber-otter-123456", 0, now, 5*time.Minute)
+	reusable, err := s1.mintTicketAt("amber-otter-123456", 0, "", now, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("mintTicketAt(rev=0): %v", err)
 	}
@@ -167,6 +180,10 @@ func TestConnectTicketE2E(t *testing.T) {
 	if !strings.HasPrefix(capturedTicket, ticketPrefix) {
 		t.Fatalf("capturedTicket = %q, want %q prefix", capturedTicket, ticketPrefix)
 	}
+	claims, err := s.verifyTicket(capturedTicket, time.Now())
+	if err != nil || claims.Upstream != "ops" {
+		t.Fatalf("verifyTicket(capturedTicket) = (%+v, %v), want Upstream=ops", claims, err)
+	}
 	ticket := capturedTicket
 
 	// 2. An already-enrolled node running `connect --ticket` gets alreadyNodeScript
@@ -203,6 +220,9 @@ func TestConnectTicketE2E(t *testing.T) {
 	if !res.Node.Restricted {
 		t.Fatalf("ticket-enrolled node1 Restricted = false, want true")
 	}
+	if res.Node.Upstream != "ops" {
+		t.Fatalf("ticket-enrolled node1 Upstream = %q, want %q", res.Node.Upstream, "ops")
+	}
 
 	// 4. A second unknown SSH key replaying the same ticket is rejected (single-use via Room.Rev).
 	node2Signer, node2Key := mintSigner(t)
@@ -219,7 +239,7 @@ func TestConnectTicketE2E(t *testing.T) {
 	}
 
 	// 5. Expired ticket is rejected.
-	expiredTicket, err := s.mintTicketAt(room.ID, 0, time.Now().Add(-10*time.Minute), 5*time.Minute)
+	expiredTicket, err := s.mintTicketAt(room.ID, 0, "", time.Now().Add(-10*time.Minute), 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +273,7 @@ func TestConnectTicketDefaultsToRestricted(t *testing.T) {
 	}
 
 	// Mint a reusable ticket (expectedRev=0) for this room.
-	ticket, err := h.s.mintTicket(h.room.ID, 0, 5*time.Minute)
+	ticket, err := h.s.mintTicket(h.room.ID, 0, "", 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,11 +407,11 @@ func TestCmdTicketMetricsAndRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	singleUse, err := s.mintTicket(room.ID, room.Rev, 5*time.Minute)
+	singleUse, err := s.mintTicket(room.ID, room.Rev, "", 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
-	expired, err := s.mintTicketAt(room.ID, 0, time.Now().Add(-10*time.Minute), 5*time.Minute)
+	expired, err := s.mintTicketAt(room.ID, 0, "", time.Now().Add(-10*time.Minute), 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +458,7 @@ func TestCmdTicketMetricsAndRateLimit(t *testing.T) {
 
 	// 5. 5th attempt from the same IP hits the per-IP rate limit -> result="rate_limited_ip"
 	//    and does not enroll the key even with a valid reusable ticket.
-	reusable, err := s.mintTicket(room.ID, 0, 5*time.Minute)
+	reusable, err := s.mintTicket(room.ID, 0, "", 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -453,5 +473,64 @@ func TestCmdTicketMetricsAndRateLimit(t *testing.T) {
 	}
 	if _, ok, err := s.Mesh.Store.Lookup(n3Key); err != nil || ok {
 		t.Fatalf("rate-limited key Lookup = (ok=%v, err=%v), want not enrolled", ok, err)
+	}
+}
+
+func TestConnectTicketUpstreamResolution(t *testing.T) {
+	t.Parallel()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	dir := t.TempDir()
+	clientBin := filepath.Join(dir, "tunn")
+	if err := os.WriteFile(clientBin, []byte("fake-tunn-client"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := newSSHTestServer(t, Config{
+		HostKeyPath:   filepath.Join(dir, "host_ed25519"),
+		RoomsDir:      filepath.Join(dir, "rooms"),
+		ClientPath:    clientBin,
+		ExecUpstreams: map[string]string{"now": upstream.URL},
+	})
+	addr := listenSSHTest(t, s, false).Addr().String()
+
+	_, adminKey := mintSigner(t)
+	room, err := s.Mesh.Store.CreateRoom(adminKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name           string
+		ticketUpstream string
+		wantUpstream   string
+	}{
+		{name: "configured", ticketUpstream: "now", wantUpstream: "now"},
+		{name: "unconfigured", ticketUpstream: "unknown-svc", wantUpstream: ""},
+		{name: "empty", ticketUpstream: "", wantUpstream: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tok, err := s.mintTicket(room.ID, 0, tc.ticketUpstream, 5*time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signer, key := mintSigner(t)
+			cl := dialSSH(t, addr, signer)
+			out, stderr, code := runSSH(t, cl, "connect --ticket "+tok)
+			if code != 0 || stderr != "" || !strings.Contains(out, `exec "$bin" connect --relay`) {
+				t.Fatalf("connect --ticket = (%d, stderr=%q, out=%q)", code, stderr, out)
+			}
+			res, ok, err := s.Mesh.Store.Lookup(key)
+			if err != nil || !ok || !res.IsNode() {
+				t.Fatalf("Lookup = (%+v, ok=%v, err=%v)", res, ok, err)
+			}
+			if res.Node.Upstream != tc.wantUpstream {
+				t.Fatalf("Node.Upstream = %q, want %q", res.Node.Upstream, tc.wantUpstream)
+			}
+		})
 	}
 }

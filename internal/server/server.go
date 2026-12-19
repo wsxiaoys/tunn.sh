@@ -33,6 +33,7 @@ import (
 	wishtea "charm.land/wish/v2/bubbletea"
 	proxyproto "github.com/pires/go-proxyproto"
 	gossh "golang.org/x/crypto/ssh"
+	"golang.org/x/sync/singleflight"
 
 	"tunn.sh/internal/edgehttp"
 	"tunn.sh/internal/interedge"
@@ -140,6 +141,9 @@ type Server struct {
 	execSigner    ed25519.PrivateKey
 	execClient    *http.Client
 	ticketKey     []byte
+
+	wakeGroup   singleflight.Group
+	wakeTimeout time.Duration
 }
 
 // New builds a tunn.sh server. Call ListenAndServeSSH or SSH.Serve(WrapSSHListener(ln)).

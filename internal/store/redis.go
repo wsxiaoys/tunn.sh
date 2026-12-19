@@ -581,30 +581,34 @@ func (s *Redis) EnrollNodeNamed(roomID, keyLine, name string) (Node, error) {
 // expectedRev (or any revision when expectedRev == 0), failing with
 // ErrRevMismatch otherwise.
 func (s *Redis) EnrollNodeAtRev(roomID string, expectedRev uint64, keyLine string) (Node, error) {
-	return s.EnrollNodeAtRevNamedRestricted(roomID, expectedRev, keyLine, "", false)
+	return s.enrollNodeAtRev(roomID, expectedRev, keyLine, "", false, "", false)
 }
 
 // EnrollNodeAtRevRestricted is like EnrollNodeAtRev, setting Restricted on a
 // newly enrolled node. If keyLine is already a node of roomID, its existing
 // Restricted value is left unchanged.
 func (s *Redis) EnrollNodeAtRevRestricted(roomID string, expectedRev uint64, keyLine string, restricted bool) (Node, error) {
-	return s.EnrollNodeAtRevNamedRestricted(roomID, expectedRev, keyLine, "", restricted)
+	return s.enrollNodeAtRev(roomID, expectedRev, keyLine, "", restricted, "", false)
 }
 
 // EnrollNodeAtRevNamed enrolls key as a node of roomID with an explicit name
 // (or derived name when name is empty) when the room is at expectedRev (or any
 // revision when expectedRev == 0), failing with ErrRevMismatch otherwise.
 func (s *Redis) EnrollNodeAtRevNamed(roomID string, expectedRev uint64, keyLine, name string) (Node, error) {
-	return s.EnrollNodeAtRevNamedRestricted(roomID, expectedRev, keyLine, name, false)
+	return s.enrollNodeAtRev(roomID, expectedRev, keyLine, name, false, "", false)
 }
 
-// EnrollNodeAtRevNamedRestricted enrolls key as a node of roomID with an
-// explicit name (or derived name when name is empty) and Restricted flag when
-// the room is at expectedRev (or any revision when expectedRev == 0). If
-// keyLine is already a node of roomID, its existing Restricted value is left
-// unchanged.
-func (s *Redis) EnrollNodeAtRevNamedRestricted(roomID string, expectedRev uint64, keyLine, name string, restricted bool) (Node, error) {
-	in, err := prepareEnrollNode(keyLine, name, restricted)
+// EnrollNodeAtRevNamedRestricted enrolls key as a node of roomID on the ticket
+// door: explicit name (suffixing on clash with another key instead of failing
+// with ErrNameTaken), Restricted flag, and optional exec Upstream key when the
+// room is at expectedRev (or any revision when expectedRev == 0). If keyLine is
+// already a node of roomID, its existing record is returned unchanged.
+func (s *Redis) EnrollNodeAtRevNamedRestricted(roomID string, expectedRev uint64, keyLine, name string, restricted bool, upstream string) (Node, error) {
+	return s.enrollNodeAtRev(roomID, expectedRev, keyLine, name, restricted, upstream, true)
+}
+
+func (s *Redis) enrollNodeAtRev(roomID string, expectedRev uint64, keyLine, name string, restricted bool, upstream string, suffixOnClash bool) (Node, error) {
+	in, err := prepareEnrollNode(keyLine, name, restricted, upstream, suffixOnClash)
 	if err != nil {
 		return Node{}, err
 	}

@@ -215,14 +215,29 @@ func (s *Server) cmdTicket(sess ssh.Session, key string, opts connectOpts) int {
 		fmt.Fprint(sess, inviteErrorScript(s.Public, ticketReason(err, "")))
 		return 0
 	}
-	if _, err := s.Mesh.EnrollAtRevNamedRestricted(claims.RoomID, claims.ExpectedRev, key, opts.name, true); err != nil {
+	upstream := ""
+	if claims.Upstream != "" {
+		if _, configured := s.execUpstreams[claims.Upstream]; configured {
+			upstream = claims.Upstream
+		}
+	}
+	nd, err := s.Mesh.EnrollAtRevNamedRestricted(claims.RoomID, claims.ExpectedRev, key, opts.name, true, upstream)
+	if err != nil {
 		s.metrics.IncPairAttempt(ticketErrorResult(err))
 		roomID := s.inviteRoomID(err, key)
 		fmt.Fprint(sess, inviteErrorScript(s.Public, ticketReason(err, roomID)))
 		return 0
 	}
 	s.metrics.IncPairAttempt("ok")
-	fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts))
+	script := bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts)
+	if nd.Name != "" {
+		if after, ok := strings.CutPrefix(script, "#!/bin/sh\n"); ok {
+			script = "#!/bin/sh\n# node name: " + nd.Name + "\n" + after
+		} else {
+			script = "# node name: " + nd.Name + "\n" + script
+		}
+	}
+	fmt.Fprint(sess, script)
 	return 0
 }
 

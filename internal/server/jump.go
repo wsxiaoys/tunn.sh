@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"strings"
@@ -49,7 +50,7 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 	if h, ok := strings.CutPrefix(dest, proto.ResumeTargetPrefix); ok {
 		dest, kind = h, proto.StreamSSHResume
 	}
-	t, stream, err := s.openTarget(key, dest, kind)
+	t, stream, err := s.openTarget(ctx, key, dest, kind)
 	if err != nil {
 		s.metrics.IncRelayStreamRejected(relayStreamRejectReason(err))
 		reason := gossh.ConnectionFailed
@@ -84,9 +85,10 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 	s.callers.closed(t.Room(), sess)
 }
 
-// openTarget resolves host for key and opens a stream of kind to it.
-func (s *Server) openTarget(key, host, kind string) (*mesh.Target, *mesh.Stream, error) {
-	t, err := s.Mesh.Resolve(key, host)
+// openTarget resolves host for key (waking an offline upstream-backed node
+// if configured) and opens a stream of kind to it.
+func (s *Server) openTarget(ctx context.Context, key, host, kind string) (*mesh.Target, *mesh.Stream, error) {
+	t, err := s.wakeOffline(ctx, key, host)
 	if err != nil {
 		return nil, nil, err
 	}
