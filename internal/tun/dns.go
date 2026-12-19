@@ -449,12 +449,10 @@ func writeDNSMessageTCP(w io.Writer, msg []byte) error {
 	if len(msg) > 65535 {
 		return errors.New("tun: DNS TCP message too large")
 	}
-	var lenBuf [2]byte
-	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(msg)))
-	if _, err := w.Write(lenBuf[:]); err != nil {
-		return err
-	}
-	_, err := w.Write(msg)
+	buf := make([]byte, 2+len(msg))
+	binary.BigEndian.PutUint16(buf[:2], uint16(len(msg)))
+	copy(buf[2:], msg)
+	_, err := w.Write(buf)
 	return err
 }
 

@@ -37,9 +37,11 @@ type Engine struct {
 	stack  *stack.Stack
 	tcpSem chan struct{}
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
+	closeMu sync.RWMutex
+	closed  bool
+	wg      sync.WaitGroup
 
 	activeTCP  atomic.Int64
 	totalTCP   atomic.Uint64
@@ -144,6 +146,16 @@ func (e *Engine) Stats() Stats {
 	}
 }
 
+func (e *Engine) tryAddWorker() bool {
+	e.closeMu.RLock()
+	defer e.closeMu.RUnlock()
+	if e.closed {
+		return false
+	}
+	e.wg.Add(1)
+	return true
+}
+
 // Close tears down the gVisor stack, TUN device, and all active TCP/UDP/DNS
 // handlers cleanly. Safe to call multiple times.
 func (e *Engine) Close() error {
@@ -151,6 +163,10 @@ func (e *Engine) Close() error {
 		return nil
 	}
 	e.closeOnce.Do(func() {
+		e.closeMu.Lock()
+		e.closed = true
+		e.closeMu.Unlock()
+
 		e.cancel()
 		if e.linkEP != nil {
 			e.linkEP.Close()
