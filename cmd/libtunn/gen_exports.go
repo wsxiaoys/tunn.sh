@@ -448,12 +448,21 @@ func mapCgoType(expr ast.Expr) (cgoType, error) {
 			switch pkg {
 			case "C":
 				switch sel {
+				case "int":
+					return cgoType{Native: "Int", Dart: "int"}, nil
+				case "uint":
+					return cgoType{Native: "UnsignedInt", Dart: "int"}, nil
 				case "int32_t":
 					return cgoType{Native: "Int32", Dart: "int"}, nil
 				case "int64_t":
 					return cgoType{Native: "Int64", Dart: "int"}, nil
 				case "uint64_t":
 					return cgoType{Native: "Uint64", Dart: "int"}, nil
+				case "tunn_protect_fd_fn":
+					return cgoType{
+						Native: "Pointer<NativeFunction<Int Function(Int)>>",
+						Dart:   "Pointer<NativeFunction<Int Function(Int)>>",
+					}, nil
 				}
 			case "unsafe":
 				if sel == "Pointer" {

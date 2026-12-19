@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netmon"
@@ -43,6 +44,26 @@ func ListenUDP(network, addr string) (net.PacketConn, error) {
 		netwin.TuneUDPBuffers(uc)
 	}
 	return pc, nil
+}
+
+// ListenUDPWithControl binds a local UDP socket with an optional syscall
+// control hook (e.g. mobile VPN socket protection) and tunes its kernel
+// send/receive buffers via internal/netwin.TuneUDPBuffers.
+func ListenUDPWithControl(ctrl func(network, address string, c syscall.RawConn) error) func(network, addr string) (net.PacketConn, error) {
+	if ctrl == nil {
+		return ListenUDP
+	}
+	return func(network, addr string) (net.PacketConn, error) {
+		lc := net.ListenConfig{Control: ctrl}
+		pc, err := lc.ListenPacket(context.Background(), network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if uc, ok := pc.(*net.UDPConn); ok {
+			netwin.TuneUDPBuffers(uc)
+		}
+		return pc, nil
+	}
 }
 
 // QuietStdLog silences the standard logger once unless TUNN_DEBUG is true.
@@ -96,7 +117,11 @@ func ApplyDialEnv(cfg *dial.Config, cacheDir, stateDir string) {
 		cfg.NetMonitor = NetMonitor()
 	}
 	if cfg.ListenUDP == nil {
-		cfg.ListenUDP = ListenUDP
+		if cfg.SocketControl != nil {
+			cfg.ListenUDP = ListenUDPWithControl(cfg.SocketControl)
+		} else {
+			cfg.ListenUDP = ListenUDP
+		}
 	}
 	if !cfg.DisableResume && !env.Bool("TUNN_RESUME", true) {
 		cfg.DisableResume = true
