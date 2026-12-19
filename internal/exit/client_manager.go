@@ -327,35 +327,68 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 
 	c.logf("exit: select node=%s", node.Name)
 	res, err := c.dialFn(ctx, node)
+	out := c.commitDial(res, err, dialCommitOpts{
+		node:        node,
+		myGen:       myGen,
+		waitCh:      waitCh,
+		clearOnFail: clearOnFail,
+		logVerb:     "select",
+		logDone:     "selected",
+	})
+	return out.st, out.err
+}
+
+type dialCommitOpts struct {
+	node             ExitNode
+	myGen            uint64
+	waitCh           chan struct{}
+	clearOnFail      bool
+	preserveRemoteIP bool
+	claimStream      bool
+	logVerb          string
+	logDone          string
+}
+
+type dialCommitResult struct {
+	sess  ExitSession
+	st    Status
+	stale bool
+	err   error
+}
+
+func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) dialCommitResult {
 	var dialRemoteIP netip.Addr
-	if err == nil && res.Session != nil {
+	if dialErr == nil && res.Session != nil {
 		dialRemoteIP = resolveDialRemoteIP(res)
 	}
 
 	c.mu.Lock()
-	close(waitCh)
-	if c.dialWait == waitCh {
+	close(opts.waitCh)
+	if c.dialWait == opts.waitCh {
 		c.dialWait = nil
 	}
-	if c.closed || c.gen != myGen {
+	if c.closed || c.gen != opts.myGen {
 		st := c.status
 		closed := c.closed
 		c.mu.Unlock()
-		if err == nil && res.Session != nil {
+		if dialErr == nil && res.Session != nil {
 			_ = res.Session.Close()
 		}
 		if closed {
-			return StatusIdle, ErrClientClosed
+			return dialCommitResult{st: StatusIdle, err: ErrClientClosed}
 		}
-		return st, err
+		return dialCommitResult{st: st, stale: true, err: dialErr}
 	}
-	if err != nil {
-		c.lastErr = err
+	if dialErr == nil && res.Session == nil {
+		dialErr = errors.New("exit: dial returned nil session")
+	}
+	if dialErr != nil {
+		c.lastErr = dialErr
 		st := StatusIdle
-		if errors.Is(err, ErrUDPBlocked) {
+		if errors.Is(dialErr, ErrUDPBlocked) {
 			st = StatusUDPBlocked
 		}
-		if clearOnFail {
+		if opts.clearOnFail {
 			c.node = ExitNode{}
 			c.remoteIP = netip.Addr{}
 			c.status = StatusIdle
@@ -363,62 +396,44 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 			c.status = st
 		}
 		c.mu.Unlock()
-		c.logf("exit: select failed node=%s status=%s err=%v", node.Name, st, err)
-		return st, err
-	}
-	if res.Session == nil {
-		nilErr := errors.New("exit: dial returned nil session")
-		c.lastErr = nilErr
-		if clearOnFail {
-			c.node = ExitNode{}
-			c.remoteIP = netip.Addr{}
-		}
-		c.status = StatusIdle
-		c.mu.Unlock()
-		c.logf("exit: select failed node=%s status=%s err=%v", node.Name, StatusIdle, nilErr)
-		return StatusIdle, nilErr
+		c.logf("exit: %s failed node=%s status=%s err=%v", opts.logVerb, opts.node.Name, st, dialErr)
+		return dialCommitResult{st: st, err: dialErr}
 	}
 
 	c.sess = res.Session
-	c.remoteIP = dialRemoteIP
+	if !opts.preserveRemoteIP || dialRemoteIP.IsValid() {
+		c.remoteIP = dialRemoteIP
+	}
 	c.status = StatusFromPathKind(res.PathKind)
 	c.lastActive = c.now()
 	c.lastErr = nil
+	if opts.claimStream {
+		c.activeStreams++
+	}
 	c.ensureReaperLocked()
+	sess := c.sess
 	st := c.status
+	remoteIP := c.remoteIP
 	c.mu.Unlock()
-	c.logf("exit: selected node=%s path=%s remote=%s", node.Name, st, formatRemoteIP(dialRemoteIP))
-	return st, nil
+	c.logf("exit: %s node=%s path=%s remote=%s", opts.logDone, opts.node.Name, st, formatRemoteIP(remoteIP))
+	return dialCommitResult{sess: sess, st: st}
 }
 
 // Clear clears the exit node selection, closes any active transport, and resets
 // status to StatusIdle. Subsequent traffic is rejected with ErrNoExitNode.
 func (c *Client) Clear() {
-	c.mu.Lock()
-	c.gen++
-	prevNode := c.node.Name
-	c.node = ExitNode{}
-	oldSess := c.sess
-	c.sess = nil
-	c.remoteIP = netip.Addr{}
-	c.activeStreams = 0
-	c.status = StatusIdle
-	c.lastErr = nil
-	c.mu.Unlock()
-
-	if prevNode != "" {
-		c.logf("exit: cleared node=%s", prevNode)
-	}
-	if oldSess != nil {
-		_ = oldSess.Close()
-	}
+	c.clear(nil)
 }
 
 // ClearIfSelected clears the exit node selection and closes any active
 // transport only if the currently selected node equals node.
 func (c *Client) ClearIfSelected(node ExitNode) {
+	c.clear(&node)
+}
+
+func (c *Client) clear(onlyIf *ExitNode) {
 	c.mu.Lock()
-	if c.node != node {
+	if onlyIf != nil && c.node != *onlyIf {
 		c.mu.Unlock()
 		return
 	}
@@ -560,64 +575,23 @@ func (c *Client) acquireSession(ctx context.Context) (ExitSession, uint64, error
 
 		c.logf("exit: redialing node=%s", node.Name)
 		res, err := c.dialFn(ctx, node)
-		var dialRemoteIP netip.Addr
-		if err == nil && res.Session != nil {
-			dialRemoteIP = resolveDialRemoteIP(res)
-		}
-
-		c.mu.Lock()
-		close(waitCh)
-		if c.dialWait == waitCh {
-			c.dialWait = nil
-		}
-		if c.closed || c.gen != myGen {
-			closed := c.closed
-			c.mu.Unlock()
-			if err == nil && res.Session != nil {
-				_ = res.Session.Close()
-			}
-			if closed {
-				return nil, 0, ErrClientClosed
-			}
+		out := c.commitDial(res, err, dialCommitOpts{
+			node:             node,
+			myGen:            myGen,
+			waitCh:           waitCh,
+			preserveRemoteIP: true,
+			claimStream:      true,
+			logVerb:          "redial",
+			logDone:          "redialed",
+		})
+		if out.stale {
 			// Selection changed mid-dial; loop to re-evaluate the new target.
 			continue
 		}
-		if err != nil {
-			c.lastErr = err
-			if errors.Is(err, ErrUDPBlocked) {
-				c.status = StatusUDPBlocked
-			} else {
-				c.status = StatusIdle
-			}
-			st := c.status
-			c.mu.Unlock()
-			c.logf("exit: redial failed node=%s status=%s err=%v", node.Name, st, err)
-			return nil, 0, err
+		if out.err != nil {
+			return nil, 0, out.err
 		}
-		if res.Session == nil {
-			nilErr := errors.New("exit: dial returned nil session")
-			c.lastErr = nilErr
-			c.status = StatusIdle
-			c.mu.Unlock()
-			c.logf("exit: redial failed node=%s status=%s err=%v", node.Name, StatusIdle, nilErr)
-			return nil, 0, nilErr
-		}
-
-		c.sess = res.Session
-		if dialRemoteIP.IsValid() {
-			c.remoteIP = dialRemoteIP
-		}
-		c.status = StatusFromPathKind(res.PathKind)
-		c.lastActive = c.now()
-		c.lastErr = nil
-		c.activeStreams++
-		c.ensureReaperLocked()
-		sess := c.sess
-		st := c.status
-		remoteIP := c.remoteIP
-		c.mu.Unlock()
-		c.logf("exit: redialed node=%s path=%s remote=%s", node.Name, st, formatRemoteIP(remoteIP))
-		return sess, myGen, nil
+		return out.sess, myGen, nil
 	}
 }
 

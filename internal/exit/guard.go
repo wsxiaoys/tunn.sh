@@ -9,69 +9,12 @@ import (
 	"tunn.sh/internal/x/netiface"
 )
 
-var (
-	// Extra IPv4 special-purpose prefixes excluded beyond netiface.IsPublic.
-	denyV4Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),      // RFC 1122 "this network"
-		netip.MustParsePrefix("192.0.0.0/24"),   // RFC 6890 IETF protocol assignments
-		netip.MustParsePrefix("192.88.99.0/24"), // RFC 7526 deprecated 6to4 relay anycast
-		netip.MustParsePrefix("240.0.0.0/4"),    // RFC 1112 reserved / future use
-	}
-
-	// Global unicast IPv6 allocation prefix required for non-4-in-6 IPv6.
-	allowV6Global = netip.MustParsePrefix("2000::/3")
-
-	// Special-purpose IPv6 prefixes inside 2000::/3 excluded from exit egress.
-	denyV6Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("2002::/16"),    // RFC 3056 6to4
-		netip.MustParsePrefix("2001::/32"),    // RFC 4380 Teredo
-		netip.MustParsePrefix("2001:2::/48"),  // RFC 5180 benchmarking
-		netip.MustParsePrefix("2001:10::/28"), // RFC 4843 ORCHID
-		netip.MustParsePrefix("2001:20::/28"), // RFC 7343 ORCHIDv2
-	}
-)
-
 // IsAllowedExitIP reports whether ip is a strictly public, globally routable
 // unicast destination allowed for outbound exit traffic.
-//
-// Rules:
-//   - Reject invalid addresses.
-//   - Reject any zoned address (ip.Zone() != "") BEFORE calling ip.Unmap().
-//   - Unmap 4-in-6 addresses and require netiface.IsPublic(ip) (which excludes
-//     loopback, link-local, multicast, unspecified, RFC1918, ULA fc00::/7,
-//     CGNAT 100.64.0.0/10, and RFC 2544 benchmarking 198.18.0.0/15).
-//   - For IPv4, additionally reject 0.0.0.0/8, 192.0.0.0/24, 192.88.99.0/24,
-//     and 240.0.0.0/4.
-//   - For non-4-in-6 IPv6, require 2000::/3 and exclude 2002::/16, 2001::/32,
-//     2001:2::/48, 2001:10::/28, and 2001:20::/28.
+// Delegates to netiface.IsAllowedExitIP so exit server egress guards and
+// client-side exitroute classification share a single source of truth.
 func IsAllowedExitIP(ip netip.Addr) bool {
-	if !ip.IsValid() {
-		return false
-	}
-	if ip.Zone() != "" {
-		return false
-	}
-	ip = ip.Unmap()
-	if !netiface.IsPublic(ip) {
-		return false
-	}
-	if ip.Is4() {
-		for _, p := range denyV4Prefixes {
-			if p.Contains(ip) {
-				return false
-			}
-		}
-		return true
-	}
-	if !allowV6Global.Contains(ip) {
-		return false
-	}
-	for _, p := range denyV6Prefixes {
-		if p.Contains(ip) {
-			return false
-		}
-	}
-	return true
+	return netiface.IsAllowedExitIP(ip)
 }
 
 // resolveAndFilter resolves target to concrete allowed public IPs.
