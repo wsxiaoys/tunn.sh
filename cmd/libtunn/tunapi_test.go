@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -583,5 +587,222 @@ func TestTunSetDefaultInterfaceDoesNotStallBehindInFlightNodeDial(t *testing.T) 
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("blockingTunNodeDialer did not observe cancellation")
+	}
+}
+
+type dualPathTunNodeDialer struct {
+	dialCalls atomic.Int32
+	rawCalls  atomic.Int32
+	cl        *ssh.Client
+}
+
+func (d *dualPathTunNodeDialer) Dial(_ context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
+	d.dialCalls.Add(1)
+	return d.cl, func() {}, nil
+}
+
+func (d *dualPathTunNodeDialer) DialRaw(_ context.Context, _ string) (net.Conn, error) {
+	d.rawCalls.Add(1)
+	c1, c2 := net.Pipe()
+	go func() {
+		_, _ = c2.Write([]byte("SSH-2.0-inner\r\n"))
+		_ = c2.Close()
+	}()
+	return c1, nil
+}
+
+// startDirectTCPIPSSHClient starts an in-process SSH server that accepts
+// "direct-tcpip" channels and writes "direct-tcpip:<host>:<port>" on each
+// channel, returning a connected *ssh.Client.
+func startDirectTCPIPSSHClient(t *testing.T) (*ssh.Client, func()) {
+	t.Helper()
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(host): %v", err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatalf("NewSignerFromKey(host): %v", err)
+	}
+	_, cliPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(client): %v", err)
+	}
+	cliSigner, err := ssh.NewSignerFromKey(cliPriv)
+	if err != nil {
+		t.Fatalf("NewSignerFromKey(client): %v", err)
+	}
+
+	srvCfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+			return &ssh.Permissions{}, nil
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		defer ln.Close()
+		sConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer sConn.Close()
+		sc, chans, reqs, err := ssh.NewServerConn(sConn, srvCfg)
+		if err != nil {
+			return
+		}
+		go ssh.DiscardRequests(reqs)
+		for nc := range chans {
+			if nc.ChannelType() != "direct-tcpip" {
+				_ = nc.Reject(ssh.UnknownChannelType, "unsupported")
+				continue
+			}
+			var payload struct {
+				Host       string
+				Port       uint32
+				OriginAddr string
+				OriginPort uint32
+			}
+			if err := ssh.Unmarshal(nc.ExtraData(), &payload); err != nil {
+				_ = nc.Reject(ssh.Prohibited, "bad payload")
+				continue
+			}
+			ch, chReqs, err := nc.Accept()
+			if err != nil {
+				continue
+			}
+			go ssh.DiscardRequests(chReqs)
+			go func(c ssh.Channel, h string, p uint32) {
+				defer c.Close()
+				_, _ = io.WriteString(c, "direct-tcpip:"+net.JoinHostPort(h, itoaUint32(p)))
+			}(ch, payload.Host, payload.Port)
+		}
+		_ = sc.Wait()
+	}()
+
+	cConn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		_ = ln.Close()
+		<-srvDone
+		t.Fatalf("net.Dial: %v", err)
+	}
+	cliCfg := &ssh.ClientConfig{
+		User:            "tunn",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(cliSigner)},
+		HostKeyCallback: ssh.FixedHostKey(hostSigner.PublicKey()),
+	}
+	sc, chans, reqs, err := ssh.NewClientConn(cConn, "workstation-a.tunn", cliCfg)
+	if err != nil {
+		_ = cConn.Close()
+		_ = ln.Close()
+		<-srvDone
+		t.Fatalf("NewClientConn: %v", err)
+	}
+	cl := ssh.NewClient(sc, chans, reqs)
+	cleanup := func() {
+		_ = cl.Close()
+		_ = cConn.Close()
+		_ = ln.Close()
+		<-srvDone
+	}
+	return cl, cleanup
+}
+
+func itoaUint32(v uint32) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [10]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[i:])
+}
+
+// TestTunSessionDialNodePort22VsDirectTCPIP verifies that Session.DialNode
+// routes port 22 directly through RawNodeDialer.DialRaw while port 8080 routes
+// through pooled Dial + direct-tcpip.
+func TestTunSessionDialNodePort22VsDirectTCPIP(t *testing.T) {
+	cl, cleanup := startDirectTCPIPSSHClient(t)
+	t.Cleanup(cleanup)
+
+	dialer := &dualPathTunNodeDialer{cl: cl}
+
+	origOpen := openTUNFromFD
+	origCloseFD := closeOwnedTUNFD
+	origExit := tunExitDialFactory
+	origNode := tunNodeDialFactory
+	openTUNFromFD = func(fd, mtu int) (wgtun.Device, error) { return newMockTUNDevice(mtu), nil }
+	closeOwnedTUNFD = func(int) {}
+	tunExitDialFactory = func(exitdial.DialerConfig) exit.DialFunc {
+		return func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
+		}
+	}
+	tunNodeDialFactory = func(exitdial.DialerConfig) exitdial.NodeDialer { return dialer }
+	t.Cleanup(func() {
+		openTUNFromFD = origOpen
+		closeOwnedTUNFD = origCloseFD
+		tunExitDialFactory = origExit
+		tunNodeDialFactory = origNode
+		setTunProtectCallback(nil)
+	})
+
+	key, hostKey := testKeyPEM(t)
+	nodes := `[{"name":"workstation-a","host_key":"` + hostKey + `"}]`
+
+	start := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "", "all", ""))
+	id, _ := start["id"].(string)
+	if id == "" {
+		t.Fatalf("tunStart failed: %v", start)
+	}
+	t.Cleanup(func() { _ = tunStop(id) })
+
+	sess := lookupTUN(id)
+	if sess == nil {
+		t.Fatal("lookupTUN returned nil")
+	}
+
+	// Port 22 must route through DialRaw without invoking pooled Dial.
+	conn22, err := sess.DialNode(context.Background(), "workstation-a", 22)
+	if err != nil {
+		t.Fatalf("Session.DialNode(22): %v", err)
+	}
+	got22, err := io.ReadAll(conn22)
+	_ = conn22.Close()
+	if err != nil {
+		t.Fatalf("ReadAll(port 22): %v", err)
+	}
+	if string(got22) != "SSH-2.0-inner\r\n" {
+		t.Fatalf("port 22 payload = %q, want %q", string(got22), "SSH-2.0-inner\r\n")
+	}
+	if dialer.rawCalls.Load() != 1 || dialer.dialCalls.Load() != 0 {
+		t.Fatalf("after port 22: rawCalls=%d dialCalls=%d, want 1/0", dialer.rawCalls.Load(), dialer.dialCalls.Load())
+	}
+
+	// Port 8080 must route through pooled Dial + direct-tcpip to 127.0.0.1:8080.
+	conn8080, err := sess.DialNode(context.Background(), "workstation-a", 8080)
+	if err != nil {
+		t.Fatalf("Session.DialNode(8080): %v", err)
+	}
+	got8080, err := io.ReadAll(conn8080)
+	_ = conn8080.Close()
+	if err != nil {
+		t.Fatalf("ReadAll(port 8080): %v", err)
+	}
+	if string(got8080) != "direct-tcpip:127.0.0.1:8080" {
+		t.Fatalf("port 8080 payload = %q, want %q", string(got8080), "direct-tcpip:127.0.0.1:8080")
+	}
+	if dialer.rawCalls.Load() != 1 || dialer.dialCalls.Load() != 1 {
+		t.Fatalf("after port 8080: rawCalls=%d dialCalls=%d, want 1/1", dialer.rawCalls.Load(), dialer.dialCalls.Load())
 	}
 }

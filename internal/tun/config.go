@@ -74,7 +74,8 @@ type Config struct {
 	// Exit dials outbound TCP and UDP flows for ActionExit destinations.
 	Exit ExitDialer
 	// DialNode dials pure L4 TCP connections to room nodes (<node>.tunn) for
-	// ActionNode destinations.
+	// ActionNode destinations: port 22 connects directly to the node's inner
+	// sshd, while other ports forward to 127.0.0.1:<port>.
 	DialNode func(ctx context.Context, node string, port uint16) (net.Conn, error)
 	// TCPReceiveBufferSize configures gVisor's default TCP receive buffer size
 	// (defaults to 256 KiB; auto-tuned up to 2 MiB).
