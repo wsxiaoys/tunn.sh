@@ -1,6 +1,7 @@
 package exit
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 
 const (
 	maxUDPDNSCacheEntries = 256
+	maxUDPDNSResolves     = 64
 	udpDNSResolveTimeout  = 5 * time.Second
 )
 
@@ -66,8 +68,9 @@ type udpNATManager struct {
 	sessions     map[uint16]*udpNATSession
 	pendingReasm map[uint16]*udpReassembler
 
-	dnsMu    sync.Mutex
-	dnsCache map[string]udpDNSCacheEntry
+	dnsMu      sync.Mutex
+	dnsCache   map[string]udpDNSCacheEntry
+	resolveSem chan struct{}
 
 	wg sync.WaitGroup
 }
@@ -89,6 +92,7 @@ func newUDPNATManager(srv *Server, conn *quic.Conn, opts ServeOptions) *udpNATMa
 		sessions:     make(map[uint16]*udpNATSession),
 		pendingReasm: make(map[uint16]*udpReassembler),
 		dnsCache:     make(map[string]udpDNSCacheEntry),
+		resolveSem:   make(chan struct{}, maxUDPDNSResolves),
 	}
 }
 
@@ -97,20 +101,20 @@ func newUDPNATManager(srv *Server, conn *quic.Conn, opts ServeOptions) *udpNATMa
 func (m *udpNATManager) run(ctx context.Context) {
 	defer m.CloseAll()
 
-	reapCtx, cancelReap := context.WithCancel(ctx)
-	defer cancelReap()
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		m.reapLoop(reapCtx)
+		m.reapLoop(runCtx)
 	}()
 
 	for {
-		raw, err := m.conn.ReceiveDatagram(ctx)
+		raw, err := m.conn.ReceiveDatagram(runCtx)
 		if err != nil {
 			return
 		}
-		m.handleDatagram(ctx, raw)
+		m.handleDatagram(runCtx, raw)
 	}
 }
 
@@ -137,20 +141,60 @@ func (m *udpNATManager) handleDatagram(ctx context.Context, raw []byte) {
 	}
 
 	// Strictly validate target with card 1's public-only egress guard BEFORE
-	// lazily allocating a UDP NAT socket.
-	dstIP, err := m.resolveUDPTarget(ctx, target)
+	// lazily allocating a UDP NAT socket. IP literals and cached domains run
+	// on the fast path with zero extra goroutine hop; uncached AtypDomain
+	// lookups run off the ReceiveDatagram loop so slow DNS never stalls other
+	// UDP sessions.
+	dstIP, resolved, err := m.resolveUDPTargetFast(ctx, target)
 	if err != nil {
 		return
 	}
+	if !resolved {
+		m.resolveAndForwardAsync(ctx, frame.SessionID, target, payload)
+		return
+	}
+	m.forwardToSession(ctx, frame.SessionID, dstIP, target.Port, payload)
+}
 
-	sess, ok := m.getOrCreateSession(ctx, frame.SessionID)
+func (m *udpNATManager) forwardToSession(ctx context.Context, sessionID uint16, dstIP netip.Addr, port uint16, payload []byte) {
+	sess, ok := m.getOrCreateSession(ctx, sessionID)
 	if !ok {
 		return
 	}
 	sess.touch(m.now())
 
-	dst := &net.UDPAddr{IP: dstIP.AsSlice(), Port: int(target.Port)}
+	dst := &net.UDPAddr{IP: dstIP.AsSlice(), Port: int(port)}
 	_, _ = sess.pc.WriteTo(payload, dst)
+}
+
+func (m *udpNATManager) resolveAndForwardAsync(ctx context.Context, sessionID uint16, target TargetAddr, payload []byte) {
+	select {
+	case m.resolveSem <- struct{}{}:
+	default:
+		// Drop like UDP when async DNS resolver concurrency is saturated.
+		return
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		<-m.resolveSem
+		return
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	payloadCopy := bytes.Clone(payload)
+	go func() {
+		defer m.wg.Done()
+		defer func() { <-m.resolveSem }()
+
+		dstIP, err := m.resolveAndCacheDomain(ctx, target)
+		if err != nil {
+			return
+		}
+		m.forwardToSession(ctx, sessionID, dstIP, target.Port, payloadCopy)
+	}()
 }
 
 func (m *udpNATManager) pushFragment(frame UDPFrame) (TargetAddr, []byte, bool) {
@@ -372,33 +416,50 @@ func (m *udpNATManager) prunePendingLocked() {
 	}
 }
 
-func (m *udpNATManager) resolveUDPTarget(ctx context.Context, target TargetAddr) (netip.Addr, error) {
+// resolveUDPTargetFast resolves IPv4/IPv6 literals, IP-literal domains, and
+// DNS-cached domains synchronously with zero goroutine overhead. When target is
+// an uncached AtypDomain that requires a blocking DNS lookup, it returns
+// (zero, false, nil) so the caller can dispatch it off the ReceiveDatagram loop.
+func (m *udpNATManager) resolveUDPTargetFast(ctx context.Context, target TargetAddr) (netip.Addr, bool, error) {
 	if target.Port == 0 {
-		return netip.Addr{}, ErrAddrNotAllowed
+		return netip.Addr{}, true, ErrAddrNotAllowed
 	}
 	if target.ATYP != AtypDomain {
 		ips, err := resolveAndFilter(ctx, target, m.srv.LookupIP)
 		if err != nil {
-			return netip.Addr{}, err
+			return netip.Addr{}, true, err
 		}
-		return preferIPv4(ips), nil
+		return preferIPv4(ips), true, nil
 	}
 
 	host := strings.TrimSpace(target.Domain)
 	if host == "" {
-		return netip.Addr{}, ErrAddrNotAllowed
+		return netip.Addr{}, true, ErrAddrNotAllowed
 	}
 	// IP literals sent as ATYP=Domain bypass DNS cache and go straight through resolveAndFilter.
 	unbracketed := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 	if _, err := netip.ParseAddr(unbracketed); err == nil {
 		ips, err := resolveAndFilter(ctx, target, m.srv.LookupIP)
 		if err != nil {
-			return netip.Addr{}, err
+			return netip.Addr{}, true, err
 		}
-		return preferIPv4(ips), nil
+		return preferIPv4(ips), true, nil
 	}
 
 	cacheKey := strings.ToLower(host)
+	now := m.now()
+	m.dnsMu.Lock()
+	if entry, ok := m.dnsCache[cacheKey]; ok && now.Before(entry.expiresAt) {
+		m.dnsMu.Unlock()
+		return entry.ip, true, nil
+	}
+	m.dnsMu.Unlock()
+
+	return netip.Addr{}, false, nil
+}
+
+func (m *udpNATManager) resolveAndCacheDomain(ctx context.Context, target TargetAddr) (netip.Addr, error) {
+	cacheKey := strings.ToLower(strings.TrimSpace(target.Domain))
 	now := m.now()
 	m.dnsMu.Lock()
 	if entry, ok := m.dnsCache[cacheKey]; ok && now.Before(entry.expiresAt) {
@@ -419,6 +480,7 @@ func (m *udpNATManager) resolveUDPTarget(ctx context.Context, target TargetAddr)
 	}
 	chosen := preferIPv4(ips)
 
+	now = m.now()
 	m.dnsMu.Lock()
 	if len(m.dnsCache) >= maxUDPDNSCacheEntries {
 		for k, v := range m.dnsCache {

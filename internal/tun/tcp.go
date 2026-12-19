@@ -82,6 +82,7 @@ func (e *Engine) handleTCP(r *tcp.ForwarderRequest) {
 	select {
 	case e.tcpSem <- struct{}{}:
 	default:
+		e.logfRateLimited(&e.lastTCPLimitLogNS, limitLogInterval, "tcp session limit (%d) reached; rejecting %s:%d", e.cfg.MaxInFlightTCP, dstIP, dstPort)
 		r.Complete(true)
 		return
 	}
@@ -145,6 +146,9 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 		upstream, err = dialDirectTCP(dialCtx, addr, e.cfg.ProtectFD)
 	}
 	if err != nil {
+		if e.ctx.Err() == nil {
+			e.logf("tcp dial %s:%d (%s) failed: %v", target, dstPort, action, err)
+		}
 		r.Complete(true)
 		return
 	}

@@ -19,9 +19,16 @@ import (
 
 const (
 	udpDNSIdleTimeout = 5 * time.Second
-	udpReadBufSize    = 65535
+	udpReadBufSize    = 64 << 10
 	stunUDPPort       = 3478
 )
+
+var udpCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, udpReadBufSize)
+		return &b
+	},
+}
 
 func (e *Engine) handleUDP(r *udp.ForwarderRequest) bool {
 	if e.ctx.Err() != nil {
@@ -35,15 +42,14 @@ func (e *Engine) handleUDP(r *udp.ForwarderRequest) bool {
 		return false
 	}
 
-	var wq waiter.Queue
-	ep, err := r.CreateEndpoint(&wq)
-	if err != nil {
-		return false
-	}
-	clientConn := gonet.NewUDPConn(&wq, ep)
-
-	// Intercept UDP/53 targeting the virtual DNS IP directly.
+	// Intercept UDP/53 targeting the virtual DNS IP directly (exempt from udpSem).
 	if dstIP == e.cfg.DNSAddr && dstPort == 53 {
+		var wq waiter.Queue
+		ep, err := r.CreateEndpoint(&wq)
+		if err != nil {
+			return false
+		}
+		clientConn := gonet.NewUDPConn(&wq, ep)
 		if !e.tryAddWorker() {
 			_ = clientConn.Close()
 			return true
@@ -57,8 +63,7 @@ func (e *Engine) handleUDP(r *udp.ForwarderRequest) bool {
 
 	target, ok := e.resolveTarget(dstIP)
 	if !ok {
-		_ = clientConn.Close()
-		return true
+		return false
 	}
 
 	action := exitroute.ActionDirect
@@ -69,50 +74,64 @@ func (e *Engine) handleUDP(r *udp.ForwarderRequest) bool {
 	// Room nodes (<node>.tunn) are TCP-only; drop UDP cleanly before STUN
 	// handling so *.tunn names never leak to public DNS.
 	if action == exitroute.ActionNode {
-		_ = clientConn.Close()
-		return true
+		return false
 	}
 
 	// Always send STUN probes (UDP/3478) directly over the physical interface
 	// so NAT detection and P2P hole-punching measure the device's real WAN
 	// mapping rather than the exit node's IP — even when the target hostname
 	// (e.g. tunn.sh) routes TCP/HTTPS through the exit node via a Fake-IP.
-	if dstPort == stunUDPPort {
-		if !e.tryAddWorker() {
-			_ = clientConn.Close()
-			return true
+	isSTUN := dstPort == stunUDPPort
+	if !isSTUN {
+		switch action {
+		case exitroute.ActionExit:
+			if e.cfg.Exit == nil {
+				return false
+			}
+		default: // ActionDirect
+			// Never send directly to an unroutable Fake-IP (e.g. stale Fake-IP
+			// after a live SetRoutePolicy switch); drop cleanly so client re-resolves.
+			if e.fakeIPs.Contains(dstIP) {
+				return false
+			}
 		}
-		go func() {
-			defer e.wg.Done()
-			e.serveUDPDirectTarget(clientConn, dstIP, target, dstPort)
-		}()
-		return true
 	}
 
-	switch action {
-	case exitroute.ActionExit:
-		if e.cfg.Exit == nil || !e.tryAddWorker() {
-			_ = clientConn.Close()
-			return true
-		}
-		go func() {
-			defer e.wg.Done()
-			e.serveUDPExit(clientConn, target, dstPort)
-		}()
-		return true
-	default: // ActionDirect
-		// Never send directly to an unroutable Fake-IP (e.g. stale Fake-IP
-		// after a live SetRoutePolicy switch); drop cleanly so client re-resolves.
-		if e.fakeIPs.Contains(dstIP) || !e.tryAddWorker() {
-			_ = clientConn.Close()
-			return true
-		}
-		go func() {
-			defer e.wg.Done()
-			e.serveUDPDirect(clientConn, dstIP, dstPort)
-		}()
-		return true
+	select {
+	case e.udpSem <- struct{}{}:
+	default:
+		e.logfRateLimited(&e.lastUDPLimitLogNS, limitLogInterval, "udp session limit (%d) reached; dropping %s:%d", e.cfg.MaxInFlightUDP, dstIP, dstPort)
+		return false
 	}
+
+	if !e.tryAddWorker() {
+		<-e.udpSem
+		return false
+	}
+
+	var wq waiter.Queue
+	ep, err := r.CreateEndpoint(&wq)
+	if err != nil {
+		<-e.udpSem
+		e.wg.Done()
+		return false
+	}
+	clientConn := gonet.NewUDPConn(&wq, ep)
+
+	go func() {
+		defer e.wg.Done()
+		defer func() { <-e.udpSem }()
+		if isSTUN {
+			e.serveUDPDirectTarget(clientConn, dstIP, target, dstPort)
+			return
+		}
+		if action == exitroute.ActionExit {
+			e.serveUDPExit(clientConn, target, dstPort)
+			return
+		}
+		e.serveUDPDirect(clientConn, dstIP, dstPort)
+	}()
+	return true
 }
 
 func (e *Engine) serveUDPDNS(clientConn *gonet.UDPConn) {
@@ -143,6 +162,7 @@ func (e *Engine) serveUDPExit(clientConn *gonet.UDPConn, targetHost string, dstP
 
 	targetAddr, err := exit.TargetAddrFromHostPort(targetHost, dstPort)
 	if err != nil {
+		e.logf("udp exit invalid target %s:%d: %v", targetHost, dstPort, err)
 		return
 	}
 
@@ -151,6 +171,9 @@ func (e *Engine) serveUDPExit(clientConn *gonet.UDPConn, targetHost string, dstP
 
 	udpSess, err := e.cfg.Exit.OpenUDP(sessCtx)
 	if err != nil {
+		if e.ctx.Err() == nil {
+			e.logf("udp exit open %s:%d failed: %v", targetHost, dstPort, err)
+		}
 		return
 	}
 	defer udpSess.Close()
@@ -173,7 +196,9 @@ func (e *Engine) serveUDPExit(clientConn *gonet.UDPConn, targetHost string, dstP
 	go func() {
 		defer wg.Done()
 		defer sessCancel()
-		buf := make([]byte, udpReadBufSize)
+		bp := udpCopyBufPool.Get().(*[]byte)
+		defer udpCopyBufPool.Put(bp)
+		buf := *bp
 		for {
 			_ = clientConn.SetReadDeadline(time.Now().Add(idleTimeout))
 			n, err := clientConn.Read(buf)
@@ -233,6 +258,9 @@ func (e *Engine) serveUDPDirect(clientConn *gonet.UDPConn, dstIP netip.Addr, dst
 
 	pc, err := listenDirectUDP(sessCtx, network, e.cfg.ProtectFD)
 	if err != nil {
+		if e.ctx.Err() == nil {
+			e.logf("udp direct listen %s:%d failed: %v", dstIP, dstPort, err)
+		}
 		return
 	}
 	defer pc.Close()
@@ -257,7 +285,9 @@ func (e *Engine) serveUDPDirect(clientConn *gonet.UDPConn, dstIP netip.Addr, dst
 	go func() {
 		defer wg.Done()
 		defer sessCancel()
-		buf := make([]byte, udpReadBufSize)
+		bp := udpCopyBufPool.Get().(*[]byte)
+		defer udpCopyBufPool.Put(bp)
+		buf := *bp
 		for {
 			_ = clientConn.SetReadDeadline(time.Now().Add(idleTimeout))
 			n, err := clientConn.Read(buf)
@@ -281,7 +311,9 @@ func (e *Engine) serveUDPDirect(clientConn *gonet.UDPConn, dstIP netip.Addr, dst
 	go func() {
 		defer wg.Done()
 		defer sessCancel()
-		buf := make([]byte, udpReadBufSize)
+		bp := udpCopyBufPool.Get().(*[]byte)
+		defer udpCopyBufPool.Put(bp)
+		buf := *bp
 		for {
 			_ = pc.SetReadDeadline(time.Now().Add(idleTimeout))
 			n, _, err := pc.ReadFrom(buf)

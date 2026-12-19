@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"time"
 
 	"golang.zx2c4.com/wireguard/tun"
@@ -21,6 +22,7 @@ const (
 	DefaultTCPReceiveBufferSize = 256 << 10
 	DefaultTCPSendBufferSize    = 256 << 10
 	DefaultMaxInFlightTCP       = 512
+	DefaultMaxInFlightUDP       = 256
 	DefaultUDPIdleTimeout       = 60 * time.Second
 )
 
@@ -42,6 +44,8 @@ var _ ExitDialer = (*exit.Client)(nil)
 type Config struct {
 	// Device is a pre-opened wireguard-go TUN device (used in tests or callers
 	// that open TUN themselves). When nil, FD must be > 0.
+	// On Start failure, a caller-provided Device is not closed; once Start
+	// succeeds, Engine.Close closes it.
 	Device tun.Device
 	// FD is an existing TUN file descriptor (e.g. iOS NEPacketTunnelProvider or
 	// Android VpnService.Builder.establish()). Ignored when Device != nil.
@@ -81,6 +85,9 @@ type Config struct {
 	// MaxInFlightTCP caps concurrent TCP connections handled by the engine
 	// (defaults to 512).
 	MaxInFlightTCP int
+	// MaxInFlightUDP caps concurrent UDP sessions handled by the engine
+	// (defaults to 256).
+	MaxInFlightUDP int
 	// UDPIdleTimeout bounds how long an idle UDP NAT session is retained
 	// (defaults to 60s).
 	UDPIdleTimeout time.Duration
@@ -108,9 +115,7 @@ func (c *Config) applyDefaults() {
 	if c.FakeIPPoolSize <= 0 {
 		c.FakeIPPoolSize = DefaultFakeIPPoolSize
 	}
-	if c.UpstreamDNS == "" {
-		c.UpstreamDNS = DefaultUpstreamDNS
-	}
+	c.UpstreamDNS = strings.TrimSpace(c.UpstreamDNS)
 	if c.Router == nil {
 		c.Router = exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll})
 	}
@@ -122,6 +127,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.MaxInFlightTCP <= 0 {
 		c.MaxInFlightTCP = DefaultMaxInFlightTCP
+	}
+	if c.MaxInFlightUDP <= 0 {
+		c.MaxInFlightUDP = DefaultMaxInFlightUDP
 	}
 	if c.UDPIdleTimeout <= 0 {
 		c.UDPIdleTimeout = DefaultUDPIdleTimeout

@@ -257,6 +257,13 @@ type dnsHandler struct {
 	protectFD   func(int) error
 	queries     *atomic.Uint64
 	fakeAllocs  *atomic.Uint64
+	logf        func(string, ...any)
+}
+
+func (h *dnsHandler) log(format string, args ...any) {
+	if h != nil && h.logf != nil {
+		h.logf(format, args...)
+	}
 }
 
 func (h *dnsHandler) HandleQuery(ctx context.Context, raw []byte, overTCP bool) ([]byte, error) {
@@ -281,6 +288,7 @@ func (h *dnsHandler) HandleQuery(ctx context.Context, raw []byte, overTCP bool) 
 		if q.Type == dnsmessage.TypeA && q.Class == dnsmessage.ClassINET {
 			ip, ok := h.fakeIPs.Allocate(qname)
 			if !ok {
+				h.log("dns fake-ip allocation failed for %s", qname)
 				return buildEmptyDNSResponse(hdr, q, true, dnsmessage.RCodeServerFailure)
 			}
 			if h.fakeAllocs != nil {
@@ -295,6 +303,9 @@ func (h *dnsHandler) HandleQuery(ctx context.Context, raw []byte, overTCP bool) 
 	default: // ActionDirect
 		resp, err := h.forwardUpstream(ctx, raw, overTCP)
 		if err != nil {
+			if ctx.Err() == nil {
+				h.log("dns upstream %s query %s failed: %v", h.effectiveUpstreamDNS(), qname, err)
+			}
 			return buildEmptyDNSResponse(hdr, q, true, dnsmessage.RCodeServerFailure)
 		}
 		h.recordDirectAnswers(qname, resp)
