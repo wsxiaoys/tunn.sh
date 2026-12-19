@@ -90,11 +90,51 @@ func TestClientDeps(t *testing.T) {
 		"tunn.sh/internal/push",
 		"github.com/redis/go-redis",
 		"github.com/prometheus/client_golang",
+		"gvisor.dev/gvisor",
+		"golang.zx2c4.com/wireguard",
+		"tunn.sh/internal/tun",
 	}
 	for _, d := range deps(t, "./cmd/tunn") {
 		for _, b := range bad {
 			if matchesBadDep(d, b) {
 				t.Errorf("cmd/tunn links %s", d)
+			}
+		}
+	}
+}
+
+// cmd/tunn and cmd/tunn.sh must never link the mobile TUN stack (gVisor /
+// wireguard-go), and internal/tun must stay free of os/exec and CLI/server/HTTP
+// rewrite layers so cmd/libtunn can import it cleanly.
+func TestTunDeps(t *testing.T) {
+	t.Parallel()
+	noTun := []string{
+		"gvisor.dev/gvisor",
+		"golang.zx2c4.com/wireguard",
+		"tunn.sh/internal/tun",
+	}
+	for _, pkg := range []string{"./cmd/tunn", "./cmd/tunn.sh"} {
+		for _, d := range deps(t, pkg) {
+			for _, b := range noTun {
+				if matchesBadDep(d, b) {
+					t.Errorf("%s links %s", pkg, d)
+				}
+			}
+		}
+	}
+
+	tunBad := []string{
+		"os/exec",
+		"tunn.sh/internal/httprewrite",
+		"tunn.sh/internal/server",
+		"tunn.sh/internal/device/cli",
+		"charm.land/",
+		"github.com/charmbracelet/",
+	}
+	for _, d := range deps(t, "./internal/tun") {
+		for _, b := range tunBad {
+			if matchesBadDep(d, b) {
+				t.Errorf("internal/tun links %s", d)
 			}
 		}
 	}

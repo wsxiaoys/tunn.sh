@@ -45,6 +45,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -139,6 +140,10 @@ type Config struct {
 	// Callers outside internal/x typically wrap net.ListenPacket with
 	// internal/netwin.TuneUDPBuffers.
 	ListenUDP func(network, addr string) (net.PacketConn, error)
+	// SocketControl, when non-nil, is passed to net.ListenConfig.Control when
+	// binding local UDP sockets (when ListenUDP is nil). Intended for mobile
+	// VPN socket protection (Android VpnService.protect / Darwin IP_BOUND_IF).
+	SocketControl func(network, address string, c syscall.RawConn) error
 
 	// Explicit feature flags (zero value = enabled).
 	DisableResume     bool
@@ -320,7 +325,7 @@ func Dial(ctx context.Context, cfg Config) (net.Conn, error) {
 		port:         port,
 		upgradeKick:  make(chan struct{}, 1),
 		degradeWake:  make(chan struct{}, 1),
-		udpTransport: udpTransport{newSocket: cfg.newSocket, listenUDP: cfg.ListenUDP, hasPublicV6: cfg.hasPublicV6, hasLocalV6: cfg.hasLocalV6},
+		udpTransport: udpTransport{newSocket: cfg.newSocket, listenUDP: cfg.ListenUDP, socketControl: cfg.SocketControl, hasPublicV6: cfg.hasPublicV6, hasLocalV6: cfg.hasLocalV6},
 	}
 	return r.dial(ctx)
 }

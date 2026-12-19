@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -39,6 +40,7 @@ type ProberConfig struct {
 	Disable0RTT     bool            // disable 0-RTT TLS session-ticket caching
 	DisableNATCache bool            // disable reading/writing the shared NAT cache
 	ListenUDP       func(network, addr string) (net.PacketConn, error)
+	SocketControl   func(network, address string, c syscall.RawConn) error
 
 	// Optional test seams (nil in production).
 	NewSocket   func() (net.PacketConn, error)
@@ -88,10 +90,11 @@ func NewProber(cfg ProberConfig) *Prober {
 	return &Prober{
 		cfg: cfg,
 		udp: udpTransport{
-			newSocket:   cfg.NewSocket,
-			listenUDP:   cfg.ListenUDP,
-			hasPublicV6: cfg.HasPublicV6,
-			hasLocalV6:  cfg.HasLocalV6,
+			newSocket:     cfg.NewSocket,
+			listenUDP:     cfg.ListenUDP,
+			socketControl: cfg.SocketControl,
+			hasPublicV6:   cfg.HasPublicV6,
+			hasLocalV6:    cfg.HasLocalV6,
 		},
 	}
 }
