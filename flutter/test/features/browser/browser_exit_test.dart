@@ -242,6 +242,94 @@ void main() {
         findsOneWidget,
       );
     });
+
+    testWidgets(
+      'routing section is hidden by default and unlocks after 5 taps on header',
+      (tester) async {
+        final routes = <String>[];
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            home: Scaffold(
+              body: BrowserExitSheet(
+                nodes: _sampleNodes,
+                selectedNodeName: 'tokyo-vps',
+                status: BrowserExitStatus.directWan,
+                onExitRouteChanged: routes.add,
+              ),
+            ),
+          ),
+        );
+
+        expect(find.byKey(const ValueKey('exit-route-section')), findsNothing);
+
+        final header = find.byKey(const ValueKey('exit-sheet-header'));
+        for (var i = 0; i < 4; i++) {
+          await tester.tap(header);
+          await tester.pump();
+        }
+        expect(find.byKey(const ValueKey('exit-route-section')), findsNothing);
+
+        // 5th tap unlocks the restrained Routing section.
+        await tester.tap(header);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('exit-route-section')), findsOneWidget);
+        expect(find.text('ROUTING'), findsOneWidget);
+        expect(find.byKey(const ValueKey('exit-route-code-input')), findsNothing);
+
+        // Selecting Bypass defaults region code to 86 and emits bypass:86.
+        await tester.tap(find.byKey(const ValueKey('exit-route-mode-bypass')));
+        await tester.pumpAndSettle();
+        expect(routes, ['bypass:86']);
+        expect(
+          find.byKey(const ValueKey('exit-route-code-input')),
+          findsOneWidget,
+        );
+
+        // Editing region code emits updated bypass:<code>.
+        await tester.enterText(
+          find.byKey(const ValueKey('exit-route-code-input')),
+          '44',
+        );
+        await tester.pump();
+        expect(routes.last, 'bypass:44');
+
+        // Switching to Only emits only:44.
+        await tester.tap(find.byKey(const ValueKey('exit-route-mode-only')));
+        await tester.pumpAndSettle();
+        expect(routes.last, 'only:44');
+
+        // Switching back to All emits "" and hides code input.
+        await tester.tap(find.byKey(const ValueKey('exit-route-mode-all')));
+        await tester.pumpAndSettle();
+        expect(routes.last, '');
+        expect(find.byKey(const ValueKey('exit-route-code-input')), findsNothing);
+      },
+    );
+
+    testWidgets('routing section auto-unlocks when exitRoute is non-empty', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: _darkTheme(),
+          home: const Scaffold(
+            body: BrowserExitSheet(
+              nodes: _sampleNodes,
+              selectedNodeName: 'tokyo-vps',
+              status: BrowserExitStatus.directWan,
+              exitRoute: 'only:86',
+            ),
+          ),
+        ),
+      );
+
+      expect(find.byKey(const ValueKey('exit-route-section')), findsOneWidget);
+      final field = tester.widget<TextField>(
+        find.byKey(const ValueKey('exit-route-code-input')),
+      );
+      expect(field.controller?.text, '86');
+    });
   });
 
   group('BrowserAddressBar exit badge', () {

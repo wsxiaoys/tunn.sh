@@ -10,8 +10,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/exitroute"
 )
 
 type fakeExitSession struct {
@@ -176,6 +178,7 @@ func TestExitRoutingPublicPrivateTunnAndClear(t *testing.T) {
 		"printer.local",
 		"nas.lan",
 		"tunn.sh",
+		"app.tunn.sh",
 		"127.0.0.1",
 		"10.0.0.5",
 		"192.168.1.2",
@@ -183,13 +186,13 @@ func TestExitRoutingPublicPrivateTunnAndClear(t *testing.T) {
 		"fe80::1%en0",
 		exitRemoteIP.String(),
 	} {
-		if !s.shouldBypassExit(host) {
-			t.Errorf("shouldBypassExit(%q) = false, want true", host)
+		if s.shouldUseExit(host) {
+			t.Errorf("shouldUseExit(%q) = true, want false", host)
 		}
 	}
 	for _, host := range []string{"example.com", "93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"} {
-		if s.shouldBypassExit(host) {
-			t.Errorf("shouldBypassExit(%q) = true, want false", host)
+		if !s.shouldUseExit(host) {
+			t.Errorf("shouldUseExit(%q) = false, want true", host)
 		}
 	}
 
@@ -368,8 +371,8 @@ func TestExitFailedSetExitClearsSelectionAndHostKeyRotation(t *testing.T) {
 
 	// 3. Special-purpose IPv4/IPv6 prefixes stay direct (aligned with exit.IsAllowedExitIP).
 	for _, host := range []string{"0.0.0.1", "192.0.0.1", "192.88.99.1", "240.0.0.1", "2002::1"} {
-		if !s.shouldBypassExit(host) {
-			t.Errorf("shouldBypassExit(%q) = false, want true", host)
+		if s.exitRouter.Match(host) != exitroute.ActionDirect {
+			t.Errorf("exitRouter.Match(%q) = %v, want ActionDirect", host, s.exitRouter.Match(host))
 		}
 	}
 }
@@ -503,5 +506,180 @@ func TestExitConcurrentSameNodeRetryPreservesHealthySession(t *testing.T) {
 	}
 	if healthySess.closed.Load() {
 		t.Fatal("stale failed SetExit closed the newer healthy session")
+	}
+}
+
+func TestSetExitRouteParsingAndSplitRouting(t *testing.T) {
+	signer := testSigner(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	directEchoAddr := startEcho(t)
+	exitEchoAddr := startEcho(t)
+
+	var directMu sync.Mutex
+	var directTargets []string
+	var exitSess *fakeExitSession
+	exitRemoteIP := netip.MustParseAddr("198.51.100.77")
+
+	s, err := Start(Config{
+		Relay:  "127.0.0.1:2222",
+		User:   "tunn",
+		Signer: signer,
+		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
+		ExitDial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+			exitSess = &fakeExitSession{backend: exitEchoAddr}
+			return exit.DialResult{
+				Session:  exitSess,
+				PathKind: "direct-wan",
+				RemoteIP: exitRemoteIP,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	s.directDial = func(_, addr string, _ time.Duration) (net.Conn, error) {
+		directMu.Lock()
+		directTargets = append(directTargets, addr)
+		directMu.Unlock()
+		return net.Dial("tcp", directEchoAddr)
+	}
+
+	resetCounts := func() {
+		directMu.Lock()
+		directTargets = nil
+		directMu.Unlock()
+		if exitSess != nil {
+			exitSess.mu.Lock()
+			exitSess.targets = nil
+			exitSess.mu.Unlock()
+		}
+	}
+	getDirect := func() []string {
+		directMu.Lock()
+		defer directMu.Unlock()
+		return append([]string(nil), directTargets...)
+	}
+
+	// Default policy is ModeAll (canonical "").
+	if got := s.ExitRoute(); got != "" {
+		t.Fatalf("default ExitRoute() = %q, want empty", got)
+	}
+
+	// Valid SetExitRoute inputs and canonical forms.
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"", ""},
+		{"all", ""},
+		{" ALL ", ""},
+		{"bypass:86", "bypass:86"},
+		{"only:86", "only:86"},
+		{"bypass:0x56", "bypass:86"},
+	} {
+		got, err := s.SetExitRoute(tc.raw)
+		if err != nil {
+			t.Fatalf("SetExitRoute(%q) unexpected error: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("SetExitRoute(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+		if cur := s.ExitRoute(); cur != tc.want {
+			t.Fatalf("ExitRoute() after %q = %q, want %q", tc.raw, cur, tc.want)
+		}
+	}
+
+	// Invalid SetExitRoute inputs return error and preserve previous policy.
+	if _, err := s.SetExitRoute("bypass:86"); err != nil {
+		t.Fatalf("SetExitRoute(bypass:86): %v", err)
+	}
+	for _, bad := range []string{"bypass", "bypass:0", "only:abc", "direct:86", "all:86"} {
+		if _, err := s.SetExitRoute(bad); err == nil {
+			t.Errorf("SetExitRoute(%q) = nil, want error", bad)
+		}
+	}
+	if got := s.ExitRoute(); got != "bypass:86" {
+		t.Fatalf("ExitRoute() after invalid inputs = %q, want bypass:86", got)
+	}
+
+	// Activate exit node.
+	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit: %v", err)
+	}
+
+	connect := func(host string, port int) {
+		t.Helper()
+		c, rep := via(t, s, host, port)
+		if rep != repSuccess {
+			t.Fatalf("CONNECT %s:%d rep = %#x, want success", host, port, rep)
+		}
+		const msg = "ping"
+		if _, err := io.WriteString(c, msg); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(readFull(t, c, len(msg))); got != msg {
+			t.Fatalf("echo(%s) = %q, want %q", host, got, msg)
+		}
+		_ = c.Close()
+	}
+
+	// 1. bypass:86 -> 0x56 IP/domain go direct; other public hosts go via exit.
+	if _, err := s.SetExitRoute("bypass:86"); err != nil {
+		t.Fatalf("SetExitRoute(bypass:86): %v", err)
+	}
+	resetCounts()
+	connect("223.5.5.5", 443)
+	connect("baidu.com", 443)
+	connect("8.8.8.8", 443)
+	connect("example.com", 443)
+
+	wantDirect := []string{"223.5.5.5:443", "baidu.com:443"}
+	wantExit := []string{"8.8.8.8:443", "example.com:443"}
+	if got := getDirect(); len(got) != len(wantDirect) || got[0] != wantDirect[0] || got[1] != wantDirect[1] {
+		t.Fatalf("bypass:86 direct targets = %v, want %v", got, wantDirect)
+	}
+	if got := exitSess.dialed(); len(got) != len(wantExit) || got[0] != wantExit[0] || got[1] != wantExit[1] {
+		t.Fatalf("bypass:86 exit targets = %v, want %v", got, wantExit)
+	}
+
+	// 2. only:86 -> 0x56 IP/domain go via exit; other public hosts go direct.
+	if _, err := s.SetExitRoute("only:86"); err != nil {
+		t.Fatalf("SetExitRoute(only:86): %v", err)
+	}
+	resetCounts()
+	connect("223.5.5.5", 443)
+	connect("baidu.com", 443)
+	connect("8.8.8.8", 443)
+	connect("example.com", 443)
+
+	wantDirect = []string{"8.8.8.8:443", "example.com:443"}
+	wantExit = []string{"223.5.5.5:443", "baidu.com:443"}
+	if got := getDirect(); len(got) != len(wantDirect) || got[0] != wantDirect[0] || got[1] != wantDirect[1] {
+		t.Fatalf("only:86 direct targets = %v, want %v", got, wantDirect)
+	}
+	if got := exitSess.dialed(); len(got) != len(wantExit) || got[0] != wantExit[0] || got[1] != wantExit[1] {
+		t.Fatalf("only:86 exit targets = %v, want %v", got, wantExit)
+	}
+
+	// 3. ModeAll -> all public hosts go via exit; private, tunn.sh, and exit self-IP stay direct.
+	if _, err := s.SetExitRoute("all"); err != nil {
+		t.Fatalf("SetExitRoute(all): %v", err)
+	}
+	resetCounts()
+	connect("223.5.5.5", 443)
+	connect("example.com", 443)
+	connect("10.0.0.5", 80)
+	connect("tunn.sh", 443)
+	connect(exitRemoteIP.String(), 443)
+
+	wantDirect = []string{"10.0.0.5:80", "tunn.sh:443", exitRemoteIP.String() + ":443"}
+	wantExit = []string{"223.5.5.5:443", "example.com:443"}
+	if got := getDirect(); len(got) != len(wantDirect) || got[0] != wantDirect[0] || got[1] != wantDirect[1] || got[2] != wantDirect[2] {
+		t.Fatalf("ModeAll direct targets = %v, want %v", got, wantDirect)
+	}
+	if got := exitSess.dialed(); len(got) != len(wantExit) || got[0] != wantExit[0] || got[1] != wantExit[1] {
+		t.Fatalf("ModeAll exit targets = %v, want %v", got, wantExit)
 	}
 }

@@ -36,6 +36,11 @@ abstract interface class TunnSocksBackend {
   /// `{"error":"..."}`.
   String setExit(String addr, String nodeName);
 
+  /// Updates the exit routing policy (e.g. `""`, `"all"`, `"bypass:86"`,
+  /// `"only:86"`) on the proxy at [addr]. Returns the bridge's raw JSON reply:
+  /// `{"ok":true,"route":"<canonical>"}` or `{"error":"..."}`.
+  String setExitRoute(String addr, String route);
+
   /// Drops the proxy's pooled node connections while keeping its listener, so
   /// a foregrounded browser keeps the address it is configured with. Returns
   /// the bridge's raw JSON reply: `{"ok":true}` or `{"error":"..."}`.
@@ -67,6 +72,7 @@ class TunnSocksLibrary implements TunnSocksBackend {
     this._updateNodes,
     this._setRewriteHosts,
     this._setExit,
+    this._setExitRoute,
     this._reset,
     this._stop,
     this._free,
@@ -76,6 +82,7 @@ class TunnSocksLibrary implements TunnSocksBackend {
   final TunnSocksUpdateNodesDart _updateNodes;
   final TunnSocksSetRewriteHostsDart _setRewriteHosts;
   final TunnSocksSetExitDart _setExit;
+  final TunnSocksSetExitRouteDart _setExitRoute;
   final TunnSocksResetDart _reset;
   final TunnSocksStopDart _stop;
   final TunnFreeDart _free;
@@ -91,6 +98,7 @@ class TunnSocksLibrary implements TunnSocksBackend {
         bindings.lookupTunnSocksUpdateNodes(),
         bindings.lookupTunnSocksSetRewriteHosts(),
         bindings.lookupTunnSocksSetExit(),
+        bindings.lookupTunnSocksSetExitRoute(),
         bindings.lookupTunnSocksReset(),
         bindings.lookupTunnSocksStop(),
         free,
@@ -175,6 +183,19 @@ class TunnSocksLibrary implements TunnSocksBackend {
       final nodeC = nodeName.toNativeUtf8(allocator: arena);
       return consumeNativeUtf8(
         _setExit(addrC, nodeC),
+        _free,
+        emptyError: _emptySocksReplyError,
+      );
+    });
+  }
+
+  @override
+  String setExitRoute(String addr, String route) {
+    return using((Arena arena) {
+      final addrC = addr.toNativeUtf8(allocator: arena);
+      final routeC = route.toNativeUtf8(allocator: arena);
+      return consumeNativeUtf8(
+        _setExitRoute(addrC, routeC),
         _free,
         emptyError: _emptySocksReplyError,
       );

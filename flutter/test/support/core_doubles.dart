@@ -91,6 +91,7 @@ class FakeSocksBackend implements TunnSocksBackend {
     this.updateReply = '{"ok":true}',
     this.setRewriteHostsReply = '{"ok":true}',
     this.setExitReply,
+    this.setExitRouteReply,
     this.resetReply = '{"ok":true}',
   });
 
@@ -99,6 +100,7 @@ class FakeSocksBackend implements TunnSocksBackend {
   String updateReply;
   String setRewriteHostsReply;
   String? setExitReply;
+  String? setExitRouteReply;
   String resetReply;
   final List<Map<String, String>> starts = <Map<String, String>>[];
   final List<String> resets = <String>[];
@@ -109,6 +111,7 @@ class FakeSocksBackend implements TunnSocksBackend {
   final List<Map<String, String>> rewriteHostUpdateCalls =
       <Map<String, String>>[];
   final List<Map<String, String>> exitCalls = <Map<String, String>>[];
+  final List<Map<String, String>> exitRouteCalls = <Map<String, String>>[];
 
   @override
   String start({
@@ -150,6 +153,16 @@ class FakeSocksBackend implements TunnSocksBackend {
     }
     final status = nodeName.isEmpty ? 'idle' : 'direct-wan';
     return '{"ok":true,"node":"$nodeName","status":"$status"}';
+  }
+
+  @override
+  String setExitRoute(String addr, String route) {
+    exitRouteCalls.add({'addr': addr, 'route': route});
+    if (setExitRouteReply != null) {
+      return setExitRouteReply!;
+    }
+    final canonical = route.trim().toLowerCase() == 'all' ? '' : route.trim();
+    return '{"ok":true,"route":"$canonical"}';
   }
 
   @override

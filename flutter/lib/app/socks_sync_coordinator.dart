@@ -128,6 +128,14 @@ class SocksSyncCoordinator {
         // Best-effort sync on startup.
       }
     }
+    final exitRoute = _browserWorkspace.exitRoute;
+    if (exitRoute.isNotEmpty) {
+      try {
+        proxy.setExitRoute(exitRoute);
+      } catch (_) {
+        // Best-effort sync on startup.
+      }
+    }
     if (!_disposed) {
       _endpointNotifier.value = endpoint;
     }

@@ -116,6 +116,31 @@ void main() {
     });
   });
 
+  group('parseTunnSocksSetExitRoute', () {
+    test('returns canonical route on ok and throws on error', () {
+      expect(
+        parseTunnSocksSetExitRoute('{"ok":true,"route":"bypass:86"}'),
+        'bypass:86',
+      );
+      expect(parseTunnSocksSetExitRoute('{"ok":true,"route":""}'), '');
+      expect(parseTunnSocksSetExitRoute('{"ok":true}'), '');
+      expect(
+        () => parseTunnSocksSetExitRoute('{"error":"invalid policy"}'),
+        throwsA(
+          isA<AppFailure>().having(
+            (e) => e.cause,
+            'cause',
+            'invalid policy',
+          ),
+        ),
+      );
+      expect(
+        () => parseTunnSocksSetExitRoute('{"ok":false}'),
+        throwsA(isA<AppFailure>()),
+      );
+    });
+  });
+
   group('TunnSocksProxy', () {
     test('starts the bridge and remembers the endpoint', () {
       final backend = FakeSocksBackend(startReply: _endpointReply);
@@ -212,6 +237,23 @@ void main() {
         () => proxy.setRewriteHosts(const ['laptop.tunn:5173']),
         throwsA(isA<AppFailure>()),
       );
+    });
+
+    test('setExitRoute sends addr and route and surfaces errors', () {
+      final backend = FakeSocksBackend(startReply: _endpointReply);
+      final proxy = TunnSocksProxy(backend);
+
+      expect(() => proxy.setExitRoute('bypass:86'), throwsA(isA<AppFailure>()));
+
+      proxy.start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+      proxy.setExitRoute('bypass:86');
+      expect(backend.exitRouteCalls.single, {
+        'addr': '127.0.0.1:54321',
+        'route': 'bypass:86',
+      });
+
+      backend.setExitRouteReply = '{"error":"invalid policy"}';
+      expect(() => proxy.setExitRoute('bad'), throwsA(isA<AppFailure>()));
     });
 
     test('resets the proxy keeping its listener', () {

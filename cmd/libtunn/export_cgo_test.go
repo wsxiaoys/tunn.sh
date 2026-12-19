@@ -29,6 +29,11 @@ func TestCGoStringAndExportsAcceptNil(t *testing.T) {
 			defer tunn_dial_free(p)
 			return cGoString(p)
 		},
+		"tunn_socks_set_exit_route": func() string {
+			p := tunn_socks_set_exit_route(nil, nil)
+			defer tunn_dial_free(p)
+			return cGoString(p)
+		},
 		"tunn_socks_reset": func() string { p := tunn_socks_reset(nil); defer tunn_dial_free(p); return cGoString(p) },
 		"tunn_room_info":   func() string { p := tunn_room_info(nil, nil, nil, nil); defer tunn_dial_free(p); return cGoString(p) },
 		"tunn_room_watch_start": func() string {

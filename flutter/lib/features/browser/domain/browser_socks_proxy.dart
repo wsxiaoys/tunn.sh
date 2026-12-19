@@ -90,6 +90,10 @@ abstract interface class BrowserSocksProxy {
   /// `idle`).
   Future<String> setExitAsync(String nodeName);
 
+  /// Updates the exit routing policy (e.g. `""`, `"all"`, `"bypass:86"`,
+  /// `"only:86"`) on the running proxy.
+  void setExitRoute(String route);
+
   /// Drops pooled connections and rebinds the listener synchronously.
   TunnSocksEndpoint reset();
 

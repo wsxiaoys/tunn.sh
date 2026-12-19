@@ -40,6 +40,7 @@ import (
 
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
 	"tunn.sh/internal/x/link"
@@ -146,6 +147,8 @@ type Server struct {
 	pass       string
 	dialer     Dialer
 	exitClient *exit.Client
+	exitRouter *exitroute.Router
+	directDial func(network, address string, timeout time.Duration) (net.Conn, error)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -228,6 +231,8 @@ func Start(cfg Config) (*Server, error) {
 	s := &Server{
 		ln: ln, user: user, pass: pass, dialer: d,
 		exitClient: exit.NewClient(exit.ClientConfig{Dial: exitDial, Log: logw}),
+		exitRouter: exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		directDial: net.DialTimeout,
 		ctx:        ctx, cancel: cancel, log: logw,
 		nodes: map[string]*nodeState{}, conns: map[net.Conn]*activeConn{},
 		rewriteHosts: map[string]struct{}{},
@@ -317,6 +322,28 @@ func (s *Server) SetExit(ctx context.Context, nodeName string) (exit.Status, err
 		HostKey: ns.hostKey,
 	}
 	return s.exitClient.SelectOrClear(ctx, target)
+}
+
+// SetExitRoute updates the exit routing policy used when an exit node is
+// active (e.g. "", "all", "bypass:86", "only:86"). It returns the canonical
+// policy string ("" for ModeAll).
+func (s *Server) SetExitRoute(raw string) (string, error) {
+	p, err := exitroute.ParsePolicy(raw)
+	if err != nil {
+		return "", err
+	}
+	if s.exitRouter != nil {
+		s.exitRouter.SetPolicy(p)
+	}
+	return p.String(), nil
+}
+
+// ExitRoute returns the canonical exit routing policy string ("" for ModeAll).
+func (s *Server) ExitRoute() string {
+	if s.exitRouter == nil {
+		return ""
+	}
+	return s.exitRouter.Policy().String()
 }
 
 // SetRewriteHosts atomically replaces the set of <node>.tunn:<port> origins
@@ -729,36 +756,38 @@ func (s *Server) isSelfTarget(host, port string) bool {
 	return err == nil && ip.Unmap().IsLoopback()
 }
 
-// shouldBypassExit reports whether host should stay on the local direct path
-// even when an exit node is active: local/private domains (localhost, *.local,
-// *.lan, tunn.sh), non-public or zoned IP literals, and the active exit node's
-// own remote IP (preventing hairpinning on NAT/EIP hosts).
-func (s *Server) shouldBypassExit(host string) bool {
+// isActiveExitIP reports whether host is a literal IP matching the active exit
+// node's own remote IP (preventing hairpinning on NAT/EIP hosts).
+func (s *Server) isActiveExitIP(host string) bool {
+	if s.exitClient == nil {
+		return false
+	}
+	exitIP := s.exitClient.RemoteIP()
+	if !exitIP.IsValid() {
+		return false
+	}
 	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
 	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
 		h = h[1 : len(h)-1]
 	}
-	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
-		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".lan") ||
-		h == "tunn.sh" {
-		return true
+	ip, err := netip.ParseAddr(h)
+	return err == nil && ip.Zone() == "" && ip.Unmap() == exitIP
+}
+
+// shouldUseExit reports whether host should route through the active exit node.
+func (s *Server) shouldUseExit(host string) bool {
+	if s.exitClient == nil || s.exitClient.SelectedNode().Name == "" {
+		return false
 	}
-	if ip, err := netip.ParseAddr(h); err == nil {
-		if ip.Zone() != "" || !exit.IsAllowedExitIP(ip) {
-			return true
-		}
-		if s.exitClient != nil {
-			if exitIP := s.exitClient.RemoteIP(); exitIP.IsValid() && ip.Unmap() == exitIP {
-				return true
-			}
-		}
+	if s.isActiveExitIP(host) {
+		return false
 	}
-	return false
+	return s.exitRouter != nil && s.exitRouter.Match(host) == exitroute.ActionExit
 }
 
 // open routes one request: a ".tunn" host goes to its node's loopback, public
-// targets go through the active exit node when one is selected, and everything
-// else is dialed directly.
+// targets matched by exitRouter go through the active exit node when one is
+// selected, and everything else is dialed directly.
 func (s *Server) open(req request) (io.ReadWriteCloser, error) {
 	if strings.HasSuffix(req.host, naming.TargetSuffix) {
 		name, ok := tunnNode(req.host)
@@ -770,7 +799,7 @@ func (s *Server) open(req request) (io.ReadWriteCloser, error) {
 	if s.isSelfTarget(req.host, req.port) {
 		return nil, &socksError{code: repConnectionNotAllowed, msg: "refusing self-connection"}
 	}
-	if s.exitClient != nil && s.exitClient.SelectedNode().Name != "" && !s.shouldBypassExit(req.host) {
+	if s.shouldUseExit(req.host) {
 		portNum, err := strconv.ParseUint(strings.TrimSpace(req.port), 10, 16)
 		if err != nil || portNum == 0 {
 			return nil, &socksError{code: repGeneralFailure, msg: "invalid port: " + req.port}
@@ -787,7 +816,7 @@ func (s *Server) open(req request) (io.ReadWriteCloser, error) {
 		// Exit node was cleared between SelectedNode() and DialTCP(); fall
 		// through to direct dial.
 	}
-	c, err := net.DialTimeout("tcp", net.JoinHostPort(req.host, req.port), directDialTimeout)
+	c, err := s.directDial("tcp", net.JoinHostPort(req.host, req.port), directDialTimeout)
 	if err != nil {
 		return nil, err
 	}

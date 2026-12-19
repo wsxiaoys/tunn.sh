@@ -187,6 +187,16 @@ func tunn_socks_set_exit(cAddr, cNode *C.char) *C.char {
 	return C.CString(socksSetExit(cGoString(cAddr), cGoString(cNode)))
 }
 
+// tunn_socks_set_exit_route updates the exit routing policy (e.g. "", "all",
+// "bypass:86", "only:86") on the proxy whose address tunn_socks_start returned.
+// It returns {"ok":true,"route":"<canonical>"} or {"error":"..."}. The caller
+// owns the returned string and frees it with tunn_dial_free.
+//
+//export tunn_socks_set_exit_route
+func tunn_socks_set_exit_route(cAddr, cRoute *C.char) *C.char {
+	return C.CString(socksSetExitRoute(cGoString(cAddr), cGoString(cRoute)))
+}
+
 // tunn_socks_reset drops the proxy's pooled node connections, closes its stale
 // loopback connections, and re-binds its 127.0.0.1 listener, so an app returning
 // to the foreground (whose suspended process had its listening socket reclaimed)
