@@ -499,7 +499,11 @@ func tunSetRoutePolicy(id, policy string) string {
 }
 
 // tunSetDefaultInterface updates the Darwin InterfaceBinder physical interface
-// index (IP_BOUND_IF / IPV6_BOUND_IF) on the running TUN engine.
+// index (IP_BOUND_IF / IPV6_BOUND_IF) on the running TUN engine. On an actual
+// interface switch (Wi-Fi <-> Cellular), it also resets the private relay pool,
+// evicts pooled node SSH clients, and resets the active exit transport (keeping
+// the selected exit node intact) so subsequent traffic re-dials on the new
+// interface immediately.
 func tunSetDefaultInterface(id string, ifIndex uint32) string {
 	inst := lookupTUN(id)
 	if inst == nil {
@@ -507,8 +511,22 @@ func tunSetDefaultInterface(id string, ifIndex uint32) string {
 	}
 	prev := inst.binder.InterfaceIndex()
 	inst.binder.SetInterfaceIndex(ifIndex)
-	if prev != 0 && prev != ifIndex && inst.pool != nil {
-		inst.pool.Reset()
+	if prev != 0 && prev != ifIndex {
+		if inst.pool != nil {
+			inst.pool.Reset()
+		}
+		inst.mu.Lock()
+		nodes := make([]*tunNodeState, 0, len(inst.nodes))
+		for _, ns := range inst.nodes {
+			nodes = append(nodes, ns)
+		}
+		inst.mu.Unlock()
+		for _, ns := range nodes {
+			ns.close()
+		}
+		if inst.exitClient != nil {
+			inst.exitClient.Reset()
+		}
 	}
 	return okJSON()
 }
@@ -545,7 +563,10 @@ type tunDialer struct {
 }
 
 func (d *tunDialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (*ssh.Client, func(), error) {
-	target := node + naming.TargetSuffix
+	target := strings.TrimSpace(node)
+	if !strings.HasSuffix(strings.ToLower(target), naming.TargetSuffix) {
+		target += naming.TargetSuffix
+	}
 	dcfg := dial.Config{
 		Relay:         d.cfg.relay,
 		Target:        target,
