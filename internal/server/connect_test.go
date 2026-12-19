@@ -402,7 +402,7 @@ func TestConnectInvalidNameDoesNotConsumeInviteOrTicket(t *testing.T) {
 	link := h.s.Pair.Create(h.room.ID, pair.KindNode)
 	t.Cleanup(link.Cancel)
 
-	ticket, err := h.s.mintTicketAt(h.room.ID, h.room.Rev, time.Now(), 5*time.Minute)
+	ticket, err := h.s.mintTicketAt(h.room.ID, h.room.Rev, "", time.Now(), 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +438,7 @@ func TestConnectTicketWithName(t *testing.T) {
 	h := newConnectHarness(t)
 
 	// 1. Unknown key + --name rig-abc -> enrolled with exact name "rig-abc" and Restricted=true.
-	reusableTicket, err := h.s.mintTicketAt(h.room.ID, 0, time.Now(), 5*time.Minute)
+	reusableTicket, err := h.s.mintTicketAt(h.room.ID, 0, "", time.Now(), 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,28 +459,34 @@ func TestConnectTicketWithName(t *testing.T) {
 		t.Fatalf("node1 Lookup = (%+v, ok=%v, err=%v), want restricted node named rig-abc", res, ok, err)
 	}
 
-	// 2. Conflicting --name -> readable error, key not enrolled.
+	// 2. Conflicting --name on the ticket door -> suffixed to rig-abc-1 and printed in bootstrapper.
 	node2Signer, node2Key := mintSigner(t)
 	c2 := dialSSH(t, h.addr, node2Signer)
-	out, _, code = runSSH(t, c2, "connect --name rig-abc --ticket "+reusableTicket)
-	if code != 0 || !strings.Contains(out, "already used in this room") || !strings.HasSuffix(strings.TrimSpace(out), "exit 1") {
-		t.Fatalf("conflicting --name with --ticket = (code=%d, out=%q), want readable conflict script", code, out)
+	out, stderr, code = runSSH(t, c2, "connect --name rig-abc --ticket "+reusableTicket)
+	if code != 0 || stderr != "" {
+		t.Fatalf("conflicting --name with --ticket = (code=%d, stderr=%q, out=%q)", code, stderr, out)
 	}
-	if strings.Contains(out, `exec "$bin" connect --relay`) {
-		t.Fatalf("conflicting --name unexpectedly got bootstrapScript:\n%s", out)
+	if !strings.Contains(out, `exec "$bin" connect --relay`) {
+		t.Fatalf("expected bootstrapScript, got:\n%s", out)
 	}
-	if _, ok, err := h.s.Mesh.Store.Lookup(node2Key); err != nil || ok {
-		t.Fatalf("node2 Lookup = (ok=%v, err=%v), want not enrolled", ok, err)
+	if !strings.Contains(out, "# node name: rig-abc-1\n") {
+		t.Fatalf("bootstrapScript missing assigned node name comment:\n%s", out)
+	}
+	res2, ok, err := h.s.Mesh.Store.Lookup(node2Key)
+	if err != nil || !ok || !res2.IsNode() || res2.Node.Name != "rig-abc-1" || !res2.Node.Restricted {
+		t.Fatalf("node2 Lookup = (%+v, ok=%v, err=%v), want restricted node named rig-abc-1", res2, ok, err)
 	}
 
 	// 3. No --name -> derived name (node-<hex>).
-	out, stderr, code = runSSH(t, c2, "connect --ticket "+reusableTicket)
+	node3Signer, node3Key := mintSigner(t)
+	c3 := dialSSH(t, h.addr, node3Signer)
+	out, stderr, code = runSSH(t, c3, "connect --ticket "+reusableTicket)
 	if code != 0 || stderr != "" || !strings.Contains(out, `exec "$bin" connect --relay`) {
 		t.Fatalf("connect --ticket (no name) = (code=%d, stderr=%q, out=%q)", code, stderr, out)
 	}
-	res2, ok, err := h.s.Mesh.Store.Lookup(node2Key)
-	if err != nil || !ok || !res2.IsNode() || !strings.HasPrefix(res2.Node.Name, "node-") {
-		t.Fatalf("node2 Lookup = (%+v, ok=%v, err=%v), want node-<hex>", res2, ok, err)
+	res3, ok, err := h.s.Mesh.Store.Lookup(node3Key)
+	if err != nil || !ok || !res3.IsNode() || !strings.HasPrefix(res3.Node.Name, "node-") {
+		t.Fatalf("node3 Lookup = (%+v, ok=%v, err=%v), want node-<hex>", res3, ok, err)
 	}
 }
 
@@ -637,7 +643,7 @@ func TestConnectAlreadyNodeRenameAndConflicts(t *testing.T) {
 	if _, pending := link.Pending(); pending || link.Done() {
 		t.Fatalf("invite link consumed on already-node refusal: pending=%v done=%v", pending, link.Done())
 	}
-	ticket, err := h.s.mintTicketAt(h.room.ID, revAfterRename, time.Now(), 5*time.Minute)
+	ticket, err := h.s.mintTicketAt(h.room.ID, revAfterRename, "", time.Now(), 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

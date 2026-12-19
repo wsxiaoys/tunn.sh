@@ -2,10 +2,12 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -63,6 +65,36 @@ func signExecRequest(priv ed25519.PrivateKey, method, path, ts string, body []by
 	return execSigPrefix + hex.EncodeToString(sig)
 }
 
+var errExecSignerUnavailable = errors.New("exec signer not initialized")
+
+func (s *Server) buildExecRequest(ctx context.Context, upstream *url.URL, payload execRequest, forwardedFor string) (*http.Request, error) {
+	if len(s.execSigner) != ed25519.PrivateKeySize {
+		return nil, errExecSignerUnavailable
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	target := *upstream
+	target.Path = execPath
+	target.RawPath = ""
+	target.RawQuery = ""
+	target.Fragment = ""
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	req.Header.Set("Content-Type", "application/json")
+	if forwardedFor != "" {
+		req.Header.Set("X-Forwarded-For", forwardedFor)
+	}
+	req.Header.Set(execTimestampHdr, ts)
+	req.Header.Set(execSignatureHdr, signExecRequest(s.execSigner, http.MethodPost, execPath, ts, body))
+	return req, nil
+}
+
 // ExecPublicKey returns the Ed25519 public key corresponding to the host key
 // used to sign exec upstream requests, or nil if the host key is not Ed25519.
 func (s *Server) ExecPublicKey() ed25519.PublicKey {
@@ -91,7 +123,7 @@ func (s *Server) cmdExec(sess ssh.Session, user string, upstream *url.URL, args 
 	if args == nil {
 		args = []string{}
 	}
-	ticket, err := s.mintTicket(res.Room.ID, res.Room.Rev, execTicketTTL)
+	ticket, err := s.mintTicket(res.Room.ID, res.Room.Rev, user, execTicketTTL)
 	if err != nil {
 		slog.Warn("exec ticket mint failed", "user", user, "room", res.Room.ID, "err", err)
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: failed to mint enrollment ticket")
@@ -103,37 +135,17 @@ func (s *Server) cmdExec(sess ssh.Session, user string, upstream *url.URL, args 
 		Ticket: ticket,
 		Args:   args,
 	}
-	body, err := json.Marshal(payload)
+	req, err := s.buildExecRequest(sess.Context(), upstream, payload, clientIP(sess.RemoteAddr()))
 	if err != nil {
-		slog.Warn("exec request marshal failed", "user", user, "err", err)
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: failed to encode %s request\n", user)
-		return 1
-	}
-
-	target := *upstream
-	target.Path = execPath
-	target.RawPath = ""
-	target.RawQuery = ""
-	target.Fragment = ""
-
-	req, err := http.NewRequestWithContext(sess.Context(), http.MethodPost, target.String(), bytes.NewReader(body))
-	if err != nil {
+		if errors.Is(err, errExecSignerUnavailable) {
+			slog.Warn("exec signer not initialized", "user", user, "room", res.Room.ID)
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: %s service unavailable\n", user)
+			return 1
+		}
 		slog.Warn("exec request build failed", "user", user, "err", err)
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: failed to build %s request\n", user)
 		return 1
 	}
-	if len(s.execSigner) != ed25519.PrivateKeySize {
-		slog.Warn("exec signer not initialized", "user", user, "room", res.Room.ID)
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %s service unavailable\n", user)
-		return 1
-	}
-	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	req.Header.Set("Content-Type", "application/json")
-	if ip := clientIP(sess.RemoteAddr()); ip != "" {
-		req.Header.Set("X-Forwarded-For", ip)
-	}
-	req.Header.Set(execTimestampHdr, ts)
-	req.Header.Set(execSignatureHdr, signExecRequest(s.execSigner, http.MethodPost, execPath, ts, body))
 
 	resp, err := s.execClient.Do(req)
 	if err != nil {

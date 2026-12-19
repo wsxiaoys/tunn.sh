@@ -944,3 +944,59 @@ func TestLocalEnrollNodeNamed(t *testing.T) {
 		t.Fatalf("re-enroll existing node = (%+v, %v), want idempotent rig-1", n1Again, err)
 	}
 }
+
+func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	k1 := newKey(t)
+	n1, err := s.EnrollNodeAtRevNamedRestricted(room.ID, room.Rev, k1, "sb-a1b2", true, "now")
+	if err != nil {
+		t.Fatalf("first ticket enroll: %v", err)
+	}
+	if n1.Name != "sb-a1b2" || !n1.Restricted || n1.Upstream != "now" {
+		t.Fatalf("n1 = %+v, want name=sb-a1b2 restricted=true upstream=now", n1)
+	}
+
+	// Ticket door suffixes on name clash with another key.
+	k2 := newKey(t)
+	n2, err := s.EnrollNodeAtRevNamedRestricted(room.ID, 0, k2, "sb-a1b2", true, "now")
+	if err != nil {
+		t.Fatalf("second ticket enroll: %v", err)
+	}
+	if n2.Name != "sb-a1b2-1" || !n2.Restricted || n2.Upstream != "now" {
+		t.Fatalf("n2 = %+v, want name=sb-a1b2-1 restricted=true upstream=now", n2)
+	}
+
+	// Reconnect of existing key is an idempotent no-op and preserves name & upstream.
+	n1Again, err := s.EnrollNodeAtRevNamedRestricted(room.ID, 0, k1, "sb-a1b2", true, "other")
+	if err != nil {
+		t.Fatalf("re-enroll k1: %v", err)
+	}
+	if n1Again.Name != "sb-a1b2" || n1Again.Upstream != "now" {
+		t.Fatalf("re-enroll k1 = %+v, want preserved name=sb-a1b2 upstream=now", n1Again)
+	}
+
+	// Non-ticket door (EnrollNodeNamed) still rejects a taken name with ErrNameTaken.
+	if _, err := s.EnrollNodeNamed(room.ID, newKey(t), "sb-a1b2"); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("EnrollNodeNamed(taken) = %v, want ErrNameTaken", err)
+	}
+
+	// Reload from disk preserves Upstream.
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("re-open: %v", err)
+	}
+	res, ok, err := s2.Lookup(k1)
+	if err != nil || !ok || !res.IsNode() || res.Node.Upstream != "now" {
+		t.Fatalf("reloaded Lookup(k1) = (%+v, ok=%v, err=%v), want upstream=now", res, ok, err)
+	}
+}

@@ -62,7 +62,7 @@ func (s *Server) cmdSignalWith(ctx context.Context, sess ssh.Session) int {
 		go func(req proto.SignalReq) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			resp := s.handleSignal(key, ip, req)
+			resp := s.handleSignal(ctx, key, ip, req)
 			wmu.Lock()
 			err := proto.WriteSignalResp(sess, resp)
 			wmu.Unlock()
@@ -79,11 +79,11 @@ func (s *Server) cmdSignalWith(ctx context.Context, sess ssh.Session) int {
 // returns OK with the op's payload; a failure sets Error and leaves OK false, so
 // the caller can tell an application error (this op) from the signal path being
 // unusable (the proxy reports proto.SignalUnavailable instead).
-func (s *Server) handleSignal(key, ip string, req proto.SignalReq) proto.SignalResp {
+func (s *Server) handleSignal(ctx context.Context, key, ip string, req proto.SignalReq) proto.SignalResp {
 	resp := proto.SignalResp{ID: req.ID}
 	switch req.Op {
 	case proto.SignalOpResolve:
-		info, err := s.resolveInfo(key, req.Target)
+		info, err := s.resolveInfo(ctx, key, req.Target)
 		if err != nil {
 			resp.Error, resp.Code = err.Error(), signalErrorCode(err)
 			return resp
@@ -100,7 +100,7 @@ func (s *Server) handleSignal(key, ip string, req proto.SignalReq) proto.SignalR
 		// payload (with the line terminator the node's reader frames on) and
 		// return the node's raw PunchResp line.
 		reqLine := append(append([]byte(nil), req.Payload...), '\n')
-		line, err := s.punchExchange(key, req.Target, reqLine)
+		line, err := s.punchExchange(ctx, key, req.Target, reqLine)
 		if err != nil {
 			resp.Error, resp.Code = err.Error(), signalErrorCode(err)
 			return resp
@@ -116,7 +116,7 @@ func (s *Server) handleSignal(key, ip string, req proto.SignalReq) proto.SignalR
 				return resp
 			}
 		}
-		rr, err := s.relaySignal(key, ip, req.Target, rreq)
+		rr, err := s.relaySignal(ctx, key, ip, req.Target, rreq)
 		if err != nil {
 			resp.Error, resp.Code = err.Error(), signalErrorCode(err)
 			return resp

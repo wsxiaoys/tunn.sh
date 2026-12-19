@@ -436,10 +436,10 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 	runSSH(t, cl, "resolve "+node.Name)
 	runSSH(t, cl, "resolve nonexistent")
 	runSSH(t, cl, "punch "+node.Name)
-	if resp := s.handleSignal(devKey, "127.0.0.1", proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: node.Name}); !resp.OK {
+	if resp := s.handleSignal(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: node.Name}); !resp.OK {
 		t.Fatalf("handleSignal resolve failed: %+v", resp)
 	}
-	if resp := s.handleSignal(devKey, "127.0.0.1", proto.SignalReq{ID: 2, Op: proto.SignalOpRelay, Target: node.Name}); !resp.OK {
+	if resp := s.handleSignal(t.Context(), devKey, "127.0.0.1", proto.SignalReq{ID: 2, Op: proto.SignalOpRelay, Target: node.Name}); !resp.OK {
 		t.Fatalf("handleSignal relay failed: %+v", resp)
 	}
 

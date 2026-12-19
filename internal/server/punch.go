@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -47,7 +48,7 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 		writePunchErr(sess, err)
 		return 1
 	}
-	t, err := s.Mesh.Resolve(sessionKey(sess), host)
+	t, err := s.wakeOffline(sess.Context(), sessionKey(sess), host)
 	if err != nil {
 		s.metrics.IncSignal("punch", signalErrorResult(err))
 		writePunchErr(sess, err)
@@ -121,13 +122,13 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 // reqLine — the signaling stays opaque end to end. Every failure (unknown,
 // offline or denied target, an old node, or a timeout) is an error, matching
 // cmdPunch's contract.
-func (s *Server) punchExchange(key, arg string, reqLine []byte) ([]byte, error) {
+func (s *Server) punchExchange(ctx context.Context, key, arg string, reqLine []byte) ([]byte, error) {
 	_, host, err := resolveTarget(arg)
 	if err != nil {
 		s.metrics.IncSignal("punch", signalErrorResult(err))
 		return nil, err
 	}
-	t, err := s.Mesh.Resolve(key, host)
+	t, err := s.wakeOffline(ctx, key, host)
 	if err != nil {
 		s.metrics.IncSignal("punch", signalErrorResult(err))
 		return nil, err
@@ -191,7 +192,7 @@ func readPunchReq(sess ssh.Session, timeout time.Duration) ([]byte, error) {
 // PunchResp line on stdout (so callers classify the refusal by Code without
 // parsing stderr) and as a human-readable line on stderr.
 func writePunchErr(sess ssh.Session, err error) {
-	msg := fmt.Sprintf("tunn.sh: %v", err)
+	msg := formatServerErr(err)
 	_ = proto.WritePunchLine(sess, link.PunchResp{
 		OK:    false,
 		Error: msg,

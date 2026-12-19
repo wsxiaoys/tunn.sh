@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -107,7 +108,7 @@ func (s *Server) cmdRelay(sess ssh.Session, args []string) int {
 	caller := sessionKey(sess)
 	// Authorize the caller before reading its request, so a denied or unknown
 	// target fails without waiting on input (matching cmdPunch).
-	t, err := s.relayTarget(caller, args[0])
+	t, err := s.relayTarget(sess.Context(), caller, args[0])
 	if err != nil {
 		writeRelayErr(sess, err)
 		return 1
@@ -145,14 +146,15 @@ func readRelayReq(sess ssh.Session, timeout time.Duration, req *link.RelayReq) e
 }
 
 // relayTarget authorizes caller against arg with the same Mesh.Resolve check
-// punch uses and returns the resolved target.
-func (s *Server) relayTarget(caller, arg string) (*mesh.Target, error) {
+// punch uses (waking an offline upstream-backed node if configured) and returns
+// the resolved target.
+func (s *Server) relayTarget(ctx context.Context, caller, arg string) (*mesh.Target, error) {
 	_, host, err := resolveTarget(arg)
 	if err != nil {
 		s.metrics.IncSignal("peer_relay_arm", signalErrorResult(err))
 		return nil, err
 	}
-	t, err := s.Mesh.Resolve(caller, host)
+	t, err := s.wakeOffline(ctx, caller, host)
 	if err != nil {
 		s.metrics.IncSignal("peer_relay_arm", signalErrorResult(err))
 		return nil, err
@@ -167,8 +169,8 @@ func (s *Server) relayTarget(caller, arg string) (*mesh.Target, error) {
 // available" error after a single round trip). It is shared by the single-shot
 // `relay` command and the multiplexed `signal` command's relay op; ip is the
 // caller's observed source IP (the proximity anchor in a relay pick).
-func (s *Server) relaySignal(caller, ip, arg string, req link.RelayReq) (link.RelayResp, error) {
-	t, err := s.relayTarget(caller, arg)
+func (s *Server) relaySignal(ctx context.Context, caller, ip, arg string, req link.RelayReq) (link.RelayResp, error) {
+	t, err := s.relayTarget(ctx, caller, arg)
 	if err != nil {
 		return link.RelayResp{}, err
 	}
@@ -374,7 +376,7 @@ func (s *Server) writeRelayResp(sess ssh.Session, resp link.RelayResp) int {
 // writeRelayErr reports a single-shot relay refusal both as a structured
 // RelayResp line on stdout and as a human-readable line on stderr.
 func writeRelayErr(sess ssh.Session, err error) {
-	msg := fmt.Sprintf("tunn.sh: %v", err)
+	msg := formatServerErr(err)
 	_ = proto.WriteRelayLine(sess, link.RelayResp{
 		OK:    false,
 		Error: msg,

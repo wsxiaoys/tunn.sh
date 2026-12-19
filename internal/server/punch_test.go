@@ -73,7 +73,8 @@ func (f *punchSession) Write(p []byte) (int, error) {
 func (f *punchSession) Stderr() io.ReadWriter    { return &f.err }
 func (f *punchSession) PublicKey() ssh.PublicKey { return f.pk }
 func (f *punchSession) CloseWrite() error        { f.writeClosed = true; return nil }
-func (f *punchSession) Close() error             { return nil }
+func (f *punchSession) Close() error         { return nil }
+func (f *punchSession) Context() ssh.Context { return nil }
 
 // silentPunchSession's stdin never yields a byte: Read blocks until Close, so a
 // test can prove cmdPunch's read of the caller's request line is bounded.

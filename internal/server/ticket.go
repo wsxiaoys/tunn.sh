@@ -32,6 +32,7 @@ type ticketClaims struct {
 	RoomID      string `json:"r"`
 	Exp         int64  `json:"e"`
 	ExpectedRev uint64 `json:"v,omitempty"` // >0 = strict single-use via Room.Rev; 0 = reusable until Exp
+	Upstream    string `json:"u,omitempty"`
 }
 
 // loadHostKeyMaterial derives the 32-byte HMAC-SHA256 signing key for stateless
@@ -90,11 +91,11 @@ func hostKeyMaterialFromPEM(pemBytes []byte) ([]byte, ed25519.PrivateKey, error)
 	return tk, execSigner, nil
 }
 
-func (s *Server) mintTicket(roomID string, expectedRev uint64, ttl time.Duration) (string, error) {
-	return s.mintTicketAt(roomID, expectedRev, time.Now(), ttl)
+func (s *Server) mintTicket(roomID string, expectedRev uint64, upstream string, ttl time.Duration) (string, error) {
+	return s.mintTicketAt(roomID, expectedRev, upstream, time.Now(), ttl)
 }
 
-func (s *Server) mintTicketAt(roomID string, expectedRev uint64, now time.Time, ttl time.Duration) (string, error) {
+func (s *Server) mintTicketAt(roomID string, expectedRev uint64, upstream string, now time.Time, ttl time.Duration) (string, error) {
 	if len(s.ticketKey) == 0 {
 		return "", errors.New("ticket signing key not initialized")
 	}
@@ -108,6 +109,7 @@ func (s *Server) mintTicketAt(roomID string, expectedRev uint64, now time.Time, 
 		RoomID:      roomID,
 		Exp:         now.Add(ttl).Unix(),
 		ExpectedRev: expectedRev,
+		Upstream:    upstream,
 	}
 	rawJSON, err := json.Marshal(claims)
 	if err != nil {

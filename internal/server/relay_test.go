@@ -43,7 +43,8 @@ func (f *relaySession) Write(p []byte) (int, error) { return f.out.Write(p) }
 func (f *relaySession) Stderr() io.ReadWriter       { return &f.err }
 func (f *relaySession) PublicKey() ssh.PublicKey    { return f.pk }
 func (f *relaySession) RemoteAddr() net.Addr        { return f.addr }
-func (f *relaySession) Close() error                { return nil }
+func (f *relaySession) Close() error         { return nil }
+func (f *relaySession) Context() ssh.Context { return nil }
 
 // relayHello is a node hello advertising the relay kind with one srflx
 // candidate, as a direct-listener node reports.

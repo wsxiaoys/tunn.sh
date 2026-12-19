@@ -706,3 +706,45 @@ func TestRedisEnrollNodeAtRevRestricted(t *testing.T) {
 		t.Fatalf("Cache.Lookup(kCached) = (%+v, ok=%v, err=%v), want Restricted=true", res, ok, err)
 	}
 }
+
+func TestRedisTicketDoorSuffixAndUpstream(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	s, err := OpenRedis("redis://" + mr.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	k1 := newKey(t)
+	n1, err := s.EnrollNodeAtRevNamedRestricted(room.ID, room.Rev, k1, "sb-a1b2", true, "now")
+	if err != nil || n1.Name != "sb-a1b2" || !n1.Restricted || n1.Upstream != "now" {
+		t.Fatalf("n1 = (%+v, %v), want name=sb-a1b2 restricted=true upstream=now", n1, err)
+	}
+
+	k2 := newKey(t)
+	n2, err := s.EnrollNodeAtRevNamedRestricted(room.ID, 0, k2, "sb-a1b2", true, "now")
+	if err != nil || n2.Name != "sb-a1b2-1" || !n2.Restricted || n2.Upstream != "now" {
+		t.Fatalf("n2 = (%+v, %v), want name=sb-a1b2-1 restricted=true upstream=now", n2, err)
+	}
+
+	// Reconnect keeps original name & upstream.
+	n1Again, err := s.EnrollNodeAtRevNamedRestricted(room.ID, 0, k1, "sb-a1b2", true, "")
+	if err != nil || n1Again.Name != "sb-a1b2" || n1Again.Upstream != "now" {
+		t.Fatalf("re-enroll k1 = (%+v, %v), want preserved name=sb-a1b2 upstream=now", n1Again, err)
+	}
+
+	// Non-ticket door still rejects with ErrNameTaken.
+	if _, err := s.EnrollNodeNamed(room.ID, newKey(t), "sb-a1b2"); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("EnrollNodeNamed(taken) = %v, want ErrNameTaken", err)
+	}
+
+	// Persisted in Redis.
+	res, ok, err := s.Lookup(k1)
+	if err != nil || !ok || !res.IsNode() || res.Node.Upstream != "now" {
+		t.Fatalf("Lookup(k1) = (%+v, ok=%v, err=%v), want upstream=now", res, ok, err)
+	}
+}
