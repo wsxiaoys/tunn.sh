@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -156,10 +157,19 @@ type udpTransport struct {
 	srflxAlt *link.Candidate
 
 	// Socket binder and test seams copied from the owner's config at construction.
-	newSocket   func() (net.PacketConn, error)
-	listenUDP   func(network, addr string) (net.PacketConn, error)
-	hasPublicV6 func() bool
-	hasLocalV6  func() bool
+	newSocket     func() (net.PacketConn, error)
+	listenUDP     func(network, addr string) (net.PacketConn, error)
+	socketControl func(network, address string, c syscall.RawConn) error
+	hasPublicV6   func() bool
+	hasLocalV6    func() bool
+}
+
+func listenUDPWithControl(network, addr string, control func(network, address string, c syscall.RawConn) error) (net.PacketConn, error) {
+	if control == nil {
+		return net.ListenPacket(network, addr)
+	}
+	lc := net.ListenConfig{Control: control}
+	return lc.ListenPacket(context.Background(), network, addr)
 }
 
 // bind returns the caller's local UDP socket: the shared transport for STUN,
@@ -171,7 +181,7 @@ func (u *udpTransport) bind() (net.PacketConn, error) {
 	if u.listenUDP != nil {
 		return u.listenUDP("udp", ":0")
 	}
-	return net.ListenPacket("udp", ":0")
+	return listenUDPWithControl("udp", ":0", u.socketControl)
 }
 
 func (u *udpTransport) installLocked(b udpBundle) {
