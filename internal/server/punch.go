@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +37,23 @@ func (s *Server) punchExchange(ctx context.Context, key, arg string, reqLine []b
 		return nil, err
 	}
 	stream, err := s.Mesh.OpenWithPayload(t, proto.StreamPunch, reqLine)
+	if err != nil && errors.Is(err, mesh.ErrOffline) {
+		if werr := s.wakeIfOffline(ctx, key, host, err); werr != nil {
+			s.metrics.IncSignal("punch", signalErrorResult(werr))
+			return nil, werr
+		}
+		t, err = s.Mesh.Resolve(key, host)
+		if err != nil {
+			s.metrics.IncSignal("punch", signalErrorResult(err))
+			return nil, err
+		}
+		if !t.Serves(proto.StreamPunch) {
+			err := mesh.Unsupported(proto.StreamPunch)
+			s.metrics.IncSignal("punch", signalErrorResult(err))
+			return nil, err
+		}
+		stream, err = s.Mesh.OpenWithPayload(t, proto.StreamPunch, reqLine)
+	}
 	if err != nil {
 		s.metrics.IncSignal("punch", signalErrorResult(err))
 		return nil, err

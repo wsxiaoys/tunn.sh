@@ -113,14 +113,15 @@ func (s *Server) relaySignal(ctx context.Context, caller, ip, arg string, req li
 	if err != nil {
 		return link.RelayResp{}, err
 	}
-	return s.relayOffers(caller, ip, t, req), nil
+	_, host, _ := resolveTarget(arg)
+	return s.relayOffers(ctx, caller, ip, host, t, req), nil
 }
 
 // relayOffers picks the in-room relays for a resolved target and arms them,
 // building the caller's RelayResp.
-func (s *Server) relayOffers(caller, ip string, t *mesh.Target, req link.RelayReq) link.RelayResp {
+func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *mesh.Target, req link.RelayReq) link.RelayResp {
 	peers := s.Mesh.PickRelays(t.Room(), caller, t.NodeKey(), ip, req.Candidates, maxRelays)
-	offers := s.setupRelays(caller, t, peers, req.Candidates)
+	offers := s.setupRelays(ctx, caller, hostB, t, peers, req.Candidates)
 	if len(offers) == 0 {
 		s.metrics.IncSignal("peer_relay_arm", "no_relay")
 		return link.RelayResp{Error: "no peer relay available", Code: link.ErrCodeNoRelay}
@@ -137,7 +138,7 @@ func (s *Server) relayOffers(caller, ip string, t *mesh.Target, req link.RelayRe
 // finishes in its own bounded goroutine, so it neither leaks nor blocks the
 // caller. Offers are returned in the picker's best-first order regardless of
 // arrival order.
-func (s *Server) setupRelays(caller string, tB *mesh.Target, peers []mesh.RelayPeer, aCands []link.Candidate) []link.RelayOffer {
+func (s *Server) setupRelays(ctx context.Context, caller, hostB string, tB *mesh.Target, peers []mesh.RelayPeer, aCands []link.Candidate) []link.RelayOffer {
 	n := len(peers)
 	if n == 0 {
 		return nil
@@ -152,7 +153,7 @@ func (s *Server) setupRelays(caller string, tB *mesh.Target, peers []mesh.RelayP
 	ch := make(chan result, n)
 	for i, p := range peers {
 		go func(i int, p mesh.RelayPeer) {
-			offer, ok := s.setupRelay(caller, tB, p, aCands)
+			offer, ok := s.setupRelay(ctx, caller, hostB, tB, p, aCands)
 			ch <- result{idx: i, offer: offer, ok: ok}
 		}(i, p)
 	}
@@ -204,11 +205,12 @@ func (s *Server) setupRelays(caller string, tB *mesh.Target, peers []mesh.RelayP
 // R's confirmation gates the offer — it is the relay the caller's own leg dials
 // and pins — so the caller never waits on B's round trip; B's leg is under way
 // in its own bounded goroutine by then.
-func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aCands []link.Candidate) (link.RelayOffer, bool) {
+func (s *Server) setupRelay(ctx context.Context, caller, hostB string, tB *mesh.Target, p mesh.RelayPeer, aCands []link.Candidate) (link.RelayOffer, bool) {
 	// The relay node is reached as the caller reaches any other node (the
 	// same Allowed check): a node caller can only relay through a node it may
 	// reach, a device through any.
-	tR, err := s.Mesh.Resolve(caller, mesh.TargetHost(p.Name))
+	hostR := mesh.TargetHost(p.Name)
+	tR, err := s.Mesh.Resolve(caller, hostR)
 	if err != nil {
 		return link.RelayOffer{}, false
 	}
@@ -228,7 +230,7 @@ func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aC
 	// it never leaks whether or not R confirms; a B that fails or is torn down
 	// leaves R's slot unused and the caller simply never uses that token.
 	go func() {
-		stB, err := s.openRelay(tB, link.RelayControl{
+		stB, err := s.openRelay(ctx, caller, hostB, tB, link.RelayControl{
 			Role:           "target",
 			VNI:            vni,
 			RelayCands:     tR.Candidates(),
@@ -241,7 +243,7 @@ func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aC
 		}
 	}()
 
-	stR, err := s.openRelay(tR, link.RelayControl{
+	stR, err := s.openRelay(ctx, caller, hostR, tR, link.RelayControl{
 		Role:                  "relay",
 		VNI:                   vni,
 		TokenA:                tokA,
@@ -274,19 +276,44 @@ func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aC
 
 // openRelay opens a StreamRelay to t with its one RelayControl line pipelined
 // behind the open (Mesh.OpenWithPayload), so a cross-edge stream pays one
-// inter-edge round trip, not two, and awaits the node's confirmation. The wait
-// is bounded by timeout: on the timer it closes the stream, which unblocks the
-// read.
-func (s *Server) openRelay(t *mesh.Target, ctrl link.RelayControl, timeout time.Duration) (*mesh.Stream, error) {
+// inter-edge round trip, not two, and awaits the node's confirmation. If the
+// open fails with mesh.ErrOffline (for example after an inter-edge splice hit
+// a stale lease), it attempts one wake, re-resolves, and re-opens once within
+// the same timeout bound. The wait is bounded by timeout: on the timer it
+// closes the stream, which unblocks the read.
+func (s *Server) openRelay(ctx context.Context, caller, host string, t *mesh.Target, ctrl link.RelayControl, timeout time.Duration) (*mesh.Stream, error) {
 	var buf bytes.Buffer
 	if err := proto.WriteRelayLine(&buf, ctrl); err != nil {
 		return nil, err
 	}
-	st, err := s.Mesh.OpenWithPayload(t, proto.StreamRelay, buf.Bytes())
+	payload := buf.Bytes()
+	deadline := time.Now().Add(timeout)
+	st, err := s.Mesh.OpenWithPayload(t, proto.StreamRelay, payload)
+	if err != nil && errors.Is(err, mesh.ErrOffline) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		wakeCtx, cancel := context.WithDeadline(ctx, deadline)
+		werr := s.wakeIfOffline(wakeCtx, caller, host, err)
+		cancel()
+		if werr != nil {
+			return nil, werr
+		}
+		t, err = s.Mesh.Resolve(caller, host)
+		if err != nil {
+			return nil, err
+		}
+		st, err = s.Mesh.OpenWithPayload(t, proto.StreamRelay, payload)
+	}
 	if err != nil {
 		return nil, err
 	}
-	timer := time.AfterFunc(timeout, st.Close)
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		st.Close()
+		return nil, context.DeadlineExceeded
+	}
+	timer := time.AfterFunc(rem, st.Close)
 	defer timer.Stop()
 	var resp link.RelayControlResp
 	if err := proto.ReadRelayLine(st, &resp); err != nil {
