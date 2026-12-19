@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -489,8 +490,8 @@ func TestDNSExitNodeAndDirect(t *testing.T) {
 		t.Fatalf("unexpected node Fake-IP %v", nodeIP)
 	}
 
-	// 4. ActionDirect (tunn.sh) -> forwarded to mock upstream DNS with ProtectFD
-	msgDirect := h.queryDNSUDP(t, "tunn.sh", dnsmessage.TypeA)
+	// 4. ActionDirect (stun.cloudflare.com) -> forwarded to mock upstream DNS with ProtectFD
+	msgDirect := h.queryDNSUDP(t, "stun.cloudflare.com", dnsmessage.TypeA)
 	if msgDirect.RCode != dnsmessage.RCodeSuccess || len(msgDirect.Answers) != 1 {
 		t.Fatalf("direct A response: rcode=%v answers=%d", msgDirect.RCode, len(msgDirect.Answers))
 	}
@@ -504,8 +505,8 @@ func TestDNSExitNodeAndDirect(t *testing.T) {
 	if protectCalls.Load() < 1 {
 		t.Fatalf("expected ProtectFD to be invoked for ActionDirect DNS")
 	}
-	if dom, ok := h.engine.realIPs.Lookup(netip.AddrFrom4(realIP)); !ok || dom != "tunn.sh" {
-		t.Fatalf("realIPs.Lookup = (%q, %v), want (tunn.sh, true)", dom, ok)
+	if dom, ok := h.engine.realIPs.Lookup(netip.AddrFrom4(realIP)); !ok || dom != "stun.cloudflare.com" {
+		t.Fatalf("realIPs.Lookup = (%q, %v), want (stun.cloudflare.com, true)", dom, ok)
 	}
 
 	// 5. TCP/53 query for ActionExit -> Fake-IP
@@ -911,5 +912,159 @@ func TestOpenTUNFromFDInvalid(t *testing.T) {
 	}
 	if _, err := Start(Config{}); err == nil {
 		t.Fatal("expected error for empty Config")
+	}
+}
+
+func TestEffectiveUpstreamDNSByPolicy(t *testing.T) {
+	t.Parallel()
+	router := exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll})
+	h := &dnsHandler{router: router}
+
+	if got := h.effectiveUpstreamDNS(); got != DefaultUpstreamDNS {
+		t.Fatalf("ModeAll upstream DNS = %q, want %q", got, DefaultUpstreamDNS)
+	}
+
+	router.SetPolicy(exitroute.Policy{Mode: exitroute.ModeBypass, Code: 86})
+	if got := h.effectiveUpstreamDNS(); got != DefaultCNUpstreamDNS {
+		t.Fatalf("bypass:86 upstream DNS = %q, want %q", got, DefaultCNUpstreamDNS)
+	}
+
+	router.SetPolicy(exitroute.Policy{Mode: exitroute.ModeOnly, Code: 86})
+	if got := h.effectiveUpstreamDNS(); got != DefaultUpstreamDNS {
+		t.Fatalf("only:86 upstream DNS = %q, want %q", got, DefaultUpstreamDNS)
+	}
+
+	router.SetPolicy(exitroute.Policy{Mode: exitroute.ModeBypass, Code: 44})
+	if got := h.effectiveUpstreamDNS(); got != DefaultUpstreamDNS {
+		t.Fatalf("bypass:44 upstream DNS = %q, want %q", got, DefaultUpstreamDNS)
+	}
+
+	explicit := &dnsHandler{router: router, upstreamDNS: "9.9.9.9:53"}
+	router.SetPolicy(exitroute.Policy{Mode: exitroute.ModeBypass, Code: 86})
+	if got := explicit.effectiveUpstreamDNS(); got != "9.9.9.9:53" {
+		t.Fatalf("explicit upstream DNS = %q, want 9.9.9.9:53", got)
+	}
+}
+
+type fakeRemoteIPExit struct {
+	remoteIP netip.Addr
+}
+
+func (f *fakeRemoteIPExit) DialTCP(context.Context, string, uint16) (net.Conn, error) {
+	return nil, io.EOF
+}
+
+func (f *fakeRemoteIPExit) OpenUDP(context.Context) (exit.ExitUDPSession, error) {
+	return nil, io.EOF
+}
+
+func (f *fakeRemoteIPExit) RemoteIP() netip.Addr { return f.remoteIP }
+
+func TestIsBypassIPDirectHostsAndExitRemoteIP(t *testing.T) {
+	t.Parallel()
+	exitIP := netip.MustParseAddr("38.55.96.70")
+	relayIP := netip.MustParseAddr("198.51.100.10")
+	otherIP := netip.MustParseAddr("1.1.1.1")
+
+	engDev, _ := newPipeTUNPair(DefaultMTU)
+	eng, err := Start(Config{
+		Device:      engDev,
+		Router:      exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit:        &fakeRemoteIPExit{remoteIP: exitIP},
+		DirectHosts: []string{relayIP.String() + ":22"},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	if !eng.isBypassIP(relayIP) {
+		t.Fatalf("expected DirectHosts IP %s to be bypassed", relayIP)
+	}
+	if !eng.isBypassIP(exitIP) {
+		t.Fatalf("expected active exit RemoteIP %s to be bypassed", exitIP)
+	}
+	if eng.isBypassIP(otherIP) {
+		t.Fatalf("did not expect unrelated IP %s to be bypassed", otherIP)
+	}
+}
+
+type enobufsStubTUN struct {
+	*pipeTUN
+	mu      sync.Mutex
+	results []struct {
+		n   int
+		err error
+	}
+	calls int
+}
+
+func (s *enobufsStubTUN) Write(bufs [][]byte, offset int) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.calls
+	s.calls++
+	if idx < len(s.results) {
+		return s.results[idx].n, s.results[idx].err
+	}
+	return len(bufs), nil
+}
+
+func TestWriteWithENOBUFSRetry(t *testing.T) {
+	t.Parallel()
+	base, _ := newPipeTUNPair(DefaultMTU)
+	defer base.Close()
+
+	// 1. Partial write + transient ENOBUFS succeeds on retry.
+	stub := &enobufsStubTUN{
+		pipeTUN: base,
+		results: []struct {
+			n   int
+			err error
+		}{
+			{n: 1, err: syscall.ENOBUFS},
+			{n: 1, err: nil},
+		},
+	}
+	ep := newTUNLinkEndpoint(stub, DefaultMTU, nil, nil)
+	bufs := [][]byte{make([]byte, tunPacketOffset+20), make([]byte, tunPacketOffset+20)}
+	n, err := ep.writeWithENOBUFSRetry(bufs)
+	if err != nil || n != 2 {
+		t.Fatalf("partial ENOBUFS retry = (%d, %v), want (2, nil)", n, err)
+	}
+
+	// 2. Persistent ENOBUFS drops silently (returns nil, not ErrClosedForSend).
+	stubDrop := &enobufsStubTUN{
+		pipeTUN: base,
+		results: []struct {
+			n   int
+			err error
+		}{
+			{0, syscall.ENOBUFS},
+			{0, syscall.ENOBUFS},
+			{0, syscall.ENOBUFS},
+			{0, syscall.ENOBUFS},
+			{0, syscall.ENOBUFS},
+		},
+	}
+	epDrop := newTUNLinkEndpoint(stubDrop, DefaultMTU, nil, nil)
+	n, err = epDrop.writeWithENOBUFSRetry(bufs[:1])
+	if err != nil || n != 0 {
+		t.Fatalf("persistent ENOBUFS = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// 3. Fatal error propagates immediately without retry.
+	stubFatal := &enobufsStubTUN{
+		pipeTUN: base,
+		results: []struct {
+			n   int
+			err error
+		}{
+			{0, os.ErrClosed},
+		},
+	}
+	epFatal := newTUNLinkEndpoint(stubFatal, DefaultMTU, nil, nil)
+	if _, err := epFatal.writeWithENOBUFSRetry(bufs[:1]); err != os.ErrClosed {
+		t.Fatalf("fatal write err = %v, want os.ErrClosed", err)
 	}
 }

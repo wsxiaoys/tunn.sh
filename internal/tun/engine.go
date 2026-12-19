@@ -3,8 +3,12 @@ package tun
 import (
 	"context"
 	"errors"
+	"net"
+	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
@@ -33,6 +37,9 @@ type Engine struct {
 	realIPs *realIPCache
 	dns     *dnsHandler
 
+	bypassMu  sync.RWMutex
+	bypassIPs map[netip.Addr]struct{}
+
 	linkEP *tunLinkEndpoint
 	stack  *stack.Stack
 	tcpSem chan struct{}
@@ -57,6 +64,7 @@ type Engine struct {
 
 // Start creates and starts a TUN Engine using cfg.Device (or opening cfg.FD).
 func Start(cfg Config) (*Engine, error) {
+	explicitUpstreamDNS := strings.TrimSpace(cfg.UpstreamDNS)
 	cfg.applyDefaults()
 
 	dev := cfg.Device
@@ -82,19 +90,20 @@ func Start(cfg Config) (*Engine, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
-		cfg:     cfg,
-		router:  cfg.Router,
-		fakeIPs: fakeIPs,
-		realIPs: realIPs,
-		tcpSem:  make(chan struct{}, cfg.MaxInFlightTCP),
-		ctx:     ctx,
-		cancel:  cancel,
+		cfg:       cfg,
+		router:    cfg.Router,
+		fakeIPs:   fakeIPs,
+		realIPs:   realIPs,
+		bypassIPs: make(map[netip.Addr]struct{}),
+		tcpSem:    make(chan struct{}, cfg.MaxInFlightTCP),
+		ctx:       ctx,
+		cancel:    cancel,
 	}
 	e.dns = &dnsHandler{
 		router:      e.router,
 		fakeIPs:     fakeIPs,
 		realIPs:     realIPs,
-		upstreamDNS: cfg.UpstreamDNS,
+		upstreamDNS: explicitUpstreamDNS,
 		protectFD:   cfg.ProtectFD,
 		queries:     &e.dnsQueries,
 		fakeAllocs:  &e.fakeAllocs,
@@ -110,7 +119,150 @@ func Start(cfg Config) (*Engine, error) {
 	}
 	e.linkEP = linkEP
 	e.stack = s
+	e.seedDirectHosts(cfg.DirectHosts)
 	return e, nil
+}
+
+// isBypassIP reports whether dstIP must always be routed ActionDirect without
+// consulting region tables (e.g. pre-seeded relay/STUN IPs or the active exit
+// node's own remote IP to prevent routing loops).
+func (e *Engine) isBypassIP(dstIP netip.Addr) bool {
+	if !dstIP.IsValid() {
+		return false
+	}
+	ip := dstIP.Unmap()
+	if e.cfg.Exit != nil {
+		if rp, ok := e.cfg.Exit.(interface{ RemoteIP() netip.Addr }); ok {
+			if rip := rp.RemoteIP(); rip.IsValid() && rip.Unmap() == ip {
+				return true
+			}
+		}
+	}
+	e.bypassMu.RLock()
+	_, ok := e.bypassIPs[ip]
+	e.bypassMu.RUnlock()
+	return ok
+}
+
+func (e *Engine) addBypassIP(ip netip.Addr) {
+	if !ip.IsValid() {
+		return
+	}
+	u := ip.Unmap()
+	e.bypassMu.Lock()
+	e.bypassIPs[u] = struct{}{}
+	e.bypassMu.Unlock()
+}
+
+// DirectResolver returns a *net.Resolver that queries the engine's effective
+// upstream DNS directly over the protected physical interface (bypassing the
+// TUN stack and Fake-IP pool). Callers inside a VPN extension (such as
+// tunDialer) use this so relay/STUN dials never resolve to Fake-IPs.
+func (e *Engine) DirectResolver() *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			addr := e.dns.effectiveUpstreamDNS()
+			if strings.HasPrefix(network, "tcp") {
+				return dialDirectTCP(ctx, addr, e.cfg.ProtectFD)
+			}
+			d := net.Dialer{
+				Timeout: dnsUpstreamWait,
+				Control: ProtectControl(e.cfg.ProtectFD),
+			}
+			return d.DialContext(ctx, "udp", addr)
+		},
+	}
+}
+
+// ResolveDirectIP resolves host directly over the protected physical interface
+// (bypassing the TUN stack and Fake-IP pool) and returns the first IPv4 (or
+// IPv6 fallback) address.
+func (e *Engine) ResolveDirectIP(ctx context.Context, host string) (netip.Addr, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Unmap(), nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	addrs, err := e.DirectResolver().LookupNetIP(rctx, "ip", host)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	for _, a := range addrs {
+		u := a.Unmap()
+		if u.Is4() {
+			return u, nil
+		}
+	}
+	if len(addrs) > 0 {
+		return addrs[0].Unmap(), nil
+	}
+	return netip.Addr{}, errors.New("tun: no direct IP resolved")
+}
+
+func (e *Engine) resolveDirectIP(ctx context.Context, host string) (netip.Addr, error) {
+	return e.ResolveDirectIP(ctx, host)
+}
+
+// RefreshDirectHosts re-resolves Config.DirectHosts over the protected
+// physical interface and updates bypassIPs. Call after binding or switching
+// the physical interface (e.g. Darwin IP_BOUND_IF on initial start or roam).
+func (e *Engine) RefreshDirectHosts() {
+	if e == nil || len(e.cfg.DirectHosts) == 0 {
+		return
+	}
+	e.seedDirectHosts(e.cfg.DirectHosts)
+}
+
+func (e *Engine) seedDirectHosts(hosts []string) {
+	if len(hosts) == 0 {
+		return
+	}
+	var toResolve []string
+	seen := make(map[string]struct{}, len(hosts))
+	for _, raw := range hosts {
+		h := strings.TrimSpace(raw)
+		if hostOnly, _, err := net.SplitHostPort(h); err == nil {
+			h = hostOnly
+		}
+		if len(h) >= 2 && h[0] == '[' && h[len(h)-1] == ']' {
+			h = h[1 : len(h)-1]
+		}
+		h = strings.ToLower(strings.TrimRight(h, "."))
+		if h == "" {
+			continue
+		}
+		if ip, err := netip.ParseAddr(h); err == nil {
+			e.addBypassIP(ip)
+			continue
+		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		toResolve = append(toResolve, h)
+	}
+	if len(toResolve) == 0 || !e.tryAddWorker() {
+		return
+	}
+	go func() {
+		defer e.wg.Done()
+		resolver := e.DirectResolver()
+		for _, host := range toResolve {
+			if e.ctx.Err() != nil {
+				return
+			}
+			rctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+			addrs, err := resolver.LookupNetIP(rctx, "ip", host)
+			cancel()
+			if err != nil {
+				continue
+			}
+			for _, ip := range addrs {
+				e.addBypassIP(ip)
+			}
+		}
+	}()
 }
 
 // SetRoutePolicy atomically updates the routing policy without restarting Engine.

@@ -17,8 +17,9 @@ const (
 	DefaultMTU                  = 1360
 	DefaultFakeIPPoolSize       = 4096
 	DefaultUpstreamDNS          = "1.1.1.1:53"
-	DefaultTCPReceiveBufferSize = 128 << 10
-	DefaultTCPSendBufferSize    = 128 << 10
+	DefaultCNUpstreamDNS        = "223.5.5.5:53"
+	DefaultTCPReceiveBufferSize = 256 << 10
+	DefaultTCPSendBufferSize    = 256 << 10
 	DefaultMaxInFlightTCP       = 512
 	DefaultUDPIdleTimeout       = 60 * time.Second
 )
@@ -55,8 +56,10 @@ type Config struct {
 	FakeIPPrefix netip.Prefix
 	// FakeIPPoolSize caps the LRU Fake-IP pool (defaults to 4096).
 	FakeIPPoolSize int
-	// UpstreamDNS is the direct upstream DNS server (host:port) used for
-	// ActionDirect queries (defaults to "1.1.1.1:53").
+	// UpstreamDNS is an optional explicit direct upstream DNS server (host:port)
+	// used for ActionDirect queries. When empty, dnsHandler dynamically picks a
+	// regional local DNS (e.g. DefaultCNUpstreamDNS for bypass:86) or
+	// DefaultUpstreamDNS ("1.1.1.1:53").
 	UpstreamDNS string
 	// ProtectFD is an optional socket protection hook invoked on outbound
 	// ActionDirect TCP, UDP, and DNS sockets to bypass the VPN interface.
@@ -69,11 +72,11 @@ type Config struct {
 	// DialNode dials pure L4 TCP connections to room nodes (<node>.tunn) for
 	// ActionNode destinations.
 	DialNode func(ctx context.Context, node string, port uint16) (net.Conn, error)
-	// TCPReceiveBufferSize configures gVisor's TCP receive buffer size
-	// (defaults to 128 KiB).
+	// TCPReceiveBufferSize configures gVisor's default TCP receive buffer size
+	// (defaults to 256 KiB; auto-tuned up to 2 MiB).
 	TCPReceiveBufferSize int
-	// TCPSendBufferSize configures gVisor's TCP send buffer size
-	// (defaults to 128 KiB).
+	// TCPSendBufferSize configures gVisor's default TCP send buffer size
+	// (defaults to 256 KiB; auto-tuned up to 2 MiB).
 	TCPSendBufferSize int
 	// MaxInFlightTCP caps concurrent TCP connections handled by the engine
 	// (defaults to 512).
@@ -81,6 +84,11 @@ type Config struct {
 	// UDPIdleTimeout bounds how long an idle UDP NAT session is retained
 	// (defaults to 60s).
 	UDPIdleTimeout time.Duration
+	// DirectHosts lists hostnames or IP literals (e.g. the relay host and STUN
+	// servers) whose resolved IPs are pre-seeded as always-direct in the TUN
+	// engine so traffic using OS-cached DNS entries from before VPN startup
+	// never hairpins through the exit node.
+	DirectHosts []string
 	// Log receives optional diagnostic lines; nil discards them.
 	Log io.Writer
 }

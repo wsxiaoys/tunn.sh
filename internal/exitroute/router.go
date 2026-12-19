@@ -67,9 +67,10 @@ func hasLabelSuffix(h, suffix string) bool {
 // Router decides whether a destination host should go direct, through the exit
 // node, or to a room node. It is safe for concurrent use.
 type Router struct {
-	policy atomic.Pointer[Policy]
-	data   *RegionData                 // nil means lazy-load via loader
-	loader func() (*RegionData, error) // nil means loadEmbedded
+	policy      atomic.Pointer[Policy]
+	directHosts atomic.Pointer[map[string]struct{}]
+	data        *RegionData                 // nil means lazy-load via loader
+	loader      func() (*RegionData, error) // nil means loadEmbedded
 }
 
 // New creates a Router backed by the lazy-loaded embedded region dataset.
@@ -108,6 +109,35 @@ func (r *Router) SetPolicy(p Policy) {
 	r.policy.Store(&cp)
 }
 
+// SetDirectHosts atomically configures additional exact hostnames (e.g. a
+// self-hosted relay domain or custom STUN server) that always route ActionDirect
+// regardless of Policy.
+func (r *Router) SetDirectHosts(hosts []string) {
+	if r == nil {
+		return
+	}
+	if len(hosts) == 0 {
+		r.directHosts.Store(nil)
+		return
+	}
+	m := make(map[string]struct{}, len(hosts))
+	for _, raw := range hosts {
+		h := strings.TrimSpace(raw)
+		if len(h) >= 2 && h[0] == '[' && h[len(h)-1] == ']' {
+			h = h[1 : len(h)-1]
+		}
+		h = strings.ToLower(strings.TrimRight(h, "."))
+		if h != "" {
+			m[h] = struct{}{}
+		}
+	}
+	if len(m) == 0 {
+		r.directHosts.Store(nil)
+		return
+	}
+	r.directHosts.Store(&m)
+}
+
 func (r *Router) regionData() *RegionData {
 	if r.data != nil {
 		return r.data
@@ -142,14 +172,21 @@ func (r *Router) Match(host string) Action {
 		return ActionNode
 	}
 
-	if h == "tunn.sh" ||
-		hasLabelSuffix(h, ".tunn.sh") ||
+	if h == "stun.cloudflare.com" ||
+		h == "stun.chat.bilibili.com" ||
+		h == "stun.miwifi.com" ||
 		h == "localhost" ||
 		hasLabelSuffix(h, ".localhost") ||
 		hasLabelSuffix(h, ".local") ||
 		hasLabelSuffix(h, ".lan") ||
 		hasLabelSuffix(h, ".home.arpa") {
 		return ActionDirect
+	}
+
+	if extra := r.directHosts.Load(); extra != nil {
+		if _, ok := (*extra)[h]; ok {
+			return ActionDirect
+		}
 	}
 
 	if ip, err := netip.ParseAddr(h); err == nil {

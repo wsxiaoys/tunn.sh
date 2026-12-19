@@ -58,6 +58,7 @@ func socksStart(relay, user, keyPEM, hostKeyLine, nodesJSON string) string {
 		RelayHostKeyPin: cfg.HostKeyPin,
 		Nodes:           nodes,
 		Cache:           cache,
+		Log:             appDebugLog.writerFor("socks"),
 	})
 	if err != nil {
 		return errorJSON(err)

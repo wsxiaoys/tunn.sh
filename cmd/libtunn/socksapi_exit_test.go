@@ -4,12 +4,17 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/socks"
+	"tunn.sh/internal/x/link/dial"
 )
 
 type stubExitSession struct{}
@@ -123,4 +128,46 @@ type stubSocksDialer struct{}
 
 func (stubSocksDialer) Dial(context.Context, string, ssh.PublicKey) (*ssh.Client, func(), error) {
 	return nil, nil, errors.New("unused")
+}
+
+func TestSocksStartWiresDebugLog(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(func() {
+		_ = appDebugLog.configure("", false)
+		dial.SetDebug(false)
+	})
+	if err := appDebugLog.configure(dir, true); err != nil {
+		t.Fatalf("appDebugLog.configure: %v", err)
+	}
+
+	keyPEM, hostKey := testKeyPEM(t)
+	reply := decodeReply(t, socksStart("127.0.0.1:2222", "tunn.sh", keyPEM, hostKey, "[]"))
+	addr, _ := reply["addr"].(string)
+	if addr == "" {
+		t.Fatalf("socksStart reply = %v, want addr", reply)
+	}
+	t.Cleanup(func() { socksStop(addr) })
+
+	// Send an invalid SOCKS5 greeting so socks.Server logs a handshake diagnostic.
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("net.DialTimeout(%s): %v", addr, err)
+	}
+	_, _ = conn.Write([]byte{0x04, 0x01, 0x00})
+	_ = conn.Close()
+
+	logPath := filepath.Join(dir, "debug.log")
+	deadline := time.Now().Add(2 * time.Second)
+	var content string
+	for time.Now().Before(deadline) {
+		b, readErr := os.ReadFile(logPath)
+		if readErr == nil && strings.Contains(string(b), "[socks]") && strings.Contains(string(b), "socks: handshake") {
+			content = string(b)
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(content, "[socks]") || !strings.Contains(content, "socks: handshake") {
+		t.Fatalf("debug.log did not receive socks diagnostics; got:\n%s", content)
+	}
 }

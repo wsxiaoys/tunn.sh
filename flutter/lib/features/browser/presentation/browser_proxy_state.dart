@@ -69,8 +69,10 @@ class BrowserProxyState extends ChangeNotifier {
   bool _vpnProfileInstalled = false;
   bool _vpnPermissionDenied = false;
   bool _vpnBusy = false;
+  String? _vpnLastError;
   int _proxyGeneration = 0;
   int _exitGeneration = 0;
+  Future<void>? _ensureProxyFuture;
   bool _disposed = false;
 
   /// The startup state of the proxy the tabs route through.
@@ -104,6 +106,9 @@ class BrowserProxyState extends ChangeNotifier {
 
   /// Whether a System VPN profile installation or transition is in flight.
   bool get vpnBusy => _vpnBusy;
+
+  /// The last System VPN startup or disconnect error, or null.
+  String? get vpnLastError => _vpnLastError;
 
   /// Whether System VPN mode is actively routing traffic through an exit node
   /// (so the built-in browser should bypass its loopback SOCKS5 proxy).
@@ -166,6 +171,21 @@ class BrowserProxyState extends ChangeNotifier {
       return false;
     }
     _vpnBusy = busy;
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return true;
+  }
+
+  /// Updates the last System VPN startup/disconnect error and notifies
+  /// listeners if it changed. Normalizes empty/whitespace strings to `null`.
+  bool setVpnLastError(String? error) {
+    final trimmed = error?.trim();
+    final normalized = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+    if (_vpnLastError == normalized) {
+      return false;
+    }
+    _vpnLastError = normalized;
     if (!_disposed) {
       notifyListeners();
     }
@@ -259,32 +279,46 @@ class BrowserProxyState extends ChangeNotifier {
   /// Starts the room's SOCKS5 proxy (once) and records its endpoint. Idempotent
   /// while starting or ready: a second call is a no-op. On failure the status
   /// becomes [BrowserProxyStatus.unavailable] with [unavailableMessage] set.
-  Future<void> ensureProxy() async {
-    if (_disposed ||
-        _status == BrowserProxyStatus.starting ||
-        _status == BrowserProxyStatus.ready) {
-      return;
+  Future<void> ensureProxy() {
+    if (_disposed || _status == BrowserProxyStatus.ready) {
+      return Future<void>.value();
+    }
+    if (_status == BrowserProxyStatus.starting && _ensureProxyFuture != null) {
+      return _ensureProxyFuture!;
     }
     final generation = ++_proxyGeneration;
     _status = BrowserProxyStatus.starting;
     _proxyError = null;
     notifyListeners();
-    try {
-      final endpoint = await startProxy();
-      if (_disposed || _proxyGeneration != generation) {
-        return;
+    final future = () async {
+      try {
+        final endpoint = await startProxy();
+        if (_disposed || _proxyGeneration != generation) {
+          return;
+        }
+        _endpoint = endpoint;
+        _status = BrowserProxyStatus.ready;
+      } catch (error) {
+        if (_disposed || _proxyGeneration != generation) {
+          return;
+        }
+        _endpoint = null;
+        _proxyError = error is AppFailure ? error.toString() : '$error';
+        _status = BrowserProxyStatus.unavailable;
+      } finally {
+        if (_proxyGeneration == generation) {
+          _ensureProxyFuture = null;
+        }
       }
-      _endpoint = endpoint;
-      _status = BrowserProxyStatus.ready;
-    } catch (error) {
-      if (_disposed || _proxyGeneration != generation) {
-        return;
+      if (!_disposed && _proxyGeneration == generation) {
+        notifyListeners();
       }
-      _endpoint = null;
-      _proxyError = error is AppFailure ? error.toString() : '$error';
-      _status = BrowserProxyStatus.unavailable;
+    }();
+    if (_status == BrowserProxyStatus.starting &&
+        _proxyGeneration == generation) {
+      _ensureProxyFuture = future;
     }
-    notifyListeners();
+    return future;
   }
 
   /// Resets cached proxy state back to [BrowserProxyStatus.idle] after the
@@ -293,6 +327,7 @@ class BrowserProxyState extends ChangeNotifier {
   /// endpoint.
   void resetProxy() {
     _proxyGeneration += 1;
+    _ensureProxyFuture = null;
     if (_status == BrowserProxyStatus.idle &&
         _endpoint == null &&
         _proxyError == null) {

@@ -6,6 +6,7 @@ enum TunnVpnShared {
   static let packetTunnelSuffix = ".PacketTunnel"
   static let defaultBundleIdentifier = "sh.tunn.app"
   static let startConfigFileName = "vpn_start_config.json"
+  static let lastErrorFileName = "vpn_last_error.txt"
   static let profileLocalizedDescription = "tunn.sh"
   static let tunnelServerAddress = "tunn.sh"
 
@@ -45,6 +46,46 @@ enum TunnVpnShared {
   /// Returns the URL of the start configuration JSON file in the App Group container.
   static var startConfigFileURL: URL? {
     appGroupContainerURL?.appendingPathComponent(startConfigFileName)
+  }
+
+  /// Returns the URL of the last tunnel startup/disconnect error file in the App Group container.
+  static var lastErrorFileURL: URL? {
+    appGroupContainerURL?.appendingPathComponent(lastErrorFileName)
+  }
+
+  /// Writes [message] as trimmed UTF-8 text to the shared App Group container
+  /// with atomic write and mode `0600`.
+  static func writeLastError(_ message: String) {
+    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+          let url = lastErrorFileURL,
+          let data = trimmed.data(using: .utf8)
+    else {
+      return
+    }
+    try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+  }
+
+  /// Reads the last tunnel error from the shared App Group container, or `nil`
+  /// if missing or empty.
+  static func readLastError() -> String? {
+    guard let url = lastErrorFileURL,
+          let data = try? Data(contentsOf: url),
+          let raw = String(data: data, encoding: .utf8)
+    else {
+      return nil
+    }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+  }
+
+  /// Removes any persisted last error file from the App Group container.
+  static func clearLastError() {
+    guard let url = lastErrorFileURL else {
+      return
+    }
+    try? FileManager.default.removeItem(at: url)
   }
 
   /// Writes [config] to the shared App Group container with

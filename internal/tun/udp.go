@@ -2,9 +2,11 @@ package tun
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
+	"syscall"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -18,6 +20,7 @@ import (
 const (
 	udpDNSIdleTimeout = 5 * time.Second
 	udpReadBufSize    = 65535
+	stunUDPPort       = 3478
 )
 
 func (e *Engine) handleUDP(r *udp.ForwarderRequest) bool {
@@ -58,12 +61,35 @@ func (e *Engine) handleUDP(r *udp.ForwarderRequest) bool {
 		return true
 	}
 
-	action := e.router.Match(target)
-	switch action {
-	case exitroute.ActionNode:
-		// Room nodes (<node>.tunn) are TCP-only; drop UDP cleanly.
+	action := exitroute.ActionDirect
+	if !e.isBypassIP(dstIP) {
+		action = e.router.Match(target)
+	}
+
+	// Room nodes (<node>.tunn) are TCP-only; drop UDP cleanly before STUN
+	// handling so *.tunn names never leak to public DNS.
+	if action == exitroute.ActionNode {
 		_ = clientConn.Close()
 		return true
+	}
+
+	// Always send STUN probes (UDP/3478) directly over the physical interface
+	// so NAT detection and P2P hole-punching measure the device's real WAN
+	// mapping rather than the exit node's IP — even when the target hostname
+	// (e.g. tunn.sh) routes TCP/HTTPS through the exit node via a Fake-IP.
+	if dstPort == stunUDPPort {
+		if !e.tryAddWorker() {
+			_ = clientConn.Close()
+			return true
+		}
+		go func() {
+			defer e.wg.Done()
+			e.serveUDPDirectTarget(clientConn, dstIP, target, dstPort)
+		}()
+		return true
+	}
+
+	switch action {
 	case exitroute.ActionExit:
 		if e.cfg.Exit == nil || !e.tryAddWorker() {
 			_ = clientConn.Close()
@@ -181,6 +207,19 @@ func (e *Engine) serveUDPExit(clientConn *gonet.UDPConn, targetHost string, dstP
 	wg.Wait()
 }
 
+func (e *Engine) serveUDPDirectTarget(clientConn *gonet.UDPConn, dstIP netip.Addr, target string, dstPort uint16) {
+	resolvedIP := dstIP
+	if e.fakeIPs.Contains(dstIP) {
+		ip, err := e.resolveDirectIP(e.ctx, target)
+		if err != nil || !ip.IsValid() {
+			_ = clientConn.Close()
+			return
+		}
+		resolvedIP = ip
+	}
+	e.serveUDPDirect(clientConn, resolvedIP, dstPort)
+}
+
 func (e *Engine) serveUDPDirect(clientConn *gonet.UDPConn, dstIP netip.Addr, dstPort uint16) {
 	defer clientConn.Close()
 
@@ -227,6 +266,12 @@ func (e *Engine) serveUDPDirect(clientConn *gonet.UDPConn, dstIP netip.Addr, dst
 			}
 			_ = pc.SetWriteDeadline(time.Now().Add(idleTimeout))
 			if _, err := pc.WriteTo(buf[:n], dstUDP); err != nil {
+				// Oversized UDP datagrams (e.g. QUIC DPLPMTUD probes exceeding
+				// physical WAN MTU when local utun MTU is 4064) trigger
+				// EMSGSIZE; drop the probe without tearing down the session.
+				if errors.Is(err, syscall.EMSGSIZE) {
+					continue
+				}
 				return
 			}
 		}

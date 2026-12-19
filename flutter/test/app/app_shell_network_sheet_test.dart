@@ -76,14 +76,20 @@ void main() {
       expect(find.byType(BrowserPage), findsNothing);
       expect(find.text('tokyo-vps'), findsWidgets);
 
-      // Select tokyo-vps as exit node directly from Room.
+      // Select tokyo-vps as exit node directly from Room: sheet stays open so
+      // the user can see the live connection result before dismissing.
       await tester.tap(find.byKey(const ValueKey('exit-option-tokyo-vps')));
       await settleAppShell(tester);
 
-      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsNothing);
+      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
       expect(find.byType(BrowserPage), findsNothing);
 
-      // Re-open Room settings menu and verify live subtitle updated.
+      // Dismiss sheet on scrim, then re-open Room settings menu and verify
+      // live subtitle updated.
+      await tester.tapAt(const Offset(10, 10));
+      await settleAppShell(tester);
+      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsNothing);
+
       await openTopRightMenu(tester);
       expect(
         find.descendant(
@@ -158,8 +164,13 @@ void main() {
       await settleAppShell(tester);
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
 
-      // Pick tokyo-vps -> menu subtitle updates to `VPN · tokyo-vps`.
+      // Pick tokyo-vps -> sheet stays open with result; dismiss and verify
+      // menu subtitle updates to `VPN · tokyo-vps`.
       await tester.tap(find.byKey(const ValueKey('exit-option-tokyo-vps')));
+      await settleAppShell(tester);
+      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+
+      await tester.tapAt(const Offset(10, 10));
       await settleAppShell(tester);
 
       await openTopRightMenu(tester);
@@ -197,6 +208,10 @@ void main() {
 
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('exit-option-frankfurt-01')));
+      await settleAppShell(tester);
+
+      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+      await tester.tapAt(const Offset(10, 10));
       await settleAppShell(tester);
 
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsNothing);

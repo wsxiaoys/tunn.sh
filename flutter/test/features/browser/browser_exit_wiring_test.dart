@@ -7,6 +7,7 @@ import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
@@ -331,31 +332,53 @@ void main() {
       },
     );
 
-    test('ensureProxy applies pre-selected exit node once started', () async {
-      final backend = FakeSocksBackend();
-      final proxy = TunnSocksProxy(backend);
+    test(
+      'selectExitNode starts proxy on demand and connects immediately when proxy is not yet running',
+      () async {
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
 
-      final workspace = BrowserWorkspaceController(
-        startProxy: () async =>
-            proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
-        socksProxy: proxy,
-      );
-      addTearDown(workspace.dispose);
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async =>
+              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+          socksProxy: proxy,
+        );
+        addTearDown(workspace.dispose);
 
-      // Select before proxy starts -> stays connecting, no FFI call yet.
-      expect(await workspace.selectExitNode('tokyo-vps'), isNull);
-      expect(workspace.exitNodeName, 'tokyo-vps');
-      expect(workspace.exitStatus, BrowserExitStatus.connecting);
-      expect(backend.exitCalls, isEmpty);
+        // Select before proxy starts -> starts proxy on demand and connects.
+        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
+        expect(proxy.isRunning, isTrue);
+        expect(backend.exitCalls, [
+          {'addr': backend.addr, 'node': 'tokyo-vps'},
+        ]);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+        expect(workspace.exitStatus, BrowserExitStatus.directWan);
 
-      // Starting proxy automatically pushes the selected exit node.
-      await workspace.ensureProxy();
-      expect(backend.exitCalls, [
-        {'addr': backend.addr, 'node': 'tokyo-vps'},
-      ]);
-      expect(workspace.exitNodeName, 'tokyo-vps');
-      expect(workspace.exitStatus, BrowserExitStatus.directWan);
-    });
+        // Subsequent ensureProxy() does not issue a duplicate setExit call.
+        await workspace.ensureProxy();
+        expect(backend.exitCalls.length, 1);
+      },
+    );
+
+    test(
+      'selectExitNode rolls back to off and returns error if on-demand proxy start fails',
+      () async {
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async => throw StateError('keychain locked'),
+          socksProxy: proxy,
+        );
+        addTearDown(workspace.dispose);
+
+        final err = await workspace.selectExitNode('tokyo-vps');
+        expect(err, contains('keychain locked'));
+        expect(workspace.exitNodeName, isNull);
+        expect(workspace.exitStatus, BrowserExitStatus.off);
+        expect(backend.exitCalls, isEmpty);
+      },
+    );
 
     test('updateNodes clears selected exit node when removed from room', () async {
       final backend = FakeSocksBackend();
@@ -791,6 +814,228 @@ void main() {
           'rebound-u',
           'rebound-p',
         ));
+      },
+    );
+
+    test(
+      'async disconnected snapshot with lastError populates vpnLastError and clears on reconnect or toggle off',
+      () async {
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final endpoint = proxy.start(
+          relay: 'tunn.sh',
+          user: 'tunn',
+          keyPem: 'KEY',
+        );
+        final vpn = _FakeSystemVpnService();
+        addTearDown(vpn.close);
+        final driverFactory = FakeBrowserDriverFactory();
+        addTearDown(driverFactory.disposeAll);
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async => endpoint,
+          socksProxy: proxy,
+          systemVpn: vpn,
+          buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
+            relay: 'tunn.sh',
+            user: 'tunn.sh',
+            keyPem: 'KEY',
+            relayHostKey: 'HK',
+            nodes: const [
+              {'name': 'tokyo-vps', 'host_key': 'ssh-ed25519 AAAA'},
+            ],
+            exitNode: exitNode,
+          ),
+          createDriver: driverFactory.call,
+        );
+        addTearDown(workspace.dispose);
+        await workspace.ensureProxy();
+
+        expect(await workspace.toggleVpnMode(true), isNull);
+        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
+        expect(workspace.vpnLastError, isNull);
+
+        // Async failure from PacketTunnelProvider surfaces via lastError.
+        vpn.emit(
+          const SystemVpnSnapshot(
+            status: SystemVpnStatus.disconnected,
+            profileInstalled: true,
+            lastError: 'tun: CreateTUNFromFile: operation not permitted',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        expect(workspace.exitNodeName, isNull);
+        expect(workspace.exitStatus, BrowserExitStatus.off);
+        expect(
+          workspace.vpnLastError,
+          'tun: CreateTUNFromFile: operation not permitted',
+        );
+
+        // Reconnect clears vpnLastError.
+        vpn.emit(
+          const SystemVpnSnapshot(
+            status: SystemVpnStatus.connected,
+            profileInstalled: true,
+            exitNodeName: 'tokyo-vps',
+            exitStatus: 'direct-wan',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(workspace.vpnLastError, isNull);
+
+        // Another async error is cleared when toggling System VPN off.
+        vpn.emit(
+          const SystemVpnSnapshot(
+            status: SystemVpnStatus.disconnected,
+            profileInstalled: true,
+            lastError: 'Exit dial timed out',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(workspace.vpnLastError, 'Exit dial timed out');
+
+        expect(await workspace.toggleVpnMode(false), isNull);
+        expect(workspace.vpnLastError, isNull);
+      },
+    );
+
+    test(
+      'toggling System VPN OFF starts local SOCKS5 proxy on demand when never started yet',
+      () async {
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final vpn = _FakeSystemVpnService();
+        addTearDown(vpn.close);
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async =>
+              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+          socksProxy: proxy,
+          systemVpn: vpn,
+          buildVpnStartConfig: (node) => SystemVpnStartConfig(
+            relay: 'tunn.sh',
+            user: 'tunn',
+            keyPem: 'KEY',
+            relayHostKey: 'ssh-ed25519 RELAY',
+            nodes: const <Map<String, String>>[],
+            exitNode: node,
+          ),
+        );
+        addTearDown(workspace.dispose);
+        workspace.updateNodes(const <RoomNode>[
+          RoomNode(
+            name: 'tokyo-vps',
+            online: true,
+            relay: true,
+            nat: 'full-cone',
+            hostKey: 'ssh-ed25519 TOKYO',
+          ),
+        ]);
+
+        // Enable VPN and connect to tokyo-vps without ever starting SOCKS5.
+        expect(await workspace.toggleVpnMode(true), isNull);
+        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
+        expect(proxy.isRunning, isFalse);
+
+        // Toggling VPN OFF starts SOCKS5 on demand and syncs tokyo-vps to it.
+        expect(await workspace.toggleVpnMode(false), isNull);
+        expect(vpn.stopCalls, 1);
+        expect(proxy.isRunning, isTrue);
+        expect(backend.exitCalls, [
+          {'addr': backend.addr, 'node': 'tokyo-vps'},
+        ]);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+        expect(workspace.exitStatus, BrowserExitStatus.directWan);
+      },
+    );
+
+    test(
+      'selectExitNode awaits in-flight ensureProxy startup instead of returning Proxy unavailable',
+      () async {
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final startCompleter = Completer<TunnSocksEndpoint>();
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () => startCompleter.future,
+          socksProxy: proxy,
+        );
+        addTearDown(workspace.dispose);
+
+        // Kick off ensureProxy() so proxyState enters `starting`.
+        final ensureFuture = workspace.ensureProxy();
+        expect(workspace.status, BrowserProxyStatus.starting);
+
+        // Select an exit node while ensureProxy() is still in flight.
+        final selectFuture = workspace.selectExitNode('tokyo-vps');
+        expect(workspace.exitNodeName, 'tokyo-vps');
+        expect(workspace.exitStatus, BrowserExitStatus.connecting);
+
+        // Complete proxy startup: selectExitNode must await it and succeed.
+        final endpoint = proxy.start(
+          relay: 'tunn.sh',
+          user: 'tunn',
+          keyPem: 'k',
+        );
+        startCompleter.complete(endpoint);
+
+        expect(await selectFuture, isNull);
+        await ensureFuture;
+        expect(workspace.exitNodeName, 'tokyo-vps');
+        expect(workspace.exitStatus, BrowserExitStatus.directWan);
+        expect(backend.exitCalls.length, 1);
+      },
+    );
+
+    test(
+      'toggling System VPN OFF restores SOCKS5 proxy on already-open tabs after on-demand ensureProxy',
+      () async {
+        final backend = FakeSocksBackend();
+        final proxy = TunnSocksProxy(backend);
+        final vpn = _FakeSystemVpnService();
+        addTearDown(vpn.close);
+
+        final driverFactory = FakeBrowserDriverFactory();
+        addTearDown(driverFactory.disposeAll);
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async =>
+              proxy.start(relay: 'tunn.sh', user: 'tunn', keyPem: 'k'),
+          socksProxy: proxy,
+          systemVpn: vpn,
+          createDriver: driverFactory.call,
+          buildVpnStartConfig: (node) => SystemVpnStartConfig(
+            relay: 'tunn.sh',
+            user: 'tunn',
+            keyPem: 'KEY',
+            relayHostKey: 'ssh-ed25519 RELAY',
+            nodes: const <Map<String, String>>[],
+            exitNode: node,
+          ),
+        );
+        addTearDown(workspace.dispose);
+        workspace.updateNodes(const <RoomNode>[
+          RoomNode(
+            name: 'tokyo-vps',
+            online: true,
+            relay: true,
+            nat: 'full-cone',
+            hostKey: 'ssh-ed25519 TOKYO',
+          ),
+        ]);
+
+        // Open a tab while VPN is ON and SOCKS5 has never been started.
+        expect(await workspace.toggleVpnMode(true), isNull);
+        expect(await workspace.selectExitNode('tokyo-vps'), isNull);
+        await workspace.openUrl('https://example.com');
+        expect(driverFactory.last.proxyUpdates, isEmpty);
+
+        // Toggle VPN OFF -> starts SOCKS5 on demand AND pushes proxy to open tab.
+        expect(await workspace.toggleVpnMode(false), isNull);
+        expect(proxy.isRunning, isTrue);
+        expect(driverFactory.last.proxyUpdates, isNotEmpty);
+        expect(driverFactory.last.proxyUpdates.last.$2, greaterThan(0));
       },
     );
   });

@@ -20,7 +20,7 @@ import (
 
 const (
 	fakeIPTTL        = 5
-	realIPCacheTTL   = 60 * time.Second
+	realIPCacheTTL   = 10 * time.Minute
 	realIPCacheLimit = 4096
 	dnsUpstreamWait  = 5 * time.Second
 	dnsTCPIdleWait   = 10 * time.Second
@@ -312,8 +312,30 @@ func (h *dnsHandler) forwardUpstream(ctx context.Context, raw []byte, overTCP bo
 	return h.forwardUpstreamUDP(qctx, raw)
 }
 
+// regionLocalDNS maps split-routing region codes to a local public DNS server
+// so bypassed (ActionDirect) traffic for that region resolves against local
+// GeoDNS/CDN POPs instead of an overseas default resolver.
+var regionLocalDNS = map[uint16]string{
+	86: DefaultCNUpstreamDNS,
+}
+
+func (h *dnsHandler) effectiveUpstreamDNS() string {
+	if h.upstreamDNS != "" {
+		return h.upstreamDNS
+	}
+	if h.router != nil {
+		p := h.router.Policy()
+		if p.Mode == exitroute.ModeBypass {
+			if localDNS, ok := regionLocalDNS[p.Code]; ok && localDNS != "" {
+				return localDNS
+			}
+		}
+	}
+	return DefaultUpstreamDNS
+}
+
 func (h *dnsHandler) forwardUpstreamUDP(ctx context.Context, raw []byte) ([]byte, error) {
-	ua, err := net.ResolveUDPAddr("udp", h.upstreamDNS)
+	ua, err := net.ResolveUDPAddr("udp", h.effectiveUpstreamDNS())
 	if err != nil {
 		return nil, err
 	}
@@ -349,7 +371,7 @@ func (h *dnsHandler) forwardUpstreamUDP(ctx context.Context, raw []byte) ([]byte
 }
 
 func (h *dnsHandler) forwardUpstreamTCP(ctx context.Context, raw []byte) ([]byte, error) {
-	conn, err := dialDirectTCP(ctx, h.upstreamDNS, h.protectFD)
+	conn, err := dialDirectTCP(ctx, h.effectiveUpstreamDNS(), h.protectFD)
 	if err != nil {
 		return nil, err
 	}

@@ -109,7 +109,11 @@ func quicActiveMigrateTimeout(qconn *quic.Conn, override, lastRTT time.Duration)
 
 // bindDefaultUDP binds an ephemeral local UDP socket.
 func bindDefaultUDP() (net.PacketConn, error) {
-	return net.ListenPacket("udp", ":0")
+	pc, err := net.ListenPacket("udp", ":0")
+	if err == nil {
+		tuneUDPSocketBuffers(pc)
+	}
+	return pc, err
 }
 
 // prepareQUICPath binds a new UDP socket, wraps it in a *quic.Transport, and

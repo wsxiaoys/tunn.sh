@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -208,6 +210,214 @@ void main() {
       expect(nestedPushes, nestedBefore);
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
     });
+  });
+
+  group('NetworkSheet System VPN error surfacing', () {
+    testWidgets(
+      'shows async vpnError in red under System VPN row and clears when error resolves',
+      (tester) async {
+        final notifier = ValueNotifier<String?>(null);
+        addTearDown(notifier.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      showNetworkSheet(
+                        context,
+                        nodes: _sampleNodes,
+                        selectedNodeName: null,
+                        status: BrowserExitStatus.off,
+                        vpnModeEnabled: true,
+                        vpnProfileInstalled: true,
+                        vpnError: notifier.value,
+                        refreshListenable: notifier,
+                        readVpnError: () => notifier.value,
+                      );
+                    },
+                    child: const Text('Open Network'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Open Network'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Profile ready · Select a node to connect'), findsOneWidget);
+
+        // Async VPN failure updates the open sheet live.
+        notifier.value = 'tun: CreateTUNFromFile: operation not permitted';
+        await tester.pumpAndSettle();
+
+        final errorTextFinder = find.text(
+          'tun: CreateTUNFromFile: operation not permitted',
+        );
+        expect(errorTextFinder, findsOneWidget);
+        final errorText = tester.widget<Text>(errorTextFinder);
+        expect(errorText.style?.color, _darkTheme().colorScheme.error);
+
+        // Clearing the error restores the normal subtitle.
+        notifier.value = null;
+        await tester.pumpAndSettle();
+
+        expect(errorTextFinder, findsNothing);
+        expect(find.text('Profile ready · Select a node to connect'), findsOneWidget);
+      },
+    );
+  });
+
+  group('NetworkSheet in-place exit node selection', () {
+    testWidgets(
+      'keeps sheet open while connecting and surfaces connected status and inline errors',
+      (tester) async {
+        final state = ValueNotifier<({String? node, BrowserExitStatus status})>(
+          (node: null, status: BrowserExitStatus.off),
+        );
+        addTearDown(state.dispose);
+
+        Completer<String?>? pending;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      showNetworkSheet(
+                        context,
+                        nodes: _sampleNodes,
+                        selectedNodeName: state.value.node,
+                        status: state.value.status,
+                        refreshListenable: state,
+                        readSelectedNodeName: () => state.value.node,
+                        readStatus: () => state.value.status,
+                        onSelectExitNode: (nodeName) {
+                          pending = Completer<String?>();
+                          return pending!.future;
+                        },
+                      );
+                    },
+                    child: const Text('Open Network'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Open Network'));
+        await tester.pumpAndSettle();
+
+        // Tap tokyo-vps: sheet stays open and shows Connecting… + spinner.
+        await tester.tap(find.byKey(const ValueKey('exit-option-tokyo-vps')));
+        await tester.pump();
+
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(find.text('Connecting…'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('exit-option-tokyo-vps-loading')),
+          findsOneWidget,
+        );
+
+        // Complete successfully as direct-wan: sheet stays open showing result.
+        state.value = (
+          node: 'tokyo-vps',
+          status: BrowserExitStatus.directWan,
+        );
+        pending!.complete(null);
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(find.text('Active · Direct WAN'), findsOneWidget);
+
+        // Tap frankfurt-01 and fail: sheet stays open with inline red error.
+        await tester.tap(
+          find.byKey(const ValueKey('exit-option-frankfurt-01')),
+        );
+        await tester.pump();
+        pending!.complete('exit handshake timed out');
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        final errFinder = find.text('exit handshake timed out');
+        expect(errFinder, findsOneWidget);
+        expect(
+          tester.widget<Text>(errFinder).style?.color,
+          _darkTheme().colorScheme.error,
+        );
+      },
+    );
+
+    testWidgets(
+      'switching from an initially active node to Direct (Off) clears the active node in-place',
+      (tester) async {
+        final state = ValueNotifier<({String? node, BrowserExitStatus status})>(
+          (node: 'tokyo-vps', status: BrowserExitStatus.directWan),
+        );
+        addTearDown(state.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      showNetworkSheet(
+                        context,
+                        nodes: _sampleNodes,
+                        selectedNodeName: state.value.node,
+                        status: state.value.status,
+                        vpnModeEnabled: true,
+                        vpnProfileInstalled: true,
+                        refreshListenable: state,
+                        readSelectedNodeName: () => state.value.node,
+                        readStatus: () => state.value.status,
+                        onSelectExitNode: (nodeName) async {
+                          state.value = (
+                            node: nodeName,
+                            status: nodeName == null
+                                ? BrowserExitStatus.off
+                                : BrowserExitStatus.directWan,
+                          );
+                          return null;
+                        },
+                      );
+                    },
+                    child: const Text('Open Network'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Open Network'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Active · Direct WAN'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('exit-option-direct')));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(find.text('Active · Direct WAN'), findsNothing);
+        expect(
+          find.text('Profile ready · Select a node to connect'),
+          findsOneWidget,
+        );
+      },
+    );
   });
 }
 

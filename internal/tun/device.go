@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
+	"time"
 
 	"golang.zx2c4.com/wireguard/tun"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -17,6 +20,15 @@ import (
 // tunPacketOffset leaves leading headroom required by wireguard-go's utun/TUN
 // backends (e.g. 4-byte PI header on Darwin/iOS, virtio-net header on Linux).
 const tunPacketOffset = 16
+
+const defaultWriteBufCap = tunPacketOffset + 4096 + 64
+
+var writeBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, defaultWriteBufCap)
+		return &b
+	},
+}
 
 // OpenTUNFromFD wraps an existing OS TUN file descriptor (e.g. from iOS
 // NEPacketTunnelProvider or Android VpnService) as a wireguard-go tun.Device.
@@ -172,21 +184,45 @@ func (e *tunLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.
 		return 0, nil
 	}
 
-	bufs := make([][]byte, 0, count)
-	var totalBytes uint64
+	var singleBuf [1][]byte
+	var singlePool [1]*[]byte
+	var bufs [][]byte
+	var pooled []*[]byte
+	if count == 1 {
+		bufs = singleBuf[:0]
+		pooled = singlePool[:0]
+	} else {
+		bufs = make([][]byte, 0, count)
+		pooled = make([]*[]byte, 0, count)
+	}
+	defer func() {
+		for _, bp := range pooled {
+			if bp != nil {
+				writeBufPool.Put(bp)
+			}
+		}
+	}()
+
 	for _, pkt := range pkts.AsSlice() {
-		view := pkt.ToView()
-		sz := view.Size()
+		sz := pkt.Size()
 		if sz == 0 {
-			view.Release()
 			continue
 		}
-		buf := make([]byte, tunPacketOffset+sz)
-		n, _ := view.Read(buf[tunPacketOffset:])
-		view.Release()
-		if n > 0 {
-			bufs = append(bufs, buf[:tunPacketOffset+n])
-			totalBytes += uint64(n)
+		need := tunPacketOffset + sz
+		var buf []byte
+		if need <= defaultWriteBufCap {
+			bp := writeBufPool.Get().(*[]byte)
+			buf = (*bp)[:need]
+			pooled = append(pooled, bp)
+		} else {
+			buf = make([]byte, need)
+		}
+		off := tunPacketOffset
+		for _, s := range pkt.AsSlices() {
+			off += copy(buf[off:], s)
+		}
+		if off > tunPacketOffset {
+			bufs = append(bufs, buf[:off])
 		}
 	}
 	if len(bufs) == 0 {
@@ -198,15 +234,53 @@ func (e *tunLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.
 		e.writeMu.Unlock()
 		return 0, &tcpip.ErrClosedForSend{}
 	}
-	written, err := e.dev.Write(bufs, tunPacketOffset)
+	written, err := e.writeWithENOBUFSRetry(bufs)
 	e.writeMu.Unlock()
+	if e.txBytes != nil && written > 0 {
+		var writtenBytes uint64
+		for i := 0; i < written && i < len(bufs); i++ {
+			if n := len(bufs[i]) - tunPacketOffset; n > 0 {
+				writtenBytes += uint64(n)
+			}
+		}
+		e.txBytes.Add(writtenBytes)
+	}
 	if err != nil {
 		return written, &tcpip.ErrClosedForSend{}
 	}
-	if e.txBytes != nil {
-		e.txBytes.Add(totalBytes)
-	}
 	return count, nil
+}
+
+// writeWithENOBUFSRetry writes bufs to e.dev while tolerating transient
+// Darwin/iOS utun ENOBUFS backpressure without signaling ErrClosedForSend to
+// gVisor's NIC. Caller must hold e.writeMu.
+func (e *tunLinkEndpoint) writeWithENOBUFSRetry(bufs [][]byte) (int, error) {
+	rem := bufs
+	totalWritten := 0
+	backoffs := [...]time.Duration{0, 50 * time.Microsecond, 150 * time.Microsecond, 500 * time.Microsecond}
+	for attempt := 0; ; attempt++ {
+		n, err := e.dev.Write(rem, tunPacketOffset)
+		totalWritten += n
+		if err == nil {
+			return totalWritten, nil
+		}
+		if !errors.Is(err, syscall.ENOBUFS) {
+			return totalWritten, err
+		}
+		if n > 0 && n < len(rem) {
+			rem = rem[n:]
+		}
+		if attempt >= len(backoffs) || e.closed.Load() {
+			// Transient queue pressure: drop remaining packets silently rather
+			// than reporting ErrClosedForSend to gVisor.
+			return totalWritten, nil
+		}
+		if d := backoffs[attempt]; d == 0 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(d)
+		}
+	}
 }
 
 func (e *tunLinkEndpoint) Close() {
@@ -253,7 +327,7 @@ func (e *tunLinkEndpoint) SetLinkAddress(addr tcpip.LinkAddress) {
 }
 
 func (e *tunLinkEndpoint) Capabilities() stack.LinkEndpointCapabilities {
-	return stack.CapabilityNone
+	return stack.CapabilityRXChecksumOffload
 }
 
 func (e *tunLinkEndpoint) ARPHardwareType() header.ARPHardwareType {

@@ -26,20 +26,25 @@ func (e *Engine) buildStack(ep stack.LinkEndpoint) (*stack.Stack, error) {
 			}),
 		},
 		TransportProtocols: []stack.TransportProtocolFactory{
-			tcp.NewProtocol,
+			tcp.NewProtocolCUBIC,
 			udp.NewProtocol,
 			icmp.NewProtocol4,
 			icmp.NewProtocol6,
 		},
 	})
 
-	// Conservative TCP send/receive buffer sizing for mobile memory ceilings
-	// (e.g. iOS Network Extension 50 MB limit).
+	// Balanced TCP send/receive buffer sizing with auto-tuning for mobile
+	// memory ceilings (e.g. iOS Network Extension 50 MB limit): idle flows stay
+	// small while active bulk transfers can grow up to 2 MiB.
 	rcvBuf := e.cfg.TCPReceiveBufferSize
+	rcvMax := rcvBuf * 8
+	if rcvMax < 2<<20 {
+		rcvMax = 2 << 20
+	}
 	rcvRange := tcpip.TCPReceiveBufferSizeRangeOption{
 		Min:     4 << 10,
 		Default: rcvBuf,
-		Max:     rcvBuf * 2,
+		Max:     rcvMax,
 	}
 	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvRange); err != nil {
 		s.Close()
@@ -47,14 +52,24 @@ func (e *Engine) buildStack(ep stack.LinkEndpoint) (*stack.Stack, error) {
 	}
 
 	sndBuf := e.cfg.TCPSendBufferSize
+	sndMax := sndBuf * 8
+	if sndMax < 2<<20 {
+		sndMax = 2 << 20
+	}
 	sndRange := tcpip.TCPSendBufferSizeRangeOption{
 		Min:     4 << 10,
 		Default: sndBuf,
-		Max:     sndBuf * 2,
+		Max:     sndMax,
 	}
 	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &sndRange); err != nil {
 		s.Close()
 		return nil, fmt.Errorf("tun: set TCP send buffer range: %s", err)
+	}
+
+	moderate := tcpip.TCPModerateReceiveBufferOption(true)
+	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &moderate); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("tun: enable TCP receive buffer moderation: %s", err)
 	}
 
 	sack := tcpip.TCPSACKEnabled(true)
