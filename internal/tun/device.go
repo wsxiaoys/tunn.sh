@@ -29,16 +29,7 @@ func OpenTUNFromFD(fd int, mtu int) (tun.Device, error) {
 	if mtu <= 0 {
 		mtu = DefaultMTU
 	}
-	f := os.NewFile(uintptr(fd), "tun")
-	if f == nil {
-		return nil, fmt.Errorf("tun: os.NewFile failed for fd %d", fd)
-	}
-	dev, err := tun.CreateTUNFromFile(f, mtu)
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("tun: CreateTUNFromFile: %w", err)
-	}
-	return dev, nil
+	return openTUNFromFD(fd, mtu)
 }
 
 // tunLinkEndpoint is a lightweight gVisor stack.LinkEndpoint that bridges a
