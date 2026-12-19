@@ -1,15 +1,20 @@
 package e2e
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // TestWakeOfflineNodeE2E exercises the full transparent-wake path with real
@@ -92,18 +97,60 @@ func TestWakeOfflineNodeE2E(t *testing.T) {
 		t.Fatalf("connect --ticket output missing bootstrapper exec:\n%s", res.stdout)
 	}
 
-	// 3. When upstream receives `touch sb-wake`, start the joiner daemon.
+	// 3. Dial the offline node via `ssh -J` in a background goroutine (without
+	//    touching testing.T off the test goroutine) and have the test goroutine
+	//    start the joiner daemon when the upstream signals `touch sb-wake`.
+	type cmdOutcome struct {
+		stdout, stderr string
+		code           int
+		err            error
+	}
+	cmdCtx, cmdCancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cmdCancel()
+	cmdDone := make(chan cmdOutcome, 1)
 	go func() {
-		name := <-wakeCh
-		if name == "sb-wake" {
-			m.connect("joiner")
+		cmd := boundedCmd(cmdCtx, "ssh", "-F", m.cfg["admin"], "-J", host, "sb-wake", "echo", "woke-ok")
+		var out, errb bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		err := cmd.Run()
+		code := 0
+		switch {
+		case err == nil, errors.Is(err, exec.ErrWaitDelay):
+			err = nil
+		default:
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				code = ee.ExitCode()
+				err = nil
+			}
 		}
+		cmdDone <- cmdOutcome{stdout: out.String(), stderr: errb.String(), code: code, err: err}
 	}()
 
-	// 4. Dial the offline node via `ssh -J` and run a real command on it.
-	res = m.run("admin", "ssh", "", "-J", host, "sb-wake", "echo", "woke-ok")
-	if res.code != 0 || strings.TrimSpace(res.stdout) != "woke-ok" {
-		t.Fatalf("ssh -J sb-wake echo woke-ok = (code=%d, stdout=%q, stderr=%q), want (0, %q)", res.code, res.stdout, res.stderr, "woke-ok")
+	var outcome cmdOutcome
+	select {
+	case name := <-wakeCh:
+		if name != "sb-wake" {
+			t.Fatalf("touch node name = %q, want %q", name, "sb-wake")
+		}
+		m.connect("joiner")
+		select {
+		case outcome = <-cmdDone:
+		case <-t.Context().Done():
+			t.Fatalf("ssh -J sb-wake did not finish: %v", t.Context().Err())
+		}
+	case outcome = <-cmdDone:
+		t.Fatalf("ssh -J sb-wake finished before touch arrived: code=%d err=%v stdout=%q stderr=%q",
+			outcome.code, outcome.err, outcome.stdout, outcome.stderr)
+	case <-t.Context().Done():
+		t.Fatalf("timed out waiting for touch: %v", t.Context().Err())
+	}
+
+	if outcome.err != nil {
+		t.Fatalf("ssh -J sb-wake echo woke-ok: %v (stderr=%q)", outcome.err, outcome.stderr)
+	}
+	if outcome.code != 0 || strings.TrimSpace(outcome.stdout) != "woke-ok" {
+		t.Fatalf("ssh -J sb-wake echo woke-ok = (code=%d, stdout=%q, stderr=%q), want (0, %q)", outcome.code, outcome.stdout, outcome.stderr, "woke-ok")
 	}
 	if c := touchCalls.Load(); c != 1 {
 		t.Fatalf("touch POST count = %d, want 1", c)

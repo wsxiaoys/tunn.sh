@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,16 +17,48 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/yamux"
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
+	"tunn.sh/internal/x/link"
 )
 
 func connectEchoNode(t *testing.T, s *Server, nodeKey string) {
 	t.Helper()
 	echoNode(connectFakeNode(t, s, nodeKey))
+}
+
+// connectNodeErr opens an in-memory node tunnel without calling any testing.T
+// methods, so it is safe to invoke synchronously from an httptest handler.
+func connectNodeErr(s *Server, key string, hello proto.Msg) (*yamux.Session, error) {
+	hello.Type = proto.TypeHello
+	a, b := net.Pipe()
+	go func() { _ = s.Mesh.Serve(a, key, "") }()
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	sess, err := yamux.Client(b, cfg)
+	if err != nil {
+		_ = b.Close()
+		return nil, fmt.Errorf("yamux.Client: %w", err)
+	}
+	st, err := sess.OpenStream()
+	if err != nil {
+		_ = sess.Close()
+		return nil, fmt.Errorf("OpenStream: %w", err)
+	}
+	ctrl := proto.NewConn(st)
+	if err := ctrl.Send(hello); err != nil {
+		_ = sess.Close()
+		return nil, fmt.Errorf("send hello: %w", err)
+	}
+	if w, err := ctrl.Recv(); err != nil || w.Type != proto.TypeWelcome {
+		_ = sess.Close()
+		return nil, fmt.Errorf("welcome = (%+v, %v)", w, err)
+	}
+	return sess, nil
 }
 
 type wakeFixture struct {
@@ -89,20 +123,37 @@ func TestWakeHappyPathDirectTCPIP(t *testing.T) {
 	t.Parallel()
 
 	var (
-		mu       sync.Mutex
-		calls    int
-		gotReq   execRequest
-		gotSig   string
-		gotTS    string
-		gotBody  []byte
-		gotPath  string
-		gotMeth  string
-		wakeHook = make(chan struct{}, 1)
+		mu        sync.Mutex
+		calls     int
+		gotReq    execRequest
+		gotSig    string
+		gotTS     string
+		gotBody   []byte
+		gotPath   string
+		gotMeth   string
+		attachErr error
+		attached  []*yamux.Session
+		f         *wakeFixture
 	)
-	f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, sess := range attached {
+			_ = sess.Close()
+		}
+	})
+	f = newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		var req execRequest
 		_ = json.Unmarshal(body, &req)
+		sess, err := connectNodeErr(f.s, f.nodeKey, proto.Msg{
+			Platform: "linux/amd64",
+			HostKey:  fakeNodeHostKey,
+			Streams:  []string{proto.StreamSSH},
+		})
+		if err == nil {
+			echoNode(sess)
+		}
 		mu.Lock()
 		calls++
 		gotReq = req
@@ -111,20 +162,15 @@ func TestWakeHappyPathDirectTCPIP(t *testing.T) {
 		gotBody = body
 		gotPath = r.URL.Path
 		gotMeth = r.Method
-		mu.Unlock()
-		select {
-		case wakeHook <- struct{}{}:
-		default:
+		if err != nil {
+			attachErr = err
+		} else {
+			attached = append(attached, sess)
 		}
+		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "waking\n")
 	})
-
-	// Simulate the upstream waking the node after receiving the POST.
-	go func() {
-		<-wakeHook
-		connectEchoNode(t, f.s, f.nodeKey)
-	}()
 
 	cl := dialSSH(t, f.addr, f.adminSigner)
 	ch, err := openDirectTCPIP(cl, f.nodeName+".tunn")
@@ -148,6 +194,9 @@ func TestWakeHappyPathDirectTCPIP(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
+	if attachErr != nil {
+		t.Fatalf("attach node: %v", attachErr)
+	}
 	if calls != 1 {
 		t.Fatalf("upstream POST count = %d, want 1", calls)
 	}
@@ -191,7 +240,12 @@ func TestWakeSingleflightConcurrentDialers(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			cl := dialSSH(t, f.addr, f.adminSigner)
+			cl, err := gossh.Dial("tcp", f.addr, sshClientConfigForUser("tunn", f.adminSigner))
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer cl.Close()
 			ch, err := openDirectTCPIP(cl, f.nodeName)
 			if err != nil {
 				errs <- err
@@ -451,24 +505,211 @@ func TestWakeResolvePunchRelayAndCancel(t *testing.T) {
 
 	t.Run("resolve_and_signal_wake", func(t *testing.T) {
 		t.Parallel()
-		wakeHook := make(chan struct{}, 1)
-		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
-			select {
-			case wakeHook <- struct{}{}:
-			default:
+		var (
+			mu        sync.Mutex
+			attachErr error
+			attached  []*yamux.Session
+			f         *wakeFixture
+		)
+		t.Cleanup(func() {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, sess := range attached {
+				_ = sess.Close()
 			}
+		})
+		f = newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			sess, err := connectNodeErr(f.s, f.nodeKey, proto.Msg{
+				Platform: "linux/amd64",
+				HostKey:  fakeNodeHostKey,
+				Streams:  []string{proto.StreamSSH},
+			})
+			if err == nil {
+				echoNode(sess)
+			}
+			mu.Lock()
+			if err != nil {
+				attachErr = err
+			} else {
+				attached = append(attached, sess)
+			}
+			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 		})
-		go func() {
-			<-wakeHook
-			connectEchoNode(t, f.s, f.nodeKey)
-		}()
 
 		resp := f.s.handleSignal(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
 			ID: 1, Op: proto.SignalOpResolve, Target: f.nodeName,
 		})
+		mu.Lock()
+		err := attachErr
+		mu.Unlock()
+		if err != nil {
+			t.Fatalf("attach node: %v", err)
+		}
 		if !resp.OK {
 			t.Fatalf("signal resolve after wake failed: %+v", resp)
+		}
+	})
+
+	t.Run("punch_wake", func(t *testing.T) {
+		t.Parallel()
+		wantResp := link.PunchResp{
+			OK:         true,
+			HostKey:    fakeNodeHostKey,
+			Candidates: []link.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 40000}},
+		}
+		var (
+			calls     atomic.Int32
+			mu        sync.Mutex
+			attachErr error
+			attached  []*yamux.Session
+			f         *wakeFixture
+		)
+		t.Cleanup(func() {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, sess := range attached {
+				_ = sess.Close()
+			}
+		})
+		f = newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			sess, err := connectNodeErr(f.s, f.nodeKey, proto.Msg{
+				Platform: "linux/amd64",
+				HostKey:  fakeNodeHostKey,
+				Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+			})
+			if err == nil {
+				servePunchNode(sess, wantResp, nil)
+			}
+			mu.Lock()
+			if err != nil {
+				attachErr = err
+			} else {
+				attached = append(attached, sess)
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		})
+
+		reqPayload, err := json.Marshal(link.PunchReq{
+			Token:      "tok",
+			Version:    1,
+			Candidates: []link.Candidate{{Type: "srflx", Host: "198.51.100.9", Port: 5000}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		line, err := f.s.punchExchange(t.Context(), f.adminKey, f.nodeName, append(reqPayload, '\n'))
+		mu.Lock()
+		aErr := attachErr
+		mu.Unlock()
+		if aErr != nil {
+			t.Fatalf("attach node: %v", aErr)
+		}
+		if err != nil {
+			t.Fatalf("punchExchange after wake: %v", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("wake POST count = %d, want 1", got)
+		}
+		var gotResp link.PunchResp
+		if err := json.Unmarshal(line, &gotResp); err != nil {
+			t.Fatalf("unmarshal PunchResp %q: %v", line, err)
+		}
+		if !gotResp.OK || gotResp.HostKey != wantResp.HostKey || len(gotResp.Candidates) != 1 || gotResp.Candidates[0].Port != 40000 {
+			t.Fatalf("PunchResp = %+v, want %+v", gotResp, wantResp)
+		}
+	})
+
+	t.Run("relay_wake", func(t *testing.T) {
+		t.Parallel()
+		var (
+			calls     atomic.Int32
+			mu        sync.Mutex
+			attachErr error
+			attached  []*yamux.Session
+			f         *wakeFixture
+		)
+		t.Cleanup(func() {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, sess := range attached {
+				_ = sess.Close()
+			}
+		})
+		f = newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			sess, err := connectNodeErr(f.s, f.nodeKey, proto.Msg{
+				Platform: "linux/amd64",
+				HostKey:  fakeNodeHostKey,
+				Streams:  []string{proto.StreamSSH},
+			})
+			if err == nil {
+				echoNode(sess)
+			}
+			mu.Lock()
+			if err != nil {
+				attachErr = err
+			} else {
+				attached = append(attached, sess)
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		})
+
+		target, err := f.s.relayTarget(t.Context(), f.adminKey, f.nodeName)
+		mu.Lock()
+		aErr := attachErr
+		mu.Unlock()
+		if aErr != nil {
+			t.Fatalf("attach node: %v", aErr)
+		}
+		if err != nil {
+			t.Fatalf("relayTarget after wake: %v", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("wake POST count = %d, want 1", got)
+		}
+		if target == nil || target.NodeKey() != f.nodeKey {
+			t.Fatalf("relayTarget = %v, want non-nil target with nodeKey %q", target, f.nodeKey)
+		}
+	})
+
+	t.Run("punch_and_relay_429_body", func(t *testing.T) {
+		t.Parallel()
+		const wantBody = "now: monthly free beta budget reached"
+		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, wantBody+"\n")
+		})
+
+		punchPayload, err := json.Marshal(link.PunchReq{Token: "tok", Version: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.punchExchange(t.Context(), f.adminKey, f.nodeName, append(append([]byte(nil), punchPayload...), '\n')); err == nil || err.Error() != wantBody {
+			t.Fatalf("punchExchange 429 err = %v, want %q", err, wantBody)
+		}
+		punchResp := f.s.handleSignal(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
+			ID: 1, Op: proto.SignalOpPunch, Target: f.nodeName, Payload: punchPayload,
+		})
+		if punchResp.OK || punchResp.Error != wantBody {
+			t.Fatalf("signal punch 429 = %+v, want OK=false Error=%q", punchResp, wantBody)
+		}
+
+		if _, err := f.s.relayTarget(t.Context(), f.adminKey, f.nodeName); err == nil || err.Error() != wantBody {
+			t.Fatalf("relayTarget 429 err = %v, want %q", err, wantBody)
+		}
+		relayPayload, err := json.Marshal(link.RelayReq{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		relayResp := f.s.handleSignal(t.Context(), f.adminKey, "127.0.0.1", proto.SignalReq{
+			ID: 2, Op: proto.SignalOpRelay, Target: f.nodeName, Payload: relayPayload,
+		})
+		if relayResp.OK || relayResp.Error != wantBody {
+			t.Fatalf("signal relay 429 = %+v, want OK=false Error=%q", relayResp, wantBody)
 		}
 	})
 
