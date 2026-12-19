@@ -92,6 +92,7 @@ func (c *Config) applyDefaults() {
 	if !c.DNSAddr.IsValid() {
 		c.DNSAddr = DefaultDNSAddr
 	}
+	c.DNSAddr = c.DNSAddr.Unmap()
 	if !c.FakeIPPrefix.IsValid() {
 		c.FakeIPPrefix = DefaultFakeIPPrefix
 	}

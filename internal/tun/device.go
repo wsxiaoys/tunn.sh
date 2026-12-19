@@ -49,6 +49,7 @@ type tunLinkEndpoint struct {
 
 	mu            sync.RWMutex
 	dispatcher    stack.NetworkDispatcher
+	started       bool
 	onCloseAction func()
 	linkAddr      tcpip.LinkAddress
 
@@ -79,11 +80,14 @@ func (e *tunLinkEndpoint) Attach(dispatcher stack.NetworkDispatcher) {
 		e.mu.Unlock()
 		return
 	}
-	already := e.dispatcher != nil
 	e.dispatcher = dispatcher
+	shouldStart := !e.started && !e.closed.Load()
+	if shouldStart {
+		e.started = true
+	}
 	e.mu.Unlock()
 
-	if !already && !e.closed.Load() {
+	if shouldStart {
 		e.wg.Add(1)
 		go e.readLoop()
 	}
