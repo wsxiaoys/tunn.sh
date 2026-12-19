@@ -47,6 +47,12 @@ extension _BrowserPageActions on _BrowserPageState {
       status: workspace.exitStatus,
       exitRoute: workspace.exitRoute,
       onExitRouteChanged: workspace.setExitRoute,
+      vpnModeEnabled: workspace.vpnModeEnabled,
+      vpnProfileInstalled: workspace.vpnProfileInstalled,
+      vpnPermissionDenied: workspace.vpnPermissionDenied,
+      onVpnModeChanged: workspace.setVpnModeEnabled,
+      onVpnProfileInstalled: workspace.markVpnProfileInstalled,
+      onVpnPermissionDeniedChanged: workspace.setVpnPermissionDenied,
     );
     if (!mounted || selection == null) {
       return;

@@ -65,6 +65,9 @@ class BrowserProxyState extends ChangeNotifier {
   String? _exitNodeName;
   BrowserExitStatus _exitStatus = BrowserExitStatus.off;
   String _exitRoute = '';
+  bool _vpnModeEnabled = false;
+  bool _vpnProfileInstalled = false;
+  bool _vpnPermissionDenied = false;
   int _proxyGeneration = 0;
   int _exitGeneration = 0;
   bool _disposed = false;
@@ -88,6 +91,57 @@ class BrowserProxyState extends ChangeNotifier {
   /// The canonical exit routing policy string (`""` for all, `"bypass:<code>"`,
   /// or `"only:<code>"`).
   String get exitRoute => _exitRoute;
+
+  /// Whether System VPN (TUN) mode is enabled (UI mock state).
+  bool get vpnModeEnabled => _vpnModeEnabled;
+
+  /// Whether the mock system VPN profile has been installed in this session.
+  bool get vpnProfileInstalled => _vpnProfileInstalled;
+
+  /// Whether the user explicitly denied the mock VPN profile install prompt.
+  bool get vpnPermissionDenied => _vpnPermissionDenied;
+
+  /// Updates the System VPN mode flag and notifies listeners if it changed.
+  /// Enabling clears any prior permission-denied state.
+  bool setVpnModeEnabled(bool enabled) {
+    final nextDenied = enabled ? false : _vpnPermissionDenied;
+    if (_vpnModeEnabled == enabled && _vpnPermissionDenied == nextDenied) {
+      return false;
+    }
+    _vpnModeEnabled = enabled;
+    _vpnPermissionDenied = nextDenied;
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return true;
+  }
+
+  /// Marks the mock system VPN profile as installed and clears any prior
+  /// permission-denied state.
+  bool markVpnProfileInstalled() {
+    if (_vpnProfileInstalled && !_vpnPermissionDenied) {
+      return false;
+    }
+    _vpnProfileInstalled = true;
+    _vpnPermissionDenied = false;
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return true;
+  }
+
+  /// Updates the mock VPN permission-denied flag and notifies listeners if it
+  /// changed.
+  bool setVpnPermissionDenied(bool denied) {
+    if (_vpnPermissionDenied == denied) {
+      return false;
+    }
+    _vpnPermissionDenied = denied;
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return true;
+  }
 
   /// Normalizes a raw exit route string (`""` or `"all"` -> `""`).
   static String normalizeExitRoute(String raw) {
