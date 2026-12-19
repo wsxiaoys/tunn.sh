@@ -3,6 +3,7 @@ package tun
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -57,6 +58,7 @@ type Engine struct {
 
 // Start creates and starts a TUN Engine using cfg.Device (or opening cfg.FD).
 func Start(cfg Config) (*Engine, error) {
+	explicitUpstreamDNS := strings.TrimSpace(cfg.UpstreamDNS)
 	cfg.applyDefaults()
 
 	dev := cfg.Device
@@ -94,7 +96,7 @@ func Start(cfg Config) (*Engine, error) {
 		router:      e.router,
 		fakeIPs:     fakeIPs,
 		realIPs:     realIPs,
-		upstreamDNS: cfg.UpstreamDNS,
+		upstreamDNS: explicitUpstreamDNS,
 		protectFD:   cfg.ProtectFD,
 		queries:     &e.dnsQueries,
 		fakeAllocs:  &e.fakeAllocs,

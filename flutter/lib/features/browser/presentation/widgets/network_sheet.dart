@@ -4,7 +4,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
-import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
 import 'package:tunn_app/features/browser/presentation/browser_proxy_state.dart';
@@ -63,6 +62,7 @@ Future<BrowserExitSelection?> showNetworkSheet(
   required List<RoomNode> nodes,
   required String? selectedNodeName,
   required BrowserExitStatus status,
+  Future<String?> Function(String? nodeName)? onSelectExitNode,
   String exitRoute = '',
   ValueChanged<String>? onExitRouteChanged,
   bool vpnModeEnabled = false,
@@ -87,22 +87,30 @@ Future<BrowserExitSelection?> showNetworkSheet(
   Map<String, bool> Function()? readRewriteHostOrigins,
 }) {
   Widget buildSheet() => NetworkSheet(
-    nodes: readNodes?.call() ?? nodes,
-    selectedNodeName: readSelectedNodeName?.call() ?? selectedNodeName,
-    status: readStatus?.call() ?? status,
-    exitRoute: readExitRoute?.call() ?? exitRoute,
+    nodes: readNodes != null ? readNodes() : nodes,
+    selectedNodeName: readSelectedNodeName != null
+        ? readSelectedNodeName()
+        : selectedNodeName,
+    status: readStatus != null ? readStatus() : status,
+    onSelectExitNode: onSelectExitNode,
+    exitRoute: readExitRoute != null ? readExitRoute() : exitRoute,
     onExitRouteChanged: onExitRouteChanged,
-    vpnModeEnabled: readVpnModeEnabled?.call() ?? vpnModeEnabled,
-    vpnProfileInstalled:
-        readVpnProfileInstalled?.call() ?? vpnProfileInstalled,
-    vpnPermissionDenied:
-        readVpnPermissionDenied?.call() ?? vpnPermissionDenied,
-    vpnBusy: readVpnBusy?.call() ?? vpnBusy,
-    vpnError: readVpnError?.call() ?? vpnError,
+    vpnModeEnabled: readVpnModeEnabled != null
+        ? readVpnModeEnabled()
+        : vpnModeEnabled,
+    vpnProfileInstalled: readVpnProfileInstalled != null
+        ? readVpnProfileInstalled()
+        : vpnProfileInstalled,
+    vpnPermissionDenied: readVpnPermissionDenied != null
+        ? readVpnPermissionDenied()
+        : vpnPermissionDenied,
+    vpnBusy: readVpnBusy != null ? readVpnBusy() : vpnBusy,
+    vpnError: readVpnError != null ? readVpnError() : vpnError,
     onToggleVpnMode: onToggleVpnMode,
     onVpnModeChanged: onVpnModeChanged,
-    rewriteHostOrigins:
-        readRewriteHostOrigins?.call() ?? rewriteHostOrigins,
+    rewriteHostOrigins: readRewriteHostOrigins != null
+        ? readRewriteHostOrigins()
+        : rewriteHostOrigins,
     onToggleRewriteHostOrigin: onToggleRewriteHostOrigin,
   );
   return showModalBottomSheet<BrowserExitSelection>(
@@ -120,17 +128,19 @@ Future<BrowserExitSelection?> showNetworkSheet(
   );
 }
 
-/// Opens the shared [NetworkSheet] wired to [workspace], applies any selected
-/// exit node, and displays a brief toast with the result.
+/// Opens the shared [NetworkSheet] wired to [workspace]. Exit node selection
+/// runs in-place so the user sees live connecting / active / error feedback
+/// without the sheet closing prematurely.
 Future<void> showWorkspaceNetworkSheet(
   BuildContext context, {
   required BrowserWorkspaceController workspace,
 }) async {
-  final selection = await showNetworkSheet(
+  await showNetworkSheet(
     context,
     nodes: workspace.nodes,
     selectedNodeName: workspace.exitNodeName,
     status: workspace.exitStatus,
+    onSelectExitNode: workspace.selectExitNode,
     exitRoute: workspace.exitRoute,
     onExitRouteChanged: workspace.setExitRoute,
     vpnModeEnabled: workspace.vpnModeEnabled,
@@ -153,19 +163,6 @@ Future<void> showWorkspaceNetworkSheet(
     readVpnError: () => workspace.vpnLastError,
     readRewriteHostOrigins: () => workspace.rewriteHostOrigins,
   );
-  if (!context.mounted || selection == null) {
-    return;
-  }
-  final error = await workspace.selectExitNode(selection.nodeName);
-  if (!context.mounted) {
-    return;
-  }
-  if (error != null) {
-    showTunnToast(context, 'Exit failed: $error');
-    return;
-  }
-  final selected = workspace.exitNodeName;
-  showTunnToast(context, selected != null ? 'Exit: $selected' : 'Exit off');
 }
 
 enum _ExitRouteMode { all, bypass, only }
@@ -178,6 +175,7 @@ class NetworkSheet extends StatefulWidget {
     required this.nodes,
     required this.selectedNodeName,
     required this.status,
+    this.onSelectExitNode,
     this.exitRoute = '',
     this.onExitRouteChanged,
     this.vpnModeEnabled = false,
@@ -195,6 +193,11 @@ class NetworkSheet extends StatefulWidget {
   final List<RoomNode> nodes;
   final String? selectedNodeName;
   final BrowserExitStatus status;
+
+  /// Optional in-place exit selection handler. When provided, tapping an exit
+  /// node or Direct (Off) invokes this callback without dismissing the sheet so
+  /// live connecting / connected / error states remain visible in-place.
+  final Future<String?> Function(String? nodeName)? onSelectExitNode;
   final String exitRoute;
   final ValueChanged<String>? onExitRouteChanged;
   final bool vpnModeEnabled;
@@ -220,7 +223,6 @@ class NetworkSheet extends StatefulWidget {
 }
 
 class _NetworkSheetState extends State<NetworkSheet> {
-  static const String _defaultRegionCode = '86';
   static const int _unlockTapCount = 5;
   static const Duration _unlockTapWindow = Duration(milliseconds: 1500);
 
@@ -233,6 +235,10 @@ class _NetworkSheetState extends State<NetworkSheet> {
   bool _showingRewriteHosts = false;
   bool _togglingVpn = false;
   String? _vpnError;
+  bool _selectingExit = false;
+  String? _pendingExitNodeName;
+  String? _failedExitNodeName;
+  String? _exitError;
   late final TextEditingController _codeController;
   final List<DateTime> _headerTaps = <DateTime>[];
 
@@ -288,13 +294,13 @@ class _NetworkSheetState extends State<NetworkSheet> {
     final lower = trimmed.toLowerCase();
     if (lower.startsWith('bypass:')) {
       final code = _parseValidCode(trimmed.substring('bypass:'.length));
-      return (mode: _ExitRouteMode.bypass, code: code ?? _defaultRegionCode);
+      return (mode: _ExitRouteMode.bypass, code: code ?? '');
     }
     if (lower.startsWith('only:')) {
       final code = _parseValidCode(trimmed.substring('only:'.length));
-      return (mode: _ExitRouteMode.only, code: code ?? _defaultRegionCode);
+      return (mode: _ExitRouteMode.only, code: code ?? '');
     }
-    return (mode: _ExitRouteMode.all, code: _defaultRegionCode);
+    return (mode: _ExitRouteMode.all, code: '');
   }
 
   static String? _parseValidCode(String raw) {
@@ -334,10 +340,6 @@ class _NetworkSheetState extends State<NetworkSheet> {
     }
     setState(() {
       _routeMode = mode;
-      if (mode != _ExitRouteMode.all &&
-          _parseValidCode(_codeController.text) == null) {
-        _codeController.text = _defaultRegionCode;
-      }
     });
     _emitRoute();
   }
@@ -377,6 +379,47 @@ class _NetworkSheetState extends State<NetworkSheet> {
   }
 
   bool get _isVpnBusy => _togglingVpn || widget.vpnBusy;
+
+  Future<void> _handleExitTap(BuildContext context, String? nodeName) async {
+    final onSelect = widget.onSelectExitNode;
+    if (onSelect == null) {
+      Navigator.of(context).pop(
+        nodeName == null
+            ? const BrowserExitSelection.direct()
+            : BrowserExitSelection.node(nodeName),
+      );
+      return;
+    }
+    if (_selectingExit) {
+      return;
+    }
+    setState(() {
+      _selectingExit = true;
+      _pendingExitNodeName = nodeName;
+      _failedExitNodeName = null;
+      _exitError = null;
+    });
+    try {
+      final error = await onSelect(nodeName);
+      if (!mounted) {
+        return;
+      }
+      final trimmed = error?.trim();
+      setState(() {
+        if (trimmed != null && trimmed.isNotEmpty) {
+          _failedExitNodeName = nodeName;
+          _exitError = trimmed;
+        }
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _selectingExit = false;
+          _pendingExitNodeName = null;
+        });
+      }
+    }
+  }
 
   Future<void> _handleVpnToggle(bool nextValue) async {
     if (_isVpnBusy) {
@@ -451,8 +494,20 @@ class _NetworkSheetState extends State<NetworkSheet> {
     return 'Exit unavailable';
   }
 
-  static String _selectedSubtitle(BrowserExitStatus status) =>
-      status == BrowserExitStatus.connecting ? 'Connecting…' : 'Active';
+  static String _selectedSubtitle(BrowserExitStatus status) {
+    switch (status) {
+      case BrowserExitStatus.connecting:
+        return 'Connecting…';
+      case BrowserExitStatus.direct:
+        return 'Active · Direct';
+      case BrowserExitStatus.directWan:
+        return 'Active · Direct WAN';
+      case BrowserExitStatus.udpBlocked:
+        return 'UDP blocked';
+      case BrowserExitStatus.off:
+        return 'Active';
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -529,43 +584,13 @@ class _NetworkSheetState extends State<NetworkSheet> {
                 : 'Route public sites through a room node',
           ),
         ),
-        ListTile(
-          key: const ValueKey('exit-option-direct'),
-          minTileHeight: tunnRowMinHeight,
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: TunnSpace.lg,
-          ),
-          horizontalTitleGap: TunnSpace.md,
-          selected: directSelected,
-          leading: TunnIconWell.icon(Icons.public_rounded),
-          title: Text(
-            'Direct (Off)',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: directSelected
-                ? rowTitle?.copyWith(
-                    color: scheme.onSurface,
-                    fontWeight: FontWeight.w600,
-                  )
-                : rowTitle,
-          ),
-          subtitle: Text(
-            "Use this device's network",
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: scheme.onSurfaceVariant,
-            ),
-          ),
-          trailing: directSelected
-              ? Icon(
-                  Icons.check_rounded,
-                  color: accent.withValues(alpha: 0.85),
-                )
-              : null,
-          onTap: () => Navigator.of(
-            context,
-          ).pop(const BrowserExitSelection.direct()),
+        _buildDirectRow(
+          context,
+          directSelected: directSelected,
+          rowTitle: rowTitle,
+          accent: accent,
+          theme: theme,
+          scheme: scheme,
         ),
         const BrowserSheetDivider(),
         const Padding(
@@ -872,7 +897,6 @@ class _NetworkSheetState extends State<NetworkSheet> {
                 filled: true,
                 fillColor: scheme.surfaceContainerHighest,
                 labelText: 'Region code',
-                hintText: _defaultRegionCode,
                 contentPadding: const EdgeInsets.symmetric(
                   horizontal: TunnSpace.md,
                   vertical: 10,
@@ -889,6 +913,80 @@ class _NetworkSheetState extends State<NetworkSheet> {
     );
   }
 
+  Widget _buildDirectRow(
+    BuildContext context, {
+    required bool directSelected,
+    required TextStyle? rowTitle,
+    required Color accent,
+    required ThemeData theme,
+    required ColorScheme scheme,
+  }) {
+    final isPending = _selectingExit && _pendingExitNodeName == null;
+    final hasError =
+        !isPending && _failedExitNodeName == null && _exitError != null;
+    final subtitleText = isPending
+        ? 'Disconnecting…'
+        : hasError
+            ? _exitError!
+            : "Use this device's network";
+    final subtitleColor = hasError ? scheme.error : scheme.onSurfaceVariant;
+    Widget? trailing;
+    if (isPending) {
+      trailing = SizedBox.square(
+        key: const ValueKey('exit-option-direct-loading'),
+        dimension: 18,
+        child: CircularProgressIndicator(
+          strokeWidth: 2,
+          color: accent.withValues(alpha: 0.85),
+        ),
+      );
+    } else if (hasError) {
+      trailing = Icon(
+        Icons.error_outline_rounded,
+        color: scheme.error,
+        size: 20,
+      );
+    } else if (directSelected) {
+      trailing = Icon(
+        Icons.check_rounded,
+        color: accent.withValues(alpha: 0.85),
+      );
+    }
+    return ListTile(
+      key: const ValueKey('exit-option-direct'),
+      minTileHeight: tunnRowMinHeight,
+      contentPadding: const EdgeInsets.symmetric(
+        horizontal: TunnSpace.lg,
+      ),
+      horizontalTitleGap: TunnSpace.md,
+      selected: directSelected,
+      leading: TunnIconWell.icon(Icons.public_rounded),
+      title: Text(
+        'Direct (Off)',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: directSelected
+            ? rowTitle?.copyWith(
+                color: scheme.onSurface,
+                fontWeight: FontWeight.w600,
+              )
+            : rowTitle,
+      ),
+      subtitle: Text(
+        subtitleText,
+        maxLines: hasError ? 2 : 1,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.bodySmall?.copyWith(
+          color: subtitleColor,
+        ),
+      ),
+      trailing: trailing,
+      onTap: _selectingExit
+          ? null
+          : () => unawaited(_handleExitTap(context, null)),
+    );
+  }
+
   Widget _buildEligibleRow(
     BuildContext context, {
     required RoomNode node,
@@ -898,20 +996,51 @@ class _NetworkSheetState extends State<NetworkSheet> {
     required ThemeData theme,
     required ColorScheme scheme,
   }) {
-    final subtitleText = selected ? _selectedSubtitle(widget.status) : 'Online';
-    final subtitleColor = scheme.onSurfaceVariant;
-    Widget? trailing;
-    if (selected) {
-      trailing = widget.status == BrowserExitStatus.connecting
-          ? SizedBox.square(
-              dimension: 18,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                color: accent.withValues(alpha: 0.85),
-              ),
-            )
-          : Icon(Icons.check_rounded, color: accent.withValues(alpha: 0.85));
+    final isPending = _selectingExit && _pendingExitNodeName == node.name;
+    final isConnecting =
+        isPending || (selected && widget.status == BrowserExitStatus.connecting);
+    final hasError =
+        !isConnecting && _failedExitNodeName == node.name && _exitError != null;
+    final isUdpBlocked =
+        !isConnecting && selected && widget.status == BrowserExitStatus.udpBlocked;
+
+    final String subtitleText;
+    if (isConnecting) {
+      subtitleText = 'Connecting…';
+    } else if (hasError) {
+      subtitleText = _exitError!;
+    } else if (selected) {
+      subtitleText = _selectedSubtitle(widget.status);
+    } else {
+      subtitleText = 'Online';
     }
+
+    final subtitleColor =
+        (hasError || isUdpBlocked) ? scheme.error : scheme.onSurfaceVariant;
+
+    Widget? trailing;
+    if (isConnecting) {
+      trailing = SizedBox.square(
+        key: ValueKey('exit-option-${node.name}-loading'),
+        dimension: 18,
+        child: CircularProgressIndicator(
+          strokeWidth: 2,
+          color: accent.withValues(alpha: 0.85),
+        ),
+      );
+    } else if (hasError || isUdpBlocked) {
+      trailing = Icon(
+        Icons.error_outline_rounded,
+        color: scheme.error,
+        size: 20,
+      );
+    } else if (selected) {
+      trailing = Icon(
+        Icons.check_rounded,
+        color: accent.withValues(alpha: 0.85),
+      );
+    }
+
     return ListTile(
       key: ValueKey('exit-option-${node.name}'),
       minTileHeight: tunnRowMinHeight,
@@ -932,13 +1061,14 @@ class _NetworkSheetState extends State<NetworkSheet> {
       ),
       subtitle: Text(
         subtitleText,
-        maxLines: 1,
+        maxLines: hasError ? 2 : 1,
         overflow: TextOverflow.ellipsis,
         style: theme.textTheme.bodySmall?.copyWith(color: subtitleColor),
       ),
       trailing: trailing,
-      onTap: () =>
-          Navigator.of(context).pop(BrowserExitSelection.node(node.name)),
+      onTap: _selectingExit
+          ? null
+          : () => unawaited(_handleExitTap(context, node.name)),
     );
   }
 

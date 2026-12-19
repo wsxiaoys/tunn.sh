@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 
+	"golang.org/x/sys/unix"
 	"golang.zx2c4.com/wireguard/tun"
 )
 
@@ -15,6 +16,9 @@ import (
 // iOS already applies the MTU via NEPacketTunnelNetworkSettings.mtu, and
 // gVisor's link endpoint still receives the configured MTU via tun.Config.MTU.
 func openTUNFromFD(fd int, _ int) (tun.Device, error) {
+	// Ensure non-blocking mode before os.NewFile so Go registers the utun fd
+	// with kqueue netpoller instead of falling back to blocking OS-thread I/O.
+	_ = unix.SetNonblock(fd, true)
 	f := os.NewFile(uintptr(fd), "tun")
 	if f == nil {
 		return nil, fmt.Errorf("tun: os.NewFile failed for fd %d", fd)

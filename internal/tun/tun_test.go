@@ -913,3 +913,34 @@ func TestOpenTUNFromFDInvalid(t *testing.T) {
 		t.Fatal("expected error for empty Config")
 	}
 }
+
+func TestEffectiveUpstreamDNSByPolicy(t *testing.T) {
+	t.Parallel()
+	router := exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll})
+	h := &dnsHandler{router: router}
+
+	if got := h.effectiveUpstreamDNS(); got != DefaultUpstreamDNS {
+		t.Fatalf("ModeAll upstream DNS = %q, want %q", got, DefaultUpstreamDNS)
+	}
+
+	router.SetPolicy(exitroute.Policy{Mode: exitroute.ModeBypass, Code: 86})
+	if got := h.effectiveUpstreamDNS(); got != DefaultCNUpstreamDNS {
+		t.Fatalf("bypass:86 upstream DNS = %q, want %q", got, DefaultCNUpstreamDNS)
+	}
+
+	router.SetPolicy(exitroute.Policy{Mode: exitroute.ModeOnly, Code: 86})
+	if got := h.effectiveUpstreamDNS(); got != DefaultUpstreamDNS {
+		t.Fatalf("only:86 upstream DNS = %q, want %q", got, DefaultUpstreamDNS)
+	}
+
+	router.SetPolicy(exitroute.Policy{Mode: exitroute.ModeBypass, Code: 44})
+	if got := h.effectiveUpstreamDNS(); got != DefaultUpstreamDNS {
+		t.Fatalf("bypass:44 upstream DNS = %q, want %q", got, DefaultUpstreamDNS)
+	}
+
+	explicit := &dnsHandler{router: router, upstreamDNS: "9.9.9.9:53"}
+	router.SetPolicy(exitroute.Policy{Mode: exitroute.ModeBypass, Code: 86})
+	if got := explicit.effectiveUpstreamDNS(); got != "9.9.9.9:53" {
+		t.Fatalf("explicit upstream DNS = %q, want 9.9.9.9:53", got)
+	}
+}

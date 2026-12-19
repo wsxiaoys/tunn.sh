@@ -131,7 +131,7 @@ void main() {
 
       // Eligible nodes
       expect(find.text('tokyo-vps'), findsOneWidget);
-      expect(find.text('Active'), findsOneWidget);
+      expect(find.text('Active · Direct WAN'), findsOneWidget);
       expect(find.text('frankfurt-01'), findsOneWidget);
       expect(find.text('Online'), findsOneWidget);
 
@@ -317,20 +317,18 @@ void main() {
         expect(find.text('ROUTING'), findsOneWidget);
         expect(find.byKey(const ValueKey('exit-route-code-input')), findsNothing);
 
-        // Selecting Bypass defaults region code to 86 and emits bypass:86.
+        // Selecting Bypass leaves region code empty until user enters one.
         final bypassButton = find.byKey(const ValueKey('exit-route-mode-bypass'));
         await tester.ensureVisible(bypassButton);
         await tester.pumpAndSettle();
         await tester.tap(bypassButton);
         await tester.pumpAndSettle();
-        expect(routes, ['bypass:86']);
-        expect(
-          find.byKey(const ValueKey('exit-route-code-input')),
-          findsOneWidget,
-        );
+        expect(routes, isEmpty);
+        final codeInput = find.byKey(const ValueKey('exit-route-code-input'));
+        expect(codeInput, findsOneWidget);
+        expect(tester.widget<TextField>(codeInput).controller?.text, isEmpty);
 
         // Editing region code emits updated bypass:<code>.
-        final codeInput = find.byKey(const ValueKey('exit-route-code-input'));
         await tester.ensureVisible(codeInput);
         await tester.pumpAndSettle();
         await tester.enterText(codeInput, '44');
@@ -800,13 +798,19 @@ void main() {
           'Direct',
         );
 
-        // Open sheet and select tokyo-vps
+        // Open sheet and select tokyo-vps (sheet stays open showing result)
         await tester.tap(badge);
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('exit-option-tokyo-vps')));
         await tester.pumpAndSettle();
 
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
         expect(workspace.exitNodeName, 'tokyo-vps');
+
+        // Dismiss sheet on scrim
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsNothing);
         final activeIcon = tester.widget<Icon>(
           find.descendant(of: badge, matching: find.byType(Icon)),
         );
@@ -911,11 +915,17 @@ void main() {
 
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
 
-      // Switch to Direct (Off) -> badge stays visible as outlined Direct icon
+      // Switch to Direct (Off) -> sheet stays open; dismiss and verify badge
+      // stays visible as outlined Direct icon
       await tester.tap(find.byKey(const ValueKey('exit-option-direct')));
       await tester.pumpAndSettle();
 
+      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
       expect(workspace.exitNodeName, isNull);
+
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
       expect(badge, findsOneWidget);
       expect(
         find.descendant(
@@ -932,7 +942,6 @@ void main() {
             .message,
         'Direct',
       );
-      expect(find.text('Exit off'), findsOneWidget);
 
       // Reopen via off-state address bar icon and pick frankfurt-01
       await tester.tap(badge);
@@ -940,7 +949,12 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('exit-option-frankfurt-01')));
       await tester.pumpAndSettle();
 
+      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
       expect(workspace.exitNodeName, 'frankfurt-01');
+
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
       expect(badge, findsOneWidget);
       expect(
         find.descendant(
@@ -957,7 +971,6 @@ void main() {
             .message,
         'Exit: frankfurt-01',
       );
-      expect(find.text('Exit: frankfurt-01'), findsOneWidget);
     });
   });
 }

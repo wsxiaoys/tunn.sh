@@ -17,8 +17,9 @@ const (
 	DefaultMTU                  = 1360
 	DefaultFakeIPPoolSize       = 4096
 	DefaultUpstreamDNS          = "1.1.1.1:53"
-	DefaultTCPReceiveBufferSize = 128 << 10
-	DefaultTCPSendBufferSize    = 128 << 10
+	DefaultCNUpstreamDNS        = "223.5.5.5:53"
+	DefaultTCPReceiveBufferSize = 256 << 10
+	DefaultTCPSendBufferSize    = 256 << 10
 	DefaultMaxInFlightTCP       = 512
 	DefaultUDPIdleTimeout       = 60 * time.Second
 )

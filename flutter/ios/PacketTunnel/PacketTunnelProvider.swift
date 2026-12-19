@@ -72,7 +72,10 @@ private func parseJSONDict(_ raw: String) -> [String: Any] {
 // MARK: - PacketTunnelProvider
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
-  private static let tunnelMTU: Int32 = 1360
+  // Local utun MTU between the iOS kernel and in-process gVisor netstack.
+  // Traffic is terminated at L4 and re-originated over QUIC/TCP (never
+  // forwarded as raw IP), so 4064 cuts utun syscalls and packet allocs by ~3x.
+  private static let tunnelMTU: Int32 = 4064
   private static let afSysControl: UInt16 = 2 // AF_SYS_CONTROL (<sys/sys_domain.h>)
   private static let sysprotoControl: Int32 = 2 // SYSPROTO_CONTROL (<sys/sys_domain.h>)
   private static let utunOptIfname: Int32 = 2 // UTUN_OPT_IFNAME (<net/if_utun.h>)

@@ -164,12 +164,47 @@ type udpTransport struct {
 	hasLocalV6    func() bool
 }
 
-func listenUDPWithControl(network, addr string, control func(network, address string, c syscall.RawConn) error) (net.PacketConn, error) {
-	if control == nil {
-		return net.ListenPacket(network, addr)
+// tuneUDPSocketBuffers raises SO_RCVBUF / SO_SNDBUF with a step-down ladder so
+// Darwin/iOS sockets (where quic-go's single 7 MiB setsockopt fails with ENOBUFS
+// against kern.ipc.maxsockbuf and leaves SO_SNDBUF at 9 KiB and SO_RCVBUF at
+// ~196 KiB) still get multi-megabyte buffers. On Linux where 7 MiB is allowed,
+// quic-go's subsequent SetReadBuffer/SetWriteBuffer raises them further.
+func tuneUDPSocketBuffers(pc net.PacketConn) {
+	if pc == nil {
+		return
 	}
-	lc := net.ListenConfig{Control: control}
-	return lc.ListenPacket(context.Background(), network, addr)
+	sizes := [...]int{4 << 20, 2 << 20, 1 << 20, 512 << 10}
+	if rc, ok := pc.(interface{ SetReadBuffer(int) error }); ok {
+		for _, sz := range sizes {
+			if rc.SetReadBuffer(sz) == nil {
+				break
+			}
+		}
+	}
+	if wc, ok := pc.(interface{ SetWriteBuffer(int) error }); ok {
+		for _, sz := range sizes {
+			if wc.SetWriteBuffer(sz) == nil {
+				break
+			}
+		}
+	}
+}
+
+func listenUDPWithControl(network, addr string, control func(network, address string, c syscall.RawConn) error) (net.PacketConn, error) {
+	var (
+		pc  net.PacketConn
+		err error
+	)
+	if control == nil {
+		pc, err = net.ListenPacket(network, addr)
+	} else {
+		lc := net.ListenConfig{Control: control}
+		pc, err = lc.ListenPacket(context.Background(), network, addr)
+	}
+	if err == nil {
+		tuneUDPSocketBuffers(pc)
+	}
+	return pc, err
 }
 
 // bind returns the caller's local UDP socket: the shared transport for STUN,
