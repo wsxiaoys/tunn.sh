@@ -128,11 +128,11 @@ enum TunnVpnShared {
   /// Uses a dedicated file separate from Go's rolling `debug.log` series so
   /// Swift extension lifecycle logs never race with Go's open file descriptor
   /// or log rotation.
-  static func appendDebugLog(_ line: String) {
+  static func appendDebugLog(_ line: @autoclosure () -> String) {
     guard readDebugLogEnabled() else {
       return
     }
-    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmed = line().trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty,
           let dirURL = debugLogDirURL
     else {

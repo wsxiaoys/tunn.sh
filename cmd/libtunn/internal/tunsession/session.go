@@ -428,8 +428,18 @@ func defaultDirectHosts() []string {
 	return hosts
 }
 
+func logEnabled(w io.Writer) bool {
+	if w == nil || w == io.Discard {
+		return false
+	}
+	if ec, ok := w.(interface{ Enabled() bool }); ok {
+		return ec.Enabled()
+	}
+	return true
+}
+
 func (s *Session) logMemStats() {
-	if s.logw == nil || s.logw == io.Discard {
+	if !logEnabled(s.logw) {
 		return
 	}
 	var ms runtime.MemStats
@@ -455,7 +465,7 @@ func (s *Session) logMemStats() {
 }
 
 func sessionLogf(w io.Writer, format string, args ...any) {
-	if w == nil || w == io.Discard {
+	if !logEnabled(w) {
 		return
 	}
 	_, _ = fmt.Fprintf(w, format+"\n", args...)
