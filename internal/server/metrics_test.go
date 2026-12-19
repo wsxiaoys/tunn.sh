@@ -17,6 +17,7 @@ import (
 
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/push"
+	"tunn.sh/internal/store"
 	"tunn.sh/internal/x/stun"
 )
 
@@ -354,7 +355,7 @@ func TestMetricsRelaySignalGaugesAndPush(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, nodeKey := mintSigner(t)
-	node, err := s.Mesh.Enroll(room.ID, nodeKey)
+	node, err := s.Mesh.EnrollNode(room.ID, nodeKey, store.EnrollNodeOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

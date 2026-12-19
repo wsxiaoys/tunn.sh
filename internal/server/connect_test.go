@@ -190,7 +190,7 @@ func TestConnectAlreadyNodeWithCodeRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	nodeSigner, nodeKey := mintSigner(t)
-	nodeMem, err := h.s.Mesh.Enroll(roomB.ID, nodeKey)
+	nodeMem, err := h.s.Mesh.EnrollNode(roomB.ID, nodeKey, store.EnrollNodeOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +250,7 @@ func TestConnectSSHDeviceAlreadyNodeWithCodeRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	memB, err := h.s.Mesh.Enroll(roomB.ID, adminBKey)
+	memB, err := h.s.Mesh.EnrollNode(roomB.ID, adminBKey, store.EnrollNodeOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,9 +321,9 @@ func TestConnectInviteCodeStaysUnrestricted(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Simulate TUI approval (link.Approve calls Mesh.Enroll).
+	// Simulate TUI approval (link.Approve calls Mesh.EnrollNode).
 	link.Approve(func(cl pair.Claim) (string, error) {
-		nd, err := h.s.Mesh.Enroll(h.room.ID, cl.Key)
+		nd, err := h.s.Mesh.EnrollNode(h.room.ID, cl.Key, store.EnrollNodeOptions{})
 		if err != nil {
 			return "", err
 		}
@@ -528,7 +528,7 @@ func TestConnectCodeWithName(t *testing.T) {
 
 	// Mirror TUI approve callback.
 	if err := link.Approve(func(c pair.Claim) (string, error) {
-		nd, err := h.s.Mesh.EnrollNamed(h.room.ID, c.Key, c.Label)
+		nd, err := h.s.Mesh.EnrollNode(h.room.ID, c.Key, store.EnrollNodeOptions{Name: c.Label})
 		return nd.Name, err
 	}); err != nil {
 		t.Fatalf("Approve: %v", err)
@@ -565,7 +565,7 @@ func TestConnectCodeWithName(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if err := link2.Approve(func(c pair.Claim) (string, error) {
-		nd, err := h.s.Mesh.EnrollNamed(h.room.ID, c.Key, c.Label)
+		nd, err := h.s.Mesh.EnrollNode(h.room.ID, c.Key, store.EnrollNodeOptions{Name: c.Label})
 		return nd.Name, err
 	}); err == nil {
 		t.Fatal("Approve with conflicting name unexpectedly succeeded")
@@ -585,7 +585,7 @@ func TestConnectAlreadyNodeRenameAndConflicts(t *testing.T) {
 	h := newConnectHarness(t)
 
 	nodeSigner, nodeKey := mintSigner(t)
-	nd, err := h.s.Mesh.EnrollNamed(h.room.ID, nodeKey, "rig-old")
+	nd, err := h.s.Mesh.EnrollNode(h.room.ID, nodeKey, store.EnrollNodeOptions{Name: "rig-old"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -593,7 +593,7 @@ func TestConnectAlreadyNodeRenameAndConflicts(t *testing.T) {
 		t.Fatalf("enrolled name = %q, want rig-old", nd.Name)
 	}
 	// Another node to test name conflict.
-	if _, err := h.s.Mesh.EnrollNamed(h.room.ID, testKey(t), "taken-name"); err != nil {
+	if _, err := h.s.Mesh.EnrollNode(h.room.ID, testKey(t), store.EnrollNodeOptions{Name: "taken-name"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -673,7 +673,7 @@ func TestConnectSSHDeviceSelfEnrollWithName(t *testing.T) {
 	h := newConnectHarness(t)
 
 	// Add another node to test conflict.
-	if _, err := h.s.Mesh.EnrollNamed(h.room.ID, testKey(t), "other-box"); err != nil {
+	if _, err := h.s.Mesh.EnrollNode(h.room.ID, testKey(t), store.EnrollNodeOptions{Name: "other-box"}); err != nil {
 		t.Fatal(err)
 	}
 

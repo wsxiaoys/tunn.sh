@@ -213,15 +213,15 @@ func prepareAddNode(keyLine, name string) (addNodeInput, error) {
 	return addNodeInput{key: key, keyComment: KeyComment(keyLine), name: name}, nil
 }
 
-// prepareEnrollNode normalizes keyLine and validates name (when non-empty) for EnrollNode.
-func prepareEnrollNode(keyLine, name string, restricted bool, upstream string, suffixOnClash bool) (addNodeInput, error) {
-	in, err := prepareAddNode(keyLine, name)
+// prepareEnrollNode normalizes keyLine and validates opts.Name (when non-empty) for EnrollNode.
+func prepareEnrollNode(keyLine string, opts EnrollNodeOptions) (addNodeInput, error) {
+	in, err := prepareAddNode(keyLine, opts.Name)
 	if err != nil {
 		return addNodeInput{}, err
 	}
-	in.restricted = restricted
-	in.upstream = upstream
-	in.suffixOnClash = suffixOnClash
+	in.restricted = opts.Restricted
+	in.upstream = opts.Upstream
+	in.suffixOnClash = opts.SuffixOnClash
 	return in, nil
 }
 

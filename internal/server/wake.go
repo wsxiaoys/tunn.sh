@@ -104,6 +104,10 @@ func (s *Server) wakeOffline(ctx context.Context, callerKey, host string) (*mesh
 }
 
 func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstreamKey string, upstreamURL *url.URL) error {
+	baseCtx := s.lifecycleContext()
+	if err := baseCtx.Err(); err != nil {
+		return err
+	}
 	if s.isNodeOnline(roomID, nodeKey) {
 		return nil
 	}
@@ -112,7 +116,7 @@ func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstr
 		slog.Warn("wake ticket mint failed", "upstream", upstreamKey, "room", roomID, "node", nodeName, "err", err)
 		return &wakeError{msg: fmt.Sprintf("tunn.sh: failed to mint enrollment ticket for %s", nodeName)}
 	}
-	reqCtx, reqCancel := context.WithTimeout(context.Background(), wakeHTTPRequestTimeout)
+	reqCtx, reqCancel := context.WithTimeout(baseCtx, wakeHTTPRequestTimeout)
 	defer reqCancel()
 	req, err := s.buildExecRequest(reqCtx, upstreamURL, execRequest{
 		User:   upstreamKey,
@@ -126,6 +130,9 @@ func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstr
 	}
 	resp, err := s.execClient.Do(req)
 	if err != nil {
+		if baseCtx.Err() != nil {
+			return baseCtx.Err()
+		}
 		slog.Warn("wake upstream request failed", "upstream", upstreamKey, "room", roomID, "node", nodeName, "err", err)
 		return &wakeError{msg: fmt.Sprintf("tunn.sh: %s service unavailable", upstreamKey)}
 	}
@@ -137,7 +144,7 @@ func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstr
 	case http.StatusOK:
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, wakeMaxDiscardBody))
 		_ = resp.Body.Close()
-		waitCtx, waitCancel := context.WithTimeout(context.Background(), s.wakeWaitTimeout())
+		waitCtx, waitCancel := context.WithTimeout(baseCtx, s.wakeWaitTimeout())
 		defer waitCancel()
 		return s.waitForNodeAttach(waitCtx, roomID, nodeKey, nodeName)
 	case http.StatusNotImplemented:

@@ -165,12 +165,7 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		// and reaches every node, so it may enroll as a node without an
 		// invite. Only an unknown key needs a code. (A paired app never
 		// reaches here: refusedApp refuses `connect` at the door.)
-		var enrollErr error
-		if opts.name != "" {
-			_, enrollErr = s.Mesh.EnrollNamed(res.Room.ID, key, opts.name)
-		} else {
-			_, enrollErr = s.Mesh.Enroll(res.Room.ID, key)
-		}
+		_, enrollErr := s.Mesh.EnrollNode(res.Room.ID, key, store.EnrollNodeOptions{Name: opts.name})
 		if enrollErr != nil {
 			fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: "+enrollErr.Error()))
 			return 1
@@ -221,7 +216,13 @@ func (s *Server) cmdTicket(sess ssh.Session, key string, opts connectOpts) int {
 			upstream = claims.Upstream
 		}
 	}
-	nd, err := s.Mesh.EnrollAtRevNamedRestricted(claims.RoomID, claims.ExpectedRev, key, opts.name, true, upstream)
+	nd, err := s.Mesh.EnrollNode(claims.RoomID, key, store.EnrollNodeOptions{
+		ExpectedRev:   claims.ExpectedRev,
+		Name:          opts.name,
+		Restricted:    true,
+		Upstream:      upstream,
+		SuffixOnClash: true,
+	})
 	if err != nil {
 		s.metrics.IncPairAttempt(ticketErrorResult(err))
 		roomID := s.inviteRoomID(err, key)

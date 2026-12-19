@@ -31,6 +31,7 @@ const (
 	execSignatureHdr   = "X-Tunn-Signature"
 	execExitCodeHeader = "X-Exit-Code"
 	execTicketTTL      = 5 * time.Minute
+	execMaxErrorBody   = 4 << 10
 )
 
 type execRequest struct {
@@ -171,10 +172,10 @@ func (s *Server) cmdExec(sess ssh.Session, user string, upstream *url.URL, args 
 		}
 		return 0
 	case http.StatusBadRequest:
-		_, _ = io.Copy(sess.Stderr(), resp.Body)
+		_, _ = io.Copy(sess.Stderr(), io.LimitReader(resp.Body, execMaxErrorBody))
 		return 2
 	default:
-		_, _ = io.Copy(sess.Stderr(), resp.Body)
+		_, _ = io.Copy(sess.Stderr(), io.LimitReader(resp.Body, execMaxErrorBody))
 		return 1
 	}
 }

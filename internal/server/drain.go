@@ -124,10 +124,14 @@ func (s *Server) closeAll() {
 	}
 }
 
-// stopBackground terminates the server's background loops (caller sweeper and
-// Redis mesh/client). Idempotent so Close and Drain can be called safely.
+// stopBackground terminates the server's background loops (caller sweeper,
+// in-flight wake requests, and Redis mesh/client). Idempotent so Close and
+// Drain can be called safely.
 func (s *Server) stopBackground() {
 	s.stopOnce.Do(func() {
+		if s.shutdownCancel != nil {
+			s.shutdownCancel()
+		}
 		if s.sweepStop != nil {
 			s.sweepStop()
 		}

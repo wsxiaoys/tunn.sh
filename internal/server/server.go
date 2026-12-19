@@ -122,6 +122,8 @@ type Server struct {
 
 	stunPC         net.PacketConn
 	stunStop       context.CancelFunc
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
 	meshStop       func()
 	sweepStop      func()
 	stopOnce       sync.Once
@@ -190,6 +192,7 @@ func New(cfg Config) (*Server, error) {
 	if len(execUpstreams) > 0 {
 		execClient = newExecHTTPClient()
 	}
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	s = &Server{
 		Mesh:              lv.mesh,
 		Pair:              lv.pair,
@@ -201,6 +204,8 @@ func New(cfg Config) (*Server, error) {
 		AppURL:            cfg.AppURL,
 		DownloadBaseURL:   dlBaseURL,
 		relayURL:          cfg.RelayURL,
+		shutdownCtx:       shutdownCtx,
+		shutdownCancel:    shutdownCancel,
 		meshStop:          lv.stopMesh,
 		clients:           clients,
 		callers:           newCallerSessions(lv.mesh.Store),
@@ -596,6 +601,15 @@ func (s *Server) HandleConn(conn net.Conn) {
 		entry:       ent,
 		activeLabel: "ws443",
 	})
+}
+
+// lifecycleContext returns the server's lifecycle context, which is canceled
+// when the server shuts down or closes.
+func (s *Server) lifecycleContext() context.Context {
+	if s.shutdownCtx != nil {
+		return s.shutdownCtx
+	}
+	return context.Background()
 }
 
 // PairLink is the pairing URL for secret: the page's root with the secret

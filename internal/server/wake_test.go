@@ -90,7 +90,13 @@ func newWakeFixture(t *testing.T, handler http.HandlerFunc) *wakeFixture {
 		t.Fatal(err)
 	}
 	_, nodeKey := mintSigner(t)
-	nd, err := s.Mesh.EnrollAtRevNamedRestricted(room.ID, room.Rev, nodeKey, "sb-a1b2", true, "now")
+	nd, err := s.Mesh.EnrollNode(room.ID, nodeKey, store.EnrollNodeOptions{
+		ExpectedRev:   room.Rev,
+		Name:          "sb-a1b2",
+		Restricted:    true,
+		Upstream:      "now",
+		SuffixOnClash: true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,7 +487,7 @@ func TestWakeAuthChecksRunFirst(t *testing.T) {
 
 	// 2. Restricted node is denied without waking.
 	restrictedSigner, restrictedKey := mintSigner(t)
-	if _, err := f.s.Mesh.EnrollAtRevRestricted(f.room.ID, 0, restrictedKey, true); err != nil {
+	if _, err := f.s.Mesh.EnrollNode(f.room.ID, restrictedKey, store.EnrollNodeOptions{Restricted: true}); err != nil {
 		t.Fatal(err)
 	}
 	restrictedCl := dialSSH(t, f.addr, restrictedSigner)
@@ -792,6 +798,77 @@ func TestWakeResolvePunchRelayAndCancel(t *testing.T) {
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("wakeOffline did not release promptly on caller cancel")
+		}
+	})
+}
+
+func TestWakeAbortsOnServerClose(t *testing.T) {
+	t.Parallel()
+
+	t.Run("during_http_post", func(t *testing.T) {
+		t.Parallel()
+		hit := make(chan struct{}, 1)
+		release := make(chan struct{})
+		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case hit <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		})
+		t.Cleanup(func() { close(release) })
+
+		done := make(chan error, 1)
+		go func() {
+			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.s.execUpstreams["now"])
+		}()
+
+		<-hit
+		if err := f.s.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("runWake after Close during HTTP POST = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("runWake did not abort promptly on Server.Close during HTTP POST")
+		}
+	})
+
+	t.Run("during_attach_wait", func(t *testing.T) {
+		t.Parallel()
+		hit := make(chan struct{}, 1)
+		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			select {
+			case hit <- struct{}{}:
+			default:
+			}
+		})
+		f.s.wakeTimeout = 30 * time.Second
+
+		done := make(chan error, 1)
+		go func() {
+			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.s.execUpstreams["now"])
+		}()
+
+		<-hit
+		if err := f.s.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("runWake after Close during attach wait = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("runWake did not abort promptly on Server.Close during attach wait")
 		}
 	})
 }
