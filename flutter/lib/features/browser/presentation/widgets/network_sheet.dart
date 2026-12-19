@@ -6,12 +6,13 @@ import 'package:flutter/services.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
-import 'package:tunn_app/features/browser/presentation/browser_proxy_state.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
-/// Outcome returned by [showNetworkSheet] (and `showBrowserExitSheet`).
+part 'network_sheet_sections.dart';
+
+/// Outcome returned by [showNetworkSheet].
 ///
 /// Distinguishes explicitly picking "Direct (Off)" ([BrowserExitSelection.direct])
 /// from dismissing the sheet without making a change (`null` return).
@@ -33,6 +34,84 @@ class BrowserExitSelection {
   String toString() => nodeName == null
       ? 'BrowserExitSelection.direct()'
       : 'BrowserExitSelection.node($nodeName)';
+}
+
+/// Immutable snapshot of network state rendered by [NetworkSheet].
+@immutable
+class NetworkSheetStateData {
+  const NetworkSheetStateData({
+    required this.nodes,
+    required this.selectedNodeName,
+    required this.status,
+    this.exitRoute = '',
+    this.vpnModeEnabled = false,
+    this.vpnProfileInstalled = false,
+    this.vpnPermissionDenied = false,
+    this.vpnBusy = false,
+    this.vpnError,
+    this.rewriteHostOrigins = const <String, bool>{},
+  });
+
+  factory NetworkSheetStateData.fromWorkspace(
+    BrowserWorkspaceController workspace,
+  ) => NetworkSheetStateData(
+    nodes: workspace.nodes,
+    selectedNodeName: workspace.exitNodeName,
+    status: workspace.exitStatus,
+    exitRoute: workspace.exitRoute,
+    vpnModeEnabled: workspace.vpnModeEnabled,
+    vpnProfileInstalled: workspace.vpnProfileInstalled,
+    vpnPermissionDenied: workspace.vpnPermissionDenied,
+    vpnBusy: workspace.vpnBusy,
+    vpnError: workspace.vpnLastError,
+    rewriteHostOrigins: workspace.rewriteHostOrigins,
+  );
+
+  final List<RoomNode> nodes;
+  final String? selectedNodeName;
+  final BrowserExitStatus status;
+  final String exitRoute;
+  final bool vpnModeEnabled;
+  final bool vpnProfileInstalled;
+  final bool vpnPermissionDenied;
+  final bool vpnBusy;
+  final String? vpnError;
+
+  /// Saved `<node>.tunn:<port>` Host-rewrite origins and their current enabled
+  /// states. When non-empty and [NetworkSheetCallbacks.onToggleRewriteHostOrigin]
+  /// is provided, a compact `Host rewrite` row is shown that transitions
+  /// in-sheet to the origin toggles without pushing another modal sheet.
+  final Map<String, bool> rewriteHostOrigins;
+}
+
+/// User-action callbacks handled by [NetworkSheet].
+@immutable
+class NetworkSheetCallbacks {
+  const NetworkSheetCallbacks({
+    this.onSelectExitNode,
+    this.onExitRouteChanged,
+    this.onToggleVpnMode,
+    this.onVpnModeChanged,
+    this.onToggleRewriteHostOrigin,
+  });
+
+  factory NetworkSheetCallbacks.fromWorkspace(
+    BrowserWorkspaceController workspace,
+  ) => NetworkSheetCallbacks(
+    onSelectExitNode: workspace.selectExitNode,
+    onExitRouteChanged: workspace.setExitRoute,
+    onToggleVpnMode: workspace.toggleVpnMode,
+    onToggleRewriteHostOrigin: workspace.setRewriteHostForOrigin,
+  );
+
+  /// Optional in-place exit selection handler. When provided, tapping an exit
+  /// node or Direct (Off) invokes this callback without dismissing the sheet so
+  /// live connecting / connected / error states remain visible in-place.
+  final Future<String?> Function(String? nodeName)? onSelectExitNode;
+  final ValueChanged<String>? onExitRouteChanged;
+  final Future<String?> Function(bool enabled)? onToggleVpnMode;
+  final ValueChanged<bool>? onVpnModeChanged;
+  final void Function(String origin, bool enabled)? onToggleRewriteHostOrigin;
 }
 
 /// Concise live summary of the current Exit / System VPN state for the Room
@@ -59,59 +138,14 @@ String formatNetworkSummary({
 /// `null` when the sheet is dismissed without changing the exit node.
 Future<BrowserExitSelection?> showNetworkSheet(
   BuildContext context, {
-  required List<RoomNode> nodes,
-  required String? selectedNodeName,
-  required BrowserExitStatus status,
-  Future<String?> Function(String? nodeName)? onSelectExitNode,
-  String exitRoute = '',
-  ValueChanged<String>? onExitRouteChanged,
-  bool vpnModeEnabled = false,
-  bool vpnProfileInstalled = false,
-  bool vpnPermissionDenied = false,
-  bool vpnBusy = false,
-  String? vpnError,
-  Future<String?> Function(bool enabled)? onToggleVpnMode,
-  ValueChanged<bool>? onVpnModeChanged,
-  Map<String, bool> rewriteHostOrigins = const <String, bool>{},
-  void Function(String origin, bool enabled)? onToggleRewriteHostOrigin,
+  required NetworkSheetStateData state,
+  NetworkSheetCallbacks callbacks = const NetworkSheetCallbacks(),
   Listenable? refreshListenable,
-  List<RoomNode> Function()? readNodes,
-  String? Function()? readSelectedNodeName,
-  BrowserExitStatus Function()? readStatus,
-  String Function()? readExitRoute,
-  bool Function()? readVpnModeEnabled,
-  bool Function()? readVpnProfileInstalled,
-  bool Function()? readVpnPermissionDenied,
-  bool Function()? readVpnBusy,
-  String? Function()? readVpnError,
-  Map<String, bool> Function()? readRewriteHostOrigins,
+  NetworkSheetStateData Function()? readState,
 }) {
   Widget buildSheet() => NetworkSheet(
-    nodes: readNodes != null ? readNodes() : nodes,
-    selectedNodeName: readSelectedNodeName != null
-        ? readSelectedNodeName()
-        : selectedNodeName,
-    status: readStatus != null ? readStatus() : status,
-    onSelectExitNode: onSelectExitNode,
-    exitRoute: readExitRoute != null ? readExitRoute() : exitRoute,
-    onExitRouteChanged: onExitRouteChanged,
-    vpnModeEnabled: readVpnModeEnabled != null
-        ? readVpnModeEnabled()
-        : vpnModeEnabled,
-    vpnProfileInstalled: readVpnProfileInstalled != null
-        ? readVpnProfileInstalled()
-        : vpnProfileInstalled,
-    vpnPermissionDenied: readVpnPermissionDenied != null
-        ? readVpnPermissionDenied()
-        : vpnPermissionDenied,
-    vpnBusy: readVpnBusy != null ? readVpnBusy() : vpnBusy,
-    vpnError: readVpnError != null ? readVpnError() : vpnError,
-    onToggleVpnMode: onToggleVpnMode,
-    onVpnModeChanged: onVpnModeChanged,
-    rewriteHostOrigins: readRewriteHostOrigins != null
-        ? readRewriteHostOrigins()
-        : rewriteHostOrigins,
-    onToggleRewriteHostOrigin: onToggleRewriteHostOrigin,
+    state: readState != null ? readState() : state,
+    callbacks: callbacks,
   );
   return showModalBottomSheet<BrowserExitSelection>(
     context: context,
@@ -137,31 +171,10 @@ Future<void> showWorkspaceNetworkSheet(
 }) async {
   await showNetworkSheet(
     context,
-    nodes: workspace.nodes,
-    selectedNodeName: workspace.exitNodeName,
-    status: workspace.exitStatus,
-    onSelectExitNode: workspace.selectExitNode,
-    exitRoute: workspace.exitRoute,
-    onExitRouteChanged: workspace.setExitRoute,
-    vpnModeEnabled: workspace.vpnModeEnabled,
-    vpnProfileInstalled: workspace.vpnProfileInstalled,
-    vpnPermissionDenied: workspace.vpnPermissionDenied,
-    vpnBusy: workspace.vpnBusy,
-    vpnError: workspace.vpnLastError,
-    onToggleVpnMode: workspace.toggleVpnMode,
-    rewriteHostOrigins: workspace.rewriteHostOrigins,
-    onToggleRewriteHostOrigin: workspace.setRewriteHostForOrigin,
+    state: NetworkSheetStateData.fromWorkspace(workspace),
+    callbacks: NetworkSheetCallbacks.fromWorkspace(workspace),
     refreshListenable: workspace,
-    readNodes: () => workspace.nodes,
-    readSelectedNodeName: () => workspace.exitNodeName,
-    readStatus: () => workspace.exitStatus,
-    readExitRoute: () => workspace.exitRoute,
-    readVpnModeEnabled: () => workspace.vpnModeEnabled,
-    readVpnProfileInstalled: () => workspace.vpnProfileInstalled,
-    readVpnPermissionDenied: () => workspace.vpnPermissionDenied,
-    readVpnBusy: () => workspace.vpnBusy,
-    readVpnError: () => workspace.vpnLastError,
-    readRewriteHostOrigins: () => workspace.rewriteHostOrigins,
+    readState: () => NetworkSheetStateData.fromWorkspace(workspace),
   );
 }
 
@@ -172,48 +185,13 @@ enum _ExitRouteMode { all, bypass, only }
 /// sub-view), and configuring hidden split-routing rules (behind 5-tap unlock).
 class NetworkSheet extends StatefulWidget {
   const NetworkSheet({
-    required this.nodes,
-    required this.selectedNodeName,
-    required this.status,
-    this.onSelectExitNode,
-    this.exitRoute = '',
-    this.onExitRouteChanged,
-    this.vpnModeEnabled = false,
-    this.vpnProfileInstalled = false,
-    this.vpnPermissionDenied = false,
-    this.vpnBusy = false,
-    this.vpnError,
-    this.onToggleVpnMode,
-    this.onVpnModeChanged,
-    this.rewriteHostOrigins = const <String, bool>{},
-    this.onToggleRewriteHostOrigin,
+    required this.state,
+    this.callbacks = const NetworkSheetCallbacks(),
     super.key,
   });
 
-  final List<RoomNode> nodes;
-  final String? selectedNodeName;
-  final BrowserExitStatus status;
-
-  /// Optional in-place exit selection handler. When provided, tapping an exit
-  /// node or Direct (Off) invokes this callback without dismissing the sheet so
-  /// live connecting / connected / error states remain visible in-place.
-  final Future<String?> Function(String? nodeName)? onSelectExitNode;
-  final String exitRoute;
-  final ValueChanged<String>? onExitRouteChanged;
-  final bool vpnModeEnabled;
-  final bool vpnProfileInstalled;
-  final bool vpnPermissionDenied;
-  final bool vpnBusy;
-  final String? vpnError;
-  final Future<String?> Function(bool enabled)? onToggleVpnMode;
-  final ValueChanged<bool>? onVpnModeChanged;
-
-  /// Saved `<node>.tunn:<port>` Host-rewrite origins and their current enabled
-  /// states. When non-empty and [onToggleRewriteHostOrigin] is provided, a
-  /// compact `Host rewrite` row is shown that transitions in-sheet to the
-  /// origin toggles without pushing another modal sheet.
-  final Map<String, bool> rewriteHostOrigins;
-  final void Function(String origin, bool enabled)? onToggleRewriteHostOrigin;
+  final NetworkSheetStateData state;
+  final NetworkSheetCallbacks callbacks;
 
   static bool isEligible(RoomNode node) =>
       node.online && node.relay && node.nat.toLowerCase() != 'symmetric';
@@ -246,43 +224,61 @@ class _NetworkSheetState extends State<NetworkSheet> {
   @override
   void initState() {
     super.initState();
-    final parsed = _parseExitRoute(widget.exitRoute);
+    final state = widget.state;
+    final parsed = _parseExitRoute(state.exitRoute);
     _routeMode = parsed.mode;
-    _vpnModeEnabled = widget.vpnModeEnabled;
-    _vpnProfileInstalled = widget.vpnProfileInstalled;
-    _vpnPermissionDenied = widget.vpnPermissionDenied;
-    final initialError = widget.vpnError?.trim();
+    _vpnModeEnabled = state.vpnModeEnabled;
+    _vpnProfileInstalled = state.vpnProfileInstalled;
+    _vpnPermissionDenied = state.vpnPermissionDenied;
+    final initialError = state.vpnError?.trim();
     _vpnError = (initialError == null || initialError.isEmpty)
         ? null
         : initialError;
-    _rewriteHostOrigins = Map<String, bool>.of(widget.rewriteHostOrigins);
-    _routingUnlocked = widget.exitRoute.trim().isNotEmpty;
+    _rewriteHostOrigins = Map<String, bool>.of(state.rewriteHostOrigins);
+    _routingUnlocked = state.exitRoute.trim().isNotEmpty;
     _codeController = TextEditingController(text: parsed.code);
   }
 
   @override
   void didUpdateWidget(covariant NetworkSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.vpnModeEnabled != widget.vpnModeEnabled) {
-      _vpnModeEnabled = widget.vpnModeEnabled;
+    final oldState = oldWidget.state;
+    final state = widget.state;
+
+    if (oldState.exitRoute != state.exitRoute) {
+      final parsed = _parseExitRoute(state.exitRoute);
+      _routeMode = parsed.mode;
+      if (state.exitRoute.trim().isNotEmpty) {
+        _routingUnlocked = true;
+      }
+      if (_codeController.text != parsed.code &&
+          _parseValidCode(_codeController.text) != parsed.code) {
+        _codeController.value = TextEditingValue(
+          text: parsed.code,
+          selection: TextSelection.collapsed(offset: parsed.code.length),
+        );
+      }
     }
-    if (oldWidget.vpnProfileInstalled != widget.vpnProfileInstalled) {
-      _vpnProfileInstalled = widget.vpnProfileInstalled;
+    if (oldState.vpnModeEnabled != state.vpnModeEnabled) {
+      _vpnModeEnabled = state.vpnModeEnabled;
     }
-    if (oldWidget.vpnPermissionDenied != widget.vpnPermissionDenied) {
-      _vpnPermissionDenied = widget.vpnPermissionDenied;
+    if (oldState.vpnProfileInstalled != state.vpnProfileInstalled) {
+      _vpnProfileInstalled = state.vpnProfileInstalled;
     }
-    if (oldWidget.vpnError != widget.vpnError) {
-      final nextError = widget.vpnError?.trim();
+    if (oldState.vpnPermissionDenied != state.vpnPermissionDenied) {
+      _vpnPermissionDenied = state.vpnPermissionDenied;
+    }
+    if (oldState.vpnError != state.vpnError) {
+      final nextError = state.vpnError?.trim();
       _vpnError = (nextError == null || nextError.isEmpty) ? null : nextError;
     }
-    if (oldWidget.selectedNodeName != widget.selectedNodeName &&
-        widget.selectedNodeName != null) {
+    if (oldState.selectedNodeName != state.selectedNodeName &&
+        state.selectedNodeName != null) {
       _failedExitNodeName = null;
       _exitError = null;
     }
-    if (!mapEquals(oldWidget.rewriteHostOrigins, widget.rewriteHostOrigins)) {
-      _rewriteHostOrigins = Map<String, bool>.of(widget.rewriteHostOrigins);
+    if (!mapEquals(oldState.rewriteHostOrigins, state.rewriteHostOrigins)) {
+      _rewriteHostOrigins = Map<String, bool>.of(state.rewriteHostOrigins);
       if (_rewriteHostOrigins.isEmpty && _showingRewriteHosts) {
         _showingRewriteHosts = false;
       }
@@ -361,7 +357,7 @@ class _NetworkSheetState extends State<NetworkSheet> {
   }
 
   void _emitRoute() {
-    final onChanged = widget.onExitRouteChanged;
+    final onChanged = widget.callbacks.onExitRouteChanged;
     if (onChanged == null) {
       return;
     }
@@ -381,15 +377,15 @@ class _NetworkSheetState extends State<NetworkSheet> {
     setState(() {
       _rewriteHostOrigins[origin] = enabled;
     });
-    widget.onToggleRewriteHostOrigin?.call(origin, enabled);
+    widget.callbacks.onToggleRewriteHostOrigin?.call(origin, enabled);
   }
 
-  bool get _isVpnBusy => _togglingVpn || widget.vpnBusy;
+  bool get _isVpnBusy => _togglingVpn || widget.state.vpnBusy;
 
   bool get _isNetworkBusy => _isVpnBusy || _selectingExit;
 
   Future<void> _handleExitTap(BuildContext context, String? nodeName) async {
-    final onSelect = widget.onSelectExitNode;
+    final onSelect = widget.callbacks.onSelectExitNode;
     if (onSelect == null) {
       Navigator.of(context).pop(
         nodeName == null
@@ -433,7 +429,7 @@ class _NetworkSheetState extends State<NetworkSheet> {
     if (_isNetworkBusy) {
       return;
     }
-    final onToggle = widget.onToggleVpnMode;
+    final onToggle = widget.callbacks.onToggleVpnMode;
     if (onToggle != null) {
       setState(() {
         _togglingVpn = true;
@@ -465,73 +461,17 @@ class _NetworkSheetState extends State<NetworkSheet> {
         _vpnPermissionDenied = false;
       }
     });
-    widget.onVpnModeChanged?.call(nextValue);
-  }
-
-  String _vpnSubtitle({required bool directSelected}) {
-    if (_isVpnBusy) {
-      if (_togglingVpn && !_togglingVpnTarget) {
-        return 'Disconnecting…';
-      }
-      return !_vpnProfileInstalled
-          ? 'Installing VPN profile…'
-          : 'Connecting…';
-    }
-    if (_vpnError != null) {
-      return _vpnError!;
-    }
-    if (!_vpnModeEnabled) {
-      if (_vpnPermissionDenied) {
-        return 'Permission denied';
-      }
-      if (!_vpnProfileInstalled) {
-        return 'Route all device traffic · Installs VPN profile';
-      }
-      return 'Route all device traffic instead of in-app browser';
-    }
-    if (directSelected) {
-      return 'Profile ready · Select a node to connect';
-    }
-    if (widget.status == BrowserExitStatus.connecting) {
-      return 'Connecting…';
-    }
-    return 'Active · All device traffic';
-  }
-
-  static String _ineligibleReason(RoomNode node) {
-    if (!node.online) {
-      return 'Offline';
-    }
-    if (node.nat.toLowerCase() == 'symmetric') {
-      return 'Symmetric NAT';
-    }
-    return 'Exit unavailable';
-  }
-
-  static String _selectedSubtitle(BrowserExitStatus status) {
-    switch (status) {
-      case BrowserExitStatus.connecting:
-        return 'Connecting…';
-      case BrowserExitStatus.direct:
-        return 'Active · Direct';
-      case BrowserExitStatus.directWan:
-        return 'Active · Direct WAN';
-      case BrowserExitStatus.udpBlocked:
-        return 'UDP blocked';
-      case BrowserExitStatus.off:
-        return 'Active';
-    }
+    widget.callbacks.onVpnModeChanged?.call(nextValue);
   }
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final accent = scheme.primary;
-    final rowTitle = theme.textTheme.bodyLarge?.copyWith(
-      fontSize: 15,
-      fontWeight: FontWeight.w500,
-    );
+    final state = widget.state;
+    final directSelected =
+        state.selectedNodeName == null || state.selectedNodeName!.isEmpty;
+    final showHostRewrite =
+        _rewriteHostOrigins.isNotEmpty &&
+        widget.callbacks.onToggleRewriteHostOrigin != null;
 
     return Padding(
       padding: EdgeInsets.only(
@@ -542,593 +482,74 @@ class _NetworkSheetState extends State<NetworkSheet> {
         switchInCurve: Curves.easeOutCubic,
         switchOutCurve: Curves.easeInCubic,
         child: _showingRewriteHosts
-            ? _buildRewriteHostsView(
-                theme: theme,
-                scheme: scheme,
-                rowTitle: rowTitle,
+            ? _HostRewriteSubView(
+                key: const ValueKey('network-host-rewrite-view'),
+                origins: _rewriteHostOrigins,
+                onBack: () => setState(() => _showingRewriteHosts = false),
+                onToggleOrigin: _handleToggleRewriteOrigin,
               )
-            : _buildMainView(
-                context,
-                theme: theme,
-                scheme: scheme,
-                accent: accent,
-                rowTitle: rowTitle,
+            : BrowserSheetBody(
+                key: const ValueKey('browser-exit-sheet'),
+                scrollable: true,
+                children: [
+                  GestureDetector(
+                    key: const ValueKey('exit-sheet-header'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _handleHeaderTap,
+                    child: BrowserSheetHeader(
+                      leading: TunnIconWell.icon(Icons.outbound_rounded),
+                      title: 'Exit node',
+                      subtitle: _vpnModeEnabled
+                          ? 'Route device traffic through a room node'
+                          : 'Route public sites through a room node',
+                    ),
+                  ),
+                  _ExitNodePickerSection(
+                    nodes: state.nodes,
+                    selectedNodeName: state.selectedNodeName,
+                    status: state.status,
+                    directSelected: directSelected,
+                    isNetworkBusy: _isNetworkBusy,
+                    selectingExit: _selectingExit,
+                    pendingExitNodeName: _pendingExitNodeName,
+                    failedExitNodeName: _failedExitNodeName,
+                    exitError: _exitError,
+                    onSelectExit: (nodeName) =>
+                        unawaited(_handleExitTap(context, nodeName)),
+                  ),
+                  const BrowserSheetDivider(),
+                  _SystemVpnRow(
+                    vpnModeEnabled: _vpnModeEnabled,
+                    vpnProfileInstalled: _vpnProfileInstalled,
+                    vpnPermissionDenied: _vpnPermissionDenied,
+                    isVpnBusy: _isVpnBusy,
+                    isNetworkBusy: _isNetworkBusy,
+                    togglingVpn: _togglingVpn,
+                    togglingVpnTarget: _togglingVpnTarget,
+                    vpnError: _vpnError,
+                    directSelected: directSelected,
+                    status: state.status,
+                    onToggle: (value) => unawaited(_handleVpnToggle(value)),
+                  ),
+                  if (showHostRewrite) ...[
+                    const BrowserSheetDivider(),
+                    _HostRewriteRow(
+                      originCount: _rewriteHostOrigins.length,
+                      onTap: () => setState(() => _showingRewriteHosts = true),
+                    ),
+                  ],
+                  if (_routingUnlocked) ...[
+                    const BrowserSheetDivider(),
+                    _SplitRoutingSection(
+                      routeMode: _routeMode,
+                      codeController: _codeController,
+                      onSelectMode: _selectRouteMode,
+                      onCodeChanged: _handleCodeChanged,
+                    ),
+                  ],
+                ],
               ),
       ),
-    );
-  }
-
-  Widget _buildMainView(
-    BuildContext context, {
-    required ThemeData theme,
-    required ColorScheme scheme,
-    required Color accent,
-    required TextStyle? rowTitle,
-  }) {
-    final directSelected =
-        widget.selectedNodeName == null || widget.selectedNodeName!.isEmpty;
-
-    final eligible = <RoomNode>[];
-    final ineligible = <RoomNode>[];
-    for (final node in widget.nodes) {
-      if (NetworkSheet.isEligible(node)) {
-        eligible.add(node);
-      } else {
-        ineligible.add(node);
-      }
-    }
-
-    final showHostRewrite =
-        _rewriteHostOrigins.isNotEmpty &&
-        widget.onToggleRewriteHostOrigin != null;
-
-    return BrowserSheetBody(
-      key: const ValueKey('browser-exit-sheet'),
-      scrollable: true,
-      children: [
-        GestureDetector(
-          key: const ValueKey('exit-sheet-header'),
-          behavior: HitTestBehavior.opaque,
-          onTap: _handleHeaderTap,
-          child: BrowserSheetHeader(
-            leading: TunnIconWell.icon(Icons.outbound_rounded),
-            title: 'Exit node',
-            subtitle: _vpnModeEnabled
-                ? 'Route device traffic through a room node'
-                : 'Route public sites through a room node',
-          ),
-        ),
-        _buildDirectRow(
-          context,
-          directSelected: directSelected,
-          rowTitle: rowTitle,
-          accent: accent,
-          theme: theme,
-          scheme: scheme,
-        ),
-        const BrowserSheetDivider(),
-        const Padding(
-          padding: EdgeInsets.fromLTRB(
-            TunnSpace.lg,
-            TunnSpace.xs,
-            TunnSpace.lg,
-            TunnSpace.xs,
-          ),
-          child: TunnSectionLabel('Room nodes'),
-        ),
-        if (widget.nodes.isEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              TunnSpace.lg,
-              TunnSpace.sm,
-              TunnSpace.lg,
-              TunnSpace.md,
-            ),
-            child: Text(
-              'No nodes in this room yet',
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: scheme.onSurfaceVariant,
-              ),
-            ),
-          )
-        else ...[
-          for (final node in eligible)
-            _buildEligibleRow(
-              context,
-              node: node,
-              selected: widget.selectedNodeName == node.name,
-              rowTitle: rowTitle,
-              accent: accent,
-              theme: theme,
-              scheme: scheme,
-            ),
-          for (final node in ineligible)
-            _buildIneligibleRow(
-              node: node,
-              selected: widget.selectedNodeName == node.name,
-              rowTitle: rowTitle,
-              theme: theme,
-              scheme: scheme,
-            ),
-        ],
-        const BrowserSheetDivider(),
-        _buildVpnModeRow(
-          theme: theme,
-          scheme: scheme,
-          rowTitle: rowTitle,
-          directSelected: directSelected,
-        ),
-        if (showHostRewrite) ...[
-          const BrowserSheetDivider(),
-          _buildHostRewriteRow(
-            theme: theme,
-            scheme: scheme,
-            rowTitle: rowTitle,
-          ),
-        ],
-        if (_routingUnlocked) ...[
-          const BrowserSheetDivider(),
-          _buildRoutingSection(theme, scheme),
-        ],
-      ],
-    );
-  }
-
-  Widget _buildHostRewriteRow({
-    required ThemeData theme,
-    required ColorScheme scheme,
-    required TextStyle? rowTitle,
-  }) {
-    final count = _rewriteHostOrigins.length;
-    final subtitle = count == 1 ? '1 origin' : '$count origins';
-    return ListTile(
-      key: const ValueKey('network-host-rewrite-row'),
-      minTileHeight: tunnRowMinHeight,
-      contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
-      horizontalTitleGap: TunnSpace.md,
-      leading: TunnIconWell.icon(Icons.swap_horiz_rounded),
-      title: Text(
-        'Host rewrite',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: rowTitle,
-      ),
-      subtitle: Text(
-        subtitle,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodySmall?.copyWith(
-          color: scheme.onSurfaceVariant,
-        ),
-      ),
-      trailing: Icon(
-        Icons.chevron_right_rounded,
-        color: scheme.onSurfaceVariant,
-      ),
-      onTap: () => setState(() => _showingRewriteHosts = true),
-    );
-  }
-
-  Widget _buildRewriteHostsView({
-    required ThemeData theme,
-    required ColorScheme scheme,
-    required TextStyle? rowTitle,
-  }) {
-    final origins = _rewriteHostOrigins.keys.toList()..sort();
-    return BrowserSheetBody(
-      key: const ValueKey('network-host-rewrite-view'),
-      scrollable: true,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-            TunnSpace.sm,
-            0,
-            TunnSpace.lg,
-            TunnSpace.xs,
-          ),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: TextButton.icon(
-              key: const ValueKey('network-host-rewrite-back'),
-              onPressed: () => setState(() => _showingRewriteHosts = false),
-              icon: const Icon(Icons.chevron_left_rounded, size: 20),
-              label: const Text('Network'),
-              style: TextButton.styleFrom(
-                foregroundColor: scheme.primary,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: TunnSpace.sm,
-                  vertical: TunnSpace.xs,
-                ),
-                visualDensity: VisualDensity.compact,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-            ),
-          ),
-        ),
-        BrowserSheetHeader(
-          leading: TunnIconWell.icon(Icons.swap_horiz_rounded),
-          title: 'Host rewrite',
-          subtitle: 'Rewrite HTTP Host header to localhost',
-        ),
-        for (final origin in origins)
-          _buildRewriteOriginRow(
-            origin: origin,
-            enabled: _rewriteHostOrigins[origin] ?? false,
-            theme: theme,
-            scheme: scheme,
-            rowTitle: rowTitle,
-          ),
-      ],
-    );
-  }
-
-  Widget _buildRewriteOriginRow({
-    required String origin,
-    required bool enabled,
-    required ThemeData theme,
-    required ColorScheme scheme,
-    required TextStyle? rowTitle,
-  }) {
-    final target = rewriteHostLocalhostTarget('http://$origin') ?? 'localhost';
-    return ListTile(
-      key: ValueKey('network-rewrite-origin-$origin'),
-      minTileHeight: tunnRowMinHeight,
-      contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
-      horizontalTitleGap: TunnSpace.md,
-      leading: TunnIconWell.icon(Icons.language_rounded),
-      title: Text(
-        origin,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: enabled
-            ? rowTitle?.copyWith(
-                color: scheme.onSurface,
-                fontWeight: FontWeight.w600,
-              )
-            : rowTitle,
-      ),
-      subtitle: Text(
-        enabled ? 'Rewrites to $target' : 'Original Host header',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodySmall?.copyWith(
-          color: scheme.onSurfaceVariant,
-        ),
-      ),
-      trailing: Switch.adaptive(
-        key: ValueKey('network-rewrite-switch-$origin'),
-        value: enabled,
-        onChanged: (next) => _handleToggleRewriteOrigin(origin, next),
-      ),
-      onTap: () => _handleToggleRewriteOrigin(origin, !enabled),
-    );
-  }
-
-  Widget _buildVpnModeRow({
-    required ThemeData theme,
-    required ColorScheme scheme,
-    required TextStyle? rowTitle,
-    required bool directSelected,
-  }) {
-    final subtitleColor =
-        !_isVpnBusy &&
-            (_vpnError != null || (!_vpnModeEnabled && _vpnPermissionDenied))
-        ? scheme.error
-        : scheme.onSurfaceVariant;
-    final busy = _isVpnBusy;
-    return ListTile(
-      key: const ValueKey('exit-vpn-mode-row'),
-      minTileHeight: tunnRowMinHeight,
-      contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
-      horizontalTitleGap: TunnSpace.md,
-      leading: TunnIconWell.icon(Icons.vpn_lock_rounded),
-      title: Text(
-        'System VPN',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: _vpnModeEnabled
-            ? rowTitle?.copyWith(
-                color: scheme.onSurface,
-                fontWeight: FontWeight.w600,
-              )
-            : rowTitle,
-      ),
-      subtitle: Text(
-        _vpnSubtitle(directSelected: directSelected),
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodySmall?.copyWith(color: subtitleColor),
-      ),
-      trailing: busy
-          ? SizedBox.square(
-              key: const ValueKey('exit-vpn-mode-loading'),
-              dimension: 20,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                color: scheme.primary.withValues(alpha: 0.85),
-              ),
-            )
-          : Switch.adaptive(
-              key: const ValueKey('exit-vpn-mode-switch'),
-              value: _vpnModeEnabled,
-              onChanged: _isNetworkBusy
-                  ? null
-                  : (value) => unawaited(_handleVpnToggle(value)),
-            ),
-      onTap: _isNetworkBusy
-          ? null
-          : () => unawaited(_handleVpnToggle(!_vpnModeEnabled)),
-    );
-  }
-
-  Widget _buildRoutingSection(ThemeData theme, ColorScheme scheme) {
-    return Padding(
-      key: const ValueKey('exit-route-section'),
-      padding: const EdgeInsets.fromLTRB(
-        TunnSpace.lg,
-        TunnSpace.xs,
-        TunnSpace.lg,
-        TunnSpace.md,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          const TunnSectionLabel('Routing'),
-          const SizedBox(height: TunnSpace.sm),
-          SegmentedButton<_ExitRouteMode>(
-            showSelectedIcon: false,
-            segments: const <ButtonSegment<_ExitRouteMode>>[
-              ButtonSegment<_ExitRouteMode>(
-                value: _ExitRouteMode.all,
-                label: Text('All', key: ValueKey('exit-route-mode-all')),
-              ),
-              ButtonSegment<_ExitRouteMode>(
-                value: _ExitRouteMode.bypass,
-                label: Text('Bypass', key: ValueKey('exit-route-mode-bypass')),
-              ),
-              ButtonSegment<_ExitRouteMode>(
-                value: _ExitRouteMode.only,
-                label: Text('Only', key: ValueKey('exit-route-mode-only')),
-              ),
-            ],
-            selected: <_ExitRouteMode>{_routeMode},
-            onSelectionChanged: (selection) {
-              if (selection.isNotEmpty) {
-                _selectRouteMode(selection.first);
-              }
-            },
-          ),
-          if (_routeMode != _ExitRouteMode.all) ...[
-            const SizedBox(height: TunnSpace.md),
-            TextField(
-              key: const ValueKey('exit-route-code-input'),
-              controller: _codeController,
-              keyboardType: TextInputType.number,
-              inputFormatters: <TextInputFormatter>[
-                FilteringTextInputFormatter.digitsOnly,
-                LengthLimitingTextInputFormatter(5),
-              ],
-              onChanged: _handleCodeChanged,
-              style: theme.textTheme.bodyMedium,
-              decoration: InputDecoration(
-                isDense: true,
-                filled: true,
-                fillColor: scheme.surfaceContainerHighest,
-                labelText: 'Region code',
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: TunnSpace.md,
-                  vertical: 10,
-                ),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(TunnRadius.control),
-                  borderSide: BorderSide.none,
-                ),
-              ),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDirectRow(
-    BuildContext context, {
-    required bool directSelected,
-    required TextStyle? rowTitle,
-    required Color accent,
-    required ThemeData theme,
-    required ColorScheme scheme,
-  }) {
-    final isPending = _selectingExit && _pendingExitNodeName == null;
-    final hasError =
-        !isPending && _failedExitNodeName == null && _exitError != null;
-    final subtitleText = isPending
-        ? 'Disconnecting…'
-        : hasError
-            ? _exitError!
-            : "Use this device's network";
-    final subtitleColor = hasError ? scheme.error : scheme.onSurfaceVariant;
-    Widget? trailing;
-    if (isPending) {
-      trailing = SizedBox.square(
-        key: const ValueKey('exit-option-direct-loading'),
-        dimension: 18,
-        child: CircularProgressIndicator(
-          strokeWidth: 2,
-          color: accent.withValues(alpha: 0.85),
-        ),
-      );
-    } else if (hasError) {
-      trailing = Icon(
-        Icons.error_outline_rounded,
-        color: scheme.error,
-        size: 20,
-      );
-    } else if (directSelected) {
-      trailing = Icon(
-        Icons.check_rounded,
-        color: accent.withValues(alpha: 0.85),
-      );
-    }
-    return ListTile(
-      key: const ValueKey('exit-option-direct'),
-      minTileHeight: tunnRowMinHeight,
-      contentPadding: const EdgeInsets.symmetric(
-        horizontal: TunnSpace.lg,
-      ),
-      horizontalTitleGap: TunnSpace.md,
-      selected: directSelected,
-      leading: TunnIconWell.icon(Icons.public_rounded),
-      title: Text(
-        'Direct (Off)',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: directSelected
-            ? rowTitle?.copyWith(
-                color: scheme.onSurface,
-                fontWeight: FontWeight.w600,
-              )
-            : rowTitle,
-      ),
-      subtitle: Text(
-        subtitleText,
-        maxLines: hasError ? 2 : 1,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodySmall?.copyWith(
-          color: subtitleColor,
-        ),
-      ),
-      trailing: trailing,
-      onTap: _isNetworkBusy
-          ? null
-          : () => unawaited(_handleExitTap(context, null)),
-    );
-  }
-
-  Widget _buildEligibleRow(
-    BuildContext context, {
-    required RoomNode node,
-    required bool selected,
-    required TextStyle? rowTitle,
-    required Color accent,
-    required ThemeData theme,
-    required ColorScheme scheme,
-  }) {
-    final isPending = _selectingExit && _pendingExitNodeName == node.name;
-    final isConnecting =
-        isPending || (selected && widget.status == BrowserExitStatus.connecting);
-    final hasError =
-        !isConnecting && _failedExitNodeName == node.name && _exitError != null;
-    final isUdpBlocked =
-        !isConnecting && selected && widget.status == BrowserExitStatus.udpBlocked;
-
-    final String subtitleText;
-    if (isConnecting) {
-      subtitleText = 'Connecting…';
-    } else if (hasError) {
-      subtitleText = _exitError!;
-    } else if (selected) {
-      subtitleText = _selectedSubtitle(widget.status);
-    } else {
-      subtitleText = 'Online';
-    }
-
-    final subtitleColor =
-        (hasError || isUdpBlocked) ? scheme.error : scheme.onSurfaceVariant;
-
-    Widget? trailing;
-    if (isConnecting) {
-      trailing = SizedBox.square(
-        key: ValueKey('exit-option-${node.name}-loading'),
-        dimension: 18,
-        child: CircularProgressIndicator(
-          strokeWidth: 2,
-          color: accent.withValues(alpha: 0.85),
-        ),
-      );
-    } else if (hasError || isUdpBlocked) {
-      trailing = Icon(
-        Icons.error_outline_rounded,
-        color: scheme.error,
-        size: 20,
-      );
-    } else if (selected) {
-      trailing = Icon(
-        Icons.check_rounded,
-        color: accent.withValues(alpha: 0.85),
-      );
-    }
-
-    return ListTile(
-      key: ValueKey('exit-option-${node.name}'),
-      minTileHeight: tunnRowMinHeight,
-      contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
-      horizontalTitleGap: TunnSpace.md,
-      selected: selected,
-      leading: TunnIconWell.icon(Icons.outbound_rounded),
-      title: Text(
-        node.name,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: selected
-            ? rowTitle?.copyWith(
-                color: scheme.onSurface,
-                fontWeight: FontWeight.w600,
-              )
-            : rowTitle,
-      ),
-      subtitle: Text(
-        subtitleText,
-        maxLines: hasError ? 2 : 1,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodySmall?.copyWith(color: subtitleColor),
-      ),
-      trailing: trailing,
-      onTap: _isNetworkBusy
-          ? null
-          : () => unawaited(_handleExitTap(context, node.name)),
-    );
-  }
-
-  Widget _buildIneligibleRow({
-    required RoomNode node,
-    required bool selected,
-    required TextStyle? rowTitle,
-    required ThemeData theme,
-    required ColorScheme scheme,
-  }) {
-    return ListTile(
-      key: ValueKey('exit-option-${node.name}'),
-      enabled: false,
-      minTileHeight: tunnRowMinHeight,
-      contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
-      horizontalTitleGap: TunnSpace.md,
-      leading: Opacity(
-        opacity: 0.45,
-        child: TunnIconWell.icon(Icons.computer_rounded),
-      ),
-      title: Text(
-        node.name,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: rowTitle?.copyWith(
-          color: scheme.onSurface.withValues(alpha: 0.45),
-        ),
-      ),
-      subtitle: Text(
-        _ineligibleReason(node),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodySmall?.copyWith(
-          color: scheme.onSurfaceVariant.withValues(alpha: 0.6),
-        ),
-      ),
-      trailing: selected
-          ? Icon(
-              Icons.check_rounded,
-              color: scheme.onSurfaceVariant.withValues(alpha: 0.6),
-            )
-          : null,
     );
   }
 }

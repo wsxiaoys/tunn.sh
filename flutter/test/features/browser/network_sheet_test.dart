@@ -48,11 +48,14 @@ void main() {
           theme: _darkTheme(),
           home: Scaffold(
             body: NetworkSheet(
-              nodes: _sampleNodes,
-              selectedNodeName: null,
-              status: BrowserExitStatus.off,
-              rewriteHostOrigins: const <String, bool>{},
-              onToggleRewriteHostOrigin: (_, _) {},
+              state: const NetworkSheetStateData(
+                nodes: _sampleNodes,
+                selectedNodeName: null,
+                status: BrowserExitStatus.off,
+              ),
+              callbacks: NetworkSheetCallbacks(
+                onToggleRewriteHostOrigin: (_, _) {},
+              ),
             ),
           ),
         ),
@@ -83,16 +86,22 @@ void main() {
                 body: Center(
                   child: ElevatedButton(
                     onPressed: () {
-                      showNetworkSheet(
-                        context,
-                        nodes: _sampleNodes,
-                        selectedNodeName: 'tokyo-vps',
-                        status: BrowserExitStatus.directWan,
-                        rewriteHostOrigins: origins,
-                        onToggleRewriteHostOrigin: (origin, enabled) {
-                          origins[origin] = enabled;
-                          toggled.add((origin, enabled));
-                        },
+                      unawaited(
+                        showNetworkSheet(
+                          context,
+                          state: NetworkSheetStateData(
+                            nodes: _sampleNodes,
+                            selectedNodeName: 'tokyo-vps',
+                            status: BrowserExitStatus.directWan,
+                            rewriteHostOrigins: origins,
+                          ),
+                          callbacks: NetworkSheetCallbacks(
+                            onToggleRewriteHostOrigin: (origin, enabled) {
+                              origins[origin] = enabled;
+                              toggled.add((origin, enabled));
+                            },
+                          ),
+                        ),
                       );
                     },
                     child: const Text('Open Network'),
@@ -184,11 +193,15 @@ void main() {
                 body: Center(
                   child: ElevatedButton(
                     onPressed: () {
-                      showNetworkSheet(
-                        nestedContext,
-                        nodes: _sampleNodes,
-                        selectedNodeName: null,
-                        status: BrowserExitStatus.off,
+                      unawaited(
+                        showNetworkSheet(
+                          nestedContext,
+                          state: const NetworkSheetStateData(
+                            nodes: _sampleNodes,
+                            selectedNodeName: null,
+                            status: BrowserExitStatus.off,
+                          ),
+                        ),
                       );
                     },
                     child: const Text('Open From Nested'),
@@ -227,16 +240,22 @@ void main() {
                 body: Center(
                   child: ElevatedButton(
                     onPressed: () {
-                      showNetworkSheet(
-                        context,
-                        nodes: _sampleNodes,
-                        selectedNodeName: null,
-                        status: BrowserExitStatus.off,
-                        vpnModeEnabled: true,
-                        vpnProfileInstalled: true,
-                        vpnError: notifier.value,
-                        refreshListenable: notifier,
-                        readVpnError: () => notifier.value,
+                      NetworkSheetStateData buildState() =>
+                          NetworkSheetStateData(
+                            nodes: _sampleNodes,
+                            selectedNodeName: null,
+                            status: BrowserExitStatus.off,
+                            vpnModeEnabled: true,
+                            vpnProfileInstalled: true,
+                            vpnError: notifier.value,
+                          );
+                      unawaited(
+                        showNetworkSheet(
+                          context,
+                          state: buildState(),
+                          refreshListenable: notifier,
+                          readState: buildState,
+                        ),
                       );
                     },
                     child: const Text('Open Network'),
@@ -292,18 +311,25 @@ void main() {
                 body: Center(
                   child: ElevatedButton(
                     onPressed: () {
-                      showNetworkSheet(
-                        context,
-                        nodes: _sampleNodes,
-                        selectedNodeName: state.value.node,
-                        status: state.value.status,
-                        refreshListenable: state,
-                        readSelectedNodeName: () => state.value.node,
-                        readStatus: () => state.value.status,
-                        onSelectExitNode: (nodeName) {
-                          pending = Completer<String?>();
-                          return pending!.future;
-                        },
+                      NetworkSheetStateData buildState() =>
+                          NetworkSheetStateData(
+                            nodes: _sampleNodes,
+                            selectedNodeName: state.value.node,
+                            status: state.value.status,
+                          );
+                      unawaited(
+                        showNetworkSheet(
+                          context,
+                          state: buildState(),
+                          refreshListenable: state,
+                          readState: buildState,
+                          callbacks: NetworkSheetCallbacks(
+                            onSelectExitNode: (nodeName) {
+                              pending = Completer<String?>();
+                              return pending!.future;
+                            },
+                          ),
+                        ),
                       );
                     },
                     child: const Text('Open Network'),
@@ -373,25 +399,32 @@ void main() {
                 body: Center(
                   child: ElevatedButton(
                     onPressed: () {
-                      showNetworkSheet(
-                        context,
-                        nodes: _sampleNodes,
-                        selectedNodeName: state.value.node,
-                        status: state.value.status,
-                        vpnModeEnabled: true,
-                        vpnProfileInstalled: true,
-                        refreshListenable: state,
-                        readSelectedNodeName: () => state.value.node,
-                        readStatus: () => state.value.status,
-                        onSelectExitNode: (nodeName) async {
-                          state.value = (
-                            node: nodeName,
-                            status: nodeName == null
-                                ? BrowserExitStatus.off
-                                : BrowserExitStatus.directWan,
+                      NetworkSheetStateData buildState() =>
+                          NetworkSheetStateData(
+                            nodes: _sampleNodes,
+                            selectedNodeName: state.value.node,
+                            status: state.value.status,
+                            vpnModeEnabled: true,
+                            vpnProfileInstalled: true,
                           );
-                          return null;
-                        },
+                      unawaited(
+                        showNetworkSheet(
+                          context,
+                          state: buildState(),
+                          refreshListenable: state,
+                          readState: buildState,
+                          callbacks: NetworkSheetCallbacks(
+                            onSelectExitNode: (nodeName) async {
+                              state.value = (
+                                node: nodeName,
+                                status: nodeName == null
+                                    ? BrowserExitStatus.off
+                                    : BrowserExitStatus.directWan,
+                              );
+                              return null;
+                            },
+                          ),
+                        ),
                       );
                     },
                     child: const Text('Open Network'),
@@ -416,6 +449,72 @@ void main() {
           find.text('Profile ready · Select a node to connect'),
           findsOneWidget,
         );
+      },
+    );
+  });
+
+  group('NetworkSheet external exitRoute sync', () {
+    testWidgets(
+      'syncs external exitRoute updates in didUpdateWidget without clobbering active typing when unchanged',
+      (tester) async {
+        final state =
+            ValueNotifier<({String exitRoute, BrowserExitStatus status})>((
+              exitRoute: 'bypass:86',
+              status: BrowserExitStatus.directWan,
+            ));
+        addTearDown(state.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            home: Scaffold(
+              body: ListenableBuilder(
+                listenable: state,
+                builder: (context, _) => NetworkSheet(
+                  state: NetworkSheetStateData(
+                    nodes: _sampleNodes,
+                    selectedNodeName: 'tokyo-vps',
+                    status: state.value.status,
+                    exitRoute: state.value.exitRoute,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final codeInput = find.byKey(const ValueKey('exit-route-code-input'));
+        expect(codeInput, findsOneWidget);
+        expect(tester.widget<TextField>(codeInput).controller?.text, '86');
+
+        // User edits code locally while exitRoute prop has not yet changed.
+        await tester.ensureVisible(codeInput);
+        await tester.pumpAndSettle();
+        await tester.enterText(codeInput, '44');
+        await tester.pump();
+        expect(tester.widget<TextField>(codeInput).controller?.text, '44');
+
+        // Unrelated widget update (status changes, exitRoute unchanged) must
+        // NOT clobber the user's in-progress typing.
+        state.value = (
+          exitRoute: 'bypass:86',
+          status: BrowserExitStatus.direct,
+        );
+        await tester.pump();
+        expect(tester.widget<TextField>(codeInput).controller?.text, '44');
+
+        // External exitRoute change updates mode and code controller.
+        state.value = (
+          exitRoute: 'only:1',
+          status: BrowserExitStatus.direct,
+        );
+        await tester.pumpAndSettle();
+        expect(tester.widget<TextField>(codeInput).controller?.text, '1');
+
+        // External reset to '' switches mode back to All and hides code input.
+        state.value = (exitRoute: '', status: BrowserExitStatus.direct);
+        await tester.pumpAndSettle();
+        expect(codeInput, findsNothing);
       },
     );
   });

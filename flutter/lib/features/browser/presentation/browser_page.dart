@@ -11,13 +11,13 @@ import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
-import 'package:tunn_app/features/browser/presentation/widgets/browser_exit_sheet.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_page_body.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_page_chrome.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_state_views.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_tab_switcher_sheet.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_toolbar.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
