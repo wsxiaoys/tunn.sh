@@ -359,8 +359,5 @@ func (l *earlyLink) close() error {
 	if recConn != nil && recConn != conn {
 		_ = recConn.CloseWithError(0, "")
 	}
-	st.CancelRead(0)
-	err := st.Close()
-	_ = conn.CloseWithError(0, "")
-	return err
+	return closeQUICStreamAndConn(st, conn)
 }

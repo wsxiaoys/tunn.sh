@@ -2,6 +2,7 @@ package resume
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -674,4 +675,184 @@ func TestClientLastDropErr(t *testing.T) {
 		h.cl.OnTransport(nil)
 		h.close()
 	})
+}
+
+func TestCloseWithFlushDeliversCloseToServer(t *testing.T) {
+	t.Parallel()
+	h, cl, sc, cancel := connect(t, ServerDefaults(), ClientDefaults())
+
+	if err := cl.CloseWithFlush(time.Second); err != nil {
+		t.Fatalf("CloseWithFlush: %v", err)
+	}
+	// Mirror resumeConn.Close(): cancel Run's context right after CloseWithFlush.
+	cancel()
+
+	_ = sc.SetReadDeadline(time.Now().Add(time.Second))
+	var buf [8]byte
+	if _, err := sc.Read(buf[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("server read after CloseWithFlush = %v, want io.EOF", err)
+	}
+	if !waitFor(time.Second, func() bool { return h.m.SessionCount() == 0 }) {
+		t.Fatalf("SessionCount = %d, want 0", h.m.SessionCount())
+	}
+}
+
+type stalledWriteConn struct {
+	net.Conn
+	block   atomic.Bool
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *stalledWriteConn) Write(p []byte) (int, error) {
+	if c.block.Load() {
+		<-c.release
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *stalledWriteConn) Close() error {
+	c.once.Do(func() { close(c.release) })
+	return c.Conn.Close()
+}
+
+func TestCloseWithFlushWaitsWhenCloseAlreadySent(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, ServerDefaults())
+	var delayed atomic.Bool
+	dial := func() (net.Conn, error) {
+		c, err := h.dial()
+		if err != nil {
+			return nil, err
+		}
+		return &delayCloseWriteConn{Conn: c, delay: 30 * time.Millisecond, armed: &delayed}, nil
+	}
+	cl, err := NewClient(dial, ClientDefaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go cl.Run(ctx)
+	t.Cleanup(cancel)
+
+	select {
+	case <-cl.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("client never became ready")
+	}
+	sc := h.serverConn(t, 3*time.Second)
+	if !waitFor(3*time.Second, func() bool {
+		_, openPending, _ := cl.s.connectedAndGen()
+		return !openPending
+	}) {
+		t.Fatal("client never confirmed initial OPEN")
+	}
+
+	delayed.Store(true)
+	// Queue frameClose via VirtualConn.Close() (sets closeSent=true without waiting).
+	_ = cl.Conn().Close()
+	// CloseWithFlush must wait for the in-flight frameClose rather than terminating early.
+	if err := cl.CloseWithFlush(time.Second); err != nil {
+		t.Fatalf("CloseWithFlush: %v", err)
+	}
+	cancel()
+
+	_ = sc.SetReadDeadline(time.Now().Add(time.Second))
+	var buf [8]byte
+	if _, err := sc.Read(buf[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("server read after CloseWithFlush = %v, want io.EOF", err)
+	}
+	if !waitFor(time.Second, func() bool { return h.m.SessionCount() == 0 }) {
+		t.Fatalf("SessionCount = %d, want 0", h.m.SessionCount())
+	}
+}
+
+type delayCloseWriteConn struct {
+	net.Conn
+	delay time.Duration
+	armed *atomic.Bool
+}
+
+func (c *delayCloseWriteConn) Write(p []byte) (int, error) {
+	if c.armed.Load() && len(p) == frameHeaderLen && p[0] == frameClose {
+		time.Sleep(c.delay)
+	}
+	return c.Conn.Write(p)
+}
+
+func TestCloseWithFlushNotConnectedReturnsImmediately(t *testing.T) {
+	t.Parallel()
+	h, cl, _, _ := connect(t, ServerDefaults(), ClientDefaults())
+
+	h.setOffline(true)
+	h.cut()
+	if !waitFor(3*time.Second, func() bool { return !cl.Connected() }) {
+		t.Fatal("client never detached")
+	}
+
+	start := time.Now()
+	if err := cl.CloseWithFlush(5 * time.Second); err != nil {
+		t.Fatalf("CloseWithFlush: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+		t.Fatalf("CloseWithFlush while detached took %v, want immediate return", elapsed)
+	}
+	if !cl.s.isClosed() {
+		t.Fatal("session not closed after CloseWithFlush while detached")
+	}
+}
+
+func TestCloseWithFlushStalledTransportBounded(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, ServerDefaults())
+	var bc *stalledWriteConn
+	dial := func() (net.Conn, error) {
+		c, err := h.dial()
+		if err != nil {
+			return nil, err
+		}
+		bc = &stalledWriteConn{Conn: c, release: make(chan struct{})}
+		return bc, nil
+	}
+	cl, err := NewClient(dial, ClientDefaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- cl.Run(ctx) }()
+	t.Cleanup(cancel)
+
+	select {
+	case <-cl.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("client never became ready")
+	}
+	_ = h.serverConn(t, 3*time.Second)
+	if !waitFor(3*time.Second, func() bool {
+		_, openPending, _ := cl.s.connectedAndGen()
+		return !openPending
+	}) {
+		t.Fatal("client never confirmed initial OPEN")
+	}
+
+	bc.block.Store(true)
+	start := time.Now()
+	if err := cl.CloseWithFlush(60 * time.Millisecond); err != nil {
+		t.Fatalf("CloseWithFlush: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("CloseWithFlush on stalled transport took %v, want bounded <= 500ms", elapsed)
+	}
+	if !cl.s.isClosed() {
+		t.Fatal("session not closed after CloseWithFlush timeout")
+	}
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(time.Second):
+		t.Fatal("Client.Run did not exit after CloseWithFlush timeout")
+	}
 }
