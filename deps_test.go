@@ -199,6 +199,46 @@ func TestLibtunnDeps(t *testing.T) {
 	}
 }
 
+// internal/tnet is the embeddable client facade: it shares libtunn's lean
+// boundary and additionally must never link the mobile TUN stack (gVisor /
+// wireguard-go / internal/tun).
+func TestTnetDeps(t *testing.T) {
+	t.Parallel()
+	bad := []string{
+		"os/exec",
+		"tunn.sh/internal/device/cli",
+		"tunn.sh/internal/mesh",
+		"tunn.sh/internal/store",
+		"tunn.sh/internal/server",
+		"tunn.sh/internal/edgehttp",
+		"tunn.sh/internal/interedge",
+		"tunn.sh/internal/metrics",
+		"tunn.sh/internal/tui",
+		"tunn.sh/internal/pair",
+		"tunn.sh/internal/push",
+		"tunn.sh/internal/node",
+		"tunn.sh/internal/muxer",
+		"tunn.sh/internal/selfupdate",
+		"tunn.sh/internal/skill",
+		"tunn.sh/internal/clientsync",
+		"github.com/redis/go-redis",
+		"github.com/prometheus/client_golang",
+		"charm.land/",
+		"github.com/charmbracelet/",
+		"github.com/coder/websocket",
+		"gvisor.dev/gvisor",
+		"golang.zx2c4.com/wireguard",
+		"tunn.sh/internal/tun",
+	}
+	for _, d := range deps(t, "./internal/tnet") {
+		for _, b := range bad {
+			if matchesBadDep(d, b) {
+				t.Errorf("internal/tnet links %s", d)
+			}
+		}
+	}
+}
+
 // internal/x/link/dial is linked into the embedded mobile/desktop library and must not
 // pull in CLI-only subprocesses (os/exec, device/cli), diagnostic protocol code
 // (internal/diag), self-update, skill installation, or background client sync.
