@@ -266,8 +266,27 @@ func TestHTTPInstallSHFallbackWhenNoClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fallback did not write ~/.ssh/config: %v", err)
 	}
-	if !strings.Contains(string(cfg), "ProxyJump tunn.sh") {
-		t.Errorf("fallback ssh config missing ProxyJump:\n%s", cfg)
+	absInc := filepath.ToSlash(filepath.Join(home, ".ssh", "config.d", "tunn.conf"))
+	hasInclude := false
+	for _, line := range strings.Split(string(cfg), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "Include config.d/tunn.conf" ||
+			line == "Include "+absInc ||
+			line == `Include "`+absInc+`"` {
+			hasInclude = true
+			break
+		}
+	}
+	if !hasInclude {
+		t.Errorf("fallback ~/.ssh/config missing Include for tunn.conf:\n%s", cfg)
+	}
+
+	incCfg, err := os.ReadFile(filepath.Join(home, ".ssh", "config.d", "tunn.conf"))
+	if err != nil {
+		t.Fatalf("fallback did not write ~/.ssh/config.d/tunn.conf: %v", err)
+	}
+	if !strings.Contains(string(incCfg), "ProxyJump tunn.sh") {
+		t.Errorf("fallback ssh config.d/tunn.conf missing ProxyJump:\n%s", incCfg)
 	}
 }
 
