@@ -75,6 +75,7 @@ class LiveActivityController extends ChangeNotifier {
   String? _updateToken;
   bool _pushToStartArmed = false;
   int _resumeDisarmInFlight = 0;
+  bool _initialIosDisarmAttempted = false;
   bool _wasActive = false;
   int? _staleSnapshotVersion;
   bool _pendingIdleCleanup = false;
@@ -222,6 +223,7 @@ class LiveActivityController extends ChangeNotifier {
 
     if (!enabled) {
       _pushToStartArmed = false;
+      _initialIosDisarmAttempted = false;
       _wasActive = false;
       _pendingIdleCleanup = false;
       _pendingClearUpdateTokenOnResume = false;
@@ -355,6 +357,7 @@ class LiveActivityController extends ChangeNotifier {
     _enabled = false;
     _updating = false;
     _pushToStartArmed = false;
+    _initialIosDisarmAttempted = false;
     _wasActive = false;
     _staleSnapshotVersion = null;
     _pendingIdleCleanup = false;
@@ -465,6 +468,7 @@ class LiveActivityController extends ChangeNotifier {
       _staleSnapshotVersion = null;
       _pendingIdleCleanup = false;
       _pendingClearUpdateTokenOnResume = false;
+      _initialIosDisarmAttempted = false;
       return;
     }
     if (!_loaded || !_isSupported || !_enabled || !_isPaired) {
@@ -473,8 +477,34 @@ class LiveActivityController extends ChangeNotifier {
     if (_resumeDisarmInFlight > 0) {
       return;
     }
+    if (_platform == 'ios' &&
+        !_pushToStartArmed &&
+        _lastRelaySyncKey == null &&
+        !_initialIosDisarmAttempted) {
+      _initialIosDisarmAttempted = true;
+      unawaited(_disarmInitialIosThenSyncCounts());
+      return;
+    }
     unawaited(_syncRelay(force: false));
     _syncRoomCounts();
+  }
+
+  Future<void> _disarmInitialIosThenSyncCounts() async {
+    final epoch = _mutationEpoch;
+    _resumeDisarmInFlight += 1;
+    try {
+      await _syncRelay(force: false);
+    } finally {
+      _resumeDisarmInFlight -= 1;
+    }
+    if (!_disposed &&
+        epoch == _mutationEpoch &&
+        _resumeDisarmInFlight == 0 &&
+        _isSupported &&
+        _enabled &&
+        _isPaired) {
+      _syncRoomCounts(force: true);
+    }
   }
 
   void _syncRoomCounts({bool force = false}) {

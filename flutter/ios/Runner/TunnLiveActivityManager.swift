@@ -63,6 +63,7 @@ final class TunnLiveActivityManager {
       // Attach observers to any activities already running across app relaunch
       // (for example, started in the background via push-to-start).
       let existing = Activity<TunnAgentsAttributes>.activities
+      let existingSnapshots = existing.map(Self.snapshot(for:))
       let existingActive = existing.filter {
         $0.activityState == .active || $0.activityState == .stale
       }
@@ -74,7 +75,7 @@ final class TunnLiveActivityManager {
       for activity in existingActive {
         observeActivity(activity, makePrimary: false)
       }
-      if existingActive.count > 1 {
+      if TunnLiveActivitySelection.needsStartupCleanup(existingSnapshots) {
         enqueueOperation { [weak self] in
           guard let self = self else { return }
           _ = await self.deduplicateActiveActivities()
@@ -83,7 +84,7 @@ final class TunnLiveActivityManager {
 
       let updatesTask = Task { [weak self] in
         for await activity in Activity<TunnAgentsAttributes>.activityUpdates {
-          self?.observeActivity(activity, makePrimary: true)
+          self?.observeActivity(activity, makePrimary: false)
           self?.enqueueOperation { [weak self] in
             guard let self = self else { return }
             _ = await self.deduplicateActiveActivities()
@@ -204,6 +205,33 @@ final class TunnLiveActivityManager {
 
   #if canImport(ActivityKit)
   @available(iOS 16.2, *)
+  private static func lifecycleState(
+    for state: ActivityState
+  ) -> TunnLiveActivityLifecycleState {
+    if state == .active {
+      return .active
+    }
+    if state == .stale {
+      return .stale
+    }
+    if state == .ended {
+      return .ended
+    }
+    return .dismissed
+  }
+
+  @available(iOS 16.2, *)
+  private static func snapshot(
+    for activity: Activity<TunnAgentsAttributes>
+  ) -> TunnLiveActivitySnapshot {
+    TunnLiveActivitySnapshot(
+      id: activity.id,
+      state: lifecycleState(for: activity.activityState),
+      isContentActive: activity.content.state.isActive
+    )
+  }
+
+  @available(iOS 16.2, *)
   private func selectPrimaryActivity(
     from activities: [Activity<TunnAgentsAttributes>],
     preferredID: String?
@@ -227,31 +255,29 @@ final class TunnLiveActivityManager {
   @available(iOS 16.2, *)
   @discardableResult
   private func deduplicateActiveActivities() async -> Activity<TunnAgentsAttributes>? {
-    let activeList = Activity<TunnAgentsAttributes>.activities.filter {
-      $0.activityState == .active || $0.activityState == .stale
-    }
+    let allActivities = Activity<TunnAgentsAttributes>.activities
+    let snapshots = allActivities.map(Self.snapshot(for:))
     let currentPrimaryID = withLock { primaryActivityID }
-    guard let primary = selectPrimaryActivity(
-      from: activeList,
+    let plan = TunnLiveActivitySelection.planDeduplication(
+      from: snapshots,
       preferredID: currentPrimaryID
-    ) else {
-      withLock {
-        primaryActivityID = nil
-      }
-      return nil
-    }
+    )
 
+    let primary = plan.primaryID.flatMap { id in
+      allActivities.first(where: { $0.id == id })
+    }
     withLock {
-      primaryActivityID = primary.id
+      primaryActivityID = primary?.id
     }
 
     let emptyContent: ActivityContent<TunnAgentsAttributes.ContentState>? = nil
-    for duplicate in activeList where duplicate.id != primary.id {
-      cancelObserverTasks(for: duplicate.id)
-      await duplicate.end(emptyContent, dismissalPolicy: .immediate)
+    let dismissIDSet = Set(plan.dismissIDs)
+    for activity in allActivities where dismissIDSet.contains(activity.id) {
+      cancelObserverTasks(for: activity.id)
+      await activity.end(emptyContent, dismissalPolicy: .immediate)
     }
 
-    if let tokenData = primary.pushToken {
+    if let primary = primary, let tokenData = primary.pushToken {
       let hex = Self.hexString(from: tokenData)
       if !hex.isEmpty {
         recordUpdateToken(hex)
@@ -431,7 +457,16 @@ final class TunnLiveActivityManager {
 
     let stateTask = Task { [weak self] in
       for await state in activity.activityStateUpdates {
-        if state == .dismissed || state == .ended {
+        if state == .ended {
+          guard let self = self else { break }
+          self.handleActivityEnded(id: activity.id)
+          self.enqueueOperation {
+            let emptyContent: ActivityContent<TunnAgentsAttributes.ContentState>? = nil
+            await activity.end(emptyContent, dismissalPolicy: .immediate)
+          }
+          break
+        }
+        if state == .dismissed {
           self?.handleActivityEnded(id: activity.id)
           break
         }

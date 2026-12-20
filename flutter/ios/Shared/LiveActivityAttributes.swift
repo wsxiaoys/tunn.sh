@@ -156,6 +156,53 @@ public enum TunnLiveActivityLinger {
   }
 }
 
+/// Pure Swift mirror of ActivityKit's `ActivityState` so deduplication and
+/// leftover cleanup decisions can be unit-tested without live ActivityKit handles.
+public enum TunnLiveActivityLifecycleState: Equatable, Sendable {
+  case active
+  case stale
+  case ended
+  case dismissed
+
+  public var isLive: Bool {
+    self == .active || self == .stale
+  }
+
+  public var needsDismissal: Bool {
+    self != .dismissed
+  }
+}
+
+/// Pure Swift snapshot of a tracked Live Activity for deduplication planning.
+public struct TunnLiveActivitySnapshot: Equatable, Sendable {
+  public let id: String
+  public let state: TunnLiveActivityLifecycleState
+  public let isContentActive: Bool
+
+  public init(
+    id: String,
+    state: TunnLiveActivityLifecycleState,
+    isContentActive: Bool
+  ) {
+    self.id = id
+    self.state = state
+    self.isContentActive = isContentActive
+  }
+}
+
+/// Output of deduplication planning: the single live primary activity to keep
+/// (if any) and every non-dismissed activity ID that must be ended immediately
+/// (both duplicate live activities and `.ended` leftovers).
+public struct TunnLiveActivityDedupPlan: Equatable, Sendable {
+  public let primaryID: String?
+  public let dismissIDs: [String]
+
+  public init(primaryID: String?, dismissIDs: [String]) {
+    self.primaryID = primaryID
+    self.dismissIDs = dismissIDs
+  }
+}
+
 /// Pure Swift candidate descriptor and primary-activity selector used to
 /// prefer live `.active` activities over `.stale` ones during deduplication.
 public struct TunnLiveActivityCandidate: Equatable, Sendable {
@@ -196,6 +243,47 @@ public enum TunnLiveActivitySelection {
       return preferredID
     }
     return topCandidates.last?.id
+  }
+
+  /// Plans deduplication across all tracked activities (including `.ended`
+  /// leftovers that stay pinned on the Lock Screen for up to 4 hours).
+  ///
+  /// - Picks `primaryID` only from live (`.active` or `.stale`) snapshots.
+  /// - Includes every other non-`.dismissed` snapshot (duplicate live activities
+  ///   AND any `.ended` leftovers, even when `primaryID == nil`) in `dismissIDs`.
+  public static func planDeduplication(
+    from snapshots: [TunnLiveActivitySnapshot],
+    preferredID: String?
+  ) -> TunnLiveActivityDedupPlan {
+    let liveCandidates = snapshots.compactMap { snapshot -> TunnLiveActivityCandidate? in
+      guard snapshot.state.isLive else { return nil }
+      return TunnLiveActivityCandidate(
+        id: snapshot.id,
+        isStale: snapshot.state == .stale,
+        isContentActive: snapshot.isContentActive
+      )
+    }
+    let primaryID = selectPrimaryID(from: liveCandidates, preferredID: preferredID)
+    let dismissIDs = snapshots.compactMap { snapshot -> String? in
+      guard snapshot.state.needsDismissal else { return nil }
+      if let primaryID = primaryID, snapshot.id == primaryID {
+        return nil
+      }
+      return snapshot.id
+    }
+    return TunnLiveActivityDedupPlan(primaryID: primaryID, dismissIDs: dismissIDs)
+  }
+
+  /// Returns true when startup should enqueue deduplication: either multiple
+  /// live activities exist or any `.ended` leftover is still present.
+  public static func needsStartupCleanup(
+    _ snapshots: [TunnLiveActivitySnapshot]
+  ) -> Bool {
+    let liveCount = snapshots.filter { $0.state.isLive }.count
+    if liveCount > 1 {
+      return true
+    }
+    return snapshots.contains { $0.state == .ended }
   }
 }
 
