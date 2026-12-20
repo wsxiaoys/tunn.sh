@@ -41,6 +41,15 @@ func (t *Target) Room() string { return t.room }
 // NodeKey is the target node's member key.
 func (t *Target) NodeKey() string { return t.key }
 
+// LeaseEpoch returns the registration epoch of the remote lease this target
+// was resolved from, or "" when this edge holds the node locally.
+func (t *Target) LeaseEpoch() string {
+	if t.lease != nil {
+		return string(t.lease.Epoch)
+	}
+	return ""
+}
+
 // Serves reports whether the node accepts streams of kind: as its tunnel
 // said in its hello, or, held elsewhere, as its lease records.
 func (t *Target) Serves(kind string) bool {

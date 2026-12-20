@@ -152,8 +152,9 @@ func (d *redisDirectory) resyncPresence() {
 		d.clearPresence()
 		return
 	}
+	n := len(view)
 	d.applyPresence(view, true)
-	slog.Info("mesh presence synced", "remote_nodes", len(view))
+	slog.Info("mesh presence synced", "remote_nodes", n)
 }
 
 // runPresenceResync refreshes the presence view from the live leases every

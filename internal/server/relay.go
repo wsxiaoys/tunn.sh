@@ -293,8 +293,9 @@ func (s *Server) openRelay(ctx context.Context, caller, host string, t *mesh.Tar
 		if ctx == nil {
 			ctx = context.Background()
 		}
+		stale := t.LeaseEpoch()
 		wakeCtx, cancel := context.WithDeadline(ctx, deadline)
-		werr := s.wakeIfOffline(wakeCtx, caller, host, err)
+		werr := s.wakeIfOffline(wakeCtx, caller, host, err, stale, stale != "")
 		cancel()
 		if werr != nil {
 			return nil, werr

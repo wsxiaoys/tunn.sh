@@ -654,6 +654,35 @@ func (m *Mesh) unregister(n *Node) {
 
 func (m *Mesh) node(roomID, key string) *Node { return m.nodes.get(roomID, key) }
 
+// HoldsNode reports whether this edge currently holds an active tunnel for
+// key in roomID.
+func (m *Mesh) HoldsNode(roomID, key string) bool {
+	return m.node(roomID, key) != nil
+}
+
+// NodeAttachable reports whether key in roomID can be dialled from this edge
+// now: held here, or named by another edge's lease with an inter-edge
+// address (the shared holder lookup, which uses the live presence view or
+// Redis).
+func (m *Mesh) NodeAttachable(roomID, key string) bool {
+	if m.node(roomID, key) != nil {
+		return true
+	}
+	if m.peers == nil {
+		return false
+	}
+	l, ok := m.nodes.holder(key)
+	return ok && l.Room == roomID
+}
+
+// NodeRegistration returns an opaque token identifying the latest known
+// registration of key in roomID, and whether one exists. On Redis it considers
+// the locally held node, the presence view, and the shared lease (taking the
+// newest epoch); locally it returns a unique token per attach.
+func (m *Mesh) NodeRegistration(roomID, key string) (reg string, ok bool) {
+	return m.nodes.registration(roomID, key)
+}
+
 // LiveStreams is the live relayed work of this edge, by where the node is.
 type LiveStreams struct {
 	Local      int64 // streams on the nodes this edge holds: callers here, and splices other edges opened here

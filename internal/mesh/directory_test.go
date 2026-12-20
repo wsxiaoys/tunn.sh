@@ -41,3 +41,34 @@ func TestLocalDirectoryInRoom(t *testing.T) {
 		t.Fatal("node of another room found in r")
 	}
 }
+
+func TestLocalDirectoryRegistration(t *testing.T) {
+	t.Parallel()
+	d := newLocalDirectory()
+	if reg, ok := d.registration("r", "k"); ok || reg != "" {
+		t.Fatalf("offline registration = (%q, %v), want (\"\", false)", reg, ok)
+	}
+	a := &Node{Room: "r", Key: "k"}
+	d.put(a)
+	reg1, ok := d.registration("r", "k")
+	if !ok || reg1 == "" {
+		t.Fatalf("first registration = (%q, %v), want non-empty, true", reg1, ok)
+	}
+	if reg, ok := d.registration("other", "k"); ok || reg != "" {
+		t.Fatalf("wrong room registration = (%q, %v), want (\"\", false)", reg, ok)
+	}
+	b := &Node{Room: "r", Key: "k"}
+	d.put(b)
+	reg2, ok := d.registration("r", "k")
+	if !ok || reg2 == "" || reg2 == reg1 {
+		t.Fatalf("replaced registration = (%q, %v), want distinct from %q", reg2, ok, reg1)
+	}
+	d.remove(a) // stale remove must not clear b's registration
+	if reg, ok := d.registration("r", "k"); !ok || reg != reg2 {
+		t.Fatalf("after stale remove = (%q, %v), want (%q, true)", reg, ok, reg2)
+	}
+	d.remove(b)
+	if reg, ok := d.registration("r", "k"); ok || reg != "" {
+		t.Fatalf("after remove = (%q, %v), want (\"\", false)", reg, ok)
+	}
+}
