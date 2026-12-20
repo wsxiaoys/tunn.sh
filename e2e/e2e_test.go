@@ -802,7 +802,7 @@ func TestReconnectUpdatesWithoutRestarting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(cfg), "Include config.d/tunn.conf"); n != 1 {
+	if n := strings.Count(string(cfg), "config.d/tunn.conf"); n != 1 {
 		t.Fatalf("%d Include lines after a refused reconnect:\n%s", n, cfg)
 	}
 	incCfg, err := os.ReadFile(filepath.Join(m.dir, "home-gpu", ".ssh", "config.d", "tunn.conf"))

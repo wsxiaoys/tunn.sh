@@ -71,6 +71,13 @@ func TestReplace(t *testing.T) {
 	}
 }
 
+func wantSnippetIncludeLine(cfg string) string {
+	if _, err := exec.LookPath("getent"); err == nil {
+		return IncludeDirective(cfg)
+	}
+	return IncludeLine
+}
+
 // The served snippet installs config.d/tunn.conf + Include and is idempotent:
 // running it twice leaves exactly one Include line and one managed file.
 func TestSnippetIdempotent(t *testing.T) {
@@ -81,12 +88,13 @@ func TestSnippetIdempotent(t *testing.T) {
 	runSnippet(t, home, script)
 
 	cfg := filepath.Join(home, ".ssh", "config")
+	wantInc := wantSnippetIncludeLine(cfg)
 	b, err := os.ReadFile(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(b) != IncludeLine+"\n" {
-		t.Fatalf("config after two runs:\ngot:  %q\nwant: %q", string(b), IncludeLine+"\n")
+	if string(b) != wantInc+"\n" {
+		t.Fatalf("config after two runs:\ngot:  %q\nwant: %q", string(b), wantInc+"\n")
 	}
 	inc := IncludePath(cfg)
 	ib, err := os.ReadFile(inc)
@@ -126,8 +134,9 @@ func TestSnippetPreservesUserConfig(t *testing.T) {
 	os.WriteFile(cfg, []byte(user+"\n"+Block("tunn.sh", "22", "")), 0o600)
 
 	runSnippet(t, home, Snippet("tunn.sh", "22", "~/.ssh/id"))
+	wantInc := wantSnippetIncludeLine(cfg)
 	b, _ := os.ReadFile(cfg)
-	wantCfg := IncludeLine + "\n\n" + user
+	wantCfg := wantInc + "\n\n" + user
 	if string(b) != wantCfg {
 		t.Errorf("migrated config mismatch:\ngot:\n%q\nwant:\n%q", string(b), wantCfg)
 	}
@@ -140,7 +149,7 @@ func TestSnippetPreservesUserConfig(t *testing.T) {
 	}
 
 	// If the user moves Include below a custom override, re-running preserves it.
-	reordered := "Host foo.tunn\n  User alice\n\n" + IncludeLine + "\n\n" + user
+	reordered := "Host foo.tunn\n  User alice\n\nHost *\n\n" + wantInc + "\n\n" + user
 	os.WriteFile(cfg, []byte(reordered), 0o600)
 	runSnippet(t, home, Snippet("tunn.sh", "22", "~/.ssh/id"))
 	b2, _ := os.ReadFile(cfg)
@@ -224,7 +233,7 @@ func TestDialBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(b), IncludeLine); n != 1 {
+	if n := strings.Count(string(b), wantSnippetIncludeLine(cfg)); n != 1 {
 		t.Fatalf("%d Include lines after two installs:\n%s", n, b)
 	}
 	ib, err := os.ReadFile(IncludePath(cfg))
@@ -274,7 +283,7 @@ func TestRefresh(t *testing.T) {
 		t.Fatalf("refresh: changed=%v err=%v, want true nil", changed, err)
 	}
 	b, _ := os.ReadFile(cfg)
-	wantCfg := IncludeLine + "\n\n" + user
+	wantCfg := IncludeDirective(cfg) + "\n\n" + user
 	if string(b) != wantCfg {
 		t.Fatalf("migrated config mismatch:\ngot:\n%q\nwant:\n%q", string(b), wantCfg)
 	}
@@ -312,8 +321,8 @@ func TestRefreshPreservesIdentityAndPort(t *testing.T) {
 		t.Fatalf("refresh: changed=%v err=%v, want true nil", changed, err)
 	}
 	b, _ := os.ReadFile(cfg)
-	if string(b) != IncludeLine+"\n" {
-		t.Fatalf("migrated config = %q, want %q", string(b), IncludeLine+"\n")
+	if string(b) != IncludeDirective(cfg)+"\n" {
+		t.Fatalf("migrated config = %q, want %q", string(b), IncludeDirective(cfg)+"\n")
 	}
 	ib, err := os.ReadFile(inc)
 	if err != nil {
@@ -369,7 +378,7 @@ func TestRefreshUpgradesLegacyPlusBlock(t *testing.T) {
 		t.Fatalf("refresh legacy: changed=%v err=%v, want true nil", changed, err)
 	}
 	b, _ := os.ReadFile(cfg)
-	wantCfg := IncludeLine + "\n\nHost mybox\n  HostName example.com\n"
+	wantCfg := IncludeDirective(cfg) + "\n\nHost mybox\n  HostName example.com\n"
 	if string(b) != wantCfg {
 		t.Fatalf("migrated config mismatch:\ngot:\n%q\nwant:\n%q", string(b), wantCfg)
 	}
@@ -467,8 +476,9 @@ func TestInstallAndRefreshWindows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(b) != IncludeLine+"\n" {
-		t.Fatalf("config = %q, want %q", string(b), IncludeLine+"\n")
+	wantWinInc := includeDirectiveFor("windows", cfg, defaultSSHDir("windows"))
+	if string(b) != wantWinInc+"\n" {
+		t.Fatalf("config = %q, want %q", string(b), wantWinInc+"\n")
 	}
 	ib, err := os.ReadFile(inc)
 	if err != nil {
@@ -505,7 +515,7 @@ func TestInstallAndRefreshWindows(t *testing.T) {
 	if strings.HasPrefix(gotCfg, "\xef\xbb\xbf") || strings.Contains(gotCfg, "\r\n") {
 		t.Errorf("BOM or CRLF remained:\n%q", gotCfg)
 	}
-	wantCfg := IncludeLine + "\n\nHost mybox\n  HostName example.com\n"
+	wantCfg := wantWinInc + "\n\nHost mybox\n  HostName example.com\n"
 	if gotCfg != wantCfg {
 		t.Errorf("ProxyJump config mismatch:\ngot:\n%q\nwant:\n%q", gotCfg, wantCfg)
 	}
@@ -648,7 +658,10 @@ func TestOpenSSHResolvesInclude(t *testing.T) {
 	if _, err := exec.LookPath("ssh"); err != nil {
 		t.Skip("ssh not in PATH")
 	}
-	home := t.TempDir()
+	// Use a path with spaces and invoke ssh with a different HOME to prove
+	// IncludeDirective resolves reliably even when $HOME != pw_dir.
+	base := t.TempDir()
+	home := filepath.Join(base, "my home")
 	cfg := filepath.Join(home, ".ssh", "config")
 	if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
 		t.Fatal(err)
@@ -662,8 +675,12 @@ func TestOpenSSHResolvesInclude(t *testing.T) {
 	if _, err := Install(cfg, "tunn.sh", "22", "", true, ""); err != nil {
 		t.Fatal(err)
 	}
+	otherHome := filepath.Join(base, "other")
+	if err := os.MkdirAll(otherHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command("ssh", "-F", cfg, "-G", "gpu.tunn")
-	cmd.Env = append(os.Environ(), "HOME="+home)
+	cmd.Env = append(os.Environ(), "HOME="+otherHome)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("ssh -G failed: %v\n%s", err, out)
@@ -677,5 +694,130 @@ func TestOpenSSHResolvesInclude(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("ssh -G output missing %q:\n%s", want, got)
 		}
+	}
+}
+
+func TestIncludeDirective(t *testing.T) {
+	t.Parallel()
+	// Matching real ssh dir -> portable relative IncludeLine.
+	if got := includeDirectiveFor("linux", "/home/alice/.ssh/config", "/home/alice/.ssh"); got != IncludeLine {
+		t.Errorf("matching unix dir = %q, want %q", got, IncludeLine)
+	}
+	if got := includeDirectiveFor("windows", `C:\Users\Alice\.ssh\config`, `c:\users\alice\.ssh`); got != IncludeLine {
+		t.Errorf("matching windows dir = %q, want %q", got, IncludeLine)
+	}
+	// Mismatched dir (container/sandbox/custom -F) -> absolute Include path.
+	if got := includeDirectiveFor("linux", "/tmp/sandbox/.ssh/config", "/root/.ssh"); got != "Include /tmp/sandbox/.ssh/config.d/tunn.conf" {
+		t.Errorf("mismatched unix dir = %q", got)
+	}
+	// Spaces in path -> quoted absolute Include path.
+	if got := includeDirectiveFor("linux", "/tmp/my sandbox/.ssh/config", "/root/.ssh"); got != `Include "/tmp/my sandbox/.ssh/config.d/tunn.conf"` {
+		t.Errorf("spaced path = %q", got)
+	}
+}
+
+func TestEdgeCasesOrphanEndAndUnterminatedBlock(t *testing.T) {
+	t.Parallel()
+	// Orphan BlockEnd before a valid managed block must not prevent stripping.
+	orphan := "# stray\n" + BlockEnd + "\nHost keep\n  HostName 1.2.3.4\n\n" + Block("tunn.sh", "22", "")
+	got := EnsureInclude(orphan)
+	if strings.Contains(got, BlockStart) || strings.Contains(got, "ProxyJump") {
+		t.Fatalf("valid block after orphan BlockEnd was not stripped:\n%s", got)
+	}
+	if !strings.Contains(got, "Host keep\n  HostName 1.2.3.4\n") {
+		t.Fatalf("user config lost:\n%s", got)
+	}
+
+	// Unterminated legacy block must not lose subsequent lines.
+	unterm := BlockStart + "\nHost broken\nHost keep\n  HostName 1.2.3.4\n"
+	gotUnterm := EnsureInclude(unterm)
+	if !strings.Contains(gotUnterm, "Host keep\n  HostName 1.2.3.4\n") {
+		t.Fatalf("unterminated block dropped user config:\n%s", gotUnterm)
+	}
+
+	// Refresh also handles orphan BlockEnd before valid legacy block.
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config")
+	if err := os.WriteFile(cfg, []byte(orphan), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := Refresh(cfg, "tunn.sh"); err != nil || !changed {
+		t.Fatalf("Refresh with orphan BlockEnd: changed=%v err=%v", changed, err)
+	}
+	if b, _ := os.ReadFile(cfg); strings.Contains(string(b), BlockStart) {
+		t.Fatalf("Refresh did not migrate block after orphan BlockEnd:\n%s", b)
+	}
+}
+
+func TestSnippetEdgeCasesCRLFAndUnterminatedAndSymlink(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("unix sh snippet test")
+	}
+	// 1. CRLF + UTF-8 BOM with existing Include must not duplicate Include.
+	home := t.TempDir()
+	cfg := filepath.Join(home, ".ssh", "config")
+	if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Run once to learn what inc_line this environment produces.
+	runSnippet(t, home, Snippet("tunn.sh", "22", ""))
+	firstBytes, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incLine := strings.TrimSpace(string(firstBytes))
+	crlfBOM := "\xef\xbb\xbf" + incLine + "\r\n\r\nHost mybox\r\n  HostName example.com\r\n"
+	if err := os.WriteFile(cfg, []byte(crlfBOM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runSnippet(t, home, Snippet("tunn.sh", "22", ""))
+	b, _ := os.ReadFile(cfg)
+	if n := strings.Count(string(b), incLine); n != 1 {
+		t.Fatalf("expected 1 Include line after CRLF+BOM, got %d:\n%q", n, string(b))
+	}
+	if strings.Contains(string(b), "\r") || strings.HasPrefix(string(b), "\xef\xbb\xbf") {
+		t.Fatalf("CRLF or BOM not normalized:\n%q", string(b))
+	}
+
+	// 2. Unterminated legacy block must not delete trailing user config.
+	unterm := BlockStart + "\nHost broken\nHost important\n  HostName 10.0.0.9\n"
+	if err := os.WriteFile(cfg, []byte(unterm), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runSnippet(t, home, Snippet("tunn.sh", "22", ""))
+	b2, _ := os.ReadFile(cfg)
+	if !strings.Contains(string(b2), "Host important\n  HostName 10.0.0.9\n") {
+		t.Fatalf("unterminated legacy block lost user config:\n%s", b2)
+	}
+
+	// 3. Symlinked ~/.ssh/config already containing incLine is not replaced.
+	homeSym := t.TempDir()
+	sshDir := filepath.Join(homeSym, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Run once in a throwaway file to get exact inc_line for homeSym, then replace with symlink.
+	runSnippet(t, homeSym, Snippet("tunn.sh", "22", ""))
+	symCfg := filepath.Join(sshDir, "config")
+	symIncLineBytes, _ := os.ReadFile(symCfg)
+	symIncLine := strings.TrimSpace(string(symIncLineBytes))
+	target := filepath.Join(homeSym, "dotfiles_ssh_config")
+	if err := os.WriteFile(target, []byte(symIncLine+"\n\nHost dotfile\n  HostName 1.2.3.4\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(symCfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, symCfg); err != nil {
+		t.Fatal(err)
+	}
+	runSnippet(t, homeSym, Snippet("tunn.sh", "22", ""))
+	fi, err := os.Lstat(symCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlinked ~/.ssh/config was replaced with a regular file")
 	}
 }

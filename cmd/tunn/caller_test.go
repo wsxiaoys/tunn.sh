@@ -102,8 +102,8 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read config: %v", err)
 	}
-	if !strings.Contains(string(b), sshconfig.IncludeLine) {
-		t.Errorf("config missing %q:\n%s", sshconfig.IncludeLine, string(b))
+	if !strings.Contains(string(b), sshconfig.IncludeDirective(cfg)) {
+		t.Errorf("config missing %q:\n%s", sshconfig.IncludeDirective(cfg), string(b))
 	}
 	ib, err := os.ReadFile(sshconfig.IncludePath(cfg))
 	if err != nil {
@@ -146,7 +146,7 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 			t.Errorf("re-run stderr missing %q:\n%s", want, errb.String())
 		}
 	}
-	if b, _ := os.ReadFile(cfg); strings.Contains(string(b), sshconfig.IncludeLine) || strings.Contains(string(b), sshconfig.BlockStart) {
+	if b, _ := os.ReadFile(cfg); strings.Contains(string(b), sshconfig.IncludeLine) || strings.Contains(string(b), sshconfig.IncludeDirective(cfg)) || strings.Contains(string(b), sshconfig.BlockStart) {
 		t.Errorf("managed include/block not removed:\n%s", string(b))
 	}
 	if _, err := os.Stat(sshconfig.IncludePath(cfg)); !os.IsNotExist(err) {

@@ -299,7 +299,7 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
     serve as a node.
 - **Nodes** that aren't also devices can't manage the room. They can reach
   every other node in the room. During `connect`, nodes also receive the
-  managed `~/.ssh/config`, so nodes can reach each other directly via
+  `~/.ssh/config.d/tunn.conf` (included from `~/.ssh/config`), so nodes can reach each other directly via
   `<node>.tunn`.
 
 Remote commands run as the OS user running the tunn daemon, regardless of the
