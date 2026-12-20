@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="786" height="1704" viewBox="0 0 786 1704" fill="none">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- App background (tunn.sh dark surface) -->
+  <rect width="786" height="1704" fill="#141414"/>
+
+  <!-- Top iOS status bar -->
+  <text x="58" y="62" class="sans" font-size="28" font-weight="600" fill="#e4e4e4">9:41</text>
+  <rect x="520" y="36" width="66" height="32" rx="8" fill="#1f3128" stroke="#7dd3a8" stroke-opacity="0.45" stroke-width="1.5"/>
+  <text x="553" y="59" text-anchor="middle" class="mono" font-size="18" font-weight="700" fill="#7dd3a8">VPN</text>
+  <rect x="606" y="54" width="6" height="10" rx="1.5" fill="#e4e4e4"/>
+  <rect x="616" y="48" width="6" height="16" rx="1.5" fill="#e4e4e4"/>
+  <rect x="626" y="42" width="6" height="22" rx="1.5" fill="#e4e4e4"/>
+  <rect x="636" y="36" width="6" height="28" rx="1.5" fill="#e4e4e4"/>
+  <rect x="664" y="40" width="52" height="24" rx="6" stroke="#8a8a8a" stroke-width="2"/>
+  <rect x="669" y="45" width="38" height="14" rx="3" fill="#e4e4e4"/>
+  <rect x="719" y="47" width="4" height="10" rx="2" fill="#8a8a8a"/>
+
+  <!-- Background tunn.sh room screen (dimmed behind modal sheet) -->
+  <g opacity="0.45">
+    <text x="48" y="152" class="sans" font-size="36" font-weight="700" fill="#e4e4e4">Nodes</text>
+    <rect x="576" y="114" width="162" height="54" rx="27" fill="#1f2d26" stroke="#7dd3a8" stroke-opacity="0.4" stroke-width="1.5"/>
+    <circle cx="608" cy="141" r="11" stroke="#7dd3a8" stroke-width="2.2"/>
+    <ellipse cx="608" cy="141" rx="5" ry="11" stroke="#7dd3a8" stroke-width="1.8"/>
+    <line x1="597" y1="141" x2="619" y2="141" stroke="#7dd3a8" stroke-width="1.8"/>
+    <text x="632" y="149" class="mono" font-size="21" font-weight="600" fill="#7dd3a8">Direct</text>
+
+    <rect x="36" y="212" width="714" height="136" rx="24" fill="#1c1c1e" stroke="#2c2c2e" stroke-width="1.5"/>
+    <circle cx="80" cy="264" r="9" fill="#7dd3a8"/>
+    <text x="110" y="274" class="mono" font-size="28" font-weight="600" fill="#e4e4e4">dev-box</text>
+    <text x="110" y="314" class="mono" font-size="21" fill="#8a8a8a">dev-box.tunn · rex · 3 blocks</text>
+    <text x="714" y="274" text-anchor="end" class="mono" font-size="20" fill="#7dd3a8">direct 14ms</text>
+
+    <rect x="36" y="368" width="714" height="136" rx="24" fill="#1c1c1e" stroke="#2c2c2e" stroke-width="1.5"/>
+    <circle cx="80" cy="420" r="9" fill="#7dd3a8"/>
+    <text x="110" y="430" class="mono" font-size="28" font-weight="600" fill="#e4e4e4">mac-mini</text>
+    <text x="110" y="470" class="mono" font-size="21" fill="#8a8a8a">mac-mini.tunn · rex · 2 blocks</text>
+    <text x="714" y="430" text-anchor="end" class="mono" font-size="20" fill="#7dd3a8">direct 4ms</text>
+
+    <rect x="36" y="524" width="714" height="136" rx="24" fill="#1c1c1e" stroke="#2c2c2e" stroke-width="1.5"/>
+    <circle cx="80" cy="576" r="9" fill="#7dd3a8"/>
+    <text x="110" y="586" class="mono" font-size="28" font-weight="600" fill="#e4e4e4">build-sandbox</text>
+    <text x="110" y="626" class="mono" font-size="21" fill="#8a8a8a">build-sandbox.tunn · linux</text>
+    <text x="714" y="586" text-anchor="end" class="mono" font-size="20" fill="#8a8a8a">relay 38ms</text>
+  </g>
+
+  <!-- Modal scrim -->
+  <rect width="786" height="1704" fill="#000000" fill-opacity="0.45"/>
+
+  <!-- Network Bottom Sheet (exact match to NetworkSheet main view) -->
+  <path d="M 0 978 Q 0 934 44 934 L 742 934 Q 786 934 786 978 L 786 1704 L 0 1704 Z" fill="#1b1b1d" stroke="#2c2c30" stroke-width="1.5"/>
+
+  <!-- Material drag handle -->
+  <rect x="351" y="958" width="84" height="9" rx="4.5" fill="#48484c"/>
+
+  <!-- BrowserSheetHeader: globe icon well + Network / System VPN and exit routing -->
+  <rect x="44" y="1014" width="80" height="80" rx="22" fill="#262629"/>
+  <circle cx="84" cy="1054" r="20" stroke="#e4e4e4" stroke-width="2.6"/>
+  <ellipse cx="84" cy="1054" rx="9" ry="20" stroke="#e4e4e4" stroke-width="2.2"/>
+  <line x1="64" y1="1054" x2="104" y2="1054" stroke="#e4e4e4" stroke-width="2.2"/>
+  <line x1="67" y1="1044" x2="101" y2="1044" stroke="#e4e4e4" stroke-width="1.8" stroke-opacity="0.7"/>
+  <line x1="67" y1="1064" x2="101" y2="1064" stroke="#e4e4e4" stroke-width="1.8" stroke-opacity="0.7"/>
+
+  <text x="148" y="1048" class="sans" font-size="33" font-weight="600" fill="#f2f2f4">Network</text>
+  <text x="148" y="1084" class="sans" font-size="24" fill="#9a9aa0">System VPN and exit routing</text>
+
+  <line x1="0" y1="1128" x2="786" y2="1128" stroke="#29292d" stroke-width="1.5"/>
+
+  <!-- Row 1: _SystemVpnRow -->
+  <rect x="20" y="1144" width="746" height="132" rx="22" fill="#212724" stroke="#7dd3a8" stroke-opacity="0.35" stroke-width="1.5"/>
+
+  <rect x="44" y="1174" width="72" height="72" rx="20" fill="#1b2c24"/>
+  <circle cx="77" cy="1210" r="15" stroke="#7dd3a8" stroke-width="2.5"/>
+  <ellipse cx="77" cy="1210" rx="6.5" ry="15" stroke="#7dd3a8" stroke-width="2"/>
+  <line x1="62" y1="1210" x2="92" y2="1210" stroke="#7dd3a8" stroke-width="2"/>
+  <rect x="84" y="1212" width="16" height="13" rx="3" fill="#7dd3a8"/>
+  <path d="M88 1212 V1208 A4 4 0 0 1 96 1208 V1212" stroke="#7dd3a8" stroke-width="2.2" fill="none"/>
+
+  <text x="144" y="1204" class="sans" font-size="30" font-weight="600" fill="#f2f2f4">System VPN</text>
+  <text x="144" y="1240" class="sans" font-size="24" fill="#7dd3a8">Active · Direct</text>
+
+  <rect x="630" y="1181" width="106" height="58" rx="29" fill="#7dd3a8"/>
+  <circle cx="707" cy="1210" r="23" fill="#102018"/>
+
+  <!-- Row 2: _ExitNodeRow -->
+  <rect x="44" y="1306" width="72" height="72" rx="20" fill="#262629"/>
+  <circle cx="80" cy="1342" r="17" stroke="#c8c8ce" stroke-width="2.4"/>
+  <path d="M73 1349 L87 1335 M77 1335 H87 V1345" stroke="#c8c8ce" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <text x="144" y="1336" class="sans" font-size="30" font-weight="500" fill="#f2f2f4">Exit node</text>
+  <text x="144" y="1372" class="sans" font-size="24" fill="#9a9aa0">Direct (Off)</text>
+  <path d="M712 1328 L726 1342 L712 1356" stroke="#8e8e93" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Row 3: _HostRewriteRow -->
+  <rect x="44" y="1434" width="72" height="72" rx="20" fill="#262629"/>
+  <!-- swap_horiz_rounded icon -->
+  <path d="M64 1463 H94 M86 1455 L94 1463 L86 1471" stroke="#c8c8ce" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M96 1479 H66 M74 1471 L66 1479 L74 1487" stroke="#c8c8ce" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <text x="144" y="1464" class="sans" font-size="30" font-weight="500" fill="#f2f2f4">Host rewrite</text>
+  <text x="144" y="1500" class="sans" font-size="24" fill="#9a9aa0">2 origins</text>
+  <path d="M712 1456 L726 1470 L712 1484" stroke="#8e8e93" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Home indicator -->
+  <rect x="256" y="1664" width="274" height="10" rx="5" fill="#4a4a4a"/>
+</svg>

@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="786" height="1704" viewBox="0 0 786 1704" fill="none">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- iOS dark modal background matching Rex -->
+  <rect width="786" height="1704" fill="#0d0d0f"/>
+
+  <!-- Top iOS status bar -->
+  <text x="58" y="62" class="sans" font-size="28" font-weight="600" fill="#f2f2f4">9:41</text>
+  <rect x="520" y="36" width="66" height="32" rx="8" fill="#1f3128" stroke="#7dd3a8" stroke-opacity="0.45" stroke-width="1.5"/>
+  <text x="553" y="59" text-anchor="middle" class="mono" font-size="18" font-weight="700" fill="#7dd3a8">VPN</text>
+  <rect x="606" y="54" width="6" height="10" rx="1.5" fill="#f2f2f4"/>
+  <rect x="616" y="48" width="6" height="16" rx="1.5" fill="#f2f2f4"/>
+  <rect x="626" y="42" width="6" height="22" rx="1.5" fill="#f2f2f4"/>
+  <rect x="636" y="36" width="6" height="28" rx="1.5" fill="#f2f2f4"/>
+  <rect x="664" y="40" width="52" height="24" rx="6" stroke="#8a8a8e" stroke-width="2"/>
+  <rect x="669" y="45" width="38" height="14" rx="3" fill="#f2f2f4"/>
+  <rect x="719" y="47" width="4" height="10" rx="2" fill="#8a8a8e"/>
+
+  <!-- Sheet container -->
+  <path d="M 0 132 Q 0 98 34 98 L 752 98 Q 786 98 786 132 L 786 1704 L 0 1704 Z" fill="#141416"/>
+
+  <!-- Nav bar: Back circle + SSH Key -->
+  <circle cx="72" cy="184" r="34" fill="#232327"/>
+  <path d="M78 170 L64 184 L78 198" stroke="#f2f2f4" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="393" y="195" text-anchor="middle" class="sans" font-size="31" font-weight="600" fill="#f2f2f4">SSH Key</text>
+
+  <!-- Main grouped card -->
+  <rect x="38" y="294" width="710" height="866" rx="34" fill="#1c1c1f"/>
+
+  <!-- Public Key block -->
+  <text x="72" y="358" class="sans" font-size="27" font-weight="500" fill="#f2f2f4">Public Key</text>
+  <text x="72" y="398" class="mono" font-size="21" fill="#8e8e93">ecdsa-sha2-nistp256</text>
+  <text x="72" y="430" class="mono" font-size="21" fill="#8e8e93">AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAy</text>
+  <text x="72" y="462" class="mono" font-size="21" fill="#8e8e93">NTYAAABBBExamplePublicKeyMaterialPlaceholder</text>
+  <text x="72" y="494" class="mono" font-size="21" fill="#8e8e93">0123456789abcdefghijklmnopqrstuvwxyz= rex@iPhone</text>
+  <line x1="72" y1="534" x2="714" y2="534" stroke="#2c2c30" stroke-width="1.5"/>
+
+  <!-- Type -->
+  <text x="72" y="596" class="sans" font-size="27" fill="#f2f2f4">Type</text>
+  <text x="714" y="596" text-anchor="end" class="sans" font-size="27" fill="#8e8e93">ECDSA P-256</text>
+  <line x1="72" y1="636" x2="714" y2="636" stroke="#2c2c30" stroke-width="1.5"/>
+
+  <!-- Stored In -->
+  <text x="72" y="698" class="sans" font-size="27" fill="#f2f2f4">Stored In</text>
+  <text x="714" y="698" text-anchor="end" class="sans" font-size="27" fill="#8e8e93">Secure Enclave</text>
+  <line x1="72" y1="738" x2="714" y2="738" stroke="#2c2c30" stroke-width="1.5"/>
+
+  <!-- Fingerprint -->
+  <text x="72" y="798" class="sans" font-size="27" fill="#f2f2f4">Fingerprint</text>
+  <text x="72" y="838" class="mono" font-size="21" fill="#8e8e93">SHA256:exampleRexClientKeyFingerprint00000000</text>
+  <line x1="72" y1="874" x2="714" y2="874" stroke="#2c2c30" stroke-width="1.5"/>
+
+  <!-- Copy Public Key (subtle highlight) -->
+  <rect x="52" y="886" width="682" height="82" rx="18" fill="#182a21" stroke="#7dd3a8" stroke-opacity="0.45" stroke-width="1.5"/>
+  <!-- Copy icon -->
+  <rect x="76" y="914" width="22" height="28" rx="4" stroke="#7dd3a8" stroke-width="2.5"/>
+  <path d="M84 914 V908 H106 V936 H98" stroke="#7dd3a8" stroke-width="2.5" stroke-linejoin="round"/>
+  <text x="142" y="936" class="sans" font-size="27" font-weight="600" fill="#7dd3a8">Copy Public Key</text>
+
+  <!-- Share Public Key -->
+  <path d="M90 1004 V1032 M90 1004 L81 1013 M90 1004 L99 1013" stroke="#f2f2f4" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M76 1020 V1040 H104 V1020" stroke="#f2f2f4" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="142" y="1032" class="sans" font-size="27" fill="#f2f2f4">Share Public Key</text>
+  <line x1="72" y1="1068" x2="714" y2="1068" stroke="#2c2c30" stroke-width="1.5"/>
+
+  <!-- Remove Key -->
+  <rect x="78" y="1102" width="24" height="28" rx="3" stroke="#8e8e93" stroke-width="2.5"/>
+  <line x1="74" y1="1102" x2="106" y2="1102" stroke="#8e8e93" stroke-width="2.5" stroke-linecap="round"/>
+  <text x="142" y="1126" class="sans" font-size="27" fill="#f2f2f4">Remove Key</text>
+
+  <!-- Helper caption -->
+  <text x="72" y="1202" class="sans" font-size="22" fill="#8e8e93">Add the public key to your tunn.sh room devices.</text>
+
+  <!-- Trusted Hosts section -->
+  <text x="72" y="1272" class="sans" font-size="28" font-weight="600" fill="#f2f2f4">Trusted Hosts</text>
+  <rect x="38" y="1296" width="710" height="278" rx="34" fill="#1c1c1f"/>
+
+  <text x="72" y="1358" class="sans" font-size="27" font-weight="500" fill="#f2f2f4">dev-box.tunn</text>
+  <text x="72" y="1396" class="mono" font-size="21" fill="#8e8e93">SHA256:exampleDevBoxHostKeyFingerprint000000</text>
+  <line x1="72" y1="1434" x2="714" y2="1434" stroke="#2c2c30" stroke-width="1.5"/>
+
+  <text x="72" y="1494" class="sans" font-size="27" font-weight="500" fill="#f2f2f4">mac-mini.tunn</text>
+  <text x="72" y="1532" class="mono" font-size="21" fill="#8e8e93">SHA256:exampleMacMiniHostKeyFingerprint00000</text>
+
+  <text x="72" y="1616" class="sans" font-size="21" fill="#8e8e93">Rex asks before it trusts a host's key for the first time.</text>
+
+  <rect x="256" y="1664" width="274" height="10" rx="5" fill="#4a4a4a"/>
+</svg>
