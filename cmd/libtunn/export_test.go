@@ -23,7 +23,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/device/bridge"
-	"tunn.sh/internal/device/relayssh"
+	"tunn.sh/internal/tnet"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
@@ -64,8 +64,9 @@ func decodeReply(t *testing.T, s string) map[string]any {
 }
 
 // TestSocksStartReplyShape: a valid key starts the listener, and the reply
-// carries the address plus per-start credentials.
+// carries only the loopback address (unauthenticated proxy).
 func TestSocksStartReplyShape(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
 	key, hostKey := testKeyPEM(t)
 	nodes := `[{"name":"laptop","host_key":"` + hostKey + `"}]`
 
@@ -74,14 +75,8 @@ func TestSocksStartReplyShape(t *testing.T) {
 	if !strings.HasPrefix(addr, "127.0.0.1:") {
 		t.Fatalf("addr = %q, want a 127.0.0.1 listener", addr)
 	}
-	if start["user"] == "" || start["pass"] == "" {
-		t.Fatalf("credentials missing from %v", start)
-	}
-	if start["user"] == start["pass"] {
-		t.Fatalf("username and password are identical in %v", start)
-	}
-	if len(start) != 3 {
-		t.Fatalf("start reply has %d fields, want exactly addr/user/pass: %v", len(start), start)
+	if len(start) != 1 {
+		t.Fatalf("start reply has %d fields, want addr only: %v", len(start), start)
 	}
 	defer socksStop(addr)
 
@@ -776,7 +771,7 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 	t.Cleanup(func() { roomWatchRunner = orig })
 
 	cancelled := make(chan struct{}, 1)
-	roomWatchRunner = func(ctx context.Context, _ relayssh.RelayClientConfig, onLine func([]byte)) error {
+	roomWatchRunner = func(ctx context.Context, _ *tnet.Client, onLine func([]byte)) error {
 		onLine([]byte(`{"room":"r1","self":"me","nodes":[]}`))
 		onLine([]byte(`{"room":"r1","self":"me","nodes":[{"name":"gpu","status":"online"}]}`))
 		<-ctx.Done()
@@ -832,7 +827,7 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 
 	// Clean server-side stream end (runner emits a line and returns nil without
 	// stopping) must still post an error/EOF message so the client reconnects.
-	roomWatchRunner = func(_ context.Context, _ relayssh.RelayClientConfig, onLine func([]byte)) error {
+	roomWatchRunner = func(_ context.Context, _ *tnet.Client, onLine func([]byte)) error {
 		onLine([]byte(`{"room":"r1","self":"me","nodes":[]}`))
 		return nil
 	}
@@ -926,7 +921,7 @@ func startTestSSHExecServer(t *testing.T, hostSigner ssh.Signer, onExec func(cmd
 // observed host key on TOFU and matching-pin calls, and rejects a mismatched
 // pin.
 func TestRoomInfoHostKeyPinning(t *testing.T) {
-	t.Cleanup(func() { relayssh.DefaultRelayPool().Reset() })
+	t.Cleanup(resetLibtunnClient)
 
 	hostKeyPEM, wantHostKey := testKeyPEM(t)
 	hostSigner, err := ssh.ParsePrivateKey([]byte(hostKeyPEM))
@@ -979,7 +974,7 @@ func TestRoomInfoHostKeyPinning(t *testing.T) {
 // pool, returns {"ok":true,"stdout":"..."} on success, and returns
 // {"ok":false,"error":"..."} on invalid inputs or relay failures.
 func TestRelayExec(t *testing.T) {
-	t.Cleanup(func() { relayssh.DefaultRelayPool().Reset() })
+	t.Cleanup(resetLibtunnClient)
 
 	hostKeyPEM, wantHostKey := testKeyPEM(t)
 	hostSigner, err := ssh.ParsePrivateKey([]byte(hostKeyPEM))

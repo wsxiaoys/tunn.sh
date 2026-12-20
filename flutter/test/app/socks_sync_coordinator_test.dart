@@ -37,11 +37,7 @@ class _FakeSocksProxy implements BrowserSocksProxy {
     lastRelay = relay;
     lastRelayHostKey = relayHostKey;
     updatedNodes.add(List<SocksNode>.of(nodes));
-    _endpoint = TunnSocksEndpoint(
-      addr: '127.0.0.1:${41000 + startCalls}',
-      user: 'u',
-      password: 'p',
-    );
+    _endpoint = TunnSocksEndpoint(addr: '127.0.0.1:${41000 + startCalls}');
     return _endpoint!;
   }
 
@@ -249,11 +245,7 @@ void main() {
     addTearDown(coordinator.dispose);
 
     await browserWorkspace.ensureProxy();
-    const rebound = TunnSocksEndpoint(
-      addr: '127.0.0.1:49999',
-      user: 'u2',
-      password: 'p2',
-    );
+    const rebound = TunnSocksEndpoint(addr: '127.0.0.1:49999');
     coordinator.handleEndpointChanged(rebound);
     await Future<void>.delayed(Duration.zero);
 

@@ -161,11 +161,8 @@ void main() {
         'http://workstation-a.tunn:5173/dashboard',
       ]);
       final workspace = BrowserWorkspaceController(
-        startProxy: () async => const TunnSocksEndpoint(
-          addr: '127.0.0.1:43210',
-          user: 'u',
-          password: 'p',
-        ),
+        startProxy: () async =>
+            const TunnSocksEndpoint(addr: '127.0.0.1:43210'),
         storage: storage,
       );
       addTearDown(workspace.dispose);
@@ -226,11 +223,8 @@ void main() {
       addTearDown(room.dispose);
 
       final workspace = BrowserWorkspaceController(
-        startProxy: () async => const TunnSocksEndpoint(
-          addr: '127.0.0.1:43210',
-          user: 'u',
-          password: 'p',
-        ),
+        startProxy: () async =>
+            const TunnSocksEndpoint(addr: '127.0.0.1:43210'),
         storage: BrowserStorageRepository(MemoryKvStore()),
       );
       addTearDown(workspace.dispose);

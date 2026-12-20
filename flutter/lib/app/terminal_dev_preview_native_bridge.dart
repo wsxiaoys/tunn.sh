@@ -92,8 +92,8 @@ class TerminalDevPreviewNativeBridge
         await _driver.updateProxy(
           host: endpoint.host,
           port: endpoint.port,
-          user: endpoint.user,
-          password: endpoint.password,
+          user: '',
+          password: '',
         );
         final queued = _pendingUrl;
         if (queued != null && queued.isNotEmpty) {
@@ -126,8 +126,8 @@ class TerminalDevPreviewNativeBridge
         _driver.updateProxy(
           host: endpoint.host,
           port: endpoint.port,
-          user: endpoint.user,
-          password: endpoint.password,
+          user: '',
+          password: '',
         ),
       );
     }
@@ -197,8 +197,8 @@ class TerminalDevPreviewNativeBridge
       controller: native,
       proxyHost: endpoint?.host ?? '',
       proxyPort: endpoint?.port ?? 0,
-      proxyUser: endpoint?.user ?? '',
-      proxyPass: endpoint?.password ?? '',
+      proxyUser: '',
+      proxyPass: '',
       initialUrl: initialUrl.isEmpty ? null : initialUrl,
       tabId: _tab?.id,
       isIOS: _isIOS,

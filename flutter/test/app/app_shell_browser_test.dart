@@ -777,8 +777,7 @@ void main() {
 
         // Remount AppShell with the same hoisted instances,
         // and the engine binding a new loopback port on restart.
-        backend.startReply =
-            '{"addr":"127.0.0.1:54322","user":"u2","pass":"p2"}';
+        backend.startReply = '{"addr":"127.0.0.1:54322"}';
         await tester.pumpWidget(
           shell(
             controller,
@@ -874,11 +873,8 @@ void main() {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
         final browserWs = BrowserWorkspaceController(
-          startProxy: () async => const TunnSocksEndpoint(
-            addr: '127.0.0.1:54321',
-            user: 'u',
-            password: 'p',
-          ),
+          startProxy: () async =>
+              const TunnSocksEndpoint(addr: '127.0.0.1:54321'),
           storage: storage,
         );
         final swapped = ValueNotifier<bool>(false);

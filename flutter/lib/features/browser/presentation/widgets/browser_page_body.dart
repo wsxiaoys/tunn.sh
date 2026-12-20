@@ -89,8 +89,8 @@ class BrowserPageBody extends StatelessWidget {
       controller: native,
       proxyHost: bypassSocks ? '' : endpoint.host,
       proxyPort: bypassSocks ? 0 : endpoint.port,
-      proxyUser: bypassSocks ? '' : endpoint.user,
-      proxyPass: bypassSocks ? '' : endpoint.password,
+      proxyUser: '',
+      proxyPass: '',
       initialUrl: tab.url.isEmpty ? null : tab.url,
     );
   }

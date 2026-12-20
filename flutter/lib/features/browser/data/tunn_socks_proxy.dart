@@ -13,8 +13,8 @@ String encodeSocksNodes(List<SocksNode> nodes) =>
 
 /// Parses the JSON `tunn_socks_start` returns:
 ///
-///   `{"addr":"127.0.0.1:<port>","user":"...","pass":"..."}` on success
-///   `{"error":"..."}`                                        on failure
+///   `{"addr":"127.0.0.1:<port>"}` on success
+///   `{"error":"..."}`             on failure
 ///
 /// Returns the endpoint, or throws [AppFailure] with the bridge's error.
 TunnSocksEndpoint parseTunnSocksStart(String json) {
@@ -32,17 +32,10 @@ TunnSocksEndpoint parseTunnSocksStart(String json) {
     throw AppFailure('Could not start the tunn.sh SOCKS proxy.', error);
   }
   final addr = decoded['addr'];
-  final user = decoded['user'];
-  final pass = decoded['pass'];
-  if (addr is! String ||
-      addr.isEmpty ||
-      user is! String ||
-      pass is! String) {
-    throw const AppFailure(
-      'The tunn socks bridge returned no proxy address or credentials.',
-    );
+  if (addr is! String || addr.isEmpty) {
+    throw const AppFailure('The tunn socks bridge returned no proxy address.');
   }
-  return TunnSocksEndpoint(addr: addr, user: user, password: pass);
+  return TunnSocksEndpoint(addr: addr);
 }
 
 /// Parses the `{"ok":true}` / `{"error":"..."}` reply the success-only verbs
@@ -61,19 +54,14 @@ void parseTunnSocksAck(String json) {
 ///
 /// The engine re-binds its loopback listener on a foreground resume and returns
 /// a new `addr` when it could not reuse the old port. The returned endpoint then
-/// carries that address while keeping [current]'s credentials, so the caller can
-/// re-point its web view; a reply without an address (or naming the same one)
-/// returns [current] unchanged. Throws [AppFailure] on an error or a malformed
-/// reply.
+/// carries that address so the caller can re-point its web view; a reply
+/// without an address (or naming the same one) returns [current] unchanged.
+/// Throws [AppFailure] on an error or a malformed reply.
 TunnSocksEndpoint parseTunnSocksReset(String json, TunnSocksEndpoint current) {
   final decoded = _decodeAck(json);
   final addr = decoded['addr'];
   if (addr is String && addr.isNotEmpty && addr != current.addr) {
-    return TunnSocksEndpoint(
-      addr: addr,
-      user: current.user,
-      password: current.password,
-    );
+    return TunnSocksEndpoint(addr: addr);
   }
   return current;
 }

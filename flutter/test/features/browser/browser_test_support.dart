@@ -30,8 +30,6 @@ class CountingKvStore implements KvStore {
 /// The loopback endpoint a fake proxy hand back in the browser tests.
 const TunnSocksEndpoint testSocksEndpoint = TunnSocksEndpoint(
   addr: '127.0.0.1:54321',
-  user: 'abcd',
-  password: 'ef01',
 );
 
 /// A [BrowserWebViewDriver] with no platform view behind it: it records the

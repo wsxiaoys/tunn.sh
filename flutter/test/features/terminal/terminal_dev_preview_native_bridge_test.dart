@@ -237,8 +237,6 @@ void main() {
         // bridge updates proxy on controller and exits error state.
         endpointNotifier.value = const TunnSocksEndpoint(
           addr: '127.0.0.1:49200',
-          user: 'tunn',
-          password: 'secret',
         );
         await tester.pumpAndSettle();
 
@@ -249,8 +247,8 @@ void main() {
         expect(updatedProxies.length, 1);
         expect(updatedProxies.single.host, '127.0.0.1');
         expect(updatedProxies.single.port, 49200);
-        expect(updatedProxies.single.user, 'tunn');
-        expect(updatedProxies.single.password, 'secret');
+        expect(updatedProxies.single.user, '');
+        expect(updatedProxies.single.password, '');
       },
     );
 
