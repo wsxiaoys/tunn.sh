@@ -341,6 +341,23 @@ func TestRunSSH443Recovers22AfterRoamToOpenNetwork(t *testing.T) {
 	}
 }
 
+// logTriggerWriter forwards writes to w and invokes onMatch once when
+// w.String() contains substr.
+type logTriggerWriter struct {
+	w       *lockedBuf
+	substr  string
+	once    sync.Once
+	onMatch func()
+}
+
+func (l *logTriggerWriter) Write(p []byte) (int, error) {
+	n, err := l.w.Write(p)
+	if strings.Contains(l.w.String(), l.substr) {
+		l.once.Do(l.onMatch)
+	}
+	return n, err
+}
+
 // TestHandshakeAndRunConnectReconnectWording verifies that first-connect logs
 // use "could not connect" / "connected to", while subsequent reconnects use
 // "disconnected" / "reconnected to" even when Run passes a fresh per-attempt
@@ -352,7 +369,7 @@ func TestHandshakeAndRunConnectReconnectWording(t *testing.T) {
 	// fresh per-attempt connected booleans (matching Run's loop).
 	srv := newInnerServer(hostKey(t), "")
 	hsLog := &lockedBuf{}
-	runOneHandshake := func() {
+	runOneHandshake := func(wantLog string) {
 		client, server := net.Pipe()
 		csess, err := yamux.Client(client, yamuxConfig())
 		if err != nil {
@@ -365,9 +382,19 @@ func TestHandshakeAndRunConnectReconnectWording(t *testing.T) {
 		}
 		defer ssess.Close()
 
+		ready := make(chan struct{})
+		var readyOnce sync.Once
+		signalReady := func() { readyOnce.Do(func() { close(ready) }) }
+		logW := &logTriggerWriter{
+			w:       hsLog,
+			substr:  wantLog,
+			onMatch: signalReady,
+		}
+
 		srvDone := make(chan struct{})
 		go func() {
 			defer close(srvDone)
+			defer ssess.Close()
 			st, err := ssess.AcceptStream()
 			if err != nil {
 				return
@@ -377,19 +404,25 @@ func TestHandshakeAndRunConnectReconnectWording(t *testing.T) {
 				return
 			}
 			_ = pc.Send(proto.Msg{Type: proto.TypeWelcome, Room: "test-room", Name: "node-1"})
-			_ = ssess.Close()
+			<-ready
 		}()
 
 		attemptConnected := false
-		_ = handshake(csess, Config{Server: "tunn.sh", DataDir: t.TempDir(), Log: hsLog}, srv, nil, &attemptConnected, false)
+		hsDone := make(chan struct{})
+		go func() {
+			defer close(hsDone)
+			defer signalReady()
+			_ = handshake(csess, Config{Server: "tunn.sh", DataDir: t.TempDir(), Log: logW}, srv, nil, &attemptConnected, false)
+		}()
+		<-hsDone
 		<-srvDone
 		if !attemptConnected {
 			t.Fatal("handshake did not set attemptConnected = true")
 		}
 	}
 
-	runOneHandshake()
-	runOneHandshake()
+	runOneHandshake("✔ connected to test-room as node-1")
+	runOneHandshake("✔ reconnected to test-room as node-1")
 	s := hsLog.String()
 	if !strings.Contains(s, "✔ connected to test-room as node-1") {
 		t.Fatalf("first handshake missing 'connected to':\n%s", s)
