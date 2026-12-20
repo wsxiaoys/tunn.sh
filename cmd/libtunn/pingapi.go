@@ -37,12 +37,17 @@ const pingTimeout = 25 * time.Second
 // binary (the iOS sandbox). keyPEM is the caller's OpenSSH/PEM Ed25519 private
 // key; hostKeyLine is the relay's public key in authorized_keys form (the pin),
 // or "" to accept any (not for production).
+// pingRunner is the underlying ping function; tests can swap it to verify
+// relay/client wiring without dialing a network.
+var pingRunner = ping.Ping
+
 func pingNode(relay, target, user, keyPEM, hostKeyLine string) string {
 	_ = user // relay authorizes by key; tnet defaults SSH user to "tunn"
 	if target == "" {
 		return errorJSON(errNoTarget)
 	}
-	client, err := libtunnClient(relay, keyPEM, hostKeyLine)
+	normalizedRelay := normalizeRelay(relay)
+	client, err := libtunnClient(normalizedRelay, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
@@ -50,8 +55,8 @@ func pingNode(relay, target, user, keyPEM, hostKeyLine string) string {
 
 	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
 	defer cancel()
-	res, err := ping.Ping(ctx, ping.PingConfig{
-		Relay:     relay,
+	res, err := pingRunner(ctx, ping.PingConfig{
+		Relay:     normalizedRelay,
 		Target:    target,
 		Cache:     libtunnCache,
 		Count:     5,

@@ -331,6 +331,7 @@ func TestSessionOpenClientConfigAndLazyEngineHooks(t *testing.T) {
 	var captured tnet.Config
 	var preEngineResolver *net.Resolver
 	var preEngineErr error
+	logBuf := &syncBuffer{}
 
 	sess, err := Start(Config{
 		Device:         newMockDevice(),
@@ -338,6 +339,7 @@ func TestSessionOpenClientConfigAndLazyEngineHooks(t *testing.T) {
 		Relay:          "127.0.0.1:2222",
 		HostKeyPin:     testAuthorizedKey(t),
 		MemLogInterval: -1,
+		Log:            logBuf,
 		OpenClient: func(cfg tnet.Config) (Client, error) {
 			captured = cfg
 			// Before tun.Start completes, engine is nil: Resolver returns nil
@@ -360,6 +362,13 @@ func TestSessionOpenClientConfigAndLazyEngineHooks(t *testing.T) {
 	}
 	if captured.ResolveDirect == nil {
 		t.Fatal("expected non-nil ResolveDirect in tnet.Config")
+	}
+	if captured.Logf == nil {
+		t.Fatal("expected non-nil Logf in tnet.Config")
+	}
+	captured.Logf("tnet dialer test %s:%d", "laptop", 22)
+	if !strings.Contains(logBuf.String(), "tnet dialer test laptop:22\n") {
+		t.Fatalf("captured.Logf did not write through logw; got:\n%s", logBuf.String())
 	}
 	if preEngineResolver != nil {
 		t.Fatalf("Resolver() before engine start = %v, want nil", preEngineResolver)
@@ -482,6 +491,12 @@ func TestSessionDialNode(t *testing.T) {
 	}
 	_ = c8080.Close()
 
+	cSuffixed, err := sess.DialNode(context.Background(), "laptop.tunn", 8080)
+	if err != nil {
+		t.Fatalf("DialNode(laptop.tunn, 8080): %v", err)
+	}
+	_ = cSuffixed.Close()
+
 	_, err = sess.DialNode(context.Background(), "laptop", 9999)
 	if err == nil || !errors.Is(err, sentinelErr) || !strings.HasPrefix(err.Error(), "tun: ") {
 		t.Fatalf("DialNode(9999) err = %v, want 'tun: ' wrapping sentinelErr", err)
@@ -489,6 +504,7 @@ func TestSessionDialNode(t *testing.T) {
 
 	wantCalls := []call{
 		{network: "tcp", addr: "laptop.tunn:22"},
+		{network: "tcp", addr: "laptop.tunn:8080"},
 		{network: "tcp", addr: "laptop.tunn:8080"},
 		{network: "tcp", addr: "laptop.tunn:9999"},
 	}
