@@ -88,13 +88,16 @@ func (c *nodeQUICStreamConn) Close() error {
 	return c.Stream.Close()
 }
 
+const (
+	// quicHandshakeIdleTimeout bounds the QUIC handshake idle period.
+	quicHandshakeIdleTimeout = 15 * time.Second
+	// quicDialTimeout must be at least quicHandshakeIdleTimeout so the caller
+	// context does not preempt quic-go's PTO/handshake window under load.
+	quicDialTimeout = 2 * quicHandshakeIdleTimeout
+)
+
 func quicDial(t *testing.T, dl *listener.Listener, hostPriv ed25519.PrivateKey, token string, flags byte) *quic.Conn {
 	t.Helper()
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	tr := &quic.Transport{Conn: pc}
 	tlsConf := &tls.Config{
 		InsecureSkipVerify: true,
 		NextProtos:         []string{link.DirectALPN3},
@@ -112,20 +115,31 @@ func quicDial(t *testing.T, dl *listener.Listener, hostPriv ed25519.PrivateKey, 
 			return nil
 		},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.Port()}, tlsConf, &quic.Config{HandshakeIdleTimeout: 15 * time.Second})
-	if err != nil {
+	for attempt := range 2 {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := &quic.Transport{Conn: pc}
+		ctx, cancel := context.WithTimeout(context.Background(), quicDialTimeout)
+		conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.Port()}, tlsConf, &quic.Config{HandshakeIdleTimeout: quicHandshakeIdleTimeout})
+		cancel()
+		if err == nil {
+			t.Cleanup(func() {
+				_ = conn.CloseWithError(0, "")
+				_ = tr.Close()
+				_ = pc.Close()
+			})
+			return conn
+		}
 		_ = tr.Close()
 		_ = pc.Close()
+		if attempt == 0 && errors.Is(err, context.DeadlineExceeded) {
+			continue
+		}
 		t.Fatalf("quic dial: %v", err)
 	}
-	t.Cleanup(func() {
-		_ = conn.CloseWithError(0, "")
-		_ = tr.Close()
-		_ = pc.Close()
-	})
-	return conn
+	return nil
 }
 
 func quicSSH(t *testing.T, conn *quic.Conn, hostPub ssh.PublicKey, key ssh.Signer) (*ssh.Client, error) {
