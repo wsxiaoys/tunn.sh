@@ -344,18 +344,29 @@ void main() {
         await tester.tap(find.text('Open Network'));
         await tester.pumpAndSettle();
 
-        // Tap tokyo-vps: sheet stays open and shows Connecting… + spinner.
+        // Enter Exit node sub-view.
+        await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('network-exit-node-view')),
+          findsOneWidget,
+        );
+
+        // Tap tokyo-vps: sub-view stays open and shows Connecting… + spinner.
         await tester.tap(find.byKey(const ValueKey('exit-option-tokyo-vps')));
         await tester.pump();
 
-        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('network-exit-node-view')),
+          findsOneWidget,
+        );
         expect(find.text('Connecting…'), findsOneWidget);
         expect(
           find.byKey(const ValueKey('exit-option-tokyo-vps-loading')),
           findsOneWidget,
         );
 
-        // Complete successfully as direct-wan: sheet stays open showing result.
+        // Complete successfully as direct-wan: sub-view stays open showing result.
         state.value = (
           node: 'tokyo-vps',
           status: BrowserExitStatus.directWan,
@@ -363,10 +374,13 @@ void main() {
         pending!.complete(null);
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('network-exit-node-view')),
+          findsOneWidget,
+        );
         expect(find.text('Active · Direct WAN'), findsOneWidget);
 
-        // Tap frankfurt-01 and fail: sheet stays open with inline red error.
+        // Tap frankfurt-01 and fail: sub-view stays open with inline red error.
         await tester.tap(
           find.byKey(const ValueKey('exit-option-frankfurt-01')),
         );
@@ -374,11 +388,25 @@ void main() {
         pending!.complete('exit handshake timed out');
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('network-exit-node-view')),
+          findsOneWidget,
+        );
         final errFinder = find.text('exit handshake timed out');
         expect(errFinder, findsOneWidget);
         expect(
           tester.widget<Text>(errFinder).style?.color,
+          _darkTheme().colorScheme.error,
+        );
+
+        // Returning to main view surfaces the exit error on the Exit node row.
+        await tester.tap(find.byKey(const ValueKey('network-exit-node-back')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        final mainErrFinder = find.text('exit handshake timed out');
+        expect(mainErrFinder, findsOneWidget);
+        expect(
+          tester.widget<Text>(mainErrFinder).style?.color,
           _darkTheme().colorScheme.error,
         );
       },
@@ -439,13 +467,27 @@ void main() {
         await tester.tap(find.text('Open Network'));
         await tester.pumpAndSettle();
 
+        expect(find.text('tokyo-vps · Direct WAN'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
+        await tester.pumpAndSettle();
+
         expect(find.text('Active · Direct WAN'), findsOneWidget);
 
         await tester.tap(find.byKey(const ValueKey('exit-option-direct')));
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('network-exit-node-view')),
+          findsOneWidget,
+        );
         expect(find.text('Active · Direct WAN'), findsNothing);
+
+        await tester.tap(find.byKey(const ValueKey('network-exit-node-back')));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(find.text('Direct (Off)'), findsOneWidget);
         expect(
           find.text('Active · Direct'),
           findsOneWidget,
@@ -475,6 +517,201 @@ void main() {
         );
 
         expect(find.text('Connecting…'), findsOneWidget);
+      },
+    );
+  });
+
+  group('NetworkSheet main hub & Exit node sub-view', () {
+    testWidgets(
+      'renders compact Network hub with System VPN and live Exit node summary without room nodes inline',
+      (tester) async {
+        final state =
+            ValueNotifier<({String? node, BrowserExitStatus status})>((
+              node: null,
+              status: BrowserExitStatus.off,
+            ));
+        addTearDown(state.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            home: Scaffold(
+              body: ListenableBuilder(
+                listenable: state,
+                builder: (context, _) => NetworkSheet(
+                  state: NetworkSheetStateData(
+                    nodes: _sampleNodes,
+                    selectedNodeName: state.value.node,
+                    status: state.value.status,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        expect(find.text('Network'), findsOneWidget);
+        expect(find.text('VPN and exit routing'), findsOneWidget);
+        expect(find.byKey(const ValueKey('exit-vpn-mode-row')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('network-exit-node-row')),
+          findsOneWidget,
+        );
+        expect(find.text('Direct (Off)'), findsOneWidget);
+        // Room nodes are NOT rendered inline on the main view.
+        expect(find.byKey(const ValueKey('exit-option-tokyo-vps')), findsNothing);
+        expect(find.byKey(const ValueKey('exit-option-direct')), findsNothing);
+
+        // Live state: Direct WAN
+        state.value = (
+          node: 'tokyo-vps',
+          status: BrowserExitStatus.directWan,
+        );
+        await tester.pump();
+        expect(find.text('tokyo-vps · Direct WAN'), findsOneWidget);
+
+        // Live state: Direct
+        state.value = (
+          node: 'tokyo-vps',
+          status: BrowserExitStatus.direct,
+        );
+        await tester.pump();
+        expect(find.text('tokyo-vps · Direct'), findsOneWidget);
+
+        // Live state: Connecting… with spinner
+        state.value = (
+          node: 'tokyo-vps',
+          status: BrowserExitStatus.connecting,
+        );
+        await tester.pump();
+        expect(find.text('tokyo-vps · Connecting…'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('network-exit-node-loading')),
+          findsOneWidget,
+        );
+
+        // Live state: UDP blocked in error color
+        state.value = (
+          node: 'tokyo-vps',
+          status: BrowserExitStatus.udpBlocked,
+        );
+        await tester.pump();
+        final udpBlockedFinder = find.text('tokyo-vps · UDP blocked');
+        expect(udpBlockedFinder, findsOneWidget);
+        expect(
+          tester.widget<Text>(udpBlockedFinder).style?.color,
+          _darkTheme().colorScheme.error,
+        );
+
+        // Live state: selected node with status off
+        state.value = (
+          node: 'tokyo-vps',
+          status: BrowserExitStatus.off,
+        );
+        await tester.pump();
+        expect(find.text('tokyo-vps'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'switches in-sheet to Exit node sub-view without pushing a modal route, selects node or Direct, and returns via back header',
+      (tester) async {
+        final state =
+            ValueNotifier<({String? node, BrowserExitStatus status})>((
+              node: null,
+              status: BrowserExitStatus.off,
+            ));
+        addTearDown(state.dispose);
+
+        var pushedRoutes = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            navigatorObservers: [_CountingObserver(() => pushedRoutes += 1)],
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      NetworkSheetStateData buildState() =>
+                          NetworkSheetStateData(
+                            nodes: _sampleNodes,
+                            selectedNodeName: state.value.node,
+                            status: state.value.status,
+                          );
+                      unawaited(
+                        showNetworkSheet(
+                          context,
+                          state: buildState(),
+                          refreshListenable: state,
+                          readState: buildState,
+                          callbacks: NetworkSheetCallbacks(
+                            onSelectExitNode: (nodeName) async {
+                              state.value = (
+                                node: nodeName,
+                                status: nodeName == null
+                                    ? BrowserExitStatus.off
+                                    : BrowserExitStatus.directWan,
+                              );
+                              return null;
+                            },
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('Open Network'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final initialRoutes = pushedRoutes;
+        await tester.tap(find.text('Open Network'));
+        await tester.pumpAndSettle();
+        expect(pushedRoutes, initialRoutes + 1);
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+
+        // Tap Exit node row -> switches in-sheet without pushing a route.
+        await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
+        await tester.pumpAndSettle();
+
+        expect(pushedRoutes, initialRoutes + 1);
+        expect(
+          find.byKey(const ValueKey('network-exit-node-view')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('network-exit-node-back')),
+          findsOneWidget,
+        );
+
+        // Select tokyo-vps in-place, then return to main view.
+        await tester.tap(find.byKey(const ValueKey('exit-option-tokyo-vps')));
+        await tester.pumpAndSettle();
+        expect(find.text('Active · Direct WAN'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('network-exit-node-back')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('network-exit-node-view')),
+          findsNothing,
+        );
+        expect(find.text('tokyo-vps · Direct WAN'), findsOneWidget);
+
+        // Re-enter Exit node sub-view, switch to Direct (Off), and return.
+        await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('exit-option-direct')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('network-exit-node-back')));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(find.text('Direct (Off)'), findsOneWidget);
       },
     );
   });

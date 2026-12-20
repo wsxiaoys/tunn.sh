@@ -6,6 +6,209 @@ TextStyle? _networkRowTitleStyle(ThemeData theme) =>
       fontWeight: FontWeight.w500,
     );
 
+class _NetworkSubViewBackButton extends StatelessWidget {
+  const _NetworkSubViewBackButton({
+    required this.buttonKey,
+    required this.onBack,
+  });
+
+  final Key buttonKey;
+  final VoidCallback onBack;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        TunnSpace.sm,
+        0,
+        TunnSpace.lg,
+        TunnSpace.xs,
+      ),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: TextButton.icon(
+          key: buttonKey,
+          onPressed: onBack,
+          icon: const Icon(Icons.chevron_left_rounded, size: 20),
+          label: const Text('Network'),
+          style: TextButton.styleFrom(
+            foregroundColor: scheme.primary,
+            padding: const EdgeInsets.symmetric(
+              horizontal: TunnSpace.sm,
+              vertical: TunnSpace.xs,
+            ),
+            visualDensity: VisualDensity.compact,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ExitNodeRow extends StatelessWidget {
+  const _ExitNodeRow({
+    required this.selectedNodeName,
+    required this.status,
+    required this.directSelected,
+    required this.selectingExit,
+    required this.pendingExitNodeName,
+    required this.exitError,
+    required this.onTap,
+  });
+
+  final String? selectedNodeName;
+  final BrowserExitStatus status;
+  final bool directSelected;
+  final bool selectingExit;
+  final String? pendingExitNodeName;
+  final String? exitError;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final rowTitle = _networkRowTitleStyle(theme);
+
+    final isConnecting =
+        selectingExit ||
+        (!directSelected && status == BrowserExitStatus.connecting);
+    final isDisconnecting = selectingExit && pendingExitNodeName == null;
+    final hasError = !isConnecting && exitError != null;
+    final isUdpBlocked =
+        !isConnecting && !directSelected && status == BrowserExitStatus.udpBlocked;
+
+    final String subtitleText;
+    if (isConnecting) {
+      if (isDisconnecting) {
+        subtitleText = 'Disconnecting…';
+      } else {
+        final rawName = selectingExit ? pendingExitNodeName : selectedNodeName;
+        final name = rawName?.trim();
+        subtitleText = (name != null && name.isNotEmpty)
+            ? '$name · Connecting…'
+            : 'Connecting…';
+      }
+    } else if (hasError) {
+      subtitleText = exitError!;
+    } else if (directSelected) {
+      subtitleText = 'Direct (Off)';
+    } else {
+      final node = selectedNodeName!;
+      subtitleText = switch (status) {
+        BrowserExitStatus.direct => '$node · Direct',
+        BrowserExitStatus.directWan => '$node · Direct WAN',
+        BrowserExitStatus.udpBlocked => '$node · UDP blocked',
+        BrowserExitStatus.off => node,
+        BrowserExitStatus.connecting => '$node · Connecting…',
+      };
+    }
+
+    final subtitleColor = (hasError || isUdpBlocked)
+        ? scheme.error
+        : scheme.onSurfaceVariant;
+
+    return ListTile(
+      key: const ValueKey('network-exit-node-row'),
+      minTileHeight: tunnRowMinHeight,
+      contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
+      horizontalTitleGap: TunnSpace.md,
+      leading: TunnIconWell.icon(Icons.outbound_rounded),
+      title: Text(
+        'Exit node',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: rowTitle,
+      ),
+      subtitle: Text(
+        subtitleText,
+        maxLines: hasError ? 2 : 1,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.bodySmall?.copyWith(color: subtitleColor),
+      ),
+      trailing: isConnecting
+          ? SizedBox.square(
+              key: const ValueKey('network-exit-node-loading'),
+              dimension: 18,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: scheme.primary.withValues(alpha: 0.85),
+              ),
+            )
+          : Icon(
+              Icons.chevron_right_rounded,
+              color: scheme.onSurfaceVariant,
+            ),
+      onTap: onTap,
+    );
+  }
+}
+
+class _ExitNodeSubView extends StatelessWidget {
+  const _ExitNodeSubView({
+    required this.nodes,
+    required this.selectedNodeName,
+    required this.status,
+    required this.vpnModeEnabled,
+    required this.directSelected,
+    required this.isNetworkBusy,
+    required this.selectingExit,
+    required this.pendingExitNodeName,
+    required this.failedExitNodeName,
+    required this.exitError,
+    required this.onBack,
+    required this.onSelectExit,
+    super.key,
+  });
+
+  final List<RoomNode> nodes;
+  final String? selectedNodeName;
+  final BrowserExitStatus status;
+  final bool vpnModeEnabled;
+  final bool directSelected;
+  final bool isNetworkBusy;
+  final bool selectingExit;
+  final String? pendingExitNodeName;
+  final String? failedExitNodeName;
+  final String? exitError;
+  final VoidCallback onBack;
+  final ValueChanged<String?> onSelectExit;
+
+  @override
+  Widget build(BuildContext context) {
+    return BrowserSheetBody(
+      scrollable: true,
+      children: [
+        _NetworkSubViewBackButton(
+          buttonKey: const ValueKey('network-exit-node-back'),
+          onBack: onBack,
+        ),
+        BrowserSheetHeader(
+          leading: TunnIconWell.icon(Icons.outbound_rounded),
+          title: 'Exit node',
+          subtitle: vpnModeEnabled
+              ? 'Route device traffic through a room node'
+              : 'Route public sites through a room node',
+        ),
+        _ExitNodePickerSection(
+          nodes: nodes,
+          selectedNodeName: selectedNodeName,
+          status: status,
+          directSelected: directSelected,
+          isNetworkBusy: isNetworkBusy,
+          selectingExit: selectingExit,
+          pendingExitNodeName: pendingExitNodeName,
+          failedExitNodeName: failedExitNodeName,
+          exitError: exitError,
+          onSelectExit: onSelectExit,
+        ),
+      ],
+    );
+  }
+}
+
 class _ExitNodePickerSection extends StatelessWidget {
   const _ExitNodePickerSection({
     required this.nodes,
@@ -501,31 +704,9 @@ class _HostRewriteSubView extends StatelessWidget {
     return BrowserSheetBody(
       scrollable: true,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-            TunnSpace.sm,
-            0,
-            TunnSpace.lg,
-            TunnSpace.xs,
-          ),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: TextButton.icon(
-              key: const ValueKey('network-host-rewrite-back'),
-              onPressed: onBack,
-              icon: const Icon(Icons.chevron_left_rounded, size: 20),
-              label: const Text('Network'),
-              style: TextButton.styleFrom(
-                foregroundColor: scheme.primary,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: TunnSpace.sm,
-                  vertical: TunnSpace.xs,
-                ),
-                visualDensity: VisualDensity.compact,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-            ),
-          ),
+        _NetworkSubViewBackButton(
+          buttonKey: const ValueKey('network-host-rewrite-back'),
+          onBack: onBack,
         ),
         BrowserSheetHeader(
           leading: TunnIconWell.icon(Icons.swap_horiz_rounded),
