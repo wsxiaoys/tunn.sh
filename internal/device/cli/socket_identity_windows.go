@@ -12,8 +12,9 @@ import (
 // socketIdentity captures an eager, handle-based file identity snapshot on
 // Windows. Using GetFileInformationByHandle avoids os.SameFile's lazy path
 // re-open (which is fooled by delete+recreate at the same path for AF_UNIX
-// regular files on Windows 10 1903+), and including CreationTime prevents
-// NTFS file-index recycling from aliasing a replaced socket.
+// regular files on Windows 10 1903+). The 64-bit file index's high bits carry
+// the NTFS sequence number, so an immediately reused MFT record still yields a
+// distinct identity; CreationTime is carried as an additional identity field.
 type socketIdentity struct {
 	vol     uint32
 	idx     uint64
