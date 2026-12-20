@@ -48,6 +48,10 @@ type Config struct {
 	MaxInbuf int
 	// GraceTTL is how long a detached session is kept before it is reaped.
 	GraceTTL time.Duration
+	// PreAuthGraceTTL bounds how long a detached session with no attached owner
+	// (i.e. before inner SSH authentication completes) is kept before it is
+	// reaped. The effective pre-auth grace is min(GraceTTL, PreAuthGraceTTL).
+	PreAuthGraceTTL time.Duration
 	// MaxSessions caps active+detached sessions in a Manager.
 	MaxSessions int
 	// MaxPendingHandshakes caps concurrent REATTACH handshakes.
@@ -142,6 +146,10 @@ const DefaultMaxInbuf = 4 << 20 // 4 MiB
 // DefaultGraceTTL is how long a detached session survives awaiting a reattach.
 const DefaultGraceTTL = 15 * time.Minute
 
+// DefaultPreAuthGraceTTL bounds how long a detached session without an
+// attached owner (pre-SSH authentication) survives before being reaped.
+const DefaultPreAuthGraceTTL = 5 * time.Second
+
 // maxPendingPings caps the FIFO of in-flight PING send timestamps so a
 // pathological peer that never replies cannot grow the slice without bound.
 const maxPendingPings = 16
@@ -154,6 +162,7 @@ func ClientDefaults() Config {
 		DisconnectBuf:        DefaultClientDisconnectBuf,
 		MaxInbuf:             DefaultMaxInbuf,
 		GraceTTL:             DefaultGraceTTL,
+		PreAuthGraceTTL:      DefaultPreAuthGraceTTL,
 		MaxSessions:          64,
 		MaxPendingHandshakes: 32,
 		HandshakeTimeout:     10 * time.Second,
@@ -195,6 +204,9 @@ func (c Config) merge(d Config) Config {
 	}
 	if c.GraceTTL <= 0 {
 		c.GraceTTL = d.GraceTTL
+	}
+	if c.PreAuthGraceTTL <= 0 {
+		c.PreAuthGraceTTL = d.PreAuthGraceTTL
 	}
 	if c.MaxSessions <= 0 {
 		c.MaxSessions = d.MaxSessions

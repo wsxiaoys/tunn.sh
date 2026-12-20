@@ -165,7 +165,11 @@ func (m *Manager) reapLoop() {
 			m.mu.Lock()
 			for _, s := range m.sessions {
 				s.mu.Lock()
-				bad := !s.closed && !s.connected && !s.detachedAt.IsZero() && now.Sub(s.detachedAt) > m.cfg.GraceTTL
+				grace := m.cfg.GraceTTL
+				if s.owner == "" {
+					grace = min(m.cfg.GraceTTL, m.cfg.PreAuthGraceTTL)
+				}
+				bad := !s.closed && !s.connected && !s.detachedAt.IsZero() && now.Sub(s.detachedAt) > grace
 				s.mu.Unlock()
 				if bad {
 					expired = append(expired, s)

@@ -208,6 +208,122 @@ func TestGraceTTLExpiry(t *testing.T) {
 	})
 }
 
+// TestPreAuthGraceTTLExpiry verifies that a detached session without an
+// attached owner (pre-SSH authentication) is reaped after PreAuthGraceTTL
+// rather than holding a slot for the full 15m GraceTTL, while an authenticated
+// session (owner attached) survives past the pre-auth window and reattaches.
+func TestPreAuthGraceTTLExpiry(t *testing.T) {
+	t.Run("unauthenticated_reaped_and_slot_reusable", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			scfg := ServerDefaults()
+			scfg.MaxSessions = 1
+			scfg.ReapInterval = 100 * time.Millisecond
+
+			ccfg := ClientDefaults()
+			ccfg.GraceTTL = time.Hour
+
+			h, cl1, sc1, cancel1 := connect(t, scfg, ccfg)
+			if got := h.m.SessionCount(); got != 1 {
+				t.Fatalf("SessionCount after connect = %d, want 1", got)
+			}
+
+			// Transport drops before AttachOwner is ever called.
+			h.setOffline(true)
+			h.cut()
+			synctest.Wait()
+
+			// Advance virtual time just past DefaultPreAuthGraceTTL (5s),
+			// far sooner than DefaultGraceTTL (15m).
+			time.Sleep(DefaultPreAuthGraceTTL + 500*time.Millisecond)
+			synctest.Wait()
+
+			if got := h.m.SessionCount(); got != 0 {
+				t.Fatalf("SessionCount after pre-auth grace = %d, want 0", got)
+			}
+			_ = sc1.SetReadDeadline(time.Now().Add(time.Second))
+			var buf [16]byte
+			_, err := sc1.Read(buf[:])
+			if !errors.Is(err, ErrGraceExpired) {
+				t.Fatalf("read on reaped pre-auth session = %v, want ErrGraceExpired", err)
+			}
+
+			cancel1()
+			_ = cl1.Close()
+
+			// The single MaxSessions=1 slot is now free for a new session.
+			h.setOffline(false)
+			cl2, err := NewClient(h.dial, ccfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx2, cancel2 := context.WithCancel(context.Background())
+			go cl2.Run(ctx2)
+			t.Cleanup(func() {
+				cancel2()
+				_ = cl2.Close()
+			})
+			select {
+			case <-cl2.Ready():
+			case <-time.After(3 * time.Second):
+				t.Fatal("second client never became ready after pre-auth slot reap")
+			}
+			sc2 := h.serverConn(t, 3*time.Second)
+			if _, err := cl2.Conn().Write([]byte("fresh")); err != nil {
+				t.Fatalf("write on second session: %v", err)
+			}
+			if got := string(readN(t, sc2, len("fresh"))); got != "fresh" {
+				t.Fatalf("read on second session = %q, want %q", got, "fresh")
+			}
+		})
+	})
+
+	t.Run("authenticated_survives_past_pre_auth_window", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			scfg := ServerDefaults()
+			scfg.ReapInterval = 100 * time.Millisecond
+
+			ccfg := ClientDefaults()
+			ccfg.GraceTTL = time.Hour
+			ccfg.Backoff = []time.Duration{50 * time.Millisecond}
+
+			h, cl, sc, _ := connect(t, scfg, ccfg)
+			if !h.m.AttachOwner(sc.SID(), "ssh:SHA256:test-owner") {
+				t.Fatal("AttachOwner returned false")
+			}
+
+			h.setOffline(true)
+			h.cut()
+			synctest.Wait()
+
+			// Advance virtual time well past DefaultPreAuthGraceTTL (5s) while
+			// staying inside DefaultGraceTTL (15m).
+			time.Sleep(6 * DefaultPreAuthGraceTTL)
+			synctest.Wait()
+
+			if got := h.m.SessionCount(); got != 1 {
+				t.Fatalf("authenticated session reaped early: SessionCount = %d, want 1", got)
+			}
+			if !sc.s.isDetached() {
+				t.Fatalf("authenticated session not detached (closed=%v connected=%v)", sc.s.isClosed(), sc.s.isConnected())
+			}
+
+			// Bring the link back and confirm the session reattaches and flows.
+			h.setOffline(false)
+			if !waitFor(3*time.Second, func() bool {
+				return cl.Connected() && sc.s.isConnected()
+			}) {
+				t.Fatal("authenticated session did not reattach")
+			}
+			if _, err := cl.Conn().Write([]byte("resumed")); err != nil {
+				t.Fatalf("write after reattach: %v", err)
+			}
+			if got := string(readN(t, sc, len("resumed"))); got != "resumed" {
+				t.Fatalf("read after reattach = %q, want %q", got, "resumed")
+			}
+		})
+	})
+}
+
 // TestBidirectionalFullBacklogReplayNoDeadlock is a regression test for the
 // bidirectional full-backlog replay case (cf. EternalTerminal #861): during a
 // disconnect, BOTH client and server fill their outgoing replay buffers to

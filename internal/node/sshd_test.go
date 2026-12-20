@@ -87,6 +87,76 @@ func TestInnerAuth(t *testing.T) {
 	}
 }
 
+func TestSSHHandshakeTimeout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("silent_peer_closed_at_deadline", func(t *testing.T) {
+		t.Parallel()
+		srv := newInnerServer(hostKey(t), "")
+		srv.handshakeTimeout = 100 * time.Millisecond
+
+		clientConn, serverConn := net.Pipe()
+		defer clientConn.Close()
+
+		serveDone := make(chan struct{})
+		go func() {
+			defer close(serveDone)
+			srv.serveConn(serverConn)
+		}()
+
+		// Drain any server SSH banner without ever sending a client response.
+		peerClosed := make(chan error, 1)
+		go func() {
+			_, err := io.Copy(io.Discard, clientConn)
+			peerClosed <- err
+		}()
+
+		select {
+		case <-serveDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("serveConn did not close silent peer at handshakeTimeout")
+		}
+		select {
+		case err := <-peerClosed:
+			if err != nil {
+				t.Fatalf("peer read after server close: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("client side did not observe EOF after handshake timeout")
+		}
+	})
+
+	t.Run("successful_handshake_clears_deadline", func(t *testing.T) {
+		t.Parallel()
+		srv := newInnerServer(hostKey(t), "")
+		srv.handshakeTimeout = 150 * time.Millisecond
+		k := signer(t)
+		srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+
+		cl, err := dial(t, srv, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Wait past handshakeTimeout to prove the deadline was cleared on
+		// handshake completion and does not kill the live SSH session.
+		time.Sleep(250 * time.Millisecond)
+
+		ok, _, err := cl.SendRequest("keepalive@openssh.com", true, nil)
+		if err != nil || !ok {
+			t.Fatalf("keepalive after handshakeTimeout: ok=%v err=%v", ok, err)
+		}
+		s, err := cl.NewSession()
+		if err != nil {
+			t.Fatalf("NewSession after handshakeTimeout: %v", err)
+		}
+		out, err := s.Output("echo alive")
+		if err != nil || string(out) != "alive\n" {
+			t.Fatalf("exec after handshakeTimeout: %q %v", out, err)
+		}
+	})
+}
+
 // Global requests: the node acknowledges OpenSSH's "keepalive@openssh.com"
 // probe, so a strict client (x/crypto/ssh SendRequest, VS Code Remote-SSH,
 // paramiko) does not read the reply as "unsupported"; every other global
