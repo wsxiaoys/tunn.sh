@@ -53,7 +53,6 @@ const qaAllScenarios = <String>[
   'chaos',
 ];
 
-
 const _validTunnelRouteKinds = <String>{
   TunnelRouteKind.direct,
   TunnelRouteKind.directWan,
@@ -83,12 +82,10 @@ class QaEnv {
   final String outDir;
 
   /// Expected RTT for deadline math (`3s + 4*RTT`).
-  Duration get expectedRtt => netProfile == 'slow'
-      ? const Duration(milliseconds: 250)
-      : Duration.zero;
+  Duration get expectedRtt =>
+      netProfile == 'slow' ? const Duration(milliseconds: 250) : Duration.zero;
 
-  Duration get responseBudget =>
-      const Duration(seconds: 3) + expectedRtt * 4;
+  Duration get responseBudget => const Duration(seconds: 3) + expectedRtt * 4;
 
   static QaEnv? loadFromEnvironment() {
     final path = Platform.environment['TUNN_QA_ENV'];
@@ -237,7 +234,10 @@ String qaEchoMarker(String marker) {
 /// contains the contiguous marker.
 bool qaVtHasMarker(String screen, String marker) => screen.contains(marker);
 
-void qaAssertTerminalBufferSane(VtTerminal terminal, {required String context}) {
+void qaAssertTerminalBufferSane(
+  VtTerminal terminal, {
+  required String context,
+}) {
   expect(
     terminal.rows,
     greaterThan(0),
@@ -339,10 +339,7 @@ Future<Map<String, dynamic>> qaPostFaultJson(
   }
 }
 
-Future<Map<String, dynamic>> qaGetFaultJson(
-  String baseUrl,
-  String path,
-) async {
+Future<Map<String, dynamic>> qaGetFaultJson(String baseUrl, String path) async {
   final client = HttpClient();
   try {
     final normalizedBase = baseUrl.endsWith('/')
@@ -387,20 +384,18 @@ Future<void> qaBestEffortResetFaults(
   } catch (_) {}
   if (restoreSlowUdp) {
     try {
-      await qaPostFaultJson(
-        faultCtrlUrl,
-        '/udp/impair',
-        <String, Object?>{'delay_ms': 60, 'jitter_ms': 20, 'loss_pct': 0},
-      );
+      await qaPostFaultJson(faultCtrlUrl, '/udp/impair', <String, Object?>{
+        'delay_ms': 60,
+        'jitter_ms': 20,
+        'loss_pct': 0,
+      });
     } catch (_) {}
   }
   if (tcpProfile != null) {
     try {
-      await qaPostFaultJson(
-        faultCtrlUrl,
-        '/profile',
-        <String, Object?>{'profile': tcpProfile},
-      );
+      await qaPostFaultJson(faultCtrlUrl, '/profile', <String, Object?>{
+        'profile': tcpProfile,
+      });
     } catch (_) {}
   }
 }
@@ -432,11 +427,7 @@ class QaSessionHarness {
       log.log(
         'status',
         '[$scenario] ${_lastStatus.name} -> ${st.name}',
-        extra: {
-          'scenario': scenario,
-          'from': _lastStatus.name,
-          'to': st.name,
-        },
+        extra: {'scenario': scenario, 'from': _lastStatus.name, 'to': st.name},
       );
       if (_connectedOnce && st != TerminalConnectionStatus.connected) {
         disconnectCount += 1;
@@ -506,7 +497,7 @@ class QaSessionHarness {
     final session = TerminalSessionController(
       host: nodeHost,
       repository: repository,
-      statePollInterval: statePollInterval,
+      pollingPolicy: TerminalCtrlPollingPolicy.fixed(statePollInterval),
       // Disable silent auto-reconnect masking disconnects so any session drop
       // is observed immediately and cleanly.
       maxAutoReconnectAttempts: maxAutoReconnectAttempts,
@@ -541,7 +532,8 @@ class QaSessionHarness {
                 session.muxer.isNotEmpty &&
                 session.tabs.isNotEmpty),
         timeout: const Duration(seconds: 20),
-        description: '[$scenario] connected with live muxer state and initial tab',
+        description:
+            '[$scenario] connected with live muxer state and initial tab',
       );
       if (session.status == TerminalConnectionStatus.failed) {
         log.dumpVt('0_${scenario}_connect_failed', session.terminal);
@@ -662,7 +654,9 @@ Future<void> qaEchoAndWait(
   String? description,
 }) async {
   if ((timeout == null) == (deadline == null)) {
-    throw ArgumentError('qaEchoAndWait requires exactly one of timeout or deadline');
+    throw ArgumentError(
+      'qaEchoAndWait requires exactly one of timeout or deadline',
+    );
   }
   harness.session.sendText(qaEchoMarker(marker));
   bool predicate() =>
@@ -670,17 +664,9 @@ Future<void> qaEchoAndWait(
       qaVtHasMarker(activeScreenText(harness.session.terminal), marker);
   final desc = description ?? '$marker in vt';
   if (deadline != null) {
-    await qaWaitUntilDeadline(
-      predicate,
-      deadline: deadline,
-      description: desc,
-    );
+    await qaWaitUntilDeadline(predicate, deadline: deadline, description: desc);
   } else {
-    await qaWaitUntil(
-      predicate,
-      timeout: timeout!,
-      description: desc,
-    );
+    await qaWaitUntil(predicate, timeout: timeout!, description: desc);
   }
 }
 
@@ -761,7 +747,6 @@ Future<void> qaRunScenario(
     }
   }
 }
-
 
 void qaMain(
   Map<String, Future<void> Function(QaEnv env)> scenarios, {

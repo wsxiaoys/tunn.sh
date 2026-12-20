@@ -52,42 +52,48 @@ void main() {
       expect(controller.status, TerminalConnectionStatus.connected);
     });
 
-    test('a dead session reconnects silently without a banner or replay', () async {
-      final dead = FakeTerminalSession()..alive = false;
-      final fresh = FakeTerminalSession();
-      final repository = FakeTerminalRepository.counting(
-        (count) => count == 0 ? dead : fresh,
-      );
-      final controller = TerminalSessionController(
-        host: buildHost('resume-dead'),
-        repository: repository,
-      );
-      addTearDown(controller.dispose);
+    test(
+      'a dead session reconnects silently without a banner or replay',
+      () async {
+        final dead = FakeTerminalSession()..alive = false;
+        final fresh = FakeTerminalSession();
+        final repository = FakeTerminalRepository.counting(
+          (count) => count == 0 ? dead : fresh,
+        );
+        final controller = TerminalSessionController(
+          host: buildHost('resume-dead'),
+          repository: repository,
+        );
+        addTearDown(controller.dispose);
 
-      await controller.connect();
-      expect(controller.status, TerminalConnectionStatus.connected);
-      expect(repository.connectCount, 1);
+        await controller.connect();
+        expect(controller.status, TerminalConnectionStatus.connected);
+        expect(repository.connectCount, 1);
 
-      // A sentinel written into the on-screen buffer must survive the silent
-      // reconnect: connect() must not clear the buffer on a silent reconnect.
-      controller.writeTerminal('SENTINEL-BUFFER\r\n');
-      final bannersBefore = _countOccurrences(
-        _terminalText(controller.terminal),
-        'Connecting to',
-      );
-      expect(_terminalText(controller.terminal), contains('SENTINEL-BUFFER'));
+        // A sentinel written into the on-screen buffer must survive the silent
+        // reconnect: connect() must not clear the buffer on a silent reconnect.
+        controller.writeTerminal('SENTINEL-BUFFER\r\n');
+        final bannersBefore = _countOccurrences(
+          _terminalText(controller.terminal),
+          'Connecting to',
+        );
+        expect(_terminalText(controller.terminal), contains('SENTINEL-BUFFER'));
 
-      await controller.handleAppResumed();
+        await controller.handleAppResumed();
 
-      expect(repository.connectCount, 2);
-      expect(fresh.sent, isEmpty);
-      expect(controller.status, TerminalConnectionStatus.connected);
-      expect(_terminalText(controller.terminal), contains('SENTINEL-BUFFER'));
-      expect(
-        _countOccurrences(_terminalText(controller.terminal), 'Connecting to'),
-        bannersBefore,
-      );
-    });
+        expect(repository.connectCount, 2);
+        expect(fresh.sent, isEmpty);
+        expect(controller.status, TerminalConnectionStatus.connected);
+        expect(_terminalText(controller.terminal), contains('SENTINEL-BUFFER'));
+        expect(
+          _countOccurrences(
+            _terminalText(controller.terminal),
+            'Connecting to',
+          ),
+          bannersBefore,
+        );
+      },
+    );
 
     test(
       'unexpected session drop auto-reconnects silently with backoff',
@@ -167,30 +173,33 @@ void main() {
       },
     );
 
-    test('handleAppResumed recovers a failed session with null _session', () async {
-      final recovered = FakeTerminalSession();
-      var attempts = 0;
-      final repository = FakeTerminalRepository.counting((_) {
-        attempts += 1;
-        if (attempts == 1) {
-          throw Exception('offline on initial connect');
-        }
-        return recovered;
-      });
-      final controller = TerminalSessionController(
-        host: buildHost('resume-after-fail'),
-        repository: repository,
-      );
-      addTearDown(controller.dispose);
+    test(
+      'handleAppResumed recovers a failed session with null _session',
+      () async {
+        final recovered = FakeTerminalSession();
+        var attempts = 0;
+        final repository = FakeTerminalRepository.counting((_) {
+          attempts += 1;
+          if (attempts == 1) {
+            throw Exception('offline on initial connect');
+          }
+          return recovered;
+        });
+        final controller = TerminalSessionController(
+          host: buildHost('resume-after-fail'),
+          repository: repository,
+        );
+        addTearDown(controller.dispose);
 
-      await controller.connect();
-      expect(controller.status, TerminalConnectionStatus.failed);
+        await controller.connect();
+        expect(controller.status, TerminalConnectionStatus.failed);
 
-      await controller.handleAppResumed();
+        await controller.handleAppResumed();
 
-      expect(attempts, 2);
-      expect(controller.status, TerminalConnectionStatus.connected);
-    });
+        expect(attempts, 2);
+        expect(controller.status, TerminalConnectionStatus.connected);
+      },
+    );
 
     test('auto-reconnect stops after maxAutoReconnectAttempts', () async {
       final fake = FakeAsync();
@@ -297,25 +306,28 @@ void main() {
       expect(controller.status, TerminalConnectionStatus.connected);
     });
 
-    test('isReconnecting is true while an automatic retry is pending', () async {
-      final first = FakeTerminalSession();
-      final repository = FakeTerminalRepository.counting(
-        (count) => count == 0 ? first : FakeTerminalSession(),
-      );
-      final controller = TerminalSessionController(
-        host: buildHost('pending'),
-        repository: repository,
-        reconnectInitialDelay: const Duration(milliseconds: 40),
-      );
-      addTearDown(controller.dispose);
+    test(
+      'isReconnecting is true while an automatic retry is pending',
+      () async {
+        final first = FakeTerminalSession();
+        final repository = FakeTerminalRepository.counting(
+          (count) => count == 0 ? first : FakeTerminalSession(),
+        );
+        final controller = TerminalSessionController(
+          host: buildHost('pending'),
+          repository: repository,
+          reconnectInitialDelay: const Duration(milliseconds: 40),
+        );
+        addTearDown(controller.dispose);
 
-      await controller.connect();
-      await first.close();
-      await Future<void>.delayed(Duration.zero);
+        await controller.connect();
+        await first.close();
+        await Future<void>.delayed(Duration.zero);
 
-      expect(controller.status, TerminalConnectionStatus.disconnected);
-      expect(controller.isReconnecting, isTrue);
-    });
+        expect(controller.status, TerminalConnectionStatus.disconnected);
+        expect(controller.isReconnecting, isTrue);
+      },
+    );
 
     test('reconnect() tears down and connects again', () async {
       final sessions = <FakeTerminalSession>[];
@@ -571,7 +583,9 @@ void main() {
         // Old scrollback still intact after control-only prefix.
         _expectReplayOnce(controller);
 
-        sessions[1].emitStdout('${_rexProtoAttachReset.substring(splitAt)}$replay');
+        sessions[1].emitStdout(
+          '${_rexProtoAttachReset.substring(splitAt)}$replay',
+        );
         await Future<void>.delayed(Duration.zero);
         _expectReplayOnce(controller, const [
           'LOGO-BANNER',
@@ -612,10 +626,7 @@ void main() {
         sessions[3].emitStdout('J\x1b[HALT-REPLAY-BODY');
         await Future<void>.delayed(Duration.zero);
         expect(controller.terminal.activeScreen, TerminalScreen.alternate);
-        expect(
-          _terminalText(controller.terminal),
-          contains('ALT-REPLAY-BODY'),
-        );
+        expect(_terminalText(controller.terminal), contains('ALT-REPLAY-BODY'));
 
         // Exiting alt-screen must reveal a cleared primary buffer and scrollback.
         sessions[3].emitStdout('\x1b[?1049l');
@@ -949,10 +960,7 @@ void main() {
           controller.terminal.isModeEnabled(TerminalMode.synchronizedOutput),
           isTrue,
         );
-        expect(
-          _terminalText(controller.terminal),
-          contains('ALT-SCREEN-TEXT'),
-        );
+        expect(_terminalText(controller.terminal), contains('ALT-SCREEN-TEXT'));
 
         // Non-silent manual reconnect must perform a full reset across both
         // buffers and all modes.
@@ -1003,12 +1011,12 @@ _createReconnectHarness<T extends SshTerminalSession>(
     snapshotAgents: snapshotAgents,
     reconnectInitialDelay: reconnectInitialDelay,
     reconnectMaxDelay: reconnectMaxDelay,
-    statePollInterval: disablePolling
-        ? const Duration(minutes: 5)
-        : const Duration(seconds: 3),
-    cpuWarmupDelay: disablePolling
-        ? const Duration(minutes: 5)
-        : const Duration(milliseconds: 1200),
+    pollingPolicy: disablePolling
+        ? const TerminalCtrlPollingPolicy.fixed(
+            Duration(minutes: 5),
+            cpuWarmupDelay: Duration(minutes: 5),
+          )
+        : const TerminalCtrlPollingPolicy(),
   );
   final controller = fake != null ? fake.run((_) => build()) : build();
   addTearDown(() {
@@ -1048,9 +1056,11 @@ String _terminalText(VtTerminal terminal) {
       final frame = vp.update();
       final actualOffset = vp.scrollbar.offset;
       final skip = offset - actualOffset;
-      for (var i = skip;
-          i < frame.viewportRows.length && lines.length < total;
-          i++) {
+      for (
+        var i = skip;
+        i < frame.viewportRows.length && lines.length < total;
+        i++
+      ) {
         lines.add(frame.viewportRows[i].text);
       }
       offset += page;

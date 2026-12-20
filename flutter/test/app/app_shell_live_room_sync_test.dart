@@ -60,8 +60,10 @@ void main() {
           port: 22,
         ),
         repository: FakeTerminalRepository.immediate(muxedSession),
-        statePollInterval: const Duration(hours: 1),
-        cpuWarmupDelay: const Duration(hours: 1),
+        pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+          Duration(hours: 1),
+          cpuWarmupDelay: Duration(hours: 1),
+        ),
       );
       final s2 = TerminalSessionController(
         host: const RoomTarget(
@@ -71,8 +73,10 @@ void main() {
           port: 22,
         ),
         repository: FakeTerminalRepository.immediate(emptyMuxedSession),
-        statePollInterval: const Duration(hours: 1),
-        cpuWarmupDelay: const Duration(hours: 1),
+        pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+          Duration(hours: 1),
+          cpuWarmupDelay: Duration(hours: 1),
+        ),
       );
       final s3 = TerminalSessionController(
         host: const RoomTarget(
@@ -82,8 +86,10 @@ void main() {
           port: 22,
         ),
         repository: FakeTerminalRepository.immediate(plainSession),
-        statePollInterval: const Duration(hours: 1),
-        cpuWarmupDelay: const Duration(hours: 1),
+        pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+          Duration(hours: 1),
+          cpuWarmupDelay: Duration(hours: 1),
+        ),
       );
       final disconnected = TerminalSessionController(
         host: const RoomTarget(

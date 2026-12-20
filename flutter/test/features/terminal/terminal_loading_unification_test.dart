@@ -62,13 +62,16 @@ void main() {
             ],
           ),
         );
-        final (:controller, workspace: _, themeController: _) =
-            await pumpTerminalPage(
-              tester,
-              session: session,
-              themeController: theme,
-              settleDuration: const Duration(milliseconds: 1600),
-            );
+        final (
+          :controller,
+          workspace: _,
+          themeController: _,
+        ) = await pumpTerminalPage(
+          tester,
+          session: session,
+          themeController: theme,
+          settleDuration: const Duration(milliseconds: 1600),
+        );
         final ctrl = controller;
 
         // Before switching, there is no floating banner over the terminal and
@@ -113,7 +116,9 @@ void main() {
         );
         expect(find.text('Reconnecting…'), findsOneWidget);
         expect(
-          find.text('Will switch to dev@workstation-a: ~ once the link returns.'),
+          find.text(
+            'Will switch to dev@workstation-a: ~ once the link returns.',
+          ),
           findsOneWidget,
         );
       },
@@ -128,20 +133,23 @@ void main() {
         var attempts = 0;
         late FakeTerminalSession first;
         final hangSecond = Completer<SshTerminalSession>();
-        final (:controller, workspace: _, themeController: _) =
-            await pumpTerminalPage(
-              tester,
-              repository: FakeTerminalRepository.callback((_, _, _) {
-                attempts += 1;
-                if (attempts == 1) {
-                  first = FakeTerminalSession();
-                  return Future.value(first);
-                }
-                return hangSecond.future;
-              }),
-              themeController: theme,
-              settleDuration: const Duration(milliseconds: 50),
-            );
+        final (
+          :controller,
+          workspace: _,
+          themeController: _,
+        ) = await pumpTerminalPage(
+          tester,
+          repository: FakeTerminalRepository.callback((_, _, _) {
+            attempts += 1;
+            if (attempts == 1) {
+              first = FakeTerminalSession();
+              return Future.value(first);
+            }
+            return hangSecond.future;
+          }),
+          themeController: theme,
+          settleDuration: const Duration(milliseconds: 50),
+        );
         final ctrl = controller;
 
         // Drop the live session via close() (completing session.done).
@@ -174,39 +182,38 @@ void main() {
       },
     );
 
-    testWidgets(
-      'Files sheet explains the link blocker when link is down',
-      (tester) async {
-        final theme = ThemeController(InMemoryThemePreferences());
-        await theme.load();
+    testWidgets('Files sheet explains the link blocker when link is down', (
+      tester,
+    ) async {
+      final theme = ThemeController(InMemoryThemePreferences());
+      await theme.load();
 
-        final route = ValueNotifier<TunnelRoute?>(
-          const TunnelRoute(
-            kind: TunnelRouteKind.relay,
-            rtt: Duration(milliseconds: 368),
-            link: TunnelLink.down,
-          ),
-        );
-        addTearDown(route.dispose);
-        final session = ControllableAuxSession(
-          route: route,
-          hangSftp: true,
-          state: const TermState(cwd: '/home/dev', muxer: 'herdr'),
-        );
-        await pumpTerminalPage(
-          tester,
-          session: session,
-          themeController: theme,
-          settleDuration: const Duration(milliseconds: 1600),
-        );
+      final route = ValueNotifier<TunnelRoute?>(
+        const TunnelRoute(
+          kind: TunnelRouteKind.relay,
+          rtt: Duration(milliseconds: 368),
+          link: TunnelLink.down,
+        ),
+      );
+      addTearDown(route.dispose);
+      final session = ControllableAuxSession(
+        route: route,
+        hangSftp: true,
+        state: const TermState(cwd: '/home/dev', muxer: 'herdr'),
+      );
+      await pumpTerminalPage(
+        tester,
+        session: session,
+        themeController: theme,
+        settleDuration: const Duration(milliseconds: 1600),
+      );
 
-        await tester.tap(find.byTooltip('Files'));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byTooltip('Files'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
 
-        expect(find.text('Waiting for link to reconnect…'), findsOneWidget);
-      },
-    );
+      expect(find.text('Waiting for link to reconnect…'), findsOneWidget);
+    });
 
     testWidgets(
       'cold connect tab switch shows Connecting copy, clears on failure, and does not drop overlay early',
@@ -215,17 +222,22 @@ void main() {
         await theme.load();
 
         final connectGate = Completer<SshTerminalSession>();
-        final (:controller, workspace: _, themeController: _) =
-            await pumpTerminalPage(
-              tester,
-              repository: FakeTerminalRepository.callback(
-                (_, _, _) => connectGate.future,
-              ),
-              themeController: theme,
-              beforePump: (workspace) => workspace.activeSession!
-                  .beginTabSwitch('t2', title: 'deploy-job'),
-              settleDuration: const Duration(milliseconds: 50),
-            );
+        final (
+          :controller,
+          workspace: _,
+          themeController: _,
+        ) = await pumpTerminalPage(
+          tester,
+          repository: FakeTerminalRepository.callback(
+            (_, _, _) => connectGate.future,
+          ),
+          themeController: theme,
+          beforePump: (workspace) => workspace.activeSession!.beginTabSwitch(
+            't2',
+            title: 'deploy-job',
+          ),
+          settleDuration: const Duration(milliseconds: 50),
+        );
         final ctrl = controller;
 
         expect(find.text('Connecting to deploy-job…'), findsOneWidget);
@@ -248,7 +260,9 @@ void main() {
         addTearDown(tester.view.reset);
 
         final connectGate = Completer<SshTerminalSession>();
-        final repo = FakeTerminalRepository.callback((_, _, _) => connectGate.future);
+        final repo = FakeTerminalRepository.callback(
+          (_, _, _) => connectGate.future,
+        );
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
         final roomController = RoomController(
@@ -446,8 +460,10 @@ void main() {
         final ctrl = TerminalSessionController(
           host: buildHost('workstation-a'),
           repository: FakeTerminalRepository.immediate(session),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
         );
         addTearDown(ctrl.dispose);
         await ctrl.connect();
@@ -525,8 +541,10 @@ void main() {
         final ctrl = TerminalSessionController(
           host: buildHost('workstation-a'),
           repository: FakeTerminalRepository.immediate(session),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
         );
         addTearDown(ctrl.dispose);
         await ctrl.connect();
@@ -620,7 +638,10 @@ void main() {
         );
         await tester.pump();
 
-        expect(find.byKey(const ValueKey('terminal-diff-loading')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('terminal-diff-loading')),
+          findsOneWidget,
+        );
         expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
         expect(find.byType(CircularProgressIndicator), findsOneWidget);
         expect(find.text('Waiting for link to reconnect…'), findsOneWidget);

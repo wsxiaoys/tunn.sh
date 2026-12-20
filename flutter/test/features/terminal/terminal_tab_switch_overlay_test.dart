@@ -43,8 +43,10 @@ ControllableAuxSession _switchableSession({required TermState state}) =>
   final controller = TerminalSessionController(
     host: buildHost('box'),
     repository: repository ?? FakeTerminalRepository.immediate(session),
-    statePollInterval: const Duration(hours: 1),
-    cpuWarmupDelay: const Duration(hours: 1),
+    pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+      Duration(hours: 1),
+      cpuWarmupDelay: Duration(hours: 1),
+    ),
     switchRedrawGrace: switchRedrawGrace ?? const Duration(milliseconds: 200),
     switchResetGrace: switchResetGrace ?? const Duration(milliseconds: 2500),
     snapshotAgents: snapshotAgents,
@@ -110,54 +112,57 @@ void main() {
   }
 
   group('TerminalSessionController tab-switch state', () {
-    test('holds switching state until selectTab completes and stdout redraws', () async {
-      final (session, controller) = await _connectSwitchController(
-        state: const TermState(
-          cwd: '/repo/tab1',
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'api', active: true),
-            TerminalTab(id: 'tab3', title: 'deploy'),
-          ],
-        ),
-      );
-      expect(controller.activeTab?.id, 'tab1');
-      expect(controller.isSwitchingTab, isFalse);
+    test(
+      'holds switching state until selectTab completes and stdout redraws',
+      () async {
+        final (session, controller) = await _connectSwitchController(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'api', active: true),
+              TerminalTab(id: 'tab3', title: 'deploy'),
+            ],
+          ),
+        );
+        expect(controller.activeTab?.id, 'tab1');
+        expect(controller.isSwitchingTab, isFalse);
 
-      session.holdTabActions = true;
-      final done = controller.selectTab('tab3');
+        session.holdTabActions = true;
+        final done = controller.selectTab('tab3');
 
-      expect(controller.isSwitchingTab, isTrue);
-      expect(controller.switchingTabId, 'tab3');
-      expect(controller.switchingTabTitle, 'deploy');
+        expect(controller.isSwitchingTab, isTrue);
+        expect(controller.switchingTabId, 'tab3');
+        expect(controller.switchingTabTitle, 'deploy');
 
-      // Even if tab1 emits output while selectTab is still in flight, the
-      // scrim stays up until selectTab returns AND the new tab redraws.
-      session.emitStdout('stale output from tab1\r\n');
-      await pumpEventQueue();
-      expect(controller.isSwitchingTab, isTrue);
+        // Even if tab1 emits output while selectTab is still in flight, the
+        // scrim stays up until selectTab returns AND the new tab redraws.
+        session.emitStdout('stale output from tab1\r\n');
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isTrue);
 
-      session.releaseNextTabAction(
-        overrideState: const TermState(
-          cwd: '/repo/tab3',
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'api'),
-            TerminalTab(id: 'tab3', title: 'deploy', active: true),
-          ],
-        ),
-      );
-      expect(await done, isTrue);
+        session.releaseNextTabAction(
+          overrideState: const TermState(
+            cwd: '/repo/tab3',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'api'),
+              TerminalTab(id: 'tab3', title: 'deploy', active: true),
+            ],
+          ),
+        );
+        expect(await done, isTrue);
 
-      // Still awaiting tab3's redraw bytes right after tabAction returns.
-      expect(controller.isSwitchingTab, isTrue);
+        // Still awaiting tab3's redraw bytes right after tabAction returns.
+        expect(controller.isSwitchingTab, isTrue);
 
-      // First stdout chunk after tabAction lifts the scrim immediately.
-      session.emitStdout('\x1b[2Jtab3 screen ready\r\n');
-      await pumpEventQueue();
-      expect(controller.isSwitchingTab, isFalse);
-      expect(controller.switchingTabTitle, isNull);
-    });
+        // First stdout chunk after tabAction lifts the scrim immediately.
+        session.emitStdout('\x1b[2Jtab3 screen ready\r\n');
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isFalse);
+        expect(controller.switchingTabTitle, isNull);
+      },
+    );
 
     test('clears switching state after switchRedrawGrace for a quiet tab', () {
       fakeAsync((async) {
@@ -194,273 +199,300 @@ void main() {
       });
     });
 
-    test('clears switching state immediately when selectTab is refused', () async {
-      final (session, controller) = await _connectSwitchController(
-        state: const TermState(
-          cwd: '/repo/tab1',
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'api', active: true),
-            TerminalTab(id: 'tab3', title: 'deploy'),
-          ],
-        ),
-      );
+    test(
+      'clears switching state immediately when selectTab is refused',
+      () async {
+        final (session, controller) = await _connectSwitchController(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'api', active: true),
+              TerminalTab(id: 'tab3', title: 'deploy'),
+            ],
+          ),
+        );
 
-      session.refuseTabActions = true;
-      expect(await controller.selectTab('tab3'), isFalse);
-      expect(controller.isSwitchingTab, isFalse);
-    });
+        session.refuseTabActions = true;
+        expect(await controller.selectTab('tab3'), isFalse);
+        expect(controller.isSwitchingTab, isFalse);
+      },
+    );
 
-    test('rapid double switch keeps scrim until the final switch finishes', () async {
-      final (session, controller) = await _connectSwitchController(
-        state: const TermState(
-          cwd: '/repo/tab1',
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'one', active: true),
-            TerminalTab(id: 'tab2', title: 'two'),
-            TerminalTab(id: 'tab3', title: 'three'),
-          ],
-        ),
-      );
+    test(
+      'rapid double switch keeps scrim until the final switch finishes',
+      () async {
+        final (session, controller) = await _connectSwitchController(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one', active: true),
+              TerminalTab(id: 'tab2', title: 'two'),
+              TerminalTab(id: 'tab3', title: 'three'),
+            ],
+          ),
+        );
 
-      session.holdTabActions = true;
-      final first = controller.selectTab('tab2');
-      final second = controller.selectTab('tab3');
-      expect(controller.switchingTabId, 'tab3');
-      expect(controller.switchingTabTitle, 'three');
+        session.holdTabActions = true;
+        final first = controller.selectTab('tab2');
+        final second = controller.selectTab('tab3');
+        expect(controller.switchingTabId, 'tab3');
+        expect(controller.switchingTabTitle, 'three');
 
-      // First reply lands: second switch is still in flight, so scrim stays up
-      // and stdout does not prematurely clear it.
-      session.releaseNextTabAction(
-        overrideState: const TermState(
-          cwd: '/repo/tab2',
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'one'),
-            TerminalTab(id: 'tab2', title: 'two', active: true),
-            TerminalTab(id: 'tab3', title: 'three'),
-          ],
-        ),
-      );
-      expect(await first, isTrue);
-      session.emitStdout('tab2 frame\r\n');
-      await pumpEventQueue();
-      expect(controller.isSwitchingTab, isTrue);
-      expect(controller.switchingTabId, 'tab3');
+        // First reply lands: second switch is still in flight, so scrim stays up
+        // and stdout does not prematurely clear it.
+        session.releaseNextTabAction(
+          overrideState: const TermState(
+            cwd: '/repo/tab2',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one'),
+              TerminalTab(id: 'tab2', title: 'two', active: true),
+              TerminalTab(id: 'tab3', title: 'three'),
+            ],
+          ),
+        );
+        expect(await first, isTrue);
+        session.emitStdout('tab2 frame\r\n');
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isTrue);
+        expect(controller.switchingTabId, 'tab3');
 
-      // Second reply lands + tab3 redraws -> scrim lifts.
-      session.releaseNextTabAction(
-        overrideState: const TermState(
-          cwd: '/repo/tab3',
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'one'),
-            TerminalTab(id: 'tab2', title: 'two'),
-            TerminalTab(id: 'tab3', title: 'three', active: true),
-          ],
-        ),
-      );
-      expect(await second, isTrue);
-      expect(controller.isSwitchingTab, isTrue);
-      session.emitStdout('tab3 frame\r\n');
-      await pumpEventQueue();
-      expect(controller.isSwitchingTab, isFalse);
-    });
+        // Second reply lands + tab3 redraws -> scrim lifts.
+        session.releaseNextTabAction(
+          overrideState: const TermState(
+            cwd: '/repo/tab3',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one'),
+              TerminalTab(id: 'tab2', title: 'two'),
+              TerminalTab(id: 'tab3', title: 'three', active: true),
+            ],
+          ),
+        );
+        expect(await second, isTrue);
+        expect(controller.isSwitchingTab, isTrue);
+        session.emitStdout('tab3 frame\r\n');
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isFalse);
+      },
+    );
 
-    test('beginTabSwitch while connecting preserves target dir across wrong-tab initial poll and resolves branch after connect', () async {
-      final (session, controller) = _createSwitchController(
-        state: const TermState(
-          cwd: '/repo/tab1',
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(
-              id: 'tab1',
+    test(
+      'beginTabSwitch while connecting preserves target dir across wrong-tab initial poll and resolves branch after connect',
+      () async {
+        final (session, controller) = _createSwitchController(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(
+                id: 'tab1',
+                title: 'api',
+                workspace: '/repo/tab1',
+                active: true,
+              ),
+              TerminalTab(id: 'tab3', title: 'deploy', workspace: '/repo/tab3'),
+            ],
+          ),
+          snapshotAgents: const [
+            RoomAgent(
+              tab: 'tab1',
               title: 'api',
               workspace: '/repo/tab1',
-              active: true,
+              status: AgentStatus(state: AgentState.working),
             ),
-            TerminalTab(
-              id: 'tab3',
+            RoomAgent(
+              tab: 'tab3',
               title: 'deploy',
               workspace: '/repo/tab3',
+              status: AgentStatus(state: AgentState.working),
             ),
           ],
-        ),
-        snapshotAgents: const [
-          RoomAgent(
-            tab: 'tab1',
-            title: 'api',
-            workspace: '/repo/tab1',
-            status: AgentStatus(state: AgentState.working),
+        );
+        session.execResults[gitCmd(
+          '/repo/tab3',
+          'rev-parse --abbrev-ref HEAD',
+        )] = const ExecOutput(
+          exitCode: 0,
+          stdout: 'release\n',
+          stderr: '',
+        );
+
+        // Jump starts before connect: shows target tab3's path immediately.
+        controller.beginTabSwitch('tab3', title: 'deploy');
+        expect(controller.isSwitchingTab, isTrue);
+        expect(controller.cwd, '/repo/tab3');
+        expect(controller.cwdPlaceholder, isNull);
+        expect(controller.gitBranch, isNull);
+
+        // Connect completes and initial poll reports tab1 active: must NOT
+        // overwrite target tab3's header directory with /repo/tab1.
+        await controller.connect();
+        await pumpEventQueue();
+        expect(controller.cwd, '/repo/tab3');
+        expect(controller.activeTab?.id, 'tab1');
+
+        // Now selectTab('tab3') runs -> starts branch resolution in parallel
+        // even though _cwd was already '/repo/tab3' from pre-connect switch.
+        session.holdTabActions = true;
+        final done = controller.selectTab('tab3');
+        await pumpEventQueue();
+        expect(session.commands, [
+          gitCmd('/repo/tab3', 'rev-parse --abbrev-ref HEAD'),
+        ]);
+        expect(controller.gitBranch, 'release');
+
+        session.releaseNextTabAction(
+          overrideState: const TermState(
+            cwd: '/repo/tab3',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'api', workspace: '/repo/tab1'),
+              TerminalTab(
+                id: 'tab3',
+                title: 'deploy',
+                workspace: '/repo/tab3',
+                active: true,
+              ),
+            ],
           ),
-          RoomAgent(
-            tab: 'tab3',
-            title: 'deploy',
-            workspace: '/repo/tab3',
-            status: AgentStatus(state: AgentState.working),
+        );
+        expect(await done, isTrue);
+        expect(controller.cwd, '/repo/tab3');
+        expect(controller.gitBranch, 'release');
+        // Only one git call (not duplicated on reply).
+        expect(session.commands, hasLength(1));
+      },
+    );
+
+    test(
+      'beginTabSwitch when initial poll already has target tab active keeps cwd on cancelTabSwitch',
+      () async {
+        final (session, controller) = _createSwitchController(
+          state: const TermState(
+            cwd: '/repo/tab3',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'api'),
+              TerminalTab(
+                id: 'tab3',
+                title: 'deploy',
+                workspace: '/repo/tab3',
+                active: true,
+              ),
+            ],
           ),
-        ],
-      );
-      session.execResults[gitCmd('/repo/tab3', 'rev-parse --abbrev-ref HEAD')] =
-          const ExecOutput(exitCode: 0, stdout: 'release\n', stderr: '');
-
-      // Jump starts before connect: shows target tab3's path immediately.
-      controller.beginTabSwitch('tab3', title: 'deploy');
-      expect(controller.isSwitchingTab, isTrue);
-      expect(controller.cwd, '/repo/tab3');
-      expect(controller.cwdPlaceholder, isNull);
-      expect(controller.gitBranch, isNull);
-
-      // Connect completes and initial poll reports tab1 active: must NOT
-      // overwrite target tab3's header directory with /repo/tab1.
-      await controller.connect();
-      await pumpEventQueue();
-      expect(controller.cwd, '/repo/tab3');
-      expect(controller.activeTab?.id, 'tab1');
-
-      // Now selectTab('tab3') runs -> starts branch resolution in parallel
-      // even though _cwd was already '/repo/tab3' from pre-connect switch.
-      session.holdTabActions = true;
-      final done = controller.selectTab('tab3');
-      await pumpEventQueue();
-      expect(
-        session.commands,
-        [gitCmd('/repo/tab3', 'rev-parse --abbrev-ref HEAD')],
-      );
-      expect(controller.gitBranch, 'release');
-
-      session.releaseNextTabAction(
-        overrideState: const TermState(
-          cwd: '/repo/tab3',
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'api', workspace: '/repo/tab1'),
-            TerminalTab(
-              id: 'tab3',
+          snapshotAgents: const [
+            RoomAgent(
+              tab: 'tab3',
               title: 'deploy',
               workspace: '/repo/tab3',
-              active: true,
+              status: AgentStatus(state: AgentState.working),
             ),
           ],
-        ),
-      );
-      expect(await done, isTrue);
-      expect(controller.cwd, '/repo/tab3');
-      expect(controller.gitBranch, 'release');
-      // Only one git call (not duplicated on reply).
-      expect(session.commands, hasLength(1));
-    });
+        );
+        session.execResults[gitCmd(
+          '/repo/tab3',
+          'rev-parse --abbrev-ref HEAD',
+        )] = const ExecOutput(
+          exitCode: 0,
+          stdout: 'main\n',
+          stderr: '',
+        );
 
-    test('beginTabSwitch when initial poll already has target tab active keeps cwd on cancelTabSwitch', () async {
-      final (session, controller) = _createSwitchController(
-        state: const TermState(
-          cwd: '/repo/tab3',
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'api'),
-            TerminalTab(
-              id: 'tab3',
-              title: 'deploy',
-              workspace: '/repo/tab3',
-              active: true,
-            ),
-          ],
-        ),
-        snapshotAgents: const [
-          RoomAgent(
-            tab: 'tab3',
-            title: 'deploy',
-            workspace: '/repo/tab3',
-            status: AgentStatus(state: AgentState.working),
+        controller.beginTabSwitch('tab3', title: 'deploy');
+        await controller.connect();
+        await pumpEventQueue();
+
+        expect(controller.activeTab?.id, 'tab3');
+        expect(controller.cwd, '/repo/tab3');
+        expect(controller.gitBranch, 'main');
+
+        // ShellNavigationCoordinator cancels the switch because tab3 is already active.
+        controller.cancelTabSwitch();
+        expect(controller.isSwitchingTab, isFalse);
+        expect(controller.cwd, '/repo/tab3');
+        expect(controller.gitBranch, 'main');
+      },
+    );
+
+    test(
+      'cancelTabSwitch restores previous cwd and branch when switch never completed',
+      () async {
+        final (session, controller) = _createSwitchController(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(
+                id: 'tab1',
+                title: 'api',
+                workspace: '/repo/tab1',
+                active: true,
+              ),
+              TerminalTab(id: 'tab3', title: 'deploy', cwdLabel: 'deploy-dir'),
+            ],
           ),
-        ],
-      );
-      session.execResults[gitCmd('/repo/tab3', 'rev-parse --abbrev-ref HEAD')] =
-          const ExecOutput(exitCode: 0, stdout: 'main\n', stderr: '');
+        );
+        session.execResults[gitCmd(
+          '/repo/tab1',
+          'rev-parse --abbrev-ref HEAD',
+        )] = const ExecOutput(
+          exitCode: 0,
+          stdout: 'main\n',
+          stderr: '',
+        );
 
-      controller.beginTabSwitch('tab3', title: 'deploy');
-      await controller.connect();
-      await pumpEventQueue();
+        await controller.connect();
+        await pumpEventQueue();
+        expect(controller.cwd, '/repo/tab1');
+        expect(controller.gitBranch, 'main');
 
-      expect(controller.activeTab?.id, 'tab3');
-      expect(controller.cwd, '/repo/tab3');
-      expect(controller.gitBranch, 'main');
+        controller.beginTabSwitch('tab3', title: 'deploy');
+        expect(controller.cwd, isNull);
+        expect(controller.cwdPlaceholder, 'deploy-dir');
+        expect(controller.gitBranch, isNull);
 
-      // ShellNavigationCoordinator cancels the switch because tab3 is already active.
-      controller.cancelTabSwitch();
-      expect(controller.isSwitchingTab, isFalse);
-      expect(controller.cwd, '/repo/tab3');
-      expect(controller.gitBranch, 'main');
-    });
+        controller.cancelTabSwitch();
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isFalse);
+        expect(controller.cwd, '/repo/tab1');
+        expect(controller.cwdPlaceholder, isNull);
+        expect(controller.gitBranch, 'main');
+      },
+    );
 
-    test('cancelTabSwitch restores previous cwd and branch when switch never completed', () async {
-      final (session, controller) = _createSwitchController(
-        state: const TermState(
-          cwd: '/repo/tab1',
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(
-              id: 'tab1',
-              title: 'api',
-              workspace: '/repo/tab1',
-              active: true,
-            ),
-            TerminalTab(
-              id: 'tab3',
+    test(
+      'connection failure clears pre-connect beginTabSwitch cwd and placeholder',
+      () async {
+        final controller = TerminalSessionController(
+          host: buildHost('box'),
+          repository: FakeTerminalRepository.noNetwork(),
+          snapshotAgents: const [
+            RoomAgent(
+              tab: 'tab3',
               title: 'deploy',
               cwdLabel: 'deploy-dir',
+              status: AgentStatus(state: AgentState.working),
             ),
           ],
-        ),
-      );
-      session.execResults[gitCmd('/repo/tab1', 'rev-parse --abbrev-ref HEAD')] =
-          const ExecOutput(exitCode: 0, stdout: 'main\n', stderr: '');
+        );
+        addTearDown(controller.dispose);
 
-      await controller.connect();
-      await pumpEventQueue();
-      expect(controller.cwd, '/repo/tab1');
-      expect(controller.gitBranch, 'main');
+        controller.beginTabSwitch('tab3', title: 'deploy');
+        expect(controller.cwdPlaceholder, 'deploy-dir');
+        expect(controller.isSwitchingTab, isTrue);
 
-      controller.beginTabSwitch('tab3', title: 'deploy');
-      expect(controller.cwd, isNull);
-      expect(controller.cwdPlaceholder, 'deploy-dir');
-      expect(controller.gitBranch, isNull);
-
-      controller.cancelTabSwitch();
-      await pumpEventQueue();
-      expect(controller.isSwitchingTab, isFalse);
-      expect(controller.cwd, '/repo/tab1');
-      expect(controller.cwdPlaceholder, isNull);
-      expect(controller.gitBranch, 'main');
-    });
-
-    test('connection failure clears pre-connect beginTabSwitch cwd and placeholder', () async {
-      final controller = TerminalSessionController(
-        host: buildHost('box'),
-        repository: FakeTerminalRepository.noNetwork(),
-        snapshotAgents: const [
-          RoomAgent(
-            tab: 'tab3',
-            title: 'deploy',
-            cwdLabel: 'deploy-dir',
-            status: AgentStatus(state: AgentState.working),
-          ),
-        ],
-      );
-      addTearDown(controller.dispose);
-
-      controller.beginTabSwitch('tab3', title: 'deploy');
-      expect(controller.cwdPlaceholder, 'deploy-dir');
-      expect(controller.isSwitchingTab, isTrue);
-
-      await controller.connect();
-      expect(controller.status, TerminalConnectionStatus.failed);
-      expect(controller.isSwitchingTab, isFalse);
-      expect(controller.cwd, isNull);
-      expect(controller.cwdPlaceholder, isNull);
-      expect(controller.gitBranch, isNull);
-    });
+        await controller.connect();
+        expect(controller.status, TerminalConnectionStatus.failed);
+        expect(controller.isSwitchingTab, isFalse);
+        expect(controller.cwd, isNull);
+        expect(controller.cwdPlaceholder, isNull);
+        expect(controller.gitBranch, isNull);
+      },
+    );
   });
 
   group('AppShell -> TerminalPage tab-switch UX', () {
@@ -902,9 +934,7 @@ void main() {
           state: const TermState(
             cwd: '/repo/tab1',
             muxer: 'herdr',
-            tabs: [
-              TerminalTab(id: 'tab1', title: 'api', active: true),
-            ],
+            tabs: [TerminalTab(id: 'tab1', title: 'api', active: true)],
           ),
         );
         expect(controller.isSwitchingTab, isFalse);
@@ -969,9 +999,7 @@ void main() {
             state: const TermState(
               cwd: '/repo/tab1',
               muxer: 'zellij',
-              tabs: [
-                TerminalTab(id: 'tab1', title: 'api', active: true),
-              ],
+              tabs: [TerminalTab(id: 'tab1', title: 'api', active: true)],
             ),
             switchRedrawGrace: const Duration(milliseconds: 60),
             registerTearDown: false,
@@ -1027,9 +1055,7 @@ void main() {
           state: const TermState(
             cwd: '/repo/tab1',
             muxer: 'herdr',
-            tabs: [
-              TerminalTab(id: 'tab1', title: 'api', active: true),
-            ],
+            tabs: [TerminalTab(id: 'tab1', title: 'api', active: true)],
           ),
         );
 
@@ -1275,9 +1301,7 @@ void main() {
           state: const TermState(
             cwd: '/repo/tab1',
             muxer: 'herdr',
-            tabs: [
-              TerminalTab(id: 'tab1', title: 'api', active: true),
-            ],
+            tabs: [TerminalTab(id: 'tab1', title: 'api', active: true)],
           ),
         );
 
@@ -1322,9 +1346,7 @@ void main() {
         const initialState = TermState(
           cwd: '/repo/tab1',
           muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'api', active: true),
-          ],
+          tabs: [TerminalTab(id: 'tab1', title: 'api', active: true)],
         );
         final firstSession = _switchableSession(state: initialState);
         final secondSession = _switchableSession(state: initialState);
@@ -1449,29 +1471,32 @@ void main() {
       );
     }
 
-    test('matches switch reset marker split across consecutive stdout chunks', () async {
-      final (session, controller) = await _connectSwitchController(
-        state: const TermState(
-          cwd: '/repo/tab1',
-          muxer: 'rex',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'one', active: true),
-            TerminalTab(id: 'tab2', title: 'two'),
-          ],
-        ),
-      );
+    test(
+      'matches switch reset marker split across consecutive stdout chunks',
+      () async {
+        final (session, controller) = await _connectSwitchController(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'rex',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one', active: true),
+              TerminalTab(id: 'tab2', title: 'two'),
+            ],
+          ),
+        );
 
-      expect(await controller.selectTab('tab2'), isTrue);
-      expect(controller.isSwitchingTab, isTrue);
+        expect(await controller.selectTab('tab2'), isTrue);
+        expect(controller.isSwitchingTab, isTrue);
 
-      session.emitStdout('old noise\x1b[2J\x1b[3');
-      await pumpEventQueue();
-      expect(controller.isSwitchingTab, isTrue);
+        session.emitStdout('old noise\x1b[2J\x1b[3');
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isTrue);
 
-      session.emitStdout('J\x1b[Hnew tab content');
-      await pumpEventQueue();
-      expect(controller.isSwitchingTab, isFalse);
-    });
+        session.emitStdout('J\x1b[Hnew tab content');
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isFalse);
+      },
+    );
 
     test('reset-only chunk waits for post-reset output before dismissing', () {
       fakeAsync((async) {
@@ -1516,193 +1541,57 @@ void main() {
       });
     });
 
-    test('reset-only chunk on genuinely blank tab clears after switchRedrawGrace', () {
-      fakeAsync((async) {
-        final (session, controller) = _createSwitchController(
-          state: const TermState(
-            cwd: '/repo/tab1',
-            muxer: 'tuios',
-            tabs: [
-              TerminalTab(id: 'tab1', title: 'one', active: true),
-              TerminalTab(id: 'tab2', title: 'blank'),
-            ],
-          ),
-          switchRedrawGrace: const Duration(milliseconds: 200),
-          switchResetGrace: const Duration(milliseconds: 2500),
-          registerTearDown: false,
-        );
-        try {
-          unawaited(controller.connect());
-          async.flushMicrotasks();
+    test(
+      'reset-only chunk on genuinely blank tab clears after switchRedrawGrace',
+      () {
+        fakeAsync((async) {
+          final (session, controller) = _createSwitchController(
+            state: const TermState(
+              cwd: '/repo/tab1',
+              muxer: 'tuios',
+              tabs: [
+                TerminalTab(id: 'tab1', title: 'one', active: true),
+                TerminalTab(id: 'tab2', title: 'blank'),
+              ],
+            ),
+            switchRedrawGrace: const Duration(milliseconds: 200),
+            switchResetGrace: const Duration(milliseconds: 2500),
+            registerTearDown: false,
+          );
+          try {
+            unawaited(controller.connect());
+            async.flushMicrotasks();
 
-          unawaited(controller.selectTab('tab2'));
-          async.flushMicrotasks();
-          expect(controller.isSwitchingTab, isTrue);
+            unawaited(controller.selectTab('tab2'));
+            async.flushMicrotasks();
+            expect(controller.isSwitchingTab, isTrue);
 
-          // Wait 600ms before reset arrives (past switchRedrawGrace, within
-          // switchResetGrace).
-          async.elapse(const Duration(milliseconds: 600));
-          expect(controller.isSwitchingTab, isTrue);
+            // Wait 600ms before reset arrives (past switchRedrawGrace, within
+            // switchResetGrace).
+            async.elapse(const Duration(milliseconds: 600));
+            expect(controller.isSwitchingTab, isTrue);
 
-          // Reset-only chunk shortens the remaining timer to switchRedrawGrace.
-          session.emitStdout(terminalSwitchResetMarker);
-          async.flushMicrotasks();
-          expect(controller.isSwitchingTab, isTrue);
+            // Reset-only chunk shortens the remaining timer to switchRedrawGrace.
+            session.emitStdout(terminalSwitchResetMarker);
+            async.flushMicrotasks();
+            expect(controller.isSwitchingTab, isTrue);
 
-          async.elapse(const Duration(milliseconds: 199));
-          expect(controller.isSwitchingTab, isTrue);
+            async.elapse(const Duration(milliseconds: 199));
+            expect(controller.isSwitchingTab, isTrue);
 
-          async.elapse(const Duration(milliseconds: 2));
-          expect(controller.isSwitchingTab, isFalse);
-        } finally {
-          controller.dispose();
-        }
-      });
-    });
+            async.elapse(const Duration(milliseconds: 2));
+            expect(controller.isSwitchingTab, isFalse);
+          } finally {
+            controller.dispose();
+          }
+        });
+      },
+    );
 
-    test('early arrival race: reset + replay during in-flight selectTab dismisses immediately on reply', () async {
-      final (session, controller) = await _connectSwitchController(
-        state: const TermState(
-          cwd: '/repo/tab1',
-          muxer: 'rex',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'one', active: true),
-            TerminalTab(id: 'tab2', title: 'two'),
-          ],
-        ),
-      );
-
-      session.holdTabActions = true;
-      final done = controller.selectTab('tab2');
-      expect(controller.isSwitchingTab, isTrue);
-
-      // Reset + replay lands on stdout BEFORE the tunn.ctrl JSON reply arrives.
-      session.emitStdout('${terminalSwitchResetMarker}tab2 replay\r\n');
-      await pumpEventQueue();
-      expect(controller.isSwitchingTab, isTrue);
-
-      // Once selectTab reply lands, overlay clears immediately without waiting
-      // for a second reset.
-      session.releaseNextTabAction(
-        overrideState: const TermState(
-          cwd: '/repo/tab2',
-          muxer: 'rex',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'one'),
-            TerminalTab(id: 'tab2', title: 'two', active: true),
-          ],
-        ),
-      );
-      expect(await done, isTrue);
-      expect(controller.isSwitchingTab, isFalse);
-    });
-
-    test('rapid double switch on rex ignores earlier tab reset arriving while second switch is in flight', () async {
-      final (session, controller) = await _connectSwitchController(
-        state: const TermState(
-          cwd: '/repo/tab1',
-          muxer: 'rex',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'one', active: true),
-            TerminalTab(id: 'tab2', title: 'two'),
-            TerminalTab(id: 'tab3', title: 'three'),
-          ],
-        ),
-      );
-
-      session.holdTabActions = true;
-      final first = controller.selectTab('tab2');
-      final second = controller.selectTab('tab3');
-      expect(controller.switchingTabId, 'tab3');
-
-      // First switch reply lands while second is still in flight.
-      session.releaseNextTabAction(
-        overrideState: const TermState(
-          cwd: '/repo/tab2',
-          muxer: 'rex',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'one'),
-            TerminalTab(id: 'tab2', title: 'two', active: true),
-            TerminalTab(id: 'tab3', title: 'three'),
-          ],
-        ),
-      );
-      expect(await first, isTrue);
-
-      // tab2's reset + replay arrives while tab3 is in flight: must NOT spoof
-      // tab3's redraw boundary.
-      session.emitStdout('${terminalSwitchResetMarker}tab2 replay\r\n');
-      await pumpEventQueue();
-      expect(controller.isSwitchingTab, isTrue);
-      expect(controller.switchingTabId, 'tab3');
-
-      // tab3 reply lands: overlay must STAY up waiting for tab3's own reset.
-      session.releaseNextTabAction(
-        overrideState: const TermState(
-          cwd: '/repo/tab3',
-          muxer: 'rex',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'one'),
-            TerminalTab(id: 'tab2', title: 'two'),
-            TerminalTab(id: 'tab3', title: 'three', active: true),
-          ],
-        ),
-      );
-      expect(await second, isTrue);
-      expect(controller.isSwitchingTab, isTrue);
-      expect(controller.isAwaitingSwitchRedraw, isTrue);
-
-      // tab3's reset + replay dismisses the overlay.
-      session.emitStdout('${terminalSwitchResetMarker}tab3 replay\r\n');
-      await pumpEventQueue();
-      expect(controller.isSwitchingTab, isFalse);
-    });
-
-    test('newTab on rex ignores stale pre-reset bytes and dismisses on reset + new tab output', () async {
-      final (session, controller) = await _connectSwitchController(
-        state: const TermState(
-          cwd: '/repo/tab1',
-          muxer: 'rex',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'api', active: true),
-          ],
-        ),
-      );
-
-      session.holdTabActions = true;
-      final created = controller.newTab(cwd: '/repo/new', harness: 'claude');
-      expect(controller.isSwitchingTab, isTrue);
-      expect(controller.isCreatingTab, isTrue);
-
-      session.releaseNextTabAction(
-        overrideState: const TermState(
-          cwd: '/repo/new',
-          muxer: 'rex',
-          tabs: [
-            TerminalTab(id: 'tab1', title: 'api'),
-            TerminalTab(id: 'tab2', title: 'claude', active: true),
-          ],
-        ),
-      );
-      expect(await created, isTrue);
-      expect(controller.isSwitchingTab, isTrue);
-      expect(controller.switchingTabId, 'tab2');
-
-      // Stale output from tab1 must not dismiss the overlay.
-      session.emitStdout('stale tab1 output\r\n');
-      await pumpEventQueue();
-      expect(controller.isSwitchingTab, isTrue);
-
-      // Reset + new tab output dismisses immediately.
-      session.emitStdout('${terminalSwitchResetMarker}claude ready\r\n');
-      await pumpEventQueue();
-      expect(controller.isSwitchingTab, isFalse);
-      expect(controller.isCreatingTab, isFalse);
-    });
-
-    test('switchResetGrace timeout fallback clears overlay if reset never arrives', () {
-      fakeAsync((async) {
-        final (session, controller) = _createSwitchController(
+    test(
+      'early arrival race: reset + replay during in-flight selectTab dismisses immediately on reply',
+      () async {
+        final (session, controller) = await _connectSwitchController(
           state: const TermState(
             cwd: '/repo/tab1',
             muxer: 'rex',
@@ -1711,32 +1600,181 @@ void main() {
               TerminalTab(id: 'tab2', title: 'two'),
             ],
           ),
-          switchRedrawGrace: const Duration(milliseconds: 200),
-          switchResetGrace: const Duration(milliseconds: 1200),
-          registerTearDown: false,
         );
-        try {
-          unawaited(controller.connect());
-          async.flushMicrotasks();
 
-          unawaited(controller.selectTab('tab2'));
-          async.flushMicrotasks();
-          expect(controller.isSwitchingTab, isTrue);
+        session.holdTabActions = true;
+        final done = controller.selectTab('tab2');
+        expect(controller.isSwitchingTab, isTrue);
 
-          session.emitStdout('stale bytes without reset\r\n');
-          async.flushMicrotasks();
-          expect(controller.isSwitchingTab, isTrue);
+        // Reset + replay lands on stdout BEFORE the tunn.ctrl JSON reply arrives.
+        session.emitStdout('${terminalSwitchResetMarker}tab2 replay\r\n');
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isTrue);
 
-          async.elapse(const Duration(milliseconds: 1199));
-          expect(controller.isSwitchingTab, isTrue);
+        // Once selectTab reply lands, overlay clears immediately without waiting
+        // for a second reset.
+        session.releaseNextTabAction(
+          overrideState: const TermState(
+            cwd: '/repo/tab2',
+            muxer: 'rex',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one'),
+              TerminalTab(id: 'tab2', title: 'two', active: true),
+            ],
+          ),
+        );
+        expect(await done, isTrue);
+        expect(controller.isSwitchingTab, isFalse);
+      },
+    );
 
-          async.elapse(const Duration(milliseconds: 2));
-          expect(controller.isSwitchingTab, isFalse);
-        } finally {
-          controller.dispose();
-        }
-      });
-    });
+    test(
+      'rapid double switch on rex ignores earlier tab reset arriving while second switch is in flight',
+      () async {
+        final (session, controller) = await _connectSwitchController(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'rex',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one', active: true),
+              TerminalTab(id: 'tab2', title: 'two'),
+              TerminalTab(id: 'tab3', title: 'three'),
+            ],
+          ),
+        );
+
+        session.holdTabActions = true;
+        final first = controller.selectTab('tab2');
+        final second = controller.selectTab('tab3');
+        expect(controller.switchingTabId, 'tab3');
+
+        // First switch reply lands while second is still in flight.
+        session.releaseNextTabAction(
+          overrideState: const TermState(
+            cwd: '/repo/tab2',
+            muxer: 'rex',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one'),
+              TerminalTab(id: 'tab2', title: 'two', active: true),
+              TerminalTab(id: 'tab3', title: 'three'),
+            ],
+          ),
+        );
+        expect(await first, isTrue);
+
+        // tab2's reset + replay arrives while tab3 is in flight: must NOT spoof
+        // tab3's redraw boundary.
+        session.emitStdout('${terminalSwitchResetMarker}tab2 replay\r\n');
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isTrue);
+        expect(controller.switchingTabId, 'tab3');
+
+        // tab3 reply lands: overlay must STAY up waiting for tab3's own reset.
+        session.releaseNextTabAction(
+          overrideState: const TermState(
+            cwd: '/repo/tab3',
+            muxer: 'rex',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one'),
+              TerminalTab(id: 'tab2', title: 'two'),
+              TerminalTab(id: 'tab3', title: 'three', active: true),
+            ],
+          ),
+        );
+        expect(await second, isTrue);
+        expect(controller.isSwitchingTab, isTrue);
+        expect(controller.isAwaitingSwitchRedraw, isTrue);
+
+        // tab3's reset + replay dismisses the overlay.
+        session.emitStdout('${terminalSwitchResetMarker}tab3 replay\r\n');
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isFalse);
+      },
+    );
+
+    test(
+      'newTab on rex ignores stale pre-reset bytes and dismisses on reset + new tab output',
+      () async {
+        final (session, controller) = await _connectSwitchController(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'rex',
+            tabs: [TerminalTab(id: 'tab1', title: 'api', active: true)],
+          ),
+        );
+
+        session.holdTabActions = true;
+        final created = controller.newTab(cwd: '/repo/new', harness: 'claude');
+        expect(controller.isSwitchingTab, isTrue);
+        expect(controller.isCreatingTab, isTrue);
+
+        session.releaseNextTabAction(
+          overrideState: const TermState(
+            cwd: '/repo/new',
+            muxer: 'rex',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'api'),
+              TerminalTab(id: 'tab2', title: 'claude', active: true),
+            ],
+          ),
+        );
+        expect(await created, isTrue);
+        expect(controller.isSwitchingTab, isTrue);
+        expect(controller.switchingTabId, 'tab2');
+
+        // Stale output from tab1 must not dismiss the overlay.
+        session.emitStdout('stale tab1 output\r\n');
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isTrue);
+
+        // Reset + new tab output dismisses immediately.
+        session.emitStdout('${terminalSwitchResetMarker}claude ready\r\n');
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isFalse);
+        expect(controller.isCreatingTab, isFalse);
+      },
+    );
+
+    test(
+      'switchResetGrace timeout fallback clears overlay if reset never arrives',
+      () {
+        fakeAsync((async) {
+          final (session, controller) = _createSwitchController(
+            state: const TermState(
+              cwd: '/repo/tab1',
+              muxer: 'rex',
+              tabs: [
+                TerminalTab(id: 'tab1', title: 'one', active: true),
+                TerminalTab(id: 'tab2', title: 'two'),
+              ],
+            ),
+            switchRedrawGrace: const Duration(milliseconds: 200),
+            switchResetGrace: const Duration(milliseconds: 1200),
+            registerTearDown: false,
+          );
+          try {
+            unawaited(controller.connect());
+            async.flushMicrotasks();
+
+            unawaited(controller.selectTab('tab2'));
+            async.flushMicrotasks();
+            expect(controller.isSwitchingTab, isTrue);
+
+            session.emitStdout('stale bytes without reset\r\n');
+            async.flushMicrotasks();
+            expect(controller.isSwitchingTab, isTrue);
+
+            async.elapse(const Duration(milliseconds: 1199));
+            expect(controller.isSwitchingTab, isTrue);
+
+            async.elapse(const Duration(milliseconds: 2));
+            expect(controller.isSwitchingTab, isFalse);
+          } finally {
+            controller.dispose();
+          }
+        });
+      },
+    );
 
     test(
       'second switch during post-reply redraw wait ignores prior tab reset on rex',

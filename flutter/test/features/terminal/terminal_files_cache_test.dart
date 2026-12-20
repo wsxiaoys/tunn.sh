@@ -740,8 +740,10 @@ TerminalSessionController _controllerFor(
   return TerminalSessionController(
     host: buildHost('files'),
     repository: FakeTerminalRepository.immediate(session),
-    statePollInterval: const Duration(milliseconds: 10),
-    cpuWarmupDelay: const Duration(seconds: 30),
+    pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+      Duration(milliseconds: 10),
+      cpuWarmupDelay: Duration(seconds: 30),
+    ),
     prefetchDebounce: debounce,
   );
 }

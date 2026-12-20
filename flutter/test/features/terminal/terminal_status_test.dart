@@ -19,8 +19,14 @@ void main() {
     test('polls cwd and resolves the git branch', () {
       fakeAsync((async) {
         final session = _FakeAuxSession()..cwdValue = '/home/u/project';
-        session.execResults[gitCmd('/home/u/project', 'rev-parse --abbrev-ref HEAD')] =
-            const ExecOutput(stdout: 'main\n', stderr: '', exitCode: 0);
+        session.execResults[gitCmd(
+          '/home/u/project',
+          'rev-parse --abbrev-ref HEAD',
+        )] = const ExecOutput(
+          stdout: 'main\n',
+          stderr: '',
+          exitCode: 0,
+        );
         final controller = _controllerFor(session);
         try {
           unawaited(controller.connect());
@@ -59,12 +65,14 @@ void main() {
     test('clears the branch silently when git fails', () {
       fakeAsync((async) {
         final session = _FakeAuxSession()..cwdValue = '/tmp';
-        session.execResults[gitCmd('/tmp', 'rev-parse --abbrev-ref HEAD')] =
-            const ExecOutput(
-              stdout: '',
-              stderr: 'fatal: not a git repository',
-              exitCode: 128,
-            );
+        session.execResults[gitCmd(
+          '/tmp',
+          'rev-parse --abbrev-ref HEAD',
+        )] = const ExecOutput(
+          stdout: '',
+          stderr: 'fatal: not a git repository',
+          exitCode: 128,
+        );
         final controller = _controllerFor(session);
         try {
           unawaited(controller.connect());
@@ -181,7 +189,9 @@ void main() {
         final controller = TerminalSessionController(
           host: buildHost('plain'),
           repository: FakeTerminalRepository.immediate(FakeTerminalSession()),
-          statePollInterval: const Duration(milliseconds: 20),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(milliseconds: 20),
+          ),
         );
         try {
           unawaited(controller.connect());
@@ -297,10 +307,12 @@ void main() {
           expect(controller.activeTab?.id, '2');
 
           expect(_resolve(async, controller.newTab()), isTrue);
-          expect(
-            session.tabCalls.last,
-            (TerminalTabAction.newTab, null, null, null),
-          );
+          expect(session.tabCalls.last, (
+            TerminalTabAction.newTab,
+            null,
+            null,
+            null,
+          ));
           expect(controller.tabs.length, 3);
           expect(controller.activeTab?.id, '3');
 
@@ -308,17 +320,16 @@ void main() {
           expect(
             _resolve(
               async,
-              controller.newTab(
-                cwd: '/work/web',
-                harness: 'claude',
-              ),
+              controller.newTab(cwd: '/work/web', harness: 'claude'),
             ),
             isTrue,
           );
-          expect(
-            session.tabCalls.last,
-            (TerminalTabAction.newTab, null, '/work/web', 'claude'),
-          );
+          expect(session.tabCalls.last, (
+            TerminalTabAction.newTab,
+            null,
+            '/work/web',
+            'claude',
+          ));
 
           expect(_resolve(async, controller.closeTab('1')), isTrue);
           expect(controller.tabs.map((tab) => tab.id), ['2', '3', '4']);
@@ -456,7 +467,9 @@ void main() {
       final connected = _StubStatusController();
       addTearDown(connected.dispose);
       await tester.pumpWidget(wrap(connected));
-      final connectedHeight = tester.getSize(find.byType(TerminalHeader)).height;
+      final connectedHeight = tester
+          .getSize(find.byType(TerminalHeader))
+          .height;
       expect(connectedHeight, 59);
 
       // The regression guard for the connecting -> connected jump: identical.
@@ -471,21 +484,31 @@ void main() {
       );
     });
 
-    testWidgets('shows stat placeholders once connected before samples arrive', (
-      tester,
-    ) async {
-      final controller = _StubStatusController();
-      addTearDown(controller.dispose);
+    testWidgets(
+      'shows stat placeholders once connected before samples arrive',
+      (tester) async {
+        final controller = _StubStatusController();
+        addTearDown(controller.dispose);
 
-      await tester.pumpWidget(wrap(controller));
+        await tester.pumpWidget(wrap(controller));
 
-      expect(tester.getSize(find.byType(TerminalMetaRow)).height, 18);
-      expect(find.byIcon(Icons.folder_outlined), findsNothing);
-      expect(find.byIcon(Icons.call_split_rounded), findsNothing);
-      expect(find.textContaining('cpu —', findRichText: true), findsOneWidget);
-      expect(find.textContaining('mem —', findRichText: true), findsOneWidget);
-      expect(find.textContaining('disk —', findRichText: true), findsOneWidget);
-    });
+        expect(tester.getSize(find.byType(TerminalMetaRow)).height, 18);
+        expect(find.byIcon(Icons.folder_outlined), findsNothing);
+        expect(find.byIcon(Icons.call_split_rounded), findsNothing);
+        expect(
+          find.textContaining('cpu —', findRichText: true),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('mem —', findRichText: true),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('disk —', findRichText: true),
+          findsOneWidget,
+        );
+      },
+    );
 
     testWidgets('shows the cwd basename, branch and metrics', (tester) async {
       final controller = _StubStatusController(
@@ -499,9 +522,18 @@ void main() {
 
       expect(find.text('project'), findsOneWidget);
       expect(find.text('main'), findsOneWidget);
-      expect(find.textContaining('cpu 23%', findRichText: true), findsOneWidget);
-      expect(find.textContaining('mem 61%', findRichText: true), findsOneWidget);
-      expect(find.textContaining('disk 44%', findRichText: true), findsOneWidget);
+      expect(
+        find.textContaining('cpu 23%', findRichText: true),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('mem 61%', findRichText: true),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('disk 44%', findRichText: true),
+        findsOneWidget,
+      );
     });
 
     testWidgets('shows placeholders for metrics the node did not report', (
@@ -514,7 +546,10 @@ void main() {
 
       await tester.pumpWidget(wrap(controller));
 
-      expect(find.textContaining('cpu 10%', findRichText: true), findsOneWidget);
+      expect(
+        find.textContaining('cpu 10%', findRichText: true),
+        findsOneWidget,
+      );
       expect(find.textContaining('mem —', findRichText: true), findsOneWidget);
       expect(find.textContaining('disk —', findRichText: true), findsOneWidget);
     });
@@ -570,62 +605,69 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
       expect(find.byIcon(Icons.call_split_rounded), findsOneWidget);
-      expect(find.textContaining('cpu 99%', findRichText: true), findsOneWidget);
+      expect(
+        find.textContaining('cpu 99%', findRichText: true),
+        findsOneWidget,
+      );
     });
 
-    testWidgets('shows cwdPlaceholder without copying on tap and keeps 59px header height', (
-      tester,
-    ) async {
-      final calls = <MethodCall>[];
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        (call) async {
-          if (call.method == 'Clipboard.setData') {
-            calls.add(call);
-          }
-          return null;
-        },
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    testWidgets(
+      'shows cwdPlaceholder without copying on tap and keeps 59px header height',
+      (tester) async {
+        final calls = <MethodCall>[];
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
           SystemChannels.platform,
-          null,
-        ),
-      );
+          (call) async {
+            if (call.method == 'Clipboard.setData') {
+              calls.add(call);
+            }
+            return null;
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            null,
+          ),
+        );
 
-      final connectedPlaceholder = _StubStatusController(
-        cwdPlaceholderValue: '~',
-      );
-      addTearDown(connectedPlaceholder.dispose);
+        final connectedPlaceholder = _StubStatusController(
+          cwdPlaceholderValue: '~',
+        );
+        addTearDown(connectedPlaceholder.dispose);
 
-      await tester.pumpWidget(wrap(connectedPlaceholder));
+        await tester.pumpWidget(wrap(connectedPlaceholder));
 
-      expect(tester.getSize(find.byType(TerminalHeader)).height, 59);
-      expect(tester.getSize(find.byType(TerminalMetaRow)).height, 18);
-      expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
-      expect(find.text('~'), findsOneWidget);
-      expect(find.byIcon(Icons.call_split_rounded), findsNothing);
+        expect(tester.getSize(find.byType(TerminalHeader)).height, 59);
+        expect(tester.getSize(find.byType(TerminalMetaRow)).height, 18);
+        expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
+        expect(find.text('~'), findsOneWidget);
+        expect(find.byIcon(Icons.call_split_rounded), findsNothing);
 
-      await tester.tap(find.byIcon(Icons.folder_outlined));
-      await tester.pump();
-      expect(calls, isEmpty);
-      expect(find.text('Copied path'), findsNothing);
+        await tester.tap(find.byIcon(Icons.folder_outlined));
+        await tester.pump();
+        expect(calls, isEmpty);
+        expect(find.text('Copied path'), findsNothing);
 
-      // Connecting with a known target tab placeholder (e.g. from Room/Inbox)
-      // shows the folder label while keeping stats as placeholders and 59px height.
-      final connectingPlaceholder = _StubStatusController(
-        connected: false,
-        cwdPlaceholderValue: 'deploy-job',
-      );
-      addTearDown(connectingPlaceholder.dispose);
+        // Connecting with a known target tab placeholder (e.g. from Room/Inbox)
+        // shows the folder label while keeping stats as placeholders and 59px height.
+        final connectingPlaceholder = _StubStatusController(
+          connected: false,
+          cwdPlaceholderValue: 'deploy-job',
+        );
+        addTearDown(connectingPlaceholder.dispose);
 
-      await tester.pumpWidget(wrap(connectingPlaceholder));
+        await tester.pumpWidget(wrap(connectingPlaceholder));
 
-      expect(tester.getSize(find.byType(TerminalHeader)).height, 59);
-      expect(find.text('deploy-job'), findsOneWidget);
-      expect(find.textContaining('cpu —', findRichText: true), findsOneWidget);
-      expect(find.byIcon(Icons.call_split_rounded), findsNothing);
-    });
+        expect(tester.getSize(find.byType(TerminalHeader)).height, 59);
+        expect(find.text('deploy-job'), findsOneWidget);
+        expect(
+          find.textContaining('cpu —', findRichText: true),
+          findsOneWidget,
+        );
+        expect(find.byIcon(Icons.call_split_rounded), findsNothing);
+      },
+    );
 
     testWidgets('shows target tab cwd and branch while switching tabs', (
       tester,
@@ -661,8 +703,10 @@ TerminalSessionController _controllerFor(
   return TerminalSessionController(
     host: buildHost('status'),
     repository: FakeTerminalRepository.immediate(session),
-    statePollInterval: statePollInterval,
-    cpuWarmupDelay: cpuWarmupDelay,
+    pollingPolicy: TerminalCtrlPollingPolicy.fixed(
+      statePollInterval,
+      cpuWarmupDelay: cpuWarmupDelay,
+    ),
   );
 }
 
@@ -771,7 +815,10 @@ class _StubStatusController extends TerminalSessionController {
     this.branchValue,
     this.statsValue,
     this.switchingTab = false,
-  }) : super(host: buildHost('stub'), repository: FakeTerminalRepository.noNetwork());
+  }) : super(
+         host: buildHost('stub'),
+         repository: FakeTerminalRepository.noNetwork(),
+       );
 
   final bool connected;
   final String? cwdValue;

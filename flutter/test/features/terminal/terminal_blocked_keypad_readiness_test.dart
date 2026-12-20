@@ -91,8 +91,10 @@ void main() {
           repository: FakeTerminalRepository.callback(
             (_, _, _) => connectGate.future,
           ),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
           switchRedrawGrace: const Duration(seconds: 10),
         );
         addTearDown(controller.dispose);
@@ -209,8 +211,10 @@ void main() {
         final controller = TerminalSessionController(
           host: buildHost('laptop'),
           repository: FakeTerminalRepository.immediate(aux),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
           switchRedrawGrace: const Duration(seconds: 10),
           switchResetGrace: const Duration(seconds: 10),
         );
@@ -308,8 +312,10 @@ void main() {
         final controller = TerminalSessionController(
           host: buildHost('laptop'),
           repository: FakeTerminalRepository.immediate(aux),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
         );
         addTearDown(controller.dispose);
 
@@ -357,8 +363,10 @@ void main() {
         final controller = TerminalSessionController(
           host: buildHost('degraded-node'),
           repository: FakeTerminalRepository.immediate(aux),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
           snapshotAgents: const [
             RoomAgent(
               tab: 'tab-2',
@@ -398,8 +406,10 @@ void main() {
         final controller = TerminalSessionController(
           host: buildHost('hold-node'),
           repository: FakeTerminalRepository.immediate(aux),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
         );
         final focusNode = FocusNode();
         addTearDown(() {
