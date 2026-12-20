@@ -23,6 +23,10 @@ var (
 	ErrGraceExpired = errors.New("resume: reattach grace period expired")
 	// ErrSessionLimit means the session table rejected a new OPEN.
 	ErrSessionLimit = errors.New("resume: session limit reached")
+	// ErrSessionTableFull means the peer rejected OPEN because its session
+	// table is full (codeFull). Unlike transient busy rejections, the client
+	// fails fast instead of retrying.
+	ErrSessionTableFull = errors.New("resume: server session table full")
 	// errStaleGen is internal: a writer's transport was superseded by a reattach.
 	errStaleGen = errors.New("resume: stale transport generation")
 )

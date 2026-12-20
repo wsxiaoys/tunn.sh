@@ -13,14 +13,20 @@ import (
 )
 
 // errBusyServer is a transient handshake rejection (the server is at its
-// session or handshake limit); the client retries after a backoff.
+// concurrent handshake limit); the client retries after a backoff.
 var errBusyServer = errors.New("resume: server busy")
 
-// invalidFrom maps a frameInvalid reason to an error. Busy/limit rejections are
-// transient (retry); everything else means the session is gone.
+// invalidFrom maps a frameInvalid reason to an error. codeBusy is transient
+// (retry); codeFull means the server's session table is full (fail fast);
+// everything else means the session is gone.
 func invalidFrom(pl []byte) error {
-	if len(pl) == 1 && (pl[0] == codeBusy || pl[0] == codeFull) {
-		return errBusyServer
+	if len(pl) == 1 {
+		switch pl[0] {
+		case codeBusy:
+			return errBusyServer
+		case codeFull:
+			return ErrSessionTableFull
+		}
 	}
 	return ErrInvalidSession
 }
@@ -351,8 +357,9 @@ func (c *Client) readLoopOpen(tr net.Conn, br *bufio.Reader, gen uint64, openSta
 	}
 	rtt := clampRTT(c.s.clockNow().Sub(openStart))
 	if typ == frameInvalid {
-		c.s.detach(gen)
-		return false, invalidFrom(pl)
+		reason := invalidFrom(pl)
+		c.s.detachWithReason(gen, reason)
+		return false, reason
 	}
 	if typ != frameOK {
 		c.s.detach(gen)

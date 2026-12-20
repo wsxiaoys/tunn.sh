@@ -308,10 +308,11 @@ func (c *Client) backoffFor(attempt int) time.Duration {
 	return b[attempt]
 }
 
-// isFatal reports whether a handshake error means the session is gone for good
-// and reconnecting cannot help.
+// isFatal reports whether a handshake error is unrecoverable (the session is
+// gone for good or the peer's session table is full) and reconnecting cannot
+// help.
 func isFatal(err error) bool {
-	return errors.Is(err, ErrInvalidSession)
+	return errors.Is(err, ErrInvalidSession) || errors.Is(err, ErrSessionTableFull)
 }
 
 // Connected reports whether the session currently has a live transport.

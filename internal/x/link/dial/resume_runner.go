@@ -133,8 +133,10 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	r.clearActiveDirect()
 	r.rebindNeeded.Store(false)
 	r.rebind(ctx)
-	if pr, ok := r.transport.(link.StalePoolRetirer); ok {
-		pr.RetireStalePool(r.ensureDetachTime())
+	if !errors.Is(dropErr, resume.ErrSessionTableFull) {
+		if pr, ok := r.transport.(link.StalePoolRetirer); ok {
+			pr.RetireStalePool(r.ensureDetachTime())
+		}
 	}
 	r.token = newToken()
 	r.earlyW = nil
