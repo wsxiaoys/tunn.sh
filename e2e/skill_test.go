@@ -157,7 +157,7 @@ Host *
 			t.Fatalf("install: %+v", r)
 		}
 		b, _ := os.ReadFile(cfg)
-		if !strings.Contains(string(b), "Include config.d/tunn.conf") {
+		if !strings.Contains(string(b), "Include ") || !strings.Contains(string(b), "config.d/tunn.conf") {
 			t.Fatalf("installer did not add Include line:\n%s", string(b))
 		}
 		incPath := filepath.Join(home, ".ssh", "config.d", "tunn.conf")
@@ -199,7 +199,7 @@ Host *
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(b), "Include config.d/tunn.conf") {
+		if !strings.Contains(string(b), "Include ") || !strings.Contains(string(b), "config.d/tunn.conf") {
 			t.Errorf("~/.ssh/config missing Include line:\n%s", b)
 		}
 		incPath := filepath.Join(m.dir, "home-mac", ".ssh", "config.d", "tunn.conf")
@@ -234,7 +234,7 @@ Host *
 			t.Fatalf("reconnect: code %d, want %d:\n%s", res.code, connectDeclined, output)
 		}
 		b2, _ := os.ReadFile(cfgPath)
-		if n := strings.Count(string(b2), "Include config.d/tunn.conf"); n != 1 {
+		if n := strings.Count(string(b2), "config.d/tunn.conf"); n != 1 {
 			t.Fatalf("%d Include lines after a refused reconnect:\n%s", n, b2)
 		}
 		ib2, _ := os.ReadFile(incPath)

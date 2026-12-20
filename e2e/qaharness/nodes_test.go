@@ -250,7 +250,7 @@ func TestManagedNodeDoesNotTouchOuterHome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected sandbox ssh config at %s: %v", sandboxSSHConfig, err)
 	}
-	if !strings.Contains(string(gotSandbox), "Include config.d/tunn.conf") {
+	if !strings.Contains(string(gotSandbox), "Include ") || !strings.Contains(string(gotSandbox), "config.d/tunn.conf") {
 		t.Errorf("sandbox ssh config missing Include line:\n%s", string(gotSandbox))
 	}
 	sandboxIncConfig := filepath.Join(mn.scratchDir, "home", ".ssh", "config.d", "tunn.conf")

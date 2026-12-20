@@ -25,7 +25,7 @@ func TestManagedBlockWrite(t *testing.T) {
 		t.Fatalf("first write: changed=%v err=%v", changed, err)
 	}
 	b, _ := os.ReadFile(path)
-	wantCfg := sshconfig.IncludeLine + "\n\n" + user
+	wantCfg := sshconfig.IncludeDirective(path) + "\n\n" + user
 	if string(b) != wantCfg {
 		t.Errorf("config mismatch:\ngot:\n%q\nwant:\n%q", string(b), wantCfg)
 	}

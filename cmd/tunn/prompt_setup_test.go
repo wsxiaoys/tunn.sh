@@ -153,7 +153,7 @@ func TestSetupModelViewClaudeNote(t *testing.T) {
 		"Set up on this machine",
 		"[✓]",
 		"ssh config",
-		"~/.ssh/config",
+		"~/.ssh/config.d/tunn.conf",
 		"agent skill",
 		"~/.agents/skills/tunn (+ ~/.claude)",
 		"auto update",

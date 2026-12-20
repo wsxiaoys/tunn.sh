@@ -79,7 +79,7 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 	if daemonCalls != 1 {
 		t.Errorf("installDaemon calls = %d, want 1", daemonCalls)
 	}
-	if b, _ := os.ReadFile(cfgPath); strings.Contains(string(b), sshconfig.IncludeLine) || strings.Contains(string(b), sshconfig.BlockStart) {
+	if b, _ := os.ReadFile(cfgPath); strings.Contains(string(b), sshconfig.IncludeLine) || strings.Contains(string(b), sshconfig.IncludeDirective(cfgPath)) || strings.Contains(string(b), sshconfig.BlockStart) {
 		t.Errorf("connect with SSHConfig=false left managed include/block behind:\n%s", string(b))
 	}
 	if _, err := os.Stat(sshconfig.IncludePath(cfgPath)); !os.IsNotExist(err) {

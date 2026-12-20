@@ -20,6 +20,7 @@ package sshconfig
 import (
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -48,6 +49,50 @@ const (
 // with the ssh config at configPath (e.g. ~/.ssh/config -> ~/.ssh/config.d/tunn.conf).
 func IncludePath(configPath string) string {
 	return filepath.Join(filepath.Dir(configPath), filepath.FromSlash(IncludeRel))
+}
+
+// IncludeDirective returns the Include directive line to write into configPath.
+// When configPath lives in the user's real OpenSSH home directory (<pw_dir>/.ssh
+// on Unix, %USERPROFILE%\.ssh on Windows), it returns the portable relative
+// directive (`Include config.d/tunn.conf`). Otherwise — e.g. in containers or
+// tests where $HOME != pw_dir, or when using a custom `-F` path — it returns an
+// absolute Include directive (quoted when containing whitespace), because
+// portable OpenSSH resolves relative Include paths against pw_dir/.ssh rather
+// than $HOME/.ssh or dirname(-F).
+func IncludeDirective(configPath string) string {
+	return includeDirectiveFor(runtime.GOOS, configPath, defaultSSHDir(runtime.GOOS))
+}
+
+func defaultSSHDir(goos string) string {
+	if goos == "windows" {
+		if h, err := os.UserHomeDir(); err == nil && h != "" {
+			return filepath.Join(h, ".ssh")
+		}
+		return ""
+	}
+	if u, err := user.Current(); err == nil && u.HomeDir != "" {
+		return filepath.Join(u.HomeDir, ".ssh")
+	}
+	return ""
+}
+
+func includeDirectiveFor(goos, configPath, sshDir string) string {
+	if sshDir != "" {
+		cfgDir := filepath.Clean(filepath.Dir(configPath))
+		wantDir := filepath.Clean(sshDir)
+		if (goos == "windows" && strings.EqualFold(cfgDir, wantDir)) || cfgDir == wantDir {
+			return IncludeLine
+		}
+	}
+	return formatIncludeLine(IncludePath(configPath))
+}
+
+func formatIncludeLine(incPath string) string {
+	p := filepath.ToSlash(filepath.Clean(incPath))
+	if strings.ContainsAny(p, " \t") {
+		return fmt.Sprintf(`Include "%s"`, p)
+	}
+	return "Include " + p
 }
 
 // Block renders the managed block. relay is the ssh host callers reach
@@ -140,7 +185,8 @@ func dialArgs(relay string) string {
 // preserving the rest of the file.
 func Replace(existing, block string) string {
 	if i := strings.Index(existing, BlockStart); i >= 0 {
-		if j := strings.Index(existing, BlockEnd); j >= i {
+		if rel := strings.Index(existing[i+len(BlockStart):], BlockEnd); rel >= 0 {
+			j := i + len(BlockStart) + rel
 			existing = existing[:i] + existing[j+len(BlockEnd):]
 		}
 	}
@@ -152,31 +198,32 @@ func Replace(existing, block string) string {
 }
 
 // EnsureInclude strips any legacy inline managed block from existing and
-// prepends IncludeLine at the top of the file if not already present (leaving
-// an existing IncludeLine in its current position so user overrides placed
-// above it are preserved).
+// prepends IncludeLine at the top of the file if not already present.
 func EnsureInclude(existing string) string {
+	return EnsureIncludeFor(existing, IncludeLine)
+}
+
+// EnsureIncludeFor strips any legacy inline managed block from existing and
+// prepends includeLine at the top of the file if not already present (leaving
+// an existing includeLine in its current position; note that in OpenSSH,
+// moving Include below a Host/Match block requires `Host *` or `Match all`
+// above it to keep the Include unconditional).
+func EnsureIncludeFor(existing, includeLine string) string {
 	existing = normalizeConfigText(existing)
-	for {
-		next, stripped := stripBlock(existing)
-		if !stripped {
-			break
-		}
-		existing = next
-	}
-	if hasIncludeLine(existing) {
+	existing, _ = stripAllBlocks(existing)
+	if hasIncludeLine(existing, includeLine) {
 		return existing
 	}
 	trimmed := strings.TrimLeft(existing, "\n")
 	if trimmed == "" {
-		return IncludeLine + "\n"
+		return includeLine + "\n"
 	}
-	return IncludeLine + "\n\n" + strings.TrimRight(trimmed, "\n") + "\n"
+	return includeLine + "\n\n" + strings.TrimRight(trimmed, "\n") + "\n"
 }
 
-func hasIncludeLine(s string) bool {
+func hasIncludeLine(s, includeLine string) bool {
 	for _, line := range strings.Split(s, "\n") {
-		if strings.TrimSpace(line) == IncludeLine {
+		if strings.TrimSpace(line) == includeLine {
 			return true
 		}
 	}
@@ -221,7 +268,8 @@ func installFor(goos, path, relay, port, identity string, dialMode bool, binPath
 		return false, err
 	}
 	raw := string(b)
-	next := EnsureInclude(raw)
+	incLine := includeDirectiveFor(goos, path, defaultSSHDir(goos))
+	next := EnsureIncludeFor(raw, incLine)
 	cfgChanged := err != nil || next != raw
 	if cfgChanged {
 		if err := writeAtomic(path, []byte(next)); err != nil {
@@ -232,9 +280,9 @@ func installFor(goos, path, relay, port, identity string, dialMode bool, binPath
 }
 
 // Remove deletes the managed include file paired with path and strips both
-// IncludeLine and any legacy inline managed block from path, preserving the
-// rest of the file and trimming excess blank lines. It returns (false, nil)
-// when nothing managed exists.
+// managed Include lines (relative and absolute) and any legacy inline managed
+// block from path, preserving the rest of the file and trimming excess blank
+// lines. It returns (false, nil) when nothing managed exists.
 func Remove(path string) (removed bool, err error) {
 	incPath := IncludePath(path)
 	if err := os.Remove(incPath); err == nil {
@@ -252,7 +300,7 @@ func Remove(path string) (removed bool, err error) {
 	}
 	existing := normalizeConfigText(string(b))
 	next, strippedBlock := stripAllBlocks(existing)
-	next, strippedInc := stripIncludeLines(next)
+	next, strippedInc := stripIncludeLines(next, incPath)
 	if !strippedBlock && !strippedInc {
 		return removed, nil
 	}
@@ -279,10 +327,11 @@ func stripBlock(existing string) (string, bool) {
 	if start < 0 {
 		return existing, false
 	}
-	end := strings.Index(existing, BlockEnd)
-	if end < start {
+	relEnd := strings.Index(existing[start+len(BlockStart):], BlockEnd)
+	if relEnd < 0 {
 		return existing, false
 	}
+	end := start + len(BlockStart) + relEnd
 	afterEnd := end + len(BlockEnd)
 	if afterEnd < len(existing) && existing[afterEnd] == '\n' {
 		afterEnd++
@@ -292,13 +341,20 @@ func stripBlock(existing string) (string, bool) {
 	return joinAroundRemoval(before, after), true
 }
 
-func stripIncludeLines(existing string) (string, bool) {
+func stripIncludeLines(existing, incPath string) (string, bool) {
+	absSlash := filepath.ToSlash(filepath.Clean(incPath))
+	candidates := map[string]bool{
+		IncludeLine:              true,
+		formatIncludeLine(incPath): true,
+		"Include " + absSlash:    true,
+		fmt.Sprintf(`Include "%s"`, absSlash): true,
+	}
 	removed := false
 	for {
 		lines := strings.Split(existing, "\n")
 		idx := -1
 		for i, line := range lines {
-			if strings.TrimSpace(line) == IncludeLine {
+			if candidates[strings.TrimSpace(line)] {
 				idx = i
 				break
 			}
@@ -370,10 +426,11 @@ func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
 		if start < 0 {
 			return false, nil
 		}
-		end := strings.Index(existingCfg, BlockEnd)
-		if end < start {
+		relEnd := strings.Index(existingCfg[start+len(BlockStart):], BlockEnd)
+		if relEnd < 0 {
 			return false, nil
 		}
+		end := start + len(BlockStart) + relEnd
 		oldBlock = existingCfg[start : end+len(BlockEnd)]
 	}
 
@@ -387,7 +444,8 @@ func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
 		}
 	}
 
-	nextCfg := EnsureInclude(rawCfg)
+	incLine := includeDirectiveFor(goos, path, defaultSSHDir(goos))
+	nextCfg := EnsureIncludeFor(rawCfg, incLine)
 	cfgChanged := cfgErr != nil || nextCfg != rawCfg
 	if cfgChanged {
 		if err := writeAtomic(path, []byte(nextCfg)); err != nil {
@@ -447,9 +505,10 @@ func writeAtomic(path string, b []byte) error {
 }
 
 // Snippet is a self-contained POSIX sh program that installs the managed
-// block into $HOME/.ssh/config, replacing any prior block by its markers. It
-// needs no tunn binary: the caller pipes it to its own shell (`ssh tunn.sh
-// install --dial=false | sh`). It is idempotent.
+// config at $HOME/.ssh/config.d/tunn.conf and includes it from
+// $HOME/.ssh/config (migrating any legacy inline block). It needs no tunn
+// binary: the caller pipes it to its own shell (`ssh tunn.sh install
+// --dial=false | sh`). It is idempotent.
 func Snippet(relay, port, identity string) string {
 	return InstallScript(relay, Block(relay, port, identity))
 }
@@ -467,7 +526,8 @@ set -eu
 // BlockInstaller is the part of the installer after the shebang and `set -eu`:
 // it writes the managed config to $HOME/.ssh/config.d/tunn.conf and ensures
 // $HOME/.ssh/config includes it at the top, stripping any legacy inline block
-// while preserving the rest of the file.
+// while preserving the rest of the file (and leaving $HOME/.ssh/config
+// untouched when already up to date, preserving symlinks and read-only files).
 func BlockInstaller(relay, block string) string {
 	return `umask 077
 mkdir -p "$HOME/.ssh/config.d"
@@ -480,17 +540,37 @@ cat > "$inc_tmp" <<'TUNN_BLOCK'
 ` + block + `TUNN_BLOCK
 chmod 600 "$inc_tmp"
 mv "$inc_tmp" "$inc"
+inc_line=` + shq(IncludeLine) + `
+pw_dir=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)
+if [ -n "$pw_dir" ] && [ "$HOME" != "$pw_dir" ]; then
+  case "$inc" in
+    *" "*|*"	"*) inc_line="Include \"$inc\"" ;;
+    *) inc_line="Include $inc" ;;
+  esac
+fi
 if [ -f "$cfg" ]; then
-  awk -v s=` + shq(BlockStart) + ` -v e=` + shq(BlockEnd) + ` -v inc=` + shq(IncludeLine) + ` '
-    index($0,s)==1 { skip=1; next }
-    index($0,e)==1 { skip=0; next }
-    skip { next }
+  awk -v s=` + shq(BlockStart) + ` -v e=` + shq(BlockEnd) + ` -v inc="$inc_line" -v bom="$(printf '\357\273\277')" '
+    NR==1 && index($0,bom)==1 { $0=substr($0,length(bom)+1); norm=1 }
+    { if (sub(/\r$/, "")) norm=1 }
+    !skip && index($0,s)==1 { skip=1; bn=0; buf[++bn]=$0; next }
+    skip {
+      if (index($0,e)==1) { skip=0; bn=0; stripped=1; next }
+      buf[++bn]=$0
+      next
+    }
     {
       trimmed=$0; sub(/^[ \t]+/, "", trimmed); sub(/[ \t]+$/, "", trimmed)
       if (trimmed == inc) has_inc=1
       lines[++n]=$0
     }
     END {
+      if (skip) {
+        for (i=1;i<=bn;i++) lines[++n]=buf[i]
+      }
+      if (has_inc && !stripped && !norm) {
+        for (i=1;i<=n;i++) print lines[i]
+        exit 0
+      }
       while (n>0 && lines[n]=="") n--
       first=1
       while (first<=n && lines[first]=="") first++
@@ -501,11 +581,17 @@ if [ -f "$cfg" ]; then
       for (i=first;i<=n;i++) print lines[i]
     }
   ' "$cfg" > "$tmp"
+  if ! cmp -s "$tmp" "$cfg" 2>/dev/null; then
+    chmod 600 "$tmp"
+    mv "$tmp" "$cfg"
+  else
+    rm -f "$tmp"
+  fi
 else
-  printf '%s\n' ` + shq(IncludeLine) + ` > "$tmp"
+  printf '%s\n' "$inc_line" > "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$cfg"
 fi
-chmod 600 "$tmp"
-mv "$tmp" "$cfg"
 echo "tunn.sh: installed ssh config in $inc (included from $cfg)" >&2
 `
 }
@@ -556,18 +642,29 @@ try {
   if (Test-Path -LiteralPath $incTmp) { Remove-Item -LiteralPath $incTmp -Force -ErrorAction SilentlyContinue }
 }
 $kept = New-Object System.Collections.Generic.List[string]
+$buf = New-Object System.Collections.Generic.List[string]
 $hasInc = $false
-if (Test-Path -LiteralPath $cfg) {
-  $raw = [IO.File]::ReadAllText($cfg) -replace "` + "`r`n" + `", "` + "`n" + `"
+$stripped = $false
+$cfgExists = Test-Path -LiteralPath $cfg
+$rawOrig = ''
+$hasBOM = $false
+if ($cfgExists) {
+  $bytes = [IO.File]::ReadAllBytes($cfg)
+  if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $hasBOM = $true }
+  $rawOrig = [IO.File]::ReadAllText($cfg)
+  $raw = $rawOrig -replace "` + "`r`n" + `", "` + "`n" + `"
   $skip = $false
   foreach ($line in ($raw -split "` + "`n" + `")) {
-    if ($line.StartsWith($start)) { $skip = $true; continue }
-    if ($line.StartsWith($end)) { $skip = $false; continue }
-    if (-not $skip) {
-      if ($line.Trim() -eq $incLine) { $hasInc = $true }
-      [void]$kept.Add($line)
+    if (-not $skip -and $line.StartsWith($start)) { $skip = $true; $buf.Clear(); [void]$buf.Add($line); continue }
+    if ($skip) {
+      if ($line.StartsWith($end)) { $skip = $false; $buf.Clear(); $stripped = $true; continue }
+      [void]$buf.Add($line)
+      continue
     }
+    if ($line.Trim() -eq $incLine) { $hasInc = $true }
+    [void]$kept.Add($line)
   }
+  if ($skip) { $kept.AddRange($buf) }
   while ($kept.Count -gt 0 -and $kept[$kept.Count - 1] -eq '') {
     $kept.RemoveAt($kept.Count - 1)
   }
@@ -575,19 +672,23 @@ if (Test-Path -LiteralPath $cfg) {
     $kept.RemoveAt(0)
   }
 }
-if ($hasInc) {
-  $out = ($kept -join "` + "`n" + `") + "` + "`n" + `"
-} elseif ($kept.Count -gt 0) {
-  $out = $incLine + "` + "`n`n" + `" + ($kept -join "` + "`n" + `") + "` + "`n" + `"
+if ($cfgExists -and $hasInc -and -not $stripped -and -not $hasBOM -and -not $rawOrig.Contains("` + "`r`n" + `")) {
+  # Already includes tunn.conf cleanly; leave $cfg untouched (preserves symlinks/read-only).
 } else {
-  $out = $incLine + "` + "`n" + `"
-}
-$tmp = "$cfg.tunn.$PID"
-try {
-  [IO.File]::WriteAllText($tmp, $out, [Text.UTF8Encoding]::new($false))
-  Move-Item -LiteralPath $tmp -Destination $cfg -Force
-} finally {
-  if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  if ($hasInc) {
+    $out = ($kept -join "` + "`n" + `") + "` + "`n" + `"
+  } elseif ($kept.Count -gt 0) {
+    $out = $incLine + "` + "`n`n" + `" + ($kept -join "` + "`n" + `") + "` + "`n" + `"
+  } else {
+    $out = $incLine + "` + "`n" + `"
+  }
+  $tmp = "$cfg.tunn.$PID"
+  try {
+    [IO.File]::WriteAllText($tmp, $out, [Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $tmp -Destination $cfg -Force
+  } finally {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  }
 }
 [Console]::Error.WriteLine("tunn.sh: installed ssh config in $inc (included from $cfg)")
 `
