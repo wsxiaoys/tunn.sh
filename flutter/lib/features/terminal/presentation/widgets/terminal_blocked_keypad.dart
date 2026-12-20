@@ -75,8 +75,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
                               onPressed: enabled
                                   ? () {
                                       controller.sendText(ch);
-                                      controller
-                                          .notifyBlockedReplySent();
+                                      controller.notifyBlockedReplySent();
                                     }
                                   : null,
                             ),
@@ -127,8 +126,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
                             onPressed: enabled
                                 ? () {
                                     controller.sendKey(VtKey.escape);
-                                    controller
-                                        .notifyBlockedReplySent();
+                                    controller.notifyBlockedReplySent();
                                   }
                                 : null,
                           ),
@@ -196,8 +194,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
                             onPressed: enabled
                                 ? () {
                                     controller.sendKey(VtKey.enter);
-                                    controller
-                                        .notifyBlockedReplySent();
+                                    controller.notifyBlockedReplySent();
                                   }
                                 : null,
                           ),
