@@ -354,13 +354,11 @@ func (l *earlyLink) close() error {
 	}
 	if recSt != nil && recSt != st {
 		recSt.CancelRead(0)
+		_ = recSt.SetWriteDeadline(time.Now())
 		_ = recSt.Close()
 	}
 	if recConn != nil && recConn != conn {
 		_ = recConn.CloseWithError(0, "")
 	}
-	st.CancelRead(0)
-	err := st.Close()
-	_ = conn.CloseWithError(0, "")
-	return err
+	return closeQUICStreamAndConn(st, conn)
 }
