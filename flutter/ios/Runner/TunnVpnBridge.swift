@@ -71,7 +71,10 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
             request: TunnVpnIpcRequest(cmd: .status)
           ) { response in
             if let response = response, response.ok {
-              self.lastExitNode = response.node ?? self.lastExitNode
+              if let rawNode = response.node {
+                let trimmed = rawNode.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.lastExitNode = trimmed.isEmpty ? nil : trimmed
+              }
               self.lastExitStatus = response.status ?? self.lastExitStatus
               self.lastRoutePolicy = response.policy ?? self.lastRoutePolicy
             }
@@ -493,7 +496,8 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
           )
           return
         }
-        self.lastExitNode = response.node ?? (nodeName.isEmpty ? nil : nodeName)
+        let rawNode = (response.node ?? nodeName).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.lastExitNode = rawNode.isEmpty ? nil : rawNode
         self.lastExitStatus = response.status ?? ""
         continuation.resume(
           returning: self.snapshot(

@@ -171,6 +171,9 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// Whether System VPN (TUN) mode is enabled.
   bool get vpnModeEnabled => proxyState.vpnModeEnabled;
 
+  /// Current OS-level System VPN tunnel status.
+  SystemVpnStatus get vpnStatus => proxyState.vpnStatus;
+
   /// Whether the OS VPN profile has been installed.
   bool get vpnProfileInstalled => proxyState.vpnProfileInstalled;
 
@@ -183,7 +186,7 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// The last System VPN startup or disconnect error, or null.
   String? get vpnLastError => proxyState.vpnLastError;
 
-  /// Whether System VPN is actively routing traffic through an exit node.
+  /// Whether System VPN is actively running (including in Direct mode).
   bool get isSystemVpnActive => proxyState.isSystemVpnActive;
 
   /// Updates the System VPN mode flag synchronously (used by UI-only tests).

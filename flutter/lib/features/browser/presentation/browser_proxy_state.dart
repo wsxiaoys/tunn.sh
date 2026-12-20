@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 
@@ -66,6 +67,7 @@ class BrowserProxyState extends ChangeNotifier {
   BrowserExitStatus _exitStatus = BrowserExitStatus.off;
   String _exitRoute = '';
   bool _vpnModeEnabled = false;
+  SystemVpnStatus _vpnStatus = SystemVpnStatus.disconnected;
   bool _vpnProfileInstalled = false;
   bool _vpnPermissionDenied = false;
   bool _vpnBusy = false;
@@ -98,6 +100,9 @@ class BrowserProxyState extends ChangeNotifier {
   /// Whether System VPN (TUN) mode is enabled.
   bool get vpnModeEnabled => _vpnModeEnabled;
 
+  /// Current OS-level System VPN tunnel status.
+  SystemVpnStatus get vpnStatus => _vpnStatus;
+
   /// Whether the OS VPN profile is currently installed.
   bool get vpnProfileInstalled => _vpnProfileInstalled;
 
@@ -110,12 +115,9 @@ class BrowserProxyState extends ChangeNotifier {
   /// The last System VPN startup or disconnect error, or null.
   String? get vpnLastError => _vpnLastError;
 
-  /// Whether System VPN mode is actively routing traffic through an exit node
-  /// (so the built-in browser should bypass its loopback SOCKS5 proxy).
-  bool get isSystemVpnActive =>
-      _vpnModeEnabled &&
-      _exitNodeName != null &&
-      _exitStatus != BrowserExitStatus.off;
+  /// Whether System VPN mode is actively running (so the built-in browser
+  /// should bypass its loopback SOCKS5 proxy), including in Direct mode.
+  bool get isSystemVpnActive => _vpnModeEnabled && _vpnStatus.isActive;
 
   /// Updates the System VPN mode flag and notifies listeners if it changed.
   /// Enabling clears any prior permission-denied state.
@@ -126,6 +128,19 @@ class BrowserProxyState extends ChangeNotifier {
     }
     _vpnModeEnabled = enabled;
     _vpnPermissionDenied = nextDenied;
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return true;
+  }
+
+  /// Updates the OS-level System VPN tunnel status and notifies listeners if it
+  /// changed.
+  bool setVpnStatus(SystemVpnStatus status) {
+    if (_vpnStatus == status) {
+      return false;
+    }
+    _vpnStatus = status;
     if (!_disposed) {
       notifyListeners();
     }

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/presentation/browser_proxy_state.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
@@ -269,7 +270,7 @@ void main() {
         await tester.tap(find.text('Open Network'));
         await tester.pumpAndSettle();
 
-        expect(find.text('Profile ready · Select a node to connect'), findsOneWidget);
+        expect(find.text('Active · Direct'), findsOneWidget);
 
         // Async VPN failure updates the open sheet live.
         notifier.value = 'tun: CreateTUNFromFile: operation not permitted';
@@ -287,7 +288,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(errorTextFinder, findsNothing);
-        expect(find.text('Profile ready · Select a node to connect'), findsOneWidget);
+        expect(find.text('Active · Direct'), findsOneWidget);
       },
     );
   });
@@ -446,9 +447,34 @@ void main() {
         expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
         expect(find.text('Active · Direct WAN'), findsNothing);
         expect(
-          find.text('Profile ready · Select a node to connect'),
+          find.text('Active · Direct'),
           findsOneWidget,
         );
+      },
+    );
+
+    testWidgets(
+      'System VPN row shows Connecting… while vpnStatus is connecting in Direct mode',
+      (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            home: const Scaffold(
+              body: NetworkSheet(
+                state: NetworkSheetStateData(
+                  nodes: _sampleNodes,
+                  selectedNodeName: null,
+                  status: BrowserExitStatus.off,
+                  vpnModeEnabled: true,
+                  vpnStatus: SystemVpnStatus.connecting,
+                  vpnProfileInstalled: true,
+                ),
+              ),
+            ),
+          ),
+        );
+
+        expect(find.text('Connecting…'), findsOneWidget);
       },
     );
   });
