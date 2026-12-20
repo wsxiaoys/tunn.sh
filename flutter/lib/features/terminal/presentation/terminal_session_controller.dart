@@ -48,8 +48,8 @@ class TerminalSessionController extends ChangeNotifier {
     this.switchRedrawGrace = const Duration(milliseconds: 400),
     this.switchResetGrace = const Duration(milliseconds: 2500),
     this.linkReconnectNoticeDelay = const Duration(milliseconds: 1500),
-    this.optimisticUnblockTtl = const Duration(seconds: 3),
-    this.optimisticUnblockReconcileDelay = const Duration(milliseconds: 400),
+    this.blockedReplyPollDelay = const Duration(milliseconds: 250),
+    this.blockedReplyFollowUpDelay = const Duration(milliseconds: 750),
     DateTime Function() clock = DateTime.now,
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
     bool autoResize = true,
@@ -101,9 +101,8 @@ class TerminalSessionController extends ChangeNotifier {
       isSynchronizedOutputActive: () =>
           !terminal.isDisposed &&
           terminal.isModeEnabled(TerminalMode.synchronizedOutput),
-      optimisticUnblockTtl: optimisticUnblockTtl,
-      optimisticUnblockReconcileDelay: optimisticUnblockReconcileDelay,
-      clock: clock,
+      blockedReplyPollDelay: blockedReplyPollDelay,
+      blockedReplyFollowUpDelay: blockedReplyFollowUpDelay,
       snapshotAgents: snapshotAgents,
     );
     _focus = TerminalSessionFocusTracker(
@@ -228,14 +227,13 @@ class TerminalSessionController extends ChangeNotifier {
   /// seamless.
   final Duration linkReconnectNoticeDelay;
 
-  /// How long an optimistic unblock projection (`blocked` -> `working`) stays
-  /// active before rolling back if the node still reports the same blocked
-  /// state.
-  final Duration optimisticUnblockTtl;
+  /// Delay after a blocked-prompt reply before the first accelerated
+  /// `tunn.ctrl:0` state poll confirms whether the agent left `blocked`.
+  final Duration blockedReplyPollDelay;
 
-  /// Delay after an optimistic unblock before scheduling an accelerated
-  /// `tunn.ctrl:0` state poll to confirm the transition.
-  final Duration optimisticUnblockReconcileDelay;
+  /// Follow-up poll delay (measured from the reply) if the first accelerated
+  /// poll still reports the active tab as `blocked`.
+  final Duration blockedReplyFollowUpDelay;
 
   /// The session's files cache and prefetch coordinator. Created on first use
   /// so it can bind the (overridable) [openSftp] and [exec] of this instance.
@@ -416,11 +414,10 @@ class TerminalSessionController extends ChangeNotifier {
   /// expires or the terminal page closes).
   void clearExpectedBlockedTab() => _ctrl.clearExpectedBlockedTab();
 
-  /// Optimistically marks the active blocked tab as working immediately after
-  /// the user submits a reply, accelerating the next state poll and rolling
-  /// back after [optimisticUnblockTtl] if the prompt remains blocked.
-  void markActiveTabOptimisticallyUnblocked() =>
-      _ctrl.markActiveTabOptimisticallyUnblocked();
+  /// Schedules accelerated `tunn.ctrl:0` state polls after the user submits a
+  /// reply to a blocked prompt, confirming whether the agent left `blocked`
+  /// without mutating tab status optimistically.
+  void notifyBlockedReplySent() => _ctrl.notifyBlockedReplySent();
 
   /// Whether a tab switch or new-tab creation is in progress (in-flight
   /// `selectTab`/`newTab` or awaiting the target tab's redraw bytes).

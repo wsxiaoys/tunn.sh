@@ -36,9 +36,8 @@ class TerminalCtrlCoordinator {
     this._onLastTabCloseRolledBack,
     this._onLastTabClosed,
     bool Function()? isSynchronizedOutputActive,
-    this.optimisticUnblockTtl = const Duration(seconds: 3),
-    this.optimisticUnblockReconcileDelay = const Duration(milliseconds: 400),
-    this.clock = DateTime.now,
+    this.blockedReplyPollDelay = const Duration(milliseconds: 250),
+    this.blockedReplyFollowUpDelay = const Duration(milliseconds: 750),
     List<RoomAgent> snapshotAgents = const [],
   }) {
     _snapshotTabs = snapshotTabsFromRoomAgents(snapshotAgents);
@@ -104,9 +103,8 @@ class TerminalCtrlCoordinator {
   final Duration cpuWarmupDelay;
   final Duration switchRedrawGrace;
   final Duration switchResetGrace;
-  final Duration optimisticUnblockTtl;
-  final Duration optimisticUnblockReconcileDelay;
-  final DateTime Function() clock;
+  final Duration blockedReplyPollDelay;
+  final Duration blockedReplyFollowUpDelay;
   final RemoteGitBranchResolver branchResolver;
 
   final bool Function() _isConnected;
@@ -161,13 +159,12 @@ class TerminalCtrlCoordinator {
   // until a live TermState snapshot confirms that tab's real status.
   String? _expectedBlockedTabId;
 
-  // Tabs optimistically projected from `blocked` -> `working` immediately after
-  // the user replies, until a live TermState confirms the transition, a newer
-  // blocked prompt arrives, or the TTL rolls the projection back.
-  final Map<String, ({String blockedSince, DateTime expiresAt})>
-  _optimisticUnblocks = <String, ({String blockedSince, DateTime expiresAt})>{};
-  Timer? _optimisticUnblockTimer;
-  Timer? _optimisticUnblockReconcileTimer;
+  // Short-lived accelerated state-poll timers scheduled after the user submits
+  // a reply to a blocked prompt, so live `tunn.ctrl:0` state confirms whether
+  // the agent left `blocked` (or moved to a follow-up question) without
+  // waiting for the regular `statePollInterval`.
+  Timer? _blockedReplyPollTimer;
+  Timer? _blockedReplyFollowUpTimer;
 
   bool _disposed = false;
 
@@ -200,26 +197,7 @@ class TerminalCtrlCoordinator {
     if (isUsingSnapshotTabs) {
       return _snapshotTabs;
     }
-    if (_optimisticUnblocks.isEmpty) {
-      return _tabs;
-    }
-    final now = clock();
-    List<TerminalTab>? projected;
-    for (var i = 0; i < _tabs.length; i++) {
-      final tab = _tabs[i];
-      if (_isOptimisticallyUnblocked(tab, now)) {
-        projected ??= List<TerminalTab>.of(_tabs);
-        projected[i] = tab.copyWith(
-          status: AgentStatus(
-            state: AgentState.working,
-            prevMsg: tab.status!.prevMsg,
-          ),
-        );
-      }
-    }
-    return projected == null
-        ? _tabs
-        : List<TerminalTab>.unmodifiable(projected);
+    return _tabs;
   }
 
   List<TermHarness> get availableHarnesses => _harnesses;
@@ -315,161 +293,46 @@ class TerminalCtrlCoordinator {
     _onNotifyStatus();
   }
 
-  /// Optimistically projects the focused blocked tab to [AgentState.working]
-  /// after the user submits a reply, and schedules an accelerated state poll
-  /// plus a TTL rollback timer if the node still reports the same blocked state.
-  void markActiveTabOptimisticallyUnblocked() {
-    if (_disposed || !_isConnected()) {
+  /// Schedules accelerated `tunn.ctrl:0` state polls after the user submits a
+  /// reply to a blocked prompt.
+  ///
+  /// Does not mutate tab state optimistically: [isActiveTabBlocked] stays true
+  /// until live `TermState` confirms the prompt left `blocked`, avoiding
+  /// keypad flicker on consecutive multi-question prompts.
+  void notifyBlockedReplySent() {
+    if (_disposed ||
+        !_isConnected() ||
+        _getAux() == null ||
+        !isActiveTabBlocked) {
       return;
     }
-    final clearedExpectedId = _expectedBlockedTabId;
-    if (clearedExpectedId != null) {
-      _expectedBlockedTabId = null;
-    }
-    final active = activeTab;
-    String? targetTabId;
-    var blockedSince = '';
-    if (active != null && (active.status?.isBlocked ?? false)) {
-      targetTabId = active.id;
-      blockedSince = active.status!.since.trim();
-    } else if (clearedExpectedId != null &&
-        (active == null || active.id == clearedExpectedId)) {
-      targetTabId = clearedExpectedId;
-    }
-    if (targetTabId != null) {
-      _optimisticUnblocks[targetTabId] = (
-        blockedSince: blockedSince,
-        expiresAt: clock().add(optimisticUnblockTtl),
-      );
-      _rescheduleOptimisticUnblockTimer();
-      _scheduleOptimisticUnblockReconcile();
-      _onNotifyStatus();
-      return;
-    }
-    if (clearedExpectedId != null) {
-      _onNotifyStatus();
-    }
-  }
-
-  bool _isOptimisticallyUnblocked(TerminalTab tab, DateTime now) {
-    final entry = _optimisticUnblocks[tab.id];
-    if (entry == null || !entry.expiresAt.isAfter(now)) {
-      return false;
-    }
-    return tab.status?.isBlocked ?? false;
-  }
-
-  void _clearOptimisticUnblocks() {
-    _optimisticUnblocks.clear();
-    _optimisticUnblockTimer?.cancel();
-    _optimisticUnblockTimer = null;
-    _optimisticUnblockReconcileTimer?.cancel();
-    _optimisticUnblockReconcileTimer = null;
-  }
-
-  bool _pruneExpiredOptimisticUnblocks() {
-    if (_optimisticUnblocks.isEmpty) {
-      return false;
-    }
-    final now = clock();
-    var removed = false;
-    _optimisticUnblocks.removeWhere((_, entry) {
-      final expired = !entry.expiresAt.isAfter(now);
-      if (expired) {
-        removed = true;
-      }
-      return expired;
-    });
-    return removed;
-  }
-
-  void _rescheduleOptimisticUnblockTimer() {
-    _optimisticUnblockTimer?.cancel();
-    _optimisticUnblockTimer = null;
-    if (_disposed || _optimisticUnblocks.isEmpty) {
-      _optimisticUnblockReconcileTimer?.cancel();
-      _optimisticUnblockReconcileTimer = null;
-      return;
-    }
-    DateTime? earliest;
-    for (final entry in _optimisticUnblocks.values) {
-      if (earliest == null || entry.expiresAt.isBefore(earliest)) {
-        earliest = entry.expiresAt;
-      }
-    }
-    if (earliest == null) {
-      return;
-    }
-    final remaining = earliest.difference(clock());
-    final delay = remaining.isNegative ? Duration.zero : remaining;
-    _optimisticUnblockTimer = Timer(delay, _handleOptimisticUnblockExpiry);
-  }
-
-  void _handleOptimisticUnblockExpiry() {
-    _optimisticUnblockTimer = null;
-    if (_disposed) {
-      return;
-    }
-    final removed = _pruneExpiredOptimisticUnblocks();
-    _rescheduleOptimisticUnblockTimer();
-    if (removed) {
-      _onNotifyStatus();
-    }
-  }
-
-  void _scheduleOptimisticUnblockReconcile() {
-    if (_disposed || !_isConnected() || _getAux() == null) {
-      return;
-    }
-    if (_optimisticUnblockReconcileTimer != null) {
-      return;
-    }
-    _optimisticUnblockReconcileTimer = Timer(
-      optimisticUnblockReconcileDelay,
-      () {
-        _optimisticUnblockReconcileTimer = null;
+    _cancelBlockedReplyPolls();
+    if (blockedReplyPollDelay > Duration.zero) {
+      _blockedReplyPollTimer = Timer(blockedReplyPollDelay, () {
+        _blockedReplyPollTimer = null;
         if (_disposed || !_isConnected() || _getAux() == null) {
           return;
         }
         _reconcileTabs();
-      },
-    );
+      });
+    }
+    if (blockedReplyFollowUpDelay > Duration.zero &&
+        blockedReplyFollowUpDelay > blockedReplyPollDelay) {
+      _blockedReplyFollowUpTimer = Timer(blockedReplyFollowUpDelay, () {
+        _blockedReplyFollowUpTimer = null;
+        if (_disposed || !_isConnected() || _getAux() == null) {
+          return;
+        }
+        _reconcileTabs();
+      });
+    }
   }
 
-  bool _reconcileOptimisticUnblocks(List<TerminalTab> liveTabs) {
-    if (_optimisticUnblocks.isEmpty) {
-      return false;
-    }
-    var removed = _pruneExpiredOptimisticUnblocks();
-    if (_optimisticUnblocks.isNotEmpty) {
-      final liveById = <String, TerminalTab>{
-        for (final tab in liveTabs) tab.id: tab,
-      };
-      final toRemove = <String>[];
-      for (final entry in _optimisticUnblocks.entries) {
-        final liveTab = liveById[entry.key];
-        final liveStatus = liveTab?.status;
-        if (liveTab == null || liveStatus == null || !liveStatus.isBlocked) {
-          toRemove.add(entry.key);
-        } else {
-          final recordedSince = entry.value.blockedSince;
-          final liveSince = liveStatus.since.trim();
-          if (recordedSince.isNotEmpty &&
-              liveSince.isNotEmpty &&
-              liveSince != recordedSince) {
-            toRemove.add(entry.key);
-          }
-        }
-      }
-      for (final id in toRemove) {
-        _optimisticUnblocks.remove(id);
-        removed = true;
-      }
-    }
-    if (removed) {
-      _rescheduleOptimisticUnblockTimer();
-    }
-    return removed;
+  void _cancelBlockedReplyPolls() {
+    _blockedReplyPollTimer?.cancel();
+    _blockedReplyPollTimer = null;
+    _blockedReplyFollowUpTimer?.cancel();
+    _blockedReplyFollowUpTimer = null;
   }
 
   TerminalTab? _findTab(String id) => findTabById(
@@ -643,13 +506,13 @@ class TerminalCtrlCoordinator {
     _cpuWarmupTimer?.cancel();
     _stateTimer = null;
     _cpuWarmupTimer = null;
-    _clearOptimisticUnblocks();
+    _cancelBlockedReplyPolls();
     _pollingState = false;
     _statePollCount = 0;
   }
 
   void clearStatus({bool preservePendingNavigation = false}) {
-    _clearOptimisticUnblocks();
+    _cancelBlockedReplyPolls();
     _tabActions.resetMutations();
     if (preservePendingNavigation) {
       _switchTracker.prepareForSilentReconnect();
@@ -831,9 +694,6 @@ class TerminalCtrlCoordinator {
       if (!listEquals(state.tabs, _tabs)) {
         _tabs = state.tabs;
       }
-      if (_reconcileOptimisticUnblocks(state.tabs)) {
-        changed = true;
-      }
       if (!listEquals(previousTabs, tabs)) {
         changed = true;
       }
@@ -860,6 +720,9 @@ class TerminalCtrlCoordinator {
         changed = true;
       }
     }
+    if (applyTabs && !isActiveTabBlocked) {
+      _cancelBlockedReplyPolls();
+    }
     if (!listEquals(state.harnesses, _harnesses)) {
       _harnesses = state.harnesses;
       changed = true;
@@ -885,21 +748,25 @@ class TerminalCtrlCoordinator {
     }
   }
 
-  Future<bool> selectTab(String id, {bool silentFailure = false}) =>
-      _tabActions.selectTab(id, silentFailure: silentFailure);
+  Future<bool> selectTab(String id, {bool silentFailure = false}) {
+    _cancelBlockedReplyPolls();
+    return _tabActions.selectTab(id, silentFailure: silentFailure);
+  }
 
-  Future<bool> newTab({String? cwd, String? harness, String? prompt}) =>
-      _tabActions.newTab(cwd: cwd, harness: harness, prompt: prompt);
+  Future<bool> newTab({String? cwd, String? harness, String? prompt}) {
+    _cancelBlockedReplyPolls();
+    return _tabActions.newTab(cwd: cwd, harness: harness, prompt: prompt);
+  }
 
   Future<bool> closeTab(String id) {
-    if (_optimisticUnblocks.remove(id) != null) {
-      _rescheduleOptimisticUnblockTimer();
-    }
+    _cancelBlockedReplyPolls();
     return _tabActions.closeTab(id);
   }
 
-  Future<bool> selectAdjacentTab(int offset) =>
-      _tabActions.selectAdjacentTab(offset);
+  Future<bool> selectAdjacentTab(int offset) {
+    _cancelBlockedReplyPolls();
+    return _tabActions.selectAdjacentTab(offset);
+  }
 
   void _emitStateApplied() {
     _emitEvent('state_applied', {

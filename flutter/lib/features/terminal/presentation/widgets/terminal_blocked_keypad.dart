@@ -76,7 +76,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
                                   ? () {
                                       controller.sendText(ch);
                                       controller
-                                          .markActiveTabOptimisticallyUnblocked();
+                                          .notifyBlockedReplySent();
                                     }
                                   : null,
                             ),
@@ -128,7 +128,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
                                 ? () {
                                     controller.sendKey(VtKey.escape);
                                     controller
-                                        .markActiveTabOptimisticallyUnblocked();
+                                        .notifyBlockedReplySent();
                                   }
                                 : null,
                           ),
@@ -197,7 +197,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
                                 ? () {
                                     controller.sendKey(VtKey.enter);
                                     controller
-                                        .markActiveTabOptimisticallyUnblocked();
+                                        .notifyBlockedReplySent();
                                   }
                                 : null,
                           ),
