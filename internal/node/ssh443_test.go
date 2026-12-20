@@ -341,6 +341,25 @@ func TestRunSSH443Recovers22AfterRoamToOpenNetwork(t *testing.T) {
 	}
 }
 
+// logTriggerWriter forwards writes to w, tracks writes in a per-writer buffer,
+// and invokes onMatch once when that per-writer buffer contains substr.
+type logTriggerWriter struct {
+	w       *lockedBuf
+	seen    lockedBuf
+	substr  string
+	once    sync.Once
+	onMatch func()
+}
+
+func (l *logTriggerWriter) Write(p []byte) (int, error) {
+	n, err := l.w.Write(p)
+	_, _ = l.seen.Write(p[:n])
+	if strings.Contains(l.seen.String(), l.substr) {
+		l.once.Do(l.onMatch)
+	}
+	return n, err
+}
+
 // TestHandshakeAndRunConnectReconnectWording verifies that first-connect logs
 // use "could not connect" / "connected to", while subsequent reconnects use
 // "disconnected" / "reconnected to" even when Run passes a fresh per-attempt
@@ -365,9 +384,19 @@ func TestHandshakeAndRunConnectReconnectWording(t *testing.T) {
 		}
 		defer ssess.Close()
 
+		ready := make(chan struct{})
+		var readyOnce sync.Once
+		signalReady := func() { readyOnce.Do(func() { close(ready) }) }
+		logW := &logTriggerWriter{
+			w:       hsLog,
+			substr:  "test-room as node-1",
+			onMatch: signalReady,
+		}
+
 		srvDone := make(chan struct{})
 		go func() {
 			defer close(srvDone)
+			defer ssess.Close()
 			st, err := ssess.AcceptStream()
 			if err != nil {
 				return
@@ -377,11 +406,22 @@ func TestHandshakeAndRunConnectReconnectWording(t *testing.T) {
 				return
 			}
 			_ = pc.Send(proto.Msg{Type: proto.TypeWelcome, Room: "test-room", Name: "node-1"})
-			_ = ssess.Close()
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-ready:
+			case <-timer.C:
+			}
 		}()
 
 		attemptConnected := false
-		_ = handshake(csess, Config{Server: "tunn.sh", DataDir: t.TempDir(), Log: hsLog}, srv, nil, &attemptConnected, false)
+		hsDone := make(chan struct{})
+		go func() {
+			defer close(hsDone)
+			defer signalReady()
+			_ = handshake(csess, Config{Server: "tunn.sh", DataDir: t.TempDir(), Log: logW}, srv, nil, &attemptConnected, false)
+		}()
+		<-hsDone
 		<-srvDone
 		if !attemptConnected {
 			t.Fatal("handshake did not set attemptConnected = true")
