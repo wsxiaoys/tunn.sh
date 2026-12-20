@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -294,7 +292,10 @@ class _TerminalPaneState extends State<TerminalPane> {
                       failed: failed,
                       palette: style.palette,
                       brightness: style.brightness,
-                      onReconnect: () => unawaited(widget.session.reconnect()),
+                      onReconnect: () =>
+                          widget.session.reconnectOnUserIntent(
+                            allowFailed: true,
+                          ),
                     ),
                   ),
               },

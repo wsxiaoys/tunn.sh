@@ -44,39 +44,43 @@ class TerminalDisconnectedOverlay extends StatelessWidget {
               'shell.';
     final muted = palette.mutedForegroundFor(brightness);
     final foreground = palette.foregroundFor(brightness);
-    return TunnSurfaceOverlay(
-      key: const ValueKey('terminal-disconnected-overlay'),
-      backgroundColor: palette
-          .terminalBackgroundFor(brightness)
-          .withValues(alpha: 0.88),
-      loading: isReconnecting,
-      spinnerColor: palette.accentFor(brightness),
-      indicator: isReconnecting
-          ? null
-          : Icon(
-              failed ? Icons.error_outline_rounded : Icons.link_off_rounded,
-              size: 28,
-              color: muted,
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: isReconnecting ? null : onReconnect,
+      child: TunnSurfaceOverlay(
+        key: const ValueKey('terminal-disconnected-overlay'),
+        backgroundColor: palette
+            .terminalBackgroundFor(brightness)
+            .withValues(alpha: 0.88),
+        loading: isReconnecting,
+        spinnerColor: palette.accentFor(brightness),
+        indicator: isReconnecting
+            ? null
+            : Icon(
+                failed ? Icons.error_outline_rounded : Icons.link_off_rounded,
+                size: 28,
+                color: muted,
+              ),
+        title: title,
+        titleStyle: TextStyle(
+          color: foreground,
+          fontSize: 15,
+          fontWeight: FontWeight.w600,
+        ),
+        subtitle: body,
+        subtitleStyle: TextStyle(
+          color: muted,
+          fontSize: 12.5,
+          height: 1.35,
+        ),
+        actions: [
+          if (!isReconnecting)
+            FilledButton(
+              onPressed: onReconnect,
+              child: const Text('Reconnect'),
             ),
-      title: title,
-      titleStyle: TextStyle(
-        color: foreground,
-        fontSize: 15,
-        fontWeight: FontWeight.w600,
+        ],
       ),
-      subtitle: body,
-      subtitleStyle: TextStyle(
-        color: muted,
-        fontSize: 12.5,
-        height: 1.35,
-      ),
-      actions: [
-        if (!isReconnecting)
-          FilledButton(
-            onPressed: onReconnect,
-            child: const Text('Reconnect'),
-          ),
-      ],
     );
   }
 }

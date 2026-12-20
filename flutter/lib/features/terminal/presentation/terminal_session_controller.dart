@@ -595,7 +595,14 @@ class TerminalSessionController extends ChangeNotifier {
     if (_disposed) {
       return;
     }
+    final wasFocused = _focus.isFocused;
     await disconnect();
+    if (_disposed) {
+      return;
+    }
+    if (wasFocused) {
+      _focus.prepareForResumeReconnect();
+    }
     await connect();
   }
 
@@ -605,19 +612,25 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   /// Reconnects once via [reconnect] when this session is parked in
-  /// [TerminalConnectionStatus.disconnected] (for example after a clean
-  /// `stream_closed`) in response to explicit user intent: tapping the
-  /// terminal, typing/sending input, or focusing/activating the tab.
+  /// [TerminalConnectionStatus.disconnected] (or
+  /// [TerminalConnectionStatus.failed] when [allowFailed] is true) in response
+  /// to explicit user intent: tapping the terminal/overlay, tapping Reconnect,
+  /// typing/sending input, or focusing/activating the tab.
   ///
-  /// Returns `true` when the session was disconnected and the user intent was
+  /// Returns `true` when the session was eligible and the user intent was
   /// consumed (either starting a reconnect or coalescing with an in-flight
   /// reconnect-on-intent), and `false` otherwise.
-  bool _reconnectOnUserIntentIfDisconnected() {
+  bool reconnectOnUserIntent({bool allowFailed = false}) {
     if (_disposed ||
         _lastTabClosed ||
-        _status != TerminalConnectionStatus.disconnected ||
         _transport.isDisconnecting ||
         _reconnect.isReconnecting) {
+      return false;
+    }
+    final canReconnect =
+        _status == TerminalConnectionStatus.disconnected ||
+        (allowFailed && _status == TerminalConnectionStatus.failed);
+    if (!canReconnect) {
       return false;
     }
     if (_reconnectOnIntentInFlight) {
@@ -643,7 +656,7 @@ class TerminalSessionController extends ChangeNotifier {
       _ctrl.onFocusChanged(true);
     }
     if (force || !wasFocused) {
-      _reconnectOnUserIntentIfDisconnected();
+      reconnectOnUserIntent();
     }
   }
 
@@ -690,21 +703,21 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   void sendKey(VtKey key, {bool shift = false}) {
-    if (_reconnectOnUserIntentIfDisconnected()) {
+    if (reconnectOnUserIntent()) {
       return;
     }
     _io.sendKey(key, shift: shift);
   }
 
   void sendText(String text) {
-    if (_reconnectOnUserIntentIfDisconnected()) {
+    if (reconnectOnUserIntent()) {
       return;
     }
     _io.sendText(text);
   }
 
   void sendControl(VtKey key) {
-    if (_reconnectOnUserIntentIfDisconnected()) {
+    if (reconnectOnUserIntent()) {
       return;
     }
     _io.sendControl(key);
@@ -712,7 +725,7 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// Sends pre-encoded user input bytes (e.g. from [VtTerminalView.onInput]).
   void sendInputBytes(Uint8List bytes) {
-    if (_reconnectOnUserIntentIfDisconnected()) {
+    if (reconnectOnUserIntent()) {
       return;
     }
     _io.sendInputBytes(bytes);
@@ -736,14 +749,14 @@ class TerminalSessionController extends ChangeNotifier {
   /// becomes a chord for the shell instead of text. Falls back to plain text
   /// for a character the terminal cannot encode as a chord.
   void sendModifierChord(String char) {
-    if (_reconnectOnUserIntentIfDisconnected()) {
+    if (reconnectOnUserIntent()) {
       return;
     }
     _io.sendModifierChord(char);
   }
 
   void paste(String text) {
-    if (_reconnectOnUserIntentIfDisconnected()) {
+    if (reconnectOnUserIntent()) {
       return;
     }
     _io.paste(text);

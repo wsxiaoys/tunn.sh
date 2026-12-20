@@ -184,7 +184,7 @@ void main() {
       );
       addTearDown(coordinator.dispose);
 
-      await coordinator.handleAppResumed(isActive: true);
+      await coordinator.handleAppResumed();
       expect(prepared, isTrue);
       expect(connectCalls, 1);
       expect(status, TerminalConnectionStatus.connected);

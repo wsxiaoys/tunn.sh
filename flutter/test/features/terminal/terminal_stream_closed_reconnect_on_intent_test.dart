@@ -9,7 +9,8 @@ import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:vt/vt.dart';
 
 import '../../support/core_doubles.dart';
@@ -201,7 +202,7 @@ void main() {
 
   group('reconnect on explicit user intent while disconnected', () {
     testWidgets(
-      'tap on disconnected terminal (onTapTerminal) triggers exactly one reconnect',
+      'real pointer tap on disconnected terminal outside Reconnect button triggers exactly one reconnect',
       (tester) async {
         addTearDown(installNoopWakelock());
         final theme = ThemeController(InMemoryThemePreferences());
@@ -235,21 +236,81 @@ void main() {
         expect(controller.status, TerminalConnectionStatus.disconnected);
         expect(controller.isReconnecting, isFalse);
         expect(attempts, 1);
+        expect(find.byType(TerminalDisconnectedOverlay), findsOneWidget);
+        expect(find.text('Reconnect'), findsOneWidget);
 
-        // Invoke TerminalPane's onTapTerminal twice in a row (simulating rapid
-        // taps on an already-active disconnected terminal).
-        final pane = tester.widget<TerminalPane>(find.byType(TerminalPane));
-        pane.callbacks.onTapTerminal();
-        pane.callbacks.onTapTerminal();
+        // Tap the disconnected terminal area strictly outside the Reconnect button.
+        final surfaceRect = tester.getRect(find.byType(TerminalSurface));
+        final scrimTapPoint = surfaceRect.topLeft + const Offset(16, 16);
+        expect(
+          tester.getRect(find.text('Reconnect')).contains(scrimTapPoint),
+          isFalse,
+        );
+
+        await tester.tapAt(scrimTapPoint);
+        await tester.tapAt(scrimTapPoint);
         await tester.pump();
 
         expect(attempts, 2);
         expect(controller.status, TerminalConnectionStatus.connecting);
 
         // Another tap while still connecting is a no-op.
-        pane.callbacks.onTapTerminal();
+        await tester.tapAt(scrimTapPoint);
         await tester.pump();
         expect(attempts, 2);
+
+        secondCompleter.complete(FakeTerminalSession());
+        await tester.pump();
+        await tester.pump();
+        expect(controller.status, TerminalConnectionStatus.connected);
+        expect(attempts, 2);
+
+        // Tapping while connected is a no-op.
+        await tester.tapAt(scrimTapPoint);
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(attempts, 2);
+      },
+    );
+
+    testWidgets(
+      'real pointer tap on Reconnect button fires exactly one reconnect without double-firing from scrim',
+      (tester) async {
+        addTearDown(installNoopWakelock());
+        final theme = ThemeController(InMemoryThemePreferences());
+        await theme.load();
+
+        var attempts = 0;
+        late FakeTerminalSession first;
+        final secondCompleter = Completer<SshTerminalSession>();
+
+        final (
+          :controller,
+          workspace: _,
+          themeController: _,
+        ) = await pumpTerminalPage(
+          tester,
+          repository: FakeTerminalRepository.callback((_, _, _) {
+            attempts += 1;
+            if (attempts == 1) {
+              first = FakeTerminalSession();
+              return Future.value(first);
+            }
+            return secondCompleter.future;
+          }),
+          themeController: theme,
+          settleDuration: const Duration(milliseconds: 50),
+        );
+
+        await first.close();
+        await tester.pump();
+        await tester.pump();
+        expect(controller.status, TerminalConnectionStatus.disconnected);
+        expect(find.text('Reconnect'), findsOneWidget);
+
+        await tester.tap(find.text('Reconnect'));
+        await tester.pump();
+        expect(attempts, 2);
+        expect(controller.status, TerminalConnectionStatus.connecting);
 
         secondCompleter.complete(FakeTerminalSession());
         await tester.pump();
@@ -417,12 +478,52 @@ void main() {
         await Future<void>.delayed(Duration.zero);
         expect(attempts, 1);
 
-        // Disposed: notifyFocus and input are safe no-ops.
+        // Disposed: notifyFocus, input, and overlay reconnect are safe no-ops.
         controller.dispose();
         controller.notifyFocus(force: true);
         controller.sendText('x');
+        expect(controller.reconnectOnUserIntent(allowFailed: true), isFalse);
         await Future<void>.delayed(Duration.zero);
         expect(attempts, 1);
+      },
+    );
+
+    test(
+      'user-intent reconnect from a focused session re-sends focus over control channel',
+      () async {
+        final first = ControllableAuxSession();
+        final second = ControllableAuxSession();
+        var attempts = 0;
+        final repo = FakeTerminalRepository.counting((_) {
+          attempts += 1;
+          return attempts == 1 ? first : second;
+        });
+
+        final controller = TerminalSessionController(
+          host: buildHost('focus-resend'),
+          repository: repo,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        controller.notifyFocus();
+        await Future<void>.delayed(Duration.zero);
+        expect(first.focusCalls, 1);
+
+        // Clean stream close parks at disconnected without clearing focus.
+        first.triggerDrop();
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.status, TerminalConnectionStatus.disconnected);
+
+        // User-intent reconnect preserves focused state across disconnect()
+        // and re-sends {"op":"focus"} once the new session connects.
+        controller.sendText('ls');
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(attempts, 2);
+        expect(controller.status, TerminalConnectionStatus.connected);
+        expect(second.focusCalls, 1);
       },
     );
   });
