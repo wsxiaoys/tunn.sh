@@ -91,10 +91,23 @@ func (c *nodeQUICStreamConn) Close() error {
 const (
 	// quicHandshakeIdleTimeout bounds the QUIC handshake idle period.
 	quicHandshakeIdleTimeout = 15 * time.Second
-	// quicDialTimeout must be at least quicHandshakeIdleTimeout so the caller
-	// context does not preempt quic-go's PTO/handshake window under load.
-	quicDialTimeout = 2 * quicHandshakeIdleTimeout
+	// quicDialAttemptTimeout bounds one dial attempt. It matches the listener's
+	// punchTokenTTL (15s): the token is refreshed after this timer starts, so it
+	// cannot expire before the attempt deadline, while a handshake that stalls
+	// is retried with a fresh socket and a refreshed token.
+	quicDialAttemptTimeout = quicHandshakeIdleTimeout
 )
+
+// quicDialTimedOut reports whether a dial error is a timeout. quic-go's
+// IdleTimeoutError and HandshakeTimeoutError unwrap to net.ErrClosed rather than
+// context.DeadlineExceeded, but implement net.Error with Timeout() == true.
+func quicDialTimedOut(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
 
 func quicDial(t *testing.T, dl *listener.Listener, hostPriv ed25519.PrivateKey, token string, flags byte) *quic.Conn {
 	t.Helper()
@@ -121,7 +134,10 @@ func quicDial(t *testing.T, dl *listener.Listener, hostPriv ed25519.PrivateKey, 
 			t.Fatal(err)
 		}
 		tr := &quic.Transport{Conn: pc}
-		ctx, cancel := context.WithTimeout(context.Background(), quicDialTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), quicDialAttemptTimeout)
+		if token != "" {
+			dl.HandlePunch(context.Background(), link.PunchReq{Token: token})
+		}
 		conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.Port()}, tlsConf, &quic.Config{HandshakeIdleTimeout: quicHandshakeIdleTimeout})
 		cancel()
 		if err == nil {
@@ -134,7 +150,7 @@ func quicDial(t *testing.T, dl *listener.Listener, hostPriv ed25519.PrivateKey, 
 		}
 		_ = tr.Close()
 		_ = pc.Close()
-		if attempt == 0 && errors.Is(err, context.DeadlineExceeded) {
+		if attempt == 0 && quicDialTimedOut(err) {
 			continue
 		}
 		t.Fatalf("quic dial: %v", err)
