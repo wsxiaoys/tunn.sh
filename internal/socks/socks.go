@@ -96,6 +96,11 @@ type Config struct {
 	// selects the production exit dialer (dial.DialExitQUIC + exit.DialSession)
 	// when Signer is non-nil.
 	ExitDial exit.DialFunc
+
+	// NoAuth disables SOCKS5 RFC 1929 and HTTP Proxy-Authorization checks on
+	// the loopback listener. Zero value (false) enforces per-start random
+	// credentials.
+	NoAuth bool
 }
 
 // Server is a running SOCKS5 proxy. Start listens on 127.0.0.1:0. The address
@@ -110,6 +115,7 @@ type Server struct {
 
 	user       string
 	pass       string
+	noAuth     bool
 	dialer     Dialer
 	nodePool   *exitdial.NodePool
 	exitClient *exit.Client
@@ -139,13 +145,17 @@ type activeConn struct {
 // Start listens on 127.0.0.1:0, generates this run's SOCKS5 credentials and
 // serves the proxy in the background. Close stops it.
 func Start(cfg Config) (*Server, error) {
-	user, err := randToken()
-	if err != nil {
-		return nil, err
-	}
-	pass, err := randToken()
-	if err != nil {
-		return nil, err
+	var user, pass string
+	if !cfg.NoAuth {
+		var err error
+		user, err = randToken()
+		if err != nil {
+			return nil, err
+		}
+		pass, err = randToken()
+		if err != nil {
+			return nil, err
+		}
 	}
 	var prodDialer *dialer
 	d := cfg.Dialer
@@ -194,7 +204,7 @@ func Start(cfg Config) (*Server, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		ln: ln, user: user, pass: pass, dialer: d,
+		ln: ln, user: user, pass: pass, noAuth: cfg.NoAuth, dialer: d,
 		nodePool: exitdial.NewNodePool(exitdial.NodePoolConfig{
 			Dialer:      d,
 			DialTimeout: func() time.Duration { return nodeDialTimeout },

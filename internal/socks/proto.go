@@ -68,6 +68,25 @@ func (s *Server) handshake(c net.Conn) (request, error) {
 	if _, err := io.ReadFull(c, methods); err != nil {
 		return request{}, err
 	}
+	if s.noAuth {
+		switch {
+		case bytes.Contains(methods, []byte{methodNoAuth}):
+			if _, err := c.Write([]byte{socksVersion, methodNoAuth}); err != nil {
+				return request{}, err
+			}
+		case bytes.Contains(methods, []byte{methodUserPass}):
+			if _, err := c.Write([]byte{socksVersion, methodUserPass}); err != nil {
+				return request{}, err
+			}
+			if _, err := s.auth(c); err != nil {
+				return request{}, err
+			}
+		default:
+			_, _ = c.Write([]byte{socksVersion, methodNone})
+			return request{}, errors.New("client offered no acceptable auth method")
+		}
+		return s.readRequest(c)
+	}
 	if !bytes.Contains(methods, []byte{methodUserPass}) {
 		_, _ = c.Write([]byte{socksVersion, methodNone})
 		return request{}, errors.New("client offered no username/password method")
@@ -104,8 +123,13 @@ func (s *Server) auth(c net.Conn) (byte, error) {
 	if _, err := io.ReadFull(c, pass); err != nil {
 		return 0, err
 	}
-	ok := subtle.ConstantTimeCompare(uname, []byte(s.user)) == 1 &&
-		subtle.ConstantTimeCompare(pass, []byte(s.pass)) == 1
+	var ok bool
+	if s.noAuth {
+		ok = true
+	} else {
+		ok = subtle.ConstantTimeCompare(uname, []byte(s.user)) == 1 &&
+			subtle.ConstantTimeCompare(pass, []byte(s.pass)) == 1
+	}
 	status := byte(0x01)
 	if ok {
 		status = 0x00
