@@ -11,10 +11,15 @@ import (
 )
 
 const (
-	// PunchTimeout bounds one punch signaling exchange over the relay.
-	PunchTimeout = 8 * time.Second
-	// RelaySignalTimeout bounds the peer-relay signaling exchange.
-	RelaySignalTimeout = 8 * time.Second
+	// PunchTimeout bounds one punch signaling exchange over the relay. It must
+	// exceed the server's wake wait (defaultWakeTimeout = 20s) with headroom
+	// for the punch exchange itself so a cold-waking node is not aborted
+	// mid-wake.
+	PunchTimeout = 25 * time.Second
+	// RelaySignalTimeout bounds the peer-relay signaling exchange. Because the
+	// relay signal op also triggers a server-side wake for sleeping nodes, it
+	// must exceed the server's wake wait (defaultWakeTimeout = 20s).
+	RelaySignalTimeout = 25 * time.Second
 )
 
 // ErrRelayRefused marks an error returned when the relay itself was reachable

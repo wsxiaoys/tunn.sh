@@ -943,13 +943,14 @@ func TestRunSignalProxyPersistentWaitsAfterRealFailure(t *testing.T) {
 }
 
 // TestSignalRequestRespectsContextDeadlineWithoutRetry verifies that the
-// desktop signaling timeout constants match internal/x/link/dial's canonical 8s bounds
-// and that a stalled `_signal` proxy fails promptly when the caller context
-// expires (without spawning or retrying for another timeout window).
+// desktop signaling timeout constants match the canonical 25s bounds (exceeding
+// the server's 20s cold-wake wait) and that a stalled `_signal` proxy fails
+// promptly when the caller context expires (without spawning or retrying for
+// another timeout window).
 func TestSignalRequestRespectsContextDeadlineWithoutRetry(t *testing.T) {
 	t.Parallel()
-	if link.PunchTimeout != 8*time.Second || link.RelaySignalTimeout != 8*time.Second || diag.ResolveTimeout != 8*time.Second {
-		t.Fatalf("timeouts = (%v, %v, %v), want all 8s", link.PunchTimeout, link.RelaySignalTimeout, diag.ResolveTimeout)
+	if link.PunchTimeout != 25*time.Second || link.RelaySignalTimeout != 25*time.Second || diag.ResolveTimeout != 25*time.Second {
+		t.Fatalf("timeouts = (%v, %v, %v), want all 25s", link.PunchTimeout, link.RelaySignalTimeout, diag.ResolveTimeout)
 	}
 	if signalRequestTimeout != link.PunchTimeout {
 		t.Fatalf("signalRequestTimeout = %v, want link.PunchTimeout (%v)", signalRequestTimeout, link.PunchTimeout)
