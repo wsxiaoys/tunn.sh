@@ -525,12 +525,26 @@ func TestRunSignalProxyDoesNotDeleteReplacedSocket(t *testing.T) {
 		rtDir := shortTempDir(t, "sigrep")
 		fw := newFakeSignalNetWatch()
 		var logBuf syncBuffer
+		// ready fires when RunSignalProxy reaches subscribeNetmon, which is
+		// after it bound cfg.Sock AND recorded its own socket identity and
+		// started the upstream child. A bare dial can succeed as soon as
+		// net.Listen returns (backlog), which would let the test replace the
+		// socket before the proxy captured its identity and race its startup.
+		ready := make(chan struct{}, 1)
+		subscribe := func(ctx context.Context) (<-chan netmon.Change, func()) {
+			ch, stop := fw.subscribe(ctx)
+			select {
+			case ready <- struct{}{}:
+			default:
+			}
+			return ch, stop
+		}
 		cfg := SignalProxyConfig{
 			Relay:           relay,
 			SSH:             []string{testExe(t), dialCLITestHelperArg + "sleep", "30s", "--"},
 			Log:             &logBuf,
 			runtimeDir:      rtDir,
-			subscribeNetmon: fw.subscribe,
+			subscribeNetmon: subscribe,
 			disableSSH443:   true,
 			socketIDFn:      socketIDFn,
 		}
@@ -542,6 +556,13 @@ func TestRunSignalProxyDoesNotDeleteReplacedSocket(t *testing.T) {
 			done <- RunSignalProxy(ctx, cfg)
 		}()
 
+		select {
+		case <-ready:
+		case err := <-done:
+			t.Fatalf("proxy exited before becoming ready: %v\nproxy log:\n%s", err, logBuf.String())
+		case <-time.After(10 * time.Second):
+			t.Fatalf("proxy did not become ready\nproxy log:\n%s", logBuf.String())
+		}
 		if err := waitForSignal(ctx, sock); err != nil {
 			t.Fatalf("proxy never came up: %v\nproxy log:\n%s", err, logBuf.String())
 		}
