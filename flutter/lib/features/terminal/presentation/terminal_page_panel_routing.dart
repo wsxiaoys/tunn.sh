@@ -414,7 +414,6 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
     // submitting — so a wrapping compose line silently fails to send.
     // Delivering Enter in its own read makes it an isolated keypress that
     // submits regardless of line length.
-    final wasBlocked = session.isActiveTabBlocked;
     if (bracketedMultiline && (line.contains('\n') || line.contains('\r'))) {
       session.paste(line);
     } else {
@@ -431,10 +430,8 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       if (TerminalComposeDraftBinder.scopeKeyOf(session) != scopeKey) return;
       if (!session.isConnected) return;
       session.sendKey(VtKey.enter);
-    });
-    if (wasBlocked) {
       session.notifyBlockedReplySent();
-    }
+    });
   }
 
   void _handleComposeInsert(TerminalSessionController session, String text) {

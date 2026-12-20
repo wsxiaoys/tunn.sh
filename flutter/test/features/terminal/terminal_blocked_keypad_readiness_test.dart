@@ -408,7 +408,9 @@ void main() {
         });
 
         await controller.connect();
-        await tester.pumpWidget(_buildKeyboardBarHarness(controller, focusNode));
+        await tester.pumpWidget(
+          _buildKeyboardBarHarness(controller, focusNode),
+        );
         await tester.pump();
         expect(controller.isBlockedKeypadReady, isTrue);
 

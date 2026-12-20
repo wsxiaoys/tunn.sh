@@ -350,6 +350,53 @@ void main() {
         expect(aux.fetchStateCalls, pollsBefore);
       });
     });
+
+    test(
+      'keeps expectedBlockedTabId intact on reply until live TermState confirms',
+      () {
+        fakeAsync((async) {
+          final firstPoll = Completer<TermState?>();
+          final fallbackAux = ControllableAuxSession(
+            state: _blockedState(status: _workingT1),
+          );
+          final aux = _QueuedFirstPollAux(firstPoll.future, fallbackAux);
+          final controller = TerminalSessionController(
+            host: buildHost('laptop'),
+            repository: FakeTerminalRepository.immediate(aux),
+            statePollInterval: const Duration(hours: 1),
+            cpuWarmupDelay: const Duration(hours: 1),
+          );
+          addTearDown(controller.dispose);
+
+          controller.expectBlockedTab('t1');
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          expect(controller.isActiveTabBlocked, isTrue);
+          expect(controller.isExpectedBlockedTab, isTrue);
+
+          // Reply before first live TermState lands: does NOT optimistically
+          // clear expectedBlockedTabId, and schedules a queued repoll.
+          controller.notifyBlockedReplySent();
+          expect(controller.isExpectedBlockedTab, isTrue);
+          expect(controller.isActiveTabBlocked, isTrue);
+
+          // +250ms timer fires while first poll is still in flight -> queues a
+          // repoll behind it.
+          async.elapse(const Duration(milliseconds: 250));
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, 1);
+
+          // First live poll arrives showing t1 still blocked; queued repoll
+          // immediately runs and receives working, confirming unblock.
+          firstPoll.complete(_blockedState());
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, 2);
+          expect(controller.isExpectedBlockedTab, isFalse);
+          expect(controller.isActiveTabBlocked, isFalse);
+          expect(controller.activeTab?.status, _workingT1);
+        });
+      },
+    );
   });
 
   group('TerminalBlockedKeypad reply poll key matrix', () {
@@ -482,17 +529,20 @@ void main() {
         ]);
         addTearDown(blockedTargets.dispose);
 
-        final (:workspace, controller: _, themeController: _) =
-            await pumpTerminalPage(
-              tester,
-              session: aux,
-              hostName: 'laptop',
-              themeController: themeController,
-              deps: TerminalPageDeps(
-                blockedTargets: blockedTargets,
-                onSelectBlockedTarget: (_) {},
-              ),
-            );
+        final (
+          :workspace,
+          controller: _,
+          themeController: _,
+        ) = await pumpTerminalPage(
+          tester,
+          session: aux,
+          hostName: 'laptop',
+          themeController: themeController,
+          deps: TerminalPageDeps(
+            blockedTargets: blockedTargets,
+            onSelectBlockedTarget: (_) {},
+          ),
+        );
 
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
         expect(find.byKey(terminalNextBlockedPillKey), findsOneWidget);
@@ -523,13 +573,16 @@ void main() {
       'multi-question prompt keeps TerminalBlockedKeypad visible until final answer confirms working',
       (tester) async {
         final aux = ControllableAuxSession(state: _blockedState());
-        final (:workspace, controller: _, themeController: _) =
-            await pumpTerminalPage(
-              tester,
-              session: aux,
-              hostName: 'laptop',
-              viewportSize: const Size(390, 844),
-            );
+        final (
+          :workspace,
+          controller: _,
+          themeController: _,
+        ) = await pumpTerminalPage(
+          tester,
+          session: aux,
+          hostName: 'laptop',
+          viewportSize: const Size(390, 844),
+        );
 
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
 
@@ -559,13 +612,16 @@ void main() {
       'sending compose text on a blocked tab triggers fast poll and unblocks once live state confirms working',
       (tester) async {
         final aux = ControllableAuxSession(state: _blockedState());
-        final (:workspace, controller: _, themeController: _) =
-            await pumpTerminalPage(
-              tester,
-              session: aux,
-              hostName: 'laptop',
-              viewportSize: const Size(390, 844),
-            );
+        final (
+          :workspace,
+          controller: _,
+          themeController: _,
+        ) = await pumpTerminalPage(
+          tester,
+          session: aux,
+          hostName: 'laptop',
+          viewportSize: const Size(390, 844),
+        );
 
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
 
@@ -584,8 +640,15 @@ void main() {
         // Still blocked at t=0.
         expect(workspace.activeSession!.isActiveTabBlocked, isTrue);
 
-        // Flush delayed Enter (120ms) and first reply poll (250ms).
+        // At +250ms, delayed Enter (120ms) has fired, but the +250ms reply
+        // poll (scheduled after Enter at t=120ms -> t=370ms) has not fired yet.
         await tester.pump(const Duration(milliseconds: 250));
+        await tester.pump();
+        expect(workspace.activeSession!.isActiveTabBlocked, isTrue);
+
+        // At +370ms (120ms delayed Enter + 250ms reply poll), live state
+        // confirms working and unblocks the tab.
+        await tester.pump(const Duration(milliseconds: 120));
         await tester.pump();
 
         expect(workspace.activeSession!.isActiveTabBlocked, isFalse);
@@ -718,4 +781,26 @@ void main() {
       },
     );
   });
+}
+
+class _QueuedFirstPollAux extends ControllableAuxSession {
+  _QueuedFirstPollAux(this._firstPoll, ControllableAuxSession fallback)
+    : _fallback = fallback,
+      super(state: fallback.state);
+
+  final Future<TermState?> _firstPoll;
+  final ControllableAuxSession _fallback;
+  bool _usedFirst = false;
+
+  @override
+  Future<TermState?> fetchState({
+    Duration timeout = const Duration(seconds: 4),
+  }) {
+    fetchStateCalls += 1;
+    if (!_usedFirst) {
+      _usedFirst = true;
+      return _firstPoll;
+    }
+    return _fallback.fetchState();
+  }
 }
