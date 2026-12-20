@@ -184,6 +184,8 @@ Future<void> showWorkspaceNetworkSheet(
 
 enum _ExitRouteMode { all, bypass, only }
 
+enum _NetworkSheetView { main, exitNode, hostRewrite }
+
 /// Shared app-wide Network bottom sheet for choosing an exit node, toggling
 /// System VPN (TUN) mode, managing saved Host-rewrite origins (in-sheet
 /// sub-view), and configuring hidden split-routing rules (behind 5-tap unlock).
@@ -214,7 +216,7 @@ class _NetworkSheetState extends State<NetworkSheet> {
   late bool _vpnProfileInstalled;
   late bool _vpnPermissionDenied;
   late Map<String, bool> _rewriteHostOrigins;
-  bool _showingRewriteHosts = false;
+  _NetworkSheetView _view = _NetworkSheetView.main;
   bool _togglingVpn = false;
   bool _togglingVpnTarget = false;
   String? _vpnError;
@@ -283,8 +285,9 @@ class _NetworkSheetState extends State<NetworkSheet> {
     }
     if (!mapEquals(oldState.rewriteHostOrigins, state.rewriteHostOrigins)) {
       _rewriteHostOrigins = Map<String, bool>.of(state.rewriteHostOrigins);
-      if (_rewriteHostOrigins.isEmpty && _showingRewriteHosts) {
-        _showingRewriteHosts = false;
+      if (_rewriteHostOrigins.isEmpty &&
+          _view == _NetworkSheetView.hostRewrite) {
+        _view = _NetworkSheetView.main;
       }
     }
   }
@@ -477,6 +480,90 @@ class _NetworkSheetState extends State<NetworkSheet> {
         _rewriteHostOrigins.isNotEmpty &&
         widget.callbacks.onToggleRewriteHostOrigin != null;
 
+    final Widget body = switch (_view) {
+      _NetworkSheetView.main => BrowserSheetBody(
+        key: const ValueKey('browser-exit-sheet'),
+        scrollable: true,
+        children: [
+          GestureDetector(
+            key: const ValueKey('exit-sheet-header'),
+            behavior: HitTestBehavior.opaque,
+            onTap: _handleHeaderTap,
+            child: BrowserSheetHeader(
+              leading: TunnIconWell.icon(Icons.public_rounded),
+              title: 'Network',
+              subtitle: _vpnModeEnabled
+                  ? 'System VPN and exit routing'
+                  : 'VPN and exit routing',
+            ),
+          ),
+          _SystemVpnRow(
+            vpnModeEnabled: _vpnModeEnabled,
+            vpnStatus: state.vpnStatus,
+            vpnProfileInstalled: _vpnProfileInstalled,
+            vpnPermissionDenied: _vpnPermissionDenied,
+            isVpnBusy: _isVpnBusy,
+            isNetworkBusy: _isNetworkBusy,
+            togglingVpn: _togglingVpn,
+            togglingVpnTarget: _togglingVpnTarget,
+            vpnError: _vpnError,
+            directSelected: directSelected,
+            status: state.status,
+            onToggle: (value) => unawaited(_handleVpnToggle(value)),
+          ),
+          const BrowserSheetDivider(),
+          _ExitNodeRow(
+            selectedNodeName: state.selectedNodeName,
+            status: state.status,
+            directSelected: directSelected,
+            selectingExit: _selectingExit,
+            pendingExitNodeName: _pendingExitNodeName,
+            exitError: _exitError,
+            onTap: () => setState(() => _view = _NetworkSheetView.exitNode),
+          ),
+          if (showHostRewrite) ...[
+            const BrowserSheetDivider(),
+            _HostRewriteRow(
+              originCount: _rewriteHostOrigins.length,
+              onTap: () =>
+                  setState(() => _view = _NetworkSheetView.hostRewrite),
+            ),
+          ],
+          if (_routingUnlocked) ...[
+            const BrowserSheetDivider(),
+            _SplitRoutingSection(
+              routeMode: _routeMode,
+              codeController: _codeController,
+              onSelectMode: _selectRouteMode,
+              onCodeChanged: _handleCodeChanged,
+            ),
+          ],
+        ],
+      ),
+      _NetworkSheetView.exitNode => _ExitNodeSubView(
+        key: const ValueKey('network-exit-node-view'),
+        nodes: state.nodes,
+        selectedNodeName: state.selectedNodeName,
+        status: state.status,
+        vpnModeEnabled: _vpnModeEnabled,
+        directSelected: directSelected,
+        isNetworkBusy: _isNetworkBusy,
+        selectingExit: _selectingExit,
+        pendingExitNodeName: _pendingExitNodeName,
+        failedExitNodeName: _failedExitNodeName,
+        exitError: _exitError,
+        onBack: () => setState(() => _view = _NetworkSheetView.main),
+        onSelectExit: (nodeName) =>
+            unawaited(_handleExitTap(context, nodeName)),
+      ),
+      _NetworkSheetView.hostRewrite => _HostRewriteSubView(
+        key: const ValueKey('network-host-rewrite-view'),
+        origins: _rewriteHostOrigins,
+        onBack: () => setState(() => _view = _NetworkSheetView.main),
+        onToggleOrigin: _handleToggleRewriteOrigin,
+      ),
+    };
+
     return Padding(
       padding: EdgeInsets.only(
         bottom: MediaQuery.viewInsetsOf(context).bottom,
@@ -485,75 +572,7 @@ class _NetworkSheetState extends State<NetworkSheet> {
         duration: const Duration(milliseconds: 180),
         switchInCurve: Curves.easeOutCubic,
         switchOutCurve: Curves.easeInCubic,
-        child: _showingRewriteHosts
-            ? _HostRewriteSubView(
-                key: const ValueKey('network-host-rewrite-view'),
-                origins: _rewriteHostOrigins,
-                onBack: () => setState(() => _showingRewriteHosts = false),
-                onToggleOrigin: _handleToggleRewriteOrigin,
-              )
-            : BrowserSheetBody(
-                key: const ValueKey('browser-exit-sheet'),
-                scrollable: true,
-                children: [
-                  GestureDetector(
-                    key: const ValueKey('exit-sheet-header'),
-                    behavior: HitTestBehavior.opaque,
-                    onTap: _handleHeaderTap,
-                    child: BrowserSheetHeader(
-                      leading: TunnIconWell.icon(Icons.outbound_rounded),
-                      title: 'Exit node',
-                      subtitle: _vpnModeEnabled
-                          ? 'Route device traffic through a room node'
-                          : 'Route public sites through a room node',
-                    ),
-                  ),
-                  _ExitNodePickerSection(
-                    nodes: state.nodes,
-                    selectedNodeName: state.selectedNodeName,
-                    status: state.status,
-                    directSelected: directSelected,
-                    isNetworkBusy: _isNetworkBusy,
-                    selectingExit: _selectingExit,
-                    pendingExitNodeName: _pendingExitNodeName,
-                    failedExitNodeName: _failedExitNodeName,
-                    exitError: _exitError,
-                    onSelectExit: (nodeName) =>
-                        unawaited(_handleExitTap(context, nodeName)),
-                  ),
-                  const BrowserSheetDivider(),
-                  _SystemVpnRow(
-                    vpnModeEnabled: _vpnModeEnabled,
-                    vpnStatus: state.vpnStatus,
-                    vpnProfileInstalled: _vpnProfileInstalled,
-                    vpnPermissionDenied: _vpnPermissionDenied,
-                    isVpnBusy: _isVpnBusy,
-                    isNetworkBusy: _isNetworkBusy,
-                    togglingVpn: _togglingVpn,
-                    togglingVpnTarget: _togglingVpnTarget,
-                    vpnError: _vpnError,
-                    directSelected: directSelected,
-                    status: state.status,
-                    onToggle: (value) => unawaited(_handleVpnToggle(value)),
-                  ),
-                  if (showHostRewrite) ...[
-                    const BrowserSheetDivider(),
-                    _HostRewriteRow(
-                      originCount: _rewriteHostOrigins.length,
-                      onTap: () => setState(() => _showingRewriteHosts = true),
-                    ),
-                  ],
-                  if (_routingUnlocked) ...[
-                    const BrowserSheetDivider(),
-                    _SplitRoutingSection(
-                      routeMode: _routeMode,
-                      codeController: _codeController,
-                      onSelectMode: _selectRouteMode,
-                      onCodeChanged: _handleCodeChanged,
-                    ),
-                  ],
-                ],
-              ),
+        child: body,
       ),
     );
   }

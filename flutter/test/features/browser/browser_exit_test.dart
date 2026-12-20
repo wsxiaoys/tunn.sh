@@ -122,6 +122,9 @@ void main() {
         ),
       );
 
+      await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
+      await tester.pumpAndSettle();
+
       expect(find.text('Exit node'), findsOneWidget);
       expect(
         find.text('Route public sites through a room node'),
@@ -179,6 +182,9 @@ void main() {
         ),
       );
 
+      await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
+      await tester.pumpAndSettle();
+
       expect(find.text('No nodes in this room yet'), findsOneWidget);
     });
 
@@ -218,6 +224,8 @@ void main() {
         // 1. Pick a node
         await tester.tap(find.text('Open'));
         await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('exit-option-frankfurt-01')));
         await tester.pumpAndSettle();
         expect(completed, isTrue);
@@ -225,6 +233,8 @@ void main() {
 
         // 2. Pick Direct (Off)
         await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('exit-option-direct')));
         await tester.pumpAndSettle();
@@ -260,6 +270,13 @@ void main() {
         ),
       );
 
+      expect(find.text('tokyo-vps · Connecting…'), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+
       expect(find.text('Connecting…'), findsOneWidget);
       expect(find.byType(CircularProgressIndicator), findsOneWidget);
     });
@@ -281,6 +298,9 @@ void main() {
           ),
         ),
       );
+
+      await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
+      await tester.pumpAndSettle();
 
       final archiveTile = find.byKey(const ValueKey('exit-option-archive-01'));
       expect(archiveTile, findsOneWidget);
@@ -462,7 +482,7 @@ void main() {
         expect(find.byKey(const ValueKey('exit-vpn-mode-row')), findsOneWidget);
         expect(find.byKey(const ValueKey('exit-route-section')), findsNothing);
         expect(
-          find.text('Route device traffic through a room node'),
+          find.text('System VPN and exit routing'),
           findsOneWidget,
         );
         expect(
@@ -548,7 +568,7 @@ void main() {
           isTrue,
         );
         expect(
-          find.text('Route device traffic through a room node'),
+          find.text('System VPN and exit routing'),
           findsOneWidget,
         );
         expect(find.text('Active · All device traffic'), findsOneWidget);
@@ -826,18 +846,28 @@ void main() {
           'Direct',
         );
 
-        // Open sheet and select tokyo-vps (sheet stays open showing result)
+        // Open sheet, navigate to Exit node sub-view, and select tokyo-vps
+        // (sheet stays open showing result)
         await tester.tap(badge);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('exit-option-tokyo-vps')));
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('network-exit-node-view')),
+          findsOneWidget,
+        );
         expect(workspace.exitNodeName, 'tokyo-vps');
 
         // Dismiss sheet on scrim
         await tester.tapAt(const Offset(10, 10));
         await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('network-exit-node-view')),
+          findsNothing,
+        );
         expect(find.byKey(const ValueKey('browser-exit-sheet')), findsNothing);
         final activeIcon = tester.widget<Icon>(
           find.descendant(of: badge, matching: find.byType(Icon)),
@@ -943,12 +973,17 @@ void main() {
 
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
 
-      // Switch to Direct (Off) -> sheet stays open; dismiss and verify badge
-      // stays visible as outlined Direct icon
+      // Switch to Direct (Off) via Exit node sub-view -> sheet stays open;
+      // dismiss and verify badge stays visible as outlined Direct icon
+      await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('exit-option-direct')));
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('network-exit-node-view')),
+        findsOneWidget,
+      );
       expect(workspace.exitNodeName, isNull);
 
       await tester.tapAt(const Offset(10, 10));
@@ -974,10 +1009,15 @@ void main() {
       // Reopen via off-state address bar icon and pick frankfurt-01
       await tester.tap(badge);
       await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('exit-option-frankfurt-01')));
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('network-exit-node-view')),
+        findsOneWidget,
+      );
       expect(workspace.exitNodeName, 'frankfurt-01');
 
       await tester.tapAt(const Offset(10, 10));
