@@ -326,6 +326,7 @@ class _ExitNodePickerSection extends StatelessWidget {
 class _SystemVpnRow extends StatelessWidget {
   const _SystemVpnRow({
     required this.vpnModeEnabled,
+    required this.vpnStatus,
     required this.vpnProfileInstalled,
     required this.vpnPermissionDenied,
     required this.isVpnBusy,
@@ -339,6 +340,7 @@ class _SystemVpnRow extends StatelessWidget {
   });
 
   final bool vpnModeEnabled;
+  final SystemVpnStatus vpnStatus;
   final bool vpnProfileInstalled;
   final bool vpnPermissionDenied;
   final bool isVpnBusy;
@@ -369,11 +371,12 @@ class _SystemVpnRow extends StatelessWidget {
       }
       return 'Route all device traffic instead of in-app browser';
     }
-    if (directSelected) {
-      return 'Profile ready · Select a node to connect';
-    }
-    if (status == BrowserExitStatus.connecting) {
+    if (status == BrowserExitStatus.connecting ||
+        vpnStatus == SystemVpnStatus.connecting) {
       return 'Connecting…';
+    }
+    if (directSelected) {
+      return 'Active · Direct';
     }
     return 'Active · All device traffic';
   }

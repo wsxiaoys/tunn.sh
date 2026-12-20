@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
@@ -45,6 +46,7 @@ class NetworkSheetStateData {
     required this.status,
     this.exitRoute = '',
     this.vpnModeEnabled = false,
+    this.vpnStatus = SystemVpnStatus.disconnected,
     this.vpnProfileInstalled = false,
     this.vpnPermissionDenied = false,
     this.vpnBusy = false,
@@ -60,6 +62,7 @@ class NetworkSheetStateData {
     status: workspace.exitStatus,
     exitRoute: workspace.exitRoute,
     vpnModeEnabled: workspace.vpnModeEnabled,
+    vpnStatus: workspace.vpnStatus,
     vpnProfileInstalled: workspace.vpnProfileInstalled,
     vpnPermissionDenied: workspace.vpnPermissionDenied,
     vpnBusy: workspace.vpnBusy,
@@ -72,6 +75,7 @@ class NetworkSheetStateData {
   final BrowserExitStatus status;
   final String exitRoute;
   final bool vpnModeEnabled;
+  final SystemVpnStatus vpnStatus;
   final bool vpnProfileInstalled;
   final bool vpnPermissionDenied;
   final bool vpnBusy;
@@ -520,6 +524,7 @@ class _NetworkSheetState extends State<NetworkSheet> {
                   const BrowserSheetDivider(),
                   _SystemVpnRow(
                     vpnModeEnabled: _vpnModeEnabled,
+                    vpnStatus: state.vpnStatus,
                     vpnProfileInstalled: _vpnProfileInstalled,
                     vpnPermissionDenied: _vpnPermissionDenied,
                     isVpnBusy: _isVpnBusy,

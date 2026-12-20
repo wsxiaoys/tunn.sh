@@ -466,7 +466,7 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.text('Profile ready · Select a node to connect'),
+          find.text('Active · Direct'),
           findsOneWidget,
         );
       },
