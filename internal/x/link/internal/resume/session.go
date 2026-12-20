@@ -285,6 +285,7 @@ type session struct {
 	closed            bool
 	closeErr          error
 	closeSent         bool
+	closeWaitPeer     bool
 
 	// pending holds control (and, via queueing, ordering-sensitive) frames
 	// awaiting the writer.
@@ -461,6 +462,16 @@ func (s *session) terminate(err error) {
 // a non-positive timeout.
 const defaultCloseFlushTimeout = 250 * time.Millisecond
 
+// closePeerAckTimeout bounds how long writeLoop waits after writing frameClose
+// for the peer to process it and close its transport when closeWaitPeer is set.
+const closePeerAckTimeout = 250 * time.Millisecond
+
+func (s *session) waitForPeerClose() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closeWaitPeer
+}
+
 // closeGraceful sends a CLOSE frame (which the writer delivers before it
 // terminates the session with net.ErrClosed). If the session is not connected
 // the session is terminated immediately.
@@ -481,11 +492,11 @@ func (s *session) closeGraceful() {
 }
 
 // closeGracefulWait queues a CLOSE frame if connected and waits up to timeout
-// for the writer to finish delivering it and terminate the session. If the
-// session is not connected it terminates immediately without waiting. If
-// closeSent is already set it waits for the in-flight flush instead of
-// terminating early. On timeout, it forces termination so callers can tear
-// down the transport promptly.
+// for the writer to deliver it and the peer to close its transport (ending the
+// session). If the session is not connected it terminates immediately without
+// waiting. If closeSent is already set it still waits for the in-flight flush
+// instead of terminating early. On timeout, it forces termination so callers
+// can tear down the transport promptly.
 func (s *session) closeGracefulWait(timeout time.Duration) {
 	if timeout <= 0 {
 		timeout = defaultCloseFlushTimeout
@@ -500,6 +511,7 @@ func (s *session) closeGracefulWait(timeout time.Duration) {
 		s.terminate(net.ErrClosed)
 		return
 	}
+	s.closeWaitPeer = true
 	if !s.closeSent {
 		s.closeSent = true
 		s.queueLocked(frame{typ: frameClose})

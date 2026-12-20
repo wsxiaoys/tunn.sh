@@ -235,8 +235,20 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 			s.mu.Unlock()
 			err := s.sendFrame(tr, gen, f.typ, f.payload)
 			if f.typ == frameClose {
-				// CLOSE was delivered (or was undeliverable); either way the
-				// session is over.
+				if err == nil && s.waitForPeerClose() {
+					// Wait boundedly for the peer to process frameClose and
+					// close its transport (which triggers readLoop's detach
+					// path to close s.done), rather than treating local write
+					// buffer acceptance as delivered.
+					t := time.NewTimer(closePeerAckTimeout)
+					select {
+					case <-s.done:
+					case <-t.C:
+					}
+					t.Stop()
+				}
+				// CLOSE was delivered (or timed out / undeliverable); either
+				// way the session is over.
 				s.terminate(net.ErrClosed)
 				return
 			}

@@ -42,10 +42,10 @@ type directConn struct {
 
 func (c *directConn) Close() error {
 	if c.closing.CompareAndSwap(false, true) {
+		defer close(c.closed)
 		c.cancel()
 		c.closeErr = c.transportConn.Close()
 		c.r.shutdownUDP()
-		close(c.closed)
 		return c.closeErr
 	}
 	<-c.closed
@@ -260,19 +260,14 @@ type resumeConn struct {
 // carries the half-close, never the underlying resume VirtualConn.
 func (c *resumeConn) CloseWrite() error { return nil }
 
-const (
-	// resumeCloseFlushTimeout bounds how long resumeConn.Close waits for the
-	// resume writer to emit frameClose before cancelling the session context.
-	resumeCloseFlushTimeout = 250 * time.Millisecond
-
-	// quicCloseFlushWait bounds how long quicPipe.Close waits for the peer to
-	// close the connection after FIN before sending CONNECTION_CLOSE, so
-	// buffered stream bytes (such as resume frameClose) are not dropped.
-	quicCloseFlushWait = 250 * time.Millisecond
-)
+// resumeCloseFlushTimeout bounds how long resumeConn.Close waits for the
+// resume session to deliver frameClose and observe peer teardown before
+// cancelling the session context.
+const resumeCloseFlushTimeout = 250 * time.Millisecond
 
 func (c *resumeConn) Close() error {
 	if c.closing.CompareAndSwap(false, true) {
+		defer close(c.closed)
 		c.cl.OnTransport(nil)
 		c.closeErr = c.cl.CloseWithFlush(resumeCloseFlushTimeout)
 		c.cancel()
@@ -281,7 +276,6 @@ func (c *resumeConn) Close() error {
 		c.bgWG.Wait()
 		c.r.clearActiveDirect()
 		c.r.shutdownUDP()
-		close(c.closed)
 		return c.closeErr
 	}
 	<-c.closed
@@ -463,22 +457,18 @@ func (p *quicPipe) handshakeComplete() bool {
 	return c != nil && c.ConnectionState().TLS.HandshakeComplete
 }
 
-// closeQUICStreamAndConn terminates both directions of st, allows a bounded
-// flush window for already-buffered stream bytes + FIN to reach the peer before
-// sending CONNECTION_CLOSE, and closes conn.
+// closeQUICStreamAndConn terminates both directions of st and closes conn
+// promptly. For resume sessions, delivery of frameClose is confirmed by the
+// session's peer-close wait before this teardown runs, so this function must
+// not block abort paths.
 func closeQUICStreamAndConn(st *quic.Stream, conn *quic.Conn) error {
 	var err error
 	if st != nil {
 		st.CancelRead(0)
+		_ = st.SetWriteDeadline(time.Now()) // wake a flow-control-blocked writer without resetting; buffered bytes stay queued
 		err = st.Close()
 	}
 	if conn != nil {
-		t := time.NewTimer(quicCloseFlushWait)
-		select {
-		case <-conn.Context().Done():
-			t.Stop()
-		case <-t.C:
-		}
 		_ = conn.CloseWithError(0, "")
 	}
 	return err

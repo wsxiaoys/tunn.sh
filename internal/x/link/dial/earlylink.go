@@ -354,6 +354,7 @@ func (l *earlyLink) close() error {
 	}
 	if recSt != nil && recSt != st {
 		recSt.CancelRead(0)
+		_ = recSt.SetWriteDeadline(time.Now())
 		_ = recSt.Close()
 	}
 	if recConn != nil && recConn != conn {

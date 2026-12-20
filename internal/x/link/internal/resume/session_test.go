@@ -856,3 +856,158 @@ func TestCloseWithFlushStalledTransportBounded(t *testing.T) {
 		t.Fatal("Client.Run did not exit after CloseWithFlush timeout")
 	}
 }
+
+type delayCloseConn struct {
+	net.Conn
+	delay   time.Duration
+	blockCh chan struct{}
+	once    sync.Once
+}
+
+func (c *delayCloseConn) Close() error {
+	c.once.Do(func() {
+		if c.blockCh != nil {
+			<-c.blockCh
+		} else if c.delay > 0 {
+			time.Sleep(c.delay)
+		}
+	})
+	return c.Conn.Close()
+}
+
+func TestCloseWithFlushWaitsForPeerClose(t *testing.T) {
+	t.Parallel()
+	mgr := NewManager(ServerDefaults())
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	go func() {
+		for {
+			vc, err := mgr.Accept()
+			if err != nil {
+				return
+			}
+			go func(c *VirtualConn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(vc)
+		}
+	}()
+
+	const peerCloseDelay = 60 * time.Millisecond
+	cl, err := NewClient(func() (net.Conn, error) {
+		c, s := net.Pipe()
+		go func() {
+			_ = mgr.Serve(&delayCloseConn{Conn: s, delay: peerCloseDelay})
+		}()
+		return c, nil
+	}, ClientDefaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- cl.Run(ctx) }()
+	t.Cleanup(cancel)
+
+	select {
+	case <-cl.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("client never became ready")
+	}
+	if !waitFor(3*time.Second, func() bool {
+		_, openPending, _ := cl.s.connectedAndGen()
+		return !openPending
+	}) {
+		t.Fatal("client never confirmed initial OPEN")
+	}
+
+	start := time.Now()
+	if err := cl.CloseWithFlush(time.Second); err != nil {
+		t.Fatalf("CloseWithFlush: %v", err)
+	}
+	elapsed := time.Since(start)
+	cancel()
+
+	if elapsed < 45*time.Millisecond {
+		t.Fatalf("CloseWithFlush returned after %v, want >= 45ms (must wait for peer close, not just local write)", elapsed)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("CloseWithFlush took %v, want < 500ms", elapsed)
+	}
+	if !waitFor(time.Second, func() bool { return mgr.SessionCount() == 0 }) {
+		t.Fatalf("SessionCount = %d, want 0", mgr.SessionCount())
+	}
+	select {
+	case <-runDone:
+	case <-time.After(time.Second):
+		t.Fatal("Client.Run did not exit")
+	}
+}
+
+func TestCloseWithFlushPeerNeverClosesBounded(t *testing.T) {
+	t.Parallel()
+	mgr := NewManager(ServerDefaults())
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	go func() {
+		for {
+			vc, err := mgr.Accept()
+			if err != nil {
+				return
+			}
+			go func(c *VirtualConn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(vc)
+		}
+	}()
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	cl, err := NewClient(func() (net.Conn, error) {
+		c, s := net.Pipe()
+		go func() {
+			_ = mgr.Serve(&delayCloseConn{Conn: s, blockCh: release})
+		}()
+		return c, nil
+	}, ClientDefaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- cl.Run(ctx) }()
+	t.Cleanup(cancel)
+
+	select {
+	case <-cl.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("client never became ready")
+	}
+	if !waitFor(3*time.Second, func() bool {
+		_, openPending, _ := cl.s.connectedAndGen()
+		return !openPending
+	}) {
+		t.Fatal("client never confirmed initial OPEN")
+	}
+
+	start := time.Now()
+	if err := cl.CloseWithFlush(time.Second); err != nil {
+		t.Fatalf("CloseWithFlush: %v", err)
+	}
+	elapsed := time.Since(start)
+	cancel()
+
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("CloseWithFlush with non-closing peer took %v, want bounded by closePeerAckTimeout (~250ms)", elapsed)
+	}
+	if !cl.s.isClosed() {
+		t.Fatal("session not closed after peer-close wait timeout")
+	}
+	select {
+	case <-runDone:
+	case <-time.After(time.Second):
+		t.Fatal("Client.Run did not exit")
+	}
+}
