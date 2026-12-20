@@ -455,7 +455,7 @@ func TestSetupPreviewSSHConfigContent(t *testing.T) {
 	view := m.View().Content
 	for _, want := range []string{
 		"ssh config",
-		"~/.ssh/config",
+		"~/.ssh/config.d/tunn.conf",
 		sshconfig.BlockStart,
 		"Host relay.example.com",
 		"Port",

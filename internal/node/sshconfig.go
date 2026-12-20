@@ -81,22 +81,19 @@ func expandHome(p string) string {
 	return filepath.Join(home, strings.TrimPrefix(p, "~/"))
 }
 
-// writeManagedBlock replaces the managed block in path, creating the file if
-// needed, and reports whether it changed. The first change backs the original
-// up to path+".tunn.bak".
+// writeManagedBlock installs the managed config at ~/.ssh/config.d/tunn.conf
+// and ensures path (~/.ssh/config) includes it, creating files if needed, and
+// reports whether anything changed. The first change to path backs the
+// original up to path+".tunn.bak".
 func writeManagedBlock(path, jump, port, identity string) (bool, error) {
 	old, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	next := replaceBlock(string(old), managedBlock(jump, port, identity))
-	if next == string(old) {
-		return false, nil
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return false, err
-	}
-	if len(old) > 0 {
+	if len(old) > 0 && sshconfig.EnsureInclude(string(old)) != string(old) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return false, err
+		}
 		bak := path + ".tunn.bak"
 		if _, err := os.Stat(bak); errors.Is(err, os.ErrNotExist) {
 			if err := os.WriteFile(bak, old, 0o600); err != nil {
@@ -104,7 +101,7 @@ func writeManagedBlock(path, jump, port, identity string) (bool, error) {
 			}
 		}
 	}
-	return true, os.WriteFile(path, []byte(next), 0o600)
+	return sshconfig.Install(path, jump, port, identity, true, "")
 }
 
 // managedBlock renders the node's managed block: the outer hop pins the
