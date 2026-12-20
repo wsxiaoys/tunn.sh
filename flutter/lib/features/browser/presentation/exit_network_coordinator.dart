@@ -184,7 +184,7 @@ class ExitNetworkCoordinator {
               return ensured.error;
             }
           }
-          return await _syncExitNodeToProxy();
+          return await syncExitNodeToProxy();
         }
         return null;
       } finally {
@@ -455,7 +455,7 @@ class ExitNetworkCoordinator {
     if (!wasReady &&
         proxyState.exitStatus != BrowserExitStatus.connecting &&
         !proxyState.vpnModeEnabled) {
-      await _syncExitNodeToProxy();
+      await syncExitNodeToProxy();
     }
   }
 
@@ -530,8 +530,20 @@ class ExitNetworkCoordinator {
     return (ready: true, error: null);
   }
 
-  Future<String?> _syncExitNodeToProxy() async {
-    final proxy = _socksProxy;
+  /// Clears any selected exit node and its cached host key back to Off.
+  void clearExitSelection() {
+    if (_disposed) {
+      return;
+    }
+    _selectedExitHostKey = null;
+    proxyState.clearExitSelection();
+  }
+
+  /// Re-applies the currently selected exit node to the running SOCKS5 proxy
+  /// (e.g. after a proxy restart), clearing the selection to Off if applying
+  /// fails.
+  Future<String?> syncExitNodeToProxy({BrowserSocksProxy? socksProxy}) async {
+    final proxy = socksProxy ?? _socksProxy;
     if (_disposed || proxy == null || !proxy.isRunning) {
       return null;
     }

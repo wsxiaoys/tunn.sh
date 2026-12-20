@@ -542,7 +542,6 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                   screenshotSignal:
                       widget.screenshotSignal ?? _defaultScreenshotSignal,
                   onSendFeedback: _openFeedback,
-                  relayHostKey: widget.roomController.relay.hostKey,
                 ),
               );
             },

@@ -139,7 +139,8 @@ class SocksSyncCoordinator {
       return;
     }
     final target = _currentTarget();
-    if (_startedTarget != target) {
+    final previousTarget = _startedTarget;
+    if (previousTarget != target) {
       proxy.stop();
       _startedTarget = null;
       _socksNodesSynced = null;
@@ -147,6 +148,11 @@ class SocksSyncCoordinator {
       try {
         final endpoint = _startProxy(proxy);
         handleEndpointChanged(endpoint);
+        _reconcileSocksExitAfterRestart(
+          proxy: proxy,
+          previousTarget: previousTarget,
+          nextTarget: target,
+        );
       } catch (_) {
         if (proxy.isRunning) {
           proxy.stop();
@@ -155,6 +161,10 @@ class SocksSyncCoordinator {
         _socksNodesSynced = null;
         _endpointNotifier.value = null;
         _browserWorkspace.resetProxy();
+        if (!_browserWorkspace.vpnModeEnabled &&
+            _browserWorkspace.exitNodeName != null) {
+          _browserWorkspace.clearExitSelection();
+        }
       }
       return;
     }
@@ -249,6 +259,26 @@ class SocksSyncCoordinator {
     _startedTarget = null;
     _socksNodesSynced = null;
     _endpointNotifier.dispose();
+  }
+
+  void _reconcileSocksExitAfterRestart({
+    required BrowserSocksProxy proxy,
+    required _SocksProxyTarget? previousTarget,
+    required _SocksProxyTarget nextTarget,
+  }) {
+    if (_browserWorkspace.vpnModeEnabled ||
+        _browserWorkspace.exitNodeName == null) {
+      return;
+    }
+    final relayOrIdentityChanged =
+        previousTarget != null &&
+        (previousTarget.relayAddress != nextTarget.relayAddress ||
+            previousTarget.identityKey != nextTarget.identityKey);
+    if (relayOrIdentityChanged) {
+      _browserWorkspace.clearExitSelection();
+      return;
+    }
+    unawaited(_browserWorkspace.syncExitNodeToProxy(socksProxy: proxy));
   }
 
   List<SocksNode> _socksNodes() => [

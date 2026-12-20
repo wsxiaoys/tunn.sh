@@ -226,6 +226,15 @@ class BrowserWorkspaceController extends ChangeNotifier
   Future<String?> selectExitNode(String? nodeName) =>
       _exitCoordinator.selectExitNode(nodeName);
 
+  /// Re-applies any selected SOCKS exit node to the running proxy (e.g. after
+  /// [SocksSyncCoordinator] restarts the proxy), clearing the selection to Off
+  /// if applying fails.
+  Future<String?> syncExitNodeToProxy({BrowserSocksProxy? socksProxy}) =>
+      _exitCoordinator.syncExitNodeToProxy(socksProxy: socksProxy);
+
+  /// Clears any selected exit node back to [BrowserExitStatus.off].
+  void clearExitSelection() => _exitCoordinator.clearExitSelection();
+
   /// The pinned bookmarks, newest first.
   List<BrowserBookmark> get bookmarks => libraryState.bookmarks;
 
