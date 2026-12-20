@@ -126,11 +126,11 @@ func newSetupModel(initial prefs.Prefs, hasClaude bool, ctx setupContext) setupM
 		items: []setupItem{
 			{
 				label:       "ssh config",
-				path:        "~/.ssh/config.d/tunn.conf",
-				desc:        "ssh <node>.tunn — direct QUIC & session resume (via Include)",
+				path:        "~/.ssh/config",
+				desc:        "ssh <node>.tunn — direct QUIC & session resume",
 				checked:     initial.SSHConfig,
 				preview:     previewSSHConfig,
-				previewPath: "~/.ssh/config.d/tunn.conf",
+				previewPath: "~/.ssh/config",
 			},
 			{
 				label:       "agent skill",

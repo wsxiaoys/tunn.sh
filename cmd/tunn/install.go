@@ -88,7 +88,7 @@ func runInstall(args []string, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
 			return exitErr
 		}
-		sshStatus = "~/.ssh/config.d/tunn.conf (Host *.tunn)"
+		sshStatus = "~/.ssh/config (Host *.tunn)"
 	} else {
 		removed, err := sshconfig.Remove(cfgPath)
 		if err != nil {

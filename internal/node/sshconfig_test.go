@@ -5,14 +5,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"tunn.sh/internal/sshconfig"
 )
 
 func TestManagedBlockWrite(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), ".ssh", "config")
-	incPath := sshconfig.IncludePath(path)
 	user := "Host myserver\n  HostName example.com\n"
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
@@ -25,16 +22,9 @@ func TestManagedBlockWrite(t *testing.T) {
 		t.Fatalf("first write: changed=%v err=%v", changed, err)
 	}
 	b, _ := os.ReadFile(path)
-	wantCfg := sshconfig.IncludeDirective(path) + "\n\n" + user
-	if string(b) != wantCfg {
-		t.Errorf("config mismatch:\ngot:\n%q\nwant:\n%q", string(b), wantCfg)
-	}
-	ib, err := os.ReadFile(incPath)
-	if err != nil {
-		t.Fatalf("read include file: %v", err)
-	}
-	gotInc := string(ib)
+	got := string(b)
 	for _, want := range []string{
+		user,
 		sshBlockStart,
 		"Host tunn.sh\n",
 		"  IdentityFile ~/.ssh/id_ed25519\n",
@@ -42,8 +32,8 @@ func TestManagedBlockWrite(t *testing.T) {
 		"  ProxyCommand",
 		sshBlockEnd,
 	} {
-		if !strings.Contains(gotInc, want) {
-			t.Errorf("missing %q in:\n%s", want, gotInc)
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
 		}
 	}
 	// Backed up once, to the pre-managed content.
@@ -56,27 +46,23 @@ func TestManagedBlockWrite(t *testing.T) {
 	if err != nil || changed {
 		t.Fatalf("second write: changed=%v err=%v", changed, err)
 	}
-	if b2, _ := os.ReadFile(path); string(b2) != wantCfg {
-		t.Fatalf("second write changed the config:\n%s", b2)
+	if b2, _ := os.ReadFile(path); string(b2) != got {
+		t.Fatalf("second write changed the file:\n%s", b2)
 	}
-	if ib2, _ := os.ReadFile(incPath); string(ib2) != gotInc {
-		t.Fatalf("second write changed the include file:\n%s", ib2)
-	}
-	// A new identity replaces the include file in place: still one Include, user kept.
+	// A new identity replaces the block in place: still one block, user kept.
 	changed, err = writeManagedBlock(path, "tunn.sh", "22", "~/.ssh/node")
 	if err != nil || !changed {
 		t.Fatalf("identity change: changed=%v err=%v", changed, err)
 	}
 	b3, _ := os.ReadFile(path)
-	if string(b3) != wantCfg {
-		t.Fatalf("config changed unexpectedly:\n%s", b3)
+	if n := strings.Count(string(b3), sshBlockStart); n != 1 {
+		t.Fatalf("%d managed blocks:\n%s", n, b3)
 	}
-	ib3, _ := os.ReadFile(incPath)
-	if n := strings.Count(string(ib3), sshBlockStart); n != 1 {
-		t.Fatalf("%d managed blocks:\n%s", n, ib3)
+	if !strings.Contains(string(b3), "IdentityFile ~/.ssh/node") || strings.Contains(string(b3), "id_ed25519") {
+		t.Fatalf("identity not replaced:\n%s", b3)
 	}
-	if !strings.Contains(string(ib3), "IdentityFile ~/.ssh/node") || strings.Contains(string(ib3), "id_ed25519") {
-		t.Fatalf("identity not replaced:\n%s", ib3)
+	if !strings.Contains(string(b3), user) {
+		t.Fatalf("user config lost:\n%s", b3)
 	}
 }
 

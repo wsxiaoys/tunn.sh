@@ -180,7 +180,6 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 			}
 
 			cfgPath := filepath.Join(home, ".ssh", "config")
-			incPath := sshconfig.IncludePath(cfgPath)
 			cfgBytes, err := os.ReadFile(cfgPath)
 			if err != nil {
 				t.Fatalf("read ~/.ssh/config: %v", err)
@@ -191,28 +190,14 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 			if bytes.Contains(cfgBytes, []byte("\r\n")) {
 				t.Fatalf("~/.ssh/config contains CRLF:\n%s", cfgBytes)
 			}
-			if !strings.Contains(string(cfgBytes), sshconfig.IncludeLine) {
-				t.Fatalf("~/.ssh/config missing %q:\n%s", sshconfig.IncludeLine, cfgBytes)
-			}
-			incBytes, err := os.ReadFile(incPath)
-			if err != nil {
-				t.Fatalf("read ~/.ssh/config.d/tunn.conf: %v", err)
-			}
-			if bytes.HasPrefix(incBytes, []byte{0xEF, 0xBB, 0xBF}) {
-				t.Fatalf("~/.ssh/config.d/tunn.conf has UTF-8 BOM")
-			}
-			if bytes.Contains(incBytes, []byte("\r\n")) {
-				t.Fatalf("~/.ssh/config.d/tunn.conf contains CRLF:\n%s", incBytes)
-			}
 			wantSlashBin := strings.ReplaceAll(installedBin, `\`, "/")
 			wantPC := fmt.Sprintf(`ProxyCommand "%s" dial --relay 127.0.0.1 -- %%h %%p`, wantSlashBin)
-			if !strings.Contains(string(incBytes), wantPC) {
-				t.Fatalf("~/.ssh/config.d/tunn.conf missing %q:\n%s", wantPC, incBytes)
+			if !strings.Contains(string(cfgBytes), wantPC) {
+				t.Fatalf("~/.ssh/config missing %q:\n%s", wantPC, cfgBytes)
 			}
 
 			// Verify real Win32-OpenSSH parses the generated config cleanly.
 			sshG := exec.Command(sshExe, "-F", cfgPath, "-G", "demo.tunn")
-			sshG.Env = env
 			sshGOut, err := sshG.CombinedOutput()
 			if err != nil {
 				t.Fatalf("ssh -F config -G demo.tunn failed: %v\n%s", err, sshGOut)
@@ -239,7 +224,7 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 			if refOut, err := refCmd.CombinedOutput(); err != nil {
 				t.Fatalf("_refresh-ssh-config: %v\n%s", err, refOut)
 			}
-			refBytes, _ := os.ReadFile(incPath)
+			refBytes, _ := os.ReadFile(cfgPath)
 			if !strings.Contains(string(refBytes), wantPC) || strings.Contains(string(refBytes), "sh -c") {
 				t.Fatalf("_refresh-ssh-config broke Windows config:\n%s", refBytes)
 			}
@@ -264,21 +249,11 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 			if bytes.HasPrefix(jumpCfg, []byte{0xEF, 0xBB, 0xBF}) {
 				t.Fatalf("ProxyJump ~/.ssh/config has UTF-8 BOM")
 			}
-			if strings.Count(string(jumpCfg), sshconfig.IncludeLine) != 1 {
-				t.Fatalf("expected exactly 1 Include line:\n%s", jumpCfg)
+			if !strings.Contains(string(jumpCfg), "ProxyJump 127.0.0.1") || strings.Contains(string(jumpCfg), "ProxyCommand") {
+				t.Fatalf("ProxyJump ~/.ssh/config unexpected:\n%s", jumpCfg)
 			}
-			jumpInc, err := os.ReadFile(incPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if bytes.HasPrefix(jumpInc, []byte{0xEF, 0xBB, 0xBF}) {
-				t.Fatalf("ProxyJump ~/.ssh/config.d/tunn.conf has UTF-8 BOM")
-			}
-			if !strings.Contains(string(jumpInc), "ProxyJump 127.0.0.1") || strings.Contains(string(jumpInc), "ProxyCommand") {
-				t.Fatalf("ProxyJump ~/.ssh/config.d/tunn.conf unexpected:\n%s", jumpInc)
-			}
-			if strings.Count(string(jumpInc), sshconfig.BlockStart) != 1 {
-				t.Fatalf("expected exactly 1 managed block:\n%s", jumpInc)
+			if strings.Count(string(jumpCfg), sshconfig.BlockStart) != 1 {
+				t.Fatalf("expected exactly 1 managed block:\n%s", jumpCfg)
 			}
 		})
 	}

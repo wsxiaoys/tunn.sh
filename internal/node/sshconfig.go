@@ -10,20 +10,21 @@ import (
 	"tunn.sh/internal/sshconfig"
 )
 
-// The managed ssh config `tunn connect` writes at ~/.ssh/config.d/tunn.conf
-// (included from ~/.ssh/config): it pins the identity this node connects with
-// and defines `Host *.tunn` so `ssh <name>.tunn '<cmd>'` and `scp` reach the
-// room through tunn.sh (M8). The block format and markers live in
-// internal/sshconfig, shared with the server's `install` installer.
+// The managed block `tunn connect` writes into the user's ssh config: it
+// pins the identity this node connects with and defines `Host *.tunn` so
+// `ssh <name>.tunn '<cmd>'` and `scp` reach the room through tunn.sh
+// (M8). The block format and markers live in internal/sshconfig, shared
+// with the server's `install` installer. The markers let the block be
+// found, refreshed, and removed by hand.
 const (
 	sshBlockStart = sshconfig.BlockStart
 	sshBlockEnd   = sshconfig.BlockEnd
 )
 
-// InstallSSHConfig writes ~/.ssh/config.d/tunn.conf and includes it from
-// ~/.ssh/config, returning the ~/.ssh/config path ("" when there is no home
-// directory). It is idempotent: the include file is rewritten in place, and
-// a pre-existing ~/.ssh/config is backed up to <path>.tunn.bak on first change.
+// InstallSSHConfig writes the managed block into ~/.ssh/config and returns
+// the config path ("" when there is no home directory). It is idempotent:
+// the block is rewritten in place, and the pre-existing file is backed up to
+// <path>.tunn.bak on the first change.
 func InstallSSHConfig(cfg Config) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -80,19 +81,22 @@ func expandHome(p string) string {
 	return filepath.Join(home, strings.TrimPrefix(p, "~/"))
 }
 
-// writeManagedBlock installs the managed config at ~/.ssh/config.d/tunn.conf
-// and ensures path (~/.ssh/config) includes it, creating files if needed, and
-// reports whether anything changed. The first change to path backs the
-// original up to path+".tunn.bak".
+// writeManagedBlock replaces the managed block in path, creating the file if
+// needed, and reports whether it changed. The first change backs the original
+// up to path+".tunn.bak".
 func writeManagedBlock(path, jump, port, identity string) (bool, error) {
 	old, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	if len(old) > 0 && sshconfig.EnsureIncludeFor(string(old), sshconfig.IncludeDirective(path)) != string(old) {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return false, err
-		}
+	next := replaceBlock(string(old), managedBlock(jump, port, identity))
+	if next == string(old) {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return false, err
+	}
+	if len(old) > 0 {
 		bak := path + ".tunn.bak"
 		if _, err := os.Stat(bak); errors.Is(err, os.ErrNotExist) {
 			if err := os.WriteFile(bak, old, 0o600); err != nil {
@@ -100,11 +104,17 @@ func writeManagedBlock(path, jump, port, identity string) (bool, error) {
 			}
 		}
 	}
-	return sshconfig.Install(path, jump, port, identity, true, "")
+	return true, os.WriteFile(path, []byte(next), 0o600)
 }
 
 // managedBlock renders the node's managed block: the outer hop pins the
 // identity, the `*.tunn` host gives the caller the short form.
 func managedBlock(jump, port, identity string) string {
 	return sshconfig.DialBlock(jump, port, identity)
+}
+
+// replaceBlock drops any existing managed block from existing and appends a
+// fresh one, preserving the rest of the file.
+func replaceBlock(existing, block string) string {
+	return sshconfig.Replace(existing, block)
 }

@@ -250,15 +250,7 @@ func TestManagedNodeDoesNotTouchOuterHome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected sandbox ssh config at %s: %v", sandboxSSHConfig, err)
 	}
-	if !strings.Contains(string(gotSandbox), "Include ") || !strings.Contains(string(gotSandbox), "config.d/tunn.conf") {
-		t.Errorf("sandbox ssh config missing Include line:\n%s", string(gotSandbox))
-	}
-	sandboxIncConfig := filepath.Join(mn.scratchDir, "home", ".ssh", "config.d", "tunn.conf")
-	gotSandboxInc, err := os.ReadFile(sandboxIncConfig)
-	if err != nil {
-		t.Fatalf("expected sandbox include config at %s: %v", sandboxIncConfig, err)
-	}
-	if !strings.Contains(string(gotSandboxInc), "# >>> tunn.sh connect (managed) >>>") {
-		t.Errorf("sandbox include config missing managed block:\n%s", string(gotSandboxInc))
+	if !strings.Contains(string(gotSandbox), "# >>> tunn.sh connect (managed) >>>") {
+		t.Errorf("sandbox ssh config missing managed block:\n%s", string(gotSandbox))
 	}
 }
