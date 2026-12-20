@@ -144,6 +144,7 @@ func TestSessionPeriodicAndCloseMemLog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	defer sess.Close()
 
 	// Wait for at least one periodic mem log line.
 	logBuf.waitMemLines(t, 1, 2*time.Second)

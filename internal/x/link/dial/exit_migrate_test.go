@@ -700,8 +700,8 @@ func TestExitConnPortHopRejectAndFailKeepAliveWithBudgetAndCooldown(t *testing.T
 	}
 
 	// Wait for socket #2 to be recorded in the pool, then wait until stats.ticks
-	// resumes advancing (which only happens once the synchronous 150ms probe timeout
-	// completes and the monitor loop returns to ticking).
+	// resumes advancing (the monitor skips statsFn() while inFlight is true, so
+	// ticking only resumes after the 150ms probe goroutine delivers its outcome).
 	eventually(t, 3*time.Second, "pool.count()==3", func() bool {
 		return pool.count() == 3
 	})
