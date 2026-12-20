@@ -315,6 +315,19 @@ We prefer to be explicit about where trust still exists today:
    from the relay at bootstrap time; users who prefer not to pipe remote scripts
    to a shell can install the `tunn` binary directly from GitHub Releases and
    run `tunn install` / `tunn connect`.
+6. **Local loopback boundary for `tunn up`:** While `tunn up` is running, the
+   LocalAPI (`127.0.0.1:22879`) and unified Mixed proxy (`127.0.0.1:22880`) bind
+   to loopback without per-request client authentication. Browser-originated
+   DNS rebinding and cross-site requests are blocked by `Host`, `Origin`, and
+   `Sec-Fetch-Site` checks, but any non-browser local process that can reach
+   host loopback (including other local users on a shared machine or local
+   containers/sandboxes that share the host network namespace without direct
+   `~/.ssh` access) can query or mutate `tunn up` state (`POST /v1/exit`,
+   `POST /v1/web`, `POST /v1/web/rewrite`), read logs/status, route traffic
+   through the active Exit Node, or reach `<node>.tunn:<port>` loopback
+   services on online room nodes via the pooled `ssh -D` proxy. Isolate host
+   loopback (e.g., separate network namespace) when running untrusted local
+   sandboxes alongside `tunn up`.
 
 ---
 
