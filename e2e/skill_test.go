@@ -111,10 +111,21 @@ func TestSkillAndInstallers(t *testing.T) {
 			t.Errorf("stranger scp = %+v, want non-zero with 'not in a room'", r)
 		}
 
-		// 5. Paired app key (browser) is refused.
+		// 5. Paired app key (browser) can also copy the read-only skill.
+		browserSkills := filepath.Join(m.dir, "home-browser", ".agents", "skills")
+		if err := os.RemoveAll(browserSkills); err != nil {
+			t.Fatalf("clean browser skills dir: %v", err)
+		}
 		r = m.runHome("browser", "sh", "", "-c", "mkdir -p ~/.agents/skills && scp -r skills@tunn.sh:tunn ~/.agents/skills/")
-		if r.code == 0 || !strings.Contains(r.stderr, "paired app") {
-			t.Errorf("paired app scp = %+v, want non-zero with 'paired app'", r)
+		if r.code != 0 || r.stderr != "" {
+			t.Fatalf("paired app scp = %+v, want exit 0 with empty stderr", r)
+		}
+		appSkill, err := os.ReadFile(filepath.Join(browserSkills, "tunn", "SKILL.md"))
+		if err != nil {
+			t.Fatalf("paired app skill not copied: %v", err)
+		}
+		if string(appSkill) != string(served) {
+			t.Errorf("paired app skill differs from SFTP copy")
 		}
 	})
 
