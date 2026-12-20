@@ -52,6 +52,7 @@ type SignalProxyConfig struct {
 	subscribeNetmon func(context.Context) (<-chan netmon.Change, func())
 	runtimeDir      string
 	disableSSH443   bool
+	socketIDFn      func(string) (socketIdentity, error)
 }
 
 func (cfg SignalProxyConfig) dir() string {
@@ -96,6 +97,13 @@ func (cfg SignalProxyConfig) effectiveReconnectDelay() time.Duration {
 		return cfg.reconnectDelay
 	}
 	return defaultSignalReconnectDelay
+}
+
+func (cfg SignalProxyConfig) socketIdentityFn() func(string) (socketIdentity, error) {
+	if cfg.socketIDFn != nil {
+		return cfg.socketIDFn
+	}
+	return statSocketIdentity
 }
 
 // ErrSignalIdle is the reason RunSignalProxy returns when its idle timer fires:
@@ -152,7 +160,15 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 	if ul, ok := ln.(*net.UnixListener); ok {
 		ul.SetUnlinkOnClose(false)
 	}
-	sockInfo, _ := os.Stat(cfg.Sock)
+	statID := cfg.socketIdentityFn()
+	sockID, sockIDErr := statID(cfg.Sock)
+	if sockIDErr != nil || !sockID.valid() {
+		if sockIDErr == nil {
+			sockIDErr = errors.New("invalid socket identity")
+		}
+		sockID = socketIdentity{}
+		fmt.Fprintf(cfg.Log, "signal: cannot record identity of socket %s (%v); it will not be removed on teardown\n", cfg.Sock, sockIDErr)
+	}
 	defer func() {
 		guard, err := flock.TryLock(cfg.lockPath(), 0o644)
 		if err != nil {
@@ -160,11 +176,17 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 			return
 		}
 		defer guard.Release()
-		if sockInfo != nil {
-			curInfo, err := os.Stat(cfg.Sock)
-			if err != nil || !os.SameFile(sockInfo, curInfo) {
-				return
-			}
+		if !sockID.valid() {
+			fmt.Fprintf(cfg.Log, "signal: skipping socket removal for %s: unknown bound identity (%v)\n", cfg.Sock, sockIDErr)
+			return
+		}
+		curID, err := statID(cfg.Sock)
+		if err != nil {
+			return
+		}
+		if !sockID.same(curID) {
+			fmt.Fprintf(cfg.Log, "signal: skipping socket removal for %s: replaced (bound=%s current=%s)\n", cfg.Sock, sockID, curID)
+			return
 		}
 		_ = os.Remove(cfg.Sock)
 	}()
