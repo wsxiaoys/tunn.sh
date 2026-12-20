@@ -511,7 +511,6 @@ class _NetworkSheetState extends State<NetworkSheet> {
             status: state.status,
             onToggle: (value) => unawaited(_handleVpnToggle(value)),
           ),
-          const BrowserSheetDivider(),
           _ExitNodeRow(
             selectedNodeName: state.selectedNodeName,
             status: state.status,
@@ -521,23 +520,19 @@ class _NetworkSheetState extends State<NetworkSheet> {
             exitError: _exitError,
             onTap: () => setState(() => _view = _NetworkSheetView.exitNode),
           ),
-          if (showHostRewrite) ...[
-            const BrowserSheetDivider(),
+          if (showHostRewrite)
             _HostRewriteRow(
               originCount: _rewriteHostOrigins.length,
               onTap: () =>
                   setState(() => _view = _NetworkSheetView.hostRewrite),
             ),
-          ],
-          if (_routingUnlocked) ...[
-            const BrowserSheetDivider(),
+          if (_routingUnlocked)
             _SplitRoutingSection(
               routeMode: _routeMode,
               codeController: _codeController,
               onSelectMode: _selectRouteMode,
               onCodeChanged: _handleCodeChanged,
             ),
-          ],
         ],
       ),
       _NetworkSheetView.exitNode => _ExitNodeSubView(
