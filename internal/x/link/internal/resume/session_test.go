@@ -1011,3 +1011,138 @@ func TestCloseWithFlushPeerNeverClosesBounded(t *testing.T) {
 		t.Fatal("Client.Run did not exit")
 	}
 }
+
+func TestCloseGracefulAll(t *testing.T) {
+	t.Parallel()
+	scfg := ServerDefaults()
+	scfg.GraceTTL = 30 * time.Second
+	scfg.PreAuthGraceTTL = 30 * time.Second
+	h := newHarness(t, scfg)
+
+	if n := h.m.CloseGracefulAll(); n != 0 {
+		t.Fatalf("CloseGracefulAll on empty manager = %d, want 0", n)
+	}
+
+	// Active client: stays connected and counts its dial attempts.
+	var activeDials atomic.Int64
+	activeCl, err := NewClient(func() (net.Conn, error) {
+		activeDials.Add(1)
+		cc, sc := net.Pipe()
+		go h.m.Serve(sc)
+		return cc, nil
+	}, ClientDefaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeCtx, activeCancel := context.WithCancel(context.Background())
+	t.Cleanup(activeCancel)
+	activeRunDone := make(chan error, 1)
+	go func() { activeRunDone <- activeCl.Run(activeCtx) }()
+	select {
+	case <-activeCl.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("active client never became ready")
+	}
+	_ = h.serverConn(t, 3*time.Second)
+	if !waitFor(3*time.Second, func() bool {
+		_, openPending, _ := activeCl.s.connectedAndGen()
+		return !openPending
+	}) {
+		t.Fatal("active client never confirmed initial OPEN")
+	}
+
+	// Detached client: will have its transport severed while offline.
+	var detMu sync.Mutex
+	var detOffline bool
+	var detConn net.Conn
+	detachedCl, err := NewClient(func() (net.Conn, error) {
+		detMu.Lock()
+		off := detOffline
+		detMu.Unlock()
+		if off {
+			return nil, errors.New("offline")
+		}
+		cc, sc := net.Pipe()
+		detMu.Lock()
+		detConn = cc
+		detMu.Unlock()
+		go h.m.Serve(sc)
+		return cc, nil
+	}, ClientDefaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	detCtx, detCancel := context.WithCancel(context.Background())
+	t.Cleanup(detCancel)
+	go detachedCl.Run(detCtx)
+	select {
+	case <-detachedCl.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("detached client never became ready")
+	}
+	_ = h.serverConn(t, 3*time.Second)
+	if !waitFor(3*time.Second, func() bool {
+		_, openPending, _ := detachedCl.s.connectedAndGen()
+		return !openPending
+	}) {
+		t.Fatal("detached client never confirmed initial OPEN")
+	}
+
+	// Detach the second session and wait until the server-side entry is detached.
+	detMu.Lock()
+	detOffline = true
+	c := detConn
+	detMu.Unlock()
+	_ = c.Close()
+	if !waitFor(3*time.Second, func() bool {
+		h.m.mu.Lock()
+		s := h.m.sessions[detachedCl.SID()]
+		h.m.mu.Unlock()
+		return s != nil && !s.isConnected()
+	}) {
+		t.Fatal("server-side detached session never detached")
+	}
+
+	if got := h.m.SessionCount(); got != 2 {
+		t.Fatalf("SessionCount before CloseGracefulAll = %d, want 2", got)
+	}
+
+	preCloseDials := activeDials.Load()
+	start := time.Now()
+	if n := h.m.CloseGracefulAll(); n != 2 {
+		t.Fatalf("CloseGracefulAll closed %d sessions, want 2", n)
+	}
+
+	// Active session: client observes clean io.EOF (not ErrGraceExpired) and
+	// Client.Run returns without redialing.
+	cc := activeCl.Conn()
+	_ = cc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 8)
+	if _, err := cc.Read(buf); !errors.Is(err, io.EOF) {
+		t.Fatalf("active client Read after CloseGracefulAll = %v, want io.EOF", err)
+	}
+	select {
+	case <-activeRunDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("active Client.Run did not exit after CloseGracefulAll")
+	}
+	if got := activeDials.Load(); got != preCloseDials {
+		t.Fatalf("active client redialed after CloseGracefulAll: dials=%d, want %d", got, preCloseDials)
+	}
+
+	// Detached session: removed immediately without waiting for GraceTTL (30s).
+	if !waitFor(2*time.Second, func() bool { return h.m.SessionCount() == 0 }) {
+		t.Fatalf("sessions not removed from manager table (remaining=%d)", h.m.SessionCount())
+	}
+	if elapsed := time.Since(start); elapsed >= 5*time.Second {
+		t.Fatalf("CloseGracefulAll waited %v (expected immediate termination << 30s GraceTTL)", elapsed)
+	}
+
+	// Both sessions must reject subsequent reattach attempts.
+	if typ := attemptReattach(t, h.m, detachedCl.SID(), 0, make([]byte, HMACLen)); typ != frameInvalid {
+		t.Fatalf("reattach detached session: got frame %d, want frameInvalid", typ)
+	}
+	if typ := attemptReattach(t, h.m, activeCl.SID(), 0, make([]byte, HMACLen)); typ != frameInvalid {
+		t.Fatalf("reattach active session: got frame %d, want frameInvalid", typ)
+	}
+}
