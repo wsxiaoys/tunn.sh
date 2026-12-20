@@ -113,6 +113,14 @@ func (m *directMesh) startSSH(home, target, cmd string) *sshRun {
 		"TUNN_STUN_SECONDARY=off",
 		"XDG_RUNTIME_DIR="+m.runtimeDir(),
 		"TUNN_SIGNAL_IDLE=60s",
+		// Pin SSH-over-:443 off for the same reason sshEnv does: in auto mode
+		// the signal proxy and `ssh -W` probe the *public* relay host at :22
+		// (ignoring the config's HostName 127.0.0.1) and fall back to the real
+		// wss://tunn.sh:443 whenever that probe loses its 250ms head start. On
+		// a loaded CI runner the probe can lose at reattach time, sending the
+		// resume reconnect at production instead of the edge under test and
+		// failing every reattach with EOF until the 60s harness cap.
+		"TUNN_SSH_443=off",
 	)
 	var out, errb syncBuf
 	c.Stdout, c.Stderr = &out, &errb
