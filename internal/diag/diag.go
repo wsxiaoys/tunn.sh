@@ -35,8 +35,10 @@ const (
 	DefaultPhase = 2 * time.Second
 	// MaxPayload bounds one frame's payload: a ping's data or a data chunk.
 	MaxPayload = 64 << 10
-	// ResolveTimeout bounds the resolve metadata lookup.
-	ResolveTimeout = 8 * time.Second
+	// ResolveTimeout bounds the resolve metadata lookup. Because the resolve
+	// signal op triggers a server-side wake (wakeOffline) for sleeping nodes,
+	// it must exceed the server's wake wait (defaultWakeTimeout = 20s).
+	ResolveTimeout = 25 * time.Second
 )
 
 // Stream is a live central-relay diagnostic stream. It is a half-closable
