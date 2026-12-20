@@ -5,9 +5,9 @@
 //
 // Paired app keys (KindApp) are access-only: they may use the client surface
 // of this SSH front door — `info`, `resolve`, `punch`, `relay`, `signal`,
-// `diag`, `push` and `ssh -J` (direct-tcpip) — but not the room TUI, the
-// `skills@` SFTP/SCP surface, or the node and onboarding commands (connect,
-// download, install, sync).
+// `diag`, `push`, `ssh -J` (direct-tcpip), and the read-only `skills@`
+// SFTP/SCP surface — but not the room TUI or the node and onboarding commands
+// (connect, download, install, sync).
 // Only ssh device keys (KindSSH) may open the room TUI and administer a room.
 package server
 
