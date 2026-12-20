@@ -15,6 +15,7 @@ import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_coordinator.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_polling_policy.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_reconnect_coordinator.dart';
@@ -24,6 +25,8 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_transpo
 import 'package:tunn_app/features/terminal/presentation/terminal_tunnel_route_tracker.dart';
 import 'package:vt/vt.dart';
 
+export 'package:tunn_app/features/terminal/presentation/terminal_ctrl_polling_policy.dart'
+    show TerminalCtrlPollingPolicy;
 export 'package:tunn_app/features/terminal/presentation/terminal_session_io_bridge.dart'
     show defaultLockedTerminalColumns;
 
@@ -39,8 +42,7 @@ class TerminalSessionController extends ChangeNotifier {
   TerminalSessionController({
     required this.host,
     required this.repository,
-    this.statePollInterval = const Duration(seconds: 3),
-    this.cpuWarmupDelay = const Duration(milliseconds: 1200),
+    this.pollingPolicy = const TerminalCtrlPollingPolicy(),
     this.prefetchDebounce = const Duration(milliseconds: 1200),
     this.reconnectInitialDelay = const Duration(seconds: 1),
     this.reconnectMaxDelay = const Duration(seconds: 15),
@@ -48,8 +50,6 @@ class TerminalSessionController extends ChangeNotifier {
     this.switchRedrawGrace = const Duration(milliseconds: 400),
     this.switchResetGrace = const Duration(milliseconds: 2500),
     this.linkReconnectNoticeDelay = const Duration(milliseconds: 1500),
-    this.blockedReplyPollDelay = const Duration(milliseconds: 250),
-    this.blockedReplyFollowUpDelay = const Duration(milliseconds: 750),
     DateTime Function() clock = DateTime.now,
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
     bool autoResize = true,
@@ -76,8 +76,7 @@ class TerminalSessionController extends ChangeNotifier {
     keyboard = TerminalKeyboardController(vtKeyboard);
     _branchResolver = RemoteGitBranchResolver(onBranchChanged: _notifyStatus);
     _ctrl = TerminalCtrlCoordinator(
-      statePollInterval: statePollInterval,
-      cpuWarmupDelay: cpuWarmupDelay,
+      pollingPolicy: pollingPolicy,
       switchRedrawGrace: switchRedrawGrace,
       switchResetGrace: switchResetGrace,
       branchResolver: _branchResolver,
@@ -101,8 +100,8 @@ class TerminalSessionController extends ChangeNotifier {
       isSynchronizedOutputActive: () =>
           !terminal.isDisposed &&
           terminal.isModeEnabled(TerminalMode.synchronizedOutput),
-      blockedReplyPollDelay: blockedReplyPollDelay,
-      blockedReplyFollowUpDelay: blockedReplyFollowUpDelay,
+      isFocused: () => _focus.isFocused,
+      clock: clock,
       snapshotAgents: snapshotAgents,
     );
     _focus = TerminalSessionFocusTracker(
@@ -191,13 +190,9 @@ class TerminalSessionController extends ChangeNotifier {
   final ResumeLatencyTracker? latencyTracker;
   final VoidCallback? onLastTabCloseRolledBack;
 
-  /// How often the terminal's state (cwd, node stats, muxer tabs) is refreshed
-  /// over `tunn.ctrl:0` while connected — one request carries all three.
-  final Duration statePollInterval;
-
-  /// A second state read this long after connect, because Linux `/proc/stat`
-  /// needs two samples to compute a CPU percentage.
-  final Duration cpuWarmupDelay;
+  /// Polling cadence and delay policy for `tunn.ctrl:0` status polls, CPU
+  /// warmup, periodic git branch refresh, and post-reply blocked confirmation.
+  final TerminalCtrlPollingPolicy pollingPolicy;
 
   /// How long a new folder must hold still before its files are prefetched,
   /// matching the web client's 1200 ms warm timer (`Terminal.tsx`).
@@ -226,14 +221,6 @@ class TerminalSessionController extends ChangeNotifier {
   /// link drops, so sub-second foreground wake or roam reattaches stay visually
   /// seamless.
   final Duration linkReconnectNoticeDelay;
-
-  /// Delay after a blocked-prompt reply before the first accelerated
-  /// `tunn.ctrl:0` state poll confirms whether the agent left `blocked`.
-  final Duration blockedReplyPollDelay;
-
-  /// Follow-up poll delay (measured from the reply) if the first accelerated
-  /// poll still reports the active tab as `blocked`.
-  final Duration blockedReplyFollowUpDelay;
 
   /// The session's files cache and prefetch coordinator. Created on first use
   /// so it can bind the (overridable) [openSftp] and [exec] of this instance.
@@ -620,11 +607,23 @@ class TerminalSessionController extends ChangeNotifier {
   /// `{"op":"focus"}` over `tunn.ctrl:0`. Passing [force] true re-sends
   /// `focus` even when already focused (for example when the user explicitly
   /// taps the terminal after desktop took ownership).
-  void notifyFocus({bool force = false}) => _focus.notifyFocus(force: force);
+  void notifyFocus({bool force = false}) {
+    final wasFocused = _focus.isFocused;
+    _focus.notifyFocus(force: force);
+    if (!wasFocused && _focus.isFocused) {
+      _ctrl.onFocusChanged(true);
+    }
+  }
 
   /// Signals that this terminal lost focus and sends best-effort
   /// `{"op":"blur"}` over `tunn.ctrl:0` on a true -> false transition.
-  void notifyBlur() => _focus.notifyBlur();
+  void notifyBlur() {
+    final wasFocused = _focus.isFocused;
+    _focus.notifyBlur();
+    if (wasFocused && !_focus.isFocused) {
+      _ctrl.onFocusChanged(false);
+    }
+  }
 
   void _resumeAliveSession({required bool isActive}) {
     _ctrl.onResumeAliveSession();
@@ -635,7 +634,16 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   /// Called when the app moves to the background or becomes inactive.
-  void handleAppPaused() => _reconnect.handleAppPaused();
+  void handleAppPaused() {
+    _reconnect.handleAppPaused();
+    _ctrl.onAppPaused();
+  }
+
+  /// Called when the app returns from a transient [AppLifecycleState.inactive]
+  /// transition without having backgrounded, resuming paused polling timers.
+  void handleAppResumedFromInactive() {
+    _ctrl.onAppResumedFromInactive();
+  }
 
   /// Called when the app returns to the foreground. On iOS the OS suspends
   /// sockets while backgrounded, so a session that was connected may have
@@ -644,8 +652,10 @@ class TerminalSessionController extends ChangeNotifier {
   /// dropped, reconnect silently — keeping the on-screen buffer (the
   /// reconnect does not clear it), showing no "Connecting…"/"Disconnected"
   /// banner, and re-sending nothing the user had already typed.
-  Future<void> handleAppResumed({bool isActive = true}) =>
-      _reconnect.handleAppResumed(isActive: isActive);
+  Future<void> handleAppResumed({bool isActive = true}) {
+    _ctrl.onAppResumedFromInactive();
+    return _reconnect.handleAppResumed(isActive: isActive);
+  }
 
   void sendKey(VtKey key, {bool shift = false}) =>
       _io.sendKey(key, shift: shift);

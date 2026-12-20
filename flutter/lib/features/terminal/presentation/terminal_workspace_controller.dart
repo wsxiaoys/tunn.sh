@@ -121,6 +121,14 @@ class TerminalWorkspaceController extends ChangeNotifier {
     }
   }
 
+  /// Transient `inactive -> resumed` hook: resumes paused control-channel
+  /// polling timers on all sessions without triggering a background reconnect.
+  void handleAppResumedFromInactive() {
+    for (final session in List<TerminalSessionController>.of(_sessions)) {
+      session.handleAppResumedFromInactive();
+    }
+  }
+
   /// Foreground-resume hook: resume the active session immediately so it never
   /// waits behind inactive sessions, give it a brief head start
   /// ([_inactiveResumeHeadStart]), and then resume all remaining sessions

@@ -176,8 +176,10 @@ void main() {
         final controller = TerminalSessionController(
           host: buildHost('box'),
           repository: FakeTerminalRepository.immediate(session),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
         );
         addTearDown(controller.dispose);
 
@@ -225,8 +227,10 @@ void main() {
         final controller = TerminalSessionController(
           host: buildHost('box'),
           repository: FakeTerminalRepository.immediate(session),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
           switchRedrawGrace: const Duration(milliseconds: 200),
         );
         try {

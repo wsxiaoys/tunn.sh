@@ -79,8 +79,10 @@ void main() {
           final controller = TerminalSessionController(
             host: buildHost('laptop'),
             repository: FakeTerminalRepository.immediate(aux),
-            statePollInterval: const Duration(hours: 1),
-            cpuWarmupDelay: const Duration(hours: 1),
+            pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+              Duration(hours: 1),
+              cpuWarmupDelay: Duration(hours: 1),
+            ),
           );
           addTearDown(controller.dispose);
 
@@ -131,8 +133,10 @@ void main() {
           final controller = TerminalSessionController(
             host: buildHost('laptop'),
             repository: FakeTerminalRepository.immediate(aux),
-            statePollInterval: const Duration(hours: 1),
-            cpuWarmupDelay: const Duration(hours: 1),
+            pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+              Duration(hours: 1),
+              cpuWarmupDelay: Duration(hours: 1),
+            ),
           );
           addTearDown(controller.dispose);
 
@@ -169,8 +173,10 @@ void main() {
           final controller = TerminalSessionController(
             host: buildHost('laptop'),
             repository: FakeTerminalRepository.immediate(aux),
-            statePollInterval: const Duration(hours: 1),
-            cpuWarmupDelay: const Duration(hours: 1),
+            pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+              Duration(hours: 1),
+              cpuWarmupDelay: Duration(hours: 1),
+            ),
           );
           addTearDown(controller.dispose);
 
@@ -238,7 +244,7 @@ void main() {
     );
 
     test(
-      'is a no-op when tab is not blocked and guards misordered follow-up delay',
+      'is a no-op when tab is not blocked and deduplicates or ignores non-positive reply-poll delays',
       () {
         fakeAsync((async) {
           final aux = ControllableAuxSession(
@@ -247,9 +253,16 @@ void main() {
           final controller = TerminalSessionController(
             host: buildHost('laptop'),
             repository: FakeTerminalRepository.immediate(aux),
-            statePollInterval: const Duration(hours: 1),
-            cpuWarmupDelay: const Duration(hours: 1),
-            blockedReplyFollowUpDelay: const Duration(milliseconds: 200),
+            pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+              Duration(hours: 1),
+              cpuWarmupDelay: Duration(hours: 1),
+              blockedReplyPollDelays: [
+                Duration.zero,
+                Duration(milliseconds: -50),
+                Duration(milliseconds: 250),
+                Duration(milliseconds: 250),
+              ],
+            ),
           );
           addTearDown(controller.dispose);
 
@@ -263,8 +276,8 @@ void main() {
           async.flushMicrotasks();
           expect(aux.fetchStateCalls, pollsBefore);
 
-          // Now become blocked; misordered followUp <= pollDelay only runs the
-          // first poll and does not schedule a second timer.
+          // Now become blocked; duplicate / non-positive delays schedule only
+          // one timer at +250ms.
           aux.state = _blockedState();
           controller.refreshState();
           async.flushMicrotasks();
@@ -284,8 +297,10 @@ void main() {
         final controller = TerminalSessionController(
           host: buildHost('laptop'),
           repository: FakeTerminalRepository.immediate(aux),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
         );
         addTearDown(controller.dispose);
 
@@ -309,8 +324,10 @@ void main() {
         final controller = TerminalSessionController(
           host: buildHost('laptop'),
           repository: FakeTerminalRepository.immediate(aux),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
         );
 
         unawaited(controller.connect());
@@ -332,8 +349,10 @@ void main() {
         final controller = TerminalSessionController(
           host: buildHost('laptop'),
           repository: FakeTerminalRepository.immediate(aux),
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
         );
         addTearDown(controller.dispose);
 
@@ -363,8 +382,10 @@ void main() {
           final controller = TerminalSessionController(
             host: buildHost('laptop'),
             repository: FakeTerminalRepository.immediate(aux),
-            statePollInterval: const Duration(hours: 1),
-            cpuWarmupDelay: const Duration(hours: 1),
+            pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+              Duration(hours: 1),
+              cpuWarmupDelay: Duration(hours: 1),
+            ),
           );
           addTearDown(controller.dispose);
 
@@ -416,8 +437,10 @@ void main() {
       final controller = TerminalSessionController(
         host: buildHost('laptop'),
         repository: FakeTerminalRepository.immediate(aux),
-        statePollInterval: const Duration(hours: 1),
-        cpuWarmupDelay: const Duration(hours: 1),
+        pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+          Duration(hours: 1),
+          cpuWarmupDelay: Duration(hours: 1),
+        ),
       );
       addTearDown(controller.dispose);
       final focusNode = FocusNode();

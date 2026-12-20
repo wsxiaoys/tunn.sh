@@ -74,7 +74,10 @@ void main() {
       // keeps since_t0_ms non-negative even if wall clock steps backwards.
       now = now.subtract(const Duration(seconds: 30));
       expect(tracker.startForegroundResume(generation: 1), 1);
-      expect(events.last.fields['since_t0_ms']! as int, greaterThanOrEqualTo(0));
+      expect(
+        events.last.fields['since_t0_ms']! as int,
+        greaterThanOrEqualTo(0),
+      );
 
       // Per-trace milestone deduplication.
       tracker.markFirstStdout(host: 'gpu', tab: 'tab-7', sinceConnectMs: 50);
@@ -129,7 +132,11 @@ void main() {
         await roomController.init();
 
         final sessions = <ControllableAuxSession>[];
-        final repo = FakeTerminalRepository.callback((host, initialTabId, _) async {
+        final repo = FakeTerminalRepository.callback((
+          host,
+          initialTabId,
+          _,
+        ) async {
           final session = ControllableAuxSession(
             state: TermState(
               muxer: 'rex',
@@ -172,14 +179,15 @@ void main() {
           isTerminalOpen: () => true,
           popToRoot: () {},
           popToTerminalRoute: () {},
-          openTerminal: (
-            n, {
-            String? initialTabId,
-            bool expectBlocked = false,
-            String? previewSnippet,
-            String? previewTimestamp,
-            AgentState? previewAlertState,
-          }) async {},
+          openTerminal:
+              (
+                n, {
+                String? initialTabId,
+                bool expectBlocked = false,
+                String? previewSnippet,
+                String? previewTimestamp,
+                AgentState? previewAlertState,
+              }) async {},
           onTerminalTargetPrepared: () {},
         );
         addTearDown(nav.dispose);
@@ -367,7 +375,9 @@ void main() {
             tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
           ),
         );
-        final repo = FakeTerminalRepository.callback((_, _, _) async => auxSession);
+        final repo = FakeTerminalRepository.callback(
+          (_, _, _) async => auxSession,
+        );
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
         final alerts = InAppAlertController();
@@ -386,14 +396,15 @@ void main() {
           isTerminalOpen: () => false,
           popToRoot: () {},
           popToTerminalRoute: () {},
-          openTerminal: (
-            _, {
-            String? initialTabId,
-            bool expectBlocked = false,
-            String? previewSnippet,
-            String? previewTimestamp,
-            AgentState? previewAlertState,
-          }) async {},
+          openTerminal:
+              (
+                _, {
+                String? initialTabId,
+                bool expectBlocked = false,
+                String? previewSnippet,
+                String? previewTimestamp,
+                AgentState? previewAlertState,
+              }) async {},
           onTerminalTargetPrepared: () {},
         );
         addTearDown(nav.dispose);
@@ -423,10 +434,14 @@ void main() {
         final tracker = ResumeLatencyTracker(eventSink: events.add);
         final roomController = RoomController(
           InMemoryRoomRepository(paired: true),
-          FakeRoomClient(info: const RoomInfo(room: 'r1', self: 'ios', nodes: [])),
+          FakeRoomClient(
+            info: const RoomInfo(room: 'r1', self: 'ios', nodes: []),
+          ),
         );
         addTearDown(roomController.dispose);
-        final workspace = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.noNetwork(),
+        );
         addTearDown(workspace.dispose);
 
         final socksGate = Completer<String>();
@@ -679,7 +694,9 @@ void main() {
         const cachedRoom = RoomInfo(
           room: 'room-1',
           self: 'ios',
-          nodes: [RoomNode(name: 'gpu', status: NodeStatus.online, hostKey: oldKey)],
+          nodes: [
+            RoomNode(name: 'gpu', status: NodeStatus.online, hostKey: oldKey),
+          ],
         );
         final firstConnect = Completer<SshTerminalSession>();
         final harness = await pumpColdStart(
@@ -729,7 +746,9 @@ void main() {
         harness.roomClient.info = const RoomInfo(
           room: 'room-1',
           self: 'ios',
-          nodes: [RoomNode(name: 'gpu', status: NodeStatus.online, hostKey: newKey)],
+          nodes: [
+            RoomNode(name: 'gpu', status: NodeStatus.online, hostKey: newKey),
+          ],
         );
         harness.roomClient.gate!.complete();
         await tester.pumpAndSettle();
@@ -781,7 +800,9 @@ void main() {
               ControllableAuxSession(
                 state: const TermState(
                   muxer: 'rex',
-                  tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
+                  tabs: [
+                    TerminalTab(id: 'tab-1', title: 'shell', active: true),
+                  ],
                 ),
               ),
             );
@@ -824,10 +845,9 @@ void main() {
 
         expect(find.byType(TerminalPage), findsOneWidget);
         expect(harness.workspaceController.activeSession?.host.name, 'mac');
-        expect(
-          harness.workspaceController.sessions.map((s) => s.host.name),
-          ['mac'],
-        );
+        expect(harness.workspaceController.sessions.map((s) => s.host.name), [
+          'mac',
+        ]);
       },
     );
   });
@@ -838,7 +858,11 @@ void main() {
       () async {
         final closeGate = Completer<void>();
         final sessions = <ControllableAuxSession>[];
-        final repo = FakeTerminalRepository.callback((host, initialTabId, index) async {
+        final repo = FakeTerminalRepository.callback((
+          host,
+          initialTabId,
+          index,
+        ) async {
           final session = ControllableAuxSession(
             state: TermState(
               muxer: 'rex',
@@ -868,8 +892,10 @@ void main() {
         final controller = TerminalSessionController(
           host: buildHost('gpu'),
           repository: repo,
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
         );
         addTearDown(controller.dispose);
 
@@ -913,12 +939,16 @@ void main() {
             tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
           ),
         );
-        final repo = FakeTerminalRepository.callback((_, _, _) async => auxSession);
+        final repo = FakeTerminalRepository.callback(
+          (_, _, _) async => auxSession,
+        );
         final controller = TerminalSessionController(
           host: buildHost('mac'),
           repository: repo,
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
         );
         addTearDown(controller.dispose);
 
@@ -983,8 +1013,10 @@ void main() {
         final controller = TerminalSessionController(
           host: buildHost('gpu'),
           repository: repo,
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
         );
         addTearDown(() {
           if (!stuckSelectGate.isCompleted) stuckSelectGate.complete();
@@ -1047,8 +1079,10 @@ void main() {
         final controller = TerminalSessionController(
           host: buildHost('gpu'),
           repository: repo,
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
+          pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+            Duration(hours: 1),
+            cpuWarmupDelay: Duration(hours: 1),
+          ),
         );
         addTearDown(() {
           if (!stuckSelectGate.isCompleted) stuckSelectGate.complete();

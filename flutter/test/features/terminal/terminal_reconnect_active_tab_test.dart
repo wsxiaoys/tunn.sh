@@ -35,11 +35,7 @@ void main() {
             muxer: 'hc',
             tabs: [
               const TerminalTab(id: 't1', title: 'one'),
-              TerminalTab(
-                id: 't2',
-                title: 'two',
-                active: initialTabId == 't2',
-              ),
+              TerminalTab(id: 't2', title: 'two', active: initialTabId == 't2'),
               const TerminalTab(id: 't3', title: 'three'),
             ],
           ),
@@ -53,7 +49,9 @@ void main() {
       final controller = TerminalSessionController(
         host: buildHost('l2-reconnect-tab'),
         repository: repo,
-        statePollInterval: const Duration(minutes: 5),
+        pollingPolicy: const TerminalCtrlPollingPolicy.fixed(
+          Duration(minutes: 5),
+        ),
         maxAutoReconnectAttempts: 3,
         reconnectInitialDelay: const Duration(milliseconds: 10),
       );

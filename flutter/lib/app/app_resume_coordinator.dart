@@ -238,6 +238,7 @@ class AppResumeCoordinator {
       // resumed, so the previous state at resumed is always inactive.
       if (!_wasBackgrounded) {
         workspaceController.activeSession?.notifyFocus();
+        workspaceController.handleAppResumedFromInactive();
         return;
       }
       _wasBackgrounded = false;

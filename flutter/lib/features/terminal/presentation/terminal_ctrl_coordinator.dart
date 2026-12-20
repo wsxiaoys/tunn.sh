@@ -6,19 +6,21 @@ import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_polling_policy.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_optimistic_cwd_tracker.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_action_deps.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_action_runner.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_tracker.dart';
 
+bool _defaultIsFocused() => true;
+
 /// Owns `tunn.ctrl:0` status polling, node/muxer metadata, snapshot tab
 /// fallback, optimistic tab mutations, in-flight mutation reconciliation,
 /// blocked-tab hints, and tab-switch overlay state.
 class TerminalCtrlCoordinator {
   TerminalCtrlCoordinator({
-    required this.statePollInterval,
-    required this.cpuWarmupDelay,
+    this.pollingPolicy = const TerminalCtrlPollingPolicy(),
     required this.switchRedrawGrace,
     this.switchResetGrace = const Duration(milliseconds: 2500),
     required this.branchResolver,
@@ -36,8 +38,8 @@ class TerminalCtrlCoordinator {
     this._onLastTabCloseRolledBack,
     this._onLastTabClosed,
     bool Function()? isSynchronizedOutputActive,
-    this.blockedReplyPollDelay = const Duration(milliseconds: 250),
-    this.blockedReplyFollowUpDelay = const Duration(milliseconds: 750),
+    this._isFocused = _defaultIsFocused,
+    this._clock = DateTime.now,
     List<RoomAgent> snapshotAgents = const [],
   }) {
     _snapshotTabs = snapshotTabsFromRoomAgents(snapshotAgents);
@@ -99,16 +101,15 @@ class TerminalCtrlCoordinator {
     );
   }
 
-  final Duration statePollInterval;
-  final Duration cpuWarmupDelay;
+  final TerminalCtrlPollingPolicy pollingPolicy;
   final Duration switchRedrawGrace;
   final Duration switchResetGrace;
-  final Duration blockedReplyPollDelay;
-  final Duration blockedReplyFollowUpDelay;
   final RemoteGitBranchResolver branchResolver;
 
   final bool Function() _isConnected;
   final SshSessionAux? Function() _getAux;
+  final bool Function() _isFocused;
+  final DateTime Function() _clock;
   final VoidCallback _onNotifyStatus;
   final void Function(String cwd) _onCwdChanged;
   final void Function(String kind, Map<String, Object?> fields) _emitEvent;
@@ -142,10 +143,13 @@ class TerminalCtrlCoordinator {
   List<TermHarness> _harnesses = const [];
   bool _hasLiveState = false;
   bool _ctrlDegraded = false;
+  bool _pollingActive = false;
+  bool _appPaused = false;
+  Duration? _activePollInterval;
+  DateTime? _lastBranchRefreshAt;
   Timer? _stateTimer;
   Timer? _cpuWarmupTimer;
   bool _pollingState = false;
-  int _statePollCount = 0;
   // Bumped whenever polling stops, so an in-flight poll that resolves after a
   // disconnect cannot repopulate the cleared status.
   int _statusEpoch = 0;
@@ -162,9 +166,8 @@ class TerminalCtrlCoordinator {
   // Short-lived accelerated state-poll timers scheduled after the user submits
   // a reply to a blocked prompt, so live `tunn.ctrl:0` state confirms whether
   // the agent left `blocked` (or moved to a follow-up question) without
-  // waiting for the regular `statePollInterval`.
-  Timer? _blockedReplyPollTimer;
-  Timer? _blockedReplyFollowUpTimer;
+  // waiting for the regular periodic poll interval.
+  final List<Timer> _blockedReplyPollTimers = [];
 
   bool _disposed = false;
 
@@ -273,6 +276,7 @@ class TerminalCtrlCoordinator {
       _emitStateApplied();
     }
     if (wasUsing || isUsingSnapshotTabs) {
+      _syncPollCadence();
       _onNotifyStatus();
     }
   }
@@ -282,6 +286,7 @@ class TerminalCtrlCoordinator {
       return;
     }
     _expectedBlockedTabId = tabId;
+    _syncPollCadence();
     _onNotifyStatus();
   }
 
@@ -290,6 +295,7 @@ class TerminalCtrlCoordinator {
       return;
     }
     _expectedBlockedTabId = null;
+    _syncPollCadence();
     _onNotifyStatus();
   }
 
@@ -303,36 +309,100 @@ class TerminalCtrlCoordinator {
     if (_disposed ||
         !_isConnected() ||
         _getAux() == null ||
-        !isActiveTabBlocked) {
+        !isActiveTabBlocked ||
+        _appPaused) {
       return;
     }
     _cancelBlockedReplyPolls();
-    if (blockedReplyPollDelay > Duration.zero) {
-      _blockedReplyPollTimer = Timer(blockedReplyPollDelay, () {
-        _blockedReplyPollTimer = null;
-        if (_disposed || !_isConnected() || _getAux() == null) {
+    final seen = <Duration>{};
+    for (final delay in pollingPolicy.blockedReplyPollDelays) {
+      if (delay <= Duration.zero || !seen.add(delay)) {
+        continue;
+      }
+      late final Timer timer;
+      timer = Timer(delay, () {
+        _blockedReplyPollTimers.remove(timer);
+        if (_disposed || _appPaused || !_isConnected() || _getAux() == null) {
           return;
         }
         _reconcileTabs();
       });
-    }
-    if (blockedReplyFollowUpDelay > Duration.zero &&
-        blockedReplyFollowUpDelay > blockedReplyPollDelay) {
-      _blockedReplyFollowUpTimer = Timer(blockedReplyFollowUpDelay, () {
-        _blockedReplyFollowUpTimer = null;
-        if (_disposed || !_isConnected() || _getAux() == null) {
-          return;
-        }
-        _reconcileTabs();
-      });
+      _blockedReplyPollTimers.add(timer);
     }
   }
 
   void _cancelBlockedReplyPolls() {
-    _blockedReplyPollTimer?.cancel();
-    _blockedReplyPollTimer = null;
-    _blockedReplyFollowUpTimer?.cancel();
-    _blockedReplyFollowUpTimer = null;
+    for (final timer in _blockedReplyPollTimers) {
+      timer.cancel();
+    }
+    _blockedReplyPollTimers.clear();
+  }
+
+  void _syncPollCadence() {
+    if (_disposed || !_pollingActive || _appPaused || !_isConnected()) {
+      _stateTimer?.cancel();
+      _stateTimer = null;
+      _activePollInterval = null;
+      return;
+    }
+    final desired = pollingPolicy.intervalFor(
+      isFocused: _isFocused(),
+      isActiveTabBlocked: isActiveTabBlocked,
+    );
+    if (desired <= Duration.zero) {
+      _stateTimer?.cancel();
+      _stateTimer = null;
+      _activePollInterval = null;
+      return;
+    }
+    if (_stateTimer != null && _activePollInterval == desired) {
+      return;
+    }
+    _stateTimer?.cancel();
+    _activePollInterval = desired;
+    _stateTimer = Timer.periodic(desired, (_) => unawaited(_pollState()));
+  }
+
+  /// Adjusts periodic polling cadence when session focus changes, and triggers
+  /// an immediate state refresh when gaining focus on a connected session.
+  void onFocusChanged(bool focused) {
+    if (_disposed) {
+      return;
+    }
+    if (focused) {
+      _appPaused = false;
+      _syncPollCadence();
+      if (_pollingActive && _isConnected() && _getAux() != null) {
+        refreshState();
+      }
+    } else {
+      _syncPollCadence();
+    }
+  }
+
+  /// Suspends all periodic and follow-up polling timers while the app is
+  /// inactive or backgrounded.
+  void onAppPaused() {
+    if (_disposed) {
+      return;
+    }
+    _appPaused = true;
+    _stateTimer?.cancel();
+    _stateTimer = null;
+    _activePollInterval = null;
+    _cpuWarmupTimer?.cancel();
+    _cpuWarmupTimer = null;
+    _cancelBlockedReplyPolls();
+  }
+
+  /// Restores periodic polling cadence after a transient `inactive -> resumed`
+  /// transition without triggering a full reconnect.
+  void onAppResumedFromInactive() {
+    if (_disposed || !_appPaused) {
+      return;
+    }
+    _appPaused = false;
+    _syncPollCadence();
   }
 
   TerminalTab? _findTab(String id) => findTabById(
@@ -402,6 +472,7 @@ class TerminalCtrlCoordinator {
     );
     if (cleared && _expectedBlockedTabId == tabId) {
       _expectedBlockedTabId = null;
+      _syncPollCadence();
     }
   }
 
@@ -454,6 +525,8 @@ class TerminalCtrlCoordinator {
   /// Resets control-channel backoff and re-polls if degraded when returning to
   /// the foreground with a live session.
   void onResumeAliveSession() {
+    _appPaused = false;
+    _syncPollCadence();
     _getAux()?.resetCtrlBackoff();
     if (_ctrlDegraded || !_hasLiveState) {
       if (_pollingState) {
@@ -484,21 +557,27 @@ class TerminalCtrlCoordinator {
     if (_getAux() == null) {
       return;
     }
-    _statePollCount = 0;
-    unawaited(_pollState());
-    _cpuWarmupTimer = Timer(cpuWarmupDelay, () {
-      if (_nodeStats == null || _nodeStats!.cpu < 0) {
-        unawaited(_pollState());
+    _pollingActive = true;
+    if (!_appPaused) {
+      unawaited(_pollState());
+      if (pollingPolicy.cpuWarmupDelay > Duration.zero) {
+        _cpuWarmupTimer = Timer(pollingPolicy.cpuWarmupDelay, () {
+          _cpuWarmupTimer = null;
+          if (_disposed || _appPaused) {
+            return;
+          }
+          if (_nodeStats == null || _nodeStats!.cpu < 0) {
+            unawaited(_pollState());
+          }
+        });
       }
-    });
-    _stateTimer = Timer.periodic(
-      statePollInterval,
-      (_) => unawaited(_pollState()),
-    );
+    }
+    _syncPollCadence();
   }
 
   void stopPolling() {
     _statusEpoch += 1;
+    _pollingActive = false;
     _tabActions.resetMutations();
     _repollQueued = false;
     _resetBackoffOnRepoll = false;
@@ -506,13 +585,15 @@ class TerminalCtrlCoordinator {
     _cpuWarmupTimer?.cancel();
     _stateTimer = null;
     _cpuWarmupTimer = null;
+    _activePollInterval = null;
+    _lastBranchRefreshAt = null;
     _cancelBlockedReplyPolls();
     _pollingState = false;
-    _statePollCount = 0;
   }
 
   void clearStatus({bool preservePendingNavigation = false}) {
     _cancelBlockedReplyPolls();
+    _lastBranchRefreshAt = null;
     _tabActions.resetMutations();
     if (preservePendingNavigation) {
       _switchTracker.prepareForSilentReconnect();
@@ -550,6 +631,7 @@ class TerminalCtrlCoordinator {
       _emitStateApplied();
     }
     if (!wasDegraded || clearedPendingId != null) {
+      _syncPollCadence();
       _onNotifyStatus();
     }
   }
@@ -583,12 +665,20 @@ class TerminalCtrlCoordinator {
           _tabActions.inFlightCount == 0 &&
           tabEpoch == _tabActions.mutationEpoch;
       _applyState(state, applyTabs: applyTabs);
-      _statePollCount += 1;
-      // `git checkout` does not move the folder, so refresh the branch every
-      // few polls as well as on a folder change.
+      // `git checkout` does not move the folder, so refresh the branch
+      // periodically while focused (as well as on any folder change).
       final current = _cwdTracker.cwd;
-      if (applyTabs && current != null && _statePollCount % 3 == 0) {
-        _cwdTracker.resolveBranchFor(current);
+      if (applyTabs &&
+          _isFocused() &&
+          current != null &&
+          pollingPolicy.gitBranchRefreshInterval > Duration.zero) {
+        final now = _clock();
+        if (_lastBranchRefreshAt == null ||
+            now.difference(_lastBranchRefreshAt!) >=
+                pollingPolicy.gitBranchRefreshInterval) {
+          _lastBranchRefreshAt = now;
+          _cwdTracker.resolveBranchFor(current);
+        }
       }
     } catch (_) {
       if (!_disposed && _isConnected() && epoch == _statusEpoch) {
@@ -667,6 +757,7 @@ class TerminalCtrlCoordinator {
         stateActiveTab?.id != _switchTracker.switchingTabId;
     if (applyTabs && !switchingToDifferentTab) {
       if (_cwdTracker.applyLiveCwd(state.cwd)) {
+        _lastBranchRefreshAt = state.cwd.isNotEmpty ? _clock() : null;
         changed = true;
       }
     }
@@ -723,6 +814,7 @@ class TerminalCtrlCoordinator {
     if (applyTabs && !isActiveTabBlocked) {
       _cancelBlockedReplyPolls();
     }
+    _syncPollCadence();
     if (!listEquals(state.harnesses, _harnesses)) {
       _harnesses = state.harnesses;
       changed = true;
