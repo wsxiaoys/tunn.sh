@@ -8,8 +8,7 @@ import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import '../../support/core_doubles.dart';
 import '../../support/native_test_helpers.dart';
 
-const _endpointReply =
-    '{"addr":"127.0.0.1:54321","user":"abcd","pass":"ef01"}';
+const _endpointReply = '{"addr":"127.0.0.1:54321"}';
 
 void main() {
   group('encodeSocksNodes', () {
@@ -28,11 +27,9 @@ void main() {
   });
 
   group('parseTunnSocksStart', () {
-    test('reads the address and credentials on success', () {
+    test('reads the address on success', () {
       final endpoint = parseTunnSocksStart(_endpointReply);
       expect(endpoint.addr, '127.0.0.1:54321');
-      expect(endpoint.user, 'abcd');
-      expect(endpoint.password, 'ef01');
       expect(endpoint.host, '127.0.0.1');
       expect(endpoint.port, 54321);
     });
@@ -50,9 +47,9 @@ void main() {
       );
     });
 
-    test('throws on a reply without an address or credentials', () {
+    test('throws on a reply without an address', () {
       expect(
-        () => parseTunnSocksStart('{"addr":"127.0.0.1:1"}'),
+        () => parseTunnSocksStart('{"addr":""}'),
         throwsA(isA<AppFailure>()),
       );
       expect(() => parseTunnSocksStart('{"nope":1}'), throwsA(isA<AppFailure>()));
@@ -82,25 +79,19 @@ void main() {
   });
 
   group('parseTunnSocksReset', () {
-    const current = TunnSocksEndpoint(
-      addr: '127.0.0.1:54321',
-      user: 'u',
-      password: 'p',
-    );
+    const current = TunnSocksEndpoint(addr: '127.0.0.1:54321');
 
     test('a reply without an address keeps the current endpoint', () {
       expect(identical(parseTunnSocksReset('{"ok":true}', current), current), isTrue);
       expect(identical(parseTunnSocksReset('{"ok":true,"addr":""}', current), current), isTrue);
     });
 
-    test('a reply with a new address re-points it, keeping the credentials', () {
+    test('a reply with a new address re-points the endpoint', () {
       final updated = parseTunnSocksReset(
         '{"ok":true,"addr":"127.0.0.1:60000"}',
         current,
       );
       expect(updated.addr, '127.0.0.1:60000');
-      expect(updated.user, 'u');
-      expect(updated.password, 'p');
     });
 
     test('throws on a bridge error or a missing confirmation', () {
@@ -278,9 +269,6 @@ void main() {
 
       expect(endpoint.addr, '127.0.0.1:60000');
       expect(endpoint.port, 60000);
-      // The per-start credentials survive a re-bind.
-      expect(endpoint.user, 'abcd');
-      expect(endpoint.password, 'ef01');
       expect(proxy.endpoint, endpoint);
       expect(proxy.isRunning, isTrue);
     });

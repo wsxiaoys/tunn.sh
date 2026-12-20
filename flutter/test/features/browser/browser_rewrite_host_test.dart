@@ -432,11 +432,8 @@ void main() {
       addTearDown(vpn.close);
 
       final workspace = BrowserWorkspaceController(
-        startProxy: () async => const TunnSocksEndpoint(
-          addr: '127.0.0.1:41000',
-          user: 'u',
-          password: 'p',
-        ),
+        startProxy: () async =>
+            const TunnSocksEndpoint(addr: '127.0.0.1:41000'),
         systemVpn: vpn,
         createDriver: FakeBrowserWebViewDriver.new,
         buildVpnStartConfig: (node) => SystemVpnStartConfig(

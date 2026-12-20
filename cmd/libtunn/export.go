@@ -133,12 +133,11 @@ func tunn_ping(cRelay, cTarget, cUser, cKey, cHostKey *C.char) *C.char {
 	))
 }
 
-// tunn_socks_start starts an in-process SOCKS5 proxy for one room and returns
-// its loopback address together with the per-start credentials the browser must
-// present (RFC 1929):
+// tunn_socks_start starts an in-process unauthenticated loopback SOCKS5 proxy
+// for one room and returns its loopback address:
 //
-//	{"addr":"127.0.0.1:54321","user":"<hex>","pass":"<hex>"}   on success
-//	{"error":"..."}                                            on failure
+//	{"addr":"127.0.0.1:54321"}   on success
+//	{"error":"..."}              on failure
 //
 // nodesJSON is the room's nodes, and every node's host key is required:
 //
@@ -160,7 +159,7 @@ func tunn_socks_start(cRelay, cUser, cKey, cHostKey, cNodesJSON *C.char) *C.char
 }
 
 // tunn_socks_update_nodes replaces the node list of the proxy whose address
-// tunn_socks_start returned, without touching its listener or its credentials.
+// tunn_socks_start returned, without touching its listener.
 // An empty nodesJSON means "no nodes". It returns {"ok":true} or
 // {"error":"..."}. The caller owns the returned string and frees it with
 // tunn_dial_free.

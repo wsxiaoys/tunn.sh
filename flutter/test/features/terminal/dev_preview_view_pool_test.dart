@@ -218,11 +218,7 @@ void main() {
           cap: 2,
         );
 
-        const endpoint = TunnSocksEndpoint(
-          addr: '127.0.0.1:43210',
-          user: 'u',
-          password: 'p',
-        );
+        const endpoint = TunnSocksEndpoint(addr: '127.0.0.1:43210');
         final browserWorkspace = BrowserWorkspaceController(
           startProxy: () async => endpoint,
           createDriver: NativeBrowserController.new,
@@ -367,11 +363,7 @@ void main() {
           releaseView: (_) async {},
           releaseAllViews: () async => releaseAllCount++,
         );
-        const endpoint = TunnSocksEndpoint(
-          addr: '127.0.0.1:43210',
-          user: 'u',
-          password: 'p',
-        );
+        const endpoint = TunnSocksEndpoint(addr: '127.0.0.1:43210');
         final browserWorkspace = BrowserWorkspaceController(
           startProxy: () async => endpoint,
           createDriver: NativeBrowserController.new,

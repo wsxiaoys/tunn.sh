@@ -688,11 +688,7 @@ void main() {
           buildHost('workstation-a').copyWith(name: 'workstation-a'),
         );
 
-        const endpoint = TunnSocksEndpoint(
-          addr: '127.0.0.1:43210',
-          user: 'u',
-          password: 'p',
-        );
+        const endpoint = TunnSocksEndpoint(addr: '127.0.0.1:43210');
         final browserWorkspace = BrowserWorkspaceController(
           startProxy: () async => endpoint,
           createDriver: NativeBrowserController.new,
@@ -864,11 +860,7 @@ void main() {
           buildHost('workstation-a').copyWith(name: 'workstation-a'),
         );
 
-        const endpoint = TunnSocksEndpoint(
-          addr: '127.0.0.1:43210',
-          user: 'u',
-          password: 'p',
-        );
+        const endpoint = TunnSocksEndpoint(addr: '127.0.0.1:43210');
         final released = <String>[];
         final pool = DevPreviewViewPool(
           releaseView: (tabId) async => released.add(tabId),
