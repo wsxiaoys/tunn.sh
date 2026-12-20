@@ -64,7 +64,7 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 		Log:             logOut,
 		Nodes:           nodes,
 		Dialer:          c.nodeDialer,
-		ExitDial:        c.dialExitFn,
+		ExitDial:        c.DialExit,
 		NoAuth:          true,
 	})
 	if err != nil {

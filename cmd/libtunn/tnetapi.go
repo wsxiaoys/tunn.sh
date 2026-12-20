@@ -22,6 +22,8 @@ type tnetClientKey struct {
 	hostKeyPin string
 }
 
+// Lock ordering: whenever both tnetMu and socksMu are held, always acquire
+// tnetMu before socksMu.
 var (
 	tnetMu        sync.Mutex
 	tnetCurKey    tnetClientKey
@@ -38,6 +40,9 @@ func normalizeRelay(relay string) string {
 	}
 	host, port := ssh443.SplitRelay(relay)
 	if port == "" {
+		if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+			host = host[1 : len(host)-1]
+		}
 		port = "22"
 	}
 	return net.JoinHostPort(strings.ToLower(host), port)
@@ -92,6 +97,9 @@ func libtunnClient(relay, keyPEM, hostKeyLine string) (*tnet.Client, error) {
 	old := tnetCurClient
 	tnetCurClient = next
 	tnetCurKey = key
+	if old != nil {
+		evictSocksOwnedBy(old)
+	}
 	tnetMu.Unlock()
 
 	if old != nil {
@@ -115,6 +123,9 @@ func resetLibtunnClient() {
 	old := tnetCurClient
 	tnetCurClient = nil
 	tnetCurKey = tnetClientKey{}
+	if old != nil {
+		evictSocksOwnedBy(old)
+	}
 	tnetMu.Unlock()
 	if old != nil {
 		_ = old.Close()

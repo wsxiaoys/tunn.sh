@@ -18,11 +18,18 @@ import (
 
 const socksSetExitTimeout = 15 * time.Second
 
+type socksEntry struct {
+	proxy *tnet.Proxy
+	owner *tnet.Client
+}
+
 // socksMu guards socksServers: a live SOCKS5 proxy is looked up by the loopback
 // address handed to the caller.
+// Lock ordering: whenever both tnetMu and socksMu are held, always acquire
+// tnetMu before socksMu. Never acquire tnetMu while holding socksMu.
 var (
 	socksMu      sync.Mutex
-	socksServers = map[string]*tnet.Proxy{}
+	socksServers = map[string]socksEntry{}
 )
 
 // errUnknownSocks is the reply for an address no live proxy owns.
@@ -53,9 +60,16 @@ func socksStart(relay, user, keyPEM, hostKeyLine, nodesJSON string) string {
 	}
 	proxy.UpdateNodes(nodeEntriesToTnet(nodes))
 	addr := proxy.Addr()
+	tnetMu.Lock()
+	if tnetCurClient != client {
+		tnetMu.Unlock()
+		_ = proxy.Close()
+		return errorJSON(tnet.ErrClosed)
+	}
 	socksMu.Lock()
-	socksServers[addr] = proxy
+	socksServers[addr] = socksEntry{proxy: proxy, owner: client}
 	socksMu.Unlock()
+	tnetMu.Unlock()
 	return jsonString(map[string]string{
 		"addr": addr,
 	})
@@ -156,11 +170,11 @@ func socksReset(addr string) string {
 	}
 	socksMu.Lock()
 	for k, v := range socksServers {
-		if v == proxy {
+		if v.proxy == proxy {
 			curAddr := proxy.Addr()
 			if k != curAddr {
 				delete(socksServers, k)
-				socksServers[curAddr] = proxy
+				socksServers[curAddr] = v
 			}
 			newAddr = curAddr
 			break
@@ -173,19 +187,34 @@ func socksReset(addr string) string {
 // socksStop closes the proxy and drops it from the registry. It is idempotent.
 func socksStop(addr string) {
 	socksMu.Lock()
-	proxy := socksServers[addr]
+	entry := socksServers[addr]
 	delete(socksServers, addr)
 	socksMu.Unlock()
-	if proxy != nil {
-		_ = proxy.Close()
+	if entry.proxy != nil {
+		_ = entry.proxy.Close()
 	}
+}
+
+// evictSocksOwnedBy drops all registered proxies owned by old. The proxies
+// themselves are closed when old.Close cancels the client's root context.
+func evictSocksOwnedBy(old *tnet.Client) {
+	if old == nil {
+		return
+	}
+	socksMu.Lock()
+	for k, v := range socksServers {
+		if v.owner == old {
+			delete(socksServers, k)
+		}
+	}
+	socksMu.Unlock()
 }
 
 // lookupSocks returns the live proxy registered under addr, or nil.
 func lookupSocks(addr string) *tnet.Proxy {
 	socksMu.Lock()
 	defer socksMu.Unlock()
-	return socksServers[addr]
+	return socksServers[addr].proxy
 }
 
 // parseNodes decodes the nodes JSON the C API takes.
