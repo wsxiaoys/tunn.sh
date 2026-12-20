@@ -16,9 +16,8 @@ import (
 	"time"
 
 	"tunn.sh/cmd/libtunn/internal/tunsession"
-	"tunn.sh/internal/device/exitdial"
-	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
+	"tunn.sh/internal/tnet"
 	"tunn.sh/internal/tun"
 	"tunn.sh/internal/x/link"
 )
@@ -61,13 +60,9 @@ func currentTunProtectCallback() func(int) error {
 	return nil
 }
 
-// tunExitDialFactory and tunNodeDialFactory optionally override the production
-// exitdial dialers for unit tests. Nil uses tunsession.Start's production
-// exitdial.Dialer.
-var (
-	tunExitDialFactory func(exitdial.DialerConfig) exit.DialFunc
-	tunNodeDialFactory func(exitdial.DialerConfig) exitdial.NodeDialer
-)
+// tunOpenClient optionally overrides tunsession.Start's production tnet.Open
+// for unit tests. Nil uses tnet.Open.
+var tunOpenClient func(tnet.Config) (tunsession.Client, error)
 
 var (
 	tunMu        sync.Mutex
@@ -135,8 +130,7 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		Relay:           cfg.Relay,
 		User:            cfg.User,
 		Signer:          cfg.Signer,
-		RelayHostKey:    cfg.HostKey,
-		RelayHostKeyPin: cfg.HostKeyPin,
+		HostKeyPin:      hostKeyLine,
 		Nodes:           nodes,
 		ExitNode:        exitNode,
 		RoutePolicy:     policy,
@@ -145,8 +139,7 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		SetExitTimeout:  tunSetExitTimeout,
 		Log:             logw,
 		ProtectOverride: currentTunProtectCallback,
-		ExitDialFactory: tunExitDialFactory,
-		NodeDialFactory: tunNodeDialFactory,
+		OpenClient:      tunOpenClient,
 	})
 	if err != nil {
 		return errorJSON(err)

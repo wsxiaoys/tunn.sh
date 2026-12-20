@@ -3,9 +3,14 @@ package tunsession
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
+	"net"
+	"net/netip"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +22,7 @@ import (
 
 	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/tnet"
 )
 
 type mockDevice struct {
@@ -63,10 +69,80 @@ func (m *mockDevice) Close() error {
 	return nil
 }
 
-type stubNodeDialer struct{}
+type fakeClient struct {
+	mu          sync.Mutex
+	dialFn      func(ctx context.Context, network, addr string) (net.Conn, error)
+	dialExitFn  func(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
+	setNodesLog [][]tnet.Node
+	notifyCount atomic.Int32
+	closeCount  atomic.Int32
+}
 
-func (stubNodeDialer) Dial(context.Context, string, ssh.PublicKey) (*ssh.Client, func(), error) {
-	return nil, nil, errors.New("unused")
+func (f *fakeClient) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if f.dialFn != nil {
+		return f.dialFn(ctx, network, addr)
+	}
+	return nil, errors.New("unused")
+}
+
+func (f *fakeClient) DialExit(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
+	if f.dialExitFn != nil {
+		return f.dialExitFn(ctx, node)
+	}
+	return exit.DialResult{}, errors.New("unused")
+}
+
+func (f *fakeClient) SetNodes(nodes []tnet.Node) {
+	f.mu.Lock()
+	f.setNodesLog = append(f.setNodesLog, slices.Clone(nodes))
+	f.mu.Unlock()
+}
+
+func (f *fakeClient) NotifyNetworkChange() {
+	f.notifyCount.Add(1)
+}
+
+func (f *fakeClient) Close() error {
+	f.closeCount.Add(1)
+	return nil
+}
+
+func (f *fakeClient) lastNodes() []tnet.Node {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.setNodesLog) == 0 {
+		return nil
+	}
+	return f.setNodesLog[len(f.setNodesLog)-1]
+}
+
+type stubExitSession struct{}
+
+func (stubExitSession) DialTCP(context.Context, string, uint16) (net.Conn, error) {
+	return nil, errors.New("unused")
+}
+
+func (stubExitSession) OpenUDPSession() (exit.ExitUDPSession, error) {
+	return nil, errors.New("unused")
+}
+
+func (stubExitSession) Close() error { return nil }
+
+func testAuthorizedKey(t *testing.T) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("NewPublicKey: %v", err)
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+}
+
+func stubOpenClient(tnet.Config) (Client, error) {
+	return &fakeClient{}, nil
 }
 
 type syncBuffer struct {
@@ -107,14 +183,7 @@ func TestSessionPeriodicAndCloseMemLog(t *testing.T) {
 		MTU:            1360,
 		MemLogInterval: 20 * time.Millisecond,
 		Log:            logBuf,
-		ExitDialFactory: func(exitdial.DialerConfig) exit.DialFunc {
-			return func(context.Context, exit.ExitNode) (exit.DialResult, error) {
-				return exit.DialResult{}, errors.New("unused")
-			}
-		},
-		NodeDialFactory: func(exitdial.DialerConfig) exitdial.NodeDialer {
-			return stubNodeDialer{}
-		},
+		OpenClient:     stubOpenClient,
 	})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -166,14 +235,7 @@ func TestSessionDisabledPeriodicMemLogStillLogsOnClose(t *testing.T) {
 		MTU:            1360,
 		MemLogInterval: -1,
 		Log:            logBuf,
-		ExitDialFactory: func(exitdial.DialerConfig) exit.DialFunc {
-			return func(context.Context, exit.ExitNode) (exit.DialResult, error) {
-				return exit.DialResult{}, errors.New("unused")
-			}
-		},
-		NodeDialFactory: func(exitdial.DialerConfig) exitdial.NodeDialer {
-			return stubNodeDialer{}
-		},
+		OpenClient:     stubOpenClient,
 	})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -219,14 +281,7 @@ func TestSessionMemLogRespectsEnabledWriter(t *testing.T) {
 		MTU:            1360,
 		MemLogInterval: 20 * time.Millisecond,
 		Log:            disabledLog,
-		ExitDialFactory: func(exitdial.DialerConfig) exit.DialFunc {
-			return func(context.Context, exit.ExitNode) (exit.DialResult, error) {
-				return exit.DialResult{}, errors.New("unused")
-			}
-		},
-		NodeDialFactory: func(exitdial.DialerConfig) exitdial.NodeDialer {
-			return stubNodeDialer{}
-		},
+		OpenClient:     stubOpenClient,
 	})
 	if err != nil {
 		t.Fatalf("Start(disabled): %v", err)
@@ -244,14 +299,7 @@ func TestSessionMemLogRespectsEnabledWriter(t *testing.T) {
 		MTU:            1360,
 		MemLogInterval: 20 * time.Millisecond,
 		Log:            toggleLog,
-		ExitDialFactory: func(exitdial.DialerConfig) exit.DialFunc {
-			return func(context.Context, exit.ExitNode) (exit.DialResult, error) {
-				return exit.DialResult{}, errors.New("unused")
-			}
-		},
-		NodeDialFactory: func(exitdial.DialerConfig) exitdial.NodeDialer {
-			return stubNodeDialer{}
-		},
+		OpenClient:     stubOpenClient,
 	})
 	if err != nil {
 		t.Fatalf("Start(toggle): %v", err)
@@ -276,5 +324,306 @@ func TestSessionMemLogRespectsEnabledWriter(t *testing.T) {
 	afterClose := memLogLines(toggleLog.buf.String())
 	if len(afterClose) <= beforeClose {
 		t.Fatalf("expected final mem log line on Close after enabling: before=%d after=%d", beforeClose, len(afterClose))
+	}
+}
+
+func TestSessionOpenClientConfigAndLazyEngineHooks(t *testing.T) {
+	var captured tnet.Config
+	var preEngineResolver *net.Resolver
+	var preEngineErr error
+
+	sess, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		Relay:          "127.0.0.1:2222",
+		HostKeyPin:     testAuthorizedKey(t),
+		MemLogInterval: -1,
+		OpenClient: func(cfg tnet.Config) (Client, error) {
+			captured = cfg
+			// Before tun.Start completes, engine is nil: Resolver returns nil
+			// and ResolveDirect returns "tun: engine unavailable".
+			preEngineResolver = cfg.Resolver()
+			_, preEngineErr = cfg.ResolveDirect(context.Background(), "192.0.2.1")
+			return &fakeClient{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	if captured.SocketControl == nil {
+		t.Fatal("expected non-nil SocketControl in tnet.Config")
+	}
+	if captured.Resolver == nil {
+		t.Fatal("expected non-nil Resolver in tnet.Config")
+	}
+	if captured.ResolveDirect == nil {
+		t.Fatal("expected non-nil ResolveDirect in tnet.Config")
+	}
+	if preEngineResolver != nil {
+		t.Fatalf("Resolver() before engine start = %v, want nil", preEngineResolver)
+	}
+	if preEngineErr == nil || !strings.Contains(preEngineErr.Error(), "tun: engine unavailable") {
+		t.Fatalf("ResolveDirect before engine start err = %v, want 'tun: engine unavailable'", preEngineErr)
+	}
+
+	// After Start returns, the lazy closures reach the running TUN engine.
+	if got := captured.Resolver(); got == nil {
+		t.Fatal("Resolver() after Start returned nil, want non-nil")
+	}
+	ip, err := captured.ResolveDirect(context.Background(), "192.0.2.1")
+	if err != nil {
+		t.Fatalf("ResolveDirect(192.0.2.1) after Start: %v", err)
+	}
+	if want := netip.MustParseAddr("192.0.2.1"); ip != want {
+		t.Fatalf("ResolveDirect(192.0.2.1) = %v, want %v", ip, want)
+	}
+}
+
+func TestSessionStartOpenClientErrorClosesDevice(t *testing.T) {
+	dev := newMockDevice()
+	logBuf := &syncBuffer{}
+	wantErr := errors.New("open boom")
+
+	sess, err := Start(Config{
+		Device:         dev,
+		MTU:            1360,
+		MemLogInterval: -1,
+		Log:            logBuf,
+		OpenClient: func(tnet.Config) (Client, error) {
+			return nil, wantErr
+		},
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("Start err = %v, want %v", err, wantErr)
+	}
+	if sess != nil {
+		t.Fatalf("Start returned non-nil session on error: %v", sess)
+	}
+	if !dev.closed.Load() {
+		t.Fatal("expected device to be closed when OpenClient fails")
+	}
+	if !strings.Contains(logBuf.String(), "open boom") {
+		t.Fatalf("expected error to be logged, got:\n%s", logBuf.String())
+	}
+}
+
+func TestSessionStartSetsNodes(t *testing.T) {
+	fc := &fakeClient{}
+	hk1 := testAuthorizedKey(t)
+	hk2 := testAuthorizedKey(t)
+
+	sess, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		MemLogInterval: -1,
+		Nodes: []exitdial.NodeEntry{
+			{Name: "laptop", HostKey: hk1},
+			{Name: "tokyo-vps", HostKey: hk2},
+		},
+		OpenClient: func(tnet.Config) (Client, error) { return fc, nil },
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	want := []tnet.Node{
+		{Name: "laptop", HostKey: hk1},
+		{Name: "tokyo-vps", HostKey: hk2},
+	}
+	got := fc.lastNodes()
+	if !slices.Equal(got, want) {
+		t.Fatalf("SetNodes got %+v, want %+v", got, want)
+	}
+}
+
+func TestSessionDialNode(t *testing.T) {
+	type call struct {
+		network string
+		addr    string
+	}
+	var calls []call
+	sentinelErr := errors.New("dial failed")
+
+	fc := &fakeClient{
+		dialFn: func(_ context.Context, network, addr string) (net.Conn, error) {
+			calls = append(calls, call{network: network, addr: addr})
+			if strings.HasSuffix(addr, ":9999") {
+				return nil, sentinelErr
+			}
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		},
+	}
+
+	sess, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		MemLogInterval: -1,
+		OpenClient:     func(tnet.Config) (Client, error) { return fc, nil },
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	c22, err := sess.DialNode(context.Background(), "laptop", 22)
+	if err != nil {
+		t.Fatalf("DialNode(22): %v", err)
+	}
+	_ = c22.Close()
+
+	c8080, err := sess.DialNode(context.Background(), "laptop", 8080)
+	if err != nil {
+		t.Fatalf("DialNode(8080): %v", err)
+	}
+	_ = c8080.Close()
+
+	_, err = sess.DialNode(context.Background(), "laptop", 9999)
+	if err == nil || !errors.Is(err, sentinelErr) || !strings.HasPrefix(err.Error(), "tun: ") {
+		t.Fatalf("DialNode(9999) err = %v, want 'tun: ' wrapping sentinelErr", err)
+	}
+
+	wantCalls := []call{
+		{network: "tcp", addr: "laptop.tunn:22"},
+		{network: "tcp", addr: "laptop.tunn:8080"},
+		{network: "tcp", addr: "laptop.tunn:9999"},
+	}
+	if !slices.Equal(calls, wantCalls) {
+		t.Fatalf("DialContext calls = %+v, want %+v", calls, wantCalls)
+	}
+}
+
+func TestSessionSetExitErrors(t *testing.T) {
+	fc := &fakeClient{
+		dialExitFn: func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
+		},
+	}
+	sess, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		MemLogInterval: -1,
+		Nodes: []exitdial.NodeEntry{
+			{Name: "nokey", HostKey: ""},
+			{Name: "badkey", HostKey: "not-a-valid-ssh-key"},
+		},
+		OpenClient: func(tnet.Config) (Client, error) { return fc, nil },
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	if _, _, err := sess.SetExit(context.Background(), "missing"); err == nil || err.Error() != `tun: unknown exit node "missing"` {
+		t.Fatalf("SetExit(missing) err = %v, want %q", err, `tun: unknown exit node "missing"`)
+	}
+	if _, _, err := sess.SetExit(context.Background(), "nokey"); err == nil || err.Error() != `tun: exit node "nokey" has no pinned host key` {
+		t.Fatalf("SetExit(nokey) err = %v, want %q", err, `tun: exit node "nokey" has no pinned host key`)
+	}
+	if _, _, err := sess.SetExit(context.Background(), "badkey"); err == nil || err.Error() != `tun: exit node "badkey" has no pinned host key` {
+		t.Fatalf("SetExit(badkey) err = %v, want %q", err, `tun: exit node "badkey" has no pinned host key`)
+	}
+}
+
+func TestSessionUpdateNodesClearsExitOnRotationOrRemoval(t *testing.T) {
+	fc := &fakeClient{
+		dialExitFn: func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
+		},
+	}
+	hk1 := testAuthorizedKey(t)
+	hk2 := testAuthorizedKey(t)
+
+	sess, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		MemLogInterval: -1,
+		Nodes: []exitdial.NodeEntry{
+			{Name: "tokyo-vps", HostKey: hk1},
+		},
+		OpenClient: func(tnet.Config) (Client, error) { return fc, nil },
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	node, st, err := sess.SetExit(context.Background(), "tokyo-vps")
+	if err != nil || node != "tokyo-vps" || st != exit.StatusDirectWAN {
+		t.Fatalf("SetExit(tokyo-vps) = (%q, %q, %v), want (tokyo-vps, direct-wan, nil)", node, st, err)
+	}
+
+	// Same host key keeps exit selected.
+	sess.UpdateNodes([]exitdial.NodeEntry{{Name: "tokyo-vps", HostKey: hk1}})
+	if sess.SelectedExitNode() != "tokyo-vps" || sess.ExitStatus() != exit.StatusDirectWAN {
+		t.Fatalf("after unchanged UpdateNodes: node=%q status=%q, want tokyo-vps/direct-wan", sess.SelectedExitNode(), sess.ExitStatus())
+	}
+
+	// Host key rotation clears selected exit.
+	sess.UpdateNodes([]exitdial.NodeEntry{{Name: "tokyo-vps", HostKey: hk2}})
+	if sess.SelectedExitNode() != "" || sess.ExitStatus() != exit.StatusIdle {
+		t.Fatalf("after key rotation: node=%q status=%q, want ''/idle", sess.SelectedExitNode(), sess.ExitStatus())
+	}
+
+	// Re-select under new key, then remove the node completely.
+	if _, _, err := sess.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit(tokyo-vps after rotation): %v", err)
+	}
+	sess.UpdateNodes(nil)
+	if sess.SelectedExitNode() != "" || sess.ExitStatus() != exit.StatusIdle {
+		t.Fatalf("after node removal: node=%q status=%q, want ''/idle", sess.SelectedExitNode(), sess.ExitStatus())
+	}
+}
+
+func TestSessionSetDefaultInterfaceNotifyNetworkChange(t *testing.T) {
+	fc := &fakeClient{}
+	sess, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		MemLogInterval: -1,
+		OpenClient:     func(tnet.Config) (Client, error) { return fc, nil },
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	// Initial bind (0 -> 7) must not trigger NotifyNetworkChange.
+	sess.SetDefaultInterface(7)
+	if got := fc.notifyCount.Load(); got != 0 {
+		t.Fatalf("after initial bind (0->7): notifyCount=%d, want 0", got)
+	}
+	// Same interface (7 -> 7) must not trigger NotifyNetworkChange.
+	sess.SetDefaultInterface(7)
+	if got := fc.notifyCount.Load(); got != 0 {
+		t.Fatalf("after same interface (7->7): notifyCount=%d, want 0", got)
+	}
+	// Interface switch (7 -> 12) must trigger NotifyNetworkChange once.
+	sess.SetDefaultInterface(12)
+	if got := fc.notifyCount.Load(); got != 1 {
+		t.Fatalf("after switch (7->12): notifyCount=%d, want 1", got)
+	}
+}
+
+func TestSessionCloseCallsClientCloseOnce(t *testing.T) {
+	fc := &fakeClient{}
+	sess, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		MemLogInterval: -1,
+		OpenClient:     func(tnet.Config) (Client, error) { return fc, nil },
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	sess.Close()
+	sess.Close()
+	if got := fc.closeCount.Load(); got != 1 {
+		t.Fatalf("client.Close() called %d times, want 1", got)
 	}
 }
