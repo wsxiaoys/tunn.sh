@@ -46,7 +46,7 @@ func pingNode(relay, target, user, keyPEM, hostKeyLine string) string {
 	if err != nil {
 		return errorJSON(err)
 	}
-	rc := client.RelayTransport(target)
+	rc := client.RelayTransport(target, "22")
 
 	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
 	defer cancel()
