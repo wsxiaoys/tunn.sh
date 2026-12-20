@@ -109,3 +109,12 @@ func (l *Listener) BusyResumeSessions(quietWindow time.Duration) (int, time.Time
 	}
 	return l.resume.BusySessions(quietWindow)
 }
+
+// ResumeSessionCount reports the number of live (active + detached) sessions in
+// the session-resume manager. Nil-safe.
+func (l *Listener) ResumeSessionCount() int {
+	if l == nil || l.resume == nil {
+		return 0
+	}
+	return l.resume.SessionCount()
+}

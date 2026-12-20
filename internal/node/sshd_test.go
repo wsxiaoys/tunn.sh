@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
@@ -10,10 +11,14 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	tunndial "tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/link/listener"
 )
 
 func hostKey(t *testing.T) ed25519.PrivateKey {
@@ -87,6 +92,34 @@ func TestInnerAuth(t *testing.T) {
 	}
 }
 
+// deadlineSpyConn wraps a net.Conn and records every SetDeadline call so tests
+// can verify the handshake deadline is armed before ssh.NewServerConn and
+// cleared to the zero time once authentication succeeds, without sleeping.
+type deadlineSpyConn struct {
+	net.Conn
+	mu        sync.Mutex
+	deadlines []time.Time
+	cleared   chan struct{}
+	clearOnce sync.Once
+}
+
+func newDeadlineSpyConn(c net.Conn) *deadlineSpyConn {
+	return &deadlineSpyConn{
+		Conn:    c,
+		cleared: make(chan struct{}),
+	}
+}
+
+func (s *deadlineSpyConn) SetDeadline(t time.Time) error {
+	s.mu.Lock()
+	s.deadlines = append(s.deadlines, t)
+	s.mu.Unlock()
+	if t.IsZero() {
+		s.clearOnce.Do(func() { close(s.cleared) })
+	}
+	return s.Conn.SetDeadline(t)
+}
+
 func TestSSHHandshakeTimeout(t *testing.T) {
 	t.Parallel()
 
@@ -94,15 +127,50 @@ func TestSSHHandshakeTimeout(t *testing.T) {
 		t.Parallel()
 		srv := newInnerServer(hostKey(t), "")
 		srv.handshakeTimeout = 100 * time.Millisecond
+		k := signer(t)
+		srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
 
-		clientConn, serverConn := net.Pipe()
+		serveStarted := make(chan int, 2)
+		serveDone := make(chan struct{}, 2)
+		var dl *listener.Listener
+		dl = startNodeListener(t, srv, func(cfg *listener.Config) {
+			orig := cfg.OnStream
+			cfg.OnStream = func(ctx context.Context, c net.Conn) {
+				if !listener.IsResumedConn(c) {
+					t.Errorf("OnStream received non-resumed conn %T", c)
+				}
+				serveStarted <- dl.ResumeSessionCount()
+				orig(ctx, c)
+				serveDone <- struct{}{}
+			}
+		})
+
+		tr := newUpgradeResumeTransport(srv)
+		dialCtx, dialCancel := context.WithCancel(context.Background())
+		t.Cleanup(dialCancel)
+		clientConn, err := tunndial.Dial(dialCtx, tunndial.Config{
+			Relay:          "127.0.0.1:2222",
+			Target:         "node.tunn",
+			StunPrimary:    "off",
+			DisableMDNS:    true,
+			Log:            io.Discard,
+			RelayTransport: tr,
+		})
+		if err != nil {
+			t.Fatalf("dial.Dial(resume): %v", err)
+		}
 		defer clientConn.Close()
 
-		serveDone := make(chan struct{})
-		go func() {
-			defer close(serveDone)
-			srv.serveConn(serverConn)
-		}()
+		// Confirm the resume Manager registered the session before the silent
+		// peer times out.
+		select {
+		case count := <-serveStarted:
+			if count != 1 {
+				t.Fatalf("ResumeSessionCount on silent peer open = %d, want 1", count)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("OnStream was not invoked for resumed connection")
+		}
 
 		// Drain any server SSH banner without ever sending a client response.
 		peerClosed := make(chan error, 1)
@@ -113,46 +181,123 @@ func TestSSHHandshakeTimeout(t *testing.T) {
 
 		select {
 		case <-serveDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("serveConn did not close silent peer at handshakeTimeout")
+		case <-time.After(5 * time.Second):
+			t.Fatal("serveConn did not close silent resumed peer at handshakeTimeout")
 		}
 		select {
 		case err := <-peerClosed:
-			if err != nil {
+			// Depending on transport close ordering, the client either reads
+			// frameClose (io.EOF -> io.Copy returns nil) or sees transport EOF
+			// and fails its reattach with ErrInvalidSession once the server
+			// forgets the session.
+			if err != nil && !strings.Contains(err.Error(), "invalid or expired session") {
 				t.Fatalf("peer read after server close: %v", err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("client side did not observe EOF after handshake timeout")
+		case <-time.After(5 * time.Second):
+			t.Fatal("client side did not observe close after handshake timeout")
+		}
+
+		// Closing the resumed VirtualConn sends frameClose and terminates the
+		// session in the resume Manager, releasing its slot far sooner than
+		// DefaultGraceTTL (15m).
+		deadline := time.Now().Add(2 * time.Second)
+		for dl.ResumeSessionCount() != 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := dl.ResumeSessionCount(); got != 0 {
+			t.Fatalf("ResumeSessionCount after silent peer timeout = %d, want 0", got)
+		}
+
+		// Verify the freed resume slot is reusable for a subsequent
+		// authenticated SSH session (with the default 30s handshake timeout).
+		srv.handshakeTimeout = 0
+		cl := dialSSHOverResume(t, srv, tr, k, nil)
+		s, err := cl.NewSession()
+		if err != nil {
+			t.Fatalf("NewSession on reused resume slot: %v", err)
+		}
+		out, err := s.Output("echo reused")
+		if err != nil || string(out) != "reused\n" {
+			t.Fatalf("exec on reused resume slot: %q %v", out, err)
 		}
 	})
 
 	t.Run("successful_handshake_clears_deadline", func(t *testing.T) {
 		t.Parallel()
 		srv := newInnerServer(hostKey(t), "")
-		srv.handshakeTimeout = 150 * time.Millisecond
 		k := signer(t)
 		srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
 
-		cl, err := dial(t, srv, k)
+		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer l.Close()
 
-		// Wait past handshakeTimeout to prove the deadline was cleared on
-		// handshake completion and does not kill the live SSH session.
-		time.Sleep(250 * time.Millisecond)
+		spyCh := make(chan *deadlineSpyConn, 1)
+		before := time.Now()
+		go func() {
+			a, err := l.Accept()
+			if err != nil {
+				return
+			}
+			spy := newDeadlineSpyConn(a)
+			spyCh <- spy
+			srv.serveConn(spy)
+		}()
+
+		clientConn, err := net.Dial("tcp", l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, chans, reqs, err := ssh.NewClientConn(clientConn, "test", &ssh.ClientConfig{
+			User:            "x",
+			Auth:            []ssh.AuthMethod{ssh.PublicKeys(k)},
+			HostKeyCallback: ssh.FixedHostKey(srv.hostKey.PublicKey()),
+		})
+		if err != nil {
+			clientConn.Close()
+			t.Fatalf("ssh.NewClientConn: %v", err)
+		}
+		cl := ssh.NewClient(c, chans, reqs)
+		t.Cleanup(func() { cl.Close() })
+
+		var spy *deadlineSpyConn
+		select {
+		case spy = <-spyCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("server never accepted connection")
+		}
+		select {
+		case <-spy.cleared:
+		case <-time.After(5 * time.Second):
+			t.Fatal("SetDeadline(time.Time{}) was not called after successful handshake")
+		}
+
+		spy.mu.Lock()
+		deadlines := append([]time.Time(nil), spy.deadlines...)
+		spy.mu.Unlock()
+		if len(deadlines) < 2 {
+			t.Fatalf("SetDeadline calls = %v, want at least 2 (arm then clear)", deadlines)
+		}
+		if deadlines[0].IsZero() || !deadlines[0].After(before) {
+			t.Fatalf("initial handshake deadline = %v (before=%v), want future non-zero deadline", deadlines[0], before)
+		}
+		if !deadlines[len(deadlines)-1].IsZero() {
+			t.Fatalf("final deadline = %v, want zero time", deadlines[len(deadlines)-1])
+		}
 
 		ok, _, err := cl.SendRequest("keepalive@openssh.com", true, nil)
 		if err != nil || !ok {
-			t.Fatalf("keepalive after handshakeTimeout: ok=%v err=%v", ok, err)
+			t.Fatalf("keepalive after handshake: ok=%v err=%v", ok, err)
 		}
 		s, err := cl.NewSession()
 		if err != nil {
-			t.Fatalf("NewSession after handshakeTimeout: %v", err)
+			t.Fatalf("NewSession after handshake: %v", err)
 		}
 		out, err := s.Output("echo alive")
 		if err != nil || string(out) != "alive\n" {
-			t.Fatalf("exec after handshakeTimeout: %q %v", out, err)
+			t.Fatalf("exec after handshake: %q %v", out, err)
 		}
 	})
 }

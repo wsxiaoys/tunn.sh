@@ -217,7 +217,6 @@ func TestPreAuthGraceTTLExpiry(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			scfg := ServerDefaults()
 			scfg.MaxSessions = 1
-			scfg.ReapInterval = 100 * time.Millisecond
 
 			ccfg := ClientDefaults()
 			ccfg.GraceTTL = time.Hour
@@ -232,9 +231,10 @@ func TestPreAuthGraceTTLExpiry(t *testing.T) {
 			h.cut()
 			synctest.Wait()
 
-			// Advance virtual time just past DefaultPreAuthGraceTTL (5s),
-			// far sooner than DefaultGraceTTL (15m).
-			time.Sleep(DefaultPreAuthGraceTTL + 500*time.Millisecond)
+			// Advance virtual time past DefaultPreAuthGraceTTL (5s) plus the
+			// default reaper cadence (<= 15s total, far sooner than
+			// DefaultGraceTTL = 15m).
+			time.Sleep(2 * DefaultPreAuthGraceTTL)
 			synctest.Wait()
 
 			if got := h.m.SessionCount(); got != 0 {
@@ -280,7 +280,6 @@ func TestPreAuthGraceTTLExpiry(t *testing.T) {
 	t.Run("authenticated_survives_past_pre_auth_window", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			scfg := ServerDefaults()
-			scfg.ReapInterval = 100 * time.Millisecond
 
 			ccfg := ClientDefaults()
 			ccfg.GraceTTL = time.Hour
