@@ -660,6 +660,21 @@ func (m *Mesh) HoldsNode(roomID, key string) bool {
 	return m.node(roomID, key) != nil
 }
 
+// NodeAttachable reports whether key in roomID can be dialled from this edge
+// now: held here, or named by another edge's lease with an inter-edge
+// address (the shared holder lookup, which uses the live presence view or
+// Redis).
+func (m *Mesh) NodeAttachable(roomID, key string) bool {
+	if m.node(roomID, key) != nil {
+		return true
+	}
+	if m.peers == nil {
+		return false
+	}
+	l, ok := m.nodes.holder(key)
+	return ok && l.Room == roomID
+}
+
 // NodeRegistration returns an opaque token identifying the latest known
 // registration of key in roomID, and whether one exists. On Redis it considers
 // the locally held node, the presence view, and the shared lease (taking the

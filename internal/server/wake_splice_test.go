@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -452,10 +453,14 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		})
 		c.wakeTimeout = 3 * time.Second
+		staleReg, ok := c.Mesh.NodeRegistration(f.room.ID, f.nodeKey)
+		if !ok || staleReg == "" {
+			t.Fatalf("stale NodeRegistration = (%q, %v), want non-empty, true", staleReg, ok)
+		}
 
 		wakeDone := make(chan error, 1)
 		go func() {
-			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"])
+			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"], staleReg, true)
 		}()
 
 		select {
@@ -508,10 +513,14 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		})
 		c.wakeTimeout = 3 * time.Second
+		staleReg, ok := c.Mesh.NodeRegistration(f.room.ID, f.nodeKey)
+		if !ok || staleReg == "" {
+			t.Fatalf("stale NodeRegistration = (%q, %v), want non-empty, true", staleReg, ok)
+		}
 
 		wakeDone := make(chan error, 1)
 		go func() {
-			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"])
+			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"], staleReg, true)
 		}()
 
 		select {
@@ -558,8 +567,12 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		})
 		c.wakeTimeout = 200 * time.Millisecond
+		staleReg, ok := c.Mesh.NodeRegistration(f.room.ID, f.nodeKey)
+		if !ok || staleReg == "" {
+			t.Fatalf("stale NodeRegistration = (%q, %v), want non-empty, true", staleReg, ok)
+		}
 
-		err := c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"])
+		err := c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"], staleReg, true)
 		want := "tunn.sh: " + f.nodeName + " did not wake in time"
 		if err == nil || err.Error() != want {
 			t.Fatalf("runWake with stale presence and no reattach = %v, want %q", err, want)
@@ -577,14 +590,95 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 		})
 		plantStaleLeaseOn(t, f.mr, f.a, f.nodeKey, []string{proto.StreamSSH})
 		f.a.wakeTimeout = 200 * time.Millisecond
+		if f.a.Mesh.NodeAttachable(f.room.ID, f.nodeKey) {
+			t.Fatal("NodeAttachable for self-naming stale lease = true, want false")
+		}
 
-		err := f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.a.execUpstreams["now"])
+		err := f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.a.execUpstreams["now"], "", false)
 		want := "tunn.sh: " + f.nodeName + " did not wake in time"
 		if err == nil || err.Error() != want {
 			t.Fatalf("runWake with self-naming stale lease = %v, want %q", err, want)
 		}
 		if got := calls.Load(); got != 1 {
 			t.Fatalf("wake POST count = %d, want 1", got)
+		}
+	})
+
+	t.Run("remote_attach_before_wake_no_baseline", func(t *testing.T) {
+		var calls atomic.Int32
+		f := newStaleLeaseFixture(t, "now", func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		f.a.wakeTimeout = 3 * time.Second
+
+		// Node attaches on remote edge b before runWake runs.
+		sess, err := connectNodeErr(f.b, f.nodeKey, proto.Msg{
+			Platform: "linux/amd64",
+			HostKey:  fakeNodeHostKey,
+			Streams:  []string{proto.StreamSSH},
+		})
+		if err != nil {
+			t.Fatalf("connectNodeErr on b: %v", err)
+		}
+		t.Cleanup(func() { _ = sess.Close() })
+		waitFor(t, "waker sees remote attach", func() bool {
+			_, ok := f.a.Mesh.NodeRegistration(f.room.ID, f.nodeKey)
+			return ok && f.a.Mesh.NodeAttachable(f.room.ID, f.nodeKey)
+		})
+
+		start := time.Now()
+		err = f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.a.execUpstreams["now"], "", false)
+		if err != nil {
+			t.Fatalf("runWake with already-attached remote node = %v, want nil", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("runWake took %v, want prompt return (<500ms)", elapsed)
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("wake POST count = %d, want 0", got)
+		}
+	})
+
+	t.Run("remote_reattach_between_open_and_wake_stale_baseline", func(t *testing.T) {
+		var calls atomic.Int32
+		f, c := newWakerWithStalePresence(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		c.wakeTimeout = 3 * time.Second
+
+		// Capture stale epoch E0 while only the stale lease exists.
+		e0, ok := c.Mesh.NodeRegistration(f.room.ID, f.nodeKey)
+		if !ok || e0 == "" {
+			t.Fatalf("stale NodeRegistration = (%q, %v), want non-empty, true", e0, ok)
+		}
+
+		// Node reattaches on remote edge b before wakeIfOffline runs.
+		sess, err := connectNodeErr(f.b, f.nodeKey, proto.Msg{
+			Platform: "linux/amd64",
+			HostKey:  fakeNodeHostKey,
+			Streams:  []string{proto.StreamSSH},
+		})
+		if err != nil {
+			t.Fatalf("connectNodeErr on b: %v", err)
+		}
+		t.Cleanup(func() { _ = sess.Close() })
+		waitFor(t, "waker sees newer registration epoch", func() bool {
+			reg, ok := c.Mesh.NodeRegistration(f.room.ID, f.nodeKey)
+			return ok && reg != e0
+		})
+
+		start := time.Now()
+		err = c.wakeIfOffline(t.Context(), f.adminKey, f.nodeName, fmt.Errorf("probe: %w", mesh.ErrOffline), e0, true)
+		if err != nil {
+			t.Fatalf("wakeIfOffline after remote reattach = %v, want nil", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("wakeIfOffline took %v, want prompt return (<500ms)", elapsed)
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("wake POST count = %d, want 0", got)
 		}
 	})
 }

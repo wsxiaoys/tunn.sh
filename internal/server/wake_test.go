@@ -824,7 +824,7 @@ func TestWakeAbortsOnServerClose(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.s.execUpstreams["now"])
+			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.s.execUpstreams["now"], "", false)
 		}()
 
 		<-hit
@@ -855,7 +855,7 @@ func TestWakeAbortsOnServerClose(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.s.execUpstreams["now"])
+			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.s.execUpstreams["now"], "", false)
 		}()
 
 		<-hit

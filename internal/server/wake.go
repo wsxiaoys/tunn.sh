@@ -50,11 +50,13 @@ func (s *Server) wakeWaitTimeout() time.Duration {
 }
 
 // wakeIfOffline wakes the node named by host when it has a configured Upstream
-// in s.execUpstreams and waits for it to attach, returning nil on success. When
-// waking is not configured for the node (or the upstream answers 501 Not
-// Implemented), offlineErr is returned unchanged. Any other wake failure
-// (timeout, 4xx/5xx body, or caller cancellation) is returned directly.
-func (s *Server) wakeIfOffline(ctx context.Context, callerKey, host string, offlineErr error) error {
+// in s.execUpstreams and waits for it to attach, returning nil on success.
+// baseline (when hasBaseline is true) is the stale registration/lease epoch the
+// caller failed against; it is never sampled inside runWake. When waking is not
+// configured for the node (or the upstream answers 501 Not Implemented),
+// offlineErr is returned unchanged. Any other wake failure (timeout, 4xx/5xx
+// body, or caller cancellation) is returned directly.
+func (s *Server) wakeIfOffline(ctx context.Context, callerKey, host string, offlineErr error, baseline string, hasBaseline bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -80,7 +82,7 @@ func (s *Server) wakeIfOffline(ctx context.Context, callerKey, host string, offl
 
 	sfKey := res.Room.ID + "\x00" + nd.Name
 	ch := s.wakeGroup.DoChan(sfKey, func() (any, error) {
-		return nil, s.runWake(res.Room.ID, res.Room.Rev, nd.Key, nd.Name, nd.Upstream, upstreamURL)
+		return nil, s.runWake(res.Room.ID, res.Room.Rev, nd.Key, nd.Name, nd.Upstream, upstreamURL, baseline, hasBaseline)
 	})
 	select {
 	case <-ctx.Done():
@@ -107,24 +109,23 @@ func (s *Server) wakeOffline(ctx context.Context, callerKey, host string) (*mesh
 	if err == nil || !errors.Is(err, mesh.ErrOffline) {
 		return t, err
 	}
-	if err := s.wakeIfOffline(ctx, callerKey, host, err); err != nil {
+	if err := s.wakeIfOffline(ctx, callerKey, host, err, "", false); err != nil {
 		return nil, err
 	}
 	return s.Mesh.Resolve(callerKey, host)
 }
 
-func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstreamKey string, upstreamURL *url.URL) error {
+func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstreamKey string, upstreamURL *url.URL, baseline string, hasBaseline bool) error {
 	baseCtx := s.lifecycleContext()
 	if err := baseCtx.Err(); err != nil {
 		return err
 	}
-	if s.Mesh.HoldsNode(roomID, nodeKey) {
+	// baseline is the stale registration/lease epoch the caller failed against
+	// (never sampled inside runWake): an already-reattached node returns
+	// promptly, while the known stale epoch still triggers a wake and wait.
+	if s.nodeAttachedSince(roomID, nodeKey, baseline, hasBaseline) {
 		return nil
 	}
-	// Capture the registration token before waking so waitForNodeAttach
-	// requires a genuine reattach (a new registration or local hold) rather
-	// than returning immediately on a stale presence entry or old lease.
-	baseline, hasBaseline := s.Mesh.NodeRegistration(roomID, nodeKey)
 	ticket, err := s.mintTicket(roomID, roomRev, "", execTicketTTL)
 	if err != nil {
 		slog.Warn("wake ticket mint failed", "upstream", upstreamKey, "room", roomID, "node", nodeName, "err", err)
@@ -179,11 +180,13 @@ func (s *Server) nodeAttachedSince(roomID, nodeKey, baseline string, hasBaseline
 	if s.Mesh.HoldsNode(roomID, nodeKey) {
 		return true
 	}
-	reg, ok := s.Mesh.NodeRegistration(roomID, nodeKey)
-	if !ok {
-		return false
+	if !hasBaseline {
+		// No stale registration was observed (e.g. Resolve found no lease);
+		// any attachable target now is a fresh attach.
+		return s.Mesh.NodeAttachable(roomID, nodeKey)
 	}
-	return !hasBaseline || reg != baseline
+	reg, ok := s.Mesh.NodeRegistration(roomID, nodeKey)
+	return ok && reg != baseline
 }
 
 func (s *Server) waitForNodeAttach(ctx context.Context, roomID, nodeKey, nodeName, baseline string, hasBaseline bool) error {
