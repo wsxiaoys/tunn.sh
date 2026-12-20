@@ -1181,6 +1181,78 @@ void main() {
       ]);
     });
 
+    test('cold launch serializes initial iOS relay disarm before local syncLiveActivity when load completes before roomController.init', () async {
+      final coldKv = MemoryKvStore();
+      await coldKv.write(liveActivityEnabledKvKey, 'true');
+      roomClient.info = _room([
+        _agent('t1', AgentState.working),
+        _agent('t2', AgentState.blocked),
+      ]);
+
+      final coldPush = FakePushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+          env: 'sandbox',
+        ),
+      );
+      final disarmGate = Completer<void>();
+      final startedCmds = <String>[];
+      final gatedRelayClient = _relayClient(
+        cmds: startedCmds,
+        onCmd: (cmd) async {
+          if (cmd.contains('--armed=false') && !disarmGate.isCompleted) {
+            await disarmGate.future;
+          }
+        },
+      );
+      final coldController = LiveActivityController(
+        pushService: coldPush,
+        relayClient: gatedRelayClient,
+        roomController: roomController,
+        preferences: KvLiveActivityPreferences(coldKv),
+      );
+      addTearDown(() {
+        coldController.dispose();
+        coldPush.dispose();
+      });
+
+      // load() completes before roomController.init() makes _isPaired true.
+      await coldController.load();
+      coldPush.liveActivityTokenController.add(
+        const LiveActivityTokenEvent(
+          kind: LiveActivityTokenKind.start,
+          token: 'aa11bb22',
+          env: 'sandbox',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(startedCmds, isEmpty);
+      expect(coldPush.syncedLiveActivityCounts, isEmpty);
+
+      // roomController.init() finishes pairing and delivers an active snapshot.
+      // The initial iOS disarm RPC must start first and gate syncLiveActivity.
+      await roomController.init();
+      await Future<void>.delayed(Duration.zero);
+      expect(startedCmds, [
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --armed=false',
+      ]);
+      expect(coldPush.syncedLiveActivityCounts, isEmpty);
+
+      // Even another room refresh while the initial disarm is in flight must
+      // not call syncLiveActivity before --armed=false finishes.
+      await roomController.refreshSilently();
+      await Future<void>.delayed(Duration.zero);
+      expect(coldPush.syncedLiveActivityCounts, isEmpty);
+
+      // Once disarm completes, local syncLiveActivity runs immediately after.
+      disarmGate.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(coldPush.syncedLiveActivityCounts, [
+        const LiveActivityCounts(working: 1, blocked: 1),
+      ]);
+    });
+
     test('AppResumeCoordinator arms on background and disarms on resume even without AppShell attached', () async {
       await roomController.init();
       await controller.load();

@@ -163,6 +163,59 @@ final class LiveActivityTests: XCTestCase {
     )
   }
 
+  func testDeduplicationPlanDismissesEndedLeftoversAndDuplicates() {
+    let endedOld = TunnLiveActivitySnapshot(id: "ended-1", state: .ended, isContentActive: true)
+    let endedDone = TunnLiveActivitySnapshot(id: "ended-2", state: .ended, isContentActive: false)
+    let dismissed = TunnLiveActivitySnapshot(id: "dismissed-1", state: .dismissed, isContentActive: false)
+    let stale = TunnLiveActivitySnapshot(id: "stale-1", state: .stale, isContentActive: true)
+    let activePrimary = TunnLiveActivitySnapshot(id: "active-1", state: .active, isContentActive: true)
+    let activePushToStart = TunnLiveActivitySnapshot(id: "active-2", state: .active, isContentActive: true)
+
+    // Only `.ended` and `.dismissed` activities: primary is nil, all `.ended`
+    // leftovers must be dismissed, already `.dismissed` are skipped.
+    let endedOnlyPlan = TunnLiveActivitySelection.planDeduplication(
+      from: [endedOld, endedDone, dismissed],
+      preferredID: "ended-1"
+    )
+    XCTAssertNil(endedOnlyPlan.primaryID)
+    XCTAssertEqual(endedOnlyPlan.dismissIDs, ["ended-1", "ended-2"])
+
+    // Mixed live + `.ended` + `.dismissed`: existing foreground primary is kept,
+    // stray push-to-start, stale duplicate, and `.ended` leftover are all dismissed.
+    let mixedPlan = TunnLiveActivitySelection.planDeduplication(
+      from: [endedOld, stale, activePrimary, activePushToStart, dismissed],
+      preferredID: "active-1"
+    )
+    XCTAssertEqual(mixedPlan.primaryID, "active-1")
+    XCTAssertEqual(mixedPlan.dismissIDs, ["ended-1", "stale-1", "active-2"])
+
+    // Without an existing primary (e.g. started in background), promote the newest
+    // top-rank live activity and dismiss `.ended` leftovers.
+    let backgroundPlan = TunnLiveActivitySelection.planDeduplication(
+      from: [endedOld, activePushToStart],
+      preferredID: nil
+    )
+    XCTAssertEqual(backgroundPlan.primaryID, "active-2")
+    XCTAssertEqual(backgroundPlan.dismissIDs, ["ended-1"])
+  }
+
+  func testNeedsStartupCleanupDetectsEndedLeftoversAndDuplicateLiveActivities() {
+    let active1 = TunnLiveActivitySnapshot(id: "active-1", state: .active, isContentActive: true)
+    let active2 = TunnLiveActivitySnapshot(id: "active-2", state: .active, isContentActive: true)
+    let stale1 = TunnLiveActivitySnapshot(id: "stale-1", state: .stale, isContentActive: false)
+    let ended1 = TunnLiveActivitySnapshot(id: "ended-1", state: .ended, isContentActive: true)
+    let dismissed1 = TunnLiveActivitySnapshot(id: "dismissed-1", state: .dismissed, isContentActive: false)
+
+    XCTAssertFalse(TunnLiveActivitySelection.needsStartupCleanup([]))
+    XCTAssertFalse(TunnLiveActivitySelection.needsStartupCleanup([active1]))
+    XCTAssertFalse(TunnLiveActivitySelection.needsStartupCleanup([active1, dismissed1]))
+
+    XCTAssertTrue(TunnLiveActivitySelection.needsStartupCleanup([ended1]))
+    XCTAssertTrue(TunnLiveActivitySelection.needsStartupCleanup([active1, ended1]))
+    XCTAssertTrue(TunnLiveActivitySelection.needsStartupCleanup([active1, active2]))
+    XCTAssertTrue(TunnLiveActivitySelection.needsStartupCleanup([active1, stale1]))
+  }
+
   #if canImport(ActivityKit) && os(iOS)
   @available(iOS 16.2, *)
   func testContentStateCodableMatchesApnsContract() throws {
