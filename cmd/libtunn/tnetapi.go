@@ -22,6 +22,8 @@ type tnetClientKey struct {
 	hostKeyPin string
 }
 
+// Lock ordering: whenever both tnetMu and socksMu are held, always acquire
+// tnetMu before socksMu.
 var (
 	tnetMu        sync.Mutex
 	tnetCurKey    tnetClientKey
@@ -95,10 +97,12 @@ func libtunnClient(relay, keyPEM, hostKeyLine string) (*tnet.Client, error) {
 	old := tnetCurClient
 	tnetCurClient = next
 	tnetCurKey = key
+	if old != nil {
+		evictSocksOwnedBy(old)
+	}
 	tnetMu.Unlock()
 
 	if old != nil {
-		evictSocksOwnedBy(old)
 		_ = old.Close()
 	}
 	return next, nil
@@ -119,9 +123,11 @@ func resetLibtunnClient() {
 	old := tnetCurClient
 	tnetCurClient = nil
 	tnetCurKey = tnetClientKey{}
-	tnetMu.Unlock()
 	if old != nil {
 		evictSocksOwnedBy(old)
+	}
+	tnetMu.Unlock()
+	if old != nil {
 		_ = old.Close()
 	}
 }

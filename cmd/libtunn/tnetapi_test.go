@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -324,5 +325,109 @@ func TestLibtunnClientReplacementEvictsOwnedSocks(t *testing.T) {
 	}
 	if got := decodeReply(t, socksUpdateNodes(newAddr, "[]")); got["error"] == nil {
 		t.Fatalf("socksUpdateNodes(%q) after resetLibtunnClient = %v, want error", newAddr, got)
+	}
+}
+
+func TestSocksStartRaceWithClientReplacementAndReset(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
+
+	keyPEM1, hostKey1 := testKeyPEM(t)
+	keyPEM2, hostKey2 := testKeyPEM(t)
+	nodes := `[{"name":"laptop","host_key":"` + hostKey1 + `"}]`
+
+	type identity struct {
+		relay   string
+		keyPEM  string
+		hostKey string
+	}
+	identities := []identity{
+		{relay: "tunn.sh:22", keyPEM: keyPEM1, hostKey: hostKey1},
+		{relay: "tunn.sh:2222", keyPEM: keyPEM2, hostKey: hostKey2},
+	}
+
+	var (
+		seenMu    sync.Mutex
+		seenAddrs = map[string]struct{}{}
+	)
+	recordAddr := func(addr string) {
+		if addr == "" {
+			return
+		}
+		seenMu.Lock()
+		seenAddrs[addr] = struct{}{}
+		seenMu.Unlock()
+	}
+
+	const iterations = 25
+	var wg sync.WaitGroup
+
+	// Concurrent socksStart callers alternating across identities.
+	for worker := range 3 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range iterations {
+				ident := identities[(id+i)%len(identities)]
+				reply := decodeReply(t, socksStart(ident.relay, "tunn", ident.keyPEM, ident.hostKey, nodes))
+				if addr, ok := reply["addr"].(string); ok && addr != "" {
+					recordAddr(addr)
+				}
+			}
+		}(worker)
+	}
+
+	// Concurrent client replacement via libtunnClient with alternating identities.
+	for worker := range 2 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range iterations {
+				ident := identities[(id+i+1)%len(identities)]
+				if _, err := libtunnClient(ident.relay, ident.keyPEM, ident.hostKey); err != nil {
+					t.Errorf("libtunnClient: %v", err)
+				}
+			}
+		}(worker)
+	}
+
+	// Concurrent resetLibtunnClient calls.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range iterations {
+			resetLibtunnClient()
+		}
+	}()
+
+	wg.Wait()
+
+	// Every entry remaining in socksServers must be owned by the current client.
+	cur := libtunnCurrentClient()
+	socksMu.Lock()
+	for addr, entry := range socksServers {
+		if cur == nil || entry.owner != cur {
+			t.Errorf("zombie socks entry %q: owner=%p, currentClient=%p", addr, entry.owner, cur)
+		}
+	}
+	socksMu.Unlock()
+
+	// Final reset must evict every remaining entry and invalidate all observed addrs.
+	resetLibtunnClient()
+
+	socksMu.Lock()
+	remaining := len(socksServers)
+	socksMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("socksServers has %d entries after final resetLibtunnClient, want 0", remaining)
+	}
+
+	for addr := range seenAddrs {
+		if got := lookupSocks(addr); got != nil {
+			t.Fatalf("lookupSocks(%q) = %v after final resetLibtunnClient, want nil", addr, got)
+		}
+		if got := decodeReply(t, socksUpdateNodes(addr, "[]")); got["error"] == nil {
+			t.Fatalf("socksUpdateNodes(%q) after final resetLibtunnClient = %v, want error", addr, got)
+		}
+		socksStop(addr)
 	}
 }

@@ -12,6 +12,9 @@ import '../features/browser/browser_test_support.dart';
 import '../support/room_doubles.dart';
 
 class _FakeSocksProxy implements BrowserSocksProxy {
+  _FakeSocksProxy({TunnSocksEndpoint? initialEndpoint})
+      : _endpoint = initialEndpoint;
+
   TunnSocksEndpoint? _endpoint;
   int startCalls = 0;
   int stopCalls = 0;
@@ -623,4 +626,127 @@ void main() {
     expect(proxy.startArgs[0].relayHostKey, 'ssh-ed25519 INITIAL');
     expect(proxy.startArgs[1].relayHostKey, 'ssh-ed25519 ROTATED');
   });
+
+  test(
+    'sync restarts already-running proxy with unknown started target and continues restarting on relay change',
+    () async {
+      final roomController = RoomController(
+        InMemoryRoomRepository(
+          paired: true,
+          relay: const RelayConfig(host: 'relay-a.example'),
+        ),
+        FakeRoomClient(
+          info: const RoomInfo(
+            room: 'r1',
+            self: 'me',
+            nodes: [
+              RoomNode(
+                name: 'a',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 KEYA',
+              ),
+            ],
+          ),
+        ),
+      );
+      addTearDown(roomController.dispose);
+      await roomController.init();
+
+      final proxy = _FakeSocksProxy(
+        initialEndpoint: const TunnSocksEndpoint(addr: '127.0.0.1:40000'),
+      );
+      late final SocksSyncCoordinator coordinator;
+      final browserWorkspace = BrowserWorkspaceController(
+        startProxy: () => coordinator.ensureProxy(),
+        createDriver: FakeBrowserWebViewDriver.new,
+      );
+      addTearDown(browserWorkspace.dispose);
+      coordinator = SocksSyncCoordinator(
+        roomController: roomController,
+        browserWorkspace: browserWorkspace,
+        socksProxy: proxy,
+        relayHostKey: 'ssh-ed25519 PIN-A',
+      );
+      addTearDown(coordinator.dispose);
+
+      expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:40000');
+
+      // First sync: _startedTarget is null while proxy is running -> must stop
+      // and restart against the current room target.
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(proxy.stopCalls, 1);
+      expect(proxy.startCalls, 1);
+      expect(proxy.lastRelay, 'relay-a.example');
+      expect(proxy.lastRelayHostKey, 'ssh-ed25519 PIN-A');
+      expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:41001');
+      expect(browserWorkspace.endpoint?.addr, '127.0.0.1:41001');
+
+      // Subsequent relay change + sync must restart again.
+      await roomController.setRelay(
+        const RelayConfig(host: 'relay-b.example', port: 2222),
+      );
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(proxy.stopCalls, 2);
+      expect(proxy.startCalls, 2);
+      expect(proxy.lastRelay, 'relay-b.example:2222');
+      expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:41002');
+      expect(browserWorkspace.endpoint?.addr, '127.0.0.1:41002');
+    },
+  );
+
+  test(
+    'sync restarts already-running replacement proxy passed via update()',
+    () async {
+      final roomController = RoomController(
+        InMemoryRoomRepository(
+          paired: true,
+          relay: const RelayConfig(host: 'relay-a.example'),
+        ),
+        FakeRoomClient(info: const RoomInfo(room: 'r1', self: 'me', nodes: [])),
+      );
+      addTearDown(roomController.dispose);
+      await roomController.init();
+
+      final proxy1 = _FakeSocksProxy();
+      late final SocksSyncCoordinator coordinator;
+      final browserWorkspace = BrowserWorkspaceController(
+        startProxy: () => coordinator.ensureProxy(),
+        createDriver: FakeBrowserWebViewDriver.new,
+      );
+      addTearDown(browserWorkspace.dispose);
+      coordinator = SocksSyncCoordinator(
+        roomController: roomController,
+        browserWorkspace: browserWorkspace,
+        socksProxy: proxy1,
+      );
+      addTearDown(coordinator.dispose);
+
+      await browserWorkspace.ensureProxy();
+      expect(proxy1.startCalls, 1);
+      expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:41001');
+
+      final proxy2 = _FakeSocksProxy(
+        initialEndpoint: const TunnSocksEndpoint(addr: '127.0.0.1:40001'),
+      );
+      coordinator.update(
+        roomController: roomController,
+        browserWorkspace: browserWorkspace,
+        socksProxy: proxy2,
+      );
+      expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:40001');
+
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(proxy2.stopCalls, 1);
+      expect(proxy2.startCalls, 1);
+      expect(proxy2.lastRelay, 'relay-a.example');
+      expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:41001');
+      expect(browserWorkspace.endpoint?.addr, '127.0.0.1:41001');
+    },
+  );
 }

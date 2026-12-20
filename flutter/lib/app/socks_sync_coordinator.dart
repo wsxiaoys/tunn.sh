@@ -139,7 +139,7 @@ class SocksSyncCoordinator {
       return;
     }
     final target = _currentTarget();
-    if (_startedTarget != null && _startedTarget != target) {
+    if (_startedTarget != target) {
       proxy.stop();
       _startedTarget = null;
       _socksNodesSynced = null;

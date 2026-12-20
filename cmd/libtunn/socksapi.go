@@ -25,6 +25,8 @@ type socksEntry struct {
 
 // socksMu guards socksServers: a live SOCKS5 proxy is looked up by the loopback
 // address handed to the caller.
+// Lock ordering: whenever both tnetMu and socksMu are held, always acquire
+// tnetMu before socksMu. Never acquire tnetMu while holding socksMu.
 var (
 	socksMu      sync.Mutex
 	socksServers = map[string]socksEntry{}
@@ -58,9 +60,16 @@ func socksStart(relay, user, keyPEM, hostKeyLine, nodesJSON string) string {
 	}
 	proxy.UpdateNodes(nodeEntriesToTnet(nodes))
 	addr := proxy.Addr()
+	tnetMu.Lock()
+	if tnetCurClient != client {
+		tnetMu.Unlock()
+		_ = proxy.Close()
+		return errorJSON(tnet.ErrClosed)
+	}
 	socksMu.Lock()
 	socksServers[addr] = socksEntry{proxy: proxy, owner: client}
 	socksMu.Unlock()
+	tnetMu.Unlock()
 	return jsonString(map[string]string{
 		"addr": addr,
 	})
