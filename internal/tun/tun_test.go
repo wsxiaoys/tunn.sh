@@ -818,12 +818,35 @@ func TestStaleFakeIPRejectedAfterPolicyHotSwap(t *testing.T) {
 	if _, err := uc.Write([]byte("stale-udp")); err != nil {
 		t.Fatalf("write stale UDP: %v", err)
 	}
+	// Negative assertion: give the TUN/gVisor UDP pipeline a brief window to
+	// confirm the stale Fake-IP datagram is dropped without triggering ProtectFD.
 	time.Sleep(50 * time.Millisecond)
 	if got := protCalls.Load(); got != 0 {
 		t.Fatalf("ProtectFD called %d times for stale Fake-IP UDP, want 0", got)
 	}
 	if st := h.engine.Stats(); st.TotalUDP != 0 {
 		t.Fatalf("TotalUDP = %d after stale Fake-IP UDP, want 0", st.TotalUDP)
+	}
+}
+
+func eventually(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-deadline.C:
+			t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+		}
 	}
 }
 
@@ -866,8 +889,11 @@ func TestCloseIdempotentAndCleanUnderRace(t *testing.T) {
 	defer uc.Close()
 	_, _ = uc.Write([]byte("keepalive"))
 
-	// Wait briefly so ActiveTCP/ActiveUDP goroutines are running.
-	time.Sleep(50 * time.Millisecond)
+	// Wait until ActiveTCP and ActiveUDP goroutines are running.
+	eventually(t, 2*time.Second, "active TCP and UDP flows", func() bool {
+		st := h.engine.Stats()
+		return st.ActiveTCP >= 1 && st.ActiveUDP >= 1
+	})
 
 	// Close Engine twice concurrently to verify idempotency and race-free shutdown.
 	var wg sync.WaitGroup
@@ -1163,16 +1189,9 @@ func TestMaxInFlightUDPEnforcement(t *testing.T) {
 	}
 
 	// Wait for u1 and u2 to expire on UDPIdleTimeout so slots are released.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if h.engine.Stats().ActiveUDP == 0 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if got := h.engine.Stats().ActiveUDP; got != 0 {
-		t.Fatalf("ActiveUDP after idle timeout = %d, want 0", got)
-	}
+	eventually(t, 2*time.Second, "ActiveUDP == 0 after idle timeout", func() bool {
+		return h.engine.Stats().ActiveUDP == 0
+	})
 
 	// After slots are released, a new UDP session succeeds.
 	u4, err := h.dialUDP(fakeIP, 446)

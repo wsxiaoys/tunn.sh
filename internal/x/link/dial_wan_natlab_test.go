@@ -55,15 +55,21 @@ func (s *natlabMemCacheStore) Update(ns string, fn func([]byte) ([]byte, error))
 
 func waitNatlabTicket(t *testing.T, cache *natlabMemCacheStore) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
 		b, _ := cache.Load("ticket")
 		if len(b) > 2 {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatal("timed out waiting for TLS session ticket to be cached")
+		}
 	}
-	t.Fatal("timed out waiting for TLS session ticket to be cached")
 }
 
 type timedSignalTransport struct {

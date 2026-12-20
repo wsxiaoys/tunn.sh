@@ -405,14 +405,9 @@ func startLocalUDPEcho(t *testing.T) (*net.UDPAddr, func()) {
 
 func waitActiveUDPSessions(t *testing.T, srv *Server, want int) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if srv.ActiveUDPSessions() == want {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("ActiveUDPSessions() = %d, want %d", srv.ActiveUDPSessions(), want)
+	eventually(t, 2*time.Second, "ActiveUDPSessions", func() bool {
+		return srv.ActiveUDPSessions() == want
+	})
 }
 
 func TestUDPNATEchoFragmentationCtrlCloseAndGuard(t *testing.T) {
@@ -643,6 +638,7 @@ func TestUDPDNSCacheAndIPv4Preference(t *testing.T) {
 
 	var lookups atomic.Int32
 	var lastDst atomic.Pointer[net.UDPAddr]
+	var privateDstWrites atomic.Int32
 	srv := &Server{
 		UDPDNSCacheTTL: 30 * time.Second,
 		Now:            nowFn,
@@ -665,7 +661,12 @@ func TestUDPDNSCacheAndIPv4Preference(t *testing.T) {
 			return &redirectUDPPacketConn{
 				UDPConn:  pc,
 				echoAddr: echoAddr,
-				onWrite:  func(dst *net.UDPAddr) { lastDst.Store(dst) },
+				onWrite: func(dst *net.UDPAddr) {
+					if dst != nil && dst.IP.String() == "10.0.0.5" {
+						privateDstWrites.Add(1)
+					}
+					lastDst.Store(dst)
+				},
 			}, nil
 		},
 	}
@@ -695,9 +696,18 @@ func TestUDPDNSCacheAndIPv4Preference(t *testing.T) {
 
 	// Domain resolving to private IP must be dropped silently (0 sockets).
 	_ = u.SendTo("private.example", 53, []byte("nope"))
-	time.Sleep(80 * time.Millisecond)
+	eventually(t, 2*time.Second, "private.example DNS lookup", func() bool {
+		return lookups.Load() >= 1
+	})
+	// Negative assertion: lookups increments on LookupIP entry before
+	// resolveAndForwardAsync filters the result, so wait briefly for any
+	// erroneous post-lookup session creation or write to surface.
+	time.Sleep(30 * time.Millisecond)
 	if srv.ActiveUDPSessions() != 0 {
 		t.Fatalf("ActiveUDPSessions() after private domain = %d, want 0", srv.ActiveUDPSessions())
+	}
+	if privateDstWrites.Load() != 0 {
+		t.Fatalf("private IP writes = %d, want 0", privateDstWrites.Load())
 	}
 
 	// Domain resolving to [IPv6, IPv4] must pick IPv4 and cache for 30s.

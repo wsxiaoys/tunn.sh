@@ -518,14 +518,7 @@ func TestExitDirectUDPAndRevocation(t *testing.T) {
 
 	// Revoking caller key via setKeys must close the QUIC conn and reclaim the UDP socket.
 	srv.setKeys(nil)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if exitSrv.ActiveUDPSessions() == 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if exitSrv.ActiveUDPSessions() != 0 {
-		t.Fatalf("ActiveUDPSessions() after setKeys revocation = %d, want 0", exitSrv.ActiveUDPSessions())
-	}
+	eventually(t, 2*time.Second, "ActiveUDPSessions() == 0 after setKeys revocation", func() bool {
+		return exitSrv.ActiveUDPSessions() == 0
+	})
 }

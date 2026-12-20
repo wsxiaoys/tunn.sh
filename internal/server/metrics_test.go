@@ -49,13 +49,20 @@ func gatherMetricValue(t *testing.T, s *Server, name string, wantLabels map[stri
 
 func waitMetric(t *testing.T, s *Server, name string, wantLabels map[string]string, timeout time.Duration, pred func(float64) bool) float64 {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		got := gatherMetricValue(t, s, name, wantLabels)
-		if pred(got) || !time.Now().Before(deadline) {
+		if pred(got) {
 			return got
 		}
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			return gatherMetricValue(t, s, name, wantLabels)
+		}
 	}
 }
 

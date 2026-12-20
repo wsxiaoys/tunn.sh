@@ -392,18 +392,17 @@ func TestMaxTCPStreamsCap(t *testing.T) {
 
 	// Closing one active stream frees a slot for a new DialTCP.
 	_ = c1.Close()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
+	eventually(t, 2*time.Second, "DialTCP succeeds after closing c1", func() bool {
 		c4, err := sess.DialTCP(ctx, "93.184.216.34", 80)
 		if err == nil {
 			_ = c4.Close()
-			break
+			return true
 		}
-		if !errors.Is(err, ErrTooManyStreams) || time.Now().After(deadline) {
+		if !errors.Is(err, ErrTooManyStreams) {
 			t.Fatalf("DialTCP after closing c1: %v", err)
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return false
+	})
 }
 
 func TestStream0AuthNonEd25519Keys(t *testing.T) {
@@ -504,6 +503,7 @@ func TestCtxCancelWithoutDeadline(t *testing.T) {
 
 		srvCtx, cancelSrv := context.WithCancel(context.Background())
 		defer cancelSrv()
+		helloRead := make(chan struct{})
 		go func() {
 			sc, err := ln.Accept(srvCtx)
 			if err != nil {
@@ -516,6 +516,7 @@ func TestCtxCancelWithoutDeadline(t *testing.T) {
 			// Read hello and stall without replying.
 			var hello [2]byte
 			_, _ = io.ReadFull(st0, hello[:])
+			close(helloRead)
 			<-srvCtx.Done()
 		}()
 
@@ -540,18 +541,22 @@ func TestCtxCancelWithoutDeadline(t *testing.T) {
 		}
 		defer cc.CloseWithError(0, "")
 
-		// Cancelable context WITHOUT a deadline.
+		// Cancelable context WITHOUT a deadline; cancel once the server has
+		// received the client hello and is stalling on the reply.
 		reqCtx, reqCancel := context.WithCancel(context.Background())
-		go func() {
-			time.Sleep(50 * time.Millisecond)
-			reqCancel()
-		}()
+		defer reqCancel()
 
 		errCh := make(chan error, 1)
 		go func() {
 			_, err := DialSession(reqCtx, cc, hostPub, staticSigners(newTestSigner(t)))
 			errCh <- err
 		}()
+		select {
+		case <-helloRead:
+			reqCancel()
+		case <-time.After(2 * time.Second):
+			t.Fatal("server never received DialSession hello")
+		}
 		select {
 		case err := <-errCh:
 			if !errors.Is(err, context.Canceled) {
@@ -565,8 +570,10 @@ func TestCtxCancelWithoutDeadline(t *testing.T) {
 	t.Run("DialTCP", func(t *testing.T) {
 		t.Parallel()
 		key := newTestSigner(t)
+		dialEntered := make(chan struct{})
 		srv := &Server{
 			DialTCP: func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
+				close(dialEntered)
 				// Stall until server context ends.
 				<-ctx.Done()
 				return nil, ctx.Err()
@@ -590,18 +597,22 @@ func TestCtxCancelWithoutDeadline(t *testing.T) {
 		}
 		defer sess.Close()
 
-		// Cancelable context WITHOUT a deadline.
+		// Cancelable context WITHOUT a deadline; cancel once the server's
+		// DialTCP handler is blocked.
 		dialCtx, dialCancel := context.WithCancel(context.Background())
-		go func() {
-			time.Sleep(50 * time.Millisecond)
-			dialCancel()
-		}()
+		defer dialCancel()
 
 		errCh := make(chan error, 1)
 		go func() {
 			_, err := sess.DialTCP(dialCtx, "93.184.216.34", 80)
 			errCh <- err
 		}()
+		select {
+		case <-dialEntered:
+			dialCancel()
+		case <-time.After(2 * time.Second):
+			t.Fatal("server DialTCP was never entered")
+		}
 		select {
 		case err := <-errCh:
 			if !errors.Is(err, context.Canceled) {
@@ -611,4 +622,25 @@ func TestCtxCancelWithoutDeadline(t *testing.T) {
 			t.Fatal("DialTCP did not abort on context cancellation without deadline")
 		}
 	})
+}
+
+func eventually(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-deadline.C:
+			t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+		}
+	}
 }
