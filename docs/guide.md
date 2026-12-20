@@ -81,7 +81,8 @@ a faster path without dropping SSH. Sessions also survive laptop sleep/wake and
 network switches. The inner SSH session is encrypted end to end on every route.
 See [How It Works](../README.md#how-it-works) for the transport details.
 
-The installer writes a managed block to `~/.ssh/config`; it does not enroll
+The installer writes `~/.ssh/config.d/tunn.conf` and adds
+`Include config.d/tunn.conf` to `~/.ssh/config`; it does not enroll
 this computer as a node.
 
 **Windows (PowerShell):** Windows Terminal is recommended (Windows support is
@@ -97,8 +98,8 @@ ssh builder.tunn
 ```
 
 This downloads and verifies `tunn.exe` into `%USERPROFILE%\.cache\tunn.sh`,
-adds it to your user `PATH`, and writes the managed block to
-`%USERPROFILE%\.ssh\config` (UTF-8 without BOM), which works from PowerShell,
+adds it to your user `PATH`, writes `%USERPROFILE%\.ssh\config.d\tunn.conf`,
+and includes it from `%USERPROFILE%\.ssh\config` (UTF-8 without BOM), which works from PowerShell,
 Win32-OpenSSH, VS Code / Cursor Remote-SSH, and Git Bash. Pass `--dial=false`
 for a relay-only `ProxyJump` block.
 
@@ -298,7 +299,7 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
     serve as a node.
 - **Nodes** that aren't also devices can't manage the room. They can reach
   every other node in the room. During `connect`, nodes also receive the
-  managed `~/.ssh/config`, so nodes can reach each other directly via
+  `~/.ssh/config.d/tunn.conf` (included from `~/.ssh/config`), so nodes can reach each other directly via
   `<node>.tunn`.
 
 Remote commands run as the OS user running the tunn daemon, regardless of the

@@ -67,8 +67,8 @@ The reasons to use `tunn.sh` are:
 
 ## How It Works
 
-`tunn dial` runs as an OpenSSH `ProxyCommand` behind a managed `~/.ssh/config`
-block. On connect, it exchanges candidates over signaling, starts on the
+`tunn dial` runs as an OpenSSH `ProxyCommand` behind `~/.ssh/config.d/tunn.conf`
+(included from `~/.ssh/config`). On connect, it exchanges candidates over signaling, starts on the
 fastest reachable path, and upgrades transports in place without dropping SSH
 bytes. If outbound `:22` is blocked, signaling and relay traffic fall back to
 SSH over WebSocket on `:443`.

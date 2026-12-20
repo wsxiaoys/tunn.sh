@@ -153,7 +153,7 @@ func TestSetupModelViewClaudeNote(t *testing.T) {
 		"Set up on this machine",
 		"[✓]",
 		"ssh config",
-		"~/.ssh/config",
+		"~/.ssh/config.d/tunn.conf",
 		"agent skill",
 		"~/.agents/skills/tunn (+ ~/.claude)",
 		"auto update",
@@ -455,7 +455,7 @@ func TestSetupPreviewSSHConfigContent(t *testing.T) {
 	view := m.View().Content
 	for _, want := range []string{
 		"ssh config",
-		"~/.ssh/config",
+		"~/.ssh/config.d/tunn.conf",
 		sshconfig.BlockStart,
 		"Host relay.example.com",
 		"Port",

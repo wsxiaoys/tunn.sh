@@ -36,7 +36,8 @@ Reply to the agent once the key is added.
 - **HTTPS `:443` transport (`TUNN_SSH_443=always`):** cloud sandboxes commonly
   block outbound TCP `:22` and route traffic through an HTTP/HTTPS proxy.
   `install.sh` fetches the `tunn` client over HTTPS, persists
-  `TUNN_SSH_443=always`, writes the managed `~/.ssh/config` block, and installs
+  `TUNN_SSH_443=always`, writes `~/.ssh/config.d/tunn.conf` (included from
+  `~/.ssh/config`), and installs
   the built-in `tunn` agent skill. Subsequent SSH connections tunnel over
   `:443` WebSocket (honoring `HTTPS_PROXY` / `HTTP_PROXY`) while keeping the
   inner SSH session end-to-end encrypted.
