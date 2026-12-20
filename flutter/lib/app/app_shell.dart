@@ -259,9 +259,9 @@ class AppShellDeps {
   /// Extension); defaults to [PlatformShareHandoffService].
   final ShareHandoffService? shareHandoffService;
 
-  /// The relay's pinned `authorized_keys` line passed to the embedded engine,
-  /// or `""` to accept any — the same trust the room refresh
-  /// (`NativeRoomClient`) and terminal dials use.
+  /// Optional override for the relay's pinned `authorized_keys` line (primarily
+  /// for tests and demos). When empty (the production default), coordinators
+  /// read the live `roomController.relay.hostKey` synchronously.
   final String relayHostKey;
 
   /// Injectable clock for Inbox relative timestamps (for tests).
@@ -557,6 +557,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void didUpdateWidget(covariant AppShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     var resyncWatch = false;
+    var resyncSocks = false;
     var deferAlertSync = false;
     var deferOverlayRebuild = false;
 
@@ -582,7 +583,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           _syncBrowserNodes();
         }
       });
-      _socksSyncCoordinator.sync();
+      resyncSocks = true;
     }
 
     _socksSyncCoordinator.update(
@@ -641,7 +642,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           _syncBlockedTargets();
         }
       });
-      _socksSyncCoordinator.sync();
+      resyncSocks = true;
       deferAlertSync = true;
       resyncWatch = true;
     }
@@ -711,8 +712,19 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         oldWidget.deps.relayHostKey != widget.deps.relayHostKey) {
       resyncWatch = true;
     }
+    if (oldWidget.deps.socksProxy != widget.deps.socksProxy ||
+        oldWidget.deps.relayHostKey != widget.deps.relayHostKey) {
+      resyncSocks = true;
+    }
     if (resyncWatch) {
       _watchCoordinator.sync();
+    }
+    if (resyncSocks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _socksSyncCoordinator.sync();
+        }
+      });
     }
   }
 

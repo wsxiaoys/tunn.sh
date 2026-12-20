@@ -71,10 +71,15 @@ class _FakeSocksProxy implements BrowserSocksProxy {
 
   final List<String> exitUpdates = <String>[];
   final List<String> exitRouteUpdates = <String>[];
+  Object? setExitError;
 
   @override
   Future<String> setExitAsync(String nodeName) async {
     exitUpdates.add(nodeName);
+    final error = setExitError;
+    if (error != null) {
+      throw error;
+    }
     return nodeName.isEmpty ? 'idle' : 'direct-wan';
   }
 
@@ -747,6 +752,237 @@ void main() {
       expect(proxy2.lastRelay, 'relay-a.example');
       expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:41001');
       expect(browserWorkspace.endpoint?.addr, '127.0.0.1:41001');
+    },
+  );
+
+  test(
+    'sync re-applies active SOCKS exit node on host-key restart and clears on re-apply failure',
+    () async {
+      final roomController = RoomController(
+        InMemoryRoomRepository(
+          paired: true,
+          relay: const RelayConfig(
+            host: 'relay-a.example',
+            hostKey: 'ssh-ed25519 KEY1',
+          ),
+        ),
+        FakeRoomClient(
+          info: const RoomInfo(
+            room: 'r1',
+            self: 'me',
+            nodes: [
+              RoomNode(
+                name: 'tokyo',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 TOKYO',
+              ),
+            ],
+          ),
+        ),
+      );
+      addTearDown(roomController.dispose);
+      await roomController.init();
+
+      final proxy = _FakeSocksProxy();
+      late final SocksSyncCoordinator coordinator;
+      final browserWorkspace = BrowserWorkspaceController(
+        startProxy: () => coordinator.ensureProxy(),
+        socksProxy: proxy,
+        createDriver: FakeBrowserWebViewDriver.new,
+      );
+      addTearDown(browserWorkspace.dispose);
+      coordinator = SocksSyncCoordinator(
+        roomController: roomController,
+        browserWorkspace: browserWorkspace,
+        socksProxy: proxy,
+      );
+      addTearDown(coordinator.dispose);
+
+      browserWorkspace.updateNodes(roomController.room!.nodes);
+      await browserWorkspace.ensureProxy();
+      final selectErr = await browserWorkspace.selectExitNode('tokyo');
+      expect(selectErr, isNull);
+      expect(browserWorkspace.exitNodeName, 'tokyo');
+      expect(browserWorkspace.exitStatus, BrowserExitStatus.directWan);
+      expect(proxy.exitUpdates, ['tokyo']);
+
+      // Same relay & identity, host-key cleared -> restarts proxy and re-applies exit.
+      await roomController.clearRelayHostKey();
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(proxy.stopCalls, 1);
+      expect(proxy.startCalls, 2);
+      expect(proxy.exitUpdates, ['tokyo', 'tokyo']);
+      expect(browserWorkspace.exitNodeName, 'tokyo');
+      expect(browserWorkspace.exitStatus, BrowserExitStatus.directWan);
+
+      // If re-apply fails on restart, exit state clears to Off so re-tapping
+      // the same node works instead of being a no-op.
+      proxy.setExitError = const AppFailure('exit dial failed');
+      await roomController.setRelay(
+        const RelayConfig(
+          host: 'relay-a.example',
+          hostKey: 'ssh-ed25519 KEY2',
+        ),
+      );
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(proxy.stopCalls, 2);
+      expect(proxy.startCalls, 3);
+      expect(proxy.exitUpdates, ['tokyo', 'tokyo', 'tokyo']);
+      expect(browserWorkspace.exitNodeName, isNull);
+      expect(browserWorkspace.exitStatus, BrowserExitStatus.off);
+
+      // Re-tapping the same node now reconnects cleanly.
+      proxy.setExitError = null;
+      final retryErr = await browserWorkspace.selectExitNode('tokyo');
+      expect(retryErr, isNull);
+      expect(proxy.exitUpdates, ['tokyo', 'tokyo', 'tokyo', 'tokyo']);
+      expect(browserWorkspace.exitNodeName, 'tokyo');
+      expect(browserWorkspace.exitStatus, BrowserExitStatus.directWan);
+    },
+  );
+
+  test(
+    'sync clears active SOCKS exit node on relay change so re-tapping same node works',
+    () async {
+      final roomController = RoomController(
+        InMemoryRoomRepository(
+          paired: true,
+          relay: const RelayConfig(host: 'relay-a.example'),
+        ),
+        FakeRoomClient(
+          info: const RoomInfo(
+            room: 'r1',
+            self: 'me',
+            nodes: [
+              RoomNode(
+                name: 'tokyo',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 TOKYO',
+              ),
+            ],
+          ),
+        ),
+      );
+      addTearDown(roomController.dispose);
+      await roomController.init();
+
+      final proxy = _FakeSocksProxy();
+      late final SocksSyncCoordinator coordinator;
+      final browserWorkspace = BrowserWorkspaceController(
+        startProxy: () => coordinator.ensureProxy(),
+        socksProxy: proxy,
+        createDriver: FakeBrowserWebViewDriver.new,
+      );
+      addTearDown(browserWorkspace.dispose);
+      coordinator = SocksSyncCoordinator(
+        roomController: roomController,
+        browserWorkspace: browserWorkspace,
+        socksProxy: proxy,
+      );
+      addTearDown(coordinator.dispose);
+
+      browserWorkspace.updateNodes(roomController.room!.nodes);
+      await browserWorkspace.ensureProxy();
+      await browserWorkspace.selectExitNode('tokyo');
+      expect(browserWorkspace.exitNodeName, 'tokyo');
+      expect(browserWorkspace.exitStatus, BrowserExitStatus.directWan);
+      expect(proxy.exitUpdates, ['tokyo']);
+
+      // Switching relay restarts the proxy and clears the old exit selection
+      // without dialing the old node on the new relay.
+      await roomController.setRelay(
+        const RelayConfig(host: 'relay-b.example', port: 2222),
+      );
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(proxy.stopCalls, 1);
+      expect(proxy.startCalls, 2);
+      expect(proxy.exitUpdates, ['tokyo']);
+      expect(browserWorkspace.exitNodeName, isNull);
+      expect(browserWorkspace.exitStatus, BrowserExitStatus.off);
+
+      // Re-tapping 'tokyo' on the new relay is not a no-op and dials setExitAsync.
+      final retryErr = await browserWorkspace.selectExitNode('tokyo');
+      expect(retryErr, isNull);
+      expect(proxy.exitUpdates, ['tokyo', 'tokyo']);
+      expect(browserWorkspace.exitNodeName, 'tokyo');
+      expect(browserWorkspace.exitStatus, BrowserExitStatus.directWan);
+    },
+  );
+
+  test(
+    'sync clears active SOCKS exit node when proxy restart fails',
+    () async {
+      final roomController = RoomController(
+        InMemoryRoomRepository(
+          paired: true,
+          relay: const RelayConfig(
+            host: 'relay-a.example',
+            hostKey: 'ssh-ed25519 KEY1',
+          ),
+        ),
+        FakeRoomClient(
+          info: const RoomInfo(
+            room: 'r1',
+            self: 'me',
+            nodes: [
+              RoomNode(
+                name: 'tokyo',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 TOKYO',
+              ),
+            ],
+          ),
+        ),
+      );
+      addTearDown(roomController.dispose);
+      await roomController.init();
+
+      final proxy = _FakeSocksProxy();
+      late final SocksSyncCoordinator coordinator;
+      final browserWorkspace = BrowserWorkspaceController(
+        startProxy: () => coordinator.ensureProxy(),
+        socksProxy: proxy,
+        createDriver: FakeBrowserWebViewDriver.new,
+      );
+      addTearDown(browserWorkspace.dispose);
+      coordinator = SocksSyncCoordinator(
+        roomController: roomController,
+        browserWorkspace: browserWorkspace,
+        socksProxy: proxy,
+      );
+      addTearDown(coordinator.dispose);
+
+      browserWorkspace.updateNodes(roomController.room!.nodes);
+      await browserWorkspace.ensureProxy();
+      await browserWorkspace.selectExitNode('tokyo');
+      expect(browserWorkspace.exitNodeName, 'tokyo');
+      expect(browserWorkspace.exitStatus, BrowserExitStatus.directWan);
+
+      // Fail the restart.
+      proxy.startError = const AppFailure('restart failed');
+      await roomController.clearRelayHostKey();
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(proxy.isRunning, isFalse);
+      expect(browserWorkspace.status, BrowserProxyStatus.idle);
+      expect(browserWorkspace.exitNodeName, isNull);
+      expect(browserWorkspace.exitStatus, BrowserExitStatus.off);
+
+      // Clearing the error and re-tapping 'tokyo' restarts the proxy on demand
+      // and reconnects the exit node.
+      proxy.startError = null;
+      final retryErr = await browserWorkspace.selectExitNode('tokyo');
+      expect(retryErr, isNull);
+      expect(proxy.isRunning, isTrue);
+      expect(browserWorkspace.exitNodeName, 'tokyo');
+      expect(browserWorkspace.exitStatus, BrowserExitStatus.directWan);
     },
   );
 }
