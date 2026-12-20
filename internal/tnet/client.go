@@ -87,6 +87,7 @@ type Client struct {
 	resolver      func() *net.Resolver
 
 	pool      *relayssh.RelayPool
+	cache     link.CacheStore
 	dialer    *exitdial.Dialer
 	nodePool  *exitdial.NodePool
 	logWriter *logfWriter
@@ -100,10 +101,12 @@ type Client struct {
 	mu     sync.RWMutex
 	closed bool
 	status Status
+	nodes  []Node
 
 	// Unexported test seams; production defaults are wired in Open.
 	roomInfoFn  func(ctx context.Context, cfg relayssh.RelayClientConfig) ([]byte, string, error)
 	roomWatchFn func(ctx context.Context, cfg relayssh.RelayClientConfig, onLine func([]byte)) error
+	nodeDialer  exitdial.NodeDialer
 	dialExitFn  func(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
 	nowFn       func() time.Time
 }
@@ -194,6 +197,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		socketControl: cfg.SocketControl,
 		resolver:      resolverFn,
 		pool:          pool,
+		cache:         cache,
 		dialer:        dialer,
 		nodePool:      nodePool,
 		logWriter:     lw,
@@ -206,6 +210,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		},
 		roomInfoFn:  relayssh.RoomInfoWithHostKey,
 		roomWatchFn: relayssh.RoomWatch,
+		nodeDialer:  dialer,
 		dialExitFn:  dialer.DialExit,
 		nowFn:       time.Now,
 	}
@@ -313,6 +318,7 @@ func (c *Client) SetNodes(nodes []Node) {
 		return
 	}
 	c.nodePool.UpdateNodes(entries)
+	c.nodes = slices.Clone(nodes)
 	c.status.NodeCount = len(nodes)
 	c.mu.Unlock()
 }
@@ -402,6 +408,7 @@ func (c *Client) applyRoomInfo(payload roomInfoPayload, observedHostKey string) 
 		return
 	}
 	c.nodePool.UpdateNodes(entries)
+	c.nodes = slices.Clone(payload.Nodes)
 	if payload.Room != "" {
 		c.status.Room = payload.Room
 	}

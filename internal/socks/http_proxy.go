@@ -60,7 +60,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 		return
 	}
 	defer func() { _ = req.Body.Close() }()
-	if !s.checkHTTPProxyAuth(req.Header.Get("Proxy-Authorization")) {
+	if !s.noAuth && !s.checkHTTPProxyAuth(req.Header.Get("Proxy-Authorization")) {
 		_, _ = io.WriteString(c,
 			"HTTP/1.1 407 Proxy Authentication Required\r\n"+
 				"Proxy-Authenticate: Basic realm=\"tunn.sh\"\r\n"+
