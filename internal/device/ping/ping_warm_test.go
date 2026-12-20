@@ -59,6 +59,27 @@ func (t *blockingPunchTransport) Relay(context.Context, link.RelayReq) (link.Rel
 	return link.RelayResp{Error: "no relay"}, nil
 }
 
+func waitAtomicPos(t *testing.T, v *atomic.Int32, desc string) {
+	t.Helper()
+	if v.Load() > 0 {
+		return
+	}
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if v.Load() > 0 {
+				return
+			}
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+	}
+}
+
 func newCountedLiveDiag(detail string, closed *atomic.Int32) *liveDiag {
 	return &liveDiag{
 		cand: detail,
@@ -372,10 +393,7 @@ func TestRouteWANWarmRaceClosesLoserBothOrders(t *testing.T) {
 
 		// Now release the late warm result after routeWAN has already returned.
 		close(releaseWarm)
-		deadline := time.Now().Add(2 * time.Second)
-		for warmClosed.Load() == 0 && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
-		}
+		waitAtomicPos(t, &warmClosed, "late warm liveDiag close")
 		if got := warmClosed.Load(); got != 1 {
 			t.Fatalf("late warm liveDiag close count = %d; want 1", got)
 		}
@@ -424,10 +442,7 @@ func TestRouteWANWarmRaceClosesLoserBothOrders(t *testing.T) {
 
 		// Release the late cold dial after routeWAN has returned.
 		close(releaseCold)
-		deadline := time.Now().Add(2 * time.Second)
-		for coldClosed.Load() == 0 && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
-		}
+		waitAtomicPos(t, &coldClosed, "late cold liveDiag close")
 		if got := coldClosed.Load(); got != 1 {
 			t.Fatalf("late cold liveDiag close count = %d; want 1", got)
 		}

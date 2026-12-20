@@ -70,14 +70,39 @@ func (stubNodeDialer) Dial(context.Context, string, ssh.PublicKey) (*ssh.Client,
 }
 
 type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	notify chan struct{}
+}
+
+func newSyncBuffer() *syncBuffer {
+	return &syncBuffer{notify: make(chan struct{}, 1)}
 }
 
 func (b *syncBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
+	n, err := b.buf.Write(p)
+	b.mu.Unlock()
+	if b.notify != nil {
+		select {
+		case b.notify <- struct{}{}:
+		default:
+		}
+	}
+	return n, err
+}
+
+func (b *syncBuffer) waitMemLines(t *testing.T, want int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for len(memLogLines(b.String())) < want {
+		select {
+		case <-b.notify:
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for %d mem log line(s); log:\n%s", want, b.String())
+		}
+	}
 }
 
 func (b *syncBuffer) String() string {
@@ -101,7 +126,7 @@ func memLogLines(raw string) []string {
 }
 
 func TestSessionPeriodicAndCloseMemLog(t *testing.T) {
-	logBuf := &syncBuffer{}
+	logBuf := newSyncBuffer()
 	sess, err := Start(Config{
 		Device:         newMockDevice(),
 		MTU:            1360,
@@ -121,14 +146,7 @@ func TestSessionPeriodicAndCloseMemLog(t *testing.T) {
 	}
 
 	// Wait for at least one periodic mem log line.
-	deadline := time.Now().Add(2 * time.Second)
-	for len(memLogLines(logBuf.String())) == 0 {
-		if time.Now().After(deadline) {
-			sess.Close()
-			t.Fatalf("timed out waiting for periodic mem log; log:\n%s", logBuf.String())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	logBuf.waitMemLines(t, 1, 2*time.Second)
 
 	beforeClose := len(memLogLines(logBuf.String()))
 	sess.Close()
@@ -151,16 +169,17 @@ func TestSessionPeriodicAndCloseMemLog(t *testing.T) {
 		}
 	}
 
-	// Verify no further lines are emitted after Close.
+	// memLogDone is already closed above, so the periodic ticker goroutine has
+	// exited; a second Close is a no-op and emits no additional lines.
 	countAtClose := len(afterCloseLines)
-	time.Sleep(60 * time.Millisecond)
+	sess.Close()
 	if got := len(memLogLines(logBuf.String())); got != countAtClose {
 		t.Fatalf("mem log lines continued after Close(): atClose=%d later=%d", countAtClose, got)
 	}
 }
 
 func TestSessionDisabledPeriodicMemLogStillLogsOnClose(t *testing.T) {
-	logBuf := &syncBuffer{}
+	logBuf := newSyncBuffer()
 	sess, err := Start(Config{
 		Device:         newMockDevice(),
 		MTU:            1360,
@@ -182,8 +201,6 @@ func TestSessionDisabledPeriodicMemLogStillLogsOnClose(t *testing.T) {
 	if sess.memLogDone != nil {
 		t.Fatal("expected no periodic memLog goroutine when MemLogInterval < 0")
 	}
-
-	time.Sleep(40 * time.Millisecond)
 	if lines := memLogLines(logBuf.String()); len(lines) != 0 {
 		t.Fatalf("expected 0 periodic mem log lines before Close, got %d: %v", len(lines), lines)
 	}
@@ -200,11 +217,38 @@ func TestSessionDisabledPeriodicMemLogStillLogsOnClose(t *testing.T) {
 
 type toggleLogWriter struct {
 	enabled atomic.Bool
-	buf     syncBuffer
+	checks  atomic.Int32
+	checked chan struct{}
+	buf     *syncBuffer
+}
+
+func newToggleLogWriter() *toggleLogWriter {
+	return &toggleLogWriter{
+		checked: make(chan struct{}, 1),
+		buf:     newSyncBuffer(),
+	}
 }
 
 func (w *toggleLogWriter) Enabled() bool {
+	w.checks.Add(1)
+	select {
+	case w.checked <- struct{}{}:
+	default:
+	}
 	return w.enabled.Load()
+}
+
+func (w *toggleLogWriter) waitChecks(t *testing.T, want int32, timeout time.Duration) {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for w.checks.Load() < want {
+		select {
+		case <-w.checked:
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for %d Enabled() checks, got %d", want, w.checks.Load())
+		}
+	}
 }
 
 func (w *toggleLogWriter) Write(p []byte) (int, error) {
@@ -213,7 +257,7 @@ func (w *toggleLogWriter) Write(p []byte) (int, error) {
 
 func TestSessionMemLogRespectsEnabledWriter(t *testing.T) {
 	// 1. Disabled for entire lifetime: no periodic or Close watermark logs.
-	disabledLog := &toggleLogWriter{}
+	disabledLog := newToggleLogWriter()
 	sess1, err := Start(Config{
 		Device:         newMockDevice(),
 		MTU:            1360,
@@ -231,14 +275,16 @@ func TestSessionMemLogRespectsEnabledWriter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start(disabled): %v", err)
 	}
-	time.Sleep(60 * time.Millisecond)
+	// Wait for at least 2 periodic ticks after Start() before closing.
+	startChecks := disabledLog.checks.Load()
+	disabledLog.waitChecks(t, startChecks+2, 2*time.Second)
 	sess1.Close()
 	if got := memLogLines(disabledLog.buf.String()); len(got) != 0 {
 		t.Fatalf("expected 0 mem log lines while disabled, got %d: %v", len(got), got)
 	}
 
 	// 2. Starts disabled, then enabled dynamically: emits periodic and Close watermarks.
-	toggleLog := &toggleLogWriter{}
+	toggleLog := newToggleLogWriter()
 	sess2, err := Start(Config{
 		Device:         newMockDevice(),
 		MTU:            1360,
@@ -256,21 +302,16 @@ func TestSessionMemLogRespectsEnabledWriter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start(toggle): %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	defer sess2.Close()
+	// Wait for at least 2 periodic ticks while disabled.
+	toggleStartChecks := toggleLog.checks.Load()
+	toggleLog.waitChecks(t, toggleStartChecks+2, 2*time.Second)
 	if got := memLogLines(toggleLog.buf.String()); len(got) != 0 {
-		sess2.Close()
 		t.Fatalf("expected 0 mem log lines before enabling, got %d: %v", len(got), got)
 	}
 
 	toggleLog.enabled.Store(true)
-	deadline := time.Now().Add(2 * time.Second)
-	for len(memLogLines(toggleLog.buf.String())) == 0 {
-		if time.Now().After(deadline) {
-			sess2.Close()
-			t.Fatalf("timed out waiting for mem log after enabling; log:\n%s", toggleLog.buf.String())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	toggleLog.buf.waitMemLines(t, 1, 2*time.Second)
 	beforeClose := len(memLogLines(toggleLog.buf.String()))
 	sess2.Close()
 	afterClose := memLogLines(toggleLog.buf.String())

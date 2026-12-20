@@ -119,16 +119,20 @@ func (h *pushSSHHarness) sendAndSyncCounts(sendCounts func(string, *proto.AgentC
 		Error:   int(counts.Error),
 		Done:    int(counts.Done),
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
 	for {
 		got, reported := h.s.Mesh.RoomAgentCounts(h.room.ID)
 		if reported && got == want && h.liveObs.schedules.Load() > schedBefore {
 			break
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
 			h.t.Fatalf("timed out waiting for room counts %+v (last=%+v reported=%v schedules=%d>%d)", want, got, reported, h.liveObs.schedules.Load(), schedBefore)
 		}
-		time.Sleep(time.Millisecond)
 	}
 	h.s.LivePush.Sync(h.room.ID)
 }

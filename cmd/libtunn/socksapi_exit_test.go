@@ -157,15 +157,22 @@ func TestSocksStartWiresDebugLog(t *testing.T) {
 	_ = conn.Close()
 
 	logPath := filepath.Join(dir, "debug.log")
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
 	var content string
-	for time.Now().Before(deadline) {
+	for {
 		b, readErr := os.ReadFile(logPath)
 		if readErr == nil && strings.Contains(string(b), "[socks]") && strings.Contains(string(b), "socks: handshake") {
 			content = string(b)
 			break
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatalf("debug.log did not receive socks diagnostics; got:\n%s", string(b))
+		}
 	}
 	if !strings.Contains(content, "[socks]") || !strings.Contains(content, "socks: handshake") {
 		t.Fatalf("debug.log did not receive socks diagnostics; got:\n%s", content)

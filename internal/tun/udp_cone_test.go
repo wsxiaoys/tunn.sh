@@ -613,16 +613,9 @@ func TestDirectUDPConeNATIdleTimeoutRefreshAndReap(t *testing.T) {
 	}
 
 	// Now go idle and verify reclamation.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if h.engine.Stats().ActiveUDP == 0 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if got := h.engine.Stats().ActiveUDP; got != 0 {
-		t.Fatalf("ActiveUDP after idle = %d, want 0", got)
-	}
+	eventually(t, 2*time.Second, "ActiveUDP == 0 after idle", func() bool {
+		return h.engine.Stats().ActiveUDP == 0
+	})
 }
 
 func TestExitUDPUnsolicitedPeerSamePortAfterFakeIPBound(t *testing.T) {
@@ -733,16 +726,9 @@ func TestExitUDPConeNATIdleTimeoutRefreshAndReap(t *testing.T) {
 		t.Fatalf("Stats during keepalive = %+v, want ActiveUDP=1 TotalUDP=1", st)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if h.engine.Stats().ActiveUDP == 0 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if got := h.engine.Stats().ActiveUDP; got != 0 {
-		t.Fatalf("ActiveUDP after exit idle = %d, want 0", got)
-	}
+	eventually(t, 2*time.Second, "ActiveUDP == 0 after exit idle", func() bool {
+		return h.engine.Stats().ActiveUDP == 0
+	})
 }
 
 func TestUDPZeroLengthPayload(t *testing.T) {

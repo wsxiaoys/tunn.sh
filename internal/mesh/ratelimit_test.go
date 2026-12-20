@@ -105,12 +105,16 @@ func TestShapedStreamSliceBoundedByBurst(t *testing.T) {
 // WaitN has reserved tokens and is blocked waiting for refill).
 func waitLimiterTokens(t *testing.T, lim *rate.Limiter, below float64) {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
 	for lim.Tokens() >= below {
-		if time.Now().After(deadline) {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
 			t.Fatalf("limiter tokens = %.1f; did not drop below %.1f", lim.Tokens(), below)
 		}
-		time.Sleep(time.Millisecond)
 	}
 }
 

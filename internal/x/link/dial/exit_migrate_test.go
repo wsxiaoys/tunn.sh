@@ -681,13 +681,9 @@ func TestExitConnPortHopRejectAndFailKeepAliveWithBudgetAndCooldown(t *testing.T
 
 	// Wait a few ticks while inside cooldown and verify no second socket is bound.
 	ticksAtReject := stats.ticks.Load()
-	deadline := time.Now().Add(2 * time.Second)
-	for stats.ticks.Load() < ticksAtReject+5 {
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for post-reject ticks during cooldown")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	eventually(t, 2*time.Second, "post-reject ticks during cooldown", func() bool {
+		return stats.ticks.Load() >= ticksAtReject+5
+	})
 	if pool.count() != 2 {
 		t.Fatalf("sockets during cooldown = %d, want 2 (initial + rejected #1)", pool.count())
 	}
@@ -703,30 +699,21 @@ func TestExitConnPortHopRejectAndFailKeepAliveWithBudgetAndCooldown(t *testing.T
 		t.Fatal("timed out waiting for second port-hop attempt after cooldown")
 	}
 
-	// Wait for the 150ms probe timeout on socket #2 to finish and a few more ticks to pass.
-	deadline = time.Now().Add(3 * time.Second)
-	for {
-		// Once attempt #2 finishes, ticks resume advancing; advance clock past cooldown
-		// to also verify PortHopMaxHops=2 prevents any attempt #3.
-		if pool.count() == 3 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("expected pool.count()==3, got %d", pool.count())
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	// Wait until ticks advance past probe timeout completion, then advance clock again.
-	time.Sleep(250 * time.Millisecond)
+	// Wait for socket #2 to be recorded in the pool, then wait until stats.ticks
+	// resumes advancing (which only happens once the synchronous 150ms probe timeout
+	// completes and the monitor loop returns to ticking).
+	eventually(t, 3*time.Second, "pool.count()==3", func() bool {
+		return pool.count() == 3
+	})
+	ticksDuringProbe := stats.ticks.Load()
+	eventually(t, 3*time.Second, "ticks resume after probe timeout", func() bool {
+		return stats.ticks.Load() >= ticksDuringProbe+2
+	})
 	clk.Advance(61 * time.Second)
 	ticksAfterBudget := stats.ticks.Load()
-	deadline = time.Now().Add(2 * time.Second)
-	for stats.ticks.Load() < ticksAfterBudget+5 {
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for ticks after budget exhaustion")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	eventually(t, 2*time.Second, "ticks after budget exhaustion", func() bool {
+		return stats.ticks.Load() >= ticksAfterBudget+5
+	})
 
 	if pool.count() != 3 {
 		t.Fatalf("sockets after PortHopMaxHops=2 = %d, want 3 (no 3rd hop)", pool.count())

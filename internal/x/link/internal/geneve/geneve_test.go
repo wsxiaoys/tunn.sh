@@ -173,15 +173,16 @@ func TestBinder3WayHandshakeAndLossRetry(t *testing.T) {
 		t.Fatalf("Bind(waitAck=false): %v", err)
 	}
 	// Background retry should still drive ansCount to >= 2 and receive BindAck.
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if ansCount.Load() >= 2 {
-			break
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for ansCount.Load() < 2 {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatalf("background BindAnswer retry did not fire: ansCount = %d", ansCount.Load())
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if ansCount.Load() < 2 {
-		t.Errorf("background BindAnswer retry did not fire: ansCount = %d", ansCount.Load())
 	}
 }
 

@@ -988,27 +988,16 @@ func TestMixedProxyExitSelfIPBypass(t *testing.T) {
 	// 5. Idle-reaping retains RemoteIP and still bypasses for the selected node.
 	// Wait for the previous proxied stream's defer to release activeStreams first
 	// so releaseStream does not overwrite lastActive after we advance the fake clock.
-	drainDeadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(drainDeadline) {
+	eventually(t, 2*time.Second, "activeStreams == 0", func() bool {
 		c.mu.Lock()
 		active := c.activeStreams
 		c.mu.Unlock()
-		if active == 0 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return active == 0
+	})
 	advance(16 * time.Minute)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if c.Status() == StatusIdle {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if c.Status() != StatusIdle {
-		t.Fatalf("status after idle reap = %q, want idle", c.Status())
-	}
+	eventually(t, 2*time.Second, "status idle after reap", func() bool {
+		return c.Status() == StatusIdle
+	})
 	resetCalls()
 	scReap, repReap := socks5Connect(t, proxyAddr, socks5CmdConnect, "93.184.216.34", 22)
 	if repReap != socks5RepSuccess {

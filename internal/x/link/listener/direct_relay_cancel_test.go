@@ -83,7 +83,13 @@ func TestBindRelayShutdownAbortsInFlight(t *testing.T) {
 		close(done)
 	}()
 
-	time.Sleep(25 * time.Millisecond)
+	// Wait until the first bind probe actually lands on bh, proving bindRelay is
+	// actively in-flight before closing dlB.
+	_ = bh.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var probeBuf [256]byte
+	if _, _, err := bh.ReadFrom(probeBuf[:]); err != nil {
+		t.Fatalf("blackhole never received bind probe: %v", err)
+	}
 	_ = dlB.Close()
 	select {
 	case <-done:

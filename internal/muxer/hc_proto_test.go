@@ -925,8 +925,14 @@ func TestHCStreamFocusBlurContextBounded(t *testing.T) {
 			_, err := s.Write([]byte("blocked-write"))
 			writeDone <- err
 		}()
-		// Wait briefly for Write to acquire writeMu and block on net.Pipe().
-		time.Sleep(15 * time.Millisecond)
+		// Wait until Write has acquired writeMu and is blocked on net.Pipe().
+		eventually(t, 2*time.Second, "Write holds writeMu", func() bool {
+			if s.conn.writeMu.TryLock() {
+				s.conn.writeMu.Unlock()
+				return false
+			}
+			return true
+		})
 
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()

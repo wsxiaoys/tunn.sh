@@ -311,9 +311,16 @@ func TestSSHLimitListenerGlobalCapAndIdempotentClose(t *testing.T) {
 	}()
 
 	// Wait for s4 to be rejected and closed.
-	deadline := time.Now().Add(2 * time.Second)
-	for s4.closed.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for s4.closed.Load() == 0 {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatalf("s4 should have been closed at global cap; closed = %d", s4.closed.Load())
+		}
 	}
 	if s4.closed.Load() != 1 {
 		t.Fatalf("s4 should have been closed at global cap; closed = %d", s4.closed.Load())

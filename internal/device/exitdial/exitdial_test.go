@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -392,69 +393,72 @@ func TestNodePoolConcurrentWaiterDoesNotRedialAfterEviction(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var dialCalls atomic.Int32
-			started := make(chan struct{}, 2)
-			d := funcDialer(func(ctx context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
-				dialCalls.Add(1)
-				started <- struct{}{}
-				<-ctx.Done()
-				return nil, nil, ctx.Err()
-			})
+			synctest.Test(t, func(t *testing.T) {
+				var dialCalls atomic.Int32
+				started := make(chan struct{}, 2)
+				d := funcDialer(func(ctx context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
+					dialCalls.Add(1)
+					started <- struct{}{}
+					<-ctx.Done()
+					return nil, nil, ctx.Err()
+				})
 
-			pool := NewNodePool(NodePoolConfig{
-				Dialer:      d,
-				DialTimeout: func() time.Duration { return 15 * time.Second },
-			})
-			pool.UpdateNodes([]NodeEntry{{Name: "laptop", HostKey: hk1}})
+				pool := NewNodePool(NodePoolConfig{
+					Dialer:      d,
+					DialTimeout: func() time.Duration { return 15 * time.Second },
+				})
+				pool.UpdateNodes([]NodeEntry{{Name: "laptop", HostKey: hk1}})
 
-			err1 := make(chan error, 1)
-			go func() {
-				_, err := pool.DialNode(context.Background(), "laptop", "80")
-				err1 <- err
-			}()
+				err1 := make(chan error, 1)
+				go func() {
+					_, err := pool.DialNode(context.Background(), "laptop", "80")
+					err1 <- err
+				}()
 
-			select {
-			case <-started:
-			case <-time.After(2 * time.Second):
-				t.Fatal("first dial did not start within 2s")
-			}
-
-			// Launch a second concurrent caller that parks on <-done.
-			err2 := make(chan error, 1)
-			go func() {
-				_, err := pool.DialNode(context.Background(), "laptop", "80")
-				err2 <- err
-			}()
-			time.Sleep(25 * time.Millisecond)
-
-			evictStart := time.Now()
-			tc.evict(pool)
-			if elapsed := time.Since(evictStart); elapsed > 500*time.Millisecond {
-				t.Fatalf("eviction blocked for %v, want <500ms", elapsed)
-			}
-
-			select {
-			case err := <-err1:
-				if !errors.Is(err, context.Canceled) {
-					t.Fatalf("first DialNode err = %v, want context.Canceled", err)
+				select {
+				case <-started:
+				case <-time.After(2 * time.Second):
+					t.Fatal("first dial did not start within 2s")
 				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("first DialNode did not unblock promptly")
-			}
 
-			select {
-			case err := <-err2:
-				var ne *NodeError
-				if !errors.As(err, &ne) || ne.Kind != NodeErrReplaced {
-					t.Fatalf("waiter DialNode err = %v, want *NodeError{Kind: NodeErrReplaced}", err)
+				// Launch a second concurrent caller that parks on <-done.
+				err2 := make(chan error, 1)
+				go func() {
+					_, err := pool.DialNode(context.Background(), "laptop", "80")
+					err2 <- err
+				}()
+				// Wait until the second caller is durably blocked on <-done.
+				synctest.Wait()
+
+				evictStart := time.Now()
+				tc.evict(pool)
+				if elapsed := time.Since(evictStart); elapsed > 500*time.Millisecond {
+					t.Fatalf("eviction blocked for %v, want <500ms", elapsed)
 				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("waiter DialNode did not unblock promptly")
-			}
 
-			if got := dialCalls.Load(); got != 1 {
-				t.Fatalf("Dial called %d times, want 1 (waiter must not redial tombstoned nodeState)", got)
-			}
+				select {
+				case err := <-err1:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("first DialNode err = %v, want context.Canceled", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("first DialNode did not unblock promptly")
+				}
+
+				select {
+				case err := <-err2:
+					var ne *NodeError
+					if !errors.As(err, &ne) || ne.Kind != NodeErrReplaced {
+						t.Fatalf("waiter DialNode err = %v, want *NodeError{Kind: NodeErrReplaced}", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("waiter DialNode did not unblock promptly")
+				}
+
+				if got := dialCalls.Load(); got != 1 {
+					t.Fatalf("Dial called %d times, want 1 (waiter must not redial tombstoned nodeState)", got)
+				}
+			})
 		})
 	}
 }
