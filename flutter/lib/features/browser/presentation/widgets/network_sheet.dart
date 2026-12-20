@@ -563,11 +563,15 @@ class _NetworkSheetState extends State<NetworkSheet> {
       padding: EdgeInsets.only(
         bottom: MediaQuery.viewInsetsOf(context).bottom,
       ),
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 180),
-        switchInCurve: Curves.easeOutCubic,
-        switchOutCurve: Curves.easeInCubic,
-        child: body,
+      child: AnimatedSize(
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOutCubic,
+        alignment: Alignment.topCenter,
+        child: Material(
+          key: ValueKey(_view),
+          type: MaterialType.transparency,
+          child: body,
+        ),
       ),
     );
   }
