@@ -151,9 +151,23 @@ func (m *Manager) forget(s *session) {
 	m.mu.Unlock()
 }
 
+// effectiveReapInterval returns the ticker cadence for reapLoop. It respects
+// m.cfg.ReapInterval while bounding it to a fraction of the effective pre-auth
+// grace window so unowned detached sessions leave m.sessions within the
+// pre-auth window even under ServerDefaults() (where ReapInterval is 1m).
+func (m *Manager) effectiveReapInterval() time.Duration {
+	interval := m.cfg.ReapInterval
+	if pre := min(m.cfg.GraceTTL, m.cfg.PreAuthGraceTTL); pre > 0 {
+		if cap := max(50*time.Millisecond, pre/4); cap < interval {
+			interval = cap
+		}
+	}
+	return interval
+}
+
 // reapLoop terminates detached sessions whose grace window has elapsed.
 func (m *Manager) reapLoop() {
-	t := time.NewTicker(m.cfg.ReapInterval)
+	t := time.NewTicker(m.effectiveReapInterval())
 	defer t.Stop()
 	for {
 		select {
@@ -165,7 +179,11 @@ func (m *Manager) reapLoop() {
 			m.mu.Lock()
 			for _, s := range m.sessions {
 				s.mu.Lock()
-				bad := !s.closed && !s.connected && !s.detachedAt.IsZero() && now.Sub(s.detachedAt) > m.cfg.GraceTTL
+				grace := m.cfg.GraceTTL
+				if s.owner == "" {
+					grace = min(m.cfg.GraceTTL, m.cfg.PreAuthGraceTTL)
+				}
+				bad := !s.closed && !s.connected && !s.detachedAt.IsZero() && now.Sub(s.detachedAt) > grace
 				s.mu.Unlock()
 				if bad {
 					expired = append(expired, s)
