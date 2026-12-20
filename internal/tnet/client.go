@@ -224,11 +224,20 @@ func (c *Client) directResolver() *net.Resolver {
 	return nil
 }
 
-func (c *Client) relayClientConfig(target string) relayssh.RelayClientConfig {
+// newRelayClient is an unexported package-level test seam for constructing a
+// link.RelayTransport from a RelayClientConfig.
+var newRelayClient = func(cfg relayssh.RelayClientConfig) link.RelayTransport {
+	return relayssh.NewRelayClient(cfg)
+}
+
+// relayClientConfig builds a RelayClientConfig targeting target on port (the
+// node's inner ssh port; "" means 22) over this client's scoped relay pool.
+func (c *Client) relayClientConfig(target, port string) relayssh.RelayClientConfig {
 	return relayssh.RelayClientConfig{
 		Relay:         c.relay,
 		User:          defaultSSHUser,
 		Target:        target,
+		Port:          port,
 		Signer:        c.signer,
 		HostKey:       c.hostKey,
 		HostKeyPin:    c.hostKeyPin,
@@ -296,7 +305,7 @@ func (c *Client) Nodes(ctx context.Context) ([]Node, error) {
 	defer stop()
 	defer cancel()
 
-	out, observedHostKey, err := c.roomInfoFn(reqCtx, c.relayClientConfig(""))
+	out, observedHostKey, err := c.roomInfoFn(reqCtx, c.relayClientConfig("", ""))
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +345,7 @@ func (c *Client) WatchNodes(ctx context.Context, fn func([]byte)) error {
 	defer stop()
 	defer cancel()
 
-	err := c.roomWatchFn(watchCtx, c.relayClientConfig(""), func(line []byte) {
+	err := c.roomWatchFn(watchCtx, c.relayClientConfig("", ""), func(line []byte) {
 		if payload, parseErr := parseRoomInfo(line); parseErr == nil {
 			c.applyRoomInfo(payload, "")
 		}
@@ -361,10 +370,11 @@ func (c *Client) Status() Status {
 	return st
 }
 
-// RelayTransport returns a link.RelayTransport targeting target that rides
-// this client's scoped relay pool.
-func (c *Client) RelayTransport(target string) link.RelayTransport {
-	return relayssh.NewRelayClient(c.relayClientConfig(target))
+// RelayTransport returns a link.RelayTransport targeting target on port (the
+// node's inner ssh port; "" means 22) that rides this client's scoped relay
+// pool.
+func (c *Client) RelayTransport(target, port string) link.RelayTransport {
+	return newRelayClient(c.relayClientConfig(target, port))
 }
 
 // RelayPool returns this client's private relay connection pool.

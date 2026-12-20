@@ -617,6 +617,74 @@ func TestDialStopIsNonBlockingAndAbortsData(t *testing.T) {
 	}
 }
 
+type stubRelayTransport struct {
+	link.RelayTransport
+}
+
+// TestDialStartRelayTransportPort verifies that dialStart forwards the raw
+// port argument to dialRelayTransport and places the returned transport into
+// bridge.Config.Transport.
+func TestDialStartRelayTransportPort(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
+	key, _ := testKeyPEM(t)
+
+	origStart := dialStartSession
+	origTransport := dialRelayTransport
+	t.Cleanup(func() {
+		dialStartSession = origStart
+		dialRelayTransport = origTransport
+	})
+
+	var (
+		gotClient *tnet.Client
+		gotTarget string
+		gotPort   string
+		sentinel  *stubRelayTransport
+		sess      *fakeDialSess
+	)
+	dialRelayTransport = func(c *tnet.Client, target, port string) link.RelayTransport {
+		gotClient = c
+		gotTarget = target
+		gotPort = port
+		return sentinel
+	}
+	dialStartSession = func(cfg bridge.Config) (dialSession, error) {
+		sess = &fakeDialSess{cfg: cfg}
+		return sess, nil
+	}
+
+	for _, wantPort := range []string{"2222", ""} {
+		gotClient, gotTarget, gotPort, sess = nil, "", "", nil
+		sentinel = &stubRelayTransport{}
+
+		reply := decodeReply(t, dialStart(
+			"127.0.0.1:2222", "gpu.tunn", wantPort, "tunn", key, "", "room-42",
+			nil, nil,
+		))
+		id := decodeDialID(t, reply)
+		dialStop(id)
+
+		if gotClient == nil {
+			t.Fatalf("port %q: dialRelayTransport received nil *tnet.Client", wantPort)
+		}
+		if gotTarget != "gpu.tunn" {
+			t.Fatalf("port %q: dialRelayTransport target = %q, want %q", wantPort, gotTarget, "gpu.tunn")
+		}
+		if gotPort != wantPort {
+			t.Fatalf("port %q: dialRelayTransport port = %q, want %q", wantPort, gotPort, wantPort)
+		}
+		if sess == nil {
+			t.Fatalf("port %q: dialStartSession was not called", wantPort)
+		}
+		if sess.cfg.Port != wantPort {
+			t.Fatalf("port %q: bridge.Config.Port = %q, want %q", wantPort, sess.cfg.Port, wantPort)
+		}
+		if sess.cfg.Transport != sentinel {
+			t.Fatalf("port %q: bridge.Config.Transport = %#v, want sentinel %p", wantPort, sess.cfg.Transport, sentinel)
+		}
+	}
+}
+
 // TestDialProbeSingleAndAll verifies dialProbe(id) targets one live session,
 // dialProbe(0) probes every live session, and unknown/closed/stopped sessions
 // are ignored safely.

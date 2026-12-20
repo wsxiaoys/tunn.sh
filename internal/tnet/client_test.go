@@ -21,6 +21,7 @@ import (
 	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/x/link"
 )
 
 func newEd25519Signer(t *testing.T) (ssh.Signer, string) {
@@ -453,8 +454,8 @@ func TestHTTPClientDefaults(t *testing.T) {
 	}
 }
 
+// Not parallel: swaps package-level newRelayClient seam.
 func TestRelayTransportAndNotifyNetworkChange(t *testing.T) {
-	t.Parallel()
 	signer, _ := newEd25519Signer(t)
 	c, err := Open(context.Background(), Config{Signer: signer})
 	if err != nil {
@@ -462,9 +463,34 @@ func TestRelayTransportAndNotifyNetworkChange(t *testing.T) {
 	}
 	defer c.Close()
 
-	if rt := c.RelayTransport("gpu.tunn"); rt == nil {
-		t.Fatal("expected non-nil RelayTransport")
+	orig := newRelayClient
+	t.Cleanup(func() { newRelayClient = orig })
+
+	var captured []relayssh.RelayClientConfig
+	newRelayClient = func(cfg relayssh.RelayClientConfig) link.RelayTransport {
+		captured = append(captured, cfg)
+		return orig(cfg)
 	}
+
+	if rt := c.RelayTransport("gpu.tunn", "2222"); rt == nil {
+		t.Fatal("expected non-nil RelayTransport for explicit port")
+	}
+	if rt := c.RelayTransport("gpu.tunn", ""); rt == nil {
+		t.Fatal("expected non-nil RelayTransport for empty port")
+	}
+
+	if len(captured) != 2 {
+		t.Fatalf("captured %d configs, want 2", len(captured))
+	}
+	if got := captured[0]; got.Target != "gpu.tunn" || got.Port != "2222" || got.Pool != c.RelayPool() || got.User != "tunn" {
+		t.Fatalf("captured[0] = {Target:%q Port:%q Pool:%p User:%q}, want {Target:%q Port:%q Pool:%p User:%q}",
+			got.Target, got.Port, got.Pool, got.User, "gpu.tunn", "2222", c.RelayPool(), "tunn")
+	}
+	if got := captured[1]; got.Target != "gpu.tunn" || got.Port != "" || got.Pool != c.RelayPool() || got.User != "tunn" {
+		t.Fatalf("captured[1] = {Target:%q Port:%q Pool:%p User:%q}, want {Target:%q Port:%q Pool:%p User:%q}",
+			got.Target, got.Port, got.Pool, got.User, "gpu.tunn", "", c.RelayPool(), "tunn")
+	}
+
 	// Should not panic on empty pools.
 	c.NotifyNetworkChange()
 }
