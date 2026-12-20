@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -599,4 +600,165 @@ func TestReattachCompletesInOneRTT(t *testing.T) {
 			t.Fatalf("reattach took %s, want < 150ms (~1 RTT = %s)", elapsed, 2*oneWay)
 		}
 	})
+}
+
+func TestInvalidFromCodeFullAndCodeBusy(t *testing.T) {
+	t.Parallel()
+
+	fullErr := invalidFrom([]byte{codeFull})
+	if !errors.Is(fullErr, ErrSessionTableFull) {
+		t.Fatalf("invalidFrom(codeFull) = %v, want ErrSessionTableFull", fullErr)
+	}
+	if errors.Is(fullErr, ErrInvalidSession) {
+		t.Fatalf("invalidFrom(codeFull) must not match ErrInvalidSession")
+	}
+	if errors.Is(fullErr, errBusyServer) {
+		t.Fatalf("invalidFrom(codeFull) must not match errBusyServer")
+	}
+	if !strings.Contains(strings.ToLower(fullErr.Error()), "session table") {
+		t.Fatalf("ErrSessionTableFull message = %q, want it to name the session table", fullErr.Error())
+	}
+	if !isFatal(fullErr) {
+		t.Fatalf("isFatal(ErrSessionTableFull) = false, want true")
+	}
+
+	busyErr := invalidFrom([]byte{codeBusy})
+	if !errors.Is(busyErr, errBusyServer) {
+		t.Fatalf("invalidFrom(codeBusy) = %v, want errBusyServer", busyErr)
+	}
+	if errors.Is(busyErr, ErrSessionTableFull) || errors.Is(busyErr, ErrInvalidSession) {
+		t.Fatalf("invalidFrom(codeBusy) = %v, must be distinct from fatal errors", busyErr)
+	}
+	if isFatal(busyErr) {
+		t.Fatalf("isFatal(errBusyServer) = true, want false (transient)")
+	}
+}
+
+func TestClientRunFailsFastOnCodeFull(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	dial := func() (net.Conn, error) {
+		attempts.Add(1)
+		cConn, sConn := net.Pipe()
+		go func() {
+			defer sConn.Close()
+			if err := readMagic(sConn); err != nil {
+				return
+			}
+			if _, _, err := readFrame(sConn); err != nil {
+				return
+			}
+			_ = writeFrame(sConn, frameInvalid, []byte{codeFull})
+		}()
+		return cConn, nil
+	}
+
+	cfg := ClientDefaults()
+	cfg.GraceTTL = 30 * time.Second
+	cfg.Backoff = []time.Duration{5 * time.Millisecond}
+
+	cl, err := NewClient(dial, cfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	runErr := cl.Run(ctx)
+	if !errors.Is(runErr, ErrSessionTableFull) {
+		t.Fatalf("Client.Run = %v, want ErrSessionTableFull", runErr)
+	}
+	if errors.Is(runErr, ErrInvalidSession) || errors.Is(runErr, errBusyServer) {
+		t.Fatalf("Client.Run = %v, must not match ErrInvalidSession or errBusyServer", runErr)
+	}
+	if !strings.Contains(strings.ToLower(runErr.Error()), "session table") {
+		t.Fatalf("Client.Run error = %q, want message naming the session table", runErr.Error())
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("dial attempts = %d, want 1 (must fail fast without retrying)", got)
+	}
+	if got := cl.LastDropErr(); !errors.Is(got, ErrSessionTableFull) {
+		t.Fatalf("LastDropErr() = %v, want ErrSessionTableFull", got)
+	}
+}
+
+func TestClientRunRetriesCodeBusyAndRecordsDropReason(t *testing.T) {
+	t.Parallel()
+
+	cfg := ClientDefaults()
+	cfg.GraceTTL = 5 * time.Second
+	cfg.Backoff = []time.Duration{5 * time.Millisecond}
+
+	m := NewManager(ServerDefaults())
+	defer m.Close()
+	go func() {
+		for {
+			vc, err := m.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(vc)
+		}
+	}()
+
+	var (
+		attempts     atomic.Int32
+		cl           *Client
+		secondDropCh = make(chan error, 1)
+	)
+	dial := func() (net.Conn, error) {
+		n := attempts.Add(1)
+		cConn, sConn := net.Pipe()
+		if n == 1 {
+			go func() {
+				defer sConn.Close()
+				if err := readMagic(sConn); err != nil {
+					return
+				}
+				if _, _, err := readFrame(sConn); err != nil {
+					return
+				}
+				_ = writeFrame(sConn, frameInvalid, []byte{codeBusy})
+			}()
+			return cConn, nil
+		}
+		if n == 2 && cl != nil {
+			secondDropCh <- cl.LastDropErr()
+		}
+		go func() { _ = m.Serve(sConn) }()
+		return cConn, nil
+	}
+
+	var err error
+	cl, err = NewClient(dial, cfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- cl.Run(ctx) }()
+
+	select {
+	case dropErr := <-secondDropCh:
+		if !errors.Is(dropErr, errBusyServer) {
+			t.Fatalf("LastDropErr on retry after codeBusy = %v, want errBusyServer", dropErr)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for second dial attempt after transient codeBusy")
+	}
+	if _, err := cl.Conn().Write([]byte("hi")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if got := string(readN(t, cl.Conn(), 2)); got != "hi" {
+		t.Fatalf("echo = %q, want %q", got, "hi")
+	}
+	_ = cl.Close()
+	<-done
 }
