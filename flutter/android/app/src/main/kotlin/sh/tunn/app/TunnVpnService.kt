@@ -278,11 +278,16 @@ internal object TunnVpnRuntime {
         }
         runOnWorker {
             val parsed = TunnVpnJson.parseStatus(nativeApi.status(tunId))
+            var serviceToNotify: TunnVpnService? = null
             val snap = synchronized(lock) {
                 if (activeTunId == tunId && parsed.ok) {
-                    if (parsed.node != null) exitNode = parsed.node
-                    if (parsed.status.isNotEmpty()) exitStatus = parsed.status
+                    val prevExitNode = exitNode
+                    exitNode = parsed.node
+                    exitStatus = parsed.status
                     if (parsed.policy != null) routePolicy = parsed.policy
+                    if (prevExitNode != exitNode) {
+                        serviceToNotify = activeService
+                    }
                 }
                 TunnVpnSnapshot(
                     status = status,
@@ -292,6 +297,9 @@ internal object TunnVpnRuntime {
                     routePolicy = routePolicy,
                     lastError = lastError,
                 )
+            }
+            serviceToNotify?.let { service ->
+                postMain { service.updateNotification(snap.exitNode) }
             }
             postMain { callback(snap) }
         }
