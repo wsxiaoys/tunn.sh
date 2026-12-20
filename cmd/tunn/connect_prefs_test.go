@@ -79,8 +79,11 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 	if daemonCalls != 1 {
 		t.Errorf("installDaemon calls = %d, want 1", daemonCalls)
 	}
-	if b, _ := os.ReadFile(cfgPath); strings.Contains(string(b), sshconfig.BlockStart) {
-		t.Errorf("connect with SSHConfig=false left managed block behind:\n%s", string(b))
+	if b, _ := os.ReadFile(cfgPath); strings.Contains(string(b), sshconfig.IncludeLine) || strings.Contains(string(b), sshconfig.BlockStart) {
+		t.Errorf("connect with SSHConfig=false left managed include/block behind:\n%s", string(b))
+	}
+	if _, err := os.Stat(sshconfig.IncludePath(cfgPath)); !os.IsNotExist(err) {
+		t.Errorf("connect with SSHConfig=false left include file behind: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(home, ".agents", "skills", "tunn")); !os.IsNotExist(err) {
 		t.Errorf("connect with Skill=false left skill behind: %v", err)

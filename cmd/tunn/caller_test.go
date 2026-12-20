@@ -90,7 +90,7 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	}
 	for _, want := range []string{
 		"✔ installed tunn",
-		"ssh config   ~/.ssh/config (Host *.tunn)",
+		"ssh config   ~/.ssh/config.d/tunn.conf (Host *.tunn)",
 		"agent skill  ~/.agents/skills/tunn",
 		"auto update  enabled",
 	} {
@@ -102,9 +102,16 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read config: %v", err)
 	}
+	if !strings.Contains(string(b), sshconfig.IncludeLine) {
+		t.Errorf("config missing %q:\n%s", sshconfig.IncludeLine, string(b))
+	}
+	ib, err := os.ReadFile(sshconfig.IncludePath(cfg))
+	if err != nil {
+		t.Fatalf("read include config: %v", err)
+	}
 	for _, want := range []string{sshconfig.BlockStart, "Host example.com\n", "  Port 2222\n", "Host *.tunn\n", "ProxyCommand ", sshconfig.BlockEnd} {
-		if !strings.Contains(string(b), want) {
-			t.Errorf("config missing %q:\n%s", want, string(b))
+		if !strings.Contains(string(ib), want) {
+			t.Errorf("include config missing %q:\n%s", want, string(ib))
 		}
 	}
 	skillBytes, err := os.ReadFile(skillFile)
@@ -139,8 +146,11 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 			t.Errorf("re-run stderr missing %q:\n%s", want, errb.String())
 		}
 	}
-	if b, _ := os.ReadFile(cfg); strings.Contains(string(b), sshconfig.BlockStart) {
-		t.Errorf("managed block not removed:\n%s", string(b))
+	if b, _ := os.ReadFile(cfg); strings.Contains(string(b), sshconfig.IncludeLine) || strings.Contains(string(b), sshconfig.BlockStart) {
+		t.Errorf("managed include/block not removed:\n%s", string(b))
+	}
+	if _, err := os.Stat(sshconfig.IncludePath(cfg)); !os.IsNotExist(err) {
+		t.Errorf("include file still exists: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Dir(skillFile)); !os.IsNotExist(err) {
 		t.Errorf("skill dir still exists: %v", err)

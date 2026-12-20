@@ -71,8 +71,8 @@ func TestReplace(t *testing.T) {
 	}
 }
 
-// The served snippet installs the block and is idempotent: running it twice
-// leaves exactly one managed block.
+// The served snippet installs config.d/tunn.conf + Include and is idempotent:
+// running it twice leaves exactly one Include line and one managed file.
 func TestSnippetIdempotent(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()
@@ -85,24 +85,36 @@ func TestSnippetIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if string(b) != IncludeLine+"\n" {
+		t.Fatalf("config after two runs:\ngot:  %q\nwant: %q", string(b), IncludeLine+"\n")
+	}
+	inc := IncludePath(cfg)
+	ib, err := os.ReadFile(inc)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, marker := range []string{BlockStart, BlockEnd} {
-		if n := strings.Count(string(b), marker); n != 1 {
-			t.Fatalf("%d %q markers after two runs:\n%s", n, marker, b)
+		if n := strings.Count(string(ib), marker); n != 1 {
+			t.Fatalf("%d %q markers after two runs:\n%s", n, marker, ib)
 		}
 	}
 	for _, want := range []string{"Host *.tunn", "ProxyJump tunn.sh", "IdentityFile ~/.ssh/id"} {
-		if !strings.Contains(string(b), want) {
-			t.Errorf("snippet output missing %q:\n%s", want, b)
+		if !strings.Contains(string(ib), want) {
+			t.Errorf("include file missing %q:\n%s", want, ib)
 		}
 	}
 	if runtime.GOOS != "windows" {
-		if fi, err := os.Stat(cfg); err != nil || fi.Mode().Perm() != 0o600 {
-			t.Errorf("config mode = %v (err %v); want 0600", fi.Mode(), err)
+		for _, p := range []string{cfg, inc} {
+			if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != 0o600 {
+				t.Errorf("%s mode = %v (err %v); want 0600", p, fi.Mode(), err)
+			}
 		}
 	}
 }
 
-// The snippet strips an old block and preserves the rest of the file.
+// The snippet migrates a legacy inline block to config.d/tunn.conf + Include
+// at the top and preserves the rest of the file (and respects a user-placed
+// Include line on subsequent runs).
 func TestSnippetPreservesUserConfig(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()
@@ -111,18 +123,29 @@ func TestSnippetPreservesUserConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	user := "Host myserver\n  HostName example.com\n"
-	os.WriteFile(cfg, []byte(user+Block("tunn.sh", "22", "")), 0o600)
+	os.WriteFile(cfg, []byte(user+"\n"+Block("tunn.sh", "22", "")), 0o600)
 
 	runSnippet(t, home, Snippet("tunn.sh", "22", "~/.ssh/id"))
 	b, _ := os.ReadFile(cfg)
-	if !strings.Contains(string(b), user) {
-		t.Errorf("user config lost:\n%s", b)
+	wantCfg := IncludeLine + "\n\n" + user
+	if string(b) != wantCfg {
+		t.Errorf("migrated config mismatch:\ngot:\n%q\nwant:\n%q", string(b), wantCfg)
 	}
-	if n := strings.Count(string(b), BlockStart); n != 1 {
-		t.Errorf("%d blocks:\n%s", n, b)
+	ib, err := os.ReadFile(IncludePath(cfg))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), "IdentityFile ~/.ssh/id") {
-		t.Errorf("new block not written:\n%s", b)
+	if !strings.Contains(string(ib), "IdentityFile ~/.ssh/id") {
+		t.Errorf("new include file not written:\n%s", ib)
+	}
+
+	// If the user moves Include below a custom override, re-running preserves it.
+	reordered := "Host foo.tunn\n  User alice\n\n" + IncludeLine + "\n\n" + user
+	os.WriteFile(cfg, []byte(reordered), 0o600)
+	runSnippet(t, home, Snippet("tunn.sh", "22", "~/.ssh/id"))
+	b2, _ := os.ReadFile(cfg)
+	if string(b2) != reordered {
+		t.Errorf("reordered Include was not preserved:\ngot:\n%q\nwant:\n%q", string(b2), reordered)
 	}
 }
 
@@ -196,27 +219,36 @@ func TestDialBlock(t *testing.T) {
 	script := InstallScript("tunn.sh", block)
 	runSnippet(t, home, script)
 	runSnippet(t, home, script)
-	b, err := os.ReadFile(filepath.Join(home, ".ssh", "config"))
+	cfg := filepath.Join(home, ".ssh", "config")
+	b, err := os.ReadFile(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(b), BlockStart); n != 1 {
-		t.Fatalf("%d blocks after two installs:\n%s", n, b)
+	if n := strings.Count(string(b), IncludeLine); n != 1 {
+		t.Fatalf("%d Include lines after two installs:\n%s", n, b)
 	}
-	if !strings.Contains(string(b), "ProxyCommand") {
-		t.Errorf("installer did not write the dial block:\n%s", b)
+	ib, err := os.ReadFile(IncludePath(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(ib), BlockStart); n != 1 {
+		t.Fatalf("%d blocks after two installs:\n%s", n, ib)
+	}
+	if !strings.Contains(string(ib), "ProxyCommand") {
+		t.Errorf("installer did not write the dial block:\n%s", ib)
 	}
 }
 
-// Refresh rewrites the managed block in place with the dial block, keeping
-// any IdentityFile/Port the old block pinned. It is a no-op when the block is
-// absent and idempotent once current.
+// Refresh migrates a legacy inline managed block to config.d/tunn.conf +
+// Include, refreshes config.d/tunn.conf in place, keeps any IdentityFile/Port
+// the old block pinned, is a no-op when absent, and is idempotent once current.
 func TestRefresh(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config")
+	inc := IncludePath(cfg)
 
-	// No managed block: a no-op that leaves the file untouched.
+	// No managed block or include file: a no-op that leaves the file untouched.
 	user := "Host myserver\n  HostName example.com\n"
 	if err := os.WriteFile(cfg, []byte(user), 0o600); err != nil {
 		t.Fatal(err)
@@ -227,9 +259,12 @@ func TestRefresh(t *testing.T) {
 	if b, _ := os.ReadFile(cfg); string(b) != user {
 		t.Fatalf("absent-block refresh rewrote the file:\n%s", b)
 	}
+	if _, err := os.Stat(inc); !os.IsNotExist(err) {
+		t.Fatalf("absent-block refresh created include file: %v", err)
+	}
 
-	// A pinned ProxyJump block (no identity): refresh to the dial block,
-	// flipped with no IdentityFile carried over.
+	// A legacy inline ProxyJump block (no identity): refresh migrates it to
+	// config.d/tunn.conf (dial block) and replaces inline block with Include.
 	pinned := user + "\n" + Block("tunn.sh", "22", "")
 	if err := os.WriteFile(cfg, []byte(pinned), 0o600); err != nil {
 		t.Fatal(err)
@@ -239,24 +274,21 @@ func TestRefresh(t *testing.T) {
 		t.Fatalf("refresh: changed=%v err=%v, want true nil", changed, err)
 	}
 	b, _ := os.ReadFile(cfg)
-	got := string(b)
+	wantCfg := IncludeLine + "\n\n" + user
+	if string(b) != wantCfg {
+		t.Fatalf("migrated config mismatch:\ngot:\n%q\nwant:\n%q", string(b), wantCfg)
+	}
+	ib, err := os.ReadFile(inc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(ib)
 	wantPC := "  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n"
 	if runtime.GOOS == "windows" {
 		wantPC = `tunn.exe" dial -- %h %p`
 	}
-	for _, want := range []string{user, BlockStart, wantPC, "  ProxyJump"} {
-		if want == "  ProxyJump" {
-			if strings.Contains(got, want) {
-				t.Errorf("refresh left the ProxyJump block in place:\n%s", got)
-			}
-			continue
-		}
-		if !strings.Contains(got, want) {
-			t.Errorf("refreshed config missing %q:\n%s", want, got)
-		}
-	}
-	if n := strings.Count(got, BlockStart); n != 1 {
-		t.Errorf("%d managed blocks:\n%s", n, got)
+	if !strings.Contains(got, BlockStart) || !strings.Contains(got, wantPC) || strings.Contains(got, "  ProxyJump") {
+		t.Errorf("refreshed include file unexpected:\n%s", got)
 	}
 
 	// Idempotent: a second refresh changes nothing.
@@ -271,6 +303,7 @@ func TestRefreshPreservesIdentityAndPort(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config")
+	inc := IncludePath(cfg)
 	old := Block("tunn.sh", "2222", "~/.ssh/id")
 	if err := os.WriteFile(cfg, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
@@ -279,29 +312,40 @@ func TestRefreshPreservesIdentityAndPort(t *testing.T) {
 		t.Fatalf("refresh: changed=%v err=%v, want true nil", changed, err)
 	}
 	b, _ := os.ReadFile(cfg)
-	got := string(b)
+	if string(b) != IncludeLine+"\n" {
+		t.Fatalf("migrated config = %q, want %q", string(b), IncludeLine+"\n")
+	}
+	ib, err := os.ReadFile(inc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(ib)
 	wantPC := "  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n"
 	if runtime.GOOS == "windows" {
 		wantPC = `tunn.exe" dial -- %h %p`
 	}
 	for _, want := range []string{"  Port 2222\n", "  IdentityFile ~/.ssh/id\n", wantPC} {
 		if !strings.Contains(got, want) {
-			t.Errorf("refreshed config missing %q:\n%s", want, got)
+			t.Errorf("refreshed include file missing %q:\n%s", want, got)
 		}
 	}
 	if runtime.GOOS != "windows" {
-		if fi, err := os.Stat(cfg); err != nil || fi.Mode().Perm() != 0o600 {
-			t.Errorf("config mode = %v (err %v); want 0600", fi.Mode(), err)
+		for _, p := range []string{cfg, inc} {
+			if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != 0o600 {
+				t.Errorf("%s mode = %v (err %v); want 0600", p, fi.Mode(), err)
+			}
 		}
 	}
 }
 
-// Refresh upgrades a pre-migration managed block (`Host tunn.sh+*`) in place
-// to `Host *.tunn` while preserving its pinned Port and IdentityFile.
+// Refresh upgrades a pre-migration managed block (`Host tunn.sh+*`) to
+// `Host *.tunn` inside config.d/tunn.conf while preserving its pinned Port
+// and IdentityFile.
 func TestRefreshUpgradesLegacyPlusBlock(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config")
+	inc := IncludePath(cfg)
 	legacy := strings.Join([]string{
 		"Host mybox",
 		"  HostName example.com",
@@ -325,13 +369,20 @@ func TestRefreshUpgradesLegacyPlusBlock(t *testing.T) {
 		t.Fatalf("refresh legacy: changed=%v err=%v, want true nil", changed, err)
 	}
 	b, _ := os.ReadFile(cfg)
-	got := string(b)
+	wantCfg := IncludeLine + "\n\nHost mybox\n  HostName example.com\n"
+	if string(b) != wantCfg {
+		t.Fatalf("migrated config mismatch:\ngot:\n%q\nwant:\n%q", string(b), wantCfg)
+	}
+	ib, err := os.ReadFile(inc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(ib)
 	wantPC := "  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n"
 	if runtime.GOOS == "windows" {
 		wantPC = `tunn.exe" dial -- %h %p`
 	}
 	for _, want := range []string{
-		"Host mybox\n  HostName example.com\n",
 		"Host tunn.sh\n",
 		"  Port 2222\n",
 		"  IdentityFile ~/.ssh/id_tunn\n",
@@ -339,11 +390,11 @@ func TestRefreshUpgradesLegacyPlusBlock(t *testing.T) {
 		wantPC,
 	} {
 		if !strings.Contains(got, want) {
-			t.Errorf("upgraded config missing %q:\n%s", want, got)
+			t.Errorf("upgraded include file missing %q:\n%s", want, got)
 		}
 	}
 	if strings.Contains(got, "Host tunn.sh+*") || strings.Contains(got, "sh -c") {
-		t.Errorf("upgraded config still contains legacy block:\n%s", got)
+		t.Errorf("upgraded include file still contains legacy block:\n%s", got)
 	}
 }
 
@@ -404,9 +455,10 @@ func TestInstallAndRefreshWindows(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, ".ssh", "config")
+	inc := IncludePath(cfg)
 	bin := `C:\Users\dev\.cache\tunn.sh\tunn.exe`
 
-	// Creates ~/.ssh/config when absent.
+	// Creates ~/.ssh/config + ~/.ssh/config.d/tunn.conf when absent.
 	changed, err := installFor("windows", cfg, "tunn.sh", "2222", "", true, bin)
 	if err != nil || !changed {
 		t.Fatalf("initial installFor: changed=%v err=%v", changed, err)
@@ -415,16 +467,23 @@ func TestInstallAndRefreshWindows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := string(b)
+	if string(b) != IncludeLine+"\n" {
+		t.Fatalf("config = %q, want %q", string(b), IncludeLine+"\n")
+	}
+	ib, err := os.ReadFile(inc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(ib)
 	if strings.HasPrefix(got, "\xef\xbb\xbf") {
-		t.Error("config must not have UTF-8 BOM")
+		t.Error("include file must not have UTF-8 BOM")
 	}
 	if strings.Contains(got, "\r\n") {
-		t.Error("config must use LF endings")
+		t.Error("include file must use LF endings")
 	}
 	wantPC := `  ProxyCommand "C:/Users/dev/.cache/tunn.sh/tunn.exe" dial -- %h %p`
 	if !strings.Contains(got, wantPC) || !strings.Contains(got, "  Port 2222\n") {
-		t.Errorf("installed windows config unexpected:\n%s", got)
+		t.Errorf("installed windows include file unexpected:\n%s", got)
 	}
 
 	// Idempotent second install.
@@ -432,8 +491,8 @@ func TestInstallAndRefreshWindows(t *testing.T) {
 		t.Fatalf("second installFor: changed=%v err=%v, want false nil", changed, err)
 	}
 
-	// Install in --dial=false (ProxyJump) mode replaces the block and preserves
-	// user content with CRLF/BOM normalized.
+	// Install in --dial=false (ProxyJump) mode migrates a legacy inline block
+	// and preserves user content with CRLF/BOM normalized.
 	withUser := "\xef\xbb\xbfHost mybox\r\n  HostName example.com\r\n\r\n" + got
 	if err := os.WriteFile(cfg, []byte(withUser), 0o600); err != nil {
 		t.Fatal(err)
@@ -442,20 +501,25 @@ func TestInstallAndRefreshWindows(t *testing.T) {
 		t.Fatalf("ProxyJump installFor: changed=%v err=%v", changed, err)
 	}
 	b, _ = os.ReadFile(cfg)
-	got = string(b)
-	if strings.HasPrefix(got, "\xef\xbb\xbf") || strings.Contains(got, "\r\n") {
-		t.Errorf("BOM or CRLF remained:\n%q", got)
+	gotCfg := string(b)
+	if strings.HasPrefix(gotCfg, "\xef\xbb\xbf") || strings.Contains(gotCfg, "\r\n") {
+		t.Errorf("BOM or CRLF remained:\n%q", gotCfg)
 	}
-	if !strings.Contains(got, "Host mybox\n  HostName example.com\n") || !strings.Contains(got, "  ProxyJump tunn.sh\n") {
-		t.Errorf("ProxyJump install unexpected:\n%s", got)
+	wantCfg := IncludeLine + "\n\nHost mybox\n  HostName example.com\n"
+	if gotCfg != wantCfg {
+		t.Errorf("ProxyJump config mismatch:\ngot:\n%q\nwant:\n%q", gotCfg, wantCfg)
+	}
+	ib, _ = os.ReadFile(inc)
+	if !strings.Contains(string(ib), "  ProxyJump tunn.sh\n") {
+		t.Errorf("ProxyJump include file unexpected:\n%s", ib)
 	}
 
 	// Refresh on Windows preserves Windows ProxyCommand (and any pinned port/identity).
 	if changed, err := refreshFor("windows", cfg, "tunn.sh", bin); err != nil || !changed {
 		t.Fatalf("refreshFor windows: changed=%v err=%v", changed, err)
 	}
-	b, _ = os.ReadFile(cfg)
-	got = string(b)
+	ib, _ = os.ReadFile(inc)
+	got = string(ib)
 	if !strings.Contains(got, wantPC) || strings.Contains(got, "sh -c") {
 		t.Errorf("refreshFor windows did not write Windows ProxyCommand:\n%s", got)
 	}
@@ -471,6 +535,9 @@ func TestSnippetPS1(t *testing.T) {
 		"\n& {\n",
 		"$ErrorActionPreference = 'Stop'",
 		"Join-Path $env:USERPROFILE '.ssh'",
+		"Join-Path $sshDir 'config.d'",
+		"Join-Path $incDir 'tunn.conf'",
+		IncludeLine,
 		BlockStart,
 		BlockEnd,
 		"Host tunn.sh",
@@ -497,13 +564,14 @@ func TestRemove(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config")
+	inc := IncludePath(cfg)
 
 	// Missing file -> (false, nil).
 	if removed, err := Remove(cfg); err != nil || removed {
 		t.Fatalf("Remove missing: removed=%v err=%v, want false nil", removed, err)
 	}
 
-	// File without managed block -> (false, nil), untouched.
+	// File without managed include or block -> (false, nil), untouched.
 	user := "Host mybox\n  HostName 10.0.0.1\n"
 	if err := os.WriteFile(cfg, []byte(user), 0o600); err != nil {
 		t.Fatal(err)
@@ -515,7 +583,21 @@ func TestRemove(t *testing.T) {
 		t.Fatalf("file changed unexpectedly:\n%q", string(b))
 	}
 
-	// Managed block at end -> removed cleanly, user config preserved without trailing blank lines.
+	// New Include layout -> removes include file AND Include line cleanly.
+	if changed, err := Install(cfg, "tunn.sh", "22", "", true, ""); err != nil || !changed {
+		t.Fatalf("Install: changed=%v err=%v", changed, err)
+	}
+	if removed, err := Remove(cfg); err != nil || !removed {
+		t.Fatalf("Remove Include layout: removed=%v err=%v, want true nil", removed, err)
+	}
+	if _, err := os.Stat(inc); !os.IsNotExist(err) {
+		t.Fatalf("include file still exists after Remove: %v", err)
+	}
+	if b, _ := os.ReadFile(cfg); string(b) != user {
+		t.Fatalf("after Remove Include layout:\ngot:  %q\nwant: %q", string(b), user)
+	}
+
+	// Legacy managed block at end -> removed cleanly, user config preserved.
 	withEnd := Replace(user, DialBlock("tunn.sh", "22", ""))
 	if err := os.WriteFile(cfg, []byte(withEnd), 0o600); err != nil {
 		t.Fatal(err)
@@ -527,7 +609,7 @@ func TestRemove(t *testing.T) {
 		t.Fatalf("after Remove at end:\ngot:  %q\nwant: %q", string(b), user)
 	}
 
-	// Managed block in middle -> surrounding blocks preserved with single blank line.
+	// Legacy managed block in middle -> surrounding blocks preserved with single blank line.
 	after := "Host other\n  HostName 10.0.0.2\n"
 	inMiddle := user + "\n" + DialBlock("tunn.sh", "22", "") + "\n" + after
 	if err := os.WriteFile(cfg, []byte(inMiddle), 0o600); err != nil {
@@ -541,19 +623,59 @@ func TestRemove(t *testing.T) {
 		t.Fatalf("after Remove in middle:\ngot:  %q\nwant: %q", string(b), wantMiddle)
 	}
 
-	// Managed block only -> empty file.
-	if err := os.WriteFile(cfg, []byte(DialBlock("tunn.sh", "22", "")), 0o600); err != nil {
+	// Include line only -> empty file.
+	if err := os.WriteFile(cfg, []byte(IncludeLine+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if removed, err := Remove(cfg); err != nil || !removed {
-		t.Fatalf("Remove only block: removed=%v err=%v, want true nil", removed, err)
+		t.Fatalf("Remove only include: removed=%v err=%v, want true nil", removed, err)
 	}
 	if b, _ := os.ReadFile(cfg); string(b) != "" {
-		t.Fatalf("after Remove only block: got %q, want empty", string(b))
+		t.Fatalf("after Remove only include: got %q, want empty", string(b))
 	}
 
 	// Second call is a no-op.
 	if removed, err := Remove(cfg); err != nil || removed {
 		t.Fatalf("second Remove: removed=%v err=%v, want false nil", removed, err)
+	}
+}
+
+func TestOpenSSHResolvesInclude(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("unix ssh -G check")
+	}
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("ssh not in PATH")
+	}
+	home := t.TempDir()
+	cfg := filepath.Join(home, ".ssh", "config")
+	if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// User defines a per-node User override in ~/.ssh/config; Include at top
+	// provides ProxyCommand and ServerAliveInterval 0 without clobbering User.
+	user := "Host gpu.tunn\n  User alice\n"
+	if err := os.WriteFile(cfg, []byte(user), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Install(cfg, "tunn.sh", "22", "", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("ssh", "-F", cfg, "-G", "gpu.tunn")
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("ssh -G failed: %v\n%s", err, out)
+	}
+	got := string(out)
+	for _, want := range []string{
+		"user alice\n",
+		"proxycommand ~/.local/bin/tunn dial -- %h %p\n",
+		"serveraliveinterval 0\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("ssh -G output missing %q:\n%s", want, got)
+		}
 	}
 }

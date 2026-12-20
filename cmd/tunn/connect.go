@@ -106,7 +106,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		if _, err := node.InstallSSHConfig(cfg); err != nil {
 			fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
 		}
-		sshStatus = "~/.ssh/config (Host *.tunn)"
+		sshStatus = "~/.ssh/config.d/tunn.conf (Host *.tunn)"
 	} else {
 		sshStatus = "off"
 		if home, err := os.UserHomeDir(); err == nil && home != "" {

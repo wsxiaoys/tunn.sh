@@ -796,14 +796,21 @@ func TestReconnectUpdatesWithoutRestarting(t *testing.T) {
 	if r := m.run("mac", "ssh", "", "-J", host, "gpu.tunn", "echo still-here"); strings.TrimSpace(r.stdout) != "still-here" {
 		t.Fatalf("exec after a refused reconnect: %+v", r)
 	}
-	// Updated anyway: the managed block was rewritten by the refused connect,
+	// Updated anyway: the managed config was rewritten by the refused connect,
 	// and only once.
 	cfg, err := os.ReadFile(filepath.Join(m.dir, "home-gpu", ".ssh", "config"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(cfg), ">>> tunn.sh connect (managed) >>>"); n != 1 {
-		t.Fatalf("%d managed blocks after a refused reconnect:\n%s", n, cfg)
+	if n := strings.Count(string(cfg), "Include config.d/tunn.conf"); n != 1 {
+		t.Fatalf("%d Include lines after a refused reconnect:\n%s", n, cfg)
+	}
+	incCfg, err := os.ReadFile(filepath.Join(m.dir, "home-gpu", ".ssh", "config.d", "tunn.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(incCfg), ">>> tunn.sh connect (managed) >>>"); n != 1 {
+		t.Fatalf("%d managed blocks after a refused reconnect:\n%s", n, incCfg)
 	}
 	// The cached binary is reused; the host key lives in $data (never the
 	// state/cache tree, so clearing $state cannot destroy the identity).
