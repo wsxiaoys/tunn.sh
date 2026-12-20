@@ -841,6 +841,98 @@ void main() {
         expect(tester.widget<ListTile>(offlineTile).enabled, isFalse);
       },
     );
+
+    testWidgets(
+      'switches inner menu views immediately with isolated Material ink and NoSplash on navigation triggers',
+      (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      unawaited(
+                        showNetworkSheet(
+                          context,
+                          state: const NetworkSheetStateData(
+                            nodes: _sampleNodes,
+                            selectedNodeName: 'tokyo-vps',
+                            status: BrowserExitStatus.directWan,
+                            rewriteHostOrigins: {'dev-box.tunn:5173': true},
+                          ),
+                          callbacks: NetworkSheetCallbacks(
+                            onToggleRewriteHostOrigin: (_, _) {},
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('Open Network'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Open Network'));
+        await tester.pumpAndSettle();
+
+        final exitRow = find.byKey(const ValueKey('network-exit-node-row'));
+        final rewriteRow = find.byKey(
+          const ValueKey('network-host-rewrite-row'),
+        );
+
+        // Navigation rows disable InkSparkle so no ripple lags after switching.
+        expect(
+          Theme.of(tester.element(exitRow)).splashFactory,
+          NoSplash.splashFactory,
+        );
+        expect(
+          Theme.of(tester.element(rewriteRow)).splashFactory,
+          NoSplash.splashFactory,
+        );
+
+        // Main view has its own transparent Material boundary inside NetworkSheet.
+        final mainMaterialFinder = find.ancestor(
+          of: find.byKey(const ValueKey('browser-exit-sheet')),
+          matching: find.byType(Material),
+        );
+        final mainMaterial = tester.widget<Material>(mainMaterialFinder.first);
+        expect(mainMaterial.type, MaterialType.transparency);
+
+        // Tapping Exit node unmounts main view on the very next frame (no
+        // lingering outgoing cross-fade widget).
+        await tester.tap(exitRow);
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('browser-exit-sheet')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('network-exit-node-view')),
+          findsOneWidget,
+        );
+
+        final exitBack = find.byKey(const ValueKey('network-exit-node-back'));
+        final backButton = tester.widget<TextButton>(exitBack);
+        expect(backButton.style?.splashFactory, NoSplash.splashFactory);
+
+        // Tapping Back unmounts exit sub-view immediately on the next frame.
+        await tester.tap(exitBack);
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('network-exit-node-view')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('browser-exit-sheet')),
+          findsOneWidget,
+        );
+        await tester.pumpAndSettle();
+      },
+    );
   });
 }
 
