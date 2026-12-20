@@ -80,8 +80,7 @@ class BrowserProxyState extends ChangeNotifier {
   /// The startup state of the proxy the tabs route through.
   BrowserProxyStatus get status => _status;
 
-  /// The running proxy's loopback endpoint and credentials, or null until it is
-  /// ready.
+  /// The running proxy's loopback endpoint, or null until it is ready.
   TunnSocksEndpoint? get endpoint => _endpoint;
 
   /// The proxy's startup error, or null.

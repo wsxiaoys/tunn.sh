@@ -6,15 +6,20 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
+	"strings"
 	"sync"
 
+	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/tnet"
 )
 
 type tnetClientKey struct {
-	relay       string
-	keyPEM      string
-	hostKeyLine string
+	relay      string
+	signerFP   string
+	hostKeyPin string
 }
 
 var (
@@ -23,14 +28,37 @@ var (
 	tnetCurClient *tnet.Client
 )
 
-// libtunnClient returns the memoized *tnet.Client for (relay, keyPEM,
-// hostKeyLine). When any of those inputs change, the previous client is closed
-// and a new one is opened with its own scoped relay and node pools.
+// normalizeRelay canonicalizes an FFI relay argument to match
+// relayssh.relayPoolKey: whitespace is trimmed, an empty string defaults to
+// "tunn.sh", an omitted port defaults to "22", and the host is lowercased.
+func normalizeRelay(relay string) string {
+	relay = strings.TrimSpace(relay)
+	if relay == "" {
+		relay = "tunn.sh"
+	}
+	host, port := ssh443.SplitRelay(relay)
+	if port == "" {
+		port = "22"
+	}
+	return net.JoinHostPort(strings.ToLower(host), port)
+}
+
+// libtunnClient returns the memoized *tnet.Client for the canonical
+// (relay, signer public key, host-key pin) tuple. When any of those canonical
+// fields change, the previous client is closed and a new one is opened with
+// its own scoped relay and node pools.
 func libtunnClient(relay, keyPEM, hostKeyLine string) (*tnet.Client, error) {
+	normalizedRelay := normalizeRelay(relay)
+	trimmedHostKeyLine := strings.TrimSpace(hostKeyLine)
+
+	cfg, err := relayConfig(normalizedRelay, "tunn", keyPEM, trimmedHostKeyLine)
+	if err != nil {
+		return nil, err
+	}
 	key := tnetClientKey{
-		relay:       relay,
-		keyPEM:      keyPEM,
-		hostKeyLine: hostKeyLine,
+		relay:      normalizedRelay,
+		signerFP:   ssh.FingerprintSHA256(cfg.Signer.PublicKey()),
+		hostKeyPin: cfg.HostKeyPin,
 	}
 
 	tnetMu.Lock()
@@ -41,14 +69,10 @@ func libtunnClient(relay, keyPEM, hostKeyLine string) (*tnet.Client, error) {
 	}
 	tnetMu.Unlock()
 
-	cfg, err := relayConfig(relay, "tunn", keyPEM, hostKeyLine)
-	if err != nil {
-		return nil, err
-	}
 	next, err := tnet.Open(context.Background(), tnet.Config{
-		Relay:      relay,
+		Relay:      normalizedRelay,
 		Signer:     cfg.Signer,
-		HostKeyPin: hostKeyLine,
+		HostKeyPin: trimmedHostKeyLine,
 		Cache:      libtunnCache,
 		Logf: func(format string, args ...any) {
 			appDebugLog.writeLine("socks", fmt.Sprintf(format, args...))

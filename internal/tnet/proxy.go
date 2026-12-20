@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
-	"strings"
 	"sync"
 
 	"tunn.sh/internal/socks"
@@ -19,19 +17,20 @@ type Proxy struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	watchMu   sync.Mutex
-	stopWatch func() bool
+	watchMu         sync.Mutex
+	stopWatch       func() bool
+	stopClientWatch func() bool
 }
 
 // ListenProxy starts an unauthenticated loopback mixed SOCKS5/HTTP proxy
 // seeded with a snapshot of the client's current node table. No relay network
 // I/O is performed during ListenProxy.
 //
-// addr must be "" (defaulting to "127.0.0.1:0") or a loopback address
-// ("127.0.0.1", "::1", or "localhost") with ephemeral port 0. Non-loopback
-// hosts, non-zero ports, and malformed addresses are rejected.
+// addr must be "" or "127.0.0.1:0" (both bind an ephemeral port on 127.0.0.1).
+// Any other address is rejected.
 //
-// The proxy closes when ctx is canceled or Close is called.
+// The proxy closes when ctx is canceled, the parent Client is closed, or Close
+// is called.
 func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -73,34 +72,30 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	}
 
 	p := &Proxy{srv: srv}
+	p.watchMu.Lock()
 	if ctx != nil {
-		p.watchMu.Lock()
 		p.stopWatch = context.AfterFunc(ctx, func() {
 			_ = p.Close()
 		})
-		p.watchMu.Unlock()
+	}
+	p.stopClientWatch = context.AfterFunc(c.ctx, func() {
+		_ = p.Close()
+	})
+	p.watchMu.Unlock()
+
+	if c.ctx.Err() != nil {
+		_ = p.Close()
+		return nil, ErrClosed
 	}
 	return p, nil
 }
 
-// validateProxyAddr ensures addr is either "" or a loopback host with port 0.
+// validateProxyAddr ensures addr is either "" or "127.0.0.1:0".
 func validateProxyAddr(addr string) error {
-	if addr == "" {
+	if addr == "" || addr == "127.0.0.1:0" {
 		return nil
 	}
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Errorf("tnet: invalid proxy address %q: %w", addr, err)
-	}
-	if port != "0" {
-		return fmt.Errorf("tnet: proxy address %q must use port 0", addr)
-	}
-	switch strings.ToLower(host) {
-	case "127.0.0.1", "::1", "localhost":
-		return nil
-	default:
-		return fmt.Errorf("tnet: proxy address %q must be loopback (127.0.0.1, ::1, or localhost)", addr)
-	}
+	return fmt.Errorf("tnet: proxy address %q must be \"\" or \"127.0.0.1:0\"", addr)
 }
 
 // Addr returns the proxy's bound loopback address ("127.0.0.1:<port>").
@@ -144,9 +139,13 @@ func (p *Proxy) Close() error {
 	p.closeOnce.Do(func() {
 		p.watchMu.Lock()
 		stop := p.stopWatch
+		stopClient := p.stopClientWatch
 		p.watchMu.Unlock()
 		if stop != nil {
 			stop()
+		}
+		if stopClient != nil {
+			stopClient()
 		}
 		p.closeErr = p.srv.Close()
 	})

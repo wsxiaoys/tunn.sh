@@ -68,11 +68,12 @@ func dialStart(
 	postString func(string) bool,
 ) string {
 	_ = user // relay and node sshd authorize by key; tnet defaults SSH user to "tunn"
-	client, err := libtunnClient(relay, keyPEM, hostKeyLine)
+	normalizedRelay := normalizeRelay(relay)
+	client, err := libtunnClient(normalizedRelay, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
-	cfg, err := relayConfig(relay, "tunn", keyPEM, hostKeyLine)
+	cfg, err := relayConfig(normalizedRelay, "tunn", keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}

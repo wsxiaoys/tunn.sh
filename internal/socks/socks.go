@@ -1,5 +1,5 @@
-// Package socks is an in-process SOCKS5 (RFC 1928) proxy with mandatory
-// username/password authentication (RFC 1929). It is the loopback entry point
+// Package socks is an in-process SOCKS5 (RFC 1928) proxy with username/password
+// authentication (RFC 1929) enabled by default. It is the loopback entry point
 // the embedded app's WKWebView hands its traffic to: a request whose target
 // host ends in ".tunn" (http://laptop.tunn:8080) is routed to the named node's
 // 127.0.0.1:<port>, and every other request is passed straight through to the
@@ -13,9 +13,10 @@
 // resume — which is what lets a mobile app resume a browser session after
 // being backgrounded (iOS reclaims a suspended process's listening sockets).
 //
-// The listener is loopback-only and every session must complete RFC 1929 auth
-// with a per-start random username and password, so another local process
-// cannot ride it into the room.
+// The listener is loopback-only. By default every session must complete RFC 1929
+// auth with a per-start random username and password, so another local process
+// cannot ride it into the room; setting Config.NoAuth opts out (SOCKS5 accepts
+// method 0x00 and HTTP skips Proxy-Authorization).
 package socks
 
 import (

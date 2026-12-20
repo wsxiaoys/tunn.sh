@@ -20,6 +20,10 @@ import (
 // roomInfoTimeout bounds the relay's `info --json` exchange.
 const roomInfoTimeout = 20 * time.Second
 
+// roomInfoRunner is the underlying room-info function; tests can swap it to
+// verify relay/pool wiring without a live SSH relay.
+var roomInfoRunner = relayssh.RoomInfoWithHostKey
+
 // relayConfig parses the caller identity and relay pin the room-info path
 // shares with tunn_dial_start / tunn_socks_start / tunn_tun_start.
 func relayConfig(relay, user, keyPEM, hostKeyLine string) (relayssh.RelayClientConfig, error) {
@@ -27,9 +31,10 @@ func relayConfig(relay, user, keyPEM, hostKeyLine string) (relayssh.RelayClientC
 	if err != nil {
 		return relayssh.RelayClientConfig{}, err
 	}
-	cfg := relayssh.RelayClientConfig{Relay: relay, User: user, Signer: signer}
-	if hostKeyLine != "" {
-		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(hostKeyLine))
+	cfg := relayssh.RelayClientConfig{Relay: normalizeRelay(relay), User: user, Signer: signer}
+	trimmedHostKey := strings.TrimSpace(hostKeyLine)
+	if trimmedHostKey != "" {
+		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(trimmedHostKey))
 		if err != nil {
 			return relayssh.RelayClientConfig{}, err
 		}
@@ -52,18 +57,19 @@ func relayConfig(relay, user, keyPEM, hostKeyLine string) (relayssh.RelayClientC
 // form (the pin), or "" for TOFU.
 func roomInfo(relay, user, keyPEM, hostKeyLine string) string {
 	_ = user // relay authorizes by key; tnet defaults SSH user to "tunn"
-	client, err := libtunnClient(relay, keyPEM, hostKeyLine)
+	normalizedRelay := normalizeRelay(relay)
+	client, err := libtunnClient(normalizedRelay, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
-	cfg, err := relayConfig(relay, "tunn", keyPEM, hostKeyLine)
+	cfg, err := relayConfig(normalizedRelay, "tunn", keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
 	cfg.Pool = client.RelayPool()
 	ctx, cancel := context.WithTimeout(context.Background(), roomInfoTimeout)
 	defer cancel()
-	out, observedHostKey, err := relayssh.RoomInfoWithHostKey(ctx, cfg)
+	out, observedHostKey, err := roomInfoRunner(ctx, cfg)
 	if err != nil {
 		return errorJSON(err)
 	}
@@ -88,11 +94,12 @@ func relayExec(relay, user, keyPEM, hostKeyLine, cmd string) string {
 	if strings.TrimSpace(cmd) == "" {
 		return jsonString(map[string]any{"ok": false, "error": "relay: empty command"})
 	}
-	client, err := libtunnClient(relay, keyPEM, hostKeyLine)
+	normalizedRelay := normalizeRelay(relay)
+	client, err := libtunnClient(normalizedRelay, keyPEM, hostKeyLine)
 	if err != nil {
 		return jsonString(map[string]any{"ok": false, "error": err.Error()})
 	}
-	cfg, err := relayConfig(relay, "tunn", keyPEM, hostKeyLine)
+	cfg, err := relayConfig(normalizedRelay, "tunn", keyPEM, hostKeyLine)
 	if err != nil {
 		return jsonString(map[string]any{"ok": false, "error": err.Error()})
 	}
@@ -141,7 +148,8 @@ var (
 // line is posted once before exit so the listener can reconnect.
 func roomWatchStart(relay, user, keyPEM, hostKeyLine string, post func(string) bool) string {
 	_ = user // relay authorizes by key; tnet defaults SSH user to "tunn"
-	client, err := libtunnClient(relay, keyPEM, hostKeyLine)
+	normalizedRelay := normalizeRelay(relay)
+	client, err := libtunnClient(normalizedRelay, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}

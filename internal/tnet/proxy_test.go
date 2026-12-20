@@ -317,6 +317,8 @@ func TestListenProxyAddrValidation(t *testing.T) {
 		":0",
 		"example.com:0",
 		"127.0.0.1",
+		"[::1]:0",
+		"localhost:0",
 		"::1:0",
 		"not:valid:addr",
 		"127.0.0.1:abc",
@@ -336,8 +338,6 @@ func TestListenProxyAddrValidation(t *testing.T) {
 	accepted := []string{
 		"",
 		"127.0.0.1:0",
-		"[::1]:0",
-		"localhost:0",
 	}
 	for _, addr := range accepted {
 		p, err := c.ListenProxy(context.Background(), addr)
@@ -522,6 +522,35 @@ func TestListenProxyDelegatingMethods(t *testing.T) {
 		t.Fatalf("exitDialed = %d, want 1", exitDialed.Load())
 	}
 
+	// Positive SetExit path: stub exit dial succeeds and returns active status.
+	c.dialExitFn = func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+		exitDialed.Add(1)
+		if node.Name != "box" {
+			return exit.DialResult{}, fmt.Errorf("unexpected exit node %q", node.Name)
+		}
+		return exit.DialResult{
+			Session:  stubProxyExitSession{},
+			PathKind: "direct-wan",
+		}, nil
+	}
+	pOK, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy(positive SetExit): %v", err)
+	}
+	defer pOK.Close()
+	pOK.UpdateNodes([]Node{{Name: "box", Status: "online", HostKey: fn.hostKeyLine}})
+	st, err = pOK.SetExit(context.Background(), "box")
+	if err != nil || st != "direct-wan" {
+		t.Fatalf("SetExit(box positive) = (%q, %v), want (\"direct-wan\", nil)", st, err)
+	}
+	if exitDialed.Load() != 2 {
+		t.Fatalf("exitDialed = %d, want 2", exitDialed.Load())
+	}
+	st, err = pOK.SetExit(context.Background(), "")
+	if err != nil || st != "idle" {
+		t.Fatalf("SetExit(clear after positive) = (%q, %v), want (\"idle\", nil)", st, err)
+	}
+
 	// SetRewriteHosts rewrites Host header for box.tunn:<port> to localhost:<port>.
 	p.SetRewriteHosts([]string{"box.tunn:" + portStr})
 	proxyURL := &url.URL{Scheme: "http", Host: p.Addr()}
@@ -606,5 +635,69 @@ func TestListenProxyCloseAndCancelNoGoroutineLeak(t *testing.T) {
 			t.Fatalf("goroutine count did not return to baseline %d (got %d)", base, runtime.NumGoroutine())
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+type stubProxyExitSession struct{}
+
+func (stubProxyExitSession) DialTCP(context.Context, string, uint16) (net.Conn, error) {
+	return nil, errors.New("unused")
+}
+
+func (stubProxyExitSession) OpenUDPSession() (exit.ExitUDPSession, error) {
+	return nil, errors.New("unused")
+}
+
+func (stubProxyExitSession) Close() error { return nil }
+
+func TestListenProxyClosesOnClientClose(t *testing.T) {
+	t.Parallel()
+	signer, _ := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	p, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy: %v", err)
+	}
+	addr := p.Addr()
+
+	// Listener accepts connections while the client is open.
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial live proxy %s: %v", addr, err)
+	}
+	_ = conn.Close()
+
+	// Closing the parent client closes the live proxy listener.
+	if err := c.Close(); err != nil {
+		t.Fatalf("Client.Close: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c2, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err != nil {
+			break
+		}
+		_ = c2.Close()
+		if time.Now().After(deadline) {
+			t.Fatalf("listener %s still accepted connection after Client.Close()", addr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Explicit Close after Client.Close is safe and idempotent.
+	if err := p.Close(); err != nil {
+		t.Fatalf("Proxy.Close after Client.Close: %v", err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("second Proxy.Close after Client.Close: %v", err)
+	}
+
+	// ListenProxy on a closed client returns ErrClosed.
+	if _, err := c.ListenProxy(context.Background(), ""); !errors.Is(err, ErrClosed) {
+		t.Fatalf("ListenProxy(closed client) err = %v, want ErrClosed", err)
 	}
 }

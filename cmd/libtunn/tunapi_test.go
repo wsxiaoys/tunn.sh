@@ -164,7 +164,7 @@ func TestTunAPILifecycle(t *testing.T) {
 	_, hostKey2 := testKeyPEM(t)
 	nodes1 := `[{"name":"tokyo-vps","host_key":"` + hostKey1 + `"},{"name":"blocked","host_key":"` + hostKey1 + `"}]`
 
-	start := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, "", nodes1, "", "bypass:86", "1.1.1.1:53"))
+	start := decodeReply(t, tunStart(9, 1360, "127.0.0.1:2222", "tunn", key, hostKey1, nodes1, "", "bypass:86", "1.1.1.1:53"))
 	id, _ := start["id"].(string)
 	if !strings.HasPrefix(id, "tun-") {
 		t.Fatalf("tunStart reply = %v, want id with tun- prefix", start)
@@ -176,6 +176,9 @@ func TestTunAPILifecycle(t *testing.T) {
 
 	if len(*seenCfgs) != 1 || (*seenCfgs)[0].SocketControl == nil || (*seenCfgs)[0].Resolver == nil || (*seenCfgs)[0].ResolveDirect == nil {
 		t.Fatalf("expected SocketControl/Resolver/ResolveDirect to be wired into tnet.Config, got %d cfgs", len(*seenCfgs))
+	}
+	if (*seenCfgs)[0].HostKeyPin != hostKey1 {
+		t.Fatalf("tnet.Config.HostKeyPin = %q, want %q", (*seenCfgs)[0].HostKeyPin, hostKey1)
 	}
 
 	// Status snapshot.

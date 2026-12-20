@@ -25,7 +25,6 @@ import (
 	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
-	"tunn.sh/internal/naming"
 	"tunn.sh/internal/tnet"
 	"tunn.sh/internal/tun"
 	"tunn.sh/internal/x/link"
@@ -169,6 +168,9 @@ func Start(cfg Config) (*Session, error) {
 				return eng.ResolveDirectIP(ctx, host)
 			}
 			return netip.Addr{}, errors.New("tun: engine unavailable")
+		},
+		Logf: func(format string, args ...any) {
+			sessionLogf(logw, format, args...)
 		},
 	})
 	if err != nil {
@@ -429,7 +431,7 @@ func (s *Session) LogWriter() io.Writer {
 // client: port 22 connects directly to the node's inner sshd, while other
 // ports open a direct-tcpip stream to 127.0.0.1:<port>.
 func (s *Session) DialNode(ctx context.Context, node string, port uint16) (net.Conn, error) {
-	addr := net.JoinHostPort(node+naming.TargetSuffix, strconv.Itoa(int(port)))
+	addr := net.JoinHostPort(exitdial.NormalizeTarget(node), strconv.Itoa(int(port)))
 	conn, err := s.client.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("tun: %w", err)

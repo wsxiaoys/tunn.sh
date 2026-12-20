@@ -50,8 +50,9 @@ func (b *bufRWC) CloseWrite() error {
 
 // handleHTTP serves an HTTP proxy connection (both CONNECT tunnels for
 // HTTPS/WSS and plain HTTP forwarding for http:// and ws://) on the same
-// loopback listener as SOCKS5. Every request must carry valid Basic
-// Proxy-Authorization matching this server's per-run credentials.
+// loopback listener as SOCKS5. By default every request must carry valid Basic
+// Proxy-Authorization matching this server's per-run credentials; Config.NoAuth
+// opts out and skips Proxy-Authorization.
 func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 	_ = c.SetDeadline(time.Now().Add(handshakeTimeout))
 	req, err := http.ReadRequest(br)
