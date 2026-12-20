@@ -20,8 +20,10 @@ import (
 	"golang.org/x/crypto/ssh"
 	wgtun "golang.zx2c4.com/wireguard/tun"
 
+	"tunn.sh/cmd/libtunn/internal/tunsession"
 	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/tnet"
 )
 
 type mockTUNDevice struct {
@@ -74,37 +76,67 @@ func (m *mockTUNDevice) Close() error {
 
 func (m *mockTUNDevice) BatchSize() int { return 1 }
 
-type stubTunNodeDialer struct{}
-
-func (stubTunNodeDialer) Dial(context.Context, string, ssh.PublicKey) (*ssh.Client, func(), error) {
-	return nil, nil, errors.New("unused")
+type fakeTunClient struct {
+	dialContextFn func(ctx context.Context, network, addr string) (net.Conn, error)
+	dialExitFn    exit.DialFunc
+	setNodesFn    func(nodes []tnet.Node)
+	notifyFn      func()
+	closeFn       func() error
 }
 
-func installTunTestSeams(t *testing.T, devFactory func(fd, mtu int) (wgtun.Device, error), exitDial exit.DialFunc) *[]exitdial.DialerConfig {
+func (f *fakeTunClient) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if f.dialContextFn != nil {
+		return f.dialContextFn(ctx, network, addr)
+	}
+	return nil, errors.New("unused")
+}
+
+func (f *fakeTunClient) DialExit(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
+	if f.dialExitFn != nil {
+		return f.dialExitFn(ctx, node)
+	}
+	return exit.DialResult{}, errors.New("unused")
+}
+
+func (f *fakeTunClient) SetNodes(nodes []tnet.Node) {
+	if f.setNodesFn != nil {
+		f.setNodesFn(nodes)
+	}
+}
+
+func (f *fakeTunClient) NotifyNetworkChange() {
+	if f.notifyFn != nil {
+		f.notifyFn()
+	}
+}
+
+func (f *fakeTunClient) Close() error {
+	if f.closeFn != nil {
+		return f.closeFn()
+	}
+	return nil
+}
+
+func installTunTestSeams(t *testing.T, devFactory func(fd, mtu int) (wgtun.Device, error), exitDial exit.DialFunc) *[]tnet.Config {
 	t.Helper()
 	origOpen := openTUNFromFD
 	origCloseFD := closeOwnedTUNFD
-	origExit := tunExitDialFactory
-	origNode := tunNodeDialFactory
-	var seen []exitdial.DialerConfig
+	origOpenClient := tunOpenClient
+	var seen []tnet.Config
 	var seenMu sync.Mutex
 
 	openTUNFromFD = devFactory
 	closeOwnedTUNFD = func(int) {}
-	tunExitDialFactory = func(cfg exitdial.DialerConfig) exit.DialFunc {
+	tunOpenClient = func(cfg tnet.Config) (tunsession.Client, error) {
 		seenMu.Lock()
 		seen = append(seen, cfg)
 		seenMu.Unlock()
-		return exitDial
-	}
-	tunNodeDialFactory = func(cfg exitdial.DialerConfig) exitdial.NodeDialer {
-		return stubTunNodeDialer{}
+		return &fakeTunClient{dialExitFn: exitDial}, nil
 	}
 	t.Cleanup(func() {
 		openTUNFromFD = origOpen
 		closeOwnedTUNFD = origCloseFD
-		tunExitDialFactory = origExit
-		tunNodeDialFactory = origNode
+		tunOpenClient = origOpenClient
 		setTunProtectCallback(nil)
 	})
 	return &seen
@@ -142,8 +174,8 @@ func TestTunAPILifecycle(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = tunStop(id) })
 
-	if len(*seenCfgs) != 1 || (*seenCfgs)[0].SocketControl == nil {
-		t.Fatalf("expected SocketControl to be wired into exitdial.DialerConfig, got %d cfgs", len(*seenCfgs))
+	if len(*seenCfgs) != 1 || (*seenCfgs)[0].SocketControl == nil || (*seenCfgs)[0].Resolver == nil || (*seenCfgs)[0].ResolveDirect == nil {
+		t.Fatalf("expected SocketControl/Resolver/ResolveDirect to be wired into tnet.Config, got %d cfgs", len(*seenCfgs))
 	}
 
 	// Status snapshot.
@@ -488,44 +520,83 @@ func TestTunAPIDebugLogging(t *testing.T) {
 	}
 }
 
-type blockingTunNodeDialer struct {
+type blockingTunClient struct {
 	started chan struct{}
 	errCh   chan error
+
+	mu    sync.Mutex
+	genCh chan struct{}
 }
 
-func (b *blockingTunNodeDialer) Dial(ctx context.Context, _ string, _ ssh.PublicKey) (*ssh.Client, func(), error) {
+func newBlockingTunClient() *blockingTunClient {
+	return &blockingTunClient{
+		started: make(chan struct{}, 1),
+		errCh:   make(chan error, 1),
+		genCh:   make(chan struct{}),
+	}
+}
+
+func (b *blockingTunClient) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	b.mu.Lock()
+	genCh := b.genCh
+	b.mu.Unlock()
+
+	dctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-genCh:
+			cancel()
+		case <-dctx.Done():
+		}
+	}()
+
 	b.started <- struct{}{}
-	<-ctx.Done()
-	b.errCh <- ctx.Err()
-	return nil, nil, ctx.Err()
+	<-dctx.Done()
+	b.errCh <- dctx.Err()
+	return nil, dctx.Err()
+}
+
+func (b *blockingTunClient) DialExit(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+	return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
+}
+
+func (b *blockingTunClient) SetNodes([]tnet.Node) {}
+
+func (b *blockingTunClient) NotifyNetworkChange() {
+	b.mu.Lock()
+	close(b.genCh)
+	b.genCh = make(chan struct{})
+	b.mu.Unlock()
+}
+
+func (b *blockingTunClient) Close() error {
+	b.mu.Lock()
+	select {
+	case <-b.genCh:
+	default:
+		close(b.genCh)
+	}
+	b.mu.Unlock()
+	return nil
 }
 
 // TestTunSetDefaultInterfaceDoesNotStallBehindInFlightNodeDial verifies that an
 // interface switch (roam) cancels an in-flight node dial immediately and resets
 // exitClient without blocking for the 15s node dial timeout.
 func TestTunSetDefaultInterfaceDoesNotStallBehindInFlightNodeDial(t *testing.T) {
-	bd := &blockingTunNodeDialer{
-		started: make(chan struct{}, 1),
-		errCh:   make(chan error, 1),
-	}
+	bc := newBlockingTunClient()
 
 	origOpen := openTUNFromFD
 	origCloseFD := closeOwnedTUNFD
-	origExit := tunExitDialFactory
-	origNode := tunNodeDialFactory
+	origOpenClient := tunOpenClient
 	openTUNFromFD = func(fd, mtu int) (wgtun.Device, error) { return newMockTUNDevice(mtu), nil }
 	closeOwnedTUNFD = func(int) {}
-	tunExitDialFactory = func(exitdial.DialerConfig) exit.DialFunc {
-		return func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
-			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
-		}
-	}
-	tunNodeDialFactory = func(exitdial.DialerConfig) exitdial.NodeDialer { return bd }
+	tunOpenClient = func(tnet.Config) (tunsession.Client, error) { return bc, nil }
 	t.Cleanup(func() {
 		openTUNFromFD = origOpen
 		closeOwnedTUNFD = origCloseFD
-		tunExitDialFactory = origExit
-		tunNodeDialFactory = origNode
+		tunOpenClient = origOpenClient
 		setTunProtectCallback(nil)
 	})
 
@@ -552,7 +623,7 @@ func TestTunSetDefaultInterfaceDoesNotStallBehindInFlightNodeDial(t *testing.T) 
 		dialDone <- err
 	}()
 	select {
-	case <-bd.started:
+	case <-bc.started:
 	case <-time.After(2 * time.Second):
 		t.Fatal("in-flight node dial did not start within 2s")
 	}
@@ -581,12 +652,12 @@ func TestTunSetDefaultInterfaceDoesNotStallBehindInFlightNodeDial(t *testing.T) 
 		t.Fatal("in-flight DialNode did not unblock promptly after roam")
 	}
 	select {
-	case err := <-bd.errCh:
+	case err := <-bc.errCh:
 		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("blockingTunNodeDialer saw err = %v, want context.Canceled", err)
+			t.Fatalf("blockingTunClient saw err = %v, want context.Canceled", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("blockingTunNodeDialer did not observe cancellation")
+		t.Fatal("blockingTunClient did not observe cancellation")
 	}
 }
 
@@ -736,24 +807,43 @@ func TestTunSessionDialNodePort22VsDirectTCPIP(t *testing.T) {
 	t.Cleanup(cleanup)
 
 	dialer := &dualPathTunNodeDialer{cl: cl}
+	nodePool := exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: dialer})
 
 	origOpen := openTUNFromFD
 	origCloseFD := closeOwnedTUNFD
-	origExit := tunExitDialFactory
-	origNode := tunNodeDialFactory
+	origOpenClient := tunOpenClient
 	openTUNFromFD = func(fd, mtu int) (wgtun.Device, error) { return newMockTUNDevice(mtu), nil }
 	closeOwnedTUNFD = func(int) {}
-	tunExitDialFactory = func(exitdial.DialerConfig) exit.DialFunc {
-		return func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
-			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
-		}
+	tunOpenClient = func(tnet.Config) (tunsession.Client, error) {
+		return &fakeTunClient{
+			dialContextFn: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				return nodePool.DialNode(ctx, host, port)
+			},
+			dialExitFn: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+				return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
+			},
+			setNodesFn: func(nodes []tnet.Node) {
+				entries := make([]exitdial.NodeEntry, len(nodes))
+				for i, n := range nodes {
+					entries[i] = exitdial.NodeEntry{Name: n.Name, HostKey: n.HostKey}
+				}
+				nodePool.UpdateNodes(entries)
+			},
+			notifyFn: nodePool.Reset,
+			closeFn: func() error {
+				nodePool.Close()
+				return nil
+			},
+		}, nil
 	}
-	tunNodeDialFactory = func(exitdial.DialerConfig) exitdial.NodeDialer { return dialer }
 	t.Cleanup(func() {
 		openTUNFromFD = origOpen
 		closeOwnedTUNFD = origCloseFD
-		tunExitDialFactory = origExit
-		tunNodeDialFactory = origNode
+		tunOpenClient = origOpenClient
 		setTunProtectCallback(nil)
 	})
 
