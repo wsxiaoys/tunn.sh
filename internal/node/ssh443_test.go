@@ -341,10 +341,11 @@ func TestRunSSH443Recovers22AfterRoamToOpenNetwork(t *testing.T) {
 	}
 }
 
-// logTriggerWriter forwards writes to w and invokes onMatch once when
-// w.String() contains substr.
+// logTriggerWriter forwards writes to w, tracks writes in a per-writer buffer,
+// and invokes onMatch once when that per-writer buffer contains substr.
 type logTriggerWriter struct {
 	w       *lockedBuf
+	seen    lockedBuf
 	substr  string
 	once    sync.Once
 	onMatch func()
@@ -352,7 +353,8 @@ type logTriggerWriter struct {
 
 func (l *logTriggerWriter) Write(p []byte) (int, error) {
 	n, err := l.w.Write(p)
-	if strings.Contains(l.w.String(), l.substr) {
+	_, _ = l.seen.Write(p[:n])
+	if strings.Contains(l.seen.String(), l.substr) {
 		l.once.Do(l.onMatch)
 	}
 	return n, err
@@ -369,7 +371,7 @@ func TestHandshakeAndRunConnectReconnectWording(t *testing.T) {
 	// fresh per-attempt connected booleans (matching Run's loop).
 	srv := newInnerServer(hostKey(t), "")
 	hsLog := &lockedBuf{}
-	runOneHandshake := func(wantLog string) {
+	runOneHandshake := func() {
 		client, server := net.Pipe()
 		csess, err := yamux.Client(client, yamuxConfig())
 		if err != nil {
@@ -387,7 +389,7 @@ func TestHandshakeAndRunConnectReconnectWording(t *testing.T) {
 		signalReady := func() { readyOnce.Do(func() { close(ready) }) }
 		logW := &logTriggerWriter{
 			w:       hsLog,
-			substr:  wantLog,
+			substr:  "test-room as node-1",
 			onMatch: signalReady,
 		}
 
@@ -404,7 +406,12 @@ func TestHandshakeAndRunConnectReconnectWording(t *testing.T) {
 				return
 			}
 			_ = pc.Send(proto.Msg{Type: proto.TypeWelcome, Room: "test-room", Name: "node-1"})
-			<-ready
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-ready:
+			case <-timer.C:
+			}
 		}()
 
 		attemptConnected := false
@@ -421,8 +428,8 @@ func TestHandshakeAndRunConnectReconnectWording(t *testing.T) {
 		}
 	}
 
-	runOneHandshake("✔ connected to test-room as node-1")
-	runOneHandshake("✔ reconnected to test-room as node-1")
+	runOneHandshake()
+	runOneHandshake()
 	s := hsLog.String()
 	if !strings.Contains(s, "✔ connected to test-room as node-1") {
 		t.Fatalf("first handshake missing 'connected to':\n%s", s)
