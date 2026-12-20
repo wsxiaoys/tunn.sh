@@ -71,13 +71,6 @@ func TestReplace(t *testing.T) {
 	}
 }
 
-func wantSnippetIncludeLine(cfg string) string {
-	if _, err := exec.LookPath("getent"); err == nil {
-		return IncludeDirective(cfg)
-	}
-	return IncludeLine
-}
-
 // The served snippet installs config.d/tunn.conf + Include and is idempotent:
 // running it twice leaves exactly one Include line and one managed file.
 func TestSnippetIdempotent(t *testing.T) {
@@ -88,7 +81,7 @@ func TestSnippetIdempotent(t *testing.T) {
 	runSnippet(t, home, script)
 
 	cfg := filepath.Join(home, ".ssh", "config")
-	wantInc := wantSnippetIncludeLine(cfg)
+	wantInc := IncludeDirective(cfg)
 	b, err := os.ReadFile(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -134,7 +127,7 @@ func TestSnippetPreservesUserConfig(t *testing.T) {
 	os.WriteFile(cfg, []byte(user+"\n"+Block("tunn.sh", "22", "")), 0o600)
 
 	runSnippet(t, home, Snippet("tunn.sh", "22", "~/.ssh/id"))
-	wantInc := wantSnippetIncludeLine(cfg)
+	wantInc := IncludeDirective(cfg)
 	b, _ := os.ReadFile(cfg)
 	wantCfg := wantInc + "\n\n" + user
 	if string(b) != wantCfg {
@@ -233,7 +226,7 @@ func TestDialBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(b), wantSnippetIncludeLine(cfg)); n != 1 {
+	if n := strings.Count(string(b), IncludeDirective(cfg)); n != 1 {
 		t.Fatalf("%d Include lines after two installs:\n%s", n, b)
 	}
 	ib, err := os.ReadFile(IncludePath(cfg))
@@ -710,9 +703,29 @@ func TestIncludeDirective(t *testing.T) {
 	if got := includeDirectiveFor("linux", "/tmp/sandbox/.ssh/config", "/root/.ssh"); got != "Include /tmp/sandbox/.ssh/config.d/tunn.conf" {
 		t.Errorf("mismatched unix dir = %q", got)
 	}
+	if got := includeDirectiveFor("windows", `D:\sandbox\.ssh\config`, `C:\Users\Alice\.ssh`); got != "Include D:/sandbox/.ssh/config.d/tunn.conf" {
+		t.Errorf("mismatched windows dir = %q", got)
+	}
 	// Spaces in path -> quoted absolute Include path.
 	if got := includeDirectiveFor("linux", "/tmp/my sandbox/.ssh/config", "/root/.ssh"); got != `Include "/tmp/my sandbox/.ssh/config.d/tunn.conf"` {
-		t.Errorf("spaced path = %q", got)
+		t.Errorf("spaced unix path = %q", got)
+	}
+	if got := includeDirectiveFor("windows", `D:\my sandbox\.ssh\config`, `C:\Users\Alice\.ssh`); got != `Include "D:/my sandbox/.ssh/config.d/tunn.conf"` {
+		t.Errorf("spaced windows path = %q", got)
+	}
+
+	// Switching between relative and absolute Include replaces in place (no duplicate).
+	incPath := "/tmp/sandbox/.ssh/config.d/tunn.conf"
+	absLine := "Include " + incPath
+	switched := ensureIncludeForPath(IncludeLine+"\n\nHost a\n  HostName b\n", absLine, incPath)
+	wantSwitched := absLine + "\n\nHost a\n  HostName b\n"
+	if switched != wantSwitched {
+		t.Errorf("relative->absolute switch:\ngot:  %q\nwant: %q", switched, wantSwitched)
+	}
+	switchedBack := ensureIncludeForPath(switched, IncludeLine, incPath)
+	wantBack := IncludeLine + "\n\nHost a\n  HostName b\n"
+	if switchedBack != wantBack {
+		t.Errorf("absolute->relative switch:\ngot:  %q\nwant: %q", switchedBack, wantBack)
 	}
 }
 

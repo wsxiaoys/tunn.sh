@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"os/user"
+	stdpath "path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -51,6 +52,16 @@ func IncludePath(configPath string) string {
 	return filepath.Join(filepath.Dir(configPath), filepath.FromSlash(IncludeRel))
 }
 
+func absConfigPath(configPath string) string {
+	if configPath == "" || filepath.IsAbs(configPath) {
+		return configPath
+	}
+	if abs, err := filepath.Abs(configPath); err == nil {
+		return abs
+	}
+	return configPath
+}
+
 // IncludeDirective returns the Include directive line to write into configPath.
 // When configPath lives in the user's real OpenSSH home directory (<pw_dir>/.ssh
 // on Unix, %USERPROFILE%\.ssh on Windows), it returns the portable relative
@@ -60,7 +71,7 @@ func IncludePath(configPath string) string {
 // portable OpenSSH resolves relative Include paths against pw_dir/.ssh rather
 // than $HOME/.ssh or dirname(-F).
 func IncludeDirective(configPath string) string {
-	return includeDirectiveFor(runtime.GOOS, configPath, defaultSSHDir(runtime.GOOS))
+	return includeDirectiveFor(runtime.GOOS, absConfigPath(configPath), defaultSSHDir(runtime.GOOS))
 }
 
 func defaultSSHDir(goos string) string {
@@ -77,10 +88,20 @@ func defaultSSHDir(goos string) string {
 }
 
 func includeDirectiveFor(goos, configPath, sshDir string) string {
+	if goos == "windows" {
+		cfgDir := stdpath.Dir(stdpath.Clean(strings.ReplaceAll(configPath, `\`, "/")))
+		if sshDir != "" {
+			wantDir := stdpath.Clean(strings.ReplaceAll(sshDir, `\`, "/"))
+			if strings.EqualFold(cfgDir, wantDir) {
+				return IncludeLine
+			}
+		}
+		return formatIncludeLine(stdpath.Join(cfgDir, IncludeRel))
+	}
 	if sshDir != "" {
 		cfgDir := filepath.Clean(filepath.Dir(configPath))
 		wantDir := filepath.Clean(sshDir)
-		if (goos == "windows" && strings.EqualFold(cfgDir, wantDir)) || cfgDir == wantDir {
+		if cfgDir == wantDir {
 			return IncludeLine
 		}
 	}
@@ -88,7 +109,7 @@ func includeDirectiveFor(goos, configPath, sshDir string) string {
 }
 
 func formatIncludeLine(incPath string) string {
-	p := filepath.ToSlash(filepath.Clean(incPath))
+	p := stdpath.Clean(strings.ReplaceAll(incPath, `\`, "/"))
 	if strings.ContainsAny(p, " \t") {
 		return fmt.Sprintf(`Include "%s"`, p)
 	}
@@ -209,10 +230,44 @@ func EnsureInclude(existing string) string {
 // moving Include below a Host/Match block requires `Host *` or `Match all`
 // above it to keep the Include unconditional).
 func EnsureIncludeFor(existing, includeLine string) string {
+	return ensureIncludeForPath(existing, includeLine, IncludeRel)
+}
+
+func ensureIncludeForPath(existing, includeLine, incPath string) string {
 	existing = normalizeConfigText(existing)
 	existing, _ = stripAllBlocks(existing)
-	if hasIncludeLine(existing, includeLine) {
-		return existing
+
+	candidates := managedIncludeCandidates(incPath)
+	candidates[includeLine] = true
+
+	lines := strings.Split(existing, "\n")
+	foundIdx := -1
+	var staleIndices []int
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if !candidates[t] {
+			continue
+		}
+		if foundIdx < 0 {
+			foundIdx = i
+		} else {
+			staleIndices = append(staleIndices, i)
+		}
+	}
+	if foundIdx >= 0 {
+		// Replace the first managed Include line in place if its form changed
+		// (e.g. relative <-> absolute), and drop any duplicate managed lines.
+		lines[foundIdx] = includeLine
+		if len(staleIndices) == 0 {
+			return strings.Join(lines, "\n")
+		}
+		for i := len(staleIndices) - 1; i >= 0; i-- {
+			idx := staleIndices[i]
+			before := strings.TrimRight(strings.Join(lines[:idx], "\n"), "\n")
+			after := strings.TrimLeft(strings.Join(lines[idx+1:], "\n"), "\n")
+			lines = strings.Split(joinAroundRemoval(before, after), "\n")
+		}
+		return strings.Join(lines, "\n")
 	}
 	trimmed := strings.TrimLeft(existing, "\n")
 	if trimmed == "" {
@@ -221,13 +276,14 @@ func EnsureIncludeFor(existing, includeLine string) string {
 	return includeLine + "\n\n" + strings.TrimRight(trimmed, "\n") + "\n"
 }
 
-func hasIncludeLine(s, includeLine string) bool {
-	for _, line := range strings.Split(s, "\n") {
-		if strings.TrimSpace(line) == includeLine {
-			return true
-		}
+func managedIncludeCandidates(incPath string) map[string]bool {
+	absSlash := stdpath.Clean(strings.ReplaceAll(incPath, `\`, "/"))
+	return map[string]bool{
+		IncludeLine:                           true,
+		formatIncludeLine(incPath):            true,
+		"Include " + absSlash:                 true,
+		fmt.Sprintf(`Include "%s"`, absSlash): true,
 	}
-	return false
 }
 
 // Install atomically installs or updates the managed ssh config at
@@ -244,6 +300,7 @@ func Install(path, relay, port, identity string, dialMode bool, binPath string) 
 }
 
 func installFor(goos, path, relay, port, identity string, dialMode bool, binPath string) (changed bool, err error) {
+	path = absConfigPath(path)
 	var blk string
 	if dialMode {
 		blk = DialBlockFor(goos, relay, port, identity, binPath)
@@ -269,7 +326,7 @@ func installFor(goos, path, relay, port, identity string, dialMode bool, binPath
 	}
 	raw := string(b)
 	incLine := includeDirectiveFor(goos, path, defaultSSHDir(goos))
-	next := EnsureIncludeFor(raw, incLine)
+	next := ensureIncludeForPath(raw, incLine, incPath)
 	cfgChanged := err != nil || next != raw
 	if cfgChanged {
 		if err := writeAtomic(path, []byte(next)); err != nil {
@@ -284,6 +341,7 @@ func installFor(goos, path, relay, port, identity string, dialMode bool, binPath
 // block from path, preserving the rest of the file and trimming excess blank
 // lines. It returns (false, nil) when nothing managed exists.
 func Remove(path string) (removed bool, err error) {
+	path = absConfigPath(path)
 	incPath := IncludePath(path)
 	if err := os.Remove(incPath); err == nil {
 		removed = true
@@ -342,13 +400,7 @@ func stripBlock(existing string) (string, bool) {
 }
 
 func stripIncludeLines(existing, incPath string) (string, bool) {
-	absSlash := filepath.ToSlash(filepath.Clean(incPath))
-	candidates := map[string]bool{
-		IncludeLine:              true,
-		formatIncludeLine(incPath): true,
-		"Include " + absSlash:    true,
-		fmt.Sprintf(`Include "%s"`, absSlash): true,
-	}
+	candidates := managedIncludeCandidates(incPath)
 	removed := false
 	for {
 		lines := strings.Split(existing, "\n")
@@ -404,6 +456,7 @@ func Refresh(path, relay string) (changed bool, err error) {
 }
 
 func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
+	path = absConfigPath(path)
 	incPath := IncludePath(path)
 	incBytes, incErr := os.ReadFile(incPath)
 	if incErr != nil && !os.IsNotExist(incErr) {
@@ -445,7 +498,7 @@ func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
 	}
 
 	incLine := includeDirectiveFor(goos, path, defaultSSHDir(goos))
-	nextCfg := EnsureIncludeFor(rawCfg, incLine)
+	nextCfg := ensureIncludeForPath(rawCfg, incLine, incPath)
 	cfgChanged := cfgErr != nil || nextCfg != rawCfg
 	if cfgChanged {
 		if err := writeAtomic(path, []byte(nextCfg)); err != nil {
@@ -542,6 +595,10 @@ chmod 600 "$inc_tmp"
 mv "$inc_tmp" "$inc"
 inc_line=` + shq(IncludeLine) + `
 pw_dir=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)
+if [ -z "$pw_dir" ]; then
+  u=$(id -un 2>/dev/null || true)
+  case "$u" in ''|*[!A-Za-z0-9._-]*) ;; *) eval "pw_dir=~$u"; [ "$pw_dir" != "~$u" ] || pw_dir="" ;; esac
+fi
 if [ -n "$pw_dir" ] && [ "$HOME" != "$pw_dir" ]; then
   case "$inc" in
     *" "*|*"	"*) inc_line="Include \"$inc\"" ;;
@@ -549,7 +606,8 @@ if [ -n "$pw_dir" ] && [ "$HOME" != "$pw_dir" ]; then
   esac
 fi
 if [ -f "$cfg" ]; then
-  awk -v s=` + shq(BlockStart) + ` -v e=` + shq(BlockEnd) + ` -v inc="$inc_line" -v bom="$(printf '\357\273\277')" '
+  INC_LINE="$inc_line" awk -v s=` + shq(BlockStart) + ` -v e=` + shq(BlockEnd) + ` -v bom="$(printf '\357\273\277')" '
+    BEGIN { inc = ENVIRON["INC_LINE"] }
     NR==1 && index($0,bom)==1 { $0=substr($0,length(bom)+1); norm=1 }
     { if (sub(/\r$/, "")) norm=1 }
     !skip && index($0,s)==1 { skip=1; bn=0; buf[++bn]=$0; next }
