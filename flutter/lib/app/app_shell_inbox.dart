@@ -50,7 +50,7 @@ extension _AppShellInbox on _AppShellState {
 
   void _onOpenInboxItem(InboxProjectionItem item) {
     final node = item.liveNode;
-    if (node != null && node.online) {
+    if (node != null && (node.online || node.sleeping)) {
       _inboxCoordinator.markOpened(item);
       unawaited(
         _openTerminal(

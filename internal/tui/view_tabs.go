@@ -198,14 +198,14 @@ func (m Model) nodesView(W int) string {
 	cells := func(i int) ([]string, bool) {
 		mem := rows[i]
 		n, on := m.onlineNode(mem)
-		status := "○ offline"
-		if on {
-			status = "● online"
+		switch {
+		case on:
+			return []string{m.you(mem), n.Platform, "● online"}, true
+		case m.sleepingNode(mem):
+			return []string{m.you(mem), "", "◐ sleeping"}, true
+		default:
+			return []string{m.you(mem), "", "○ offline"}, false
 		}
-		if !on {
-			return []string{m.you(mem), "", status}, false
-		}
-		return []string{m.you(mem), n.Platform, status}, true
 	}
 	return m.table(W, []string{"NAME", "OS", "STATUS"}, []int{listNameW, listInfoW, listStatusW},
 		len(rows), cells, func(i int) string { return m.nodeDetail(rows[i], W) })
@@ -218,7 +218,7 @@ func (m Model) nodeDetail(mem entry, W int) string {
 	row := func(label, val string) string { return t.Muted.Render(padRight(label, detailLabelW)) + val }
 	n, on := m.onlineNode(mem)
 	var lines []string
-	if on {
+	if on || m.sleepingNode(mem) {
 		lines = append(lines, row("ssh", cmd.Render(m.jumpCmd(mem))+copyHint))
 	} else {
 		lines = append(lines, row("start", cmd.Render(m.connectCmd())+copyHint+t.Muted.Render("  (on "+mem.Name+")")))

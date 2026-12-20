@@ -1001,8 +1001,9 @@ func TestInfoStatus(t *testing.T) {
 		}
 	}
 
-	// Verify plain-text `info` prints "sleeping" for offline configured-upstream nodes
-	// and "offline" for unconfigured-upstream and plain offline nodes.
+	// Verify plain-text `info` prints "sleeping" and the jump command for
+	// offline configured-upstream nodes, and "offline" without a jump command
+	// for unconfigured-upstream and plain offline nodes.
 	var textBuf bytes.Buffer
 	s.writeInfo(&textBuf, room, me, online)
 	text := textBuf.String()
@@ -1012,13 +1013,22 @@ func TestInfoStatus(t *testing.T) {
 			if !strings.Contains(line, "sleeping") {
 				t.Errorf("now-sleep line = %q, want sleeping", line)
 			}
+			if !strings.Contains(line, "ssh now-sleep.tunn") {
+				t.Errorf("now-sleep line = %q, want ssh now-sleep.tunn", line)
+			}
 		case strings.HasPrefix(line, "rig-unconfigured "):
 			if !strings.Contains(line, "offline") {
 				t.Errorf("rig-unconfigured line = %q, want offline", line)
 			}
+			if strings.Contains(line, "ssh rig-unconfigured.tunn") {
+				t.Errorf("rig-unconfigured line = %q, must not include ssh jump cmd", line)
+			}
 		case strings.HasPrefix(line, "plain-off "):
 			if !strings.Contains(line, "offline") {
 				t.Errorf("plain-off line = %q, want offline", line)
+			}
+			if strings.Contains(line, "ssh plain-off.tunn") {
+				t.Errorf("plain-off line = %q, must not include ssh jump cmd", line)
 			}
 		}
 	}

@@ -1163,6 +1163,36 @@ void main() {
     expect(addressText(tester), 'gpu.tunn:3000');
   });
 
+  testWidgets('a load error on a sleeping node shows bedtime icon and sleeping copy',
+      (tester) async {
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      nodes: const [RoomNode(name: 'sandbox', status: NodeStatus.sleeping)],
+    );
+
+    browserWorkspace.newTab(url: 'http://sandbox.tunn:3000');
+    await tester.pump();
+    factory.last.navigation.value =
+        navigationState(url: 'http://sandbox.tunn:3000');
+    factory.last.error.value = const BrowserLoadError(
+      url: 'http://sandbox.tunn:3000',
+      code: browserCannotConnectToHostErrorCode,
+      message: 'Could not connect to the server.',
+    );
+    await tester.pump();
+
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('load-error-title'))).data,
+      'sandbox is sleeping',
+    );
+    expect(find.byIcon(Icons.bedtime_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.wifi_off_rounded), findsNothing);
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('load-error-hint'))).data,
+      '`sandbox` is sleeping — retry to wake it, or open it from the Room screen.',
+    );
+  });
+
   testWidgets('the load error is a full-page view with Retry and Nodes',
       (tester) async {
     final browserWorkspace = await pumpBrowser(

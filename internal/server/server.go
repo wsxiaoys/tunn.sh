@@ -312,6 +312,7 @@ func (s *Server) initSSH(cfg Config) error {
 		m := tui.New(s.Mesh, res.Room.ID, res.Name(), s.Public.SSH())
 		m = m.WithPairing(s.Pair, s.PairLink) // invites and pairing share the registry
 		m = m.WithBrowser(s.Web != nil)       // browser pairing needs the relay
+		m = m.WithWakeable(s.nodeWakeable)    // offline exec-upstream nodes show as sleeping
 		// Bubble Tea's default SIGINT/SIGTERM handlers would trap the
 		// *server's* signals while anyone is connected.
 		return m, []tea.ProgramOption{tea.WithoutSignalHandler()}

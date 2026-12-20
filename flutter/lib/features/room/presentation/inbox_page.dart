@@ -512,7 +512,8 @@ class _InboxEntryRow extends StatelessWidget {
       nodeName: entry.nodeName,
       location: locationLabel,
     );
-    final nodeOnline = item.liveNode?.online ?? false;
+    final nodeReachable =
+        (item.liveNode?.online ?? false) || (item.liveNode?.sleeping ?? false);
     final trimmedSnippet = isInboxSnippetState(entry.alertState)
         ? entry.snippet.trim()
         : '';
@@ -630,7 +631,7 @@ class _InboxEntryRow extends StatelessWidget {
               horizontal: TunnSpace.md,
               vertical: 10,
             ),
-            child: nodeOnline
+            child: nodeReachable
                 ? rowContent
                 : Opacity(opacity: 0.72, child: rowContent),
           ),

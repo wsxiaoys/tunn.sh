@@ -132,10 +132,8 @@ bool isBrowserCannotConnectError(int code) =>
     code == browserCannotConnectToHostErrorCode ||
     code == browserAndroidCannotConnectErrorCode;
 
-/// The room-node name a `<name>.tunn` host names, when the room reports that
-/// node as offline (or does not know it at all), or null when the host names no
-/// room node — or one the room reports as online.
-String? browserOfflineNodeName(String url, Iterable<RoomNode> nodes) {
+/// Extracts the `<node>` label from a `<node>.tunn` URL, or null otherwise.
+String? _tunnNodeName(String url) {
   final host = browserHostOf(url);
   if (host == null) {
     return null;
@@ -145,15 +143,38 @@ String? browserOfflineNodeName(String url, Iterable<RoomNode> nodes) {
     return null;
   }
   final nodeName = host.substring(0, host.length - suffix.length);
-  if (nodeName.isEmpty) {
+  return nodeName.isEmpty ? null : nodeName;
+}
+
+/// The room-node name a `<name>.tunn` host names, when the room reports that
+/// node as offline (or does not know it at all), or null when the host names no
+/// room node — or one the room reports as online or sleeping.
+String? browserOfflineNodeName(String url, Iterable<RoomNode> nodes) {
+  final nodeName = _tunnNodeName(url);
+  if (nodeName == null) {
     return null;
   }
   for (final node in nodes) {
     if (node.name == nodeName) {
-      return node.online ? null : nodeName;
+      return (node.online || node.sleeping) ? null : nodeName;
     }
   }
   return nodeName;
+}
+
+/// The room-node name a `<name>.tunn` host names when the room reports that
+/// node as sleeping, or null otherwise.
+String? browserSleepingNodeName(String url, Iterable<RoomNode> nodes) {
+  final nodeName = _tunnNodeName(url);
+  if (nodeName == null) {
+    return null;
+  }
+  for (final node in nodes) {
+    if (node.name == nodeName) {
+      return node.sleeping ? nodeName : null;
+    }
+  }
+  return null;
 }
 
 /// The URL a load failure is described against: the failing URL the web view
@@ -167,16 +188,21 @@ String _errorUrl(BrowserLoadError error, String? fallbackUrl) =>
 /// Builds the "why did this fail" hint shown under a load error, or null when
 /// the failure carries no useful, specific advice.
 ///
-/// A failure against a `<node>.tunn` host whose node is offline (or unknown)
-/// points at the Room screen; a plain connection refusal points at the service
-/// on the port. [fallbackUrl] stands in for a failure whose payload carried no
-/// URL, so the hint still names the host the user asked for.
+/// A failure against a `<node>.tunn` host whose node is sleeping or offline
+/// (or unknown) points at waking/starting it; a plain connection refusal points
+/// at the service on the port. [fallbackUrl] stands in for a failure whose
+/// payload carried no URL, so the hint still names the host the user asked for.
 String? browserLoadErrorHint(
   BrowserLoadError error,
   Iterable<RoomNode> nodes, {
   String? fallbackUrl,
 }) {
   final url = _errorUrl(error, fallbackUrl);
+  final sleepingNode = browserSleepingNodeName(url, nodes);
+  if (sleepingNode != null) {
+    return '`$sleepingNode` is sleeping — retry to wake it, or open it from '
+        'the Room screen.';
+  }
   final offlineNode = browserOfflineNodeName(url, nodes);
   if (offlineNode != null) {
     return '`$offlineNode` looks offline — bring it online from the Room '
@@ -193,17 +219,21 @@ String? browserLoadErrorHint(
   return null;
 }
 
-/// The concise headline for a full-page load-failure state: `<node> is offline`
-/// when the failing host names a room node the room reports as offline (or
-/// unknown), `Can't reach <host>` otherwise, and a generic line when the URL
-/// carries no host at all. [fallbackUrl] stands in for a failure whose payload
-/// carried no URL.
+/// The concise headline for a full-page load-failure state: `<node> is
+/// sleeping` when the failing host names a sleeping room node, `<node> is
+/// offline` when the room reports it as offline (or unknown), `Can't reach
+/// <host>` otherwise, and a generic line when the URL carries no host at all.
+/// [fallbackUrl] stands in for a failure whose payload carried no URL.
 String browserLoadErrorTitle(
   BrowserLoadError error,
   Iterable<RoomNode> nodes, {
   String? fallbackUrl,
 }) {
   final url = _errorUrl(error, fallbackUrl);
+  final sleepingNode = browserSleepingNodeName(url, nodes);
+  if (sleepingNode != null) {
+    return '$sleepingNode is sleeping';
+  }
   final offlineNode = browserOfflineNodeName(url, nodes);
   if (offlineNode != null) {
     return '$offlineNode is offline';

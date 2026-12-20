@@ -193,12 +193,14 @@ class BrowserLoadErrorView extends StatelessWidget {
     required this.hint,
     required this.message,
     required this.offline,
+    this.sleeping = false,
     required this.onRetry,
     required this.onNodes,
     super.key,
   });
 
-  /// The concise headline, e.g. `Can't reach gpu.tunn` or `gpu is offline`.
+  /// The concise headline, e.g. `Can't reach gpu.tunn`, `gpu is sleeping`, or
+  /// `gpu is offline`.
   final String title;
 
   /// The actionable advice for the failure, or null when there is none.
@@ -211,13 +213,22 @@ class BrowserLoadErrorView extends StatelessWidget {
   /// swaps the icon from a generic unreachable page to a severed connection.
   final bool offline;
 
+  /// Whether the failing host is a room node the room reports as sleeping,
+  /// which shows a sleep icon instead of a severed connection.
+  final bool sleeping;
+
   final VoidCallback onRetry;
   final VoidCallback onNodes;
 
   @override
   Widget build(BuildContext context) {
+    final icon = sleeping
+        ? Icons.bedtime_rounded
+        : offline
+        ? Icons.wifi_off_rounded
+        : Icons.cloud_off_rounded;
     return BrowserStateView(
-      badge: Icon(offline ? Icons.wifi_off_rounded : Icons.cloud_off_rounded),
+      badge: Icon(icon),
       title: title,
       titleKey: const ValueKey('load-error-title'),
       message: hint,

@@ -780,6 +780,67 @@ void main() {
         expect(codeInput, findsNothing);
       },
     );
+
+    testWidgets(
+      'labels sleeping exit nodes as Sleeping and offline nodes as Offline',
+      (tester) async {
+        const nodes = <RoomNode>[
+          RoomNode(
+            name: 'tokyo-vps',
+            status: NodeStatus.online,
+            relay: true,
+            nat: 'cone',
+          ),
+          RoomNode(
+            name: 'now-sandbox',
+            status: NodeStatus.sleeping,
+            relay: true,
+          ),
+          RoomNode(
+            name: 'archive-01',
+            status: NodeStatus.offline,
+            relay: true,
+          ),
+        ];
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: _darkTheme(),
+            home: const Scaffold(
+              body: NetworkSheet(
+                state: NetworkSheetStateData(
+                  nodes: nodes,
+                  selectedNodeName: null,
+                  status: BrowserExitStatus.off,
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
+        await tester.pumpAndSettle();
+
+        final sleepingTile = find.byKey(
+          const ValueKey('exit-option-now-sandbox'),
+        );
+        final offlineTile = find.byKey(
+          const ValueKey('exit-option-archive-01'),
+        );
+        expect(sleepingTile, findsOneWidget);
+        expect(offlineTile, findsOneWidget);
+        expect(
+          find.descendant(of: sleepingTile, matching: find.text('Sleeping')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: offlineTile, matching: find.text('Offline')),
+          findsOneWidget,
+        );
+        expect(tester.widget<ListTile>(sleepingTile).enabled, isFalse);
+        expect(tester.widget<ListTile>(offlineTile).enabled, isFalse);
+      },
+    );
   });
 }
 

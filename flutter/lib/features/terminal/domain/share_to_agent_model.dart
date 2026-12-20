@@ -130,6 +130,7 @@ class ShareToAgentNodeOption {
   const ShareToAgentNodeOption({
     required this.name,
     required this.isOnline,
+    this.isSleeping = false,
     this.isRecent = false,
     this.harnesses = const <String>[],
     this.recentDirs = const <String>[],
@@ -140,6 +141,7 @@ class ShareToAgentNodeOption {
 
   final String name;
   final bool isOnline;
+  final bool isSleeping;
   final bool isRecent;
 
   /// Coding-agent harness ids available on this node. Any empty (`''`) shell

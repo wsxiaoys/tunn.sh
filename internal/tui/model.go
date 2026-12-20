@@ -151,9 +151,18 @@ type Model struct {
 	browser  bool
 	link     *pair.Link // the open dialog's link
 
-	room   store.Room
-	online map[string]mesh.NodeInfo
-	gen    uint64
+	room     store.Room
+	online   map[string]mesh.NodeInfo
+	wakeable func(store.Node) bool
+	gen      uint64
+}
+
+// WithWakeable configures a predicate reporting whether an offline node is
+// backed by a configured exec upstream that wakes it on connect. A nil
+// predicate treats no node as wakeable.
+func (m Model) WithWakeable(fn func(store.Node) bool) Model {
+	m.wakeable = fn
+	return m
 }
 
 // New builds a Model for `self` (the ssh key running the TUI) in room roomID.

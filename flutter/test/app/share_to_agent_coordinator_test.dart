@@ -145,6 +145,7 @@ _pumpCoordinatorHost(
   SftpSession? auxSftpSession,
   Future<SftpSession> Function()? onOpenSftp,
   bool failTerminalConnect = false,
+  List<RoomNode>? nodes,
 }) async {
   final shareService = _FakeShareHandoffService(pendingShare: pendingShare);
   addTearDown(shareService.dispose);
@@ -152,14 +153,16 @@ _pumpCoordinatorHost(
   final roomController = RoomController(
     InMemoryRoomRepository(paired: true),
     FakeRoomClient(
-      info: const RoomInfo(
+      info: RoomInfo(
         room: 'test-room',
         self: 'phone',
-        nodes: <RoomNode>[
-          RoomNode(name: 'dev-mini', status: NodeStatus.offline),
-          RoomNode(name: 'workstation-a', status: NodeStatus.online),
-          RoomNode(name: 'build-box', status: NodeStatus.online),
-        ],
+        nodes:
+            nodes ??
+            const <RoomNode>[
+              RoomNode(name: 'dev-mini', status: NodeStatus.offline),
+              RoomNode(name: 'workstation-a', status: NodeStatus.online),
+              RoomNode(name: 'build-box', status: NodeStatus.online),
+            ],
       ),
     ),
   );
@@ -861,6 +864,37 @@ void main() {
         expect(lateSession.writtenFiles, isEmpty);
         expect(sftpRepo.connectCalls, 0);
         expect(harness.auxSession.newTabCalls, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'buildNodeOptions sets isSleeping for sleeping nodes and keeps them after online nodes',
+      (tester) async {
+        final sftpRepo = FakeSftpRepository.callback(
+          (_) => FakeSftpSession(home: '/home/dev'),
+        );
+        final harness = await _pumpCoordinatorHost(
+          tester,
+          sftpRepository: sftpRepo,
+          nodes: const <RoomNode>[
+            RoomNode(name: 'now-sandbox', status: NodeStatus.sleeping),
+            RoomNode(name: 'dev-mini', status: NodeStatus.offline),
+            RoomNode(name: 'workstation-a', status: NodeStatus.online),
+          ],
+        );
+
+        final options = harness.coordinator.buildNodeOptions();
+        expect(options.map((n) => n.name).toList(), <String>[
+          'workstation-a',
+          'now-sandbox',
+          'dev-mini',
+        ]);
+        expect(options[0].isOnline, isTrue);
+        expect(options[0].isSleeping, isFalse);
+        expect(options[1].isOnline, isFalse);
+        expect(options[1].isSleeping, isTrue);
+        expect(options[2].isOnline, isFalse);
+        expect(options[2].isSleeping, isFalse);
       },
     );
   });

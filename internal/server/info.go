@@ -362,6 +362,7 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, 
 			r.cmd = mesh.JumpCmd(m.Name)
 		} else if s.nodeWakeable(m) {
 			r.status = nodeStatusSleeping
+			r.cmd = mesh.JumpCmd(m.Name)
 		} else {
 			r.status = nodeStatusOffline
 		}
