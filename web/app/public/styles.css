@@ -99,6 +99,7 @@ main {
 }
 
 .crumb a { font-weight: 700; }
+.crumb a.app-label { font-weight: 400; }
 .crumb a:hover { color: var(--accent); }
 .crumb .sep, .crumb .cur { color: var(--muted); }
 
@@ -344,6 +345,35 @@ main {
   margin: 0 0 1.25rem;
 }
 
+.section-desc {
+  margin: -0.45rem 0 1.15rem;
+  max-width: 66ch;
+  font-size: 14.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.section-desc code {
+  font-size: 0.9em;
+  color: var(--text);
+}
+
+.section-desc strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.section-desc a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--accent-border);
+}
+
+.section-desc a:hover {
+  text-decoration-color: var(--accent);
+}
+
 .gallery {
   display: grid;
   grid-auto-flow: column;
@@ -362,6 +392,10 @@ main {
     overflow-x: visible;
     padding-bottom: 0;
   }
+}
+
+.gallery-top {
+  margin-top: 1.5rem;
 }
 
 .shot {

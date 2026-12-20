@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#161616" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f6f4" media="(prefers-color-scheme: light)">
+<meta name="description" content="Connect Rex on desktop and mobile to your laptops, servers, containers, and cloud sandboxes over ssh://&lt;user&gt;@&lt;node&gt;.tunn — works anywhere SSH works.">
+<title>Rex over tunn.sh SSH — tunn.sh</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<main>
+  <nav class="topnav" aria-label="Primary">
+    <div class="crumb">
+      <a class="app-label" href="/">app</a>
+      <a href="https://tunn.sh">tunn.sh</a>
+      <span class="sep">/</span>
+      <span class="cur">rex</span>
+    </div>
+    <div class="navlinks">
+      <a href="/">app</a>
+      <a href="#desktop">desktop</a>
+      <a href="#mobile">mobile</a>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <p class="eyebrow"><span class="dot" aria-hidden="true"></span>Rex + tunn.sh</p>
+    <h1>Rex over tunn.sh SSH.</h1>
+    <p class="lead">
+      Reach your Rex servers on laptops, servers, containers, and cloud
+      sandboxes via <code>ssh://&lt;user&gt;@&lt;node&gt;.tunn</code> — from
+      Rex on desktop or mobile. Works anywhere SSH works.
+    </p>
+    <div class="downloads">
+      <a class="btn btn-primary" href="#desktop">Desktop setup →</a>
+      <a class="btn" href="#mobile">Mobile setup</a>
+    </div>
+  </header>
+
+  <section class="section" id="node">
+    <h2 class="section-label"># -- 01 / remote node</h2>
+    <p class="section-desc">
+      Install <code>rex server</code> and join your <code>tunn.sh</code> room
+      on any laptop, server, container, or cloud sandbox.
+    </p>
+    <div class="terminal-box">
+      <span class="note"># on the machine, container, or sandbox you want to reach</span>
+      <span class="cmd"><span class="ps">$ </span>rex server install</span>
+      <span class="cmd"><span class="ps">$ </span>ssh tunn.sh connect --code &lt;code&gt; | sh</span>
+    </div>
+  </section>
+
+  <section class="section" id="desktop">
+    <h2 class="section-label"># -- 02 / desktop (rex for mac &amp; cli)</h2>
+    <p class="section-desc">
+      Install the <code>tunn.sh</code> dialer once to add
+      <code>Host *.tunn</code> to <code>~/.ssh/config</code>. Rex for Mac and
+      the <code>rex</code> CLI connect straight to
+      <code>ssh://&lt;user&gt;@&lt;node&gt;.tunn</code> out of the box (Rex
+      requires an explicit username in the SSH URL).
+    </p>
+    <div class="terminal-box">
+      <span class="note"># 1. install the tunn.sh dialer on your computer</span>
+      <span class="cmd"><span class="ps">$ </span>ssh tunn.sh install | sh</span>
+      <span class="note"># 2. connect from Rex CLI or Rex for Mac (username is required by Rex)</span>
+      <span class="cmd"><span class="ps">$ </span>rex -S ssh://alice@dev-box.tunn ls</span>
+      <span class="cmd"><span class="ps">&gt; </span>Rex for Mac → Add Host → ssh://alice@dev-box.tunn</span>
+    </div>
+  </section>
+
+  <section class="section" id="mobile">
+    <h2 class="section-label"># -- 03 / mobile (rex for ios &amp; ipados)</h2>
+    <p class="section-desc">
+      Pair the <a href="/">tunn.sh mobile app</a> and turn on
+      <strong>system VPN</strong> so <code>*.tunn</code> resolves system-wide.
+      Then authorize Rex's SSH key in your room and add
+      <code>ssh://&lt;user&gt;@&lt;node&gt;.tunn</code> in Rex.
+    </p>
+    <div class="terminal-box">
+      <span class="note"># 1. enable *.tunn resolution in the tunn.sh app</span>
+      <span class="cmd"><span class="ps">&gt; </span>tunn.sh app → Network → System VPN</span>
+      <span class="note"># 2. copy Rex's public key and add it as a device in your room</span>
+      <span class="cmd"><span class="ps">&gt; </span>Rex → Remote Hosts → SSH Key → Copy Public Key</span>
+      <span class="cmd"><span class="ps">$ </span>ssh tunn.sh  # [2] devices → a → paste key</span>
+      <span class="note"># 3. add each node in Rex (username is required)</span>
+      <span class="cmd"><span class="ps">&gt; </span>Rex → Remote Hosts → Add Host → ssh://alice@dev-box.tunn</span>
+    </div>
+    <div class="gallery gallery-top">
+      <figure class="shot">
+        <button class="shot-frame" type="button" data-zoom="/assets/rex-mobile-vpn.svg" aria-label="Zoom tunn.sh System VPN setup mockup">
+          <img src="/assets/rex-mobile-vpn.svg" width="786" height="1704" alt="tunn.sh mobile app Network sheet with System VPN enabled in Direct mode so *.tunn resolves for other apps" loading="lazy">
+        </button>
+        <figcaption>
+          <span class="shot-title">1. Enable system VPN</span>
+          <span class="shot-desc">Turns on system-wide <code>*.tunn</code> resolution in the <code>tunn.sh</code> app for Rex and other apps.</span>
+        </figcaption>
+      </figure>
+      <figure class="shot">
+        <button class="shot-frame" type="button" data-zoom="/assets/rex-mobile-key.svg" aria-label="Zoom Rex SSH Key screen mockup">
+          <img src="/assets/rex-mobile-key.svg" width="786" height="1704" alt="Rex for iOS SSH Key screen showing ECDSA P-256 public key in Secure Enclave, Copy Public Key action, and trusted *.tunn hosts" loading="lazy">
+        </button>
+        <figcaption>
+          <span class="shot-title">2. Authorize Rex's SSH key</span>
+          <span class="shot-desc">Copy Rex's public key and add it to your <code>tunn.sh</code> room once to access every node.</span>
+        </figcaption>
+      </figure>
+      <figure class="shot">
+        <button class="shot-frame" type="button" data-zoom="/assets/rex-mobile-hosts.svg" aria-label="Zoom Rex Remote Hosts screen mockup">
+          <img src="/assets/rex-mobile-hosts.svg" width="786" height="1704" alt="Rex for iOS Remote Hosts screen showing ssh://alice@dev-box.tunn and ssh://alice@mac-mini.tunn connected" loading="lazy">
+        </button>
+        <figcaption>
+          <span class="shot-title">3. Add <code>ssh://&lt;user&gt;@&lt;node&gt;.tunn</code></span>
+          <span class="shot-desc">Add your nodes under remote hosts (Rex requires an explicit username) and connect straight into your running sessions.</span>
+        </figcaption>
+      </figure>
+    </div>
+    <p class="download-note">
+      # system VPN uses the OS VPN slot. You can also attach to the same Rex sessions directly inside <a href="/">the tunn.sh app</a>.
+    </p>
+  </section>
+
+  <section class="section" id="notes">
+    <h2 class="section-label"># -- good to know</h2>
+    <ul class="extras">
+      <li>
+        <span class="k">direct + resilient</span>
+        <span class="v">Races direct QUIC (LAN or NAT hole-punched) against an encrypted relay and upgrades live without dropping SSH — surviving sleep and Wi-Fi / 5G switches.</span>
+      </li>
+      <li>
+        <span class="k">same host everywhere</span>
+        <span class="v">The same <code>dev-box.tunn</code> hostname also works with standard <code>ssh</code>, <code>scp</code>, <code>rsync</code>, and VS Code / Cursor Remote-SSH.</span>
+      </li>
+      <li>
+        <span class="k">e2e encrypted</span>
+        <span class="v">Your SSH key is your identity. Traffic stays end-to-end encrypted between your device and your node on both direct and relay paths.</span>
+      </li>
+    </ul>
+  </section>
+
+  <footer>
+    <span># no account, no signup — your SSH key is the identity</span>
+    <div class="foot-links">
+      <a href="/">app</a>
+      <a href="https://tunn.sh">tunn.sh</a>
+      <a href="/privacy-policy">privacy</a>
+      <a href="https://github.com/wsxiaoys/tunn.sh/blob/master/docs/guide.md">guide</a>
+      <a href="https://github.com/wsxiaoys/tunn.sh">github</a>
+      <span>apache-2.0</span>
+    </div>
+  </footer>
+</main>
+<dialog id="lightbox" class="lightbox" aria-label="Screenshot preview">
+  <img id="lightbox-img" alt="">
+</dialog>
+<script src="/app.js"></script>
+</body>
+</html>

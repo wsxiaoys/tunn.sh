@@ -479,6 +479,15 @@ export default {
       return withHeaders(resp, "text/html; charset=utf-8");
     }
 
+    if (path === "/rex" || path === "/rex/") {
+      const assetReq = new Request(
+        new URL("/rex.html", url.origin),
+        request,
+      );
+      const resp = await env.ASSETS.fetch(assetReq);
+      return withHeaders(resp, "text/html; charset=utf-8");
+    }
+
     if (path === "/.well-known/apple-app-site-association") {
       const teamId = env.TUNN_ASC_TEAM_ID?.trim();
       if (!teamId) {
