@@ -501,4 +501,78 @@ class TunnVpnBridgeTest {
             TunnVpnRuntime.resetForTest()
         }
     }
+
+    @Test
+    fun queryStateClearsStaleExitNodeAndStatusWhenTunnelIsDirect() {
+        TunnVpnRuntime.resetForTest()
+        try {
+            TunnVpnRuntime.nativeApi = object : TunnVpnNativeApi {
+                override fun registerProtect(vpnService: VpnService): Boolean = true
+                override fun clearProtect() = Unit
+                override fun start(
+                    fd: Int,
+                    mtu: Int,
+                    relay: String,
+                    user: String,
+                    keyPEM: String,
+                    hostKeyLine: String,
+                    nodesJSON: String,
+                    exitNode: String,
+                    routePolicy: String,
+                    upstreamDNS: String,
+                ): String = """{"id":"tun-direct","node":"tokyo","status":"direct_wan"}"""
+
+                override fun stop(id: String): String = """{"ok":true}"""
+                override fun updateNodes(id: String, nodesJSON: String): String = """{"ok":true}"""
+                override fun setExit(id: String, nodeName: String): String = """{"ok":true}"""
+                override fun setRoutePolicy(id: String, policy: String): String = """{"ok":true}"""
+                override fun setRewriteHosts(id: String, originsJSON: String): String = """{"ok":true}"""
+                override fun status(id: String): String = """{"ok":true,"node":"","status":"","policy":""}"""
+            }
+
+            TunnVpnRuntime.postMainOverride = { it() }
+            TunnVpnRuntime.executorOverride = { it.run() }
+            TunnVpnRuntime.startForegroundServiceOverride = { _, _ -> }
+            TunnVpnRuntime.isProfileInstalledOverride = { true }
+
+            val context = mock(Context::class.java)
+            `when`(context.applicationContext).thenReturn(context)
+
+            val pfd = mock(ParcelFileDescriptor::class.java)
+            `when`(pfd.detachFd()).thenReturn(42)
+
+            val service = mock(TunnVpnService::class.java)
+            `when`(service.establishTun()).thenReturn(pfd)
+
+            val params = TunnVpnStartParams(
+                relay = "tunn.sh:22",
+                user = "tunn.sh",
+                keyPEM = "KEY",
+                hostKeyLine = "ssh-ed25519 AAAA",
+                nodesJSON = "[]",
+                exitNode = "tokyo",
+                routePolicy = "",
+                upstreamDNS = "",
+            )
+
+            var started: Result<TunnVpnSnapshot>? = null
+            TunnVpnRuntime.requestStart(context, params) { started = it }
+            TunnVpnRuntime.onServiceStart(service)
+            assertTrue(started?.isSuccess == true)
+            assertEquals("tokyo", TunnVpnRuntime.currentSnapshot(true).exitNode)
+            assertEquals("direct_wan", TunnVpnRuntime.currentSnapshot(true).exitStatus)
+
+            var queried: TunnVpnSnapshot? = null
+            TunnVpnRuntime.queryState(profileInstalled = true) { queried = it }
+
+            assertEquals(TunnVpnStatus.CONNECTED, queried?.status)
+            assertNull(queried?.exitNode)
+            assertEquals("", queried?.exitStatus)
+            assertNull(TunnVpnRuntime.currentSnapshot(true).exitNode)
+            assertEquals("", TunnVpnRuntime.currentSnapshot(true).exitStatus)
+            verify(service).updateNotification(null)
+        } finally {
+            TunnVpnRuntime.resetForTest()
+        }
+    }
 }
