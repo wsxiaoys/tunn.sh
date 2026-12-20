@@ -265,6 +265,7 @@ class TerminalSessionController extends ChangeNotifier {
   bool _lastTabClosed = false;
   bool _lastTabCloseConfirmed = false;
   bool _disposed = false;
+  bool _reconnectOnIntentInFlight = false;
   int _snapToBottomRevision = 0;
 
   TerminalConnectionStatus get status => _status;
@@ -594,13 +595,54 @@ class TerminalSessionController extends ChangeNotifier {
     if (_disposed) {
       return;
     }
+    final wasFocused = _focus.isFocused;
     await disconnect();
+    if (_disposed) {
+      return;
+    }
+    if (wasFocused) {
+      _focus.prepareForResumeReconnect();
+    }
     await connect();
   }
 
   void _markReconnectDisconnected() {
     _setStatus(TerminalConnectionStatus.disconnected, reason: 'reconnect');
     _notifyStatus();
+  }
+
+  /// Reconnects once via [reconnect] when this session is parked in
+  /// [TerminalConnectionStatus.disconnected] (or
+  /// [TerminalConnectionStatus.failed] when [allowFailed] is true) in response
+  /// to explicit user intent: tapping the terminal/overlay, tapping Reconnect,
+  /// typing/sending input, or focusing/activating the tab.
+  ///
+  /// Returns `true` when the session was eligible and the user intent was
+  /// consumed (either starting a reconnect or coalescing with an in-flight
+  /// reconnect-on-intent), and `false` otherwise.
+  bool reconnectOnUserIntent({bool allowFailed = false}) {
+    if (_disposed ||
+        _lastTabClosed ||
+        _transport.isDisconnecting ||
+        _reconnect.isReconnecting) {
+      return false;
+    }
+    final canReconnect =
+        _status == TerminalConnectionStatus.disconnected ||
+        (allowFailed && _status == TerminalConnectionStatus.failed);
+    if (!canReconnect) {
+      return false;
+    }
+    if (_reconnectOnIntentInFlight) {
+      return true;
+    }
+    _reconnectOnIntentInFlight = true;
+    unawaited(
+      reconnect().whenComplete(() {
+        _reconnectOnIntentInFlight = false;
+      }),
+    );
+    return true;
   }
 
   /// Signals that this terminal gained user/app focus and sends best-effort
@@ -612,6 +654,9 @@ class TerminalSessionController extends ChangeNotifier {
     _focus.notifyFocus(force: force);
     if (!wasFocused && _focus.isFocused) {
       _ctrl.onFocusChanged(true);
+    }
+    if (force || !wasFocused) {
+      reconnectOnUserIntent();
     }
   }
 
@@ -657,15 +702,34 @@ class TerminalSessionController extends ChangeNotifier {
     return _reconnect.handleAppResumed(isActive: isActive);
   }
 
-  void sendKey(VtKey key, {bool shift = false}) =>
-      _io.sendKey(key, shift: shift);
+  void sendKey(VtKey key, {bool shift = false}) {
+    if (reconnectOnUserIntent()) {
+      return;
+    }
+    _io.sendKey(key, shift: shift);
+  }
 
-  void sendText(String text) => _io.sendText(text);
+  void sendText(String text) {
+    if (reconnectOnUserIntent()) {
+      return;
+    }
+    _io.sendText(text);
+  }
 
-  void sendControl(VtKey key) => _io.sendControl(key);
+  void sendControl(VtKey key) {
+    if (reconnectOnUserIntent()) {
+      return;
+    }
+    _io.sendControl(key);
+  }
 
   /// Sends pre-encoded user input bytes (e.g. from [VtTerminalView.onInput]).
-  void sendInputBytes(Uint8List bytes) => _io.sendInputBytes(bytes);
+  void sendInputBytes(Uint8List bytes) {
+    if (reconnectOnUserIntent()) {
+      return;
+    }
+    _io.sendInputBytes(bytes);
+  }
 
   /// Feeds viewport resize dimensions and pixel geometry into the engine and
   /// debounced remote PTY resize path.
@@ -684,9 +748,19 @@ class TerminalSessionController extends ChangeNotifier {
   /// `onBeforeInput` chord): with Ctrl or Alt toggled, the next typed character
   /// becomes a chord for the shell instead of text. Falls back to plain text
   /// for a character the terminal cannot encode as a chord.
-  void sendModifierChord(String char) => _io.sendModifierChord(char);
+  void sendModifierChord(String char) {
+    if (reconnectOnUserIntent()) {
+      return;
+    }
+    _io.sendModifierChord(char);
+  }
 
-  void paste(String text) => _io.paste(text);
+  void paste(String text) {
+    if (reconnectOnUserIntent()) {
+      return;
+    }
+    _io.paste(text);
+  }
 
   void forceResize() => _io.forceResize();
 

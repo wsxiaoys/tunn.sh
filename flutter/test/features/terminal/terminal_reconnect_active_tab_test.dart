@@ -64,8 +64,8 @@ void main() {
       expect(controller.activeTab?.id, 't2');
       expect(controller.isSwitchingTab, isFalse);
 
-      // Simulate unexpected L1/stream termination (`stream_closed`).
-      firstSession.triggerDrop();
+      // Simulate unexpected L1/stream error (`stream_error`).
+      firstSession.emitStdoutError(Exception('stream reset'));
       await reconnected.future.timeout(const Duration(seconds: 2));
       await Future<void>.delayed(Duration.zero);
 
