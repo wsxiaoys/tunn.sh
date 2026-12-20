@@ -118,9 +118,13 @@ func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstr
 	if err := baseCtx.Err(); err != nil {
 		return err
 	}
-	if s.isNodeOnline(roomID, nodeKey) {
+	if s.Mesh.HoldsNode(roomID, nodeKey) {
 		return nil
 	}
+	// Capture the registration token before waking so waitForNodeAttach
+	// requires a genuine reattach (a new registration or local hold) rather
+	// than returning immediately on a stale presence entry or old lease.
+	baseline, hasBaseline := s.Mesh.NodeRegistration(roomID, nodeKey)
 	ticket, err := s.mintTicket(roomID, roomRev, "", execTicketTTL)
 	if err != nil {
 		slog.Warn("wake ticket mint failed", "upstream", upstreamKey, "room", roomID, "node", nodeName, "err", err)
@@ -156,7 +160,7 @@ func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstr
 		_ = resp.Body.Close()
 		waitCtx, waitCancel := context.WithTimeout(baseCtx, s.wakeWaitTimeout())
 		defer waitCancel()
-		return s.waitForNodeAttach(waitCtx, roomID, nodeKey, nodeName)
+		return s.waitForNodeAttach(waitCtx, roomID, nodeKey, nodeName, baseline, hasBaseline)
 	case http.StatusNotImplemented:
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, wakeMaxDiscardBody))
 		return errWakeUnsupported
@@ -171,19 +175,21 @@ func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstr
 	}
 }
 
-func (s *Server) isNodeOnline(roomID, nodeKey string) bool {
-	for _, info := range s.Mesh.Online(roomID) {
-		if info.Key == nodeKey {
-			return true
-		}
+func (s *Server) nodeAttachedSince(roomID, nodeKey, baseline string, hasBaseline bool) bool {
+	if s.Mesh.HoldsNode(roomID, nodeKey) {
+		return true
 	}
-	return false
+	reg, ok := s.Mesh.NodeRegistration(roomID, nodeKey)
+	if !ok {
+		return false
+	}
+	return !hasBaseline || reg != baseline
 }
 
-func (s *Server) waitForNodeAttach(ctx context.Context, roomID, nodeKey, nodeName string) error {
+func (s *Server) waitForNodeAttach(ctx context.Context, roomID, nodeKey, nodeName, baseline string, hasBaseline bool) error {
 	for {
 		ch := s.Mesh.Watch()
-		if s.isNodeOnline(roomID, nodeKey) {
+		if s.nodeAttachedSince(roomID, nodeKey, baseline, hasBaseline) {
 			return nil
 		}
 		select {
