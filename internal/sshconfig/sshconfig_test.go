@@ -81,7 +81,7 @@ func TestSnippetIdempotent(t *testing.T) {
 	runSnippet(t, home, script)
 
 	cfg := filepath.Join(home, ".ssh", "config")
-	wantInc := IncludeDirective(cfg)
+	wantInc := wantSHIncludeLine(cfg)
 	b, err := os.ReadFile(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +127,7 @@ func TestSnippetPreservesUserConfig(t *testing.T) {
 	os.WriteFile(cfg, []byte(user+"\n"+Block("tunn.sh", "22", "")), 0o600)
 
 	runSnippet(t, home, Snippet("tunn.sh", "22", "~/.ssh/id"))
-	wantInc := IncludeDirective(cfg)
+	wantInc := wantSHIncludeLine(cfg)
 	b, _ := os.ReadFile(cfg)
 	wantCfg := wantInc + "\n\n" + user
 	if string(b) != wantCfg {
@@ -226,7 +226,7 @@ func TestDialBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(b), IncludeDirective(cfg)); n != 1 {
+	if n := strings.Count(string(b), wantSHIncludeLine(cfg)); n != 1 {
 		t.Fatalf("%d Include lines after two installs:\n%s", n, b)
 	}
 	ib, err := os.ReadFile(IncludePath(cfg))
@@ -407,6 +407,17 @@ func runSnippet(t *testing.T, home, script string) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("snippet: %v\n%s", err, out)
 	}
+}
+
+// wantSHIncludeLine returns the Include line BlockInstaller is expected to
+// emit for cfg on this host. On Windows (Git Bash), getent is absent and ~$u
+// yields empty, so the sh snippet cannot detect HOME != pw_dir and keeps the
+// relative IncludeLine.
+func wantSHIncludeLine(cfg string) string {
+	if runtime.GOOS == "windows" {
+		return IncludeLine
+	}
+	return IncludeDirective(cfg)
 }
 
 func TestDialBlockForWindows(t *testing.T) {
