@@ -100,6 +100,15 @@ func (l *Listener) CloseResumeByOwner(owner string) {
 	l.resume.CloseByOwner(owner)
 }
 
+// CloseAllResumeSessions gracefully closes every active or detached resumed
+// session and reports how many were closed. Nil-safe.
+func (l *Listener) CloseAllResumeSessions() int {
+	if l == nil || l.resume == nil {
+		return 0
+	}
+	return l.resume.CloseGracefulAll()
+}
+
 // BusyResumeSessions reports how many resumed sessions carried traffic within
 // quietWindow, plus the most recent activity timestamp (zero when none).
 // Nil-safe.

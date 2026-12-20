@@ -20,6 +20,7 @@ import (
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/sshconfig"
+	"tunn.sh/internal/x/link/listener"
 )
 
 // Test seams for runConnect / runDaemon.
@@ -240,6 +241,15 @@ func runDaemonLoop(cfg node.Config, stderr io.Writer, requirePrefsFile bool) int
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	sigGrace := newResumeGraceSignal(stderr)
+	defer sigGrace.Stop()
+	prevOnDirect := cfg.OnDirectListener
+	cfg.OnDirectListener = func(l *listener.Listener) {
+		sigGrace.attach(l)
+		if prevOnDirect != nil {
+			prevOnDirect(l)
+		}
+	}
 	if err := runNode(ctx, cfg); err != nil {
 		fmt.Fprintln(stderr, err)
 		var fatal *node.FatalError

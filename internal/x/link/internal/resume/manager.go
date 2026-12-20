@@ -104,6 +104,22 @@ func (m *Manager) CloseByOwner(owner string) int {
 	return len(victims)
 }
 
+// CloseGracefulAll gracefully closes every active or detached session in the
+// table (sending a CLOSE frame on connected sessions and terminating detached
+// sessions immediately) and reports how many sessions were closed.
+func (m *Manager) CloseGracefulAll() int {
+	m.mu.Lock()
+	victims := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		victims = append(victims, s)
+	}
+	m.mu.Unlock()
+	for _, s := range victims {
+		s.closeGraceful()
+	}
+	return len(victims)
+}
+
 // SessionCount reports the number of live (active + detached) sessions.
 func (m *Manager) SessionCount() int {
 	m.mu.Lock()

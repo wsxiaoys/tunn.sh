@@ -595,3 +595,14 @@ func TestResumeServerConfigGraceTTL(t *testing.T) {
 		})
 	}
 }
+
+func TestCloseAllResumeSessionsNilSafe(t *testing.T) {
+	t.Parallel()
+	var nilListener *Listener
+	if n := nilListener.CloseAllResumeSessions(); n != 0 {
+		t.Fatalf("nil Listener.CloseAllResumeSessions() = %d, want 0", n)
+	}
+	if n := (&Listener{}).CloseAllResumeSessions(); n != 0 {
+		t.Fatalf("Listener without resume manager CloseAllResumeSessions() = %d, want 0", n)
+	}
+}
