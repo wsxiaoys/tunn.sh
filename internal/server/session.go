@@ -52,10 +52,10 @@ func (s *Server) refusedAtDoor(sess ssh.Session) (res store.LookupResult, ok, re
 // run: the client discovery, dial, and push registration surface, plus help.
 // A paired app is access-only: it cannot open the room TUI or administer the
 // room, and the node and onboarding commands (connect, download, install,
-// sync) as well as `skills@` SFTP/SCP are refused. `ssh -J` to a node is
-// handleDirectTCPIP's. An ssh device (a key added from the TUI, kind "ssh") is
-// not limited here: it is the room owner's key, manages the room, and may also
-// be a node.
+// sync) are refused. The read-only `skills@` SFTP/SCP surface is allowed, and
+// `ssh -J` to a node is handleDirectTCPIP's. An ssh device (a key added from
+// the TUI, kind "ssh") is not limited here: it is the room owner's key,
+// manages the room, and may also be a node.
 var appCommands = map[string]bool{
 	"info": true, "signal": true, "diag": true, "push": true,
 	"help": true, "--help": true, "-h": true,
