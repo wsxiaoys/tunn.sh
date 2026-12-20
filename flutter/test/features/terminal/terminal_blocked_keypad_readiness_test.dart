@@ -15,7 +15,13 @@ import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_trac
 import '../../support/room_doubles.dart';
 import '../../support/terminal_doubles.dart';
 
-TermState _twoTabState({required String activeId}) => TermState(
+TermState _twoTabState({
+  required String activeId,
+  AgentStatus tab2Status = const AgentStatus(
+    state: AgentState.blocked,
+    kind: AgentBlockedKind.permission,
+  ),
+}) => TermState(
   muxer: 'rex',
   tabs: [
     TerminalTab(
@@ -28,10 +34,7 @@ TermState _twoTabState({required String activeId}) => TermState(
       id: 'tab-2',
       title: 'claude',
       active: activeId == 'tab-2',
-      status: const AgentStatus(
-        state: AgentState.blocked,
-        kind: AgentBlockedKind.permission,
-      ),
+      status: tab2Status,
     ),
   ],
 );
@@ -91,8 +94,6 @@ void main() {
           statePollInterval: const Duration(hours: 1),
           cpuWarmupDelay: const Duration(hours: 1),
           switchRedrawGrace: const Duration(seconds: 10),
-          optimisticUnblockTtl: const Duration(seconds: 30),
-          optimisticUnblockReconcileDelay: const Duration(hours: 1),
         );
         addTearDown(controller.dispose);
         final focusNode = FocusNode();
@@ -173,11 +174,21 @@ void main() {
         expect(controller.isBlockedKeypadReady, isTrue);
         expect(_keypadOpacities(tester), everyElement(1.0));
 
-        // Tapping '1' now sends '1' and optimistically unblocks the tab.
+        // Tapping '1' now sends '1' and schedules a confirmed reply poll.
+        aux.state = _twoTabState(
+          activeId: 'tab-2',
+          tab2Status: const AgentStatus(state: AgentState.working),
+        );
         await tester.tap(find.text('1'));
-        await tester.pumpAndSettle();
+        await tester.pump();
 
         expect(aux.sent.map(String.fromCharCodes), ['1']);
+        expect(controller.isActiveTabBlocked, isTrue);
+
+        // Once the fast reply poll confirms working, the keypad collapses.
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pumpAndSettle();
+
         expect(controller.isActiveTabBlocked, isFalse);
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
       },
@@ -202,8 +213,6 @@ void main() {
           cpuWarmupDelay: const Duration(hours: 1),
           switchRedrawGrace: const Duration(seconds: 10),
           switchResetGrace: const Duration(seconds: 10),
-          optimisticUnblockTtl: const Duration(seconds: 30),
-          optimisticUnblockReconcileDelay: const Duration(hours: 1),
         );
         addTearDown(controller.dispose);
         final focusNode = FocusNode();
@@ -269,11 +278,21 @@ void main() {
         expect(controller.isBlockedKeypadReady, isTrue);
         expect(_keypadOpacities(tester), everyElement(1.0));
 
-        // Now tapping '1' delivers to tab-2 and optimistically unblocks.
+        // Now tapping '1' delivers to tab-2 and schedules a confirmed reply poll.
+        aux.state = _twoTabState(
+          activeId: 'tab-2',
+          tab2Status: const AgentStatus(state: AgentState.working),
+        );
         await tester.tap(find.text('1'));
-        await tester.pumpAndSettle();
+        await tester.pump();
 
         expect(aux.sent.map(String.fromCharCodes), ['1']);
+        expect(controller.isActiveTabBlocked, isTrue);
+
+        // Once the fast reply poll confirms working, the tab unblocks.
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pumpAndSettle();
+
         expect(controller.isActiveTabBlocked, isFalse);
         expect(controller.activeTab?.status?.state, AgentState.working);
       },

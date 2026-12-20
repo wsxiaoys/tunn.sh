@@ -70,46 +70,91 @@ TermState _blockedState({AgentStatus status = _blockedT1}) => TermState(
 );
 
 void main() {
-  group('TerminalSessionController optimistic unblock', () {
+  group('TerminalSessionController blocked reply poll', () {
     test(
-      'immediately flips isActiveTabBlocked to false, projects activeTab as working, and triggers accelerated reconcile poll',
+      'single prompt reply stays blocked at t=0, confirms working on +250ms poll, and cancels +750ms follow-up',
       () {
         fakeAsync((async) {
-          final baseTime = DateTime.utc(2026, 12, 11, 10, 0, 1);
           final aux = ControllableAuxSession(state: _blockedState());
           final controller = TerminalSessionController(
             host: buildHost('laptop'),
             repository: FakeTerminalRepository.immediate(aux),
             statePollInterval: const Duration(hours: 1),
             cpuWarmupDelay: const Duration(hours: 1),
-            optimisticUnblockReconcileDelay: const Duration(milliseconds: 40),
-            clock: () => async.getClock(baseTime).now(),
           );
           addTearDown(controller.dispose);
 
           unawaited(controller.connect());
           async.flushMicrotasks();
           expect(controller.isActiveTabBlocked, isTrue);
-          expect(controller.activeTab?.status?.state, AgentState.blocked);
           final pollsBefore = aux.fetchStateCalls;
 
           var notifications = 0;
           controller.addListener(() => notifications += 1);
 
-          // Node will confirm working on the accelerated reconcile poll.
+          // Node transitions to working before the +250ms poll lands.
           aux.state = _blockedState(status: _workingT1);
-          controller.markActiveTabOptimisticallyUnblocked();
+          controller.notifyBlockedReplySent();
 
-          // Immediate optimistic projection.
+          // No optimistic mutation at t=0.
+          expect(controller.isActiveTabBlocked, isTrue);
+          expect(controller.activeTab?.status, _blockedT1);
+          expect(notifications, 0);
+
+          // Just before +250ms: still waiting.
+          async.elapse(const Duration(milliseconds: 249));
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, pollsBefore);
+          expect(controller.isActiveTabBlocked, isTrue);
+
+          // At +250ms: first fast poll confirms working and cancels follow-up.
+          async.elapse(const Duration(milliseconds: 1));
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, pollsBefore + 1);
           expect(controller.isActiveTabBlocked, isFalse);
-          expect(controller.activeTab?.status?.state, AgentState.working);
-          expect(controller.activeTab?.status?.since, isEmpty);
+          expect(controller.activeTab?.status, _workingT1);
           expect(notifications, 1);
 
-          // Accelerated reconcile fires without waiting for statePollInterval.
-          async.elapse(const Duration(milliseconds: 40));
+          // Past +750ms: follow-up poll was canceled, so no extra fetchState.
+          async.elapse(const Duration(milliseconds: 1000));
           async.flushMicrotasks();
-          expect(aux.fetchStateCalls, greaterThan(pollsBefore));
+          expect(aux.fetchStateCalls, pollsBefore + 1);
+        });
+      },
+    );
+
+    test(
+      'slow unblock stays blocked on +250ms poll and unblocks cleanly on +750ms follow-up',
+      () {
+        fakeAsync((async) {
+          final aux = ControllableAuxSession(state: _blockedState());
+          final controller = TerminalSessionController(
+            host: buildHost('laptop'),
+            repository: FakeTerminalRepository.immediate(aux),
+            statePollInterval: const Duration(hours: 1),
+            cpuWarmupDelay: const Duration(hours: 1),
+          );
+          addTearDown(controller.dispose);
+
+          unawaited(controller.connect());
+          async.flushMicrotasks();
+          expect(controller.isActiveTabBlocked, isTrue);
+          final pollsBefore = aux.fetchStateCalls;
+
+          controller.notifyBlockedReplySent();
+
+          // First poll at +250ms still returns blocked -> stays blocked.
+          async.elapse(const Duration(milliseconds: 250));
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, pollsBefore + 1);
+          expect(controller.isActiveTabBlocked, isTrue);
+          expect(controller.activeTab?.status, _blockedT1);
+
+          // Agent finishes processing before +750ms follow-up.
+          aux.state = _blockedState(status: _workingT1);
+          async.elapse(const Duration(milliseconds: 500));
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, pollsBefore + 2);
           expect(controller.isActiveTabBlocked, isFalse);
           expect(controller.activeTab?.status, _workingT1);
         });
@@ -117,128 +162,197 @@ void main() {
     );
 
     test(
-      'early poll returning the same blockedSince does not flicker back to blocked, and TTL expiry rolls back to blocked',
+      'multi-question prompt stays blocked across Q1 (same since) and Q2 (newer since), resets timers on rapid replies, and unblocks on final answer',
       () {
         fakeAsync((async) {
-          final baseTime = DateTime.utc(2026, 12, 11, 10, 0, 1);
           final aux = ControllableAuxSession(state: _blockedState());
           final controller = TerminalSessionController(
             host: buildHost('laptop'),
             repository: FakeTerminalRepository.immediate(aux),
             statePollInterval: const Duration(hours: 1),
             cpuWarmupDelay: const Duration(hours: 1),
-            optimisticUnblockTtl: const Duration(milliseconds: 80),
-            optimisticUnblockReconcileDelay: const Duration(milliseconds: 20),
-            clock: () => async.getClock(baseTime).now(),
           );
           addTearDown(controller.dispose);
 
           unawaited(controller.connect());
           async.flushMicrotasks();
+          final pollsBefore = aux.fetchStateCalls;
+
+          var everUnblocked = false;
+          controller.addListener(() {
+            if (!controller.isActiveTabBlocked) {
+              everUnblocked = true;
+            }
+          });
+
+          // Q1 answered at t=0; remote stays blocked with the SAME `since`.
+          controller.notifyBlockedReplySent();
           expect(controller.isActiveTabBlocked, isTrue);
 
-          controller.markActiveTabOptimisticallyUnblocked();
-          expect(controller.isActiveTabBlocked, isFalse);
-
-          // Early poll at +25ms returns the SAME blockedSince: must stay working.
-          async.elapse(const Duration(milliseconds: 25));
+          // +250ms poll still sees blocked (same `since`).
+          async.elapse(const Duration(milliseconds: 250));
           async.flushMicrotasks();
-          expect(controller.isActiveTabBlocked, isFalse);
-          expect(controller.activeTab?.status?.state, AgentState.working);
-
-          // Advance clock past TTL and let the expiry timer fire: rolls back!
-          var notificationsAfterTtl = 0;
-          controller.addListener(() => notificationsAfterTtl += 1);
-          async.elapse(const Duration(milliseconds: 60));
-          async.flushMicrotasks();
-
+          expect(aux.fetchStateCalls, pollsBefore + 1);
           expect(controller.isActiveTabBlocked, isTrue);
-          expect(controller.activeTab?.status, _blockedT1);
-          expect(notificationsAfterTtl, greaterThanOrEqualTo(1));
-        });
-      },
-    );
+          expect(everUnblocked, isFalse);
 
-    test(
-      'poll returning a newer blockedSince immediately clears optimistic unblock and surfaces blocked again',
-      () {
-        fakeAsync((async) {
-          final baseTime = DateTime.utc(2026, 12, 11, 10, 0, 1);
-          final aux = ControllableAuxSession(state: _blockedState());
-          final controller = TerminalSessionController(
-            host: buildHost('laptop'),
-            repository: FakeTerminalRepository.immediate(aux),
-            statePollInterval: const Duration(hours: 1),
-            cpuWarmupDelay: const Duration(hours: 1),
-            optimisticUnblockTtl: const Duration(seconds: 30),
-            optimisticUnblockReconcileDelay: const Duration(hours: 1),
-            clock: () => async.getClock(baseTime).now(),
-          );
-          addTearDown(controller.dispose);
-
-          unawaited(controller.connect());
-          async.flushMicrotasks();
-          expect(controller.isActiveTabBlocked, isTrue);
-
-          controller.markActiveTabOptimisticallyUnblocked();
-          expect(controller.isActiveTabBlocked, isFalse);
-
-          var notifications = 0;
-          controller.addListener(() => notifications += 1);
-
-          // A brand-new blocked prompt arrives with a different `since`.
+          // Q2 answered at t=400ms; remote moves to newer `blockedSince`.
+          // Calling notifyBlockedReplySent() cancels Q1's +750ms follow-up
+          // and schedules fresh +250ms (t=650ms) and +750ms (t=1150ms) polls.
+          async.elapse(const Duration(milliseconds: 150));
           aux.state = _blockedState(status: _blockedT1Newer);
-          controller.refreshState();
-          async.flushMicrotasks();
+          controller.notifyBlockedReplySent();
 
+          // t=650ms (+250ms from Q2): poll runs and sees newer blockedSince.
+          async.elapse(const Duration(milliseconds: 250));
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, pollsBefore + 2);
           expect(controller.isActiveTabBlocked, isTrue);
           expect(controller.activeTab?.status, _blockedT1Newer);
-          expect(notifications, greaterThanOrEqualTo(1));
+          expect(everUnblocked, isFalse);
+
+          // t=750ms (when Q1's canceled follow-up would have fired): no poll.
+          async.elapse(const Duration(milliseconds: 100));
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, pollsBefore + 2);
+
+          // Final answer at t=800ms; remote transitions to working.
+          async.elapse(const Duration(milliseconds: 50));
+          aux.state = _blockedState(status: _workingT1);
+          controller.notifyBlockedReplySent();
+          expect(controller.isActiveTabBlocked, isTrue);
+
+          // +250ms from final answer -> unblocks cleanly and cancels follow-up.
+          async.elapse(const Duration(milliseconds: 250));
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, pollsBefore + 3);
+          expect(controller.isActiveTabBlocked, isFalse);
+          expect(controller.activeTab?.status, _workingT1);
+
+          // No further polls after unblock.
+          async.elapse(const Duration(seconds: 2));
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, pollsBefore + 3);
         });
       },
     );
 
     test(
-      'clears expectedBlockedTabId before live state arrives and protects against immediate stale blocked poll',
+      'is a no-op when tab is not blocked and guards misordered follow-up delay',
       () {
         fakeAsync((async) {
-          final baseTime = DateTime.utc(2026, 12, 11, 10, 0, 1);
-          final completer = Completer<TermState?>();
-          final aux = ControllableAuxSession(state: _blockedState());
+          final aux = ControllableAuxSession(
+            state: _blockedState(status: _workingT1),
+          );
           final controller = TerminalSessionController(
             host: buildHost('laptop'),
-            repository: FakeTerminalRepository.immediate(
-              _PendingFirstPollAux(completer.future, aux),
-            ),
+            repository: FakeTerminalRepository.immediate(aux),
             statePollInterval: const Duration(hours: 1),
             cpuWarmupDelay: const Duration(hours: 1),
-            optimisticUnblockTtl: const Duration(seconds: 5),
-            optimisticUnblockReconcileDelay: const Duration(hours: 1),
-            clock: () => async.getClock(baseTime).now(),
+            blockedReplyFollowUpDelay: const Duration(milliseconds: 200),
           );
           addTearDown(controller.dispose);
 
-          controller.expectBlockedTab('t1');
           unawaited(controller.connect());
           async.flushMicrotasks();
-          expect(controller.isActiveTabBlocked, isTrue);
-          expect(controller.isExpectedBlockedTab, isTrue);
+          final pollsBefore = aux.fetchStateCalls;
 
-          controller.markActiveTabOptimisticallyUnblocked();
-          expect(controller.isExpectedBlockedTab, isFalse);
-          expect(controller.isActiveTabBlocked, isFalse);
-
-          // First live poll arrives still showing t1 blocked -> stays projected working.
-          completer.complete(_blockedState());
+          // Active tab is working -> notifyBlockedReplySent is a no-op.
+          controller.notifyBlockedReplySent();
+          async.elapse(const Duration(seconds: 2));
           async.flushMicrotasks();
-          expect(controller.isActiveTabBlocked, isFalse);
-          expect(controller.activeTab?.status?.state, AgentState.working);
+          expect(aux.fetchStateCalls, pollsBefore);
+
+          // Now become blocked; misordered followUp <= pollDelay only runs the
+          // first poll and does not schedule a second timer.
+          aux.state = _blockedState();
+          controller.refreshState();
+          async.flushMicrotasks();
+          final pollsWhileBlocked = aux.fetchStateCalls;
+
+          controller.notifyBlockedReplySent();
+          async.elapse(const Duration(seconds: 2));
+          async.flushMicrotasks();
+          expect(aux.fetchStateCalls, pollsWhileBlocked + 1);
         });
       },
     );
+
+    test('disconnect cancels pending reply-poll timers', () {
+      fakeAsync((async) {
+        final aux = ControllableAuxSession(state: _blockedState());
+        final controller = TerminalSessionController(
+          host: buildHost('laptop'),
+          repository: FakeTerminalRepository.immediate(aux),
+          statePollInterval: const Duration(hours: 1),
+          cpuWarmupDelay: const Duration(hours: 1),
+        );
+        addTearDown(controller.dispose);
+
+        unawaited(controller.connect());
+        async.flushMicrotasks();
+        final pollsBefore = aux.fetchStateCalls;
+
+        controller.notifyBlockedReplySent();
+        unawaited(controller.disconnect());
+        async.flushMicrotasks();
+
+        async.elapse(const Duration(seconds: 2));
+        async.flushMicrotasks();
+        expect(aux.fetchStateCalls, pollsBefore);
+      });
+    });
+
+    test('dispose cancels pending reply-poll timers', () {
+      fakeAsync((async) {
+        final aux = ControllableAuxSession(state: _blockedState());
+        final controller = TerminalSessionController(
+          host: buildHost('laptop'),
+          repository: FakeTerminalRepository.immediate(aux),
+          statePollInterval: const Duration(hours: 1),
+          cpuWarmupDelay: const Duration(hours: 1),
+        );
+
+        unawaited(controller.connect());
+        async.flushMicrotasks();
+        final pollsBefore = aux.fetchStateCalls;
+
+        controller.notifyBlockedReplySent();
+        controller.dispose();
+
+        async.elapse(const Duration(seconds: 2));
+        async.flushMicrotasks();
+        expect(aux.fetchStateCalls, pollsBefore);
+      });
+    });
+
+    test('tab switch cancels pending reply-poll timers', () {
+      fakeAsync((async) {
+        final aux = ControllableAuxSession(state: _blockedState());
+        final controller = TerminalSessionController(
+          host: buildHost('laptop'),
+          repository: FakeTerminalRepository.immediate(aux),
+          statePollInterval: const Duration(hours: 1),
+          cpuWarmupDelay: const Duration(hours: 1),
+        );
+        addTearDown(controller.dispose);
+
+        unawaited(controller.connect());
+        async.flushMicrotasks();
+        final pollsBefore = aux.fetchStateCalls;
+
+        controller.notifyBlockedReplySent();
+        unawaited(controller.selectTab('t2'));
+        async.flushMicrotasks();
+
+        async.elapse(const Duration(seconds: 2));
+        async.flushMicrotasks();
+        expect(aux.fetchStateCalls, pollsBefore);
+      });
+    });
   });
 
-  group('TerminalBlockedKeypad optimistic unblock key matrix', () {
+  group('TerminalBlockedKeypad reply poll key matrix', () {
     Future<
       ({
         TerminalSessionController controller,
@@ -257,8 +371,6 @@ void main() {
         repository: FakeTerminalRepository.immediate(aux),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
-        optimisticUnblockTtl: const Duration(seconds: 30),
-        optimisticUnblockReconcileDelay: const Duration(hours: 1),
       );
       addTearDown(controller.dispose);
       final focusNode = FocusNode();
@@ -286,12 +398,13 @@ void main() {
     }
 
     testWidgets(
-      'Tab, Space, Up, Down, Show keyboard, and Standard keys do NOT trigger optimistic unblock',
+      'Tab, Space, Up, Down, Show keyboard, and Standard keys do NOT trigger fast reply poll',
       (tester) async {
         var dismissed = 0;
         final env = await pumpKeypad(tester, onDismiss: () => dismissed += 1);
+        final pollsBefore = env.aux.fetchStateCalls;
 
-        final nonUnblockingKeys = <Finder>[
+        final nonReplyKeys = <Finder>[
           find.text('Tab'),
           find.text('Space'),
           find.byIcon(Icons.keyboard_arrow_up_rounded),
@@ -300,14 +413,15 @@ void main() {
           find.byKey(keyboardBarExitBlockedKey),
         ];
 
-        for (final finder in nonUnblockingKeys) {
+        for (final finder in nonReplyKeys) {
           await tester.tap(finder);
-          await tester.pump();
+          await tester.pump(const Duration(seconds: 1));
           expect(
-            env.controller.isActiveTabBlocked,
-            isTrue,
-            reason: '$finder must not trigger optimistic unblock',
+            env.aux.fetchStateCalls,
+            pollsBefore,
+            reason: '$finder must not trigger blocked reply poll',
           );
+          expect(env.controller.isActiveTabBlocked, isTrue);
         }
         expect(dismissed, 1);
       },
@@ -324,24 +438,31 @@ void main() {
       ),
     ]) {
       testWidgets(
-        '${entry.name} sends input and triggers optimistic unblock immediately',
+        '${entry.name} sends input, stays blocked at t=0, and unblocks on +250ms poll',
         (tester) async {
           final env = await pumpKeypad(tester);
+          final pollsBefore = env.aux.fetchStateCalls;
 
+          env.aux.state = _blockedState(status: _workingT1);
           await tester.tap(entry.finder);
           await tester.pump();
 
           expect(env.aux.sent.map(String.fromCharCodes), [entry.expectedByte]);
+          expect(env.controller.isActiveTabBlocked, isTrue);
+          expect(env.aux.fetchStateCalls, pollsBefore);
+
+          await tester.pump(const Duration(milliseconds: 250));
+          expect(env.aux.fetchStateCalls, pollsBefore + 1);
           expect(env.controller.isActiveTabBlocked, isFalse);
-          expect(env.controller.activeTab?.status?.state, AgentState.working);
+          expect(env.controller.activeTab?.status, _workingT1);
         },
       );
     }
   });
 
-  group('TerminalPage & AppShell optimistic unblock integration', () {
+  group('TerminalPage & AppShell blocked reply poll integration', () {
     testWidgets(
-      'tapping y on TerminalBlockedKeypad immediately dismisses keypad and shows post-unblock Next blocked pill',
+      'tapping y on TerminalBlockedKeypad collapses keypad on +250ms confirmation and shows timed post-unblock Next blocked pill',
       (tester) async {
         tester.view.physicalSize = const Size(360, 800);
         tester.view.devicePixelRatio = 1.0;
@@ -376,26 +497,66 @@ void main() {
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
         expect(find.byKey(terminalNextBlockedPillKey), findsOneWidget);
 
-        // Tap `y` on the blocked keypad: keypad collapses immediately and the
-        // post-unblock Next blocked pill stays visible without waiting for a poll.
+        // Tap `y`: keypad stays visible at t=0 until live state confirms working.
+        aux.state = _blockedState(status: _workingT1);
         await tester.tap(find.text('y'));
         await tester.pump();
+
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(workspace.activeSession!.isActiveTabBlocked, isTrue);
+
+        // +250ms poll confirms working -> keypad collapses, post-unblock pill stays visible.
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pumpAndSettle();
 
         expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
         expect(find.byKey(terminalNextBlockedPillKey), findsOneWidget);
         expect(workspace.activeSession!.isActiveTabBlocked, isFalse);
 
-        // Advance past nextBlockedPillDuration (7s) -> post-unblock pill auto-dismisses
-        // (proving it transitioned from the sticky while-blocked pill to the
-        // timed post-unblock pill).
-        aux.state = _blockedState(status: _workingT1);
+        // Advance past nextBlockedPillDuration (7s) -> post-unblock pill auto-dismisses.
         await tester.pump(const Duration(seconds: 8));
         expect(find.byKey(terminalNextBlockedPillKey), findsNothing);
       },
     );
 
     testWidgets(
-      'sending compose text on a blocked tab immediately triggers optimistic unblock',
+      'multi-question prompt keeps TerminalBlockedKeypad visible until final answer confirms working',
+      (tester) async {
+        final aux = ControllableAuxSession(state: _blockedState());
+        final (:workspace, controller: _, themeController: _) =
+            await pumpTerminalPage(
+              tester,
+              session: aux,
+              hostName: 'laptop',
+              viewportSize: const Size(390, 844),
+            );
+
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+
+        // Q1 answered; remote remains blocked with same since -> keypad never disappears.
+        await tester.tap(find.text('1'));
+        await tester.pump();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(workspace.activeSession!.isActiveTabBlocked, isTrue);
+
+        // Q2 answered; remote transitions to working -> keypad collapses at +250ms.
+        aux.state = _blockedState(status: _workingT1);
+        await tester.tap(find.text('2'));
+        await tester.pump();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(workspace.activeSession!.isActiveTabBlocked, isFalse);
+      },
+    );
+
+    testWidgets(
+      'sending compose text on a blocked tab triggers fast poll and unblocks once live state confirms working',
       (tester) async {
         final aux = ControllableAuxSession(state: _blockedState());
         final (:workspace, controller: _, themeController: _) =
@@ -414,9 +575,17 @@ void main() {
         expect(find.byType(TextField), findsOneWidget);
         expect(workspace.activeSession!.isActiveTabBlocked, isTrue);
 
+        aux.state = _blockedState(status: _workingT1);
         await tester.enterText(find.byType(TextField), 'proceed');
         await tester.pump();
         await tester.tap(find.byTooltip('Send'));
+        await tester.pump();
+
+        // Still blocked at t=0.
+        expect(workspace.activeSession!.isActiveTabBlocked, isTrue);
+
+        // Flush delayed Enter (120ms) and first reply poll (250ms).
+        await tester.pump(const Duration(milliseconds: 250));
         await tester.pump();
 
         expect(workspace.activeSession!.isActiveTabBlocked, isFalse);
@@ -424,15 +593,11 @@ void main() {
           workspace.activeSession!.activeTab?.status?.state,
           AgentState.working,
         );
-
-        // Flush the 120ms delayed Enter timer cleanly.
-        aux.state = _blockedState(status: _workingT1);
-        await tester.pump(const Duration(milliseconds: 500));
       },
     );
 
     testWidgets(
-      'tapping Enter on TerminalBlockedKeypad in AppShell immediately propagates working to RoomController and clears Inbox badge',
+      'tapping Enter on TerminalBlockedKeypad in AppShell collapses keypad and updates RoomController on +250ms confirmation',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
@@ -515,18 +680,7 @@ void main() {
           AgentState.blocked,
         );
 
-        // Tap Enter on the blocked keypad.
-        await tester.tap(find.byKey(keyboardBarBlockedEnterKey));
-        await tester.pump();
-
-        // Immediately: blocked keypad collapses AND RoomController reflects `working`!
-        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
-        expect(
-          roomController.room!.nodes.single.agents.single.status.state,
-          AgentState.working,
-        );
-
-        // Settle timers cleanly before teardown.
+        // Remote transitions to working; tap Enter on the blocked keypad.
         auxSession.state = const TermState(
           muxer: 'herdr',
           tabs: [
@@ -542,29 +696,26 @@ void main() {
             ),
           ],
         );
-        await tester.pump(const Duration(milliseconds: 500));
+        await tester.tap(find.byKey(keyboardBarBlockedEnterKey));
+        await tester.pump();
+
+        // Still blocked at t=0 before live confirmation.
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(
+          roomController.room!.nodes.single.agents.single.status.state,
+          AgentState.blocked,
+        );
+
+        // +250ms poll confirms working -> keypad collapses and RoomController updates.
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(
+          roomController.room!.nodes.single.agents.single.status.state,
+          AgentState.working,
+        );
       },
     );
   });
-}
-
-class _PendingFirstPollAux extends ControllableAuxSession {
-  _PendingFirstPollAux(this._firstPoll, ControllableAuxSession fallback)
-    : _fallback = fallback,
-      super(state: fallback.state);
-
-  final Future<TermState?> _firstPoll;
-  final ControllableAuxSession _fallback;
-  bool _usedFirst = false;
-
-  @override
-  Future<TermState?> fetchState({
-    Duration timeout = const Duration(seconds: 4),
-  }) {
-    if (!_usedFirst) {
-      _usedFirst = true;
-      return _firstPoll;
-    }
-    return _fallback.fetchState();
-  }
 }

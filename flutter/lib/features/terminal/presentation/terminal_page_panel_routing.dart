@@ -433,7 +433,7 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       session.sendKey(VtKey.enter);
     });
     if (wasBlocked) {
-      session.markActiveTabOptimisticallyUnblocked();
+      session.notifyBlockedReplySent();
     }
   }
 
