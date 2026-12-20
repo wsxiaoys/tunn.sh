@@ -116,4 +116,78 @@ void main() {
 
     coordinator.dispose();
   });
+
+  test(
+    'handleAppResumed skips reconnect for inactive disconnected or failed tab',
+    () async {
+      for (final initialStatus in [
+        TerminalConnectionStatus.disconnected,
+        TerminalConnectionStatus.failed,
+      ]) {
+        var status = initialStatus;
+        var connectCalls = 0;
+        var closedCalls = 0;
+        final coordinator = TerminalReconnectCoordinator(
+          initialDelay: const Duration(milliseconds: 10),
+          maxDelay: const Duration(milliseconds: 20),
+          maxAttempts: 3,
+          getStatus: () => status,
+          isSessionAlive: () => false,
+          closeSessionForReconnect: () async => closedCalls += 1,
+          markReconnectDisconnected: () =>
+              status = TerminalConnectionStatus.disconnected,
+          connect: () async {
+            connectCalls += 1;
+            status = TerminalConnectionStatus.connected;
+          },
+          writeTerminal: (_) {},
+          onNotifyListeners: () {},
+          onAppPaused: () {},
+          onResumeAliveSession: ({required bool isActive}) {},
+          onPrepareResumeReconnect: () {},
+        );
+        addTearDown(coordinator.dispose);
+
+        await coordinator.handleAppResumed(isActive: false);
+        expect(connectCalls, 0);
+        expect(closedCalls, 0);
+        expect(coordinator.isReconnecting, isFalse);
+        expect(status, initialStatus);
+      }
+    },
+  );
+
+  test(
+    'handleAppResumed reconnects active disconnected tab',
+    () async {
+      var status = TerminalConnectionStatus.disconnected;
+      var connectCalls = 0;
+      var prepared = false;
+      final coordinator = TerminalReconnectCoordinator(
+        initialDelay: const Duration(milliseconds: 10),
+        maxDelay: const Duration(milliseconds: 20),
+        maxAttempts: 3,
+        getStatus: () => status,
+        isSessionAlive: () => false,
+        closeSessionForReconnect: () async {},
+        markReconnectDisconnected: () =>
+            status = TerminalConnectionStatus.disconnected,
+        connect: () async {
+          connectCalls += 1;
+          status = TerminalConnectionStatus.connected;
+        },
+        writeTerminal: (_) {},
+        onNotifyListeners: () {},
+        onAppPaused: () {},
+        onResumeAliveSession: ({required bool isActive}) {},
+        onPrepareResumeReconnect: () => prepared = true,
+      );
+      addTearDown(coordinator.dispose);
+
+      await coordinator.handleAppResumed(isActive: true);
+      expect(prepared, isTrue);
+      expect(connectCalls, 1);
+      expect(status, TerminalConnectionStatus.connected);
+    },
+  );
 }

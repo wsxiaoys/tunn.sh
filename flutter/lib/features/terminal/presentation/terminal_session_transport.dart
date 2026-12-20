@@ -199,7 +199,6 @@ class TerminalSessionTransport {
           _ctrl.stopPolling();
           _ctrl.clearStatus();
           unawaited(resetFilesCache());
-          reconnect.scheduleAutoReconnect();
           _notifyStatus();
         }
       }, onError: handleStreamError);

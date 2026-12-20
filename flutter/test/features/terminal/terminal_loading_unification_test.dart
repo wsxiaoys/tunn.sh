@@ -152,8 +152,8 @@ void main() {
         );
         final ctrl = controller;
 
-        // Drop the live session via close() (completing session.done).
-        unawaited(first.close());
+        // Drop the live session via stream error so auto-reconnect schedules.
+        first.triggerStreamError('connection reset');
         await tester.pump();
         await tester.pump();
         expect(find.byType(TerminalDisconnectedOverlay), findsOneWidget);

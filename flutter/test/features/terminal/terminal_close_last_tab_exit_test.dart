@@ -254,9 +254,9 @@ void main() {
           expect(failureAtRollback, 'observed');
           expect(observedFailure, 'Could not close tab.');
 
-          // Auto-reconnect was re-enabled on rollback: a genuine drop later
-          // still schedules reconnect.
-          session.triggerDrop();
+          // Auto-reconnect was re-enabled on rollback: a genuine stream error
+          // later still schedules reconnect.
+          session.emitStdoutError(Exception('stream reset'));
           fake.flushMicrotasks();
           expect(controller.isReconnecting, isTrue);
         });
@@ -303,7 +303,7 @@ void main() {
     });
 
     test(
-      'unexpected session.done (not closing last tab) still schedules auto-reconnect',
+      'unexpected stream error (not closing last tab) still schedules auto-reconnect',
       () async {
         final first = ControllableAuxSession(
           state: const TermState(
@@ -332,11 +332,11 @@ void main() {
         await controller.connect();
         expect(controller.isConnected, isTrue);
 
-        first.triggerDrop();
+        first.emitStdoutError(Exception('stream reset'));
         await Future<void>.delayed(const Duration(milliseconds: 10));
 
         expect(controller.lastTabClosed, isFalse);
-        expect(controller.status, TerminalConnectionStatus.disconnected);
+        expect(controller.status, TerminalConnectionStatus.failed);
         expect(controller.isReconnecting, isTrue);
 
         await Future<void>.delayed(const Duration(milliseconds: 150));
