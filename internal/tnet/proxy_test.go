@@ -701,3 +701,62 @@ func TestListenProxyClosesOnClientClose(t *testing.T) {
 		t.Fatalf("ListenProxy(closed client) err = %v, want ErrClosed", err)
 	}
 }
+
+func TestListenProxySetExitCanceledOnClientClose(t *testing.T) {
+	t.Parallel()
+	signer, hostKeyLine := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	started := make(chan struct{})
+	dialCtxErrCh := make(chan error, 1)
+	c.dialExitFn = func(ctx context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+		close(started)
+		<-ctx.Done()
+		dialCtxErrCh <- ctx.Err()
+		return exit.DialResult{}, ctx.Err()
+	}
+
+	p, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy: %v", err)
+	}
+	defer p.Close()
+	p.UpdateNodes([]Node{{Name: "exit-box", Status: "online", HostKey: hostKeyLine}})
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := p.SetExit(context.Background(), "exit-box")
+		errCh <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SetExit to enter dialExitFn")
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("Client.Close: %v", err)
+	}
+
+	select {
+	case dialErr := <-dialCtxErrCh:
+		if !errors.Is(dialErr, context.Canceled) {
+			t.Fatalf("dialExitFn ctx.Err() after Client.Close = %v, want context.Canceled", dialErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight dialExitFn context was not canceled when parent Client closed")
+	}
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("SetExit returned nil error after Client.Close, want non-nil error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SetExit did not return promptly when parent Client closed")
+	}
+}

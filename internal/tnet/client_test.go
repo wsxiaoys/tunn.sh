@@ -134,6 +134,42 @@ func TestOpenValidation(t *testing.T) {
 	if c.hostKey == nil || c.hostKeyPin == "" {
 		t.Fatal("expected parsed host key callback and fingerprint pin")
 	}
+
+	// Empty and whitespace-only HostKeyPin both open as unpinned (accept-any).
+	for _, tc := range []struct {
+		name string
+		pin  string
+	}{
+		{name: "empty", pin: ""},
+		{name: "whitespace-only", pin: "   \t\r\n  "},
+	} {
+		unpinned, err := Open(context.Background(), Config{
+			Signer:     edSigner,
+			HostKeyPin: tc.pin,
+		})
+		if err != nil {
+			t.Fatalf("Open(%s pin) failed: %v", tc.name, err)
+		}
+		if unpinned.hostKey != nil || unpinned.hostKeyPin != "" {
+			_ = unpinned.Close()
+			t.Fatalf("Open(%s pin) got hostKey=%v hostKeyPin=%q, want nil and empty", tc.name, unpinned.hostKey, unpinned.hostKeyPin)
+		}
+		_ = unpinned.Close()
+	}
+
+	// Valid HostKeyPin with surrounding whitespace trims cleanly and pins the key.
+	padded, err := Open(context.Background(), Config{
+		Signer:     edSigner,
+		HostKeyPin: "  " + pubLine + " relay-comment \n",
+	})
+	if err != nil {
+		t.Fatalf("Open(padded pin) failed: %v", err)
+	}
+	defer padded.Close()
+	wantFP := ssh.FingerprintSHA256(edSigner.PublicKey())
+	if padded.hostKey == nil || padded.hostKeyPin != wantFP {
+		t.Fatalf("Open(padded pin) hostKey=%v hostKeyPin=%q, want non-nil and %q", padded.hostKey, padded.hostKeyPin, wantFP)
+	}
 }
 
 func TestDistinctRelayPools(t *testing.T) {

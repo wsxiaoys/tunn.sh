@@ -141,8 +141,8 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		hostKey    ssh.HostKeyCallback
 		hostKeyPin string
 	)
-	if cfg.HostKeyPin != "" {
-		pinPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(cfg.HostKeyPin))
+	if trimmedPin := strings.TrimSpace(cfg.HostKeyPin); trimmedPin != "" {
+		pinPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(trimmedPin))
 		if err != nil {
 			return nil, fmt.Errorf("tnet: invalid host key pin: %w", err)
 		}

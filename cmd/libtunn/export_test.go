@@ -1410,7 +1410,7 @@ func TestSocksResetConcurrency(t *testing.T) {
 	}
 	socksMu.Lock()
 	for k, v := range socksServers {
-		if v == srv {
+		if v.proxy == srv {
 			socksMu.Unlock()
 			t.Fatalf("socksServers[%q] still holds stopped server after stop", k)
 		}

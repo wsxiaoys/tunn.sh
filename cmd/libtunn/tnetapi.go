@@ -38,6 +38,9 @@ func normalizeRelay(relay string) string {
 	}
 	host, port := ssh443.SplitRelay(relay)
 	if port == "" {
+		if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+			host = host[1 : len(host)-1]
+		}
 		port = "22"
 	}
 	return net.JoinHostPort(strings.ToLower(host), port)
@@ -95,6 +98,7 @@ func libtunnClient(relay, keyPEM, hostKeyLine string) (*tnet.Client, error) {
 	tnetMu.Unlock()
 
 	if old != nil {
+		evictSocksOwnedBy(old)
 		_ = old.Close()
 	}
 	return next, nil
@@ -117,6 +121,7 @@ func resetLibtunnClient() {
 	tnetCurKey = tnetClientKey{}
 	tnetMu.Unlock()
 	if old != nil {
+		evictSocksOwnedBy(old)
 		_ = old.Close()
 	}
 }
