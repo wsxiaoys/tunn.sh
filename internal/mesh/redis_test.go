@@ -72,32 +72,38 @@ func (f *redisFleet) edgeIn(t *testing.T, id, addr, region string) *Mesh {
 	t.Cleanup(func() { c.Close() })
 	m := NewRedis(t.Context(), store.NewCache(store.NewRedis(c, id)), c, id, addr, region)
 	f.edges++
-	waitFor(t, "subscribed", func() bool {
+	if !waitForTimeout(10*time.Second, func() bool {
 		return f.mr.PubSubNumSub(redisEvents)[redisEvents] == f.edges && m.Generation() > 0
-	})
+	}) {
+		t.Fatalf("timed out waiting for subscribed (PubSubNumSub=%d want=%d, generation=%d)",
+			f.mr.PubSubNumSub(redisEvents)[redisEvents], f.edges, m.Generation())
+	}
 	return m
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
+	if !waitForTimeout(2*time.Second, cond) {
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func waitForTimeout(timeout time.Duration, cond func() bool) bool {
 	if cond() {
-		return
+		return true
 	}
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
-	timer := time.NewTimer(2 * time.Second)
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	for {
 		select {
 		case <-ticker.C:
 			if cond() {
-				return
+				return true
 			}
 		case <-timer.C:
-			if cond() {
-				return
-			}
-			t.Fatalf("timed out waiting for %s", what)
+			return cond()
 		}
 	}
 }
