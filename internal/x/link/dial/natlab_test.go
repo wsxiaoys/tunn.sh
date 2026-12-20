@@ -3399,6 +3399,8 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 			HeadStart:             2 * time.Second,
 			UpgradeDelay:          150 * time.Millisecond,
 			UpgradeWindow:         3 * time.Second,
+			UpgradeCooldown:       50 * time.Millisecond,
+			UpgradeBackoff:        []time.Duration{20 * time.Millisecond},
 			ActiveMigrateTimeout:  50 * time.Millisecond,
 			ActiveMigrateCooldown: -1,
 			RelayTransport:        rc,
