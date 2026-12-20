@@ -61,27 +61,35 @@ func parseTunnAddr(addr string) (node, port string, err error) {
 	return node, port, nil
 }
 
-// parseRoomInfo extracts and unmarshals the last line starting with '{' from
-// raw `info --json` stdout, tolerating any leading SSH banner lines.
+// parseRoomInfo scans raw `info --json` stdout lines in reverse and returns
+// the last line that unmarshals to a valid room snapshot (non-empty "room"),
+// skipping banners and any trailing non-room JSON objects.
 func parseRoomInfo(raw []byte) (roomInfoPayload, error) {
-	var candidate []byte
-	for _, line := range bytes.Split(raw, []byte{'\n'}) {
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 && trimmed[0] == '{' {
-			candidate = trimmed
+	lines := bytes.Split(raw, []byte{'\n'})
+	var lastErr error
+	for i := len(lines) - 1; i >= 0; i-- {
+		trimmed := bytes.TrimSpace(lines[i])
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			continue
 		}
+		var payload roomInfoPayload
+		if err := json.Unmarshal(trimmed, &payload); err != nil {
+			lastErr = fmt.Errorf("tnet: parse room info: %w", err)
+			continue
+		}
+		if payload.Room == "" {
+			lastErr = errors.New("tnet: parse room info: missing \"room\"")
+			continue
+		}
+		if payload.Nodes == nil {
+			payload.Nodes = []Node{}
+		}
+		return payload, nil
 	}
-	if len(candidate) == 0 {
-		return roomInfoPayload{}, errors.New("tnet: no JSON object in room info output")
+	if lastErr != nil {
+		return roomInfoPayload{}, lastErr
 	}
-	var payload roomInfoPayload
-	if err := json.Unmarshal(candidate, &payload); err != nil {
-		return roomInfoPayload{}, fmt.Errorf("tnet: parse room info: %w", err)
-	}
-	if payload.Nodes == nil {
-		payload.Nodes = []Node{}
-	}
-	return payload, nil
+	return roomInfoPayload{}, errors.New("tnet: no JSON object in room info output")
 }
 
 // logfWriter adapts a line-oriented logf callback into an io.Writer without
@@ -93,8 +101,8 @@ type logfWriter struct {
 }
 
 func (w *logfWriter) Write(p []byte) (int, error) {
+	var lines []string
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	w.buf.Write(p)
 	for {
 		data := w.buf.Bytes()
@@ -105,21 +113,30 @@ func (w *logfWriter) Write(p []byte) (int, error) {
 		line := strings.TrimRight(string(data[:idx]), "\r")
 		w.buf.Next(idx + 1)
 		if line != "" && w.logf != nil {
-			w.logf("%s", line)
+			lines = append(lines, line)
 		}
+	}
+	logf := w.logf
+	w.mu.Unlock()
+
+	for _, line := range lines {
+		logf("%s", line)
 	}
 	return len(p), nil
 }
 
 func (w *logfWriter) Flush() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.buf.Len() == 0 {
+		w.mu.Unlock()
 		return
 	}
 	line := strings.TrimRight(w.buf.String(), "\r\n")
 	w.buf.Reset()
-	if line != "" && w.logf != nil {
-		w.logf("%s", line)
+	logf := w.logf
+	w.mu.Unlock()
+
+	if line != "" && logf != nil {
+		logf("%s", line)
 	}
 }

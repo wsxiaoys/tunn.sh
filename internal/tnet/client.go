@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -97,6 +98,7 @@ type Client struct {
 	closeErr  error
 
 	mu     sync.RWMutex
+	closed bool
 	status Status
 
 	// Unexported test seams; production defaults are wired in Open.
@@ -256,7 +258,11 @@ func (c *Client) DialExit(ctx context.Context, node exit.ExitNode) (exit.DialRes
 	if c.ctx.Err() != nil {
 		return exit.DialResult{}, ErrClosed
 	}
-	return c.dialExitFn(ctx, node)
+	dialCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+	defer cancel()
+	return c.dialExitFn(dialCtx, node)
 }
 
 // HTTPClient returns an *http.Client whose transport dials ".tunn" targets
@@ -294,18 +300,19 @@ func (c *Client) Nodes(ctx context.Context) ([]Node, error) {
 		return nil, err
 	}
 	c.applyRoomInfo(payload, observedHostKey)
-	return append([]Node(nil), payload.Nodes...), nil
+	return slices.Clone(payload.Nodes), nil
 }
 
 // SetNodes replaces the client's local node table without contacting the relay
 // and updates Status.NodeCount.
 func (c *Client) SetNodes(nodes []Node) {
-	if c.ctx.Err() != nil {
+	entries := toNodeEntries(nodes)
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
 		return
 	}
-	entries := toNodeEntries(nodes)
 	c.nodePool.UpdateNodes(entries)
-	c.mu.Lock()
 	c.status.NodeCount = len(nodes)
 	c.mu.Unlock()
 }
@@ -373,20 +380,28 @@ func (c *Client) NotifyNetworkChange() {
 // and flushes any buffered log output. Close is idempotent.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
 		c.cancel()
 		c.nodePool.Close()
+		c.mu.Unlock()
 		c.closeErr = c.pool.Close()
-		if c.logWriter != nil {
-			c.logWriter.Flush()
-		}
 	})
+	if c.logWriter != nil {
+		c.logWriter.Flush()
+	}
 	return c.closeErr
 }
 
 func (c *Client) applyRoomInfo(payload roomInfoPayload, observedHostKey string) {
-	c.nodePool.UpdateNodes(toNodeEntries(payload.Nodes))
+	entries := toNodeEntries(payload.Nodes)
 	now := c.nowFn()
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.nodePool.UpdateNodes(entries)
 	if payload.Room != "" {
 		c.status.Room = payload.Room
 	}

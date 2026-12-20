@@ -557,6 +557,9 @@ func TestCloseIdempotentAndNoGoroutineLeak(t *testing.T) {
 	if _, err := c.Nodes(context.Background()); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Nodes after Close = %v, want ErrClosed", err)
 	}
+	if _, err := c.DialExit(context.Background(), exit.ExitNode{Name: "n1"}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("DialExit after Close = %v, want ErrClosed", err)
+	}
 
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -568,5 +571,248 @@ func TestCloseIdempotentAndNoGoroutineLeak(t *testing.T) {
 			t.Fatalf("goroutine count did not return to baseline %d (got %d)", base, runtime.NumGoroutine())
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestParseRoomInfoAndNodesValidation(t *testing.T) {
+	t.Parallel()
+	signer, nodeKeyLine := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	stub := &stubNodeDialer{}
+	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{
+		Dialer:      stub,
+		DialChannel: stub.dialChannel,
+	})
+
+	// Seed a valid room snapshot first so we can verify bad payloads do not mutate state.
+	seedLine := fmt.Sprintf(`{"room":"seeded","self":"me","nodes":[{"name":"box","status":"online","note":"","host_key":%q}]}`, nodeKeyLine)
+	c.roomInfoFn = func(_ context.Context, _ relayssh.RelayClientConfig) ([]byte, string, error) {
+		return []byte(seedLine + "\n"), "", nil
+	}
+	if _, err := c.Nodes(context.Background()); err != nil {
+		t.Fatalf("seed Nodes: %v", err)
+	}
+	seededStatus := c.Status()
+
+	// Reject {} and {"error":"..."} without mutating Status or node table.
+	for _, bad := range []string{"{}\n", `{"error":"permission denied"}` + "\n", "banner only\n"} {
+		c.roomInfoFn = func(_ context.Context, _ relayssh.RelayClientConfig) ([]byte, string, error) {
+			return []byte(bad), "", nil
+		}
+		if _, err := c.Nodes(context.Background()); err == nil {
+			t.Fatalf("Nodes(%q) = nil, want error", bad)
+		}
+		if got := c.Status(); got != seededStatus {
+			t.Fatalf("Status mutated after bad payload %q: got %+v, want %+v", bad, got, seededStatus)
+		}
+		conn, err := c.DialContext(context.Background(), "tcp", "box.tunn:8080")
+		if err != nil {
+			t.Fatalf("node table mutated after bad payload %q: %v", bad, err)
+		}
+		_ = conn.Close()
+	}
+
+	// Reverse-scan: valid snapshot followed by trailing non-room JSON still parses the valid snapshot.
+	trailing := fmt.Sprintf(
+		"banner\n{\"room\":\"rev-room\",\"self\":\"dev\",\"nodes\":[{\"name\":\"srv\",\"status\":\"online\",\"note\":\"\",\"host_key\":%q}]}\n{\"error\":\"late warning\"}\n{}\n",
+		nodeKeyLine,
+	)
+	c.roomInfoFn = func(_ context.Context, _ relayssh.RelayClientConfig) ([]byte, string, error) {
+		return []byte(trailing), "", nil
+	}
+	nodes, err := c.Nodes(context.Background())
+	if err != nil {
+		t.Fatalf("Nodes with trailing non-room JSON: %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].Name != "srv" {
+		t.Fatalf("nodes = %+v, want [srv]", nodes)
+	}
+	if st := c.Status(); st.Room != "rev-room" || st.NodeCount != 1 {
+		t.Fatalf("unexpected status after reverse-scan: %+v", st)
+	}
+
+	// Empty room returns a non-nil empty slice.
+	c.roomInfoFn = func(_ context.Context, _ relayssh.RelayClientConfig) ([]byte, string, error) {
+		return []byte(`{"room":"empty-room","self":"dev"}` + "\n"), "", nil
+	}
+	emptyNodes, err := c.Nodes(context.Background())
+	if err != nil {
+		t.Fatalf("Nodes empty room: %v", err)
+	}
+	if emptyNodes == nil || len(emptyNodes) != 0 {
+		t.Fatalf("emptyNodes = %#v, want non-nil empty []Node{}", emptyNodes)
+	}
+}
+
+func TestWatchNodesIgnoresNonRoomJSON(t *testing.T) {
+	t.Parallel()
+	signer, nodeKeyLine := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	stub := &stubNodeDialer{}
+	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{
+		Dialer:      stub,
+		DialChannel: stub.dialChannel,
+	})
+
+	validLine := fmt.Sprintf(`{"room":"good-room","self":"mac","nodes":[{"name":"box","status":"online","note":"","host_key":%q}]}`, nodeKeyLine)
+	emptyObj := `{}`
+	errObj := `{"error":"permission denied"}`
+
+	var received []string
+	c.roomWatchFn = func(ctx context.Context, _ relayssh.RelayClientConfig, onLine func([]byte)) error {
+		onLine([]byte(validLine))
+		onLine([]byte(emptyObj))
+		onLine([]byte(errObj))
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	wctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.WatchNodes(wctx, func(line []byte) {
+			received = append(received, string(line))
+			if len(received) == 3 {
+				cancel()
+			}
+		})
+	}()
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("WatchNodes = %v, want nil", err)
+	}
+	want := []string{validLine, emptyObj, errObj}
+	if len(received) != len(want) {
+		t.Fatalf("received = %q, want %q", received, want)
+	}
+	for i := range want {
+		if received[i] != want[i] {
+			t.Fatalf("received[%d] = %q, want %q", i, received[i], want[i])
+		}
+	}
+
+	st := c.Status()
+	if st.Room != "good-room" || st.NodeCount != 1 {
+		t.Fatalf("status overwritten by non-room JSON: %+v", st)
+	}
+	conn, err := c.DialContext(context.Background(), "tcp", "box.tunn:8080")
+	if err != nil {
+		t.Fatalf("seeded node lost after non-room JSON: %v", err)
+	}
+	_ = conn.Close()
+}
+
+func TestLogfCallingCloseDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+	signer, _ := newEd25519Signer(t)
+
+	var (
+		c   *Client
+		err error
+	)
+	c, err = Open(context.Background(), Config{
+		Signer: signer,
+		Logf: func(string, ...any) {
+			_ = c.Close()
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Include both a completed line and a trailing partial line so Close()->Flush() also invokes Logf.
+		_, _ = c.logWriter.Write([]byte("trigger close\ntrailing"))
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadlock when Logf calls Client.Close")
+	}
+}
+
+func TestDialExitCanceledByClose(t *testing.T) {
+	t.Parallel()
+	signer, _ := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	started := make(chan struct{})
+	c.dialExitFn = func(ctx context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+		close(started)
+		<-ctx.Done()
+		return exit.DialResult{}, ctx.Err()
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := c.DialExit(context.Background(), exit.ExitNode{Name: "exit-1"})
+		errCh <- err
+	}()
+
+	<-started
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("DialExit err after Close = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("DialExit was not canceled when Client closed")
+	}
+}
+
+func TestSetNodesAndApplyRoomInfoRaceWithClose(t *testing.T) {
+	t.Parallel()
+	signer, hostKeyLine := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	nodes := []Node{{Name: "box", Status: "online", HostKey: hostKeyLine}}
+	payload := roomInfoPayload{Room: "r", Self: "s", Nodes: nodes}
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			c.SetNodes(nodes)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			c.applyRoomInfo(payload, "")
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_ = c.Close()
+	}()
+	wg.Wait()
+
+	// After Close, nodePool must not have been repopulated.
+	if _, _, ok := c.nodePool.Lookup("box"); ok {
+		t.Fatal("nodePool was repopulated after Close")
 	}
 }
