@@ -79,6 +79,8 @@ class ShareToAgentNodeChip extends StatelessWidget {
                   shape: BoxShape.circle,
                   color: node.isOnline
                       ? palette.success
+                      : node.isSleeping
+                      ? palette.warningFor(brightness)
                       : muted.withValues(alpha: 0.4),
                 ),
               ),
@@ -94,7 +96,7 @@ class ShareToAgentNodeChip extends StatelessWidget {
               if (!node.isOnline) ...[
                 const SizedBox(width: 5),
                 Text(
-                  'offline',
+                  node.isSleeping ? 'sleeping' : 'offline',
                   style: TextStyle(
                     color: muted.withValues(alpha: 0.45),
                     fontSize: 11,

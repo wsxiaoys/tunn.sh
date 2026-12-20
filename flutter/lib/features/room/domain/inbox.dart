@@ -337,13 +337,18 @@ class InboxProjectionItem {
       other is InboxProjectionItem &&
       other.entry == entry &&
       other.liveNode?.name == liveNode?.name &&
-      other.liveNode?.online == liveNode?.online &&
+      other.liveNode?.status == liveNode?.status &&
       other.liveAgent == liveAgent &&
       other.isLiveAlert == isLiveAlert;
 
   @override
-  int get hashCode =>
-      Object.hash(entry, liveNode?.name, liveNode?.online, liveAgent, isLiveAlert);
+  int get hashCode => Object.hash(
+    entry,
+    liveNode?.name,
+    liveNode?.status,
+    liveAgent,
+    isLiveAlert,
+  );
 }
 
 /// The projected Inbox state for a room: filtered lists, badge/unread counts,

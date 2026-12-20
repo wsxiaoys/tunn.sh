@@ -331,6 +331,7 @@ class ShareToAgentCoordinator {
       final option = ShareToAgentNodeOption(
         name: node.name,
         isOnline: node.online,
+        isSleeping: node.sleeping,
         isRecent: isRecent,
         harnesses: harnesses.isEmpty ? defaultShareToAgentHarnesses : harnesses,
         recentDirs: recentDirs,

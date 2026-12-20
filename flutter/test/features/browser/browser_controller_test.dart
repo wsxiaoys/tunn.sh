@@ -349,6 +349,41 @@ void main() {
         "Can't load this page",
       );
     });
+
+    test('distinguishes a sleeping node from an offline node', () {
+      const mixedNodes = [
+        RoomNode(name: 'sandbox', status: NodeStatus.sleeping),
+        RoomNode(name: 'gpu', status: NodeStatus.offline),
+        RoomNode(name: 'laptop', status: NodeStatus.online),
+      ];
+      const err = BrowserLoadError(
+        url: 'http://sandbox.tunn:3000',
+        code: browserCannotConnectToHostErrorCode,
+        message: 'Could not connect to the server.',
+      );
+
+      expect(
+        browserOfflineNodeName('http://sandbox.tunn:3000', mixedNodes),
+        isNull,
+      );
+      expect(
+        browserSleepingNodeName('http://sandbox.tunn:3000', mixedNodes),
+        'sandbox',
+      );
+      expect(
+        browserSleepingNodeName('http://gpu.tunn:3000', mixedNodes),
+        isNull,
+      );
+      expect(
+        browserSleepingNodeName('http://laptop.tunn:3000', mixedNodes),
+        isNull,
+      );
+      expect(browserLoadErrorTitle(err, mixedNodes), 'sandbox is sleeping');
+      expect(
+        browserLoadErrorHint(err, mixedNodes),
+        '`sandbox` is sleeping — retry to wake it, or open it from the Room screen.',
+      );
+    });
   });
 
   group('browserOfflineNodeName', () {

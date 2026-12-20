@@ -1023,4 +1023,55 @@ void main() {
     expect(defaults.filter, isNull);
     expect(defaults.onFilterChanged, isNull);
   });
+
+  testWidgets(
+    'sleeping node inbox row stays full opacity while offline node row is dimmed',
+    (tester) async {
+      final controller = await readyController(const [
+        RoomNode(name: 'now-sandbox', status: NodeStatus.sleeping),
+        RoomNode(name: 'offline-box', status: NodeStatus.offline),
+      ]);
+      final entries = [
+        InboxEntry(
+          id: 'now-sandbox:p1:done:2026-12-05T11:50:00Z',
+          nodeName: 'now-sandbox',
+          tab: 'p1',
+          alertState: AgentState.done,
+          title: 'sleeping-task',
+          since: '2026-12-05T11:50:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 50),
+        ),
+        InboxEntry(
+          id: 'offline-box:p2:done:2026-12-05T11:45:00Z',
+          nodeName: 'offline-box',
+          tab: 'p2',
+          alertState: AgentState.done,
+          title: 'offline-task',
+          since: '2026-12-05T11:45:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 45),
+        ),
+      ];
+
+      await tester.pumpWidget(wrap(controller, entries: entries));
+      await tester.pumpAndSettle();
+
+      final sleepingRow = find.byKey(
+        const ValueKey('inbox-item:now-sandbox:p1'),
+      );
+      final offlineRow = find.byKey(
+        const ValueKey('inbox-item:offline-box:p2'),
+      );
+      expect(sleepingRow, findsOneWidget);
+      expect(offlineRow, findsOneWidget);
+
+      expect(
+        find.descendant(of: sleepingRow, matching: find.byType(Opacity)),
+        findsNothing,
+      );
+      final offlineOpacity = tester.widget<Opacity>(
+        find.descendant(of: offlineRow, matching: find.byType(Opacity)),
+      );
+      expect(offlineOpacity.opacity, closeTo(0.72, 0.001));
+    },
+  );
 }

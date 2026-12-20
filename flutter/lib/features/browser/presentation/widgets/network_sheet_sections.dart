@@ -235,6 +235,9 @@ class _ExitNodePickerSection extends StatelessWidget {
   final ValueChanged<String?> onSelectExit;
 
   static String _ineligibleReason(RoomNode node) {
+    if (node.sleeping) {
+      return 'Sleeping';
+    }
     if (!node.online) {
       return 'Offline';
     }

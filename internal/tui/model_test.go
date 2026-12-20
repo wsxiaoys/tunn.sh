@@ -1564,3 +1564,74 @@ func TestNodeRestrictedTUI(t *testing.T) {
 		t.Fatalf("esc should close edit form, mode=%v", m.mode)
 	}
 }
+
+func TestNodeSleepingTUI(t *testing.T) {
+	t.Parallel()
+	m, ms := newTestModel(t, 100, 30)
+
+	// Add three nodes (sorted by name):
+	//   alpha (online, also wakeable -> must still show online)
+	//   beta  (offline, plain        -> offline)
+	//   gamma (offline, wakeable     -> sleeping)
+	alphaKey := newKey(t, "dev@alpha")
+	betaKey := newKey(t, "dev@beta")
+	gammaKey := newKey(t, "dev@gamma")
+	if _, err := ms.EnrollNode(m.roomID, alphaKey, store.EnrollNodeOptions{Name: "alpha", Upstream: "now"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ms.AddNode(m.roomID, betaKey, "beta"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ms.EnrollNode(m.roomID, gammaKey, store.EnrollNodeOptions{Name: "gamma", Upstream: "now"}); err != nil {
+		t.Fatal(err)
+	}
+
+	m = m.WithWakeable(func(n store.Node) bool { return n.Upstream == "now" })
+	m.refresh()
+	alphaNode, _ := m.room.Node("alpha")
+	m.online[alphaNode.Key] = mesh.NodeInfo{Name: "alpha", Key: alphaNode.Key, Platform: "linux/amd64"}
+
+	// 1) List view shows online, offline, and sleeping distinctly, while footer keeps online count.
+	v := plain(m)
+	for _, want := range []string{"● online", "○ offline", "◐ sleeping", "1/3 nodes online"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("nodesView missing %q:\n%s", want, v)
+		}
+	}
+
+	// 2) Detail view & copyCmd for online node (alpha, cursor 0).
+	m.cursor = 0
+	alphaView := plain(m)
+	if !strings.Contains(alphaView, "ssh        ssh alpha.tunn") {
+		t.Errorf("online node detail missing ssh row:\n%s", alphaView)
+	}
+	mm, _ := m.copyCmd()
+	if got := mm.(Model).flash; got != "copied: ssh alpha.tunn" {
+		t.Errorf("online copyCmd flash = %q, want %q", got, "copied: ssh alpha.tunn")
+	}
+
+	// 3) Detail view & copyCmd for offline node (beta, cursor 1).
+	m.cursor = 1
+	betaView := plain(m)
+	if !strings.Contains(betaView, "start      "+m.connectCmd()) {
+		t.Errorf("offline node detail missing start row:\n%s", betaView)
+	}
+	mm, _ = m.copyCmd()
+	if got := mm.(Model).flash; got != "copied: "+m.connectCmd() {
+		t.Errorf("offline copyCmd flash = %q, want %q", got, "copied: "+m.connectCmd())
+	}
+
+	// 4) Detail view & copyCmd for sleeping node (gamma, cursor 2).
+	m.cursor = 2
+	gammaView := plain(m)
+	if !strings.Contains(gammaView, "ssh        ssh gamma.tunn") {
+		t.Errorf("sleeping node detail missing ssh row:\n%s", gammaView)
+	}
+	if strings.Contains(gammaView, "start      ") {
+		t.Errorf("sleeping node detail should not show start row:\n%s", gammaView)
+	}
+	mm, _ = m.copyCmd()
+	if got := mm.(Model).flash; got != "copied: ssh gamma.tunn" {
+		t.Errorf("sleeping copyCmd flash = %q, want %q", got, "copied: ssh gamma.tunn")
+	}
+}

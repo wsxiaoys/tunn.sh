@@ -167,6 +167,10 @@ class BrowserPageBody extends StatelessWidget {
                   final failingUrl = error.url.isNotEmpty
                       ? error.url
                       : active.url;
+                  final sleepingNode = browserSleepingNodeName(
+                    failingUrl,
+                    workspace.nodes,
+                  );
                   final offlineNode = browserOfflineNodeName(
                     failingUrl,
                     workspace.nodes,
@@ -184,6 +188,7 @@ class BrowserPageBody extends StatelessWidget {
                     ),
                     message: error.message,
                     offline: offlineNode != null,
+                    sleeping: sleepingNode != null,
                     onRetry: () => unawaited(active.retry()),
                     onNodes: onOpenNodePicker,
                   );

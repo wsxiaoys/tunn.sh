@@ -1218,5 +1218,31 @@ void main() {
       );
       expect(identical(again, next), isTrue);
     });
+
+    test('InboxProjectionItem equality distinguishes offline from sleeping', () {
+      final entry = _entry('p1', node: 'sandbox', since: '2026-12-05T11:00:00Z');
+      final offlineItem = InboxProjectionItem(
+        entry: entry,
+        liveNode: const RoomNode(name: 'sandbox', status: NodeStatus.offline),
+        liveAgent: null,
+        isLiveAlert: false,
+      );
+      final sleepingItem = InboxProjectionItem(
+        entry: entry,
+        liveNode: const RoomNode(name: 'sandbox', status: NodeStatus.sleeping),
+        liveAgent: null,
+        isLiveAlert: false,
+      );
+      final sleepingItemCopy = InboxProjectionItem(
+        entry: entry,
+        liveNode: const RoomNode(name: 'sandbox', status: NodeStatus.sleeping),
+        liveAgent: null,
+        isLiveAlert: false,
+      );
+
+      expect(offlineItem, isNot(equals(sleepingItem)));
+      expect(sleepingItem, equals(sleepingItemCopy));
+      expect(sleepingItem.hashCode, equals(sleepingItemCopy.hashCode));
+    });
   });
 }

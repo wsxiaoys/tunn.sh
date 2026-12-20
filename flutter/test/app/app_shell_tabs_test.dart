@@ -445,6 +445,49 @@ void main() {
   );
 
   testWidgets(
+    'tapping a sleeping inbox item opens TerminalPage instead of showing offline snackbar',
+    (tester) async {
+      final inboxRepo = KvInboxRepository(MemoryKvStore());
+      await inboxRepo.save('ab12', [
+        InboxEntry(
+          id: 'now-sandbox:p-sleep:done:2026-12-05T11:40:00Z',
+          nodeName: 'now-sandbox',
+          tab: 'p-sleep',
+          alertState: AgentState.done,
+          title: 'sleeping-done',
+          since: '2026-12-05T11:40:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 40),
+        ),
+      ]);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'dev',
+          nodes: [RoomNode(name: 'now-sandbox', status: NodeStatus.sleeping)],
+        ),
+      );
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+
+      await tester.pumpWidget(
+        buildShell(controller: controller, inboxRepo: inboxRepo),
+      );
+      await settle(tester);
+
+      final row = find.byKey(const ValueKey('inbox-item:now-sandbox:p-sleep'));
+      expect(row, findsOneWidget);
+
+      await tester.tap(row);
+      await settle(tester);
+
+      expect(find.text('now-sandbox is offline'), findsNothing);
+      expect(find.byType(TerminalPage), findsOneWidget);
+    },
+  );
+
+  testWidgets(
     'AppShell rebuilding with a new roomController does not throw during build and isolates inbox entries',
     (tester) async {
       final inboxRepo = KvInboxRepository(MemoryKvStore());

@@ -17,6 +17,7 @@ type entry struct {
 	Name, Key, Note, Kind string
 	Node                  bool
 	Restricted            bool
+	Wakeable              bool
 	Added                 time.Time
 }
 
@@ -61,7 +62,15 @@ func lookup(r store.Room, key string) (entry, bool) {
 func (m Model) nodes() []entry {
 	out := make([]entry, 0, len(m.room.Nodes))
 	for _, n := range m.room.Nodes {
-		e := entry{Name: n.Name, Key: n.Key, Note: n.Note, Node: true, Restricted: n.Restricted, Added: n.Added}
+		e := entry{
+			Name:       n.Name,
+			Key:        n.Key,
+			Note:       n.Note,
+			Node:       true,
+			Restricted: n.Restricted,
+			Wakeable:   m.wakeable != nil && m.wakeable(n),
+			Added:      n.Added,
+		}
 		if d, ok := m.room.DeviceByKey(n.Key); ok {
 			e.Kind = d.Kind
 		}
@@ -79,6 +88,7 @@ func (m Model) devices() []entry {
 		e := entry{Name: d.Name, Key: d.Key, Kind: d.Kind, Added: d.Added}
 		if n, ok := m.room.NodeByKey(d.Key); ok {
 			e.Node, e.Note, e.Restricted = true, n.Note, n.Restricted
+			e.Wakeable = m.wakeable != nil && m.wakeable(n)
 		}
 		out = append(out, e)
 	}
@@ -159,6 +169,16 @@ func (m Model) jumpCmd(e entry) string {
 func (m Model) onlineNode(e entry) (mesh.NodeInfo, bool) {
 	n, ok := m.online[e.Key]
 	return n, ok
+}
+
+// sleepingNode reports whether e is a wakeable node that is not currently online.
+
+func (m Model) sleepingNode(e entry) bool {
+	if !e.Wakeable {
+		return false
+	}
+	_, on := m.onlineNode(e)
+	return !on
 }
 
 func (m Model) connectCmd() string { return m.sshCmd + " connect | sh" }
@@ -314,7 +334,8 @@ func (m Model) copyCmd() (tea.Model, tea.Cmd) {
 	case tabNodes:
 		cmd = m.connectCmd()
 		if mem, ok := m.selected(); ok {
-			if _, on := m.onlineNode(mem); on {
+			_, on := m.onlineNode(mem)
+			if on || m.sleepingNode(mem) {
 				cmd = m.jumpCmd(mem)
 			}
 		}

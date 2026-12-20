@@ -972,5 +972,73 @@ void main() {
         expect(find.textContaining('Connection reset'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'renders sleeping node with warning dot and sleeping label while keeping it non-selectable',
+      (tester) async {
+        ShareToAgentSubmission? submitted;
+        const nodes = <ShareToAgentNodeOption>[
+          ShareToAgentNodeOption(
+            name: 'workstation-a',
+            isOnline: true,
+            isRecent: true,
+            harnesses: <String>['claude'],
+          ),
+          ShareToAgentNodeOption(
+            name: 'now-sandbox',
+            isOnline: false,
+            isSleeping: true,
+          ),
+          ShareToAgentNodeOption(
+            name: 'dev-mini',
+            isOnline: false,
+          ),
+        ];
+
+        await tester.pumpWidget(
+          _wrapSheet(
+            ShareToAgentSheet(
+              palette: AppPalette.tunn,
+              brightness: Brightness.dark,
+              payload: const ShareToAgentPayload(sharedText: 'Hello'),
+              nodes: nodes,
+              onSubmit: (submission) => submitted = submission,
+              clock: _fixedClock,
+            ),
+          ),
+        );
+
+        final sleepingChip = find.byKey(shareToAgentNodeKey('now-sandbox'));
+        final offlineChip = find.byKey(shareToAgentNodeKey('dev-mini'));
+        expect(sleepingChip, findsOneWidget);
+        expect(offlineChip, findsOneWidget);
+        expect(
+          find.descendant(of: sleepingChip, matching: find.text('sleeping')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: offlineChip, matching: find.text('offline')),
+          findsOneWidget,
+        );
+
+        final dotContainer = tester.widget<Container>(
+          find
+              .descendant(of: sleepingChip, matching: find.byType(Container))
+              .first,
+        );
+        final decoration = dotContainer.decoration! as BoxDecoration;
+        expect(
+          decoration.color,
+          AppPalette.tunn.warningFor(Brightness.dark),
+        );
+
+        // Tapping the sleeping node does not select it.
+        await tester.tap(sleepingChip);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await tester.pumpAndSettle();
+        expect(submitted?.nodeName, 'workstation-a');
+      },
+    );
   });
 }
