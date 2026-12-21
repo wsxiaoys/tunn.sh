@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -279,6 +280,9 @@ func TestSessionBoundedCtxCancelsOnHangup(t *testing.T) {
 // reading so subsequent writes fill the kernel send buffer and block.
 func startStuckHCServer(t *testing.T) string {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("herdr-core Unix domain socket server requires Unix")
+	}
 	dir, err := os.MkdirTemp("/tmp", "hc-stuck-*")
 	if err != nil {
 		t.Fatal(err)

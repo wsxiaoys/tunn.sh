@@ -366,6 +366,12 @@ func startWinProcess(cmd *exec.Cmd, hpc windows.Handle, stdIn, stdOut, stdErr wi
 			_ = job.Close()
 			return nil, fmt.Errorf("UpdateProcThreadAttribute(PSEUDOCONSOLE): %w", callErr)
 		}
+		// Set STARTF_USESTDHANDLES with zero/null StdInput, StdOutput, and
+		// StdErr handles so CreateProcess does not copy the parent's redirected
+		// stdio pipes (e.g. from go test, CI runners, or a daemon log) into the
+		// child's PEB. With null handles and PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+		// Windows attaches the child's standard handles to the ConPTY instead.
+		siEx.Flags = windows.STARTF_USESTDHANDLES
 	} else {
 		for _, h := range []windows.Handle{stdIn, stdOut, stdErr} {
 			if err := windows.SetHandleInformation(h, windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
@@ -402,6 +408,7 @@ func startWinProcess(cmd *exec.Cmd, hpc windows.Handle, stdIn, stdOut, stdErr wi
 	runtime.KeepAlive(al)
 	runtime.KeepAlive(envBlock)
 	runtime.KeepAlive(&handleList)
+	runtime.KeepAlive(&siEx)
 	if err != nil {
 		_ = job.Close()
 		return nil, fmt.Errorf("CreateProcess(%s): %w", appPath, err)

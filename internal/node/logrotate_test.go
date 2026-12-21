@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -223,6 +224,9 @@ func TestRotatingLogConcurrentWrites(t *testing.T) {
 
 // The daemon log is owner-only: it carries node names and relay addresses.
 func TestRotatingLogModeIs0600(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permission bits are not preserved on Windows")
+	}
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "daemon.log")
 	rl, err := OpenRotatingLog(path, 100)

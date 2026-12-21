@@ -296,6 +296,7 @@ func TestTermStateGolden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v (run `go test ./internal/node -run TestTermStateGolden -update`)", termStateContractPath, err)
 	}
+	want = bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))
 	if !bytes.Equal(got, want) {
 		t.Fatalf("contract vectors drifted from %s; if intended, run `go test ./internal/node -run TestTermStateGolden -update` and update Dart tests", termStateContractPath)
 	}

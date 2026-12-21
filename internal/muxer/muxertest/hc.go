@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -241,6 +242,9 @@ func (c *fakeHCClient) sendFrame(ch uint32, kind uint8, payload []byte) error {
 // cache should also register t.Cleanup(muxer.Close) after calling this.
 func StartFakeHCServer(t *testing.T, initial ...HCTerminal) *FakeHCServer {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("herdr-core Unix domain socket server requires Unix")
+	}
 	dir, err := os.MkdirTemp("/tmp", "hc-fake-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)

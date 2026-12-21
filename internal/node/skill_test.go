@@ -3,6 +3,7 @@ package node
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 func TestInstallSkill(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -32,11 +34,11 @@ func TestInstallSkill(t *testing.T) {
 		t.Errorf("skill entries = %v, want %v (shared write + .claude link only)", got, wantTunn)
 	}
 	link := filepath.Join(home, ".claude", "skills", "tunn")
-	target, err := os.Readlink(link)
-	if err != nil {
-		t.Fatalf("%s is not a symlink: %v", link, err)
-	}
-	if !strings.HasPrefix(target, "..") {
+	if target, err := os.Readlink(link); err != nil {
+		if runtime.GOOS != "windows" {
+			t.Fatalf("%s is not a symlink: %v", link, err)
+		}
+	} else if !strings.HasPrefix(target, "..") {
 		t.Errorf("%s target %q is not relative", link, target)
 	}
 	if _, err := os.Stat(filepath.Join(link, "SKILL.md")); err != nil {
