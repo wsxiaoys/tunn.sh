@@ -816,6 +816,38 @@ func TestFingerprintFiltersNoisyIfaces(t *testing.T) {
 			t.Fatalf("adding %s did not change fingerprint %q", realAddr.Iface, baseFP)
 		}
 	}
+
+	// Default-route exemption: if the host's active default route points to a
+	// filtered name (e.g. Linux host on bridge0, or IKEv2 VPN on ipsec0), it
+	// must NOT be filtered out as offline.
+	bridgeOnly := []netiface.Addr{
+		{Iface: "bridge0", IP: netip.MustParseAddr("192.168.64.10"), Prefix: netip.MustParsePrefix("192.168.64.0/24")},
+	}
+	bridgeRoute := netiface.DefaultRoute{
+		Iface4:   "bridge0",
+		Gateway4: netip.MustParseAddr("192.168.64.1"),
+	}
+	bridgeFP := fingerprintWithRoute(bridgeOnly, bridgeRoute)
+	if bridgeFP == "" {
+		t.Fatal("default-route bridge0 was filtered out to empty fingerprint")
+	}
+	bridgeChanged := []netiface.Addr{
+		{Iface: "bridge0", IP: netip.MustParseAddr("192.168.64.20"), Prefix: netip.MustParsePrefix("192.168.64.0/24")},
+	}
+	if got := fingerprintWithRoute(bridgeChanged, bridgeRoute); got == bridgeFP {
+		t.Fatalf("IP change on default-route bridge0 kept identical fingerprint %q", bridgeFP)
+	}
+
+	ipsecOnly := []netiface.Addr{
+		{Iface: "ipsec0", IP: netip.MustParseAddr("2001:db8:9::1"), Prefix: netip.MustParsePrefix("2001:db8:9::/64")},
+	}
+	ipsecRoute := netiface.DefaultRoute{
+		Iface6:   "ipsec0",
+		Gateway6: netip.MustParseAddr("fe80::1"),
+	}
+	if got := fingerprintWithRoute(ipsecOnly, ipsecRoute); got == "" {
+		t.Fatal("default-route ipsec0 was filtered out to empty fingerprint")
+	}
 }
 
 // TestWatcherTrailingEdgeDebounceCoalescesSpacedBurst verifies that a spaced
