@@ -215,8 +215,8 @@ func (r *runner) dialPeerRelays(ctx context.Context, offers []link.RelayOffer, c
 			r.dbg("peer-relay: skipping non-external relay %s in exit mode", off.Name)
 			continue
 		}
-		if run != nil && run.skipPeerRelay != "" && off.Name == run.skipPeerRelay {
-			r.dbg("peer-relay: skipping active relay %s", off.Name)
+		if run != nil && run.shouldSkipPeerRelay(off.Name) {
+			r.dbg("peer-relay: skipping relay %s", off.Name)
 			continue
 		}
 		r.launchPeerRelay(ctx, off, ch, cnt, run)
@@ -303,19 +303,19 @@ func (r *runner) probePeerRelay(ctx context.Context, a *attempt, relayName strin
 		r.dbg("probe peer-relay %s: %v", c.Host, err)
 		return
 	}
+	if run != nil && run.acceptDirect != nil && w.handshakeLost > 0 {
+		r.dbg("upgrade: rejected lossy peer-relay %s (%s, lost=%d)", relayName, c.Host, w.handshakeLost)
+		w.close()
+		return
+	}
 	if run.chosen.Load() != nil {
 		w.close()
 		return
 	}
-	run.mu.Lock()
-	if run.aborted || !run.chosen.CompareAndSwap(nil, w) {
-		run.mu.Unlock()
+	if !run.claimWinner(a, w, ch) {
 		w.close()
 		return
 	}
-	a.w.Store(w)
-	run.mu.Unlock()
-	ch <- w
 }
 
 func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, c link.Candidate, vni uint32, bindToken string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool) (*winner, error) {
@@ -354,7 +354,11 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, c li
 		onConn(qconn)
 	}
 	if r.exitMode {
-		return &winner{kind: "peer-relay", relayName: relayName, qconn: qconn, peerIP: ap.Addr()}, nil
+		var hsLost uint64
+		if qconn != nil && qconn.ConnectionState().TLS.HandshakeComplete {
+			hsLost = qconn.ConnectionStats().PacketsLost
+		}
+		return &winner{kind: "peer-relay", relayName: relayName, qconn: qconn, peerIP: ap.Addr(), handshakeLost: hsLost}, nil
 	}
 	qc := qconn
 	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
@@ -365,6 +369,10 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, c li
 		}
 		return nil, err
 	}
+	var hsLost uint64
+	if qconn != nil && qconn.ConnectionState().TLS.HandshakeComplete {
+		hsLost = qconn.ConnectionStats().PacketsLost
+	}
 	// The elapsed time around the QUIC dial is the TLS handshake plus the
 	// relay-side pairing — the Geneve bind/pair for this VNI — not one steady
 	// path round trip (~4x the path RTT), so it is not a 1-RTT sample. Report no
@@ -372,7 +380,7 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, c li
 	// published for the path is the live session's own end-to-end sample
 	// (resume Config.OnRTT → reportLiveRTT), the same 1-RTT sample the
 	// peer-relay acceptance path uses at upgrade.go:500-505.
-	return &winner{kind: "peer-relay", relayName: relayName, rw: pipe, peerIP: ap.Addr()}, nil
+	return &winner{kind: "peer-relay", relayName: relayName, rw: pipe, peerIP: ap.Addr(), handshakeLost: hsLost}, nil
 }
 
 // peerRelayTargetTimeout bounds one peer-relay (R) candidate dial and reports

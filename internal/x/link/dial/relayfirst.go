@@ -256,18 +256,29 @@ func (r *runner) directTrack(ctx context.Context, cands []link.Candidate, token 
 		}
 	})
 
-	var first *winner
+	var first, lossyFirst *winner
 	for i := 0; i < len(cands); i++ {
 		w := <-res
 		if w == nil {
 			continue
 		}
-		if first == nil {
+		if w.handshakeLost == 0 && first == nil {
 			first = w
-			cancel() // stop the remaining candidates once one wins
+			if lossyFirst != nil {
+				lossyFirst.close()
+				lossyFirst = nil
+			}
+			cancel() // stop the remaining candidates once a clean one wins
 			continue
 		}
-		_ = w.rw.Close()
+		if first == nil && lossyFirst == nil {
+			lossyFirst = w
+			continue
+		}
+		w.close()
+	}
+	if first == nil {
+		first = lossyFirst
 	}
 	if first == nil {
 		return false
@@ -290,31 +301,49 @@ func (r *runner) deliverDirectWinner(ctx context.Context, first *winner, run *ra
 	cur := run.chosen.Load()
 	if r.curRun.Load() != run || (run.aborted && cur == nil) {
 		run.mu.Unlock()
-		_ = first.rw.Close()
+		first.close()
 		return false
 	}
-	won := run.chosen.CompareAndSwap(nil, first)
-	if !won {
-		cur = run.chosen.Load()
+	if first.handshakeLost > 0 && cur == nil {
+		if run.lossyNotify != nil && run.lossyFallback == nil && ctx.Err() == nil {
+			run.lossyFallback = first
+			run.mu.Unlock()
+			select {
+			case run.lossyNotify <- struct{}{}:
+			default:
+			}
+			return false
+		}
+		run.mu.Unlock()
+		first.close()
+		return false
+	}
+	var won bool
+	if ctx.Err() == nil {
+		won = run.chosen.CompareAndSwap(nil, first)
+		if won {
+			select {
+			case ch <- first:
+			default:
+			}
+		} else {
+			cur = run.chosen.Load()
+		}
 	}
 	run.mu.Unlock()
 	if won {
-		if ctx.Err() != nil {
-			_ = first.rw.Close()
-			return false
-		}
-		// The direct path won the session race before the relay settled.
-		select {
-		case ch <- first:
-		case <-ctx.Done():
-			_ = first.rw.Close()
-		}
 		return false
 	}
 	// Only relay / peer-relay wins consume carry; a direct LAN win or ended
 	// ctx means nobody reads carry, so close first.rw instead of leaking it.
 	if cur != nil && cur.kind != "relay" && cur.kind != "peer-relay" || ctx.Err() != nil {
-		_ = first.rw.Close()
+		first.close()
+		return false
+	}
+	// Do not burn carrySent on a direct-wan candidate that already suffered
+	// handshake packet loss: a clean sibling track under dt may still finish.
+	if first.handshakeLost > 0 {
+		first.close()
 		return false
 	}
 	// The relay (or a peer-relay) already won: publish the settled winner so the

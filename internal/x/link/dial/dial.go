@@ -82,6 +82,11 @@ const DefaultActiveMigrateTimeout = 700 * time.Millisecond
 // immediately after a direct path was just established or migrated.
 const DefaultActiveMigrateCooldown = 5 * time.Second
 
+// DefaultLossyGraceWindow bounds how long runRace holds a QUIC winner that
+// experienced handshake packet loss as a fallback while letting other in-flight
+// candidates and relay escalation compete for a clean path.
+const DefaultLossyGraceWindow = 1500 * time.Millisecond
+
 // maxPeerRelays is how many in-room relays the caller races in parallel: the
 // server signals up to this many and the first whose leg completes wins.
 const maxPeerRelays = 2
@@ -174,6 +179,10 @@ type Config struct {
 	// PeerRelayWindow is how long the in-room peer-relay stage gets before the
 	// central relay fallback starts (0 = DefaultPeerRelayWindow).
 	PeerRelayWindow time.Duration
+	// LossyGraceWindow bounds how long runRace holds a QUIC winner that
+	// experienced handshake packet loss while letting clean candidates / relay
+	// escalation compete (0 = DefaultLossyGraceWindow).
+	LossyGraceWindow time.Duration
 
 	// UpgradeDelay is how long the background path upgrade waits after landing
 	// on the relay before its first probe (0 = DefaultUpgradeDelay).
@@ -346,8 +355,8 @@ func Dial(ctx context.Context, cfg Config) (net.Conn, error) {
 //     resume.Client): logMu, udpTransport.udpMu, waiter.mu, health.mu,
 //     upgradeProbeMu, activeMigrateMu, redialMu, pathCtrl.mu.
 //   - Per-race lock: raceRun.mu (independent per-race state).
-//   - Lock-free atomics: activeDirect, portHops, rebindNeeded, detachAt,
-//     curRun, no0RTT, noHairpin.
+//   - Lock-free atomics: activeDirect, activePeerRelayPipe, portHops,
+//     rebindNeeded, detachAt, curRun, no0RTT, noHairpin.
 type runner struct {
 	cfg       Config
 	transport link.RelayTransport
@@ -358,6 +367,11 @@ type runner struct {
 	// activeDirect holds the live pathDirect *quicPipe (nil when the session is
 	// on relay/peer-relay or detached).
 	activeDirect atomic.Pointer[quicPipe]
+	// activePeerRelayPipe holds the live pathPeerRelay *quicPipe (nil when the
+	// session is on direct/relay or detached). Kept separate from activeDirect
+	// so direct-only operations (tryActiveMigrate, tryPortHop,
+	// bind0RTTRouteReport) never touch a peer-relay connection.
+	activePeerRelayPipe atomic.Pointer[quicPipe]
 	// portHops counts source-port hops attempted on the current direct-path
 	// lifetime, bounding the degrade-time hop before the relay downgrade.
 	portHops atomic.Int32
@@ -580,6 +594,10 @@ type winner struct {
 	// back to the relay. Both are nil once the handshake is already complete.
 	handshakeDone <-chan struct{}
 	earlySettled  <-chan struct{}
+	// handshakeLost records qconn.ConnectionStats().PacketsLost observed
+	// immediately after a completed 1-RTT QUIC handshake (0 for 0-RTT unsettled
+	// winners or non-QUIC paths).
+	handshakeLost uint64
 	// tempRetired and tempBindEpoch are set when a winner was produced on a
 	// temporary UDP socket (probeUpgradeOnTempSocket) so upgradeLoop can
 	// promote the direct UDP bundle and advance udpBoundEpoch once the
@@ -676,6 +694,25 @@ type raceRun struct {
 	// skipPeerRelay, when non-empty, names the currently active peer relay to
 	// omit during background upgrade probes so we never re-dial the same relay.
 	skipPeerRelay string
+	// skipPeerRelays, when non-empty, names peer relays to omit (the active
+	// peer relay plus any recently degraded peer relays still in cooldown).
+	skipPeerRelays map[string]bool
+	// lossyFallback holds the first QUIC winner that completed with
+	// handshakeLost > 0 while no clean winner has claimed chosen yet. Guarded
+	// by mu. When populated, lossyNotify is signaled so runRace can arm a
+	// bounded grace window while letting clean candidates / relay compete.
+	lossyFallback *winner
+	lossyNotify   chan struct{}
+}
+
+func (run *raceRun) shouldSkipPeerRelay(name string) bool {
+	if run == nil || name == "" {
+		return false
+	}
+	if run.skipPeerRelay != "" && run.skipPeerRelay == name {
+		return true
+	}
+	return run.skipPeerRelays[name]
 }
 
 // newRace installs a fresh raceRun as the runner's active run and returns it.

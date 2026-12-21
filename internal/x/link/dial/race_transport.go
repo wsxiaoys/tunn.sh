@@ -146,15 +146,10 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c link.Candidate, ki
 		w.close()
 		return
 	}
-	run.mu.Lock()
-	if run.aborted || !run.chosen.CompareAndSwap(nil, w) {
-		run.mu.Unlock()
+	if !run.claimWinner(a, w, ch) {
 		w.close()
 		return
 	}
-	a.w.Store(w)
-	run.mu.Unlock()
-	ch <- w
 }
 
 // dialWinner dials one candidate over QUIC, pins the node's host key, exchanges
@@ -191,7 +186,11 @@ func (r *runner) dialWinner(ctx context.Context, c link.Candidate, kind, token s
 	rtt := clampRTT(time.Since(dialStart))
 	peerIP := peerIPFromAddr(addr)
 	if r.exitMode {
-		return &winner{kind: kind, qconn: qconn, rtt: rtt, peerIP: peerIP}, nil
+		var hsLost uint64
+		if qconn != nil && qconn.ConnectionState().TLS.HandshakeComplete {
+			hsLost = qconn.ConnectionStats().PacketsLost
+		}
+		return &winner{kind: kind, qconn: qconn, rtt: rtt, peerIP: peerIP, handshakeLost: hsLost}, nil
 	}
 	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
 	if err != nil {
@@ -211,6 +210,8 @@ func (r *runner) dialWinner(ctx context.Context, c link.Candidate, kind, token s
 		if pipe.early != nil {
 			w.earlySettled = pipe.early.settledCh()
 		}
+	} else if qconn != nil {
+		w.handshakeLost = qconn.ConnectionStats().PacketsLost
 	}
 	return w, nil
 }

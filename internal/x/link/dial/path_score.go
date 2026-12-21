@@ -114,10 +114,10 @@ func shouldSwitch(cur, cand pathSnapshot, opts switchOpts) bool {
 		}
 	}
 
-	// Without a live current RTT sample, allow only strict upward tier upgrades
-	// (or a fresh direct port hop out of confirmed loss degradation).
+	// Without a live current RTT sample, allow strict upward tier upgrades or
+	// escaping confirmed loss degradation onto any healthy candidate.
 	if cur.RTT <= 0 {
-		if curTier == pathDirect && candTier == pathDirect && cur.isLossDegraded() {
+		if cur.isLossDegraded() {
 			return true
 		}
 		return candTier > curTier
