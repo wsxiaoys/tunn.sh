@@ -34,7 +34,7 @@ func ProxyCommand(exe, url string, identities []string) string {
 
 func proxyCommandFor(goos, exe, url string, identities []string) string {
 	if goos == "windows" {
-		parts := []string{winQuote(strings.ReplaceAll(exe, `\`, "/")), "_ssh443"}
+		parts := []string{winQuoteExe(strings.ReplaceAll(exe, `\`, "/")), "_ssh443"}
 		for _, id := range identities {
 			parts = append(parts, "-i", winQuote(strings.ReplaceAll(id, `\`, "/")))
 		}
@@ -56,6 +56,14 @@ func shellQuote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// winQuoteExe always double-quotes the executable path for Win32-OpenSSH
+// ProxyCommand (which executes via `cmd.exe /c`). cmd.exe treats '/' in an
+// unquoted command name as a switch delimiter, so a forward-slash path like
+// C:/Users/.../tunn.exe fails unless wrapped in double quotes.
+func winQuoteExe(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
 }
 
 // winQuote quotes s for Win32-OpenSSH ProxyCommand using double quotes when

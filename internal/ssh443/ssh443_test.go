@@ -173,8 +173,10 @@ func TestProxyCommandForOS(t *testing.T) {
 		t.Errorf("windows proxyCommandFor must not use single quotes: %s", winGot)
 	}
 
+	// Even without spaces, the executable path must be double-quoted on Windows
+	// so cmd.exe /c does not treat forward slashes as switch delimiters.
 	winSimple := proxyCommandFor("windows", `C:\Users\dev\.cache\tunn.sh\tunn.exe`, "wss://tunn.sh", []string{`C:\Users\dev\.ssh\id_ed25519`})
-	winSimpleWant := `C:/Users/dev/.cache/tunn.sh/tunn.exe _ssh443 -i C:/Users/dev/.ssh/id_ed25519 wss://tunn.sh`
+	winSimpleWant := `"C:/Users/dev/.cache/tunn.sh/tunn.exe" _ssh443 -i C:/Users/dev/.ssh/id_ed25519 wss://tunn.sh`
 	if winSimple != winSimpleWant {
 		t.Errorf("windows simple proxyCommandFor =\n%s\nwant\n%s", winSimple, winSimpleWant)
 	}

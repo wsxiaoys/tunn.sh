@@ -193,23 +193,22 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 	}
 	cred := userCred{User: user, Domain: ".", Pass: pass}
 
-	logDir := filepath.Join(t.TempDir(), "lowpriv-logs")
-	if err := os.MkdirAll(logDir, 0o755); err != nil {
-		t.Fatalf("mkdir %s: %v", logDir, err)
-	}
-	grantDirToUser(t, logDir, user)
-
 	profile := os.Getenv(envLowPrivProf)
 	if profile == "" {
 		// Trigger initial LOGON_WITH_PROFILE so Windows creates the user's real
 		// profile directory before we create any subdirectories inside it.
+		initLogDir := filepath.Join(t.TempDir(), "init-logs")
+		if err := os.MkdirAll(initLogDir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", initLogDir, err)
+		}
+		grantDirToUser(t, initLogDir, user)
 		pctx, pcancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer pcancel()
 		cmdExe, err := exec.LookPath("cmd.exe")
 		if err != nil {
 			t.Fatalf("LookPath cmd.exe: %v", err)
 		}
-		out, serr, code, err := runAsUser(pctx, cred, cmdExe, []string{"/c", "echo %USERPROFILE%"}, `C:\`, nil, logDir, "init-profile")
+		out, serr, code, err := runAsUser(pctx, cred, cmdExe, []string{"/c", "echo %USERPROFILE%"}, `C:\`, nil, initLogDir, "init-profile")
 		if err != nil || code != 0 {
 			t.Fatalf("resolve %s USERPROFILE (code=%d err=%v): stdout=%q stderr=%q", user, code, err, out, serr)
 		}
@@ -218,11 +217,20 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 			profile = filepath.Join(`C:\Users`, user)
 		}
 	}
+
+	// Keep all files/dirs that tunn_lowpriv reads or writes (including stdout/
+	// stderr capture logs) inside tunn_lowpriv's own profile rather than
+	// t.TempDir() (which lives under the admin runner's profile).
+	lowPrivRunDir := filepath.Join(profile, fmt.Sprintf(".tunn-e2e-%d", time.Now().UnixNano()))
+	logDir := filepath.Join(lowPrivRunDir, "logs")
+	t.Cleanup(func() { _ = os.RemoveAll(lowPrivRunDir) })
+
 	cacheDir := filepath.Join(profile, ".cache", "tunn.sh")
 	stateDir := filepath.Join(profile, ".local", "state", "tunn.sh")
 	dataDir := filepath.Join(profile, ".local", "share", "tunn.sh")
 	sshDir := filepath.Join(profile, ".ssh")
-	for _, d := range []string{cacheDir, stateDir, dataDir, sshDir} {
+	tempDir := filepath.Join(profile, "AppData", "Local", "Temp")
+	for _, d := range []string{lowPrivRunDir, logDir, cacheDir, stateDir, dataDir, sshDir, tempDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -266,7 +274,11 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 			"$regBlocked = $false; try { New-Item -Path 'HKLM:\\SOFTWARE\\tunn-e2e-probe' -Force -ErrorAction Stop | Out-Null; Remove-Item -Path 'HKLM:\\SOFTWARE\\tunn-e2e-probe' -Force } catch { $regBlocked = $true }",
 			"Write-Output \"PF_BLOCKED=$pfBlocked REG_BLOCKED=$regBlocked\"",
 		}, "; ")
-		stdout, stderr, code, err = runAsUser(ctx, cred, psExe, []string{"-NoProfile", "-NonInteractive", "-Command", probeScript}, profile, lowPrivEnv, logDir, "priv-probe")
+		// Always pass -InputFormat None so Windows PowerShell 5.1 does not hang
+		// when stdin is redirected to NUL under CreateProcessWithLogonW.
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer probeCancel()
+		stdout, stderr, code, err = runAsUser(probeCtx, cred, psExe, []string{"-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", probeScript}, profile, lowPrivEnv, logDir, "priv-probe")
 		if err != nil || code != 0 {
 			t.Fatalf("priv probe failed (code=%d err=%v): stdout=%s stderr=%s", code, err, stdout, stderr)
 		}
@@ -292,7 +304,7 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 	lockDownKeyForUser(t, nodeKeyPath, user)
 
 	nodeSSHConfig := filepath.Join(sshDir, "e2e_ssh_config")
-	cfgText := fmt.Sprintf("Host *\n  IdentityFile %s\n  IdentitiesOnly yes\n  StrictHostKeyChecking no\n  UserKnownHostsFile NUL\n  LogLevel ERROR\n  BatchMode yes\n  ConnectTimeout 5\n", nodeKeyPath)
+	cfgText := fmt.Sprintf("Host *\n  IdentityFile %s\n  IdentitiesOnly yes\n  StrictHostKeyChecking no\n  UserKnownHostsFile NUL\n  BatchMode yes\n  ConnectTimeout 5\n", nodeKeyPath)
 	if err := os.WriteFile(nodeSSHConfig, []byte(cfgText), 0o600); err != nil {
 		t.Fatalf("write ssh config: %v", err)
 	}
