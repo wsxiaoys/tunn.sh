@@ -1142,7 +1142,12 @@ func lockDownKeyForUser(t *testing.T, keyPath, user string) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("icacls setowner %s: %v\n%s", keyPath, err, out)
 	}
-	cmd = exec.Command("icacls", keyPath, "/inheritance:r", "/grant:r", user+":F", "/Q")
+	args := []string{keyPath, "/inheritance:r", "/grant:r", user + ":F"}
+	if cur := os.Getenv("USERNAME"); cur != "" && !strings.EqualFold(cur, user) {
+		args = append(args, "/remove:g", cur)
+	}
+	args = append(args, "/Q")
+	cmd = exec.Command("icacls", args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("icacls key %s: %v\n%s", keyPath, err, out)
 	}
