@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
 )
 
@@ -193,6 +195,16 @@ func TestRouteWANWarmHitBeatsPunch(t *testing.T) {
 // dialing must start immediately in parallel (no warm head-start delay) and
 // connect while the warm dial is still blocked.
 func TestRouteWANWarmSilentDropColdStartsImmediately(t *testing.T) {
+	t.Cleanup(func() { netiface.SetPlatformInterfaces(nil) })
+	netiface.SetPlatformInterfaces([]netiface.PlatformInterface{
+		{
+			Name:      "eth0",
+			Addrs:     []netip.Prefix{netip.MustParsePrefix("192.0.2.10/24")},
+			IsDefault: true,
+			IsUp:      true,
+		},
+	})
+
 	hostKey := testHostKeyLine(t)
 	wanCand := link.Candidate{Type: "srflx", Host: "203.0.113.20", Port: 5000}
 
@@ -235,7 +247,7 @@ func TestRouteWANWarmSilentDropColdStartsImmediately(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	a := p.routeWAN(ctx, srflx, stun.NATCone, info)
-	elapsed := time.Duration(coldElapsed.Load())
+	rawElapsed := coldElapsed.Load()
 
 	if a.live == nil {
 		t.Fatalf("routeWAN = %+v; want cold connected session", a.res)
@@ -251,6 +263,10 @@ func TestRouteWANWarmSilentDropColdStartsImmediately(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("warm dial was not started in parallel")
 	}
+	if rawElapsed == -1 {
+		t.Fatal("cold dialCandidateFn was never entered")
+	}
+	elapsed := time.Duration(rawElapsed)
 	if elapsed >= dial.WarmLANTimeout {
 		t.Fatalf("cold WAN took %s (>= WarmLANTimeout %s); cold must start immediately with no head-start delay", elapsed, dial.WarmLANTimeout)
 	}
