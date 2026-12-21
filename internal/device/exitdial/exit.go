@@ -46,7 +46,13 @@ func (w *ConnSession) OpenUDPSession() (exit.ExitUDPSession, error) {
 }
 
 func (w *ConnSession) RemoteIP() netip.Addr {
-	if w == nil || w.ec == nil || w.ec.Conn == nil {
+	if w == nil || w.ec == nil {
+		return netip.Addr{}
+	}
+	if ip := w.ec.PeerIP(); ip.IsValid() {
+		return ip
+	}
+	if w.ec.Conn == nil {
 		return netip.Addr{}
 	}
 	return NetAddrIP(w.ec.Conn.RemoteAddr())
@@ -162,7 +168,10 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 	if cfg.OnConnected != nil {
 		onClose = cfg.OnConnected(ec, sess)
 	}
-	remoteIP := NetAddrIP(ec.Conn.RemoteAddr())
+	remoteIP := ec.PeerIP()
+	if !remoteIP.IsValid() && ec.Conn != nil {
+		remoteIP = NetAddrIP(ec.Conn.RemoteAddr())
+	}
 	if cfg.LogPrefix != "" {
 		remoteStr := "none"
 		if remoteIP.IsValid() {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/netip"
 	"os"
 	"regexp"
 	"runtime"
@@ -438,4 +439,65 @@ func TestSessionIdleMemoryRelease(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestSessionRelayHostDirectHostsAndBypassCallback(t *testing.T) {
+	relayIP := netip.MustParseAddr("198.51.100.22")
+	extRelayIP := netip.MustParseAddr("38.55.96.70")
+	otherIP := netip.MustParseAddr("198.51.100.99")
+
+	var captured exitdial.DialerConfig
+	sess, err := Start(Config{
+		Device:         newMockDevice(),
+		MTU:            1360,
+		Relay:          relayIP.String() + ":22",
+		MemLogInterval: -1,
+		Log:            io.Discard,
+		ExitDialFactory: func(cfg exitdial.DialerConfig) exit.DialFunc {
+			captured = cfg
+			return func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+				return exit.DialResult{}, errors.New("unused")
+			}
+		},
+		NodeDialFactory: func(exitdial.DialerConfig) exitdial.NodeDialer {
+			return stubNodeDialer{}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	eng := sess.engine.Load()
+	if eng == nil {
+		t.Fatal("expected non-nil engine")
+	}
+
+	// cfg.Relay must be pre-seeded into engine DirectHosts immediately at Start
+	// (even before any exit is selected).
+	if !eng.IsBypassIP(relayIP) {
+		t.Fatalf("expected cfg.Relay IP %s to be pre-seeded in engine bypass set", relayIP)
+	}
+	if eng.IsBypassIP(extRelayIP) {
+		t.Fatalf("did not expect external relay IP %s to be bypassed before dialer callback", extRelayIP)
+	}
+	if eng.IsBypassIP(otherIP) {
+		t.Fatalf("did not expect unrelated IP %s to be bypassed", otherIP)
+	}
+
+	// DialerConfig.OnBypassIP must be wired to engine.AddBypassIP.
+	if captured.OnBypassIP == nil {
+		t.Fatal("expected ExitDialFactory to receive non-nil DialerConfig.OnBypassIP")
+	}
+	captured.OnBypassIP(extRelayIP)
+	if !eng.IsBypassIP(extRelayIP) {
+		t.Fatalf("expected external relay IP %s to be bypassed after OnBypassIP", extRelayIP)
+	}
+
+	// Verify appendDirectHost strips ports and IPv6 brackets without mutating base.
+	base := []string{"stun.cloudflare.com"}
+	got := appendDirectHost(base, "[2001:db8::22]:22")
+	if len(base) != 1 || len(got) != 2 || got[1] != "2001:db8::22" {
+		t.Fatalf("appendDirectHost = %v (base=%v), want [stun.cloudflare.com 2001:db8::22]", got, base)
+	}
 }
