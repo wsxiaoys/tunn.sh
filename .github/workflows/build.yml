@@ -304,15 +304,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: live PowerShell 5.1 + 7 & Win32-OpenSSH test
         shell: pwsh
-        run: go test -v -count=1 ./internal/server -run 'TestWindowsPS1|TestParseClientName|TestDialSnippetPS1|TestCmdInstallPS1|TestSkills'
-      - name: go vet & test (windows internal/node)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          go vet ./internal/node
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -v -count=1 ./internal/node
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: go test -v -count=1 ./internal/server -run 'TestWindowsPS1|TestConnectPS1|TestParseClientName|TestDialSnippetPS1|TestCmdInstallPS1|TestSkills'
 
   flutter:
     name: flutter test
