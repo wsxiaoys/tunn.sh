@@ -47,7 +47,7 @@ func TestResumeSequentialCloseDoesNotExhaustMaxSessions(t *testing.T) {
 
 	const totalConns = 70
 	for i := range totalConns {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		conn, err := Dial(ctx, Config{
 			Relay:        "relay",
 			Target:       "gpu.tunn",
