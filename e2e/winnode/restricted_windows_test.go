@@ -393,6 +393,15 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 		stopDaemon()
 		if t.Failed() {
 			t.Logf("tunn_lowpriv daemon log:\n%s", daemonProc.Output())
+			dCtx, dCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer dCancel()
+			pOut, pErr, pCode, pRunErr := runAsUser(dCtx, cred, nodeBin, []string{"_ssh443", "-i", nodeKeyPath, wsURL}, profile, lowPrivEnv, logDir, "diag-ssh443")
+			t.Logf("diag _ssh443 (code=%d err=%v):\nstdout=%q\nstderr=%q", pCode, pRunErr, pOut, pErr)
+			sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer sCancel()
+			pc := fmt.Sprintf(`"%s" _ssh443 -i %s %s`, strings.ReplaceAll(nodeBin, `\`, "/"), strings.ReplaceAll(nodeKeyPath, `\`, "/"), wsURL)
+			sOut, sErr, sCode, sRunErr := runAsUser(sCtx, cred, "ssh", []string{"-vv", "-F", nodeSSHConfig, "-i", nodeKeyPath, "-T", "-s", "-o", "ProxyCommand=" + pc, "-p", strconv.Itoa(deadPort), "127.0.0.1", "tunn-node"}, profile, lowPrivEnv, logDir, "diag-ssh")
+			t.Logf("diag ssh -vv (code=%d err=%v):\nstdout=%q\nstderr=%q", sCode, sRunErr, sOut, sErr)
 		}
 	})
 
