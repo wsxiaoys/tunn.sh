@@ -102,6 +102,7 @@ func (p *daemonProc) assertAlive(t *testing.T) {
 // `tunn dial` client exits 0 with clean EOF and does NOT redial), while the
 // daemon process and its relay tunnel stay alive and usable.
 func TestResumeSIGUSR1GracefulClose(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	daemon := m.startDaemonSubprocess(t)
 
@@ -205,6 +206,7 @@ func TestResumeSIGUSR1GracefulClose(t *testing.T) {
 // with zero resume sessions is a harmless no-op: the daemon stays alive and
 // remains online on its relay tunnel.
 func TestResumeSIGUSR1NoSessionsNoOp(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	daemon := m.startDaemonSubprocess(t)
 

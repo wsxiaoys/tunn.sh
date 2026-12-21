@@ -22,6 +22,7 @@ import (
 // rooms: a room created by `ssh` on A is what `ssh … info`
 // shows on B, and a member revoked through the store is gone on both.
 func TestRedisTwoServers(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	redisURL := "redis://" + mr.Addr()
 	dir := t.TempDir()

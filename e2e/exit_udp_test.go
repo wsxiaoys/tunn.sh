@@ -171,6 +171,7 @@ func (f *forcePeerRelayTransport) DialRelay(ctx context.Context) (link.Duplex, e
 }
 
 func TestExitUDPDirect(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 
 	echoAddr, stopEcho := startE2EUDPEcho(t)
@@ -286,6 +287,7 @@ func TestExitUDPDirect(t *testing.T) {
 }
 
 func TestExitNoInRoomPeerRelayFallback(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 
 	exitSrv := &exit.Server{}
@@ -345,6 +347,7 @@ func TestExitNoInRoomPeerRelayFallback(t *testing.T) {
 }
 
 func TestExitStreamRelayGating(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

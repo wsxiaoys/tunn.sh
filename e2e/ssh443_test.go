@@ -55,6 +55,7 @@ func startNodeOver443(t *testing.T, m *mesh, id string, mode, wsURL string) *syn
 // the forced policy ("always") and the default ("auto", which tries :22 first)
 // are covered.
 func TestNodeFallsBackToSSH443(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"always", "auto"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newMesh(t)
@@ -93,6 +94,7 @@ func TestNodeFallsBackToSSH443(t *testing.T) {
 // stays up logging its retry line. A node that came online here would mean the
 // fallback test above passed for the wrong reason.
 func TestNodeNoFallbackWhenOff(t *testing.T) {
+	t.Parallel()
 	m := newMesh(t)
 	dead := freePort(t)
 	key := filepath.Join(m.dir, "mac")
@@ -158,6 +160,7 @@ func TestNodeNoFallbackWhenOff(t *testing.T) {
 // the relay's :443 endpoint when :22 is dead, driven end to end by stock ssh
 // with `tunn dial` as its ProxyCommand.
 func TestDialFallsBackToSSH443(t *testing.T) {
+	t.Parallel()
 	m := newMesh(t)
 	m.connect("gpu")
 

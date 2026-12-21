@@ -671,6 +671,7 @@ func randomMarker(t *testing.T) string {
 // the clear; half-close works both ways; and a caller on B reaches gpu with no
 // inter-edge hop.
 func TestSpliceGate(t *testing.T) {
+	t.Parallel()
 	h := newSpliceHarness(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -884,6 +885,7 @@ func TestSpliceGate(t *testing.T) {
 // target node removed in the TUI on A (B learns it by event) and on B (a
 // local kick), and the room closed.
 func TestSpliceRevocation(t *testing.T) {
+	t.Parallel()
 	h := newSpliceHarness(t)
 	ends := func(what string, at time.Time, done ...func(time.Duration) (time.Duration, bool)) {
 		t.Helper()
@@ -927,6 +929,7 @@ func TestSpliceRevocation(t *testing.T) {
 // the same command succeeds through the local fast path, with no inter-edge
 // hop.
 func TestSpliceFailure(t *testing.T) {
+	t.Parallel()
 	h := newSpliceHarness(t)
 	const cmd = "echo same-command"
 	if r := h.jump(nil, cmd); r.stdout != "same-command\n" {
@@ -1051,6 +1054,7 @@ const redisRecoveryBound = 10 * time.Second
 // unavailable; the admin TUI keeps its view with gpu offline (fail closed);
 // and once Redis is back a new splice succeeds without a restart.
 func TestSpliceRedisOutage(t *testing.T) {
+	t.Parallel()
 	h := newSpliceHarness(t)
 	adminPub, _ := os.ReadFile(h.admin + ".pub")
 	admin := strings.Join(strings.Fields(string(adminPub))[:2], " ")

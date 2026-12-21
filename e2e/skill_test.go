@@ -21,6 +21,7 @@ import (
 // TestSkillAndInstallers checks the agent skill (M12), the skill and ssh-config
 // installers, and the managed ssh-config block (M8) against one shared mesh.
 func TestSkillAndInstallers(t *testing.T) {
+	t.Parallel()
 	m := newMesh(t)
 	m.connect("gpu")
 	m.connect("mac")

@@ -107,6 +107,14 @@ build_abi() {
   echo "checked: $so ($sym_count symbols, 16KB aligned, $(du -h "$so" | cut -f1))"
 }
 
+pids=""
 for abi in $abis; do
-  build_abi "$abi"
+  build_abi "$abi" &
+  pids="$pids $!"
 done
+
+rc=0
+for pid in $pids; do
+  wait "$pid" || rc=1
+done
+exit "$rc"
