@@ -118,16 +118,16 @@ func Start(cfg Config) (*Engine, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	copyBufSize := cfg.TCPCopyBufferSize
 	e := &Engine{
-		cfg:               cfg,
-		router:            cfg.Router,
-		fakeIPs:           fakeIPs,
-		realIPs:           realIPs,
-		bypassIPs:         make(map[netip.Addr]struct{}),
-		rewriteHosts:      make(map[string]struct{}),
-		nodeConns:         make(map[*trackedNodeConn]struct{}),
-		tcpSem:            make(chan struct{}, cfg.MaxInFlightTCP),
-		udpSem:            make(chan struct{}, cfg.MaxInFlightUDP),
-		dnsSem:            make(chan struct{}, defaultMaxInFlightDNS),
+		cfg:          cfg,
+		router:       cfg.Router,
+		fakeIPs:      fakeIPs,
+		realIPs:      realIPs,
+		bypassIPs:    make(map[netip.Addr]struct{}),
+		rewriteHosts: make(map[string]struct{}),
+		nodeConns:    make(map[*trackedNodeConn]struct{}),
+		tcpSem:       make(chan struct{}, cfg.MaxInFlightTCP),
+		udpSem:       make(chan struct{}, cfg.MaxInFlightUDP),
+		dnsSem:       make(chan struct{}, defaultMaxInFlightDNS),
 		tcpCopyBufPool: sync.Pool{
 			New: func() any {
 				b := make([]byte, copyBufSize)
