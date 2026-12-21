@@ -751,3 +751,93 @@ func TestSignalPeerRelayExitFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestDialExitQUICExternalPeerRelayPeerIP(t *testing.T) {
+	t.Parallel()
+
+	// Measured case from the CN2 external peer relay: geneve.Addr.String() is
+	// "geneve://38.55.96.70:41641/7", which cannot be parsed by SplitHostPort,
+	// so ExitConn.PeerIP() must unwrap the underlying relay IP directly.
+	measuredRelayIP := netip.MustParseAddr("38.55.96.70")
+	measuredAddr := geneve.NewAddr(netip.AddrPortFrom(measuredRelayIP, 41641), 7)
+	if got := measuredAddr.String(); got != "geneve://38.55.96.70:41641/7" {
+		t.Fatalf("geneve.Addr.String() = %q, want geneve://38.55.96.70:41641/7", got)
+	}
+	if _, _, err := net.SplitHostPort(measuredAddr.String()); err == nil {
+		t.Fatalf("expected net.SplitHostPort(%q) to fail", measuredAddr.String())
+	}
+	ecMeasured := &ExitConn{remoteAddr: measuredAddr}
+	if got := ecMeasured.PeerIP(); got != measuredRelayIP {
+		t.Fatalf("ExitConn.PeerIP() = %v, want %v", got, measuredRelayIP)
+	}
+
+	// End-to-end external peer-relay DialExitQUIC: verify both ExitConn.PeerIP()
+	// and Config.OnPeerEndpoint receive the relay candidate IP.
+	targetKey := testHostKey(t)
+	targetPub := targetKey.Public().(ed25519.PublicKey)
+	const punchTok = "exit-ext-relay-peerip-tok"
+	relayPort, _ := startFakeExitGeneveRelay(t, targetKey, punchTok)
+
+	rt := newNoRelayTransport()
+	rt.RelayFn = func(_ context.Context, _ link.RelayReq) (link.RelayResp, error) {
+		return link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{{
+				Name:          "ext-relay-cn2",
+				VNI:           7,
+				Token:         "bind-ext-cn2",
+				TargetHostKey: authKeyLine(t, targetKey),
+				PunchToken:    punchTok,
+				External:      true,
+				Candidates: []link.Candidate{
+					{Type: "host", Host: "127.0.0.1", Port: relayPort},
+					{Type: "host", Host: measuredRelayIP.String(), Port: 41641},
+				},
+			}},
+		}, nil
+	}
+
+	var (
+		epMu   sync.Mutex
+		seenEP = make(map[netip.Addr]bool)
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ec, err := DialExitQUIC(ctx, Config{
+		Target:          "exit-node.tunn",
+		StunPrimary:     "off",
+		HeadStart:       20 * time.Millisecond,
+		WanWindow:       20 * time.Millisecond,
+		PeerRelayWindow: 3 * time.Second,
+		RelayTransport:  rt,
+		OnPeerEndpoint: func(ip netip.Addr) {
+			epMu.Lock()
+			seenEP[ip] = true
+			epMu.Unlock()
+		},
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{hostPub: targetPub, token: "direct-unused-tok"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialExitQUIC(external peer-relay): %v", err)
+	}
+	defer ec.Close()
+
+	if ec.Conn.RemoteAddr().Network() != "geneve" {
+		t.Fatalf("Conn.RemoteAddr().Network() = %q, want geneve", ec.Conn.RemoteAddr().Network())
+	}
+	wantLocal := netip.MustParseAddr("127.0.0.1")
+	if got := ec.PeerIP(); got != wantLocal {
+		t.Fatalf("ec.PeerIP() = %v, want %v (remote=%q)", got, wantLocal, ec.Conn.RemoteAddr())
+	}
+	epMu.Lock()
+	defer epMu.Unlock()
+	if !seenEP[wantLocal] {
+		t.Fatalf("OnPeerEndpoint did not receive winning relay IP %v (seen=%v)", wantLocal, seenEP)
+	}
+	if !seenEP[measuredRelayIP] {
+		t.Fatalf("OnPeerEndpoint did not receive external relay offer candidate IP %v (seen=%v)", measuredRelayIP, seenEP)
+	}
+}

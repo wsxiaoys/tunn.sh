@@ -5,7 +5,9 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"net/netip"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -22,6 +24,22 @@ type peerRelayResp struct {
 	err  error
 }
 
+func (r *runner) reportPeerEndpoint(ip netip.Addr) {
+	if r.cfg.OnPeerEndpoint != nil && ip.IsValid() {
+		r.cfg.OnPeerEndpoint(ip.Unmap())
+	}
+}
+
+func (r *runner) reportPeerEndpointHost(host string) {
+	if r.cfg.OnPeerEndpoint == nil {
+		return
+	}
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if ip, err := netip.ParseAddr(h); err == nil {
+		r.reportPeerEndpoint(ip)
+	}
+}
+
 // signalPeerRelay runs the in-room peer-relay signaling over the transport and
 // delivers the answer on out. It offers the caller's own candidates so the
 // server can rank relays by proximity and R can spray its probes back.
@@ -32,6 +50,15 @@ func (r *runner) signalPeerRelay(ctx context.Context, out chan<- peerRelayResp, 
 	}
 	req := link.RelayReq{Version: 1, Candidates: cands, RelayTokenMax: link.GeneveMaxTokenLen, Exit: r.exitMode}
 	resp, err := r.transport.Relay(ctx, req)
+	if err == nil && resp.OK {
+		for _, off := range resp.Relays {
+			if off.External {
+				for _, c := range off.Candidates {
+					r.reportPeerEndpointHost(c.Host)
+				}
+			}
+		}
+	}
 	out <- peerRelayResp{resp: resp, err: err}
 }
 
@@ -224,6 +251,7 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, c li
 	if !ok {
 		return nil, errors.New("invalid relay address")
 	}
+	r.reportPeerEndpoint(ap.Addr())
 	if r.dialFn == nil {
 		cancelBind, err := r.bindGeneve(ctx, addr, vni, bindToken)
 		if err != nil {
@@ -247,7 +275,7 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, c li
 		onConn(qconn)
 	}
 	if r.exitMode {
-		return &winner{kind: "peer-relay", relayName: relayName, qconn: qconn}, nil
+		return &winner{kind: "peer-relay", relayName: relayName, qconn: qconn, peerIP: ap.Addr()}, nil
 	}
 	qc := qconn
 	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
@@ -265,7 +293,7 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, c li
 	// published for the path is the live session's own end-to-end sample
 	// (resume Config.OnRTT → reportLiveRTT), the same 1-RTT sample the
 	// peer-relay acceptance path uses at upgrade.go:500-505.
-	return &winner{kind: "peer-relay", relayName: relayName, rw: pipe}, nil
+	return &winner{kind: "peer-relay", relayName: relayName, rw: pipe, peerIP: ap.Addr()}, nil
 }
 
 // peerRelayTargetTimeout bounds one peer-relay (R) candidate dial and reports

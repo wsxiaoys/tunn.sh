@@ -42,6 +42,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -238,6 +239,12 @@ type Config struct {
 	// initial race winner, a resume reattach, and a background path upgrade. It
 	// must not block (it runs on the race/upgrade goroutine).
 	OnRoute func(link.Route)
+
+	// OnPeerEndpoint, when non-nil, is invoked with the IP of each external
+	// peer-relay offer candidate and with the winning exit peer IP. Intended
+	// for callers (e.g. the TUN engine) that must route tunnel endpoints
+	// directly instead of through the exit tunnel. It must not block.
+	OnPeerEndpoint func(netip.Addr)
 
 	// OnLink is called with the resume transport's link state: true once the
 	// session is ready on a live transport, false while it is detached and
@@ -546,6 +553,10 @@ type winner struct {
 	// qconn holds the raw QUIC connection when runner.exitMode is true (rw is
 	// nil in that case).
 	qconn *quic.Conn
+	// peerIP is the underlying peer IP targeted by this path (the relay
+	// candidate IP for a peer-relay winner, or the UDP remote IP for a direct
+	// winner).
+	peerIP netip.Addr
 	// rtt is the candidate path's measured latency: the post-handshake direct
 	// preface round trip (WriteDirectHello → ReadDirectAck) on the already
 	// established QUIC connection, i.e. one end-to-end RTT. It deliberately

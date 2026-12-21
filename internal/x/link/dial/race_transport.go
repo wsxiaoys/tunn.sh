@@ -189,15 +189,16 @@ func (r *runner) dialWinner(ctx context.Context, c link.Candidate, kind, token s
 	// handshake, so there is no preface to write. Open the stream (local,
 	// 0-RTT) and return it; rtt is the bare handshake.
 	rtt := clampRTT(time.Since(dialStart))
+	peerIP := peerIPFromAddr(addr)
 	if r.exitMode {
-		return &winner{kind: kind, qconn: qconn, rtt: rtt}, nil
+		return &winner{kind: kind, qconn: qconn, rtt: rtt, peerIP: peerIP}, nil
 	}
 	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
 	if err != nil {
 		_ = qconn.CloseWithError(0, "")
 		return nil, err
 	}
-	w := &winner{kind: kind, rw: pipe, rtt: rtt}
+	w := &winner{kind: kind, rw: pipe, rtt: rtt, peerIP: peerIP}
 	if !qconn.ConnectionState().TLS.HandshakeComplete {
 		// A 0-RTT dial returns as soon as early data can be sent, so elapsed
 		// time is not a latency sample. Defer route RTT reporting until this

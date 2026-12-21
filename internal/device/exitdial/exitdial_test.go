@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,7 +17,9 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
 )
 
@@ -1011,5 +1014,123 @@ func TestNodePoolPort22FallbackWithoutRawNodeDialer(t *testing.T) {
 	_ = conn.Close()
 	if dialCalls.Load() != 1 || chanCalls.Load() != 1 {
 		t.Fatalf("fallback counts: dial=%d chan=%d, want 1/1", dialCalls.Load(), chanCalls.Load())
+	}
+}
+
+type stubDialRelayPunch struct {
+	hostKey string
+}
+
+func (p *stubDialRelayPunch) Exchange(link.PunchReq) (link.PunchResp, error) {
+	return link.PunchResp{
+		OK:      true,
+		HostKey: p.hostKey,
+	}, nil
+}
+
+func (p *stubDialRelayPunch) Close() error { return nil }
+
+type stubDialRelayTransport struct {
+	punchHostKey string
+	relayFn      func(context.Context, link.RelayReq) (link.RelayResp, error)
+}
+
+func (s *stubDialRelayTransport) StartPunch(context.Context) (link.RelayPunch, error) {
+	return &stubDialRelayPunch{hostKey: s.punchHostKey}, nil
+}
+
+func (s *stubDialRelayTransport) Relay(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
+	if s.relayFn != nil {
+		return s.relayFn(ctx, req)
+	}
+	return link.RelayResp{OK: false}, nil
+}
+
+func (s *stubDialRelayTransport) DialRelay(context.Context) (link.Duplex, error) {
+	return nil, errors.New("stub dial relay unavailable")
+}
+
+func (s *stubDialRelayTransport) Close() error { return nil }
+
+func TestDialerReportsRelayHostAndExternalRelayCandidateBypassIPs(t *testing.T) {
+	t.Parallel()
+	relayHostIP := netip.MustParseAddr("198.51.100.10")
+	extRelayIP := netip.MustParseAddr("38.55.96.70")
+	signer, hk := testSignerAndHostKey(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	var (
+		mu   sync.Mutex
+		seen = make(map[netip.Addr]bool)
+	)
+	record := func(ip netip.Addr) {
+		mu.Lock()
+		seen[ip] = true
+		done := seen[relayHostIP] && seen[extRelayIP]
+		mu.Unlock()
+		if done {
+			cancel()
+		}
+	}
+
+	d := NewDialer(DialerConfig{
+		Relay:  "relay.example.test:22",
+		Signer: signer,
+		ResolveDirect: func(_ context.Context, host string) (netip.Addr, error) {
+			if host == "relay.example.test" {
+				return relayHostIP, nil
+			}
+			return netip.Addr{}, errors.New("unexpected host")
+		},
+		OnBypassIP: record,
+		NewTransport: func(relayssh.RelayClientConfig) link.RelayTransport {
+			return &stubDialRelayTransport{
+				punchHostKey: hk,
+				relayFn: func(_ context.Context, _ link.RelayReq) (link.RelayResp, error) {
+					return link.RelayResp{
+						OK: true,
+						Relays: []link.RelayOffer{{
+							Name:          "cn2-relay",
+							VNI:           7,
+							Token:         "tok",
+							TargetHostKey: hk,
+							PunchToken:    "punch-tok",
+							External:      true,
+							Candidates:    []link.Candidate{{Type: "host", Host: extRelayIP.String(), Port: 41641}},
+						}},
+					}, nil
+				},
+			}
+		},
+	})
+
+	// Run DialExit end-to-end through dial.DialExitQUIC: ctx cancels as soon as
+	// both cfg.Relay's resolved IP and the external relay candidate IP are
+	// reported via OnBypassIP.
+	_, _ = d.DialExit(ctx, exit.ExitNode{Name: "rig"})
+
+	mu.Lock()
+	gotRelayHost := seen[relayHostIP]
+	gotExtRelay := seen[extRelayIP]
+	mu.Unlock()
+	if !gotRelayHost {
+		t.Fatalf("OnBypassIP did not receive resolved cfg.Relay IP %s (seen=%v)", relayHostIP, seen)
+	}
+	if !gotExtRelay {
+		t.Fatalf("OnBypassIP did not receive external relay candidate IP %s (seen=%v)", extRelayIP, seen)
+	}
+
+	// IP-literal cfg.Relay must also be reported even when ResolveDirect is nil.
+	literalRelayIP := netip.MustParseAddr("203.0.113.55")
+	var gotLiteral netip.Addr
+	dLit := NewDialer(DialerConfig{
+		Relay:      literalRelayIP.String() + ":22",
+		OnBypassIP: func(ip netip.Addr) { gotLiteral = ip },
+	})
+	_ = dLit.buildDialConfig(context.Background(), "rig.tunn")
+	if gotLiteral != literalRelayIP {
+		t.Fatalf("literal cfg.Relay OnBypassIP = %v, want %v", gotLiteral, literalRelayIP)
 	}
 }

@@ -225,6 +225,26 @@ func (e *Engine) addBypassIP(ip netip.Addr) {
 	e.bypassMu.Unlock()
 }
 
+// AddBypassIP adds ip to the engine's always-direct bypass set so traffic to
+// tunnel endpoints (central relay, external peer relays, exit candidates)
+// leaves the physical interface directly instead of entering the exit tunnel.
+func (e *Engine) AddBypassIP(ip netip.Addr) {
+	if e == nil {
+		return
+	}
+	e.addBypassIP(ip)
+}
+
+// IsBypassIP reports whether dstIP is currently in the engine's always-direct
+// bypass set (either via DirectHosts, AddBypassIP, or the active exit's
+// RemoteIP).
+func (e *Engine) IsBypassIP(dstIP netip.Addr) bool {
+	if e == nil {
+		return false
+	}
+	return e.isBypassIP(dstIP)
+}
+
 // DirectResolver returns a *net.Resolver that queries the engine's effective
 // upstream DNS directly over the protected physical interface (bypassing the
 // TUN stack and Fake-IP pool). Callers inside a VPN extension (such as
