@@ -122,11 +122,12 @@ func (e *ExitConn) Close() error {
 }
 
 // DialExitQUIC establishes a strictly QUIC-only DirectALPNExit connection to
-// cfg.Target over direct or direct-wan paths only.
+// cfg.Target over direct, direct-wan, or external peer-relay paths.
 //
-// It never falls back to the central TCP relay, never uses in-room peer-relay,
-// never uses internal/x/link/internal/resume, and bypasses DirectALPN3 warm-LAN, mDNS, and TLS
-// session-ticket paths.
+// External peer relays (offers with External == true) are allowed; in-room
+// peer relays and the central TCP relay are never used. It also never uses
+// internal/x/link/internal/resume and bypasses DirectALPN3 warm-LAN, mDNS,
+// and TLS session-ticket paths.
 func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
@@ -176,7 +177,7 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 
 	w, _, err := r.runRace(ctx, p, raceOpts{
 		allowRelay:     false,
-		allowPeerRelay: false,
+		allowPeerRelay: true,
 	})
 	if err != nil {
 		return nil, err

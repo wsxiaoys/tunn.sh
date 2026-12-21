@@ -298,8 +298,12 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 	deadPort := deadPC.LocalAddr().(*net.UDPAddr).Port
 	_ = deadPC.Close()
 
-	// 1. Client: DialExitQUIC must never attempt peer-relay even when direct fails.
-	var relayCalled atomic.Bool
+	// 1. Client: DialExitQUIC signals peer-relay with Exit=true, ignores
+	// in-room offers (External=false), and never falls back to central TCP relay.
+	var (
+		relayCalled atomic.Bool
+		sawExitReq  atomic.Bool
+	)
 	rt := newFakeExitRelayTransport(
 		func(req link.PunchReq) (link.PunchResp, error) {
 			return link.PunchResp{
@@ -310,6 +314,9 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 		},
 		func(req link.RelayReq) (link.RelayResp, error) {
 			relayCalled.Store(true)
+			if req.Exit {
+				sawExitReq.Store(true)
+			}
 			return link.RelayResp{
 				OK: true,
 				Relays: []link.RelayOffer{{
@@ -318,6 +325,7 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 					Token:         callerToken,
 					PunchToken:    punchToken,
 					TargetHostKey: hostKeyB,
+					External:      false,
 					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.Port()}},
 				}},
 			}, nil
@@ -336,25 +344,36 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 	})
 	if err == nil {
 		_ = ec.Close()
-		t.Fatal("DialExitQUIC succeeded over peer-relay, want error")
+		t.Fatal("DialExitQUIC succeeded over in-room peer-relay, want error")
 	}
-	if relayCalled.Load() {
-		t.Fatal("DialExitQUIC called peer-relay signaling, want direct-only")
+	if !relayCalled.Load() || !sawExitReq.Load() {
+		t.Fatalf("relayCalled=%v sawExitReq=%v, want both true", relayCalled.Load(), sawExitReq.Load())
 	}
 	if rt.called.Load() {
 		t.Fatal("DialExitQUIC called central TCP relay fallback")
 	}
 
 	// 2. Server (listener/ALPN): dialing DirectALPNExit over Geneve peer-relay
-	// must be refused by B's relayLn TLS handshake.
+	// with a valid punch token succeeds (external relays use this path), while
+	// an invalid punch token is refused.
 	cl := newNodeGeneveTestClient(t)
 	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.Port()}
+	badCtx, cancelBad := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelBad()
+	if gc, err := cl.dial(badCtx, relayAddr, vni, callerToken, nil, "bad-punch-token", 0, link.DirectALPNExit); err == nil {
+		_ = gc.CloseWithError(0, "")
+		t.Fatal("DirectALPNExit over Geneve peer-relay with bad punch token succeeded, want refusal")
+	}
 	gCtx, cancelG := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancelG()
-	if gc, err := cl.dial(gCtx, relayAddr, vni, callerToken, nil, punchToken, 0, link.DirectALPNExit); err == nil {
-		_ = gc.CloseWithError(0, "")
-		t.Fatal("DirectALPNExit over Geneve peer-relay succeeded, want TLS/ALPN refusal")
+	gc, err := cl.dial(gCtx, relayAddr, vni, callerToken, nil, punchToken, 0, link.DirectALPNExit)
+	if err != nil {
+		t.Fatalf("DirectALPNExit over Geneve peer-relay with valid punch token failed: %v", err)
 	}
+	if got := gc.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPNExit {
+		t.Errorf("NegotiatedProtocol = %q, want %q", got, link.DirectALPNExit)
+	}
+	_ = gc.CloseWithError(0, "")
 }
 
 func TestDirectALPNExitRefusesPreAuthStream1(t *testing.T) {
