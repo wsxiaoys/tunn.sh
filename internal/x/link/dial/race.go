@@ -191,6 +191,8 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	run := r.newRace()
 	run.acceptDirect = opts.acceptDirect
 	run.skipPeerRelay = opts.skipPeerRelay
+	run.skipPeerRelays = opts.skipPeerRelays
+	run.lossyNotify = make(chan struct{}, 1)
 	launched := newLaunchedSet()
 
 	for _, c := range launched.filter(orderCandidates(lan)) {
@@ -414,35 +416,31 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 		return w, nil, nil
 	}
 
-	select {
-	case w := <-ch:
-		return settleWinner(w)
-	case <-cnt.done:
-		if dt != nil && wantCarry {
-			// All LAN + relay attempts finished without winning. While Track B
-			// (direct-wan) is still running, wait for it to either win on ch or
-			// finish on dt.done before declaring no path.
-			select {
-			case w := <-ch:
-				return settleWinner(w)
-			case <-dt.done:
-				select {
-				case w := <-ch:
-					return settleWinner(w)
-				default:
-				}
-			case <-ctx.Done():
-				run.abortLosers(nil)
-				return nil, nil, ctx.Err()
-			}
-		} else {
-			// A winner may have claimed at the same instant every attempt
-			// finished; prefer it over reporting no path.
-			select {
-			case w := <-ch:
-				return settleWinner(w)
-			default:
-			}
+	var (
+		lossyTimerC    <-chan time.Time
+		stopLossyTimer func() bool
+		lossyNotify    <-chan struct{} = run.lossyNotify
+	)
+	defer func() {
+		if stopLossyTimer != nil {
+			stopLossyTimer()
+		}
+	}()
+
+	adoptFallbackOrErr := func() (*winner, <-chan *winner, error) {
+		select {
+		case w := <-ch:
+			return settleWinner(w)
+		default:
+		}
+		if w := run.takeLossyFallback(); w != nil {
+			r.dbg("race: adopting lossy %s fallback (lost=%d)", w.kind, w.handshakeLost)
+			return settleWinner(w)
+		}
+		select {
+		case w := <-ch:
+			return settleWinner(w)
+		default:
 		}
 		run.abortLosers(nil)
 		// Surface the relay's own message (an unknown/offline/denied target)
@@ -451,10 +449,74 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			return nil, nil, rerr
 		}
 		return nil, nil, &noPathError{target: r.cfg.Target}
-	case <-ctx.Done():
-		run.abortLosers(nil)
-		return nil, nil, ctx.Err()
 	}
+
+	for {
+		select {
+		case w := <-ch:
+			return settleWinner(w)
+		case <-lossyNotify:
+			// First lossy QUIC winner arrived: hold it as a fallback and arm a
+			// bounded grace window so clean in-flight candidates and/or relay
+			// escalation can beat it.
+			lossyNotify = nil
+			lossyTimerC, stopLossyTimer = r.clockTimer(r.lossyGraceWindow())
+		case <-lossyTimerC:
+			lossyTimerC = nil
+			select {
+			case w := <-ch:
+				return settleWinner(w)
+			default:
+			}
+			if w := run.takeLossyFallback(); w != nil {
+				r.dbg("race: adopting lossy %s fallback after grace window (lost=%d)", w.kind, w.handshakeLost)
+				return settleWinner(w)
+			}
+		case <-cnt.done:
+			if dt != nil && wantCarry {
+				// All LAN + relay attempts finished without a clean winner.
+				// While Track B (direct-wan) is still running, wait for it to
+				// either win on ch, finish on dt.done, or expire the lossy
+				// grace window before declaring no path.
+				for {
+					select {
+					case w := <-ch:
+						return settleWinner(w)
+					case <-lossyNotify:
+						lossyNotify = nil
+						lossyTimerC, stopLossyTimer = r.clockTimer(r.lossyGraceWindow())
+					case <-lossyTimerC:
+						lossyTimerC = nil
+						select {
+						case w := <-ch:
+							return settleWinner(w)
+						default:
+						}
+						if w := run.takeLossyFallback(); w != nil {
+							r.dbg("race: adopting lossy %s fallback after grace window (lost=%d)", w.kind, w.handshakeLost)
+							return settleWinner(w)
+						}
+					case <-dt.done:
+						return adoptFallbackOrErr()
+					case <-ctx.Done():
+						run.abortLosers(nil)
+						return nil, nil, ctx.Err()
+					}
+				}
+			}
+			return adoptFallbackOrErr()
+		case <-ctx.Done():
+			run.abortLosers(nil)
+			return nil, nil, ctx.Err()
+		}
+	}
+}
+
+func (r *runner) lossyGraceWindow() time.Duration {
+	if r.cfg.LossyGraceWindow > 0 {
+		return r.cfg.LossyGraceWindow
+	}
+	return DefaultLossyGraceWindow
 }
 
 func (r *runner) headStart() time.Duration {
@@ -602,16 +664,71 @@ func (r *runner) startRelayTransport(ch chan<- *winner, cnt *counter, run *raceR
 			return
 		}
 		w := &winner{kind: "relay", rw: rw}
-		run.mu.Lock()
-		if run.aborted || !run.chosen.CompareAndSwap(nil, w) {
-			run.mu.Unlock()
+		if !run.claimWinner(a, w, ch) {
 			_ = rw.Close()
 			return
 		}
-		a.w.Store(w)
-		run.mu.Unlock()
-		ch <- w
 	}()
+}
+
+// claimWinner offers a completed winner w to the race.
+//
+// A clean winner (w.handshakeLost == 0) atomically claims run.chosen and is
+// pushed onto ch immediately with zero added latency.
+//
+// A lossy QUIC winner (w.handshakeLost > 0) does NOT claim run.chosen so that
+// clean in-flight candidates and relay escalation continue unobstructed; when
+// run.lossyNotify is non-nil and no fallback is held yet, w is stored as
+// run.lossyFallback and lossyNotify is signaled. Returns true iff run now owns
+// w (caller must close w on false).
+func (run *raceRun) claimWinner(a *attempt, w *winner, ch chan<- *winner) bool {
+	if w.handshakeLost > 0 {
+		run.mu.Lock()
+		if run.aborted || run.chosen.Load() != nil || run.lossyNotify == nil || run.lossyFallback != nil {
+			run.mu.Unlock()
+			return false
+		}
+		run.lossyFallback = w
+		if a != nil {
+			a.w.Store(w)
+		}
+		run.mu.Unlock()
+		select {
+		case run.lossyNotify <- struct{}{}:
+		default:
+		}
+		return true
+	}
+	run.mu.Lock()
+	if run.aborted || !run.chosen.CompareAndSwap(nil, w) {
+		run.mu.Unlock()
+		return false
+	}
+	if a != nil {
+		a.w.Store(w)
+	}
+	select {
+	case ch <- w:
+	default:
+	}
+	run.mu.Unlock()
+	return true
+}
+
+// takeLossyFallback atomically promotes run.lossyFallback to run.chosen when
+// no clean winner has already claimed the race.
+func (run *raceRun) takeLossyFallback() *winner {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.lossyFallback == nil || run.aborted {
+		return nil
+	}
+	if !run.chosen.CompareAndSwap(nil, run.lossyFallback) {
+		return nil
+	}
+	w := run.lossyFallback
+	run.lossyFallback = nil
+	return w
 }
 
 func (run *raceRun) register(cancel context.CancelFunc) *attempt {
@@ -633,6 +750,11 @@ func (run *raceRun) abortLosers(chosen *winner) {
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	run.aborted = true
+	prevLossy := run.lossyFallback
+	if prevLossy != nil && prevLossy != chosen {
+		prevLossy.close()
+	}
+	run.lossyFallback = nil
 	for _, a := range run.attempts {
 		if w := a.w.Load(); w != nil && w == chosen {
 			continue
@@ -641,7 +763,7 @@ func (run *raceRun) abortLosers(chosen *winner) {
 		if c := a.quic.Load(); c != nil {
 			_ = c.CloseWithError(0, "")
 		}
-		if w := a.w.Load(); w != nil {
+		if w := a.w.Load(); w != nil && w != prevLossy {
 			w.close()
 		}
 	}

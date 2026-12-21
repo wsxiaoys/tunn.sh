@@ -337,13 +337,24 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 				curRTT = 0
 			}
 			if !r.pathCtrl.canCarryoverTo(pathSnapshot{
-				Tier: tierForKind(dw.kind),
-				Kind: dw.kind,
-				RTT:  dw.rtt,
+				Tier:    tierForKind(dw.kind),
+				Kind:    dw.kind,
+				RTT:     dw.rtt,
+				LossDeg: dw.handshakeLost > 0,
 			}, curRTT) {
-				r.dbg("carryover: rejected %s (cand=%s vs current=%s)", dw.kind, dw.rtt, curRTT)
+				r.dbg("carryover: rejected %s (cand=%s vs current=%s loss=%d)", dw.kind, dw.rtt, curRTT, dw.handshakeLost)
 				closeWinner(dw)
 				continue
+			}
+			var (
+				qconn      *quic.Conn
+				lostBefore uint64
+			)
+			if qp, isQP := dw.rw.(*quicPipe); isQP {
+				qconn = qp.activeConn()
+				if qconn != nil {
+					lostBefore = qconn.ConnectionStats().PacketsLost
+				}
 			}
 			swapCtx, swapCancel := context.WithCancel(ctx)
 			var (
@@ -375,10 +386,12 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 				if !haveLive {
 					liveRTT = curRTT
 				}
+				hasLoss := dw.handshakeLost > 0 || (qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore)
 				if !r.pathCtrl.canCarryoverTo(pathSnapshot{
-					Tier: tierForKind(dw.kind),
-					Kind: dw.kind,
-					RTT:  reattachRTT,
+					Tier:    tierForKind(dw.kind),
+					Kind:    dw.kind,
+					RTT:     reattachRTT,
+					LossDeg: hasLoss,
 				}, liveRTT) {
 					return false
 				}
@@ -427,12 +440,48 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 	}
 	degradeBackoff := 0
 	pastInitialDelay := false
+	var (
+		nextUpgradeAt time.Time
+		nextHealthAt  time.Time
+	)
+	schedulePeerRelay := func(upgradeDelay time.Duration) time.Duration {
+		now := r.clockNow()
+		if upgradeDelay < 0 {
+			upgradeDelay = 0
+		}
+		nextUpgradeAt = now.Add(upgradeDelay)
+		if r.activePeerRelayPipe.Load() == nil && r.cfg.DegradeCheckInterval <= 0 {
+			nextHealthAt = time.Time{}
+			return upgradeDelay
+		}
+		if nextHealthAt.IsZero() {
+			nextHealthAt = now.Add(r.degradeCheckInterval())
+		}
+		healthRem := nextHealthAt.Sub(now)
+		if healthRem < 0 {
+			healthRem = 0
+		}
+		if healthRem < upgradeDelay {
+			return healthRem
+		}
+		return upgradeDelay
+	}
+	scheduleNonDirect := func(upgradeDelay time.Duration) time.Duration {
+		if r.currentTier() == pathPeerRelay {
+			return schedulePeerRelay(upgradeDelay)
+		}
+		nextUpgradeAt = time.Time{}
+		nextHealthAt = time.Time{}
+		return upgradeDelay
+	}
 	for {
 		timerC, stopTimer := r.clockTimer(delay)
 		var wake <-chan struct{}
-		if r.currentTier() == pathDirect && degradeBackoff == 0 && pastInitialDelay {
+		curTier := r.currentTier()
+		if (curTier == pathDirect || curTier == pathPeerRelay) && degradeBackoff == 0 && pastInitialDelay {
 			wake = r.degradeWake
 		}
+		var wokeByDegrade bool
 		select {
 		case <-ctx.Done():
 			stopTimer()
@@ -444,15 +493,20 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			r.pathCtrl.resetUpgradeBackoff()
 			delay = 0
 			degradeBackoff = 0
+			nextUpgradeAt = time.Time{}
+			nextHealthAt = time.Time{}
 			pastInitialDelay = true
 		case <-wake:
 			stopTimer()
 			delay = 0
+			wokeByDegrade = true
 		case <-timerC:
 			pastInitialDelay = true
 		}
 		tier := r.currentTier()
 		if tier == pathDirect {
+			nextUpgradeAt = time.Time{}
+			nextHealthAt = time.Time{}
 			r.pathCtrl.resetUpgradeBackoff()
 			if !cl.Connected() {
 				degradeBackoff = 0
@@ -465,7 +519,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 				delay = 0
 			case directHealthDowngraded:
 				degradeBackoff = 0
-				delay = r.upgradeCooldown()
+				delay = scheduleNonDirect(r.upgradeCooldown())
 			case directHealthConfirmedNoSwap:
 				degradeBackoff++
 				delay = r.degradeBackoff(degradeBackoff - 1)
@@ -478,16 +532,61 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			}
 			continue
 		}
-		degradeBackoff = 0
 		if !cl.Connected() {
 			// Detached: the resume reconnect owns recovery. Re-arm after a
 			// cooldown so a fall back to the relay is picked up later.
 			r.pathCtrl.resetUpgradeBackoff()
+			degradeBackoff = 0
+			nextUpgradeAt = time.Time{}
+			nextHealthAt = time.Time{}
 			delay = r.upgradeCooldown()
 			continue
 		}
+		if tier == pathPeerRelay {
+			if wokeByDegrade || nextHealthAt.IsZero() || !r.clockNow().Before(nextHealthAt) {
+				switch r.handlePeerRelayHealth(ctx, cl) {
+				case directHealthKicked:
+					r.pathCtrl.resetUpgradeBackoff()
+					degradeBackoff = 0
+					nextUpgradeAt = time.Time{}
+					nextHealthAt = time.Time{}
+					delay = 0
+					continue
+				case directHealthDowngraded:
+					degradeBackoff = 0
+					nextUpgradeAt = time.Time{}
+					nextHealthAt = time.Time{}
+					if r.currentTier() == pathDirect {
+						delay = r.degradeCheckInterval()
+					} else {
+						delay = scheduleNonDirect(r.upgradeCooldown())
+					}
+					continue
+				case directHealthConfirmedNoSwap:
+					degradeBackoff++
+					nextHealthAt = r.clockNow().Add(r.degradeBackoff(degradeBackoff - 1))
+				default:
+					degradeBackoff = 0
+					if r.activePeerRelayPipe.Load() != nil || r.cfg.DegradeCheckInterval > 0 {
+						nextHealthAt = r.clockNow().Add(r.degradeCheckInterval())
+					} else {
+						nextHealthAt = time.Time{}
+					}
+				}
+			}
+			if !nextUpgradeAt.IsZero() {
+				if rem := nextUpgradeAt.Sub(r.clockNow()); rem > 0 {
+					delay = schedulePeerRelay(rem)
+					continue
+				}
+			}
+		} else {
+			degradeBackoff = 0
+			nextUpgradeAt = time.Time{}
+			nextHealthAt = time.Time{}
+		}
 		if rem := r.directHoldRemaining(r.upgradeCooldown()); rem > 0 {
-			delay = rem
+			delay = scheduleNonDirect(rem)
 			continue
 		}
 		// Sample the live path's RTT before racing so slow direct/direct-wan
@@ -501,20 +600,24 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		}
 		if !cl.Connected() {
 			r.pathCtrl.resetUpgradeBackoff()
+			degradeBackoff = 0
+			nextUpgradeAt = time.Time{}
+			nextHealthAt = time.Time{}
 			delay = r.upgradeCooldown()
 			continue
 		}
 		if haveCur && curRTT < DirectDegradeHardRTT {
 			if rem := r.pathCtrl.dwellRemaining(r.minDwell(), r.clockNow()); rem > 0 {
-				delay = rem
+				delay = scheduleNonDirect(rem)
 				continue
 			}
 		}
 		acceptDirect := func(w *winner) bool {
 			return r.pathCtrl.canSwitchTo(pathSnapshot{
-				Tier: tierForKind(w.kind),
-				Kind: w.kind,
-				RTT:  w.rtt,
+				Tier:    tierForKind(w.kind),
+				Kind:    w.kind,
+				RTT:     w.rtt,
+				LossDeg: w.handshakeLost > 0,
 			}, curRTT, haveCur, r.minDwell(), r.clockNow())
 		}
 		// On the relay, race direct + peer-relay; on a peer relay, race direct
@@ -526,14 +629,18 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 				_ = w.rw.Close()
 			}
 			r.pathCtrl.resetUpgradeBackoff()
+			degradeBackoff = 0
+			nextUpgradeAt = time.Time{}
+			nextHealthAt = time.Time{}
 			delay = r.upgradeCooldown()
 			continue
 		}
 		if err != nil || w == nil {
-			delay = r.pathCtrl.recordUpgradeResult(pathRelay, outcomeProbeFailed, r.clockNow(), r.upgradeBackoff)
+			d := r.pathCtrl.recordUpgradeResult(pathRelay, outcomeProbeFailed, r.clockNow(), r.upgradeBackoff)
 			if !errors.Is(err, context.Canceled) {
-				r.dbg("upgrade: no faster path (%s), backoff %s", upgradeNoWinnerReason(err), delay)
+				r.dbg("upgrade: no faster path (%s), backoff %s", upgradeNoWinnerReason(err), d)
 			}
+			delay = scheduleNonDirect(d)
 			continue
 		}
 		// The live path's RTT is the current transport's end-to-end sample,
@@ -557,13 +664,14 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		)
 		if candTier == pathDirect {
 			if !r.pathCtrl.canSwitchTo(pathSnapshot{
-				Tier: candTier,
-				Kind: w.kind,
-				RTT:  w.rtt,
+				Tier:    candTier,
+				Kind:    w.kind,
+				RTT:     w.rtt,
+				LossDeg: w.handshakeLost > 0,
 			}, curRTT, ok, r.minDwell(), r.clockNow()) {
 				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, w.rtt, curRTT)
 				_ = w.rw.Close()
-				delay = r.pathCtrl.recordUpgradeResult(candTier, outcomeRejected, r.clockNow(), r.upgradeBackoff)
+				delay = scheduleNonDirect(r.pathCtrl.recordUpgradeResult(candTier, outcomeRejected, r.clockNow(), r.upgradeBackoff))
 				continue
 			}
 		}
@@ -571,7 +679,8 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			qconn      *quic.Conn
 			lostBefore uint64
 		)
-		if isDeg && candTier == pathDirect {
+		checkLoss := (isDeg && candTier == pathDirect) || candTier == pathPeerRelay || w.handshakeLost > 0
+		if checkLoss {
 			if qp, isQP := w.rw.(*quicPipe); isQP {
 				qconn = qp.activeConn()
 				if qconn != nil {
@@ -584,7 +693,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			toPublish   *winner
 		)
 		candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
-			hasLoss := isDeg && candTier == pathDirect && qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore
+			hasLoss := w.handshakeLost > 0 || (checkLoss && qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore)
 			if !r.pathCtrl.canSwitchTo(pathSnapshot{
 				Tier:    candTier,
 				Kind:    w.kind,
@@ -608,12 +717,12 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			} else {
 				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, candRTT, curRTT)
 			}
-			delay = r.pathCtrl.recordUpgradeResult(candTier, outcomeRejected, r.clockNow(), r.upgradeBackoff)
+			delay = scheduleNonDirect(r.pathCtrl.recordUpgradeResult(candTier, outcomeRejected, r.clockNow(), r.upgradeBackoff))
 			continue
 		}
 		if swapErr != nil {
 			r.dbg("upgrade: swap to %s failed: %v", w.kind, swapErr)
-			delay = r.pathCtrl.recordUpgradeResult(candTier, outcomeProbeFailed, r.clockNow(), r.upgradeBackoff)
+			delay = scheduleNonDirect(r.pathCtrl.recordUpgradeResult(candTier, outcomeProbeFailed, r.clockNow(), r.upgradeBackoff))
 			continue
 		}
 		if w.tempRetired != nil && candTier == pathDirect {
@@ -628,9 +737,13 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		r.dbg("upgraded %s → %s (cand=%s vs current=%s)", tier, w.kind, w.rtt, curRTT)
 		r.emitRoute(toPublish)
 		if candTier == pathDirect {
+			nextUpgradeAt = time.Time{}
+			nextHealthAt = time.Time{}
 			delay = r.degradeCheckInterval()
 		} else {
-			delay = r.upgradeCooldown()
+			degradeBackoff = 0
+			nextHealthAt = time.Time{}
+			delay = scheduleNonDirect(r.upgradeCooldown())
 		}
 	}
 }
@@ -736,16 +849,12 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 	}
 	rctx, cancel := context.WithTimeout(pctx, r.upgradeWindow())
 	defer cancel()
-	var skipPeerRelay string
-	if tier == pathPeerRelay {
-		skipPeerRelay = r.pathCtrl.activePeerRelayName()
-	}
 	w, _, err := r.runRace(rctx, p, raceOpts{
 		allowRelay:     false,
 		allowPeerRelay: allowPeerRelay,
 		eagerPeerRelay: tier == pathRelay,
 		acceptDirect:   acceptDirect,
-		skipPeerRelay:  skipPeerRelay,
+		skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
 	})
 	return w, err
 }
@@ -837,7 +946,7 @@ func (r *runner) probeUpgradeOnTempSocket(ctx, pctx context.Context, allowPeerRe
 		allowPeerRelay: allowPeerRelay,
 		eagerPeerRelay: false,
 		acceptDirect:   acceptDirect,
-		skipPeerRelay:  r.pathCtrl.activePeerRelayName(),
+		skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
 	})
 	if err != nil || w == nil {
 		pr.shutdownUDP()

@@ -155,7 +155,7 @@ func (r *runner) openResume(ctx context.Context, w *winner, carry <-chan *winner
 		r.pathCtrl.setActivePeerRelay(w.relayName)
 	}
 	r.setActiveDirect(w)
-	if w.rttPending && tierForKind(w.kind) == pathDirect {
+	if (w.rttPending && tierForKind(w.kind) == pathDirect) || tierForKind(w.kind) == pathPeerRelay {
 		if rtt, ok := cl.LastRTT(); ok && rtt > 0 {
 			r.observeDirectRTT(rtt)
 		}

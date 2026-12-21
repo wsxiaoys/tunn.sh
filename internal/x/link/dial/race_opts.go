@@ -25,6 +25,9 @@ type raceOpts struct {
 	// background upgrade races so an active peer-relay session does not re-dial
 	// its own relay.
 	skipPeerRelay string
+	// skipPeerRelays, when non-empty, skips all named peer relay offers (active
+	// peer relay plus any recently degraded peer relays in cooldown).
+	skipPeerRelays map[string]bool
 	// deferRoute, set only by the resume redial (raceRedial), parks the settled
 	// winner's Config.OnRoute publication until the transport is actually
 	// attached: the redial's winner is only a candidate while the link is down,

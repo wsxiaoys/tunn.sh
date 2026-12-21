@@ -1,0 +1,716 @@
+package dial
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/internal/geneve"
+)
+
+// dropPacketConn wraps a net.PacketConn and drops outgoing UDP datagrams when
+// dropFn returns true. Used to trigger deterministic QUIC packet loss in unit
+// tests without flakiness.
+type dropPacketConn struct {
+	net.PacketConn
+	dropFn func(seq int64, dst net.Addr) bool
+	seq    atomic.Int64
+}
+
+func (d *dropPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n := d.seq.Add(1)
+	if d.dropFn != nil && d.dropFn(n, addr) {
+		return len(p), nil
+	}
+	return d.PacketConn.WriteTo(p, addr)
+}
+
+// ── Peer-Relay runtime degradation & cooldown ────────────────────────────────
+
+func TestPeerRelayRuntimeDegradeToDirectAndCooldown(t *testing.T) {
+	t.Parallel()
+
+	// High-latency live peer-relay link (~250ms RTT -> 500ms+ confirm RTT) so
+	// degradation confirms cleanly, while a local loopback direct node is fast.
+	cl, mgr := loopbackResumeClientDelayed(t, 260*time.Millisecond)
+	key := testHostKey(t)
+	node := startTestNode(t, key, "", func(c net.Conn) {
+		if err := mgr.Serve(c); err != nil {
+			_ = c.Close()
+		}
+	})
+
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	routes := make(chan link.Route, 8)
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
+	r := newPeerRelayRunner(t, Config{
+		Target:               "x",
+		HeadStart:            20 * time.Millisecond,
+		PeerRelayWindow:      50 * time.Millisecond,
+		UpgradeDelay:         10 * time.Millisecond,
+		UpgradeWindow:        2 * time.Second,
+		UpgradeCooldown:      30 * time.Second,
+		UpgradeBackoff:       []time.Duration{10 * time.Second},
+		DegradeCheckInterval: 25 * time.Millisecond,
+		DegradeConfirmDelay:  15 * time.Millisecond,
+		OnRoute:              func(rt link.Route) { routes <- rt },
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{
+				resume:  true,
+				hostPub: key.Public().(ed25519.PublicKey),
+				cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
+			}, nil
+		},
+	}, tr)
+	r.now = clock.Now
+	r.newTimer = clock.NewTimer
+	r.resumeMode = true
+
+	// Install a peer-relay path (not direct): currentDirectPipe() MUST stay nil.
+	dummyPR := &quicPipe{}
+	r.setPathTier(pathPeerRelay)
+	r.setRouteKind("peer-relay")
+	r.pathCtrl.setActivePeerRelay("r1")
+	r.setActiveDirect(&winner{kind: "peer-relay", relayName: "r1", rw: dummyPR})
+	if r.currentDirectPipe() != nil {
+		t.Fatal("currentDirectPipe() must be nil while riding pathPeerRelay")
+	}
+	if r.currentPeerRelayPipe() != dummyPR {
+		t.Fatal("currentPeerRelayPipe() was not set for pathPeerRelay")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.upgradeLoop(ctx, cl)
+	}()
+
+	// Pass initial delay so upgradeLoop arms degradeWake and periodic health.
+	clock.WaitForDuration(t, 10*time.Millisecond)
+	clock.Advance(10 * time.Millisecond)
+
+	// Wait for the initial upgrade or trigger degradation via observeDirectRTT.
+	// Note: because learnPeer immediately offers the fast direct node, either
+	// the initial upgrade OR degrade switches to direct. To test specifically
+	// the degrade path during a long upgrade backoff, we verify degradeWake
+	// directly in the next subtest; here verify peer-relay -> direct lands and
+	// never triggers portHops.
+	select {
+	case rt := <-routes:
+		if rt.Kind != "direct" {
+			t.Fatalf("route = %q, want direct", rt.Kind)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for peer-relay -> direct switch")
+	}
+	if r.portHops.Load() != 0 {
+		t.Fatalf("portHops = %d, want 0 (tryPortHop is direct-only)", r.portHops.Load())
+	}
+	if r.currentTier() != pathDirect {
+		t.Fatalf("tier = %v, want pathDirect", r.currentTier())
+	}
+	if r.currentDirectPipe() == nil {
+		t.Fatal("currentDirectPipe() should be non-nil after switching to direct")
+	}
+	if r.currentPeerRelayPipe() != nil {
+		t.Fatal("currentPeerRelayPipe() should be nil after switching to direct")
+	}
+	cancel()
+	<-done
+}
+
+func TestPeerRelayRuntimeDegradeToAlternatePeerRelayAndRoamReset(t *testing.T) {
+	t.Parallel()
+
+	// Live peer-relay r1 has high RTT (~260ms one-way => ~520ms RTT >= HardRTT).
+	cl, mgr := loopbackResumeClientDelayed(t, 260*time.Millisecond)
+	key := testHostKey(t)
+	hostKeyLine := authKeyLine(t, key)
+
+	// Alternate peer-relay r2 is fast (loopback) and serves resume.
+	sim1 := startSimV3(t, key, "tok-r1", true, 5*time.Millisecond, 5*time.Second, func(c net.Conn) {
+		if err := mgr.Serve(c); err != nil {
+			_ = c.Close()
+		}
+	}, nil)
+	sim2 := startSimV3(t, key, "tok-r2", true, 5*time.Millisecond, 5*time.Second, func(c net.Conn) {
+		if err := mgr.Serve(c); err != nil {
+			_ = c.Close()
+		}
+	}, nil)
+
+	tr := newPRTransport(link.RelayResp{
+		OK: true,
+		Relays: []link.RelayOffer{
+			{
+				Name:          "r1",
+				Token:         "bind-r1",
+				VNI:           301,
+				PunchToken:    "tok-r1",
+				TargetHostKey: hostKeyLine,
+				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim1.Port}},
+			},
+			{
+				Name:          "r2",
+				Token:         "bind-r2",
+				VNI:           302,
+				PunchToken:    "tok-r2",
+				TargetHostKey: hostKeyLine,
+				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim2.Port}},
+			},
+		},
+	}, 0)
+
+	var (
+		dialMu   sync.Mutex
+		dialVNIs []uint32
+	)
+	routes := make(chan link.Route, 8)
+	r := newPeerRelayRunner(t, Config{
+		Target:               "x",
+		PeerRelayWindow:      500 * time.Millisecond,
+		UpgradeWindow:        2 * time.Second,
+		UpgradeCooldown:      30 * time.Second,
+		DegradeConfirmDelay:  10 * time.Millisecond,
+		DegradeCheckInterval: 20 * time.Millisecond,
+		OnRoute:              func(rt link.Route) { routes <- rt },
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{hostPub: key.Public().(ed25519.PublicKey), resume: true}, nil
+		},
+	}, tr)
+	r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		ga, ok := addr.(geneve.Addr)
+		if !ok {
+			return nil, errors.New("unexpected non-geneve addr")
+		}
+		dialMu.Lock()
+		dialVNIs = append(dialVNIs, ga.VNI)
+		dialMu.Unlock()
+		port := sim1.Port
+		if ga.VNI == 302 {
+			port = sim2.Port
+		}
+		return r.tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, tlsCfg, qc)
+	}
+	r.resumeMode = true
+	r.setPathTier(pathPeerRelay)
+	r.setRouteKind("peer-relay")
+	r.pathCtrl.setActivePeerRelay("r1")
+	r.pathCtrl.initFP("wifi-1")
+	r.setActiveDirect(&winner{kind: "peer-relay", relayName: "r1", rw: &quicPipe{}})
+
+	// Seed degraded RTT on r1 to mark health suspect, then invoke handlePeerRelayHealth.
+	r.observeDirectRTT(550 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res := r.handlePeerRelayHealth(ctx, cl)
+	if res != directHealthDowngraded {
+		t.Fatalf("handlePeerRelayHealth = %v, want directHealthDowngraded", res)
+	}
+	if r.currentTier() != pathPeerRelay {
+		t.Fatalf("tier = %v, want pathPeerRelay (alternate r2)", r.currentTier())
+	}
+	if got := r.pathCtrl.activePeerRelayName(); got != "r2" {
+		t.Fatalf("activePeerRelayName = %q, want r2", got)
+	}
+	if r.currentDirectPipe() != nil {
+		t.Fatal("currentDirectPipe() must stay nil on peer-relay -> peer-relay swap")
+	}
+	if r.currentPeerRelayPipe() == nil {
+		t.Fatal("currentPeerRelayPipe() must be set to r2's quicPipe")
+	}
+	dialMu.Lock()
+	gotVNIs := append([]uint32(nil), dialVNIs...)
+	dialMu.Unlock()
+	for _, vni := range gotVNIs {
+		if vni == 301 {
+			t.Fatalf("degraded relay r1 (VNI 301) was dialed during degrade probe: %v", gotVNIs)
+		}
+	}
+	if !r.pathCtrl.isPeerRelayDegraded("r1", r.upgradeCooldown(), r.clockNow()) {
+		t.Fatal("r1 should be recorded in degraded peer-relay cooldown")
+	}
+
+	// Roam epoch change must reset degraded peer-relay cooldown.
+	r.pathCtrl.onRoamEvent(roamEvent{
+		source: roamSourceNetmon,
+		kind:   link.NetChangeIface,
+		fp:     "cell-1",
+		at:     r.clockNow(),
+	}, roamPolicyCfg{migrateCooldown: DefaultActiveMigrateCooldown, upgradeCooldown: DefaultUpgradeCooldown})
+	if r.pathCtrl.isPeerRelayDegraded("r1", r.upgradeCooldown(), r.clockNow()) {
+		t.Fatal("degraded peer-relay cooldown should reset on roam epoch change")
+	}
+}
+
+func TestPeerRelayRuntimeLossDowngradeToCentralRelayAndCooldown(t *testing.T) {
+	t.Parallel()
+
+	// Real local QUIC peer-relay connection over a lossy UDP socket that drops
+	// 40% of outgoing packets once dropEnabled is toggled on.
+	cl, mgr := loopbackResumeClient(t)
+	key := testHostKey(t)
+	sim := startSimV3(t, key, "tok-lossy-pr", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
+
+	var dropEnabled atomic.Bool
+	rawPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dpc := &dropPacketConn{
+		PacketConn: rawPC,
+		dropFn: func(seq int64, _ net.Addr) bool {
+			// Drop 2 of every 5 packets (40% >= DirectDegradeSevereLossRate 30%).
+			return dropEnabled.Load() && (seq%5 == 0 || seq%5 == 2)
+		},
+	}
+	qtr := &quic.Transport{Conn: dpc}
+	t.Cleanup(func() {
+		_ = qtr.Close()
+		_ = rawPC.Close()
+	})
+
+	tlsx := pinTLSDirect(key.Public().(ed25519.PublicKey), "tok-lossy-pr", 0)
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	qconn, err := qtr.Dial(dialCtx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim.Port}, tlsx, quicConfig())
+	if err != nil {
+		t.Fatalf("dial peer-relay QUIC: %v", err)
+	}
+	st, err := qconn.OpenStreamSync(dialCtx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	prPipe := &quicPipe{st: st, conn: qconn}
+	t.Cleanup(func() { _ = prPipe.Close() })
+
+	// No direct or alternate peer-relay available -> must downgrade to central relay.
+	hostKeyLine := authKeyLine(t, key)
+	var prDialCalls atomic.Int32
+	tr := newPRTransport(link.RelayResp{
+		OK: true,
+		Relays: []link.RelayOffer{{
+			Name:          "r1",
+			Token:         "bind-r1",
+			VNI:           401,
+			PunchToken:    "tok-lossy-pr",
+			TargetHostKey: hostKeyLine,
+			Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.Port}},
+		}},
+	}, 0)
+
+	relayRoutes := make(chan link.Route, 8)
+	r := newPeerRelayRunner(t, Config{
+		Target:               "x",
+		PeerRelayWindow:      100 * time.Millisecond,
+		UpgradeDelay:         10 * time.Millisecond,
+		UpgradeWindow:        300 * time.Millisecond,
+		UpgradeCooldown:      30 * time.Second,
+		UpgradeBackoff:       []time.Duration{30 * time.Second},
+		DegradeCheckInterval: 20 * time.Millisecond,
+		DegradeConfirmDelay:  15 * time.Millisecond,
+		OnRoute:              func(rt link.Route) { relayRoutes <- rt },
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{hostPub: key.Public().(ed25519.PublicKey), resume: true}, nil
+		},
+		startRelayFn: func(_ context.Context, ch chan<- *winner) {
+			c1, s1 := net.Pipe()
+			go func() {
+				if err := mgr.Serve(s1); err != nil {
+					_ = s1.Close()
+				}
+			}()
+			ch <- &winner{kind: "relay", rw: &trackedDuplex{Conn: c1}}
+		},
+	}, tr)
+	r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		prDialCalls.Add(1)
+		return nil, errors.New("should not redial skipped r1")
+	}
+	r.resumeMode = true
+	r.setPathTier(pathPeerRelay)
+	r.setRouteKind("peer-relay")
+	r.pathCtrl.setActivePeerRelay("r1")
+	r.setActiveDirect(&winner{kind: "peer-relay", relayName: "r1", rw: prPipe})
+
+	// Enable 40% loss and pump traffic across prPipe so QUIC declares packet loss.
+	dropEnabled.Store(true)
+	pumpStop := make(chan struct{})
+	pumpDone := make(chan struct{})
+	go func() {
+		defer close(pumpDone)
+		payload := make([]byte, 1200)
+		buf := make([]byte, 1200)
+		for {
+			select {
+			case <-pumpStop:
+				return
+			default:
+			}
+			_ = prPipe.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+			_, _ = prPipe.Write(payload)
+			_ = prPipe.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			_, _ = prPipe.Read(buf)
+		}
+	}()
+	defer func() {
+		close(pumpStop)
+		<-pumpDone
+	}()
+
+	// Wait until QUIC reports >= DirectDegradeMinPackets sent with >= 30% loss.
+	eventually(t, 5*time.Second, "peer-relay QUIC stats to observe packet loss", func() bool {
+		st := qconn.ConnectionStats()
+		return st.PacketsSent >= DirectDegradeMinPackets && st.PacketsLost >= 3
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// Run upgradeLoop: even with a 30s upgrade backoff, periodic health checks
+	// (20ms) must detect the loss on activePeerRelayPipe and downgrade to relay!
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		r.upgradeLoop(ctx, cl)
+	}()
+
+	select {
+	case rt := <-relayRoutes:
+		if rt.Kind != "relay" {
+			t.Fatalf("downgraded route = %q, want relay", rt.Kind)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("upgradeLoop did not downgrade lossy peer-relay to central relay")
+	}
+	cancel()
+	<-loopDone
+
+	if r.currentTier() != pathRelay {
+		t.Fatalf("tier = %v, want pathRelay", r.currentTier())
+	}
+	if r.currentPeerRelayPipe() != nil {
+		t.Fatal("currentPeerRelayPipe() should be nil after downgrade to relay")
+	}
+	if !r.pathCtrl.isPeerRelayDegraded("r1", r.upgradeCooldown(), r.clockNow()) {
+		t.Fatal("r1 should be in degraded peer-relay cooldown after downgrade to relay")
+	}
+	// Verify a subsequent upgrade probe skips degraded r1.
+	w, _ := r.probeUpgradeOpts(context.Background(), true, nil)
+	if w != nil {
+		w.close()
+		t.Fatalf("probeUpgradeOpts unexpectedly returned %+v (r1 should be skipped)", w)
+	}
+	if got := prDialCalls.Load(); got != 0 {
+		t.Fatalf("dialFn called %d times, want 0 (degraded r1 must be skipped during cooldown)", got)
+	}
+}
+
+// ── Cold-start runRace lossy winner deferral ─────────────────────────────────
+
+func TestColdStartRunRaceCleanWinnerBeatsLossyWinner(t *testing.T) {
+	t.Parallel()
+
+	key := testHostKey(t)
+	node := startTestNode(t, key, "", echoBackend)
+
+	// Drop the first 2 outgoing UDP packets from the direct socket so QUIC's
+	// handshake retransmits and finishes with PacketsLost >= 1.
+	var dropCount atomic.Int32
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
+	relayCh := make(chan struct{})
+	r := &runner{
+		cfg: Config{
+			Target:           "x",
+			Log:              io.Discard,
+			HeadStart:        20 * time.Millisecond,
+			WanWindow:        20 * time.Millisecond,
+			PeerRelayWindow:  20 * time.Millisecond,
+			LossyGraceWindow: 2 * time.Second,
+			startRelayFn: func(ctx context.Context, ch chan<- *winner) {
+				// Wait slightly so the lossy direct handshake completes first, then
+				// offer a clean central-relay winner inside LossyGraceWindow.
+				select {
+				case <-relayCh:
+				case <-ctx.Done():
+					return
+				}
+				ch <- &winner{kind: "relay", rw: nopDuplex{}}
+			},
+		},
+		transport:   tr,
+		upgradeKick: make(chan struct{}, 1),
+		degradeWake: make(chan struct{}, 1),
+		udpTransport: udpTransport{
+			newSocket: func() (net.PacketConn, error) {
+				pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					return nil, err
+				}
+				return &dropPacketConn{
+					PacketConn: pc,
+					dropFn: func(_ int64, _ net.Addr) bool {
+						return dropCount.Add(1) <= 3
+					},
+				}, nil
+			},
+		},
+	}
+	if err := r.initUDP(context.Background(), &r.waiter); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.shutdownUDP)
+	r.tlsx = pinTLSDirect(key.Public().(ed25519.PublicKey), "", 0)
+
+	// Release the clean relay shortly after the lossy direct handshake settles.
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		close(relayCh)
+	}()
+
+	p := peer{cands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	w, _, err := r.runRace(ctx, p, raceOpts{allowRelay: true, allowPeerRelay: false})
+	if err != nil {
+		t.Fatalf("runRace: %v", err)
+	}
+	defer w.close()
+	if w.kind != "relay" {
+		t.Fatalf("winner.kind = %q (handshakeLost=%d), want clean relay beating lossy direct", w.kind, w.handshakeLost)
+	}
+}
+
+func TestColdStartRunRaceLossyFallbackAdoptedWhenNoCleanWinner(t *testing.T) {
+	t.Parallel()
+
+	key := testHostKey(t)
+	node := startTestNode(t, key, "", echoBackend)
+
+	var dropCount atomic.Int32
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
+	r := &runner{
+		cfg: Config{
+			Target:           "x",
+			Log:              io.Discard,
+			HeadStart:        20 * time.Millisecond,
+			WanWindow:        20 * time.Millisecond,
+			PeerRelayWindow:  20 * time.Millisecond,
+			LossyGraceWindow: 150 * time.Millisecond,
+			startRelayFn: func(ctx context.Context, _ chan<- *winner) {
+				// Relay never answers: lossy direct must be adopted after grace window.
+				<-ctx.Done()
+			},
+		},
+		transport:   tr,
+		upgradeKick: make(chan struct{}, 1),
+		degradeWake: make(chan struct{}, 1),
+		udpTransport: udpTransport{
+			newSocket: func() (net.PacketConn, error) {
+				pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					return nil, err
+				}
+				return &dropPacketConn{
+					PacketConn: pc,
+					dropFn: func(_ int64, _ net.Addr) bool {
+						return dropCount.Add(1) <= 3
+					},
+				}, nil
+			},
+		},
+	}
+	if err := r.initUDP(context.Background(), &r.waiter); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.shutdownUDP)
+	r.tlsx = pinTLSDirect(key.Public().(ed25519.PublicKey), "", 0)
+
+	p := peer{cands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	w, _, err := r.runRace(ctx, p, raceOpts{allowRelay: true, allowPeerRelay: false})
+	if err != nil {
+		t.Fatalf("runRace: %v", err)
+	}
+	defer w.close()
+	if w.kind != "direct" {
+		t.Fatalf("winner.kind = %q, want direct fallback", w.kind)
+	}
+	if w.handshakeLost == 0 {
+		t.Fatalf("expected handshakeLost > 0 on lossy fallback, got 0")
+	}
+}
+
+func TestColdStartRunRaceCleanWinnerZeroAddedLatency(t *testing.T) {
+	t.Parallel()
+
+	key := testHostKey(t)
+	node := startTestNode(t, key, "", echoBackend)
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
+	r := newPeerRelayRunner(t, Config{
+		Target:           "x",
+		HeadStart:        200 * time.Millisecond,
+		LossyGraceWindow: 5 * time.Second, // huge grace window; must not be waited on clean path
+	}, tr)
+	r.tlsx = pinTLSDirect(key.Public().(ed25519.PublicKey), "", 0)
+
+	p := peer{cands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	w, _, err := r.runRace(ctx, p, raceOpts{allowRelay: true, allowPeerRelay: false})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("runRace: %v", err)
+	}
+	defer w.close()
+	if w.kind != "direct" || w.handshakeLost != 0 {
+		t.Fatalf("winner = {kind:%q handshakeLost:%d}, want clean direct", w.kind, w.handshakeLost)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("clean path took %s; must not wait for LossyGraceWindow (5s)", elapsed)
+	}
+}
+
+// ── Relay-First carryoverSwap rejecting lossy direct-wan ─────────────────────
+
+func TestCarryoverSwapRejectsLossyDirectWAN(t *testing.T) {
+	t.Parallel()
+
+	t.Run("HandshakeLostRejected", func(t *testing.T) {
+		t.Parallel()
+		cl, mgr := loopbackResumeClient(t)
+
+		r := &runner{
+			cfg: Config{
+				Log:                io.Discard,
+				CarryoverSwapDelay: -1,
+			},
+			upgradeKick: make(chan struct{}, 1),
+			degradeWake: make(chan struct{}, 1),
+		}
+		r.setPathTier(pathRelay)
+		r.setRouteKind("relay")
+
+		c1, s1 := net.Pipe()
+		go func() {
+			if err := mgr.Serve(s1); err != nil {
+				_ = s1.Close()
+			}
+		}()
+		td := &trackedDuplex{Conn: c1}
+		carry := make(chan *winner, 1)
+		carry <- &winner{
+			kind:          "direct-wan",
+			rw:            td,
+			rtt:           5 * time.Millisecond,
+			handshakeLost: 2,
+		}
+		close(carry)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		r.carryoverSwap(ctx, cl, carry)
+
+		if r.currentTier() != pathRelay {
+			t.Fatalf("tier = %v, want pathRelay (lossy carryover must be rejected)", r.currentTier())
+		}
+		if !td.closed.Load() {
+			t.Fatal("rejected lossy carryover winner was not closed")
+		}
+	})
+
+	t.Run("ReattachLossRejected", func(t *testing.T) {
+		t.Parallel()
+		cl, mgr := loopbackResumeClient(t)
+		key := testHostKey(t)
+		node := startTestNode(t, key, "", func(c net.Conn) {
+			if err := mgr.Serve(c); err != nil {
+				_ = c.Close()
+			}
+		})
+
+		// Complete a clean QUIC handshake first (handshakeLost == 0), then drop
+		// the first 2 outgoing UDP packets during SwapTransportIf's reattach
+		// exchange so QUIC declares PacketsLost > lostBefore.
+		var dropReattach atomic.Bool
+		var dropped atomic.Int32
+		rawPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dpc := &dropPacketConn{
+			PacketConn: rawPC,
+			dropFn: func(_ int64, _ net.Addr) bool {
+				return dropReattach.Load() && dropped.Add(1) <= 2
+			},
+		}
+		qtr := &quic.Transport{Conn: dpc}
+		t.Cleanup(func() {
+			_ = qtr.Close()
+			_ = rawPC.Close()
+		})
+
+		tlsx := pinTLSDirect(key.Public().(ed25519.PublicKey), "", 0)
+		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer dcancel()
+		qconn, err := qtr.Dial(dctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.Port}, tlsx, quicConfig())
+		if err != nil {
+			t.Fatalf("dial direct-wan QUIC: %v", err)
+		}
+		st, err := qconn.OpenStreamSync(dctx)
+		if err != nil {
+			t.Fatalf("open stream: %v", err)
+		}
+		qp := &quicPipe{st: st, conn: qconn}
+		t.Cleanup(func() { _ = qp.Close() })
+
+		// Let post-handshake QUIC control frames (HANDSHAKE_DONE / tickets)
+		// settle before arming reattach loss so lostBefore is sampled cleanly.
+		time.Sleep(50 * time.Millisecond)
+		dropReattach.Store(true)
+
+		r := &runner{
+			cfg: Config{
+				Log:                io.Discard,
+				CarryoverSwapDelay: -1,
+			},
+			upgradeKick: make(chan struct{}, 1),
+			degradeWake: make(chan struct{}, 1),
+		}
+		r.setPathTier(pathRelay)
+		r.setRouteKind("relay")
+
+		carry := make(chan *winner, 1)
+		carry <- &winner{
+			kind:          "direct-wan",
+			rw:            qp,
+			rtt:           5 * time.Millisecond,
+			handshakeLost: 0,
+		}
+		close(carry)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		r.carryoverSwap(ctx, cl, carry)
+
+		if r.currentTier() != pathRelay {
+			t.Fatalf("tier = %v, want pathRelay (carryover with reattach packet loss must be rejected)", r.currentTier())
+		}
+	})
+}

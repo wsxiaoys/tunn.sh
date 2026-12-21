@@ -84,10 +84,11 @@ type pathController struct {
 	parkedRoute *winner
 
 	// Persistent post-downgrade state.
-	directDegraded bool
-	degradedAt     time.Time
-	degradedRTT    time.Duration
-	degradedLoss   bool
+	directDegraded     bool
+	degradedAt         time.Time
+	degradedRTT        time.Duration
+	degradedLoss       bool
+	degradedPeerRelays map[string]time.Time
 
 	// Hedged-fallback protection against short-lived direct ping-pong.
 	hedgeStreak    int
@@ -272,6 +273,7 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 		pc.degradedAt = time.Time{}
 		pc.degradedRTT = 0
 		pc.degradedLoss = false
+		pc.degradedPeerRelays = nil
 		pc.tierChangedAt = time.Time{}
 		pc.migrateCooldown = tierCooldown{}
 		pc.directCooldown = tierCooldown{}
@@ -423,6 +425,53 @@ func (pc *pathController) activePeerRelayName() string {
 		return ""
 	}
 	return pc.activePeerRelay
+}
+
+// skippedPeerRelays returns the set of peer-relay names that should be skipped
+// during background upgrade or downgrade probes: the currently active peer
+// relay (if on pathPeerRelay) plus any recently degraded peer relays whose
+// cooldown hold has not yet elapsed.
+func (pc *pathController) skippedPeerRelays(hold time.Duration, now time.Time) map[string]bool {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	var skip map[string]bool
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if skip == nil {
+			skip = make(map[string]bool)
+		}
+		skip[name] = true
+	}
+	if pc.tier == pathPeerRelay && pc.activePeerRelay != "" {
+		add(pc.activePeerRelay)
+	}
+	for name, at := range pc.degradedPeerRelays {
+		if hold <= 0 || now.Sub(at) < hold {
+			add(name)
+		} else {
+			delete(pc.degradedPeerRelays, name)
+		}
+	}
+	return skip
+}
+
+func (pc *pathController) isPeerRelayDegraded(name string, hold time.Duration, now time.Time) bool {
+	if name == "" {
+		return false
+	}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	at, ok := pc.degradedPeerRelays[name]
+	if !ok {
+		return false
+	}
+	if hold > 0 && now.Sub(at) >= hold {
+		delete(pc.degradedPeerRelays, name)
+		return false
+	}
+	return true
 }
 
 func (pc *pathController) consumePendingUpgrade(epoch uint64, cooldown time.Duration, now time.Time) bool {
@@ -678,11 +727,18 @@ func (pc *pathController) canSwitchTo(cand pathSnapshot, curRTT time.Duration, h
 }
 
 func (pc *pathController) canDowngradeTo(info directDegradeInfo, cand pathSnapshot, minDwell time.Duration, now time.Time) bool {
+	return pc.canDowngradeFromTo(pathDirect, info, cand, minDwell, now)
+}
+
+func (pc *pathController) canDowngradeFromTo(fromTier pathTier, info directDegradeInfo, cand pathSnapshot, minDwell time.Duration, now time.Time) bool {
 	pc.mu.Lock()
 	curKind := pc.routeKind
 	changedAt := pc.tierChangedAt
 	pc.mu.Unlock()
 
+	if curKind == "" {
+		curKind = fromTier.String()
+	}
 	opts := switchOpts{
 		MinDwell:    minDwell,
 		IgnoreDwell: changedAt.IsZero(),
@@ -691,7 +747,7 @@ func (pc *pathController) canDowngradeTo(info directDegradeInfo, cand pathSnapsh
 		opts.Elapsed = now.Sub(changedAt)
 	}
 	return shouldSwitch(pathSnapshot{
-		Tier:    pathDirect,
+		Tier:    fromTier,
 		Kind:    curKind,
 		RTT:     info.rtt,
 		LossDeg: info.lossDegraded,
@@ -765,6 +821,47 @@ func (pc *pathController) commitDowngrade(w *winner, info directDegradeInfo, now
 	pc.degradedLoss = info.lossDegraded
 	pc.lastDirectAt = time.Time{}
 	pc.upgradeFailStreak = 0
+	if pc.linkDown {
+		pc.parkedRoute = w
+		return nil
+	}
+	return w
+}
+
+func (pc *pathController) commitPeerRelayDegrade(w *winner, degradedRelay string, info directDegradeInfo, now time.Time) *winner {
+	if w == nil {
+		return nil
+	}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	newTier := tierForKind(w.kind)
+	pc.tier = newTier
+	pc.tierChangedAt = now
+	pc.routeKind = w.kind
+	if newTier == pathPeerRelay {
+		pc.activePeerRelay = w.relayName
+	} else {
+		pc.activePeerRelay = ""
+	}
+	if degradedRelay != "" {
+		if pc.degradedPeerRelays == nil {
+			pc.degradedPeerRelays = make(map[string]time.Time)
+		}
+		pc.degradedPeerRelays[degradedRelay] = now
+	}
+	pc.pendingUpgrade = false
+	pc.pendingUpgradeEpoch = 0
+	pc.upgradeFailStreak = 0
+	pc.clearTierCooldownLocked(newTier)
+	if newTier == pathDirect {
+		pc.directDegraded = false
+		pc.degradedAt = time.Time{}
+		pc.degradedRTT = 0
+		pc.degradedLoss = false
+		pc.lastDirectAt = now
+	} else {
+		pc.lastDirectAt = time.Time{}
+	}
 	if pc.linkDown {
 		pc.parkedRoute = w
 		return nil

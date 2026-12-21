@@ -27,16 +27,28 @@ const (
 )
 
 func (r *runner) setActiveDirect(w *winner) {
-	var qp *quicPipe
-	if w != nil && tierForKind(w.kind) == pathDirect {
-		qp, _ = w.rw.(*quicPipe)
+	var (
+		directQP *quicPipe
+		prQP     *quicPipe
+	)
+	if w != nil {
+		switch tierForKind(w.kind) {
+		case pathDirect:
+			directQP, _ = w.rw.(*quicPipe)
+		case pathPeerRelay:
+			prQP, _ = w.rw.(*quicPipe)
+		}
 	}
-	r.activeDirect.Store(qp)
+	r.activeDirect.Store(directQP)
+	r.activePeerRelayPipe.Store(prQP)
 	r.portHops.Store(0)
-	if qp != nil {
+	if directQP != nil {
 		r.pathCtrl.setDirectSince(r.clockNow())
-		r.resetDirectHealth(qp.activeConn(), w.rtt, w.rttPending)
-		r.bind0RTTRouteReport(w, qp)
+		r.resetDirectHealth(directQP.activeConn(), w.rtt, w.rttPending)
+		r.bind0RTTRouteReport(w, directQP)
+	} else if prQP != nil {
+		r.pathCtrl.setDirectSince(time.Time{})
+		r.resetDirectHealth(prQP.activeConn(), w.rtt, w.rttPending)
 	} else {
 		r.pathCtrl.setDirectSince(time.Time{})
 		r.resetDirectHealth(nil, 0, false)
@@ -45,12 +57,24 @@ func (r *runner) setActiveDirect(w *winner) {
 
 func (r *runner) clearActiveDirect() {
 	r.activeDirect.Store(nil)
+	r.activePeerRelayPipe.Store(nil)
 	r.pathCtrl.setDirectSince(time.Time{})
 	r.resetDirectHealth(nil, 0, false)
 }
 
 func (r *runner) currentDirectPipe() *quicPipe {
 	return r.activeDirect.Load()
+}
+
+func (r *runner) currentPeerRelayPipe() *quicPipe {
+	return r.activePeerRelayPipe.Load()
+}
+
+func (r *runner) currentHealthPipe() *quicPipe {
+	if qp := r.activeDirect.Load(); qp != nil {
+		return qp
+	}
+	return r.activePeerRelayPipe.Load()
 }
 
 func (r *runner) activeMigrateTimeout(qconn *quic.Conn) time.Duration {
