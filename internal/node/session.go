@@ -2,15 +2,12 @@ package node
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -39,8 +36,9 @@ type session struct {
 	kind    string // action claimed by claimStart, launched after the request is acked
 	arg     string
 	cmd     *exec.Cmd
-	ptmx    *os.File
+	ptmx    ptyHandle
 	done    chan struct{}
+	sessionPlatform
 
 	// proto holds the active in-process terminal stream when the session is
 	// backed by a protoSource provider (e.g. rex, hc) instead of a child
@@ -335,23 +333,22 @@ func (s *session) finish(err error) {
 		s.exit(0)
 		return
 	}
-	var ee *exec.ExitError
-	if !errors.As(err, &ee) {
+	code, sig, coreDump, isExit := exitStatus(err)
+	if !isExit {
 		s.fail(fmt.Sprintf("tunn.sh: %v\n", err), 127)
 		return
 	}
-	if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-		sig := strings.TrimPrefix(signalName(ws.Signal()), "SIG")
+	if sig != "" {
 		_, _ = s.ch.SendRequest("exit-signal", false, ssh.Marshal(struct {
 			Signal     string
 			CoreDumped bool
 			Error      string
 			Lang       string
-		}{sig, ws.CoreDump(), "", ""}))
+		}{sig, coreDump, "", ""}))
 		_ = s.ch.Close()
 		return
 	}
-	s.exit(ee.ExitCode())
+	s.exit(code)
 }
 
 // inputCondLocked returns the lazily initialized condition variable used to
@@ -408,8 +405,8 @@ func (s *session) cancelSession() {
 	}
 }
 
-// hangup sends SIGHUP to a still-running process group after the caller
-// went away (like a closing terminal would).
+// hangup terminates a still-running child process tree after the caller
+// went away (SIGHUP/SIGTERM on Unix; ConPTY + Job Object close on Windows).
 func (s *session) hangup() {
 	select {
 	case <-s.done:
@@ -419,11 +416,10 @@ func (s *session) hangup() {
 	s.mu.Lock()
 	s.hangingUp = true
 	s.broadcastInputLocked()
-	cmd := s.cmd
+	stopChild := s.prepareChildHangupLocked()
 	ps := s.proto
 	cancel := s.protoCancel
 	sessCancel := s.cancel
-	sig := s.childEndSignalLocked()
 	s.mu.Unlock()
 	if sessCancel != nil {
 		sessCancel()
@@ -431,8 +427,8 @@ func (s *session) hangup() {
 	if cancel != nil {
 		cancel()
 	}
-	if cmd != nil && cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, sig)
+	if stopChild != nil {
+		stopChild()
 	}
 	if ps != nil {
 		_ = ps.Close()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,7 +127,7 @@ func TestRelayGeneveRevocation(t *testing.T) {
 		t.Fatalf("relayed inner ssh: %v", err)
 	}
 	s, _ := cl.NewSession()
-	if out, err := s.Output("echo live"); err != nil || string(out) != "live\n" {
+	if out, err := s.Output("echo live"); err != nil || strings.TrimSpace(string(out)) != "live" {
 		t.Fatalf("live relayed session: %q %v", out, err)
 	}
 	done := make(chan error, 1)

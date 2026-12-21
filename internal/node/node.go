@@ -14,7 +14,6 @@ import (
 	"net"
 	"os"
 	"strings"
-	"syscall"
 	"time"
 
 	"tunn.sh/internal/env"
@@ -171,7 +170,7 @@ func (h *nodeHooks) exec() func(string, []string, []string) error {
 	if h != nil && h.execSelf != nil {
 		return h.execSelf
 	}
-	return syscall.Exec
+	return defaultExecSelf
 }
 
 func (h *nodeHooks) download() func(context.Context, Config, string) error {

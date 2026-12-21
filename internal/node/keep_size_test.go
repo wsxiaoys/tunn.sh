@@ -2,6 +2,8 @@ package node
 
 import (
 	"net"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -87,11 +89,15 @@ func TestSessionKeepSizeEnvHandling(t *testing.T) {
 		if err := sess.Setenv(keepSizeEnvName, "1"); err != nil {
 			t.Fatalf("Setenv(%s=1) failed: %v", keepSizeEnvName, err)
 		}
-		out, err := sess.Output("printf '%s' \"${TUNN_KEEP_SIZE:-unset}\"")
+		checkCmd := "printf '%s' \"${TUNN_KEEP_SIZE:-unset}\""
+		if runtime.GOOS == "windows" {
+			checkCmd = `if ($env:TUNN_KEEP_SIZE) { Write-Output $env:TUNN_KEEP_SIZE } else { Write-Output unset }`
+		}
+		out, err := sess.Output(checkCmd)
 		if err != nil {
 			t.Fatalf("Output: %v", err)
 		}
-		if string(out) != "unset" {
+		if strings.TrimSpace(string(out)) != "unset" {
 			t.Fatalf("TUNN_KEEP_SIZE leaked to child env: got %q, want %q", string(out), "unset")
 		}
 	})
@@ -113,7 +119,11 @@ func TestSessionKeepSizeEnvHandling(t *testing.T) {
 		if err := sess.Setenv(keepSizeEnvName, "0"); err != nil {
 			t.Fatalf("Setenv(0): %v", err)
 		}
-		if err := sess.Start("sleep 5"); err != nil {
+		sleepCmd := "sleep 5"
+		if runtime.GOOS == "windows" {
+			sleepCmd = "Start-Sleep -Seconds 5"
+		}
+		if err := sess.Start(sleepCmd); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
 		if err := sess.Setenv(keepSizeEnvName, "1"); err == nil {

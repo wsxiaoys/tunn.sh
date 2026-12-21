@@ -1,10 +1,10 @@
+//go:build unix
+
 package node
 
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"fmt"
 	"io"
 	"net"
@@ -20,49 +20,6 @@ import (
 	tunndial "tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/link/listener"
 )
-
-func hostKey(t *testing.T) ed25519.PrivateKey {
-	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	return priv
-}
-
-func signer(t *testing.T) ssh.Signer {
-	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	s, err := ssh.NewSignerFromKey(priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
-
-func dial(t *testing.T, srv *innerServer, key ssh.Signer) (*ssh.Client, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	go func() {
-		if a, err := l.Accept(); err == nil {
-			srv.serveConn(a)
-		}
-	}()
-	b, err := net.Dial("tcp", l.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	c, chans, reqs, err := ssh.NewClientConn(b, "test", &ssh.ClientConfig{
-		User:            "x",
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(key)},
-		HostKeyCallback: ssh.FixedHostKey(srv.hostKey.PublicKey()),
-	})
-	if err != nil {
-		b.Close()
-		return nil, err
-	}
-	cl := ssh.NewClient(c, chans, reqs)
-	t.Cleanup(func() { cl.Close() })
-	return cl, nil
-}
 
 // The node itself verifies callers' keys: a compromised tunn.sh relaying a
 // stranger still can't get a session.
