@@ -29,6 +29,7 @@ const (
 
 var (
 	DefaultDNSAddr      = netip.MustParseAddr("198.18.0.1")
+	DefaultLocalAddr    = netip.MustParseAddr("198.18.0.2")
 	DefaultFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
 )
 
@@ -56,6 +57,10 @@ type Config struct {
 	// DNSAddr is the virtual DNS server IP intercepted on UDP/53 and TCP/53
 	// (defaults to 198.18.0.1).
 	DNSAddr netip.Addr
+	// LocalAddr is the TUN interface's own local IPv4 address (defaults to
+	// 198.18.0.2). It is reserved from the Fake-IP pool so synthetic domain
+	// allocations never collide with the OS TUN interface address.
+	LocalAddr netip.Addr
 	// FakeIPPrefix is the CIDR range used to allocate synthetic IPv4 addresses
 	// for ActionExit and ActionNode domains (defaults to 198.18.0.0/15).
 	FakeIPPrefix netip.Prefix
@@ -121,6 +126,10 @@ func (c *Config) applyDefaults() {
 		c.DNSAddr = DefaultDNSAddr
 	}
 	c.DNSAddr = c.DNSAddr.Unmap()
+	if !c.LocalAddr.IsValid() {
+		c.LocalAddr = DefaultLocalAddr
+	}
+	c.LocalAddr = c.LocalAddr.Unmap()
 	if !c.FakeIPPrefix.IsValid() {
 		c.FakeIPPrefix = DefaultFakeIPPrefix
 	}

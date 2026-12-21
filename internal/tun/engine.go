@@ -106,7 +106,7 @@ func Start(cfg Config) (*Engine, error) {
 		}
 	}
 
-	fakeIPs, err := newFakeIPPool(cfg.FakeIPPrefix, cfg.DNSAddr, cfg.FakeIPPoolSize)
+	fakeIPs, err := newFakeIPPool(cfg.FakeIPPrefix, cfg.DNSAddr, cfg.LocalAddr, cfg.FakeIPPoolSize)
 	if err != nil {
 		if ownsDev {
 			_ = dev.Close()
@@ -164,7 +164,7 @@ func Start(cfg Config) (*Engine, error) {
 	e.linkEP = linkEP
 	e.stack = s
 	e.seedDirectHosts(cfg.DirectHosts)
-	e.logf("started mtu=%d dns=%s fakeip=%s max_tcp=%d max_udp=%d", cfg.MTU, cfg.DNSAddr, cfg.FakeIPPrefix, cfg.MaxInFlightTCP, cfg.MaxInFlightUDP)
+	e.logf("started mtu=%d local=%s dns=%s fakeip=%s max_tcp=%d max_udp=%d", cfg.MTU, cfg.LocalAddr, cfg.DNSAddr, cfg.FakeIPPrefix, cfg.MaxInFlightTCP, cfg.MaxInFlightUDP)
 	return e, nil
 }
 
