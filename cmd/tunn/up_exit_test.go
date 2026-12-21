@@ -519,6 +519,9 @@ func TestUpExitBindFailureReturnsExitErr(t *testing.T) {
 func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
+	// Snapshot a nonexistent ssh binary before serveUp constructs webproxy.NewHandler,
+	// so *.tunn requests fail fast and return the webproxy 502 page.
+	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
 
 	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
@@ -652,9 +655,8 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 	}
 
 	// Verify the unified proxy (:22880) always routes *.tunn regardless of
-	// web_enabled or exitEnabled (with a nonexistent ssh binary, reaching the
-	// webproxy dial path returns 502 rather than 403).
-	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
+	// web_enabled or exitEnabled; with TUNN_SSH set to a nonexistent binary
+	// before serveUp, the webproxy dial fails fast and returns its 502 page.
 	unifiedProxyClient := &http.Client{
 		Transport: &http.Transport{
 			Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: exitAddr}),
@@ -667,9 +669,19 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: proxied GET *.tunn to unified proxy: %v", stage, err)
 		}
+		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("%s: read unified proxy response body: %v", stage, err)
+		}
 		if resp.StatusCode == http.StatusForbidden {
 			t.Fatalf("%s: unified proxy rejected *.tunn with 403", stage)
+		}
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("%s: unified proxy status = %d, want %d (body %q)", stage, resp.StatusCode, http.StatusBadGateway, string(body))
+		}
+		if !strings.Contains(string(body), "<title>502 Bad Gateway · tunn</title>") {
+			t.Fatalf("%s: unified proxy 502 body missing webproxy marker: %q", stage, string(body))
 		}
 	}
 
