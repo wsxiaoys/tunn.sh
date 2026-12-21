@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -205,6 +206,7 @@ func startAsUser(cred userCred, exe string, args []string, workDir string, env [
 		uintptr(unsafe.Pointer(&si)),
 		uintptr(unsafe.Pointer(&pi)),
 	)
+	runtime.KeepAlive(envBlock)
 	if r1 == 0 {
 		return nil, fmt.Errorf("CreateProcessWithLogonW(%s, %q): %w", cred.User, exe, callErr)
 	}
