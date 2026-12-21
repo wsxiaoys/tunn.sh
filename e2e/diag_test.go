@@ -54,6 +54,7 @@ func relaySSHClient(t *testing.T, keyPath string, port int) *gossh.Client {
 // relay proxies it to the node, and the node answers echo pings and a bounded
 // bandwidth download.
 func TestDiagCentralRelay(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 
@@ -103,6 +104,7 @@ func TestDiagCentralRelay(t *testing.T) {
 // An unknown target fails cleanly: a non-zero exit and a reason on stderr, so a
 // caller learns diagnostics are unavailable rather than hanging.
 func TestDiagUnknownTarget(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 

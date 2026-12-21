@@ -74,16 +74,67 @@ build_slice() {
   echo "built $dest/libtunn.a"
 }
 
+slices_mode="${TUNN_IOS_SLICES:-all}"
+case "$slices_mode" in
+  all|sim) ;;
+  *)
+    echo "build_tunn_dial_ios: unsupported TUNN_IOS_SLICES=$slices_mode (want all or sim)" >&2
+    exit 1
+    ;;
+esac
+
+build_device=0
+if [ "$slices_mode" = "all" ]; then
+  build_device=1
+fi
+
+build_sim=0
+if sim_sdk="$(xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null)" && [ -n "$sim_sdk" ]; then
+  build_sim=1
+elif [ "$slices_mode" = "sim" ]; then
+  echo "build_tunn_dial_ios: TUNN_IOS_SLICES=sim requested, but iPhoneSimulator SDK not found" >&2
+  exit 1
+else
+  echo "note: iPhoneSimulator SDK not found; building a device-only xcframework" >&2
+fi
+
+pids=""
+if [ "$build_device" -eq 1 ]; then
+  build_slice iphoneos "-mios-version-min=17.0" arm64 arm64 "$work/device" &
+  pids="$pids $!"
+fi
+# The simulator slice is fat (arm64 + x86_64) because
+# `flutter build ios --simulator` produces a universal binary; a thin slice would
+# leave one arch's symbols undefined at link time.
+if [ "$build_sim" -eq 1 ]; then
+  build_slice iphonesimulator "-mios-simulator-version-min=17.0" arm64 arm64 "$work/sim-arm64" &
+  pids="$pids $!"
+  build_slice iphonesimulator "-mios-simulator-version-min=17.0" amd64 x86_64 "$work/sim-x86_64" &
+  pids="$pids $!"
+fi
+
+rc=0
+for pid in $pids; do
+  wait "$pid" || rc=1
+done
+if [ "$rc" -ne 0 ]; then
+  exit "$rc"
+fi
+
 slices=""
-build_slice iphoneos "-mios-version-min=17.0" arm64 arm64 "$work/device"
-slices="$slices -library $work/device/libtunn.a -headers $work/device-headers"
+if [ "$build_device" -eq 1 ]; then
+  slices="$slices -library $work/device/libtunn.a -headers $work/device-headers"
+  check_archive="$work/device/libtunn.a"
+else
+  check_archive="$work/sim-arm64/libtunn.a"
+fi
 
 # The archive only *defines* the symbols; the export list in Runner.xcodeproj
 # (ios/Runner/tunn-exports.txt) is what makes the Release binary *export* them —
 # see the header comment. Check the definitions here, where the archive is still
 # at hand: a weaker check than scripts/release-ios.sh's on the finished binary,
 # which is the gate that refuses an upload.
-defined=$(nm -gU "$work/device/libtunn.a")
+defined=$(nm -gU "$check_archive")
 missing=""
 sym_count=0
 for sym in $want_symbols; do
@@ -91,24 +142,16 @@ for sym in $want_symbols; do
 	printf '%s\n' "$defined" | grep -qE "[[:space:]]_${sym}$" || missing="$missing $sym"
 done
 if [ -n "$missing" ]; then
-	echo "build_tunn_dial_ios: $work/device/libtunn.a does not define:$missing" >&2
+	echo "build_tunn_dial_ios: $check_archive does not define:$missing" >&2
 	exit 1
 fi
-echo "checked: $work/device/libtunn.a defines all $sym_count exported tunn_* symbols"
+echo "checked: $check_archive defines all $sym_count exported tunn_* symbols"
 
-# The simulator slice is best-effort: it needs the iPhoneSimulator SDK, which a
-# device-only Xcode install may lack. It is fat (arm64 + x86_64) because
-# `flutter build ios --simulator` produces a universal binary; a thin slice would
-# leave one arch's symbols undefined at link time.
-if sim_sdk="$(xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null)" && [ -n "$sim_sdk" ]; then
-  build_slice iphonesimulator "-mios-simulator-version-min=17.0" arm64 arm64 "$work/sim-arm64"
-  build_slice iphonesimulator "-mios-simulator-version-min=17.0" amd64 x86_64 "$work/sim-x86_64"
+if [ "$build_sim" -eq 1 ]; then
   mkdir -p "$work/sim" "$work/sim-headers"
   lipo -create "$work/sim-arm64/libtunn.a" "$work/sim-x86_64/libtunn.a" -output "$work/sim/libtunn.a"
   cp "$work/sim-arm64/libtunn.h" "$work/sim-headers/libtunn.h"
   slices="$slices -library $work/sim/libtunn.a -headers $work/sim-headers"
-else
-  echo "note: iPhoneSimulator SDK not found; building a device-only xcframework" >&2
 fi
 
 # shellcheck disable=SC2086

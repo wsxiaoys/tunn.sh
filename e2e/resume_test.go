@@ -155,6 +155,7 @@ func (r *sshRun) wait(t *testing.T) result {
 // markers with a clean exit. Without resume the session would have died with
 // the transport and the second marker would be lost.
 func TestResumeRelayDropSurvives(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 
@@ -185,6 +186,7 @@ func TestResumeRelayDropSurvives(t *testing.T) {
 // over the direct (LAN) leg and reattaches the SAME resumed session, so the
 // session migrates relay → direct without OpenSSH noticing.
 func TestResumeCrossTransport(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 

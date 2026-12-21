@@ -266,6 +266,7 @@ func (m *mesh) roomNodeName(t *testing.T, pub string) string {
 // An admin mints a code, a fresh machine joins with it and is approved: the
 // machine connects as an ordinary node, and the code is spent.
 func TestInviteApprove(t *testing.T) {
+	t.Parallel()
 	m := newMesh(t)
 	tui := m.openTUI("admin")
 	code := tui.invite()
@@ -292,6 +293,7 @@ func TestInviteApprove(t *testing.T) {
 // room admin's key is already in the room, so an invite code must upgrade it
 // in place: it joins as a node and stays an admin.
 func TestInviteExistingDeviceBecomesNode(t *testing.T) {
+	t.Parallel()
 	m := newMesh(t)
 	tui := m.openTUI("admin")
 	code := tui.invite()
@@ -311,6 +313,7 @@ func TestInviteExistingDeviceBecomesNode(t *testing.T) {
 // invite code (and no TUI dialog). A fresh unknown key without a code is
 // still denied.
 func TestInviteExistingDeviceBecomesNodeWithoutCode(t *testing.T) {
+	t.Parallel()
 	m := newMesh(t)
 
 	joinLog := m.join("admin", "")
@@ -333,6 +336,7 @@ func TestInviteExistingDeviceBecomesNodeWithoutCode(t *testing.T) {
 // --web-addr, an admin still mints a code, a fresh machine joins with it,
 // is approved, and comes up as an ordinary node.
 func TestInviteWithoutWeb(t *testing.T) {
+	t.Parallel()
 	m := newMeshNoWeb(t)
 	tui := m.openTUI("admin")
 	code := tui.invite()
@@ -351,6 +355,7 @@ func TestInviteWithoutWeb(t *testing.T) {
 
 // A denied machine is told so and never joins.
 func TestInviteDeny(t *testing.T) {
+	t.Parallel()
 	m := newMesh(t)
 	tui := m.openTUI("admin")
 	code := tui.invite()
@@ -367,6 +372,7 @@ func TestInviteDeny(t *testing.T) {
 
 // Closing the dialog cancels the invite; a machine still waiting is refused.
 func TestInviteCancel(t *testing.T) {
+	t.Parallel()
 	m := newMesh(t)
 	tui := m.openTUI("admin")
 	code := tui.invite()
@@ -380,6 +386,7 @@ func TestInviteCancel(t *testing.T) {
 
 // An unknown code is refused without touching the room.
 func TestInviteUnknownCode(t *testing.T) {
+	t.Parallel()
 	m := newMesh(t)
 	out, err := exec.Command("sh", "-c",
 		fmt.Sprintf("ssh -F %s %s connect --code ZZZZZ-ZZZZZ --foreground | sh", m.cfg["stranger"], host)).CombinedOutput()
@@ -390,6 +397,7 @@ func TestInviteUnknownCode(t *testing.T) {
 
 // Only a device reaches the TUI, so only a device can mint a code.
 func TestInviteNonDevice(t *testing.T) {
+	t.Parallel()
 	m := newMesh(t)
 	r := m.run("gpu", "ssh", "", "-tt", host)
 	if r.code == 0 || !strings.Contains(r.stderr, "not a device") {

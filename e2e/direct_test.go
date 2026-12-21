@@ -473,6 +473,7 @@ func dialProxy() string {
 // Scenario 1: two nodes on one host (LAN direct) — `ssh gpu.tunn` succeeds
 // with the relay carrying no data, across a node restart.
 func TestDirectLAN(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 
@@ -496,6 +497,7 @@ func TestDirectLAN(t *testing.T) {
 // Scenario 3: the punch answer names an unreachable candidate; the real dial
 // agent falls back to the relay and `ssh` still succeeds.
 func TestDirectFallbackUnreachable(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 
@@ -534,6 +536,7 @@ const directPunchBudget = 1024
 // the small punch exchange, not the session. The caller's edge splices nothing
 // by the time the session is over.
 func TestDirectMultiEdge(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	m := newDirectMeshTwoEdge(t, "redis://"+mr.Addr())
 	m.startNode()
@@ -629,6 +632,7 @@ func (m *directMesh) directCallerSymmetricShimHome(t *testing.T) string {
 // Under the old gate (p.wan = !symmetric && srflx != nil && ...), the shim
 // leaves no usable direct candidate and the session falls back to the relay.
 func TestDirectWANCallerSymmetricNodeCone(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 

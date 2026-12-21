@@ -35,6 +35,7 @@ import (
 // fails 8/10 (measured: "TempDir RemoveAll cleanup: unlinkat …: directory not
 // empty"). The reuse assertions of TestSignalStreamReuse are untouched.
 func TestMeshTeardownLateWriter(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 	home := m.callerHome(dialProxy())

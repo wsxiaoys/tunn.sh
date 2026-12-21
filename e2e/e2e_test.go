@@ -42,15 +42,26 @@ func TestMain(m *testing.M) {
 	}
 	serverBin = filepath.Join(dir, "tunn.sh")
 	clientBin = filepath.Join(dir, "tunn")
-	for _, b := range [][]string{
+	builds := [][]string{
 		{"build", "-o", serverBin, "./cmd/tunn.sh"},
 		{"build", "-o", clientBin, "./cmd/tunn"},
-	} {
-		cmd := exec.Command("go", b...)
-		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-		if err := cmd.Run(); err != nil {
+	}
+	errs := make([]error, len(builds))
+	var wg sync.WaitGroup
+	for i, b := range builds {
+		wg.Add(1)
+		go func(i int, args []string) {
+			defer wg.Done()
+			cmd := exec.Command("go", args...)
+			cmd.Dir = root
+			cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			errs[i] = cmd.Run()
+		}(i, b)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "build failed:", err)
 			os.RemoveAll(dir)
 			os.Exit(1)
@@ -471,6 +482,7 @@ func run(t *testing.T, name string, args ...string) {
 // ── tests ──────────────────────────────────────────────────────────────────
 
 func TestMesh(t *testing.T) {
+	t.Parallel()
 	m := newMesh(t)
 	m.connect("gpu")
 	m.connect("mac")
@@ -776,6 +788,7 @@ func (m *mesh) refusedConnect(id string) (result, string) {
 // gets started again by a connect. The refusal exits 0 — the stderr line is
 // what reports it — so this test keys on the message, not the code.
 func TestReconnectUpdatesWithoutRestarting(t *testing.T) {
+	t.Parallel()
 	m := newMesh(t)
 	m.connect("gpu")
 	firstLog := m.logs["gpu"]
@@ -827,6 +840,7 @@ func TestReconnectUpdatesWithoutRestarting(t *testing.T) {
 // `connect --shell` replaces plain interactive logins only; exec is
 // untouched. TUNN_SHELL on the sh side does the same; the flag wins.
 func TestConnectShell(t *testing.T) {
+	t.Parallel()
 	m := newMesh(t)
 	// As typed by a user: ssh joins the words, the server re-assembles them.
 	m.connectArgs("gpu", `--shell 'echo CUSTOM-LOGIN $((20+1))'`)
@@ -865,6 +879,7 @@ func TestConnectShell(t *testing.T) {
 // One key, device + node: the room's ssh device is also a node. It connects
 // and the same key then logs into it.
 func TestDeviceKeyIsNode(t *testing.T) {
+	t.Parallel()
 	m := newMeshWith(t, func(ms []member) []member {
 		ms[0].Node = true
 		return ms
@@ -881,6 +896,7 @@ func TestDeviceKeyIsNode(t *testing.T) {
 
 // `ssh -L`/`-W` reach any loopback port on a node, and only loopback.
 func TestLoopbackForward(t *testing.T) {
+	t.Parallel()
 	m := newMesh(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -974,6 +990,7 @@ func TestLoopbackForward(t *testing.T) {
 // the same TUNN_HOST_KEY (with no key file on disk) must present the identical
 // key — a stateless edge cannot mint its own.
 func TestHostKeyInlineStateless(t *testing.T) {
+	t.Parallel()
 	keyscan, err := exec.LookPath("ssh-keyscan")
 	if err != nil {
 		t.Skip("ssh-keyscan not found")

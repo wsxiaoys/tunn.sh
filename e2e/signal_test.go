@@ -58,6 +58,7 @@ func (m *directMesh) runClientEnv(ctx context.Context, rt, home, name string, ar
 // proxy alive, identified by the socket file's identity (dev+inode) staying the
 // same across the second call.
 func TestSignalStreamReuse(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 

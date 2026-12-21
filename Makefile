@@ -52,18 +52,38 @@ build: webui
 dist-clients: webui
 	rm -rf $(DIST)
 	mkdir -p $(DIST)
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn-linux-amd64 ./cmd/tunn
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn-linux-arm64 ./cmd/tunn
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn-darwin-arm64 ./cmd/tunn
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn-windows-amd64.exe ./cmd/tunn
-	CGO_ENABLED=0 GOOS=windows GOARCH=arm64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn-windows-arm64.exe ./cmd/tunn
+	@set -eu; \
+	rc=0; pids=""; \
+	for spec in \
+		linux:amd64:tunn-linux-amd64 \
+		linux:arm64:tunn-linux-arm64 \
+		darwin:arm64:tunn-darwin-arm64 \
+		windows:amd64:tunn-windows-amd64.exe \
+		windows:arm64:tunn-windows-arm64.exe; do \
+		os=$${spec%%:*}; rest=$${spec#*:}; arch=$${rest%%:*}; out=$${rest#*:}; \
+		echo "CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/$$out ./cmd/tunn"; \
+		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o "$(DIST)/$$out" ./cmd/tunn & \
+		pids="$$pids $$!"; \
+	done; \
+	for pid in $$pids; do wait "$$pid" || rc=1; done; \
+	exit $$rc
 
 ## dist: build all release binaries into dist/ (the clients from `dist-clients`, plus the server)
 .PHONY: dist
 dist: dist-clients
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn.sh-linux-amd64 ./cmd/tunn.sh
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn.sh-linux-arm64 ./cmd/tunn.sh
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn.sh-darwin-arm64 ./cmd/tunn.sh
+	@set -eu; \
+	rc=0; pids=""; \
+	for spec in \
+		linux:amd64:tunn.sh-linux-amd64 \
+		linux:arm64:tunn.sh-linux-arm64 \
+		darwin:arm64:tunn.sh-darwin-arm64; do \
+		os=$${spec%%:*}; rest=$${spec#*:}; arch=$${rest%%:*}; out=$${rest#*:}; \
+		echo "CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/$$out ./cmd/tunn.sh"; \
+		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o "$(DIST)/$$out" ./cmd/tunn.sh & \
+		pids="$$pids $$!"; \
+	done; \
+	for pid in $$pids; do wait "$$pid" || rc=1; done; \
+	exit $$rc
 	@cd $(DIST) && { if command -v sha256sum >/dev/null 2>&1; then sha256sum tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 tunn-windows-amd64.exe tunn-windows-arm64.exe > SHA256SUMS; else shasum -a 256 tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 tunn-windows-amd64.exe tunn-windows-arm64.exe > SHA256SUMS; fi; }
 	@ls -lh $(DIST)
 

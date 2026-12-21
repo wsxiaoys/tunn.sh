@@ -242,6 +242,7 @@ func TestPingLANRelayAndTickets(t *testing.T) {
 // that attempted a session, and the whole run finishes far below the serial
 // 3 x 4s a one-candidate-at-a-time LAN loop would cost.
 func TestPingRacesUnreachableCandidates(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	rn := m.addRoomNode(t, "relay1")
 	m.startNode()
@@ -340,6 +341,7 @@ func (m *directMesh) pingCallerSymmetricShimHome(t *testing.T) string {
 // loopback with no NAT filter, so this proves the permissive (unfiltered) case
 // only — a port-restricted-cone node would still drop the caller's first punch.
 func TestPingWANCallerSymmetricNodeCone(t *testing.T) {
+	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 

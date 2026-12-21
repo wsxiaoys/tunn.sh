@@ -84,6 +84,7 @@ func (h *callerHarness) waitCaller(cfg, name string) {
 // an unrelated member's live session and the admin's are untouched; and a
 // new connect by the revoked caller is refused.
 func TestSpliceCallerRevocation(t *testing.T) {
+	t.Parallel()
 	h := newCallerHarness(t)
 	watcher := h.startLiveSSHAs(h.watchCfg, "tunnsrv")
 	admin := h.startLiveSSH()
@@ -142,6 +143,7 @@ func TestSpliceCallerRevocation(t *testing.T) {
 // sweep intervals — each edge logs that a re-check could not read
 // the store and kept its sessions — and after Redis returns.
 func TestSpliceCallerOutageKeepsSessions(t *testing.T) {
+	t.Parallel()
 	h := newCallerHarness(t)
 	h.seedPeer()
 	sessions := map[string]*liveSSH{

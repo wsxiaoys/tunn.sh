@@ -144,6 +144,7 @@ func TestDrainIdleEdgeExitsAtOnce(t *testing.T) {
 // SIGTERM while the edge refuses new work; once the session ends the edge
 // exits, well before the bound, and the node moves to the other edge.
 func TestDrainWaitsForLocalSession(t *testing.T) {
+	t.Parallel()
 	h := newSpliceHarness(t)
 	h.moveNodeTo(edgeA)
 	live := h.startLiveSSHAs(h.adminCfg, "tunnsrv")
@@ -173,6 +174,7 @@ func TestDrainWaitsForLocalSession(t *testing.T) {
 // A's drain too, and keeps working until the bound, where A closes it and
 // exits in time.
 func TestDrainHoldsSplicedOutSessionToBound(t *testing.T) {
+	t.Parallel()
 	h := newSpliceHarness(t) // gpu on B
 	live := h.startLiveSSHAs(h.adminCfg, "tunnsrv")
 
