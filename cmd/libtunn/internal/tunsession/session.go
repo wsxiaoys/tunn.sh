@@ -99,11 +99,11 @@ type Status struct {
 // Session owns a running TUN Engine together with its exit client, room-node
 // SSH pool, private relay pool, and socket protection / interface binder.
 type Session struct {
-	engine          atomic.Pointer[tun.Engine]
-	exitClient      *exit.Client
-	binder          *tun.InterfaceBinder
-	pool            *relayssh.RelayPool
-	nodes           *exitdial.NodePool
+	engine                  atomic.Pointer[tun.Engine]
+	exitClient              *exit.Client
+	binder                  *tun.InterfaceBinder
+	pool                    *relayssh.RelayPool
+	nodes                   *exitdial.NodePool
 	protectOverride         func() func(int) error
 	logw                    io.Writer
 	idleMemReleaseThreshold uint64
