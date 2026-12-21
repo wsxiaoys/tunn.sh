@@ -411,7 +411,8 @@ func fingerprintWithRoute(addrs []netiface.Addr, route netiface.DefaultRoute) st
 	var b strings.Builder
 	var seenV6 map[string]struct{}
 	for _, a := range addrs {
-		if netiface.IsNoisyRoamIface(a.Iface) {
+		isDefault := a.Iface != "" && (a.Iface == route.Iface4 || a.Iface == route.Iface6)
+		if !isDefault && netiface.IsNoisyRoamIface(a.Iface) {
 			continue
 		}
 		ip := a.IP.Unmap()

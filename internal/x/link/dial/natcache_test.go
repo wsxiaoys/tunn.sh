@@ -985,6 +985,25 @@ func TestIfaceFingerprintFiltersNoisyIfacesAndMasksIPv6(t *testing.T) {
 			t.Fatalf("adding %s did not change ifaceFingerprint %q", realAddr.Iface, baseFP)
 		}
 	}
+
+	// Unsorted input order must produce the exact same canonical fingerprint.
+	reversed := []netiface.Addr{base[1], base[0]}
+	if got := ifaceFingerprintFor(reversed); got != baseFP {
+		t.Fatalf("reversed input order changed ifaceFingerprint: got %q, want %q", got, baseFP)
+	}
+
+	// Empty Iface entries are retained without a leading ':' and still
+	// deduplicate IPv6 addresses by masked prefix.
+	emptyIface := []netiface.Addr{
+		{IP: netip.MustParseAddr("10.0.0.5"), Prefix: netip.MustParsePrefix("10.0.0.0/24")},
+		{IP: netip.MustParseAddr("2001:db8:5::1"), Prefix: netip.MustParsePrefix("2001:db8:5::/64")},
+		{IP: netip.MustParseAddr("2001:db8:5::2"), Prefix: netip.MustParsePrefix("2001:db8:5::/64")},
+	}
+	gotEmpty := ifaceFingerprintFor(emptyIface)
+	wantEmpty := "10.0.0.5/10.0.0.0/24,2001:db8:5::/64"
+	if gotEmpty != wantEmpty {
+		t.Fatalf("empty-Iface ifaceFingerprintFor = %q, want %q", gotEmpty, wantEmpty)
+	}
 }
 
 // TestLearnPeerOptsCancelsStunOnEarlyReturn verifies that when learnPeerOpts
