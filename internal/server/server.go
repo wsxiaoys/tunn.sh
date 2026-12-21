@@ -78,9 +78,9 @@ type Config struct {
 	// the mapping survives.
 	STUNAddr string
 	// ExecUpstreams, when non-empty, maps SSH usernames to HTTP(S) upstream
-	// origins for `ssh <user>@tunn.sh`. Requests are signed with the server's
-	// Ed25519 SSH host private key.
-	ExecUpstreams map[string]string
+	// specifications for `ssh <user>@tunn.sh`. Requests are signed with the
+	// server's Ed25519 SSH host private key.
+	ExecUpstreams map[string]ExecUpstreamSpec
 	// MetricsAddr is the listen address for the dedicated Prometheus /metrics
 	// HTTP server ("" = off). Never mounted on WebAddr.
 	MetricsAddr string
@@ -139,7 +139,7 @@ type Server struct {
 	ticketLimiter     *roomCreateLimiter
 	metrics           *metrics.Metrics
 
-	execUpstreams map[string]*url.URL
+	execUpstreams map[string]*ExecUpstream
 	execSigner    ed25519.PrivateKey
 	execClient    *http.Client
 	ticketKey     []byte
@@ -469,7 +469,31 @@ func validExecUser(user string) bool {
 	return true
 }
 
-func parseExecUpstreams(raw map[string]string) (map[string]*url.URL, error) {
+// Known exec upstream capabilities.
+const (
+	ExecCapTouch  = "touch"
+	ExecCapRelays = "relays"
+)
+
+// ExecUpstreamSpec is the configuration form of an exec upstream entry.
+type ExecUpstreamSpec struct {
+	URL    string
+	Ticket bool
+	Caps   []string
+}
+
+// ExecUpstream is the validated runtime representation of an exec upstream.
+type ExecUpstream struct {
+	URL    *url.URL
+	Ticket bool
+	Caps   map[string]bool
+}
+
+func (u *ExecUpstream) hasCap(cap string) bool {
+	return u != nil && u.Caps[cap]
+}
+
+func parseExecUpstreams(raw map[string]ExecUpstreamSpec) (map[string]*ExecUpstream, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -479,7 +503,7 @@ func parseExecUpstreams(raw map[string]string) (map[string]*url.URL, error) {
 	}
 	sort.Strings(users)
 
-	out := make(map[string]*url.URL, len(raw))
+	out := make(map[string]*ExecUpstream, len(raw))
 	for _, user := range users {
 		if !validExecUser(user) {
 			return nil, fmt.Errorf("bad exec upstream user %q: must match ^[a-z0-9][a-z0-9_-]*$", user)
@@ -487,14 +511,39 @@ func parseExecUpstreams(raw map[string]string) (map[string]*url.URL, error) {
 		if user == skillsUser {
 			return nil, fmt.Errorf("bad exec upstream user %q: reserved username", user)
 		}
-		rawURL := raw[user]
+		spec := raw[user]
+		rawURL := spec.URL
 		u, err := url.Parse(rawURL)
 		if rawURL == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
 			return nil, fmt.Errorf("bad exec upstream for %q: %q", user, rawURL)
 		}
 		u.Path = ""
 		u.RawPath = ""
-		out[user] = u
+
+		var caps map[string]bool
+		if len(spec.Caps) > 0 {
+			caps = make(map[string]bool, len(spec.Caps))
+			for _, c := range spec.Caps {
+				switch c {
+				case ExecCapTouch, ExecCapRelays:
+				default:
+					return nil, fmt.Errorf("bad exec upstream for %q: unknown cap %q", user, c)
+				}
+				if caps[c] {
+					return nil, fmt.Errorf("bad exec upstream for %q: duplicate cap %q", user, c)
+				}
+				caps[c] = true
+			}
+			if !spec.Ticket {
+				return nil, fmt.Errorf("bad exec upstream for %q: caps require ticket: true", user)
+			}
+		}
+
+		out[user] = &ExecUpstream{
+			URL:    u,
+			Ticket: spec.Ticket,
+			Caps:   caps,
+		}
 	}
 	return out, nil
 }

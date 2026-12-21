@@ -570,7 +570,13 @@ func TestParseConfigExecUpstreams(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseConfig() unexpected error: %v", err)
 		}
-		want := map[string]string{"ops": "https://ops-env.example"}
+		want := map[string]server.ExecUpstreamSpec{
+			"ops": {
+				URL:    "https://ops-env.example",
+				Ticket: true,
+				Caps:   []string{server.ExecCapTouch, server.ExecCapRelays},
+			},
+		}
 		if !reflect.DeepEqual(cfg.ExecUpstreams, want) {
 			t.Errorf("ExecUpstreams = %#v, want %#v", cfg.ExecUpstreams, want)
 		}
@@ -593,9 +599,98 @@ func TestParseConfigExecUpstreams(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseConfig() unexpected error: %v", err)
 		}
-		want := map[string]string{
-			"alpha": "http://127.0.0.1:8090",
-			"beta":  "https://beta.example",
+		want := map[string]server.ExecUpstreamSpec{
+			"alpha": {
+				URL:    "http://127.0.0.1:8090",
+				Ticket: true,
+				Caps:   []string{server.ExecCapTouch, server.ExecCapRelays},
+			},
+			"beta": {
+				URL:    "https://beta.example",
+				Ticket: true,
+				Caps:   []string{server.ExecCapTouch, server.ExecCapRelays},
+			},
+		}
+		if !reflect.DeepEqual(cfg.ExecUpstreams, want) {
+			t.Errorf("ExecUpstreams = %#v, want %#v", cfg.ExecUpstreams, want)
+		}
+	})
+
+	t.Run("object_ticket_true_with_touch", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{
+				"--rooms", "/tmp/rooms",
+				"--key", "/tmp/host_ed25519",
+				"--exec-upstreams", `{"ops":{"url":"https://ops.example","ticket":true,"caps":["touch"]}}`,
+			},
+			mapEnv(nil),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		want := map[string]server.ExecUpstreamSpec{
+			"ops": {
+				URL:    "https://ops.example",
+				Ticket: true,
+				Caps:   []string{server.ExecCapTouch},
+			},
+		}
+		if !reflect.DeepEqual(cfg.ExecUpstreams, want) {
+			t.Errorf("ExecUpstreams = %#v, want %#v", cfg.ExecUpstreams, want)
+		}
+	})
+
+	t.Run("object_ticket_false_no_caps", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{
+				"--rooms", "/tmp/rooms",
+				"--key", "/tmp/host_ed25519",
+				"--exec-upstreams", `{"cmd":{"url":"http://127.0.0.1:8091","ticket":false}}`,
+			},
+			mapEnv(nil),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		want := map[string]server.ExecUpstreamSpec{
+			"cmd": {
+				URL:    "http://127.0.0.1:8091",
+				Ticket: false,
+				Caps:   nil,
+			},
+		}
+		if !reflect.DeepEqual(cfg.ExecUpstreams, want) {
+			t.Errorf("ExecUpstreams = %#v, want %#v", cfg.ExecUpstreams, want)
+		}
+	})
+
+	t.Run("object_ticket_omitted_defaults_false", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{
+				"--rooms", "/tmp/rooms",
+				"--key", "/tmp/host_ed25519",
+				"--exec-upstreams", `{"cmd":{"url":"http://127.0.0.1:8091","caps":[]}}`,
+			},
+			mapEnv(nil),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		want := map[string]server.ExecUpstreamSpec{
+			"cmd": {
+				URL:    "http://127.0.0.1:8091",
+				Ticket: false,
+				Caps:   nil,
+			},
 		}
 		if !reflect.DeepEqual(cfg.ExecUpstreams, want) {
 			t.Errorf("ExecUpstreams = %#v, want %#v", cfg.ExecUpstreams, want)
@@ -612,7 +707,18 @@ func TestParseConfigExecUpstreams(t *testing.T) {
 		{name: "json_string", raw: `"http://127.0.0.1:8090"`},
 		{name: "json_null", raw: `null`},
 		{name: "non_string_value", raw: `{"ops":8090}`},
+		{name: "null_value", raw: `{"ops":null}`},
+		{name: "bool_value", raw: `{"ops":true}`},
+		{name: "array_value", raw: `{"ops":["http://127.0.0.1:8090"]}`},
 		{name: "trailing_garbage", raw: `{"ops":"http://127.0.0.1:8090"} extra`},
+		{name: "unknown_object_field", raw: `{"ops":{"url":"https://ops.example","tickets":true}}`},
+		{name: "unknown_cap", raw: `{"ops":{"url":"https://ops.example","ticket":true,"caps":["bogus"]}}`},
+		{name: "duplicate_cap", raw: `{"ops":{"url":"https://ops.example","ticket":true,"caps":["touch","touch"]}}`},
+		{name: "caps_without_ticket_false", raw: `{"ops":{"url":"https://ops.example","ticket":false,"caps":["touch"]}}`},
+		{name: "caps_without_ticket_omitted", raw: `{"ops":{"url":"https://ops.example","caps":["relays"]}}`},
+		{name: "empty_url_object", raw: `{"ops":{"url":"","ticket":false}}`},
+		{name: "missing_url_object", raw: `{"ops":{"ticket":false}}`},
+		{name: "empty_url_shorthand", raw: `{"ops":""}`},
 	} {
 		t.Run("invalid_"+tc.name, func(t *testing.T) {
 			t.Parallel()

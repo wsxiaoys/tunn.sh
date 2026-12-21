@@ -78,9 +78,11 @@ func newWakeFixture(t *testing.T, handler http.HandlerFunc) *wakeFixture {
 
 	dir := t.TempDir()
 	s := newSSHTestServer(t, Config{
-		HostKeyPath:   filepath.Join(dir, "host_ed25519"),
-		RoomsDir:      filepath.Join(dir, "rooms"),
-		ExecUpstreams: map[string]string{"now": upstream.URL},
+		HostKeyPath: filepath.Join(dir, "host_ed25519"),
+		RoomsDir:    filepath.Join(dir, "rooms"),
+		ExecUpstreams: map[string]ExecUpstreamSpec{
+			"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+		},
 	})
 	addr := listenSSHTest(t, s, false).Addr().String()
 
@@ -824,7 +826,7 @@ func TestWakeAbortsOnServerClose(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.s.execUpstreams["now"], "", false)
+			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.s.execUpstreams["now"].URL, "", false)
 		}()
 
 		<-hit
@@ -855,7 +857,7 @@ func TestWakeAbortsOnServerClose(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.s.execUpstreams["now"], "", false)
+			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.s.execUpstreams["now"].URL, "", false)
 		}()
 
 		<-hit
@@ -869,6 +871,101 @@ func TestWakeAbortsOnServerClose(t *testing.T) {
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("runWake did not abort promptly on Server.Close during attach wait")
+		}
+	})
+}
+
+func TestWakeCapGating(t *testing.T) {
+	t.Parallel()
+
+	t.Run("no_touch_cap_skips_wake_post", func(t *testing.T) {
+		t.Parallel()
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(upstream.Close)
+
+		dir := t.TempDir()
+		s := newSSHTestServer(t, Config{
+			HostKeyPath: filepath.Join(dir, "host_ed25519"),
+			RoomsDir:    filepath.Join(dir, "rooms"),
+			ExecUpstreams: map[string]ExecUpstreamSpec{
+				"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapRelays}},
+			},
+		})
+		_, adminKey := mintSigner(t)
+		room, err := s.Mesh.Store.CreateRoom(adminKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, nodeKey := mintSigner(t)
+		nd, err := s.Mesh.EnrollNode(room.ID, nodeKey, store.EnrollNodeOptions{
+			ExpectedRev: room.Rev,
+			Name:        "sb-notouch",
+			Upstream:    "now",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sentinel := errors.New("offline sentinel")
+		err = s.wakeIfOffline(t.Context(), adminKey, nd.Name, sentinel, "", false)
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("wakeIfOffline without touch cap = %v, want sentinel %v", err, sentinel)
+		}
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("upstream POST hits = %d, want 0", got)
+		}
+		if s.nodeWakeable(nd) {
+			t.Errorf("nodeWakeable = true, want false when touch cap is absent")
+		}
+	})
+
+	t.Run("with_touch_cap_posts_touch", func(t *testing.T) {
+		t.Parallel()
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(upstream.Close)
+
+		dir := t.TempDir()
+		s := newSSHTestServer(t, Config{
+			HostKeyPath: filepath.Join(dir, "host_ed25519"),
+			RoomsDir:    filepath.Join(dir, "rooms"),
+			ExecUpstreams: map[string]ExecUpstreamSpec{
+				"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
+			},
+		})
+		s.wakeTimeout = 100 * time.Millisecond
+		_, adminKey := mintSigner(t)
+		room, err := s.Mesh.Store.CreateRoom(adminKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, nodeKey := mintSigner(t)
+		nd, err := s.Mesh.EnrollNode(room.ID, nodeKey, store.EnrollNodeOptions{
+			ExpectedRev: room.Rev,
+			Name:        "sb-touch",
+			Upstream:    "now",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !s.nodeWakeable(nd) {
+			t.Errorf("nodeWakeable = false, want true when touch cap is present")
+		}
+		sentinel := errors.New("offline sentinel")
+		err = s.wakeIfOffline(t.Context(), adminKey, nd.Name, sentinel, "", false)
+		if err == nil || errors.Is(err, sentinel) || !strings.Contains(err.Error(), "did not wake in time") {
+			t.Fatalf("wakeIfOffline with touch cap = %v, want wake timeout error", err)
+		}
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("upstream POST hits = %d, want 1", got)
 		}
 	})
 }

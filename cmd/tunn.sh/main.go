@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 
@@ -44,7 +46,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 
 		webAddr          = fs.String("web-addr", "", `tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = off)`)
 		appURL           = fs.String("app-url", server.DefaultAppURL, "the mobile app URL pairing links point to")
-		execUpstreamsRaw = fs.String("exec-upstreams", getenv("TUNN_EXEC_UPSTREAMS"), `JSON map of SSH username to HTTP(S) upstream origin, e.g. {"ops":"http://127.0.0.1:8090"} (env: TUNN_EXEC_UPSTREAMS; "" = off)`)
+		execUpstreamsRaw = fs.String("exec-upstreams", getenv("TUNN_EXEC_UPSTREAMS"), `JSON map of SSH username to upstream origin string (shorthand: ticket=true, caps=["touch","relays"]) or object {"url":"...","ticket":bool,"caps":[...]}, e.g. {"ops":"http://127.0.0.1:8090","cmd":{"url":"http://127.0.0.1:8091","ticket":false}} (env: TUNN_EXEC_UPSTREAMS; "" = off)`)
 		relayURL         = fs.String("relay-url", server.DefaultRelayURL, "how the mobile app reaches --web-addr (put in pairing links when not the default)")
 		webOrigins       = fs.String("web-origins", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
 		webIP            = fs.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "X-Real-IP"`)
@@ -314,12 +316,12 @@ func main() {
 	srv.Drain()
 }
 
-func parseExecUpstreams(raw string) (map[string]string, error) {
+func parseExecUpstreams(raw string) (map[string]server.ExecUpstreamSpec, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, nil
 	}
-	var m map[string]string
+	var m map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		return nil, fmt.Errorf("--exec-upstreams: invalid JSON: %w", err)
 	}
@@ -329,7 +331,79 @@ func parseExecUpstreams(raw string) (map[string]string, error) {
 	if len(m) == 0 {
 		return nil, nil
 	}
-	return m, nil
+
+	users := make([]string, 0, len(m))
+	for user := range m {
+		users = append(users, user)
+	}
+	sort.Strings(users)
+
+	out := make(map[string]server.ExecUpstreamSpec, len(m))
+	for _, user := range users {
+		val := bytes.TrimSpace(m[user])
+		if len(val) == 0 {
+			return nil, fmt.Errorf("--exec-upstreams: %q: empty value", user)
+		}
+		switch val[0] {
+		case '"':
+			var u string
+			if err := json.Unmarshal(val, &u); err != nil {
+				return nil, fmt.Errorf("--exec-upstreams: %q: invalid URL string: %w", user, err)
+			}
+			if u == "" {
+				return nil, fmt.Errorf("--exec-upstreams: %q: url is required", user)
+			}
+			out[user] = server.ExecUpstreamSpec{
+				URL:    u,
+				Ticket: true,
+				Caps:   []string{server.ExecCapTouch, server.ExecCapRelays},
+			}
+		case '{':
+			var obj struct {
+				URL    string   `json:"url"`
+				Ticket bool     `json:"ticket"`
+				Caps   []string `json:"caps"`
+			}
+			dec := json.NewDecoder(bytes.NewReader(val))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&obj); err != nil {
+				return nil, fmt.Errorf("--exec-upstreams: %q: %w", user, err)
+			}
+			if err := dec.Decode(&struct{}{}); err != io.EOF {
+				return nil, fmt.Errorf("--exec-upstreams: %q: unexpected trailing data", user)
+			}
+			if obj.URL == "" {
+				return nil, fmt.Errorf("--exec-upstreams: %q: url is required", user)
+			}
+			if len(obj.Caps) == 0 {
+				obj.Caps = nil
+			} else {
+				seen := make(map[string]bool, len(obj.Caps))
+				for _, c := range obj.Caps {
+					switch c {
+					case server.ExecCapTouch, server.ExecCapRelays:
+					default:
+						return nil, fmt.Errorf("--exec-upstreams: %q: unknown cap %q", user, c)
+					}
+					if seen[c] {
+						return nil, fmt.Errorf("--exec-upstreams: %q: duplicate cap %q", user, c)
+					}
+					seen[c] = true
+				}
+				if !obj.Ticket {
+					return nil, fmt.Errorf("--exec-upstreams: %q: caps require ticket: true", user)
+				}
+			}
+			out[user] = server.ExecUpstreamSpec{
+				URL:    obj.URL,
+				Ticket: obj.Ticket,
+				Caps:   obj.Caps,
+			}
+		default:
+			return nil, fmt.Errorf("--exec-upstreams: %q: expected URL string or object", user)
+		}
+	}
+	return out, nil
 }
 
 func splitList(s string) []string {

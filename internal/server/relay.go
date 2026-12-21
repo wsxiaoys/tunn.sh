@@ -155,20 +155,22 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 	if mesh.RelayTokenCap(t.RelayTokenMax(), req.RelayTokenMax) >= relayTokenLen &&
 		len(s.execUpstreams) > 0 && s.execClient != nil {
 		if nodeName, err := mesh.ParseTarget(hostB); err == nil {
-			extTimeout := externalRelayTimeout
-			mergeWindow = relayMergeWindow
-			sigTimeout = relayTimeout
-			baseCtx := ctx
-			if baseCtx == nil {
-				baseCtx = context.Background()
+			if upstreamName, upstream, ok := s.relayUpstreamForNode(caller, nodeName); ok {
+				extTimeout := externalRelayTimeout
+				mergeWindow = relayMergeWindow
+				sigTimeout = relayTimeout
+				baseCtx := ctx
+				if baseCtx == nil {
+					baseCtx = context.Background()
+				}
+				extCtx, extCancel = context.WithTimeout(baseCtx, extTimeout)
+				defer extCancel()
+				start = time.Now()
+				extCh = make(chan []externalRelay, 1)
+				go func() {
+					extCh <- s.queryExternalRelaysTimeout(extCtx, upstreamName, upstream, t.Room(), nodeName, extTimeout)
+				}()
 			}
-			extCtx, extCancel = context.WithTimeout(baseCtx, extTimeout)
-			defer extCancel()
-			start = time.Now()
-			extCh = make(chan []externalRelay, 1)
-			go func() {
-				extCh <- s.queryExternalRelaysTimeout(extCtx, caller, t.Room(), nodeName, extTimeout)
-			}()
 		}
 	}
 
@@ -214,20 +216,27 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 	return link.RelayResp{OK: true, Relays: offers}
 }
 
-func (s *Server) queryExternalRelaysTimeout(ctx context.Context, callerKey, roomID, nodeName string, timeout time.Duration) []externalRelay {
+func (s *Server) relayUpstreamForNode(callerKey, nodeName string) (string, *ExecUpstream, bool) {
 	if len(s.execUpstreams) == 0 || s.execClient == nil {
-		return nil
+		return "", nil, false
 	}
 	res, ok, err := s.Mesh.Store.Lookup(callerKey)
 	if err != nil || !ok {
-		return nil
+		return "", nil, false
 	}
 	nd, ok := res.Room.Node(nodeName)
 	if !ok || nd.Upstream == "" {
-		return nil
+		return "", nil, false
 	}
-	upstreamURL, ok := s.execUpstreams[nd.Upstream]
-	if !ok {
+	upstream, ok := s.execUpstreams[nd.Upstream]
+	if !ok || !upstream.hasCap(ExecCapRelays) {
+		return "", nil, false
+	}
+	return nd.Upstream, upstream, true
+}
+
+func (s *Server) queryExternalRelaysTimeout(ctx context.Context, upstreamName string, upstream *ExecUpstream, roomID, nodeName string, timeout time.Duration) []externalRelay {
+	if upstream == nil || !upstream.hasCap(ExecCapRelays) || s.execClient == nil {
 		return nil
 	}
 	if ctx == nil {
@@ -236,42 +245,42 @@ func (s *Server) queryExternalRelaysTimeout(ctx context.Context, callerKey, room
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	req, err := s.buildExecRequest(reqCtx, upstreamURL, execRequest{
-		User:   nd.Upstream,
+	req, err := s.buildExecRequest(reqCtx, upstream.URL, execRequest{
+		User:   upstreamName,
 		RoomID: roomID,
 		Args:   []string{"relays", nodeName},
 	}, "")
 	if err != nil {
-		slog.Debug("external relays request build failed", "upstream", nd.Upstream, "room", roomID, "node", nodeName, "err", err)
+		slog.Debug("external relays request build failed", "upstream", upstreamName, "room", roomID, "node", nodeName, "err", err)
 		return nil
 	}
 
 	resp, err := s.execClient.Do(req)
 	if err != nil {
-		slog.Debug("external relays request failed", "upstream", nd.Upstream, "room", roomID, "node", nodeName, "err", err)
+		slog.Debug("external relays request failed", "upstream", upstreamName, "room", roomID, "node", nodeName, "err", err)
 		return nil
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, externalRelayMaxBody))
-		slog.Debug("external relays non-200 response", "upstream", nd.Upstream, "room", roomID, "node", nodeName, "status", resp.StatusCode)
+		slog.Debug("external relays non-200 response", "upstream", upstreamName, "room", roomID, "node", nodeName, "status", resp.StatusCode)
 		return nil
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, externalRelayMaxBody+1))
 	if err != nil {
-		slog.Debug("external relays body read failed", "upstream", nd.Upstream, "room", roomID, "node", nodeName, "err", err)
+		slog.Debug("external relays body read failed", "upstream", upstreamName, "room", roomID, "node", nodeName, "err", err)
 		return nil
 	}
 	if len(body) > externalRelayMaxBody {
-		slog.Debug("external relays body exceeded limit", "upstream", nd.Upstream, "room", roomID, "node", nodeName)
+		slog.Debug("external relays body exceeded limit", "upstream", upstreamName, "room", roomID, "node", nodeName)
 		return nil
 	}
 
 	var parsed externalRelaysResp
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		slog.Debug("external relays malformed json", "upstream", nd.Upstream, "room", roomID, "node", nodeName, "err", err)
+		slog.Debug("external relays malformed json", "upstream", upstreamName, "room", roomID, "node", nodeName, "err", err)
 		return nil
 	}
 
