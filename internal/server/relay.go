@@ -46,7 +46,7 @@ var relayTimeout = 5 * time.Second
 var relayMergeWindow = 80 * time.Millisecond
 
 // externalRelayTimeout bounds the upstream POST /v1/exec ["relays", <node>]
-// query for external CN2 relays. It is a variable so a test can shorten it.
+// query for external relays. It is a variable so a test can shorten it.
 var externalRelayTimeout = 1 * time.Second
 
 // externalRelayMaxBody caps the response body read from an exec upstream's
@@ -194,7 +194,11 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 		} else {
 			select {
 			case extRelays = <-extCh:
-			case <-extCtx.Done():
+			default:
+				select {
+				case extRelays = <-extCh:
+				case <-extCtx.Done():
+				}
 			}
 		}
 		if len(extRelays) > 0 {
@@ -208,10 +212,6 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 	}
 	s.metrics.IncSignal("peer_relay_arm", "ok")
 	return link.RelayResp{OK: true, Relays: offers}
-}
-
-func (s *Server) queryExternalRelays(ctx context.Context, callerKey, roomID, nodeName string) []externalRelay {
-	return s.queryExternalRelaysTimeout(ctx, callerKey, roomID, nodeName, externalRelayTimeout)
 }
 
 func (s *Server) queryExternalRelaysTimeout(ctx context.Context, callerKey, roomID, nodeName string, timeout time.Duration) []externalRelay {

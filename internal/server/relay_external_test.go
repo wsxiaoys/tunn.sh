@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -112,7 +113,7 @@ func TestRelayExternalOfferAndTargetSignal(t *testing.T) {
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"relays":[{"name":"cn2-tokyo","host":"203.0.113.9","port":7777}]}`)
+		_, _ = io.WriteString(w, `{"relays":[{"name":"relay-a","host":"203.0.113.9","port":7777}]}`)
 	}))
 	t.Cleanup(upstream.Close)
 
@@ -148,8 +149,8 @@ func TestRelayExternalOfferAndTargetSignal(t *testing.T) {
 		t.Fatalf("RelayResp = %+v, want 1 external offer", resp)
 	}
 	offer := resp.Relays[0]
-	if offer.Name != "cn2-tokyo" {
-		t.Fatalf("offer.Name = %q, want cn2-tokyo", offer.Name)
+	if offer.Name != "relay-a" {
+		t.Fatalf("offer.Name = %q, want relay-a", offer.Name)
 	}
 	if len(offer.Candidates) != 1 || offer.Candidates[0] != (link.Candidate{Type: "host", Host: "203.0.113.9", Port: 7777}) {
 		t.Fatalf("offer.Candidates = %+v, want [{host 203.0.113.9 7777}]", offer.Candidates)
@@ -199,7 +200,7 @@ func TestRelayExternalCapabilityGate(t *testing.T) {
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"relays":[{"name":"cn2-tokyo","host":"203.0.113.9","port":7777}]}`)
+			_, _ = io.WriteString(w, `{"relays":[{"name":"relay-a","host":"203.0.113.9","port":7777}]}`)
 		}))
 		t.Cleanup(upstream.Close)
 
@@ -223,7 +224,7 @@ func TestRelayExternalCapabilityGate(t *testing.T) {
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"relays":[{"name":"cn2-tokyo","host":"203.0.113.9","port":7777}]}`)
+			_, _ = io.WriteString(w, `{"relays":[{"name":"relay-a","host":"203.0.113.9","port":7777}]}`)
 		}))
 		t.Cleanup(upstream.Close)
 
@@ -249,14 +250,14 @@ func TestRelayExternalOwningUpstreamOnly(t *testing.T) {
 	rigUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rigHits.Add(1)
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"relays":[{"name":"cn2-hk","host":"203.0.113.10","port":7778}]}`)
+		_, _ = io.WriteString(w, `{"relays":[{"name":"relay-b","host":"203.0.113.10","port":7778}]}`)
 	}))
 	t.Cleanup(rigUpstream.Close)
 
 	otherUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		otherHits.Add(1)
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"relays":[{"name":"cn2-other","host":"203.0.113.11","port":7779}]}`)
+		_, _ = io.WriteString(w, `{"relays":[{"name":"relay-other","host":"203.0.113.11","port":7779}]}`)
 	}))
 	t.Cleanup(otherUpstream.Close)
 
@@ -269,8 +270,8 @@ func TestRelayExternalOwningUpstreamOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("relaySignal: %v", err)
 	}
-	if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "cn2-hk" {
-		t.Fatalf("RelayResp = %+v, want cn2-hk from rig", resp)
+	if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "relay-b" {
+		t.Fatalf("RelayResp = %+v, want relay-b from rig", resp)
 	}
 	if rigHits.Load() != 1 || otherHits.Load() != 0 {
 		t.Fatalf("hits = (rig=%d, other=%d), want (1, 0)", rigHits.Load(), otherHits.Load())
@@ -289,6 +290,7 @@ func TestRelayExternalErrorsAndValidation(t *testing.T) {
 		{"status_404", http.StatusNotFound, `not found`},
 		{"status_501", http.StatusNotImplemented, `not implemented`},
 		{"malformed_json", http.StatusOK, `{not-json`},
+		{"body_over_limit", http.StatusOK, `{"relays":[{"name":"relay-big","host":"203.0.113.9","port":7777}],"pad":"` + strings.Repeat("a", externalRelayMaxBody+1024) + `"}`},
 		{"invalid_entries", http.StatusOK, `{"relays":[
 			{"name":"","host":"203.0.113.9","port":7777},
 			{"name":"bad-space","host":"203.0.113.9 bad","port":7777},
@@ -343,7 +345,7 @@ func TestRelayExternalErrorsAndValidation(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, `{"relays":[
 				{"name":"bad","host":"http://bad","port":7777},
-				{"name":"cn2-hostname","host":"cn2-tokyo.example.com","port":7777}
+				{"name":"relay-hostname","host":"relay-a.example.com","port":7777}
 			]}`)
 		}))
 		t.Cleanup(upstream.Close)
@@ -353,8 +355,8 @@ func TestRelayExternalErrorsAndValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("relaySignal: %v", err)
 		}
-		if !resp.OK || len(resp.Relays) != 2 || resp.Relays[0].Name != "inroom-relay" || resp.Relays[1].Name != "cn2-hostname" {
-			t.Fatalf("RelayResp = %+v, want [inroom-relay, cn2-hostname]", resp)
+		if !resp.OK || len(resp.Relays) != 2 || resp.Relays[0].Name != "inroom-relay" || resp.Relays[1].Name != "relay-hostname" {
+			t.Fatalf("RelayResp = %+v, want [inroom-relay, relay-hostname]", resp)
 		}
 	})
 }
@@ -381,7 +383,7 @@ func TestRelayExternalTiming(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"relays":[{"name":"cn2-slow","host":"203.0.113.9","port":7777}]}`)
+			_, _ = io.WriteString(w, `{"relays":[{"name":"relay-slow","host":"203.0.113.9","port":7777}]}`)
 		}))
 		t.Cleanup(func() {
 			close(done)
@@ -437,6 +439,56 @@ func TestRelayExternalTiming(t *testing.T) {
 		}
 		if elapsed >= 500*time.Millisecond {
 			t.Fatalf("relaySignal took %v, want bounded by externalRelayTimeout (80ms)", elapsed)
+		}
+	})
+
+	t.Run("silent_inroom_does_not_drop_completed_external_offer", func(t *testing.T) {
+		oldTimeout := relayTimeout
+		oldExt := externalRelayTimeout
+		oldMerge := relayMergeWindow
+		relayTimeout = 120 * time.Millisecond
+		externalRelayTimeout = 40 * time.Millisecond
+		relayMergeWindow = 20 * time.Millisecond
+		defer func() {
+			relayTimeout = oldTimeout
+			externalRelayTimeout = oldExt
+			relayMergeWindow = oldMerge
+		}()
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"relays":[{"name":"relay-b","host":"203.0.113.10","port":7778}]}`)
+		}))
+		t.Cleanup(upstream.Close)
+
+		f, _ := newExternalRelayFixture(t, map[string]string{"rig": upstream.URL}, "rig", capRelayHello(40001), false)
+		relayKey := testKey(t)
+		if _, err := f.s.Mesh.AddNode(f.roomID, relayKey, "inroom-silent"); err != nil {
+			t.Fatal(err)
+		}
+		sessR, _ := connectNodeTunnel(t, f.s, relayKey, capRelayHello(40002))
+		serveRelayNodeHook(sessR, nil, func(link.RelayControl) relayNodeAck {
+			return relayAckSilent
+		})
+		waitFor(t, "both nodes online", func() bool { return len(f.s.Mesh.Online(f.roomID)) == 2 })
+
+		wantCand := link.Candidate{Type: "host", Host: "203.0.113.10", Port: 7778}
+		for i := 0; i < 30; i++ {
+			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+			if err != nil {
+				t.Fatalf("iter %d: relaySignal: %v", i, err)
+			}
+			if !resp.OK || len(resp.Relays) != 1 {
+				t.Fatalf("iter %d: RelayResp = %+v, want OK=true with 1 external offer", i, resp)
+			}
+			offer := resp.Relays[0]
+			if offer.Name != "relay-b" {
+				t.Fatalf("iter %d: offer.Name = %q, want relay-b", i, offer.Name)
+			}
+			if len(offer.Candidates) != 1 || offer.Candidates[0] != wantCand {
+				t.Fatalf("iter %d: offer.Candidates = %+v, want [%+v]", i, offer.Candidates, wantCand)
+			}
 		}
 	})
 }
