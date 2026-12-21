@@ -123,9 +123,10 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 		Cache:           c.cache,
 		Log:             logOut,
 		Nodes:           nodes,
-		Dialer:          &clientNodeDialer{c: c},
-		ExitDial:        c.DialExit,
-		NoAuth:          true,
+		Dialer:            &clientNodeDialer{c: c},
+		ExitDial:          c.DialExit,
+		ExitPeerRelayDial: c.DialExitPeerRelay,
+		NoAuth:            true,
 	})
 	if err != nil {
 		return nil, err

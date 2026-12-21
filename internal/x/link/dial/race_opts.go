@@ -33,6 +33,14 @@ type raceOpts struct {
 	// AddrPort. Used when probing alternate direct candidates during direct
 	// path degradation so we do not re-dial the already-degraded remote.
 	skipDirectAddr netip.AddrPort
+	// skipDirectIP, when valid, excludes all direct candidates (static LAN,
+	// wanDirect, wanPunch, and dynamic prflx) matching this unmapped IP
+	// address regardless of port.
+	skipDirectIP netip.Addr
+	// peerRelayOnly skips all direct candidates (LAN, WANDirect, WANPunch, and
+	// dynamic prflx) and runs the peer-relay stage immediately without waiting
+	// for headStart or wanWindow.
+	peerRelayOnly bool
 	// deferRoute, set only by the resume redial (raceRedial), parks the settled
 	// winner's Config.OnRoute publication until the transport is actually
 	// attached: the redial's winner is only a candidate while the link is down,

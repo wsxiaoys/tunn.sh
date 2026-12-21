@@ -126,11 +126,12 @@ type Client struct {
 	nodes         []Node
 
 	// Unexported test seams; production defaults are wired in Open.
-	roomInfoFn  func(ctx context.Context, cfg relayssh.RelayClientConfig) ([]byte, string, error)
-	roomWatchFn func(ctx context.Context, cfg relayssh.RelayClientConfig, onLine func([]byte)) error
-	nodeDialer  exitdial.NodeDialer
-	dialExitFn  func(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
-	nowFn       func() time.Time
+	roomInfoFn          func(ctx context.Context, cfg relayssh.RelayClientConfig) ([]byte, string, error)
+	roomWatchFn         func(ctx context.Context, cfg relayssh.RelayClientConfig, onLine func([]byte)) error
+	nodeDialer          exitdial.NodeDialer
+	dialExitFn          func(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
+	dialExitPeerRelayFn func(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
+	nowFn               func() time.Time
 }
 
 // Open validates cfg without performing network I/O and returns a new Client
@@ -293,6 +294,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	c.dialer = dialer
 	c.nodeDialer = dialer
 	c.dialExitFn = dialer.DialExit
+	c.dialExitPeerRelayFn = dialer.DialExitPeerRelay
 	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{
 		Dialer: dialer,
 	})
@@ -400,6 +402,28 @@ func (c *Client) DialExit(ctx context.Context, node exit.ExitNode) (exit.DialRes
 	defer stop()
 	defer cancel()
 	return dialExitFn(dialCtx, node)
+}
+
+// DialExitPeerRelay establishes a peer-relay-only QUIC exit session to node
+// using this client's scoped dialer and relay pool.
+func (c *Client) DialExitPeerRelay(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
+	c.mu.RLock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.RUnlock()
+		return exit.DialResult{}, ErrClosed
+	}
+	if !c.paired {
+		c.mu.RUnlock()
+		return exit.DialResult{}, ErrNotPaired
+	}
+	dialFn := c.dialExitPeerRelayFn
+	c.mu.RUnlock()
+
+	dialCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+	defer cancel()
+	return dialFn(dialCtx, node)
 }
 
 // HTTPClient returns an *http.Client whose transport dials ".tunn" targets
@@ -617,6 +641,7 @@ func (c *Client) applyRoomInfo(ctx context.Context, gen uint64, payload roomInfo
 			c.dialer = d
 			c.nodeDialer = d
 			c.dialExitFn = d.DialExit
+			c.dialExitPeerRelayFn = d.DialExitPeerRelay
 			oldNodePool = c.nodePool
 			c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: d})
 

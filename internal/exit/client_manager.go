@@ -15,6 +15,16 @@ import (
 // reaped, matching webproxy.Config.IdleTimeout.
 const DefaultIdleTimeout = 15 * time.Minute
 
+// DefaultPeerRelayRTTThreshold is the minimum direct-wan RTT that triggers a
+// background external peer-relay probe when ClientConfig.PeerRelayDial is set.
+const DefaultPeerRelayRTTThreshold = 160 * time.Millisecond
+
+// DefaultPeerRelayProbeTimeout bounds a single background external peer-relay
+// probe launched after a high-RTT direct-wan dial.
+const DefaultPeerRelayProbeTimeout = 10 * time.Second
+
+const peerRelayMinRTTGain = 30 * time.Millisecond
+
 // Status describes the current state of an exit.Client transport.
 type Status string
 
@@ -22,6 +32,7 @@ const (
 	StatusIdle       Status = "idle"
 	StatusDirect     Status = "direct"
 	StatusDirectWAN  Status = "direct-wan"
+	StatusPeerRelay  Status = "peer-relay"
 	StatusUDPBlocked Status = "UDP blocked"
 )
 
@@ -34,6 +45,8 @@ func StatusFromPathKind(kind string) Status {
 		return StatusDirect
 	case string(StatusDirectWAN):
 		return StatusDirectWAN
+	case string(StatusPeerRelay):
+		return StatusPeerRelay
 	case string(StatusUDPBlocked):
 		return StatusUDPBlocked
 	default:
@@ -84,6 +97,7 @@ type DialResult struct {
 	Session  ExitSession
 	PathKind string
 	RemoteIP netip.Addr
+	RTT      time.Duration
 }
 
 // DialFunc establishes an authenticated exit session to node.
@@ -100,6 +114,16 @@ type ClientState struct {
 type ClientConfig struct {
 	// Dial establishes an exit session for the selected node. Required.
 	Dial DialFunc
+	// PeerRelayDial optionally establishes a peer-relay-only exit session for
+	// background high-RTT fallback when a direct-wan dial lands with RTT >=
+	// PeerRelayRTTThreshold. Nil disables background peer-relay probing.
+	PeerRelayDial DialFunc
+	// PeerRelayRTTThreshold is the minimum direct-wan RTT that triggers a
+	// background peer-relay probe. Defaults to DefaultPeerRelayRTTThreshold (160ms).
+	PeerRelayRTTThreshold time.Duration
+	// PeerRelayProbeTimeout bounds a background peer-relay probe. Defaults to
+	// DefaultPeerRelayProbeTimeout (10s).
+	PeerRelayProbeTimeout time.Duration
 	// IdleTimeout bounds how long an idle transport is kept before reaping.
 	// Defaults to DefaultIdleTimeout (15m).
 	IdleTimeout time.Duration
@@ -111,27 +135,37 @@ type ClientConfig struct {
 	Log io.Writer
 }
 
+type managedSession struct {
+	sess     ExitSession
+	active   int
+	retiring bool
+}
+
 // Client manages the lifecycle of the active exit node transport:
 // connect-on-select reachability verification, live connection reuse,
 // 15-minute idle reaping, lazy re-dial on subsequent traffic, and lock-safe
 // target swapping without closing any local proxy listener.
 type Client struct {
-	dialFn       DialFunc
-	now          func() time.Time
-	logw         io.Writer
-	reapInterval time.Duration
+	dialFn                DialFunc
+	peerRelayDialFn       DialFunc
+	peerRelayRTTThreshold time.Duration
+	peerRelayProbeTimeout time.Duration
+	now                   func() time.Time
+	logw                  io.Writer
+	reapInterval          time.Duration
 
-	mu            sync.Mutex
-	closed        bool
-	idleTimeout   time.Duration
-	gen           uint64
-	node          ExitNode
-	sess          ExitSession
-	remoteIP      netip.Addr
-	status        Status
-	lastErr       error
-	lastActive    time.Time
-	activeStreams int
+	mu          sync.Mutex
+	closed      bool
+	idleTimeout time.Duration
+	gen         uint64
+	node        ExitNode
+	sess        *managedSession
+	retiring    map[*managedSession]struct{}
+	probeCancel context.CancelFunc
+	remoteIP    netip.Addr
+	status      Status
+	lastErr     error
+	lastActive  time.Time
 
 	dialWait chan struct{}
 
@@ -145,6 +179,14 @@ func NewClient(cfg ClientConfig) *Client {
 	if idle <= 0 {
 		idle = DefaultIdleTimeout
 	}
+	rttThreshold := cfg.PeerRelayRTTThreshold
+	if rttThreshold <= 0 {
+		rttThreshold = DefaultPeerRelayRTTThreshold
+	}
+	probeTimeout := cfg.PeerRelayProbeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = DefaultPeerRelayProbeTimeout
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -154,12 +196,15 @@ func NewClient(cfg ClientConfig) *Client {
 		logw = io.Discard
 	}
 	return &Client{
-		dialFn:       cfg.Dial,
-		now:          nowFn,
-		logw:         logw,
-		idleTimeout:  idle,
-		reapInterval: cfg.ReapInterval,
-		status:       StatusIdle,
+		dialFn:                cfg.Dial,
+		peerRelayDialFn:       cfg.PeerRelayDial,
+		peerRelayRTTThreshold: rttThreshold,
+		peerRelayProbeTimeout: probeTimeout,
+		now:                   nowFn,
+		logw:                  logw,
+		idleTimeout:           idle,
+		reapInterval:          cfg.ReapInterval,
+		status:                StatusIdle,
 	}
 }
 
@@ -239,7 +284,11 @@ func (c *Client) RemoteIP() netip.Addr {
 		c.mu.Unlock()
 		return netip.Addr{}
 	}
-	sess := c.sess
+	ms := c.sess
+	var sess ExitSession
+	if ms != nil {
+		sess = ms.sess
+	}
 	cached := c.remoteIP
 	c.mu.Unlock()
 
@@ -247,7 +296,7 @@ func (c *Client) RemoteIP() netip.Addr {
 		if p, ok := sess.(remoteIPProvider); ok {
 			if live := normalizeRemoteIP(p.RemoteIP()); live.IsValid() {
 				c.mu.Lock()
-				if !c.closed && c.sess == sess {
+				if !c.closed && c.sess == ms {
 					c.remoteIP = live
 				}
 				c.mu.Unlock()
@@ -291,6 +340,44 @@ func (c *Client) SelectOrClear(ctx context.Context, node ExitNode) (Status, erro
 	return c.selectNode(ctx, node, true)
 }
 
+func (c *Client) cancelProbeLocked() {
+	if c.probeCancel != nil {
+		c.probeCancel()
+		c.probeCancel = nil
+	}
+}
+
+func (c *Client) takeAllSessionsLocked() []ExitSession {
+	c.cancelProbeLocked()
+	var out []ExitSession
+	if c.sess != nil {
+		if c.sess.sess != nil {
+			out = append(out, c.sess.sess)
+		}
+		c.sess = nil
+	}
+	for ms := range c.retiring {
+		delete(c.retiring, ms)
+		if ms != nil && ms.sess != nil {
+			out = append(out, ms.sess)
+		}
+	}
+	return out
+}
+
+func closeSessions(sessions []ExitSession) error {
+	var firstErr error
+	for _, s := range sessions {
+		if s == nil {
+			continue
+		}
+		if err := s.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool) (Status, error) {
 	if node.Name == "" {
 		c.Clear()
@@ -311,9 +398,7 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 		c.remoteIP = netip.Addr{}
 	}
 	c.node = node
-	oldSess := c.sess
-	c.sess = nil
-	c.activeStreams = 0
+	toClose := c.takeAllSessionsLocked()
 	c.status = StatusIdle
 	c.lastErr = nil
 
@@ -321,9 +406,7 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 	c.dialWait = waitCh
 	c.mu.Unlock()
 
-	if oldSess != nil {
-		_ = oldSess.Close()
-	}
+	_ = closeSessions(toClose)
 
 	c.logf("exit: select node=%s", node.Name)
 	res, err := c.dialFn(ctx, node)
@@ -350,7 +433,7 @@ type dialCommitOpts struct {
 }
 
 type dialCommitResult struct {
-	sess  ExitSession
+	ms    *managedSession
 	st    Status
 	stale bool
 	err   error
@@ -400,23 +483,112 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 		return dialCommitResult{st: st, err: dialErr}
 	}
 
-	c.sess = res.Session
+	ms := &managedSession{sess: res.Session}
+	if opts.claimStream {
+		ms.active = 1
+	}
+	c.sess = ms
 	if !opts.preserveRemoteIP || dialRemoteIP.IsValid() {
 		c.remoteIP = dialRemoteIP
 	}
 	c.status = StatusFromPathKind(res.PathKind)
 	c.lastActive = c.now()
 	c.lastErr = nil
-	if opts.claimStream {
-		c.activeStreams++
-	}
 	c.ensureReaperLocked()
-	sess := c.sess
 	st := c.status
 	remoteIP := c.remoteIP
+
+	var (
+		probeCtx    context.Context
+		probeCancel context.CancelFunc
+	)
+	if st == StatusDirectWAN && c.peerRelayDialFn != nil && res.RTT >= c.peerRelayRTTThreshold {
+		c.cancelProbeLocked()
+		probeCtx, probeCancel = context.WithTimeout(context.Background(), c.peerRelayProbeTimeout)
+		c.probeCancel = probeCancel
+	}
 	c.mu.Unlock()
+
+	if probeCtx != nil {
+		go c.probePeerRelay(probeCtx, probeCancel, opts.node, opts.myGen, ms, res.RTT)
+	}
+
 	c.logf("exit: %s node=%s path=%s remote=%s", opts.logDone, opts.node.Name, st, formatRemoteIP(remoteIP))
-	return dialCommitResult{sess: sess, st: st}
+	return dialCommitResult{ms: ms, st: st}
+}
+
+func (c *Client) probePeerRelay(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	node ExitNode,
+	myGen uint64,
+	directMS *managedSession,
+	directRTT time.Duration,
+) {
+	defer cancel()
+	prRes, prErr := c.peerRelayDialFn(ctx, node)
+	if prErr != nil || prRes.Session == nil {
+		if prRes.Session != nil {
+			_ = prRes.Session.Close()
+		}
+		return
+	}
+	prStatus := StatusFromPathKind(prRes.PathKind)
+	if prStatus != StatusPeerRelay ||
+		prRes.RTT <= 0 ||
+		directRTT-prRes.RTT < peerRelayMinRTTGain ||
+		prRes.RTT > directRTT*3/4 {
+		_ = prRes.Session.Close()
+		return
+	}
+	prRemoteIP := resolveDialRemoteIP(prRes)
+	c.swapSession(myGen, directMS, prRes.Session, prStatus, prRemoteIP, prRes.RTT, directRTT)
+}
+
+func (c *Client) swapSession(
+	myGen uint64,
+	expectedOld *managedSession,
+	newSess ExitSession,
+	newStatus Status,
+	newRemoteIP netip.Addr,
+	newRTT time.Duration,
+	oldRTT time.Duration,
+) {
+	var closeOld ExitSession
+	c.mu.Lock()
+	if c.closed || c.gen != myGen || c.sess != expectedOld {
+		c.mu.Unlock()
+		_ = newSess.Close()
+		return
+	}
+	c.probeCancel = nil
+	oldMS := c.sess
+	c.sess = &managedSession{sess: newSess}
+	c.status = newStatus
+	if newRemoteIP.IsValid() {
+		c.remoteIP = newRemoteIP
+	}
+	c.lastActive = c.now()
+	nodeName := c.node.Name
+	remoteIP := c.remoteIP
+	if oldMS != nil {
+		oldMS.retiring = true
+		if oldMS.active == 0 {
+			closeOld = oldMS.sess
+		} else {
+			if c.retiring == nil {
+				c.retiring = make(map[*managedSession]struct{})
+			}
+			c.retiring[oldMS] = struct{}{}
+		}
+	}
+	c.mu.Unlock()
+
+	if closeOld != nil {
+		_ = closeOld.Close()
+	}
+	c.logf("exit: switched node=%s path=%s remote=%s rtt=%s (was %s)",
+		nodeName, newStatus, formatRemoteIP(remoteIP), newRTT.Round(time.Millisecond), oldRTT.Round(time.Millisecond))
 }
 
 // Clear clears the exit node selection, closes any active transport, and resets
@@ -440,10 +612,8 @@ func (c *Client) clear(onlyIf *ExitNode) {
 	c.gen++
 	prevNode := c.node.Name
 	c.node = ExitNode{}
-	oldSess := c.sess
-	c.sess = nil
+	toClose := c.takeAllSessionsLocked()
 	c.remoteIP = netip.Addr{}
-	c.activeStreams = 0
 	c.status = StatusIdle
 	c.lastErr = nil
 	c.mu.Unlock()
@@ -451,9 +621,7 @@ func (c *Client) clear(onlyIf *ExitNode) {
 	if prevNode != "" {
 		c.logf("exit: cleared node=%s", prevNode)
 	}
-	if oldSess != nil {
-		_ = oldSess.Close()
-	}
+	_ = closeSessions(toClose)
 }
 
 // Reset closes any active exit transport while keeping the currently selected
@@ -468,40 +636,39 @@ func (c *Client) Reset() {
 	}
 	c.gen++
 	nodeName := c.node.Name
-	oldSess := c.sess
-	c.sess = nil
-	c.activeStreams = 0
+	hadSess := c.sess != nil
+	toClose := c.takeAllSessionsLocked()
 	c.status = StatusIdle
 	c.lastErr = nil
 	c.mu.Unlock()
 
-	if oldSess != nil {
+	if hadSess {
 		c.logf("exit: reset transport node=%s", nodeName)
-		_ = oldSess.Close()
 	}
+	_ = closeSessions(toClose)
 }
 
 // DialTCP opens an outbound TCP stream through the currently selected exit node.
 // If the transport was reaped due to idleness (or not yet connected), DialTCP
 // lazily re-dials the selected node. Returns ErrNoExitNode when no node is selected.
 func (c *Client) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
-	sess, myGen, err := c.acquireSession(ctx)
+	ms, myGen, err := c.acquireSession(ctx)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := sess.DialTCP(ctx, host, port)
+	conn, err := ms.sess.DialTCP(ctx, host, port)
 	if err != nil {
 		if isSessionFatalError(err) {
-			c.evictSession(myGen, sess, err)
+			c.evictSession(myGen, ms, err)
 		} else {
-			c.releaseStreamNoTouch(myGen)
+			c.releaseStreamNoTouch(ms)
 		}
 		return nil, err
 	}
 	return &trackedConn{
 		Conn: conn,
 		onClose: func() {
-			c.releaseStream(myGen)
+			c.releaseStream(ms)
 		},
 	}, nil
 }
@@ -511,28 +678,28 @@ func (c *Client) DialTCP(ctx context.Context, host string, port uint16) (net.Con
 // OpenUDP lazily re-dials the selected node. Returns ErrNoExitNode when no
 // node is selected.
 func (c *Client) OpenUDP(ctx context.Context) (ExitUDPSession, error) {
-	sess, myGen, err := c.acquireSession(ctx)
+	ms, myGen, err := c.acquireSession(ctx)
 	if err != nil {
 		return nil, err
 	}
-	u, err := sess.OpenUDPSession()
+	u, err := ms.sess.OpenUDPSession()
 	if err != nil {
 		if isSessionFatalError(err) {
-			c.evictSession(myGen, sess, err)
+			c.evictSession(myGen, ms, err)
 		} else {
-			c.releaseStreamNoTouch(myGen)
+			c.releaseStreamNoTouch(ms)
 		}
 		return nil, err
 	}
 	return &trackedUDPSession{
 		ExitUDPSession: u,
 		onClose: func() {
-			c.releaseStream(myGen)
+			c.releaseStream(ms)
 		},
 	}, nil
 }
 
-func (c *Client) acquireSession(ctx context.Context) (ExitSession, uint64, error) {
+func (c *Client) acquireSession(ctx context.Context) (*managedSession, uint64, error) {
 	for {
 		c.mu.Lock()
 		if c.closed {
@@ -544,12 +711,12 @@ func (c *Client) acquireSession(ctx context.Context) (ExitSession, uint64, error
 			return nil, 0, ErrNoExitNode
 		}
 		if c.sess != nil {
-			sess := c.sess
+			ms := c.sess
 			myGen := c.gen
-			c.activeStreams++
+			ms.active++
 			c.lastActive = c.now()
 			c.mu.Unlock()
-			return sess, myGen, nil
+			return ms, myGen, nil
 		}
 		if c.dialWait != nil {
 			waitCh := c.dialWait
@@ -591,48 +758,69 @@ func (c *Client) acquireSession(ctx context.Context) (ExitSession, uint64, error
 		if out.err != nil {
 			return nil, 0, out.err
 		}
-		return out.sess, myGen, nil
+		return out.ms, myGen, nil
 	}
 }
 
-func (c *Client) releaseStream(gen uint64) {
+func (c *Client) releaseStream(ms *managedSession) {
+	c.releaseStreamLocked(ms, true)
+}
+
+func (c *Client) releaseStreamNoTouch(ms *managedSession) {
+	c.releaseStreamLocked(ms, false)
+}
+
+func (c *Client) releaseStreamLocked(ms *managedSession, touch bool) {
+	var toClose ExitSession
 	c.mu.Lock()
-	if c.gen == gen {
-		if c.activeStreams > 0 {
-			c.activeStreams--
+	if ms != nil {
+		if ms.active > 0 {
+			ms.active--
 		}
-		c.lastActive = c.now()
+		if c.sess == ms {
+			if touch {
+				c.lastActive = c.now()
+			}
+		} else if _, ok := c.retiring[ms]; ok && ms.active == 0 {
+			delete(c.retiring, ms)
+			toClose = ms.sess
+		}
 	}
 	c.mu.Unlock()
-}
-
-func (c *Client) releaseStreamNoTouch(gen uint64) {
-	c.mu.Lock()
-	if c.gen == gen && c.activeStreams > 0 {
-		c.activeStreams--
+	if toClose != nil {
+		_ = toClose.Close()
 	}
-	c.mu.Unlock()
 }
 
-func (c *Client) evictSession(gen uint64, sess ExitSession, err error) {
+func (c *Client) evictSession(gen uint64, ms *managedSession, err error) {
 	var oldSess ExitSession
 	var nodeName string
+	var evicted bool
 	c.mu.Lock()
-	if c.gen == gen && c.sess == sess {
+	if c.gen == gen && c.sess == ms {
 		c.gen++
+		c.cancelProbeLocked()
 		nodeName = c.node.Name
-		oldSess = c.sess
+		oldSess = ms.sess
 		c.sess = nil
-		c.activeStreams = 0
 		c.status = StatusIdle
 		c.lastErr = err
-	} else if c.gen == gen && c.activeStreams > 0 {
-		c.activeStreams--
+		evicted = true
+	} else if ms != nil {
+		if ms.active > 0 {
+			ms.active--
+		}
+		if _, ok := c.retiring[ms]; ok && ms.active == 0 {
+			delete(c.retiring, ms)
+			oldSess = ms.sess
+		}
 	}
 	c.mu.Unlock()
 
 	if oldSess != nil {
-		c.logf("exit: session evicted node=%s err=%v", nodeName, err)
+		if evicted {
+			c.logf("exit: session evicted node=%s err=%v", nodeName, err)
+		}
 		_ = oldSess.Close()
 	}
 }
@@ -699,7 +887,7 @@ func (c *Client) reapLoop(stopCh <-chan struct{}, doneCh chan<- struct{}, interv
 
 func (c *Client) reapOnce() {
 	c.mu.Lock()
-	if c.closed || c.sess == nil || c.activeStreams > 0 {
+	if c.closed || c.sess == nil || c.sess.active > 0 {
 		c.mu.Unlock()
 		return
 	}
@@ -708,8 +896,9 @@ func (c *Client) reapOnce() {
 		c.mu.Unlock()
 		return
 	}
+	c.cancelProbeLocked()
 	nodeName := c.node.Name
-	oldSess := c.sess
+	oldSess := c.sess.sess
 	c.sess = nil
 	c.status = StatusIdle
 	c.mu.Unlock()
@@ -737,9 +926,7 @@ func (c *Client) Close() error {
 	c.node = ExitNode{}
 	c.remoteIP = netip.Addr{}
 	c.status = StatusIdle
-	c.activeStreams = 0
-	oldSess := c.sess
-	c.sess = nil
+	toClose := c.takeAllSessionsLocked()
 	stopCh := c.stopCh
 	doneCh := c.reaperDone
 	c.mu.Unlock()
@@ -747,10 +934,7 @@ func (c *Client) Close() error {
 	if stopCh != nil {
 		close(stopCh)
 	}
-	var err error
-	if oldSess != nil {
-		err = oldSess.Close()
-	}
+	err := closeSessions(toClose)
 	if doneCh != nil {
 		<-doneCh
 	}

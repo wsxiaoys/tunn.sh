@@ -59,6 +59,7 @@ func (r *runner) watchPrflx(
 	punchCh <-chan net.Addr,
 	unwatch func(),
 	launched *launchedSet,
+	skipIP netip.Addr,
 	canDial bool,
 	reserve func() (release func(), ok bool),
 	dial func(ap netip.AddrPort, cand link.Candidate, kind string) bool,
@@ -93,6 +94,9 @@ func (r *runner) watchPrflx(
 		case from := <-punchCh:
 			ap, ok := validPrflxAddr(from)
 			if !ok {
+				continue
+			}
+			if skipIP.IsValid() && ap.Addr().Unmap() == skipIP {
 				continue
 			}
 			var release func()
@@ -157,30 +161,50 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	if opts.skipDirectAddr.IsValid() {
 		skipDirect = netip.AddrPortFrom(opts.skipDirectAddr.Addr().Unmap(), opts.skipDirectAddr.Port())
 	}
+	var skipIP netip.Addr
+	if opts.skipDirectIP.IsValid() && opts.skipDirectIP.Zone() == "" {
+		skipIP = opts.skipDirectIP.Unmap()
+	}
 
-	dc := r.prepareDirectCandidates(ctx, p.cands, r.srflx, r.noHairpin.Load())
-	if skipDirect.IsValid() {
-		dc.LAN = filterSkipDirectAddr(dc.LAN, skipDirect)
-		dc.WANDirect = filterSkipDirectAddr(dc.WANDirect, skipDirect)
-		dc.WANPunch = filterSkipDirectAddr(dc.WANPunch, skipDirect)
+	var dc directCandidates
+	if !opts.peerRelayOnly {
+		dc = r.prepareDirectCandidates(ctx, p.cands, r.srflx, r.noHairpin.Load())
+		if skipDirect.IsValid() {
+			dc.LAN = filterSkipDirectAddr(dc.LAN, skipDirect)
+			dc.WANDirect = filterSkipDirectAddr(dc.WANDirect, skipDirect)
+			dc.WANPunch = filterSkipDirectAddr(dc.WANPunch, skipDirect)
+		}
+		if skipIP.IsValid() {
+			dc.LAN = filterSkipDirectIP(dc.LAN, skipIP)
+			dc.WANDirect = filterSkipDirectIP(dc.WANDirect, skipIP)
+			dc.WANPunch = filterSkipDirectIP(dc.WANPunch, skipIP)
+		}
 	}
 
 	// Keep watchPunch(token) active for the race (reusing any watcher already
 	// armed in learnPeerOpts so PunchPings arriving before the race starts are
 	// answered with PunchPong and buffered for prflx dialing).
-	punchCh, unwatchPunch := r.acquirePunchWatch(token)
+	var (
+		punchCh      <-chan net.Addr
+		unwatchPunch func()
+	)
+	if opts.peerRelayOnly {
+		unwatchPunch = func() {}
+	} else {
+		punchCh, unwatchPunch = r.acquirePunchWatch(token)
+	}
 
 	lan := dc.LAN
 	// Whether any LAN candidate is one the caller can actually reach on its own
 	// link (same subnet, or loopback for a same-host node). A node on another
 	// network still advertises its private host interfaces, so `lan` is almost
 	// always non-empty; only a local match justifies the head start below.
-	lanLocal := hasLocalLan(netiface.List(), lan)
+	lanLocal := !opts.peerRelayOnly && hasLocalLan(netiface.List(), lan)
 	wanDirect := dc.WANDirect
 	wanPunch := dc.WANPunch
-	wanUsable := p.wan && len(wanPunch) > 0
-	wantWan := wanUsable || len(wanDirect) > 0
-	wantReversePunch := (r.srflx != nil || r.srflx6 != nil) && punchCh != nil && tlsx != nil
+	wanUsable := !opts.peerRelayOnly && p.wan && len(wanPunch) > 0
+	wantWan := !opts.peerRelayOnly && (wanUsable || len(wanDirect) > 0)
+	wantReversePunch := !opts.peerRelayOnly && (r.srflx != nil || r.srflx6 != nil) && punchCh != nil && tlsx != nil
 	wantCarry := wantWan || wantReversePunch
 
 	var (
@@ -264,7 +288,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			if holdReverse {
 				defer dt.finish()
 			}
-			r.watchPrflx(dt.ctx, dt.done, punchCh, unwatchPunch, launched, tlsx != nil, reserve, func(ap netip.AddrPort, cand link.Candidate, kind string) bool {
+			r.watchPrflx(dt.ctx, dt.done, punchCh, unwatchPunch, launched, skipIP, tlsx != nil, reserve, func(ap netip.AddrPort, cand link.Candidate, kind string) bool {
 				r.dbg("prflx punch from %s -> dialing (%s, relay-first)", ap, kind)
 				go func() {
 					defer dt.finish()
@@ -301,7 +325,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 				select {
 				case from := <-punchCh:
 					ap, ok := validPrflxAddr(from)
-					if !ok || !launched.mark(ap) {
+					if !ok || (skipIP.IsValid() && ap.Addr().Unmap() == skipIP) || !launched.mark(ap) {
 						continue
 					}
 					cand := link.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
@@ -314,7 +338,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 					drained = maxDynamicPrflxProbes
 				}
 			}
-			go r.watchPrflx(raceCtx, nil, punchCh, nil, launched, true, nil, dialPrflx)
+			go r.watchPrflx(raceCtx, nil, punchCh, nil, launched, skipIP, true, nil, dialPrflx)
 		}
 	}
 

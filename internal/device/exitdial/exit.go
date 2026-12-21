@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"time"
 
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/naming"
@@ -164,6 +165,18 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 		return exit.DialResult{}, err
 	}
 	sess.SetPathKind(ec.PathKind)
+	var rtt time.Duration
+	if ec.Conn != nil {
+		st := ec.Conn.ConnectionStats()
+		switch {
+		case st.MinRTT > 0:
+			rtt = st.MinRTT
+		case st.SmoothedRTT > 0:
+			rtt = st.SmoothedRTT
+		case st.LatestRTT > 0:
+			rtt = st.LatestRTT
+		}
+	}
 	var onClose func()
 	if cfg.OnConnected != nil {
 		onClose = cfg.OnConnected(ec, sess)
@@ -183,6 +196,7 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 		Session:  NewConnSession(sess, ec, onClose),
 		PathKind: ec.PathKind,
 		RemoteIP: remoteIP,
+		RTT:      rtt,
 	}, nil
 }
 

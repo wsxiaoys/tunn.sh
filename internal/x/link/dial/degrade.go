@@ -754,6 +754,21 @@ func filterSkipDirectAddr(cands []link.Candidate, skip netip.AddrPort) []link.Ca
 	return out
 }
 
+func filterSkipDirectIP(cands []link.Candidate, skip netip.Addr) []link.Candidate {
+	if !skip.IsValid() || len(cands) == 0 {
+		return cands
+	}
+	skip = skip.Unmap()
+	out := make([]link.Candidate, 0, len(cands))
+	for _, c := range cands {
+		if ap, ok := candidateAddrPort(c); ok && ap.Addr().Unmap() == skip {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 func (r *runner) currentDirectRemoteAddr() (netip.AddrPort, bool) {
 	var remote net.Addr
 	if r.directRemoteAddrFn != nil {

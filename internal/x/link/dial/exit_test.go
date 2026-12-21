@@ -989,3 +989,166 @@ func TestDialExitQUICResignalsOnTransientNoRelay(t *testing.T) {
 		t.Errorf("resignal dial took %s, want bounded (< 3s)", elapsed)
 	}
 }
+
+func startCountingUDPListener(t *testing.T) (*net.UDPAddr, *atomic.Int32) {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rx atomic.Int32
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := pc.ReadFrom(buf); err != nil {
+				return
+			}
+			rx.Add(1)
+		}
+	}()
+	t.Cleanup(func() { _ = pc.Close() })
+	return pc.LocalAddr().(*net.UDPAddr), &rx
+}
+
+func TestDialExitQUICSkipDirectIPFallsBackToPeerRelay(t *testing.T) {
+	t.Parallel()
+	const tok = "exit-skip-direct-ip-tok"
+	targetKey := testHostKey(t)
+	targetPub := targetKey.Public().(ed25519.PublicKey)
+
+	// Bind a UDP socket on 127.0.0.1 to verify zero packets are sent to the skipped direct IP.
+	directAddr, directRx := startCountingUDPListener(t)
+
+	// Start an external peer relay on 127.0.0.1.
+	const punchTok = "exit-skip-ip-relay-tok"
+	relayPort, rxPackets := startFakeExitGeneveRelay(t, targetKey, punchTok)
+
+	rt := newNoRelayTransport()
+	rt.RelayFn = func(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
+		if !req.Exit {
+			t.Errorf("RelayReq.Exit = false, want true")
+		}
+		return link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{{
+				Name:          "ext-relay-skip-ip",
+				VNI:           321,
+				Token:         "bind-skip-ip",
+				TargetHostKey: authKeyLine(t, targetKey),
+				PunchToken:    punchTok,
+				External:      true,
+				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
+			}},
+		}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ec, err := DialExitQUIC(ctx, Config{
+		Target:          "exit-node.tunn",
+		StunPrimary:     "off",
+		HeadStart:       20 * time.Millisecond,
+		WanWindow:       20 * time.Millisecond,
+		PeerRelayWindow: 3 * time.Second,
+		SkipDirectIP:    netip.MustParseAddr("::ffff:127.0.0.1"),
+		RelayTransport:  rt,
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{
+				hostPub: targetPub,
+				token:   tok,
+				wan:     true,
+				cands:   []link.Candidate{{Type: "srflx", Host: directAddr.IP.String(), Port: directAddr.Port}},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialExitQUIC(SkipDirectIP): %v", err)
+	}
+	defer ec.Close()
+
+	if ec.PathKind != "peer-relay" {
+		t.Errorf("PathKind = %q, want peer-relay", ec.PathKind)
+	}
+	if got := directRx.Load(); got != 0 {
+		t.Errorf("skipped direct candidate received %d packets, want 0", got)
+	}
+	if rxPackets.Load() == 0 {
+		t.Error("expected packets to reach external relay, got 0")
+	}
+}
+
+func TestDialExitQUICPeerRelayOnlySkipsDirectAndWanWindow(t *testing.T) {
+	t.Parallel()
+	const tok = "exit-peer-relay-only-tok"
+	targetKey := testHostKey(t)
+	targetPub := targetKey.Public().(ed25519.PublicKey)
+
+	// Bind a UDP socket on 127.0.0.1 to verify zero packets are sent to direct candidates.
+	directAddr, directRx := startCountingUDPListener(t)
+
+	const punchTok = "exit-pr-only-relay-tok"
+	relayPort, rxPackets := startFakeExitGeneveRelay(t, targetKey, punchTok)
+
+	rt := newNoRelayTransport()
+	rt.RelayFn = func(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
+		if !req.Exit {
+			t.Errorf("RelayReq.Exit = false, want true")
+		}
+		return link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{{
+				Name:          "ext-relay-only",
+				VNI:           322,
+				Token:         "bind-pr-only",
+				TargetHostKey: authKeyLine(t, targetKey),
+				PunchToken:    punchTok,
+				External:      true,
+				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
+			}},
+		}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	ec, err := DialExitQUIC(ctx, Config{
+		Target:          "exit-node.tunn",
+		StunPrimary:     "off",
+		HeadStart:       5 * time.Second,
+		WanWindow:       5 * time.Second,
+		PeerRelayWindow: 3 * time.Second,
+		PeerRelayOnly:   true,
+		RelayTransport:  rt,
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{
+				hostPub: targetPub,
+				token:   tok,
+				wan:     true,
+				cands: []link.Candidate{
+					{Type: "host", Host: directAddr.IP.String(), Port: directAddr.Port},
+					{Type: "srflx", Host: directAddr.IP.String(), Port: directAddr.Port},
+				},
+			}, nil
+		},
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("DialExitQUIC(PeerRelayOnly): %v", err)
+	}
+	defer ec.Close()
+
+	if ec.PathKind != "peer-relay" {
+		t.Errorf("PathKind = %q, want peer-relay", ec.PathKind)
+	}
+	if got := directRx.Load(); got != 0 {
+		t.Errorf("direct candidate received %d packets in PeerRelayOnly mode, want 0", got)
+	}
+	if rxPackets.Load() == 0 {
+		t.Error("expected packets to reach external relay, got 0")
+	}
+	if elapsed >= 2*time.Second {
+		t.Errorf("PeerRelayOnly dial took %s, expected immediate peer-relay without waiting for HeadStart/WanWindow", elapsed)
+	}
+}
