@@ -118,3 +118,25 @@ func TestTryLockFileProbe(t *testing.T) {
 		t.Fatalf("UnlockFile = %v, want nil", err)
 	}
 }
+
+func TestReadFileWhileLocked(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "daemon.pid")
+
+	g, err := TryLock(path, 0o600)
+	if err != nil {
+		t.Fatalf("TryLock: %v", err)
+	}
+	defer func() { _ = g.Release() }()
+
+	if _, err := g.File().WriteString("12345\n"); err != nil {
+		t.Fatalf("WriteString: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile while locked: %v", err)
+	}
+	if string(got) != "12345\n" {
+		t.Fatalf("ReadFile = %q, want %q", string(got), "12345\n")
+	}
+}
