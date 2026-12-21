@@ -117,7 +117,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 // can never drift. Every subcommand that takes --relay defaults it to "tunn.sh",
 // so it is always shown as optional.
 const (
-	usageConnect    = "tunn connect [--relay <host[:port]>] [-f|--foreground] [--peer-relay=false] [--direct-port <port>] [--shell '<cmd>']"
+	usageConnect    = "tunn connect [--relay <host[:port]>] [-f|--foreground] [--peer-relay=false] [--direct-port <port>] [--shell '<cmd>'] [--system|--session]"
 	usageInstall    = "tunn install [--relay <host[:port]>]"
 	usageDial       = "tunn dial [--relay <host[:port]>] <target> [port]"
 	usageStatus     = "tunn status [--json]"
@@ -134,7 +134,7 @@ const (
 	usageSSH443           = "tunn _ssh443 [-i identity]... <ws|wss>://host[:port]"
 	usageSignal           = "tunn _signal [--relay <host[:port]>] [--sock <path>] [--idle <dur>] [--warm]"
 	usageUpInternal       = "tunn _up [--port 22879] [--relay <host[:port]>] [--log <path>]"
-	usageDaemonInternal   = "tunn _daemon [--relay <host[:port]>] [--peer-relay=false] [--direct-port <port>] [--shell '<cmd>']"
+	usageDaemonInternal   = "tunn _daemon [--relay <host[:port]>] [--peer-relay=false] [--direct-port <port>] [--shell '<cmd>'] [--log <path>]"
 )
 
 // usageTo writes the usage block, so a test can assert it without exiting.

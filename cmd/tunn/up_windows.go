@@ -6,8 +6,6 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-
-	"tunn.sh/internal/env"
 )
 
 var (
@@ -56,24 +54,3 @@ func bindUpJobObject() {
 	}
 	upJobHandle = job
 }
-
-// statusReport is the Windows device-only counterpart to Unix status.go's
-// statusReport (Windows has no node daemon).
-type statusReport struct {
-	Running  bool         `json:"running"`
-	PID      int          `json:"pid"`
-	Mode     string       `json:"mode"`
-	StateDir string       `json:"state_dir"`
-	Device   deviceStatus `json:"device"`
-}
-
-func buildStatusReport(dev deviceStatus) statusReport {
-	return statusReport{
-		Running:  false,
-		Mode:     "none",
-		StateDir: env.StateDir(),
-		Device:   dev,
-	}
-}
-
-func defaultLocalNodeName() string { return "" }

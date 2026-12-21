@@ -58,6 +58,16 @@ type Spec struct {
 	// background processes spawned via SSH survive node restarts. False by
 	// default so the device service retains full process-group teardown.
 	KeepChildren bool
+	// System, when true on Windows, renders a system-level (boot-triggered)
+	// Task Scheduler XML using <BootTrigger>, <LogonType>S4U</LogonType>, and
+	// <RunLevel>HighestAvailable</RunLevel> under the user's SID/UserId. That
+	// starts at boot without interactive logon, survives Sign out, stores no
+	// password, and still runs as the user (reading %USERPROFILE%). Registering
+	// an S4U + BootTrigger task requires an elevated token. When false (the
+	// default), RenderSchtasksXML emits a session-level <LogonTrigger> +
+	// InteractiveToken + LeastPrivilege task that any standard non-admin user
+	// can register without UAC.
+	System bool
 }
 
 // Options carries an install's injected side effects, plus the two policy

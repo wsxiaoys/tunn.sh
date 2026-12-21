@@ -1,5 +1,3 @@
-//go:build unix
-
 package main
 
 import (
@@ -11,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -18,6 +17,7 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/sshconfig"
 	"tunn.sh/internal/x/link/listener"
@@ -28,6 +28,7 @@ var (
 	chooseShell   = ChooseShell
 	installDaemon = node.InstallDaemon
 	runNode       = node.Run
+	connectGOOS   = runtime.GOOS
 )
 
 // runConnect onboards this machine as a node: it pins the identity and writes
@@ -45,8 +46,18 @@ func runConnect(args []string, stderr io.Writer) int {
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
 	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
 	directPort := fs.Int("direct-port", 0, "fixed UDP port for direct links (1-65535, 0 = random; env TUNN_DIRECT_PORT)")
+	systemFlag := fs.Bool("system", false, "install a boot-level scheduled task (Windows, requires Administrator)")
+	sessionFlag := fs.Bool("session", false, "install a session-level logon task even when elevated (Windows)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
+	}
+	if *systemFlag && *sessionFlag {
+		fmt.Fprintln(stderr, "tunn.sh: --system and --session cannot be used together")
+		return exitUsage
+	}
+	if (*systemFlag || *sessionFlag) && connectGOOS != "windows" {
+		fmt.Fprintln(stderr, "tunn.sh: --system and --session are only supported on Windows")
+		return exitUsage
 	}
 	dPort, err := resolveDirectPort(fs, *directPort)
 	if err != nil {
@@ -61,13 +72,21 @@ func runConnect(args []string, stderr io.Writer) int {
 	})
 
 	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag, dPort)
+	switch {
+	case *systemFlag:
+		cfg.Persist = node.PersistSystem
+	case *sessionFlag:
+		cfg.Persist = node.PersistSession
+	}
 
 	if foreground {
 		return runDaemonLoop(cfg, stderr, true)
 	}
 
 	// Step 1: ask which command a plain `ssh <node>.tunn` login should run.
-	if !shellSet && cfg.Shell == "" {
+	// On Windows, skip the muxer picker and default directly to PowerShell
+	// unless --shell was explicitly set.
+	if connectGOOS != "windows" && !shellSet && cfg.Shell == "" {
 		chosen, interactive, err := chooseShell("")
 		switch {
 		case err != nil:
@@ -144,7 +163,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		return exitErr
 	}
 
-	bin := filepath.Join(cfg.CacheDir, "tunn")
+	bin := filepath.Join(cfg.CacheDir, selfupdate.BinaryNameFor(connectGOOS))
 	if _, err := os.Stat(bin); err != nil {
 		if exe, err := os.Executable(); err == nil {
 			bin = exe
@@ -157,17 +176,28 @@ func runConnect(args []string, stderr io.Writer) int {
 	}
 	what := "the login shell (" + LoginShellName() + ")"
 	reinstall := "ssh tunn.sh connect | sh"
+	if connectGOOS == "windows" {
+		reinstall = "ssh tunn.sh connect --ps1 | Out-String | iex"
+	}
 	if cfg.Shell != "" {
 		what = cfg.Shell
-		reinstall = "ssh tunn.sh connect --shell '" + cfg.Shell + "' | sh"
+		if connectGOOS == "windows" {
+			reinstall = "ssh tunn.sh connect --ps1 --shell '" + cfg.Shell + "' | Out-String | iex"
+		} else {
+			reinstall = "ssh tunn.sh connect --shell '" + cfg.Shell + "' | sh"
+		}
 	}
 	ssh443Line := ""
 	if chosen.SSH443 {
 		ssh443Line = "  ssh 443      always\n"
 	}
 	if res.Fallback {
+		noMgr := "no systemd --user / launchd here"
+		if connectGOOS == "windows" {
+			noMgr = "no Windows Task Scheduler here"
+		}
 		fmt.Fprintf(stderr, "✔ installed (background mode)\n"+
-			"  no systemd --user / launchd here, so the node daemon runs detached (log: %s)\n"+
+			"  %s, so the node daemon runs detached (log: %s)\n"+
 			"  survives this shell/logout · does NOT survive a container restart\n"+
 			"  to also survive a restart, start it from your entrypoint / startup hook:\n"+
 			"    %s\n"+
@@ -177,18 +207,22 @@ func runConnect(args []string, stderr io.Writer) int {
 			"  auto update  %s\n"+
 			"%s"+
 			"  re-install without prompts: %s\n",
-			filepath.Join(cfg.StateDir, "daemon.log"), res.Command, what, sshStatus, skillStatus, autoStatus, ssh443Line, reinstall)
+			noMgr, filepath.Join(cfg.StateDir, "daemon.log"), res.Command, what, sshStatus, skillStatus, autoStatus, ssh443Line, reinstall)
 		return 0
 	}
+	startDesc := "starts at login · reconnects automatically"
+	if res.System {
+		startDesc = "starts at boot · survives sign-out · reconnects automatically"
+	}
 	fmt.Fprintf(stderr, "✔ installed %s\n"+
-		"  starts at login · reconnects automatically\n"+
+		"  %s\n"+
 		"  `ssh <node>.tunn` runs: %s\n"+
 		"  ssh config   %s\n"+
 		"  agent skill  %s\n"+
 		"  auto update  %s\n"+
 		"%s"+
 		"  re-install without prompts: %s\n",
-		res.Path, what, sshStatus, skillStatus, autoStatus, ssh443Line, reinstall)
+		res.Path, startDesc, what, sshStatus, skillStatus, autoStatus, ssh443Line, reinstall)
 	return 0
 }
 
@@ -204,6 +238,7 @@ func runDaemon(args []string, stderr io.Writer) int {
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
 	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
 	directPort := fs.Int("direct-port", 0, "fixed UDP port for direct links (1-65535, 0 = random; env TUNN_DIRECT_PORT)")
+	logPath := fs.String("log", "", "append daemon logs to this file (used by Windows Task Scheduler)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
@@ -214,6 +249,21 @@ func runDaemon(args []string, stderr io.Writer) int {
 	}
 
 	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag, dPort)
+	if *logPath != "" {
+		detachDaemonConsole()
+		if err := os.MkdirAll(filepath.Dir(*logPath), 0o755); err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: log dir:", err)
+			return exitErr
+		}
+		rl, err := node.OpenRotatingLog(*logPath, node.DefaultMaxLogBytes)
+		if err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: open log:", err)
+			return exitErr
+		}
+		defer rl.Close()
+		cfg.Log = rl
+		stderr = rl
+	}
 	return runDaemonLoop(cfg, stderr, false)
 }
 

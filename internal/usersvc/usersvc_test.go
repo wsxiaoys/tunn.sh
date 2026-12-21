@@ -720,6 +720,48 @@ func TestRenderSchtasksXML(t *testing.T) {
 	if n := strings.Count(xml, "<UserId>S-1-5-21-100-200-300-1001</UserId>"); n != 2 {
 		t.Errorf("expected UserId in both LogonTrigger and Principal, found %d", n)
 	}
+	for _, forbid := range []string{"<BootTrigger>", "<LogonType>S4U</LogonType>", "<RunLevel>HighestAvailable</RunLevel>"} {
+		if strings.Contains(xml, forbid) {
+			t.Errorf("session-level schtasks XML unexpectedly contains %q:\n%s", forbid, xml)
+		}
+	}
+}
+
+func TestRenderSchtasksXMLSystemBootS4U(t *testing.T) {
+	t.Parallel()
+	spec := Spec{
+		Description: "tunn (tunn.sh node)",
+		UnitName:    "tunn-node",
+		Argv:        []string{`C:\Users\u\.cache\tunn.sh\tunn.exe`, "_daemon", "--relay", "tunn.sh", "--log", `C:\Users\u\.local\state\tunn.sh\daemon.log`},
+		System:      true,
+	}
+	raw := RenderSchtasksXML(spec, "S-1-5-21-100-200-300-1001")
+	xml := decodeUTF16LEBOM(t, raw)
+
+	for _, want := range []string{
+		`<?xml version="1.0" encoding="UTF-16"?>`,
+		`<Description>tunn (tunn.sh node)</Description>`,
+		`<BootTrigger>`,
+		`<Enabled>true</Enabled>`,
+		`</BootTrigger>`,
+		`<UserId>S-1-5-21-100-200-300-1001</UserId>`,
+		`<LogonType>S4U</LogonType>`,
+		`<RunLevel>HighestAvailable</RunLevel>`,
+		`<Command>C:\Users\u\.cache\tunn.sh\tunn.exe</Command>`,
+		`<Arguments>_daemon --relay tunn.sh --log C:\Users\u\.local\state\tunn.sh\daemon.log</Arguments>`,
+	} {
+		if !strings.Contains(xml, want) {
+			t.Errorf("system schtasks XML missing %q:\n%s", want, xml)
+		}
+	}
+	for _, forbid := range []string{"<LogonTrigger>", "<LogonType>InteractiveToken</LogonType>", "<RunLevel>LeastPrivilege</RunLevel>"} {
+		if strings.Contains(xml, forbid) {
+			t.Errorf("system schtasks XML unexpectedly contains %q:\n%s", forbid, xml)
+		}
+	}
+	if n := strings.Count(xml, "<UserId>S-1-5-21-100-200-300-1001</UserId>"); n != 1 {
+		t.Errorf("expected UserId only in Principal for BootTrigger task, found %d", n)
+	}
 }
 
 func TestRenderSchtasksXMLQuotesAndEscapes(t *testing.T) {
@@ -836,6 +878,63 @@ func TestInstallSchtasks(t *testing.T) {
 		}
 		if len(run.calls) != 3 {
 			t.Errorf("re-install ran %v, want 3 calls", run.calls)
+		}
+	})
+
+	t.Run("first install removes XML when Create fails", func(t *testing.T) {
+		stateDir := t.TempDir()
+		path := TaskXMLPath(stateDir, "tunn-web")
+		run := &fakeRun{fail: map[string]error{
+			"schtasks /Create /TN tunn-web /XML " + path + " /F": os.ErrPermission,
+		}}
+		if _, err := InstallSchtasks(stateDir, "S-1-5-21-1", webSpec(), Options{Run: run.run}); err == nil {
+			t.Fatal("expected error when schtasks /Create fails")
+		}
+		if FileExists(path) {
+			t.Errorf("failed first install left stale XML at %s", path)
+		}
+	})
+
+	t.Run("RefreshOnly updates existing changed XML without End or Run", func(t *testing.T) {
+		stateDir := t.TempDir()
+		run := &fakeRun{}
+		// Nothing on disk -> no-op.
+		if p, err := InstallSchtasks(stateDir, "S-1-5-21-1", webSpec(), Options{Run: run.run, RefreshOnly: true}); err != nil || p != "" || len(run.calls) != 0 {
+			t.Fatalf("RefreshOnly absent = (%q, %v, %v), want empty", p, err, run.calls)
+		}
+		// Seed a stale XML on disk.
+		path := TaskXMLPath(stateDir, "tunn-web")
+		if err := os.WriteFile(path, []byte("stale"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var refreshed string
+		gotPath, err := InstallSchtasks(stateDir, "S-1-5-21-1", webSpec(), Options{
+			Run:         run.run,
+			RefreshOnly: true,
+			Refreshed:   func(p string) { refreshed = p },
+		})
+		if err != nil {
+			t.Fatalf("RefreshOnly changed: %v", err)
+		}
+		if gotPath != path || refreshed != path {
+			t.Fatalf("RefreshOnly paths = (%q, %q), want %q", gotPath, refreshed, path)
+		}
+		wantCalls := []string{"schtasks /Create /TN tunn-web /XML " + path + " /F"}
+		if !reflect.DeepEqual(run.calls, wantCalls) {
+			t.Errorf("RefreshOnly calls = %v, want %v", run.calls, wantCalls)
+		}
+		// Unchanged -> no-op.
+		run.calls = nil
+		refreshed = ""
+		if _, err := InstallSchtasks(stateDir, "S-1-5-21-1", webSpec(), Options{
+			Run:         run.run,
+			RefreshOnly: true,
+			Refreshed:   func(p string) { refreshed = p },
+		}); err != nil {
+			t.Fatalf("RefreshOnly unchanged: %v", err)
+		}
+		if len(run.calls) != 0 || refreshed != "" {
+			t.Errorf("RefreshOnly unchanged ran %v, refreshed=%q", run.calls, refreshed)
 		}
 	})
 }

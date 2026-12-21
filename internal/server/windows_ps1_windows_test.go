@@ -227,10 +227,15 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 			if err != nil || !strings.Contains(string(verOut), "tunn windows/") {
 				t.Fatalf("tunn.exe version: err=%v out=%q", err, verOut)
 			}
-			connCmd := exec.Command(installedBin, "connect")
-			connOut, err := connCmd.CombinedOutput()
-			if err == nil || !strings.Contains(string(connOut), "not yet supported on windows (device-only build)") {
-				t.Fatalf("tunn.exe connect: err=%v out=%q", err, connOut)
+			helpCmd := exec.Command(installedBin, "connect", "--help")
+			helpOut, err := helpCmd.CombinedOutput()
+			if err != nil || !strings.Contains(string(helpOut), "--system") || !strings.Contains(string(helpOut), "--session") {
+				t.Fatalf("tunn.exe connect --help: err=%v out=%q", err, helpOut)
+			}
+			badFlagCmd := exec.Command(installedBin, "connect", "--system", "--session")
+			badFlagOut, err := badFlagCmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(badFlagOut), "cannot be used together") {
+				t.Fatalf("tunn.exe connect --system --session: err=%v out=%q", err, badFlagOut)
 			}
 
 			// Verify _refresh-ssh-config preserves the Windows ProxyCommand.
@@ -279,6 +284,69 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 			}
 			if strings.Count(string(jumpInc), sshconfig.BlockStart) != 1 {
 				t.Fatalf("expected exactly 1 managed block:\n%s", jumpInc)
+			}
+		})
+	}
+}
+
+// TestWindowsPS1ConnectScriptsParse verifies that every generated PowerShell
+// script emitted by `ssh tunn.sh connect --ps1` (bootstrapper for SSH and
+// HTTPS downloads, plus error scripts) parses with zero syntax errors under
+// Windows PowerShell 5.1 and PowerShell 7+.
+func TestWindowsPS1ConnectScriptsParse(t *testing.T) {
+	t.Parallel()
+	var shells []struct {
+		name string
+		exe  string
+	}
+	for _, cand := range []struct{ name, bin string }{
+		{"powershell-5.1", "powershell.exe"},
+		{"pwsh-7", "pwsh.exe"},
+	} {
+		if p, err := exec.LookPath(cand.bin); err == nil {
+			shells = append(shells, struct{ name, exe string }{cand.name, p})
+		}
+	}
+	if len(shells) == 0 {
+		t.Fatal("neither powershell.exe nor pwsh.exe found on PATH")
+	}
+
+	clientsDir := t.TempDir()
+	for _, name := range []string{"tunn-windows-amd64.exe", "tunn-windows-arm64.exe"} {
+		if err := os.WriteFile(filepath.Join(clientsDir, name), []byte("stub-"+name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cs, err := loadClientSet(clientsDir, "")
+	if err != nil {
+		t.Fatalf("loadClientSet: %v", err)
+	}
+	pub := Public{Host: "tunn.sh", Port: "22"}
+	scripts := map[string]string{
+		"bootstrap-ssh":      bootstrapScriptPS1(pub, cs, "", connectOpts{ps1: true, system: true, shell: "pwsh -NoLogo"}),
+		"bootstrap-https-fg": bootstrapScriptPS1(pub, cs, "https://releases.example.com/v1", connectOpts{ps1: true, foreground: true, session: true}),
+		"no-client":          noClientScriptPS1,
+		"denied":             deniedScriptPS1(pub, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest"),
+		"invite-error":       inviteErrorScriptPS1(pub, "this invite code is invalid, expired or already used"),
+		"already-node":       alreadyNodeScriptPS1(pub, "room-123", "win-box"),
+		"parse-error-line":   connectErrorLine("tunn.sh: --system and --session cannot be used together", true, 2),
+	}
+
+	for _, sh := range shells {
+		sh := sh
+		t.Run(sh.name, func(t *testing.T) {
+			for name, body := range scripts {
+				scriptPath := filepath.Join(t.TempDir(), name+".ps1")
+				if err := os.WriteFile(scriptPath, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				check := fmt.Sprintf(
+					`$tokens = $null; $errs = $null; `+
+						`[void][System.Management.Automation.Language.Parser]::ParseFile(%s, [ref]$tokens, [ref]$errs); `+
+						`if ($errs -and $errs.Count -gt 0) { $errs | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }`,
+					psq(scriptPath),
+				)
+				runPS(t, sh.exe, os.Environ(), check)
 			}
 		})
 	}

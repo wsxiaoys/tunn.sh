@@ -28,14 +28,29 @@ import (
 	"tunn.sh/internal/x/link/listener"
 )
 
+// PersistMode selects how InstallDaemon registers the node on Windows.
+// PersistAuto (default, zero-UAC) inspects isElevated(): when elevated it
+// installs a boot-triggered S4U scheduled task; when not elevated it installs
+// a session-level LogonTrigger task and logs an elevation hint.
+// PersistSystem requires an elevated token and never silently downgrades.
+// PersistSession forces a session-level logon task even when elevated.
+type PersistMode string
+
+const (
+	PersistAuto    PersistMode = ""
+	PersistSystem  PersistMode = "system"
+	PersistSession PersistMode = "session"
+)
+
 // Config configures a node.
 type Config struct {
-	Server   string   // tunn.sh address: "host" or "host:port"
-	SSH      []string // ssh command prefix, e.g. ["ssh", "-i", "key"]
-	CacheDir string   // ~/.cache/tunn.sh — regenerable (the self-updated binary)
-	StateDir string   // ~/.local/state/tunn.sh — runtime state (daemon pid/log/status); deletable
-	DataDir  string   // ~/.local/share/tunn.sh — durable user data (host key); "" = unset
-	Shell    string   // command for plain interactive logins ("" = login shell)
+	Server   string      // tunn.sh address: "host" or "host:port"
+	SSH      []string    // ssh command prefix, e.g. ["ssh", "-i", "key"]
+	CacheDir string      // ~/.cache/tunn.sh — regenerable (the self-updated binary)
+	StateDir string      // ~/.local/state/tunn.sh — runtime state (daemon pid/log/status); deletable
+	DataDir  string      // ~/.local/share/tunn.sh — durable user data (host key); "" = unset
+	Shell    string      // command for plain interactive logins ("" = login shell)
+	Persist  PersistMode // Windows persistence mode (auto / system / session)
 	Log      io.Writer
 
 	// StunPrimary and StunSecondary configure the rung-2 STUN gather (the
@@ -257,6 +272,8 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer lock.release()
+	ctx, stopEventWatch := watchStopEvent(ctx, cfg.StateDir)
+	defer stopEventWatch()
 	if err := CheckIdentity(cfg); err != nil {
 		return &FatalError{Msg: err.Error()}
 	}

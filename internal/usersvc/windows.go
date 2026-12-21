@@ -37,8 +37,12 @@ func SchtasksReachable(run Runner) bool {
 // `schtasks /Create /XML`.
 //
 // userID should be the current user's SID (e.g. "S-1-5-21-...") or username.
-// Using InteractiveToken + LeastPrivilege allows a standard non-admin user to
-// register an ONLOGON task without elevation.
+// By default (spec.System == false), InteractiveToken + LeastPrivilege +
+// LogonTrigger allows a standard non-admin user to register an ONLOGON task
+// without elevation. When spec.System is true, BootTrigger + S4U +
+// HighestAvailable registers a boot-level task under the user's SID that starts
+// at boot without logon, survives Sign out, and stores no password (requires an
+// elevated token).
 func RenderSchtasksXML(spec Spec, userID string) []byte {
 	x := html.EscapeString
 	var cmd, args string
@@ -53,6 +57,13 @@ func RenderSchtasksXML(spec Spec, userID string) []byte {
 		args = strings.Join(quoted, " ")
 	}
 
+	logonType := "InteractiveToken"
+	runLevel := "LeastPrivilege"
+	if spec.System {
+		logonType = "S4U"
+		runLevel = "HighestAvailable"
+	}
+
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-16"?>` + "\r\n")
 	b.WriteString(`<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">` + "\r\n")
@@ -60,16 +71,22 @@ func RenderSchtasksXML(spec Spec, userID string) []byte {
 	b.WriteString("    <Description>" + x(spec.Description) + "</Description>\r\n")
 	b.WriteString("  </RegistrationInfo>\r\n")
 	b.WriteString("  <Triggers>\r\n")
-	b.WriteString("    <LogonTrigger>\r\n")
-	b.WriteString("      <Enabled>true</Enabled>\r\n")
-	b.WriteString("      <UserId>" + x(userID) + "</UserId>\r\n")
-	b.WriteString("    </LogonTrigger>\r\n")
+	if spec.System {
+		b.WriteString("    <BootTrigger>\r\n")
+		b.WriteString("      <Enabled>true</Enabled>\r\n")
+		b.WriteString("    </BootTrigger>\r\n")
+	} else {
+		b.WriteString("    <LogonTrigger>\r\n")
+		b.WriteString("      <Enabled>true</Enabled>\r\n")
+		b.WriteString("      <UserId>" + x(userID) + "</UserId>\r\n")
+		b.WriteString("    </LogonTrigger>\r\n")
+	}
 	b.WriteString("  </Triggers>\r\n")
 	b.WriteString("  <Principals>\r\n")
 	b.WriteString("    <Principal id=\"Author\">\r\n")
 	b.WriteString("      <UserId>" + x(userID) + "</UserId>\r\n")
-	b.WriteString("      <LogonType>InteractiveToken</LogonType>\r\n")
-	b.WriteString("      <RunLevel>LeastPrivilege</RunLevel>\r\n")
+	b.WriteString("      <LogonType>" + logonType + "</LogonType>\r\n")
+	b.WriteString("      <RunLevel>" + runLevel + "</RunLevel>\r\n")
 	b.WriteString("    </Principal>\r\n")
 	b.WriteString("  </Principals>\r\n")
 	b.WriteString("  <Settings>\r\n")
@@ -109,13 +126,31 @@ func RenderSchtasksXML(spec Spec, userID string) []byte {
 // schtasks, and starts it immediately.
 func InstallSchtasks(stateDir, userID string, spec Spec, opt Options) (string, error) {
 	path := TaskXMLPath(stateDir, spec.UnitName)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return "", err
-	}
 	want := RenderSchtasksXML(spec, userID)
 	prev, rerr := os.ReadFile(path)
 	existed := rerr == nil
 	changed := !existed || !bytes.Equal(prev, want)
+	if opt.RefreshOnly {
+		if !existed {
+			return "", nil
+		}
+		if !changed {
+			return path, nil
+		}
+		if err := os.WriteFile(path, want, 0o644); err != nil {
+			return "", err
+		}
+		if err := verb(opt.Run, "schtasks", "/Create", "/TN", spec.UnitName, "/XML", path, "/F"); err != nil {
+			return path, err
+		}
+		if opt.Refreshed != nil {
+			opt.Refreshed(path)
+		}
+		return path, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
+	}
 	if opt.KeepUnchanged && !changed {
 		fmt.Fprintln(opt.log(), "tunn.sh: unit unchanged; not restarting")
 		return path, nil
@@ -130,6 +165,9 @@ func InstallSchtasks(stateDir, userID string, spec Spec, opt Options) (string, e
 		time.Sleep(schtasksStopWait)
 	}
 	if err := verb(opt.Run, "schtasks", "/Create", "/TN", spec.UnitName, "/XML", path, "/F"); err != nil {
+		if !existed {
+			_ = os.Remove(path)
+		}
 		return path, err
 	}
 	if err := verb(opt.Run, "schtasks", "/Run", "/TN", spec.UnitName); err != nil {

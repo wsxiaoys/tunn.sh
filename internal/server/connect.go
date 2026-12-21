@@ -24,6 +24,9 @@ type connectOpts struct {
 	code       string // invite code; server-only, never forwarded to the node
 	ticket     string // stateless enrollment ticket; server-only, never forwarded to the node
 	name       string // node name; server-only, never forwarded to the node
+	ps1        bool   // emit a Windows PowerShell bootstrapper instead of POSIX sh
+	system     bool   // forward --system to tunn.exe connect
+	session    bool   // forward --session to tunn.exe connect
 }
 
 // parseConnectArgs parses `connect …` from the raw SSH exec string. ssh
@@ -43,7 +46,7 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 	}
 	isFlag := func(w string) bool {
 		switch w {
-		case "--foreground", "-foreground", "--shell", "-shell", "--code", "-code", "--ticket", "-ticket", "--name", "-name":
+		case "--foreground", "-foreground", "--shell", "-shell", "--code", "-code", "--ticket", "-ticket", "--name", "-name", "--ps1", "-ps1", "--system", "-system", "--session", "-session":
 			return true
 		}
 		return strings.HasPrefix(w, "--shell=") || strings.HasPrefix(w, "-shell=") ||
@@ -51,16 +54,36 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 			strings.HasPrefix(w, "--ticket=") || strings.HasPrefix(w, "-ticket=") ||
 			strings.HasPrefix(w, "--name=") || strings.HasPrefix(w, "-name=")
 	}
+	// isShellBoundary reports whether words[j] starts a new connect flag rather
+	// than belonging to `--shell`'s command string. `--session` is also a flag
+	// of muxers like `herdr --session default`, so treat `--session <value>`
+	// (followed by a non-flag word) as part of `--shell` rather than splitting.
+	isShellBoundary := func(j int) bool {
+		w := words[j].s
+		if !isFlag(w) {
+			return false
+		}
+		if (w == "--session" || w == "-session") && j+1 < len(words) && !isFlag(words[j+1].s) {
+			return false
+		}
+		return true
+	}
 	for i := 1; i < len(words); i++ {
 		w := words[i].s
 		switch {
 		case w == "--foreground" || w == "-foreground":
 			o.foreground = true
+		case w == "--ps1" || w == "-ps1":
+			o.ps1 = true
+		case w == "--system" || w == "-system":
+			o.system = true
+		case w == "--session" || w == "-session":
+			o.session = true
 		case strings.HasPrefix(w, "--shell=") || strings.HasPrefix(w, "-shell="):
 			_, o.shell, _ = strings.Cut(w, "=")
 		case w == "--shell" || w == "-shell":
 			j := i + 1
-			for j < len(words) && !isFlag(words[j].s) {
+			for j < len(words) && !isShellBoundary(j) {
 				j++
 			}
 			switch n := j - (i + 1); {
@@ -133,13 +156,60 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 	if o.code != "" && o.ticket != "" {
 		return o, errors.New("--code and --ticket cannot be used together")
 	}
+	if o.system && o.session {
+		return o, errors.New("--system and --session cannot be used together")
+	}
 	return o, nil
+}
+
+func wantsPS1(raw string) bool {
+	for _, f := range strings.Fields(raw) {
+		if f == "--ps1" || f == "-ps1" {
+			return true
+		}
+	}
+	return false
+}
+
+func connectErrorLine(msg string, ps1 bool, code int) string {
+	if ps1 {
+		return fmt.Sprintf("[Console]::Error.WriteLine(%s); exit %d\n", psq(msg), code)
+	}
+	return fmt.Sprintf("echo %s >&2; exit %d\n", shq(msg), code)
+}
+
+func connectScript(pub Public, clients *clientSet, dlBaseURL string, opts connectOpts) string {
+	if opts.ps1 {
+		return bootstrapScriptPS1(pub, clients, dlBaseURL, opts)
+	}
+	return bootstrapScript(pub, clients, dlBaseURL, opts)
+}
+
+func connectDeniedScript(pub Public, key string, ps1 bool) string {
+	if ps1 {
+		return deniedScriptPS1(pub, key)
+	}
+	return deniedScript(pub, key)
+}
+
+func connectInviteErrorScript(pub Public, reason string, ps1 bool) string {
+	if ps1 {
+		return inviteErrorScriptPS1(pub, reason)
+	}
+	return inviteErrorScript(pub, reason)
+}
+
+func connectAlreadyNodeScript(pub Public, roomID, nodeName string, ps1 bool) string {
+	if ps1 {
+		return alreadyNodeScriptPS1(pub, roomID, nodeName)
+	}
+	return alreadyNodeScript(pub, roomID, nodeName)
 }
 
 func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) int {
 	opts, err := parseConnectArgs(sess.RawCommand())
 	if err != nil {
-		fmt.Fprintf(sess, "echo %s >&2; exit 2\n", shq("tunn.sh: "+err.Error()))
+		fmt.Fprint(sess, connectErrorLine("tunn.sh: "+err.Error(), wantsPS1(sess.RawCommand()), 2))
 		return 2
 	}
 	key := sessionKey(sess)
@@ -150,15 +220,15 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		// print the bootstrapper.
 		if opts.name != "" && opts.name != res.Node.Name {
 			if _, err := s.Mesh.UpdateNode(res.Room.ID, res.Node.Name, opts.name); err != nil {
-				fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: "+err.Error()))
+				fmt.Fprint(sess, connectErrorLine("tunn.sh: "+err.Error(), opts.ps1, 1))
 				return 1
 			}
 		}
-		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts))
+		fmt.Fprint(sess, connectScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 		return 0
 	case ok && res.IsNode() && hasJoin:
 		// Already a node in a room: refuse --code/--ticket without consuming it.
-		fmt.Fprint(sess, alreadyNodeScript(s.Public, res.Room.ID, res.Node.Name))
+		fmt.Fprint(sess, connectAlreadyNodeScript(s.Public, res.Room.ID, res.Node.Name, opts.ps1))
 		return 0
 	case ok && res.IsDevice() && res.Device.Kind == store.KindSSH && !hasJoin:
 		// An ssh device is the room owner's key: it already manages the room
@@ -167,10 +237,10 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		// reaches here: refusedApp refuses `connect` at the door.)
 		_, enrollErr := s.Mesh.EnrollNode(res.Room.ID, key, store.EnrollNodeOptions{Name: opts.name})
 		if enrollErr != nil {
-			fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: "+enrollErr.Error()))
+			fmt.Fprint(sess, connectErrorLine("tunn.sh: "+enrollErr.Error(), opts.ps1, 1))
 			return 1
 		}
-		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts))
+		fmt.Fprint(sess, connectScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 		return 0
 	case opts.code != "":
 		// A code may be redeemed by an unknown key, or by a key already in
@@ -183,7 +253,7 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 	// An unknown key without a code: the plain denial. (A paired app is
 	// refused earlier by refusedApp, and an ssh device without a code is
 	// enrolled above.)
-	fmt.Fprint(sess, deniedScript(s.Public, key))
+	fmt.Fprint(sess, connectDeniedScript(s.Public, key, opts.ps1))
 	return 0
 }
 
@@ -200,14 +270,14 @@ func (s *Server) cmdTicket(sess ssh.Session, key string, opts connectOpts) int {
 		if allowed, scope := s.ticketLimiter.allow(sess.RemoteAddr()); !allowed {
 			s.metrics.IncPairAttempt("rate_limited_" + scope)
 			slog.Warn("ticket enrollment rate limited", "scope", scope, "ip", clientIP(sess.RemoteAddr()), "fp", fingerprint(sess.PublicKey()))
-			fmt.Fprint(sess, inviteErrorScript(s.Public, "too many ticket attempts; please try again later"))
+			fmt.Fprint(sess, connectInviteErrorScript(s.Public, "too many ticket attempts; please try again later", opts.ps1))
 			return 0
 		}
 	}
 	claims, err := s.verifyTicket(opts.ticket, time.Now())
 	if err != nil {
 		s.metrics.IncPairAttempt(ticketErrorResult(err))
-		fmt.Fprint(sess, inviteErrorScript(s.Public, ticketReason(err, "")))
+		fmt.Fprint(sess, connectInviteErrorScript(s.Public, ticketReason(err, ""), opts.ps1))
 		return 0
 	}
 	upstream := ""
@@ -226,11 +296,11 @@ func (s *Server) cmdTicket(sess ssh.Session, key string, opts connectOpts) int {
 	if err != nil {
 		s.metrics.IncPairAttempt(ticketErrorResult(err))
 		roomID := s.inviteRoomID(err, key)
-		fmt.Fprint(sess, inviteErrorScript(s.Public, ticketReason(err, roomID)))
+		fmt.Fprint(sess, connectInviteErrorScript(s.Public, ticketReason(err, roomID), opts.ps1))
 		return 0
 	}
 	s.metrics.IncPairAttempt("ok")
-	script := bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts)
+	script := connectScript(s.Public, s.clients, s.DownloadBaseURL, opts)
 	if nd.Name != "" {
 		if after, ok := strings.CutPrefix(script, "#!/bin/sh\n"); ok {
 			script = "#!/bin/sh\n# node name: " + nd.Name + "\n" + after
@@ -303,11 +373,11 @@ func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
 	if err != nil {
 		s.metrics.IncPairAttempt(inviteErrorResult(err))
 		roomID := s.inviteRoomID(err, key)
-		fmt.Fprint(sess, inviteErrorScript(s.Public, inviteReason(err, roomID)))
+		fmt.Fprint(sess, connectInviteErrorScript(s.Public, inviteReason(err, roomID), opts.ps1))
 		return 0
 	}
 	s.metrics.IncPairAttempt("ok")
-	fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, s.DownloadBaseURL, opts))
+	fmt.Fprint(sess, connectScript(s.Public, s.clients, s.DownloadBaseURL, opts))
 	return 0
 }
 

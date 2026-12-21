@@ -480,7 +480,7 @@ func upgrade(ctx context.Context, cfg Config, build string, abort func() bool) e
 	// writes, so the image that comes back is running the verb its own on-disk
 	// unit names. Best effort: the node must upgrade even when the unit cannot be
 	// rewritten.
-	bin := filepath.Join(cfg.CacheDir, "tunn")
+	bin := filepath.Join(cfg.CacheDir, selfupdate.BinaryNameFor(goos))
 	spec := daemonSpec(cfg, bin)
 	refreshInstall(cfg, spec)
 	return cfg.hooks.exec()(bin, spec.Argv, upgradeEnv(os.Environ(), cfg.DirectPort))

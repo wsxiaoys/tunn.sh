@@ -63,3 +63,5 @@ func (s *resumeGraceSignal) Stop() {
 		<-s.done
 	})
 }
+
+func detachDaemonConsole() {}

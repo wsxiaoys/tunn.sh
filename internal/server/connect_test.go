@@ -730,3 +730,154 @@ func waitPendingClaim(t *testing.T, link *pair.Link, desc string) pair.Claim {
 		}
 	}
 }
+
+func TestParseConnectArgsPS1AndPersist(t *testing.T) {
+	t.Parallel()
+	opts, err := parseConnectArgs("connect --ps1 --system --foreground --shell pwsh --name win-box")
+	if err != nil {
+		t.Fatalf("parseConnectArgs: %v", err)
+	}
+	if !opts.ps1 || !opts.system || opts.session || !opts.foreground || opts.shell != "pwsh" || opts.name != "win-box" {
+		t.Fatalf("unexpected opts: %+v", opts)
+	}
+
+	opts, err = parseConnectArgs("connect --ps1 --session --shell 'pwsh -NoLogo'")
+	if err != nil {
+		t.Fatalf("parseConnectArgs session: %v", err)
+	}
+	if !opts.ps1 || opts.system || !opts.session || opts.shell != "pwsh -NoLogo" {
+		t.Fatalf("unexpected session opts: %+v", opts)
+	}
+
+	if _, err := parseConnectArgs("connect --ps1 --system --session"); err == nil || !strings.Contains(err.Error(), "cannot be used together") {
+		t.Fatalf("expected mutual-exclusion error, got %v", err)
+	}
+}
+
+func newConnectPS1Harness(t *testing.T) *connectHarness {
+	t.Helper()
+	dir := t.TempDir()
+	clientsDir := filepath.Join(dir, "clients")
+	if err := os.MkdirAll(clientsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"tunn-windows-amd64.exe", "tunn-windows-arm64.exe"} {
+		if err := os.WriteFile(filepath.Join(clientsDir, name), []byte("fake-"+name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := newSSHTestServer(t, Config{
+		HostKeyPath: filepath.Join(dir, "host_ed25519"),
+		RoomsDir:    filepath.Join(dir, "rooms"),
+		ClientsDir:  clientsDir,
+	})
+	ln := listenSSHTest(t, s, false)
+
+	adminSigner, adminKey := mintSigner(t)
+	room, err := s.Mesh.Store.CreateRoom(adminKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &connectHarness{
+		t:           t,
+		s:           s,
+		addr:        ln.Addr().String(),
+		room:        room,
+		adminSigner: adminSigner,
+		adminKey:    adminKey,
+	}
+}
+
+func TestConnectPS1BootstrapAndFlags(t *testing.T) {
+	t.Parallel()
+	h := newConnectPS1Harness(t)
+	c := dialSSH(t, h.addr, h.adminSigner)
+
+	// Default connect --ps1 with --name and --system
+	out, stderr, code := runSSH(t, c, "connect --ps1 --system --name win-dev --shell pwsh")
+	if code != 0 || stderr != "" {
+		t.Fatalf("connect --ps1: code=%d stderr=%q out=\n%s", code, stderr, out)
+	}
+	for _, want := range []string{
+		"# tunn.sh bootstrapper (PowerShell)",
+		"& {",
+		"$ErrorActionPreference = 'Stop'",
+		"Join-Path $env:USERPROFILE '.cache\\tunn.sh'",
+		"windows/amd64",
+		"windows/arm64",
+		"& $bin connect --relay",
+		"--shell 'pwsh'",
+		"--system",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("PS1 bootstrapper missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "#!/bin/sh") || strings.Contains(out, "--name") || strings.Contains(out, "--session") {
+		t.Errorf("PS1 bootstrapper contains unexpected text:\n%s", out)
+	}
+	lr, ok, err := h.s.Mesh.Store.Lookup(h.adminKey)
+	if err != nil || !ok || !lr.IsNode() || lr.Node.Name != "win-dev" {
+		t.Fatalf("Lookup = (%+v, ok=%v, err=%v), want node win-dev", lr, ok, err)
+	}
+
+	// Foreground + session forwarding
+	out, stderr, code = runSSH(t, c, "connect --ps1 --foreground --session")
+	if code != 0 || stderr != "" {
+		t.Fatalf("connect --ps1 --foreground --session: code=%d stderr=%q", code, stderr)
+	}
+	if !strings.Contains(out, "--foreground") || !strings.Contains(out, "--session") {
+		t.Errorf("expected --foreground and --session in output:\n%s", out)
+	}
+
+	// Mutually exclusive --system and --session returns exit 2 with PowerShell error line
+	out, _, code = runSSH(t, c, "connect --ps1 --system --session")
+	if code != 2 || !strings.Contains(out, "[Console]::Error.WriteLine") || !strings.Contains(out, "cannot be used together") {
+		t.Fatalf("mutually exclusive flags = code %d, out=%q", code, out)
+	}
+}
+
+func TestConnectPS1ErrorScriptsAndFlows(t *testing.T) {
+	t.Parallel()
+	h := newConnectPS1Harness(t)
+
+	// Unknown key -> deniedScriptPS1
+	unknown, _ := mintSigner(t)
+	uc := dialSSH(t, h.addr, unknown)
+	out, _, code := runSSH(t, uc, "connect --ps1")
+	if code != 0 || !strings.Contains(out, "[Console]::Error.WriteLine") || !strings.Contains(out, "connect --ps1 --code") {
+		t.Fatalf("denied PS1 = code %d, out:\n%s", code, out)
+	}
+
+	// Bad invite code -> inviteErrorScriptPS1
+	out, _, code = runSSH(t, uc, "connect --ps1 --code BADCODE")
+	if code != 0 || !strings.Contains(out, "[Console]::Error.WriteLine") || !strings.Contains(out, "connect --ps1 --code") {
+		t.Fatalf("bad invite PS1 = code %d, out:\n%s", code, out)
+	}
+
+	// Bad ticket -> inviteErrorScriptPS1
+	out, _, code = runSSH(t, uc, "connect --ps1 --ticket invalid-ticket")
+	if code != 0 || !strings.Contains(out, "[Console]::Error.WriteLine") || !strings.Contains(out, "this ticket is invalid") {
+		t.Fatalf("bad ticket PS1 = code %d, out:\n%s", code, out)
+	}
+
+	// Already-enrolled node passing --code -> alreadyNodeScriptPS1
+	adminC := dialSSH(t, h.addr, h.adminSigner)
+	if _, _, code := runSSH(t, adminC, "connect --ps1 --name box1"); code != 0 {
+		t.Fatalf("enroll failed: code=%d", code)
+	}
+	link := h.s.Pair.Create(h.room.ID, pair.KindNode)
+	t.Cleanup(link.Cancel)
+	out, _, code = runSSH(t, adminC, "connect --ps1 --code "+link.Secret)
+	if code != 0 || !strings.Contains(out, "[Console]::Error.WriteLine") || !strings.Contains(out, "box1") || !strings.Contains(out, "connect --ps1 | Out-String | iex") {
+		t.Fatalf("alreadyNode PS1 = code %d, out:\n%s", code, out)
+	}
+
+	// Server with no Windows binaries -> noClientScriptPS1
+	hNoWin := newConnectHarness(t)
+	nc := dialSSH(t, hNoWin.addr, hNoWin.adminSigner)
+	out, _, code = runSSH(t, nc, "connect --ps1")
+	if code != 0 || !strings.Contains(out, "no Windows tunn client binary") {
+		t.Fatalf("no Windows client PS1 = code %d, out:\n%s", code, out)
+	}
+}
