@@ -841,3 +841,151 @@ func TestDialExitQUICExternalPeerRelayPeerIP(t *testing.T) {
 		t.Fatalf("OnPeerEndpoint did not receive external relay offer candidate IP %v (seen=%v)", measuredRelayIP, seenEP)
 	}
 }
+
+func TestDialExitQUICWaitsForLatePeerRelaySignalAnswer(t *testing.T) {
+	t.Parallel()
+	targetKey := testHostKey(t)
+	targetPub := targetKey.Public().(ed25519.PublicKey)
+	const punchTok = "exit-late-signal-punch-tok"
+
+	relayPort, rxPackets := startFakeExitGeneveRelay(t, targetKey, punchTok)
+
+	const (
+		peerRelayWindow = 50 * time.Millisecond
+		signalDelay     = 300 * time.Millisecond // 6x PeerRelayWindow
+	)
+
+	var signalCalls atomic.Int32
+	rt := newNoRelayTransport()
+	rt.RelayFn = func(ctx context.Context, req link.RelayReq) (link.RelayResp, error) {
+		signalCalls.Add(1)
+		if !req.Exit {
+			t.Errorf("RelayReq.Exit = false, want true")
+		}
+		select {
+		case <-time.After(signalDelay):
+		case <-ctx.Done():
+			return link.RelayResp{}, ctx.Err()
+		}
+		return link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{{
+				Name:          "ext-relay-late",
+				VNI:           310,
+				Token:         "bind-ext-late",
+				TargetHostKey: authKeyLine(t, targetKey),
+				PunchToken:    punchTok,
+				External:      true,
+				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
+			}},
+		}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	ec, err := DialExitQUIC(ctx, Config{
+		Target:          "exit-node.tunn",
+		StunPrimary:     "off",
+		HeadStart:       20 * time.Millisecond,
+		WanWindow:       20 * time.Millisecond,
+		PeerRelayWindow: peerRelayWindow,
+		RelayTransport:  rt,
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{hostPub: targetPub, token: "direct-unused-tok"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialExitQUIC(late peer-relay signal): %v", err)
+	}
+	defer ec.Close()
+
+	if ec.PathKind != "peer-relay" {
+		t.Errorf("PathKind = %q, want peer-relay", ec.PathKind)
+	}
+	if got := ec.Conn.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPNExit {
+		t.Errorf("NegotiatedProtocol = %q, want %q", got, link.DirectALPNExit)
+	}
+	if rxPackets.Load() == 0 {
+		t.Error("expected packets to reach external relay, got 0")
+	}
+	if rt.dialRelayCalled.Load() {
+		t.Error("central TCP relay fallback must never be called")
+	}
+	if got := signalCalls.Load(); got != 1 {
+		t.Errorf("Relay signaling calls = %d, want 1", got)
+	}
+}
+
+func TestDialExitQUICResignalsOnTransientNoRelay(t *testing.T) {
+	t.Parallel()
+	targetKey := testHostKey(t)
+	targetPub := targetKey.Public().(ed25519.PublicKey)
+	const punchTok = "exit-resignal-punch-tok"
+
+	relayPort, rxPackets := startFakeExitGeneveRelay(t, targetKey, punchTok)
+
+	var signalCalls atomic.Int32
+	rt := newNoRelayTransport()
+	rt.RelayFn = func(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
+		n := signalCalls.Add(1)
+		if !req.Exit {
+			t.Errorf("RelayReq.Exit = false, want true on call %d", n)
+		}
+		if n == 1 {
+			return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay, Error: "transient empty"}, nil
+		}
+		return link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{{
+				Name:          "ext-relay-retry",
+				VNI:           311,
+				Token:         "bind-ext-retry",
+				TargetHostKey: authKeyLine(t, targetKey),
+				PunchToken:    punchTok,
+				External:      true,
+				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
+			}},
+		}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	ec, err := DialExitQUIC(ctx, Config{
+		Target:          "exit-node.tunn",
+		StunPrimary:     "off",
+		HeadStart:       20 * time.Millisecond,
+		WanWindow:       20 * time.Millisecond,
+		PeerRelayWindow: 300 * time.Millisecond,
+		RelayTransport:  rt,
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{hostPub: targetPub, token: "direct-unused-tok"}, nil
+		},
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("DialExitQUIC(resignal after transient no_relay): %v", err)
+	}
+	defer ec.Close()
+
+	if ec.PathKind != "peer-relay" {
+		t.Errorf("PathKind = %q, want peer-relay", ec.PathKind)
+	}
+	if got := ec.Conn.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPNExit {
+		t.Errorf("NegotiatedProtocol = %q, want %q", got, link.DirectALPNExit)
+	}
+	if rxPackets.Load() == 0 {
+		t.Error("expected packets to reach external relay, got 0")
+	}
+	if rt.dialRelayCalled.Load() {
+		t.Error("central TCP relay fallback must never be called")
+	}
+	if got := signalCalls.Load(); got != 2 {
+		t.Errorf("Relay signaling calls = %d, want 2", got)
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("resignal dial took %s, want bounded (< 3s)", elapsed)
+	}
+}

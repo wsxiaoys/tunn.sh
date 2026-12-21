@@ -404,7 +404,7 @@ func TestResolvePeerRelayGrantsFullWindowAfterSignaling(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	offers, deadline, ok := r.resolvePeerRelay(ctx, prCh)
+	offers, deadline, ok := r.resolvePeerRelay(ctx, prCh, nil)
 	if !ok || len(offers) != 1 {
 		t.Fatalf("resolvePeerRelay = (%d offers, ok=%v), want (1, true)", len(offers), ok)
 	}
