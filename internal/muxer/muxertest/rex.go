@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -118,6 +119,9 @@ type FakeRexServer struct {
 // should also register t.Cleanup(muxer.Close) after calling this.
 func NewFakeRexServer(t *testing.T) *FakeRexServer {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("rex Unix domain socket server requires Unix")
+	}
 	dir, err := os.MkdirTemp("/tmp", "rex-fake-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)

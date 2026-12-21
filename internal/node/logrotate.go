@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 )
 
@@ -141,8 +142,15 @@ func (l *RotatingLog) rotateLocked() {
 	}
 	// O_APPEND seeks to the end on every write, so an emptied file is a fresh
 	// one: no seek is needed and the handle stays valid for every writer that
-	// holds it.
-	if err := l.f.Truncate(0); err != nil {
+	// holds it. On Windows, Go opens O_WRONLY|O_APPEND handles with only
+	// FILE_APPEND_DATA (without FILE_WRITE_DATA), so l.f.Truncate(0) fails with
+	// ERROR_ACCESS_DENIED; os.Truncate opens a separate shared O_WRONLY handle
+	// to truncate the same file in place while keeping open append handles valid.
+	if runtime.GOOS == "windows" {
+		if err := os.Truncate(l.path, 0); err != nil {
+			return
+		}
+	} else if err := l.f.Truncate(0); err != nil {
 		return
 	}
 	l.size = 0

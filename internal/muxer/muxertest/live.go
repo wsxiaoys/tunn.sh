@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -44,6 +45,9 @@ func waitSocket(t *testing.T, timeout time.Duration, desc, sockPath string) {
 // their hub-close cleanup after calling this function (t.Cleanup runs LIFO).
 func StartDisposableRexServer(t *testing.T) (sockPath string, rexCLI func(args ...string) []byte) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("rex Unix domain socket server requires Unix")
+	}
 	if _, err := exec.LookPath("rex"); err != nil {
 		t.Skip("rex binary not in PATH")
 	}
@@ -145,6 +149,9 @@ func FindHCBinary(t *testing.T) string {
 // calling this function (t.Cleanup runs LIFO).
 func StartDisposableHCServer(t *testing.T) (hcBin, sockPath string, hcEnv []string) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("herdr-core Unix domain socket server requires Unix")
+	}
 	hcBin = FindHCBinary(t)
 
 	tmpDir, err := os.MkdirTemp("/tmp", "hc-live-*")
