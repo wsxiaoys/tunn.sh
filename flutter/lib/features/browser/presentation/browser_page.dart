@@ -256,9 +256,14 @@ class _BrowserPageState extends State<BrowserPage>
   /// Pushes the room's live node list into the workspace, so the address bar's
   /// node auto-qualification and error node picker are never stale.
   void _syncNodes() {
-    widget.workspace.updateNodes(
-      widget.roomController.room?.nodes ?? const <RoomNode>[],
-    );
+    final room = widget.roomController.room;
+    if (room == null) {
+      if (widget.roomController.status == RoomStatus.needsSetup) {
+        widget.workspace.updateNodes(const <RoomNode>[]);
+      }
+      return;
+    }
+    widget.workspace.updateNodes(room.nodes);
   }
 
   /// Enters the address bar's editable form: shows the full URL (the blurred bar

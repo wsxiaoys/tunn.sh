@@ -35,11 +35,16 @@ func (e *Engine) buildStack(ep stack.LinkEndpoint) (*stack.Stack, error) {
 
 	// Balanced TCP send/receive buffer sizing with auto-tuning for mobile
 	// memory ceilings (e.g. iOS Network Extension 50 MB limit): idle flows stay
-	// small while active bulk transfers can grow up to 2 MiB.
+	// small while active bulk transfers can grow up to the configured max.
 	rcvBuf := e.cfg.TCPReceiveBufferSize
-	rcvMax := rcvBuf * 8
-	if rcvMax < 2<<20 {
-		rcvMax = 2 << 20
+	rcvMax := e.cfg.TCPReceiveBufferMaxSize
+	if rcvMax <= 0 {
+		rcvMax = rcvBuf * 8
+		if rcvMax < 2<<20 {
+			rcvMax = 2 << 20
+		}
+	} else if rcvMax < rcvBuf {
+		rcvMax = rcvBuf
 	}
 	rcvRange := tcpip.TCPReceiveBufferSizeRangeOption{
 		Min:     4 << 10,
@@ -52,9 +57,14 @@ func (e *Engine) buildStack(ep stack.LinkEndpoint) (*stack.Stack, error) {
 	}
 
 	sndBuf := e.cfg.TCPSendBufferSize
-	sndMax := sndBuf * 8
-	if sndMax < 2<<20 {
-		sndMax = 2 << 20
+	sndMax := e.cfg.TCPSendBufferMaxSize
+	if sndMax <= 0 {
+		sndMax = sndBuf * 8
+		if sndMax < 2<<20 {
+			sndMax = 2 << 20
+		}
+	} else if sndMax < sndBuf {
+		sndMax = sndBuf
 	}
 	sndRange := tcpip.TCPSendBufferSizeRangeOption{
 		Min:     4 << 10,

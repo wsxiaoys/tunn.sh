@@ -82,6 +82,9 @@ class SocksSyncCoordinator {
     if (proxy == null || !proxy.isRunning) {
       return;
     }
+    if (_roomController.room == null) {
+      return;
+    }
     final nodes = _socksNodes();
     if (_sameNodes(nodes, _socksNodesSynced)) {
       return;

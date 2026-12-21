@@ -47,11 +47,12 @@ type Engine struct {
 	rewriteHosts map[string]struct{}
 	nodeConns    map[*trackedNodeConn]struct{}
 
-	linkEP *tunLinkEndpoint
-	stack  *stack.Stack
-	tcpSem chan struct{}
-	udpSem chan struct{}
-	dnsSem chan struct{}
+	linkEP         *tunLinkEndpoint
+	stack          *stack.Stack
+	tcpSem         chan struct{}
+	udpSem         chan struct{}
+	dnsSem         chan struct{}
+	tcpCopyBufPool sync.Pool
 
 	udpMu             sync.Mutex
 	directUDPSessions map[directUDPKey]*directUDPSession
@@ -115,6 +116,7 @@ func Start(cfg Config) (*Engine, error) {
 	realIPs := newRealIPCache(realIPCacheLimit, realIPCacheTTL)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	copyBufSize := cfg.TCPCopyBufferSize
 	e := &Engine{
 		cfg:               cfg,
 		router:            cfg.Router,
@@ -126,6 +128,12 @@ func Start(cfg Config) (*Engine, error) {
 		tcpSem:            make(chan struct{}, cfg.MaxInFlightTCP),
 		udpSem:            make(chan struct{}, cfg.MaxInFlightUDP),
 		dnsSem:            make(chan struct{}, defaultMaxInFlightDNS),
+		tcpCopyBufPool: sync.Pool{
+			New: func() any {
+				b := make([]byte, copyBufSize)
+				return &b
+			},
+		},
 		directUDPSessions: make(map[directUDPKey]*directUDPSession),
 		exitUDPSessions:   make(map[exitUDPKey]*exitUDPSession),
 		ctx:               ctx,

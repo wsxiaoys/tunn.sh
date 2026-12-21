@@ -1,16 +1,24 @@
 import 'dart:async';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
+import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/room/domain/room_client.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/core_doubles.dart';
+import '../../support/room_doubles.dart';
 import 'browser_test_support.dart';
 
 class _FakeSystemVpnService implements SystemVpnService {
@@ -1841,5 +1849,136 @@ void main() {
         expect(vpn.stopCalls, 0);
       },
     );
+
+    testWidgets(
+      'BrowserPage._syncNodes skips empty update when room is null during loading/error, but propagates on needsSetup or host key rotation',
+      (tester) async {
+        final vpn = _FakeSystemVpnService()
+          ..currentState = const SystemVpnSnapshot(
+            status: SystemVpnStatus.connected,
+            profileInstalled: true,
+            exitNodeName: 'tokyo-vps',
+            exitStatus: 'direct-wan',
+          );
+        addTearDown(vpn.close);
+
+        final workspace = BrowserWorkspaceController(
+          startProxy: () async => testSocksEndpoint,
+          systemVpn: vpn,
+        );
+        addTearDown(workspace.dispose);
+        await tester.pump();
+        expect(workspace.isSystemVpnActive, isTrue);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+
+        final fetchCompleter = Completer<RoomInfo>();
+        final roomController = RoomController(
+          InMemoryRoomRepository(paired: true),
+          _DeferredRoomClient(() => fetchCompleter.future),
+        );
+        addTearDown(roomController.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.build(
+              brightness: Brightness.dark,
+              palette: AppPalette.tunn,
+            ),
+            home: BrowserPage(
+              workspace: workspace,
+              roomController: roomController,
+              palette: AppPalette.tunn,
+              tabBodyBuilder: (_, _) => const SizedBox.shrink(),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Status is loading with room == null -> must NOT call updateNodes([])
+        // or clear exit selection.
+        expect(roomController.status, RoomStatus.loading);
+        expect(roomController.room, isNull);
+        expect(vpn.updateNodesCalls, isEmpty);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+
+        // Start init() and fail fetchRoom -> status becomes error with room == null.
+        final initFuture = roomController.init();
+        await tester.pump();
+        expect(roomController.status, RoomStatus.connecting);
+        expect(vpn.updateNodesCalls, isEmpty);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+
+        fetchCompleter.completeError(const AppFailure('offline'));
+        await initFuture;
+        await tester.pump();
+        expect(roomController.status, RoomStatus.error);
+        expect(roomController.room, isNull);
+        expect(vpn.updateNodesCalls, isEmpty);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+
+        // Apply a loaded room with tokyo-vps -> propagated and exit kept.
+        roomController.applyWatchedRoom(
+          const RoomInfo(
+            room: 'r1',
+            self: 'ios-client',
+            nodes: [
+              RoomNode(
+                name: 'tokyo-vps',
+                status: NodeStatus.online,
+                relay: true,
+                hostKey: 'ssh-ed25519 KEY1',
+              ),
+            ],
+          ),
+        );
+        await tester.pump();
+        expect(vpn.updateNodesCalls, [
+          [
+            {'name': 'tokyo-vps', 'host_key': 'ssh-ed25519 KEY1'},
+          ],
+        ]);
+        expect(workspace.exitNodeName, 'tokyo-vps');
+
+        // Rotate host key -> propagated and exit cleared.
+        roomController.applyWatchedRoom(
+          const RoomInfo(
+            room: 'r1',
+            self: 'ios-client',
+            nodes: [
+              RoomNode(
+                name: 'tokyo-vps',
+                status: NodeStatus.online,
+                relay: true,
+                hostKey: 'ssh-ed25519 KEY2',
+              ),
+            ],
+          ),
+        );
+        await tester.pump();
+        expect(vpn.updateNodesCalls.last, [
+          {'name': 'tokyo-vps', 'host_key': 'ssh-ed25519 KEY2'},
+        ]);
+        expect(workspace.exitNodeName, isNull);
+
+        // Disconnect (needsSetup) -> propagates empty list.
+        await roomController.disconnect();
+        await tester.pump();
+        expect(roomController.status, RoomStatus.needsSetup);
+        expect(vpn.updateNodesCalls.last, isEmpty);
+        expect(workspace.nodes, isEmpty);
+      },
+    );
   });
+}
+
+class _DeferredRoomClient implements RoomClient {
+  _DeferredRoomClient(this._fetch);
+
+  final Future<RoomInfo> Function() _fetch;
+
+  @override
+  Future<RoomInfo> fetchRoom({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+  }) => _fetch();
 }
