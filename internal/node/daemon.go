@@ -1,24 +1,31 @@
 package node
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"tunn.sh/internal/flock"
+	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/usersvc"
 )
 
 const (
-	unitName    = "tunn"
-	launchLabel = "sh.tunn.client"
+	unitName        = "tunn"
+	launchLabel     = "sh.tunn.client"
+	windowsTaskName = "tunn-node"
 
 	// restartDelaySeconds is how long the detached (re)start waits before it
 	// stops the running node. `connect` runs inside a session that node serves,
@@ -63,15 +70,48 @@ var (
 	// have to sit through the real ~2s.
 	disconnectWait = 2 * time.Second
 	disconnectPoll = 50 * time.Millisecond
+
+	// isElevated reports whether the current process has an elevated token
+	// (Administrator on Windows). Seamable for tests.
+	isElevated = defaultIsElevated
+
+	// currentUserID returns the current user's SID (Windows) or UID/username.
+	// Seamable for tests.
+	currentUserID = defaultCurrentUserID
+
+	// signalStopEvent signals a running Windows daemon's named graceful-stop
+	// Event so it can flush lease removal before falling back to killPID.
+	// Seamable for tests; no-op returning false on Unix.
+	signalStopEvent = defaultSignalStopEvent
 )
+
+func defaultCurrentUserID() (string, error) {
+	u, err := user.Current()
+	if err != nil {
+		return "", err
+	}
+	if u.Uid != "" {
+		return u.Uid, nil
+	}
+	return u.Username, nil
+}
+
+// stopEventName returns the per-state-dir Windows named Event name used for
+// graceful shutdown signaling between Disconnect and a running daemon.
+func stopEventName(stateDir string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(stateDir))))
+	return `Local\tunn-node-stop-` + hex.EncodeToString(sum[:8])
+}
 
 // InstallResult describes what InstallDaemon installed: the unit / pid file it
 // wrote, whether it fell back to a self-managed detached process (no usable
-// user service manager), and — for the fallback — the command to place in a
-// container entrypoint or startup hook so the node also survives a restart.
+// user service manager), whether a boot-level (system) task was installed on
+// Windows, and — for the fallback — the command to place in a container
+// entrypoint or startup hook so the node also survives a restart.
 type InstallResult struct {
 	Path     string
 	Fallback bool
+	System   bool
 	Command  string
 }
 
@@ -127,10 +167,98 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 		} else {
 			fmt.Fprintln(log, "tunn.sh: launchd is not reachable here; using a background node")
 		}
+	case "windows":
+		res, handled, err := installWindowsDaemon(cfg, spec, opt, log)
+		if handled {
+			return res, err
+		}
 	default:
 		fmt.Fprintf(log, "tunn.sh: no user service manager on %s; using a background node\n", goos)
 	}
 	return installDetached(cfg, bin, log)
+}
+
+// installWindowsDaemon resolves Windows persistence mode (Auto / --system /
+// --session) and attempts to register a Windows Task Scheduler task. It returns
+// handled=true on success or on a hard --system error (never silently
+// downgrading --system); handled=false falls through to installDetached.
+func installWindowsDaemon(cfg Config, spec usersvc.Spec, opt usersvc.Options, log io.Writer) (InstallResult, bool, error) {
+	var systemTask bool
+	switch cfg.Persist {
+	case PersistSystem:
+		if !isElevated() {
+			return InstallResult{}, true, errors.New("--system requires an elevated (Administrator) PowerShell; re-run as Administrator or omit --system for a session-level task")
+		}
+		systemTask = true
+	case PersistSession:
+		systemTask = false
+	case PersistAuto:
+		systemTask = isElevated()
+	default:
+		return InstallResult{}, true, fmt.Errorf("unknown persistence mode %q", cfg.Persist)
+	}
+
+	if !usersvc.SchtasksReachable(runService) {
+		if cfg.Persist == PersistSystem {
+			return InstallResult{}, true, errors.New("Windows Task Scheduler (schtasks) is not reachable; cannot install --system task")
+		}
+		fmt.Fprintln(log, "tunn.sh: Windows Task Scheduler (schtasks) is not reachable here; using a background node")
+		return InstallResult{}, false, nil
+	}
+
+	userID, err := currentUserID()
+	if err != nil || userID == "" {
+		if cfg.Persist == PersistSystem {
+			return InstallResult{}, true, fmt.Errorf("cannot resolve current user ID for --system task: %v", err)
+		}
+		fmt.Fprintf(log, "tunn.sh: cannot resolve current user ID (%v); using a background node\n", err)
+		return InstallResult{}, false, nil
+	}
+
+	winSpec := windowsDaemonSpec(spec, systemTask)
+	path, err := usersvc.InstallSchtasks(cfg.StateDir, userID, winSpec, opt)
+	if err != nil {
+		if cfg.Persist == PersistSystem {
+			return InstallResult{}, true, fmt.Errorf("installing boot-level scheduled task: %w", err)
+		}
+		fmt.Fprintf(log, "tunn.sh: Task Scheduler install failed (%v); using a background node\n", err)
+		return InstallResult{}, false, nil
+	}
+	if systemTask {
+		fmt.Fprintln(log, "tunn.sh: installed boot-level scheduled task (S4U + BootTrigger); starts at boot and survives sign-out")
+	} else if cfg.Persist == PersistAuto {
+		fmt.Fprintln(log, "tunn.sh: installed session-level scheduled task (starts at logon); re-run from an elevated PowerShell (or pass --system) for boot-level persistence")
+	}
+	return InstallResult{Path: path, System: systemTask}, true, nil
+}
+
+func windowsDaemonSpec(spec usersvc.Spec, systemTask bool) usersvc.Spec {
+	winSpec := spec
+	winSpec.UnitName = windowsTaskName
+	winSpec.System = systemTask
+	winSpec.Argv = append(append([]string(nil), spec.Argv...), "--log", spec.LogPath)
+	return winSpec
+}
+
+// taskXMLIsSystem reports whether an existing UTF-16 LE Task Scheduler XML file
+// at path was registered as a system/boot-level task (<BootTrigger>).
+func taskXMLIsSystem(path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) < 4 {
+		return false
+	}
+	if raw[0] == 0xFF && raw[1] == 0xFE {
+		body := raw[2:]
+		if len(body)%2 != 0 {
+			return false
+		}
+		u := make([]uint16, len(body)/2)
+		for i := range u {
+			u[i] = binary.LittleEndian.Uint16(body[i*2:])
+		}
+		return strings.Contains(string(utf16.Decode(u)), "<BootTrigger>")
+	}
+	return strings.Contains(string(raw), "<BootTrigger>")
 }
 
 // daemonSpec is the user service `tunn connect` installs: `tunn _daemon --relay
@@ -225,6 +353,19 @@ func refreshInstall(cfg Config, spec usersvc.Spec) {
 		if _, err := usersvc.InstallLaunchd(home, spec, opt); err != nil {
 			fmt.Fprintf(log, "tunn.sh: refreshing the launchd plist: %v\n", err)
 		}
+	case "windows":
+		taskPath := usersvc.TaskXMLPath(cfg.StateDir, windowsTaskName)
+		if !usersvc.FileExists(taskPath) {
+			return
+		}
+		userID, err := currentUserID()
+		if err != nil || userID == "" {
+			return
+		}
+		winSpec := windowsDaemonSpec(spec, taskXMLIsSystem(taskPath))
+		if _, err := usersvc.InstallSchtasks(cfg.StateDir, userID, winSpec, opt); err != nil {
+			fmt.Fprintf(log, "tunn.sh: refreshing the scheduled task: %v\n", err)
+		}
 	}
 }
 
@@ -283,6 +424,9 @@ func installDetached(cfg Config, bin string, log io.Writer) (InstallResult, erro
 // pid once it holds the lock, so a refused start leaves the running node's pid
 // (and thus the next replace) intact.
 func detachedScript(cfg Config, bin string, oldPID int) string {
+	if goos == "windows" {
+		return detachedScriptWindows(cfg, bin, oldPID)
+	}
 	var b strings.Builder
 	if oldPID > 0 {
 		fmt.Fprintf(&b, "sleep %d\n", restartDelaySeconds)
@@ -301,6 +445,29 @@ func detachedScript(cfg Config, bin string, oldPID int) string {
 	}
 	fmt.Fprintf(&b, "%s </dev/null >>%s 2>&1 &\n", strings.Join(q, " "), shQuote(logPath))
 	return b.String()
+}
+
+func detachedScriptWindows(cfg Config, bin string, oldPID int) string {
+	var b strings.Builder
+	if oldPID > 0 {
+		fmt.Fprintf(&b, "Start-Sleep -Seconds %d; ", restartDelaySeconds)
+		fmt.Fprintf(&b, "Stop-Process -Id %d -Force -ErrorAction SilentlyContinue; ", oldPID)
+	}
+	if cfg.DirectPort > 0 {
+		fmt.Fprintf(&b, "$env:TUNN_DIRECT_PORT = '%d'; ", cfg.DirectPort)
+	} else if os.Getenv("TUNN_DIRECT_PORT") != "" {
+		b.WriteString("Remove-Item Env:TUNN_DIRECT_PORT -ErrorAction SilentlyContinue; ")
+	}
+	words := append(daemonArgs(cfg, bin), "--log", daemonLogPath(cfg.StateDir))
+	fmt.Fprintf(&b, "& %s", psQuote(words[0]))
+	for _, w := range words[1:] {
+		fmt.Fprintf(&b, " %s", psQuote(w))
+	}
+	return b.String()
+}
+
+func psQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
 // pidFilePath is the pid file the daemon records itself in — and the file whose
@@ -458,13 +625,18 @@ func Status(cfg Config) DaemonStatus {
 	st := DaemonStatus{
 		StateDir: cfg.StateDir,
 		LogPath:  filepath.Join(cfg.StateDir, "daemon.log"),
-		Binary:   filepath.Join(cfg.CacheDir, "tunn"),
+		Binary:   filepath.Join(cfg.CacheDir, selfupdate.BinaryNameFor(goos)),
 	}
 	if home, err := userHomeDir(); err == nil && home != "" {
 		if p := usersvc.UnitPath(home, unitName); usersvc.FileExists(p) {
 			st.Mode, st.UnitPath = "systemd", p
 		} else if p := usersvc.PlistPath(home, launchLabel); usersvc.FileExists(p) {
 			st.Mode, st.UnitPath = "launchd", p
+		}
+	}
+	if st.Mode == "" && cfg.StateDir != "" {
+		if p := usersvc.TaskXMLPath(cfg.StateDir, windowsTaskName); usersvc.FileExists(p) {
+			st.Mode, st.UnitPath = "schtasks", p
 		}
 	}
 	st.Running = daemonRunning(cfg.StateDir)
@@ -538,10 +710,31 @@ func Disconnect(cfg Config) ([]string, error) {
 		}
 		actions = append(actions, got...)
 	}
+	if cfg.StateDir != "" {
+		// On Windows, signal the named graceful-stop Event before `schtasks /End`
+		// so a Task Scheduler-managed daemon can flush lease removal cleanly
+		// rather than being hard-terminated immediately. No-op on Unix.
+		if daemonRunning(cfg.StateDir) {
+			if pid := readPID(pidFilePath(cfg.StateDir)); pid > 0 && signalStopEvent(cfg.StateDir) {
+				deadline := time.Now().Add(disconnectWait)
+				for pidAlive(pid) && time.Now().Before(deadline) {
+					time.Sleep(disconnectPoll)
+				}
+				if !pidAlive(pid) {
+					actions = append(actions, fmt.Sprintf("stopped the node daemon (pid %d)", pid))
+				}
+			}
+		}
+		got, err := usersvc.UninstallSchtasks(cfg.StateDir, windowsTaskName, runService)
+		if err != nil {
+			return append(actions, got...), err
+		}
+		actions = append(actions, got...)
+	}
 
-	// Detached / still-running daemon: it holds no unit, so stop it directly.
-	// daemonRunning guards against signalling a stale pid that has since been
-	// reused by an unrelated process.
+	// Detached / still-running daemon: it holds no unit (or survived supervisor
+	// teardown), so stop it directly. daemonRunning guards against signalling a
+	// stale pid that has since been reused by an unrelated process.
 	if daemonRunning(cfg.StateDir) {
 		if pid := readPID(pidFilePath(cfg.StateDir)); pid > 0 {
 			if err := killPID(pid); err != nil && !isNoSuchProcess(err) {

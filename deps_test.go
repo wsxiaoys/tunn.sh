@@ -475,13 +475,12 @@ func TestServerBoundaryDeps(t *testing.T) {
 	}
 }
 
-// The Windows device-only build of cmd/tunn stays lean: no node daemon/muxers,
-// no server-side state, no Redis, no TUI/Charm stack, and no stdlib testing.
+// The Windows build of cmd/tunn supports both device and node modes while
+// staying free of server-side state, Redis, the TUI/Charm stack, and stdlib
+// testing.
 func TestWindowsClientDeps(t *testing.T) {
 	t.Parallel()
 	bad := []string{
-		"tunn.sh/internal/node",
-		"tunn.sh/internal/muxer",
 		"tunn.sh/internal/mesh",
 		"tunn.sh/internal/store",
 		"tunn.sh/internal/server",

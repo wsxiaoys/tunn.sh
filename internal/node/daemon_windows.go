@@ -3,6 +3,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"os/exec"
 	"syscall"
@@ -56,4 +57,72 @@ func defaultKillPID(pid int) error {
 
 func isNoSuchProcess(err error) bool {
 	return errors.Is(err, windows.ERROR_INVALID_PARAMETER)
+}
+
+func defaultIsElevated() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}
+
+// watchStopEvent creates a manual-reset Windows named Event
+// (Local\tunn-node-stop-<hash>) for stateDir and cancels the returned context
+// when Disconnect or another controller signals it, allowing Run to flush
+// lease removal and clean up daemon.json before exiting.
+func watchStopEvent(ctx context.Context, stateDir string) (context.Context, func()) {
+	if stateDir == "" {
+		return ctx, func() {}
+	}
+	namePtr, err := windows.UTF16PtrFromString(stopEventName(stateDir))
+	if err != nil {
+		return ctx, func() {}
+	}
+	stopEv, err := windows.CreateEvent(nil, 1, 0, namePtr)
+	if err != nil {
+		return ctx, func() {}
+	}
+	// Reset in case a stale handle in the same session left the event signaled.
+	_ = windows.ResetEvent(stopEv)
+
+	wakeEv, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_ = windows.CloseHandle(stopEv)
+		return ctx, func() {}
+	}
+
+	childCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handles := []windows.Handle{stopEv, wakeEv}
+		ev, err := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)
+		if err == nil && ev == windows.WAIT_OBJECT_0 {
+			cancel()
+		}
+	}()
+
+	cleanup := func() {
+		_ = windows.SetEvent(wakeEv)
+		<-done
+		cancel()
+		_ = windows.CloseHandle(wakeEv)
+		_ = windows.CloseHandle(stopEv)
+	}
+	return childCtx, cleanup
+}
+
+// defaultSignalStopEvent opens and signals the daemon's named graceful-stop
+// Event for stateDir. Returns true if the event existed and was signaled.
+func defaultSignalStopEvent(stateDir string) bool {
+	if stateDir == "" {
+		return false
+	}
+	namePtr, err := windows.UTF16PtrFromString(stopEventName(stateDir))
+	if err != nil {
+		return false
+	}
+	h, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, namePtr)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(h)
+	return windows.SetEvent(h) == nil
 }

@@ -3,7 +3,9 @@
 package node
 
 import (
+	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -24,4 +26,16 @@ func defaultKillPID(pid int) error {
 
 func isNoSuchProcess(err error) bool {
 	return errors.Is(err, syscall.ESRCH)
+}
+
+func defaultIsElevated() bool {
+	return os.Geteuid() == 0
+}
+
+func watchStopEvent(ctx context.Context, _ string) (context.Context, func()) {
+	return ctx, func() {}
+}
+
+func defaultSignalStopEvent(_ string) bool {
+	return false
 }

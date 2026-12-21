@@ -42,6 +42,9 @@ func TestUsageListsStatusAndDisconnect(t *testing.T) {
 // summary, and — crucially — no files created.
 func TestStatusStopped(t *testing.T) {
 	_, state := statusEnv(t)
+	prevFetch := upFetchStatus
+	upFetchStatus = func(string) ([]byte, bool) { return nil, false }
+	t.Cleanup(func() { upFetchStatus = prevFetch })
 	var out, errb strings.Builder
 	if code := statusCmd(nil, &out, &errb); code != exitErr {
 		t.Fatalf("status exit = %d, want %d (stderr %q)", code, exitErr, errb.String())
@@ -64,6 +67,9 @@ func TestStatusStopped(t *testing.T) {
 // `tunn status --json` emits one parseable object with the documented fields.
 func TestStatusJSON(t *testing.T) {
 	_, state := statusEnv(t)
+	prevFetch := upFetchStatus
+	upFetchStatus = func(string) ([]byte, bool) { return nil, false }
+	t.Cleanup(func() { upFetchStatus = prevFetch })
 	var out, errb strings.Builder
 	if code := statusCmd([]string{"--json"}, &out, &errb); code != exitErr {
 		t.Fatalf("status --json exit = %d, want %d", code, exitErr)

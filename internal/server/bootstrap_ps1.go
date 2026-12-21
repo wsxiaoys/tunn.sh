@@ -210,3 +210,94 @@ func clientInstallScriptHTTPPS1(clients *clientSet, dlBaseURL, reqBaseURL string
 `
 	return ps1BuildInstallScript(clients, "", fetchBody)
 }
+
+const noClientScriptPS1 = `& {
+[Console]::Error.WriteLine('tunn.sh: this server has no Windows tunn client binary to hand out')
+exit 1
+}
+`
+
+// bootstrapScriptPS1 is the Windows PowerShell (5.1 and 7+) bootstrapper
+// printed by `ssh tunn.sh connect --ps1`. It downloads and SHA-256-verifies
+// tunn.exe into $cache\tunn.exe, updates User PATH and session PATH, and
+// invokes `& $bin connect --relay <relay> ...` forwarding --foreground,
+// --shell, --system, and --session. Wrapped in `& { ... }` so local variables
+// and $ErrorActionPreference stay isolated from the caller's session when piped
+// to `Out-String | iex`.
+func bootstrapScriptPS1(pub Public, clients *clientSet, dlBaseURL string, opts connectOpts) string {
+	if ps1PlatformSums(clients) == "" {
+		return noClientScriptPS1
+	}
+	fetch := clientInstallScriptPS1(pub, clients, dlBaseURL)
+	progress := ""
+	if dlBaseURL != "" {
+		progress = "$ProgressPreference = 'SilentlyContinue'\n"
+	}
+	var args []string
+	args = append(args, "connect", "--relay", psq(pub.Jump()))
+	if opts.foreground {
+		args = append(args, "--foreground")
+	}
+	if opts.shell != "" {
+		args = append(args, "--shell", psq(opts.shell))
+	}
+	if opts.system {
+		args = append(args, "--system")
+	}
+	if opts.session {
+		args = append(args, "--session")
+	}
+	return `# tunn.sh bootstrapper (PowerShell) — run:  ` + pub.SSH() + ` connect --ps1 | Out-String | iex
+& {
+$ErrorActionPreference = 'Stop'
+` + progress + fetch + `if (-not (Test-Path -LiteralPath $bin)) {
+  throw "tunn.sh: failed to install tunn.exe for $platform"
+}
+$prevCache = $env:TUNN_CACHE
+$prevSSH = $env:TUNN_SSH
+$prevEAP = $ErrorActionPreference
+$env:TUNN_CACHE = $cache
+$env:TUNN_SSH = $sshSpec
+$ErrorActionPreference = 'Continue'
+try {
+  & $bin ` + strings.Join(args, " ") + `
+  if ($LASTEXITCODE -ne 0) { throw "tunn.exe connect failed (exit $LASTEXITCODE)" }
+} finally {
+  $env:TUNN_CACHE = $prevCache
+  $env:TUNN_SSH = $prevSSH
+  $ErrorActionPreference = $prevEAP
+}
+}
+`
+}
+
+func deniedScriptPS1(pub Public, key string) string {
+	msg := "tunn.sh: this machine's SSH key is not authorized as a node.\n" +
+		"Authorize it from the room's TUI (a device key, " + pub.SSH() + ", [1] nodes -> a):\n\n" +
+		"  " + key + "\n\n" +
+		"Or join with an invite code minted there ([1] nodes -> i):\n\n" +
+		"  " + pub.SSH() + " connect --ps1 --code <code> | Out-String | iex\n"
+	return "& {\n[Console]::Error.WriteLine(" + psq(msg) + ")\nexit 1\n}\n"
+}
+
+func inviteErrorScriptPS1(pub Public, reason string) string {
+	msg := "tunn.sh: " + reason + "\n" +
+		"Mint an invite code in the room's TUI (a device key, " + pub.SSH() + ", [1] nodes -> i), then run:\n\n" +
+		"  " + pub.SSH() + " connect --ps1 --code <code> | Out-String | iex\n"
+	return "& {\n[Console]::Error.WriteLine(" + psq(msg) + ")\nexit 1\n}\n"
+}
+
+func alreadyNodeScriptPS1(pub Public, roomID, nodeName string) string {
+	nodeDesc := "a node"
+	removeTarget := "this node"
+	if nodeName != "" {
+		nodeDesc = "node " + nodeName
+		removeTarget = "node " + nodeName
+	}
+	msg := "tunn.sh: this machine's SSH key is already enrolled as " + nodeDesc + " in room " + roomID + ".\n" +
+		"An SSH key can only belong to one room, so --code was not used.\n\n" +
+		"To reinstall or reconnect it in room " + roomID + ", run:\n\n" +
+		"  " + pub.SSH() + " connect --ps1 | Out-String | iex\n\n" +
+		"To move it to a different room, remove " + removeTarget + " (or close room " + roomID + ") in room " + roomID + "'s TUI first, then re-run the invite command.\n"
+	return "& {\n[Console]::Error.WriteLine(" + psq(msg) + ")\nexit 1\n}\n"
+}
