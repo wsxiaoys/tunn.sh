@@ -191,7 +191,6 @@ class _ExitNodeSubView extends StatelessWidget {
           onBack: onBack,
         ),
         BrowserSheetHeader(
-          leading: TunnIconWell.icon(Icons.outbound_rounded),
           title: 'Exit node',
           subtitle: vpnModeEnabled
               ? 'Route device traffic through a room node'
@@ -722,7 +721,6 @@ class _HostRewriteSubView extends StatelessWidget {
           onBack: onBack,
         ),
         BrowserSheetHeader(
-          leading: TunnIconWell.icon(Icons.swap_horiz_rounded),
           title: 'Host rewrite',
           subtitle: 'Rewrite HTTP Host header to localhost',
         ),
