@@ -360,8 +360,15 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 	//    UDP, and outbound SSH), this proves the node reaches the relay over
 	//    WebSocket (:443 fallback) as a restricted non-admin user.
 	wsURL := fmt.Sprintf("ws://127.0.0.1:%d", wsPort)
+	sshExe := `C:\Windows\System32\OpenSSH\ssh.exe`
+	if _, err := os.Stat(sshExe); err != nil {
+		if p, lerr := exec.LookPath("ssh"); lerr == nil {
+			sshExe = p
+		}
+	}
+	t.Logf("using ssh binary: %s", sshExe)
 	nodeDaemonEnv := append(append([]string(nil), lowPrivEnv...),
-		fmt.Sprintf("TUNN_SSH=ssh -F %s -i %s", nodeSSHConfig, nodeKeyPath),
+		fmt.Sprintf("TUNN_SSH=%s -F %s -i %s", sshExe, nodeSSHConfig, nodeKeyPath),
 		"TUNN_SSH_443=auto",
 		"TUNN_SSH_443_URL="+wsURL,
 	)
@@ -400,7 +407,7 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 			sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer sCancel()
 			pc := fmt.Sprintf(`"%s" _ssh443 -i %s %s`, strings.ReplaceAll(nodeBin, `\`, "/"), strings.ReplaceAll(nodeKeyPath, `\`, "/"), wsURL)
-			sOut, sErr, sCode, sRunErr := runAsUser(sCtx, cred, "ssh", []string{"-vv", "-F", nodeSSHConfig, "-i", nodeKeyPath, "-T", "-s", "-o", "ProxyCommand=" + pc, "-p", strconv.Itoa(deadPort), "127.0.0.1", "tunn-node"}, profile, lowPrivEnv, logDir, "diag-ssh")
+			sOut, sErr, sCode, sRunErr := runAsUser(sCtx, cred, sshExe, []string{"-vv", "-F", nodeSSHConfig, "-i", nodeKeyPath, "-T", "-s", "-o", "ProxyCommand=" + pc, "-p", strconv.Itoa(deadPort), "127.0.0.1", "tunn-node"}, profile, lowPrivEnv, logDir, "diag-ssh")
 			t.Logf("diag ssh -vv (code=%d err=%v):\nstdout=%q\nstderr=%q", sCode, sRunErr, sOut, sErr)
 		}
 	})
