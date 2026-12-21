@@ -614,10 +614,16 @@ func (c *Client) probeBackoffFor(attempt int) time.Duration {
 	if len(c.probeBackoff) == 0 {
 		return DefaultProbeBackoff[0]
 	}
+	var d time.Duration
 	if attempt >= len(c.probeBackoff) {
-		return c.probeBackoff[len(c.probeBackoff)-1]
+		d = c.probeBackoff[len(c.probeBackoff)-1]
+	} else {
+		d = c.probeBackoff[attempt]
 	}
-	return c.probeBackoff[attempt]
+	if d <= 0 {
+		return DefaultProbeBackoff[0]
+	}
+	return d
 }
 
 func (c *Client) prepareProbeLocked(
