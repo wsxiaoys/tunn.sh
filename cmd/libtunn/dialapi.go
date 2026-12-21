@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"tunn.sh/internal/device/bridge"
+	"tunn.sh/internal/tnet"
 	"tunn.sh/internal/x/link"
 )
 
@@ -26,6 +27,12 @@ type dialSession interface {
 // to exercise the C-API framing and lifecycle without dialing a network.
 var dialStartSession = func(cfg bridge.Config) (dialSession, error) {
 	return bridge.Start(cfg)
+}
+
+// dialRelayTransport builds the link.RelayTransport for one dial session;
+// tests can swap it to verify target and port propagation.
+var dialRelayTransport = func(c *tnet.Client, target, port string) link.RelayTransport {
+	return c.RelayTransport(target, port)
 }
 
 // dialBeforeOnLinkLock is an optional test hook called right before OnLink
@@ -60,7 +67,13 @@ func dialStart(
 	postBytes func([]byte) bool,
 	postString func(string) bool,
 ) string {
-	cfg, err := relayConfig(relay, user, keyPEM, hostKeyLine)
+	_ = user // relay and node sshd authorize by key; tnet defaults SSH user to "tunn"
+	normalizedRelay := normalizeRelay(relay)
+	client, err := libtunnClient(normalizedRelay, keyPEM, hostKeyLine)
+	if err != nil {
+		return errorJSON(err)
+	}
+	cfg, err := relayConfig(normalizedRelay, "tunn", keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
@@ -89,6 +102,7 @@ func dialStart(
 		Signer:     cfg.Signer,
 		HostKey:    cfg.HostKey,
 		HostKeyPin: cfg.HostKeyPin,
+		Transport:  dialRelayTransport(client, target, port),
 		Room:       room,
 		Cache:      libtunnCache,
 		Log:        appDebugLog.writerFor(target),

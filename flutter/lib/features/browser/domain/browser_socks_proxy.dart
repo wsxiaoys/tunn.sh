@@ -24,20 +24,13 @@ class SocksNode {
   String toString() => 'SocksNode($name)';
 }
 
-/// The loopback endpoint a running SOCKS5 proxy listens on, plus the fresh
-/// username/password the engine generated for this run. The WebView's proxy
-/// configuration and its credentials come from here.
+/// The loopback endpoint a running unauthenticated SOCKS5 proxy listens on.
+/// The WebView's proxy configuration comes from here.
 class TunnSocksEndpoint {
-  const TunnSocksEndpoint({
-    required this.addr,
-    required this.user,
-    required this.password,
-  });
+  const TunnSocksEndpoint({required this.addr});
 
   /// The proxy's loopback address (`127.0.0.1:<port>`).
   final String addr;
-  final String user;
-  final String password;
 
   /// The host half of [addr].
   String get host => addr.substring(0, addr.lastIndexOf(':'));
@@ -47,13 +40,10 @@ class TunnSocksEndpoint {
 
   @override
   bool operator ==(Object other) =>
-      other is TunnSocksEndpoint &&
-      other.addr == addr &&
-      other.user == user &&
-      other.password == password;
+      other is TunnSocksEndpoint && other.addr == addr;
 
   @override
-  int get hashCode => Object.hash(addr, user, password);
+  int get hashCode => addr.hashCode;
 
   @override
   String toString() => 'TunnSocksEndpoint($addr)';
@@ -61,8 +51,8 @@ class TunnSocksEndpoint {
 
 /// Lifecycle contract for the room's in-process SOCKS5 proxy.
 abstract interface class BrowserSocksProxy {
-  /// The running proxy's loopback endpoint and credentials, or null when the
-  /// proxy is not running.
+  /// The running proxy's loopback endpoint, or null when the proxy is not
+  /// running.
   TunnSocksEndpoint? get endpoint;
 
   /// Whether the proxy is running.

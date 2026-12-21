@@ -79,19 +79,15 @@ void main() {
       final first = controller.newTab();
       final second = controller.newTab();
 
-      const rebound = TunnSocksEndpoint(
-        addr: '127.0.0.1:60000',
-        user: 'abcd',
-        password: 'ef01',
-      );
+      const rebound = TunnSocksEndpoint(addr: '127.0.0.1:60000');
       await controller.updateProxyEndpoint(rebound);
 
       expect(controller.endpoint, rebound);
       expect(factory.drivers[0].proxyUpdates, [
-        ('127.0.0.1', 60000, 'abcd', 'ef01'),
+        ('127.0.0.1', 60000, '', ''),
       ]);
       expect(factory.drivers[1].proxyUpdates, [
-        ('127.0.0.1', 60000, 'abcd', 'ef01'),
+        ('127.0.0.1', 60000, '', ''),
       ]);
       // The tabs themselves are untouched.
       expect(controller.tabs, containsAll(<BrowserTab>[first, second]));
@@ -115,11 +111,7 @@ void main() {
       final gate = Completer<void>();
       factory.drivers[0].proxyGate = gate.future;
 
-      const rebound = TunnSocksEndpoint(
-        addr: '127.0.0.1:60000',
-        user: 'abcd',
-        password: 'ef01',
-      );
+      const rebound = TunnSocksEndpoint(addr: '127.0.0.1:60000');
       final pending = controller.updateProxyEndpoint(rebound);
       await pumpEventQueue();
       await controller.closeTab(first.id);
@@ -127,7 +119,7 @@ void main() {
 
       await expectLater(pending, completes);
       expect(factory.drivers[1].proxyUpdates, const <(String, int, String, String)>[
-        ('127.0.0.1', 60000, 'abcd', 'ef01'),
+        ('127.0.0.1', 60000, '', ''),
       ]);
     });
   });
@@ -1099,17 +1091,13 @@ void main() {
       );
       await pumpEventQueue();
 
-      const rebound = TunnSocksEndpoint(
-        addr: '127.0.0.1:54321',
-        user: 'u',
-        password: 'p',
-      );
+      const rebound = TunnSocksEndpoint(addr: '127.0.0.1:54322');
       await controller.updateProxyEndpoint(rebound);
 
       final persistentDriver = factory.drivers[0];
       final ephemeralDriver = factory.drivers[1];
-      expect(persistentDriver.proxyUpdates.last.$2, 54321);
-      expect(ephemeralDriver.proxyUpdates.last.$2, 54321);
+      expect(persistentDriver.proxyUpdates.last.$2, 54322);
+      expect(ephemeralDriver.proxyUpdates.last.$2, 54322);
       expect(controller.ephemeralTab(ephemeral.id), same(ephemeral));
     });
 
@@ -1313,11 +1301,7 @@ void main() {
 
         final afterEnsure = proxyNotifies;
         await controller.updateProxyEndpoint(
-          const TunnSocksEndpoint(
-            addr: '127.0.0.1:60001',
-            user: 'u',
-            password: 'p',
-          ),
+          const TunnSocksEndpoint(addr: '127.0.0.1:60001'),
         );
         expect(proxyNotifies, afterEnsure + 1);
         expect(tabNotifies, 0);

@@ -1,0 +1,762 @@
+package tnet
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/device/relayssh"
+	"tunn.sh/internal/exit"
+)
+
+// fakeSSHNode is a minimal in-process SSH server accepting direct-tcpip
+// channels and forwarding them to 127.0.0.1:<port> so ListenProxy tests can
+// exercise the full .tunn routing path without any relay or external network.
+type fakeSSHNode struct {
+	addr        string
+	hostKeyLine string
+	pubKey      ssh.PublicKey
+}
+
+func startFakeSSHNode(t *testing.T, authorized ssh.PublicKey) *fakeSSHNode {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate fake node key: %v", err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("new fake node signer: %v", err)
+	}
+	cfg := &ssh.ServerConfig{
+		ServerVersion: "SSH-2.0-fake-tnet-node",
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if !bytes.Equal(key.Marshal(), authorized.Marshal()) {
+				return nil, errors.New("unauthorized key")
+			}
+			return nil, nil
+		},
+	}
+	cfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen fake ssh node: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serveFakeSSHConn(c, cfg)
+		}
+	}()
+
+	return &fakeSSHNode{
+		addr:        ln.Addr().String(),
+		hostKeyLine: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey()))),
+		pubKey:      hostSigner.PublicKey(),
+	}
+}
+
+func serveFakeSSHConn(c net.Conn, cfg *ssh.ServerConfig) {
+	sc, chans, reqs, err := ssh.NewServerConn(c, cfg)
+	if err != nil {
+		_ = c.Close()
+		return
+	}
+	defer sc.Close()
+	go ssh.DiscardRequests(reqs)
+	for nc := range chans {
+		if nc.ChannelType() != "direct-tcpip" {
+			_ = nc.Reject(ssh.UnknownChannelType, "unsupported")
+			continue
+		}
+		var d struct {
+			Host     string
+			Port     uint32
+			OrigHost string
+			OrigPort uint32
+		}
+		if err := ssh.Unmarshal(nc.ExtraData(), &d); err != nil {
+			_ = nc.Reject(ssh.ConnectionFailed, "bad payload")
+			continue
+		}
+		target := net.JoinHostPort(d.Host, strconv.Itoa(int(d.Port)))
+		ch, creqs, err := nc.Accept()
+		if err != nil {
+			continue
+		}
+		go ssh.DiscardRequests(creqs)
+		backend, err := net.DialTimeout("tcp", target, 5*time.Second)
+		if err != nil {
+			_ = ch.Close()
+			continue
+		}
+		go func() {
+			defer ch.Close()
+			defer backend.Close()
+			done := make(chan struct{}, 2)
+			go func() {
+				_, _ = io.Copy(backend, ch)
+				if tc, ok := backend.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+				done <- struct{}{}
+			}()
+			go func() {
+				_, _ = io.Copy(ch, backend)
+				_ = ch.CloseWrite()
+				done <- struct{}{}
+			}()
+			<-done
+			<-done
+		}()
+	}
+}
+
+// localSSHNodeDialer implements exitdial.NodeDialer by dialing a map of
+// in-process fakeSSHNode instances.
+type localSSHNodeDialer struct {
+	signer ssh.Signer
+	mu     sync.Mutex
+	nodes  map[string]*fakeSSHNode
+	dials  atomic.Int32
+}
+
+func (d *localSSHNodeDialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (*ssh.Client, func(), error) {
+	d.dials.Add(1)
+	d.mu.Lock()
+	fn, ok := d.nodes[node]
+	d.mu.Unlock()
+	if !ok {
+		return nil, nil, fmt.Errorf("unknown fake node %q", node)
+	}
+	var dialer net.Dialer
+	raw, err := dialer.DialContext(ctx, "tcp", fn.addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	cc, chans, reqs, err := ssh.NewClientConn(raw, fn.addr, &ssh.ClientConfig{
+		User:            "tunn",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(d.signer)},
+		HostKeyCallback: ssh.FixedHostKey(hostKey),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		_ = raw.Close()
+		return nil, nil, err
+	}
+	client := ssh.NewClient(cc, chans, reqs)
+	return client, func() { _ = client.Close() }, nil
+}
+
+func socks5HTTPGet(t *testing.T, proxyAddr string, methods []byte, sendUserPass bool, user, pass, targetHost string, targetPort uint16, path string) string {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy %s: %v", proxyAddr, err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+
+	greeting := append([]byte{0x05, byte(len(methods))}, methods...)
+	if _, err := c.Write(greeting); err != nil {
+		t.Fatalf("write greeting: %v", err)
+	}
+	var chosen [2]byte
+	if _, err := io.ReadFull(c, chosen[:]); err != nil {
+		t.Fatalf("read method reply: %v", err)
+	}
+	wantMethod := byte(0x00)
+	if sendUserPass {
+		wantMethod = 0x02
+	}
+	if chosen != [2]byte{0x05, wantMethod} {
+		t.Fatalf("chosen method = %x, want [05 %02x]", chosen, wantMethod)
+	}
+	if sendUserPass {
+		var authReq []byte
+		authReq = append(authReq, 0x01, byte(len(user)))
+		authReq = append(authReq, user...)
+		authReq = append(authReq, byte(len(pass)))
+		authReq = append(authReq, pass...)
+		if _, err := c.Write(authReq); err != nil {
+			t.Fatalf("write RFC 1929 auth: %v", err)
+		}
+		var authRep [2]byte
+		if _, err := io.ReadFull(c, authRep[:]); err != nil {
+			t.Fatalf("read RFC 1929 reply: %v", err)
+		}
+		if authRep != [2]byte{0x01, 0x00} {
+			t.Fatalf("auth reply = %x, want [01 00]", authRep)
+		}
+	}
+
+	var req []byte
+	req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(targetHost)))
+	req = append(req, targetHost...)
+	var portBuf [2]byte
+	binary.BigEndian.PutUint16(portBuf[:], targetPort)
+	req = append(req, portBuf[:]...)
+	if _, err := c.Write(req); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	var rep [10]byte
+	if _, err := io.ReadFull(c, rep[:]); err != nil {
+		t.Fatalf("read CONNECT reply: %v", err)
+	}
+	if rep[0] != 0x05 || rep[1] != 0x00 {
+		t.Fatalf("CONNECT reply = %x, want [05 00]", rep[:2])
+	}
+
+	_, err = fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n", path, targetHost, targetPort)
+	if err != nil {
+		t.Fatalf("write HTTP GET: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatalf("read HTTP response: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return string(body)
+}
+
+func TestListenProxyDefaultAddrAndNoNetworkIO(t *testing.T) {
+	t.Parallel()
+	signer, _ := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	c.roomInfoFn = func(context.Context, relayssh.RelayClientConfig) ([]byte, string, error) {
+		t.Fatal("ListenProxy must not call relay RoomInfo")
+		return nil, "", nil
+	}
+	c.nodeDialer = &localSSHNodeDialer{signer: signer, nodes: map[string]*fakeSSHNode{}}
+	c.dialExitFn = func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+		t.Fatal("ListenProxy must not dial exit")
+		return exit.DialResult{}, nil
+	}
+
+	p, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy(\"\"): %v", err)
+	}
+	defer p.Close()
+
+	host, portStr, err := net.SplitHostPort(p.Addr())
+	if err != nil {
+		t.Fatalf("SplitHostPort(%q): %v", p.Addr(), err)
+	}
+	if host != "127.0.0.1" {
+		t.Fatalf("Addr host = %q, want 127.0.0.1", host)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 {
+		t.Fatalf("Addr port = %q, want > 0", portStr)
+	}
+
+	// Already-canceled context fails without starting.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.ListenProxy(canceledCtx, ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ListenProxy(canceled) err = %v, want context.Canceled", err)
+	}
+
+	// Closed client fails with ErrClosed.
+	if err := c.Close(); err != nil {
+		t.Fatalf("Client.Close: %v", err)
+	}
+	if _, err := c.ListenProxy(context.Background(), ""); !errors.Is(err, ErrClosed) {
+		t.Fatalf("ListenProxy(closed client) err = %v, want ErrClosed", err)
+	}
+}
+
+func TestListenProxyAddrValidation(t *testing.T) {
+	t.Parallel()
+	signer, _ := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	rejected := []string{
+		"0.0.0.0:0",
+		"192.168.1.5:0",
+		"127.0.0.1:8080",
+		":0",
+		"example.com:0",
+		"127.0.0.1",
+		"[::1]:0",
+		"localhost:0",
+		"::1:0",
+		"not:valid:addr",
+		"127.0.0.1:abc",
+	}
+	for _, addr := range rejected {
+		p, err := c.ListenProxy(context.Background(), addr)
+		if err == nil {
+			_ = p.Close()
+			t.Errorf("ListenProxy(%q) succeeded, want error", addr)
+			continue
+		}
+		if !strings.Contains(err.Error(), addr) {
+			t.Errorf("ListenProxy(%q) err = %q, want error mentioning %q", addr, err.Error(), addr)
+		}
+	}
+
+	accepted := []string{
+		"",
+		"127.0.0.1:0",
+	}
+	for _, addr := range accepted {
+		p, err := c.ListenProxy(context.Background(), addr)
+		if err != nil {
+			t.Errorf("ListenProxy(%q) failed: %v", addr, err)
+			continue
+		}
+		host, portStr, splitErr := net.SplitHostPort(p.Addr())
+		if splitErr != nil || host != "127.0.0.1" || portStr == "0" || portStr == "" {
+			t.Errorf("ListenProxy(%q) Addr() = %q, want 127.0.0.1:<non-zero>", addr, p.Addr())
+		}
+		_ = p.Close()
+	}
+}
+
+func TestListenProxyEndToEndRoutingAndReset(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "host=%s path=%s", r.Host, r.URL.Path)
+	}))
+	defer backend.Close()
+	_, portStr, err := net.SplitHostPort(strings.TrimPrefix(backend.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	portNum, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	signer, _ := newEd25519Signer(t)
+	fn := startFakeSSHNode(t, signer.PublicKey())
+
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	c.nodeDialer = &localSSHNodeDialer{
+		signer: signer,
+		nodes:  map[string]*fakeSSHNode{"laptop": fn},
+	}
+	c.SetNodes([]Node{{Name: "laptop", Status: "online", HostKey: fn.hostKeyLine}})
+
+	p, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy: %v", err)
+	}
+	defer p.Close()
+
+	// 1. SOCKS5 client offering ONLY 0x00 (no auth).
+	got := socks5HTTPGet(t, p.Addr(), []byte{0x00}, false, "", "", "laptop.tunn", uint16(portNum), "/socks00")
+	want := fmt.Sprintf("host=laptop.tunn:%d path=/socks00", portNum)
+	if got != want {
+		t.Fatalf("SOCKS5 0x00 body = %q, want %q", got, want)
+	}
+
+	// 2. SOCKS5 client offering ONLY 0x02 with empty username/password.
+	got = socks5HTTPGet(t, p.Addr(), []byte{0x02}, true, "", "", "laptop.tunn", uint16(portNum), "/socks02")
+	want = fmt.Sprintf("host=laptop.tunn:%d path=/socks02", portNum)
+	if got != want {
+		t.Fatalf("SOCKS5 0x02 body = %q, want %q", got, want)
+	}
+
+	// 3. HTTP proxy absolute-URI request without Proxy-Authorization.
+	proxyURL := &url.URL{Scheme: "http", Host: p.Addr()}
+	httpClient := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	resp, err := httpClient.Get("http://laptop.tunn:" + portStr + "/http-plain")
+	if err != nil {
+		t.Fatalf("HTTP proxy GET: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	want = fmt.Sprintf("host=laptop.tunn:%d path=/http-plain", portNum)
+	if string(body) != want {
+		t.Fatalf("HTTP proxy body = %q, want %q", string(body), want)
+	}
+
+	// 4. Reset rebinds a loopback address and continues serving requests.
+	newAddr, err := p.Reset()
+	if err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	rHost, rPortStr, err := net.SplitHostPort(newAddr)
+	if err != nil {
+		t.Fatalf("Reset SplitHostPort(%q): %v", newAddr, err)
+	}
+	rPort, err := strconv.Atoi(rPortStr)
+	if err != nil || rHost != "127.0.0.1" || rPort <= 0 {
+		t.Fatalf("Reset addr = %q, want 127.0.0.1:<non-zero>", newAddr)
+	}
+	got = socks5HTTPGet(t, newAddr, []byte{0x00}, false, "", "", "laptop.tunn", uint16(portNum), "/after-reset")
+	want = fmt.Sprintf("host=laptop.tunn:%d path=/after-reset", portNum)
+	if got != want {
+		t.Fatalf("post-Reset body = %q, want %q", got, want)
+	}
+}
+
+func TestListenProxyDelegatingMethods(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "host=%s", r.Host)
+	}))
+	defer backend.Close()
+	_, portStr, err := net.SplitHostPort(strings.TrimPrefix(backend.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	signer, _ := newEd25519Signer(t)
+	fn := startFakeSSHNode(t, signer.PublicKey())
+
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	c.nodeDialer = &localSSHNodeDialer{
+		signer: signer,
+		nodes:  map[string]*fakeSSHNode{"box": fn},
+	}
+	exitDialErr := errors.New("stub exit dial failed")
+	var exitDialed atomic.Int32
+	c.dialExitFn = func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+		exitDialed.Add(1)
+		if node.Name != "box" {
+			return exit.DialResult{}, fmt.Errorf("unexpected exit node %q", node.Name)
+		}
+		return exit.DialResult{}, exitDialErr
+	}
+
+	p, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy: %v", err)
+	}
+	defer p.Close()
+
+	// SetExitRoute valid and invalid policies.
+	canon, err := p.SetExitRoute("only:86")
+	if err != nil || canon != "only:86" {
+		t.Fatalf("SetExitRoute(only:86) = (%q, %v), want (\"only:86\", nil)", canon, err)
+	}
+	canon, err = p.SetExitRoute("all")
+	if err != nil || canon != "" {
+		t.Fatalf("SetExitRoute(all) = (%q, %v), want (\"\", nil)", canon, err)
+	}
+	if _, err := p.SetExitRoute("bogus:policy"); err == nil {
+		t.Fatal("SetExitRoute(bogus:policy) = nil, want error")
+	}
+
+	// SetExit with empty node clears cleanly and returns "idle".
+	st, err := p.SetExit(context.Background(), "")
+	if err != nil || st != "idle" {
+		t.Fatalf("SetExit(\"\") = (%q, %v), want (\"idle\", nil)", st, err)
+	}
+
+	// SetExit with unknown node returns error + status string.
+	st, err = p.SetExit(context.Background(), "box")
+	if err == nil || st == "" {
+		t.Fatalf("SetExit(unknown box) = (%q, %v), want non-empty status and error", st, err)
+	}
+
+	// UpdateNodes populates the proxy table without mutating Client's table.
+	p.UpdateNodes([]Node{{Name: "box", Status: "online", HostKey: fn.hostKeyLine}})
+	if c.Status().NodeCount != 0 {
+		t.Fatalf("Client.Status().NodeCount = %d, want 0 (Proxy.UpdateNodes must not mutate Client)", c.Status().NodeCount)
+	}
+
+	// SetExit after UpdateNodes invokes the stub exit dialer.
+	st, err = p.SetExit(context.Background(), "box")
+	if !errors.Is(err, exitDialErr) {
+		t.Fatalf("SetExit(box) err = %v, want %v", err, exitDialErr)
+	}
+	if st == "" {
+		t.Fatal("SetExit(box) returned empty status string")
+	}
+	if exitDialed.Load() != 1 {
+		t.Fatalf("exitDialed = %d, want 1", exitDialed.Load())
+	}
+
+	// Positive SetExit path: stub exit dial succeeds and returns active status.
+	c.dialExitFn = func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+		exitDialed.Add(1)
+		if node.Name != "box" {
+			return exit.DialResult{}, fmt.Errorf("unexpected exit node %q", node.Name)
+		}
+		return exit.DialResult{
+			Session:  stubProxyExitSession{},
+			PathKind: "direct-wan",
+		}, nil
+	}
+	pOK, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy(positive SetExit): %v", err)
+	}
+	defer pOK.Close()
+	pOK.UpdateNodes([]Node{{Name: "box", Status: "online", HostKey: fn.hostKeyLine}})
+	st, err = pOK.SetExit(context.Background(), "box")
+	if err != nil || st != "direct-wan" {
+		t.Fatalf("SetExit(box positive) = (%q, %v), want (\"direct-wan\", nil)", st, err)
+	}
+	if exitDialed.Load() != 2 {
+		t.Fatalf("exitDialed = %d, want 2", exitDialed.Load())
+	}
+	st, err = pOK.SetExit(context.Background(), "")
+	if err != nil || st != "idle" {
+		t.Fatalf("SetExit(clear after positive) = (%q, %v), want (\"idle\", nil)", st, err)
+	}
+
+	// SetRewriteHosts rewrites Host header for box.tunn:<port> to localhost:<port>.
+	p.SetRewriteHosts([]string{"box.tunn:" + portStr})
+	proxyURL := &url.URL{Scheme: "http", Host: p.Addr()}
+	httpClient := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	resp, err := httpClient.Get("http://box.tunn:" + portStr + "/rewrite")
+	if err != nil {
+		t.Fatalf("HTTP proxy GET after SetRewriteHosts: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	want := "host=localhost:" + portStr
+	if string(body) != want {
+		t.Fatalf("rewritten body = %q, want %q", string(body), want)
+	}
+}
+
+// Not parallel: measures process-wide runtime.NumGoroutine baseline.
+func TestListenProxyCloseAndCancelNoGoroutineLeak(t *testing.T) {
+	runtime.GC()
+	time.Sleep(20 * time.Millisecond)
+	base := runtime.NumGoroutine()
+
+	signer, _ := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{
+		Signer: signer,
+		Logf:   func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	// 1. Explicit Close() is idempotent and stops accepting connections.
+	p1, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy p1: %v", err)
+	}
+	addr1 := p1.Addr()
+	if err := p1.Close(); err != nil {
+		t.Fatalf("p1 first Close: %v", err)
+	}
+	if err := p1.Close(); err != nil {
+		t.Fatalf("p1 second Close: %v", err)
+	}
+	if conn, err := net.DialTimeout("tcp", addr1, 200*time.Millisecond); err == nil {
+		_ = conn.Close()
+		t.Fatalf("listener %s still accepted connection after Close", addr1)
+	}
+
+	// 2. Context cancellation closes the proxy and stops accepting connections.
+	pctx, cancel := context.WithCancel(context.Background())
+	p2, err := c.ListenProxy(pctx, "")
+	if err != nil {
+		t.Fatalf("ListenProxy p2: %v", err)
+	}
+	addr2 := p2.Addr()
+	cancel()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr2, 100*time.Millisecond)
+		if err != nil {
+			break
+		}
+		_ = conn.Close()
+		if time.Now().After(deadline) {
+			t.Fatalf("listener %s still accepted connection after ctx cancel", addr2)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Calling Close() after ctx cancel is safe and idempotent.
+	_ = p2.Close()
+
+	// Goroutine count must return to baseline.
+	gDeadline := time.Now().Add(2 * time.Second)
+	for {
+		runtime.GC()
+		if runtime.NumGoroutine() <= base {
+			return
+		}
+		if time.Now().After(gDeadline) {
+			t.Fatalf("goroutine count did not return to baseline %d (got %d)", base, runtime.NumGoroutine())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+type stubProxyExitSession struct{}
+
+func (stubProxyExitSession) DialTCP(context.Context, string, uint16) (net.Conn, error) {
+	return nil, errors.New("unused")
+}
+
+func (stubProxyExitSession) OpenUDPSession() (exit.ExitUDPSession, error) {
+	return nil, errors.New("unused")
+}
+
+func (stubProxyExitSession) Close() error { return nil }
+
+func TestListenProxyClosesOnClientClose(t *testing.T) {
+	t.Parallel()
+	signer, _ := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	p, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy: %v", err)
+	}
+	addr := p.Addr()
+
+	// Listener accepts connections while the client is open.
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial live proxy %s: %v", addr, err)
+	}
+	_ = conn.Close()
+
+	// Closing the parent client closes the live proxy listener.
+	if err := c.Close(); err != nil {
+		t.Fatalf("Client.Close: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c2, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err != nil {
+			break
+		}
+		_ = c2.Close()
+		if time.Now().After(deadline) {
+			t.Fatalf("listener %s still accepted connection after Client.Close()", addr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Explicit Close after Client.Close is safe and idempotent.
+	if err := p.Close(); err != nil {
+		t.Fatalf("Proxy.Close after Client.Close: %v", err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("second Proxy.Close after Client.Close: %v", err)
+	}
+
+	// ListenProxy on a closed client returns ErrClosed.
+	if _, err := c.ListenProxy(context.Background(), ""); !errors.Is(err, ErrClosed) {
+		t.Fatalf("ListenProxy(closed client) err = %v, want ErrClosed", err)
+	}
+}
+
+func TestListenProxySetExitCanceledOnClientClose(t *testing.T) {
+	t.Parallel()
+	signer, hostKeyLine := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	started := make(chan struct{})
+	dialCtxErrCh := make(chan error, 1)
+	c.dialExitFn = func(ctx context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+		close(started)
+		<-ctx.Done()
+		dialCtxErrCh <- ctx.Err()
+		return exit.DialResult{}, ctx.Err()
+	}
+
+	p, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy: %v", err)
+	}
+	defer p.Close()
+	p.UpdateNodes([]Node{{Name: "exit-box", Status: "online", HostKey: hostKeyLine}})
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := p.SetExit(context.Background(), "exit-box")
+		errCh <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SetExit to enter dialExitFn")
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("Client.Close: %v", err)
+	}
+
+	select {
+	case dialErr := <-dialCtxErrCh:
+		if !errors.Is(dialErr, context.Canceled) {
+			t.Fatalf("dialExitFn ctx.Err() after Client.Close = %v, want context.Canceled", dialErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight dialExitFn context was not canceled when parent Client closed")
+	}
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("SetExit returned nil error after Client.Close, want non-nil error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SetExit did not return promptly when parent Client closed")
+	}
+}

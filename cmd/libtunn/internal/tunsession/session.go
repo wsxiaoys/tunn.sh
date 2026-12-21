@@ -1,7 +1,7 @@
 // Package tunsession orchestrates a managed mobile/desktop TUN VPN session,
-// wiring internal/tun.Engine with exit.Client, the shared exitdial.NodePool and
-// exitdial.Dialer, a private relayssh.RelayPool, and socket protection /
-// Darwin interface binding.
+// wiring internal/tun.Engine with exit.Client, an internal/tnet.Client for
+// outbound room-node and exit-node dialing, and socket protection / Darwin
+// interface binding.
 package tunsession
 
 import (
@@ -24,9 +24,9 @@ import (
 
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/exitdial"
-	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
+	"tunn.sh/internal/tnet"
 	"tunn.sh/internal/tun"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/stun"
@@ -37,21 +37,35 @@ const (
 	defaultMemLogInterval = 60 * time.Second
 )
 
+// Client is the consumer-side interface satisfied by *tnet.Client for outbound
+// room-node and exit-node dialing.
+type Client interface {
+	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
+	DialExit(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
+	SetNodes(nodes []tnet.Node)
+	NotifyNetworkChange()
+	Close() error
+}
+
+var _ Client = (*tnet.Client)(nil)
+
 // Config configures a managed TUN VPN session.
 type Config struct {
-	Device          wgtun.Device
-	MTU             int
-	Relay           string
-	User            string
-	Signer          ssh.Signer
-	RelayHostKey    ssh.HostKeyCallback
-	RelayHostKeyPin string
-	Nodes           []exitdial.NodeEntry
-	ExitNode        string
-	RoutePolicy     exitroute.Policy
-	UpstreamDNS     string
-	Cache           link.CacheStore
-	SetExitTimeout  time.Duration
+	Device wgtun.Device
+	MTU    int
+	Relay  string
+	// User is retained for caller compatibility; tnet dials the relay as its
+	// default SSH user because the relay authorizes by key, so User is not
+	// forwarded.
+	User           string
+	Signer         ssh.Signer
+	HostKeyPin     string
+	Nodes          []exitdial.NodeEntry
+	ExitNode       string
+	RoutePolicy    exitroute.Policy
+	UpstreamDNS    string
+	Cache          link.CacheStore
+	SetExitTimeout time.Duration
 	// Optional TUN engine sizing overrides (zero leaves internal/tun defaults).
 	TCPCopyBufferSize       int
 	TCPReceiveBufferSize    int
@@ -82,10 +96,9 @@ type Config struct {
 	// callback takes precedence over Darwin's InterfaceBinder.
 	ProtectOverride func() func(int) error
 
-	// ExitDialFactory and NodeDialFactory override the production exitdial
-	// dialers. Optional; intended for unit tests.
-	ExitDialFactory func(exitdial.DialerConfig) exit.DialFunc
-	NodeDialFactory func(exitdial.DialerConfig) exitdial.NodeDialer
+	// OpenClient overrides tnet.Open for opening the session's outbound client.
+	// Optional; nil uses tnet.Open. Intended for unit tests.
+	OpenClient func(tnet.Config) (Client, error)
 }
 
 // Status is a live snapshot of a running Session.
@@ -96,19 +109,26 @@ type Status struct {
 	Stats  tun.Stats
 }
 
-// Session owns a running TUN Engine together with its exit client, room-node
-// SSH pool, private relay pool, and socket protection / interface binder.
+type mirroredNode struct {
+	entry exitdial.NodeEntry
+	pub   ssh.PublicKey
+}
+
+// Session owns a running TUN Engine together with its exit client, tnet
+// outbound client, room-node mirror, and socket protection / interface binder.
 type Session struct {
 	engine                  atomic.Pointer[tun.Engine]
 	exitClient              *exit.Client
 	binder                  *tun.InterfaceBinder
-	pool                    *relayssh.RelayPool
-	nodes                   *exitdial.NodePool
+	client                  Client
 	protectOverride         func() func(int) error
 	logw                    io.Writer
 	idleMemReleaseThreshold uint64
 	readMemStats            func(*runtime.MemStats)
 	freeOSMemory            func()
+
+	nodesMu sync.Mutex
+	nodes   map[string]mirroredNode
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -152,7 +172,6 @@ func Start(cfg Config) (*Session, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Session{
 		binder:                  &tun.InterfaceBinder{},
-		pool:                    &relayssh.RelayPool{},
 		protectOverride:         cfg.ProtectOverride,
 		logw:                    logw,
 		idleMemReleaseThreshold: cfg.IdleMemoryReleaseThreshold,
@@ -162,19 +181,16 @@ func Start(cfg Config) (*Session, error) {
 		cancel:                  cancel,
 	}
 
-	sshUser := cfg.User
-	if sshUser == "" {
-		sshUser = "tunn"
+	open := cfg.OpenClient
+	if open == nil {
+		open = func(c tnet.Config) (Client, error) { return tnet.Open(ctx, c) }
 	}
-	dcfg := exitdial.DialerConfig{
-		Relay:           cfg.Relay,
-		User:            sshUser,
-		Signer:          cfg.Signer,
-		RelayHostKey:    cfg.RelayHostKey,
-		RelayHostKeyPin: cfg.RelayHostKeyPin,
-		Cache:           cache,
-		Pool:            s.pool,
-		SocketControl:   tun.ProtectControl(s.ProtectFD),
+	client, err := open(tnet.Config{
+		Relay:         cfg.Relay,
+		Signer:        cfg.Signer,
+		HostKeyPin:    cfg.HostKeyPin,
+		Cache:         cache,
+		SocketControl: tun.ProtectControl(s.ProtectFD),
 		Resolver: func() *net.Resolver {
 			if eng := s.engine.Load(); eng != nil {
 				return eng.DirectResolver()
@@ -192,36 +208,20 @@ func Start(cfg Config) (*Session, error) {
 				eng.AddBypassIP(ip)
 			}
 		},
-		Log:       logw,
-		LogPrefix: "tun",
-	}
-
-	var prodDialer *exitdial.Dialer
-	getProdDialer := func() *exitdial.Dialer {
-		if prodDialer == nil {
-			prodDialer = exitdial.NewDialer(dcfg)
-		}
-		return prodDialer
-	}
-
-	var nodeDialer exitdial.NodeDialer
-	if cfg.NodeDialFactory != nil {
-		nodeDialer = cfg.NodeDialFactory(dcfg)
-	} else {
-		nodeDialer = getProdDialer()
-	}
-	var exitDial exit.DialFunc
-	if cfg.ExitDialFactory != nil {
-		exitDial = cfg.ExitDialFactory(dcfg)
-	} else {
-		exitDial = getProdDialer().DialExit
-	}
-
-	s.nodes = exitdial.NewNodePool(exitdial.NodePoolConfig{
-		Dialer: nodeDialer,
+		Logf: func(format string, args ...any) {
+			sessionLogf(logw, format, args...)
+		},
 	})
+	if err != nil {
+		sessionLogf(logw, "tun: start open client failed err=%v", err)
+		cancel()
+		_ = cfg.Device.Close()
+		return nil, err
+	}
+	s.client = client
+
 	s.exitClient = exit.NewClient(exit.ClientConfig{
-		Dial: exitDial,
+		Dial: client.DialExit,
 		Log:  logw,
 	})
 	s.UpdateNodes(cfg.Nodes)
@@ -311,12 +311,69 @@ func (s *Session) InterfaceIndex() uint32 {
 	return s.binder.InterfaceIndex()
 }
 
-// UpdateNodes replaces the room node list atomically, cancelling any in-flight
-// dials and evicting pooled SSH clients for removed or rotated nodes, and
-// clearing the active exit selection if its host key changed or disappeared.
+// UpdateNodes replaces the room node list atomically, forwarding the updated
+// list to the tnet client and clearing the active exit selection if its host
+// key changed or disappeared.
 func (s *Session) UpdateNodes(nodes []exitdial.NodeEntry) {
-	s.nodes.UpdateNodes(nodes)
-	s.nodes.SyncExit(s.exitClient)
+	next := make(map[string]mirroredNode, len(nodes))
+	tnetNodes := make([]tnet.Node, 0, len(nodes))
+	for _, e := range nodes {
+		tnetNodes = append(tnetNodes, tnet.Node{
+			Name:    e.Name,
+			HostKey: e.HostKey,
+		})
+		key := exitdial.NodeKey(e.Name)
+		if key == "" {
+			continue
+		}
+		var pub ssh.PublicKey
+		if strings.TrimSpace(e.HostKey) != "" {
+			if parsed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(e.HostKey)); err == nil {
+				pub = parsed
+			}
+		}
+		next[key] = mirroredNode{
+			entry: e,
+			pub:   pub,
+		}
+	}
+
+	s.nodesMu.Lock()
+	s.nodes = next
+	s.nodesMu.Unlock()
+
+	if s.client != nil {
+		s.client.SetNodes(tnetNodes)
+	}
+	s.syncExit()
+}
+
+func (s *Session) lookupNode(name string) (exitdial.NodeEntry, ssh.PublicKey, bool) {
+	key := exitdial.NodeKey(name)
+	if key == "" {
+		return exitdial.NodeEntry{}, nil, false
+	}
+	s.nodesMu.Lock()
+	mn, ok := s.nodes[key]
+	s.nodesMu.Unlock()
+	if !ok {
+		return exitdial.NodeEntry{}, nil, false
+	}
+	return mn.entry, mn.pub, true
+}
+
+func (s *Session) syncExit() {
+	if s.exitClient == nil {
+		return
+	}
+	sel := s.exitClient.SelectedNode()
+	if sel.Name == "" {
+		return
+	}
+	entry, pub, ok := s.lookupNode(sel.Name)
+	if !ok || pub == nil || strings.TrimSpace(entry.HostKey) == "" || entry.HostKey != sel.HostKey {
+		s.exitClient.ClearIfSelected(sel)
+	}
 }
 
 // SetExit selects (or clears, when nodeName is empty) the exit node.
@@ -329,7 +386,7 @@ func (s *Session) SetExit(ctx context.Context, nodeName string) (string, exit.St
 		st, err := s.exitClient.Select(ctx, exit.ExitNode{})
 		return s.exitClient.SelectedNode().Name, st, err
 	}
-	entry, pub, ok := s.nodes.Lookup(trimmed)
+	entry, pub, ok := s.lookupNode(trimmed)
 	if !ok {
 		return s.exitClient.SelectedNode().Name, s.exitClient.Status(), fmt.Errorf("tun: unknown exit node %q", trimmed)
 	}
@@ -367,9 +424,9 @@ func (s *Session) SetRewriteHosts(origins []string) {
 
 // SetDefaultInterface updates the Darwin InterfaceBinder physical interface
 // index (IP_BOUND_IF / IPV6_BOUND_IF). On an actual interface switch
-// (Wi-Fi <-> Cellular), it resets the private relay pool, cancels in-flight
-// node dials and evicts pooled node SSH clients without blocking, and resets
-// the active exit transport (keeping the selected exit node intact).
+// (Wi-Fi <-> Cellular), it notifies the tnet client of the network change
+// (resetting its scoped relay and node pools without blocking) and resets the
+// active exit transport (keeping the selected exit node intact).
 func (s *Session) SetDefaultInterface(ifIndex uint32) {
 	prev := s.binder.InterfaceIndex()
 	s.binder.SetInterfaceIndex(ifIndex)
@@ -383,11 +440,8 @@ func (s *Session) SetDefaultInterface(ifIndex uint32) {
 		}
 	}
 	if willReset {
-		if s.pool != nil {
-			s.pool.Reset()
-		}
-		if s.nodes != nil {
-			s.nodes.Reset()
+		if s.client != nil {
+			s.client.NotifyNetworkChange()
 		}
 		if s.exitClient != nil {
 			s.exitClient.Reset()
@@ -421,19 +475,20 @@ func (s *Session) LogWriter() io.Writer {
 	return s.logw
 }
 
-// DialNode connects to <port> on the named room node via the shared NodePool:
-// port 22 connects directly to the node's inner sshd, while other ports open a
-// direct-tcpip stream to 127.0.0.1:<port>.
+// DialNode connects to <port> on the named room node via the session's tnet
+// client: port 22 connects directly to the node's inner sshd, while other
+// ports open a direct-tcpip stream to 127.0.0.1:<port>.
 func (s *Session) DialNode(ctx context.Context, node string, port uint16) (net.Conn, error) {
-	conn, err := s.nodes.DialNode(ctx, node, strconv.Itoa(int(port)))
+	addr := net.JoinHostPort(exitdial.NormalizeTarget(node), strconv.Itoa(int(port)))
+	conn, err := s.client.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("tun: %w", err)
 	}
 	return conn, nil
 }
 
-// Close idempotently stops the TUN engine, exit client, node pool, and relay
-// pool without blocking on in-flight node dials.
+// Close idempotently stops the TUN engine, exit client, and tnet client
+// without blocking on in-flight node dials.
 func (s *Session) Close() {
 	if s == nil {
 		return
@@ -450,11 +505,8 @@ func (s *Session) Close() {
 		if s.exitClient != nil {
 			_ = s.exitClient.Close()
 		}
-		if s.nodes != nil {
-			s.nodes.Close()
-		}
-		if s.pool != nil {
-			_ = s.pool.Close()
+		if s.client != nil {
+			_ = s.client.Close()
 		}
 	})
 }

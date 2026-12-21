@@ -23,7 +23,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/device/bridge"
-	"tunn.sh/internal/device/relayssh"
+	"tunn.sh/internal/tnet"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 )
@@ -64,8 +64,9 @@ func decodeReply(t *testing.T, s string) map[string]any {
 }
 
 // TestSocksStartReplyShape: a valid key starts the listener, and the reply
-// carries the address plus per-start credentials.
+// carries only the loopback address (unauthenticated proxy).
 func TestSocksStartReplyShape(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
 	key, hostKey := testKeyPEM(t)
 	nodes := `[{"name":"laptop","host_key":"` + hostKey + `"}]`
 
@@ -74,14 +75,8 @@ func TestSocksStartReplyShape(t *testing.T) {
 	if !strings.HasPrefix(addr, "127.0.0.1:") {
 		t.Fatalf("addr = %q, want a 127.0.0.1 listener", addr)
 	}
-	if start["user"] == "" || start["pass"] == "" {
-		t.Fatalf("credentials missing from %v", start)
-	}
-	if start["user"] == start["pass"] {
-		t.Fatalf("username and password are identical in %v", start)
-	}
-	if len(start) != 3 {
-		t.Fatalf("start reply has %d fields, want exactly addr/user/pass: %v", len(start), start)
+	if len(start) != 1 {
+		t.Fatalf("start reply has %d fields, want addr only: %v", len(start), start)
 	}
 	defer socksStop(addr)
 
@@ -622,6 +617,74 @@ func TestDialStopIsNonBlockingAndAbortsData(t *testing.T) {
 	}
 }
 
+type stubRelayTransport struct {
+	link.RelayTransport
+}
+
+// TestDialStartRelayTransportPort verifies that dialStart forwards the raw
+// port argument to dialRelayTransport and places the returned transport into
+// bridge.Config.Transport.
+func TestDialStartRelayTransportPort(t *testing.T) {
+	t.Cleanup(resetLibtunnClient)
+	key, _ := testKeyPEM(t)
+
+	origStart := dialStartSession
+	origTransport := dialRelayTransport
+	t.Cleanup(func() {
+		dialStartSession = origStart
+		dialRelayTransport = origTransport
+	})
+
+	var (
+		gotClient *tnet.Client
+		gotTarget string
+		gotPort   string
+		sentinel  *stubRelayTransport
+		sess      *fakeDialSess
+	)
+	dialRelayTransport = func(c *tnet.Client, target, port string) link.RelayTransport {
+		gotClient = c
+		gotTarget = target
+		gotPort = port
+		return sentinel
+	}
+	dialStartSession = func(cfg bridge.Config) (dialSession, error) {
+		sess = &fakeDialSess{cfg: cfg}
+		return sess, nil
+	}
+
+	for _, wantPort := range []string{"2222", ""} {
+		gotClient, gotTarget, gotPort, sess = nil, "", "", nil
+		sentinel = &stubRelayTransport{}
+
+		reply := decodeReply(t, dialStart(
+			"127.0.0.1:2222", "gpu.tunn", wantPort, "tunn", key, "", "room-42",
+			nil, nil,
+		))
+		id := decodeDialID(t, reply)
+		dialStop(id)
+
+		if gotClient == nil {
+			t.Fatalf("port %q: dialRelayTransport received nil *tnet.Client", wantPort)
+		}
+		if gotTarget != "gpu.tunn" {
+			t.Fatalf("port %q: dialRelayTransport target = %q, want %q", wantPort, gotTarget, "gpu.tunn")
+		}
+		if gotPort != wantPort {
+			t.Fatalf("port %q: dialRelayTransport port = %q, want %q", wantPort, gotPort, wantPort)
+		}
+		if sess == nil {
+			t.Fatalf("port %q: dialStartSession was not called", wantPort)
+		}
+		if sess.cfg.Port != wantPort {
+			t.Fatalf("port %q: bridge.Config.Port = %q, want %q", wantPort, sess.cfg.Port, wantPort)
+		}
+		if sess.cfg.Transport != sentinel {
+			t.Fatalf("port %q: bridge.Config.Transport = %#v, want sentinel %p", wantPort, sess.cfg.Transport, sentinel)
+		}
+	}
+}
+
 // TestDialProbeSingleAndAll verifies dialProbe(id) targets one live session,
 // dialProbe(0) probes every live session, and unknown/closed/stopped sessions
 // are ignored safely.
@@ -776,7 +839,7 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 	t.Cleanup(func() { roomWatchRunner = orig })
 
 	cancelled := make(chan struct{}, 1)
-	roomWatchRunner = func(ctx context.Context, _ relayssh.RelayClientConfig, onLine func([]byte)) error {
+	roomWatchRunner = func(ctx context.Context, _ *tnet.Client, onLine func([]byte)) error {
 		onLine([]byte(`{"room":"r1","self":"me","nodes":[]}`))
 		onLine([]byte(`{"room":"r1","self":"me","nodes":[{"name":"gpu","status":"online"}]}`))
 		<-ctx.Done()
@@ -832,7 +895,7 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 
 	// Clean server-side stream end (runner emits a line and returns nil without
 	// stopping) must still post an error/EOF message so the client reconnects.
-	roomWatchRunner = func(_ context.Context, _ relayssh.RelayClientConfig, onLine func([]byte)) error {
+	roomWatchRunner = func(_ context.Context, _ *tnet.Client, onLine func([]byte)) error {
 		onLine([]byte(`{"room":"r1","self":"me","nodes":[]}`))
 		return nil
 	}
@@ -926,7 +989,7 @@ func startTestSSHExecServer(t *testing.T, hostSigner ssh.Signer, onExec func(cmd
 // observed host key on TOFU and matching-pin calls, and rejects a mismatched
 // pin.
 func TestRoomInfoHostKeyPinning(t *testing.T) {
-	t.Cleanup(func() { relayssh.DefaultRelayPool().Reset() })
+	t.Cleanup(resetLibtunnClient)
 
 	hostKeyPEM, wantHostKey := testKeyPEM(t)
 	hostSigner, err := ssh.ParsePrivateKey([]byte(hostKeyPEM))
@@ -979,7 +1042,7 @@ func TestRoomInfoHostKeyPinning(t *testing.T) {
 // pool, returns {"ok":true,"stdout":"..."} on success, and returns
 // {"ok":false,"error":"..."} on invalid inputs or relay failures.
 func TestRelayExec(t *testing.T) {
-	t.Cleanup(func() { relayssh.DefaultRelayPool().Reset() })
+	t.Cleanup(resetLibtunnClient)
 
 	hostKeyPEM, wantHostKey := testKeyPEM(t)
 	hostSigner, err := ssh.ParsePrivateKey([]byte(hostKeyPEM))
@@ -1347,7 +1410,7 @@ func TestSocksResetConcurrency(t *testing.T) {
 	}
 	socksMu.Lock()
 	for k, v := range socksServers {
-		if v == srv {
+		if v.proxy == srv {
 			socksMu.Unlock()
 			t.Fatalf("socksServers[%q] still holds stopped server after stop", k)
 		}

@@ -128,7 +128,7 @@ class FakeSocksBackend implements TunnSocksBackend {
       'relayHostKey': relayHostKey,
       'nodesJson': nodesJson,
     });
-    return startReply ?? '{"addr":"$addr","user":"u","pass":"p"}';
+    return startReply ?? '{"addr":"$addr"}';
   }
 
   @override

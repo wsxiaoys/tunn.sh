@@ -873,11 +873,7 @@ void main() {
 
         // Foreground resume re-binds SOCKS5 on a new port while VPN is active:
         // cached endpoint updates, but tabs MUST stay cleared (bypassing SOCKS).
-        const reboundEndpoint = TunnSocksEndpoint(
-          addr: '127.0.0.1:59999',
-          user: 'rebound-u',
-          password: 'rebound-p',
-        );
+        const reboundEndpoint = TunnSocksEndpoint(addr: '127.0.0.1:59999');
         await workspace.updateProxyEndpoint(reboundEndpoint);
         expect(workspace.endpoint, reboundEndpoint);
         expect(driverFactory.last.proxyUpdates.length, updatesBeforeRebind);
@@ -892,8 +888,8 @@ void main() {
         expect(driverFactory.last.proxyUpdates.last, (
           '127.0.0.1',
           59999,
-          'rebound-u',
-          'rebound-p',
+          '',
+          '',
         ));
       },
     );
@@ -1138,11 +1134,8 @@ void main() {
         addTearDown(vpn.close);
 
         final workspace = BrowserWorkspaceController(
-          startProxy: () async => const TunnSocksEndpoint(
-            addr: '127.0.0.1:41000',
-            user: 'u',
-            password: 'p',
-          ),
+          startProxy: () async =>
+              const TunnSocksEndpoint(addr: '127.0.0.1:41000'),
           systemVpn: vpn,
           storage: storage,
           createDriver: FakeBrowserWebViewDriver.new,
@@ -1237,11 +1230,8 @@ void main() {
 
         late final BrowserWorkspaceController workspace;
         workspace = BrowserWorkspaceController(
-          startProxy: () async => const TunnSocksEndpoint(
-            addr: '127.0.0.1:41000',
-            user: 'u',
-            password: 'p',
-          ),
+          startProxy: () async =>
+              const TunnSocksEndpoint(addr: '127.0.0.1:41000'),
           storage: storage,
           systemVpn: vpn,
           createDriver: FakeBrowserWebViewDriver.new,

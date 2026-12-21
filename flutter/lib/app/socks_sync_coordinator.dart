@@ -9,6 +9,12 @@ import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
+typedef _SocksProxyTarget = ({
+  String relayAddress,
+  String identityKey,
+  String relayHostKey,
+});
+
 /// Coordinates the room's SOCKS5 proxy lifecycle, endpoint updates, and
 /// `RoomNode -> SocksNode` synchronization between [RoomController] and
 /// [BrowserWorkspaceController].
@@ -37,6 +43,10 @@ class SocksSyncCoordinator {
   ValueListenable<TunnSocksEndpoint?> get endpointListenable =>
       _endpointNotifier;
 
+  /// The target tuple `(relayAddress, identityKey, effectiveRelayHostKey)`
+  /// last used by `proxy.start(...)`.
+  _SocksProxyTarget? _startedTarget;
+
   /// The node list last pushed to the running proxy, so an unchanged refresh
   /// does not re-send it.
   List<SocksNode>? _socksNodesSynced;
@@ -53,8 +63,12 @@ class SocksSyncCoordinator {
     _browserWorkspace = browserWorkspace;
     _socksProxy = socksProxy;
     _relayHostKey = relayHostKey;
-    if (proxyChanged && !_disposed) {
-      _endpointNotifier.value = socksProxy?.endpoint;
+    if (proxyChanged) {
+      _startedTarget = null;
+      _socksNodesSynced = null;
+      if (!_disposed) {
+        _endpointNotifier.value = socksProxy?.endpoint;
+      }
     }
   }
 
@@ -62,8 +76,49 @@ class SocksSyncCoordinator {
       ? _relayHostKey
       : _roomController.relay.hostKey;
 
-  /// Keeps the running proxy's node list in step with the room, and stops it
-  /// when the room is re-enrolled (a new identity invalidates the key it holds).
+  _SocksProxyTarget _currentTarget() => (
+    relayAddress: _relayAddress(_roomController.relay),
+    identityKey: _roomController.identity?.publicKeyOpenSsh ?? '',
+    relayHostKey: _effectiveRelayHostKey,
+  );
+
+  /// Starts [proxy] against the current room target, pushes startup rewrite
+  /// hosts and exit route, and records the started target and node baseline.
+  TunnSocksEndpoint _startProxy(BrowserSocksProxy proxy) {
+    final target = _currentTarget();
+    final keyPem = _roomController.identity?.privateKeyPem ?? '';
+    final nodes = _socksNodes();
+    final endpoint = proxy.start(
+      relay: target.relayAddress,
+      user: 'tunn.sh',
+      keyPem: keyPem,
+      relayHostKey: target.relayHostKey,
+      nodes: nodes,
+    );
+    _startedTarget = target;
+    _socksNodesSynced = nodes;
+    final rewriteHosts = _browserWorkspace.effectiveRewriteHostOrigins;
+    if (rewriteHosts.isNotEmpty) {
+      try {
+        proxy.setRewriteHosts(rewriteHosts);
+      } catch (_) {
+        // Best-effort sync on startup.
+      }
+    }
+    final exitRoute = _browserWorkspace.exitRoute;
+    if (exitRoute.isNotEmpty) {
+      try {
+        proxy.setExitRoute(exitRoute);
+      } catch (_) {
+        // Best-effort sync on startup.
+      }
+    }
+    return endpoint;
+  }
+
+  /// Keeps the running proxy's target and node list in step with the room,
+  /// restarting it when the relay, host-key pin, or identity changes, and
+  /// stopping it when the room is re-enrolled.
   void sync() {
     if (_disposed) return;
     if (_roomController.status == RoomStatus.needsSetup) {
@@ -71,6 +126,7 @@ class SocksSyncCoordinator {
       // down and drop every tab, even when this build has no embedded engine
       // (socksProxy == null).
       _socksProxy?.stop();
+      _startedTarget = null;
       _socksNodesSynced = null;
       _endpointNotifier.value = null;
       _browserWorkspace.resetProxy();
@@ -80,6 +136,36 @@ class SocksSyncCoordinator {
     }
     final proxy = _socksProxy;
     if (proxy == null || !proxy.isRunning) {
+      return;
+    }
+    final target = _currentTarget();
+    final previousTarget = _startedTarget;
+    if (previousTarget != target) {
+      proxy.stop();
+      _startedTarget = null;
+      _socksNodesSynced = null;
+      _endpointNotifier.value = null;
+      try {
+        final endpoint = _startProxy(proxy);
+        handleEndpointChanged(endpoint);
+        _reconcileSocksExitAfterRestart(
+          proxy: proxy,
+          previousTarget: previousTarget,
+          nextTarget: target,
+        );
+      } catch (_) {
+        if (proxy.isRunning) {
+          proxy.stop();
+        }
+        _startedTarget = null;
+        _socksNodesSynced = null;
+        _endpointNotifier.value = null;
+        _browserWorkspace.resetProxy();
+        if (!_browserWorkspace.vpnModeEnabled &&
+            _browserWorkspace.exitNodeName != null) {
+          _browserWorkspace.clearExitSelection();
+        }
+      }
       return;
     }
     if (_roomController.room == null) {
@@ -115,33 +201,7 @@ class SocksSyncCoordinator {
       }
       return running;
     }
-    final relay = _roomController.relay;
-    final keyPem = _roomController.identity?.privateKeyPem ?? '';
-    final nodes = _socksNodes();
-    final endpoint = proxy.start(
-      relay: _relayAddress(relay),
-      user: 'tunn.sh',
-      keyPem: keyPem,
-      relayHostKey: _effectiveRelayHostKey,
-      nodes: nodes,
-    );
-    _socksNodesSynced = nodes;
-    final rewriteHosts = _browserWorkspace.effectiveRewriteHostOrigins;
-    if (rewriteHosts.isNotEmpty) {
-      try {
-        proxy.setRewriteHosts(rewriteHosts);
-      } catch (_) {
-        // Best-effort sync on startup.
-      }
-    }
-    final exitRoute = _browserWorkspace.exitRoute;
-    if (exitRoute.isNotEmpty) {
-      try {
-        proxy.setExitRoute(exitRoute);
-      } catch (_) {
-        // Best-effort sync on startup.
-      }
-    }
+    final endpoint = _startProxy(proxy);
     if (!_disposed) {
       _endpointNotifier.value = endpoint;
     }
@@ -188,6 +248,7 @@ class SocksSyncCoordinator {
     if (proxy != null && proxy.isRunning) {
       proxy.stop();
     }
+    _startedTarget = null;
     _socksNodesSynced = null;
     if (!_disposed) {
       _endpointNotifier.value = null;
@@ -198,8 +259,29 @@ class SocksSyncCoordinator {
   void dispose() {
     _disposed = true;
     _socksProxy?.stop();
+    _startedTarget = null;
     _socksNodesSynced = null;
     _endpointNotifier.dispose();
+  }
+
+  void _reconcileSocksExitAfterRestart({
+    required BrowserSocksProxy proxy,
+    required _SocksProxyTarget? previousTarget,
+    required _SocksProxyTarget nextTarget,
+  }) {
+    if (_browserWorkspace.vpnModeEnabled ||
+        _browserWorkspace.exitNodeName == null) {
+      return;
+    }
+    final relayOrIdentityChanged =
+        previousTarget != null &&
+        (previousTarget.relayAddress != nextTarget.relayAddress ||
+            previousTarget.identityKey != nextTarget.identityKey);
+    if (relayOrIdentityChanged) {
+      _browserWorkspace.clearExitSelection();
+      return;
+    }
+    unawaited(_browserWorkspace.syncExitNodeToProxy(socksProxy: proxy));
   }
 
   List<SocksNode> _socksNodes() => [

@@ -11,7 +11,6 @@ import (
 
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/ping"
-	"tunn.sh/internal/device/relayssh"
 )
 
 // libtunnCache is the process-wide in-memory CacheStore shared by libtunn's
@@ -33,29 +32,31 @@ const pingTimeout = 25 * time.Second
 // never panics.
 //
 // Unlike the desktop `tunn ping` (which execs stock ssh), this drives the
-// shared in-process relayssh.RelayClient over DefaultRelayPool() — the same warm
-// relay connection tunn_dial_start and tunn_room_info reuse — so it works
-// where there is no ssh binary (the iOS sandbox). keyPEM is the caller's
-// OpenSSH/PEM Ed25519 private key; hostKeyLine is the relay's public key in
-// authorized_keys form (the pin), or "" to accept any (not for production).
+// shared tnet client's scoped relay transport — the same warm relay connection
+// tunn_dial_start and tunn_room_info reuse — so it works where there is no ssh
+// binary (the iOS sandbox). keyPEM is the caller's OpenSSH/PEM Ed25519 private
+// key; hostKeyLine is the relay's public key in authorized_keys form (the pin),
+// or "" to accept any (not for production).
+// pingRunner is the underlying ping function; tests can swap it to verify
+// relay/client wiring without dialing a network.
+var pingRunner = ping.Ping
+
 func pingNode(relay, target, user, keyPEM, hostKeyLine string) string {
+	_ = user // relay authorizes by key; tnet defaults SSH user to "tunn"
 	if target == "" {
 		return errorJSON(errNoTarget)
 	}
-	cfg, err := relayConfig(relay, user, keyPEM, hostKeyLine)
+	normalizedRelay := normalizeRelay(relay)
+	client, err := libtunnClient(normalizedRelay, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
-	// NewRelayClient normalizes Relay/User in relayPoolKey and shares
-	// DefaultRelayPool(), so this rides the same warm connection a terminal
-	// open or room refresh already dialed.
-	cfg.Target = target
-	rc := relayssh.NewRelayClient(cfg)
+	rc := client.RelayTransport(target, "22")
 
 	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
 	defer cancel()
-	res, err := ping.Ping(ctx, ping.PingConfig{
-		Relay:     relay,
+	res, err := pingRunner(ctx, ping.PingConfig{
+		Relay:     normalizedRelay,
 		Target:    target,
 		Cache:     libtunnCache,
 		Count:     5,

@@ -12,78 +12,81 @@ import (
 	"sync"
 	"time"
 
-	"tunn.sh/internal/socks"
-	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/device/exitdial"
+	"tunn.sh/internal/tnet"
 )
 
 const socksSetExitTimeout = 15 * time.Second
 
+type socksEntry struct {
+	proxy *tnet.Proxy
+	owner *tnet.Client
+}
+
 // socksMu guards socksServers: a live SOCKS5 proxy is looked up by the loopback
 // address handed to the caller.
+// Lock ordering: whenever both tnetMu and socksMu are held, always acquire
+// tnetMu before socksMu. Never acquire tnetMu while holding socksMu.
 var (
 	socksMu      sync.Mutex
-	socksServers = map[string]*socks.Server{}
+	socksServers = map[string]socksEntry{}
 )
 
 // errUnknownSocks is the reply for an address no live proxy owns.
 var errUnknownSocks = errors.New("unknown socks proxy")
 
-// socksStart starts an in-process SOCKS5 proxy for one room and renders the
-// reply the C API returns:
+// socksStart starts an in-process unauthenticated loopback SOCKS5 proxy for
+// one room and renders the reply the C API returns:
 //
-//	{"addr":"127.0.0.1:54321","user":"<hex>","pass":"<hex>"}   on success
-//	{"error":"..."}                                            on failure
+//	{"addr":"127.0.0.1:54321"}   on success
+//	{"error":"..."}              on failure
 //
 // nodesJSON is the room's nodes, each with the host key it must present:
 //
 //	[{"name":"laptop","host_key":"ssh-ed25519 AAAA..."}]
 func socksStart(relay, user, keyPEM, hostKeyLine, nodesJSON string) string {
-	cfg, err := relayConfig(relay, user, keyPEM, hostKeyLine)
-	if err != nil {
-		return errorJSON(err)
-	}
+	_ = user // relay and node sshd authorize by key; tnet defaults SSH user to "tunn"
 	nodes, err := parseNodes(nodesJSON)
 	if err != nil {
 		return errorJSON(err)
 	}
-	var cache link.CacheStore
-	if libtunnCache != nil {
-		cache = libtunnCache
-	}
-	srv, err := socks.Start(socks.Config{
-		Relay:           cfg.Relay,
-		User:            cfg.User,
-		Signer:          cfg.Signer,
-		RelayHostKey:    cfg.HostKey,
-		RelayHostKeyPin: cfg.HostKeyPin,
-		Nodes:           nodes,
-		Cache:           cache,
-		Log:             appDebugLog.writerFor("socks"),
-	})
+	client, err := libtunnClient(relay, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
-	addr := srv.Addr()
+	proxy, err := client.ListenProxy(context.Background(), "")
+	if err != nil {
+		return errorJSON(err)
+	}
+	proxy.UpdateNodes(nodeEntriesToTnet(nodes))
+	addr := proxy.Addr()
+	tnetMu.Lock()
+	if tnetCurClient != client {
+		tnetMu.Unlock()
+		_ = proxy.Close()
+		return errorJSON(tnet.ErrClosed)
+	}
 	socksMu.Lock()
-	socksServers[addr] = srv
+	socksServers[addr] = socksEntry{proxy: proxy, owner: client}
 	socksMu.Unlock()
+	tnetMu.Unlock()
 	return jsonString(map[string]string{
-		"addr": addr, "user": srv.Username(), "pass": srv.Password(),
+		"addr": addr,
 	})
 }
 
 // socksUpdateNodes replaces the node list of the running proxy. An empty
 // nodesJSON means "no nodes".
 func socksUpdateNodes(addr, nodesJSON string) string {
-	srv := lookupSocks(addr)
-	if srv == nil {
+	proxy := lookupSocks(addr)
+	if proxy == nil {
 		return errorJSON(errUnknownSocks)
 	}
 	nodes, err := parseNodes(nodesJSON)
 	if err != nil {
 		return errorJSON(err)
 	}
-	srv.UpdateNodes(nodes)
+	proxy.UpdateNodes(nodeEntriesToTnet(nodes))
 	return okJSON()
 }
 
@@ -91,15 +94,15 @@ func socksUpdateNodes(addr, nodesJSON string) string {
 // HTTP Host/Origin/Referer headers are rewritten to localhost on the running
 // proxy. An empty originsJSON means "no origins".
 func socksSetRewriteHosts(addr, originsJSON string) string {
-	srv := lookupSocks(addr)
-	if srv == nil {
+	proxy := lookupSocks(addr)
+	if proxy == nil {
 		return errorJSON(errUnknownSocks)
 	}
 	origins, err := parseOrigins(originsJSON)
 	if err != nil {
 		return errorJSON(err)
 	}
-	srv.SetRewriteHosts(origins)
+	proxy.SetRewriteHosts(origins)
 	return okJSON()
 }
 
@@ -109,20 +112,20 @@ func socksSetRewriteHosts(addr, originsJSON string) string {
 //	{"ok":true,"node":"<name>","status":"<status>"}   on success
 //	{"error":"..."}                                   on failure
 func socksSetExit(addr, nodeName string) string {
-	srv := lookupSocks(addr)
-	if srv == nil {
+	proxy := lookupSocks(addr)
+	if proxy == nil {
 		return errorJSON(errUnknownSocks)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), socksSetExitTimeout)
 	defer cancel()
-	st, err := srv.SetExit(ctx, nodeName)
+	st, err := proxy.SetExit(ctx, nodeName)
 	if err != nil {
 		return errorJSON(err)
 	}
 	return jsonString(map[string]any{
 		"ok":     true,
 		"node":   strings.TrimSpace(nodeName),
-		"status": string(st),
+		"status": st,
 	})
 }
 
@@ -132,11 +135,11 @@ func socksSetExit(addr, nodeName string) string {
 //	{"ok":true,"route":"<canonical>"}   on success
 //	{"error":"..."}                     on failure
 func socksSetExitRoute(addr, route string) string {
-	srv := lookupSocks(addr)
-	if srv == nil {
+	proxy := lookupSocks(addr)
+	if proxy == nil {
 		return errorJSON(errUnknownSocks)
 	}
-	canonical, err := srv.SetExitRoute(route)
+	canonical, err := proxy.SetExitRoute(route)
 	if err != nil {
 		return errorJSON(err)
 	}
@@ -157,21 +160,21 @@ func socksSetExitRoute(addr, route string) string {
 // port could not be rebound, it is a fresh one, and the registry key is moved so
 // every later verb (and stop) still finds the proxy.
 func socksReset(addr string) string {
-	srv := lookupSocks(addr)
-	if srv == nil {
+	proxy := lookupSocks(addr)
+	if proxy == nil {
 		return errorJSON(errUnknownSocks)
 	}
-	newAddr, err := srv.Reset()
+	newAddr, err := proxy.Reset()
 	if err != nil {
 		return errorJSON(err)
 	}
 	socksMu.Lock()
 	for k, v := range socksServers {
-		if v == srv {
-			curAddr := srv.Addr()
+		if v.proxy == proxy {
+			curAddr := proxy.Addr()
 			if k != curAddr {
 				delete(socksServers, k)
-				socksServers[curAddr] = srv
+				socksServers[curAddr] = v
 			}
 			newAddr = curAddr
 			break
@@ -184,31 +187,57 @@ func socksReset(addr string) string {
 // socksStop closes the proxy and drops it from the registry. It is idempotent.
 func socksStop(addr string) {
 	socksMu.Lock()
-	srv := socksServers[addr]
+	entry := socksServers[addr]
 	delete(socksServers, addr)
 	socksMu.Unlock()
-	if srv != nil {
-		_ = srv.Close()
+	if entry.proxy != nil {
+		_ = entry.proxy.Close()
 	}
+}
+
+// evictSocksOwnedBy drops all registered proxies owned by old. The proxies
+// themselves are closed when old.Close cancels the client's root context.
+func evictSocksOwnedBy(old *tnet.Client) {
+	if old == nil {
+		return
+	}
+	socksMu.Lock()
+	for k, v := range socksServers {
+		if v.owner == old {
+			delete(socksServers, k)
+		}
+	}
+	socksMu.Unlock()
 }
 
 // lookupSocks returns the live proxy registered under addr, or nil.
-func lookupSocks(addr string) *socks.Server {
+func lookupSocks(addr string) *tnet.Proxy {
 	socksMu.Lock()
 	defer socksMu.Unlock()
-	return socksServers[addr]
+	return socksServers[addr].proxy
 }
 
 // parseNodes decodes the nodes JSON the C API takes.
-func parseNodes(raw string) ([]socks.NodeEntry, error) {
+func parseNodes(raw string) ([]exitdial.NodeEntry, error) {
 	if raw == "" {
 		return nil, nil
 	}
-	var nodes []socks.NodeEntry
+	var nodes []exitdial.NodeEntry
 	if err := json.Unmarshal([]byte(raw), &nodes); err != nil {
 		return nil, fmt.Errorf("nodes: %w", err)
 	}
 	return nodes, nil
+}
+
+func nodeEntriesToTnet(entries []exitdial.NodeEntry) []tnet.Node {
+	nodes := make([]tnet.Node, len(entries))
+	for i, e := range entries {
+		nodes[i] = tnet.Node{
+			Name:    e.Name,
+			HostKey: e.HostKey,
+		}
+	}
+	return nodes
 }
 
 // parseOrigins decodes the rewrite-host origins JSON array the C API takes.

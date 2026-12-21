@@ -269,13 +269,12 @@ class BrowserTab extends ChangeNotifier {
   Future<void> clearSiteData() => driver.clearSiteData();
 
   /// Re-points this tab's web view at [endpoint], after a foreground resume
-  /// re-bound the room proxy's loopback listener on a new port. The credentials
-  /// are unchanged (the engine mints them once per start).
+  /// re-bound the room proxy's loopback listener on a new port.
   Future<void> updateProxy(TunnSocksEndpoint endpoint) => driver.updateProxy(
     host: endpoint.host,
     port: endpoint.port,
-    user: endpoint.user,
-    password: endpoint.password,
+    user: '',
+    password: '',
   );
 
   /// Clears this tab's SOCKS5 proxy configuration so traffic flows directly

@@ -9,8 +9,8 @@ import 'package:tunn_app/core/native/tunn_ffi_worker.dart';
 /// a test (or a future non-FFI backend) can stand in without the dylib.
 abstract interface class TunnSocksBackend {
   /// Starts an in-process SOCKS5 proxy for one room and returns the bridge's
-  /// raw JSON reply: `{"addr":"127.0.0.1:<port>","user":"...","pass":"..."}` on
-  /// success, `{"error":"..."}` otherwise.
+  /// raw JSON reply: `{"addr":"127.0.0.1:<port>"}` on success,
+  /// `{"error":"..."}` otherwise.
   String start({
     required String relay,
     required String user,
@@ -20,7 +20,7 @@ abstract interface class TunnSocksBackend {
   });
 
   /// Replaces the node list of the proxy at [addr] — without touching its
-  /// listener or its credentials. An empty [nodesJson] means "no nodes".
+  /// listener. An empty [nodesJson] means "no nodes".
   /// Returns the bridge's raw JSON reply: `{"ok":true}` or `{"error":"..."}`.
   String updateNodes(String addr, String nodesJson);
 

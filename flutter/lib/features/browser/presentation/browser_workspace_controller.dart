@@ -148,8 +148,7 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// The startup state of the proxy the tabs route through.
   BrowserProxyStatus get status => proxyState.status;
 
-  /// The running proxy's loopback endpoint and credentials, or null until it is
-  /// ready.
+  /// The running proxy's loopback endpoint, or null until it is ready.
   TunnSocksEndpoint? get endpoint => proxyState.endpoint;
 
   /// The proxy's startup error, or null.
@@ -226,6 +225,15 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// dial the exit node (in which case exit is cleared to Off).
   Future<String?> selectExitNode(String? nodeName) =>
       _exitCoordinator.selectExitNode(nodeName);
+
+  /// Re-applies any selected SOCKS exit node to the running proxy (e.g. after
+  /// [SocksSyncCoordinator] restarts the proxy), clearing the selection to Off
+  /// if applying fails.
+  Future<String?> syncExitNodeToProxy({BrowserSocksProxy? socksProxy}) =>
+      _exitCoordinator.syncExitNodeToProxy(socksProxy: socksProxy);
+
+  /// Clears any selected exit node back to [BrowserExitStatus.off].
+  void clearExitSelection() => _exitCoordinator.clearExitSelection();
 
   /// The pinned bookmarks, newest first.
   List<BrowserBookmark> get bookmarks => libraryState.bookmarks;
