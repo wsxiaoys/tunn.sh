@@ -70,7 +70,7 @@ func ssh443Proxy(ctx context.Context, relay string, sshCmd []string) (string, bo
 		}
 	}
 	ids := ssh443.IdentityFlags(sshCmd)
-	if id := sshresolve.ResolveIdentity(sshCmd, host, port); id != "" && !slices.Contains(ids, id) {
+	if id := resolveSSHIdentity(sshCmd, host, port); id != "" && !slices.Contains(ids, id) {
 		ids = append(ids, id)
 	}
 	return ssh443.ProxyCommand(exe, url, ids), true
@@ -109,6 +109,10 @@ func probeRelay22HeadStart(ctx context.Context, relay string) bool {
 // within the probe timeout (or ctx deadline/cancellation). It is a var so tests
 // can stub reachability without waiting for real TCP timeouts.
 var probeRelay22 = defaultProbeRelay22
+
+// resolveSSHIdentity resolves the ssh IdentityFile for a relay host/port. It
+// is a var so tests can stub identity lookup without spawning `ssh -G`.
+var resolveSSHIdentity = sshresolve.ResolveIdentity
 
 func defaultProbeRelay22(ctx context.Context, relay string) bool {
 	host, port := ssh443.SplitRelay(relay)
@@ -205,7 +209,7 @@ func DialRelayHost(ctx context.Context, cfg RelayHostConfig) error {
 	}
 	dialWS := func(dctx context.Context) (net.Conn, error) {
 		ids := ssh443.IdentityFlags(cfg.SSH)
-		if id := sshresolve.ResolveIdentity(cfg.SSH, relayHost, targetPort); id != "" && !slices.Contains(ids, id) {
+		if id := resolveSSHIdentity(cfg.SSH, relayHost, targetPort); id != "" && !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}
 		return ssh443.DialWithIdentities(dctx, wsURL, ids)
