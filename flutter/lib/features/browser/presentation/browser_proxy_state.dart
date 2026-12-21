@@ -10,6 +10,7 @@ enum BrowserExitStatus {
   connecting,
   direct,
   directWan,
+  peerRelay,
   udpBlocked;
 
   /// Compact user-facing label for this exit status.
@@ -23,6 +24,8 @@ enum BrowserExitStatus {
         return 'direct';
       case BrowserExitStatus.directWan:
         return 'direct-wan';
+      case BrowserExitStatus.peerRelay:
+        return 'peer-relay';
       case BrowserExitStatus.udpBlocked:
         return 'UDP blocked';
     }
@@ -39,6 +42,8 @@ enum BrowserExitStatus {
         return BrowserExitStatus.direct;
       case 'direct-wan':
         return BrowserExitStatus.directWan;
+      case 'peer-relay':
+        return BrowserExitStatus.peerRelay;
       case 'udp blocked':
         return BrowserExitStatus.udpBlocked;
       case 'idle':

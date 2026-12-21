@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_address_bar.dart';
@@ -12,6 +13,7 @@ import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dar
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
+import '../../support/core_doubles.dart';
 import '../../support/room_doubles.dart';
 import 'browser_test_support.dart';
 
@@ -33,7 +35,48 @@ void main() {
       expect(BrowserExitStatus.connecting.label, 'connecting…');
       expect(BrowserExitStatus.direct.label, 'direct');
       expect(BrowserExitStatus.directWan.label, 'direct-wan');
+      expect(BrowserExitStatus.peerRelay.label, 'peer-relay');
       expect(BrowserExitStatus.udpBlocked.label, 'UDP blocked');
+    });
+
+    test('fromBridgeStatus maps peer-relay to BrowserExitStatus.peerRelay', () {
+      expect(
+        BrowserExitStatus.fromBridgeStatus('peer-relay', hasNode: true),
+        BrowserExitStatus.peerRelay,
+      );
+      expect(
+        BrowserExitStatus.fromBridgeStatus('peer-relay', hasNode: true),
+        isNot(BrowserExitStatus.directWan),
+      );
+      expect(
+        BrowserExitStatus.fromBridgeStatus(' Peer-Relay ', hasNode: true),
+        BrowserExitStatus.peerRelay,
+      );
+    });
+
+    test('selectExitNode resolves peer-relay status from bridge reply', () async {
+      final backend = FakeSocksBackend();
+      final proxy = TunnSocksProxy(
+        backend,
+        setExitInvoker: (addr, node) async =>
+            '{"ok":true,"node":"rig-a847c6","status":"peer-relay"}',
+      );
+      final endpoint = proxy.start(
+        relay: 'tunn.sh',
+        user: 'tunn',
+        keyPem: 'k',
+      );
+
+      final workspace = BrowserWorkspaceController(
+        startProxy: () async => endpoint,
+        socksProxy: proxy,
+      );
+      addTearDown(workspace.dispose);
+      await workspace.ensureProxy();
+
+      expect(await workspace.selectExitNode('rig-a847c6'), isNull);
+      expect(workspace.exitNodeName, 'rig-a847c6');
+      expect(workspace.exitStatus, BrowserExitStatus.peerRelay);
     });
 
     test('selectExitNode toggles exit state and notifies listeners', () async {
@@ -279,6 +322,49 @@ void main() {
 
       expect(find.text('Connecting…'), findsOneWidget);
       expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    });
+
+    testWidgets('shows Peer relay wording for BrowserExitStatus.peerRelay', (
+      tester,
+    ) async {
+      const nodes = <RoomNode>[
+        RoomNode(
+          name: 'rig-a847c6',
+          status: NodeStatus.online,
+          relay: true,
+          nat: 'full-cone',
+        ),
+        RoomNode(
+          name: 'frankfurt-01',
+          status: NodeStatus.online,
+          relay: true,
+          nat: 'cone',
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: _darkTheme(),
+          home: const Scaffold(
+            body: NetworkSheet(
+              state: NetworkSheetStateData(
+                nodes: nodes,
+                selectedNodeName: 'rig-a847c6',
+                status: BrowserExitStatus.peerRelay,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('rig-a847c6 · Peer relay'), findsOneWidget);
+      expect(find.textContaining('Direct WAN'), findsNothing);
+
+      await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Active · Peer relay'), findsOneWidget);
+      expect(find.textContaining('Direct WAN'), findsNothing);
     });
 
     testWidgets('shows subtle check icon if selected node became ineligible', (

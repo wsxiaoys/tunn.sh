@@ -101,6 +101,7 @@ class _ExitNodeRow extends StatelessWidget {
       subtitleText = switch (status) {
         BrowserExitStatus.direct => '$node · Direct',
         BrowserExitStatus.directWan => '$node · Direct WAN',
+        BrowserExitStatus.peerRelay => '$node · Peer relay',
         BrowserExitStatus.udpBlocked => '$node · UDP blocked',
         BrowserExitStatus.off => node,
         BrowserExitStatus.connecting => '$node · Connecting…',
@@ -259,6 +260,8 @@ class _ExitNodePickerSection extends StatelessWidget {
         return 'Active · Direct';
       case BrowserExitStatus.directWan:
         return 'Active · Direct WAN';
+      case BrowserExitStatus.peerRelay:
+        return 'Active · Peer relay';
       case BrowserExitStatus.udpBlocked:
         return 'UDP blocked';
       case BrowserExitStatus.off:
