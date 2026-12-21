@@ -113,6 +113,10 @@ type nodeLease struct {
 	Region   string   `json:"region,omitempty"`    // the holder's region ("" = none given)
 	Epoch    epoch    `json:"epoch"`
 	Kinds    []string `json:"kinds"`
+	// RelayTokenMax is the max Geneve bind-token length the node advertised in
+	// its hello. Additive and omitempty: an old node omits it (0 → 63) and an
+	// old edge ignores it.
+	RelayTokenMax int `json:"relay_token_max,omitempty"`
 	// Candidates are the node's direct-link candidates (host/srflx ip:port),
 	// so an edge other than the holder can answer `resolve` for it, and a live
 	// refresh rewrites them in place. Additive and omitempty: a node that
@@ -248,7 +252,8 @@ func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisD
 
 func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {
 	return nodeLease{EdgeID: d.edgeID, EdgeAddr: d.edgeAddr, Region: d.region, Epoch: e, Kinds: n.Kinds,
-		Candidates: n.Candidates(), NAT: n.NAT(), PublicIP: n.PublicIP,
+		RelayTokenMax: n.relayTokenMax,
+		Candidates:    n.Candidates(), NAT: n.NAT(), PublicIP: n.PublicIP,
 		Client: n.Client.Clone(),
 		Room:   n.Room, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell, Since: n.Since}
 }

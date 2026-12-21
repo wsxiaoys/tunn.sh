@@ -30,7 +30,7 @@ func (r *runner) signalPeerRelay(ctx context.Context, out chan<- peerRelayResp, 
 		out <- peerRelayResp{err: errors.New("no relay transport")}
 		return
 	}
-	req := link.RelayReq{Version: 1, Candidates: cands}
+	req := link.RelayReq{Version: 1, Candidates: cands, RelayTokenMax: link.GeneveMaxTokenLen}
 	resp, err := r.transport.Relay(ctx, req)
 	out <- peerRelayResp{resp: resp, err: err}
 }

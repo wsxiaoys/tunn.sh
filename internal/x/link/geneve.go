@@ -43,6 +43,10 @@ const (
 	// nonce exchanged in BindChallenge and BindAnswer.
 	GeneveNonceLen = 16
 
+	// GeneveMaxTokenLen is the maximum length of a Geneve BindReq token. The
+	// wire length prefix is a single uint8 byte, so up to 255 bytes fit.
+	GeneveMaxTokenLen = 255
+
 	// Control payload kind bytes (immediately following the 8-byte Geneve
 	// header when EtherType == GeneveProtoControl):
 	//   - BindReq:       [kind(1)][token_len(1)][token(N)]
@@ -107,7 +111,7 @@ func WriteGeneveHeader(dst []byte, etherType uint16, vni uint32) bool {
 // [Geneve header (GeneveProtoControl, vni)][GeneveBindReq][token_len][token].
 // Returns nil if vni or token is invalid.
 func EncodeGeneveBindReq(vni uint32, token string) []byte {
-	if vni == 0 || vni > GeneveMaxVNI || len(token) == 0 || len(token) > MaxDirectSNIToken {
+	if vni == 0 || vni > GeneveMaxVNI || len(token) == 0 || len(token) > GeneveMaxTokenLen {
 		return nil
 	}
 	b := make([]byte, GeneveHeaderLen+2+len(token))
@@ -125,7 +129,7 @@ func DecodeGeneveBindReq(payload []byte) (token string, ok bool) {
 		return "", false
 	}
 	n := int(payload[1])
-	if n == 0 || n > MaxDirectSNIToken || len(payload) != 2+n {
+	if n == 0 || n > GeneveMaxTokenLen || len(payload) != 2+n {
 		return "", false
 	}
 	return string(payload[2:]), true

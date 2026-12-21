@@ -546,7 +546,7 @@ func (p *pinger) routePeer(ctx context.Context, srflx *link.Candidate) routeAtte
 		return skippedAttempt(r, "peer relay disabled")
 	}
 	start := time.Now()
-	resp, err := p.transport.Relay(ctx, link.RelayReq{Version: 1, Candidates: p.prober.CallerCandidates(srflx, p.srflx6)})
+	resp, err := p.transport.Relay(ctx, link.RelayReq{Version: 1, Candidates: p.prober.CallerCandidates(srflx, p.srflx6), RelayTokenMax: link.GeneveMaxTokenLen})
 	if err != nil {
 		return failedAttempt(r, "relay: "+err.Error(), start)
 	}
