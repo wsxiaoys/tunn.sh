@@ -1,6 +1,7 @@
 package tnet
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -42,8 +44,10 @@ type Config struct {
 	Relay         string          // "" => "tunn.sh"
 	Room          string          // recorded in Status only (no LAN/mDNS discovery in Phase 1)
 	DeviceName    string          // recorded in Status only
-	Signer        ssh.Signer      // required; PublicKey must be ssh-ed25519
-	HostKeyPin    string          // OpenSSH authorized_keys line; "" = accept-any (no persistence in Phase 1)
+	Signer        ssh.Signer      // optional when Dir or Store is set; PublicKey must be ssh-ed25519
+	Dir           string          // directory storing state.json when Store is nil
+	Store         StateStore      // custom state persistence; overrides Dir when non-nil
+	HostKeyPin    string          // OpenSSH authorized_keys line; "" = accept-any (TOFU-persisted when Store/Dir set)
 	Cache         link.CacheStore // nil => device.NewMemStore()
 	SocketControl func(network, address string, c syscall.RawConn) error
 	Resolver      func() *net.Resolver // lazy, same shape as exitdial.DialerConfig.Resolver
@@ -80,17 +84,16 @@ type Status struct {
 // Client is an embeddable tunn.sh client with its own scoped relay connection
 // pool and node dial pool.
 type Client struct {
-	relay         string
-	signer        ssh.Signer
-	hostKey       ssh.HostKeyCallback
-	hostKeyPin    string
-	socketControl func(network, address string, c syscall.RawConn) error
-	resolver      func() *net.Resolver
+	socketControl      func(network, address string, c syscall.RawConn) error
+	resolver           func() *net.Resolver
+	resolveDirect      func(ctx context.Context, host string) (netip.Addr, error)
+	onBypassIP         func(ip netip.Addr)
+	store              StateStore
+	explicitHostKeyPin bool
 
 	pool      *relayssh.RelayPool
 	cache     link.CacheStore
-	dialer    *exitdial.Dialer
-	nodePool  *exitdial.NodePool
+	logOut    io.Writer
 	logWriter *logfWriter
 
 	ctx    context.Context
@@ -99,10 +102,19 @@ type Client struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	mu     sync.RWMutex
-	closed bool
-	status Status
-	nodes  []Node
+	mu            sync.RWMutex
+	closed        bool
+	paired        bool
+	relay         string
+	signer        ssh.Signer
+	privateKeyPEM string
+	hostKey       ssh.HostKeyCallback
+	hostKeyPin    string
+	hostKeyLine   string
+	dialer        *exitdial.Dialer
+	nodePool      *exitdial.NodePool
+	status        Status
+	nodes         []Node
 
 	// Unexported test seams; production defaults are wired in Open.
 	roomInfoFn  func(ctx context.Context, cfg relayssh.RelayClientConfig) ([]byte, string, error)
@@ -121,34 +133,85 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		}
 	}
 
-	if cfg.Signer == nil {
-		return nil, errors.New("tnet: signer is required")
+	store := cfg.Store
+	if store == nil && strings.TrimSpace(cfg.Dir) != "" {
+		store = &dirStore{dir: cfg.Dir}
 	}
-	pub := cfg.Signer.PublicKey()
-	if pub == nil || pub.Type() != ssh.KeyAlgoED25519 {
-		got := "<nil>"
-		if pub != nil {
-			got = pub.Type()
-		}
-		return nil, fmt.Errorf("tnet: signer public key must be %s, got %s", ssh.KeyAlgoED25519, got)
-	}
-
-	relay := strings.TrimSpace(cfg.Relay)
-	if relay == "" {
-		relay = defaultRelay
+	if cfg.Signer == nil && store == nil {
+		return nil, errors.New("tnet: signer, dir, or store is required")
 	}
 
 	var (
-		hostKey    ssh.HostKeyCallback
-		hostKeyPin string
+		hostKey            ssh.HostKeyCallback
+		hostKeyPin         string
+		hostKeyLine        string
+		explicitHostKeyPin bool
 	)
 	if trimmedPin := strings.TrimSpace(cfg.HostKeyPin); trimmedPin != "" {
-		pinPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(trimmedPin))
+		var err error
+		hostKey, hostKeyPin, hostKeyLine, err = parseHostKeyPin(trimmedPin)
 		if err != nil {
-			return nil, fmt.Errorf("tnet: invalid host key pin: %w", err)
+			return nil, err
 		}
-		hostKey = ssh.FixedHostKey(pinPub)
-		hostKeyPin = ssh.FingerprintSHA256(pinPub)
+		explicitHostKeyPin = true
+	}
+
+	var (
+		signer        ssh.Signer
+		privateKeyPEM string
+		paired        bool
+		relay         = strings.TrimSpace(cfg.Relay)
+		room          = cfg.Room
+		deviceName    = cfg.DeviceName
+	)
+
+	if cfg.Signer != nil {
+		if err := validateEd25519Signer(cfg.Signer); err != nil {
+			return nil, err
+		}
+		signer = cfg.Signer
+		paired = true
+	} else {
+		loadCtx := ctx
+		if loadCtx == nil {
+			loadCtx = context.Background()
+		}
+		data, err := store.Load(loadCtx)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("tnet: load state: %w", err)
+		}
+		if err == nil && len(bytes.TrimSpace(data)) > 0 {
+			st, err := unmarshalPersistedState(data)
+			if err != nil {
+				return nil, err
+			}
+			parsedSigner, err := parseEd25519PrivateKeyPEM(st.PrivateKeyPEM)
+			if err != nil {
+				return nil, err
+			}
+			signer = parsedSigner
+			privateKeyPEM = st.PrivateKeyPEM
+			paired = true
+			if relay == "" {
+				relay = strings.TrimSpace(st.Relay)
+			}
+			if room == "" {
+				room = st.Room
+			}
+			if deviceName == "" {
+				deviceName = st.DeviceName
+			}
+			if !explicitHostKeyPin && strings.TrimSpace(st.HostKeyPin) != "" {
+				hostKey, hostKeyPin, hostKeyLine, err = parseHostKeyPin(st.HostKeyPin)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	if relay == "" {
+		relay = defaultRelay
 	}
 
 	cache := cfg.Cache
@@ -172,51 +235,61 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	}
 
 	pool := &relayssh.RelayPool{}
-	dialer := exitdial.NewDialer(exitdial.DialerConfig{
-		Relay:           relay,
-		User:            defaultSSHUser,
-		Signer:          cfg.Signer,
-		RelayHostKey:    hostKey,
-		RelayHostKeyPin: hostKeyPin,
-		Cache:           cache,
-		Pool:            pool,
-		SocketControl:   cfg.SocketControl,
-		Resolver:        resolverFn,
-		ResolveDirect:   cfg.ResolveDirect,
-		OnBypassIP:      cfg.OnBypassIP,
-		Log:             logOut,
-	})
-	nodePool := exitdial.NewNodePool(exitdial.NodePoolConfig{
-		Dialer: dialer,
-	})
-
 	rootCtx, cancel := context.WithCancel(context.Background())
 	c := &Client{
-		relay:         relay,
-		signer:        cfg.Signer,
-		hostKey:       hostKey,
-		hostKeyPin:    hostKeyPin,
-		socketControl: cfg.SocketControl,
-		resolver:      resolverFn,
-		pool:          pool,
-		cache:         cache,
-		dialer:        dialer,
-		nodePool:      nodePool,
-		logWriter:     lw,
-		ctx:           rootCtx,
-		cancel:        cancel,
+		socketControl:      cfg.SocketControl,
+		resolver:           resolverFn,
+		resolveDirect:      cfg.ResolveDirect,
+		onBypassIP:         cfg.OnBypassIP,
+		store:              store,
+		explicitHostKeyPin: explicitHostKeyPin,
+		pool:               pool,
+		cache:              cache,
+		logOut:             logOut,
+		logWriter:          lw,
+		ctx:                rootCtx,
+		cancel:             cancel,
+		paired:             paired,
+		relay:              relay,
+		signer:             signer,
+		privateKeyPEM:      privateKeyPEM,
+		hostKey:            hostKey,
+		hostKeyPin:         hostKeyPin,
+		hostKeyLine:        hostKeyLine,
 		status: Status{
 			Relay: relay,
-			Room:  cfg.Room,
-			Self:  cfg.DeviceName,
+			Room:  room,
+			Self:  deviceName,
 		},
 		roomInfoFn:  relayssh.RoomInfoWithHostKey,
 		roomWatchFn: relayssh.RoomWatch,
-		nodeDialer:  dialer,
-		dialExitFn:  dialer.DialExit,
 		nowFn:       time.Now,
 	}
+	dialer := c.newDialer(relay, signer, hostKey, hostKeyPin)
+	c.dialer = dialer
+	c.nodeDialer = dialer
+	c.dialExitFn = dialer.DialExit
+	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{
+		Dialer: dialer,
+	})
 	return c, nil
+}
+
+func (c *Client) newDialer(relay string, signer ssh.Signer, hostKey ssh.HostKeyCallback, hostKeyPin string) *exitdial.Dialer {
+	return exitdial.NewDialer(exitdial.DialerConfig{
+		Relay:           relay,
+		User:            defaultSSHUser,
+		Signer:          signer,
+		RelayHostKey:    hostKey,
+		RelayHostKeyPin: hostKeyPin,
+		Cache:           c.cache,
+		Pool:            c.pool,
+		SocketControl:   c.socketControl,
+		Resolver:        c.resolver,
+		ResolveDirect:   c.resolveDirect,
+		OnBypassIP:      c.onBypassIP,
+		Log:             c.logOut,
+	})
 }
 
 func (c *Client) directResolver() *net.Resolver {
@@ -235,14 +308,20 @@ var newRelayClient = func(cfg relayssh.RelayClientConfig) link.RelayTransport {
 // relayClientConfig builds a RelayClientConfig targeting target on port (the
 // node's inner ssh port; "" means 22) over this client's scoped relay pool.
 func (c *Client) relayClientConfig(target, port string) relayssh.RelayClientConfig {
+	c.mu.RLock()
+	relay := c.relay
+	signer := c.signer
+	hostKey := c.hostKey
+	hostKeyPin := c.hostKeyPin
+	c.mu.RUnlock()
 	return relayssh.RelayClientConfig{
-		Relay:         c.relay,
+		Relay:         relay,
 		User:          defaultSSHUser,
 		Target:        target,
 		Port:          port,
-		Signer:        c.signer,
-		HostKey:       c.hostKey,
-		HostKeyPin:    c.hostKeyPin,
+		Signer:        signer,
+		HostKey:       hostKey,
+		HostKeyPin:    hostKeyPin,
 		Pool:          c.pool,
 		SocketControl: c.socketControl,
 		Resolver:      c.directResolver(),
@@ -253,9 +332,18 @@ func (c *Client) relayClientConfig(target, port string) relayssh.RelayClientConf
 // cached node table (populated by Nodes or SetNodes). Port defaults to 22 when
 // omitted. Non-".tunn" addresses are rejected without network I/O.
 func (c *Client) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	if c.ctx.Err() != nil {
+	c.mu.RLock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.RUnlock()
 		return nil, ErrClosed
 	}
+	if !c.paired {
+		c.mu.RUnlock()
+		return nil, ErrNotPaired
+	}
+	nodePool := c.nodePool
+	c.mu.RUnlock()
+
 	switch network {
 	case "tcp", "tcp4", "tcp6":
 	default:
@@ -265,20 +353,29 @@ func (c *Client) DialContext(ctx context.Context, network, addr string) (net.Con
 	if err != nil {
 		return nil, err
 	}
-	return c.nodePool.DialNode(ctx, node, port)
+	return nodePool.DialNode(ctx, node, port)
 }
 
 // DialExit establishes an authenticated QUIC exit session to node using this
 // client's scoped dialer and relay pool.
 func (c *Client) DialExit(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
-	if c.ctx.Err() != nil {
+	c.mu.RLock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.RUnlock()
 		return exit.DialResult{}, ErrClosed
 	}
+	if !c.paired {
+		c.mu.RUnlock()
+		return exit.DialResult{}, ErrNotPaired
+	}
+	dialExitFn := c.dialExitFn
+	c.mu.RUnlock()
+
 	dialCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.ctx, cancel)
 	defer stop()
 	defer cancel()
-	return c.dialExitFn(dialCtx, node)
+	return dialExitFn(dialCtx, node)
 }
 
 // HTTPClient returns an *http.Client whose transport dials ".tunn" targets
@@ -299,15 +396,24 @@ func (c *Client) HTTPClient() *http.Client {
 // Nodes queries the relay (`info --json`) over the client's scoped relay pool,
 // updates Status and the local node table, and returns the parsed nodes.
 func (c *Client) Nodes(ctx context.Context) ([]Node, error) {
-	if c.ctx.Err() != nil {
+	c.mu.RLock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.RUnlock()
 		return nil, ErrClosed
 	}
+	if !c.paired {
+		c.mu.RUnlock()
+		return nil, ErrNotPaired
+	}
+	roomInfoFn := c.roomInfoFn
+	c.mu.RUnlock()
+
 	reqCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.ctx, cancel)
 	defer stop()
 	defer cancel()
 
-	out, observedHostKey, err := c.roomInfoFn(reqCtx, c.relayClientConfig("", ""))
+	out, observedHostKey, err := roomInfoFn(reqCtx, c.relayClientConfig("", ""))
 	if err != nil {
 		return nil, err
 	}
@@ -315,7 +421,7 @@ func (c *Client) Nodes(ctx context.Context) ([]Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.applyRoomInfo(payload, observedHostKey)
+	c.applyRoomInfo(reqCtx, payload, observedHostKey)
 	return slices.Clone(payload.Nodes), nil
 }
 
@@ -339,17 +445,26 @@ func (c *Client) SetNodes(nodes []Node) {
 // best-effort parsed into the local node table and Status. WatchNodes returns
 // nil when ctx is canceled, or the stream error otherwise.
 func (c *Client) WatchNodes(ctx context.Context, fn func([]byte)) error {
-	if c.ctx.Err() != nil {
+	c.mu.RLock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.RUnlock()
 		return ErrClosed
 	}
+	if !c.paired {
+		c.mu.RUnlock()
+		return ErrNotPaired
+	}
+	roomWatchFn := c.roomWatchFn
+	c.mu.RUnlock()
+
 	watchCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.ctx, cancel)
 	defer stop()
 	defer cancel()
 
-	err := c.roomWatchFn(watchCtx, c.relayClientConfig("", ""), func(line []byte) {
+	err := roomWatchFn(watchCtx, c.relayClientConfig("", ""), func(line []byte) {
 		if payload, parseErr := parseRoomInfo(line); parseErr == nil {
-			c.applyRoomInfo(payload, "")
+			c.applyRoomInfo(watchCtx, payload, "")
 		}
 		if fn != nil {
 			fn(line)
@@ -391,7 +506,12 @@ func (c *Client) RelayPool() *relayssh.RelayPool {
 // subsequent dials recover cleanly after a network switch or resume.
 func (c *Client) NotifyNetworkChange() {
 	c.pool.Reset()
-	c.nodePool.Reset()
+	c.mu.RLock()
+	np := c.nodePool
+	c.mu.RUnlock()
+	if np != nil {
+		np.Reset()
+	}
 }
 
 // Close cancels the client's root context, closes its node and relay pools,
@@ -401,8 +521,11 @@ func (c *Client) Close() error {
 		c.mu.Lock()
 		c.closed = true
 		c.cancel()
-		c.nodePool.Close()
+		np := c.nodePool
 		c.mu.Unlock()
+		if np != nil {
+			np.Close()
+		}
 		c.closeErr = c.pool.Close()
 	})
 	if c.logWriter != nil {
@@ -411,16 +534,22 @@ func (c *Client) Close() error {
 	return c.closeErr
 }
 
-func (c *Client) applyRoomInfo(payload roomInfoPayload, observedHostKey string) {
+func (c *Client) applyRoomInfo(ctx context.Context, payload roomInfoPayload, observedHostKey string) {
 	entries := toNodeEntries(payload.Nodes)
 	now := c.nowFn()
+
+	var (
+		oldNodePool   *exitdial.NodePool
+		persistData   []byte
+		shouldPersist bool
+	)
+
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return
 	}
-	c.nodePool.UpdateNodes(entries)
-	c.nodes = slices.Clone(payload.Nodes)
+
 	if payload.Room != "" {
 		c.status.Room = payload.Room
 	}
@@ -430,9 +559,51 @@ func (c *Client) applyRoomInfo(payload roomInfoPayload, observedHostKey string) 
 	if observedHostKey != "" {
 		c.status.RelayHostKey = observedHostKey
 	}
+
+	if c.store != nil && !c.explicitHostKeyPin && c.hostKey == nil && strings.TrimSpace(observedHostKey) != "" {
+		if cb, fp, line, err := parseHostKeyPin(observedHostKey); err == nil && cb != nil {
+			c.hostKey = cb
+			c.hostKeyPin = fp
+			c.hostKeyLine = line
+
+			d := c.newDialer(c.relay, c.signer, c.hostKey, c.hostKeyPin)
+			c.dialer = d
+			c.nodeDialer = d
+			c.dialExitFn = d.DialExit
+			oldNodePool = c.nodePool
+			c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: d})
+
+			if c.privateKeyPEM != "" {
+				if data, merr := marshalPersistedState(persistedState{
+					PrivateKeyPEM: c.privateKeyPEM,
+					Relay:         c.relay,
+					Room:          c.status.Room,
+					DeviceName:    c.status.Self,
+					HostKeyPin:    c.hostKeyLine,
+				}); merr == nil {
+					persistData = data
+					shouldPersist = true
+				}
+			}
+		}
+	}
+
+	c.nodePool.UpdateNodes(entries)
+	c.nodes = slices.Clone(payload.Nodes)
 	c.status.NodeCount = len(payload.Nodes)
 	c.status.LastSync = now
 	c.mu.Unlock()
+
+	if oldNodePool != nil {
+		oldNodePool.Close()
+	}
+	if shouldPersist {
+		saveCtx := ctx
+		if saveCtx == nil {
+			saveCtx = c.ctx
+		}
+		_ = c.store.Save(saveCtx, persistData)
+	}
 }
 
 func toNodeEntries(nodes []Node) []exitdial.NodeEntry {

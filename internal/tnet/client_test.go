@@ -864,7 +864,7 @@ func TestSetNodesAndApplyRoomInfoRaceWithClose(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for range 50 {
-			c.applyRoomInfo(payload, "")
+			c.applyRoomInfo(context.Background(), payload, "")
 		}
 	}()
 	go func() {
