@@ -226,9 +226,16 @@ func Start(cfg Config) (*Session, error) {
 	}); ok {
 		peerRelayDial = prd.DialExitPeerRelay
 	}
+	var directDial exit.DialFunc
+	if dd, ok := client.(interface {
+		DialExitDirect(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
+	}); ok {
+		directDial = dd.DialExitDirect
+	}
 	s.exitClient = exit.NewClient(exit.ClientConfig{
 		Dial:          client.DialExit,
 		PeerRelayDial: peerRelayDial,
+		DirectDial:    directDial,
 		Log:           logw,
 	})
 	s.UpdateNodes(cfg.Nodes)

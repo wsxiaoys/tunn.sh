@@ -439,11 +439,16 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		delay = DefaultUpgradeDelay
 	}
 	degradeBackoff := 0
+	directPRBackoff := 0
 	pastInitialDelay := false
 	var (
-		nextUpgradeAt time.Time
-		nextHealthAt  time.Time
+		nextUpgradeAt  time.Time
+		nextHealthAt   time.Time
+		nextDirectPRAt time.Time
 	)
+	if r.currentTier() == pathDirect {
+		nextDirectPRAt = r.clockNow().Add(delay)
+	}
 	schedulePeerRelay := func(upgradeDelay time.Duration) time.Duration {
 		now := r.clockNow()
 		if upgradeDelay < 0 {
@@ -493,8 +498,10 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			r.pathCtrl.resetUpgradeBackoff()
 			delay = 0
 			degradeBackoff = 0
+			directPRBackoff = 0
 			nextUpgradeAt = time.Time{}
 			nextHealthAt = time.Time{}
+			nextDirectPRAt = time.Time{}
 			pastInitialDelay = true
 		case <-wake:
 			stopTimer()
@@ -510,28 +517,84 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			r.pathCtrl.resetUpgradeBackoff()
 			if !cl.Connected() {
 				degradeBackoff = 0
+				directPRBackoff = 0
+				nextDirectPRAt = time.Time{}
 				delay = r.degradeCheckInterval()
 				continue
 			}
 			switch r.handleDirectHealth(ctx, cl) {
 			case directHealthKicked:
 				degradeBackoff = 0
+				directPRBackoff = 0
+				nextDirectPRAt = time.Time{}
 				delay = 0
 			case directHealthDowngraded:
 				degradeBackoff = 0
+				directPRBackoff = 0
+				nextDirectPRAt = time.Time{}
 				delay = scheduleNonDirect(r.upgradeCooldown())
 			case directHealthConfirmedNoSwap:
 				degradeBackoff++
+				directPRBackoff = 0
+				nextDirectPRAt = time.Time{}
 				delay = r.degradeBackoff(degradeBackoff - 1)
 			case directHealthHopped:
 				degradeBackoff = 0
+				directPRBackoff = 0
+				nextDirectPRAt = time.Time{}
 				delay = r.degradeCheckInterval()
 			default:
 				degradeBackoff = 0
 				delay = r.degradeCheckInterval()
+				// Steady high-RTT direct-wan -> peer-relay probe: symmetric
+				// with upgradeLoop's DefaultUpgradeDelay / DefaultUpgradeBackoff
+				// cadence, gated by shouldSwitch. Never runs on LAN "direct".
+				if r.currentRouteKind() != "direct-wan" || !r.peerRelayEnabled() {
+					directPRBackoff = 0
+					nextDirectPRAt = time.Time{}
+					continue
+				}
+				liveRTT := r.steadyDirectRTT(cl)
+				if liveRTT < DirectHighRTTProbeThreshold {
+					directPRBackoff = 0
+					nextDirectPRAt = time.Time{}
+					continue
+				}
+				now := r.clockNow()
+				if nextDirectPRAt.IsZero() {
+					nextDirectPRAt = now.Add(r.upgradeDelay())
+				}
+				if rem := nextDirectPRAt.Sub(now); rem > 0 {
+					if rem < delay {
+						delay = rem
+					}
+					continue
+				}
+				if rem := r.pathCtrl.dwellRemaining(r.minDwell(), now); rem > 0 {
+					nextDirectPRAt = now.Add(rem)
+					if rem < delay {
+						delay = rem
+					}
+					continue
+				}
+				if r.probeDirectHighRTTPeerRelay(ctx, cl, liveRTT) {
+					directPRBackoff = 0
+					nextDirectPRAt = time.Time{}
+					degradeBackoff = 0
+					nextHealthAt = time.Time{}
+					delay = scheduleNonDirect(r.upgradeCooldown())
+					continue
+				}
+				directPRBackoff++
+				nextDirectPRAt = r.clockNow().Add(r.upgradeBackoff(directPRBackoff - 1))
+				if rem := nextDirectPRAt.Sub(r.clockNow()); rem > 0 && rem < delay {
+					delay = rem
+				}
 			}
 			continue
 		}
+		directPRBackoff = 0
+		nextDirectPRAt = time.Time{}
 		if !cl.Connected() {
 			// Detached: the resume reconnect owns recovery. Re-arm after a
 			// cooldown so a fall back to the relay is picked up later.
@@ -993,4 +1056,129 @@ func upgradeNoWinnerReason(err error) string {
 	default:
 		return err.Error()
 	}
+}
+
+func (r *runner) steadyDirectRTT(cl *resume.Client) time.Duration {
+	if rtt, ok := cl.LastRTT(); ok && rtt > 0 {
+		return rtt
+	}
+	r.health.mu.Lock()
+	rtt := r.health.lastRTT
+	r.health.mu.Unlock()
+	if rtt > 0 {
+		return rtt
+	}
+	if qconn := r.currentDirectPipe().activeConn(); qconn != nil {
+		st := qconn.ConnectionStats()
+		if st.SmoothedRTT > 0 {
+			return st.SmoothedRTT
+		}
+		if st.LatestRTT > 0 {
+			return st.LatestRTT
+		}
+	}
+	return 0
+}
+
+func (r *runner) probePeerRelayOnly(ctx context.Context) (*winner, error) {
+	pctx, cleanup := r.beginUpgradeProbe(ctx)
+	defer cleanup()
+	if r.detachAt.Load() != 0 {
+		return nil, context.Canceled
+	}
+	r.raceMu.Lock()
+	defer r.raceMu.Unlock()
+	if pctx.Err() != nil || r.detachAt.Load() != 0 || r.currentTier() != pathDirect || r.currentRouteKind() != "direct-wan" {
+		return nil, context.Canceled
+	}
+	r.token = newToken()
+	r.earlyW = nil
+	r.curRun.Store(nil)
+	defer r.clearPendingPunch()
+	lctx, lcancel := context.WithTimeout(pctx, r.upgradeWindow())
+	p, err := r.learnNoEarly(lctx)
+	lcancel()
+	if pctx.Err() != nil {
+		return nil, pctx.Err()
+	}
+	if err != nil {
+		if r.lastPeer.hostPub == nil {
+			return nil, err
+		}
+		p = r.lastPeer
+	} else {
+		r.lastPeer = p
+	}
+	if p.hostPub != nil {
+		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
+	}
+	rctx, cancel := context.WithTimeout(pctx, r.upgradeWindow())
+	defer cancel()
+	w, _, err := r.runRace(rctx, p, raceOpts{
+		allowRelay:     false,
+		allowPeerRelay: true,
+		eagerPeerRelay: true,
+		peerRelayOnly:  true,
+		skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
+	})
+	return w, err
+}
+
+func (r *runner) probeDirectHighRTTPeerRelay(ctx context.Context, cl *resume.Client, liveRTT time.Duration) bool {
+	w, err := r.probePeerRelayOnly(ctx)
+	if err != nil || w == nil {
+		return false
+	}
+	if w.kind != "peer-relay" || w.handshakeLost > 0 || !cl.Connected() || r.currentTier() != pathDirect || r.currentRouteKind() != "direct-wan" {
+		w.close()
+		return false
+	}
+	var (
+		qconn      *quic.Conn
+		lostBefore uint64
+	)
+	if qp, isQP := w.rw.(*quicPipe); isQP {
+		qconn = qp.activeConn()
+		if qconn != nil {
+			lostBefore = qconn.ConnectionStats().PacketsLost
+		}
+	}
+	var (
+		measuredRTT time.Duration
+		toPublish   *winner
+	)
+	candRTT, swapErr := cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
+		curRTT := liveRTT
+		if latest, ok := cl.LastRTT(); ok && latest > 0 {
+			curRTT = latest
+		}
+		hasLoss := w.handshakeLost > 0 || (qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore)
+		if !r.pathCtrl.canSwitchTo(pathSnapshot{
+			Tier:    pathPeerRelay,
+			Kind:    w.kind,
+			RTT:     reattachRTT,
+			LossDeg: hasLoss,
+		}, curRTT, true, r.minDwell(), r.clockNow()) {
+			return false
+		}
+		measuredRTT = reattachRTT
+		return true
+	}, func() {
+		if measuredRTT > 0 {
+			w.rtt = measuredRTT
+		}
+		toPublish = r.pathCtrl.commitSwap(w, r.clockNow())
+		r.setActiveDirect(w)
+	})
+	if swapErr != nil {
+		if errors.Is(swapErr, resume.ErrSwapRejected) {
+			r.dbg("direct high-RTT probe: rejected %s (cand=%s vs current=%s)", w.kind, candRTT, liveRTT)
+		} else {
+			r.dbg("direct high-RTT probe: swap to %s failed: %v", w.kind, swapErr)
+		}
+		return false
+	}
+	r.dbg("switched direct-wan → %s (cand=%s vs current=%s)", w.kind, w.rtt, liveRTT)
+	r.emitRoute(toPublish)
+	return true
 }

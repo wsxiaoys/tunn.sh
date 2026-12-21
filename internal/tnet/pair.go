@@ -354,6 +354,7 @@ gotWelcome:
 	c.nodeDialer = d
 	c.dialExitFn = d.DialExit
 	c.dialExitPeerRelayFn = d.DialExitPeerRelay
+	c.dialExitDirectFn = d.DialExitDirect
 	oldNodePool := c.nodePool
 	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: d})
 	c.nodes = nil
@@ -437,6 +438,7 @@ func (c *Client) Logout(ctx context.Context) error {
 	c.nodeDialer = d
 	c.dialExitFn = d.DialExit
 	c.dialExitPeerRelayFn = d.DialExitPeerRelay
+	c.dialExitDirectFn = d.DialExitDirect
 	oldNodePool := c.nodePool
 	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: d})
 	c.paired = false

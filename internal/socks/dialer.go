@@ -82,6 +82,12 @@ func (d *dialer) DialExitPeerRelay(ctx context.Context, node exit.ExitNode) (exi
 	return d.shared().DialExitPeerRelay(ctx, node)
 }
 
+// DialExitDirect establishes a direct-only QUIC exit session to node for
+// background recovery from peer-relay.
+func (d *dialer) DialExitDirect(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
+	return d.shared().DialExitDirect(ctx, node)
+}
+
 // dialSSHConn delegates to exitdial.DialSSHConn using nodeDialTimeout. Kept as
 // a package helper for unit tests in node_dial_test.go.
 func dialSSHConn(ctx context.Context, conn net.Conn, addr string, cfg *ssh.ClientConfig) (*ssh.Client, error) {

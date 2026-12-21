@@ -24,6 +24,7 @@ import (
 	"tunn.sh/internal/device/relayssh"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/x/link"
+	"tunn.sh/internal/x/link/dial"
 )
 
 func TestDegradedIPTracker(t *testing.T) {
@@ -403,5 +404,58 @@ func TestDialerDialExitPeerRelay(t *testing.T) {
 	mu.Unlock()
 	if !sawLoopback {
 		t.Errorf("OnBypassIP did not receive 127.0.0.1 (got %v)", bypassIPs)
+	}
+}
+
+func TestShouldSwitchPathParityBetweenExitAndDial(t *testing.T) {
+	if exit.DefaultPeerRelayRTTThreshold != dial.DirectHighRTTProbeThreshold {
+		t.Fatalf("DefaultPeerRelayRTTThreshold = %s, dial.DirectHighRTTProbeThreshold = %s",
+			exit.DefaultPeerRelayRTTThreshold, dial.DirectHighRTTProbeThreshold)
+	}
+	if exit.DefaultProbeDelay != dial.DefaultUpgradeDelay {
+		t.Fatalf("DefaultProbeDelay = %s, dial.DefaultUpgradeDelay = %s",
+			exit.DefaultProbeDelay, dial.DefaultUpgradeDelay)
+	}
+
+	kinds := []string{"direct", "direct-wan", "peer-relay", "relay"}
+	rtts := []time.Duration{
+		0,
+		10 * time.Millisecond,
+		25 * time.Millisecond,
+		60 * time.Millisecond,
+		90 * time.Millisecond,
+		100 * time.Millisecond,
+		110 * time.Millisecond,
+		120 * time.Millisecond,
+		150 * time.Millisecond,
+		160 * time.Millisecond,
+		199 * time.Millisecond,
+		200 * time.Millisecond,
+		240 * time.Millisecond,
+		299 * time.Millisecond,
+		300 * time.Millisecond,
+		499 * time.Millisecond,
+		500 * time.Millisecond,
+		600 * time.Millisecond,
+	}
+
+	for _, curKind := range kinds {
+		for _, candKind := range kinds {
+			for _, curRTT := range rtts {
+				for _, candRTT := range rtts {
+					gotExit := exit.ShouldSwitchPath(exit.StatusFromPathKind(curKind), curRTT, exit.StatusFromPathKind(candKind), candRTT)
+					gotDial := dial.ShouldSwitchPath(curKind, curRTT, candKind, candRTT)
+					if gotExit != gotDial {
+						t.Fatalf("parity mismatch for (%s, %s) -> (%s, %s): exit=%v dial=%v",
+							curKind, curRTT, candKind, candRTT, gotExit, gotDial)
+					}
+					if curRTT > 0 && candRTT > 0 && gotExit {
+						if exit.ShouldSwitchPath(exit.StatusFromPathKind(candKind), candRTT, exit.StatusFromPathKind(curKind), curRTT) {
+							t.Fatalf("reversibility violated for (%s, %s) <-> (%s, %s)", curKind, curRTT, candKind, candRTT)
+						}
+					}
+				}
+			}
+		}
 	}
 }

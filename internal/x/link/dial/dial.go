@@ -168,6 +168,10 @@ type Config struct {
 	// (LAN, WANDirect, WANPunch, and dynamic prflx) and immediately runs the
 	// external peer-relay stage without waiting for headStart or wanWindow.
 	PeerRelayOnly bool
+	// DirectOnly, when true in DialExitQUIC, disables the external peer-relay
+	// stage so only direct candidates (LAN, WANDirect, WANPunch, and dynamic
+	// prflx) are dialed (still honoring SkipDirectIP).
+	DirectOnly bool
 	// Debug enables diagnostic logging on Log (in addition to runtime SetDebug).
 	Debug bool
 

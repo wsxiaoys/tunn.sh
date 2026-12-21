@@ -1152,3 +1152,59 @@ func TestDialExitQUICPeerRelayOnlySkipsDirectAndWanWindow(t *testing.T) {
 		t.Errorf("PeerRelayOnly dial took %s, expected immediate peer-relay without waiting for HeadStart/WanWindow", elapsed)
 	}
 }
+
+func TestDialExitQUICDirectOnlySkipsPeerRelay(t *testing.T) {
+	t.Parallel()
+	targetKey := testHostKey(t)
+	targetPub := targetKey.Public().(ed25519.PublicKey)
+	const punchTok = "exit-direct-only-pr-tok"
+
+	relayPort, rxPackets := startFakeExitGeneveRelay(t, targetKey, punchTok)
+
+	var signalCalls atomic.Int32
+	rt := newNoRelayTransport()
+	rt.RelayFn = func(_ context.Context, _ link.RelayReq) (link.RelayResp, error) {
+		signalCalls.Add(1)
+		return link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{{
+				Name:          "ext-relay-unused",
+				VNI:           323,
+				Token:         "bind-unused",
+				TargetHostKey: authKeyLine(t, targetKey),
+				PunchToken:    punchTok,
+				External:      true,
+				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
+			}},
+		}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	ec, err := DialExitQUIC(ctx, Config{
+		Target:          "exit-node.tunn",
+		StunPrimary:     "off",
+		HeadStart:       20 * time.Millisecond,
+		WanWindow:       20 * time.Millisecond,
+		PeerRelayWindow: 200 * time.Millisecond,
+		DirectOnly:      true,
+		RelayTransport:  rt,
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{hostPub: targetPub, token: "direct-only-tok"}, nil
+		},
+	})
+	if err == nil {
+		_ = ec.Close()
+		t.Fatal("DialExitQUIC(DirectOnly) succeeded via peer-relay, want error")
+	}
+	if !errors.Is(err, ErrNoDirectPath) {
+		t.Errorf("err = %v, want ErrNoDirectPath", err)
+	}
+	if got := signalCalls.Load(); got != 0 {
+		t.Errorf("peer-relay signaling called %d times in DirectOnly mode, want 0", got)
+	}
+	if got := rxPackets.Load(); got != 0 {
+		t.Errorf("external relay received %d packets in DirectOnly mode, want 0", got)
+	}
+}

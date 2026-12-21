@@ -126,6 +126,7 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 		Dialer:            &clientNodeDialer{c: c},
 		ExitDial:          c.DialExit,
 		ExitPeerRelayDial: c.DialExitPeerRelay,
+		ExitDirectDial:    c.DialExitDirect,
 		NoAuth:            true,
 	})
 	if err != nil {
