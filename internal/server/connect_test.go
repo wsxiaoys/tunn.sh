@@ -874,8 +874,25 @@ func TestConnectPS1ErrorScriptsAndFlows(t *testing.T) {
 	}
 
 	// Server with no Windows binaries -> noClientScriptPS1
-	hNoWin := newConnectHarness(t)
-	nc := dialSSH(t, hNoWin.addr, hNoWin.adminSigner)
+	noWinDir := t.TempDir()
+	noWinClients := filepath.Join(noWinDir, "clients")
+	if err := os.MkdirAll(noWinClients, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(noWinClients, "tunn-linux-amd64"), []byte("fake-linux"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sNoWin := newSSHTestServer(t, Config{
+		HostKeyPath: filepath.Join(noWinDir, "host_ed25519"),
+		RoomsDir:    filepath.Join(noWinDir, "rooms"),
+		ClientsDir:  noWinClients,
+	})
+	lnNoWin := listenSSHTest(t, sNoWin, false)
+	noWinSigner, noWinKey := mintSigner(t)
+	if _, err := sNoWin.Mesh.Store.CreateRoom(noWinKey); err != nil {
+		t.Fatal(err)
+	}
+	nc := dialSSH(t, lnNoWin.Addr().String(), noWinSigner)
 	out, _, code = runSSH(t, nc, "connect --ps1")
 	if code != 0 || !strings.Contains(out, "no Windows tunn client binary") {
 		t.Fatalf("no Windows client PS1 = code %d, out:\n%s", code, out)
