@@ -85,9 +85,12 @@ The installer writes `~/.ssh/config.d/tunn.conf` and adds
 `Include config.d/tunn.conf` to `~/.ssh/config`; it does not enroll
 this computer as a node.
 
-**Windows (PowerShell):** Windows Terminal is recommended (Windows support is
-device-only — connecting a Windows machine as a target node is not yet
-supported):
+**Windows (PowerShell):** Windows is supported both as a **device** (caller)
+and as a **target node** (zero-admin by default, with ConPTY interactive
+PowerShell, `exec`, loopback `-L` forwarding, and SFTP). Windows Terminal is
+recommended.
+
+Install the dialer (device / caller):
 
 ```powershell
 ssh tunn.sh install --ps1 | Out-String | iex
@@ -102,6 +105,39 @@ adds it to your user `PATH`, writes `%USERPROFILE%\.ssh\config.d\tunn.conf`,
 and includes it from `%USERPROFILE%\.ssh\config` (UTF-8 without BOM), which works from PowerShell,
 Win32-OpenSSH, VS Code / Cursor Remote-SSH, and Git Bash. Pass `--dial=false`
 for a relay-only `ProxyJump` block.
+
+Connect a Windows machine as a target node:
+
+```powershell
+# Interactive invite code (approve the fingerprint in your room TUI):
+ssh tunn.sh connect --code <code> --ps1 | Out-String | iex
+
+# Non-interactive enrollment with a room ticket:
+ssh tunn.sh connect --name <name> --ticket <ticket> --ps1 | Out-String | iex
+
+# Already enrolled (or on the same Windows machine that created the room):
+ssh tunn.sh connect --ps1 | Out-String | iex
+```
+
+You can also run `tunn connect` directly once `tunn.exe` is installed, with
+explicit persistence flags (`-f` / `--foreground`, `--session`, or `--system`):
+
+| Mode | Flag | Admin required? | Trigger & Token | Survives RDP Disconnect? | Survives Sign out / Reboot? | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Foreground** | `-f` / `--foreground` | No | Current shell process | Yes (while shell lives) | No | Best for ephemeral sessions or external supervisors. |
+| **Session task (zero-admin default)** | *(default when non-admin)* or `--session` | No | Task Scheduler `LogonTrigger` + `InteractiveToken` (`LeastPrivilege`), or detached background fallback if `schtasks` is unavailable | **Yes** — disconnecting RDP (closing the RDP window without signing out) keeps the session and `tunn` alive | Starts automatically at next logon; **stops on explicit Sign out** | Writes only inside `%USERPROFILE%` (no `HKLM` or `Program Files`). Pass `--session` to force this mode even from an elevated shell. |
+| **Boot-level task** | `--system` *(or default when elevated)* | **Yes** (Administrator) | Task Scheduler `BootTrigger` + `S4U` (`HighestAvailable`) under your user SID | **Yes** | **Yes** — starts at boot without logon and survives Sign out | Fails with an elevation error if run non-admin (never silently downgrades). **S4U caveat:** Windows `S4U` tasks store no password and cannot access password-authenticated mapped SMB network shares; use `--session` if your remote sessions need mapped drives. |
+
+- **Zero-admin vs. enterprise policy boundaries:** In default non-admin mode,
+  `tunn.exe` needs no UAC elevation, no inbound firewall rule, no VPN driver,
+  and no writes outside `%USERPROFILE%`, and automatically falls back to
+  outbound HTTPS/WebSocket (`:443`) if TCP `:22` or UDP is blocked. On managed
+  enterprise endpoints where AppLocker, WDAC, or EDR policies block unsigned
+  executables under `%USERPROFILE%`, an administrator allowlist or approved
+  binary path is still required.
+- **Inspect or stop a Windows node:** `tunn status`, `tunn logs -n 100`, and
+  `tunn disconnect` (gracefully signals the running daemon to flush its lease,
+  removes the `tunn-node` scheduled task, and preserves your host key).
 
 **No installation needed: use OpenSSH with `-J`.**
 
