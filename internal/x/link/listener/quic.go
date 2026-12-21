@@ -354,7 +354,7 @@ func (l *Listener) startQUIC(pc net.PacketConn) error {
 		}
 	}
 	tlsConf := buildTLSConf(true)
-	relayTLSConf := buildTLSConf(false)
+	relayTLSConf := buildTLSConf(true)
 	resetKey, tokenKey, err := deriveQUICKeys(l.hostPriv)
 	if err != nil {
 		return err
@@ -382,9 +382,10 @@ func (l *Listener) startQUIC(pc net.PacketConn) error {
 	l.quicLn = ln
 
 	// Second quic.Transport over the virtual Geneve PacketConn so relayed
-	// peers handshake tunn-direct/3 end-to-end with this listener (reusing the
-	// exact same v3 TLS config / 0-RTT ticket key while refusing
-	// DirectALPNExit) while direct paths keep full GSO/ECN/DF on l.quicTr.
+	// peers handshake tunn-direct/3 or tunn-exit/1 end-to-end with this
+	// listener (reusing the exact same v3 TLS config / 0-RTT ticket key and
+	// punch-token-gated exitTLS config) while direct paths keep full
+	// GSO/ECN/DF on l.quicTr.
 	l.genevePC = geneve.NewPacketConn(l.quicTr.WriteTo, l.quicTr.Conn.LocalAddr, l.closed)
 	l.geneveBinder = geneve.NewBinder(l.quicTr.WriteTo, l.closed)
 	l.relayTr = &quic.Transport{
@@ -542,7 +543,7 @@ func (l *Listener) handleQUIC(ctx context.Context, conn *quic.Conn, pathKind str
 // punch token, keeps unauthSlot held until Stream 0 authentication succeeds,
 // and dispatches to the injected ExitHandler.
 func (l *Listener) handleExitQUIC(ctx context.Context, conn *quic.Conn, state quic.ConnectionState, pathKind string) {
-	if !l.exitEnabled || pathKind == "peer-relay" {
+	if !l.exitEnabled {
 		return
 	}
 	tok, _, ok := link.ParseDirectSNI(state.TLS.ServerName)
