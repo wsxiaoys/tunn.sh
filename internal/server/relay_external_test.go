@@ -40,6 +40,8 @@ type externalRelayFixture struct {
 	nodeName string
 	sessB    *yamux.Session
 	bCtrls   chan link.RelayControl
+	rCtrls   chan link.RelayControl
+	rArms    *atomic.Int32
 }
 
 // newExternalRelayFixture builds a Server configured with shorthand ExecUpstreams,
@@ -82,14 +84,22 @@ func newExternalRelayFixtureSpecs(t *testing.T, upstreams map[string]ExecUpstrea
 	serveRelayNode(sessB, bCtrls)
 
 	wantOnline := 1
-	var sessR *yamux.Session
+	var (
+		sessR  *yamux.Session
+		rCtrls chan link.RelayControl
+		rArms  atomic.Int32
+	)
 	if withInRoomRelay {
 		relayKey := testKey(t)
 		if _, err := s.Mesh.AddNode(room.ID, relayKey, "inroom-relay"); err != nil {
 			t.Fatal(err)
 		}
 		sessR, _ = connectNodeTunnel(t, s, relayKey, capRelayHello(40002))
-		serveRelayNode(sessR, nil)
+		rCtrls = make(chan link.RelayControl, 8)
+		serveRelayNodeHook(sessR, rCtrls, func(link.RelayControl) relayNodeAck {
+			rArms.Add(1)
+			return relayAckOK
+		})
 		wantOnline = 2
 	}
 	waitFor(t, "nodes online", func() bool { return len(s.Mesh.Online(room.ID)) == wantOnline })
@@ -101,6 +111,8 @@ func newExternalRelayFixtureSpecs(t *testing.T, upstreams map[string]ExecUpstrea
 		nodeName: nd.Name,
 		sessB:    sessB,
 		bCtrls:   bCtrls,
+		rCtrls:   rCtrls,
+		rArms:    &rArms,
 	}, sessR
 }
 
@@ -164,6 +176,9 @@ func TestRelayExternalOfferAndTargetSignal(t *testing.T) {
 	offer := resp.Relays[0]
 	if offer.Name != "relay-a" {
 		t.Fatalf("offer.Name = %q, want relay-a", offer.Name)
+	}
+	if !offer.External {
+		t.Fatalf("offer.External = false, want true")
 	}
 	if len(offer.Candidates) != 1 || offer.Candidates[0] != (link.Candidate{Type: "host", Host: "203.0.113.9", Port: 7777}) {
 		t.Fatalf("offer.Candidates = %+v, want [{host 203.0.113.9 7777}]", offer.Candidates)
@@ -371,6 +386,12 @@ func TestRelayExternalErrorsAndValidation(t *testing.T) {
 		if !resp.OK || len(resp.Relays) != 2 || resp.Relays[0].Name != "inroom-relay" || resp.Relays[1].Name != "relay-hostname" {
 			t.Fatalf("RelayResp = %+v, want [inroom-relay, relay-hostname]", resp)
 		}
+		if resp.Relays[0].External {
+			t.Fatalf("inroom-relay offer.External = true, want false")
+		}
+		if !resp.Relays[1].External {
+			t.Fatalf("relay-hostname offer.External = false, want true")
+		}
 	})
 }
 
@@ -560,6 +581,140 @@ func TestRelayExternalCapGating(t *testing.T) {
 		}
 		if got := hits.Load(); got != 1 {
 			t.Fatalf("upstream POST hits = %d, want 1", got)
+		}
+	})
+}
+
+func TestRelayExitExternalOnly(t *testing.T) {
+	t.Parallel()
+
+	t.Run("exit_true_skips_inroom_and_returns_external_only", func(t *testing.T) {
+		t.Parallel()
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"relays":[{"name":"relay-a","host":"203.0.113.9","port":7777}]}`)
+		}))
+		t.Cleanup(upstream.Close)
+
+		f, _ := newExternalRelayFixture(t, map[string]string{"rig": upstream.URL}, "rig", capRelayHello(40001), true)
+		req := capCallerReq()
+		req.Exit = true
+
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, req)
+		if err != nil {
+			t.Fatalf("relaySignal: %v", err)
+		}
+		if !resp.OK || len(resp.Relays) != 1 {
+			t.Fatalf("RelayResp = %+v, want OK=true with 1 external offer", resp)
+		}
+		if resp.Relays[0].Name != "relay-a" || !resp.Relays[0].External {
+			t.Fatalf("offer = %+v, want Name=relay-a External=true", resp.Relays[0])
+		}
+
+		// Target B still receives the external relay control.
+		select {
+		case bCtrl := <-f.bCtrls:
+			if bCtrl.Role != "target" || bCtrl.VNI != resp.Relays[0].VNI {
+				t.Fatalf("B control = %+v, want role=target vni=%d", bCtrl, resp.Relays[0].VNI)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("target B did not receive RelayControl")
+		}
+
+		// In-room relay must never be picked or armed.
+		select {
+		case ctrl := <-f.rCtrls:
+			t.Fatalf("in-room relay received unexpected RelayControl: %+v", ctrl)
+		default:
+		}
+		if arms := f.rArms.Load(); arms != 0 {
+			t.Fatalf("in-room relay arm count = %d, want 0", arms)
+		}
+	})
+
+	t.Run("exit_false_merges_inroom_and_external", func(t *testing.T) {
+		t.Parallel()
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"relays":[{"name":"relay-a","host":"203.0.113.9","port":7777}]}`)
+		}))
+		t.Cleanup(upstream.Close)
+
+		f, _ := newExternalRelayFixture(t, map[string]string{"rig": upstream.URL}, "rig", capRelayHello(40001), true)
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		if err != nil {
+			t.Fatalf("relaySignal: %v", err)
+		}
+		if !resp.OK || len(resp.Relays) != 2 {
+			t.Fatalf("RelayResp = %+v, want OK=true with 2 offers", resp)
+		}
+		if resp.Relays[0].Name != "inroom-relay" || resp.Relays[0].External {
+			t.Fatalf("Relays[0] = %+v, want Name=inroom-relay External=false", resp.Relays[0])
+		}
+		if resp.Relays[1].Name != "relay-a" || !resp.Relays[1].External {
+			t.Fatalf("Relays[1] = %+v, want Name=relay-a External=true", resp.Relays[1])
+		}
+	})
+
+	t.Run("exit_true_no_external_cap_returns_no_relay_without_inroom_fallback", func(t *testing.T) {
+		t.Parallel()
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"relays":[{"name":"relay-a","host":"203.0.113.9","port":7777}]}`)
+		}))
+		t.Cleanup(upstream.Close)
+
+		f, _ := newExternalRelayFixtureSpecs(t, map[string]ExecUpstreamSpec{
+			"rig": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
+		}, "rig", capRelayHello(40001), true)
+		req := capCallerReq()
+		req.Exit = true
+
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, req)
+		if err != nil {
+			t.Fatalf("relaySignal: %v", err)
+		}
+		if resp.OK || resp.Code != link.ErrCodeNoRelay || resp.Error != "no peer relay available" {
+			t.Fatalf("RelayResp = %+v, want OK=false Code=%q Error=%q", resp, link.ErrCodeNoRelay, "no peer relay available")
+		}
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("upstream POST hits = %d, want 0", got)
+		}
+		select {
+		case ctrl := <-f.rCtrls:
+			t.Fatalf("in-room relay received unexpected RelayControl: %+v", ctrl)
+		default:
+		}
+		if arms := f.rArms.Load(); arms != 0 {
+			t.Fatalf("in-room relay arm count = %d, want 0", arms)
+		}
+	})
+
+	t.Run("exit_true_no_upstream_returns_no_relay_without_inroom_fallback", func(t *testing.T) {
+		t.Parallel()
+		f, _ := newExternalRelayFixtureSpecs(t, nil, "", capRelayHello(40001), true)
+		req := capCallerReq()
+		req.Exit = true
+
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, req)
+		if err != nil {
+			t.Fatalf("relaySignal: %v", err)
+		}
+		if resp.OK || resp.Code != link.ErrCodeNoRelay || resp.Error != "no peer relay available" {
+			t.Fatalf("RelayResp = %+v, want OK=false Code=%q Error=%q", resp, link.ErrCodeNoRelay, "no peer relay available")
+		}
+		select {
+		case ctrl := <-f.rCtrls:
+			t.Fatalf("in-room relay received unexpected RelayControl: %+v", ctrl)
+		default:
+		}
+		if arms := f.rArms.Load(); arms != 0 {
+			t.Fatalf("in-room relay arm count = %d, want 0", arms)
 		}
 	})
 }

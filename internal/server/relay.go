@@ -174,8 +174,11 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 		}
 	}
 
-	peers := s.Mesh.PickRelays(t.Room(), caller, t.NodeKey(), ip, req.Candidates, maxRelays)
-	offers := s.setupRelays(ctx, caller, hostB, t, peers, req.Candidates)
+	var offers []link.RelayOffer
+	if !req.Exit {
+		peers := s.Mesh.PickRelays(t.Room(), caller, t.NodeKey(), ip, req.Candidates, maxRelays)
+		offers = s.setupRelays(ctx, caller, hostB, t, peers, req.Candidates)
+	}
 
 	if extCh != nil {
 		var extRelays []externalRelay
@@ -365,6 +368,7 @@ func (s *Server) setupExternalRelays(ctx context.Context, caller, hostB string, 
 			Token:         tokA,
 			TargetHostKey: tB.HostKey(),
 			PunchToken:    punchTok,
+			External:      true,
 		})
 	}
 	return offers
