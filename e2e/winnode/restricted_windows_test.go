@@ -1069,28 +1069,54 @@ func dialNodeViaRelay(t *testing.T, relayAddr string, signer ssh.Signer, nodeNam
 }
 
 func buildLowPrivEnv(user, profile, cacheDir, stateDir, dataDir string) []string {
+	vol := filepath.VolumeName(profile)
+	homePath := strings.TrimPrefix(profile, vol)
+	overrides := map[string]string{
+		"USERNAME":     user,
+		"HOMEDRIVE":    vol,
+		"HOMEPATH":     homePath,
+		"USERPROFILE":  profile,
+		"HOME":         profile,
+		"LOCALAPPDATA": filepath.Join(profile, "AppData", "Local"),
+		"APPDATA":      filepath.Join(profile, "AppData", "Roaming"),
+		"TEMP":         filepath.Join(profile, "AppData", "Local", "Temp"),
+		"TMP":          filepath.Join(profile, "AppData", "Local", "Temp"),
+		"TUNN_CACHE":   cacheDir,
+		"TUNN_STATE":   stateDir,
+		"TUNN_DATA":    dataDir,
+	}
+	drop := map[string]bool{
+		"TUNN_SSH":              true,
+		"TUNN_SSH_443":          true,
+		"TUNN_SSH_443_URL":      true,
+		"TUNN_SHELL":            true,
+		"TUNN_DIRECT_PORT":      true,
+		"TUNN_WIN_LOWPRIV_PASS": true,
+		"SSH_AUTH_SOCK":         true,
+	}
+	seen := make(map[string]bool, len(overrides))
 	var env []string
-	for _, k := range []string{"SystemRoot", "WINDIR", "ComSpec", "PATH", "PATHEXT", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "SystemDrive"} {
-		if v := os.Getenv(k); v != "" {
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		uk := strings.ToUpper(k)
+		if drop[uk] {
+			continue
+		}
+		if v, rep := overrides[uk]; rep {
+			env = append(env, k+"="+v)
+			seen[uk] = true
+			continue
+		}
+		env = append(env, kv)
+	}
+	for k, v := range overrides {
+		if !seen[k] {
 			env = append(env, k+"="+v)
 		}
 	}
-	vol := filepath.VolumeName(profile)
-	homePath := strings.TrimPrefix(profile, vol)
-	env = append(env,
-		"USERNAME="+user,
-		"HOMEDRIVE="+vol,
-		"HOMEPATH="+homePath,
-		"USERPROFILE="+profile,
-		"HOME="+profile,
-		"LOCALAPPDATA="+filepath.Join(profile, "AppData", "Local"),
-		"APPDATA="+filepath.Join(profile, "AppData", "Roaming"),
-		"TEMP="+filepath.Join(profile, "AppData", "Local", "Temp"),
-		"TMP="+filepath.Join(profile, "AppData", "Local", "Temp"),
-		"TUNN_CACHE="+cacheDir,
-		"TUNN_STATE="+stateDir,
-		"TUNN_DATA="+dataDir,
-	)
 	return env
 }
 
