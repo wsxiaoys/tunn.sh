@@ -301,6 +301,17 @@ We prefer to be explicit about where trust still exists today:
    / `VpnService` tunnel fd). Commands, interactive shells, and SFTP run with
    the exact permissions of the OS user running `tunn`; `tunn.sh` does not add
    an extra OS sandbox beyond the host user or container boundary.
+   - **Windows target node privilege boundaries:** By default, `tunn connect`
+     on Windows runs strictly with the current non-admin user's token, writes
+     only under `%USERPROFILE%`, and registers a `LeastPrivilege`
+     `InteractiveToken` (`LogonTrigger`) Task Scheduler entry (or falls back to
+     a detached user process). Each interactive ConPTY session runs inside a
+     kill-on-close Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so
+     child and grandchild processes are terminated when the SSH session drops.
+     Boot-level persistence (`--system`, `BootTrigger` + `S4U` +
+     `HighestAvailable`) is strictly opt-in, requires an elevated Administrator
+     token (failing closed rather than silently downgrading when unprivileged),
+     and stores no user password.
 4. **Opt-in Live Activity counts:** Enabling Live Activities / Live Status
    intentionally shares room-level aggregate agent counts (`working`, `blocked`,
    `error`, `done`) with the relay and APNs/FCM. Leaving the feature disabled
