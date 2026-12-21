@@ -193,7 +193,6 @@ func TestRouteWANWarmHitBeatsPunch(t *testing.T) {
 // dialing must start immediately in parallel (no warm head-start delay) and
 // connect while the warm dial is still blocked.
 func TestRouteWANWarmSilentDropColdStartsImmediately(t *testing.T) {
-	t.Parallel()
 	hostKey := testHostKeyLine(t)
 	wanCand := link.Candidate{Type: "srflx", Host: "203.0.113.20", Port: 5000}
 
@@ -206,10 +205,14 @@ func TestRouteWANWarmSilentDropColdStartsImmediately(t *testing.T) {
 	p.hasCachedTicketFn = func(string) bool { return true }
 	p.watchPunchFn = func(string) <-chan net.Addr { return make(chan net.Addr) }
 	p.unwatchPunchFn = func(string) {}
+	p.sprayFn = func(context.Context, []link.Candidate, string, time.Duration) {}
 
+	var start time.Time
 	warmStarted := make(chan struct{}, 1)
 	var coldClosed atomic.Int32
 	var coldLive *liveDiag
+	var coldElapsed atomic.Int64
+	coldElapsed.Store(-1)
 	p.dialCandidateFn = func(ctx context.Context, tg dial.ProbeTarget, detail string) (*liveDiag, error) {
 		if tg.TicketOnly {
 			select {
@@ -220,6 +223,7 @@ func TestRouteWANWarmSilentDropColdStartsImmediately(t *testing.T) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
+		coldElapsed.CompareAndSwap(-1, int64(time.Since(start)))
 		coldLive = newCountedLiveDiag(detail, &coldClosed)
 		return coldLive, nil
 	}
@@ -227,11 +231,11 @@ func TestRouteWANWarmSilentDropColdStartsImmediately(t *testing.T) {
 	srflx := &link.Candidate{Type: "srflx", Host: "198.51.100.1", Port: 40000}
 	info := proto.ResolveInfo{HostKey: hostKey, Candidates: []link.Candidate{wanCand}}
 
-	start := time.Now()
+	start = time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	a := p.routeWAN(ctx, srflx, stun.NATCone, info)
-	elapsed := time.Since(start)
+	elapsed := time.Duration(coldElapsed.Load())
 
 	if a.live == nil {
 		t.Fatalf("routeWAN = %+v; want cold connected session", a.res)
