@@ -490,7 +490,6 @@ class _NetworkSheetState extends State<NetworkSheet> {
             behavior: HitTestBehavior.opaque,
             onTap: _handleHeaderTap,
             child: BrowserSheetHeader(
-              leading: TunnIconWell.icon(Icons.public_rounded),
               title: 'Network',
               subtitle: _vpnModeEnabled
                   ? 'System VPN and exit routing'
