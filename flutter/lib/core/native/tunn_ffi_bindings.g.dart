@@ -67,6 +67,24 @@ typedef TunnOpenRoomAgentsBlobDart =
       Pointer<Utf8>,
       Pointer<Utf8>,
     );
+typedef TunnPairStartNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Int64,
+      Pointer<Void>,
+    );
+typedef TunnPairStartDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      int,
+      Pointer<Void>,
+    );
+typedef TunnPairStopNative = Void Function(Pointer<Utf8>);
+typedef TunnPairStopDart = void Function(Pointer<Utf8>);
 typedef TunnPingNative =
     Pointer<Utf8> Function(
       Pointer<Utf8>,
@@ -343,6 +361,16 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnOpenRoomAgentsBlobNative, TunnOpenRoomAgentsBlobDart>('tunn_open_room_agents_blob');
 
   TunnOpenRoomAgentsBlobDart? tryLookupTunnOpenRoomAgentsBlob() => _tryLookup(lookupTunnOpenRoomAgentsBlob);
+
+  TunnPairStartDart lookupTunnPairStart() =>
+      _lib.lookupFunction<TunnPairStartNative, TunnPairStartDart>('tunn_pair_start');
+
+  TunnPairStartDart? tryLookupTunnPairStart() => _tryLookup(lookupTunnPairStart);
+
+  TunnPairStopDart lookupTunnPairStop() =>
+      _lib.lookupFunction<TunnPairStopNative, TunnPairStopDart>('tunn_pair_stop');
+
+  TunnPairStopDart? tryLookupTunnPairStop() => _tryLookup(lookupTunnPairStop);
 
   TunnPingDart lookupTunnPing() =>
       _lib.lookupFunction<TunnPingNative, TunnPingDart>('tunn_ping');

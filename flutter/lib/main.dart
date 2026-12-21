@@ -135,7 +135,9 @@ void main() {
     // uses. The engine is the only production room client: a build without it
     // fails loudly rather than falling back to a cold SSH handshake.
     NativeRoomClient(),
-    pairingClient: SocketPairingClient(),
+    pairingClient: dialLibrary == null
+        ? null
+        : NativePairingClient(dialLibrary),
     agentsDecoder: agentsDecoder,
   );
   final pushService = PigeonPushService();

@@ -1,12 +1,10 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/inbox_page.dart';
@@ -228,13 +226,11 @@ void main() {
             nodes: [RoomNode(name: 'workstation-a', status: NodeStatus.online)],
           ),
         )..gate = Completer<void>();
-        final socket = ScriptedPairingSocket();
+        final pairing = ScriptedNativePairing();
         final controller = RoomController(
           InMemoryRoomRepository(),
           client,
-          pairingClient: SocketPairingClient(
-            connect: (uri, {required origin}) async => socket,
-          ),
+          pairingClient: pairing.client,
         );
         final ws = TerminalWorkspaceController(FakeTerminalRepository.noNetwork());
         addTearDown(ws.dispose);
@@ -251,12 +247,7 @@ void main() {
           'https://app.tunn.sh/#t=secret123',
         );
         await tester.pump();
-        socket.push({
-          'type': 'challenge',
-          'nonce': base64.encode(List<int>.filled(32, 7)),
-        });
-        await tester.pump();
-        socket.push({
+        pairing.push({
           'type': 'welcome',
           'room': 'ab12',
           'name': 'dev',

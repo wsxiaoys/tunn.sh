@@ -242,6 +242,23 @@ func roomWatchStartDart(relay, user, keyPEM, hostKeyLine string, port int64, dar
 	})
 }
 
+// pairStartDart is the testable Go implementation behind tunn_pair_start.
+func pairStartDart(rawLink, keyPEM, label string, port int64, dartAPI unsafe.Pointer) string {
+	if port == 0 {
+		return errorJSON(errors.New("pair: invalid port"))
+	}
+	if dartAPI != nil {
+		if err := initDartAPI(dartAPI); err != nil {
+			return errorJSON(err)
+		}
+	} else if !dartAPIReady() {
+		return errorJSON(errors.New("pair: dart api not initialized"))
+	}
+	return pairStart(rawLink, keyPEM, label, func(line string) bool {
+		return postDartString(port, line)
+	})
+}
+
 // dialStartDart is the testable Go implementation behind tunn_dial_start.
 func dialStartDart(relay, target, port, user, keyPEM, hostKeyLine, room string, dartPort int64, dartAPI unsafe.Pointer) string {
 	if dartPort == 0 {

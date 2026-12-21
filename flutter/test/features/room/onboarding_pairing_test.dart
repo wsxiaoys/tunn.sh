@@ -12,7 +12,6 @@ import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/push/data/kv_live_activity_preferences.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
-import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
@@ -30,7 +29,7 @@ import '../../support/terminal_doubles.dart';
 const _link = 'https://app.tunn.sh/#t=secret123';
 
 class _Harness {
-  _Harness._(this.controller, this.repository, this.client, this.sockets);
+  _Harness._(this.controller, this.repository, this.client, this.pairing);
 
   static Future<_Harness> create({
     bool initialize = true,
@@ -44,28 +43,22 @@ class _Harness {
         nodes: [RoomNode(name: 'laptop', status: NodeStatus.online)],
       ),
     );
-    final sockets = <ScriptedPairingSocket>[];
+    final pairing = ScriptedNativePairing();
     final controller = RoomController(
       repository,
       client,
-      pairingClient: SocketPairingClient(
-        connect: (uri, {required origin}) async {
-          final s = ScriptedPairingSocket();
-          sockets.add(s);
-          return s;
-        },
-      ),
+      pairingClient: pairing.client,
     );
     if (initialize) {
       await controller.init();
     }
-    return _Harness._(controller, repository, client, sockets);
+    return _Harness._(controller, repository, client, pairing);
   }
 
   final RoomController controller;
   final InMemoryRoomRepository repository;
   final FakeRoomClient client;
-  final List<ScriptedPairingSocket> sockets;
+  final ScriptedNativePairing pairing;
 }
 
 Widget _page(RoomController controller, {PairingQrScanner? scanQr}) {
@@ -109,25 +102,21 @@ void main() {
       final done = c.pairWithLink(_link);
       expect(c.pairingPhase, PairingPhase.connecting);
       await pumpEventQueue();
-      final socket = h.sockets.single;
-      socket.challenge();
-      await pumpEventQueue();
-      expect(socket.sent.single['token'], 'secret123');
-      expect(socket.sent.single['key'], c.identity!.publicKeyOpenSsh);
+      expect(h.pairing.starts.single['link'], _link);
+      expect(h.pairing.starts.single['keyPem'], c.identity!.privateKeyPem);
 
-      socket.push({'type': 'pending', 'fingerprint': 'SHA256:fp'});
+      h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:fp'});
       await pumpEventQueue();
       expect(c.pairingPhase, PairingPhase.pending);
       expect(c.pairingFingerprint, 'SHA256:fp');
 
-      socket.push({
+      h.pairing.push({
         'type': 'welcome',
         'room': 'ab12',
         'name': 'iphone',
         'jump': 'tunn.sh',
       });
       await done;
-      expect(socket.closed, isTrue);
       expect(c.pairingPhase, PairingPhase.idle);
       expect(c.pairingError, isNull);
       expect(h.client.fetchCount, 1);
@@ -143,14 +132,12 @@ void main() {
         'https://app.tunn.sh/#t=x&relay=wss://relay.example.com',
       );
       await pumpEventQueue();
-      h.sockets.single
-        ..challenge()
-        ..push({
-          'type': 'welcome',
-          'room': 'ab12',
-          'name': 'iphone',
-          'jump': 'ssh.example.com:2222',
-        });
+      h.pairing.push({
+        'type': 'welcome',
+        'room': 'ab12',
+        'name': 'iphone',
+        'jump': 'ssh.example.com:2222',
+      });
       await done;
       expect(
         h.controller.relay,
@@ -160,10 +147,10 @@ void main() {
       expect(h.repository.relay, h.controller.relay);
     });
 
-    test('a malformed link fails before any socket opens', () async {
+    test('a malformed link fails before any pairing starts', () async {
       final h = await _Harness.create();
       await h.controller.pairWithLink('https://app.tunn.sh/#relay=x');
-      expect(h.sockets, isEmpty);
+      expect(h.pairing.starts, isEmpty);
       expect(h.controller.pairingError, contains('missing its secret'));
       expect(h.controller.pairingPhase, PairingPhase.idle);
     });
@@ -172,13 +159,11 @@ void main() {
       final h = await _Harness.create();
       final done = h.controller.pairWithLink(_link);
       await pumpEventQueue();
-      h.sockets.single
-        ..challenge()
-        ..push({
-          'type': 'error',
-          'code': 'pairing',
-          'error': 'the admin declined',
-        });
+      h.pairing.push({
+        'type': 'error',
+        'code': 'pairing',
+        'error': 'the admin declined',
+      });
       await done;
       expect(h.controller.pairingError, 'The admin declined');
       expect(h.controller.pairingPhase, PairingPhase.idle);
@@ -186,18 +171,16 @@ void main() {
       expect(h.controller.status, RoomStatus.needsSetup);
     });
 
-    test('cancel closes the socket and leaves no error', () async {
+    test('cancel stops native pairing and leaves no error', () async {
       final h = await _Harness.create();
       final done = h.controller.pairWithLink(_link);
       await pumpEventQueue();
-      final socket = h.sockets.single
-        ..challenge()
-        ..push({'type': 'pending', 'fingerprint': 'SHA256:fp'});
+      h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:fp'});
       await pumpEventQueue();
       h.controller.cancelPairing();
       expect(h.controller.pairingPhase, PairingPhase.idle);
       await done;
-      expect(socket.closed, isTrue);
+      expect(h.pairing.stopped, isTrue);
       expect(h.controller.pairingError, isNull);
       expect(h.client.fetchCount, 0);
     });
@@ -248,9 +231,7 @@ void main() {
       await tester.pump();
       expect(find.text('Connecting to the relay…'), findsOneWidget);
 
-      final socket = h.sockets.single
-        ..challenge()
-        ..push({'type': 'pending', 'fingerprint': 'SHA256:abcDEF'});
+      h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:abcDEF'});
       await tester.pump();
       await tester.pump();
       expect(find.text('Waiting for approval in ssh tunn.sh…'), findsOneWidget);
@@ -258,7 +239,7 @@ void main() {
       expect(find.widgetWithText(OutlinedButton, 'Cancel'), findsOneWidget);
       expect(find.text('Paste pairing link'), findsNothing);
 
-      socket.push({
+      h.pairing.push({
         'type': 'welcome',
         'room': 'ab12',
         'name': 'iphone',
@@ -266,7 +247,6 @@ void main() {
       });
       await tester.pump();
       await tester.pumpAndSettle();
-      expect(socket.closed, isTrue);
       expect(h.client.fetchCount, 1);
       expect(h.controller.status, RoomStatus.ready);
     });
@@ -279,7 +259,7 @@ void main() {
       await tester.tap(find.text('Scan QR code'));
       await tester.pump();
       await tester.pump();
-      expect(h.sockets, hasLength(1));
+      expect(h.pairing.starts, hasLength(1));
       expect(find.text('Connecting to the relay…'), findsOneWidget);
       h.controller.cancelPairing();
       await tester.pump();
@@ -294,16 +274,14 @@ void main() {
       await tester.tap(find.text('Paste pairing link'));
       await tester.pump();
       await tester.pump();
-      final socket = h.sockets.single
-        ..challenge()
-        ..push({'type': 'pending', 'fingerprint': 'SHA256:abc'});
+      h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:abc'});
       await tester.pump();
       await tester.pump();
 
       await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
       await tester.pump();
       await tester.pump();
-      expect(socket.closed, isTrue);
+      expect(h.pairing.stopped, isTrue);
       expect(find.text('Waiting for approval in ssh tunn.sh…'), findsNothing);
       expect(find.text('Paste pairing link'), findsOneWidget);
       expect(h.controller.pairingError, isNull);
@@ -319,19 +297,17 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(find.textContaining('not a tunn.sh pairing link'), findsOneWidget);
-      expect(h.sockets, isEmpty);
+      expect(h.pairing.starts, isEmpty);
 
       _setClipboard(tester, _link);
       await tester.tap(find.text('Paste pairing link'));
       await tester.pump();
       await tester.pump();
-      h.sockets.single
-        ..challenge()
-        ..push({
-          'type': 'error',
-          'code': 'pairing',
-          'error': 'pairing link expired or already used',
-        });
+      h.pairing.push({
+        'type': 'error',
+        'code': 'pairing',
+        'error': 'pairing link expired or already used',
+      });
       await tester.pump();
       await tester.pump();
       expect(find.text('Pairing link expired or already used'), findsOneWidget);
@@ -382,12 +358,9 @@ void main() {
       pushService.deepLinkController.add(_link);
       await settle();
 
-      final socket = h.sockets.single;
-      socket.challenge();
-      await settle();
-      expect(socket.sent.single['token'], 'secret123');
+      expect(h.pairing.starts.single['link'], _link);
 
-      socket.push({
+      h.pairing.push({
         'type': 'welcome',
         'room': 'ab12',
         'name': 'iphone',
@@ -446,15 +419,12 @@ void main() {
         );
         await settle();
 
-        final socket = h.sockets.single;
-        socket.challenge();
-        await settle();
-        expect(socket.sent.single['token'], 'secret123');
+        expect(h.pairing.starts.single['link'], _link);
 
-        socket.push({'type': 'pending', 'fingerprint': 'SHA256:fp'});
+        h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:fp'});
         await settle();
 
-        socket.push({
+        h.pairing.push({
           'type': 'welcome',
           'room': 'ab12',
           'name': 'iphone',
@@ -547,14 +517,14 @@ void main() {
         expect(find.byType(AlertDialog), findsOneWidget);
         expect(find.text('Switch rooms?'), findsOneWidget);
         expect(find.textContaining('ab12'), findsOneWidget);
-        expect(h.sockets, isEmpty);
+        expect(h.pairing.starts, isEmpty);
 
         // Cancel leaves room, terminal session, pushed route, browser tabs, and SOCKS untouched.
         await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
         await settleAppShell(tester, frames: 15);
 
         expect(find.byType(AlertDialog), findsNothing);
-        expect(h.sockets, isEmpty);
+        expect(h.pairing.starts, isEmpty);
         expect(h.controller.status, RoomStatus.ready);
         expect(h.controller.room?.room, 'ab12');
         expect(find.byType(TerminalPage), findsOneWidget);
@@ -582,10 +552,8 @@ void main() {
         expect(h.controller.status, RoomStatus.needsSetup);
         expect(h.controller.identity, initialIdentity);
 
-        final socket = h.sockets.single;
-        socket
-          ..challenge()
-          ..push({'type': 'pending', 'fingerprint': 'SHA256:newroomFP'});
+        expect(h.pairing.starts, hasLength(1));
+        h.pairing.push({'type': 'pending', 'fingerprint': 'SHA256:newroomFP'});
         await settleAppShell(tester, frames: 15);
 
         expect(h.controller.pairingPhase, PairingPhase.pending);
@@ -638,13 +606,11 @@ void main() {
         expect(find.byType(TerminalPage), findsNothing);
         expect(find.byType(OnboardingPage), findsOneWidget);
 
-        h.sockets.single
-          ..challenge()
-          ..push({
-            'type': 'error',
-            'code': 'pairing',
-            'error': 'pairing link expired or already used',
-          });
+        h.pairing.push({
+          'type': 'error',
+          'code': 'pairing',
+          'error': 'pairing link expired or already used',
+        });
         await settleAppShell(tester, frames: 15);
 
         expect(find.byType(OnboardingPage), findsOneWidget);

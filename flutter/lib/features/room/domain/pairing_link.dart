@@ -14,6 +14,7 @@ const String pairPath = '/v1/pair';
 /// and the sign-in signature binds.
 class PairingLink {
   const PairingLink({
+    required this.raw,
     required this.secret,
     required this.origin,
     required this.pairUri,
@@ -52,11 +53,15 @@ class PairingLink {
     }
     final relay = fragment['relay']?.trim() ?? '';
     return PairingLink(
+      raw: text,
       secret: secret,
       origin: _origin(uri),
       pairUri: _pairUri(relay.isEmpty ? defaultPairingRelay : relay),
     );
   }
+
+  /// The trimmed original pairing link string handed to `tunn_pair_start`.
+  final String raw;
 
   /// The pairing secret (`t=`), sent as the hello's `token`.
   final String secret;

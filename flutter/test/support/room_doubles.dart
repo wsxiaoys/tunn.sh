@@ -4,11 +4,12 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
-import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/data/room_agents_codec.dart'
     as agents_codec;
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/netcheck_result.dart';
+import 'package:tunn_app/features/room/domain/pairing_client.dart';
+import 'package:tunn_app/features/room/domain/pairing_link.dart';
 import 'package:tunn_app/features/room/domain/ping_probe.dart';
 import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
@@ -284,40 +285,94 @@ class FakeRoomAgentsDecoder implements RoomAgentsDecoder {
   }
 }
 
-/// Scripted [PairingSocket] that records client JSON frames and lets tests
-/// push server messages (including a standard challenge frame).
-class ScriptedPairingSocket implements PairingSocket {
-  final StreamController<Object?> server = StreamController<Object?>();
-  final List<Map<String, Object?>> sent = <Map<String, Object?>>[];
-  final Completer<void> sentHello = Completer<void>();
-  bool closed = false;
+/// FakeAsync-safe [PairingClient] test double for controller and widget tests
+/// (`NativePairingClient`'s real `ReceivePort` / `TunnDialBackend` wiring is
+/// unit-tested directly in `test/features/room/data/pairing_client_test.dart`).
+class ScriptedNativePairing implements PairingClient {
+  final List<Map<String, Object?>> starts = <Map<String, Object?>>[];
+  final List<_ScriptedPairingAttempt> _attempts = <_ScriptedPairingAttempt>[];
+
+  PairingClient get client => this;
+  bool get stopped => _attempts.any((a) => a.cancelled);
 
   @override
-  Stream<Object?> get messages => server.stream;
+  PairingSession start({
+    required PairingLink link,
+    required RoomIdentity identity,
+    String? label,
+    void Function(String fingerprint)? onPending,
+  }) {
+    starts.add({
+      'link': link.raw,
+      'keyPem': identity.privateKeyPem,
+      'label': label,
+    });
+    final attempt = _ScriptedPairingAttempt(onPending: onPending);
+    _attempts.add(attempt);
+    return PairingSession(
+      result: attempt.completer.future,
+      onCancel: attempt.cancel,
+    );
+  }
 
-  @override
-  void send(String text) {
-    final decoded = (jsonDecode(text) as Map).cast<String, Object?>();
-    sent.add(decoded);
-    if (decoded['type'] == 'hello' && !sentHello.isCompleted) {
-      sentHello.complete();
+  void push(Map<String, Object?> message, {int index = -1}) {
+    final attempt = index < 0 ? _attempts.last : _attempts[index];
+    attempt.deliver(message);
+  }
+}
+
+class _ScriptedPairingAttempt {
+  _ScriptedPairingAttempt({this.onPending});
+
+  final void Function(String fingerprint)? onPending;
+  final Completer<PairingWelcome> completer = Completer<PairingWelcome>();
+  bool cancelled = false;
+
+  void deliver(Map<String, Object?> decoded) {
+    if (completer.isCompleted) return;
+    switch (decoded['type']) {
+      case 'pending':
+        final fingerprint = decoded['fingerprint'];
+        onPending?.call(fingerprint is String ? fingerprint : '');
+      case 'welcome':
+        final room = decoded['room'];
+        final name = decoded['name'];
+        final jump = decoded['jump'];
+        completer.complete(
+          PairingWelcome(
+            room: room is String ? room : '',
+            name: name is String ? name : '',
+            jump: jump is String && jump.isNotEmpty ? jump : null,
+          ),
+        );
+      case 'error':
+        final isCancelled = decoded['cancelled'] == true;
+        final error = decoded['error'];
+        final code = decoded['code'];
+        final msg = error is String && error.isNotEmpty
+            ? (isCancelled
+                  ? error
+                  : error[0].toUpperCase() + error.substring(1))
+            : (isCancelled
+                  ? 'Pairing cancelled.'
+                  : 'The relay refused pairing.');
+        completer.completeError(
+          PairingFailure(
+            msg,
+            code: code is String && code.isNotEmpty ? code : null,
+            cancelled: isCancelled,
+          ),
+        );
     }
   }
 
-  @override
-  Future<void> close() async {
-    closed = true;
-    if (!server.isClosed) {
-      unawaited(server.close());
-    }
+  void cancel() {
+    if (completer.isCompleted) return;
+    cancelled = true;
+    completer.completeError(
+      const PairingFailure('Pairing cancelled.', cancelled: true),
+    );
   }
-
-  void push(Map<String, Object?> message) => server.add(jsonEncode(message));
-
-  void challenge() => push({
-    'type': 'challenge',
-    'nonce': base64.encode(List<int>.filled(32, 7)),
-  });
 }
 
 /// Configurable [NetcheckProbe] test double.

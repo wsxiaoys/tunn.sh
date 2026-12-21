@@ -47,6 +47,8 @@ _tunn_ed25519_generate
 _tunn_netcheck
 _tunn_netiface_set
 _tunn_open_room_agents_blob
+_tunn_pair_start
+_tunn_pair_stop
 _tunn_ping
 _tunn_relay_exec
 _tunn_relay_reset
