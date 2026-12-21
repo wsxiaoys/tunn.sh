@@ -164,7 +164,8 @@ func TestNodeDeps(t *testing.T) {
 
 // The embedded mobile/desktop library stays lean: no server-side state, no
 // node daemon/muxers, no self-updater/skill installer, no CLI os/exec stack,
-// no TUI/Charm stack, and no Redis or WebSocket clients.
+// no TUI/Charm stack, and no Redis. (github.com/coder/websocket is linked
+// through internal/tnet for Phase 2 /v1/pair WebSocket pairing.)
 func TestLibtunnDeps(t *testing.T) {
 	t.Parallel()
 	bad := []string{
@@ -188,7 +189,6 @@ func TestLibtunnDeps(t *testing.T) {
 		"github.com/prometheus/client_golang",
 		"charm.land/",
 		"github.com/charmbracelet/",
-		"github.com/coder/websocket",
 	}
 	for _, d := range deps(t, "./cmd/libtunn") {
 		for _, b := range bad {
@@ -200,8 +200,9 @@ func TestLibtunnDeps(t *testing.T) {
 }
 
 // internal/tnet is the embeddable client facade: it shares libtunn's lean
-// boundary and additionally must never link the mobile TUN stack (gVisor /
-// wireguard-go / internal/tun).
+// boundary (including github.com/coder/websocket for Phase 2 /v1/pair
+// WebSocket pairing) and additionally must never link the mobile TUN stack
+// (gVisor / wireguard-go / internal/tun).
 func TestTnetDeps(t *testing.T) {
 	t.Parallel()
 	bad := []string{
@@ -225,7 +226,6 @@ func TestTnetDeps(t *testing.T) {
 		"github.com/prometheus/client_golang",
 		"charm.land/",
 		"github.com/charmbracelet/",
-		"github.com/coder/websocket",
 		"gvisor.dev/gvisor",
 		"golang.zx2c4.com/wireguard",
 		"tunn.sh/internal/tun",

@@ -46,6 +46,11 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 		c.mu.RUnlock()
 		return nil, ErrClosed
 	}
+	relay := c.relay
+	signer := c.signer
+	hostKey := c.hostKey
+	hostKeyPin := c.hostKeyPin
+	nodeDialer := c.nodeDialer
 	nodes := toNodeEntries(c.nodes)
 	c.mu.RUnlock()
 
@@ -55,15 +60,15 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	}
 
 	srv, err := socks.Start(socks.Config{
-		Relay:           c.relay,
+		Relay:           relay,
 		User:            defaultSSHUser,
-		Signer:          c.signer,
-		RelayHostKey:    c.hostKey,
-		RelayHostKeyPin: c.hostKeyPin,
+		Signer:          signer,
+		RelayHostKey:    hostKey,
+		RelayHostKeyPin: hostKeyPin,
 		Cache:           c.cache,
 		Log:             logOut,
 		Nodes:           nodes,
-		Dialer:          c.nodeDialer,
+		Dialer:          nodeDialer,
 		ExitDial:        c.DialExit,
 		NoAuth:          true,
 	})
