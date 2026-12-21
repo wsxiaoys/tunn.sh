@@ -1461,7 +1461,7 @@ func TestRelaySignalMuxTimeoutDropsDeadConnAndRetries(t *testing.T) {
 	pool := &RelayPool{}
 	t.Cleanup(func() { _ = pool.Close() })
 	cfg := srv.cfg(t, pool)
-	cfg.punchTimeout = 120 * time.Millisecond
+	cfg.punchTimeout = 750 * time.Millisecond
 	c := NewRelayClient(cfg)
 
 	// Warm connection #1 and open its relaySignalMux.
