@@ -46,8 +46,9 @@ var relayTimeout = 5 * time.Second
 var relayMergeWindow = 80 * time.Millisecond
 
 // externalRelayTimeout bounds the upstream POST /v1/exec ["relays", <node>]
-// query for external relays. It is a variable so a test can shorten it.
-var externalRelayTimeout = 1 * time.Second
+// query for external relays, covering a cold edge→svc connection plus one TCP
+// retransmit. It is a variable so a test can shorten it.
+var externalRelayTimeout = 2 * time.Second
 
 // externalRelayMaxBody caps the response body read from an exec upstream's
 // relays query.

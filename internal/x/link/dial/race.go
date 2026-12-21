@@ -310,10 +310,21 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	// race goroutine so the signaling never reads runner state a later
 	// reconnect might mutate.
 	peerRelay := opts.allowPeerRelay && r.peerRelayEnabled()
-	var prCh chan peerRelayResp
+	var (
+		prCh       chan peerRelayResp
+		prResignal func(context.Context) <-chan peerRelayResp
+	)
 	if peerRelay {
+		prCands := r.callerCandidates(r.srflx, r.srflx6)
 		prCh = make(chan peerRelayResp, 1)
-		go r.signalPeerRelay(raceCtx, prCh, r.callerCandidates(r.srflx, r.srflx6))
+		go r.signalPeerRelay(raceCtx, prCh, prCands)
+		if r.exitMode {
+			prResignal = func(c context.Context) <-chan peerRelayResp {
+				ch := make(chan peerRelayResp, 1)
+				go r.signalPeerRelay(c, ch, prCands)
+				return ch
+			}
+		}
 		if opts.eagerPeerRelay {
 			// Central-relay background upgrade probe: the session already rides
 			// the central relay, so start the peer-relay stage alongside direct
@@ -323,7 +334,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			cnt.launch()
 			go func() {
 				defer cnt.finish()
-				r.peerRelayStage(raceCtx, prCh, ch, cnt, run)
+				r.peerRelayStage(raceCtx, prCh, prResignal, ch, cnt, run)
 			}()
 		}
 	}
@@ -369,7 +380,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 				// The signaling was fired above; hold the stage open for the rest
 				// of the window so a peer relay gets its chance after LAN/WAN (and
 				// before the central relay starts when allowRelay is true).
-				r.peerRelayStage(raceCtx, prCh, ch, cnt, run)
+				r.peerRelayStage(raceCtx, prCh, prResignal, ch, cnt, run)
 				if run.chosen.Load() != nil {
 					return
 				}

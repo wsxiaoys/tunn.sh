@@ -675,7 +675,7 @@ func (r *runner) probeDowngradePeerRelayGuarded(ctx context.Context, gen, roamEp
 	prCh := make(chan peerRelayResp, 1)
 	go r.signalPeerRelay(pctx, prCh, r.callerCandidates(r.srflx, r.srflx6))
 
-	offers, _, ok := r.resolvePeerRelay(pctx, prCh)
+	offers, _, ok := r.resolvePeerRelay(pctx, prCh, nil)
 	var w *winner
 	if ok {
 		r.dialPeerRelays(pctx, offers, ch, cnt, run)

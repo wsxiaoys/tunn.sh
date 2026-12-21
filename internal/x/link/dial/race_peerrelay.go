@@ -40,13 +40,20 @@ func (r *runner) reportPeerEndpointHost(host string) {
 	}
 }
 
-// signalPeerRelay runs the in-room peer-relay signaling over the transport and
-// delivers the answer on out. It offers the caller's own candidates so the
-// server can rank relays by proximity and R can spray its probes back.
-func (r *runner) signalPeerRelay(ctx context.Context, out chan<- peerRelayResp, cands []link.Candidate) {
+const (
+	// exitPeerRelayMaxResignals bounds retries on transient signaling failures
+	// in exit mode (initial attempt + up to 2 re-signals = 3 total attempts).
+	exitPeerRelayMaxResignals = 2
+	// exitPeerRelayRetryBackoff is the pause between a failed signaling reply
+	// and a re-signal attempt in exit mode.
+	exitPeerRelayRetryBackoff = 250 * time.Millisecond
+)
+
+// relaySignal runs one peer-relay signaling RPC over the transport and reports
+// any external relay candidate IPs via OnPeerEndpoint.
+func (r *runner) relaySignal(ctx context.Context, cands []link.Candidate) peerRelayResp {
 	if r.transport == nil {
-		out <- peerRelayResp{err: errors.New("no relay transport")}
-		return
+		return peerRelayResp{err: errors.New("no relay transport")}
 	}
 	req := link.RelayReq{Version: 1, Candidates: cands, RelayTokenMax: link.GeneveMaxTokenLen, Exit: r.exitMode}
 	resp, err := r.transport.Relay(ctx, req)
@@ -59,7 +66,14 @@ func (r *runner) signalPeerRelay(ctx context.Context, out chan<- peerRelayResp, 
 			}
 		}
 	}
-	out <- peerRelayResp{resp: resp, err: err}
+	return peerRelayResp{resp: resp, err: err}
+}
+
+// signalPeerRelay runs the in-room peer-relay signaling over the transport and
+// delivers the answer on out. It offers the caller's own candidates so the
+// server can rank relays by proximity and R can spray its probes back.
+func (r *runner) signalPeerRelay(ctx context.Context, out chan<- peerRelayResp, cands []link.Candidate) {
+	out <- r.relaySignal(ctx, cands)
 }
 
 // peerRelayStage runs the in-room peer-relay stage: it waits for the signaling
@@ -68,8 +82,8 @@ func (r *runner) signalPeerRelay(ctx context.Context, out chan<- peerRelayResp, 
 // gets its chance before the central relay starts. A room with no eligible
 // relay — an error, !OK, or no offers — returns at once, so the caller falls
 // straight back to the central relay with no extra wait.
-func (r *runner) peerRelayStage(ctx context.Context, prCh <-chan peerRelayResp, ch chan<- *winner, cnt *counter, run *raceRun) {
-	offers, deadline, ok := r.resolvePeerRelay(ctx, prCh)
+func (r *runner) peerRelayStage(ctx context.Context, prCh <-chan peerRelayResp, resignal func(context.Context) <-chan peerRelayResp, ch chan<- *winner, cnt *counter, run *raceRun) {
+	offers, deadline, ok := r.resolvePeerRelay(ctx, prCh, resignal)
 	if !ok {
 		return
 	}
@@ -79,43 +93,108 @@ func (r *runner) peerRelayStage(ctx context.Context, prCh <-chan peerRelayResp, 
 	r.holdPeerRelay(ctx, deadline)
 }
 
-// resolvePeerRelay waits (bounded by peerRelayWindow) for the in-room peer-relay
-// signaling answer and reports the offers to dial. ok=false means the room
-// offers no relay — an error, !OK, or no offers — or the answer did not arrive
-// in the window, so the caller falls back to the central relay at once.
-// deadline is computed once the signaling answer arrives with offers (a full
-// peerRelayWindow from that point), so holdPeerRelay gives dialPeerRelays the
-// full peerRelayWindow instead of peerRelayWindow minus the signaling RTT.
-func (r *runner) resolvePeerRelay(ctx context.Context, prCh <-chan peerRelayResp) (offers []link.RelayOffer, deadline time.Time, ok bool) {
+func relayRespErrText(resp link.RelayResp) string {
+	switch {
+	case resp.Code != "" && resp.Error != "":
+		return resp.Code + ": " + resp.Error
+	case resp.Code != "":
+		return resp.Code
+	case resp.Error != "":
+		return resp.Error
+	default:
+		return "not ok"
+	}
+}
+
+// extractPeerRelayOffers validates a signaling reply and logs a distinguishable
+// peer-relay: line on any failure branch. Non-exit mode appends " (using the relay)"
+// because it falls back to the central relay; exit mode has no central-relay
+// fallback and filters offers to External == true.
+func (r *runner) extractPeerRelayOffers(pr peerRelayResp) ([]link.RelayOffer, bool) {
+	suffix := " (using the relay)"
+	if r.exitMode {
+		suffix = ""
+	}
+	if pr.err != nil {
+		r.dbg("peer-relay: signaling error: %v%s", pr.err, suffix)
+		return nil, false
+	}
+	if !pr.resp.OK {
+		r.dbg("peer-relay: signaling rejected: %s%s", relayRespErrText(pr.resp), suffix)
+		return nil, false
+	}
+	if len(pr.resp.Relays) == 0 {
+		r.dbg("peer-relay: no relay offered%s", suffix)
+		return nil, false
+	}
+	offers := pr.resp.Relays
+	if r.exitMode {
+		filtered := make([]link.RelayOffer, 0, len(offers))
+		for _, off := range offers {
+			if off.External {
+				filtered = append(filtered, off)
+			}
+		}
+		offers = filtered
+		if len(offers) == 0 {
+			r.dbg("peer-relay: no external relay offered for exit")
+			return nil, false
+		}
+	}
+	if len(offers) > maxPeerRelays {
+		offers = offers[:maxPeerRelays]
+	}
+	return offers, true
+}
+
+// resolveExitPeerRelay waits for a peer-relay signaling answer in exit mode
+// until ctx is done (without cutting the wait at peerRelayWindow, since exit
+// mode has no central-relay fallback). On transient signaling failures (error,
+// !OK, or no external offers), it re-fires signaling via resignal up to
+// exitPeerRelayMaxResignals times with exitPeerRelayRetryBackoff between
+// attempts.
+func (r *runner) resolveExitPeerRelay(ctx context.Context, prCh <-chan peerRelayResp, resignal func(context.Context) <-chan peerRelayResp, window time.Duration) ([]link.RelayOffer, time.Time, bool) {
+	ch := prCh
+	for attempt := 0; ; attempt++ {
+		select {
+		case pr := <-ch:
+			if offers, ok := r.extractPeerRelayOffers(pr); ok {
+				return offers, time.Now().Add(window), true
+			}
+			if resignal == nil || attempt >= exitPeerRelayMaxResignals || ctx.Err() != nil {
+				return nil, time.Time{}, false
+			}
+			if !sleepCtx(ctx, exitPeerRelayRetryBackoff) {
+				r.dbg("peer-relay: no signaling answer before dial context ended")
+				return nil, time.Time{}, false
+			}
+			ch = resignal(ctx)
+		case <-ctx.Done():
+			r.dbg("peer-relay: no signaling answer before dial context ended")
+			return nil, time.Time{}, false
+		}
+	}
+}
+
+// resolvePeerRelay waits (bounded by peerRelayWindow in non-exit mode, or until
+// ctx is done in exit mode) for the peer-relay signaling answer and reports the
+// offers to dial. ok=false means no eligible relay was offered or the wait
+// timed out / ended. deadline is computed once the signaling answer arrives
+// with offers (a full peerRelayWindow from that point), so holdPeerRelay gives
+// dialPeerRelays the full peerRelayWindow instead of peerRelayWindow minus the
+// signaling RTT.
+func (r *runner) resolvePeerRelay(ctx context.Context, prCh <-chan peerRelayResp, resignal func(context.Context) <-chan peerRelayResp) (offers []link.RelayOffer, deadline time.Time, ok bool) {
 	window := r.peerRelayWindow()
+	if r.exitMode {
+		return r.resolveExitPeerRelay(ctx, prCh, resignal, window)
+	}
 	timer := time.NewTimer(window)
 	defer timer.Stop()
 	select {
 	case pr := <-prCh:
-		if pr.err != nil || !pr.resp.OK || len(pr.resp.Relays) == 0 {
-			if pr.err != nil {
-				r.dbg("peer-relay: signaling: %v (using the relay)", pr.err)
-			} else {
-				r.dbg("peer-relay: no relay offered (using the relay)")
-			}
+		offers, ok = r.extractPeerRelayOffers(pr)
+		if !ok {
 			return nil, time.Time{}, false
-		}
-		offers = pr.resp.Relays
-		if r.exitMode {
-			filtered := make([]link.RelayOffer, 0, len(offers))
-			for _, off := range offers {
-				if off.External {
-					filtered = append(filtered, off)
-				}
-			}
-			offers = filtered
-			if len(offers) == 0 {
-				r.dbg("peer-relay: no external relay offered for exit")
-				return nil, time.Time{}, false
-			}
-		}
-		if len(offers) > maxPeerRelays {
-			offers = offers[:maxPeerRelays]
 		}
 		return offers, time.Now().Add(window), true
 	case <-timer.C:
