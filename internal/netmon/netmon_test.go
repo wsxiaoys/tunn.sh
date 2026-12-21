@@ -767,6 +767,57 @@ func TestFingerprintWithRoute(t *testing.T) {
 	}
 }
 
+// TestFingerprintFiltersNoisyIfaces verifies that churn on Apple/internal
+// peer-to-peer and virtual interfaces (awdl*, llw*, anpi*, ap*, ipsec*,
+// bridge*, lo*) does not change the fingerprint, while changes on real
+// interfaces (en0, pdp_ip0, utun3) still do.
+func TestFingerprintFiltersNoisyIfaces(t *testing.T) {
+	t.Parallel()
+
+	base := []netiface.Addr{
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("192.168.1.10"),
+			Prefix: netip.MustParsePrefix("192.168.1.0/24"),
+		},
+	}
+	route := netiface.DefaultRoute{
+		Iface4:   "en0",
+		Gateway4: netip.MustParseAddr("192.168.1.1"),
+	}
+	baseFP := fingerprintWithRoute(base, route)
+
+	noisy := []netiface.Addr{
+		{Iface: "awdl0", IP: netip.MustParseAddr("fd00:1::1"), Prefix: netip.MustParsePrefix("fd00:1::/64")},
+		{Iface: "llw0", IP: netip.MustParseAddr("fd00:2::1"), Prefix: netip.MustParsePrefix("fd00:2::/64")},
+		{Iface: "anpi0", IP: netip.MustParseAddr("169.254.10.1"), Prefix: netip.MustParsePrefix("169.254.0.0/16")},
+		{Iface: "ap1", IP: netip.MustParseAddr("172.20.10.1"), Prefix: netip.MustParsePrefix("172.20.10.0/28")},
+		{Iface: "ipsec0", IP: netip.MustParseAddr("100.64.9.1"), Prefix: netip.MustParsePrefix("100.64.0.0/10")},
+		{Iface: "bridge0", IP: netip.MustParseAddr("192.168.64.1"), Prefix: netip.MustParsePrefix("192.168.64.0/24")},
+		{Iface: "lo0", IP: netip.MustParseAddr("127.0.0.1"), Prefix: netip.MustParsePrefix("127.0.0.0/8")},
+	}
+	withNoisy := append(append([]netiface.Addr(nil), base...), noisy...)
+	if got := fingerprintWithRoute(withNoisy, route); got != baseFP {
+		t.Fatalf("noisy interfaces changed fingerprint: got %q, want %q", got, baseFP)
+	}
+
+	// Only noisy interfaces present -> treated as offline ("").
+	if got := fingerprintWithRoute(noisy, route); got != "" {
+		t.Fatalf("noisy-only fingerprint = %q, want empty", got)
+	}
+
+	// Real cellular / VPN interface additions must still change the fingerprint.
+	for _, realAddr := range []netiface.Addr{
+		{Iface: "pdp_ip0", IP: netip.MustParseAddr("100.64.1.2"), Prefix: netip.MustParsePrefix("100.64.0.0/10")},
+		{Iface: "utun3", IP: netip.MustParseAddr("100.64.0.5"), Prefix: netip.MustParsePrefix("100.64.0.0/10")},
+	} {
+		withReal := append(append([]netiface.Addr(nil), base...), realAddr)
+		if got := fingerprintWithRoute(withReal, route); got == baseFP {
+			t.Fatalf("adding %s did not change fingerprint %q", realAddr.Iface, baseFP)
+		}
+	}
+}
+
 // TestWatcherTrailingEdgeDebounceCoalescesSpacedBurst verifies that a spaced
 // burst of OS events (e.g. LINK -> IPv4 -> IPv6 -> ROUTE) with gaps shorter
 // than debounce and total duration shorter than debounceMax coalesces into a

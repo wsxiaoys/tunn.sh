@@ -900,6 +900,93 @@ func TestIfaceFingerprintIncludesCGNAT(t *testing.T) {
 	}
 }
 
+// TestIfaceFingerprintFiltersNoisyIfacesAndMasksIPv6 verifies that
+// ifaceFingerprint ignores noisy Apple/virtual interfaces (awdl*, llw*, anpi*,
+// ap*, ipsec*, bridge*, lo*) and masks IPv6 addresses to their network prefix
+// (deduplicated per interface) so SLAAC temporary address rotations do not
+// cause churn, while real interface/prefix changes (en0, pdp_ip0, utun3) still
+// change the fingerprint.
+func TestIfaceFingerprintFiltersNoisyIfacesAndMasksIPv6(t *testing.T) {
+	t.Parallel()
+
+	base := []netiface.Addr{
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("192.168.1.5"),
+			Prefix: netip.MustParsePrefix("192.168.1.0/24"),
+		},
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("2001:db8:1::aaaa"),
+			Prefix: netip.MustParsePrefix("2001:db8:1::/64"),
+		},
+	}
+	baseFP := ifaceFingerprintFor(base)
+
+	// Noisy interfaces must not change the fingerprint.
+	noisy := []netiface.Addr{
+		{Iface: "awdl0", IP: netip.MustParseAddr("fd00:1::1"), Prefix: netip.MustParsePrefix("fd00:1::/64")},
+		{Iface: "llw0", IP: netip.MustParseAddr("fd00:2::1"), Prefix: netip.MustParsePrefix("fd00:2::/64")},
+		{Iface: "anpi0", IP: netip.MustParseAddr("169.254.10.1"), Prefix: netip.MustParsePrefix("169.254.0.0/16")},
+		{Iface: "ap1", IP: netip.MustParseAddr("172.20.10.1"), Prefix: netip.MustParsePrefix("172.20.10.0/28")},
+		{Iface: "ipsec0", IP: netip.MustParseAddr("100.64.9.1"), Prefix: netip.MustParsePrefix("100.64.0.0/10")},
+		{Iface: "bridge0", IP: netip.MustParseAddr("192.168.64.1"), Prefix: netip.MustParsePrefix("192.168.64.0/24")},
+		{Iface: "lo0", IP: netip.MustParseAddr("127.0.0.1"), Prefix: netip.MustParsePrefix("127.0.0.0/8")},
+	}
+	if got := ifaceFingerprintFor(append(append([]netiface.Addr(nil), base...), noisy...)); got != baseFP {
+		t.Fatalf("noisy interfaces changed ifaceFingerprint: got %q, want %q", got, baseFP)
+	}
+	if got := ifaceFingerprintFor(noisy); got != "" {
+		t.Fatalf("noisy-only ifaceFingerprint = %q, want empty", got)
+	}
+
+	// Same-/64 SLAAC privacy rotation and extra temp addresses on en0 must keep
+	// the exact same fingerprint.
+	rotated := []netiface.Addr{
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("192.168.1.5"),
+			Prefix: netip.MustParsePrefix("192.168.1.0/24"),
+		},
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("2001:db8:1::bbbb"),
+			Prefix: netip.MustParsePrefix("2001:db8:1::/64"),
+		},
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("2001:db8:1::cccc"),
+			Prefix: netip.MustParsePrefix("2001:db8:1::/64"),
+		},
+	}
+	if got := ifaceFingerprintFor(rotated); got != baseFP {
+		t.Fatalf("same-/64 SLAAC rotation changed ifaceFingerprint: got %q, want %q", got, baseFP)
+	}
+
+	// Different /64 prefix must change the fingerprint.
+	diffPrefix := []netiface.Addr{
+		base[0],
+		{
+			Iface:  "en0",
+			IP:     netip.MustParseAddr("2001:db8:2::aaaa"),
+			Prefix: netip.MustParsePrefix("2001:db8:2::/64"),
+		},
+	}
+	if got := ifaceFingerprintFor(diffPrefix); got == baseFP {
+		t.Fatalf("different IPv6 /64 prefix kept same ifaceFingerprint %q", baseFP)
+	}
+
+	// Real interface additions (pdp_ip0, utun3) must change the fingerprint.
+	for _, realAddr := range []netiface.Addr{
+		{Iface: "pdp_ip0", IP: netip.MustParseAddr("100.64.1.2"), Prefix: netip.MustParsePrefix("100.64.0.0/10")},
+		{Iface: "utun3", IP: netip.MustParseAddr("100.64.0.5"), Prefix: netip.MustParsePrefix("100.64.0.0/10")},
+	} {
+		if got := ifaceFingerprintFor(append(append([]netiface.Addr(nil), base...), realAddr)); got == baseFP {
+			t.Fatalf("adding %s did not change ifaceFingerprint %q", realAddr.Iface, baseFP)
+		}
+	}
+}
+
 // TestLearnPeerOptsCancelsStunOnEarlyReturn verifies that when learnPeerOpts
 // exits early (e.g. StartPunch error or warm-LAN win), the context passed to
 // gatherStunDual is canceled immediately so no orphan STUN gather lingers.

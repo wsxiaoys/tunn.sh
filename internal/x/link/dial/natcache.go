@@ -177,13 +177,50 @@ func validNatCacheClass(s string) bool {
 }
 
 // ifaceFingerprint is a canonical, order-independent digest of the host's
-// local unicast addresses: the sorted "ip/prefix" set (see netiface.ListMonitor,
-// which retains CGNAT 100.64.0.0/10 cellular/VPN interfaces).
+// local unicast addresses (see netiface.ListMonitor, which retains CGNAT
+// 100.64.0.0/10 cellular/VPN interfaces). Noisy internal/peer-to-peer
+// interfaces (awdl*, llw*, anpi*, ap*, ipsec*, bridge*, lo*) are excluded, and
+// IPv6 addresses are fingerprinted by their masked network prefix (deduplicated
+// per interface) so SLAAC temporary privacy address rotations do not cause
+// churn.
 func ifaceFingerprint() string {
-	addrs := netiface.ListMonitor()
+	return ifaceFingerprintFor(netiface.ListMonitor())
+}
+
+func ifaceFingerprintFor(addrs []netiface.Addr) string {
 	parts := make([]string, 0, len(addrs))
+	var seenV6 map[string]struct{}
 	for _, a := range addrs {
-		parts = append(parts, a.IP.String()+"/"+a.Prefix.String())
+		if netiface.IsNoisyRoamIface(a.Iface) {
+			continue
+		}
+		ip := a.IP.Unmap()
+		if ip.Is6() {
+			var pfxStr string
+			if a.Prefix.IsValid() {
+				pfxStr = a.Prefix.Masked().String()
+			} else {
+				pfxStr = ip.String() + "/0"
+			}
+			entry := pfxStr
+			if a.Iface != "" {
+				entry = a.Iface + ":" + pfxStr
+			}
+			if seenV6 == nil {
+				seenV6 = make(map[string]struct{})
+			}
+			if _, dup := seenV6[entry]; dup {
+				continue
+			}
+			seenV6[entry] = struct{}{}
+			parts = append(parts, entry)
+			continue
+		}
+		entry := ip.String() + "/" + a.Prefix.String()
+		if a.Iface != "" {
+			entry = a.Iface + ":" + entry
+		}
+		parts = append(parts, entry)
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, ",")
