@@ -480,7 +480,7 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 			t.Fatalf("Shell: %v", err)
 		}
 
-		if _, err := io.WriteString(stdin, "Write-Output ('CONPTY_' + (21 * 2))\r\n"); err != nil {
+		if _, err := io.WriteString(stdin, "Write-Output ('CONPTY_' + (21 * 2))\r"); err != nil {
 			t.Fatal(err)
 		}
 		waitCleanOutput(t, &out, "CONPTY_42", 25*time.Second)
@@ -488,20 +488,21 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 		if err := sess.WindowChange(40, 120); err != nil {
 			t.Fatalf("WindowChange: %v", err)
 		}
-		if _, err := io.WriteString(stdin, "Write-Output ('WINSIZE_' + [Console]::WindowWidth + 'x' + [Console]::WindowHeight)\r\n"); err != nil {
+		if _, err := io.WriteString(stdin, "Write-Output ('WINSIZE_' + [Console]::WindowWidth + 'x' + [Console]::WindowHeight)\r"); err != nil {
 			t.Fatal(err)
 		}
 		waitCleanOutput(t, &out, "WINSIZE_120x40", 15*time.Second)
 
-		if _, err := io.WriteString(stdin, "Start-Sleep -Seconds 30; Write-Output ('NEVER_' + 'REACHED')\r\n"); err != nil {
+		if _, err := io.WriteString(stdin, "Write-Output ('SLEEP_' + 'READY'); Start-Sleep -Seconds 30; Write-Output ('NEVER_' + 'REACHED')\r"); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(600 * time.Millisecond)
+		waitCleanOutput(t, &out, "SLEEP_READY", 15*time.Second)
+		time.Sleep(200 * time.Millisecond)
 		if _, err := stdin.Write([]byte{0x03}); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(400 * time.Millisecond)
-		if _, err := io.WriteString(stdin, "Write-Output ('AFTER_INT_' + (40 + 2))\r\n"); err != nil {
+		if _, err := io.WriteString(stdin, "Write-Output ('AFTER_INT_' + (40 + 2))\r"); err != nil {
 			t.Fatal(err)
 		}
 		clean := waitCleanOutput(t, &out, "AFTER_INT_42", 15*time.Second)
@@ -509,7 +510,7 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 			t.Fatalf("Ctrl-C did not interrupt Start-Sleep:\n%s", clean)
 		}
 
-		if _, err := io.WriteString(stdin, "exit 0\r\n"); err != nil {
+		if _, err := io.WriteString(stdin, "exit 0\r"); err != nil {
 			t.Fatal(err)
 		}
 		waitDone := make(chan error, 1)
@@ -747,32 +748,56 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 			if err != nil || code != 0 {
 				t.Fatalf("low-priv connect failed (code=%d err=%v): stdout=%s stderr=%s", code, err, stdout, stderr)
 			}
+			t.Logf("low-priv connect output:\n%s%s", stdout, stderr)
 
-			var st struct {
-				Running bool   `json:"running"`
-				Mode    string `json:"mode"`
-			}
-			eventually(t, 20*time.Second, "low-priv tunn status --json to report running", func() bool {
+			// Check whether low-priv connect installed a least-privilege Task
+			// Scheduler unit or fell back to detached background mode.
+			taskXML := filepath.Join(stateDir, "tunn-node.task.xml")
+			if _, statErr := os.Stat(taskXML); statErr == nil {
+				xmlText := readUTF16OrUTF8(t, taskXML)
+				if !strings.Contains(xmlText, "<LogonType>InteractiveToken</LogonType>") ||
+					!strings.Contains(xmlText, "<RunLevel>LeastPrivilege</RunLevel>") {
+					t.Fatalf("low-priv task XML must be InteractiveToken + LeastPrivilege:\n%s", xmlText)
+				}
+				// Under CreateProcessWithLogonW (no interactive desktop logon
+				// session for tunn_lowpriv), Task Scheduler registers the
+				// InteractiveToken task but cannot start it until an
+				// interactive logon occurs. Verify `status --json` works cleanly.
 				sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer scancel()
-				out, _, scode, serr := runAsUser(sctx, cred, nodeBin, []string{"status", "--json"}, profile, nodeDaemonEnv, logDir, "lowpriv-status")
+				sout, serrStr, scode, serr := runAsUser(sctx, cred, nodeBin, []string{"status", "--json"}, profile, nodeDaemonEnv, logDir, "lowpriv-status")
 				if serr != nil || scode != 0 {
-					return false
+					t.Fatalf("low-priv status --json failed (code=%d err=%v): stdout=%s stderr=%s", scode, serr, sout, serrStr)
 				}
-				if err := json.Unmarshal([]byte(out), &st); err != nil {
-					return false
+			} else {
+				var st struct {
+					Running bool   `json:"running"`
+					Mode    string `json:"mode"`
 				}
-				return st.Running
-			})
-			if st.Mode != "schtasks" && st.Mode != "detached" {
-				t.Fatalf("low-priv status mode = %q, want schtasks or detached", st.Mode)
+				eventually(t, 20*time.Second, "low-priv detached tunn status --json to report running", func() bool {
+					sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer scancel()
+					out, _, scode, serr := runAsUser(sctx, cred, nodeBin, []string{"status", "--json"}, profile, nodeDaemonEnv, logDir, "lowpriv-status")
+					if serr != nil || scode != 0 {
+						return false
+					}
+					if err := json.Unmarshal([]byte(out), &st); err != nil {
+						return false
+					}
+					return st.Running
+				})
+				if st.Mode != "detached" {
+					t.Fatalf("low-priv status mode = %q, want detached", st.Mode)
+				}
 			}
 
-			lctx, lcancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer lcancel()
-			_, lerr, lcode, err := runAsUser(lctx, cred, nodeBin, []string{"logs", "-n", "50"}, profile, nodeDaemonEnv, logDir, "lowpriv-logs")
-			if err != nil || lcode != 0 {
-				t.Fatalf("low-priv logs failed (code=%d err=%v): stderr=%s", lcode, err, lerr)
+			if _, logStatErr := os.Stat(filepath.Join(stateDir, "daemon.log")); logStatErr == nil {
+				lctx, lcancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer lcancel()
+				_, lerr, lcode, err := runAsUser(lctx, cred, nodeBin, []string{"logs", "-n", "50"}, profile, nodeDaemonEnv, logDir, "lowpriv-logs")
+				if err != nil || lcode != 0 {
+					t.Fatalf("low-priv logs failed (code=%d err=%v): stderr=%s", lcode, err, lerr)
+				}
 			}
 
 			dctx, dcancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -780,6 +805,9 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 			dout, derr, dcode, err := runAsUser(dctx, cred, nodeBin, []string{"disconnect"}, profile, nodeDaemonEnv, logDir, "lowpriv-disconnect")
 			if err != nil || dcode != 0 {
 				t.Fatalf("low-priv disconnect failed (code=%d err=%v): stdout=%s stderr=%s", dcode, err, dout, derr)
+			}
+			if _, statErr := os.Stat(taskXML); !os.IsNotExist(statErr) {
+				t.Fatalf("expected %s to be removed by disconnect, stat err=%v", taskXML, statErr)
 			}
 
 			eventually(t, 10*time.Second, "low-priv daemon to stop after disconnect", func() bool {
