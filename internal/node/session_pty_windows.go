@@ -47,6 +47,7 @@ func exitStatus(err error) (code int, sig string, coreDump bool, isExit bool) {
 var (
 	kernel32DLL                   = windows.NewLazySystemDLL("kernel32.dll")
 	procUpdateProcThreadAttribute = kernel32DLL.NewProc("UpdateProcThreadAttribute")
+	procSetConsoleCtrlHandler     = kernel32DLL.NewProc("SetConsoleCtrlHandler")
 )
 
 var conptyAvailable = sync.OnceValue(func() error {
@@ -124,6 +125,12 @@ type winConPTY struct {
 func openConPTY(cols, rows uint16) (*winConPTY, error) {
 	if err := conptyAvailable(); err != nil {
 		return nil, err
+	}
+	// Clear any inherited CONSOLE_IGNORE_CTRL_C flag (set when tunn _daemon is
+	// launched with CREATE_NEW_PROCESS_GROUP, Task Scheduler, or
+	// CreateProcessWithLogonW) so ConPTY children receive CTRL_C_EVENT on \x03.
+	if procSetConsoleCtrlHandler.Find() == nil {
+		_, _, _ = procSetConsoleCtrlHandler.Call(0, 0)
 	}
 	if cols == 0 {
 		cols = 80

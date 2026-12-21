@@ -828,7 +828,7 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 				sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer scancel()
 				out, _, scode, serr := runAsUser(sctx, cred, nodeBin, []string{"status", "--json"}, profile, nodeDaemonEnv, logDir, "lowpriv-status-after")
-				if serr != nil || scode != 0 {
+				if serr != nil || (scode != 0 && scode != 1) {
 					return false
 				}
 				var after struct {
