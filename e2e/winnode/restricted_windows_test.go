@@ -493,16 +493,16 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 		}
 		waitCleanOutput(t, &out, "WINSIZE_120x40", 15*time.Second)
 
-		if _, err := io.WriteString(stdin, "Write-Output ('SLEEP_' + 'READY'); Start-Sleep -Seconds 30; Write-Output ('NEVER_' + 'REACHED')\r"); err != nil {
+		if _, err := io.WriteString(stdin, "Write-Output ('SLEEP_' + 'READY'); Start-Sleep -Seconds 30; Write-Output ('NEVER_' + 'REACHED')\r\n"); err != nil {
 			t.Fatal(err)
 		}
 		waitCleanOutput(t, &out, "SLEEP_READY", 15*time.Second)
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(500 * time.Millisecond)
 		if _, err := stdin.Write([]byte{0x03}); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(400 * time.Millisecond)
-		if _, err := io.WriteString(stdin, "Write-Output ('AFTER_INT_' + (40 + 2))\r"); err != nil {
+		time.Sleep(600 * time.Millisecond)
+		if _, err := io.WriteString(stdin, "\r\nWrite-Output ('AFTER_INT_' + (40 + 2))\r\n"); err != nil {
 			t.Fatal(err)
 		}
 		clean := waitCleanOutput(t, &out, "AFTER_INT_42", 15*time.Second)
@@ -510,7 +510,7 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 			t.Fatalf("Ctrl-C did not interrupt Start-Sleep:\n%s", clean)
 		}
 
-		if _, err := io.WriteString(stdin, "exit 0\r"); err != nil {
+		if _, err := io.WriteString(stdin, "exit 0\r\n"); err != nil {
 			t.Fatal(err)
 		}
 		waitDone := make(chan error, 1)
@@ -762,12 +762,26 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 				// Under CreateProcessWithLogonW (no interactive desktop logon
 				// session for tunn_lowpriv), Task Scheduler registers the
 				// InteractiveToken task but cannot start it until an
-				// interactive logon occurs. Verify `status --json` works cleanly.
+				// interactive logon occurs (`status --json` exits 1 when
+				// running==false, so validate the JSON payload itself).
 				sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer scancel()
 				sout, serrStr, scode, serr := runAsUser(sctx, cred, nodeBin, []string{"status", "--json"}, profile, nodeDaemonEnv, logDir, "lowpriv-status")
-				if serr != nil || scode != 0 {
+				if serr != nil || (scode != 0 && scode != 1) {
 					t.Fatalf("low-priv status --json failed (code=%d err=%v): stdout=%s stderr=%s", scode, serr, sout, serrStr)
+				}
+				var st struct {
+					Mode     string `json:"mode"`
+					UnitPath string `json:"unit_path"`
+				}
+				if err := json.Unmarshal([]byte(sout), &st); err != nil {
+					t.Fatalf("parse low-priv status --json (%q): %v", sout, err)
+				}
+				if st.Mode != "schtasks" {
+					t.Fatalf("low-priv status mode = %q, want schtasks", st.Mode)
+				}
+				if !samePath(st.UnitPath, taskXML) {
+					t.Fatalf("low-priv status unit_path = %q, want %q", st.UnitPath, taskXML)
 				}
 			} else {
 				var st struct {
