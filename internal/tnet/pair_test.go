@@ -1,6 +1,7 @@
 package tnet
 
 import (
+	"net/url"
 	"testing"
 )
 
@@ -56,19 +57,19 @@ func TestParsePairingLink(t *testing.T) {
 			relayHost: "127.0.0.1:9090",
 		},
 		{
-			name:      "custom ws relay default port 80 omitted from host header",
+			name:      "custom ws relay default port 80 omitted from host header and url",
 			raw:       "https://app.tunn.sh/#t=tok-5&relay=ws://relay.local:80",
 			secret:    "tok-5",
 			origin:    "https://app.tunn.sh",
-			pairURL:   "ws://relay.local:80/v1/pair",
+			pairURL:   "ws://relay.local/v1/pair",
 			relayHost: "relay.local",
 		},
 		{
-			name:      "custom wss relay default port 443 omitted from host header",
+			name:      "custom wss relay default port 443 omitted from host header and url",
 			raw:       "https://app.tunn.sh/#t=tok-6&relay=wss://relay.example:443///",
 			secret:    "tok-6",
 			origin:    "https://app.tunn.sh",
-			pairURL:   "wss://relay.example:443/v1/pair",
+			pairURL:   "wss://relay.example/v1/pair",
 			relayHost: "relay.example",
 		},
 		{
@@ -84,7 +85,7 @@ func TestParsePairingLink(t *testing.T) {
 			raw:       "https://app.tunn.sh/#t=tok-8&relay=wss://[2001:db8::1]:443",
 			secret:    "tok-8",
 			origin:    "https://app.tunn.sh",
-			pairURL:   "wss://[2001:db8::1]:443/v1/pair",
+			pairURL:   "wss://[2001:db8::1]/v1/pair",
 			relayHost: "[2001:db8::1]",
 		},
 	}
@@ -99,6 +100,13 @@ func TestParsePairingLink(t *testing.T) {
 			if got.secret != tc.secret || got.origin != tc.origin || got.pairURL != tc.pairURL || got.relayHost != tc.relayHost {
 				t.Fatalf("got %+v, want {secret:%q origin:%q pairURL:%q relayHost:%q}",
 					got, tc.secret, tc.origin, tc.pairURL, tc.relayHost)
+			}
+			pu, err := url.Parse(got.pairURL)
+			if err != nil {
+				t.Fatalf("url.Parse(%q): %v", got.pairURL, err)
+			}
+			if pu.Host != got.relayHost {
+				t.Fatalf("pairURL host %q != relayHost %q", pu.Host, got.relayHost)
 			}
 		})
 	}

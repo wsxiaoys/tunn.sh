@@ -2,17 +2,23 @@ package tnet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sync"
 
+	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/socks"
 )
 
 // Proxy is an unauthenticated loopback-only mixed SOCKS5/HTTP proxy backed by
 // a Client's scoped relay pool and node dialer.
 type Proxy struct {
-	srv *socks.Server
+	srv    *socks.Server
+	client *Client
 
 	closeOnce sync.Once
 	closeErr  error
@@ -20,6 +26,50 @@ type Proxy struct {
 	watchMu         sync.Mutex
 	stopWatch       func() bool
 	stopClientWatch func() bool
+}
+
+// clientNodeDialer delegates node dials to the parent Client's current
+// nodeDialer under Client.mu so TOFU host-key pin updates take effect on live
+// proxies and Logout/Close fail subsequent dials cleanly.
+type clientNodeDialer struct {
+	c *Client
+}
+
+var (
+	_ exitdial.NodeDialer    = (*clientNodeDialer)(nil)
+	_ exitdial.RawNodeDialer = (*clientNodeDialer)(nil)
+)
+
+func (d *clientNodeDialer) current() (exitdial.NodeDialer, error) {
+	d.c.mu.RLock()
+	defer d.c.mu.RUnlock()
+	if d.c.closed || d.c.ctx.Err() != nil {
+		return nil, ErrClosed
+	}
+	if !d.c.paired {
+		return nil, ErrNotPaired
+	}
+	return d.c.nodeDialer, nil
+}
+
+func (d *clientNodeDialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (*ssh.Client, func(), error) {
+	nd, err := d.current()
+	if err != nil {
+		return nil, nil, err
+	}
+	return nd.Dial(ctx, node, hostKey)
+}
+
+func (d *clientNodeDialer) DialRaw(ctx context.Context, node string) (net.Conn, error) {
+	nd, err := d.current()
+	if err != nil {
+		return nil, err
+	}
+	raw, ok := nd.(exitdial.RawNodeDialer)
+	if !ok {
+		return nil, errors.New("tnet: node dialer does not support raw port-22 dials")
+	}
+	return raw.DialRaw(ctx, node)
 }
 
 // ListenProxy starts an unauthenticated loopback mixed SOCKS5/HTTP proxy
@@ -46,11 +96,16 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 		c.mu.RUnlock()
 		return nil, ErrClosed
 	}
+	if !c.paired {
+		c.mu.RUnlock()
+		return nil, ErrNotPaired
+	}
+	gen := c.authGen
+	pairCtx := c.pairCtx
 	relay := c.relay
 	signer := c.signer
 	hostKey := c.hostKey
 	hostKeyPin := c.hostKeyPin
-	nodeDialer := c.nodeDialer
 	nodes := toNodeEntries(c.nodes)
 	c.mu.RUnlock()
 
@@ -68,7 +123,7 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 		Cache:           c.cache,
 		Log:             logOut,
 		Nodes:           nodes,
-		Dialer:          nodeDialer,
+		Dialer:          &clientNodeDialer{c: c},
 		ExitDial:        c.DialExit,
 		NoAuth:          true,
 	})
@@ -76,16 +131,37 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 		return nil, err
 	}
 
-	p := &Proxy{srv: srv}
+	p := &Proxy{srv: srv, client: c}
+
+	c.mu.Lock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.Unlock()
+		_ = srv.Close()
+		return nil, ErrClosed
+	}
+	if !c.paired || c.authGen != gen {
+		c.mu.Unlock()
+		_ = srv.Close()
+		return nil, ErrNotPaired
+	}
+	c.proxies[p] = struct{}{}
+	c.mu.Unlock()
+
 	p.watchMu.Lock()
 	if ctx != nil {
 		p.stopWatch = context.AfterFunc(ctx, func() {
 			_ = p.Close()
 		})
 	}
-	p.stopClientWatch = context.AfterFunc(c.ctx, func() {
-		_ = p.Close()
-	})
+	if pairCtx != nil {
+		p.stopClientWatch = context.AfterFunc(pairCtx, func() {
+			_ = p.Close()
+		})
+	} else {
+		p.stopClientWatch = context.AfterFunc(c.ctx, func() {
+			_ = p.Close()
+		})
+	}
 	p.watchMu.Unlock()
 
 	if c.ctx.Err() != nil {
@@ -142,6 +218,11 @@ func (p *Proxy) Reset() (string, error) {
 // listener goroutine to exit. Close is safe for concurrent use and idempotent.
 func (p *Proxy) Close() error {
 	p.closeOnce.Do(func() {
+		if p.client != nil {
+			p.client.mu.Lock()
+			delete(p.client.proxies, p)
+			p.client.mu.Unlock()
+		}
 		p.watchMu.Lock()
 		stop := p.stopWatch
 		stopClient := p.stopClientWatch

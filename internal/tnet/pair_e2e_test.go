@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -330,6 +331,265 @@ func TestPairWithPresuppliedSigner(t *testing.T) {
 	if st := c.Status(); st.Relay != "jump.custom" || st.Room != f.room || st.Self != "iphone" {
 		t.Fatalf("unexpected status: %+v", st)
 	}
+}
+
+func TestPairWithPresuppliedSignerAndDirDoesNotWriteCorruptState(t *testing.T) {
+	t.Parallel()
+	f := newEdgePairFixture(t, "jump.custom")
+	dir := t.TempDir()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := tnet.Open(context.Background(), tnet.Config{Signer: signer, Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	link := f.reg.Create(f.room, pair.KindDevice)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pendingCh := make(chan struct{}, 1)
+	resCh := make(chan error, 1)
+	go func() {
+		_, err := c.Pair(ctx, tnet.PairOptions{
+			Link:      f.pairingLink(link.Secret),
+			Label:     "iphone",
+			OnPending: func(string) { pendingCh <- struct{}{} },
+		})
+		resCh <- err
+	}()
+
+	<-pendingCh
+	if err := link.Approve(func(cl pair.Claim) (string, error) {
+		dev, err := f.mesh.AddDevice(f.room, cl.Key, cl.Label, store.KindApp)
+		return dev.Name, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-resCh; err != nil {
+		t.Fatalf("Pair: %v", err)
+	}
+
+	// Must not write a keyless state.json that would fail subsequent Open(Dir).
+	if _, err := os.Stat(filepath.Join(dir, "state.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state.json stat = %v, want os.ErrNotExist", err)
+	}
+	c2, err := tnet.Open(context.Background(), tnet.Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("reopen Dir after external-signer Pair: %v", err)
+	}
+	_ = c2.Close()
+}
+
+func TestPairCloseWhilePendingReturnsErrClosed(t *testing.T) {
+	t.Parallel()
+	f := newEdgePairFixture(t, "tunn.sh")
+	c, err := tnet.Open(context.Background(), tnet.Config{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	link := f.reg.Create(f.room, pair.KindDevice)
+	pendingCh := make(chan struct{}, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := c.Pair(context.Background(), tnet.PairOptions{
+			Link:      f.pairingLink(link.Secret),
+			Label:     "dev",
+			OnPending: func(string) { pendingCh <- struct{}{} },
+		})
+		errCh <- err
+	}()
+
+	select {
+	case <-pendingCh:
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case err := <-errCh:
+		t.Fatalf("Pair returned before pending: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pending")
+	}
+
+	if err := <-errCh; !errors.Is(err, tnet.ErrClosed) {
+		t.Fatalf("Pair after Client.Close = %v, want ErrClosed", err)
+	}
+}
+
+func TestRePairAfterLogoutAndRelayChangeClearsHostKeyPin(t *testing.T) {
+	t.Parallel()
+	f1 := newEdgePairFixture(t, "relay-a.example")
+	f2 := newEdgePairFixture(t, "relay-b.example")
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	approvePair := func(c *tnet.Client, f *edgePairFixture, label string) tnet.Status {
+		t.Helper()
+		link := f.reg.Create(f.room, pair.KindDevice)
+		pendingCh := make(chan struct{}, 1)
+		type res struct {
+			st  tnet.Status
+			err error
+		}
+		resCh := make(chan res, 1)
+		go func() {
+			st, err := c.Pair(ctx, tnet.PairOptions{
+				Link:      f.pairingLink(link.Secret),
+				Label:     label,
+				OnPending: func(string) { pendingCh <- struct{}{} },
+			})
+			resCh <- res{st: st, err: err}
+		}()
+		select {
+		case <-pendingCh:
+		case r := <-resCh:
+			t.Fatalf("Pair finished before pending: %+v %v", r.st, r.err)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for pending")
+		}
+		if err := link.Approve(func(cl pair.Claim) (string, error) {
+			dev, err := f.mesh.AddDevice(f.room, cl.Key, cl.Label, store.KindApp)
+			return dev.Name, err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r := <-resCh
+		if r.err != nil {
+			t.Fatalf("Pair(%s): %v", label, r.err)
+		}
+		return r.st
+	}
+
+	c, err := tnet.Open(ctx, tnet.Config{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	st1 := approvePair(c, f1, "first")
+	if st1.Relay != "relay-a.example" || st1.Room != f1.room {
+		t.Fatalf("st1 = %+v", st1)
+	}
+
+	// Logout, then re-pair to f1.
+	if err := c.Logout(ctx); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+	if c.Paired() {
+		t.Fatal("expected unpaired after Logout")
+	}
+	st2 := approvePair(c, f1, "second")
+	if !c.Paired() || st2.Relay != "relay-a.example" || st2.Room != f1.room {
+		t.Fatalf("st2 = %+v", st2)
+	}
+
+	// Seed a persisted host_key_pin in state.json for relay-a.example, reopen,
+	// then re-pair to f2 (relay-b.example) and verify stale host_key_pin is cleared.
+	_, relayAPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayASigner, err := ssh.NewSignerFromKey(relayAPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayAPin := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(relayASigner.PublicKey())))
+	statePath := filepath.Join(dir, "state.json")
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	injected := strings.Replace(string(raw), `"device_name":`, `"host_key_pin": "`+relayAPin+"\",\n  \"device_name\":", 1)
+	if err := os.WriteFile(statePath, []byte(injected), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+
+	c2, err := tnet.Open(ctx, tnet.Config{Dir: dir})
+	if err != nil {
+		t.Fatalf("reopen with pin: %v", err)
+	}
+	defer c2.Close()
+
+	st3 := approvePair(c2, f2, "third")
+	if st3.Relay != "relay-b.example" || st3.Room != f2.room {
+		t.Fatalf("st3 = %+v", st3)
+	}
+	rawAfter, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawAfter), relayAPin) {
+		t.Fatalf("stale relay-a host_key_pin was not cleared after relay change:\n%s", rawAfter)
+	}
+}
+
+func TestConcurrentPairLogoutNodesRace(t *testing.T) {
+	t.Parallel()
+	f := newEdgePairFixture(t, "127.0.0.1:1")
+	c, err := tnet.Open(context.Background(), tnet.Config{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for range 5 {
+			link := f.reg.Create(f.room, pair.KindDevice)
+			pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _ = c.Pair(pctx, tnet.PairOptions{
+					Link:  f.pairingLink(link.Secret),
+					Label: "racer",
+					OnPending: func(string) {
+						_ = link.Approve(func(cl pair.Claim) (string, error) {
+							dev, err := f.mesh.AddDevice(f.room, cl.Key, cl.Label, store.KindApp)
+							return dev.Name, err
+						})
+					},
+				})
+			}()
+			<-done
+			pcancel()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 10 {
+			_ = c.Logout(ctx)
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			_ = c.Paired()
+			_ = c.Status()
+			_ = c.RelayTransport("box.tunn", "22")
+			nctx, ncancel := context.WithTimeout(ctx, 20*time.Millisecond)
+			_, _ = c.Nodes(nctx)
+			ncancel()
+		}
+	}()
+	wg.Wait()
 }
 
 // Not parallel: measures process-wide runtime.NumGoroutine baseline.

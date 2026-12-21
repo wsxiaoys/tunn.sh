@@ -45,8 +45,8 @@ type Config struct {
 	Room          string          // recorded in Status only (no LAN/mDNS discovery in Phase 1)
 	DeviceName    string          // recorded in Status only
 	Signer        ssh.Signer      // optional when Dir or Store is set; PublicKey must be ssh-ed25519
-	Dir           string          // directory storing state.json when Store is nil
-	Store         StateStore      // custom state persistence; overrides Dir when non-nil
+	Dir           string          // directory storing state.json when Store is nil; persists only tnet-managed keys (ignored for persistence when Signer is supplied externally)
+	Store         StateStore      // custom state persistence; overrides Dir when non-nil; persists only tnet-managed keys (ignored for persistence when Signer is supplied externally)
 	HostKeyPin    string          // OpenSSH authorized_keys line; "" = accept-any (TOFU-persisted when Store/Dir set)
 	Cache         link.CacheStore // nil => device.NewMemStore()
 	SocketControl func(network, address string, c syscall.RawConn) error
@@ -102,9 +102,18 @@ type Client struct {
 	closeOnce sync.Once
 	closeErr  error
 
+	// storeMu serializes all StateStore Save/Delete operations and the
+	// accompanying state transitions. Lock order: always acquire storeMu
+	// outside mu; never hold mu while performing store I/O.
+	storeMu sync.Mutex
+
 	mu            sync.RWMutex
 	closed        bool
 	paired        bool
+	authGen       uint64
+	pairCtx       context.Context
+	pairCancel    context.CancelFunc
+	proxies       map[*Proxy]struct{}
 	relay         string
 	signer        ssh.Signer
 	privateKeyPEM string
@@ -192,8 +201,9 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 			signer = parsedSigner
 			privateKeyPEM = st.PrivateKeyPEM
 			paired = true
+			storedRelay := strings.TrimSpace(st.Relay)
 			if relay == "" {
-				relay = strings.TrimSpace(st.Relay)
+				relay = storedRelay
 			}
 			if room == "" {
 				room = st.Room
@@ -201,7 +211,11 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 			if deviceName == "" {
 				deviceName = st.DeviceName
 			}
-			if !explicitHostKeyPin && strings.TrimSpace(st.HostKeyPin) != "" {
+			effectiveRelay := relay
+			if effectiveRelay == "" {
+				effectiveRelay = defaultRelay
+			}
+			if !explicitHostKeyPin && strings.TrimSpace(st.HostKeyPin) != "" && (storedRelay == "" || storedRelay == effectiveRelay) {
 				hostKey, hostKeyPin, hostKeyLine, err = parseHostKeyPin(st.HostKeyPin)
 				if err != nil {
 					return nil, err
@@ -236,6 +250,13 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 
 	pool := &relayssh.RelayPool{}
 	rootCtx, cancel := context.WithCancel(context.Background())
+	var (
+		pairCtx    context.Context
+		pairCancel context.CancelFunc
+	)
+	if paired {
+		pairCtx, pairCancel = context.WithCancel(rootCtx)
+	}
 	c := &Client{
 		socketControl:      cfg.SocketControl,
 		resolver:           resolverFn,
@@ -250,6 +271,9 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		ctx:                rootCtx,
 		cancel:             cancel,
 		paired:             paired,
+		pairCtx:            pairCtx,
+		pairCancel:         pairCancel,
+		proxies:            make(map[*Proxy]struct{}),
 		relay:              relay,
 		signer:             signer,
 		privateKeyPEM:      privateKeyPEM,
@@ -405,6 +429,7 @@ func (c *Client) Nodes(ctx context.Context) ([]Node, error) {
 		c.mu.RUnlock()
 		return nil, ErrNotPaired
 	}
+	gen := c.authGen
 	roomInfoFn := c.roomInfoFn
 	c.mu.RUnlock()
 
@@ -421,7 +446,7 @@ func (c *Client) Nodes(ctx context.Context) ([]Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.applyRoomInfo(reqCtx, payload, observedHostKey)
+	c.applyRoomInfo(reqCtx, gen, payload, observedHostKey)
 	return slices.Clone(payload.Nodes), nil
 }
 
@@ -454,6 +479,7 @@ func (c *Client) WatchNodes(ctx context.Context, fn func([]byte)) error {
 		c.mu.RUnlock()
 		return ErrNotPaired
 	}
+	gen := c.authGen
 	roomWatchFn := c.roomWatchFn
 	c.mu.RUnlock()
 
@@ -464,7 +490,7 @@ func (c *Client) WatchNodes(ctx context.Context, fn func([]byte)) error {
 
 	err := roomWatchFn(watchCtx, c.relayClientConfig("", ""), func(line []byte) {
 		if payload, parseErr := parseRoomInfo(line); parseErr == nil {
-			c.applyRoomInfo(watchCtx, payload, "")
+			c.applyRoomInfo(watchCtx, gen, payload, "")
 		}
 		if fn != nil {
 			fn(line)
@@ -521,8 +547,18 @@ func (c *Client) Close() error {
 		c.mu.Lock()
 		c.closed = true
 		c.cancel()
+		pairCancel := c.pairCancel
+		c.pairCancel = nil
+		c.pairCtx = nil
+		proxies := c.takeProxiesLocked()
 		np := c.nodePool
 		c.mu.Unlock()
+		if pairCancel != nil {
+			pairCancel()
+		}
+		for _, p := range proxies {
+			_ = p.Close()
+		}
 		if np != nil {
 			np.Close()
 		}
@@ -534,18 +570,29 @@ func (c *Client) Close() error {
 	return c.closeErr
 }
 
-func (c *Client) applyRoomInfo(ctx context.Context, payload roomInfoPayload, observedHostKey string) {
+func (c *Client) takeProxiesLocked() []*Proxy {
+	if len(c.proxies) == 0 {
+		return nil
+	}
+	out := make([]*Proxy, 0, len(c.proxies))
+	for p := range c.proxies {
+		out = append(out, p)
+	}
+	clear(c.proxies)
+	return out
+}
+
+func (c *Client) applyRoomInfo(ctx context.Context, gen uint64, payload roomInfoPayload, observedHostKey string) {
 	entries := toNodeEntries(payload.Nodes)
 	now := c.nowFn()
 
 	var (
-		oldNodePool   *exitdial.NodePool
-		persistData   []byte
-		shouldPersist bool
+		oldNodePool  *exitdial.NodePool
+		needTOFUSave bool
 	)
 
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || !c.paired || c.authGen != gen {
 		c.mu.Unlock()
 		return
 	}
@@ -574,16 +621,7 @@ func (c *Client) applyRoomInfo(ctx context.Context, payload roomInfoPayload, obs
 			c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: d})
 
 			if c.privateKeyPEM != "" {
-				if data, merr := marshalPersistedState(persistedState{
-					PrivateKeyPEM: c.privateKeyPEM,
-					Relay:         c.relay,
-					Room:          c.status.Room,
-					DeviceName:    c.status.Self,
-					HostKeyPin:    c.hostKeyLine,
-				}); merr == nil {
-					persistData = data
-					shouldPersist = true
-				}
+				needTOFUSave = true
 			}
 		}
 	}
@@ -597,12 +635,40 @@ func (c *Client) applyRoomInfo(ctx context.Context, payload roomInfoPayload, obs
 	if oldNodePool != nil {
 		oldNodePool.Close()
 	}
-	if shouldPersist {
-		saveCtx := ctx
-		if saveCtx == nil {
-			saveCtx = c.ctx
-		}
-		_ = c.store.Save(saveCtx, persistData)
+	if needTOFUSave {
+		c.persistTOFUState(ctx, gen)
+	}
+}
+
+func (c *Client) persistTOFUState(ctx context.Context, gen uint64) {
+	c.storeMu.Lock()
+	defer c.storeMu.Unlock()
+
+	c.mu.RLock()
+	if c.closed || !c.paired || c.authGen != gen || c.privateKeyPEM == "" || c.hostKeyLine == "" {
+		c.mu.RUnlock()
+		return
+	}
+	st := persistedState{
+		PrivateKeyPEM: c.privateKeyPEM,
+		Relay:         c.relay,
+		Room:          c.status.Room,
+		DeviceName:    c.status.Self,
+		HostKeyPin:    c.hostKeyLine,
+	}
+	c.mu.RUnlock()
+
+	data, err := marshalPersistedState(st)
+	if err != nil {
+		_, _ = fmt.Fprintf(c.logOut, "tnet: marshal TOFU state: %v\n", err)
+		return
+	}
+	saveCtx := ctx
+	if saveCtx == nil {
+		saveCtx = c.ctx
+	}
+	if err := c.store.Save(saveCtx, data); err != nil {
+		_, _ = fmt.Fprintf(c.logOut, "tnet: persist TOFU host key pin: %v\n", err)
 	}
 }
 
