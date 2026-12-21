@@ -85,7 +85,9 @@ jobs:
         shell: pwsh
         run: |
           Get-NetFirewallRule -DisplayName 'tunn-e2e-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-          schtasks /Delete /TN tunn-node /F 2>$null
+          schtasks /Delete /TN tunn-node /F 2>$null | Out-Null
+          $global:LASTEXITCODE = 0
           if (Get-LocalUser -Name 'tunn_lowpriv' -ErrorAction SilentlyContinue) {
             Remove-LocalUser -Name 'tunn_lowpriv' -ErrorAction SilentlyContinue
           }
+          exit 0
