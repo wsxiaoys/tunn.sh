@@ -58,7 +58,6 @@ func TestShapeOffReturnsStream(t *testing.T) {
 // The burst passes at once; past it, writes and reads share one bucket and
 // are paced at the rate.
 func TestShapedStreamPacesBothDirectionsTogether(t *testing.T) {
-	t.Parallel()
 	const bytesPerSec, burst = 100_000, 20_000
 	near, far := yamuxStreamPair(t)
 	s := shape(near, bytesPerSec, burst)
@@ -163,7 +162,6 @@ func TestIsDataStream(t *testing.T) {
 // one stream leaves the next stream with no fresh burst, and concurrent streams
 // share the aggregate rate.
 func TestNodeSharedLimiterBurstAndRate(t *testing.T) {
-	t.Parallel()
 	const bytesPerSec, burst = 100_000, 20_000
 	var n Node // direct struct construction: limiter initializes lazily
 
