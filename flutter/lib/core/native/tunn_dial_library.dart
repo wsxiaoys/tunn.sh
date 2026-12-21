@@ -121,6 +121,23 @@ abstract interface class TunnDialBackend {
   /// Idempotent.
   void roomWatchStop(String id);
 
+  /// Starts a background `/v1/pair` pairing handshake over the embedded Go
+  /// engine (`tunn_pair_start`), posting JSON event messages (`pending`,
+  /// `welcome`, `error`) to the Dart `SendPort` identified by [port] (after
+  /// one-time `Dart_InitializeApiDL` with [dartApi]). Returns `{"id":"p..."}`
+  /// on start or `{"error":"..."}` on immediate validation failure.
+  String pairStart({
+    required String link,
+    required String keyPem,
+    required String label,
+    required int port,
+    required Pointer<Void> dartApi,
+  });
+
+  /// Cancels the live pairing handshake identified by [id] (from [pairStart]).
+  /// Idempotent.
+  void pairStop(String id);
+
   /// Verifies, unseals, decrypts, and validates a node's sealed `AgentsBlob`
   /// JSON in Go (`internal/proto.OpenAgentsBlob`). Returns:
   ///
@@ -171,6 +188,8 @@ class TunnDialLibrary implements TunnDialBackend {
     this._netifaceSet,
     this._openRoomAgentsBlob,
     this._ed25519Generate,
+    this._pairStart,
+    this._pairStop,
   });
 
   final TunnDialStartDart _start;
@@ -199,6 +218,8 @@ class TunnDialLibrary implements TunnDialBackend {
   final TunnNetifaceSetDart? _netifaceSet;
   final TunnOpenRoomAgentsBlobDart? _openRoomAgentsBlob;
   final TunnEd25519GenerateDart? _ed25519Generate;
+  final TunnPairStartDart? _pairStart;
+  final TunnPairStopDart? _pairStop;
 
   /// Binds the dial bridge symbols from an already-opened [lib] using the
   /// shared [free] function pointer. Returns null when any required symbol is
@@ -224,6 +245,8 @@ class TunnDialLibrary implements TunnDialBackend {
         netifaceSet: bindings.tryLookupTunnNetifaceSet(),
         openRoomAgentsBlob: bindings.tryLookupTunnOpenRoomAgentsBlob(),
         ed25519Generate: bindings.tryLookupTunnEd25519Generate(),
+        pairStart: bindings.tryLookupTunnPairStart(),
+        pairStop: bindings.tryLookupTunnPairStop(),
       );
     } catch (_) {
       return null;
@@ -419,6 +442,42 @@ class TunnDialLibrary implements TunnDialBackend {
     final idC = id.toNativeUtf8();
     try {
       _roomWatchStop(idC);
+    } finally {
+      malloc.free(idC);
+    }
+  }
+
+  @override
+  String pairStart({
+    required String link,
+    required String keyPem,
+    required String label,
+    required int port,
+    required Pointer<Void> dartApi,
+  }) {
+    final fn = _pairStart;
+    if (fn == null) {
+      return '{"error":"tunn_pair_start is not exported by this engine build"}';
+    }
+    return using((Arena arena) {
+      final linkC = link.toNativeUtf8(allocator: arena);
+      final keyC = keyPem.toNativeUtf8(allocator: arena);
+      final labelC = label.toNativeUtf8(allocator: arena);
+      return consumeNativeUtf8(
+        fn(linkC, keyC, labelC, port, dartApi),
+        _free,
+        emptyError: _emptyDialReplyError,
+      );
+    });
+  }
+
+  @override
+  void pairStop(String id) {
+    final fn = _pairStop;
+    if (fn == null) return;
+    final idC = id.toNativeUtf8();
+    try {
+      fn(idC);
     } finally {
       malloc.free(idC);
     }

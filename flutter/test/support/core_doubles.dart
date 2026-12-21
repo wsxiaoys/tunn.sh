@@ -189,6 +189,8 @@ class FakeTunnDialBackend implements TunnDialBackend {
     this.roomInfoReply = '{"output":"{\\"room\\":\\"r\\"}"}',
     this.relayExecReply = '{"ok":true,"stdout":""}',
     this.roomWatchStartReply = '{"id":"w1"}',
+    this.pairStartReply = '{"id":"p1"}',
+    this.onPairStart,
     this.openRoomAgentsBlobReply = '{"ok":false}',
     this.onOpenRoomAgentsBlob,
   });
@@ -203,6 +205,15 @@ class FakeTunnDialBackend implements TunnDialBackend {
   String roomInfoReply;
   String relayExecReply;
   String roomWatchStartReply;
+  String pairStartReply;
+  final String Function({
+    required String link,
+    required String keyPem,
+    required String label,
+    required int port,
+    required Pointer<Void> dartApi,
+  })?
+  onPairStart;
   String openRoomAgentsBlobReply;
   final String Function({
     required String blobJson,
@@ -222,6 +233,8 @@ class FakeTunnDialBackend implements TunnDialBackend {
   final resets = <int>[];
   final roomWatchStarts = <Map<String, Object?>>[];
   final roomWatchStops = <String>[];
+  final pairStarts = <Map<String, Object?>>[];
+  final pairStops = <String>[];
   final openRoomAgentsBlobCalls = <Map<String, String>>[];
 
   @override
@@ -356,6 +369,39 @@ class FakeTunnDialBackend implements TunnDialBackend {
   @override
   void roomWatchStop(String id) {
     roomWatchStops.add(id);
+  }
+
+  @override
+  String pairStart({
+    required String link,
+    required String keyPem,
+    required String label,
+    required int port,
+    required Pointer<Void> dartApi,
+  }) {
+    pairStarts.add({
+      'link': link,
+      'keyPem': keyPem,
+      'label': label,
+      'port': port,
+      'dartApi': dartApi,
+    });
+    final handler = onPairStart;
+    if (handler != null) {
+      return handler(
+        link: link,
+        keyPem: keyPem,
+        label: label,
+        port: port,
+        dartApi: dartApi,
+      );
+    }
+    return pairStartReply;
+  }
+
+  @override
+  void pairStop(String id) {
+    pairStops.add(id);
   }
 
   @override

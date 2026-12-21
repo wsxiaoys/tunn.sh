@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
-import 'package:tunn_app/features/room/data/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -185,20 +184,14 @@ void main() {
         );
         addTearDown(tester.view.reset);
 
-        final sockets = <ScriptedPairingSocket>[];
+        final pairing = ScriptedNativePairing();
         final client = FakeRoomClient(
           info: const RoomInfo(room: 'ab12', self: 'iphone', nodes: []),
         );
         final controller = RoomController(
           InMemoryRoomRepository(),
           client,
-          pairingClient: SocketPairingClient(
-            connect: (uri, {required origin}) async {
-              final s = ScriptedPairingSocket();
-              sockets.add(s);
-              return s;
-            },
-          ),
+          pairingClient: pairing.client,
         );
         await controller.init();
         await tester.pumpWidget(
@@ -226,19 +219,17 @@ void main() {
         await tester.pump();
         expect(find.text('Connecting to the relay…'), findsOneWidget);
         expect(tester.takeException(), isNull, reason: 'pairing connecting');
-        sockets.single
-          ..challenge()
-          ..push({
-            'type': 'pending',
-            'fingerprint': 'SHA256:q7Lx2vN0d4mJ8kR1pWfT6yHcB3sZ9uEaGiOoQnVbXlM',
-          });
+        pairing.push({
+          'type': 'pending',
+          'fingerprint': 'SHA256:q7Lx2vN0d4mJ8kR1pWfT6yHcB3sZ9uEaGiOoQnVbXlM',
+        });
         await tester.pump();
         await tester.pump();
         expect(find.textContaining('SHA256:q7Lx'), findsOneWidget);
         expect(tester.takeException(), isNull, reason: 'pairing pending');
 
         // Pairing error.
-        sockets.single.push({
+        pairing.push({
           'type': 'error',
           'code': 'pairing',
           'error': 'pairing link expired or already used',

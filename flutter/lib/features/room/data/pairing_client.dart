@@ -1,43 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
-import 'dart:typed_data';
+import 'dart:ffi';
+import 'dart:isolate';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
-import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/features/room/domain/pairing_client.dart';
 import 'package:tunn_app/features/room/domain/pairing_link.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
-
-/// The domain separator of the device sign-in signature
-/// (`relayproto.SignInContext`).
-const String signInContext = 'tunn-relay-v1\x00';
-
-/// What a device signs to prove its key on one relay WebSocket
-/// (`relayproto.SignInMessage`): `SignInContext ‖ nonce ‖ origin ‖ 0x00 ‖ host`.
-/// The origin is the page origin the socket sent; the host is the relay's own
-/// (its `Host` header), so a signature cannot be replayed at another relay.
-Uint8List signInMessage(List<int> nonce, String origin, String host) {
-  final builder = BytesBuilder(copy: false)
-    ..add(utf8.encode(signInContext))
-    ..add(nonce)
-    ..add(utf8.encode(origin))
-    ..addByte(0)
-    ..add(utf8.encode(host));
-  return builder.toBytes();
-}
-
-/// Signs [message] with the identity's Ed25519 key (`dartssh2`), returning the
-/// raw 64-byte signature.
-Uint8List signWithIdentity(RoomIdentity identity, Uint8List message) {
-  final pairs = SSHKeyPair.fromPem(identity.privateKeyPem);
-  final pair = pairs.isEmpty ? null : pairs.first;
-  if (pair is! OpenSSHEd25519KeyPair) {
-    throw const AppFailure('The app key is not an Ed25519 key.');
-  }
-  return Uint8List.fromList(pair.sign(message).signature);
-}
 
 /// The device label suggested to the room (the relay normalizes it into the
 /// member name the admin sees and can edit), e.g. `iphone`, `macos`.
@@ -58,29 +28,29 @@ String defaultPairingLabel([TargetPlatform? platform]) {
   }
 }
 
-/// The minimal WebSocket the pairing handshake needs, so tests can stand in
-/// for `dart:io`.
-abstract class PairingSocket {
-  Stream<Object?> get messages;
-  void send(String text);
-  Future<void> close();
-}
-
-typedef PairingSocketConnector =
-    Future<PairingSocket> Function(Uri uri, {required String origin});
-
-/// Speaks the relay's `/v1/pair` pairing handshake directly from Dart:
+/// Production [PairingClient] backed by the embedded Go engine's
+/// `tunn_pair_start` / `tunn_pair_stop` FFI exports (`internal/tnet.Client.Pair`).
 ///
-/// 1. connect with the link's page origin as `Origin`;
-/// 2. read `challenge{nonce}`, answer `hello{key, sig, token, label}` signed
-///    over [signInMessage];
-/// 3. `pending{fingerprint}` while the admin decides in `ssh tunn.sh`;
-/// 4. `welcome{room, name, jump}`, or `error{code, error}`.
-class SocketPairingClient implements PairingClient {
-  SocketPairingClient({PairingSocketConnector? connect})
-    : _connect = connect ?? _ioConnect;
+/// Each pairing attempt owns a [ReceivePort] whose `nativePort` is handed to
+/// the Go bridge along with `NativeApi.initializeApiDLData` (the bridge
+/// performs one-time `Dart_InitializeApiDL`). Go posts JSON event messages:
+///
+/// - `{"type":"pending","fingerprint":"SHA256:..."}` -> [onPending]
+/// - `{"type":"welcome","room":"...","name":"...","jump":"..."}` -> completes
+///   with [PairingWelcome]
+/// - `{"type":"error","error":"...","code":"...","cancelled":true}` ->
+///   completes with [PairingFailure]
+class NativePairingClient implements PairingClient {
+  NativePairingClient(
+    this._backend, {
+    Pointer<Void>? dartApi,
+    @visibleForTesting ReceivePort Function()? createReceivePort,
+  }) : _dartApi = dartApi ?? NativeApi.initializeApiDLData,
+       _createReceivePort = createReceivePort ?? ReceivePort.new;
 
-  final PairingSocketConnector _connect;
+  final TunnDialBackend _backend;
+  final Pointer<Void> _dartApi;
+  final ReceivePort Function() _createReceivePort;
 
   @override
   PairingSession start({
@@ -90,61 +60,40 @@ class SocketPairingClient implements PairingClient {
     void Function(String fingerprint)? onPending,
   }) {
     final completer = Completer<PairingWelcome>();
-    PairingSocket? socket;
-    StreamSubscription<Object?>? subscription;
-    var cancelled = false;
+    final receivePort = _createReceivePort();
+    StreamSubscription<dynamic>? subscription;
+    String? sessionId;
+    var closed = false;
+
+    void cleanup() {
+      if (closed) return;
+      closed = true;
+      unawaited(subscription?.cancel());
+      subscription = null;
+      receivePort.close();
+    }
 
     void finish({PairingWelcome? value, PairingFailure? error}) {
       if (completer.isCompleted) return;
+      cleanup();
       if (error != null) {
         completer.completeError(error);
       } else {
         completer.complete(value);
       }
-      unawaited(subscription?.cancel());
-      final open = socket;
-      if (open != null) unawaited(open.close().catchError((Object _) {}));
     }
 
-    void onMessage(Object? data) {
-      if (data is! String) return;
+    subscription = receivePort.listen((message) {
+      if (closed || completer.isCompleted) return;
+      if (message is! String) return;
       final Object? decoded;
       try {
-        decoded = jsonDecode(data);
+        decoded = jsonDecode(message);
       } on FormatException {
         return;
       }
       if (decoded is! Map<String, Object?>) return;
       switch (decoded['type']) {
-        case 'challenge':
-          final nonce = decoded['nonce'];
-          if (nonce is! String) {
-            finish(
-              error: const PairingFailure('The relay sent a bad challenge.'),
-            );
-            return;
-          }
-          try {
-            final message = signInMessage(
-              base64.decode(nonce),
-              link.origin,
-              link.relayHost,
-            );
-            final sig = signWithIdentity(identity, message);
-            socket!.send(
-              jsonEncode({
-                'type': 'hello',
-                'key': identity.publicKeyOpenSsh,
-                'sig': base64.encode(sig),
-                'token': link.secret,
-                'label': label ?? defaultPairingLabel(),
-              }),
-            );
-          } on Object catch (error) {
-            finish(
-              error: PairingFailure('Could not sign in to the relay: $error'),
-            );
-          }
         case 'pending':
           final fingerprint = decoded['fingerprint'];
           onPending?.call(fingerprint is String ? fingerprint : '');
@@ -160,96 +109,91 @@ class SocketPairingClient implements PairingClient {
             ),
           );
         case 'error':
+          final cancelled = decoded['cancelled'] == true;
           final error = decoded['error'];
           final code = decoded['code'];
           finish(
             error: PairingFailure(
               error is String && error.isNotEmpty
-                  ? _sentence(error)
-                  : 'The relay refused pairing.',
-              code: code is String ? code : null,
+                  ? (cancelled ? error : _sentence(error))
+                  : (cancelled
+                        ? 'Pairing cancelled.'
+                        : 'The relay refused pairing.'),
+              code: code is String && code.isNotEmpty ? code : null,
+              cancelled: cancelled,
             ),
           );
       }
+    });
+
+    final String reply;
+    try {
+      reply = _backend.pairStart(
+        link: link.raw,
+        keyPem: identity.privateKeyPem,
+        label: label ?? defaultPairingLabel(),
+        port: receivePort.sendPort.nativePort,
+        dartApi: _dartApi,
+      );
+    } on Object catch (error) {
+      finish(error: PairingFailure('Could not start pairing: $error'));
+      return PairingSession(result: completer.future, onCancel: () {});
     }
 
-    void onDone() {
+    final parsed = _parseStartReply(reply);
+    if (parsed.id == null) {
+      final err = parsed.error;
       finish(
-        error: cancelled
-            ? const PairingFailure('Pairing cancelled.', cancelled: true)
-            : const PairingFailure(
-                'The relay closed the connection before pairing finished.',
-              ),
+        error: PairingFailure(
+          err != null && err.isNotEmpty
+              ? _sentence(err)
+              : 'Could not start pairing.',
+        ),
       );
+      return PairingSession(result: completer.future, onCancel: () {});
     }
+    sessionId = parsed.id;
 
-    Future<void> run() async {
-      final PairingSocket opened;
-      try {
-        opened = await _connect(link.pairUri, origin: link.origin);
-      } on Object catch (error) {
-        finish(
-          error: cancelled
-              ? const PairingFailure('Pairing cancelled.', cancelled: true)
-              : PairingFailure(
-                  'Could not reach the relay at ${link.relayHost}: $error',
-                ),
-        );
-        return;
-      }
-      if (completer.isCompleted) {
-        unawaited(opened.close().catchError((Object _) {}));
-        return;
-      }
-      socket = opened;
-      subscription = opened.messages.listen(
-        onMessage,
-        onError: (Object error) {
-          if (cancelled) return;
-          finish(error: PairingFailure('The relay connection failed: $error'));
-        },
-        onDone: onDone,
-        cancelOnError: true,
-      );
-    }
-
-    unawaited(run());
     return PairingSession(
       result: completer.future,
       onCancel: () {
-        cancelled = true;
+        if (completer.isCompleted) return;
+        final id = sessionId;
         finish(
           error: const PairingFailure('Pairing cancelled.', cancelled: true),
         );
+        if (id != null) {
+          try {
+            _backend.pairStop(id);
+          } catch (_) {
+            // Best-effort cancellation.
+          }
+        }
       },
     );
+  }
+
+  static ({String? id, String? error}) _parseStartReply(String raw) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        final id = decoded['id'];
+        if (id is String && id.isNotEmpty) {
+          return (id: id, error: null);
+        }
+        final error = decoded['error'];
+        if (error is String && error.isNotEmpty) {
+          return (id: null, error: error);
+        }
+      }
+    } on FormatException {
+      return (id: null, error: null);
+    }
+    return (id: null, error: null);
   }
 }
 
 String _sentence(String message) {
   if (message.isEmpty) return message;
   return message[0].toUpperCase() + message.substring(1);
-}
-
-Future<PairingSocket> _ioConnect(Uri uri, {required String origin}) async {
-  final socket = await WebSocket.connect(
-    uri.toString(),
-    headers: {'Origin': origin},
-  ).timeout(const Duration(seconds: 15));
-  return _IoPairingSocket(socket);
-}
-
-class _IoPairingSocket implements PairingSocket {
-  _IoPairingSocket(this._socket);
-
-  final WebSocket _socket;
-
-  @override
-  Stream<Object?> get messages => _socket;
-
-  @override
-  void send(String text) => _socket.add(text);
-
-  @override
-  Future<void> close() => _socket.close(WebSocketStatus.normalClosure);
 }

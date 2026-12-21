@@ -228,9 +228,9 @@ func tunn_socks_stop(cAddr *C.char) {
 }
 
 // tunn_dial_free releases a string returned by tunn_dial_start, tunn_netcheck,
-// tunn_ping, tunn_room_info, tunn_room_watch_start, tunn_relay_exec,
-// tunn_relay_reset, tunn_open_room_agents_blob, tunn_ed25519_generate, any
-// tunn_socks_* call, or any tunn_tun_* call.
+// tunn_ping, tunn_room_info, tunn_room_watch_start, tunn_pair_start,
+// tunn_relay_exec, tunn_relay_reset, tunn_open_room_agents_blob,
+// tunn_ed25519_generate, any tunn_socks_* call, or any tunn_tun_* call.
 //
 //export tunn_dial_free
 func tunn_dial_free(c *C.char) {
@@ -280,6 +280,29 @@ func tunn_room_watch_start(cRelay, cUser, cKey, cHostKey *C.char, port C.int64_t
 //export tunn_room_watch_stop
 func tunn_room_watch_stop(cID *C.char) {
 	roomWatchStop(cGoString(cID))
+}
+
+// tunn_pair_start starts an in-process `/v1/pair` WebSocket pairing handshake
+// backed by `internal/tnet.Client.Pair` and posts JSON event messages
+// (`pending`, `welcome`, `error`) to the Dart SendPort identified by port (via
+// Dart_PostCObject after one-time Dart_InitializeApiDL with dartAPI). Returns
+// {"id":"p..."} on start or {"error":"..."} on immediate validation failure.
+// The caller owns the returned string and frees it with tunn_dial_free.
+//
+//export tunn_pair_start
+func tunn_pair_start(cLink, cKey, cLabel *C.char, port C.int64_t, dartAPI unsafe.Pointer) *C.char {
+	return C.CString(pairStartDart(
+		cGoString(cLink), cGoString(cKey), cGoString(cLabel),
+		int64(port), dartAPI,
+	))
+}
+
+// tunn_pair_stop cancels the live pairing handshake identified by the id
+// returned from tunn_pair_start. It is idempotent.
+//
+//export tunn_pair_stop
+func tunn_pair_stop(cID *C.char) {
+	pairStop(cGoString(cID))
 }
 
 // tunn_relay_exec runs a single command (such as `push register ...` or

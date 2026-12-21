@@ -58,6 +58,50 @@ func TestRoomWatchStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
 	}
 }
 
+// TestPairStartDartRejectsBadPortAndUninitializedAPI verifies that
+// tunn_pair_start rejects port == 0 and an uninitialized Dart Native API
+// synchronously with {"error":...} before starting any pairing handshake.
+func TestPairStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
+	key, _ := testKeyPEM(t)
+
+	origRunner := pairRunner
+	t.Cleanup(func() { pairRunner = origRunner })
+	var started atomic.Int32
+	pairRunner = func(ctx context.Context, _ *tnet.Client, _ tnet.PairOptions) (tnet.Status, error) {
+		started.Add(1)
+		<-ctx.Done()
+		return tnet.Status{}, ctx.Err()
+	}
+
+	origInit := dartAPIInit.Swap(false)
+	t.Cleanup(func() {
+		dartAPIInit.Store(origInit)
+	})
+
+	// Uninitialized Dart API with a non-zero port must fail synchronously.
+	got := decodeReply(t, pairStartDart("https://app.tunn.sh/#t=tok", key, "iphone", 42, nil))
+	if got["error"] == nil {
+		if id, _ := got["id"].(string); id != "" {
+			pairStop(id)
+		}
+		t.Fatalf("uninitialized dartAPI = %v, want synchronous error", got)
+	}
+
+	// port == 0 must fail synchronously even if the Dart API is initialized.
+	dartAPIInit.Store(true)
+	got = decodeReply(t, pairStartDart("https://app.tunn.sh/#t=tok", key, "iphone", 0, nil))
+	if got["error"] == nil {
+		if id, _ := got["id"].(string); id != "" {
+			pairStop(id)
+		}
+		t.Fatalf("port == 0 = %v, want synchronous error", got)
+	}
+
+	if started.Load() != 0 {
+		t.Fatalf("pairRunner was invoked %d times, want 0", started.Load())
+	}
+}
+
 // TestDialStartDartRejectsBadPortAndUninitializedAPI verifies that
 // tunn_dial_start rejects dartPort == 0 and an uninitialized Dart Native API
 // synchronously with {"error":...} before starting any session.
