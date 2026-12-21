@@ -139,7 +139,9 @@ func parsePairRelayURL(relay string) (pairURL, relayHost string, err error) {
 	if err != nil {
 		return "", "", fmt.Errorf("tnet: invalid pairing relay URL: %w", err)
 	}
-	return pu.String(), wsHostHeader(pu), nil
+	relayHost = wsHostHeader(pu)
+	pu.Host = relayHost
+	return pu.String(), relayHost, nil
 }
 
 func wsHostHeader(u *url.URL) string {
@@ -298,9 +300,12 @@ gotWelcome:
 		newRelay = defaultRelay
 	}
 
+	c.storeMu.Lock()
+
 	c.mu.RLock()
 	if c.closed {
 		c.mu.RUnlock()
+		c.storeMu.Unlock()
 		return Status{}, ErrClosed
 	}
 	newHostKey := c.hostKey
@@ -313,7 +318,7 @@ gotWelcome:
 	}
 	c.mu.RUnlock()
 
-	if c.store != nil {
+	if c.store != nil && privPEM != "" {
 		data, err := marshalPersistedState(persistedState{
 			PrivateKeyPEM: privPEM,
 			Relay:         newRelay,
@@ -322,16 +327,19 @@ gotWelcome:
 			HostKeyPin:    newHostKeyLine,
 		})
 		if err != nil {
+			c.storeMu.Unlock()
 			return Status{}, err
 		}
 		if err := c.store.Save(pairCtx, data); err != nil {
-			return Status{}, fmt.Errorf("tnet: save state: %w", err)
+			c.storeMu.Unlock()
+			return Status{}, c.pairErr(ctx, fmt.Errorf("tnet: save state: %w", err))
 		}
 	}
 
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
+		c.storeMu.Unlock()
 		return Status{}, ErrClosed
 	}
 	c.signer = signer
@@ -354,9 +362,21 @@ gotWelcome:
 		Self:  welcome.Name,
 	}
 	c.paired = true
+	c.authGen++
+	oldPairCancel := c.pairCancel
+	c.pairCtx, c.pairCancel = context.WithCancel(c.ctx)
+	oldProxies := c.takeProxiesLocked()
 	st := c.status
 	c.mu.Unlock()
 
+	c.storeMu.Unlock()
+
+	if oldPairCancel != nil {
+		oldPairCancel()
+	}
+	for _, p := range oldProxies {
+		_ = p.Close()
+	}
 	c.pool.Reset()
 	if oldNodePool != nil {
 		oldNodePool.Close()
@@ -364,9 +384,9 @@ gotWelcome:
 	return st, nil
 }
 
-// Logout deletes any persisted state from Config.Store / Config.Dir, drops
-// active relay and node pools, and transitions the Client back to unpaired
-// state.
+// Logout deletes any persisted state from Config.Store / Config.Dir, closes
+// active proxies, drops active relay and node pools, and transitions the
+// Client back to unpaired state.
 func (c *Client) Logout(ctx context.Context) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -377,12 +397,23 @@ func (c *Client) Logout(ctx context.Context) error {
 		return ErrClosed
 	}
 
+	c.storeMu.Lock()
+
+	c.mu.RLock()
+	if c.closed {
+		c.mu.RUnlock()
+		c.storeMu.Unlock()
+		return ErrClosed
+	}
+	c.mu.RUnlock()
+
 	if c.store != nil {
 		delCtx := ctx
 		if delCtx == nil {
 			delCtx = c.ctx
 		}
 		if err := c.store.Delete(delCtx); err != nil {
+			c.storeMu.Unlock()
 			return fmt.Errorf("tnet: delete state: %w", err)
 		}
 	}
@@ -390,6 +421,7 @@ func (c *Client) Logout(ctx context.Context) error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
+		c.storeMu.Unlock()
 		return ErrClosed
 	}
 	c.signer = nil
@@ -406,12 +438,25 @@ func (c *Client) Logout(ctx context.Context) error {
 	oldNodePool := c.nodePool
 	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: d})
 	c.paired = false
+	c.authGen++
+	oldPairCancel := c.pairCancel
+	c.pairCancel = nil
+	c.pairCtx = nil
+	oldProxies := c.takeProxiesLocked()
 	c.nodes = nil
 	c.status = Status{
 		Relay: c.relay,
 	}
 	c.mu.Unlock()
 
+	c.storeMu.Unlock()
+
+	if oldPairCancel != nil {
+		oldPairCancel()
+	}
+	for _, p := range oldProxies {
+		_ = p.Close()
+	}
 	c.pool.Reset()
 	if oldNodePool != nil {
 		oldNodePool.Close()

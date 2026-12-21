@@ -2,16 +2,21 @@ package tnet
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -183,6 +188,9 @@ func TestOpenUnpairedClient(t *testing.T) {
 	if err := c.WatchNodes(context.Background(), nil); !errors.Is(err, ErrNotPaired) {
 		t.Fatalf("WatchNodes unpaired = %v, want ErrNotPaired", err)
 	}
+	if _, err := c.ListenProxy(context.Background(), ""); !errors.Is(err, ErrNotPaired) {
+		t.Fatalf("ListenProxy unpaired = %v, want ErrNotPaired", err)
+	}
 	if rt := c.RelayTransport("box.tunn", "22"); rt == nil {
 		t.Fatal("RelayTransport unpaired returned nil")
 	}
@@ -253,6 +261,20 @@ func TestOpenHydratesPersistedStateAndOverrides(t *testing.T) {
 	if c2.hostKeyPin != ssh.FingerprintSHA256(overridePub) {
 		t.Fatalf("overridden hostKeyPin = %q, want %q", c2.hostKeyPin, ssh.FingerprintSHA256(overridePub))
 	}
+
+	// Explicit Config.Relay overriding stored relay without explicit HostKeyPin
+	// must NOT carry over the previous relay's stored pin.
+	c3, err := Open(context.Background(), Config{
+		Dir:   dir,
+		Relay: "other.relay.example",
+	})
+	if err != nil {
+		t.Fatalf("Open with relay override only: %v", err)
+	}
+	defer c3.Close()
+	if c3.hostKey != nil || c3.hostKeyPin != "" {
+		t.Fatalf("expected unpinned client when Config.Relay overrides stored relay, got pin=%q", c3.hostKeyPin)
+	}
 }
 
 func TestOpenRejectsCorruptPersistedState(t *testing.T) {
@@ -264,8 +286,25 @@ func TestOpenRejectsCorruptPersistedState(t *testing.T) {
 		{"invalid json", "{not-json"},
 		{"missing key", `{"room":"r1"}`},
 		{"bad pem", `{"private_key_pem":"not-a-key"}`},
-		{"bad host key pin", ""}, // filled below with valid key + bad pin
+		{"non-ed25519 pem", ""}, // filled below with valid ECDSA OpenSSH PEM
+		{"bad host key pin", ""},
 	}
+
+	ecdsaPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecdsaBlock, err := ssh.MarshalPrivateKey(ecdsaPriv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecdsaData, err := marshalPersistedState(persistedState{
+		PrivateKeyPEM: string(pem.EncodeToMemory(ecdsaBlock)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases[3].raw = string(ecdsaData)
 
 	_, validPEM := newEd25519PEM(t)
 	badPinData, err := marshalPersistedState(persistedState{
@@ -275,7 +314,7 @@ func TestOpenRejectsCorruptPersistedState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cases[3].raw = string(badPinData)
+	cases[4].raw = string(badPinData)
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -285,6 +324,104 @@ func TestOpenRejectsCorruptPersistedState(t *testing.T) {
 				t.Fatalf("Open(%s) = nil, want error", tc.name)
 			}
 		})
+	}
+}
+
+func TestLogoutClosesActiveProxy(t *testing.T) {
+	t.Parallel()
+	signer, _ := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	p, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy: %v", err)
+	}
+	addr := p.Addr()
+
+	// Verify listener is reachable before Logout.
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy before Logout: %v", err)
+	}
+	_ = conn.Close()
+
+	if err := c.Logout(context.Background()); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+
+	// Proxy listener must be closed immediately after Logout returns.
+	if conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
+		_ = conn.Close()
+		t.Fatalf("proxy %s still accepting connections after Logout", addr)
+	}
+
+	// ListenProxy after Logout returns ErrNotPaired.
+	if _, err := c.ListenProxy(context.Background(), ""); !errors.Is(err, ErrNotPaired) {
+		t.Fatalf("ListenProxy after Logout = %v, want ErrNotPaired", err)
+	}
+}
+
+func TestStaleNodesAfterLogoutDoesNotResurrectState(t *testing.T) {
+	t.Parallel()
+	_, pemStr := newEd25519PEM(t)
+	_, relayKeyLine := newEd25519Signer(t)
+
+	seed, err := marshalPersistedState(persistedState{
+		PrivateKeyPEM: pemStr,
+		Relay:         "relay.example",
+		Room:          "race-room",
+		DeviceName:    "laptop",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &memStateStore{data: seed, exists: true}
+	c, err := Open(context.Background(), Config{Store: store})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	inRoomInfo := make(chan struct{})
+	releaseRoomInfo := make(chan struct{})
+	c.roomInfoFn = func(_ context.Context, _ relayssh.RelayClientConfig) ([]byte, string, error) {
+		close(inRoomInfo)
+		<-releaseRoomInfo
+		return []byte(`{"room":"race-room","self":"laptop","nodes":[{"name":"box","status":"online","note":""}]}`), relayKeyLine, nil
+	}
+
+	nodesDone := make(chan error, 1)
+	go func() {
+		_, err := c.Nodes(context.Background())
+		nodesDone <- err
+	}()
+
+	<-inRoomInfo
+	if err := c.Logout(context.Background()); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+	close(releaseRoomInfo)
+	if err := <-nodesDone; err != nil {
+		t.Fatalf("Nodes: %v", err)
+	}
+
+	// Store must remain deleted (TOFU must NOT resurrect it) and client must remain unpaired.
+	store.mu.Lock()
+	exists := store.exists
+	saves := store.saveCalls
+	store.mu.Unlock()
+	if exists || saves != 0 {
+		t.Fatalf("stale Nodes resurrected state: exists=%v saveCalls=%d, want false and 0", exists, saves)
+	}
+	if c.Paired() {
+		t.Fatal("client became paired after stale Nodes")
+	}
+	if st := c.Status(); st.Room != "" || st.NodeCount != 0 {
+		t.Fatalf("stale Nodes mutated logged-out status: %+v", st)
 	}
 }
 
