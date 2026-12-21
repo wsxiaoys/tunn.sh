@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
@@ -21,6 +22,37 @@ RoomIdentity _generateIdentity() {
   );
 }
 
+/// Wraps a real [ReceivePort] so tests can assert `close()` was called on every
+/// terminal path (welcome, error, synchronous failure, cancel).
+class _TrackingReceivePort extends Stream<dynamic> implements ReceivePort {
+  _TrackingReceivePort() : _inner = ReceivePort();
+
+  final ReceivePort _inner;
+  bool closed = false;
+
+  @override
+  SendPort get sendPort => _inner.sendPort;
+
+  @override
+  void close() {
+    closed = true;
+    _inner.close();
+  }
+
+  @override
+  StreamSubscription<dynamic> listen(
+    void Function(dynamic message)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) => _inner.listen(
+    onData,
+    onError: onError,
+    onDone: onDone,
+    cancelOnError: cancelOnError,
+  );
+}
+
 void main() {
   test('defaultPairingLabel names the platform', () {
     expect(defaultPairingLabel(TargetPlatform.iOS), 'iphone');
@@ -34,7 +66,7 @@ void main() {
     final link = PairingLink.parse('  $rawLink  ');
 
     late FakeTunnDialBackend backend;
-    late List<ReceivePort> ports;
+    late List<_TrackingReceivePort> ports;
     late NativePairingClient client;
 
     setUp(() {
@@ -44,7 +76,7 @@ void main() {
         backend,
         dartApi: nullptr,
         createReceivePort: () {
-          final port = ReceivePort();
+          final port = _TrackingReceivePort();
           ports.add(port);
           return port;
         },
@@ -86,6 +118,14 @@ void main() {
       expect(welcome.room, 'ab12');
       expect(welcome.name, 'iphone');
       expect(welcome.jump, 'relay.example.com:2222');
+      expect(ports.single.closed, isTrue);
+
+      // Post-completion messages on the closed port are ignored.
+      ports.single.sendPort.send(
+        jsonEncode({'type': 'pending', 'fingerprint': 'SHA256:late'}),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(pending, ['SHA256:abc']);
 
       // Cancelling after completion is a no-op and does not call pairStop.
       session.cancel();
@@ -101,10 +141,16 @@ void main() {
       expect(welcome.room, 'ab12');
       expect(welcome.name, 'macos');
       expect(welcome.jump, isNull);
+      expect(ports.single.closed, isTrue);
     });
 
-    test('a relay error surfaces its message and code', () async {
-      final session = client.start(link: link, identity: identity);
+    test('a relay error surfaces its message and code and closes port', () async {
+      final pending = <String>[];
+      final session = client.start(
+        link: link,
+        identity: identity,
+        onPending: pending.add,
+      );
       ports.single.sendPort.send(
         jsonEncode({
           'type': 'error',
@@ -125,6 +171,13 @@ void main() {
               .having((e) => e.cancelled, 'cancelled', isFalse),
         ),
       );
+      expect(ports.single.closed, isTrue);
+
+      ports.single.sendPort.send(
+        jsonEncode({'type': 'pending', 'fingerprint': 'SHA256:late'}),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(pending, isEmpty);
     });
 
     test('a cancelled error event marks PairingFailure.cancelled', () async {
@@ -144,14 +197,21 @@ void main() {
               .having((e) => e.message, 'message', 'Pairing cancelled.'),
         ),
       );
+      expect(ports.single.closed, isTrue);
     });
 
-    test('cancel calls pairStop once and completes with cancelled', () async {
-      final session = client.start(link: link, identity: identity);
+    test('cancel calls pairStop once, closes port, and ignores late events', () async {
+      final pending = <String>[];
+      final session = client.start(
+        link: link,
+        identity: identity,
+        onPending: pending.add,
+      );
       ports.single.sendPort.send(
         jsonEncode({'type': 'pending', 'fingerprint': 'SHA256:abc'}),
       );
       await Future<void>.delayed(Duration.zero);
+      expect(pending, ['SHA256:abc']);
 
       session
         ..cancel()
@@ -162,9 +222,16 @@ void main() {
         throwsA(isA<PairingFailure>().having((e) => e.cancelled, 'c', isTrue)),
       );
       expect(backend.pairStops, ['p7']);
+      expect(ports.single.closed, isTrue);
+
+      ports.single.sendPort.send(
+        jsonEncode({'type': 'pending', 'fingerprint': 'SHA256:late'}),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(pending, ['SHA256:abc']);
     });
 
-    test('synchronous error reply from pairStart fails cleanly', () async {
+    test('synchronous error reply from pairStart fails cleanly and closes port', () async {
       backend.pairStartReply = '{"error":"pair: bad key"}';
       final session = client.start(link: link, identity: identity);
 
@@ -176,11 +243,12 @@ void main() {
               .having((e) => e.message, 'message', 'Pair: bad key'),
         ),
       );
+      expect(ports.single.closed, isTrue);
       session.cancel();
       expect(backend.pairStops, isEmpty);
     });
 
-    test('synchronous exception from pairStart fails cleanly', () async {
+    test('synchronous exception from pairStart fails cleanly and closes port', () async {
       final throwingBackend = FakeTunnDialBackend(
         '{}',
         onPairStart: ({
@@ -191,9 +259,11 @@ void main() {
           required Pointer<Void> dartApi,
         }) => throw StateError('native boom'),
       );
+      late _TrackingReceivePort port;
       final failingClient = NativePairingClient(
         throwingBackend,
         dartApi: nullptr,
+        createReceivePort: () => port = _TrackingReceivePort(),
       );
       final session = failingClient.start(link: link, identity: identity);
 
@@ -207,6 +277,7 @@ void main() {
           ),
         ),
       );
+      expect(port.closed, isTrue);
       expect(throwingBackend.pairStops, isEmpty);
     });
   });

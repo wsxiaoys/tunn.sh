@@ -337,3 +337,85 @@ func TestPairStartEndToEndAgainstEdgeHTTP(t *testing.T) {
 		t.Fatal("timed out waiting for welcome event")
 	}
 }
+
+func TestPairStartEndToEndOmitsJumpWhenRelayOmitsJump(t *testing.T) {
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := mesh.New(st)
+	_, adminPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminSigner, err := ssh.NewSignerFromKey(adminPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := st.CreateRoom(store.KeyString(adminSigner.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := pair.New()
+	srv := httptest.NewServer(edgehttp.New(edgehttp.Config{
+		Mesh:    m,
+		Pair:    reg,
+		Origins: []string{"https://app.tunn.sh"},
+		Jump:    "",
+	}).Handler())
+	t.Cleanup(srv.Close)
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	link := reg.Create(room.ID, pair.KindDevice)
+	rawLink := "https://app.tunn.sh/#t=" + url.QueryEscape(link.Secret) + "&relay=" + url.QueryEscape(wsURL)
+
+	keyPEM, _ := testKeyPEM(t)
+	pendingCh := make(chan string, 1)
+	welcomeCh := make(chan map[string]any, 1)
+
+	reply := decodeReply(t, pairStart(rawLink, keyPEM, "My iPhone", func(msg string) bool {
+		ev := decodeReply(t, msg)
+		switch ev["type"] {
+		case "pending":
+			fp, _ := ev["fingerprint"].(string)
+			pendingCh <- fp
+		case "welcome":
+			welcomeCh <- ev
+		case "error":
+			t.Errorf("unexpected error event: %v", ev)
+		}
+		return true
+	}))
+	id, _ := reply["id"].(string)
+	if id == "" {
+		t.Fatalf("pairStart reply = %v, want id", reply)
+	}
+	t.Cleanup(func() { pairStop(id) })
+
+	select {
+	case <-pendingCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pending event")
+	}
+
+	if err := link.Approve(func(cl pair.Claim) (string, error) {
+		dev, err := m.AddDevice(room.ID, cl.Key, cl.Label, store.KindApp)
+		return dev.Name, err
+	}); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	select {
+	case welcome := <-welcomeCh:
+		want := map[string]any{
+			"type": "welcome",
+			"room": room.ID,
+			"name": "my-iphone",
+		}
+		if !sameReply(welcome, want) {
+			t.Fatalf("welcome = %v, want %v (jump must be omitted when relay omits jump)", welcome, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for welcome event")
+	}
+}
