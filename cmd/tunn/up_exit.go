@@ -105,12 +105,16 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 				}
 				roamCh, releaseRoam := netmon.Subscribe(ec.Conn.Context())
 				ec.StartAutoMigrate(ec.Conn.Context(), dial.ExitMigrateConfig{
-					RoamCh:          roamCh,
-					CloseOnRoamFail: true,
-					EnablePortHop:   env.Bool("TUNN_EXIT_PORT_HOP", true),
+					RoamCh:                  roamCh,
+					CloseOnRoamFail:         true,
+					EnablePortHop:           env.Bool("TUNN_EXIT_PORT_HOP", true),
+					CloseOnPortHopExhausted: true,
 					OnMigrated: func(probeRTT time.Duration) {
 						sess.SetPathKind(ec.PathKind)
 						fmt.Fprintf(logw, "tunn up: exit QUIC migrated in %s (%s)\n", probeRTT.Round(time.Millisecond), ec.PathKind)
+					},
+					OnPortHopExhausted: func(curRTT time.Duration, lossRate float64) {
+						fmt.Fprintf(logw, "tunn up: exit QUIC port-hop exhausted (rtt=%s loss=%.0f%%, closing for redial)\n", curRTT.Round(time.Millisecond), lossRate*100)
 					},
 					OnFailed: func(err error) {
 						fmt.Fprintf(logw, "tunn up: exit QUIC roam migrate failed (closing for redial): %v\n", err)

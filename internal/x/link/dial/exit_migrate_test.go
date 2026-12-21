@@ -876,3 +876,245 @@ func TestExitConnConcurrentCloseAndPortHopLifecycle(t *testing.T) {
 	}
 	pool.assertAllClosed(t)
 }
+
+func TestExitConnPortHopExhaustedClosesOnFinalHopFail(t *testing.T) {
+	t.Parallel()
+	// Both hop #1 and hop #2 are gate-rejected; with PortHopMaxHops=2 and
+	// CloseOnPortHopExhausted=true, hop #1 keeps the conn alive and hop #2
+	// fires OnPortHopExhausted and closes the ExitConn.
+	pool := &exitSockPool{}
+	ec, stopSrv := dialTrackedExitDirect(t, "exit-exhaust-fail-12", pool, 2*time.Second)
+	defer stopSrv()
+	defer ec.Close()
+
+	clk := &exitFakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	stats := &fakeExitStats{rtt: 400 * time.Millisecond, degrade: true}
+	gateCh := make(chan struct{}, 4)
+	type exhaustedEvent struct {
+		rtt      time.Duration
+		lossRate float64
+	}
+	exhaustedCh := make(chan exhaustedEvent, 2)
+
+	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+		EnablePortHop:           true,
+		PortHopInterval:         5 * time.Millisecond,
+		PortHopCooldown:         60 * time.Second,
+		PortHopMaxHops:          2,
+		CloseOnPortHopExhausted: true,
+		OnPortHopExhausted: func(curRTT time.Duration, lossRate float64) {
+			exhaustedCh <- exhaustedEvent{rtt: curRTT, lossRate: lossRate}
+		},
+		statsFn: stats.stats,
+		nowFn:   clk.Now,
+		portHopGateFn: func(curRTT, probeRTT time.Duration, lossRate float64) bool {
+			gateCh <- struct{}{}
+			return false
+		},
+	})
+
+	// Hop #1 rejected: connection must stay open and not exhaust yet.
+	select {
+	case <-gateCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for hop #1 gate evaluation")
+	}
+	ticksAfterHop1 := stats.ticks.Load()
+	eventually(t, 2*time.Second, "post-hop1 ticks", func() bool {
+		return stats.ticks.Load() >= ticksAfterHop1+3
+	})
+	if ec.Conn.Context().Err() != nil {
+		t.Fatalf("ExitConn closed prematurely after hop #1: %v", ec.Conn.Context().Err())
+	}
+	select {
+	case ev := <-exhaustedCh:
+		t.Fatalf("OnPortHopExhausted fired prematurely after hop #1: %+v", ev)
+	default:
+	}
+
+	// Advance past cooldown -> hop #2 rejected -> exhausted + closed.
+	clk.Advance(61 * time.Second)
+	select {
+	case <-gateCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for hop #2 gate evaluation")
+	}
+	select {
+	case ev := <-exhaustedCh:
+		if ev.rtt != 400*time.Millisecond || ev.lossRate < 0.49 {
+			t.Fatalf("OnPortHopExhausted = %+v, want rtt=400ms lossRate>=0.50", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnPortHopExhausted after final hop failure")
+	}
+	select {
+	case <-ec.Conn.Context().Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("ExitConn was not closed after final port-hop failure")
+	}
+	if err := ec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	pool.assertAllClosed(t)
+}
+
+func TestExitConnPortHopExhaustedClosesOnRecurringDegradeAfterMaxHops(t *testing.T) {
+	t.Parallel()
+	pool := &exitSockPool{}
+	ec, stopSrv := dialTrackedExitDirect(t, "exit-exhaust-recur-1", pool, 2*time.Second)
+	defer stopSrv()
+	defer ec.Close()
+
+	clk := &exitFakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	stats := &fakeExitStats{rtt: 380 * time.Millisecond, degrade: true}
+	hoppedCh := make(chan struct{}, 2)
+	exhaustedCh := make(chan time.Duration, 2)
+
+	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+		EnablePortHop:           true,
+		PortHopInterval:         5 * time.Millisecond,
+		PortHopCooldown:         60 * time.Second,
+		PortHopMaxHops:          1,
+		CloseOnPortHopExhausted: true,
+		OnPortHopped: func(probeRTT, _ time.Duration) {
+			hoppedCh <- struct{}{}
+		},
+		OnPortHopExhausted: func(curRTT time.Duration, _ float64) {
+			exhaustedCh <- curRTT
+		},
+		statsFn: stats.stats,
+		nowFn:   clk.Now,
+	})
+
+	// Hop #1 succeeds (consuming PortHopMaxHops=1).
+	select {
+	case <-hoppedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for hop #1 to succeed")
+	}
+
+	// While inside cooldown, recurring degradation must NOT prematurely close.
+	ticksAfterHop := stats.ticks.Load()
+	eventually(t, 2*time.Second, "cooldown ticks after successful hop", func() bool {
+		return stats.ticks.Load() >= ticksAfterHop+5
+	})
+	if ec.Conn.Context().Err() != nil {
+		t.Fatalf("ExitConn closed during port-hop cooldown: %v", ec.Conn.Context().Err())
+	}
+	select {
+	case rtt := <-exhaustedCh:
+		t.Fatalf("OnPortHopExhausted fired during cooldown (rtt=%v)", rtt)
+	default:
+	}
+
+	// Advance past cooldown -> confirmed degradation exhausts and closes.
+	clk.Advance(61 * time.Second)
+	select {
+	case rtt := <-exhaustedCh:
+		if rtt != 380*time.Millisecond {
+			t.Fatalf("OnPortHopExhausted rtt = %v, want 380ms", rtt)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnPortHopExhausted after cooldown")
+	}
+	select {
+	case <-ec.Conn.Context().Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("ExitConn was not closed on recurring degradation after PortHopMaxHops")
+	}
+	if err := ec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	pool.assertAllClosed(t)
+}
+
+func TestExitConnPortHopExhaustedClosesWhenRetiredCapReached(t *testing.T) {
+	t.Parallel()
+	pool := &exitSockPool{}
+	ec, stopSrv := dialTrackedExitDirect(t, "exit-exhaust-cap-123", pool, 2*time.Second)
+	defer stopSrv()
+	defer ec.Close()
+
+	// Fill retired transports to maxRetiredUDP so no new hop socket can be bound.
+	ec.trMu.Lock()
+	for len(ec.transports) < maxRetiredUDP {
+		ec.transports = append(ec.transports, exitTransport{})
+	}
+	ec.trMu.Unlock()
+
+	stats := &fakeExitStats{rtt: 420 * time.Millisecond, degrade: true}
+	exhaustedCh := make(chan float64, 2)
+
+	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+		EnablePortHop:           true,
+		PortHopInterval:         5 * time.Millisecond,
+		PortHopMaxHops:          5,
+		CloseOnPortHopExhausted: true,
+		OnPortHopExhausted: func(_ time.Duration, lossRate float64) {
+			exhaustedCh <- lossRate
+		},
+		statsFn: stats.stats,
+	})
+
+	select {
+	case lossRate := <-exhaustedCh:
+		if lossRate < 0.49 {
+			t.Fatalf("OnPortHopExhausted lossRate = %.2f, want >= 0.50", lossRate)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnPortHopExhausted when retiredCount >= maxRetiredUDP")
+	}
+	select {
+	case <-ec.Conn.Context().Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("ExitConn was not closed when retiredCount >= maxRetiredUDP")
+	}
+	if pool.count() != 1 {
+		t.Fatalf("sockets bound = %d, want 1 (no hop socket bound at retired cap)", pool.count())
+	}
+	if err := ec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	pool.assertAllClosed(t)
+}
+
+func TestExitConnPortHopExhaustedCallbackWithoutClose(t *testing.T) {
+	t.Parallel()
+	pool := &exitSockPool{}
+	ec, stopSrv := dialTrackedExitDirect(t, "exit-exhaust-noclose", pool, 2*time.Second)
+	defer stopSrv()
+	defer ec.Close()
+
+	stats := &fakeExitStats{rtt: 400 * time.Millisecond, degrade: true}
+	exhaustedCh := make(chan struct{}, 4)
+
+	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+		EnablePortHop:           true,
+		PortHopInterval:         5 * time.Millisecond,
+		PortHopCooldown:         time.Hour,
+		PortHopMaxHops:          1,
+		CloseOnPortHopExhausted: false,
+		OnPortHopExhausted: func(time.Duration, float64) {
+			exhaustedCh <- struct{}{}
+		},
+		statsFn: stats.stats,
+		portHopGateFn: func(time.Duration, time.Duration, float64) bool {
+			return false
+		},
+	})
+
+	select {
+	case <-exhaustedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnPortHopExhausted")
+	}
+	if ec.Conn.Context().Err() != nil {
+		t.Fatalf("ExitConn closed despite CloseOnPortHopExhausted=false: %v", ec.Conn.Context().Err())
+	}
+	assertQUICStreamEcho(t, ec.Conn, "still-open-when-close-disabled")
+
+	if err := ec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	pool.assertAllClosed(t)
+}

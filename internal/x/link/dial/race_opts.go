@@ -28,6 +28,11 @@ type raceOpts struct {
 	// skipPeerRelays, when non-empty, skips all named peer relay offers (active
 	// peer relay plus any recently degraded peer relays in cooldown).
 	skipPeerRelays map[string]bool
+	// skipDirectAddr, when valid, excludes direct candidates (static LAN,
+	// wanDirect, wanPunch, and dynamic prflx) matching this normalized remote
+	// AddrPort. Used when probing alternate direct candidates during direct
+	// path degradation so we do not re-dial the already-degraded remote.
+	skipDirectAddr netip.AddrPort
 	// deferRoute, set only by the resume redial (raceRedial), parks the settled
 	// winner's Config.OnRoute publication until the transport is actually
 	// attached: the redial's winner is only a candidate while the link is down,

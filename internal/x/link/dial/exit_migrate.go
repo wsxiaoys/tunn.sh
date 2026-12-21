@@ -55,8 +55,21 @@ type ExitMigrateConfig struct {
 	// CloseOnRoamFail, when true, closes the ExitConn immediately when a roam
 	// event finds the remote unreachable or the 1-RTT probe fails, so upper
 	// layers (such as exit.Client) lazily redial immediately instead of waiting
-	// for QUIC idle timeout. Never closes on port-hop failure or rejection.
+	// for QUIC idle timeout. Never closes on port-hop failure or rejection (see
+	// CloseOnPortHopExhausted).
 	CloseOnRoamFail bool
+
+	// CloseOnPortHopExhausted, when true, closes the ExitConn once source-port
+	// hop recovery is exhausted on confirmed degradation (final hop fails or is
+	// rejected, sustained degradation recurs after PortHopMaxHops post-cooldown,
+	// or retired UDP sockets reach maxRetiredUDP), so upper layers lazily redial
+	// immediately and can pick an alternate direct candidate or peer-relay.
+	CloseOnPortHopExhausted bool
+
+	// OnPortHopExhausted is invoked when source-port hop recovery is exhausted
+	// on confirmed degradation, before closing when CloseOnPortHopExhausted is
+	// true (and even when CloseOnPortHopExhausted is false). Optional.
+	OnPortHopExhausted func(curRTT time.Duration, lossRate float64)
 
 	// Timeout overrides the 1-RTT path probe deadline when > 0.
 	Timeout time.Duration
@@ -312,6 +325,7 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 			kind     migrateKind
 			probeRTT time.Duration
 			prevRTT  time.Duration
+			lossRate float64
 			ok       bool
 			err      error
 		}
@@ -341,6 +355,17 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 		}
 		defer cancelInFlight()
 
+		exhaustPortHop := func(curRTT time.Duration, lossRate float64) bool {
+			if cfg.OnPortHopExhausted != nil {
+				cfg.OnPortHopExhausted(curRTT, lossRate)
+			}
+			if cfg.CloseOnPortHopExhausted {
+				_ = e.closeCore()
+				return true
+			}
+			return false
+		}
+
 		for {
 			select {
 			case <-autoCtx.Done():
@@ -369,6 +394,11 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 						}
 					} else {
 						tracker.suspectWindows = 0
+						if portHops >= portHopMaxHops || e.retiredCount() >= maxRetiredUDP {
+							if exhaustPortHop(res.prevRTT, res.lossRate) {
+								return
+							}
+						}
 					}
 					continue
 				}
@@ -449,6 +479,9 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 					}
 				}(pctx, mySeq)
 			case <-hopTickCh:
+				if autoCtx.Err() != nil || e.Conn.Context().Err() != nil {
+					return
+				}
 				if inFlight {
 					continue
 				}
@@ -456,13 +489,21 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 				if !eval.trigger {
 					continue
 				}
-				if portHops >= portHopMaxHops {
+				if e.retiredCount() >= maxRetiredUDP {
+					tracker.suspectWindows = 0
+					if exhaustPortHop(eval.curRTT, eval.lossRate) {
+						return
+					}
 					continue
 				}
 				if !lastPortHopAt.IsZero() && nowFn().Sub(lastPortHopAt) < portHopCooldown {
 					continue
 				}
-				if e.retiredCount() >= maxRetiredUDP {
+				if portHops >= portHopMaxHops {
+					tracker.suspectWindows = 0
+					if exhaustPortHop(eval.curRTT, eval.lossRate) {
+						return
+					}
 					continue
 				}
 
@@ -483,6 +524,7 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 						kind:     migrateKindPortHop,
 						probeRTT: rtt,
 						prevRTT:  curRTT,
+						lossRate: lossRate,
 						ok:       migrated,
 						err:      err,
 					}:
