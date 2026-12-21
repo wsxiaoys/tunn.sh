@@ -153,7 +153,17 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	token := r.token
 	tlsx := r.tlsx
 
+	var skipDirect netip.AddrPort
+	if opts.skipDirectAddr.IsValid() {
+		skipDirect = netip.AddrPortFrom(opts.skipDirectAddr.Addr().Unmap(), opts.skipDirectAddr.Port())
+	}
+
 	dc := r.prepareDirectCandidates(ctx, p.cands, r.srflx, r.noHairpin.Load())
+	if skipDirect.IsValid() {
+		dc.LAN = filterSkipDirectAddr(dc.LAN, skipDirect)
+		dc.WANDirect = filterSkipDirectAddr(dc.WANDirect, skipDirect)
+		dc.WANPunch = filterSkipDirectAddr(dc.WANPunch, skipDirect)
+	}
 
 	// Keep watchPunch(token) active for the race (reusing any watcher already
 	// armed in learnPeerOpts so PunchPings arriving before the race starts are
@@ -194,6 +204,9 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	run.skipPeerRelays = opts.skipPeerRelays
 	run.lossyNotify = make(chan struct{}, 1)
 	launched := newLaunchedSet()
+	if skipDirect.IsValid() {
+		launched.mark(skipDirect)
+	}
 
 	for _, c := range launched.filter(orderCandidates(lan)) {
 		r.launchProbeOpts(raceCtx, c, "direct", ch, token, tlsx, lanDialTimeout, false, cnt, run)

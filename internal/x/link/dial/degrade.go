@@ -2,11 +2,14 @@ package dial
 
 import (
 	"context"
+	"net"
+	"net/netip"
 	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
 
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/resume"
 )
 
@@ -548,6 +551,12 @@ func (r *runner) handleDirectHealth(ctx context.Context, cl *resume.Client) dire
 	if r.directDegradeStale(gen, roamEpoch) {
 		return directHealthOK
 	}
+	if r.tryAltDirect(ctx, cl, info) {
+		return directHealthHopped
+	}
+	if r.directDegradeStale(gen, roamEpoch) {
+		return directHealthOK
+	}
 	if r.probeDowngrade(ctx, cl, info) {
 		return directHealthDowngraded
 	}
@@ -727,6 +736,192 @@ func (r *runner) tryPortHop(ctx context.Context, cl *resume.Client, info directD
 		return false
 	}
 	r.dbg("degrade: hopped direct to a fresh source port (probe=%s vs direct=%s loss=%v)", hopRTT, info.rtt, info.lossDegraded)
+	return true
+}
+
+func filterSkipDirectAddr(cands []link.Candidate, skip netip.AddrPort) []link.Candidate {
+	if !skip.IsValid() || len(cands) == 0 {
+		return cands
+	}
+	skip = netip.AddrPortFrom(skip.Addr().Unmap(), skip.Port())
+	out := make([]link.Candidate, 0, len(cands))
+	for _, c := range cands {
+		if ap, ok := candidateAddrPort(c); ok && ap == skip {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func (r *runner) currentDirectRemoteAddr() (netip.AddrPort, bool) {
+	var remote net.Addr
+	if r.directRemoteAddrFn != nil {
+		remote = r.directRemoteAddrFn()
+	} else if r.cfg.directRemoteAddrFn != nil {
+		remote = r.cfg.directRemoteAddrFn()
+	} else if qconn := r.currentDirectPipe().activeConn(); qconn != nil {
+		remote = qconn.RemoteAddr()
+	}
+	if remote == nil {
+		return netip.AddrPort{}, false
+	}
+	if ap, ok := udpAddrPort(remote); ok {
+		return ap, true
+	}
+	if ap, err := netip.ParseAddrPort(remote.String()); err == nil {
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
+	}
+	return netip.AddrPort{}, false
+}
+
+// tryAltDirect probes alternate direct candidates (different remote IP:port
+// from the currently degraded direct connection, e.g. IPv4 when IPv6 is
+// degraded) before falling back to peer-relay or central relay downgrade.
+func (r *runner) tryAltDirect(ctx context.Context, cl *resume.Client, info directDegradeInfo) bool {
+	if ctx.Err() != nil || r.currentTier() != pathDirect || !cl.Connected() || r.directDegradeStale(info.healthGen, info.roamEpoch) {
+		return false
+	}
+	skipAddr, ok := r.currentDirectRemoteAddr()
+	if !ok {
+		return false
+	}
+	curKind := r.currentRouteKind()
+	if curKind == "" {
+		curKind = "direct"
+	}
+	acceptDirect := func(w *winner) bool {
+		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+			return false
+		}
+		if w.handshakeLost > 0 {
+			return false
+		}
+		return shouldSwitch(
+			pathSnapshot{Tier: pathDirect, Kind: curKind, RTT: info.rtt, LossDeg: info.lossDegraded},
+			pathSnapshot{Tier: pathDirect, Kind: w.kind, RTT: w.rtt},
+			switchOpts{IgnoreDwell: true},
+		)
+	}
+	w := r.probeAltDirectGuarded(ctx, info.healthGen, info.roamEpoch, skipAddr, acceptDirect)
+	return r.trySwapAltDirect(ctx, cl, w, info, curKind)
+}
+
+func (r *runner) probeAltDirectGuarded(ctx context.Context, gen, roamEpoch uint64, skipAddr netip.AddrPort, acceptDirect func(*winner) bool) *winner {
+	if r.quicTransport() == nil && r.dialFn == nil {
+		return nil
+	}
+	pctx, cleanup := r.beginUpgradeProbe(ctx)
+	defer cleanup()
+	if r.detachAt.Load() != 0 {
+		return nil
+	}
+	r.raceMu.Lock()
+	defer r.raceMu.Unlock()
+	if pctx.Err() != nil || r.detachAt.Load() != 0 || r.currentTier() != pathDirect || r.directDegradeStale(gen, roamEpoch) {
+		return nil
+	}
+
+	r.token = newToken()
+	r.earlyW = nil
+	r.curRun.Store(nil)
+	defer r.clearPendingPunch()
+
+	var (
+		p   peer
+		err error
+	)
+	if r.cfg.learnPeer == nil && r.transport == nil {
+		if len(r.lastPeer.cands) == 0 {
+			return nil
+		}
+		p = r.lastPeer
+	} else {
+		lctx, lcancel := context.WithTimeout(pctx, r.upgradeWindow())
+		p, err = r.learnNoEarly(lctx)
+		lcancel()
+		if pctx.Err() != nil || r.directDegradeStale(gen, roamEpoch) {
+			return nil
+		}
+		if err != nil {
+			if len(r.lastPeer.cands) == 0 {
+				return nil
+			}
+			p = r.lastPeer
+		} else {
+			r.lastPeer = p
+		}
+	}
+
+	if len(filterSkipDirectAddr(p.cands, skipAddr)) == 0 {
+		return nil
+	}
+	if p.hostPub != nil {
+		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
+	}
+	rctx, cancel := context.WithTimeout(pctx, r.upgradeWindow())
+	defer cancel()
+	w, _, err := r.runRace(rctx, p, raceOpts{
+		allowRelay:     false,
+		allowPeerRelay: false,
+		acceptDirect:   acceptDirect,
+		skipDirectAddr: skipAddr,
+	})
+	if err != nil || w == nil {
+		return nil
+	}
+	return w
+}
+
+func (r *runner) trySwapAltDirect(ctx context.Context, cl *resume.Client, w *winner, info directDegradeInfo, curKind string) bool {
+	if w == nil {
+		return false
+	}
+	if ctx.Err() != nil || r.currentTier() != pathDirect || !cl.Connected() || r.directDegradeStale(info.healthGen, info.roamEpoch) {
+		_ = w.rw.Close()
+		return false
+	}
+	var (
+		qconn      *quic.Conn
+		lostBefore uint64
+	)
+	if qp, isQP := w.rw.(*quicPipe); isQP {
+		qconn = qp.activeConn()
+		if qconn != nil {
+			lostBefore = qconn.ConnectionStats().PacketsLost
+		}
+	}
+	var (
+		measuredRTT time.Duration
+		toPublish   *winner
+	)
+	candRTT, swapErr := cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
+		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+			return false
+		}
+		hasLoss := w.handshakeLost > 0 || (qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore)
+		if !shouldSwitch(
+			pathSnapshot{Tier: pathDirect, Kind: curKind, RTT: info.rtt, LossDeg: info.lossDegraded},
+			pathSnapshot{Tier: pathDirect, Kind: w.kind, RTT: reattachRTT, LossDeg: hasLoss},
+			switchOpts{IgnoreDwell: true},
+		) {
+			return false
+		}
+		measuredRTT = reattachRTT
+		return true
+	}, func() {
+		if measuredRTT > 0 {
+			w.rtt = measuredRTT
+		}
+		toPublish = r.pathCtrl.commitSwap(w, r.clockNow())
+		r.setActiveDirect(w)
+	})
+	if swapErr != nil {
+		r.dbg("degrade: alt-direct %s swap failed/rejected (cand=%s vs direct=%s): %v", w.kind, candRTT, info.rtt, swapErr)
+		return false
+	}
+	r.emitRoute(toPublish)
+	r.dbg("degrade: switched direct → alt %s (cand=%s vs direct=%s loss=%v)", w.kind, w.rtt, info.rtt, info.lossDegraded)
 	return true
 }
 
