@@ -584,6 +584,11 @@ func TestDialRelayHostAutoBlackholed22FallsBackAtHeadStart(t *testing.T) {
 func TestSSH443ProxyAutoHeadStart(t *testing.T) {
 	t.Setenv(dialSSH443URLEnv, "wss://tunn.sh:443")
 
+	const stubIdentity = "/keys/stub-resolved"
+	origResolve := resolveSSHIdentity
+	resolveSSHIdentity = func([]string, string, string) string { return stubIdentity }
+	t.Cleanup(func() { resolveSSHIdentity = origResolve })
+
 	// 1. Blackholed :22 (blocks until ctx.Done): falls back at ~250ms, well below 750ms.
 	t.Setenv(dialSSH443Env, "auto")
 	probeCanceled := make(chan struct{}, 1)
@@ -600,6 +605,9 @@ func TestSSH443ProxyAutoHeadStart(t *testing.T) {
 	elapsed := time.Since(start)
 	if !ok || !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "wss://tunn.sh:443") {
 		t.Fatalf("blackholed :22 ssh443Proxy = %q, %v; want :443 ProxyCommand", pc, ok)
+	}
+	if !strings.Contains(pc, stubIdentity) {
+		t.Fatalf("blackholed :22 ssh443Proxy = %q, want resolved identity %q", pc, stubIdentity)
 	}
 	if elapsed < 200*time.Millisecond || elapsed > 700*time.Millisecond {
 		t.Fatalf("blackholed :22 elapsed = %v, want ~%v (comfortably below %v)", elapsed, ssh443.SSH443AutoHeadStart, ssh443ProbeTimeout)

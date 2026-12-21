@@ -121,7 +121,7 @@ func TestGeneveControlCodecs(t *testing.T) {
 		t.Fatalf("DecodeGeneveBindReq = (%q, %v); want (%q, true)", gotTok, ok, tok)
 	}
 	if EncodeGeneveBindReq(0, tok) != nil || EncodeGeneveBindReq(vni, "") != nil ||
-		EncodeGeneveBindReq(vni, strings.Repeat("a", MaxDirectSNIToken+1)) != nil {
+		EncodeGeneveBindReq(vni, strings.Repeat("a", GeneveMaxTokenLen+1)) != nil {
 		t.Error("EncodeGeneveBindReq accepted invalid input")
 	}
 	if _, ok := DecodeGeneveBindReq([]byte{GeneveBindReq, 4, 'a', 'b'}); ok {
@@ -168,5 +168,35 @@ func TestGeneveControlCodecs(t *testing.T) {
 	}
 	if IsGeneveBindAck([]byte{GeneveBindAck, 0x00}) || IsGeneveBindAck([]byte{GeneveBindReq}) {
 		t.Error("IsGeneveBindAck accepted invalid payload")
+	}
+}
+
+func TestGeneveBindReqLongTokens(t *testing.T) {
+	t.Parallel()
+	const vni = uint32(0x123456)
+
+	for _, n := range []int{MaxDirectSNIToken, 108, GeneveMaxTokenLen} {
+		tok := strings.Repeat("A", n)
+		req := EncodeGeneveBindReq(vni, tok)
+		if req == nil {
+			t.Fatalf("EncodeGeneveBindReq(len=%d) returned nil", n)
+		}
+		if len(req) != GeneveHeaderLen+2+n {
+			t.Fatalf("len(BindReq(len=%d)) = %d; want %d", n, len(req), GeneveHeaderLen+2+n)
+		}
+		got, ok := DecodeGeneveBindReq(req[GeneveHeaderLen:])
+		if !ok || got != tok {
+			t.Fatalf("DecodeGeneveBindReq(len=%d) = (len=%d, %v); want exact match", n, len(got), ok)
+		}
+	}
+
+	if got := EncodeGeneveBindReq(vni, strings.Repeat("A", GeneveMaxTokenLen+1)); got != nil {
+		t.Fatalf("EncodeGeneveBindReq(len=%d) = non-nil; want nil", GeneveMaxTokenLen+1)
+	}
+	// A 256-byte token cannot be represented in the 1-byte length field;
+	// verify a payload claiming 255 bytes with 256 trailing bytes is rejected.
+	overlong := append([]byte{GeneveBindReq, 255}, bytes.Repeat([]byte{'A'}, 256)...)
+	if _, ok := DecodeGeneveBindReq(overlong); ok {
+		t.Fatal("DecodeGeneveBindReq accepted 256-byte token payload")
 	}
 }

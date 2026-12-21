@@ -295,6 +295,42 @@ func (d *redisDirectory) holder(key string) (nodeLease, bool) {
 	return l, true
 }
 
+// registration returns the latest known registration epoch for key in roomID,
+// considering this edge's held node, its presence view, and the Redis lease.
+// When the presence view is live and holds a shows-qualifying entry for key,
+// it is trusted without a Redis GET (matching presenceHolder); otherwise it
+// falls back to leaseOf. Remote entries are counted only when they belong to
+// roomID and pass shows (another edge with an inter-edge address, on an edge
+// that has one too), so a stale lease naming this edge never counts as a live
+// registration.
+func (d *redisDirectory) registration(roomID, key string) (string, bool) {
+	var best epoch
+	liveHit := false
+	d.mu.Lock()
+	if h, ok := d.held[key]; ok && h.n.Room == roomID && h.epoch > best {
+		best = h.epoch
+	}
+	if l, ok := d.presence[key]; ok && d.shows(l) {
+		if l.Room == roomID && l.Epoch > best {
+			best = l.Epoch
+		}
+		if d.live {
+			liveHit = true
+		}
+	}
+	d.mu.Unlock()
+
+	if !liveHit {
+		if l, ok, err := d.leaseOf(key); err == nil && ok && l.Room == roomID && d.shows(l) && l.Epoch > best {
+			best = l.Epoch
+		}
+	}
+	if best == "" {
+		return "", false
+	}
+	return string(best), true
+}
+
 // presenceHolder returns node key's lease from the live presence view, with
 // no Redis round trip, when it names another edge with an inter-edge
 // address. It reports false when the view is not live or does not hold the

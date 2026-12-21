@@ -30,7 +30,7 @@ func (r *runner) signalPeerRelay(ctx context.Context, out chan<- peerRelayResp, 
 		out <- peerRelayResp{err: errors.New("no relay transport")}
 		return
 	}
-	req := link.RelayReq{Version: 1, Candidates: cands}
+	req := link.RelayReq{Version: 1, Candidates: cands, RelayTokenMax: link.GeneveMaxTokenLen, Exit: r.exitMode}
 	resp, err := r.transport.Relay(ctx, req)
 	out <- peerRelayResp{resp: resp, err: err}
 }
@@ -74,6 +74,19 @@ func (r *runner) resolvePeerRelay(ctx context.Context, prCh <-chan peerRelayResp
 			return nil, time.Time{}, false
 		}
 		offers = pr.resp.Relays
+		if r.exitMode {
+			filtered := make([]link.RelayOffer, 0, len(offers))
+			for _, off := range offers {
+				if off.External {
+					filtered = append(filtered, off)
+				}
+			}
+			offers = filtered
+			if len(offers) == 0 {
+				r.dbg("peer-relay: no external relay offered for exit")
+				return nil, time.Time{}, false
+			}
+		}
 		if len(offers) > maxPeerRelays {
 			offers = offers[:maxPeerRelays]
 		}
@@ -92,6 +105,10 @@ func (r *runner) resolvePeerRelay(ctx context.Context, prCh <-chan peerRelayResp
 func (r *runner) dialPeerRelays(ctx context.Context, offers []link.RelayOffer, ch chan<- *winner, cnt *counter, run *raceRun) int {
 	launched := 0
 	for _, off := range offers {
+		if r.exitMode && !off.External {
+			r.dbg("peer-relay: skipping non-external relay %s in exit mode", off.Name)
+			continue
+		}
 		if run != nil && run.skipPeerRelay != "" && off.Name == run.skipPeerRelay {
 			r.dbg("peer-relay: skipping active relay %s", off.Name)
 			continue
@@ -127,14 +144,23 @@ func (r *runner) holdPeerRelay(ctx context.Context, deadline time.Time) {
 // by lanDialTimeout, and a blind srflx dial that cannot plausibly land is
 // skipped (see peerRelayTargetTimeout) so an unreachable relay fails fast.
 func (r *runner) launchPeerRelay(ctx context.Context, off link.RelayOffer, ch chan<- *winner, cnt *counter, run *raceRun) {
+	if r.exitMode && !off.External {
+		r.dbg("peer-relay %s: skipping non-external offer in exit mode", off.Name)
+		return
+	}
 	pub, err := parseHostKey(off.TargetHostKey)
 	if err != nil || off.VNI == 0 || off.VNI > link.GeneveMaxVNI || off.Token == "" || off.PunchToken == "" {
 		r.dbg("peer-relay %s: bad offer: %v", off.Name, err)
 		return
 	}
 	r.dbg("peer-relay: dialing %s (vni=%d, %d candidate(s))", off.Name, off.VNI, len(off.Candidates))
-	cache := r.ticketCacheFor(pub)
-	tlsx := pinTLSDirectCached(pub, off.PunchToken, r.directFlags(), cache)
+	var tlsx *tls.Config
+	if r.exitMode {
+		tlsx = pinTLSExit(pub, off.PunchToken)
+	} else {
+		cache := r.ticketCacheFor(pub)
+		tlsx = pinTLSDirectCached(pub, off.PunchToken, r.directFlags(), cache)
+	}
 	// Keep allow0RTT=false during runRace (matching all other unverified
 	// candidates): bindGeneve only proves A ↔ R reachability, not R ↔ B. Using
 	// DialEarly here would return before any packet arrives from B, letting a
@@ -219,6 +245,9 @@ func (r *runner) dialPeerRelayWinner(ctx context.Context, relayName string, c li
 	}
 	if onConn != nil {
 		onConn(qconn)
+	}
+	if r.exitMode {
+		return &winner{kind: "peer-relay", relayName: relayName, qconn: qconn}, nil
 	}
 	qc := qconn
 	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)

@@ -36,19 +36,13 @@ func sessionNewline(sess ssh.Session) string {
 	return "\n"
 }
 
-// checkSkillsAccess enforces room membership and rejects paired apps for the
-// skills@ SFTP/SCP/session surface. Room device keys (KindSSH) and node keys
-// (KindNode) are allowed.
+// checkSkillsAccess enforces room membership for the skills@ SFTP/SCP/session
+// surface. All room members — device keys (KindSSH), paired app keys (KindApp),
+// and node keys (KindNode) — are allowed.
 func (s *Server) checkSkillsAccess(sess ssh.Session, res store.LookupResult, ok bool) bool {
 	nl := sessionNewline(sess)
 	if !ok {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)%s", nl)
-		_ = sess.Exit(1)
-		return false
-	}
-	if res.IsApp() {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s); it may not access %s (an app is access-only: it may run info, signal, diag, push, and ssh -J to a node)%s",
-			res.Name(), s.skillsTarget(), nl)
 		_ = sess.Exit(1)
 		return false
 	}

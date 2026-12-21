@@ -965,6 +965,93 @@ func TestRedialRebindsUDPAndRetiresStaleRelayPool(t *testing.T) {
 	}
 }
 
+// TestRedialWithReasonRetireStalePoolPolicy verifies that redialWithReason:
+//  1. Skips RetireStalePool when dropErr is resume.ErrSessionTableFull (direct
+//     or wrapped), since the relay/signal path is healthy.
+//  2. Still calls RetireStalePool on a normal transport drop or nil dropErr.
+//  3. Logs the failure reason in the debug log line when dropErr is non-nil.
+func TestRedialWithReasonRetireStalePoolPolicy(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		dropErr     error
+		wantRetire  int
+		wantLogPart string
+	}{
+		{
+			name:        "session table full",
+			dropErr:     resume.ErrSessionTableFull,
+			wantRetire:  0,
+			wantLogPart: "resume: transport dropped (resume: server session table full); reconnecting",
+		},
+		{
+			name:        "wrapped session table full",
+			dropErr:     fmt.Errorf("open rejected: %w", resume.ErrSessionTableFull),
+			wantRetire:  0,
+			wantLogPart: "resume: transport dropped (open rejected: resume: server session table full); reconnecting",
+		},
+		{
+			name:        "normal transport drop",
+			dropErr:     errors.New("read: EOF"),
+			wantRetire:  1,
+			wantLogPart: "resume: transport dropped (read: EOF); reconnecting",
+		},
+		{
+			name:        "nil drop reason",
+			dropErr:     nil,
+			wantRetire:  1,
+			wantLogPart: "resume: transport dropped; reconnecting",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tr := &retireStaleStubTransport{}
+			var buf bytes.Buffer
+			c1, c2 := net.Pipe()
+			defer c1.Close()
+			defer c2.Close()
+
+			var r *runner
+			r = &runner{
+				cfg: Config{
+					Log:          &buf,
+					Debug:        true,
+					startRelayFn: func(context.Context, chan<- *winner) {},
+					learnPeer: func(ctx context.Context) (peer, error) {
+						r.earlyW = &winner{
+							kind: "direct",
+							rw:   pipeDuplexResume{c1},
+							rtt:  8 * time.Millisecond,
+						}
+						return peer{resume: true}, nil
+					},
+				},
+				transport:   tr,
+				upgradeKick: make(chan struct{}, 1),
+			}
+
+			conn, err := r.redialWithReason(context.Background(), tc.dropErr)
+			if err != nil {
+				t.Fatalf("redialWithReason(%v): %v", tc.dropErr, err)
+			}
+			defer conn.Close()
+
+			tr.mu.Lock()
+			gotRetire := len(tr.cutoffs)
+			tr.mu.Unlock()
+			if gotRetire != tc.wantRetire {
+				t.Fatalf("RetireStalePool calls = %d, want %d", gotRetire, tc.wantRetire)
+			}
+			if !strings.Contains(buf.String(), tc.wantLogPart) {
+				t.Fatalf("debug log = %q, want substring %q", buf.String(), tc.wantLogPart)
+			}
+		})
+	}
+}
+
 type gatedRelayCall struct {
 	entered chan struct{}
 	release chan struct{}

@@ -6,17 +6,34 @@ import Security
 /// Bridges Flutter's Pigeon `TunnVpnHostApi` / `TunnVpnFlutterApi` contract to
 /// iOS `NETunnelProviderManager`.
 final class TunnVpnBridge: NSObject, TunnVpnHostApi {
+  private let managerStore: TunnVpnManagerStore
+  private let writeKeyPEM: (String, String) -> OSStatus
+  private let onStateChangedOverride: ((BridgeVpnSnapshot) -> Void)?
+
   private var flutterApi: TunnVpnFlutterApi?
   private var statusObserver: NSObjectProtocol?
 
-  private var activeManager: NETunnelProviderManager?
-  private var lastExitNode: String?
-  private var lastExitStatus: String = ""
-  private var lastRoutePolicy: String = ""
-  private var lastError: String?
-  private var stopRequested: Bool = false
-  private var statusGeneration: UInt64 = 0
-  private var commandGeneration: UInt64 = 0
+  private var activeManager: TunnVpnManagerHandle?
+  private var state = TunnVpnBridgeState()
+
+  override convenience init() {
+    self.init(
+      managerStore: SystemVpnManagerStore(),
+      writeKeyPEM: TunnVpnKeychainStore.writeKeyPEM,
+      onStateChanged: nil
+    )
+  }
+
+  init(
+    managerStore: TunnVpnManagerStore,
+    writeKeyPEM: @escaping (String, String) -> OSStatus = TunnVpnKeychainStore.writeKeyPEM,
+    onStateChanged: ((BridgeVpnSnapshot) -> Void)? = nil
+  ) {
+    self.managerStore = managerStore
+    self.writeKeyPEM = writeKeyPEM
+    self.onStateChangedOverride = onStateChanged
+    super.init()
+  }
 
   deinit {
     stopObservingStatus()
@@ -30,7 +47,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     TunnVpnHostApiSetup.setUp(binaryMessenger: messenger, api: self)
     flutterApi = TunnVpnFlutterApi(binaryMessenger: messenger)
     startObservingStatus()
-    loadManager { [weak self] manager, _ in
+    managerStore.loadManager { [weak self] manager, _ in
       guard let self = self else { return }
       self.activeManager = manager
     }
@@ -41,7 +58,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
   @MainActor
   func getState() async throws -> BridgeVpnSnapshot {
     await withCheckedContinuation { continuation in
-      loadManager { [weak self] manager, _ in
+      managerStore.loadManager { [weak self] manager, _ in
         guard let self = self else {
           continuation.resume(
             returning: BridgeVpnSnapshot(
@@ -63,20 +80,15 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
           )
           return
         }
-        let status = manager.connection.status
+        let status = manager.session.status
         self.reconcileStateForGetState(status: status, profileInstalled: true)
-        if status == .connected, let session = manager.connection as? NETunnelProviderSession {
+        if status == .connected, manager.session.canSendProviderMessages {
           self.sendIpc(
-            session: session,
+            session: manager.session,
             request: TunnVpnIpcRequest(cmd: .status)
           ) { response in
-            if let response = response, response.ok {
-              if let rawNode = response.node {
-                let trimmed = rawNode.trimmingCharacters(in: .whitespacesAndNewlines)
-                self.lastExitNode = trimmed.isEmpty ? nil : trimmed
-              }
-              self.lastExitStatus = response.status ?? self.lastExitStatus
-              self.lastRoutePolicy = response.policy ?? self.lastRoutePolicy
+            if let response = response {
+              self.state.applyStatusIpcResponse(response)
             }
             continuation.resume(
               returning: self.snapshot(status: status, profileInstalled: true)
@@ -91,51 +103,14 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     }
   }
 
-  /// Updates cached bridge state (`lastError`, `lastExitNode`, `lastExitStatus`,
-  /// `stopRequested`) to reflect an observed `NEVPNStatus` during `getState` or
-  /// status notification handling.
-  ///
-  /// Consumes `TunnVpnShared.readLastError()` once (clearing the shared file)
-  /// when disconnected without a pending stop, and clears stale errors when the
-  /// tunnel is active or no profile is installed.
   func reconcileStateForGetState(status: NEVPNStatus, profileInstalled: Bool) {
-    guard profileInstalled else {
-      stopRequested = false
-      lastError = nil
-      lastExitNode = nil
-      lastExitStatus = ""
-      TunnVpnShared.clearLastError()
-      return
-    }
-    switch status {
-    case .connected:
-      stopRequested = false
-      lastError = nil
-      TunnVpnShared.clearLastError()
-    case .connecting, .reasserting:
-      lastError = nil
-    case .disconnected, .invalid:
-      lastExitNode = nil
-      lastExitStatus = ""
-      if stopRequested {
-        stopRequested = false
-        lastError = nil
-        TunnVpnShared.clearLastError()
-      } else if let sharedErr = TunnVpnShared.readLastError() {
-        lastError = sharedErr
-        TunnVpnShared.clearLastError()
-      }
-    case .disconnecting:
-      break
-    @unknown default:
-      break
-    }
+    state.reconcile(status: status, profileInstalled: profileInstalled)
   }
 
   @MainActor
   func installProfile() async throws -> BridgeVpnInstallResult {
     try await withCheckedThrowingContinuation { continuation in
-      loadManager { [weak self] existing, loadError in
+      managerStore.loadManager { [weak self] existing, loadError in
         guard let self = self else {
           continuation.resume(returning: .unavailable)
           return
@@ -156,14 +131,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
           return
         }
 
-        let manager = NETunnelProviderManager()
-        manager.localizedDescription = TunnVpnShared.profileLocalizedDescription
-        let proto = NETunnelProviderProtocol()
-        proto.providerBundleIdentifier = TunnVpnShared.providerBundleIdentifier
-        proto.serverAddress = TunnVpnShared.tunnelServerAddress
-        manager.protocolConfiguration = proto
-        manager.isEnabled = true
-
+        let manager = self.managerStore.makeNewManager()
         manager.saveToPreferences { saveError in
           DispatchQueue.main.async {
             if let saveError = saveError as NSError? {
@@ -218,18 +186,16 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     let exitNode = config.exitNode
     let routePolicy = config.routePolicy
     let upstreamDNS = config.upstreamDns
-    let nodesJSON = Self.encodeNodesJSON(config.nodes)
+    let nodesJSON = TunnVpnBridgeState.encodeNodesJSON(config.nodes)
     let rewriteHosts = config.rewriteHosts
 
     guard !keyPEM.isEmpty else {
       throw VpnBridgeError(code: "bad_args", message: "Missing VPN SSH key.", details: nil)
     }
 
-    statusGeneration &+= 1
-    commandGeneration &+= 1
-    let cmdGen = commandGeneration
-    stopRequested = false
-    lastError = nil
+    let cmdGen = state.beginCommand()
+    state.stopRequested = false
+    state.lastError = nil
     TunnVpnShared.clearLastError()
 
     let launchID = UUID().uuidString
@@ -246,7 +212,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     )
 
     return try await withCheckedThrowingContinuation { continuation in
-      loadManager { [weak self] manager, loadError in
+      managerStore.loadManager { [weak self] manager, loadError in
         guard let self = self else {
           continuation.resume(
             throwing: VpnBridgeError(
@@ -257,10 +223,10 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
           )
           return
         }
-        guard self.commandGeneration == cmdGen else {
+        guard self.state.commandGeneration == cmdGen else {
           continuation.resume(
             returning: self.snapshot(
-              status: manager?.connection.status ?? .invalid,
+              status: manager?.session.status ?? .invalid,
               profileInstalled: manager != nil
             )
           )
@@ -287,7 +253,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
           return
         }
 
-        let keyStatus = TunnVpnKeychainStore.writeKeyPEM(keyPEM, launchID: launchID)
+        let keyStatus = self.writeKeyPEM(keyPEM, launchID)
         guard keyStatus == errSecSuccess else {
           TunnVpnShared.clearStartState(matchingLaunchID: launchID)
           continuation.resume(
@@ -315,24 +281,24 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
         }
 
         self.activeManager = manager
-        self.lastExitNode = exitNode.isEmpty ? nil : exitNode
-        self.lastRoutePolicy = routePolicy
-        self.lastExitStatus = ""
+        self.state.lastExitNode = exitNode.isEmpty ? nil : exitNode
+        self.state.lastRoutePolicy = routePolicy
+        self.state.lastExitStatus = ""
 
         let startTunnel = {
-          guard self.commandGeneration == cmdGen else {
+          guard self.state.commandGeneration == cmdGen else {
             TunnVpnShared.clearStartState(matchingLaunchID: launchID)
             continuation.resume(
-              returning: self.snapshot(status: manager.connection.status, profileInstalled: true)
+              returning: self.snapshot(status: manager.session.status, profileInstalled: true)
             )
             return
           }
           do {
-            try manager.connection.startVPNTunnel(options: [
+            try manager.session.startVPNTunnel(options: [
               "exitNode": exitNode as NSObject,
             ])
             continuation.resume(
-              returning: self.snapshot(status: manager.connection.status, profileInstalled: true)
+              returning: self.snapshot(status: manager.session.status, profileInstalled: true)
             )
           } catch {
             TunnVpnShared.clearStartState(matchingLaunchID: launchID)
@@ -350,10 +316,10 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
           manager.isEnabled = true
           manager.saveToPreferences { saveError in
             DispatchQueue.main.async {
-              guard self.commandGeneration == cmdGen else {
+              guard self.state.commandGeneration == cmdGen else {
                 TunnVpnShared.clearStartState(matchingLaunchID: launchID)
                 continuation.resume(
-                  returning: self.snapshot(status: manager.connection.status, profileInstalled: true)
+                  returning: self.snapshot(status: manager.session.status, profileInstalled: true)
                 )
                 return
               }
@@ -370,10 +336,10 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
               }
               manager.loadFromPreferences { reloadError in
                 DispatchQueue.main.async {
-                  guard self.commandGeneration == cmdGen else {
+                  guard self.state.commandGeneration == cmdGen else {
                     TunnVpnShared.clearStartState(matchingLaunchID: launchID)
                     continuation.resume(
-                      returning: self.snapshot(status: manager.connection.status, profileInstalled: true)
+                      returning: self.snapshot(status: manager.session.status, profileInstalled: true)
                     )
                     return
                   }
@@ -402,32 +368,30 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
 
   @MainActor
   func stop() async throws {
-    statusGeneration &+= 1
-    commandGeneration &+= 1
-    let cmdGen = commandGeneration
-    stopRequested = true
-    lastError = nil
+    let cmdGen = state.beginCommand()
+    state.stopRequested = true
+    state.lastError = nil
     TunnVpnShared.clearLastError()
     TunnVpnShared.clearAllStartState()
 
     await withCheckedContinuation { continuation in
-      loadManager { [weak self] manager, _ in
+      managerStore.loadManager { [weak self] manager, _ in
         guard let self = self else {
           continuation.resume()
           return
         }
-        guard self.commandGeneration == cmdGen else {
+        guard self.state.commandGeneration == cmdGen else {
           continuation.resume()
           return
         }
         self.activeManager = manager
-        self.lastExitNode = nil
-        self.lastExitStatus = ""
-        let status = manager?.connection.status ?? .invalid
+        self.state.lastExitNode = nil
+        self.state.lastExitStatus = ""
+        let status = manager?.session.status ?? .invalid
         if status == .disconnected || status == .invalid {
-          self.stopRequested = false
+          self.state.stopRequested = false
         } else {
-          manager?.connection.stopVPNTunnel()
+          manager?.session.stopVPNTunnel()
         }
         continuation.resume()
       }
@@ -436,7 +400,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
 
   @MainActor
   func updateNodes(nodes: [BridgeVpnNode]) async throws {
-    let nodesJSON = Self.encodeNodesJSON(nodes)
+    let nodesJSON = TunnVpnBridgeState.encodeNodesJSON(nodes)
     let session = try await activeSession()
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
       self.sendIpc(
@@ -496,12 +460,10 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
           )
           return
         }
-        let rawNode = (response.node ?? nodeName).trimmingCharacters(in: .whitespacesAndNewlines)
-        self.lastExitNode = rawNode.isEmpty ? nil : rawNode
-        self.lastExitStatus = response.status ?? ""
+        self.state.applySetExitResponse(response, requestedNode: nodeName)
         continuation.resume(
           returning: self.snapshot(
-            status: self.activeManager?.connection.status ?? .connected,
+            status: self.activeManager?.session.status ?? .connected,
             profileInstalled: true
           )
         )
@@ -511,7 +473,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
 
   @MainActor
   func setRoutePolicy(policy: String) async throws {
-    lastRoutePolicy = policy
+    state.lastRoutePolicy = policy
     let session = try await activeSession()
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
       self.sendIpc(
@@ -535,7 +497,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
 
   @MainActor
   func setRewriteHosts(origins: [String]) async throws {
-    let originsJSON = Self.encodeStringArrayJSON(origins)
+    let originsJSON = TunnVpnBridgeState.encodeStringArrayJSON(origins)
     let session = try await activeSession()
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
       self.sendIpc(
@@ -577,15 +539,11 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
       sendBestEffortIpc({ TunnVpnIpcRequest(cmd: .clearDebugLog) }) { clearedByExtension in
         if !clearedByExtension {
-          Self.removeTunnelDebugLogFiles()
+          TunnVpnShared.removeAllDebugLogFiles()
         }
         continuation.resume()
       }
     }
-  }
-
-  private static func isTunnelProcessActive(_ status: NEVPNStatus) -> Bool {
-    status == .connected || status == .connecting || status == .reasserting
   }
 
   @MainActor
@@ -594,26 +552,26 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     completion: @escaping (Bool) -> Void
   ) {
     if let manager = activeManager,
-       let session = manager.connection as? NETunnelProviderSession,
-       Self.isTunnelProcessActive(manager.connection.status)
+       manager.session.canSendProviderMessages,
+       TunnVpnBridgeState.isTunnelProcessActive(manager.session.status)
     {
-      sendIpc(session: session, request: makeRequest()) { response in
+      sendIpc(session: manager.session, request: makeRequest()) { response in
         completion(response?.ok == true)
       }
       return
     }
     if activeManager == nil {
-      loadManager { [weak self] manager, _ in
+      managerStore.loadManager { [weak self] manager, _ in
         guard let self = self else {
           completion(false)
           return
         }
         self.activeManager = manager
         if let manager = manager,
-           let session = manager.connection as? NETunnelProviderSession,
-           Self.isTunnelProcessActive(manager.connection.status)
+           manager.session.canSendProviderMessages,
+           TunnVpnBridgeState.isTunnelProcessActive(manager.session.status)
         {
-          self.sendIpc(session: session, request: makeRequest()) { response in
+          self.sendIpc(session: manager.session, request: makeRequest()) { response in
             completion(response?.ok == true)
           }
           return
@@ -625,44 +583,18 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     completion(false)
   }
 
-  private static func removeTunnelDebugLogFiles() {
-    TunnVpnShared.removeAllDebugLogFiles()
-  }
-
-  // MARK: - NETunnelProviderManager helpers
-
-  private func loadManager(
-    completion: @escaping (NETunnelProviderManager?, Error?) -> Void
-  ) {
-    NETunnelProviderManager.loadAllFromPreferences { managers, error in
-      if let error = error {
-        DispatchQueue.main.async {
-          completion(nil, error)
-        }
-        return
-      }
-      let expectedBundleID = TunnVpnShared.providerBundleIdentifier
-      let match = managers?.first { manager in
-        guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else {
-          return false
-        }
-        return proto.providerBundleIdentifier == expectedBundleID
-      }
-      DispatchQueue.main.async {
-        completion(match, nil)
-      }
-    }
-  }
+  // MARK: - Session & IPC helpers
 
   @MainActor
-  private func activeSession() async throws -> NETunnelProviderSession {
-    if let session = activeManager?.connection as? NETunnelProviderSession,
-       activeManager?.connection.status == .connected || activeManager?.connection.status == .connecting
+  private func activeSession() async throws -> TunnVpnManagerSession {
+    if let manager = activeManager,
+       manager.session.canSendProviderMessages,
+       manager.session.status == .connected || manager.session.status == .connecting
     {
-      return session
+      return manager.session
     }
     return try await withCheckedThrowingContinuation { continuation in
-      loadManager { [weak self] manager, _ in
+      managerStore.loadManager { [weak self] manager, _ in
         guard let self = self else {
           continuation.resume(
             throwing: VpnBridgeError(
@@ -675,8 +607,8 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
         }
         self.activeManager = manager
         guard let manager = manager,
-              let session = manager.connection as? NETunnelProviderSession,
-              manager.connection.status == .connected || manager.connection.status == .connecting
+              manager.session.canSendProviderMessages,
+              manager.session.status == .connected || manager.session.status == .connecting
         else {
           continuation.resume(
             throwing: VpnBridgeError(
@@ -687,13 +619,13 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
           )
           return
         }
-        continuation.resume(returning: session)
+        continuation.resume(returning: manager.session)
       }
     }
   }
 
   private func sendIpc(
-    session: NETunnelProviderSession,
+    session: TunnVpnManagerSession,
     request: TunnVpnIpcRequest,
     completion: @escaping (TunnVpnIpcResponse?) -> Void
   ) {
@@ -729,106 +661,74 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     ) { [weak self] notification in
       guard let self = self else { return }
       if let connection = notification.object as? NEVPNConnection {
-        if let active = self.activeManager?.connection, active !== connection {
+        if let active = self.activeManager, !active.matches(connection: connection) {
           return
         }
-        self.statusGeneration &+= 1
-        let gen = self.statusGeneration
-        if connection.status == .connecting || connection.status == .reasserting {
-          // Do not clear stopRequested here: a queued .connecting notification
-          // from before stop() must not erase an explicit stop request
-          // before the resulting .disconnected arrives.
-          self.lastError = nil
-          self.pushSnapshot(
-            self.snapshot(
-              status: connection.status,
-              profileInstalled: self.activeManager != nil
-            )
-          )
-          return
-        }
-        if connection.status == .connected {
-          self.stopRequested = false
-          self.lastError = nil
-          TunnVpnShared.clearLastError()
-          self.pushSnapshot(
-            self.snapshot(
-              status: connection.status,
-              profileInstalled: self.activeManager != nil
-            )
-          )
-          return
-        }
-        if connection.status == .disconnected || connection.status == .invalid {
-          self.lastExitNode = nil
-          self.lastExitStatus = ""
-          if self.stopRequested {
-            self.stopRequested = false
-            self.lastError = nil
-            TunnVpnShared.clearLastError()
-            self.pushSnapshot(
-              self.snapshot(
-                status: connection.status,
-                profileInstalled: self.activeManager != nil
-              )
-            )
-            return
-          }
-          if let sharedErr = TunnVpnShared.readLastError() {
-            self.lastError = sharedErr
-            TunnVpnShared.clearLastError()
-            self.pushSnapshot(
-              self.snapshot(
-                status: connection.status,
-                profileInstalled: self.activeManager != nil
-              )
-            )
-            return
-          }
-          if #available(iOS 16.0, *) {
-            connection.fetchLastDisconnectError { [weak self] err in
-              DispatchQueue.main.async {
-                guard let self = self else { return }
-                guard self.statusGeneration == gen,
-                      !self.stopRequested,
-                      connection.status == .disconnected || connection.status == .invalid
-                else {
-                  return
-                }
-                if let err = err {
-                  let desc = err.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-                  if !desc.isEmpty {
-                    self.lastError = desc
-                  }
-                }
-                self.pushSnapshot(
-                  self.snapshot(
-                    status: connection.status,
-                    profileInstalled: self.activeManager != nil
-                  )
-                )
-              }
-            }
-            return
-          }
-          self.pushSnapshot(
-            self.snapshot(
-              status: connection.status,
-              profileInstalled: self.activeManager != nil
-            )
-          )
-          return
-        }
-        self.pushSnapshot(
-          self.snapshot(
-            status: connection.status,
-            profileInstalled: self.activeManager != nil
-          )
-        )
+        let session = self.activeManager?.session ?? SystemVpnManagerSession(connection: connection)
+        self.handleStatusChange(session: session, profileInstalled: self.activeManager != nil)
         return
       }
       self.emitCurrentState()
     }
+  }
+
+  func handleStatusChange(session: TunnVpnManagerSession, profileInstalled: Bool) {
+    let gen = state.nextStatusGeneration()
+    let status = session.status
+    if status == .connecting || status == .reasserting {
+      // Do not clear stopRequested here: a queued .connecting notification
+      // from before stop() must not erase an explicit stop request
+      // before the resulting .disconnected arrives.
+      state.lastError = nil
+      pushSnapshot(snapshot(status: status, profileInstalled: profileInstalled))
+      return
+    }
+    if status == .connected {
+      state.stopRequested = false
+      state.lastError = nil
+      TunnVpnShared.clearLastError()
+      pushSnapshot(snapshot(status: status, profileInstalled: profileInstalled))
+      return
+    }
+    if status == .disconnected || status == .invalid {
+      state.lastExitNode = nil
+      state.lastExitStatus = ""
+      if state.stopRequested {
+        state.stopRequested = false
+        state.lastError = nil
+        TunnVpnShared.clearLastError()
+        pushSnapshot(snapshot(status: status, profileInstalled: profileInstalled))
+        return
+      }
+      if let sharedErr = TunnVpnShared.readLastError() {
+        state.lastError = sharedErr
+        TunnVpnShared.clearLastError()
+        pushSnapshot(snapshot(status: status, profileInstalled: profileInstalled))
+        return
+      }
+      session.fetchLastDisconnectError { [weak self] err in
+        DispatchQueue.main.async {
+          guard let self = self else { return }
+          guard self.state.statusGeneration == gen,
+                !self.state.stopRequested,
+                session.status == .disconnected || session.status == .invalid
+          else {
+            return
+          }
+          if let err = err {
+            let desc = err.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !desc.isEmpty {
+              self.state.lastError = desc
+            }
+          }
+          self.pushSnapshot(
+            self.snapshot(status: session.status, profileInstalled: profileInstalled)
+          )
+        }
+      }
+      return
+    }
+    pushSnapshot(snapshot(status: status, profileInstalled: profileInstalled))
   }
 
   private func stopObservingStatus() {
@@ -839,6 +739,10 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
   }
 
   private func pushSnapshot(_ snapshot: BridgeVpnSnapshot) {
+    if let override = onStateChangedOverride {
+      override(snapshot)
+      return
+    }
     guard let api = flutterApi else { return }
     Task { @MainActor in
       try? await api.onStateChanged(snapshot: snapshot)
@@ -847,63 +751,12 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
 
   private func emitCurrentState() {
     let profileInstalled = activeManager != nil
-    let status = activeManager?.connection.status ?? .invalid
+    let status = activeManager?.session.status ?? .invalid
     reconcileStateForGetState(status: status, profileInstalled: profileInstalled)
     pushSnapshot(snapshot(status: status, profileInstalled: profileInstalled))
   }
 
   func snapshot(status: NEVPNStatus, profileInstalled: Bool) -> BridgeVpnSnapshot {
-    let exitNode: String? = (lastExitNode?.isEmpty == false) ? lastExitNode : nil
-    let err: String? = (!Self.isTunnelProcessActive(status) && lastError?.isEmpty == false)
-      ? lastError
-      : nil
-    return BridgeVpnSnapshot(
-      status: Self.bridgeStatus(status),
-      profileInstalled: profileInstalled,
-      exitNode: exitNode,
-      exitStatus: lastExitStatus,
-      routePolicy: lastRoutePolicy,
-      lastError: err
-    )
-  }
-
-  private static func bridgeStatus(_ status: NEVPNStatus) -> BridgeVpnStatus {
-    switch status {
-    case .invalid:
-      return .invalid
-    case .disconnected:
-      return .disconnected
-    case .connecting:
-      return .connecting
-    case .connected:
-      return .connected
-    case .reasserting:
-      return .reasserting
-    case .disconnecting:
-      return .disconnecting
-    @unknown default:
-      return .disconnected
-    }
-  }
-
-  private static func encodeNodesJSON(_ nodes: [BridgeVpnNode]) -> String {
-    let payload: [[String: String]] = nodes.map { node in
-      ["name": node.name, "host_key": node.hostKey]
-    }
-    guard let data = try? JSONSerialization.data(withJSONObject: payload),
-          let str = String(data: data, encoding: .utf8)
-    else {
-      return "[]"
-    }
-    return str
-  }
-
-  private static func encodeStringArrayJSON(_ array: [String]) -> String {
-    guard let data = try? JSONEncoder().encode(array),
-          let str = String(data: data, encoding: .utf8)
-    else {
-      return "[]"
-    }
-    return str
+    state.snapshot(status: status, profileInstalled: profileInstalled)
   }
 }

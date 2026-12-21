@@ -38,7 +38,8 @@ func (s *Server) punchExchange(ctx context.Context, key, arg string, reqLine []b
 	}
 	stream, err := s.Mesh.OpenWithPayload(t, proto.StreamPunch, reqLine)
 	if err != nil && errors.Is(err, mesh.ErrOffline) {
-		if werr := s.wakeIfOffline(ctx, key, host, err); werr != nil {
+		stale := t.LeaseEpoch()
+		if werr := s.wakeIfOffline(ctx, key, host, err, stale, stale != ""); werr != nil {
 			s.metrics.IncSignal("punch", signalErrorResult(werr))
 			return nil, werr
 		}

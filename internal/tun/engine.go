@@ -47,11 +47,12 @@ type Engine struct {
 	rewriteHosts map[string]struct{}
 	nodeConns    map[*trackedNodeConn]struct{}
 
-	linkEP *tunLinkEndpoint
-	stack  *stack.Stack
-	tcpSem chan struct{}
-	udpSem chan struct{}
-	dnsSem chan struct{}
+	linkEP         *tunLinkEndpoint
+	stack          *stack.Stack
+	tcpSem         chan struct{}
+	udpSem         chan struct{}
+	dnsSem         chan struct{}
+	tcpCopyBufPool sync.Pool
 
 	udpMu             sync.Mutex
 	directUDPSessions map[directUDPKey]*directUDPSession
@@ -105,7 +106,7 @@ func Start(cfg Config) (*Engine, error) {
 		}
 	}
 
-	fakeIPs, err := newFakeIPPool(cfg.FakeIPPrefix, cfg.DNSAddr, cfg.FakeIPPoolSize)
+	fakeIPs, err := newFakeIPPool(cfg.FakeIPPrefix, cfg.DNSAddr, cfg.LocalAddr, cfg.FakeIPPoolSize)
 	if err != nil {
 		if ownsDev {
 			_ = dev.Close()
@@ -115,17 +116,24 @@ func Start(cfg Config) (*Engine, error) {
 	realIPs := newRealIPCache(realIPCacheLimit, realIPCacheTTL)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	copyBufSize := cfg.TCPCopyBufferSize
 	e := &Engine{
-		cfg:               cfg,
-		router:            cfg.Router,
-		fakeIPs:           fakeIPs,
-		realIPs:           realIPs,
-		bypassIPs:         make(map[netip.Addr]struct{}),
-		rewriteHosts:      make(map[string]struct{}),
-		nodeConns:         make(map[*trackedNodeConn]struct{}),
-		tcpSem:            make(chan struct{}, cfg.MaxInFlightTCP),
-		udpSem:            make(chan struct{}, cfg.MaxInFlightUDP),
-		dnsSem:            make(chan struct{}, defaultMaxInFlightDNS),
+		cfg:          cfg,
+		router:       cfg.Router,
+		fakeIPs:      fakeIPs,
+		realIPs:      realIPs,
+		bypassIPs:    make(map[netip.Addr]struct{}),
+		rewriteHosts: make(map[string]struct{}),
+		nodeConns:    make(map[*trackedNodeConn]struct{}),
+		tcpSem:       make(chan struct{}, cfg.MaxInFlightTCP),
+		udpSem:       make(chan struct{}, cfg.MaxInFlightUDP),
+		dnsSem:       make(chan struct{}, defaultMaxInFlightDNS),
+		tcpCopyBufPool: sync.Pool{
+			New: func() any {
+				b := make([]byte, copyBufSize)
+				return &b
+			},
+		},
 		directUDPSessions: make(map[directUDPKey]*directUDPSession),
 		exitUDPSessions:   make(map[exitUDPKey]*exitUDPSession),
 		ctx:               ctx,
@@ -156,7 +164,7 @@ func Start(cfg Config) (*Engine, error) {
 	e.linkEP = linkEP
 	e.stack = s
 	e.seedDirectHosts(cfg.DirectHosts)
-	e.logf("started mtu=%d dns=%s fakeip=%s max_tcp=%d max_udp=%d", cfg.MTU, cfg.DNSAddr, cfg.FakeIPPrefix, cfg.MaxInFlightTCP, cfg.MaxInFlightUDP)
+	e.logf("started mtu=%d local=%s dns=%s fakeip=%s max_tcp=%d max_udp=%d", cfg.MTU, cfg.LocalAddr, cfg.DNSAddr, cfg.FakeIPPrefix, cfg.MaxInFlightTCP, cfg.MaxInFlightUDP)
 	return e, nil
 }
 

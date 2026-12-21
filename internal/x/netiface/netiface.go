@@ -473,6 +473,55 @@ func virtualName(name string) bool {
 	return false
 }
 
+// noisyRoamPrefixes name virtual, peer-to-peer, loopback, and OS-internal
+// interfaces (particularly on iOS/macOS) whose transient address/link churn
+// should not trigger network-roam or NAT-cache fingerprint changes.
+// VPN/tunnel interfaces such as utun* are deliberately excluded from this list
+// so VPN/Tailscale switches remain visible to roam detection.
+var noisyRoamPrefixes = []string{
+	"awdl",
+	"llw",
+	"anpi",
+	"ap",
+	"ipsec",
+	"bridge",
+	"lo",
+}
+
+// IsNoisyRoamIface reports whether name belongs to an internal, loopback, or
+// peer-to-peer interface family that should be excluded from roam and NAT-cache
+// interface fingerprints. It matches "lo" or "loopback" exactly, or a known
+// noisy prefix followed strictly by ASCII digits (e.g. awdl0, llw0, anpi0,
+// ap1, ipsec0, bridge0, lo0) so human-readable adapter names such as Windows
+// "Local Area Connection" or "Apple Mobile Device Ethernet" are never matched.
+func IsNoisyRoamIface(name string) bool {
+	if name == "" {
+		return false
+	}
+	lower := strings.ToLower(name)
+	if lower == "lo" || lower == "loopback" {
+		return true
+	}
+	for _, p := range noisyRoamPrefixes {
+		if rest, ok := strings.CutPrefix(lower, p); ok && allASCIIDigits(rest) {
+			return true
+		}
+	}
+	return false
+}
+
+func allASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // cgNat reports whether ip is in 100.64.0.0/10, the carrier-grade NAT range no
 // peer can reach.
 func cgNat(ip netip.Addr) bool {

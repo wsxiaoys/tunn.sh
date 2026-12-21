@@ -315,6 +315,13 @@ func testClient() client {
 	return client{timeout: 50 * time.Millisecond, retries: 2}
 }
 
+// answeringClient gives answering loopback responders enough headroom under
+// scheduler load (unlike testClient, whose 50ms window is meant for silent
+// servers).
+func answeringClient() client {
+	return client{timeout: 500 * time.Millisecond, retries: 2}
+}
+
 // TestServeStopsOnCancel: canceling the context returns Serve without an error.
 func TestServeStopsOnCancel(t *testing.T) {
 	t.Parallel()
@@ -1004,7 +1011,7 @@ func TestDetectNATDualSplitExitAndMapped2(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = pc.Close() })
 
-			res, err := testClient().detectNATDual(ctx, pc, legsOf(primary, secondary), v6Server, 0)
+			res, err := answeringClient().detectNATDual(ctx, pc, legsOf(primary, secondary), v6Server, 0)
 			if err != nil {
 				t.Fatalf("detectNATDual: %v", err)
 			}

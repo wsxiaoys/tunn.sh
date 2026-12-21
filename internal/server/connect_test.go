@@ -144,18 +144,7 @@ func TestConnectSSHDeviceWithCodeUsesInvite(t *testing.T) {
 
 	// Wait for the claim to land on the invite link, proving it reached cmdInvite
 	// instead of being answered immediately by the no-code ssh-device branch.
-	deadline := time.Now().Add(5 * time.Second)
-	var claim pair.Claim
-	for {
-		var ok bool
-		if claim, ok = link.Pending(); ok {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("connect --code did not register a pending invite claim")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	claim := waitPendingClaim(t, link, "connect --code did not register a pending invite claim")
 	if claim.Key != h.adminKey {
 		t.Fatalf("pending claim key = %q, want %q", claim.Key, h.adminKey)
 	}
@@ -310,16 +299,7 @@ func TestConnectInviteCodeStaysUnrestricted(t *testing.T) {
 		done <- result{out: out, stderr: stderr, code: code}
 	}()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, ok := link.Pending(); ok {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("connect --code did not register a pending invite claim")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	_ = waitPendingClaim(t, link, "connect --code did not register a pending invite claim")
 
 	// Simulate TUI approval (link.Approve calls Mesh.EnrollNode).
 	link.Approve(func(cl pair.Claim) (string, error) {
@@ -510,18 +490,7 @@ func TestConnectCodeWithName(t *testing.T) {
 		done <- result{out: out, stderr: stderr, code: code}
 	}()
 
-	deadline := time.Now().Add(5 * time.Second)
-	var claim pair.Claim
-	for {
-		var ok bool
-		if claim, ok = link.Pending(); ok {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("connect --code --name did not register pending claim")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	claim := waitPendingClaim(t, link, "connect --code --name did not register pending claim")
 	if claim.Label != "rig-code" || claim.Key != nodeKey {
 		t.Fatalf("claim = %+v, want Label=rig-code Key=%q", claim, nodeKey)
 	}
@@ -554,16 +523,7 @@ func TestConnectCodeWithName(t *testing.T) {
 		done2 <- result{out: out, stderr: stderr, code: code}
 	}()
 
-	deadline = time.Now().Add(5 * time.Second)
-	for {
-		if _, ok := link2.Pending(); ok {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("second connect --code --name did not register pending claim")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	_ = waitPendingClaim(t, link2, "second connect --code --name did not register pending claim")
 	if err := link2.Approve(func(c pair.Claim) (string, error) {
 		nd, err := h.s.Mesh.EnrollNode(h.room.ID, c.Key, store.EnrollNodeOptions{Name: c.Label})
 		return nd.Name, err
@@ -747,5 +707,26 @@ func TestConnectSSHDeviceAlreadyNodeRefusalShowsNodeName(t *testing.T) {
 	}
 	if _, pending := link.Pending(); pending || link.Done() {
 		t.Fatalf("invite link should be untouched after refusal: pending=%v done=%v", pending, link.Done())
+	}
+}
+
+func waitPendingClaim(t *testing.T, link *pair.Link, desc string) pair.Claim {
+	t.Helper()
+	if claim, ok := link.Pending(); ok {
+		return claim
+	}
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if claim, ok := link.Pending(); ok {
+				return claim
+			}
+		case <-deadline.C:
+			t.Fatal(desc)
+		}
 	}
 }

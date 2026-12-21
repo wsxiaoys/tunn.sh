@@ -13,7 +13,7 @@ class RoomTarget {
     this.username = '',
     this.privateKey = '',
     this.passphrase = '',
-    this.connectionTimeoutSeconds = 15,
+    this.connectionTimeoutSeconds = 25,
     this.bastionHostId = '',
     this.uploadDirectory = '',
     this.shell = '',

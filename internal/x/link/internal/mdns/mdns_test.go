@@ -248,14 +248,17 @@ func TestHubDiscoveryRoomIsolationAndGoodbye(t *testing.T) {
 
 	// Closing advA sends a TTL=0 goodbye packet; client evicts it promptly.
 	_ = advA.Close()
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if len(client.Peers(RoomToken(roomA))) == 0 {
-			return
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for len(client.Peers(RoomToken(roomA))) != 0 {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatalf("peer was not evicted after goodbye; still have %d peer(s)", len(client.Peers(RoomToken(roomA))))
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("peer was not evicted after goodbye; still have %d peer(s)", len(client.Peers(RoomToken(roomA))))
 }
 
 // countingTransport wraps a Transport and counts outbound WriteTo calls.

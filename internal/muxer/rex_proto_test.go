@@ -1453,16 +1453,12 @@ func TestRexStreamReplayPreservesLiveBufWhenSnapshotBlank(t *testing.T) {
 	}
 
 	// Wait until the initial prompt has landed in liveBuf before Replay runs.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "initial prompt in liveBuf", func() bool {
 		stream.bufMu.Lock()
 		n := len(stream.liveBuf)
 		stream.bufMu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return n > 0
+	})
 
 	if _, err := stream.Replay(ctx); err != nil {
 		t.Fatalf("Replay: %v", err)

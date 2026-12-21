@@ -32,6 +32,12 @@ import (
 // take to send its request line before the node hangs up.
 const directPrefaceTimeout = 5 * time.Second
 
+// sshHandshakeTimeout bounds how long an inner SSH connection may take to
+// complete its handshake (version exchange, key exchange, and auth) before the
+// node closes it, so silent or wedged peers cannot hold connections or resume
+// session slots indefinitely.
+const sshHandshakeTimeout = 30 * time.Second
+
 // controlPublisher coordinates the active relay control stream and coalesces
 // candidate refreshes that occur while no control stream is installed (e.g.
 // during the hello↔welcome RTT).
@@ -163,6 +169,9 @@ type innerServer struct {
 	// quietCheck is the interval at which an armed-but-deferred upgrade
 	// re-checks whether the node has gone quiet. Injectable (<= 0 disables).
 	quietCheck time.Duration
+
+	// handshakeTimeout overrides sshHandshakeTimeout when > 0 (test seam).
+	handshakeTimeout time.Duration
 
 	// quietWatch is set while the quiet-watch goroutine runs, so an armed build
 	// starts at most one.
@@ -515,11 +524,17 @@ func (s *innerServer) serveRelay(c net.Conn) {
 // socket, tracking it so a revoked caller key closes it (setKeys).
 func (s *innerServer) serveConn(c net.Conn) {
 	defer c.Close()
+	timeout := s.handshakeTimeout
+	if timeout <= 0 {
+		timeout = sshHandshakeTimeout
+	}
+	_ = c.SetDeadline(time.Now().Add(timeout))
 	ac := newSSHActivityConn(c)
 	sc, chans, reqs, err := ssh.NewServerConn(ac, s.cfg)
 	if err != nil {
 		return
 	}
+	_ = c.SetDeadline(time.Time{})
 	defer sc.Close()
 	if !s.trackConn(sc) {
 		return

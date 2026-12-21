@@ -1,0 +1,153 @@
+import Foundation
+import NetworkExtension
+
+/// Pure state & reconciliation model owned by `TunnVpnBridge`.
+///
+/// Tracks cached exit/route metadata, sticky error consumption, and monotonic
+/// command/status generation counters used to guard against overlapping async
+/// `start`, `stop`, and `NEVPNStatusDidChange` callbacks.
+struct TunnVpnBridgeState {
+  var lastExitNode: String?
+  var lastExitStatus: String = ""
+  var lastRoutePolicy: String = ""
+  var lastError: String?
+  var stopRequested: Bool = false
+  var statusGeneration: UInt64 = 0
+  var commandGeneration: UInt64 = 0
+
+  @discardableResult
+  mutating func beginCommand() -> UInt64 {
+    statusGeneration &+= 1
+    commandGeneration &+= 1
+    return commandGeneration
+  }
+
+  @discardableResult
+  mutating func nextStatusGeneration() -> UInt64 {
+    statusGeneration &+= 1
+    return statusGeneration
+  }
+
+  /// Updates cached bridge state (`lastError`, `lastExitNode`, `lastExitStatus`,
+  /// `stopRequested`) to reflect an observed `NEVPNStatus` during `getState` or
+  /// status notification handling.
+  ///
+  /// Consumes `TunnVpnShared.readLastError()` once (clearing the shared file)
+  /// when disconnected without a pending stop, and clears stale errors when the
+  /// tunnel is active or no profile is installed.
+  mutating func reconcile(status: NEVPNStatus, profileInstalled: Bool) {
+    guard profileInstalled else {
+      stopRequested = false
+      lastError = nil
+      lastExitNode = nil
+      lastExitStatus = ""
+      TunnVpnShared.clearLastError()
+      return
+    }
+    switch status {
+    case .connected:
+      stopRequested = false
+      lastError = nil
+      TunnVpnShared.clearLastError()
+    case .connecting, .reasserting:
+      lastError = nil
+    case .disconnected, .invalid:
+      lastExitNode = nil
+      lastExitStatus = ""
+      if stopRequested {
+        stopRequested = false
+        lastError = nil
+        TunnVpnShared.clearLastError()
+      } else if let sharedErr = TunnVpnShared.readLastError() {
+        lastError = sharedErr
+        TunnVpnShared.clearLastError()
+      }
+    case .disconnecting:
+      break
+    @unknown default:
+      break
+    }
+  }
+
+  /// Reconciles cached exit/route fields from a `PacketTunnel` `.status` IPC reply.
+  /// In Direct mode, an empty `node` / `status` clears any stale exit state.
+  mutating func applyStatusIpcResponse(_ response: TunnVpnIpcResponse) {
+    guard response.ok else { return }
+    if let rawNode = response.node {
+      let trimmed = rawNode.trimmingCharacters(in: .whitespacesAndNewlines)
+      lastExitNode = trimmed.isEmpty ? nil : trimmed
+    }
+    if let status = response.status {
+      lastExitStatus = status
+    }
+    if let policy = response.policy {
+      lastRoutePolicy = policy
+    }
+  }
+
+  /// Updates cached exit metadata after a successful `.setExit` IPC call.
+  mutating func applySetExitResponse(_ response: TunnVpnIpcResponse, requestedNode: String) {
+    let rawNode = (response.node ?? requestedNode).trimmingCharacters(in: .whitespacesAndNewlines)
+    lastExitNode = rawNode.isEmpty ? nil : rawNode
+    lastExitStatus = response.status ?? ""
+  }
+
+  func snapshot(status: NEVPNStatus, profileInstalled: Bool) -> BridgeVpnSnapshot {
+    let exitNode: String? = (lastExitNode?.isEmpty == false) ? lastExitNode : nil
+    let err: String? = (!Self.isTunnelProcessActive(status) && lastError?.isEmpty == false)
+      ? lastError
+      : nil
+    return BridgeVpnSnapshot(
+      status: Self.bridgeStatus(status),
+      profileInstalled: profileInstalled,
+      exitNode: exitNode,
+      exitStatus: lastExitStatus,
+      routePolicy: lastRoutePolicy,
+      lastError: err
+    )
+  }
+
+  static func isTunnelProcessActive(_ status: NEVPNStatus) -> Bool {
+    status == .connected || status == .connecting || status == .reasserting
+  }
+
+  static func bridgeStatus(_ status: NEVPNStatus) -> BridgeVpnStatus {
+    switch status {
+    case .invalid:
+      return .invalid
+    case .disconnected:
+      return .disconnected
+    case .connecting:
+      return .connecting
+    case .connected:
+      return .connected
+    case .reasserting:
+      return .reasserting
+    case .disconnecting:
+      return .disconnecting
+    @unknown default:
+      return .disconnected
+    }
+  }
+
+  static func encodeNodesJSON(_ nodes: [BridgeVpnNode]) -> String {
+    let payload: [[String: String]] = nodes.map { node in
+      ["name": node.name, "host_key": node.hostKey]
+    }
+    guard let data = try? JSONSerialization.data(withJSONObject: payload),
+          let str = String(data: data, encoding: .utf8)
+    else {
+      return "[]"
+    }
+    return str
+  }
+
+  static func encodeStringArrayJSON(_ array: [String]) -> String {
+    guard let data = try? JSONEncoder().encode(array),
+          let str = String(data: data, encoding: .utf8)
+    else {
+      return "[]"
+    }
+    return str
+  }
+}

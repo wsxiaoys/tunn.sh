@@ -30,7 +30,8 @@ const (
 	// proxy's socket to become dialable.
 	signalSpawnWait = 3 * time.Second
 	// signalRequestTimeout bounds one request against the proxy when the caller
-	// context carries no tighter deadline (aligned with link.PunchTimeout).
+	// context carries no tighter deadline. Derived from link.PunchTimeout so
+	// signal ops cover a server-side cold wake without aborting mid-wake.
 	signalRequestTimeout = link.PunchTimeout
 	// signalOpRetire is a local-only op handled by the `tunn _signal` proxy
 	// (never forwarded to the relay). It asks the proxy to tear down if it was

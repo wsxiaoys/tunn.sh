@@ -119,6 +119,9 @@ class TerminalReconnectCoordinator {
       _onResumeAliveSession(isActive: isActive);
       return;
     }
+    if (!isActive && status != TerminalConnectionStatus.connected) {
+      return;
+    }
     if (isActive) {
       _onPrepareResumeReconnect();
     }

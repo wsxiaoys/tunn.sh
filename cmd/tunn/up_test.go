@@ -468,6 +468,9 @@ func startTestUpServer(t *testing.T, foreground bool, onShutdown ...func()) (add
 func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
+	// Snapshot a nonexistent ssh binary before serveUp constructs webproxy.NewHandler,
+	// so *.tunn requests fail fast and return the webproxy 502 page.
+	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
 
 	var applied, restored atomic.Int32
 	upApplyPAC = func(pacURL, statePath string) (sysproxy.ApplyResult, error) {
@@ -581,7 +584,6 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 
 	// 3. Port 22879 (panel) rejects proxy requests with 403, while the unified
 	// proxy port (22880) always forwards *.tunn even when System PAC is OFF.
-	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
 	panelProxyClient := &http.Client{
 		Transport: &http.Transport{
 			Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: addr}),
@@ -616,14 +618,28 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 		},
 		Timeout: 2 * time.Second,
 	}
-	resp, err = unifiedProxyClient.Get("http://box.tunn:8080/hello")
-	if err != nil {
-		t.Fatalf("proxied GET to unified proxy while PAC off: %v", err)
+	assertUnifiedRoutesTunn := func(stage string) {
+		t.Helper()
+		resp, err := unifiedProxyClient.Get("http://box.tunn:8080/hello")
+		if err != nil {
+			t.Fatalf("%s: proxied GET *.tunn to unified proxy: %v", stage, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("%s: read unified proxy response body: %v", stage, err)
+		}
+		if resp.StatusCode == http.StatusForbidden {
+			t.Fatalf("%s: unified proxy rejected *.tunn with 403", stage)
+		}
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("%s: unified proxy status = %d, want %d (body %q)", stage, resp.StatusCode, http.StatusBadGateway, string(body))
+		}
+		if !strings.Contains(string(body), "<title>502 Bad Gateway · tunn</title>") {
+			t.Fatalf("%s: unified proxy 502 body missing webproxy marker: %q", stage, string(body))
+		}
 	}
-	resp.Body.Close()
-	if resp.StatusCode == http.StatusForbidden {
-		t.Fatalf("unified proxy *.tunn while PAC off returned 403, want forwarding attempt (e.g. 502)")
-	}
+	assertUnifiedRoutesTunn("while PAC off")
 
 	// 4. POST /v1/web {"enabled":true} applies System PAC.
 	postToggle := func(enabled bool) webToggleResp {
@@ -657,28 +673,14 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 	}
 
 	// While System PAC is ON, unified proxy continues forwarding *.tunn.
-	resp, err = unifiedProxyClient.Get("http://box.tunn:8080/hello")
-	if err != nil {
-		t.Fatalf("proxied GET while on: %v", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode == http.StatusForbidden {
-		t.Fatalf("proxied GET while on returned 403, want forwarding attempt (e.g. 502)")
-	}
+	assertUnifiedRoutesTunn("while PAC on")
 
 	// 5. POST /v1/web {"enabled":false} restores System PAC; unified proxy still forwards *.tunn.
 	offResp := postToggle(false)
 	if offResp.Enabled || offResp.PACState != "off" || restored.Load() != 1 {
 		t.Fatalf("toggle off resp = %+v, restored = %d", offResp, restored.Load())
 	}
-	resp, err = unifiedProxyClient.Get("http://box.tunn:8080/hello")
-	if err != nil {
-		t.Fatalf("proxied GET after PAC disable: %v", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode == http.StatusForbidden {
-		t.Fatalf("unified proxy *.tunn after PAC disable returned 403, want forwarding attempt (e.g. 502)")
-	}
+	assertUnifiedRoutesTunn("after PAC disable")
 
 	// 6. `/` and `/v1/status` still answer, and `_signal` was never restarted.
 	if resp, err := http.Get(baseURL + "/v1/status"); err != nil || resp.StatusCode != 200 {
@@ -750,6 +752,9 @@ func TestUpConflictReportsConflicts(t *testing.T) {
 func TestUpWebTogglePACErrorKeepsStateCoherent(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
+	// Snapshot a nonexistent ssh binary before serveUp constructs webproxy.NewHandler,
+	// so *.tunn requests fail fast and return the webproxy 502 page.
+	t.Setenv("TUNN_SSH", "/nonexistent-ssh-for-test")
 
 	var applyErr error
 	var restoreErr error
@@ -810,9 +815,19 @@ func TestUpWebTogglePACErrorKeepsStateCoherent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		pbody, err := io.ReadAll(presp.Body)
 		presp.Body.Close()
+		if err != nil {
+			t.Fatalf("read unified proxy response body: %v", err)
+		}
 		if presp.StatusCode == http.StatusForbidden {
 			t.Fatalf("unified proxy status after failed enable = 403, want forwarding attempt (non-403)")
+		}
+		if presp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("unified proxy status after failed enable = %d, want %d (body %q)", presp.StatusCode, http.StatusBadGateway, string(pbody))
+		}
+		if !strings.Contains(string(pbody), "<title>502 Bad Gateway · tunn</title>") {
+			t.Fatalf("unified proxy 502 body missing webproxy marker: %q", string(pbody))
 		}
 	}
 

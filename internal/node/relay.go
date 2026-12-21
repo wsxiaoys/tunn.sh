@@ -18,6 +18,7 @@ import (
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/listener"
 )
 
@@ -227,15 +228,16 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	}
 	ctrl := proto.NewConn(st)
 	if err := ctrl.Send(proto.Msg{
-		Type:       proto.TypeHello,
-		Version:    proto.Version,
-		HostKey:    srv.hostKeyString(),
-		Platform:   runtime.GOOS + "/" + runtime.GOARCH,
-		Shell:      cfg.Shell,
-		Streams:    advertisedStreams(direct, cfg.NoRelay, direct.ResumeEnabled()),
-		Candidates: direct.Candidates(),
-		NAT:        direct.NATClass(),
-		Client:     clientBuild(cfg),
+		Type:          proto.TypeHello,
+		Version:       proto.Version,
+		HostKey:       srv.hostKeyString(),
+		Platform:      runtime.GOOS + "/" + runtime.GOARCH,
+		Shell:         cfg.Shell,
+		Streams:       advertisedStreams(direct, cfg.NoRelay, direct.ResumeEnabled()),
+		Candidates:    direct.Candidates(),
+		NAT:           direct.NATClass(),
+		Client:        clientBuild(cfg),
+		RelayTokenMax: link.GeneveMaxTokenLen,
 	}); err != nil {
 		return err
 	}

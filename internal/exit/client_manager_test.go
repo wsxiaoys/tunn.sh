@@ -109,13 +109,9 @@ func TestClientLifecycleConnectReapAndLazyRedial(t *testing.T) {
 
 	// Advance fake clock past 15m idle timeout -> reaper closes transport and sets status idle.
 	advance(16 * time.Minute)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if firstSess.closed.Load() > 0 && c.Status() == StatusIdle {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, 2*time.Second, "idle reap", func() bool {
+		return firstSess.closed.Load() > 0 && c.Status() == StatusIdle
+	})
 	if firstSess.closed.Load() != 1 || c.Status() != StatusIdle {
 		t.Fatalf("reap failed: closed=%d status=%q", firstSess.closed.Load(), c.Status())
 	}
@@ -430,16 +426,9 @@ func TestClientRemoteIPLifecycle(t *testing.T) {
 
 	// Idle-reaping retains cached RemoteIP for the still-selected node.
 	advance(16 * time.Minute)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if c.Status() == StatusIdle {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if c.Status() != StatusIdle {
-		t.Fatalf("status after idle reap = %q, want idle", c.Status())
-	}
+	eventually(t, 2*time.Second, "status idle after reap", func() bool {
+		return c.Status() == StatusIdle
+	})
 	if got := c.RemoteIP(); got != ipA {
 		t.Fatalf("RemoteIP() after idle reap = %v, want %v", got, ipA)
 	}
@@ -667,16 +656,9 @@ func TestClientLifecycleDebugLogs(t *testing.T) {
 
 	// 5. Idle reap.
 	advance(16 * time.Minute)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if c.Status() == StatusIdle && strings.Contains(logBuf.String(), "exit: idle session reaped") {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if c.Status() != StatusIdle {
-		t.Fatalf("status after idle reap = %q, want idle", c.Status())
-	}
+	eventually(t, 2*time.Second, "status idle and reaped log", func() bool {
+		return c.Status() == StatusIdle && strings.Contains(logBuf.String(), "exit: idle session reaped")
+	})
 
 	// 6. Clear non-empty node.
 	c.Clear()

@@ -438,24 +438,33 @@ func TestTunProtectCallbackDispatchOrder(t *testing.T) {
 	}
 
 	// Custom callback takes precedence when set.
-	var calledFD int
+	var (
+		mu        sync.Mutex
+		calledFDs []int
+	)
+	snapshotFDs := func() []int {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(calledFDs)
+	}
 	sentinelErr := errors.New("protect failed")
 	setTunProtectCallback(func(fd int) error {
-		calledFD = fd
+		mu.Lock()
+		calledFDs = append(calledFDs, fd)
+		mu.Unlock()
 		return sentinelErr
 	})
-	if err := inst.ProtectFD(42); !errors.Is(err, sentinelErr) || calledFD != 42 {
-		t.Fatalf("ProtectFD(42) with custom callback: err=%v fd=%d, want sentinelErr and 42", err, calledFD)
+	if err := inst.ProtectFD(42); !errors.Is(err, sentinelErr) || !slices.Contains(snapshotFDs(), 42) {
+		t.Fatalf("ProtectFD(42) with custom callback: err=%v calledFDs=%v, want sentinelErr and 42", err, snapshotFDs())
 	}
 
 	// Clearing custom callback falls back to InterfaceBinder (no-op when ifIndex == 0).
-	calledFD = 0
 	setTunProtectCallback(nil)
 	if err := inst.ProtectFD(43); err != nil {
 		t.Fatalf("ProtectFD(43) without custom callback (ifIndex=0): %v, want nil", err)
 	}
-	if calledFD != 0 {
-		t.Fatalf("custom callback should not be invoked after clearing, got fd=%d", calledFD)
+	if fds := snapshotFDs(); slices.Contains(fds, 43) {
+		t.Fatalf("custom callback should not be invoked after clearing, calledFDs=%v", fds)
 	}
 }
 

@@ -165,25 +165,25 @@ class TerminalFilesCache {
     if (pending != null) {
       return pending;
     }
-    final future = _openSharedSftp(_generation);
+    final generation = _generation;
+    late final Future<SftpSession> future;
+    future = _openSharedSftp(generation).whenComplete(() {
+      if (_generation == generation && identical(_sftpOpening, future)) {
+        _sftpOpening = null;
+      }
+    });
     _sftpOpening = future;
     return future;
   }
 
   Future<SftpSession> _openSharedSftp(int generation) async {
-    try {
-      final sftp = await _openSftp();
-      if (_generation == generation) {
-        _sftp = sftp;
-      } else {
-        unawaited(sftp.close().catchError((Object _) {}));
-      }
-      return sftp;
-    } finally {
-      if (_generation == generation) {
-        _sftpOpening = null;
-      }
+    final sftp = await _openSftp();
+    if (_generation == generation) {
+      _sftp = sftp;
+    } else {
+      unawaited(sftp.close().catchError((Object _) {}));
     }
+    return sftp;
   }
 
   /// The node's home directory (`sftp.resolve('.')`), resolved once per
@@ -197,25 +197,25 @@ class TerminalFilesCache {
     if (pending != null) {
       return pending;
     }
-    final future = _resolveHome(_generation);
+    final generation = _generation;
+    late final Future<String> future;
+    future = _resolveHome(generation).whenComplete(() {
+      if (_generation == generation && identical(_homeResolving, future)) {
+        _homeResolving = null;
+      }
+    });
     _homeResolving = future;
     return future;
   }
 
   Future<String> _resolveHome(int generation) async {
-    try {
-      final sftp = await sharedSftp();
-      final path = await sftp.resolve('.');
-      final home = path.isEmpty ? '/' : path;
-      if (_generation == generation) {
-        _home = home;
-      }
-      return home;
-    } finally {
-      if (_generation == generation) {
-        _homeResolving = null;
-      }
+    final sftp = await sharedSftp();
+    final path = await sftp.resolve('.');
+    final home = path.isEmpty ? '/' : path;
+    if (_generation == generation) {
+      _home = home;
     }
+    return home;
   }
 
   /// Whether [path] is a readable directory, reusing the browse cache when it
@@ -295,26 +295,27 @@ class TerminalFilesCache {
     if (existing != null) {
       return existing;
     }
-    final future = _fetchEntries(path, _generation);
+    final generation = _generation;
+    late final Future<CachedEntries> future;
+    future = _fetchEntries(path, generation).whenComplete(() {
+      if (_generation == generation &&
+          identical(_entryFetches[path], future)) {
+        unawaited(_entryFetches.remove(path));
+      }
+    });
     _entryFetches[path] = future;
     return future;
   }
 
   Future<CachedEntries> _fetchEntries(String path, int generation) async {
-    try {
-      final sftp = await sharedSftp();
-      final raw = await sftp.list(path);
-      final sorted = [...raw]..sort(_compareEntries);
-      final cached = CachedEntries(entries: sorted, fetchedAt: DateTime.now());
-      if (_generation == generation) {
-        _entries[path] = cached;
-      }
-      return cached;
-    } finally {
-      if (_generation == generation) {
-        unawaited(_entryFetches.remove(path));
-      }
+    final sftp = await sharedSftp();
+    final raw = await sftp.list(path);
+    final sorted = [...raw]..sort(_compareEntries);
+    final cached = CachedEntries(entries: sorted, fetchedAt: DateTime.now());
+    if (_generation == generation) {
+      _entries[path] = cached;
     }
+    return cached;
   }
 
   /// The repo status for [cwd]: the cached one when fresh (unless [force]),
@@ -331,7 +332,14 @@ class TerminalFilesCache {
     if (existing != null) {
       return existing;
     }
-    final future = _fetchGitStatus(cwd, _generation);
+    final generation = _generation;
+    late final Future<CachedGitStatus> future;
+    future = _fetchGitStatus(cwd, generation).whenComplete(() {
+      if (_generation == generation &&
+          identical(_statusFetches[cwd], future)) {
+        unawaited(_statusFetches.remove(cwd));
+      }
+    });
     _statusFetches[cwd] = future;
     return future;
   }
@@ -365,10 +373,6 @@ class TerminalFilesCache {
         message: 'Git is unavailable on this node',
         fetchedAt: DateTime.now(),
       );
-    } finally {
-      if (_generation == generation) {
-        unawaited(_statusFetches.remove(cwd));
-      }
     }
   }
 
@@ -426,7 +430,13 @@ class TerminalFilesCache {
     if (existing != null) {
       return existing;
     }
-    final future = _fetchDocs(cwd, _generation);
+    final generation = _generation;
+    late final Future<CachedDocs> future;
+    future = _fetchDocs(cwd, generation).whenComplete(() {
+      if (_generation == generation && identical(_docFetches[cwd], future)) {
+        unawaited(_docFetches.remove(cwd));
+      }
+    });
     _docFetches[cwd] = future;
     return future;
   }
@@ -436,22 +446,16 @@ class TerminalFilesCache {
   /// sits inside it. Any other folder falls back to a bounded walk. Either
   /// answer is marked partial when a limit cut it short.
   Future<CachedDocs> _fetchDocs(String cwd, int generation) async {
-    try {
-      final scan = await _gitDocs(cwd) ?? await _walkDocs(cwd);
-      final cached = CachedDocs(
-        docs: scan.docs,
-        partial: scan.partial,
-        fetchedAt: DateTime.now(),
-      );
-      if (_generation == generation) {
-        _docs[cwd] = cached;
-      }
-      return cached;
-    } finally {
-      if (_generation == generation) {
-        unawaited(_docFetches.remove(cwd));
-      }
+    final scan = await _gitDocs(cwd) ?? await _walkDocs(cwd);
+    final cached = CachedDocs(
+      docs: scan.docs,
+      partial: scan.partial,
+      fetchedAt: DateTime.now(),
+    );
+    if (_generation == generation) {
+      _docs[cwd] = cached;
     }
+    return cached;
   }
 
   /// The repository answer, rooted at the repository's top level so a panel

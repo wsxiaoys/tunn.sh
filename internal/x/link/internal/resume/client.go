@@ -110,6 +110,15 @@ func (c *Client) Close() error {
 	return nil
 }
 
+// CloseWithFlush terminates the session gracefully, waiting up to timeout for
+// the writer to emit the CLOSE frame to the current transport before returning.
+// If timeout <= 0, a 250ms default is used. A flush timeout is not returned as
+// an error; the session is terminated so callers can proceed with teardown.
+func (c *Client) CloseWithFlush(timeout time.Duration) error {
+	c.s.closeGracefulWait(timeout)
+	return nil
+}
+
 // Run maintains the session: it dials, opens or reattaches, serves the
 // transport, and reconnects after a drop until the session is closed (by
 // Run's ctx, a peer CLOSE, or an unrecoverable reattach). It returns the
@@ -308,10 +317,11 @@ func (c *Client) backoffFor(attempt int) time.Duration {
 	return b[attempt]
 }
 
-// isFatal reports whether a handshake error means the session is gone for good
-// and reconnecting cannot help.
+// isFatal reports whether a handshake error is unrecoverable (the session is
+// gone for good or the peer's session table is full) and reconnecting cannot
+// help.
 func isFatal(err error) bool {
-	return errors.Is(err, ErrInvalidSession)
+	return errors.Is(err, ErrInvalidSession) || errors.Is(err, ErrSessionTableFull)
 }
 
 // Connected reports whether the session currently has a live transport.

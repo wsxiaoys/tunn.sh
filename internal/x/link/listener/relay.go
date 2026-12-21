@@ -182,7 +182,7 @@ func (t *relayTable) sweepLocked(now time.Time) {
 func (t *relayTable) install(vni uint32, tokA, tokB string, aC, bC []link.Candidate, bindTTL, steadyTTL time.Duration) (*relaySlot, bool) {
 	if vni == 0 || vni > link.GeneveMaxVNI ||
 		tokA == "" || tokB == "" || tokA == tokB ||
-		len(tokA) > link.MaxDirectSNIToken || len(tokB) > link.MaxDirectSNIToken {
+		len(tokA) > link.GeneveMaxTokenLen || len(tokB) > link.GeneveMaxTokenLen {
 		return nil, false
 	}
 	now := time.Now()

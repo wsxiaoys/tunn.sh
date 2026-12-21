@@ -5,9 +5,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
+	"strings"
 	"time"
 
 	"tunn.sh/internal/mesh"
@@ -39,6 +44,24 @@ var relayTimeout = 5 * time.Second
 // without ever making the caller wait on a slow one. It is a variable so a
 // test can shorten it.
 var relayMergeWindow = 80 * time.Millisecond
+
+// externalRelayTimeout bounds the upstream POST /v1/exec ["relays", <node>]
+// query for external relays. It is a variable so a test can shorten it.
+var externalRelayTimeout = 1 * time.Second
+
+// externalRelayMaxBody caps the response body read from an exec upstream's
+// relays query.
+const externalRelayMaxBody = 16 << 10
+
+type externalRelay struct {
+	Name string `json:"name"`
+	Host string `json:"host"`
+	Port int    `json:"port"`
+}
+
+type externalRelaysResp struct {
+	Relays []externalRelay `json:"relays"`
+}
 
 // clientIP is the observed TCP source IP of a connection, as a bare unmapped
 // IP string ("" when unknown). It is the node's PublicIP at this edge and the
@@ -118,16 +141,237 @@ func (s *Server) relaySignal(ctx context.Context, caller, ip, arg string, req li
 }
 
 // relayOffers picks the in-room relays for a resolved target and arms them,
-// building the caller's RelayResp.
+// merging any external relays returned by the target node's owning exec
+// upstream when both caller and node support the signed token length.
 func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *mesh.Target, req link.RelayReq) link.RelayResp {
-	peers := s.Mesh.PickRelays(t.Room(), caller, t.NodeKey(), ip, req.Candidates, maxRelays)
-	offers := s.setupRelays(ctx, caller, hostB, t, peers, req.Candidates)
+	var (
+		extCh       chan []externalRelay
+		extCtx      context.Context
+		extCancel   context.CancelFunc
+		mergeWindow time.Duration
+		sigTimeout  time.Duration
+		start       time.Time
+	)
+	if mesh.RelayTokenCap(t.RelayTokenMax(), req.RelayTokenMax) >= relayTokenLen &&
+		len(s.execUpstreams) > 0 && s.execClient != nil {
+		if nodeName, err := mesh.ParseTarget(hostB); err == nil {
+			if upstreamName, upstream, ok := s.relayUpstreamForNode(caller, nodeName); ok {
+				extTimeout := externalRelayTimeout
+				mergeWindow = relayMergeWindow
+				sigTimeout = relayTimeout
+				baseCtx := ctx
+				if baseCtx == nil {
+					baseCtx = context.Background()
+				}
+				extCtx, extCancel = context.WithTimeout(baseCtx, extTimeout)
+				defer extCancel()
+				start = time.Now()
+				extCh = make(chan []externalRelay, 1)
+				go func() {
+					extCh <- s.queryExternalRelaysTimeout(extCtx, upstreamName, upstream, t.Room(), nodeName, extTimeout)
+				}()
+			}
+		}
+	}
+
+	var offers []link.RelayOffer
+	if !req.Exit {
+		peers := s.Mesh.PickRelays(t.Room(), caller, t.NodeKey(), ip, req.Candidates, maxRelays)
+		offers = s.setupRelays(ctx, caller, hostB, t, peers, req.Candidates)
+	}
+
+	if extCh != nil {
+		var extRelays []externalRelay
+		if len(offers) > 0 {
+			select {
+			case extRelays = <-extCh:
+			default:
+				if rem := mergeWindow - time.Since(start); rem > 0 {
+					timer := time.NewTimer(rem)
+					select {
+					case extRelays = <-extCh:
+					case <-timer.C:
+					case <-extCtx.Done():
+					}
+					timer.Stop()
+				}
+			}
+		} else {
+			select {
+			case extRelays = <-extCh:
+			default:
+				select {
+				case extRelays = <-extCh:
+				case <-extCtx.Done():
+				}
+			}
+		}
+		if len(extRelays) > 0 {
+			offers = append(offers, s.setupExternalRelays(ctx, caller, hostB, t, extRelays, sigTimeout)...)
+		}
+	}
+
 	if len(offers) == 0 {
 		s.metrics.IncSignal("peer_relay_arm", "no_relay")
 		return link.RelayResp{Error: "no peer relay available", Code: link.ErrCodeNoRelay}
 	}
 	s.metrics.IncSignal("peer_relay_arm", "ok")
 	return link.RelayResp{OK: true, Relays: offers}
+}
+
+func (s *Server) relayUpstreamForNode(callerKey, nodeName string) (string, *ExecUpstream, bool) {
+	if len(s.execUpstreams) == 0 || s.execClient == nil {
+		return "", nil, false
+	}
+	res, ok, err := s.Mesh.Store.Lookup(callerKey)
+	if err != nil || !ok {
+		return "", nil, false
+	}
+	nd, ok := res.Room.Node(nodeName)
+	if !ok || nd.Upstream == "" {
+		return "", nil, false
+	}
+	upstream, ok := s.execUpstreams[nd.Upstream]
+	if !ok || !upstream.hasCap(ExecCapRelays) {
+		return "", nil, false
+	}
+	return nd.Upstream, upstream, true
+}
+
+func (s *Server) queryExternalRelaysTimeout(ctx context.Context, upstreamName string, upstream *ExecUpstream, roomID, nodeName string, timeout time.Duration) []externalRelay {
+	if upstream == nil || !upstream.hasCap(ExecCapRelays) || s.execClient == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := s.buildExecRequest(reqCtx, upstream.URL, execRequest{
+		User:   upstreamName,
+		RoomID: roomID,
+		Args:   []string{"relays", nodeName},
+	}, "")
+	if err != nil {
+		slog.Debug("external relays request build failed", "upstream", upstreamName, "room", roomID, "node", nodeName, "err", err)
+		return nil
+	}
+
+	resp, err := s.execClient.Do(req)
+	if err != nil {
+		slog.Debug("external relays request failed", "upstream", upstreamName, "room", roomID, "node", nodeName, "err", err)
+		return nil
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, externalRelayMaxBody))
+		slog.Debug("external relays non-200 response", "upstream", upstreamName, "room", roomID, "node", nodeName, "status", resp.StatusCode)
+		return nil
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, externalRelayMaxBody+1))
+	if err != nil {
+		slog.Debug("external relays body read failed", "upstream", upstreamName, "room", roomID, "node", nodeName, "err", err)
+		return nil
+	}
+	if len(body) > externalRelayMaxBody {
+		slog.Debug("external relays body exceeded limit", "upstream", upstreamName, "room", roomID, "node", nodeName)
+		return nil
+	}
+
+	var parsed externalRelaysResp
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		slog.Debug("external relays malformed json", "upstream", upstreamName, "room", roomID, "node", nodeName, "err", err)
+		return nil
+	}
+
+	valid := make([]externalRelay, 0, len(parsed.Relays))
+	for _, r := range parsed.Relays {
+		if strings.TrimSpace(r.Name) == "" || !isValidExternalRelayHost(r.Host) || r.Port < 1 || r.Port > 65535 {
+			continue
+		}
+		valid = append(valid, r)
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	return valid
+}
+
+func isValidExternalRelayHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Zone() == ""
+	}
+	if len(host) > 253 {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *Server) setupExternalRelays(ctx context.Context, caller, hostB string, tB *mesh.Target, relays []externalRelay, timeout time.Duration) []link.RelayOffer {
+	offers := make([]link.RelayOffer, 0, len(relays))
+	for _, r := range relays {
+		vni := newRelayVNI()
+		punchTok := newRelayToken()
+		if vni == 0 || punchTok == "" {
+			continue
+		}
+		exp := time.Now().Add(relayTokenTTL)
+		tokA, err := signRelayToken(s.execSigner, vni, tB.Room(), relayTokenRoleA, exp)
+		if err != nil {
+			continue
+		}
+		tokB, err := signRelayToken(s.execSigner, vni, tB.Room(), relayTokenRoleB, exp)
+		if err != nil {
+			continue
+		}
+		cands := []link.Candidate{{Type: "host", Host: r.Host, Port: r.Port}}
+
+		go func(vni uint32, cands []link.Candidate, tokB, punchTok string) {
+			stB, err := s.openRelay(ctx, caller, hostB, tB, link.RelayControl{
+				Role:           "target",
+				VNI:            vni,
+				RelayCands:     cands,
+				Token:          tokB,
+				PunchToken:     punchTok,
+				BindLifetimeMs: relayBindLifetimeMs,
+			}, timeout)
+			if err == nil {
+				stB.Close()
+			}
+		}(vni, cands, tokB, punchTok)
+
+		offers = append(offers, link.RelayOffer{
+			Name:          r.Name,
+			Candidates:    cands,
+			VNI:           vni,
+			Token:         tokA,
+			TargetHostKey: tB.HostKey(),
+			PunchToken:    punchTok,
+			External:      true,
+		})
+	}
+	return offers
 }
 
 // setupRelays arms each picked relay in parallel and returns the offers that
@@ -293,8 +537,9 @@ func (s *Server) openRelay(ctx context.Context, caller, host string, t *mesh.Tar
 		if ctx == nil {
 			ctx = context.Background()
 		}
+		stale := t.LeaseEpoch()
 		wakeCtx, cancel := context.WithDeadline(ctx, deadline)
-		werr := s.wakeIfOffline(wakeCtx, caller, host, err)
+		werr := s.wakeIfOffline(wakeCtx, caller, host, err, stale, stale != "")
 		cancel()
 		if werr != nil {
 			return nil, werr

@@ -76,13 +76,38 @@ private func consumeCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
   return String(cString: ptr)
 }
 
-private func parseJSONDict(_ raw: String) -> [String: Any] {
-  guard let data = raw.data(using: .utf8),
-        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-  else {
-    return [:]
+private struct CFFIPacketTunnelEngine: TunnPacketTunnelEngine {
+  func setExit(tunID: String, nodeName: String) -> String {
+    consumeCString(c_tunn_tun_set_exit(tunID, nodeName))
   }
-  return obj
+
+  func setRoutePolicy(tunID: String, policy: String) -> String {
+    consumeCString(c_tunn_tun_set_route_policy(tunID, policy))
+  }
+
+  func setRewriteHosts(tunID: String, originsJSON: String) -> String {
+    consumeCString(c_tunn_tun_set_rewrite_hosts(tunID, originsJSON))
+  }
+
+  func updateNodes(tunID: String, nodesJSON: String) -> String {
+    consumeCString(c_tunn_tun_update_nodes(tunID, nodesJSON))
+  }
+
+  func status(tunID: String) -> String {
+    consumeCString(c_tunn_tun_status(tunID))
+  }
+
+  func setDefaultInterface(tunID: String, ifIndex: UInt32) -> String {
+    consumeCString(c_tunn_tun_set_default_interface(tunID, ifIndex))
+  }
+
+  func configureDebugLog(dirPath: String, enabled: Bool) -> String {
+    consumeCString(c_tunn_debug_log_configure(dirPath, enabled ? 1 : 0))
+  }
+
+  func clearDebugLog() -> String {
+    consumeCString(c_tunn_debug_log_clear())
+  }
 }
 
 // MARK: - PacketTunnelProvider
@@ -109,12 +134,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   }
 
   private let workQueue = DispatchQueue(label: "sh.tunn.packet-tunnel.work")
+  private let engine = CFFIPacketTunnelEngine()
+  private lazy var controller: TunnPacketTunnelController = {
+    let ctrl = TunnPacketTunnelController(engine: engine)
+    ctrl.onDebugLogStateChanged = { [weak self] _ in
+      self?.syncMemLogTimer()
+    }
+    return ctrl
+  }()
   private var pathMonitor: NWPathMonitor?
   private var memLogTimer: DispatchSourceTimer?
-  private var debugLogEnabled: Bool = false
-  private var tunID: String?
   private var activeLaunchID: String?
-  private var lastBoundInterfaceIndex: UInt32 = 0
 
   override func startTunnel(
     options: [String: NSObject]?,
@@ -127,7 +157,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       }
       self.activeLaunchID = nil
       TunnVpnShared.clearLastError()
-      self.configureDebugLog(enabled: TunnVpnShared.readDebugLogEnabled())
+      self.controller.configureDebugLog(enabled: TunnVpnShared.readDebugLogEnabled())
 
       guard let config = self.loadStartConfig() else {
         self.failStart(
@@ -161,90 +191,88 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.failStart(settingsError, completionHandler: completionHandler)
             return
           }
-        guard let rawFd = self.resolveUtunFileDescriptor() else {
-          self.failStart(
-            self.makeError(code: 1002, message: "Could not locate utun file descriptor."),
-            completionHandler: completionHandler
-          )
-          return
-        }
-
-        // Duplicate the utun descriptor and transfer ownership unconditionally
-        // to tunn_tun_start: Go closes dupFd on every error path as well as on
-        // tunn_tun_stop, leaving NEPacketTunnelFlow's original fd untouched.
-        let dupFd = dup(rawFd)
-        guard dupFd >= 0 else {
-          self.failStart(
-            self.makeError(code: 1003, message: "dup(utun) failed with errno \(errno)."),
-            completionHandler: completionHandler
-          )
-          return
-        }
-
-        // Start the engine with exitNode="" first so we can bind Darwin's
-        // physical interface (IP_BOUND_IF) BEFORE dialing the initial exit node
-        // over QUIC.
-        let startReply = consumeCString(
-          c_tunn_tun_start(
-            dupFd,
-            Self.tunnelMTU,
-            config.relay,
-            config.user,
-            keyPEM,
-            config.hostKeyLine,
-            config.nodesJSON,
-            "",
-            config.routePolicy,
-            config.upstreamDNS
-          )
-        )
-        let dict = parseJSONDict(startReply)
-        if let errMsg = dict["error"] as? String, !errMsg.isEmpty {
-          self.failStart(
-            self.makeError(code: 1004, message: errMsg),
-            completionHandler: completionHandler
-          )
-          return
-        }
-        guard let id = dict["id"] as? String, !id.isEmpty else {
-          self.failStart(
-            self.makeError(code: 1005, message: "tunn_tun_start returned no tunnel id."),
-            completionHandler: completionHandler
-          )
-          return
-        }
-
-        self.tunID = id
-        if !config.rewriteHosts.isEmpty,
-           let rewriteData = try? JSONEncoder().encode(config.rewriteHosts),
-           let rewriteJSON = String(data: rewriteData, encoding: .utf8)
-        {
-          _ = consumeCString(c_tunn_tun_set_rewrite_hosts(id, rewriteJSON))
-        }
-        if let initialIfIndex = Self.detectInitialPhysicalInterfaceIndex() {
-          self.lastBoundInterfaceIndex = initialIfIndex
-          _ = consumeCString(c_tunn_tun_set_default_interface(id, initialIfIndex))
-        }
-        self.startPathMonitor()
-        self.syncMemLogTimer()
-
-        let trimmedExit = config.exitNode.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedExit.isEmpty {
-          let exitReply = consumeCString(c_tunn_tun_set_exit(id, trimmedExit))
-          let exitDict = parseJSONDict(exitReply)
-          if let errMsg = exitDict["error"] as? String, !errMsg.isEmpty {
-            self.stopMemLogTimer()
-            self.stopPathMonitor()
-            _ = consumeCString(c_tunn_tun_stop(id))
-            self.tunID = nil
+          guard let rawFd = self.resolveUtunFileDescriptor() else {
             self.failStart(
-              self.makeError(code: 1006, message: errMsg),
+              self.makeError(code: 1002, message: "Could not locate utun file descriptor."),
               completionHandler: completionHandler
             )
             return
           }
-        }
-        completionHandler(nil)
+
+          // Duplicate the utun descriptor and transfer ownership unconditionally
+          // to tunn_tun_start: Go closes dupFd on every error path as well as on
+          // tunn_tun_stop, leaving NEPacketTunnelFlow's original fd untouched.
+          let dupFd = dup(rawFd)
+          guard dupFd >= 0 else {
+            self.failStart(
+              self.makeError(code: 1003, message: "dup(utun) failed with errno \(errno)."),
+              completionHandler: completionHandler
+            )
+            return
+          }
+
+          // Start the engine with exitNode="" first so we can bind Darwin's
+          // physical interface (IP_BOUND_IF) BEFORE dialing the initial exit node
+          // over QUIC.
+          let startReply = consumeCString(
+            c_tunn_tun_start(
+              dupFd,
+              Self.tunnelMTU,
+              config.relay,
+              config.user,
+              keyPEM,
+              config.hostKeyLine,
+              config.nodesJSON,
+              "",
+              config.routePolicy,
+              config.upstreamDNS
+            )
+          )
+          let dict = TunnPacketTunnelController.parseJSONDict(startReply)
+          if let errMsg = dict["error"] as? String, !errMsg.isEmpty {
+            self.failStart(
+              self.makeError(code: 1004, message: errMsg),
+              completionHandler: completionHandler
+            )
+            return
+          }
+          guard let id = dict["id"] as? String, !id.isEmpty else {
+            self.failStart(
+              self.makeError(code: 1005, message: "tunn_tun_start returned no tunnel id."),
+              completionHandler: completionHandler
+            )
+            return
+          }
+
+          if !config.rewriteHosts.isEmpty,
+             let rewriteData = try? JSONEncoder().encode(config.rewriteHosts),
+             let rewriteJSON = String(data: rewriteData, encoding: .utf8)
+          {
+            _ = self.engine.setRewriteHosts(tunID: id, originsJSON: rewriteJSON)
+          }
+          self.controller.activateTunnel(
+            id: id,
+            initialInterfaceIndex: Self.detectInitialPhysicalInterfaceIndex()
+          )
+          self.startPathMonitor()
+
+          let trimmedExit = config.exitNode.trimmingCharacters(in: .whitespacesAndNewlines)
+          if !trimmedExit.isEmpty {
+            let exitReply = self.engine.setExit(tunID: id, nodeName: trimmedExit)
+            let exitDict = TunnPacketTunnelController.parseJSONDict(exitReply)
+            if let errMsg = exitDict["error"] as? String, !errMsg.isEmpty {
+              self.stopMemLogTimer()
+              self.stopPathMonitor()
+              _ = consumeCString(c_tunn_tun_stop(id))
+              self.controller.deactivateTunnel()
+              self.failStart(
+                self.makeError(code: 1006, message: errMsg),
+                completionHandler: completionHandler
+              )
+              return
+            }
+          }
+          completionHandler(nil)
         }
       }
     }
@@ -264,9 +292,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       )
       self.stopMemLogTimer()
       self.stopPathMonitor()
-      if let id = self.tunID {
+      if let id = self.controller.deactivateTunnel() {
         _ = consumeCString(c_tunn_tun_stop(id))
-        self.tunID = nil
       }
       if reason != .superceded, let launchID = self.activeLaunchID {
         TunnVpnShared.clearStartState(matchingLaunchID: launchID)
@@ -295,64 +322,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler?(nil)
         return
       }
-      guard let request = try? JSONDecoder().decode(TunnVpnIpcRequest.self, from: messageData) else {
-        self.reply(
-          TunnVpnIpcResponse(ok: false, error: "Invalid IPC request payload."),
-          to: completionHandler
-        )
-        return
-      }
-      switch request.cmd {
-      case .setDebugLog:
-        self.configureDebugLog(enabled: request.enabled ?? false)
-        self.reply(TunnVpnIpcResponse(ok: true), to: completionHandler)
-        return
-      case .clearDebugLog:
-        _ = consumeCString(c_tunn_debug_log_clear())
-        TunnVpnShared.clearExtDebugLogs()
-        self.reply(TunnVpnIpcResponse(ok: true), to: completionHandler)
-        return
-      case .setExit, .setRoutePolicy, .setRewriteHosts, .updateNodes, .status:
-        break
-      }
-      guard let id = self.tunID else {
-        self.reply(
-          TunnVpnIpcResponse(ok: false, error: "Tunnel engine is not running."),
-          to: completionHandler
-        )
-        return
-      }
-
-      let rawJSON: String
-      switch request.cmd {
-      case .setExit:
-        rawJSON = consumeCString(c_tunn_tun_set_exit(id, request.node ?? ""))
-      case .setRoutePolicy:
-        rawJSON = consumeCString(c_tunn_tun_set_route_policy(id, request.policy ?? ""))
-      case .setRewriteHosts:
-        rawJSON = consumeCString(c_tunn_tun_set_rewrite_hosts(id, request.rewriteHostsJSON ?? "[]"))
-      case .updateNodes:
-        rawJSON = consumeCString(c_tunn_tun_update_nodes(id, request.nodesJSON ?? "[]"))
-      case .status:
-        rawJSON = consumeCString(c_tunn_tun_status(id))
-      case .setDebugLog, .clearDebugLog:
-        return
-      }
-
-      let dict = parseJSONDict(rawJSON)
-      if let errMsg = dict["error"] as? String, !errMsg.isEmpty {
-        self.reply(TunnVpnIpcResponse(ok: false, error: errMsg), to: completionHandler)
-        return
-      }
-      self.reply(
-        TunnVpnIpcResponse(
-          ok: (dict["ok"] as? Bool) ?? true,
-          node: dict["node"] as? String,
-          status: dict["status"] as? String,
-          policy: dict["policy"] as? String
-        ),
-        to: completionHandler
-      )
+      let response = self.controller.handleAppMessageData(messageData)
+      self.reply(response, to: completionHandler)
     }
   }
 
@@ -442,25 +413,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private func stopPathMonitor() {
     pathMonitor?.cancel()
     pathMonitor = nil
-    lastBoundInterfaceIndex = 0
+    controller.resetInterfaceBinding()
   }
 
   private func handlePathUpdate(_ path: Network.NWPath) {
-    guard let id = tunID else {
+    guard controller.tunID != nil else {
       return
     }
     let ifIndex = Self.pickPhysicalInterfaceIndex(from: path)
     TunnVpnShared.appendDebugLog(
-      "pathUpdate status=\(path.status) ifIndex=\(ifIndex?.description ?? "nil") prev=\(lastBoundInterfaceIndex) \(Self.formatMemorySummary())"
+      "pathUpdate status=\(path.status) ifIndex=\(ifIndex?.description ?? "nil") prev=\(controller.lastBoundInterfaceIndex) \(Self.formatMemorySummary())"
     )
-    guard let ifIndex = ifIndex else {
-      return
-    }
-    if ifIndex == lastBoundInterfaceIndex {
-      return
-    }
-    lastBoundInterfaceIndex = ifIndex
-    _ = consumeCString(c_tunn_tun_set_default_interface(id, ifIndex))
+    controller.handleInterfaceChange(ifIndex)
   }
 
   private static func pickPhysicalInterfaceIndex(from path: Network.NWPath) -> UInt32? {
@@ -525,7 +489,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   // MARK: - Memory watermark logging
 
   private func syncMemLogTimer() {
-    if debugLogEnabled && tunID != nil {
+    if controller.debugLogEnabled && controller.tunID != nil {
       if memLogTimer == nil {
         startMemLogTimer()
       }
@@ -543,7 +507,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       leeway: .seconds(5)
     )
     timer.setEventHandler { [weak self] in
-      guard let self = self, self.debugLogEnabled, self.tunID != nil else {
+      guard let self = self, self.controller.debugLogEnabled, self.controller.tunID != nil else {
         return
       }
       TunnVpnShared.appendDebugLog("mem \(Self.formatMemorySummary())")
@@ -593,16 +557,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   }
 
   // MARK: - Helpers
-
-  private func configureDebugLog(enabled: Bool) {
-    debugLogEnabled = enabled
-    if enabled, let dirPath = TunnVpnShared.debugLogDirURL?.path, !dirPath.isEmpty {
-      _ = consumeCString(c_tunn_debug_log_configure(dirPath, 1))
-    } else {
-      _ = consumeCString(c_tunn_debug_log_configure("", 0))
-    }
-    syncMemLogTimer()
-  }
 
   private static func describeStopReason(_ reason: NEProviderStopReason) -> String {
     switch reason {

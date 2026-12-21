@@ -343,3 +343,118 @@ func TestPresencePeriodicResyncDropsPhantom(t *testing.T) {
 	f.mr.Del(redisNodeKey(gpu))
 	waitOnlineNames(t, b, f.room)
 }
+
+func TestRedisNodeRegistrationAndHoldsNode(t *testing.T) {
+	t.Parallel()
+	f := newRedisFleet(t)
+	a, b := f.edge(t, "a"), f.edge(t, "b")
+	gpu := newKey(t)
+	if _, err := a.AddNode(f.room, gpu, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+
+	if a.HoldsNode(f.room, gpu) {
+		t.Fatal("HoldsNode before connect = true, want false")
+	}
+	if a.NodeAttachable(f.room, gpu) || b.NodeAttachable(f.room, gpu) {
+		t.Fatal("NodeAttachable before connect = true, want false")
+	}
+	if reg, ok := a.NodeRegistration(f.room, gpu); ok || reg != "" {
+		t.Fatalf("NodeRegistration before connect = (%q, %v), want (\"\", false)", reg, ok)
+	}
+
+	// Connect on b: b holds it locally, a sees it remotely via presence + lease.
+	n1 := connectGPU(t, b, gpu)
+	waitOnlineNames(t, a, f.room, "gpu")
+	if !b.HoldsNode(f.room, gpu) {
+		t.Fatal("b.HoldsNode = false, want true")
+	}
+	if a.HoldsNode(f.room, gpu) {
+		t.Fatal("a.HoldsNode = true, want false")
+	}
+	if !b.NodeAttachable(f.room, gpu) {
+		t.Fatal("b.NodeAttachable = false, want true")
+	}
+	if !a.NodeAttachable(f.room, gpu) {
+		t.Fatal("a.NodeAttachable = false, want true")
+	}
+	if a.NodeAttachable("other-room", gpu) {
+		t.Fatal("wrong-room NodeAttachable = true, want false")
+	}
+	reg1, ok := a.NodeRegistration(f.room, gpu)
+	if !ok || reg1 == "" {
+		t.Fatalf("a.NodeRegistration = (%q, %v), want non-empty, true", reg1, ok)
+	}
+	if regB, ok := b.NodeRegistration(f.room, gpu); !ok || regB != reg1 {
+		t.Fatalf("b.NodeRegistration = (%q, %v), want (%q, true)", regB, ok, reg1)
+	}
+	if reg, ok := a.NodeRegistration("other-room", gpu); ok || reg != "" {
+		t.Fatalf("wrong-room NodeRegistration = (%q, %v), want (\"\", false)", reg, ok)
+	}
+	// Target.LeaseEpoch is empty for a local target and equals the lease epoch for a remote target.
+	tLocal, err := b.Resolve(f.admin, "gpu")
+	if err != nil {
+		t.Fatalf("b.Resolve: %v", err)
+	}
+	if got := tLocal.LeaseEpoch(); got != "" {
+		t.Fatalf("local Target.LeaseEpoch() = %q, want \"\"", got)
+	}
+	tRemote, err := a.Resolve(f.admin, "gpu")
+	if err != nil {
+		t.Fatalf("a.Resolve: %v", err)
+	}
+	if got := tRemote.LeaseEpoch(); got != reg1 {
+		t.Fatalf("remote Target.LeaseEpoch() = %q, want %q", got, reg1)
+	}
+
+	// Lease-only (presence cleared) still reports the lease epoch.
+	rawLease, err := f.mr.Get(redisNodeKey(gpu))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.nodes.(*redisDirectory).clearPresence()
+	if reg, ok := a.NodeRegistration(f.room, gpu); !ok || reg != reg1 {
+		t.Fatalf("lease-only NodeRegistration = (%q, %v), want (%q, true)", reg, ok, reg1)
+	}
+
+	// Reconnect on b produces a strictly newer registration token.
+	n1.sess.Close()
+	waitFor(t, "b drops n1", func() bool { return !b.HoldsNode(f.room, gpu) && !f.mr.Exists(redisNodeKey(gpu)) })
+	n2 := connectGPU(t, b, gpu)
+	waitOnlineNames(t, a, f.room, "gpu")
+	reg2, ok := a.NodeRegistration(f.room, gpu)
+	if !ok || reg2 == "" || reg2 == reg1 {
+		t.Fatalf("reattach NodeRegistration = (%q, %v), want distinct from %q", reg2, ok, reg1)
+	}
+
+	// Presence-only phantom (lease deleted from Redis) still reports reg2.
+	f.mr.Del(redisNodeKey(gpu))
+	if reg, ok := a.NodeRegistration(f.room, gpu); !ok || reg != reg2 {
+		t.Fatalf("presence-only phantom NodeRegistration = (%q, %v), want (%q, true)", reg, ok, reg2)
+	}
+
+	// Stale lease naming this edge (b) while b does not hold it is ignored.
+	n2.sess.Close()
+	waitFor(t, "b drops n2", func() bool { return !b.HoldsNode(f.room, gpu) && !f.mr.Exists(redisNodeKey(gpu)) })
+	waitOnlineNames(t, a, f.room)
+	if a.NodeAttachable(f.room, gpu) || b.NodeAttachable(f.room, gpu) {
+		t.Fatal("NodeAttachable after disconnect = true, want false")
+	}
+	if err := f.mr.Set(redisNodeKey(gpu), rawLease); err != nil {
+		t.Fatal(err)
+	}
+	if b.NodeAttachable(f.room, gpu) {
+		t.Fatal("self-naming stale lease NodeAttachable = true, want false")
+	}
+	if reg, ok := b.NodeRegistration(f.room, gpu); ok || reg != "" {
+		t.Fatalf("self-naming stale lease NodeRegistration = (%q, %v), want (\"\", false)", reg, ok)
+	}
+	// Remote edge a resolving against the stale lease gets its stale epoch.
+	tStale, err := a.Resolve(f.admin, "gpu")
+	if err != nil {
+		t.Fatalf("a.Resolve stale lease: %v", err)
+	}
+	if got := tStale.LeaseEpoch(); got != reg1 {
+		t.Fatalf("stale Target.LeaseEpoch() = %q, want %q", got, reg1)
+	}
+}

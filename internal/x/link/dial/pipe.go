@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -26,23 +27,28 @@ func (r *runner) openDirect(w *winner) net.Conn {
 		transportConn: newTransportConn(w.rw),
 		r:             r,
 		cancel:        cancel,
+		closed:        make(chan struct{}),
 	}
 }
 
 type directConn struct {
 	*transportConn
-	r         *runner
-	cancel    context.CancelFunc
-	closeOnce sync.Once
-	closeErr  error
+	r        *runner
+	cancel   context.CancelFunc
+	closing  atomic.Bool
+	closed   chan struct{}
+	closeErr error
 }
 
 func (c *directConn) Close() error {
-	c.closeOnce.Do(func() {
+	if c.closing.CompareAndSwap(false, true) {
+		defer close(c.closed)
 		c.cancel()
 		c.closeErr = c.transportConn.Close()
 		c.r.shutdownUDP()
-	})
+		return c.closeErr
+	}
+	<-c.closed
 	return c.closeErr
 }
 
@@ -232,6 +238,7 @@ func (r *runner) openResume(ctx context.Context, w *winner, carry <-chan *winner
 		runDone:     runDone,
 		upgradeDone: upgradeDone,
 		bgWG:        &bgWG,
+		closed:      make(chan struct{}),
 	}, nil
 }
 
@@ -244,25 +251,34 @@ type resumeConn struct {
 	upgradeDone <-chan struct{}
 	bgWG        *sync.WaitGroup
 
-	closeOnce sync.Once
-	closeErr  error
+	closing  atomic.Bool
+	closed   chan struct{}
+	closeErr error
 }
 
 // CloseWrite is a strict no-op on a resume session: the inner SSH protocol
 // carries the half-close, never the underlying resume VirtualConn.
 func (c *resumeConn) CloseWrite() error { return nil }
 
+// resumeCloseFlushTimeout bounds how long resumeConn.Close waits for the
+// resume session to deliver frameClose and observe peer teardown before
+// cancelling the session context.
+const resumeCloseFlushTimeout = 250 * time.Millisecond
+
 func (c *resumeConn) Close() error {
-	c.closeOnce.Do(func() {
+	if c.closing.CompareAndSwap(false, true) {
+		defer close(c.closed)
 		c.cl.OnTransport(nil)
+		c.closeErr = c.cl.CloseWithFlush(resumeCloseFlushTimeout)
 		c.cancel()
-		c.closeErr = c.cl.Close()
 		<-c.runDone
 		<-c.upgradeDone
 		c.bgWG.Wait()
 		c.r.clearActiveDirect()
 		c.r.shutdownUDP()
-	})
+		return c.closeErr
+	}
+	<-c.closed
 	return c.closeErr
 }
 
@@ -441,16 +457,30 @@ func (p *quicPipe) handshakeComplete() bool {
 	return c != nil && c.ConnectionState().TLS.HandshakeComplete
 }
 
+// closeQUICStreamAndConn terminates both directions of st and closes conn
+// promptly. For resume sessions, delivery of frameClose is confirmed by the
+// session's peer-close wait before this teardown runs, so this function must
+// not block abort paths.
+func closeQUICStreamAndConn(st *quic.Stream, conn *quic.Conn) error {
+	var err error
+	if st != nil {
+		st.CancelRead(0)
+		_ = st.SetWriteDeadline(time.Now()) // wake a flow-control-blocked writer without resetting; buffered bytes stay queued
+		err = st.Close()
+	}
+	if conn != nil {
+		_ = conn.CloseWithError(0, "")
+	}
+	return err
+}
+
 // Close terminates both directions of the stream and the connection, so a
 // blocked read against a stalled peer unblocks.
 func (p *quicPipe) Close() error {
 	if p.early != nil {
 		return p.early.close()
 	}
-	p.st.CancelRead(0)
-	err := p.st.Close()
-	_ = p.conn.CloseWithError(0, "")
-	return err
+	return closeQUICStreamAndConn(p.st, p.conn)
 }
 
 var (

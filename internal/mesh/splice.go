@@ -41,6 +41,15 @@ func (t *Target) Room() string { return t.room }
 // NodeKey is the target node's member key.
 func (t *Target) NodeKey() string { return t.key }
 
+// LeaseEpoch returns the registration epoch of the remote lease this target
+// was resolved from, or "" when this edge holds the node locally.
+func (t *Target) LeaseEpoch() string {
+	if t.lease != nil {
+		return string(t.lease.Epoch)
+	}
+	return ""
+}
+
 // Serves reports whether the node accepts streams of kind: as its tunnel
 // said in its hello, or, held elsewhere, as its lease records.
 func (t *Target) Serves(kind string) bool {
@@ -113,6 +122,19 @@ func (t *Target) Streams() []string {
 		return t.lease.Kinds
 	}
 	return nil
+}
+
+// RelayTokenMax returns the max Geneve bind-token length the node can encode:
+// read off the node when this edge holds it, else the lease the holding edge
+// wrote. Defaults to 63 (link.MaxDirectSNIToken) when unreported.
+func (t *Target) RelayTokenMax() int {
+	if t.node != nil {
+		return t.node.RelayTokenMax()
+	}
+	if t.lease != nil {
+		return normalizeRelayTokenMax(t.lease.RelayTokenMax)
+	}
+	return link.MaxDirectSNIToken
 }
 
 func (m *Mesh) offline(t *Target) error {

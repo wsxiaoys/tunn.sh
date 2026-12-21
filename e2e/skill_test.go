@@ -111,10 +111,21 @@ func TestSkillAndInstallers(t *testing.T) {
 			t.Errorf("stranger scp = %+v, want non-zero with 'not in a room'", r)
 		}
 
-		// 5. Paired app key (browser) is refused.
+		// 5. Paired app key (browser) can also copy the read-only skill.
+		browserSkills := filepath.Join(m.dir, "home-browser", ".agents", "skills")
+		if err := os.RemoveAll(browserSkills); err != nil {
+			t.Fatalf("clean browser skills dir: %v", err)
+		}
 		r = m.runHome("browser", "sh", "", "-c", "mkdir -p ~/.agents/skills && scp -r skills@tunn.sh:tunn ~/.agents/skills/")
-		if r.code == 0 || !strings.Contains(r.stderr, "paired app") {
-			t.Errorf("paired app scp = %+v, want non-zero with 'paired app'", r)
+		if r.code != 0 || r.stderr != "" {
+			t.Fatalf("paired app scp = %+v, want exit 0 with empty stderr", r)
+		}
+		appSkill, err := os.ReadFile(filepath.Join(browserSkills, "tunn", "SKILL.md"))
+		if err != nil {
+			t.Fatalf("paired app skill not copied: %v", err)
+		}
+		if string(appSkill) != string(served) {
+			t.Errorf("paired app skill differs from SFTP copy")
 		}
 	})
 
@@ -157,15 +168,23 @@ Host *
 			t.Fatalf("install: %+v", r)
 		}
 		b, _ := os.ReadFile(cfg)
-		got := string(b)
+		if !strings.Contains(string(b), "Include ") || !strings.Contains(string(b), "config.d/tunn.conf") {
+			t.Fatalf("installer did not add Include line:\n%s", string(b))
+		}
+		incPath := filepath.Join(home, ".ssh", "config.d", "tunn.conf")
+		ib, err := os.ReadFile(incPath)
+		if err != nil {
+			t.Fatalf("read include file: %v", err)
+		}
+		got := string(ib)
 		for _, want := range []string{"# >>> tunn.sh connect (managed) >>>", "Host *.tunn", "ProxyCommand ~/.local/bin/tunn dial -- %h %p"} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("installer did not write %q:\n%s", want, got)
 			}
 		}
-		// The managed block is last; it must not pin an identity (Host * does).
-		if block := got[strings.Index(got, "# >>> tunn.sh connect (managed) >>>"):]; strings.Contains(block, "IdentityFile") {
-			t.Errorf("installer pinned an identity in the managed block:\n%s", block)
+		// The included file must not pin an identity (Host * in ~/.ssh/config does).
+		if strings.Contains(got, "IdentityFile") {
+			t.Errorf("installer pinned an identity in the managed config:\n%s", got)
 		}
 		// The installer also puts the fetched client on PATH: ~/.local/bin/tunn
 		// points at the stable cache path.
@@ -191,15 +210,23 @@ Host *
 		if err != nil {
 			t.Fatal(err)
 		}
-		cfg := string(b)
+		if !strings.Contains(string(b), "Include ") || !strings.Contains(string(b), "config.d/tunn.conf") {
+			t.Errorf("~/.ssh/config missing Include line:\n%s", b)
+		}
+		incPath := filepath.Join(m.dir, "home-mac", ".ssh", "config.d", "tunn.conf")
+		ib, err := os.ReadFile(incPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inc := string(ib)
 		for _, want := range []string{
 			">>> tunn.sh connect (managed) >>>",
 			"Host *.tunn",
 			"ProxyCommand ~/.local/bin/tunn dial -- %h %p",
 			"  IdentityFile " + filepath.Join(m.dir, "mac"),
 		} {
-			if !strings.Contains(cfg, want) {
-				t.Errorf("managed block missing %q:\n%s", want, cfg)
+			if !strings.Contains(inc, want) {
+				t.Errorf("managed config missing %q:\n%s", want, inc)
 			}
 		}
 		if _, err := os.Stat(cfgPath + ".tunn.bak"); err != nil {
@@ -211,15 +238,19 @@ Host *
 		}
 		// Idempotent, and harmless while the node is up: a reconnect is refused by
 		// the running node's single-instance lock (exit 0, reported on stderr) but
-		// still rewrites the managed block — exactly one, and the node is left
-		// running.
+		// still rewrites the managed config — exactly one Include, and the node is
+		// left running.
 		res, output := m.refusedConnect("mac")
 		if res.code != connectDeclined {
 			t.Fatalf("reconnect: code %d, want %d:\n%s", res.code, connectDeclined, output)
 		}
 		b2, _ := os.ReadFile(cfgPath)
-		if n := strings.Count(string(b2), ">>> tunn.sh connect (managed) >>>"); n != 1 {
-			t.Fatalf("%d managed blocks after a refused reconnect:\n%s", n, b2)
+		if n := strings.Count(string(b2), "config.d/tunn.conf"); n != 1 {
+			t.Fatalf("%d Include lines after a refused reconnect:\n%s", n, b2)
+		}
+		ib2, _ := os.ReadFile(incPath)
+		if n := strings.Count(string(ib2), ">>> tunn.sh connect (managed) >>>"); n != 1 {
+			t.Fatalf("%d managed blocks after a refused reconnect:\n%s", n, ib2)
 		}
 		if r := m.runHome("mac", "sh", "", "-c", "ssh gpu.tunn 'echo alias-ok'"); r.code != 0 || !strings.Contains(r.stdout, "alias-ok") {
 			t.Fatalf("ssh gpu.tunn after a refused reconnect: %+v", r)

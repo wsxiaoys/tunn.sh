@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"maps"
+	"strconv"
 	"sync"
 	"time"
 
@@ -53,6 +54,9 @@ type nodeDirectory interface {
 	agentCounts(keys []string) map[string]proto.AgentCounts
 	// lastSeen returns when node key was last seen going offline, if known.
 	lastSeen(key string) (since time.Time, ok bool)
+	// registration returns an opaque token identifying the latest known
+	// registration of key in roomID, or ("", false) when none is known.
+	registration(roomID, key string) (string, bool)
 }
 
 // localAgents is one node's latest sealed agent blob in the in-process directory.
@@ -68,13 +72,16 @@ type localAgents struct {
 type localDirectory struct {
 	mu        sync.Mutex
 	nodes     map[string]map[string]*Node // room → member key → node
-	agentsMap map[string]localAgents      // member key → latest agent snapshot
-	seenAt    map[string]time.Time        // member key → last clean disconnect time
+	regs      map[string]uint64           // member key → registration seq for current node
+	nextReg   uint64
+	agentsMap map[string]localAgents // member key → latest agent snapshot
+	seenAt    map[string]time.Time   // member key → last clean disconnect time
 }
 
 func newLocalDirectory() *localDirectory {
 	return &localDirectory{
 		nodes:     map[string]map[string]*Node{},
+		regs:      map[string]uint64{},
 		agentsMap: map[string]localAgents{},
 		seenAt:    map[string]time.Time{},
 	}
@@ -90,6 +97,8 @@ func (d *localDirectory) put(n *Node) *Node {
 	}
 	old := room[n.Key]
 	room[n.Key] = n
+	d.nextReg++
+	d.regs[n.Key] = d.nextReg
 	delete(d.seenAt, n.Key)
 	if old != nil {
 		delete(d.agentsMap, n.Key)
@@ -105,11 +114,21 @@ func (d *localDirectory) remove(n *Node) {
 		if len(room) == 0 {
 			delete(d.nodes, n.Room)
 		}
+		delete(d.regs, n.Key)
 		if cur, ok := d.agentsMap[n.Key]; ok && cur.n == n {
 			delete(d.agentsMap, n.Key)
 		}
 		d.seenAt[n.Key] = time.Now()
 	}
+}
+
+func (d *localDirectory) registration(roomID, key string) (string, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.nodes[roomID][key] == nil {
+		return "", false
+	}
+	return strconv.FormatUint(d.regs[key], 10), true
 }
 
 func (d *localDirectory) lastSeen(key string) (time.Time, bool) {

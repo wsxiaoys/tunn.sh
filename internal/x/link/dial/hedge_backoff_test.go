@@ -555,9 +555,14 @@ func TestProbeUpgradeCancelsOnRedialAndDetach(t *testing.T) {
 			done <- err
 		}()
 
-		// Give probeUpgrade a moment to register its cancel func and block on raceMu,
-		// then simulate detach before releasing raceMu.
-		time.Sleep(20 * time.Millisecond)
+		// Wait until probeUpgrade has registered its cancel func (and is now
+		// blocked on raceMu), then simulate detach before releasing raceMu.
+		eventually(t, 2*time.Second, "upgradeProbeCancel registered", func() bool {
+			r.upgradeProbeMu.Lock()
+			registered := r.upgradeProbeCancel != nil
+			r.upgradeProbeMu.Unlock()
+			return registered
+		})
 		r.detachAt.Store(time.Now().UnixNano())
 		r.cancelUpgradeProbe()
 		r.raceMu.Unlock()

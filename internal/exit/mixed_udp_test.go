@@ -607,17 +607,12 @@ func TestMixedProxySOCKS5UDPAssociateUpstreamSessionClose(t *testing.T) {
 	}
 
 	// Association must be unregistered from MixedServer.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "dead UDP association to be unregistered", func() bool {
 		srv.udpMu.Lock()
 		n := len(srv.udpAssocs)
 		srv.udpMu.Unlock()
-		if n == 0 {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("timed out waiting for dead UDP association to be unregistered")
+		return n == 0
+	})
 }
 
 func TestListenLoopbackTCPAndUDPRetriesEphemeralUDPBindFailures(t *testing.T) {

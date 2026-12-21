@@ -575,3 +575,46 @@ func TestCanRoute(t *testing.T) {
 		})
 	}
 }
+
+func TestIsNoisyRoamIface(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{"awdl0", true},
+		{"AWDL0", true},
+		{"llw0", true},
+		{"anpi0", true},
+		{"anpi1", true},
+		{"ap1", true},
+		{"ipsec0", true},
+		{"bridge0", true},
+		{"bridge100", true},
+		{"lo0", true},
+		{"lo", true},
+		{"loopback", true},
+		{"Loopback", true},
+		{"", false},
+		{"Local Area Connection", false},
+		{"Local Area Connection 2", false},
+		{"Apple Mobile Device Ethernet", false},
+		{"bridge-lan", false},
+		{"bridge", false},
+		{"ap", false},
+		{"en0", false},
+		{"en1", false},
+		{"pdp_ip0", false},
+		{"utun3", false},
+		{"eth0", false},
+		{"wlan0", false},
+		{"wg0", false},
+		{"tailscale0", false},
+		{"rmnet_data0", false},
+	}
+	for _, tc := range cases {
+		if got := IsNoisyRoamIface(tc.name); got != tc.want {
+			t.Errorf("IsNoisyRoamIface(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

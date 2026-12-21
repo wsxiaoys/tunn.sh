@@ -124,7 +124,7 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 	logw := appDebugLog.writerFor("tun")
 	applyTUNMemoryLimit(logw)
 
-	sess, err := tunsession.Start(tunsession.Config{
+	sessCfg := tunsession.Config{
 		Device:          dev,
 		MTU:             mtu,
 		Relay:           cfg.Relay,
@@ -140,7 +140,9 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		Log:             logw,
 		ProtectOverride: currentTunProtectCallback,
 		OpenClient:      tunOpenClient,
-	})
+	}
+	platformTUNProfile().apply(&sessCfg)
+	sess, err := tunsession.Start(sessCfg)
 	if err != nil {
 		return errorJSON(err)
 	}

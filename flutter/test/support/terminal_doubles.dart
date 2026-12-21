@@ -237,6 +237,15 @@ class FakeTerminalSession implements SshTerminalSession {
     }
   }
 
+  /// Completes [done] with [error] to simulate an unexpected SSH stream error
+  /// (as opposed to a clean `stream_closed` via [close]).
+  void triggerStreamError([Object error = 'stream error']) {
+    alive = false;
+    if (!_done.isCompleted) {
+      _done.completeError(error);
+    }
+  }
+
   @override
   final ValueListenable<TunnelRoute?>? tunnelRoute;
 

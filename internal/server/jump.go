@@ -96,7 +96,8 @@ func (s *Server) openTarget(ctx context.Context, key, host, kind string) (*mesh.
 	}
 	st, err := s.Mesh.Open(t, kind)
 	if err != nil && errors.Is(err, mesh.ErrOffline) {
-		if werr := s.wakeIfOffline(ctx, key, host, err); werr != nil {
+		stale := t.LeaseEpoch()
+		if werr := s.wakeIfOffline(ctx, key, host, err, stale, stale != ""); werr != nil {
 			return nil, nil, werr
 		}
 		t, err = s.Mesh.Resolve(key, host)

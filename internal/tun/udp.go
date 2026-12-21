@@ -355,7 +355,10 @@ func (e *Engine) dispatchUDPDirect(srcIP netip.Addr, srcPort uint16, pkt udpOutb
 	default:
 		e.udpMu.Unlock()
 		e.logfRateLimited(&e.lastUDPLimitLogNS, limitLogInterval, "udp session limit (%d) reached; dropping %s:%d", e.cfg.MaxInFlightUDP, pkt.dstIP, pkt.dstPort)
-		return false
+		// Return true to consume/drop the packet silently so gVisor does not
+		// synthesize an ICMP port-unreachable (which surfaces as ECONNREFUSED on
+		// the client's connected UDP endpoint).
+		return true
 	}
 
 	if !e.tryAddWorker() {
@@ -553,7 +556,10 @@ func (e *Engine) dispatchUDPExit(srcIP netip.Addr, srcPort uint16, pkt udpOutbou
 	default:
 		e.udpMu.Unlock()
 		e.logfRateLimited(&e.lastUDPLimitLogNS, limitLogInterval, "udp session limit (%d) reached; dropping %s:%d", e.cfg.MaxInFlightUDP, pkt.dstIP, pkt.dstPort)
-		return false
+		// Return true to consume/drop the packet silently so gVisor does not
+		// synthesize an ICMP port-unreachable (which surfaces as ECONNREFUSED on
+		// the client's connected UDP endpoint).
+		return true
 	}
 
 	if !e.tryAddWorker() {

@@ -513,91 +513,144 @@ func TestRunSignalProxyNetChangeCleanExit(t *testing.T) {
 }
 
 // TestRunSignalProxyDoesNotDeleteReplacedSocket verifies B24: if cfg.Sock is
-// replaced by a new socket (new inode) before the old RunSignalProxy finishes
-// cleanup, the old proxy does NOT delete the new socket (both when the spawn
-// lock is released and checked via os.SameFile, and when the spawn lock is
-// currently held).
+// replaced by a new socket (new identity) before the old RunSignalProxy finishes
+// cleanup, the old proxy does NOT delete the new socket (when the spawn lock is
+// released and checked via socketIdentity, when the bound socket identity could
+// not be captured, and when the spawn lock is currently held).
 func TestRunSignalProxyDoesNotDeleteReplacedSocket(t *testing.T) {
 	t.Parallel()
-	for _, holdLock := range []bool{false, true} {
-		name := "samefile_guard"
-		if holdLock {
-			name = "trylock_guard"
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			rtDir := shortTempDir(t, "sigrep")
-			fw := newFakeSignalNetWatch()
-			cfg := SignalProxyConfig{
-				Relay:           "replace-" + name + ".example",
-				SSH:             []string{testExe(t), dialCLITestHelperArg + "sleep", "30s", "--"},
-				runtimeDir:      rtDir,
-				subscribeNetmon: fw.subscribe,
-				disableSSH443:   true,
-			}
-			sock := cfg.socketPath()
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			done := make(chan error, 1)
-			go func() {
-				done <- RunSignalProxy(ctx, cfg)
-			}()
-
-			if err := waitForSignal(ctx, sock); err != nil {
-				t.Fatalf("proxy never came up: %v", err)
-			}
-
-			// Simulate a concurrent spawner replacing sock with a fresh listener
-			// (new inode) before the old proxy's defer cleanup runs.
-			guard, err := flock.TryLock(cfg.lockPath(), 0o644)
-			if err != nil {
-				t.Fatalf("failed to acquire spawn lock: %v", err)
-			}
-			release := func() { _ = guard.Release() }
-			if err := os.Remove(sock); err != nil {
-				release()
-				t.Fatalf("remove old sock: %v", err)
-			}
-			newLn, err := net.Listen("unix", sock)
-			if err != nil {
-				release()
-				t.Fatalf("listen replacement sock: %v", err)
-			}
-			defer newLn.Close()
-			newInfo, err := os.Stat(sock)
-			if err != nil {
-				release()
-				t.Fatalf("stat replacement sock: %v", err)
-			}
-			if !holdLock {
-				release()
-			} else {
-				defer release()
-			}
-
-			// Trigger teardown of the old proxy.
-			fw.fire(netmon.ReasonWake)
+	runReplaceTest := func(t *testing.T, relay string, holdLock bool, socketIDFn func(string) (socketIdentity, error)) {
+		t.Helper()
+		t.Parallel()
+		rtDir := shortTempDir(t, "sigrep")
+		fw := newFakeSignalNetWatch()
+		var logBuf syncBuffer
+		// ready fires when RunSignalProxy reaches subscribeNetmon, which is
+		// after it bound cfg.Sock AND recorded its own socket identity and
+		// started the upstream child. A bare dial can succeed as soon as
+		// net.Listen returns (backlog), which would let the test replace the
+		// socket before the proxy captured its identity and race its startup.
+		ready := make(chan struct{}, 1)
+		subscribe := func(ctx context.Context) (<-chan netmon.Change, func()) {
+			ch, stop := fw.subscribe(ctx)
 			select {
-			case err := <-done:
-				if !errors.Is(err, ErrSignalNetChanged) {
-					t.Fatalf("RunSignalProxy returned %v, want ErrSignalNetChanged", err)
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("RunSignalProxy did not exit after net change")
+			case ready <- struct{}{}:
+			default:
 			}
+			return ch, stop
+		}
+		cfg := SignalProxyConfig{
+			Relay:           relay,
+			SSH:             []string{testExe(t), dialCLITestHelperArg + "sleep", "30s", "--"},
+			Log:             &logBuf,
+			runtimeDir:      rtDir,
+			subscribeNetmon: subscribe,
+			disableSSH443:   true,
+			socketIDFn:      socketIDFn,
+		}
+		sock := cfg.socketPath()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- RunSignalProxy(ctx, cfg)
+		}()
 
-			curInfo, err := os.Stat(sock)
+		select {
+		case <-ready:
+		case err := <-done:
+			t.Fatalf("proxy exited before becoming ready: %v\nproxy log:\n%s", err, logBuf.String())
+		case <-time.After(10 * time.Second):
+			t.Fatalf("proxy did not become ready\nproxy log:\n%s", logBuf.String())
+		}
+		if err := waitForSignal(ctx, sock); err != nil {
+			t.Fatalf("proxy never came up: %v\nproxy log:\n%s", err, logBuf.String())
+		}
+
+		// Simulate a concurrent spawner replacing sock with a fresh listener
+		// (new identity) before the old proxy's defer cleanup runs.
+		guard, err := flock.TryLock(cfg.lockPath(), 0o644)
+		if err != nil {
+			t.Fatalf("failed to acquire spawn lock: %v\nproxy log:\n%s", err, logBuf.String())
+		}
+		release := func() { _ = guard.Release() }
+
+		var oldID socketIdentity
+		if socketIDFn == nil && !holdLock {
+			oldID, err = statSocketIdentity(sock)
 			if err != nil {
-				t.Fatalf("replacement socket was deleted by old proxy: %v", err)
+				release()
+				t.Fatalf("stat old sock identity: %v\nproxy log:\n%s", err, logBuf.String())
 			}
-			if !os.SameFile(newInfo, curInfo) {
-				t.Fatal("socket inode changed unexpectedly")
+			t.Logf("old socket identity: %s", oldID)
+		}
+
+		if err := os.Remove(sock); err != nil {
+			release()
+			t.Fatalf("remove old sock: %v", err)
+		}
+		newLn, err := net.Listen("unix", sock)
+		if err != nil {
+			release()
+			t.Fatalf("listen replacement sock: %v", err)
+		}
+		defer newLn.Close()
+		newID, err := statSocketIdentity(sock)
+		if err != nil {
+			release()
+			t.Fatalf("stat replacement sock identity: %v", err)
+		}
+		t.Logf("replacement socket identity: %s", newID)
+		if oldID.valid() && oldID.same(newID) {
+			release()
+			t.Fatalf("replacement socket identity (%s) unexpectedly matched old socket identity (%s)", newID, oldID)
+		}
+		if !holdLock {
+			release()
+		} else {
+			defer release()
+		}
+
+		// Trigger teardown of the old proxy.
+		fw.fire(netmon.ReasonWake)
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrSignalNetChanged) {
+				t.Fatalf("RunSignalProxy returned %v, want ErrSignalNetChanged\nproxy log:\n%s", err, logBuf.String())
 			}
-			if !signalDialable(sock) {
-				t.Fatal("replacement socket is no longer dialable")
-			}
-		})
+		case <-time.After(3 * time.Second):
+			t.Fatalf("RunSignalProxy did not exit after net change\nproxy log:\n%s", logBuf.String())
+		}
+
+		if _, err := os.Stat(sock); err != nil {
+			t.Fatalf("replacement socket was deleted by old proxy: %v (old=%s new=%s)\nproxy log:\n%s", err, oldID, newID, logBuf.String())
+		}
+		curID, err := statSocketIdentity(sock)
+		if err != nil {
+			t.Fatalf("stat current sock identity: %v (old=%s new=%s)\nproxy log:\n%s", err, oldID, newID, logBuf.String())
+		}
+		if !newID.same(curID) {
+			t.Fatalf("socket identity changed unexpectedly (old=%s new=%s current=%s)\nproxy log:\n%s", oldID, newID, curID, logBuf.String())
+		}
+		if !signalDialable(sock) {
+			t.Fatalf("replacement socket is no longer dialable (old=%s new=%s current=%s)\nproxy log:\n%s", oldID, newID, curID, logBuf.String())
+		}
 	}
+
+	t.Run("samefile_guard", func(t *testing.T) {
+		t.Parallel()
+		t.Run("replaced_socket", func(t *testing.T) {
+			runReplaceTest(t, "replace-samefile.example", false, nil)
+		})
+		t.Run("identity_unknown", func(t *testing.T) {
+			runReplaceTest(t, "replace-unknown.example", false, func(string) (socketIdentity, error) {
+				return socketIdentity{}, errors.New("injected identity failure")
+			})
+		})
+	})
+	t.Run("trylock_guard", func(t *testing.T) {
+		runReplaceTest(t, "replace-trylock_guard.example", true, nil)
+	})
 }
 
 // TestSignalRequestRespawns proves the caller half: after the upstream dies and
@@ -890,13 +943,14 @@ func TestRunSignalProxyPersistentWaitsAfterRealFailure(t *testing.T) {
 }
 
 // TestSignalRequestRespectsContextDeadlineWithoutRetry verifies that the
-// desktop signaling timeout constants match internal/x/link/dial's canonical 8s bounds
-// and that a stalled `_signal` proxy fails promptly when the caller context
-// expires (without spawning or retrying for another timeout window).
+// desktop signaling timeout constants match the canonical 25s bounds (exceeding
+// the server's 20s cold-wake wait) and that a stalled `_signal` proxy fails
+// promptly when the caller context expires (without spawning or retrying for
+// another timeout window).
 func TestSignalRequestRespectsContextDeadlineWithoutRetry(t *testing.T) {
 	t.Parallel()
-	if link.PunchTimeout != 8*time.Second || link.RelaySignalTimeout != 8*time.Second || diag.ResolveTimeout != 8*time.Second {
-		t.Fatalf("timeouts = (%v, %v, %v), want all 8s", link.PunchTimeout, link.RelaySignalTimeout, diag.ResolveTimeout)
+	if link.PunchTimeout != 25*time.Second || link.RelaySignalTimeout != 25*time.Second || diag.ResolveTimeout != 25*time.Second {
+		t.Fatalf("timeouts = (%v, %v, %v), want all 25s", link.PunchTimeout, link.RelaySignalTimeout, diag.ResolveTimeout)
 	}
 	if signalRequestTimeout != link.PunchTimeout {
 		t.Fatalf("signalRequestTimeout = %v, want link.PunchTimeout (%v)", signalRequestTimeout, link.PunchTimeout)

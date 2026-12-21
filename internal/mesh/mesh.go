@@ -66,6 +66,9 @@ type Node struct {
 	Shell    string
 	Client   *proto.ClientBuild // client build the node reported in its hello (nil if omitted)
 	Kinds    []string           // stream kinds the node serves ("ssh", "web", "punch")
+	// relayTokenMax is the max Geneve bind-token length the node advertised in
+	// its hello (0 when omitted by an old node; RelayTokenMax returns 63 for 0).
+	relayTokenMax int
 	// PublicIP is the node's observed TCP source IP at this edge, from the
 	// node tunnel's RemoteAddr. It is what lets a peer-relay pick detect two
 	// co-located nodes behind disjoint private subnets (a sandbox/VM and its
@@ -156,6 +159,37 @@ func (n *Node) Candidates() []link.Candidate {
 
 // setCandidates replaces the node's candidates with the sanitized set c.
 func (n *Node) setCandidates(c []link.Candidate) { n.cands.Store(&c) }
+
+// RelayTokenMax returns the max Geneve bind-token length this node can encode
+// (63 when the node omitted the capability in its hello).
+func (n *Node) RelayTokenMax() int { return normalizeRelayTokenMax(n.relayTokenMax) }
+
+func cleanRelayTokenMax(v int) int {
+	if v <= 0 {
+		return 0
+	}
+	if v > link.GeneveMaxTokenLen {
+		return link.GeneveMaxTokenLen
+	}
+	return v
+}
+
+func normalizeRelayTokenMax(v int) int {
+	if v <= 0 {
+		return link.MaxDirectSNIToken
+	}
+	if v > link.GeneveMaxTokenLen {
+		return link.GeneveMaxTokenLen
+	}
+	return v
+}
+
+// RelayTokenCap returns the effective Geneve bind-token length cap supported
+// by both a node and a caller. Non-positive values mean an old peer that did
+// not advertise a cap (63); values above link.GeneveMaxTokenLen are clamped.
+func RelayTokenCap(nodeMax, callerMax int) int {
+	return min(normalizeRelayTokenMax(nodeMax), normalizeRelayTokenMax(callerMax))
+}
 
 // pushWelcome sends the initial TypeWelcome message and flushes any control
 // messages queued while the node was registered before its welcome went out.
@@ -335,9 +369,11 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	n := &Node{
 		Room: room.ID, Key: key,
 		HostKey: hello.HostKey, Platform: platform, Shell: hello.Shell,
-		Client: client,
-		Kinds:  cleanStreams(hello.Streams), PublicIP: cleanPublicIP(publicIP),
-		Since: time.Now(), sess: sess, ctrl: ctrl,
+		Client:        client,
+		Kinds:         cleanStreams(hello.Streams),
+		relayTokenMax: cleanRelayTokenMax(hello.RelayTokenMax),
+		PublicIP:      cleanPublicIP(publicIP),
+		Since:         time.Now(), sess: sess, ctrl: ctrl,
 	}
 	n.setCandidates(cleanCandidates(hello.Candidates))
 	n.setNAT(cleanNAT(hello.NAT))
@@ -653,6 +689,35 @@ func (m *Mesh) unregister(n *Node) {
 }
 
 func (m *Mesh) node(roomID, key string) *Node { return m.nodes.get(roomID, key) }
+
+// HoldsNode reports whether this edge currently holds an active tunnel for
+// key in roomID.
+func (m *Mesh) HoldsNode(roomID, key string) bool {
+	return m.node(roomID, key) != nil
+}
+
+// NodeAttachable reports whether key in roomID can be dialled from this edge
+// now: held here, or named by another edge's lease with an inter-edge
+// address (the shared holder lookup, which uses the live presence view or
+// Redis).
+func (m *Mesh) NodeAttachable(roomID, key string) bool {
+	if m.node(roomID, key) != nil {
+		return true
+	}
+	if m.peers == nil {
+		return false
+	}
+	l, ok := m.nodes.holder(key)
+	return ok && l.Room == roomID
+}
+
+// NodeRegistration returns an opaque token identifying the latest known
+// registration of key in roomID, and whether one exists. On Redis it considers
+// the locally held node, the presence view, and the shared lease (taking the
+// newest epoch); locally it returns a unique token per attach.
+func (m *Mesh) NodeRegistration(roomID, key string) (reg string, ok bool) {
+	return m.nodes.registration(roomID, key)
+}
 
 // LiveStreams is the live relayed work of this edge, by where the node is.
 type LiveStreams struct {

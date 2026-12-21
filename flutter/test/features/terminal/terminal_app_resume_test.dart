@@ -126,8 +126,8 @@ void main() {
         controller.writeTerminal('KEEP-ME\r\n');
         expect(controller.status, TerminalConnectionStatus.connected);
 
-        // Simulate an unexpected remote/socket drop.
-        fake.run((_) => unawaited(first.close()));
+        // Simulate an unexpected remote/socket stream error.
+        fake.run((_) => first.triggerStreamError('connection reset'));
         await pumpFakeMicrotasks(fake);
 
         // Retry 1 fires after initialDelay (10ms) and fails; retry 2 fires
@@ -224,7 +224,7 @@ void main() {
 
       fake.run((_) => unawaited(controller.connect()));
       await pumpFakeMicrotasks(fake);
-      fake.run((_) => unawaited(first.close()));
+      fake.run((_) => first.triggerStreamError('connection reset'));
       await pumpFakeMicrotasks(fake);
 
       // Retry 1 (5ms), retry 2 (10ms), then extra time to prove retries stop.
@@ -321,10 +321,10 @@ void main() {
         addTearDown(controller.dispose);
 
         await controller.connect();
-        await first.close();
+        first.triggerStreamError('connection reset');
         await Future<void>.delayed(Duration.zero);
 
-        expect(controller.status, TerminalConnectionStatus.disconnected);
+        expect(controller.status, TerminalConnectionStatus.failed);
         expect(controller.isReconnecting, isTrue);
       },
     );
@@ -531,9 +531,9 @@ void main() {
         await pumpFakeMicrotasks(fake);
         _expectReplayOnce(controller);
 
-        // Unexpected remote drop triggers _ctrl.clearStatus() (clearing muxer
-        // to '') before scheduleAutoReconnect() runs _reconnectSilently().
-        fake.run((_) => unawaited(sessions[0].close()));
+        // Unexpected remote stream error triggers _ctrl.clearStatus() (clearing
+        // muxer to '') before scheduleAutoReconnect() runs _reconnectSilently().
+        fake.run((_) => sessions[0].emitStdoutError(Exception('stream reset')));
         await pumpFakeMicrotasks(fake);
         expect(controller.muxer, isEmpty);
         expect(controller.isReconnecting, isTrue);

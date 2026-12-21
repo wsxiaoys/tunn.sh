@@ -78,13 +78,14 @@ func TestSkillsSFTP(t *testing.T) {
 	f := newSkillsTestFixture(t)
 	want := skill.Markdown(f.room)
 
-	// Device key and node key can both browse and read via SFTP as skills@.
+	// Device, node, and paired app keys can all browse and read via SFTP as skills@.
 	for _, tc := range []struct {
 		name   string
 		signer gossh.Signer
 	}{
 		{"device", f.device},
 		{"node", f.node},
+		{"app", f.app},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -180,7 +181,6 @@ func TestSkillsSFTP(t *testing.T) {
 		wantStderr string
 	}{
 		{"unknown_key", "skills", f.stranger, "not in a room"},
-		{"paired_app", "skills", f.app, "paired app"},
 		{"wrong_user", "alice", f.device, "sftp is only available for skills@"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -390,11 +390,11 @@ func TestSkillsLegacySCP(t *testing.T) {
 		}
 	})
 
-	t.Run("paired_app_refused", func(t *testing.T) {
+	t.Run("paired_app_allowed", func(t *testing.T) {
 		ac := dialSSHAs(t, f.addr, "skills", f.app)
-		_, _, stderr, code := runLegacySCP(t, ac, "scp -r -f tunn")
-		if code != 1 || !strings.Contains(stderr, "paired app") {
-			t.Errorf("app scp: code=%d stderr=%q", code, stderr)
+		files, scpErr, stderr, code := runLegacySCP(t, ac, "scp -r -f tunn")
+		if code != 0 || scpErr != "" || stderr != "" || files["tunn/SKILL.md"] != want {
+			t.Fatalf("app scp: code=%d scpErr=%q stderr=%q", code, scpErr, stderr)
 		}
 	})
 }
@@ -422,14 +422,16 @@ func TestSkillsSessionUsage(t *testing.T) {
 		t.Errorf("skills@ bogus: code=%d out=%q stderr=%q", code, out, stderr)
 	}
 
-	// Stranger and paired app are refused even with empty args.
+	// Paired app receives usage output on empty args.
+	ac := dialSSHAs(t, f.addr, "skills", f.app)
+	if out, stderr, code := runSSH(t, ac, ""); code != 0 || stderr != "" || !strings.Contains(out, "tunn") || !strings.Contains(out, wantSCP) {
+		t.Errorf("app skills@: code=%d stderr=%q out=%q", code, stderr, out)
+	}
+
+	// Stranger is refused even with empty args.
 	sc := dialSSHAs(t, f.addr, "skills", f.stranger)
 	if _, stderr, code := runSSH(t, sc, ""); code != 1 || !strings.Contains(stderr, "not in a room") {
 		t.Errorf("stranger skills@: code=%d stderr=%q", code, stderr)
-	}
-	ac := dialSSHAs(t, f.addr, "skills", f.app)
-	if _, stderr, code := runSSH(t, ac, ""); code != 1 || !strings.Contains(stderr, "paired app") {
-		t.Errorf("app skills@: code=%d stderr=%q", code, stderr)
 	}
 }
 

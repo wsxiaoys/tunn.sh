@@ -73,6 +73,10 @@ type Config struct {
 	Room     string
 	NodeName string
 
+	// OnDirectListener, when non-nil, is invoked once after the node's direct
+	// listener (and its session-resume manager) is constructed.
+	OnDirectListener func(*listener.Listener)
+
 	// hooks injects test seams without mutating package-level state. Nil in
 	// production; every accessor on *nodeHooks is nil-safe.
 	hooks *nodeHooks
@@ -333,6 +337,9 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	srv.direct = direct
 	defer direct.Close()
+	if cfg.OnDirectListener != nil {
+		cfg.OnDirectListener(direct)
+	}
 	go direct.Start(ctx)
 
 	// Start the muxer agent observer for the process lifetime so per-tab since

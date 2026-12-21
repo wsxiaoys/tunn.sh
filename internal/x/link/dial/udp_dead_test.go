@@ -119,10 +119,7 @@ func TestUDPTransportDetectsAsyncCloseAndRebinds(t *testing.T) {
 					if pc := r.packetConn(); pc != nil {
 						_ = pc.Close()
 					}
-					deadline := time.Now().Add(time.Second)
-					for !r.transportDead() && time.Now().Before(deadline) {
-						time.Sleep(5 * time.Millisecond)
-					}
+					eventually(t, time.Second, "transportDead()", r.transportDead)
 					return peer{
 						hostPub: pub,
 						cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},

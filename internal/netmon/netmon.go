@@ -411,6 +411,10 @@ func fingerprintWithRoute(addrs []netiface.Addr, route netiface.DefaultRoute) st
 	var b strings.Builder
 	var seenV6 map[string]struct{}
 	for _, a := range addrs {
+		isDefault := a.Iface != "" && (a.Iface == route.Iface4 || a.Iface == route.Iface6)
+		if !isDefault && netiface.IsNoisyRoamIface(a.Iface) {
+			continue
+		}
 		ip := a.IP.Unmap()
 		if ip.Is6() {
 			var pfxStr string
@@ -443,6 +447,9 @@ func fingerprintWithRoute(addrs []netiface.Addr, route netiface.DefaultRoute) st
 		b.WriteByte('/')
 		b.WriteString(strconv.Itoa(a.Prefix.Bits()))
 		b.WriteByte(';')
+	}
+	if b.Len() == 0 {
+		return ""
 	}
 	if route.Iface4 != "" || route.Gateway4.IsValid() {
 		b.WriteString("def4=")

@@ -34,6 +34,7 @@ class _NetworkSubViewBackButton extends StatelessWidget {
           label: const Text('Network'),
           style: TextButton.styleFrom(
             foregroundColor: scheme.primary,
+            splashFactory: NoSplash.splashFactory,
             padding: const EdgeInsets.symmetric(
               horizontal: TunnSpace.sm,
               vertical: TunnSpace.xs,
@@ -110,38 +111,41 @@ class _ExitNodeRow extends StatelessWidget {
         ? scheme.error
         : scheme.onSurfaceVariant;
 
-    return ListTile(
-      key: const ValueKey('network-exit-node-row'),
-      minTileHeight: tunnRowMinHeight,
-      contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
-      horizontalTitleGap: TunnSpace.md,
-      leading: TunnIconWell.icon(Icons.outbound_rounded),
-      title: Text(
-        'Exit node',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: rowTitle,
-      ),
-      subtitle: Text(
-        subtitleText,
-        maxLines: hasError ? 2 : 1,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodySmall?.copyWith(color: subtitleColor),
-      ),
-      trailing: isConnecting
-          ? SizedBox.square(
-              key: const ValueKey('network-exit-node-loading'),
-              dimension: 18,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                color: scheme.primary.withValues(alpha: 0.85),
+    return Theme(
+      data: theme.copyWith(splashFactory: NoSplash.splashFactory),
+      child: ListTile(
+        key: const ValueKey('network-exit-node-row'),
+        minTileHeight: tunnRowMinHeight,
+        contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
+        horizontalTitleGap: TunnSpace.md,
+        leading: TunnIconWell.icon(Icons.outbound_rounded),
+        title: Text(
+          'Exit node',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: rowTitle,
+        ),
+        subtitle: Text(
+          subtitleText,
+          maxLines: hasError ? 2 : 1,
+          overflow: TextOverflow.ellipsis,
+          style: theme.textTheme.bodySmall?.copyWith(color: subtitleColor),
+        ),
+        trailing: isConnecting
+            ? SizedBox.square(
+                key: const ValueKey('network-exit-node-loading'),
+                dimension: 18,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: scheme.primary.withValues(alpha: 0.85),
+                ),
+              )
+            : Icon(
+                Icons.chevron_right_rounded,
+                color: scheme.onSurfaceVariant,
               ),
-            )
-          : Icon(
-              Icons.chevron_right_rounded,
-              color: scheme.onSurfaceVariant,
-            ),
-      onTap: onTap,
+        onTap: onTap,
+      ),
     );
   }
 }
@@ -656,31 +660,34 @@ class _HostRewriteRow extends StatelessWidget {
     final rowTitle = _networkRowTitleStyle(theme);
     final subtitle = originCount == 1 ? '1 origin' : '$originCount origins';
 
-    return ListTile(
-      key: const ValueKey('network-host-rewrite-row'),
-      minTileHeight: tunnRowMinHeight,
-      contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
-      horizontalTitleGap: TunnSpace.md,
-      leading: TunnIconWell.icon(Icons.swap_horiz_rounded),
-      title: Text(
-        'Host rewrite',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: rowTitle,
-      ),
-      subtitle: Text(
-        subtitle,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodySmall?.copyWith(
+    return Theme(
+      data: theme.copyWith(splashFactory: NoSplash.splashFactory),
+      child: ListTile(
+        key: const ValueKey('network-host-rewrite-row'),
+        minTileHeight: tunnRowMinHeight,
+        contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
+        horizontalTitleGap: TunnSpace.md,
+        leading: TunnIconWell.icon(Icons.swap_horiz_rounded),
+        title: Text(
+          'Host rewrite',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: rowTitle,
+        ),
+        subtitle: Text(
+          subtitle,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: scheme.onSurfaceVariant,
+          ),
+        ),
+        trailing: Icon(
+          Icons.chevron_right_rounded,
           color: scheme.onSurfaceVariant,
         ),
+        onTap: onTap,
       ),
-      trailing: Icon(
-        Icons.chevron_right_rounded,
-        color: scheme.onSurfaceVariant,
-      ),
-      onTap: onTap,
     );
   }
 }

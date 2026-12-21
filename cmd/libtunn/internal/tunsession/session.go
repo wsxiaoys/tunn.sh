@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,12 +66,30 @@ type Config struct {
 	UpstreamDNS    string
 	Cache          link.CacheStore
 	SetExitTimeout time.Duration
+	// Optional TUN engine sizing overrides (zero leaves internal/tun defaults).
+	TCPCopyBufferSize       int
+	TCPReceiveBufferSize    int
+	TCPReceiveBufferMaxSize int
+	TCPSendBufferSize       int
+	TCPSendBufferMaxSize    int
+	MaxInFlightTCP          int
+	MaxInFlightUDP          int
+	UDPIdleTimeout          time.Duration
+	// IdleMemoryReleaseThreshold, when > 0, triggers debug.FreeOSMemory() on
+	// the periodic mem tick whenever HeapIdle - HeapReleased exceeds this
+	// threshold (even when diagnostic logging is disabled).
+	IdleMemoryReleaseThreshold uint64
 	// MemLogInterval controls how often the session logs Go heap, goroutine,
-	// and active TUN connection watermarks to Log. Zero defaults to 60s;
-	// negative values disable periodic ticks (the final watermark on Close
-	// is still emitted).
+	// and active TUN connection watermarks to Log (and evaluates
+	// IdleMemoryReleaseThreshold). Zero defaults to 60s; negative values
+	// disable periodic ticks (the final watermark on Close is still emitted).
 	MemLogInterval time.Duration
 	Log            io.Writer
+
+	// readMemStats and freeOSMemory override runtime.ReadMemStats and
+	// debug.FreeOSMemory for deterministic unit tests.
+	readMemStats func(*runtime.MemStats)
+	freeOSMemory func()
 
 	// ProtectOverride, if non-nil, is queried on every ProtectFD call. When it
 	// returns a non-nil callback (e.g. Android VpnService.protect), that
@@ -98,12 +117,15 @@ type mirroredNode struct {
 // Session owns a running TUN Engine together with its exit client, tnet
 // outbound client, room-node mirror, and socket protection / interface binder.
 type Session struct {
-	engine          atomic.Pointer[tun.Engine]
-	exitClient      *exit.Client
-	binder          *tun.InterfaceBinder
-	client          Client
-	protectOverride func() func(int) error
-	logw            io.Writer
+	engine                  atomic.Pointer[tun.Engine]
+	exitClient              *exit.Client
+	binder                  *tun.InterfaceBinder
+	client                  Client
+	protectOverride         func() func(int) error
+	logw                    io.Writer
+	idleMemReleaseThreshold uint64
+	readMemStats            func(*runtime.MemStats)
+	freeOSMemory            func()
 
 	nodesMu sync.Mutex
 	nodes   map[string]mirroredNode
@@ -138,13 +160,25 @@ func Start(cfg Config) (*Session, error) {
 
 	sessionLogf(logw, "tun: start mtu=%d policy=%s exit=%s", cfg.MTU, cfg.RoutePolicy.String(), strings.TrimSpace(cfg.ExitNode))
 
+	readMemStats := cfg.readMemStats
+	if readMemStats == nil {
+		readMemStats = runtime.ReadMemStats
+	}
+	freeOSMemory := cfg.freeOSMemory
+	if freeOSMemory == nil {
+		freeOSMemory = debug.FreeOSMemory
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Session{
-		binder:          &tun.InterfaceBinder{},
-		protectOverride: cfg.ProtectOverride,
-		logw:            logw,
-		ctx:             ctx,
-		cancel:          cancel,
+		binder:                  &tun.InterfaceBinder{},
+		protectOverride:         cfg.ProtectOverride,
+		logw:                    logw,
+		idleMemReleaseThreshold: cfg.IdleMemoryReleaseThreshold,
+		readMemStats:            readMemStats,
+		freeOSMemory:            freeOSMemory,
+		ctx:                     ctx,
+		cancel:                  cancel,
 	}
 
 	open := cfg.OpenClient
@@ -191,15 +225,23 @@ func Start(cfg Config) (*Session, error) {
 	router := exitroute.New(cfg.RoutePolicy)
 	router.SetDirectHosts(directHosts)
 	eng, err := tun.Start(tun.Config{
-		Device:      cfg.Device,
-		MTU:         cfg.MTU,
-		UpstreamDNS: strings.TrimSpace(cfg.UpstreamDNS),
-		ProtectFD:   s.ProtectFD,
-		Router:      router,
-		Exit:        s.exitClient,
-		DialNode:    s.DialNode,
-		DirectHosts: directHosts,
-		Log:         logw,
+		Device:                  cfg.Device,
+		MTU:                     cfg.MTU,
+		UpstreamDNS:             strings.TrimSpace(cfg.UpstreamDNS),
+		ProtectFD:               s.ProtectFD,
+		Router:                  router,
+		Exit:                    s.exitClient,
+		DialNode:                s.DialNode,
+		TCPCopyBufferSize:       cfg.TCPCopyBufferSize,
+		TCPReceiveBufferSize:    cfg.TCPReceiveBufferSize,
+		TCPReceiveBufferMaxSize: cfg.TCPReceiveBufferMaxSize,
+		TCPSendBufferSize:       cfg.TCPSendBufferSize,
+		TCPSendBufferMaxSize:    cfg.TCPSendBufferMaxSize,
+		MaxInFlightTCP:          cfg.MaxInFlightTCP,
+		MaxInFlightUDP:          cfg.MaxInFlightUDP,
+		UDPIdleTimeout:          cfg.UDPIdleTimeout,
+		DirectHosts:             directHosts,
+		Log:                     logw,
 	})
 	if err != nil {
 		sessionLogf(logw, "tun: start failed err=%v", err)
@@ -236,7 +278,7 @@ func Start(cfg Config) (*Session, error) {
 				case <-s.ctx.Done():
 					return
 				case <-ticker.C:
-					s.logMemStats()
+					s.logMemStats(true)
 				}
 			}
 		}()
@@ -450,7 +492,7 @@ func (s *Session) Close() {
 		if s.memLogDone != nil {
 			<-s.memLogDone
 		}
-		s.logMemStats()
+		s.logMemStats(false)
 		if eng := s.engine.Load(); eng != nil {
 			_ = eng.Close()
 		}
@@ -491,12 +533,20 @@ func logEnabled(w io.Writer) bool {
 	return true
 }
 
-func (s *Session) logMemStats() {
-	if !logEnabled(s.logw) {
+func (s *Session) logMemStats(allowRelease bool) {
+	shouldLog := logEnabled(s.logw)
+	shouldCheckRelease := allowRelease && s.idleMemReleaseThreshold > 0
+	if !shouldLog && !shouldCheckRelease {
 		return
 	}
 	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	s.readMemStats(&ms)
+	if shouldCheckRelease && ms.HeapIdle > ms.HeapReleased && ms.HeapIdle-ms.HeapReleased > s.idleMemReleaseThreshold {
+		s.freeOSMemory()
+	}
+	if !shouldLog {
+		return
+	}
 	var stats tun.Stats
 	if eng := s.engine.Load(); eng != nil {
 		stats = eng.Stats()
@@ -504,10 +554,11 @@ func (s *Session) logMemStats() {
 	const mib = 1024 * 1024
 	sessionLogf(
 		s.logw,
-		"tun: mem heap_alloc=%.1fMiB heap_inuse=%.1fMiB heap_idle=%.1fMiB sys=%.1fMiB gc=%d goroutines=%d tcp=%d udp=%d fakeip=%d",
+		"tun: mem heap_alloc=%.1fMiB heap_inuse=%.1fMiB heap_idle=%.1fMiB heap_released=%.1fMiB sys=%.1fMiB gc=%d goroutines=%d tcp=%d udp=%d fakeip=%d",
 		float64(ms.HeapAlloc)/mib,
 		float64(ms.HeapInuse)/mib,
 		float64(ms.HeapIdle)/mib,
+		float64(ms.HeapReleased)/mib,
 		float64(ms.Sys)/mib,
 		ms.NumGC,
 		runtime.NumGoroutine(),
