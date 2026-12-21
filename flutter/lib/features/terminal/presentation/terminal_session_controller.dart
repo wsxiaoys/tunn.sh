@@ -504,7 +504,7 @@ class TerminalSessionController extends ChangeNotifier {
   SshSessionAux? get _aux => _transport.aux;
 
   /// Opens a files session sharing the active terminal's SSH connection.
-  Future<SftpSession> openSftp() {
+  Future<SftpSession> openSftp() async {
     final aux = _aux;
     if (!isConnected) {
       throw const AppFailure('Not connected to a node.');
@@ -524,7 +524,7 @@ class TerminalSessionController extends ChangeNotifier {
   Future<ExecOutput> exec(
     String command, {
     Duration timeout = const Duration(seconds: 8),
-  }) {
+  }) async {
     final aux = _aux;
     if (aux == null || !isConnected) {
       throw const AppFailure('Not connected to a node.');
