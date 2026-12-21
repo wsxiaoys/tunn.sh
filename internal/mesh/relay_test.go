@@ -448,3 +448,77 @@ func TestPickRelaysLegReachability(t *testing.T) {
 		})
 	}
 }
+
+func TestRelayTokenCap(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		nodeMax   int
+		callerMax int
+		want      int
+	}{
+		{0, 0, 63},
+		{0, 255, 63},
+		{255, 0, 63},
+		{-1, 255, 63},
+		{255, -5, 63},
+		{63, 63, 63},
+		{63, 255, 63},
+		{108, 255, 108},
+		{255, 108, 108},
+		{108, 108, 108},
+		{999, 999, 255},
+		{999, 108, 108},
+		{255, 255, 255},
+	}
+	for _, tc := range cases {
+		if got := RelayTokenCap(tc.nodeMax, tc.callerMax); got != tc.want {
+			t.Errorf("RelayTokenCap(%d, %d) = %d; want %d", tc.nodeMax, tc.callerMax, got, tc.want)
+		}
+	}
+}
+
+func TestHelloRelayTokenMax(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+
+	// Old node: hello without relay_token_max defaults to 63.
+	connectHello(t, f.m, f.cpu, proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	// New node: hello with relay_token_max=255 reports 255.
+	connectHello(t, f.m, f.gpu, proto.Msg{
+		Type:          proto.TypeHello,
+		Platform:      "linux/amd64",
+		Streams:       []string{proto.StreamSSH},
+		RelayTokenMax: link.GeneveMaxTokenLen,
+	})
+	waitOnline(t, f.m, f.room, 2)
+
+	oldTarget, err := f.m.Resolve(f.admin, "cpu.tunn")
+	if err != nil {
+		t.Fatalf("Resolve cpu: %v", err)
+	}
+	if got := oldTarget.RelayTokenMax(); got != link.MaxDirectSNIToken {
+		t.Fatalf("old hello RelayTokenMax = %d; want %d", got, link.MaxDirectSNIToken)
+	}
+
+	newTarget, err := f.m.Resolve(f.admin, "gpu.tunn")
+	if err != nil {
+		t.Fatalf("Resolve gpu: %v", err)
+	}
+	if got := newTarget.RelayTokenMax(); got != link.GeneveMaxTokenLen {
+		t.Fatalf("new hello RelayTokenMax = %d; want %d", got, link.GeneveMaxTokenLen)
+	}
+
+	// Remote lease targets: absent (0) defaults to 63; populated reports value.
+	oldRemote := &Target{lease: &nodeLease{EdgeID: "edge-a"}}
+	if got := oldRemote.RelayTokenMax(); got != link.MaxDirectSNIToken {
+		t.Fatalf("old remote lease RelayTokenMax = %d; want %d", got, link.MaxDirectSNIToken)
+	}
+	newRemote := &Target{lease: &nodeLease{EdgeID: "edge-b", RelayTokenMax: link.GeneveMaxTokenLen}}
+	if got := newRemote.RelayTokenMax(); got != link.GeneveMaxTokenLen {
+		t.Fatalf("new remote lease RelayTokenMax = %d; want %d", got, link.GeneveMaxTokenLen)
+	}
+}

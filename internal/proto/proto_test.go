@@ -1364,3 +1364,59 @@ func TestWelcomeDownloadURLJSON(t *testing.T) {
 		t.Fatalf("empty DownloadURL must be omitted: %s", b)
 	}
 }
+
+func TestRelayTokenMaxJSON(t *testing.T) {
+	t.Parallel()
+
+	// Old hello without relay_token_max unmarshals to 0.
+	var old Msg
+	if err := json.Unmarshal([]byte(`{"type":"hello","version":1}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	if old.RelayTokenMax != 0 {
+		t.Fatalf("old hello RelayTokenMax = %d; want 0", old.RelayTokenMax)
+	}
+	b, err := json.Marshal(Msg{Type: TypeHello, Version: Version})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "relay_token_max") {
+		t.Fatalf("zero RelayTokenMax must be omitted: %s", b)
+	}
+
+	// New hello with relay_token_max=255 round-trips.
+	b, err = json.Marshal(Msg{Type: TypeHello, Version: Version, RelayTokenMax: link.GeneveMaxTokenLen})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"relay_token_max":255`) {
+		t.Fatalf("new hello JSON missing relay_token_max: %s", b)
+	}
+	var got Msg
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.RelayTokenMax != link.GeneveMaxTokenLen {
+		t.Fatalf("round-trip RelayTokenMax = %d; want %d", got.RelayTokenMax, link.GeneveMaxTokenLen)
+	}
+
+	// RelayReq round-trips relay_token_max and omits when 0.
+	rb, err := json.Marshal(link.RelayReq{Version: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rb), "relay_token_max") {
+		t.Fatalf("zero RelayReq.RelayTokenMax must be omitted: %s", rb)
+	}
+	rb, err = json.Marshal(link.RelayReq{Version: 1, RelayTokenMax: link.GeneveMaxTokenLen})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotReq link.RelayReq
+	if err := json.Unmarshal(rb, &gotReq); err != nil {
+		t.Fatal(err)
+	}
+	if gotReq.RelayTokenMax != link.GeneveMaxTokenLen {
+		t.Fatalf("round-trip RelayReq.RelayTokenMax = %d; want %d", gotReq.RelayTokenMax, link.GeneveMaxTokenLen)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -504,5 +505,77 @@ func TestRelayTableRejectsStaleCandidateRaceAndAllowsRoaming(t *testing.T) {
 	tt.forward(vni, cand1, makeQUICPkt("old-cand1"), writeTo)
 	if pkts := popSent(); len(pkts) != 0 {
 		t.Fatalf("old cand1 was still forwarded after roaming rebind: %+v", pkts)
+	}
+}
+
+func TestRelayTableInstallAndBindLongTokens(t *testing.T) {
+	t.Parallel()
+	tt := newRelayTable(5*time.Second, 10*time.Second, 8)
+	defer tt.Close()
+
+	const vni = uint32(0x445566)
+	tokA := strings.Repeat("a", 108)
+	tokB := strings.Repeat("b", 108)
+
+	// 256-char token is rejected.
+	if _, ok := tt.install(vni, strings.Repeat("x", link.GeneveMaxTokenLen+1), tokB, nil, nil, 0, 0); ok {
+		t.Fatal("install accepted tokA > GeneveMaxTokenLen")
+	}
+	if _, ok := tt.install(vni, tokA, strings.Repeat("y", link.GeneveMaxTokenLen+1), nil, nil, 0, 0); ok {
+		t.Fatal("install accepted tokB > GeneveMaxTokenLen")
+	}
+
+	// 108-char tokens install and complete the full 3-way bind.
+	if _, ok := tt.install(vni, tokA, tokB, nil, nil, 0, 0); !ok {
+		t.Fatal("install with 108-char tokens failed")
+	}
+
+	var (
+		mu   sync.Mutex
+		sent [][]byte
+	)
+	writeTo := func(p []byte, _ net.Addr) (int, error) {
+		mu.Lock()
+		sent = append(sent, append([]byte(nil), p...))
+		mu.Unlock()
+		return len(p), nil
+	}
+	popSent := func() [][]byte {
+		mu.Lock()
+		out := sent
+		sent = nil
+		mu.Unlock()
+		return out
+	}
+
+	addrA := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 41001}
+	addrB := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 20), Port: 41002}
+
+	for _, peer := range []struct {
+		addr *net.UDPAddr
+		tok  string
+	}{
+		{addrA, tokA},
+		{addrB, tokB},
+	} {
+		req := link.EncodeGeneveBindReq(vni, peer.tok)
+		if req == nil {
+			t.Fatalf("EncodeGeneveBindReq(%d-char) returned nil", len(peer.tok))
+		}
+		tt.handleControl(vni, peer.addr, req[link.GeneveHeaderLen:], writeTo)
+		pkts := popSent()
+		if len(pkts) != 1 {
+			t.Fatalf("BindReq drew %d responses; want 1", len(pkts))
+		}
+		nonce, ok := link.DecodeGeneveBindChallenge(pkts[0][link.GeneveHeaderLen:])
+		if !ok {
+			t.Fatal("response was not BindChallenge")
+		}
+		ans := link.EncodeGeneveBindAnswer(vni, nonce)
+		tt.handleControl(vni, peer.addr, ans[link.GeneveHeaderLen:], writeTo)
+		acks := popSent()
+		if len(acks) != 1 || !link.IsGeneveBindAck(acks[0][link.GeneveHeaderLen:]) {
+			t.Fatalf("BindAnswer did not draw BindAck: %d packet(s)", len(acks))
+		}
 	}
 }

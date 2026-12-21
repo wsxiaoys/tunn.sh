@@ -148,6 +148,9 @@ type RelayReq struct {
 	Candidates []Candidate `json:"candidates,omitempty"`
 	// Version is the relay protocol version the caller speaks; 0 = version 1.
 	Version int `json:"version,omitempty"`
+	// RelayTokenMax is the max Geneve bind-token length this peer can encode;
+	// absent/0 means 63 (old builds).
+	RelayTokenMax int `json:"relay_token_max,omitempty"`
 }
 
 // RelayOffer is one picked in-room relay R: how the caller reaches R, the
