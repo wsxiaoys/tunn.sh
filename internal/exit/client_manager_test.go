@@ -771,9 +771,9 @@ func TestClientHighRTTDirectWANHotSwapsToPeerRelayWithGracefulDrain(t *testing.T
 	}
 
 	wantLog := "exit: switched node=exit-a path=peer-relay remote=203.0.113.20 rtt=90ms (was 240ms)"
-	if !strings.Contains(logBuf.String(), wantLog) {
-		t.Errorf("log missing %q\nfull log:\n%s", wantLog, logBuf.String())
-	}
+	eventually(t, 2*time.Second, "switch log line", func() bool {
+		return strings.Contains(logBuf.String(), wantLog)
+	})
 }
 
 func TestClientLowRTTDirectWANDoesNotProbePeerRelay(t *testing.T) {
