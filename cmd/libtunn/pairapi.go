@@ -33,6 +33,12 @@ var (
 	pairCancels = map[string]*pairEntry{}
 )
 
+// pairNoJumpSentinel is passed as tnet.Config.Relay for the short-lived
+// pairing client so pairStart can distinguish a relay that omitted `jump` in
+// `welcome` (preserving the sentinel) from a relay that explicitly sent
+// `jump: "tunn.sh"`.
+const pairNoJumpSentinel = "\x00no-jump"
+
 // pairStart starts a background `/v1/pair` WebSocket pairing handshake backed
 // by a short-lived tnet.Client (leaving the shared libtunnClient untouched)
 // and delivers JSON event messages to post:
@@ -56,7 +62,10 @@ func pairStart(rawLink, keyPEM, label string, post func(string) bool) string {
 	if err != nil {
 		return errorJSON(err)
 	}
-	client, err := tnet.Open(context.Background(), tnet.Config{Signer: signer})
+	client, err := tnet.Open(context.Background(), tnet.Config{
+		Relay:  pairNoJumpSentinel,
+		Signer: signer,
+	})
 	if err != nil {
 		return errorJSON(err)
 	}
@@ -136,7 +145,7 @@ func pairStart(rawLink, keyPEM, label string, post func(string) bool) string {
 			"room": status.Room,
 			"name": status.Self,
 		}
-		if status.Relay != "" {
+		if status.Relay != "" && status.Relay != pairNoJumpSentinel {
 			reply["jump"] = status.Relay
 		}
 		post(jsonString(reply))

@@ -159,8 +159,9 @@ const String _emptyDialReplyError =
 /// `tunn_dial_write`, `tunn_dial_stop`, `tunn_dial_probe`, `tunn_netcheck`
 /// (the local NAT/edge check), `tunn_ping` (the four-route RTT diagnostic over
 /// the in-process relay client), `tunn_room_info`, `tunn_room_watch_start`,
-/// `tunn_room_watch_stop`, `tunn_relay_exec`, `tunn_relay_reset`,
-/// `tunn_ed25519_generate`, and `tunn_dial_free`.
+/// `tunn_room_watch_stop`, `tunn_pair_start`, `tunn_pair_stop`,
+/// `tunn_relay_exec`, `tunn_relay_reset`, `tunn_ed25519_generate`, and
+/// `tunn_dial_free`.
 ///
 /// On macOS the engine ships as the `libtunn.dylib` built by `make dial-lib`
 /// and linked into the app bundle; it is loaded there with [DynamicLibrary.open].
