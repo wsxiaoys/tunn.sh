@@ -924,8 +924,11 @@ func TestInfoStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{
-		Public:        ParsePublic("tunn.sh"),
-		execUpstreams: map[string]*url.URL{"now": nowURL},
+		Public: ParsePublic("tunn.sh"),
+		execUpstreams: map[string]*ExecUpstream{
+			"now":     {URL: nowURL, Ticket: true, Caps: map[string]bool{ExecCapTouch: true, ExecCapRelays: true}},
+			"notouch": {URL: nowURL, Ticket: true, Caps: map[string]bool{ExecCapRelays: true}},
+		},
 	}
 	dev := store.Device{Name: "dev", Key: "k-dev", Kind: store.KindSSH}
 	room := store.Room{
@@ -933,6 +936,7 @@ func TestInfoStatus(t *testing.T) {
 		Devices: []store.Device{dev},
 		Nodes: []store.Node{
 			{Name: "now-sleep", Key: "k-now-sleep", Upstream: "now"},
+			{Name: "notouch-off", Key: "k-notouch-off", Upstream: "notouch"},
 			{Name: "rig-unconfigured", Key: "k-rig-unconfigured", Upstream: "rig", Restricted: true},
 			{Name: "now-awake", Key: "k-now-awake", Upstream: "now"},
 			{Name: "plain-off", Key: "k-plain-off"},
@@ -961,6 +965,7 @@ func TestInfoStatus(t *testing.T) {
 
 	want := map[string]string{
 		"now-sleep":        nodeStatusSleeping,
+		"notouch-off":      nodeStatusOffline,
 		"rig-unconfigured": nodeStatusOffline,
 		"now-awake":        nodeStatusOnline,
 		"plain-off":        nodeStatusOffline,

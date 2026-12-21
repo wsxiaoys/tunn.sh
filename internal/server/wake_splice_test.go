@@ -40,11 +40,13 @@ func newStaleLeaseFixture(t *testing.T, upstreamName string, handler http.Handle
 	t.Helper()
 	mr := miniredis.RunT(t)
 
-	var execUpstreams map[string]string
+	var execUpstreams map[string]ExecUpstreamSpec
 	if handler != nil {
 		upstream := httptest.NewServer(handler)
 		t.Cleanup(upstream.Close)
-		execUpstreams = map[string]string{"now": upstream.URL}
+		execUpstreams = map[string]ExecUpstreamSpec{
+			"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+		}
 	}
 
 	a := newSSHTestServer(t, Config{
@@ -425,9 +427,11 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 		// lease into its presence view (Online shows the node, while b does
 		// not hold it).
 		c := newSSHTestServer(t, Config{
-			RedisURL:      "redis://" + f.mr.Addr(),
-			EdgeAddr:      freeEdgeAddr(t),
-			ExecUpstreams: map[string]string{"now": upstream.URL},
+			RedisURL: "redis://" + f.mr.Addr(),
+			EdgeAddr: freeEdgeAddr(t),
+			ExecUpstreams: map[string]ExecUpstreamSpec{
+				"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+			},
 		})
 		waitFor(t, "waker presence view loads stale lease", func() bool {
 			return serverHasOnlineNode(c, f.room.ID, f.nodeKey)
@@ -460,7 +464,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 
 		wakeDone := make(chan error, 1)
 		go func() {
-			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"], staleReg, true)
+			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"].URL, staleReg, true)
 		}()
 
 		select {
@@ -520,7 +524,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 
 		wakeDone := make(chan error, 1)
 		go func() {
-			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"], staleReg, true)
+			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"].URL, staleReg, true)
 		}()
 
 		select {
@@ -572,7 +576,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 			t.Fatalf("stale NodeRegistration = (%q, %v), want non-empty, true", staleReg, ok)
 		}
 
-		err := c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"], staleReg, true)
+		err := c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"].URL, staleReg, true)
 		want := "tunn.sh: " + f.nodeName + " did not wake in time"
 		if err == nil || err.Error() != want {
 			t.Fatalf("runWake with stale presence and no reattach = %v, want %q", err, want)
@@ -594,7 +598,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 			t.Fatal("NodeAttachable for self-naming stale lease = true, want false")
 		}
 
-		err := f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.a.execUpstreams["now"], "", false)
+		err := f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.a.execUpstreams["now"].URL, "", false)
 		want := "tunn.sh: " + f.nodeName + " did not wake in time"
 		if err == nil || err.Error() != want {
 			t.Fatalf("runWake with self-naming stale lease = %v, want %q", err, want)
@@ -628,7 +632,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 		})
 
 		start := time.Now()
-		err = f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.a.execUpstreams["now"], "", false)
+		err = f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.a.execUpstreams["now"].URL, "", false)
 		if err != nil {
 			t.Fatalf("runWake with already-attached remote node = %v, want nil", err)
 		}

@@ -107,11 +107,11 @@ func (s *Server) ExecPublicKey() ed25519.PublicKey {
 }
 
 // handleExecSession serves sessions routed to a configured exec upstream for `<user>@<host>`.
-func (s *Server) handleExecSession(sess ssh.Session, user string, upstream *url.URL, res store.LookupResult, ok bool) {
+func (s *Server) handleExecSession(sess ssh.Session, user string, upstream *ExecUpstream, res store.LookupResult, ok bool) {
 	_ = sess.Exit(s.cmdExec(sess, user, upstream, sess.Command(), res, ok))
 }
 
-func (s *Server) cmdExec(sess ssh.Session, user string, upstream *url.URL, args []string, res store.LookupResult, ok bool) int {
+func (s *Server) cmdExec(sess ssh.Session, user string, upstream *ExecUpstream, args []string, res store.LookupResult, ok bool) int {
 	if !ok || !res.IsDevice() || res.Device.Kind != store.KindSSH {
 		if !ok {
 			fmt.Fprintf(sess.Stderr(), "tunn.sh: unknown key; run `%s` to create a room first, or use an ssh device key\n", s.Public.SSH())
@@ -124,11 +124,15 @@ func (s *Server) cmdExec(sess ssh.Session, user string, upstream *url.URL, args 
 	if args == nil {
 		args = []string{}
 	}
-	ticket, err := s.mintTicket(res.Room.ID, res.Room.Rev, user, execTicketTTL)
-	if err != nil {
-		slog.Warn("exec ticket mint failed", "user", user, "room", res.Room.ID, "err", err)
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: failed to mint enrollment ticket")
-		return 1
+	var ticket string
+	if upstream.Ticket {
+		var err error
+		ticket, err = s.mintTicket(res.Room.ID, res.Room.Rev, user, execTicketTTL)
+		if err != nil {
+			slog.Warn("exec ticket mint failed", "user", user, "room", res.Room.ID, "err", err)
+			fmt.Fprintln(sess.Stderr(), "tunn.sh: failed to mint enrollment ticket")
+			return 1
+		}
 	}
 	payload := execRequest{
 		User:   user,
@@ -136,7 +140,7 @@ func (s *Server) cmdExec(sess ssh.Session, user string, upstream *url.URL, args 
 		Ticket: ticket,
 		Args:   args,
 	}
-	req, err := s.buildExecRequest(sess.Context(), upstream, payload, clientIP(sess.RemoteAddr()))
+	req, err := s.buildExecRequest(sess.Context(), upstream.URL, payload, clientIP(sess.RemoteAddr()))
 	if err != nil {
 		if errors.Is(err, errExecSignerUnavailable) {
 			slog.Warn("exec signer not initialized", "user", user, "room", res.Room.ID)

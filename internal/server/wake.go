@@ -75,14 +75,14 @@ func (s *Server) wakeIfOffline(ctx context.Context, callerKey, host string, offl
 	if !ok || nd.Upstream == "" {
 		return offlineErr
 	}
-	upstreamURL, ok := s.execUpstreams[nd.Upstream]
-	if !ok {
+	upstream, ok := s.execUpstreams[nd.Upstream]
+	if !ok || !upstream.hasCap(ExecCapTouch) {
 		return offlineErr
 	}
 
 	sfKey := res.Room.ID + "\x00" + nd.Name
 	ch := s.wakeGroup.DoChan(sfKey, func() (any, error) {
-		return nil, s.runWake(res.Room.ID, res.Room.Rev, nd.Key, nd.Name, nd.Upstream, upstreamURL, baseline, hasBaseline)
+		return nil, s.runWake(res.Room.ID, res.Room.Rev, nd.Key, nd.Name, nd.Upstream, upstream.URL, baseline, hasBaseline)
 	})
 	select {
 	case <-ctx.Done():

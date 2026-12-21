@@ -156,10 +156,12 @@ func TestConnectTicketE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newSSHTestServer(t, Config{
-		HostKeyPath:   filepath.Join(dir, "host_ed25519"),
-		RoomsDir:      filepath.Join(dir, "rooms"),
-		ClientPath:    clientBin,
-		ExecUpstreams: map[string]string{"ops": upstream.URL},
+		HostKeyPath: filepath.Join(dir, "host_ed25519"),
+		RoomsDir:    filepath.Join(dir, "rooms"),
+		ClientPath:  clientBin,
+		ExecUpstreams: map[string]ExecUpstreamSpec{
+			"ops": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+		},
 	})
 	addr := listenSSHTest(t, s, false).Addr().String()
 
@@ -491,10 +493,12 @@ func TestConnectTicketUpstreamResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newSSHTestServer(t, Config{
-		HostKeyPath:   filepath.Join(dir, "host_ed25519"),
-		RoomsDir:      filepath.Join(dir, "rooms"),
-		ClientPath:    clientBin,
-		ExecUpstreams: map[string]string{"now": upstream.URL},
+		HostKeyPath: filepath.Join(dir, "host_ed25519"),
+		RoomsDir:    filepath.Join(dir, "rooms"),
+		ClientPath:  clientBin,
+		ExecUpstreams: map[string]ExecUpstreamSpec{
+			"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+		},
 	})
 	addr := listenSSHTest(t, s, false).Addr().String()
 
