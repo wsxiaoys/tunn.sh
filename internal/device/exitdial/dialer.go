@@ -36,6 +36,7 @@ type DialerConfig struct {
 	SocketControl   func(network, address string, c syscall.RawConn) error
 	Resolver        func() *net.Resolver
 	ResolveDirect   func(ctx context.Context, host string) (netip.Addr, error)
+	OnBypassIP      func(ip netip.Addr)
 	NewTransport    func(cfg relayssh.RelayClientConfig) link.RelayTransport
 	NodeDialTimeout func() time.Duration
 	Log             io.Writer
@@ -93,13 +94,17 @@ func (d *Dialer) buildRelayTransport(target string) link.RelayTransport {
 	return relayssh.NewRelayClient(rcfg)
 }
 
+func (d *Dialer) reportBypassIP(ip netip.Addr) {
+	if d.cfg.OnBypassIP != nil && ip.IsValid() {
+		d.cfg.OnBypassIP(ip.Unmap())
+	}
+}
+
 // resolveDirectStunPrimary resolves the relay host's primary STUN address
 // (<relayHost>:3478) over the protected direct resolver so dial never looks up
-// tunn.sh through a TUN engine's own Fake-IP DNS.
+// tunn.sh through a TUN engine's own Fake-IP DNS, and reports the resolved
+// relay host IP to OnBypassIP.
 func (d *Dialer) resolveDirectStunPrimary(ctx context.Context, dcfg *dial.Config) {
-	if dcfg.StunPrimary != "" || d.cfg.ResolveDirect == nil {
-		return
-	}
 	relayHost := strings.TrimSpace(dcfg.Relay)
 	if h, _, err := net.SplitHostPort(relayHost); err == nil {
 		relayHost = h
@@ -109,14 +114,20 @@ func (d *Dialer) resolveDirectStunPrimary(ctx context.Context, dcfg *dial.Config
 		return
 	}
 	if ip, err := netip.ParseAddr(relayHost); err == nil {
-		if ip.IsLoopback() {
-			return
+		d.reportBypassIP(ip)
+		if !ip.IsLoopback() && dcfg.StunPrimary == "" {
+			dcfg.StunPrimary = net.JoinHostPort(ip.Unmap().String(), "3478")
 		}
-		dcfg.StunPrimary = net.JoinHostPort(ip.Unmap().String(), "3478")
+		return
+	}
+	if d.cfg.ResolveDirect == nil {
 		return
 	}
 	if ip, err := d.cfg.ResolveDirect(ctx, relayHost); err == nil && ip.IsValid() {
-		dcfg.StunPrimary = net.JoinHostPort(ip.Unmap().String(), "3478")
+		d.reportBypassIP(ip)
+		if dcfg.StunPrimary == "" {
+			dcfg.StunPrimary = net.JoinHostPort(ip.Unmap().String(), "3478")
+		}
 	}
 }
 
@@ -129,6 +140,7 @@ func (d *Dialer) buildDialConfig(ctx context.Context, target string) dial.Config
 		Cache:          d.cfg.Cache,
 		SocketControl:  d.cfg.SocketControl,
 		RelayTransport: d.buildRelayTransport(target),
+		OnPeerEndpoint: d.reportBypassIP,
 	}
 	device.ApplyDialEnv(&dcfg, "", "")
 	d.resolveDirectStunPrimary(ctx, &dcfg)
@@ -188,12 +200,16 @@ func (d *Dialer) DialExit(ctx context.Context, node exit.ExitNode) (exit.DialRes
 	signerSource := func(context.Context) ([]ssh.Signer, func(), error) {
 		return []ssh.Signer{d.cfg.Signer}, nil, nil
 	}
-	return DialExit(ctx, ExitDialConfig{
+	res, err := DialExit(ctx, ExitDialConfig{
 		BuildDialConfig: d.buildDialConfig,
 		SignerSource:    signerSource,
 		Log:             d.cfg.Log,
 		LogPrefix:       d.cfg.LogPrefix,
 	}, node)
+	if err == nil {
+		d.reportBypassIP(res.RemoteIP)
+	}
+	return res, err
 }
 
 // DialSSHConn runs ssh.NewClientConn over conn with a real handshake deadline

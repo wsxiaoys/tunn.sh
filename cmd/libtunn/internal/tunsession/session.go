@@ -203,6 +203,11 @@ func Start(cfg Config) (*Session, error) {
 			}
 			return netip.Addr{}, errors.New("tun: engine unavailable")
 		},
+		OnBypassIP: func(ip netip.Addr) {
+			if eng := s.engine.Load(); eng != nil {
+				eng.AddBypassIP(ip)
+			}
+		},
 		Logf: func(format string, args ...any) {
 			sessionLogf(logw, format, args...)
 		},
@@ -224,6 +229,7 @@ func Start(cfg Config) (*Session, error) {
 	directHosts := defaultDirectHosts()
 	router := exitroute.New(cfg.RoutePolicy)
 	router.SetDirectHosts(directHosts)
+	engineDirectHosts := appendDirectHost(directHosts, cfg.Relay)
 	eng, err := tun.Start(tun.Config{
 		Device:                  cfg.Device,
 		MTU:                     cfg.MTU,
@@ -240,7 +246,7 @@ func Start(cfg Config) (*Session, error) {
 		MaxInFlightTCP:          cfg.MaxInFlightTCP,
 		MaxInFlightUDP:          cfg.MaxInFlightUDP,
 		UDPIdleTimeout:          cfg.UDPIdleTimeout,
-		DirectHosts:             directHosts,
+		DirectHosts:             engineDirectHosts,
 		Log:                     logw,
 	})
 	if err != nil {
@@ -521,6 +527,22 @@ func defaultDirectHosts() []string {
 		}
 	}
 	return hosts
+}
+
+// appendDirectHost returns a copy of base with raw's host (port and IPv6
+// brackets stripped) appended when non-empty.
+func appendDirectHost(base []string, raw string) []string {
+	out := make([]string, len(base), len(base)+1)
+	copy(out, base)
+	h := strings.TrimSpace(raw)
+	if hostOnly, _, err := net.SplitHostPort(h); err == nil {
+		h = hostOnly
+	}
+	h = strings.Trim(strings.TrimSpace(h), "[]")
+	if h != "" {
+		out = append(out, h)
+	}
+	return out
 }
 
 func logEnabled(w io.Writer) bool {

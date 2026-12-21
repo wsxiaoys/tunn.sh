@@ -5,12 +5,15 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/quic-go/quic-go"
+
+	"tunn.sh/internal/x/link/internal/geneve"
 )
 
 type exitTransport struct {
@@ -36,6 +39,7 @@ type ExitConn struct {
 	socketControl  func(network, address string, c syscall.RawConn) error
 	migrateTimeout time.Duration
 	remoteAddr     net.Addr
+	peerIP         netip.Addr
 
 	trMu            sync.Mutex
 	trClosed        bool
@@ -102,6 +106,56 @@ func (e *ExitConn) closeCore() error {
 		}
 	})
 	return e.closeErr
+}
+
+// PeerIP returns the underlying peer IP targeted by this exit connection:
+// for peer-relay exits the relay candidate IP unwrapped from the Geneve
+// address, and for direct/direct-wan exits the exit node's UDP remote IP.
+func (e *ExitConn) PeerIP() netip.Addr {
+	if e == nil {
+		return netip.Addr{}
+	}
+	if e.peerIP.IsValid() {
+		return e.peerIP.Unmap()
+	}
+	if e.remoteAddr != nil {
+		if ip := peerIPFromAddr(e.remoteAddr); ip.IsValid() {
+			return ip
+		}
+	}
+	if e.Conn != nil {
+		return peerIPFromAddr(e.Conn.RemoteAddr())
+	}
+	return netip.Addr{}
+}
+
+func peerIPFromAddr(addr net.Addr) netip.Addr {
+	if addr == nil {
+		return netip.Addr{}
+	}
+	switch a := addr.(type) {
+	case geneve.Addr:
+		if a.Relay.IsValid() {
+			return a.Relay.Addr().Unmap()
+		}
+	case *geneve.Addr:
+		if a != nil && a.Relay.IsValid() {
+			return a.Relay.Addr().Unmap()
+		}
+	case *net.UDPAddr:
+		if a != nil && a.Zone == "" {
+			if ip, ok := netip.AddrFromSlice(a.IP); ok {
+				return ip.Unmap()
+			}
+		}
+	case *net.TCPAddr:
+		if a != nil && a.Zone == "" {
+			if ip, ok := netip.AddrFromSlice(a.IP); ok {
+				return ip.Unmap()
+			}
+		}
+	}
+	return netip.Addr{}
 }
 
 // Close closes the QUIC connection, stops any auto-migration goroutine, and
@@ -193,6 +247,11 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 	if la := qconn.LocalAddr(); la != nil {
 		initLocalAddr = la.String()
 	}
+	peerIP := w.peerIP
+	if !peerIP.IsValid() {
+		peerIP = peerIPFromAddr(qconn.RemoteAddr())
+	}
+	r.reportPeerEndpoint(peerIP)
 	return &ExitConn{
 		Conn:            qconn,
 		PathKind:        w.kind,
@@ -201,6 +260,7 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 		socketControl:   cfg.SocketControl,
 		migrateTimeout:  cfg.ActiveMigrateTimeout,
 		remoteAddr:      qconn.RemoteAddr(),
+		peerIP:          peerIP,
 		activeLocalAddr: initLocalAddr,
 		closeFn: func() error {
 			cerr := qconn.CloseWithError(0, "")

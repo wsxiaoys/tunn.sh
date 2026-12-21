@@ -48,6 +48,7 @@ type Config struct {
 	SocketControl func(network, address string, c syscall.RawConn) error
 	Resolver      func() *net.Resolver // lazy, same shape as exitdial.DialerConfig.Resolver
 	ResolveDirect func(ctx context.Context, host string) (netip.Addr, error)
+	OnBypassIP    func(ip netip.Addr)
 	Logf          func(format string, args ...any) // nil => discard
 }
 
@@ -182,6 +183,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		SocketControl:   cfg.SocketControl,
 		Resolver:        resolverFn,
 		ResolveDirect:   cfg.ResolveDirect,
+		OnBypassIP:      cfg.OnBypassIP,
 		Log:             logOut,
 	})
 	nodePool := exitdial.NewNodePool(exitdial.NodePoolConfig{

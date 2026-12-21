@@ -1085,6 +1085,155 @@ func TestIsBypassIPDirectHostsAndExitRemoteIP(t *testing.T) {
 	}
 }
 
+type remoteIPMockExit struct {
+	*mockExitDialer
+	remoteIP netip.Addr
+}
+
+func (r *remoteIPMockExit) RemoteIP() netip.Addr { return r.remoteIP }
+
+func TestBypassIPPeerRelayExitRoutesDirectTCPAndUDP(t *testing.T) {
+	t.Parallel()
+	relayIP := netip.MustParseAddr("38.55.96.70")
+	otherIP := netip.MustParseAddr("198.51.100.99")
+
+	t.Run("exit_remote_ip_routes_direct_tcp_and_udp", func(t *testing.T) {
+		t.Parallel()
+		exitMock := &mockExitDialer{udpReplyPref: "exit:"}
+		var directProtCalls atomic.Int32
+		protCh := make(chan struct{}, 8)
+
+		h := newTestHarness(t, Config{
+			Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+			Exit:           &remoteIPMockExit{mockExitDialer: exitMock, remoteIP: relayIP},
+			UDPIdleTimeout: time.Second,
+			ProtectFD: func(fd int) error {
+				directProtCalls.Add(1)
+				select {
+				case protCh <- struct{}{}:
+				default:
+				}
+				return errors.New("direct-attempted-in-test")
+			},
+		})
+
+		if !h.engine.IsBypassIP(relayIP) {
+			t.Fatalf("expected peer-relay exit IP %s to be bypassed", relayIP)
+		}
+
+		// TCP to relayIP must take ActionDirect (invoking ProtectFD), not ActionExit.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if conn, err := h.dialTCP(ctx, relayIP, 41641); err == nil {
+			_ = conn.Close()
+		}
+		select {
+		case <-protCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for direct TCP ProtectFD call for relay IP")
+		}
+
+		// UDP to relayIP must also take ActionDirect (invoking ProtectFD), not ActionExit.
+		uConn, err := h.dialUDP(relayIP, 41641)
+		if err != nil {
+			t.Fatalf("dialUDP relayIP: %v", err)
+		}
+		defer uConn.Close()
+		if _, err := uConn.Write([]byte("geneve-probe")); err != nil {
+			t.Fatalf("write UDP relayIP: %v", err)
+		}
+		select {
+		case <-protCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for direct UDP ProtectFD call for relay IP")
+		}
+
+		exitMock.mu.Lock()
+		tcpTargets := append([]string(nil), exitMock.tcpTargets...)
+		udpTargets := append([]exit.TargetAddr(nil), exitMock.udpTargets...)
+		exitMock.mu.Unlock()
+		if len(tcpTargets) != 0 {
+			t.Fatalf("relay IP TCP entered exit tunnel: targets=%v", tcpTargets)
+		}
+		if len(udpTargets) != 0 {
+			t.Fatalf("relay IP UDP entered exit tunnel: targets=%+v", udpTargets)
+		}
+		if directProtCalls.Load() < 2 {
+			t.Fatalf("direct ProtectFD calls = %d, want >= 2 (TCP + UDP)", directProtCalls.Load())
+		}
+	})
+
+	t.Run("add_bypass_ip_routes_direct_while_other_ip_uses_exit", func(t *testing.T) {
+		t.Parallel()
+		exitMock := &mockExitDialer{udpReplyPref: "exit:"}
+		protCh := make(chan struct{}, 8)
+
+		h := newTestHarness(t, Config{
+			Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+			Exit:           exitMock,
+			UDPIdleTimeout: time.Second,
+			ProtectFD: func(fd int) error {
+				select {
+				case protCh <- struct{}{}:
+				default:
+				}
+				return errors.New("direct-attempted-in-test")
+			},
+		})
+
+		if h.engine.IsBypassIP(relayIP) {
+			t.Fatalf("did not expect %s to be bypassed before AddBypassIP", relayIP)
+		}
+		h.engine.AddBypassIP(relayIP)
+		if !h.engine.IsBypassIP(relayIP) {
+			t.Fatalf("expected %s to be bypassed after AddBypassIP", relayIP)
+		}
+
+		// TCP + UDP to relayIP go direct.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if conn, err := h.dialTCP(ctx, relayIP, 41641); err == nil {
+			_ = conn.Close()
+		}
+		select {
+		case <-protCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for direct TCP ProtectFD call after AddBypassIP")
+		}
+		uRelay, err := h.dialUDP(relayIP, 41641)
+		if err != nil {
+			t.Fatalf("dialUDP relayIP: %v", err)
+		}
+		defer uRelay.Close()
+		if _, err := uRelay.Write([]byte("geneve-probe")); err != nil {
+			t.Fatalf("write UDP relayIP: %v", err)
+		}
+		select {
+		case <-protCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for direct UDP ProtectFD call after AddBypassIP")
+		}
+
+		// Unrelated public IP still routes through ActionExit under ModeAll.
+		connOther, err := h.dialTCP(ctx, otherIP, 443)
+		if err != nil {
+			t.Fatalf("dialTCP otherIP: %v", err)
+		}
+		_ = connOther.Close()
+
+		exitMock.mu.Lock()
+		tcpTargets := append([]string(nil), exitMock.tcpTargets...)
+		udpTargets := append([]exit.TargetAddr(nil), exitMock.udpTargets...)
+		exitMock.mu.Unlock()
+		if len(tcpTargets) != 1 || tcpTargets[0] != otherIP.String() {
+			t.Fatalf("exit TCP targets = %v, want [%s]", tcpTargets, otherIP)
+		}
+		if len(udpTargets) != 0 {
+			t.Fatalf("relay IP UDP entered exit tunnel: targets=%+v", udpTargets)
+		}
+	})
+}
+
 type enobufsStubTUN struct {
 	*pipeTUN
 	mu      sync.Mutex
