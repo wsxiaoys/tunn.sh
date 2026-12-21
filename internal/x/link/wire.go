@@ -151,6 +151,10 @@ type RelayReq struct {
 	// RelayTokenMax is the max Geneve bind-token length this peer can encode;
 	// absent/0 means 63 (old builds).
 	RelayTokenMax int `json:"relay_token_max,omitempty"`
+	// Exit marks a caller dialing for the network-exit path: the server must
+	// not offer in-room peer relays (external relays only); omitempty so old
+	// servers ignore it.
+	Exit bool `json:"exit,omitempty"`
 }
 
 // RelayOffer is one picked in-room relay R: how the caller reaches R, the
@@ -163,6 +167,9 @@ type RelayOffer struct {
 	Token         string      `json:"token"`
 	TargetHostKey string      `json:"target_host_key,omitempty"`
 	PunchToken    string      `json:"punch_token,omitempty"`
+	// External reports that the relay is an external (operator-run) relay
+	// returned by an exec upstream, not an in-room node; omitempty.
+	External bool `json:"external,omitempty"`
 }
 
 // RelayResp is the server's line on a relay command session.
