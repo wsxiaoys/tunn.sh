@@ -19,6 +19,7 @@ const (
 	DefaultFakeIPPoolSize       = 4096
 	DefaultUpstreamDNS          = "1.1.1.1:53"
 	DefaultCNUpstreamDNS        = "223.5.5.5:53"
+	DefaultTCPCopyBufferSize    = 64 << 10
 	DefaultTCPReceiveBufferSize = 256 << 10
 	DefaultTCPSendBufferSize    = 256 << 10
 	DefaultMaxInFlightTCP       = 512
@@ -77,12 +78,23 @@ type Config struct {
 	// ActionNode destinations: port 22 connects directly to the node's inner
 	// sshd, while other ports forward to 127.0.0.1:<port>.
 	DialNode func(ctx context.Context, node string, port uint16) (net.Conn, error)
+	// TCPCopyBufferSize configures the per-direction splice buffer size pooled
+	// by the engine for TCP forwarding (defaults to DefaultTCPCopyBufferSize = 64 KiB).
+	TCPCopyBufferSize int
 	// TCPReceiveBufferSize configures gVisor's default TCP receive buffer size
-	// (defaults to 256 KiB; auto-tuned up to 2 MiB).
+	// (defaults to 256 KiB; auto-tuned up to TCPReceiveBufferMaxSize).
 	TCPReceiveBufferSize int
+	// TCPReceiveBufferMaxSize caps gVisor's auto-tuned TCP receive buffer size.
+	// Zero preserves the default (max(TCPReceiveBufferSize*8, 2 MiB)); positive
+	// values are clamped to at least TCPReceiveBufferSize.
+	TCPReceiveBufferMaxSize int
 	// TCPSendBufferSize configures gVisor's default TCP send buffer size
-	// (defaults to 256 KiB; auto-tuned up to 2 MiB).
+	// (defaults to 256 KiB; auto-tuned up to TCPSendBufferMaxSize).
 	TCPSendBufferSize int
+	// TCPSendBufferMaxSize caps gVisor's auto-tuned TCP send buffer size.
+	// Zero preserves the default (max(TCPSendBufferSize*8, 2 MiB)); positive
+	// values are clamped to at least TCPSendBufferSize.
+	TCPSendBufferMaxSize int
 	// MaxInFlightTCP caps concurrent TCP connections handled by the engine
 	// (defaults to 512).
 	MaxInFlightTCP int
@@ -120,11 +132,20 @@ func (c *Config) applyDefaults() {
 	if c.Router == nil {
 		c.Router = exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll})
 	}
+	if c.TCPCopyBufferSize <= 0 {
+		c.TCPCopyBufferSize = DefaultTCPCopyBufferSize
+	}
 	if c.TCPReceiveBufferSize <= 0 {
 		c.TCPReceiveBufferSize = DefaultTCPReceiveBufferSize
 	}
+	if c.TCPReceiveBufferMaxSize > 0 && c.TCPReceiveBufferMaxSize < c.TCPReceiveBufferSize {
+		c.TCPReceiveBufferMaxSize = c.TCPReceiveBufferSize
+	}
 	if c.TCPSendBufferSize <= 0 {
 		c.TCPSendBufferSize = DefaultTCPSendBufferSize
+	}
+	if c.TCPSendBufferMaxSize > 0 && c.TCPSendBufferMaxSize < c.TCPSendBufferSize {
+		c.TCPSendBufferMaxSize = c.TCPSendBufferSize
 	}
 	if c.MaxInFlightTCP <= 0 {
 		c.MaxInFlightTCP = DefaultMaxInFlightTCP

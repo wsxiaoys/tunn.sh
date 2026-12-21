@@ -187,7 +187,7 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 		}
 	}
 
-	spliceTCP(clientConn, upstream)
+	e.spliceTCP(clientConn, upstream)
 }
 
 func closeWrite(c net.Conn) {
@@ -199,28 +199,21 @@ func closeWrite(c net.Conn) {
 	}
 }
 
-var tcpCopyBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 64<<10)
-		return &b
-	},
-}
-
-func spliceTCP(a, b net.Conn) {
+func (e *Engine) spliceTCP(a, b net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		bp := tcpCopyBufPool.Get().(*[]byte)
+		bp := e.tcpCopyBufPool.Get().(*[]byte)
 		_, _ = io.CopyBuffer(b, a, *bp)
-		tcpCopyBufPool.Put(bp)
+		e.tcpCopyBufPool.Put(bp)
 		closeWrite(b)
 	}()
 	go func() {
 		defer wg.Done()
-		bp := tcpCopyBufPool.Get().(*[]byte)
+		bp := e.tcpCopyBufPool.Get().(*[]byte)
 		_, _ = io.CopyBuffer(a, b, *bp)
-		tcpCopyBufPool.Put(bp)
+		e.tcpCopyBufPool.Put(bp)
 		closeWrite(a)
 	}()
 	wg.Wait()

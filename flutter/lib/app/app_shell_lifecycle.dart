@@ -2,9 +2,14 @@ part of 'app_shell.dart';
 
 extension _AppShellLifecycle on _AppShellState {
   void _syncBrowserNodes() {
-    _browserWorkspace.updateNodes(
-      widget.roomController.room?.nodes ?? const <RoomNode>[],
-    );
+    final room = widget.roomController.room;
+    if (room == null) {
+      if (widget.roomController.status == RoomStatus.needsSetup) {
+        _browserWorkspace.updateNodes(const <RoomNode>[]);
+      }
+      return;
+    }
+    _browserWorkspace.updateNodes(room.nodes);
   }
 
   void _syncTerminalSnapshots() {

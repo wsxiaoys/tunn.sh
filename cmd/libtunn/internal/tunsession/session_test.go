@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -112,7 +114,7 @@ func (b *syncBuffer) String() string {
 }
 
 var memLogLineRe = regexp.MustCompile(
-	`^tun: mem heap_alloc=\d+\.\dMiB heap_inuse=\d+\.\dMiB heap_idle=\d+\.\dMiB sys=\d+\.\dMiB gc=\d+ goroutines=\d+ tcp=\d+ udp=\d+ fakeip=\d+$`,
+	`^tun: mem heap_alloc=\d+\.\dMiB heap_inuse=\d+\.\dMiB heap_idle=\d+\.\dMiB heap_released=\d+\.\dMiB sys=\d+\.\dMiB gc=\d+ goroutines=\d+ tcp=\d+ udp=\d+ fakeip=\d+$`,
 )
 
 func memLogLines(raw string) []string {
@@ -319,4 +321,121 @@ func TestSessionMemLogRespectsEnabledWriter(t *testing.T) {
 	if len(afterClose) <= beforeClose {
 		t.Fatalf("expected final mem log line on Close after enabling: before=%d after=%d", beforeClose, len(afterClose))
 	}
+}
+
+func TestSessionIdleMemoryRelease(t *testing.T) {
+	t.Run("triggers_above_threshold_even_when_logging_disabled", func(t *testing.T) {
+		var freeCalls atomic.Int32
+		freed := make(chan struct{}, 1)
+		sess, err := Start(Config{
+			Device:                     newMockDevice(),
+			MTU:                        1360,
+			MemLogInterval:             15 * time.Millisecond,
+			IdleMemoryReleaseThreshold: 8 << 20,
+			Log:                        io.Discard,
+			readMemStats: func(ms *runtime.MemStats) {
+				ms.HeapIdle = 12 << 20
+				ms.HeapReleased = 2 << 20 // 10 MiB unreleased > 8 MiB
+			},
+			freeOSMemory: func() {
+				freeCalls.Add(1)
+				select {
+				case freed <- struct{}{}:
+				default:
+				}
+			},
+			ExitDialFactory: func(exitdial.DialerConfig) exit.DialFunc {
+				return func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+					return exit.DialResult{}, errors.New("unused")
+				}
+			},
+			NodeDialFactory: func(exitdial.DialerConfig) exitdial.NodeDialer {
+				return stubNodeDialer{}
+			},
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer sess.Close()
+
+		select {
+		case <-freed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for freeOSMemory to be called")
+		}
+		if freeCalls.Load() < 1 {
+			t.Fatalf("freeCalls = %d, want >= 1", freeCalls.Load())
+		}
+	})
+
+	t.Run("does_not_trigger_below_threshold_or_underflow_or_disabled", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			threshold    uint64
+			heapIdle     uint64
+			heapReleased uint64
+		}{
+			{
+				name:         "below_threshold",
+				threshold:    8 << 20,
+				heapIdle:     10 << 20,
+				heapReleased: 4 << 20, // 6 MiB <= 8 MiB
+			},
+			{
+				name:         "equal_to_threshold",
+				threshold:    8 << 20,
+				heapIdle:     10 << 20,
+				heapReleased: 2 << 20, // 8 MiB == 8 MiB
+			},
+			{
+				name:         "idle_less_than_released",
+				threshold:    8 << 20,
+				heapIdle:     4 << 20,
+				heapReleased: 6 << 20,
+			},
+			{
+				name:         "disabled",
+				threshold:    0,
+				heapIdle:     32 << 20,
+				heapReleased: 0,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var freeCalls atomic.Int32
+				logBuf := newSyncBuffer()
+				sess, err := Start(Config{
+					Device:                     newMockDevice(),
+					MTU:                        1360,
+					MemLogInterval:             15 * time.Millisecond,
+					IdleMemoryReleaseThreshold: tc.threshold,
+					Log:                        logBuf,
+					readMemStats: func(ms *runtime.MemStats) {
+						ms.HeapIdle = tc.heapIdle
+						ms.HeapReleased = tc.heapReleased
+					},
+					freeOSMemory: func() {
+						freeCalls.Add(1)
+					},
+					ExitDialFactory: func(exitdial.DialerConfig) exit.DialFunc {
+						return func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+							return exit.DialResult{}, errors.New("unused")
+						}
+					},
+					NodeDialFactory: func(exitdial.DialerConfig) exitdial.NodeDialer {
+						return stubNodeDialer{}
+					},
+				})
+				if err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				logBuf.waitMemLines(t, 2, 2*time.Second)
+				sess.Close()
+				if got := freeCalls.Load(); got != 0 {
+					t.Fatalf("freeOSMemory called %d times, want 0", got)
+				}
+			})
+		}
+	})
 }
