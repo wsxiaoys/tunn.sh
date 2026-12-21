@@ -165,9 +165,13 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 		return exit.DialResult{}, err
 	}
 	sess.SetPathKind(ec.PathKind)
-	var rtt time.Duration
+	var (
+		rtt           time.Duration
+		handshakeLost uint64
+	)
 	if ec.Conn != nil {
 		st := ec.Conn.ConnectionStats()
+		handshakeLost = st.PacketsLost
 		switch {
 		case st.MinRTT > 0:
 			rtt = st.MinRTT
@@ -193,10 +197,11 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 		logf(cfg.Log, cfg.LogPrefix, "dial exit connected target=%s path=%s remote=%s", target, ec.PathKind, remoteStr)
 	}
 	return exit.DialResult{
-		Session:  NewConnSession(sess, ec, onClose),
-		PathKind: ec.PathKind,
-		RemoteIP: remoteIP,
-		RTT:      rtt,
+		Session:       NewConnSession(sess, ec, onClose),
+		PathKind:      ec.PathKind,
+		RemoteIP:      remoteIP,
+		RTT:           rtt,
+		HandshakeLost: handshakeLost,
 	}, nil
 }
 

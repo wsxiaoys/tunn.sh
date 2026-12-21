@@ -202,17 +202,24 @@ func (d *Dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (
 // DialExit establishes an authenticated QUIC exit session to node using the
 // in-process relay transport pool and the configured SSH signer.
 func (d *Dialer) DialExit(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
-	return d.dialExit(ctx, node, false)
+	return d.dialExit(ctx, node, false, false)
+}
+
+// DialExitDirect establishes an authenticated QUIC exit session to node over
+// direct candidates only (no external peer-relay), still honoring any active
+// DegradedIPTracker skip entry.
+func (d *Dialer) DialExitDirect(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
+	return d.dialExit(ctx, node, true, false)
 }
 
 // DialExitPeerRelay establishes an authenticated QUIC exit session to node
 // exclusively via external peer-relay (skipping direct candidates and WAN
 // windows).
 func (d *Dialer) DialExitPeerRelay(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
-	return d.dialExit(ctx, node, true)
+	return d.dialExit(ctx, node, false, true)
 }
 
-func (d *Dialer) dialExit(ctx context.Context, node exit.ExitNode, peerRelayOnly bool) (exit.DialResult, error) {
+func (d *Dialer) dialExit(ctx context.Context, node exit.ExitNode, directOnly, peerRelayOnly bool) (exit.DialResult, error) {
 	signerSource := func(context.Context) ([]ssh.Signer, func(), error) {
 		return []ssh.Signer{d.cfg.Signer}, nil, nil
 	}
@@ -243,8 +250,11 @@ func (d *Dialer) dialExit(ctx context.Context, node exit.ExitNode, peerRelayOnly
 			dcfg := d.buildDialConfig(ctx, target)
 			if peerRelayOnly {
 				dcfg.PeerRelayOnly = true
-			} else if d.degraded != nil {
-				dcfg.SkipDirectIP = d.degraded.SkippedIP(target)
+			} else {
+				dcfg.DirectOnly = directOnly
+				if d.degraded != nil {
+					dcfg.SkipDirectIP = d.degraded.SkippedIP(target)
+				}
 			}
 			return dcfg
 		},

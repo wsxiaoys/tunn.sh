@@ -26,7 +26,22 @@ const (
 	// DefaultMinDwell is the minimum time a session remains on a switched path
 	// before non-emergency switching is permitted.
 	DefaultMinDwell = 5 * time.Second
+
+	// DirectHighRTTProbeThreshold is the steady-state RTT on a non-LAN direct
+	// path (direct-wan) at or above which background peer-relay probing runs.
+	DirectHighRTTProbeThreshold = 200 * time.Millisecond
 )
+
+// ShouldSwitchPath reports whether a healthy session on curKind/curRTT should
+// switch to a healthy candidate on candKind/candRTT using the unified
+// effective-cost and hysteresis comparator (ignoring dwell).
+func ShouldSwitchPath(curKind string, curRTT time.Duration, candKind string, candRTT time.Duration) bool {
+	return shouldSwitch(
+		pathSnapshot{Kind: curKind, RTT: curRTT},
+		pathSnapshot{Kind: candKind, RTT: candRTT},
+		switchOpts{IgnoreDwell: true},
+	)
+}
 
 // pathSnapshot captures the immutable metrics of a candidate or active path for
 // pure comparator evaluation.

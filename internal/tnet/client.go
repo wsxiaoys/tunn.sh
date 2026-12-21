@@ -131,6 +131,7 @@ type Client struct {
 	nodeDialer          exitdial.NodeDialer
 	dialExitFn          func(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
 	dialExitPeerRelayFn func(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
+	dialExitDirectFn    func(ctx context.Context, node exit.ExitNode) (exit.DialResult, error)
 	nowFn               func() time.Time
 }
 
@@ -295,6 +296,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	c.nodeDialer = dialer
 	c.dialExitFn = dialer.DialExit
 	c.dialExitPeerRelayFn = dialer.DialExitPeerRelay
+	c.dialExitDirectFn = dialer.DialExitDirect
 	c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{
 		Dialer: dialer,
 	})
@@ -417,6 +419,28 @@ func (c *Client) DialExitPeerRelay(ctx context.Context, node exit.ExitNode) (exi
 		return exit.DialResult{}, ErrNotPaired
 	}
 	dialFn := c.dialExitPeerRelayFn
+	c.mu.RUnlock()
+
+	dialCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+	defer cancel()
+	return dialFn(dialCtx, node)
+}
+
+// DialExitDirect establishes a direct-only QUIC exit session to node using
+// this client's scoped dialer and relay pool.
+func (c *Client) DialExitDirect(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
+	c.mu.RLock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.RUnlock()
+		return exit.DialResult{}, ErrClosed
+	}
+	if !c.paired {
+		c.mu.RUnlock()
+		return exit.DialResult{}, ErrNotPaired
+	}
+	dialFn := c.dialExitDirectFn
 	c.mu.RUnlock()
 
 	dialCtx, cancel := context.WithCancel(ctx)
@@ -642,6 +666,7 @@ func (c *Client) applyRoomInfo(ctx context.Context, gen uint64, payload roomInfo
 			c.nodeDialer = d
 			c.dialExitFn = d.DialExit
 			c.dialExitPeerRelayFn = d.DialExitPeerRelay
+			c.dialExitDirectFn = d.DialExitDirect
 			oldNodePool = c.nodePool
 			c.nodePool = exitdial.NewNodePool(exitdial.NodePoolConfig{Dialer: d})
 

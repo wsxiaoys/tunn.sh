@@ -693,7 +693,9 @@ func TestClientHighRTTDirectWANHotSwapsToPeerRelayWithGracefulDrain(t *testing.T
 	var logBuf syncBuffer
 
 	c := NewClient(ClientConfig{
-		Log: &logBuf,
+		Log:          &logBuf,
+		ProbeDelay:   10 * time.Millisecond,
+		ProbeBackoff: []time.Duration{20 * time.Millisecond},
 		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 			return DialResult{
 				Session:  directSess,
@@ -779,12 +781,14 @@ func TestClientLowRTTDirectWANDoesNotProbePeerRelay(t *testing.T) {
 	directSess := &fakeExitSession{node: "direct-wan"}
 
 	c := NewClient(ClientConfig{
+		ProbeDelay:   10 * time.Millisecond,
+		ProbeBackoff: []time.Duration{20 * time.Millisecond},
 		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 			return DialResult{
 				Session:  directSess,
 				PathKind: "direct-wan",
 				RemoteIP: netip.MustParseAddr("198.51.100.10"),
-				RTT:      120 * time.Millisecond,
+				RTT:      180 * time.Millisecond, // < 200ms threshold
 			}, nil
 		},
 		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
@@ -803,7 +807,7 @@ func TestClientLowRTTDirectWANDoesNotProbePeerRelay(t *testing.T) {
 		t.Fatalf("Select = (%q, %v), want (direct-wan, nil)", st, err)
 	}
 
-	time.Sleep(50 * time.Millisecond)
+	time.Sleep(60 * time.Millisecond)
 	if got := probeCalls.Load(); got != 0 {
 		t.Fatalf("PeerRelayDial called %d times for low-RTT direct-wan, want 0", got)
 	}
@@ -812,23 +816,30 @@ func TestClientLowRTTDirectWANDoesNotProbePeerRelay(t *testing.T) {
 	}
 }
 
-func TestClientPeerRelayProbeRejectedWhenInsufficientMargin(t *testing.T) {
+func TestClientPeerRelayProbeRejectedWhenInsufficientMarginOrLossy(t *testing.T) {
 	cases := []struct {
-		name      string
-		directRTT time.Duration
-		relayRTT  time.Duration
-		threshold time.Duration
+		name          string
+		directRTT     time.Duration
+		relayRTT      time.Duration
+		handshakeLost uint64
+		threshold     time.Duration
 	}{
 		{
-			name:      "fails 25pct ratio",
-			directRTT: 200 * time.Millisecond,
-			relayRTT:  160 * time.Millisecond, // 40ms faster, but > 200*3/4 (150ms)
+			name:      "fails 20pct ratio after tier bonus",
+			directRTT: 200 * time.Millisecond, // curCost = 125ms
+			relayRTT:  110 * time.Millisecond, // candCost = 95ms, gain = 30ms < 40ms (20% of 200ms)
 		},
 		{
-			name:      "fails 30ms absolute margin",
-			directRTT: 100 * time.Millisecond,
-			relayRTT:  72 * time.Millisecond, // 28ms faster (< 30ms), even with lower threshold
+			name:      "fails 25ms minimum gain",
+			directRTT: 100 * time.Millisecond, // curCost = 25ms
+			relayRTT:  20 * time.Millisecond,  // candCost = 5ms, gain = 20ms < 25ms
 			threshold: 80 * time.Millisecond,
+		},
+		{
+			name:          "lossy candidate rejected",
+			directRTT:     250 * time.Millisecond,
+			relayRTT:      60 * time.Millisecond,
+			handshakeLost: 1,
 		},
 	}
 
@@ -836,10 +847,13 @@ func TestClientPeerRelayProbeRejectedWhenInsufficientMargin(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			directSess := &fakeExitSession{node: "direct-wan"}
 			relaySess := &fakeExitSession{node: "peer-relay"}
+			var probeOnce sync.Once
 			probeDone := make(chan struct{})
 
 			c := NewClient(ClientConfig{
 				PeerRelayRTTThreshold: tc.threshold,
+				ProbeDelay:            10 * time.Millisecond,
+				ProbeBackoff:          []time.Duration{5 * time.Second},
 				Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 					return DialResult{
 						Session:  directSess,
@@ -848,11 +862,12 @@ func TestClientPeerRelayProbeRejectedWhenInsufficientMargin(t *testing.T) {
 					}, nil
 				},
 				PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
-					defer close(probeDone)
+					defer probeOnce.Do(func() { close(probeDone) })
 					return DialResult{
-						Session:  relaySess,
-						PathKind: "peer-relay",
-						RTT:      tc.relayRTT,
+						Session:       relaySess,
+						PathKind:      "peer-relay",
+						RTT:           tc.relayRTT,
+						HandshakeLost: tc.handshakeLost,
 					}, nil
 				},
 			})
@@ -873,6 +888,74 @@ func TestClientPeerRelayProbeRejectedWhenInsufficientMargin(t *testing.T) {
 				t.Fatalf("directSess unexpectedly closed: %d", directSess.closed.Load())
 			}
 		})
+	}
+}
+
+func TestClientPeerRelayUpgradesToFasterDirectAndDoesNotOscillate(t *testing.T) {
+	relaySess := &fakeExitSession{node: "peer-relay"}
+	directSess := &fakeExitSession{node: "direct-wan"}
+
+	var directAttempts atomic.Int32
+	var prProbes atomic.Int32
+
+	c := NewClient(ClientConfig{
+		ProbeDelay:   10 * time.Millisecond,
+		ProbeBackoff: []time.Duration{15 * time.Millisecond},
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{
+				Session:  relaySess,
+				PathKind: "peer-relay",
+				RemoteIP: netip.MustParseAddr("203.0.113.20"),
+				RTT:      120 * time.Millisecond, // curCost = 105ms
+			}, nil
+		},
+		DirectDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			n := directAttempts.Add(1)
+			if n == 1 {
+				// First probe fails -> retries on ProbeBackoff.
+				return DialResult{}, errors.New("transient direct miss")
+			}
+			// Second probe lands at 150ms direct-wan: candCost = 75ms, gain = 30ms >= 25ms and >= 24ms (20% of 120ms).
+			return DialResult{
+				Session:  directSess,
+				PathKind: "direct-wan",
+				RemoteIP: netip.MustParseAddr("198.51.100.10"),
+				RTT:      150 * time.Millisecond,
+			}, nil
+		},
+		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			prProbes.Add(1)
+			return DialResult{
+				Session:  &fakeExitSession{node: "peer-relay-2"},
+				PathKind: "peer-relay",
+				RTT:      120 * time.Millisecond,
+			}, nil
+		},
+	})
+	defer c.Close()
+
+	st, err := c.Select(context.Background(), ExitNode{Name: "exit-bi"})
+	if err != nil || st != StatusPeerRelay {
+		t.Fatalf("Select = (%q, %v), want (peer-relay, nil)", st, err)
+	}
+
+	eventually(t, 2*time.Second, "upgrade to direct-wan after backoff", func() bool {
+		return c.Status() == StatusDirectWAN
+	})
+	if directAttempts.Load() < 2 {
+		t.Fatalf("directAttempts = %d, want >= 2 (backoff retry)", directAttempts.Load())
+	}
+	if relaySess.closed.Load() != 1 {
+		t.Fatalf("old relaySess.closed = %d, want 1", relaySess.closed.Load())
+	}
+
+	// Ensure no oscillation back to peer-relay.
+	time.Sleep(60 * time.Millisecond)
+	if c.Status() != StatusDirectWAN {
+		t.Fatalf("Status oscillated to %q, want direct-wan", c.Status())
+	}
+	if prProbes.Load() != 0 {
+		t.Fatalf("PeerRelayDial probed %d times on 150ms direct-wan (< 200ms threshold), want 0", prProbes.Load())
 	}
 }
 
@@ -910,6 +993,8 @@ func TestClientLifecycleCancelsInFlightPeerRelayProbe(t *testing.T) {
 			staleRelaySess := &fakeExitSession{node: "stale-relay"}
 
 			c := NewClient(ClientConfig{
+				ProbeDelay:   10 * time.Millisecond,
+				ProbeBackoff: []time.Duration{20 * time.Millisecond},
 				Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
 					rtt := 220 * time.Millisecond
 					if node.Name == "exit-other" {

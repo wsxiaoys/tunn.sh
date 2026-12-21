@@ -65,21 +65,30 @@ func defaultExitListenAddr(port int) string {
 	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 }
 
+var upExitDegraded = exitdial.NewDegradedIPTracker(0)
+
 // defaultUpExitDial builds the production exit.DialFunc using
 // exitdial.DialExit (dial.DialExitQUIC + exit.DialSession) with desktop SSH
 // signer discovery, degraded direct-IP tracking, and netmon-driven QUIC
 // auto-migration.
 func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
-	return newUpExitDial(relay, logw, exitdial.NewDegradedIPTracker(0), false)
+	return newUpExitDial(relay, logw, upExitDegraded, false, false)
 }
 
 // defaultUpExitPeerRelayDial builds the peer-relay-only exit.DialFunc used for
 // high-RTT background fallback on `tunn up`.
 func defaultUpExitPeerRelayDial(relay string, logw io.Writer) exit.DialFunc {
-	return newUpExitDial(relay, logw, nil, true)
+	return newUpExitDial(relay, logw, nil, false, true)
 }
 
-func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTracker, peerRelayOnly bool) exit.DialFunc {
+// defaultUpExitDirectDial builds the direct-only exit.DialFunc used for
+// background recovery from peer-relay on `tunn up` (still honoring degraded
+// direct-IP skips).
+func defaultUpExitDirectDial(relay string, logw io.Writer) exit.DialFunc {
+	return newUpExitDial(relay, logw, upExitDegraded, true, false)
+}
+
+func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTracker, directOnly, peerRelayOnly bool) exit.DialFunc {
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
 	}
@@ -140,8 +149,11 @@ func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTr
 				device.ApplyDialEnv(&dcfg, env.CacheDir(), env.StateDir())
 				if peerRelayOnly {
 					dcfg.PeerRelayOnly = true
-				} else if degraded != nil {
-					dcfg.SkipDirectIP = degraded.SkippedIP(target)
+				} else {
+					dcfg.DirectOnly = directOnly
+					if degraded != nil {
+						dcfg.SkipDirectIP = degraded.SkippedIP(target)
+					}
 				}
 				return dcfg
 			},

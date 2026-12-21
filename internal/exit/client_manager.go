@@ -17,13 +17,90 @@ const DefaultIdleTimeout = 15 * time.Minute
 
 // DefaultPeerRelayRTTThreshold is the minimum direct-wan RTT that triggers a
 // background external peer-relay probe when ClientConfig.PeerRelayDial is set.
-const DefaultPeerRelayRTTThreshold = 160 * time.Millisecond
+const DefaultPeerRelayRTTThreshold = 200 * time.Millisecond
 
-// DefaultPeerRelayProbeTimeout bounds a single background external peer-relay
-// probe launched after a high-RTT direct-wan dial.
+// DefaultPeerRelayProbeTimeout bounds a single background path probe launched
+// after committing an exit session.
 const DefaultPeerRelayProbeTimeout = 10 * time.Second
 
-const peerRelayMinRTTGain = 30 * time.Millisecond
+// DefaultProbeDelay is how long the background path probe loop waits after
+// committing a session before issuing its first probe.
+const DefaultProbeDelay = 2 * time.Second
+
+// DefaultProbeBackoff is the retry schedule after a failed or rejected
+// background path probe; the last entry repeats.
+var DefaultProbeBackoff = []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute}
+
+const (
+	pathTierBonusDirect    = -75 * time.Millisecond
+	pathTierBonusPeerRelay = -15 * time.Millisecond
+	pathHysteresisMinGain  = 25 * time.Millisecond
+	pathLateralMinGain     = 20 * time.Millisecond
+	pathDirectDegradeRTT   = 300 * time.Millisecond
+	pathDirectHardRTT      = 500 * time.Millisecond
+)
+
+func statusTier(st Status) int {
+	switch st {
+	case StatusDirect, StatusDirectWAN:
+		return 2
+	case StatusPeerRelay:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func statusTierBonus(st Status) time.Duration {
+	switch statusTier(st) {
+	case 2:
+		return pathTierBonusDirect
+	case 1:
+		return pathTierBonusPeerRelay
+	default:
+		return 0
+	}
+}
+
+// ShouldSwitchPath reports whether a healthy exit session on curStatus/curRTT
+// should switch to a healthy candidate on candStatus/candRTT. It mirrors
+// internal/x/link/dial.ShouldSwitchPath (direct -75ms, peer-relay -15ms,
+// gain >= 25ms and gain >= 20% of curRTT).
+func ShouldSwitchPath(curStatus Status, curRTT time.Duration, candStatus Status, candRTT time.Duration) bool {
+	if candRTT <= 0 {
+		return false
+	}
+	curTier := statusTier(curStatus)
+	candTier := statusTier(candStatus)
+
+	if candRTT >= pathDirectHardRTT && (curRTT <= 0 || curRTT < pathDirectHardRTT) {
+		return false
+	}
+	if curTier == 2 && candTier == 2 {
+		if candRTT >= pathDirectDegradeRTT {
+			return false
+		}
+		if curRTT > 0 && candRTT > curRTT {
+			return false
+		}
+	}
+	if curRTT <= 0 {
+		return candTier > curTier
+	}
+	curCost := curRTT + statusTierBonus(curStatus)
+	candCost := candRTT + statusTierBonus(candStatus)
+	gain := curCost - candCost
+	if curTier == 1 && candTier == 1 {
+		if gain < pathLateralMinGain {
+			return false
+		}
+		return gain*5 >= curRTT
+	}
+	if gain < pathHysteresisMinGain {
+		return false
+	}
+	return gain*5 >= curRTT
+}
 
 // Status describes the current state of an exit.Client transport.
 type Status string
@@ -94,10 +171,11 @@ type remoteIPProvider interface {
 
 // DialResult is returned by DialFunc when establishing a transport to an exit node.
 type DialResult struct {
-	Session  ExitSession
-	PathKind string
-	RemoteIP netip.Addr
-	RTT      time.Duration
+	Session       ExitSession
+	PathKind      string
+	RemoteIP      netip.Addr
+	RTT           time.Duration
+	HandshakeLost uint64
 }
 
 // DialFunc establishes an authenticated exit session to node.
@@ -116,14 +194,24 @@ type ClientConfig struct {
 	Dial DialFunc
 	// PeerRelayDial optionally establishes a peer-relay-only exit session for
 	// background high-RTT fallback when a direct-wan dial lands with RTT >=
-	// PeerRelayRTTThreshold. Nil disables background peer-relay probing.
+	// PeerRelayRTTThreshold. Nil disables direct-wan -> peer-relay probing.
 	PeerRelayDial DialFunc
+	// DirectDial optionally establishes a direct-only exit session for
+	// background recovery when riding peer-relay. Nil disables
+	// peer-relay -> direct probing.
+	DirectDial DialFunc
 	// PeerRelayRTTThreshold is the minimum direct-wan RTT that triggers a
-	// background peer-relay probe. Defaults to DefaultPeerRelayRTTThreshold (160ms).
+	// background peer-relay probe. Defaults to DefaultPeerRelayRTTThreshold (200ms).
 	PeerRelayRTTThreshold time.Duration
-	// PeerRelayProbeTimeout bounds a background peer-relay probe. Defaults to
+	// PeerRelayProbeTimeout bounds a single background path probe. Defaults to
 	// DefaultPeerRelayProbeTimeout (10s).
 	PeerRelayProbeTimeout time.Duration
+	// ProbeDelay is how long the background probe loop waits after committing a
+	// session before its first probe. Defaults to DefaultProbeDelay (2s).
+	ProbeDelay time.Duration
+	// ProbeBackoff is the retry schedule after a failed or rejected background
+	// probe; the last entry repeats. Defaults to DefaultProbeBackoff.
+	ProbeBackoff []time.Duration
 	// IdleTimeout bounds how long an idle transport is kept before reaping.
 	// Defaults to DefaultIdleTimeout (15m).
 	IdleTimeout time.Duration
@@ -148,8 +236,11 @@ type managedSession struct {
 type Client struct {
 	dialFn                DialFunc
 	peerRelayDialFn       DialFunc
+	directDialFn          DialFunc
 	peerRelayRTTThreshold time.Duration
 	peerRelayProbeTimeout time.Duration
+	probeDelay            time.Duration
+	probeBackoff          []time.Duration
 	now                   func() time.Time
 	logw                  io.Writer
 	reapInterval          time.Duration
@@ -187,6 +278,14 @@ func NewClient(cfg ClientConfig) *Client {
 	if probeTimeout <= 0 {
 		probeTimeout = DefaultPeerRelayProbeTimeout
 	}
+	probeDelay := cfg.ProbeDelay
+	if probeDelay <= 0 {
+		probeDelay = DefaultProbeDelay
+	}
+	probeBackoff := DefaultProbeBackoff
+	if len(cfg.ProbeBackoff) > 0 {
+		probeBackoff = append([]time.Duration(nil), cfg.ProbeBackoff...)
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -198,8 +297,11 @@ func NewClient(cfg ClientConfig) *Client {
 	return &Client{
 		dialFn:                cfg.Dial,
 		peerRelayDialFn:       cfg.PeerRelayDial,
+		directDialFn:          cfg.DirectDial,
 		peerRelayRTTThreshold: rttThreshold,
 		peerRelayProbeTimeout: probeTimeout,
+		probeDelay:            probeDelay,
+		probeBackoff:          probeBackoff,
 		now:                   nowFn,
 		logw:                  logw,
 		idleTimeout:           idle,
@@ -497,52 +599,111 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 	c.ensureReaperLocked()
 	st := c.status
 	remoteIP := c.remoteIP
-
-	var (
-		probeCtx    context.Context
-		probeCancel context.CancelFunc
-	)
-	if st == StatusDirectWAN && c.peerRelayDialFn != nil && res.RTT >= c.peerRelayRTTThreshold {
-		c.cancelProbeLocked()
-		probeCtx, probeCancel = context.WithTimeout(context.Background(), c.peerRelayProbeTimeout)
-		c.probeCancel = probeCancel
-	}
+	probeLaunch := c.prepareProbeLocked(opts.node, opts.myGen, ms, st, res.RTT)
 	c.mu.Unlock()
 
-	if probeCtx != nil {
-		go c.probePeerRelay(probeCtx, probeCancel, opts.node, opts.myGen, ms, res.RTT)
+	if probeLaunch != nil {
+		go probeLaunch()
 	}
 
 	c.logf("exit: %s node=%s path=%s remote=%s", opts.logDone, opts.node.Name, st, formatRemoteIP(remoteIP))
 	return dialCommitResult{ms: ms, st: st}
 }
 
-func (c *Client) probePeerRelay(
+func (c *Client) probeBackoffFor(attempt int) time.Duration {
+	if len(c.probeBackoff) == 0 {
+		return DefaultProbeBackoff[0]
+	}
+	if attempt >= len(c.probeBackoff) {
+		return c.probeBackoff[len(c.probeBackoff)-1]
+	}
+	return c.probeBackoff[attempt]
+}
+
+func (c *Client) prepareProbeLocked(
+	node ExitNode,
+	myGen uint64,
+	ms *managedSession,
+	st Status,
+	curRTT time.Duration,
+) func() {
+	var (
+		probeFn       DialFunc
+		wantPeerRelay bool
+	)
+	switch {
+	case st == StatusDirectWAN && curRTT >= c.peerRelayRTTThreshold && c.peerRelayDialFn != nil:
+		probeFn = c.peerRelayDialFn
+		wantPeerRelay = true
+	case st == StatusPeerRelay && c.directDialFn != nil:
+		probeFn = c.directDialFn
+		wantPeerRelay = false
+	default:
+		c.cancelProbeLocked()
+		return nil
+	}
+	c.cancelProbeLocked()
+	loopCtx, loopCancel := context.WithCancel(context.Background())
+	c.probeCancel = loopCancel
+	return func() {
+		c.probeLoop(loopCtx, loopCancel, node, myGen, ms, st, curRTT, probeFn, wantPeerRelay)
+	}
+}
+
+func (c *Client) probeLoop(
 	ctx context.Context,
 	cancel context.CancelFunc,
 	node ExitNode,
 	myGen uint64,
-	directMS *managedSession,
-	directRTT time.Duration,
+	curMS *managedSession,
+	curStatus Status,
+	curRTT time.Duration,
+	probeFn DialFunc,
+	wantPeerRelay bool,
 ) {
 	defer cancel()
-	prRes, prErr := c.peerRelayDialFn(ctx, node)
-	if prErr != nil || prRes.Session == nil {
-		if prRes.Session != nil {
-			_ = prRes.Session.Close()
+
+	wait := c.probeDelay
+	for attempt := 0; ; attempt++ {
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
-		return
+		if ctx.Err() != nil {
+			return
+		}
+
+		pctx, pcancel := context.WithTimeout(ctx, c.peerRelayProbeTimeout)
+		candRes, candErr := probeFn(pctx, node)
+		pcancel()
+
+		if candErr == nil && candRes.Session != nil {
+			candStatus := StatusFromPathKind(candRes.PathKind)
+			kindOK := (wantPeerRelay && candStatus == StatusPeerRelay) ||
+				(!wantPeerRelay && (candStatus == StatusDirect || candStatus == StatusDirectWAN))
+			if kindOK &&
+				candRes.RTT > 0 &&
+				candRes.HandshakeLost == 0 &&
+				ShouldSwitchPath(curStatus, curRTT, candStatus, candRes.RTT) {
+				candRemoteIP := resolveDialRemoteIP(candRes)
+				c.swapSession(myGen, curMS, candRes.Session, candStatus, candRemoteIP, candRes.RTT, curRTT)
+				return
+			}
+			_ = candRes.Session.Close()
+		} else if candRes.Session != nil {
+			_ = candRes.Session.Close()
+		}
+
+		if ctx.Err() != nil {
+			return
+		}
+		wait = c.probeBackoffFor(attempt)
 	}
-	prStatus := StatusFromPathKind(prRes.PathKind)
-	if prStatus != StatusPeerRelay ||
-		prRes.RTT <= 0 ||
-		directRTT-prRes.RTT < peerRelayMinRTTGain ||
-		prRes.RTT > directRTT*3/4 {
-		_ = prRes.Session.Close()
-		return
-	}
-	prRemoteIP := resolveDialRemoteIP(prRes)
-	c.swapSession(myGen, directMS, prRes.Session, prStatus, prRemoteIP, prRes.RTT, directRTT)
 }
 
 func (c *Client) swapSession(
@@ -554,22 +715,25 @@ func (c *Client) swapSession(
 	newRTT time.Duration,
 	oldRTT time.Duration,
 ) {
-	var closeOld ExitSession
+	var (
+		closeOld    ExitSession
+		probeLaunch func()
+	)
 	c.mu.Lock()
 	if c.closed || c.gen != myGen || c.sess != expectedOld {
 		c.mu.Unlock()
 		_ = newSess.Close()
 		return
 	}
-	c.probeCancel = nil
 	oldMS := c.sess
-	c.sess = &managedSession{sess: newSess}
+	newMS := &managedSession{sess: newSess}
+	c.sess = newMS
 	c.status = newStatus
 	if newRemoteIP.IsValid() {
 		c.remoteIP = newRemoteIP
 	}
 	c.lastActive = c.now()
-	nodeName := c.node.Name
+	node := c.node
 	remoteIP := c.remoteIP
 	if oldMS != nil {
 		oldMS.retiring = true
@@ -582,13 +746,17 @@ func (c *Client) swapSession(
 			c.retiring[oldMS] = struct{}{}
 		}
 	}
+	probeLaunch = c.prepareProbeLocked(node, myGen, newMS, newStatus, newRTT)
 	c.mu.Unlock()
 
 	if closeOld != nil {
 		_ = closeOld.Close()
 	}
+	if probeLaunch != nil {
+		go probeLaunch()
+	}
 	c.logf("exit: switched node=%s path=%s remote=%s rtt=%s (was %s)",
-		nodeName, newStatus, formatRemoteIP(remoteIP), newRTT.Round(time.Millisecond), oldRTT.Round(time.Millisecond))
+		node.Name, newStatus, formatRemoteIP(remoteIP), newRTT.Round(time.Millisecond), oldRTT.Round(time.Millisecond))
 }
 
 // Clear clears the exit node selection, closes any active transport, and resets
