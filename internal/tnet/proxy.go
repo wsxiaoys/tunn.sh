@@ -115,14 +115,14 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	}
 
 	srv, err := socks.Start(socks.Config{
-		Relay:           relay,
-		User:            defaultSSHUser,
-		Signer:          signer,
-		RelayHostKey:    hostKey,
-		RelayHostKeyPin: hostKeyPin,
-		Cache:           c.cache,
-		Log:             logOut,
-		Nodes:           nodes,
+		Relay:             relay,
+		User:              defaultSSHUser,
+		Signer:            signer,
+		RelayHostKey:      hostKey,
+		RelayHostKeyPin:   hostKeyPin,
+		Cache:             c.cache,
+		Log:               logOut,
+		Nodes:             nodes,
 		Dialer:            &clientNodeDialer{c: c},
 		ExitDial:          c.DialExit,
 		ExitPeerRelayDial: c.DialExitPeerRelay,

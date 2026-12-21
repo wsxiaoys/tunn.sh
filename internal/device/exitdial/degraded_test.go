@@ -156,7 +156,7 @@ func (c *fakeGenevePacketConn) Close() error {
 	return nil
 }
 
-func (c *fakeGenevePacketConn) LocalAddr() net.Addr                { return c.raw.LocalAddr() }
+func (c *fakeGenevePacketConn) LocalAddr() net.Addr              { return c.raw.LocalAddr() }
 func (c *fakeGenevePacketConn) SetDeadline(time.Time) error      { return nil }
 func (c *fakeGenevePacketConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *fakeGenevePacketConn) SetWriteDeadline(time.Time) error { return nil }

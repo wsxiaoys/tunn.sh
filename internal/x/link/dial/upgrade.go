@@ -447,7 +447,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		nextDirectPRAt time.Time
 	)
 	if r.currentTier() == pathDirect {
-		nextDirectPRAt = r.clockNow().Add(delay)
+		nextDirectPRAt = r.clockNow().Add(r.upgradeDelay())
 	}
 	schedulePeerRelay := func(upgradeDelay time.Duration) time.Duration {
 		now := r.clockNow()

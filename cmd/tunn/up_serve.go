@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -73,12 +74,15 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	initialRewrite := initialPrefs.Web.Rewrite
 
 	exitPort := upExitPort(actualPort)
-	exitClient := exit.NewClient(exit.ClientConfig{
-		Dial:          upExitDial(cfg.Relay, logWriter),
-		PeerRelayDial: defaultUpExitPeerRelayDial(cfg.Relay, logWriter),
-		DirectDial:    defaultUpExitDirectDial(cfg.Relay, logWriter),
-		Log:           logWriter,
-	})
+	exitCfg := exit.ClientConfig{
+		Dial: upExitDial(cfg.Relay, logWriter),
+		Log:  logWriter,
+	}
+	if reflect.ValueOf(upExitDial).Pointer() == reflect.ValueOf(defaultUpExitDial).Pointer() {
+		exitCfg.PeerRelayDial = defaultUpExitPeerRelayDial(cfg.Relay, logWriter)
+		exitCfg.DirectDial = defaultUpExitDirectDial(cfg.Relay, logWriter)
+	}
+	exitClient := exit.NewClient(exitCfg)
 	defer exitClient.Close()
 
 	rt := newUpRuntime(actualAddr, actualPort, exitClient, cfg, ring, logWriter, initialWebEnabled)
