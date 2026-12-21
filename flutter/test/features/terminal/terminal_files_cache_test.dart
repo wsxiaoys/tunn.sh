@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
@@ -163,6 +164,72 @@ void main() {
         expect(second.changes, hasLength(1));
         expect(cache.peekGitStatus(_cwd)?.isRepo, isTrue);
         expect(execCount, 2);
+      },
+    );
+
+    test(
+      'synchronous throws from openSftp and exec do not poison in-flight slots',
+      () async {
+        var connected = false;
+        var openCalls = 0;
+        var execCalls = 0;
+        final sftp = _FakeSftp(
+          home: '/home/u',
+          tree: {
+            _cwd: [_file('$_cwd/README.md', 'README.md')],
+          },
+        );
+        final cache = TerminalFilesCache(
+          // Intentionally non-async so throws happen synchronously before any
+          // await suspends, matching a Future-returning callback that throws
+          // directly.
+          openSftp: () {
+            openCalls += 1;
+            if (!connected) {
+              throw const AppFailure('Not connected to a node.');
+            }
+            return Future.value(sftp);
+          },
+          exec: (command) {
+            execCalls += 1;
+            if (!connected) {
+              throw const AppFailure('Not connected to a node.');
+            }
+            return Future.value(
+              const ExecOutput(
+                stdout: '$_cwd\u0000## main\u0000 M README.md\u0000',
+                stderr: '',
+                exitCode: 0,
+              ),
+            );
+          },
+        );
+
+        await expectLater(
+          cache.resolveHome(),
+          throwsA(
+            isA<AppFailure>().having(
+              (e) => e.message,
+              'message',
+              'Not connected to a node.',
+            ),
+          ),
+        );
+        final failedGit = await cache.loadGitStatus(_cwd);
+        expect(failedGit.isRepo, isFalse);
+        expect(openCalls, 1);
+        expect(execCalls, 1);
+
+        // Once connected, neither _sftpOpening nor _statusFetches is poisoned.
+        connected = true;
+        expect(await cache.resolveHome(), '/home/u');
+        final entries = await cache.loadEntries(_cwd);
+        expect(entries.entries.map((e) => e.name), ['README.md']);
+        final git = await cache.loadGitStatus(_cwd);
+        expect(git.isRepo, isTrue);
+        expect(git.branch?.name, 'main');
+        expect(openCalls, 2);
+        expect(execCalls, 2);
       },
     );
 
@@ -730,6 +797,49 @@ void main() {
         }
       });
     });
+    test(
+      'filesCache recovers after pre-connect openSftp and exec failures on a real session',
+      () async {
+        final sftp = _FakeSftp(
+          home: '/home/u',
+          tree: {
+            '/repo': [_file('/repo/README.md', 'README.md')],
+          },
+        );
+        final session = auxSession(sftp, '/repo');
+        session.execResults[statusCmd('/repo')] = const ExecOutput(
+          stdout: '/repo\u0000## main\u0000',
+          stderr: '',
+          exitCode: 0,
+        );
+        final controller = _controllerFor(session);
+        addTearDown(controller.dispose);
+
+        // Before connect(), openSftp and exec fail asynchronously without
+        // throwing synchronously or poisoning filesCache.
+        await expectLater(
+          controller.filesCache.resolveHome(),
+          throwsA(
+            isA<AppFailure>().having(
+              (e) => e.message,
+              'message',
+              'Not connected to a node.',
+            ),
+          ),
+        );
+        final preGit = await controller.filesCache.loadGitStatus('/repo');
+        expect(preGit.isRepo, isFalse);
+
+        await controller.connect();
+
+        expect(await controller.filesCache.resolveHome(), '/home/u');
+        final entries = await controller.filesCache.loadEntries('/repo');
+        expect(entries.entries.map((e) => e.name), ['README.md']);
+        final git = await controller.filesCache.loadGitStatus('/repo');
+        expect(git.isRepo, isTrue);
+        expect(git.branch?.name, 'main');
+      },
+    );
   });
 }
 
