@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"tunn.sh/internal/flock"
@@ -39,22 +38,15 @@ var (
 		return exec.Command(name, args...).CombinedOutput()
 	}
 
-	// startDetached runs a /bin/sh line in its own session and returns without
-	// waiting for it. Setsid (Go, not the non-existent-on-macOS `setsid(1)`) is
-	// what keeps the child alive: one that shared this session's process group
-	// would be SIGHUP'd the instant the node it is restarting dies, before it
-	// could restart anything.
-	startDetached = func(line string) error {
-		cmd := exec.Command("/bin/sh", "-c", line)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		return cmd.Start()
-	}
+	// startDetached runs a shell line detached from the current session and
+	// returns without waiting for it. On Unix, Setsid keeps the child alive
+	// when the node serving `connect` dies; on Windows, CREATE_NEW_PROCESS_GROUP
+	// | DETACHED_PROCESS detaches it.
+	startDetached = defaultStartDetached
 
-	// pidAlive reports whether pid names a live process (signal 0). A seam so
-	// tests can drive the pid-replacement path deterministically.
-	pidAlive = func(pid int) bool {
-		return syscall.Kill(pid, 0) == nil
-	}
+	// pidAlive reports whether pid names a live process. A seam so tests can
+	// drive the pid-replacement path deterministically.
+	pidAlive = defaultPIDAlive
 
 	// lockDaemon's retry cadence: how long to wait between attempts at the
 	// single-instance lock, and how many retries after the first try. A seam so
@@ -62,9 +54,9 @@ var (
 	daemonLockRetry = time.Second
 	daemonLockTries = 3
 
-	// killPID sends SIGTERM to a daemon pid (Disconnect's detached path). A
-	// seam so a test never signals a real process.
-	killPID = func(pid int) error { return syscall.Kill(pid, syscall.SIGTERM) }
+	// killPID stops a daemon pid (Disconnect's detached path). A seam so a test
+	// never signals a real process.
+	killPID = defaultKillPID
 
 	// disconnectWait bounds how long Disconnect waits for a SIGTERM'd daemon to
 	// exit, and disconnectPoll is the check interval. Seams so a test does not
@@ -552,7 +544,7 @@ func Disconnect(cfg Config) ([]string, error) {
 	// reused by an unrelated process.
 	if daemonRunning(cfg.StateDir) {
 		if pid := readPID(pidFilePath(cfg.StateDir)); pid > 0 {
-			if err := killPID(pid); err != nil && !errors.Is(err, syscall.ESRCH) {
+			if err := killPID(pid); err != nil && !isNoSuchProcess(err) {
 				return actions, err
 			}
 			actions = append(actions, fmt.Sprintf("stopped the node daemon (pid %d)", pid))

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -268,15 +269,19 @@ func TestRunKeepsHostKeyInDataDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("host key not written to the data dir: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Errorf("host key mode = %o, want 600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf("host key mode = %o, want 600", perm)
+		}
 	}
 	di, err := os.Stat(data)
 	if err != nil {
 		t.Fatalf("data dir not created: %v", err)
 	}
-	if perm := di.Mode().Perm(); perm != 0o700 {
-		t.Errorf("data dir mode = %o, want 700", perm)
+	if runtime.GOOS != "windows" {
+		if perm := di.Mode().Perm(); perm != 0o700 {
+			t.Errorf("data dir mode = %o, want 700", perm)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(state, "host_ed25519")); !os.IsNotExist(err) {
 		t.Errorf("host key present in the state dir (stat err = %v), want it only in $data", err)

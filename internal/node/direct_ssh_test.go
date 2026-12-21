@@ -46,7 +46,7 @@ func TestDirectQUICSSHSession(t *testing.T) {
 	}
 	s, _ := cl.NewSession()
 	out, err := s.Output("echo hi")
-	if err != nil || string(out) != "hi\n" {
+	if err != nil || strings.TrimSpace(string(out)) != "hi" {
 		t.Fatalf("direct exec over quic: %q %v", out, err)
 	}
 }
@@ -66,7 +66,7 @@ func TestDirectQUICRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, _ := cl.NewSession()
-	if out, err := s.Output("echo live"); err != nil || string(out) != "live\n" {
+	if out, err := s.Output("echo live"); err != nil || strings.TrimSpace(string(out)) != "live" {
 		t.Fatalf("live session: %q %v", out, err)
 	}
 	done := make(chan error, 1)

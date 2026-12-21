@@ -1,10 +1,7 @@
 package node
 
 import (
-	"syscall"
 	"time"
-
-	"github.com/creack/pty"
 
 	"tunn.sh/internal/muxer"
 )
@@ -53,8 +50,8 @@ func (s *session) state() TermState {
 			st.Cols, st.Rows = int(cols), int(rows)
 		}
 	} else if t.ptmx != nil {
-		if ws, err := pty.GetsizeFull(t.ptmx); err == nil && ws.Cols > 0 && ws.Rows > 0 {
-			st.Cols, st.Rows = int(ws.Cols), int(ws.Rows)
+		if cols, rows, ok := ptySize(t.ptmx); ok {
+			st.Cols, st.Rows = cols, rows
 		}
 	}
 	return st
@@ -221,7 +218,10 @@ func (s *session) tabAction(req tabRequest) error {
 			queuedAttach = true
 		}
 	}
-	cmd := s.cmd
+	var terminateChild func()
+	if queuedAttach {
+		terminateChild = s.prepareChildTerminateLocked()
+	}
 	if req.Action == "close" {
 		s.endCloseLocked()
 	}
@@ -229,12 +229,8 @@ func (s *session) tabAction(req tabRequest) error {
 	if retarget != nil {
 		_ = retarget.Close()
 	}
-	if queuedAttach && cmd != nil && cmd.Process != nil {
-		// Hang up the running attach child (its process group). A pipe-a-TUI
-		// attach client may install a SIGHUP handler and survive a terminal
-		// hangup (tuios attach does), so end it with SIGTERM to guarantee the
-		// retarget actually restarts it.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	if terminateChild != nil {
+		terminateChild()
 	}
 	return nil
 }

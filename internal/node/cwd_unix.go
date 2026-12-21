@@ -1,0 +1,51 @@
+//go:build unix
+
+package node
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+// procTermCwd is the folder a terminal's own process is in, without asking a
+// muxer: that of the terminal's foreground process (the shell, or what it
+// runs), else of the process the node started. It is termState's fallback for
+// when the muxer cannot name the folder. "" when unknown.
+func procTermCwd(ctx context.Context, t term) string {
+	if t.ptmx != nil {
+		if pg, err := unix.IoctlGetInt(int(t.ptmx.Fd()), unix.TIOCGPGRP); err == nil && pg > 0 {
+			if d := procCwd(ctx, pg); d != "" {
+				return d
+			}
+		}
+	}
+	if t.pid > 0 {
+		return procCwd(ctx, t.pid)
+	}
+	return ""
+}
+
+// procCwd is a process's working directory.
+func procCwd(ctx context.Context, pid int) string {
+	if runtime.GOOS == "linux" {
+		d, _ := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
+		return d
+	}
+	// macOS: no /proc; lsof names it (-d cwd), one field per line (-Fn).
+	out, err := exec.CommandContext(ctx, "lsof", "-a", "-p", fmt.Sprint(pid), "-d", "cwd", "-Fn").Output()
+	if err != nil {
+		return ""
+	}
+	for _, l := range strings.Split(string(out), "\n") {
+		if d, ok := strings.CutPrefix(l, "n"); ok && strings.HasPrefix(d, "/") {
+			return d
+		}
+	}
+	return ""
+}
