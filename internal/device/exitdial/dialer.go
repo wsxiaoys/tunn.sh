@@ -14,6 +14,7 @@ import (
 
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/relayssh"
+	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
@@ -46,7 +47,8 @@ type DialerConfig struct {
 // Dialer implements NodeDialer, RawNodeDialer (for direct port-22 sshd
 // connections), and exit.DialFunc (for DirectALPNExit QUIC sessions).
 type Dialer struct {
-	cfg DialerConfig
+	cfg      DialerConfig
+	degraded *DegradedIPTracker
 }
 
 var _ RawNodeDialer = (*Dialer)(nil)
@@ -56,7 +58,10 @@ func NewDialer(cfg DialerConfig) *Dialer {
 	if cfg.User == "" {
 		cfg.User = "tunn"
 	}
-	return &Dialer{cfg: cfg}
+	return &Dialer{
+		cfg:      cfg,
+		degraded: NewDegradedIPTracker(0),
+	}
 }
 
 func (d *Dialer) nodeDialTimeout() time.Duration {
@@ -197,14 +202,56 @@ func (d *Dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (
 // DialExit establishes an authenticated QUIC exit session to node using the
 // in-process relay transport pool and the configured SSH signer.
 func (d *Dialer) DialExit(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
+	return d.dialExit(ctx, node, false)
+}
+
+// DialExitPeerRelay establishes an authenticated QUIC exit session to node
+// exclusively via external peer-relay (skipping direct candidates and WAN
+// windows).
+func (d *Dialer) DialExitPeerRelay(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
+	return d.dialExit(ctx, node, true)
+}
+
+func (d *Dialer) dialExit(ctx context.Context, node exit.ExitNode, peerRelayOnly bool) (exit.DialResult, error) {
 	signerSource := func(context.Context) ([]ssh.Signer, func(), error) {
 		return []ssh.Signer{d.cfg.Signer}, nil, nil
 	}
+	var onConnected func(ec *dial.ExitConn, sess *exit.Session) func()
+	if !peerRelayOnly {
+		onConnected = func(ec *dial.ExitConn, _ *exit.Session) func() {
+			if ec.PathKind != "direct" && ec.PathKind != "direct-wan" {
+				return nil
+			}
+			target := NormalizeTarget(node.Name)
+			ec.StartAutoMigrate(ec.Conn.Context(), dial.ExitMigrateConfig{
+				EnablePortHop:           env.Bool("TUNN_EXIT_PORT_HOP", true),
+				CloseOnPortHopExhausted: true,
+				OnPortHopExhausted: func(curRTT time.Duration, lossRate float64) {
+					ip := ec.PeerIP()
+					if d.degraded != nil {
+						d.degraded.Mark(target, ip)
+					}
+					logf(d.cfg.Log, d.cfg.LogPrefix, "exit QUIC port-hop exhausted target=%s ip=%s rtt=%s loss=%.0f%% (closing for redial)",
+						target, ip, curRTT.Round(time.Millisecond), lossRate*100)
+				},
+			})
+			return nil
+		}
+	}
 	res, err := DialExit(ctx, ExitDialConfig{
-		BuildDialConfig: d.buildDialConfig,
-		SignerSource:    signerSource,
-		Log:             d.cfg.Log,
-		LogPrefix:       d.cfg.LogPrefix,
+		BuildDialConfig: func(ctx context.Context, target string) dial.Config {
+			dcfg := d.buildDialConfig(ctx, target)
+			if peerRelayOnly {
+				dcfg.PeerRelayOnly = true
+			} else if d.degraded != nil {
+				dcfg.SkipDirectIP = d.degraded.SkippedIP(target)
+			}
+			return dcfg
+		},
+		SignerSource: signerSource,
+		OnConnected:  onConnected,
+		Log:          d.cfg.Log,
+		LogPrefix:    d.cfg.LogPrefix,
 	}, node)
 	if err == nil {
 		d.reportBypassIP(res.RemoteIP)

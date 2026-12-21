@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -27,6 +28,9 @@ type dialer struct {
 	relayKeyPin string
 	log         io.Writer
 	cache       link.CacheStore
+
+	sharedOnce sync.Once
+	sharedInst *exitdial.Dialer
 }
 
 // newTransport builds the relay transport handed to dial.Dial. It is a seam: it
@@ -40,21 +44,24 @@ var newTransport = func(cfg relayssh.RelayClientConfig) link.RelayTransport {
 }
 
 func (d *dialer) shared() *exitdial.Dialer {
-	return exitdial.NewDialer(exitdial.DialerConfig{
-		Relay:           d.relay,
-		User:            d.user,
-		Signer:          d.signer,
-		RelayHostKey:    d.relayKey,
-		RelayHostKeyPin: d.relayKeyPin,
-		Cache:           d.cache,
-		Log:             d.log,
-		NewTransport: func(cfg relayssh.RelayClientConfig) link.RelayTransport {
-			return newTransport(cfg)
-		},
-		NodeDialTimeout: func() time.Duration {
-			return nodeDialTimeout
-		},
+	d.sharedOnce.Do(func() {
+		d.sharedInst = exitdial.NewDialer(exitdial.DialerConfig{
+			Relay:           d.relay,
+			User:            d.user,
+			Signer:          d.signer,
+			RelayHostKey:    d.relayKey,
+			RelayHostKeyPin: d.relayKeyPin,
+			Cache:           d.cache,
+			Log:             d.log,
+			NewTransport: func(cfg relayssh.RelayClientConfig) link.RelayTransport {
+				return newTransport(cfg)
+			},
+			NodeDialTimeout: func() time.Duration {
+				return nodeDialTimeout
+			},
+		})
 	})
+	return d.sharedInst
 }
 
 // Dial implements Dialer.
@@ -67,6 +74,12 @@ func (d *dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (
 // os/exec), matching cmd/tunn/up_exit.go.
 func (d *dialer) DialExit(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
 	return d.shared().DialExit(ctx, node)
+}
+
+// DialExitPeerRelay establishes a peer-relay-only QUIC exit session to node
+// for high-RTT background fallback.
+func (d *dialer) DialExitPeerRelay(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
+	return d.shared().DialExitPeerRelay(ctx, node)
 }
 
 // dialSSHConn delegates to exitdial.DialSSHConn using nodeDialTimeout. Kept as

@@ -683,3 +683,278 @@ func TestClientLifecycleDebugLogs(t *testing.T) {
 		}
 	}
 }
+
+func TestClientHighRTTDirectWANHotSwapsToPeerRelayWithGracefulDrain(t *testing.T) {
+	directSess := &fakeExitSession{node: "direct-wan"}
+	relaySess := &fakeExitSession{node: "peer-relay"}
+
+	probeStarted := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	var logBuf syncBuffer
+
+	c := NewClient(ClientConfig{
+		Log: &logBuf,
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{
+				Session:  directSess,
+				PathKind: "direct-wan",
+				RemoteIP: netip.MustParseAddr("198.51.100.10"),
+				RTT:      240 * time.Millisecond,
+			}, nil
+		},
+		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			close(probeStarted)
+			<-releaseProbe
+			return DialResult{
+				Session:  relaySess,
+				PathKind: "peer-relay",
+				RemoteIP: netip.MustParseAddr("203.0.113.20"),
+				RTT:      90 * time.Millisecond,
+			}, nil
+		},
+	})
+	defer c.Close()
+
+	st, err := c.Select(context.Background(), ExitNode{Name: "exit-a"})
+	if err != nil || st != StatusDirectWAN {
+		t.Fatalf("Select = (%q, %v), want (direct-wan, nil)", st, err)
+	}
+
+	// Open an active stream on the direct-wan session before the probe finishes.
+	activeConn, err := c.DialTCP(context.Background(), "example.com", 443)
+	if err != nil {
+		t.Fatalf("DialTCP on direct-wan: %v", err)
+	}
+	if directSess.dialCalls.Load() != 1 {
+		t.Fatalf("directSess.dialCalls = %d, want 1", directSess.dialCalls.Load())
+	}
+
+	// Wait for background probe to start, then let it complete.
+	select {
+	case <-probeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background peer-relay probe did not start")
+	}
+	close(releaseProbe)
+
+	eventually(t, 2*time.Second, "hot-swap to peer-relay", func() bool {
+		return c.Status() == StatusPeerRelay
+	})
+
+	// Old direct-wan session MUST still be open while activeConn is alive.
+	if directSess.closed.Load() != 0 {
+		t.Fatalf("directSess closed early while stream active: %d", directSess.closed.Load())
+	}
+	if got := c.RemoteIP(); got != netip.MustParseAddr("203.0.113.20") {
+		t.Fatalf("RemoteIP after swap = %v, want 203.0.113.20", got)
+	}
+
+	// New streams must use the new peer-relay session.
+	newConn, err := c.DialTCP(context.Background(), "example.com", 80)
+	if err != nil {
+		t.Fatalf("DialTCP after swap: %v", err)
+	}
+	if relaySess.dialCalls.Load() != 1 {
+		t.Fatalf("relaySess.dialCalls = %d, want 1", relaySess.dialCalls.Load())
+	}
+	_ = newConn.Close()
+
+	// Closing activeConn drains the retiring direct-wan session and closes it exactly once.
+	_ = activeConn.Close()
+	if directSess.closed.Load() != 1 {
+		t.Fatalf("directSess.closed after drain = %d, want 1", directSess.closed.Load())
+	}
+	if relaySess.closed.Load() != 0 {
+		t.Fatalf("relaySess unexpectedly closed: %d", relaySess.closed.Load())
+	}
+
+	wantLog := "exit: switched node=exit-a path=peer-relay remote=203.0.113.20 rtt=90ms (was 240ms)"
+	if !strings.Contains(logBuf.String(), wantLog) {
+		t.Errorf("log missing %q\nfull log:\n%s", wantLog, logBuf.String())
+	}
+}
+
+func TestClientLowRTTDirectWANDoesNotProbePeerRelay(t *testing.T) {
+	var probeCalls atomic.Int32
+	directSess := &fakeExitSession{node: "direct-wan"}
+
+	c := NewClient(ClientConfig{
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{
+				Session:  directSess,
+				PathKind: "direct-wan",
+				RemoteIP: netip.MustParseAddr("198.51.100.10"),
+				RTT:      120 * time.Millisecond,
+			}, nil
+		},
+		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			probeCalls.Add(1)
+			return DialResult{
+				Session:  &fakeExitSession{node: "peer-relay"},
+				PathKind: "peer-relay",
+				RTT:      40 * time.Millisecond,
+			}, nil
+		},
+	})
+	defer c.Close()
+
+	st, err := c.Select(context.Background(), ExitNode{Name: "exit-low"})
+	if err != nil || st != StatusDirectWAN {
+		t.Fatalf("Select = (%q, %v), want (direct-wan, nil)", st, err)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if got := probeCalls.Load(); got != 0 {
+		t.Fatalf("PeerRelayDial called %d times for low-RTT direct-wan, want 0", got)
+	}
+	if c.Status() != StatusDirectWAN {
+		t.Fatalf("Status = %q, want direct-wan", c.Status())
+	}
+}
+
+func TestClientPeerRelayProbeRejectedWhenInsufficientMargin(t *testing.T) {
+	cases := []struct {
+		name      string
+		directRTT time.Duration
+		relayRTT  time.Duration
+		threshold time.Duration
+	}{
+		{
+			name:      "fails 25pct ratio",
+			directRTT: 200 * time.Millisecond,
+			relayRTT:  160 * time.Millisecond, // 40ms faster, but > 200*3/4 (150ms)
+		},
+		{
+			name:      "fails 30ms absolute margin",
+			directRTT: 100 * time.Millisecond,
+			relayRTT:  72 * time.Millisecond, // 28ms faster (< 30ms), even with lower threshold
+			threshold: 80 * time.Millisecond,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			directSess := &fakeExitSession{node: "direct-wan"}
+			relaySess := &fakeExitSession{node: "peer-relay"}
+			probeDone := make(chan struct{})
+
+			c := NewClient(ClientConfig{
+				PeerRelayRTTThreshold: tc.threshold,
+				Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+					return DialResult{
+						Session:  directSess,
+						PathKind: "direct-wan",
+						RTT:      tc.directRTT,
+					}, nil
+				},
+				PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+					defer close(probeDone)
+					return DialResult{
+						Session:  relaySess,
+						PathKind: "peer-relay",
+						RTT:      tc.relayRTT,
+					}, nil
+				},
+			})
+			defer c.Close()
+
+			if _, err := c.Select(context.Background(), ExitNode{Name: "exit-margin"}); err != nil {
+				t.Fatalf("Select: %v", err)
+			}
+			<-probeDone
+
+			eventually(t, 2*time.Second, "rejected peer-relay closed", func() bool {
+				return relaySess.closed.Load() == 1
+			})
+			if c.Status() != StatusDirectWAN {
+				t.Fatalf("Status = %q, want direct-wan", c.Status())
+			}
+			if directSess.closed.Load() != 0 {
+				t.Fatalf("directSess unexpectedly closed: %d", directSess.closed.Load())
+			}
+		})
+	}
+}
+
+func TestClientLifecycleCancelsInFlightPeerRelayProbe(t *testing.T) {
+	actions := []struct {
+		name string
+		act  func(t *testing.T, c *Client)
+	}{
+		{
+			name: "Clear",
+			act:  func(_ *testing.T, c *Client) { c.Clear() },
+		},
+		{
+			name: "Reset",
+			act:  func(_ *testing.T, c *Client) { c.Reset() },
+		},
+		{
+			name: "Select",
+			act: func(t *testing.T, c *Client) {
+				if _, err := c.Select(context.Background(), ExitNode{Name: "exit-other"}); err != nil {
+					t.Fatalf("Select(exit-other): %v", err)
+				}
+			},
+		},
+		{
+			name: "Close",
+			act:  func(_ *testing.T, c *Client) { _ = c.Close() },
+		},
+	}
+
+	for _, tc := range actions {
+		t.Run(tc.name, func(t *testing.T) {
+			probeStarted := make(chan struct{})
+			probeCanceled := make(chan struct{})
+			staleRelaySess := &fakeExitSession{node: "stale-relay"}
+
+			c := NewClient(ClientConfig{
+				Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+					rtt := 220 * time.Millisecond
+					if node.Name == "exit-other" {
+						rtt = 50 * time.Millisecond
+					}
+					return DialResult{
+						Session:  &fakeExitSession{node: node.Name},
+						PathKind: "direct-wan",
+						RTT:      rtt,
+					}, nil
+				},
+				PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+					close(probeStarted)
+					<-ctx.Done()
+					close(probeCanceled)
+					// Even if a buggy dialer returns a session after cancellation,
+					// Client must close it and never install it.
+					return DialResult{
+						Session:  staleRelaySess,
+						PathKind: "peer-relay",
+						RTT:      60 * time.Millisecond,
+					}, nil
+				},
+			})
+			defer c.Close()
+
+			if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
+				t.Fatalf("Select(exit-a): %v", err)
+			}
+			<-probeStarted
+
+			tc.act(t, c)
+
+			select {
+			case <-probeCanceled:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s did not cancel in-flight peer-relay probe", tc.name)
+			}
+
+			eventually(t, 2*time.Second, "stale relay session closed", func() bool {
+				return staleRelaySess.closed.Load() == 1
+			})
+			if c.Status() == StatusPeerRelay {
+				t.Fatalf("stale probe installed StatusPeerRelay after %s", tc.name)
+			}
+		})
+	}
+}

@@ -990,7 +990,10 @@ func TestMixedProxyExitSelfIPBypass(t *testing.T) {
 	// so releaseStream does not overwrite lastActive after we advance the fake clock.
 	eventually(t, 2*time.Second, "activeStreams == 0", func() bool {
 		c.mu.Lock()
-		active := c.activeStreams
+		active := 0
+		if c.sess != nil {
+			active = c.sess.active
+		}
 		c.mu.Unlock()
 		return active == 0
 	})

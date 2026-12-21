@@ -1,0 +1,407 @@
+package exitdial
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"math/big"
+	"net"
+	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/device/relayssh"
+	"tunn.sh/internal/exit"
+	"tunn.sh/internal/x/link"
+)
+
+func TestDegradedIPTracker(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	tracker := NewDegradedIPTracker(3 * time.Minute)
+	tracker.now = func() time.Time { return now }
+
+	// Nil receiver is safe.
+	var nilTracker *DegradedIPTracker
+	nilTracker.Mark("node-a", netip.MustParseAddr("198.51.100.1"))
+	if got := nilTracker.SkippedIP("node-a"); got.IsValid() {
+		t.Fatalf("nilTracker.SkippedIP = %v, want invalid", got)
+	}
+
+	// Empty target, invalid IP, and zoned IP are ignored.
+	tracker.Mark("", netip.MustParseAddr("198.51.100.1"))
+	tracker.Mark("node-a", netip.Addr{})
+	tracker.Mark("node-a", netip.MustParseAddr("fe80::1%en0"))
+	if got := tracker.SkippedIP("node-a"); got.IsValid() {
+		t.Fatalf("SkippedIP after ignored marks = %v, want invalid", got)
+	}
+
+	// Mark with IPv4-mapped IPv6 and uppercase/bare target name -> normalized to unmapped IPv4 and ".tunn".
+	tracker.Mark("  Exit-A  ", netip.MustParseAddr("::ffff:198.51.100.42"))
+	wantIP := netip.MustParseAddr("198.51.100.42")
+	for _, lookup := range []string{"exit-a", "exit-a.tunn", "EXIT-A.TUNN"} {
+		got := tracker.SkippedIP(lookup)
+		if got != wantIP || !got.Is4() {
+			t.Fatalf("SkippedIP(%q) = %v (is4=%v), want %v", lookup, got, got.Is4(), wantIP)
+		}
+	}
+
+	// Still valid right before expiry.
+	now = now.Add(3*time.Minute - time.Second)
+	if got := tracker.SkippedIP("exit-a"); got != wantIP {
+		t.Fatalf("SkippedIP before TTL = %v, want %v", got, wantIP)
+	}
+
+	// Expired at exact TTL boundary.
+	now = now.Add(time.Second)
+	if got := tracker.SkippedIP("exit-a"); got.IsValid() {
+		t.Fatalf("SkippedIP at TTL = %v, want invalid", got)
+	}
+}
+
+type fakePunchSession struct {
+	resp link.PunchResp
+}
+
+func (f *fakePunchSession) Exchange(_ link.PunchReq) (link.PunchResp, error) {
+	return f.resp, nil
+}
+func (f *fakePunchSession) Close() error { return nil }
+
+type fakeExitRelayTransport struct {
+	punchResp link.PunchResp
+	relayResp link.RelayResp
+}
+
+func (f *fakeExitRelayTransport) StartPunch(_ context.Context) (link.RelayPunch, error) {
+	return &fakePunchSession{resp: f.punchResp}, nil
+}
+
+func (f *fakeExitRelayTransport) Relay(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
+	if !req.Exit {
+		return link.RelayResp{}, errors.New("expected req.Exit == true")
+	}
+	return f.relayResp, nil
+}
+
+func (f *fakeExitRelayTransport) DialRelay(_ context.Context) (link.Duplex, error) {
+	return nil, errors.New("central relay must not be called")
+}
+
+type fakeGenevePacket struct {
+	data []byte
+	addr net.Addr
+}
+
+type fakeGenevePacketConn struct {
+	vni    uint32
+	raw    net.PacketConn
+	rx     chan fakeGenevePacket
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newFakeGenevePacketConn(vni uint32, raw net.PacketConn) *fakeGenevePacketConn {
+	return &fakeGenevePacketConn{
+		vni:    vni,
+		raw:    raw,
+		rx:     make(chan fakeGenevePacket, 128),
+		closed: make(chan struct{}),
+	}
+}
+
+func (c *fakeGenevePacketConn) deliver(addr net.Addr, payload []byte) {
+	cp := append([]byte(nil), payload...)
+	select {
+	case c.rx <- fakeGenevePacket{data: cp, addr: addr}:
+	case <-c.closed:
+	default:
+	}
+}
+
+func (c *fakeGenevePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case pkt := <-c.rx:
+		n := copy(p, pkt.data)
+		return n, pkt.addr, nil
+	case <-c.closed:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (c *fakeGenevePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	frame := make([]byte, link.GeneveHeaderLen+len(p))
+	link.WriteGeneveHeader(frame, link.GeneveProtoQUIC, c.vni)
+	copy(frame[link.GeneveHeaderLen:], p)
+	_, err := c.raw.WriteTo(frame, addr)
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *fakeGenevePacketConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+func (c *fakeGenevePacketConn) LocalAddr() net.Addr                { return c.raw.LocalAddr() }
+func (c *fakeGenevePacketConn) SetDeadline(time.Time) error      { return nil }
+func (c *fakeGenevePacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *fakeGenevePacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+func startFakeExitGeneveServer(t *testing.T, vni uint32, targetPriv ed25519.PrivateKey, wantToken string, callerSigner ssh.Signer) int {
+	t.Helper()
+	pub := targetPriv.Public().(ed25519.PublicKey)
+	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "fake-exit-pr"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, targetPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: targetPriv}
+	exitTLS := &tls.Config{
+		Certificates:           []tls.Certificate{cert},
+		NextProtos:             []string{link.DirectALPNExit},
+		MinVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: true,
+	}
+	tlsConf := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{link.DirectALPNExit},
+		MinVersion:   tls.VersionTLS13,
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			tok, _, ok := link.ParseDirectSNI(hello.ServerName)
+			if !ok || (wantToken != "" && tok != wantToken) {
+				return nil, errors.New("bad token")
+			}
+			return exitTLS, nil
+		},
+	}
+
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpc := newFakeGenevePacketConn(vni, pc)
+	tr := &quic.Transport{Conn: gpc}
+	ln, err := tr.Listen(tlsConf, &quic.Config{
+		MaxIncomingStreams:      128,
+		EnableDatagrams:         true,
+		DisablePathMTUDiscovery: true,
+		InitialPacketSize:       1200,
+	})
+	if err != nil {
+		_ = tr.Close()
+		_ = gpc.Close()
+		_ = pc.Close()
+		t.Fatal(err)
+	}
+
+	callerWire := callerSigner.PublicKey().Marshal()
+	callerFP := ssh.FingerprintSHA256(callerSigner.PublicKey())
+	exitSrv := &exit.Server{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = gpc.Close()
+		_ = ln.Close()
+		_ = tr.Close()
+		_ = pc.Close()
+	})
+
+	go func() {
+		for {
+			sc, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go func(sc *quic.Conn) {
+				st0, err := sc.AcceptStream(ctx)
+				if err != nil {
+					_ = sc.CloseWithError(0, "")
+					return
+				}
+				exitSrv.ServeConn(ctx, sc, st0, exit.ServeOptions{
+					PrefaceTimeout: 5 * time.Second,
+					HostPub:        pub,
+					AuthAndRegister: func(pubKeyWire []byte, fp string, _ *quic.Conn, _ func()) bool {
+						return bytes.Equal(pubKeyWire, callerWire) && fp == callerFP
+					},
+				})
+			}(sc)
+		}
+	}()
+
+	go func() {
+		buf := make([]byte, 65535)
+		var nonce [link.GeneveNonceLen]byte
+		for i := range nonce {
+			nonce[i] = byte(i + 1)
+		}
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			raw := buf[:n]
+			et, gotVNI, ok := link.ParseGeneveHeader(raw)
+			if !ok {
+				continue
+			}
+			switch et {
+			case link.GeneveProtoControl:
+				payload := raw[link.GeneveHeaderLen:]
+				if len(payload) == 0 {
+					continue
+				}
+				switch payload[0] {
+				case link.GeneveBindReq:
+					if _, ok := link.DecodeGeneveBindReq(payload); ok {
+						_, _ = pc.WriteTo(link.EncodeGeneveBindChallenge(gotVNI, nonce), addr)
+					}
+				case link.GeneveBindAnswer:
+					if got, ok := link.DecodeGeneveBindAnswer(payload); ok && got == nonce {
+						_, _ = pc.WriteTo(link.EncodeGeneveBindAck(gotVNI), addr)
+					}
+				}
+			case link.GeneveProtoQUIC:
+				if gotVNI == vni {
+					gpc.deliver(addr, raw[link.GeneveHeaderLen:])
+				}
+			}
+		}
+	}()
+
+	return pc.LocalAddr().(*net.UDPAddr).Port
+}
+
+func TestDialerDialExitPeerRelay(t *testing.T) {
+	callerSigner, _ := testSignerAndHostKey(t)
+	_, targetPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetSSHPub, err := ssh.NewPublicKey(targetPriv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetHostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(targetSSHPub)))
+
+	// Direct candidate listener that counts packets to verify DialExitPeerRelay never dials it.
+	directPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = directPC.Close() })
+	var directRx atomic.Int32
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := directPC.ReadFrom(buf); err != nil {
+				return
+			}
+			directRx.Add(1)
+		}
+	}()
+	directPort := directPC.LocalAddr().(*net.UDPAddr).Port
+
+	const punchTok = "exitdial-pr-punch-tok"
+	relayPort := startFakeExitGeneveServer(t, 401, targetPriv, punchTok, callerSigner)
+
+	var (
+		mu        sync.Mutex
+		bypassIPs []netip.Addr
+	)
+	d := NewDialer(DialerConfig{
+		Relay:  "127.0.0.1:22",
+		Signer: callerSigner,
+		OnBypassIP: func(ip netip.Addr) {
+			mu.Lock()
+			bypassIPs = append(bypassIPs, ip)
+			mu.Unlock()
+		},
+		NewTransport: func(_ relayssh.RelayClientConfig) link.RelayTransport {
+			return &fakeExitRelayTransport{
+				punchResp: link.PunchResp{
+					OK:      true,
+					HostKey: targetHostKeyLine,
+					Candidates: []link.Candidate{
+						{Type: "host", Host: "127.0.0.1", Port: directPort},
+						{Type: "srflx", Host: "127.0.0.1", Port: directPort},
+					},
+				},
+				relayResp: link.RelayResp{
+					OK: true,
+					Relays: []link.RelayOffer{{
+						Name:          "ext-relay-test",
+						VNI:           401,
+						Token:         "bind-401",
+						TargetHostKey: targetHostKeyLine,
+						PunchToken:    punchTok,
+						External:      true,
+						Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
+					}},
+				},
+			}
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Empty node name returns ErrNoExitNode.
+	if _, err := d.DialExitPeerRelay(ctx, exit.ExitNode{}); !errors.Is(err, exit.ErrNoExitNode) {
+		t.Fatalf("DialExitPeerRelay(empty) = %v, want ErrNoExitNode", err)
+	}
+
+	res, err := d.DialExitPeerRelay(ctx, exit.ExitNode{Name: "exit-node", HostKey: targetHostKeyLine})
+	if err != nil {
+		t.Fatalf("DialExitPeerRelay: %v", err)
+	}
+	defer res.Session.Close()
+
+	if res.PathKind != "peer-relay" {
+		t.Errorf("PathKind = %q, want peer-relay", res.PathKind)
+	}
+	if res.RemoteIP != netip.MustParseAddr("127.0.0.1") {
+		t.Errorf("RemoteIP = %v, want 127.0.0.1", res.RemoteIP)
+	}
+	if res.RTT <= 0 {
+		t.Errorf("RTT = %v, want > 0", res.RTT)
+	}
+	if got := directRx.Load(); got != 0 {
+		t.Errorf("direct candidate received %d packets during DialExitPeerRelay, want 0", got)
+	}
+
+	mu.Lock()
+	sawLoopback := false
+	for _, ip := range bypassIPs {
+		if ip == netip.MustParseAddr("127.0.0.1") {
+			sawLoopback = true
+			break
+		}
+	}
+	mu.Unlock()
+	if !sawLoopback {
+		t.Errorf("OnBypassIP did not receive 127.0.0.1 (got %v)", bypassIPs)
+	}
+}

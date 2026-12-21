@@ -232,6 +232,9 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 	w, _, err := r.runRace(ctx, p, raceOpts{
 		allowRelay:     false,
 		allowPeerRelay: true,
+		eagerPeerRelay: cfg.PeerRelayOnly,
+		skipDirectIP:   cfg.SkipDirectIP,
+		peerRelayOnly:  cfg.PeerRelayOnly,
 	})
 	if err != nil {
 		return nil, err

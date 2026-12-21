@@ -98,6 +98,12 @@ type Config struct {
 	// when Signer is non-nil.
 	ExitDial exit.DialFunc
 
+	// ExitPeerRelayDial optionally overrides how a peer-relay-only exit session
+	// is established for high-RTT background fallback. Nil selects the
+	// production exit dialer's DialExitPeerRelay when ExitDial is nil and
+	// Signer is non-nil.
+	ExitPeerRelayDial exit.DialFunc
+
 	// NoAuth disables SOCKS5 RFC 1929 and HTTP Proxy-Authorization checks on
 	// the loopback listener. Zero value (false) enforces per-start random
 	// credentials.
@@ -181,6 +187,7 @@ func Start(cfg Config) (*Server, error) {
 		d = prodDialer
 	}
 	exitDial := cfg.ExitDial
+	exitPeerRelayDial := cfg.ExitPeerRelayDial
 	if exitDial == nil && cfg.Signer != nil {
 		if prodDialer == nil {
 			cache := cfg.Cache
@@ -194,6 +201,9 @@ func Start(cfg Config) (*Server, error) {
 			}
 		}
 		exitDial = prodDialer.DialExit
+		if exitPeerRelayDial == nil {
+			exitPeerRelayDial = prodDialer.DialExitPeerRelay
+		}
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -210,7 +220,11 @@ func Start(cfg Config) (*Server, error) {
 			Dialer:      d,
 			DialTimeout: func() time.Duration { return nodeDialTimeout },
 		}),
-		exitClient: exit.NewClient(exit.ClientConfig{Dial: exitDial, Log: logw}),
+		exitClient: exit.NewClient(exit.ClientConfig{
+			Dial:          exitDial,
+			PeerRelayDial: exitPeerRelayDial,
+			Log:           logw,
+		}),
 		exitRouter: exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
 		directDial: net.DialTimeout,
 		ctx:        ctx, cancel: cancel, log: logw,

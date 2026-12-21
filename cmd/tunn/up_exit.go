@@ -67,8 +67,19 @@ func defaultExitListenAddr(port int) string {
 
 // defaultUpExitDial builds the production exit.DialFunc using
 // exitdial.DialExit (dial.DialExitQUIC + exit.DialSession) with desktop SSH
-// signer discovery and netmon-driven QUIC auto-migration.
+// signer discovery, degraded direct-IP tracking, and netmon-driven QUIC
+// auto-migration.
 func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
+	return newUpExitDial(relay, logw, exitdial.NewDegradedIPTracker(0), false)
+}
+
+// defaultUpExitPeerRelayDial builds the peer-relay-only exit.DialFunc used for
+// high-RTT background fallback on `tunn up`.
+func defaultUpExitPeerRelayDial(relay string, logw io.Writer) exit.DialFunc {
+	return newUpExitDial(relay, logw, nil, true)
+}
+
+func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTracker, peerRelayOnly bool) exit.DialFunc {
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
 	}
@@ -80,6 +91,37 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 		sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
 		if len(sshCmd) == 0 {
 			sshCmd = []string{"ssh"}
+		}
+		var onConnected func(ec *dial.ExitConn, sess *exit.Session) func()
+		if !peerRelayOnly {
+			onConnected = func(ec *dial.ExitConn, sess *exit.Session) func() {
+				if ec.PathKind != "direct" && ec.PathKind != "direct-wan" {
+					return nil
+				}
+				target := exitdial.NormalizeTarget(node.Name)
+				roamCh, releaseRoam := netmon.Subscribe(ec.Conn.Context())
+				ec.StartAutoMigrate(ec.Conn.Context(), dial.ExitMigrateConfig{
+					RoamCh:                  roamCh,
+					CloseOnRoamFail:         true,
+					EnablePortHop:           env.Bool("TUNN_EXIT_PORT_HOP", true),
+					CloseOnPortHopExhausted: true,
+					OnMigrated: func(probeRTT time.Duration) {
+						sess.SetPathKind(ec.PathKind)
+						fmt.Fprintf(logw, "tunn up: exit QUIC migrated in %s (%s)\n", probeRTT.Round(time.Millisecond), ec.PathKind)
+					},
+					OnPortHopExhausted: func(curRTT time.Duration, lossRate float64) {
+						ip := ec.PeerIP()
+						if degraded != nil {
+							degraded.Mark(target, ip)
+						}
+						fmt.Fprintf(logw, "tunn up: exit QUIC port-hop exhausted (ip=%s rtt=%s loss=%.0f%%, closing for redial)\n", ip, curRTT.Round(time.Millisecond), lossRate*100)
+					},
+					OnFailed: func(err error) {
+						fmt.Fprintf(logw, "tunn up: exit QUIC roam migrate failed (closing for redial): %v\n", err)
+					},
+				})
+				return releaseRoam
+			}
 		}
 		return exitdial.DialExit(ctx, exitdial.ExitDialConfig{
 			BuildDialConfig: func(_ context.Context, target string) dial.Config {
@@ -96,32 +138,15 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 					}),
 				}
 				device.ApplyDialEnv(&dcfg, env.CacheDir(), env.StateDir())
+				if peerRelayOnly {
+					dcfg.PeerRelayOnly = true
+				} else if degraded != nil {
+					dcfg.SkipDirectIP = degraded.SkippedIP(target)
+				}
 				return dcfg
 			},
 			SignerSource: signerSource,
-			OnConnected: func(ec *dial.ExitConn, sess *exit.Session) func() {
-				if ec.PathKind != "direct" && ec.PathKind != "direct-wan" {
-					return nil
-				}
-				roamCh, releaseRoam := netmon.Subscribe(ec.Conn.Context())
-				ec.StartAutoMigrate(ec.Conn.Context(), dial.ExitMigrateConfig{
-					RoamCh:                  roamCh,
-					CloseOnRoamFail:         true,
-					EnablePortHop:           env.Bool("TUNN_EXIT_PORT_HOP", true),
-					CloseOnPortHopExhausted: true,
-					OnMigrated: func(probeRTT time.Duration) {
-						sess.SetPathKind(ec.PathKind)
-						fmt.Fprintf(logw, "tunn up: exit QUIC migrated in %s (%s)\n", probeRTT.Round(time.Millisecond), ec.PathKind)
-					},
-					OnPortHopExhausted: func(curRTT time.Duration, lossRate float64) {
-						fmt.Fprintf(logw, "tunn up: exit QUIC port-hop exhausted (rtt=%s loss=%.0f%%, closing for redial)\n", curRTT.Round(time.Millisecond), lossRate*100)
-					},
-					OnFailed: func(err error) {
-						fmt.Fprintf(logw, "tunn up: exit QUIC roam migrate failed (closing for redial): %v\n", err)
-					},
-				})
-				return releaseRoam
-			},
+			OnConnected:  onConnected,
 		}, node)
 	}
 }

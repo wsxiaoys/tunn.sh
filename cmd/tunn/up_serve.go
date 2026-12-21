@@ -74,8 +74,9 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 
 	exitPort := upExitPort(actualPort)
 	exitClient := exit.NewClient(exit.ClientConfig{
-		Dial: upExitDial(cfg.Relay, logWriter),
-		Log:  logWriter,
+		Dial:          upExitDial(cfg.Relay, logWriter),
+		PeerRelayDial: defaultUpExitPeerRelayDial(cfg.Relay, logWriter),
+		Log:           logWriter,
 	})
 	defer exitClient.Close()
 
