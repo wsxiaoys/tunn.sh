@@ -407,18 +407,26 @@ func (s *mockExitUDPSession) Close() error {
 
 func TestFakeIPPoolLRUAndReserved(t *testing.T) {
 	t.Parallel()
-	prefix := netip.MustParsePrefix("198.18.0.0/29") // 8 IPs: .0 (net), .1 (dns), .2..6 (usable = 5), .7 (bcast)
+	prefix := netip.MustParsePrefix("198.18.0.0/29") // 8 IPs: .0 (net), .1 (dns), .2 (local), .3..6 (usable = 4), .7 (bcast)
 	dnsIP := netip.MustParseAddr("198.18.0.1")
-	pool, err := newFakeIPPool(prefix, dnsIP, 3)
+	localIP := netip.MustParseAddr("198.18.0.2")
+	pool, err := newFakeIPPool(prefix, dnsIP, localIP, 3)
 	if err != nil {
 		t.Fatalf("newFakeIPPool: %v", err)
+	}
+
+	if pool.Contains(dnsIP) {
+		t.Fatalf("Contains(%v) = true, want false", dnsIP)
+	}
+	if pool.Contains(localIP) {
+		t.Fatalf("Contains(%v) = true, want false", localIP)
 	}
 
 	ipA, ok := pool.Allocate("a.example.com.")
 	if !ok {
 		t.Fatal("allocate a failed")
 	}
-	if ipA == netip.MustParseAddr("198.18.0.0") || ipA == dnsIP || ipA == netip.MustParseAddr("198.18.0.7") {
+	if ipA == netip.MustParseAddr("198.18.0.0") || ipA == dnsIP || ipA == localIP || ipA == netip.MustParseAddr("198.18.0.7") {
 		t.Fatalf("allocated reserved IP %v", ipA)
 	}
 	ipA2, ok := pool.Allocate("A.EXAMPLE.COM")
@@ -430,6 +438,11 @@ func TestFakeIPPoolLRUAndReserved(t *testing.T) {
 	ipC, _ := pool.Allocate("c.example.com")
 	if ipB == ipA || ipC == ipA || ipC == ipB {
 		t.Fatalf("duplicate IPs allocated: %v %v %v", ipA, ipB, ipC)
+	}
+	for _, ip := range []netip.Addr{ipB, ipC} {
+		if ip == dnsIP || ip == localIP {
+			t.Fatalf("allocated reserved IP %v", ip)
+		}
 	}
 
 	// Touch A so B becomes the LRU entry.
@@ -444,6 +457,61 @@ func TestFakeIPPoolLRUAndReserved(t *testing.T) {
 	}
 	if dom, ok := pool.LookupIP(ipD); !ok || dom != "d.example.com" {
 		t.Fatalf("LookupIP(%v) = (%q, %v), want d.example.com", ipD, dom, ok)
+	}
+}
+
+func TestFakeIPPoolReservesDefaultLocalAndDNS(t *testing.T) {
+	t.Parallel()
+
+	var cfg Config
+	cfg.applyDefaults()
+	if cfg.LocalAddr != DefaultLocalAddr {
+		t.Fatalf("default LocalAddr = %v, want %v", cfg.LocalAddr, DefaultLocalAddr)
+	}
+
+	pool, err := newFakeIPPool(cfg.FakeIPPrefix, cfg.DNSAddr, cfg.LocalAddr, cfg.FakeIPPoolSize)
+	if err != nil {
+		t.Fatalf("newFakeIPPool: %v", err)
+	}
+
+	if pool.Contains(DefaultDNSAddr) {
+		t.Fatalf("Contains(DefaultDNSAddr %v) = true, want false", DefaultDNSAddr)
+	}
+	if pool.Contains(DefaultLocalAddr) {
+		t.Fatalf("Contains(DefaultLocalAddr %v) = true, want false", DefaultLocalAddr)
+	}
+	firstWant := netip.MustParseAddr("198.18.0.3")
+	if !pool.Contains(firstWant) {
+		t.Fatalf("Contains(%v) = false, want true", firstWant)
+	}
+
+	first, ok := pool.Allocate("first.example.com")
+	if !ok || first != firstWant {
+		t.Fatalf("first Allocate = (%v, %v), want (%v, true)", first, ok, firstWant)
+	}
+	for i := 0; i < 16; i++ {
+		ip, ok := pool.Allocate(strings.Repeat("a", i+1) + ".example.com")
+		if !ok {
+			t.Fatalf("Allocate #%d failed", i)
+		}
+		if ip == DefaultDNSAddr || ip == DefaultLocalAddr {
+			t.Fatalf("Allocate #%d returned reserved IP %v", i, ip)
+		}
+	}
+
+	// A /30 prefix with both usable hosts (.1 and .2) reserved has no usable IPs.
+	slash30 := netip.MustParsePrefix("198.18.0.0/30")
+	if _, err := newFakeIPPool(slash30, DefaultDNSAddr, DefaultLocalAddr, 4); err == nil {
+		t.Fatal("expected error for /30 prefix with both .1 and .2 reserved")
+	}
+
+	// If LocalAddr is outside the /30 prefix, .2 remains usable.
+	pool30, err := newFakeIPPool(slash30, DefaultDNSAddr, netip.MustParseAddr("10.0.0.2"), 4)
+	if err != nil {
+		t.Fatalf("newFakeIPPool(/30 with external localAddr): %v", err)
+	}
+	if got, ok := pool30.Allocate("only.example.com"); !ok || got != netip.MustParseAddr("198.18.0.2") {
+		t.Fatalf("Allocate on /30 = (%v, %v), want (198.18.0.2, true)", got, ok)
 	}
 }
 
@@ -472,7 +540,7 @@ func TestDNSExitNodeAndDirect(t *testing.T) {
 		t.Fatalf("expected AResource, got %T", msgExitA.Answers[0].Body)
 	}
 	fakeIP := netip.AddrFrom4(ar.A)
-	if !DefaultFakeIPPrefix.Contains(fakeIP) || fakeIP == DefaultDNSAddr {
+	if !DefaultFakeIPPrefix.Contains(fakeIP) || fakeIP == DefaultDNSAddr || fakeIP == DefaultLocalAddr {
 		t.Fatalf("unexpected Fake-IP %v", fakeIP)
 	}
 

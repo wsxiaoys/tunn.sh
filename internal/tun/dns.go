@@ -38,6 +38,7 @@ type fakeIPPool struct {
 	mu        sync.Mutex
 	prefix    netip.Prefix
 	dnsAddr   netip.Addr
+	localAddr netip.Addr
 	networkU  uint32
 	bcastU    uint32
 	nextU     uint32
@@ -49,7 +50,7 @@ type fakeIPPool struct {
 	byIP     map[netip.Addr]*list.Element
 }
 
-func newFakeIPPool(prefix netip.Prefix, dnsAddr netip.Addr, capacity int) (*fakeIPPool, error) {
+func newFakeIPPool(prefix netip.Prefix, dnsAddr, localAddr netip.Addr, capacity int) (*fakeIPPool, error) {
 	prefix = prefix.Masked()
 	if !prefix.IsValid() || !prefix.Addr().Is4() {
 		return nil, errors.New("tun: FakeIPPrefix must be a valid IPv4 prefix")
@@ -66,16 +67,39 @@ func newFakeIPPool(prefix netip.Prefix, dnsAddr netip.Addr, capacity int) (*fake
 	hostBits := uint32(32 - prefix.Bits())
 	bcastU := netU | ((uint32(1) << hostBits) - 1)
 
+	dnsAddr = dnsAddr.Unmap()
+	localAddr = localAddr.Unmap()
+
+	usable := bcastU - netU - 1
+	isReservedHost := func(a netip.Addr) bool {
+		if !a.IsValid() || !a.Is4() || !prefix.Contains(a) {
+			return false
+		}
+		b := a.As4()
+		u := binary.BigEndian.Uint32(b[:])
+		return u > netU && u < bcastU
+	}
+	if isReservedHost(dnsAddr) {
+		usable--
+	}
+	if localAddr != dnsAddr && isReservedHost(localAddr) {
+		usable--
+	}
+	if usable == 0 {
+		return nil, errors.New("tun: FakeIPPrefix is too small")
+	}
+
 	return &fakeIPPool{
-		prefix:   prefix,
-		dnsAddr:  dnsAddr.Unmap(),
-		networkU: netU,
-		bcastU:   bcastU,
-		nextU:    netU + 1,
-		capacity: capacity,
-		lru:      list.New(),
-		byDomain: make(map[string]*list.Element),
-		byIP:     make(map[netip.Addr]*list.Element),
+		prefix:    prefix,
+		dnsAddr:   dnsAddr,
+		localAddr: localAddr,
+		networkU:  netU,
+		bcastU:    bcastU,
+		nextU:     netU + 1,
+		capacity:  capacity,
+		lru:       list.New(),
+		byDomain:  make(map[string]*list.Element),
+		byIP:      make(map[netip.Addr]*list.Element),
 	}, nil
 }
 
@@ -92,10 +116,10 @@ func u32ToAddr4(v uint32) netip.Addr {
 }
 
 // Contains reports whether ip falls within the pool's Fake-IP prefix (excluding
-// the virtual DNS address).
+// the virtual DNS and local TUN interface addresses).
 func (p *fakeIPPool) Contains(ip netip.Addr) bool {
 	ip = ip.Unmap()
-	return ip.IsValid() && ip != p.dnsAddr && p.prefix.Contains(ip)
+	return ip.IsValid() && ip != p.dnsAddr && ip != p.localAddr && p.prefix.Contains(ip)
 }
 
 // Allocate returns the Fake-IP for domain, reusing an existing mapping or
@@ -144,7 +168,7 @@ func (p *fakeIPPool) allocFreshLocked() (netip.Addr, bool) {
 	for p.nextU < p.bcastU {
 		cand := u32ToAddr4(p.nextU)
 		p.nextU++
-		if cand == p.dnsAddr {
+		if cand == p.dnsAddr || cand == p.localAddr {
 			continue
 		}
 		if _, used := p.byIP[cand]; used {
