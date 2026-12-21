@@ -308,10 +308,12 @@ We prefer to be explicit about where trust still exists today:
      a detached user process). Each interactive ConPTY session runs inside a
      kill-on-close Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so
      child and grandchild processes are terminated when the SSH session drops.
-     Boot-level persistence (`--system`, `BootTrigger` + `S4U` +
-     `HighestAvailable`) is strictly opt-in, requires an elevated Administrator
-     token (failing closed rather than silently downgrading when unprivileged),
-     and stores no user password.
+     Boot-level persistence (`BootTrigger` + `S4U` + `HighestAvailable`)
+     requires an elevated Administrator token, stores no user password, and is
+     selected automatically when `tunn connect` is run elevated (pass
+     `--session` to force a `LeastPrivilege` session task) or requested
+     explicitly via `--system` (which fails closed rather than silently
+     downgrading when unprivileged).
 4. **Opt-in Live Activity counts:** Enabling Live Activities / Live Status
    intentionally shares room-level aggregate agent counts (`working`, `blocked`,
    `error`, `done`) with the relay and APNs/FCM. Leaving the feature disabled
