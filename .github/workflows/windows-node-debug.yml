@@ -1,0 +1,33 @@
+# TEMPORARY debug workflow for Windows node Phase 1 — remove before marking PR ready.
+name: windows-node-debug
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-node-debug-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-node:
+    name: windows node tests (debug)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go vet & test internal/node
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go vet ./internal/node
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -v -count=1 -timeout 5m ./internal/node
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
