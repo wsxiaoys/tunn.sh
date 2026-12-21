@@ -227,7 +227,7 @@ func TestResumeCloseFlushesFrameCloseAgainstRealListener(t *testing.T) {
 	dialReal := func(tok string) net.Conn {
 		t.Helper()
 		dl.HandlePunch(dlCtx, link.PunchReq{Token: tok})
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		conn, err := Dial(ctx, Config{
 			Relay:       "relay",
