@@ -245,7 +245,7 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 	}
 	grantFileToUser(t, nodeBin, user)
 
-	lowPrivEnv := buildLowPrivEnv(profile, cacheDir, stateDir, dataDir)
+	lowPrivEnv := buildLowPrivEnv(user, profile, cacheDir, stateDir, dataDir)
 
 	// 1. Verify tunn_lowpriv is genuinely non-admin and cannot write to
 	//    Program Files or HKLM.
@@ -407,8 +407,10 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 			sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer sCancel()
 			pc := fmt.Sprintf(`"%s" _ssh443 -i %s %s`, strings.ReplaceAll(nodeBin, `\`, "/"), strings.ReplaceAll(nodeKeyPath, `\`, "/"), wsURL)
-			sOut, sErr, sCode, sRunErr := runAsUser(sCtx, cred, sshExe, []string{"-vv", "-F", nodeSSHConfig, "-i", nodeKeyPath, "-T", "-s", "-o", "ProxyCommand=" + pc, "-p", strconv.Itoa(deadPort), "127.0.0.1", "tunn-node"}, profile, lowPrivEnv, logDir, "diag-ssh")
-			t.Logf("diag ssh -vv (code=%d err=%v):\nstdout=%q\nstderr=%q", sCode, sRunErr, sOut, sErr)
+			sshDiagLog := filepath.Join(logDir, "diag-ssh-debug.log")
+			sOut, sErr, sCode, sRunErr := runAsUser(sCtx, cred, sshExe, []string{"-vv", "-E", sshDiagLog, "-F", nodeSSHConfig, "-i", nodeKeyPath, "-T", "-s", "-o", "ProxyCommand=" + pc, "-p", strconv.Itoa(deadPort), "127.0.0.1", "tunn-node"}, profile, lowPrivEnv, logDir, "diag-ssh")
+			sLogRaw, _ := os.ReadFile(sshDiagLog)
+			t.Logf("diag ssh -vv (code=%d err=%v):\nstdout=%q\nstderr=%q\n-E log:\n%s", sCode, sRunErr, sOut, sErr, string(sLogRaw))
 		}
 	})
 
@@ -1066,14 +1068,19 @@ func dialNodeViaRelay(t *testing.T, relayAddr string, signer ssh.Signer, nodeNam
 	return inner, cleanup
 }
 
-func buildLowPrivEnv(profile, cacheDir, stateDir, dataDir string) []string {
+func buildLowPrivEnv(user, profile, cacheDir, stateDir, dataDir string) []string {
 	var env []string
 	for _, k := range []string{"SystemRoot", "WINDIR", "ComSpec", "PATH", "PATHEXT", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "SystemDrive"} {
 		if v := os.Getenv(k); v != "" {
 			env = append(env, k+"="+v)
 		}
 	}
+	vol := filepath.VolumeName(profile)
+	homePath := strings.TrimPrefix(profile, vol)
 	env = append(env,
+		"USERNAME="+user,
+		"HOMEDRIVE="+vol,
+		"HOMEPATH="+homePath,
 		"USERPROFILE="+profile,
 		"HOME="+profile,
 		"LOCALAPPDATA="+filepath.Join(profile, "AppData", "Local"),
@@ -1105,7 +1112,11 @@ func grantFileToUser(t *testing.T, path, user string) {
 
 func lockDownKeyForUser(t *testing.T, keyPath, user string) {
 	t.Helper()
-	cmd := exec.Command("icacls", keyPath, "/inheritance:r", "/grant:r", user+":F", "/Q")
+	cmd := exec.Command("icacls", keyPath, "/setowner", user, "/Q")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("icacls setowner %s: %v\n%s", keyPath, err, out)
+	}
+	cmd = exec.Command("icacls", keyPath, "/inheritance:r", "/grant:r", user+":F", "/Q")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("icacls key %s: %v\n%s", keyPath, err, out)
 	}
