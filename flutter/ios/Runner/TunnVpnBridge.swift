@@ -211,6 +211,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
 
     let cmdGen = state.beginCommand()
     state.stopRequested = false
+    state.startPending = false
     state.lastError = nil
     TunnVpnShared.clearLastError()
     TunnVpnShared.removeLiveStatus()
@@ -321,10 +322,9 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
             // .disconnected to .connecting. Report .connecting until the
             // system posts .NEVPNStatusDidChange so Flutter doesn't flash a
             // transient startup failure.
-            let reportedStatus: NEVPNStatus =
-              TunnVpnBridgeState.isTunnelProcessActive(manager.session.status)
-              ? manager.session.status
-              : .connecting
+            let isActive = TunnVpnBridgeState.isTunnelProcessActive(manager.session.status)
+            self.state.startPending = !isActive
+            let reportedStatus: NEVPNStatus = isActive ? manager.session.status : .connecting
             continuation.resume(
               returning: self.snapshot(status: reportedStatus, profileInstalled: true)
             )
@@ -397,6 +397,8 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
   @MainActor
   func stop() async throws {
     let cmdGen = state.beginCommand()
+    let wasStartPending = state.startPending
+    state.startPending = false
     state.stopRequested = true
     state.lastError = nil
     TunnVpnShared.clearLastError()
@@ -416,7 +418,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
         self.state.lastExitNode = nil
         self.state.lastExitStatus = ""
         let status = manager?.session.status ?? .invalid
-        if status == .disconnected || status == .invalid {
+        if status == .invalid || (status == .disconnected && !wasStartPending) {
           self.state.stopRequested = false
         } else {
           manager?.session.stopVPNTunnel()
@@ -734,6 +736,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
 
   func handleStatusChange(session: TunnVpnManagerSession, profileInstalled: Bool) {
     let gen = state.nextStatusGeneration()
+    state.startPending = false
     let status = session.status
     if status == .connecting || status == .reasserting {
       // Do not clear stopRequested here: a queued .connecting notification

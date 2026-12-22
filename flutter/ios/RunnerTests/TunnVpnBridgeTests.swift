@@ -849,6 +849,44 @@ final class TunnVpnBridgeTests: XCTestCase {
   }
 
   @MainActor
+  func testStopWhileStartPendingCallsStopAndSuppressesStartupError() async throws {
+    let store = FakeVpnManagerStore()
+    let manager = FakeVpnManager()
+    manager.fakeSession.status = .disconnected
+    manager.fakeSession.keepDisconnectedOnStart = true
+    store.manager = manager
+
+    var pushed: [BridgeVpnSnapshot] = []
+    let bridge = TunnVpnBridge(
+      managerStore: store,
+      writeKeyPEM: { _, _ in errSecSuccess },
+      onStateChanged: { pushed.append($0) }
+    )
+
+    // start() returns synthetic .connecting while NEVPNConnection.status is
+    // still .disconnected.
+    let startSnap = try await bridge.start(config: makeStartConfig(exitNode: "tokyo"))
+    XCTAssertEqual(startSnap.status, .connecting)
+    XCTAssertEqual(manager.fakeSession.status, .disconnected)
+
+    // Immediate stop() before status flips must still call stopVPNTunnel()
+    // and keep stopRequested == true.
+    try await bridge.stop()
+    XCTAssertEqual(manager.fakeSession.stopCount, 1)
+
+    // If PacketTunnelProvider raced and wrote a startup error after
+    // clearAllStartState(), the resulting .disconnected notification must
+    // suppress it.
+    TunnVpnShared.writeLastError("Missing tunn.sh VPN start configuration.")
+    manager.fakeSession.status = .disconnected
+    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
+    XCTAssertEqual(pushed.count, 1)
+    XCTAssertEqual(pushed[0].status, .disconnected)
+    XCTAssertNil(pushed[0].lastError)
+    XCTAssertNil(TunnVpnShared.readLastError())
+  }
+
+  @MainActor
   func testRefreshLiveStatusSyncsWhenConnectedAndSkipsWhenUnchangedOrDisconnected() async throws {
     let store = FakeVpnManagerStore()
     let manager = FakeVpnManager()
