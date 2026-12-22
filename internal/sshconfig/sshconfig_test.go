@@ -164,6 +164,7 @@ func TestDialBlock(t *testing.T) {
 		"Host *.tunn\n" +
 		"  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n" +
 		"  ServerAliveInterval 0\n" +
+		"  UserKnownHostsFile ~/.local/share/tunn.sh/known_hosts\n" +
 		"  IdentityFile ~/.ssh/id\n" +
 		BlockEnd + "\n"
 	if block != wantFull {
@@ -183,6 +184,7 @@ func TestDialBlock(t *testing.T) {
 		"Host *.tunn\n" +
 		"  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n" +
 		"  ServerAliveInterval 0\n" +
+		"  UserKnownHostsFile ~/.local/share/tunn.sh/known_hosts\n" +
 		BlockEnd + "\n"
 	if plain != wantPlain {
 		t.Errorf("plain dial block mismatch:\ngot:\n%s\nwant:\n%s", plain, wantPlain)
@@ -195,6 +197,7 @@ func TestDialBlock(t *testing.T) {
 		"Host *.tunn\n" +
 		"  ProxyCommand ~/.local/bin/tunn dial --relay relay.example.com -- %h %p\n" +
 		"  ServerAliveInterval 0\n" +
+		"  UserKnownHostsFile ~/.local/share/tunn.sh/known_hosts\n" +
 		BlockEnd + "\n"
 	if customDefault != wantCustomDefault {
 		t.Errorf("custom default-port dial block mismatch:\ngot:\n%s\nwant:\n%s", customDefault, wantCustomDefault)
@@ -210,12 +213,16 @@ func TestDialBlock(t *testing.T) {
 		"Host *.tunn\n" +
 		"  ProxyCommand ~/.local/bin/tunn dial --relay relay.example.com -- %h %p\n" +
 		"  ServerAliveInterval 0\n" +
+		"  UserKnownHostsFile ~/.local/share/tunn.sh/known_hosts\n" +
 		BlockEnd + "\n"
 	if custom != wantCustom {
 		t.Errorf("custom non-22 dial block mismatch:\ngot:\n%s\nwant:\n%s", custom, wantCustom)
 	}
 	if strings.Contains(Block("tunn.sh", "22", ""), "ServerAliveInterval") {
 		t.Errorf("the ProxyJump block must not disable OpenSSH keepalive:\n%s", Block("tunn.sh", "22", ""))
+	}
+	if strings.Contains(Block("tunn.sh", "22", ""), "UserKnownHostsFile") {
+		t.Errorf("the ProxyJump block must not set UserKnownHostsFile:\n%s", Block("tunn.sh", "22", ""))
 	}
 	home := t.TempDir()
 	script := InstallScript("tunn.sh", block)
@@ -431,6 +438,7 @@ func TestDialBlockForWindows(t *testing.T) {
 		"Host *.tunn\n",
 		`  ProxyCommand "C:/Users/dev user/.cache/tunn.sh/tunn.exe" dial -- %h %p` + "\n",
 		"  ServerAliveInterval 0\n",
+		"  UserKnownHostsFile ~/.local/share/tunn.sh/known_hosts\n",
 		BlockEnd,
 	} {
 		if !strings.Contains(blk, want) {
@@ -454,6 +462,7 @@ func TestDialBlockForWindows(t *testing.T) {
 		"Host *.tunn\n" +
 		`  ProxyCommand "C:/Users/dev user/.cache/tunn.sh/tunn.exe" dial -- %h %p` + "\n" +
 		"  ServerAliveInterval 0\n" +
+		"  UserKnownHostsFile ~/.local/share/tunn.sh/known_hosts\n" +
 		BlockEnd + "\n"
 	if winDefault != wantWinDefault {
 		t.Errorf("windows default-port DialBlockFor mismatch:\ngot:\n%s\nwant:\n%s", winDefault, wantWinDefault)
@@ -694,6 +703,7 @@ func TestOpenSSHResolvesInclude(t *testing.T) {
 		"user alice\n",
 		"proxycommand ~/.local/bin/tunn dial -- %h %p\n",
 		"serveraliveinterval 0\n",
+		"userknownhostsfile ",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("ssh -G output missing %q:\n%s", want, got)
@@ -737,6 +747,60 @@ func TestIncludeDirective(t *testing.T) {
 	wantBack := IncludeLine + "\n\nHost a\n  HostName b\n"
 	if switchedBack != wantBack {
 		t.Errorf("absolute->relative switch:\ngot:  %q\nwant: %q", switchedBack, wantBack)
+	}
+}
+
+func TestKnownHostsDirective(t *testing.T) {
+	t.Parallel()
+	// Empty dataDir -> default ~ form.
+	if got := knownHostsDirectiveFor("linux", "", "/home/alice/.ssh"); got != "UserKnownHostsFile ~/.local/share/tunn.sh/known_hosts" {
+		t.Errorf("empty dataDir = %q", got)
+	}
+	// Matching default home -> portable ~ form.
+	if got := knownHostsDirectiveFor("linux", "/home/alice/.local/share/tunn.sh", "/home/alice/.ssh"); got != "UserKnownHostsFile ~/.local/share/tunn.sh/known_hosts" {
+		t.Errorf("matching unix home = %q", got)
+	}
+	if got := knownHostsDirectiveFor("windows", `C:\Users\Alice\.local\share\tunn.sh`, `c:\users\alice\.ssh`); got != "UserKnownHostsFile ~/.local/share/tunn.sh/known_hosts" {
+		t.Errorf("matching windows home = %q", got)
+	}
+	// Custom TUNN_DATA / XDG_DATA_HOME / $HOME != pw_dir -> explicit path.
+	if got := knownHostsDirectiveFor("linux", "/tmp/sandbox/data", "/root/.ssh"); got != "UserKnownHostsFile /tmp/sandbox/data/known_hosts" {
+		t.Errorf("custom unix dataDir = %q", got)
+	}
+	if got := knownHostsDirectiveFor("windows", `D:\sandbox\data`, `C:\Users\Alice\.ssh`); got != "UserKnownHostsFile D:/sandbox/data/known_hosts" {
+		t.Errorf("custom windows dataDir = %q", got)
+	}
+	// Spaces in path -> quoted explicit path.
+	if got := knownHostsDirectiveFor("linux", "/tmp/my sandbox/data", "/root/.ssh"); got != `UserKnownHostsFile "/tmp/my sandbox/data/known_hosts"` {
+		t.Errorf("spaced unix dataDir = %q", got)
+	}
+	if got := knownHostsDirectiveFor("windows", `D:\my sandbox\data`, `C:\Users\Alice\.ssh`); got != `UserKnownHostsFile "D:/my sandbox/data/known_hosts"` {
+		t.Errorf("spaced windows dataDir = %q", got)
+	}
+}
+
+func TestInstallRespectsCustomTunnData(t *testing.T) {
+	// Not parallel: uses t.Setenv("TUNN_DATA", ...).
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "my data")
+	t.Setenv("TUNN_DATA", dataDir)
+
+	cfg := filepath.Join(base, ".ssh", "config")
+	if _, err := Install(cfg, "tunn.sh", "22", "", true, ""); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	ib, err := os.ReadFile(IncludePath(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLine := formatKnownHostsLine(filepath.Join(dataDir, "known_hosts"))
+	if !strings.Contains(string(ib), "  "+wantLine+"\n") {
+		t.Errorf("installed include file missing %q:\n%s", wantLine, string(ib))
+	}
+
+	// Refresh also preserves the custom TUNN_DATA path.
+	if changed, err := Refresh(cfg, "tunn.sh"); err != nil || changed {
+		t.Fatalf("Refresh after Install: changed=%v err=%v, want false nil", changed, err)
 	}
 }
 

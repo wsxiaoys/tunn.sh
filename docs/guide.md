@@ -206,10 +206,11 @@ HTTP, HTTPS, and WebSockets are supported — including Vite/Next.js HMR,
 Jupyter, Grafana, and Storybook. Only single-label `<node>.tunn` hostnames are
 routed (multi-label names like `a.b.tunn` are rejected).
 
-- **First-time host-key trust:** connect to the node once in a terminal
-  (`ssh builder.tunn`) to trust its host key before opening it in the
-  browser. Otherwise, the proxy returns a `502` diagnostic page explaining how
-  to trust it.
+- **Automatic host-key pinning:** `tunn dial` automatically pins each
+  authorized room node's Ed25519 host key in `~/.local/share/tunn.sh/known_hosts`
+  on first connect (so you don't need to manually `ssh builder.tunn` before
+  opening `http://builder.tunn:3000`) and fails closed if a pinned key later
+  changes.
 - **Existing system proxy manager:** enabling the browser proxy never
   overwrites an existing system PAC or proxy configuration. When another tool
   owns the system proxy, `tunn` leaves it untouched; configure your proxy or
@@ -360,5 +361,5 @@ access, run `tunn disconnect` on the node.
 | SSH warns that a host key changed | Verify the node's host key with the operator before updating your known-hosts entry. Don't disable host-key checking. |
 | Connection works but isn't direct | On your computer, run `tunn netcheck` and `tunn ping builder` to compare routes. `tunn ping --bw builder` also measures throughput. Symmetric NAT can rule out a direct WAN path; using a relay is expected in that case. |
 | Network blocks outbound TCP `:22` | `tunn` probes `:22` and automatically falls back to SSH over WebSocket on `:443`. Set `TUNN_SSH_443=always` to force `:443` without probing, or `TUNN_SSH_443=off` to disable the fallback. |
-| `*.tunn` returns 502 or doesn't resolve | Connect once with `ssh <node>.tunn` in a terminal to trust the node's host key, and verify the remote server is listening on loopback. If another proxy manager owns system PAC, configure your proxy or browser to route `*.tunn` through `127.0.0.1:22880` directly. |
+| `*.tunn` returns 502 or doesn't resolve | Verify the remote server is listening on loopback. If the node was recreated and its host key changed, inspect with `ssh <node>.tunn` or clear the old pin with `ssh-keygen -f ~/.local/share/tunn.sh/known_hosts -R <node>.tunn`. If another proxy manager owns system PAC, configure your proxy or browser to route `*.tunn` through `127.0.0.1:22880` directly. |
 | `tunn` isn't on `PATH` | Try `~/.cache/tunn.sh/tunn` with the same subcommand. If you installed the dialer and it linked the command into `~/.local/bin`, add that directory to `PATH`. |

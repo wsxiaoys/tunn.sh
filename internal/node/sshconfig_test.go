@@ -93,8 +93,8 @@ func TestManagedBlockNoIdentity(t *testing.T) {
 	if !strings.Contains(block, "Host tunn.sh\n  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n") {
 		t.Errorf("Host tunn.sh should dial:\n%s", block)
 	}
-	if !strings.Contains(block, "Host *.tunn\n  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n  ServerAliveInterval 0\n") {
-		t.Errorf("*.tunn should dial:\n%s", block)
+	if !strings.Contains(block, "Host *.tunn\n  ProxyCommand ~/.local/bin/tunn dial -- %h %p\n  ServerAliveInterval 0\n  UserKnownHostsFile ~/.local/share/tunn.sh/known_hosts\n") {
+		t.Errorf("*.tunn should dial with managed UserKnownHostsFile:\n%s", block)
 	}
 }
 

@@ -236,11 +236,12 @@ content:
     (`socks5h`), and SOCKS5 UDP ASSOCIATE on one port.
   - **Split routing:** Single-label `<node>.tunn:<port>` requests are routed to
     the target node's loopback over a pooled system
-    `ssh -N -o BatchMode=yes -D 127.0.0.1:<port> -- <node>.tunn` child (so
-    OpenSSH requires the node's host key to already be verified in
-    `~/.ssh/known_hosts`). Public internet destinations are routed through the
-    active Exit Node over `tunn-exit/1` (and rejected when no Exit Node is
-    selected).
+    `ssh -N -o BatchMode=yes -D 127.0.0.1:<port> -- <node>.tunn` child (where
+    `tunn dial` automatically pins the node's host key into
+    `~/.local/share/tunn.sh/known_hosts` on first connect and OpenSSH fails
+    closed if a pinned key changes). Public internet destinations are routed
+    through the active Exit Node over `tunn-exit/1` (and rejected when no Exit
+    Node is selected).
 - **Mobile System VPN (`internal/tun`):** On iOS (`NEPacketTunnelProvider`) and
   Android (`VpnService`), the optional, user-initiated System VPN hands the OS
   TUN file descriptor to an in-process gVisor userspace netstack with built-in
@@ -282,10 +283,10 @@ We prefer to be explicit about where trust still exists today:
 
 1. **First-time host key discovery (TOFU):** On a caller's *first* connection to
    a node, the node's inner SSH host key (`host_ed25519`) is learned over
-   relay-authenticated signaling (`resolve` / `punch`) and then pinned in
-   `~/.ssh/known_hosts` (for OpenSSH) or the app's trusted host-key store. All
-   subsequent connections verify that pinned key directly and fail closed on
-   mismatch.
+   relay-authenticated signaling (`resolve` / `punch`) and automatically pinned
+   in `~/.local/share/tunn.sh/known_hosts` (for OpenSSH via `tunn dial` and
+   `UserKnownHostsFile`) or the app's trusted host-key store. All subsequent
+   connections verify that pinned key directly and fail closed on mismatch.
    - **Mitigation today:** Verify the node's host key fingerprint out-of-band on
      first connect (compare the prompt against `ssh-keygen -lf ~/.local/share/tunn.sh/host_ed25519`
      on the node). Signed room manifests are currently out of scope unless an
@@ -351,6 +352,7 @@ We prefer to be explicit about where trust still exists today:
 | Embedded `sshd`, `host_ed25519`, key revocation, loopback-only `-L`, `-R` refusal | [internal/node/sshd.go](../internal/node/sshd.go) |
 | Node QUIC TLS 1.3 cert minted from `host_ed25519`, punch token SNI, 0-RTT ticket rotation | [internal/x/link/listener/quic.go](../internal/x/link/listener/quic.go), [internal/x/link/quic.go](../internal/x/link/quic.go) |
 | Caller QUIC Ed25519 host-key pinning (`pinTLS`), punch token generation | [internal/x/link/dial/util.go](../internal/x/link/dial/util.go), [internal/x/link/dial/race.go](../internal/x/link/dial/race.go) |
+| Managed OpenSSH `known_hosts` pinning (`~/.local/share/tunn.sh/known_hosts`, fail-closed) | [internal/knownhosts/knownhosts.go](../internal/knownhosts/knownhosts.go) |
 | In-room peer-relay blind QUIC splicing & pairing slots | [internal/x/link/listener/relay.go](../internal/x/link/listener/relay.go), [internal/server/relay.go](../internal/server/relay.go) |
 | Blind punch signaling & host-key resolution | [internal/server/punch.go](../internal/server/punch.go), [internal/server/resolve.go](../internal/server/resolve.go) |
 | `:443` WebSocket fallback & signed `X-Tunn-Auth` upgrade | [internal/ssh443/ssh443.go](../internal/ssh443/ssh443.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |

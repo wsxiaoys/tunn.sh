@@ -64,6 +64,21 @@ func parseHostKey(line string) (ed25519.PublicKey, error) {
 	return pub, nil
 }
 
+// formatHostKey encodes a 32-byte Ed25519 public key into canonical OpenSSH
+// authorized_keys format ("ssh-ed25519 <base64>"), the exact inverse of
+// parseHostKey. Returns "" if pub is not a valid 32-byte Ed25519 key.
+func formatHostKey(pub ed25519.PublicKey) string {
+	if len(pub) != ed25519.PublicKeySize {
+		return ""
+	}
+	var wire [4 + len(ed25519HostKeyType) + 4 + ed25519.PublicKeySize]byte
+	binary.BigEndian.PutUint32(wire[0:4], uint32(len(ed25519HostKeyType)))
+	copy(wire[4:15], ed25519HostKeyType)
+	binary.BigEndian.PutUint32(wire[15:19], ed25519.PublicKeySize)
+	copy(wire[19:51], pub)
+	return ed25519HostKeyType + " " + base64.StdEncoding.EncodeToString(wire[:])
+}
+
 // pinTLS builds the QUIC client TLS config: the node's certificate is accepted
 // only when its leaf key equals hostPub, so an impostor (LAN or WAN, first
 // connect included) is rejected. SNI/hostname verification is not used — the

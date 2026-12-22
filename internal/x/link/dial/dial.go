@@ -252,6 +252,11 @@ type Config struct {
 	// desktop CLI can trigger a best-effort background refresh (`tunn _sync`).
 	OnSync func()
 
+	// OnHostKey, when non-nil, is called synchronously with the node's
+	// canonical OpenSSH Ed25519 host key ("ssh-ed25519 <base64>") once learned
+	// during transport acquisition, before Dial returns the connection.
+	OnHostKey func(hostKey string)
+
 	// Room optionally names the room for passive mDNS LAN discovery when the
 	// relay is unreachable (fallback: TUNN_ROOM env, then $StateDir/daemon.json).
 	Room string

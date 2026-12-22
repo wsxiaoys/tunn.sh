@@ -141,12 +141,52 @@ func DialBlock(relay, port, identity string) string {
 	return DialBlockFor("unix", relay, port, identity, "")
 }
 
+const defaultKnownHostsFile = "~/.local/share/tunn.sh/known_hosts"
+
+func knownHostsDirectiveFor(goos, dataDir, sshDir string) string {
+	if strings.TrimSpace(dataDir) == "" {
+		return "UserKnownHostsFile " + defaultKnownHostsFile
+	}
+	if goos == "windows" {
+		gotData := stdpath.Clean(strings.ReplaceAll(dataDir, `\`, "/"))
+		if sshDir != "" {
+			pwDir := stdpath.Dir(stdpath.Clean(strings.ReplaceAll(sshDir, `\`, "/")))
+			wantData := stdpath.Join(pwDir, ".local/share/tunn.sh")
+			if strings.EqualFold(gotData, wantData) {
+				return "UserKnownHostsFile " + defaultKnownHostsFile
+			}
+		}
+		return formatKnownHostsLine(stdpath.Join(gotData, "known_hosts"))
+	}
+	gotData := filepath.Clean(dataDir)
+	if sshDir != "" {
+		pwDir := filepath.Dir(filepath.Clean(sshDir))
+		wantData := filepath.Join(pwDir, ".local", "share", "tunn.sh")
+		if gotData == wantData {
+			return "UserKnownHostsFile " + defaultKnownHostsFile
+		}
+	}
+	return formatKnownHostsLine(filepath.Join(gotData, "known_hosts"))
+}
+
+func formatKnownHostsLine(khPath string) string {
+	p := stdpath.Clean(strings.ReplaceAll(khPath, `\`, "/"))
+	if strings.ContainsAny(p, " \t") {
+		return fmt.Sprintf(`UserKnownHostsFile "%s"`, p)
+	}
+	return "UserKnownHostsFile " + p
+}
+
 // DialBlockFor renders the dial managed block for goos. On Unix it invokes
 // `~/.local/bin/tunn dial` directly. On Windows it invokes tunn.exe directly
 // with forward slashes and double quotes (avoiding PowerShell cold-start
 // latency and working across Win32-OpenSSH, PowerShell, VS Code/Cursor
 // Remote-SSH, and Git Bash).
 func DialBlockFor(goos, relay, port, identity, binPath string) string {
+	return dialBlockFor(goos, relay, port, identity, binPath, "UserKnownHostsFile "+defaultKnownHostsFile)
+}
+
+func dialBlockFor(goos, relay, port, identity, binPath, knownHostsLine string) string {
 	var pc string
 	if goos == "windows" {
 		if binPath == "" {
@@ -161,7 +201,11 @@ func DialBlockFor(goos, relay, port, identity, binPath string) string {
 	if relay != "" && (port == "" || port == "22") {
 		relayLine = "  ProxyCommand " + pc + "\n"
 	}
-	return block(relay, port, identity, relayLine, "  ProxyCommand "+pc+"\n  ServerAliveInterval 0\n")
+	hostLines := "  ProxyCommand " + pc + "\n  ServerAliveInterval 0\n"
+	if knownHostsLine != "" {
+		hostLines += "  " + knownHostsLine + "\n"
+	}
+	return block(relay, port, identity, relayLine, hostLines)
 }
 
 func block(relay, port, identity, relayLine, hostLine string) string {
@@ -303,7 +347,8 @@ func installFor(goos, path, relay, port, identity string, dialMode bool, binPath
 	path = absConfigPath(path)
 	var blk string
 	if dialMode {
-		blk = DialBlockFor(goos, relay, port, identity, binPath)
+		khLine := knownHostsDirectiveFor(goos, env.DataDir(), defaultSSHDir(goos))
+		blk = dialBlockFor(goos, relay, port, identity, binPath, khLine)
 	} else {
 		blk = Block(relay, port, identity)
 	}
@@ -488,7 +533,8 @@ func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
 	}
 
 	port, identity := blockIdentity(oldBlock)
-	blk := DialBlockFor(goos, relay, port, identity, binPath)
+	khLine := knownHostsDirectiveFor(goos, env.DataDir(), defaultSSHDir(goos))
+	blk := dialBlockFor(goos, relay, port, identity, binPath, khLine)
 
 	incChanged := !hasIncFile || string(incBytes) != blk
 	if incChanged {
