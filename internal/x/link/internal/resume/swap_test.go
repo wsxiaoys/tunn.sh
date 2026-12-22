@@ -214,6 +214,40 @@ func (c *delayOKConn) Write(b []byte) (int, error) {
 	return c.Conn.Write(b)
 }
 
+type closeBeforeDelayOKConn struct {
+	net.Conn
+	delay time.Duration
+	onOK  func()
+}
+
+func (c *closeBeforeDelayOKConn) Write(b []byte) (int, error) {
+	if len(b) >= 5 && b[0] == frameOK {
+		if c.onOK != nil {
+			c.onOK()
+		}
+		time.Sleep(c.delay)
+	}
+	return c.Conn.Write(b)
+}
+
+type gatedWriteConn struct {
+	net.Conn
+	armed   atomic.Bool
+	inWrite chan struct{}
+	gate    chan struct{}
+}
+
+func (c *gatedWriteConn) Write(b []byte) (int, error) {
+	if c.armed.Load() {
+		select {
+		case c.inWrite <- struct{}{}:
+		default:
+		}
+		<-c.gate
+	}
+	return c.Conn.Write(b)
+}
+
 // TestSwapTransportOldCloseDuringHandshakeNoDetach pins that when the server
 // closes the old transport upon authenticating REATTACH before the client reads
 // frameOK (as happens with synchronous net.Pipe relays), the client suppresses
@@ -264,6 +298,61 @@ func TestSwapTransportOldCloseDuringHandshakeNoDetach(t *testing.T) {
 				t.Fatalf("read after swap = %q, want post-swap", got)
 			}
 			h.cl.OnTransport(nil)
+			h.close()
+		})
+	})
+
+	t.Run("old-close-before-delayed-frameOK-no-deadlock", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newSynctestHarness(t)
+			c1, s1 := net.Pipe()
+			gc1 := &gatedWriteConn{
+				Conn:    c1,
+				inWrite: make(chan struct{}, 1),
+				gate:    make(chan struct{}),
+			}
+			h.track(gc1)
+			h.serve(s1)
+			h.start(oneShotDial(gc1), ClientDefaults())
+			h.confirmOpen()
+
+			// Put writeLoop mid-Write on the old transport so closing c1 while
+			// frozen forces writeLoop to exit alongside readLoop.
+			gc1.armed.Store(true)
+			if _, err := h.cl.Conn().Write([]byte("inflight")); err != nil {
+				t.Fatalf("write inflight: %v", err)
+			}
+			<-gc1.inWrite
+
+			var closeOnce sync.Once
+			c2, s2 := net.Pipe()
+			h.track(c2)
+			h.serve(&closeBeforeDelayOKConn{
+				Conn:  s2,
+				delay: 40 * time.Millisecond,
+				onOK: func() {
+					closeOnce.Do(func() {
+						_ = c1.Close()
+						close(gc1.gate)
+					})
+				},
+			})
+
+			sctx, scancel := context.WithTimeout(h.ctx, 5*time.Second)
+			defer scancel()
+			if _, err := h.cl.SwapTransportIf(sctx, c2, nil, nil); err != nil {
+				t.Fatalf("SwapTransportIf: %v", err)
+			}
+			if !h.cl.Connected() {
+				t.Fatal("client not connected after swap")
+			}
+			if _, err := h.cl.Conn().Write([]byte("post-swap")); err != nil {
+				t.Fatalf("write after swap: %v", err)
+			}
+			if got := string(readN(t, h.sc, len("inflightpost-swap"))); got != "inflightpost-swap" {
+				t.Fatalf("read after swap = %q, want inflightpost-swap", got)
+			}
 			h.close()
 		})
 	})
