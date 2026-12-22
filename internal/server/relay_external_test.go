@@ -20,21 +20,6 @@ import (
 	"tunn.sh/internal/x/link"
 )
 
-// capRelayHello is a node hello advertising both StreamRelay and the raised
-// RelayTokenMax capability (255), matching a modern node.
-func capRelayHello(port int) proto.Msg {
-	m := relayHello(port)
-	m.RelayTokenMax = link.GeneveMaxTokenLen
-	return m
-}
-
-// capCallerReq is a caller RelayReq advertising RelayTokenMax = 255.
-func capCallerReq() link.RelayReq {
-	r := coneCallerReq()
-	r.RelayTokenMax = link.GeneveMaxTokenLen
-	return r
-}
-
 type externalRelayFixture struct {
 	s        *Server
 	roomID   string
@@ -108,7 +93,7 @@ func newExternalRelayFixtureSpecsWithIP(t *testing.T, upstreams map[string]ExecU
 		if _, err := s.Mesh.AddNode(room.ID, relayKey, "inroom-relay"); err != nil {
 			t.Fatal(err)
 		}
-		sessR, _ = connectNodeTunnel(t, s, relayKey, capRelayHello(40002))
+		sessR, _ = connectNodeTunnel(t, s, relayKey, relayHello(40002))
 		rCtrls = make(chan link.RelayControl, 8)
 		serveRelayNodeHook(sessR, rCtrls, func(link.RelayControl) relayNodeAck {
 			rArms.Add(1)
@@ -156,7 +141,7 @@ func TestRelayAmpRequestContractAndOffer(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
-	hello := capRelayHello(40001)
+	hello := relayHello(40001)
 	hello.Candidates = []link.Candidate{
 		{Type: "host", Host: "10.0.0.5", Port: 40001},       // private -> stripped
 		{Type: "host", Host: "127.0.0.1", Port: 40001},      // loopback -> stripped
@@ -173,7 +158,7 @@ func TestRelayAmpRequestContractAndOffer(t *testing.T) {
 	}, "rig", "5.6.7.8", hello, false)
 	hostPub := sshHostEd25519PublicKey(t, f.s)
 
-	req := capCallerReq()
+	req := coneCallerReq()
 	req.Candidates = []link.Candidate{
 		{Type: "host", Host: "192.168.1.9", Port: 51000},   // private -> stripped
 		{Type: "host", Host: "127.0.0.1", Port: 51000},     // loopback -> stripped
@@ -344,9 +329,9 @@ func TestRelayAmpFanOutAndDedupe(t *testing.T) {
 		"amp-b": {URL: amp2.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapAmp}},
 		"rig":   {URL: touchOnly.URL, Ticket: true, Caps: []string{ExecCapTouch}},
 		"plain": {URL: noCap.URL, Ticket: false},
-	}, "", capRelayHello(40001), false)
+	}, "", relayHello(40001), false)
 
-	resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+	resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 	if err != nil {
 		t.Fatalf("relaySignal: %v", err)
 	}
@@ -395,9 +380,9 @@ func TestRelayAmpNegativeCache(t *testing.T) {
 		}))
 		t.Cleanup(upstream.Close)
 
-		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), false)
 
-		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 		if err != nil {
 			t.Fatalf("call 1: %v", err)
 		}
@@ -409,7 +394,7 @@ func TestRelayAmpNegativeCache(t *testing.T) {
 		}
 
 		advance(30 * time.Second)
-		resp, err = f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		resp, err = f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 		if err != nil {
 			t.Fatalf("call 2: %v", err)
 		}
@@ -421,7 +406,7 @@ func TestRelayAmpNegativeCache(t *testing.T) {
 		}
 
 		advance(31 * time.Second) // total 61s > 60s
-		_, err = f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		_, err = f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 		if err != nil {
 			t.Fatalf("call 3: %v", err)
 		}
@@ -440,13 +425,13 @@ func TestRelayAmpNegativeCache(t *testing.T) {
 		}))
 		t.Cleanup(upstream.Close)
 
-		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), false)
 
-		if _, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq()); err != nil {
+		if _, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq()); err != nil {
 			t.Fatal(err)
 		}
 		advance(299 * time.Second)
-		if _, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq()); err != nil {
+		if _, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq()); err != nil {
 			t.Fatal(err)
 		}
 		if hits.Load() != 1 {
@@ -454,7 +439,7 @@ func TestRelayAmpNegativeCache(t *testing.T) {
 		}
 
 		advance(2 * time.Second) // 301s > clamped 300s
-		if _, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq()); err != nil {
+		if _, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq()); err != nil {
 			t.Fatal(err)
 		}
 		if hits.Load() != 2 {
@@ -472,10 +457,10 @@ func TestRelayAmpNegativeCache(t *testing.T) {
 		}))
 		t.Cleanup(upstream.Close)
 
-		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), false)
 
 		for i := 0; i < 2; i++ {
-			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 			if err != nil {
 				t.Fatalf("call %d: %v", i+1, err)
 			}
@@ -498,10 +483,10 @@ func TestRelayAmpNegativeCache(t *testing.T) {
 		}))
 		t.Cleanup(upstream.Close)
 
-		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), false)
 
 		for i := 0; i < 2; i++ {
-			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 			if err != nil {
 				t.Fatalf("call %d: %v", i+1, err)
 			}
@@ -515,7 +500,7 @@ func TestRelayAmpNegativeCache(t *testing.T) {
 
 		// Close upstream to simulate network error; also never cached.
 		upstream.Close()
-		if _, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq()); err != nil {
+		if _, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq()); err != nil {
 			t.Fatal(err)
 		}
 		f.s.ampNegCacheMu.Lock()
@@ -547,10 +532,10 @@ func TestRelayAmpNegativeCache(t *testing.T) {
 		f, _ := newAmpRelayFixture(t, map[string]string{
 			"amp-a": ampA.URL,
 			"amp-b": ampB.URL,
-		}, "", capRelayHello(40001), false)
+		}, "", relayHello(40001), false)
 
 		// Call 1 in room1 populates negative cache for (amp-a, room1).
-		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 		if err != nil {
 			t.Fatalf("room1 call 1: %v", err)
 		}
@@ -563,7 +548,7 @@ func TestRelayAmpNegativeCache(t *testing.T) {
 
 		// Call 2 in room1 within TTL: amp-a is suppressed, amp-b is still called.
 		advance(10 * time.Second)
-		resp, err = f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		resp, err = f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 		if err != nil {
 			t.Fatalf("room1 call 2: %v", err)
 		}
@@ -591,11 +576,11 @@ func TestRelayAmpNegativeCache(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sessB2, _ := connectNodeTunnel(t, f.s, targetKey2, capRelayHello(40002))
+		sessB2, _ := connectNodeTunnel(t, f.s, targetKey2, relayHello(40002))
 		serveRelayNode(sessB2, nil)
 		waitFor(t, "room2 node online", func() bool { return len(f.s.Mesh.Online(room2.ID)) == 1 })
 
-		resp, err = f.s.relaySignal(t.Context(), adminKey2, "198.51.100.5", nd2.Name, capCallerReq())
+		resp, err = f.s.relaySignal(t.Context(), adminKey2, "198.51.100.5", nd2.Name, coneCallerReq())
 		if err != nil {
 			t.Fatalf("room2 call 1: %v", err)
 		}
@@ -607,58 +592,6 @@ func TestRelayAmpNegativeCache(t *testing.T) {
 		}
 		if ampBHits.Load() != 3 {
 			t.Fatalf("room2 call 1 amp-b hits = %d, want 3", ampBHits.Load())
-		}
-	})
-}
-
-func TestRelayExternalCapabilityGate(t *testing.T) {
-	t.Parallel()
-
-	t.Run("old_caller_skips_upstream", func(t *testing.T) {
-		t.Parallel()
-		var hits atomic.Int32
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"relays":[{"name":"relay-a","host":"203.0.113.9","port":7777}]}`)
-		}))
-		t.Cleanup(upstream.Close)
-
-		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
-		// Caller omits RelayTokenMax (old caller).
-		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, link.RelayReq{})
-		if err != nil {
-			t.Fatalf("relaySignal: %v", err)
-		}
-		if resp.OK || resp.Code != link.ErrCodeNoRelay {
-			t.Fatalf("RelayResp = %+v, want no_relay", resp)
-		}
-		if hits.Load() != 0 {
-			t.Fatalf("upstream hits = %d, want 0 when caller omits RelayTokenMax", hits.Load())
-		}
-	})
-
-	t.Run("old_node_skips_upstream_keeps_inroom", func(t *testing.T) {
-		t.Parallel()
-		var hits atomic.Int32
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"relays":[{"name":"relay-a","host":"203.0.113.9","port":7777}]}`)
-		}))
-		t.Cleanup(upstream.Close)
-
-		// Node omits RelayTokenMax (relayHello has RelayTokenMax == 0), caller advertises 255.
-		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), true)
-		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
-		if err != nil {
-			t.Fatalf("relaySignal: %v", err)
-		}
-		if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "inroom-relay" {
-			t.Fatalf("RelayResp = %+v, want only inroom-relay", resp)
-		}
-		if hits.Load() != 0 {
-			t.Fatalf("upstream hits = %d, want 0 when node omits RelayTokenMax", hits.Load())
 		}
 	})
 }
@@ -697,8 +630,8 @@ func TestRelayExternalErrorsAndValidation(t *testing.T) {
 			}))
 			t.Cleanup(upstream.Close)
 
-			f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
-			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+			f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), false)
+			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 			if err != nil {
 				t.Fatalf("relaySignal: %v", err)
 			}
@@ -715,8 +648,8 @@ func TestRelayExternalErrorsAndValidation(t *testing.T) {
 			}))
 			t.Cleanup(upstream.Close)
 
-			f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), true)
-			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+			f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), true)
+			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 			if err != nil {
 				t.Fatalf("relaySignal: %v", err)
 			}
@@ -738,8 +671,8 @@ func TestRelayExternalErrorsAndValidation(t *testing.T) {
 		}))
 		t.Cleanup(upstream.Close)
 
-		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), true)
-		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), true)
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 		if err != nil {
 			t.Fatalf("relaySignal: %v", err)
 		}
@@ -784,10 +717,10 @@ func TestRelayExternalTiming(t *testing.T) {
 			upstream.Close()
 		})
 
-		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), true)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), true)
 
 		start := time.Now()
-		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 		elapsed := time.Since(start)
 		if err != nil {
 			t.Fatalf("relaySignal: %v", err)
@@ -820,10 +753,10 @@ func TestRelayExternalTiming(t *testing.T) {
 			upstream.Close()
 		})
 
-		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), false)
 
 		start := time.Now()
-		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 		elapsed := time.Since(start)
 		if err != nil {
 			t.Fatalf("relaySignal: %v", err)
@@ -856,12 +789,12 @@ func TestRelayExternalTiming(t *testing.T) {
 		}))
 		t.Cleanup(upstream.Close)
 
-		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), false)
 		relayKey := testKey(t)
 		if _, err := f.s.Mesh.AddNode(f.roomID, relayKey, "inroom-silent"); err != nil {
 			t.Fatal(err)
 		}
-		sessR, _ := connectNodeTunnel(t, f.s, relayKey, capRelayHello(40002))
+		sessR, _ := connectNodeTunnel(t, f.s, relayKey, relayHello(40002))
 		serveRelayNodeHook(sessR, nil, func(link.RelayControl) relayNodeAck {
 			return relayAckSilent
 		})
@@ -869,7 +802,7 @@ func TestRelayExternalTiming(t *testing.T) {
 
 		wantCand := link.Candidate{Type: "host", Host: "203.0.113.10", Port: 7778}
 		for i := 0; i < 30; i++ {
-			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 			if err != nil {
 				t.Fatalf("iter %d: relaySignal: %v", i, err)
 			}
@@ -915,11 +848,11 @@ func TestRelayAmpSlowSiblingKeepsFastOffer(t *testing.T) {
 	f, _ := newAmpRelayFixture(t, map[string]string{
 		"amp-fast": ampFast.URL,
 		"amp-slow": ampSlow.URL,
-	}, "", capRelayHello(40001), false)
+	}, "", relayHello(40001), false)
 
 	wantCand := link.Candidate{Type: "host", Host: "38.55.96.70", Port: 41641}
 	for i := 0; i < 5; i++ {
-		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 		if err != nil {
 			t.Fatalf("iter %d: relaySignal: %v", i, err)
 		}
@@ -935,7 +868,7 @@ func TestRelayAmpSlowSiblingKeepsFastOffer(t *testing.T) {
 		}
 	}
 
-	exitReq := capCallerReq()
+	exitReq := coneCallerReq()
 	exitReq.Exit = true
 	for i := 0; i < 2; i++ {
 		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, exitReq)
@@ -971,8 +904,8 @@ func TestRelayExitAmpOnly(t *testing.T) {
 		}))
 		t.Cleanup(upstream.Close)
 
-		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), true)
-		req := capCallerReq()
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), true)
+		req := coneCallerReq()
 		req.Exit = true
 
 		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, req)
@@ -1019,8 +952,8 @@ func TestRelayExitAmpOnly(t *testing.T) {
 		}))
 		t.Cleanup(upstream.Close)
 
-		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), true)
-		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), true)
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 		if err != nil {
 			t.Fatalf("relaySignal: %v", err)
 		}
@@ -1048,8 +981,8 @@ func TestRelayExitAmpOnly(t *testing.T) {
 
 		f, _ := newExternalRelayFixtureSpecs(t, map[string]ExecUpstreamSpec{
 			"rig": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
-		}, "rig", capRelayHello(40001), true)
-		req := capCallerReq()
+		}, "rig", relayHello(40001), true)
+		req := coneCallerReq()
 		req.Exit = true
 
 		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, req)
@@ -1074,8 +1007,8 @@ func TestRelayExitAmpOnly(t *testing.T) {
 
 	t.Run("exit_true_no_upstream_returns_no_relay_without_inroom_fallback", func(t *testing.T) {
 		t.Parallel()
-		f, _ := newExternalRelayFixtureSpecs(t, nil, "", capRelayHello(40001), true)
-		req := capCallerReq()
+		f, _ := newExternalRelayFixtureSpecs(t, nil, "", relayHello(40001), true)
+		req := coneCallerReq()
 		req.Exit = true
 
 		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, req)
@@ -1125,7 +1058,7 @@ func TestRelayExcludePromotesThirdInRoomAndForwardsToAmp(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
-	f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), true)
+	f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), true)
 
 	// Add two more in-room relays (total 3 in-room relays: inroom-relay, inroom-2, inroom-3).
 	for i, name := range []string{"inroom-2", "inroom-3"} {
@@ -1133,13 +1066,13 @@ func TestRelayExcludePromotesThirdInRoomAndForwardsToAmp(t *testing.T) {
 		if _, err := f.s.Mesh.AddNode(f.roomID, k, name); err != nil {
 			t.Fatal(err)
 		}
-		sess, _ := connectNodeTunnel(t, f.s, k, capRelayHello(40010+i))
+		sess, _ := connectNodeTunnel(t, f.s, k, relayHello(40010+i))
 		serveRelayNode(sess, nil)
 	}
 	waitFor(t, "4 nodes online", func() bool { return len(f.s.Mesh.Online(f.roomID)) == 4 })
 
 	// 1. Baseline call with no Exclude returns 2 in-room + 1 amp, and omits "exclude" in JSON.
-	baseResp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+	baseResp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 	if err != nil {
 		t.Fatalf("baseline relaySignal: %v", err)
 	}
@@ -1158,7 +1091,7 @@ func TestRelayExcludePromotesThirdInRoomAndForwardsToAmp(t *testing.T) {
 
 	// 2. Call excluding both baseline in-room relays + amp-relay-1 promotes the 3rd in-room relay
 	// and forwards Exclude to POST /v1/amp.
-	exReq := capCallerReq()
+	exReq := coneCallerReq()
 	exReq.Exclude = []string{" " + baseInRoom[0] + " ", baseInRoom[1], "amp-relay-1"}
 	exResp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, exReq)
 	if err != nil {
@@ -1173,7 +1106,7 @@ func TestRelayExcludePromotesThirdInRoomAndForwardsToAmp(t *testing.T) {
 	}
 
 	// 3. Follow-up call with empty Exclude still queries amp upstream (not poisoned by step 2's empty+ttl).
-	afterResp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+	afterResp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, coneCallerReq())
 	if err != nil {
 		t.Fatalf("after relaySignal: %v", err)
 	}
@@ -1241,8 +1174,8 @@ func TestCleanExcludeCapsAndFiltersServerSideAmp(t *testing.T) {
 		}))
 		t.Cleanup(upstream.Close)
 
-		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
-		req := capCallerReq()
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), false)
+		req := coneCallerReq()
 		req.Exclude = []string{" AMP-EXCLUDED "}
 
 		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, req)

@@ -124,19 +124,6 @@ func (t *Target) Streams() []string {
 	return nil
 }
 
-// RelayTokenMax returns the max Geneve bind-token length the node can encode:
-// read off the node when this edge holds it, else the lease the holding edge
-// wrote. Defaults to 63 (link.MaxDirectSNIToken) when unreported.
-func (t *Target) RelayTokenMax() int {
-	if t.node != nil {
-		return t.node.RelayTokenMax()
-	}
-	if t.lease != nil {
-		return normalizeRelayTokenMax(t.lease.RelayTokenMax)
-	}
-	return link.MaxDirectSNIToken
-}
-
 func (m *Mesh) offline(t *Target) error {
 	if since, ok := m.nodes.lastSeen(t.key); ok {
 		if age := time.Since(since); age >= time.Second {

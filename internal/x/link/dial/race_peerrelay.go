@@ -56,11 +56,10 @@ func (r *runner) relaySignal(ctx context.Context, cands []link.Candidate, exclud
 		return peerRelayResp{err: errors.New("no relay transport")}
 	}
 	req := link.RelayReq{
-		Version:       1,
-		Candidates:    cands,
-		RelayTokenMax: link.GeneveMaxTokenLen,
-		Exit:          r.exitMode,
-		Exclude:       exclude,
+		Version:    1,
+		Candidates: cands,
+		Exit:       r.exitMode,
+		Exclude:    exclude,
 	}
 	resp, err := r.transport.Relay(ctx, req)
 	if err == nil && resp.OK {

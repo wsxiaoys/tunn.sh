@@ -678,7 +678,6 @@ func TestRouterDispatchAndMissingPlatform(t *testing.T) {
 
 	for _, ep := range []Endpoint{
 		{FP: fp, Platform: "ios", Token: "ios-tok"},
-		{FP: fp, Platform: "", Token: "legacy-ios-tok"},
 		{FP: fp, Platform: "android", Token: "android-tok"},
 	} {
 		if err := router.Push(context.Background(), ep, env); err != nil {
@@ -689,17 +688,33 @@ func TestRouterDispatchAndMissingPlatform(t *testing.T) {
 		}
 	}
 
-	if len(iosProv.calls) != 2 || iosProv.calls[0].Token != "ios-tok" || iosProv.calls[1].Token != "legacy-ios-tok" {
+	if len(iosProv.calls) != 1 || iosProv.calls[0].Token != "ios-tok" {
 		t.Fatalf("ios calls = %+v", iosProv.calls)
 	}
 	if len(androidProv.calls) != 1 || androidProv.calls[0].Token != "android-tok" {
 		t.Fatalf("android calls = %+v", androidProv.calls)
 	}
-	if len(iosProv.dismissCalls) != 2 || iosProv.dismissCalls[0].Token != "ios-tok" || iosProv.dismissCalls[1].Token != "legacy-ios-tok" {
+	if len(iosProv.dismissCalls) != 1 || iosProv.dismissCalls[0].Token != "ios-tok" {
 		t.Fatalf("ios dismissCalls = %+v", iosProv.dismissCalls)
 	}
 	if len(androidProv.dismissCalls) != 1 || androidProv.dismissCalls[0].Token != "android-tok" {
 		t.Fatalf("android dismissCalls = %+v", androidProv.dismissCalls)
+	}
+
+	// Empty platform must fail with a non-ErrBadToken error rather than falling back to "ios".
+	emptyEP := Endpoint{FP: fp, Platform: "", Token: "empty-platform-tok"}
+	wantEmptyErr := `push: no provider configured for platform ""`
+	if err := router.Push(context.Background(), emptyEP, env); err == nil || errors.Is(err, ErrBadToken) || err.Error() != wantEmptyErr {
+		t.Fatalf("empty platform Push err = %v, want %q (non-ErrBadToken)", err, wantEmptyErr)
+	}
+	if err := router.Dismiss(context.Background(), emptyEP, dismiss); err == nil || errors.Is(err, ErrBadToken) || err.Error() != wantEmptyErr {
+		t.Fatalf("empty platform Dismiss err = %v, want %q (non-ErrBadToken)", err, wantEmptyErr)
+	}
+	if err := router.PushLive(context.Background(), emptyEP, LiveSummary{Event: LiveEventStart, Working: 1}); err == nil || errors.Is(err, ErrBadToken) || err.Error() != wantEmptyErr {
+		t.Fatalf("empty platform PushLive err = %v, want %q (non-ErrBadToken)", err, wantEmptyErr)
+	}
+	if len(iosProv.calls) != 1 || len(iosProv.dismissCalls) != 1 || len(iosProv.liveCalls) != 0 {
+		t.Fatalf("empty platform unexpectedly reached ios provider: calls=%d dismiss=%d live=%d", len(iosProv.calls), len(iosProv.dismissCalls), len(iosProv.liveCalls))
 	}
 
 	// Unconfigured platform must return a non-ErrBadToken error.
