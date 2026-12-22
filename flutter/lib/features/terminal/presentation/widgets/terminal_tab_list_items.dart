@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
 import 'package:tunn_app/core/presentation/agent_status_dot.dart';
+import 'package:tunn_app/core/presentation/shell_layout_class.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/agent_display.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
@@ -52,6 +53,7 @@ class TerminalTabListView extends StatelessWidget {
   final ValueChanged<TerminalTab> onSelectTab;
   final Future<bool> Function(String tabId) onCloseTab;
   final ValueChanged<String?> onOpenNewTab;
+
   /// Whether the list is hosted in the floating wide dialog (dialog header
   /// with a close button) rather than a bottom sheet.
   final bool wideDialog;
@@ -72,10 +74,16 @@ class TerminalTabListView extends StatelessWidget {
     final groups = groupTerminalTabs(tabs);
     final grouped = groups.length > 1 || groups.first.workspace.isNotEmpty;
     final actionError = session.tabActionFailure;
-    final labels = terminalTabLabels(tabs);
-    final labelsById = {
-      for (var i = 0; i < tabs.length; i++) tabs[i].id: labels[i],
-    };
+    final isTablet = shellLayoutClassOf(context).isTablet;
+    final Map<String, TerminalTabLabel> labelsById;
+    if (isTablet) {
+      final labels = terminalTabLabels(tabs);
+      labelsById = {
+        for (var i = 0; i < tabs.length; i++) tabs[i].id: labels[i],
+      };
+    } else {
+      labelsById = const {};
+    }
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -453,9 +461,7 @@ class TerminalTabRow extends StatelessWidget {
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(10),
             side: tab.active
-                ? BorderSide(
-                    color: foreground.withValues(alpha: 0.28),
-                  )
+                ? BorderSide(color: foreground.withValues(alpha: 0.28))
                 : BorderSide.none,
           ),
           clipBehavior: Clip.antiAlias,
@@ -515,10 +521,7 @@ class TerminalTabRow extends StatelessWidget {
                                 ),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  height: 1.2,
-                                ),
+                                style: TextStyle(fontSize: 12, height: 1.2),
                               )
                             else
                               Text(
@@ -557,7 +560,9 @@ class TerminalTabRow extends StatelessWidget {
                       child: AgentStatusDot(
                         key: terminalTabStatusDotKey(tab.id),
                         color: dotColor,
-                        outlined: agentStatusDotIsRing(status.state),
+                        outlined:
+                            shellLayoutClassOf(context).isTablet &&
+                            agentStatusDotIsRing(status.state),
                       ),
                     ),
                   ],
@@ -565,11 +570,7 @@ class TerminalTabRow extends StatelessWidget {
                     key: terminalTabCloseKey(tab.id),
                     tooltip: 'Close tab',
                     onPressed: pending ? null : () => unawaited(onClose()),
-                    icon: Icon(
-                      Icons.close_rounded,
-                      size: 18,
-                      color: muted,
-                    ),
+                    icon: Icon(Icons.close_rounded, size: 18, color: muted),
                   ),
                 ],
               ),

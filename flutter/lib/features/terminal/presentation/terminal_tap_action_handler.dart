@@ -73,6 +73,7 @@ Future<void> handleTerminalUrlTap({
       : rawUrl;
   final action = await showTunnAdaptiveSheet<TerminalUrlAction>(
     context: context,
+    useSafeArea: false,
     maxWidth: 460,
     showDragHandle: true,
     isScrollControlled: false,
@@ -126,10 +127,7 @@ Future<void> handleTerminalFilePathTap({
     String? initialDirectory,
   })
   onOpenFilesPanel,
-  required Future<void> Function(
-    TerminalSessionController session,
-    String path,
-  )
+  required Future<void> Function(TerminalSessionController session, String path)
   onOpenFileViewer,
   ResolvedTerminalFile? resolvedHint,
 }) async {
@@ -155,6 +153,7 @@ Future<void> handleTerminalFilePathTap({
     if (cached != null) {
       result = await showTunnAdaptiveSheet<TerminalFileSheetResult>(
         context: context,
+        useSafeArea: false,
         maxWidth: 460,
         showDragHandle: true,
         isScrollControlled: false,
@@ -182,6 +181,7 @@ Future<void> handleTerminalFilePathTap({
           );
       result = await showTunnAdaptiveSheet<TerminalFileSheetResult>(
         context: context,
+        useSafeArea: false,
         maxWidth: 460,
         showDragHandle: true,
         isScrollControlled: false,
@@ -216,6 +216,7 @@ Future<void> handleTerminalFilePathTap({
     }
     result = await showTunnAdaptiveSheet<TerminalFileSheetResult>(
       context: context,
+      useSafeArea: false,
       maxWidth: 460,
       showDragHandle: true,
       isScrollControlled: false,

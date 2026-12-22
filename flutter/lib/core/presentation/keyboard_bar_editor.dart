@@ -12,6 +12,7 @@ Future<void> showKeyboardRowsEditor(
 ) {
   return showTunnAdaptiveSheet<void>(
     context: context,
+    useSafeArea: false,
     maxWidth: 520,
     maxHeight: 640,
     builder: (context) => _KeyboardRowsEditor(controller: controller),
@@ -198,6 +199,7 @@ class _KeyboardRowsEditorState extends State<_KeyboardRowsEditor> {
   Future<void> _editRowKeys(int index) async {
     await showTunnAdaptiveSheet<void>(
       context: context,
+      useSafeArea: false,
       maxWidth: 520,
       maxHeight: 640,
       builder: (context) => _KeyboardActionsEditor(

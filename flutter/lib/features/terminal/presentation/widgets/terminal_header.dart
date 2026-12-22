@@ -100,7 +100,8 @@ class TerminalHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final foreground = palette.foregroundFor(brightness);
-    final touchDimension = shellLayoutClassOf(context).isTablet ? 44.0 : 40.0;
+    final isTablet = shellLayoutClassOf(context).isTablet;
+    final touchDimension = isTablet ? 44.0 : 40.0;
     final route = session.tunnelRoute;
     final onOpenTabs = this.onOpenTabs;
     final header = Container(
@@ -116,12 +117,11 @@ class TerminalHeader extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // Keep the 40x40 controls centered in a 48px row so their hover
-          // backgrounds get vertical breathing room instead of touching the
-          // window title bar and meta row. With the 18px meta row this keeps
-          // the title-to-info gap close to the operator's 8–12px target.
+          // Phone/compact keeps the original 40px row (59px header with the
+          // 18px meta row). iPad centers its 44x44 controls in a 48px row so
+          // their hover backgrounds get vertical breathing room.
           SizedBox(
-            height: 48,
+            height: isTablet ? 48 : 40,
             child: Row(
               children: [
                 if (showBackButton)
@@ -154,7 +154,9 @@ class TerminalHeader extends StatelessWidget {
                         ),
                       ),
                       if (route != null) ...[
-                        const SizedBox(width: TerminalHeaderBadge.titleGap),
+                        SizedBox(
+                          width: isTablet ? TerminalHeaderBadge.titleGap : 8,
+                        ),
                         TunnelRouteChip(
                           route: route,
                           palette: palette,
@@ -632,6 +634,39 @@ class TunnelRouteChip extends StatelessWidget {
             _ => palette.mutedForegroundFor(brightness),
           };
     final label = resuming ? 'Resuming' : tunnelRouteLabel(route);
+    if (!shellLayoutClassOf(context).isTablet) {
+      final pill = Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: color.withValues(alpha: 0.35)),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: color,
+            fontSize: 10.5,
+            fontWeight: FontWeight.w600,
+            height: 1.1,
+          ),
+        ),
+      );
+      if (!resuming || onTap == null) {
+        return pill;
+      }
+      return Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(8),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 8),
+            child: pill,
+          ),
+        ),
+      );
+    }
     final pill = TerminalHeaderBadge(
       palette: palette,
       brightness: brightness,

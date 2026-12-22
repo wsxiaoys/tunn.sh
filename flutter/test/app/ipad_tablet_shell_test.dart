@@ -642,6 +642,9 @@ void main() {
         find.byKey(const ValueKey('terminal_compose_upload_button')),
         findsNothing,
       );
+      // Leaving the embedded workspace hands Fit Width back to the compact
+      // theme preference instead of leaving it forced on.
+      expect(ws.workspace.activeSession!.autoResize, isFalse);
 
       // Grow back to tablet landscape: route is removed and terminal is embedded again.
       tester.view.physicalSize = ipadLandscape;

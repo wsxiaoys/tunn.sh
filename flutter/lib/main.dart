@@ -440,7 +440,8 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
     // notification (for example the initial preference load) write
     // `autoResize=false` here would release hc size control on an iPad session
     // and leave the remote pane stuck at its previous orientation's grid.
-    if (!widget.workspaceController.hasSessions) {
+    if (!widget.themeController.isTabletShell ||
+        !widget.workspaceController.hasSessions) {
       widget.workspaceController.setAutoResize(
         widget.themeController.terminalAutoResize,
       );

@@ -42,6 +42,9 @@ class ThemeController extends ChangeNotifier {
   bool get terminalAutoResize => _terminalAutoResize;
   bool get terminalInputLineMode => _terminalInputLineMode;
   bool get terminalShowKeyboardBar => _terminalShowKeyboardBar;
+
+  /// Whether the current window is an iPad tablet shell window.
+  bool get isTabletShell => _isTablet;
   TerminalEnterSequence get terminalEnterSequence => _terminalEnterSequence;
   String get terminalLastHarness => _terminalLastHarness;
 

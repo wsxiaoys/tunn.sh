@@ -459,6 +459,12 @@ extension _AppShellRoutes on _AppShellState {
     if (!mounted) return;
     final active = widget.workspaceController.activeSession;
     if (!_embedsTerminal) {
+      // Moving out of the embedded iPad workspace (Split View / Slide Over)
+      // hands Fit Width back to the compact theme preference instead of
+      // leaving it forced on by the embedded pane.
+      widget.workspaceController.setAutoResize(
+        widget.themeController.terminalAutoResize,
+      );
       if (active == null || active.lastTabClosed || _terminalPageOpen) return;
       final currentRoute = ModalRoute.of(context);
       if (currentRoute != null && !currentRoute.isCurrent) {
@@ -479,6 +485,15 @@ extension _AppShellRoutes on _AppShellState {
       setState(() {
         _terminalPageOpen = false;
         _overlaySidebarOpen = false;
+      });
+      // Disposing the detached compact route blurs the session it owned. The
+      // newly embedded page views the same session, so re-claim focus once
+      // the removal has finished (matching the rotation re-claim).
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_embedsTerminal) return;
+        final current = widget.workspaceController.activeSession;
+        if (current == null || current.lastTabClosed) return;
+        current.notifyFocus(force: true);
       });
     }
   }
@@ -739,7 +754,7 @@ extension _AppShellRoutes on _AppShellState {
   /// torn down in the background so a slow SSH close never freezes the UI.
   Future<void> _disconnect() async {
     _teardownRoomWorkspace();
-    if (mounted) {
+    if (_embedsTerminal && mounted) {
       Navigator.of(context).popUntil((route) => route.isFirst);
     }
     await widget.roomController.disconnect();

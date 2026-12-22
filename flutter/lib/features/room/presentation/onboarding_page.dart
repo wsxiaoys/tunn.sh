@@ -144,12 +144,14 @@ class _OnboardingPageState extends State<OnboardingPage> {
           child: LayoutBuilder(
             builder: (context, constraints) {
               final viewport = MediaQuery.sizeOf(context);
+              final isTabletWindow = isTabletShellWindow(
+                viewport,
+                defaultTargetPlatform,
+              );
               // Only an iPad-class landscape window gets the two-column
               // composition. Phones (including landscape iPhones) and
               // non-iOS platforms stay in the single-column layout.
-              final isWide =
-                  isTabletShellWindow(viewport, defaultTargetPlatform) &&
-                  viewport.width > viewport.height;
+              final isWide = isTabletWindow && viewport.width > viewport.height;
               if (isWide) {
                 // Wide landscape tablet: centered two-column
                 // composition with brand context on the left and the pairing
@@ -200,8 +202,8 @@ class _OnboardingPageState extends State<OnboardingPage> {
               }
               // Phone and portrait tablet: one composition, not three islands.
               // The header sits over the pairing panel and the demo follows as
-              // a quieter row. On iOS the column is capped to a comfortable
-              // max width so portrait tablets don't stretch edge-to-edge; other
+              // a quieter row. Only iPad tablet windows cap the column width so
+              // portrait tablets don't stretch edge-to-edge; phones and other
               // platforms keep the original full-width single column. The block
               // rests a little above optical centre (2:3 free space
               // above:below) and scrolls when the screen (or a keyboard inset)
@@ -218,7 +220,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       const Spacer(flex: 2),
-                      const _Header(),
+                      _Header(isTablet: isTabletWindow),
                       const SizedBox(height: TunnSpace.xxl),
                       pairingPanel,
                       if (demoEntry != null) ...[
@@ -230,7 +232,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
                   ),
                 ),
               );
-              if (defaultTargetPlatform != TargetPlatform.iOS) {
+              if (!isTabletWindow) {
                 return SingleChildScrollView(
                   child: ConstrainedBox(
                     constraints: BoxConstraints(
@@ -341,7 +343,9 @@ class _BrandGlyphBadge extends StatelessWidget {
 /// The brand mark over the title and the one-line promise under it, centred
 /// over the panel on compact and portrait-tablet layouts.
 class _Header extends StatelessWidget {
-  const _Header();
+  const _Header({required this.isTablet});
+
+  final bool isTablet;
 
   @override
   Widget build(BuildContext context) {
@@ -361,7 +365,9 @@ class _Header extends StatelessWidget {
         ),
         const SizedBox(height: TunnSpace.sm),
         Text(
-          'Reach the machines in your tunn.sh room\nfrom this device.',
+          isTablet
+              ? 'Reach the machines in your tunn.sh room\nfrom this device.'
+              : 'Reach the machines in your tunn.sh room\nfrom this phone.',
           textAlign: TextAlign.center,
           style: theme.textTheme.bodyMedium?.copyWith(
             color: colorScheme.onSurfaceVariant,

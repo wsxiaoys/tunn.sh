@@ -251,6 +251,11 @@ class _TerminalPageState extends State<TerminalPage>
       if (!mounted) {
         return;
       }
+      // Compact phones keep the master behavior: TunnApp writes the theme's
+      // Fit Width value; only iPad tablet/embedded pages own it here.
+      if (!widget.embedded && !_isIosTabletShell) {
+        return;
+      }
       widget.workspace.setAutoResize(
         _forceFitWidth ? true : widget.themeController.terminalAutoResize,
       );
@@ -927,13 +932,17 @@ class _TerminalPageState extends State<TerminalPage>
                 final effectiveAutoResize = _forceFitWidth
                     ? true
                     : widget.themeController.terminalAutoResize;
-                final keyboardBarVisible = _effectiveKeyboardBarVisible;
+                // iPad can hide the shortcut keyboard bar and toggle it from
+                // the header; compact phones always show it as before.
+                final iosTablet = _isIosTabletShell;
+                final keyboardBarVisible = iosTablet
+                    ? _effectiveKeyboardBarVisible
+                    : true;
                 final hasTabs =
                     activeSession.hasMuxer || activeSession.tabs.isNotEmpty;
                 // iPad manages tabs from the sidebar: no wide tab bar (nor
                 // its All tabs chevron); the header carries `+` and, while the
                 // sidebar is not inline, the current-tab chip.
-                final iosTablet = _isIosTabletShell;
                 final embeddedWorkspaceNav = widget.embedded
                     ? widget.embeddedWorkspaceNav
                     : null;
