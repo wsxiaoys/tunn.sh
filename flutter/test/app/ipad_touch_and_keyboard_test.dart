@@ -74,8 +74,9 @@ void main() {
   const ipadPortrait = Size(834, 1194);
   const softKeyboardHeight = 320.0;
 
-  /// An iPad (`TargetPlatform.iOS`) theme controller with mobile terminal
-  /// defaults (Input line ON, virtual keyboard bar ON in preferences).
+  /// An iPad (`TargetPlatform.iOS`) theme controller. Input line and the
+  /// virtual keyboard bar are explicitly enabled as a test fixture; the product
+  /// default for the virtual keyboard bar is OFF on every form factor.
   Future<ThemeController> ipadThemeController({
     bool inputLineMode = true,
     bool showKeyboardBar = true,
