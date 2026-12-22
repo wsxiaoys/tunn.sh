@@ -1,6 +1,7 @@
 package dial
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"fmt"
@@ -16,13 +17,32 @@ import (
 	"tunn.sh/internal/x/link/listener"
 )
 
+// syncLogBuffer is a thread-safe io.Writer for capturing dialer debug logs in tests.
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // TestResumeSequentialCloseDoesNotExhaustMaxSessions verifies that >64
 // sequential short resume sessions against a single node Manager with
 // ServerDefaults() (MaxSessions=64, DefaultGraceTTL=15m) each flush frameClose
 // on Close() so the node drops the session promptly instead of leaving it
 // detached until GraceTTL and rejecting the 65th OPEN with codeFull.
 func TestResumeSequentialCloseDoesNotExhaustMaxSessions(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel(): 70 sequential QUIC handshakes under -race should not
+	// contend with the sister 70-conn test or other parallel QUIC tests.
 
 	key := testHostKey(t)
 	mgr := resume.NewManager(resume.ServerDefaults())
@@ -47,23 +67,25 @@ func TestResumeSequentialCloseDoesNotExhaustMaxSessions(t *testing.T) {
 
 	const totalConns = 70
 	for i := range totalConns {
+		logBuf := &syncLogBuffer{}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		conn, err := Dial(ctx, Config{
-			Relay:        "relay",
-			Target:       "gpu.tunn",
-			Port:         "22",
-			StunPrimary:  "off",
-			Log:          io.Discard,
-			HeadStart:    3 * time.Second,
-			learnPeer:    resumePeerSeam(key, node.Port, true),
-			startRelayFn: func(context.Context, chan<- *winner) {},
+			Relay:          "relay",
+			Target:         "gpu.tunn",
+			Port:           "22",
+			StunPrimary:    "off",
+			Log:            logBuf,
+			Debug:          true,
+			HeadStart:      3 * time.Second,
+			learnPeer:      resumePeerSeam(key, node.Port, true),
+			RelayTransport: newFailingRelayTransport(),
 			Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
 				return nil, func() {}
 			},
 		})
 		cancel()
 		if err != nil {
-			t.Fatalf("iter %d/%d: Dial failed (SessionCount=%d): %v", i+1, totalConns, mgr.SessionCount(), err)
+			t.Fatalf("iter %d/%d: Dial failed (SessionCount=%d): %v\nlog:\n%s", i+1, totalConns, mgr.SessionCount(), err, logBuf.String())
 		}
 
 		msg := fmt.Sprintf("ping-%02d", i)
@@ -199,7 +221,8 @@ func TestQuicPipeCloseUnblocksFlowControlBlockedWriterPromptly(t *testing.T) {
 // without a 250ms mutual standoff, and that 70 sequential connections do not
 // exhaust MaxSessions (64).
 func TestResumeCloseFlushesFrameCloseAgainstRealListener(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel(): 70 sequential QUIC handshakes under -race should not
+	// contend with the sister 70-conn test or other parallel QUIC tests.
 
 	key := testHostKey(t)
 	handlerDone := make(chan time.Time, 8)
@@ -227,6 +250,7 @@ func TestResumeCloseFlushesFrameCloseAgainstRealListener(t *testing.T) {
 	dialReal := func(tok string) net.Conn {
 		t.Helper()
 		dl.HandlePunch(dlCtx, link.PunchReq{Token: tok})
+		logBuf := &syncLogBuffer{}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		conn, err := Dial(ctx, Config{
@@ -234,7 +258,8 @@ func TestResumeCloseFlushesFrameCloseAgainstRealListener(t *testing.T) {
 			Target:      "gpu.tunn",
 			Port:        "22",
 			StunPrimary: "off",
-			Log:         io.Discard,
+			Log:         logBuf,
+			Debug:       true,
 			HeadStart:   3 * time.Second,
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{
@@ -244,14 +269,14 @@ func TestResumeCloseFlushesFrameCloseAgainstRealListener(t *testing.T) {
 					token:   tok,
 				}, nil
 			},
-			startRelayFn: func(context.Context, chan<- *winner) {},
+			RelayTransport: newFailingRelayTransport(),
 			Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
 				return nil, func() {}
 			},
 		})
 		if err != nil {
 			busy, _ := dl.BusyResumeSessions(time.Minute)
-			t.Fatalf("Dial(%s) failed (busy=%d): %v", tok, busy, err)
+			t.Fatalf("Dial(%s) failed (busy=%d): %v\nlog:\n%s", tok, busy, err, logBuf.String())
 		}
 		return conn
 	}
