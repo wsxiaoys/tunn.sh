@@ -173,6 +173,7 @@ class _TerminalPageState extends State<TerminalPage>
   bool _capturingScreenshot = false;
   bool _uploadingPastedText = false;
   bool? _keyboardBarOverride;
+  String? _blockedBarHiddenScopeKey;
   bool? _lastThemeKeyboardBar;
   TerminalSessionController? _focusedSession;
   String? _lastScopeKey;
@@ -267,26 +268,36 @@ class _TerminalPageState extends State<TerminalPage>
     final current = widget.themeController.terminalShowKeyboardBar;
     if (_lastThemeKeyboardBar != null &&
         _lastThemeKeyboardBar != current &&
-        _keyboardBarOverride != null &&
+        (_keyboardBarOverride != null || _blockedBarHiddenScopeKey != null) &&
         mounted) {
-      setState(() => _keyboardBarOverride = null);
+      setState(() {
+        _keyboardBarOverride = null;
+        _blockedBarHiddenScopeKey = null;
+      });
     }
     _lastThemeKeyboardBar = current;
   }
 
   bool get _isIosTabletShell => shellLayoutClassOf(context).isTablet;
 
-  bool get _effectiveKeyboardBarVisible =>
-      _keyboardBarOverride ?? widget.themeController.terminalShowKeyboardBar;
+  bool get _effectiveKeyboardBarVisible => _isIosTabletShell
+      ? (_keyboardBarOverride ?? widget.themeController.terminalShowKeyboardBar)
+      : widget.themeController.terminalShowKeyboardBar;
 
   void _handleToggleKeyboardBar() {
-    // A blocked tab surfaces the blocked keypad even when the preference is
-    // OFF; the iPad header icon can still temporarily hide it.
-    final blockedBarVisible =
-        (widget.workspace.activeSession?.isActiveTabBlocked ?? false) &&
-        _keyboardBarOverride == null;
-    final current = _effectiveKeyboardBarVisible || blockedBarVisible;
-    setState(() => _keyboardBarOverride = !current);
+    final active = widget.workspace.activeSession;
+    if (active != null && active.isActiveTabBlocked) {
+      final scopeKey = TerminalComposeDraftBinder.scopeKeyOf(active);
+      setState(() {
+        _blockedBarHiddenScopeKey = _blockedBarHiddenScopeKey == scopeKey
+            ? null
+            : scopeKey;
+      });
+      return;
+    }
+    final pref = widget.themeController.terminalShowKeyboardBar;
+    final next = !_effectiveKeyboardBarVisible;
+    setState(() => _keyboardBarOverride = next == pref ? null : next);
   }
 
   @override
@@ -382,6 +393,7 @@ class _TerminalPageState extends State<TerminalPage>
       widget.themeController.addListener(_handleThemeControllerChanged);
       _lastThemeKeyboardBar = widget.themeController.terminalShowKeyboardBar;
       _keyboardBarOverride = null;
+      _blockedBarHiddenScopeKey = null;
       _syncAutoResize();
     }
     if (oldWidget.deps.blockedTargets != widget.deps.blockedTargets) {
@@ -563,6 +575,7 @@ class _TerminalPageState extends State<TerminalPage>
       _allowInputLineWhileBlocked = false;
       _blockedScopeKey = null;
       _dismissedWhileBlockedScopeKey = null;
+      _blockedBarHiddenScopeKey = null;
       _dismissNextBlockedPill();
       _wasActiveTabBlocked = false;
       _tuiCommentsController.dismissTransientUi(notify: notifyComments);
@@ -652,6 +665,9 @@ class _TerminalPageState extends State<TerminalPage>
       _showPostUnblockPill();
     }
     final snapRequested = _takePendingSnapToBottom(active);
+    if (!blocked || scopeChanged || sessionChanged || snapRequested) {
+      _blockedBarHiddenScopeKey = null;
+    }
     if (blocked && snapRequested && _allowInputLineWhileBlocked) {
       _allowInputLineWhileBlocked = false;
       _blockedScopeKey = null;
@@ -940,13 +956,20 @@ class _TerminalPageState extends State<TerminalPage>
                 // The virtual keyboard bar defaults off everywhere; iPad also
                 // exposes a temporary header toggle.
                 final iosTablet = _isIosTabletShell;
-                // Blocked tabs keep the blocked keypad reachable on phones
-                // (which have no keyboard-bar toggle) even with the bar OFF.
-                final blockedBarVisible =
-                    activeSession.isActiveTabBlocked &&
-                    (!iosTablet || _keyboardBarOverride == null);
-                final keyboardBarVisible =
-                    _effectiveKeyboardBarVisible || blockedBarVisible;
+                final activeScopeKey = TerminalComposeDraftBinder.scopeKeyOf(
+                  activeSession,
+                );
+                final effectiveKeyboardBarVisible = iosTablet
+                    ? (_keyboardBarOverride ??
+                          widget.themeController.terminalShowKeyboardBar)
+                    : widget.themeController.terminalShowKeyboardBar;
+                // Blocked tabs keep the blocked keypad reachable even with the
+                // bar OFF; on iPad the header toggle hides only that prompt.
+                final blockedBarHidden =
+                    iosTablet && _blockedBarHiddenScopeKey == activeScopeKey;
+                final keyboardBarVisible = activeSession.isActiveTabBlocked
+                    ? !blockedBarHidden
+                    : effectiveKeyboardBarVisible;
                 final hasTabs =
                     activeSession.hasMuxer || activeSession.tabs.isNotEmpty;
                 // iPad manages tabs from the sidebar: no wide tab bar (nor
@@ -958,9 +981,6 @@ class _TerminalPageState extends State<TerminalPage>
 
                 final inputLineActive = _effectiveInputLineMode(activeSession);
                 final blockedTargets = _currentBlockedTargets;
-                final activeScopeKey = TerminalComposeDraftBinder.scopeKeyOf(
-                  activeSession,
-                );
                 final showWhileBlockedPill =
                     activeSession.isActiveTabBlocked &&
                     _dismissedWhileBlockedScopeKey != activeScopeKey;

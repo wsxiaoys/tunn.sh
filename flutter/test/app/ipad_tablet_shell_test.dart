@@ -77,14 +77,16 @@ void main() {
 
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  Future<ThemeController> ipadThemeController() async {
+  Future<ThemeController> ipadThemeController({
+    bool showKeyboardBar = true,
+  }) async {
     final controller = ThemeController(
       InMemoryThemePreferences(
-        const ThemePreferences(
+        ThemePreferences(
           themeMode: ThemeMode.system,
           palette: AppPalette.tunn,
           terminalInputLineMode: true,
-          terminalShowKeyboardBar: true,
+          terminalShowKeyboardBar: showKeyboardBar,
         ),
       ),
     );
@@ -409,6 +411,113 @@ void main() {
       await tester.tap(toggle);
       await settleAppShell(tester, frames: 10);
       expect(find.byType(TerminalKeyboardBar), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'iPad blocked keypad surfaces with the keyboard-bar preference OFF, hides per prompt, and returns for the next blocked tab',
+    (tester) async {
+      useIosPlatform();
+      tester.view.physicalSize = ipadLandscape;
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      const plainRoom = RoomInfo(
+        room: 'dev-room',
+        self: 'jue',
+        nodes: [
+          RoomNode(
+            name: 'mac-studio',
+            status: NodeStatus.online,
+            platform: 'darwin/arm64',
+          ),
+        ],
+      );
+      final roomController = await readyRoomController(info: plainRoom);
+      addTearDown(roomController.dispose);
+      final aux = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          cwd: '/home/dev/app',
+          tabs: [
+            TerminalTab(id: 't-1', title: 'shell', active: true),
+            TerminalTab(
+              id: 't-2',
+              title: 'claude',
+              status: AgentStatus(state: AgentState.blocked),
+            ),
+            TerminalTab(
+              id: 't-3',
+              title: 'codex',
+              status: AgentStatus(state: AgentState.blocked),
+            ),
+          ],
+        ),
+      );
+      final workspace = TerminalWorkspaceController(
+        FakeTerminalRepository.immediate(aux),
+      );
+      addTearDown(workspace.dispose);
+      final themeController = await ipadThemeController(showKeyboardBar: false);
+
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        terminalRepository: FakeTerminalRepository.immediate(aux),
+        workspaceController: workspace,
+        themeController: themeController,
+      );
+      await tester.tap(find.byKey(const ValueKey('wide-node-row-mac-studio')));
+      await settleAppShell(tester, frames: 20);
+
+      // Normal tab with the preference OFF has no keyboard bar. Toggling the
+      // header icon ON then OFF normalizes back to the default (no override).
+      expect(find.byType(TerminalKeyboardBar), findsNothing);
+      final headerToggle = find.byKey(
+        const Key('terminal_header_keyboard_bar_toggle'),
+      );
+      expect(headerToggle, findsOneWidget);
+      await tester.tap(headerToggle);
+      await settleAppShell(tester, frames: 10);
+      expect(find.byType(TerminalKeyboardBar), findsOneWidget);
+      await tester.tap(headerToggle);
+      await settleAppShell(tester, frames: 10);
+      expect(find.byType(TerminalKeyboardBar), findsNothing);
+
+      // Switching to a blocked tab still surfaces the blocked keypad.
+      await tester.tap(
+        find.byKey(const ValueKey('wide-agent-row-mac-studio-t-2')),
+      );
+      await settleAppShell(tester, frames: 20);
+      expect(workspace.activeSession?.effectiveActiveTabId, 't-2');
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+
+      // The header icon hides the blocked keypad for this prompt only.
+      await tester.tap(headerToggle);
+      await settleAppShell(tester, frames: 10);
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+      expect(find.byType(TerminalKeyboardBar), findsNothing);
+
+      // Another blocked tab (new scope) surfaces its own blocked keypad.
+      await tester.tap(
+        find.byKey(const ValueKey('wide-agent-row-mac-studio-t-3')),
+      );
+      await settleAppShell(tester, frames: 20);
+      expect(workspace.activeSession?.effectiveActiveTabId, 't-3');
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+
+      // Unblocking and returning to an earlier blocked tab also restores it.
+      await tester.tap(
+        find.byKey(const ValueKey('wide-tab-row-mac-studio-t-1')),
+      );
+      await settleAppShell(tester, frames: 20);
+      expect(find.byType(TerminalKeyboardBar), findsNothing);
+      await tester.tap(
+        find.byKey(const ValueKey('wide-agent-row-mac-studio-t-2')),
+      );
+      await settleAppShell(tester, frames: 20);
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
