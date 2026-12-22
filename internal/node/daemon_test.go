@@ -132,39 +132,54 @@ func TestDaemonSpecDirectPort(t *testing.T) {
 // daemonHarness swaps the OS / service-manager seams for recording fakes so the
 // install logic can be exercised without a real systemd or launchd.
 type daemonHarness struct {
-	goos     string
-	home     string
-	cache    string
-	state    string
-	log      strings.Builder
-	calls    []string // service-manager verbs run to completion, space-joined
-	detached []string // shell lines handed to the detached child
-	killed   []int    // pids killPID was asked to SIGTERM
-	systemd  bool     // systemctl --user reachable?
-	launchd  bool     // launchctl gui/<uid> reachable?
-	alive    map[int]bool
+	goos            string
+	home            string
+	cache           string
+	state           string
+	log             strings.Builder
+	calls           []string // service-manager verbs run to completion, space-joined
+	detached        []string // shell lines handed to the detached child
+	killed          []int    // pids killPID was asked to SIGTERM
+	systemd         bool     // systemctl --user reachable?
+	launchd         bool     // launchctl gui/<uid> reachable?
+	linger          string   // value for "Linger=<linger>\n" (default "yes")
+	lingerOut       string   // raw stdout override for loginctl show-user
+	lingerProbeErr  error    // error returned by loginctl show-user
+	lingerEnableErr error    // error returned by loginctl enable-linger
+	alive           map[int]bool
 }
 
 func newDaemonHarness(t *testing.T, wantGOOS string) *daemonHarness {
 	t.Helper()
 	home := t.TempDir()
-	h := &daemonHarness{goos: wantGOOS, home: home, cache: filepath.Join(home, "cache"), state: filepath.Join(home, "state"), alive: map[int]bool{}}
+	h := &daemonHarness{
+		goos:   wantGOOS,
+		home:   home,
+		cache:  filepath.Join(home, "cache"),
+		state:  filepath.Join(home, "state"),
+		linger: "yes",
+		alive:  map[int]bool{},
+	}
 	prevGOOS, prevHome := goos, userHomeDir
 	prevRun, prevStart := runService, startDetached
 	prevAlive := pidAlive
 	prevKill := killPID
+	prevUser := currentUsername
 	t.Cleanup(func() {
 		goos, userHomeDir = prevGOOS, prevHome
 		runService, startDetached = prevRun, prevStart
 		pidAlive = prevAlive
 		killPID = prevKill
+		currentUsername = prevUser
 	})
 	goos = wantGOOS
 	userHomeDir = func() (string, error) { return h.home, nil }
+	currentUsername = func() string { return "testuser" }
 	// The reachability probes (usersvc.SystemdReachable / LaunchdReachable) run
 	// through this runner too, so the fake answers them the way a host with no
 	// user bus / no GUI launchd domain answers, and records only the verbs an
 	// install or uninstall actually ran — a probe is a host-state query.
+	// loginctl linger calls are recorded in h.calls so tests verify exact calls.
 	runService = func(name string, args ...string) ([]byte, error) {
 		call := strings.Join(append([]string{name}, args...), " ")
 		switch call {
@@ -172,12 +187,30 @@ func newDaemonHarness(t *testing.T, wantGOOS string) *daemonHarness {
 			if !h.systemd {
 				return nil, errors.New("Failed to connect to bus: No such file or directory")
 			}
+			return nil, nil
 		case "launchctl print " + usersvc.LaunchdDomain():
 			if !h.launchd {
 				return nil, errors.New("Could not find domain for gui")
 			}
-		default:
-			h.calls = append(h.calls, call)
+			return nil, nil
+		}
+		h.calls = append(h.calls, call)
+		if name == "loginctl" && len(args) > 0 {
+			switch args[0] {
+			case "show-user":
+				if h.lingerProbeErr != nil {
+					return []byte("Failed to get user"), h.lingerProbeErr
+				}
+				if h.lingerOut != "" {
+					return []byte(h.lingerOut), nil
+				}
+				return []byte("Linger=" + h.linger + "\n"), nil
+			case "enable-linger":
+				if h.lingerEnableErr != nil {
+					return []byte("Access denied"), h.lingerEnableErr
+				}
+				return nil, nil
+			}
 		}
 		return nil, nil
 	}
@@ -256,9 +289,13 @@ func TestInstallDaemonFirstInstallSystemd(t *testing.T) {
 	want := []string{
 		"systemctl --user daemon-reload",
 		"systemctl --user enable --now tunn",
+		"loginctl show-user testuser -p Linger",
 	}
 	if !slices.Equal(h.calls, want) {
 		t.Fatalf("service calls = %v, want %v", h.calls, want)
+	}
+	if !res.Linger || res.LingerDisabled {
+		t.Fatalf("linger result = (Linger=%v, LingerDisabled=%v), want (true, false)", res.Linger, res.LingerDisabled)
 	}
 	if len(h.detached) != 0 {
 		t.Fatalf("first install must not schedule a detached restart, got %v", h.detached)
@@ -297,11 +334,16 @@ func TestInstallDaemonUnchangedUnit(t *testing.T) {
 	if err := os.WriteFile(h.systemdPath(), []byte(usersvc.RenderSystemd(h.spec("tunn.sh"))), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := InstallDaemon(cfg, "/cache/tunn"); err != nil {
+	res, err := InstallDaemon(cfg, "/cache/tunn")
+	if err != nil {
 		t.Fatalf("InstallDaemon: %v", err)
 	}
-	if len(h.calls) != 0 {
-		t.Fatalf("unchanged unit must run no service verb, got %v", h.calls)
+	want := []string{"loginctl show-user testuser -p Linger"}
+	if !slices.Equal(h.calls, want) {
+		t.Fatalf("unchanged unit must run no systemctl verb, got %v, want %v", h.calls, want)
+	}
+	if !res.Linger || res.LingerDisabled {
+		t.Fatalf("linger result = (Linger=%v, LingerDisabled=%v), want (true, false)", res.Linger, res.LingerDisabled)
 	}
 	if len(h.detached) != 0 {
 		t.Fatalf("unchanged unit must not restart, got %v", h.detached)
@@ -414,7 +456,7 @@ func TestInstallDaemonChangedUnitSystemd(t *testing.T) {
 	if _, err := InstallDaemon(cfg, "/cache/tunn"); err != nil {
 		t.Fatalf("InstallDaemon: %v", err)
 	}
-	if want := []string{"systemctl --user daemon-reload"}; !slices.Equal(h.calls, want) {
+	if want := []string{"systemctl --user daemon-reload", "loginctl show-user testuser -p Linger"}; !slices.Equal(h.calls, want) {
 		t.Fatalf("service calls = %v, want %v (no synchronous restart/enable)", h.calls, want)
 	}
 	if len(h.detached) != 1 {
@@ -432,14 +474,160 @@ func TestInstallDaemonChangedUnitSystemd(t *testing.T) {
 	if !strings.Contains(log, "about to restart") || !strings.Contains(log, "ssh <node>.tunn") {
 		t.Fatalf("warning to the | sh user missing:\n%s", log)
 	}
-	// The new unit must be the one on disk.
-	got, err := os.ReadFile(h.systemdPath())
-	if err != nil {
+	if got, err := os.ReadFile(h.systemdPath()); err != nil {
 		t.Fatal(err)
-	}
-	if string(got) != usersvc.RenderSystemd(h.spec("tunn.sh")) {
+	} else if string(got) != usersvc.RenderSystemd(h.spec("tunn.sh")) {
 		t.Fatalf("unit on disk is not the regenerated unit:\n%s", got)
 	}
+}
+
+func TestInstallDaemonSystemdLinger(t *testing.T) {
+	t.Run("linger already enabled", func(t *testing.T) {
+		h := newDaemonHarness(t, "linux")
+		h.systemd = true
+		h.linger = "yes"
+		res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
+		if err != nil {
+			t.Fatalf("InstallDaemon: %v", err)
+		}
+		if !res.Linger || res.LingerDisabled {
+			t.Fatalf("result = %+v, want Linger=true LingerDisabled=false", res)
+		}
+		want := []string{
+			"systemctl --user daemon-reload",
+			"systemctl --user enable --now tunn",
+			"loginctl show-user testuser -p Linger",
+		}
+		if !slices.Equal(h.calls, want) {
+			t.Fatalf("calls = %v, want %v", h.calls, want)
+		}
+		if strings.Contains(h.logString(), "linger") {
+			t.Fatalf("unexpected linger warning: %q", h.logString())
+		}
+	})
+
+	t.Run("linger disabled then enabled", func(t *testing.T) {
+		h := newDaemonHarness(t, "linux")
+		h.systemd = true
+		h.linger = "no"
+		res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
+		if err != nil {
+			t.Fatalf("InstallDaemon: %v", err)
+		}
+		if !res.Linger || res.LingerDisabled {
+			t.Fatalf("result = %+v, want Linger=true LingerDisabled=false", res)
+		}
+		want := []string{
+			"systemctl --user daemon-reload",
+			"systemctl --user enable --now tunn",
+			"loginctl show-user testuser -p Linger",
+			"loginctl enable-linger testuser",
+		}
+		if !slices.Equal(h.calls, want) {
+			t.Fatalf("calls = %v, want %v", h.calls, want)
+		}
+		if strings.Contains(h.logString(), "linger") {
+			t.Fatalf("unexpected linger warning: %q", h.logString())
+		}
+	})
+
+	t.Run("linger disabled and enable fails", func(t *testing.T) {
+		h := newDaemonHarness(t, "linux")
+		h.systemd = true
+		h.linger = "no"
+		h.lingerEnableErr = os.ErrPermission
+		res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
+		if err != nil {
+			t.Fatalf("InstallDaemon: %v", err)
+		}
+		if res.Linger || !res.LingerDisabled {
+			t.Fatalf("result = %+v, want Linger=false LingerDisabled=true", res)
+		}
+		if !strings.Contains(h.logString(), "sudo loginctl enable-linger testuser") {
+			t.Fatalf("expected manual linger warning, got %q", h.logString())
+		}
+	})
+
+	t.Run("probe unknown on error", func(t *testing.T) {
+		h := newDaemonHarness(t, "linux")
+		h.systemd = true
+		h.lingerProbeErr = os.ErrNotExist
+		res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
+		if err != nil {
+			t.Fatalf("InstallDaemon: %v", err)
+		}
+		if res.Linger || res.LingerDisabled {
+			t.Fatalf("result = %+v, want Linger=false LingerDisabled=false", res)
+		}
+		want := []string{
+			"systemctl --user daemon-reload",
+			"systemctl --user enable --now tunn",
+			"loginctl show-user testuser -p Linger",
+		}
+		if !slices.Equal(h.calls, want) {
+			t.Fatalf("calls = %v, want %v", h.calls, want)
+		}
+		if strings.Contains(h.logString(), "linger") {
+			t.Fatalf("unexpected linger warning on unknown probe: %q", h.logString())
+		}
+	})
+
+	t.Run("probe unknown on unexpected output", func(t *testing.T) {
+		h := newDaemonHarness(t, "linux")
+		h.systemd = true
+		h.lingerOut = "Linger=unexpected\n"
+		res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
+		if err != nil {
+			t.Fatalf("InstallDaemon: %v", err)
+		}
+		if res.Linger || res.LingerDisabled {
+			t.Fatalf("result = %+v, want Linger=false LingerDisabled=false", res)
+		}
+		want := []string{
+			"systemctl --user daemon-reload",
+			"systemctl --user enable --now tunn",
+			"loginctl show-user testuser -p Linger",
+		}
+		if !slices.Equal(h.calls, want) {
+			t.Fatalf("calls = %v, want %v", h.calls, want)
+		}
+		if strings.Contains(h.logString(), "linger") {
+			t.Fatalf("unexpected linger warning on unexpected output: %q", h.logString())
+		}
+	})
+
+	t.Run("unchanged unit repairs disabled linger without systemctl verbs", func(t *testing.T) {
+		h := newDaemonHarness(t, "linux")
+		h.systemd = true
+		h.linger = "no"
+		cfg := Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}
+		if err := os.MkdirAll(filepath.Dir(h.systemdPath()), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(h.systemdPath(), []byte(usersvc.RenderSystemd(h.spec("tunn.sh"))), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := InstallDaemon(cfg, "/cache/tunn")
+		if err != nil {
+			t.Fatalf("InstallDaemon: %v", err)
+		}
+		if !res.Linger || res.LingerDisabled {
+			t.Fatalf("result = %+v, want Linger=true LingerDisabled=false", res)
+		}
+		want := []string{
+			"loginctl show-user testuser -p Linger",
+			"loginctl enable-linger testuser",
+		}
+		if !slices.Equal(h.calls, want) {
+			t.Fatalf("calls = %v, want %v", h.calls, want)
+		}
+		if len(h.detached) != 0 {
+			t.Fatalf("unchanged unit must not restart, got %v", h.detached)
+		}
+		if strings.Contains(h.logString(), "sudo loginctl") {
+			t.Fatalf("unexpected linger warning: %q", h.logString())
+		}
+	})
 }
 
 // macOS first install: bootstrap synchronously, no detached restart.

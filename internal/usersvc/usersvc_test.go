@@ -267,6 +267,7 @@ func TestPaths(t *testing.T) {
 type fakeRun struct {
 	calls []string
 	fail  map[string]error
+	out   map[string]string
 }
 
 func (f *fakeRun) run(name string, args ...string) ([]byte, error) {
@@ -274,6 +275,9 @@ func (f *fakeRun) run(name string, args ...string) ([]byte, error) {
 	f.calls = append(f.calls, cmd)
 	if err := f.fail[cmd]; err != nil {
 		return []byte("fake: " + cmd), err
+	}
+	if s, ok := f.out[cmd]; ok {
+		return []byte(s), nil
 	}
 	return nil, nil
 }
@@ -1017,6 +1021,138 @@ func TestUninstallSchtasks(t *testing.T) {
 		actions, err := UninstallSchtasks(t.TempDir(), "tunn-web", run.run)
 		if err != nil || actions != nil || len(run.calls) != 0 {
 			t.Errorf("UninstallSchtasks with nothing installed = %v, %v, %v", actions, err, run.calls)
+		}
+	})
+}
+
+func assertNoSudoCall(t *testing.T, calls []string) {
+	t.Helper()
+	for _, c := range calls {
+		if strings.HasPrefix(c, "sudo ") || c == "sudo" {
+			t.Errorf("unexpected sudo invocation: %q", c)
+		}
+	}
+}
+
+func TestEnsureLinger(t *testing.T) {
+	t.Parallel()
+	const probeCmd = "loginctl show-user testuser -p Linger"
+	const enableCmd = "loginctl enable-linger testuser"
+
+	t.Run("already enabled", func(t *testing.T) {
+		run := &fakeRun{out: map[string]string{probeCmd: "Linger=yes\n"}}
+		var log strings.Builder
+		got := EnsureLinger(run.run, &log, "testuser")
+		if got != LingerEnabled {
+			t.Fatalf("EnsureLinger = %v, want LingerEnabled", got)
+		}
+		if want := []string{probeCmd}; !reflect.DeepEqual(run.calls, want) {
+			t.Errorf("calls = %v, want %v", run.calls, want)
+		}
+		if log.String() != "" {
+			t.Errorf("unexpected log output: %q", log.String())
+		}
+		assertNoSudoCall(t, run.calls)
+	})
+
+	t.Run("disabled then enabled", func(t *testing.T) {
+		run := &fakeRun{out: map[string]string{probeCmd: "Linger=no\n"}}
+		var log strings.Builder
+		got := EnsureLinger(run.run, &log, "testuser")
+		if got != LingerEnabled {
+			t.Fatalf("EnsureLinger = %v, want LingerEnabled", got)
+		}
+		if want := []string{probeCmd, enableCmd}; !reflect.DeepEqual(run.calls, want) {
+			t.Errorf("calls = %v, want %v", run.calls, want)
+		}
+		if log.String() != "" {
+			t.Errorf("unexpected log output: %q", log.String())
+		}
+		assertNoSudoCall(t, run.calls)
+	})
+
+	t.Run("disabled and enable fails", func(t *testing.T) {
+		run := &fakeRun{
+			out:  map[string]string{probeCmd: "Linger=no\n"},
+			fail: map[string]error{enableCmd: os.ErrPermission},
+		}
+		var log strings.Builder
+		got := EnsureLinger(run.run, &log, "testuser")
+		if got != LingerDisabled {
+			t.Fatalf("EnsureLinger = %v, want LingerDisabled", got)
+		}
+		if want := []string{probeCmd, enableCmd}; !reflect.DeepEqual(run.calls, want) {
+			t.Errorf("calls = %v, want %v", run.calls, want)
+		}
+		out := log.String()
+		if n := strings.Count(out, "\n"); n != 1 {
+			t.Errorf("expected exactly one warning line, got %d lines: %q", n, out)
+		}
+		if !strings.Contains(out, "sudo loginctl enable-linger testuser") {
+			t.Errorf("warning missing manual command: %q", out)
+		}
+		if !strings.Contains(out, "stops when you log out and will not start at boot") {
+			t.Errorf("warning missing consequence: %q", out)
+		}
+		assertNoSudoCall(t, run.calls)
+	})
+
+	t.Run("disabled and enable fails with nil log", func(t *testing.T) {
+		run := &fakeRun{
+			out:  map[string]string{probeCmd: "Linger=no\n"},
+			fail: map[string]error{enableCmd: os.ErrPermission},
+		}
+		if got := EnsureLinger(run.run, nil, "testuser"); got != LingerDisabled {
+			t.Fatalf("EnsureLinger = %v, want LingerDisabled", got)
+		}
+		assertNoSudoCall(t, run.calls)
+	})
+
+	t.Run("probe failure", func(t *testing.T) {
+		run := &fakeRun{fail: map[string]error{probeCmd: os.ErrNotExist}}
+		var log strings.Builder
+		got := EnsureLinger(run.run, &log, "testuser")
+		if got != LingerUnknown {
+			t.Fatalf("EnsureLinger = %v, want LingerUnknown", got)
+		}
+		if want := []string{probeCmd}; !reflect.DeepEqual(run.calls, want) {
+			t.Errorf("calls = %v, want %v", run.calls, want)
+		}
+		if log.String() != "" {
+			t.Errorf("unexpected log output: %q", log.String())
+		}
+		assertNoSudoCall(t, run.calls)
+	})
+
+	t.Run("unexpected probe output", func(t *testing.T) {
+		for _, raw := range []string{"", "Linger=maybe\n", "NotLinger=yes\n", "Linger=yesno\n", "Linger=no_way\n"} {
+			run := &fakeRun{out: map[string]string{probeCmd: raw}}
+			var log strings.Builder
+			got := EnsureLinger(run.run, &log, "testuser")
+			if got != LingerUnknown {
+				t.Errorf("EnsureLinger(%q) = %v, want LingerUnknown", raw, got)
+			}
+			if want := []string{probeCmd}; !reflect.DeepEqual(run.calls, want) {
+				t.Errorf("EnsureLinger(%q) calls = %v, want %v", raw, run.calls, want)
+			}
+			if log.String() != "" {
+				t.Errorf("EnsureLinger(%q) unexpected log output: %q", raw, log.String())
+			}
+			assertNoSudoCall(t, run.calls)
+		}
+	})
+
+	t.Run("empty user", func(t *testing.T) {
+		run := &fakeRun{}
+		var log strings.Builder
+		if got := EnsureLinger(run.run, &log, ""); got != LingerUnknown {
+			t.Fatalf("EnsureLinger('') = %v, want LingerUnknown", got)
+		}
+		if len(run.calls) != 0 {
+			t.Errorf("empty user ran %v", run.calls)
+		}
+		if log.String() != "" {
+			t.Errorf("unexpected log output: %q", log.String())
 		}
 	})
 }
