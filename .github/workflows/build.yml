@@ -395,7 +395,13 @@ jobs:
           cache: true
       - name: flutter pub get
         run: flutter pub get
+      - name: flutter pub get (packages/vt)
+        working-directory: flutter/packages/vt
+        run: flutter pub get
       - name: flutter analyze
+        run: flutter analyze --no-fatal-infos
+      - name: flutter analyze (packages/vt)
+        working-directory: flutter/packages/vt
         run: flutter analyze --no-fatal-infos
       - name: build libtunn & check Dart DL ABI
         working-directory: .
@@ -428,6 +434,9 @@ jobs:
           TUNN_DIAL_LIB: ${{ github.workspace }}/bin/libtunn.so
           TUNN_DIAL_SELFTEST_LIB: ${{ github.workspace }}/bin/libtunn_selftest.so
           TUNN_REQUIRE_NATIVE_LIB: '1'
+        run: flutter test --no-pub --concurrency=$(nproc)
+      - name: flutter test (packages/vt)
+        working-directory: flutter/packages/vt
         run: flutter test --no-pub --concurrency=$(nproc)
       - name: pigeon generated-code drift check
         working-directory: .
