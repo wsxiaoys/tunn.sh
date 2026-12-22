@@ -409,7 +409,8 @@ void main() {
 
       expect(fakeSession.selectedTabs, contains('pane-2'));
       expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
-      expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
+      // Keyboard bar defaults OFF on phones; once unblocked it hides again.
+      expect(find.byKey(keyboardBarToggleKey), findsNothing);
     },
   );
 

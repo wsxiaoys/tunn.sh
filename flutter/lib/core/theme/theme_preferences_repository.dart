@@ -22,7 +22,7 @@ class ThemePreferences {
     this.terminalMouseInput = true,
     this.terminalAutoResize = false,
     this.terminalInputLineMode = false,
-    this.terminalShowKeyboardBar = true,
+    this.terminalShowKeyboardBar = false,
     this.terminalShowKeyboardBarExplicit = true,
     this.terminalEnterSequence = TerminalEnterSequence.cr,
     this.terminalLastHarness = '',
@@ -40,8 +40,7 @@ class ThemePreferences {
   final bool terminalShowKeyboardBar;
 
   /// Whether [terminalShowKeyboardBar] is a user-saved preference rather than
-  /// a form-factor default. Defaults stay responsive to the current iPad/phone
-  /// window until the user explicitly changes the keyboard-bar switch.
+  /// the product default (off everywhere until explicitly enabled).
   final bool terminalShowKeyboardBarExplicit;
   final TerminalEnterSequence terminalEnterSequence;
   final String terminalLastHarness;
@@ -73,11 +72,9 @@ class ThemePreferencesRepository {
 
   final KvStore _storage;
 
-  /// Loads persisted preferences. iPhones and other mobile platforms keep the
-  /// on-screen keyboard bar on, while iPad tablets default it off (the iPad
-  /// can use the header keyboard icon as a quick toggle). Explicitly saved
-  /// values always win.
-  Future<ThemePreferences> load({bool isTablet = false}) async {
+  /// Loads persisted preferences. The virtual keyboard bar defaults off on
+  /// every platform; explicitly saved values always win.
+  Future<ThemePreferences> load() async {
     final rawMode = await _storage.read(_themeModeKey);
     final rawPalette = await _storage.read(_paletteKey);
     final rawTerminalFont = await _storage.read(_terminalFontKey);
@@ -145,11 +142,7 @@ class ThemePreferencesRepository {
       terminalInputLineMode: rawTerminalInputLineMode == 'true',
       terminalShowKeyboardBar: rawTerminalShowKeyboardBar != null
           ? rawTerminalShowKeyboardBar == 'true'
-          : legacyTerminalShowKeyboardBar == 'false'
-          ? false
-          : legacyTerminalShowKeyboardBar == 'true' && !isTablet
-          ? true
-          : !isTablet,
+          : false,
       terminalShowKeyboardBarExplicit: terminalShowKeyboardBarExplicit,
       terminalEnterSequence: TerminalEnterSequence.values.firstWhere(
         (sequence) => sequence.name == rawTerminalEnterSequence,

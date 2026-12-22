@@ -17,7 +17,7 @@ void main() {
     });
 
     test(
-      'follows iPad/phone size changes until the keyboard bar is explicitly saved',
+      'defaults the keyboard bar off on phone and iPad and preserves explicit choices across window sizes',
       () async {
         final storage = MemoryKvStore();
         final repository = ThemePreferencesRepository(storage);
@@ -27,38 +27,38 @@ void main() {
         );
         await controller.load();
 
-        // Phone-width launch: mobile default is keyboard bar ON.
-        expect(controller.terminalShowKeyboardBar, isTrue);
-
-        // Expanding into an iPad window switches the unsaved default to OFF.
+        // Product default is OFF on phone and iPad.
+        expect(controller.terminalShowKeyboardBar, isFalse);
         controller.updateWindowSize(const Size(1194, 834));
         expect(controller.terminalShowKeyboardBar, isFalse);
 
-        // Saving an unrelated preference must not freeze that default into v2.
+        // Saving an unrelated preference must not freeze the default into v2.
         await controller.setPalette(AppPalette.synthwave);
         expect(
           await storage.read('tunn.terminal_show_keyboard_bar.v2'),
           isNull,
         );
-        final reloadedOnTablet = await repository.load(isTablet: true);
-        expect(reloadedOnTablet.terminalShowKeyboardBar, isFalse);
-        expect(reloadedOnTablet.terminalShowKeyboardBarExplicit, isFalse);
+        final reloadedDefaults = await repository.load();
+        expect(reloadedDefaults.terminalShowKeyboardBar, isFalse);
+        expect(reloadedDefaults.terminalShowKeyboardBarExplicit, isFalse);
 
-        // Shrinking back to phone width flips the default back ON.
         controller.updateWindowSize(const Size(500, 800));
-        expect(controller.terminalShowKeyboardBar, isTrue);
-
-        // An explicit user preference wins and persists across size changes.
-        await controller.setTerminalShowKeyboardBar(false);
-        controller.updateWindowSize(const Size(1194, 834));
         expect(controller.terminalShowKeyboardBar, isFalse);
+
+        // An explicit ON preference persists across size changes.
+        await controller.setTerminalShowKeyboardBar(true);
+        controller.updateWindowSize(const Size(1194, 834));
+        expect(controller.terminalShowKeyboardBar, isTrue);
         expect(
           await storage.read('tunn.terminal_show_keyboard_bar.v2'),
-          'false',
+          'true',
         );
-        final saved = await repository.load(isTablet: false);
-        expect(saved.terminalShowKeyboardBar, isFalse);
+        final saved = await repository.load();
+        expect(saved.terminalShowKeyboardBar, isTrue);
         expect(saved.terminalShowKeyboardBarExplicit, isTrue);
+
+        controller.updateWindowSize(const Size(500, 800));
+        expect(controller.terminalShowKeyboardBar, isTrue);
       },
     );
   });
