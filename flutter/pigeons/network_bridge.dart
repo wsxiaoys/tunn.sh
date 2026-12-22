@@ -22,7 +22,6 @@ enum BridgeNetworkPathStatus {
 class BridgeNetworkPathSnapshot {
   const BridgeNetworkPathSnapshot({
     required this.status,
-    required this.isInitial,
     this.networkHandle,
     this.primaryInterface,
     this.interfaces = const <String>[],
@@ -32,10 +31,10 @@ class BridgeNetworkPathSnapshot {
     this.capabilities = const <String>[],
     this.isExpensive,
     this.isConstrained,
+    this.interfacesSnapshot,
   });
 
   final BridgeNetworkPathStatus status;
-  final bool isInitial;
   final int? networkHandle;
   final String? primaryInterface;
   final List<String> interfaces;
@@ -45,6 +44,7 @@ class BridgeNetworkPathSnapshot {
   final List<String> capabilities;
   final bool? isExpensive;
   final bool? isConstrained;
+  final BridgeNetworkInterfacesSnapshot? interfacesSnapshot;
 }
 
 class BridgeNetworkInterface {

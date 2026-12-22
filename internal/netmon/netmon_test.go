@@ -1005,3 +1005,136 @@ func TestWatcherTrailingEdgeDebounceBoundedByMaxWait(t *testing.T) {
 		}
 	})
 }
+
+// TestWatcherDeliverLatestPreservesWake verifies that a slow subscriber (and
+// Changes()) receives the latest fingerprint rather than a stale buffered
+// event, and preserves ReasonWake when a subsequent ReasonIface arrives before
+// the unread ReasonWake was consumed.
+func TestWatcherDeliverLatestPreservesWake(t *testing.T) {
+	t.Parallel()
+	w := newWatcher(Config{Interval: time.Hour}, nil, func() string { return "" })
+	subCh, unsub := w.Subscribe()
+	defer unsub()
+
+	// Case 1: consecutive ReasonIface events keep the latest fingerprint.
+	w.emit(Change{Reason: ReasonIface, Fingerprint: "fp-1"})
+	w.emit(Change{Reason: ReasonIface, Fingerprint: "fp-2"})
+	w.emit(Change{Reason: ReasonIface, Fingerprint: "fp-3"})
+
+	for name, ch := range map[string]<-chan Change{"Changes": w.Changes(), "Subscribe": subCh} {
+		select {
+		case got := <-ch:
+			if got.Reason != ReasonIface || got.Fingerprint != "fp-3" {
+				t.Fatalf("%s got %+v, want ReasonIface/fp-3", name, got)
+			}
+		default:
+			t.Fatalf("%s had no buffered event", name)
+		}
+	}
+
+	// Case 2: unread ReasonWake followed by ReasonIface preserves ReasonWake
+	// while updating to the latest fingerprint.
+	w.emit(Change{Reason: ReasonWake, Fingerprint: "fp-wake"})
+	w.emit(Change{Reason: ReasonIface, Fingerprint: "fp-after-wake"})
+
+	for name, ch := range map[string]<-chan Change{"Changes": w.Changes(), "Subscribe": subCh} {
+		select {
+		case got := <-ch:
+			if got.Reason != ReasonWake || got.Fingerprint != "fp-after-wake" {
+				t.Fatalf("%s got %+v, want ReasonWake/fp-after-wake", name, got)
+			}
+		default:
+			t.Fatalf("%s had no buffered event", name)
+		}
+	}
+}
+
+// TestWatcherClosedOSEventsFallsBackToPolling verifies that if the OS monitor
+// closes its event channel, loop disables osEvents (no busy-spin) and falls
+// back to the poll ticker.
+func TestWatcherClosedOSEventsFallsBackToPolling(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		clk := &stepClock{step: int64(50 * time.Millisecond)}
+		var snap atomic.Value
+		snap.Store("before")
+		var snapCalls atomic.Int32
+
+		mon := newFakeOSMon()
+		w := newWatcher(Config{Interval: 50 * time.Millisecond}, clk.now, func() string {
+			snapCalls.Add(1)
+			return snap.Load().(string)
+		})
+		w.osMonFn = func() (osMonitor, error) { return mon, nil }
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		w.Start(ctx)
+		defer w.Stop()
+		synctest.Wait()
+
+		// Close osEvents channel; loop must nil it out instead of busy-spinning.
+		close(mon.ch)
+		synctest.Wait()
+
+		// Advance 25ms (< 50ms poll interval): no extra snapCalls should occur.
+		callsAfterClose := snapCalls.Load()
+		time.Sleep(25 * time.Millisecond)
+		synctest.Wait()
+		if got := snapCalls.Load(); got != callsAfterClose {
+			t.Fatalf("closed osEvents triggered extra polls: got %d, want %d", got, callsAfterClose)
+		}
+
+		// Polling fallback still detects interface changes on the next tick.
+		snap.Store("after")
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+
+		select {
+		case c := <-w.Changes():
+			if c.Reason != ReasonIface || c.Fingerprint != "after" {
+				t.Fatalf("got %+v, want ReasonIface/after", c)
+			}
+		default:
+			t.Fatal("expected polling fallback to emit ReasonIface after osEvents closed")
+		}
+	})
+}
+
+// TestFingerprintWithRouteOrderIndependent verifies that fingerprintWithRoute
+// produces identical output regardless of the input address slice order.
+func TestFingerprintWithRouteOrderIndependent(t *testing.T) {
+	t.Parallel()
+	route := netiface.DefaultRoute{
+		Iface4:   "en0",
+		Gateway4: netip.MustParseAddr("192.168.1.1"),
+		Iface6:   "en0",
+		Gateway6: netip.MustParseAddr("fe80::1"),
+	}
+	a := netiface.Addr{
+		Iface:  "en0",
+		IP:     netip.MustParseAddr("192.168.1.5"),
+		Prefix: netip.MustParsePrefix("192.168.1.0/24"),
+	}
+	b := netiface.Addr{
+		Iface:  "en0",
+		IP:     netip.MustParseAddr("2001:db8:1::aaaa"),
+		Prefix: netip.MustParsePrefix("2001:db8:1::/64"),
+	}
+	c := netiface.Addr{
+		Iface:  "utun3",
+		IP:     netip.MustParseAddr("100.64.0.5"),
+		Prefix: netip.MustParsePrefix("100.64.0.0/10"),
+	}
+
+	fp1 := fingerprintWithRoute([]netiface.Addr{a, b, c}, route)
+	fp2 := fingerprintWithRoute([]netiface.Addr{c, a, b}, route)
+	fp3 := fingerprintWithRoute([]netiface.Addr{b, c, a}, route)
+
+	if fp1 == "" {
+		t.Fatal("expected non-empty fingerprint")
+	}
+	if fp1 != fp2 || fp1 != fp3 {
+		t.Fatalf("fingerprintWithRoute depended on input order:\n  1: %q\n  2: %q\n  3: %q", fp1, fp2, fp3)
+	}
+}

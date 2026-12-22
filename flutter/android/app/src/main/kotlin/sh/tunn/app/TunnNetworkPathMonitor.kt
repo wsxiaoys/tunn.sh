@@ -10,45 +10,42 @@ import android.os.Looper
 import io.flutter.embedding.engine.FlutterEngine
 
 /**
+ * Handle returned by [NetworkPathScheduler.schedule] to cancel a pending task.
+ */
+fun interface NetworkPathCancellable {
+    fun cancel()
+}
+
+/**
  * Abstraction over Android's main-thread [Handler] so [NetworkPathTracker]
- * debounce behavior can be unit-tested deterministically on the JVM.
+ * bounded coalescing behavior can be unit-tested deterministically on the JVM.
  */
 interface NetworkPathScheduler {
-    fun schedule(delayMs: Long, task: Runnable)
-    fun cancelAll()
+    fun schedule(delayMs: Long, task: Runnable): NetworkPathCancellable
 }
 
 private class MainHandlerScheduler(
     private val handler: Handler = Handler(Looper.getMainLooper()),
 ) : NetworkPathScheduler {
-    private var pending: Runnable? = null
-
-    @Synchronized
-    override fun schedule(delayMs: Long, task: Runnable) {
-        pending?.let { handler.removeCallbacks(it) }
-        pending = task
+    override fun schedule(delayMs: Long, task: Runnable): NetworkPathCancellable {
         handler.postDelayed(task, delayMs)
-    }
-
-    @Synchronized
-    override fun cancelAll() {
-        pending?.let { handler.removeCallbacks(it) }
-        pending = null
+        return NetworkPathCancellable { handler.removeCallbacks(task) }
     }
 }
 
 /**
- * Pure state machine that coalesces Android's default-network callback burst
- * (`onAvailable` + `onCapabilitiesChanged` + `onLinkPropertiesChanged`) with a
- * 75 ms debounce and emits raw [BridgeNetworkPathSnapshot] values.
+ * Pure bounded trailing-edge burst coalescer for Android's default-network
+ * callback burst (`onAvailable` + `onCapabilitiesChanged` +
+ * `onLinkPropertiesChanged`).
  *
- * The first settled snapshot (or initial offline state) is emitted with
- * `isInitial = true` so Dart seeds its canonical baseline without triggering a
- * rebind; subsequent changes and `onLost` transitions are emitted with
- * `isInitial = false` only when raw snapshot fields change.
+ * Each callback resets the trailing quiet window ([debounceMs]) while keeping
+ * a bounded [maxWaitMs] cap from the first callback in the burst so continuous
+ * callback storms can never starve emission. Baseline seeding and deduplication
+ * live solely in Dart (`NativeNetworkConnectivity`).
  */
 class NetworkPathTracker(
     private val debounceMs: Long = DEFAULT_DEBOUNCE_MS,
+    private val maxWaitMs: Long = DEFAULT_MAX_WAIT_MS,
     private val scheduler: NetworkPathScheduler,
     private val onEmit: (BridgeNetworkPathSnapshot) -> Unit,
 ) {
@@ -59,8 +56,11 @@ class NetworkPathTracker(
     private var capabilities: List<String> = emptyList()
     private var available: Boolean = false
 
-    private var initialized: Boolean = false
-    private var lastSnapshot: BridgeNetworkPathSnapshot? = null
+    private var lastEmitted: BridgeNetworkPathSnapshot? = null
+    private var debounceTask: NetworkPathCancellable? = null
+    private var maxWaitTask: NetworkPathCancellable? = null
+    private var burstSeq: Long = 0L
+    private var debounceSeq: Long = 0L
 
     @Synchronized
     fun onAvailable(networkHandle: Long) {
@@ -109,17 +109,10 @@ class NetworkPathTracker(
             linkAddresses = emptyList()
             routes = emptyList()
             capabilities = emptyList()
-            scheduler.cancelAll()
-            if (!initialized) {
-                return@synchronized null
-            }
-            val lost = lostSnapshot(isInitial = false)
-            if (lastSnapshot != lost) {
-                lastSnapshot = lost
-                lost
-            } else {
-                null
-            }
+            cancelTimersLocked()
+            val lost = lostSnapshot()
+            lastEmitted = lost
+            lost
         }
         if (toEmit != null) {
             onEmit(toEmit)
@@ -128,12 +121,12 @@ class NetworkPathTracker(
 
     fun markInitiallyOffline() {
         val toEmit: BridgeNetworkPathSnapshot? = synchronized(this) {
-            if (initialized) {
+            if (currentHandle != null || lastEmitted != null) {
                 return@synchronized null
             }
-            initialized = true
-            lastSnapshot = lostSnapshot(isInitial = false)
-            lostSnapshot(isInitial = true)
+            val lost = lostSnapshot()
+            lastEmitted = lost
+            lost
         }
         if (toEmit != null) {
             onEmit(toEmit)
@@ -141,20 +134,18 @@ class NetworkPathTracker(
     }
 
     @Synchronized
-    fun currentBaselineSnapshot(): BridgeNetworkPathSnapshot? =
-        lastSnapshot?.copy(isInitial = true)
+    fun currentSnapshot(): BridgeNetworkPathSnapshot? = lastEmitted
 
     @Synchronized
     fun reset() {
-        scheduler.cancelAll()
+        cancelTimersLocked()
         currentHandle = null
         interfaceName = ""
         linkAddresses = emptyList()
         routes = emptyList()
         capabilities = emptyList()
         available = false
-        initialized = false
-        lastSnapshot = null
+        lastEmitted = null
     }
 
     private fun resetCurrentNetworkLocked(networkHandle: Long) {
@@ -165,53 +156,87 @@ class NetworkPathTracker(
         capabilities = emptyList()
     }
 
-    private fun scheduleSettleLocked() {
-        scheduler.schedule(debounceMs, Runnable { settle() })
+    private fun cancelTimersLocked() {
+        burstSeq++
+        debounceSeq++
+        debounceTask?.cancel()
+        debounceTask = null
+        maxWaitTask?.cancel()
+        maxWaitTask = null
     }
 
-    private fun settle() {
+    private fun scheduleSettleLocked() {
+        val effectiveMaxWait = maxOf(debounceMs, maxWaitMs)
+        if (maxWaitTask == null) {
+            burstSeq++
+            debounceSeq++
+            val bSeq = burstSeq
+            val dSeq = debounceSeq
+            debounceTask = scheduler.schedule(debounceMs, Runnable { settleDebounce(bSeq, dSeq) })
+            maxWaitTask = scheduler.schedule(effectiveMaxWait, Runnable { settleMaxWait(bSeq) })
+        } else {
+            debounceSeq++
+            val bSeq = burstSeq
+            val dSeq = debounceSeq
+            debounceTask?.cancel()
+            debounceTask = scheduler.schedule(debounceMs, Runnable { settleDebounce(bSeq, dSeq) })
+        }
+    }
+
+    private fun settleDebounce(expectedBurstSeq: Long, expectedDebounceSeq: Long) {
         val toEmit: BridgeNetworkPathSnapshot? = synchronized(this) {
-            val handle = currentHandle
-            if (!available || handle == null) {
+            if (burstSeq != expectedBurstSeq || debounceSeq != expectedDebounceSeq) {
                 return@synchronized null
             }
-            val normalized = BridgeNetworkPathSnapshot(
-                status = BridgeNetworkPathStatus.SATISFIED,
-                isInitial = false,
-                networkHandle = handle,
-                primaryInterface = null,
-                interfaces = if (interfaceName.isEmpty()) emptyList() else listOf(interfaceName),
-                gateways = emptyList(),
-                linkAddresses = linkAddresses,
-                routes = routes,
-                capabilities = capabilities,
-                isExpensive = null,
-                isConstrained = null,
-            )
-            if (!initialized) {
-                initialized = true
-                lastSnapshot = normalized
-                return@synchronized normalized.copy(isInitial = true)
-            }
-            if (normalized != lastSnapshot) {
-                lastSnapshot = normalized
-                normalized
-            } else {
-                null
-            }
+            settleLocked()
         }
         if (toEmit != null) {
             onEmit(toEmit)
         }
     }
 
+    private fun settleMaxWait(expectedBurstSeq: Long) {
+        val toEmit: BridgeNetworkPathSnapshot? = synchronized(this) {
+            if (burstSeq != expectedBurstSeq) {
+                return@synchronized null
+            }
+            settleLocked()
+        }
+        if (toEmit != null) {
+            onEmit(toEmit)
+        }
+    }
+
+    private fun settleLocked(): BridgeNetworkPathSnapshot? {
+        cancelTimersLocked()
+        val handle = currentHandle
+        if (!available || handle == null) {
+            return null
+        }
+        val snapshot = BridgeNetworkPathSnapshot(
+            status = BridgeNetworkPathStatus.SATISFIED,
+            networkHandle = handle,
+            primaryInterface = null,
+            interfaces = if (interfaceName.isEmpty()) emptyList() else listOf(interfaceName),
+            gateways = emptyList(),
+            linkAddresses = linkAddresses,
+            routes = routes,
+            capabilities = capabilities,
+            isExpensive = null,
+            isConstrained = null,
+            interfacesSnapshot = null,
+        )
+        lastEmitted = snapshot
+        return snapshot
+    }
+
     companion object {
         const val DEFAULT_DEBOUNCE_MS = 75L
+        const val DEFAULT_MAX_WAIT_MS = 250L
 
-        fun lostSnapshot(isInitial: Boolean): BridgeNetworkPathSnapshot =
+        fun lostSnapshot(): BridgeNetworkPathSnapshot =
             BridgeNetworkPathSnapshot(
                 status = BridgeNetworkPathStatus.LOST,
-                isInitial = isInitial,
                 networkHandle = null,
                 primaryInterface = null,
                 interfaces = emptyList(),
@@ -221,6 +246,7 @@ class NetworkPathTracker(
                 capabilities = emptyList(),
                 isExpensive = null,
                 isConstrained = null,
+                interfacesSnapshot = null,
             )
     }
 }
@@ -259,13 +285,15 @@ class TunnNetworkPathMonitor(context: Context) : NetworkPathEventsStreamHandler(
 
     private val tracker = NetworkPathTracker(
         debounceMs = NetworkPathTracker.DEFAULT_DEBOUNCE_MS,
+        maxWaitMs = NetworkPathTracker.DEFAULT_MAX_WAIT_MS,
         scheduler = scheduler,
         onEmit = { snapshot ->
+            val enriched = attachInterfacesSnapshot(snapshot)
             if (Looper.myLooper() == Looper.getMainLooper()) {
-                eventSink?.success(snapshot)
+                eventSink?.success(enriched)
             } else {
                 mainHandler.post {
-                    eventSink?.success(snapshot)
+                    eventSink?.success(enriched)
                 }
             }
         },
@@ -302,8 +330,15 @@ class TunnNetworkPathMonitor(context: Context) : NetworkPathEventsStreamHandler(
         val alreadyMonitoring = callback != null
         ensureMonitoring()
         if (alreadyMonitoring) {
-            tracker.currentBaselineSnapshot()?.let { sink.success(it) }
+            tracker.currentSnapshot()?.let { sink.success(attachInterfacesSnapshot(it)) }
         }
+    }
+
+    private fun attachInterfacesSnapshot(
+        snapshot: BridgeNetworkPathSnapshot,
+    ): BridgeNetworkPathSnapshot {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        return snapshot.copy(interfacesSnapshot = cm?.let { buildInterfacesSnapshot(it) })
     }
 
     override fun onCancel(p0: Any?) {
