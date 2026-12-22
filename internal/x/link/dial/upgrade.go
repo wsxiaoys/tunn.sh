@@ -386,7 +386,14 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 				if !haveLive {
 					liveRTT = curRTT
 				}
-				hasLoss := dw.handshakeLost > 0 || (qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore)
+				var packetsLost uint64
+				if qconn != nil {
+					packetsLost = qconn.ConnectionStats().PacketsLost
+				}
+				hasLoss := dw.handshakeLost > 0 || (qconn != nil && packetsLost > lostBefore)
+				if r.onCarryoverAccept != nil {
+					r.onCarryoverAccept(reattachRTT, liveRTT, hasLoss, packetsLost, lostBefore)
+				}
 				if !r.pathCtrl.canCarryoverTo(pathSnapshot{
 					Tier:    tierForKind(dw.kind),
 					Kind:    dw.kind,

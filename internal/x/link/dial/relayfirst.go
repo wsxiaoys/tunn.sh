@@ -343,6 +343,7 @@ func (r *runner) deliverDirectWinner(ctx context.Context, first *winner, run *ra
 	// Do not burn carrySent on a direct-wan candidate that already suffered
 	// handshake packet loss: a clean sibling track under dt may still finish.
 	if first.handshakeLost > 0 {
+		r.dbg("carryover: dropped %s winner (handshakeLost=%d)", first.kind, first.handshakeLost)
 		first.close()
 		return false
 	}

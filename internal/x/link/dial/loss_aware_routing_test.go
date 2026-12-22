@@ -22,13 +22,17 @@ import (
 // tests without flakiness.
 type dropPacketConn struct {
 	net.PacketConn
-	dropFn func(seq int64, dst net.Addr) bool
-	seq    atomic.Int64
+	dropFn    func(seq int64, dst net.Addr) bool
+	dropPktFn func(seq int64, p []byte, dst net.Addr) bool
+	seq       atomic.Int64
 }
 
 func (d *dropPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	n := d.seq.Add(1)
 	if d.dropFn != nil && d.dropFn(n, addr) {
+		return len(p), nil
+	}
+	if d.dropPktFn != nil && d.dropPktFn(n, p, addr) {
 		return len(p), nil
 	}
 	return d.PacketConn.WriteTo(p, addr)
@@ -637,7 +641,10 @@ func TestCarryoverSwapRejectsLossyDirectWAN(t *testing.T) {
 
 	t.Run("ReattachLossRejected", func(t *testing.T) {
 		t.Parallel()
-		cl, mgr := loopbackResumeClient(t)
+		// Use a delayed relay client (liveRTT ~240ms) so the direct-wan
+		// candidate's RTT easily passes hysteresis and DirectDegradeHardRTT;
+		// rejection can only come from PacketsLost > lostBefore.
+		cl, mgr := loopbackResumeClientDelayed(t, 120*time.Millisecond)
 		key := testHostKey(t)
 		node := startTestNode(t, key, "", func(c net.Conn) {
 			if err := mgr.Serve(c); err != nil {
@@ -645,19 +652,36 @@ func TestCarryoverSwapRejectsLossyDirectWAN(t *testing.T) {
 			}
 		})
 
-		// Complete a clean QUIC handshake first (handshakeLost == 0), then drop
-		// the first 2 outgoing UDP packets during SwapTransportIf's reattach
-		// exchange so QUIC declares PacketsLost > lostBefore.
+		// Complete a clean QUIC handshake first (handshakeLost == 0). On the
+		// first stream Write (probeRTT's PING inside SwapTransportIf), send 6
+		// 1000-byte chunks on an auxiliary unidirectional stream so each chunk
+		// occupies its own 1-RTT packet: drop the first 3 (P1..P3) and deliver
+		// the next 3 (P4..P6). Receiving ACK(P4..P6) satisfies RFC 9002's
+		// kPacketThreshold=3 in detectLostPackets (unlike PTO QueueProbePacket,
+		// which calls DeclareLost without incrementing PacketsLost) and forces
+		// PacketsLost > lostBefore before probeRTT's PING/PONG completes.
 		var dropReattach atomic.Bool
+		var dropAttempts atomic.Int32
 		var dropped atomic.Int32
+		var droppedLens [3]atomic.Int32
+		var armOnce sync.Once
+		var injErr error
 		rawPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		dpc := &dropPacketConn{
 			PacketConn: rawPC,
-			dropFn: func(_ int64, _ net.Addr) bool {
-				return dropReattach.Load() && dropped.Add(1) <= 2
+			dropPktFn: func(_ int64, p []byte, _ net.Addr) bool {
+				if dropReattach.Load() {
+					idx := dropAttempts.Add(1)
+					if idx <= 3 {
+						droppedLens[idx-1].Store(int32(len(p)))
+						dropped.Add(1)
+						return true
+					}
+				}
+				return false
 			},
 		}
 		qtr := &quic.Transport{Conn: dpc}
@@ -677,14 +701,67 @@ func TestCarryoverSwapRejectsLossyDirectWAN(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open stream: %v", err)
 		}
-		qp := &quicPipe{st: st, conn: qconn}
+		qp := &quicPipe{
+			st:   st,
+			conn: qconn,
+			onWrite: func() {
+				armOnce.Do(func() {
+					ust, uerr := qconn.OpenUniStream()
+					if uerr != nil {
+						injErr = uerr
+						return
+					}
+					dropReattach.Store(true)
+					chunk := make([]byte, 1000)
+					for range 6 {
+						if _, werr := ust.Write(chunk); werr != nil {
+							injErr = werr
+							return
+						}
+					}
+					_ = ust.Close()
+					// Wait for the peer's ACK of P4..P6 to be processed so
+					// detectLostPackets increments PacketsLost before PING/PONG
+					// completes and accept(probeRTT) runs.
+					deadline := time.Now().Add(2 * time.Second)
+					for qconn.ConnectionStats().PacketsLost == 0 {
+						if time.Now().After(deadline) {
+							injErr = errors.New("timed out waiting for PacketsLost > 0 after ACK(P4..P6)")
+							return
+						}
+						time.Sleep(time.Millisecond)
+					}
+				})
+			},
+		}
 		t.Cleanup(func() { _ = qp.Close() })
 
-		// Let post-handshake QUIC control frames (HANDSHAKE_DONE / tickets)
-		// settle before arming reattach loss so lostBefore is sampled cleanly.
-		time.Sleep(50 * time.Millisecond)
-		dropReattach.Store(true)
+		// Wait for post-handshake QUIC control frames (HANDSHAKE_DONE / tickets /
+		// delayed ACKs) to settle so they cannot consume the 3-packet drop budget
+		// once probeRTT arms dropReattach.
+		idleDeadline := time.Now().Add(2 * time.Second)
+		lastSeq := dpc.seq.Load()
+		idleSince := time.Now()
+		for time.Now().Before(idleDeadline) {
+			time.Sleep(10 * time.Millisecond)
+			if cur := dpc.seq.Load(); cur != lastSeq {
+				lastSeq = cur
+				idleSince = time.Now()
+				continue
+			}
+			if time.Since(idleSince) >= 50*time.Millisecond {
+				break
+			}
+		}
 
+		var (
+			acceptCalled   bool
+			gotCandRTT     time.Duration
+			gotLiveRTT     time.Duration
+			gotHasLoss     bool
+			gotPacketsLost uint64
+			gotLostBefore  uint64
+		)
 		r := &runner{
 			cfg: Config{
 				Log:                io.Discard,
@@ -692,6 +769,14 @@ func TestCarryoverSwapRejectsLossyDirectWAN(t *testing.T) {
 			},
 			upgradeKick: make(chan struct{}, 1),
 			degradeWake: make(chan struct{}, 1),
+			onCarryoverAccept: func(candRTT, liveRTT time.Duration, hasLoss bool, packetsLost, lostBefore uint64) {
+				acceptCalled = true
+				gotCandRTT = candRTT
+				gotLiveRTT = liveRTT
+				gotHasLoss = hasLoss
+				gotPacketsLost = packetsLost
+				gotLostBefore = lostBefore
+			},
 		}
 		r.setPathTier(pathRelay)
 		r.setRouteKind("relay")
@@ -709,8 +794,35 @@ func TestCarryoverSwapRejectsLossyDirectWAN(t *testing.T) {
 		defer cancel()
 		r.carryoverSwap(ctx, cl, carry)
 
+		if injErr != nil {
+			t.Fatalf("loss injection failed: %v", injErr)
+		}
+		if got := dropped.Load(); got != 3 {
+			t.Fatalf("loss injection did not fire as expected during probeRTT: dropped = %d, want 3", got)
+		}
+		if !acceptCalled {
+			t.Fatal("carryoverSwap never reached accept callback")
+		}
+		if gotPacketsLost <= gotLostBefore {
+			t.Fatalf("PacketsLost did not advance at accept: PacketsLost=%d lostBefore=%d (candRTT=%s liveRTT=%s)",
+				gotPacketsLost, gotLostBefore, gotCandRTT, gotLiveRTT)
+		}
+		if !gotHasLoss {
+			t.Fatalf("hasLoss = false at accept despite PacketsLost=%d > lostBefore=%d", gotPacketsLost, gotLostBefore)
+		}
+		if gotCandRTT >= DirectDegradeHardRTT || !r.pathCtrl.canCarryoverTo(pathSnapshot{
+			Tier:    pathDirect,
+			Kind:    "direct-wan",
+			RTT:     gotCandRTT,
+			LossDeg: false,
+		}, gotLiveRTT) {
+			t.Fatalf("RTT/hysteresis alone would reject candidate (candRTT=%s liveRTT=%s); rejection is masked by RTT",
+				gotCandRTT, gotLiveRTT)
+		}
 		if r.currentTier() != pathRelay {
-			t.Fatalf("tier = %v, want pathRelay (carryover with reattach packet loss must be rejected)", r.currentTier())
+			st := qconn.ConnectionStats()
+			t.Fatalf("tier = %v, want pathRelay (carryover with reattach packet loss must be rejected); dropped=%d lens=[%d %d %d] PacketsSent=%d PacketsLost=%d",
+				r.currentTier(), dropped.Load(), droppedLens[0].Load(), droppedLens[1].Load(), droppedLens[2].Load(), st.PacketsSent, st.PacketsLost)
 		}
 	})
 }
