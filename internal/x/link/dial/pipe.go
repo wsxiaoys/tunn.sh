@@ -354,9 +354,10 @@ func (resumeAddr) String() string  { return "tunn" }
 // attempted 0-RTT resumption, in which case every operation goes through the
 // link so a server-side rejection recovers transparently (see earlylink.go).
 type quicPipe struct {
-	st    *quic.Stream
-	conn  *quic.Conn
-	early *earlyLink
+	st      *quic.Stream
+	conn    *quic.Conn
+	early   *earlyLink
+	onWrite func() // test-only hook invoked before writing to the stream
 }
 
 func (p *quicPipe) Read(b []byte) (int, error) {
@@ -379,6 +380,9 @@ func (p *quicPipe) Read(b []byte) (int, error) {
 }
 
 func (p *quicPipe) Write(b []byte) (int, error) {
+	if p.onWrite != nil {
+		p.onWrite()
+	}
 	if p.early != nil {
 		return p.early.write(b)
 	}

@@ -1072,144 +1072,161 @@ func startNatlabEarlySim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byt
 func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
 	t.Parallel()
 
-	w := natlab.New(51)
-	primary, secondary := natStunServers(w)
+	synctest.Test(t, func(t *testing.T) {
+		w := natlab.New(51)
+		primary, secondary := natStunServers(w)
 
-	key := testHostKey(t)
-	hostKeyLine := authKeyLine(t, key)
+		key := testHostKey(t)
+		hostKeyLine := authKeyLine(t, key)
 
-	callerEP := w.Add("caller", natlab.Cone)
-	nodeEP := w.Add("node", natlab.Cone)
-	defer callerEP.Close()
-	defer nodeEP.Close()
+		callerEP := w.Add("caller", natlab.Cone)
+		nodeEP := w.Add("node", natlab.Cone)
+		defer callerEP.Close()
+		defer nodeEP.Close()
 
-	// Give the virtual WAN a small 5ms one-way latency (10ms RTT): slow enough
-	// that the synchronous 0ms relay always wins the initial connect, while
-	// leaving wide headroom under DirectRTTMargin (50ms) for acceptUpgrade even
-	// under -race.
-	wanImp := natlab.Impairment{Latency: 5 * time.Millisecond}
-	callerEP.SetImpairment(wanImp)
-	nodeEP.SetImpairment(wanImp)
+		// Give the virtual WAN a small 5ms one-way latency (10ms RTT): slow enough
+		// that the synchronous 0ms relay always wins the initial connect, while
+		// leaving wide headroom under DirectRTTMargin (50ms) for acceptUpgrade even
+		// under -race.
+		wanImp := natlab.Impairment{Latency: 5 * time.Millisecond}
+		callerEP.SetImpairment(wanImp)
+		nodeEP.SetImpairment(wanImp)
 
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
+		mgr := resume.NewManager(resume.ServerDefaults())
+		defer mgr.Close()
+		echoAndOwn(mgr, "")
 
-	callerCand := natAddr(callerEP.PublicAddr())
-	_ = startSim(t, key, "", nodeEP, []*net.UDPAddr{callerCand}, func(c net.Conn) {
-		_ = mgr.Serve(softClose{c})
-	})
+		callerCand := natAddr(callerEP.PublicAddr())
+		_ = startSim(t, key, "", nodeEP, []*net.UDPAddr{callerCand}, func(c net.Conn) {
+			_ = mgr.Serve(softClose{c})
+		})
 
-	var (
-		rtMu        sync.Mutex
-		routes      []string
-		gotDirectCh = make(chan struct{}, 1)
-		stunSeen    atomic.Bool
-	)
+		var (
+			rtMu        sync.Mutex
+			routes      []string
+			gotDirectCh = make(chan struct{}, 1)
+			stunSeen    atomic.Bool
+			logBuf      bufWriter
+		)
 
-	tr := newNatlabRelayTransport(
-		func(req link.PunchReq) (link.PunchResp, error) {
-			for _, c := range req.Candidates {
-				if c.Type == "srflx" {
-					stunSeen.Store(true)
-				}
-			}
-			return link.PunchResp{
-				OK:         true,
-				HostKey:    hostKeyLine,
-				Resume:     true,
-				Candidates: []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
-			}, nil
-		},
-		nil,
-		nil,
-	)
-
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- runDialSplice(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			StunPrimary:        primary,
-			StunSecondary:      secondary,
-			DisablePeerRelay:   true,
-			HeadStart:          50 * time.Millisecond,
-			WanWindow:          3 * time.Second,
-			CarryoverTimeout:   5 * time.Second,
-			CarryoverSwapDelay: 150 * time.Millisecond, // let initial relay echo complete before carryover swap
-			UpgradeDelay:       30 * time.Second,       // ensure upgrade comes from carryoverSwap, not upgradeLoop
-			RelayTransport:     tr,
-			Log:                io.Discard,
-			OnRoute: func(rt link.Route) {
-				rtMu.Lock()
-				routes = append(routes, rt.Kind)
-				rtMu.Unlock()
-				if rt.Kind == "direct-wan" {
-					select {
-					case gotDirectCh <- struct{}{}:
-					default:
+		tr := newNatlabRelayTransport(
+			func(req link.PunchReq) (link.PunchResp, error) {
+				for _, c := range req.Candidates {
+					if c.Type == "srflx" {
+						stunSeen.Store(true)
 					}
 				}
+				return link.PunchResp{
+					OK:         true,
+					HostKey:    hostKeyLine,
+					Resume:     true,
+					Candidates: []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+				}, nil
 			},
-			newSocket: func() (net.PacketConn, error) { return callerEP, nil },
-			startRelayFn: func(_ context.Context, ch chan<- *winner) {
-				c, srv := net.Pipe()
-				go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
-				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
-			},
-		}, pr, out)
-	}()
+			nil,
+			nil,
+		)
 
-	// Phase 1: initial traffic flows over the relay.
-	if _, err := pw.Write([]byte("before-carryover\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("before-carryover\n"), 10*time.Second) {
-		t.Fatalf("no echo on initial relay path; got %q", out.String())
-	}
-	if !stunSeen.Load() {
-		t.Fatal("caller did not advertise a dual-STUN srflx candidate in PunchReq")
-	}
-	rtMu.Lock()
-	firstKind := ""
-	if len(routes) > 0 {
-		firstKind = routes[0]
-	}
-	rtMu.Unlock()
-	if firstKind != "relay" {
-		t.Fatalf("initial route = %q, want %q", firstKind, "relay")
-	}
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		out := &bufWriter{}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- runDialSplice(ctx, Config{
+				Relay: "relay", Target: "gpu.tunn", Port: "22",
+				StunPrimary:        primary,
+				StunSecondary:      secondary,
+				DisablePeerRelay:   true,
+				Debug:              true,
+				HeadStart:          50 * time.Millisecond,
+				WanWindow:          3 * time.Second,
+				CarryoverTimeout:   5 * time.Second,
+				CarryoverSwapDelay: 150 * time.Millisecond, // let initial relay echo complete before carryover swap
+				UpgradeDelay:       30 * time.Second,       // ensure upgrade comes from carryoverSwap, not upgradeLoop
+				RelayTransport:     tr,
+				Log:                &logBuf,
+				OnRoute: func(rt link.Route) {
+					rtMu.Lock()
+					routes = append(routes, rt.Kind)
+					rtMu.Unlock()
+					if rt.Kind == "direct-wan" {
+						select {
+						case gotDirectCh <- struct{}{}:
+						default:
+						}
+					}
+				},
+				newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+				startRelayFn: func(_ context.Context, ch chan<- *winner) {
+					c, srv := net.Pipe()
+					go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
+					ch <- &winner{kind: "relay", rw: relayDuplex{c}}
+				},
+			}, pr, out)
+		}()
 
-	// Phase 2: Track B completes the Cone↔Cone punch inside CarryoverTimeout
-	// and carryoverSwap upgrades the live session to direct-wan.
-	select {
-	case <-gotDirectCh:
-	case <-time.After(10 * time.Second):
+		// Phase 1: initial traffic flows over the relay.
+		if _, err := pw.Write([]byte("before-carryover\n")); err != nil {
+			t.Fatal(err)
+		}
+		if !out.waitFor(len("before-carryover\n"), 10*time.Second) {
+			t.Fatalf("no echo on initial relay path; got %q", out.String())
+		}
+		if !stunSeen.Load() {
+			t.Fatal("caller did not advertise a dual-STUN srflx candidate in PunchReq")
+		}
 		rtMu.Lock()
-		seen := append([]string(nil), routes...)
+		firstKind := ""
+		if len(routes) > 0 {
+			firstKind = routes[0]
+		}
 		rtMu.Unlock()
-		t.Fatalf("carryoverSwap did not upgrade to direct-wan; routes seen: %v", seen)
-	}
+		if firstKind != "relay" {
+			t.Fatalf("initial route = %q, want %q", firstKind, "relay")
+		}
 
-	// Phase 3: traffic continues seamlessly on direct-wan with zero dropped bytes.
-	if _, err := pw.Write([]byte("after-carryover\n")); err != nil {
-		t.Fatal(err)
-	}
-	want := "before-carryover\nafter-carryover\n"
-	if !out.waitFor(len(want), 10*time.Second) {
-		t.Fatalf("no echo after carryover swap; got %q, want %q", out.String(), want)
-	}
-	if got := out.String(); got != want {
-		t.Fatalf("stream mismatch: got %q, want %q", got, want)
-	}
-	if n := mgr.SessionCount(); n != 1 {
-		t.Fatalf("node holds %d sessions, want 1", n)
-	}
-	cancel()
-	<-done
+		// Phase 2: Track B completes the Cone↔Cone punch inside CarryoverTimeout
+		// and carryoverSwap upgrades the live session to direct-wan.
+		dumpCarryoverDiag := func(reason string) string {
+			rtMu.Lock()
+			seen := append([]string(nil), routes...)
+			rtMu.Unlock()
+			relayCount := 0
+			for _, k := range seen {
+				if k == "relay" {
+					relayCount++
+				}
+			}
+			return fmt.Sprintf("%s; relay publications=%d, routes seen=%v\ndebug log:\n%s",
+				reason, relayCount, seen, logBuf.String())
+		}
+		select {
+		case <-gotDirectCh:
+		case err := <-done:
+			t.Fatal(dumpCarryoverDiag(fmt.Sprintf("runDialSplice exited before carryover upgrade: %v", err)))
+		case <-time.After(10 * time.Second):
+			t.Fatal(dumpCarryoverDiag("carryoverSwap did not upgrade to direct-wan within 10s"))
+		}
+
+		// Phase 3: traffic continues seamlessly on direct-wan with zero dropped bytes.
+		if _, err := pw.Write([]byte("after-carryover\n")); err != nil {
+			t.Fatal(err)
+		}
+		want := "before-carryover\nafter-carryover\n"
+		if !out.waitFor(len(want), 10*time.Second) {
+			t.Fatalf("no echo after carryover swap; got %q, want %q", out.String(), want)
+		}
+		if got := out.String(); got != want {
+			t.Fatalf("stream mismatch: got %q, want %q", got, want)
+		}
+		if n := mgr.SessionCount(); n != 1 {
+			t.Fatalf("node holds %d sessions, want 1", n)
+		}
+		cancel()
+		<-done
+	})
 }
 
 // TestNatlabAcceptUpgradeRejectsSlowDirect proves that upgradeLoop's speed
