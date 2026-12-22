@@ -212,7 +212,8 @@ func EnsureLinger(run Runner, log io.Writer, user string) LingerState {
 	}
 	if err := EnableLinger(run, user); err != nil {
 		if log != nil {
-			fmt.Fprintf(log, "tunn.sh: systemd linger is not enabled for %s and could not be enabled automatically (%v); the node stops when you log out and will not start at boot until you run: sudo loginctl enable-linger %s\n", user, err, user)
+			detail := strings.Join(strings.Fields(err.Error()), " ")
+			fmt.Fprintf(log, "tunn.sh: systemd linger is not enabled for %s and could not be enabled automatically (%s); the node stops when you log out and will not start at boot until you run: sudo loginctl enable-linger %s\n", user, detail, user)
 		}
 		return LingerDisabled
 	}

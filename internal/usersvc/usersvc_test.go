@@ -265,15 +265,19 @@ func TestPaths(t *testing.T) {
 // table (anything unlisted succeeds), so no test ever starts a real service
 // manager.
 type fakeRun struct {
-	calls []string
-	fail  map[string]error
-	out   map[string]string
+	calls   []string
+	fail    map[string]error
+	failOut map[string]string
+	out     map[string]string
 }
 
 func (f *fakeRun) run(name string, args ...string) ([]byte, error) {
 	cmd := strings.Join(append([]string{name}, args...), " ")
 	f.calls = append(f.calls, cmd)
 	if err := f.fail[cmd]; err != nil {
+		if s, ok := f.failOut[cmd]; ok {
+			return []byte(s), err
+		}
 		return []byte("fake: " + cmd), err
 	}
 	if s, ok := f.out[cmd]; ok {
@@ -1073,8 +1077,9 @@ func TestEnsureLinger(t *testing.T) {
 
 	t.Run("disabled and enable fails", func(t *testing.T) {
 		run := &fakeRun{
-			out:  map[string]string{probeCmd: "Linger=no\n"},
-			fail: map[string]error{enableCmd: os.ErrPermission},
+			out:     map[string]string{probeCmd: "Linger=no\n"},
+			fail:    map[string]error{enableCmd: os.ErrPermission},
+			failOut: map[string]string{enableCmd: "Failed to enable linger: Access denied\n"},
 		}
 		var log strings.Builder
 		got := EnsureLinger(run.run, &log, "testuser")
@@ -1085,14 +1090,17 @@ func TestEnsureLinger(t *testing.T) {
 			t.Errorf("calls = %v, want %v", run.calls, want)
 		}
 		out := log.String()
-		if n := strings.Count(out, "\n"); n != 1 {
-			t.Errorf("expected exactly one warning line, got %d lines: %q", n, out)
+		if n := strings.Count(out, "\n"); n != 1 || !strings.HasSuffix(out, "\n") || strings.Contains(out, "\r") {
+			t.Errorf("expected exactly one warning line, got %d newlines: %q", n, out)
 		}
-		if !strings.Contains(out, "sudo loginctl enable-linger testuser") {
-			t.Errorf("warning missing manual command: %q", out)
+		if n := strings.Count(out, "sudo loginctl enable-linger testuser"); n != 1 {
+			t.Errorf("warning should contain manual command once, got %d: %q", n, out)
 		}
 		if !strings.Contains(out, "stops when you log out and will not start at boot") {
 			t.Errorf("warning missing consequence: %q", out)
+		}
+		if !strings.Contains(out, "Failed to enable linger: Access denied") {
+			t.Errorf("warning missing sanitized error detail: %q", out)
 		}
 		assertNoSudoCall(t, run.calls)
 	})
