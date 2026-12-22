@@ -6,6 +6,7 @@
 package knownhosts
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	xknownhosts "golang.org/x/crypto/ssh/knownhosts"
@@ -69,9 +71,12 @@ func Ensure(path, target, port, hostKey string) error {
 	}
 	addr := net.JoinHostPort(host, portNum)
 
-	pub, _, opts, _, err := ssh.ParseAuthorizedKey([]byte(hostKey))
+	pub, _, opts, rest, err := ssh.ParseAuthorizedKey([]byte(hostKey))
 	if err != nil {
 		return fmt.Errorf("knownhosts: parse host key: %w", err)
+	}
+	if len(bytes.TrimSpace(rest)) > 0 {
+		return errors.New("knownhosts: trailing data in host key is not allowed")
 	}
 	if len(opts) > 0 {
 		return errors.New("knownhosts: host key options are not allowed")
@@ -154,9 +159,19 @@ func writeAtomic(path string, data []byte) error {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("knownhosts: chmod temp: %w", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("knownhosts: rename temp: %w", err)
+	// On Windows, concurrent ssh.exe readers open known_hosts without
+	// FILE_SHARE_DELETE, so MoveFileExW can briefly fail with sharing/access
+	// errors; retry briefly before giving up.
+	const renameAttempts = 10
+	var renameErr error
+	for attempt := range renameAttempts {
+		if attempt > 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if renameErr = os.Rename(tmp, path); renameErr == nil {
+			return nil
+		}
 	}
-	return nil
+	_ = os.Remove(tmp)
+	return fmt.Errorf("knownhosts: rename temp: %w", renameErr)
 }

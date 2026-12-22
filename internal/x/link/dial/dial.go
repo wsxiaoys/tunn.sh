@@ -336,6 +336,11 @@ type peer struct {
 	// token, when non-empty, overrides r.token for direct dials (used by
 	// off-relay mDNS LAN discovery to carry mdns.LANAuthToken(room)).
 	token string
+	// untrustedHostKey is true when hostPub was learned over an
+	// unauthenticated channel (such as LAN multicast mDNS) rather than
+	// relay-authenticated signaling; callers must never auto-pin such keys in
+	// known_hosts.
+	untrustedHostKey bool
 }
 
 // duplex is an internal alias for link.Duplex.

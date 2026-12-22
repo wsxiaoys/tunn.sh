@@ -98,7 +98,7 @@ func (r *runner) acquire(ctx context.Context) (*winner, <-chan *winner, error) {
 		r.token = p.token
 	}
 	if p.hostPub != nil {
-		if r.cfg.OnHostKey != nil {
+		if r.cfg.OnHostKey != nil && !p.untrustedHostKey {
 			if line := formatHostKey(p.hostPub); line != "" {
 				r.cfg.OnHostKey(line)
 			}
