@@ -37,6 +37,12 @@ func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 		typ, payload, err := readFrame(br)
 		if err != nil {
 			dropErr = fmt.Errorf("read: %w", err)
+			// If a live transport swap is in flight (s.frozen), defer detach
+			// and park durably until unfreeze or generation supersession so
+			// session.serve does not return and block Client.Run on swapMu
+			// while SwapTransportIf holds it across the REATTACH round trip.
+			s.detachWithReason(gen, dropErr)
+			s.waitWhileFrozen(gen)
 			return
 		}
 		s.mu.Lock()
@@ -111,6 +117,23 @@ func (s *session) parkLocked(gen uint64, backpressure bool) bool {
 		s.mu.Lock()
 	}
 	return !s.closed && s.gen == gen
+}
+
+// waitWhileFrozen parks the read loop durably on s.wake/s.done after a read
+// error occurred while frozen for a live transport swap, until unfreeze,
+// generation supersession, or session close.
+func (s *session) waitWhileFrozen(gen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.frozen && s.gen == gen && !s.closed && s.connected && !s.closeSent {
+		wake := s.wake
+		s.mu.Unlock()
+		select {
+		case <-wake:
+		case <-s.done:
+		}
+		s.mu.Lock()
+	}
 }
 
 // backpressured reports whether the incoming queue is at its cap, i.e. the read

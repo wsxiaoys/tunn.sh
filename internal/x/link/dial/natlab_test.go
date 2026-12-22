@@ -636,118 +636,130 @@ func TestDualStackIPv6STUNAndBidirectionalFirewallPunch(t *testing.T) {
 // for the background upgrade loop.
 func TestRelayFirstIPv6Carryover(t *testing.T) {
 	t.Parallel()
-	w := natlab.New(45)
-	key := testHostKey(t)
 
-	// 5ms one-way latency (10ms RTT): slow enough that the synchronous 0ms
-	// relay wins the initial race, while leaving wide headroom under
-	// DirectRTTMargin (50ms) so acceptUpgrade admits the carryover swap even
-	// under -race.
-	imp := natlab.Impairment{Latency: 5 * time.Millisecond}
-	callerEP := w.Add("caller-5g", natlab.Symmetric)
-	callerEP.EnableIPv6(false)
-	callerEP.SetImpairment(imp)
-	defer callerEP.Close()
+	synctest.Test(t, func(t *testing.T) {
+		w := natlab.New(45)
+		key := testHostKey(t)
 
-	nodeEP := w.Add("node-v6", natlab.Symmetric)
-	nodeV6 := nodeEP.EnableIPv6(false)
-	nodeEP.SetImpairment(imp)
-	defer nodeEP.Close()
+		// 5ms one-way latency (10ms RTT): slow enough that the synchronous 0ms
+		// relay wins the initial race, while leaving wide headroom under
+		// DirectRTTMargin (50ms) so acceptUpgrade admits the carryover swap even
+		// under -race.
+		imp := natlab.Impairment{Latency: 5 * time.Millisecond}
+		callerEP := w.Add("caller-5g", natlab.Symmetric)
+		callerEP.EnableIPv6(false)
+		callerEP.SetImpairment(imp)
+		defer callerEP.Close()
 
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
+		nodeEP := w.Add("node-v6", natlab.Symmetric)
+		nodeV6 := nodeEP.EnableIPv6(false)
+		nodeEP.SetImpairment(imp)
+		defer nodeEP.Close()
 
-	_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(softClose{c}) })
+		mgr := resume.NewManager(resume.ServerDefaults())
+		defer mgr.Close()
+		echoAndOwn(mgr, "")
 
-	var (
-		mu         sync.Mutex
-		routeKinds []string
-	)
-	carriedCh := make(chan struct{}, 1)
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- runDialSplice(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			StunPrimary: "off", DisablePeerRelay: true,
-			Log:                io.Discard,
-			HeadStart:          50 * time.Millisecond,
-			CarryoverTimeout:   3 * time.Second,
-			CarryoverSwapDelay: -1, // swap immediately once Ready + carry settles
-			UpgradeDelay:       30 * time.Second,
-			OnRoute: func(rt link.Route) {
-				mu.Lock()
-				routeKinds = append(routeKinds, rt.Kind)
-				mu.Unlock()
-				if rt.Kind == "direct-wan" {
-					select {
-					case carriedCh <- struct{}{}:
-					default:
+		_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(softClose{c}) })
+
+		var (
+			mu         sync.Mutex
+			routeKinds []string
+			logBuf     bufWriter
+		)
+		carriedCh := make(chan struct{}, 1)
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		out := &bufWriter{}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- runDialSplice(ctx, Config{
+				Relay: "relay", Target: "gpu.tunn", Port: "22",
+				StunPrimary: "off", DisablePeerRelay: true,
+				Debug:              true,
+				Log:                &logBuf,
+				HeadStart:          50 * time.Millisecond,
+				CarryoverTimeout:   3 * time.Second,
+				CarryoverSwapDelay: -1, // swap immediately once Ready + carry settles
+				UpgradeDelay:       30 * time.Second,
+				OnRoute: func(rt link.Route) {
+					mu.Lock()
+					routeKinds = append(routeKinds, rt.Kind)
+					mu.Unlock()
+					if rt.Kind == "direct-wan" {
+						select {
+						case carriedCh <- struct{}{}:
+						default:
+						}
 					}
-				}
-			},
-			newSocket:   func() (net.PacketConn, error) { return callerEP, nil },
-			hasPublicV6: func() bool { return true },
-			learnPeer: func(context.Context) (peer, error) {
-				return peer{
-					wan:     false, // IPv4 symmetric NAT disables IPv4 srflx punching
-					resume:  true,
-					hostPub: key.Public().(ed25519.PublicKey),
-					cands: []link.Candidate{
-						candOf("host", nodeEP.PrivateAddr()),
-						candOf("host", nodeV6),
-					},
-				}, nil
-			},
-			startRelayFn: func(_ context.Context, ch chan<- *winner) {
-				c, srv := net.Pipe()
-				go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
-				ch <- &winner{kind: "relay", rw: relayDuplex{c}}
-			},
-		}, pr, out)
-	}()
+				},
+				newSocket:   func() (net.PacketConn, error) { return callerEP, nil },
+				hasPublicV6: func() bool { return true },
+				learnPeer: func(context.Context) (peer, error) {
+					return peer{
+						wan:     false, // IPv4 symmetric NAT disables IPv4 srflx punching
+						resume:  true,
+						hostPub: key.Public().(ed25519.PublicKey),
+						cands: []link.Candidate{
+							candOf("host", nodeEP.PrivateAddr()),
+							candOf("host", nodeV6),
+						},
+					}, nil
+				},
+				startRelayFn: func(_ context.Context, ch chan<- *winner) {
+					c, srv := net.Pipe()
+					go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
+					ch <- &winner{kind: "relay", rw: relayDuplex{c}}
+				},
+			}, pr, out)
+		}()
 
-	if _, err := pw.Write([]byte("before\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("before\n"), 5*time.Second) {
-		t.Fatalf("no echo on initial relay leg; got %q", out.String())
-	}
+		if _, err := pw.Write([]byte("before\n")); err != nil {
+			t.Fatal(err)
+		}
+		if !out.waitFor(len("before\n"), 5*time.Second) {
+			t.Fatalf("no echo on initial relay leg; got %q", out.String())
+		}
 
-	select {
-	case <-carriedCh:
-	case <-time.After(10 * time.Second):
+		dumpCarryoverDiag := func(reason string) string {
+			mu.Lock()
+			seen := append([]string(nil), routeKinds...)
+			mu.Unlock()
+			return fmt.Sprintf("%s; routes seen: %v\ndebug log:\n%s",
+				reason, seen, logBuf.String())
+		}
+		select {
+		case <-carriedCh:
+		case err := <-done:
+			t.Fatal(dumpCarryoverDiag(fmt.Sprintf("runDialSplice exited before IPv6 wanDirect carryover: %v", err)))
+		case <-time.After(10 * time.Second):
+			t.Fatal(dumpCarryoverDiag("IPv6 wanDirect carryover did not swap onto direct-wan"))
+		}
+
 		mu.Lock()
-		seen := append([]string(nil), routeKinds...)
+		firstKind := ""
+		if len(routeKinds) > 0 {
+			firstKind = routeKinds[0]
+		}
 		mu.Unlock()
-		t.Fatalf("IPv6 wanDirect carryover did not swap onto direct-wan; routes seen: %v", seen)
-	}
+		if firstKind != "relay" {
+			t.Fatalf("initial route = %q, want %q before carryover swap", firstKind, "relay")
+		}
 
-	mu.Lock()
-	firstKind := ""
-	if len(routeKinds) > 0 {
-		firstKind = routeKinds[0]
-	}
-	mu.Unlock()
-	if firstKind != "relay" {
-		t.Fatalf("initial route = %q, want %q before carryover swap", firstKind, "relay")
-	}
-
-	if _, err := pw.Write([]byte("after\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("before\nafter\n"), 5*time.Second) {
-		t.Fatalf("no echo after IPv6 carryover swap; got %q", out.String())
-	}
-	if n := mgr.SessionCount(); n != 1 {
-		t.Fatalf("node holds %d sessions, want 1 (carryover swap, not fresh session)", n)
-	}
-	cancel()
-	<-done
+		if _, err := pw.Write([]byte("after\n")); err != nil {
+			t.Fatal(err)
+		}
+		if !out.waitFor(len("before\nafter\n"), 5*time.Second) {
+			t.Fatalf("no echo after IPv6 carryover swap; got %q", out.String())
+		}
+		if n := mgr.SessionCount(); n != 1 {
+			t.Fatalf("node holds %d sessions, want 1 (carryover swap, not fresh session)", n)
+		}
+		cancel()
+		<-done
+	})
 }
 
 // TestNatlabNATPortDriftAndHighLoss proves that a live direct QUIC resume
