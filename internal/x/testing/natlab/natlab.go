@@ -144,6 +144,9 @@ func (w *WAN) Stats() map[FlowKey]FlowStats {
 
 // StatsTo returns aggregated flow statistics for all datagrams addressed to dst.
 func (w *WAN) StatsTo(dst netip.AddrPort) FlowStats {
+	if dst.IsValid() {
+		dst = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
+	}
 	w.statsMu.Lock()
 	defer w.statsMu.Unlock()
 	var sum FlowStats
@@ -179,6 +182,9 @@ func (w *WAN) StatsToIP(dstIP netip.Addr) FlowStats {
 // SourcesTo returns the sorted list of distinct source AddrPorts that have had
 // at least one datagram delivered to dst.
 func (w *WAN) SourcesTo(dst netip.AddrPort) []netip.AddrPort {
+	if dst.IsValid() {
+		dst = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
+	}
 	w.statsMu.Lock()
 	var out []netip.AddrPort
 	for k, v := range w.stats {

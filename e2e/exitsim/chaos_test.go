@@ -20,7 +20,13 @@ func parseChaosConfig(t *testing.T) (seeds []int64, steps int) {
 	seeds = []int64{1001, 2002, 3003}
 	steps = 15
 
-	if raw := strings.TrimSpace(os.Getenv("EXITSIM_SEEDS")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("EXITSIM_SEED")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			t.Fatalf("invalid EXITSIM_SEED %q: %v", raw, err)
+		}
+		seeds = []int64{v}
+	} else if raw := strings.TrimSpace(os.Getenv("EXITSIM_SEEDS")); raw != "" {
 		if strings.Contains(raw, ",") {
 			var parsed []int64
 			for _, part := range strings.Split(raw, ",") {
@@ -96,7 +102,7 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	}
 	failf := func(format string, args ...any) {
 		t.Helper()
-		t.Fatalf("%s\nseed=%d steps=%d\nrepro: EXITSIM_SEEDS=%d EXITSIM_STEPS=%d go test -race -count=1 ./e2e/exitsim -run TestExitSimChaos\nactions:\n  %s",
+		t.Fatalf("%s\nseed=%d steps=%d\nrepro: EXITSIM_SEED=%d EXITSIM_STEPS=%d go test -race -count=1 ./e2e/exitsim -run TestExitSimChaos\nactions:\n  %s",
 			fmt.Sprintf(format, args...), seed, steps, seed, steps, strings.Join(trace, "\n  "))
 	}
 
@@ -261,7 +267,15 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	if err := sim.client.Close(); err != nil {
 		failf("client.Close: %v", err)
 	}
-	waitUntil(t, 5*time.Second, "ActiveUDPSessions() == 0 on all exit servers", func() bool {
-		return sim.exitA.srv.ActiveUDPSessions() == 0 && sim.exitB.srv.ActiveUDPSessions() == 0
-	})
+	reapDeadline := time.Now().Add(5 * time.Second)
+	for {
+		a, b := sim.exitA.srv.ActiveUDPSessions(), sim.exitB.srv.ActiveUDPSessions()
+		if a == 0 && b == 0 {
+			break
+		}
+		if time.Now().After(reapDeadline) {
+			failf("ActiveUDPSessions() did not reach 0 after client.Close: exitA=%d exitB=%d", a, b)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
