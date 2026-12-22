@@ -769,4 +769,47 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertEqual(pushed[1].exitNode, "tokyo")
     XCTAssertEqual(pushed[1].exitStatus, "direct")
   }
+
+  @MainActor
+  func testStartInDirectModeClearsStaleLiveStatusBeforeConnected() async throws {
+    let store = FakeVpnManagerStore()
+    let manager = FakeVpnManager()
+    manager.fakeSession.status = .disconnected
+    store.manager = manager
+
+    var pushed: [BridgeVpnSnapshot] = []
+    let bridge = TunnVpnBridge(
+      managerStore: store,
+      writeKeyPEM: { _, _ in errSecSuccess },
+      onStateChanged: { pushed.append($0) }
+    )
+
+    // Simulate a stale live-status file left behind by a crashed/superseded session.
+    TunnVpnShared.writeLiveStatus(
+      TunnVpnLiveStatus(
+        launchID: "stale-launch",
+        tunID: "stale-tun",
+        seq: 3,
+        node: "tokyo",
+        status: "direct-wan"
+      )
+    )
+    XCTAssertNotNil(TunnVpnShared.readLiveStatus())
+
+    // Start a fresh session in Direct mode (exitNode == "").
+    let startSnap = try await bridge.start(config: makeStartConfig(exitNode: ""))
+    XCTAssertNil(startSnap.exitNode)
+    XCTAssertEqual(startSnap.exitStatus, "")
+    XCTAssertNil(TunnVpnShared.readLiveStatus())
+
+    // When the tunnel reaches .connected in Direct mode, Go does not emit
+    // OnExitStatus; the bridge must stay in Direct mode rather than adopting
+    // the stale file.
+    manager.fakeSession.status = .connected
+    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
+    XCTAssertEqual(pushed.count, 1)
+    XCTAssertEqual(pushed[0].status, .connected)
+    XCTAssertNil(pushed[0].exitNode)
+    XCTAssertEqual(pushed[0].exitStatus, "")
+  }
 }

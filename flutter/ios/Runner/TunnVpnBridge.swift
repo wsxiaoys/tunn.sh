@@ -213,6 +213,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     state.stopRequested = false
     state.lastError = nil
     TunnVpnShared.clearLastError()
+    TunnVpnShared.removeLiveStatus()
 
     let launchID = UUID().uuidString
     let startConfig = TunnVpnStartConfig(
@@ -300,6 +301,8 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
         self.state.lastExitNode = exitNode.isEmpty ? nil : exitNode
         self.state.lastRoutePolicy = routePolicy
         self.state.lastExitStatus = ""
+        self.state.lastLiveLaunchID = nil
+        self.state.lastLiveSeq = 0
 
         let startTunnel = {
           guard self.state.commandGeneration == cmdGen else {

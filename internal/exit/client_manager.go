@@ -331,6 +331,14 @@ func (c *Client) drainNotify() {
 		return
 	}
 	c.notifyRunning = true
+	inCallback := false
+	defer func() {
+		if inCallback {
+			c.mu.Lock()
+			c.notifyRunning = false
+			c.mu.Unlock()
+		}
+	}()
 	for {
 		if c.closed {
 			c.notifyRunning = false
@@ -345,9 +353,11 @@ func (c *Client) drainNotify() {
 		}
 		c.lastNotifiedNode, c.lastNotifiedStatus = node.Name, st
 		fn := c.onStatusChange
+		inCallback = true
 		c.mu.Unlock()
 		fn(node, st)
 		c.mu.Lock()
+		inCallback = false
 	}
 }
 

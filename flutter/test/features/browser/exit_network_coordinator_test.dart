@@ -14,6 +14,7 @@ class _FakeSystemVpnService implements SystemVpnService {
   _FakeSystemVpnService(this.currentState);
 
   SystemVpnSnapshot currentState;
+  Future<SystemVpnSnapshot> Function(String nodeName)? onSetExit;
   final StreamController<SystemVpnSnapshot> _controller =
       StreamController<SystemVpnSnapshot>.broadcast();
 
@@ -47,7 +48,8 @@ class _FakeSystemVpnService implements SystemVpnService {
   Future<void> updateNodes(List<Map<String, String>> nodes) async {}
 
   @override
-  Future<SystemVpnSnapshot> setExit(String nodeName) async => currentState;
+  Future<SystemVpnSnapshot> setExit(String nodeName) async =>
+      onSetExit != null ? onSetExit!(nodeName) : currentState;
 
   @override
   Future<void> setRoutePolicy(String policy) async {}
@@ -257,5 +259,77 @@ void main() {
         async.flushMicrotasks();
       });
     });
+
+    test(
+      'recovery via setExit RPC cancels armed idle hold timer so label stays active',
+      () {
+        fakeAsync((async) {
+          final h = _createHarness(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.connected,
+              profileInstalled: true,
+            ),
+          );
+          async.flushMicrotasks();
+
+          final setExitCompleter = Completer<SystemVpnSnapshot>();
+          h.vpn.onSetExit = (_) => setExitCompleter.future;
+
+          // Start selecting 'tokyo' via RPC (reconcile is now in flight).
+          unawaited(h.coordinator.selectExitNode('tokyo'));
+          async.flushMicrotasks();
+
+          // Native pushes active status, then transient idle -> arms 1s hold.
+          h.vpn.emit(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.connected,
+              profileInstalled: true,
+              exitNodeName: 'tokyo',
+              exitStatus: 'direct-wan',
+            ),
+          );
+          async.flushMicrotasks();
+          expect(h.proxyState.exitStatus, BrowserExitStatus.directWan);
+
+          h.vpn.emit(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.connected,
+              profileInstalled: true,
+              exitNodeName: 'tokyo',
+              exitStatus: 'idle',
+            ),
+          );
+          async.flushMicrotasks();
+          expect(h.proxyState.exitStatus, BrowserExitStatus.directWan);
+
+          // Advance 500ms (< 1s): still held.
+          async.elapse(const Duration(milliseconds: 500));
+          expect(h.proxyState.exitStatus, BrowserExitStatus.directWan);
+
+          // setExit RPC completes with active status -> _applyActiveVpnSnapshot
+          // must cancel the armed idle-hold timer.
+          setExitCompleter.complete(
+            const SystemVpnSnapshot(
+              status: SystemVpnStatus.connected,
+              profileInstalled: true,
+              exitNodeName: 'tokyo',
+              exitStatus: 'direct-wan',
+            ),
+          );
+          async.flushMicrotasks();
+          expect(h.proxyState.exitStatus, BrowserExitStatus.directWan);
+
+          // At and after the original 1s deadline, label must remain active.
+          async.elapse(const Duration(milliseconds: 500));
+          expect(h.proxyState.exitStatus, BrowserExitStatus.directWan);
+          async.elapse(const Duration(seconds: 2));
+          expect(h.proxyState.exitStatus, BrowserExitStatus.directWan);
+
+          h.coordinator.dispose();
+          unawaited(h.vpn.close());
+          async.flushMicrotasks();
+        });
+      },
+    );
   });
 }

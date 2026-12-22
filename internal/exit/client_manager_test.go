@@ -1330,3 +1330,44 @@ func TestClientOnStatusChangeReentrantAndConcurrent(t *testing.T) {
 		t.Fatalf("last observed = %+v, want {reenter-node direct}", last)
 	}
 }
+
+func TestClientOnStatusChangePanicResetsNotifyRunning(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		panicked bool
+		observed []statusEvent
+	)
+
+	c := NewClient(ClientConfig{
+		OnStatusChange: func(node ExitNode, status Status) {
+			mu.Lock()
+			if !panicked {
+				panicked = true
+				mu.Unlock()
+				panic("callback boom")
+			}
+			observed = append(observed, statusEvent{node: node.Name, status: status})
+			mu.Unlock()
+		},
+	})
+	defer c.Close()
+
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatalf("expected panic from OnStatusChange")
+			}
+		}()
+		c.SetStatus(StatusDirectWAN)
+	}()
+
+	// Subsequent status transitions must still be delivered (notifyRunning was reset).
+	c.SetStatus(StatusPeerRelay)
+
+	mu.Lock()
+	got := append([]statusEvent(nil), observed...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != (statusEvent{node: "", status: StatusPeerRelay}) {
+		t.Fatalf("observed after recovered panic = %+v, want [{ peer-relay}]", got)
+	}
+}

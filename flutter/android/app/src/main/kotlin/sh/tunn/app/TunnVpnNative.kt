@@ -3,11 +3,14 @@ package sh.tunn.app
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import androidx.annotation.Keep
 
 /**
  * Callback invoked from JNI when Go reports a TUN exit status transition.
  */
-internal fun interface TunnVpnStatusCallback {
+@Keep
+fun interface TunnVpnStatusCallback {
+    @Keep
     fun onStatusChanged(tunId: String, node: String, status: String)
 }
 

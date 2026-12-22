@@ -230,6 +230,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       }
       self.activeLaunchID = nil
       TunnVpnShared.clearLastError()
+      TunnVpnShared.removeLiveStatus()
       self.controller.configureDebugLog(enabled: TunnVpnShared.readDebugLogEnabled())
 
       guard let config = self.loadStartConfig() else {

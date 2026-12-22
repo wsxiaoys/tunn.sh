@@ -145,7 +145,9 @@ class ExitNetworkCoordinator {
   }
 
   void _evictSelectedExitNode() {
-    final nextObserved = _intent.vpnEnabled && _systemVpn != null
+    final clearingVpn = _intent.vpnEnabled && _systemVpn != null;
+    if (clearingVpn) _cancelIdleHold();
+    final nextObserved = clearingVpn
         ? _observed.copyWith(
             vpnActiveExit: null,
             vpnExitStatus: BrowserExitStatus.off,
@@ -575,6 +577,7 @@ class ExitNetworkCoordinator {
     String? routePolicy,
     bool resetRewriteSync = false,
   }) {
+    _cancelIdleHold();
     final activeExit = targetNode == null
         ? null
         : (snapshot.exitNodeName ?? targetNode);
@@ -612,6 +615,7 @@ class ExitNetworkCoordinator {
       );
 
   void _rollbackVpnDisconnect({required int version, String? errMsg}) {
+    _cancelIdleHold();
     final currentVersion = _intentVersion == version;
     proxyState.updateState(
       intent: currentVersion
@@ -635,6 +639,7 @@ class ExitNetworkCoordinator {
   }
 
   Future<String?> _executeStopSystemVpn() async {
+    _cancelIdleHold();
     proxyState.updateState(vpnBusy: true, vpnStarting: false);
     try {
       await _systemVpn!.stop();
@@ -682,6 +687,7 @@ class ExitNetworkCoordinator {
         return errMsg;
       }
       // Go's tunsession.SetExit keeps TUN active in Direct mode on error.
+      _cancelIdleHold();
       proxyState.updateState(
         intent: _intent.copyWith(exitNode: null, selectedExitHostKey: null),
         observed: _observed.copyWith(
@@ -846,6 +852,7 @@ class ExitNetworkCoordinator {
       return;
     }
 
+    _cancelIdleHold();
     final activeExit = snapshot.status.isActive ? snapshot.exitNodeName : null;
     final nextObserved = _observed.copyWith(
       vpnHydrated: true,

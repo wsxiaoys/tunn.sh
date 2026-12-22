@@ -13,8 +13,8 @@
 
 typedef int (*tunn_protect_fd_fn)(int fd);
 typedef void (*tunn_tun_set_protect_callback_fn)(tunn_protect_fd_fn fn);
-typedef void (*tunn_tun_status_fn)(const char *id, const char *node, const char *status);
-typedef void (*tunn_tun_set_status_callback_fn)(tunn_tun_status_fn fn);
+typedef void (*tunn_tun_status_cb_fn)(const char *id, const char *node, const char *status);
+typedef void (*tunn_tun_set_status_callback_fn)(tunn_tun_status_cb_fn fn);
 typedef char *(*tunn_tun_start_fn)(
     int fd,
     int mtu,
@@ -207,10 +207,18 @@ static void tunn_status_trampoline(const char *id, const char *node, const char 
         return;
     }
 
-    jstring j_id = (*env)->NewStringUTF(env, id != NULL ? id : "");
-    jstring j_node = (*env)->NewStringUTF(env, node != NULL ? node : "");
-    jstring j_status = (*env)->NewStringUTF(env, status != NULL ? status : "");
-    if (!(*env)->ExceptionCheck(env) && j_id != NULL && j_node != NULL && j_status != NULL) {
+    jstring j_id = NULL;
+    jstring j_node = NULL;
+    jstring j_status = NULL;
+
+    j_id = (*env)->NewStringUTF(env, id != NULL ? id : "");
+    if (j_id != NULL && !(*env)->ExceptionCheck(env)) {
+        j_node = (*env)->NewStringUTF(env, node != NULL ? node : "");
+    }
+    if (j_node != NULL && !(*env)->ExceptionCheck(env)) {
+        j_status = (*env)->NewStringUTF(env, status != NULL ? status : "");
+    }
+    if (j_status != NULL && !(*env)->ExceptionCheck(env)) {
         (*env)->CallVoidMethod(env, local_cb, status_mid, j_id, j_node, j_status);
     }
     if ((*env)->ExceptionCheck(env)) {
