@@ -59,29 +59,55 @@ void main() {
   );
 
   testWidgets(
-    'compact phone defaults the virtual keyboard bar off, keeps compose, and has no keyboard-bar toggle',
+    'compact phone always keeps the keyboard bar (Esc/Tab/Ctrl/Alt, [N], upload) when the iPad preference is OFF, and has no header toggle',
     (tester) async {
       final themeController = ThemeController(
         ThemePreferencesRepository(MemoryKvStore()),
       );
       await themeController.load();
       expect(themeController.terminalShowKeyboardBar, isFalse);
+      final session = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 't-1', title: 'shell', active: true)],
+        ),
+      );
 
       await pumpTerminalPage(
         tester,
-        session: FakeTerminalSession(),
+        session: session,
         hostName: 'compact-keyboard-bar',
         themeController: themeController,
+        inputLineMode: true,
         viewportSize: const Size(390, 844),
+        connectSynchronously: true,
       );
 
-      expect(find.byType(TerminalKeyboardBar), findsNothing);
+      expect(find.byType(TerminalKeyboardBar), findsOneWidget);
       expect(find.byType(TextField), findsOneWidget);
       expect(find.byTooltip('Hide input line'), findsOneWidget);
       expect(
         find.byKey(const Key('terminal_header_keyboard_bar_toggle')),
         findsNothing,
       );
+      expect(find.byKey(const Key('terminalTabCountButton')), findsOneWidget);
+
+      final barScrollable = find
+          .descendant(
+            of: find.byType(TerminalKeyboardBar),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      for (final key in [
+        find.text('Esc'),
+        find.byKey(keyboardBarTabKey),
+        find.byIcon(Icons.image_rounded),
+        find.text('Ctrl'),
+        find.text('Alt'),
+      ]) {
+        await tester.scrollUntilVisible(key, 80, scrollable: barScrollable);
+        expect(key, findsOneWidget);
+      }
       expect(tester.takeException(), isNull);
     },
   );

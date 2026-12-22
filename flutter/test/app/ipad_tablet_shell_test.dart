@@ -709,6 +709,63 @@ void main() {
   );
 
   testWidgets(
+    'iPad Slide Over compact (500x800) keeps the keyboard bar with the iPad preference OFF and has no header toggle',
+    (tester) async {
+      useIosPlatform();
+      tester.view.physicalSize = const Size(500, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final roomController = await readyRoomController(info: sampleRoom);
+      addTearDown(roomController.dispose);
+      final ws = makeWorkspace();
+      addTearDown(ws.workspace.dispose);
+      final themeController = await ipadThemeController(showKeyboardBar: false);
+
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        terminalRepository: FakeTerminalRepository.immediate(ws.auxSession),
+        workspaceController: ws.workspace,
+        themeController: themeController,
+      );
+      expect(
+        find.byKey(const ValueKey('shell-layout-compact')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settleAppShell(tester, frames: 15);
+      await tester.tap(find.text('mac-studio').first);
+      await settleAppShell(tester, frames: 25);
+
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(find.byType(WideWorkspaceSidebar), findsNothing);
+      expect(themeController.terminalShowKeyboardBar, isFalse);
+      expect(find.byType(TerminalKeyboardBar), findsOneWidget);
+      expect(
+        find.byKey(const Key('terminal_header_keyboard_bar_toggle')),
+        findsNothing,
+      );
+      expect(find.byKey(const Key('terminalTabCountButton')), findsOneWidget);
+      expect(find.byKey(keyboardBarTabKey), findsOneWidget);
+
+      final barScrollable = find
+          .descendant(
+            of: find.byType(TerminalKeyboardBar),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byIcon(Icons.image_rounded),
+        80,
+        scrollable: barScrollable,
+      );
+      expect(find.byIcon(Icons.image_rounded), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'Split View resize 1194->500->1194 reconciles the embedded terminal into a pushed route and back without losing the session',
     (tester) async {
       useIosPlatform();

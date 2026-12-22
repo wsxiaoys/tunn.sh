@@ -39,10 +39,10 @@ changes for iPad is gated on `shellLayoutClassOf(context).isTablet` (or
 master behavior — 40px header row / 59px header, original onboarding copy and
 full-width column, original tab labels/status dots and Appearance controls, the
 720dp files-panel drawer breakpoint, and routing `showTunnAdaptiveSheet` to the
-original `showModalBottomSheet` flags. The virtual keyboard bar is OFF by
-default on every form factor, and the keyboard-bar toggle button (header icon
-and Appearance switch) is iPad-only. The `RoomWatchCoordinator` is unchanged
-from master.
+original `showModalBottomSheet` flags. The iPad keyboard-bar preference is OFF
+by default, while compact phones and iPad Slide Over always keep the bar (master
+behavior); the keyboard-bar toggle button (header icon and Appearance switch)
+is iPad-only. The `RoomWatchCoordinator` is unchanged from master.
 
 ## Shell and navigation
 
@@ -226,9 +226,10 @@ and, when the session has tabs, a 44×44 `+ New tab` button.
 - The header keyboard icon is an iPad-only temporary show/hide override for the
   shortcut keyboard bar; it does not write the Appearance preference, and
   changing `Show virtual keyboard bar` in Appearance clears the temporary
-  override. Phones have no keyboard-bar toggle button (the Input line/compose
-  control remains). On iPad the header's Back/New tab/Input line/keyboard-bar/
-  Files/Close pane controls all use 44×44 touch targets (40×40 on phone).
+  override. Phones and iPad Slide Over always show the keyboard bar and have no
+  keyboard-bar toggle button (the Input line/compose control remains). On iPad
+  the header's Back/New tab/Input line/keyboard-bar/Files/Close pane controls
+  all use 44×44 touch targets (40×40 on phone).
 
 ## Terminal and input on iPad
 
@@ -265,23 +266,26 @@ and, when the session has tabs, a 44×44 `+ New tab` button.
   **Choose File** (`terminal_compose_upload_file`). Compact phone Input line has
   no upload menu and keeps its original Material/padding chrome.
 - The shortcut keyboard bar (`Show virtual keyboard bar` in Appearance):
-  - **Defaults OFF on every form factor** (`terminalShowKeyboardBar = false`),
-    including iPad, iPhone and Android. The Input line / compose bar remains
-    available on phones; only iPad exposes the keyboard-bar show/hide controls
-    (header icon + Appearance switch).
+  - **iPad tablet default is OFF** (`terminalShowKeyboardBar = false`), unless
+    the user explicitly enables it. Compact phones and iPad Slide Over
+    (`!isTablet`) **always keep the bar** regardless of the preference, matching
+    master: Esc/Tab/Ctrl/Alt/arrows, the herdr `[N]` tab selector, and the
+    upload key remain available. Only iPad tablet windows expose the
+    keyboard-bar show/hide controls (header icon + Appearance switch).
   - Defaults are not written by unrelated preference saves;
     `terminalShowKeyboardBarExplicit` is false until a choice is saved. Window
     resizes (Split View / Stage Manager) re-evaluate the iPad form factor
-    without turning the bar on.
+    without turning the bar on; entering compact Slide Over restores the bar.
   - Preference storage uses `tunn.terminal_show_keyboard_bar.v2`; explicit v2
-    choices persist and are honored on every form factor. Legacy `v1=false` is
-    preserved; old auto-saved legacy `v1=true` maps to the new OFF default on
-    every platform. Legacy `v1` values count as explicit storage and are
-    migrated to `v2` (with the legacy key deleted) on the next save; an explicit
-    `v2` value always wins over `v1`.
+    choices persist and are honored on iPad tablet windows. Legacy `v1=false` is
+    preserved; old auto-saved legacy `v1=true` maps to the OFF iPad default.
+    Legacy `v1` values count as explicit storage and are migrated to `v2` (with
+    the legacy key deleted) on the next save; an explicit `v2` value always wins
+    over `v1`.
   - While the active tab is blocked, the blocked keypad still surfaces even
-    when the bar preference is OFF; phones have no toggle, while the iPad
-    header icon can hide it temporarily.
+    when the bar preference is OFF; compact layouts have no toggle and always
+    keep the blocked keypad reachable, while the iPad header icon can hide it
+    temporarily per prompt.
   - The iPad keyboard bar omits the herdr `[N]` tab selector but keeps the
     literal `Tab` key.
 
@@ -319,8 +323,9 @@ Primary widget/integration coverage:
 - `flutter/test/features/terminal/terminal_status_test.dart` — phone header
   geometry regression (40px row / 59px total header).
 - `flutter/test/features/terminal/terminal_page_test.dart` — compact phone
-  defaults the keyboard bar off, keeps the Input line/compose control, and has
-  no keyboard-bar toggle button.
+  always keeps the keyboard bar (Esc/Tab/Ctrl/Alt, `[N]`, upload) even with the
+  iPad preference OFF, keeps the Input line/compose control, and has no
+  keyboard-bar toggle button.
 - `flutter/test/core/adaptive_modal_sheet_test.dart` — iPad floating dialog and
   right drawer vs compact bottom sheet.
 - `flutter/test/core/theme_controller_window_size_test.dart` — keyboard-bar

@@ -17,7 +17,7 @@ void main() {
     });
 
     test(
-      'defaults the keyboard bar off on phone and iPad and preserves explicit choices across window sizes',
+      'defaults the iPad keyboard-bar preference off and preserves explicit choices across window sizes',
       () async {
         final storage = MemoryKvStore();
         final repository = ThemePreferencesRepository(storage);
@@ -27,7 +27,7 @@ void main() {
         );
         await controller.load();
 
-        // Product default is OFF on phone and iPad.
+        // iPad preference default is OFF (compact layouts ignore it and always show the bar).
         expect(controller.terminalShowKeyboardBar, isFalse);
         controller.updateWindowSize(const Size(1194, 834));
         expect(controller.terminalShowKeyboardBar, isFalse);

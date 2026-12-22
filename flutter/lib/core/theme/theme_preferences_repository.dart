@@ -40,7 +40,8 @@ class ThemePreferences {
   final bool terminalShowKeyboardBar;
 
   /// Whether [terminalShowKeyboardBar] is a user-saved preference rather than
-  /// the product default (off everywhere until explicitly enabled).
+  /// the product default (off on iPad until explicitly enabled; compact phones
+  /// and iPad Slide Over always keep the bar).
   final bool terminalShowKeyboardBarExplicit;
   final TerminalEnterSequence terminalEnterSequence;
   final String terminalLastHarness;
@@ -72,8 +73,8 @@ class ThemePreferencesRepository {
 
   final KvStore _storage;
 
-  /// Loads persisted preferences. The virtual keyboard bar defaults off on
-  /// every platform; explicitly saved values always win.
+  /// Loads persisted preferences. The iPad virtual keyboard bar preference
+  /// defaults off; explicitly saved values always win there.
   Future<ThemePreferences> load() async {
     final rawMode = await _storage.read(_themeModeKey);
     final rawPalette = await _storage.read(_paletteKey);

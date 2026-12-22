@@ -75,8 +75,9 @@ void main() {
   const softKeyboardHeight = 320.0;
 
   /// An iPad (`TargetPlatform.iOS`) theme controller. Input line and the
-  /// virtual keyboard bar are explicitly enabled as a test fixture; the product
-  /// default for the virtual keyboard bar is OFF on every form factor.
+  /// virtual keyboard bar are explicitly enabled as a test fixture; the iPad
+  /// tablet product default for the virtual keyboard bar is OFF (compact
+  /// phones and iPad Slide Over always keep it).
   Future<ThemeController> ipadThemeController({
     bool inputLineMode = true,
     bool showKeyboardBar = true,

@@ -182,8 +182,9 @@ class ThemeController extends ChangeNotifier {
   }
 
   /// Re-evaluates the iPad form factor when the app window changes size
-  /// (Split View, Stage Manager, rotation). The virtual keyboard bar defaults
-  /// off on every form factor unless the user explicitly saved a preference.
+  /// (Split View, Stage Manager, rotation). The iPad keyboard-bar preference
+  /// defaults off unless the user explicitly saved it; compact layouts ignore
+  /// the preference and always keep the bar.
   void updateWindowSize(Size windowSize) {
     final nextIsTablet = isTabletShellWindow(windowSize, defaultTargetPlatform);
     if (nextIsTablet == _isTablet) {

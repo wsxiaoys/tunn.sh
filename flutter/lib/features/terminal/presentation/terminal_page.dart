@@ -280,9 +280,15 @@ class _TerminalPageState extends State<TerminalPage>
 
   bool get _isIosTabletShell => shellLayoutClassOf(context).isTablet;
 
-  bool get _effectiveKeyboardBarVisible => _isIosTabletShell
-      ? (_keyboardBarOverride ?? widget.themeController.terminalShowKeyboardBar)
-      : widget.themeController.terminalShowKeyboardBar;
+  /// Only iPad tablet windows honor the keyboard-bar preference; compact
+  /// phones and iPad Slide Over always keep the bar (master behavior).
+  bool get _effectiveKeyboardBarVisible {
+    if (!_isIosTabletShell) {
+      return true;
+    }
+    return _keyboardBarOverride ??
+        widget.themeController.terminalShowKeyboardBar;
+  }
 
   void _handleToggleKeyboardBar() {
     final active = widget.workspace.activeSession;
@@ -953,16 +959,15 @@ class _TerminalPageState extends State<TerminalPage>
                 final effectiveAutoResize = _forceFitWidth
                     ? true
                     : widget.themeController.terminalAutoResize;
-                // The virtual keyboard bar defaults off everywhere; iPad also
-                // exposes a temporary header toggle.
+                // Only iPad tablet windows honor the keyboard-bar preference
+                // and expose a temporary header toggle; compact phones and iPad
+                // Slide Over always keep the bar (master behavior).
                 final iosTablet = _isIosTabletShell;
                 final activeScopeKey = TerminalComposeDraftBinder.scopeKeyOf(
                   activeSession,
                 );
-                final effectiveKeyboardBarVisible = iosTablet
-                    ? (_keyboardBarOverride ??
-                          widget.themeController.terminalShowKeyboardBar)
-                    : widget.themeController.terminalShowKeyboardBar;
+                final effectiveKeyboardBarVisible =
+                    _effectiveKeyboardBarVisible;
                 // Blocked tabs keep the blocked keypad reachable even with the
                 // bar OFF; on iPad the header toggle hides only that prompt.
                 final blockedBarHidden =
