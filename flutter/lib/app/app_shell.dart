@@ -560,6 +560,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       },
       popToTerminalRoute: () {
         if (!mounted) return;
+        _closeOverlaySidebar();
         final route = _terminalRoute;
         if (_embedsTerminal && route == null) {
           Navigator.of(context).popUntil((candidate) => candidate.isFirst);
@@ -580,6 +581,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       onAgentTargetOpened: (nodeName, tab) {
         _inboxCoordinator.markTabRead(nodeName: nodeName, tab: tab);
       },
+      isInboxSurfaceOpen: () => _inboxDrawerOpen,
       openInboxSurface: () {
         if (!_embedsTerminal) return false;
         unawaited(_openInboxDrawer(widget.roomController));

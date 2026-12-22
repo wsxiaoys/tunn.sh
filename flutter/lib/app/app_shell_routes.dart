@@ -270,6 +270,7 @@ extension _AppShellRoutes on _AppShellState {
     if (!isShellCurrent) return;
     final session = widget.workspaceController.activeSession;
     if (session == null || session.lastTabClosed || !mounted) return;
+    if (!session.hasMuxer && session.tabs.isEmpty) return;
     _newTabSheetOpen = true;
     unawaited(_openNewTabSheet(session));
   }
@@ -460,7 +461,12 @@ extension _AppShellRoutes on _AppShellState {
     if (!_embedsTerminal) {
       if (active == null || active.lastTabClosed || _terminalPageOpen) return;
       final currentRoute = ModalRoute.of(context);
-      if (currentRoute != null && !currentRoute.isCurrent) return;
+      if (currentRoute != null && !currentRoute.isCurrent) {
+        // A modal/drawer route is above the shell; keep retrying so the
+        // compact terminal route is pushed once it closes.
+        _scheduleLayoutReconcile();
+        return;
+      }
       _presentActiveSessionAsRoute();
       return;
     }

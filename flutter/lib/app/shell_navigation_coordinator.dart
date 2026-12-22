@@ -27,6 +27,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     required this._openTerminal,
     required this._onTerminalTargetPrepared,
     this._onAgentTargetOpened,
+    this._isInboxSurfaceOpen,
     this._openInboxSurface,
     this._pushController,
     this._latencyTracker,
@@ -51,6 +52,10 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   _openTerminal;
   final VoidCallback _onTerminalTargetPrepared;
   final void Function(String nodeName, String tab)? _onAgentTargetOpened;
+
+  /// Whether the Inbox surface is already open (e.g. the wide/tablet Inbox
+  /// right drawer), so [navigateToInboxTab] does not pop or reopen it.
+  final bool Function()? _isInboxSurfaceOpen;
 
   /// Opens the Inbox surface directly on layouts without bottom tabs (e.g.
   /// the wide workspace / tablet shell). Returns true when handled so
@@ -178,8 +183,12 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   void navigateToInboxTab() {
     if (_disposed) return;
     _speculativePushTarget = null;
-    _popToRoot();
-    final openedSurface = _openInboxSurface?.call() ?? false;
+    final surfaceAlreadyOpen = _isInboxSurfaceOpen?.call() ?? false;
+    if (!surfaceAlreadyOpen) {
+      _popToRoot();
+    }
+    final openedSurface =
+        surfaceAlreadyOpen || (_openInboxSurface?.call() ?? false);
     var changed = false;
     if (!openedSurface && _selectedTab != 0) {
       _selectedTab = 0;
