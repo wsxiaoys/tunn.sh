@@ -448,8 +448,8 @@ class ExitNetworkCoordinator {
     StartSystemVpnAction() => _executeStartSystemVpn(action, version, socksProxy),
     StopSystemVpnAction() => _executeStopSystemVpn(),
     SetVpnExitAction() => _executeSetVpnExit(action, version),
-    SetVpnRoutePolicyAction() => _executeSetVpnRoutePolicy(action),
-    SyncVpnRewriteHostsAction() => _executeSyncVpnRewriteHosts(),
+    SetVpnRoutePolicyAction() => _executeSetVpnRoutePolicy(action, version),
+    SyncVpnRewriteHostsAction() => _executeSyncVpnRewriteHosts(version),
     EnsureSocksProxyAction() => _executeEnsureSocksProxy(version, socksProxy),
     SetSocksExitAction() => _executeSetSocksExit(action, version, socksProxy!),
   };
@@ -602,7 +602,7 @@ class ExitNetworkCoordinator {
         rewriteHostsSyncedForVpn: false,
       );
 
-  void _rollbackVpnDisconnect({required int version, required String errMsg}) {
+  void _rollbackVpnDisconnect({required int version, String? errMsg}) {
     final currentVersion = _intentVersion == version;
     proxyState.updateState(
       intent: currentVersion
@@ -619,6 +619,8 @@ class ExitNetworkCoordinator {
     );
     if (currentVersion) {
       _persistVpnEnabled(false);
+    }
+    if (currentVersion || !_intent.vpnEnabled) {
       _restoreSocksProxyOnTabs();
     }
   }
@@ -684,27 +686,44 @@ class ExitNetworkCoordinator {
 
   Future<String?> _executeSetVpnRoutePolicy(
     SetVpnRoutePolicyAction action,
+    int version,
   ) async {
     try {
       await _systemVpn!.setRoutePolicy(action.routePolicy);
     } catch (_) {}
-    if (!_disposed) {
-      proxyState.updateState(
-        observed: _observed.copyWith(vpnRoutePolicy: action.routePolicy),
-      );
+    if (_disposed) return null;
+    if (!_observed.isVpnRunning) {
+      if (_intentVersion == version && _intent.vpnEnabled) {
+        _rollbackVpnDisconnect(
+          version: version,
+          errMsg: _observed.vpnLastError,
+        );
+      }
+      return null;
     }
+    proxyState.updateState(
+      observed: _observed.copyWith(vpnRoutePolicy: action.routePolicy),
+    );
     return null;
   }
 
-  Future<String?> _executeSyncVpnRewriteHosts() async {
+  Future<String?> _executeSyncVpnRewriteHosts(int version) async {
     try {
       await _systemVpn!.setRewriteHosts(tabState.effectiveRewriteHostOrigins);
     } catch (_) {}
-    if (!_disposed) {
-      proxyState.updateState(
-        observed: _observed.copyWith(rewriteHostsSyncedForVpn: true),
-      );
+    if (_disposed) return null;
+    if (!_observed.isVpnRunning) {
+      if (_intentVersion == version && _intent.vpnEnabled) {
+        _rollbackVpnDisconnect(
+          version: version,
+          errMsg: _observed.vpnLastError,
+        );
+      }
+      return null;
     }
+    proxyState.updateState(
+      observed: _observed.copyWith(rewriteHostsSyncedForVpn: true),
+    );
     return null;
   }
 
@@ -884,7 +903,7 @@ class ExitNetworkCoordinator {
     String? nextLastError = _observed.vpnLastError;
     if (isConnected) {
       nextLastError = null;
-    } else if (isDisconnected && !_reconciling) {
+    } else if (isDisconnected) {
       final err = snapshot.lastError?.trim();
       if (err != null && err.isNotEmpty) nextLastError = err;
     }

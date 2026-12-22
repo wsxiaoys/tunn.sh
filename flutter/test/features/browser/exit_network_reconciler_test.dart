@@ -23,6 +23,7 @@ class _TestVpnService implements SystemVpnService {
   Completer<SystemVpnSnapshot>? pendingGetState;
   Completer<SystemVpnSnapshot>? pendingStart;
   Completer<SystemVpnSnapshot>? pendingSetExit;
+  Completer<void>? pendingSetRoutePolicy;
   Completer<void>? pendingStop;
 
   int installCalls = 0;
@@ -137,6 +138,10 @@ class _TestVpnService implements SystemVpnService {
   @override
   Future<void> setRoutePolicy(String policy) async {
     setRoutePolicyCalls.add(policy);
+    final pending = pendingSetRoutePolicy;
+    if (pending != null) {
+      await pending.future;
+    }
   }
 
   @override
@@ -1074,6 +1079,108 @@ void main() {
       expect(workspace.exitNodeName, isNull);
       expect(workspace.exitStatus, BrowserExitStatus.off);
       expect(workspace.isSystemVpnActive, isTrue);
+    });
+
+    test('OS disconnect during in-flight setRoutePolicy rolls back intent instead of restarting VPN', () async {
+      final kv = MemoryKvStore();
+      final storage = BrowserStorageRepository(kv);
+      final vpn = _TestVpnService();
+      addTearDown(vpn.close);
+      final driverFactory = FakeBrowserDriverFactory();
+      addTearDown(driverFactory.disposeAll);
+
+      final workspace = BrowserWorkspaceController(
+        startProxy: () async => testSocksEndpoint,
+        systemVpn: vpn,
+        storage: storage,
+        createDriver: driverFactory.call,
+        buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
+          relay: 'tunn.sh',
+          user: 'tunn',
+          keyPem: 'KEY',
+          relayHostKey: 'HK',
+          nodes: const [],
+          exitNode: exitNode,
+        ),
+      );
+      addTearDown(workspace.dispose);
+      await workspace.ensureProxy();
+      await workspace.openUrl('https://example.com');
+      expect(await workspace.toggleVpnMode(true), isNull);
+      expect(vpn.startCalls, hasLength(1));
+
+      final routeCompleter = Completer<void>();
+      vpn.pendingSetRoutePolicy = routeCompleter;
+      workspace.setExitRoute('bypass:86');
+      await Future<void>.delayed(Duration.zero);
+      expect(vpn.setRoutePolicyCalls, ['bypass:86']);
+
+      // OS disconnects while setRoutePolicy is in flight.
+      vpn.emit(
+        const SystemVpnSnapshot(
+          status: SystemVpnStatus.disconnected,
+          profileInstalled: true,
+          lastError: 'VPN preempted',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      routeCompleter.complete();
+      await Future<void>.delayed(Duration.zero);
+
+      // Must NOT restart VPN; rolls back intent, preserves error, restores tabs.
+      expect(vpn.startCalls, hasLength(1));
+      expect(workspace.vpnModeEnabled, isFalse);
+      expect(workspace.isSystemVpnActive, isFalse);
+      expect(workspace.vpnLastError, 'VPN preempted');
+      expect(await storage.loadVpnModeEnabled(), isFalse);
+      expect(driverFactory.last.proxyUpdates.last.$1, testSocksEndpoint.host);
+    });
+
+    test('toggleVpnMode(false) superseding a failing vpn.start still restores SOCKS proxy on tabs', () async {
+      final vpn = _TestVpnService()
+        ..currentState = const SystemVpnSnapshot(
+          status: SystemVpnStatus.disconnected,
+          profileInstalled: true,
+        );
+      final startCompleter = Completer<SystemVpnSnapshot>();
+      vpn.pendingStart = startCompleter;
+      addTearDown(vpn.close);
+      final driverFactory = FakeBrowserDriverFactory();
+      addTearDown(driverFactory.disposeAll);
+
+      final workspace = BrowserWorkspaceController(
+        startProxy: () async => testSocksEndpoint,
+        systemVpn: vpn,
+        createDriver: driverFactory.call,
+        buildVpnStartConfig: (exitNode) => SystemVpnStartConfig(
+          relay: 'tunn.sh',
+          user: 'tunn',
+          keyPem: 'KEY',
+          relayHostKey: 'HK',
+          nodes: const [],
+          exitNode: exitNode,
+        ),
+      );
+      addTearDown(workspace.dispose);
+      await Future<void>.delayed(Duration.zero);
+      await workspace.ensureProxy();
+      await workspace.openUrl('https://example.com');
+
+      // Start VPN (clears tab proxy and awaits startCompleter).
+      final startFuture = workspace.toggleVpnMode(true);
+      await Future<void>.delayed(Duration.zero);
+      expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+
+      // User toggles VPN OFF while vpn.start is still in flight.
+      final stopFuture = workspace.toggleVpnMode(false);
+      expect(await startFuture, isNull);
+
+      // Now vpn.start fails -> tab proxy MUST still be restored!
+      startCompleter.completeError(const AppFailure('start failed'));
+      expect(await stopFuture, isNull);
+      expect(workspace.vpnModeEnabled, isFalse);
+      expect(driverFactory.last.proxyUpdates.last.$1, testSocksEndpoint.host);
+      expect(driverFactory.last.proxyUpdates.last.$2, testSocksEndpoint.port);
     });
   });
 }
