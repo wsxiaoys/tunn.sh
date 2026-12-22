@@ -118,10 +118,15 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
   final _pinchPointers = <int, Offset>{};
   double? _pinchStartDistance;
   double? _pinchStartFontSize;
+  bool _allowAutofocus = false;
 
   @override
   void initState() {
     super.initState();
+    _allowAutofocus =
+        !widget.readOnly &&
+        widget.focusNode != null &&
+        !widget.session.isActiveTabBlocked;
     WidgetsBinding.instance.addPostFrameCallback((_) => _connectIfNeeded());
   }
 
@@ -139,6 +144,10 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
       // previous session's VtTerminal is never dereferenced by the old
       // render box during build().
       _terminalViewKey = GlobalKey<VtTerminalViewState>();
+      _allowAutofocus =
+          !widget.readOnly &&
+          widget.focusNode != null &&
+          !widget.session.isActiveTabBlocked;
       WidgetsBinding.instance.addPostFrameCallback((_) => _connectIfNeeded());
     }
   }
@@ -414,6 +423,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
       keyboardInset: widget.keyboardInset,
       focusNode: widget.focusNode,
       autofocus:
+          _allowAutofocus &&
           !widget.readOnly &&
           widget.focusNode != null &&
           !widget.session.isActiveTabBlocked,

@@ -151,6 +151,7 @@ void main() {
       tester,
       repository: FakeTerminalRepository.noNetwork(),
       host: buildHost('input-line-narrow'),
+      inputLineMode: true,
       viewportSize: const Size(390 * 3, 844 * 3),
       devicePixelRatio: 3.0,
     );

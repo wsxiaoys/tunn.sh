@@ -148,6 +148,7 @@ void main() {
             themeMode: ThemeMode.dark,
             palette: ThemeController(InMemoryThemePreferences()).palette,
             terminalAutoResize: initialAutoResize,
+            terminalInputLineMode: true,
           ),
         ),
         wrapApp: (page) => MaterialApp(

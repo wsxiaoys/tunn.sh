@@ -332,34 +332,34 @@ void main() {
     );
 
     test(
-      'defaults terminal input line mode on and persists changes',
+      'defaults terminal input line mode off and persists changes',
       () async {
         final storage = MemoryKvStore();
         final repository = ThemePreferencesRepository(storage);
 
         final defaults = await repository.load();
-        expect(defaults.terminalInputLineMode, isTrue);
+        expect(defaults.terminalInputLineMode, isFalse);
 
         await repository.save(
           const ThemePreferences(
             themeMode: ThemeMode.dark,
             palette: AppPalette.synthwave,
-            terminalInputLineMode: false,
+            terminalInputLineMode: true,
           ),
         );
 
-        final disabled = await repository.load();
-        expect(disabled.terminalInputLineMode, isFalse);
+        final enabled = await repository.load();
+        expect(enabled.terminalInputLineMode, isTrue);
 
         final controller = ThemeController(repository);
         await controller.load();
-        expect(controller.terminalInputLineMode, isFalse);
-
-        await controller.setTerminalInputLineMode(true);
         expect(controller.terminalInputLineMode, isTrue);
 
-        final enabled = await repository.load();
-        expect(enabled.terminalInputLineMode, isTrue);
+        await controller.setTerminalInputLineMode(false);
+        expect(controller.terminalInputLineMode, isFalse);
+
+        final disabled = await repository.load();
+        expect(disabled.terminalInputLineMode, isFalse);
       },
     );
 

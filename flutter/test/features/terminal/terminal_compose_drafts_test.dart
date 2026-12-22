@@ -151,6 +151,7 @@ void main() {
       tester,
       workspace: workspace,
       themeController: themeController,
+      inputLineMode: true,
       sftpRepository: sftpRepository,
       deps: TerminalPageDeps(
         draftStore: draftStore,

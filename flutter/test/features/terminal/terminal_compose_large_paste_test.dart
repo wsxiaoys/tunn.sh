@@ -359,6 +359,7 @@ void main() {
           session: terminalSession,
           hostName: 'h1',
           loadTheme: false,
+          inputLineMode: true,
           sftpRepository: FakeSftpRepository(sftpSession),
           connectSynchronously: true,
           settleDuration: Duration.zero,
@@ -430,6 +431,7 @@ void main() {
           session: terminalSession,
           hostName: 'h2',
           loadTheme: false,
+          inputLineMode: true,
           sftpRepository: FakeSftpRepository(sftpSession),
           connectSynchronously: true,
           settleDuration: Duration.zero,
@@ -493,6 +495,7 @@ void main() {
               session: terminalSession,
               hostName: 'h3',
               loadTheme: false,
+              inputLineMode: true,
               connectSynchronously: true,
               settleDuration: Duration.zero,
             );

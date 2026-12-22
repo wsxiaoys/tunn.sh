@@ -491,11 +491,9 @@ void main() {
       (tester) async {
         final h = await pumpCommentTerminalPage(tester);
 
-        // Hide Compose Bar first (starts ON by default).
-        expect(find.byType(TerminalComposeInputBar), findsOneWidget);
-        await tester.tap(find.byTooltip('Hide input line'));
-        await tester.pumpAndSettle();
+        // Compose Bar starts OFF by default.
         expect(find.byType(TerminalComposeInputBar), findsNothing);
+        expect(h.themeController.terminalInputLineMode, isFalse);
 
         await selectFirstRowAndTapComment(tester);
         expect(find.byKey(TerminalPage.tuiCommentPopoverKey), findsOneWidget);
@@ -529,9 +527,7 @@ void main() {
       (tester) async {
         final h = await pumpCommentTerminalPage(tester, initialState: _twoTabState());
 
-        // Hide Compose Bar first.
-        await tester.tap(find.byTooltip('Hide input line'));
-        await tester.pumpAndSettle();
+        // Compose Bar starts OFF by default.
         expect(find.byType(TerminalComposeInputBar), findsNothing);
         expect(h.themeController.terminalInputLineMode, isFalse);
 

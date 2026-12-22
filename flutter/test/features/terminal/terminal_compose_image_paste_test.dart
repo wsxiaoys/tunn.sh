@@ -122,6 +122,7 @@ void main() {
         session: FakeTerminalSession(),
         hostName: 'h1',
         loadTheme: false,
+        inputLineMode: true,
         sftpRepository: FakeSftpRepository(sftpSession),
         connectSynchronously: true,
         settleDuration: Duration.zero,

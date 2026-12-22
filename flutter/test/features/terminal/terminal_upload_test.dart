@@ -122,12 +122,16 @@ _pumpUploadPage(
   Future<Uint8List?> Function()? captureScreenshotOverride,
   Duration recentScreenshotTtl = const Duration(seconds: 30),
   GlobalKey<NavigatorState>? navigatorKey,
+  bool inputLineMode = true,
 }) async {
   final terminalSession = FakeTerminalSession();
   final workspace = TerminalWorkspaceController(
     FakeTerminalRepository.immediate(terminalSession),
   );
   final themeController = ThemeController(InMemoryThemePreferences());
+  if (inputLineMode) {
+    await themeController.setTerminalInputLineMode(true);
+  }
   final sftpSession = FakeSftpSession(home: '/home/u', tree: {'/home/u': []});
   final controller = workspace.open(buildHost('h1'));
   await tester.runAsync(controller.connect);
@@ -902,12 +906,10 @@ void main() {
       (tester) async {
         final env = await _pumpUploadPage(
           tester,
+          inputLineMode: false,
           uploadFilePicker: (_) async => [_file('my shot.png', samplePng)],
         );
 
-        // Hide the Input line to enter direct keyboard mode.
-        await tester.tap(find.byTooltip('Hide input line'));
-        await tester.pump();
         expect(find.byType(TextField), findsNothing);
 
         await tapUploadKeycap(tester);

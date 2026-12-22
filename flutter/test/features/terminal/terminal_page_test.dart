@@ -26,30 +26,34 @@ import '../../support/terminal_doubles.dart';
 import '../../support/terminal_test_harness.dart';
 
 void main() {
-  /// Pumps a [TerminalPage] with one connected session and returns the live
-  /// [FakeTerminalSession] so tests can inspect what reached the wire.
+  /// Pumps a [TerminalPage] in Input line mode with one connected session and
+  /// returns the live [FakeTerminalSession] so tests can inspect what reached
+  /// the wire.
   Future<FakeTerminalSession> pumpInputLineTerminal(
     WidgetTester tester,
   ) async {
     final session = FakeTerminalSession();
-    await pumpTerminalPage(tester, session: session, hostName: 'input-line');
+    await pumpTerminalPage(
+      tester,
+      session: session,
+      hostName: 'input-line',
+      inputLineMode: true,
+    );
     return session;
   }
 
   testWidgets(
-    'opens in Input line mode with the input field and keyboard bar',
+    'opens in Direct mode by default without the input field',
     (tester) async {
-      final session = await pumpInputLineTerminal(tester);
+      final session = FakeTerminalSession();
+      await pumpTerminalPage(tester, session: session, hostName: 'direct-mode');
 
-      expect(find.byType(TextField), findsOneWidget);
+      expect(find.byType(TextField), findsNothing);
       expect(find.byType(TerminalKeyboardBar), findsOneWidget);
       expect(
         tester.widget<VtTerminalView>(find.byType(VtTerminalView)).readOnly,
-        isTrue,
+        isFalse,
       );
-
-      final field = tester.widget<TextField>(find.byType(TextField));
-      expect(field.focusNode?.hasFocus ?? false, isFalse);
       expect(session.sent, isEmpty);
     },
   );
@@ -173,7 +177,7 @@ void main() {
       final repository = ThemePreferencesRepository(storage);
       final themeController = ThemeController(repository);
       await themeController.load();
-      expect(themeController.terminalInputLineMode, isTrue);
+      expect(themeController.terminalInputLineMode, isFalse);
 
       final session = FakeTerminalSession();
       final workspace = TerminalWorkspaceController(
@@ -204,37 +208,37 @@ void main() {
         themeController,
         pageKey: const ValueKey('page-1'),
       );
-      expect(find.byType(TextField), findsOneWidget);
-
-      // Turn OFF Input line mode.
-      await tester.tap(find.byTooltip('Hide input line'));
-      await tester.pumpAndSettle();
       expect(find.byType(TextField), findsNothing);
-      expect(themeController.terminalInputLineMode, isFalse);
-      expect((await repository.load()).terminalInputLineMode, isFalse);
+
+      // Turn ON Input line mode.
+      await tester.tap(find.byTooltip('Input line'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsOneWidget);
+      expect(themeController.terminalInputLineMode, isTrue);
+      expect((await repository.load()).terminalInputLineMode, isTrue);
 
       // Recreate TerminalPage with a fresh ThemeController reloaded from the
-      // same KvStore (simulating app restart) -> Input line stays OFF.
+      // same KvStore (simulating app restart) -> Input line stays ON.
       final restartedController = ThemeController(repository);
       await restartedController.load();
-      expect(restartedController.terminalInputLineMode, isFalse);
+      expect(restartedController.terminalInputLineMode, isTrue);
 
       await pumpWithController(
         restartedController,
         pageKey: const ValueKey('page-2'),
       );
-      expect(find.byType(TextField), findsNothing);
+      expect(find.byType(TextField), findsOneWidget);
       expect(
         tester.widget<VtTerminalView>(find.byType(VtTerminalView)).readOnly,
-        isFalse,
+        isTrue,
       );
 
-      // Turn Input line back ON -> persists true.
-      await tester.tap(find.byTooltip('Input line'));
+      // Turn Input line back OFF -> persists false.
+      await tester.tap(find.byTooltip('Hide input line'));
       await tester.pumpAndSettle();
-      expect(find.byType(TextField), findsOneWidget);
-      expect(restartedController.terminalInputLineMode, isTrue);
-      expect((await repository.load()).terminalInputLineMode, isTrue);
+      expect(find.byType(TextField), findsNothing);
+      expect(restartedController.terminalInputLineMode, isFalse);
+      expect((await repository.load()).terminalInputLineMode, isFalse);
     },
   );
 
@@ -652,6 +656,7 @@ void main() {
         tester,
         session: session,
         hostName: 'files-compose',
+        inputLineMode: true,
       );
 
       await tester.enterText(find.byType(TextField), 'cat');
@@ -697,9 +702,7 @@ void main() {
             hostName: 'blocked-direct',
           );
 
-      // Switch to Direct mode and focus the terminal (simulating soft keyboard).
-      await tester.tap(find.byTooltip('Hide input line'));
-      await tester.pump();
+      // Direct mode is the default; focus the terminal (simulating soft keyboard).
       final terminalFocusNode = tester
           .widget<VtTerminalView>(find.byType(VtTerminalView))
           .focusNode!;
@@ -774,11 +777,8 @@ void main() {
   testWidgets(
     'Direct mode opens soft keyboard on tap, sends typed bytes, and routes latched Ctrl chords',
     (tester) async {
-      final session = await pumpInputLineTerminal(tester);
-
-      // Switch to Direct mode (hide input line).
-      await tester.tap(find.byTooltip('Hide input line'));
-      await tester.pump();
+      final session = FakeTerminalSession();
+      await pumpTerminalPage(tester, session: session, hostName: 'direct-mode');
       expect(find.byType(TextField), findsNothing);
 
       // Dismiss focus so the keyboard is closed, then tap the terminal surface

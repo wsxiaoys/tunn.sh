@@ -41,6 +41,7 @@ void main() {
     Brightness brightness = Brightness.dark,
     double viewInsetsBottom = 0,
     ValueListenable<double>? viewInsetsBottomListenable,
+    bool? inputLineMode,
     List<BlockedAgentTarget> initialTargets = const [
       BlockedAgentTarget(
         nodeName: 'laptop',
@@ -103,6 +104,7 @@ void main() {
       tester,
       repository: repo,
       host: buildHost('room-node-laptop', name: 'laptop'),
+      inputLineMode: inputLineMode,
       viewportSize: const Size(360, 800),
       deps: TerminalPageDeps(
         blockedTargets: blockedTargets,
@@ -420,7 +422,7 @@ void main() {
     });
 
     testWidgets('dismisses when compose bar typing starts', (tester) async {
-      final env = await pumpBlockedTerminalPage(tester);
+      final env = await pumpBlockedTerminalPage(tester, inputLineMode: true);
 
       await setActiveTabState(tester, env.workspace, env.laptopAux);
       expect(find.byKey(terminalNextBlockedPillKey), findsOneWidget);
