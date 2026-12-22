@@ -46,10 +46,12 @@ import UserNotifications
 
   func handleSceneWillEnterForeground() {
     endBackgroundGraceTask(on: .shared)
+    vpnBridge.refreshLiveStatus()
   }
 
   func handleSceneDidBecomeActive() {
     endBackgroundGraceTask(on: .shared)
+    vpnBridge.refreshLiveStatus()
   }
 
   private func beginBackgroundGraceTask(on application: UIApplication) {
