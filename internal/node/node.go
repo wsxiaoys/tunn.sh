@@ -325,6 +325,7 @@ func Run(ctx context.Context, cfg Config) error {
 		DisablePeerRelay: cfg.NoRelay,
 		DisableExit:      cfg.NoRelay,
 		DisableMDNS:      cfg.NoMDNS || !env.Bool("TUNN_MDNS", true),
+		DisablePortMap:   !env.Bool("TUNN_PORTMAP", true),
 		ResumeGraceTTL:   parseResumeGraceTTL(),
 		NetMonitor:       netmonAdapter{sub: cfg.hooks.netmon()},
 		ListenUDP:        listenUDPWithTune,

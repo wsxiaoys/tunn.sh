@@ -47,11 +47,12 @@ func echoStream(_ context.Context, c net.Conn) {
 func startListener(t *testing.T, key ed25519.PrivateKey, sc StunConfig) *Listener {
 	t.Helper()
 	return startListenerCfg(t, Config{
-		HostKey:      key,
-		Stun:         sc,
-		DisableMDNS:  true,
-		OnStream:     echoStream,
-		OnDiagStream: echoStream,
+		HostKey:        key,
+		Stun:           sc,
+		DisableMDNS:    true,
+		DisablePortMap: true,
+		OnStream:       echoStream,
+		OnDiagStream:   echoStream,
 	})
 }
 
