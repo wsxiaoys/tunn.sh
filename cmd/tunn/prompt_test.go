@@ -3,6 +3,8 @@
 package main
 
 import (
+	"errors"
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -44,7 +46,7 @@ func press(t *testing.T, m chooseModel, keys ...string) (chooseModel, tea.Cmd) {
 func testChoices() []shellChoice {
 	return []shellChoice{
 		{label: "zellij", value: "zellij attach -c tunn", note: "installed"},
-		{label: "herdr", value: "herdr", note: "not installed"},
+		{label: "herdr", value: "herdr", note: "not installed", unavailable: true},
 		{label: "zsh", note: "your login shell"},
 		{label: "other…", note: "type a command", custom: true},
 	}
@@ -80,13 +82,76 @@ func TestChooseModelNavigationWraps(t *testing.T) {
 
 func TestChooseModelSelectFurnishesACommand(t *testing.T) {
 	t.Parallel()
-	m := newChooseModel(testChoices(), "herdr")
+	m := newChooseModel(testChoices(), "zellij attach -c tunn")
 	m, cmd := press(t, m, "enter")
 	if cmd == nil || m.other {
-		t.Fatalf("enter on a muxer should quit with it selected: cmd=%v other=%v", cmd, m.other)
+		t.Fatalf("enter on an installed muxer should quit with it selected: cmd=%v other=%v", cmd, m.other)
 	}
-	if got := m.choices[m.cursor].value; got != "herdr" {
-		t.Fatalf("selected %q, want herdr", got)
+	if got := m.choices[m.cursor].value; got != "zellij attach -c tunn" {
+		t.Fatalf("selected %q, want %q", got, "zellij attach -c tunn")
+	}
+}
+
+func TestChooseModelRejectsUnavailableMuxer(t *testing.T) {
+	t.Parallel()
+	m := newChooseModel(testChoices(), "herdr")
+	m, cmd := press(t, m, "enter")
+	if cmd != nil {
+		t.Fatal("enter on an unavailable muxer must not quit")
+	}
+	if !strings.Contains(m.errMsg, "herdr") || !strings.Contains(m.errMsg, "zsh") {
+		t.Fatalf("errMsg = %q, want mention of herdr and zsh", m.errMsg)
+	}
+	view := m.View().Content
+	if !strings.Contains(view, m.errMsg) {
+		t.Errorf("View() missing warning %q:\n%s", m.errMsg, view)
+	}
+
+	// Moving cursor clears errMsg.
+	m, _ = press(t, m, "down")
+	if m.errMsg != "" {
+		t.Errorf("errMsg after down = %q, want empty", m.errMsg)
+	}
+
+	// Trigger again and verify up also clears errMsg.
+	m, _ = press(t, m, "up", "enter")
+	if m.errMsg == "" {
+		t.Fatal("expected errMsg after re-selecting unavailable muxer")
+	}
+	m, _ = press(t, m, "up")
+	if m.errMsg != "" {
+		t.Errorf("errMsg after up = %q, want empty", m.errMsg)
+	}
+}
+
+func TestShellChoicesMarksUnavailableFromLookPath(t *testing.T) {
+	origLookPath := lookPath
+	t.Cleanup(func() { lookPath = origLookPath })
+	lookPath = func(file string) (string, error) {
+		if file == "zellij" {
+			return "/usr/local/bin/zellij", nil
+		}
+		return "", errors.New("not found")
+	}
+
+	choices := shellChoices()
+	sawZellij, sawHerdr := false, false
+	for _, c := range choices {
+		switch c.label {
+		case "zellij":
+			sawZellij = true
+			if c.unavailable || c.note != "installed" {
+				t.Errorf("zellij = %+v, want unavailable=false note=installed", c)
+			}
+		case "herdr":
+			sawHerdr = true
+			if !c.unavailable || c.note != "not installed" {
+				t.Errorf("herdr = %+v, want unavailable=true note=%q", c, "not installed")
+			}
+		}
+	}
+	if !sawZellij || !sawHerdr {
+		t.Fatalf("missing expected muxers: sawZellij=%v sawHerdr=%v", sawZellij, sawHerdr)
 	}
 }
 
