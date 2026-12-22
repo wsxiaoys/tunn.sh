@@ -184,6 +184,12 @@ type natRouter struct {
 	// for Symmetric it is unused and sym carries the per-destination mapping.
 	pinholes map[netip.AddrPort]bool
 	sym      map[netip.AddrPort]uint16
+	// portMaps holds explicit inbound port-forwarding rules (e.g. PCP /
+	// NAT-PMP / UPnP) keyed by external UDP port; portMapPeers remembers which
+	// mapped external port admitted a remote peer so outbound replies reuse
+	// that exact external port.
+	portMaps     map[uint16]bool
+	portMapPeers map[netip.AddrPort]uint16
 	// conePort is the single stable mapping port (Cone).
 	conePort   uint16
 	nextMapped uint16
@@ -341,6 +347,52 @@ func (e *Endpoint) SetImpairment(imp Impairment) { e.imp.Store(&imp) }
 // socket.
 func (e *Endpoint) Blackhole(on bool) { e.blackhole.Store(on) }
 
+// AddPortMap installs an explicit inbound UDP port-forwarding rule on the
+// endpoint's NAT router (modelling PCP / NAT-PMP / UPnP IGD). Unsolicited
+// inbound WAN datagrams arriving at (extIP, extPort) are admitted and routed
+// to the endpoint, and outbound replies to those peers reuse extPort. When
+// extPort is 0, the router allocates a fresh external port. Returns the mapped
+// public AddrPort (or the endpoint's PublicAddr for a Public endpoint).
+func (e *Endpoint) AddPortMap(extPort uint16) netip.AddrPort {
+	if e.nat == nil {
+		return netip.AddrPortFrom(e.publicIP, e.privatePort)
+	}
+	e.nat.mu.Lock()
+	defer e.nat.mu.Unlock()
+	if extPort == 0 {
+		e.nat.nextMapped++
+		extPort = e.nat.nextMapped
+	}
+	if e.nat.portMaps == nil {
+		e.nat.portMaps = map[uint16]bool{}
+	}
+	e.nat.portMaps[extPort] = true
+	ap := netip.AddrPortFrom(e.nat.extIP, extPort)
+	e.wan.mu.Lock()
+	e.wan.registerLocked(ap, e)
+	e.wan.mu.Unlock()
+	return ap
+}
+
+// RemovePortMap deletes an explicit inbound UDP port-forwarding rule installed
+// by AddPortMap.
+func (e *Endpoint) RemovePortMap(extPort uint16) {
+	if e.nat == nil || extPort == 0 {
+		return
+	}
+	e.nat.mu.Lock()
+	defer e.nat.mu.Unlock()
+	delete(e.nat.portMaps, extPort)
+	for peer, p := range e.nat.portMapPeers {
+		if p == extPort {
+			delete(e.nat.portMapPeers, peer)
+		}
+	}
+	e.wan.mu.Lock()
+	e.wan.unregisterLocked(netip.AddrPortFrom(e.nat.extIP, extPort))
+	e.wan.mu.Unlock()
+}
+
 // Rebind roams a NATed endpoint to a fresh external address: the old mapping and
 // every pinhole are dropped, so peers still using the old address reach nothing
 // until the endpoint sends again. A no-op for a Public endpoint.
@@ -353,11 +405,16 @@ func (e *Endpoint) Rebind() {
 	oldPort := e.nat.conePort
 	e.wan.mu.Lock()
 	e.wan.unregisterLocked(netip.AddrPortFrom(oldIP, oldPort))
+	for p := range e.nat.portMaps {
+		e.wan.unregisterLocked(netip.AddrPortFrom(oldIP, p))
+	}
 	e.wan.nextNatIP++
 	e.nat.extIP = netip.AddrFrom4([4]byte{203, 0, 113, byte(e.wan.nextNatIP)})
 	e.publicIP = e.nat.extIP
 	e.nat.pinholes = map[netip.AddrPort]bool{}
 	e.nat.sym = map[netip.AddrPort]uint16{}
+	e.nat.portMaps = nil
+	e.nat.portMapPeers = nil
 	// A cone keeps its mapped port across roaming (the address is what changes);
 	// re-register the route so a peer reaching the new address is admitted once
 	// a pinhole exists.
@@ -526,19 +583,23 @@ func (e *Endpoint) mapOut(dst netip.AddrPort) netip.AddrPort {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var port uint16
-	switch r.kind {
-	case Cone:
-		if r.conePort == 0 {
-			r.conePort = r.nextMapped
-		}
-		port = r.conePort
-		r.pinholes[dst] = true // restricted cone: sending opens the pinhole
-	default: // Symmetric
-		port = r.sym[dst]
-		if port == 0 {
-			r.nextMapped++
-			port = r.nextMapped
-			r.sym[dst] = port
+	if pmPort, ok := r.portMapPeers[dst]; ok && r.portMaps[pmPort] {
+		port = pmPort
+	} else {
+		switch r.kind {
+		case Cone:
+			if r.conePort == 0 {
+				r.conePort = r.nextMapped
+			}
+			port = r.conePort
+			r.pinholes[dst] = true // restricted cone: sending opens the pinhole
+		default: // Symmetric
+			port = r.sym[dst]
+			if port == 0 {
+				r.nextMapped++
+				port = r.nextMapped
+				r.sym[dst] = port
+			}
 		}
 	}
 	src := netip.AddrPortFrom(r.extIP, port)
@@ -578,6 +639,13 @@ func (e *Endpoint) admitInbound(dst, src netip.AddrPort) bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.portMaps[dst.Port()] {
+		if r.portMapPeers == nil {
+			r.portMapPeers = map[netip.AddrPort]uint16{}
+		}
+		r.portMapPeers[src] = dst.Port()
+		return true
+	}
 	switch r.kind {
 	case Cone:
 		return r.pinholes[src]

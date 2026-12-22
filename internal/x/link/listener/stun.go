@@ -270,6 +270,7 @@ func (l *Listener) networkChanged(ctx context.Context) {
 		l.stun.cancelRefresh()
 		gen = l.stun.resetForNetworkChange()
 	}
+	l.pm.networkChanged()
 	l.publish()
 	l.reloadMDNS()
 	l.refreshStatus()
@@ -298,7 +299,7 @@ func (l *Listener) keepaliveStun(ctx context.Context) {
 		return
 	}
 	defer l.stun.mu.Unlock()
-	if l.stun.primaryV4 == nil || !l.stun.lastV4Mapped.IsValid() || l.NATClass() == "" {
+	if l.stun.primaryV4 == nil || !l.stun.lastV4Mapped.IsValid() || l.stun.natClass() == "" {
 		l.refreshStunLocked(ctx, false, 0)
 		return
 	}

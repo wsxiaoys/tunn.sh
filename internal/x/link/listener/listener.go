@@ -24,6 +24,7 @@ import (
 	"tunn.sh/internal/x/link/internal/mdns"
 	"tunn.sh/internal/x/link/internal/resume"
 	"tunn.sh/internal/x/netiface"
+	"tunn.sh/internal/x/portmap"
 	"tunn.sh/internal/x/stun"
 )
 
@@ -134,6 +135,17 @@ type Config struct {
 	// TUNN_MDNS / NoMDNS.
 	DisableMDNS bool
 
+	// DisablePortMap disables automatic router UDP port mapping (PCP, NAT-PMP,
+	// UPnP IGD). Port mapping is also disabled automatically when WAN STUN is
+	// disabled or Advertise is set.
+	DisablePortMap bool
+
+	// PortMap optionally supplies base configuration for the automatic router
+	// port mapper (e.g. LookupGateway, GatewayPort, Lifetime, ProbeTimeout).
+	// Port, Log, and OnChange are always filled by the listener. Nil uses
+	// defaults.
+	PortMap *portmap.Config
+
 	// DisableResume disables the session-resume manager. When false (default),
 	// New starts the resume.Manager accept loop immediately.
 	DisableResume bool
@@ -181,6 +193,9 @@ type Config struct {
 
 	// mdnsTransports injects in-memory mDNS transports for in-package tests.
 	mdnsTransports []mdns.Transport
+
+	// newPortMapper injects a mock portMapper for in-package tests.
+	newPortMapper func(portmap.Config) portMapper
 }
 
 // tokenTable records the short-lived punch tokens handed to callers over the
@@ -282,6 +297,7 @@ func (t *tokenTable) pruneLocked() {
 //   - tickets (ticketKeyState): rung-3 TLS ticket key rotation (tickets.mu, leaf)
 //   - stun (stunState): STUN transactions & published srflx/NAT state
 //     (stun.mu -> stun.stateMu; stun.cancelMu is a leaf)
+//   - pm (portmapState): router port-mapping state & lifecycle (pm.mu, leaf)
 //   - mdns (mdnsState): room-scoped LAN token & mDNS service (mdns.mu, leaf)
 //   - admission (quicAdmission): QUIC Retry rate limiter & unauth handshake cap
 //     (admission.mu, leaf)
@@ -304,6 +320,7 @@ type Listener struct {
 	punch     punchTable
 	tickets   ticketKeyState
 	stun      stunState
+	pm        portmapState
 	mdns      mdnsState
 	admission quicAdmission
 	resume    *resume.Manager
@@ -415,6 +432,16 @@ func New(cfg Config) (*Listener, error) {
 		return l, nil
 	}
 	l.stun.pc = stun.NewChanConn(l.quicTr.WriteTo, l.quicTr.Conn.LocalAddr, l.stun.ch, l.closed)
+	if !cfg.DisablePortMap && !sc.disabled() && cfg.Advertise == "" {
+		var pmCfg portmap.Config
+		if cfg.PortMap != nil {
+			pmCfg = *cfg.PortMap
+		}
+		pmCfg.Port = uint16(l.port)
+		pmCfg.Log = l.log
+		pmCfg.OnChange = l.onPortMapChange
+		l.pm.start(pmCfg, cfg.newPortMapper)
+	}
 	return l, nil
 }
 
@@ -509,23 +536,34 @@ func (l *Listener) Candidates() []link.Candidate {
 	}
 	addrs := netiface.List()
 	s4, s6 := l.stun.srflxPair()
-	return buildCandidates(addrs, l.port, s4, s6)
+	pm := l.pm.candidate()
+	return buildCandidatesWithPortMap(addrs, l.port, s4, s6, pm)
 }
 
 // buildCandidates merges local host addresses with optional IPv4 and IPv6
 // server-reflexive mappings. When srflx6 matches a local host IPv6 (Host, Port),
 // that endpoint is emitted once as srflx (STUN-verified) instead of duplicated.
 func buildCandidates(addrs []netiface.Addr, port int, srflx4, srflx6 *link.Candidate) []link.Candidate {
-	out := make([]link.Candidate, 0, len(addrs)+2)
+	return buildCandidatesWithPortMap(addrs, port, srflx4, srflx6, nil)
+}
+
+func buildCandidatesWithPortMap(addrs []netiface.Addr, port int, srflx4, srflx6, pmSrflx *link.Candidate) []link.Candidate {
+	out := make([]link.Candidate, 0, len(addrs)+3)
 	for _, a := range addrs {
 		h := a.IP.Unmap().String()
 		if srflx6 != nil && srflx6.Host == h && srflx6.Port == port {
+			continue
+		}
+		if pmSrflx != nil && pmSrflx.Host == h && pmSrflx.Port == port {
 			continue
 		}
 		out = append(out, link.Candidate{Type: "host", Host: h, Port: port})
 	}
 	if srflx4 != nil {
 		out = append(out, *srflx4)
+	}
+	if pmSrflx != nil && (srflx4 == nil || srflx4.Host != pmSrflx.Host || srflx4.Port != pmSrflx.Port) {
+		out = append(out, *pmSrflx)
 	}
 	if srflx6 != nil {
 		out = append(out, *srflx6)
@@ -535,12 +573,24 @@ func buildCandidates(addrs []netiface.Addr, port int, srflx4, srflx6 *link.Candi
 
 // NATClass returns the listener's current NAT classification ("" until the
 // first STUN gather or in relay-only mode, "disabled" when WAN STUN is off).
-// Nil-safe.
+// When an active public router port mapping is present, an otherwise symmetric
+// or unknown/uncompleted NAT classification is elevated to stun.NATCone because
+// the gateway holds an explicit endpoint-independent UDP pinhole. Nil-safe.
 func (l *Listener) NATClass() string {
 	if l == nil || l.port == 0 {
 		return ""
 	}
-	return l.stun.natClass()
+	nat := l.stun.natClass()
+	if nat == stun.NATDisabled {
+		return nat
+	}
+	if l.pm.candidate() != nil {
+		switch nat {
+		case "", stun.NATSymmetric, stun.NATUnknown, stun.NATStunTimeout, stun.NATUDPBlocked:
+			return stun.NATCone
+		}
+	}
+	return nat
 }
 
 // publish notifies the caller that candidates or NAT classification changed.
@@ -783,6 +833,7 @@ func (l *Listener) Close() error {
 	}
 	l.closeOnce.Do(func() {
 		l.stun.cancelRefresh()
+		l.pm.close()
 		l.mdns.close()
 		close(l.closed)
 		if l.resume != nil {
