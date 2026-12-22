@@ -1045,7 +1045,8 @@ func TestMixedProxyExitSelfIPBypass(t *testing.T) {
 		t.Fatalf("after switch calls: direct=%v exit=%v", dCalls, eCalls)
 	}
 
-	// 7. Private and loopback RemoteIP are NEVER bypassed via DirectDial.
+	// 7. Private and loopback IPs (not self-port) route direct via exitroute
+	// (ModeAll), while self-port remains refused.
 	for _, tc := range []struct {
 		node string
 		ip   string
@@ -1065,13 +1066,24 @@ func TestMixedProxyExitSelfIPBypass(t *testing.T) {
 		_, _ = io.WriteString(scPriv, "priv")
 		privReply, _ := io.ReadAll(scPriv)
 		_ = scPriv.Close()
-		if string(privReply) != "exit:priv" {
-			t.Fatalf("private/loopback %s reply = %q, want exit:priv", tc.ip, privReply)
+		if string(privReply) != "direct:priv" {
+			t.Fatalf("private/loopback %s reply = %q, want direct:priv", tc.ip, privReply)
 		}
 		dCalls, eCalls = getCalls()
-		if len(dCalls) != 0 || len(eCalls) != 1 {
-			t.Fatalf("private/loopback %s bypassed via DirectDial: direct=%v exit=%v", tc.ip, dCalls, eCalls)
+		if len(dCalls) != 1 || dCalls[0] != net.JoinHostPort(tc.ip, "22") || len(eCalls) != 0 {
+			t.Fatalf("private/loopback %s calls: direct=%v exit=%v, want direct only", tc.ip, dCalls, eCalls)
 		}
+	}
+	selfPort := uint16(srv.Addr().(*net.TCPAddr).Port)
+	resetCalls()
+	scSelf, repSelf := socks5Connect(t, proxyAddr, socks5CmdConnect, "127.0.0.1", selfPort)
+	_ = scSelf.Close()
+	if repSelf != socks5RepConnectionNotAllowed {
+		t.Fatalf("SOCKS5 CONNECT self-port 127.0.0.1:%d rep = 0x%02x, want 0x02", selfPort, repSelf)
+	}
+	dCalls, eCalls = getCalls()
+	if len(dCalls) != 0 || len(eCalls) != 0 {
+		t.Fatalf("self-port calls: direct=%v exit=%v, want none", dCalls, eCalls)
 	}
 
 	// 8. Clear() clears RemoteIP so no bypass happens (and DialTCP returns ErrNoExitNode).
@@ -1089,4 +1101,149 @@ func TestMixedProxyExitSelfIPBypass(t *testing.T) {
 	if len(dCalls) != 0 || len(eCalls) != 0 {
 		t.Fatalf("after Clear() calls: direct=%v exit=%v, want none", dCalls, eCalls)
 	}
+}
+
+func TestMixedProxyDirectRoutingAndBypassIP(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		directCalls []string
+		exitCalls   []string
+	)
+	resetCalls := func() {
+		mu.Lock()
+		directCalls = nil
+		exitCalls = nil
+		mu.Unlock()
+	}
+	getCalls := func() ([]string, []string) {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), directCalls...), append([]string(nil), exitCalls...)
+	}
+
+	makeEcho := func(prefix string) net.Conn {
+		c1, c2 := net.Pipe()
+		go func() {
+			defer c2.Close()
+			buf := make([]byte, 64)
+			n, err := c2.Read(buf)
+			if err != nil {
+				return
+			}
+			_, _ = c2.Write(append([]byte(prefix+":"), buf[:n]...))
+		}()
+		return c1
+	}
+
+	c := NewClient(ClientConfig{
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{
+				Session: &fakeExitSession{
+					node: node.Name,
+					dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
+						mu.Lock()
+						exitCalls = append(exitCalls, net.JoinHostPort(host, fmt.Sprintf("%d", port)))
+						mu.Unlock()
+						return makeEcho("exit"), nil
+					},
+				},
+				PathKind: "direct-wan",
+			}, nil
+		},
+	})
+	defer c.Close()
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	relayResolvedIP := netip.MustParseAddr("198.51.100.10")
+	ampRelayIP := netip.MustParseAddr("203.0.113.42")
+
+	srv, err := NewMixedServer(MixedConfig{
+		Addr:        "127.0.0.1:0",
+		Client:      c,
+		DirectHosts: []string{"relay.tunn.test:2222", "198.51.100.99"},
+		ResolveDirect: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			if host == "relay.tunn.test" {
+				return []netip.Addr{relayResolvedIP}, nil
+			}
+			return nil, fmt.Errorf("unexpected lookup %q", host)
+		},
+		DirectDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			mu.Lock()
+			directCalls = append(directCalls, addr)
+			mu.Unlock()
+			return makeEcho("direct"), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMixedServer: %v", err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+	proxyAddr := ln.Addr().String()
+
+	// Wait for async DirectHosts DNS seeding to populate relayResolvedIP.
+	eventually(t, 2*time.Second, "DirectHosts resolved IP seeded", func() bool {
+		return srv.IsBypassIP(relayResolvedIP)
+	})
+	if !srv.IsBypassIP(netip.MustParseAddr("198.51.100.99")) {
+		t.Fatal("literal IP in DirectHosts was not seeded into bypassIPs")
+	}
+
+	// Dynamic amp relay IP via AddBypassIP.
+	srv.AddBypassIP(ampRelayIP)
+	if !srv.IsBypassIP(ampRelayIP) {
+		t.Fatalf("IsBypassIP(%s) = false after AddBypassIP", ampRelayIP)
+	}
+
+	dialSOCKS := func(host string, port uint16, wantPrefix string) {
+		t.Helper()
+		resetCalls()
+		sc, rep := socks5Connect(t, proxyAddr, socks5CmdConnect, host, port)
+		if rep != socks5RepSuccess {
+			_ = sc.Close()
+			t.Fatalf("SOCKS5 CONNECT %s:%d rep = 0x%02x, want 0x00", host, port, rep)
+		}
+		_, _ = io.WriteString(sc, "hi")
+		reply, _ := io.ReadAll(sc)
+		_ = sc.Close()
+		if string(reply) != wantPrefix+":hi" {
+			t.Fatalf("SOCKS5 CONNECT %s:%d reply = %q, want %q", host, port, string(reply), wantPrefix+":hi")
+		}
+		dCalls, eCalls := getCalls()
+		if wantPrefix == "direct" {
+			if len(dCalls) != 1 || len(eCalls) != 0 {
+				t.Fatalf("%s:%d expected direct only, got direct=%v exit=%v", host, port, dCalls, eCalls)
+			}
+		} else {
+			if len(dCalls) != 0 || len(eCalls) != 1 {
+				t.Fatalf("%s:%d expected exit only, got direct=%v exit=%v", host, port, dCalls, eCalls)
+			}
+		}
+	}
+
+	// Direct-routed targets:
+	dialSOCKS("relay.tunn.test", 22, "direct")
+	dialSOCKS(relayResolvedIP.String(), 22, "direct")
+	dialSOCKS("198.51.100.99", 22, "direct")
+	dialSOCKS(ampRelayIP.String(), 443, "direct")
+	dialSOCKS("stun.cloudflare.com", 3478, "direct")
+	dialSOCKS("stun.chat.bilibili.com", 3478, "direct")
+	dialSOCKS("stun.miwifi.com", 3478, "direct")
+	dialSOCKS("printer.local", 631, "direct")
+	dialSOCKS("router.lan", 80, "direct")
+	dialSOCKS("localhost", 8080, "direct")
+
+	// Public targets still route through ExitClient:
+	dialSOCKS("example.com", 443, "exit")
+	dialSOCKS("1.1.1.1", 443, "exit")
 }
