@@ -9,11 +9,51 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
+
+// ExcludeProxyEnv is a comma-separated list of proxy host:port addresses (for
+// example tunn up's own MixedServer listener) that ssh443 must never select
+// from HTTP_PROXY/HTTPS_PROXY, preventing self-proxy loops across child
+// `tunn _ssh443` / `tunn dial` processes.
+const ExcludeProxyEnv = "TUNN_SSH443_EXCLUDE_PROXY"
+
+var (
+	excludedProxiesMu sync.RWMutex
+	excludedProxies   = map[string]int{}
+)
+
+// ExcludeProxyAddr registers a local proxy listen address (host:port) so
+// in-process ssh443 dials ignore HTTP_PROXY/HTTPS_PROXY pointing at it. When
+// addr is on loopback (127.0.0.0/8, ::1, or localhost), any loopback alias on
+// the same port (127.0.0.1:<port>, localhost:<port>, [::1]:<port>) is excluded.
+// Call the returned function to remove the registration.
+func ExcludeProxyAddr(addr string) func() {
+	addr = strings.TrimSpace(addr)
+	if _, port, err := net.SplitHostPort(addr); err != nil || port == "" {
+		return func() {}
+	}
+	excludedProxiesMu.Lock()
+	excludedProxies[addr]++
+	excludedProxiesMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			excludedProxiesMu.Lock()
+			if n := excludedProxies[addr]; n <= 1 {
+				delete(excludedProxies, addr)
+			} else {
+				excludedProxies[addr] = n - 1
+			}
+			excludedProxiesMu.Unlock()
+		})
+	}
+}
 
 // proxyTLSConfig builds the TLS config used when dialing an https:// proxy.
 // It is a var so tests can supply a local CA without changing the public API.
@@ -45,7 +85,93 @@ func proxyFromEnv(scheme, targetAddr string) (*url.URL, error) {
 	if !shouldUseProxy(targetAddr, getEnvAny("NO_PROXY", "no_proxy")) {
 		return nil, nil
 	}
-	return parseProxyURL(raw)
+	u, err := parseProxyURL(raw)
+	if err != nil {
+		return nil, err
+	}
+	if isExcludedProxy(u) {
+		return nil, nil
+	}
+	return u, nil
+}
+
+func isExcludedProxy(u *url.URL) bool {
+	excludedProxiesMu.RLock()
+	for addr := range excludedProxies {
+		if proxyMatchesExcluded(u, addr) {
+			excludedProxiesMu.RUnlock()
+			return true
+		}
+	}
+	excludedProxiesMu.RUnlock()
+
+	if raw := os.Getenv(ExcludeProxyEnv); raw != "" {
+		for _, entry := range strings.Split(raw, ",") {
+			if proxyMatchesExcluded(u, entry) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func proxyHostPort(u *url.URL) (host, port string, ok bool) {
+	if u == nil {
+		return "", "", false
+	}
+	host = strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "" {
+		return "", "", false
+	}
+	port = u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		default:
+			return "", "", false
+		}
+	}
+	return host, port, true
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
+		return ip.Unmap().IsLoopback()
+	}
+	return false
+}
+
+func proxyMatchesExcluded(u *url.URL, excluded string) bool {
+	pHost, pPort, ok := proxyHostPort(u)
+	if !ok {
+		return false
+	}
+	eHost, ePort, err := net.SplitHostPort(strings.TrimSpace(excluded))
+	if err != nil || ePort == "" {
+		return false
+	}
+	if pPort != ePort {
+		return false
+	}
+	eHost = strings.TrimRight(strings.ToLower(strings.Trim(strings.TrimSpace(eHost), "[]")), ".")
+	if eHost == "" {
+		return false
+	}
+	if isLoopbackHost(eHost) && isLoopbackHost(pHost) {
+		return true
+	}
+	if pIP, err := netip.ParseAddr(pHost); err == nil && pIP.Zone() == "" {
+		if eIP, err := netip.ParseAddr(eHost); err == nil && eIP.Zone() == "" {
+			return pIP.Unmap() == eIP.Unmap()
+		}
+	}
+	return pHost == eHost
 }
 
 func getEnvAny(names ...string) string {

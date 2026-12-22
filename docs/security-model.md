@@ -269,11 +269,12 @@ content:
     closed if a pinned key changes). Malformed or multi-label `.tunn` hosts are
     rejected fail-closed so they never leak to the exit node or direct dialer,
     and requests targeting the proxy's own loopback port are blocked
-    (`isSelfTarget`). Local/private/LAN targets, central relay/STUN/AMP relay
-    hosts, and the active Exit Node's own public IP are routed direct via
-    `internal/exitroute` and the bypass IP set to avoid routing loops; other
-    public internet destinations are routed through the active Exit Node over
-    `tunn-exit/1` (and rejected when no Exit Node is selected).
+    (`isSelfTarget`). Local/private/LAN targets, STUN hosts (and UDP/3478 STUN
+    probes), external AMP/peer relay endpoints, and the active Exit Node's own
+    public IP are routed direct via `internal/exitroute` and the bypass IP set
+    to avoid routing loops; other public internet destinations (including
+    `tunn.sh`) are routed through the active Exit Node over `tunn-exit/1` (and
+    rejected when no Exit Node is selected).
 - **Mobile System VPN (`internal/tun`):** On iOS (`NEPacketTunnelProvider`) and
   Android (`VpnService`), the optional, user-initiated System VPN hands the OS
   TUN file descriptor to an in-process gVisor userspace netstack with built-in

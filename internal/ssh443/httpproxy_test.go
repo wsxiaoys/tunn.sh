@@ -198,7 +198,7 @@ func startConnectProxy(t *testing.T, opts connectProxyOpts) (string, func() []co
 
 func clearProxyEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"} {
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", ExcludeProxyEnv} {
 		t.Setenv(k, "")
 	}
 }
@@ -499,6 +499,94 @@ func TestShouldUseProxy(t *testing.T) {
 		if got := shouldUseProxy(tc.target, tc.noProxy); got != tc.want {
 			t.Errorf("shouldUseProxy(%q, %q) = %v, want %v", tc.target, tc.noProxy, got, tc.want)
 		}
+	}
+}
+
+func TestExcludeProxyAddrLoopbackAliasesAndCleanup(t *testing.T) {
+	clearProxyEnv(t)
+
+	cleanup1 := ExcludeProxyAddr("127.0.0.1:22880")
+	t.Cleanup(cleanup1)
+
+	// Loopback aliases on the excluded port must be ignored for both ws and wss.
+	excludedURLs := []string{
+		"http://127.0.0.1:22880",
+		"http://localhost:22880",
+		"http://LOCALHOST.:22880",
+		"http://sub.localhost:22880",
+		"http://[::1]:22880",
+		"http://127.0.0.2:22880",
+		"https://[::1]:22880",
+		"http://user:pass@localhost:22880",
+		"127.0.0.1:22880",
+	}
+	for _, raw := range excludedURLs {
+		t.Setenv("HTTPS_PROXY", raw)
+		t.Setenv("HTTP_PROXY", raw)
+		for _, scheme := range []string{"wss", "ws"} {
+			if u, err := proxyFromEnv(scheme, "tunn.sh:443"); err != nil || u != nil {
+				t.Errorf("proxyFromEnv(%s) with proxy %q = (%v, %v), want (nil, nil)", scheme, raw, u, err)
+			}
+		}
+	}
+
+	// Different loopback port or non-loopback proxy on the same port must still be selected.
+	allowedURLs := []string{
+		"http://127.0.0.1:3128",
+		"http://localhost:3128",
+		"http://[::1]:3128",
+		"http://proxy.corp.example:22880",
+	}
+	for _, raw := range allowedURLs {
+		t.Setenv("HTTPS_PROXY", raw)
+		if u, err := proxyFromEnv("wss", "tunn.sh:443"); err != nil || u == nil {
+			t.Errorf("proxyFromEnv(wss) with allowed proxy %q = (%v, %v), want non-nil proxy", raw, u, err)
+		}
+	}
+
+	// Refcounted registration: a second registration keeps the exclusion active
+	// until both cleanups run.
+	cleanup2 := ExcludeProxyAddr("127.0.0.1:22880")
+	t.Setenv("HTTPS_PROXY", "http://localhost:22880")
+	cleanup1()
+	cleanup1() // idempotent
+	if u, err := proxyFromEnv("wss", "tunn.sh:443"); err != nil || u != nil {
+		t.Fatalf("after first cleanup while refcount=1: got (%v, %v), want (nil, nil)", u, err)
+	}
+	cleanup2()
+	if u, err := proxyFromEnv("wss", "tunn.sh:443"); err != nil || u == nil {
+		t.Fatalf("after second cleanup: got (%v, %v), want non-nil proxy", u, err)
+	}
+}
+
+func TestExcludeProxyEnvAndDialSkipsExcludedProxy(t *testing.T) {
+	clearProxyEnv(t)
+	key := testSigner(t)
+
+	// Start a reject-all local proxy so any accidental use fails with 403 and records a hit.
+	proxyAddr, records := startConnectProxy(t, connectProxyOpts{rejectStatus: http.StatusForbidden})
+	_, port, err := net.SplitHostPort(proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Configure HTTPS_PROXY via localhost:<port>, and exclude 127.0.0.1:<port> via ExcludeProxyEnv
+	// (matching what a child `tunn _ssh443` process inherits from `tunn up`).
+	t.Setenv("HTTPS_PROXY", "http://localhost:"+port)
+	t.Setenv(ExcludeProxyEnv, "127.0.0.1:9999,127.0.0.1:"+port)
+
+	if u, err := proxyFromEnv("wss", "tunn.sh:443"); err != nil || u != nil {
+		t.Fatalf("proxyFromEnv(wss) with ExcludeProxyEnv = (%v, %v), want (nil, nil)", u, err)
+	}
+
+	// DialTLS to unresolvable relay.invalid:443 must attempt direct dial and never touch the proxy.
+	if _, err := DialTLS(context.Background(), "relay.invalid:443", key, nil); err == nil {
+		t.Fatal("expected direct dial to relay.invalid to fail")
+	} else if strings.Contains(err.Error(), "proxy connect") {
+		t.Fatalf("excluded proxy was contacted: %v", err)
+	}
+	if n := len(records()); n != 0 {
+		t.Fatalf("excluded proxy received %d CONNECT requests, want 0", n)
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
@@ -1123,10 +1124,9 @@ func TestRefreshExitNodesCancelledWaiterDoesNotCorruptSharedFetch(t *testing.T) 
 }
 
 func TestUpExitDirectHosts(t *testing.T) {
-	// Empty relay defaults to upDefaultRelay + stun.DefaultSecondaries.
-	def := upExitDirectHosts("")
-	if len(def) == 0 || def[0] != upDefaultRelay {
-		t.Fatalf("upExitDirectHosts('') = %v, want first entry %q", def, upDefaultRelay)
+	def := upExitDirectHosts()
+	if len(def) == 0 {
+		t.Fatalf("upExitDirectHosts() = empty, want STUN secondary hosts")
 	}
 	hasHost := func(list []string, want string) bool {
 		for _, h := range list {
@@ -1136,6 +1136,9 @@ func TestUpExitDirectHosts(t *testing.T) {
 		}
 		return false
 	}
+	if hasHost(def, upDefaultRelay) {
+		t.Fatalf("upExitDirectHosts() unexpectedly contains central relay %q: %v", upDefaultRelay, def)
+	}
 	for _, raw := range stun.DefaultSecondaries {
 		h := raw
 		if hostOnly, _, err := net.SplitHostPort(raw); err == nil {
@@ -1143,26 +1146,49 @@ func TestUpExitDirectHosts(t *testing.T) {
 		}
 		h = strings.ToLower(strings.TrimRight(strings.TrimSpace(h), "."))
 		if !hasHost(def, h) {
-			t.Errorf("upExitDirectHosts('') missing STUN host %q: %v", h, def)
+			t.Errorf("upExitDirectHosts() missing STUN host %q: %v", h, def)
 		}
 	}
+}
 
-	// Custom relay with port, uppercase, and trailing dot is normalized.
-	custom := upExitDirectHosts("Relay.Example.COM.:2222")
-	if len(custom) == 0 || custom[0] != "relay.example.com" {
-		t.Fatalf("upExitDirectHosts(custom) = %v, want first entry relay.example.com", custom)
+func TestExcludeUpSelfProxy(t *testing.T) {
+	t.Setenv(ssh443.ExcludeProxyEnv, "")
+	_ = os.Unsetenv(ssh443.ExcludeProxyEnv)
+
+	cleanup1 := excludeUpSelfProxy("127.0.0.1:22880")
+	if got := os.Getenv(ssh443.ExcludeProxyEnv); got != "127.0.0.1:22880" {
+		t.Fatalf("%s = %q, want 127.0.0.1:22880", ssh443.ExcludeProxyEnv, got)
+	}
+	cleanup2 := excludeUpSelfProxy("127.0.0.1:23880")
+	if got := os.Getenv(ssh443.ExcludeProxyEnv); got != "127.0.0.1:22880,127.0.0.1:23880" {
+		t.Fatalf("%s = %q, want 127.0.0.1:22880,127.0.0.1:23880", ssh443.ExcludeProxyEnv, got)
+	}
+	cleanup2()
+	if got := os.Getenv(ssh443.ExcludeProxyEnv); got != "127.0.0.1:22880" {
+		t.Fatalf("after cleanup2, %s = %q, want 127.0.0.1:22880", ssh443.ExcludeProxyEnv, got)
+	}
+	cleanup1()
+	cleanup1() // idempotent
+	if _, ok := os.LookupEnv(ssh443.ExcludeProxyEnv); ok {
+		t.Fatalf("after cleanup1, %s should be unset", ssh443.ExcludeProxyEnv)
 	}
 }
 
 func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
+	t.Setenv(ssh443.ExcludeProxyEnv, "")
+	_ = os.Unsetenv(ssh443.ExcludeProxyEnv)
 
 	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
 	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+
+	stunHost := upExitDirectHosts()[0]
+	stunIP := netip.MustParseAddr("198.51.100.55")
+	relayIP := netip.MustParseAddr("198.51.100.66")
 
 	var (
 		capturedDirectHosts []string
@@ -1173,10 +1199,14 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 		capturedDirectHosts = append([]string(nil), cfg.DirectHosts...)
 		// Avoid real DNS lookups in tests.
 		cfg.ResolveDirect = func(ctx context.Context, host string) ([]netip.Addr, error) {
-			if host == "relay.example.test" {
-				return []netip.Addr{netip.MustParseAddr("198.51.100.55")}, nil
+			switch host {
+			case stunHost:
+				return []netip.Addr{stunIP}, nil
+			case "relay.example.test":
+				return []netip.Addr{relayIP}, nil
+			default:
+				return nil, nil
 			}
-			return nil, nil
 		}
 		srv, err := origNewExitServer(cfg)
 		capturedSrv = srv
@@ -1203,35 +1233,67 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 		cancel()
 		t.Fatalf("serveUp did not become ready (stderr %q)", stderr.String())
 	}
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-doneCh:
-		case <-time.After(5 * time.Second):
-		}
-	})
 
-	if len(capturedDirectHosts) == 0 || capturedDirectHosts[0] != "relay.example.test" {
-		t.Fatalf("captured DirectHosts = %v, want relay.example.test first", capturedDirectHosts)
+	for _, h := range capturedDirectHosts {
+		if h == "relay.example.test" || h == upDefaultRelay {
+			cancel()
+			<-doneCh
+			t.Fatalf("captured DirectHosts unexpectedly contains relay host %q: %v", h, capturedDirectHosts)
+		}
+	}
+	if len(capturedDirectHosts) == 0 || capturedDirectHosts[0] != stunHost {
+		cancel()
+		<-doneCh
+		t.Fatalf("captured DirectHosts = %v, want %q first", capturedDirectHosts, stunHost)
 	}
 	if capturedSrv == nil {
+		cancel()
+		<-doneCh
 		t.Fatal("capturedSrv is nil")
 	}
 
-	// Verify DirectHosts seeding populated the relay's resolved IP.
+	// Verify serveUp excluded its own MixedServer listen address for ssh443.
+	exitAddr := capturedSrv.Addr().String()
+	if got := os.Getenv(ssh443.ExcludeProxyEnv); got != exitAddr {
+		cancel()
+		<-doneCh
+		t.Fatalf("%s = %q while serveUp running, want %q", ssh443.ExcludeProxyEnv, got, exitAddr)
+	}
+
+	// Verify DirectHosts seeding populated the STUN host's resolved IP, not the relay IP.
 	deadline := time.Now().Add(2 * time.Second)
-	for !capturedSrv.IsBypassIP(netip.MustParseAddr("198.51.100.55")) && time.Now().Before(deadline) {
+	for !capturedSrv.IsBypassIP(stunIP) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !capturedSrv.IsBypassIP(netip.MustParseAddr("198.51.100.55")) {
-		t.Fatal("DirectHosts resolved relay IP was not seeded into MixedServer bypassIPs")
+	if !capturedSrv.IsBypassIP(stunIP) {
+		cancel()
+		<-doneCh
+		t.Fatal("DirectHosts resolved STUN IP was not seeded into MixedServer bypassIPs")
+	}
+	if capturedSrv.IsBypassIP(relayIP) {
+		cancel()
+		<-doneCh
+		t.Fatal("relay IP was unexpectedly seeded into MixedServer bypassIPs")
 	}
 
 	// Verify AddBypassIP updates MixedServer dynamically (used by OnPeerEndpoint).
 	ampIP := netip.MustParseAddr("203.0.113.88")
 	capturedSrv.AddBypassIP(ampIP)
 	if !capturedSrv.IsBypassIP(ampIP) {
+		cancel()
+		<-doneCh
 		t.Fatalf("MixedServer.IsBypassIP(%s) = false after AddBypassIP", ampIP)
+	}
+
+	// Verify shutdown cleans up ExcludeProxyEnv.
+	cancel()
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveUp did not exit after cancel")
+	}
+	if got, ok := os.LookupEnv(ssh443.ExcludeProxyEnv); ok {
+		t.Fatalf("%s = %q after serveUp shutdown, want unset", ssh443.ExcludeProxyEnv, got)
 	}
 }
 

@@ -76,9 +76,9 @@ type MixedConfig struct {
 	// bypass IPs, and the active exit node's own public IP).
 	// Defaults to (&net.Dialer{}).DialContext.
 	DirectDial func(ctx context.Context, network, addr string) (net.Conn, error)
-	// DirectHosts optionally specifies hostnames or literal IPs (e.g. central
-	// relay and STUN hosts) that always route direct without entering the exit
-	// tunnel. Hostnames are also asynchronously resolved into the bypass IP set.
+	// DirectHosts optionally specifies hostnames or literal IPs (e.g. STUN
+	// hosts) that always route direct without entering the exit tunnel.
+	// Hostnames are also asynchronously resolved into the bypass IP set.
 	DirectHosts []string
 	// ResolveDirect optionally overrides DNS resolution used for seeding
 	// DirectHosts and resolving direct SOCKS5 UDP domain targets.
@@ -529,8 +529,8 @@ func (s *MixedServer) seedDirectHosts(hosts []string) {
 }
 
 // AddBypassIP adds ip to the server's always-direct bypass set so traffic to
-// tunnel endpoints (central relay, external peer relays, exit candidates)
-// routes direct instead of entering the exit tunnel.
+// tunnel endpoints (external AMP/peer relays, exit candidates) routes direct
+// instead of entering the exit tunnel.
 func (s *MixedServer) AddBypassIP(ip netip.Addr) {
 	if s == nil || !ip.IsValid() || ip.Zone() != "" {
 		return
