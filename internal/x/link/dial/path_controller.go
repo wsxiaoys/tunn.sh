@@ -712,7 +712,7 @@ func (pc *pathController) canSwitchToWithLoss(cand pathSnapshot, curRTT time.Dur
 
 	if !haveCur {
 		curRTT = 0
-		if isDeg && cand.resolvedTier() == pathDirect && cand.RTT >= DirectDegradeRTTThreshold {
+		if isDeg && cand.ResolvedTier() == pathDirect && cand.RTT >= DirectDegradeRTTThreshold {
 			return false
 		}
 	}

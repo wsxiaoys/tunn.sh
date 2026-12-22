@@ -43,13 +43,13 @@ func TestPathScoreTierBonusesAndEffectiveCost(t *testing.T) {
 	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100), LossRate: 0.10}); got != ms(155) {
 		t.Fatalf("effectiveCost(direct-wan 100ms 10%% loss) = %s, want 155ms", got)
 	}
-	if !(pathSnapshot{Tier: pathDirect, RTT: ms(100), LossRate: DirectDegradeLossRate}).isLossDegraded() {
+	if !(pathSnapshot{Tier: pathDirect, RTT: ms(100), LossRate: DirectDegradeLossRate}).IsLossDegraded() {
 		t.Fatal("expected loss rate 0.25 at 100ms RTT to count as loss-degraded")
 	}
-	if (pathSnapshot{Tier: pathDirect, RTT: ms(20), LossRate: DirectDegradeLossRate}).isLossDegraded() {
+	if (pathSnapshot{Tier: pathDirect, RTT: ms(20), LossRate: DirectDegradeLossRate}).IsLossDegraded() {
 		t.Fatal("moderate loss at 20ms (<100ms) should not trigger loss-degraded")
 	}
-	if !(pathSnapshot{Tier: pathDirect, RTT: ms(20), LossRate: DirectDegradeSevereLossRate}).isLossDegraded() {
+	if !(pathSnapshot{Tier: pathDirect, RTT: ms(20), LossRate: DirectDegradeSevereLossRate}).IsLossDegraded() {
 		t.Fatal("severe loss >=0.30 should trigger loss-degraded regardless of RTT")
 	}
 }
@@ -114,7 +114,7 @@ func TestPathScoreReversibilityGrid(t *testing.T) {
 				if ab && ba {
 					t.Fatalf("reversibility violated under %+v: both A->B and B->A true for A=%+v B=%+v", opts, a, b)
 				}
-				if ab && !a.isLossDegraded() && b.RTT > 0 && effectiveCost(b) >= effectiveCost(a) {
+				if ab && !a.IsLossDegraded() && b.RTT > 0 && effectiveCost(b) >= effectiveCost(a) {
 					t.Fatalf("switch accepted without strict cost improvement under %+v: A=%+v (cost=%s) B=%+v (cost=%s)",
 						opts, a, effectiveCost(a), b, effectiveCost(b))
 				}

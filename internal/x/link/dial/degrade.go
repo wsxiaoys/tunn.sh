@@ -11,6 +11,7 @@ import (
 
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/resume"
+	"tunn.sh/internal/x/link/pathscore"
 )
 
 const (
@@ -24,21 +25,21 @@ const (
 	DirectDegradeSampleTimeout = 2 * time.Second
 	// DirectDegradeRTTThreshold is the RTT above which a direct path becomes
 	// suspect when it has doubled over its observed baseline (or lacks one).
-	DirectDegradeRTTThreshold = 300 * time.Millisecond
+	DirectDegradeRTTThreshold = pathscore.DegradeRTTThreshold
 	// DirectDegradeHardRTT is the RTT above which any direct path is suspect
 	// regardless of baseline.
-	DirectDegradeHardRTT = 500 * time.Millisecond
+	DirectDegradeHardRTT = pathscore.DegradeHardRTT
 	// DirectDegradeLossRate is the QUIC packet loss ratio that marks direct
 	// suspect when RTT is at least DirectDegradeLossMinRTT.
-	DirectDegradeLossRate = 0.25
+	DirectDegradeLossRate = pathscore.DegradeLossRate
 	// DirectDegradeMinPackets is the minimum packet delta required before
 	// evaluating a QUIC packet loss window.
-	DirectDegradeMinPackets = 8
+	DirectDegradeMinPackets = pathscore.DegradeMinPackets
 	// DirectDegradeLossMinRTT gates moderate-loss degradation so low-latency
 	// links with minor reordering do not prematurely downgrade.
-	DirectDegradeLossMinRTT = 100 * time.Millisecond
+	DirectDegradeLossMinRTT = pathscore.DegradeLossMinRTT
 	// DirectDegradeSevereLossRate marks direct suspect regardless of RTT.
-	DirectDegradeSevereLossRate = 0.30
+	DirectDegradeSevereLossRate = pathscore.DegradeSevereLossRate
 )
 
 // maxPortHops bounds how many fresh-source-port hops a single direct-path
@@ -222,13 +223,7 @@ func (r *runner) directHoldRemaining(cooldown time.Duration) time.Duration {
 }
 
 func isRTTSuspect(rtt, baseRTT time.Duration) bool {
-	if rtt >= DirectDegradeHardRTT {
-		return true
-	}
-	if rtt >= DirectDegradeRTTThreshold && (baseRTT <= 0 || rtt >= baseRTT*2) {
-		return true
-	}
-	return false
+	return pathscore.IsRTTSuspect(rtt, baseRTT)
 }
 
 func (r *runner) clearSuspectLocked() {
@@ -274,9 +269,7 @@ func (r *runner) evalStatsWindowLocked(curRTT time.Duration) (enough, lossBad bo
 		if sent == 0 {
 			return false
 		}
-		rate := float64(lost) / float64(sent)
-		return rate >= DirectDegradeSevereLossRate ||
-			(rate >= DirectDegradeLossRate && evalRTT >= DirectDegradeLossMinRTT)
+		return pathscore.IsLossDegraded(float64(lost)/float64(sent), evalRTT)
 	}
 	if deltaSent < DirectDegradeMinPackets {
 		combSent := h.prevWinSent + deltaSent
