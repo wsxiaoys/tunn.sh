@@ -374,6 +374,73 @@ void main() {
   );
 
   testWidgets(
+    'portrait iPad alert tap closes the open sidebar overlay before focusing the target',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.view.physicalSize = const Size(834, 1194);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final wsSession = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 'p-wide', title: 'main', active: true)],
+        ),
+      );
+      final boxSession = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 'p-target', title: 'build', active: true)],
+        ),
+      );
+      final shell = await bootShell(
+        tester,
+        sessions: {'workstation-a': wsSession, 'build-box': boxSession},
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('wide-node-row-workstation-a')),
+      );
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+
+      // Open the portrait overlay sidebar; an alert on another node still
+      // surfaces above the workspace.
+      await tester.tap(find.byKey(const ValueKey('wide-sidebar-toggle')));
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('tablet-sidebar-overlay')),
+        findsOneWidget,
+      );
+      shell.controller.applyWatchedRoom(
+        _buildRoom(
+          buildBoxAgents: [
+            _agent(
+              'p-target',
+              'build-blocked',
+              app: 'codex',
+              kind: AgentBlockedKind.question,
+              msg: 'Overlay alert target',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(alertCard(), findsOneWidget);
+
+      await tester.tap(alertCard());
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('tablet-sidebar-overlay')),
+        findsNothing,
+      );
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(shell.workspace.activeSession?.host.name, 'build-box');
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'suppresses watched (node, tab) in TerminalPage, shows banners for other tab/node, and switches in place on tap',
     (tester) async {
       final wsSession = ControllableAuxSession(

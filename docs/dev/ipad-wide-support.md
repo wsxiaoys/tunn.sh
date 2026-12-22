@@ -58,7 +58,9 @@ iPad portrait is a centered single column; iPhone portrait and landscape (e.g.
   (SFTP Files). Appearance (`520×680`, surface key `appearance-wide-dialog`),
   Network (`maxWidth: 480`, `useRootNavigator: true`), Inbox, Web Hub, SFTP Files
   and other browser/terminal sheets go through `showTunnAdaptiveSheet`. The
-  Quick Switcher is a centered `showDialog` (`maxWidth: 520, maxHeight: 460`),
+  Quick Switcher is a horizontally centered, top-anchored `showDialog`
+  (`Alignment.topCenter`, `insetPadding: EdgeInsets.fromLTRB(32, 72, 32, 48)`,
+  `maxWidth: 520, maxHeight: 460`),
   while the Tab selector and New tab sheet branch on
   `isAdaptiveSheetWide(context)` between a centered `Dialog`
   (`terminalTabSelectorWideDialogKey`, max `460×540`) and a mobile bottom sheet.

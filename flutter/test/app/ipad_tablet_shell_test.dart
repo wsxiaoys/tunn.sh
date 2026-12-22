@@ -21,6 +21,7 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:vt/vt.dart';
 
 import '../support/core_doubles.dart';
@@ -662,6 +663,101 @@ void main() {
   );
 
   testWidgets(
+    'Split View resize wide -> compact while a floating dialog is open reconciles once the dialog closes',
+    (tester) async {
+      useIosPlatform();
+      tester.view.physicalSize = ipadLandscape;
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final roomController = await readyRoomController(info: sampleRoom);
+      addTearDown(roomController.dispose);
+      final ws = makeWorkspace();
+      addTearDown(ws.workspace.dispose);
+      final themeController = await ipadThemeController();
+
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        terminalRepository: FakeTerminalRepository.immediate(ws.auxSession),
+        workspaceController: ws.workspace,
+        themeController: themeController,
+      );
+      await tester.tap(find.byKey(const ValueKey('wide-node-row-mac-studio')));
+      await settleAppShell(tester, frames: 15);
+      final session = ws.workspace.activeSession!;
+
+      await tester.tap(find.byKey(const ValueKey('wide-sidebar-appearance')));
+      await settleAppShell(tester, frames: 20);
+      expect(
+        find.byKey(const ValueKey('appearance-wide-dialog')),
+        findsOneWidget,
+      );
+
+      // Shrink into compact Split View while the appearance dialog is open.
+      tester.view.physicalSize = const Size(500, 800);
+      await settleAppShell(tester, frames: 45);
+      expect(
+        find.byKey(const ValueKey('appearance-wide-dialog')),
+        findsOneWidget,
+      );
+      expect(find.byType(TerminalPage), findsNothing);
+      expect(tester.takeException(), isNull);
+
+      // Dismissing the dialog lets the deferred compact terminal route appear.
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settleAppShell(tester, frames: 30);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(
+        ModalRoute.of(tester.element(find.byType(TerminalPage)))?.isFirst,
+        isFalse,
+      );
+      expect(ws.workspace.activeSession, same(session));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Cmd+T on a plain shell (no muxer, no tabs) does not open the new-tab dialog',
+    (tester) async {
+      useIosPlatform();
+      tester.view.physicalSize = ipadPortrait;
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final roomController = await readyRoomController(info: sampleRoom);
+      addTearDown(roomController.dispose);
+      final plainSession = ControllableAuxSession(
+        state: const TermState(muxer: '', tabs: []),
+      );
+      final workspace = TerminalWorkspaceController(
+        FakeTerminalRepository.immediate(plainSession),
+      );
+      addTearDown(workspace.dispose);
+      final themeController = await ipadThemeController();
+
+      await mountAppShell(
+        tester,
+        roomController: roomController,
+        terminalRepository: FakeTerminalRepository.immediate(plainSession),
+        workspaceController: workspace,
+        themeController: themeController,
+      );
+      await tester.tap(find.byKey(const ValueKey('wide-node-row-mac-studio')));
+      await settleAppShell(tester, frames: 15);
+      expect(workspace.activeSession?.hasMuxer, isFalse);
+      expect(workspace.activeSession?.tabs, isEmpty);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyT);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await settleAppShell(tester, frames: 25);
+      expect(find.byKey(terminalTabSelectorWideDialogKey), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'wide iPad terminals keep a 12dp horizontal gutter against the sidebar divider and screen edge; compact phone routes stay edge-to-edge',
     (tester) async {
       useIosPlatform();
@@ -743,6 +839,11 @@ void main() {
       await settleAppShell(tester, frames: 25);
       expect(find.byKey(const ValueKey('wide-inbox-drawer')), findsOneWidget);
       expect(find.byType(TerminalPage), findsOneWidget);
+
+      // A second deep link while the drawer is already open must not pop it.
+      pushService.deepLinkController.add(tunnInboxDeepLink);
+      await settleAppShell(tester, frames: 25);
+      expect(find.byKey(const ValueKey('wide-inbox-drawer')), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
