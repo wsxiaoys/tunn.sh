@@ -523,12 +523,11 @@ Future<BrowserBookmarkDraft?> showBrowserBookmarkEditSheet(
 }) {
   return showTunnAdaptiveSheet<BrowserBookmarkDraft>(
     context: context,
+    useSafeArea: false,
     maxWidth: 440,
     showDragHandle: true,
     builder: (context) => Padding(
-      padding: EdgeInsets.only(
-        bottom: MediaQuery.viewInsetsOf(context).bottom,
-      ),
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: BrowserBookmarkEditSheet(bookmark: bookmark),
     ),
   );
@@ -541,10 +540,7 @@ Future<void> editBrowserBookmark(
   required BrowserWorkspaceController workspace,
   required BrowserBookmark bookmark,
 }) async {
-  final draft = await showBrowserBookmarkEditSheet(
-    context,
-    bookmark: bookmark,
-  );
+  final draft = await showBrowserBookmarkEditSheet(context, bookmark: bookmark);
   if (draft == null) {
     return;
   }
@@ -601,11 +597,7 @@ class BrowserRecentTile extends StatelessWidget {
 /// The port picker for one node: quick chips plus a custom port field. Pops the
 /// chosen port, or null when dismissed.
 class BrowserPortSheet extends StatefulWidget {
-  const BrowserPortSheet({
-    required this.node,
-    required this.ports,
-    super.key,
-  });
+  const BrowserPortSheet({required this.node, required this.ports, super.key});
 
   final RoomNode node;
   final List<int> ports;
@@ -704,14 +696,13 @@ Future<int?> showBrowserPortSheet(
 }) {
   return showTunnAdaptiveSheet<int>(
     context: context,
+    useSafeArea: false,
     maxWidth: 440,
     showDragHandle: true,
     // Flutter's modal bottom sheet does not apply viewInsets on its own, so
     // pad by the keyboard height to keep the custom-port field above it.
     builder: (context) => Padding(
-      padding: EdgeInsets.only(
-        bottom: MediaQuery.viewInsetsOf(context).bottom,
-      ),
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: BrowserPortSheet(node: node, ports: ports),
     ),
   );

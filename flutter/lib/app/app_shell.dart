@@ -533,7 +533,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       canWatch: () => _resumeCoordinator.isForeground && !_demoPageOpen,
       source: widget.deps.roomWatch,
       relayHostKey: widget.deps.relayHostKey,
-      onStaleWatch: () => widget.roomController.refreshSilently(),
     );
 
     _inboxCoordinator = InboxCoordinator(
@@ -918,7 +917,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   void _handleAppResumedAfterReset() {
-    _watchCoordinator.restart();
+    _watchCoordinator.sync();
     unawaited(_inboxCoordinator.drainDeliveredAlerts());
   }
 
@@ -1152,6 +1151,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   bool _handleHardwareKeyEvent(KeyEvent event) {
+    if (!_layoutClass.isTablet) return false;
     if (event is KeyDownEvent && !_hardwareKeyboardSeen) {
       _hardwareKeyboardSeen = true;
       if (mounted) {

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/presentation/keyboard_bar_editor.dart';
+import 'package:tunn_app/core/presentation/shell_layout_class.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
@@ -370,44 +371,46 @@ class _TerminalAppearanceControls extends StatelessWidget {
             onChanged: controller.setTerminalMouseInput,
           ),
         ),
-        const SizedBox(height: 12),
-        Material(
-          color: colorScheme.surface,
-          shape: RoundedRectangleBorder(
-            side: BorderSide(color: colorScheme.outlineVariant),
-            borderRadius: BorderRadius.circular(14),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            children: [
-              SwitchListTile(
-                secondary: const Icon(Icons.edit_note_rounded),
-                title: const Text('Input line mode'),
-                subtitle: Text(
-                  'Compose commands in a separate input line above the terminal.',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: colorScheme.onSurfaceVariant,
+        if (shellLayoutClassOf(context).isTablet) ...[
+          const SizedBox(height: 12),
+          Material(
+            color: colorScheme.surface,
+            shape: RoundedRectangleBorder(
+              side: BorderSide(color: colorScheme.outlineVariant),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              children: [
+                SwitchListTile(
+                  secondary: const Icon(Icons.edit_note_rounded),
+                  title: const Text('Input line mode'),
+                  subtitle: Text(
+                    'Compose commands in a separate input line above the terminal.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                    ),
                   ),
+                  value: controller.terminalInputLineMode,
+                  onChanged: controller.setTerminalInputLineMode,
                 ),
-                value: controller.terminalInputLineMode,
-                onChanged: controller.setTerminalInputLineMode,
-              ),
-              Divider(height: 1, color: colorScheme.outlineVariant),
-              SwitchListTile(
-                secondary: const Icon(Icons.keyboard_alt_outlined),
-                title: const Text('Show virtual keyboard bar'),
-                subtitle: Text(
-                  'Display the on-screen shortcut key strip below the terminal.',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: colorScheme.onSurfaceVariant,
+                Divider(height: 1, color: colorScheme.outlineVariant),
+                SwitchListTile(
+                  secondary: const Icon(Icons.keyboard_alt_outlined),
+                  title: const Text('Show virtual keyboard bar'),
+                  subtitle: Text(
+                    'Display the on-screen shortcut key strip below the terminal.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                    ),
                   ),
+                  value: controller.terminalShowKeyboardBar,
+                  onChanged: controller.setTerminalShowKeyboardBar,
                 ),
-                value: controller.terminalShowKeyboardBar,
-                onChanged: controller.setTerminalShowKeyboardBar,
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
+        ],
       ],
     );
   }

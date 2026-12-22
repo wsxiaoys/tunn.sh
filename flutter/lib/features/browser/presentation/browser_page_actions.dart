@@ -16,6 +16,7 @@ extension _BrowserPageActions on _BrowserPageState {
   Future<void> _openNodePicker() async {
     final node = await showTunnAdaptiveSheet<RoomNode>(
       context: context,
+      useSafeArea: false,
       maxWidth: 440,
       showDragHandle: true,
       isScrollControlled: false,
@@ -30,6 +31,7 @@ extension _BrowserPageActions on _BrowserPageState {
   Future<void> _openTabSwitcher() async {
     await showTunnAdaptiveSheet<void>(
       context: context,
+      useSafeArea: false,
       maxWidth: 460,
       showDragHandle: true,
       builder: (context) => TabSwitcherSheet(
@@ -49,6 +51,7 @@ extension _BrowserPageActions on _BrowserPageState {
     final pageUrl = workspace.hasPage ? workspace.url : '';
     final action = await showTunnAdaptiveSheet<BrowserPageAction>(
       context: context,
+      useSafeArea: false,
       maxWidth: 440,
       showDragHandle: true,
       builder: (context) => BrowserPageActionsSheet(

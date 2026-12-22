@@ -413,6 +413,7 @@ void main() {
           ),
         );
         final session = await connectedSession(aux, node: 'device-1776');
+        useIosPlatform();
         tester.view.physicalSize = ipadLandscape;
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
@@ -507,6 +508,10 @@ void main() {
       'a Resuming route badge keeps the shared pill height inside a 44dp tap target',
       (tester) async {
         var taps = 0;
+        useIosPlatform();
+        tester.view.physicalSize = ipadLandscape;
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
         await tester.pumpWidget(
           MaterialApp(
             home: Scaffold(
@@ -1191,6 +1196,7 @@ void main() {
     testWidgets(
       'same-named tabs are disambiguated by location, then by #N, alike in the sidebar, the header chip and All tabs',
       (tester) async {
+        useIosPlatform();
         final roomController = await readyRoomController(info: plainRoom);
         addTearDown(roomController.dispose);
         final aux = ControllableAuxSession(

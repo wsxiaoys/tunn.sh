@@ -256,28 +256,36 @@ void main() {
       },
     );
 
-    testWidgets('iPhone landscape (932x430) keeps the single-column layout', (
-      tester,
-    ) async {
-      _setViewport(tester, const Size(932, 430));
-      final controller = RoomController(
-        InMemoryRoomRepository(),
-        FakeRoomClient(),
-      );
-      await controller.init();
+    testWidgets(
+      'iPhone landscape (932x430) keeps the master full-width single-column layout and phone copy',
+      (tester) async {
+        _setViewport(tester, const Size(932, 430));
+        final controller = RoomController(
+          InMemoryRoomRepository(),
+          FakeRoomClient(),
+        );
+        await controller.init();
 
-      await tester.pumpWidget(_buildApp(controller));
-      await tester.pumpAndSettle();
+        await tester.pumpWidget(_buildApp(controller));
+        await tester.pumpAndSettle();
 
-      expect(tester.takeException(), isNull);
-      final header = tester.getRect(
-        find.byKey(const ValueKey('onboarding-header')),
-      );
-      final panel = tester.getRect(
-        find.byKey(const ValueKey('onboarding-panel')),
-      );
-      expect(header.bottom, lessThan(panel.top));
-      expect(panel.width, lessThanOrEqualTo(520.0));
-    });
+        expect(tester.takeException(), isNull);
+        final header = tester.getRect(
+          find.byKey(const ValueKey('onboarding-header')),
+        );
+        final panel = tester.getRect(
+          find.byKey(const ValueKey('onboarding-panel')),
+        );
+        expect(header.bottom, lessThan(panel.top));
+        // No iPad-style max-width cap on an iPhone landscape window.
+        expect(panel.width, closeTo(932 - 40, 1.0));
+        expect(
+          find.text(
+            'Reach the machines in your tunn.sh room\nfrom this phone.',
+          ),
+          findsOneWidget,
+        );
+      },
+    );
   });
 }

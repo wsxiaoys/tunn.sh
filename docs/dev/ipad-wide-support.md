@@ -33,6 +33,15 @@ when the window is an iPad-class window **and** landscape (`width > height`).
 iPad portrait is a centered single column; iPhone portrait and landscape (e.g.
 932×430) stay single-column too.
 
+Phone/Android parity is enforced inside shared widgets as well: behavior that
+changes for iPad is gated on `shellLayoutClassOf(context).isTablet` (or
+`isTabletShellWindow` / `isAdaptiveSheetWide`). iPhones and Android keep the
+master behavior — 40px header row / 59px header, original onboarding copy and
+full-width column, original tab labels/status dots and Appearance controls, the
+720dp files-panel drawer breakpoint, routing `showTunnAdaptiveSheet` to the
+original `showModalBottomSheet` flags, and the keyboard bar always on. The
+`RoomWatchCoordinator` is unchanged from master.
+
 ## Shell and navigation
 
 - The workspace uses the collapsible tree sidebar (`WideWorkspaceSidebar`) as
@@ -91,8 +100,9 @@ iPad portrait is a centered single column; iPhone portrait and landscape (e.g.
   drawer before waking/opening its terminal; offline node reminders keep the
   drawer open and show a `<node> is offline` SnackBar. Leaving a room
   (`_teardownRoomWorkspace` / `_disconnect`) resets transient overlay state,
-  cancels queued new-tab/layout timers, and pops modal routes back to the root
-  before returning to onboarding.
+  cancels queued new-tab/layout timers, and on the tablet shell pops modal
+  routes back to the root before returning to onboarding (compact phones keep
+  the master teardown path).
 - Crossing between iPad and compact widths (Split View / Stage Manager)
   reconciles after a 250ms debounce: the active session moves losslessly
   between the embedded pane and a pushed `TerminalPage` route without closing
@@ -225,7 +235,9 @@ and, when the session has tabs, a 44×44 `+ New tab` button.
   Only the compact phone shell pushes `TerminalPage` as a route.
 - Wide embedded terminals force Fit Width on; the header Fit-width toggle is
   hidden on wide embedded iPad. Once sessions exist, `TerminalPage` owns the
-  effective auto-resize value.
+  effective auto-resize value. Shrinking from the embedded workspace into compact
+  Split View / Slide Over re-syncs the compact theme Fit Width preference
+  (`AppShell._reconcileTerminalPresentation`), and growing back re-forces it on.
 - `showTerminalNewTabFlow` is shared by the three iPad new-tab entry points
   (sidebar `+`, header `+` and `Cmd+T`): it checks control-channel degradation
   / snapshot tabs and opens the recovery sheet first, otherwise opens the New
@@ -251,7 +263,8 @@ and, when the session has tabs, a 44×44 `+ New tab` button.
   no upload menu and keeps its original Material/padding chrome.
 - The shortcut keyboard bar (`Show virtual keyboard bar` in Appearance):
   - **iPad defaults OFF** (`terminalShowKeyboardBar = false`); iPhone/Android
-    remain ON.
+    remain ON (and the compact `TerminalPage` always renders the bar, matching
+    master even if a persisted value is false).
   - When no preference has been saved, the default follows the current window
     form factor and updates as the window resizes between iPad and phone
     layouts (`ThemeController.updateWindowSize`, synced from `AppShell`).
@@ -290,10 +303,18 @@ Primary widget/integration coverage:
   live status sync.
 - `flutter/test/features/browser/network_sheet_test.dart` — Network sheet
   summary, host-rewrite sub-view, adaptive wide dialog.
-- `flutter/test/core/theme_sheet_test.dart` — Appearance sheet controls and
-  keyboard row editor.
+- `flutter/test/core/theme_sheet_test.dart` — Appearance sheet controls,
+  keyboard row editor, and compact phones hiding the iPad-only switches.
 - `flutter/test/features/terminal/terminal_tab_labels_test.dart` — shared tab
   label disambiguation.
+- `flutter/test/features/terminal/terminal_files_panel_test.dart` — files panel
+  presentation, including the 720dp right-drawer breakpoint on non-iPad wide
+  viewports.
+- `flutter/test/features/terminal/terminal_status_test.dart` — phone header
+  geometry regression (40px row / 59px total header).
+- `flutter/test/features/terminal/terminal_page_test.dart` — compact phone
+  `TerminalPage` keeps the keyboard bar visible even when a persisted preference
+  is false.
 - `flutter/test/core/adaptive_modal_sheet_test.dart` — iPad floating dialog and
   right drawer vs compact bottom sheet.
 - `flutter/test/core/theme_controller_window_size_test.dart` — keyboard-bar
@@ -302,7 +323,8 @@ Primary widget/integration coverage:
   defaults, keyboard-row migration and persistence, plus keyboard-bar
   `v1→v2` migration and iPad OFF default.
 - `flutter/test/features/room/onboarding_wide_test.dart` — iPad landscape
-  two-column, iPad portrait and iPhone landscape single-column.
+  two-column, iPad portrait single-column, and iPhone landscape keeping the
+  master full-width single column and phone copy.
 
 Run the target suite from `flutter/`:
 
@@ -314,13 +336,22 @@ flutter test --no-pub \
   test/app/app_shell_in_app_alerts_test.dart \
   test/app/app_shell_room_teardown_test.dart \
   test/app/app_shell_network_sheet_test.dart \
+  test/app/shell_navigation_coordinator_test.dart \
   test/core/adaptive_modal_sheet_test.dart \
   test/core/theme_controller_window_size_test.dart \
   test/core/theme_preferences_repository_test.dart \
   test/core/theme_sheet_test.dart \
   test/features/browser/network_sheet_test.dart \
+  test/features/browser/browser_page_test.dart \
   test/features/room/onboarding_wide_test.dart \
-  test/features/terminal/terminal_tab_labels_test.dart
+  test/features/terminal/terminal_tab_labels_test.dart \
+  test/features/terminal/terminal_files_panel_test.dart \
+  test/features/terminal/terminal_status_test.dart \
+  test/features/terminal/terminal_narrow_layout_test.dart \
+  test/features/terminal/terminal_tab_selector_test.dart \
+  test/features/terminal/terminal_page_test.dart \
+  test/features/terminal/terminal_resize_toggle_test.dart \
+  test/app_test.dart
 ```
 
 `flutter analyze --no-pub` is kept at 0 errors / 0 warnings.

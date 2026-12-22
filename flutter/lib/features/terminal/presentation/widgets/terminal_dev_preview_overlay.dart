@@ -290,7 +290,10 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
       final candidate =
           '${currentSession.scheme}://${currentSession.nodeName}.tunn:${currentSession.port}$trimmed';
       final uri = Uri.tryParse(candidate);
-      if (uri == null || uri.host.isEmpty || uri.port <= 0 || uri.port > 65535) {
+      if (uri == null ||
+          uri.host.isEmpty ||
+          uri.port <= 0 ||
+          uri.port > 65535) {
         return null;
       }
       return uri.toString();
@@ -305,7 +308,9 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
       return uri.toString();
     }
     final hasScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(trimmed);
-    final candidate = hasScheme ? trimmed : '${currentSession.scheme}://$trimmed';
+    final candidate = hasScheme
+        ? trimmed
+        : '${currentSession.scheme}://$trimmed';
     final uri = Uri.tryParse(candidate);
     if (uri == null || uri.host.isEmpty) {
       return null;
@@ -541,6 +546,7 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
     final session = widget.session;
     await showTunnAdaptiveSheet<void>(
       context: context,
+      useSafeArea: false,
       maxWidth: 440,
       showDragHandle: true,
       isScrollControlled: false,

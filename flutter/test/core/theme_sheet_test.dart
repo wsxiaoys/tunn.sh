@@ -172,6 +172,47 @@ void main() {
   });
 
   testWidgets(
+    'compact phones keep the master Appearance controls without the iPad-only switches',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      final controller = ThemeController(InMemoryThemePreferences());
+      await controller.load();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: Center(
+                child: FilledButton(
+                  onPressed: () {
+                    unawaited(
+                      showThemeSheet(context: context, controller: controller),
+                    );
+                  },
+                  child: const Text('Appearance'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Appearance'));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('PALETTE'),
+        120,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Input line mode'), findsNothing);
+      expect(find.text('Show virtual keyboard bar'), findsNothing);
+    },
+  );
+
+  testWidgets(
     'appearance sheet renders extraSection between Terminal and Palette when provided and omits it when null',
     (tester) async {
       final controller = ThemeController(InMemoryThemePreferences());
