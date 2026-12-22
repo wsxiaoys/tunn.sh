@@ -4,12 +4,14 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+
+	"tunn.sh/internal/x/link/pathscore"
 )
 
 const (
 	defaultPortHopInterval    = 2 * time.Second
 	defaultPortHopCooldown    = 60 * time.Second
-	exitPortHopConfirmWindows = 2
+	exitPortHopConfirmWindows = pathscore.DegradeConfirmWindows
 )
 
 type exitDegradeEval struct {
@@ -70,10 +72,7 @@ func (t *exitDegradeTracker) observe(stats quic.ConnectionStats) exitDegradeEval
 	curRTT := max(stats.SmoothedRTT, stats.LatestRTT)
 	lossRate := float64(deltaLost) / float64(deltaSent)
 
-	severeLoss := lossRate >= DirectDegradeSevereLossRate
-	moderateLoss := lossRate >= DirectDegradeLossRate && curRTT >= DirectDegradeLossMinRTT
-	rttSuspect := isRTTSuspect(curRTT, t.baselineRTT)
-	suspect := severeLoss || moderateLoss || rttSuspect
+	suspect := pathscore.IsLossDegraded(lossRate, curRTT) || pathscore.IsRTTSuspect(curRTT, t.baselineRTT)
 
 	if !suspect {
 		t.suspectWindows = 0

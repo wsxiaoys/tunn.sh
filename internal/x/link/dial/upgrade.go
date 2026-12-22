@@ -8,6 +8,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/x/link/internal/resume"
+	"tunn.sh/internal/x/link/pathscore"
 )
 
 // Background path upgrade: when a resumed session lands on the central relay,
@@ -37,8 +38,8 @@ const (
 	// cross-region peer relay stayed there for its whole lifetime (the
 	// tailscale#22321 failure mode); the dual gate mirrors NetBird v0.84's
 	// HA latency routing.
-	PeerRelayLateralMinGain  = 20 * time.Millisecond
-	PeerRelayLateralMinRatio = 0.20
+	PeerRelayLateralMinGain  = pathscore.PeerRelayLateralMinGain
+	PeerRelayLateralMinRatio = pathscore.PeerRelayLateralMinRatio
 )
 
 // DefaultUpgradeBackoff is the retry schedule after a failed or rejected
@@ -49,35 +50,17 @@ var DefaultUpgradeBackoff = []time.Duration{30 * time.Second, time.Minute, 2 * t
 // the fallback, an in-room peer relay offloads the edge, and a direct LAN/WAN
 // path is best. The background upgrade loop keeps the session on the best tier
 // it can reach — it probes upward from relay or peer-relay and idles on direct.
-type pathTier int32
+type pathTier = pathscore.Tier
 
 const (
-	pathRelay pathTier = iota
-	pathPeerRelay
-	pathDirect
+	pathRelay     = pathscore.TierRelay
+	pathPeerRelay = pathscore.TierPeerRelay
+	pathDirect    = pathscore.TierDirect
 )
-
-func (t pathTier) String() string {
-	switch t {
-	case pathDirect:
-		return "direct"
-	case pathPeerRelay:
-		return "peer-relay"
-	default:
-		return "relay"
-	}
-}
 
 // tierForKind maps a chosen path's winner kind to its tier.
 func tierForKind(kind string) pathTier {
-	switch kind {
-	case "direct", "direct-wan":
-		return pathDirect
-	case "peer-relay":
-		return pathPeerRelay
-	default:
-		return pathRelay
-	}
+	return pathscore.TierForKind(kind)
 }
 
 // setPathTier records the tier of the path the session is riding.
