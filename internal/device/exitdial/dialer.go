@@ -27,21 +27,24 @@ const DefaultNodeDialTimeout = 15 * time.Second
 // DialerConfig configures an in-process Dialer that reaches room nodes over
 // internal/x/link/dial and internal/device/relayssh (no os/exec).
 type DialerConfig struct {
-	Relay           string
-	User            string
-	Signer          ssh.Signer
-	RelayHostKey    ssh.HostKeyCallback
-	RelayHostKeyPin string
-	Cache           link.CacheStore
-	Pool            *relayssh.RelayPool
-	SocketControl   func(network, address string, c syscall.RawConn) error
-	Resolver        func() *net.Resolver
-	ResolveDirect   func(ctx context.Context, host string) (netip.Addr, error)
-	OnBypassIP      func(ip netip.Addr)
-	NewTransport    func(cfg relayssh.RelayClientConfig) link.RelayTransport
-	NodeDialTimeout func() time.Duration
-	Log             io.Writer
-	LogPrefix       string
+	Relay                string
+	User                 string
+	Signer               ssh.Signer
+	RelayHostKey         ssh.HostKeyCallback
+	RelayHostKeyPin      string
+	Cache                link.CacheStore
+	Pool                 *relayssh.RelayPool
+	SocketControl        func(network, address string, c syscall.RawConn) error
+	ListenUDP            func(network, address string) (net.PacketConn, error)
+	ConfigureDial        func(*dial.Config)
+	ConfigureExitMigrate func(*dial.ExitMigrateConfig)
+	Resolver             func() *net.Resolver
+	ResolveDirect        func(ctx context.Context, host string) (netip.Addr, error)
+	OnBypassIP           func(ip netip.Addr)
+	NewTransport         func(cfg relayssh.RelayClientConfig) link.RelayTransport
+	NodeDialTimeout      func() time.Duration
+	Log                  io.Writer
+	LogPrefix            string
 }
 
 // Dialer implements NodeDialer, RawNodeDialer (for direct port-22 sshd
@@ -174,12 +177,16 @@ func (d *Dialer) buildDialConfig(ctx context.Context, target string) dial.Config
 		Port:           "22",
 		Log:            d.cfg.Log,
 		Cache:          d.cfg.Cache,
+		ListenUDP:      d.cfg.ListenUDP,
 		SocketControl:  d.cfg.SocketControl,
 		RelayTransport: d.buildRelayTransport(target),
 		OnPeerEndpoint: d.reportBypassIP,
 	}
 	device.ApplyDialEnv(&dcfg, "", "")
 	d.resolveDirectStunPrimary(ctx, &dcfg)
+	if d.cfg.ConfigureDial != nil {
+		d.cfg.ConfigureDial(&dcfg)
+	}
 	return dcfg
 }
 
@@ -261,7 +268,7 @@ func (d *Dialer) dialExit(ctx context.Context, node exit.ExitNode, directOnly, p
 				return nil
 			}
 			target := NormalizeTarget(node.Name)
-			ec.StartAutoMigrate(ec.Conn.Context(), dial.ExitMigrateConfig{
+			mcfg := dial.ExitMigrateConfig{
 				EnablePortHop:           env.Bool("TUNN_EXIT_PORT_HOP", true),
 				CloseOnPortHopExhausted: true,
 				OnPortHopExhausted: func(curRTT time.Duration, lossRate float64) {
@@ -272,7 +279,11 @@ func (d *Dialer) dialExit(ctx context.Context, node exit.ExitNode, directOnly, p
 					logf(d.cfg.Log, d.cfg.LogPrefix, "exit QUIC port-hop exhausted target=%s ip=%s rtt=%s loss=%.0f%% (closing for redial)",
 						target, ip, curRTT.Round(time.Millisecond), lossRate*100)
 				},
-			})
+			}
+			if d.cfg.ConfigureExitMigrate != nil {
+				d.cfg.ConfigureExitMigrate(&mcfg)
+			}
+			ec.StartAutoMigrate(ec.Conn.Context(), mcfg)
 			return nil
 		}
 	}

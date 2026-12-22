@@ -18,6 +18,7 @@ import (
 	"math/rand"
 	"net"
 	"net/netip"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,6 +58,21 @@ type Impairment struct {
 	LossRate float64
 }
 
+// FlowKey identifies a directed WAN flow by translated source and destination
+// address:port.
+type FlowKey struct {
+	Src netip.AddrPort
+	Dst netip.AddrPort
+}
+
+// FlowStats records delivered and dropped datagrams and bytes for a flow.
+type FlowStats struct {
+	DeliveredPackets uint64
+	DeliveredBytes   uint64
+	DroppedPackets   uint64
+	DroppedBytes     uint64
+}
+
 // WAN is the virtual network: it owns the public address space, routes
 // datagrams between endpoints by public address, and hosts minimal STUN
 // responders so stun.DetectNAT runs for real over the virtual wire.
@@ -71,6 +87,9 @@ type WAN struct {
 	nextMapped uint16 // monotonic base for NAT mapped ports
 
 	seed int64
+
+	statsMu sync.Mutex
+	stats   map[FlowKey]FlowStats
 }
 
 // New returns an empty virtual WAN. seed drives every endpoint's loss PRNG, so
@@ -79,9 +98,99 @@ func New(seed int64) *WAN {
 	return &WAN{
 		routes:     map[netip.AddrPort]*Endpoint{},
 		stun:       map[netip.AddrPort]bool{},
+		stats:      map[FlowKey]FlowStats{},
 		nextMapped: 40000,
 		seed:       seed,
 	}
+}
+
+func (w *WAN) recordDelivered(src, dst netip.AddrPort, n int) {
+	w.statsMu.Lock()
+	k := FlowKey{Src: src, Dst: dst}
+	st := w.stats[k]
+	st.DeliveredPackets++
+	st.DeliveredBytes += uint64(n)
+	w.stats[k] = st
+	w.statsMu.Unlock()
+}
+
+func (w *WAN) recordDrop(src, dst netip.AddrPort, n int) {
+	w.statsMu.Lock()
+	k := FlowKey{Src: src, Dst: dst}
+	st := w.stats[k]
+	st.DroppedPackets++
+	st.DroppedBytes += uint64(n)
+	w.stats[k] = st
+	w.statsMu.Unlock()
+}
+
+// ResetStats clears all recorded per-flow datagram statistics on the WAN.
+func (w *WAN) ResetStats() {
+	w.statsMu.Lock()
+	clear(w.stats)
+	w.statsMu.Unlock()
+}
+
+// Stats returns a snapshot copy of all recorded per-flow datagram statistics.
+func (w *WAN) Stats() map[FlowKey]FlowStats {
+	w.statsMu.Lock()
+	defer w.statsMu.Unlock()
+	out := make(map[FlowKey]FlowStats, len(w.stats))
+	for k, v := range w.stats {
+		out[k] = v
+	}
+	return out
+}
+
+// StatsTo returns aggregated flow statistics for all datagrams addressed to dst.
+func (w *WAN) StatsTo(dst netip.AddrPort) FlowStats {
+	w.statsMu.Lock()
+	defer w.statsMu.Unlock()
+	var sum FlowStats
+	for k, v := range w.stats {
+		if k.Dst == dst {
+			sum.DeliveredPackets += v.DeliveredPackets
+			sum.DeliveredBytes += v.DeliveredBytes
+			sum.DroppedPackets += v.DroppedPackets
+			sum.DroppedBytes += v.DroppedBytes
+		}
+	}
+	return sum
+}
+
+// StatsToIP returns aggregated flow statistics for all datagrams addressed to
+// any port on dstIP.
+func (w *WAN) StatsToIP(dstIP netip.Addr) FlowStats {
+	dstIP = dstIP.Unmap()
+	w.statsMu.Lock()
+	defer w.statsMu.Unlock()
+	var sum FlowStats
+	for k, v := range w.stats {
+		if k.Dst.Addr().Unmap() == dstIP {
+			sum.DeliveredPackets += v.DeliveredPackets
+			sum.DeliveredBytes += v.DeliveredBytes
+			sum.DroppedPackets += v.DroppedPackets
+			sum.DroppedBytes += v.DroppedBytes
+		}
+	}
+	return sum
+}
+
+// SourcesTo returns the sorted list of distinct source AddrPorts that have had
+// at least one datagram delivered to dst.
+func (w *WAN) SourcesTo(dst netip.AddrPort) []netip.AddrPort {
+	w.statsMu.Lock()
+	var out []netip.AddrPort
+	for k, v := range w.stats {
+		if k.Dst == dst && v.DeliveredPackets > 0 {
+			out = append(out, k.Src)
+		}
+	}
+	w.statsMu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Compare(out[j]) < 0
+	})
+	return out
 }
 
 // Add creates an endpoint on the WAN. name is for diagnostics; kind selects the
@@ -214,7 +323,13 @@ type Endpoint struct {
 	v6Firewall bool
 	v6Pinholes map[netip.AddrPort]bool
 
-	imp atomic.Pointer[Impairment]
+	imp       atomic.Pointer[Impairment]
+	peerImpMu sync.Mutex
+	peerImp   map[netip.AddrPort]Impairment
+
+	blockMu        sync.Mutex
+	blockedSources map[netip.AddrPort]bool
+	seenSources    map[netip.AddrPort]bool
 
 	inbox  chan dgram
 	closed chan struct{}
@@ -235,6 +350,7 @@ type Endpoint struct {
 type dgram struct {
 	data []byte
 	from netip.AddrPort
+	to   netip.AddrPort
 }
 
 // Name returns the endpoint's diagnostic name.
@@ -336,6 +452,114 @@ func (e *Endpoint) V6Addr() netip.AddrPort {
 // SetImpairment installs the link model applied to outbound datagrams.
 func (e *Endpoint) SetImpairment(imp Impairment) { e.imp.Store(&imp) }
 
+// SetPeerImpairment installs an outbound link model specifically for datagrams
+// addressed to peer. If peer.Port() == 0, the impairment applies to any port
+// on peer.Addr() when no exact AddrPort rule matches.
+func (e *Endpoint) SetPeerImpairment(peer netip.AddrPort, imp Impairment) {
+	if !peer.IsValid() {
+		return
+	}
+	key := netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port())
+	e.peerImpMu.Lock()
+	if e.peerImp == nil {
+		e.peerImp = map[netip.AddrPort]Impairment{}
+	}
+	e.peerImp[key] = imp
+	e.peerImpMu.Unlock()
+}
+
+// ClearPeerImpairment removes a per-peer outbound impairment rule installed by
+// SetPeerImpairment.
+func (e *Endpoint) ClearPeerImpairment(peer netip.AddrPort) {
+	if !peer.IsValid() {
+		return
+	}
+	key := netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port())
+	e.peerImpMu.Lock()
+	delete(e.peerImp, key)
+	e.peerImpMu.Unlock()
+}
+
+// BlockSource silently blackholes a specific peer AddrPort on this endpoint
+// (both inbound datagrams from src and outbound datagrams to src), modelling a
+// per-5-tuple flow blackhole while allowing new source ports to pass cleanly.
+func (e *Endpoint) BlockSource(src netip.AddrPort) {
+	if !src.IsValid() {
+		return
+	}
+	key := netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
+	e.blockMu.Lock()
+	if e.blockedSources == nil {
+		e.blockedSources = map[netip.AddrPort]bool{}
+	}
+	e.blockedSources[key] = true
+	e.blockMu.Unlock()
+}
+
+// UnblockSource removes a per-source blackhole installed by BlockSource or
+// BlackholeExistingFlows.
+func (e *Endpoint) UnblockSource(src netip.AddrPort) {
+	if !src.IsValid() {
+		return
+	}
+	key := netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
+	e.blockMu.Lock()
+	delete(e.blockedSources, key)
+	e.blockMu.Unlock()
+}
+
+// ClearBlockedSources removes all per-source blackhole rules on this endpoint.
+func (e *Endpoint) ClearBlockedSources() {
+	e.blockMu.Lock()
+	clear(e.blockedSources)
+	e.blockMu.Unlock()
+}
+
+// BlackholeExistingFlows blocks every peer source AddrPort that has previously
+// delivered a non-STUN datagram to this endpoint, returning the sorted list of
+// blocked addresses. New source ports (such as a port-hopped client socket)
+// continue to pass cleanly.
+func (e *Endpoint) BlackholeExistingFlows() []netip.AddrPort {
+	e.blockMu.Lock()
+	if e.blockedSources == nil && len(e.seenSources) > 0 {
+		e.blockedSources = make(map[netip.AddrPort]bool, len(e.seenSources))
+	}
+	out := make([]netip.AddrPort, 0, len(e.seenSources))
+	for src := range e.seenSources {
+		e.blockedSources[src] = true
+		out = append(out, src)
+	}
+	e.blockMu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Compare(out[j]) < 0
+	})
+	return out
+}
+
+func (e *Endpoint) isSourceBlocked(ap netip.AddrPort) bool {
+	if !ap.IsValid() {
+		return false
+	}
+	key := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	e.blockMu.Lock()
+	blocked := e.blockedSources[key]
+	e.blockMu.Unlock()
+	return blocked
+}
+
+func (e *Endpoint) recordSeenSource(src netip.AddrPort) {
+	if !src.IsValid() || e.wan.isSTUN(src) {
+		return
+	}
+	key := netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
+	e.blockMu.Lock()
+	if e.seenSources == nil {
+		e.seenSources = map[netip.AddrPort]bool{}
+	}
+	e.seenSources[key] = true
+	e.blockMu.Unlock()
+}
+
 // Blackhole turns the endpoint's link down: every outbound and inbound
 // datagram is dropped (no error), modelling an outage without ending the
 // socket.
@@ -417,6 +641,7 @@ func (e *Endpoint) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 
 	if e.blackhole.Load() {
+		e.wan.recordDrop(e.PublicAddr(), dst, len(p))
 		return len(p), nil // dropped silently, like a link outage
 	}
 
@@ -425,29 +650,40 @@ func (e *Endpoint) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return len(p), nil // endpoint has no address in dst's family (e.g. IPv4-only → IPv6)
 	}
 
+	if e.isSourceBlocked(dst) {
+		e.wan.recordDrop(src, dst, len(p))
+		return len(p), nil
+	}
+
+	imp := e.impairmentFor(dst)
+
 	// Seeded loss on the outbound link.
-	if e.loss() {
+	if e.lossFor(imp) {
+		e.wan.recordDrop(src, dst, len(p))
 		return len(p), nil
 	}
 
 	body := append([]byte(nil), p...)
 
 	if e.wan.isSTUN(dst) {
-		e.answerSTUN(dst, src, body)
+		e.answerSTUN(dst, src, body, imp)
 		return len(p), nil
 	}
 
 	peer := e.wan.lookup(dst)
 	if peer == nil {
+		e.wan.recordDrop(src, dst, len(p))
 		return len(p), nil // no route: silently dropped
 	}
-	if peer.blackhole.Load() {
+	if peer.blackhole.Load() || peer.isSourceBlocked(src) {
+		e.wan.recordDrop(src, dst, len(p))
 		return len(p), nil
 	}
 	if !peer.admitInbound(dst, src) {
+		e.wan.recordDrop(src, dst, len(p))
 		return len(p), nil // NAT inbound filter drops it (unsolicited)
 	}
-	e.schedule(peer, dgram{data: body, from: src})
+	e.schedule(peer, dgram{data: body, from: src, to: dst}, imp)
 	return len(p), nil
 }
 
@@ -590,19 +826,19 @@ func (e *Endpoint) admitInbound(dst, src netip.AddrPort) bool {
 // answerSTUN delivers a Binding Success Response to a request the endpoint just
 // sent, reporting the source address the server observed (the endpoint's
 // mapping toward that server).
-func (e *Endpoint) answerSTUN(server, mapped netip.AddrPort, req []byte) {
+func (e *Endpoint) answerSTUN(server, mapped netip.AddrPort, req []byte, imp Impairment) {
 	msg, err := stun.Decode(req)
 	if err != nil || msg.Type != stun.BindingRequest {
 		return
 	}
 	resp := stun.EncodeBindingResponse(msg.TransactionID, mapped)
-	e.schedule(e, dgram{data: resp, from: server})
+	e.schedule(e, dgram{data: resp, from: server, to: mapped}, imp)
 }
 
 // schedule delivers dg to ep after the sender's latency/jitter, dropping it if
 // the receiving endpoint has gone down meanwhile.
-func (e *Endpoint) schedule(ep *Endpoint, dg dgram) {
-	delay := e.impairment().Latency + e.jitter()
+func (e *Endpoint) schedule(ep *Endpoint, dg dgram, imp Impairment) {
+	delay := imp.Latency + e.jitterFor(imp)
 	if delay <= 0 {
 		e.deliver(ep, dg)
 		return
@@ -611,14 +847,19 @@ func (e *Endpoint) schedule(ep *Endpoint, dg dgram) {
 }
 
 func (e *Endpoint) deliver(ep *Endpoint, dg dgram) {
-	if ep.blackhole.Load() {
+	if ep.blackhole.Load() || ep.isSourceBlocked(dg.from) {
+		e.wan.recordDrop(dg.from, dg.to, len(dg.data))
 		return
 	}
 	select {
 	case <-ep.closed:
+		e.wan.recordDrop(dg.from, dg.to, len(dg.data))
 		return
 	case ep.inbox <- dg:
+		ep.recordSeenSource(dg.from)
+		e.wan.recordDelivered(dg.from, dg.to, len(dg.data))
 	default: // buffer full: drop, like a real socket
+		e.wan.recordDrop(dg.from, dg.to, len(dg.data))
 	}
 }
 
@@ -629,9 +870,25 @@ func (e *Endpoint) impairment() Impairment {
 	return Impairment{}
 }
 
-// loss draws from the seeded PRNG: true means the datagram is dropped.
-func (e *Endpoint) loss() bool {
-	imp := e.impairment()
+func (e *Endpoint) impairmentFor(dst netip.AddrPort) Impairment {
+	e.peerImpMu.Lock()
+	if len(e.peerImp) > 0 {
+		unmapped := netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
+		if imp, ok := e.peerImp[unmapped]; ok {
+			e.peerImpMu.Unlock()
+			return imp
+		}
+		if imp, ok := e.peerImp[netip.AddrPortFrom(unmapped.Addr(), 0)]; ok {
+			e.peerImpMu.Unlock()
+			return imp
+		}
+	}
+	e.peerImpMu.Unlock()
+	return e.impairment()
+}
+
+// lossFor draws from the seeded PRNG: true means the datagram is dropped.
+func (e *Endpoint) lossFor(imp Impairment) bool {
 	if imp.LossRate <= 0 {
 		return false
 	}
@@ -640,15 +897,14 @@ func (e *Endpoint) loss() bool {
 	return e.rnd.Float64() < imp.LossRate
 }
 
-// jitter returns a uniform delay in [0, Jitter).
-func (e *Endpoint) jitter() time.Duration {
-	j := e.impairment().Jitter
-	if j <= 0 {
+// jitterFor returns a uniform delay in [0, imp.Jitter).
+func (e *Endpoint) jitterFor(imp Impairment) time.Duration {
+	if imp.Jitter <= 0 {
 		return 0
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return time.Duration(e.rnd.Int63n(int64(j)))
+	return time.Duration(e.rnd.Int63n(int64(imp.Jitter)))
 }
 
 // parseAddr converts a net.Addr (a *net.UDPAddr from production code, or one of
