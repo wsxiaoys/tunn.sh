@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
@@ -35,10 +36,8 @@ Future<void> showTerminalRecoverySheet({
   required AppPalette palette,
   required Brightness brightness,
 }) {
-  return showModalBottomSheet<void>(
+  return showTunnAdaptiveSheet<void>(
     context: context,
-    useSafeArea: true,
-    isScrollControlled: true,
     showDragHandle: true,
     backgroundColor: palette.panelFor(brightness),
     builder: (context) => TerminalRecoverySheet(

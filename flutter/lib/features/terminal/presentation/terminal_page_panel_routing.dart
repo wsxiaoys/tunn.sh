@@ -92,6 +92,19 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
     _focusTerminalIfDirect();
   }
 
+  Future<void> _openNewTabSheet(TerminalSessionController session) async {
+    _tapResolutionGeneration += 1;
+    await showTerminalNewTabFlow(
+      context: context,
+      session: session,
+      themeController: widget.themeController,
+    );
+    if (!mounted || _exitingForLastTabClosed) {
+      return;
+    }
+    _focusTerminalIfDirect();
+  }
+
   Future<void> _openNewTabInDirectory(
     TerminalSessionController session,
     String directory,

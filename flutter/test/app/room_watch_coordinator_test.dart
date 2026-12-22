@@ -163,4 +163,128 @@ void main() {
     expect(source.handles.last.stopped, isFalse);
     expect(coordinator.isWatching, isTrue);
   });
+
+  test('onError tears down the failed handle and schedules reconnect', () {
+    fakeAsync((async) {
+      late RoomController roomController;
+      unawaited(readyRoomController().then((c) => roomController = c));
+      async.flushMicrotasks();
+      addTearDown(roomController.dispose);
+      final source = FakeRoomWatchSource();
+
+      final coordinator = RoomWatchCoordinator(
+        roomController: roomController,
+        canWatch: () => true,
+        source: source,
+        baseDelay: const Duration(milliseconds: 20),
+        maxDelay: const Duration(milliseconds: 60),
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      expect(source.handles, hasLength(1));
+      final failed = source.handles.first;
+
+      failed.controller.addError(StateError('watch stream failed'));
+      async.flushMicrotasks();
+
+      expect(coordinator.isWatching, isFalse);
+      expect(coordinator.isReconnectPending, isTrue);
+      expect(failed.stopped, isTrue);
+
+      async.elapse(const Duration(milliseconds: 20));
+      expect(source.handles, hasLength(2));
+      expect(coordinator.isWatching, isTrue);
+    });
+  });
+
+  test('stale watch restarts the stream and notifies onStaleWatch', () {
+    fakeAsync((async) {
+      late RoomController roomController;
+      unawaited(readyRoomController().then((c) => roomController = c));
+      async.flushMicrotasks();
+      addTearDown(roomController.dispose);
+      final source = FakeRoomWatchSource();
+      var now = DateTime(2026, 1, 1, 12);
+      var staleCallbacks = 0;
+
+      final coordinator = RoomWatchCoordinator(
+        roomController: roomController,
+        canWatch: () => true,
+        source: source,
+        now: () => now,
+        staleTimeout: const Duration(seconds: 90),
+        onStaleWatch: () async {
+          staleCallbacks += 1;
+        },
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      expect(source.handles, hasLength(1));
+
+      // 60s of silence is still healthy.
+      now = now.add(const Duration(seconds: 60));
+      async.elapse(const Duration(seconds: 30));
+      expect(source.handles, hasLength(1));
+      expect(staleCallbacks, 0);
+
+      // 120s of silence crosses staleTimeout: restart and notify.
+      now = now.add(const Duration(seconds: 60));
+      async.elapse(const Duration(seconds: 30));
+      expect(source.handles, hasLength(2));
+      expect(source.handles.first.stopped, isTrue);
+      expect(source.handles.last.stopped, isFalse);
+      expect(staleCallbacks, 1);
+      expect(coordinator.isWatching, isTrue);
+    });
+  });
+
+  test('watch lines reset staleness so a healthy stream is not restarted', () {
+    fakeAsync((async) {
+      late RoomController roomController;
+      unawaited(readyRoomController().then((c) => roomController = c));
+      async.flushMicrotasks();
+      addTearDown(roomController.dispose);
+      final source = FakeRoomWatchSource();
+      var now = DateTime(2026, 1, 1, 12);
+      var staleCallbacks = 0;
+
+      final coordinator = RoomWatchCoordinator(
+        roomController: roomController,
+        canWatch: () => true,
+        source: source,
+        now: () => now,
+        staleTimeout: const Duration(seconds: 90),
+        onStaleWatch: () async {
+          staleCallbacks += 1;
+        },
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      expect(source.handles, hasLength(1));
+
+      now = now.add(const Duration(seconds: 60));
+      async.elapse(const Duration(seconds: 30));
+      source.handles.first.controller.add(
+        jsonEncode({
+          'room': 'room-1',
+          'self': 'phone',
+          'nodes': [
+            {'name': 'mac', 'online': true},
+          ],
+        }),
+      );
+      async.flushMicrotasks();
+
+      // 120s since the watch started, but only 60s since the last line.
+      now = now.add(const Duration(seconds: 60));
+      async.elapse(const Duration(seconds: 30));
+      expect(source.handles, hasLength(1));
+      expect(source.handles.first.stopped, isFalse);
+      expect(staleCallbacks, 0);
+      expect(coordinator.isWatching, isTrue);
+    });
+  });
 }

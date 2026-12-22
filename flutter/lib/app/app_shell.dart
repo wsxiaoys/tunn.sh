@@ -1,17 +1,26 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
+import 'package:tunn_app/app/wide_quick_switcher.dart';
 import 'package:tunn_app/app/dev_preview_view_pool_channel.dart';
 import 'package:tunn_app/app/dial_recorder_feedback.dart';
 import 'package:tunn_app/app/inbox_coordinator.dart';
 import 'package:tunn_app/app/room_watch_coordinator.dart';
 import 'package:tunn_app/app/share_to_agent_coordinator.dart';
 import 'package:tunn_app/app/shell_bottom_nav_bar.dart';
+import 'package:tunn_app/app/tablet_keyboard_shortcuts.dart';
+import 'package:tunn_app/app/wide_empty_workspace.dart';
 import 'package:tunn_app/app/shell_navigation_coordinator.dart';
+import 'package:tunn_app/app/tablet_sidebar_overlay.dart';
 import 'package:tunn_app/app/socks_sync_coordinator.dart';
 import 'package:tunn_app/app/terminal_dev_preview_native_bridge.dart';
+import 'package:tunn_app/app/wide_workspace_sidebar.dart';
+import 'package:tunn_app/app/workspace_nav_cluster.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/demo_mode.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
@@ -20,10 +29,13 @@ import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/core/platform/share_handoff_service.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
+import 'package:tunn_app/core/presentation/shell_layout_class.dart';
 import 'package:tunn_app/core/presentation/theme_sheet.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_banner.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
@@ -40,6 +52,7 @@ import 'package:tunn_app/features/feedback/data/platform_feedback_bridge.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_models.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/feedback/presentation/feedback_screenshot_host.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_new_tab_flow.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_section.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
@@ -306,13 +319,62 @@ class AppShell extends StatefulWidget {
 }
 
 class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
+  /// iPad's touch sidebar is the primary tab manager, so it docks wide: its
+  /// three 44dp room actions and the node rows' `[web][+][chevron]` targets
+  /// leave about 128dp for the room summary and node names.
+  static const double _tabletSidebarDefaultWidth = 320.0;
+  static const double _tabletSidebarMinWidth = 260.0;
+  static const double _tabletSidebarMaxWidth = 400.0;
+
+  /// The tablet overlay sidebar's width cap; it also never exceeds 85% of
+  /// the available width.
+  static const double _tabletOverlaySidebarMaxWidth = 340.0;
+
   bool _terminalPageOpen = false;
+  ShellLayoutClass _layoutClass = ShellLayoutClass.compact;
+  ShellLayoutClass? _lastBuiltLayoutClass;
+  bool _overlaySidebarOpen = false;
+  bool _sidebarVisible = true;
+  bool _inboxDrawerOpen = false;
+  final GlobalKey _embeddedTerminalKey = GlobalKey();
+  Timer? _layoutReconcileTimer;
+  bool _terminalRouteDetachedForLayout = false;
+  late double _sidebarWidth = _sidebarDefaultWidth;
+  bool _quickSwitcherOpen = false;
+  bool _hardwareKeyboardSeen = false;
+  final FocusNode _tabletShortcutFocusNode = FocusNode(
+    debugLabel: 'TabletShellFocus',
+  );
+  FocusNode? _focusBeforeOverlay;
+  bool _appearanceOpen = false;
+  bool _newTabSheetOpen = false;
+
+  /// The session whose new-tab flow waits, after a sidebar `+` on its node,
+  /// for it to connect with a muxer ([_queueNewTabOnSession]).
+  TerminalSessionController? _queuedNewTabSession;
+  Timer? _queuedNewTabTimer;
+
+  /// How long a queued sidebar new-tab request waits for its session.
+  static const Duration _queuedNewTabTimeout = Duration(seconds: 30);
   bool _browserPageOpen = false;
   bool _webHubSheetOpen = false;
   bool _demoPageOpen = false;
   bool _roomInfoPageOpen = false;
   bool _dialRecorderPageOpen = false;
   bool _pairingConfirmDialogOpen = false;
+  bool get _embedsTerminal => _layoutClass.embedsTerminal;
+
+  double get _sidebarDefaultWidth => _tabletSidebarDefaultWidth;
+  double get _sidebarMinWidth => _tabletSidebarMinWidth;
+  double get _sidebarMaxWidth => _tabletSidebarMaxWidth;
+
+  bool get _tabletOverlaySidebarActive {
+    final active = widget.workspaceController.activeSession;
+    return _layoutClass == ShellLayoutClass.tabletOverlay &&
+        active != null &&
+        !active.lastTabClosed &&
+        !_terminalPageOpen;
+  }
 
   late final _OwnedSlot<InAppAlertController> _alertSlot =
       _OwnedSlot<InAppAlertController>(
@@ -463,6 +525,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       canWatch: () => _resumeCoordinator.isForeground && !_demoPageOpen,
       source: widget.deps.roomWatch,
       relayHostKey: widget.deps.relayHostKey,
+      onStaleWatch: () => widget.roomController.refreshSilently(),
     );
 
     _inboxCoordinator = InboxCoordinator(
@@ -470,7 +533,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       workspaceController: widget.workspaceController,
       isTerminalActivelyViewed: () =>
           _resumeCoordinator.isForeground &&
-          _terminalPageOpen &&
+          _isViewingTerminal &&
           !_browserPageOpen &&
           !_roomInfoPageOpen &&
           !_dialRecorderPageOpen,
@@ -487,16 +550,22 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       latencyTracker: widget.deps.latencyTracker,
       isActive: () => mounted,
       isTerminalOpen: () =>
-          _terminalPageOpen &&
-          _terminalRoute != null &&
-          _terminalRoute!.isActive,
+          (_terminalPageOpen &&
+              _terminalRoute != null &&
+              _terminalRoute!.isActive) ||
+          _hasVisibleEmbeddedTerminal,
       popToRoot: () {
         if (!mounted) return;
         Navigator.of(context).popUntil((route) => route.isFirst);
       },
       popToTerminalRoute: () {
+        if (!mounted) return;
         final route = _terminalRoute;
-        if (!mounted || route == null) return;
+        if (_embedsTerminal && route == null) {
+          Navigator.of(context).popUntil((candidate) => candidate.isFirst);
+          return;
+        }
+        if (route == null) return;
         Navigator.of(context).popUntil(
           (candidate) => identical(candidate, route) || candidate.isFirst,
         );
@@ -510,6 +579,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       },
       onAgentTargetOpened: (nodeName, tab) {
         _inboxCoordinator.markTabRead(nodeName: nodeName, tab: tab);
+      },
+      openInboxSurface: () {
+        if (!_embedsTerminal) return false;
+        unawaited(_openInboxDrawer(widget.roomController));
+        return true;
       },
     );
 
@@ -542,6 +616,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       unawaited(widget.deps.liveActivityController?.load());
       unawaited(widget.roomController.init());
     });
+    HardwareKeyboard.instance.addHandler(_handleHardwareKeyEvent);
     widget.roomController.addListener(_onRoomControllerChanged);
     widget.workspaceController.addListener(_onWorkspaceControllerChanged);
     widget.workspaceController.floatingWindows.addEvictionListener(
@@ -551,6 +626,21 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _inboxCoordinator.sync();
     _syncBlockedTargets();
     _watchCoordinator.sync();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _scheduleThemeWindowSync();
+  }
+
+  /// Keeps [ThemeController]'s iPad form-factor default in sync with Split
+  /// View / Stage Manager / rotation window-size changes after first frame.
+  void _scheduleThemeWindowSync() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      widget.themeController.updateWindowSize(MediaQuery.sizeOf(context));
+    });
   }
 
   @override
@@ -668,6 +758,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
     if (oldWidget.themeController != widget.themeController) {
       deferOverlayRebuild = true;
+      _scheduleThemeWindowSync();
     }
     if (deferAlertSync || deferOverlayRebuild) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -703,9 +794,14 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       );
       widget.deps.pushController?.start();
     }
-    if (oldWidget.deps.liveActivityController != widget.deps.liveActivityController) {
-      oldWidget.deps.liveActivityController?.detachDeepLinkHandler(_handleDeepLink);
-      widget.deps.liveActivityController?.attachDeepLinkHandler(_handleDeepLink);
+    if (oldWidget.deps.liveActivityController !=
+        widget.deps.liveActivityController) {
+      oldWidget.deps.liveActivityController?.detachDeepLinkHandler(
+        _handleDeepLink,
+      );
+      widget.deps.liveActivityController?.attachDeepLinkHandler(
+        _handleDeepLink,
+      );
       unawaited(widget.deps.liveActivityController?.load());
     }
     if (oldWidget.deps.roomWatch != widget.deps.roomWatch ||
@@ -730,6 +826,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _tabletShortcutFocusNode.dispose();
+    HardwareKeyboard.instance.removeHandler(_handleHardwareKeyEvent);
+    _layoutReconcileTimer?.cancel();
+    _layoutReconcileTimer = null;
+    _cancelQueuedNewTab();
     _shareCoordinator.dispose();
     _navigationCoordinator.dispose();
     _watchCoordinator.dispose();
@@ -782,7 +883,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   void _handleAppResumedAfterReset() {
-    _watchCoordinator.sync();
+    _watchCoordinator.restart();
     unawaited(_inboxCoordinator.drainDeliveredAlerts());
   }
 
@@ -908,8 +1009,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     final content = ListenableBuilder(
       listenable: Listenable.merge([
         widget.roomController,
+        widget.workspaceController,
         _inboxCoordinator,
         _navigationCoordinator,
+        widget.themeController,
       ]),
       builder: (context, _) {
         final controller = widget.roomController;
@@ -951,10 +1054,39 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       },
     );
 
+    final shellContent = ListenableBuilder(
+      listenable: widget.workspaceController,
+      builder: (context, child) {
+        if (!_layoutClass.isTablet) {
+          return child!;
+        }
+        return TabletKeyboardShortcuts(
+          themeController: widget.themeController,
+          hasActiveSession: widget.workspaceController.activeSession != null,
+          onOpenAppearance: () => unawaited(_openAppearance()),
+          onOpenQuickSwitcher: () => unawaited(_openQuickSwitcher()),
+          onRefreshRoom: () {
+            if (widget.roomController.room != null ||
+                widget.roomController.status == RoomStatus.error) {
+              unawaited(widget.roomController.refresh());
+            }
+          },
+          onNewTab: _handleShortcutNewTab,
+          onCloseTab: _handleShortcutCloseTab,
+          onSelectTabIndex: _handleShortcutSelectTabIndex,
+          onToggleSidebar: _toggleSidebarForLayout,
+          focusNode: _tabletShortcutFocusNode,
+          onEscape: _overlaySidebarOpen ? _closeOverlaySidebar : null,
+          child: child!,
+        );
+      },
+      child: content,
+    );
+
     // When TunnApp already mounts a top-level FeedbackScreenshotHost above the
     // Navigator, avoid nesting a second listener/host here.
     if (FeedbackScreenshotHost.maybeOf(context) != null) {
-      return content;
+      return shellContent;
     }
 
     return ListenableBuilder(
@@ -964,12 +1096,94 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         enabled: true,
         palette: widget.themeController.palette,
         feedbackService: widget.deps.feedbackService ?? _defaultFeedbackService,
-        screenshotSignal: widget.deps.screenshotSignal ?? _defaultScreenshotSignal,
+        screenshotSignal:
+            widget.deps.screenshotSignal ?? _defaultScreenshotSignal,
         diagnosticsBuilder: _buildRedactedDiagnostics,
         debugLogAttachmentBuilder: _buildDebugLogAttachment,
-        child: content,
+        child: shellContent,
       ),
     );
+  }
+
+  bool _handleHardwareKeyEvent(KeyEvent event) {
+    if (event is KeyDownEvent && !_hardwareKeyboardSeen) {
+      _hardwareKeyboardSeen = true;
+      if (mounted) {
+        setState(() {});
+      }
+    }
+    return false;
+  }
+
+  void _toggleSidebar() {
+    setState(() => _sidebarVisible = !_sidebarVisible);
+  }
+
+  void _toggleSidebarForLayout() {
+    if (_tabletOverlaySidebarActive) {
+      if (_overlaySidebarOpen) {
+        _closeOverlaySidebar();
+      } else {
+        _openOverlaySidebar();
+      }
+      return;
+    }
+    _toggleSidebar();
+  }
+
+  void _openOverlaySidebar() {
+    if (_overlaySidebarOpen) return;
+    // Move focus out of the terminal onto the shell shortcut layer so
+    // hardware keys (Esc, Cmd+\, Cmd+K) keep working while the sidebar is open.
+    final currentFocus = FocusManager.instance.primaryFocus;
+    if (currentFocus != _tabletShortcutFocusNode) {
+      _focusBeforeOverlay = currentFocus;
+    }
+    _tabletShortcutFocusNode.requestFocus();
+    setState(() => _overlaySidebarOpen = true);
+  }
+
+  void _closeOverlaySidebar() {
+    if (!_overlaySidebarOpen) return;
+    final previousFocus = _focusBeforeOverlay;
+    _focusBeforeOverlay = null;
+    setState(() => _overlaySidebarOpen = false);
+    if (previousFocus != null && previousFocus.context != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && previousFocus.context != null) {
+          previousFocus.requestFocus();
+        }
+      });
+    }
+  }
+
+  void _setSidebarVisible(bool visible) {
+    if (_sidebarVisible == visible) return;
+    setState(() => _sidebarVisible = visible);
+  }
+
+  void _adjustSidebarWidth(double deltaDx) {
+    final next = (_sidebarWidth + deltaDx).clamp(
+      _sidebarMinWidth,
+      _sidebarMaxWidth,
+    );
+    if (next == _sidebarWidth) return;
+    setState(() => _sidebarWidth = next);
+  }
+
+  void _resetSidebarWidth() {
+    if (_sidebarWidth == _sidebarDefaultWidth) return;
+    setState(() => _sidebarWidth = _sidebarDefaultWidth);
+  }
+
+  /// The iPad header chip's action: shows the sidebar (expanding the docked
+  /// one, or floating the overlay) so its active leaf reveals the current tab.
+  void _revealActiveTabInSidebar() {
+    if (_tabletOverlaySidebarActive) {
+      _openOverlaySidebar();
+      return;
+    }
+    _setSidebarVisible(true);
   }
 
   void _handleDeepLink(String url) {

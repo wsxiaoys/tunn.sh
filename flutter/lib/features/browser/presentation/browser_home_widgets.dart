@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
@@ -46,10 +47,15 @@ class BrowserSheetBody extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final wide = isAdaptiveSheetWide(context);
     final column = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [...children, const SizedBox(height: TunnSpace.sm)],
+      children: [
+        if (wide) const SizedBox(height: TunnSpace.lg),
+        ...children,
+        SizedBox(height: wide ? TunnSpace.md : TunnSpace.sm),
+      ],
     );
     return SafeArea(
       child: scrollable ? SingleChildScrollView(child: column) : column,
@@ -515,10 +521,10 @@ Future<BrowserBookmarkDraft?> showBrowserBookmarkEditSheet(
   BuildContext context, {
   required BrowserBookmark bookmark,
 }) {
-  return showModalBottomSheet<BrowserBookmarkDraft>(
+  return showTunnAdaptiveSheet<BrowserBookmarkDraft>(
     context: context,
+    maxWidth: 440,
     showDragHandle: true,
-    isScrollControlled: true,
     builder: (context) => Padding(
       padding: EdgeInsets.only(
         bottom: MediaQuery.viewInsetsOf(context).bottom,
@@ -696,9 +702,9 @@ Future<int?> showBrowserPortSheet(
   required RoomNode node,
   required List<int> ports,
 }) {
-  return showModalBottomSheet<int>(
+  return showTunnAdaptiveSheet<int>(
     context: context,
-    isScrollControlled: true,
+    maxWidth: 440,
     showDragHandle: true,
     // Flutter's modal bottom sheet does not apply viewInsets on its own, so
     // pad by the keyboard height to keep the custom-port field above it.

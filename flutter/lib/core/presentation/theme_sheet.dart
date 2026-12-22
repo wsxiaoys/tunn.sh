@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/presentation/keyboard_bar_editor.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -14,12 +15,23 @@ Future<void> showThemeSheet({
   required ThemeController controller,
   Widget? extraSection,
 }) {
-  return showModalBottomSheet<void>(
+  return showTunnAdaptiveSheet<void>(
     context: context,
-    isScrollControlled: true,
-    builder: (context) => AnnotatedRegion<SystemUiOverlayStyle>(
+    useSafeArea: false,
+    maxWidth: 520,
+    maxHeight: 680,
+    wideSurfaceKey: const ValueKey('appearance-wide-dialog'),
+    compactBuilder: (context) => AnnotatedRegion<SystemUiOverlayStyle>(
       value: AppTheme.systemUiOverlayStyle(Theme.of(context).brightness),
       child: _ThemeSheet(controller: controller, extraSection: extraSection),
+    ),
+    builder: (context) => ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) => _ThemeSheetBody(
+        controller: controller,
+        extraSection: extraSection,
+        showCloseButton: true,
+      ),
     ),
   );
 }
@@ -32,7 +44,6 @@ class _ThemeSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
@@ -43,65 +54,97 @@ class _ThemeSheet extends StatelessWidget {
           maxChildSize: 0.92,
           builder: (context, scrollController) {
             return SafeArea(
-              child: ListView(
-                controller: scrollController,
-                padding: const EdgeInsets.fromLTRB(22, 8, 22, 28),
-                children: [
-                  Row(
-                    children: [
-                      Text('Appearance', style: theme.textTheme.headlineSmall),
-                      const Spacer(),
-                      const TunnGlyph(size: 24),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    'Pick a developer palette. The home screen, editor, and dialogs share the same look.',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 18),
-                  const TunnSectionLabel('Mode'),
-                  const SizedBox(height: 10),
-                  _ModeSelector(controller: controller),
-                  const SizedBox(height: 22),
-                  const TunnSectionLabel('Terminal'),
-                  const SizedBox(height: 10),
-                  _TerminalAppearanceControls(controller: controller),
-                  const SizedBox(height: 22),
-                  if (extraSection != null) ...[
-                    extraSection!,
-                    const SizedBox(height: 22),
-                  ],
-                  const TunnSectionLabel('Palette'),
-                  const SizedBox(height: 10),
-                  GridView.builder(
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: 2,
-                          crossAxisSpacing: 12,
-                          mainAxisSpacing: 12,
-                          childAspectRatio: 1.25,
-                        ),
-                    itemCount: AppPalette.values.length,
-                    itemBuilder: (context, index) {
-                      final palette = AppPalette.values[index];
-                      return _PaletteCard(
-                        palette: palette,
-                        selected: controller.palette == palette,
-                        onTap: () => controller.setPalette(palette),
-                      );
-                    },
-                  ),
-                ],
+              child: _ThemeSheetBody(
+                controller: controller,
+                extraSection: extraSection,
+                scrollController: scrollController,
               ),
             );
           },
         );
       },
+    );
+  }
+}
+
+class _ThemeSheetBody extends StatelessWidget {
+  const _ThemeSheetBody({
+    required this.controller,
+    this.extraSection,
+    this.scrollController,
+    this.showCloseButton = false,
+  });
+
+  final ThemeController controller;
+  final Widget? extraSection;
+  final ScrollController? scrollController;
+  final bool showCloseButton;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return ListView(
+      controller: scrollController,
+      padding: EdgeInsets.fromLTRB(22, showCloseButton ? 18 : 8, 22, 28),
+      children: [
+        Row(
+          children: [
+            Text('Appearance', style: theme.textTheme.headlineSmall),
+            const Spacer(),
+            const TunnGlyph(size: 24),
+            if (showCloseButton) ...[
+              const SizedBox(width: 8),
+              IconButton(
+                key: const ValueKey('appearance-dialog-close'),
+                tooltip: 'Close',
+                onPressed: () => Navigator.of(context).pop(),
+                icon: const Icon(Icons.close_rounded, size: 20),
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 6),
+        Text(
+          'Pick a developer palette. The home screen, editor, and dialogs share the same look.',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 18),
+        const TunnSectionLabel('Mode'),
+        const SizedBox(height: 10),
+        _ModeSelector(controller: controller),
+        const SizedBox(height: 22),
+        const TunnSectionLabel('Terminal'),
+        const SizedBox(height: 10),
+        _TerminalAppearanceControls(controller: controller),
+        const SizedBox(height: 22),
+        if (extraSection != null) ...[
+          extraSection!,
+          const SizedBox(height: 22),
+        ],
+        const TunnSectionLabel('Palette'),
+        const SizedBox(height: 10),
+        GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 2,
+            crossAxisSpacing: 12,
+            mainAxisSpacing: 12,
+            childAspectRatio: 1.25,
+          ),
+          itemCount: AppPalette.values.length,
+          itemBuilder: (context, index) {
+            final palette = AppPalette.values[index];
+            return _PaletteCard(
+              palette: palette,
+              selected: controller.palette == palette,
+              onTap: () => controller.setPalette(palette),
+            );
+          },
+        ),
+      ],
     );
   }
 }
@@ -325,6 +368,44 @@ class _TerminalAppearanceControls extends StatelessWidget {
             ),
             value: controller.terminalMouseInput,
             onChanged: controller.setTerminalMouseInput,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Material(
+          color: colorScheme.surface,
+          shape: RoundedRectangleBorder(
+            side: BorderSide(color: colorScheme.outlineVariant),
+            borderRadius: BorderRadius.circular(14),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            children: [
+              SwitchListTile(
+                secondary: const Icon(Icons.edit_note_rounded),
+                title: const Text('Input line mode'),
+                subtitle: Text(
+                  'Compose commands in a separate input line above the terminal.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                value: controller.terminalInputLineMode,
+                onChanged: controller.setTerminalInputLineMode,
+              ),
+              Divider(height: 1, color: colorScheme.outlineVariant),
+              SwitchListTile(
+                secondary: const Icon(Icons.keyboard_alt_outlined),
+                title: const Text('Show virtual keyboard bar'),
+                subtitle: Text(
+                  'Display the on-screen shortcut key strip below the terminal.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                value: controller.terminalShowKeyboardBar,
+                onChanged: controller.setTerminalShowKeyboardBar,
+              ),
+            ],
           ),
         ),
       ],

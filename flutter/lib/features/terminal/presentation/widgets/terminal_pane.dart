@@ -1,5 +1,7 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:tunn_app/core/presentation/shell_layout_class.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
@@ -148,6 +150,10 @@ class _TerminalPaneState extends State<TerminalPane> {
     final floatingDock = widget.floatingDock;
     final overlayState = resolveTerminalOverlayState(widget.session);
     final isLive = overlayState is TerminalOverlayLive;
+    // On iPad tablets the sidebar is the tab manager (with the header's
+    // current-tab chip, `+`, swipe and hardware shortcuts); iPad has no All
+    // tabs entry, so the mobile `[N]` tab-selector keycap is hidden.
+    final hideTabSelector = shellLayoutClassOf(context).isTablet;
 
     return Column(
       children: [
@@ -292,10 +298,9 @@ class _TerminalPaneState extends State<TerminalPane> {
                       failed: failed,
                       palette: style.palette,
                       brightness: style.brightness,
-                      onReconnect: () =>
-                          widget.session.reconnectOnUserIntent(
-                            allowFailed: true,
-                          ),
+                      onReconnect: () => widget.session.reconnectOnUserIntent(
+                        allowFailed: true,
+                      ),
                     ),
                   ),
               },
@@ -317,23 +322,28 @@ class _TerminalPaneState extends State<TerminalPane> {
             onLargeTextPasted: callbacks.onComposeLargeTextPasted,
             queuedCommentCount: input.queuedCommentCount,
             onOpenComments: callbacks.onOpenComments,
+            onUpload: input.showComposeUpload ? callbacks.onUpload : null,
+            onUploadFile: input.showComposeUpload
+                ? callbacks.onUploadLongPress
+                : null,
           ),
-        TerminalKeyboardBar(
-          controller: widget.session,
-          focusNode: input.focusNode,
-          palette: style.palette,
-          brightness: style.brightness,
-          rows: input.keyboardRows,
-          inputLineActive: input.inputLineActive,
-          keyboardUp: input.keyboardUp,
-          onOpenTabs: callbacks.onOpenTabs,
-          onDismissKeyboard: callbacks.onDismissKeyboard,
-          onDismissBlockedKeypad: callbacks.onDismissBlockedKeypad,
-          onShowBlockedKeyboard: callbacks.onShowBlockedKeyboard,
-          onUpload: callbacks.onUpload,
-          hasRecentScreenshot: input.hasRecentScreenshot,
-          onUploadLongPress: callbacks.onUploadLongPress,
-        ),
+        if (input.showKeyboardBar)
+          TerminalKeyboardBar(
+            controller: widget.session,
+            focusNode: input.focusNode,
+            palette: style.palette,
+            brightness: style.brightness,
+            rows: input.keyboardRows,
+            inputLineActive: input.inputLineActive,
+            keyboardUp: input.keyboardUp,
+            onOpenTabs: hideTabSelector ? null : callbacks.onOpenTabs,
+            onDismissKeyboard: callbacks.onDismissKeyboard,
+            onDismissBlockedKeypad: callbacks.onDismissBlockedKeypad,
+            onShowBlockedKeyboard: callbacks.onShowBlockedKeyboard,
+            onUpload: callbacks.onUpload,
+            hasRecentScreenshot: input.hasRecentScreenshot,
+            onUploadLongPress: callbacks.onUploadLongPress,
+          ),
       ],
     );
   }

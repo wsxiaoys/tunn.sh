@@ -41,6 +41,8 @@ bool isLargeComposePaste(String text) {
 typedef TerminalComposeImageInsertedCallback =
     void Function(Uint8List bytes, String mimeType, String? uri);
 
+enum _ComposeUploadAction { photo, file }
+
 class TerminalComposeInputBar extends StatefulWidget {
   const TerminalComposeInputBar({
     required this.palette,
@@ -55,6 +57,8 @@ class TerminalComposeInputBar extends StatefulWidget {
     this.onLargeTextPasted,
     this.queuedCommentCount = 0,
     this.onOpenComments,
+    this.onUpload,
+    this.onUploadFile,
     super.key,
   });
 
@@ -99,6 +103,14 @@ class TerminalComposeInputBar extends StatefulWidget {
 
   /// Called when the user taps Send or submits with queued inline comments.
   final VoidCallback? onOpenComments;
+
+  /// Uploads a photo or the recent app screenshot (iPad/wide Input line
+  /// attachment entry). Null hides the upload menu entry.
+  final VoidCallback? onUpload;
+
+  /// Opens the local file picker for uploading arbitrary files. Null hides the
+  /// upload menu entry.
+  final VoidCallback? onUploadFile;
 
   @override
   State<TerminalComposeInputBar> createState() =>
@@ -148,167 +160,224 @@ class _TerminalComposeInputBarState extends State<TerminalComposeInputBar> {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: widget.palette.panelFor(widget.brightness),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(2, 6, 4, 6),
-        child: Row(
-          children: [
-            Expanded(
-              child: TextField(
-                controller: widget.controller,
-                focusNode: _focusNode,
-                // Left unfocused so the terminal opens with the soft keyboard
-                // hidden and fully visible; the user taps the field to type.
-                autocorrect: true,
-                keyboardType: TextInputType.multiline,
-                textInputAction: TextInputAction.send,
-                minLines: 1,
-                maxLines: 4,
-                onSubmitted: (_) => _send(),
-                contentInsertionConfiguration: widget.onImageInserted == null
-                    ? null
-                    : ContentInsertionConfiguration(
-                        allowedMimeTypes: const <String>[
-                          'image/png',
-                          'image/jpeg',
-                          'image/webp',
-                          'image/gif',
-                          'image/heic',
-                        ],
-                        onContentInserted: (KeyboardInsertedContent content) {
-                          final data = content.data;
-                          if (content.hasData &&
-                              data != null &&
-                              data.isNotEmpty) {
-                            widget.onImageInserted!(
-                              data,
-                              content.mimeType,
-                              content.uri,
-                            );
-                          }
-                        },
-                      ),
-                inputFormatters: [
-                  // Armed Ctrl/Alt: the next typed character is a shell chord,
-                  // not text (Web mobile's input-line onBeforeInput). Send it and
-                  // keep the field unchanged instead of inserting the character.
-                  TextInputFormatter.withFunction((oldValue, newValue) {
-                    if (newValue.composing.isValid &&
-                        !newValue.composing.isCollapsed) {
-                      return newValue;
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final showWideUpload =
+        widget.onUpload != null || widget.onUploadFile != null;
+    final content = Row(
+      children: [
+        Expanded(
+          child: TextField(
+            controller: widget.controller,
+            focusNode: _focusNode,
+            // Left unfocused so the terminal opens with the soft keyboard
+            // hidden and fully visible; the user taps the field to type.
+            autocorrect: true,
+            keyboardType: TextInputType.multiline,
+            textInputAction: TextInputAction.send,
+            minLines: 1,
+            maxLines: 4,
+            onSubmitted: (_) => _send(),
+            contentInsertionConfiguration: widget.onImageInserted == null
+                ? null
+                : ContentInsertionConfiguration(
+                    allowedMimeTypes: const <String>[
+                      'image/png',
+                      'image/jpeg',
+                      'image/webp',
+                      'image/gif',
+                      'image/heic',
+                    ],
+                    onContentInserted: (KeyboardInsertedContent content) {
+                      final data = content.data;
+                      if (content.hasData && data != null && data.isNotEmpty) {
+                        widget.onImageInserted!(
+                          data,
+                          content.mimeType,
+                          content.uri,
+                        );
+                      }
+                    },
+                  ),
+            inputFormatters: [
+              // Armed Ctrl/Alt: the next typed character is a shell chord,
+              // not text (Web mobile's input-line onBeforeInput). Send it and
+              // keep the field unchanged instead of inserting the character.
+              TextInputFormatter.withFunction((oldValue, newValue) {
+                if (newValue.composing.isValid &&
+                    !newValue.composing.isCollapsed) {
+                  return newValue;
+                }
+                if (!widget.modifiersArmed()) {
+                  return newValue;
+                }
+                final char = _singleInsertedChar(oldValue.text, newValue.text);
+                if (char == null) {
+                  return newValue;
+                }
+                // Defer the send: mutating the terminal (and clearing the
+                // latch) from inside an input formatter is unsafe.
+                WidgetsBinding.instance.addPostFrameCallback(
+                  (_) => widget.onModifierChord(char),
+                );
+                return oldValue;
+              }),
+              // Large text paste: intercept before it floods the compose
+              // field (or triggers newline submission) and hand the pasted
+              // substring to the caller for `.txt` upload.
+              TextInputFormatter.withFunction((oldValue, newValue) {
+                if (newValue.composing.isValid &&
+                    !newValue.composing.isCollapsed) {
+                  return newValue;
+                }
+                if (widget.onLargeTextPasted == null) {
+                  return newValue;
+                }
+                final inserted = _insertedText(oldValue, newValue);
+                if (inserted.isNotEmpty && isLargeComposePaste(inserted)) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (!mounted) {
+                      return;
                     }
-                    if (!widget.modifiersArmed()) {
-                      return newValue;
+                    widget.onLargeTextPasted?.call(inserted);
+                  });
+                  return oldValue;
+                }
+                return newValue;
+              }),
+              // Gboard's action key is inconsistent: sometimes 'Send' (fires
+              // onSubmitted), sometimes 'Enter' (inserts a newline into the
+              // field). Catch only a single newline insertion here so
+              // submitting is deterministic while small multi-line pastes
+              // remain editable in the compose field without auto-sending.
+              TextInputFormatter.withFunction((oldValue, newValue) {
+                if (newValue.composing.isValid &&
+                    !newValue.composing.isCollapsed) {
+                  return newValue;
+                }
+                final inserted = _insertedText(oldValue, newValue);
+                if (inserted == '\n' ||
+                    inserted == '\r' ||
+                    inserted == '\r\n') {
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (!mounted) {
+                      return;
                     }
-                    final char = _singleInsertedChar(
-                      oldValue.text,
-                      newValue.text,
-                    );
-                    if (char == null) {
-                      return newValue;
-                    }
-                    // Defer the send: mutating the terminal (and clearing the
-                    // latch) from inside an input formatter is unsafe.
-                    WidgetsBinding.instance.addPostFrameCallback(
-                      (_) => widget.onModifierChord(char),
-                    );
-                    return oldValue;
-                  }),
-                  // Large text paste: intercept before it floods the compose
-                  // field (or triggers newline submission) and hand the pasted
-                  // substring to the caller for `.txt` upload.
-                  TextInputFormatter.withFunction((oldValue, newValue) {
-                    if (newValue.composing.isValid &&
-                        !newValue.composing.isCollapsed) {
-                      return newValue;
-                    }
-                    if (widget.onLargeTextPasted == null) {
-                      return newValue;
-                    }
-                    final inserted = _insertedText(oldValue, newValue);
-                    if (inserted.isNotEmpty && isLargeComposePaste(inserted)) {
-                      WidgetsBinding.instance.addPostFrameCallback((_) {
-                        if (!mounted) {
-                          return;
-                        }
-                        widget.onLargeTextPasted?.call(inserted);
-                      });
-                      return oldValue;
-                    }
-                    return newValue;
-                  }),
-                  // Gboard's action key is inconsistent: sometimes 'Send' (fires
-                  // onSubmitted), sometimes 'Enter' (inserts a newline into the
-                  // field). Catch only a single newline insertion here so
-                  // submitting is deterministic while small multi-line pastes
-                  // remain editable in the compose field without auto-sending.
-                  TextInputFormatter.withFunction((oldValue, newValue) {
-                    if (newValue.composing.isValid &&
-                        !newValue.composing.isCollapsed) {
-                      return newValue;
-                    }
-                    final inserted = _insertedText(oldValue, newValue);
-                    if (inserted == '\n' ||
-                        inserted == '\r' ||
-                        inserted == '\r\n') {
-                      WidgetsBinding.instance.addPostFrameCallback((_) {
-                        if (!mounted) {
-                          return;
-                        }
-                        _send();
-                      });
-                      return oldValue;
-                    }
-                    return newValue;
-                  }),
-                ],
-                decoration: const InputDecoration(
-                  isDense: true,
-                  hintText: 'Type a line, Enter to send …',
-                  border: OutlineInputBorder(),
-                  contentPadding: EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 8,
+                    _send();
+                  });
+                  return oldValue;
+                }
+                return newValue;
+              }),
+            ],
+            decoration: const InputDecoration(
+              isDense: true,
+              hintText: 'Type a line, Enter to send …',
+              border: OutlineInputBorder(),
+              contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            ),
+          ),
+        ),
+        if (showWideUpload)
+          PopupMenuButton<_ComposeUploadAction>(
+            key: const ValueKey('terminal_compose_upload_button'),
+            tooltip: 'Upload',
+            padding: EdgeInsets.zero,
+            icon: const Icon(Icons.add_photo_alternate_outlined),
+            onSelected: (action) {
+              switch (action) {
+                case _ComposeUploadAction.photo:
+                  widget.onUpload?.call();
+                case _ComposeUploadAction.file:
+                  widget.onUploadFile?.call();
+              }
+            },
+            itemBuilder: (context) => [
+              if (widget.onUpload != null)
+                const PopupMenuItem<_ComposeUploadAction>(
+                  key: ValueKey('terminal_compose_upload_photo'),
+                  value: _ComposeUploadAction.photo,
+                  child: Row(
+                    children: [
+                      Icon(Icons.add_photo_alternate_outlined, size: 20),
+                      SizedBox(width: 10),
+                      Flexible(child: Text('Photo / Screenshot')),
+                    ],
                   ),
                 ),
-              ),
-            ),
-            ValueListenableBuilder<TextEditingValue>(
-              valueListenable: widget.controller,
-              builder: (context, value, _) {
-                final isEmpty = value.text
-                    .replaceAll(RegExp(r'[\r\n]'), '')
-                    .isEmpty;
-                final hasComments = _hasQueuedComments;
-                final accent = widget.palette.accentFor(widget.brightness);
-                final onAccent = widget.palette.onAccentFor(widget.brightness);
-                final Widget sendIcon = hasComments
-                    ? Badge.count(
-                        count: widget.queuedCommentCount,
-                        backgroundColor: accent,
-                        textColor: onAccent,
-                        child: const Icon(Icons.send_rounded),
-                      )
-                    : const Icon(Icons.send_rounded);
-                return Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    IconButton(
-                      icon: const Icon(Icons.subdirectory_arrow_right_rounded),
-                      tooltip: 'Insert without Enter',
-                      onPressed: value.text.trim().isEmpty ? null : _insert,
-                    ),
-                    IconButton(
-                      icon: sendIcon,
-                      tooltip: 'Send',
-                      onPressed: (isEmpty && !hasComments) ? null : _send,
-                    ),
-                  ],
-                );
-              },
-            ),
-          ],
+              if (widget.onUploadFile != null)
+                const PopupMenuItem<_ComposeUploadAction>(
+                  key: ValueKey('terminal_compose_upload_file'),
+                  value: _ComposeUploadAction.file,
+                  child: Row(
+                    children: [
+                      Icon(Icons.attach_file_rounded, size: 20),
+                      SizedBox(width: 10),
+                      Flexible(child: Text('Choose File')),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ValueListenableBuilder<TextEditingValue>(
+          valueListenable: widget.controller,
+          builder: (context, value, _) {
+            final isEmpty = value.text
+                .replaceAll(RegExp(r'[\r\n]'), '')
+                .isEmpty;
+            final hasComments = _hasQueuedComments;
+            final accent = widget.palette.accentFor(widget.brightness);
+            final onAccent = widget.palette.onAccentFor(widget.brightness);
+            final Widget sendIcon = hasComments
+                ? Badge.count(
+                    count: widget.queuedCommentCount,
+                    backgroundColor: accent,
+                    textColor: onAccent,
+                    child: const Icon(Icons.send_rounded),
+                  )
+                : const Icon(Icons.send_rounded);
+            return Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  icon: const Icon(Icons.subdirectory_arrow_right_rounded),
+                  tooltip: 'Insert without Enter',
+                  onPressed: value.text.trim().isEmpty ? null : _insert,
+                ),
+                IconButton(
+                  icon: sendIcon,
+                  tooltip: 'Send',
+                  onPressed: (isEmpty && !hasComments) ? null : _send,
+                ),
+              ],
+            );
+          },
+        ),
+      ],
+    );
+    if (!showWideUpload) {
+      // Preserve the original phone/compact Input line chrome; the wider
+      // bordered treatment exists to host the iPad/wide upload entry.
+      return Material(
+        color: widget.palette.panelFor(widget.brightness),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(2, 6, 4, 6),
+          child: content,
+        ),
+      );
+    }
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: colorScheme.surfaceContainerLow,
+        border: Border(
+          top: BorderSide(color: theme.dividerColor.withValues(alpha: 0.45)),
+        ),
+      ),
+      child: Material(
+        type: MaterialType.transparency,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+          child: content,
         ),
       ),
     );

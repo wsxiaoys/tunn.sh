@@ -43,9 +43,11 @@ class TerminalPaneInput {
     this.composeFocusNode,
     required this.inputLineActive,
     required this.keyboardUp,
+    this.showKeyboardBar = true,
     this.keyboardInset = 0,
     this.hasRecentScreenshot = false,
     this.queuedCommentCount = 0,
+    this.showComposeUpload = false,
   });
 
   final List<TerminalKeyboardRow> keyboardRows;
@@ -57,9 +59,14 @@ class TerminalPaneInput {
   final FocusNode? composeFocusNode;
   final bool inputLineActive;
   final bool keyboardUp;
+  final bool showKeyboardBar;
   final double keyboardInset;
   final bool hasRecentScreenshot;
   final int queuedCommentCount;
+
+  /// Whether the Input line trailing upload menu is shown (iPad/wide embedded
+  /// workspace only; compact phone Input lines keep their original layout).
+  final bool showComposeUpload;
 }
 
 /// User-interaction callbacks wired from [TerminalPane] back to its host page.

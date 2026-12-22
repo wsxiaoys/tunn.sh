@@ -6,6 +6,7 @@ import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/agent_display.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_tab_labels.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
@@ -38,6 +39,8 @@ class TerminalTabListView extends StatelessWidget {
     required this.onSelectTab,
     required this.onCloseTab,
     required this.onOpenNewTab,
+    this.wideDialog = false,
+    this.onCloseDialog,
     super.key,
   });
 
@@ -49,6 +52,10 @@ class TerminalTabListView extends StatelessWidget {
   final ValueChanged<TerminalTab> onSelectTab;
   final Future<bool> Function(String tabId) onCloseTab;
   final ValueChanged<String?> onOpenNewTab;
+  /// Whether the list is hosted in the floating wide dialog (dialog header
+  /// with a close button) rather than a bottom sheet.
+  final bool wideDialog;
+  final VoidCallback? onCloseDialog;
 
   static String _title(String muxer, int count) {
     final noun = count == 1 ? 'tab' : 'tabs';
@@ -65,25 +72,69 @@ class TerminalTabListView extends StatelessWidget {
     final groups = groupTerminalTabs(tabs);
     final grouped = groups.length > 1 || groups.first.workspace.isNotEmpty;
     final actionError = session.tabActionFailure;
+    final labels = terminalTabLabels(tabs);
+    final labelsById = {
+      for (var i = 0; i < tabs.length; i++) tabs[i].id: labels[i],
+    };
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-          child: Text(
-            _title(session.muxer, tabs.length),
-            style: TextStyle(
-              color: foreground,
-              fontSize: 15,
-              fontWeight: FontWeight.w800,
+        if (wideDialog) ...[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    _title(session.muxer, tabs.length),
+                    style: TextStyle(
+                      color: foreground,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.1,
+                    ),
+                  ),
+                ),
+                if (onCloseDialog != null)
+                  IconButton(
+                    key: const ValueKey('terminalTabSelectorCloseDialog'),
+                    tooltip: 'Close',
+                    onPressed: onCloseDialog,
+                    iconSize: 17,
+                    color: muted,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(
+                      width: 44,
+                      height: 44,
+                    ),
+                    icon: const Icon(Icons.close_rounded),
+                  ),
+              ],
             ),
           ),
-        ),
+          Divider(height: 1, color: hairline),
+        ] else
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+            child: Text(
+              _title(session.muxer, tabs.length),
+              style: TextStyle(
+                color: foreground,
+                fontSize: 15,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
         if (actionError != null)
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            padding: EdgeInsets.fromLTRB(
+              wideDialog ? 12 : 16,
+              wideDialog ? 8 : 0,
+              wideDialog ? 12 : 16,
+              8,
+            ),
             child: TerminalTabSheetStatusBanner(
               key: terminalTabActionErrorKey,
               icon: Icons.error_outline_rounded,
@@ -95,12 +146,14 @@ class TerminalTabListView extends StatelessWidget {
         Flexible(
           child: tabs.isEmpty
               ? Padding(
-                  padding: const EdgeInsets.all(20),
+                  padding: EdgeInsets.all(wideDialog ? 16 : 20),
                   child: Text('No tabs', style: TextStyle(color: muted)),
                 )
               : ListView(
                   shrinkWrap: true,
-                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                  padding: wideDialog
+                      ? const EdgeInsets.fromLTRB(8, 6, 8, 6)
+                      : const EdgeInsets.fromLTRB(12, 0, 12, 8),
                   children: [
                     for (final group in groups) ...[
                       if (grouped)
@@ -117,6 +170,7 @@ class TerminalTabListView extends StatelessWidget {
                           palette: palette,
                           brightness: brightness,
                           now: now,
+                          label: labelsById[tab.id],
                           groupLabel: grouped
                               ? (group.label.isNotEmpty
                                     ? group.label
@@ -303,6 +357,7 @@ class TerminalTabRow extends StatelessWidget {
     required this.confirmCloseBeforeDismiss,
     required this.onSelect,
     required this.onClose,
+    this.label,
     super.key,
   });
 
@@ -314,6 +369,11 @@ class TerminalTabRow extends StatelessWidget {
   final bool confirmCloseBeforeDismiss;
   final VoidCallback onSelect;
   final Future<bool> Function() onClose;
+
+  /// The tab's shared label ([terminalTabLabels]); when it is disambiguated
+  /// (another tab has the same name) its qualifier is appended to the primary
+  /// text so same-named rows read like the sidebar and the header chip.
+  final TerminalTabLabel? label;
 
   @override
   Widget build(BuildContext context) {
@@ -393,7 +453,9 @@ class TerminalTabRow extends StatelessWidget {
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(10),
             side: tab.active
-                ? BorderSide(color: foreground.withValues(alpha: 0.28))
+                ? BorderSide(
+                    color: foreground.withValues(alpha: 0.28),
+                  )
                 : BorderSide.none,
           ),
           clipBehavior: Clip.antiAlias,
@@ -421,7 +483,9 @@ class TerminalTabRow extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            display.primaryText,
+                            label == null || display.primaryIsPrevMsg
+                                ? display.primaryText
+                                : label!.decorate(display.primaryText),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -451,7 +515,7 @@ class TerminalTabRow extends StatelessWidget {
                                 ),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 12,
                                   height: 1.2,
                                 ),
@@ -493,6 +557,7 @@ class TerminalTabRow extends StatelessWidget {
                       child: AgentStatusDot(
                         key: terminalTabStatusDotKey(tab.id),
                         color: dotColor,
+                        outlined: agentStatusDotIsRing(status.state),
                       ),
                     ),
                   ],
@@ -500,7 +565,11 @@ class TerminalTabRow extends StatelessWidget {
                     key: terminalTabCloseKey(tab.id),
                     tooltip: 'Close tab',
                     onPressed: pending ? null : () => unawaited(onClose()),
-                    icon: Icon(Icons.close_rounded, size: 18, color: muted),
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 18,
+                      color: muted,
+                    ),
                   ),
                 ],
               ),

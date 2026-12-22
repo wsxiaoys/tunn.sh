@@ -1,7 +1,9 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
@@ -10,8 +12,18 @@ import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dar
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
 const List<RoomNode> _sampleNodes = <RoomNode>[
-  RoomNode(name: 'tokyo-vps', status: NodeStatus.online, relay: true, nat: 'full-cone'),
-  RoomNode(name: 'frankfurt-01', status: NodeStatus.online, relay: true, nat: 'cone'),
+  RoomNode(
+    name: 'tokyo-vps',
+    status: NodeStatus.online,
+    relay: true,
+    nat: 'full-cone',
+  ),
+  RoomNode(
+    name: 'frankfurt-01',
+    status: NodeStatus.online,
+    relay: true,
+    nat: 'cone',
+  ),
   RoomNode(name: 'archive-01', status: NodeStatus.offline, relay: true),
 ];
 
@@ -226,6 +238,50 @@ void main() {
     });
   });
 
+  testWidgets(
+    'showNetworkSheet presents a centered adaptive dialog on wide iPad',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.view.physicalSize = const Size(1194, 834);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: _darkTheme(),
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  onPressed: () {
+                    unawaited(
+                      showNetworkSheet(
+                        context,
+                        state: const NetworkSheetStateData(
+                          nodes: _sampleNodes,
+                          selectedNodeName: null,
+                          status: BrowserExitStatus.off,
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('Open Wide Network'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Open Wide Network'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(kAdaptiveDialogSurfaceKey), findsOneWidget);
+      expect(find.byType(BottomSheet), findsNothing);
+      expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+    },
+  );
+
   group('NetworkSheet System VPN error surfacing', () {
     testWidgets(
       'shows async vpnError in red under System VPN row and clears when error resolves',
@@ -367,10 +423,7 @@ void main() {
         );
 
         // Complete successfully as direct-wan: sub-view stays open showing result.
-        state.value = (
-          node: 'tokyo-vps',
-          status: BrowserExitStatus.directWan,
-        );
+        state.value = (node: 'tokyo-vps', status: BrowserExitStatus.directWan);
         pending!.complete(null);
         await tester.pumpAndSettle();
 
@@ -402,7 +455,10 @@ void main() {
         // Returning to main view surfaces the exit error on the Exit node row.
         await tester.tap(find.byKey(const ValueKey('network-exit-node-back')));
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('browser-exit-sheet')),
+          findsOneWidget,
+        );
         final mainErrFinder = find.text('exit handshake timed out');
         expect(mainErrFinder, findsOneWidget);
         expect(
@@ -486,12 +542,12 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('network-exit-node-back')));
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
-        expect(find.text('Direct (Off)'), findsOneWidget);
         expect(
-          find.text('Active · Direct'),
+          find.byKey(const ValueKey('browser-exit-sheet')),
           findsOneWidget,
         );
+        expect(find.text('Direct (Off)'), findsOneWidget);
+        expect(find.text('Active · Direct'), findsOneWidget);
       },
     );
 
@@ -525,11 +581,9 @@ void main() {
     testWidgets(
       'renders compact Network hub with System VPN and live Exit node summary without room nodes inline',
       (tester) async {
-        final state =
-            ValueNotifier<({String? node, BrowserExitStatus status})>((
-              node: null,
-              status: BrowserExitStatus.off,
-            ));
+        final state = ValueNotifier<({String? node, BrowserExitStatus status})>(
+          (node: null, status: BrowserExitStatus.off),
+        );
         addTearDown(state.dispose);
 
         await tester.pumpWidget(
@@ -559,30 +613,24 @@ void main() {
         );
         expect(find.text('Direct (Off)'), findsOneWidget);
         // Room nodes are NOT rendered inline on the main view.
-        expect(find.byKey(const ValueKey('exit-option-tokyo-vps')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('exit-option-tokyo-vps')),
+          findsNothing,
+        );
         expect(find.byKey(const ValueKey('exit-option-direct')), findsNothing);
 
         // Live state: Direct WAN
-        state.value = (
-          node: 'tokyo-vps',
-          status: BrowserExitStatus.directWan,
-        );
+        state.value = (node: 'tokyo-vps', status: BrowserExitStatus.directWan);
         await tester.pump();
         expect(find.text('tokyo-vps · Direct WAN'), findsOneWidget);
 
         // Live state: Direct
-        state.value = (
-          node: 'tokyo-vps',
-          status: BrowserExitStatus.direct,
-        );
+        state.value = (node: 'tokyo-vps', status: BrowserExitStatus.direct);
         await tester.pump();
         expect(find.text('tokyo-vps · Direct'), findsOneWidget);
 
         // Live state: Peer relay (normal subtitle color, not error color)
-        state.value = (
-          node: 'tokyo-vps',
-          status: BrowserExitStatus.peerRelay,
-        );
+        state.value = (node: 'tokyo-vps', status: BrowserExitStatus.peerRelay);
         await tester.pump();
         final peerRelayFinder = find.text('tokyo-vps · Peer relay');
         expect(peerRelayFinder, findsOneWidget);
@@ -592,10 +640,7 @@ void main() {
         );
 
         // Live state: Connecting… with spinner
-        state.value = (
-          node: 'tokyo-vps',
-          status: BrowserExitStatus.connecting,
-        );
+        state.value = (node: 'tokyo-vps', status: BrowserExitStatus.connecting);
         await tester.pump();
         expect(find.text('tokyo-vps · Connecting…'), findsOneWidget);
         expect(
@@ -604,10 +649,7 @@ void main() {
         );
 
         // Live state: UDP blocked in error color
-        state.value = (
-          node: 'tokyo-vps',
-          status: BrowserExitStatus.udpBlocked,
-        );
+        state.value = (node: 'tokyo-vps', status: BrowserExitStatus.udpBlocked);
         await tester.pump();
         final udpBlockedFinder = find.text('tokyo-vps · UDP blocked');
         expect(udpBlockedFinder, findsOneWidget);
@@ -617,10 +659,7 @@ void main() {
         );
 
         // Live state: selected node with status off
-        state.value = (
-          node: 'tokyo-vps',
-          status: BrowserExitStatus.off,
-        );
+        state.value = (node: 'tokyo-vps', status: BrowserExitStatus.off);
         await tester.pump();
         expect(find.text('tokyo-vps'), findsOneWidget);
       },
@@ -629,11 +668,9 @@ void main() {
     testWidgets(
       'switches in-sheet to Exit node sub-view without pushing a modal route, selects node or Direct, and returns via back header',
       (tester) async {
-        final state =
-            ValueNotifier<({String? node, BrowserExitStatus status})>((
-              node: null,
-              status: BrowserExitStatus.off,
-            ));
+        final state = ValueNotifier<({String? node, BrowserExitStatus status})>(
+          (node: null, status: BrowserExitStatus.off),
+        );
         addTearDown(state.dispose);
 
         var pushedRoutes = 0;
@@ -685,7 +722,10 @@ void main() {
         await tester.tap(find.text('Open Network'));
         await tester.pumpAndSettle();
         expect(pushedRoutes, initialRoutes + 1);
-        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('browser-exit-sheet')),
+          findsOneWidget,
+        );
 
         // Tap Exit node row -> switches in-sheet without pushing a route.
         await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
@@ -708,7 +748,10 @@ void main() {
 
         await tester.tap(find.byKey(const ValueKey('network-exit-node-back')));
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('browser-exit-sheet')),
+          findsOneWidget,
+        );
         expect(
           find.byKey(const ValueKey('network-exit-node-view')),
           findsNothing,
@@ -723,7 +766,10 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('network-exit-node-back')));
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('browser-exit-sheet')),
+          findsOneWidget,
+        );
         expect(find.text('Direct (Off)'), findsOneWidget);
       },
     );
@@ -780,10 +826,7 @@ void main() {
         expect(tester.widget<TextField>(codeInput).controller?.text, '44');
 
         // External exitRoute change updates mode and code controller.
-        state.value = (
-          exitRoute: 'only:1',
-          status: BrowserExitStatus.direct,
-        );
+        state.value = (exitRoute: 'only:1', status: BrowserExitStatus.direct);
         await tester.pumpAndSettle();
         expect(tester.widget<TextField>(codeInput).controller?.text, '1');
 
@@ -809,11 +852,7 @@ void main() {
             status: NodeStatus.sleeping,
             relay: true,
           ),
-          RoomNode(
-            name: 'archive-01',
-            status: NodeStatus.offline,
-            relay: true,
-          ),
+          RoomNode(name: 'archive-01', status: NodeStatus.offline, relay: true),
         ];
 
         await tester.pumpWidget(
@@ -919,10 +958,7 @@ void main() {
         // lingering outgoing cross-fade widget).
         await tester.tap(exitRow);
         await tester.pump();
-        expect(
-          find.byKey(const ValueKey('browser-exit-sheet')),
-          findsNothing,
-        );
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsNothing);
         expect(
           find.byKey(const ValueKey('network-exit-node-view')),
           findsOneWidget,

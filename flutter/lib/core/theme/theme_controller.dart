@@ -1,13 +1,23 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
+import 'package:tunn_app/core/presentation/shell_layout_class.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
 
 class ThemeController extends ChangeNotifier {
-  ThemeController(this._repository);
+  ThemeController(this._repository, {Size? windowSize})
+    : _isTablet = isTabletShellWindow(
+        windowSize ?? Size.zero,
+        defaultTargetPlatform,
+      ) {
+    _terminalShowKeyboardBar = !_isTablet;
+  }
 
   final ThemePreferencesRepository _repository;
+  bool _isTablet;
+  bool _keyboardBarExplicit = false;
 
   ThemeMode _themeMode = ThemeMode.system;
   AppPalette _palette = AppPalette.tunn;
@@ -17,6 +27,7 @@ class ThemeController extends ChangeNotifier {
   bool _terminalMouseInput = true;
   bool _terminalAutoResize = false;
   bool _terminalInputLineMode = false;
+  bool _terminalShowKeyboardBar = true;
   TerminalEnterSequence _terminalEnterSequence = TerminalEnterSequence.cr;
   String _terminalLastHarness = '';
   Map<String, List<String>> _terminalRecentFolders = <String, List<String>>{};
@@ -30,6 +41,7 @@ class ThemeController extends ChangeNotifier {
   bool get terminalMouseInput => _terminalMouseInput;
   bool get terminalAutoResize => _terminalAutoResize;
   bool get terminalInputLineMode => _terminalInputLineMode;
+  bool get terminalShowKeyboardBar => _terminalShowKeyboardBar;
   TerminalEnterSequence get terminalEnterSequence => _terminalEnterSequence;
   String get terminalLastHarness => _terminalLastHarness;
 
@@ -44,7 +56,7 @@ class ThemeController extends ChangeNotifier {
   }
 
   Future<void> load() async {
-    final preferences = await _repository.load();
+    final preferences = await _repository.load(isTablet: _isTablet);
     _themeMode = preferences.themeMode;
     _palette = preferences.palette;
     _terminalFont = preferences.terminalFont;
@@ -53,6 +65,10 @@ class ThemeController extends ChangeNotifier {
     _terminalMouseInput = preferences.terminalMouseInput;
     _terminalAutoResize = preferences.terminalAutoResize;
     _terminalInputLineMode = preferences.terminalInputLineMode;
+    _keyboardBarExplicit = preferences.terminalShowKeyboardBarExplicit;
+    _terminalShowKeyboardBar = _keyboardBarExplicit
+        ? preferences.terminalShowKeyboardBar
+        : !_isTablet;
     _terminalEnterSequence = preferences.terminalEnterSequence;
     _terminalLastHarness = preferences.terminalLastHarness;
     _terminalRecentFolders = {
@@ -164,6 +180,36 @@ class ThemeController extends ChangeNotifier {
     await _save();
   }
 
+  /// Re-evaluates the iPad form factor when the app window changes size
+  /// (Split View, Stage Manager, rotation). Until the user explicitly saves the
+  /// keyboard-bar switch, its default follows the current form factor.
+  void updateWindowSize(Size windowSize) {
+    final nextIsTablet = isTabletShellWindow(windowSize, defaultTargetPlatform);
+    if (nextIsTablet == _isTablet) {
+      return;
+    }
+    _isTablet = nextIsTablet;
+    if (_keyboardBarExplicit) {
+      return;
+    }
+    final next = !_isTablet;
+    if (_terminalShowKeyboardBar == next) {
+      return;
+    }
+    _terminalShowKeyboardBar = next;
+    notifyListeners();
+  }
+
+  Future<void> setTerminalShowKeyboardBar(bool enabled) async {
+    if (_terminalShowKeyboardBar == enabled) {
+      return;
+    }
+    _keyboardBarExplicit = true;
+    _terminalShowKeyboardBar = enabled;
+    notifyListeners();
+    await _save();
+  }
+
   Future<void> setTerminalEnterSequence(TerminalEnterSequence sequence) async {
     if (_terminalEnterSequence == sequence) {
       return;
@@ -232,6 +278,8 @@ class ThemeController extends ChangeNotifier {
         terminalMouseInput: _terminalMouseInput,
         terminalAutoResize: _terminalAutoResize,
         terminalInputLineMode: _terminalInputLineMode,
+        terminalShowKeyboardBar: _terminalShowKeyboardBar,
+        terminalShowKeyboardBarExplicit: _keyboardBarExplicit,
         terminalEnterSequence: _terminalEnterSequence,
         terminalLastHarness: _terminalLastHarness,
         terminalRecentFolders: _terminalRecentFolders,

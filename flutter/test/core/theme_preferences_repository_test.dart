@@ -278,6 +278,74 @@ void main() {
     });
 
     test(
+      'maps legacy keyboard-bar v1 values to v2 semantics and migrates on save',
+      () async {
+        Future<ThemePreferences> load(
+          String? key,
+          String? value, {
+          required bool isTablet,
+        }) async {
+          final storage = MemoryKvStore();
+          if (key != null && value != null) {
+            await storage.write(key, value);
+          }
+          return ThemePreferencesRepository(storage).load(isTablet: isTablet);
+        }
+
+        final phoneDefault = await load(null, null, isTablet: false);
+        expect(phoneDefault.terminalShowKeyboardBar, isTrue);
+        expect(phoneDefault.terminalShowKeyboardBarExplicit, isFalse);
+
+        final tabletDefault = await load(null, null, isTablet: true);
+        expect(tabletDefault.terminalShowKeyboardBar, isFalse);
+        expect(tabletDefault.terminalShowKeyboardBarExplicit, isFalse);
+
+        const legacyKey = 'tunn.terminal_show_keyboard_bar.v1';
+        const v2Key = 'tunn.terminal_show_keyboard_bar.v2';
+
+        final legacyOffPhone = await load(legacyKey, 'false', isTablet: false);
+        expect(legacyOffPhone.terminalShowKeyboardBar, isFalse);
+        expect(legacyOffPhone.terminalShowKeyboardBarExplicit, isTrue);
+
+        final legacyOffTablet = await load(legacyKey, 'false', isTablet: true);
+        expect(legacyOffTablet.terminalShowKeyboardBar, isFalse);
+        expect(legacyOffTablet.terminalShowKeyboardBarExplicit, isTrue);
+
+        final legacyOnPhone = await load(legacyKey, 'true', isTablet: false);
+        expect(legacyOnPhone.terminalShowKeyboardBar, isTrue);
+        expect(legacyOnPhone.terminalShowKeyboardBarExplicit, isTrue);
+
+        // Legacy v1=true was auto-saved on iPad: map it to the new OFF default
+        // instead of forcing the keyboard bar on.
+        final legacyOnTablet = await load(legacyKey, 'true', isTablet: true);
+        expect(legacyOnTablet.terminalShowKeyboardBar, isFalse);
+        expect(legacyOnTablet.terminalShowKeyboardBarExplicit, isTrue);
+
+        // A v2 value wins over a legacy v1 value.
+        final storage = MemoryKvStore();
+        await storage.write(legacyKey, 'true');
+        await storage.write(v2Key, 'false');
+        final repository = ThemePreferencesRepository(storage);
+        final migrated = await repository.load();
+        expect(migrated.terminalShowKeyboardBar, isFalse);
+        expect(migrated.terminalShowKeyboardBarExplicit, isTrue);
+
+        // Saving after a legacy load writes v2 and deletes the v1 key.
+        final legacyStorage = MemoryKvStore();
+        await legacyStorage.write(legacyKey, 'true');
+        final legacyRepository = ThemePreferencesRepository(legacyStorage);
+        final loadedLegacy = await legacyRepository.load(isTablet: true);
+        expect(loadedLegacy.terminalShowKeyboardBar, isFalse);
+        await legacyRepository.save(loadedLegacy);
+        expect(await legacyStorage.read(legacyKey), isNull);
+        expect(await legacyStorage.read(v2Key), 'false');
+        final reloaded = await legacyRepository.load();
+        expect(reloaded.terminalShowKeyboardBar, isFalse);
+        expect(reloaded.terminalShowKeyboardBarExplicit, isTrue);
+      },
+    );
+
+    test(
       'defaults terminal mouse input on and persists when disabled',
       () async {
         final storage = MemoryKvStore();
@@ -299,37 +367,34 @@ void main() {
       },
     );
 
-    test(
-      'defaults terminal auto-resize off and persists changes',
-      () async {
-        final storage = MemoryKvStore();
-        final repository = ThemePreferencesRepository(storage);
+    test('defaults terminal auto-resize off and persists changes', () async {
+      final storage = MemoryKvStore();
+      final repository = ThemePreferencesRepository(storage);
 
-        final defaults = await repository.load();
-        expect(defaults.terminalAutoResize, isFalse);
+      final defaults = await repository.load();
+      expect(defaults.terminalAutoResize, isFalse);
 
-        await repository.save(
-          const ThemePreferences(
-            themeMode: ThemeMode.dark,
-            palette: AppPalette.synthwave,
-            terminalAutoResize: true,
-          ),
-        );
+      await repository.save(
+        const ThemePreferences(
+          themeMode: ThemeMode.dark,
+          palette: AppPalette.synthwave,
+          terminalAutoResize: true,
+        ),
+      );
 
-        final enabled = await repository.load();
-        expect(enabled.terminalAutoResize, isTrue);
+      final enabled = await repository.load();
+      expect(enabled.terminalAutoResize, isTrue);
 
-        final controller = ThemeController(repository);
-        await controller.load();
-        expect(controller.terminalAutoResize, isTrue);
+      final controller = ThemeController(repository);
+      await controller.load();
+      expect(controller.terminalAutoResize, isTrue);
 
-        await controller.setTerminalAutoResize(false);
-        expect(controller.terminalAutoResize, isFalse);
+      await controller.setTerminalAutoResize(false);
+      expect(controller.terminalAutoResize, isFalse);
 
-        final disabled = await repository.load();
-        expect(disabled.terminalAutoResize, isFalse);
-      },
-    );
+      final disabled = await repository.load();
+      expect(disabled.terminalAutoResize, isFalse);
+    });
 
     test(
       'defaults terminal input line mode off and persists changes',

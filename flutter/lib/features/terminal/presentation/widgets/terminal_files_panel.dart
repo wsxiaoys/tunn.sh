@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/terminal/domain/git_changes.dart';
@@ -21,12 +22,8 @@ export 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_b
 export 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_docs_view.dart'
     show TerminalFilesTab;
 
-/// A width at or above which the panel opens as a right-side drawer rather
-/// than a phone bottom sheet.
-const double filesPanelDrawerBreakpoint = 720;
-
-/// Opens the in-terminal files panel: a drawer on wide screens, a draggable
-/// bottom sheet on phones. The panel reads the terminal session's
+/// Opens the in-terminal files panel: a right-side drawer on tablet/wide
+/// layouts, a draggable bottom sheet on phones. The panel reads the terminal session's
 /// [TerminalSessionController.filesCache], so it shares the session's SFTP
 /// connection and its TTL caches.
 Future<void> showTerminalFilesPanel({
@@ -59,43 +56,25 @@ Future<void> showTerminalFilesPanel({
     floatTargetAlignment: floatTargetAlignment,
   );
 
-  final wide = MediaQuery.sizeOf(context).width >= filesPanelDrawerBreakpoint;
-  if (wide) {
-    return showGeneralDialog<void>(
-      context: context,
-      barrierDismissible: true,
-      barrierLabel: 'Files',
-      barrierColor: Colors.black.withValues(alpha: 0.45),
-      transitionDuration: const Duration(milliseconds: 180),
-      pageBuilder: (context, _, _) => Align(
-        alignment: Alignment.centerRight,
-        child: SizedBox(
-          width: 520,
-          height: double.infinity,
-          child: buildPanel(),
-        ),
-      ),
-      transitionBuilder: (context, animation, _, child) => SlideTransition(
-        position: Tween<Offset>(
-          begin: const Offset(1, 0),
-          end: Offset.zero,
-        ).animate(animation),
-        child: child,
-      ),
-    );
-  }
-  return showModalBottomSheet<void>(
+  final wide = isAdaptiveSheetWide(context);
+  return showTunnAdaptiveSheet<void>(
     context: context,
-    isScrollControlled: true,
-    useSafeArea: true,
-    backgroundColor: Colors.transparent,
-    builder: (context) => DraggableScrollableSheet(
-      expand: false,
-      initialChildSize: 0.85,
-      minChildSize: 0.4,
-      builder: (context, scrollController) =>
-          buildPanel(scrollController: scrollController),
-    ),
+    widePresentation: AdaptiveWidePresentation.rightDrawer,
+    drawerWidth: 440,
+    backgroundColor: wide ? palette.panelFor(brightness) : Colors.transparent,
+    barrierLabel: 'Files',
+    builder: (sheetContext) {
+      if (isAdaptiveSheetWide(sheetContext)) {
+        return buildPanel();
+      }
+      return DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.85,
+        minChildSize: 0.4,
+        builder: (context, scrollController) =>
+            buildPanel(scrollController: scrollController),
+      );
+    },
   );
 }
 

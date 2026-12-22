@@ -14,9 +14,11 @@ extension _BrowserPageActions on _BrowserPageState {
   }
 
   Future<void> _openNodePicker() async {
-    final node = await showModalBottomSheet<RoomNode>(
+    final node = await showTunnAdaptiveSheet<RoomNode>(
       context: context,
+      maxWidth: 440,
       showDragHandle: true,
+      isScrollControlled: false,
       builder: (context) => BrowserNodesSheet(nodes: _onlineNodes),
     );
     if (node == null) {
@@ -26,10 +28,10 @@ extension _BrowserPageActions on _BrowserPageState {
   }
 
   Future<void> _openTabSwitcher() async {
-    await showModalBottomSheet<void>(
+    await showTunnAdaptiveSheet<void>(
       context: context,
+      maxWidth: 460,
       showDragHandle: true,
-      isScrollControlled: true,
       builder: (context) => TabSwitcherSheet(
         workspace: widget.workspace,
         onNewTab: () => _exitToHub(focusAddress: true),
@@ -45,10 +47,10 @@ extension _BrowserPageActions on _BrowserPageState {
   Future<void> _openPageActions() async {
     final workspace = widget.workspace;
     final pageUrl = workspace.hasPage ? workspace.url : '';
-    final action = await showModalBottomSheet<BrowserPageAction>(
+    final action = await showTunnAdaptiveSheet<BrowserPageAction>(
       context: context,
+      maxWidth: 440,
       showDragHandle: true,
-      isScrollControlled: true,
       builder: (context) => BrowserPageActionsSheet(
         canCopyUrl: workspace.hasPage && workspace.url.isNotEmpty,
         canUsePage: workspace.hasPage,

@@ -27,6 +27,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     required this._openTerminal,
     required this._onTerminalTargetPrepared,
     this._onAgentTargetOpened,
+    this._openInboxSurface,
     this._pushController,
     this._latencyTracker,
     this._tabJumpTimeout = const Duration(seconds: 15),
@@ -50,6 +51,11 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   _openTerminal;
   final VoidCallback _onTerminalTargetPrepared;
   final void Function(String nodeName, String tab)? _onAgentTargetOpened;
+
+  /// Opens the Inbox surface directly on layouts without bottom tabs (e.g.
+  /// the wide workspace / tablet shell). Returns true when handled so
+  /// [navigateToInboxTab] does not switch the hidden bottom-tab index.
+  final bool Function()? _openInboxSurface;
   PushController? _pushController;
   ResumeLatencyTracker? _latencyTracker;
   final Duration _tabJumpTimeout;
@@ -167,13 +173,15 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     _popToRoot();
   }
 
-  /// Pops any pushed routes and selects the Inbox tab.
+  /// Pops any pushed routes and opens the Inbox surface: the Inbox tab on
+  /// compact layouts, or the right-hand Inbox drawer on wide layouts.
   void navigateToInboxTab() {
     if (_disposed) return;
     _speculativePushTarget = null;
     _popToRoot();
+    final openedSurface = _openInboxSurface?.call() ?? false;
     var changed = false;
-    if (_selectedTab != 0) {
+    if (!openedSurface && _selectedTab != 0) {
       _selectedTab = 0;
       changed = true;
     }

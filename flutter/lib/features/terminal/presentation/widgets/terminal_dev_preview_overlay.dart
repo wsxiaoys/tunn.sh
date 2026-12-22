@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/domain/dev_preview_host.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
@@ -538,9 +539,11 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
 
   Future<void> _openOptionsSheet() async {
     final session = widget.session;
-    await showModalBottomSheet<void>(
+    await showTunnAdaptiveSheet<void>(
       context: context,
+      maxWidth: 440,
       showDragHandle: true,
+      isScrollControlled: false,
       backgroundColor: widget.palette.panelFor(widget.brightness),
       builder: (sheetContext) => _DevPreviewOptionsSheet(
         session: session,
