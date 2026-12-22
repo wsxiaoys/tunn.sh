@@ -130,17 +130,21 @@ func (r *runner) openResume(ctx context.Context, w *winner, carry <-chan *winner
 		cleanupSetup()
 		return nil, err
 	}
+	r.dbg("resume: race won %s; waiting for cl.Ready()", w.kind)
 	runDone := make(chan error, 1)
 	go func() { runDone <- cl.Run(sessCtx) }()
 
 	select {
 	case <-cl.Ready():
+		r.dbg("resume: cl.Ready() succeeded on %s", w.kind)
 	case rerr := <-runDone:
+		r.dbg("resume: cl.Run exited before Ready on %s: %v", w.kind, rerr)
 		sessCancel()
 		_ = cl.Close()
 		r.shutdownUDP()
 		return nil, rerr
 	case <-ctx.Done():
+		r.dbg("resume: cl.Ready() stalled on %s: %v", w.kind, ctx.Err())
 		sessCancel()
 		_ = cl.Close()
 		<-runDone
