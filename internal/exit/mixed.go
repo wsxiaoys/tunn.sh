@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/naming"
 )
 
@@ -66,11 +67,23 @@ type MixedConfig struct {
 	// *.tunn non-CONNECT HTTP requests to it (supporting http.Hijacker for
 	// upgrades) so Host-header rewriting and rejection prompts are preserved.
 	TunnHTTPHandler http.Handler
-	// DirectDial optionally overrides local direct TCP dialing used when
-	// bypassing the exit tunnel for connections targeting the active exit
-	// node's own public IP (preventing hairpinning on NAT/EIP cloud VMs).
+	// DirectDial optionally overrides local direct TCP dialing used for
+	// connections routed direct (local/private/LAN targets, DirectHosts,
+	// bypass IPs, and the active exit node's own public IP).
 	// Defaults to (&net.Dialer{}).DialContext.
 	DirectDial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// DirectHosts optionally specifies hostnames or literal IPs (e.g. central
+	// relay and STUN hosts) that always route direct without entering the exit
+	// tunnel. Hostnames are also asynchronously resolved into the bypass IP set.
+	DirectHosts []string
+	// ResolveDirect optionally overrides DNS resolution used for seeding
+	// DirectHosts and resolving direct SOCKS5 UDP domain targets.
+	// Defaults to net.DefaultResolver.LookupNetIP(ctx, "ip", host).
+	ResolveDirect func(ctx context.Context, host string) ([]netip.Addr, error)
+	// ListenDirectUDP optionally overrides opening a direct local UDP socket
+	// for direct-routed SOCKS5 UDP ASSOCIATE traffic.
+	// Defaults to net.ListenPacket("udp", "").
+	ListenDirectUDP func() (net.PacketConn, error)
 	// UDPIdleTimeout bounds how long an idle SOCKS5 UDP ASSOCIATE session is
 	// kept before being reclaimed. Defaults to DefaultUDPIdleTimeout (60s).
 	UDPIdleTimeout time.Duration
@@ -85,8 +98,12 @@ type MixedServer struct {
 	cfg            MixedConfig
 	addr           string
 	logw           io.Writer
+	router         *exitroute.Router
 	transport      *http.Transport
 	udpIdleTimeout time.Duration
+
+	bypassMu  sync.RWMutex
+	bypassIPs map[netip.Addr]struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -124,16 +141,29 @@ func NewMixedServer(cfg MixedConfig) (*MixedServer, error) {
 		udpIdle = DefaultUDPIdleTimeout
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	router := exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll})
 	s := &MixedServer{
 		cfg:            cfg,
 		addr:           addr,
 		logw:           logw,
+		router:         router,
 		udpIdleTimeout: udpIdle,
+		bypassIPs:      make(map[netip.Addr]struct{}),
 		ctx:            ctx,
 		cancel:         cancel,
 		conns:          make(map[net.Conn]struct{}),
 		udpAssocs:      make(map[*socks5UDPAssoc]struct{}),
 		udpByClient:    make(map[netip.AddrPort]*socks5UDPAssoc),
+	}
+	if len(cfg.DirectHosts) > 0 {
+		norm := make([]string, 0, len(cfg.DirectHosts))
+		for _, raw := range cfg.DirectHosts {
+			if h := normalizeDirectHost(raw); h != "" {
+				norm = append(norm, h)
+			}
+		}
+		router.SetDirectHosts(norm)
+		s.seedDirectHosts(norm)
 	}
 	s.transport = &http.Transport{
 		DialContext:        s.dialHTTPUpstream,
@@ -322,6 +352,16 @@ func (s *MixedServer) Close() error {
 	return err
 }
 
+func (s *MixedServer) tryAddWG() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.wg.Add(1)
+	return true
+}
+
 func (s *MixedServer) trackConn(c net.Conn) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -411,40 +451,121 @@ func (s *MixedServer) isSelfTarget(host string, port uint16) bool {
 	return err == nil && ip.Unmap().IsLoopback()
 }
 
+func normalizeDirectHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if hostOnly, _, err := net.SplitHostPort(h); err == nil {
+		h = hostOnly
+	}
+	h = stripBrackets(h)
+	return strings.ToLower(strings.TrimRight(h, "."))
+}
+
+func stripBrackets(host string) string {
+	h := strings.TrimSpace(host)
+	if len(h) >= 2 && h[0] == '[' && h[len(h)-1] == ']' {
+		return h[1 : len(h)-1]
+	}
+	return h
+}
+
+func (s *MixedServer) resolveDirect(ctx context.Context, host string) ([]netip.Addr, error) {
+	if s.cfg.ResolveDirect != nil {
+		return s.cfg.ResolveDirect(ctx, host)
+	}
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+func (s *MixedServer) seedDirectHosts(hosts []string) {
+	if len(hosts) == 0 {
+		return
+	}
+	var toResolve []string
+	seen := make(map[string]struct{}, len(hosts))
+	for _, raw := range hosts {
+		h := normalizeDirectHost(raw)
+		if h == "" {
+			continue
+		}
+		if ip, err := netip.ParseAddr(h); err == nil && ip.Zone() == "" {
+			s.AddBypassIP(ip)
+			continue
+		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		toResolve = append(toResolve, h)
+	}
+	if len(toResolve) == 0 || !s.tryAddWG() {
+		return
+	}
+	go func() {
+		defer s.wg.Done()
+		for _, host := range toResolve {
+			if s.ctx.Err() != nil {
+				return
+			}
+			rctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+			addrs, err := s.resolveDirect(rctx, host)
+			cancel()
+			if err != nil {
+				continue
+			}
+			for _, ip := range addrs {
+				s.AddBypassIP(ip)
+			}
+		}
+	}()
+}
+
+// AddBypassIP adds ip to the server's always-direct bypass set so traffic to
+// tunnel endpoints (central relay, external peer relays, exit candidates)
+// routes direct instead of entering the exit tunnel.
+func (s *MixedServer) AddBypassIP(ip netip.Addr) {
+	if s == nil || !ip.IsValid() || ip.Zone() != "" {
+		return
+	}
+	u := ip.Unmap()
+	s.bypassMu.Lock()
+	s.bypassIPs[u] = struct{}{}
+	s.bypassMu.Unlock()
+}
+
+// IsBypassIP reports whether ip is currently in the server's always-direct
+// bypass set (either via DirectHosts, AddBypassIP, or the active exit's
+// RemoteIP).
+func (s *MixedServer) IsBypassIP(ip netip.Addr) bool {
+	if s == nil || !ip.IsValid() || ip.Zone() != "" {
+		return false
+	}
+	u := ip.Unmap()
+	if s.cfg.Client != nil {
+		if rip := s.cfg.Client.RemoteIP(); rip.IsValid() && rip.Zone() == "" && rip.Unmap() == u {
+			return true
+		}
+	}
+	s.bypassMu.RLock()
+	_, ok := s.bypassIPs[u]
+	s.bypassMu.RUnlock()
+	return ok
+}
+
+func (s *MixedServer) shouldRouteDirect(host string) bool {
+	h := strings.TrimRight(stripBrackets(host), ".")
+	if ip, err := netip.ParseAddr(h); err == nil && ip.Zone() == "" {
+		if s.IsBypassIP(ip) {
+			return true
+		}
+	}
+	return s.router.Match(h) == exitroute.ActionDirect
+}
+
 func (s *MixedServer) directDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	if s.cfg.DirectDial != nil {
 		return s.cfg.DirectDial(ctx, network, addr)
 	}
 	var d net.Dialer
 	return d.DialContext(ctx, network, addr)
-}
-
-// exitSelfIPBypass reports whether host is a public IP literal matching the
-// active exit node's own remote IP. Bypassing such connections locally avoids
-// hairpinning through the exit node (which fails on NAT/EIP cloud VMs) while
-// preserving socks5h zero-DNS-leak semantics (domain names are never resolved
-// locally) and never bypassing private/loopback IPs.
-func (s *MixedServer) exitSelfIPBypass(host string) (netip.Addr, bool) {
-	h := strings.TrimSpace(host)
-	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
-		h = h[1 : len(h)-1]
-	}
-	ip, err := netip.ParseAddr(h)
-	if err != nil || ip.Zone() != "" {
-		return netip.Addr{}, false
-	}
-	ip = ip.Unmap()
-	if !IsAllowedExitIP(ip) {
-		return netip.Addr{}, false
-	}
-	exitIP := s.cfg.Client.RemoteIP()
-	if !exitIP.IsValid() || exitIP.Zone() != "" {
-		return netip.Addr{}, false
-	}
-	if ip != exitIP.Unmap() {
-		return netip.Addr{}, false
-	}
-	return ip, true
 }
 
 func (s *MixedServer) dialTarget(ctx context.Context, host string, port uint16) (net.Conn, error) {
@@ -457,8 +578,8 @@ func (s *MixedServer) dialTarget(ctx context.Context, host string, port uint16) 
 	if s.isSelfTarget(host, port) {
 		return nil, ErrAddrNotAllowed
 	}
-	if ip, ok := s.exitSelfIPBypass(host); ok {
-		return s.directDial(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
+	if s.shouldRouteDirect(host) {
+		return s.directDial(ctx, "tcp", net.JoinHostPort(stripBrackets(host), strconv.Itoa(int(port))))
 	}
 	return s.cfg.Client.DialTCP(ctx, host, port)
 }

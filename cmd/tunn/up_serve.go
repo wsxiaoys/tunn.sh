@@ -11,12 +11,14 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tunn.sh/internal/device/cli"
@@ -73,14 +75,22 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	initialWebEnabled := initialPrefs.Web.Enabled
 	initialRewrite := initialPrefs.Web.Rewrite
 
+	var exitSrvPtr atomic.Pointer[exit.MixedServer]
+	onBypassIP := func(ip netip.Addr) {
+		if srv := exitSrvPtr.Load(); srv != nil {
+			srv.AddBypassIP(ip)
+		}
+	}
+
 	exitPort := upExitPort(actualPort)
 	exitCfg := exit.ClientConfig{
 		Dial: upExitDial(cfg.Relay, logWriter),
 		Log:  logWriter,
 	}
 	if reflect.ValueOf(upExitDial).Pointer() == reflect.ValueOf(defaultUpExitDial).Pointer() {
-		exitCfg.PeerRelayDial = defaultUpExitPeerRelayDial(cfg.Relay, logWriter)
-		exitCfg.DirectDial = defaultUpExitDirectDial(cfg.Relay, logWriter)
+		exitCfg.Dial = newUpExitDial(cfg.Relay, logWriter, upExitDegraded, false, false, onBypassIP)
+		exitCfg.PeerRelayDial = newUpExitDial(cfg.Relay, logWriter, nil, false, true, onBypassIP)
+		exitCfg.DirectDial = newUpExitDial(cfg.Relay, logWriter, upExitDegraded, true, false, onBypassIP)
 	}
 	exitClient := exit.NewClient(exitCfg)
 	defer exitClient.Close()
@@ -105,11 +115,12 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	rt.proxy = proxyHandler
 	defer proxyHandler.Close()
 
-	exitSrv, exitLn, err := setupUpExitServer(exitPort, exitClient, proxyHandler, logWriter, stderr)
+	exitSrv, exitLn, err := setupUpExitServer(exitPort, cfg.Relay, exitClient, proxyHandler, logWriter, stderr)
 	if err != nil {
 		_ = ln.Close()
 		return exitErr
 	}
+	exitSrvPtr.Store(exitSrv)
 	actualExitAddr := exitLn.Addr().String()
 	rt.exitAddr = actualExitAddr
 	proxyHandler.SetPACProxyAddr(actualExitAddr)
@@ -189,6 +200,7 @@ func setupUpLogging(cfg upDaemonConfig, stderr io.Writer) (*logRing, io.Writer, 
 
 func setupUpExitServer(
 	exitPort int,
+	relay string,
 	exitClient *exit.Client,
 	proxyHandler *webproxy.Handler,
 	logWriter, stderr io.Writer,
@@ -201,6 +213,7 @@ func setupUpExitServer(
 			return proxyHandler.DialNode(ctx, node, int(port))
 		},
 		TunnHTTPHandler: proxyHandler,
+		DirectHosts:     upExitDirectHosts(relay),
 		Log:             logWriter,
 	})
 	if err != nil {

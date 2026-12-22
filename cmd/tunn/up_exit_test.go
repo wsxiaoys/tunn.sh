@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -26,6 +27,7 @@ import (
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
+	"tunn.sh/internal/x/stun"
 )
 
 func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
@@ -1118,4 +1120,117 @@ func TestRefreshExitNodesCancelledWaiterDoesNotCorruptSharedFetch(t *testing.T) 
 			t.Fatalf("snapshot after shared fetch = %+v, want [gpu] with no error", snap)
 		}
 	})
+}
+
+func TestUpExitDirectHosts(t *testing.T) {
+	// Empty relay defaults to upDefaultRelay + stun.DefaultSecondaries.
+	def := upExitDirectHosts("")
+	if len(def) == 0 || def[0] != upDefaultRelay {
+		t.Fatalf("upExitDirectHosts('') = %v, want first entry %q", def, upDefaultRelay)
+	}
+	hasHost := func(list []string, want string) bool {
+		for _, h := range list {
+			if h == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, raw := range stun.DefaultSecondaries {
+		h := raw
+		if hostOnly, _, err := net.SplitHostPort(raw); err == nil {
+			h = hostOnly
+		}
+		h = strings.ToLower(strings.TrimRight(strings.TrimSpace(h), "."))
+		if !hasHost(def, h) {
+			t.Errorf("upExitDirectHosts('') missing STUN host %q: %v", h, def)
+		}
+	}
+
+	// Custom relay with port, uppercase, and trailing dot is normalized.
+	custom := upExitDirectHosts("Relay.Example.COM.:2222")
+	if len(custom) == 0 || custom[0] != "relay.example.com" {
+		t.Fatalf("upExitDirectHosts(custom) = %v, want first entry relay.example.com", custom)
+	}
+}
+
+func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+
+	var (
+		capturedDirectHosts []string
+		capturedSrv         *exit.MixedServer
+	)
+	origNewExitServer := upNewExitServer
+	upNewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
+		capturedDirectHosts = append([]string(nil), cfg.DirectHosts...)
+		// Avoid real DNS lookups in tests.
+		cfg.ResolveDirect = func(ctx context.Context, host string) ([]netip.Addr, error) {
+			if host == "relay.example.test" {
+				return []netip.Addr{netip.MustParseAddr("198.51.100.55")}, nil
+			}
+			return nil, nil
+		}
+		srv, err := origNewExitServer(cfg)
+		capturedSrv = srv
+		return srv, err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	readyCh := make(chan string, 1)
+	doneCh := make(chan int, 1)
+	var stderr strings.Builder
+	go func() {
+		doneCh <- serveUp(ctx, upDaemonConfig{
+			Addr:       "127.0.0.1:0",
+			Relay:      "relay.example.test:2222",
+			LogPath:    upLogPath(),
+			Foreground: true,
+			OnReady:    func(bound string) { readyCh <- bound },
+		}, &stderr)
+	}()
+
+	select {
+	case <-readyCh:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatalf("serveUp did not become ready (stderr %q)", stderr.String())
+	}
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	if len(capturedDirectHosts) == 0 || capturedDirectHosts[0] != "relay.example.test" {
+		t.Fatalf("captured DirectHosts = %v, want relay.example.test first", capturedDirectHosts)
+	}
+	if capturedSrv == nil {
+		t.Fatal("capturedSrv is nil")
+	}
+
+	// Verify DirectHosts seeding populated the relay's resolved IP.
+	deadline := time.Now().Add(2 * time.Second)
+	for !capturedSrv.IsBypassIP(netip.MustParseAddr("198.51.100.55")) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !capturedSrv.IsBypassIP(netip.MustParseAddr("198.51.100.55")) {
+		t.Fatal("DirectHosts resolved relay IP was not seeded into MixedServer bypassIPs")
+	}
+
+	// Verify AddBypassIP updates MixedServer dynamically (used by OnPeerEndpoint).
+	ampIP := netip.MustParseAddr("203.0.113.88")
+	capturedSrv.AddBypassIP(ampIP)
+	if !capturedSrv.IsBypassIP(ampIP) {
+		t.Fatalf("MixedServer.IsBypassIP(%s) = false after AddBypassIP", ampIP)
+	}
 }

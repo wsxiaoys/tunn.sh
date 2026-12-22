@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"runtime"
@@ -21,6 +22,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/x/link/dial"
+	"tunn.sh/internal/x/stun"
 )
 
 const (
@@ -72,23 +74,55 @@ var upExitDegraded = exitdial.NewDegradedIPTracker(0)
 // signer discovery, degraded direct-IP tracking, and netmon-driven QUIC
 // auto-migration.
 func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
-	return newUpExitDial(relay, logw, upExitDegraded, false, false)
+	return newUpExitDial(relay, logw, upExitDegraded, false, false, nil)
 }
 
 // defaultUpExitPeerRelayDial builds the peer-relay-only exit.DialFunc used for
 // high-RTT background fallback on `tunn up`.
 func defaultUpExitPeerRelayDial(relay string, logw io.Writer) exit.DialFunc {
-	return newUpExitDial(relay, logw, nil, false, true)
+	return newUpExitDial(relay, logw, nil, false, true, nil)
 }
 
 // defaultUpExitDirectDial builds the direct-only exit.DialFunc used for
 // background recovery from peer-relay on `tunn up` (still honoring degraded
 // direct-IP skips).
 func defaultUpExitDirectDial(relay string, logw io.Writer) exit.DialFunc {
-	return newUpExitDial(relay, logw, upExitDegraded, true, false)
+	return newUpExitDial(relay, logw, upExitDegraded, true, false, nil)
 }
 
-func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTracker, directOnly, peerRelayOnly bool) exit.DialFunc {
+// upExitDirectHosts builds the normalized list of always-direct hosts (central
+// relay + STUN secondaries) passed to exit.MixedServer so control/STUN traffic
+// never loops through the exit tunnel.
+func upExitDirectHosts(relay string) []string {
+	if strings.TrimSpace(relay) == "" {
+		relay = upDefaultRelay
+	}
+	hosts := make([]string, 0, len(stun.DefaultSecondaries)+1)
+	seen := make(map[string]struct{}, len(stun.DefaultSecondaries)+1)
+	add := func(raw string) {
+		h := strings.TrimSpace(raw)
+		if hostOnly, _, err := net.SplitHostPort(h); err == nil {
+			h = hostOnly
+		}
+		h = strings.Trim(strings.TrimSpace(h), "[]")
+		h = strings.ToLower(strings.TrimRight(h, "."))
+		if h == "" {
+			return
+		}
+		if _, dup := seen[h]; dup {
+			return
+		}
+		seen[h] = struct{}{}
+		hosts = append(hosts, h)
+	}
+	add(relay)
+	for _, raw := range stun.DefaultSecondaries {
+		add(raw)
+	}
+	return hosts
+}
+
+func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTracker, directOnly, peerRelayOnly bool, onBypassIP func(netip.Addr)) exit.DialFunc {
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
 	}
@@ -132,13 +166,14 @@ func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTr
 				return releaseRoam
 			}
 		}
-		return exitdial.DialExit(ctx, exitdial.ExitDialConfig{
+		res, err := exitdial.DialExit(ctx, exitdial.ExitDialConfig{
 			BuildDialConfig: func(_ context.Context, target string) dial.Config {
 				dcfg := dial.Config{
-					Relay:  relay,
-					Target: target,
-					Port:   "22",
-					Log:    logw,
+					Relay:          relay,
+					Target:         target,
+					Port:           "22",
+					Log:            logw,
+					OnPeerEndpoint: onBypassIP,
 					RelayTransport: cli.NewTransport(cli.TransportConfig{
 						Relay:  relay,
 						Target: target,
@@ -160,6 +195,10 @@ func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTr
 			SignerSource: signerSource,
 			OnConnected:  onConnected,
 		}, node)
+		if err == nil && onBypassIP != nil && res.RemoteIP.IsValid() {
+			onBypassIP(res.RemoteIP)
+		}
+		return res, err
 	}
 }
 

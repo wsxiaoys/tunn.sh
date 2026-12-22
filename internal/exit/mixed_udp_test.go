@@ -280,6 +280,64 @@ func TestMixedProxyDialTunnRoutingIndependentOfExit(t *testing.T) {
 	}
 }
 
+type fakeDirectUDPConn struct {
+	sentCh   chan fakeDirectUDPPacket
+	recvCh   chan fakeDirectUDPPacket
+	closedCh chan struct{}
+	once     sync.Once
+}
+
+type fakeDirectUDPPacket struct {
+	addr    *net.UDPAddr
+	payload []byte
+}
+
+func newFakeDirectUDPConn() *fakeDirectUDPConn {
+	return &fakeDirectUDPConn{
+		sentCh:   make(chan fakeDirectUDPPacket, 32),
+		recvCh:   make(chan fakeDirectUDPPacket, 32),
+		closedCh: make(chan struct{}),
+	}
+}
+
+func (f *fakeDirectUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case msg := <-f.recvCh:
+		n := copy(p, msg.payload)
+		return n, msg.addr, nil
+	case <-f.closedCh:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (f *fakeDirectUDPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	select {
+	case <-f.closedCh:
+		return 0, net.ErrClosed
+	default:
+	}
+	ua, _ := addr.(*net.UDPAddr)
+	cp := append([]byte(nil), p...)
+	select {
+	case f.sentCh <- fakeDirectUDPPacket{addr: ua, payload: cp}:
+		return len(p), nil
+	case <-f.closedCh:
+		return 0, net.ErrClosed
+	}
+}
+
+func (f *fakeDirectUDPConn) Close() error {
+	f.once.Do(func() { close(f.closedCh) })
+	return nil
+}
+
+func (f *fakeDirectUDPConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
+}
+func (f *fakeDirectUDPConn) SetDeadline(time.Time) error      { return nil }
+func (f *fakeDirectUDPConn) SetReadDeadline(time.Time) error  { return nil }
+func (f *fakeDirectUDPConn) SetWriteDeadline(time.Time) error { return nil }
+
 func TestMixedProxySOCKS5UDPAssociateRoundTripAndCleanup(t *testing.T) {
 	var (
 		nextID   atomic.Uint32
@@ -310,7 +368,27 @@ func TestMixedProxySOCKS5UDPAssociateRoundTripAndCleanup(t *testing.T) {
 		t.Fatalf("Select: %v", err)
 	}
 
-	srv, proxyAddr := startTestMixedServer(t, c)
+	srv, err := NewMixedServer(MixedConfig{
+		Addr:   "127.0.0.1:0",
+		Client: c,
+		ListenDirectUDP: func() (net.PacketConn, error) {
+			return newFakeDirectUDPConn(), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMixedServer: %v", err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+	proxyAddr := ln.Addr().String()
 	if srv.UDPAddr() == nil || srv.UDPAddr().String() != proxyAddr {
 		t.Fatalf("UDPAddr = %v, want matching TCP addr %s", srv.UDPAddr(), proxyAddr)
 	}
@@ -650,5 +728,168 @@ func TestListenLoopbackTCPAndUDPRetriesEphemeralUDPBindFailures(t *testing.T) {
 	}
 	if tcpPort != udpPort {
 		t.Fatalf("tcp port %s != udp port %s", tcpPort, udpPort)
+	}
+}
+
+func TestMixedProxySOCKS5UDPAssociateDirectRouting(t *testing.T) {
+	exitRemoteIP := netip.MustParseAddr("93.184.216.34")
+	ampRelayIP := netip.MustParseAddr("203.0.113.77")
+	relayDomainIP := netip.MustParseAddr("198.51.100.20")
+	stunDomainIP := netip.MustParseAddr("198.51.100.30")
+
+	u1 := newFakeExitUDPSession(1, nil)
+	fakeSess := &fakeExitSession{
+		node: "exit-udp-direct",
+		openUDPFn: func() (ExitUDPSession, error) {
+			return u1, nil
+		},
+	}
+	c := NewClient(ClientConfig{
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{
+				Session:  fakeSess,
+				PathKind: "direct-wan",
+				RemoteIP: exitRemoteIP,
+			}, nil
+		},
+	})
+	defer c.Close()
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-udp-direct"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	directPC := newFakeDirectUDPConn()
+	srv, err := NewMixedServer(MixedConfig{
+		Addr:        "127.0.0.1:0",
+		Client:      c,
+		DirectHosts: []string{"relay.tunn.test:2222"},
+		ResolveDirect: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			switch host {
+			case "relay.tunn.test":
+				return []netip.Addr{relayDomainIP}, nil
+			case "stun.cloudflare.com":
+				return []netip.Addr{stunDomainIP}, nil
+			default:
+				return nil, errors.New("unexpected resolve: " + host)
+			}
+		},
+		ListenDirectUDP: func() (net.PacketConn, error) {
+			return directPC, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMixedServer: %v", err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+	proxyAddr := ln.Addr().String()
+
+	eventually(t, 2*time.Second, "relayDomainIP seeded", func() bool {
+		return srv.IsBypassIP(relayDomainIP)
+	})
+	srv.AddBypassIP(ampRelayIP)
+
+	clientPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer clientPC.Close()
+	clientAP := clientPC.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	ctrlConn, rep, bndAP := socks5UDPAssociate(t, proxyAddr, clientAP.Addr().String(), clientAP.Port())
+	if rep != socks5RepSuccess {
+		ctrlConn.Close()
+		t.Fatalf("UDP ASSOCIATE rep = 0x%02x, want 0x00", rep)
+	}
+	defer ctrlConn.Close()
+
+	// Helper to send a datagram and verify it arrived on directPC with expected IP:port,
+	// then inject a reply and verify the client receives it.
+	expectDirectRoundTrip := func(name string, target TargetAddr, wantIP netip.Addr, wantPort uint16) {
+		t.Helper()
+		payload := []byte("req-" + name)
+		pkt := buildSOCKS5UDPPacket(t, target, payload)
+		if _, err := clientPC.WriteToUDPAddrPort(pkt, bndAP); err != nil {
+			t.Fatalf("%s write: %v", name, err)
+		}
+		select {
+		case got := <-directPC.sentCh:
+			if got.addr == nil || got.addr.AddrPort() != netip.AddrPortFrom(wantIP, wantPort) || string(got.payload) != string(payload) {
+				t.Fatalf("%s directPC got (%v, %q), want (%s:%d, %q)", name, got.addr, string(got.payload), wantIP, wantPort, string(payload))
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s timed out waiting for direct UDP packet", name)
+		}
+
+		// Inject direct reply and verify round-trip back to SOCKS5 client.
+		replyBody := []byte("resp-" + name)
+		directPC.recvCh <- fakeDirectUDPPacket{
+			addr:    net.UDPAddrFromAddrPort(netip.AddrPortFrom(wantIP, wantPort)),
+			payload: replyBody,
+		}
+		_ = clientPC.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 2048)
+		n, _, err := clientPC.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			t.Fatalf("%s client read reply: %v", name, err)
+		}
+		gotSrc, gotPayload, err := parseSOCKS5UDPRequest(buf[:n])
+		if err != nil {
+			t.Fatalf("%s parse reply: %v", name, err)
+		}
+		wantSrc := TargetAddr{ATYP: AtypIPv4, IP: wantIP, Port: wantPort}
+		if gotSrc != wantSrc || string(gotPayload) != string(replyBody) {
+			t.Fatalf("%s client reply = (%+v, %q), want (%+v, %q)", name, gotSrc, string(gotPayload), wantSrc, string(replyBody))
+		}
+	}
+
+	// 1. AddBypassIP (amp relay IP) -> direct.
+	expectDirectRoundTrip("amp-ip", TargetAddr{ATYP: AtypIPv4, IP: ampRelayIP, Port: 443}, ampRelayIP, 443)
+	// 2. Active exit RemoteIP -> direct.
+	expectDirectRoundTrip("exit-remote-ip", TargetAddr{ATYP: AtypIPv4, IP: exitRemoteIP, Port: 443}, exitRemoteIP, 443)
+	// 3. DirectHosts relay domain -> direct via ResolveDirect.
+	expectDirectRoundTrip("relay-domain", TargetAddr{ATYP: AtypDomain, Domain: "relay.tunn.test", Port: 443}, relayDomainIP, 443)
+	// 4. DirectHosts resolved IP literal -> direct.
+	expectDirectRoundTrip("relay-ip", TargetAddr{ATYP: AtypIPv4, IP: relayDomainIP, Port: 443}, relayDomainIP, 443)
+	// 5. Built-in STUN host -> direct via ResolveDirect.
+	expectDirectRoundTrip("stun-host", TargetAddr{ATYP: AtypDomain, Domain: "stun.cloudflare.com", Port: 3478}, stunDomainIP, 3478)
+
+	// 6. Self-UDP target is dropped (neither directPC nor exit session receives it).
+	selfTarget := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: bndAP.Port()}
+	_, _ = clientPC.WriteToUDPAddrPort(buildSOCKS5UDPPacket(t, selfTarget, []byte("self")), bndAP)
+
+	// 7. Regular public target still routes through ExitUDPSession (also acts as a fence).
+	pubTarget := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("1.1.1.1"), Port: 53}
+	if _, err := clientPC.WriteToUDPAddrPort(buildSOCKS5UDPPacket(t, pubTarget, []byte("pub-udp")), bndAP); err != nil {
+		t.Fatalf("pub write: %v", err)
+	}
+	select {
+	case got := <-u1.sentCh:
+		if got.target != pubTarget || string(got.payload) != "pub-udp" {
+			t.Fatalf("exit session got (%+v, %q), want (%+v, pub-udp)", got.target, string(got.payload), pubTarget)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for public UDP packet on exit session")
+	}
+	select {
+	case extra := <-directPC.sentCh:
+		t.Fatalf("unexpected extra direct UDP packet: %+v", extra)
+	default:
+	}
+
+	// Closing control connection closes directPC cleanly.
+	_ = ctrlConn.Close()
+	select {
+	case <-directPC.closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("directPC was not closed when SOCKS5 UDP association closed")
 	}
 }

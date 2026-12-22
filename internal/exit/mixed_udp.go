@@ -73,6 +73,7 @@ type socks5UDPAssoc struct {
 
 	mu         sync.Mutex
 	clientAddr netip.AddrPort
+	directPC   net.PacketConn
 	closed     bool
 
 	lastActive atomic.Int64 // unix nanos
@@ -107,13 +108,140 @@ func (a *socks5UDPAssoc) close() {
 	a.closeOnce.Do(func() {
 		a.mu.Lock()
 		a.closed = true
+		directPC := a.directPC
+		a.directPC = nil
 		a.mu.Unlock()
 		close(a.closedCh)
 		a.cancel()
 		a.server.unregisterUDPAssoc(a)
+		if directPC != nil {
+			_ = directPC.Close()
+		}
 		_ = a.udpSess.Close()
 		_ = a.tcpConn.Close()
 	})
+}
+
+func (a *socks5UDPAssoc) getOrOpenDirectPC(udpConn *net.UDPConn) net.PacketConn {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil
+	}
+	if a.directPC != nil {
+		pc := a.directPC
+		a.mu.Unlock()
+		return pc
+	}
+	a.mu.Unlock()
+
+	var (
+		pc  net.PacketConn
+		err error
+	)
+	if a.server.cfg.ListenDirectUDP != nil {
+		pc, err = a.server.cfg.ListenDirectUDP()
+	} else {
+		pc, err = net.ListenPacket("udp", "")
+	}
+	if err != nil {
+		return nil
+	}
+
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		_ = pc.Close()
+		return nil
+	}
+	if a.directPC != nil {
+		existing := a.directPC
+		a.mu.Unlock()
+		_ = pc.Close()
+		return existing
+	}
+	if !a.server.tryAddWG() {
+		a.mu.Unlock()
+		_ = pc.Close()
+		return nil
+	}
+	a.directPC = pc
+	a.mu.Unlock()
+
+	go func() {
+		defer a.server.wg.Done()
+		a.server.udpAssocDirectRecvLoop(a, pc, udpConn)
+	}()
+	return pc
+}
+
+func (a *socks5UDPAssoc) sendDirectIP(ip netip.Addr, port uint16, payload []byte, udpConn *net.UDPConn) {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return
+	}
+	u := ip.Unmap()
+	atyp := byte(AtypIPv6)
+	if u.Is4() {
+		atyp = AtypIPv4
+	}
+	if a.server.isSelfUDPTarget(TargetAddr{ATYP: atyp, IP: u, Port: port}) {
+		return
+	}
+	pc := a.getOrOpenDirectPC(udpConn)
+	if pc == nil {
+		return
+	}
+	dst := net.UDPAddrFromAddrPort(netip.AddrPortFrom(u, port))
+	if _, err := pc.WriteTo(payload, dst); err == nil {
+		a.touch()
+	}
+}
+
+func (a *socks5UDPAssoc) sendDirect(target TargetAddr, payload []byte, udpConn *net.UDPConn) {
+	switch target.ATYP {
+	case AtypIPv4, AtypIPv6:
+		a.sendDirectIP(target.IP, target.Port, payload, udpConn)
+	case AtypDomain:
+		host := stripBrackets(target.Domain)
+		if host == "" {
+			return
+		}
+		if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
+			a.sendDirectIP(ip, target.Port, payload, udpConn)
+			return
+		}
+		cp := append([]byte(nil), payload...)
+		if !a.server.tryAddWG() {
+			return
+		}
+		go func() {
+			defer a.server.wg.Done()
+			rctx, cancel := context.WithTimeout(a.ctx, 3*time.Second)
+			addrs, err := a.server.resolveDirect(rctx, host)
+			cancel()
+			if err != nil || len(addrs) == 0 {
+				return
+			}
+			var chosen netip.Addr
+			for _, addr := range addrs {
+				if !addr.IsValid() || addr.Zone() != "" {
+					continue
+				}
+				u := addr.Unmap()
+				if u.Is4() {
+					chosen = u
+					break
+				}
+				if !chosen.IsValid() {
+					chosen = u
+				}
+			}
+			if !chosen.IsValid() {
+				return
+			}
+			a.sendDirectIP(chosen, target.Port, cp, udpConn)
+		}()
+	}
 }
 
 func (s *MixedServer) handleSOCKS5UDPAssociate(conn net.Conn, br *bufio.Reader, atyp byte, host string, port uint16) {
@@ -333,6 +461,43 @@ func (s *MixedServer) lookupUDPAssoc(src netip.AddrPort) *socks5UDPAssoc {
 	return nil
 }
 
+func (s *MixedServer) isSelfUDPTarget(target TargetAddr) bool {
+	if target.Port == 0 {
+		return false
+	}
+	var host string
+	switch target.ATYP {
+	case AtypIPv4, AtypIPv6:
+		host = target.IP.String()
+	case AtypDomain:
+		host = target.Domain
+	default:
+		return false
+	}
+	if s.isSelfTarget(host, target.Port) {
+		return true
+	}
+	s.mu.Lock()
+	udpConn := s.udpConn
+	s.mu.Unlock()
+	if udpConn == nil {
+		return false
+	}
+	ap, ok := udpAddrToAddrPort(udpConn.LocalAddr())
+	if !ok || ap.Port() != target.Port {
+		return false
+	}
+	h := strings.TrimRight(strings.ToLower(stripBrackets(host)), ".")
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.EqualFold(h, ap.Addr().String()) {
+		return true
+	}
+	ip, err := netip.ParseAddr(h)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
 func (s *MixedServer) udpReadLoop(udpConn *net.UDPConn) {
 	buf := make([]byte, maxSOCKS5UDPPacket)
 	for {
@@ -354,6 +519,25 @@ func (s *MixedServer) udpReadLoop(udpConn *net.UDPConn) {
 		if assoc == nil {
 			continue
 		}
+		if target.Port == 0 || (target.ATYP == AtypDomain && hasTunnSuffix(target.Domain)) {
+			continue
+		}
+		if s.isSelfUDPTarget(target) {
+			continue
+		}
+		var targetHost string
+		switch target.ATYP {
+		case AtypIPv4, AtypIPv6:
+			targetHost = target.IP.String()
+		case AtypDomain:
+			targetHost = target.Domain
+		default:
+			continue
+		}
+		if s.shouldRouteDirect(targetHost) {
+			assoc.sendDirect(target, payload, udpConn)
+			continue
+		}
 		if !isAllowedSOCKS5UDPTarget(target) {
 			continue
 		}
@@ -364,6 +548,38 @@ func (s *MixedServer) udpReadLoop(udpConn *net.UDPConn) {
 			continue
 		}
 		assoc.touch()
+	}
+}
+
+func (s *MixedServer) udpAssocDirectRecvLoop(assoc *socks5UDPAssoc, directPC net.PacketConn, udpConn *net.UDPConn) {
+	buf := make([]byte, maxSOCKS5UDPPacket)
+	for {
+		n, from, err := directPC.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		srcAP, ok := udpAddrToAddrPort(from)
+		if !ok {
+			continue
+		}
+		src := TargetAddr{Port: srcAP.Port()}
+		if srcAP.Addr().Is4() {
+			src.ATYP = AtypIPv4
+			src.IP = srcAP.Addr()
+		} else {
+			src.ATYP = AtypIPv6
+			src.IP = srcAP.Addr()
+		}
+		clientAddr := assoc.getClientAddr()
+		if !clientAddr.IsValid() {
+			continue
+		}
+		pkt, err := encodeSOCKS5UDPResponse(src, buf[:n])
+		if err != nil {
+			continue
+		}
+		assoc.touch()
+		_, _ = udpConn.WriteToUDPAddrPort(pkt, clientAddr)
 	}
 }
 
