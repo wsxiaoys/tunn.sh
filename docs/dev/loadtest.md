@@ -70,7 +70,7 @@ involved.
 make loadtest                                   # ramp sessions until the edge saturates
 make loadtest LOADTEST_ARGS='--steps 1,2,4,8,16 --cpu-target 1000 --packet 4096'
 make loadtest LOADTEST_ARGS='--steps 4 --packet 65536 --duration 5s'
-go run ./e2e/loadtest --help
+go run ./e2e/tools/loadtest --help
 ```
 
 `LOADTEST_ARGS` reaches `bin/loadtest` verbatim. The useful flags:
@@ -157,7 +157,7 @@ Redis is its own database (`--disable-eviction --no-replicas`, `nrt`).
 | where | what |
 | --- | --- |
 | edge under test | `tunn-load`, `shared-cpu-1x` / 256 MB, `nrt` — the operator-local edge config |
-| generator | `tunn-load-gen`, `shared-cpu-8x` / 2 GB, `nrt`, its own Machine — holds the 4 node tunnels and drives `e2e/loadgen`; the operator-local generator image |
+| generator | `tunn-load-gen`, `shared-cpu-8x` / 2 GB, `nrt`, its own Machine — holds the 4 node tunnels and drives `e2e/tools/loadgen`; the operator-local generator image |
 | sampler | the operator-local generator recipe's sampler, run **on the edge's Machine**, reading `/proc/<edge>/stat`, `status` and `io` once a second |
 
 The two Machines ping each other in 0.8 ms with 0 % loss. The edge ran the
@@ -167,7 +167,7 @@ harness ran in its remote shape (`--redis <scratch> --relay
 tunn-load.internal:2222`), so the room lives in the scratch Redis, the nodes
 dial the edge over the private network, and the edge's CPU, RSS and syscalls
 come from the sampler on the edge's own Machine. The two halves are joined
-afterwards by the operator-local generator recipe's join: `e2e/loadtest` prints
+afterwards by the operator-local generator recipe's join: `e2e/tools/loadtest` prints
 a step's summary right after that step's window closes, so the streamed line's
 arrival (taken on the operator's host) is the window's end and the `window_s`
 the same run reports is its length — the per-step window timestamps the harness
@@ -287,8 +287,8 @@ the credit balance rather than with the host.
 
 ```sh
 make build
-CGO_ENABLED=0 go build -o bin/loadgen ./e2e/loadgen
-CGO_ENABLED=0 go build -o bin/loadtest ./e2e/loadtest
+CGO_ENABLED=0 go build -o bin/loadgen ./e2e/tools/loadgen
+CGO_ENABLED=0 go build -o bin/loadtest ./e2e/tools/loadtest
 
 # the session ramp
 ./bin/loadtest --steps 1,2,4,8,16 --nodes 4 --packet 4096 \

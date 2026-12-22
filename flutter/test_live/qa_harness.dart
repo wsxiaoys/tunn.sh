@@ -2,7 +2,7 @@
 //   NativeTunnDial -> DartSshTerminalRepository -> TunnCtrlClient ->
 //   TerminalSessionController -> vt VtTerminal.
 //
-// Driven by `e2e/qaharness` via `make qa` (sets TUNN_QA_ENV=<out>/env.json,
+// Driven by `e2e/tools/qaharness` via `make qa` (sets TUNN_QA_ENV=<out>/env.json,
 // TUNN_DIAL_LIB=<repo>/bin/libtunn.so, and optionally QA_SCENARIOS=<csv>).
 // Plain `test()` — no testWidgets, no FakeAsync.
 import 'dart:async';
