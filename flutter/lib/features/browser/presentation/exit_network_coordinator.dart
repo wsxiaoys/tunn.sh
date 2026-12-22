@@ -53,7 +53,16 @@ class ExitNetworkCoordinator {
   final SystemVpnService? _systemVpn;
   final SystemVpnStartConfig? Function(String exitNode)? _buildVpnStartConfig;
 
+  static const Duration _idleDegradeHoldDuration = Duration(seconds: 1);
+
+  static bool _isActiveExitStatus(BrowserExitStatus status) =>
+      status == BrowserExitStatus.direct ||
+      status == BrowserExitStatus.directWan ||
+      status == BrowserExitStatus.peerRelay;
+
   StreamSubscription<SystemVpnSnapshot>? _vpnSubscription;
+  Timer? _idleHoldTimer;
+  String? _idleHoldNode;
   bool _reconciling = false;
   int _intentVersion = 0;
   String? _lastClearedExitHostKey;
@@ -136,7 +145,9 @@ class ExitNetworkCoordinator {
   }
 
   void _evictSelectedExitNode() {
-    final nextObserved = _intent.vpnEnabled && _systemVpn != null
+    final clearingVpn = _intent.vpnEnabled && _systemVpn != null;
+    if (clearingVpn) _cancelIdleHold();
+    final nextObserved = clearingVpn
         ? _observed.copyWith(
             vpnActiveExit: null,
             vpnExitStatus: BrowserExitStatus.off,
@@ -566,6 +577,7 @@ class ExitNetworkCoordinator {
     String? routePolicy,
     bool resetRewriteSync = false,
   }) {
+    _cancelIdleHold();
     final activeExit = targetNode == null
         ? null
         : (snapshot.exitNodeName ?? targetNode);
@@ -603,6 +615,7 @@ class ExitNetworkCoordinator {
       );
 
   void _rollbackVpnDisconnect({required int version, String? errMsg}) {
+    _cancelIdleHold();
     final currentVersion = _intentVersion == version;
     proxyState.updateState(
       intent: currentVersion
@@ -626,6 +639,7 @@ class ExitNetworkCoordinator {
   }
 
   Future<String?> _executeStopSystemVpn() async {
+    _cancelIdleHold();
     proxyState.updateState(vpnBusy: true, vpnStarting: false);
     try {
       await _systemVpn!.stop();
@@ -673,6 +687,7 @@ class ExitNetworkCoordinator {
         return errMsg;
       }
       // Go's tunsession.SetExit keeps TUN active in Direct mode on error.
+      _cancelIdleHold();
       proxyState.updateState(
         intent: _intent.copyWith(exitNode: null, selectedExitHostKey: null),
         observed: _observed.copyWith(
@@ -837,6 +852,7 @@ class ExitNetworkCoordinator {
       return;
     }
 
+    _cancelIdleHold();
     final activeExit = snapshot.status.isActive ? snapshot.exitNodeName : null;
     final nextObserved = _observed.copyWith(
       vpnHydrated: true,
@@ -898,6 +914,40 @@ class ExitNetworkCoordinator {
       nextExitStatus = keepCurrent
           ? net_state.resolveExitStatusFromVpnSnapshot(snapshot)
           : BrowserExitStatus.off;
+    }
+
+    final isRawIdle = snapshot.exitStatus.trim().toLowerCase() == 'idle';
+    final shouldHoldActiveLabel =
+        isConnected &&
+        !isDisconnected &&
+        isRawIdle &&
+        nextActiveExit != null &&
+        sameExitNode(nextActiveExit, _observed.vpnActiveExit) &&
+        _isActiveExitStatus(_observed.vpnExitStatus);
+    if (shouldHoldActiveLabel) {
+      nextExitStatus = _observed.vpnExitStatus;
+      if (_idleHoldTimer == null || !sameExitNode(_idleHoldNode, nextActiveExit)) {
+        _cancelIdleHold();
+        _idleHoldNode = nextActiveExit;
+        _idleHoldTimer = Timer(_idleDegradeHoldDuration, () {
+          final heldNode = _idleHoldNode;
+          _idleHoldTimer = null;
+          _idleHoldNode = null;
+          if (_disposed) return;
+          if (_observed.isVpnConnected &&
+              heldNode != null &&
+              sameExitNode(_observed.vpnActiveExit, heldNode) &&
+              _isActiveExitStatus(_observed.vpnExitStatus)) {
+            proxyState.updateState(
+              observed: _observed.copyWith(
+                vpnExitStatus: BrowserExitStatus.connecting,
+              ),
+            );
+          }
+        });
+      }
+    } else {
+      _cancelIdleHold();
     }
 
     String? nextLastError = _observed.vpnLastError;
@@ -991,8 +1041,15 @@ class ExitNetworkCoordinator {
       ? (error.cause?.toString() ?? error.message)
       : '$error';
 
+  void _cancelIdleHold() {
+    _idleHoldTimer?.cancel();
+    _idleHoldTimer = null;
+    _idleHoldNode = null;
+  }
+
   void dispose() {
     _disposed = true;
+    _cancelIdleHold();
     unawaited(_vpnSubscription?.cancel());
     _vpnSubscription = null;
     final preempt = _socksPreemptCompleter;

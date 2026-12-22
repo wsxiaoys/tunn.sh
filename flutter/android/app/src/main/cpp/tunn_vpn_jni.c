@@ -13,6 +13,8 @@
 
 typedef int (*tunn_protect_fd_fn)(int fd);
 typedef void (*tunn_tun_set_protect_callback_fn)(tunn_protect_fd_fn fn);
+typedef void (*tunn_tun_status_cb_fn)(const char *id, const char *node, const char *status);
+typedef void (*tunn_tun_set_status_callback_fn)(tunn_tun_status_cb_fn fn);
 typedef char *(*tunn_tun_start_fn)(
     int fd,
     int mtu,
@@ -39,6 +41,7 @@ static void *g_lib_handle = NULL;
 static bool g_lib_resolved = false;
 
 static tunn_tun_set_protect_callback_fn g_fn_set_protect = NULL;
+static tunn_tun_set_status_callback_fn g_fn_set_status = NULL;
 static tunn_tun_start_fn g_fn_tun_start = NULL;
 static tunn_tun_stop_fn g_fn_tun_stop = NULL;
 static tunn_tun_update_nodes_fn g_fn_tun_update_nodes = NULL;
@@ -51,6 +54,10 @@ static tunn_dial_free_fn g_fn_dial_free = NULL;
 static pthread_mutex_t g_protect_mu = PTHREAD_MUTEX_INITIALIZER;
 static jobject g_vpn_service = NULL;
 static jmethodID g_protect_mid = NULL;
+
+static pthread_mutex_t g_status_mu = PTHREAD_MUTEX_INITIALIZER;
+static jobject g_status_callback = NULL;
+static jmethodID g_status_mid = NULL;
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
@@ -71,6 +78,7 @@ static bool resolve_libtunn_locked(void) {
     }
 
     g_fn_set_protect = (tunn_tun_set_protect_callback_fn)dlsym(g_lib_handle, "tunn_tun_set_protect_callback");
+    g_fn_set_status = (tunn_tun_set_status_callback_fn)dlsym(g_lib_handle, "tunn_tun_set_status_callback");
     g_fn_tun_start = (tunn_tun_start_fn)dlsym(g_lib_handle, "tunn_tun_start");
     g_fn_tun_stop = (tunn_tun_stop_fn)dlsym(g_lib_handle, "tunn_tun_stop");
     g_fn_tun_update_nodes = (tunn_tun_update_nodes_fn)dlsym(g_lib_handle, "tunn_tun_update_nodes");
@@ -80,7 +88,7 @@ static bool resolve_libtunn_locked(void) {
     g_fn_tun_status = (tunn_tun_status_fn)dlsym(g_lib_handle, "tunn_tun_status");
     g_fn_dial_free = (tunn_dial_free_fn)dlsym(g_lib_handle, "tunn_dial_free");
 
-    if (!g_fn_set_protect || !g_fn_tun_start || !g_fn_tun_stop ||
+    if (!g_fn_set_protect || !g_fn_set_status || !g_fn_tun_start || !g_fn_tun_stop ||
         !g_fn_tun_update_nodes || !g_fn_tun_set_exit ||
         !g_fn_tun_set_route_policy || !g_fn_tun_set_rewrite_hosts ||
         !g_fn_tun_status || !g_fn_dial_free) {
@@ -156,6 +164,80 @@ static int tunn_protect_fd_trampoline(int fd) {
     }
 
     return (ok == JNI_TRUE) ? 0 : -1;
+}
+
+/**
+ * Invoked synchronously by Go from arbitrary OS threads whenever a live TUN
+ * session's exit node or transport status changes.
+ */
+static void tunn_status_trampoline(const char *id, const char *node, const char *status) {
+    pthread_mutex_lock(&g_status_mu);
+    JavaVM *jvm = g_jvm;
+    jobject global_cb = g_status_callback;
+    jmethodID status_mid = g_status_mid;
+    if (jvm == NULL || global_cb == NULL || status_mid == NULL) {
+        pthread_mutex_unlock(&g_status_mu);
+        return;
+    }
+
+    JNIEnv *env = NULL;
+    bool attached = false;
+    jint env_rc = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6);
+    if (env_rc == JNI_EDETACHED) {
+        if ((*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK || env == NULL) {
+            pthread_mutex_unlock(&g_status_mu);
+            return;
+        }
+        attached = true;
+    } else if (env_rc != JNI_OK || env == NULL) {
+        pthread_mutex_unlock(&g_status_mu);
+        return;
+    }
+
+    /* Acquire a local ref under lock so nativeClearStatusCallback cannot release
+     * the global ref while CallVoidMethod is in flight. Unlock before invoking
+     * Java to avoid any lock-order inversion. */
+    jobject local_cb = (*env)->NewLocalRef(env, global_cb);
+    pthread_mutex_unlock(&g_status_mu);
+
+    if (local_cb == NULL) {
+        if (attached) {
+            (*jvm)->DetachCurrentThread(jvm);
+        }
+        return;
+    }
+
+    jstring j_id = NULL;
+    jstring j_node = NULL;
+    jstring j_status = NULL;
+
+    j_id = (*env)->NewStringUTF(env, id != NULL ? id : "");
+    if (j_id != NULL && !(*env)->ExceptionCheck(env)) {
+        j_node = (*env)->NewStringUTF(env, node != NULL ? node : "");
+    }
+    if (j_node != NULL && !(*env)->ExceptionCheck(env)) {
+        j_status = (*env)->NewStringUTF(env, status != NULL ? status : "");
+    }
+    if (j_status != NULL && !(*env)->ExceptionCheck(env)) {
+        (*env)->CallVoidMethod(env, local_cb, status_mid, j_id, j_node, j_status);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+    if (j_id != NULL) {
+        (*env)->DeleteLocalRef(env, j_id);
+    }
+    if (j_node != NULL) {
+        (*env)->DeleteLocalRef(env, j_node);
+    }
+    if (j_status != NULL) {
+        (*env)->DeleteLocalRef(env, j_status);
+    }
+    (*env)->DeleteLocalRef(env, local_cb);
+
+    if (attached) {
+        (*jvm)->DetachCurrentThread(jvm);
+    }
 }
 
 static jstring take_go_json(JNIEnv *env, char *raw) {
@@ -250,6 +332,86 @@ Java_sh_tunn_app_TunnVpnNative_nativeClearProtect(JNIEnv *env, jobject thiz) {
     g_vpn_service = NULL;
     g_protect_mid = NULL;
     pthread_mutex_unlock(&g_protect_mu);
+
+    if (old_global != NULL) {
+        (*env)->DeleteGlobalRef(env, old_global);
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_sh_tunn_app_TunnVpnNative_nativeRegisterStatusCallback(JNIEnv *env, jobject thiz, jobject callback) {
+    (void)thiz;
+    if (callback == NULL) {
+        return JNI_FALSE;
+    }
+    if (!ensure_libtunn()) {
+        return JNI_FALSE;
+    }
+
+    if (g_jvm == NULL) {
+        (*env)->GetJavaVM(env, &g_jvm);
+    }
+
+    jclass cls = (*env)->GetObjectClass(env, callback);
+    if (cls == NULL) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        return JNI_FALSE;
+    }
+
+    jmethodID mid = (*env)->GetMethodID(
+        env,
+        cls,
+        "onStatusChanged",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+    (*env)->DeleteLocalRef(env, cls);
+    if (mid == NULL) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        LOGE("TunnVpnStatusCallback.onStatusChanged(String, String, String) method not found");
+        return JNI_FALSE;
+    }
+
+    jobject new_global = (*env)->NewGlobalRef(env, callback);
+    if (new_global == NULL) {
+        return JNI_FALSE;
+    }
+
+    pthread_mutex_lock(&g_status_mu);
+    jobject old_global = g_status_callback;
+    g_status_callback = new_global;
+    g_status_mid = mid;
+    pthread_mutex_unlock(&g_status_mu);
+
+    if (old_global != NULL) {
+        (*env)->DeleteGlobalRef(env, old_global);
+    }
+
+    g_fn_set_status(tunn_status_trampoline);
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_sh_tunn_app_TunnVpnNative_nativeClearStatusCallback(JNIEnv *env, jobject thiz) {
+    (void)thiz;
+    tunn_tun_set_status_callback_fn fn_set_status = NULL;
+    pthread_mutex_lock(&g_lib_mu);
+    if (g_lib_resolved) {
+        fn_set_status = g_fn_set_status;
+    }
+    pthread_mutex_unlock(&g_lib_mu);
+
+    if (fn_set_status != NULL) {
+        fn_set_status(NULL);
+    }
+
+    pthread_mutex_lock(&g_status_mu);
+    jobject old_global = g_status_callback;
+    g_status_callback = NULL;
+    g_status_mid = NULL;
+    pthread_mutex_unlock(&g_status_mu);
 
     if (old_global != NULL) {
         (*env)->DeleteGlobalRef(env, old_global);

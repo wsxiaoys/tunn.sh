@@ -1,3 +1,4 @@
+import CoreFoundation
 import Darwin
 import Foundation
 import Network
@@ -5,6 +6,15 @@ import NetworkExtension
 import os
 
 // MARK: - C FFI declarations matching cmd/libtunn/export.go
+
+private typealias TunnTunStatusCallback = @convention(c) (
+  UnsafePointer<CChar>?,
+  UnsafePointer<CChar>?,
+  UnsafePointer<CChar>?
+) -> Void
+
+@_silgen_name("tunn_tun_set_status_callback")
+private func c_tunn_tun_set_status_callback(_ fn: TunnTunStatusCallback?)
 
 @_silgen_name("tunn_tun_start")
 private func c_tunn_tun_start(
@@ -76,6 +86,13 @@ private func consumeCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
   return String(cString: ptr)
 }
 
+private let tunnStatusCallbackTrampoline: TunnTunStatusCallback = { rawID, rawNode, rawStatus in
+  let tunID = rawID.map { String(cString: $0) } ?? ""
+  let node = rawNode.map { String(cString: $0) } ?? ""
+  let status = rawStatus.map { String(cString: $0) } ?? ""
+  PacketTunnelProvider.enqueueLiveStatus(tunID: tunID, node: node, status: status)
+}
+
 private struct CFFIPacketTunnelEngine: TunnPacketTunnelEngine {
   func setExit(tunID: String, nodeName: String) -> String {
     consumeCString(c_tunn_tun_set_exit(tunID, nodeName))
@@ -133,6 +150,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     var sc_reserved: (UInt32, UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0, 0)
   }
 
+  private static let activeProviderLock = NSLock()
+  private static weak var activeProvider: PacketTunnelProvider?
+
   private let workQueue = DispatchQueue(label: "sh.tunn.packet-tunnel.work")
   private let engine = CFFIPacketTunnelEngine()
   private lazy var controller: TunnPacketTunnelController = {
@@ -145,6 +165,59 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private var pathMonitor: NWPathMonitor?
   private var memLogTimer: DispatchSourceTimer?
   private var activeLaunchID: String?
+  private var liveStatusSeq: UInt64 = 0
+
+  fileprivate static func enqueueLiveStatus(tunID: String, node: String, status: String) {
+    activeProviderLock.lock()
+    let provider = activeProvider
+    activeProviderLock.unlock()
+    provider?.handleLiveStatusCallback(tunID: tunID, node: node, status: status)
+  }
+
+  private func registerLiveStatusCallback() {
+    liveStatusSeq = 0
+    Self.activeProviderLock.lock()
+    Self.activeProvider = self
+    Self.activeProviderLock.unlock()
+    c_tunn_tun_set_status_callback(tunnStatusCallbackTrampoline)
+  }
+
+  private func clearLiveStatusCallback() {
+    c_tunn_tun_set_status_callback(nil)
+    Self.activeProviderLock.lock()
+    if Self.activeProvider === self {
+      Self.activeProvider = nil
+    }
+    Self.activeProviderLock.unlock()
+  }
+
+  private func handleLiveStatusCallback(tunID: String, node: String, status: String) {
+    workQueue.async { [weak self] in
+      guard let self = self,
+            self.controller.tunID == tunID
+      else {
+        return
+      }
+      let launchID = self.activeLaunchID ?? tunID
+      self.liveStatusSeq &+= 1
+      let payload = TunnVpnLiveStatus(
+        launchID: launchID,
+        tunID: tunID,
+        seq: self.liveStatusSeq,
+        node: node,
+        status: status
+      )
+      TunnVpnShared.writeLiveStatus(payload)
+      let name = CFNotificationName(TunnVpnShared.liveStatusNotificationName as CFString)
+      CFNotificationCenterPostNotification(
+        CFNotificationCenterGetDarwinNotifyCenter(),
+        name,
+        nil,
+        nil,
+        true
+      )
+    }
+  }
 
   override func startTunnel(
     options: [String: NSObject]?,
@@ -157,6 +230,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       }
       self.activeLaunchID = nil
       TunnVpnShared.clearLastError()
+      TunnVpnShared.removeLiveStatus()
       self.controller.configureDebugLog(enabled: TunnVpnShared.readDebugLogEnabled())
 
       guard let config = self.loadStartConfig() else {
@@ -254,6 +328,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             id: id,
             initialInterfaceIndex: Self.detectInitialPhysicalInterfaceIndex()
           )
+          self.registerLiveStatusCallback()
           self.startPathMonitor()
 
           let trimmedExit = config.exitNode.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -261,10 +336,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let exitReply = self.engine.setExit(tunID: id, nodeName: trimmedExit)
             let exitDict = TunnPacketTunnelController.parseJSONDict(exitReply)
             if let errMsg = exitDict["error"] as? String, !errMsg.isEmpty {
+              self.clearLiveStatusCallback()
               self.stopMemLogTimer()
               self.stopPathMonitor()
               _ = consumeCString(c_tunn_tun_stop(id))
               self.controller.deactivateTunnel()
+              if let launchID = self.activeLaunchID {
+                TunnVpnShared.clearLiveStatus(matchingLaunchID: launchID)
+              }
               self.failStart(
                 self.makeError(code: 1006, message: errMsg),
                 completionHandler: completionHandler
@@ -290,6 +369,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       TunnVpnShared.appendDebugLog(
         "stopTunnel reason=\(Self.describeStopReason(reason)) (\(reason.rawValue)) \(Self.formatMemorySummary())"
       )
+      self.clearLiveStatusCallback()
       self.stopMemLogTimer()
       self.stopPathMonitor()
       if let id = self.controller.deactivateTunnel() {
@@ -297,6 +377,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       }
       if reason != .superceded, let launchID = self.activeLaunchID {
         TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+        TunnVpnShared.clearLiveStatus(matchingLaunchID: launchID)
       }
       self.activeLaunchID = nil
       completionHandler()

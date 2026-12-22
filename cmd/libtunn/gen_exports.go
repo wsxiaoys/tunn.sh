@@ -463,6 +463,11 @@ func mapCgoType(expr ast.Expr) (cgoType, error) {
 						Native: "Pointer<NativeFunction<Int Function(Int)>>",
 						Dart:   "Pointer<NativeFunction<Int Function(Int)>>",
 					}, nil
+				case "tunn_tun_status_fn":
+					return cgoType{
+						Native: "Pointer<NativeFunction<Void Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)>>",
+						Dart:   "Pointer<NativeFunction<Void Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)>>",
+					}, nil
 				}
 			case "unsafe":
 				if sel == "Pointer" {

@@ -10,6 +10,11 @@ typedef int (*tunn_protect_fd_fn)(int fd);
 static inline int tunn_call_protect_fd(tunn_protect_fd_fn fn, int fd) {
 	return fn(fd);
 }
+
+typedef void (*tunn_tun_status_fn)(const char *id, const char *node, const char *status);
+static inline void tunn_call_tun_status(tunn_tun_status_fn fn, const char *id, const char *node, const char *status) {
+	fn(id, node, status);
+}
 */
 import "C"
 
@@ -421,6 +426,31 @@ func tunn_tun_set_protect_callback(fn C.tunn_protect_fd_fn) {
 			return fmt.Errorf("tun: protect fd %d failed (rc=%d)", fd, int(rc))
 		}
 		return nil
+	})
+}
+
+// tunn_tun_set_status_callback registers (or clears with NULL) the process-wide
+// C callback `void (*)(const char *id, const char *node, const char *status)`
+// invoked whenever a live TUN session's exit node or transport status changes.
+// The callback is invoked synchronously from arbitrary Go OS threads with C
+// strings valid only for the duration of the call; callers must copy them
+// before returning and must not block Go threads.
+//
+//export tunn_tun_set_status_callback
+func tunn_tun_set_status_callback(fn C.tunn_tun_status_fn) {
+	if fn == nil {
+		setTunStatusCallback(nil)
+		return
+	}
+	cb := fn
+	setTunStatusCallback(func(id, node, status string) {
+		cID := C.CString(id)
+		cNode := C.CString(node)
+		cStatus := C.CString(status)
+		defer C.free(unsafe.Pointer(cID))
+		defer C.free(unsafe.Pointer(cNode))
+		defer C.free(unsafe.Pointer(cStatus))
+		C.tunn_call_tun_status(cb, cID, cNode, cStatus)
 	})
 }
 

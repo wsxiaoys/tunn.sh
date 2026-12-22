@@ -96,6 +96,10 @@ type Config struct {
 	// callback takes precedence over Darwin's InterfaceBinder.
 	ProtectOverride func() func(int) error
 
+	// OnExitStatus, if non-nil, is called whenever the exit client's
+	// (selected node name, transport status) changes.
+	OnExitStatus func(node string, status exit.Status)
+
 	// OpenClient overrides tnet.Open for opening the session's outbound client.
 	// Optional; nil uses tnet.Open. Intended for unit tests.
 	OpenClient func(tnet.Config) (Client, error)
@@ -232,11 +236,19 @@ func Start(cfg Config) (*Session, error) {
 	}); ok {
 		directDial = dd.DialExitDirect
 	}
+	var onStatusChange func(exit.ExitNode, exit.Status)
+	if cfg.OnExitStatus != nil {
+		cb := cfg.OnExitStatus
+		onStatusChange = func(node exit.ExitNode, status exit.Status) {
+			cb(node.Name, status)
+		}
+	}
 	s.exitClient = exit.NewClient(exit.ClientConfig{
-		Dial:          client.DialExit,
-		PeerRelayDial: peerRelayDial,
-		DirectDial:    directDial,
-		Log:           logw,
+		Dial:           client.DialExit,
+		PeerRelayDial:  peerRelayDial,
+		DirectDial:     directDial,
+		OnStatusChange: onStatusChange,
+		Log:            logw,
 	})
 	s.UpdateNodes(cfg.Nodes)
 

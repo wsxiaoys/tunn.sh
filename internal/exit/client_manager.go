@@ -222,6 +222,8 @@ type ClientConfig struct {
 	ReapInterval time.Duration
 	// Now optionally overrides time.Now (for tests).
 	Now func() time.Time
+	// OnStatusChange is called outside c.mu whenever (node.Name, status) changes.
+	OnStatusChange func(node ExitNode, status Status)
 	// Log receives optional diagnostic lines; nil discards them.
 	Log io.Writer
 }
@@ -247,19 +249,23 @@ type Client struct {
 	now                   func() time.Time
 	logw                  io.Writer
 	reapInterval          time.Duration
+	onStatusChange        func(node ExitNode, status Status)
 
-	mu          sync.Mutex
-	closed      bool
-	idleTimeout time.Duration
-	gen         uint64
-	node        ExitNode
-	sess        *managedSession
-	retiring    map[*managedSession]struct{}
-	probeCancel context.CancelFunc
-	remoteIP    netip.Addr
-	status      Status
-	lastErr     error
-	lastActive  time.Time
+	mu                 sync.Mutex
+	closed             bool
+	idleTimeout        time.Duration
+	gen                uint64
+	node               ExitNode
+	sess               *managedSession
+	retiring           map[*managedSession]struct{}
+	probeCancel        context.CancelFunc
+	remoteIP           netip.Addr
+	status             Status
+	lastErr            error
+	lastActive         time.Time
+	notifyRunning      bool
+	lastNotifiedNode   string
+	lastNotifiedStatus Status
 
 	dialWait chan struct{}
 
@@ -309,7 +315,49 @@ func NewClient(cfg ClientConfig) *Client {
 		logw:                  logw,
 		idleTimeout:           idle,
 		reapInterval:          cfg.ReapInterval,
+		onStatusChange:        cfg.OnStatusChange,
 		status:                StatusIdle,
+		lastNotifiedStatus:    StatusIdle,
+	}
+}
+
+func (c *Client) drainNotify() {
+	if c.onStatusChange == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.notifyRunning {
+		c.mu.Unlock()
+		return
+	}
+	c.notifyRunning = true
+	inCallback := false
+	defer func() {
+		if inCallback {
+			c.mu.Lock()
+			c.notifyRunning = false
+			c.mu.Unlock()
+		}
+	}()
+	for {
+		if c.closed {
+			c.notifyRunning = false
+			c.mu.Unlock()
+			return
+		}
+		node, st := c.node, c.status
+		if node.Name == c.lastNotifiedNode && st == c.lastNotifiedStatus {
+			c.notifyRunning = false
+			c.mu.Unlock()
+			return
+		}
+		c.lastNotifiedNode, c.lastNotifiedStatus = node.Name, st
+		fn := c.onStatusChange
+		inCallback = true
+		c.mu.Unlock()
+		fn(node, st)
+		c.mu.Lock()
+		inCallback = false
 	}
 }
 
@@ -353,6 +401,7 @@ func (c *Client) SetStatus(st Status) {
 		c.status = st
 	}
 	c.mu.Unlock()
+	c.drainNotify()
 }
 
 // SelectedNode returns the currently selected exit node (zero value if none).
@@ -584,6 +633,7 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 			c.status = st
 		}
 		c.mu.Unlock()
+		c.drainNotify()
 		c.logf("exit: %s failed node=%s status=%s err=%v", opts.logVerb, opts.node.Name, st, dialErr)
 		return dialCommitResult{st: st, err: dialErr}
 	}
@@ -605,6 +655,7 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 	probeLaunch := c.prepareProbeLocked(opts.node, opts.myGen, ms, st, res.RTT)
 	c.mu.Unlock()
 
+	c.drainNotify()
 	if probeLaunch != nil {
 		go probeLaunch()
 	}
@@ -761,6 +812,7 @@ func (c *Client) swapSession(
 	if closeOld != nil {
 		_ = closeOld.Close()
 	}
+	c.drainNotify()
 	if probeLaunch != nil {
 		go probeLaunch()
 	}
@@ -799,6 +851,7 @@ func (c *Client) clear(onlyIf *ExitNode) {
 		c.logf("exit: cleared node=%s", prevNode)
 	}
 	_ = closeSessions(toClose)
+	c.drainNotify()
 }
 
 // Reset closes any active exit transport while keeping the currently selected
@@ -823,6 +876,7 @@ func (c *Client) Reset() {
 		c.logf("exit: reset transport node=%s", nodeName)
 	}
 	_ = closeSessions(toClose)
+	c.drainNotify()
 }
 
 // DialTCP opens an outbound TCP stream through the currently selected exit node.
@@ -999,6 +1053,9 @@ func (c *Client) evictSession(gen uint64, ms *managedSession, err error) {
 			c.logf("exit: session evicted node=%s err=%v", nodeName, err)
 		}
 		_ = oldSess.Close()
+	}
+	if evicted {
+		c.drainNotify()
 	}
 }
 

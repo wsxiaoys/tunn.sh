@@ -138,6 +138,7 @@ func installTunTestSeams(t *testing.T, devFactory func(fd, mtu int) (wgtun.Devic
 		closeOwnedTUNFD = origCloseFD
 		tunOpenClient = origOpenClient
 		setTunProtectCallback(nil)
+		setTunStatusCallback(nil)
 	})
 	return &seen
 }
@@ -610,6 +611,7 @@ func TestTunSetDefaultInterfaceDoesNotStallBehindInFlightNodeDial(t *testing.T) 
 		closeOwnedTUNFD = origCloseFD
 		tunOpenClient = origOpenClient
 		setTunProtectCallback(nil)
+		setTunStatusCallback(nil)
 	})
 
 	key, hostKey := testKeyPEM(t)
@@ -857,6 +859,7 @@ func TestTunSessionDialNodePort22VsDirectTCPIP(t *testing.T) {
 		closeOwnedTUNFD = origCloseFD
 		tunOpenClient = origOpenClient
 		setTunProtectCallback(nil)
+		setTunStatusCallback(nil)
 	})
 
 	key, hostKey := testKeyPEM(t)
@@ -906,5 +909,98 @@ func TestTunSessionDialNodePort22VsDirectTCPIP(t *testing.T) {
 	}
 	if dialer.rawCalls.Load() != 1 || dialer.dialCalls.Load() != 1 {
 		t.Fatalf("after port 8080: rawCalls=%d dialCalls=%d, want 1/1", dialer.rawCalls.Load(), dialer.dialCalls.Load())
+	}
+}
+
+func TestTunStatusCallbackAndStop(t *testing.T) {
+	installTunTestSeams(t,
+		func(fd, mtu int) (wgtun.Device, error) {
+			return newMockTUNDevice(mtu), nil
+		},
+		func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+			if node.Name == "relay-node" {
+				return exit.DialResult{Session: stubExitSession{}, PathKind: "peer-relay"}, nil
+			}
+			return exit.DialResult{Session: stubExitSession{}, PathKind: "direct-wan"}, nil
+		},
+	)
+
+	type statusCall struct {
+		id     string
+		node   string
+		status string
+	}
+	var (
+		mu    sync.Mutex
+		calls []statusCall
+	)
+	takeCalls := func() []statusCall {
+		mu.Lock()
+		defer mu.Unlock()
+		out := append([]statusCall(nil), calls...)
+		calls = nil
+		return out
+	}
+
+	setTunStatusCallback(func(id, node, status string) {
+		mu.Lock()
+		calls = append(calls, statusCall{id: id, node: node, status: status})
+		mu.Unlock()
+	})
+
+	key, hostKey := testKeyPEM(t)
+	nodes := `[{"name":"exit-1","host_key":"` + hostKey + `"},{"name":"relay-node","host_key":"` + hostKey + `"}]`
+
+	start := decodeReply(t, tunStart(11, 1360, "127.0.0.1:2222", "tunn", key, "", nodes, "exit-1", "all", ""))
+	id, _ := start["id"].(string)
+	if id == "" {
+		t.Fatalf("tunStart failed: %v", start)
+	}
+	t.Cleanup(func() { _ = tunStop(id) })
+
+	// Start with exit-1 notifies (id, "exit-1", "direct-wan").
+	got := takeCalls()
+	if len(got) != 1 || got[0] != (statusCall{id: id, node: "exit-1", status: "direct-wan"}) {
+		t.Fatalf("after tunStart calls = %+v, want [{%s exit-1 direct-wan}]", got, id)
+	}
+
+	// Switching exit node notifies (id, "relay-node", "peer-relay").
+	if rep := decodeReply(t, tunSetExit(id, "relay-node")); rep["ok"] != true {
+		t.Fatalf("tunSetExit failed: %v", rep)
+	}
+	got = takeCalls()
+	if len(got) != 1 || got[0] != (statusCall{id: id, node: "relay-node", status: "peer-relay"}) {
+		t.Fatalf("after tunSetExit calls = %+v, want [{%s relay-node peer-relay}]", got, id)
+	}
+
+	// Removing selected node via tunUpdateNodes triggers ClearIfSelected -> (id, "", "idle").
+	if rep := decodeReply(t, tunUpdateNodes(id, `[{"name":"exit-1","host_key":"`+hostKey+`"}]`)); rep["ok"] != true {
+		t.Fatalf("tunUpdateNodes failed: %v", rep)
+	}
+	got = takeCalls()
+	if len(got) != 1 || got[0] != (statusCall{id: id, node: "", status: "idle"}) {
+		t.Fatalf("after tunUpdateNodes removal calls = %+v, want [{%s  idle}]", got, id)
+	}
+
+	// Re-select exit-1 so session is active before tunStop.
+	if rep := decodeReply(t, tunSetExit(id, "exit-1")); rep["ok"] != true {
+		t.Fatalf("tunSetExit(exit-1) failed: %v", rep)
+	}
+	_ = takeCalls()
+
+	// tunStop must not fire status callback and subsequent mutations must not fire.
+	sess := lookupTUN(id)
+	if rep := decodeReply(t, tunStop(id)); rep["ok"] != true {
+		t.Fatalf("tunStop failed: %v", rep)
+	}
+	if sess != nil {
+		// Even if SetDefaultInterface or UpdateNodes is called on the closed session,
+		// no further status callbacks may fire.
+		sess.SetDefaultInterface(1)
+		sess.SetDefaultInterface(2)
+		sess.UpdateNodes(nil)
+	}
+	if got = takeCalls(); len(got) != 0 {
+		t.Fatalf("after tunStop calls = %+v, want none", got)
 	}
 }

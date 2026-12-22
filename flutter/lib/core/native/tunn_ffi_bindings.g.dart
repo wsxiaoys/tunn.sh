@@ -261,6 +261,14 @@ typedef TunnTunSetRoutePolicyDart =
       Pointer<Utf8>,
       Pointer<Utf8>,
     );
+typedef TunnTunSetStatusCallbackNative =
+    Void Function(
+      Pointer<NativeFunction<Void Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)>>,
+    );
+typedef TunnTunSetStatusCallbackDart =
+    void Function(
+      Pointer<NativeFunction<Void Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)>>,
+    );
 typedef TunnTunStartNative =
     Pointer<Utf8> Function(
       Int,
@@ -461,6 +469,11 @@ class TunnFfiBindings {
       _lib.lookupFunction<TunnTunSetRoutePolicyNative, TunnTunSetRoutePolicyDart>('tunn_tun_set_route_policy');
 
   TunnTunSetRoutePolicyDart? tryLookupTunnTunSetRoutePolicy() => _tryLookup(lookupTunnTunSetRoutePolicy);
+
+  TunnTunSetStatusCallbackDart lookupTunnTunSetStatusCallback() =>
+      _lib.lookupFunction<TunnTunSetStatusCallbackNative, TunnTunSetStatusCallbackDart>('tunn_tun_set_status_callback');
+
+  TunnTunSetStatusCallbackDart? tryLookupTunnTunSetStatusCallback() => _tryLookup(lookupTunnTunSetStatusCallback);
 
   TunnTunStartDart lookupTunnTunStart() =>
       _lib.lookupFunction<TunnTunStartNative, TunnTunStartDart>('tunn_tun_start');

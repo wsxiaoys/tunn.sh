@@ -67,6 +67,7 @@ _tunn_tun_set_exit
 _tunn_tun_set_protect_callback
 _tunn_tun_set_rewrite_hosts
 _tunn_tun_set_route_policy
+_tunn_tun_set_status_callback
 _tunn_tun_start
 _tunn_tun_status
 _tunn_tun_stop

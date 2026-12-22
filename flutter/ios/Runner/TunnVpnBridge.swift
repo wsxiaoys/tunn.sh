@@ -1,7 +1,22 @@
+import CoreFoundation
 import Flutter
 import Foundation
 import NetworkExtension
 import Security
+
+private func tunnVpnDarwinStatusCallback(
+  _ center: CFNotificationCenter?,
+  _ observer: UnsafeMutableRawPointer?,
+  _ name: CFNotificationName?,
+  _ object: UnsafeRawPointer?,
+  _ userInfo: CFDictionary?
+) {
+  guard let observer = observer else { return }
+  let bridge = Unmanaged<TunnVpnBridge>.fromOpaque(observer).takeUnretainedValue()
+  DispatchQueue.main.async { [weak bridge] in
+    bridge?.handleDarwinLiveStatusNotification()
+  }
+}
 
 /// Bridges Flutter's Pigeon `TunnVpnHostApi` / `TunnVpnFlutterApi` contract to
 /// iOS `NETunnelProviderManager`.
@@ -12,6 +27,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
 
   private var flutterApi: TunnVpnFlutterApi?
   private var statusObserver: NSObjectProtocol?
+  private var darwinStatusObserverRegistered = false
 
   private var activeManager: TunnVpnManagerHandle?
   private var state = TunnVpnBridgeState()
@@ -197,6 +213,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     state.stopRequested = false
     state.lastError = nil
     TunnVpnShared.clearLastError()
+    TunnVpnShared.removeLiveStatus()
 
     let launchID = UUID().uuidString
     let startConfig = TunnVpnStartConfig(
@@ -284,6 +301,8 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
         self.state.lastExitNode = exitNode.isEmpty ? nil : exitNode
         self.state.lastRoutePolicy = routePolicy
         self.state.lastExitStatus = ""
+        self.state.lastLiveLaunchID = nil
+        self.state.lastLiveSeq = 0
 
         let startTunnel = {
           guard self.state.commandGeneration == cmdGen else {
@@ -670,6 +689,30 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
       }
       self.emitCurrentState()
     }
+    let center = CFNotificationCenterGetDarwinNotifyCenter()
+    let observer = Unmanaged.passUnretained(self).toOpaque()
+    let name = TunnVpnShared.liveStatusNotificationName as CFString
+    CFNotificationCenterAddObserver(
+      center,
+      observer,
+      tunnVpnDarwinStatusCallback,
+      name,
+      nil,
+      .deliverImmediately
+    )
+    darwinStatusObserverRegistered = true
+  }
+
+  func handleDarwinLiveStatusNotification() {
+    guard let manager = activeManager,
+          manager.session.status == .connected,
+          let liveStatus = TunnVpnShared.readLiveStatus()
+    else {
+      return
+    }
+    if state.applyLiveStatus(liveStatus) {
+      pushSnapshot(snapshot(status: .connected, profileInstalled: true))
+    }
   }
 
   func handleStatusChange(session: TunnVpnManagerSession, profileInstalled: Bool) {
@@ -687,12 +730,17 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
       state.stopRequested = false
       state.lastError = nil
       TunnVpnShared.clearLastError()
+      if let liveStatus = TunnVpnShared.readLiveStatus() {
+        _ = state.applyLiveStatus(liveStatus)
+      }
       pushSnapshot(snapshot(status: status, profileInstalled: profileInstalled))
       return
     }
     if status == .disconnected || status == .invalid {
       state.lastExitNode = nil
       state.lastExitStatus = ""
+      state.lastLiveLaunchID = nil
+      state.lastLiveSeq = 0
       if state.stopRequested {
         state.stopRequested = false
         state.lastError = nil
@@ -735,6 +783,13 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
     if let observer = statusObserver {
       NotificationCenter.default.removeObserver(observer)
       statusObserver = nil
+    }
+    if darwinStatusObserverRegistered {
+      let center = CFNotificationCenterGetDarwinNotifyCenter()
+      let observer = Unmanaged.passUnretained(self).toOpaque()
+      let name = CFNotificationName(TunnVpnShared.liveStatusNotificationName as CFString)
+      CFNotificationCenterRemoveObserver(center, observer, name, nil)
+      darwinStatusObserverRegistered = false
     }
   }
 
