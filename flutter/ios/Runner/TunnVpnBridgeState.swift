@@ -12,6 +12,7 @@ struct TunnVpnBridgeState {
   var lastRoutePolicy: String = ""
   var lastError: String?
   var stopRequested: Bool = false
+  var startPending: Bool = false
   var statusGeneration: UInt64 = 0
   var commandGeneration: UInt64 = 0
   var lastLiveLaunchID: String?
@@ -40,6 +41,7 @@ struct TunnVpnBridgeState {
   mutating func reconcile(status: NEVPNStatus, profileInstalled: Bool) {
     guard profileInstalled else {
       stopRequested = false
+      startPending = false
       lastError = nil
       lastExitNode = nil
       lastExitStatus = ""
@@ -51,9 +53,11 @@ struct TunnVpnBridgeState {
     switch status {
     case .connected:
       stopRequested = false
+      startPending = false
       lastError = nil
       TunnVpnShared.clearLastError()
     case .connecting, .reasserting:
+      startPending = false
       lastError = nil
     case .disconnected, .invalid:
       lastExitNode = nil
