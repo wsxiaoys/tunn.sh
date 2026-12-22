@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"tunn.sh/internal/sshconfig"
+	"tunn.sh/internal/winconsole"
 )
 
 // The managed ssh config `tunn connect` writes at ~/.ssh/config.d/tunn.conf
@@ -35,6 +36,17 @@ func InstallSSHConfig(cfg Config) (string, error) {
 	return path, err
 }
 
+func identityCmd(sshCmd []string, host, port string) *exec.Cmd {
+	args := append([]string(nil), sshCmd[1:]...)
+	if port != "" && port != "22" {
+		args = append(args, "-p", port)
+	}
+	args = append(args, "-G", host)
+	cmd := exec.Command(sshCmd[0], args...)
+	winconsole.HideWindow(cmd)
+	return cmd
+}
+
 // identityFile is the key ssh would use for host: the first IdentityFile
 // resolved by `ssh -G` that exists on disk, else the first one, else "".
 // `ssh -G` reads the same command (and so the same TUNN_SSH / config) that
@@ -43,12 +55,7 @@ func identityFile(sshCmd []string, host, port string) string {
 	if len(sshCmd) == 0 {
 		return ""
 	}
-	args := append([]string(nil), sshCmd[1:]...)
-	if port != "" && port != "22" {
-		args = append(args, "-p", port)
-	}
-	args = append(args, "-G", host)
-	out, err := exec.Command(sshCmd[0], args...).Output()
+	out, err := identityCmd(sshCmd, host, port).Output()
 	if err != nil {
 		return ""
 	}

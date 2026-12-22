@@ -9,11 +9,13 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/windows"
+
+	"tunn.sh/internal/winconsole"
 )
 
 const winStillActive = 259 // STILL_ACTIVE (STATUS_PENDING)
 
-func defaultStartDetached(line string) error {
+func startDetachedCmd(line string) *exec.Cmd {
 	sh, isPS := resolveWindowsShell()
 	var cmd *exec.Cmd
 	if isPS {
@@ -24,7 +26,12 @@ func defaultStartDetached(line string) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
 	}
-	return cmd.Start()
+	winconsole.HideWindow(cmd)
+	return cmd
+}
+
+func defaultStartDetached(line string) error {
+	return startDetachedCmd(line).Start()
 }
 
 func defaultPIDAlive(pid int) bool {

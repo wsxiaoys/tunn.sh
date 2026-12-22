@@ -20,6 +20,7 @@ import (
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/usersvc"
+	"tunn.sh/internal/winconsole"
 )
 
 const (
@@ -42,7 +43,7 @@ var (
 	// runService runs a service-manager verb to completion and returns its
 	// combined output.
 	runService = func(name string, args ...string) ([]byte, error) {
-		return exec.Command(name, args...).CombinedOutput()
+		return serviceCmd(name, args...).CombinedOutput()
 	}
 
 	// startDetached runs a shell line detached from the current session and
@@ -84,6 +85,12 @@ var (
 	// Seamable for tests; no-op returning false on Unix.
 	signalStopEvent = defaultSignalStopEvent
 )
+
+func serviceCmd(name string, args ...string) *exec.Cmd {
+	cmd := exec.Command(name, args...)
+	winconsole.HideWindow(cmd)
+	return cmd
+}
 
 func defaultCurrentUserID() (string, error) {
 	u, err := user.Current()

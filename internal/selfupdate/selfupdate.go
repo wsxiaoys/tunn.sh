@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/winconsole"
 )
 
 // PreflightTimeout bounds the `tmp version` smoke check.
@@ -189,14 +190,20 @@ func FileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func preflightCmd(ctx context.Context, path string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, path, "version")
+	cmd.Env = env.SubprocessEnv()
+	winconsole.HideWindow(cmd)
+	return cmd
+}
+
 // Preflight runs the freshly downloaded binary with `version` and requires a
 // zero exit within PreflightTimeout, so a corrupt or foreign binary never
 // replaces a working <cache>/tunn.
 func Preflight(ctx context.Context, path string) error {
 	cctx, cancel := context.WithTimeout(ctx, PreflightTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, path, "version")
-	cmd.Env = env.SubprocessEnv()
+	cmd := preflightCmd(cctx, path)
 	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("pre-flight check failed: %w", err)
@@ -321,6 +328,13 @@ func downloadHTTP(ctx context.Context, rawURL string, client *http.Client, dst *
 	return nil
 }
 
+func downloadCmd(ctx context.Context, argv []string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Env = env.SubprocessEnv()
+	winconsole.HideWindow(cmd)
+	return cmd
+}
+
 // Download fetches the binary (over HTTP(S) when cfg.URL is set, or by running
 // cfg.Command) into a unique temp file in cfg.CacheDir, verifies its sha256
 // equals cfg.WantSHA, chmods it 0755, runs the pre-flight check, and only then
@@ -366,8 +380,7 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 			dlErr = cerr
 		}
 	} else {
-		cmd := exec.CommandContext(ctx, cfg.Command[0], cfg.Command[1:]...)
-		cmd.Env = env.SubprocessEnv()
+		cmd := downloadCmd(ctx, cfg.Command)
 		var stderr bytes.Buffer
 		cmd.Stdout, cmd.Stderr = f, &stderr
 		dlErr = cmd.Run()
