@@ -73,6 +73,7 @@ type directHealth struct {
 	gen          uint64
 	baseRTT      time.Duration
 	lastRTT      time.Duration
+	lastLossRate float64
 	lastSampleAt time.Time
 	suspect      bool
 	suspectRTT   time.Duration
@@ -142,6 +143,7 @@ func (r *runner) resetDirectHealth(qconn *quic.Conn, initialRTT time.Duration, r
 	r.health.gen++
 	r.health.baseRTT = 0
 	r.health.lastRTT = 0
+	r.health.lastLossRate = 0
 	r.health.lastSampleAt = time.Time{}
 	r.health.suspect = false
 	r.health.suspectRTT = 0
@@ -278,6 +280,7 @@ func (r *runner) evalStatsWindowLocked(curRTT time.Duration) (enough, lossBad bo
 	if deltaSent < DirectDegradeMinPackets {
 		combSent := h.prevWinSent + deltaSent
 		if deltaLost > 0 && combSent >= DirectDegradeMinPackets && isLossBad(h.prevWinLost+deltaLost, combSent) {
+			h.lastLossRate = float64(h.prevWinLost+deltaLost) / float64(combSent)
 			h.prevSent = stats.PacketsSent
 			h.prevLost = stats.PacketsLost
 			h.prevWinSent = 0
@@ -286,10 +289,18 @@ func (r *runner) evalStatsWindowLocked(curRTT time.Duration) (enough, lossBad bo
 		}
 		return false, false, stats.SmoothedRTT, stats.LatestRTT
 	}
+	rate := float64(deltaLost) / float64(deltaSent)
 	lossBad = isLossBad(deltaLost, deltaSent)
-	if !lossBad && h.prevWinSent > 0 && deltaLost > 0 {
-		lossBad = isLossBad(h.prevWinLost+deltaLost, h.prevWinSent+deltaSent)
+	if h.prevWinSent > 0 && deltaLost > 0 {
+		combRate := float64(h.prevWinLost+deltaLost) / float64(h.prevWinSent+deltaSent)
+		if combRate > rate {
+			rate = combRate
+		}
+		if !lossBad {
+			lossBad = isLossBad(h.prevWinLost+deltaLost, h.prevWinSent+deltaSent)
+		}
 	}
+	h.lastLossRate = rate
 	h.prevSent = stats.PacketsSent
 	h.prevLost = stats.PacketsLost
 	if lossBad {
@@ -327,6 +338,7 @@ func (r *runner) syncDirectConnLocked(qconn *quic.Conn) {
 	}
 	stats := qconn.ConnectionStats()
 	r.health.qconn = qconn
+	r.health.lastLossRate = 0
 	r.health.prevSent = stats.PacketsSent
 	r.health.prevLost = stats.PacketsLost
 	r.health.prevWinSent = 0
@@ -1046,9 +1058,9 @@ func (r *runner) probeDowngradePeerRelayGuarded(ctx context.Context, gen, roamEp
 	cnt := newCounter()
 	ch := make(chan *winner, 4)
 	prCh := make(chan peerRelayResp, 1)
-	go r.signalPeerRelay(pctx, prCh, r.callerCandidates(r.srflx, r.srflx6))
+	go r.signalPeerRelay(pctx, prCh, r.callerCandidates(r.srflx, r.srflx6), run.excludedPeerRelays())
 
-	offers, _, ok := r.resolvePeerRelay(pctx, prCh, nil)
+	offers, _, ok := r.resolvePeerRelay(pctx, prCh, nil, run)
 	var w *winner
 	if ok {
 		r.dialPeerRelays(pctx, offers, ch, cnt, run)

@@ -155,6 +155,10 @@ type RelayReq struct {
 	// not offer in-room peer relays (external relays only); omitempty so old
 	// servers ignore it.
 	Exit bool `json:"exit,omitempty"`
+	// Exclude names relays (in-room node names or amp relay names) the caller
+	// does not want offered (e.g. the currently active peer relay or recently
+	// degraded relays in cooldown); omitempty so old servers ignore it.
+	Exclude []string `json:"exclude,omitempty"`
 }
 
 // RelayOffer is one picked in-room relay R: how the caller reaches R, the

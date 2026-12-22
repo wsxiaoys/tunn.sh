@@ -17,7 +17,7 @@ const DefaultIdleTimeout = 15 * time.Minute
 
 // DefaultPeerRelayRTTThreshold is the minimum direct-wan RTT that triggers a
 // background external peer-relay probe when ClientConfig.PeerRelayDial is set.
-const DefaultPeerRelayRTTThreshold = 200 * time.Millisecond
+const DefaultPeerRelayRTTThreshold = 100 * time.Millisecond
 
 // DefaultPeerRelayProbeTimeout bounds a single background path probe launched
 // after committing an exit session.
@@ -33,7 +33,8 @@ var DefaultProbeBackoff = []time.Duration{30 * time.Second, time.Minute, 2 * tim
 
 const (
 	pathTierBonusDirect    = -75 * time.Millisecond
-	pathTierBonusPeerRelay = -15 * time.Millisecond
+	pathTierBonusDirectWAN = -30 * time.Millisecond
+	pathTierBonusPeerRelay = -25 * time.Millisecond
 	pathHysteresisMinGain  = 25 * time.Millisecond
 	pathLateralMinGain     = 20 * time.Millisecond
 	pathDirectDegradeRTT   = 300 * time.Millisecond
@@ -52,10 +53,12 @@ func statusTier(st Status) int {
 }
 
 func statusTierBonus(st Status) time.Duration {
-	switch statusTier(st) {
-	case 2:
+	switch st {
+	case StatusDirect:
 		return pathTierBonusDirect
-	case 1:
+	case StatusDirectWAN:
+		return pathTierBonusDirectWAN
+	case StatusPeerRelay:
 		return pathTierBonusPeerRelay
 	default:
 		return 0
@@ -64,8 +67,8 @@ func statusTierBonus(st Status) time.Duration {
 
 // ShouldSwitchPath reports whether a healthy exit session on curStatus/curRTT
 // should switch to a healthy candidate on candStatus/candRTT. It mirrors
-// internal/x/link/dial.ShouldSwitchPath (direct -75ms, peer-relay -15ms,
-// gain >= 25ms and gain >= 20% of curRTT).
+// internal/x/link/dial.ShouldSwitchPath (direct -75ms, direct-wan -30ms,
+// peer-relay -25ms, gain >= 25ms and gain >= 20% of curRTT).
 func ShouldSwitchPath(curStatus Status, curRTT time.Duration, candStatus Status, candRTT time.Duration) bool {
 	if candRTT <= 0 {
 		return false
