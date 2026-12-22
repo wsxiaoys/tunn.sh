@@ -33,6 +33,10 @@ func userShell() string {
 	return sh
 }
 
+// The shells below back interactive/PTY sessions that the user is meant to see.
+// They intentionally do NOT go through winconsole.HideWindow; only background
+// daemon subprocesses are hidden.
+
 // loginShell spawns the resolved Windows shell (PowerShell or cmd.exe) directly
 // without Unix argv[0] login-shell conventions.
 func loginShell() *exec.Cmd {

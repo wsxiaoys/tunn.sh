@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"tunn.sh/internal/winconsole"
 )
 
 var (
@@ -57,9 +59,15 @@ func memBytes() int64 {
 	return 0
 }
 
+func nvidiaSMICmd() *exec.Cmd {
+	cmd := exec.Command("nvidia-smi", "--query-gpu=name", "--format=csv,noheader")
+	winconsole.HideWindow(cmd)
+	return cmd
+}
+
 // gpus summarizes NVIDIA GPUs ("2xA100"), if nvidia-smi is available.
 func gpus() string {
-	out, err := exec.Command("nvidia-smi", "--query-gpu=name", "--format=csv,noheader").Output()
+	out, err := nvidiaSMICmd().Output()
 	if err != nil {
 		return ""
 	}

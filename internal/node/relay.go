@@ -18,6 +18,7 @@ import (
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/winconsole"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/listener"
 )
@@ -140,8 +141,14 @@ func yamuxConfig() *yamux.Config {
 	return cfg
 }
 
-func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener.Listener, connected *bool, fallback bool) error {
+func newRelayCmd(ctx context.Context, cfg Config, fallback bool) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, cfg.SSH[0], sshArgs(cfg, fallback)...)
+	winconsole.HideWindow(cmd)
+	return cmd
+}
+
+func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *listener.Listener, connected *bool, fallback bool) error {
+	cmd := newRelayCmd(ctx, cfg, fallback)
 	cmd.Stderr = cfg.Log
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

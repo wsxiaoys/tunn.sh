@@ -12,6 +12,7 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/usersvc"
+	"tunn.sh/internal/winconsole"
 )
 
 // winExecExit is the exit hook used after spawning the replacement process or
@@ -57,6 +58,7 @@ func defaultExecSelf(argv0 string, argv []string, envv []string) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
 	}
+	winconsole.HideWindow(cmd)
 	if err := winExecStart(cmd); err != nil {
 		return err
 	}
