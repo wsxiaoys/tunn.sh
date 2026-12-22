@@ -84,10 +84,11 @@ func (r *runner) discoverMDNS(ctx context.Context, room string) (peer, bool) {
 		return peer{}, false
 	}
 	return peer{
-		cands:   cands,
-		hostPub: found.HostPub,
-		resume:  found.Resume,
-		token:   lanTok,
+		cands:            cands,
+		hostPub:          found.HostPub,
+		resume:           found.Resume,
+		token:            lanTok,
+		untrustedHostKey: true,
 	}, true
 }
 

@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"tunn.sh/internal/x/link"
 )
 
 func TestFormatHostKeyRoundTrip(t *testing.T) {
@@ -158,5 +160,45 @@ func TestOnHostKeyNotFiredWhenPunchHasNoKey(t *testing.T) {
 
 	if n := calls.Load(); n != 0 {
 		t.Fatalf("OnHostKey fired %d time(s) when punch returned no host key, want 0", n)
+	}
+}
+
+func TestOnHostKeyNotFiredForUntrustedMDNS(t *testing.T) {
+	t.Parallel()
+	node := startTestNode(t, testHostKey(t), "", echoBackend)
+	pub, err := parseHostKey(node.HostKeyLine)
+	if err != nil {
+		t.Fatalf("parseHostKey: %v", err)
+	}
+	var calls atomic.Int32
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, err := Dial(ctx, Config{
+		Relay:          "relay",
+		Target:         "gpu.tunn",
+		Port:           "22",
+		StunPrimary:    "off",
+		Log:            io.Discard,
+		HeadStart:      3 * time.Second,
+		RelayTransport: newFakeRelayTransport("", true),
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{
+				cands:            []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
+				hostPub:          pub,
+				untrustedHostKey: true,
+			}, nil
+		},
+		OnHostKey: func(hostKey string) {
+			calls.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("OnHostKey fired %d time(s) for untrusted mDNS host key, want 0", n)
 	}
 }

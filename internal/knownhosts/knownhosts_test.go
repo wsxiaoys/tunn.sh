@@ -263,6 +263,7 @@ func TestEnsureValidation(t *testing.T) {
 		"ssh-ed25519 AAAA",
 		ecdsaKey,
 		"cert-authority " + validKey,
+		validKey + "\n" + validKey,
 	}
 	for _, k := range badKeys {
 		if err := Ensure(path, "gpu.tunn", "22", k); err == nil {

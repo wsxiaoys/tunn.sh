@@ -287,9 +287,10 @@ We prefer to be explicit about where trust still exists today:
    in `~/.local/share/tunn.sh/known_hosts` (for OpenSSH via `tunn dial` and
    `UserKnownHostsFile`) or the app's trusted host-key store. All subsequent
    connections verify that pinned key directly and fail closed on mismatch.
-   - **Mitigation today:** Verify the node's host key fingerprint out-of-band on
-     first connect (compare the prompt against `ssh-keygen -lf ~/.local/share/tunn.sh/host_ed25519`
-     on the node). Signed room manifests are currently out of scope unless an
+   - **Mitigation today:** Verify the node's host key fingerprint out-of-band
+     (compare `ssh-keygen -lf ~/.local/share/tunn.sh/known_hosts -F <node>.tunn`
+     against `ssh-keygen -lf ~/.local/share/tunn.sh/host_ed25519` on the node).
+     Signed room manifests are currently out of scope unless an
      adversarial-relay threat model is needed.
 2. **Control-plane membership authority:** Today, the relay/store is the source
    of truth that pushes the room's authorized-key list (`setKeys`) to nodes and
