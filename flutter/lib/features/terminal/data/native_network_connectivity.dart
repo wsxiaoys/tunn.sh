@@ -156,8 +156,8 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
     }
 
     if (canonical != _lastCanonical) {
-      _lastCanonical = canonical;
       if (_filter.isActionable(canonical)) {
+        _lastCanonical = canonical;
         _controller?.add(null);
       }
     }
