@@ -862,3 +862,142 @@ func TestNetmonDSTNoiseOnlyNeverEmits(t *testing.T) {
 		})
 	}
 }
+
+// TestNetmonSharedSubscribeDST exercises the process-wide shared Subscribe(ctx)
+// reference-counting state machine across multiple seeds and concurrent
+// subscribers: random interleavings of Subscribe, ctx cancellation, explicit
+// release, duplicate release, refcount hitting zero and re-creating the shared
+// watcher, and live fingerprint mutations.
+func TestNetmonSharedSubscribeDST(t *testing.T) {
+	// Not t.Parallel(): overrides package-level sharedNew.
+	for seed := uint64(1); seed <= 10; seed++ {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rng := rand.New(rand.NewPCG(seed, 0x51a7ed01))
+				var snap atomic.Value
+				snap.Store("v0")
+				var created atomic.Int32
+
+				origSharedNew := sharedNew
+				sharedNew = func() *Watcher {
+					created.Add(1)
+					clk := &stepClock{step: int64(20 * time.Millisecond)}
+					return newWatcher(
+						Config{Interval: 20 * time.Millisecond, WakeThreshold: 5 * time.Second},
+						clk.now,
+						func() string { return snap.Load().(string) },
+					)
+				}
+				defer func() { sharedNew = origSharedNew }()
+
+				type activeHandle struct {
+					ch      <-chan Change
+					cancel  context.CancelFunc
+					release func()
+				}
+				var handles []*activeHandle
+
+				for step := 0; step < 60; step++ {
+					op := rng.IntN(100)
+					switch {
+					case op < 35 || len(handles) == 0:
+						// Subscribe a new caller (possibly with nil ctx or cancellable ctx).
+						var ctx context.Context
+						var cancel context.CancelFunc
+						if rng.IntN(5) == 0 {
+							ctx = nil
+							cancel = func() {}
+						} else {
+							ctx, cancel = context.WithCancel(t.Context())
+						}
+						ch, rel := Subscribe(ctx)
+						handles = append(handles, &activeHandle{ch: ch, cancel: cancel, release: rel})
+						synctest.Wait()
+
+					case op < 55:
+						// Release one subscriber explicitly (and sometimes twice to test idempotency).
+						idx := rng.IntN(len(handles))
+						h := handles[idx]
+						handles = append(handles[:idx], handles[idx+1:]...)
+						h.release()
+						if rng.IntN(2) == 0 {
+							h.release()
+						}
+						h.cancel()
+						synctest.Wait()
+
+					case op < 75:
+						// Cancel ctx to trigger async release, sometimes racing with explicit release.
+						idx := rng.IntN(len(handles))
+						h := handles[idx]
+						handles = append(handles[:idx], handles[idx+1:]...)
+						if rng.IntN(2) == 0 {
+							go h.release()
+						}
+						h.cancel()
+						synctest.Wait()
+						h.release()
+						synctest.Wait()
+
+					case op < 90:
+						// Mutate fingerprint and advance past poll interval.
+						nextFP := fmt.Sprintf("v%d-%d", seed, step)
+						snap.Store(nextFP)
+						time.Sleep(30 * time.Millisecond)
+						synctest.Wait()
+						for _, h := range handles {
+							select {
+							case c := <-h.ch:
+								if c.Fingerprint != nextFP {
+									t.Fatalf("seed=%d step=%d: subscriber got stale fp %q, want %q",
+										seed, step, c.Fingerprint, nextFP)
+								}
+							default:
+								t.Fatalf("seed=%d step=%d: active subscriber missed change %q",
+									seed, step, nextFP)
+							}
+						}
+
+					default:
+						// Drain all active subscribers to 0 so sharedWatcher tears down,
+						// then verify refcount and watcher are cleanly reset.
+						for _, h := range handles {
+							h.cancel()
+							h.release()
+						}
+						handles = nil
+						synctest.Wait()
+
+						sharedMu.Lock()
+						refs := sharedRefs
+						sw := sharedWatcher
+						sharedMu.Unlock()
+						if refs != 0 || sw != nil {
+							t.Fatalf("seed=%d step=%d: after releasing all subscribers, sharedRefs=%d sharedWatcher=%v, want 0/nil",
+								seed, step, refs, sw)
+						}
+					}
+				}
+
+				// Final teardown invariant: release all remaining handles and verify
+				// sharedRefs == 0 and sharedWatcher == nil.
+				for _, h := range handles {
+					h.cancel()
+					h.release()
+				}
+				synctest.Wait()
+
+				sharedMu.Lock()
+				refs := sharedRefs
+				sw := sharedWatcher
+				sharedMu.Unlock()
+				if refs != 0 || sw != nil {
+					t.Fatalf("seed=%d final: sharedRefs=%d sharedWatcher=%v, want 0/nil", seed, refs, sw)
+				}
+				if created.Load() == 0 {
+					t.Fatalf("seed=%d: expected sharedNew to be invoked at least once", seed)
+				}
+			})
+		})
+	}
+}
