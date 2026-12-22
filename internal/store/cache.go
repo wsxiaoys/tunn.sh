@@ -120,6 +120,16 @@ func (c *Cache) Lookup(key string) (LookupResult, bool, error) {
 	return res, ok, err
 }
 
+// LookupAuthoritative reads key directly from Redis, bypassing the RAM cache
+// without reading or warming it. The edge's close-time revocation audit must
+// not be answered from a cached room that can predate a revocation committed on
+// another edge (whose room.changed has not yet evicted this edge's cache). The
+// underlying Redis is authoritative here because the revoke commit lands in
+// Redis before the node reacts to it and closes the caller.
+func (c *Cache) LookupAuthoritative(key string) (LookupResult, bool, error) {
+	return c.Redis.Lookup(key)
+}
+
 // ApplyRoomChanged applies room.changed{id, rev, closed} from another edge:
 // a cached copy older than rev is evicted, as is a closed room; an older or
 // equal revision is ignored, so reordered events are harmless. The next

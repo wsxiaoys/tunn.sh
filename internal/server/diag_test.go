@@ -304,9 +304,6 @@ func TestCmdDiagMetricsAndCallerLifecycle(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("cmdDiag did not return after bye")
 	}
-	// A clean close leaves the still-admitted session unsettled until the next
-	// recheck confirms it was not a revocation and removes it.
-	s.callers.recheck(room)
 	if got := s.callers.Count(); got != 0 {
 		t.Fatalf("s.callers.Count() after bye = %d, want 0", got)
 	}

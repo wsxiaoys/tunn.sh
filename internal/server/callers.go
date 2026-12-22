@@ -26,9 +26,7 @@ type callerSession struct {
 	fingerprint  string // the caller's, for the log
 	close        func() // closes the caller's channel and the node stream
 
-	ended     atomic.Bool // set by the first end; the event path and the sweep may both reach it
-	unsettled atomic.Bool // stream closed while Lookup still admitted; next recheck settles it
-	remove    func()      // deregisters from callerSessions; set by add
+	ended atomic.Bool // set by the first end; the event path and the sweep may both reach it
 }
 
 // end closes the session granted in room, once: a second end (the event path
@@ -94,10 +92,7 @@ func (c *callerSessions) add(room string, s *callerSession) (remove func()) {
 	c.rooms[room][s.caller][s] = true
 	c.active.Add(1)
 	var once sync.Once
-	remove = func() {
-		if s.unsettled.Load() {
-			return // ended but the audit is unsettled: recheck removes it
-		}
+	return func() {
 		once.Do(func() {
 			c.active.Add(-1)
 			c.mu.Lock()
@@ -111,8 +106,6 @@ func (c *callerSessions) add(room string, s *callerSession) (remove func()) {
 			}
 		})
 	}
-	s.remove = remove
-	return remove
 }
 
 // sweep re-checks every session every interval until stop is called.
@@ -165,20 +158,7 @@ func (c *callerSessions) recheck(roomID string) {
 		}
 		for _, s := range sessions {
 			if !admits(res, ok, rooms[s], s.node) {
-				if s.unsettled.Load() {
-					s.log(rooms[s])
-					s.unsettled.Store(false)
-					if s.remove != nil {
-						s.remove()
-					}
-				} else {
-					s.end(rooms[s])
-				}
-			} else if s.unsettled.Load() {
-				s.unsettled.Store(false)
-				if s.remove != nil {
-					s.remove()
-				}
+				s.end(rooms[s])
 			}
 		}
 	}
@@ -187,28 +167,41 @@ func (c *callerSessions) recheck(roomID string) {
 	}
 }
 
+type authoritativeLookuper interface {
+	LookupAuthoritative(string) (store.LookupResult, bool, error)
+}
+
+// lookupAuthoritative reads key from the underlying authoritative store when
+// available, bypassing any edge RAM cache.
+func (c *callerSessions) lookupAuthoritative(key string) (store.LookupResult, bool, error) {
+	if auth, ok := c.st.(authoritativeLookuper); ok {
+		return auth.LookupAuthoritative(key)
+	}
+	return c.st.Lookup(key)
+}
+
 // closed is called when a session's own stream has closed, with the room it
 // was granted in. If the session already ended (the re-check, the sweep) this
-// is a no-op (the caller's deferred remove deregisters it). On a store outage
-// it logs nothing (and remove deregisters it). If the caller is no longer
-// admitted it records the revocation once (and remove deregisters it). If the
-// caller still appears admitted, the read may be a stale pre-revocation cache,
-// so it marks the session unsettled so the deferred remove is a no-op and the
-// next recheck settles it.
+// is a no-op. Otherwise the session ended without this edge ending it: that
+// happens when the node closed it first — the node enforces the caller keys
+// too, and its close tears the caller's splice down — so the re-check, which
+// sees only the registry, finds nothing to end and would log nothing. Record
+// the revocation here if the caller is no longer admitted, so a revoked
+// session is never silently lost from the edge's log. The read bypasses the
+// edge's RAM cache so it cannot be answered from a pre-revocation cached room
+// before room.changed evicts it. A session that ended for any other reason
+// (the caller disconnected, the node went away) leaves the caller admitted and
+// is not logged.
 func (c *callerSessions) closed(room string, s *callerSession) {
 	if s.ended.Load() {
 		return // the re-check or the sweep recorded it
 	}
-	res, ok, err := c.st.Lookup(s.caller)
+	res, ok, err := c.lookupAuthoritative(s.caller)
 	if err != nil {
 		return // an outage is no answer about the caller
 	}
 	if admits(res, ok, room, s.node) {
-		// The read may be a stale pre-revocation cache; leave the session
-		// registered so the next recheck settles whether it was revoked or
-		// a genuine disconnect.
-		s.unsettled.Store(true)
-		return
+		return // not a revocation
 	}
 	s.log(room)
 }
