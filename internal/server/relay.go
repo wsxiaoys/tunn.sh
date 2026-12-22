@@ -88,8 +88,8 @@ type ampRequest struct {
 	RoomID  string    `json:"room_id"`
 	Exit    bool      `json:"exit"`
 	Exclude []string  `json:"exclude,omitempty"`
-	Caller  ampCaller `json:"caller"`
-	Callee  ampCallee `json:"callee"`
+	From    ampCaller `json:"from"`
+	To      ampCallee `json:"to"`
 }
 
 type externalRelay struct {
@@ -241,12 +241,12 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 					RoomID:  t.Room(),
 					Exit:    req.Exit,
 					Exclude: exclude,
-					Caller: ampCaller{
+					From: ampCaller{
 						PublicIP:   anchors.Caller.PublicIP,
 						Region:     anchors.Caller.Region,
 						Candidates: anchors.Caller.Candidates,
 					},
-					Callee: ampCallee{
+					To: ampCallee{
 						Node:       nodeName,
 						PublicIP:   anchors.Callee.PublicIP,
 						Region:     anchors.Callee.Region,
@@ -418,36 +418,36 @@ func (s *Server) queryAmpRelaysTimeout(ctx context.Context, upstreamName string,
 
 	req, err := s.buildExecRequest(reqCtx, upstream.URL, ampPath, payload, "")
 	if err != nil {
-		slog.Debug("amp relays request build failed", "upstream", upstreamName, "room", payload.RoomID, "node", payload.Callee.Node, "err", err)
+		slog.Debug("amp relays request build failed", "upstream", upstreamName, "room", payload.RoomID, "node", payload.To.Node, "err", err)
 		return nil
 	}
 
 	resp, err := s.execClient.Do(req)
 	if err != nil {
-		slog.Debug("amp relays request failed", "upstream", upstreamName, "room", payload.RoomID, "node", payload.Callee.Node, "err", err)
+		slog.Debug("amp relays request failed", "upstream", upstreamName, "room", payload.RoomID, "node", payload.To.Node, "err", err)
 		return nil
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, externalRelayMaxBody))
-		slog.Debug("amp relays non-200 response", "upstream", upstreamName, "room", payload.RoomID, "node", payload.Callee.Node, "status", resp.StatusCode)
+		slog.Debug("amp relays non-200 response", "upstream", upstreamName, "room", payload.RoomID, "node", payload.To.Node, "status", resp.StatusCode)
 		return nil
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, externalRelayMaxBody+1))
 	if err != nil {
-		slog.Debug("amp relays body read failed", "upstream", upstreamName, "room", payload.RoomID, "node", payload.Callee.Node, "err", err)
+		slog.Debug("amp relays body read failed", "upstream", upstreamName, "room", payload.RoomID, "node", payload.To.Node, "err", err)
 		return nil
 	}
 	if len(body) > externalRelayMaxBody {
-		slog.Debug("amp relays body exceeded limit", "upstream", upstreamName, "room", payload.RoomID, "node", payload.Callee.Node)
+		slog.Debug("amp relays body exceeded limit", "upstream", upstreamName, "room", payload.RoomID, "node", payload.To.Node)
 		return nil
 	}
 
 	var parsed ampResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		slog.Debug("amp relays malformed json", "upstream", upstreamName, "room", payload.RoomID, "node", payload.Callee.Node, "err", err)
+		slog.Debug("amp relays malformed json", "upstream", upstreamName, "room", payload.RoomID, "node", payload.To.Node, "err", err)
 		return nil
 	}
 
