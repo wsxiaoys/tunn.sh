@@ -580,3 +580,46 @@ func TestCacheResyncEvictsTombstonedRoom(t *testing.T) {
 		t.Fatalf("B Lookup(tombstoned) = (%v, %v), want (false, nil)", ok, err)
 	}
 }
+
+// LookupAuthoritative reads through to Redis and sees a revocation committed on
+// another edge even when the local RAM cache still serves the pre-revocation
+// room, and does not warm or alter the RAM cache.
+func TestCacheLookupAuthoritativeBypassesStaleCache(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	a, b := newCacheEdge(t, mr, "a"), newCacheEdge(t, mr, "b")
+	admin, box := newKey(t), newKey(t)
+
+	room, err := a.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AddNode(room.ID, box, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	b.deliver(t)
+	if _, ok, err := b.Lookup(box); !ok || err != nil {
+		t.Fatalf("B initial Lookup(box) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if b.cached(room.ID) != 2 {
+		t.Fatalf("B cached rev = %d, want 2", b.cached(room.ID))
+	}
+
+	// Revoke on A without delivering the room.changed event to B.
+	if _, err := a.RemoveNode(room.ID, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := b.Lookup(box); !ok || err != nil {
+		t.Fatalf("B stale Lookup(box) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if _, ok, err := b.LookupAuthoritative(box); ok || err != nil {
+		t.Fatalf("B LookupAuthoritative(box) = (%v, %v), want (false, nil)", ok, err)
+	}
+	// Cache remains untouched at rev 2 until the event is delivered.
+	if b.cached(room.ID) != 2 {
+		t.Fatalf("B cached rev after LookupAuthoritative = %d, want 2", b.cached(room.ID))
+	}
+	if _, ok, err := b.Lookup(box); !ok || err != nil {
+		t.Fatalf("B Lookup(box) after LookupAuthoritative = (%v, %v), want (true, nil)", ok, err)
+	}
+}

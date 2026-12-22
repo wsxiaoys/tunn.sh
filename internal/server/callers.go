@@ -167,6 +167,19 @@ func (c *callerSessions) recheck(roomID string) {
 	}
 }
 
+type authoritativeLookuper interface {
+	LookupAuthoritative(string) (store.LookupResult, bool, error)
+}
+
+// lookupAuthoritative reads key from the underlying authoritative store when
+// available, bypassing any edge RAM cache.
+func (c *callerSessions) lookupAuthoritative(key string) (store.LookupResult, bool, error) {
+	if auth, ok := c.st.(authoritativeLookuper); ok {
+		return auth.LookupAuthoritative(key)
+	}
+	return c.st.Lookup(key)
+}
+
 // closed is called when a session's own stream has closed, with the room it
 // was granted in. If the session already ended (the re-check, the sweep) this
 // is a no-op. Otherwise the session ended without this edge ending it: that
@@ -174,14 +187,16 @@ func (c *callerSessions) recheck(roomID string) {
 // too, and its close tears the caller's splice down — so the re-check, which
 // sees only the registry, finds nothing to end and would log nothing. Record
 // the revocation here if the caller is no longer admitted, so a revoked
-// session is never silently lost from the edge's log. A session that ended for
-// any other reason (the caller disconnected, the node went away) leaves the
-// caller admitted and is not logged.
+// session is never silently lost from the edge's log. The read bypasses the
+// edge's RAM cache so it cannot be answered from a pre-revocation cached room
+// before room.changed evicts it. A session that ended for any other reason
+// (the caller disconnected, the node went away) leaves the caller admitted and
+// is not logged.
 func (c *callerSessions) closed(room string, s *callerSession) {
 	if s.ended.Load() {
 		return // the re-check or the sweep recorded it
 	}
-	res, ok, err := c.st.Lookup(s.caller)
+	res, ok, err := c.lookupAuthoritative(s.caller)
 	if err != nil {
 		return // an outage is no answer about the caller
 	}

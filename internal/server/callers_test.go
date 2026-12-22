@@ -110,6 +110,10 @@ func (unavailableStore) Lookup(string) (store.LookupResult, bool, error) {
 	return store.LookupResult{}, false, fmt.Errorf("%w: redis down", store.ErrUnavailable)
 }
 
+func (unavailableStore) LookupAuthoritative(string) (store.LookupResult, bool, error) {
+	return store.LookupResult{}, false, fmt.Errorf("%w: redis down", store.ErrUnavailable)
+}
+
 // A re-check that cannot read the store closes nothing: an outage is no
 // answer about the caller.
 func TestCallerSessionsRecheckKeepsSessionsOnOutage(t *testing.T) {
@@ -313,10 +317,95 @@ func TestCallerSessionsClosedRecordsMissedRevocation(t *testing.T) {
 	}
 }
 
+// staleCacheStore models an edge's store.Cache whose RAM cache serves a
+// pre-revocation LookupResult, while LookupAuthoritative reads through to the
+// underlying authoritative store.
+type staleCacheStore struct {
+	store.Store
+	stale store.LookupResult
+}
+
+func (s *staleCacheStore) Lookup(string) (store.LookupResult, bool, error) {
+	return s.stale, true, nil
+}
+
+func (s *staleCacheStore) LookupAuthoritative(key string) (store.LookupResult, bool, error) {
+	return s.Store.Lookup(key)
+}
+
+// When the edge's RAM cache still serves a pre-revocation room, closed()
+// settles the audit from an authoritative read immediately so remove()
+// deregisters the session and a stale sweep recheck cannot lose or double-log.
+func TestCallerSessionsClosedReadsAuthoritativeRoom(t *testing.T) {
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, gpu, peer := testKey(t), testKey(t), testKey(t)
+	room, err := st.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
+		if _, err := st.AddNode(room.ID, key, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	preRevoke, ok, err := st.Lookup(peer)
+	if err != nil || !ok {
+		t.Fatalf("pre-revocation Lookup: ok=%v err=%v", ok, err)
+	}
+	if _, err := st.RemoveNode(room.ID, "peer"); err != nil {
+		t.Fatal(err)
+	}
+
+	c := newCallerSessions(&staleCacheStore{Store: st, stale: preRevoke})
+	res, ok, err := c.st.Lookup(peer)
+	if err != nil || !admits(res, ok, room.ID, gpu) {
+		t.Fatalf("stale Lookup sanity check: ok=%v err=%v admits=%v", ok, err, admits(res, ok, room.ID, gpu))
+	}
+
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }), nil)))
+	defer slog.SetDefault(prev)
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Count(buf.String(), `msg="ssh -J caller revoked" fp=SHA256:peer room=`+room.ID)
+	}
+
+	closed := &atomic.Bool{}
+	sess := &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() { closed.Store(true) }}
+	remove := c.add(room.ID, sess)
+	c.closed(room.ID, sess)
+	remove()
+
+	if n := count(); n != 1 {
+		t.Fatalf("after closed + remove: logged %d times; want 1", n)
+	}
+	if closed.Load() {
+		t.Fatal("closed() called s.close() on an already-closed session")
+	}
+	if c.Count() != 0 {
+		t.Fatalf("after remove: active count = %d; want 0", c.Count())
+	}
+
+	c.recheck("")
+	c.recheck(room.ID)
+	if n := count(); n != 1 {
+		t.Fatalf("after rechecks: logged %d times; want 1", n)
+	}
+	if c.Count() != 0 {
+		t.Fatalf("after rechecks: active count = %d; want 0", c.Count())
+	}
+}
+
 // A session whose caller is still admitted ended for some other reason (the
-// caller disconnected): the close path leaves it alone.
+// caller disconnected): the close path leaves it alone, and a later revocation
+// does not log a false positive for the already-finished session.
 func TestCallerSessionsClosedIgnoresNonRevocation(t *testing.T) {
-	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -332,12 +421,65 @@ func TestCallerSessionsClosedIgnoresNonRevocation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }), nil)))
+	defer slog.SetDefault(prev)
+
 	closed := &atomic.Bool{}
 	sess := &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() { closed.Store(true) }}
-	c.add(room.ID, sess)
+	remove := c.add(room.ID, sess)
 	c.closed(room.ID, sess)
+	remove()
 	if closed.Load() {
 		t.Fatal("a session whose caller is still admitted was closed")
+	}
+	if c.Count() != 0 {
+		t.Fatalf("after remove: active count = %d; want 0", c.Count())
+	}
+
+	if _, err := st.RemoveNode(room.ID, "peer"); err != nil {
+		t.Fatal(err)
+	}
+	c.recheck(room.ID)
+	if c.Count() != 0 {
+		t.Fatalf("after recheck: active count = %d; want 0", c.Count())
+	}
+	mu.Lock()
+	logged := strings.Count(buf.String(), `msg="ssh -J caller revoked"`)
+	mu.Unlock()
+	if logged != 0 {
+		t.Fatalf("logged %d revocation(s) for already-finished session; want 0", logged)
+	}
+}
+
+// A store outage during closed() logs nothing (an outage is no answer about
+// the caller).
+func TestCallerSessionsClosedLogsNothingOnOutage(t *testing.T) {
+	c := newCallerSessions(unavailableStore{})
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }), nil)))
+	defer slog.SetDefault(prev)
+
+	closed := &atomic.Bool{}
+	sess := &callerSession{caller: testKey(t), node: testKey(t), fingerprint: "SHA256:peer", close: func() { closed.Store(true) }}
+	remove := c.add("room", sess)
+	c.closed("room", sess)
+	remove()
+	if closed.Load() {
+		t.Fatal("closed() called s.close() during a store outage")
+	}
+	if c.Count() != 0 {
+		t.Fatalf("after remove: active count = %d; want 0", c.Count())
+	}
+	mu.Lock()
+	logged := strings.Count(buf.String(), `msg="ssh -J caller revoked"`)
+	mu.Unlock()
+	if logged != 0 {
+		t.Fatalf("logged %d revocation(s) during store outage; want 0", logged)
 	}
 }
 
