@@ -14,19 +14,12 @@ import 'package:tunn_app/features/browser/presentation/exit_network_state.dart'
     as net_state;
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
-class _ReconcileWaiter {
-  _ReconcileWaiter(this.version);
-
-  final int version;
-  final Completer<String?> completer = Completer<String?>();
-}
-
 /// Coordinates exit-node selection, SOCKS5 proxy synchronization, Host-rewrite
 /// propagation, and OS-level System VPN (TUN) transitions on behalf of
 /// [BrowserWorkspaceController].
 ///
-/// Driven by an explicit Intent / Observed model (`NetworkIntent` &
-/// `NetworkObserved`) and a single-flight serialized reconciliation loop backed
+/// Driven by an explicit Intent / Observed model ([NetworkIntent] &
+/// [NetworkObserved]) and a single-flight serialized reconciliation loop backed
 /// by the pure [planNextNetworkAction] planner.
 class ExitNetworkCoordinator {
   ExitNetworkCoordinator({
@@ -62,15 +55,12 @@ class ExitNetworkCoordinator {
 
   StreamSubscription<SystemVpnSnapshot>? _vpnSubscription;
   bool _reconciling = false;
-  bool _reconcileDirty = false;
-  bool _forceVpnExit = false;
-  bool _forceSocksExit = false;
-  bool _forceStopVpn = false;
   int _intentVersion = 0;
   String? _lastClearedExitHostKey;
   BrowserSocksProxy? _overrideSocksProxy;
   Completer<void>? _socksPreemptCompleter;
-  final List<_ReconcileWaiter> _waiters = <_ReconcileWaiter>[];
+  Completer<String?>? _activeWaiter;
+  int _activeWaiterVersion = 0;
   bool _disposed = false;
 
   NetworkIntent get _intent => proxyState.intent;
@@ -88,20 +78,12 @@ class ExitNetworkCoordinator {
     required String exitRoute,
     required bool vpnModeEnabled,
   }) {
-    if (_disposed) {
-      return;
-    }
+    if (_disposed) return;
     final normalizedRoute = BrowserProxyState.normalizeExitRoute(exitRoute);
     final bool nextVpnEnabled;
     if (_systemVpn != null && _observed.vpnHydrated) {
-      if (_observed.isVpnRunning) {
-        nextVpnEnabled = true;
-      } else {
-        nextVpnEnabled = false;
-        if (vpnModeEnabled && _storage != null) {
-          unawaited(_storage.saveVpnModeEnabled(false));
-        }
-      }
+      nextVpnEnabled = _observed.isVpnRunning;
+      if (!nextVpnEnabled && vpnModeEnabled) _persistVpnEnabled(false);
     } else {
       nextVpnEnabled = vpnModeEnabled;
     }
@@ -119,9 +101,7 @@ class ExitNetworkCoordinator {
   /// rotated/emptied (matching Go's `socks.Server.UpdateNodes` and
   /// `tunsession.UpdateNodes`, which keep TUN active in Direct mode).
   void onNodesUpdated(List<RoomNode> nodes) {
-    if (_disposed) {
-      return;
-    }
+    if (_disposed) return;
     if (_intent.vpnEnabled && _systemVpn != null && _observed.isVpnRunning) {
       final wireNodes = <Map<String, String>>[
         for (final node in nodes)
@@ -130,9 +110,8 @@ class ExitNetworkCoordinator {
       unawaited(_systemVpn.updateNodes(wireNodes).catchError((_) {}));
     }
     final selected = _intent.exitNode;
-    if (selected == null) {
-      return;
-    }
+    if (selected == null) return;
+
     final lower = selected.toLowerCase();
     RoomNode? match;
     for (final node in nodes) {
@@ -174,12 +153,8 @@ class ExitNetworkCoordinator {
 
   /// Updates the System VPN mode flag synchronously (used by UI-only tests).
   void setVpnModeEnabled(bool enabled) {
-    if (!proxyState.setVpnModeEnabled(enabled)) {
-      return;
-    }
-    final storage = _storage;
-    if (storage != null) {
-      unawaited(storage.saveVpnModeEnabled(enabled));
+    if (proxyState.setVpnModeEnabled(enabled)) {
+      _persistVpnEnabled(enabled);
     }
   }
 
@@ -187,63 +162,36 @@ class ExitNetworkCoordinator {
   /// needed, switching active exit routing between SOCKS and System VPN, and
   /// persisting the preference.
   Future<String?> toggleVpnMode(bool enabled) async {
-    if (_disposed) {
-      return null;
-    }
-    final storage = _storage;
-    if (!enabled) {
-      final version = _advanceIntentVersion();
-      proxyState.updateState(
-        intent: _intent.copyWith(vpnEnabled: false),
-        observed: _observed.copyWith(
-          vpnPermissionDenied: false,
-          vpnLastError: null,
-        ),
-        vpnBusy: _systemVpn != null,
-      );
-      if (storage != null) {
-        unawaited(storage.saveVpnModeEnabled(false));
-      }
-      if (_systemVpn == null) {
-        _restoreSocksProxyOnTabs();
-      }
-      return _reconcileForVersion(version);
-    }
-
+    if (_disposed) return null;
+    final nextObserved = _observed.copyWith(
+      vpnPermissionDenied: false,
+      vpnLastError: null,
+    );
     if (_systemVpn == null) {
       proxyState.updateState(
-        intent: _intent.copyWith(vpnEnabled: true),
-        observed: _observed.copyWith(
-          vpnPermissionDenied: false,
-          vpnLastError: null,
-        ),
+        intent: _intent.copyWith(vpnEnabled: enabled),
+        observed: nextObserved,
       );
-      if (storage != null) {
-        unawaited(storage.saveVpnModeEnabled(true));
-      }
+      _persistVpnEnabled(enabled);
+      if (!enabled) _restoreSocksProxyOnTabs();
       return null;
     }
 
     final version = _advanceIntentVersion();
     proxyState.updateState(
-      intent: _intent.copyWith(vpnEnabled: true),
-      observed: _observed.copyWith(
-        vpnPermissionDenied: false,
-        vpnLastError: null,
-      ),
+      intent: _intent.copyWith(vpnEnabled: enabled),
+      observed: nextObserved,
       vpnBusy: true,
     );
-    if (_observed.vpnProfileInstalled && storage != null) {
-      unawaited(storage.saveVpnModeEnabled(true));
+    if (!enabled || _observed.vpnProfileInstalled) {
+      _persistVpnEnabled(enabled);
     }
     return _reconcileForVersion(version);
   }
 
   /// Stops any active System VPN tunnel (e.g. on room disconnect or re-enroll).
   Future<void> stopSystemVpn() async {
-    if (_disposed) {
-      return;
-    }
+    if (_disposed) return;
     final version = _advanceIntentVersion();
     proxyState.updateState(
       intent: _intent.copyWith(
@@ -251,21 +199,10 @@ class ExitNetworkCoordinator {
         exitNode: null,
         selectedExitHostKey: null,
       ),
-      observed: _observed.copyWith(
-        vpnStatus: SystemVpnStatus.disconnected,
-        vpnActiveExit: null,
-        vpnExitStatus: BrowserExitStatus.off,
-        vpnRoutePolicy: '',
-        vpnLastError: null,
-        rewriteHostsSyncedForVpn: false,
-      ),
+      observed: _observed.copyWith(vpnLastError: null),
     );
-    final storage = _storage;
-    if (storage != null) {
-      unawaited(storage.saveVpnModeEnabled(false));
-    }
-    if (_systemVpn != null) {
-      _forceStopVpn = true;
+    _persistVpnEnabled(false);
+    if (_systemVpn != null && (_observed.isVpnRunning || _reconciling)) {
       await _reconcileForVersion(version);
     } else {
       _restoreSocksProxyOnTabs();
@@ -276,31 +213,23 @@ class ExitNetworkCoordinator {
   /// and/or active System VPN, and persists it to storage.
   void setExitRoute(String route) {
     final normalized = BrowserProxyState.normalizeExitRoute(route);
-    if (!proxyState.setExitRoute(normalized)) {
-      return;
-    }
+    if (!proxyState.setExitRoute(normalized)) return;
     syncExitRouteToProxy();
     if (_intent.vpnEnabled && _systemVpn != null && _observed.isVpnRunning) {
       unawaited(_scheduleReconcile());
     }
     final storage = _storage;
-    if (storage != null) {
-      unawaited(storage.saveExitRoute(normalized));
-    }
+    if (storage != null) unawaited(storage.saveExitRoute(normalized));
   }
 
   /// Selects an exit node by [nodeName], or clears the exit node when
   /// [nodeName] is null or empty.
   Future<String?> selectExitNode(String? nodeName) async {
-    if (_disposed) {
-      return null;
-    }
+    if (_disposed) return null;
     final nextName = normalizeExitNode(nodeName);
-    final prevName = _intent.exitNode;
-    final prevStatus = proxyState.exitStatus;
+    final usingVpn = _intent.vpnEnabled && _systemVpn != null;
 
-    // Headless / UI-only mode: no VPN and no SOCKS proxy wired.
-    if (_systemVpn == null && _socksProxy == null) {
+    if (!usingVpn && _socksProxy == null) {
       proxyState.updateState(
         intent: _intent.copyWith(
           exitNode: nextName,
@@ -310,71 +239,44 @@ class ExitNetworkCoordinator {
       return null;
     }
 
-    if (_intent.vpnEnabled && _systemVpn != null) {
-      if (nextName == null &&
-          prevName == null &&
-          prevStatus == BrowserExitStatus.off &&
-          _observed.isVpnRunning) {
-        return null;
+    var nextObserved = usingVpn
+        ? _observed.copyWith(vpnLastError: null)
+        : _observed;
+    if (nextName != null && proxyState.exitStatus == BrowserExitStatus.udpBlocked) {
+      if (usingVpn && sameExitNode(nextName, _observed.vpnActiveExit)) {
+        nextObserved = nextObserved.copyWith(
+          vpnActiveExit: null,
+          vpnExitStatus: BrowserExitStatus.off,
+        );
+      } else if (!usingVpn &&
+          sameExitNode(nextName, _observed.socksActiveExit)) {
+        nextObserved = nextObserved.copyWith(
+          socksActiveExit: null,
+          socksExitStatus: BrowserExitStatus.off,
+        );
       }
-      if (nextName != null &&
-          sameExitNode(nextName, prevName) &&
-          prevStatus != BrowserExitStatus.off &&
-          prevStatus != BrowserExitStatus.udpBlocked &&
-          _observed.isVpnRunning) {
-        return null;
-      }
-      if (nextName == null) {
-        _lastClearedExitHostKey = _intent.selectedExitHostKey;
-      }
-      final version = _advanceIntentVersion();
-      if (nextName != null &&
-          sameExitNode(nextName, _observed.vpnActiveExit) &&
-          prevStatus == BrowserExitStatus.udpBlocked) {
-        _forceVpnExit = true;
-      }
-      proxyState.updateState(
-        intent: _intent.copyWith(
-          exitNode: nextName,
-          selectedExitHostKey: _lookupHostKey(nextName),
-        ),
-        observed: _observed.copyWith(vpnLastError: null),
-      );
-      return _reconcileForVersion(version);
     }
 
-    // SOCKS5 mode (or VPN disabled).
-    final proxy = _socksProxy;
-    if (proxy == null) {
-      proxyState.updateState(
-        intent: _intent.copyWith(
-          exitNode: nextName,
-          selectedExitHostKey: _lookupHostKey(nextName),
-        ),
-      );
-      return null;
-    }
-
-    if (sameExitNode(nextName, prevName) &&
-        ((nextName == null && prevStatus == BrowserExitStatus.off) ||
-            (nextName != null &&
-                prevStatus != BrowserExitStatus.off &&
-                prevStatus != BrowserExitStatus.udpBlocked))) {
-      return null;
-    }
-
-    final version = _advanceIntentVersion();
-    if (nextName != null &&
-        sameExitNode(nextName, _observed.socksActiveExit) &&
-        prevStatus == BrowserExitStatus.udpBlocked) {
-      _forceSocksExit = true;
-    }
-    proxyState.updateState(
-      intent: _intent.copyWith(
-        exitNode: nextName,
-        selectedExitHostKey: _lookupHostKey(nextName),
-      ),
+    final nextIntent = _intent.copyWith(
+      exitNode: nextName,
+      selectedExitHostKey: _lookupHostKey(nextName),
     );
+    final planned = planNextNetworkAction(
+      intent: nextIntent,
+      observed: nextObserved,
+      hasSystemVpn: _systemVpn != null,
+      hasSocksProxy: _socksProxy != null,
+      isSocksRunning: _socksProxy != null && _socksProxy.isRunning,
+    );
+    if (nextIntent == _intent &&
+        nextObserved == _observed &&
+        planned is NetworkNoopAction) {
+      return null;
+    }
+
+    if (nextName == null) _lastClearedExitHostKey = _intent.selectedExitHostKey;
+    final version = _advanceIntentVersion();
+    proxyState.updateState(intent: nextIntent, observed: nextObserved);
     return _reconcileForVersion(version);
   }
 
@@ -384,9 +286,7 @@ class ExitNetworkCoordinator {
   Future<void> ensureProxy() async {
     final wasReady = proxyState.status == BrowserProxyStatus.ready;
     await proxyState.ensureProxy();
-    if (_disposed) {
-      return;
-    }
+    if (_disposed) return;
     _syncProxySettings();
     if (!wasReady &&
         !_reconciling &&
@@ -399,17 +299,13 @@ class ExitNetworkCoordinator {
   /// Pushes the effective Host-rewrite origin list to the running SOCKS5 proxy
   /// and active System VPN.
   void syncRewriteHostsToProxy() {
-    if (_disposed) {
-      return;
-    }
+    if (_disposed) return;
     final origins = tabState.effectiveRewriteHostOrigins;
     final proxy = _socksProxy;
     if (proxy != null && proxy.isRunning) {
       try {
         proxy.setRewriteHosts(origins);
-      } catch (_) {
-        // Best-effort sync; the next proxy start or toggle retries.
-      }
+      } catch (_) {}
     }
     if (_systemVpn != null) {
       proxyState.updateState(
@@ -419,7 +315,6 @@ class ExitNetworkCoordinator {
         if (_observed.isVpnConnected && !_reconciling) {
           unawaited(_scheduleReconcile());
         } else if (!_observed.isVpnConnected) {
-          // Best-effort push while connecting; will also sync once connected.
           unawaited(_systemVpn.setRewriteHosts(origins).catchError((_) {}));
         }
       }
@@ -429,29 +324,20 @@ class ExitNetworkCoordinator {
   /// Pushes the active exit routing policy to the running SOCKS5 proxy.
   void syncExitRouteToProxy() {
     final proxy = _socksProxy;
-    if (_disposed || proxy == null || !proxy.isRunning) {
-      return;
-    }
+    if (_disposed || proxy == null || !proxy.isRunning) return;
     try {
       proxy.setExitRoute(_intent.exitRoute);
-    } catch (_) {
-      // Best-effort sync; the next proxy start or policy change retries.
-    }
+    } catch (_) {}
   }
 
   void _syncProxySettings() {
     syncRewriteHostsToProxy();
-    if (_intent.exitRoute.isNotEmpty) {
-      syncExitRouteToProxy();
-    }
+    if (_intent.exitRoute.isNotEmpty) syncExitRouteToProxy();
   }
 
   /// Clears any selected exit node and its cached host key back to Off.
   void clearExitSelection() {
-    if (_disposed) {
-      return;
-    }
-    _evictSelectedExitNode();
+    if (!_disposed) _evictSelectedExitNode();
   }
 
   /// Re-applies the currently selected exit node to the running SOCKS5 proxy
@@ -459,16 +345,10 @@ class ExitNetworkCoordinator {
   /// fails.
   Future<String?> syncExitNodeToProxy({BrowserSocksProxy? socksProxy}) async {
     final proxy = socksProxy ?? _socksProxy;
-    if (_disposed || proxy == null || !proxy.isRunning) {
-      return null;
-    }
-    final selected = _intent.exitNode;
-    if (selected == null) {
-      return null;
-    }
+    if (_disposed || proxy == null || !proxy.isRunning) return null;
+    if (_intent.exitNode == null) return null;
     final version = _advanceIntentVersion();
     _overrideSocksProxy = socksProxy;
-    _forceSocksExit = true;
     proxyState.updateState(
       observed: _observed.copyWith(
         socksActiveExit: null,
@@ -479,79 +359,40 @@ class ExitNetworkCoordinator {
   }
 
   String? _lookupHostKey(String? name) {
-    if (name == null) {
-      return null;
-    }
+    if (name == null) return null;
     final lower = name.toLowerCase();
     for (final node in libraryState.nodes) {
-      if (node.name.toLowerCase() == lower) {
-        return node.hostKey;
-      }
+      if (node.name.toLowerCase() == lower) return node.hostKey;
     }
     return null;
   }
 
   int _advanceIntentVersion() {
     _intentVersion += 1;
-    _reconcileDirty = true;
-    // Supersede older waiters immediately so stale errors never surface and
-    // superseded callers never deadlock waiting on newer transitions.
-    _completeWaitersBefore(_intentVersion, null);
+    _completeActiveWaiter(null);
     final preempt = _socksPreemptCompleter;
-    if (preempt != null && !preempt.isCompleted) {
-      preempt.complete();
-    }
+    if (preempt != null && !preempt.isCompleted) preempt.complete();
     return _intentVersion;
   }
 
   Future<String?> _reconcileForVersion(int version) {
-    final waiter = _ReconcileWaiter(version);
-    _waiters.add(waiter);
+    final completer = Completer<String?>();
+    _activeWaiter = completer;
+    _activeWaiterVersion = version;
     unawaited(_scheduleReconcile());
-    return waiter.completer.future;
+    return completer.future;
   }
 
-  void _completeWaitersBefore(int version, String? error) {
-    _waiters.removeWhere((waiter) {
-      if (waiter.version < version) {
-        if (!waiter.completer.isCompleted) {
-          waiter.completer.complete(error);
-        }
-        return true;
-      }
-      return false;
-    });
-  }
-
-  void _completeWaitersUpTo(int version, String? error) {
-    _waiters.removeWhere((waiter) {
-      if (waiter.version <= version) {
-        if (!waiter.completer.isCompleted) {
-          waiter.completer.complete(error);
-        }
-        return true;
-      }
-      return false;
-    });
-  }
-
-  void _completeAllWaiters(String? error) {
-    for (final waiter in _waiters) {
-      if (!waiter.completer.isCompleted) {
-        waiter.completer.complete(error);
-      }
-    }
-    _waiters.clear();
+  void _completeActiveWaiter(String? error, {int? maxVersion}) {
+    final waiter = _activeWaiter;
+    if (waiter == null) return;
+    if (maxVersion != null && _activeWaiterVersion > maxVersion) return;
+    _activeWaiter = null;
+    if (!waiter.isCompleted) waiter.complete(error);
   }
 
   Future<void> _scheduleReconcile() async {
-    if (_disposed) {
-      return;
-    }
-    if (_reconciling) {
-      _reconcileDirty = true;
-      return;
-    }
+    if (_disposed || _reconciling) return;
     await _reconcileLoop();
   }
 
@@ -559,53 +400,32 @@ class ExitNetworkCoordinator {
     _reconciling = true;
     try {
       while (!_disposed) {
-        _reconcileDirty = false;
         final version = _intentVersion;
         final socksProxy = _overrideSocksProxy ?? _socksProxy;
-        final forceStop = _forceStopVpn;
-        final forceVpnExit = _forceVpnExit;
-        final forceSocksExit = _forceSocksExit;
-        _forceStopVpn = false;
-        _forceVpnExit = false;
-        _forceSocksExit = false;
-
-        final action = forceStop && _systemVpn != null
-            ? const StopSystemVpnAction()
-            : planNextNetworkAction(
-                intent: _intent,
-                observed: _observed,
-                hasSystemVpn: _systemVpn != null,
-                hasSocksProxy: socksProxy != null,
-                isSocksRunning: socksProxy != null && socksProxy.isRunning,
-                forceVpnExit: forceVpnExit,
-                forceSocksExit: forceSocksExit,
-              );
-
+        final action = planNextNetworkAction(
+          intent: _intent,
+          observed: _observed,
+          hasSystemVpn: _systemVpn != null,
+          hasSocksProxy: socksProxy != null,
+          isSocksRunning: socksProxy != null && socksProxy.isRunning,
+        );
         if (action is NetworkNoopAction) {
-          if (!_reconcileDirty && _intentVersion == version) {
-            _completeWaitersUpTo(version, null);
-            break;
-          }
-          continue;
+          _completeActiveWaiter(null, maxVersion: version);
+          break;
         }
-
         final err = await _executeAction(
           action,
           version: version,
           socksProxy: socksProxy,
         );
-        if (_disposed) {
-          _completeAllWaiters(null);
-          return;
-        }
+        if (_disposed) return;
         if (err != null) {
-          if (_intentVersion == version) {
-            _completeWaitersUpTo(version, err);
-          } else {
-            _completeWaitersUpTo(version, null);
-          }
+          _completeActiveWaiter(
+            _intentVersion == version ? err : null,
+            maxVersion: version,
+          );
         } else if (_intentVersion != version) {
-          _completeWaitersUpTo(version, null);
+          _completeActiveWaiter(null, maxVersion: version);
         }
       }
     } finally {
@@ -614,7 +434,7 @@ class ExitNetworkCoordinator {
       if (!_disposed) {
         proxyState.updateState(vpnBusy: false, vpnStarting: false);
       }
-      _completeAllWaiters(null);
+      _completeActiveWaiter(null);
     }
   }
 
@@ -622,57 +442,39 @@ class ExitNetworkCoordinator {
     NetworkReconcileAction action, {
     required int version,
     required BrowserSocksProxy? socksProxy,
-  }) async {
-    switch (action) {
-      case NetworkNoopAction():
-        return null;
-      case InstallVpnProfileAction():
-        return _executeInstallVpnProfile(version);
-      case StartSystemVpnAction():
-        return _executeStartSystemVpn(action, version, socksProxy);
-      case StopSystemVpnAction():
-        return _executeStopSystemVpn();
-      case SetVpnExitAction():
-        return _executeSetVpnExit(action, version);
-      case SetVpnRoutePolicyAction():
-        return _executeSetVpnRoutePolicy(action);
-      case SyncVpnRewriteHostsAction():
-        return _executeSyncVpnRewriteHosts();
-      case EnsureSocksProxyAction():
-        return _executeEnsureSocksProxy(version, socksProxy);
-      case SetSocksExitAction():
-        return _executeSetSocksExit(action, version, socksProxy!);
-    }
-  }
+  }) => switch (action) {
+    NetworkNoopAction() => Future<String?>.value(),
+    InstallVpnProfileAction() => _executeInstallVpnProfile(version),
+    StartSystemVpnAction() => _executeStartSystemVpn(action, version, socksProxy),
+    StopSystemVpnAction() => _executeStopSystemVpn(),
+    SetVpnExitAction() => _executeSetVpnExit(action, version),
+    SetVpnRoutePolicyAction() => _executeSetVpnRoutePolicy(action),
+    SyncVpnRewriteHostsAction() => _executeSyncVpnRewriteHosts(),
+    EnsureSocksProxyAction() => _executeEnsureSocksProxy(version, socksProxy),
+    SetSocksExitAction() => _executeSetSocksExit(action, version, socksProxy!),
+  };
 
   Future<String?> _executeInstallVpnProfile(int version) async {
-    final vpn = _systemVpn!;
     proxyState.updateState(vpnBusy: true);
     try {
-      final result = await vpn.installProfile();
-      if (_disposed) {
-        return null;
-      }
+      final result = await _systemVpn!.installProfile();
+      if (_disposed) return null;
       if (result == SystemVpnInstallResult.denied) {
         proxyState.updateState(
           intent: _intent.copyWith(vpnEnabled: false),
           observed: _observed.copyWith(vpnPermissionDenied: true),
         );
-        if (_storage != null) {
-          unawaited(_storage.saveVpnModeEnabled(false));
-        }
+        _persistVpnEnabled(false);
         return null;
       }
       if (result == SystemVpnInstallResult.unavailable) {
-        const unavailableMsg = 'System VPN is not available on this device.';
+        const msg = 'System VPN is not available on this device.';
         proxyState.updateState(
           intent: _intent.copyWith(vpnEnabled: false),
-          observed: _observed.copyWith(vpnLastError: unavailableMsg),
+          observed: _observed.copyWith(vpnLastError: msg),
         );
-        if (_storage != null) {
-          unawaited(_storage.saveVpnModeEnabled(false));
-        }
-        return unavailableMsg;
+        _persistVpnEnabled(false);
+        return msg;
       }
       proxyState.updateState(
         observed: _observed.copyWith(
@@ -680,23 +482,17 @@ class ExitNetworkCoordinator {
           vpnPermissionDenied: false,
         ),
       );
-      if (_intent.vpnEnabled && _storage != null) {
-        unawaited(_storage.saveVpnModeEnabled(true));
-      }
+      if (_intent.vpnEnabled) _persistVpnEnabled(true);
       return null;
     } catch (error) {
-      if (_disposed) {
-        return null;
-      }
+      if (_disposed) return null;
       final errMsg = _formatError(error);
       if (_intentVersion == version) {
         proxyState.updateState(
           intent: _intent.copyWith(vpnEnabled: false),
           observed: _observed.copyWith(vpnLastError: errMsg),
         );
-        if (_storage != null) {
-          unawaited(_storage.saveVpnModeEnabled(false));
-        }
+        _persistVpnEnabled(false);
       }
       return errMsg;
     }
@@ -707,7 +503,6 @@ class ExitNetworkCoordinator {
     int version,
     BrowserSocksProxy? socksProxy,
   ) async {
-    final vpn = _systemVpn!;
     final targetNode = normalizeExitNode(action.exitNode);
     final startRoutePolicy = _intent.exitRoute;
 
@@ -719,21 +514,15 @@ class ExitNetworkCoordinator {
     if (action.clearSocksExit && socksProxy != null && socksProxy.isRunning) {
       try {
         await socksProxy.setExitAsync('');
-      } catch (_) {
-        // Best-effort clear of SOCKS exit before starting System VPN.
-      }
-      if (_disposed) {
-        return null;
-      }
+      } catch (_) {}
+      if (_disposed) return null;
       proxyState.updateState(
         observed: _observed.copyWith(
           socksActiveExit: null,
           socksExitStatus: BrowserExitStatus.off,
         ),
       );
-      if (_intentVersion != version || !_intent.vpnEnabled) {
-        return null;
-      }
+      if (_intentVersion != version || !_intent.vpnEnabled) return null;
     }
 
     unawaited(tabState.clearProxyOnTabs());
@@ -742,101 +531,106 @@ class ExitNetworkCoordinator {
     final config = _buildVpnStartConfig?.call(action.exitNode);
     if (config == null) {
       const errMsg = 'Room credentials unavailable.';
-      _rollbackFailedVpnStart(version: version, errMsg: errMsg);
+      _rollbackVpnDisconnect(version: version, errMsg: errMsg);
       return errMsg;
     }
 
     try {
-      final snapshot = await vpn.start(config);
-      if (_disposed) {
-        return null;
+      final snapshot = await _systemVpn!.start(config);
+      if (_disposed) return null;
+      if (!snapshot.status.isActive) {
+        final errMsg = snapshot.lastError ?? 'System VPN failed to start.';
+        _rollbackVpnDisconnect(version: version, errMsg: errMsg);
+        return errMsg;
       }
-      final activeExit = targetNode == null
-          ? null
-          : (snapshot.exitNodeName ?? targetNode);
-      final exitStatus = activeExit == null
-          ? BrowserExitStatus.off
-          : resolveExitStatusFromVpnSnapshot(snapshot);
-      proxyState.updateState(
-        observed: _observed.copyWith(
-          vpnProfileInstalled:
-              snapshot.profileInstalled || _observed.vpnProfileInstalled,
-          vpnStatus: snapshot.status,
-          vpnActiveExit: activeExit,
-          vpnExitStatus: exitStatus,
-          vpnRoutePolicy: startRoutePolicy,
-          vpnLastError: null,
-          rewriteHostsSyncedForVpn: false,
-        ),
-        vpnStarting: false,
+      _applyActiveVpnSnapshot(
+        snapshot,
+        targetNode: targetNode,
+        version: version,
+        routePolicy: startRoutePolicy,
+        resetRewriteSync: true,
       );
-      if (targetNode == null && _intentVersion == version) {
-        proxyState.updateState(
-          intent: _intent.copyWith(selectedExitHostKey: null),
-        );
-      }
       return null;
     } catch (error) {
-      if (_disposed) {
-        return null;
-      }
+      if (_disposed) return null;
       final errMsg = _formatError(error);
-      _rollbackFailedVpnStart(version: version, errMsg: errMsg);
+      _rollbackVpnDisconnect(version: version, errMsg: errMsg);
       return errMsg;
     }
   }
 
-  void _rollbackFailedVpnStart({required int version, required String errMsg}) {
-    final nextObserved = _observed.copyWith(
-      vpnStatus: SystemVpnStatus.disconnected,
-      vpnActiveExit: null,
-      vpnExitStatus: BrowserExitStatus.off,
-      vpnRoutePolicy: '',
-      vpnLastError: _intentVersion == version ? errMsg : _observed.vpnLastError,
-      rewriteHostsSyncedForVpn: false,
+  void _applyActiveVpnSnapshot(
+    SystemVpnSnapshot snapshot, {
+    required String? targetNode,
+    required int version,
+    String? routePolicy,
+    bool resetRewriteSync = false,
+  }) {
+    final activeExit = targetNode == null
+        ? null
+        : (snapshot.exitNodeName ?? targetNode);
+    final exitStatus = activeExit == null
+        ? BrowserExitStatus.off
+        : net_state.resolveExitStatusFromVpnSnapshot(snapshot);
+    proxyState.updateState(
+      intent: (targetNode == null && _intentVersion == version)
+          ? _intent.copyWith(selectedExitHostKey: null)
+          : null,
+      observed: _observed.copyWith(
+        vpnProfileInstalled:
+            snapshot.profileInstalled || _observed.vpnProfileInstalled,
+        vpnStatus: snapshot.status,
+        vpnActiveExit: activeExit,
+        vpnExitStatus: exitStatus,
+        vpnRoutePolicy: routePolicy ?? _observed.vpnRoutePolicy,
+        vpnLastError: null,
+        rewriteHostsSyncedForVpn: resetRewriteSync
+            ? false
+            : _observed.rewriteHostsSyncedForVpn,
+      ),
+      vpnStarting: false,
     );
-    if (_intentVersion == version) {
-      proxyState.updateState(
-        intent: _intent.copyWith(
-          vpnEnabled: false,
-          exitNode: null,
-          selectedExitHostKey: null,
-        ),
-        observed: nextObserved,
-        vpnStarting: false,
-      );
-      if (_storage != null) {
-        unawaited(_storage.saveVpnModeEnabled(false));
-      }
-      _restoreSocksProxyOnTabs();
-    } else {
-      proxyState.updateState(observed: nextObserved, vpnStarting: false);
-    }
   }
 
-  Future<String?> _executeStopSystemVpn() async {
-    final vpn = _systemVpn!;
-    proxyState.updateState(vpnBusy: true, vpnStarting: false);
-    try {
-      await vpn.stop();
-    } catch (_) {
-      // Best-effort stop.
-    }
-    if (_disposed) {
-      return null;
-    }
-    proxyState.updateState(
-      observed: _observed.copyWith(
+  NetworkObserved _disconnectedVpnObserved({String? lastError}) =>
+      _observed.copyWith(
         vpnStatus: SystemVpnStatus.disconnected,
         vpnActiveExit: null,
         vpnExitStatus: BrowserExitStatus.off,
         vpnRoutePolicy: '',
+        vpnLastError: lastError ?? _observed.vpnLastError,
         rewriteHostsSyncedForVpn: false,
+      );
+
+  void _rollbackVpnDisconnect({required int version, required String errMsg}) {
+    final currentVersion = _intentVersion == version;
+    proxyState.updateState(
+      intent: currentVersion
+          ? _intent.copyWith(
+              vpnEnabled: false,
+              exitNode: null,
+              selectedExitHostKey: null,
+            )
+          : null,
+      observed: _disconnectedVpnObserved(
+        lastError: currentVersion ? errMsg : null,
       ),
+      vpnStarting: false,
     );
-    if (!_intent.vpnEnabled) {
+    if (currentVersion) {
+      _persistVpnEnabled(false);
       _restoreSocksProxyOnTabs();
     }
+  }
+
+  Future<String?> _executeStopSystemVpn() async {
+    proxyState.updateState(vpnBusy: true, vpnStarting: false);
+    try {
+      await _systemVpn!.stop();
+    } catch (_) {}
+    if (_disposed) return null;
+    proxyState.updateState(observed: _disconnectedVpnObserved());
+    if (!_intent.vpnEnabled) _restoreSocksProxyOnTabs();
     return null;
   }
 
@@ -844,59 +638,39 @@ class ExitNetworkCoordinator {
     SetVpnExitAction action,
     int version,
   ) async {
-    final vpn = _systemVpn!;
     final targetNode = normalizeExitNode(action.nodeName);
     final prevObservedExit = _observed.vpnActiveExit;
     proxyState.updateState(observed: _observed.copyWith(vpnLastError: null));
     try {
-      final snapshot = await vpn.setExit(action.nodeName);
-      if (_disposed) {
-        return null;
+      final snapshot = await _systemVpn!.setExit(action.nodeName);
+      if (_disposed) return null;
+      if (!snapshot.status.isActive) {
+        final errMsg = snapshot.lastError ?? 'System VPN disconnected.';
+        _rollbackVpnDisconnect(version: version, errMsg: errMsg);
+        return errMsg;
       }
-      final activeExit = targetNode == null
-          ? null
-          : (snapshot.exitNodeName ?? targetNode);
-      final exitStatus = activeExit == null
-          ? BrowserExitStatus.off
-          : resolveExitStatusFromVpnSnapshot(snapshot);
-      proxyState.updateState(
-        observed: _observed.copyWith(
-          vpnProfileInstalled:
-              snapshot.profileInstalled || _observed.vpnProfileInstalled,
-          vpnStatus: snapshot.status,
-          vpnActiveExit: activeExit,
-          vpnExitStatus: exitStatus,
-        ),
-      );
-      if (targetNode == null && _intentVersion == version) {
-        proxyState.updateState(
-          intent: _intent.copyWith(selectedExitHostKey: null),
-        );
-      }
+      _applyActiveVpnSnapshot(snapshot, targetNode: targetNode, version: version);
       return null;
     } catch (error) {
-      if (_disposed) {
-        return null;
-      }
+      if (_disposed) return null;
       final errMsg = _formatError(error);
-      if (_intentVersion != version) {
-        return null;
+      if (_intentVersion != version) return null;
+      if (!_observed.isVpnRunning) {
+        _rollbackVpnDisconnect(version: version, errMsg: errMsg);
+        return errMsg;
       }
       if (targetNode == null) {
-        // Clearing exit via vpn.setExit('') failed; restore the previous exit
-        // node in intent rather than falsely showing Direct (Off).
-        final restoredHostKey =
-            _lookupHostKey(prevObservedExit) ?? _lastClearedExitHostKey;
+        // Clearing exit failed: restore previous exit node instead of Direct.
         proxyState.updateState(
           intent: _intent.copyWith(
             exitNode: prevObservedExit,
-            selectedExitHostKey: restoredHostKey,
+            selectedExitHostKey:
+                _lookupHostKey(prevObservedExit) ?? _lastClearedExitHostKey,
           ),
         );
         return errMsg;
       }
-      // Go's tunsession.SetExit clears the failed exit while keeping TUN active
-      // in Direct mode; mirror that state without tearing down VPN.
+      // Go's tunsession.SetExit keeps TUN active in Direct mode on error.
       proxyState.updateState(
         intent: _intent.copyWith(exitNode: null, selectedExitHostKey: null),
         observed: _observed.copyWith(
@@ -911,12 +685,9 @@ class ExitNetworkCoordinator {
   Future<String?> _executeSetVpnRoutePolicy(
     SetVpnRoutePolicyAction action,
   ) async {
-    final vpn = _systemVpn!;
     try {
-      await vpn.setRoutePolicy(action.routePolicy);
-    } catch (_) {
-      // Best-effort policy sync; mark applied so we do not retry-loop.
-    }
+      await _systemVpn!.setRoutePolicy(action.routePolicy);
+    } catch (_) {}
     if (!_disposed) {
       proxyState.updateState(
         observed: _observed.copyWith(vpnRoutePolicy: action.routePolicy),
@@ -926,13 +697,9 @@ class ExitNetworkCoordinator {
   }
 
   Future<String?> _executeSyncVpnRewriteHosts() async {
-    final vpn = _systemVpn!;
-    final origins = tabState.effectiveRewriteHostOrigins;
     try {
-      await vpn.setRewriteHosts(origins);
-    } catch (_) {
-      // Best-effort sync; mark synced so we do not retry-loop.
-    }
+      await _systemVpn!.setRewriteHosts(tabState.effectiveRewriteHostOrigins);
+    } catch (_) {}
     if (!_disposed) {
       proxyState.updateState(
         observed: _observed.copyWith(rewriteHostsSyncedForVpn: true),
@@ -973,42 +740,35 @@ class ExitNetworkCoordinator {
     final preempt = Completer<void>();
     _socksPreemptCompleter = preempt;
 
-    final setExitFuture = proxy.setExitAsync(action.nodeName);
-    // Attach a completion handler so a preempted/superseded future never causes
-    // an unhandled asynchronous error.
     final resultCompleter = Completer<({String? rawStatus, Object? error})>();
     unawaited(
-      setExitFuture.then(
-        (rawStatus) {
-          if (!resultCompleter.isCompleted) {
-            resultCompleter.complete((rawStatus: rawStatus, error: null));
-          }
-        },
-        onError: (Object error) {
-          if (!resultCompleter.isCompleted) {
-            resultCompleter.complete((rawStatus: null, error: error));
-          }
-        },
-      ),
+      proxy
+          .setExitAsync(action.nodeName)
+          .then(
+            (raw) {
+              if (!resultCompleter.isCompleted) {
+                resultCompleter.complete((rawStatus: raw, error: null));
+              }
+            },
+            onError: (Object err) {
+              if (!resultCompleter.isCompleted) {
+                resultCompleter.complete((rawStatus: null, error: err));
+              }
+            },
+          ),
     );
 
     await Future.any<void>(<Future<void>>[
       resultCompleter.future.then((_) {}),
       preempt.future,
     ]);
-
     if (identical(_socksPreemptCompleter, preempt)) {
       _socksPreemptCompleter = null;
     }
-
-    if (_disposed || _intentVersion != version) {
-      return null;
-    }
+    if (_disposed || _intentVersion != version) return null;
 
     final outcome = await resultCompleter.future;
-    if (_disposed || _intentVersion != version) {
-      return null;
-    }
+    if (_disposed || _intentVersion != version) return null;
 
     if (outcome.error != null) {
       debugPrint('tunn.sh: SOCKS setExitAsync failed: ${outcome.error}');
@@ -1022,14 +782,13 @@ class ExitNetworkCoordinator {
       return _formatError(outcome.error!);
     }
 
-    final resolved = BrowserExitStatus.fromBridgeStatus(
-      outcome.rawStatus ?? '',
-      hasNode: targetNode != null,
-    );
     proxyState.updateState(
       observed: _observed.copyWith(
         socksActiveExit: targetNode,
-        socksExitStatus: resolved,
+        socksExitStatus: BrowserExitStatus.fromBridgeStatus(
+          outcome.rawStatus ?? '',
+          hasNode: targetNode != null,
+        ),
       ),
     );
     return null;
@@ -1037,14 +796,18 @@ class ExitNetworkCoordinator {
 
   Future<void> _hydrateVpnState() async {
     final vpn = _systemVpn;
-    if (vpn == null || _disposed) {
+    if (vpn == null || _disposed) return;
+    final SystemVpnSnapshot snapshot;
+    try {
+      snapshot = await vpn.getState();
+    } catch (_) {
+      if (!_disposed) {
+        proxyState.updateState(observed: _observed.copyWith(vpnHydrated: true));
+      }
       return;
     }
-    final snapshot = await vpn.getState();
-    if (_disposed) {
-      return;
-    }
-    if (_reconciling) {
+    if (_disposed) return;
+    if (_reconciling || _intentVersion > 0) {
       proxyState.updateState(
         observed: _observed.copyWith(
           vpnHydrated: true,
@@ -1056,25 +819,26 @@ class ExitNetworkCoordinator {
     }
 
     final activeExit = snapshot.status.isActive ? snapshot.exitNodeName : null;
-    final exitStatus = activeExit != null
-        ? resolveExitStatusFromVpnSnapshot(snapshot)
-        : BrowserExitStatus.off;
     final nextObserved = _observed.copyWith(
       vpnHydrated: true,
       vpnProfileInstalled: snapshot.profileInstalled,
       vpnStatus: snapshot.status,
       vpnActiveExit: activeExit,
-      vpnExitStatus: exitStatus,
+      vpnExitStatus: activeExit != null
+          ? net_state.resolveExitStatusFromVpnSnapshot(snapshot)
+          : BrowserExitStatus.off,
       vpnRoutePolicy: snapshot.routePolicy,
       rewriteHostsSyncedForVpn: false,
     );
 
     if (snapshot.status.isActive) {
-      final nextIntent = _intent.copyWith(
-        vpnEnabled: true,
-        exitNode: _intent.exitNode ?? snapshot.exitNodeName,
+      proxyState.updateState(
+        intent: _intent.copyWith(
+          vpnEnabled: true,
+          exitNode: _intent.exitNode ?? snapshot.exitNodeName,
+        ),
+        observed: nextObserved,
       );
-      proxyState.updateState(intent: nextIntent, observed: nextObserved);
       unawaited(tabState.clearProxyOnTabs());
       if (snapshot.status == SystemVpnStatus.connected) {
         unawaited(_scheduleReconcile());
@@ -1085,16 +849,12 @@ class ExitNetworkCoordinator {
         intent: _intent.copyWith(vpnEnabled: false),
         observed: nextObserved,
       );
-      if (wasEnabled && _storage != null) {
-        unawaited(_storage.saveVpnModeEnabled(false));
-      }
+      if (wasEnabled) _persistVpnEnabled(false);
     }
   }
 
   void _handleVpnSnapshot(SystemVpnSnapshot snapshot) {
-    if (_disposed) {
-      return;
-    }
+    if (_disposed) return;
     final wasRunning = _observed.isVpnRunning;
     final wasConnected = _observed.isVpnConnected;
     final isDisconnected =
@@ -1109,31 +869,24 @@ class ExitNetworkCoordinator {
       nextExitStatus = BrowserExitStatus.off;
     } else if (snapshot.exitNodeName != null) {
       nextActiveExit = snapshot.exitNodeName;
-      nextExitStatus = resolveExitStatusFromVpnSnapshot(snapshot);
+      nextExitStatus = net_state.resolveExitStatusFromVpnSnapshot(snapshot);
     } else if (isConnected) {
-      if (_intent.vpnEnabled &&
+      final keepCurrent =
+          _intent.vpnEnabled &&
           _intent.exitNode != null &&
-          sameExitNode(_intent.exitNode, _observed.vpnActiveExit)) {
-        nextActiveExit = _observed.vpnActiveExit;
-        nextExitStatus = resolveExitStatusFromVpnSnapshot(snapshot);
-      } else {
-        nextActiveExit = null;
-        nextExitStatus = BrowserExitStatus.off;
-      }
+          sameExitNode(_intent.exitNode, _observed.vpnActiveExit);
+      nextActiveExit = keepCurrent ? _observed.vpnActiveExit : null;
+      nextExitStatus = keepCurrent
+          ? net_state.resolveExitStatusFromVpnSnapshot(snapshot)
+          : BrowserExitStatus.off;
     }
-
-    final nextRewriteSynced = isConnected
-        ? (wasConnected ? _observed.rewriteHostsSyncedForVpn : false)
-        : false;
 
     String? nextLastError = _observed.vpnLastError;
     if (isConnected) {
       nextLastError = null;
     } else if (isDisconnected && !_reconciling) {
       final err = snapshot.lastError?.trim();
-      if (err != null && err.isNotEmpty) {
-        nextLastError = err;
-      }
+      if (err != null && err.isNotEmpty) nextLastError = err;
     }
 
     final nextObserved = _observed.copyWith(
@@ -1148,7 +901,9 @@ class ExitNetworkCoordinator {
                 ? snapshot.routePolicy
                 : _observed.vpnRoutePolicy),
       vpnLastError: nextLastError,
-      rewriteHostsSyncedForVpn: nextRewriteSynced,
+      rewriteHostsSyncedForVpn: isConnected && wasConnected
+          ? _observed.rewriteHostsSyncedForVpn
+          : false,
     );
 
     if (_reconciling) {
@@ -1157,9 +912,7 @@ class ExitNetworkCoordinator {
     }
 
     if (isDisconnected) {
-      final hadActiveState =
-          _intent.vpnEnabled || _intent.exitNode != null || wasRunning;
-      if (hadActiveState) {
+      if (_intent.vpnEnabled || wasRunning) {
         proxyState.updateState(
           intent: _intent.copyWith(
             vpnEnabled: false,
@@ -1168,9 +921,7 @@ class ExitNetworkCoordinator {
           ),
           observed: nextObserved,
         );
-        if (_storage != null) {
-          unawaited(_storage.saveVpnModeEnabled(false));
-        }
+        _persistVpnEnabled(false);
         _restoreSocksProxyOnTabs();
       } else {
         proxyState.updateState(observed: nextObserved);
@@ -1178,15 +929,15 @@ class ExitNetworkCoordinator {
       return;
     }
 
-    NetworkIntent nextIntent = _intent;
+    var nextIntent = _intent;
     var shouldClearTabProxy = false;
-    var shouldPersistVpnEnabled = false;
+    var shouldPersistVpn = false;
 
     if (snapshot.status.isActive) {
-      if (!wasRunning) {
+      if (!wasRunning || (isConnected && !wasConnected)) {
         if (!nextIntent.vpnEnabled) {
           nextIntent = nextIntent.copyWith(vpnEnabled: true);
-          shouldPersistVpnEnabled = true;
+          shouldPersistVpn = true;
         }
         shouldClearTabProxy = true;
       }
@@ -1195,27 +946,19 @@ class ExitNetworkCoordinator {
       }
     }
 
-    if (isConnected && !wasConnected) {
-      if (!nextIntent.vpnEnabled) {
-        nextIntent = nextIntent.copyWith(vpnEnabled: true);
-        shouldPersistVpnEnabled = true;
-      }
-      shouldClearTabProxy = true;
-    }
-
     proxyState.updateState(intent: nextIntent, observed: nextObserved);
-
-    if (shouldPersistVpnEnabled && _storage != null) {
-      unawaited(_storage.saveVpnModeEnabled(true));
-    }
-    if (shouldClearTabProxy) {
-      unawaited(tabState.clearProxyOnTabs());
-    }
+    if (shouldPersistVpn) _persistVpnEnabled(true);
+    if (shouldClearTabProxy) unawaited(tabState.clearProxyOnTabs());
     if (isConnected &&
         nextIntent.vpnEnabled &&
         !nextObserved.rewriteHostsSyncedForVpn) {
       unawaited(_scheduleReconcile());
     }
+  }
+
+  void _persistVpnEnabled(bool enabled) {
+    final storage = _storage;
+    if (storage != null) unawaited(storage.saveVpnModeEnabled(enabled));
   }
 
   void _restoreSocksProxyOnTabs() {
@@ -1234,9 +977,7 @@ class ExitNetworkCoordinator {
     unawaited(_vpnSubscription?.cancel());
     _vpnSubscription = null;
     final preempt = _socksPreemptCompleter;
-    if (preempt != null && !preempt.isCompleted) {
-      preempt.complete();
-    }
-    _completeAllWaiters(null);
+    if (preempt != null && !preempt.isCompleted) preempt.complete();
+    _completeActiveWaiter(null);
   }
 }
