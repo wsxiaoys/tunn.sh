@@ -290,6 +290,7 @@ type fakeDirectUDPConn struct {
 type fakeDirectUDPPacket struct {
 	addr    *net.UDPAddr
 	payload []byte
+	err     error
 }
 
 func newFakeDirectUDPConn() *fakeDirectUDPConn {
@@ -303,6 +304,9 @@ func newFakeDirectUDPConn() *fakeDirectUDPConn {
 func (f *fakeDirectUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	select {
 	case msg := <-f.recvCh:
+		if msg.err != nil {
+			return 0, nil, msg.err
+		}
 		n := copy(p, msg.payload)
 		return n, msg.addr, nil
 	case <-f.closedCh:
@@ -862,9 +866,14 @@ func TestMixedProxySOCKS5UDPAssociateDirectRouting(t *testing.T) {
 	// 5. Built-in STUN host -> direct via ResolveDirect.
 	expectDirectRoundTrip("stun-host", TargetAddr{ATYP: AtypDomain, Domain: "stun.cloudflare.com", Port: 3478}, stunDomainIP, 3478)
 
-	// 6. Self-UDP target is dropped (neither directPC nor exit session receives it).
-	selfTarget := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: bndAP.Port()}
-	_, _ = clientPC.WriteToUDPAddrPort(buildSOCKS5UDPPacket(t, selfTarget, []byte("self")), bndAP)
+	// 6. Self-UDP targets (IP and *.localhost) are dropped (neither directPC nor exit session receives them).
+	for _, selfTarget := range []TargetAddr{
+		{ATYP: AtypIPv4, IP: netip.MustParseAddr("127.0.0.1"), Port: bndAP.Port()},
+		{ATYP: AtypDomain, Domain: "sub.localhost", Port: bndAP.Port()},
+		{ATYP: AtypDomain, Domain: "SUB.LOCALHOST.", Port: bndAP.Port()},
+	} {
+		_, _ = clientPC.WriteToUDPAddrPort(buildSOCKS5UDPPacket(t, selfTarget, []byte("self")), bndAP)
+	}
 
 	// 7. Regular public target still routes through ExitUDPSession (also acts as a fence).
 	pubTarget := TargetAddr{ATYP: AtypIPv4, IP: netip.MustParseAddr("1.1.1.1"), Port: 53}
@@ -891,5 +900,96 @@ func TestMixedProxySOCKS5UDPAssociateDirectRouting(t *testing.T) {
 	case <-directPC.closedCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("directPC was not closed when SOCKS5 UDP association closed")
+	}
+}
+
+func TestMixedProxySOCKS5UDPAssociateDirectRecvSurvivesTransientError(t *testing.T) {
+	ampRelayIP := netip.MustParseAddr("203.0.113.88")
+	u1 := newFakeExitUDPSession(1, nil)
+	fakeSess := &fakeExitSession{
+		node: "exit-udp-transient",
+		openUDPFn: func() (ExitUDPSession, error) {
+			return u1, nil
+		},
+	}
+	c := NewClient(ClientConfig{
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{Session: fakeSess, PathKind: "direct-wan"}, nil
+		},
+	})
+	defer c.Close()
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-udp-transient"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	directPC := newFakeDirectUDPConn()
+	srv, err := NewMixedServer(MixedConfig{
+		Addr:   "127.0.0.1:0",
+		Client: c,
+		ListenDirectUDP: func() (net.PacketConn, error) {
+			return directPC, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMixedServer: %v", err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+
+	srv.AddBypassIP(ampRelayIP)
+
+	clientPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer clientPC.Close()
+	clientAP := clientPC.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	ctrlConn, rep, bndAP := socks5UDPAssociate(t, ln.Addr().String(), clientAP.Addr().String(), clientAP.Port())
+	if rep != socks5RepSuccess {
+		ctrlConn.Close()
+		t.Fatalf("UDP ASSOCIATE rep = 0x%02x, want 0x00", rep)
+	}
+	defer ctrlConn.Close()
+
+	// Trigger lazy directPC creation by sending one direct UDP packet.
+	target := TargetAddr{ATYP: AtypIPv4, IP: ampRelayIP, Port: 443}
+	if _, err := clientPC.WriteToUDPAddrPort(buildSOCKS5UDPPacket(t, target, []byte("ping")), bndAP); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	select {
+	case <-directPC.sentCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for direct UDP packet")
+	}
+
+	// Inject a transient ReadFrom error (e.g. WSAECONNRESET on Windows), followed
+	// by a valid reply packet. The receive pump must survive and deliver the reply.
+	directPC.recvCh <- fakeDirectUDPPacket{err: errors.New("transient ICMP port unreachable")}
+	directPC.recvCh <- fakeDirectUDPPacket{
+		addr:    net.UDPAddrFromAddrPort(netip.AddrPortFrom(ampRelayIP, 443)),
+		payload: []byte("pong-after-transient"),
+	}
+
+	_ = clientPC.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2048)
+	n, _, err := clientPC.ReadFromUDPAddrPort(buf)
+	if err != nil {
+		t.Fatalf("ReadFromUDPAddrPort after transient error: %v", err)
+	}
+	gotSrc, gotPayload, err := parseSOCKS5UDPRequest(buf[:n])
+	if err != nil {
+		t.Fatalf("parseSOCKS5UDPRequest: %v", err)
+	}
+	if gotSrc != target || string(gotPayload) != "pong-after-transient" {
+		t.Fatalf("got (%+v, %q), want (%+v, pong-after-transient)", gotSrc, string(gotPayload), target)
 	}
 }
