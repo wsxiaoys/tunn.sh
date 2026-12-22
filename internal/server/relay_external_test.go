@@ -3,8 +3,10 @@ package server
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,23 +46,28 @@ type externalRelayFixture struct {
 	rArms    *atomic.Int32
 }
 
-// newExternalRelayFixture builds a Server configured with shorthand ExecUpstreams,
-// a room with an enrolled target node owned by targetUpstream, and optionally one
-// in-room relay node.
-func newExternalRelayFixture(t *testing.T, upstreams map[string]string, targetUpstream string, targetHello proto.Msg, withInRoomRelay bool) (*externalRelayFixture, *yamux.Session) {
+// newAmpRelayFixture builds a Server configured with amp-capable ExecUpstreams
+// (ticket: false, caps: ["amp"]), a room with an enrolled target node, and
+// optionally one in-room relay node.
+func newAmpRelayFixture(t *testing.T, upstreams map[string]string, targetUpstream string, targetHello proto.Msg, withInRoomRelay bool) (*externalRelayFixture, *yamux.Session) {
 	t.Helper()
 	specs := make(map[string]ExecUpstreamSpec, len(upstreams))
 	for user, u := range upstreams {
 		specs[user] = ExecUpstreamSpec{
 			URL:    u,
-			Ticket: true,
-			Caps:   []string{ExecCapTouch, ExecCapRelays},
+			Ticket: false,
+			Caps:   []string{ExecCapAmp},
 		}
 	}
 	return newExternalRelayFixtureSpecs(t, specs, targetUpstream, targetHello, withInRoomRelay)
 }
 
 func newExternalRelayFixtureSpecs(t *testing.T, upstreams map[string]ExecUpstreamSpec, targetUpstream string, targetHello proto.Msg, withInRoomRelay bool) (*externalRelayFixture, *yamux.Session) {
+	t.Helper()
+	return newExternalRelayFixtureSpecsWithIP(t, upstreams, targetUpstream, "", targetHello, withInRoomRelay)
+}
+
+func newExternalRelayFixtureSpecsWithIP(t *testing.T, upstreams map[string]ExecUpstreamSpec, targetUpstream, targetPublicIP string, targetHello proto.Msg, withInRoomRelay bool) (*externalRelayFixture, *yamux.Session) {
 	t.Helper()
 	s := newSSHTestServer(t, Config{
 		ExecUpstreams: upstreams,
@@ -79,7 +86,14 @@ func newExternalRelayFixtureSpecs(t *testing.T, upstreams map[string]ExecUpstrea
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessB, _ := connectNodeTunnel(t, s, targetKey, targetHello)
+	var sessB *yamux.Session
+	if targetPublicIP != "" {
+		a, b := net.Pipe()
+		go func() { _ = s.Mesh.Serve(a, targetKey, targetPublicIP) }()
+		sessB, _ = openNodeYamux(t, b, targetHello)
+	} else {
+		sessB, _ = connectNodeTunnel(t, s, targetKey, targetHello)
+	}
 	bCtrls := make(chan link.RelayControl, 8)
 	serveRelayNode(sessB, bCtrls)
 
@@ -116,7 +130,7 @@ func newExternalRelayFixtureSpecs(t *testing.T, upstreams map[string]ExecUpstrea
 	}, sessR
 }
 
-func TestRelayExternalOfferAndTargetSignal(t *testing.T) {
+func TestRelayAmpRequestContractAndOffer(t *testing.T) {
 	t.Parallel()
 
 	var (
@@ -138,15 +152,39 @@ func TestRelayExternalOfferAndTargetSignal(t *testing.T) {
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"relays":[{"name":"relay-a","host":"203.0.113.9","port":7777}]}`)
+		_, _ = io.WriteString(w, `{"relays":[{"name":"asia-relay","host":"38.55.96.70","port":41641}],"cache_ttl_sec":60}`)
 	}))
 	t.Cleanup(upstream.Close)
 
-	f, _ := newExternalRelayFixture(t, map[string]string{"rig": upstream.URL}, "rig", capRelayHello(40001), false)
+	hello := capRelayHello(40001)
+	hello.Candidates = []link.Candidate{
+		{Type: "host", Host: "10.0.0.5", Port: 40001},       // private -> stripped
+		{Type: "host", Host: "127.0.0.1", Port: 40001},      // loopback -> stripped
+		{Type: "host", Host: "169.254.1.2", Port: 40001},    // link-local -> stripped
+		{Type: "host", Host: "0.0.0.0", Port: 40001},        // unspecified -> stripped
+		{Type: "host", Host: "100.64.0.10", Port: 40001},    // CGNAT -> stripped
+		{Type: "host", Host: "not-an-ip", Port: 40001},      // invalid -> stripped
+		{Type: "host", Host: "203.0.113.20", Port: 40001},   // public host -> kept
+		{Type: "srflx", Host: "198.51.100.20", Port: 40002}, // public srflx -> kept
+	}
+	// Target has Upstream: "rig" to verify callee.upstream is NEVER emitted.
+	f, _ := newExternalRelayFixtureSpecsWithIP(t, map[string]ExecUpstreamSpec{
+		"amp": {URL: upstream.URL, Ticket: false, Caps: []string{ExecCapAmp}},
+	}, "rig", "5.6.7.8", hello, false)
 	hostPub := sshHostEd25519PublicKey(t, f.s)
 
+	req := capCallerReq()
+	req.Candidates = []link.Candidate{
+		{Type: "host", Host: "192.168.1.9", Port: 51000},   // private -> stripped
+		{Type: "host", Host: "127.0.0.1", Port: 51000},     // loopback -> stripped
+		{Type: "host", Host: "fe80::1", Port: 51000},       // link-local -> stripped
+		{Type: "host", Host: "::", Port: 51000},            // unspecified -> stripped
+		{Type: "host", Host: "1.2.3.4", Port: 51000},       // public host -> kept
+		{Type: "srflx", Host: "198.51.100.5", Port: 51001}, // public srflx -> kept
+	}
+
 	before := time.Now().UTC().Truncate(time.Second)
-	resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+	resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, req)
 	if err != nil {
 		t.Fatalf("relaySignal: %v", err)
 	}
@@ -156,32 +194,64 @@ func TestRelayExternalOfferAndTargetSignal(t *testing.T) {
 		t.Fatalf("upstream hits = %d, want 1", hits.Load())
 	}
 	mu.Lock()
-	verifyExecEd25519Signature(t, hostPub, http.MethodPost, execPath, gotTS, gotBody, gotSig)
-	if gotPath != execPath {
-		t.Fatalf("upstream path = %q, want %q", gotPath, execPath)
+	verifyExecEd25519Signature(t, hostPub, http.MethodPost, ampPath, gotTS, gotBody, gotSig)
+	if gotPath != ampPath {
+		t.Fatalf("upstream path = %q, want %q", gotPath, ampPath)
 	}
-	var execReq execRequest
-	if err := json.Unmarshal(gotBody, &execReq); err != nil {
-		t.Fatalf("unmarshal execRequest: %v", err)
+	var parsed ampRequest
+	if err := json.Unmarshal(gotBody, &parsed); err != nil {
+		t.Fatalf("unmarshal ampRequest: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(gotBody, &raw); err != nil {
+		t.Fatalf("unmarshal raw map: %v", err)
 	}
 	mu.Unlock()
-	if execReq.User != "rig" || execReq.RoomID != f.roomID ||
-		len(execReq.Args) != 2 || execReq.Args[0] != "relays" || execReq.Args[1] != f.nodeName {
-		t.Fatalf("execRequest = %+v, want user=rig room=%s args=[relays %s]", execReq, f.roomID, f.nodeName)
+
+	if parsed.User != ExecCapAmp || parsed.RoomID != f.roomID || parsed.Exit {
+		t.Fatalf("ampRequest header = {user:%q room:%q exit:%v}, want {user:amp room:%q exit:false}",
+			parsed.User, parsed.RoomID, parsed.Exit, f.roomID)
+	}
+	if parsed.Caller.PublicIP != "198.51.100.5" || parsed.Caller.Region != "" {
+		t.Fatalf("caller = %+v, want public_ip=198.51.100.5 region=\"\"", parsed.Caller)
+	}
+	wantCallerCands := []link.Candidate{
+		{Type: "host", Host: "1.2.3.4", Port: 51000},
+		{Type: "srflx", Host: "198.51.100.5", Port: 51001},
+	}
+	if !reflect.DeepEqual(parsed.Caller.Candidates, wantCallerCands) {
+		t.Fatalf("caller.candidates = %+v, want %+v", parsed.Caller.Candidates, wantCallerCands)
+	}
+	if parsed.Callee.Node != f.nodeName || parsed.Callee.Region != "" {
+		t.Fatalf("callee = %+v, want node=%q region=\"\"", parsed.Callee, f.nodeName)
+	}
+	if parsed.Callee.PublicIP != "5.6.7.8" {
+		t.Fatalf("callee.public_ip = %q, want 5.6.7.8", parsed.Callee.PublicIP)
+	}
+	wantCalleeCands := []link.Candidate{
+		{Type: "host", Host: "203.0.113.20", Port: 40001},
+		{Type: "srflx", Host: "198.51.100.20", Port: 40002},
+	}
+	if !reflect.DeepEqual(parsed.Callee.Candidates, wantCalleeCands) {
+		t.Fatalf("callee.candidates = %+v, want %+v", parsed.Callee.Candidates, wantCalleeCands)
+	}
+	calleeRaw, _ := raw["callee"].(map[string]any)
+	if _, hasUpstream := calleeRaw["upstream"]; hasUpstream {
+		t.Fatalf("callee JSON unexpectedly contains upstream key: %s", gotBody)
 	}
 
 	if !resp.OK || len(resp.Relays) != 1 {
-		t.Fatalf("RelayResp = %+v, want 1 external offer", resp)
+		t.Fatalf("RelayResp = %+v, want 1 amp offer", resp)
 	}
 	offer := resp.Relays[0]
-	if offer.Name != "relay-a" {
-		t.Fatalf("offer.Name = %q, want relay-a", offer.Name)
+	if offer.Name != "asia-relay" {
+		t.Fatalf("offer.Name = %q, want asia-relay", offer.Name)
 	}
-	if !offer.External {
-		t.Fatalf("offer.External = false, want true")
+	if !offer.Amp {
+		t.Fatalf("offer.Amp = false, want true")
 	}
-	if len(offer.Candidates) != 1 || offer.Candidates[0] != (link.Candidate{Type: "host", Host: "203.0.113.9", Port: 7777}) {
-		t.Fatalf("offer.Candidates = %+v, want [{host 203.0.113.9 7777}]", offer.Candidates)
+	if len(offer.Candidates) != 1 || offer.Candidates[0] != (link.Candidate{Type: "host", Host: "38.55.96.70", Port: 41641}) {
+		t.Fatalf("offer.Candidates = %+v, want [{host 38.55.96.70 41641}]", offer.Candidates)
 	}
 	if offer.VNI == 0 || offer.TargetHostKey != fakeNodeHostKey || offer.PunchToken == "" {
 		t.Fatalf("offer = %+v, want nonzero VNI, fakeNodeHostKey, non-empty PunchToken", offer)
@@ -219,6 +289,233 @@ func TestRelayExternalOfferAndTargetSignal(t *testing.T) {
 	}
 }
 
+func TestRelayAmpFanOutAndDedupe(t *testing.T) {
+	t.Parallel()
+
+	var amp1Hits, amp2Hits, touchOnlyHits, noCapHits atomic.Int32
+	amp1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		amp1Hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"relays":[{"name":"amp1-shared","host":"203.0.113.10","port":41641}]}`)
+	}))
+	t.Cleanup(amp1.Close)
+
+	amp2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		amp2Hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"relays":[
+			{"name":"amp2-dup","host":"203.0.113.10","port":41641},
+			{"name":"amp2-second","host":"203.0.113.11","port":41641},
+			{"name":"amp2-third-dropped","host":"203.0.113.12","port":41641}
+		]}`)
+	}))
+	t.Cleanup(amp2.Close)
+
+	touchOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		touchOnlyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"relays":[{"name":"should-not-call","host":"203.0.113.99","port":41641}]}`)
+	}))
+	t.Cleanup(touchOnly.Close)
+
+	noCap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		noCapHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"relays":[{"name":"should-not-call-2","host":"203.0.113.98","port":41641}]}`)
+	}))
+	t.Cleanup(noCap.Close)
+
+	// User-owned node (targetUpstream == "") still receives amp offers from every amp upstream.
+	f, _ := newExternalRelayFixtureSpecs(t, map[string]ExecUpstreamSpec{
+		"amp-a": {URL: amp1.URL, Ticket: false, Caps: []string{ExecCapAmp}},
+		"amp-b": {URL: amp2.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapAmp}},
+		"rig":   {URL: touchOnly.URL, Ticket: true, Caps: []string{ExecCapTouch}},
+		"plain": {URL: noCap.URL, Ticket: false},
+	}, "", capRelayHello(40001), false)
+
+	resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+	if err != nil {
+		t.Fatalf("relaySignal: %v", err)
+	}
+	if amp1Hits.Load() != 1 || amp2Hits.Load() != 1 {
+		t.Fatalf("amp hits = (amp1=%d, amp2=%d), want (1, 1)", amp1Hits.Load(), amp2Hits.Load())
+	}
+	if touchOnlyHits.Load() != 0 || noCapHits.Load() != 0 {
+		t.Fatalf("non-amp hits = (touchOnly=%d, noCap=%d), want (0, 0)", touchOnlyHits.Load(), noCapHits.Load())
+	}
+	if !resp.OK || len(resp.Relays) != 2 {
+		t.Fatalf("RelayResp = %+v, want 2 deduped+capped amp offers", resp)
+	}
+	if resp.Relays[0].Name != "amp1-shared" || !resp.Relays[0].Amp {
+		t.Fatalf("Relays[0] = %+v, want amp1-shared (first wins) with Amp=true", resp.Relays[0])
+	}
+	if resp.Relays[1].Name != "amp2-second" || !resp.Relays[1].Amp {
+		t.Fatalf("Relays[1] = %+v, want amp2-second with Amp=true", resp.Relays[1])
+	}
+}
+
+// Not t.Parallel(): mutates package-level ampNow.
+func TestRelayAmpNegativeCache(t *testing.T) {
+	base := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	var curMu sync.Mutex
+	cur := base
+	oldNow := ampNow
+	ampNow = func() time.Time {
+		curMu.Lock()
+		defer curMu.Unlock()
+		return cur
+	}
+	defer func() { ampNow = oldNow }()
+	advance := func(d time.Duration) {
+		curMu.Lock()
+		cur = cur.Add(d)
+		curMu.Unlock()
+	}
+
+	t.Run("empty_with_ttl_cached_until_expiry", func(t *testing.T) {
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"relays":[],"cache_ttl_sec":60}`)
+		}))
+		t.Cleanup(upstream.Close)
+
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
+
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		if err != nil {
+			t.Fatalf("call 1: %v", err)
+		}
+		if resp.OK || resp.Code != link.ErrCodeNoRelay {
+			t.Fatalf("call 1 resp = %+v, want no_relay", resp)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("after call 1 hits = %d, want 1", hits.Load())
+		}
+
+		advance(30 * time.Second)
+		resp, err = f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		if err != nil {
+			t.Fatalf("call 2: %v", err)
+		}
+		if resp.OK || resp.Code != link.ErrCodeNoRelay {
+			t.Fatalf("call 2 resp = %+v, want no_relay", resp)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("after call 2 within TTL hits = %d, want 1 (cached)", hits.Load())
+		}
+
+		advance(31 * time.Second) // total 61s > 60s
+		_, err = f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		if err != nil {
+			t.Fatalf("call 3: %v", err)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("after expiry hits = %d, want 2", hits.Load())
+		}
+	})
+
+	t.Run("ttl_clamped_to_300s", func(t *testing.T) {
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"relays":[],"cache_ttl_sec":9999}`)
+		}))
+		t.Cleanup(upstream.Close)
+
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
+
+		if _, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq()); err != nil {
+			t.Fatal(err)
+		}
+		advance(299 * time.Second)
+		if _, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq()); err != nil {
+			t.Fatal(err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("at 299s hits = %d, want 1 (still cached)", hits.Load())
+		}
+
+		advance(2 * time.Second) // 301s > clamped 300s
+		if _, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq()); err != nil {
+			t.Fatal(err)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("at 301s hits = %d, want 2 (clamped to 300s)", hits.Load())
+		}
+	})
+
+	t.Run("non_empty_result_never_cached", func(t *testing.T) {
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"relays":[{"name":"asia-relay","host":"38.55.96.70","port":41641}],"cache_ttl_sec":60}`)
+		}))
+		t.Cleanup(upstream.Close)
+
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
+
+		for i := 0; i < 2; i++ {
+			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+			if err != nil {
+				t.Fatalf("call %d: %v", i+1, err)
+			}
+			if !resp.OK || len(resp.Relays) != 1 {
+				t.Fatalf("call %d resp = %+v, want 1 offer", i+1, resp)
+			}
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("hits = %d, want 2 (non-empty never cached)", hits.Load())
+		}
+	})
+
+	t.Run("500_and_network_error_never_cached", func(t *testing.T) {
+		var hits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"relays":[],"cache_ttl_sec":60}`)
+		}))
+		t.Cleanup(upstream.Close)
+
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
+
+		for i := 0; i < 2; i++ {
+			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+			if err != nil {
+				t.Fatalf("call %d: %v", i+1, err)
+			}
+			if resp.OK || resp.Code != link.ErrCodeNoRelay {
+				t.Fatalf("call %d resp = %+v, want no_relay", i+1, resp)
+			}
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("hits = %d, want 2 (500 never cached)", hits.Load())
+		}
+
+		// Close upstream to simulate network error; also never cached.
+		upstream.Close()
+		if _, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq()); err != nil {
+			t.Fatal(err)
+		}
+		f.s.ampNegCacheMu.Lock()
+		n := len(f.s.ampNegCache)
+		f.s.ampNegCacheMu.Unlock()
+		if n != 0 {
+			t.Fatalf("ampNegCache len = %d after 500 and network error, want 0", n)
+		}
+	})
+}
+
 func TestRelayExternalCapabilityGate(t *testing.T) {
 	t.Parallel()
 
@@ -232,7 +529,7 @@ func TestRelayExternalCapabilityGate(t *testing.T) {
 		}))
 		t.Cleanup(upstream.Close)
 
-		f, _ := newExternalRelayFixture(t, map[string]string{"rig": upstream.URL}, "rig", capRelayHello(40001), false)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
 		// Caller omits RelayTokenMax (old caller).
 		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, link.RelayReq{})
 		if err != nil {
@@ -257,7 +554,7 @@ func TestRelayExternalCapabilityGate(t *testing.T) {
 		t.Cleanup(upstream.Close)
 
 		// Node omits RelayTokenMax (relayHello has RelayTokenMax == 0), caller advertises 255.
-		f, _ := newExternalRelayFixture(t, map[string]string{"rig": upstream.URL}, "rig", relayHello(40001), true)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", relayHello(40001), true)
 		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
 		if err != nil {
 			t.Fatalf("relaySignal: %v", err)
@@ -269,41 +566,6 @@ func TestRelayExternalCapabilityGate(t *testing.T) {
 			t.Fatalf("upstream hits = %d, want 0 when node omits RelayTokenMax", hits.Load())
 		}
 	})
-}
-
-func TestRelayExternalOwningUpstreamOnly(t *testing.T) {
-	t.Parallel()
-
-	var rigHits, otherHits atomic.Int32
-	rigUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rigHits.Add(1)
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"relays":[{"name":"relay-b","host":"203.0.113.10","port":7778}]}`)
-	}))
-	t.Cleanup(rigUpstream.Close)
-
-	otherUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		otherHits.Add(1)
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"relays":[{"name":"relay-other","host":"203.0.113.11","port":7779}]}`)
-	}))
-	t.Cleanup(otherUpstream.Close)
-
-	f, _ := newExternalRelayFixture(t, map[string]string{
-		"rig":   rigUpstream.URL,
-		"other": otherUpstream.URL,
-	}, "rig", capRelayHello(40001), false)
-
-	resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
-	if err != nil {
-		t.Fatalf("relaySignal: %v", err)
-	}
-	if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "relay-b" {
-		t.Fatalf("RelayResp = %+v, want relay-b from rig", resp)
-	}
-	if rigHits.Load() != 1 || otherHits.Load() != 0 {
-		t.Fatalf("hits = (rig=%d, other=%d), want (1, 0)", rigHits.Load(), otherHits.Load())
-	}
 }
 
 func TestRelayExternalErrorsAndValidation(t *testing.T) {
@@ -338,7 +600,7 @@ func TestRelayExternalErrorsAndValidation(t *testing.T) {
 			}))
 			t.Cleanup(upstream.Close)
 
-			f, _ := newExternalRelayFixture(t, map[string]string{"rig": upstream.URL}, "rig", capRelayHello(40001), false)
+			f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
 			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
 			if err != nil {
 				t.Fatalf("relaySignal: %v", err)
@@ -356,7 +618,7 @@ func TestRelayExternalErrorsAndValidation(t *testing.T) {
 			}))
 			t.Cleanup(upstream.Close)
 
-			f, _ := newExternalRelayFixture(t, map[string]string{"rig": upstream.URL}, "rig", capRelayHello(40001), true)
+			f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), true)
 			resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
 			if err != nil {
 				t.Fatalf("relaySignal: %v", err)
@@ -378,7 +640,7 @@ func TestRelayExternalErrorsAndValidation(t *testing.T) {
 		}))
 		t.Cleanup(upstream.Close)
 
-		f, _ := newExternalRelayFixture(t, map[string]string{"rig": upstream.URL}, "rig", capRelayHello(40001), true)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), true)
 		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
 		if err != nil {
 			t.Fatalf("relaySignal: %v", err)
@@ -386,11 +648,11 @@ func TestRelayExternalErrorsAndValidation(t *testing.T) {
 		if !resp.OK || len(resp.Relays) != 2 || resp.Relays[0].Name != "inroom-relay" || resp.Relays[1].Name != "relay-hostname" {
 			t.Fatalf("RelayResp = %+v, want [inroom-relay, relay-hostname]", resp)
 		}
-		if resp.Relays[0].External {
-			t.Fatalf("inroom-relay offer.External = true, want false")
+		if resp.Relays[0].Amp {
+			t.Fatalf("inroom-relay offer.Amp = true, want false")
 		}
-		if !resp.Relays[1].External {
-			t.Fatalf("relay-hostname offer.External = false, want true")
+		if !resp.Relays[1].Amp {
+			t.Fatalf("relay-hostname offer.Amp = false, want true")
 		}
 	})
 }
@@ -424,7 +686,7 @@ func TestRelayExternalTiming(t *testing.T) {
 			upstream.Close()
 		})
 
-		f, _ := newExternalRelayFixture(t, map[string]string{"rig": upstream.URL}, "rig", capRelayHello(40001), true)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), true)
 
 		start := time.Now()
 		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
@@ -460,7 +722,7 @@ func TestRelayExternalTiming(t *testing.T) {
 			upstream.Close()
 		})
 
-		f, _ := newExternalRelayFixture(t, map[string]string{"rig": upstream.URL}, "rig", capRelayHello(40001), false)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
 
 		start := time.Now()
 		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
@@ -476,7 +738,7 @@ func TestRelayExternalTiming(t *testing.T) {
 		}
 	})
 
-	t.Run("silent_inroom_does_not_drop_completed_external_offer", func(t *testing.T) {
+	t.Run("silent_inroom_does_not_drop_completed_amp_offer", func(t *testing.T) {
 		oldTimeout := relayTimeout
 		oldExt := externalRelayTimeout
 		oldMerge := relayMergeWindow
@@ -496,7 +758,7 @@ func TestRelayExternalTiming(t *testing.T) {
 		}))
 		t.Cleanup(upstream.Close)
 
-		f, _ := newExternalRelayFixture(t, map[string]string{"rig": upstream.URL}, "rig", capRelayHello(40001), false)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
 		relayKey := testKey(t)
 		if _, err := f.s.Mesh.AddNode(f.roomID, relayKey, "inroom-silent"); err != nil {
 			t.Fatal(err)
@@ -514,11 +776,11 @@ func TestRelayExternalTiming(t *testing.T) {
 				t.Fatalf("iter %d: relaySignal: %v", i, err)
 			}
 			if !resp.OK || len(resp.Relays) != 1 {
-				t.Fatalf("iter %d: RelayResp = %+v, want OK=true with 1 external offer", i, resp)
+				t.Fatalf("iter %d: RelayResp = %+v, want OK=true with 1 amp offer", i, resp)
 			}
 			offer := resp.Relays[0]
-			if offer.Name != "relay-b" {
-				t.Fatalf("iter %d: offer.Name = %q, want relay-b", i, offer.Name)
+			if offer.Name != "relay-b" || !offer.Amp {
+				t.Fatalf("iter %d: offer = %+v, want Name=relay-b Amp=true", i, offer)
 			}
 			if len(offer.Candidates) != 1 || offer.Candidates[0] != wantCand {
 				t.Fatalf("iter %d: offer.Candidates = %+v, want [%+v]", i, offer.Candidates, wantCand)
@@ -527,77 +789,23 @@ func TestRelayExternalTiming(t *testing.T) {
 	})
 }
 
-func TestRelayExternalCapGating(t *testing.T) {
+func TestRelayExitAmpOnly(t *testing.T) {
 	t.Parallel()
 
-	t.Run("no_relays_cap_skips_post", func(t *testing.T) {
+	t.Run("exit_true_skips_inroom_and_returns_amp_only", func(t *testing.T) {
 		t.Parallel()
-		var hits atomic.Int32
+		var sawExit atomic.Bool
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
+			var parsed ampRequest
+			_ = json.NewDecoder(r.Body).Decode(&parsed)
+			sawExit.Store(parsed.Exit)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, `{"relays":[{"name":"relay-a","host":"203.0.113.9","port":7777}]}`)
 		}))
 		t.Cleanup(upstream.Close)
 
-		f, _ := newExternalRelayFixtureSpecs(t, map[string]ExecUpstreamSpec{
-			"rig": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
-		}, "rig", capRelayHello(40001), false)
-
-		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
-		if err != nil {
-			t.Fatalf("relaySignal: %v", err)
-		}
-		if resp.OK || resp.Code != link.ErrCodeNoRelay {
-			t.Fatalf("RelayResp = %+v, want OK=false Code=%s", resp, link.ErrCodeNoRelay)
-		}
-		if got := hits.Load(); got != 0 {
-			t.Fatalf("upstream POST hits = %d, want 0", got)
-		}
-	})
-
-	t.Run("with_relays_cap_queries_upstream", func(t *testing.T) {
-		t.Parallel()
-		var hits atomic.Int32
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"relays":[{"name":"relay-a","host":"203.0.113.9","port":7777}]}`)
-		}))
-		t.Cleanup(upstream.Close)
-
-		f, _ := newExternalRelayFixtureSpecs(t, map[string]ExecUpstreamSpec{
-			"rig": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapRelays}},
-		}, "rig", capRelayHello(40001), false)
-
-		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
-		if err != nil {
-			t.Fatalf("relaySignal: %v", err)
-		}
-		if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "relay-a" {
-			t.Fatalf("RelayResp = %+v, want OK=true with relay-a", resp)
-		}
-		if got := hits.Load(); got != 1 {
-			t.Fatalf("upstream POST hits = %d, want 1", got)
-		}
-	})
-}
-
-func TestRelayExitExternalOnly(t *testing.T) {
-	t.Parallel()
-
-	t.Run("exit_true_skips_inroom_and_returns_external_only", func(t *testing.T) {
-		t.Parallel()
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"relays":[{"name":"relay-a","host":"203.0.113.9","port":7777}]}`)
-		}))
-		t.Cleanup(upstream.Close)
-
-		f, _ := newExternalRelayFixture(t, map[string]string{"rig": upstream.URL}, "rig", capRelayHello(40001), true)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), true)
 		req := capCallerReq()
 		req.Exit = true
 
@@ -605,14 +813,17 @@ func TestRelayExitExternalOnly(t *testing.T) {
 		if err != nil {
 			t.Fatalf("relaySignal: %v", err)
 		}
-		if !resp.OK || len(resp.Relays) != 1 {
-			t.Fatalf("RelayResp = %+v, want OK=true with 1 external offer", resp)
+		if !sawExit.Load() {
+			t.Fatalf("upstream did not receive exit=true")
 		}
-		if resp.Relays[0].Name != "relay-a" || !resp.Relays[0].External {
-			t.Fatalf("offer = %+v, want Name=relay-a External=true", resp.Relays[0])
+		if !resp.OK || len(resp.Relays) != 1 {
+			t.Fatalf("RelayResp = %+v, want OK=true with 1 amp offer", resp)
+		}
+		if resp.Relays[0].Name != "relay-a" || !resp.Relays[0].Amp {
+			t.Fatalf("offer = %+v, want Name=relay-a Amp=true", resp.Relays[0])
 		}
 
-		// Target B still receives the external relay control.
+		// Target B still receives the amp relay control.
 		select {
 		case bCtrl := <-f.bCtrls:
 			if bCtrl.Role != "target" || bCtrl.VNI != resp.Relays[0].VNI {
@@ -633,7 +844,7 @@ func TestRelayExitExternalOnly(t *testing.T) {
 		}
 	})
 
-	t.Run("exit_false_merges_inroom_and_external", func(t *testing.T) {
+	t.Run("exit_false_merges_inroom_and_amp", func(t *testing.T) {
 		t.Parallel()
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -642,7 +853,7 @@ func TestRelayExitExternalOnly(t *testing.T) {
 		}))
 		t.Cleanup(upstream.Close)
 
-		f, _ := newExternalRelayFixture(t, map[string]string{"rig": upstream.URL}, "rig", capRelayHello(40001), true)
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), true)
 		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
 		if err != nil {
 			t.Fatalf("relaySignal: %v", err)
@@ -650,15 +861,15 @@ func TestRelayExitExternalOnly(t *testing.T) {
 		if !resp.OK || len(resp.Relays) != 2 {
 			t.Fatalf("RelayResp = %+v, want OK=true with 2 offers", resp)
 		}
-		if resp.Relays[0].Name != "inroom-relay" || resp.Relays[0].External {
-			t.Fatalf("Relays[0] = %+v, want Name=inroom-relay External=false", resp.Relays[0])
+		if resp.Relays[0].Name != "inroom-relay" || resp.Relays[0].Amp {
+			t.Fatalf("Relays[0] = %+v, want Name=inroom-relay Amp=false", resp.Relays[0])
 		}
-		if resp.Relays[1].Name != "relay-a" || !resp.Relays[1].External {
-			t.Fatalf("Relays[1] = %+v, want Name=relay-a External=true", resp.Relays[1])
+		if resp.Relays[1].Name != "relay-a" || !resp.Relays[1].Amp {
+			t.Fatalf("Relays[1] = %+v, want Name=relay-a Amp=true", resp.Relays[1])
 		}
 	})
 
-	t.Run("exit_true_no_external_cap_returns_no_relay_without_inroom_fallback", func(t *testing.T) {
+	t.Run("exit_true_no_amp_cap_returns_no_relay_without_inroom_fallback", func(t *testing.T) {
 		t.Parallel()
 		var hits atomic.Int32
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

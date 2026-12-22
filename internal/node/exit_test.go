@@ -299,7 +299,7 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 	_ = deadPC.Close()
 
 	// 1. Client: DialExitQUIC signals peer-relay with Exit=true, ignores
-	// in-room offers (External=false), and never falls back to central TCP relay.
+	// in-room offers (Amp=false), and never falls back to central TCP relay.
 	var (
 		relayCalled atomic.Bool
 		sawExitReq  atomic.Bool
@@ -325,7 +325,7 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 					Token:         callerToken,
 					PunchToken:    punchToken,
 					TargetHostKey: hostKeyB,
-					External:      false,
+					Amp:           false,
 					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: dlR.Port()}},
 				}},
 			}, nil

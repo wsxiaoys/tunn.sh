@@ -298,7 +298,7 @@ func TestExitNoInRoomPeerRelayFallback(t *testing.T) {
 
 	// Bind and close a dead UDP port so direct candidates fail even though
 	// exit-relay is online in the room. Exit dials must ignore the in-room
-	// offer (External=false) and fail even though relay signaling succeeded.
+	// offer (Amp=false) and fail even though relay signaling succeeded.
 	deadPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)

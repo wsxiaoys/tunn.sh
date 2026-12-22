@@ -25,6 +25,7 @@ import (
 
 const (
 	execPath           = "/v1/exec"
+	ampPath            = "/v1/amp"
 	execDomain         = "tunn.sh/exec/v1"
 	execSigPrefix      = "ed25519="
 	execTimestampHdr   = "X-Tunn-Timestamp"
@@ -68,7 +69,7 @@ func signExecRequest(priv ed25519.PrivateKey, method, path, ts string, body []by
 
 var errExecSignerUnavailable = errors.New("exec signer not initialized")
 
-func (s *Server) buildExecRequest(ctx context.Context, upstream *url.URL, payload execRequest, forwardedFor string) (*http.Request, error) {
+func (s *Server) buildExecRequest(ctx context.Context, upstream *url.URL, path string, payload any, forwardedFor string) (*http.Request, error) {
 	if len(s.execSigner) != ed25519.PrivateKeySize {
 		return nil, errExecSignerUnavailable
 	}
@@ -77,7 +78,7 @@ func (s *Server) buildExecRequest(ctx context.Context, upstream *url.URL, payloa
 		return nil, err
 	}
 	target := *upstream
-	target.Path = execPath
+	target.Path = path
 	target.RawPath = ""
 	target.RawQuery = ""
 	target.Fragment = ""
@@ -92,7 +93,7 @@ func (s *Server) buildExecRequest(ctx context.Context, upstream *url.URL, payloa
 		req.Header.Set("X-Forwarded-For", forwardedFor)
 	}
 	req.Header.Set(execTimestampHdr, ts)
-	req.Header.Set(execSignatureHdr, signExecRequest(s.execSigner, http.MethodPost, execPath, ts, body))
+	req.Header.Set(execSignatureHdr, signExecRequest(s.execSigner, http.MethodPost, path, ts, body))
 	return req, nil
 }
 
@@ -140,7 +141,7 @@ func (s *Server) cmdExec(sess ssh.Session, user string, upstream *ExecUpstream, 
 		Ticket: ticket,
 		Args:   args,
 	}
-	req, err := s.buildExecRequest(sess.Context(), upstream.URL, payload, clientIP(sess.RemoteAddr()))
+	req, err := s.buildExecRequest(sess.Context(), upstream.URL, execPath, payload, clientIP(sess.RemoteAddr()))
 	if err != nil {
 		if errors.Is(err, errExecSignerUnavailable) {
 			slog.Warn("exec signer not initialized", "user", user, "room", res.Room.ID)

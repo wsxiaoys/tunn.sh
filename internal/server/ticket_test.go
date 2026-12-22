@@ -160,7 +160,7 @@ func TestConnectTicketE2E(t *testing.T) {
 		RoomsDir:    filepath.Join(dir, "rooms"),
 		ClientPath:  clientBin,
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			"ops": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+			"ops": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
 		},
 	})
 	addr := listenSSHTest(t, s, false).Addr().String()
@@ -497,7 +497,7 @@ func TestConnectTicketUpstreamResolution(t *testing.T) {
 		RoomsDir:    filepath.Join(dir, "rooms"),
 		ClientPath:  clientBin,
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+			"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
 		},
 	})
 	addr := listenSSHTest(t, s, false).Addr().String()

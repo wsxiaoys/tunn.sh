@@ -133,7 +133,7 @@ func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstr
 	}
 	reqCtx, reqCancel := context.WithTimeout(baseCtx, wakeHTTPRequestTimeout)
 	defer reqCancel()
-	req, err := s.buildExecRequest(reqCtx, upstreamURL, execRequest{
+	req, err := s.buildExecRequest(reqCtx, upstreamURL, execPath, execRequest{
 		User:   upstreamKey,
 		RoomID: roomID,
 		Ticket: ticket,

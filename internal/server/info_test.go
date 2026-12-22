@@ -926,8 +926,8 @@ func TestInfoStatus(t *testing.T) {
 	s := &Server{
 		Public: ParsePublic("tunn.sh"),
 		execUpstreams: map[string]*ExecUpstream{
-			"now":     {URL: nowURL, Ticket: true, Caps: map[string]bool{ExecCapTouch: true, ExecCapRelays: true}},
-			"notouch": {URL: nowURL, Ticket: true, Caps: map[string]bool{ExecCapRelays: true}},
+			"now":     {URL: nowURL, Ticket: true, Caps: map[string]bool{ExecCapTouch: true, ExecCapAmp: true}},
+			"notouch": {URL: nowURL, Ticket: false, Caps: map[string]bool{ExecCapAmp: true}},
 		},
 	}
 	dev := store.Device{Name: "dev", Key: "k-dev", Kind: store.KindSSH}

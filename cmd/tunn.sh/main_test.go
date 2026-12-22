@@ -574,7 +574,7 @@ func TestParseConfigExecUpstreams(t *testing.T) {
 			"ops": {
 				URL:    "https://ops-env.example",
 				Ticket: true,
-				Caps:   []string{server.ExecCapTouch, server.ExecCapRelays},
+				Caps:   []string{server.ExecCapTouch},
 			},
 		}
 		if !reflect.DeepEqual(cfg.ExecUpstreams, want) {
@@ -603,12 +603,12 @@ func TestParseConfigExecUpstreams(t *testing.T) {
 			"alpha": {
 				URL:    "http://127.0.0.1:8090",
 				Ticket: true,
-				Caps:   []string{server.ExecCapTouch, server.ExecCapRelays},
+				Caps:   []string{server.ExecCapTouch},
 			},
 			"beta": {
 				URL:    "https://beta.example",
 				Ticket: true,
-				Caps:   []string{server.ExecCapTouch, server.ExecCapRelays},
+				Caps:   []string{server.ExecCapTouch},
 			},
 		}
 		if !reflect.DeepEqual(cfg.ExecUpstreams, want) {
@@ -670,6 +670,33 @@ func TestParseConfigExecUpstreams(t *testing.T) {
 		}
 	})
 
+	t.Run("object_ticket_false_with_amp_only", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		cfg, err := parseConfig(
+			[]string{
+				"--rooms", "/tmp/rooms",
+				"--key", "/tmp/host_ed25519",
+				"--exec-upstreams", `{"amp":{"url":"https://amp.example","ticket":false,"caps":["amp"]}}`,
+			},
+			mapEnv(nil),
+			&stderr,
+		)
+		if err != nil {
+			t.Fatalf("parseConfig() unexpected error: %v", err)
+		}
+		want := map[string]server.ExecUpstreamSpec{
+			"amp": {
+				URL:    "https://amp.example",
+				Ticket: false,
+				Caps:   []string{server.ExecCapAmp},
+			},
+		}
+		if !reflect.DeepEqual(cfg.ExecUpstreams, want) {
+			t.Errorf("ExecUpstreams = %#v, want %#v", cfg.ExecUpstreams, want)
+		}
+	})
+
 	t.Run("object_ticket_omitted_defaults_false", func(t *testing.T) {
 		t.Parallel()
 		var stderr bytes.Buffer
@@ -713,9 +740,11 @@ func TestParseConfigExecUpstreams(t *testing.T) {
 		{name: "trailing_garbage", raw: `{"ops":"http://127.0.0.1:8090"} extra`},
 		{name: "unknown_object_field", raw: `{"ops":{"url":"https://ops.example","tickets":true}}`},
 		{name: "unknown_cap", raw: `{"ops":{"url":"https://ops.example","ticket":true,"caps":["bogus"]}}`},
+		{name: "removed_relays_cap", raw: `{"ops":{"url":"https://ops.example","ticket":true,"caps":["relays"]}}`},
 		{name: "duplicate_cap", raw: `{"ops":{"url":"https://ops.example","ticket":true,"caps":["touch","touch"]}}`},
 		{name: "caps_without_ticket_false", raw: `{"ops":{"url":"https://ops.example","ticket":false,"caps":["touch"]}}`},
-		{name: "caps_without_ticket_omitted", raw: `{"ops":{"url":"https://ops.example","caps":["relays"]}}`},
+		{name: "caps_without_ticket_omitted", raw: `{"ops":{"url":"https://ops.example","caps":["touch"]}}`},
+		{name: "touch_and_amp_without_ticket", raw: `{"ops":{"url":"https://ops.example","ticket":false,"caps":["touch","amp"]}}`},
 		{name: "empty_url_object", raw: `{"ops":{"url":"","ticket":false}}`},
 		{name: "missing_url_object", raw: `{"ops":{"ticket":false}}`},
 		{name: "empty_url_shorthand", raw: `{"ops":""}`},
