@@ -387,6 +387,12 @@ func TestWindowsPS1UpgradeLive(t *testing.T) {
 import "os"
 
 func main() {
+	if os.Getenv("TUNN_STALE_HOLD") == "1" {
+		_, _ = os.Stdout.Write([]byte("ok"))
+		buf := make([]byte, 1)
+		_, _ = os.Stdin.Read(buf)
+		return
+	}
 	if p := os.Getenv("TUNN_STALE_MARKER"); p != "" {
 		_ = os.WriteFile(p, []byte("ran"), 0o644)
 	}
@@ -543,13 +549,40 @@ func main() {
 				}
 			})
 
-			// (b) Stale tunn.exe + locked leftover tunn.exe.old still upgrades cleanly
-			// and leaves the locked tunn.exe.old untouched.
+			// (b) Running stale tunn.exe (locked against overwrite, renameable
+			// aside) + locked leftover tunn.exe.old still upgrades cleanly and
+			// leaves the locked tunn.exe.old untouched.
 			t.Run("upgrade_with_locked_stale_old", func(t *testing.T) {
 				cacheDir, installedBin, env := newCaseEnv(t, nil)
 				if err := os.WriteFile(installedBin, staleHelperBytes, 0o755); err != nil {
 					t.Fatal(err)
 				}
+				// Hold an image lock on tunn.exe by running the stale helper
+				// (waiting on stdin), like a running old device-only tunn.exe.
+				// Windows refuses to overwrite a running image but allows
+				// renaming it aside, which forces the .old swap fallback.
+				holdCmd := exec.Command(installedBin)
+				holdCmd.Env = replaceEnv(env, map[string]string{"TUNN_STALE_HOLD": "1"})
+				holdStdin, err := holdCmd.StdinPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				holdStdout, err := holdCmd.StdoutPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := holdCmd.Start(); err != nil {
+					t.Fatalf("start running stale tunn.exe: %v", err)
+				}
+				t.Cleanup(func() {
+					_ = holdStdin.Close()
+					_ = holdCmd.Wait()
+				})
+				ready := make([]byte, 2)
+				if _, err := holdStdout.Read(ready); err != nil {
+					t.Fatalf("running stale tunn.exe did not signal ready: %v", err)
+				}
+
 				oldPath := filepath.Join(cacheDir, "tunn.exe.old")
 				lockedOldBytes := []byte("locked-stale-old-binary")
 				if err := os.WriteFile(oldPath, lockedOldBytes, 0o644); err != nil {
@@ -579,9 +612,15 @@ func main() {
 				if !bytes.Equal(gotOld, lockedOldBytes) {
 					t.Fatalf("locked tunn.exe.old modified: got %q, want %q", gotOld, lockedOldBytes)
 				}
-				old := listOldEntries(t, cacheDir)
-				if len(old) != 1 || !strings.EqualFold(old[0], "tunn.exe.old") {
-					t.Fatalf("unexpected .old* entries in %s: %v (want only [tunn.exe.old])", cacheDir, old)
+				for _, name := range listOldEntries(t, cacheDir) {
+					// The still-running old binary's per-PID backup may remain
+					// until the process exits; everything else must be gone.
+					if strings.EqualFold(name, "tunn.exe.old") {
+						continue
+					}
+					if !strings.HasPrefix(strings.ToLower(name), "tunn.exe.old.") {
+						t.Fatalf("unexpected .old* entry in %s: %v", cacheDir, name)
+					}
 				}
 			})
 
