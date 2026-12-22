@@ -81,7 +81,7 @@ func newWakeFixture(t *testing.T, handler http.HandlerFunc) *wakeFixture {
 		HostKeyPath: filepath.Join(dir, "host_ed25519"),
 		RoomsDir:    filepath.Join(dir, "rooms"),
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+			"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
 		},
 	})
 	addr := listenSSHTest(t, s, false).Addr().String()
@@ -892,7 +892,7 @@ func TestWakeCapGating(t *testing.T) {
 			HostKeyPath: filepath.Join(dir, "host_ed25519"),
 			RoomsDir:    filepath.Join(dir, "rooms"),
 			ExecUpstreams: map[string]ExecUpstreamSpec{
-				"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapRelays}},
+				"now": {URL: upstream.URL, Ticket: false, Caps: []string{ExecCapAmp}},
 			},
 		})
 		_, adminKey := mintSigner(t)

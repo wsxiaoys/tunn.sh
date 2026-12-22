@@ -167,9 +167,9 @@ type RelayOffer struct {
 	Token         string      `json:"token"`
 	TargetHostKey string      `json:"target_host_key,omitempty"`
 	PunchToken    string      `json:"punch_token,omitempty"`
-	// External reports that the relay is an external (operator-run) relay
-	// returned by an exec upstream, not an in-room node; omitempty.
-	External bool `json:"external,omitempty"`
+	// Amp reports that the relay is an amp (operator-run) relay returned by an
+	// exec upstream advertising cap "amp", not an in-room node; omitempty.
+	Amp bool `json:"amp,omitempty"`
 }
 
 // RelayResp is the server's line on a relay command session.

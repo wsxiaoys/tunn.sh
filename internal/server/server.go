@@ -144,6 +144,9 @@ type Server struct {
 	execClient    *http.Client
 	ticketKey     []byte
 
+	ampNegCacheMu sync.Mutex
+	ampNegCache   map[ampNegCacheKey]time.Time
+
 	wakeGroup   singleflight.Group
 	wakeTimeout time.Duration
 }
@@ -471,8 +474,8 @@ func validExecUser(user string) bool {
 
 // Known exec upstream capabilities.
 const (
-	ExecCapTouch  = "touch"
-	ExecCapRelays = "relays"
+	ExecCapTouch = "touch"
+	ExecCapAmp   = "amp"
 )
 
 // ExecUpstreamSpec is the configuration form of an exec upstream entry.
@@ -525,7 +528,7 @@ func parseExecUpstreams(raw map[string]ExecUpstreamSpec) (map[string]*ExecUpstre
 			caps = make(map[string]bool, len(spec.Caps))
 			for _, c := range spec.Caps {
 				switch c {
-				case ExecCapTouch, ExecCapRelays:
+				case ExecCapTouch, ExecCapAmp:
 				default:
 					return nil, fmt.Errorf("bad exec upstream for %q: unknown cap %q", user, c)
 				}
@@ -534,7 +537,7 @@ func parseExecUpstreams(raw map[string]ExecUpstreamSpec) (map[string]*ExecUpstre
 				}
 				caps[c] = true
 			}
-			if !spec.Ticket {
+			if !spec.Ticket && (len(caps) > 1 || !caps[ExecCapAmp]) {
 				return nil, fmt.Errorf("bad exec upstream for %q: caps require ticket: true", user)
 			}
 		}

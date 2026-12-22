@@ -46,7 +46,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 
 		webAddr          = fs.String("web-addr", "", `tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = off)`)
 		appURL           = fs.String("app-url", server.DefaultAppURL, "the mobile app URL pairing links point to")
-		execUpstreamsRaw = fs.String("exec-upstreams", getenv("TUNN_EXEC_UPSTREAMS"), `JSON map of SSH username to upstream origin string (shorthand: ticket=true, caps=["touch","relays"]) or object {"url":"...","ticket":bool,"caps":[...]}, e.g. {"ops":"http://127.0.0.1:8090","cmd":{"url":"http://127.0.0.1:8091","ticket":false}} (env: TUNN_EXEC_UPSTREAMS; "" = off)`)
+		execUpstreamsRaw = fs.String("exec-upstreams", getenv("TUNN_EXEC_UPSTREAMS"), `JSON map of SSH username to upstream origin string (shorthand: ticket=true, caps=["touch"]) or object {"url":"...","ticket":bool,"caps":[...]}, e.g. {"ops":"http://127.0.0.1:8090","amp":{"url":"http://127.0.0.1:8091","ticket":false,"caps":["amp"]}} (env: TUNN_EXEC_UPSTREAMS; "" = off)`)
 		relayURL         = fs.String("relay-url", server.DefaultRelayURL, "how the mobile app reaches --web-addr (put in pairing links when not the default)")
 		webOrigins       = fs.String("web-origins", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
 		webIP            = fs.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "X-Real-IP"`)
@@ -356,7 +356,7 @@ func parseExecUpstreams(raw string) (map[string]server.ExecUpstreamSpec, error) 
 			out[user] = server.ExecUpstreamSpec{
 				URL:    u,
 				Ticket: true,
-				Caps:   []string{server.ExecCapTouch, server.ExecCapRelays},
+				Caps:   []string{server.ExecCapTouch},
 			}
 		case '{':
 			var obj struct {
@@ -381,7 +381,7 @@ func parseExecUpstreams(raw string) (map[string]server.ExecUpstreamSpec, error) 
 				seen := make(map[string]bool, len(obj.Caps))
 				for _, c := range obj.Caps {
 					switch c {
-					case server.ExecCapTouch, server.ExecCapRelays:
+					case server.ExecCapTouch, server.ExecCapAmp:
 					default:
 						return nil, fmt.Errorf("--exec-upstreams: %q: unknown cap %q", user, c)
 					}
@@ -390,7 +390,7 @@ func parseExecUpstreams(raw string) (map[string]server.ExecUpstreamSpec, error) 
 					}
 					seen[c] = true
 				}
-				if !obj.Ticket {
+				if !obj.Ticket && (len(seen) > 1 || !seen[server.ExecCapAmp]) {
 					return nil, fmt.Errorf("--exec-upstreams: %q: caps require ticket: true", user)
 				}
 			}

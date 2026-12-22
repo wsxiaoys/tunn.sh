@@ -151,8 +151,8 @@ func TestRelaySameEdge(t *testing.T) {
 	if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "relay" || resp.Relays[0].Token == "" {
 		t.Fatalf("RelayResp = %+v", resp)
 	}
-	if resp.Relays[0].External {
-		t.Fatalf("in-room offer.External = true, want false")
+	if resp.Relays[0].Amp {
+		t.Fatalf("in-room offer.Amp = true, want false")
 	}
 	if resp.Relays[0].TargetHostKey != fakeNodeHostKey || resp.Relays[0].VNI == 0 ||
 		resp.Relays[0].PunchToken == "" || len(resp.Relays[0].Candidates) != 1 {

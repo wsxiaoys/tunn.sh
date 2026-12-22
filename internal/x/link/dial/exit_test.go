@@ -556,7 +556,7 @@ func TestDialExitQUICExternalPeerRelay(t *testing.T) {
 				Token:         "bind-ext-1",
 				TargetHostKey: authKeyLine(t, targetKey),
 				PunchToken:    punchTok,
-				External:      true,
+				Amp:           true,
 				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
 			}},
 		}, nil
@@ -630,7 +630,7 @@ func TestDialExitQUICIgnoresInRoomRelay(t *testing.T) {
 				Token:         "bind-inroom-1",
 				TargetHostKey: authKeyLine(t, targetKey),
 				PunchToken:    punchTok,
-				External:      false,
+				Amp:           false,
 				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: inRoomPort}},
 			}},
 		}, nil
@@ -673,7 +673,7 @@ func TestDialExitQUICIgnoresOldServerOfferJSON(t *testing.T) {
 
 	legacyPort, rxPackets := startFakeExitGeneveRelay(t, targetKey, punchTok)
 
-	// Simulate an older server that omits the "external" JSON field entirely.
+	// Simulate an older server that omits the "amp" JSON field entirely.
 	rawOffer, err := json.Marshal(map[string]any{
 		"ok": true,
 		"relays": []map[string]any{{
@@ -692,8 +692,8 @@ func TestDialExitQUICIgnoresOldServerOfferJSON(t *testing.T) {
 	if err := json.Unmarshal(rawOffer, &legacyResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(legacyResp.Relays) != 1 || legacyResp.Relays[0].External {
-		t.Fatalf("legacy unmarshal = %+v, want External=false", legacyResp.Relays)
+	if len(legacyResp.Relays) != 1 || legacyResp.Relays[0].Amp {
+		t.Fatalf("legacy unmarshal = %+v, want Amp=false", legacyResp.Relays)
 	}
 
 	rt := newNoRelayTransport()
@@ -788,7 +788,7 @@ func TestDialExitQUICExternalPeerRelayPeerIP(t *testing.T) {
 				Token:         "bind-ext-cn2",
 				TargetHostKey: authKeyLine(t, targetKey),
 				PunchToken:    punchTok,
-				External:      true,
+				Amp:           true,
 				Candidates: []link.Candidate{
 					{Type: "host", Host: "127.0.0.1", Port: relayPort},
 					{Type: "host", Host: measuredRelayIP.String(), Port: 41641},
@@ -875,7 +875,7 @@ func TestDialExitQUICWaitsForLatePeerRelaySignalAnswer(t *testing.T) {
 				Token:         "bind-ext-late",
 				TargetHostKey: authKeyLine(t, targetKey),
 				PunchToken:    punchTok,
-				External:      true,
+				Amp:           true,
 				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
 			}},
 		}, nil
@@ -943,7 +943,7 @@ func TestDialExitQUICResignalsOnTransientNoRelay(t *testing.T) {
 				Token:         "bind-ext-retry",
 				TargetHostKey: authKeyLine(t, targetKey),
 				PunchToken:    punchTok,
-				External:      true,
+				Amp:           true,
 				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
 			}},
 		}, nil
@@ -1036,7 +1036,7 @@ func TestDialExitQUICSkipDirectIPFallsBackToPeerRelay(t *testing.T) {
 				Token:         "bind-skip-ip",
 				TargetHostKey: authKeyLine(t, targetKey),
 				PunchToken:    punchTok,
-				External:      true,
+				Amp:           true,
 				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
 			}},
 		}, nil
@@ -1103,7 +1103,7 @@ func TestDialExitQUICPeerRelayOnlySkipsDirectAndWanWindow(t *testing.T) {
 				Token:         "bind-pr-only",
 				TargetHostKey: authKeyLine(t, targetKey),
 				PunchToken:    punchTok,
-				External:      true,
+				Amp:           true,
 				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
 			}},
 		}, nil
@@ -1173,7 +1173,7 @@ func TestDialExitQUICDirectOnlySkipsPeerRelay(t *testing.T) {
 				Token:         "bind-unused",
 				TargetHostKey: authKeyLine(t, targetKey),
 				PunchToken:    punchTok,
-				External:      true,
+				Amp:           true,
 				Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
 			}},
 		}, nil

@@ -358,7 +358,7 @@ func TestDialerDialExitPeerRelay(t *testing.T) {
 						Token:         "bind-401",
 						TargetHostKey: targetHostKeyLine,
 						PunchToken:    punchTok,
-						External:      true,
+						Amp:           true,
 						Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: relayPort}},
 					}},
 				},

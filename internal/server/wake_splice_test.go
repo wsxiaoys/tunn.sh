@@ -45,7 +45,7 @@ func newStaleLeaseFixture(t *testing.T, upstreamName string, handler http.Handle
 		upstream := httptest.NewServer(handler)
 		t.Cleanup(upstream.Close)
 		execUpstreams = map[string]ExecUpstreamSpec{
-			"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+			"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
 		}
 	}
 
@@ -430,7 +430,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 			RedisURL: "redis://" + f.mr.Addr(),
 			EdgeAddr: freeEdgeAddr(t),
 			ExecUpstreams: map[string]ExecUpstreamSpec{
-				"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+				"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
 			},
 		})
 		waitFor(t, "waker presence view loads stale lease", func() bool {

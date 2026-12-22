@@ -1097,7 +1097,7 @@ func TestDialerReportsRelayHostAndExternalRelayCandidateBypassIPs(t *testing.T) 
 							Token:         "tok",
 							TargetHostKey: hk,
 							PunchToken:    "punch-tok",
-							External:      true,
+							Amp:           true,
 							Candidates:    []link.Candidate{{Type: "host", Host: extRelayIP.String(), Port: 41641}},
 						}},
 					}, nil

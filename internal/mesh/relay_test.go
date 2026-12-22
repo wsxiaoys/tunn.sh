@@ -522,3 +522,72 @@ func TestHelloRelayTokenMax(t *testing.T) {
 		t.Fatalf("new remote lease RelayTokenMax = %d; want %d", got, link.GeneveMaxTokenLen)
 	}
 }
+
+func TestRelayAnchorsPublicFilter(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.m.region = "hkg"
+
+	connectHello(t, f.m, f.gpu, proto.Msg{
+		Type:          proto.TypeHello,
+		Platform:      "linux/amd64",
+		Streams:       []string{proto.StreamSSH, proto.StreamRelay},
+		RelayTokenMax: link.GeneveMaxTokenLen,
+		Candidates: []link.Candidate{
+			{Type: "host", Host: "10.0.0.5", Port: 40001},
+			{Type: "host", Host: "192.168.1.5", Port: 40001},
+			{Type: "host", Host: "127.0.0.1", Port: 40001},
+			{Type: "host", Host: "169.254.1.1", Port: 40001},
+			{Type: "host", Host: "203.0.113.5", Port: 40001},
+			{Type: "srflx", Host: "198.51.100.5", Port: 40002},
+		},
+	})
+	waitOnline(t, f.m, f.room, 1)
+
+	callerCands := []link.Candidate{
+		{Type: "host", Host: "172.16.0.9", Port: 51000},
+		{Type: "host", Host: "::1", Port: 51000},
+		{Type: "host", Host: "fe80::1", Port: 51000},
+		{Type: "host", Host: "fc00::1", Port: 51000},
+		{Type: "host", Host: "0.0.0.0", Port: 51000},
+		{Type: "host", Host: "100.64.0.1", Port: 51000},
+		{Type: "host", Host: "not-an-ip", Port: 51000},
+		{Type: "srflx", Host: "1.2.3.4", Port: 51001},
+		{Type: "host", Host: "2001:db8::1", Port: 51002},
+	}
+
+	got := f.m.RelayAnchors(f.room, f.gpu, "::ffff:1.2.3.4", callerCands)
+	if got.Caller.PublicIP != "1.2.3.4" || got.Caller.Region != "hkg" {
+		t.Fatalf("Caller = %+v, want PublicIP=1.2.3.4 Region=hkg", got.Caller)
+	}
+	wantCaller := []link.Candidate{
+		{Type: "srflx", Host: "1.2.3.4", Port: 51001},
+		{Type: "host", Host: "2001:db8::1", Port: 51002},
+	}
+	if len(got.Caller.Candidates) != len(wantCaller) ||
+		got.Caller.Candidates[0] != wantCaller[0] ||
+		got.Caller.Candidates[1] != wantCaller[1] {
+		t.Fatalf("Caller.Candidates = %+v, want %+v", got.Caller.Candidates, wantCaller)
+	}
+	if got.Callee.Region != "" {
+		t.Fatalf("Callee.Region = %q, want empty on local directory", got.Callee.Region)
+	}
+	wantCallee := []link.Candidate{
+		{Type: "host", Host: "203.0.113.5", Port: 40001},
+		{Type: "srflx", Host: "198.51.100.5", Port: 40002},
+	}
+	if len(got.Callee.Candidates) != len(wantCallee) ||
+		got.Callee.Candidates[0] != wantCallee[0] ||
+		got.Callee.Candidates[1] != wantCallee[1] {
+		t.Fatalf("Callee.Candidates = %+v, want %+v", got.Callee.Candidates, wantCallee)
+	}
+
+	// Empty candidates must return a non-nil empty slice for JSON [].
+	empty := f.m.RelayAnchors(f.room, "missing-key", "", nil)
+	if empty.Caller.Candidates == nil || len(empty.Caller.Candidates) != 0 {
+		t.Fatalf("empty Caller.Candidates = %#v, want non-nil empty slice", empty.Caller.Candidates)
+	}
+	if empty.Callee.Candidates == nil || len(empty.Callee.Candidates) != 0 {
+		t.Fatalf("empty Callee.Candidates = %#v, want non-nil empty slice", empty.Callee.Candidates)
+	}
+}

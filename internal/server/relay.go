@@ -12,7 +12,10 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"tunn.sh/internal/mesh"
@@ -45,14 +48,48 @@ var relayTimeout = 5 * time.Second
 // test can shorten it.
 var relayMergeWindow = 80 * time.Millisecond
 
-// externalRelayTimeout bounds the upstream POST /v1/exec ["relays", <node>]
-// query for external relays, covering a cold edge→svc connection plus one TCP
-// retransmit. It is a variable so a test can shorten it.
+// externalRelayTimeout bounds the upstream POST /v1/amp query for amp relays,
+// covering a cold edge→svc connection plus one TCP retransmit. It is a
+// variable so a test can shorten it.
 var externalRelayTimeout = 2 * time.Second
 
 // externalRelayMaxBody caps the response body read from an exec upstream's
-// relays query.
+// amp query.
 const externalRelayMaxBody = 16 << 10
+
+// maxAmpNegCacheTTL caps the negative-cache duration honoured from an amp
+// upstream's cache_ttl_sec response field.
+const maxAmpNegCacheTTL = 300 * time.Second
+
+// ampNow returns the current time for amp negative-cache expiry checks. It is
+// a variable so tests can advance time without sleeping.
+var ampNow = time.Now
+
+type ampNegCacheKey struct {
+	upstream string
+	roomID   string
+}
+
+type ampCaller struct {
+	PublicIP   string           `json:"public_ip"`
+	Region     string           `json:"region"`
+	Candidates []link.Candidate `json:"candidates"`
+}
+
+type ampCallee struct {
+	Node       string           `json:"node"`
+	PublicIP   string           `json:"public_ip"`
+	Region     string           `json:"region"`
+	Candidates []link.Candidate `json:"candidates"`
+}
+
+type ampRequest struct {
+	User   string    `json:"user"`
+	RoomID string    `json:"room_id"`
+	Exit   bool      `json:"exit"`
+	Caller ampCaller `json:"caller"`
+	Callee ampCallee `json:"callee"`
+}
 
 type externalRelay struct {
 	Name string `json:"name"`
@@ -60,8 +97,9 @@ type externalRelay struct {
 	Port int    `json:"port"`
 }
 
-type externalRelaysResp struct {
-	Relays []externalRelay `json:"relays"`
+type ampResponse struct {
+	Relays      []externalRelay `json:"relays"`
+	CacheTTLSec int             `json:"cache_ttl_sec,omitempty"`
 }
 
 // clientIP is the observed TCP source IP of a connection, as a bare unmapped
@@ -142,8 +180,8 @@ func (s *Server) relaySignal(ctx context.Context, caller, ip, arg string, req li
 }
 
 // relayOffers picks the in-room relays for a resolved target and arms them,
-// merging any external relays returned by the target node's owning exec
-// upstream when both caller and node support the signed token length.
+// merging any amp relays returned by exec upstreams advertising ExecCapAmp
+// when both caller and node support the signed token length.
 func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *mesh.Target, req link.RelayReq) link.RelayResp {
 	var (
 		extCh       chan []externalRelay
@@ -156,7 +194,25 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 	if mesh.RelayTokenCap(t.RelayTokenMax(), req.RelayTokenMax) >= relayTokenLen &&
 		len(s.execUpstreams) > 0 && s.execClient != nil {
 		if nodeName, err := mesh.ParseTarget(hostB); err == nil {
-			if upstreamName, upstream, ok := s.relayUpstreamForNode(caller, nodeName); ok {
+			now := ampNow()
+			if ampNames := s.ampUpstreamsToQuery(t.Room(), now); len(ampNames) > 0 {
+				anchors := s.Mesh.RelayAnchors(t.Room(), t.NodeKey(), ip, req.Candidates)
+				ampReq := ampRequest{
+					User:   ExecCapAmp,
+					RoomID: t.Room(),
+					Exit:   req.Exit,
+					Caller: ampCaller{
+						PublicIP:   anchors.Caller.PublicIP,
+						Region:     anchors.Caller.Region,
+						Candidates: anchors.Caller.Candidates,
+					},
+					Callee: ampCallee{
+						Node:       nodeName,
+						PublicIP:   anchors.Callee.PublicIP,
+						Region:     anchors.Callee.Region,
+						Candidates: anchors.Callee.Candidates,
+					},
+				}
 				extTimeout := externalRelayTimeout
 				mergeWindow = relayMergeWindow
 				sigTimeout = relayTimeout
@@ -169,7 +225,7 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 				start = time.Now()
 				extCh = make(chan []externalRelay, 1)
 				go func() {
-					extCh <- s.queryExternalRelaysTimeout(extCtx, upstreamName, upstream, t.Room(), nodeName, extTimeout)
+					extCh <- s.queryAmpUpstreams(extCtx, ampNames, ampReq, extTimeout)
 				}()
 			}
 		}
@@ -198,14 +254,7 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 				}
 			}
 		} else {
-			select {
-			case extRelays = <-extCh:
-			default:
-				select {
-				case extRelays = <-extCh:
-				case <-extCtx.Done():
-				}
-			}
+			extRelays = <-extCh
 		}
 		if len(extRelays) > 0 {
 			offers = append(offers, s.setupExternalRelays(ctx, caller, hostB, t, extRelays, sigTimeout)...)
@@ -220,27 +269,92 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 	return link.RelayResp{OK: true, Relays: offers}
 }
 
-func (s *Server) relayUpstreamForNode(callerKey, nodeName string) (string, *ExecUpstream, bool) {
-	if len(s.execUpstreams) == 0 || s.execClient == nil {
-		return "", nil, false
+func (s *Server) ampUpstreamsToQuery(roomID string, now time.Time) []string {
+	var names []string
+	for name, upstream := range s.execUpstreams {
+		if !upstream.hasCap(ExecCapAmp) {
+			continue
+		}
+		if s.ampNegCached(name, roomID, now) {
+			continue
+		}
+		names = append(names, name)
 	}
-	res, ok, err := s.Mesh.Store.Lookup(callerKey)
-	if err != nil || !ok {
-		return "", nil, false
-	}
-	nd, ok := res.Room.Node(nodeName)
-	if !ok || nd.Upstream == "" {
-		return "", nil, false
-	}
-	upstream, ok := s.execUpstreams[nd.Upstream]
-	if !ok || !upstream.hasCap(ExecCapRelays) {
-		return "", nil, false
-	}
-	return nd.Upstream, upstream, true
+	sort.Strings(names)
+	return names
 }
 
-func (s *Server) queryExternalRelaysTimeout(ctx context.Context, upstreamName string, upstream *ExecUpstream, roomID, nodeName string, timeout time.Duration) []externalRelay {
-	if upstream == nil || !upstream.hasCap(ExecCapRelays) || s.execClient == nil {
+func (s *Server) ampNegCached(upstreamName, roomID string, now time.Time) bool {
+	s.ampNegCacheMu.Lock()
+	defer s.ampNegCacheMu.Unlock()
+	if len(s.ampNegCache) == 0 {
+		return false
+	}
+	key := ampNegCacheKey{upstream: upstreamName, roomID: roomID}
+	exp, ok := s.ampNegCache[key]
+	if !ok {
+		return false
+	}
+	if now.Before(exp) {
+		return true
+	}
+	delete(s.ampNegCache, key)
+	return false
+}
+
+func (s *Server) setAmpNegCache(upstreamName, roomID string, ttlSec int) {
+	if ttlSec <= 0 {
+		return
+	}
+	if maxSec := int(maxAmpNegCacheTTL / time.Second); ttlSec > maxSec {
+		ttlSec = maxSec
+	}
+	ttl := time.Duration(ttlSec) * time.Second
+	exp := ampNow().Add(ttl)
+	s.ampNegCacheMu.Lock()
+	if s.ampNegCache == nil {
+		s.ampNegCache = make(map[ampNegCacheKey]time.Time)
+	}
+	s.ampNegCache[ampNegCacheKey{upstream: upstreamName, roomID: roomID}] = exp
+	s.ampNegCacheMu.Unlock()
+}
+
+func (s *Server) queryAmpUpstreams(ctx context.Context, names []string, payload ampRequest, timeout time.Duration) []externalRelay {
+	results := make([][]externalRelay, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		upstream := s.execUpstreams[name]
+		if upstream == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(i int, name string, upstream *ExecUpstream) {
+			defer wg.Done()
+			results[i] = s.queryAmpRelaysTimeout(ctx, name, upstream, payload, timeout)
+		}(i, name, upstream)
+	}
+	wg.Wait()
+
+	merged := make([]externalRelay, 0, maxRelays)
+	seen := make(map[string]bool, maxRelays)
+	for _, list := range results {
+		for _, r := range list {
+			addrKey := net.JoinHostPort(strings.ToLower(r.Host), strconv.Itoa(r.Port))
+			if seen[addrKey] {
+				continue
+			}
+			seen[addrKey] = true
+			merged = append(merged, r)
+			if len(merged) >= maxRelays {
+				return merged
+			}
+		}
+	}
+	return merged
+}
+
+func (s *Server) queryAmpRelaysTimeout(ctx context.Context, upstreamName string, upstream *ExecUpstream, payload ampRequest, timeout time.Duration) []externalRelay {
+	if upstream == nil || !upstream.hasCap(ExecCapAmp) || s.execClient == nil {
 		return nil
 	}
 	if ctx == nil {
@@ -249,42 +363,38 @@ func (s *Server) queryExternalRelaysTimeout(ctx context.Context, upstreamName st
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	req, err := s.buildExecRequest(reqCtx, upstream.URL, execRequest{
-		User:   upstreamName,
-		RoomID: roomID,
-		Args:   []string{"relays", nodeName},
-	}, "")
+	req, err := s.buildExecRequest(reqCtx, upstream.URL, ampPath, payload, "")
 	if err != nil {
-		slog.Debug("external relays request build failed", "upstream", upstreamName, "room", roomID, "node", nodeName, "err", err)
+		slog.Debug("amp relays request build failed", "upstream", upstreamName, "room", payload.RoomID, "node", payload.Callee.Node, "err", err)
 		return nil
 	}
 
 	resp, err := s.execClient.Do(req)
 	if err != nil {
-		slog.Debug("external relays request failed", "upstream", upstreamName, "room", roomID, "node", nodeName, "err", err)
+		slog.Debug("amp relays request failed", "upstream", upstreamName, "room", payload.RoomID, "node", payload.Callee.Node, "err", err)
 		return nil
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, externalRelayMaxBody))
-		slog.Debug("external relays non-200 response", "upstream", upstreamName, "room", roomID, "node", nodeName, "status", resp.StatusCode)
+		slog.Debug("amp relays non-200 response", "upstream", upstreamName, "room", payload.RoomID, "node", payload.Callee.Node, "status", resp.StatusCode)
 		return nil
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, externalRelayMaxBody+1))
 	if err != nil {
-		slog.Debug("external relays body read failed", "upstream", upstreamName, "room", roomID, "node", nodeName, "err", err)
+		slog.Debug("amp relays body read failed", "upstream", upstreamName, "room", payload.RoomID, "node", payload.Callee.Node, "err", err)
 		return nil
 	}
 	if len(body) > externalRelayMaxBody {
-		slog.Debug("external relays body exceeded limit", "upstream", upstreamName, "room", roomID, "node", nodeName)
+		slog.Debug("amp relays body exceeded limit", "upstream", upstreamName, "room", payload.RoomID, "node", payload.Callee.Node)
 		return nil
 	}
 
-	var parsed externalRelaysResp
+	var parsed ampResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		slog.Debug("external relays malformed json", "upstream", upstreamName, "room", roomID, "node", nodeName, "err", err)
+		slog.Debug("amp relays malformed json", "upstream", upstreamName, "room", payload.RoomID, "node", payload.Callee.Node, "err", err)
 		return nil
 	}
 
@@ -296,6 +406,7 @@ func (s *Server) queryExternalRelaysTimeout(ctx context.Context, upstreamName st
 		valid = append(valid, r)
 	}
 	if len(valid) == 0 {
+		s.setAmpNegCache(upstreamName, payload.RoomID, parsed.CacheTTLSec)
 		return nil
 	}
 	return valid
@@ -369,7 +480,7 @@ func (s *Server) setupExternalRelays(ctx context.Context, caller, hostB string, 
 			Token:         tokA,
 			TargetHostKey: tB.HostKey(),
 			PunchToken:    punchTok,
-			External:      true,
+			Amp:           true,
 		})
 	}
 	return offers

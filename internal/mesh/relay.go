@@ -50,6 +50,78 @@ type relayAnchors struct {
 	bHasSrflx bool         // the target has a server-reflexive (cone NAT) candidate
 }
 
+// RelayLegAnchor is one endpoint's sanitized public network anchor for an
+// external relay (amp) lookup.
+type RelayLegAnchor struct {
+	PublicIP   string
+	Region     string
+	Candidates []link.Candidate
+}
+
+// RelayAnchorPair holds the caller and callee public network anchors for an
+// external relay (amp) lookup.
+type RelayAnchorPair struct {
+	Caller RelayLegAnchor
+	Callee RelayLegAnchor
+}
+
+// RelayAnchors returns the caller's and target node's sanitized public network
+// anchors for roomID, reading the target's view from the room-wide node
+// directory and stripping non-public candidates from both legs.
+func (m *Mesh) RelayAnchors(roomID, targetKey, callerIP string, callerCands []link.Candidate) RelayAnchorPair {
+	out := RelayAnchorPair{
+		Caller: RelayLegAnchor{
+			PublicIP:   cleanPublicIP(callerIP),
+			Region:     m.region,
+			Candidates: publicCandidates(callerCands),
+		},
+		Callee: RelayLegAnchor{
+			Candidates: []link.Candidate{},
+		},
+	}
+	for _, p := range m.nodes.peers(roomID) {
+		if p.Key == targetKey {
+			out.Callee.PublicIP = cleanPublicIP(p.PublicIP)
+			out.Callee.Region = p.Region
+			out.Callee.Candidates = publicCandidates(p.Candidates)
+			break
+		}
+	}
+	return out
+}
+
+// publicCandidates filters cands to host and srflx entries whose host is a
+// globally routable public unicast IP (excluding private, loopback, link-local,
+// unspecified, multicast, CGNAT, and invalid addresses). Always returns a
+// non-nil slice so JSON callers marshal [] rather than null.
+func publicCandidates(in []link.Candidate) []link.Candidate {
+	out := []link.Candidate{}
+	seen := make(map[link.Candidate]bool, len(in))
+	for _, c := range in {
+		if c.Type != "host" && c.Type != "srflx" {
+			continue
+		}
+		if c.Port < 1 || c.Port > 65535 {
+			continue
+		}
+		ip, err := netip.ParseAddr(c.Host)
+		if err != nil || ip.Zone() != "" {
+			continue
+		}
+		ip = ip.Unmap()
+		if !ip.IsGlobalUnicast() || ip.IsPrivate() || cgNat(ip) {
+			continue
+		}
+		cand := link.Candidate{Type: c.Type, Host: ip.String(), Port: c.Port}
+		if seen[cand] {
+			continue
+		}
+		seen[cand] = true
+		out = append(out, cand)
+	}
+	return out
+}
+
 // PickRelays returns up to max in-room nodes that can serve as a peer relay
 // for callerKey reaching targetKey: best first, for parallel racing. It reads
 // the room's online nodes room-wide (held here and, on Redis, held elsewhere),

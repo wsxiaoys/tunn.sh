@@ -50,42 +50,42 @@ func TestRelayReqExitJSON(t *testing.T) {
 	})
 }
 
-func TestRelayOfferExternalJSON(t *testing.T) {
+func TestRelayOfferAmpJSON(t *testing.T) {
 	t.Parallel()
 
-	t.Run("external_false_omitted", func(t *testing.T) {
+	t.Run("amp_false_omitted", func(t *testing.T) {
 		t.Parallel()
 		b, err := json.Marshal(RelayOffer{Name: "inroom", VNI: 7, Token: "tok"})
 		if err != nil {
 			t.Fatalf("Marshal: %v", err)
 		}
-		if strings.Contains(string(b), `"external"`) {
-			t.Fatalf("Marshal(External:false) = %s, want external omitted", b)
+		if strings.Contains(string(b), `"amp"`) {
+			t.Fatalf("Marshal(Amp:false) = %s, want amp omitted", b)
 		}
 		var got RelayOffer
 		if err := json.Unmarshal(b, &got); err != nil {
 			t.Fatalf("Unmarshal: %v", err)
 		}
-		if got.External {
-			t.Fatalf("Unmarshal(%s).External = true, want false", b)
+		if got.Amp {
+			t.Fatalf("Unmarshal(%s).Amp = true, want false", b)
 		}
 	})
 
-	t.Run("external_true_included", func(t *testing.T) {
+	t.Run("amp_true_included", func(t *testing.T) {
 		t.Parallel()
-		b, err := json.Marshal(RelayOffer{Name: "relay-a", VNI: 7, Token: "tok", External: true})
+		b, err := json.Marshal(RelayOffer{Name: "relay-a", VNI: 7, Token: "tok", Amp: true})
 		if err != nil {
 			t.Fatalf("Marshal: %v", err)
 		}
-		if !strings.Contains(string(b), `"external":true`) {
-			t.Fatalf("Marshal(External:true) = %s, want \"external\":true", b)
+		if !strings.Contains(string(b), `"amp":true`) {
+			t.Fatalf("Marshal(Amp:true) = %s, want \"amp\":true", b)
 		}
 		var got RelayOffer
 		if err := json.Unmarshal(b, &got); err != nil {
 			t.Fatalf("Unmarshal: %v", err)
 		}
-		if !got.External {
-			t.Fatalf("Unmarshal(%s).External = false, want true", b)
+		if !got.Amp {
+			t.Fatalf("Unmarshal(%s).Amp = false, want true", b)
 		}
 	})
 }

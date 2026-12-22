@@ -75,7 +75,7 @@ func TestExecConfigValidation(t *testing.T) {
 		}
 	}
 	shorthand := func(u string) ExecUpstreamSpec {
-		return ExecUpstreamSpec{URL: u, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}}
+		return ExecUpstreamSpec{URL: u, Ticket: true, Caps: []string{ExecCapTouch}}
 	}
 
 	t.Run("non_ed25519_host_key", func(t *testing.T) {
@@ -158,6 +158,11 @@ func TestExecConfigValidation(t *testing.T) {
 			want: "unknown cap",
 		},
 		{
+			name: "removed_relays_cap",
+			spec: ExecUpstreamSpec{URL: "https://ops.example", Ticket: true, Caps: []string{"relays"}},
+			want: "unknown cap",
+		},
+		{
 			name: "duplicate_cap",
 			spec: ExecUpstreamSpec{URL: "https://ops.example", Ticket: true, Caps: []string{ExecCapTouch, ExecCapTouch}},
 			want: "duplicate cap",
@@ -165,6 +170,11 @@ func TestExecConfigValidation(t *testing.T) {
 		{
 			name: "caps_without_ticket",
 			spec: ExecUpstreamSpec{URL: "https://ops.example", Ticket: false, Caps: []string{ExecCapTouch}},
+			want: "caps require ticket",
+		},
+		{
+			name: "touch_and_amp_without_ticket",
+			spec: ExecUpstreamSpec{URL: "https://ops.example", Ticket: false, Caps: []string{ExecCapTouch, ExecCapAmp}},
 			want: "caps require ticket",
 		},
 	} {
@@ -183,6 +193,7 @@ func TestExecConfigValidation(t *testing.T) {
 			"alpha":   shorthand("https://alpha.example"),
 			"beta_2":  {URL: "http://127.0.0.1:8090", Ticket: false},
 			"0-gamma": {URL: "https://gamma.example:8443", Ticket: true, Caps: []string{ExecCapTouch}},
+			"amp":     {URL: "https://amp.example", Ticket: false, Caps: []string{ExecCapAmp}},
 		}))
 		if err != nil {
 			t.Fatalf("New(valid exec config) unexpected err: %v", err)
@@ -285,8 +296,8 @@ func TestExecSSHMultiUpstream(t *testing.T) {
 
 	s := newSSHTestServer(t, Config{
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			"alpha": {URL: alphaUpstream.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
-			"beta":  {URL: betaUpstream.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+			"alpha": {URL: alphaUpstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
+			"beta":  {URL: betaUpstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
 		},
 	})
 	hostPub := sshHostEd25519PublicKey(t, s)
@@ -434,7 +445,7 @@ func TestExecSSHConfigured(t *testing.T) {
 
 	s := newSSHTestServer(t, Config{
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			testUser: {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+			testUser: {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
 		},
 	})
 	hostPub := sshHostEd25519PublicKey(t, s)
@@ -647,7 +658,7 @@ func TestExecSSHConfigured(t *testing.T) {
 		mode.Store("ok")
 		sSlash := newSSHTestServer(t, Config{
 			ExecUpstreams: map[string]ExecUpstreamSpec{
-				testUser: {URL: upstream.URL + "/", Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+				testUser: {URL: upstream.URL + "/", Ticket: true, Caps: []string{ExecCapTouch}},
 			},
 		})
 		slashPub := sshHostEd25519PublicKey(t, sSlash)
@@ -674,7 +685,7 @@ func TestExecSSHConfigured(t *testing.T) {
 	{
 		sNoKey := newSSHTestServer(t, Config{
 			ExecUpstreams: map[string]ExecUpstreamSpec{
-				testUser: {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+				testUser: {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
 			},
 		})
 		sNoKey.execSigner = nil
@@ -703,7 +714,7 @@ func TestExecSSHTransportError(t *testing.T) {
 
 	s := newSSHTestServer(t, Config{
 		ExecUpstreams: map[string]ExecUpstreamSpec{
-			"ops": {URL: deadURL, Ticket: true, Caps: []string{ExecCapTouch, ExecCapRelays}},
+			"ops": {URL: deadURL, Ticket: true, Caps: []string{ExecCapTouch}},
 		},
 	})
 	addr := listenSSHTest(t, s, false).Addr().String()
