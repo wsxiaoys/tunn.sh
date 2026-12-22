@@ -9,6 +9,7 @@ package netmon
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -154,17 +155,19 @@ func newWatcher(cfg Config, nowFn func() (wall, mono int64), snapFn func() strin
 }
 
 // Changes returns the channel a change event is delivered on. The channel is
-// buffered (size 1) and drops a new event while one is still pending, so the
-// poll loop never blocks; a receiver that only needs to know "something
-// changed" loses nothing.
+// buffered (size 1) with latest-wins delivery: if an unread event is still
+// pending when a newer one arrives, the stale event is evicted and replaced
+// with the latest (preserving ReasonWake if the evicted event was a wake), so
+// the poll loop never blocks and slow readers observe the latest fingerprint.
 func (w *Watcher) Changes() <-chan Change { return w.changes }
 
 // Subscribe registers an independent, coalescing change stream: every event the
-// watcher emits is delivered to the returned buffered (size 1) channel, and a
-// slow subscriber never blocks the poll loop (a further event is dropped while
-// one is still pending). unsub removes the subscriber cleanly and is safe to
-// call more than once. Changes stays the original single channel for callers
-// that predate Subscribe; Subscribe is what the process-wide fan-out builds on.
+// watcher emits is delivered to the returned buffered (size 1) channel with
+// latest-wins replacement (preserving ReasonWake over an unread wake), so a
+// slow subscriber never blocks the poll loop and always observes the latest
+// fingerprint. unsub removes the subscriber cleanly and is safe to call more
+// than once. Changes stays the original single channel for callers that predate
+// Subscribe; Subscribe is what the process-wide fan-out builds on.
 func (w *Watcher) Subscribe() (<-chan Change, func()) {
 	ch := make(chan Change, 1)
 	w.subsMu.Lock()
@@ -335,7 +338,11 @@ func (w *Watcher) loop(ctx context.Context) {
 			return
 		case <-w.stopCh:
 			return
-		case <-osEvents:
+		case _, ok := <-osEvents:
+			if !ok {
+				osEvents = nil
+				continue
+			}
 			if debounceTimer == nil {
 				debounceTimer = time.NewTimer(debounce)
 				debounceCh = debounceTimer.C
@@ -370,20 +377,37 @@ func (w *Watcher) loop(ctx context.Context) {
 	}
 }
 
+// deliverLatest delivers c to a size-1 buffered channel without blocking. If
+// an unread event is already pending, it is replaced with c so slow consumers
+// observe the latest fingerprint; if the evicted event had ReasonWake and c
+// does not, ReasonWake is preserved so host sleep/wake is never lost.
+func deliverLatest(ch chan Change, c Change) {
+	select {
+	case ch <- c:
+		return
+	default:
+	}
+	select {
+	case prev := <-ch:
+		if prev.Reason == ReasonWake && c.Reason != ReasonWake {
+			c.Reason = ReasonWake
+		}
+	default:
+	}
+	select {
+	case ch <- c:
+	default:
+	}
+}
+
 // emit invalidates cached NAT64 discovery state and delivers c to the original
 // Changes channel and every Subscribe stream without ever blocking the loop.
 func (w *Watcher) emit(c Change) {
 	netiface.InvalidateNAT64()
-	select {
-	case w.changes <- c:
-	default:
-	}
+	deliverLatest(w.changes, c)
 	w.subsMu.Lock()
 	for ch := range w.subs {
-		select {
-		case ch <- c:
-		default:
-		}
+		deliverLatest(ch, c)
 	}
 	w.subsMu.Unlock()
 }
@@ -408,7 +432,7 @@ func fingerprintWithRoute(addrs []netiface.Addr, route netiface.DefaultRoute) st
 	if len(addrs) == 0 {
 		return ""
 	}
-	var b strings.Builder
+	entries := make([]string, 0, len(addrs))
 	var seenV6 map[string]struct{}
 	for _, a := range addrs {
 		isDefault := a.Iface != "" && (a.Iface == route.Iface4 || a.Iface == route.Iface6)
@@ -432,24 +456,30 @@ func fingerprintWithRoute(addrs []netiface.Addr, route netiface.DefaultRoute) st
 			}
 			seenV6[key] = struct{}{}
 			if a.Iface != "" {
-				b.WriteString(a.Iface)
-				b.WriteByte(':')
+				entries = append(entries, key)
+			} else {
+				entries = append(entries, pfxStr)
 			}
-			b.WriteString(pfxStr)
-			b.WriteByte(';')
 			continue
 		}
+		var entry strings.Builder
 		if a.Iface != "" {
-			b.WriteString(a.Iface)
-			b.WriteByte(':')
+			entry.WriteString(a.Iface)
+			entry.WriteByte(':')
 		}
-		b.WriteString(a.IP.String())
-		b.WriteByte('/')
-		b.WriteString(strconv.Itoa(a.Prefix.Bits()))
-		b.WriteByte(';')
+		entry.WriteString(a.IP.String())
+		entry.WriteByte('/')
+		entry.WriteString(strconv.Itoa(a.Prefix.Bits()))
+		entries = append(entries, entry.String())
 	}
-	if b.Len() == 0 {
+	if len(entries) == 0 {
 		return ""
+	}
+	slices.Sort(entries)
+	var b strings.Builder
+	for _, e := range entries {
+		b.WriteString(e)
+		b.WriteByte(';')
 	}
 	if route.Iface4 != "" || route.Gateway4.IsValid() {
 		b.WriteString("def4=")

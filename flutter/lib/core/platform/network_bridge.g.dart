@@ -80,7 +80,6 @@ enum BridgeNetworkPathStatus {
 class BridgeNetworkPathSnapshot {
   BridgeNetworkPathSnapshot({
     required this.status,
-    required this.isInitial,
     this.networkHandle,
     this.primaryInterface,
     this.interfaces = const <String>[],
@@ -90,11 +89,10 @@ class BridgeNetworkPathSnapshot {
     this.capabilities = const <String>[],
     this.isExpensive,
     this.isConstrained,
+    this.interfacesSnapshot,
   });
 
   BridgeNetworkPathStatus status;
-
-  bool isInitial;
 
   int? networkHandle;
 
@@ -114,10 +112,11 @@ class BridgeNetworkPathSnapshot {
 
   bool? isConstrained;
 
+  BridgeNetworkInterfacesSnapshot? interfacesSnapshot;
+
   List<Object?> _toList() {
     return <Object?>[
       status,
-      isInitial,
       networkHandle,
       primaryInterface,
       interfaces,
@@ -127,6 +126,7 @@ class BridgeNetworkPathSnapshot {
       capabilities,
       isExpensive,
       isConstrained,
+      interfacesSnapshot,
     ];
   }
 
@@ -137,16 +137,16 @@ class BridgeNetworkPathSnapshot {
     result as List<Object?>;
     return BridgeNetworkPathSnapshot(
       status: result[0]! as BridgeNetworkPathStatus,
-      isInitial: result[1]! as bool,
-      networkHandle: result[2] as int?,
-      primaryInterface: result[3] as String?,
-      interfaces: (result[4]! as List<Object?>).cast<String>(),
-      gateways: (result[5]! as List<Object?>).cast<String>(),
-      linkAddresses: (result[6]! as List<Object?>).cast<String>(),
-      routes: (result[7]! as List<Object?>).cast<String>(),
-      capabilities: (result[8]! as List<Object?>).cast<String>(),
-      isExpensive: result[9] as bool?,
-      isConstrained: result[10] as bool?,
+      networkHandle: result[1] as int?,
+      primaryInterface: result[2] as String?,
+      interfaces: (result[3]! as List<Object?>).cast<String>(),
+      gateways: (result[4]! as List<Object?>).cast<String>(),
+      linkAddresses: (result[5]! as List<Object?>).cast<String>(),
+      routes: (result[6]! as List<Object?>).cast<String>(),
+      capabilities: (result[7]! as List<Object?>).cast<String>(),
+      isExpensive: result[8] as bool?,
+      isConstrained: result[9] as bool?,
+      interfacesSnapshot: result[10] as BridgeNetworkInterfacesSnapshot?,
     );
   }
 
@@ -159,7 +159,7 @@ class BridgeNetworkPathSnapshot {
     if (identical(this, other)) {
       return true;
     }
-    return _deepEquals(status, other.status) && _deepEquals(isInitial, other.isInitial) && _deepEquals(networkHandle, other.networkHandle) && _deepEquals(primaryInterface, other.primaryInterface) && _deepEquals(interfaces, other.interfaces) && _deepEquals(gateways, other.gateways) && _deepEquals(linkAddresses, other.linkAddresses) && _deepEquals(routes, other.routes) && _deepEquals(capabilities, other.capabilities) && _deepEquals(isExpensive, other.isExpensive) && _deepEquals(isConstrained, other.isConstrained);
+    return _deepEquals(status, other.status) && _deepEquals(networkHandle, other.networkHandle) && _deepEquals(primaryInterface, other.primaryInterface) && _deepEquals(interfaces, other.interfaces) && _deepEquals(gateways, other.gateways) && _deepEquals(linkAddresses, other.linkAddresses) && _deepEquals(routes, other.routes) && _deepEquals(capabilities, other.capabilities) && _deepEquals(isExpensive, other.isExpensive) && _deepEquals(isConstrained, other.isConstrained) && _deepEquals(interfacesSnapshot, other.interfacesSnapshot);
   }
 
   @override
@@ -168,7 +168,7 @@ class BridgeNetworkPathSnapshot {
 
   @override
   String toString() {
-    return 'BridgeNetworkPathSnapshot(status: $status, isInitial: $isInitial, networkHandle: $networkHandle, primaryInterface: $primaryInterface, interfaces: $interfaces, gateways: $gateways, linkAddresses: $linkAddresses, routes: $routes, capabilities: $capabilities, isExpensive: $isExpensive, isConstrained: $isConstrained)';
+    return 'BridgeNetworkPathSnapshot(status: $status, networkHandle: $networkHandle, primaryInterface: $primaryInterface, interfaces: $interfaces, gateways: $gateways, linkAddresses: $linkAddresses, routes: $routes, capabilities: $capabilities, isExpensive: $isExpensive, isConstrained: $isConstrained, interfacesSnapshot: $interfacesSnapshot)';
   }
 }
 
