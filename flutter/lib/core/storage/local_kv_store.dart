@@ -16,6 +16,11 @@ abstract interface class KvStore {
 
 /// A [KvStore] backed by a single JSON object on disk.
 ///
+/// Callers should provide a persistent platform directory via [FileKvStore.inDirectory]
+/// (for example from `path_provider`'s `getApplicationSupportDirectory()`) or an
+/// explicit [path], so platforms without `HOME` (such as Android) do not fall
+/// back to [Directory.systemTemp].
+///
 /// The file is loaded lazily once and cached in memory. Writes create the
 /// parent directory, go through a `.tmp` file that is then renamed into place,
 /// and are serialized so parallel writes cannot interleave. A missing or
@@ -23,9 +28,16 @@ abstract interface class KvStore {
 class FileKvStore implements KvStore {
   FileKvStore({String? path}) : _path = path ?? _defaultPath();
 
+  /// Creates a [FileKvStore] stored under `<directory>/tunn.sh/prefs.json`.
+  FileKvStore.inDirectory(Directory directory)
+    : _path = '${directory.path}/tunn.sh/prefs.json';
+
   final String _path;
   Future<Map<String, String>>? _loadFuture;
   Future<void> _writeQueue = Future<void>.value();
+
+  /// The absolute file path where preferences are stored.
+  String get path => _path;
 
   static String _defaultPath() {
     final home = Platform.environment['HOME'];

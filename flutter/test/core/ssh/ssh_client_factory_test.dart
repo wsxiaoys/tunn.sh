@@ -27,9 +27,46 @@ void main() {
     final rsaLine = 'ssh-rsa $rsaB64';
     final rsaFp = Uint8List.fromList(md5.convert(rsaRawBlob).bytes);
 
-    test('accepts any host key when expectedAuthorizedKey is empty or blank', () {
-      expect(verifySshHostKey('', 'ssh-ed25519', ed25519Fp), isTrue);
-      expect(verifySshHostKey('   \t\n  ', 'ssh-ed25519', ed25519Fp), isTrue);
+    test('fails closed when expectedAuthorizedKey is empty or blank by default', () {
+      expect(verifySshHostKey('', 'ssh-ed25519', ed25519Fp), isFalse);
+      expect(verifySshHostKey('   \t\n  ', 'ssh-ed25519', ed25519Fp), isFalse);
+    });
+
+    test('accepts empty or blank expectedAuthorizedKey only when allowUnpinned is true', () {
+      expect(
+        verifySshHostKey('', 'ssh-ed25519', ed25519Fp, allowUnpinned: true),
+        isTrue,
+      );
+      expect(
+        verifySshHostKey(
+          '   \t\n  ',
+          'ssh-ed25519',
+          ed25519Fp,
+          allowUnpinned: true,
+        ),
+        isTrue,
+      );
+      // Even with allowUnpinned: true, a non-empty malformed or mismatched key
+      // must still fail closed.
+      final badFp = Uint8List.fromList(ed25519Fp)..[0] ^= 0x01;
+      expect(
+        verifySshHostKey(
+          testEd25519PublicKeyOpenSsh,
+          'ssh-ed25519',
+          badFp,
+          allowUnpinned: true,
+        ),
+        isFalse,
+      );
+      expect(
+        verifySshHostKey(
+          'ssh-ed25519',
+          'ssh-ed25519',
+          ed25519Fp,
+          allowUnpinned: true,
+        ),
+        isFalse,
+      );
     });
 
     test('accepts matching pinned ed25519 key with optional whitespace and comment', () {
@@ -358,7 +395,7 @@ void main() {
       },
     );
 
-    test('direct TCP connect leaves identities null when privateKey is empty', () async {
+    test('direct TCP connect leaves identities null when privateKey is empty and fails closed when hostKey is empty', () async {
       final fakeSocket = FakeSshSocket();
       final factory = SshClientFactory(
         tunnDial: FakeTunnDial(),
@@ -379,6 +416,9 @@ void main() {
       });
 
       expect(client.identities, isNull);
+      final ed25519Blob = testEd25519PublicKeyOpenSsh.split(' ')[1];
+      final fp = _md5OfBase64(ed25519Blob);
+      expect(await client.onVerifyHostKey!('ssh-ed25519', fp), isFalse);
     });
 
     test('destroys opened socket and throws AppFailure when privateKey PEM is invalid', () async {
@@ -450,9 +490,10 @@ void main() {
     });
 
     test(
-      'falls back to bastion when tunnDial fails and wraps bastion dial failure in AppFailure',
+      'falls back to bastion when tunnDial fails, logs dial error, and wraps bastion dial failure in AppFailure',
       () async {
         final dial = FakeTunnDial(fail: true);
+        final logs = <String>[];
         String? tcpHost;
         int? tcpPort;
         const relay = RoomTarget(
@@ -479,6 +520,7 @@ void main() {
             tcpPort = port;
             throw const SocketException('Network unreachable');
           },
+          log: logs.add,
         );
 
         await expectLater(
@@ -495,6 +537,64 @@ void main() {
         );
         expect(tcpHost, 'relay.example.com');
         expect(tcpPort, 2222);
+        expect(logs, hasLength(1));
+        expect(logs.single, contains('tunnDial failed for gpu.tunn'));
+        expect(logs.single, contains('falling back to bastion'));
+      },
+    );
+
+    test(
+      'rethrows and logs host-key verification errors from tunnDial without falling back to bastion',
+      () async {
+        final logs = <String>[];
+        var tcpCalled = false;
+        const relay = RoomTarget(
+          id: 'relay-1',
+          name: 'relay',
+          host: 'relay.example.com',
+          port: 2222,
+          hostKey: testEd25519PublicKeyOpenSsh,
+        );
+        const node = RoomTarget(
+          id: 'node-gpu',
+          name: 'gpu',
+          host: 'gpu.tunn',
+          port: 22,
+          privateKey: testEd25519PrivateKeyPem,
+          bastionHostId: 'relay-1',
+        );
+
+        final factory = SshClientFactory(
+          resolveBastionHost: (id) => id == 'relay-1' ? relay : null,
+          tunnDial: _ThrowingTunnDial(
+            const AppFailure(
+              'Could not start the tunn dial link.',
+              'ssh: handshake failed: knownhosts: key mismatch',
+            ),
+          ),
+          tcpConnect: (_, _, {required Duration timeout}) async {
+            tcpCalled = true;
+            return FakeSshSocket();
+          },
+          log: logs.add,
+        );
+
+        await expectLater(
+          factory.connect(node),
+          throwsA(
+            isA<AppFailure>().having(
+              (e) => e.cause,
+              'cause',
+              'ssh: handshake failed: knownhosts: key mismatch',
+            ),
+          ),
+        );
+        expect(tcpCalled, isFalse);
+        expect(logs, hasLength(1));
+        expect(
+          logs.single,
+          contains('tunnDial host-key verification failed for gpu.tunn'),
+        );
       },
     );
 
@@ -628,6 +728,21 @@ class _RecordingTunnDial extends FakeTunnDial {
   }) {
     lastTimeout = timeout;
     return super.connect(target, keyPem: keyPem, timeout: timeout);
+  }
+}
+
+class _ThrowingTunnDial implements TunnDial {
+  _ThrowingTunnDial(this.error);
+
+  final Object error;
+
+  @override
+  Future<SSHSocket> connect(
+    TunnDialTarget target, {
+    required String keyPem,
+    required Duration timeout,
+  }) async {
+    throw error;
   }
 }
 

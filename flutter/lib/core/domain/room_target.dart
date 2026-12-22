@@ -54,7 +54,7 @@ class RoomTarget {
   final String platform;
 
   /// The target's pinned SSH host key in OpenSSH `authorized_keys` form
-  /// (`ssh-ed25519 AAAA…`). Empty for unpinned/legacy targets.
+  /// (`ssh-ed25519 AAAA…`). SSH host-key verification fails closed when empty.
   final String hostKey;
 
   /// The room ID this target belongs to, passed to the embedded dial bridge for

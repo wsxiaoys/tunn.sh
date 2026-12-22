@@ -4,7 +4,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
@@ -29,12 +29,15 @@ class SshClientFactory {
     this.resolveBastionHost,
     TunnDial? tunnDial,
     @visibleForTesting TcpSshSocketConnector? tcpConnect,
+    @visibleForTesting void Function(String message)? log,
   }) : _tunnDial = tunnDial ?? defaultTunnDial(),
-       _tcpConnect = tcpConnect ?? TcpSshSocket.connect;
+       _tcpConnect = tcpConnect ?? TcpSshSocket.connect,
+       _log = log ?? debugPrint;
 
   final BastionHostResolver? resolveBastionHost;
   final TunnDial? _tunnDial;
   final TcpSshSocketConnector _tcpConnect;
+  final void Function(String message) _log;
 
   Future<SSHClient> connect(RoomTarget host) async {
     SSHSocket? socket;
@@ -100,7 +103,18 @@ class SshClientFactory {
         keyPem: key,
         timeout: Duration(seconds: host.connectionTimeoutSeconds),
       );
-    } catch (_) {
+    } catch (error, stackTrace) {
+      if (_isHostKeyVerificationError(error)) {
+        _log(
+          '[ssh] tunnDial host-key verification failed for ${target.target}: '
+          '$error',
+        );
+        rethrow;
+      }
+      _log(
+        '[ssh] tunnDial failed for ${target.target}, falling back to bastion: '
+        '$error\n$stackTrace',
+      );
       return null;
     }
   }
@@ -222,18 +236,20 @@ void setDefaultTunnDialForTesting(TunnDial? dial) {
 /// against [expectedAuthorizedKey] (an OpenSSH `authorized_keys` line such as
 /// `ssh-ed25519 AAAA…`).
 ///
-/// Returns `true` when [expectedAuthorizedKey] is empty (unpinned/legacy
-/// targets). When non-empty, fails closed (`false`) if the expected key is
-/// malformed, the key type does not match, or the MD5 digest of the expected
-/// key blob differs from [presentedFingerprint].
+/// Fails closed (`false`) when [expectedAuthorizedKey] is empty unless
+/// [allowUnpinned] is explicitly `true`. When [expectedAuthorizedKey] is
+/// non-empty, fails closed (`false`) if the expected key is malformed, the key
+/// type does not match, or the MD5 digest of the expected key blob differs from
+/// [presentedFingerprint].
 bool verifySshHostKey(
   String expectedAuthorizedKey,
   String presentedType,
-  Uint8List presentedFingerprint,
-) {
+  Uint8List presentedFingerprint, {
+  bool allowUnpinned = false,
+}) {
   final trimmed = expectedAuthorizedKey.trim();
   if (trimmed.isEmpty) {
-    return true;
+    return allowUnpinned;
   }
   final parts = trimmed.split(RegExp(r'\s+'));
   if (parts.length < 2) {
@@ -266,4 +282,13 @@ bool verifySshHostKey(
     diff |= expectedDigest[i] ^ presentedFingerprint[i];
   }
   return diff == 0;
+}
+
+bool _isHostKeyVerificationError(Object error) {
+  final lower = error.toString().toLowerCase();
+  return lower.contains('host key mismatch') ||
+      lower.contains('hostkey mismatch') ||
+      lower.contains('knownhosts: key mismatch') ||
+      lower.contains('host key verification failed') ||
+      lower.contains('hostkey verification failed');
 }
