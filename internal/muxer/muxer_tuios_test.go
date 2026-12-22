@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -107,8 +108,13 @@ func TestTuiosTabsFixtures(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Tabs err = %v", err)
 	}
-	if cwd != "/tmp" {
-		t.Errorf("cwd = %q, want /tmp", cwd)
+	wantCwd := "/tmp"
+	if runtime.GOOS == "windows" {
+		// Fixture captures a POSIX /tmp cwd, which dir() rejects on Windows.
+		wantCwd = ""
+	}
+	if cwd != wantCwd {
+		t.Errorf("cwd = %q, want %q", cwd, wantCwd)
 	}
 	if len(tabs) != 2 {
 		t.Fatalf("len(tabs) = %d, want 2: %+v", len(tabs), tabs)
@@ -408,6 +414,9 @@ func TestTuiosFocusedCwd(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "fixture with session" && runtime.GOOS == "windows" {
+				t.Skip("fixture uses POSIX /tmp cwd")
+			}
 			var gotCall string
 			withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
 				gotCall = strings.TrimSpace(name + " " + strings.Join(args, " "))

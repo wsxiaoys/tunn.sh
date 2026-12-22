@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1093,6 +1094,7 @@ func TestNewTabPromptHerdrAndZellij(t *testing.T) {
 func TestApplyWorkspaceFallback(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	tabs := []Tab{
 		// Fallback from paneCwd (with trailing slash cleaned).
 		{ID: "t1", Title: "api", paneCwd: "/work/repos/api/"},
@@ -1109,11 +1111,13 @@ func TestApplyWorkspaceFallback(t *testing.T) {
 	}
 	applyWorkspaceFallback(tabs)
 
-	if tabs[0].Workspace != "/work/repos/api" || tabs[0].WorkspaceLabel != "api" {
-		t.Errorf("tab[0] = (%q, %q), want (/work/repos/api, api)", tabs[0].Workspace, tabs[0].WorkspaceLabel)
+	wantAPI := filepath.FromSlash("/work/repos/api")
+	wantRoot := filepath.FromSlash("/")
+	if tabs[0].Workspace != wantAPI || tabs[0].WorkspaceLabel != "api" {
+		t.Errorf("tab[0] = (%q, %q), want (%q, api)", tabs[0].Workspace, tabs[0].WorkspaceLabel, wantAPI)
 	}
-	if tabs[1].Workspace != "/" || tabs[1].WorkspaceLabel != "/" {
-		t.Errorf("tab[1] = (%q, %q), want (/, /)", tabs[1].Workspace, tabs[1].WorkspaceLabel)
+	if tabs[1].Workspace != wantRoot || tabs[1].WorkspaceLabel != wantRoot {
+		t.Errorf("tab[1] = (%q, %q), want (%q, %q)", tabs[1].Workspace, tabs[1].WorkspaceLabel, wantRoot, wantRoot)
 	}
 	if tabs[2].Workspace != home || tabs[2].WorkspaceLabel != "~" {
 		t.Errorf("tab[2] = (%q, %q), want (%q, ~)", tabs[2].Workspace, tabs[2].WorkspaceLabel, home)
@@ -1217,6 +1221,9 @@ func TestHerdrCwdLabelAndApp(t *testing.T) {
 
 func TestTildePath(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("tildePath prefix check uses POSIX '/' separator")
+	}
 	cases := []struct {
 		dir  string
 		home string

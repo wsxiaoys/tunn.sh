@@ -253,11 +253,7 @@ func TestHCEnsureAttachUnit(t *testing.T) {
 	})
 
 	t.Run("zero-state starts core via hc server start when HC_SOCKET unset", func(t *testing.T) {
-		tmp, err := os.MkdirTemp("/tmp", "hc-zstart-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+		tmp := t.TempDir()
 		withEnviron(t, []string{
 			"XDG_RUNTIME_DIR=" + tmp,
 			"XDG_STATE_HOME=" + filepath.Join(tmp, "state"),

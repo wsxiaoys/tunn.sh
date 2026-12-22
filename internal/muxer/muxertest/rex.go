@@ -133,6 +133,9 @@ func NewFakeRexServer(t *testing.T) *FakeRexServer {
 // NewFakeRexServerAt starts a FakeRexServer listening on sockPath.
 func NewFakeRexServerAt(t *testing.T, sockPath string) *FakeRexServer {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("rex Unix domain socket server requires Unix")
+	}
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
 		t.Fatalf("MkdirAll %s: %v", filepath.Dir(sockPath), err)
 	}
