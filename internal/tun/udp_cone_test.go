@@ -920,13 +920,13 @@ func TestOverCapUDPDropsSilentlyWithoutICMP(t *testing.T) {
 			t.Fatalf("c2 Read err = %v (type %T), want timeout (no ICMP ECONNREFUSED)", err, err)
 		}
 
+		const wantLog = "udp session limit (1) reached; dropping"
+		eventually(t, 2*time.Second, "over-cap UDP drop log line", func() bool {
+			return strings.Contains(logBuf.String(), wantLog)
+		})
+
 		if got := h.clientStack.Stats().ICMP.V4.PacketsReceived.DstUnreachable.Value(); got != 0 {
 			t.Fatalf("clientStack ICMPv4 DstUnreachable received = %d, want 0", got)
-		}
-
-		const wantLog = "udp session limit (1) reached; dropping"
-		if logs := logBuf.String(); !strings.Contains(logs, wantLog) {
-			t.Fatalf("log buffer = %q, want substring %q", logs, wantLog)
 		}
 	}
 

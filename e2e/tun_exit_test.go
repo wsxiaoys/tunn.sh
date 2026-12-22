@@ -1,3 +1,5 @@
+//go:build !windows
+
 package e2e
 
 import (
@@ -158,7 +160,14 @@ func newE2ETUNClientStack(t *testing.T, dev *e2ePipeTUN, mtu int) *e2eTUNClientS
 		AddressWithPrefix: netip.MustParsePrefix("10.0.0.2/24"),
 	}, stack.AddressProperties{}); err != nil {
 		s.Close()
-		t.Fatalf("client AddProtocolAddress: %s", err)
+		t.Fatalf("client AddProtocolAddress v4: %s", err)
+	}
+	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: netip.MustParsePrefix("fd00::2/64"),
+	}, stack.AddressProperties{}); err != nil {
+		s.Close()
+		t.Fatalf("client AddProtocolAddress v6: %s", err)
 	}
 	s.SetRouteTable([]tcpip.Route{
 		{Destination: header.IPv4EmptySubnet, NIC: 1},
@@ -272,7 +281,7 @@ func (cs *e2eTUNClientStack) dialUDP(ip netip.Addr, port uint16) (*gonet.UDPConn
 	return gonet.DialUDP(cs.stack, nil, raddr, proto)
 }
 
-func (cs *e2eTUNClientStack) queryDNSA(t *testing.T, domain string) netip.Addr {
+func (cs *e2eTUNClientStack) queryDNS(t *testing.T, domain string, qtype dnsmessage.Type) dnsmessage.Message {
 	t.Helper()
 	conn, err := cs.dialUDP(tun.DefaultDNSAddr, 53)
 	if err != nil {
@@ -298,7 +307,7 @@ func (cs *e2eTUNClientStack) queryDNSA(t *testing.T, domain string) netip.Addr {
 	}
 	if err := b.Question(dnsmessage.Question{
 		Name:  dnsName,
-		Type:  dnsmessage.TypeA,
+		Type:  qtype,
 		Class: dnsmessage.ClassINET,
 	}); err != nil {
 		t.Fatal(err)
@@ -321,18 +330,34 @@ func (cs *e2eTUNClientStack) queryDNSA(t *testing.T, domain string) netip.Addr {
 		t.Fatalf("unpack DNS response: %v", err)
 	}
 	if len(msg.Answers) == 0 {
-		t.Fatalf("DNS response for %q has 0 answers (rcode=%v)", domain, msg.Header.RCode)
+		t.Fatalf("DNS response for %q (%v) has 0 answers (rcode=%v)", domain, qtype, msg.Header.RCode)
 	}
+	return msg
+}
+
+func (cs *e2eTUNClientStack) queryDNSA(t *testing.T, domain string) netip.Addr {
+	t.Helper()
+	msg := cs.queryDNS(t, domain, dnsmessage.TypeA)
 	a, ok := msg.Answers[0].Body.(*dnsmessage.AResource)
 	if !ok {
-		t.Fatalf("DNS answer for %q is %T, want *dnsmessage.AResource", domain, msg.Answers[0].Body)
+		t.Fatalf("DNS A answer for %q is %T, want *dnsmessage.AResource", domain, msg.Answers[0].Body)
 	}
 	return netip.AddrFrom4(a.A)
 }
 
-func startE2ETCPEcho(t *testing.T) (string, func()) {
+func (cs *e2eTUNClientStack) queryDNSAAAA(t *testing.T, domain string) netip.Addr {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	msg := cs.queryDNS(t, domain, dnsmessage.TypeAAAA)
+	aaaa, ok := msg.Answers[0].Body.(*dnsmessage.AAAAResource)
+	if !ok {
+		t.Fatalf("DNS AAAA answer for %q is %T, want *dnsmessage.AAAAResource", domain, msg.Answers[0].Body)
+	}
+	return netip.AddrFrom16(aaaa.AAAA)
+}
+
+func startE2ETCPEcho(t *testing.T, network, addr string) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen(network, addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,7 +376,26 @@ func startE2ETCPEcho(t *testing.T) (string, func()) {
 	return ln.Addr().String(), func() { _ = ln.Close() }
 }
 
-func startE2EMockUpstreamDNS(t *testing.T, answerIP [4]byte) (string, func()) {
+func startE2EUDPEchoV6(t *testing.T) (*net.UDPAddr, func()) {
+	t.Helper()
+	pc, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			n, raddr, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteToUDP(buf[:n], raddr)
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr), func() { _ = pc.Close() }
+}
+
+func startE2EMockUpstreamDNS(t *testing.T, answerV4 [4]byte, answerV6 [16]byte) (string, func()) {
 	t.Helper()
 	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -388,13 +432,23 @@ func startE2EMockUpstreamDNS(t *testing.T, answerIP [4]byte) (string, func()) {
 			if err := b.StartAnswers(); err != nil {
 				continue
 			}
-			if q.Type == dnsmessage.TypeA {
+			switch q.Type {
+			case dnsmessage.TypeA:
 				if err := b.AResource(dnsmessage.ResourceHeader{
 					Name:  q.Name,
 					Type:  dnsmessage.TypeA,
 					Class: dnsmessage.ClassINET,
 					TTL:   60,
-				}, dnsmessage.AResource{A: answerIP}); err != nil {
+				}, dnsmessage.AResource{A: answerV4}); err != nil {
+					continue
+				}
+			case dnsmessage.TypeAAAA:
+				if err := b.AAAAResource(dnsmessage.ResourceHeader{
+					Name:  q.Name,
+					Type:  dnsmessage.TypeAAAA,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				}, dnsmessage.AAAAResource{AAAA: answerV6}); err != nil {
 					continue
 				}
 			}
@@ -414,19 +468,23 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 	m := newDirectMesh(t, server.Config{})
 
 	// Local echo servers backing the real exit node's outbound DialTCP/ListenUDP.
-	exitTCPEchoAddr, stopExitTCPEcho := startE2ETCPEcho(t)
+	exitTCPEchoAddr, stopExitTCPEcho := startE2ETCPEcho(t, "tcp4", "127.0.0.1:0")
 	defer stopExitTCPEcho()
 	exitUDPEchoAddr, stopExitUDPEcho := startE2EUDPEcho(t)
 	defer stopExitUDPEcho()
 
-	// Local echo servers for the Direct fallback phase after exitClient.Clear().
-	directTCPEchoAddr, stopDirectTCPEcho := startE2ETCPEcho(t)
+	// Local IPv6 loopback (::1) echo servers for the Direct fallback phase after
+	// exitClient.Clear(). Using ::1 (which is NOT in eng.bypassIPs, unlike
+	// 127.0.0.1 from DirectHosts/relayAddr) ensures TCP and UDP genuinely
+	// traverse router.Match -> ActionExit && !exitActive() -> ActionDirect.
+	directTCPEchoAddr, stopDirectTCPEcho := startE2ETCPEcho(t, "tcp6", "[::1]:0")
 	defer stopDirectTCPEcho()
-	directUDPEchoAddr, stopDirectUDPEcho := startE2EUDPEcho(t)
+	directUDPEchoAddr, stopDirectUDPEcho := startE2EUDPEchoV6(t)
 	defer stopDirectUDPEcho()
 
-	// Mock direct upstream DNS returning 127.0.0.1 for ActionDirect lookups.
-	upstreamDNSAddr, stopUpstreamDNS := startE2EMockUpstreamDNS(t, [4]byte{127, 0, 0, 1})
+	// Mock direct upstream DNS returning 127.0.0.1 (A) and ::1 (AAAA) for
+	// ActionDirect lookups.
+	upstreamDNSAddr, stopUpstreamDNS := startE2EMockUpstreamDNS(t, [4]byte{127, 0, 0, 1}, netip.MustParseAddr("::1").As16())
 	defer stopUpstreamDNS()
 
 	publicIP := netip.MustParseAddr("93.184.216.34")
@@ -465,6 +523,8 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 
 	var logBuf e2eSyncBuffer
 	var engPtr atomic.Pointer[tun.Engine]
+	var bypassMu sync.Mutex
+	reportedBypassIPs := make(map[netip.Addr]struct{})
 	protectFD := func(int) error { return nil }
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -490,6 +550,11 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 			return netip.Addr{}, errors.New("tun: engine unavailable")
 		},
 		OnBypassIP: func(ip netip.Addr) {
+			if ip.IsValid() {
+				bypassMu.Lock()
+				reportedBypassIPs[ip.Unmap()] = struct{}{}
+				bypassMu.Unlock()
+			}
 			if eng := engPtr.Load(); eng != nil {
 				eng.AddBypassIP(ip)
 			}
@@ -637,10 +702,20 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 		t.Fatalf("exitSrv.ListenUDP hits = %d, want 1", hits)
 	}
 
-	// 2. Anti-loopback bypass: active exit RemoteIP and relay IP must both be bypassed.
+	// 2. Anti-loopback bypass: active exit RemoteIP must be reported via
+	// OnBypassIP and marked bypassed in tun.Engine alongside the relay IP.
+	// Distinct Exit.RemoteIP() vs DirectHosts isolation is unit-tested in
+	// internal/tun.TestIsBypassIPDirectHostsAndExitRemoteIP because directMesh
+	// uses loopback for both the relay and the local exit node.
 	activeRemoteIP := exitClient.RemoteIP()
 	if !activeRemoteIP.IsValid() {
 		t.Fatal("exitClient.RemoteIP() is invalid while exit is active")
+	}
+	bypassMu.Lock()
+	_, reported := reportedBypassIPs[activeRemoteIP.Unmap()]
+	bypassMu.Unlock()
+	if !reported {
+		t.Fatalf("active exit RemoteIP %v was not reported via tnet.Config.OnBypassIP", activeRemoteIP)
 	}
 	if !eng.IsBypassIP(activeRemoteIP) {
 		t.Fatalf("eng.IsBypassIP(%v) = false, want true for active exit RemoteIP", activeRemoteIP)
@@ -656,13 +731,17 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 	}
 
 	// With exit cleared, an ActionExit domain must bypass Fake-IP allocation and
-	// resolve via UpstreamDNS directly to 127.0.0.1.
-	directIP := clientStack.queryDNSA(t, "fallback.example.com")
+	// resolve via UpstreamDNS directly to ::1 (which is NOT in eng.bypassIPs,
+	// so TCP/UDP must traverse router.Match -> ActionExit && !exitActive()).
+	directIP := clientStack.queryDNSAAAA(t, "fallback.example.com")
 	if tun.DefaultFakeIPPrefix.Contains(directIP) {
-		t.Fatalf("DNS after exitClient.Clear() returned Fake-IP %v, want direct IP 127.0.0.1", directIP)
+		t.Fatalf("DNS after exitClient.Clear() returned Fake-IP %v, want direct IP ::1", directIP)
 	}
-	if directIP != netip.MustParseAddr("127.0.0.1") {
-		t.Fatalf("DNS after exitClient.Clear() = %v, want 127.0.0.1", directIP)
+	if directIP != netip.MustParseAddr("::1") {
+		t.Fatalf("DNS after exitClient.Clear() = %v, want ::1", directIP)
+	}
+	if eng.IsBypassIP(directIP) {
+		t.Fatalf("eng.IsBypassIP(%v) = true, want false so direct fallback does not short-circuit through bypassIPs", directIP)
 	}
 
 	// Direct TCP echo succeeds without touching exitSrv.
