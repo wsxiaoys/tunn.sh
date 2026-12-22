@@ -1106,15 +1106,31 @@ func collapseWhitespace(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+func swiftKindAllowsOptional(kind string) bool {
+	switch kind {
+	case "char*", "uint8_t*", "void*":
+		return true
+	default:
+		return strings.HasPrefix(kind, "fn(")
+	}
+}
+
 func normalizeSwiftType(raw string, aliases map[string]string, visiting map[string]bool) (string, error) {
+	return normalizeSwiftTypeInner(raw, aliases, visiting, 0)
+}
+
+func normalizeSwiftTypeInner(raw string, aliases map[string]string, visiting map[string]bool, outerOptionalDepth int) (string, error) {
 	s := collapseWhitespace(raw)
 	if s == "" {
 		return "", fmt.Errorf("empty Swift type")
 	}
 
-	// Unwrap optional/IUO suffix and matching outer parentheses (keeping "()" as Void).
+	// Unwrap optional/IUO suffix and matching outer parentheses (keeping "()" as Void),
+	// tracking optional depth so nested optionals and optional scalars/Void are rejected.
+	optionalDepth := 0
 	for {
 		if strings.HasSuffix(s, "?") || strings.HasSuffix(s, "!") {
+			optionalDepth++
 			s = strings.TrimSpace(s[:len(s)-1])
 			continue
 		}
@@ -1125,8 +1141,20 @@ func normalizeSwiftType(raw string, aliases map[string]string, visiting map[stri
 		break
 	}
 
+	totalOptional := outerOptionalDepth + optionalDepth
+	if totalOptional > 1 {
+		return "", fmt.Errorf("nested optional Swift FFI type %q is not C ABI-compatible", raw)
+	}
+
+	checkOptional := func(kind string) (string, error) {
+		if totalOptional > 0 && !swiftKindAllowsOptional(kind) {
+			return "", fmt.Errorf("optional non-pointer Swift FFI type %q (%s) is not C ABI-compatible", raw, kind)
+		}
+		return kind, nil
+	}
+
 	if s == "Void" || s == "()" {
-		return "void", nil
+		return checkOptional("void")
 	}
 
 	if strings.HasPrefix(s, "@convention") {
@@ -1149,7 +1177,7 @@ func normalizeSwiftType(raw string, aliases map[string]string, visiting map[stri
 			return "", fmt.Errorf("missing '->' return type in Swift @convention(c) type %q", raw)
 		}
 		retStr := strings.TrimSpace(afterParams[2:])
-		retKind, err := normalizeSwiftType(retStr, aliases, visiting)
+		retKind, err := normalizeSwiftTypeInner(retStr, aliases, visiting, 0)
 		if err != nil {
 			return "", err
 		}
@@ -1163,14 +1191,14 @@ func normalizeSwiftType(raw string, aliases map[string]string, visiting map[stri
 				if colon := indexTopLevel(p, ":"); colon >= 0 {
 					p = strings.TrimSpace(p[colon+1:])
 				}
-				pk, err := normalizeSwiftType(p, aliases, visiting)
+				pk, err := normalizeSwiftTypeInner(p, aliases, visiting, 0)
 				if err != nil {
 					return "", err
 				}
 				paramKinds = append(paramKinds, pk)
 			}
 		}
-		return fmt.Sprintf("fn(%s)->%s", strings.Join(paramKinds, ","), retKind), nil
+		return checkOptional(fmt.Sprintf("fn(%s)->%s", strings.Join(paramKinds, ","), retKind))
 	}
 
 	if target, ok := aliases[s]; ok {
@@ -1179,31 +1207,31 @@ func normalizeSwiftType(raw string, aliases map[string]string, visiting map[stri
 		}
 		visiting[s] = true
 		defer delete(visiting, s)
-		return normalizeSwiftType(target, aliases, visiting)
+		return normalizeSwiftTypeInner(target, aliases, visiting, totalOptional)
 	}
 
 	compact := strings.ReplaceAll(s, " ", "")
 	switch compact {
 	case "UnsafePointer<CChar>", "UnsafeMutablePointer<CChar>",
 		"UnsafePointer<Int8>", "UnsafeMutablePointer<Int8>":
-		return "char*", nil
+		return checkOptional("char*")
 	case "UnsafePointer<UInt8>", "UnsafeMutablePointer<UInt8>",
 		"UnsafePointer<CUnsignedChar>", "UnsafeMutablePointer<CUnsignedChar>":
-		return "uint8_t*", nil
+		return checkOptional("uint8_t*")
 	case "UnsafeRawPointer", "UnsafeMutableRawPointer":
-		return "void*", nil
+		return checkOptional("void*")
 	case "Int32":
-		return "int32_t", nil
+		return checkOptional("int32_t")
 	case "CInt":
-		return "int", nil
+		return checkOptional("int")
 	case "UInt32":
-		return "uint32_t", nil
+		return checkOptional("uint32_t")
 	case "CUnsignedInt":
-		return "uint", nil
+		return checkOptional("uint")
 	case "Int64":
-		return "int64_t", nil
+		return checkOptional("int64_t")
 	case "UInt64":
-		return "uint64_t", nil
+		return checkOptional("uint64_t")
 	}
 
 	return "", fmt.Errorf("unsupported Swift FFI type %q", raw)
@@ -1759,6 +1787,53 @@ private typealias BadCallback = @convention(c) (UnsafePointer<CChar>?, Int32) ->
 private func c_status(_ fn: BadCallback?)
 `,
 			wantErr: `parameter 1 type mismatch`,
+		},
+		{
+			name: "swift/optional-scalar-rejected",
+			kind: "swift",
+			src: `
+@_silgen_name("tunn_tun_start")
+private func c_start(_ fd: Int32?, _ mtu: Int32, _ relay: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+`,
+			wantErr: `optional non-pointer Swift FFI type`,
+		},
+		{
+			name: "swift/optional-void-rejected",
+			kind: "swift",
+			src: `
+@_silgen_name("tunn_dial_free")
+private func c_free(_ ptr: UnsafeMutablePointer<CChar>?) -> Void?
+`,
+			wantErr: `optional non-pointer Swift FFI type`,
+		},
+		{
+			name: "swift/double-optional-pointer-rejected",
+			kind: "swift",
+			src: `
+@_silgen_name("tunn_dial_free")
+private func c_free(_ ptr: UnsafeMutablePointer<CChar>??)
+`,
+			wantErr: `nested optional Swift FFI type`,
+		},
+		{
+			name: "swift/double-optional-typealias-rejected",
+			kind: "swift",
+			src: `
+private typealias OptStatusCb = (@convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Void)?
+@_silgen_name("tunn_tun_set_status_callback")
+private func c_status(_ fn: OptStatusCb?)
+`,
+			wantErr: `nested optional Swift FFI type`,
+		},
+		{
+			name: "swift/optional-scalar-typealias-rejected",
+			kind: "swift",
+			src: `
+private typealias MyInt32 = Int32
+@_silgen_name("tunn_tun_start")
+private func c_start(_ fd: MyInt32?, _ mtu: Int32, _ relay: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+`,
+			wantErr: `optional non-pointer Swift FFI type`,
 		},
 		{
 			name:    "swift/empty-file",
