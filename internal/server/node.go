@@ -78,12 +78,15 @@ func parseNodeSetArgs(raw string) (nodeSetOpts, error) {
 	if len(words) < 2 || words[0].s != "node" || words[1].s != "set" {
 		return o, errors.New("bad command")
 	}
-	isFlag := func(w string) bool {
-		switch w {
+	isFlag := func(w word) bool {
+		switch w.s {
 		case "--name", "--note", "-h", "--help":
 			return true
 		}
-		return strings.HasPrefix(w, "--name=") || strings.HasPrefix(w, "--note=")
+		if strings.HasPrefix(w.s, "--name=") || strings.HasPrefix(w.s, "--note=") {
+			return true
+		}
+		return len(w.s) > 2 && strings.HasPrefix(w.s, "--") && w.start < len(raw) && raw[w.start] != '"' && raw[w.start] != '\''
 	}
 	for i := 2; i < len(words); i++ {
 		w := words[i].s
@@ -114,7 +117,7 @@ func parseNodeSetArgs(raw string) (nodeSetOpts, error) {
 			_, v, _ := strings.Cut(w, "=")
 			if o.target != "" && v != "" {
 				j := i + 1
-				for j < len(words) && !isFlag(words[j].s) {
+				for j < len(words) && !isFlag(words[j]) {
 					j++
 				}
 				if j > i+1 {
@@ -126,7 +129,7 @@ func parseNodeSetArgs(raw string) (nodeSetOpts, error) {
 			o.hasNote = true
 		case w == "--note":
 			if o.target == "" {
-				if i+1 >= len(words) || isFlag(words[i+1].s) {
+				if i+1 >= len(words) || isFlag(words[i+1]) {
 					return o, errors.New("--note requires a value (use --note= to clear)")
 				}
 				o.note = words[i+1].s
@@ -135,7 +138,7 @@ func parseNodeSetArgs(raw string) (nodeSetOpts, error) {
 				continue
 			}
 			j := i + 1
-			for j < len(words) && !isFlag(words[j].s) {
+			for j < len(words) && !isFlag(words[j]) {
 				j++
 			}
 			switch n := j - (i + 1); {
@@ -324,7 +327,7 @@ func (s *Server) writeNodeSetHelp(w io.Writer) {
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
 	lines := [][2]string{
 		{"--name <new>", "rename the node"},
-		{"--note <text>", "set the node's note (--note= or --note \"\" clears it)"},
+		{"--note <text>", "set the node's note (--note= clears it)"},
 	}
 	for _, l := range lines {
 		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
