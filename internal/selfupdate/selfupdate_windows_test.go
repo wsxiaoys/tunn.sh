@@ -6,12 +6,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
 // TestReplaceRunningExeWindows verifies that ReplaceFile swaps a genuinely
-// running Windows executable by moving the locked binary aside to .old and
-// installing the replacement at dst.
+// running Windows executable by moving the locked binary aside to a per-process
+// .old.<pid> backup and installing the replacement at dst.
 func TestReplaceRunningExeWindows(t *testing.T) {
 	dir := t.TempDir()
 	exe, err := os.Executable()
@@ -69,8 +70,12 @@ func TestReplaceRunningExeWindows(t *testing.T) {
 	if string(got) != string(want) {
 		t.Fatalf("dst content mismatch: got %d bytes, want %d bytes", len(got), len(want))
 	}
-	if _, err := os.Stat(dst + ".old"); err != nil {
-		t.Fatalf("expected locked .old binary to remain while child runs: %v", err)
+	bak := dst + ".old." + strconv.Itoa(os.Getpid())
+	if _, err := os.Stat(bak); err != nil {
+		t.Fatalf("expected locked %s backup to remain while child runs: %v", bak, err)
+	}
+	if _, err := os.Stat(dst + ".old"); !os.IsNotExist(err) {
+		t.Fatalf("unexpected fixed .old backup after replace: %v", err)
 	}
 }
 
