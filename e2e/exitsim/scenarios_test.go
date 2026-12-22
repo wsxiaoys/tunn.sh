@@ -229,7 +229,7 @@ func TestExitSimAMPLateralSwitchAndExclude(t *testing.T) {
 }
 
 // TestExitSimPortHopAndExhaustionFailover verifies:
-//  1. Blackholing the active client 5-tuple on Exit triggers source-port hop
+//  1. Degrading the active client 5-tuple on Exit triggers source-port hop
 //     recovery onto a fresh client source port (natlab stats confirm traffic
 //     on the new source port).
 //  2. Exhausting the port-hop budget fires Closed(), records the degraded IP
