@@ -73,6 +73,11 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 	fp.Store("pre-roam")
 	subscribed := make(chan struct{})
 	var subOnce sync.Once
+	// seeded closes on probeOnNetworkChange's first startup fingerprint read
+	// (resume_runner.go:31), so waiting on it before fp.Store("post-roam")
+	// guarantees initFP latches "pre-roam" regardless of goroutine scheduling.
+	seeded := make(chan struct{})
+	var seededOnce sync.Once
 	netChanges := make(chan link.NetChange)
 	netProbe := make(chan struct{})
 	tr := newRoamPoolRecordingTransport(clock.Now, make(chan struct{}, 8))
@@ -91,7 +96,11 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 	}, tr)
 	r.now = clock.Now
 	r.newTimer = clock.NewTimer
-	r.snapshotFn = func() string { return fp.Load().(string) }
+	r.snapshotFn = func() string {
+		v := fp.Load().(string)
+		seededOnce.Do(func() { close(seeded) })
+		return v
+	}
 	r.setPathTier(pathRelay)
 
 	ctx1, cancel1 := context.WithCancel(context.Background())
@@ -105,6 +114,11 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 	case <-subscribed:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for probeOnNetworkChange to subscribe")
+	}
+	select {
+	case <-seeded:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for probeOnNetworkChange to snapshot initial fingerprint")
 	}
 
 	roamAt := clock.Now()
