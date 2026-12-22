@@ -119,6 +119,8 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdDiag(sess, args[1:])
 	case "push":
 		code = s.cmdPush(sess, args[1:])
+	case "node":
+		code = s.cmdNode(sess, args[1:], res, ok)
 	case "help", "--help", "-h":
 		s.writeHelp(sess)
 	default:
@@ -204,6 +206,7 @@ func (s *Server) writeHelp(w io.Writer) {
 		{c + " connect --code <code> [--name <name>] | sh", "join with an invite code minted in the TUI ([1] nodes → i)"},
 		{c + " install [--ps1] | sh", "install tunn, ssh config, and agent skill on this machine (--ps1 for PowerShell)"},
 		{c + " info [--json]", "the nodes you can reach: OS and commands to use"},
+		{c + " node <set|rm> ...", "rename, annotate, or remove a node"},
 		{"ssh <name>.tunn", "login shell on a node (or its --shell command) (E2EE)"},
 		{"ssh <name>.tunn '<cmd>'", "run a command; scp/sftp/rsync work too"},
 		{"ssh -N -L <port>:127.0.0.1:<port> <name>.tunn", "forward a node's loopback port to your machine"},
