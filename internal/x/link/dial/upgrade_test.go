@@ -54,8 +54,8 @@ func TestAcceptUpgradePolicy(t *testing.T) {
 		{"direct-wan-insufficient-gain-from-degraded-relay", "direct-wan", 560 * time.Millisecond, true, 600 * time.Millisecond, false},
 		{"direct-wan-too-slow-from-degraded-relay", "direct-wan", 1300 * time.Millisecond, true, 600 * time.Millisecond, false},
 		{"peer-relay-faster", "peer-relay", 10 * time.Millisecond, true, rtt, true},
-		{"peer-relay-within-hysteresis", "peer-relay", 30 * time.Millisecond, true, rtt, true},
-		{"peer-relay-slower", "peer-relay", 45 * time.Millisecond, true, rtt, false},
+		{"peer-relay-within-hysteresis", "peer-relay", 55 * time.Millisecond, true, rtt, true},
+		{"peer-relay-slower", "peer-relay", 65 * time.Millisecond, true, rtt, false},
 		{"peer-relay-far-slower", "peer-relay", 500 * time.Millisecond, true, rtt, false},
 		{"peer-relay-unknown-relay", "peer-relay", 100 * time.Millisecond, false, 0, true},
 	}
@@ -750,10 +750,10 @@ func TestPeerRelayLateralHysteresis(t *testing.T) {
 	}
 	if shouldSwitch(
 		pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: ms(90)},
-		pathSnapshot{Tier: pathPeerRelay, Kind: "peer-relay", RTT: ms(100)},
+		pathSnapshot{Tier: pathPeerRelay, Kind: "peer-relay", RTT: ms(115)},
 		switchOpts{IgnoreDwell: true},
 	) {
-		t.Error("slower 100ms peer-relay over 90ms relay should be rejected")
+		t.Error("slower 115ms peer-relay over 90ms relay should be rejected")
 	}
 }
 

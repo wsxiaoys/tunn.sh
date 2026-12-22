@@ -15,33 +15,33 @@ func TestPathScoreTierBonusesAndEffectiveCost(t *testing.T) {
 	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct", RTT: ms(100)}); got != ms(25) {
 		t.Fatalf("effectiveCost(kind=direct 100ms) = %s, want 25ms", got)
 	}
-	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100)}); got != ms(70) {
-		t.Fatalf("effectiveCost(direct-wan 100ms) = %s, want 70ms", got)
+	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100)}); got != ms(55) {
+		t.Fatalf("effectiveCost(direct-wan 100ms) = %s, want 55ms", got)
 	}
-	if got := effectiveCost(pathSnapshot{Tier: pathPeerRelay, RTT: ms(100)}); got != ms(75) {
-		t.Fatalf("effectiveCost(peer-relay 100ms) = %s, want 75ms", got)
+	if got := effectiveCost(pathSnapshot{Tier: pathPeerRelay, RTT: ms(100)}); got != ms(60) {
+		t.Fatalf("effectiveCost(peer-relay 100ms) = %s, want 60ms", got)
 	}
 	if got := effectiveCost(pathSnapshot{Tier: pathRelay, RTT: ms(100)}); got != ms(100) {
 		t.Fatalf("effectiveCost(relay 100ms) = %s, want 100ms", got)
 	}
-	if got := effectiveCost(pathSnapshot{Tier: pathRelay, Kind: "direct-wan", RTT: ms(100)}); got != ms(70) {
-		t.Fatalf("effectiveCost(kind=direct-wan 100ms) = %s, want 70ms", got)
+	if got := effectiveCost(pathSnapshot{Tier: pathRelay, Kind: "direct-wan", RTT: ms(100)}); got != ms(55) {
+		t.Fatalf("effectiveCost(kind=direct-wan 100ms) = %s, want 55ms", got)
 	}
 	if got := effectiveCost(pathSnapshot{Tier: pathDirect, RTT: ms(100), LossDeg: true}); got != ms(325) {
 		t.Fatalf("effectiveCost(direct 100ms lossDeg) = %s, want 325ms", got)
 	}
 	// Soft-loss penalty: <3% adds 0, 3% -> +30ms, 5% -> +50ms, 10% -> +100ms.
-	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100), LossRate: 0.02}); got != ms(70) {
-		t.Fatalf("effectiveCost(direct-wan 100ms 2%% loss) = %s, want 70ms", got)
+	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100), LossRate: 0.02}); got != ms(55) {
+		t.Fatalf("effectiveCost(direct-wan 100ms 2%% loss) = %s, want 55ms", got)
 	}
-	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100), LossRate: 0.03}); got != ms(100) {
-		t.Fatalf("effectiveCost(direct-wan 100ms 3%% loss) = %s, want 100ms", got)
+	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100), LossRate: 0.03}); got != ms(85) {
+		t.Fatalf("effectiveCost(direct-wan 100ms 3%% loss) = %s, want 85ms", got)
 	}
-	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100), LossRate: 0.05}); got != ms(120) {
-		t.Fatalf("effectiveCost(direct-wan 100ms 5%% loss) = %s, want 120ms", got)
+	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100), LossRate: 0.05}); got != ms(105) {
+		t.Fatalf("effectiveCost(direct-wan 100ms 5%% loss) = %s, want 105ms", got)
 	}
-	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100), LossRate: 0.10}); got != ms(170) {
-		t.Fatalf("effectiveCost(direct-wan 100ms 10%% loss) = %s, want 170ms", got)
+	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100), LossRate: 0.10}); got != ms(155) {
+		t.Fatalf("effectiveCost(direct-wan 100ms 10%% loss) = %s, want 155ms", got)
 	}
 	if !(pathSnapshot{Tier: pathDirect, RTT: ms(100), LossRate: DirectDegradeLossRate}).isLossDegraded() {
 		t.Fatal("expected loss rate 0.25 at 100ms RTT to count as loss-degraded")
