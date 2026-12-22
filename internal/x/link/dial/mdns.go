@@ -110,7 +110,7 @@ func (r *runner) mdnsDirectRace(ctx context.Context, p peer) *winner {
 	ch := make(chan *winner, len(cands))
 	for _, c := range cands {
 		go func(c link.Candidate) {
-			cctx, ccancel := context.WithTimeout(rctx, lanDialTimeout)
+			cctx, ccancel := context.WithTimeout(rctx, r.lanDialTimeout())
 			defer ccancel()
 			w, err := r.dialWinner(cctx, c, "direct", p.token, tlsx, nil, false)
 			if err != nil {

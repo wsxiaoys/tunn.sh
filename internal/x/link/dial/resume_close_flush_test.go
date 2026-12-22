@@ -77,6 +77,7 @@ func TestResumeSequentialCloseDoesNotExhaustMaxSessions(t *testing.T) {
 			Log:            logBuf,
 			Debug:          true,
 			HeadStart:      3 * time.Second,
+			LANDialTimeout: 5 * time.Second,
 			learnPeer:      resumePeerSeam(key, node.Port, true),
 			RelayTransport: newFailingRelayTransport(),
 			Subscribe: func(context.Context) (<-chan link.NetChange, func()) {
@@ -254,13 +255,14 @@ func TestResumeCloseFlushesFrameCloseAgainstRealListener(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		conn, err := Dial(ctx, Config{
-			Relay:       "relay",
-			Target:      "gpu.tunn",
-			Port:        "22",
-			StunPrimary: "off",
-			Log:         logBuf,
-			Debug:       true,
-			HeadStart:   3 * time.Second,
+			Relay:          "relay",
+			Target:         "gpu.tunn",
+			Port:           "22",
+			StunPrimary:    "off",
+			Log:            logBuf,
+			Debug:          true,
+			HeadStart:      3 * time.Second,
+			LANDialTimeout: 5 * time.Second,
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{
 					resume:  true,

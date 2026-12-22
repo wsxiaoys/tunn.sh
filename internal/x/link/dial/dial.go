@@ -182,6 +182,9 @@ type Config struct {
 	Log       io.Writer
 	HeadStart time.Duration
 	WanWindow time.Duration
+	// LANDialTimeout bounds one LAN (host-candidate) probe (0 = lanDialTimeout).
+	// Intended for tests/probes on loaded runners; leave zero in production.
+	LANDialTimeout time.Duration
 	// CarryoverTimeout bounds how long the Relay-First race (see relayfirst.go)
 	// keeps the in-flight direct-wan attempt alive after the relay wins, so its
 	// settled winner can carry the live session over (0 =
