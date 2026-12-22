@@ -555,7 +555,8 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 					continue
 				}
 				liveRTT := r.steadyDirectRTT(cl)
-				if liveRTT < DirectHighRTTProbeThreshold {
+				liveLoss := r.steadyDirectLossRate()
+				if liveRTT < DirectHighRTTProbeThreshold && liveLoss < DirectSoftLossRate {
 					directPRBackoff = 0
 					nextDirectPRAt = time.Time{}
 					continue
@@ -577,7 +578,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 					}
 					continue
 				}
-				if r.probeDirectHighRTTPeerRelay(ctx, cl, liveRTT) {
+				if r.probeDirectHighRTTPeerRelay(ctx, cl, liveRTT, liveLoss) {
 					directPRBackoff = 0
 					nextDirectPRAt = time.Time{}
 					degradeBackoff = 0
@@ -1080,6 +1081,13 @@ func (r *runner) steadyDirectRTT(cl *resume.Client) time.Duration {
 	return 0
 }
 
+func (r *runner) steadyDirectLossRate() float64 {
+	r.health.mu.Lock()
+	rate := r.health.lastLossRate
+	r.health.mu.Unlock()
+	return rate
+}
+
 func (r *runner) probePeerRelayOnly(ctx context.Context) (*winner, error) {
 	pctx, cleanup := r.beginUpgradeProbe(ctx)
 	defer cleanup()
@@ -1124,7 +1132,7 @@ func (r *runner) probePeerRelayOnly(ctx context.Context) (*winner, error) {
 	return w, err
 }
 
-func (r *runner) probeDirectHighRTTPeerRelay(ctx context.Context, cl *resume.Client, liveRTT time.Duration) bool {
+func (r *runner) probeDirectHighRTTPeerRelay(ctx context.Context, cl *resume.Client, liveRTT time.Duration, liveLoss float64) bool {
 	w, err := r.probePeerRelayOnly(ctx)
 	if err != nil || w == nil {
 		return false
@@ -1152,13 +1160,14 @@ func (r *runner) probeDirectHighRTTPeerRelay(ctx context.Context, cl *resume.Cli
 		if latest, ok := cl.LastRTT(); ok && latest > 0 {
 			curRTT = latest
 		}
+		curLoss := r.steadyDirectLossRate()
 		hasLoss := w.handshakeLost > 0 || (qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore)
-		if !r.pathCtrl.canSwitchTo(pathSnapshot{
+		if !r.pathCtrl.canSwitchToWithLoss(pathSnapshot{
 			Tier:    pathPeerRelay,
 			Kind:    w.kind,
 			RTT:     reattachRTT,
 			LossDeg: hasLoss,
-		}, curRTT, true, r.minDwell(), r.clockNow()) {
+		}, curRTT, true, curLoss, r.minDwell(), r.clockNow()) {
 			return false
 		}
 		measuredRTT = reattachRTT
@@ -1172,13 +1181,13 @@ func (r *runner) probeDirectHighRTTPeerRelay(ctx context.Context, cl *resume.Cli
 	})
 	if swapErr != nil {
 		if errors.Is(swapErr, resume.ErrSwapRejected) {
-			r.dbg("direct high-RTT probe: rejected %s (cand=%s vs current=%s)", w.kind, candRTT, liveRTT)
+			r.dbg("direct high-RTT probe: rejected %s (cand=%s vs current=%s loss=%.2f)", w.kind, candRTT, liveRTT, liveLoss)
 		} else {
 			r.dbg("direct high-RTT probe: swap to %s failed: %v", w.kind, swapErr)
 		}
 		return false
 	}
-	r.dbg("switched direct-wan → %s (cand=%s vs current=%s)", w.kind, w.rtt, liveRTT)
+	r.dbg("switched direct-wan → %s (cand=%s vs current=%s loss=%.2f)", w.kind, w.rtt, liveRTT, liveLoss)
 	r.emitRoute(toPublish)
 	return true
 }

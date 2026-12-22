@@ -591,3 +591,46 @@ func TestRelayAnchorsPublicFilter(t *testing.T) {
 		t.Fatalf("empty Callee.Candidates = %#v, want non-nil empty slice", empty.Callee.Candidates)
 	}
 }
+
+func TestPickRelaysExcludePromotesThirdBeforeCap(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	connectHelloIP(t, f.m, f.cpu, relayHello(40001), "198.51.100.1")
+	connectHelloIP(t, f.m, f.gpu, relayHello(40002), "203.0.113.9")
+
+	r1Key, r2Key, r3Key := newKey(t), newKey(t), newKey(t)
+	for _, item := range []struct {
+		key  string
+		name string
+		port int
+	}{
+		{r1Key, "relay-1", 40011},
+		{r2Key, "relay-2", 40012},
+		{r3Key, "relay-3", 40013},
+	} {
+		if _, err := f.m.AddNode(f.room, item.key, item.name); err != nil {
+			t.Fatal(err)
+		}
+		connectHelloIP(t, f.m, item.key, relayHello(item.port), "203.0.113.9")
+	}
+	waitOnline(t, f.m, f.room, 5)
+
+	callerCands := []link.Candidate{{Type: "srflx", Host: "198.51.100.1", Port: 40001}}
+
+	top2 := f.m.PickRelays(f.room, f.cpu, f.gpu, "198.51.100.1", callerCands, 2)
+	if len(top2) != 2 {
+		t.Fatalf("top2 = %+v, want 2 relays", top2)
+	}
+
+	// Exclude the top 2 (with whitespace and different case) -> 3rd relay is promoted.
+	promoted := f.m.PickRelays(f.room, f.cpu, f.gpu, "198.51.100.1", callerCands, 2,
+		" "+top2[0].Name+" ",
+		"RELAY-"+top2[1].Name[len("relay-"):],
+	)
+	if len(promoted) != 1 {
+		t.Fatalf("promoted = %+v, want 1 remaining relay", promoted)
+	}
+	if promoted[0].Name == top2[0].Name || promoted[0].Name == top2[1].Name {
+		t.Fatalf("promoted relay %q was in excluded set [%q, %q]", promoted[0].Name, top2[0].Name, top2[1].Name)
+	}
+}

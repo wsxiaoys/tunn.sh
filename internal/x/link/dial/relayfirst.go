@@ -183,7 +183,7 @@ func (r *runner) escalateRelayFirst(
 		return
 	}
 	// Track C: resolve the in-room peer-relay signaling first.
-	offers, deadline, ok := r.resolvePeerRelay(raceCtx, prCh, nil)
+	offers, deadline, ok := r.resolvePeerRelay(raceCtx, prCh, nil, run)
 	if !ok {
 		if raceCtx.Err() != nil || run.chosen.Load() != nil {
 			return

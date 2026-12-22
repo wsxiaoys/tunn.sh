@@ -12,17 +12,36 @@ func TestPathScoreTierBonusesAndEffectiveCost(t *testing.T) {
 	if got := effectiveCost(pathSnapshot{Tier: pathDirect, RTT: ms(100)}); got != ms(25) {
 		t.Fatalf("effectiveCost(direct 100ms) = %s, want 25ms", got)
 	}
-	if got := effectiveCost(pathSnapshot{Tier: pathPeerRelay, RTT: ms(100)}); got != ms(85) {
-		t.Fatalf("effectiveCost(peer-relay 100ms) = %s, want 85ms", got)
+	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct", RTT: ms(100)}); got != ms(25) {
+		t.Fatalf("effectiveCost(kind=direct 100ms) = %s, want 25ms", got)
+	}
+	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100)}); got != ms(70) {
+		t.Fatalf("effectiveCost(direct-wan 100ms) = %s, want 70ms", got)
+	}
+	if got := effectiveCost(pathSnapshot{Tier: pathPeerRelay, RTT: ms(100)}); got != ms(75) {
+		t.Fatalf("effectiveCost(peer-relay 100ms) = %s, want 75ms", got)
 	}
 	if got := effectiveCost(pathSnapshot{Tier: pathRelay, RTT: ms(100)}); got != ms(100) {
 		t.Fatalf("effectiveCost(relay 100ms) = %s, want 100ms", got)
 	}
-	if got := effectiveCost(pathSnapshot{Tier: pathRelay, Kind: "direct-wan", RTT: ms(100)}); got != ms(25) {
-		t.Fatalf("effectiveCost(kind=direct-wan 100ms) = %s, want 25ms", got)
+	if got := effectiveCost(pathSnapshot{Tier: pathRelay, Kind: "direct-wan", RTT: ms(100)}); got != ms(70) {
+		t.Fatalf("effectiveCost(kind=direct-wan 100ms) = %s, want 70ms", got)
 	}
 	if got := effectiveCost(pathSnapshot{Tier: pathDirect, RTT: ms(100), LossDeg: true}); got != ms(325) {
 		t.Fatalf("effectiveCost(direct 100ms lossDeg) = %s, want 325ms", got)
+	}
+	// Soft-loss penalty: <3% adds 0, 3% -> +30ms, 5% -> +50ms, 10% -> +100ms.
+	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100), LossRate: 0.02}); got != ms(70) {
+		t.Fatalf("effectiveCost(direct-wan 100ms 2%% loss) = %s, want 70ms", got)
+	}
+	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100), LossRate: 0.03}); got != ms(100) {
+		t.Fatalf("effectiveCost(direct-wan 100ms 3%% loss) = %s, want 100ms", got)
+	}
+	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100), LossRate: 0.05}); got != ms(120) {
+		t.Fatalf("effectiveCost(direct-wan 100ms 5%% loss) = %s, want 120ms", got)
+	}
+	if got := effectiveCost(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(100), LossRate: 0.10}); got != ms(170) {
+		t.Fatalf("effectiveCost(direct-wan 100ms 10%% loss) = %s, want 170ms", got)
 	}
 	if !(pathSnapshot{Tier: pathDirect, RTT: ms(100), LossRate: DirectDegradeLossRate}).isLossDegraded() {
 		t.Fatal("expected loss rate 0.25 at 100ms RTT to count as loss-degraded")
@@ -40,7 +59,15 @@ func TestPathScoreTierBonusesAndEffectiveCost(t *testing.T) {
 // shouldSwitch(A -> B) and shouldSwitch(B -> A) can never both be true.
 func TestPathScoreReversibilityGrid(t *testing.T) {
 	t.Parallel()
-	tiers := []pathTier{pathRelay, pathPeerRelay, pathDirect}
+	kinds := []struct {
+		tier pathTier
+		kind string
+	}{
+		{pathRelay, "relay"},
+		{pathPeerRelay, "peer-relay"},
+		{pathDirect, "direct-wan"},
+		{pathDirect, "direct"},
+	}
 	rtts := []time.Duration{
 		1 * time.Millisecond,
 		15 * time.Millisecond,
@@ -57,16 +84,17 @@ func TestPathScoreReversibilityGrid(t *testing.T) {
 		500 * time.Millisecond,
 		650 * time.Millisecond,
 	}
-	losses := []bool{false, true}
+	lossRates := []float64{0, 0.05, 0.30}
 
 	var grid []pathSnapshot
-	for _, tier := range tiers {
+	for _, k := range kinds {
 		for _, rtt := range rtts {
-			for _, loss := range losses {
+			for _, lossRate := range lossRates {
 				grid = append(grid, pathSnapshot{
-					Tier:    tier,
-					RTT:     rtt,
-					LossDeg: loss,
+					Tier:     k.tier,
+					Kind:     k.kind,
+					RTT:      rtt,
+					LossRate: lossRate,
 				})
 			}
 		}
@@ -110,9 +138,37 @@ func TestPathScoreRealWorldDialProbeCases(t *testing.T) {
 		want bool
 	}{
 		{
-			name: "low-rtt-relay-1ms-accepts-healthy-direct-wan-36ms-carryover",
+			name: "low-rtt-relay-1ms-accepts-healthy-direct-wan-5ms-carryover",
+			cur:  pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: ms(1)},
+			cand: pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(5)},
+			opts: noDwell,
+			want: true,
+		},
+		{
+			name: "low-rtt-relay-1ms-rejects-slower-direct-wan-36ms",
 			cur:  pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: ms(1)},
 			cand: pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(36)},
+			opts: noDwell,
+			want: false,
+		},
+		{
+			name: "low-rtt-relay-1ms-accepts-lan-direct-36ms",
+			cur:  pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: ms(1)},
+			cand: pathSnapshot{Tier: pathDirect, Kind: "direct", RTT: ms(36)},
+			opts: noDwell,
+			want: true,
+		},
+		{
+			name: "soft-loss-5pct-direct-wan-loses-to-clean-peer-relay-same-rtt",
+			cur:  pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(80), LossRate: 0.05},
+			cand: pathSnapshot{Tier: pathPeerRelay, Kind: "peer-relay", RTT: ms(80)},
+			opts: noDwell,
+			want: true,
+		},
+		{
+			name: "clean-direct-wan-150ms-switches-to-faster-amp-peer-relay-110ms",
+			cur:  pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: ms(150)},
+			cand: pathSnapshot{Tier: pathPeerRelay, Kind: "peer-relay", RTT: ms(110)},
 			opts: noDwell,
 			want: true,
 		},

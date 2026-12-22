@@ -43,6 +43,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -725,6 +726,38 @@ func (run *raceRun) shouldSkipPeerRelay(name string) bool {
 		return true
 	}
 	return run.skipPeerRelays[name]
+}
+
+func (run *raceRun) excludedPeerRelays() []string {
+	if run == nil {
+		return nil
+	}
+	var seen map[string]struct{}
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		seen[name] = struct{}{}
+	}
+	add(run.skipPeerRelay)
+	for name, skip := range run.skipPeerRelays {
+		if skip {
+			add(name)
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // newRace installs a fresh raceRun as the runner's active run and returns it.

@@ -124,3 +124,99 @@ func TestUpgradeLoopSteadyHighRTTSkipsLowRTTAndLAN(t *testing.T) {
 		})
 	}
 }
+
+func TestUpgradeLoopSoftLossDirectWANSwitchesToPeerRelayAndSkipsLAN(t *testing.T) {
+	t.Parallel()
+
+	t.Run("direct-wan-soft-loss-switches-to-clean-peer-relay", func(t *testing.T) {
+		t.Parallel()
+		// 30ms one-way delay -> ~60ms live RTT (< 100ms DirectHighRTTProbeThreshold),
+		// so only soft-loss (>= 3%) triggers the peer-relay probe and swap.
+		cl, mgr := loopbackResumeClientDelayed(t, 30*time.Millisecond)
+		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) {
+			_ = mgr.Serve(c)
+		})
+		tr := newPRTransport(link.RelayResp{
+			OK:     true,
+			Relays: []link.RelayOffer{peerRelayOffer("r-clean", "tok", prNode)},
+		}, 0)
+
+		routes := make(chan link.Route, 8)
+		r := newPeerRelayRunner(t, Config{
+			Target:               "x",
+			UpgradeDelay:         20 * time.Millisecond,
+			UpgradeBackoff:       []time.Duration{40 * time.Millisecond},
+			UpgradeWindow:        2 * time.Second,
+			UpgradeCooldown:      50 * time.Millisecond,
+			PeerRelayWindow:      time.Second,
+			DegradeCheckInterval: 20 * time.Millisecond,
+			OnRoute:              func(rt link.Route) { routes <- rt },
+		}, tr)
+		r.resumeMode = true
+		r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
+		r.setPathTier(pathDirect)
+		r.setRouteKind("direct-wan")
+		r.resetDirectHealth(nil, 60*time.Millisecond, false)
+		r.health.mu.Lock()
+		r.health.lastLossRate = 0.05 // 5% soft loss -> +50ms penalty
+		r.health.mu.Unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go r.upgradeLoop(ctx, cl)
+
+		select {
+		case rt := <-routes:
+			if rt.Kind != "peer-relay" {
+				t.Fatalf("switched to %q, want peer-relay", rt.Kind)
+			}
+			if got := r.currentTier(); got != pathPeerRelay {
+				t.Fatalf("tier = %v, want pathPeerRelay", got)
+			}
+		case <-time.After(6 * time.Second):
+			t.Fatal("upgradeLoop did not switch soft-loss direct-wan to peer-relay")
+		}
+	})
+
+	t.Run("lan-direct-soft-loss-does-not-probe-peer-relay", func(t *testing.T) {
+		t.Parallel()
+		cl, mgr := loopbackResumeClientDelayed(t, 30*time.Millisecond)
+		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) {
+			_ = mgr.Serve(c)
+		})
+		tr := newPRTransport(link.RelayResp{
+			OK:     true,
+			Relays: []link.RelayOffer{peerRelayOffer("r-clean", "tok", prNode)},
+		}, 0)
+
+		r := newPeerRelayRunner(t, Config{
+			Target:               "x",
+			UpgradeDelay:         15 * time.Millisecond,
+			UpgradeBackoff:       []time.Duration{20 * time.Millisecond},
+			UpgradeWindow:        time.Second,
+			UpgradeCooldown:      50 * time.Millisecond,
+			PeerRelayWindow:      time.Second,
+			DegradeCheckInterval: 15 * time.Millisecond,
+		}, tr)
+		r.resumeMode = true
+		r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
+		r.setPathTier(pathDirect)
+		r.setRouteKind("direct")
+		r.resetDirectHealth(nil, 60*time.Millisecond, false)
+		r.health.mu.Lock()
+		r.health.lastLossRate = 0.05
+		r.health.mu.Unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go r.upgradeLoop(ctx, cl)
+
+		time.Sleep(120 * time.Millisecond)
+		if got := tr.calls.Load(); got != 0 {
+			t.Fatalf("peer-relay signaling called %d time(s) for LAN direct soft-loss, want 0", got)
+		}
+		if got := r.currentTier(); got != pathDirect {
+			t.Fatalf("tier = %v, want pathDirect", got)
+		}
+	})
+}

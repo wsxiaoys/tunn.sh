@@ -743,7 +743,7 @@ func TestSignalPeerRelayExitFlag(t *testing.T) {
 			}
 			r := &runner{transport: tr, exitMode: tc.exitMode}
 			out := make(chan peerRelayResp, 1)
-			r.signalPeerRelay(context.Background(), out, nil)
+			r.signalPeerRelay(context.Background(), out, nil, nil)
 			<-out
 			if got.Exit != tc.exitMode {
 				t.Errorf("RelayReq.Exit = %v, want %v", got.Exit, tc.exitMode)

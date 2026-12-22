@@ -84,11 +84,12 @@ type ampCallee struct {
 }
 
 type ampRequest struct {
-	User   string    `json:"user"`
-	RoomID string    `json:"room_id"`
-	Exit   bool      `json:"exit"`
-	Caller ampCaller `json:"caller"`
-	Callee ampCallee `json:"callee"`
+	User    string    `json:"user"`
+	RoomID  string    `json:"room_id"`
+	Exit    bool      `json:"exit"`
+	Exclude []string  `json:"exclude,omitempty"`
+	Caller  ampCaller `json:"caller"`
+	Callee  ampCallee `json:"callee"`
 }
 
 type externalRelay struct {
@@ -179,10 +180,35 @@ func (s *Server) relaySignal(ctx context.Context, caller, ip, arg string, req li
 	return s.relayOffers(ctx, caller, ip, host, t, req), nil
 }
 
+func cleanExclude(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, name := range in {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // relayOffers picks the in-room relays for a resolved target and arms them,
 // merging any amp relays returned by exec upstreams advertising ExecCapAmp
 // when both caller and node support the signed token length.
 func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *mesh.Target, req link.RelayReq) link.RelayResp {
+	exclude := cleanExclude(req.Exclude)
 	var (
 		extCh       chan []externalRelay
 		extCtx      context.Context
@@ -198,9 +224,10 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 			if ampNames := s.ampUpstreamsToQuery(t.Room(), now); len(ampNames) > 0 {
 				anchors := s.Mesh.RelayAnchors(t.Room(), t.NodeKey(), ip, req.Candidates)
 				ampReq := ampRequest{
-					User:   ExecCapAmp,
-					RoomID: t.Room(),
-					Exit:   req.Exit,
+					User:    ExecCapAmp,
+					RoomID:  t.Room(),
+					Exit:    req.Exit,
+					Exclude: exclude,
 					Caller: ampCaller{
 						PublicIP:   anchors.Caller.PublicIP,
 						Region:     anchors.Caller.Region,
@@ -233,7 +260,7 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 
 	var offers []link.RelayOffer
 	if !req.Exit {
-		peers := s.Mesh.PickRelays(t.Room(), caller, t.NodeKey(), ip, req.Candidates, maxRelays)
+		peers := s.Mesh.PickRelays(t.Room(), caller, t.NodeKey(), ip, req.Candidates, maxRelays, exclude...)
 		offers = s.setupRelays(ctx, caller, hostB, t, peers, req.Candidates)
 	}
 
@@ -406,7 +433,9 @@ func (s *Server) queryAmpRelaysTimeout(ctx context.Context, upstreamName string,
 		valid = append(valid, r)
 	}
 	if len(valid) == 0 {
-		s.setAmpNegCache(upstreamName, payload.RoomID, parsed.CacheTTLSec)
+		if len(payload.Exclude) == 0 {
+			s.setAmpNegCache(upstreamName, payload.RoomID, parsed.CacheTTLSec)
+		}
 		return nil
 	}
 	return valid
