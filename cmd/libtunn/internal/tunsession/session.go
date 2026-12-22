@@ -243,12 +243,24 @@ func Start(cfg Config) (*Session, error) {
 			cb(node.Name, status)
 		}
 	}
+	var onReset func()
+	if cr, ok := client.(interface{ ClearExitDegraded() }); ok {
+		onReset = cr.ClearExitDegraded
+	}
+	var onPeerRelayDegraded func(node exit.ExitNode, relayName string)
+	if prd, ok := client.(interface {
+		MarkPeerRelayDegraded(node exit.ExitNode, relayName string)
+	}); ok {
+		onPeerRelayDegraded = prd.MarkPeerRelayDegraded
+	}
 	s.exitClient = exit.NewClient(exit.ClientConfig{
-		Dial:           client.DialExit,
-		PeerRelayDial:  peerRelayDial,
-		DirectDial:     directDial,
-		OnStatusChange: onStatusChange,
-		Log:            logw,
+		Dial:                client.DialExit,
+		PeerRelayDial:       peerRelayDial,
+		DirectDial:          directDial,
+		OnStatusChange:      onStatusChange,
+		OnReset:             onReset,
+		OnPeerRelayDegraded: onPeerRelayDegraded,
+		Log:                 logw,
 	})
 	s.UpdateNodes(cfg.Nodes)
 

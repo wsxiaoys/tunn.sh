@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -26,8 +27,9 @@ type exitTransport struct {
 // Close when finished so all sockets, transports, and reader goroutines are
 // torn down cleanly.
 type ExitConn struct {
-	Conn     *quic.Conn
-	PathKind string
+	Conn      *quic.Conn
+	PathKind  string
+	RelayName string
 
 	closeOnce sync.Once
 	closeErr  error
@@ -229,11 +231,24 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 	}
 	r.tlsx = pinTLSExit(p.hostPub, r.token)
 
+	var skipPeerRelays map[string]bool
+	for _, raw := range cfg.ExcludePeerRelays {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if skipPeerRelays == nil {
+			skipPeerRelays = make(map[string]bool, len(cfg.ExcludePeerRelays))
+		}
+		skipPeerRelays[name] = true
+	}
+
 	w, _, err := r.runRace(ctx, p, raceOpts{
 		allowRelay:     false,
 		allowPeerRelay: !cfg.DirectOnly,
 		eagerPeerRelay: cfg.PeerRelayOnly && !cfg.DirectOnly,
-		skipDirectIP:   cfg.SkipDirectIP,
+		skipDirectIPs:  cfg.SkipDirectIPs,
+		skipPeerRelays: skipPeerRelays,
 		peerRelayOnly:  cfg.PeerRelayOnly && !cfg.DirectOnly,
 	})
 	if err != nil {
@@ -260,6 +275,7 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 	return &ExitConn{
 		Conn:            qconn,
 		PathKind:        w.kind,
+		RelayName:       w.relayName,
 		newSocket:       cfg.newSocket,
 		listenUDP:       cfg.ListenUDP,
 		socketControl:   cfg.SocketControl,

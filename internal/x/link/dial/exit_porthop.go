@@ -9,12 +9,7 @@ import (
 const (
 	defaultPortHopInterval    = 2 * time.Second
 	defaultPortHopCooldown    = 60 * time.Second
-	exitPortHopMinPackets     = 20
 	exitPortHopConfirmWindows = 2
-	exitPortHopLossRate       = 0.25
-	exitPortHopSevereLossRate = 0.35
-	exitPortHopRTTThreshold   = 250 * time.Millisecond
-	exitPortHopHardRTT        = 500 * time.Millisecond
 )
 
 type exitDegradeEval struct {
@@ -49,7 +44,7 @@ func (t *exitDegradeTracker) anchor(stats quic.ConnectionStats, baselineRTT time
 }
 
 // observe evaluates a single stats snapshot against the prior anchored window.
-// Idle or low-traffic windows (< exitPortHopMinPackets) are skipped without
+// Idle or low-traffic windows (< DirectDegradeMinPackets) are skipped without
 // mutating baselineRTT or suspectWindows so packets accumulate across ticks.
 func (t *exitDegradeTracker) observe(stats quic.ConnectionStats) exitDegradeEval {
 	if stats.PacketsSent < t.prevSent {
@@ -58,7 +53,7 @@ func (t *exitDegradeTracker) observe(stats quic.ConnectionStats) exitDegradeEval
 		return exitDegradeEval{}
 	}
 	deltaSent := stats.PacketsSent - t.prevSent
-	if deltaSent < exitPortHopMinPackets {
+	if deltaSent < DirectDegradeMinPackets {
 		return exitDegradeEval{}
 	}
 
@@ -75,13 +70,10 @@ func (t *exitDegradeTracker) observe(stats quic.ConnectionStats) exitDegradeEval
 	curRTT := max(stats.SmoothedRTT, stats.LatestRTT)
 	lossRate := float64(deltaLost) / float64(deltaSent)
 
-	severeLoss := lossRate >= exitPortHopSevereLossRate
-	rttDoubled := t.baselineRTT > 0 && curRTT >= t.baselineRTT*2
-	lossAndRTT := lossRate >= exitPortHopLossRate &&
-		curRTT >= exitPortHopRTTThreshold &&
-		(t.baselineRTT == 0 || rttDoubled)
-	extremeRTT := curRTT >= exitPortHopHardRTT && rttDoubled
-	suspect := severeLoss || lossAndRTT || extremeRTT
+	severeLoss := lossRate >= DirectDegradeSevereLossRate
+	moderateLoss := lossRate >= DirectDegradeLossRate && curRTT >= DirectDegradeLossMinRTT
+	rttSuspect := isRTTSuspect(curRTT, t.baselineRTT)
+	suspect := severeLoss || moderateLoss || rttSuspect
 
 	if !suspect {
 		t.suspectWindows = 0
@@ -106,19 +98,12 @@ func (t *exitDegradeTracker) observe(stats quic.ConnectionStats) exitDegradeEval
 }
 
 // shouldExitPortHop decides whether a make-before-break source-port hop with
-// measured probeRTT should replace the currently degraded 5-tuple.
+// measured probeRTT should replace the currently degraded 5-tuple, aligned with
+// shouldSwitch in path_score.go.
 func shouldExitPortHop(curRTT, probeRTT time.Duration, lossRate float64) bool {
-	if probeRTT <= 0 {
-		return false
-	}
-	if lossRate >= exitPortHopSevereLossRate {
-		return probeRTT < exitPortHopHardRTT
-	}
-	if probeRTT >= exitPortHopHardRTT {
-		return false
-	}
-	if curRTT <= 0 {
-		return probeRTT < exitPortHopRTTThreshold
-	}
-	return probeRTT < curRTT*3/4
+	return shouldSwitch(
+		pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: curRTT, LossRate: lossRate},
+		pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: probeRTT},
+		switchOpts{IgnoreDwell: true},
+	)
 }

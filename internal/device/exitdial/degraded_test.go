@@ -35,38 +35,90 @@ func TestDegradedIPTracker(t *testing.T) {
 	// Nil receiver is safe.
 	var nilTracker *DegradedIPTracker
 	nilTracker.Mark("node-a", netip.MustParseAddr("198.51.100.1"))
-	if got := nilTracker.SkippedIP("node-a"); got.IsValid() {
-		t.Fatalf("nilTracker.SkippedIP = %v, want invalid", got)
+	nilTracker.Clear()
+	nilTracker.ClearTarget("node-a")
+	if got := nilTracker.SkippedIPs("node-a"); len(got) != 0 {
+		t.Fatalf("nilTracker.SkippedIPs = %v, want empty", got)
 	}
 
 	// Empty target, invalid IP, and zoned IP are ignored.
 	tracker.Mark("", netip.MustParseAddr("198.51.100.1"))
 	tracker.Mark("node-a", netip.Addr{})
 	tracker.Mark("node-a", netip.MustParseAddr("fe80::1%en0"))
-	if got := tracker.SkippedIP("node-a"); got.IsValid() {
-		t.Fatalf("SkippedIP after ignored marks = %v, want invalid", got)
+	if got := tracker.SkippedIPs("node-a"); len(got) != 0 {
+		t.Fatalf("SkippedIPs after ignored marks = %v, want empty", got)
 	}
 
-	// Mark with IPv4-mapped IPv6 and uppercase/bare target name -> normalized to unmapped IPv4 and ".tunn".
+	// Dual-stack: mark both IPv4-mapped IPv6 and global IPv6 for the same target;
+	// neither overwrites the other, and each has its own per-IP TTL.
 	tracker.Mark("  Exit-A  ", netip.MustParseAddr("::ffff:198.51.100.42"))
-	wantIP := netip.MustParseAddr("198.51.100.42")
+	now = now.Add(time.Minute)
+	tracker.Mark("exit-a.tunn", netip.MustParseAddr("2001:db8::42"))
+
+	wantV4 := netip.MustParseAddr("198.51.100.42")
+	wantV6 := netip.MustParseAddr("2001:db8::42")
 	for _, lookup := range []string{"exit-a", "exit-a.tunn", "EXIT-A.TUNN"} {
-		got := tracker.SkippedIP(lookup)
-		if got != wantIP || !got.Is4() {
-			t.Fatalf("SkippedIP(%q) = %v (is4=%v), want %v", lookup, got, got.Is4(), wantIP)
+		got := tracker.SkippedIPs(lookup)
+		if len(got) != 2 || got[0] != wantV4 || got[1] != wantV6 {
+			t.Fatalf("SkippedIPs(%q) = %v, want [%v %v]", lookup, got, wantV4, wantV6)
 		}
 	}
 
-	// Still valid right before expiry.
-	now = now.Add(3*time.Minute - time.Second)
-	if got := tracker.SkippedIP("exit-a"); got != wantIP {
-		t.Fatalf("SkippedIP before TTL = %v, want %v", got, wantIP)
+	// Advance 2m: IPv4 expires at 3m while IPv6 still has 1m remaining.
+	now = now.Add(2 * time.Minute)
+	got := tracker.SkippedIPs("exit-a")
+	if len(got) != 1 || got[0] != wantV6 {
+		t.Fatalf("SkippedIPs after v4 expiry = %v, want [%v]", got, wantV6)
 	}
 
-	// Expired at exact TTL boundary.
-	now = now.Add(time.Second)
-	if got := tracker.SkippedIP("exit-a"); got.IsValid() {
-		t.Fatalf("SkippedIP at TTL = %v, want invalid", got)
+	// ClearTarget clears only the named target.
+	tracker.Mark("exit-b", netip.MustParseAddr("198.51.100.99"))
+	tracker.ClearTarget("exit-a")
+	if got := tracker.SkippedIPs("exit-a"); len(got) != 0 {
+		t.Fatalf("SkippedIPs(exit-a) after ClearTarget = %v, want empty", got)
+	}
+	if got := tracker.SkippedIPs("exit-b"); len(got) != 1 {
+		t.Fatalf("SkippedIPs(exit-b) after ClearTarget(exit-a) = %v, want 1", got)
+	}
+
+	// Clear drops all targets.
+	tracker.Clear()
+	if got := tracker.SkippedIPs("exit-b"); len(got) != 0 {
+		t.Fatalf("SkippedIPs(exit-b) after Clear = %v, want empty", got)
+	}
+}
+
+func TestDegradedRelayTracker(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	tracker := NewDegradedRelayTracker(3 * time.Minute)
+	tracker.now = func() time.Time { return now }
+
+	var nilTracker *DegradedRelayTracker
+	nilTracker.Mark("node-a", "amp-1")
+	nilTracker.Clear()
+	nilTracker.ClearTarget("node-a")
+	if got := nilTracker.Excluded("node-a"); len(got) != 0 {
+		t.Fatalf("nilTracker.Excluded = %v, want empty", got)
+	}
+
+	tracker.Mark("Exit-A", " amp-2 ")
+	now = now.Add(time.Minute)
+	tracker.Mark("exit-a.tunn", "amp-1")
+	got := tracker.Excluded("exit-a")
+	if strings.Join(got, ",") != "amp-1,amp-2" {
+		t.Fatalf("Excluded = %v, want [amp-1 amp-2]", got)
+	}
+
+	// Advance 2m: amp-2 expires, amp-1 remains.
+	now = now.Add(2 * time.Minute)
+	got = tracker.Excluded("exit-a")
+	if strings.Join(got, ",") != "amp-1" {
+		t.Fatalf("Excluded after amp-2 expiry = %v, want [amp-1]", got)
+	}
+
+	tracker.Clear()
+	if got := tracker.Excluded("exit-a"); len(got) != 0 {
+		t.Fatalf("Excluded after Clear = %v, want empty", got)
 	}
 }
 

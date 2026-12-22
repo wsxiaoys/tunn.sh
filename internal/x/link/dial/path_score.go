@@ -134,8 +134,9 @@ func shouldSwitch(cur, cand pathSnapshot, opts switchOpts) bool {
 		return false
 	}
 
-	// Same-tier direct hop (tryPortHop): the replacement socket must be below
-	// the soft-degrade RTT threshold and no slower than the degraded direct RTT.
+	// Same-tier direct hop (tryPortHop / shouldExitPortHop): the replacement
+	// socket must be below the soft-degrade RTT threshold and no slower than
+	// the degraded direct RTT.
 	if curTier == pathDirect && candTier == pathDirect {
 		if cand.RTT >= DirectDegradeRTTThreshold {
 			return false

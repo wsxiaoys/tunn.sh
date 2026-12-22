@@ -59,7 +59,7 @@ func (r *runner) watchPrflx(
 	punchCh <-chan net.Addr,
 	unwatch func(),
 	launched *launchedSet,
-	skipIP netip.Addr,
+	skipIPs map[netip.Addr]struct{},
 	canDial bool,
 	reserve func() (release func(), ok bool),
 	dial func(ap netip.AddrPort, cand link.Candidate, kind string) bool,
@@ -96,8 +96,10 @@ func (r *runner) watchPrflx(
 			if !ok {
 				continue
 			}
-			if skipIP.IsValid() && ap.Addr().Unmap() == skipIP {
-				continue
+			if len(skipIPs) > 0 {
+				if _, excluded := skipIPs[ap.Addr().Unmap()]; excluded {
+					continue
+				}
 			}
 			var release func()
 			if reserve != nil {
@@ -161,10 +163,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	if opts.skipDirectAddr.IsValid() {
 		skipDirect = netip.AddrPortFrom(opts.skipDirectAddr.Addr().Unmap(), opts.skipDirectAddr.Port())
 	}
-	var skipIP netip.Addr
-	if opts.skipDirectIP.IsValid() && opts.skipDirectIP.Zone() == "" {
-		skipIP = opts.skipDirectIP.Unmap()
-	}
+	skipIPs := buildSkipIPSet(opts.skipDirectIPs)
 
 	var dc directCandidates
 	if !opts.peerRelayOnly {
@@ -174,10 +173,10 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			dc.WANDirect = filterSkipDirectAddr(dc.WANDirect, skipDirect)
 			dc.WANPunch = filterSkipDirectAddr(dc.WANPunch, skipDirect)
 		}
-		if skipIP.IsValid() {
-			dc.LAN = filterSkipDirectIP(dc.LAN, skipIP)
-			dc.WANDirect = filterSkipDirectIP(dc.WANDirect, skipIP)
-			dc.WANPunch = filterSkipDirectIP(dc.WANPunch, skipIP)
+		if len(skipIPs) > 0 {
+			dc.LAN = filterSkipDirectIPs(dc.LAN, skipIPs)
+			dc.WANDirect = filterSkipDirectIPs(dc.WANDirect, skipIPs)
+			dc.WANPunch = filterSkipDirectIPs(dc.WANPunch, skipIPs)
 		}
 	}
 
@@ -288,7 +287,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			if holdReverse {
 				defer dt.finish()
 			}
-			r.watchPrflx(dt.ctx, dt.done, punchCh, unwatchPunch, launched, skipIP, tlsx != nil, reserve, func(ap netip.AddrPort, cand link.Candidate, kind string) bool {
+			r.watchPrflx(dt.ctx, dt.done, punchCh, unwatchPunch, launched, skipIPs, tlsx != nil, reserve, func(ap netip.AddrPort, cand link.Candidate, kind string) bool {
 				r.dbg("prflx punch from %s -> dialing (%s, relay-first)", ap, kind)
 				go func() {
 					defer dt.finish()
@@ -325,7 +324,15 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 				select {
 				case from := <-punchCh:
 					ap, ok := validPrflxAddr(from)
-					if !ok || (skipIP.IsValid() && ap.Addr().Unmap() == skipIP) || !launched.mark(ap) {
+					if !ok {
+						continue
+					}
+					if len(skipIPs) > 0 {
+						if _, excluded := skipIPs[ap.Addr().Unmap()]; excluded {
+							continue
+						}
+					}
+					if !launched.mark(ap) {
 						continue
 					}
 					cand := link.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
@@ -338,7 +345,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 					drained = maxDynamicPrflxProbes
 				}
 			}
-			go r.watchPrflx(raceCtx, nil, punchCh, nil, launched, skipIP, true, nil, dialPrflx)
+			go r.watchPrflx(raceCtx, nil, punchCh, nil, launched, skipIPs, true, nil, dialPrflx)
 		}
 	}
 

@@ -88,6 +88,24 @@ func (d *dialer) DialExitDirect(ctx context.Context, node exit.ExitNode) (exit.D
 	return d.shared().DialExitDirect(ctx, node)
 }
 
+// ClearDegraded clears all tracked degraded direct IPs and peer relays on the
+// underlying shared exitdial.Dialer.
+func (d *dialer) ClearDegraded() {
+	if d == nil {
+		return
+	}
+	d.shared().ClearDegraded()
+}
+
+// MarkPeerRelayDegraded marks relayName as degraded for node on the underlying
+// shared exitdial.Dialer.
+func (d *dialer) MarkPeerRelayDegraded(node exit.ExitNode, relayName string) {
+	if d == nil {
+		return
+	}
+	d.shared().MarkPeerRelayDegraded(node, relayName)
+}
+
 // dialSSHConn delegates to exitdial.DialSSHConn using nodeDialTimeout. Kept as
 // a package helper for unit tests in node_dial_test.go.
 func dialSSHConn(ctx context.Context, conn net.Conn, addr string, cfg *ssh.ClientConfig) (*ssh.Client, error) {

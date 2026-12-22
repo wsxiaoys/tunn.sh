@@ -67,14 +67,17 @@ func defaultExitListenAddr(port int) string {
 	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 }
 
-var upExitDegraded = exitdial.NewDegradedIPTracker(0)
+var (
+	upExitDegraded       = exitdial.NewDegradedIPTracker(0)
+	upExitDegradedRelays = exitdial.NewDegradedRelayTracker(0)
+)
 
 // defaultUpExitDial builds the production exit.DialFunc using
 // exitdial.DialExit (dial.DialExitQUIC + exit.DialSession) with desktop SSH
 // signer discovery, degraded direct-IP tracking, and netmon-driven QUIC
 // auto-migration.
 func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
-	return newUpExitDial(relay, logw, upExitDegraded, false, false, nil)
+	return newUpExitDial(relay, logw, upExitDegraded, upExitDegradedRelays, false, false, nil)
 }
 
 // upExitDirectHosts builds the normalized list of always-direct hosts (central
@@ -109,7 +112,7 @@ func upExitDirectHosts(relay string) []string {
 	return hosts
 }
 
-func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTracker, directOnly, peerRelayOnly bool, onBypassIP func(netip.Addr)) exit.DialFunc {
+func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTracker, degradedRelays *exitdial.DegradedRelayTracker, directOnly, peerRelayOnly bool, onBypassIP func(netip.Addr)) exit.DialFunc {
 	if strings.TrimSpace(relay) == "" {
 		relay = upDefaultRelay
 	}
@@ -147,6 +150,12 @@ func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTr
 						fmt.Fprintf(logw, "tunn up: exit QUIC port-hop exhausted (ip=%s rtt=%s loss=%.0f%%, closing for redial)\n", ip, curRTT.Round(time.Millisecond), lossRate*100)
 					},
 					OnFailed: func(err error) {
+						if degraded != nil {
+							degraded.Clear()
+						}
+						if degradedRelays != nil {
+							degradedRelays.Clear()
+						}
 						fmt.Fprintf(logw, "tunn up: exit QUIC roam migrate failed (closing for redial): %v\n", err)
 					},
 				})
@@ -154,7 +163,7 @@ func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTr
 			}
 		}
 		return exitdial.DialExit(ctx, exitdial.ExitDialConfig{
-			BuildDialConfig: func(_ context.Context, target string) dial.Config {
+			BuildDialConfig: func(dctx context.Context, target string) dial.Config {
 				dcfg := dial.Config{
 					Relay:          relay,
 					Target:         target,
@@ -169,12 +178,24 @@ func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTr
 					}),
 				}
 				device.ApplyDialEnv(&dcfg, env.CacheDir(), env.StateDir())
+				mergeExcludes := func() []string {
+					var out []string
+					if degradedRelays != nil {
+						out = append(out, degradedRelays.Excluded(target)...)
+					}
+					out = append(out, exit.ExcludePeerRelaysFromContext(dctx)...)
+					return out
+				}
 				if peerRelayOnly {
 					dcfg.PeerRelayOnly = true
+					dcfg.ExcludePeerRelays = mergeExcludes()
 				} else {
 					dcfg.DirectOnly = directOnly
 					if degraded != nil {
-						dcfg.SkipDirectIP = degraded.SkippedIP(target)
+						dcfg.SkipDirectIPs = degraded.SkippedIPs(target)
+					}
+					if !directOnly {
+						dcfg.ExcludePeerRelays = mergeExcludes()
 					}
 				}
 				return dcfg
