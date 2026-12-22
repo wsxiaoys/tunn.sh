@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -15,6 +16,7 @@ import (
 	"syscall"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
@@ -29,7 +31,47 @@ var (
 	installDaemon = node.InstallDaemon
 	runNode       = node.Run
 	connectGOOS   = runtime.GOOS
+	lookPath      = exec.LookPath
 )
+
+// validateConnectShell checks whether shell names a registered muxer that is
+// not installed (not found via lookPath). Unknown commands and plain shells
+// return missing=false to avoid false positives.
+func validateConnectShell(shell string) (prog string, missing bool) {
+	trimmed := strings.TrimSpace(shell)
+	if trimmed == "" {
+		return "", false
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return "", false
+	}
+	firstWord := fields[0]
+	prog = muxer.ProgramName(trimmed)
+	known := false
+	for _, m := range muxer.All() {
+		if m.Name() == prog {
+			known = true
+			break
+		}
+	}
+	if !known {
+		return "", false
+	}
+	if _, err := lookPath(firstWord); err != nil {
+		return prog, true
+	}
+	return prog, false
+}
+
+func reportMissingMuxer(stderr io.Writer, prog string) {
+	fmt.Fprintf(stderr, "tunn.sh: muxer %q is not installed (not found in PATH)\n", prog)
+	if connectGOOS == "windows" {
+		fmt.Fprintf(stderr, "tunn.sh: install %s first, or re-run without --shell to use the default shell\n", prog)
+		return
+	}
+	fmt.Fprintf(stderr, "tunn.sh: install %s first, or re-run without --shell to use the login shell (%s)\n", prog, LoginShellName())
+}
 
 // runConnect onboards this machine as a node: it pins the identity and writes
 // the managed ssh block, asks which command a plain login should run, installs
@@ -79,6 +121,11 @@ func runConnect(args []string, stderr io.Writer) int {
 		cfg.Persist = node.PersistSession
 	}
 
+	if prog, missing := validateConnectShell(cfg.Shell); missing {
+		reportMissingMuxer(stderr, prog)
+		return exitErr
+	}
+
 	if foreground {
 		return runDaemonLoop(cfg, stderr, true)
 	}
@@ -98,6 +145,10 @@ func runConnect(args []string, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "tunn.sh: no terminal to ask which shell; using the login shell (%s).\n", LoginShellName())
 			fmt.Fprintln(stderr, "tunn.sh: pass --shell '<cmd>' to choose, e.g. --shell herdr")
 		}
+	}
+	if prog, missing := validateConnectShell(cfg.Shell); missing {
+		reportMissingMuxer(stderr, prog)
+		return exitErr
 	}
 
 	// Step 2: ask what tunn.sh should set up on this machine. Cancelling here

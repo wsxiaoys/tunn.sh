@@ -3,8 +3,8 @@
 package main
 
 import (
+	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -16,12 +16,13 @@ import (
 
 // shellChoice is one row of the install picker: what to show, the value to
 // pass as --shell ("" = the login shell), a note, and whether the row asks
-// for a free-text command.
+// for a free-text command or names a muxer that is not installed.
 type shellChoice struct {
-	label  string
-	value  string
-	note   string
-	custom bool
+	label       string
+	value       string
+	note        string
+	custom      bool
+	unavailable bool
 }
 
 // ChooseShell asks, with an arrow picker, what a plain `ssh <node>.tunn`
@@ -62,11 +63,18 @@ func shellChoices() []shellChoice {
 		if m.AttachCmd() == "" {
 			continue
 		}
-		note := "not installed"
-		if _, err := exec.LookPath(m.Name()); err == nil {
-			note = "installed"
+		note := "installed"
+		unavailable := false
+		if _, err := lookPath(m.Name()); err != nil {
+			note = "not installed"
+			unavailable = true
 		}
-		out = append(out, shellChoice{label: m.Name(), value: m.AttachCmd(), note: note})
+		out = append(out, shellChoice{
+			label:       m.Name(),
+			value:       m.AttachCmd(),
+			note:        note,
+			unavailable: unavailable,
+		})
 	}
 	out = append(out, shellChoice{label: LoginShellName(), note: "your login shell"})
 	out = append(out, shellChoice{label: "other…", note: "type a command", custom: true})
@@ -91,6 +99,16 @@ type chooseModel struct {
 	other     bool   // typing a custom command
 	input     string // the custom command being typed
 	cancelled bool
+	errMsg    string
+}
+
+func (m chooseModel) loginLabel() string {
+	for _, c := range m.choices {
+		if c.value == "" && !c.custom && c.label != "" {
+			return c.label
+		}
+	}
+	return "the login shell"
 }
 
 // newChooseModel starts on the configured shell, else the first installed
@@ -138,11 +156,19 @@ func (m chooseModel) listKey(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch k.String() {
 	case "up", "k":
 		m.cursor = (m.cursor - 1 + len(m.choices)) % len(m.choices)
+		m.errMsg = ""
 	case "down", "j":
 		m.cursor = (m.cursor + 1) % len(m.choices)
+		m.errMsg = ""
 	case "enter":
-		if m.choices[m.cursor].custom {
+		c := m.choices[m.cursor]
+		if c.custom {
+			m.errMsg = ""
 			m.other = true
+			return m, nil
+		}
+		if c.unavailable {
+			m.errMsg = fmt.Sprintf("%s is not installed — install it first, or pick %s (you can re-run connect later)", c.label, m.loginLabel())
 			return m, nil
 		}
 		return m, tea.Quit
@@ -183,6 +209,7 @@ var (
 	pickDim    = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 	pickCursor = lipgloss.NewStyle().Foreground(lipgloss.Color("212")).Bold(true)
 	pickSel    = lipgloss.NewStyle().Bold(true)
+	pickWarn   = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 )
 
 func (m chooseModel) View() tea.View {
@@ -202,13 +229,23 @@ func (m chooseModel) View() tea.View {
 	for i, c := range m.choices {
 		cursor, label := "  ", c.label
 		if i == m.cursor {
-			cursor, label = pickCursor.Render("❯ "), pickSel.Render(c.label)
+			cursor = pickCursor.Render("❯ ")
+			if c.unavailable {
+				label = pickDim.Render(c.label)
+			} else {
+				label = pickSel.Render(c.label)
+			}
+		} else if c.unavailable {
+			label = pickDim.Render(c.label)
 		}
 		line := cursor + label + strings.Repeat(" ", width-lipgloss.Width(c.label))
 		if c.note != "" {
 			line += "  " + pickDim.Render(c.note)
 		}
 		b.WriteString(line + "\n")
+	}
+	if m.errMsg != "" {
+		b.WriteString("\n" + pickWarn.Render("  ! "+m.errMsg) + "\n")
 	}
 	b.WriteString("\n" + pickDim.Render("  ↑/↓ move · ⏎ select · esc = login shell") + "\n")
 	return tea.NewView(b.String())
