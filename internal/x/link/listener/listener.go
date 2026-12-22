@@ -140,6 +140,12 @@ type Config struct {
 	// disabled or Advertise is set.
 	DisablePortMap bool
 
+	// PortMap optionally supplies base configuration for the automatic router
+	// port mapper (e.g. LookupGateway, GatewayPort, Lifetime, ProbeTimeout).
+	// Port, Log, and OnChange are always filled by the listener. Nil uses
+	// defaults.
+	PortMap *portmap.Config
+
 	// DisableResume disables the session-resume manager. When false (default),
 	// New starts the resume.Manager accept loop immediately.
 	DisableResume bool
@@ -427,11 +433,14 @@ func New(cfg Config) (*Listener, error) {
 	}
 	l.stun.pc = stun.NewChanConn(l.quicTr.WriteTo, l.quicTr.Conn.LocalAddr, l.stun.ch, l.closed)
 	if !cfg.DisablePortMap && !sc.disabled() && cfg.Advertise == "" {
-		l.pm.start(portmap.Config{
-			Port:     uint16(l.port),
-			Log:      l.log,
-			OnChange: l.onPortMapChange,
-		}, cfg.newPortMapper)
+		var pmCfg portmap.Config
+		if cfg.PortMap != nil {
+			pmCfg = *cfg.PortMap
+		}
+		pmCfg.Port = uint16(l.port)
+		pmCfg.Log = l.log
+		pmCfg.OnChange = l.onPortMapChange
+		l.pm.start(pmCfg, cfg.newPortMapper)
 	}
 	return l, nil
 }

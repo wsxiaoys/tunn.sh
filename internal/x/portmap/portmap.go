@@ -71,6 +71,11 @@ type Config struct {
 	// discovery (used by tests). Nil uses netiface.LookupDefaultRoute.
 	LookupGateway func() (gateway, localIP netip.Addr, ok bool)
 
+	// GatewayPort optionally overrides the UDP port used for PCP and NAT-PMP
+	// requests (default 5351). Zero uses 5351. Intended for tests with a mock
+	// gateway.
+	GatewayPort uint16
+
 	// Unexported test seams for deterministic unit tests without touching real
 	// LAN routers or privileged ports.
 	pcpAddr       netip.AddrPort // overrides gateway:5351 for PCP/NAT-PMP
@@ -494,7 +499,11 @@ func (c *Client) pcpTarget(gw netip.Addr) netip.AddrPort {
 	if c.cfg.pcpAddr.IsValid() {
 		return c.cfg.pcpAddr
 	}
-	return netip.AddrPortFrom(gw, pcpNATPMPPort)
+	port := c.cfg.GatewayPort
+	if port == 0 {
+		port = pcpNATPMPPort
+	}
+	return netip.AddrPortFrom(gw, port)
 }
 
 func (c *Client) ssdpTarget() (netip.AddrPort, bool) {
