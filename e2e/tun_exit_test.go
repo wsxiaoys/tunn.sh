@@ -702,9 +702,13 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 		t.Fatalf("exitSrv.ListenUDP hits = %d, want 1", hits)
 	}
 
-	// 2. Anti-loopback bypass: active exit RemoteIP must be reported via
-	// OnBypassIP and marked bypassed in tun.Engine alongside the relay IP.
-	// Distinct Exit.RemoteIP() vs DirectHosts isolation is unit-tested in
+	// 2. Anti-loopback bypass: the active exit's own RemoteIP must be bypassed
+	// in tun.Engine (the engine consults the active exit's RemoteIP
+	// dynamically), but the direct exit RemoteIP must NOT be pinned through
+	// tnet.Config.OnBypassIP — only tunnel endpoints (central relay, external
+	// peer-relay host) are reported there, so a direct exit's IP is never
+	// permanently bypassed after the session moves elsewhere. Distinct
+	// Exit.RemoteIP() vs DirectHosts isolation is unit-tested in
 	// internal/tun.TestIsBypassIPDirectHostsAndExitRemoteIP because directMesh
 	// uses loopback for both the relay and the local exit node.
 	activeRemoteIP := exitClient.RemoteIP()
@@ -714,8 +718,8 @@ func TestE2ETUNExitTCPUDPAndDirectFallback(t *testing.T) {
 	bypassMu.Lock()
 	_, reported := reportedBypassIPs[activeRemoteIP.Unmap()]
 	bypassMu.Unlock()
-	if !reported {
-		t.Fatalf("active exit RemoteIP %v was not reported via tnet.Config.OnBypassIP", activeRemoteIP)
+	if reported {
+		t.Fatalf("active exit RemoteIP %v must not be pinned via tnet.Config.OnBypassIP", activeRemoteIP)
 	}
 	if !eng.IsBypassIP(activeRemoteIP) {
 		t.Fatalf("eng.IsBypassIP(%v) = false, want true for active exit RemoteIP", activeRemoteIP)
