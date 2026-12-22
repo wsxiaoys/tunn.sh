@@ -278,48 +278,32 @@ void main() {
     });
 
     test(
-      'maps legacy keyboard-bar v1 values to v2 semantics and migrates on save',
+      'maps legacy keyboard-bar v1 values to the v2 OFF default and migrates on save',
       () async {
-        Future<ThemePreferences> load(
-          String? key,
-          String? value, {
-          required bool isTablet,
-        }) async {
+        Future<ThemePreferences> load(String? key, String? value) async {
           final storage = MemoryKvStore();
           if (key != null && value != null) {
             await storage.write(key, value);
           }
-          return ThemePreferencesRepository(storage).load(isTablet: isTablet);
+          return ThemePreferencesRepository(storage).load();
         }
 
-        final phoneDefault = await load(null, null, isTablet: false);
-        expect(phoneDefault.terminalShowKeyboardBar, isTrue);
-        expect(phoneDefault.terminalShowKeyboardBarExplicit, isFalse);
-
-        final tabletDefault = await load(null, null, isTablet: true);
-        expect(tabletDefault.terminalShowKeyboardBar, isFalse);
-        expect(tabletDefault.terminalShowKeyboardBarExplicit, isFalse);
+        final defaults = await load(null, null);
+        expect(defaults.terminalShowKeyboardBar, isFalse);
+        expect(defaults.terminalShowKeyboardBarExplicit, isFalse);
 
         const legacyKey = 'tunn.terminal_show_keyboard_bar.v1';
         const v2Key = 'tunn.terminal_show_keyboard_bar.v2';
 
-        final legacyOffPhone = await load(legacyKey, 'false', isTablet: false);
-        expect(legacyOffPhone.terminalShowKeyboardBar, isFalse);
-        expect(legacyOffPhone.terminalShowKeyboardBarExplicit, isTrue);
+        final legacyOff = await load(legacyKey, 'false');
+        expect(legacyOff.terminalShowKeyboardBar, isFalse);
+        expect(legacyOff.terminalShowKeyboardBarExplicit, isTrue);
 
-        final legacyOffTablet = await load(legacyKey, 'false', isTablet: true);
-        expect(legacyOffTablet.terminalShowKeyboardBar, isFalse);
-        expect(legacyOffTablet.terminalShowKeyboardBarExplicit, isTrue);
-
-        final legacyOnPhone = await load(legacyKey, 'true', isTablet: false);
-        expect(legacyOnPhone.terminalShowKeyboardBar, isTrue);
-        expect(legacyOnPhone.terminalShowKeyboardBarExplicit, isTrue);
-
-        // Legacy v1=true was auto-saved on iPad: map it to the new OFF default
-        // instead of forcing the keyboard bar on.
-        final legacyOnTablet = await load(legacyKey, 'true', isTablet: true);
-        expect(legacyOnTablet.terminalShowKeyboardBar, isFalse);
-        expect(legacyOnTablet.terminalShowKeyboardBarExplicit, isTrue);
+        // Legacy v1=true was the old auto-saved ON default: map it to the new
+        // OFF default instead of forcing the keyboard bar on.
+        final legacyOn = await load(legacyKey, 'true');
+        expect(legacyOn.terminalShowKeyboardBar, isFalse);
+        expect(legacyOn.terminalShowKeyboardBarExplicit, isTrue);
 
         // A v2 value wins over a legacy v1 value.
         final storage = MemoryKvStore();
@@ -334,7 +318,7 @@ void main() {
         final legacyStorage = MemoryKvStore();
         await legacyStorage.write(legacyKey, 'true');
         final legacyRepository = ThemePreferencesRepository(legacyStorage);
-        final loadedLegacy = await legacyRepository.load(isTablet: true);
+        final loadedLegacy = await legacyRepository.load();
         expect(loadedLegacy.terminalShowKeyboardBar, isFalse);
         await legacyRepository.save(loadedLegacy);
         expect(await legacyStorage.read(legacyKey), isNull);

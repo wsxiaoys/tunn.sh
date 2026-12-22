@@ -21,13 +21,16 @@ class InMemoryThemePreferences implements ThemePreferencesRepository {
     ThemePreferences preferences = const ThemePreferences(
       themeMode: ThemeMode.system,
       palette: AppPalette.catppuccin,
+      // Existing terminal widget tests exercise the shortcut bar UI; keep the
+      // test fixture explicitly enabled while product defaults are OFF.
+      terminalShowKeyboardBar: true,
     ),
   ]) : _preferences = preferences;
 
   ThemePreferences _preferences;
 
   @override
-  Future<ThemePreferences> load({bool isTablet = false}) async => _preferences;
+  Future<ThemePreferences> load() async => _preferences;
 
   @override
   Future<void> save(ThemePreferences preferences) async {

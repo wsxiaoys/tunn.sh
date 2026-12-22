@@ -280,8 +280,13 @@ class _TerminalPageState extends State<TerminalPage>
       _keyboardBarOverride ?? widget.themeController.terminalShowKeyboardBar;
 
   void _handleToggleKeyboardBar() {
-    final next = !_effectiveKeyboardBarVisible;
-    setState(() => _keyboardBarOverride = next);
+    // A blocked tab surfaces the blocked keypad even when the preference is
+    // OFF; the iPad header icon can still temporarily hide it.
+    final blockedBarVisible =
+        (widget.workspace.activeSession?.isActiveTabBlocked ?? false) &&
+        _keyboardBarOverride == null;
+    final current = _effectiveKeyboardBarVisible || blockedBarVisible;
+    setState(() => _keyboardBarOverride = !current);
   }
 
   @override
@@ -932,12 +937,16 @@ class _TerminalPageState extends State<TerminalPage>
                 final effectiveAutoResize = _forceFitWidth
                     ? true
                     : widget.themeController.terminalAutoResize;
-                // iPad can hide the shortcut keyboard bar and toggle it from
-                // the header; compact phones always show it as before.
+                // The virtual keyboard bar defaults off everywhere; iPad also
+                // exposes a temporary header toggle.
                 final iosTablet = _isIosTabletShell;
-                final keyboardBarVisible = iosTablet
-                    ? _effectiveKeyboardBarVisible
-                    : true;
+                // Blocked tabs keep the blocked keypad reachable on phones
+                // (which have no keyboard-bar toggle) even with the bar OFF.
+                final blockedBarVisible =
+                    activeSession.isActiveTabBlocked &&
+                    (!iosTablet || _keyboardBarOverride == null);
+                final keyboardBarVisible =
+                    _effectiveKeyboardBarVisible || blockedBarVisible;
                 final hasTabs =
                     activeSession.hasMuxer || activeSession.tabs.isNotEmpty;
                 // iPad manages tabs from the sidebar: no wide tab bar (nor

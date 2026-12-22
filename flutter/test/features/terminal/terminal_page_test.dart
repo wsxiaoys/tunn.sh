@@ -4,7 +4,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/platform/external_url_opener.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
-import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/core/theme/theme_preferences_repository.dart';
@@ -60,16 +59,10 @@ void main() {
   );
 
   testWidgets(
-    'compact phone keeps the keyboard bar visible even when the persisted preference is false',
+    'compact phone defaults the virtual keyboard bar off, keeps compose, and has no keyboard-bar toggle',
     (tester) async {
       final themeController = ThemeController(
-        InMemoryThemePreferences(
-          const ThemePreferences(
-            themeMode: ThemeMode.system,
-            palette: AppPalette.tunn,
-            terminalShowKeyboardBar: false,
-          ),
-        ),
+        ThemePreferencesRepository(MemoryKvStore()),
       );
       await themeController.load();
       expect(themeController.terminalShowKeyboardBar, isFalse);
@@ -82,8 +75,13 @@ void main() {
         viewportSize: const Size(390, 844),
       );
 
-      expect(find.byType(TerminalKeyboardBar), findsOneWidget);
+      expect(find.byType(TerminalKeyboardBar), findsNothing);
       expect(find.byType(TextField), findsOneWidget);
+      expect(find.byTooltip('Hide input line'), findsOneWidget);
+      expect(
+        find.byKey(const Key('terminal_header_keyboard_bar_toggle')),
+        findsNothing,
+      );
       expect(tester.takeException(), isNull);
     },
   );

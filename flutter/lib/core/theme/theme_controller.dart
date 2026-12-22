@@ -11,9 +11,7 @@ class ThemeController extends ChangeNotifier {
     : _isTablet = isTabletShellWindow(
         windowSize ?? Size.zero,
         defaultTargetPlatform,
-      ) {
-    _terminalShowKeyboardBar = !_isTablet;
-  }
+      );
 
   final ThemePreferencesRepository _repository;
   bool _isTablet;
@@ -27,7 +25,7 @@ class ThemeController extends ChangeNotifier {
   bool _terminalMouseInput = true;
   bool _terminalAutoResize = false;
   bool _terminalInputLineMode = false;
-  bool _terminalShowKeyboardBar = true;
+  bool _terminalShowKeyboardBar = false;
   TerminalEnterSequence _terminalEnterSequence = TerminalEnterSequence.cr;
   String _terminalLastHarness = '';
   Map<String, List<String>> _terminalRecentFolders = <String, List<String>>{};
@@ -59,7 +57,7 @@ class ThemeController extends ChangeNotifier {
   }
 
   Future<void> load() async {
-    final preferences = await _repository.load(isTablet: _isTablet);
+    final preferences = await _repository.load();
     _themeMode = preferences.themeMode;
     _palette = preferences.palette;
     _terminalFont = preferences.terminalFont;
@@ -71,7 +69,7 @@ class ThemeController extends ChangeNotifier {
     _keyboardBarExplicit = preferences.terminalShowKeyboardBarExplicit;
     _terminalShowKeyboardBar = _keyboardBarExplicit
         ? preferences.terminalShowKeyboardBar
-        : !_isTablet;
+        : false;
     _terminalEnterSequence = preferences.terminalEnterSequence;
     _terminalLastHarness = preferences.terminalLastHarness;
     _terminalRecentFolders = {
@@ -184,22 +182,18 @@ class ThemeController extends ChangeNotifier {
   }
 
   /// Re-evaluates the iPad form factor when the app window changes size
-  /// (Split View, Stage Manager, rotation). Until the user explicitly saves the
-  /// keyboard-bar switch, its default follows the current form factor.
+  /// (Split View, Stage Manager, rotation). The virtual keyboard bar defaults
+  /// off on every form factor unless the user explicitly saved a preference.
   void updateWindowSize(Size windowSize) {
     final nextIsTablet = isTabletShellWindow(windowSize, defaultTargetPlatform);
     if (nextIsTablet == _isTablet) {
       return;
     }
     _isTablet = nextIsTablet;
-    if (_keyboardBarExplicit) {
+    if (_keyboardBarExplicit || !_terminalShowKeyboardBar) {
       return;
     }
-    final next = !_isTablet;
-    if (_terminalShowKeyboardBar == next) {
-      return;
-    }
-    _terminalShowKeyboardBar = next;
+    _terminalShowKeyboardBar = false;
     notifyListeners();
   }
 
