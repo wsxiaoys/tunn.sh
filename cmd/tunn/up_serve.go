@@ -26,6 +26,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/webproxy"
 )
@@ -122,7 +123,7 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	rt.proxy = proxyHandler
 	defer proxyHandler.Close()
 
-	exitSrv, exitLn, err := setupUpExitServer(exitPort, cfg.Relay, exitClient, proxyHandler, logWriter, stderr)
+	exitSrv, exitLn, err := setupUpExitServer(exitPort, exitClient, proxyHandler, logWriter, stderr)
 	if err != nil {
 		_ = ln.Close()
 		return exitErr
@@ -131,6 +132,9 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	actualExitAddr := exitLn.Addr().String()
 	rt.exitAddr = actualExitAddr
 	proxyHandler.SetPACProxyAddr(actualExitAddr)
+
+	restoreExcludeProxy := excludeUpSelfProxy(actualExitAddr)
+	defer restoreExcludeProxy()
 
 	_ = saveUpState(upStatePath(), upState{Port: actualPort})
 	if initialWebEnabled {
@@ -205,9 +209,37 @@ func setupUpLogging(cfg upDaemonConfig, stderr io.Writer) (*logRing, io.Writer, 
 	return ring, &syncWriter{w: io.MultiWriter(writers...)}, closeLog, true
 }
 
+// excludeUpSelfProxy excludes tunn up's own MixedServer listen address from
+// ssh443 HTTP_PROXY/HTTPS_PROXY selection — both in-process and in child
+// ssh / `tunn _ssh443` / `tunn dial` processes via ssh443.ExcludeProxyEnv —
+// so tunn up cannot self-proxy-loop when HTTP_PROXY/HTTPS_PROXY points at
+// its own listener.
+func excludeUpSelfProxy(addr string) func() {
+	unreg := ssh443.ExcludeProxyAddr(addr)
+	prev, hadPrev := os.LookupEnv(ssh443.ExcludeProxyEnv)
+	trimmed := strings.TrimSpace(addr)
+	if trimmed != "" {
+		if strings.TrimSpace(prev) == "" {
+			_ = os.Setenv(ssh443.ExcludeProxyEnv, trimmed)
+		} else {
+			_ = os.Setenv(ssh443.ExcludeProxyEnv, prev+","+trimmed)
+		}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			unreg()
+			if hadPrev {
+				_ = os.Setenv(ssh443.ExcludeProxyEnv, prev)
+			} else {
+				_ = os.Unsetenv(ssh443.ExcludeProxyEnv)
+			}
+		})
+	}
+}
+
 func setupUpExitServer(
 	exitPort int,
-	relay string,
 	exitClient *exit.Client,
 	proxyHandler *webproxy.Handler,
 	logWriter, stderr io.Writer,
@@ -220,7 +252,7 @@ func setupUpExitServer(
 			return proxyHandler.DialNode(ctx, node, int(port))
 		},
 		TunnHTTPHandler: proxyHandler,
-		DirectHosts:     upExitDirectHosts(relay),
+		DirectHosts:     upExitDirectHosts(),
 		Log:             logWriter,
 	})
 	if err != nil {

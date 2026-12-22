@@ -19,6 +19,7 @@ const (
 	udpBindRetryAttempts = 256
 	udpBindRetryDeadline = 2 * time.Second
 	maxSOCKS5UDPPacket   = 65535
+	stunUDPPort          = 3478
 )
 
 var listenPacket = net.ListenPacket
@@ -548,7 +549,10 @@ func (s *MixedServer) udpReadLoop(udpConn *net.UDPConn) {
 		default:
 			continue
 		}
-		if s.shouldRouteDirect(targetHost) {
+		// Always send STUN probes (UDP/3478) directly so NAT detection and P2P
+		// hole-punching measure the real WAN mapping instead of the exit node's
+		// IP, even when the target host (e.g. tunn.sh) routes through the exit.
+		if target.Port == stunUDPPort || s.shouldRouteDirect(targetHost) {
 			assoc.sendDirect(target, payload, udpConn)
 			continue
 		}

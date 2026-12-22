@@ -993,3 +993,134 @@ func TestMixedProxySOCKS5UDPAssociateDirectRecvSurvivesTransientError(t *testing
 		t.Fatalf("got (%+v, %q), want (%+v, pong-after-transient)", gotSrc, string(gotPayload), target)
 	}
 }
+
+func TestMixedProxySOCKS5UDPAssociateSTUNPortDirect(t *testing.T) {
+	tunnIP := netip.MustParseAddr("198.51.100.42")
+	u1 := newFakeExitUDPSession(1, nil)
+	fakeSess := &fakeExitSession{
+		node: "exit-udp-stun",
+		openUDPFn: func() (ExitUDPSession, error) {
+			return u1, nil
+		},
+	}
+	c := NewClient(ClientConfig{
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{Session: fakeSess, PathKind: "direct-wan"}, nil
+		},
+	})
+	defer c.Close()
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-udp-stun"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	directPC := newFakeDirectUDPConn()
+	// Deliberately do NOT put tunn.sh in DirectHosts: port 3478 must go direct
+	// via the STUN port rule, while non-3478 UDP (e.g. 443) routes via exit.
+	srv, err := NewMixedServer(MixedConfig{
+		Addr:   "127.0.0.1:0",
+		Client: c,
+		ResolveDirect: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			if host == "tunn.sh" {
+				return []netip.Addr{tunnIP}, nil
+			}
+			return nil, errors.New("unexpected resolve: " + host)
+		},
+		ListenDirectUDP: func() (net.PacketConn, error) {
+			return directPC, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMixedServer: %v", err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+
+	clientPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer clientPC.Close()
+	clientAP := clientPC.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	ctrlConn, rep, bndAP := socks5UDPAssociate(t, ln.Addr().String(), clientAP.Addr().String(), clientAP.Port())
+	if rep != socks5RepSuccess {
+		ctrlConn.Close()
+		t.Fatalf("UDP ASSOCIATE rep = 0x%02x, want 0x00", rep)
+	}
+	defer ctrlConn.Close()
+
+	// 1. tunn.sh:3478 (domain) -> direct via STUN port rule.
+	if _, err := clientPC.WriteToUDPAddrPort(
+		buildSOCKS5UDPPacket(t, TargetAddr{ATYP: AtypDomain, Domain: "tunn.sh", Port: stunUDPPort}, []byte("stun-domain")),
+		bndAP,
+	); err != nil {
+		t.Fatalf("write tunn.sh:3478: %v", err)
+	}
+	select {
+	case got := <-directPC.sentCh:
+		if got.addr == nil || got.addr.AddrPort() != netip.AddrPortFrom(tunnIP, stunUDPPort) || string(got.payload) != "stun-domain" {
+			t.Fatalf("tunn.sh:3478 directPC got (%v, %q), want (%s:%d, stun-domain)", got.addr, string(got.payload), tunnIP, stunUDPPort)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for direct STUN packet to tunn.sh:3478")
+	}
+
+	// 2. tunnIP:3478 (IP literal) -> direct via STUN port rule.
+	if _, err := clientPC.WriteToUDPAddrPort(
+		buildSOCKS5UDPPacket(t, TargetAddr{ATYP: AtypIPv4, IP: tunnIP, Port: stunUDPPort}, []byte("stun-ip")),
+		bndAP,
+	); err != nil {
+		t.Fatalf("write %s:3478: %v", tunnIP, err)
+	}
+	select {
+	case got := <-directPC.sentCh:
+		if got.addr == nil || got.addr.AddrPort() != netip.AddrPortFrom(tunnIP, stunUDPPort) || string(got.payload) != "stun-ip" {
+			t.Fatalf("tunnIP:3478 directPC got (%v, %q), want (%s:%d, stun-ip)", got.addr, string(got.payload), tunnIP, stunUDPPort)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for direct STUN packet to IP:3478")
+	}
+
+	// 3. tunn.sh:443 (domain, non-3478) -> routes through exit node.
+	tunn443Domain := TargetAddr{ATYP: AtypDomain, Domain: "tunn.sh", Port: 443}
+	if _, err := clientPC.WriteToUDPAddrPort(buildSOCKS5UDPPacket(t, tunn443Domain, []byte("quic-domain")), bndAP); err != nil {
+		t.Fatalf("write tunn.sh:443: %v", err)
+	}
+	select {
+	case got := <-u1.sentCh:
+		if got.target != tunn443Domain || string(got.payload) != "quic-domain" {
+			t.Fatalf("exit session got (%+v, %q), want (%+v, quic-domain)", got.target, string(got.payload), tunn443Domain)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for tunn.sh:443 on exit session")
+	}
+
+	// 4. tunnIP:443 (IP literal, non-3478) -> routes through exit node.
+	tunn443IP := TargetAddr{ATYP: AtypIPv4, IP: tunnIP, Port: 443}
+	if _, err := clientPC.WriteToUDPAddrPort(buildSOCKS5UDPPacket(t, tunn443IP, []byte("quic-ip")), bndAP); err != nil {
+		t.Fatalf("write %s:443: %v", tunnIP, err)
+	}
+	select {
+	case got := <-u1.sentCh:
+		if got.target != tunn443IP || string(got.payload) != "quic-ip" {
+			t.Fatalf("exit session got (%+v, %q), want (%+v, quic-ip)", got.target, string(got.payload), tunn443IP)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for tunnIP:443 on exit session")
+	}
+
+	// Neither non-3478 packet should have gone direct.
+	select {
+	case extra := <-directPC.sentCh:
+		t.Fatalf("unexpected direct UDP packet for non-3478 target: %+v", extra)
+	default:
+	}
+}

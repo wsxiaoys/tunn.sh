@@ -80,16 +80,17 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 	return newUpExitDial(relay, logw, upExitDegraded, upExitDegradedRelays, false, false, nil)
 }
 
-// upExitDirectHosts builds the normalized list of always-direct hosts (central
-// relay + STUN secondaries) passed to exit.MixedServer so control/STUN traffic
-// never loops through the exit tunnel.
-func upExitDirectHosts(relay string) []string {
-	if strings.TrimSpace(relay) == "" {
-		relay = upDefaultRelay
-	}
-	hosts := make([]string, 0, len(stun.DefaultSecondaries)+1)
-	seen := make(map[string]struct{}, len(stun.DefaultSecondaries)+1)
-	add := func(raw string) {
+// upExitDirectHosts builds the normalized list of always-direct STUN
+// secondary hosts passed to exit.MixedServer so STUN probes measure the
+// host's real WAN mapping instead of the exit node's IP. The central relay
+// (e.g. tunn.sh) is intentionally omitted so users can browse tunn.sh through
+// the exit proxy; STUN UDP/3478 to any host is forced direct at the UDP
+// layer, and tunn up excludes its own MixedServer listener from ssh443 proxy
+// selection to prevent self-proxy loops.
+func upExitDirectHosts() []string {
+	hosts := make([]string, 0, len(stun.DefaultSecondaries))
+	seen := make(map[string]struct{}, len(stun.DefaultSecondaries))
+	for _, raw := range stun.DefaultSecondaries {
 		h := strings.TrimSpace(raw)
 		if hostOnly, _, err := net.SplitHostPort(h); err == nil {
 			h = hostOnly
@@ -97,17 +98,13 @@ func upExitDirectHosts(relay string) []string {
 		h = strings.Trim(strings.TrimSpace(h), "[]")
 		h = strings.ToLower(strings.TrimRight(h, "."))
 		if h == "" {
-			return
+			continue
 		}
 		if _, dup := seen[h]; dup {
-			return
+			continue
 		}
 		seen[h] = struct{}{}
 		hosts = append(hosts, h)
-	}
-	add(relay)
-	for _, raw := range stun.DefaultSecondaries {
-		add(raw)
 	}
 	return hosts
 }
