@@ -16,7 +16,11 @@ class RoomWatchCoordinator {
     this._relayHostKey = '',
     this._baseDelay = const Duration(seconds: 1),
     this._maxDelay = const Duration(seconds: 30),
-  });
+    this._staleTimeout = const Duration(minutes: 5),
+    this._watchdogInterval = const Duration(seconds: 30),
+    DateTime Function()? now,
+    this._onStaleWatch,
+  }) : _now = now ?? DateTime.now;
 
   RoomController _roomController;
   final bool Function() _canWatch;
@@ -24,6 +28,10 @@ class RoomWatchCoordinator {
   String _relayHostKey;
   final Duration _baseDelay;
   final Duration _maxDelay;
+  final Duration _staleTimeout;
+  final Duration _watchdogInterval;
+  final DateTime Function() _now;
+  final Future<void> Function()? _onStaleWatch;
 
   RoomWatchHandle? _watchHandle;
   StreamSubscription<String>? _watchSubscription;
@@ -32,6 +40,8 @@ class RoomWatchCoordinator {
   String? _watchedIdentityKey;
   String? _watchedRelayHostKey;
   Timer? _watchReconnectTimer;
+  Timer? _watchdogTimer;
+  DateTime? _lastActivityAt;
   int _watchReconnectAttempt = 0;
   bool _disposed = false;
 
@@ -100,27 +110,82 @@ class RoomWatchCoordinator {
     _watchedRelay = relay;
     _watchedIdentityKey = idKey;
     _watchedRelayHostKey = relayHostKey;
+    _lastActivityAt = _now();
+    _startWatchdog();
     _watchSubscription = handle.lines.listen(
       (line) {
         if (_disposed || !identical(_watchHandle, handle)) return;
+        _lastActivityAt = _now();
         final parsed = RoomInfo.tryParse(line);
         if (parsed != null) {
           _watchReconnectAttempt = 0;
           _roomController.applyWatchedRoom(parsed);
         }
       },
-      onError: (Object _) {
-        // Ignore watch stream errors: never enter RoomStatus.error or wipe the
-        // room. Exponential-backoff reconnect and resume refresh recover it.
+      onError: (Object _, StackTrace _) {
+        // Tear down the failed stream and reconnect with backoff. Never enter
+        // RoomStatus.error or wipe the room: the cached snapshot stays visible
+        // until the next healthy watch line arrives.
+        if (_disposed || !identical(_watchHandle, handle)) return;
+        _stopWatchdog();
+        _lastActivityAt = null;
+        final sub = _watchSubscription;
+        _watchSubscription = null;
+        _watchHandle = null;
+        if (sub != null) {
+          unawaited(sub.cancel());
+        }
+        handle.stop();
+        _scheduleReconnect();
       },
       onDone: () {
         if (!_disposed && identical(_watchHandle, handle)) {
+          _stopWatchdog();
+          _lastActivityAt = null;
           _watchSubscription = null;
           _watchHandle = null;
           _scheduleReconnect();
         }
       },
     );
+  }
+
+  void _startWatchdog() {
+    if (_disposed || _watchdogTimer != null) return;
+    _watchdogTimer = Timer.periodic(
+      _watchdogInterval,
+      (_) => _onWatchdogTick(),
+    );
+  }
+
+  void _stopWatchdog() {
+    _watchdogTimer?.cancel();
+    _watchdogTimer = null;
+  }
+
+  void _onWatchdogTick() {
+    if (_disposed) {
+      _stopWatchdog();
+      return;
+    }
+    final lastActivity = _lastActivityAt;
+    if (_watchHandle == null || lastActivity == null) {
+      return;
+    }
+    if (_now().difference(lastActivity) < _staleTimeout) {
+      return;
+    }
+    // A live subscription that has gone silent is likely a blackholed stream
+    // (e.g. after sleep or a network roam): tear it down and resubscribe.
+    restart();
+    final onStaleWatch = _onStaleWatch;
+    if (isWatching && onStaleWatch != null) {
+      unawaited(
+        onStaleWatch().catchError((Object _) {
+          // A failed recovery refresh must not break the watchdog loop.
+        }),
+      );
+    }
   }
 
   void _scheduleReconnect() {
@@ -153,6 +218,8 @@ class RoomWatchCoordinator {
   void stop({bool resetBackoff = true}) {
     _watchReconnectTimer?.cancel();
     _watchReconnectTimer = null;
+    _stopWatchdog();
+    _lastActivityAt = null;
     if (resetBackoff) {
       _watchReconnectAttempt = 0;
     }

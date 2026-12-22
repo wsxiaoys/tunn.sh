@@ -8,6 +8,7 @@ import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_floating_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
@@ -35,6 +36,10 @@ class TerminalWorkspaceController extends ChangeNotifier {
       TerminalFloatingController();
   final Map<String, List<RoomAgent>> _snapshotAgentsByHostId = {};
   final Map<String, List<RoomAgent>> _snapshotAgentsByName = {};
+
+  /// Latest non-empty live muxer tab list per node name, so the wide sidebar
+  /// keeps listing a node's tabs after focus moves to another node.
+  final Map<String, List<TerminalTab>> _cachedTabsByNode = {};
   final Set<VoidCallback> _cancelResumeGates = {};
   int _activeIndex = 0;
   TerminalEnterSequence _enterSequence = TerminalEnterSequence.cr;
@@ -54,6 +59,12 @@ class TerminalWorkspaceController extends ChangeNotifier {
   }
 
   bool get hasSessions => _sessions.isNotEmpty;
+
+  /// The latest live muxer tabs recorded for [nodeName] by any of its
+  /// sessions, or empty when none are cached (never seen, node went offline,
+  /// or the muxer reported no tabs).
+  List<TerminalTab> cachedTabsForNode(String nodeName) =>
+      _cachedTabsByNode[nodeName] ?? const <TerminalTab>[];
 
   int get liveSessionCount => _sessions
       .where(
@@ -102,6 +113,17 @@ class TerminalWorkspaceController extends ChangeNotifier {
     for (final node in nodes) {
       _snapshotAgentsByHostId[roomNodeHostId(node.name)] = node.agents;
       _snapshotAgentsByName[node.name] = node.agents;
+    }
+    final onlineNodeNames = {
+      for (final node in nodes)
+        if (node.online) node.name,
+    };
+    final cacheLengthBefore = _cachedTabsByNode.length;
+    _cachedTabsByNode.removeWhere(
+      (nodeName, _) => !onlineNodeNames.contains(nodeName),
+    );
+    if (_cachedTabsByNode.length != cacheLengthBefore) {
+      notifyListeners();
     }
     for (final session in _sessions) {
       final agents =
@@ -422,10 +444,30 @@ class TerminalWorkspaceController extends ChangeNotifier {
     );
   }
 
+  /// Records [session]'s live muxer tabs (pending placeholders excluded) in
+  /// [_cachedTabsByNode], or drops the entry once the connected muxer reports
+  /// no tabs. Room-snapshot fallback tabs are never cached.
+  void _cacheSessionTabs(TerminalSessionController session) {
+    if (session.muxer.isEmpty || session.isUsingSnapshotTabs) {
+      return;
+    }
+    final nodeName = session.host.name;
+    final tabs = [
+      for (final tab in session.tabs)
+        if (!TerminalSessionController.isPendingTabId(tab.id)) tab,
+    ];
+    if (tabs.isNotEmpty) {
+      _cachedTabsByNode[nodeName] = List.unmodifiable(tabs);
+    } else if (session.isConnected && session.tabs.isEmpty) {
+      _cachedTabsByNode.remove(nodeName);
+    }
+  }
+
   void _handleSessionChanged(TerminalSessionController session) {
     if (_disposed) {
       return;
     }
+    _cacheSessionTabs(session);
     notifyListeners();
     if (!_disposed &&
         session.isLastTabCloseConfirmed &&
@@ -516,6 +558,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
     _backgroundOnlySessions.clear();
     _pendingConnectForClose.clear();
     _suppressLastTabRollbackCount.clear();
+    _cachedTabsByNode.clear();
     for (final cancelGate in List<VoidCallback>.of(_cancelResumeGates)) {
       cancelGate();
     }

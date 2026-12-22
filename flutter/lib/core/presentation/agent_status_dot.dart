@@ -40,6 +40,13 @@ Color? agentStatusDotColor(
   AgentState.idle => null,
 };
 
+/// Whether [state]'s compact dot is a hollow ring rather than a solid dot.
+///
+/// The shared tab status language: blocked / error are solid chromatic dots,
+/// working is a hollow monochrome ring, done is a soft solid mint, and idle
+/// draws nothing ([agentStatusDotColor] is null).
+bool agentStatusDotIsRing(AgentState state) => state == AgentState.working;
+
 /// A small status dot (solid by default, or a hollow ring when [outlined]).
 class AgentStatusDot extends StatelessWidget {
   const AgentStatusDot({

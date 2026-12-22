@@ -55,6 +55,8 @@ class TerminalFolderBrowserView extends StatefulWidget {
     required this.onSelect,
     this.initialPath,
     this.knownHome,
+    this.wideDialog = false,
+    this.onCloseDialog,
     super.key,
   });
 
@@ -65,6 +67,8 @@ class TerminalFolderBrowserView extends StatefulWidget {
   final ValueChanged<String> onSelect;
   final String? initialPath;
   final String? knownHome;
+  final bool wideDialog;
+  final VoidCallback? onCloseDialog;
 
   @override
   State<TerminalFolderBrowserView> createState() =>
@@ -238,10 +242,7 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
       return;
     }
     final name = _mkdirController.text.trim();
-    if (name.isEmpty ||
-        name == '.' ||
-        name == '..' ||
-        name.contains('/')) {
+    if (name.isEmpty || name == '.' || name == '..' || name.contains('/')) {
       setState(() => _mkdirError = 'Enter a folder name without "/"');
       return;
     }
@@ -304,15 +305,26 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(8, 0, 8, 4),
+          padding: widget.wideDialog
+              ? const EdgeInsets.fromLTRB(6, 10, 8, 8)
+              : const EdgeInsets.fromLTRB(8, 0, 8, 4),
           child: Row(
             children: [
               IconButton(
                 key: terminalFolderBrowserBackKey,
                 tooltip: 'Back',
-                visualDensity: VisualDensity.compact,
+                visualDensity: widget.wideDialog
+                    ? VisualDensity.standard
+                    : VisualDensity.compact,
                 color: foreground,
-                icon: const Icon(Icons.chevron_left_rounded, size: 22),
+                padding: widget.wideDialog ? EdgeInsets.zero : null,
+                constraints: widget.wideDialog
+                    ? const BoxConstraints.tightFor(width: 44, height: 44)
+                    : null,
+                icon: Icon(
+                  Icons.chevron_left_rounded,
+                  size: widget.wideDialog ? 20 : 22,
+                ),
                 onPressed: widget.onBack,
               ),
               Expanded(
@@ -320,8 +332,11 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
                   'Choose folder',
                   style: TextStyle(
                     color: foreground,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w800,
+                    fontSize: widget.wideDialog ? 13.5 : 15,
+                    fontWeight: widget.wideDialog
+                        ? FontWeight.w700
+                        : FontWeight.w800,
+                    letterSpacing: widget.wideDialog ? -0.1 : null,
                   ),
                 ),
               ),
@@ -329,17 +344,33 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
                 IconButton(
                   key: terminalFolderBrowserHomeKey,
                   tooltip: 'Home',
-                  visualDensity: VisualDensity.compact,
+                  visualDensity: widget.wideDialog
+                      ? VisualDensity.standard
+                      : VisualDensity.compact,
                   color: _cwd == _home ? foreground : muted,
-                  icon: const Icon(Icons.home_outlined, size: 20),
+                  constraints: widget.wideDialog
+                      ? const BoxConstraints.tightFor(width: 44, height: 44)
+                      : null,
+                  icon: Icon(
+                    Icons.home_outlined,
+                    size: widget.wideDialog ? 18 : 20,
+                  ),
                   onPressed: () => unawaited(_navigate(_home!)),
                 ),
               IconButton(
                 key: terminalFolderBrowserMkdirKey,
                 tooltip: 'New folder',
-                visualDensity: VisualDensity.compact,
+                visualDensity: widget.wideDialog
+                    ? VisualDensity.standard
+                    : VisualDensity.compact,
                 color: _creatingFolder ? foreground : muted,
-                icon: const Icon(Icons.create_new_folder_outlined, size: 20),
+                constraints: widget.wideDialog
+                    ? const BoxConstraints.tightFor(width: 44, height: 44)
+                    : null,
+                icon: Icon(
+                  Icons.create_new_folder_outlined,
+                  size: widget.wideDialog ? 18 : 20,
+                ),
                 onPressed: (initialLoading || _mkdirBusy)
                     ? null
                     : () => setState(() {
@@ -350,9 +381,24 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
                         }
                       }),
               ),
+              if (widget.wideDialog && widget.onCloseDialog != null)
+                IconButton(
+                  key: const ValueKey('terminalTabSelectorCloseDialog'),
+                  tooltip: 'Close',
+                  onPressed: widget.onCloseDialog,
+                  iconSize: 17,
+                  color: muted,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 44,
+                    height: 44,
+                  ),
+                  icon: const Icon(Icons.close_rounded),
+                ),
             ],
           ),
         ),
+        if (widget.wideDialog) Divider(height: 1, color: hairline),
         Padding(
           padding: const EdgeInsets.fromLTRB(20, 0, 12, 6),
           child: Row(

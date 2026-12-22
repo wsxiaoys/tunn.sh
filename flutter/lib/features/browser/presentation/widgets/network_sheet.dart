@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
@@ -151,12 +152,13 @@ Future<BrowserExitSelection?> showNetworkSheet(
     state: readState != null ? readState() : state,
     callbacks: callbacks,
   );
-  return showModalBottomSheet<BrowserExitSelection>(
+  return showTunnAdaptiveSheet<BrowserExitSelection>(
     context: context,
     useRootNavigator: true,
     showDragHandle: true,
     isScrollControlled: true,
     useSafeArea: true,
+    maxWidth: 480,
     builder: (context) => refreshListenable != null
         ? ListenableBuilder(
             listenable: refreshListenable,
@@ -559,9 +561,7 @@ class _NetworkSheetState extends State<NetworkSheet> {
     };
 
     return Padding(
-      padding: EdgeInsets.only(
-        bottom: MediaQuery.viewInsetsOf(context).bottom,
-      ),
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: AnimatedSize(
         duration: const Duration(milliseconds: 160),
         curve: Curves.easeOutCubic,

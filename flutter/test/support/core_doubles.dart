@@ -27,7 +27,7 @@ class InMemoryThemePreferences implements ThemePreferencesRepository {
   ThemePreferences _preferences;
 
   @override
-  Future<ThemePreferences> load() async => _preferences;
+  Future<ThemePreferences> load({bool isTablet = false}) async => _preferences;
 
   @override
   Future<void> save(ThemePreferences preferences) async {

@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/shell_layout_class.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_url_extractor.dart';
@@ -263,8 +264,22 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
       return true;
     }
     if (col <= 223 && row <= 223) {
-      final press = Uint8List.fromList([0x1B, 0x5B, 0x4D, 32, col + 32, row + 32]);
-      final release = Uint8List.fromList([0x1B, 0x5B, 0x4D, 35, col + 32, row + 32]);
+      final press = Uint8List.fromList([
+        0x1B,
+        0x5B,
+        0x4D,
+        32,
+        col + 32,
+        row + 32,
+      ]);
+      final release = Uint8List.fromList([
+        0x1B,
+        0x5B,
+        0x4D,
+        35,
+        col + 32,
+        row + 32,
+      ]);
       widget.session.sendInputBytes(press);
       widget.session.sendInputBytes(release);
       return true;
@@ -401,6 +416,12 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     // Keep the terminal's reported colors and 16-color ANSI palette in sync so
     // rendered cells and OSC 10 / OSC 11 queries match what is on screen.
     appTheme.applyTo(widget.session.terminal);
+    // Wide iPad terminals sit next to the sidebar divider (or the screen edge),
+    // so they use the same 12dp gutter as the header meta row and input bar.
+    // Phone/compact terminals remain edge-to-edge.
+    final embeddedTablet =
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        shellLayoutClassOf(context).isTablet;
     final textStyle = TerminalStyle(
       fontFamily: widget.fontFamily,
       fontSize: widget.fontSize,
@@ -466,7 +487,9 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
             },
       theme: appTheme.toVtTheme(),
       textStyle: textStyle,
-      padding: const EdgeInsets.fromLTRB(0, 6, 0, 4),
+      padding: embeddedTablet
+          ? const EdgeInsets.fromLTRB(12, 6, 12, 4)
+          : const EdgeInsets.fromLTRB(0, 6, 0, 4),
       alwaysShowCursor: true,
     );
 
@@ -475,8 +498,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
         : LayoutBuilder(
             builder: (context, constraints) {
               final textScaler =
-                  MediaQuery.maybeTextScalerOf(context) ??
-                  TextScaler.noScaling;
+                  MediaQuery.maybeTextScalerOf(context) ?? TextScaler.noScaling;
               final cellWidth = TerminalPainter.measureCellSize(
                 textStyle,
                 textScaler: textScaler,

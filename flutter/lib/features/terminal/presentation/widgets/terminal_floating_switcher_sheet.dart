@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_floating_controller.dart';
@@ -13,11 +14,11 @@ Future<TerminalFloatingItem?> showTerminalFloatingSwitcher({
   required AppPalette palette,
   required Brightness brightness,
 }) {
-  return showModalBottomSheet<TerminalFloatingItem>(
+  final wide = isAdaptiveSheetWide(context);
+  return showTunnAdaptiveSheet<TerminalFloatingItem>(
     context: context,
-    backgroundColor: Colors.transparent,
-    isScrollControlled: true,
-    useSafeArea: true,
+    maxWidth: 460,
+    backgroundColor: wide ? palette.panelFor(brightness) : Colors.transparent,
     builder: (sheetContext) => _TerminalFloatingSwitcherSheet(
       controller: controller,
       nodeId: nodeId,
@@ -54,12 +55,17 @@ class _TerminalFloatingSwitcherSheet extends StatelessWidget {
       listenable: controller,
       builder: (context, _) {
         final items = controller.itemsForNode(nodeId);
+        final wide = isAdaptiveSheetWide(context);
         return Material(
           color: palette.panelFor(brightness),
-          shape: RoundedRectangleBorder(
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
-            side: BorderSide(color: hairline),
-          ),
+          shape: wide
+              ? null
+              : RoundedRectangleBorder(
+                  borderRadius: const BorderRadius.vertical(
+                    top: Radius.circular(18),
+                  ),
+                  side: BorderSide(color: hairline),
+                ),
           clipBehavior: Clip.antiAlias,
           child: SafeArea(
             top: false,

@@ -4,6 +4,7 @@ import 'dart:typed_data' show BytesBuilder;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
@@ -28,10 +29,9 @@ Future<bool?> showFeedbackSheet({
   Future<List<Uint8List>> Function()? pickScreenshotsOverride,
 }) {
   final brightness = Theme.of(context).brightness;
-  return showModalBottomSheet<bool>(
+  return showTunnAdaptiveSheet<bool>(
     context: context,
-    isScrollControlled: true,
-    useSafeArea: true,
+    maxWidth: 520,
     backgroundColor: palette.panelFor(brightness),
     builder: (sheetContext) => AnnotatedRegion<SystemUiOverlayStyle>(
       value: AppTheme.systemUiOverlayStyle(Theme.of(sheetContext).brightness),

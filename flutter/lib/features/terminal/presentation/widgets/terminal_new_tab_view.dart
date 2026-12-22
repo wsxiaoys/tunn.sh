@@ -105,6 +105,8 @@ class TerminalNewTabView extends StatefulWidget {
     required this.onSelectRecentDir,
     required this.promptController,
     required this.onSubmit,
+    this.wideDialog = false,
+    this.onCloseDialog,
     super.key,
   });
 
@@ -124,6 +126,8 @@ class TerminalNewTabView extends StatefulWidget {
   final ValueChanged<String> onSelectRecentDir;
   final TextEditingController promptController;
   final VoidCallback onSubmit;
+  final bool wideDialog;
+  final VoidCallback? onCloseDialog;
 
   @override
   State<TerminalNewTabView> createState() => _TerminalNewTabViewState();
@@ -203,21 +207,27 @@ class _TerminalNewTabViewState extends State<TerminalNewTabView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
-          padding: EdgeInsets.fromLTRB(
-            widget.showBackButton ? 8 : 20,
-            0,
-            20,
-            6,
-          ),
+          padding: widget.wideDialog
+              ? EdgeInsets.fromLTRB(widget.showBackButton ? 6 : 16, 10, 8, 10)
+              : EdgeInsets.fromLTRB(widget.showBackButton ? 8 : 20, 0, 20, 6),
           child: Row(
             children: [
               if (widget.showBackButton)
                 IconButton(
                   key: terminalNewTabBackKey,
                   tooltip: 'Back',
-                  visualDensity: VisualDensity.compact,
+                  visualDensity: widget.wideDialog
+                      ? VisualDensity.standard
+                      : VisualDensity.compact,
                   color: foreground,
-                  icon: const Icon(Icons.chevron_left_rounded, size: 22),
+                  padding: widget.wideDialog ? EdgeInsets.zero : null,
+                  constraints: widget.wideDialog
+                      ? const BoxConstraints.tightFor(width: 44, height: 44)
+                      : null,
+                  icon: Icon(
+                    Icons.chevron_left_rounded,
+                    size: widget.wideDialog ? 20 : 22,
+                  ),
                   onPressed: widget.onBack,
                 ),
               Expanded(
@@ -225,17 +235,37 @@ class _TerminalNewTabViewState extends State<TerminalNewTabView> {
                   'New tab',
                   style: TextStyle(
                     color: foreground,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w800,
+                    fontSize: widget.wideDialog ? 13.5 : 15,
+                    fontWeight: widget.wideDialog
+                        ? FontWeight.w700
+                        : FontWeight.w800,
+                    letterSpacing: widget.wideDialog ? -0.1 : null,
                   ),
                 ),
               ),
+              if (widget.wideDialog && widget.onCloseDialog != null)
+                IconButton(
+                  key: const ValueKey('terminalTabSelectorCloseDialog'),
+                  tooltip: 'Close',
+                  onPressed: widget.onCloseDialog,
+                  iconSize: 17,
+                  color: muted,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 44,
+                    height: 44,
+                  ),
+                  icon: const Icon(Icons.close_rounded),
+                ),
             ],
           ),
         ),
+        if (widget.wideDialog) Divider(height: 1, color: hairline),
         Flexible(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+            padding: widget.wideDialog
+                ? const EdgeInsets.fromLTRB(14, 12, 14, 12)
+                : const EdgeInsets.fromLTRB(16, 4, 16, 12),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -294,7 +324,11 @@ class _TerminalNewTabViewState extends State<TerminalNewTabView> {
                       scrollDirection: Axis.horizontal,
                       child: Row(
                         children: [
-                          for (var i = 0; i < widget.recentDirs.length; i += 1) ...[
+                          for (
+                            var i = 0;
+                            i < widget.recentDirs.length;
+                            i += 1
+                          ) ...[
                             if (i > 0) const SizedBox(width: 6),
                             _ChoiceChip(
                               key: terminalNewTabRecentDirKey(
@@ -339,8 +373,11 @@ class _TerminalNewTabViewState extends State<TerminalNewTabView> {
         Divider(height: 1, color: hairline),
         SafeArea(
           top: false,
+          bottom: !widget.wideDialog,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+            padding: widget.wideDialog
+                ? const EdgeInsets.fromLTRB(14, 10, 14, 10)
+                : const EdgeInsets.fromLTRB(16, 10, 16, 10),
             child: FilledButton(
               key: terminalNewTabSubmitKey,
               onPressed: widget.onSubmit,
@@ -349,7 +386,9 @@ class _TerminalNewTabViewState extends State<TerminalNewTabView> {
                 foregroundColor: canvas,
                 minimumSize: const Size.fromHeight(44),
                 shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10),
+                  borderRadius: BorderRadius.circular(
+                    widget.wideDialog ? 8 : 10,
+                  ),
                 ),
               ),
               child: !isAgent
@@ -527,7 +566,10 @@ class _TerminalNewTabViewState extends State<TerminalNewTabView> {
       style: TextStyle(color: foreground, fontSize: 14, height: 1.35),
       decoration: InputDecoration(
         hintText: 'Ask $selectedLabel (optional)…',
-        hintStyle: TextStyle(color: muted.withValues(alpha: 0.75), fontSize: 14),
+        hintStyle: TextStyle(
+          color: muted.withValues(alpha: 0.75),
+          fontSize: 14,
+        ),
         filled: true,
         fillColor: panelElevated,
         isDense: true,
@@ -595,10 +637,7 @@ class _ChoiceChip extends StatelessWidget {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (leading != null) ...[
-                leading!,
-                const SizedBox(width: 7),
-              ],
+              if (leading != null) ...[leading!, const SizedBox(width: 7)],
               Text(
                 label,
                 style: TextStyle(

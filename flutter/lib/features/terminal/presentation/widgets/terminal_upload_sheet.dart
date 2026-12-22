@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
@@ -55,10 +56,8 @@ Future<void> showTerminalUploadSheet({
   required TerminalUploadController controller,
   required ValueChanged<String> onInsert,
 }) {
-  return showModalBottomSheet<void>(
+  return showTunnAdaptiveSheet<void>(
     context: context,
-    isScrollControlled: true,
-    useSafeArea: true,
     isDismissible: false,
     enableDrag: false,
     builder: (context) =>

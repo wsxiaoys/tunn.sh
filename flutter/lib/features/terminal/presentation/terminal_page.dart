@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:tunn_app/core/domain/dev_preview_host.dart';
+import 'package:tunn_app/core/presentation/shell_layout_class.dart';
 import 'package:tunn_app/core/presentation/image_markup/image_markup_page.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
@@ -26,6 +27,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bri
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_new_tab_flow.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_handler.dart';
@@ -93,6 +95,10 @@ class TerminalPage extends StatefulWidget {
     required this.themeController,
     required this.sftpRepository,
     this.deps = const TerminalPageDeps(),
+    this.embedded = false,
+    this.onCloseEmbedded,
+    this.embeddedWorkspaceNav,
+    this.onRevealTabInSidebar,
     super.key,
   });
 
@@ -100,6 +106,24 @@ class TerminalPage extends StatefulWidget {
   final ThemeController themeController;
   final SftpRepository sftpRepository;
   final TerminalPageDeps deps;
+
+  /// Whether this page is rendered inline inside the wide workspace layout
+  /// rather than pushed as a standalone route.
+  final bool embedded;
+
+  /// Invoked when the user closes the embedded terminal pane (the header
+  /// close-pane button). Closing the last tab is handled separately so the
+  /// session is only disconnected once the close RPC confirms.
+  final VoidCallback? onCloseEmbedded;
+
+  /// Leading workspace nav cluster (sidebar toggle + Inbox button) rendered in
+  /// the embedded terminal header when the sidebar is not inline.
+  final Widget? embeddedWorkspaceNav;
+
+  /// Opens (docked) or floats (overlay) the shell sidebar focused on the
+  /// current tab. Drives the iPad header's current-tab chip, which is shown
+  /// only while [embeddedWorkspaceNav] is (the sidebar is not inline).
+  final VoidCallback? onRevealTabInSidebar;
 
   static const Key tuiCommentPopoverKey = Key(
     'terminal_tui_inline_comment_popover',
@@ -148,6 +172,8 @@ class _TerminalPageState extends State<TerminalPage>
   Uint8List? _recentScreenshotBytes;
   bool _capturingScreenshot = false;
   bool _uploadingPastedText = false;
+  bool? _keyboardBarOverride;
+  bool? _lastThemeKeyboardBar;
   TerminalSessionController? _focusedSession;
   String? _lastScopeKey;
   TerminalSessionController? _lastSnapSession;
@@ -208,10 +234,56 @@ class _TerminalPageState extends State<TerminalPage>
     ]);
   }
 
+  /// Fit Width is always on in the wide embedded iPad workspace, where the
+  /// terminal pane expands with the sidebar.
+  bool get _forceFitWidth => widget.embedded;
+
+  bool _autoResizeSyncScheduled = false;
+  Orientation? _lastOrientation;
+
+  void _syncAutoResize() {
+    if (_autoResizeSyncScheduled) {
+      return;
+    }
+    _autoResizeSyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _autoResizeSyncScheduled = false;
+      if (!mounted) {
+        return;
+      }
+      widget.workspace.setAutoResize(
+        _forceFitWidth ? true : widget.themeController.terminalAutoResize,
+      );
+    });
+  }
+
+  void _handleThemeControllerChanged() {
+    _syncAutoResize();
+    final current = widget.themeController.terminalShowKeyboardBar;
+    if (_lastThemeKeyboardBar != null &&
+        _lastThemeKeyboardBar != current &&
+        _keyboardBarOverride != null &&
+        mounted) {
+      setState(() => _keyboardBarOverride = null);
+    }
+    _lastThemeKeyboardBar = current;
+  }
+
+  bool get _isIosTabletShell => shellLayoutClassOf(context).isTablet;
+
+  bool get _effectiveKeyboardBarVisible =>
+      _keyboardBarOverride ?? widget.themeController.terminalShowKeyboardBar;
+
+  void _handleToggleKeyboardBar() {
+    final next = !_effectiveKeyboardBarVisible;
+    setState(() => _keyboardBarOverride = next);
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _syncAutoResize();
     _paneListenable = _buildPaneListenable();
     _draftBinder = TerminalComposeDraftBinder(
       composeController: _composeController,
@@ -222,6 +294,8 @@ class _TerminalPageState extends State<TerminalPage>
     _focusNode.addListener(_handleFocusNodeChanged);
     _composeController.addListener(_handleComposeControllerChanged);
     widget.workspace.addListener(_handleWorkspaceChanged);
+    widget.themeController.addListener(_handleThemeControllerChanged);
+    _lastThemeKeyboardBar = widget.themeController.terminalShowKeyboardBar;
     widget.deps.blockedTargets?.addListener(_handleBlockedTargetsChanged);
     final initialActive = widget.workspace.activeSession;
     _wasActiveTabBlocked = initialActive?.isActiveTabBlocked ?? false;
@@ -265,13 +339,40 @@ class _TerminalPageState extends State<TerminalPage>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final orientation = MediaQuery.orientationOf(context);
+    final previous = _lastOrientation;
+    _lastOrientation = orientation;
+    if (previous != null && previous != orientation && widget.embedded) {
+      // A rotation can happen after another viewer took size ownership; claim
+      // focus again so the node resizes the active pane to this fit-mode
+      // viewport instead of keeping the old orientation's grid.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) {
+          return;
+        }
+        widget.workspace.activeSession?.notifyFocus(force: true);
+      });
+    }
+  }
+
+  @override
   void didUpdateWidget(covariant TerminalPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.workspace != widget.workspace) {
       oldWidget.workspace.removeListener(_handleWorkspaceChanged);
       widget.workspace.addListener(_handleWorkspaceChanged);
       _paneListenable = _buildPaneListenable();
+      _syncAutoResize();
       _syncWorkspace(notifyComments: false);
+    }
+    if (oldWidget.themeController != widget.themeController) {
+      oldWidget.themeController.removeListener(_handleThemeControllerChanged);
+      widget.themeController.addListener(_handleThemeControllerChanged);
+      _lastThemeKeyboardBar = widget.themeController.terminalShowKeyboardBar;
+      _keyboardBarOverride = null;
+      _syncAutoResize();
     }
     if (oldWidget.deps.blockedTargets != widget.deps.blockedTargets) {
       oldWidget.deps.blockedTargets?.removeListener(
@@ -327,6 +428,7 @@ class _TerminalPageState extends State<TerminalPage>
     _focusNode.removeListener(_handleFocusNodeChanged);
     _composeController.removeListener(_handleComposeControllerChanged);
     widget.workspace.removeListener(_handleWorkspaceChanged);
+    widget.themeController.removeListener(_handleThemeControllerChanged);
     widget.deps.blockedTargets?.removeListener(_handleBlockedTargetsChanged);
     _draftBinder.dispose();
     _focusedSession?.notifyBlur();
@@ -465,7 +567,7 @@ class _TerminalPageState extends State<TerminalPage>
           if (notifyComments) {
             _exitForLastTabClosed(active, route);
           } else {
-            if (route != null) {
+            if (!widget.embedded && route != null) {
               widget.workspace.deferCloseUntil(active, route.completed);
             }
             WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -593,6 +695,14 @@ class _TerminalPageState extends State<TerminalPage>
     ModalRoute<dynamic>? terminalRoute,
   ) {
     _dismissKeyboard();
+    if (widget.embedded) {
+      // The last tab closed while embedded in the widescreen shell: dismiss any
+      // child modals/sheets back to the shell root and let the workspace close
+      // the session once the close RPC confirms. Calling onCloseEmbedded here
+      // would disconnect the session prematurely.
+      Navigator.of(context).popUntil((candidate) => candidate.isFirst);
+      return;
+    }
     final navigator = Navigator.of(context);
     if (terminalRoute != null && !terminalRoute.isCurrent) {
       navigator.popUntil((candidate) => identical(candidate, terminalRoute));
@@ -806,11 +916,27 @@ class _TerminalPageState extends State<TerminalPage>
                     palette: palette,
                     child: SafeArea(
                       child: EmptyTerminalState(
-                        onBack: () => Navigator.of(context).pop(),
+                        onBack: widget.embedded
+                            ? (widget.onCloseEmbedded ?? () {})
+                            : () => Navigator.of(context).pop(),
                       ),
                     ),
                   );
                 }
+
+                final effectiveAutoResize = _forceFitWidth
+                    ? true
+                    : widget.themeController.terminalAutoResize;
+                final keyboardBarVisible = _effectiveKeyboardBarVisible;
+                final hasTabs =
+                    activeSession.hasMuxer || activeSession.tabs.isNotEmpty;
+                // iPad manages tabs from the sidebar: no wide tab bar (nor
+                // its All tabs chevron); the header carries `+` and, while the
+                // sidebar is not inline, the current-tab chip.
+                final iosTablet = _isIosTabletShell;
+                final embeddedWorkspaceNav = widget.embedded
+                    ? widget.embeddedWorkspaceNav
+                    : null;
 
                 final inputLineActive = _effectiveInputLineMode(activeSession);
                 final blockedTargets = _currentBlockedTargets;
@@ -843,23 +969,41 @@ class _TerminalPageState extends State<TerminalPage>
                             session: activeSession,
                             palette: palette,
                             brightness: brightness,
+                            showBackButton: !widget.embedded,
+                            leadingWorkspaceNav: embeddedWorkspaceNav,
+                            onClosePane: widget.embedded
+                                ? widget.onCloseEmbedded
+                                : null,
                             onBack: () => Navigator.of(context).pop(),
                             onOpenFiles: () =>
                                 unawaited(_openFilesPanel(activeSession)),
                             onOpenTabs: () =>
                                 unawaited(_openTabSelector(activeSession)),
+                            onRevealTabInSidebar:
+                                iosTablet && embeddedWorkspaceNav != null
+                                ? widget.onRevealTabInSidebar
+                                : null,
+                            onNewTab: iosTablet && hasTabs
+                                ? () =>
+                                      unawaited(_openNewTabSheet(activeSession))
+                                : null,
                             onTapResuming: () => unawaited(
                               _openRecoverySheet(
                                 activeSession,
                                 TerminalRecoveryMode.linkResuming,
                               ),
                             ),
-                            autoResize:
-                                widget.themeController.terminalAutoResize,
-                            onToggleAutoResize: _handleAutoResizeToggle,
+                            autoResize: effectiveAutoResize,
+                            onToggleAutoResize: _forceFitWidth
+                                ? null
+                                : _handleAutoResizeToggle,
                             inputLineActive: inputLineActive,
                             onToggleKeyboardCompose:
                                 _handleKeyboardComposeToggle,
+                            keyboardBarVisible: keyboardBarVisible,
+                            onToggleKeyboardBar: _isIosTabletShell
+                                ? _handleToggleKeyboardBar
+                                : null,
                           ),
                           Expanded(
                             child: TerminalPane(
@@ -882,8 +1026,7 @@ class _TerminalPageState extends State<TerminalPage>
                                 },
                                 terminalMouseInput:
                                     widget.themeController.terminalMouseInput,
-                                autoResize:
-                                    widget.themeController.terminalAutoResize,
+                                autoResize: effectiveAutoResize,
                               ),
                               input: TerminalPaneInput(
                                 keyboardRows:
@@ -896,10 +1039,12 @@ class _TerminalPageState extends State<TerminalPage>
                                 composeFocusNode: _composeFocusNode,
                                 inputLineActive: inputLineActive,
                                 keyboardUp: keyboardUp,
+                                showKeyboardBar: keyboardBarVisible,
                                 keyboardInset: keyboardInset,
                                 hasRecentScreenshot:
                                     _recentScreenshotBytes != null,
                                 queuedCommentCount: activeTuiComments.length,
+                                showComposeUpload: widget.embedded,
                               ),
                               callbacks: TerminalPaneCallbacks(
                                 onTapTerminal: () {

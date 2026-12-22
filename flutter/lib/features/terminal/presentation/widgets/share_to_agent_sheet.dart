@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/share_to_agent_model.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/share_to_agent_sheet_body.dart';
@@ -24,10 +25,9 @@ Future<ShareToAgentSubmission?> showShareToAgentSheet({
   Duration simulateUploadDuration = Duration.zero,
   DateTime Function() clock = DateTime.now,
 }) {
-  return showModalBottomSheet<ShareToAgentSubmission>(
+  return showTunnAdaptiveSheet<ShareToAgentSubmission>(
     context: context,
-    useSafeArea: true,
-    isScrollControlled: true,
+    maxWidth: 520,
     showDragHandle: true,
     backgroundColor: palette.panelFor(brightness),
     shape: const RoundedRectangleBorder(

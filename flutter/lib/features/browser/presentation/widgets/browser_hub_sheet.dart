@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
@@ -18,11 +19,11 @@ Future<void> showBrowserHubSheet(
   required VoidCallback onOpenBrowser,
   bool focusAddress = false,
 }) {
-  return showModalBottomSheet<void>(
+  return showTunnAdaptiveSheet<void>(
     context: context,
+    widePresentation: AdaptiveWidePresentation.rightDrawer,
     showDragHandle: true,
-    isScrollControlled: true,
-    useSafeArea: true,
+    barrierLabel: 'Web',
     builder: (sheetContext) => BrowserHubSheet(
       workspace: workspace,
       onOpenBrowser: onOpenBrowser,
@@ -133,6 +134,68 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final wide = isAdaptiveSheetWide(context);
+    if (wide) {
+      final theme = Theme.of(context);
+      return SafeArea(
+        key: const ValueKey('browser-hub-sheet'),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                TunnSpace.lg,
+                TunnSpace.sm,
+                TunnSpace.sm,
+                TunnSpace.sm,
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.public_rounded,
+                    size: 18,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: TunnSpace.sm),
+                  Expanded(
+                    child: Text(
+                      'Web',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    key: const ValueKey('browser-hub-sheet-close'),
+                    tooltip: 'Close',
+                    icon: const Icon(Icons.close_rounded, size: 20),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+            ),
+            Divider(
+              height: 1,
+              thickness: 1,
+              color: theme.dividerColor.withValues(alpha: 0.45),
+            ),
+            Expanded(
+              child: ListenableBuilder(
+                listenable: Listenable.merge([
+                  widget.workspace.tabState,
+                  widget.workspace.libraryState,
+                ]),
+                builder: (context, _) => SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(vertical: TunnSpace.md),
+                  child: _buildBodyColumn(context),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     final maxHeight = MediaQuery.sizeOf(context).height * 0.82;
     return ConstrainedBox(
       key: const ValueKey('browser-hub-sheet'),
@@ -146,13 +209,16 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
             widget.workspace.tabState,
             widget.workspace.libraryState,
           ]),
-          builder: (context, _) => _buildContent(context),
+          builder: (context, _) => BrowserSheetBody(
+            scrollable: true,
+            children: [_buildBodyColumn(context)],
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildContent(BuildContext context) {
+  Widget _buildBodyColumn(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final muted = scheme.onSurfaceVariant;
@@ -192,17 +258,14 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
       const SizedBox(height: TunnSpace.lg),
     ];
 
-    return BrowserSheetBody(
-      scrollable: true,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-            TunnSpace.lg,
-            TunnSpace.xs,
-            TunnSpace.lg,
-            0,
-          ),
-          child: Column(
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        TunnSpace.lg,
+        TunnSpace.xs,
+        TunnSpace.lg,
+        0,
+      ),
+      child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               ListenableBuilder(
@@ -308,9 +371,7 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
                 ),
             ],
           ),
-        ),
-      ],
-    );
+        );
   }
 }
 
