@@ -2,7 +2,7 @@
 
 This document describes the security architecture, cryptographic primitives, trust
 boundaries, and known limitations of `tunn.sh`. Every claim below maps directly
-to the implementation in this repository; see [Verify It Yourself](#5-verify-it-yourself-code-map)
+to the implementation in this repository; see [Verify It Yourself](#6-verify-it-yourself-code-map)
 at the end for exact file paths.
 
 ---
@@ -384,7 +384,63 @@ We prefer to be explicit about where trust still exists today:
 
 ---
 
-## 5. Verify It Yourself (Code Map)
+## 5. Post-Quantum Readiness & Migration Path
+
+`tunn.sh` separates **session confidentiality** (which is exposed to
+harvest-now-decrypt-later attacks today) from **identity signatures** (where
+256-bit classical elliptic curves such as Ed25519 are under accelerated
+migration pressure and rotating long-lived trust anchors across deployed clients
+has a long tail):
+
+- **Key exchange (already hybrid PQ on the wire):**
+  - Outer **QUIC / `:443` TLS 1.3** links (Go `crypto/tls`, including the mobile
+    app's `libtunn` transport) negotiate hybrid **`X25519MLKEM768`** by default.
+  - Inner **SSH** sessions negotiate hybrid **`mlkem768x25519-sha256`** when
+    connecting from OpenSSH 9.9+ to the node's embedded `sshd`
+    (`golang.org/x/crypto/ssh`). The Flutter app's inner SSH client
+    (`dartssh2_conduit`) currently negotiates classical SSH KEX (`x25519` /
+    ECDH) and relies on the outer `libtunn` TLS 1.3 layer for HNDL protection
+    until `dartssh2` is upgraded or replaced.
+  - **E2EE push alerts** (`tunn-alert-v1`) currently wrap DEKs with classical
+    X25519; because envelopes are explicitly versioned, they can migrate
+    cleanly to a hybrid `X25519 + ML-KEM-768` envelope (`tunn-alert-v2`) once
+    cross-version mobile support settles (Apple CryptoKit already ships
+    `XWingMLKEM768X25519` on iOS 26+, while older iOS/Android OS versions still
+    need a fallback or shared implementation).
+- **Identity & signatures (decoupled SSH + QUIC migration):**
+  - CLI SSH authentication accepts standard OpenSSH `authorized_keys` rather
+    than locking callers to a custom format.
+  - Today, node host keys (`host_ed25519`), managed `known_hosts` pinning,
+    QUIC leaf-certificate pinning (`pinTLS`), Exit Node Stream 0 auth, app
+    device pairing, and push alert signatures reuse Ed25519 so a single host
+    key covers both inner SSH and outer QUIC.
+  - Upstream support has landed along two distinct tracks: **OpenSSH 10.6+**
+    and **`golang.org/x/crypto/ssh` (`v0.60+`, already in `go.mod`)** both
+    support composite **`ssh-mldsa44-ed25519`**, whereas **Go 1.27
+    `crypto/tls`** natively supports pure **`ML-DSA`** (`MLDSA44` / `MLDSA65` /
+    `MLDSA87`) without composite TLS certificate signatures. On the client side,
+    `dartssh2_conduit` currently supports classical host/user keys only
+    (no `ssh-mldsa44-ed25519` yet).
+  - Rather than waiting for SSH and TLS 1.3 to converge on a single composite
+    key format, `tunn.sh`'s planned path decouples per-layer keys where needed:
+    1. Wire `golang.org/x/crypto/ssh` (`v0.60+`) in the Go stack to accept
+       `ssh-mldsa44-ed25519` user keys, advertise dual SSH host keys
+       (`host_ed25519` alongside `host_mldsa44_ed25519`), and relax
+       Ed25519-only checks (such as managed `known_hosts`) while upgrading or
+       replacing the Flutter app's SSH client layer so mobile can negotiate PQ
+       host keys before retiring Ed25519.
+    2. Allow outer QUIC (`pinTLS`) to adopt Go-native pure `ML-DSA`
+       independently of the inner SSH host key (accounting for larger ML-DSA
+       handshake packets over UDP / Geneve), binding a node's SSH and QUIC keys
+       together under a **Signed Room Manifest**.
+    3. Prioritize **multi-key room membership**, **host-key rotation**, and
+       explicit **legacy-key retirement/lockout**—and adopt hybrid PQ signatures
+       from v1 for any new long-lived trust roots (such as Signed Room Manifests
+       or binary/configuration signing).
+
+---
+
+## 6. Verify It Yourself (Code Map)
 
 | Security Property | Source Files |
 | --- | --- |
