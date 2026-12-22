@@ -167,7 +167,7 @@ func TestRelayAmpRequestContractAndOffer(t *testing.T) {
 		{Type: "host", Host: "203.0.113.20", Port: 40001},   // public host -> kept
 		{Type: "srflx", Host: "198.51.100.20", Port: 40002}, // public srflx -> kept
 	}
-	// Target has Upstream: "rig" to verify callee.upstream is NEVER emitted.
+	// Target has Upstream: "rig" to verify to.upstream is NEVER emitted.
 	f, _ := newExternalRelayFixtureSpecsWithIP(t, map[string]ExecUpstreamSpec{
 		"amp": {URL: upstream.URL, Ticket: false, Caps: []string{ExecCapAmp}},
 	}, "rig", "5.6.7.8", hello, false)
@@ -212,32 +212,43 @@ func TestRelayAmpRequestContractAndOffer(t *testing.T) {
 		t.Fatalf("ampRequest header = {user:%q room:%q exit:%v}, want {user:amp room:%q exit:false}",
 			parsed.User, parsed.RoomID, parsed.Exit, f.roomID)
 	}
-	if parsed.Caller.PublicIP != "198.51.100.5" || parsed.Caller.Region != "" {
-		t.Fatalf("caller = %+v, want public_ip=198.51.100.5 region=\"\"", parsed.Caller)
+	if parsed.From.PublicIP != "198.51.100.5" || parsed.From.Region != "" {
+		t.Fatalf("from = %+v, want public_ip=198.51.100.5 region=\"\"", parsed.From)
 	}
-	wantCallerCands := []link.Candidate{
+	wantFromCands := []link.Candidate{
 		{Type: "host", Host: "1.2.3.4", Port: 51000},
 		{Type: "srflx", Host: "198.51.100.5", Port: 51001},
 	}
-	if !reflect.DeepEqual(parsed.Caller.Candidates, wantCallerCands) {
-		t.Fatalf("caller.candidates = %+v, want %+v", parsed.Caller.Candidates, wantCallerCands)
+	if !reflect.DeepEqual(parsed.From.Candidates, wantFromCands) {
+		t.Fatalf("from.candidates = %+v, want %+v", parsed.From.Candidates, wantFromCands)
 	}
-	if parsed.Callee.Node != f.nodeName || parsed.Callee.Region != "" {
-		t.Fatalf("callee = %+v, want node=%q region=\"\"", parsed.Callee, f.nodeName)
+	if parsed.To.Node != f.nodeName || parsed.To.Region != "" {
+		t.Fatalf("to = %+v, want node=%q region=\"\"", parsed.To, f.nodeName)
 	}
-	if parsed.Callee.PublicIP != "5.6.7.8" {
-		t.Fatalf("callee.public_ip = %q, want 5.6.7.8", parsed.Callee.PublicIP)
+	if parsed.To.PublicIP != "5.6.7.8" {
+		t.Fatalf("to.public_ip = %q, want 5.6.7.8", parsed.To.PublicIP)
 	}
-	wantCalleeCands := []link.Candidate{
+	wantToCands := []link.Candidate{
 		{Type: "host", Host: "203.0.113.20", Port: 40001},
 		{Type: "srflx", Host: "198.51.100.20", Port: 40002},
 	}
-	if !reflect.DeepEqual(parsed.Callee.Candidates, wantCalleeCands) {
-		t.Fatalf("callee.candidates = %+v, want %+v", parsed.Callee.Candidates, wantCalleeCands)
+	if !reflect.DeepEqual(parsed.To.Candidates, wantToCands) {
+		t.Fatalf("to.candidates = %+v, want %+v", parsed.To.Candidates, wantToCands)
 	}
-	calleeRaw, _ := raw["callee"].(map[string]any)
-	if _, hasUpstream := calleeRaw["upstream"]; hasUpstream {
-		t.Fatalf("callee JSON unexpectedly contains upstream key: %s", gotBody)
+	for _, oldKey := range []string{"caller", "callee"} {
+		if _, present := raw[oldKey]; present {
+			t.Fatalf("amp request JSON still contains legacy key %q: %s", oldKey, gotBody)
+		}
+	}
+	if _, ok := raw["from"].(map[string]any); !ok {
+		t.Fatalf("amp request JSON missing \"from\" object: %s", gotBody)
+	}
+	toRaw, ok := raw["to"].(map[string]any)
+	if !ok {
+		t.Fatalf("amp request JSON missing \"to\" object: %s", gotBody)
+	}
+	if _, hasUpstream := toRaw["upstream"]; hasUpstream {
+		t.Fatalf("to JSON unexpectedly contains upstream key: %s", gotBody)
 	}
 
 	if !resp.OK || len(resp.Relays) != 1 {
