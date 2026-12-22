@@ -30,11 +30,10 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(listenCount, 1);
 
-    // Initial baseline snapshot seeds filter without emitting.
+    // First snapshot seeds baseline without emitting.
     pathController.add(
       BridgeNetworkPathSnapshot(
         status: BridgeNetworkPathStatus.satisfied,
-        isInitial: true,
         primaryInterface: 'en0:wifi',
         interfaces: ['en0:wifi'],
         gateways: ['192.168.1.1'],
@@ -50,7 +49,6 @@ void main() {
     pathController.add(
       BridgeNetworkPathSnapshot(
         status: BridgeNetworkPathStatus.satisfied,
-        isInitial: false,
         primaryInterface: 'pdp_ip0:cellular',
         interfaces: ['pdp_ip0:cellular'],
         gateways: ['10.0.0.1'],
@@ -61,7 +59,6 @@ void main() {
     pathController.add(
       BridgeNetworkPathSnapshot(
         status: BridgeNetworkPathStatus.satisfied,
-        isInitial: false,
         primaryInterface: 'utun3:other',
         interfaces: ['utun3:other', 'pdp_ip0:cellular'],
         gateways: ['10.0.0.1'],
@@ -78,6 +75,140 @@ void main() {
     expect(cancelCount, 0);
     await subB.cancel();
     expect(cancelCount, 1);
+    await pathController.close();
+  });
+
+  test('first snapshot offline seeds baseline without emitting, then online emits, and re-listen resets baseline', () async {
+    late StreamController<BridgeNetworkPathSnapshot> pathController;
+    final connectivity = NativeNetworkConnectivity(
+      pathStreamFactory: () {
+        pathController = StreamController<BridgeNetworkPathSnapshot>();
+        return pathController.stream;
+      },
+    );
+
+    final wifi = BridgeNetworkPathSnapshot(
+      status: BridgeNetworkPathStatus.satisfied,
+      primaryInterface: 'en0:wifi',
+      interfaces: ['en0:wifi'],
+      gateways: ['192.168.1.1'],
+      isExpensive: false,
+      isConstrained: false,
+    );
+    final cell = BridgeNetworkPathSnapshot(
+      status: BridgeNetworkPathStatus.satisfied,
+      primaryInterface: 'pdp_ip0:cellular',
+      interfaces: ['pdp_ip0:cellular'],
+      gateways: ['10.0.0.1'],
+      isExpensive: true,
+      isConstrained: false,
+    );
+    final lost = BridgeNetworkPathSnapshot(
+      status: BridgeNetworkPathStatus.lost,
+    );
+
+    var count = 0;
+    var sub = connectivity.onNetworkChanged.listen((_) => count++);
+    await Future<void>.delayed(Duration.zero);
+
+    // Cold-start offline seeds baseline without emitting.
+    pathController.add(lost);
+    await Future<void>.delayed(Duration.zero);
+    expect(count, 0);
+
+    // First online transition emits.
+    pathController.add(wifi);
+    await Future<void>.delayed(Duration.zero);
+    expect(count, 1);
+
+    // Cancel and re-listen: baseline resets so first snapshot on new stream does not emit.
+    await sub.cancel();
+    await pathController.close();
+
+    sub = connectivity.onNetworkChanged.listen((_) => count++);
+    await Future<void>.delayed(Duration.zero);
+
+    pathController.add(wifi);
+    await Future<void>.delayed(Duration.zero);
+    expect(count, 1);
+
+    // Subsequent distinct path emits.
+    pathController.add(cell);
+    await Future<void>.delayed(Duration.zero);
+    expect(count, 2);
+
+    await sub.cancel();
+    await pathController.close();
+  });
+
+  test('snapshot carrying interfacesSnapshot invokes onInterfacesChanged synchronously BEFORE onNetworkChanged', () async {
+    final pathController = StreamController<BridgeNetworkPathSnapshot>();
+    final order = <String>[];
+    final connectivity = NativeNetworkConnectivity(
+      pathStreamFactory: () => pathController.stream,
+      onInterfacesChanged: (String json) {
+        final decoded = jsonDecode(json) as List<dynamic>;
+        final name = decoded.isEmpty
+            ? 'empty'
+            : (decoded.first as Map<String, dynamic>)['name'];
+        order.add('ifaces:$name');
+      },
+    );
+
+    final sub = connectivity.onNetworkChanged.listen((_) {
+      order.add('network_changed');
+    });
+    await Future<void>.delayed(Duration.zero);
+
+    // Baseline snapshot with interfacesSnapshot flushes interfaces without firing onNetworkChanged.
+    pathController.add(
+      BridgeNetworkPathSnapshot(
+        status: BridgeNetworkPathStatus.satisfied,
+        networkHandle: 100,
+        interfaces: ['wlan0'],
+        linkAddresses: ['192.168.1.10/24'],
+        interfacesSnapshot: BridgeNetworkInterfacesSnapshot(
+          interfaces: [
+            BridgeNetworkInterface(
+              name: 'wlan0',
+              addrs: ['192.168.1.10/24'],
+              isDefault: true,
+              isUp: true,
+              isLoopback: false,
+              isPointToPoint: false,
+            ),
+          ],
+        ),
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(order, ['ifaces:wlan0']);
+
+    // Roam snapshot with interfacesSnapshot must flush interfaces BEFORE firing onNetworkChanged.
+    pathController.add(
+      BridgeNetworkPathSnapshot(
+        status: BridgeNetworkPathStatus.satisfied,
+        networkHandle: 200,
+        interfaces: ['rmnet_data0'],
+        linkAddresses: ['100.64.0.9/32'],
+        interfacesSnapshot: BridgeNetworkInterfacesSnapshot(
+          interfaces: [
+            BridgeNetworkInterface(
+              name: 'rmnet_data0',
+              addrs: ['100.64.0.9/32'],
+              isDefault: true,
+              isUp: true,
+              isLoopback: false,
+              isPointToPoint: false,
+            ),
+          ],
+        ),
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(order, ['ifaces:wlan0', 'ifaces:rmnet_data0', 'network_changed']);
+
+    await sub.cancel();
     await pathController.close();
   });
 
@@ -117,7 +248,6 @@ void main() {
     pathController.add(
       BridgeNetworkPathSnapshot(
         status: BridgeNetworkPathStatus.satisfied,
-        isInitial: true,
         primaryInterface: 'en0:wifi',
         interfaces: ['en0:wifi', 'pdp_ip0:cellular'],
         gateways: ['192.168.1.1'],
@@ -133,7 +263,6 @@ void main() {
     pathController.add(
       BridgeNetworkPathSnapshot(
         status: BridgeNetworkPathStatus.satisfied,
-        isInitial: false,
         primaryInterface: 'en0:wifi',
         interfaces: ['pdp_ip0:cellular', 'en0:wifi', 'en0:wifi'],
         gateways: ['fe80::1%en0', 'ff02::1', '::', '192.168.1.1'],
@@ -148,7 +277,6 @@ void main() {
     pathController.add(
       BridgeNetworkPathSnapshot(
         status: BridgeNetworkPathStatus.satisfied,
-        isInitial: false,
         primaryInterface: 'en0:wifi',
         interfaces: ['en0:wifi', 'pdp_ip0:cellular'],
         gateways: ['10.0.2.1'],
@@ -173,18 +301,8 @@ void main() {
     final sub = connectivity.onNetworkChanged.listen((_) => count++);
     await Future<void>.delayed(Duration.zero);
 
-    final wifiInitial = BridgeNetworkPathSnapshot(
-      status: BridgeNetworkPathStatus.satisfied,
-      isInitial: true,
-      primaryInterface: 'en0:wifi',
-      interfaces: ['en0:wifi'],
-      gateways: ['192.168.1.1'],
-      isExpensive: false,
-      isConstrained: false,
-    );
     final wifi = BridgeNetworkPathSnapshot(
       status: BridgeNetworkPathStatus.satisfied,
-      isInitial: false,
       primaryInterface: 'en0:wifi',
       interfaces: ['en0:wifi'],
       gateways: ['192.168.1.1'],
@@ -193,14 +311,12 @@ void main() {
     );
     final unsatisfied = BridgeNetworkPathSnapshot(
       status: BridgeNetworkPathStatus.unsatisfied,
-      isInitial: false,
     );
     final lost = BridgeNetworkPathSnapshot(
       status: BridgeNetworkPathStatus.lost,
-      isInitial: false,
     );
 
-    pathController.add(wifiInitial);
+    pathController.add(wifi);
     pathController.add(unsatisfied);
     pathController.add(wifi);
     pathController.add(lost);

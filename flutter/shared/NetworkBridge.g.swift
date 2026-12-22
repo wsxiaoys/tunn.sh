@@ -167,7 +167,6 @@ enum BridgeNetworkPathStatus: Int, CaseIterable {
 /// Generated class from Pigeon that represents data sent in messages.
 struct BridgeNetworkPathSnapshot: Hashable, CustomStringConvertible {
   var status: BridgeNetworkPathStatus
-  var isInitial: Bool
   var networkHandle: Int64? = nil
   var primaryInterface: String? = nil
   var interfaces: [String]
@@ -177,25 +176,25 @@ struct BridgeNetworkPathSnapshot: Hashable, CustomStringConvertible {
   var capabilities: [String]
   var isExpensive: Bool? = nil
   var isConstrained: Bool? = nil
+  var interfacesSnapshot: BridgeNetworkInterfacesSnapshot? = nil
 
 
   // swift-format-ignore: AlwaysUseLowerCamelCase
   static func fromList(_ pigeonVar_list: [Any?]) -> BridgeNetworkPathSnapshot? {
     let status = pigeonVar_list[0] as! BridgeNetworkPathStatus
-    let isInitial = pigeonVar_list[1] as! Bool
-    let networkHandle: Int64? = nilOrValue(pigeonVar_list[2])
-    let primaryInterface: String? = nilOrValue(pigeonVar_list[3])
-    let interfaces = pigeonVar_list[4] as! [String]
-    let gateways = pigeonVar_list[5] as! [String]
-    let linkAddresses = pigeonVar_list[6] as! [String]
-    let routes = pigeonVar_list[7] as! [String]
-    let capabilities = pigeonVar_list[8] as! [String]
-    let isExpensive: Bool? = nilOrValue(pigeonVar_list[9])
-    let isConstrained: Bool? = nilOrValue(pigeonVar_list[10])
+    let networkHandle: Int64? = nilOrValue(pigeonVar_list[1])
+    let primaryInterface: String? = nilOrValue(pigeonVar_list[2])
+    let interfaces = pigeonVar_list[3] as! [String]
+    let gateways = pigeonVar_list[4] as! [String]
+    let linkAddresses = pigeonVar_list[5] as! [String]
+    let routes = pigeonVar_list[6] as! [String]
+    let capabilities = pigeonVar_list[7] as! [String]
+    let isExpensive: Bool? = nilOrValue(pigeonVar_list[8])
+    let isConstrained: Bool? = nilOrValue(pigeonVar_list[9])
+    let interfacesSnapshot: BridgeNetworkInterfacesSnapshot? = nilOrValue(pigeonVar_list[10])
 
     return BridgeNetworkPathSnapshot(
       status: status,
-      isInitial: isInitial,
       networkHandle: networkHandle,
       primaryInterface: primaryInterface,
       interfaces: interfaces,
@@ -204,13 +203,13 @@ struct BridgeNetworkPathSnapshot: Hashable, CustomStringConvertible {
       routes: routes,
       capabilities: capabilities,
       isExpensive: isExpensive,
-      isConstrained: isConstrained
+      isConstrained: isConstrained,
+      interfacesSnapshot: interfacesSnapshot
     )
   }
   func toList() -> [Any?] {
     return [
       status,
-      isInitial,
       networkHandle,
       primaryInterface,
       interfaces,
@@ -220,19 +219,19 @@ struct BridgeNetworkPathSnapshot: Hashable, CustomStringConvertible {
       capabilities,
       isExpensive,
       isConstrained,
+      interfacesSnapshot,
     ]
   }
   static func == (lhs: BridgeNetworkPathSnapshot, rhs: BridgeNetworkPathSnapshot) -> Bool {
     if Swift.type(of: lhs) != Swift.type(of: rhs) {
       return false
     }
-    return NetworkBridgePigeonInternal.deepEquals(lhs.status, rhs.status) && NetworkBridgePigeonInternal.deepEquals(lhs.isInitial, rhs.isInitial) && NetworkBridgePigeonInternal.deepEquals(lhs.networkHandle, rhs.networkHandle) && NetworkBridgePigeonInternal.deepEquals(lhs.primaryInterface, rhs.primaryInterface) && NetworkBridgePigeonInternal.deepEquals(lhs.interfaces, rhs.interfaces) && NetworkBridgePigeonInternal.deepEquals(lhs.gateways, rhs.gateways) && NetworkBridgePigeonInternal.deepEquals(lhs.linkAddresses, rhs.linkAddresses) && NetworkBridgePigeonInternal.deepEquals(lhs.routes, rhs.routes) && NetworkBridgePigeonInternal.deepEquals(lhs.capabilities, rhs.capabilities) && NetworkBridgePigeonInternal.deepEquals(lhs.isExpensive, rhs.isExpensive) && NetworkBridgePigeonInternal.deepEquals(lhs.isConstrained, rhs.isConstrained)
+    return NetworkBridgePigeonInternal.deepEquals(lhs.status, rhs.status) && NetworkBridgePigeonInternal.deepEquals(lhs.networkHandle, rhs.networkHandle) && NetworkBridgePigeonInternal.deepEquals(lhs.primaryInterface, rhs.primaryInterface) && NetworkBridgePigeonInternal.deepEquals(lhs.interfaces, rhs.interfaces) && NetworkBridgePigeonInternal.deepEquals(lhs.gateways, rhs.gateways) && NetworkBridgePigeonInternal.deepEquals(lhs.linkAddresses, rhs.linkAddresses) && NetworkBridgePigeonInternal.deepEquals(lhs.routes, rhs.routes) && NetworkBridgePigeonInternal.deepEquals(lhs.capabilities, rhs.capabilities) && NetworkBridgePigeonInternal.deepEquals(lhs.isExpensive, rhs.isExpensive) && NetworkBridgePigeonInternal.deepEquals(lhs.isConstrained, rhs.isConstrained) && NetworkBridgePigeonInternal.deepEquals(lhs.interfacesSnapshot, rhs.interfacesSnapshot)
   }
 
   func hash(into hasher: inout Hasher) {
     hasher.combine("BridgeNetworkPathSnapshot")
     NetworkBridgePigeonInternal.deepHash(value: status, hasher: &hasher)
-    NetworkBridgePigeonInternal.deepHash(value: isInitial, hasher: &hasher)
     NetworkBridgePigeonInternal.deepHash(value: networkHandle, hasher: &hasher)
     NetworkBridgePigeonInternal.deepHash(value: primaryInterface, hasher: &hasher)
     NetworkBridgePigeonInternal.deepHash(value: interfaces, hasher: &hasher)
@@ -242,10 +241,11 @@ struct BridgeNetworkPathSnapshot: Hashable, CustomStringConvertible {
     NetworkBridgePigeonInternal.deepHash(value: capabilities, hasher: &hasher)
     NetworkBridgePigeonInternal.deepHash(value: isExpensive, hasher: &hasher)
     NetworkBridgePigeonInternal.deepHash(value: isConstrained, hasher: &hasher)
+    NetworkBridgePigeonInternal.deepHash(value: interfacesSnapshot, hasher: &hasher)
   }
 
   public var description: String {
-    return "BridgeNetworkPathSnapshot(status: \(String(describing: status)), isInitial: \(String(describing: isInitial)), networkHandle: \(String(describing: networkHandle)), primaryInterface: \(String(describing: primaryInterface)), interfaces: \(String(describing: interfaces)), gateways: \(String(describing: gateways)), linkAddresses: \(String(describing: linkAddresses)), routes: \(String(describing: routes)), capabilities: \(String(describing: capabilities)), isExpensive: \(String(describing: isExpensive)), isConstrained: \(String(describing: isConstrained)))"
+    return "BridgeNetworkPathSnapshot(status: \(String(describing: status)), networkHandle: \(String(describing: networkHandle)), primaryInterface: \(String(describing: primaryInterface)), interfaces: \(String(describing: interfaces)), gateways: \(String(describing: gateways)), linkAddresses: \(String(describing: linkAddresses)), routes: \(String(describing: routes)), capabilities: \(String(describing: capabilities)), isExpensive: \(String(describing: isExpensive)), isConstrained: \(String(describing: isConstrained)), interfacesSnapshot: \(String(describing: interfacesSnapshot)))"
   }
 }
 

@@ -41,6 +41,7 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
   StreamController<void>? _controller;
   StreamSubscription<BridgeNetworkPathSnapshot>? _nativeSubscription;
   StreamSubscription<BridgeNetworkInterfacesSnapshot>? _interfacesSubscription;
+  bool _hasBaseline = false;
   String? _lastCanonical;
   bool _disposed = false;
 
@@ -106,6 +107,7 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
   }
 
   void _startNativeStream() {
+    _hasBaseline = false;
     _lastCanonical = null;
     _filter.reset();
     _nativeSubscription = _pathStreamFactory()
@@ -122,6 +124,11 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
   }
 
   void _handleSnapshot(BridgeNetworkPathSnapshot snapshot) {
+    final ifSnapshot = snapshot.interfacesSnapshot;
+    if (ifSnapshot != null) {
+      _onInterfacesChanged(encodeInterfacesSnapshot(ifSnapshot));
+    }
+
     final canonical = canonicalNetworkPathSnapshot(
       status: _statusToken(snapshot.status),
       networkHandle: snapshot.networkHandle,
@@ -135,7 +142,8 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
       isConstrained: snapshot.isConstrained,
     );
 
-    if (snapshot.isInitial) {
+    if (!_hasBaseline) {
+      _hasBaseline = true;
       _lastCanonical = canonical;
       _filter.seedBaseline(canonical);
       return;
@@ -169,6 +177,7 @@ class NativeNetworkConnectivity implements NetworkConnectivity {
   Future<void> _stopNativeStream() async {
     final sub = _nativeSubscription;
     _nativeSubscription = null;
+    _hasBaseline = false;
     _lastCanonical = null;
     _filter.reset();
     await sub?.cancel();

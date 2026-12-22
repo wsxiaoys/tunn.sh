@@ -189,7 +189,6 @@ enum class BridgeNetworkPathStatus(val raw: Int) {
 /** Generated class from Pigeon that represents data sent in messages. */
 data class BridgeNetworkPathSnapshot (
   val status: BridgeNetworkPathStatus,
-  val isInitial: Boolean,
   val networkHandle: Long? = null,
   val primaryInterface: String? = null,
   val interfaces: List<String>,
@@ -198,29 +197,29 @@ data class BridgeNetworkPathSnapshot (
   val routes: List<String>,
   val capabilities: List<String>,
   val isExpensive: Boolean? = null,
-  val isConstrained: Boolean? = null
+  val isConstrained: Boolean? = null,
+  val interfacesSnapshot: BridgeNetworkInterfacesSnapshot? = null
 )
  {
   companion object {
     fun fromList(pigeonVar_list: List<Any?>): BridgeNetworkPathSnapshot {
       val status = pigeonVar_list[0] as BridgeNetworkPathStatus
-      val isInitial = pigeonVar_list[1] as Boolean
-      val networkHandle = pigeonVar_list[2] as Long?
-      val primaryInterface = pigeonVar_list[3] as String?
-      val interfaces = pigeonVar_list[4] as List<String>
-      val gateways = pigeonVar_list[5] as List<String>
-      val linkAddresses = pigeonVar_list[6] as List<String>
-      val routes = pigeonVar_list[7] as List<String>
-      val capabilities = pigeonVar_list[8] as List<String>
-      val isExpensive = pigeonVar_list[9] as Boolean?
-      val isConstrained = pigeonVar_list[10] as Boolean?
-      return BridgeNetworkPathSnapshot(status, isInitial, networkHandle, primaryInterface, interfaces, gateways, linkAddresses, routes, capabilities, isExpensive, isConstrained)
+      val networkHandle = pigeonVar_list[1] as Long?
+      val primaryInterface = pigeonVar_list[2] as String?
+      val interfaces = pigeonVar_list[3] as List<String>
+      val gateways = pigeonVar_list[4] as List<String>
+      val linkAddresses = pigeonVar_list[5] as List<String>
+      val routes = pigeonVar_list[6] as List<String>
+      val capabilities = pigeonVar_list[7] as List<String>
+      val isExpensive = pigeonVar_list[8] as Boolean?
+      val isConstrained = pigeonVar_list[9] as Boolean?
+      val interfacesSnapshot = pigeonVar_list[10] as BridgeNetworkInterfacesSnapshot?
+      return BridgeNetworkPathSnapshot(status, networkHandle, primaryInterface, interfaces, gateways, linkAddresses, routes, capabilities, isExpensive, isConstrained, interfacesSnapshot)
     }
   }
   fun toList(): List<Any?> {
     return listOf(
       status,
-      isInitial,
       networkHandle,
       primaryInterface,
       interfaces,
@@ -230,6 +229,7 @@ data class BridgeNetworkPathSnapshot (
       capabilities,
       isExpensive,
       isConstrained,
+      interfacesSnapshot,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -240,13 +240,12 @@ data class BridgeNetworkPathSnapshot (
       return true
     }
     val other = other as BridgeNetworkPathSnapshot
-    return NetworkBridgePigeonUtils.deepEquals(this.status, other.status) && NetworkBridgePigeonUtils.deepEquals(this.isInitial, other.isInitial) && NetworkBridgePigeonUtils.deepEquals(this.networkHandle, other.networkHandle) && NetworkBridgePigeonUtils.deepEquals(this.primaryInterface, other.primaryInterface) && NetworkBridgePigeonUtils.deepEquals(this.interfaces, other.interfaces) && NetworkBridgePigeonUtils.deepEquals(this.gateways, other.gateways) && NetworkBridgePigeonUtils.deepEquals(this.linkAddresses, other.linkAddresses) && NetworkBridgePigeonUtils.deepEquals(this.routes, other.routes) && NetworkBridgePigeonUtils.deepEquals(this.capabilities, other.capabilities) && NetworkBridgePigeonUtils.deepEquals(this.isExpensive, other.isExpensive) && NetworkBridgePigeonUtils.deepEquals(this.isConstrained, other.isConstrained)
+    return NetworkBridgePigeonUtils.deepEquals(this.status, other.status) && NetworkBridgePigeonUtils.deepEquals(this.networkHandle, other.networkHandle) && NetworkBridgePigeonUtils.deepEquals(this.primaryInterface, other.primaryInterface) && NetworkBridgePigeonUtils.deepEquals(this.interfaces, other.interfaces) && NetworkBridgePigeonUtils.deepEquals(this.gateways, other.gateways) && NetworkBridgePigeonUtils.deepEquals(this.linkAddresses, other.linkAddresses) && NetworkBridgePigeonUtils.deepEquals(this.routes, other.routes) && NetworkBridgePigeonUtils.deepEquals(this.capabilities, other.capabilities) && NetworkBridgePigeonUtils.deepEquals(this.isExpensive, other.isExpensive) && NetworkBridgePigeonUtils.deepEquals(this.isConstrained, other.isConstrained) && NetworkBridgePigeonUtils.deepEquals(this.interfacesSnapshot, other.interfacesSnapshot)
   }
 
   override fun hashCode(): Int {
     var result = javaClass.hashCode()
     result = 31 * result + NetworkBridgePigeonUtils.deepHash(this.status)
-    result = 31 * result + NetworkBridgePigeonUtils.deepHash(this.isInitial)
     result = 31 * result + NetworkBridgePigeonUtils.deepHash(this.networkHandle)
     result = 31 * result + NetworkBridgePigeonUtils.deepHash(this.primaryInterface)
     result = 31 * result + NetworkBridgePigeonUtils.deepHash(this.interfaces)
@@ -256,10 +255,11 @@ data class BridgeNetworkPathSnapshot (
     result = 31 * result + NetworkBridgePigeonUtils.deepHash(this.capabilities)
     result = 31 * result + NetworkBridgePigeonUtils.deepHash(this.isExpensive)
     result = 31 * result + NetworkBridgePigeonUtils.deepHash(this.isConstrained)
+    result = 31 * result + NetworkBridgePigeonUtils.deepHash(this.interfacesSnapshot)
     return result
   }
   override fun toString(): String {
-    return "BridgeNetworkPathSnapshot(status=$status, isInitial=$isInitial, networkHandle=$networkHandle, primaryInterface=$primaryInterface, interfaces=$interfaces, gateways=$gateways, linkAddresses=$linkAddresses, routes=$routes, capabilities=$capabilities, isExpensive=$isExpensive, isConstrained=$isConstrained)"
+    return "BridgeNetworkPathSnapshot(status=$status, networkHandle=$networkHandle, primaryInterface=$primaryInterface, interfaces=$interfaces, gateways=$gateways, linkAddresses=$linkAddresses, routes=$routes, capabilities=$capabilities, isExpensive=$isExpensive, isConstrained=$isConstrained, interfacesSnapshot=$interfacesSnapshot)"
   }
 }
 
