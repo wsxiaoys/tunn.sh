@@ -1186,3 +1186,57 @@ func TestRelayExcludePromotesThirdInRoomAndForwardsToAmp(t *testing.T) {
 		t.Fatalf("forwarded ampRequest.Exclude = %v, want %v", gotReqs[1].Exclude, wantEx)
 	}
 }
+
+func TestCleanExcludeCapsAndFiltersServerSideAmp(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cleanExclude_caps_count_and_name_len", func(t *testing.T) {
+		t.Parallel()
+		oversizedName := strings.Repeat("a", maxRelayExcludeNameLen+1)
+		exactMaxName := strings.Repeat("b", maxRelayExcludeNameLen)
+
+		in := make([]string, 0, maxRelayExclude+15)
+		in = append(in, "", "   ", oversizedName, " "+exactMaxName+" ")
+		for i := 0; i < maxRelayExclude+10; i++ {
+			in = append(in, "relay-"+strings.Repeat("x", i%3)+string(rune('a'+(i%26)))+string(rune('0'+(i/26))))
+		}
+		got := cleanExclude(in)
+		if len(got) != maxRelayExclude {
+			t.Fatalf("len(cleanExclude) = %d, want %d", len(got), maxRelayExclude)
+		}
+		if got[0] != exactMaxName {
+			t.Fatalf("cleanExclude[0] len = %d, want exact max %d", len(got[0]), maxRelayExcludeNameLen)
+		}
+		for _, name := range got {
+			if name == oversizedName || len(name) > maxRelayExcludeNameLen {
+				t.Fatalf("oversized entry leaked into cleanExclude: len=%d", len(name))
+			}
+		}
+	})
+
+	t.Run("server_filters_excluded_amp_relays_when_upstream_ignores_exclude", func(t *testing.T) {
+		t.Parallel()
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			// Upstream ignores exclude and returns both excluded and non-excluded relays.
+			_, _ = io.WriteString(w, `{"relays":[
+				{"name":"amp-excluded","host":"203.0.113.61","port":41641},
+				{"name":"amp-keep","host":"203.0.113.62","port":41641}
+			]}`)
+		}))
+		t.Cleanup(upstream.Close)
+
+		f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), false)
+		req := capCallerReq()
+		req.Exclude = []string{" AMP-EXCLUDED "}
+
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, req)
+		if err != nil {
+			t.Fatalf("relaySignal: %v", err)
+		}
+		if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "amp-keep" {
+			t.Fatalf("RelayResp = %+v, want only amp-keep", resp)
+		}
+	})
+}
