@@ -416,11 +416,13 @@ func parseTunnHost(host string) (string, bool) {
 	return node, true
 }
 
-// hasTunnSuffix reports whether host ends with the .tunn suffix (any label
-// depth, case-insensitive). Used to reject *.tunn targets on UDP ASSOCIATE.
+// hasTunnSuffix reports whether host ends with the .tunn suffix (including bare
+// ".tunn" and any label depth, case-insensitive). Used to enforce the local
+// *.tunn boundary on TCP, HTTP, and UDP ASSOCIATE so malformed or multi-label
+// *.tunn hosts never leak to the exit node or direct dialer.
 func hasTunnSuffix(host string) bool {
 	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	return len(h) > len(naming.TargetSuffix) && strings.HasSuffix(h, naming.TargetSuffix)
+	return strings.HasSuffix(h, naming.TargetSuffix)
 }
 
 // isSelfTarget reports whether host:port targets this MixedServer's own bound
@@ -577,7 +579,11 @@ func (s *MixedServer) directDial(ctx context.Context, network, addr string) (net
 }
 
 func (s *MixedServer) dialTarget(ctx context.Context, host string, port uint16) (net.Conn, error) {
-	if node, ok := parseTunnHost(host); ok {
+	if hasTunnSuffix(host) {
+		node, ok := parseTunnHost(host)
+		if !ok {
+			return nil, fmt.Errorf("%w: invalid .tunn host %q", ErrAddrNotAllowed, host)
+		}
 		if s.cfg.DialTunn == nil {
 			return nil, ErrTunnNotRouted
 		}

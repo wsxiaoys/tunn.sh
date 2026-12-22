@@ -245,7 +245,7 @@ func (d *Dialer) dialExit(ctx context.Context, node exit.ExitNode, directOnly, p
 			return nil
 		}
 	}
-	res, err := DialExit(ctx, ExitDialConfig{
+	return DialExit(ctx, ExitDialConfig{
 		BuildDialConfig: func(ctx context.Context, target string) dial.Config {
 			dcfg := d.buildDialConfig(ctx, target)
 			if peerRelayOnly {
@@ -263,10 +263,6 @@ func (d *Dialer) dialExit(ctx context.Context, node exit.ExitNode, directOnly, p
 		Log:          d.cfg.Log,
 		LogPrefix:    d.cfg.LogPrefix,
 	}, node)
-	if err == nil {
-		d.reportBypassIP(res.RemoteIP)
-	}
-	return res, err
 }
 
 // DialSSHConn runs ssh.NewClientConn over conn with a real handshake deadline

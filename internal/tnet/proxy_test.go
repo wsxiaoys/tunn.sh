@@ -760,3 +760,96 @@ func TestListenProxySetExitCanceledOnClientClose(t *testing.T) {
 		t.Fatal("SetExit did not return promptly when parent Client closed")
 	}
 }
+
+type trackingProxyExitSession struct {
+	closed atomic.Bool
+}
+
+func (s *trackingProxyExitSession) DialTCP(_ context.Context, host string, port uint16) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	go func() {
+		defer c2.Close()
+		req, err := http.ReadRequest(bufio.NewReader(c2))
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, req.Body)
+		_ = req.Body.Close()
+		body := fmt.Sprintf("exit:%s:%d", host, port)
+		_, _ = fmt.Fprintf(c2, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+	}()
+	return c1, nil
+}
+
+func (s *trackingProxyExitSession) OpenUDPSession() (exit.ExitUDPSession, error) {
+	return nil, errors.New("unused")
+}
+
+func (s *trackingProxyExitSession) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+func TestNotifyNetworkChangeResetsProxyExitSessions(t *testing.T) {
+	t.Parallel()
+	signer, hostKeyLine := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	var (
+		mu       sync.Mutex
+		sessions []*trackingProxyExitSession
+		dials    atomic.Int32
+	)
+	c.dialExitFn = func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+		dials.Add(1)
+		sess := &trackingProxyExitSession{}
+		mu.Lock()
+		sessions = append(sessions, sess)
+		mu.Unlock()
+		return exit.DialResult{
+			Session:  sess,
+			PathKind: "direct-wan",
+		}, nil
+	}
+
+	p, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy: %v", err)
+	}
+	defer p.Close()
+	p.UpdateNodes([]Node{{Name: "exit-box", Status: "online", HostKey: hostKeyLine}})
+
+	st, err := p.SetExit(context.Background(), "exit-box")
+	if err != nil || st != "direct-wan" {
+		t.Fatalf("SetExit(exit-box) = (%q, %v), want (\"direct-wan\", nil)", st, err)
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("dials after SetExit = %d, want 1", dials.Load())
+	}
+	mu.Lock()
+	firstSess := sessions[0]
+	mu.Unlock()
+	if firstSess.closed.Load() {
+		t.Fatal("first exit session unexpectedly closed before NotifyNetworkChange")
+	}
+
+	// NotifyNetworkChange must close the active exit session on the proxy.
+	c.NotifyNetworkChange()
+	if !firstSess.closed.Load() {
+		t.Fatal("NotifyNetworkChange did not close active proxy exit session")
+	}
+
+	// Subsequent outbound request through the proxy must lazily redial the
+	// preserved exit node selection.
+	got := socks5HTTPGet(t, p.Addr(), []byte{0x00}, false, "", "", "example.com", 80, "/after-roam")
+	if got != "exit:example.com:80" {
+		t.Fatalf("post-NotifyNetworkChange body = %q, want %q", got, "exit:example.com:80")
+	}
+	if dials.Load() != 2 {
+		t.Fatalf("dials after post-NotifyNetworkChange request = %d, want 2", dials.Load())
+	}
+}

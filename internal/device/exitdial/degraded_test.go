@@ -407,6 +407,172 @@ func TestDialerDialExitPeerRelay(t *testing.T) {
 	}
 }
 
+func startFakeDirectExitServer(t *testing.T, targetPriv ed25519.PrivateKey, wantToken string, callerSigner ssh.Signer) int {
+	t.Helper()
+	pub := targetPriv.Public().(ed25519.PublicKey)
+	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "fake-exit-direct"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, targetPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: targetPriv}
+	exitTLS := &tls.Config{
+		Certificates:           []tls.Certificate{cert},
+		NextProtos:             []string{link.DirectALPNExit},
+		MinVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: true,
+	}
+	tlsConf := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{link.DirectALPNExit},
+		MinVersion:   tls.VersionTLS13,
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			tok, _, ok := link.ParseDirectSNI(hello.ServerName)
+			if !ok || (wantToken != "" && tok != wantToken) {
+				return nil, errors.New("bad token")
+			}
+			return exitTLS, nil
+		},
+	}
+
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &quic.Transport{Conn: pc}
+	ln, err := tr.Listen(tlsConf, &quic.Config{
+		MaxIncomingStreams:      128,
+		EnableDatagrams:         true,
+		DisablePathMTUDiscovery: true,
+		InitialPacketSize:       1200,
+	})
+	if err != nil {
+		_ = tr.Close()
+		_ = pc.Close()
+		t.Fatal(err)
+	}
+
+	callerWire := callerSigner.PublicKey().Marshal()
+	callerFP := ssh.FingerprintSHA256(callerSigner.PublicKey())
+	exitSrv := &exit.Server{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		_ = tr.Close()
+		_ = pc.Close()
+	})
+
+	go func() {
+		for {
+			sc, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go func(sc *quic.Conn) {
+				st0, err := sc.AcceptStream(ctx)
+				if err != nil {
+					_ = sc.CloseWithError(0, "")
+					return
+				}
+				exitSrv.ServeConn(ctx, sc, st0, exit.ServeOptions{
+					PrefaceTimeout: 5 * time.Second,
+					HostPub:        pub,
+					AuthAndRegister: func(pubKeyWire []byte, fp string, _ *quic.Conn, _ func()) bool {
+						return bytes.Equal(pubKeyWire, callerWire) && fp == callerFP
+					},
+				})
+			}(sc)
+		}
+	}()
+
+	return pc.LocalAddr().(*net.UDPAddr).Port
+}
+
+func TestDialerDirectExitDoesNotPinBypassIP(t *testing.T) {
+	callerSigner, _ := testSignerAndHostKey(t)
+	_, targetPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetSSHPub, err := ssh.NewPublicKey(targetPriv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetHostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(targetSSHPub)))
+
+	directPort := startFakeDirectExitServer(t, targetPriv, "", callerSigner)
+	relayHostIP := netip.MustParseAddr("198.51.100.10")
+
+	var (
+		mu        sync.Mutex
+		bypassIPs []netip.Addr
+	)
+	d := NewDialer(DialerConfig{
+		Relay:  "relay.example.test:22",
+		Signer: callerSigner,
+		ResolveDirect: func(_ context.Context, host string) (netip.Addr, error) {
+			if host == "relay.example.test" {
+				return relayHostIP, nil
+			}
+			return netip.Addr{}, errors.New("unexpected host")
+		},
+		OnBypassIP: func(ip netip.Addr) {
+			mu.Lock()
+			bypassIPs = append(bypassIPs, ip)
+			mu.Unlock()
+		},
+		NewTransport: func(_ relayssh.RelayClientConfig) link.RelayTransport {
+			return &fakeExitRelayTransport{
+				punchResp: link.PunchResp{
+					OK:      true,
+					HostKey: targetHostKeyLine,
+					Candidates: []link.Candidate{
+						{Type: "host", Host: "127.0.0.1", Port: directPort},
+					},
+				},
+			}
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	res, err := d.DialExitDirect(ctx, exit.ExitNode{Name: "exit-node", HostKey: targetHostKeyLine})
+	if err != nil {
+		t.Fatalf("DialExitDirect: %v", err)
+	}
+	defer res.Session.Close()
+
+	if res.RemoteIP != netip.MustParseAddr("127.0.0.1") {
+		t.Fatalf("RemoteIP = %v, want 127.0.0.1", res.RemoteIP)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	sawRelay := false
+	for _, ip := range bypassIPs {
+		if ip == relayHostIP {
+			sawRelay = true
+		}
+		if ip == res.RemoteIP {
+			t.Fatalf("OnBypassIP must not permanently pin direct exit RemoteIP %s (got %v)", res.RemoteIP, bypassIPs)
+		}
+	}
+	if !sawRelay {
+		t.Fatalf("OnBypassIP did not receive resolved relay host IP %s (got %v)", relayHostIP, bypassIPs)
+	}
+}
+
 func TestShouldSwitchPathParityBetweenExitAndDial(t *testing.T) {
 	if exit.DefaultPeerRelayRTTThreshold != dial.DirectHighRTTProbeThreshold {
 		t.Fatalf("DefaultPeerRelayRTTThreshold = %s, dial.DirectHighRTTProbeThreshold = %s",

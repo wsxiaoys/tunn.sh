@@ -576,15 +576,23 @@ func (c *Client) RelayPool() *relayssh.RelayPool {
 	return c.pool
 }
 
-// NotifyNetworkChange resets both the scoped relay pool and node dial pool so
-// subsequent dials recover cleanly after a network switch or resume.
+// NotifyNetworkChange resets the scoped relay pool, node dial pool, and any
+// active proxy exit sessions so subsequent dials recover cleanly after a
+// network switch or resume.
 func (c *Client) NotifyNetworkChange() {
 	c.pool.Reset()
 	c.mu.RLock()
 	np := c.nodePool
+	proxies := make([]*Proxy, 0, len(c.proxies))
+	for p := range c.proxies {
+		proxies = append(proxies, p)
+	}
 	c.mu.RUnlock()
 	if np != nil {
 		np.Reset()
+	}
+	for _, p := range proxies {
+		p.resetExit()
 	}
 }
 

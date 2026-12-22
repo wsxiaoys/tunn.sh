@@ -254,7 +254,9 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 	if !peerIP.IsValid() {
 		peerIP = peerIPFromAddr(qconn.RemoteAddr())
 	}
-	r.reportPeerEndpoint(peerIP)
+	if w.kind == "peer-relay" {
+		r.reportPeerEndpoint(peerIP)
+	}
 	return &ExitConn{
 		Conn:            qconn,
 		PathKind:        w.kind,

@@ -112,6 +112,34 @@ func relayRespErrText(resp link.RelayResp) string {
 	}
 }
 
+// selectPeerRelayOffers keeps up to maxPeerRelays in-room offers AND up to
+// maxPeerRelays amp offers (preserving each group's relative order), so
+// in-room offers never crowd out amp offers.
+func selectPeerRelayOffers(offers []link.RelayOffer, filter func(link.RelayOffer) bool) []link.RelayOffer {
+	var (
+		inRoom []link.RelayOffer
+		amp    []link.RelayOffer
+	)
+	for _, off := range offers {
+		if filter != nil && !filter(off) {
+			continue
+		}
+		if off.Amp {
+			if len(amp) < maxPeerRelays {
+				amp = append(amp, off)
+			}
+		} else {
+			if len(inRoom) < maxPeerRelays {
+				inRoom = append(inRoom, off)
+			}
+		}
+	}
+	out := make([]link.RelayOffer, 0, len(inRoom)+len(amp))
+	out = append(out, inRoom...)
+	out = append(out, amp...)
+	return out
+}
+
 // extractPeerRelayOffers validates a signaling reply and logs a distinguishable
 // peer-relay: line on any failure branch. Non-exit mode appends " (using the relay)"
 // because it falls back to the central relay and keeps up to maxPeerRelays
@@ -135,31 +163,16 @@ func (r *runner) extractPeerRelayOffers(pr peerRelayResp, run *raceRun) ([]link.
 		r.dbg("peer-relay: no relay offered%s", suffix)
 		return nil, false
 	}
-	var (
-		inRoom []link.RelayOffer
-		amp    []link.RelayOffer
-	)
-	for _, off := range pr.resp.Relays {
+	offers := selectPeerRelayOffers(pr.resp.Relays, func(off link.RelayOffer) bool {
 		if r.exitMode && !off.Amp {
-			continue
+			return false
 		}
 		if run != nil && run.shouldSkipPeerRelay(off.Name) {
 			r.dbg("peer-relay: skipping relay %s", off.Name)
-			continue
+			return false
 		}
-		if off.Amp {
-			if len(amp) < maxPeerRelays {
-				amp = append(amp, off)
-			}
-		} else {
-			if len(inRoom) < maxPeerRelays {
-				inRoom = append(inRoom, off)
-			}
-		}
-	}
-	offers := make([]link.RelayOffer, 0, len(inRoom)+len(amp))
-	offers = append(offers, inRoom...)
-	offers = append(offers, amp...)
+		return true
+	})
 	if len(offers) == 0 {
 		if r.exitMode {
 			r.dbg("peer-relay: no amp relay offered for exit")

@@ -400,6 +400,14 @@ func (s *Server) registerConnOrigin(c net.Conn, host, port string, remote io.Clo
 	return ok
 }
 
+// ResetExit closes any active exit QUIC session while preserving the selected
+// exit node so the next outbound request redials cleanly over the new network.
+func (s *Server) ResetExit() {
+	if s.exitClient != nil {
+		s.exitClient.Reset()
+	}
+}
+
 // Reset drops every pooled SSH client and every active loopback connection, then
 // re-binds the 127.0.0.1 listener. A mobile app calls it on foreground resume:
 // iOS reclaims a suspended process's listening sockets, so the listener has to
