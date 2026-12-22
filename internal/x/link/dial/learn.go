@@ -98,6 +98,11 @@ func (r *runner) acquire(ctx context.Context) (*winner, <-chan *winner, error) {
 		r.token = p.token
 	}
 	if p.hostPub != nil {
+		if r.cfg.OnHostKey != nil {
+			if line := formatHostKey(p.hostPub); line != "" {
+				r.cfg.OnHostKey(line)
+			}
+		}
 		// The direct dial carries the token and the hello flags in the QUIC
 		// handshake (rung 3) when the node supports it, so the TLS config must
 		// know the resume flag: build it after resumeMode.

@@ -610,7 +610,10 @@ func TestBadGatewayHostKey(t *testing.T) {
 		t.Errorf("page missing host-key hint: %s", got)
 	}
 	if !strings.Contains(got, "ssh laptop.tunn") {
-		t.Errorf("page missing trust instruction: %s", got)
+		t.Errorf("page missing inspect instruction: %s", got)
+	}
+	if !strings.Contains(got, "ssh-keygen -f ~/.local/share/tunn.sh/known_hosts -R laptop.tunn") {
+		t.Errorf("page missing clear-pin instruction: %s", got)
 	}
 }
 

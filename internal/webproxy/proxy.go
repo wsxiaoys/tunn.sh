@@ -678,8 +678,9 @@ func badGatewayPage(f failure) string {
 	switch f.kind {
 	case failHostKey:
 		title = "Host key verification failed"
-		hint = "tunn could not verify the node's host key. Run <code>ssh " + targetHost +
-			"</code> in a terminal once to trust the node's host key, then retry."
+		hint = "tunn could not verify the node's host key. If the node was recreated or its host key changed, inspect with <code>ssh " + targetHost +
+			"</code> or clear the old pin with <code>ssh-keygen -f ~/.local/share/tunn.sh/known_hosts -R " + targetHost +
+			"</code>, then retry."
 	case failOffline:
 		title = "Node unreachable"
 		hint = "The node <code>" + node + "</code> appears offline or unreachable. " +

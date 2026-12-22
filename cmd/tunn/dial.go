@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/knownhosts"
 	"tunn.sh/internal/x/link/dial"
 )
 
@@ -54,6 +56,7 @@ func runDial(args []string, stderr io.Writer) int {
 	}
 	cacheDir := env.CacheDir()
 	stateDir := env.StateDir()
+	khPath := knownhosts.Path(env.DataDir())
 	cfg := dial.Config{
 		Relay:  *relay,
 		Target: target,
@@ -66,6 +69,14 @@ func runDial(args []string, stderr io.Writer) int {
 			SSH:    sshCmd,
 		}),
 		OnSync: func() { cli.SpawnSync(*relay, cacheDir, stateDir) },
+		OnHostKey: func(hostKey string) {
+			if khPath == "" {
+				return
+			}
+			if err := knownhosts.Ensure(khPath, target, port, hostKey); err != nil && !errors.Is(err, knownhosts.ErrHostKeyMismatch) {
+				fmt.Fprintf(stderr, "tunn.sh: known_hosts: %v\n", err)
+			}
+		},
 	}
 	device.ApplyDialEnv(&cfg, cacheDir, stateDir)
 	conn, err := dial.Dial(context.Background(), cfg)
