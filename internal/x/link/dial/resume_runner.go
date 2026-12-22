@@ -456,7 +456,7 @@ func (r *runner) redialKnownDirect(ctx, dctx context.Context) (net.Conn, bool, e
 // lastPeer's cached LAN host and srflx-independent WAN-direct candidates when a
 // cached TLS session ticket exists.
 func (r *runner) startRedialWarmLAN(ctx context.Context) warmStart {
-	return r.startWarmDirect(ctx, r.lastPeer.cands, r.lastPeer.hostPub, r.lastPeer.resume, lanDialTimeout)
+	return r.startWarmDirect(ctx, r.lastPeer.cands, r.lastPeer.hostPub, r.lastPeer.resume, r.lanDialTimeout())
 }
 
 // dialCentralRelay opens a central-relay transport using a detached context so

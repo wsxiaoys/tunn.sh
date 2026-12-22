@@ -232,7 +232,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	}
 
 	for _, c := range launched.filter(orderCandidates(lan)) {
-		r.launchProbeOpts(raceCtx, c, "direct", ch, token, tlsx, lanDialTimeout, false, cnt, run)
+		r.launchProbeOpts(raceCtx, c, "direct", ch, token, tlsx, r.lanDialTimeout(), false, cnt, run)
 	}
 
 	if dt != nil && wantWan {
@@ -646,6 +646,13 @@ func (r *runner) wanWindow() time.Duration {
 		return r.cfg.WanWindow
 	}
 	return DefaultWanWindow
+}
+
+func (r *runner) lanDialTimeout() time.Duration {
+	if r.cfg.LANDialTimeout > 0 {
+		return r.cfg.LANDialTimeout
+	}
+	return lanDialTimeout
 }
 
 func (r *runner) peerRelayWindow() time.Duration {
