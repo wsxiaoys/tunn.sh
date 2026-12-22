@@ -140,9 +140,6 @@ type Msg struct {
 	// only; additive and omitempty so an old server ignores it and an old node
 	// omits it.
 	Client *ClientBuild `json:"client,omitempty"`
-	// RelayTokenMax is the max Geneve bind-token length this peer can encode;
-	// absent/0 means 63 (old builds).
-	RelayTokenMax int `json:"relay_token_max,omitempty"`
 
 	// welcome
 	Room string `json:"room,omitempty"`

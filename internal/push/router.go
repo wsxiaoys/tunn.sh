@@ -27,9 +27,6 @@ func NewRouter(providers map[string]Provider) *Router {
 }
 
 func (r *Router) providerFor(platform string) (Provider, error) {
-	if platform == "" {
-		platform = "ios"
-	}
 	if r == nil {
 		return nil, fmt.Errorf("push: no provider configured for platform %q", platform)
 	}
@@ -40,10 +37,9 @@ func (r *Router) providerFor(platform string) (Provider, error) {
 	return prov, nil
 }
 
-// Push dispatches to the provider configured for ep.Platform. An empty
-// ep.Platform defaults to "ios" for backwards compatibility. If no provider is
-// configured for the platform, Push returns a non-ErrBadToken error so valid
-// device tokens are never pruned.
+// Push dispatches to the provider configured for ep.Platform. If ep.Platform
+// is empty or has no configured provider, Push returns a non-ErrBadToken error
+// so valid device tokens are never pruned.
 func (r *Router) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error {
 	prov, err := r.providerFor(ep.Platform)
 	if err != nil {
@@ -52,10 +48,9 @@ func (r *Router) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope
 	return prov.Push(ctx, ep, env)
 }
 
-// Dismiss dispatches to the provider configured for ep.Platform. An empty
-// ep.Platform defaults to "ios" for backwards compatibility. If no provider is
-// configured for the platform, Dismiss returns a non-ErrBadToken error so valid
-// device tokens are never pruned.
+// Dismiss dispatches to the provider configured for ep.Platform. If
+// ep.Platform is empty or has no configured provider, Dismiss returns a
+// non-ErrBadToken error so valid device tokens are never pruned.
 func (r *Router) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) error {
 	prov, err := r.providerFor(ep.Platform)
 	if err != nil {
@@ -64,9 +59,9 @@ func (r *Router) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss
 	return prov.Dismiss(ctx, ep, d)
 }
 
-// PushLive dispatches to the provider configured for ep.Platform. An empty
-// ep.Platform defaults to "ios". If no provider is configured for the platform,
-// PushLive returns a non-ErrBadToken error so valid tokens are never pruned.
+// PushLive dispatches to the provider configured for ep.Platform. If
+// ep.Platform is empty or has no configured provider, PushLive returns a
+// non-ErrBadToken error so valid tokens are never pruned.
 func (r *Router) PushLive(ctx context.Context, ep Endpoint, summary LiveSummary) error {
 	prov, err := r.providerFor(ep.Platform)
 	if err != nil {

@@ -218,8 +218,7 @@ func cleanExclude(in []string) []string {
 }
 
 // relayOffers picks the in-room relays for a resolved target and arms them,
-// merging any amp relays returned by exec upstreams advertising ExecCapAmp
-// when both caller and node support the signed token length.
+// merging any amp relays returned by exec upstreams advertising ExecCapAmp.
 func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *mesh.Target, req link.RelayReq) link.RelayResp {
 	exclude := cleanExclude(req.Exclude)
 	var (
@@ -230,8 +229,7 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 		sigTimeout  time.Duration
 		start       time.Time
 	)
-	if mesh.RelayTokenCap(t.RelayTokenMax(), req.RelayTokenMax) >= relayTokenLen &&
-		len(s.execUpstreams) > 0 && s.execClient != nil {
+	if len(s.execUpstreams) > 0 && s.execClient != nil {
 		if nodeName, err := mesh.ParseTarget(hostB); err == nil {
 			now := ampNow()
 			if ampNames := s.ampUpstreamsToQuery(t.Room(), now); len(ampNames) > 0 {

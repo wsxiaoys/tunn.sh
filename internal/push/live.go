@@ -570,12 +570,7 @@ func (c *LiveCoordinator) flush(roomID string) {
 		prevActive := hasPrev && prev.active
 		highPriority := (agg.blocked > prev.blocked) || (agg.error > prev.error) || (nowActive && !prevActive)
 
-		platform := ep.Platform
-		if platform == "" {
-			platform = "ios"
-		}
-
-		switch platform {
+		switch ep.Platform {
 		case "ios":
 			if nowActive {
 				c.flushIOSActive(roomID, fp, ep, agg, prev, hasPrev, highPriority)
