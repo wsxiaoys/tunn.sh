@@ -316,8 +316,17 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
             try manager.session.startVPNTunnel(options: [
               "exitNode": exitNode as NSObject,
             ])
+            // On real iOS, NEVPNConnection.startVPNTunnel(options:) returns
+            // asynchronously before session.status transitions from
+            // .disconnected to .connecting. Report .connecting until the
+            // system posts .NEVPNStatusDidChange so Flutter doesn't flash a
+            // transient startup failure.
+            let reportedStatus: NEVPNStatus =
+              TunnVpnBridgeState.isTunnelProcessActive(manager.session.status)
+              ? manager.session.status
+              : .connecting
             continuation.resume(
-              returning: self.snapshot(status: manager.session.status, profileInstalled: true)
+              returning: self.snapshot(status: reportedStatus, profileInstalled: true)
             )
           } catch {
             TunnVpnShared.clearStartState(matchingLaunchID: launchID)
@@ -704,6 +713,14 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
   }
 
   func handleDarwinLiveStatusNotification() {
+    refreshLiveStatus()
+  }
+
+  /// Re-reads the shared live exit status when connected and pushes a snapshot
+  /// if `(lastExitNode, lastExitStatus)` changed. Called on Darwin notifications
+  /// and when returning to the foreground in case iOS dropped a notification
+  /// while the app was suspended.
+  func refreshLiveStatus() {
     guard let manager = activeManager,
           manager.session.status == .connected,
           let liveStatus = TunnVpnShared.readLiveStatus()

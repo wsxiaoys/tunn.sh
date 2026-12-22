@@ -10,6 +10,7 @@ private final class FakeVpnSession: TunnVpnManagerSession {
   var canSendProviderMessages: Bool = true
   var startOptionsHistory: [[String: NSObject]?] = []
   var startError: Error?
+  var keepDisconnectedOnStart: Bool = false
   var stopCount: Int = 0
   var sentRequests: [TunnVpnIpcRequest] = []
   var ipcHandler: ((TunnVpnIpcRequest, @escaping (Data?) -> Void) -> Void)?
@@ -23,7 +24,9 @@ private final class FakeVpnSession: TunnVpnManagerSession {
       throw err
     }
     startOptionsHistory.append(options)
-    status = .connecting
+    if !keepDisconnectedOnStart {
+      status = .connecting
+    }
   }
 
   func stopVPNTunnel() {
@@ -811,5 +814,112 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertEqual(pushed[0].status, .connected)
     XCTAssertNil(pushed[0].exitNode)
     XCTAssertEqual(pushed[0].exitStatus, "")
+  }
+
+  @MainActor
+  func testStartReportsConnectingWhenSessionRemainsDisconnectedAndStillSurfacesLaterError() async throws {
+    let store = FakeVpnManagerStore()
+    let manager = FakeVpnManager()
+    manager.fakeSession.status = .disconnected
+    manager.fakeSession.keepDisconnectedOnStart = true
+    store.manager = manager
+
+    var pushed: [BridgeVpnSnapshot] = []
+    let bridge = TunnVpnBridge(
+      managerStore: store,
+      writeKeyPEM: { _, _ in errSecSuccess },
+      onStateChanged: { pushed.append($0) }
+    )
+
+    // Real iOS NEVPNConnection.startVPNTunnel returns asynchronously before
+    // session.status flips from .disconnected to .connecting.
+    let startSnap = try await bridge.start(config: makeStartConfig(exitNode: "tokyo"))
+    XCTAssertEqual(manager.fakeSession.status, .disconnected)
+    XCTAssertEqual(startSnap.status, .connecting)
+    XCTAssertEqual(startSnap.exitNode, "tokyo")
+    XCTAssertNil(startSnap.lastError)
+
+    // If startup genuinely fails afterward, the subsequent .disconnected
+    // status notification still surfaces the extension's error.
+    TunnVpnShared.writeLastError("relay handshake failed")
+    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
+    XCTAssertEqual(pushed.count, 1)
+    XCTAssertEqual(pushed[0].status, .disconnected)
+    XCTAssertEqual(pushed[0].lastError, "relay handshake failed")
+  }
+
+  @MainActor
+  func testRefreshLiveStatusSyncsWhenConnectedAndSkipsWhenUnchangedOrDisconnected() async throws {
+    let store = FakeVpnManagerStore()
+    let manager = FakeVpnManager()
+    manager.fakeSession.status = .connected
+    manager.fakeSession.ipcHandler = { _, reply in
+      let data = try? JSONEncoder().encode(
+        TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan", policy: "all")
+      )
+      reply(data)
+    }
+    store.manager = manager
+
+    var pushed: [BridgeVpnSnapshot] = []
+    let bridge = TunnVpnBridge(
+      managerStore: store,
+      writeKeyPEM: { _, _ in errSecSuccess },
+      onStateChanged: { pushed.append($0) }
+    )
+
+    // Prime activeManager via getState().
+    let initial = try await bridge.getState()
+    XCTAssertEqual(initial.status, .connected)
+    XCTAssertEqual(initial.exitNode, "tokyo")
+    XCTAssertEqual(initial.exitStatus, "direct-wan")
+    pushed.removeAll()
+
+    // Newer live status written while app was suspended -> refresh pushes update.
+    TunnVpnShared.writeLiveStatus(
+      TunnVpnLiveStatus(
+        launchID: "launch-fg",
+        tunID: "tun-1",
+        seq: 1,
+        node: "tokyo",
+        status: "peer-relay"
+      )
+    )
+    bridge.refreshLiveStatus()
+    XCTAssertEqual(pushed.count, 1)
+    XCTAssertEqual(pushed[0].status, .connected)
+    XCTAssertEqual(pushed[0].exitNode, "tokyo")
+    XCTAssertEqual(pushed[0].exitStatus, "peer-relay")
+
+    // Calling refreshLiveStatus again with no change does not re-push.
+    bridge.refreshLiveStatus()
+    XCTAssertEqual(pushed.count, 1)
+
+    // Newer seq with the same (node, status) also does not re-push.
+    TunnVpnShared.writeLiveStatus(
+      TunnVpnLiveStatus(
+        launchID: "launch-fg",
+        tunID: "tun-1",
+        seq: 2,
+        node: "tokyo",
+        status: "peer-relay"
+      )
+    )
+    bridge.refreshLiveStatus()
+    XCTAssertEqual(pushed.count, 1)
+
+    // Disconnected session is a no-op even when a newer file exists.
+    manager.fakeSession.status = .disconnected
+    TunnVpnShared.writeLiveStatus(
+      TunnVpnLiveStatus(
+        launchID: "launch-fg",
+        tunID: "tun-1",
+        seq: 3,
+        node: "london",
+        status: "direct"
+      )
+    )
+    bridge.refreshLiveStatus()
+    XCTAssertEqual(pushed.count, 1)
   }
 }
