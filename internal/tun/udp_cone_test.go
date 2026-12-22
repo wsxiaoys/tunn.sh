@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -877,4 +878,123 @@ func TestUDPSessionMapsBounded(t *testing.T) {
 	if len(m) > udpSessionMaxMapEntries {
 		t.Fatalf("setBoundedMap len = %d, want <= %d", len(m), udpSessionMaxMapEntries)
 	}
+}
+
+func TestOverCapUDPDropsSilentlyWithoutICMP(t *testing.T) {
+	t.Parallel()
+
+	assertOverCapSilentDrop := func(t *testing.T, h *testHarness, logBuf *syncBuffer, dstIP netip.Addr, dstPort uint16) {
+		t.Helper()
+
+		// Use a connected UDP socket with both local and remote addresses set
+		// so gVisor would deliver an ICMP Port Unreachable error as ECONNREFUSED
+		// on Read if one were synthesized by the TUN stack.
+		laddr := &tcpip.FullAddress{
+			NIC:  1,
+			Addr: netip.MustParseAddr("10.0.0.2"),
+			Port: 0,
+		}
+		raddr := &tcpip.FullAddress{
+			NIC:  1,
+			Addr: tcpip.AddrFromSlice(dstIP.AsSlice()),
+			Port: dstPort,
+		}
+		c2, err := gonet.DialUDP(h.clientStack, laddr, raddr, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("DialUDP connected c2: %v", err)
+		}
+		defer c2.Close()
+
+		if _, err := c2.Write([]byte("over-cap")); err != nil {
+			t.Fatalf("c2 Write: %v", err)
+		}
+
+		_ = c2.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		buf := make([]byte, 256)
+		n, err := c2.Read(buf)
+		if err == nil {
+			t.Fatalf("c2 Read unexpectedly succeeded with %q, want timeout", buf[:n])
+		}
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("c2 Read err = %v (type %T), want timeout (no ICMP ECONNREFUSED)", err, err)
+		}
+
+		const wantLog = "udp session limit (1) reached; dropping"
+		eventually(t, 2*time.Second, "over-cap UDP drop log line", func() bool {
+			return strings.Contains(logBuf.String(), wantLog)
+		})
+
+		if got := h.clientStack.Stats().ICMP.V4.PacketsReceived.DstUnreachable.Value(); got != 0 {
+			t.Fatalf("clientStack ICMPv4 DstUnreachable received = %d, want 0", got)
+		}
+	}
+
+	t.Run("direct", func(t *testing.T) {
+		t.Parallel()
+
+		srv := startObservedUDPEcho(t, "udp4", "127.0.0.1:0", "ok:")
+		var logBuf syncBuffer
+
+		h := newTestHarness(t, Config{
+			Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+			MaxInFlightUDP: 1,
+			UDPIdleTimeout: 5 * time.Second,
+			Log:            &logBuf,
+		})
+
+		// Establish 1 active direct UDP session to saturate MaxInFlightUDP=1.
+		c1 := h.listenClientUDP4(t)
+		_ = c1.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := c1.WriteTo([]byte("fill"), srv.addr); err != nil {
+			t.Fatalf("c1 WriteTo: %v", err)
+		}
+		buf := make([]byte, 256)
+		n, _, err := c1.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("c1 ReadFrom: %v", err)
+		}
+		if string(buf[:n]) != "ok:fill" {
+			t.Fatalf("c1 reply = %q, want ok:fill", buf[:n])
+		}
+
+		ap := srv.addr.AddrPort()
+		assertOverCapSilentDrop(t, h, &logBuf, ap.Addr().Unmap(), ap.Port())
+	})
+
+	t.Run("exit", func(t *testing.T) {
+		t.Parallel()
+
+		exitMock := &coneMockExitDialer{}
+		var logBuf syncBuffer
+
+		h := newTestHarness(t, Config{
+			Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+			Exit:           exitMock,
+			MaxInFlightUDP: 1,
+			UDPIdleTimeout: 5 * time.Second,
+			Log:            &logBuf,
+		})
+
+		dstIP := netip.MustParseAddr("198.51.100.42")
+		const dstPort uint16 = 5000
+		dstAddr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(dstIP, dstPort))
+
+		// Establish 1 active exit UDP session to saturate MaxInFlightUDP=1.
+		c1 := h.listenClientUDP4(t)
+		_ = c1.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := c1.WriteTo([]byte("fill"), dstAddr); err != nil {
+			t.Fatalf("c1 WriteTo: %v", err)
+		}
+		buf := make([]byte, 256)
+		n, _, err := c1.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("c1 ReadFrom: %v", err)
+		}
+		if string(buf[:n]) != "exit:fill" {
+			t.Fatalf("c1 reply = %q, want exit:fill", buf[:n])
+		}
+
+		assertOverCapSilentDrop(t, h, &logBuf, dstIP, dstPort)
+	})
 }
