@@ -359,9 +359,9 @@ jobs:
           TUNN_WIN_E2E: '1'
         run: |
           $ErrorActionPreference = 'Stop'
-          go vet ./e2e/winnode
+          go vet ./e2e/integration/winnode
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test -v -count=1 -timeout 10m ./e2e/winnode
+          go test -v -count=1 -timeout 10m ./e2e/integration/winnode
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: cleanup restricted Windows node E2E
         if: always()

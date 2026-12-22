@@ -163,7 +163,7 @@ qa: build dial-lib-linux
 		echo "CGO_ENABLED=1 $(GO) build -race -trimpath -o bin/tunn-race ./cmd/tunn"; \
 		CGO_ENABLED=1 $(GO) build -race -trimpath -o bin/tunn-race ./cmd/tunn; \
 	fi
-	CGO_ENABLED=0 $(GO) build -trimpath -o bin/qaharness ./e2e/qaharness
+	CGO_ENABLED=0 $(GO) build -trimpath -o bin/qaharness ./e2e/tools/qaharness
 	@set -u; \
 	rc=0; \
 	ts=$$(date -u +%Y%m%d-%H%M%S); \
@@ -213,13 +213,13 @@ play-upload:
 ## e2e: run only the end-to-end tests, verbosely
 .PHONY: e2e
 e2e:
-	$(GO) test ./e2e/ -count=1 -v
+	$(GO) test ./e2e/integration/ -count=1 -v
 
 ## loadtest: build the load harness and run the local edge load test (no cloud account)
 .PHONY: loadtest
 loadtest: build
-	CGO_ENABLED=0 $(GO) build -trimpath -o bin/loadgen ./e2e/loadgen
-	CGO_ENABLED=0 $(GO) build -trimpath -o bin/loadtest ./e2e/loadtest
+	CGO_ENABLED=0 $(GO) build -trimpath -o bin/loadgen ./e2e/tools/loadgen
+	CGO_ENABLED=0 $(GO) build -trimpath -o bin/loadtest ./e2e/tools/loadtest
 	./bin/loadtest $(LOADTEST_ARGS)
 
 ## preview: render the admin TUI to stdout without SSH (auto light/dark; PREVIEW_THEME=light|dark forces)

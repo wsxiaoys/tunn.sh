@@ -168,7 +168,7 @@ issues. Skip only for trivial doc or one-line edits.
 
 ### Cross-stack QA (`qaharness`) decision
 
-Explicitly judge whether `e2e/qaharness` applies, and record the decision (pass
+Explicitly judge whether `e2e/tools/qaharness` applies, and record the decision (pass
 summary or one-line skip reason) in the PR body:
 
 - **Run it** when the change touches the live end-to-end path: `internal/node`
