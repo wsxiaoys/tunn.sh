@@ -39,16 +39,28 @@ var (
 	ErrClosed = errors.New("tnet: client closed")
 )
 
+// CacheStore persists opaque per-namespace blobs (e.g. "nat", "peers",
+// "ticket"). A nil CacheStore defaults to an in-memory store.
+type CacheStore interface {
+	Load(namespace string) ([]byte, error)
+	Update(namespace string, fn func(cur []byte) ([]byte, error)) error
+}
+
+var (
+	_ link.CacheStore = (CacheStore)(nil)
+	_ CacheStore      = (link.CacheStore)(nil)
+)
+
 // Config configures a tnet Client.
 type Config struct {
-	Relay         string          // "" => "tunn.sh"
-	Room          string          // recorded in Status only (no LAN/mDNS discovery in Phase 1)
-	DeviceName    string          // recorded in Status only
-	Signer        ssh.Signer      // optional when Dir or Store is set; PublicKey must be ssh-ed25519
-	Dir           string          // directory storing state.json when Store is nil; persists only tnet-managed keys (ignored for persistence when Signer is supplied externally)
-	Store         StateStore      // custom state persistence; overrides Dir when non-nil; persists only tnet-managed keys (ignored for persistence when Signer is supplied externally)
-	HostKeyPin    string          // OpenSSH authorized_keys line; "" = accept-any (TOFU-persisted when Store/Dir set)
-	Cache         link.CacheStore // nil => device.NewMemStore()
+	Relay         string     // "" => "tunn.sh"
+	Room          string     // recorded in Status only (no LAN/mDNS discovery in Phase 1)
+	DeviceName    string     // recorded in Status only
+	Signer        ssh.Signer // optional when Dir or Store is set; PublicKey must be ssh-ed25519
+	Dir           string     // directory storing state.json when Store is nil; persists only tnet-managed keys (ignored for persistence when Signer is supplied externally)
+	Store         StateStore // custom state persistence; overrides Dir when non-nil; persists only tnet-managed keys (ignored for persistence when Signer is supplied externally)
+	HostKeyPin    string     // OpenSSH authorized_keys line; "" = accept-any (TOFU-persisted when Store/Dir set)
+	Cache         CacheStore // nil => in-memory store
 	SocketControl func(network, address string, c syscall.RawConn) error
 	Resolver      func() *net.Resolver // lazy, same shape as exitdial.DialerConfig.Resolver
 	ResolveDirect func(ctx context.Context, host string) (netip.Addr, error)
@@ -230,8 +242,10 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		relay = defaultRelay
 	}
 
-	cache := cfg.Cache
-	if cache == nil {
+	var cache link.CacheStore
+	if cfg.Cache != nil {
+		cache = cfg.Cache
+	} else {
 		cache = device.NewMemStore()
 	}
 
@@ -327,12 +341,6 @@ func (c *Client) directResolver() *net.Resolver {
 	return nil
 }
 
-// newRelayClient is an unexported package-level test seam for constructing a
-// link.RelayTransport from a RelayClientConfig.
-var newRelayClient = func(cfg relayssh.RelayClientConfig) link.RelayTransport {
-	return relayssh.NewRelayClient(cfg)
-}
-
 // relayClientConfig builds a RelayClientConfig targeting target on port (the
 // node's inner ssh port; "" means 22) over this client's scoped relay pool.
 func (c *Client) relayClientConfig(target, port string) relayssh.RelayClientConfig {
@@ -382,72 +390,6 @@ func (c *Client) DialContext(ctx context.Context, network, addr string) (net.Con
 		return nil, err
 	}
 	return nodePool.DialNode(ctx, node, port)
-}
-
-// DialExit establishes an authenticated QUIC exit session to node using this
-// client's scoped dialer and relay pool.
-func (c *Client) DialExit(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
-	c.mu.RLock()
-	if c.closed || c.ctx.Err() != nil {
-		c.mu.RUnlock()
-		return exit.DialResult{}, ErrClosed
-	}
-	if !c.paired {
-		c.mu.RUnlock()
-		return exit.DialResult{}, ErrNotPaired
-	}
-	dialExitFn := c.dialExitFn
-	c.mu.RUnlock()
-
-	dialCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(c.ctx, cancel)
-	defer stop()
-	defer cancel()
-	return dialExitFn(dialCtx, node)
-}
-
-// DialExitPeerRelay establishes a peer-relay-only QUIC exit session to node
-// using this client's scoped dialer and relay pool.
-func (c *Client) DialExitPeerRelay(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
-	c.mu.RLock()
-	if c.closed || c.ctx.Err() != nil {
-		c.mu.RUnlock()
-		return exit.DialResult{}, ErrClosed
-	}
-	if !c.paired {
-		c.mu.RUnlock()
-		return exit.DialResult{}, ErrNotPaired
-	}
-	dialFn := c.dialExitPeerRelayFn
-	c.mu.RUnlock()
-
-	dialCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(c.ctx, cancel)
-	defer stop()
-	defer cancel()
-	return dialFn(dialCtx, node)
-}
-
-// DialExitDirect establishes a direct-only QUIC exit session to node using
-// this client's scoped dialer and relay pool.
-func (c *Client) DialExitDirect(ctx context.Context, node exit.ExitNode) (exit.DialResult, error) {
-	c.mu.RLock()
-	if c.closed || c.ctx.Err() != nil {
-		c.mu.RUnlock()
-		return exit.DialResult{}, ErrClosed
-	}
-	if !c.paired {
-		c.mu.RUnlock()
-		return exit.DialResult{}, ErrNotPaired
-	}
-	dialFn := c.dialExitDirectFn
-	c.mu.RUnlock()
-
-	dialCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(c.ctx, cancel)
-	defer stop()
-	defer cancel()
-	return dialFn(dialCtx, node)
 }
 
 // HTTPClient returns an *http.Client whose transport dials ".tunn" targets
@@ -561,21 +503,6 @@ func (c *Client) Status() Status {
 	return st
 }
 
-// RelayTransport returns a link.RelayTransport targeting target on port (the
-// node's inner ssh port; "" means 22) that rides this client's scoped relay
-// pool.
-func (c *Client) RelayTransport(target, port string) link.RelayTransport {
-	return newRelayClient(c.relayClientConfig(target, port))
-}
-
-// RelayPool returns this client's private relay connection pool.
-//
-// This is an internal-only seam for cmd/libtunn's roominfo/relayExec migration;
-// Phase 2's public promotion drops it.
-func (c *Client) RelayPool() *relayssh.RelayPool {
-	return c.pool
-}
-
 // NotifyNetworkChange resets the scoped relay pool, node dial pool, active
 // proxy exit sessions, and degraded exit IP / peer-relay tracking so
 // subsequent dials recover cleanly after a network switch or resume.
@@ -608,17 +535,6 @@ func (c *Client) ClearExitDegraded() {
 	c.mu.RUnlock()
 	if d != nil {
 		d.ClearDegraded()
-	}
-}
-
-// MarkPeerRelayDegraded marks relayName as degraded for node on the client's
-// exit dialer.
-func (c *Client) MarkPeerRelayDegraded(node exit.ExitNode, relayName string) {
-	c.mu.RLock()
-	d := c.dialer
-	c.mu.RUnlock()
-	if d != nil {
-		d.MarkPeerRelayDegraded(node, relayName)
 	}
 }
 
