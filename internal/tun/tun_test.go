@@ -524,6 +524,7 @@ func TestDNSExitNodeAndDirect(t *testing.T) {
 	h := newTestHarness(t, Config{
 		UpstreamDNS: upstreamAddr,
 		Router:      exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit:        &mockExitDialer{},
 		ProtectFD: func(fd int) error {
 			protectCalls.Add(1)
 			return nil
@@ -812,6 +813,7 @@ func TestPolicyHotSwap(t *testing.T) {
 	h := newTestHarness(t, Config{
 		UpstreamDNS: upstreamAddr,
 		Router:      exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit:        &mockExitDialer{},
 	})
 
 	// Under ModeAll, hot.example.com -> ActionExit -> Fake-IP.
@@ -1548,5 +1550,575 @@ func TestUpstreamDNSDefaultPreservesDynamicPolicy(t *testing.T) {
 	}
 	if got := eng.dns.effectiveUpstreamDNS(); got != DefaultCNUpstreamDNS {
 		t.Fatalf("effectiveUpstreamDNS(bypass:86) = %q, want %q", got, DefaultCNUpstreamDNS)
+	}
+}
+
+type selectableMockExit struct {
+	*mockExitDialer
+	selMu      sync.RWMutex
+	selected   exit.ExitNode
+	openUDPFn  func(context.Context) (exit.ExitUDPSession, error)
+	openUDPHit atomic.Int32
+}
+
+func (s *selectableMockExit) SelectedNode() exit.ExitNode {
+	s.selMu.RLock()
+	defer s.selMu.RUnlock()
+	return s.selected
+}
+
+func (s *selectableMockExit) SetSelected(n exit.ExitNode) {
+	s.selMu.Lock()
+	s.selected = n
+	s.selMu.Unlock()
+}
+
+func (s *selectableMockExit) OpenUDP(ctx context.Context) (exit.ExitUDPSession, error) {
+	s.openUDPHit.Add(1)
+	if s.openUDPFn != nil {
+		return s.openUDPFn(ctx)
+	}
+	return s.mockExitDialer.OpenUDP(ctx)
+}
+
+func startLocalTCPEcho(t *testing.T, prefix string) uint16 {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen TCP echo: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				for {
+					n, err := c.Read(buf)
+					if n > 0 {
+						_, _ = c.Write(append([]byte(prefix), buf[:n]...))
+					}
+					if err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	return uint16(ln.Addr().(*net.TCPAddr).Port)
+}
+
+func startLocalUDPEcho(t *testing.T, prefix string) uint16 {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen UDP echo: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteTo(append([]byte(prefix), buf[:n]...), addr)
+		}
+	}()
+	return uint16(pc.LocalAddr().(*net.UDPAddr).Port)
+}
+
+func TestNoExitRoutesActionExitDirectAndKeepsActionNode(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		makeExit func() (ExitDialer, *selectableMockExit)
+	}{
+		{
+			name: "exit_nil",
+			makeExit: func() (ExitDialer, *selectableMockExit) {
+				return nil, nil
+			},
+		},
+		{
+			name: "exit_unselected",
+			makeExit: func() (ExitDialer, *selectableMockExit) {
+				m := &selectableMockExit{mockExitDialer: &mockExitDialer{udpReplyPref: "exit:"}}
+				return m, m
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			directTCPPort := startLocalTCPEcho(t, "direct-tcp:")
+			directUDPPort := startLocalUDPEcho(t, "direct-udp:")
+			realIP := [4]byte{127, 0, 0, 1}
+			upstreamAddr, upstreamHits := startMockUpstreamDNS(t, realIP)
+
+			exitDialer, selExit := tc.makeExit()
+			var (
+				protCalls atomic.Int32
+				nodeMu    sync.Mutex
+				gotNode   string
+				gotPort   uint16
+			)
+
+			h := newTestHarness(t, Config{
+				UpstreamDNS:    upstreamAddr,
+				Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+				Exit:           exitDialer,
+				UDPIdleTimeout: 2 * time.Second,
+				DialNode: func(_ context.Context, node string, port uint16) (net.Conn, error) {
+					nodeMu.Lock()
+					gotNode = node
+					gotPort = port
+					nodeMu.Unlock()
+					c1, c2 := net.Pipe()
+					go func() {
+						defer c2.Close()
+						buf := make([]byte, 1024)
+						for {
+							n, err := c2.Read(buf)
+							if n > 0 {
+								_, _ = c2.Write(append([]byte("node:"), buf[:n]...))
+							}
+							if err != nil {
+								return
+							}
+						}
+					}()
+					return c1, nil
+				},
+				ProtectFD: func(fd int) error {
+					protCalls.Add(1)
+					return nil
+				},
+			})
+
+			// 1. ActionExit DNS downgrades to ActionDirect -> upstream real IP + ProtectFD + realIPs recorded.
+			dnsMsg := h.queryDNSUDP(t, "example.com", dnsmessage.TypeA)
+			if dnsMsg.RCode != dnsmessage.RCodeSuccess || len(dnsMsg.Answers) != 1 {
+				t.Fatalf("DNS example.com: rcode=%v answers=%d", dnsMsg.RCode, len(dnsMsg.Answers))
+			}
+			gotIP := dnsMsg.Answers[0].Body.(*dnsmessage.AResource).A
+			if gotIP != realIP {
+				t.Fatalf("DNS example.com = %v, want real IP %v", gotIP, realIP)
+			}
+			if upstreamHits.Load() < 1 {
+				t.Fatal("expected upstream DNS to be queried when no exit is active")
+			}
+			if dom, ok := h.engine.realIPs.Lookup(netip.AddrFrom4(realIP)); !ok || dom != "example.com" {
+				t.Fatalf("realIPs.Lookup = (%q, %v), want (example.com, true)", dom, ok)
+			}
+
+			// 2. TCP to 127.0.0.1 (mapped in realIPs to example.com -> ActionExit) downgrades to direct via ProtectFD.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			protBeforeTCP := protCalls.Load()
+			tcpConn, err := h.dialTCP(ctx, netip.AddrFrom4(realIP), directTCPPort)
+			if err != nil {
+				t.Fatalf("dialTCP direct fallback: %v", err)
+			}
+			_ = tcpConn.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := tcpConn.Write([]byte("hi")); err != nil {
+				t.Fatalf("write TCP: %v", err)
+			}
+			gotTCP := make([]byte, len("direct-tcp:hi"))
+			if _, err := io.ReadFull(tcpConn, gotTCP); err != nil {
+				t.Fatalf("read TCP: %v", err)
+			}
+			_ = tcpConn.Close()
+			if string(gotTCP) != "direct-tcp:hi" {
+				t.Fatalf("TCP reply = %q, want %q", gotTCP, "direct-tcp:hi")
+			}
+			if protCalls.Load() <= protBeforeTCP {
+				t.Fatal("expected ProtectFD to be invoked for downgraded ActionExit TCP")
+			}
+
+			// 3. UDP to 127.0.0.1 (mapped in realIPs to example.com -> ActionExit) downgrades to direct via ProtectFD.
+			protBeforeUDP := protCalls.Load()
+			udpConn, err := h.dialUDP(netip.AddrFrom4(realIP), directUDPPort)
+			if err != nil {
+				t.Fatalf("dialUDP direct fallback: %v", err)
+			}
+			defer udpConn.Close()
+			_ = udpConn.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := udpConn.Write([]byte("ping")); err != nil {
+				t.Fatalf("write UDP: %v", err)
+			}
+			udpBuf := make([]byte, 256)
+			n, err := udpConn.Read(udpBuf)
+			if err != nil {
+				t.Fatalf("read UDP: %v", err)
+			}
+			if string(udpBuf[:n]) != "direct-udp:ping" {
+				t.Fatalf("UDP reply = %q, want %q", udpBuf[:n], "direct-udp:ping")
+			}
+			if protCalls.Load() <= protBeforeUDP {
+				t.Fatal("expected ProtectFD to be invoked for downgraded ActionExit UDP")
+			}
+
+			if selExit != nil {
+				selExit.mu.Lock()
+				tcpTargets := append([]string(nil), selExit.tcpTargets...)
+				selExit.mu.Unlock()
+				if len(tcpTargets) != 0 || selExit.openUDPHit.Load() != 0 {
+					t.Fatalf("exit dialer should not be invoked when unselected: tcp=%v udpHits=%d", tcpTargets, selExit.openUDPHit.Load())
+				}
+			}
+
+			// 4. ActionNode (*.tunn) still allocates Fake-IP and dials DialNode.
+			nodeDNS := h.queryDNSUDP(t, "laptop.tunn", dnsmessage.TypeA)
+			if nodeDNS.RCode != dnsmessage.RCodeSuccess || len(nodeDNS.Answers) != 1 {
+				t.Fatalf("DNS laptop.tunn: rcode=%v answers=%d", nodeDNS.RCode, len(nodeDNS.Answers))
+			}
+			nodeFakeIP := netip.AddrFrom4(nodeDNS.Answers[0].Body.(*dnsmessage.AResource).A)
+			if !DefaultFakeIPPrefix.Contains(nodeFakeIP) {
+				t.Fatalf("laptop.tunn IP = %v, want Fake-IP", nodeFakeIP)
+			}
+			nodeConn, err := h.dialTCP(ctx, nodeFakeIP, 2222)
+			if err != nil {
+				t.Fatalf("dialTCP laptop.tunn: %v", err)
+			}
+			_ = nodeConn.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := nodeConn.Write([]byte("ssh")); err != nil {
+				t.Fatalf("write node TCP: %v", err)
+			}
+			gotNodeBuf := make([]byte, len("node:ssh"))
+			if _, err := io.ReadFull(nodeConn, gotNodeBuf); err != nil {
+				t.Fatalf("read node TCP: %v", err)
+			}
+			_ = nodeConn.Close()
+			if string(gotNodeBuf) != "node:ssh" {
+				t.Fatalf("node TCP reply = %q, want %q", gotNodeBuf, "node:ssh")
+			}
+			nodeMu.Lock()
+			if gotNode != "laptop" || gotPort != 2222 {
+				nodeMu.Unlock()
+				t.Fatalf("DialNode got (%q, %d), want (laptop, 2222)", gotNode, gotPort)
+			}
+			nodeMu.Unlock()
+		})
+	}
+}
+
+func TestExitLiveSelectionTransitions(t *testing.T) {
+	t.Parallel()
+
+	directTCPPort := startLocalTCPEcho(t, "direct-tcp:")
+	directUDPPort := startLocalUDPEcho(t, "direct-udp:")
+	realIP := [4]byte{127, 0, 0, 1}
+	upstreamAddr, _ := startMockUpstreamDNS(t, realIP)
+
+	selExit := &selectableMockExit{
+		mockExitDialer: &mockExitDialer{
+			udpReplyPref: "exit-udp:",
+			tcpHandler: func(_ context.Context, _ string, _ uint16) (net.Conn, error) {
+				c1, c2 := net.Pipe()
+				go func() {
+					defer c2.Close()
+					buf := make([]byte, 1024)
+					for {
+						n, err := c2.Read(buf)
+						if n > 0 {
+							_, _ = c2.Write(append([]byte("exit-tcp:"), buf[:n]...))
+						}
+						if err != nil {
+							return
+						}
+					}
+				}()
+				return c1, nil
+			},
+		},
+		selected: exit.ExitNode{Name: "tokyo-vps"},
+	}
+	var protCalls atomic.Int32
+
+	h := newTestHarness(t, Config{
+		UpstreamDNS:    upstreamAddr,
+		Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit:           selExit,
+		UDPIdleTimeout: 2 * time.Second,
+		ProtectFD: func(fd int) error {
+			protCalls.Add(1)
+			return nil
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Phase 1: Exit selected -> Fake-IP DNS + Exit TCP/UDP.
+	m1 := h.queryDNSUDP(t, "live.example.com", dnsmessage.TypeA)
+	fakeIP := netip.AddrFrom4(m1.Answers[0].Body.(*dnsmessage.AResource).A)
+	if !DefaultFakeIPPrefix.Contains(fakeIP) {
+		t.Fatalf("Phase 1 DNS = %v, want Fake-IP", fakeIP)
+	}
+
+	tc1, err := h.dialTCP(ctx, fakeIP, 443)
+	if err != nil {
+		t.Fatalf("Phase 1 dialTCP: %v", err)
+	}
+	_ = tc1.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = tc1.Write([]byte("p1"))
+	got := make([]byte, len("exit-tcp:p1"))
+	if _, err := io.ReadFull(tc1, got); err != nil {
+		t.Fatalf("Phase 1 read TCP: %v", err)
+	}
+	_ = tc1.Close()
+	if string(got) != "exit-tcp:p1" {
+		t.Fatalf("Phase 1 TCP = %q, want exit-tcp:p1", got)
+	}
+
+	uc1, err := h.dialUDP(fakeIP, 443)
+	if err != nil {
+		t.Fatalf("Phase 1 dialUDP: %v", err)
+	}
+	_ = uc1.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = uc1.Write([]byte("p1"))
+	ubuf := make([]byte, 256)
+	n, err := uc1.Read(ubuf)
+	if err != nil {
+		t.Fatalf("Phase 1 read UDP: %v", err)
+	}
+	_ = uc1.Close()
+	if string(ubuf[:n]) != "exit-udp:p1" {
+		t.Fatalf("Phase 1 UDP = %q, want exit-udp:p1", ubuf[:n])
+	}
+
+	// Phase 2: Exit cleared -> stale Fake-IP fast-RST TCP & dropped UDP; new DNS returns real IP; real IP dials direct.
+	selExit.SetSelected(exit.ExitNode{})
+
+	protBeforeStale := protCalls.Load()
+	start := time.Now()
+	if c, err := h.dialTCP(ctx, fakeIP, 443); err == nil {
+		_ = c.Close()
+		t.Fatal("Phase 2 stale Fake-IP TCP unexpectedly succeeded")
+	} else if time.Since(start) > time.Second {
+		t.Fatalf("Phase 2 stale Fake-IP TCP took %v, expected fast RST", time.Since(start))
+	}
+	if protCalls.Load() != protBeforeStale {
+		t.Fatal("Phase 2 stale Fake-IP TCP must not invoke ProtectFD")
+	}
+
+	udpTotalBeforeStale := h.engine.Stats().TotalUDP
+	ucStale, err := h.dialUDP(fakeIP, 443)
+	if err != nil {
+		t.Fatalf("Phase 2 dialUDP stale: %v", err)
+	}
+	_, _ = ucStale.Write([]byte("stale"))
+	time.Sleep(50 * time.Millisecond)
+	_ = ucStale.Close()
+	if protCalls.Load() != protBeforeStale {
+		t.Fatal("Phase 2 stale Fake-IP UDP must not invoke ProtectFD")
+	}
+	if h.engine.Stats().TotalUDP != udpTotalBeforeStale {
+		t.Fatalf("Phase 2 stale Fake-IP UDP opened a session: before=%d after=%d", udpTotalBeforeStale, h.engine.Stats().TotalUDP)
+	}
+
+	m2 := h.queryDNSUDP(t, "live.example.com", dnsmessage.TypeA)
+	if gotIP := m2.Answers[0].Body.(*dnsmessage.AResource).A; gotIP != realIP {
+		t.Fatalf("Phase 2 DNS = %v, want real IP %v", gotIP, realIP)
+	}
+
+	tc2, err := h.dialTCP(ctx, netip.AddrFrom4(realIP), directTCPPort)
+	if err != nil {
+		t.Fatalf("Phase 2 direct TCP: %v", err)
+	}
+	_ = tc2.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = tc2.Write([]byte("p2"))
+	got2 := make([]byte, len("direct-tcp:p2"))
+	if _, err := io.ReadFull(tc2, got2); err != nil {
+		t.Fatalf("Phase 2 read direct TCP: %v", err)
+	}
+	_ = tc2.Close()
+	if string(got2) != "direct-tcp:p2" {
+		t.Fatalf("Phase 2 TCP = %q, want direct-tcp:p2", got2)
+	}
+
+	uc2, err := h.dialUDP(netip.AddrFrom4(realIP), directUDPPort)
+	if err != nil {
+		t.Fatalf("Phase 2 direct UDP: %v", err)
+	}
+	_ = uc2.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = uc2.Write([]byte("p2"))
+	n, err = uc2.Read(ubuf)
+	if err != nil {
+		t.Fatalf("Phase 2 read direct UDP: %v", err)
+	}
+	_ = uc2.Close()
+	if string(ubuf[:n]) != "direct-udp:p2" {
+		t.Fatalf("Phase 2 UDP = %q, want direct-udp:p2", ubuf[:n])
+	}
+
+	// Phase 3: Exit re-selected -> Fake-IP DNS + Exit TCP/UDP again.
+	selExit.SetSelected(exit.ExitNode{Name: "tokyo-vps"})
+
+	m3 := h.queryDNSUDP(t, "live.example.com", dnsmessage.TypeA)
+	fakeIP3 := netip.AddrFrom4(m3.Answers[0].Body.(*dnsmessage.AResource).A)
+	if !DefaultFakeIPPrefix.Contains(fakeIP3) {
+		t.Fatalf("Phase 3 DNS = %v, want Fake-IP", fakeIP3)
+	}
+
+	tc3, err := h.dialTCP(ctx, fakeIP3, 443)
+	if err != nil {
+		t.Fatalf("Phase 3 dialTCP: %v", err)
+	}
+	_ = tc3.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = tc3.Write([]byte("p3"))
+	got3 := make([]byte, len("exit-tcp:p3"))
+	if _, err := io.ReadFull(tc3, got3); err != nil {
+		t.Fatalf("Phase 3 read TCP: %v", err)
+	}
+	_ = tc3.Close()
+	if string(got3) != "exit-tcp:p3" {
+		t.Fatalf("Phase 3 TCP = %q, want exit-tcp:p3", got3)
+	}
+
+	uc3, err := h.dialUDP(fakeIP3, 443)
+	if err != nil {
+		t.Fatalf("Phase 3 dialUDP: %v", err)
+	}
+	_ = uc3.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = uc3.Write([]byte("p3"))
+	n, err = uc3.Read(ubuf)
+	if err != nil {
+		t.Fatalf("Phase 3 read UDP: %v", err)
+	}
+	_ = uc3.Close()
+	if string(ubuf[:n]) != "exit-udp:p3" {
+		t.Fatalf("Phase 3 UDP = %q, want exit-udp:p3", ubuf[:n])
+	}
+}
+
+func TestExitTOCTOURaceErrNoExitNodeFallback(t *testing.T) {
+	t.Parallel()
+
+	directTCPPort := startLocalTCPEcho(t, "direct-tcp:")
+	directUDPPort := startLocalUDPEcho(t, "direct-udp:")
+
+	// Exit reports a selected node (so exitActive() == true) but DialTCP and
+	// OpenUDP return exit.ErrNoExitNode to simulate a concurrent clear.
+	selExit := &selectableMockExit{
+		mockExitDialer: &mockExitDialer{
+			tcpHandler: func(context.Context, string, uint16) (net.Conn, error) {
+				return nil, exit.ErrNoExitNode
+			},
+		},
+		selected: exit.ExitNode{Name: "tokyo-vps"},
+		openUDPFn: func(context.Context) (exit.ExitUDPSession, error) {
+			return nil, exit.ErrNoExitNode
+		},
+	}
+
+	var (
+		protCalls atomic.Int32
+		logBuf    syncBuffer
+	)
+
+	h := newTestHarness(t, Config{
+		Router: exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit:   selExit,
+		// MaxInFlightUDP=1 ensures runExitUDPSession releases the semaphore slot
+		// before falling back to dispatchUDPDirect.
+		MaxInFlightUDP: 1,
+		UDPIdleTimeout: 200 * time.Millisecond,
+		Log:            &logBuf,
+		ProtectFD: func(fd int) error {
+			protCalls.Add(1)
+			return nil
+		},
+	})
+
+	// Seed realIPs so 127.0.0.1 maps to an ActionExit domain.
+	realIP := netip.MustParseAddr("127.0.0.1")
+	h.engine.realIPs.Put(realIP, "race.example.com")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Real IP TCP TOCTOU -> falls back to direct TCP via ProtectFD.
+	tc, err := h.dialTCP(ctx, realIP, directTCPPort)
+	if err != nil {
+		t.Fatalf("TOCTOU real-IP TCP fallback failed: %v", err)
+	}
+	_ = tc.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = tc.Write([]byte("tcp-race"))
+	gotTCP := make([]byte, len("direct-tcp:tcp-race"))
+	if _, err := io.ReadFull(tc, gotTCP); err != nil {
+		t.Fatalf("read TOCTOU TCP: %v", err)
+	}
+	_ = tc.Close()
+	if string(gotTCP) != "direct-tcp:tcp-race" {
+		t.Fatalf("TOCTOU TCP = %q, want direct-tcp:tcp-race", gotTCP)
+	}
+
+	// 2. Real IP UDP TOCTOU -> cleans up exit session, releases udpSem, and falls back to direct UDP via ProtectFD.
+	uc, err := h.dialUDP(realIP, directUDPPort)
+	if err != nil {
+		t.Fatalf("dialUDP TOCTOU: %v", err)
+	}
+	_ = uc.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = uc.Write([]byte("udp-race"))
+	ubuf := make([]byte, 256)
+	n, err := uc.Read(ubuf)
+	if err != nil {
+		t.Fatalf("read TOCTOU UDP: %v", err)
+	}
+	_ = uc.Close()
+	if string(ubuf[:n]) != "direct-udp:udp-race" {
+		t.Fatalf("TOCTOU UDP = %q, want direct-udp:udp-race", ubuf[:n])
+	}
+	if protCalls.Load() < 2 {
+		t.Fatalf("ProtectFD calls = %d, want >= 2 (TCP + UDP fallback)", protCalls.Load())
+	}
+
+	// Wait for the direct UDP session to expire so MaxInFlightUDP=1 slot is free again.
+	eventually(t, 2*time.Second, "ActiveUDP == 0 after TOCTOU direct UDP idle", func() bool {
+		return h.engine.Stats().ActiveUDP == 0
+	})
+
+	// 3. Fake-IP TCP & UDP TOCTOU -> fast-RST TCP / dropped UDP, no ProtectFD, no noisy error log.
+	m := h.queryDNSUDP(t, "fake-race.example.com", dnsmessage.TypeA)
+	fakeIP := netip.AddrFrom4(m.Answers[0].Body.(*dnsmessage.AResource).A)
+	if !DefaultFakeIPPrefix.Contains(fakeIP) {
+		t.Fatalf("expected Fake-IP, got %v", fakeIP)
+	}
+
+	protBeforeFake := protCalls.Load()
+	start := time.Now()
+	if c, err := h.dialTCP(ctx, fakeIP, 443); err == nil {
+		_ = c.Close()
+		t.Fatal("TOCTOU Fake-IP TCP unexpectedly succeeded")
+	} else if time.Since(start) > time.Second {
+		t.Fatalf("TOCTOU Fake-IP TCP took %v, expected fast RST", time.Since(start))
+	}
+
+	ucFake, err := h.dialUDP(fakeIP, 443)
+	if err != nil {
+		t.Fatalf("dialUDP fake TOCTOU: %v", err)
+	}
+	_, _ = ucFake.Write([]byte("drop-me"))
+	eventually(t, 2*time.Second, "exitUDPSessions cleaned up after TOCTOU Fake-IP", func() bool {
+		h.engine.udpMu.Lock()
+		n := len(h.engine.exitUDPSessions)
+		h.engine.udpMu.Unlock()
+		return n == 0 && len(h.engine.udpSem) == 0
+	})
+	_ = ucFake.Close()
+
+	if protCalls.Load() != protBeforeFake {
+		t.Fatalf("ProtectFD called for Fake-IP TOCTOU: before=%d after=%d", protBeforeFake, protCalls.Load())
+	}
+	if strings.Contains(logBuf.String(), exit.ErrNoExitNode.Error()) {
+		t.Fatalf("expected no noisy ErrNoExitNode log on TOCTOU, got:\n%s", logBuf.String())
 	}
 }

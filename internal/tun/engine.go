@@ -14,6 +14,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/httprewrite"
 )
@@ -145,6 +146,7 @@ func Start(cfg Config) (*Engine, error) {
 		realIPs:     realIPs,
 		upstreamDNS: cfg.UpstreamDNS,
 		protectFD:   cfg.ProtectFD,
+		exitActive:  e.exitActive,
 		queries:     &e.dnsQueries,
 		fakeAllocs:  &e.fakeAllocs,
 		logf:        e.logf,
@@ -192,6 +194,19 @@ func (e *Engine) logfRateLimited(lastNS *atomic.Int64, interval time.Duration, f
 		return
 	}
 	e.logf(format, args...)
+}
+
+// exitActive reports whether an exit node is currently configured and selected.
+// When false, ActionExit traffic is downgraded to ActionDirect across DNS, TCP,
+// and UDP so traffic flows directly instead of failing or allocating Fake-IPs.
+func (e *Engine) exitActive() bool {
+	if e == nil || e.cfg.Exit == nil {
+		return false
+	}
+	if sel, ok := e.cfg.Exit.(interface{ SelectedNode() exit.ExitNode }); ok {
+		return sel.SelectedNode().Name != ""
+	}
+	return true
 }
 
 // isBypassIP reports whether dstIP must always be routed ActionDirect without

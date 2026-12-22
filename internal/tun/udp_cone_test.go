@@ -212,6 +212,7 @@ func TestDirectSTUNMixedFakeIPAndRealIP(t *testing.T) {
 	h := newTestHarness(t, Config{
 		UpstreamDNS:    upstreamAddr,
 		Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit:           &mockExitDialer{},
 		UDPIdleTimeout: 5 * time.Second,
 	})
 

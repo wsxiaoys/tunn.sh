@@ -316,16 +316,14 @@ func (e *Engine) handleUDPPacket(id stack.TransportEndpointID, pkt *stack.Packet
 		payload:  payload,
 	}
 
-	if !isSTUN && action == exitroute.ActionExit {
-		if e.cfg.Exit == nil {
-			return false
-		}
+	if !isSTUN && action == exitroute.ActionExit && e.exitActive() {
 		return e.dispatchUDPExit(srcIP, srcPort, outPkt)
 	}
 
 	if !isSTUN && isFakeIP {
 		// Never send directly to an unroutable Fake-IP (e.g. stale Fake-IP
-		// after a live SetRoutePolicy switch); drop cleanly so client re-resolves.
+		// after a live SetRoutePolicy switch or exit node deselection); drop
+		// cleanly so client re-resolves.
 		return false
 	}
 
@@ -601,9 +599,16 @@ func (e *Engine) removeExitUDPSession(sess *exitUDPSession) {
 
 func (e *Engine) runExitUDPSession(sess *exitUDPSession) {
 	counted := false
+	semReleased := false
+	releaseSem := func() {
+		if !semReleased {
+			semReleased = true
+			<-e.udpSem
+		}
+	}
 	defer func() {
 		e.removeExitUDPSession(sess)
-		<-e.udpSem
+		releaseSem()
 		if counted {
 			e.activeUDP.Add(-1)
 		}
@@ -614,6 +619,23 @@ func (e *Engine) runExitUDPSession(sess *exitUDPSession) {
 
 	udpSess, err := e.cfg.Exit.OpenUDP(sessCtx)
 	if err != nil {
+		if errors.Is(err, exit.ErrNoExitNode) {
+			// Exit node was cleared between exitActive() and OpenUDP().
+			// Remove the exit session and release the semaphore slot before
+			// re-dispatching any queued real-IP datagrams directly.
+			e.removeExitUDPSession(sess)
+			releaseSem()
+			for {
+				select {
+				case pkt := <-sess.sendCh:
+					if !pkt.isFakeIP {
+						e.dispatchUDPDirect(sess.key.srcIP, sess.key.srcPort, pkt)
+					}
+				default:
+					return
+				}
+			}
+		}
 		if e.ctx.Err() == nil {
 			e.logf("udp exit open %s:%d failed: %v", sess.key.srcIP, sess.key.srcPort, err)
 		}
