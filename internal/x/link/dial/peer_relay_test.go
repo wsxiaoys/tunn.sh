@@ -404,7 +404,7 @@ func TestResolvePeerRelayGrantsFullWindowAfterSignaling(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	offers, deadline, ok := r.resolvePeerRelay(ctx, prCh, nil)
+	offers, deadline, ok := r.resolvePeerRelay(ctx, prCh, nil, nil)
 	if !ok || len(offers) != 1 {
 		t.Fatalf("resolvePeerRelay = (%d offers, ok=%v), want (1, true)", len(offers), ok)
 	}
@@ -415,4 +415,105 @@ func TestResolvePeerRelayGrantsFullWindowAfterSignaling(t *testing.T) {
 	if held < 170*time.Millisecond {
 		t.Fatalf("holdPeerRelay waited %s after signaling, want full peerRelayWindow (~%s)", held, window)
 	}
+}
+
+func TestExtractPeerRelayOffersPreservesAmpAndFiltersSkipBeforeCap(t *testing.T) {
+	t.Parallel()
+	r := &runner{cfg: Config{Target: "x", Log: io.Discard}}
+
+	offerNames := func(offs []link.RelayOffer) []string {
+		out := make([]string, len(offs))
+		for i, o := range offs {
+			out[i] = o.Name
+		}
+		return out
+	}
+
+	t.Run("non-exit-preserves-amp-alongside-two-in-room", func(t *testing.T) {
+		t.Parallel()
+		pr := peerRelayResp{
+			resp: link.RelayResp{
+				OK: true,
+				Relays: []link.RelayOffer{
+					{Name: "room-1"},
+					{Name: "room-2"},
+					{Name: "room-3"},
+					{Name: "amp-1", Amp: true},
+					{Name: "amp-2", Amp: true},
+					{Name: "amp-3", Amp: true},
+				},
+			},
+		}
+		got, ok := r.extractPeerRelayOffers(pr, nil)
+		if !ok {
+			t.Fatal("extractPeerRelayOffers returned ok=false, want true")
+		}
+		want := []string{"room-1", "room-2", "amp-1", "amp-2"}
+		names := offerNames(got)
+		if strings.Join(names, ",") != strings.Join(want, ",") {
+			t.Fatalf("offers = %v, want %v", names, want)
+		}
+	})
+
+	t.Run("skip-filtered-before-cap", func(t *testing.T) {
+		t.Parallel()
+		run := &raceRun{
+			skipPeerRelay:  "room-1",
+			skipPeerRelays: map[string]bool{"amp-1": true},
+		}
+		pr := peerRelayResp{
+			resp: link.RelayResp{
+				OK: true,
+				Relays: []link.RelayOffer{
+					{Name: "room-1"},
+					{Name: "room-2"},
+					{Name: "room-3"},
+					{Name: "amp-1", Amp: true},
+					{Name: "amp-2", Amp: true},
+					{Name: "amp-3", Amp: true},
+				},
+			},
+		}
+		got, ok := r.extractPeerRelayOffers(pr, run)
+		if !ok {
+			t.Fatal("extractPeerRelayOffers returned ok=false, want true")
+		}
+		want := []string{"room-2", "room-3", "amp-2", "amp-3"}
+		names := offerNames(got)
+		if strings.Join(names, ",") != strings.Join(want, ",") {
+			t.Fatalf("offers = %v, want %v", names, want)
+		}
+	})
+
+	t.Run("excludedPeerRelays-sorted-and-sent-in-RelayReq", func(t *testing.T) {
+		t.Parallel()
+		run := &raceRun{
+			skipPeerRelay: "z-relay",
+			skipPeerRelays: map[string]bool{
+				"a-relay": true,
+				"z-relay": true,
+				"m-relay": true,
+			},
+		}
+		gotEx := run.excludedPeerRelays()
+		wantEx := []string{"a-relay", "m-relay", "z-relay"}
+		if strings.Join(gotEx, ",") != strings.Join(wantEx, ",") {
+			t.Fatalf("excludedPeerRelays = %v, want %v", gotEx, wantEx)
+		}
+
+		var gotReq link.RelayReq
+		tr := &stubRelayTransport{
+			RelayFn: func(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
+				gotReq = req
+				return link.RelayResp{OK: false}, nil
+			},
+		}
+		rr := &runner{transport: tr, cfg: Config{Log: io.Discard}}
+		out := make(chan peerRelayResp, 1)
+		rr.signalPeerRelay(context.Background(), out, nil, gotEx)
+		<-out
+		if strings.Join(gotReq.Exclude, ",") != strings.Join(wantEx, ",") {
+			t.Fatalf("RelayReq.Exclude = %v, want %v", gotReq.Exclude, wantEx)
+		}
+	})
 }

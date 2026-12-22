@@ -355,12 +355,13 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	)
 	if peerRelay {
 		prCands := r.callerCandidates(r.srflx, r.srflx6)
+		prExclude := run.excludedPeerRelays()
 		prCh = make(chan peerRelayResp, 1)
-		go r.signalPeerRelay(raceCtx, prCh, prCands)
+		go r.signalPeerRelay(raceCtx, prCh, prCands, prExclude)
 		if r.exitMode {
 			prResignal = func(c context.Context) <-chan peerRelayResp {
 				ch := make(chan peerRelayResp, 1)
-				go r.signalPeerRelay(c, ch, prCands)
+				go r.signalPeerRelay(c, ch, prCands, prExclude)
 				return ch
 			}
 		}

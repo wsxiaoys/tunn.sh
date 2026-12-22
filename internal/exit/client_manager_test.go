@@ -788,7 +788,7 @@ func TestClientLowRTTDirectWANDoesNotProbePeerRelay(t *testing.T) {
 				Session:  directSess,
 				PathKind: "direct-wan",
 				RemoteIP: netip.MustParseAddr("198.51.100.10"),
-				RTT:      180 * time.Millisecond, // < 200ms threshold
+				RTT:      80 * time.Millisecond, // < 100ms threshold
 			}, nil
 		},
 		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
@@ -826,13 +826,13 @@ func TestClientPeerRelayProbeRejectedWhenInsufficientMarginOrLossy(t *testing.T)
 	}{
 		{
 			name:      "fails 20pct ratio after tier bonus",
-			directRTT: 200 * time.Millisecond, // curCost = 125ms
-			relayRTT:  110 * time.Millisecond, // candCost = 95ms, gain = 30ms < 40ms (20% of 200ms)
+			directRTT: 200 * time.Millisecond, // curCost = 170ms
+			relayRTT:  160 * time.Millisecond, // candCost = 135ms, gain = 35ms < 40ms (20% of 200ms)
 		},
 		{
 			name:      "fails 25ms minimum gain",
-			directRTT: 100 * time.Millisecond, // curCost = 25ms
-			relayRTT:  20 * time.Millisecond,  // candCost = 5ms, gain = 20ms < 25ms
+			directRTT: 100 * time.Millisecond, // curCost = 70ms
+			relayRTT:  75 * time.Millisecond,  // candCost = 50ms, gain = 20ms < 25ms
 			threshold: 80 * time.Millisecond,
 		},
 		{
@@ -915,12 +915,12 @@ func TestClientPeerRelayUpgradesToFasterDirectAndDoesNotOscillate(t *testing.T) 
 				// First probe fails -> retries on ProbeBackoff.
 				return DialResult{}, errors.New("transient direct miss")
 			}
-			// Second probe lands at 150ms direct-wan: candCost = 75ms, gain = 30ms >= 25ms and >= 24ms (20% of 120ms).
+			// Second probe lands at 95ms direct-wan: candCost = 65ms, gain = 30ms >= 25ms and >= 24ms (20% of 120ms).
 			return DialResult{
 				Session:  directSess,
 				PathKind: "direct-wan",
 				RemoteIP: netip.MustParseAddr("198.51.100.10"),
-				RTT:      150 * time.Millisecond,
+				RTT:      95 * time.Millisecond,
 			}, nil
 		},
 		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
@@ -955,7 +955,7 @@ func TestClientPeerRelayUpgradesToFasterDirectAndDoesNotOscillate(t *testing.T) 
 		t.Fatalf("Status oscillated to %q, want direct-wan", c.Status())
 	}
 	if prProbes.Load() != 0 {
-		t.Fatalf("PeerRelayDial probed %d times on 150ms direct-wan (< 200ms threshold), want 0", prProbes.Load())
+		t.Fatalf("PeerRelayDial probed %d times on 95ms direct-wan (< 100ms threshold), want 0", prProbes.Load())
 	}
 }
 

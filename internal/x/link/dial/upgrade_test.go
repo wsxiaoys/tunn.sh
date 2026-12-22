@@ -40,7 +40,8 @@ func TestAcceptUpgradePolicy(t *testing.T) {
 	}{
 		{"direct faster", "direct", 5 * time.Millisecond, true, rtt, true},
 		{"direct similar", "direct", 30 * time.Millisecond, true, rtt, true},
-		{"direct within net bonus gain", "direct-wan", 50 * time.Millisecond, true, rtt, true},
+		{"direct lan within net bonus gain", "direct", 50 * time.Millisecond, true, rtt, true},
+		{"direct-wan within net bonus gain", "direct-wan", 45 * time.Millisecond, true, rtt, true},
 		{"direct too slow for 40ms relay", "direct-wan", 100 * time.Millisecond, true, rtt, false},
 		{"direct-dramatically-slower", "direct", 200 * time.Millisecond, true, rtt, false},
 		{"direct-unknown-relay", "direct", 100 * time.Millisecond, false, 0, true},

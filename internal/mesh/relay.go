@@ -16,6 +16,7 @@ import (
 // node another edge holds), so a cross-edge pick ranks the same fields a local
 // one does. It is the directory's room-wide node view (see nodeDirectory.peers).
 type relayPeer struct {
+	Name       string // room node name (populated by PickRelays for exclude filtering)
 	Key        string
 	Kinds      []string
 	Candidates []link.Candidate
@@ -131,7 +132,7 @@ func publicCandidates(in []link.Candidate) []link.Candidate {
 //
 // It returns nil when the room cannot be read or holds no eligible relay, so a
 // caller can report "no peer relay available" after one round trip.
-func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerCands []link.Candidate, max int) []RelayPeer {
+func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerCands []link.Candidate, max int, exclude ...string) []RelayPeer {
 	if max <= 0 {
 		return nil
 	}
@@ -147,22 +148,23 @@ func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerC
 		aHasSrflx: hasSrflx(callerCands),
 	}
 	for i := range peers {
+		if nd, ok := room.NodeByKey(peers[i].Key); ok {
+			peers[i].Name = nd.Name
+		}
 		if peers[i].Key == targetKey {
 			an.bPublic = peers[i].PublicIP
 			an.bRegion = peers[i].Region
 			an.bAddrs = hostAddrs(peers[i].PublicIP, peers[i].Candidates)
 			an.bHasSrflx = hasSrflx(peers[i].Candidates)
-			break
 		}
 	}
-	picked := pickRelays(peers, callerKey, targetKey, an, max)
+	picked := pickRelays(peers, callerKey, targetKey, an, max, exclude...)
 	var out []RelayPeer
 	for _, p := range picked {
-		nd, ok := room.NodeByKey(p.Key)
-		if !ok {
+		if p.Name == "" {
 			continue // revoked while the pick ran
 		}
-		out = append(out, RelayPeer{Name: nd.Name, Key: p.Key, HostKey: p.HostKey, Candidates: p.Candidates})
+		out = append(out, RelayPeer{Name: p.Name, Key: p.Key, HostKey: p.HostKey, Candidates: p.Candidates})
 	}
 	return out
 }
@@ -193,16 +195,28 @@ func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerC
 // target's edge region, then one matching either, then the rest), then by
 // platform (linux/* before others), then by earlier Since (longer uptime). At
 // most max are returned.
-func pickRelays(peers []relayPeer, callerKey, targetKey string, an relayAnchors, max int) []relayPeer {
+func pickRelays(peers []relayPeer, callerKey, targetKey string, an relayAnchors, max int, exclude ...string) []relayPeer {
 	type ranked struct {
 		p     relayPeer
 		tier  int
 		score int
 		plat  int
 	}
+	var excluded map[string]bool
+	for _, name := range exclude {
+		if norm := strings.ToLower(strings.TrimSpace(name)); norm != "" {
+			if excluded == nil {
+				excluded = make(map[string]bool, len(exclude))
+			}
+			excluded[norm] = true
+		}
+	}
 	var rs []ranked
 	for _, p := range peers {
 		if p.Key == callerKey || p.Key == targetKey {
+			continue
+		}
+		if len(excluded) > 0 && p.Name != "" && excluded[strings.ToLower(strings.TrimSpace(p.Name))] {
 			continue
 		}
 		if !slices.Contains(p.Kinds, proto.StreamRelay) {

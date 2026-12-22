@@ -699,6 +699,10 @@ func (pc *pathController) canCarryoverTo(cand pathSnapshot, curRTT time.Duration
 }
 
 func (pc *pathController) canSwitchTo(cand pathSnapshot, curRTT time.Duration, haveCur bool, minDwell time.Duration, now time.Time) bool {
+	return pc.canSwitchToWithLoss(cand, curRTT, haveCur, 0, minDwell, now)
+}
+
+func (pc *pathController) canSwitchToWithLoss(cand pathSnapshot, curRTT time.Duration, haveCur bool, curLossRate float64, minDwell time.Duration, now time.Time) bool {
 	pc.mu.Lock()
 	curTier := pc.tier
 	curKind := pc.routeKind
@@ -720,9 +724,10 @@ func (pc *pathController) canSwitchTo(cand pathSnapshot, curRTT time.Duration, h
 		opts.Elapsed = now.Sub(changedAt)
 	}
 	return shouldSwitch(pathSnapshot{
-		Tier: curTier,
-		Kind: curKind,
-		RTT:  curRTT,
+		Tier:     curTier,
+		Kind:     curKind,
+		RTT:      curRTT,
+		LossRate: curLossRate,
 	}, cand, opts)
 }
 

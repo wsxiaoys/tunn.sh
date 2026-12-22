@@ -2654,7 +2654,7 @@ func testNatlabSlowRelayRejectedNoDowngrade(t *testing.T) {
 		upgradeWindow:   2 * time.Second,
 		upgradeCooldown: 500 * time.Millisecond,
 		upgradeBackoff:  []time.Duration{400 * time.Millisecond},
-		relayDelay:      130 * time.Millisecond,
+		relayDelay:      150 * time.Millisecond,
 	})
 
 	h.writeAndEcho("before-slow-relay\n", 10*time.Second)

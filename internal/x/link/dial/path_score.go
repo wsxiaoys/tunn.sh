@@ -5,10 +5,20 @@ import "time"
 const (
 	// Tier bonuses model path-tier preference as a bounded additive latency
 	// offset rather than an asymmetric multiplier, preventing slow direct links
-	// from displacing much faster relay/peer-relay paths.
+	// from displacing much faster relay/peer-relay paths. LAN ("direct") keeps
+	// a strong preference (-75ms), while WAN ("direct-wan") uses -30ms and
+	// peer-relay/amp uses -25ms so WAN competes fairly with peer-relay/amp (5ms
+	// gap) while equal-RTT sessions still offload off the central relay (0ms)
+	// past HysteresisMinGain (25ms), preserving strict reversibility.
 	tierBonusDirect    = -75 * time.Millisecond
-	tierBonusPeerRelay = -15 * time.Millisecond
+	tierBonusDirectWAN = -30 * time.Millisecond
+	tierBonusPeerRelay = -25 * time.Millisecond
 	tierBonusRelay     = 0
+
+	// DirectSoftLossRate is the live QUIC packet-loss ratio (3%) at or above
+	// which effectiveCost adds a proportional soft-loss penalty and upgradeLoop
+	// probes peer-relay/amp alternatives from a direct-wan path.
+	DirectSoftLossRate = 0.03
 
 	// lossDegradePenalty penalizes a path with confirmed packet-loss degradation
 	// so it loses cleanly to a healthy relay or peer-relay.
@@ -29,7 +39,7 @@ const (
 
 	// DirectHighRTTProbeThreshold is the steady-state RTT on a non-LAN direct
 	// path (direct-wan) at or above which background peer-relay probing runs.
-	DirectHighRTTProbeThreshold = 200 * time.Millisecond
+	DirectHighRTTProbeThreshold = 100 * time.Millisecond
 )
 
 // ShouldSwitchPath reports whether a healthy session on curKind/curRTT should
@@ -77,9 +87,12 @@ func (p pathSnapshot) isLossDegraded() bool {
 	return p.LossRate >= DirectDegradeLossRate && p.RTT >= DirectDegradeLossMinRTT
 }
 
-func tierBonus(t pathTier) time.Duration {
-	switch t {
+func tierBonus(p pathSnapshot) time.Duration {
+	switch p.resolvedTier() {
 	case pathDirect:
+		if p.Kind == "direct-wan" {
+			return tierBonusDirectWAN
+		}
 		return tierBonusDirect
 	case pathPeerRelay:
 		return tierBonusPeerRelay
@@ -91,9 +104,11 @@ func tierBonus(t pathTier) time.Duration {
 // effectiveCost computes a path's single comparable latency-equivalent cost.
 // Lower is better.
 func effectiveCost(p pathSnapshot) time.Duration {
-	c := p.RTT + tierBonus(p.resolvedTier())
+	c := p.RTT + tierBonus(p)
 	if p.isLossDegraded() {
 		c += lossDegradePenalty
+	} else if p.LossRate >= DirectSoftLossRate {
+		c += min(time.Duration(p.LossRate*float64(time.Second)), lossDegradePenalty)
 	}
 	return c
 }

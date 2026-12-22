@@ -1081,3 +1081,108 @@ func TestRelayExitAmpOnly(t *testing.T) {
 		}
 	})
 }
+
+func TestRelayExcludePromotesThirdInRoomAndForwardsToAmp(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu      sync.Mutex
+		gotReqs []ampRequest
+		gotRaw  []map[string]any
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var parsed ampRequest
+		_ = json.Unmarshal(body, &parsed)
+		var raw map[string]any
+		_ = json.Unmarshal(body, &raw)
+		mu.Lock()
+		gotReqs = append(gotReqs, parsed)
+		gotRaw = append(gotRaw, raw)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if len(parsed.Exclude) > 0 {
+			// Return empty with cache_ttl_sec to verify excluded calls do not poison ampNegCache.
+			_, _ = io.WriteString(w, `{"relays":[],"cache_ttl_sec":60}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"relays":[{"name":"amp-relay-1","host":"203.0.113.50","port":41641}]}`)
+	}))
+	t.Cleanup(upstream.Close)
+
+	f, _ := newAmpRelayFixture(t, map[string]string{"amp": upstream.URL}, "", capRelayHello(40001), true)
+
+	// Add two more in-room relays (total 3 in-room relays: inroom-relay, inroom-2, inroom-3).
+	for i, name := range []string{"inroom-2", "inroom-3"} {
+		k := testKey(t)
+		if _, err := f.s.Mesh.AddNode(f.roomID, k, name); err != nil {
+			t.Fatal(err)
+		}
+		sess, _ := connectNodeTunnel(t, f.s, k, capRelayHello(40010+i))
+		serveRelayNode(sess, nil)
+	}
+	waitFor(t, "4 nodes online", func() bool { return len(f.s.Mesh.Online(f.roomID)) == 4 })
+
+	// 1. Baseline call with no Exclude returns 2 in-room + 1 amp, and omits "exclude" in JSON.
+	baseResp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+	if err != nil {
+		t.Fatalf("baseline relaySignal: %v", err)
+	}
+	if !baseResp.OK {
+		t.Fatalf("baseline RelayResp = %+v, want OK", baseResp)
+	}
+	var baseInRoom []string
+	for _, off := range baseResp.Relays {
+		if !off.Amp {
+			baseInRoom = append(baseInRoom, off.Name)
+		}
+	}
+	if len(baseInRoom) != 2 {
+		t.Fatalf("baseline in-room relays = %v, want 2", baseInRoom)
+	}
+
+	// 2. Call excluding both baseline in-room relays + amp-relay-1 promotes the 3rd in-room relay
+	// and forwards Exclude to POST /v1/amp.
+	exReq := capCallerReq()
+	exReq.Exclude = []string{" " + baseInRoom[0] + " ", baseInRoom[1], "amp-relay-1"}
+	exResp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, exReq)
+	if err != nil {
+		t.Fatalf("excluded relaySignal: %v", err)
+	}
+	if !exResp.OK || len(exResp.Relays) != 1 || exResp.Relays[0].Amp {
+		t.Fatalf("excluded RelayResp = %+v, want 1 promoted in-room relay", exResp)
+	}
+	promoted := exResp.Relays[0].Name
+	if promoted == baseInRoom[0] || promoted == baseInRoom[1] {
+		t.Fatalf("promoted relay %q was in excluded set %v", promoted, baseInRoom)
+	}
+
+	// 3. Follow-up call with empty Exclude still queries amp upstream (not poisoned by step 2's empty+ttl).
+	afterResp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+	if err != nil {
+		t.Fatalf("after relaySignal: %v", err)
+	}
+	hasAmp := false
+	for _, off := range afterResp.Relays {
+		if off.Amp && off.Name == "amp-relay-1" {
+			hasAmp = true
+		}
+	}
+	if !hasAmp {
+		t.Fatalf("after RelayResp = %+v, want amp-relay-1 (negative cache must not be poisoned by Exclude)", afterResp)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotReqs) != 3 {
+		t.Fatalf("amp upstream requests = %d, want 3", len(gotReqs))
+	}
+	if _, hasExclude := gotRaw[0]["exclude"]; hasExclude {
+		t.Fatalf("baseline amp request unexpectedly included exclude key: %+v", gotRaw[0])
+	}
+	wantEx := []string{baseInRoom[0], baseInRoom[1], "amp-relay-1"}
+	if !reflect.DeepEqual(gotReqs[1].Exclude, wantEx) {
+		t.Fatalf("forwarded ampRequest.Exclude = %v, want %v", gotReqs[1].Exclude, wantEx)
+	}
+}
