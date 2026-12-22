@@ -168,8 +168,12 @@ func runReplaceHelper() error {
 	if !bytes.Equal(got, want) {
 		return fmt.Errorf("dst mismatch: got %q, want %q", got, want)
 	}
-	if _, err := os.Stat(dst + ".old"); err != nil {
-		return fmt.Errorf("expected .old backup while locked: %w", err)
+	bak := dst + ".old." + strconv.Itoa(os.Getpid())
+	if _, err := os.Stat(bak); err != nil {
+		return fmt.Errorf("expected %s backup while locked: %w", bak, err)
+	}
+	if _, err := os.Stat(dst + ".old"); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("unexpected fixed .old backup after replace: %v", err)
 	}
 	return nil
 }
@@ -909,7 +913,7 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 		})
 	})
 
-	// 6. Self-upgrade binary swap (.old rename) strictly under tunn_lowpriv.
+	// 6. Self-upgrade binary swap (.old.<pid> rename) strictly under tunn_lowpriv.
 	t.Run("SelfUpgradeBinarySwapLowPriv", func(t *testing.T) {
 		selfExe, err := os.Executable()
 		if err != nil {
