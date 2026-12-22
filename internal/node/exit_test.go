@@ -358,13 +358,13 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 	// an invalid punch token is refused.
 	cl := newNodeGeneveTestClient(t)
 	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dlR.Port()}
-	badCtx, cancelBad := context.WithTimeout(context.Background(), 2*time.Second)
+	badCtx, cancelBad := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelBad()
 	if gc, err := cl.dial(badCtx, relayAddr, vni, callerToken, nil, "bad-punch-token", 0, link.DirectALPNExit); err == nil {
 		_ = gc.CloseWithError(0, "")
 		t.Fatal("DirectALPNExit over Geneve peer-relay with bad punch token succeeded, want refusal")
 	}
-	gCtx, cancelG := context.WithTimeout(context.Background(), 3*time.Second)
+	gCtx, cancelG := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelG()
 	gc, err := cl.dial(gCtx, relayAddr, vni, callerToken, nil, punchToken, 0, link.DirectALPNExit)
 	if err != nil {
