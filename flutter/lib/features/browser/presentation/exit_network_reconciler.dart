@@ -164,8 +164,6 @@ NetworkReconcileAction planNextNetworkAction({
   required bool hasSystemVpn,
   required bool hasSocksProxy,
   required bool isSocksRunning,
-  bool forceVpnExit = false,
-  bool forceSocksExit = false,
 }) {
   if (intent.vpnEnabled && hasSystemVpn) {
     if (!observed.vpnProfileInstalled) {
@@ -177,7 +175,7 @@ NetworkReconcileAction planNextNetworkAction({
         clearSocksExit: hasSocksProxy && isSocksRunning,
       );
     }
-    if (forceVpnExit || !sameExitNode(intent.exitNode, observed.vpnActiveExit)) {
+    if (!sameExitNode(intent.exitNode, observed.vpnActiveExit)) {
       return SetVpnExitAction(intent.exitNode ?? '');
     }
     if (observed.vpnRoutePolicy != intent.exitRoute) {
@@ -202,7 +200,7 @@ NetworkReconcileAction planNextNetworkAction({
     if (!isSocksRunning) {
       return const EnsureSocksProxyAction();
     }
-    if (forceSocksExit || !sameExitNode(desiredExit, observed.socksActiveExit)) {
+    if (!sameExitNode(desiredExit, observed.socksActiveExit)) {
       return SetSocksExitAction(desiredExit);
     }
     return const NetworkNoopAction();
