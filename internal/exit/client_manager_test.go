@@ -939,14 +939,11 @@ func TestClientPeerRelayUpgradesToFasterDirectAndDoesNotOscillate(t *testing.T) 
 		t.Fatalf("Select = (%q, %v), want (peer-relay, nil)", st, err)
 	}
 
-	eventually(t, 2*time.Second, "upgrade to direct-wan after backoff", func() bool {
-		return c.Status() == StatusDirectWAN
+	eventually(t, 2*time.Second, "upgrade to direct-wan after backoff and close old relaySess", func() bool {
+		return c.Status() == StatusDirectWAN && relaySess.closed.Load() == 1
 	})
 	if directAttempts.Load() < 2 {
 		t.Fatalf("directAttempts = %d, want >= 2 (backoff retry)", directAttempts.Load())
-	}
-	if relaySess.closed.Load() != 1 {
-		t.Fatalf("old relaySess.closed = %d, want 1", relaySess.closed.Load())
 	}
 
 	// Ensure no oscillation back to peer-relay.
@@ -1246,7 +1243,7 @@ func TestClientOnStatusChangeNoFireOnReapCloseOrStale(t *testing.T) {
 
 	// Stale-gen swapSession must not fire.
 	staleSess := &fakeExitSession{node: "stale-swap"}
-	c.swapSession(0, nil, staleSess, StatusPeerRelay, netip.Addr{}, 50*time.Millisecond, 200*time.Millisecond)
+	c.swapSession(0, nil, staleSess, StatusPeerRelay, "", netip.Addr{}, 50*time.Millisecond, 200*time.Millisecond)
 	if staleSess.closed.Load() != 1 {
 		t.Fatalf("stale swap session not closed")
 	}
@@ -1459,12 +1456,9 @@ func TestClientDirectWANLowInitialRTTClimbsAndTriggersPeerRelayProbe(t *testing.
 		PacketsSent: 20,
 	})
 
-	eventually(t, 2*time.Second, "switch to peer-relay after direct-wan RTT climb", func() bool {
-		return c.Status() == StatusPeerRelay
+	eventually(t, 2*time.Second, "switch to peer-relay after direct-wan RTT climb and close old directSess", func() bool {
+		return c.Status() == StatusPeerRelay && directSess.closed.Load() == 1
 	})
-	if directSess.closed.Load() != 1 {
-		t.Fatalf("old directSess.closed = %d, want 1", directSess.closed.Load())
-	}
 }
 
 func TestClientDirectWANSoftLossTriggersPeerRelayProbe(t *testing.T) {
@@ -1761,5 +1755,130 @@ func TestClientHealthyPeerRelayLateralSwitchExcludesActiveRelay(t *testing.T) {
 	mu.Unlock()
 	if len(gotExcl) != 1 || gotExcl[0] != "amp-slow" {
 		t.Fatalf("lateral PeerRelayDial excluded = %v, want [amp-slow]", gotExcl)
+	}
+}
+
+func TestEvictActiveSessionDoesNotStealRetiringRefcount(t *testing.T) {
+	oldSess := &fakeExitSession{node: "old"}
+	newSess := &fakeExitSession{node: "new"}
+
+	c := NewClient(ClientConfig{
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{Session: oldSess, PathKind: "direct-wan", RTT: 100 * time.Millisecond}, nil
+		},
+	})
+	defer c.Close()
+
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-ref"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	// Hold an active TCP stream on oldSess so swapSession puts it in c.retiring with active=1.
+	conn, err := c.DialTCP(context.Background(), "example.com", 443)
+	if err != nil {
+		t.Fatalf("DialTCP: %v", err)
+	}
+
+	c.mu.Lock()
+	oldMS := c.sess
+	oldGen := c.gen
+	c.mu.Unlock()
+
+	c.swapSession(oldGen, oldMS, newSess, StatusPeerRelay, "amp-1", netip.MustParseAddr("203.0.113.10"), 50*time.Millisecond, 100*time.Millisecond)
+
+	// Calling evictActiveSession for the superseded/retiring oldMS must be a no-op:
+	// it must NOT decrement oldMS.active or close oldSess while the stream is open.
+	if evicted := c.evictActiveSession(oldGen, oldMS, errSessionClosed); evicted {
+		t.Fatal("evictActiveSession returned true for retiring session, want false")
+	}
+	if oldSess.closed.Load() != 0 {
+		t.Fatalf("oldSess closed prematurely while stream active: %d", oldSess.closed.Load())
+	}
+	c.mu.Lock()
+	gotActive := oldMS.active
+	_, stillRetiring := c.retiring[oldMS]
+	c.mu.Unlock()
+	if gotActive != 1 || !stillRetiring {
+		t.Fatalf("retiring state mutated: active=%d retiring=%v, want active=1 retiring=true", gotActive, stillRetiring)
+	}
+
+	// Closing the stream releases the last refcount and closes oldSess cleanly.
+	_ = conn.Close()
+	if oldSess.closed.Load() != 1 {
+		t.Fatalf("oldSess.closed after stream close = %d, want 1", oldSess.closed.Load())
+	}
+}
+
+func TestClientPeerRelayPersistentDegradationRespectsBackoff(t *testing.T) {
+	relay1 := newFakeStatsExitSession("amp-1", SessionStats{
+		SmoothedRTT: 60 * time.Millisecond,
+		PacketsSent: 100,
+		PacketsLost: 0,
+	})
+
+	var prProbes atomic.Int32
+	c := NewClient(ClientConfig{
+		ProbeDelay:          500 * time.Millisecond,
+		HealthCheckInterval: 10 * time.Millisecond,
+		ProbeBackoff:        []time.Duration{250 * time.Millisecond},
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{
+				Session:   relay1,
+				PathKind:  "peer-relay",
+				RelayName: "amp-1",
+				RTT:       60 * time.Millisecond,
+			}, nil
+		},
+		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			prProbes.Add(1)
+			return DialResult{}, errors.New("no alternate amp relay")
+		},
+	})
+	defer c.Close()
+
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-pr-backoff"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	eventually(t, 2*time.Second, "initial stats anchor", func() bool {
+		return relay1.statsCalls.Load() >= 1
+	})
+
+	// Feed continuous severe-loss windows (50% loss every 10ms) for ~100ms.
+	// Without backoff gating, this would trigger recovery probes every ~20ms (4-5 probes).
+	// With 250ms ProbeBackoff, only 1 degraded recovery probe should fire during this window.
+	sent := uint64(100)
+	lost := uint64(0)
+	stopFeed := make(chan struct{})
+	feedDone := make(chan struct{})
+	go func() {
+		defer close(feedDone)
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopFeed:
+				return
+			case <-ticker.C:
+				sent += 20
+				lost += 10
+				relay1.setStats(SessionStats{
+					SmoothedRTT: 65 * time.Millisecond,
+					PacketsSent: sent,
+					PacketsLost: lost,
+				})
+			}
+		}
+	}()
+
+	eventually(t, 2*time.Second, "first degraded recovery probe", func() bool {
+		return prProbes.Load() >= 1
+	})
+	// During the 250ms backoff window, persistent severe-loss ticks must NOT spam probes.
+	time.Sleep(100 * time.Millisecond)
+	close(stopFeed)
+	<-feedDone
+
+	if got := prProbes.Load(); got != 1 {
+		t.Fatalf("prProbes during 250ms backoff = %d, want 1", got)
 	}
 }

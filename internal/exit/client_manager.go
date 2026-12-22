@@ -976,14 +976,14 @@ func newSessionStatsTracker(initialRTT time.Duration) *sessionStatsTracker {
 	return t
 }
 
-func (t *sessionStatsTracker) sample(sess ExitSession) (curRTT time.Duration, lossRate float64, degradedTrigger bool) {
+func (t *sessionStatsTracker) sample(sess ExitSession) (curRTT time.Duration, lossRate float64, degradedTrigger bool, healthyWindow bool) {
 	sp, ok := sess.(sessionStatsProvider)
 	if !ok {
-		return t.initialRTT, 0, false
+		return t.initialRTT, 0, false, false
 	}
 	st, ok := sp.Stats()
 	if !ok {
-		return t.initialRTT, 0, false
+		return t.initialRTT, 0, false, false
 	}
 	liveRTT := max(st.SmoothedRTT, st.LatestRTT)
 	if liveRTT <= 0 {
@@ -1004,17 +1004,17 @@ func (t *sessionStatsTracker) sample(sess ExitSession) (curRTT time.Duration, lo
 		if t.baselineRTT <= 0 && curRTT > 0 && curRTT < pathDirectHardRTT {
 			t.baselineRTT = curRTT
 		}
-		return curRTT, 0, false
+		return curRTT, 0, false, false
 	}
 	if st.PacketsSent < t.prevSent {
 		t.prevSent = st.PacketsSent
 		t.prevLost = st.PacketsLost
 		t.lastLossRate = 0
-		return curRTT, 0, false
+		return curRTT, 0, false, false
 	}
 	deltaSent := st.PacketsSent - t.prevSent
 	if deltaSent < DefaultDegradeMinPackets {
-		return curRTT, t.lastLossRate, false
+		return curRTT, t.lastLossRate, false, false
 	}
 	var deltaLost uint64
 	if st.PacketsLost > t.prevLost {
@@ -1039,10 +1039,10 @@ func (t *sessionStatsTracker) sample(sess ExitSession) (curRTT time.Duration, lo
 		if curRTT > 0 && (t.baselineRTT == 0 || curRTT < t.baselineRTT) {
 			t.baselineRTT = curRTT
 		}
-		return curRTT, lossRate, false
+		return curRTT, lossRate, false, true
 	}
 	t.suspectWindows++
-	return curRTT, lossRate, t.suspectWindows >= DefaultDegradeConfirmWindows
+	return curRTT, lossRate, t.suspectWindows >= DefaultDegradeConfirmWindows, false
 }
 
 func sessionClosedChan(sess ExitSession) <-chan struct{} {
@@ -1116,19 +1116,21 @@ func (c *Client) sessionMonitorLoop(
 		case <-ctx.Done():
 			return
 		case <-closedCh:
-			c.evictSession(myGen, curMS, errSessionClosed)
+			c.evictActiveSession(myGen, curMS, errSessionClosed)
 			return
 		}
 	}
 
 	stats := newSessionStatsTracker(initialRTT)
-	curRTT, curLoss, _ := stats.sample(curMS.sess)
+	curRTT, curLoss, _, _ := stats.sample(curMS.sess)
 
 	now := c.now()
 	var (
-		nextHealthAt time.Time
-		nextProbeAt  time.Time
-		probeAttempt int
+		nextHealthAt       time.Time
+		nextProbeAt        time.Time
+		nextDegradeProbeAt time.Time
+		probeAttempt       int
+		degradeAttempt     int
 	)
 	if hasStats {
 		nextHealthAt = now.Add(c.healthCheckInterval)
@@ -1186,7 +1188,7 @@ func (c *Client) sessionMonitorLoop(
 		}
 		// Refresh live metrics right before the switch gate if stats are available.
 		if hasStats {
-			liveRTT, liveLoss, _ := stats.sample(curMS.sess)
+			liveRTT, liveLoss, _, _ := stats.sample(curMS.sess)
 			if liveRTT > 0 {
 				curSnap.RTT = liveRTT
 			}
@@ -1226,7 +1228,7 @@ func (c *Client) sessionMonitorLoop(
 			case <-ctx.Done():
 				return
 			case <-closedCh:
-				c.evictSession(myGen, curMS, errSessionClosed)
+				c.evictActiveSession(myGen, curMS, errSessionClosed)
 				return
 			}
 		}
@@ -1242,7 +1244,7 @@ func (c *Client) sessionMonitorLoop(
 			return
 		case <-closedCh:
 			timer.Stop()
-			c.evictSession(myGen, curMS, errSessionClosed)
+			c.evictActiveSession(myGen, curMS, errSessionClosed)
 			return
 		case <-timer.C:
 		}
@@ -1255,9 +1257,17 @@ func (c *Client) sessionMonitorLoop(
 		probeDue := !nextProbeAt.IsZero() && !now.Before(nextProbeAt)
 
 		if healthDue {
-			var degradedTrigger bool
-			curRTT, curLoss, degradedTrigger = stats.sample(curMS.sess)
+			var (
+				degradedTrigger bool
+				healthyWindow   bool
+			)
+			curRTT, curLoss, degradedTrigger, healthyWindow = stats.sample(curMS.sess)
 			nextHealthAt = now.Add(c.healthCheckInterval)
+
+			if healthyWindow {
+				degradeAttempt = 0
+				nextDegradeProbeAt = time.Time{}
+			}
 
 			if curStatus == StatusDirectWAN && c.peerRelayDialFn != nil {
 				if curRTT >= c.peerRelayRTTThreshold || curLoss >= DefaultSoftLossRate {
@@ -1277,6 +1287,9 @@ func (c *Client) sessionMonitorLoop(
 				if curRelayName != "" {
 					c.markRelayDegraded(node, curRelayName)
 				}
+				if !nextDegradeProbeAt.IsZero() && now.Before(nextDegradeProbeAt) {
+					continue
+				}
 				c.logf("exit: peer-relay degraded node=%s relay=%s rtt=%s loss=%.0f%%",
 					node.Name, curRelayName, curRTT.Round(time.Millisecond), curLoss*100)
 
@@ -1288,7 +1301,7 @@ func (c *Client) sessionMonitorLoop(
 				}
 				opts := makeSwitchOpts(now, true)
 				if c.directDialFn == nil && c.peerRelayDialFn == nil {
-					c.evictSession(myGen, curMS, errPeerRelayDegraded)
+					c.evictActiveSession(myGen, curMS, errPeerRelayDegraded)
 					return
 				}
 				if tryProbeCandidate(c.directDialFn, false, nil, degradedCur, opts) {
@@ -1304,8 +1317,10 @@ func (c *Client) sessionMonitorLoop(
 				if ctx.Err() != nil {
 					return
 				}
-				probeAttempt++
-				nextProbeAt = c.now().Add(c.probeBackoffFor(probeAttempt - 1))
+				degradeAttempt++
+				backoff := c.probeBackoffFor(degradeAttempt - 1)
+				nextDegradeProbeAt = c.now().Add(backoff)
+				nextProbeAt = nextDegradeProbeAt
 				continue
 			}
 		}
@@ -1315,7 +1330,7 @@ func (c *Client) sessionMonitorLoop(
 		}
 
 		if hasStats && !healthDue {
-			curRTT, curLoss, _ = stats.sample(curMS.sess)
+			curRTT, curLoss, _, _ = stats.sample(curMS.sess)
 		}
 		curSnap := pathSnapshot{
 			Status:   curStatus,
@@ -1669,6 +1684,41 @@ func (c *Client) releaseStreamLocked(ms *managedSession, touch bool) {
 	if toClose != nil {
 		_ = toClose.Close()
 	}
+}
+
+// evictActiveSession evicts ms only if it is still the active session for gen.
+// Unlike evictSession (used by stream holders on DialTCP/OpenUDP failure), it
+// never decrements ms.active or touches c.retiring when ms has already been
+// superseded, so background monitors cannot steal a live stream's refcount.
+func (c *Client) evictActiveSession(gen uint64, ms *managedSession, err error) bool {
+	if c == nil || ms == nil {
+		return false
+	}
+	var (
+		oldSess  ExitSession
+		nodeName string
+	)
+	c.mu.Lock()
+	if !c.closed && c.gen == gen && c.sess == ms {
+		c.gen++
+		c.cancelProbeLocked()
+		nodeName = c.node.Name
+		oldSess = ms.sess
+		c.sess = nil
+		c.relayName = ""
+		c.switchedAt = time.Time{}
+		c.status = StatusIdle
+		c.lastErr = err
+	}
+	c.mu.Unlock()
+
+	if oldSess != nil {
+		c.logf("exit: session evicted node=%s err=%v", nodeName, err)
+		_ = oldSess.Close()
+		c.drainNotify()
+		return true
+	}
+	return false
 }
 
 func (c *Client) evictSession(gen uint64, ms *managedSession, err error) {
