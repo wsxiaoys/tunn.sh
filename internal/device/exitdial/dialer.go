@@ -47,8 +47,9 @@ type DialerConfig struct {
 // Dialer implements NodeDialer, RawNodeDialer (for direct port-22 sshd
 // connections), and exit.DialFunc (for DirectALPNExit QUIC sessions).
 type Dialer struct {
-	cfg      DialerConfig
-	degraded *DegradedIPTracker
+	cfg            DialerConfig
+	degraded       *DegradedIPTracker
+	degradedRelays *DegradedRelayTracker
 }
 
 var _ RawNodeDialer = (*Dialer)(nil)
@@ -59,9 +60,39 @@ func NewDialer(cfg DialerConfig) *Dialer {
 		cfg.User = "tunn"
 	}
 	return &Dialer{
-		cfg:      cfg,
-		degraded: NewDegradedIPTracker(0),
+		cfg:            cfg,
+		degraded:       NewDegradedIPTracker(0),
+		degradedRelays: NewDegradedRelayTracker(0),
 	}
+}
+
+// ClearDegraded clears all tracked degraded direct IPs and peer relays (for
+// example on network roam or transport reset).
+func (d *Dialer) ClearDegraded() {
+	if d == nil {
+		return
+	}
+	d.degraded.Clear()
+	d.degradedRelays.Clear()
+}
+
+// MarkPeerRelayDegraded marks relayName as degraded for node so subsequent
+// exit dials and lateral probes exclude it until TTL elapses or ClearDegraded.
+func (d *Dialer) MarkPeerRelayDegraded(node exit.ExitNode, relayName string) {
+	if d == nil {
+		return
+	}
+	d.degradedRelays.Mark(node.Name, relayName)
+}
+
+func mergeRelayExcludes(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(a)+len(b))
+	out = append(out, a...)
+	out = append(out, b...)
+	return out
 }
 
 func (d *Dialer) nodeDialTimeout() time.Duration {
@@ -250,10 +281,14 @@ func (d *Dialer) dialExit(ctx context.Context, node exit.ExitNode, directOnly, p
 			dcfg := d.buildDialConfig(ctx, target)
 			if peerRelayOnly {
 				dcfg.PeerRelayOnly = true
+				dcfg.ExcludePeerRelays = mergeRelayExcludes(d.degradedRelays.Excluded(target), exit.ExcludePeerRelaysFromContext(ctx))
 			} else {
 				dcfg.DirectOnly = directOnly
 				if d.degraded != nil {
-					dcfg.SkipDirectIP = d.degraded.SkippedIP(target)
+					dcfg.SkipDirectIPs = d.degraded.SkippedIPs(target)
+				}
+				if !directOnly {
+					dcfg.ExcludePeerRelays = mergeRelayExcludes(d.degradedRelays.Excluded(target), exit.ExcludePeerRelaysFromContext(ctx))
 				}
 			}
 			return dcfg

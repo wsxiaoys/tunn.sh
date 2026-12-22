@@ -576,13 +576,14 @@ func (c *Client) RelayPool() *relayssh.RelayPool {
 	return c.pool
 }
 
-// NotifyNetworkChange resets the scoped relay pool, node dial pool, and any
-// active proxy exit sessions so subsequent dials recover cleanly after a
-// network switch or resume.
+// NotifyNetworkChange resets the scoped relay pool, node dial pool, active
+// proxy exit sessions, and degraded exit IP / peer-relay tracking so
+// subsequent dials recover cleanly after a network switch or resume.
 func (c *Client) NotifyNetworkChange() {
 	c.pool.Reset()
 	c.mu.RLock()
 	np := c.nodePool
+	d := c.dialer
 	proxies := make([]*Proxy, 0, len(c.proxies))
 	for p := range c.proxies {
 		proxies = append(proxies, p)
@@ -591,8 +592,33 @@ func (c *Client) NotifyNetworkChange() {
 	if np != nil {
 		np.Reset()
 	}
+	if d != nil {
+		d.ClearDegraded()
+	}
 	for _, p := range proxies {
 		p.resetExit()
+	}
+}
+
+// ClearExitDegraded clears tracked degraded direct IPs and peer relays on the
+// client's exit dialer.
+func (c *Client) ClearExitDegraded() {
+	c.mu.RLock()
+	d := c.dialer
+	c.mu.RUnlock()
+	if d != nil {
+		d.ClearDegraded()
+	}
+}
+
+// MarkPeerRelayDegraded marks relayName as degraded for node on the client's
+// exit dialer.
+func (c *Client) MarkPeerRelayDegraded(node exit.ExitNode, relayName string) {
+	c.mu.RLock()
+	d := c.dialer
+	c.mu.RUnlock()
+	if d != nil {
+		d.MarkPeerRelayDegraded(node, relayName)
 	}
 }
 

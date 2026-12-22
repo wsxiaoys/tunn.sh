@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1051,30 +1052,121 @@ func TestDialExitQUICSkipDirectIPFallsBackToPeerRelay(t *testing.T) {
 		HeadStart:       20 * time.Millisecond,
 		WanWindow:       20 * time.Millisecond,
 		PeerRelayWindow: 3 * time.Second,
-		SkipDirectIP:    netip.MustParseAddr("::ffff:127.0.0.1"),
+		SkipDirectIPs:   []netip.Addr{netip.MustParseAddr("::ffff:127.0.0.1"), netip.MustParseAddr("2001:db8::1")},
 		RelayTransport:  rt,
 		learnPeer: func(context.Context) (peer, error) {
 			return peer{
 				hostPub: targetPub,
 				token:   tok,
 				wan:     true,
-				cands:   []link.Candidate{{Type: "srflx", Host: directAddr.IP.String(), Port: directAddr.Port}},
+				cands: []link.Candidate{
+					{Type: "srflx", Host: directAddr.IP.String(), Port: directAddr.Port},
+					{Type: "host", Host: "2001:db8::1", Port: directAddr.Port},
+				},
 			}, nil
 		},
 	})
 	if err != nil {
-		t.Fatalf("DialExitQUIC(SkipDirectIP): %v", err)
+		t.Fatalf("DialExitQUIC(SkipDirectIPs): %v", err)
 	}
 	defer ec.Close()
 
 	if ec.PathKind != "peer-relay" {
 		t.Errorf("PathKind = %q, want peer-relay", ec.PathKind)
 	}
+	if ec.RelayName != "ext-relay-skip-ip" {
+		t.Errorf("RelayName = %q, want ext-relay-skip-ip", ec.RelayName)
+	}
 	if got := directRx.Load(); got != 0 {
 		t.Errorf("skipped direct candidate received %d packets, want 0", got)
 	}
 	if rxPackets.Load() == 0 {
 		t.Error("expected packets to reach external relay, got 0")
+	}
+}
+
+func TestDialExitQUICExcludePeerRelaysSendsRelayReqExcludeAndSkipsOffer(t *testing.T) {
+	t.Parallel()
+	const tok = "exit-exclude-pr-tok"
+	targetKey := testHostKey(t)
+	targetPub := targetKey.Public().(ed25519.PublicKey)
+
+	const punchTok = "exit-exclude-pr-punch-tok"
+	badRelayAddr, badRelayRx := startCountingUDPListener(t)
+	goodRelayPort, goodRelayRx := startFakeExitGeneveRelay(t, targetKey, punchTok)
+
+	var (
+		mu      sync.Mutex
+		gotExcl []string
+	)
+	rt := newNoRelayTransport()
+	rt.RelayFn = func(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
+		if !req.Exit {
+			t.Errorf("RelayReq.Exit = false, want true")
+		}
+		mu.Lock()
+		gotExcl = append([]string(nil), req.Exclude...)
+		mu.Unlock()
+		return link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{
+				{
+					Name:          "amp-bad-1",
+					VNI:           401,
+					Token:         "bind-bad",
+					TargetHostKey: authKeyLine(t, targetKey),
+					PunchToken:    punchTok,
+					Amp:           true,
+					Candidates:    []link.Candidate{{Type: "host", Host: badRelayAddr.IP.String(), Port: badRelayAddr.Port}},
+				},
+				{
+					Name:          "amp-good-2",
+					VNI:           402,
+					Token:         "bind-good",
+					TargetHostKey: authKeyLine(t, targetKey),
+					PunchToken:    punchTok,
+					Amp:           true,
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: goodRelayPort}},
+				},
+			},
+		}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ec, err := DialExitQUIC(ctx, Config{
+		Target:            "exit-node.tunn",
+		StunPrimary:       "off",
+		PeerRelayOnly:     true,
+		ExcludePeerRelays: []string{" amp-bad-1 ", "amp-old-0"},
+		RelayTransport:    rt,
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{hostPub: targetPub, token: tok}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialExitQUIC(ExcludePeerRelays): %v", err)
+	}
+	defer ec.Close()
+
+	if ec.PathKind != "peer-relay" {
+		t.Errorf("PathKind = %q, want peer-relay", ec.PathKind)
+	}
+	if ec.RelayName != "amp-good-2" {
+		t.Errorf("RelayName = %q, want amp-good-2", ec.RelayName)
+	}
+	mu.Lock()
+	exclStr := strings.Join(gotExcl, ",")
+	mu.Unlock()
+	if exclStr != "amp-bad-1,amp-old-0" {
+		t.Errorf("RelayReq.Exclude = %q, want %q", exclStr, "amp-bad-1,amp-old-0")
+	}
+	if got := badRelayRx.Load(); got != 0 {
+		t.Errorf("excluded amp relay received %d packets, want 0", got)
+	}
+	if goodRelayRx.Load() == 0 {
+		t.Error("expected packets to reach amp-good-2, got 0")
 	}
 }
 

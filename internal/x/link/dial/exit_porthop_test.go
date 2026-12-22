@@ -27,22 +27,22 @@ func TestExitDegradeTracker(t *testing.T) {
 			t.Fatalf("idle mutated tracker: baseline=%v suspectWindows=%d", tr.baselineRTT, tr.suspectWindows)
 		}
 
-		// Low traffic: 10 packets sent with 100% loss (< 20 minPackets) -> skipped,
+		// Low traffic: 4 packets sent with 100% loss (< 8 minPackets) -> skipped,
 		// counters not advanced so packets accumulate.
 		ev = tr.observe(quic.ConnectionStats{
-			PacketsSent: 110,
-			PacketsLost: 10,
+			PacketsSent: 104,
+			PacketsLost: 4,
 			SmoothedRTT: 300 * time.Millisecond,
 		})
 		if ev.evaluated || ev.suspect || ev.trigger {
 			t.Fatalf("low traffic window = %+v, want not evaluated", ev)
 		}
 
-		// Next 10 packets arrive (total delta = 20, 10 lost = 50% severe loss) ->
+		// Next 4 packets arrive (total delta = 8, 4 lost = 50% severe loss) ->
 		// evaluated as 1st suspect window (not triggered yet).
 		ev = tr.observe(quic.ConnectionStats{
-			PacketsSent: 120,
-			PacketsLost: 10,
+			PacketsSent: 108,
+			PacketsLost: 4,
 			SmoothedRTT: 40 * time.Millisecond,
 		})
 		if !ev.evaluated || !ev.suspect || ev.trigger {
@@ -54,8 +54,8 @@ func TestExitDegradeTracker(t *testing.T) {
 
 		// Idle tick while suspectWindows==1 must NOT reset or trigger.
 		ev = tr.observe(quic.ConnectionStats{
-			PacketsSent: 120,
-			PacketsLost: 10,
+			PacketsSent: 108,
+			PacketsLost: 4,
 			SmoothedRTT: 40 * time.Millisecond,
 		})
 		if ev.evaluated || ev.trigger {
@@ -113,10 +113,10 @@ func TestExitDegradeTracker(t *testing.T) {
 		var tr exitDegradeTracker
 		tr.anchor(quic.ConnectionStats{}, 20*time.Millisecond)
 
-		// 7/20 = 0.35 (exact boundary).
+		// 6/20 = 0.30 (exact DirectDegradeSevereLossRate boundary).
 		ev1 := tr.observe(quic.ConnectionStats{
 			PacketsSent: 20,
-			PacketsLost: 7,
+			PacketsLost: 6,
 			SmoothedRTT: 25 * time.Millisecond,
 		})
 		if !ev1.suspect || ev1.trigger {
@@ -124,7 +124,7 @@ func TestExitDegradeTracker(t *testing.T) {
 		}
 		ev2 := tr.observe(quic.ConnectionStats{
 			PacketsSent: 40,
-			PacketsLost: 14,
+			PacketsLost: 12,
 			SmoothedRTT: 25 * time.Millisecond,
 		})
 		if !ev2.suspect || !ev2.trigger {
@@ -132,95 +132,94 @@ func TestExitDegradeTracker(t *testing.T) {
 		}
 	})
 
-	t.Run("moderate loss requires RTT threshold and doubling over baseline", func(t *testing.T) {
+	t.Run("moderate loss requires DirectDegradeLossMinRTT", func(t *testing.T) {
 		var tr exitDegradeTracker
-		tr.anchor(quic.ConnectionStats{}, 150*time.Millisecond)
+		tr.anchor(quic.ConnectionStats{}, 50*time.Millisecond)
 
-		// 25% loss (5/20), RTT=260ms >= 250ms, but NOT doubled over 150ms baseline (< 300ms).
+		// 25% loss (5/20), RTT=80ms < DirectDegradeLossMinRTT (100ms) -> healthy.
 		ev := tr.observe(quic.ConnectionStats{
 			PacketsSent: 20,
 			PacketsLost: 5,
-			SmoothedRTT: 260 * time.Millisecond,
+			SmoothedRTT: 80 * time.Millisecond,
 		})
 		if ev.suspect {
-			t.Fatalf("moderate loss without RTT doubling = %+v, want healthy", ev)
+			t.Fatalf("moderate loss below DirectDegradeLossMinRTT = %+v, want healthy", ev)
 		}
 
-		// 25% loss (5/20), RTT=200ms < 250ms threshold -> healthy.
-		tr.anchor(quic.ConnectionStats{}, 50*time.Millisecond)
-		ev = tr.observe(quic.ConnectionStats{
-			PacketsSent: 20,
-			PacketsLost: 5,
-			SmoothedRTT: 200 * time.Millisecond,
-		})
-		if ev.suspect {
-			t.Fatalf("moderate loss below RTT threshold = %+v, want healthy", ev)
-		}
-
-		// 25% loss (5/20), RTT=250ms >= 250ms AND >= 2*50ms -> suspect, 2 windows trigger.
+		// 25% loss (5/20), RTT=100ms >= DirectDegradeLossMinRTT -> suspect, 2 windows trigger.
 		ev1 := tr.observe(quic.ConnectionStats{
 			PacketsSent: 40,
 			PacketsLost: 10,
-			LatestRTT:   250 * time.Millisecond,
+			LatestRTT:   100 * time.Millisecond,
 		})
 		ev2 := tr.observe(quic.ConnectionStats{
 			PacketsSent: 60,
 			PacketsLost: 15,
-			LatestRTT:   250 * time.Millisecond,
+			LatestRTT:   100 * time.Millisecond,
 		})
 		if !ev1.suspect || ev1.trigger || !ev2.trigger {
-			t.Fatalf("moderate loss + doubled RTT: ev1=%+v ev2=%+v, want suspect then trigger", ev1, ev2)
-		}
-
-		// When baselineRTT == 0, moderate loss + RTT >= 250ms still marks suspect.
-		tr.anchor(quic.ConnectionStats{}, 0)
-		ev1 = tr.observe(quic.ConnectionStats{
-			PacketsSent: 20,
-			PacketsLost: 5,
-			SmoothedRTT: 250 * time.Millisecond,
-		})
-		if !ev1.suspect {
-			t.Fatalf("moderate loss + RTT >= 250ms with zero baseline = %+v, want suspect", ev1)
+			t.Fatalf("moderate loss + RTT >= 100ms: ev1=%+v ev2=%+v, want suspect then trigger", ev1, ev2)
 		}
 	})
 
-	t.Run("extreme RTT requires doubling over baseline", func(t *testing.T) {
-		// Without baseline, extreme RTT alone with 0% loss does not trigger.
+	t.Run("RTT threshold 300ms requires doubling over baseline", func(t *testing.T) {
 		var tr exitDegradeTracker
+		tr.anchor(quic.ConnectionStats{}, 200*time.Millisecond)
+
+		// 350ms >= 300ms, but NOT doubled over 200ms baseline (< 400ms) -> healthy.
 		ev := tr.observe(quic.ConnectionStats{
-			PacketsSent: 20,
+			PacketsSent: 10,
 			PacketsLost: 0,
-			SmoothedRTT: 600 * time.Millisecond,
+			SmoothedRTT: 350 * time.Millisecond,
 		})
 		if ev.suspect {
-			t.Fatalf("extreme RTT with zero baseline = %+v, want healthy", ev)
+			t.Fatalf("350ms with 200ms baseline = %+v, want healthy", ev)
 		}
 
-		// With baseline 300ms, 500ms is NOT doubled (< 600ms).
-		tr.anchor(quic.ConnectionStats{}, 300*time.Millisecond)
-		ev = tr.observe(quic.ConnectionStats{
+		// 120ms baseline -> 300ms IS doubled and >= 300ms -> suspect, 2 windows trigger.
+		tr.anchor(quic.ConnectionStats{}, 120*time.Millisecond)
+		ev1 := tr.observe(quic.ConnectionStats{
+			PacketsSent: 10,
+			PacketsLost: 0,
+			SmoothedRTT: 300 * time.Millisecond,
+		})
+		ev2 := tr.observe(quic.ConnectionStats{
 			PacketsSent: 20,
+			PacketsLost: 0,
+			SmoothedRTT: 310 * time.Millisecond,
+		})
+		if !ev1.suspect || ev1.trigger || !ev2.trigger {
+			t.Fatalf("doubled RTT >= 300ms: ev1=%+v ev2=%+v, want suspect then trigger", ev1, ev2)
+		}
+	})
+
+	t.Run("hard RTT >= 500ms is suspect unconditionally even with high baseline", func(t *testing.T) {
+		// Without baseline, >= 500ms is suspect unconditionally.
+		var tr exitDegradeTracker
+		ev := tr.observe(quic.ConnectionStats{
+			PacketsSent: 10,
 			PacketsLost: 0,
 			SmoothedRTT: 500 * time.Millisecond,
 		})
-		if ev.suspect {
-			t.Fatalf("extreme RTT not doubled over 300ms baseline = %+v, want healthy", ev)
+		if !ev.suspect || ev.trigger {
+			t.Fatalf("hard RTT with zero baseline = %+v, want suspect=true trigger=false", ev)
 		}
 
-		// With baseline 100ms, 500ms IS doubled and >= HardRTT -> 2 windows trigger.
-		tr.anchor(quic.ConnectionStats{}, 100*time.Millisecond)
+		// Regression: high-baseline direct RTT (>= 251ms) climbing to >= 500ms
+		// without doubling MUST still be suspect and trigger after 2 windows.
+		tr.anchor(quic.ConnectionStats{}, 260*time.Millisecond)
 		ev1 := tr.observe(quic.ConnectionStats{
-			PacketsSent: 20,
+			PacketsSent: 10,
 			PacketsLost: 0,
 			SmoothedRTT: 500 * time.Millisecond,
 		})
 		ev2 := tr.observe(quic.ConnectionStats{
-			PacketsSent: 40,
+			PacketsSent: 20,
 			PacketsLost: 0,
-			SmoothedRTT: 520 * time.Millisecond,
+			SmoothedRTT: 510 * time.Millisecond,
 		})
 		if !ev1.suspect || ev1.trigger || !ev2.trigger {
-			t.Fatalf("extreme doubled RTT: ev1=%+v ev2=%+v, want suspect then trigger", ev1, ev2)
+			t.Fatalf("high-baseline hard RTT regression: ev1=%+v ev2=%+v, want suspect then trigger", ev1, ev2)
 		}
 	})
 
@@ -258,20 +257,23 @@ func TestShouldExitPortHop(t *testing.T) {
 		{"zero probeRTT rejected", 400 * time.Millisecond, 0, 0.50, false},
 		{"negative probeRTT rejected", 400 * time.Millisecond, -5 * time.Millisecond, 0.50, false},
 
-		{"severe loss accepts below HardRTT even if higher than curRTT", 40 * time.Millisecond, 80 * time.Millisecond, 0.35, true},
-		{"severe loss accepts 499ms", 300 * time.Millisecond, 499 * time.Millisecond, 0.35, true},
-		{"severe loss rejects at HardRTT", 300 * time.Millisecond, 500 * time.Millisecond, 0.35, false},
+		{"severe loss accepts equal RTT hop below RTTThreshold", 80 * time.Millisecond, 80 * time.Millisecond, 0.30, true},
+		{"severe loss rejects slower hop than curRTT", 40 * time.Millisecond, 80 * time.Millisecond, 0.30, false},
+		{"severe loss accepts 299ms", 300 * time.Millisecond, 299 * time.Millisecond, 0.30, true},
+		{"severe loss rejects at RTTThreshold 300ms", 300 * time.Millisecond, 300 * time.Millisecond, 0.30, false},
+		{"severe loss rejects degraded 440ms hop", 500 * time.Millisecond, 440 * time.Millisecond, 0.35, false},
 		{"severe loss rejects above HardRTT", 800 * time.Millisecond, 600 * time.Millisecond, 0.50, false},
 
-		{"moderate loss accepts strictly below 3/4 curRTT", 400 * time.Millisecond, 299 * time.Millisecond, 0.25, true},
-		{"moderate loss rejects at 3/4 curRTT", 400 * time.Millisecond, 300 * time.Millisecond, 0.25, false},
-		{"moderate loss rejects worse probeRTT", 400 * time.Millisecond, 450 * time.Millisecond, 0.25, false},
+		{"moderate loss accepts below RTTThreshold", 400 * time.Millisecond, 299 * time.Millisecond, 0.25, true},
+		{"moderate loss rejects at RTTThreshold", 400 * time.Millisecond, 300 * time.Millisecond, 0.25, false},
+		{"moderate loss rejects degraded 440ms hop", 600 * time.Millisecond, 440 * time.Millisecond, 0.25, false},
 
-		{"extreme RTT accepts below HardRTT and 3/4 curRTT", 800 * time.Millisecond, 499 * time.Millisecond, 0.0, true},
-		{"extreme RTT rejects at HardRTT even if below 3/4 curRTT", 800 * time.Millisecond, 500 * time.Millisecond, 0.0, false},
+		{"extreme RTT accepts healthy hop below RTTThreshold", 800 * time.Millisecond, 250 * time.Millisecond, 0.0, true},
+		{"extreme RTT rejects degraded 440ms hop", 800 * time.Millisecond, 440 * time.Millisecond, 0.0, false},
+		{"extreme RTT rejects at RTTThreshold", 800 * time.Millisecond, 300 * time.Millisecond, 0.0, false},
 
-		{"zero curRTT falls back to RTTThreshold accept", 0, 249 * time.Millisecond, 0.25, true},
-		{"zero curRTT falls back to RTTThreshold reject", 0, 250 * time.Millisecond, 0.25, false},
+		{"zero curRTT with severe loss accepts below RTTThreshold", 0, 250 * time.Millisecond, 0.30, true},
+		{"zero curRTT with severe loss rejects at RTTThreshold", 0, 300 * time.Millisecond, 0.30, false},
 	}
 
 	for _, tc := range cases {

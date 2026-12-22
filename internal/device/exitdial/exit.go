@@ -59,6 +59,30 @@ func (w *ConnSession) RemoteIP() netip.Addr {
 	return NetAddrIP(w.ec.Conn.RemoteAddr())
 }
 
+// Stats returns live QUIC connection statistics for the underlying ExitConn.
+func (w *ConnSession) Stats() (exit.SessionStats, bool) {
+	if w == nil || w.ec == nil || w.ec.Conn == nil {
+		return exit.SessionStats{}, false
+	}
+	st := w.ec.Conn.ConnectionStats()
+	return exit.SessionStats{
+		SmoothedRTT: st.SmoothedRTT,
+		LatestRTT:   st.LatestRTT,
+		MinRTT:      st.MinRTT,
+		PacketsSent: st.PacketsSent,
+		PacketsLost: st.PacketsLost,
+	}, true
+}
+
+// Closed returns a channel that is closed when the underlying QUIC connection
+// closes (including proactive closes on port-hop exhaustion or roam failure).
+func (w *ConnSession) Closed() <-chan struct{} {
+	if w == nil || w.ec == nil || w.ec.Conn == nil {
+		return nil
+	}
+	return w.ec.Conn.Context().Done()
+}
+
 func (w *ConnSession) Close() error {
 	serr := w.sess.Close()
 	cerr := w.ec.Close()
@@ -199,6 +223,7 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 	return exit.DialResult{
 		Session:       NewConnSession(sess, ec, onClose),
 		PathKind:      ec.PathKind,
+		RelayName:     ec.RelayName,
 		RemoteIP:      remoteIP,
 		RTT:           rtt,
 		HandshakeLost: handshakeLost,

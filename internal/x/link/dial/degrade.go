@@ -767,15 +767,30 @@ func filterSkipDirectAddr(cands []link.Candidate, skip netip.AddrPort) []link.Ca
 	return out
 }
 
-func filterSkipDirectIP(cands []link.Candidate, skip netip.Addr) []link.Candidate {
-	if !skip.IsValid() || len(cands) == 0 {
+func buildSkipIPSet(ips []netip.Addr) map[netip.Addr]struct{} {
+	var set map[netip.Addr]struct{}
+	for _, ip := range ips {
+		if !ip.IsValid() || ip.Zone() != "" {
+			continue
+		}
+		if set == nil {
+			set = make(map[netip.Addr]struct{}, len(ips))
+		}
+		set[ip.Unmap()] = struct{}{}
+	}
+	return set
+}
+
+func filterSkipDirectIPs(cands []link.Candidate, skip map[netip.Addr]struct{}) []link.Candidate {
+	if len(skip) == 0 || len(cands) == 0 {
 		return cands
 	}
-	skip = skip.Unmap()
 	out := make([]link.Candidate, 0, len(cands))
 	for _, c := range cands {
-		if ap, ok := candidateAddrPort(c); ok && ap.Addr().Unmap() == skip {
-			continue
+		if ap, ok := candidateAddrPort(c); ok {
+			if _, excluded := skip[ap.Addr().Unmap()]; excluded {
+				continue
+			}
 		}
 		out = append(out, c)
 	}

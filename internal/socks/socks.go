@@ -224,18 +224,24 @@ func Start(cfg Config) (*Server, error) {
 		logw = io.Discard
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	exitClientCfg := exit.ClientConfig{
+		Dial:          exitDial,
+		PeerRelayDial: exitPeerRelayDial,
+		DirectDial:    exitDirectDial,
+		Log:           logw,
+	}
+	if prodDialer != nil {
+		pd := prodDialer
+		exitClientCfg.OnReset = pd.ClearDegraded
+		exitClientCfg.OnPeerRelayDegraded = pd.MarkPeerRelayDegraded
+	}
 	s := &Server{
 		ln: ln, user: user, pass: pass, noAuth: cfg.NoAuth, dialer: d,
 		nodePool: exitdial.NewNodePool(exitdial.NodePoolConfig{
 			Dialer:      d,
 			DialTimeout: func() time.Duration { return nodeDialTimeout },
 		}),
-		exitClient: exit.NewClient(exit.ClientConfig{
-			Dial:          exitDial,
-			PeerRelayDial: exitPeerRelayDial,
-			DirectDial:    exitDirectDial,
-			Log:           logw,
-		}),
+		exitClient: exit.NewClient(exitClientCfg),
 		exitRouter: exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
 		directDial: net.DialTimeout,
 		ctx:        ctx, cancel: cancel, log: logw,

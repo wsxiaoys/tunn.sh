@@ -161,17 +161,20 @@ type Config struct {
 	Disable0RTT       bool
 	DisablePeerCache  bool
 	DisableNATCache   bool
-	// SkipDirectIP, when valid, causes DialExitQUIC / runRace to skip any
+	// SkipDirectIPs, when non-empty, causes DialExitQUIC / runRace to skip any
 	// direct candidate (LAN, WANDirect, WANPunch, and dynamic prflx) matching
-	// this unmapped IP address.
-	SkipDirectIP netip.Addr
+	// any unmapped IP address in the slice.
+	SkipDirectIPs []netip.Addr
+	// ExcludePeerRelays, when non-empty in DialExitQUIC, excludes the named
+	// peer/amp relays both in RelayReq.Exclude and client-side offer filtering.
+	ExcludePeerRelays []string
 	// PeerRelayOnly, when true in DialExitQUIC, skips all direct candidates
 	// (LAN, WANDirect, WANPunch, and dynamic prflx) and immediately runs the
 	// external peer-relay stage without waiting for headStart or wanWindow.
 	PeerRelayOnly bool
 	// DirectOnly, when true in DialExitQUIC, disables the external peer-relay
 	// stage so only direct candidates (LAN, WANDirect, WANPunch, and dynamic
-	// prflx) are dialed (still honoring SkipDirectIP).
+	// prflx) are dialed (still honoring SkipDirectIPs).
 	DirectOnly bool
 	// Debug enables diagnostic logging on Log (in addition to runtime SetDebug).
 	Debug bool
