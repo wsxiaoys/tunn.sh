@@ -16,8 +16,9 @@ Every connection between a caller (a device or another node using OpenSSH,
 `tunn dial`, or the native app) and a target node runs an **end-to-end
 encrypted inner SSH session** directly
 between the caller's SSH client and the target node's embedded SSH server
-(`innerServer`). The outer transport—whether direct QUIC over LAN/WAN, an
-in-room peer relay, or the central `tunn.sh` relay—only carries opaque bytes.
+(`innerServer`). The outer transport—whether direct QUIC over LAN/WAN, a blind
+in-room or external AMP Geneve UDP relay, or the central `tunn.sh` relay—only
+carries opaque bytes.
 
 ```mermaid
 flowchart LR
@@ -28,7 +29,7 @@ flowchart LR
 
   subgraph Untrusted["Blind Transports (cannot decrypt inner SSH)"]
     Relay["Central relay (tunn.sh)<br/>signaling + blind ssh -W splice"]
-    Peer["In-room peer relay<br/>blind QUIC splice"]
+    Peer["Peer / external AMP relay<br/>blind Geneve UDP forwarder"]
   end
 
   subgraph Node["Target Node (tunn daemon)"]
@@ -37,8 +38,8 @@ flowchart LR
   end
 
   C_TR -.->|"direct / direct-wan (QUIC)"| N_TR
-  C_TR -.->|"peer-relay (QUIC)"| Peer
-  Peer -.->|"QUIC splice"| N_TR
+  C_TR -.->|"peer-relay / amp (Geneve UDP)"| Peer
+  Peer -.->|"Geneve UDP forward"| N_TR
   C_TR -.->|"relay (ssh -W / wss :443)"| Relay
   Relay -.->|"yamux stream"| N_TR
   C_SSH <==>|"End-to-end encrypted SSH (shell, SFTP, -L/-D, tunn up)"| N_SSH
@@ -52,7 +53,7 @@ flowchart LR
 | --- | --- | --- |
 | **Interactive sessions & files** | Terminal I/O, shell commands, environment variables, SFTP file contents, and SSH agent forwarding traffic. | Connection timing, source IPs, which caller reached which node, and byte volume when using the central relay fallback. |
 | **Port forwarding & `tunn up`** | Loopback HTTP/HTTPS/WebSocket traffic forwarded via `ssh -L`, `ssh -D`, `tunn up`, or the in-app browser. | None beyond the outer SSH tunnel metadata above (local loopback targets are only visible inside the encrypted SSH channel). |
-| **Exit Node & Mobile System VPN** | Outbound TCP/UDP payloads and target destinations routed over `tunn-exit/1` direct QUIC to the user's chosen exit node. Exit traffic never traverses the central relay or an in-room peer relay. | Direct-link punch signaling metadata only (which caller requested direct candidates for which exit node). |
+| **Exit Node & Mobile System VPN** | Outbound TCP/UDP payloads and target destinations routed over end-to-end `tunn-exit/1` QUIC (pinned to the exit node's `host_ed25519`), either directly or via a blind external AMP Geneve UDP forwarder. Exit traffic never traverses the central TCP relay or an in-room peer relay. | Direct-link and external AMP relay signaling metadata only (which caller requested candidates/AMP relays for which exit node, plus sanitized caller/callee public network anchors—public IP, region, and public candidates—sent to configured AMP upstreams, and outer UDP endpoints/byte volume when an AMP relay is used). |
 | **Identity & keys** | SSH private keys (device, app, and node `host_ed25519` private keys never leave their host). | SSH public keys and SHA-256 fingerprints, room membership, and member roles (`ssh`, `app`, `node`). |
 | **Node directory & presence** | Local filesystem, running processes, or shell contents. | Node names, optional notes (up to 240 runes), OS/arch platform, NAT class, holding-edge region, online/offline status, and direct-link candidates during signaling. |
 | **Device pairing** | Pairing URL secret in the `#fragment` is never sent in HTTP `GET` requests to the web origin; the app presents it only over the `/v1/pair` WebSocket after signing a challenge. | Pending pairing claims (device public key, fingerprint, label) while awaiting TUI approval, and pairing rate-limit counters by IP. |
@@ -71,8 +72,9 @@ flowchart LR
   - `ssh` — a CLI/TUI device key that can manage the room (open the room TUI)
     and reach every node.
   - `app` — an access-only paired mobile/desktop app key that can reach every
-    node and manage its own push registration, but cannot open the room TUI,
-    administer room membership, or enroll as a node.
+    node, access the read-only `skills@` SFTP/SCP surface, and manage its own
+    push registration, but cannot open the room TUI, administer room membership,
+    or enroll as a node.
   - `node` — a machine running `tunn connect`; can reach other nodes in the room
     but cannot use device/admin TUI commands or manage room membership.
   - A key may hold both `ssh` and `node` when appropriate.
@@ -105,14 +107,34 @@ flowchart LR
   first QUIC stream is accepted (`AcceptStream`). Repeat warm LAN dials may use
   a ticket-only SNI (`EncodeDirectTicketSNI`), which the node admits **only**
   when `TLS.DidResume` is true.
-- **In-room peer-relay blindness:** When direct LAN/WAN fails, another reachable
-  node in the same room can act as a peer relay. The control plane arms a
-  short-lived pairing slot (15 s TTL, capped at 32 concurrent pairs) with two
-  independent 128-bit tokens (`TokenA`, `TokenB`). Both caller and target pin
-  the peer relay's Ed25519 host key for their outer QUIC legs, and the peer
-  relay blindly splices bytes between the two streams. Because the inner SSH
-  session runs end-to-end between caller and target, the peer relay can neither
-  decrypt traffic nor impersonate the target.
+- **Off-relay mDNS LAN discovery:** Passive LAN multicast discovery uses a
+  room-derived `LANAuthToken` to reach same-LAN room nodes when the central
+  relay is unreachable. Host keys learned over unauthenticated mDNS are tagged
+  `untrustedHostKey` so `tunn dial` never auto-pins them into
+  `~/.local/share/tunn.sh/known_hosts`, preventing LAN spoofing from poisoning
+  the managed `known_hosts` file.
+- **Peer-relay & external AMP relay blindness (Geneve UDP forwarding):** When
+  direct LAN/WAN fails or degrades, an in-room peer relay (for SSH) or an
+  external AMP relay (for SSH or Exit Node) forwards **Geneve-encapsulated UDP
+  packets** blindly without terminating QUIC or TLS. Caller and target still
+  perform the QUIC TLS 1.3 handshake **end-to-end** with each other, pinning the
+  target node's `host_ed25519` key:
+  - For in-room peer relays, the control plane arms a 24-bit Geneve VNI slot
+    (15 s unbound bind TTL, 10 min steady-state idle TTL, capped at 32
+    concurrent slots) with two independent bind tokens (`TokenA`, `TokenB`).
+    Neither peer's UDP address receives forwarded traffic until it proves live
+    reachability via a 3-way anti-amplification bind (`BindReq` →
+    `BindChallenge` → `BindAnswer` → `BindAck`; 5 s challenge TTL, max 8
+    pending challenges per slot).
+  - For external AMP relays, the control plane queries configured `amp`-capable
+    upstreams via `POST /v1/amp` signed with the relay's Ed25519 host key
+    (`X-Tunn-Signature: ed25519=<hex>` and `X-Tunn-Timestamp` over
+    `tunn.sh/exec/v1\nPOST\n/v1/amp\n<ts>\n<sha256(body)>`), sending only
+    `room_id`, the `exit` flag, and sanitized public network anchors
+    (`RelayAnchors`: public IP, region, public candidates)—never private keys
+    or session payloads. Because both outer QUIC TLS 1.3 and inner SSH run
+    end-to-end between caller and target, neither an in-room peer relay nor an
+    external AMP relay can decrypt traffic or impersonate the target.
 - **Central relay & `:443` WebSocket fallback (`ssh443`):** The central relay
   forwards `ssh -W` / `direct-tcpip` streams as raw bytes without parsing. When
   outbound TCP `:22` is blocked, `ssh443` tunnels the outer SSH byte stream over
@@ -199,12 +221,17 @@ content:
   only to `127.0.0.1`, `::1`, or `localhost` on the node—preventing lateral
   pivoting to other hosts on the node's network.
 - **Exit Node (`tunn-exit/1`):** A room node can serve as an outbound internet
-  Exit Node over a dedicated direct-only QUIC ALPN (`tunn-exit/1`):
-  - **Direct QUIC only, pinned to `host_ed25519`:** Exit connections reuse the
-    node's host-key-pinned QUIC listener (`pinTLS`) and one-time punch token
-    SNI, and never fall back to the central relay or an in-room peer relay.
-    Nodes started with `--peer-relay=false` / `TUNN_PEER_RELAY=false` do not
-    advertise or serve Exit Node connections.
+  Exit Node over a dedicated QUIC ALPN (`tunn-exit/1`):
+  - **Host-key-pinned QUIC, direct or via external AMP relay:** Exit connections
+    reuse the node's host-key-pinned QUIC listener (`pinTLS`), one-time punch
+    token SNI, and an isolated TLS config with `SessionTicketsDisabled` (so
+    0-RTT never applies to exit connections). Exit traffic never falls back to
+    the central TCP relay or an in-room peer relay, but may traverse an
+    external AMP Geneve UDP forwarder (`RelayOffer.Amp == true`, including
+    fallback on high RTT or port-hop exhaustion) while keeping `tunn-exit/1`
+    QUIC TLS 1.3 end-to-end between caller and exit node. Nodes started with
+    `--peer-relay=false` / `TUNN_PEER_RELAY=false` do not advertise or serve
+    Exit Node connections.
   - **Stream 0 SSH-key challenge-response authentication:** Any extra stream
     opened before authentication completes immediately closes the connection.
     On Stream 0, the node issues a 32-byte random nonce and the caller signs
@@ -239,20 +266,29 @@ content:
     `ssh -N -o BatchMode=yes -D 127.0.0.1:<port> -- <node>.tunn` child (where
     `tunn dial` automatically pins the node's host key into
     `~/.local/share/tunn.sh/known_hosts` on first connect and OpenSSH fails
-    closed if a pinned key changes). Public internet destinations are routed
-    through the active Exit Node over `tunn-exit/1` (and rejected when no Exit
-    Node is selected).
+    closed if a pinned key changes). Malformed or multi-label `.tunn` hosts are
+    rejected fail-closed so they never leak to the exit node or direct dialer,
+    and requests targeting the proxy's own loopback port are blocked
+    (`isSelfTarget`). Local/private/LAN targets, central relay/STUN/AMP relay
+    hosts, and the active Exit Node's own public IP are routed direct via
+    `internal/exitroute` and the bypass IP set to avoid routing loops; other
+    public internet destinations are routed through the active Exit Node over
+    `tunn-exit/1` (and rejected when no Exit Node is selected).
 - **Mobile System VPN (`internal/tun`):** On iOS (`NEPacketTunnelProvider`) and
   Android (`VpnService`), the optional, user-initiated System VPN hands the OS
   TUN file descriptor to an in-process gVisor userspace netstack with built-in
   Fake-IP DNS (`198.18.0.0/15`). L4 TCP/UDP flows are terminated in userspace
   and re-originated over `tunn-exit/1` (public destinations, or directly over
   protected sockets when bypassed by optional `internal/exitroute` split-routing
-  policy) or SSH (TCP `*.tunn` loopback; UDP `*.tunn` is dropped). Private/LAN
-  subnets never traverse the Exit Node: iOS excludes them from OS tunnel routes
-  via `NEIPv4Settings.excludedRoutes`, while Android routes them directly via
-  `internal/exitroute` and `VpnService.protect(fd)`. The desktop CLI/node binary
-  (`cmd/tunn`) never links `internal/tun` or gVisor (enforced by `deps_test.go`).
+  policy or when no Exit Node is selected—stale Fake-IPs are never dialed
+  directly and are rejected with TCP RST / silent UDP drop so the client
+  re-resolves) or SSH (`<node>.tunn:22` connects directly to the node's embedded
+  `sshd`, other TCP `*.tunn` ports use SSH loopback forwarding, and UDP `*.tunn`
+  is dropped). Private/LAN subnets never traverse the Exit Node: iOS excludes
+  them from OS tunnel routes via `NEIPv4Settings.excludedRoutes`, while Android
+  routes them directly via `internal/exitroute` and `VpnService.protect(fd)`.
+  The desktop CLI/node binary (`cmd/tunn`) never links `internal/tun` or gVisor
+  (enforced by `deps_test.go`).
 
 ### Client Self-Update & Local Agent Skill Rendering
 
@@ -285,8 +321,10 @@ We prefer to be explicit about where trust still exists today:
    a node, the node's inner SSH host key (`host_ed25519`) is learned over
    relay-authenticated signaling (`resolve` / `punch`) and automatically pinned
    in `~/.local/share/tunn.sh/known_hosts` (for OpenSSH via `tunn dial` and
-   `UserKnownHostsFile`) or the app's trusted host-key store. All subsequent
-   connections verify that pinned key directly and fail closed on mismatch.
+   `UserKnownHostsFile`) or the app's trusted host-key store. Host keys learned
+   over unauthenticated LAN mDNS discovery are marked untrusted
+   (`untrustedHostKey`) and are never auto-pinned. All subsequent connections
+   verify the pinned key directly and fail closed on mismatch.
    - **Mitigation today:** Verify the node's host key fingerprint out-of-band
      (compare `ssh-keygen -lf ~/.local/share/tunn.sh/known_hosts -F <node>.tunn`
      against `ssh-keygen -lf ~/.local/share/tunn.sh/host_ed25519` on the node).
@@ -353,8 +391,8 @@ We prefer to be explicit about where trust still exists today:
 | Embedded `sshd`, `host_ed25519`, key revocation, loopback-only `-L`, `-R` refusal | [internal/node/sshd.go](../internal/node/sshd.go) |
 | Node QUIC TLS 1.3 cert minted from `host_ed25519`, punch token SNI, 0-RTT ticket rotation | [internal/x/link/listener/quic.go](../internal/x/link/listener/quic.go), [internal/x/link/quic.go](../internal/x/link/quic.go) |
 | Caller QUIC Ed25519 host-key pinning (`pinTLS`), punch token generation | [internal/x/link/dial/util.go](../internal/x/link/dial/util.go), [internal/x/link/dial/race.go](../internal/x/link/dial/race.go) |
-| Managed OpenSSH `known_hosts` pinning (`~/.local/share/tunn.sh/known_hosts`, fail-closed) | [internal/knownhosts/knownhosts.go](../internal/knownhosts/knownhosts.go) |
-| In-room peer-relay blind QUIC splicing & pairing slots | [internal/x/link/listener/relay.go](../internal/x/link/listener/relay.go), [internal/server/relay.go](../internal/server/relay.go) |
+| Managed OpenSSH `known_hosts` pinning (`~/.local/share/tunn.sh/known_hosts`, fail-closed) & untrusted mDNS exclusion | [internal/knownhosts/knownhosts.go](../internal/knownhosts/knownhosts.go), [internal/x/link/dial/mdns.go](../internal/x/link/dial/mdns.go) |
+| Peer-relay & external AMP Geneve UDP forwarding, 3-way anti-amplification bind, and signed `POST /v1/amp` | [internal/x/link/listener/relay.go](../internal/x/link/listener/relay.go), [internal/x/link/internal/geneve/binder.go](../internal/x/link/internal/geneve/binder.go), [internal/x/link/internal/geneve/packetconn.go](../internal/x/link/internal/geneve/packetconn.go), [internal/server/relay.go](../internal/server/relay.go), [internal/server/exec.go](../internal/server/exec.go), [internal/mesh/relay.go](../internal/mesh/relay.go) |
 | Blind punch signaling & host-key resolution | [internal/server/punch.go](../internal/server/punch.go), [internal/server/resolve.go](../internal/server/resolve.go) |
 | `:443` WebSocket fallback & signed `X-Tunn-Auth` upgrade | [internal/ssh443/ssh443.go](../internal/ssh443/ssh443.go), [internal/edgehttp/edgehttp.go](../internal/edgehttp/edgehttp.go) |
 | Session resume 1-RTT HMAC-SHA256 reattach & owner revocation | [internal/x/link/internal/resume/proto.go](../internal/x/link/internal/resume/proto.go), [internal/x/link/internal/resume/manager.go](../internal/x/link/internal/resume/manager.go) |
@@ -364,7 +402,7 @@ We prefer to be explicit about where trust still exists today:
 | Relay push dispatch (APNs/FCM) & opt-in desensitized Live Summary | [internal/push/router.go](../internal/push/router.go), [internal/push/apns.go](../internal/push/apns.go), [internal/push/fcm.go](../internal/push/fcm.go), [internal/push/live.go](../internal/push/live.go), [internal/server/push.go](../internal/server/push.go) |
 | Mobile E2EE push decryption (iOS NSE & Android) | [flutter/ios/Shared/PushAlertCrypto.swift](../flutter/ios/Shared/PushAlertCrypto.swift), [flutter/ios/NotificationService/NotificationService.swift](../flutter/ios/NotificationService/NotificationService.swift), [flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt](../flutter/android/app/src/main/kotlin/sh/tunn/app/PushAlertCrypto.kt), [flutter/lib/features/push/domain/push_keychain_material.dart](../flutter/lib/features/push/domain/push_keychain_material.dart) |
 | `tunn up` loopback binding, `*.tunn` PAC scope, `BatchMode=yes` host-key enforcement | [internal/webproxy/proxy.go](../internal/webproxy/proxy.go), [internal/webproxy/pac.go](../internal/webproxy/pac.go), [internal/webproxy/pool.go](../internal/webproxy/pool.go) |
-| Exit Node (`tunn-exit/1` Stream 0 SSH auth, `exitRegistry` revocation, public-only egress guard, `:22880` Mixed proxy) | [internal/exit/proto.go](../internal/exit/proto.go), [internal/exit/server.go](../internal/exit/server.go), [internal/exit/guard.go](../internal/exit/guard.go), [internal/exit/registry.go](../internal/exit/registry.go), [internal/exit/mixed.go](../internal/exit/mixed.go) |
+| Exit Node (`tunn-exit/1` Stream 0 SSH auth, `exitRegistry` revocation, public-only egress guard, `:22880` Mixed proxy & bypass routing) | [internal/exit/proto.go](../internal/exit/proto.go), [internal/exit/server.go](../internal/exit/server.go), [internal/exit/guard.go](../internal/exit/guard.go), [internal/exit/registry.go](../internal/exit/registry.go), [internal/exit/mixed.go](../internal/exit/mixed.go), [internal/exit/mixed_udp.go](../internal/exit/mixed_udp.go), [internal/exitroute/router.go](../internal/exitroute/router.go) |
 | Mobile System VPN (gVisor userspace netstack, Fake-IP DNS, OS TUN fd bridge) | [internal/tun/engine.go](../internal/tun/engine.go), [internal/tun/stack.go](../internal/tun/stack.go), [internal/tun/dns.go](../internal/tun/dns.go), [internal/tun/device.go](../internal/tun/device.go) |
 | Self-update URL prefix pinning (`DefaultAllowedURLPrefix`, `ValidateDownloadURL`, SSH fallback refusal) | [internal/selfupdate/selfupdate.go](../internal/selfupdate/selfupdate.go) |
 | Locally rendered built-in `SKILL.md` & room ID validation (`ValidRoom`, `InstallRoom`) | [internal/skill/skill.go](../internal/skill/skill.go), [internal/node/skill.go](../internal/node/skill.go), [internal/clientsync/sync.go](../internal/clientsync/sync.go), [cmd/tunn/install.go](../cmd/tunn/install.go) |
