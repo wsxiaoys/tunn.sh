@@ -1127,8 +1127,13 @@ func normalizeSwiftTypeInner(raw string, aliases map[string]string, visiting map
 
 	// Unwrap optional/IUO suffix and matching outer parentheses (keeping "()" as Void),
 	// tracking optional depth so nested optionals and optional scalars/Void are rejected.
+	// Stop before stripping '?'/'!' on an unparenthesized @convention(c) type, where a
+	// trailing '?'/'!' belongs to the return type rather than the function type itself.
 	optionalDepth := 0
 	for {
+		if strings.HasPrefix(s, "@convention") {
+			break
+		}
 		if strings.HasSuffix(s, "?") || strings.HasSuffix(s, "!") {
 			optionalDepth++
 			s = strings.TrimSpace(s[:len(s)-1])
@@ -1687,6 +1692,11 @@ func runNativeBindingsSelftest(w io.Writer) error {
 			Return: cgoType{Kind: "void"},
 		},
 		{
+			Name:   "tunn_tun_set_transform_callback",
+			Params: []cgoType{{Kind: "fn(char*)->char*"}},
+			Return: cgoType{Kind: "void"},
+		},
+		{
 			Name:   "tunn_tun_set_default_interface",
 			Params: []cgoType{{Kind: "char*"}, {Kind: "uint"}},
 			Return: cgoType{Kind: "char*"},
@@ -1834,6 +1844,27 @@ private typealias MyInt32 = Int32
 private func c_start(_ fd: MyInt32?, _ mtu: Int32, _ relay: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 `,
 			wantErr: `optional non-pointer Swift FFI type`,
+		},
+		{
+			name: "swift/callback-optional-scalar-return-rejected",
+			kind: "swift",
+			src: `
+@_silgen_name("tunn_tun_set_protect_callback")
+private func c_protect(_ fn: @convention(c) (Int32) -> Int32?)
+`,
+			wantErr: `optional non-pointer Swift FFI type`,
+		},
+		{
+			name: "swift/optional-callback-with-optional-ptr-return-valid",
+			kind: "swift",
+			src: `
+private typealias TransformCb = @convention(c) (UnsafePointer<CChar>?) -> UnsafePointer<CChar>?
+@_silgen_name("tunn_tun_set_transform_callback")
+private func c_transform_alias(_ fn: TransformCb?)
+
+@_silgen_name("tunn_tun_set_transform_callback")
+private func c_transform_inline(_ fn: (@convention(c) (UnsafePointer<CChar>?) -> UnsafePointer<CChar>?)?)
+`,
 		},
 		{
 			name:    "swift/empty-file",
