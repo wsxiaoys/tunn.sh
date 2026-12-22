@@ -129,6 +129,9 @@ func newSpliceHarness(t *testing.T) *spliceHarness {
 			args = append(args, "--web-addr", fmt.Sprintf("127.0.0.1:%d", h.web))
 		}
 		h.srv[i] = startServer(t, h.logs[i], h.ssh[i], []string{"TUNN_REDIS_URL=" + redis}, args...)
+		// startServer returns as soon as the TCP listener accepts; wait for
+		// the os/exec copy goroutine to flush the startup line into syncBuf.
+		waitLog(t, h.logs[i], `msg="tunn.sh listening"`, 5*time.Second)
 		m := regexp.MustCompile(`redis \(edge (\S+)\)`).FindStringSubmatch(h.logs[i].String())
 		if m == nil {
 			t.Fatalf("edge %d logged no edge id:\n%s", i, h.logs[i])
