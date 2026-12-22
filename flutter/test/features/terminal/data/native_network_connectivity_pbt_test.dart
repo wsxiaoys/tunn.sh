@@ -50,7 +50,6 @@ class _FilterModel {
     if (canonical == connectivityLastCanonical) {
       return false;
     }
-    connectivityLastCanonical = canonical;
 
     final last = filterLastCanonical;
     final lastAt = filterLastActionableAt;
@@ -67,6 +66,7 @@ class _FilterModel {
       }
     }
 
+    connectivityLastCanonical = canonical;
     filterPreviousCanonical = filterLastCanonical;
     filterLastCanonical = canonical;
     filterLastActionableAt = now;
@@ -543,6 +543,68 @@ void main() {
           1,
           reason:
               'seed=$seed: recovery from ${offline.status} back to same network did not fire onNetworkChanged',
+        );
+
+        await sub.cancel();
+        await connectivity.dispose();
+        await pathController.close();
+      }
+    },
+  );
+
+  test(
+    'PBT: suppressed A -> B -> A oscillation converges back to A on post-window refresh across 50 seeds',
+    () async {
+      for (var seed = 1; seed <= 50; seed++) {
+        final rng = Random(seed + 2000);
+        var now = DateTime.utc(2026, 1, 1, 12);
+        final pathController = StreamController<BridgeNetworkPathSnapshot>(
+          sync: true,
+        );
+        final connectivity = NativeNetworkConnectivity(
+          pathStreamFactory: () => pathController.stream,
+          filter: NetworkPathChangeFilter(clock: () => now),
+        );
+
+        var changes = 0;
+        final sub = connectivity.onNetworkChanged.listen((_) => changes++);
+
+        final netA = rng.nextBool()
+            ? _genAppleSnapshot(rng, forceOnline: true)
+            : _genAndroidSnapshot(rng, forceOnline: true);
+        BridgeNetworkPathSnapshot netB;
+        do {
+          netB = rng.nextBool()
+              ? _genAppleSnapshot(rng, forceOnline: true)
+              : _genAndroidSnapshot(rng, forceOnline: true);
+        } while (_canonicalOf(netB) == _canonicalOf(netA));
+
+        // 1. Seed baseline A.
+        pathController.add(netA);
+        expect(changes, 0, reason: 'seed=$seed: baseline emitted');
+
+        // 2. Switch to B within churnWindow -> actionable (app binds to B).
+        now = now.add(const Duration(milliseconds: 400));
+        pathController.add(netB);
+        expect(changes, 1, reason: 'seed=$seed: switch A -> B did not emit');
+
+        // 3. Rapid flip back to A within churnWindow -> suppressed oscillation.
+        now = now.add(const Duration(milliseconds: 400));
+        pathController.add(_perturbWithNoise(rng, netA));
+        expect(changes, 1, reason: 'seed=$seed: rapid A -> B -> A was not suppressed');
+
+        // 4. Device stays on A; after churnWindow expires, a refresh of A MUST
+        //    emit onNetworkChanged so the app converges from B back to A.
+        now = now.add(
+          NetworkPathChangeFilter.defaultChurnWindow +
+              const Duration(milliseconds: 100),
+        );
+        pathController.add(_perturbWithNoise(rng, netA));
+        expect(
+          changes,
+          2,
+          reason:
+              'seed=$seed: post-window refresh of A did not converge after suppressed A -> B -> A',
         );
 
         await sub.cancel();
