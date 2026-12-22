@@ -42,8 +42,9 @@ extension ShellLayoutClassDetails on ShellLayoutClass {
 }
 
 /// Whether [window] is large enough for the iPad tablet shell on [platform].
-/// This gates the iPad tablet layout and iPad-only controls; the virtual
-/// keyboard bar defaults off on every form factor.
+/// This gates the iPad tablet layout and iPad-only controls; only tablet
+/// windows honor the virtual keyboard bar preference (compact phone and iPad
+/// Slide Over layouts always keep it).
 bool isTabletShellWindow(Size window, TargetPlatform platform) {
   return platform == TargetPlatform.iOS &&
       window.width >= kShellCompactMaxWidth &&

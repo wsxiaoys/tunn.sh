@@ -409,8 +409,8 @@ void main() {
 
       expect(fakeSession.selectedTabs, contains('pane-2'));
       expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
-      // Keyboard bar defaults OFF on phones; once unblocked it hides again.
-      expect(find.byKey(keyboardBarToggleKey), findsNothing);
+      // Once unblocked, compact phone tabs keep the standard keyboard bar.
+      expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
     },
   );
 

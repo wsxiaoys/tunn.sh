@@ -21,9 +21,6 @@ class InMemoryThemePreferences implements ThemePreferencesRepository {
     ThemePreferences preferences = const ThemePreferences(
       themeMode: ThemeMode.system,
       palette: AppPalette.catppuccin,
-      // Existing terminal widget tests exercise the shortcut bar UI; keep the
-      // test fixture explicitly enabled while product defaults are OFF.
-      terminalShowKeyboardBar: true,
     ),
   ]) : _preferences = preferences;
 
