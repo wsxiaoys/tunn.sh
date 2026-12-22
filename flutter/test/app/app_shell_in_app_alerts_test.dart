@@ -1186,9 +1186,8 @@ void main() {
       await settle(tester);
       expect(find.byType(TerminalPage), findsOneWidget);
 
-      // Switch to Direct keyboard mode and focus the terminal (keyboard up).
-      await tester.tap(find.byTooltip('Hide input line'));
-      await settle(tester);
+      // TerminalPage opens in Direct keyboard mode by default; focus the
+      // terminal (keyboard up).
       final terminalFocusNode = tester
           .widget<VtTerminalView>(find.byType(VtTerminalView))
           .focusNode!;

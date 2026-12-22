@@ -37,6 +37,7 @@ void main() {
       tester,
       session: wireSession,
       hostName: 'agent-node',
+      inputLineMode: true,
       wrapApp: (page) => MaterialApp(
         theme: ThemeData(platform: TargetPlatform.iOS),
         home: SizedBox(width: 390, height: 600, child: page),

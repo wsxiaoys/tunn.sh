@@ -32,10 +32,14 @@ void main() {
     TerminalWorkspaceController workspace,
     TerminalSessionController session,
     ScrollController scrollController,
-  })> pumpScrollTerminal(WidgetTester tester) async {
+  })> pumpScrollTerminal(
+    WidgetTester tester, {
+    bool? inputLineMode,
+  }) async {
     final harness = await pumpTerminalPage(
       tester,
       hostName: 'agent-node',
+      inputLineMode: inputLineMode,
       wrapApp: (page) => MaterialApp(
         theme: ThemeData(platform: TargetPlatform.iOS),
         home: SizedBox(width: 390, height: 600, child: page),
@@ -280,7 +284,7 @@ void main() {
       final env = await pumpScrollTerminal(tester);
 
       // Write just enough lines to create a small scrollback (< 80px).
-      writeSessionLines(env.session, 26, prefix: 'short');
+      writeSessionLines(env.session, 30, prefix: 'short');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
 
@@ -327,7 +331,7 @@ void main() {
   testWidgets(
     'tapping button preserves compose field focus and does not focus terminal',
     (tester) async {
-      final env = await pumpScrollTerminal(tester);
+      final env = await pumpScrollTerminal(tester, inputLineMode: true);
 
       writeSessionLines(env.session, 160, prefix: 'history');
       await tester.pump();

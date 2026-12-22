@@ -624,6 +624,8 @@ void main() {
         tester,
         sessions: {'node-a': FakeTerminalSession()},
       );
+      await env.themeController.setTerminalInputLineMode(true);
+      await tester.pumpAndSettle();
       final session = env.workspace.activeSession!;
 
       // Park bubble at the very bottom-right (verticalFraction = 1.0).
@@ -954,15 +956,15 @@ void main() {
       await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
       await tester.pumpAndSettle();
       expect(env.workspace.floatingWindows.tucked, isFalse);
-      expect(find.byType(TerminalComposeInputBar), findsOneWidget);
+      expect(find.byType(TerminalComposeInputBar), findsNothing);
 
-      await tester.tap(find.byTooltip('Hide input line'));
+      await tester.tap(find.byTooltip('Input line'));
       await tester.pumpAndSettle();
       expect(env.workspace.floatingWindows.tucked, isTrue);
       expect(find.byKey(TerminalFloatingDock.edgeHandleKey), findsOneWidget);
       expect(
         find.byType(TerminalComposeInputBar),
-        findsNothing,
+        findsOneWidget,
         reason: 'Outside tap must still reach the header button unblocked',
       );
 

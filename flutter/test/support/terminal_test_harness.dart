@@ -48,6 +48,7 @@ Future<TerminalPageHarness> pumpTerminalPage(
   ThemeController? themeController,
   ThemePreferencesRepository? themePreferences,
   bool loadTheme = true,
+  bool? inputLineMode,
   SftpRepository? sftpRepository,
   TerminalPageDeps deps = const TerminalPageDeps(),
   Size? viewportSize,
@@ -71,6 +72,9 @@ Future<TerminalPageHarness> pumpTerminalPage(
       ThemeController(themePreferences ?? InMemoryThemePreferences());
   if (themeController == null && loadTheme) {
     await theme.load();
+  }
+  if (inputLineMode != null) {
+    await theme.setTerminalInputLineMode(inputLineMode);
   }
 
   final effectiveWorkspace =

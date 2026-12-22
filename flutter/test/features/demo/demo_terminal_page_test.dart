@@ -71,6 +71,7 @@ void main() {
 
   testWidgets('the demo terminal answers a typed command', (tester) async {
     final themeController = await loadedThemeController();
+    await themeController.setTerminalInputLineMode(true);
     await tester.pumpWidget(
       MaterialApp(
         home: DemoTerminalPage(
