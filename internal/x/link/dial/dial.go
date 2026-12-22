@@ -418,6 +418,7 @@ type runner struct {
 	directRemoteAddrFn func() net.Addr
 	onStunGather       func(context.Context)
 	invalidateNAT64    func()
+	onCarryoverAccept  func(candRTT, liveRTT time.Duration, hasLoss bool, packetsLost, lostBefore uint64)
 
 	// curRun is the active raceRun, replaced whenever a race (or early-winner
 	// adoption) starts. Late goroutines from an earlier race keep their own
