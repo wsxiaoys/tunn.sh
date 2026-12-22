@@ -1,7 +1,7 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-12-15
+Last updated: 2026-12-22
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-<name>.md` with a real
@@ -169,64 +169,10 @@ Related: issue #979, `internal/proto/proto.go`, `internal/server/server.go`,
 
 ---
 
-## Signed Room (`tunn lock` / `unlock`) & Ed25519 release signing
+## Ed25519 release signing for `selfupdate`
 
-Close the remaining control-plane trust gaps beyond PR #1035 (which pinned
-`selfupdate.AllowedURLPrefix` to official GitHub Releases and moved `SKILL.md`
-to local embedded rendering):
-
-### 1. Signed Room (`tunn lock` / `unlock`) — zero-trust control plane
-
-Eliminate control-plane authority to inject rogue SSH keys (`setKeys`) or MITM
-first-time `host_ed25519` TOFU dials, without breaking zero-install `ssh tunn.sh`
-TUI ergonomics or OIDC auto-join on unlocked rooms.
-
-**Shape (single Day-1 signed model, no dual unlocked/locked codepaths):**
-
-- **One `Room` struct — no parallel `RoomManifest`:** reuse `store.Room` (adding
-  `Epoch`, `SignerHash`, and `Node.HostKey` alongside existing monotonic `Rev`
-  and immutable `Created`/`Added`) inside a `SignedRoom` envelope
-  (`{raw, signer_fp, sig}` signing `"tunn-room-v1\n" || raw`). Always verify
-  over raw bytes before `json.Unmarshal`, avoiding canonical-JSON drift.
-- **Keep `Notes` outside `SignedRoom`:** `Node.Note` is the only mutable display
-  field independent of membership changes; store `Notes map[string]string` on
-  the outer `RoomRecord` beside `SignedRoom` so editing notes never requires
-  re-signing or bumping `Rev` (or keep `Note` inside `Room` if agent-routing
-  tamper resistance is preferred; never do partial-field signing).
-- **Two-layer storage (bounded on server, strictly O(1) on every client):**
-  - `SignerChain` (`[]SignerEntry`: `{epoch, prev_hash, signers[], signer_fp, sig}`):
-    appended **only** when `ssh` signers change or on `lock`/`unlock` (capped on
-    the server, e.g. last 64 epochs), so high-churn ephemeral/CI nodes never
-    bloat the chain.
-  - `SignedRoom`: strictly **O(1)** latest signed snapshot overwritten on each
-    `Rev++`.
-  - Nodes, `tunn` CLI, and the Flutter app each persist a single **O(1)**
-    `manifest.json`/record (`epoch`, `signer_hash`, `signers[]`, `rev`, `Room`)
-    and reuse existing local SSH private keys / `ssh-agent` for signing.
-    Zero-install `ssh -J` stores 0 bytes and continues working unchanged.
-- **Per-deployment managed server signer (`TUNN_SIGNER_KEY`):** a single
-  deployment-wide Ed25519 key kept in server env/secrets (separate from
-  `TUNN_HOST_KEY`, never stored in Redis). On Day 1, `signers` contains the
-  user's `ssh` key(s) plus the server signer, preserving server-side TUI
-  approvals and OIDC admission. Emergency rotation is supported via an optional
-  `TUNN_SIGNER_KEY_OLD` signing a normal `SignerEntry` swap (no routine rotation
-  required).
-- **`tunn lock` / `tunn unlock` & recovery:**
-  - `tunn lock`: prints all current members/nodes with provenance (highlighting
-    keys added by the managed server signer) for explicit audit before signing a
-    `SignerEntry` that removes the server signer. Optional birth-locked creation
-    (`tunn room create --locked`) and optional offline recovery key in `signers`
-    (solving total `ssh`-device loss without a separate disablement-secret
-    protocol).
-  - `tunn unlock`: local `ssh` device signs a `SignerEntry` re-adding the
-    server's current `signer_pub` after fingerprint confirmation.
-  - OIDC interaction: locked rooms intentionally block server-side OIDC
-    admission (keep OIDC rooms unlocked, or run a user-controlled auto-signer).
-
-### 2. Ed25519 release signing for `selfupdate`
-
-Close the residual GitHub Release rollback gap left by URL-prefix pinning and
-enable untrusted mirrors/CDNs:
+Close the residual GitHub Release rollback gap left by PR #1035's URL-prefix
+pinning (`selfupdate.AllowedURLPrefix`) and enable untrusted mirrors/CDNs:
 
 - Sign per-platform `(platform, sha256, release_unix_ts)` into
   `dist/SHA256SUMS.sig` in `.github/workflows/release.yml` using an offline/CI
@@ -238,9 +184,9 @@ enable untrusted mirrors/CDNs:
 **Trigger:** adversarial-relay / enterprise threat-model demand, or adding
 regional binary mirrors/CDNs outside GitHub Releases.
 
-Related: `docs/security-model.md`, `internal/store/store.go`,
-`internal/selfupdate/selfupdate.go`, `internal/proto/proto.go`,
-`.github/workflows/release.yml`.
+Related: `docs/security-model.md`, `internal/selfupdate/selfupdate.go`,
+`.github/workflows/release.yml`. (Signed Room / zero-trust control plane moved
+to PRD #1308.)
 
 ---
 
