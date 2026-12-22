@@ -45,9 +45,9 @@ type upnpServiceEndpoint struct {
 
 // validateUPnPURL enforces the SSRF security invariant: only plain HTTP URLs
 // pointing to a literal IPv4 address matching either the discovered default
-// gateway OR a private/link-local LAN IP matching the SSDP responder are
-// allowed. Arbitrary public IPs, DNS hostnames, and non-HTTP schemes are
-// rejected.
+// gateway OR a private LAN IP matching the SSDP responder are allowed.
+// Arbitrary public IPs, non-gateway link-local addresses (such as cloud IMDS
+// 169.254.169.254), DNS hostnames, and non-HTTP schemes are rejected.
 func validateUPnPURL(rawURL string, gateway, responder netip.Addr) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -70,23 +70,14 @@ func validateUPnPURL(rawURL string, gateway, responder netip.Addr) (*url.URL, er
 	if gw.IsValid() && ip == gw {
 		return u, nil
 	}
-	if resp.IsValid() && ip == resp && (ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
+	if resp.IsValid() && ip == resp && ip.IsPrivate() {
 		return u, nil
 	}
 	return nil, fmt.Errorf("%w: host %s does not match gateway %s or lan responder %s", errUPnPUnsafeURL, ip, gw, resp)
 }
 
 func (c *Client) upnpHTTPClient() *http.Client {
-	if c.cfg.httpClient != nil {
-		return c.cfg.httpClient
-	}
-	return &http.Client{
-		// Refuse all redirects so a malicious router cannot redirect a
-		// validated LAN URL to an arbitrary host.
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("portmap: upnp redirects disabled")
-		},
-	}
+	return c.httpClient
 }
 
 type ssdpHit struct {

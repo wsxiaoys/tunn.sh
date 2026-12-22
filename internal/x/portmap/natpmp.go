@@ -73,6 +73,9 @@ func decodeNATPMPMapUDPResponse(resp []byte, wantInternalPort uint16) (extPort u
 		return 0, 0, errors.New("portmap: nat-pmp returned port 0")
 	}
 	lifetimeSec := binary.BigEndian.Uint32(resp[12:16])
+	if lifetimeSec == 0 {
+		return 0, 0, errors.New("portmap: nat-pmp returned zero lifetime")
+	}
 	return extPort, time.Duration(lifetimeSec) * time.Second, nil
 }
 

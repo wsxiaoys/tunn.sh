@@ -28,8 +28,9 @@ const (
 var (
 	// errPCPVersionMismatch indicates the server rejected PCP v2 (typically a
 	// NAT-PMP v0 server replying with version 0 / UNSUPP_VERSION).
-	errPCPVersionMismatch = errors.New("portmap: pcp version unsupported")
-	errPCPInvalidResponse = errors.New("portmap: invalid pcp response")
+	errPCPVersionMismatch   = errors.New("portmap: pcp version unsupported")
+	errPCPInvalidResponse   = errors.New("portmap: invalid pcp response")
+	errPCPNonPublicExternal = errors.New("portmap: pcp returned non-public external address")
 )
 
 func encodePCPMapRequest(localIP netip.Addr, internalPort, suggestedPort uint16, suggestedIP netip.Addr, lifetimeSec uint32, nonce [12]byte) []byte {
@@ -98,10 +99,16 @@ func decodePCPMapResponse(resp []byte, wantNonce [12]byte, wantInternalPort uint
 		return Mapping{}, errPCPInvalidResponse
 	}
 	lifetimeSec := binary.BigEndian.Uint32(resp[4:8])
+	if lifetimeSec == 0 {
+		return Mapping{}, errors.New("portmap: pcp returned zero lifetime")
+	}
 	extPort := binary.BigEndian.Uint16(resp[42:44])
+	if extPort == 0 {
+		return Mapping{}, errPCPInvalidResponse
+	}
 	extIP := netip.AddrFrom16([16]byte(resp[44:60])).Unmap()
-	if extPort == 0 || !isPublicIPv4(extIP) {
-		return Mapping{}, errors.New("portmap: pcp returned non-public external address")
+	if !isPublicIPv4(extIP) {
+		return Mapping{}, errPCPNonPublicExternal
 	}
 	return Mapping{
 		External: netip.AddrPortFrom(extIP, extPort),
@@ -124,7 +131,17 @@ func (c *Client) mapPCP(ctx context.Context, gw, localIP netip.Addr, nonce [12]b
 	if err != nil {
 		return Mapping{}, err
 	}
-	return decodePCPMapResponse(resp, nonce, c.cfg.Port)
+	m, err := decodePCPMapResponse(resp, nonce, c.cfg.Port)
+	if errors.Is(err, errPCPNonPublicExternal) {
+		// The gateway installed a live mapping with a non-public (e.g.
+		// double-NAT / CGNAT) external IP; best-effort delete it so we don't
+		// leave a dangling entry in the router table.
+		dctx, cancel := context.WithTimeout(context.Background(), c.cfg.deleteTimeout)
+		_ = c.deletePCP(dctx, gw, localIP, nonce)
+		cancel()
+		return Mapping{}, err
+	}
+	return m, err
 }
 
 func (c *Client) deletePCP(ctx context.Context, gw, localIP netip.Addr, nonce [12]byte) error {
@@ -178,8 +195,8 @@ func udpExchange(ctx context.Context, target netip.AddrPort, req []byte, retryIn
 				}
 				return nil, err
 			}
-			if raddr.AddrPort().Addr().Unmap() != wantIP {
-				continue // ignore packets from unexpected hosts
+			if raddr.AddrPort().Addr().Unmap() != wantIP || raddr.Port != int(target.Port()) {
+				continue // ignore packets from unexpected hosts or ports
 			}
 			out := make([]byte, n)
 			copy(out, buf[:n])

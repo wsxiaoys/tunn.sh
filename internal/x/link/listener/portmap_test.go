@@ -372,3 +372,51 @@ func TestBuildCandidatesWithPortMapDedupesHostAndSrflx4(t *testing.T) {
 		t.Fatalf("expected 1 srflx for pmMatchesHost, got %+v", got2)
 	}
 }
+
+func TestPortMapStateSetCandidateAfterClose(t *testing.T) {
+	t.Parallel()
+
+	var (
+		fake    *fakePortMapper
+		updates atomic.Int32
+	)
+	l, err := New(Config{
+		HostKey:     hostKey(t),
+		Stun:        StunConfig{Primary: "127.0.0.1:1"},
+		DisableMDNS: true,
+		OnUpdate:    func() { updates.Add(1) },
+		newPortMapper: func(cfg portmap.Config) portMapper {
+			fake = newFakePortMapper(cfg)
+			return fake
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Direct setCandidate after close must return false and keep cand nil.
+	c := &link.Candidate{Type: "srflx", Host: "198.51.100.30", Port: 53000}
+	if l.pm.setCandidate(c) {
+		t.Fatal("setCandidate after close = true, want false")
+	}
+	if got := l.pm.candidate(); got != nil {
+		t.Fatalf("candidate after close = %+v, want nil", got)
+	}
+
+	// Late OnChange callback after Close must not populate cand or fire OnUpdate.
+	fake.emit(portmap.Mapping{
+		External: netip.MustParseAddrPort("198.51.100.30:53000"),
+		Internal: uint16(l.Port()),
+		Lifetime: 10 * time.Minute,
+		Protocol: portmap.ProtocolPCP,
+	})
+	if got := l.pm.candidate(); got != nil {
+		t.Fatalf("candidate after late emit = %+v, want nil", got)
+	}
+	if updates.Load() != 0 {
+		t.Fatalf("OnUpdate called %d times after Close, want 0", updates.Load())
+	}
+}

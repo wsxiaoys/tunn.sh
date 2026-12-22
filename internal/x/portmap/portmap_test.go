@@ -491,6 +491,7 @@ func TestValidateUPnPURLSSRFGuard(t *testing.T) {
 	gw := netip.MustParseAddr("192.168.1.1")
 	respLAN := netip.MustParseAddr("192.168.1.254")
 	respLL := netip.MustParseAddr("169.254.10.1")
+	respIMDS := netip.MustParseAddr("169.254.169.254")
 	respPub := netip.MustParseAddr("203.0.113.5")
 
 	cases := []struct {
@@ -502,7 +503,9 @@ func TestValidateUPnPURLSSRFGuard(t *testing.T) {
 	}{
 		{"matches_gateway", "http://192.168.1.1:5000/desc.xml", gw, gw, true},
 		{"matches_private_responder", "http://192.168.1.254:5000/ctl", gw, respLAN, true},
-		{"matches_link_local_responder", "http://169.254.10.1:5000/ctl", gw, respLL, true},
+		{"allow_link_local_when_gateway", "http://169.254.10.1:5000/ctl", respLL, respLL, true},
+		{"reject_link_local_non_gateway_responder", "http://169.254.10.1:5000/ctl", gw, respLL, false},
+		{"reject_imds_non_gateway", "http://169.254.169.254/latest/meta-data/", gw, respIMDS, false},
 		{"reject_public_ip", "http://1.1.1.1/evil", gw, gw, false},
 		{"reject_public_matching_responder", "http://203.0.113.5:5000/ctl", gw, respPub, false},
 		{"reject_unrelated_private_ip", "http://192.168.1.99:5000/ctl", gw, respLAN, false},
@@ -675,5 +678,115 @@ func TestQuietFailureWhenUnsupported(t *testing.T) {
 	}
 	if logBuf.Len() != 0 {
 		t.Errorf("expected quiet failure with no log spam, got %q", logBuf.String())
+	}
+}
+
+func TestPCPNonPublicExternalTriggersBestEffortDelete(t *testing.T) {
+	t.Parallel()
+	cgnatIP := netip.MustParseAddr("100.64.20.5")
+	var (
+		mu         sync.Mutex
+		firstNonce [12]byte
+		delNonce   [12]byte
+		deletedCh  = make(chan struct{}, 1)
+	)
+
+	srvAddr := startMockUDP(t, func(conn *net.UDPConn, raddr *net.UDPAddr, pkt []byte) {
+		if len(pkt) < 60 || pkt[0] != pcpVersion || pkt[1] != pcpOpcodeMap {
+			return
+		}
+		lifetime := binary.BigEndian.Uint32(pkt[4:8])
+		mu.Lock()
+		if lifetime == 0 {
+			copy(delNonce[:], pkt[24:36])
+			mu.Unlock()
+			resp := buildPCPMapResponse(pkt, pcpResultSuccess, 0, 0, netip.IPv4Unspecified())
+			_, _ = conn.WriteToUDP(resp, raddr)
+			select {
+			case deletedCh <- struct{}{}:
+			default:
+			}
+			return
+		}
+		copy(firstNonce[:], pkt[24:36])
+		mu.Unlock()
+		resp := buildPCPMapResponse(pkt, pcpResultSuccess, 600, 45100, cgnatIP)
+		_, _ = conn.WriteToUDP(resp, raddr)
+	})
+
+	c := New(Config{
+		Port:          51827,
+		deleteTimeout: 500 * time.Millisecond,
+		pcpAddr:       srvAddr,
+	})
+	var nonce [12]byte
+	nonce[0] = 0xab
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	m, err := c.mapPCP(ctx, netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.1"), nonce, netip.AddrPort{})
+	if err == nil || m.Valid() {
+		t.Fatalf("mapPCP = (%+v, %v), want non-public error and invalid mapping", m, err)
+	}
+	select {
+	case <-deletedCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected best-effort PCP delete after non-public external IP")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if delNonce != firstNonce {
+		t.Fatalf("delete nonce %x != initial nonce %x", delNonce, firstNonce)
+	}
+}
+
+func TestZeroLifetimeRejectedPCPAndNATPMP(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pcp_zero_lifetime", func(t *testing.T) {
+		t.Parallel()
+		var nonce [12]byte
+		nonce[0] = 0x42
+		req := encodePCPMapRequest(netip.MustParseAddr("192.168.1.10"), 51828, 51828, netip.Addr{}, 1200, nonce)
+		resp := buildPCPMapResponse(req, pcpResultSuccess, 0, 51828, netip.MustParseAddr("198.51.100.10"))
+		if _, err := decodePCPMapResponse(resp, nonce, 51828); err == nil {
+			t.Fatal("expected error for PCP lifetimeSec == 0, got nil")
+		}
+	})
+
+	t.Run("natpmp_zero_lifetime", func(t *testing.T) {
+		t.Parallel()
+		resp := make([]byte, natpmpMapRespLen)
+		resp[0] = natpmpVersion
+		resp[1] = natpmpRespBit | natpmpOpMapUDP
+		binary.BigEndian.PutUint16(resp[8:10], 51828)
+		binary.BigEndian.PutUint16(resp[10:12], 51828)
+		binary.BigEndian.PutUint32(resp[12:16], 0)
+		if _, _, err := decodeNATPMPMapUDPResponse(resp, 51828); err == nil {
+			t.Fatal("expected error for NAT-PMP lifetimeSec == 0, got nil")
+		}
+	})
+}
+
+func TestStartAfterCloseIsNoOp(t *testing.T) {
+	t.Parallel()
+	var lookups atomic.Int32
+	c := New(Config{
+		Port: 51829,
+		LookupGateway: func() (netip.Addr, netip.Addr, bool) {
+			lookups.Add(1)
+			return netip.Addr{}, netip.Addr{}, false
+		},
+	})
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	c.Start(context.Background())
+	time.Sleep(50 * time.Millisecond)
+	if lookups.Load() != 0 {
+		t.Fatalf("LookupGateway called %d times after Close, want 0", lookups.Load())
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
 	}
 }

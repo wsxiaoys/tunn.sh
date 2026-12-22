@@ -99,8 +99,12 @@ type Client struct {
 	startOnce sync.Once
 	closeOnce sync.Once
 	cancelMu  sync.Mutex
+	closed    bool
 	cancel    context.CancelFunc
 	done      chan struct{}
+
+	httpClient    *http.Client
+	httpTransport *http.Transport
 
 	refreshCh chan struct{}
 	netCh     chan struct{}
@@ -135,19 +139,39 @@ func New(cfg Config) *Client {
 		refreshCh: make(chan struct{}, 1),
 		netCh:     make(chan struct{}, 1),
 	}
+	if cfg.httpClient != nil {
+		c.httpClient = cfg.httpClient
+	} else {
+		c.httpTransport = &http.Transport{
+			Proxy: nil, // LAN UPnP must never route through HTTP_PROXY
+		}
+		c.httpClient = &http.Client{
+			Transport: c.httpTransport,
+			// Refuse all redirects so a malicious router cannot redirect a
+			// validated LAN URL to an arbitrary host.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("portmap: upnp redirects disabled")
+			},
+		}
+	}
 	c.resetNonceLocked()
 	return c
 }
 
 // Start begins asynchronous port-mapping discovery and renewal. It returns
-// immediately and is safe to call at most once (subsequent calls are no-ops).
+// immediately and is safe to call at most once (subsequent calls or calls
+// after Close are no-ops).
 func (c *Client) Start(ctx context.Context) {
 	if c == nil || c.cfg.Port == 0 {
 		return
 	}
 	c.startOnce.Do(func() {
-		lctx, cancel := context.WithCancel(ctx)
 		c.cancelMu.Lock()
+		if c.closed {
+			c.cancelMu.Unlock()
+			return
+		}
+		lctx, cancel := context.WithCancel(ctx)
 		c.cancel = cancel
 		c.done = make(chan struct{})
 		c.cancelMu.Unlock()
@@ -201,6 +225,7 @@ func (c *Client) Close() error {
 	}
 	c.closeOnce.Do(func() {
 		c.cancelMu.Lock()
+		c.closed = true
 		cancel := c.cancel
 		done := c.done
 		c.cancelMu.Unlock()
@@ -209,6 +234,9 @@ func (c *Client) Close() error {
 		}
 		if done != nil {
 			<-done
+		}
+		if c.httpTransport != nil {
+			c.httpTransport.CloseIdleConnections()
 		}
 	})
 	return nil
@@ -323,6 +351,9 @@ func (c *Client) probeOnce(ctx context.Context) time.Duration {
 	// Fast-path renewal on the previously working protocol.
 	if cachedProto != "" {
 		if m, svc, err := c.tryProtocol(pctx, cachedProto, gw, localIP, nonce, prevExt, cachedSvc); err == nil && m.Valid() {
+			if ctx.Err() != nil {
+				return c.cfg.retryDelay
+			}
 			c.setMapping(m, gw, localIP, svc)
 			return c.renewDelay(m.Lifetime)
 		}
@@ -337,6 +368,9 @@ func (c *Client) probeOnce(ctx context.Context) time.Duration {
 	}
 
 	m, svc, err := c.probeAll(pctx, gw, localIP, nonce, prevExt)
+	if ctx.Err() != nil {
+		return c.cfg.retryDelay
+	}
 	if err != nil || !m.Valid() {
 		c.clearMapping(true)
 		return c.cfg.retryDelay

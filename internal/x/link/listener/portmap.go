@@ -23,6 +23,7 @@ type portMapper interface {
 // callbacks (publish, refreshStatus) or mapper.Close().
 type portmapState struct {
 	mu     sync.Mutex
+	closed bool
 	cand   *link.Candidate
 	mapper portMapper
 	cancel context.CancelFunc
@@ -41,6 +42,9 @@ func (p *portmapState) candidate() *link.Candidate {
 func (p *portmapState) setCandidate(c *link.Candidate) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
 	if sameCandidate(p.cand, c) {
 		return false
 	}
@@ -78,6 +82,7 @@ func (p *portmapState) networkChanged() {
 
 func (p *portmapState) close() {
 	p.mu.Lock()
+	p.closed = true
 	cancel := p.cancel
 	m := p.mapper
 	p.cancel = nil
