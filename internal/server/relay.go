@@ -254,14 +254,7 @@ func (s *Server) relayOffers(ctx context.Context, caller, ip, hostB string, t *m
 				}
 			}
 		} else {
-			select {
-			case extRelays = <-extCh:
-			default:
-				select {
-				case extRelays = <-extCh:
-				case <-extCtx.Done():
-				}
-			}
+			extRelays = <-extCh
 		}
 		if len(extRelays) > 0 {
 			offers = append(offers, s.setupExternalRelays(ctx, caller, hostB, t, extRelays, sigTimeout)...)
@@ -313,10 +306,10 @@ func (s *Server) setAmpNegCache(upstreamName, roomID string, ttlSec int) {
 	if ttlSec <= 0 {
 		return
 	}
-	ttl := time.Duration(ttlSec) * time.Second
-	if ttl > maxAmpNegCacheTTL {
-		ttl = maxAmpNegCacheTTL
+	if maxSec := int(maxAmpNegCacheTTL / time.Second); ttlSec > maxSec {
+		ttlSec = maxSec
 	}
+	ttl := time.Duration(ttlSec) * time.Second
 	exp := ampNow().Add(ttl)
 	s.ampNegCacheMu.Lock()
 	if s.ampNegCache == nil {

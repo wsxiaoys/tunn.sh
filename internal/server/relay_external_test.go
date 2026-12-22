@@ -514,6 +514,90 @@ func TestRelayAmpNegativeCache(t *testing.T) {
 			t.Fatalf("ampNegCache len = %d after 500 and network error, want 0", n)
 		}
 	})
+
+	t.Run("key_isolated_per_upstream_and_room", func(t *testing.T) {
+		var ampAHits, ampBHits atomic.Int32
+		ampA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ampAHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"relays":[],"cache_ttl_sec":60}`)
+		}))
+		t.Cleanup(ampA.Close)
+
+		ampB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ampBHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"relays":[{"name":"asia-relay","host":"38.55.96.70","port":41641}]}`)
+		}))
+		t.Cleanup(ampB.Close)
+
+		f, _ := newAmpRelayFixture(t, map[string]string{
+			"amp-a": ampA.URL,
+			"amp-b": ampB.URL,
+		}, "", capRelayHello(40001), false)
+
+		// Call 1 in room1 populates negative cache for (amp-a, room1).
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		if err != nil {
+			t.Fatalf("room1 call 1: %v", err)
+		}
+		if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "asia-relay" {
+			t.Fatalf("room1 call 1 resp = %+v, want asia-relay", resp)
+		}
+		if ampAHits.Load() != 1 || ampBHits.Load() != 1 {
+			t.Fatalf("after room1 call 1 hits = (amp-a=%d, amp-b=%d), want (1, 1)", ampAHits.Load(), ampBHits.Load())
+		}
+
+		// Call 2 in room1 within TTL: amp-a is suppressed, amp-b is still called.
+		advance(10 * time.Second)
+		resp, err = f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		if err != nil {
+			t.Fatalf("room1 call 2: %v", err)
+		}
+		if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "asia-relay" {
+			t.Fatalf("room1 call 2 resp = %+v, want asia-relay", resp)
+		}
+		if ampAHits.Load() != 1 {
+			t.Fatalf("room1 call 2 amp-a hits = %d, want 1 (cached for room1)", ampAHits.Load())
+		}
+		if ampBHits.Load() != 2 {
+			t.Fatalf("room1 call 2 amp-b hits = %d, want 2 (not suppressed by amp-a cache)", ampBHits.Load())
+		}
+
+		// Second room on the same server: (amp-a, room1) cache must not suppress amp-a for room2.
+		_, adminKey2 := mintSigner(t)
+		room2, err := f.s.Mesh.Store.CreateRoom(adminKey2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetKey2 := testKey(t)
+		nd2, err := f.s.Mesh.EnrollNode(room2.ID, targetKey2, store.EnrollNodeOptions{
+			ExpectedRev: room2.Rev,
+			Name:        "gpu2",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessB2, _ := connectNodeTunnel(t, f.s, targetKey2, capRelayHello(40002))
+		serveRelayNode(sessB2, nil)
+		waitFor(t, "room2 node online", func() bool { return len(f.s.Mesh.Online(room2.ID)) == 1 })
+
+		resp, err = f.s.relaySignal(t.Context(), adminKey2, "198.51.100.5", nd2.Name, capCallerReq())
+		if err != nil {
+			t.Fatalf("room2 call 1: %v", err)
+		}
+		if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "asia-relay" {
+			t.Fatalf("room2 call 1 resp = %+v, want asia-relay", resp)
+		}
+		if ampAHits.Load() != 2 {
+			t.Fatalf("room2 call 1 amp-a hits = %d, want 2 (not suppressed by room1 cache)", ampAHits.Load())
+		}
+		if ampBHits.Load() != 3 {
+			t.Fatalf("room2 call 1 amp-b hits = %d, want 3", ampBHits.Load())
+		}
+	})
 }
 
 func TestRelayExternalCapabilityGate(t *testing.T) {
@@ -787,6 +871,74 @@ func TestRelayExternalTiming(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Not t.Parallel(): mutates package-level externalRelayTimeout.
+func TestRelayAmpSlowSiblingKeepsFastOffer(t *testing.T) {
+	oldExt := externalRelayTimeout
+	externalRelayTimeout = 120 * time.Millisecond
+	defer func() { externalRelayTimeout = oldExt }()
+
+	ampFast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"relays":[{"name":"asia-relay","host":"38.55.96.70","port":41641}]}`)
+	}))
+	t.Cleanup(ampFast.Close)
+
+	done := make(chan struct{})
+	ampSlow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-done:
+		}
+	}))
+	t.Cleanup(func() {
+		close(done)
+		ampSlow.Close()
+	})
+
+	f, _ := newAmpRelayFixture(t, map[string]string{
+		"amp-fast": ampFast.URL,
+		"amp-slow": ampSlow.URL,
+	}, "", capRelayHello(40001), false)
+
+	wantCand := link.Candidate{Type: "host", Host: "38.55.96.70", Port: 41641}
+	for i := 0; i < 5; i++ {
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, capCallerReq())
+		if err != nil {
+			t.Fatalf("iter %d: relaySignal: %v", i, err)
+		}
+		if !resp.OK || len(resp.Relays) != 1 {
+			t.Fatalf("iter %d: RelayResp = %+v, want OK=true with 1 amp offer", i, resp)
+		}
+		offer := resp.Relays[0]
+		if offer.Name != "asia-relay" || !offer.Amp {
+			t.Fatalf("iter %d: offer = %+v, want Name=asia-relay Amp=true", i, offer)
+		}
+		if len(offer.Candidates) != 1 || offer.Candidates[0] != wantCand {
+			t.Fatalf("iter %d: offer.Candidates = %+v, want [%+v]", i, offer.Candidates, wantCand)
+		}
+	}
+
+	exitReq := capCallerReq()
+	exitReq.Exit = true
+	for i := 0; i < 2; i++ {
+		resp, err := f.s.relaySignal(t.Context(), f.adminKey, "198.51.100.5", f.nodeName, exitReq)
+		if err != nil {
+			t.Fatalf("exit iter %d: relaySignal: %v", i, err)
+		}
+		if !resp.OK || len(resp.Relays) != 1 {
+			t.Fatalf("exit iter %d: RelayResp = %+v, want OK=true with 1 amp offer", i, resp)
+		}
+		offer := resp.Relays[0]
+		if offer.Name != "asia-relay" || !offer.Amp {
+			t.Fatalf("exit iter %d: offer = %+v, want Name=asia-relay Amp=true", i, offer)
+		}
+		if len(offer.Candidates) != 1 || offer.Candidates[0] != wantCand {
+			t.Fatalf("exit iter %d: offer.Candidates = %+v, want [%+v]", i, offer.Candidates, wantCand)
+		}
+	}
 }
 
 func TestRelayExitAmpOnly(t *testing.T) {
