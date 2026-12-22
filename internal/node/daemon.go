@@ -80,6 +80,10 @@ var (
 	// Seamable for tests.
 	currentUserID = defaultCurrentUserID
 
+	// currentUsername returns the current OS username for loginctl linger
+	// operations on Linux. Seamable for tests.
+	currentUsername = defaultCurrentUsername
+
 	// signalStopEvent signals a running Windows daemon's named graceful-stop
 	// Event so it can flush lease removal before falling back to killPID.
 	// Seamable for tests; no-op returning false on Unix.
@@ -103,6 +107,14 @@ func defaultCurrentUserID() (string, error) {
 	return u.Username, nil
 }
 
+func defaultCurrentUsername() string {
+	u, err := user.Current()
+	if err != nil {
+		return ""
+	}
+	return u.Username
+}
+
 // stopEventName returns the per-state-dir Windows named Event name used for
 // graceful shutdown signaling between Disconnect and a running daemon.
 func stopEventName(stateDir string) string {
@@ -113,13 +125,21 @@ func stopEventName(stateDir string) string {
 // InstallResult describes what InstallDaemon installed: the unit / pid file it
 // wrote, whether it fell back to a self-managed detached process (no usable
 // user service manager), whether a boot-level (system) task was installed on
-// Windows, and — for the fallback — the command to place in a container
-// entrypoint or startup hook so the node also survives a restart.
+// Windows, systemd linger state on Linux, and — for the fallback — the command
+// to place in a container entrypoint or startup hook so the node also survives
+// a restart.
 type InstallResult struct {
 	Path     string
 	Fallback bool
 	System   bool
-	Command  string
+	// Linger reports that systemd user lingering is confirmed enabled (Linux
+	// systemd --user installs only; false on other platforms and fallback).
+	Linger bool
+	// LingerDisabled reports that systemd-logind reported Linger=no and
+	// enabling linger failed (Linux systemd --user installs only; false on
+	// other platforms and fallback).
+	LingerDisabled bool
+	Command        string
 }
 
 // InstallDaemon installs and starts a user-level autostart unit (systemd
@@ -157,7 +177,12 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 	case "linux":
 		if usersvc.SystemdReachable(runService) {
 			if path, err := usersvc.InstallSystemd(home, spec, opt); err == nil {
-				return InstallResult{Path: path}, nil
+				st := usersvc.EnsureLinger(runService, log, currentUsername())
+				return InstallResult{
+					Path:           path,
+					Linger:         st == usersvc.LingerEnabled,
+					LingerDisabled: st == usersvc.LingerDisabled,
+				}, nil
 			} else {
 				fmt.Fprintf(log, "tunn.sh: systemd --user install failed (%v); using a background node\n", err)
 			}

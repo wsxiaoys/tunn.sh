@@ -2,6 +2,7 @@ package usersvc
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -158,4 +159,63 @@ func UninstallSystemd(home, unitName string, run Runner) ([]string, error) {
 		actions = append(actions, "reloaded the systemd user manager")
 	}
 	return actions, nil
+}
+
+// LingerState describes whether systemd-logind lingering is enabled for a user.
+type LingerState int
+
+const (
+	LingerUnknown LingerState = iota
+	LingerDisabled
+	LingerEnabled
+)
+
+// ProbeLinger queries systemd-logind once for whether lingering is enabled for
+// user. Any runner error, empty user, or unexpected output yields LingerUnknown
+// so callers never act on an ambiguous probe.
+func ProbeLinger(run Runner, user string) LingerState {
+	if user == "" {
+		return LingerUnknown
+	}
+	out, err := run("loginctl", "show-user", user, "-p", "Linger")
+	if err != nil {
+		return LingerUnknown
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		switch strings.TrimSpace(line) {
+		case "Linger=yes":
+			return LingerEnabled
+		case "Linger=no":
+			return LingerDisabled
+		}
+	}
+	return LingerUnknown
+}
+
+// EnableLinger asks systemd-logind to enable lingering for user without
+// privilege escalation.
+func EnableLinger(run Runner, user string) error {
+	return verb(run, "loginctl", "enable-linger", user)
+}
+
+// EnsureLinger checks whether lingering is enabled for user and, when
+// systemd-logind explicitly reports Linger=no, tries to enable it once. If
+// enabling fails, it writes a single operator warning to log with the manual
+// command and returns LingerDisabled.
+func EnsureLinger(run Runner, log io.Writer, user string) LingerState {
+	if user == "" {
+		return LingerUnknown
+	}
+	st := ProbeLinger(run, user)
+	if st != LingerDisabled {
+		return st
+	}
+	if err := EnableLinger(run, user); err != nil {
+		if log != nil {
+			detail := strings.Join(strings.Fields(err.Error()), " ")
+			fmt.Fprintf(log, "tunn.sh: systemd linger is not enabled for %s and could not be enabled automatically (%s); the node stops when you log out and will not start at boot until you run: sudo loginctl enable-linger %s\n", user, detail, user)
+		}
+		return LingerDisabled
+	}
+	return LingerEnabled
 }

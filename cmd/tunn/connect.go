@@ -211,8 +211,11 @@ func runConnect(args []string, stderr io.Writer) int {
 		return 0
 	}
 	startDesc := "starts at login · reconnects automatically"
-	if res.System {
+	switch {
+	case res.System || res.Linger:
 		startDesc = "starts at boot · survives sign-out · reconnects automatically"
+	case res.LingerDisabled:
+		startDesc = "starts at login · stops when you log out · reconnects automatically"
 	}
 	fmt.Fprintf(stderr, "✔ installed %s\n"+
 		"  %s\n"+
