@@ -51,9 +51,9 @@ func startNatlabPCPGateway(t *testing.T, ep *natlab.Endpoint) (port uint16, mapp
 			sugPort := binary.BigEndian.Uint16(buf[42:44])
 
 			resp := make([]byte, 60)
-			resp[0] = 2          // PCP v2
-			resp[1] = 0x80 | 1   // Response | MAP
-			resp[3] = 0          // SUCCESS
+			resp[0] = 2                   // PCP v2
+			resp[1] = 0x80 | 1            // Response | MAP
+			resp[3] = 0                   // SUCCESS
 			copy(resp[24:36], buf[24:36]) // nonce
 			resp[36] = 17                 // UDP
 			copy(resp[40:42], buf[40:42]) // internal port

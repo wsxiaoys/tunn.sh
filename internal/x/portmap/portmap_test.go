@@ -69,7 +69,7 @@ func buildPCPMapResponse(req []byte, resultCode uint8, lifetime uint32, extPort 
 	binary.BigEndian.PutUint32(resp[8:12], 12345) // epoch
 	if len(req) >= 60 {
 		copy(resp[24:36], req[24:36]) // nonce
-		resp[36] = req[36]           // proto
+		resp[36] = req[36]            // proto
 		copy(resp[40:42], req[40:42])
 	}
 	binary.BigEndian.PutUint16(resp[42:44], extPort)
@@ -174,11 +174,11 @@ func TestPCPVersionMismatchFallsBackToNATPMP(t *testing.T) {
 	t.Parallel()
 	extIP := netip.MustParseAddr("203.0.113.77")
 	var (
-		pcpReqs    atomic.Int32
-		natpmpExt  atomic.Int32
-		natpmpMap  atomic.Int32
-		natpmpDel  atomic.Int32
-		deletedCh  = make(chan struct{}, 1)
+		pcpReqs   atomic.Int32
+		natpmpExt atomic.Int32
+		natpmpMap atomic.Int32
+		natpmpDel atomic.Int32
+		deletedCh = make(chan struct{}, 1)
 	)
 
 	srvAddr := startMockUDP(t, func(conn *net.UDPConn, raddr *net.UDPAddr, pkt []byte) {
@@ -330,10 +330,10 @@ func TestUPnPIGDv1AndV2AndDelete(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name           string
-		descXML        string
-		wantService    string
-		permLeaseOnly  bool
+		name          string
+		descXML       string
+		wantService   string
+		permLeaseOnly bool
 	}{
 		{
 			name:        "v2_preferred_over_v1",

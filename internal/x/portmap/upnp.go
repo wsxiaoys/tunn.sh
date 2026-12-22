@@ -25,11 +25,11 @@ const (
 	upnpDeviceIGD2 = "urn:schemas-upnp-org:device:InternetGatewayDevice:2"
 	upnpDeviceIGD1 = "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
 
-	upnpMaxXMLBytes    = 256 << 10 // 256 KiB cap on device description & SOAP responses
-	upnpDescription    = "tunn.sh"
-	upnpErrOnlyPerm    = 725 // OnlyPermanentLeasesSupported
-	upnpSSDPMaxWait    = 900 * time.Millisecond
-	upnpMaxLocations   = 8
+	upnpMaxXMLBytes  = 256 << 10 // 256 KiB cap on device description & SOAP responses
+	upnpDescription  = "tunn.sh"
+	upnpErrOnlyPerm  = 725 // OnlyPermanentLeasesSupported
+	upnpSSDPMaxWait  = 900 * time.Millisecond
+	upnpMaxLocations = 8
 )
 
 var (
