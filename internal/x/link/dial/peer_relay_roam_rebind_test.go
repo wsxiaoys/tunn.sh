@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/internal/natlab"
 	"tunn.sh/internal/x/link/internal/resume"
+	"tunn.sh/internal/x/testing/natlab"
 )
 
 // destFilterConn wraps a net.PacketConn and optionally blocks writes to a

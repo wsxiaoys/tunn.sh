@@ -20,9 +20,9 @@ import (
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/internal/natlab"
 	"tunn.sh/internal/x/link/listener"
 	"tunn.sh/internal/x/stun"
+	"tunn.sh/internal/x/testing/natlab"
 )
 
 type pingNatlabTransport struct {

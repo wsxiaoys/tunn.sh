@@ -1,7 +1,7 @@
 package dial
 
 // Integration tests that drive the real dial/STUN/QUIC/resume code paths over
-// the in-process natlab virtual WAN (internal/x/link/internal/natlab), rather than a loopback
+// the in-process natlab virtual WAN (internal/x/testing/natlab), rather than a loopback
 // socket with a shimmed punch. They exercise real dual-STUN classification,
 // real Cone↔Cone UDP hole punching (the node's own spray opens its pinhole), and
 // the resume engine over an impaired (latency + loss) link.
@@ -26,10 +26,10 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/internal/natlab"
 	"tunn.sh/internal/x/link/internal/resume"
 	"tunn.sh/internal/x/link/linktest"
 	"tunn.sh/internal/x/stun"
+	"tunn.sh/internal/x/testing/natlab"
 )
 
 // natAddr renders a virtual AddrPort as the *net.UDPAddr production code

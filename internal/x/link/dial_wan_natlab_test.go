@@ -12,8 +12,8 @@ import (
 
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
-	"tunn.sh/internal/x/link/internal/natlab"
 	"tunn.sh/internal/x/link/linktest"
+	"tunn.sh/internal/x/testing/natlab"
 )
 
 type natlabMemCacheStore struct {

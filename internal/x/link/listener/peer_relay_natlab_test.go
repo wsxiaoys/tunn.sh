@@ -14,8 +14,8 @@ import (
 
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/geneve"
-	"tunn.sh/internal/x/link/internal/natlab"
 	"tunn.sh/internal/x/stun"
+	"tunn.sh/internal/x/testing/natlab"
 )
 
 func echoPing(st io.ReadWriter, payload []byte) error {

@@ -505,19 +505,27 @@ func TestWindowsClientDeps(t *testing.T) {
 	}
 }
 
-// Production entrypoints must not link the standard-library testing package
-// (which registers global -test.* flags on flag.CommandLine and bloats binaries).
+// Production entrypoints and embeddable libraries must not link the
+// standard-library testing package (which registers global -test.* flags on
+// flag.CommandLine and bloats binaries) or internal/x/testing test helpers.
 func TestNoTestingDeps(t *testing.T) {
 	t.Parallel()
 	targets := []string{
 		"./cmd/tunn",
 		"./cmd/tunn.sh",
 		"./cmd/libtunn",
+		"./internal/tnet",
+	}
+	bad := []string{
+		"testing",
+		"tunn.sh/internal/x/testing",
 	}
 	for _, pkg := range targets {
 		for _, d := range deps(t, pkg) {
-			if matchesBadDep(d, "testing") {
-				t.Errorf("%s links %s", pkg, d)
+			for _, b := range bad {
+				if matchesBadDep(d, b) {
+					t.Errorf("%s links %s", pkg, d)
+				}
 			}
 		}
 	}

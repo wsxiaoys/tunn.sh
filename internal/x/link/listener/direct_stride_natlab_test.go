@@ -16,8 +16,8 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/internal/natlab"
 	"tunn.sh/internal/x/stun"
+	"tunn.sh/internal/x/testing/natlab"
 )
 
 // TestServePunchSymmetricCallerStrideNatlab drives the real node servePunch →

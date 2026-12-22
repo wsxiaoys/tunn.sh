@@ -17,8 +17,8 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/internal/natlab"
 	"tunn.sh/internal/x/link/internal/resume"
+	"tunn.sh/internal/x/testing/natlab"
 )
 
 // TestAcceptUpgradePolicy pins the unified speed-selection comparator when
