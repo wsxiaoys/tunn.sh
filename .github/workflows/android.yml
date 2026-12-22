@@ -87,6 +87,7 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.50.1'
           channel: stable
           cache: true
 
@@ -97,15 +98,14 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      # Install the exact NDK version pinned by the installed Flutter SDK and
-      # export ANDROID_NDK_HOME so both `make dial-lib-android` and Gradle use it.
-      - name: install Flutter-pinned Android NDK
+      # Install the exact NDK version pinned in flutter/android/app/build.gradle.kts
+      # and export ANDROID_NDK_HOME so both `make dial-lib-android` and Gradle use it.
+      - name: install pinned Android NDK
         run: |
           set -eu
-          flutter_root="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
-          gradle_utils="$flutter_root/packages/flutter_tools/lib/src/android/gradle_utils.dart"
-          ndk_ver=$(sed -nE "/ndkVersion[[:space:]]*=[[:space:]]*['\"][0-9]/{s/.*ndkVersion[[:space:]]*=[[:space:]]*['\"]([0-9][0-9.]*)['\"].*/\1/p;q}" "$gradle_utils")
-          : "${ndk_ver:?failed to determine Flutter ndkVersion from $gradle_utils}"
+          gradle_file="flutter/android/app/build.gradle.kts"
+          ndk_ver=$(sed -nE 's/^[[:space:]]*ndkVersion[[:space:]]*=[[:space:]]*"([0-9][0-9.]*)".*/\1/p' "$gradle_file" | head -n1)
+          : "${ndk_ver:?failed to determine ndkVersion from $gradle_file}"
           sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
           : "${sdk_root:?ANDROID_SDK_ROOT is not set}"
           ndk_home="$sdk_root/ndk/$ndk_ver"
@@ -297,9 +297,13 @@ jobs:
             exit 1
           fi
 
-      - name: delete the service-account key
+      - name: clean up signing secrets and service-account key
         if: always()
-        run: rm -f "${{ runner.temp }}/play-service-account.json"
+        run: |
+          rm -f "${{ runner.temp }}/play-service-account.json" \
+                "${{ runner.temp }}/release.jks" \
+                flutter/android/app/google-services.json \
+                flutter/android/key.properties
 
       - name: summarise
         run: |

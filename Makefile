@@ -227,10 +227,13 @@ loadtest: build
 preview:
 	@PREVIEW=1 $(GO) test ./internal/tui/ -run TestPreview -count=1 -v
 
-## webui: install deps and build the embedded `tunn up` web UI into cmd/tunn/webui/dist/
+cmd/tunn/webui/node_modules/.package-lock.json: cmd/tunn/webui/package-lock.json
+	cd cmd/tunn/webui && npm ci --no-audit --no-fund
+
+## webui: install deps (when lockfile changes) and build the embedded `tunn up` web UI into cmd/tunn/webui/dist/
 .PHONY: webui
-webui:
-	cd cmd/tunn/webui && npm ci --no-audit --no-fund && npm run build && touch dist/.gitkeep
+webui: cmd/tunn/webui/node_modules/.package-lock.json
+	cd cmd/tunn/webui && npm run build && touch dist/.gitkeep
 
 ## webui-dev: run the `tunn up` web UI Vite dev server
 .PHONY: webui-dev
@@ -275,7 +278,7 @@ tidy:
 ## clean: remove build artifacts, generated web UI dist, and local dev state
 .PHONY: clean
 clean:
-	rm -rf bin $(STATE) cmd/tunn/webui/node_modules
+	rm -rf bin $(DIST) $(STATE) cmd/tunn/webui/node_modules web/app/node_modules
 	@mkdir -p cmd/tunn/webui/dist
 	find cmd/tunn/webui/dist -mindepth 1 ! -name .gitkeep -exec rm -rf {} +
 	@touch cmd/tunn/webui/dist/.gitkeep

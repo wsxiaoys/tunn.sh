@@ -114,7 +114,7 @@ jobs:
           if grep -qE '^(web/app/|\.github/workflows/build\.yml$)' <<< "$files"; then
             web_app_changed=true
           fi
-          if grep -qE '^(cmd/tunn/webui/|cmd/tunn/up\.go$|cmd/tunn/up_localapi\.go$|cmd/tunn/up_exit\.go$|cmd/tunn/up_exit_test\.go$|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if grep -qE '^(cmd/tunn/webui/|cmd/tunn/up\.go$|cmd/tunn/up_localapi\.go$|cmd/tunn/up_exit\.go$|cmd/tunn/up_exit_test\.go$|cmd/tunn/up_serve\.go$|\.github/workflows/build\.yml$)' <<< "$files"; then
             web_ui_changed=true
           fi
 
@@ -253,6 +253,7 @@ jobs:
           cache: true
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.50.1'
           channel: stable
           cache: true
       - name: flutter pub get & iOS simulator config
@@ -391,6 +392,7 @@ jobs:
           cache: true
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.50.1'
           channel: stable
           cache: true
       - name: flutter pub get
@@ -464,6 +466,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.50.1'
           channel: stable
           cache: true
       - uses: actions/setup-java@v4
@@ -578,6 +581,7 @@ jobs:
           cache-dependency-path: cmd/tunn/webui/package-lock.json
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.50.1'
           channel: stable
           cache: true
       - name: flutter pub get

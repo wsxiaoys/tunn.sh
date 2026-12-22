@@ -26,7 +26,7 @@ val keyProperties = Properties().apply {
 android {
     namespace = "sh.tunn.app"
     compileSdk = flutter.compileSdkVersion
-    ndkVersion = flutter.ndkVersion
+    ndkVersion = "28.2.13676358"
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
