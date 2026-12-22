@@ -1247,3 +1247,155 @@ func TestMixedProxyDirectRoutingAndBypassIP(t *testing.T) {
 	dialSOCKS("example.com", 443, "exit")
 	dialSOCKS("1.1.1.1", 443, "exit")
 }
+
+func TestMixedProxyRejectsInvalidTunnHostsLocally(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		exitCalls     []string
+		directCalls   []string
+		tunnDialCalls []string
+		tunnHTTPCalls []string
+	)
+	resetCalls := func() {
+		mu.Lock()
+		exitCalls = nil
+		directCalls = nil
+		tunnDialCalls = nil
+		tunnHTTPCalls = nil
+		mu.Unlock()
+	}
+	assertNoUpstreamCalls := func(t *testing.T, label string) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if len(exitCalls) != 0 || len(directCalls) != 0 || len(tunnDialCalls) != 0 || len(tunnHTTPCalls) != 0 {
+			t.Fatalf("%s invoked upstream dialer: exit=%v direct=%v dialTunn=%v tunnHTTP=%v",
+				label, exitCalls, directCalls, tunnDialCalls, tunnHTTPCalls)
+		}
+	}
+
+	c := NewClient(ClientConfig{
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{
+				Session: &fakeExitSession{
+					node: node.Name,
+					dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
+						mu.Lock()
+						exitCalls = append(exitCalls, net.JoinHostPort(host, fmt.Sprintf("%d", port)))
+						mu.Unlock()
+						return nil, fmt.Errorf("unexpected exit dial %s:%d", host, port)
+					},
+				},
+				PathKind: "direct-wan",
+			}, nil
+		},
+	})
+	defer c.Close()
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	srv, err := NewMixedServer(MixedConfig{
+		Addr:   "127.0.0.1:0",
+		Client: c,
+		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
+			mu.Lock()
+			tunnDialCalls = append(tunnDialCalls, fmt.Sprintf("%s:%d", node, port))
+			mu.Unlock()
+			return nil, fmt.Errorf("unexpected DialTunn %s:%d", node, port)
+		},
+		TunnHTTPHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			tunnHTTPCalls = append(tunnHTTPCalls, r.Host)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}),
+		DirectDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			mu.Lock()
+			directCalls = append(directCalls, addr)
+			mu.Unlock()
+			return nil, fmt.Errorf("unexpected direct dial %s", addr)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMixedServer: %v", err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+	proxyAddr := ln.Addr().String()
+
+	badHosts := []string{
+		"a.b.tunn",
+		"sub.node.tunn.",
+		".tunn",
+		".tunn.",
+		"-bad.tunn",
+		"bad_label.tunn",
+		"A.B.TUNN",
+	}
+
+	for _, host := range badHosts {
+		// 1. SOCKS5 CONNECT
+		resetCalls()
+		sc, rep := socks5Connect(t, proxyAddr, socks5CmdConnect, host, 8080)
+		_ = sc.Close()
+		if rep != socks5RepConnectionNotAllowed {
+			t.Fatalf("SOCKS5 CONNECT %q rep = 0x%02x, want 0x%02x", host, rep, socks5RepConnectionNotAllowed)
+		}
+		assertNoUpstreamCalls(t, "SOCKS5 CONNECT "+host)
+
+		// 2. HTTP CONNECT
+		resetCalls()
+		hc, err := net.Dial("tcp", proxyAddr)
+		if err != nil {
+			t.Fatalf("Dial HTTP CONNECT %q: %v", host, err)
+		}
+		_, _ = fmt.Fprintf(hc, "CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", host, host)
+		hresp, err := http.ReadResponse(bufio.NewReader(hc), &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			_ = hc.Close()
+			t.Fatalf("HTTP CONNECT %q ReadResponse: %v", host, err)
+		}
+		hbody, _ := io.ReadAll(hresp.Body)
+		_ = hresp.Body.Close()
+		_ = hc.Close()
+		if hresp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("HTTP CONNECT %q status = %d, want 502 (body %q)", host, hresp.StatusCode, string(hbody))
+		}
+		if !strings.Contains(string(hbody), "invalid .tunn host") {
+			t.Fatalf("HTTP CONNECT %q body = %q, want invalid .tunn host error", host, string(hbody))
+		}
+		assertNoUpstreamCalls(t, "HTTP CONNECT "+host)
+
+		// 3. Plain HTTP forward
+		resetCalls()
+		fc, err := net.Dial("tcp", proxyAddr)
+		if err != nil {
+			t.Fatalf("Dial plain HTTP %q: %v", host, err)
+		}
+		_, _ = fmt.Fprintf(fc, "GET http://%s:8080/test HTTP/1.1\r\nHost: %s:8080\r\nConnection: close\r\n\r\n", host, host)
+		fresp, err := http.ReadResponse(bufio.NewReader(fc), &http.Request{Method: http.MethodGet})
+		if err != nil {
+			_ = fc.Close()
+			t.Fatalf("plain HTTP %q ReadResponse: %v", host, err)
+		}
+		fbody, _ := io.ReadAll(fresp.Body)
+		_ = fresp.Body.Close()
+		_ = fc.Close()
+		if fresp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("plain HTTP %q status = %d, want 502 (body %q)", host, fresp.StatusCode, string(fbody))
+		}
+		if !strings.Contains(string(fbody), "invalid .tunn host") {
+			t.Fatalf("plain HTTP %q body = %q, want invalid .tunn host error", host, string(fbody))
+		}
+		assertNoUpstreamCalls(t, "plain HTTP "+host)
+	}
+}

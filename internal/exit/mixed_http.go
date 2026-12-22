@@ -114,6 +114,9 @@ func (s *MixedServer) handleHTTPForward(conn net.Conn, br *bufio.Reader, bw *buf
 			writeHTTPError(bw, http.StatusBadGateway, ErrTunnNotRouted.Error(), true)
 			return false
 		}
+	} else if hasTunnSuffix(host) {
+		writeHTTPError(bw, http.StatusBadGateway, fmt.Errorf("%w: invalid .tunn host %q", ErrAddrNotAllowed, host).Error(), true)
+		return false
 	}
 
 	outReq := req.Clone(s.ctx)

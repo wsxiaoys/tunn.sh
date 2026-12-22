@@ -257,13 +257,12 @@ func (p *Prober) UnwatchPunch(token string) {
 	p.waiter.unwatchPunch(token)
 }
 
-// PeerRelayTargets expands up to maxPeerRelays relay offers into dialable
-// ProbeTargets, filtering unreachable candidates and binding each offer's
-// pinned TLS config and Geneve VNI/token.
+// PeerRelayTargets expands up to maxPeerRelays in-room relay offers and up to
+// maxPeerRelays amp relay offers into dialable ProbeTargets (matching live
+// dial), filtering unreachable candidates and binding each offer's pinned TLS
+// config and Geneve VNI/token.
 func (p *Prober) PeerRelayTargets(ctx context.Context, srflx *link.Candidate, offers []link.RelayOffer, flags byte, dbg func(string, ...any)) []ProbeTarget {
-	if len(offers) > maxPeerRelays {
-		offers = offers[:maxPeerRelays]
-	}
+	offers = selectPeerRelayOffers(offers, nil)
 	var targets []ProbeTarget
 	for _, off := range offers {
 		pub, err := parseHostKey(off.TargetHostKey)

@@ -216,6 +216,12 @@ func (p *Proxy) Reset() (string, error) {
 	return p.srv.Reset()
 }
 
+func (p *Proxy) resetExit() {
+	if p != nil && p.srv != nil {
+		p.srv.ResetExit()
+	}
+}
+
 // Close stops the proxy listener, closes active connections, and waits for the
 // listener goroutine to exit. Close is safe for concurrent use and idempotent.
 func (p *Proxy) Close() error {

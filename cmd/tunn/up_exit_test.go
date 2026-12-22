@@ -1234,3 +1234,118 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 		t.Fatalf("MixedServer.IsBypassIP(%s) = false after AddBypassIP", ampIP)
 	}
 }
+
+func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	upFetchExitNodes = func(_ context.Context, _ string) ([]exitNodeInfo, error) {
+		return []exitNodeInfo{
+			{Name: "exit-a", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-a"},
+			{Name: "exit-b", Status: "online", Relay: true, NAT: "full-cone", HostKey: "hk-b"},
+		}, nil
+	}
+
+	ipA := netip.MustParseAddr("93.184.216.34")
+	ipB := netip.MustParseAddr("93.184.216.35")
+	upExitDial = func(_ string, _ io.Writer) exit.DialFunc {
+		return func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
+			switch node.Name {
+			case "exit-a":
+				return exit.DialResult{Session: &fakeExitSession{}, PathKind: string(exit.StatusDirectWAN), RemoteIP: ipA}, nil
+			case "exit-b":
+				return exit.DialResult{Session: &fakeExitSession{}, PathKind: string(exit.StatusDirectWAN), RemoteIP: ipB}, nil
+			default:
+				return exit.DialResult{}, fmt.Errorf("unexpected node %q", node.Name)
+			}
+		}
+	}
+
+	var capturedSrv *exit.MixedServer
+	origNewExitServer := upNewExitServer
+	upNewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
+		cfg.ResolveDirect = func(context.Context, string) ([]netip.Addr, error) { return nil, nil }
+		srv, err := origNewExitServer(cfg)
+		capturedSrv = srv
+		return srv, err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	readyCh := make(chan string, 1)
+	doneCh := make(chan int, 1)
+	var stderr strings.Builder
+	go func() {
+		doneCh <- serveUp(ctx, upDaemonConfig{
+			Addr:       "127.0.0.1:0",
+			Relay:      "relay.example.test:2222",
+			LogPath:    upLogPath(),
+			Foreground: true,
+			OnReady:    func(bound string) { readyCh <- bound },
+		}, &stderr)
+	}()
+
+	var addr string
+	select {
+	case addr = <-readyCh:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatalf("serveUp did not become ready (stderr %q)", stderr.String())
+	}
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	postExit := func(body string) {
+		t.Helper()
+		resp, err := http.Post("http://"+addr+"/v1/exit", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST /v1/exit: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /v1/exit %s -> %d: %s", body, resp.StatusCode, b)
+		}
+	}
+
+	// Fetch nodes so POST /v1/exit accepts exit-a and exit-b.
+	r, err := http.Get("http://" + addr + "/v1/exit")
+	if err != nil {
+		t.Fatalf("GET /v1/exit: %v", err)
+	}
+	_ = r.Body.Close()
+
+	// 1. Select exit-a: ipA is bypassed dynamically via exitClient.RemoteIP().
+	postExit(`{"enabled":true,"node":"exit-a"}`)
+	if !capturedSrv.IsBypassIP(ipA) {
+		t.Fatalf("IsBypassIP(%s) = false while exit-a is active", ipA)
+	}
+	if capturedSrv.IsBypassIP(ipB) {
+		t.Fatalf("IsBypassIP(%s) = true while exit-a is active", ipB)
+	}
+
+	// 2. Switch to exit-b: ipA is no longer bypassed, ipB is bypassed.
+	postExit(`{"node":"exit-b"}`)
+	if capturedSrv.IsBypassIP(ipA) {
+		t.Fatalf("IsBypassIP(%s) = true after switching to exit-b (should not be permanently pinned)", ipA)
+	}
+	if !capturedSrv.IsBypassIP(ipB) {
+		t.Fatalf("IsBypassIP(%s) = false while exit-b is active", ipB)
+	}
+
+	// 3. Disable exit: neither IP is bypassed.
+	postExit(`{"enabled":false}`)
+	if capturedSrv.IsBypassIP(ipA) || capturedSrv.IsBypassIP(ipB) {
+		t.Fatalf("IsBypassIP after disable: ipA=%v ipB=%v, want false/false",
+			capturedSrv.IsBypassIP(ipA), capturedSrv.IsBypassIP(ipB))
+	}
+}

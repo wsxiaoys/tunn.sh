@@ -153,7 +153,7 @@ func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTr
 				return releaseRoam
 			}
 		}
-		res, err := exitdial.DialExit(ctx, exitdial.ExitDialConfig{
+		return exitdial.DialExit(ctx, exitdial.ExitDialConfig{
 			BuildDialConfig: func(_ context.Context, target string) dial.Config {
 				dcfg := dial.Config{
 					Relay:          relay,
@@ -182,10 +182,6 @@ func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTr
 			SignerSource: signerSource,
 			OnConnected:  onConnected,
 		}, node)
-		if err == nil && onBypassIP != nil && res.RemoteIP.IsValid() {
-			onBypassIP(res.RemoteIP)
-		}
-		return res, err
 	}
 }
 

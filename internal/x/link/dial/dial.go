@@ -263,9 +263,12 @@ type Config struct {
 	OnRoute func(link.Route)
 
 	// OnPeerEndpoint, when non-nil, is invoked with the IP of each external
-	// peer-relay offer candidate and with the winning exit peer IP. Intended
-	// for callers (e.g. the TUN engine) that must route tunnel endpoints
-	// directly instead of through the exit tunnel. It must not block.
+	// peer-relay offer candidate and dialed peer-relay endpoint. Direct exit
+	// node IPs are not reported here because callers track the active exit
+	// session's RemoteIP dynamically (clearing it on exit switch or disable).
+	// Intended for callers (e.g. the TUN engine and MixedServer) that must
+	// route relay endpoints directly instead of through the exit tunnel. It
+	// must not block.
 	OnPeerEndpoint func(netip.Addr)
 
 	// OnLink is called with the resume transport's link state: true once the

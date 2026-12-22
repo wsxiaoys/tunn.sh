@@ -680,6 +680,8 @@ func TestRelayExternalErrorsAndValidation(t *testing.T) {
 			{"name":"","host":"203.0.113.9","port":7777},
 			{"name":"bad-space","host":"203.0.113.9 bad","port":7777},
 			{"name":"bad-slash","host":"203.0.113.9/24","port":7777},
+			{"name":"bad-hostname","host":"relay-a.example.com","port":7777},
+			{"name":"bad-zoned-v6","host":"fe80::1%en0","port":7777},
 			{"name":"bad-port-0","host":"203.0.113.9","port":0},
 			{"name":"bad-port-high","host":"203.0.113.9","port":70000},
 			{"name":"bad-empty-host","host":"","port":7777}
@@ -730,7 +732,8 @@ func TestRelayExternalErrorsAndValidation(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, `{"relays":[
 				{"name":"bad","host":"http://bad","port":7777},
-				{"name":"relay-hostname","host":"relay-a.example.com","port":7777}
+				{"name":"relay-hostname","host":"relay-a.example.com","port":7777},
+				{"name":"relay-v6","host":"2001:db8::9","port":7777}
 			]}`)
 		}))
 		t.Cleanup(upstream.Close)
@@ -740,14 +743,14 @@ func TestRelayExternalErrorsAndValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("relaySignal: %v", err)
 		}
-		if !resp.OK || len(resp.Relays) != 2 || resp.Relays[0].Name != "inroom-relay" || resp.Relays[1].Name != "relay-hostname" {
-			t.Fatalf("RelayResp = %+v, want [inroom-relay, relay-hostname]", resp)
+		if !resp.OK || len(resp.Relays) != 2 || resp.Relays[0].Name != "inroom-relay" || resp.Relays[1].Name != "relay-v6" {
+			t.Fatalf("RelayResp = %+v, want [inroom-relay, relay-v6]", resp)
 		}
 		if resp.Relays[0].Amp {
 			t.Fatalf("inroom-relay offer.Amp = true, want false")
 		}
 		if !resp.Relays[1].Amp {
-			t.Fatalf("relay-hostname offer.Amp = false, want true")
+			t.Fatalf("relay-v6 offer.Amp = false, want true")
 		}
 	})
 }

@@ -468,31 +468,8 @@ func (s *Server) queryAmpRelaysTimeout(ctx context.Context, upstreamName string,
 }
 
 func isValidExternalRelayHost(host string) bool {
-	if host == "" {
-		return false
-	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.Zone() == ""
-	}
-	if len(host) > 253 {
-		return false
-	}
-	labels := strings.Split(host, ".")
-	for _, label := range labels {
-		if len(label) == 0 || len(label) > 63 {
-			return false
-		}
-		if label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for i := 0; i < len(label); i++ {
-			c := label[i]
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
-				return false
-			}
-		}
-	}
-	return true
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Zone() == ""
 }
 
 func (s *Server) setupExternalRelays(ctx context.Context, caller, hostB string, tB *mesh.Target, relays []externalRelay, timeout time.Duration) []link.RelayOffer {
