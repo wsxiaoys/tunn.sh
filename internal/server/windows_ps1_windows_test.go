@@ -325,6 +325,9 @@ func TestWindowsPS1ConnectScriptsParse(t *testing.T) {
 	scripts := map[string]string{
 		"bootstrap-ssh":      bootstrapScriptPS1(pub, cs, "", connectOpts{ps1: true, system: true, shell: "pwsh -NoLogo"}),
 		"bootstrap-https-fg": bootstrapScriptPS1(pub, cs, "https://releases.example.com/v1", connectOpts{ps1: true, foreground: true, session: true}),
+		"install-ssh":        installSnippetPS1(pub, cs, ""),
+		"install-https":      installSnippetPS1(pub, cs, "https://releases.example.com/v1"),
+		"install-http":       installSnippetHTTPPS1(pub, cs, "", "https://tunn.sh"),
 		"no-client":          noClientScriptPS1,
 		"denied":             deniedScriptPS1(pub, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest"),
 		"invite-error":       inviteErrorScriptPS1(pub, "this invite code is invalid, expired or already used"),
@@ -352,15 +355,284 @@ func TestWindowsPS1ConnectScriptsParse(t *testing.T) {
 	}
 }
 
-func runPS(t *testing.T, psExe string, env []string, script string) string {
-	t.Helper()
+// TestWindowsPS1UpgradeLive exercises upgrading an existing stale tunn.exe via
+// `install --ps1` and `connect --ps1` under real Windows PowerShell 5.1 and
+// PowerShell 7+, including locked leftover `tunn.exe.old` and locked `tunn.exe`
+// failure handling. Kept serial because it writes the User PATH registry.
+func TestWindowsPS1UpgradeLive(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skipf("ssh not on PATH: %v", err)
+	}
+
+	// Build a real tunn-windows-<arch>.exe binary for the server to hand out.
+	clientsDir := t.TempDir()
+	clientName := fmt.Sprintf("tunn-windows-%s.exe", runtime.GOARCH)
+	builtClient := filepath.Join(clientsDir, clientName)
+	buildCmd := exec.Command("go", "build", "-o", builtClient, "../../cmd/tunn")
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build tunn.exe: %v\n%s", err, out)
+	}
+	wantSHA, err := selfupdate.FileSHA256(builtClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a tiny helper exe once to stand in as a stale existing tunn.exe.
+	// If executed, it writes a marker file named by TUNN_STALE_MARKER.
+	helperDir := t.TempDir()
+	helperSrc := filepath.Join(helperDir, "main.go")
+	helperCode := `package main
+
+import "os"
+
+func main() {
+	if p := os.Getenv("TUNN_STALE_MARKER"); p != "" {
+		_ = os.WriteFile(p, []byte("ran"), 0o644)
+	}
+}
+`
+	if err := os.WriteFile(helperSrc, []byte(helperCode), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	staleHelper := filepath.Join(helperDir, "stale-helper.exe")
+	helperBuild := exec.Command("go", "build", "-o", staleHelper, helperSrc)
+	helperBuild.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := helperBuild.CombinedOutput(); err != nil {
+		t.Fatalf("build stale helper: %v\n%s", err, out)
+	}
+	staleHelperBytes, err := os.ReadFile(staleHelper)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Bind an ephemeral loopback port and start a real tunn.sh SSH server.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	publicAddr := "127.0.0.1:" + port
+
+	srvDir := t.TempDir()
+	srv, err := New(Config{
+		Addr:        ln.Addr().String(),
+		Public:      publicAddr,
+		HostKeyPath: filepath.Join(srvDir, "host_ed25519"),
+		RoomsDir:    filepath.Join(srvDir, "rooms"),
+		ClientsDir:  clientsDir,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	go func() { _ = srv.SSH.Serve(ln) }()
+
+	// Generate a throwaway room-owner SSH key so `install`, `download`, and
+	// `connect --ps1` all succeed against the in-process server.
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := gossh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.Mesh.Store.CreateRoom(store.KeyString(sshPub)); err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+
+	keyDir := t.TempDir()
+	keyPath := filepath.Join(keyDir, "caller_ed25519")
+	pemBlock, err := gossh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(pemBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restrictWindowsKeyACL(t, keyPath)
+
+	// Save and restore User PATH registry value so the test leaves the runner clean.
+	origUserPath := getWindowsUserPath(t)
+	t.Cleanup(func() { setWindowsUserPath(t, origUserPath) })
+
+	// Discover available PowerShell binaries: Windows PowerShell 5.1 and PS 7+.
+	var shells []struct {
+		name string
+		exe  string
+	}
+	for _, cand := range []struct{ name, bin string }{
+		{"powershell-5.1", "powershell.exe"},
+		{"pwsh-7", "pwsh.exe"},
+	} {
+		if p, err := exec.LookPath(cand.bin); err == nil {
+			shells = append(shells, struct{ name, exe string }{cand.name, p})
+		}
+	}
+	if len(shells) == 0 {
+		t.Fatal("neither powershell.exe nor pwsh.exe found on PATH")
+	}
+
+	sshBase := fmt.Sprintf("ssh -i %s -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o BatchMode=yes", keyPath)
+
+	listOldEntries := func(t *testing.T, cacheDir string) []string {
+		t.Helper()
+		entries, err := os.ReadDir(cacheDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", cacheDir, err)
+		}
+		var found []string
+		for _, e := range entries {
+			if strings.HasPrefix(strings.ToLower(e.Name()), "tunn.exe.old") {
+				found = append(found, e.Name())
+			}
+		}
+		return found
+	}
+
+	for _, sh := range shells {
+		sh := sh
+		t.Run(sh.name, func(t *testing.T) {
+			newCaseEnv := func(t *testing.T, extra map[string]string) (string, string, []string) {
+				t.Helper()
+				home := filepath.Join(t.TempDir(), "dev user")
+				cacheDir := filepath.Join(home, ".cache", "tunn.sh")
+				if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				installedBin := filepath.Join(cacheDir, "tunn.exe")
+				t.Cleanup(func() {
+					stopExeProcesses(installedBin)
+				})
+				overrides := map[string]string{
+					"USERPROFILE":  home,
+					"HOME":         home,
+					"TUNN_SSH":     sshBase,
+					"TUNN_CACHE":   "",
+					"TUNN_RUNTIME": t.TempDir(),
+				}
+				for k, v := range extra {
+					overrides[k] = v
+				}
+				return cacheDir, installedBin, replaceEnv(os.Environ(), overrides)
+			}
+
+			// (a) Unlocked stale tunn.exe upgrades cleanly with no .old* leftovers.
+			t.Run("upgrade_unlocked", func(t *testing.T) {
+				cacheDir, installedBin, env := newCaseEnv(t, nil)
+				if err := os.WriteFile(installedBin, staleHelperBytes, 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				cmd := fmt.Sprintf(`%s -p %s 127.0.0.1 install --ps1 | Out-String | iex`, sshBase, port)
+				out := runPS(t, sh.exe, env, cmd)
+				if strings.Contains(out, "could not replace") {
+					t.Fatalf("unexpected replace error in output:\n%s", out)
+				}
+				gotSHA, err := selfupdate.FileSHA256(installedBin)
+				if err != nil {
+					t.Fatalf("upgraded tunn.exe missing: %v", err)
+				}
+				if gotSHA != wantSHA {
+					t.Fatalf("upgraded tunn.exe SHA256 = %s, want %s", gotSHA, wantSHA)
+				}
+				if old := listOldEntries(t, cacheDir); len(old) != 0 {
+					t.Fatalf("unexpected .old* leftovers in %s: %v", cacheDir, old)
+				}
+			})
+
+			// (b) Stale tunn.exe + locked leftover tunn.exe.old still upgrades cleanly
+			// and leaves the locked tunn.exe.old untouched.
+			t.Run("upgrade_with_locked_stale_old", func(t *testing.T) {
+				cacheDir, installedBin, env := newCaseEnv(t, nil)
+				if err := os.WriteFile(installedBin, staleHelperBytes, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				oldPath := filepath.Join(cacheDir, "tunn.exe.old")
+				lockedOldBytes := []byte("locked-stale-old-binary")
+				if err := os.WriteFile(oldPath, lockedOldBytes, 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				cmd := fmt.Sprintf(
+					`$lock = [System.IO.File]::Open(%s, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read); `+
+						`try { %s -p %s 127.0.0.1 install --ps1 | Out-String | iex } finally { $lock.Dispose() }`,
+					psq(oldPath), sshBase, port,
+				)
+				out := runPS(t, sh.exe, env, cmd)
+				if strings.Contains(out, "could not replace") {
+					t.Fatalf("unexpected replace error in output:\n%s", out)
+				}
+				gotSHA, err := selfupdate.FileSHA256(installedBin)
+				if err != nil {
+					t.Fatalf("upgraded tunn.exe missing: %v", err)
+				}
+				if gotSHA != wantSHA {
+					t.Fatalf("upgraded tunn.exe SHA256 = %s, want %s", gotSHA, wantSHA)
+				}
+				gotOld, err := os.ReadFile(oldPath)
+				if err != nil {
+					t.Fatalf("locked tunn.exe.old missing: %v", err)
+				}
+				if !bytes.Equal(gotOld, lockedOldBytes) {
+					t.Fatalf("locked tunn.exe.old modified: got %q, want %q", gotOld, lockedOldBytes)
+				}
+				old := listOldEntries(t, cacheDir)
+				if len(old) != 1 || !strings.EqualFold(old[0], "tunn.exe.old") {
+					t.Fatalf("unexpected .old* entries in %s: %v (want only [tunn.exe.old])", cacheDir, old)
+				}
+			})
+
+			// (c) Locked stale tunn.exe fails connect --ps1 loudly with a replace error
+			// (not a fetch error) and never executes the stale binary.
+			t.Run("connect_locked_stale_bin_aborts", func(t *testing.T) {
+				markerPath := filepath.Join(t.TempDir(), "stale.ran")
+				_, installedBin, env := newCaseEnv(t, map[string]string{
+					"TUNN_STALE_MARKER": markerPath,
+				})
+				if err := os.WriteFile(installedBin, staleHelperBytes, 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				cmd := fmt.Sprintf(
+					`$lock = [System.IO.File]::Open(%s, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read); `+
+						`try { %s -p %s 127.0.0.1 connect --ps1 | Out-String | iex } finally { $lock.Dispose() }`,
+					psq(installedBin), sshBase, port,
+				)
+				out, err := runPSAllowError(sh.exe, env, cmd)
+				if err == nil {
+					t.Fatalf("connect --ps1 unexpectedly succeeded with locked stale tunn.exe:\n%s", out)
+				}
+				if !strings.Contains(out, "could not replace") {
+					t.Fatalf("expected 'could not replace' in output:\n%s", out)
+				}
+				if strings.Contains(out, "could not fetch") {
+					t.Fatalf("output must not misreport replace failure as 'could not fetch':\n%s", out)
+				}
+				if _, statErr := os.Stat(markerPath); !os.IsNotExist(statErr) {
+					t.Fatalf("stale helper binary was executed (marker %s exists, err=%v):\n%s", markerPath, statErr, out)
+				}
+			})
+		})
+	}
+}
+
+func runPSAllowError(psExe string, env []string, script string) (string, error) {
 	cmd := exec.Command(psExe, "-NoProfile", "-NonInteractive", "-Command", script)
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func runPS(t *testing.T, psExe string, env []string, script string) string {
+	t.Helper()
+	out, err := runPSAllowError(psExe, env, script)
 	if err != nil {
 		t.Fatalf("%s failed: %v\noutput:\n%s", psExe, err, out)
 	}
-	return string(out)
+	return out
 }
 
 func restrictWindowsKeyACL(t *testing.T, keyPath string) {

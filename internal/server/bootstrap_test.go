@@ -421,7 +421,7 @@ func TestInstallSnippetPS1(t *testing.T) {
 		"if ($null -ne $proc) { $proc.Dispose() }",
 		"-p 2222 example.com download $platform",
 		"System.Security.Cryptography.SHA256",
-		`"$bin.old"`,
+		`"$bin.old.$PID"`,
 		"Move-Item -LiteralPath $bak -Destination $bin -Force",
 		"[Environment]::GetEnvironmentVariable('Path', 'User')",
 		"[Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')",

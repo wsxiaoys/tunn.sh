@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -214,6 +215,25 @@ func ReplaceFile(src, dst string) error {
 	return ReplaceFileWith(src, dst, os.Rename)
 }
 
+// removeStaleBackups best-effort deletes dst.old and any dst.old.* files in
+// dst's directory, ignoring failures (e.g. a locked binary on Windows).
+func removeStaleBackups(dst string) {
+	dir := filepath.Dir(dst)
+	base := filepath.Base(dst)
+	oldExact := base + ".old"
+	oldPrefix := base + ".old."
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if name == oldExact || strings.HasPrefix(name, oldPrefix) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
 // ReplaceFileWith is ReplaceFile with a caller-supplied rename function (for
 // tests). When rename is nil it defaults to os.Rename.
 func ReplaceFileWith(src, dst string, rename func(oldpath, newpath string) error) error {
@@ -222,18 +242,18 @@ func ReplaceFileWith(src, dst string, rename func(oldpath, newpath string) error
 	}
 	err := rename(src, dst)
 	if err == nil {
+		removeStaleBackups(dst)
 		return nil
 	}
 	if !isBusyRenameErr(err) {
 		return err
 	}
-	// Move the existing binary aside, install the new one, then drop the old.
-	// Remove any stale .old file first so it cannot block moving dst aside
-	// (common on Windows when a previous upgrade could not delete the running
-	// binary). If the move-aside fails (e.g. dst does not exist) there is
-	// nothing to restore, so surface the original rename error.
-	bak := dst + ".old"
-	_ = os.Remove(bak)
+	// Move the existing binary aside to a per-attempt unique backup name,
+	// install the new one, then best-effort remove stale backups. Using a
+	// unique name avoids colliding with a locked leftover .old file on Windows.
+	// If the move-aside fails (e.g. dst does not exist) there is nothing to
+	// restore, so surface the original rename error.
+	bak := dst + ".old." + strconv.Itoa(os.Getpid())
 	if rerr := rename(dst, bak); rerr != nil {
 		return err
 	}
@@ -243,7 +263,7 @@ func ReplaceFileWith(src, dst string, rename func(oldpath, newpath string) error
 		}
 		return err
 	}
-	_ = os.Remove(bak)
+	removeStaleBackups(dst)
 	return nil
 }
 
@@ -352,7 +372,7 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 	}
 
 	dst := filepath.Join(cfg.CacheDir, BinaryName())
-	_ = os.Remove(dst + ".old")
+	removeStaleBackups(dst)
 
 	f, err := os.CreateTemp(cfg.CacheDir, tempPatternFor(runtime.GOOS))
 	if err != nil {

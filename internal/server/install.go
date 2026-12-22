@@ -89,7 +89,7 @@ func installSnippetPS1(pub Public, clients *clientSet, dlBaseURL string) string 
 & {
 $ErrorActionPreference = 'Stop'
 ` + progress + fetch + `if (Test-Path -LiteralPath $bin) {
-  $prevCache = $env:TUNN_CACHE
+` + ps1UpgradeGuard("  ") + `  $prevCache = $env:TUNN_CACHE
   $prevSSH = $env:TUNN_SSH
   $prevEAP = $ErrorActionPreference
   $env:TUNN_CACHE = $cache
@@ -144,7 +144,7 @@ func installSnippetHTTPPS1(pub Public, clients *clientSet, dlBaseURL, reqBaseURL
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 ` + fetch + `if (Test-Path -LiteralPath $bin) {
-  $prevCache = $env:TUNN_CACHE
+` + ps1UpgradeGuard("  ") + `  $prevCache = $env:TUNN_CACHE
   $prevSSH = $env:TUNN_SSH
   $prevEAP = $ErrorActionPreference
   $env:TUNN_CACHE = $cache

@@ -78,26 +78,46 @@ func ps1PlatformSums(clients *clientSet) string {
 }
 
 // ps1VerifyAndInstall returns the PowerShell SHA-256 verification and atomic
-// install block (with .old swap fallback for locked binaries), indented by ind.
+// install block (with per-PID .old swap fallback for locked binaries and
+// best-effort cleanup of stale .old* backups), indented by ind.
 func ps1VerifyAndInstall(ind string) string {
 	return ind + `$got = Get-TunnSha256 $tmp` + "\n" +
 		ind + `if ($got -eq $sum) {` + "\n" +
 		ind + `  try {` + "\n" +
 		ind + `    Move-Item -LiteralPath $tmp -Destination $bin -Force` + "\n" +
 		ind + `  } catch {` + "\n" +
-		ind + `    $bak = "$bin.old"` + "\n" +
-		ind + `    if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }` + "\n" +
-		ind + `    Move-Item -LiteralPath $bin -Destination $bak -Force` + "\n" +
+		ind + `    $bak = "$bin.old.$PID"` + "\n" +
+		ind + `    try {` + "\n" +
+		ind + `      Move-Item -LiteralPath $bin -Destination $bak -Force` + "\n" +
+		ind + `    } catch {` + "\n" +
+		ind + `      throw "could not move locked $bin aside: $($_.Exception.Message)"` + "\n" +
+		ind + `    }` + "\n" +
 		ind + `    try {` + "\n" +
 		ind + `      Move-Item -LiteralPath $tmp -Destination $bin -Force` + "\n" +
 		ind + `    } catch {` + "\n" +
 		ind + `      try { Move-Item -LiteralPath $bak -Destination $bin -Force } catch {}` + "\n" +
-		ind + `      throw` + "\n" +
+		ind + `      throw "could not move new binary into ${bin}: $($_.Exception.Message)"` + "\n" +
 		ind + `    }` + "\n" +
-		ind + `    Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue` + "\n" +
+		ind + `  }` + "\n" +
+		ind + `  $oldFilter = [IO.Path]::GetFileName($bin) + '.old*'` + "\n" +
+		ind + `  Get-ChildItem -LiteralPath $cache -Filter $oldFilter -File -ErrorAction SilentlyContinue | ForEach-Object {` + "\n" +
+		ind + `    try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } catch {}` + "\n" +
 		ind + `  }` + "\n" +
 		ind + `} else {` + "\n" +
 		ind + `  [Console]::Error.WriteLine("tunn.sh: checksum mismatch for tunn client; $fallbackMsg")` + "\n" +
+		ind + `}` + "\n"
+}
+
+// ps1UpgradeGuard returns the PowerShell guard that aborts before running a
+// stale $bin when an upgrade was required ($need) but the on-disk binary still
+// does not match $sum.
+func ps1UpgradeGuard(ind string) string {
+	return ind + `if ($need) {` + "\n" +
+		ind + `  $curAfter = ''` + "\n" +
+		ind + `  try { $curAfter = Get-TunnSha256 $bin } catch {}` + "\n" +
+		ind + `  if ($curAfter -ne $sum) {` + "\n" +
+		ind + `    throw "tunn.sh: failed to upgrade tunn.exe; stop tunn (tunn down) and retry"` + "\n" +
+		ind + `  }` + "\n" +
 		ind + `}` + "\n"
 }
 
@@ -107,6 +127,7 @@ func ps1BuildInstallScript(clients *clientSet, sshExtraInit, fetchBody string) s
 $sum = if ($platform -and $sums.ContainsKey($platform)) { $sums[$platform] } else { '' }
 $sshSpec = if ($env:TUNN_SSH -and $env:TUNN_SSH.Trim()) { $env:TUNN_SSH.Trim() } else { 'ssh' }
 ` + sshExtraInit + `$fallbackMsg = if (Test-Path -LiteralPath $bin) { 'keeping existing tunn.exe' } else { 'falling back to ProxyJump' }
+$need = $false
 if (-not $sum) {
   [Console]::Error.WriteLine("tunn.sh: no tunn client for $platform; $fallbackMsg")
 } else {
@@ -122,7 +143,15 @@ if (-not $sum) {
       New-Item -ItemType Directory -Path $cache -Force | Out-Null
     }
     $tmp = "$bin.tmp.$PID.exe"
-` + fetchBody + `  }
+` + fetchBody + `    if ($fetched -and (Test-Path -LiteralPath $tmp)) {
+      try {
+` + ps1VerifyAndInstall("        ") + `      } catch {
+        [Console]::Error.WriteLine("tunn.sh: could not replace tunn.exe ($($_.Exception.Message)); stop tunn (tunn down) and retry")
+      } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+      }
+    }
+  }
 }
 ` + ps1PathSetup
 }
@@ -131,8 +160,8 @@ if (-not $sum) {
 // preamble that detects windows/amd64 or windows/arm64, fetches tunn.exe (over
 // HTTPS when dlBaseURL is configured, else over SSH download for local dev/tests),
 // verifies its SHA-256 digest, installs it at $cache\tunn.exe (moving a locked
-// binary aside to .old), and idempotently adds $cache to the User PATH and
-// current session PATH.
+// binary aside to .old.<PID>), and idempotently adds $cache to the User PATH
+// and current session PATH.
 func clientInstallScriptPS1(pub Public, clients *clientSet, dlBaseURL string) string {
 	if dlBaseURL != "" {
 		return clientInstallScriptHTTPPS1(clients, dlBaseURL, "")
@@ -146,6 +175,7 @@ $sshExe = $sshParts[0]
 $sshExtra = if ($sshParts.Length -gt 1) { ($sshParts[1..($sshParts.Length - 1)] -join ' ') + ' ' } else { '' }
 `
 	fetchBody := `    $proc = $null
+    $fetched = $false
     [Console]::Error.WriteLine("tunn.sh: fetching tunn client ($platform)")
     try {
       $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -168,14 +198,15 @@ $sshExtra = if ($sshParts.Length -gt 1) { ($sshParts[1..($sshParts.Length - 1)] 
       $proc.WaitForExit()
       $null = $errTask.GetAwaiter().GetResult()
       if ($proc.ExitCode -eq 0) {
-` + ps1VerifyAndInstall("        ") + `      } else {
+        $fetched = $true
+      } else {
         [Console]::Error.WriteLine("tunn.sh: could not fetch the tunn client; $fallbackMsg")
       }
     } catch {
       [Console]::Error.WriteLine("tunn.sh: could not fetch the tunn client ($($_.Exception.Message)); $fallbackMsg")
     } finally {
       if ($null -ne $proc) { $proc.Dispose() }
-      if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+      if (-not $fetched -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }
 `
 	return ps1BuildInstallScript(clients, sshExtraInit, fetchBody)
@@ -186,8 +217,8 @@ $sshExtra = if ($sshParts.Length -gt 1) { ($sshParts[1..($sshParts.Length - 1)] 
 // dlBaseURL is configured): detects windows/amd64 or windows/arm64, downloads
 // `<dlBaseURL>/tunn-windows-$arch.exe` (or `<reqBaseURL>/dl/windows/$arch`
 // when dlBaseURL is empty) via Invoke-WebRequest -UseBasicParsing, verifies
-// SHA-256, installs at $cache\tunn.exe (moving a locked binary aside to .old),
-// and idempotently adds $cache to User PATH and session PATH.
+// SHA-256, installs at $cache\tunn.exe (moving a locked binary aside to
+// .old.<PID>), and idempotently adds $cache to User PATH and session PATH.
 func clientInstallScriptHTTPPS1(clients *clientSet, dlBaseURL, reqBaseURL string) string {
 	dlBaseURL = strings.TrimRight(dlBaseURL, "/")
 	reqBaseURL = strings.TrimRight(reqBaseURL, "/")
@@ -196,16 +227,18 @@ func clientInstallScriptHTTPPS1(clients *clientSet, dlBaseURL, reqBaseURL string
 		urlExpr = psq(dlBaseURL) + ` + "/tunn-windows-$arch.exe"`
 	}
 	fetchBody := `    $url = ` + urlExpr + `
+    $fetched = $false
     [Console]::Error.WriteLine("tunn.sh: fetching tunn client ($platform)")
     try {
       try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
       } catch {}
       Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp
-` + ps1VerifyAndInstall("      ") + `    } catch {
+      $fetched = $true
+    } catch {
       [Console]::Error.WriteLine("tunn.sh: could not fetch the tunn client ($($_.Exception.Message)); $fallbackMsg")
     } finally {
-      if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+      if (-not $fetched -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }
 `
 	return ps1BuildInstallScript(clients, "", fetchBody)
@@ -253,7 +286,7 @@ $ErrorActionPreference = 'Stop'
 ` + progress + fetch + `if (-not (Test-Path -LiteralPath $bin)) {
   throw "tunn.sh: failed to install tunn.exe for $platform"
 }
-$prevCache = $env:TUNN_CACHE
+` + ps1UpgradeGuard("") + `$prevCache = $env:TUNN_CACHE
 $prevSSH = $env:TUNN_SSH
 $prevEAP = $ErrorActionPreference
 $env:TUNN_CACHE = $cache
