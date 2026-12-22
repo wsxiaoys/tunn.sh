@@ -3369,9 +3369,7 @@ func TestNatlabResumeRoamsQUICToSSH443WSAndUpgradesBack(t *testing.T) {
 		Candidates: []link.Candidate{candOf("host", nodeEP.PublicAddr())},
 	}
 	rc := newRoam443FakeTransport(punchResp, &refuseDirect, &block22, &wsHits, func(c net.Conn) {
-		// Give the in-memory :443 WS relay a small RTT (~30ms) so unblocked
-		// direct-wan QUIC cleanly wins the background upgrade even under -race.
-		_ = mgr.Serve(&slowConn{Conn: c, d: 15 * time.Millisecond})
+		_ = mgr.Serve(c)
 	})
 
 	var (

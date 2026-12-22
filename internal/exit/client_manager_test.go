@@ -826,13 +826,13 @@ func TestClientPeerRelayProbeRejectedWhenInsufficientMarginOrLossy(t *testing.T)
 	}{
 		{
 			name:      "fails 20pct ratio after tier bonus",
-			directRTT: 200 * time.Millisecond, // curCost = 170ms
-			relayRTT:  160 * time.Millisecond, // candCost = 135ms, gain = 35ms < 40ms (20% of 200ms)
+			directRTT: 200 * time.Millisecond, // curCost = 155ms
+			relayRTT:  160 * time.Millisecond, // candCost = 120ms, gain = 35ms < 40ms (20% of 200ms)
 		},
 		{
 			name:      "fails 25ms minimum gain",
-			directRTT: 100 * time.Millisecond, // curCost = 70ms
-			relayRTT:  75 * time.Millisecond,  // candCost = 50ms, gain = 20ms < 25ms
+			directRTT: 100 * time.Millisecond, // curCost = 55ms
+			relayRTT:  75 * time.Millisecond,  // candCost = 35ms, gain = 20ms < 25ms
 			threshold: 80 * time.Millisecond,
 		},
 		{
@@ -906,7 +906,7 @@ func TestClientPeerRelayUpgradesToFasterDirectAndDoesNotOscillate(t *testing.T) 
 				Session:  relaySess,
 				PathKind: "peer-relay",
 				RemoteIP: netip.MustParseAddr("203.0.113.20"),
-				RTT:      120 * time.Millisecond, // curCost = 105ms
+				RTT:      120 * time.Millisecond, // curCost = 80ms
 			}, nil
 		},
 		DirectDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
@@ -915,7 +915,7 @@ func TestClientPeerRelayUpgradesToFasterDirectAndDoesNotOscillate(t *testing.T) 
 				// First probe fails -> retries on ProbeBackoff.
 				return DialResult{}, errors.New("transient direct miss")
 			}
-			// Second probe lands at 95ms direct-wan: candCost = 65ms, gain = 30ms >= 25ms and >= 24ms (20% of 120ms).
+			// Second probe lands at 95ms direct-wan: candCost = 50ms, gain = 30ms >= 25ms and >= 24ms (20% of 120ms).
 			return DialResult{
 				Session:  directSess,
 				PathKind: "direct-wan",

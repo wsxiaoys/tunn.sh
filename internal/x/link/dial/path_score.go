@@ -6,13 +6,14 @@ const (
 	// Tier bonuses model path-tier preference as a bounded additive latency
 	// offset rather than an asymmetric multiplier, preventing slow direct links
 	// from displacing much faster relay/peer-relay paths. LAN ("direct") keeps
-	// a strong preference (-75ms), while WAN ("direct-wan") uses -30ms and
-	// peer-relay/amp uses -25ms so WAN competes fairly with peer-relay/amp (5ms
-	// gap) while equal-RTT sessions still offload off the central relay (0ms)
-	// past HysteresisMinGain (25ms), preserving strict reversibility.
+	// a strong preference (-75ms), while WAN ("direct-wan") uses -45ms and
+	// peer-relay/amp uses -40ms so WAN competes fairly with peer-relay/amp (5ms
+	// gap) while giving direct-wan (20ms) and peer-relay (15ms) comfortable
+	// headroom above HysteresisMinGain (25ms) to offload off the central relay
+	// (0ms), preserving strict reversibility.
 	tierBonusDirect    = -75 * time.Millisecond
-	tierBonusDirectWAN = -30 * time.Millisecond
-	tierBonusPeerRelay = -25 * time.Millisecond
+	tierBonusDirectWAN = -45 * time.Millisecond
+	tierBonusPeerRelay = -40 * time.Millisecond
 	tierBonusRelay     = 0
 
 	// DirectSoftLossRate is the live QUIC packet-loss ratio (3%) at or above
