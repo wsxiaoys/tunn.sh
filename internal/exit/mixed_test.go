@@ -739,7 +739,7 @@ func TestMixedProxyRejectsSelfTargetLocally(t *testing.T) {
 	srv, addr := startTestMixedServer(t, c)
 	port := uint16(srv.Addr().(*net.TCPAddr).Port)
 
-	for _, targetHost := range []string{"127.0.0.1", "localhost", "LOCALHOST.", "::1", "::ffff:127.0.0.1"} {
+	for _, targetHost := range []string{"127.0.0.1", "localhost", "LOCALHOST.", "sub.localhost", "SUB.LOCALHOST.", "::1", "::ffff:127.0.0.1"} {
 		// 1. SOCKS5 CONNECT to self -> repConnectionNotAllowed (0x02)
 		sc, rep := socks5Connect(t, addr, socks5CmdConnect, targetHost, port)
 		_ = sc.Close()

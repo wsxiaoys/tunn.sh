@@ -77,19 +77,6 @@ func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
 	return newUpExitDial(relay, logw, upExitDegraded, false, false, nil)
 }
 
-// defaultUpExitPeerRelayDial builds the peer-relay-only exit.DialFunc used for
-// high-RTT background fallback on `tunn up`.
-func defaultUpExitPeerRelayDial(relay string, logw io.Writer) exit.DialFunc {
-	return newUpExitDial(relay, logw, nil, false, true, nil)
-}
-
-// defaultUpExitDirectDial builds the direct-only exit.DialFunc used for
-// background recovery from peer-relay on `tunn up` (still honoring degraded
-// direct-IP skips).
-func defaultUpExitDirectDial(relay string, logw io.Writer) exit.DialFunc {
-	return newUpExitDial(relay, logw, upExitDegraded, true, false, nil)
-}
-
 // upExitDirectHosts builds the normalized list of always-direct hosts (central
 // relay + STUN secondaries) passed to exit.MixedServer so control/STUN traffic
 // never loops through the exit tunnel.

@@ -223,6 +223,7 @@ func setupUpExitServer(
 	}
 	exitLn, err := exitSrv.Listen()
 	if err != nil {
+		_ = exitSrv.Close()
 		fmt.Fprintf(stderr, "tunn.sh: _up: exit proxy listen %s: %v\n", exitListenTarget, err)
 		fmt.Fprintf(logWriter, "tunn up: exit proxy listen %s: %v\n", exitListenTarget, err)
 		return nil, nil, err

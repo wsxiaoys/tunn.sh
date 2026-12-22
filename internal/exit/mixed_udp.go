@@ -104,6 +104,13 @@ func (a *socks5UDPAssoc) getClientAddr() netip.AddrPort {
 	return ap
 }
 
+func (a *socks5UDPAssoc) isClosed() bool {
+	a.mu.Lock()
+	closed := a.closed
+	a.mu.Unlock()
+	return closed
+}
+
 func (a *socks5UDPAssoc) close() {
 	a.closeOnce.Do(func() {
 		a.mu.Lock()
@@ -210,12 +217,19 @@ func (a *socks5UDPAssoc) sendDirect(target TargetAddr, payload []byte, udpConn *
 			a.sendDirectIP(ip, target.Port, payload, udpConn)
 			return
 		}
+		select {
+		case a.server.directUDPResolveSem <- struct{}{}:
+		default:
+			return
+		}
 		cp := append([]byte(nil), payload...)
 		if !a.server.tryAddWG() {
+			<-a.server.directUDPResolveSem
 			return
 		}
 		go func() {
 			defer a.server.wg.Done()
+			defer func() { <-a.server.directUDPResolveSem }()
 			rctx, cancel := context.WithTimeout(a.ctx, 3*time.Second)
 			addrs, err := a.server.resolveDirect(rctx, host)
 			cancel()
@@ -491,7 +505,7 @@ func (s *MixedServer) isSelfUDPTarget(target TargetAddr) bool {
 	if h == "" {
 		return false
 	}
-	if h == "localhost" || strings.EqualFold(h, ap.Addr().String()) {
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.EqualFold(h, ap.Addr().String()) {
 		return true
 	}
 	ip, err := netip.ParseAddr(h)
@@ -556,7 +570,10 @@ func (s *MixedServer) udpAssocDirectRecvLoop(assoc *socks5UDPAssoc, directPC net
 	for {
 		n, from, err := directPC.ReadFrom(buf)
 		if err != nil {
-			return
+			if assoc.isClosed() || assoc.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
 		}
 		srcAP, ok := udpAddrToAddrPort(from)
 		if !ok {

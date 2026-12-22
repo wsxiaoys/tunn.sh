@@ -24,6 +24,10 @@ const (
 
 	// DefaultMixedAddr is the default loopback listen address for the Mixed proxy.
 	DefaultMixedAddr = "127.0.0.1:22880"
+
+	// maxDirectUDPResolves bounds concurrent asynchronous DNS lookups for
+	// direct-routed SOCKS5 UDP domain targets.
+	maxDirectUDPResolves = 32
 )
 
 // SOCKS5ProxyURL returns the socks5h:// proxy URL for addr (defaulting to DefaultMixedAddr).
@@ -102,8 +106,9 @@ type MixedServer struct {
 	transport      *http.Transport
 	udpIdleTimeout time.Duration
 
-	bypassMu  sync.RWMutex
-	bypassIPs map[netip.Addr]struct{}
+	bypassMu            sync.RWMutex
+	bypassIPs           map[netip.Addr]struct{}
+	directUDPResolveSem chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -143,17 +148,18 @@ func NewMixedServer(cfg MixedConfig) (*MixedServer, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	router := exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll})
 	s := &MixedServer{
-		cfg:            cfg,
-		addr:           addr,
-		logw:           logw,
-		router:         router,
-		udpIdleTimeout: udpIdle,
-		bypassIPs:      make(map[netip.Addr]struct{}),
-		ctx:            ctx,
-		cancel:         cancel,
-		conns:          make(map[net.Conn]struct{}),
-		udpAssocs:      make(map[*socks5UDPAssoc]struct{}),
-		udpByClient:    make(map[netip.AddrPort]*socks5UDPAssoc),
+		cfg:                 cfg,
+		addr:                addr,
+		logw:                logw,
+		router:              router,
+		udpIdleTimeout:      udpIdle,
+		bypassIPs:           make(map[netip.Addr]struct{}),
+		directUDPResolveSem: make(chan struct{}, maxDirectUDPResolves),
+		ctx:                 ctx,
+		cancel:              cancel,
+		conns:               make(map[net.Conn]struct{}),
+		udpAssocs:           make(map[*socks5UDPAssoc]struct{}),
+		udpByClient:         make(map[netip.AddrPort]*socks5UDPAssoc),
 	}
 	if len(cfg.DirectHosts) > 0 {
 		norm := make([]string, 0, len(cfg.DirectHosts))
@@ -444,7 +450,7 @@ func (s *MixedServer) isSelfTarget(host string, port uint16) bool {
 	if h == "" {
 		return false
 	}
-	if h == "localhost" || strings.EqualFold(h, boundHost) {
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.EqualFold(h, boundHost) {
 		return true
 	}
 	ip, err := netip.ParseAddr(h)
@@ -486,8 +492,10 @@ func (s *MixedServer) seedDirectHosts(hosts []string) {
 		if h == "" {
 			continue
 		}
-		if ip, err := netip.ParseAddr(h); err == nil && ip.Zone() == "" {
-			s.AddBypassIP(ip)
+		if ip, err := netip.ParseAddr(h); err == nil {
+			if ip.Zone() == "" {
+				s.AddBypassIP(ip)
+			}
 			continue
 		}
 		if _, dup := seen[h]; dup {
