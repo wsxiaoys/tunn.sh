@@ -261,6 +261,7 @@ func (r *runner) evalStatsWindowLocked(curRTT time.Duration) (enough, lossBad bo
 		h.prevLost = stats.PacketsLost
 		h.prevWinSent = 0
 		h.prevWinLost = 0
+		h.lastLossRate = 0
 		return false, false, stats.SmoothedRTT, stats.LatestRTT
 	}
 	deltaSent := stats.PacketsSent - h.prevSent

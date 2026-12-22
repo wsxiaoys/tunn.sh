@@ -204,7 +204,7 @@ type ClientConfig struct {
 	// peer-relay -> direct probing.
 	DirectDial DialFunc
 	// PeerRelayRTTThreshold is the minimum direct-wan RTT that triggers a
-	// background peer-relay probe. Defaults to DefaultPeerRelayRTTThreshold (200ms).
+	// background peer-relay probe. Defaults to DefaultPeerRelayRTTThreshold (100ms).
 	PeerRelayRTTThreshold time.Duration
 	// PeerRelayProbeTimeout bounds a single background path probe. Defaults to
 	// DefaultPeerRelayProbeTimeout (10s).

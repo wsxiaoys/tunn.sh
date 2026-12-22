@@ -180,15 +180,25 @@ func (s *Server) relaySignal(ctx context.Context, caller, ip, arg string, req li
 	return s.relayOffers(ctx, caller, ip, host, t, req), nil
 }
 
+const (
+	// maxRelayExclude caps how many unique relay names a caller may pass in
+	// RelayReq.Exclude so an untrusted caller cannot inflate allocations or
+	// upstream POST /v1/amp payloads.
+	maxRelayExclude = 32
+	// maxRelayExcludeNameLen caps the byte length of each RelayReq.Exclude entry.
+	maxRelayExcludeNameLen = 128
+)
+
 func cleanExclude(in []string) []string {
 	if len(in) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(in))
-	out := make([]string, 0, len(in))
+	capHint := min(len(in), maxRelayExclude)
+	seen := make(map[string]struct{}, capHint)
+	out := make([]string, 0, capHint)
 	for _, name := range in {
 		name = strings.TrimSpace(name)
-		if name == "" {
+		if name == "" || len(name) > maxRelayExcludeNameLen {
 			continue
 		}
 		key := strings.ToLower(name)
@@ -197,6 +207,9 @@ func cleanExclude(in []string) []string {
 		}
 		seen[key] = struct{}{}
 		out = append(out, name)
+		if len(out) >= maxRelayExclude {
+			break
+		}
 	}
 	if len(out) == 0 {
 		return nil
@@ -362,10 +375,23 @@ func (s *Server) queryAmpUpstreams(ctx context.Context, names []string, payload 
 	}
 	wg.Wait()
 
+	var excluded map[string]bool
+	for _, name := range payload.Exclude {
+		if norm := strings.ToLower(strings.TrimSpace(name)); norm != "" {
+			if excluded == nil {
+				excluded = make(map[string]bool, len(payload.Exclude))
+			}
+			excluded[norm] = true
+		}
+	}
+
 	merged := make([]externalRelay, 0, maxRelays)
 	seen := make(map[string]bool, maxRelays)
 	for _, list := range results {
 		for _, r := range list {
+			if len(excluded) > 0 && excluded[strings.ToLower(strings.TrimSpace(r.Name))] {
+				continue
+			}
 			addrKey := net.JoinHostPort(strings.ToLower(r.Host), strconv.Itoa(r.Port))
 			if seen[addrKey] {
 				continue
