@@ -381,6 +381,7 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	resetTabStatusMemory()
 	t.Cleanup(resetTabStatusMemory)
 	ctx := context.Background()

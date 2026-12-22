@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -1181,11 +1182,17 @@ func withRexRunUserDir(t *testing.T, dir string) {
 
 func newColdRexEnv(t *testing.T) (xdgDir, sockPath string) {
 	t.Helper()
-	xdgDir, err := os.MkdirTemp("/tmp", "rex-cold-*")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
+	if runtime.GOOS == "windows" {
+		xdgDir = t.TempDir()
+	} else {
+		// Keep the socket path short for sockaddr_un.sun_path limits.
+		var err error
+		xdgDir, err = os.MkdirTemp("/tmp", "rex-cold-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(xdgDir) })
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(xdgDir) })
 	withRexRunUserDir(t, "")
 	withEnviron(t, []string{
 		"XDG_RUNTIME_DIR=" + xdgDir,
@@ -1201,6 +1208,9 @@ func TestRexEnsureSocket(t *testing.T) {
 	wantDirectCmd := []string{"rex", "server", "start"}
 
 	t.Run("existing socket runs no command", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("rex Unix domain socket server requires Unix")
+		}
 		_, sockPath := newColdRexEnv(t)
 		_ = newFakeRexServerAt(t, sockPath)
 		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
@@ -1228,6 +1238,9 @@ func TestRexEnsureSocket(t *testing.T) {
 		}
 
 		// Explicit missing unix socket path returns the path without starting.
+		if runtime.GOOS == "windows" {
+			t.Skip("unix:// socket URLs are not supported on windows")
+		}
 		missing := filepath.Join(t.TempDir(), "missing.sock")
 		withEnviron(t, []string{"REX_SERVER=unix://" + missing})
 		if got, err := rexEnsureSocket(context.Background()); err != nil || got != missing {
@@ -1236,6 +1249,9 @@ func TestRexEnsureSocket(t *testing.T) {
 	})
 
 	t.Run("cold-starts via rex server start", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("rex Unix domain socket server requires Unix")
+		}
 		_, sockPath := newColdRexEnv(t)
 		var cmds [][]string
 		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
@@ -1297,6 +1313,9 @@ func setupColdStartRex(t *testing.T, onStart func(*muxertest.FakeRexServer)) fun
 // restored sessions without spawning an extra one while still creating a block
 // on an empty server or via NewTab.
 func TestRexColdStartEnsureAttachAndNewTab(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("rex Unix domain socket server requires Unix")
+	}
 	t.Run("EnsureAttachUnit preserves restored blocks without creating extra session", func(t *testing.T) {
 		assertStarted := setupColdStartRex(t, func(fs *muxertest.FakeRexServer) {
 			fs.AddSession(&muxertest.FakeRexSession{

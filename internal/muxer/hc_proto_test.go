@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +30,9 @@ func startFakeHCServer(t *testing.T, initial ...muxertest.HCTerminal) *muxertest
 
 func createTempSocket(t *testing.T, path string) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("unix-domain sockets are not supported on windows")
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
@@ -49,6 +53,9 @@ func TestHCSocketPath(t *testing.T) {
 	})
 
 	t.Run("XDG_RUNTIME_DIR with HC_SESSION", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix-domain sockets are not supported on windows")
+		}
 		tmp, err := os.MkdirTemp("/tmp", "hc-sp-*")
 		if err != nil {
 			t.Fatal(err)
@@ -65,6 +72,9 @@ func TestHCSocketPath(t *testing.T) {
 	})
 
 	t.Run("ignores non-socket regular file and falls back to XDG_STATE_HOME", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix-domain sockets are not supported on windows")
+		}
 		tmp, err := os.MkdirTemp("/tmp", "hc-sp2-*")
 		if err != nil {
 			t.Fatal(err)

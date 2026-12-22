@@ -304,6 +304,9 @@ func TestRexAPCStripper(t *testing.T) {
 
 func TestRexSocketEnvResolution(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("unix-domain socket paths are not absolute on windows")
+	}
 	for _, tc := range []struct {
 		in   string
 		want string
@@ -327,6 +330,9 @@ func TestRexSocketEnvResolution(t *testing.T) {
 }
 
 func TestRexSocketPathDarwinApplicationSupport(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix-domain sockets and darwin Application Support path are not supported on windows")
+	}
 	// Keep the temp home short so the Unix socket path fits within macOS's
 	// 104-byte sockaddr_un.sun_path limit.
 	home, err := os.MkdirTemp("/tmp", "tr-*")
