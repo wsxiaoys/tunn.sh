@@ -1,0 +1,267 @@
+package exitsim
+
+import (
+	"context"
+	"fmt"
+	"math/rand"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"tunn.sh/internal/exit"
+	"tunn.sh/internal/x/testing/natlab"
+)
+
+func parseChaosConfig(t *testing.T) (seeds []int64, steps int) {
+	t.Helper()
+	seeds = []int64{1001, 2002, 3003}
+	steps = 15
+
+	if raw := strings.TrimSpace(os.Getenv("EXITSIM_SEEDS")); raw != "" {
+		if strings.Contains(raw, ",") {
+			var parsed []int64
+			for _, part := range strings.Split(raw, ",") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				v, err := strconv.ParseInt(part, 10, 64)
+				if err != nil {
+					t.Fatalf("invalid EXITSIM_SEEDS entry %q: %v", part, err)
+				}
+				parsed = append(parsed, v)
+			}
+			if len(parsed) > 0 {
+				seeds = parsed
+			}
+		} else {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n <= 0 {
+				t.Fatalf("invalid EXITSIM_SEEDS count %q: %v", raw, err)
+			}
+			seeds = make([]int64, n)
+			for i := 0; i < n; i++ {
+				seeds[i] = int64(1001 + i)
+			}
+		}
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("EXITSIM_STEPS")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			t.Fatalf("invalid EXITSIM_STEPS %q: %v", raw, err)
+		}
+		steps = n
+	}
+	return seeds, steps
+}
+
+// TestExitSimChaos runs seeded randomized action-sequence screening across the
+// full Exit routing stack (natlab + listener + exit.Server + AMP relays +
+// exitdial.Dialer + exit.Client).
+//
+// Default in CI: 3 fixed seeds x 15 steps.
+// Local soak: EXITSIM_SEEDS=15 EXITSIM_STEPS=20 go test -race -count=1 ./e2e/exitsim -run TestExitSimChaos
+func TestExitSimChaos(t *testing.T) {
+	seeds, steps := parseChaosConfig(t)
+	for _, seed := range seeds {
+		seed := seed
+		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
+			t.Parallel()
+			runChaosSeed(t, seed, steps)
+		})
+	}
+}
+
+func runChaosSeed(t *testing.T, seed int64, steps int) {
+	t.Helper()
+	rng := rand.New(rand.NewSource(seed))
+
+	opts := defaultSimOptions(seed)
+	opts.withAltDirectIP = true
+	opts.withSecondExit = true
+	opts.portHopInterval = 80 * time.Millisecond
+	opts.portHopCooldown = 120 * time.Millisecond
+	opts.probeDelay = 100 * time.Millisecond
+	opts.minDwell = 200 * time.Millisecond
+	opts.healthInterval = 60 * time.Millisecond
+	sim := newExitSim(t, opts)
+
+	var trace []string
+	record := func(action string) {
+		trace = append(trace, action)
+	}
+	failf := func(format string, args ...any) {
+		t.Helper()
+		t.Fatalf("%s\nseed=%d steps=%d\nrepro: EXITSIM_SEEDS=%d EXITSIM_STEPS=%d go test -race -count=1 ./e2e/exitsim -run TestExitSimChaos\nactions:\n  %s",
+			fmt.Sprintf(format, args...), seed, steps, seed, steps, strings.Join(trace, "\n  "))
+	}
+
+	allDirectIPs := append(sim.exitA.directIPs(), sim.exitB.directIPs()...)
+	checkBypassInvariant := func(where string) {
+		for _, dip := range allDirectIPs {
+			if sim.hasBypassIP(dip) {
+				failf("invariant violated (%s): direct exit IP %v reported via OnBypassIP (all=%v)",
+					where, dip, sim.bypassIPList())
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	// Start with exit-a selected.
+	record("select(exit-a)")
+	if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a"}); err != nil {
+		failf("initial Select(exit-a): %v", err)
+	}
+	activeNode := "exit-a"
+
+	for step := 0; step < steps; step++ {
+		switch rng.Intn(8) {
+		case 0: // Degrade direct link on exit-a or exit-b
+			target := sim.exitA
+			if rng.Intn(2) == 1 {
+				target = sim.exitB
+			}
+			lat := time.Duration(100+rng.Intn(120)) * time.Millisecond
+			loss := 0.05 + float64(rng.Intn(40))/100.0
+			record(fmt.Sprintf("step %d: degrade-direct(%s, lat=%s, loss=%.2f)", step, target.name, lat, loss))
+			sim.SetDirectImpairment(target, natlab.Impairment{Latency: lat, LossRate: loss})
+
+		case 1: // Recover direct link
+			target := sim.exitA
+			if rng.Intn(2) == 1 {
+				target = sim.exitB
+			}
+			record(fmt.Sprintf("step %d: recover-direct(%s)", step, target.name))
+			target.ep.Blackhole(false)
+			target.ep.ClearBlockedSources()
+			if target.altEP != nil {
+				target.altEP.Blackhole(false)
+				target.altEP.ClearBlockedSources()
+			}
+			sim.SetDirectImpairment(target, natlab.Impairment{Latency: 10 * time.Millisecond})
+
+		case 2: // Degrade AMP-1 or AMP-2
+			amp := sim.amps[rng.Intn(len(sim.amps))]
+			lat := time.Duration(120+rng.Intn(120)) * time.Millisecond
+			loss := 0.25 + float64(rng.Intn(30))/100.0
+			record(fmt.Sprintf("step %d: degrade-amp(%s, lat=%s, loss=%.2f)", step, amp.name, lat, loss))
+			sim.SetAMPImpairment(amp, natlab.Impairment{Latency: lat, LossRate: loss})
+
+		case 3: // Recover AMP-1 or AMP-2
+			amp := sim.amps[rng.Intn(len(sim.amps))]
+			record(fmt.Sprintf("step %d: recover-amp(%s)", step, amp.name))
+			amp.ep.Blackhole(false)
+			amp.ep.ClearBlockedSources()
+			sim.SetAMPImpairment(amp, natlab.Impairment{Latency: 25 * time.Millisecond})
+
+		case 4: // Blackhole active client flows on active exit
+			target := sim.exits[activeNode]
+			if target == nil {
+				target = sim.exitA
+			}
+			blocked := target.ep.BlackholeExistingFlows()
+			record(fmt.Sprintf("step %d: blackhole-flows(%s, count=%d)", step, target.name, len(blocked)))
+
+		case 5: // Roam: Rebind + Reset + ClearDegraded
+			record(fmt.Sprintf("step %d: roam(rebind+reset+clear-degraded)", step))
+			sim.RebindClientSockets()
+			sim.client.Reset()
+			sim.dialer.ClearDegraded()
+
+		case 6: // Swap exit node or clear & re-select
+			if rng.Intn(3) == 0 {
+				record(fmt.Sprintf("step %d: clear-exit", step))
+				sim.client.Clear()
+				activeNode = ""
+			} else {
+				next := "exit-a"
+				if activeNode == "exit-a" {
+					next = "exit-b"
+				}
+				record(fmt.Sprintf("step %d: select(%s)", step, next))
+				sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
+				_, _ = sim.client.Select(sctx, exit.ExitNode{Name: next})
+				scancel()
+				activeNode = next
+			}
+
+		case 7: // Concurrent TCP + UDP echo burst
+			record(fmt.Sprintf("step %d: traffic-burst", step))
+			var wg sync.WaitGroup
+			for w := 0; w < 3; w++ {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					bctx, bcancel := context.WithTimeout(ctx, 600*time.Millisecond)
+					defer bcancel()
+					_ = sim.echoTCP(bctx, fmt.Sprintf("chaos-tcp-%d-%d", step, id))
+					_ = sim.echoUDP(bctx, fmt.Sprintf("chaos-udp-%d-%d", step, id))
+				}(w)
+			}
+			wg.Wait()
+		}
+
+		checkBypassInvariant(fmt.Sprintf("step %d", step))
+		// Brief randomized dwell between actions so async monitors/timers interleave.
+		time.Sleep(time.Duration(25+rng.Intn(60)) * time.Millisecond)
+	}
+
+	// Restore clean links across the entire simulated network.
+	record("restore-all-clean")
+	for _, ex := range []*simExitNode{sim.exitA, sim.exitB} {
+		ex.ep.Blackhole(false)
+		ex.ep.ClearBlockedSources()
+		if ex.altEP != nil {
+			ex.altEP.Blackhole(false)
+			ex.altEP.ClearBlockedSources()
+		}
+		sim.SetDirectImpairment(ex, natlab.Impairment{Latency: 10 * time.Millisecond})
+	}
+	for _, amp := range sim.amps {
+		amp.ep.Blackhole(false)
+		amp.ep.ClearBlockedSources()
+		sim.SetAMPImpairment(amp, natlab.Impairment{Latency: 25 * time.Millisecond})
+	}
+	sim.dialer.ClearDegraded()
+	if sim.client.SelectedNode().Name == "" {
+		record("re-select(exit-a)")
+		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a"}); err != nil {
+			failf("re-select(exit-a) after clean restore: %v", err)
+		}
+	}
+
+	// Global invariant 1: converges to working TCP + UDP exit session within bounded time.
+	deadline := time.Now().Add(10 * time.Second)
+	var lastTCPErr, lastUDPErr error
+	for {
+		cctx, ccancel := context.WithTimeout(ctx, 2*time.Second)
+		lastTCPErr = sim.echoTCP(cctx, "chaos-final-tcp")
+		lastUDPErr = sim.echoUDP(cctx, "chaos-final-udp")
+		ccancel()
+		if lastTCPErr == nil && lastUDPErr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			failf("failed to converge to working TCP+UDP after restore: tcpErr=%v udpErr=%v status=%q",
+				lastTCPErr, lastUDPErr, sim.client.Status())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Global invariant 2: direct exit RemoteIP never reported via OnBypassIP.
+	checkBypassInvariant("final")
+
+	// Global invariant 3: after closing client, all server-side UDP NAT sessions are reaped.
+	if err := sim.client.Close(); err != nil {
+		failf("client.Close: %v", err)
+	}
+	waitUntil(t, 5*time.Second, "ActiveUDPSessions() == 0 on all exit servers", func() bool {
+		return sim.exitA.srv.ActiveUDPSessions() == 0 && sim.exitB.srv.ActiveUDPSessions() == 0
+	})
+}

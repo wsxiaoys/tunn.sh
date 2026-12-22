@@ -371,6 +371,130 @@ func TestSplitExitInboundAdmissionRoutesByDestination(t *testing.T) {
 	}
 }
 
+func TestWANFlowStatsAndReset(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(11)
+	a := w.Add("a", natlab.Public)
+	b := w.Add("b", natlab.Public)
+	defer a.Close()
+	defer b.Close()
+
+	if _, err := a.WriteTo([]byte("hello"), udpAddr(b.PublicAddr())); err != nil {
+		t.Fatalf("a write: %v", err)
+	}
+	readFrom(t, b)
+
+	b.Blackhole(true)
+	if _, err := a.WriteTo([]byte("dropme"), udpAddr(b.PublicAddr())); err != nil {
+		t.Fatalf("a write while blackholed: %v", err)
+	}
+	b.Blackhole(false)
+
+	st := w.StatsTo(b.PublicAddr())
+	if st.DeliveredPackets != 1 || st.DeliveredBytes != 5 {
+		t.Fatalf("StatsTo delivered = %+v, want 1 pkt / 5 bytes", st)
+	}
+	if st.DroppedPackets != 1 || st.DroppedBytes != 6 {
+		t.Fatalf("StatsTo dropped = %+v, want 1 pkt / 6 bytes", st)
+	}
+	stIP := w.StatsToIP(b.PublicAddr().Addr())
+	if stIP != st {
+		t.Fatalf("StatsToIP = %+v, want %+v", stIP, st)
+	}
+	srcs := w.SourcesTo(b.PublicAddr())
+	if len(srcs) != 1 || srcs[0] != a.PublicAddr() {
+		t.Fatalf("SourcesTo = %v, want [%v]", srcs, a.PublicAddr())
+	}
+
+	w.ResetStats()
+	if got := w.Stats(); len(got) != 0 {
+		t.Fatalf("Stats after ResetStats = %v, want empty", got)
+	}
+}
+
+func TestPerPeerImpairment(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(12)
+	caller := w.Add("caller", natlab.Public)
+	fast := w.Add("fast", natlab.Public)
+	slow := w.Add("slow", natlab.Public)
+	defer caller.Close()
+	defer fast.Close()
+	defer slow.Close()
+
+	// Degrade only caller -> slow (100% loss by exact AddrPort), keeping caller -> fast clean.
+	caller.SetPeerImpairment(slow.PublicAddr(), natlab.Impairment{LossRate: 1.0})
+
+	for i := 0; i < 5; i++ {
+		_, _ = caller.WriteTo([]byte("hi"), udpAddr(fast.PublicAddr()))
+		_, _ = caller.WriteTo([]byte("hi"), udpAddr(slow.PublicAddr()))
+	}
+	for i := 0; i < 5; i++ {
+		readFrom(t, fast)
+	}
+	slow.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	if _, _, err := slow.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("slow received packet despite 100%% peer loss (err=%v)", err)
+	}
+
+	// Clear exact rule and test IP-wide rule (Port == 0).
+	caller.ClearPeerImpairment(slow.PublicAddr())
+	caller.SetPeerImpairment(netip.AddrPortFrom(slow.PublicAddr().Addr(), 0), natlab.Impairment{LossRate: 1.0})
+	_, _ = caller.WriteTo([]byte("still-blocked"), udpAddr(slow.PublicAddr()))
+	slow.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	if _, _, err := slow.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("slow received packet despite IP-wide peer loss (err=%v)", err)
+	}
+
+	// Clearing IP-wide rule restores delivery.
+	caller.ClearPeerImpairment(netip.AddrPortFrom(slow.PublicAddr().Addr(), 0))
+	_, _ = caller.WriteTo([]byte("recovered"), udpAddr(slow.PublicAddr()))
+	readFrom(t, slow)
+}
+
+func TestBlackholeExistingFlowsAndBlockSource(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(13)
+	oldClient := w.Add("client-old", natlab.Cone)
+	newClient := w.Add("client-new", natlab.Cone)
+	server := w.Add("server", natlab.Public)
+	defer oldClient.Close()
+	defer newClient.Close()
+	defer server.Close()
+
+	// Establish traffic from oldClient -> server.
+	_, _ = oldClient.WriteTo([]byte("ping-old"), udpAddr(server.PublicAddr()))
+	if got := readFrom(t, server); got != oldClient.PublicAddr() {
+		t.Fatalf("server saw %v, want %v", got, oldClient.PublicAddr())
+	}
+
+	// Blackhole all existing flows on server.
+	blocked := server.BlackholeExistingFlows()
+	if len(blocked) != 1 || blocked[0] != oldClient.PublicAddr() {
+		t.Fatalf("BlackholeExistingFlows = %v, want [%v]", blocked, oldClient.PublicAddr())
+	}
+
+	// oldClient packets are now silently dropped.
+	_, _ = oldClient.WriteTo([]byte("dropped-old"), udpAddr(server.PublicAddr()))
+	server.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	if _, _, err := server.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("server admitted packet from blackholed flow (err=%v)", err)
+	}
+
+	// newClient (fresh source port / endpoint) passes cleanly.
+	_, _ = newClient.WriteTo([]byte("ping-new"), udpAddr(server.PublicAddr()))
+	if got := readFrom(t, server); got != newClient.PublicAddr() {
+		t.Fatalf("server saw %v, want %v", got, newClient.PublicAddr())
+	}
+
+	// Unblocking oldClient restores its flow.
+	server.UnblockSource(oldClient.PublicAddr())
+	_, _ = oldClient.WriteTo([]byte("back-old"), udpAddr(server.PublicAddr()))
+	if got := readFrom(t, server); got != oldClient.PublicAddr() {
+		t.Fatalf("server saw %v after unblock, want %v", got, oldClient.PublicAddr())
+	}
+}
+
 // ── helpers ─────────────────────────────────────────────────────────────────
 
 func readFrom(t *testing.T, ep *natlab.Endpoint) netip.AddrPort {
