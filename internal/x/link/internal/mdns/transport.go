@@ -146,7 +146,7 @@ func ListenMulticastOn(ifi *net.Interface, ipv4, ipv6 bool) ([]Transport, error)
 // ── in-process deterministic multicast Hub (test seam) ──────────────────────
 
 // Hub is a deterministic in-process multicast group for tests (modeled on
-// internal/x/link/internal/natlab). Each member created by Join receives every datagram
+// internal/x/testing/natlab). Each member created by Join receives every datagram
 // written to the hub by other members, with no OS sockets or root privileges.
 type Hub struct {
 	mu      sync.Mutex

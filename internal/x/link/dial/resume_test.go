@@ -19,8 +19,8 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/link/internal/natlab"
 	"tunn.sh/internal/x/link/internal/resume"
+	"tunn.sh/internal/x/testing/natlab"
 )
 
 // softClose wraps a transport so Close half-closes the stream (FIN) instead of

@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"tunn.sh/internal/x/link/internal/natlab"
 	"tunn.sh/internal/x/stun"
+	"tunn.sh/internal/x/testing/natlab"
 )
 
 // udpAddr turns a virtual AddrPort into the net.Addr production code passes.
