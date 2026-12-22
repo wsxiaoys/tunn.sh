@@ -501,11 +501,11 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitCleanOutput(t, &out, "SLEEP_READY", 15*time.Second)
-		time.Sleep(500 * time.Millisecond)
+		afterReady := out.Len()
 		if _, err := stdin.Write([]byte{0x03}); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(600 * time.Millisecond)
+		waitCleanOutputFrom(t, &out, afterReady, ">", 15*time.Second)
 		if _, err := io.WriteString(stdin, "\r\nWrite-Output ('AFTER_INT_' + (40 + 2))\r\n"); err != nil {
 			t.Fatal(err)
 		}
@@ -951,14 +951,23 @@ var ansiSeqRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*
 func stripANSI(s string) string { return ansiSeqRe.ReplaceAllString(s, "") }
 
 type syncBuf struct {
-	mu sync.Mutex
-	b  bytes.Buffer
+	mu     sync.Mutex
+	b      bytes.Buffer
+	notify chan struct{}
 }
 
 func (s *syncBuf) Write(p []byte) (int, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
+	n, err := s.b.Write(p)
+	ch := s.notify
+	s.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	return n, err
 }
 
 func (s *syncBuf) String() string {
@@ -967,31 +976,81 @@ func (s *syncBuf) String() string {
 	return s.b.String()
 }
 
+func (s *syncBuf) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Len()
+}
+
+func (s *syncBuf) StringFrom(offset int) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw := s.b.Bytes()
+	if offset >= len(raw) {
+		return ""
+	}
+	return string(raw[offset:])
+}
+
+func (s *syncBuf) watch() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.notify == nil {
+		s.notify = make(chan struct{}, 1)
+	}
+	return s.notify
+}
+
 func eventually(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
+	if cond() {
+		return
 	}
-	t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-timer.C:
+			if cond() {
+				return
+			}
+			t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+		}
+	}
 }
 
 func waitCleanOutput(t *testing.T, buf *syncBuf, substr string, timeout time.Duration) string {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		clean := stripANSI(buf.String())
+	return waitCleanOutputFrom(t, buf, 0, substr, timeout)
+}
+
+func waitCleanOutputFrom(t *testing.T, buf *syncBuf, offset int, substr string, timeout time.Duration) string {
+	t.Helper()
+	ch := buf.watch()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		clean := stripANSI(buf.StringFrom(offset))
 		if strings.Contains(clean, substr) {
 			return clean
 		}
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-ch:
+		case <-timer.C:
+			clean = stripANSI(buf.StringFrom(offset))
+			if strings.Contains(clean, substr) {
+				return clean
+			}
+			t.Fatalf("timed out after %v waiting for %q in output:\n%s", timeout, substr, clean)
+			return ""
+		}
 	}
-	clean := stripANSI(buf.String())
-	t.Fatalf("timed out after %v waiting for %q in output:\n%s", timeout, substr, clean)
-	return ""
 }
 
 func freeLoopbackPort(t *testing.T) int {
@@ -1007,16 +1066,34 @@ func freeLoopbackPort(t *testing.T) int {
 
 func waitTCP(t *testing.T, addr string, timeout time.Duration, log *syncBuf) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	tryDial := func() bool {
 		c, err := net.DialTimeout("tcp", addr, 250*time.Millisecond)
 		if err == nil {
 			_ = c.Close()
-			return
+			return true
 		}
-		time.Sleep(50 * time.Millisecond)
+		return false
 	}
-	t.Fatalf("timed out waiting for %s to listen; log:\n%s", addr, log.String())
+	if tryDial() {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if tryDial() {
+				return
+			}
+		case <-timer.C:
+			if tryDial() {
+				return
+			}
+			t.Fatalf("timed out waiting for %s to listen; log:\n%s", addr, log.String())
+		}
+	}
 }
 
 func generateEd25519Key(t *testing.T, path string) string {
