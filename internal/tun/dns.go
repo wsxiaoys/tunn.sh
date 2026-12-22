@@ -279,6 +279,7 @@ type dnsHandler struct {
 	realIPs     *realIPCache
 	upstreamDNS string
 	protectFD   func(int) error
+	exitActive  func() bool
 	queries     *atomic.Uint64
 	fakeAllocs  *atomic.Uint64
 	logf        func(string, ...any)
@@ -306,6 +307,9 @@ func (h *dnsHandler) HandleQuery(ctx context.Context, raw []byte, overTCP bool) 
 
 	qname := normalizeDomain(q.Name.String())
 	action := h.router.Match(qname)
+	if action == exitroute.ActionExit && h.exitActive != nil && !h.exitActive() {
+		action = exitroute.ActionDirect
+	}
 
 	switch action {
 	case exitroute.ActionExit, exitroute.ActionNode:

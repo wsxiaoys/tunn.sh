@@ -2,6 +2,7 @@ package tun
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/waiter"
 
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
@@ -110,6 +112,9 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 	if !e.isBypassIP(dstIP) {
 		action = e.router.Match(target)
 	}
+	if action == exitroute.ActionExit && !e.exitActive() {
+		action = exitroute.ActionDirect
+	}
 	dialCtx, dialCancel := context.WithTimeout(e.ctx, tcpUpstreamDialTimeout)
 	defer dialCancel()
 
@@ -124,6 +129,18 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 			return
 		}
 		upstream, err = e.cfg.Exit.DialTCP(dialCtx, target, dstPort)
+		if errors.Is(err, exit.ErrNoExitNode) {
+			// Exit node was cleared between exitActive() and DialTCP().
+			if e.fakeIPs.Contains(dstIP) {
+				// Never dial an unroutable Fake-IP directly; fast-RST so
+				// the client re-resolves.
+				r.Complete(true)
+				return
+			}
+			action = exitroute.ActionDirect
+			addr := net.JoinHostPort(dstIP.String(), strconv.Itoa(int(dstPort)))
+			upstream, err = dialDirectTCP(dialCtx, addr, e.cfg.ProtectFD)
+		}
 	case exitroute.ActionNode:
 		if e.cfg.DialNode == nil {
 			r.Complete(true)
@@ -137,7 +154,8 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 		upstream, err = e.cfg.DialNode(dialCtx, node, dstPort)
 	default: // ActionDirect
 		// Never dial an unroutable Fake-IP directly (e.g. stale Fake-IP after
-		// a live SetRoutePolicy switch); reject with RST so the client re-resolves.
+		// a live SetRoutePolicy switch or exit node deselection); reject with
+		// RST so the client re-resolves.
 		if e.fakeIPs.Contains(dstIP) {
 			r.Complete(true)
 			return

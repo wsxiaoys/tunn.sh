@@ -20,11 +20,23 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/net/dns/dnsmessage"
 	wgtun "golang.zx2c4.com/wireguard/tun"
+	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 
 	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/tnet"
+	"tunn.sh/internal/tun"
 )
 
 type mockDevice struct {
@@ -845,4 +857,403 @@ func TestSessionRelayHostDirectHostsAndBypassCallback(t *testing.T) {
 	if len(base) != 1 || len(got) != 2 || got[1] != "2001:db8::22" {
 		t.Fatalf("appendDirectHost = %v (base=%v), want [stun.cloudflare.com 2001:db8::22]", got, base)
 	}
+}
+
+type pipeDevice struct {
+	rxCh      chan []byte
+	txCh      chan []byte
+	events    chan wgtun.Event
+	mtu       int
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+func newPipeDevice(mtu int) *pipeDevice {
+	return &pipeDevice{
+		rxCh:   make(chan []byte, 256),
+		txCh:   make(chan []byte, 256),
+		events: make(chan wgtun.Event, 1),
+		mtu:    mtu,
+		closed: make(chan struct{}),
+	}
+}
+
+func (p *pipeDevice) File() *os.File { return nil }
+
+func (p *pipeDevice) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	select {
+	case <-p.closed:
+		return 0, os.ErrClosed
+	case pkt := <-p.rxCh:
+		n := copy(bufs[0][offset:], pkt)
+		sizes[0] = n
+		return 1, nil
+	}
+}
+
+func (p *pipeDevice) Write(bufs [][]byte, offset int) (int, error) {
+	written := 0
+	for _, b := range bufs {
+		if offset > len(b) {
+			continue
+		}
+		cp := make([]byte, len(b)-offset)
+		copy(cp, b[offset:])
+		select {
+		case <-p.closed:
+			return written, os.ErrClosed
+		case p.txCh <- cp:
+			written++
+		}
+	}
+	return written, nil
+}
+
+func (p *pipeDevice) MTU() (int, error)          { return p.mtu, nil }
+func (p *pipeDevice) Name() (string, error)      { return "pipe-tun0", nil }
+func (p *pipeDevice) Events() <-chan wgtun.Event { return p.events }
+func (p *pipeDevice) BatchSize() int             { return 1 }
+
+func (p *pipeDevice) Close() error {
+	p.closeOnce.Do(func() {
+		close(p.closed)
+		close(p.events)
+	})
+	return nil
+}
+
+type echoExitSession struct {
+	mu      sync.Mutex
+	targets []string
+}
+
+func (s *echoExitSession) DialTCP(_ context.Context, host string, _ uint16) (net.Conn, error) {
+	s.mu.Lock()
+	s.targets = append(s.targets, host)
+	s.mu.Unlock()
+	c1, c2 := net.Pipe()
+	go func() {
+		defer c2.Close()
+		buf := make([]byte, 1024)
+		for {
+			n, err := c2.Read(buf)
+			if n > 0 {
+				_, _ = c2.Write(append([]byte("exit:"), buf[:n]...))
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return c1, nil
+}
+
+func (s *echoExitSession) OpenUDPSession() (exit.ExitUDPSession, error) {
+	return nil, errors.New("unused")
+}
+
+func (s *echoExitSession) Close() error { return nil }
+
+func TestSessionRoutesDirectWithoutExitAndAfterUpdateNodesClearsExit(t *testing.T) {
+	// Start local direct TCP echo server and mock upstream DNS returning 127.0.0.1.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen direct TCP: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 1024)
+				for {
+					n, err := c.Read(buf)
+					if n > 0 {
+						_, _ = c.Write(append([]byte("direct:"), buf[:n]...))
+					}
+					if err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	directPort := uint16(ln.Addr().(*net.TCPAddr).Port)
+
+	dnsPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock DNS: %v", err)
+	}
+	defer dnsPC.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := dnsPC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var p dnsmessage.Parser
+			hdr, err := p.Start(buf[:n])
+			if err != nil {
+				continue
+			}
+			q, err := p.Question()
+			if err != nil {
+				continue
+			}
+			b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+				ID:                 hdr.ID,
+				Response:           true,
+				Authoritative:      true,
+				RecursionDesired:   hdr.RecursionDesired,
+				RecursionAvailable: true,
+				RCode:              dnsmessage.RCodeSuccess,
+			})
+			_ = b.StartQuestions()
+			_ = b.Question(q)
+			_ = b.StartAnswers()
+			_ = b.AResource(dnsmessage.ResourceHeader{
+				Name:  q.Name,
+				Type:  dnsmessage.TypeA,
+				Class: dnsmessage.ClassINET,
+				TTL:   60,
+			}, dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}})
+			if resp, err := b.Finish(); err == nil {
+				_, _ = dnsPC.WriteTo(resp, addr)
+			}
+		}
+	}()
+
+	dev := newPipeDevice(1360)
+	cs := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{
+			ipv4.NewProtocolWithOptions(ipv4.Options{AllowExternalLoopbackTraffic: true}),
+		},
+		TransportProtocols: []stack.TransportProtocolFactory{
+			tcp.NewProtocol,
+			udp.NewProtocol,
+		},
+	})
+	ep := channel.New(256, 1360, "")
+	if err := cs.CreateNIC(1, ep); err != nil {
+		t.Fatalf("client CreateNIC: %s", err)
+	}
+	if err := cs.AddProtocolAddress(1, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: netip.MustParsePrefix("10.0.0.2/24"),
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("client AddProtocolAddress: %s", err)
+	}
+	cs.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+
+	bridgeDone := make(chan struct{})
+	var bridgeWG sync.WaitGroup
+	bridgeWG.Add(2)
+	go func() {
+		defer bridgeWG.Done()
+		for {
+			pkt := ep.ReadContext(context.Background())
+			if pkt == nil {
+				return
+			}
+			raw := pkt.ToView().AsSlice()
+			pkt.DecRef()
+			select {
+			case <-bridgeDone:
+				return
+			case dev.rxCh <- raw:
+			}
+		}
+	}()
+	go func() {
+		defer bridgeWG.Done()
+		for {
+			select {
+			case <-bridgeDone:
+				return
+			case raw, ok := <-dev.txCh:
+				if !ok {
+					return
+				}
+				if len(raw) == 0 || raw[0]>>4 != 4 {
+					continue
+				}
+				pb := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					Payload: buffer.MakeWithData(raw),
+				})
+				ep.InjectInbound(ipv4.ProtocolNumber, pb)
+				pb.DecRef()
+			}
+		}
+	}()
+	defer func() {
+		close(bridgeDone)
+		ep.Close()
+		cs.Close()
+		cs.Wait()
+		bridgeWG.Wait()
+	}()
+
+	exitSess := &echoExitSession{}
+	var (
+		nodeCalls []string
+		nodeMu    sync.Mutex
+		protCalls atomic.Int32
+	)
+	fc := &fakeClient{
+		dialFn: func(_ context.Context, _, addr string) (net.Conn, error) {
+			nodeMu.Lock()
+			nodeCalls = append(nodeCalls, addr)
+			nodeMu.Unlock()
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				buf := make([]byte, 1024)
+				for {
+					n, err := c2.Read(buf)
+					if n > 0 {
+						_, _ = c2.Write(append([]byte("node:"), buf[:n]...))
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+			return c1, nil
+		},
+		dialExitFn: func(context.Context, exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{Session: exitSess, PathKind: "direct-wan"}, nil
+		},
+	}
+
+	hk := testAuthorizedKey(t)
+	sess, err := Start(Config{
+		Device:         dev,
+		MTU:            1360,
+		RoutePolicy:    exitroute.Policy{Mode: exitroute.ModeAll},
+		UpstreamDNS:    dnsPC.LocalAddr().String(),
+		MemLogInterval: -1,
+		Nodes: []exitdial.NodeEntry{
+			{Name: "tokyo-vps", HostKey: hk},
+		},
+		ProtectOverride: func() func(int) error {
+			return func(int) error {
+				protCalls.Add(1)
+				return nil
+			}
+		},
+		OpenClient: func(tnet.Config) (Client, error) { return fc, nil },
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sess.Close()
+
+	queryA := func(domain string) netip.Addr {
+		t.Helper()
+		uconn, err := gonet.DialUDP(cs, nil, &tcpip.FullAddress{
+			NIC:  1,
+			Addr: tcpip.AddrFromSlice(tun.DefaultDNSAddr.AsSlice()),
+			Port: 53,
+		}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("dialUDP DNS: %v", err)
+		}
+		defer uconn.Close()
+		_ = uconn.SetDeadline(time.Now().Add(5 * time.Second))
+
+		name := dnsmessage.MustNewName(domain + ".")
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x4242, RecursionDesired: true})
+		_ = b.StartQuestions()
+		_ = b.Question(dnsmessage.Question{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET})
+		qraw, _ := b.Finish()
+		if _, err := uconn.Write(qraw); err != nil {
+			t.Fatalf("write DNS query: %v", err)
+		}
+		buf := make([]byte, 1024)
+		n, err := uconn.Read(buf)
+		if err != nil {
+			t.Fatalf("read DNS response: %v", err)
+		}
+		var msg dnsmessage.Message
+		if err := msg.Unpack(buf[:n]); err != nil {
+			t.Fatalf("unpack DNS: %v", err)
+		}
+		if len(msg.Answers) != 1 {
+			t.Fatalf("DNS %s answers = %d, want 1", domain, len(msg.Answers))
+		}
+		return netip.AddrFrom4(msg.Answers[0].Body.(*dnsmessage.AResource).A)
+	}
+
+	dialAndEcho := func(ip netip.Addr, port uint16, payload, want string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		c, err := gonet.DialContextTCP(ctx, cs, tcpip.FullAddress{
+			NIC:  1,
+			Addr: tcpip.AddrFromSlice(ip.AsSlice()),
+			Port: port,
+		}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("DialContextTCP(%s:%d): %v", ip, port, err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := c.Write([]byte(payload)); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		got := make([]byte, len(want))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if string(got) != want {
+			t.Fatalf("echo = %q, want %q", got, want)
+		}
+	}
+
+	// 1. Before SetExit: example.com resolves to real IP and dials direct; laptop.tunn uses Fake-IP + DialNode.
+	if got := queryA("example.com"); got != netip.MustParseAddr("127.0.0.1") {
+		t.Fatalf("before SetExit DNS example.com = %v, want 127.0.0.1", got)
+	}
+	dialAndEcho(netip.MustParseAddr("127.0.0.1"), directPort, "before", "direct:before")
+	nodeIP := queryA("laptop.tunn")
+	if !tun.DefaultFakeIPPrefix.Contains(nodeIP) {
+		t.Fatalf("before SetExit DNS laptop.tunn = %v, want Fake-IP", nodeIP)
+	}
+	dialAndEcho(nodeIP, 2222, "ssh", "node:ssh")
+	if protCalls.Load() < 1 {
+		t.Fatal("expected ProtectFD to be invoked for direct traffic before SetExit")
+	}
+
+	// 2. After SetExit: example.com resolves to Fake-IP and routes through exit.
+	if _, _, err := sess.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit: %v", err)
+	}
+	exitFakeIP := queryA("example.com")
+	if !tun.DefaultFakeIPPrefix.Contains(exitFakeIP) {
+		t.Fatalf("after SetExit DNS example.com = %v, want Fake-IP", exitFakeIP)
+	}
+	dialAndEcho(exitFakeIP, 443, "via-exit", "exit:via-exit")
+
+	// 3. After UpdateNodes(nil) clears exit: example.com falls back to direct, laptop.tunn still dials DialNode.
+	sess.UpdateNodes(nil)
+	if sess.SelectedExitNode() != "" {
+		t.Fatalf("SelectedExitNode after UpdateNodes(nil) = %q, want empty", sess.SelectedExitNode())
+	}
+	if got := queryA("example.com"); got != netip.MustParseAddr("127.0.0.1") {
+		t.Fatalf("after UpdateNodes(nil) DNS example.com = %v, want 127.0.0.1", got)
+	}
+	dialAndEcho(netip.MustParseAddr("127.0.0.1"), directPort, "after", "direct:after")
+	dialAndEcho(nodeIP, 2222, "ssh2", "node:ssh2")
+
+	nodeMu.Lock()
+	if len(nodeCalls) != 2 || nodeCalls[0] != "laptop.tunn:2222" || nodeCalls[1] != "laptop.tunn:2222" {
+		nodeMu.Unlock()
+		t.Fatalf("DialNode calls = %v, want [laptop.tunn:2222 laptop.tunn:2222]", nodeCalls)
+	}
+	nodeMu.Unlock()
 }
