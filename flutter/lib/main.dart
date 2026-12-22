@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:markdown_engine_flutter/markdown_engine_flutter.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/app/dev_preview_view_pool_channel.dart';
@@ -66,9 +67,10 @@ void _logDiagEvent(TerminalEvent event) {
   debugPrint('[diag] ${jsonEncode(event.toJson())}');
 }
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+  final appSupportDir = await getApplicationSupportDirectory();
 
   // Ad-hoc-signed macOS dev builds have no keychain entitlement, so the
   // data-protection keychain (the macOS default) is unavailable. Fall back to
@@ -80,7 +82,7 @@ void main() {
   );
   // Only the Ed25519 identity stays in the Keychain; every other preference
   // goes through the JSON file store so rebuilds don't trigger a prompt per key.
-  final kvStore = FileKvStore();
+  final kvStore = FileKvStore.inDirectory(appSupportDir);
   final composeDraftStore = ComposeDraftStore(
     repository: KvComposeDraftRepository(kvStore),
   );

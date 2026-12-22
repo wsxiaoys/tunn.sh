@@ -98,6 +98,24 @@ void main() {
       expect(await store.read('a'), '1');
       expect(await store.read('b'), isNull);
     });
+
+    test('inDirectory stores prefs.json under <dir>/tunn.sh and persists across instances', () async {
+      final appSupportDir = Directory('${dir.path}/app_support');
+      final store = FileKvStore.inDirectory(appSupportDir);
+
+      expect(store.path, '${appSupportDir.path}/tunn.sh/prefs.json');
+
+      await store.write('room_paired', 'true');
+      expect(File(store.path).existsSync(), isTrue);
+
+      final reopened = FileKvStore.inDirectory(appSupportDir);
+      expect(await reopened.read('room_paired'), 'true');
+    });
+
+    test('exposes explicit custom path via path getter', () {
+      final store = FileKvStore(path: path);
+      expect(store.path, path);
+    });
   });
 
   group('MemoryKvStore', () {

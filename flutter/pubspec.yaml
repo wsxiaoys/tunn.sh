@@ -20,6 +20,7 @@ dependencies:
   vt:
     path: packages/vt
   flutter_secure_storage: ^10.3.1
+  path_provider: ^2.1.6
   wakelock_plus: ^1.2.10
   file_picker: ^13.4.1
   markdown_engine: 0.2.1
