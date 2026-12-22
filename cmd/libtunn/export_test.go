@@ -1100,19 +1100,138 @@ func TestRelayExec(t *testing.T) {
 	}
 }
 
-// TestGenExportsBuildTagPredicate drives gen_exports.go's own table test for
-// the //go:build predicate that decides which files the SSOT guard skips. The
-// predicate lives in gen_exports.go, which is //go:build ignore and so cannot
-// be unit tested in-process; the table is run through the generator's
-// -selftest flag instead.
+// TestGenExportsBuildTagPredicate drives gen_exports.go's own table tests for
+// the //go:build predicate and native Swift/JNI binding validators. They live
+// in gen_exports.go, which is //go:build ignore and so cannot be unit tested
+// in-process; the tables are run through the generator's -selftest flag.
 func TestGenExportsBuildTagPredicate(t *testing.T) {
 	t.Parallel()
 	out, err := exec.Command("go", "run", "gen_exports.go", "-selftest").CombinedOutput()
 	if err != nil {
 		t.Fatalf("go run gen_exports.go -selftest failed: %v\n%s", err, out)
 	}
-	if !strings.Contains(string(out), "cases pass") {
-		t.Fatalf("selftest produced no pass summary:\n%s", out)
+	if !strings.Contains(string(out), "build-tag predicate selftest:") || !strings.Contains(string(out), "native bindings selftest:") {
+		t.Fatalf("selftest produced incomplete pass summary:\n%s", out)
+	}
+}
+
+// TestGenExportsNativeBindingsDrift builds gen_exports.go once and exercises
+// `-check` end-to-end against both the real repo Swift/JNI files and synthetic
+// drifted copies (unknown symbol, wrong arg count, wrong arg/return type).
+func TestGenExportsNativeBindingsDrift(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	binName := "gen_exports"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(tmpDir, binName)
+	buildCmd := exec.Command("go", "build", "-o", binPath, "gen_exports.go")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build gen_exports.go failed: %v\n%s", err, out)
+	}
+
+	// Real repo Swift & JNI files must pass `-check`.
+	if out, err := exec.Command(binPath, "-check").CombinedOutput(); err != nil {
+		t.Fatalf("gen_exports -check failed on current repo files: %v\n%s", err, out)
+	}
+
+	driftCases := []struct {
+		name    string
+		flag    string
+		file    string
+		content string
+		wantErr string
+	}{
+		{
+			name: "swift/unknown-symbol",
+			flag: "-swift",
+			file: "drift_unknown.swift",
+			content: `@_silgen_name("tunn_unknown_symbol")
+private func c_unknown()
+`,
+			wantErr: `does not match any //export symbol`,
+		},
+		{
+			name: "swift/wrong-arg-count",
+			flag: "-swift",
+			file: "drift_argc.swift",
+			content: `@_silgen_name("tunn_tun_update_nodes")
+private func c_update(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+`,
+			wantErr: `parameter count mismatch: got 1, want 2`,
+		},
+		{
+			name: "swift/wrong-arg-type",
+			flag: "-swift",
+			file: "drift_argtype.swift",
+			content: `@_silgen_name("tunn_debug_log_configure")
+private func c_cfg(_ dir: UnsafePointer<CChar>?, _ enabled: Int64) -> UnsafeMutablePointer<CChar>?
+`,
+			wantErr: `parameter 2 type mismatch`,
+		},
+		{
+			name: "swift/wrong-return-type",
+			flag: "-swift",
+			file: "drift_rettype.swift",
+			content: `@_silgen_name("tunn_tun_status")
+private func c_status(_ id: UnsafePointer<CChar>?)
+`,
+			wantErr: `return type mismatch`,
+		},
+		{
+			name: "jni/unknown-symbol",
+			flag: "-jni",
+			file: "drift_unknown.c",
+			content: `typedef void (*tunn_unknown_fn)(void);
+void f(void *h) { g = (tunn_unknown_fn)dlsym(h, "tunn_unknown_symbol"); }
+`,
+			wantErr: `does not match any //export symbol`,
+		},
+		{
+			name: "jni/wrong-arg-count",
+			flag: "-jni",
+			file: "drift_argc.c",
+			content: `typedef char *(*tunn_tun_update_nodes_fn)(const char *id);
+void f(void *h) { g = (tunn_tun_update_nodes_fn)dlsym(h, "tunn_tun_update_nodes"); }
+`,
+			wantErr: `parameter count mismatch: got 1, want 2`,
+		},
+		{
+			name: "jni/wrong-arg-type",
+			flag: "-jni",
+			file: "drift_argtype.c",
+			content: `typedef char *(*tunn_tun_status_fn)(int id);
+void f(void *h) { g = (tunn_tun_status_fn)dlsym(h, "tunn_tun_status"); }
+`,
+			wantErr: `parameter 1 type mismatch`,
+		},
+		{
+			name: "jni/wrong-return-type",
+			flag: "-jni",
+			file: "drift_rettype.c",
+			content: `typedef void (*tunn_tun_status_fn)(const char *id);
+void f(void *h) { g = (tunn_tun_status_fn)dlsym(h, "tunn_tun_status"); }
+`,
+			wantErr: `return type mismatch`,
+		},
+	}
+
+	for _, tc := range driftCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := filepath.Join(tmpDir, tc.file)
+			if err := os.WriteFile(p, []byte(tc.content), 0o644); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+			out, err := exec.Command(binPath, "-check", tc.flag, p).CombinedOutput()
+			if err == nil {
+				t.Fatalf("gen_exports -check %s %s unexpectedly succeeded; want error containing %q", tc.flag, p, tc.wantErr)
+			}
+			if !strings.Contains(string(out), tc.wantErr) {
+				t.Fatalf("gen_exports -check output missing %q:\n%s", tc.wantErr, out)
+			}
+		})
 	}
 }
 
