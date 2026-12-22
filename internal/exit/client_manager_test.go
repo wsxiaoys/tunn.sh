@@ -1043,3 +1043,290 @@ func TestClientLifecycleCancelsInFlightPeerRelayProbe(t *testing.T) {
 		})
 	}
 }
+
+type statusEvent struct {
+	node   string
+	status Status
+}
+
+func TestClientOnStatusChangeTransitions(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		events []statusEvent
+	)
+	takeEvents := func() []statusEvent {
+		mu.Lock()
+		defer mu.Unlock()
+		out := append([]statusEvent(nil), events...)
+		events = nil
+		return out
+	}
+
+	fatalErr := errors.New("broken transport")
+	var failNextDial atomic.Bool
+
+	c := NewClient(ClientConfig{
+		ProbeDelay:   10 * time.Millisecond,
+		ProbeBackoff: []time.Duration{5 * time.Second},
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			s := &fakeExitSession{
+				node: node.Name,
+				dialTCPFn: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
+					if failNextDial.Load() {
+						return nil, fatalErr
+					}
+					c1, c2 := net.Pipe()
+					_ = c2.Close()
+					return c1, nil
+				},
+			}
+			return DialResult{
+				Session:  s,
+				PathKind: "direct-wan",
+				RTT:      220 * time.Millisecond,
+			}, nil
+		},
+		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{
+				Session:  &fakeExitSession{node: node.Name + "-pr"},
+				PathKind: "peer-relay",
+				RTT:      60 * time.Millisecond,
+			}, nil
+		},
+		OnStatusChange: func(node ExitNode, status Status) {
+			mu.Lock()
+			events = append(events, statusEvent{node: node.Name, status: status})
+			mu.Unlock()
+		},
+	})
+	defer c.Close()
+
+	// 1. Select / commitDial -> direct-wan, then probe swapSession -> peer-relay.
+	nodeA := ExitNode{Name: "exit-a", HostKey: "hk-a"}
+	if _, err := c.Select(context.Background(), nodeA); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	eventually(t, 2*time.Second, "swapSession peer-relay notification", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(events) >= 2 && events[len(events)-1] == (statusEvent{node: "exit-a", status: StatusPeerRelay})
+	})
+	got := takeEvents()
+	want := []statusEvent{
+		{node: "exit-a", status: StatusDirectWAN},
+		{node: "exit-a", status: StatusPeerRelay},
+	}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("Select+swap events = %+v, want %+v", got, want)
+	}
+
+	// 2. SetStatus -> UDP blocked; repeated identical SetStatus does not re-fire.
+	c.SetStatus(StatusUDPBlocked)
+	c.SetStatus(StatusUDPBlocked)
+	got = takeEvents()
+	if len(got) != 1 || got[0] != (statusEvent{node: "exit-a", status: StatusUDPBlocked}) {
+		t.Fatalf("SetStatus events = %+v, want [{exit-a UDP blocked}]", got)
+	}
+
+	// 3. Reset -> (exit-a, idle); repeated Reset is a no-op.
+	c.Reset()
+	c.Reset()
+	got = takeEvents()
+	if len(got) != 1 || got[0] != (statusEvent{node: "exit-a", status: StatusIdle}) {
+		t.Fatalf("Reset events = %+v, want [{exit-a idle}]", got)
+	}
+
+	// 4. Lazy redial + evictSession on fatal DialTCP error.
+	// Disable probe so status stays direct-wan before eviction.
+	c.mu.Lock()
+	c.peerRelayDialFn = nil
+	c.mu.Unlock()
+
+	failNextDial.Store(true)
+	if _, err := c.DialTCP(context.Background(), "example.com", 443); !errors.Is(err, fatalErr) {
+		t.Fatalf("DialTCP expected fatalErr, got %v", err)
+	}
+	got = takeEvents()
+	want = []statusEvent{
+		{node: "exit-a", status: StatusDirectWAN},
+		{node: "exit-a", status: StatusIdle},
+	}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("redial+evict events = %+v, want %+v", got, want)
+	}
+
+	// 5. No-op ClearIfSelected (wrong node) does not fire; matching ClearIfSelected does.
+	c.ClearIfSelected(ExitNode{Name: "other", HostKey: "hk-other"})
+	if got = takeEvents(); len(got) != 0 {
+		t.Fatalf("no-op ClearIfSelected fired %+v, want none", got)
+	}
+	c.ClearIfSelected(nodeA)
+	got = takeEvents()
+	if len(got) != 1 || got[0] != (statusEvent{node: "", status: StatusIdle}) {
+		t.Fatalf("ClearIfSelected events = %+v, want [{ idle}]", got)
+	}
+	// Repeating ClearIfSelected / Clear on already-empty client does not fire.
+	c.Clear()
+	if got = takeEvents(); len(got) != 0 {
+		t.Fatalf("repeated Clear fired %+v, want none", got)
+	}
+}
+
+func TestClientOnStatusChangeNoFireOnReapCloseOrStale(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		now    = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		events []statusEvent
+	)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+	takeEvents := func() []statusEvent {
+		mu.Lock()
+		defer mu.Unlock()
+		out := append([]statusEvent(nil), events...)
+		events = nil
+		return out
+	}
+
+	dialGate := make(chan struct{})
+	dialStarted := make(chan struct{})
+	var dialCount atomic.Int32
+
+	c := NewClient(ClientConfig{
+		IdleTimeout:  15 * time.Minute,
+		ReapInterval: 10 * time.Millisecond,
+		Now:          nowFn,
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			if dialCount.Add(1) == 1 {
+				close(dialStarted)
+				<-dialGate
+				return DialResult{
+					Session:  &fakeExitSession{node: node.Name},
+					PathKind: "peer-relay",
+				}, nil
+			}
+			return DialResult{
+				Session:  &fakeExitSession{node: node.Name},
+				PathKind: "direct-wan",
+			}, nil
+		},
+		OnStatusChange: func(node ExitNode, status Status) {
+			mu.Lock()
+			events = append(events, statusEvent{node: node.Name, status: status})
+			mu.Unlock()
+		},
+	})
+
+	// Stale-gen dial: start Select(node1), supersede with Select(node2), then release node1's dial.
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		_, _ = c.Select(context.Background(), ExitNode{Name: "stale-node"})
+	}()
+	<-dialStarted
+
+	if _, err := c.Select(context.Background(), ExitNode{Name: "fresh-node"}); err != nil {
+		t.Fatalf("Select(fresh-node): %v", err)
+	}
+	close(dialGate)
+	<-done1
+
+	got := takeEvents()
+	if len(got) != 1 || got[0] != (statusEvent{node: "fresh-node", status: StatusDirectWAN}) {
+		t.Fatalf("stale dial events = %+v, want only [{fresh-node direct-wan}]", got)
+	}
+
+	// Stale-gen swapSession must not fire.
+	staleSess := &fakeExitSession{node: "stale-swap"}
+	c.swapSession(0, nil, staleSess, StatusPeerRelay, netip.Addr{}, 50*time.Millisecond, 200*time.Millisecond)
+	if staleSess.closed.Load() != 1 {
+		t.Fatalf("stale swap session not closed")
+	}
+	if got = takeEvents(); len(got) != 0 {
+		t.Fatalf("stale swapSession fired %+v, want none", got)
+	}
+
+	// reapOnce must NOT fire OnStatusChange.
+	advance(16 * time.Minute)
+	eventually(t, 2*time.Second, "reap sets idle", func() bool {
+		return c.Status() == StatusIdle
+	})
+	if got = takeEvents(); len(got) != 0 {
+		t.Fatalf("reapOnce fired %+v, want none", got)
+	}
+
+	// Close must NOT fire OnStatusChange.
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got = takeEvents(); len(got) != 0 {
+		t.Fatalf("Close fired %+v, want none", got)
+	}
+}
+
+func TestClientOnStatusChangeReentrantAndConcurrent(t *testing.T) {
+	var (
+		c        *Client
+		mu       sync.Mutex
+		observed []statusEvent
+	)
+
+	c = NewClient(ClientConfig{
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{
+				Session:  &fakeExitSession{node: node.Name},
+				PathKind: "direct-wan",
+			}, nil
+		},
+		OnStatusChange: func(node ExitNode, status Status) {
+			// Re-entering Status() and State() must not deadlock.
+			_ = c.Status()
+			st := c.State()
+			_ = st.Node
+			mu.Lock()
+			observed = append(observed, statusEvent{node: node.Name, status: status})
+			mu.Unlock()
+		},
+	})
+	defer c.Close()
+
+	if _, err := c.Select(context.Background(), ExitNode{Name: "reenter-node"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	// Concurrent SetStatus and swapSession must serialize and deliver final state.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				c.SetStatus(StatusUDPBlocked)
+			} else {
+				c.mu.Lock()
+				gen := c.gen
+				ms := c.sess
+				c.mu.Unlock()
+				c.swapSession(gen, ms, &fakeExitSession{node: "swap"}, StatusPeerRelay, netip.Addr{}, 50*time.Millisecond, 150*time.Millisecond)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Final explicit SetStatus must be the last observed event.
+	c.SetStatus(StatusDirect)
+	mu.Lock()
+	last := observed[len(observed)-1]
+	mu.Unlock()
+	if last != (statusEvent{node: "reenter-node", status: StatusDirect}) {
+		t.Fatalf("last observed = %+v, want {reenter-node direct}", last)
+	}
+}

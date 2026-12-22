@@ -5,12 +5,21 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 
 /**
+ * Callback invoked from JNI when Go reports a TUN exit status transition.
+ */
+internal fun interface TunnVpnStatusCallback {
+    fun onStatusChanged(tunId: String, node: String, status: String)
+}
+
+/**
  * Abstraction over the JNI calls into `libtunn_vpn_jni.so` / `libtunn.so` so
  * JVM unit tests can substitute a fake without loading native shared libraries.
  */
 internal interface TunnVpnNativeApi {
     fun registerProtect(vpnService: VpnService): Boolean
     fun clearProtect()
+    fun registerStatusCallback(callback: TunnVpnStatusCallback): Boolean
+    fun clearStatusCallback()
     fun start(
         fd: Int,
         mtu: Int,
@@ -69,6 +78,16 @@ object TunnVpnNative : TunnVpnNativeApi {
     override fun clearProtect() {
         if (!librariesLoaded) return
         nativeClearProtect()
+    }
+
+    override fun registerStatusCallback(callback: TunnVpnStatusCallback): Boolean {
+        if (!ensureLoaded()) return false
+        return nativeRegisterStatusCallback(callback)
+    }
+
+    override fun clearStatusCallback() {
+        if (!librariesLoaded) return
+        nativeClearStatusCallback()
     }
 
     override fun start(
@@ -135,6 +154,8 @@ object TunnVpnNative : TunnVpnNativeApi {
 
     private external fun nativeRegisterProtect(vpnService: VpnService): Boolean
     private external fun nativeClearProtect()
+    private external fun nativeRegisterStatusCallback(callback: TunnVpnStatusCallback): Boolean
+    private external fun nativeClearStatusCallback()
     private external fun nativeStart(
         fd: Int,
         mtu: Int,

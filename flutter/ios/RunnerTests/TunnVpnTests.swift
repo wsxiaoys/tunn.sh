@@ -254,4 +254,118 @@ final class TunnVpnTests: XCTestCase {
     XCTAssertNil(TunnVpnShared.readLastError())
     XCTAssertNil(bridge.snapshot(status: .invalid, profileInstalled: false).lastError)
   }
+
+  // MARK: - Live status file (App Group JSON)
+
+  func testLiveStatusWriteReadAndClearMatchingLaunchID() {
+    XCTAssertNil(TunnVpnShared.readLiveStatus())
+
+    let first = TunnVpnLiveStatus(
+      launchID: "launch-1",
+      tunID: "tun-1",
+      seq: 1,
+      node: "tokyo",
+      status: "direct-wan"
+    )
+    TunnVpnShared.writeLiveStatus(first)
+    XCTAssertEqual(TunnVpnShared.readLiveStatus(), first)
+
+    // Mismatched launchID must not clobber a newer launch's live status file.
+    TunnVpnShared.clearLiveStatus(matchingLaunchID: "launch-old")
+    XCTAssertEqual(TunnVpnShared.readLiveStatus(), first)
+
+    // Empty launchID is a no-op.
+    TunnVpnShared.clearLiveStatus(matchingLaunchID: "")
+    XCTAssertEqual(TunnVpnShared.readLiveStatus(), first)
+
+    // Matching launchID removes the file.
+    TunnVpnShared.clearLiveStatus(matchingLaunchID: "launch-1")
+    XCTAssertNil(TunnVpnShared.readLiveStatus())
+  }
+
+  func testBridgeStateApplyLiveStatusSeqAndLaunchIDAdoption() {
+    var state = TunnVpnBridgeState()
+
+    // Initial live status is adopted.
+    XCTAssertTrue(
+      state.applyLiveStatus(
+        TunnVpnLiveStatus(
+          launchID: "launch-1",
+          tunID: "tun-1",
+          seq: 2,
+          node: "tokyo",
+          status: "direct-wan"
+        )
+      )
+    )
+    XCTAssertEqual(state.lastExitNode, "tokyo")
+    XCTAssertEqual(state.lastExitStatus, "direct-wan")
+    XCTAssertEqual(state.lastLiveLaunchID, "launch-1")
+    XCTAssertEqual(state.lastLiveSeq, 2)
+
+    // Stale seq (<= lastLiveSeq) for the same launchID is dropped.
+    XCTAssertFalse(
+      state.applyLiveStatus(
+        TunnVpnLiveStatus(
+          launchID: "launch-1",
+          tunID: "tun-1",
+          seq: 2,
+          node: "tokyo",
+          status: "peer-relay"
+        )
+      )
+    )
+    XCTAssertFalse(
+      state.applyLiveStatus(
+        TunnVpnLiveStatus(
+          launchID: "launch-1",
+          tunID: "tun-1",
+          seq: 1,
+          node: "",
+          status: "idle"
+        )
+      )
+    )
+    XCTAssertEqual(state.lastExitNode, "tokyo")
+    XCTAssertEqual(state.lastExitStatus, "direct-wan")
+
+    // Higher seq for the same launchID updates state.
+    XCTAssertTrue(
+      state.applyLiveStatus(
+        TunnVpnLiveStatus(
+          launchID: "launch-1",
+          tunID: "tun-1",
+          seq: 3,
+          node: "tokyo",
+          status: "peer-relay"
+        )
+      )
+    )
+    XCTAssertEqual(state.lastExitStatus, "peer-relay")
+    XCTAssertEqual(state.lastLiveSeq, 3)
+
+    // New launchID (extension restarted) adopts seq 1 even though 1 < 3.
+    XCTAssertTrue(
+      state.applyLiveStatus(
+        TunnVpnLiveStatus(
+          launchID: "launch-2",
+          tunID: "tun-2",
+          seq: 1,
+          node: "london",
+          status: "direct"
+        )
+      )
+    )
+    XCTAssertEqual(state.lastExitNode, "london")
+    XCTAssertEqual(state.lastExitStatus, "direct")
+    XCTAssertEqual(state.lastLiveLaunchID, "launch-2")
+    XCTAssertEqual(state.lastLiveSeq, 1)
+
+    // Disconnected clears launchID/seq tracking so future reads start fresh.
+    state.reconcile(status: .disconnected, profileInstalled: true)
+    XCTAssertNil(state.lastLiveLaunchID)
+    XCTAssertEqual(state.lastLiveSeq, 0)
+    XCTAssertNil(state.lastExitNode)
+    XCTAssertEqual(state.lastExitStatus, "")
+  }
 }

@@ -53,7 +53,16 @@ class ExitNetworkCoordinator {
   final SystemVpnService? _systemVpn;
   final SystemVpnStartConfig? Function(String exitNode)? _buildVpnStartConfig;
 
+  static const Duration _idleDegradeHoldDuration = Duration(seconds: 1);
+
+  static bool _isActiveExitStatus(BrowserExitStatus status) =>
+      status == BrowserExitStatus.direct ||
+      status == BrowserExitStatus.directWan ||
+      status == BrowserExitStatus.peerRelay;
+
   StreamSubscription<SystemVpnSnapshot>? _vpnSubscription;
+  Timer? _idleHoldTimer;
+  String? _idleHoldNode;
   bool _reconciling = false;
   int _intentVersion = 0;
   String? _lastClearedExitHostKey;
@@ -900,6 +909,40 @@ class ExitNetworkCoordinator {
           : BrowserExitStatus.off;
     }
 
+    final isRawIdle = snapshot.exitStatus.trim().toLowerCase() == 'idle';
+    final shouldHoldActiveLabel =
+        isConnected &&
+        !isDisconnected &&
+        isRawIdle &&
+        nextActiveExit != null &&
+        sameExitNode(nextActiveExit, _observed.vpnActiveExit) &&
+        _isActiveExitStatus(_observed.vpnExitStatus);
+    if (shouldHoldActiveLabel) {
+      nextExitStatus = _observed.vpnExitStatus;
+      if (_idleHoldTimer == null || !sameExitNode(_idleHoldNode, nextActiveExit)) {
+        _cancelIdleHold();
+        _idleHoldNode = nextActiveExit;
+        _idleHoldTimer = Timer(_idleDegradeHoldDuration, () {
+          final heldNode = _idleHoldNode;
+          _idleHoldTimer = null;
+          _idleHoldNode = null;
+          if (_disposed) return;
+          if (_observed.isVpnConnected &&
+              heldNode != null &&
+              sameExitNode(_observed.vpnActiveExit, heldNode) &&
+              _isActiveExitStatus(_observed.vpnExitStatus)) {
+            proxyState.updateState(
+              observed: _observed.copyWith(
+                vpnExitStatus: BrowserExitStatus.connecting,
+              ),
+            );
+          }
+        });
+      }
+    } else {
+      _cancelIdleHold();
+    }
+
     String? nextLastError = _observed.vpnLastError;
     if (isConnected) {
       nextLastError = null;
@@ -991,8 +1034,15 @@ class ExitNetworkCoordinator {
       ? (error.cause?.toString() ?? error.message)
       : '$error';
 
+  void _cancelIdleHold() {
+    _idleHoldTimer?.cancel();
+    _idleHoldTimer = null;
+    _idleHoldNode = null;
+  }
+
   void dispose() {
     _disposed = true;
+    _cancelIdleHold();
     unawaited(_vpnSubscription?.cancel());
     _vpnSubscription = null;
     final preempt = _socksPreemptCompleter;

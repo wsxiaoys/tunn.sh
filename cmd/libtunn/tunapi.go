@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"tunn.sh/cmd/libtunn/internal/tunsession"
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/tnet"
 	"tunn.sh/internal/tun"
@@ -55,6 +56,25 @@ func setTunProtectCallback(fn func(int) error) {
 
 func currentTunProtectCallback() func(int) error {
 	if p := tunProtectCallback.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// tunStatusCallback stores the optional process-wide exit status-change hook
+// registered by native VPN hosts via tunn_tun_set_status_callback.
+var tunStatusCallback atomic.Pointer[func(id, node, status string)]
+
+func setTunStatusCallback(fn func(id, node, status string)) {
+	if fn == nil {
+		tunStatusCallback.Store(nil)
+		return
+	}
+	tunStatusCallback.Store(&fn)
+}
+
+func currentTunStatusCallback() func(id, node, status string) {
+	if p := tunStatusCallback.Load(); p != nil {
 		return *p
 	}
 	return nil
@@ -124,6 +144,11 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 	logw := appDebugLog.writerFor("tun")
 	applyTUNMemoryLimit(logw)
 
+	tunMu.Lock()
+	tunSeq++
+	id := fmt.Sprintf("tun-%d", tunSeq)
+	tunMu.Unlock()
+
 	sessCfg := tunsession.Config{
 		Device:          dev,
 		MTU:             mtu,
@@ -139,7 +164,12 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		SetExitTimeout:  tunSetExitTimeout,
 		Log:             logw,
 		ProtectOverride: currentTunProtectCallback,
-		OpenClient:      tunOpenClient,
+		OnExitStatus: func(node string, status exit.Status) {
+			if cb := currentTunStatusCallback(); cb != nil {
+				cb(id, node, string(status))
+			}
+		},
+		OpenClient: tunOpenClient,
 	}
 	platformTUNProfile().apply(&sessCfg)
 	sess, err := tunsession.Start(sessCfg)
@@ -148,8 +178,6 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 	}
 
 	tunMu.Lock()
-	tunSeq++
-	id := fmt.Sprintf("tun-%d", tunSeq)
 	tunInstances[id] = sess
 	tunMu.Unlock()
 

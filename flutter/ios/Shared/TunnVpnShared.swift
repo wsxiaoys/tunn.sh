@@ -8,6 +8,7 @@ enum TunnVpnShared {
   static let defaultBundleIdentifier = "sh.tunn.app"
   static let startConfigFileName = "vpn_start_config.json"
   static let lastErrorFileName = "vpn_last_error.txt"
+  static let liveStatusFileName = "vpn_live_status.json"
   static let debugLogDirName = "tun-logs"
   static let debugLogEnabledFileName = "debug_log_enabled.txt"
   static let extDebugLogFileName = "ext.log"
@@ -79,6 +80,16 @@ enum TunnVpnShared {
   /// Returns the URL of the last tunnel startup/disconnect error file in the App Group container.
   static var lastErrorFileURL: URL? {
     appGroupContainerURL?.appendingPathComponent(lastErrorFileName)
+  }
+
+  /// Returns the URL of the live exit-status JSON file written by `PacketTunnel`.
+  static var liveStatusFileURL: URL? {
+    appGroupContainerURL?.appendingPathComponent(liveStatusFileName)
+  }
+
+  /// Darwin notification name posted by `PacketTunnel` after updating `liveStatusFileURL`.
+  static var liveStatusNotificationName: String {
+    "\(appGroupID).vpnStatusChanged"
   }
 
   /// Returns the URL of the shared tunnel debug log directory in the App Group container.
@@ -275,6 +286,47 @@ enum TunnVpnShared {
     try? FileManager.default.removeItem(at: url)
   }
 
+  /// Atomically writes [liveStatus] to the shared App Group container with
+  /// `completeFileProtectionUntilFirstUserAuthentication` and mode `0600`.
+  static func writeLiveStatus(_ liveStatus: TunnVpnLiveStatus) {
+    guard let url = liveStatusFileURL,
+          let data = try? JSONEncoder().encode(liveStatus)
+    else {
+      return
+    }
+    try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+  }
+
+  /// Reads the latest live exit-status payload written by `PacketTunnel`, or `nil`
+  /// if missing or unreadable.
+  static func readLiveStatus() -> TunnVpnLiveStatus? {
+    guard let url = liveStatusFileURL,
+          let data = try? Data(contentsOf: url)
+    else {
+      return nil
+    }
+    return try? JSONDecoder().decode(TunnVpnLiveStatus.self, from: data)
+  }
+
+  /// Removes `vpn_live_status.json` only if its `launchID` matches [launchID].
+  static func clearLiveStatus(matchingLaunchID launchID: String) {
+    guard !launchID.isEmpty else {
+      return
+    }
+    if readLiveStatus()?.launchID == launchID {
+      removeLiveStatus()
+    }
+  }
+
+  /// Removes any persisted live exit-status file from the App Group container.
+  static func removeLiveStatus() {
+    guard let url = liveStatusFileURL else {
+      return
+    }
+    try? FileManager.default.removeItem(at: url)
+  }
+
   /// Writes [config] to the shared App Group container with
   /// `completeFileProtectionUntilFirstUserAuthentication` and mode `0600`.
   static func writeStartConfig(_ config: TunnVpnStartConfig) throws {
@@ -328,6 +380,7 @@ enum TunnVpnShared {
   /// `launchID`.
   static func clearAllStartState() {
     removeStartConfig()
+    removeLiveStatus()
     _ = TunnVpnKeychainStore.clearAll()
   }
 }
@@ -555,6 +608,17 @@ struct TunnVpnStartConfig: Codable, Equatable {
     self.upstreamDNS = try container.decode(String.self, forKey: .upstreamDNS)
     self.rewriteHosts = try container.decodeIfPresent([String].self, forKey: .rewriteHosts) ?? []
   }
+}
+
+/// Latest live exit status published atomically by `PacketTunnelProvider` into
+/// the shared App Group container (`vpn_live_status.json`) and signaled via
+/// `TunnVpnShared.liveStatusNotificationName`.
+struct TunnVpnLiveStatus: Codable, Equatable {
+  let launchID: String
+  let tunID: String
+  let seq: UInt64
+  let node: String
+  let status: String
 }
 
 /// IPC command keys exchanged between `Runner` (`sendProviderMessage`) and

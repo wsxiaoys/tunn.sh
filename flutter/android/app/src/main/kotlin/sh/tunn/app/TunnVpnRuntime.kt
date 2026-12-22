@@ -383,6 +383,9 @@ internal object TunnVpnRuntime {
                 failPendingStart(service, pending, "Failed to register Android VPN protect callback.")
                 return@runOnWorker
             }
+            nativeApi.registerStatusCallback { tunId, node, exitStatus ->
+                onTunStatusChanged(tunId, node, exitStatus)
+            }
 
             val pfd = try {
                 service.establishTun()
@@ -392,6 +395,7 @@ internal object TunnVpnRuntime {
             }
             if (pfd == null) {
                 if (isCurrentGeneration(pending.generation)) {
+                    nativeApi.clearStatusCallback()
                     nativeApi.clearProtect()
                 }
                 failPendingStart(service, pending, "Could not establish Android VPN interface.")
@@ -417,6 +421,7 @@ internal object TunnVpnRuntime {
             val parsed = TunnVpnJson.parseStart(rawResult)
             if (!parsed.ok || parsed.id.isNullOrEmpty()) {
                 if (isCurrentGeneration(pending.generation)) {
+                    nativeApi.clearStatusCallback()
                     nativeApi.clearProtect()
                 }
                 failPendingStart(service, pending, parsed.error ?: "System VPN failed to start.")
@@ -572,6 +577,7 @@ internal object TunnVpnRuntime {
             if (oldId != null) {
                 runCatching { nativeApi.stop(oldId) }
             }
+            runCatching { nativeApi.clearStatusCallback() }
             runCatching { nativeApi.clearProtect() }
         }
 
@@ -587,6 +593,37 @@ internal object TunnVpnRuntime {
                 ),
             )
         }
+    }
+
+    internal fun onTunStatusChanged(tunId: String, node: String, nextExitStatus: String) {
+        var serviceToNotify: TunnVpnService? = null
+        val snap: TunnVpnSnapshot? = synchronized(lock) {
+            if (activeTunId != tunId || status != TunnVpnStatus.CONNECTED) {
+                return@synchronized null
+            }
+            val nextExitNode = node.takeIf { it.isNotEmpty() }
+            if (nextExitNode == exitNode && nextExitStatus == exitStatus) {
+                return@synchronized null
+            }
+            if (exitNode != nextExitNode) {
+                serviceToNotify = activeService
+            }
+            exitNode = nextExitNode
+            exitStatus = nextExitStatus
+            TunnVpnSnapshot(
+                status = status,
+                profileInstalled = true,
+                exitNode = exitNode,
+                exitStatus = exitStatus,
+                routePolicy = routePolicy,
+                lastError = lastError,
+            )
+        }
+        val resolvedSnap = snap ?: return
+        serviceToNotify?.let { service ->
+            postMain { service.updateNotification(resolvedSnap.exitNode) }
+        }
+        emitSnapshot(resolvedSnap)
     }
 
     private fun isCurrentGeneration(expected: Long): Boolean = synchronized(lock) {

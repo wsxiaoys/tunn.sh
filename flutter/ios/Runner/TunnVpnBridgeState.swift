@@ -14,6 +14,8 @@ struct TunnVpnBridgeState {
   var stopRequested: Bool = false
   var statusGeneration: UInt64 = 0
   var commandGeneration: UInt64 = 0
+  var lastLiveLaunchID: String?
+  var lastLiveSeq: UInt64 = 0
 
   @discardableResult
   mutating func beginCommand() -> UInt64 {
@@ -41,6 +43,8 @@ struct TunnVpnBridgeState {
       lastError = nil
       lastExitNode = nil
       lastExitStatus = ""
+      lastLiveLaunchID = nil
+      lastLiveSeq = 0
       TunnVpnShared.clearLastError()
       return
     }
@@ -54,6 +58,8 @@ struct TunnVpnBridgeState {
     case .disconnected, .invalid:
       lastExitNode = nil
       lastExitStatus = ""
+      lastLiveLaunchID = nil
+      lastLiveSeq = 0
       if stopRequested {
         stopRequested = false
         lastError = nil
@@ -90,6 +96,29 @@ struct TunnVpnBridgeState {
     let rawNode = (response.node ?? requestedNode).trimmingCharacters(in: .whitespacesAndNewlines)
     lastExitNode = rawNode.isEmpty ? nil : rawNode
     lastExitStatus = response.status ?? ""
+  }
+
+  /// Applies a live status payload pushed from `PacketTunnel` via the shared App
+  /// Group file + Darwin notification. Drops stale reads with `seq <= lastLiveSeq`
+  /// for the same `launchID`, adopts a new `launchID` (resetting seq tracking),
+  /// and returns `true` only when the visible `(lastExitNode, lastExitStatus)`
+  /// changed.
+  @discardableResult
+  mutating func applyLiveStatus(_ liveStatus: TunnVpnLiveStatus) -> Bool {
+    if liveStatus.launchID == lastLiveLaunchID, liveStatus.seq <= lastLiveSeq {
+      return false
+    }
+    lastLiveLaunchID = liveStatus.launchID
+    lastLiveSeq = liveStatus.seq
+    let trimmed = liveStatus.node.trimmingCharacters(in: .whitespacesAndNewlines)
+    let nextNode: String? = trimmed.isEmpty ? nil : trimmed
+    let nextStatus = liveStatus.status
+    if nextNode == lastExitNode && nextStatus == lastExitStatus {
+      return false
+    }
+    lastExitNode = nextNode
+    lastExitStatus = nextStatus
+    return true
   }
 
   func snapshot(status: NEVPNStatus, profileInstalled: Bool) -> BridgeVpnSnapshot {

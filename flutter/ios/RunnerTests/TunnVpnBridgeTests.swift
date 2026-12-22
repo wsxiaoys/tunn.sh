@@ -699,4 +699,74 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertEqual(controller.lastBoundInterfaceIndex, 0)
     XCTAssertFalse(controller.handleInterfaceChange(9))
   }
+
+  // MARK: - Live status Darwin notification & cold-connect read
+
+  @MainActor
+  func testBridgeDarwinLiveStatusUpdatesConnectedSnapshotAndIgnoresStaleSeq() async throws {
+    let store = FakeVpnManagerStore()
+    let manager = FakeVpnManager()
+    manager.fakeSession.status = .connected
+    manager.fakeSession.ipcHandler = { _, reply in
+      let data = try? JSONEncoder().encode(
+        TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan", policy: "all")
+      )
+      reply(data)
+    }
+    store.manager = manager
+
+    var pushed: [BridgeVpnSnapshot] = []
+    let bridge = TunnVpnBridge(
+      managerStore: store,
+      writeKeyPEM: { _, _ in errSecSuccess },
+      onStateChanged: { pushed.append($0) }
+    )
+
+    // Prime activeManager via getState().
+    let initial = try await bridge.getState()
+    XCTAssertEqual(initial.status, .connected)
+    XCTAssertEqual(initial.exitNode, "tokyo")
+    XCTAssertEqual(initial.exitStatus, "direct-wan")
+    pushed.removeAll()
+
+    // Extension writes live status (direct-wan -> peer-relay) and notifies.
+    TunnVpnShared.writeLiveStatus(
+      TunnVpnLiveStatus(
+        launchID: "launch-a",
+        tunID: "tun-1",
+        seq: 1,
+        node: "tokyo",
+        status: "peer-relay"
+      )
+    )
+    bridge.handleDarwinLiveStatusNotification()
+    XCTAssertEqual(pushed.count, 1)
+    XCTAssertEqual(pushed[0].exitNode, "tokyo")
+    XCTAssertEqual(pushed[0].exitStatus, "peer-relay")
+
+    // Re-reading the same seq does not re-emit.
+    bridge.handleDarwinLiveStatusNotification()
+    XCTAssertEqual(pushed.count, 1)
+
+    // Disconnected session ignores live status notifications.
+    manager.fakeSession.status = .disconnected
+    TunnVpnShared.writeLiveStatus(
+      TunnVpnLiveStatus(
+        launchID: "launch-a",
+        tunID: "tun-1",
+        seq: 2,
+        node: "tokyo",
+        status: "direct"
+      )
+    )
+    bridge.handleDarwinLiveStatusNotification()
+    XCTAssertEqual(pushed.count, 1)
+
+    // Cold-connect reads the persisted live status file on .connected transition.
+    manager.fakeSession.status = .connected
+    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
+    XCTAssertEqual(pushed.count, 2)
+    XCTAssertEqual(pushed[1].exitNode, "tokyo")
+    XCTAssertEqual(pushed[1].exitStatus, "direct")
+  }
 }
