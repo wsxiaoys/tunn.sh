@@ -166,6 +166,24 @@ func TestNodeSetHappyPaths(t *testing.T) {
 		t.Fatalf("note after --note= = %q; want empty", got)
 	}
 
+	// Multi-word note containing single-dash punctuation.
+	out, stderr, code = runSSH(t, c, "node set gpu2 --note rack 3 - main")
+	if code != 0 || stderr != "" || out != "updated gpu2\n" {
+		t.Fatalf("note with dash = (%d, %q, %q)", code, out, stderr)
+	}
+	if got := mustNode("gpu2").Note; got != "rack 3 - main" {
+		t.Fatalf("note = %q; want %q", got, "rack 3 - main")
+	}
+
+	// Clear note with --note="".
+	out, stderr, code = runSSH(t, c, `node set gpu2 --note=""`)
+	if code != 0 || stderr != "" || out != "updated gpu2\n" {
+		t.Fatalf(`clear note="" = (%d, %q, %q)`, code, out, stderr)
+	}
+	if got := mustNode("gpu2").Note; got != "" {
+		t.Fatalf(`note after --note="" = %q; want empty`, got)
+	}
+
 	// Set again and clear with --note "".
 	if _, _, code := runSSH(t, c, "node set gpu2 --note temporary"); code != 0 {
 		t.Fatalf("re-set note failed: %d", code)
@@ -176,6 +194,29 @@ func TestNodeSetHappyPaths(t *testing.T) {
 	}
 	if got := mustNode("gpu2").Note; got != "" {
 		t.Fatalf(`note after --note "" = %q; want empty`, got)
+	}
+
+	// Dual-key rename updates both node and device entries.
+	dualKey := testKey(t)
+	if _, err := s.Mesh.AddDevice(room.ID, dualKey, "dual", store.KindSSH); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Mesh.AddNode(room.ID, dualKey, "dual"); err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, code = runSSH(t, c, "node set dual --name dual2")
+	if code != 0 || stderr != "" || out != "renamed dual -> dual2\n" {
+		t.Fatalf("dual rename = (%d, %q, %q)", code, out, stderr)
+	}
+	r, ok, err := s.Mesh.Store.Room(room.ID)
+	if err != nil || !ok {
+		t.Fatalf("Room(%s) = (%v, %v)", room.ID, ok, err)
+	}
+	if nd, ok := r.Node("dual2"); !ok || nd.Key != dualKey {
+		t.Fatalf("dual node after rename = (%+v, %v); want dual2", nd, ok)
+	}
+	if dev, ok := r.Device("dual2"); !ok || dev.Key != dualKey {
+		t.Fatalf("dual device after rename = (%+v, %v); want dual2", dev, ok)
 	}
 }
 
@@ -214,6 +255,10 @@ func TestNodeSetValidationAndBusinessErrors(t *testing.T) {
 		{"node set box1 --note", "use --note= to clear"},
 		{"node set box1 --note --name box3", "use --note= to clear"},
 		{"node set --note --name box3 box1", "use --note= to clear"},
+		{"node set box1 --note --restricted", "use --note= to clear"},
+		{"node set --note --restricted box1", "use --note= to clear"},
+		{"node set box1 --note gpu --restricted", "unknown flag --restricted"},
+		{"node set box1 --note=gpu --restricted", "unknown flag --restricted"},
 		{"node set box1 --note= extra", `unexpected argument "extra"`},
 	} {
 		out, stderr, code := runSSH(t, c, tc.cmd)
