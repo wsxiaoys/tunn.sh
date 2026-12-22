@@ -594,8 +594,7 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 // even when a fast, winnable in-room peer relay is offered alongside it.
 // If peerRelayStage were launched eagerly at t=0 on pathPeerRelay, the faster
 // peer relay would win the first-finisher race, abort the slower direct-wan
-// probe, fail lateral hysteresis in acceptUpgradeForTier, and starve
-// direct-wan indefinitely.
+// probe, and preempt/starve the direct-wan upgrade.
 func TestUpgradeLoopPeerRelayToDirectWithWinnablePeerRelay(t *testing.T) {
 	t.Parallel()
 	w := natlab.New(827)
@@ -607,17 +606,21 @@ func TestUpgradeLoopPeerRelayToDirectWithWinnablePeerRelay(t *testing.T) {
 		_ = nodeEP.Close()
 		_ = prEP.Close()
 	})
-	// Direct-wan (20ms one-way => ~40ms RTT) is reachable and materially faster
-	// in effectiveCost than the ~50ms live peer-relay, while the offered
-	// ~34ms peer-relay (17ms one-way) fails PeerRelayLateralMinGain (20ms)
-	// against the ~50ms live peer-relay even though it finishes handshakes
-	// faster than direct-wan.
+	// Direct-wan (20ms one-way => ~20-40ms measured RTT) has an unambiguous
+	// effective-cost win over the ~90ms live peer-relay: RTT gap + 5ms
+	// tier-bonus gap (TierBonusDirectWAN -45ms vs TierBonusPeerRelay -40ms)
+	// >= HysteresisMinGain (25ms) and >= 20% of the live RTT, so the first
+	// race accepts direct-wan. Meanwhile, the offered peer relay (17ms one-way
+	// => ~34ms RTT) still finishes handshakes faster than direct-wan, so on
+	// pathPeerRelay its stage must stay deferred (not eager at t=0) or it
+	// would win the first-finisher race and preempt/starve the direct-wan
+	// upgrade.
 	nodeEP.SetImpairment(natlab.Impairment{Latency: 20 * time.Millisecond})
 	prEP.SetImpairment(natlab.Impairment{Latency: 17 * time.Millisecond})
 
-	// Live peer-relay RTT is ~50ms (slowConn 25ms), so the offered ~34ms peer
-	// relay is winnable in the race but rejected by lateral hysteresis.
-	cl, mgr := loopbackResumeClientDelayed(t, 25*time.Millisecond)
+	// Live peer-relay RTT is ~90ms (slowConn 45ms), giving direct-wan
+	// (~20-40ms RTT) a clear effective-cost win on the first race.
+	cl, mgr := loopbackResumeClientDelayed(t, 45*time.Millisecond)
 	nodeKey := testHostKey(t)
 	prKey := testHostKey(t)
 	_ = startSim(t, nodeKey, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(c) })
@@ -672,7 +675,7 @@ func TestUpgradeLoopPeerRelayToDirectWithWinnablePeerRelay(t *testing.T) {
 	defer cancel()
 	go r.upgradeLoop(ctx, cl)
 
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(3 * r.cfg.UpgradeWindow)
 	for {
 		select {
 		case rt := <-routes:
