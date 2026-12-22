@@ -93,6 +93,13 @@ func TestReasonIfaceRoamRetiresRelayPoolBeforeHedgeDial(t *testing.T) {
 	r.newTimer = clock.NewTimer
 	r.snapshotFn = func() string { return fp.Load().(string) }
 	r.setPathTier(pathRelay)
+	// Seed the baseline fingerprint synchronously before starting
+	// probeOnNetworkChange: subscribed closes inside Subscribe before initFP
+	// runs, so without this the test can mutate fp to "post-roam" first,
+	// causing initFP to seed "post-roam", classify the ReasonIface roam as
+	// same-FP, and skip RetireStalePool (events become [probe] not
+	// [retire, probe]).
+	r.pathCtrl.initFP(r.snapshotFP())
 
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	defer cancel1()
