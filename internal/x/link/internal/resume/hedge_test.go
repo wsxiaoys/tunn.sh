@@ -159,12 +159,21 @@ func TestProbeNowHedgedDialHandsOffToRunOnDetach(t *testing.T) {
 			firstS        net.Conn
 		)
 
+		dialEntered := make(chan struct{}, 1)
 		cfg := ClientDefaults()
 		cfg.PingInterval = time.Hour
 		cfg.DeadTimeout = time.Hour
 		cfg.ProbeTimeout = 2 * time.Second
 		cfg.HedgeDelay = 400 * time.Millisecond
 		cfg.Backoff = []time.Duration{50 * time.Millisecond}
+		cfg.OnReconnect = func(st ReconnectState) {
+			if st.Phase == "dial" {
+				select {
+				case dialEntered <- struct{}{}:
+				default:
+				}
+			}
+		}
 
 		h.start(func() (net.Conn, error) {
 			n := dialN.Add(1)
@@ -202,14 +211,19 @@ func TestProbeNowHedgedDialHandsOffToRunOnDetach(t *testing.T) {
 		}
 
 		// Detach transport #1 while the hedged dial is still in flight, and
-		// advance past Backoff[0] (50ms) so Run() reaches its dial step.
+		// wait until Run() exits Backoff[0] (50ms) and reaches its dial step.
 		mu.Lock()
 		c1, s1 := firstC, firstS
 		mu.Unlock()
 		_ = c1.Close()
 		_ = s1.Close()
 		close(releasePong)
-		time.Sleep(150 * time.Millisecond)
+		select {
+		case <-dialEntered:
+		case <-time.After(time.Second):
+			t.Fatal("Run() did not reach dial step after detach")
+		}
+		synctest.Wait()
 
 		// Release the hedged dial; Run() must reuse it without a 3rd dial().
 		close(releaseHedge)
@@ -490,12 +504,25 @@ func TestHandoffHedgedLockedDiscardsStaleGenAfterReconnect(t *testing.T) {
 		h.cl.s.mu.Unlock()
 
 		// Disconnect gen 1 and let Run reconnect to gen 2.
+		reconnected := make(chan struct{}, 1)
+		h.cl.OnTransport(func(up bool) {
+			if up && h.cl.s.genOf() > gen1 {
+				select {
+				case reconnected <- struct{}{}:
+				default:
+				}
+			}
+		})
+		defer h.cl.OnTransport(nil)
+
 		mu.Lock()
 		_ = conns[0].Close()
 		_ = conns[1].Close()
 		mu.Unlock()
-		for h.cl.s.genOf() == gen1 || !h.cl.Connected() {
-			time.Sleep(10 * time.Millisecond)
+		select {
+		case <-reconnected:
+		case <-time.After(time.Second):
+			t.Fatal("client did not reconnect to gen 2")
 		}
 		gen2 := h.cl.s.genOf()
 		if gen2 <= gen1 {
@@ -889,6 +916,7 @@ func TestProbeNowHedgeAllowedAgainOnSameGen(t *testing.T) {
 		var (
 			hedgeCall     atomic.Int32
 			commitCount   atomic.Int32
+			hedge1Failed  = make(chan struct{})
 			hedge2Started = make(chan struct{})
 			mu            sync.Mutex
 			gateActive    = true
@@ -903,6 +931,7 @@ func TestProbeNowHedgeAllowedAgainOnSameGen(t *testing.T) {
 		cfg.HedgeDelay = 400 * time.Millisecond
 		cfg.HedgeDial = func(hctx context.Context) (net.Conn, func(), error) {
 			if hedgeCall.Add(1) == 1 {
+				close(hedge1Failed)
 				return nil, nil, errors.New("transient hedge failure")
 			}
 			close(hedge2Started)
@@ -930,9 +959,20 @@ func TestProbeNowHedgeAllowedAgainOnSameGen(t *testing.T) {
 		// First ProbeNow: HedgeDial #1 fails transiently, then old transport
 		// answers PONG so the session stays on gen 1.
 		gen1 := h.cl.s.genOf()
-		h.cl.ProbeNow()
+		probe1Alive := make(chan struct{}, 1)
+		h.cl.ProbeNowWithAlive(func() {
+			select {
+			case probe1Alive <- struct{}{}:
+			default:
+			}
+		})
 		<-pongSeen
-		time.Sleep(500 * time.Millisecond)
+		select {
+		case <-hedge1Failed:
+		case <-time.After(time.Second):
+			t.Fatal("first HedgeDial did not run")
+		}
+		synctest.Wait()
 		if got := hedgeCall.Load(); got != 1 {
 			t.Fatalf("after first probe: hedgeCall = %d, want 1", got)
 		}
@@ -942,8 +982,12 @@ func TestProbeNowHedgeAllowedAgainOnSameGen(t *testing.T) {
 		gateActive = false
 		close(releasePong)
 		mu.Unlock()
+		select {
+		case <-probe1Alive:
+		case <-time.After(time.Second):
+			t.Fatal("first probe did not resolve after releasing PONG")
+		}
 		synctest.Wait()
-		time.Sleep(50 * time.Millisecond)
 
 		if got := h.cl.s.genOf(); got != gen1 {
 			t.Fatalf("gen changed from %d to %d after old transport recovered", gen1, got)

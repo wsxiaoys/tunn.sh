@@ -56,87 +56,93 @@ func expectNone(t *testing.T, w *Watcher, d time.Duration) {
 // emit nothing.
 func TestWatcherIfaceChange(t *testing.T) {
 	t.Parallel()
-	clk := &stepClock{step: int64(10 * time.Millisecond)}
-	var snap atomic.Value
-	snap.Store("a")
-	w := newWatcher(Config{Interval: 10 * time.Millisecond}, clk.now,
-		func() string { return snap.Load().(string) })
+	synctest.Test(t, func(t *testing.T) {
+		clk := &stepClock{step: int64(10 * time.Millisecond)}
+		var snap atomic.Value
+		snap.Store("a")
+		w := newWatcher(Config{Interval: 10 * time.Millisecond}, clk.now,
+			func() string { return snap.Load().(string) })
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	w.Start(ctx)
-	defer w.Stop()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		w.Start(ctx)
+		defer w.Stop()
 
-	// A stable fingerprint must stay silent across several polls.
-	expectNone(t, w, 80*time.Millisecond)
+		// A stable fingerprint must stay silent across several polls.
+		expectNone(t, w, 80*time.Millisecond)
 
-	snap.Store("b")
-	c := expectChange(t, w, 2*time.Second)
-	if c.Reason != ReasonIface {
-		t.Fatalf("reason = %q, want %q", c.Reason, ReasonIface)
-	}
-	if c.Fingerprint != "b" {
-		t.Fatalf("fingerprint = %q, want %q", c.Fingerprint, "b")
-	}
+		snap.Store("b")
+		c := expectChange(t, w, 2*time.Second)
+		if c.Reason != ReasonIface {
+			t.Fatalf("reason = %q, want %q", c.Reason, ReasonIface)
+		}
+		if c.Fingerprint != "b" {
+			t.Fatalf("fingerprint = %q, want %q", c.Fingerprint, "b")
+		}
 
-	// The new fingerprint is now the baseline: silence resumes.
-	expectNone(t, w, 80*time.Millisecond)
+		// The new fingerprint is now the baseline: silence resumes.
+		expectNone(t, w, 80*time.Millisecond)
+	})
 }
 
 // A one-shot wall-clock jump that the monotonic clock does not follow (a host
 // resume) emits ReasonWake, with no interface change involved.
 func TestWatcherWakeJump(t *testing.T) {
 	t.Parallel()
-	clk := &stepClock{step: int64(10 * time.Millisecond)}
-	w := newWatcher(Config{Interval: 10 * time.Millisecond}, clk.now,
-		func() string { return "same" })
+	synctest.Test(t, func(t *testing.T) {
+		clk := &stepClock{step: int64(10 * time.Millisecond)}
+		w := newWatcher(Config{Interval: 10 * time.Millisecond}, clk.now,
+			func() string { return "same" })
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	w.Start(ctx)
-	defer w.Stop()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		w.Start(ctx)
+		defer w.Stop()
 
-	// Sanity: no event before the jump.
-	expectNone(t, w, 60*time.Millisecond)
+		// Sanity: no event before the jump.
+		expectNone(t, w, 60*time.Millisecond)
 
-	// The host was asleep for a minute: the wall clock jumps, the monotonic
-	// clock keeps stepping one interval.
-	clk.jump.Store(int64(60 * time.Second))
+		// The host was asleep for a minute: the wall clock jumps, the monotonic
+		// clock keeps stepping one interval.
+		clk.jump.Store(int64(60 * time.Second))
 
-	c := expectChange(t, w, 2*time.Second)
-	if c.Reason != ReasonWake {
-		t.Fatalf("reason = %q, want %q", c.Reason, ReasonWake)
-	}
-	if c.Fingerprint != "same" {
-		t.Fatalf("fingerprint = %q, want %q", c.Fingerprint, "same")
-	}
+		c := expectChange(t, w, 2*time.Second)
+		if c.Reason != ReasonWake {
+			t.Fatalf("reason = %q, want %q", c.Reason, ReasonWake)
+		}
+		if c.Fingerprint != "same" {
+			t.Fatalf("fingerprint = %q, want %q", c.Fingerprint, "same")
+		}
 
-	// The jump is consumed: the next polls are quiet again.
-	expectNone(t, w, 80*time.Millisecond)
+		// The jump is consumed: the next polls are quiet again.
+		expectNone(t, w, 80*time.Millisecond)
+	})
 }
 
 // A wake outranks an interface change reported on the same poll (both funnel to
 // the same recovery action, and the wake is the more urgent signal).
 func TestWatcherWakeBeatsIface(t *testing.T) {
 	t.Parallel()
-	clk := &stepClock{step: int64(10 * time.Millisecond)}
-	var snap atomic.Value
-	snap.Store("a")
-	w := newWatcher(Config{Interval: 10 * time.Millisecond}, clk.now,
-		func() string { return snap.Load().(string) })
+	synctest.Test(t, func(t *testing.T) {
+		clk := &stepClock{step: int64(10 * time.Millisecond)}
+		var snap atomic.Value
+		snap.Store("a")
+		w := newWatcher(Config{Interval: 10 * time.Millisecond}, clk.now,
+			func() string { return snap.Load().(string) })
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	w.Start(ctx)
-	defer w.Stop()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		w.Start(ctx)
+		defer w.Stop()
 
-	expectNone(t, w, 60*time.Millisecond)
-	snap.Store("b")
-	clk.jump.Store(int64(60 * time.Second))
+		expectNone(t, w, 60*time.Millisecond)
+		snap.Store("b")
+		clk.jump.Store(int64(60 * time.Second))
 
-	if c := expectChange(t, w, 2*time.Second); c.Reason != ReasonWake {
-		t.Fatalf("reason = %q, want %q", c.Reason, ReasonWake)
-	}
+		if c := expectChange(t, w, 2*time.Second); c.Reason != ReasonWake {
+			t.Fatalf("reason = %q, want %q", c.Reason, ReasonWake)
+		}
+	})
 }
 
 // Cancelling the context shuts the loop down cleanly; Stop then returns without
@@ -555,57 +561,59 @@ func (f *fakeOSMon) Close() error {
 // bursts into a single snapshot check, and close the OS monitor cleanly on Stop.
 func TestWatcherOSEventFastDetectionAndCoalescing(t *testing.T) {
 	t.Parallel()
-	clk := &stepClock{step: int64(10 * time.Millisecond)}
-	var snap atomic.Value
-	snap.Store("a")
-	var snapCalls atomic.Int32
-	baselineTaken := make(chan struct{})
-	var baseOnce sync.Once
+	synctest.Test(t, func(t *testing.T) {
+		clk := &stepClock{step: int64(10 * time.Millisecond)}
+		var snap atomic.Value
+		snap.Store("a")
+		var snapCalls atomic.Int32
+		baselineTaken := make(chan struct{})
+		var baseOnce sync.Once
 
-	mon := newFakeOSMon()
-	w := newWatcher(Config{Interval: time.Hour}, clk.now, func() string {
-		v := snap.Load().(string)
-		snapCalls.Add(1)
-		baseOnce.Do(func() { close(baselineTaken) })
-		return v
+		mon := newFakeOSMon()
+		w := newWatcher(Config{Interval: time.Hour}, clk.now, func() string {
+			v := snap.Load().(string)
+			snapCalls.Add(1)
+			baseOnce.Do(func() { close(baselineTaken) })
+			return v
+		})
+		w.osMonFn = func() (osMonitor, error) { return mon, nil }
+		w.debounce = 15 * time.Millisecond
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		w.Start(ctx)
+
+		select {
+		case <-baselineTaken:
+		case <-time.After(2 * time.Second):
+			t.Fatal("baseline not taken")
+		}
+
+		// Flip snapshot and fire a burst of 5 OS events.
+		snap.Store("b")
+		start := time.Now()
+		for i := 0; i < 5; i++ {
+			mon.ch <- struct{}{}
+		}
+
+		c := expectChange(t, w, 500*time.Millisecond)
+		elapsed := time.Since(start)
+		if c.Reason != ReasonIface {
+			t.Fatalf("reason = %q, want %q", c.Reason, ReasonIface)
+		}
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("OS-event detection took %v, want fast (<200ms)", elapsed)
+		}
+		// Baseline (1) + 1 coalesced burst check = 2 calls (not 6).
+		if got := snapCalls.Load(); got != 2 {
+			t.Fatalf("snapCalls = %d, want 2 (1 baseline + 1 coalesced burst)", got)
+		}
+
+		w.Stop()
+		if !mon.closed.Load() {
+			t.Fatal("OS monitor was not closed on Watcher.Stop()")
+		}
 	})
-	w.osMonFn = func() (osMonitor, error) { return mon, nil }
-	w.debounce = 15 * time.Millisecond
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	w.Start(ctx)
-
-	select {
-	case <-baselineTaken:
-	case <-time.After(2 * time.Second):
-		t.Fatal("baseline not taken")
-	}
-
-	// Flip snapshot and fire a burst of 5 OS events.
-	snap.Store("b")
-	start := time.Now()
-	for i := 0; i < 5; i++ {
-		mon.ch <- struct{}{}
-	}
-
-	c := expectChange(t, w, 500*time.Millisecond)
-	elapsed := time.Since(start)
-	if c.Reason != ReasonIface {
-		t.Fatalf("reason = %q, want %q", c.Reason, ReasonIface)
-	}
-	if elapsed > 200*time.Millisecond {
-		t.Fatalf("OS-event detection took %v, want fast (<200ms)", elapsed)
-	}
-	// Baseline (1) + 1 coalesced burst check = 2 calls (not 6).
-	if got := snapCalls.Load(); got != 2 {
-		t.Fatalf("snapCalls = %d, want 2 (1 baseline + 1 coalesced burst)", got)
-	}
-
-	w.Stop()
-	if !mon.closed.Load() {
-		t.Fatal("OS monitor was not closed on Watcher.Stop()")
-	}
 }
 
 // TestWatcherOSMonitorErrorFallsBackToPolling verifies that an OS monitor

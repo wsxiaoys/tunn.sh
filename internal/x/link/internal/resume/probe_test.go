@@ -1082,10 +1082,16 @@ func TestProbeNowWithAlive(t *testing.T) {
 
 			h := newSynctestHarness(t)
 			var hedged atomic.Int32
+			committed := make(chan struct{}, 1)
 			ccfg.HedgeDial = func(ctx context.Context) (net.Conn, func(), error) {
 				hedged.Add(1)
 				c, err := h.dial()
-				return c, func() {}, err
+				return c, func() {
+					select {
+					case committed <- struct{}{}:
+					default:
+					}
+				}, err
 			}
 			h.start(h.dial, ccfg)
 			h.confirmOpen()
@@ -1095,9 +1101,12 @@ func TestProbeNowWithAlive(t *testing.T) {
 			var aliveCount atomic.Int32
 			h.cl.ProbeNowWithAlive(func() { aliveCount.Add(1) })
 
-			// Advance past HedgeDelay so the hedged dial swaps to a new generation
-			// before ProbeTimeout.
-			time.Sleep(300 * time.Millisecond)
+			// Wait for the hedged dial to swap and commit before ProbeTimeout.
+			select {
+			case <-committed:
+			case <-time.After(ccfg.ProbeTimeout):
+				t.Fatal("hedged dial did not commit before ProbeTimeout")
+			}
 			synctest.Wait()
 
 			if hedged.Load() == 0 {
@@ -1143,10 +1152,20 @@ func TestProbeNowWithAlive(t *testing.T) {
 			h.confirmOpen()
 
 			var cb1, cb2 atomic.Int32
-			h.cl.ProbeNowWithAlive(func() { cb1.Add(1) })
+			cb1Done := make(chan struct{}, 1)
+			cb2Done := make(chan struct{}, 1)
+			h.cl.ProbeNowWithAlive(func() {
+				if cb1.Add(1) == 1 {
+					cb1Done <- struct{}{}
+				}
+			})
 			synctest.Wait()
 			// Second call while first probe is still in flight joins it.
-			h.cl.ProbeNowWithAlive(func() { cb2.Add(1) })
+			h.cl.ProbeNowWithAlive(func() {
+				if cb2.Add(1) == 1 {
+					cb2Done <- struct{}{}
+				}
+			})
 			synctest.Wait()
 
 			if cb1.Load() != 0 || cb2.Load() != 0 {
@@ -1154,7 +1173,13 @@ func TestProbeNowWithAlive(t *testing.T) {
 			}
 
 			close(release)
-			time.Sleep(100 * time.Millisecond)
+			for name, ch := range map[string]<-chan struct{}{"cb1": cb1Done, "cb2": cb2Done} {
+				select {
+				case <-ch:
+				case <-time.After(time.Second):
+					t.Fatalf("%s did not fire after releasing PONG", name)
+				}
+			}
 			synctest.Wait()
 
 			if cb1.Load() != 1 || cb2.Load() != 1 {
@@ -1167,12 +1192,21 @@ func TestProbeNowWithAlive(t *testing.T) {
 	t.Run("AlreadyDetached", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
+			backoffEntered := make(chan struct{}, 1)
 			ccfg := ClientDefaults()
 			ccfg.PingInterval = time.Hour
 			ccfg.DeadTimeout = time.Hour
 			ccfg.ProbeTimeout = 150 * time.Millisecond
 			ccfg.HedgeDelay = -1
 			ccfg.Backoff = []time.Duration{10 * time.Second}
+			ccfg.OnReconnect = func(st ReconnectState) {
+				if st.Phase == "backoff" {
+					select {
+					case backoffEntered <- struct{}{}:
+					default:
+					}
+				}
+			}
 
 			h := newSynctestHarness(t)
 			var allowDial atomic.Bool
@@ -1185,10 +1219,29 @@ func TestProbeNowWithAlive(t *testing.T) {
 			}, ccfg)
 			h.confirmOpen()
 
+			ev := make(chan bool, 8)
+			h.cl.OnTransport(func(up bool) { ev <- up })
+			defer h.cl.OnTransport(nil)
+			if !<-ev {
+				t.Fatal("expected initial transport state up=true")
+			}
+
 			// Detach the transport while dial fails so client parks in backoff.
 			allowDial.Store(false)
 			h.cut()
-			time.Sleep(50 * time.Millisecond)
+			select {
+			case up := <-ev:
+				if up {
+					t.Fatal("expected detach event (up=false)")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("client did not detach")
+			}
+			select {
+			case <-backoffEntered:
+			case <-time.After(time.Second):
+				t.Fatal("client did not enter backoff")
+			}
 			synctest.Wait()
 			if h.cl.Connected() {
 				t.Fatal("expected client detached")
@@ -1197,8 +1250,15 @@ func TestProbeNowWithAlive(t *testing.T) {
 			var aliveCount atomic.Int32
 			allowDial.Store(true)
 			h.cl.ProbeNowWithAlive(func() { aliveCount.Add(1) })
-			// Should wake retry immediately without firing onAlive.
-			time.Sleep(100 * time.Millisecond)
+			// Should wake retry immediately (well before 10s backoff) without firing onAlive.
+			select {
+			case up := <-ev:
+				if !up {
+					t.Fatal("expected reattach event (up=true)")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("expected ProbeNowWithAlive to wake detached backoff")
+			}
 			synctest.Wait()
 			if !h.cl.Connected() {
 				t.Fatal("expected ProbeNowWithAlive to wake detached backoff")
