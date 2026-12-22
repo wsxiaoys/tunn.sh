@@ -313,10 +313,100 @@ func TestCallerSessionsClosedRecordsMissedRevocation(t *testing.T) {
 	}
 }
 
+// staleLookupStore returns a pre-revocation LookupResult for the first
+// remaining Lookup calls before delegating to the underlying store.
+type staleLookupStore struct {
+	store.Store
+	stale     store.LookupResult
+	remaining atomic.Int32
+}
+
+func (s *staleLookupStore) Lookup(key string) (store.LookupResult, bool, error) {
+	if s.remaining.Add(-1) >= 0 {
+		return s.stale, true, nil
+	}
+	return s.Store.Lookup(key)
+}
+
+// When closed() sees a stale pre-revocation cache that still admits the
+// caller, it leaves the session registered as unsettled and the next recheck
+// settles the audit outcome once.
+func TestCallerSessionsClosedStaleLookupSettledByRecheck(t *testing.T) {
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, gpu, peer := testKey(t), testKey(t), testKey(t)
+	room, err := st.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
+		if _, err := st.AddNode(room.ID, key, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	preRevoke, ok, err := st.Lookup(peer)
+	if err != nil || !ok {
+		t.Fatalf("pre-revocation Lookup: ok=%v err=%v", ok, err)
+	}
+	if _, err := st.RemoveNode(room.ID, "peer"); err != nil {
+		t.Fatal(err)
+	}
+
+	stale := &staleLookupStore{Store: st, stale: preRevoke}
+	stale.remaining.Store(1)
+	c := newCallerSessions(stale)
+
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }), nil)))
+	defer slog.SetDefault(prev)
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Count(buf.String(), `msg="ssh -J caller revoked" fp=SHA256:peer room=`+room.ID)
+	}
+
+	closed := &atomic.Bool{}
+	sess := &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() { closed.Store(true) }}
+	remove := c.add(room.ID, sess)
+	c.closed(room.ID, sess)
+	remove() // mirrors jump.go's defer remove(): no-op while unsettled
+	if c.Count() != 1 {
+		t.Errorf("after stale closed: active count = %d; want 1", c.Count())
+	}
+	if n := count(); n != 0 {
+		t.Fatalf("after stale closed: logged %d times; want 0", n)
+	}
+
+	c.recheck(room.ID)
+	if n := count(); n != 1 {
+		t.Fatalf("after recheck: logged %d times; want 1", n)
+	}
+	if c.Count() != 0 {
+		t.Fatalf("after recheck: active count = %d; want 0", c.Count())
+	}
+	if closed.Load() {
+		t.Fatal("recheck closed an already-ended unsettled session")
+	}
+
+	// A second closed + recheck must not double-log.
+	c.closed(room.ID, sess)
+	c.recheck(room.ID)
+	if n := count(); n != 1 {
+		t.Fatalf("after second closed + recheck: logged %d times; want 1", n)
+	}
+	if c.Count() != 0 {
+		t.Fatalf("after second closed + recheck: active count = %d; want 0", c.Count())
+	}
+}
+
 // A session whose caller is still admitted ended for some other reason (the
-// caller disconnected): the close path leaves it alone.
+// caller disconnected): the close path leaves it alone, and the follow-up
+// recheck settles and removes it without logging or closing.
 func TestCallerSessionsClosedIgnoresNonRevocation(t *testing.T) {
-	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -332,12 +422,29 @@ func TestCallerSessionsClosedIgnoresNonRevocation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }), nil)))
+	defer slog.SetDefault(prev)
+
 	closed := &atomic.Bool{}
 	sess := &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() { closed.Store(true) }}
-	c.add(room.ID, sess)
+	remove := c.add(room.ID, sess)
 	c.closed(room.ID, sess)
+	remove() // mirrors jump.go's defer remove(): no-op while unsettled
+	c.recheck(room.ID)
 	if closed.Load() {
 		t.Fatal("a session whose caller is still admitted was closed")
+	}
+	if c.Count() != 0 {
+		t.Fatalf("active count after recheck = %d; want 0", c.Count())
+	}
+	mu.Lock()
+	logged := strings.Count(buf.String(), `msg="ssh -J caller revoked"`)
+	mu.Unlock()
+	if logged != 0 {
+		t.Fatalf("logged %d revocation(s) for admitted disconnect; want 0", logged)
 	}
 }
 
