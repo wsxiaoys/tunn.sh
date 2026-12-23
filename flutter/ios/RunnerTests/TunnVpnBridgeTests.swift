@@ -967,6 +967,153 @@ final class TunnVpnBridgeTests: XCTestCase {
     XCTAssertEqual(pushed.count, 1)
   }
 
+  // MARK: - Stale IPC Resurrection & Failed Start Cleanup Regressions
+
+  @MainActor
+  func testLateStatusIpcReplyAfterDisconnectDoesNotResurrectExitState() async throws {
+    let store = FakeVpnManagerStore()
+    let manager = FakeVpnManager()
+    manager.fakeSession.status = .connected
+    store.manager = manager
+
+    var pendingStatusReply: (() -> Void)?
+    manager.fakeSession.ipcHandler = { req, reply in
+      XCTAssertEqual(req.cmd, .status)
+      let data = try? JSONEncoder().encode(
+        TunnVpnIpcResponse(ok: true, node: "tokyo", status: "direct-wan", policy: "all")
+      )
+      pendingStatusReply = {
+        reply(data)
+      }
+    }
+
+    let bridge = TunnVpnBridge(
+      managerStore: store,
+      writeKeyPEM: { _, _ in errSecSuccess }
+    )
+
+    // Launch getState() while connected; it pauses waiting for the .status IPC reply.
+    let getStateTask = Task { @MainActor in
+      try await bridge.getState()
+    }
+    await Task.yield()
+    XCTAssertNotNil(pendingStatusReply)
+
+    // Tunnel stops/disconnects while .status IPC is still in flight.
+    try await bridge.stop()
+    manager.fakeSession.status = .disconnected
+    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
+
+    // Stale .status reply arrives late: must NOT resurrect lastExitNode/lastExitStatus,
+    // and getState() must return the current .disconnected snapshot.
+    pendingStatusReply?()
+    let snap = try await getStateTask.value
+    XCTAssertEqual(snap.status, .disconnected)
+    XCTAssertTrue(snap.profileInstalled)
+    XCTAssertNil(snap.exitNode)
+    XCTAssertEqual(snap.exitStatus, "")
+
+    let currentSnap = bridge.snapshot(status: .disconnected, profileInstalled: true)
+    XCTAssertNil(currentSnap.exitNode)
+    XCTAssertEqual(currentSnap.exitStatus, "")
+  }
+
+  @MainActor
+  func testLateSetExitIpcReplyAfterStopDoesNotResurrectExitState() async throws {
+    let store = FakeVpnManagerStore()
+    let manager = FakeVpnManager()
+    manager.fakeSession.status = .connected
+    store.manager = manager
+
+    var pendingSetExitReply: (() -> Void)?
+    manager.fakeSession.ipcHandler = { req, reply in
+      XCTAssertEqual(req.cmd, .setExit)
+      let data = try? JSONEncoder().encode(
+        TunnVpnIpcResponse(ok: true, node: "london", status: "relayed")
+      )
+      pendingSetExitReply = {
+        reply(data)
+      }
+    }
+
+    let bridge = TunnVpnBridge(
+      managerStore: store,
+      writeKeyPEM: { _, _ in errSecSuccess }
+    )
+
+    // Launch setExit() while connected; it pauses waiting for the .setExit IPC reply.
+    let setExitTask = Task { @MainActor in
+      try await bridge.setExit(nodeName: "london")
+    }
+    await Task.yield()
+    XCTAssertNotNil(pendingSetExitReply)
+
+    // User stops the tunnel and it disconnects before the .setExit reply arrives.
+    try await bridge.stop()
+    manager.fakeSession.status = .disconnected
+    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
+
+    // Stale .setExit reply arrives late: must NOT resurrect lastExitNode/lastExitStatus.
+    pendingSetExitReply?()
+    let snap = try await setExitTask.value
+    XCTAssertEqual(snap.status, .disconnected)
+    XCTAssertTrue(snap.profileInstalled)
+    XCTAssertNil(snap.exitNode)
+    XCTAssertEqual(snap.exitStatus, "")
+
+    let currentSnap = bridge.snapshot(status: .disconnected, profileInstalled: true)
+    XCTAssertNil(currentSnap.exitNode)
+    XCTAssertEqual(currentSnap.exitStatus, "")
+  }
+
+  @MainActor
+  func testFailedStartClearsStaleExitNode() async throws {
+    let store = FakeVpnManagerStore()
+    let manager = FakeVpnManager()
+    manager.fakeSession.status = .disconnected
+    manager.fakeSession.startError = NSError(
+      domain: "test",
+      code: 42,
+      userInfo: [NSLocalizedDescriptionKey: "tunnel launch failed"]
+    )
+    store.manager = manager
+
+    let bridge = TunnVpnBridge(
+      managerStore: store,
+      writeKeyPEM: { _, _ in errSecSuccess }
+    )
+
+    do {
+      _ = try await bridge.start(config: makeStartConfig(exitNode: "tokyo"))
+      XCTFail("Expected start_failed error")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "start_failed")
+    }
+
+    let snapAfterStartFail = bridge.snapshot(status: .disconnected, profileInstalled: true)
+    XCTAssertNil(snapAfterStartFail.exitNode)
+    XCTAssertEqual(snapAfterStartFail.exitStatus, "")
+
+    // Also verify enable_failed clears stale exitNode.
+    manager.fakeSession.startError = nil
+    manager.isEnabled = false
+    manager.saveError = NSError(
+      domain: "test",
+      code: 43,
+      userInfo: [NSLocalizedDescriptionKey: "save failed"]
+    )
+    do {
+      _ = try await bridge.start(config: makeStartConfig(exitNode: "london"))
+      XCTFail("Expected enable_failed error")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "enable_failed")
+    }
+
+    let snapAfterEnableFail = bridge.snapshot(status: .disconnected, profileInstalled: true)
+    XCTAssertNil(snapAfterEnableFail.exitNode)
+    XCTAssertEqual(snapAfterEnableFail.exitStatus, "")
+  }
+
   // MARK: - Stateful PBT
 
   private struct SplitMix64 {
