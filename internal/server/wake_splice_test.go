@@ -464,7 +464,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 
 		wakeDone := make(chan error, 1)
 		go func() {
-			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"].URL, staleReg, true)
+			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, c.execUpstreams["now"].URL, staleReg, true)
 		}()
 
 		select {
@@ -524,7 +524,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 
 		wakeDone := make(chan error, 1)
 		go func() {
-			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"].URL, staleReg, true)
+			wakeDone <- c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, c.execUpstreams["now"].URL, staleReg, true)
 		}()
 
 		select {
@@ -576,7 +576,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 			t.Fatalf("stale NodeRegistration = (%q, %v), want non-empty, true", staleReg, ok)
 		}
 
-		err := c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", c.execUpstreams["now"].URL, staleReg, true)
+		err := c.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, c.execUpstreams["now"].URL, staleReg, true)
 		want := "tunn.sh: " + f.nodeName + " did not wake in time"
 		if err == nil || err.Error() != want {
 			t.Fatalf("runWake with stale presence and no reattach = %v, want %q", err, want)
@@ -598,7 +598,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 			t.Fatal("NodeAttachable for self-naming stale lease = true, want false")
 		}
 
-		err := f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.a.execUpstreams["now"].URL, "", false)
+		err := f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, f.a.execUpstreams["now"].URL, "", false)
 		want := "tunn.sh: " + f.nodeName + " did not wake in time"
 		if err == nil || err.Error() != want {
 			t.Fatalf("runWake with self-naming stale lease = %v, want %q", err, want)
@@ -632,7 +632,7 @@ func TestWakeWaitsForRealReattachOverStalePresence(t *testing.T) {
 		})
 
 		start := time.Now()
-		err = f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.a.execUpstreams["now"].URL, "", false)
+		err = f.a.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, f.a.execUpstreams["now"].URL, "", false)
 		if err != nil {
 			t.Fatalf("runWake with already-attached remote node = %v, want nil", err)
 		}

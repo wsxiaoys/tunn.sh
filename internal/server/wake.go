@@ -72,17 +72,21 @@ func (s *Server) wakeIfOffline(ctx context.Context, callerKey, host string, offl
 		return offlineErr
 	}
 	nd, ok := res.Room.Node(nodeName)
-	if !ok || nd.Upstream == "" {
+	if !ok {
 		return offlineErr
 	}
-	upstream, ok := s.execUpstreams[nd.Upstream]
+	upstreamKey, upstreamTarget := nd.UpstreamTarget()
+	if upstreamKey == "" {
+		return offlineErr
+	}
+	upstream, ok := s.execUpstreams[upstreamKey]
 	if !ok || !upstream.hasCap(ExecCapTouch) {
 		return offlineErr
 	}
 
 	sfKey := res.Room.ID + "\x00" + nd.Name
 	ch := s.wakeGroup.DoChan(sfKey, func() (any, error) {
-		return nil, s.runWake(res.Room.ID, res.Room.Rev, nd.Key, nd.Name, nd.Upstream, upstream.URL, baseline, hasBaseline)
+		return nil, s.runWake(res.Room.ID, res.Room.Rev, nd.Key, nd.Name, upstreamKey, upstreamTarget, upstream.URL, baseline, hasBaseline)
 	})
 	select {
 	case <-ctx.Done():
@@ -101,7 +105,7 @@ func (s *Server) wakeIfOffline(ctx context.Context, callerKey, host string, offl
 // wakeOffline resolves host for callerKey. When Mesh.Resolve fails with
 // mesh.ErrOffline and the target node has a non-empty Upstream configured in
 // s.execUpstreams, it wakes the node via a deduplicated signed POST /v1/exec
-// ("touch", <node_name>) and waits for it to attach before re-resolving.
+// ("touch", <upstream_target>) and waits for it to attach before re-resolving.
 // All other errors (including authorization failures, unknown nodes, and nodes
 // without a configured upstream) are returned unchanged.
 func (s *Server) wakeOffline(ctx context.Context, callerKey, host string) (*mesh.Target, error) {
@@ -115,7 +119,7 @@ func (s *Server) wakeOffline(ctx context.Context, callerKey, host string) (*mesh
 	return s.Mesh.Resolve(callerKey, host)
 }
 
-func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstreamKey string, upstreamURL *url.URL, baseline string, hasBaseline bool) error {
+func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstreamKey, upstreamTarget string, upstreamURL *url.URL, baseline string, hasBaseline bool) error {
 	baseCtx := s.lifecycleContext()
 	if err := baseCtx.Err(); err != nil {
 		return err
@@ -137,7 +141,7 @@ func (s *Server) runWake(roomID string, roomRev uint64, nodeKey, nodeName, upstr
 		User:   upstreamKey,
 		RoomID: roomID,
 		Ticket: ticket,
-		Args:   []string{"touch", nodeName},
+		Args:   []string{"touch", upstreamTarget},
 	}, "")
 	if err != nil {
 		slog.Warn("wake request build failed", "upstream", upstreamKey, "room", roomID, "node", nodeName, "err", err)

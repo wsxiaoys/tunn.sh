@@ -958,11 +958,12 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first ticket enroll: %v", err)
 	}
-	if n1.Name != "sb-a1b2" || !n1.Restricted || n1.Upstream != "now" {
-		t.Fatalf("n1 = %+v, want name=sb-a1b2 restricted=true upstream=now", n1)
+	if n1.Name != "sb-a1b2" || !n1.Restricted || n1.Upstream != "now/sb-a1b2" {
+		t.Fatalf("n1 = %+v, want name=sb-a1b2 restricted=true upstream=now/sb-a1b2", n1)
 	}
 
-	// Ticket door suffixes on name clash with another key.
+	// Ticket door suffixes on name clash with another key, preserving the
+	// pre-suffix requested name in Upstream.
 	k2 := newKey(t)
 	n2, err := s.EnrollNode(room.ID, k2, EnrollNodeOptions{
 		Name:          "sb-a1b2",
@@ -973,8 +974,34 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second ticket enroll: %v", err)
 	}
-	if n2.Name != "sb-a1b2-1" || !n2.Restricted || n2.Upstream != "now" {
-		t.Fatalf("n2 = %+v, want name=sb-a1b2-1 restricted=true upstream=now", n2)
+	if n2.Name != "sb-a1b2-1" || !n2.Restricted || n2.Upstream != "now/sb-a1b2" {
+		t.Fatalf("n2 = %+v, want name=sb-a1b2-1 restricted=true upstream=now/sb-a1b2", n2)
+	}
+
+	// Enrolling with empty Name formats Upstream with the derived final name.
+	k3 := newKey(t)
+	n3, err := s.EnrollNode(room.ID, k3, EnrollNodeOptions{
+		Restricted: true,
+		Upstream:   "now",
+	})
+	if err != nil {
+		t.Fatalf("derived-name enroll: %v", err)
+	}
+	if wantUp := "now/" + n3.Name; n3.Upstream != wantUp {
+		t.Fatalf("n3.Upstream = %q, want %q", n3.Upstream, wantUp)
+	}
+
+	// Pre-formatted Upstream containing "/" is kept as-is.
+	k4 := newKey(t)
+	n4, err := s.EnrollNode(room.ID, k4, EnrollNodeOptions{
+		Name:     "box-4",
+		Upstream: "now/custom-handle",
+	})
+	if err != nil {
+		t.Fatalf("pre-formatted upstream enroll: %v", err)
+	}
+	if n4.Upstream != "now/custom-handle" {
+		t.Fatalf("n4.Upstream = %q, want %q", n4.Upstream, "now/custom-handle")
 	}
 
 	// Reconnect of existing key is an idempotent no-op and preserves name & upstream.
@@ -987,8 +1014,8 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-enroll k1: %v", err)
 	}
-	if n1Again.Name != "sb-a1b2" || n1Again.Upstream != "now" {
-		t.Fatalf("re-enroll k1 = %+v, want preserved name=sb-a1b2 upstream=now", n1Again)
+	if n1Again.Name != "sb-a1b2" || n1Again.Upstream != "now/sb-a1b2" {
+		t.Fatalf("re-enroll k1 = %+v, want preserved name=sb-a1b2 upstream=now/sb-a1b2", n1Again)
 	}
 
 	// Non-ticket door (SuffixOnClash=false) still rejects a taken name with ErrNameTaken.
@@ -996,13 +1023,77 @@ func TestLocalTicketDoorSuffixAndUpstream(t *testing.T) {
 		t.Fatalf("EnrollNode(taken) = %v, want ErrNameTaken", err)
 	}
 
-	// Reload from disk preserves Upstream.
+	// Renaming a node via UpdateNode preserves Upstream unchanged.
+	renamed, err := s.UpdateNode(room.ID, "sb-a1b2", "my-box")
+	if err != nil {
+		t.Fatalf("UpdateNode: %v", err)
+	}
+	if renamed.Name != "my-box" || renamed.Upstream != "now/sb-a1b2" {
+		t.Fatalf("renamed = %+v, want name=my-box upstream=now/sb-a1b2", renamed)
+	}
+
+	// Reload from disk preserves Upstream across rename.
 	s2, err := Open(dir)
 	if err != nil {
 		t.Fatalf("re-open: %v", err)
 	}
 	res, ok, err := s2.Lookup(k1)
-	if err != nil || !ok || !res.IsNode() || res.Node.Upstream != "now" {
-		t.Fatalf("reloaded Lookup(k1) = (%+v, ok=%v, err=%v), want upstream=now", res, ok, err)
+	if err != nil || !ok || !res.IsNode() || res.Node.Name != "my-box" || res.Node.Upstream != "now/sb-a1b2" {
+		t.Fatalf("reloaded Lookup(k1) = (%+v, ok=%v, err=%v), want name=my-box upstream=now/sb-a1b2", res, ok, err)
+	}
+}
+
+func TestNodeUpstreamTarget(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		node         Node
+		wantUpstream string
+		wantTarget   string
+	}{
+		{
+			name:         "empty",
+			node:         Node{Name: "worker"},
+			wantUpstream: "",
+			wantTarget:   "",
+		},
+		{
+			name:         "legacy_without_slash",
+			node:         Node{Name: "sb-a1b2", Upstream: "now"},
+			wantUpstream: "now",
+			wantTarget:   "sb-a1b2",
+		},
+		{
+			name:         "formatted_handle",
+			node:         Node{Name: "sb-a1b2", Upstream: "now/sb-a1b2"},
+			wantUpstream: "now",
+			wantTarget:   "sb-a1b2",
+		},
+		{
+			name:         "renamed_node",
+			node:         Node{Name: "my-box", Upstream: "now/sb-a1b2"},
+			wantUpstream: "now",
+			wantTarget:   "sb-a1b2",
+		},
+		{
+			name:         "trailing_slash_fallback",
+			node:         Node{Name: "my-box", Upstream: "now/"},
+			wantUpstream: "now",
+			wantTarget:   "my-box",
+		},
+		{
+			name:         "target_with_slash",
+			node:         Node{Name: "my-box", Upstream: "now/team/sb-a1b2"},
+			wantUpstream: "now",
+			wantTarget:   "team/sb-a1b2",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotUp, gotTarget := tc.node.UpstreamTarget()
+			if gotUp != tc.wantUpstream || gotTarget != tc.wantTarget {
+				t.Fatalf("(%+v).UpstreamTarget() = (%q, %q), want (%q, %q)", tc.node, gotUp, gotTarget, tc.wantUpstream, tc.wantTarget)
+			}
+		})
 	}
 }

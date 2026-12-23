@@ -237,7 +237,8 @@ func (s *Server) onlineAgents(online []mesh.NodeInfo) map[string]*proto.AgentsBl
 // nodeWakeable reports whether m is backed by a configured exec upstream that
 // can wake it on demand.
 func (s *Server) nodeWakeable(m store.Node) bool {
-	return m.Upstream != "" && s.execUpstreams[m.Upstream].hasCap(ExecCapTouch)
+	upstream, _ := m.UpstreamTarget()
+	return upstream != "" && s.execUpstreams[upstream].hasCap(ExecCapTouch)
 }
 
 // marshalInfoJSON builds and marshals one infoOutput JSON line.
