@@ -816,16 +816,7 @@ fi
 # is unavailable" and the Terminal silently falls back to the relay bastion.
 # Refuse to upload such a binary.
 engine_bin=$flutter_dir/build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app/Runner
-exports_src=$root/cmd/libtunn/export.go
-if [ ! -f "$exports_src" ]; then
-	echo "release-ios: $exports_src: missing (cannot determine expected FFI exports)" >&2
-	exit 1
-fi
-exported_symbols=$(sed -n 's|^//export[[:space:]]\{1,\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*$|\1|p' "$exports_src" | LC_ALL=C sort)
-if [ -z "$exported_symbols" ]; then
-	echo "release-ios: no //export symbols found in $exports_src" >&2
-	exit 1
-fi
+exported_symbols=$("$root/scripts/list-ffi-exports.sh")
 dyld_info_cmd="$xcrun dyld_info -exports $engine_bin"
 
 if [ "$dry_run" = 1 ]; then

@@ -35,16 +35,7 @@ root="$(cd "$script_dir/../.." && pwd)"
 out="$root/flutter/ios/Frameworks/TunnDial.xcframework"
 work="$root/flutter/ios/Frameworks/.build"
 
-exports_src="$root/cmd/libtunn/export.go"
-if [ ! -f "$exports_src" ]; then
-  echo "build_tunn_dial_ios: $exports_src: missing" >&2
-  exit 1
-fi
-want_symbols="$(sed -n 's|^//export[[:space:]]\{1,\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*$|\1|p' "$exports_src" | LC_ALL=C sort)"
-if [ -z "$want_symbols" ]; then
-  echo "build_tunn_dial_ios: no //export symbols found in $exports_src" >&2
-  exit 1
-fi
+want_symbols="$("$root/scripts/list-ffi-exports.sh")"
 
 # Rebuild from scratch so a stale slice never rides into the xcframework.
 rm -rf "$out" "$work"
@@ -69,7 +60,7 @@ build_slice() {
     CC="$cc_path" \
     CGO_CFLAGS="-isysroot $sdk_path -arch $carch $min_flag" \
     CGO_LDFLAGS="-isysroot $sdk_path -arch $carch $min_flag" \
-    go build -buildmode=c-archive -o "$dest/libtunn.a" ./cmd/libtunn
+    go build -buildmode=c-archive -trimpath -o "$dest/libtunn.a" ./cmd/libtunn
   cp "$dest/libtunn.h" "$dest-headers/libtunn.h"
   echo "built $dest/libtunn.a"
 }

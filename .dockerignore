@@ -4,9 +4,4 @@
 !dist/
 dist/*
 !dist/tunn.sh-linux-amd64
-!dist/tunn-linux-amd64
-!dist/tunn-linux-arm64
-!dist/tunn-darwin-arm64
-!dist/tunn-windows-amd64.exe
-!dist/tunn-windows-arm64.exe
 !dist/SHA256SUMS

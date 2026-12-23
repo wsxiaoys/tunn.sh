@@ -52,10 +52,10 @@ sets up the managed SSH config, and installs a user service where available.
 You can inspect the script before piping it to `sh`.
 
 When run from a terminal, `connect` shows an arrow-key menu for what to launch
-on interactive logins. Choose an installed multiplexer — **herdr** or
-**Zellij** — to create a session on the first login and reattach on later
-logins. Choose your regular shell if you don't need that. Without a terminal,
-the installer defaults to the login shell.
+on interactive logins. Choose an installed multiplexer — **herdr**, **Zellij**,
+**tuios**, **hc**, or **rex** — to create a session on the first login and
+reattach on later logins. Choose your regular shell if you don't need that.
+Without a terminal, the installer defaults to the login shell.
 
 For containers and cloud sandboxes without `systemd --user` or `launchd`, see
 [Run in containers and cloud sandboxes](#6-run-in-containers-and-cloud-sandboxes).
@@ -168,10 +168,10 @@ A few `tunn.sh`-specific behaviors to know:
   forwarding, and OpenSSH keepalives (`keepalive@openssh.com`), so VS Code
   Remote-SSH, Cursor, and Zed work over direct QUIC or relay without extra
   configuration.
-- **Pick up where you left off:** if you chose a multiplexer (**herdr** or
-  **Zellij**) during setup, `ssh builder.tunn` opens or
-  reattaches to its session automatically, so work keeps running if your
-  connection drops. Explicit commands like `ssh builder.tunn 'pwd'` still
+- **Pick up where you left off:** if you chose a multiplexer (**herdr**,
+  **Zellij**, **tuios**, **hc**, or **rex**) during setup, `ssh builder.tunn`
+  opens or reattaches to its session automatically, so work keeps running if
+  your connection drops. Explicit commands like `ssh builder.tunn 'pwd'` still
   run outside the multiplexer.
 
 ## 4. Open remote web apps in your browser
@@ -190,9 +190,11 @@ opens the local control panel at `http://127.0.0.1:22879/` (use `-f` /
 `--foreground` to run in the foreground without installing a service, or
 `--no-open` to skip opening the browser).
 
-The `*.tunn` browser proxy starts **off** on first run. Flip it on in the local
-panel to enable forwarding and automatically configure the system PAC on macOS,
-Linux (GNOME/KDE), and Windows.
+The local proxy on `127.0.0.1:22880` always forwards `*.tunn`. The **System
+PAC** toggle starts **off** on first run; flip it on in the local panel to
+automatically configure the system PAC on macOS, Linux (GNOME/KDE), and Windows
+so browsers route `*.tunn` through `127.0.0.1:22880` without manual proxy
+settings.
 
 Once enabled, open any loopback service on a node at
 `http://<node>.tunn:<port>` (or `https://<node>.tunn:<port>`):
@@ -246,7 +248,7 @@ it adds:
 - an in-app browser for remote loopback services (`<node>.tunn:<port>`) with
   pinned Web Apps, and
 - a structured **AI Chat** view when a node runs **herdr** with Claude Code,
-  Codex, OpenCode, or Pi.
+  Codex, OpenCode, Pi, or Antigravity.
 
 ## 6. Run in containers and cloud sandboxes
 
@@ -316,10 +318,10 @@ discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
   the machine it runs on. Run the agent on a node enrolled with a **node-only
   key** so the agent cannot manage the room (add or revoke keys, pair devices,
   or close the room).
-- **Why `herdr` for agent workflows:** choosing **herdr** instead of `zellij`
-  during node setup enables structured tab/pane switching, clickable
-  OSC 8 links, and the live **AI Chat** view in the tunn.sh app for **Claude
-  Code**, **Codex**, **OpenCode**, and **Pi**.
+- **Why `herdr` for agent workflows:** choosing **herdr** during node setup
+  enables structured tab/pane switching, clickable OSC 8 links, and the live
+  **AI Chat** view in the tunn.sh app for **Claude Code**, **Codex**,
+  **OpenCode**, **Pi**, and **Antigravity**.
 - **Hosted cloud agents & mobile agent apps:** to connect a cloud coding agent
   (such as Codex, Grok Bot, or Duet) to your own machines as a device over
   `:443`, see [Connect cloud agents to your room](cloud-agents.md).

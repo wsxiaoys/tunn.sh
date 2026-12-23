@@ -14,12 +14,22 @@ out_base="$root/flutter/android/app/src/main/jniLibs"
 android_sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 if [ -n "${ANDROID_NDK_HOME:-}" ]; then
   ndk="$ANDROID_NDK_HOME"
+  if [ ! -d "$ndk" ]; then
+    echo "build_tunn_dial_android: ANDROID_NDK_HOME=$ndk not found" >&2
+    exit 1
+  fi
 else
-  ndk="$(ls -d "$android_sdk"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
-fi
-if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
-  echo "build_tunn_dial_android: Android NDK not found under $android_sdk/ndk" >&2
-  exit 1
+  gradle_file="$root/flutter/android/app/build.gradle.kts"
+  ndk_version="$(sed -n 's/^[[:space:]]*ndkVersion[[:space:]]*=[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "$gradle_file" | head -n 1)"
+  if [ -z "$ndk_version" ]; then
+    echo "build_tunn_dial_android: failed to parse ndkVersion from $gradle_file" >&2
+    exit 1
+  fi
+  ndk="$android_sdk/ndk/$ndk_version"
+  if [ ! -d "$ndk" ]; then
+    echo "build_tunn_dial_android: pinned Android NDK $ndk_version not found at $ndk (from $gradle_file)" >&2
+    exit 1
+  fi
 fi
 
 host_tag=""
@@ -33,16 +43,7 @@ toolchain="$ndk/toolchains/llvm/prebuilt/$host_tag/bin"
 api_level="${ANDROID_API_LEVEL:-24}"
 abis="${ANDROID_ABIS:-arm64-v8a x86_64}"
 
-exports_src="$root/cmd/libtunn/export.go"
-if [ ! -f "$exports_src" ]; then
-  echo "build_tunn_dial_android: $exports_src: missing" >&2
-  exit 1
-fi
-want_symbols="$(sed -n 's|^//export[[:space:]]\{1,\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*$|\1|p' "$exports_src" | LC_ALL=C sort)"
-if [ -z "$want_symbols" ]; then
-  echo "build_tunn_dial_android: no //export symbols found in $exports_src" >&2
-  exit 1
-fi
+want_symbols="$("$root/scripts/list-ffi-exports.sh")"
 sym_count=0
 for _ in $want_symbols; do
   sym_count=$((sym_count + 1))

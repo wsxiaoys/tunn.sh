@@ -10,12 +10,12 @@ lives in the tunn.sh monorepo under `./flutter` so its protocol changes
 
 - SSH terminal sessions with saved machine profiles, tag and search filters,
   sorting, and tabbed workspaces.
-- Multiplexer tab switching and agent integration for `herdr` and `zellij`.
+- Multiplexer tab switching and agent integration for `herdr`, `zellij`, `tuios`,
+  `hc`, and `rex`.
 - SFTP browser for navigating, downloading, uploading, renaming, and deleting files,
   plus Git Changes and Docs views.
 - In-app browser for remote loopback web services (`<node>.tunn:<port>`).
-- OpenSSH private-key, password, hardware security key, and external
-  (server-driven) authentication, including FIDO `ed25519-sk` / `ecdsa-sk`.
+- OpenSSH private-key authentication (including passphrase-protected keys).
 - SSH bastion/jump-host support (`ssh -J`-style two-hop connections).
 - Import or generate an `ed25519` key on device, with optional passphrase
   encryption and one-tap public-key copy/export.
@@ -75,26 +75,14 @@ To install without `flutter run`'s debug attach:
 flutter build ios --release            # prints the Runner.app path
 ```
 
-To build an installable App Store archive and upload it to TestFlight, use the
-operator-local release target (macOS with Xcode signed in to the team in
-`Signing.xcconfig`, plus the App Store Connect API key in the environment):
-
-```sh
-make release-ios                       # no-op that exits 0 when TUNN_ASC_* is unset
-```
-
-`make release-ios` runs `scripts/release-ios.sh`, which builds the embedded dial
-engine, archives and exports an `.ipa` against `ios/ExportOptions.plist`, and
-uploads it with the App Store Connect API key. See
-`.agents/skills/ios-release/SKILL.md` for the release procedure.
+To build an installable App Store archive and upload it to TestFlight, run
+`make release-ios` (backed by `scripts/release-ios.sh`, which is a no-op that
+exits 0 when `TUNN_ASC_*` is unset). See `.agents/skills/ios-release/SKILL.md`
+and `scripts/release-ios.sh --help` for the release procedure and signing modes
+(automatic via Xcode or manual via `TUNN_IOS_PROFILE_NAME`).
 
 A build with no signing set up at all still compiles the binary and is useful for
 CI — `flutter build ios --no-codesign` — but it cannot be installed on a device.
-
-Signing is separate from the upload: the *signing* half of `flutter build ipa`
-relies on this Mac's Xcode being signed in to the team set as
-`DEVELOPMENT_TEAM` in the gitignored `Signing.xcconfig`; the App Store Connect
-API key only authenticates the *upload*.
 
 ### Android
 
@@ -139,12 +127,16 @@ Set these in `Signing.xcconfig`:
   `PRODUCT_BUNDLE_IDENTIFIER` from this variable). Use a reverse-DNS id you
   control. Automatic signing registers it under your team on first build.
 
-Signing uses Xcode's automatic signing (`CODE_SIGN_STYLE = Automatic`).
+Signing defaults to Xcode's automatic signing (`CODE_SIGN_STYLE = "$(TUNN_CODE_SIGN_STYLE)"`,
+set to `Automatic` in `SigningDefaults.xcconfig` and overridden to `Manual` by
+`scripts/release-ios.sh` when `TUNN_IOS_PROFILE_NAME` is set).
 `ios/Runner/Runner.entitlements` (referenced by `CODE_SIGN_ENTITLEMENTS`)
-declares `aps-environment` (`$(APS_ENVIRONMENT)`) for push notifications and
-`keychain-access-groups` (`$(AppIdentifierPrefix)$(TUNN_BUNDLE_ID)` and
-`$(AppIdentifierPrefix)$(TUNN_BUNDLE_ID).shared`) for sharing credentials
-with the app extensions.
+declares `aps-environment` (`$(APS_ENVIRONMENT)`),
+`com.apple.developer.associated-domains`,
+`com.apple.developer.networking.networkextension`,
+`com.apple.security.application-groups`, and `keychain-access-groups`
+(`$(AppIdentifierPrefix)$(TUNN_BUNDLE_ID)` and
+`$(AppIdentifierPrefix)$(TUNN_BUNDLE_ID).shared`).
 
 If you prefer the Xcode UI instead of an xcconfig, open
 `ios/Runner.xcworkspace`, select the **Runner** target → **Signing &
@@ -193,7 +185,7 @@ Tick these on the device after `flutter run -d <device-id>`:
 
 ## Testing
 
-- Reuse or extend a double from the per-feature `test/support/*_doubles.dart` files (`terminal_doubles.dart`, `room_doubles.dart`, `sftp_doubles.dart`, `core_doubles.dart`, `push_doubles.dart`) instead of writing a private `_Fake…` in the test file.
+- Reuse or extend a double from `test/support/` (`core_doubles.dart`, `feedback_doubles.dart`, `push_doubles.dart`, `room_doubles.dart`, `sftp_doubles.dart`, `terminal_doubles.dart`, `mock_room_management_service.dart`) instead of writing a private `_Fake…` in the test file.
 - Do not sleep on wall time in a widget test — use `package:fake_async`, a completion seam, or an injected clock.
 - Keep one `pump…`/`settle` helper per test file and call it from every `testWidgets` in that file.
 

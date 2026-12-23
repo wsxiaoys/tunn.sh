@@ -727,6 +727,7 @@ gate=$work/gate
 gatebin=$work/gatebin
 mkdir -p "$gate/scripts" "$gate/cmd/libtunn" "$gate/flutter/ios/Frameworks/TunnDial.xcframework" "$gatebin"
 cp "$script" "$gate/scripts/release-ios.sh"
+cp "$repo/scripts/list-ffi-exports.sh" "$gate/scripts/list-ffi-exports.sh"
 cp "$repo/cmd/libtunn/export.go" "$gate/cmd/libtunn/export.go"
 cp "$repo/flutter/ios/ExportOptions.plist" "$gate/flutter/ios/ExportOptions.plist"
 printf 'version: 1.4.14+424\n' > "$gate/flutter/pubspec.yaml"
