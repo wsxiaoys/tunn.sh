@@ -58,7 +58,8 @@ type Client struct {
 	lastNotifiedNode   string
 	lastNotifiedStatus Status
 
-	dialWait chan struct{}
+	dialWait   chan struct{}
+	dialCancel context.CancelFunc
 
 	stopCh     chan struct{}
 	reaperDone chan struct{}
@@ -318,6 +319,17 @@ func (c *Client) cancelProbeLocked() {
 	}
 }
 
+func (c *Client) cancelDialLocked() {
+	if c.dialCancel != nil {
+		c.dialCancel()
+		c.dialCancel = nil
+	}
+	if c.dialWait != nil {
+		close(c.dialWait)
+		c.dialWait = nil
+	}
+}
+
 func (c *Client) takeAllSessionsLocked() []ExitSession {
 	c.cancelProbeLocked()
 	var out []ExitSession
@@ -372,17 +384,21 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 	}
 	c.node = node
 	toClose := c.takeAllSessionsLocked()
+	c.cancelDialLocked()
 	c.status = StatusIdle
 	c.lastErr = nil
 
 	waitCh := make(chan struct{})
+	dialCtx, dialCancel := context.WithCancel(ctx)
 	c.dialWait = waitCh
+	c.dialCancel = dialCancel
 	c.mu.Unlock()
+	defer dialCancel()
 
 	_ = closeSessions(toClose)
 
 	c.logf("exit: select node=%s", node.Name)
-	dialCtx := c.contextWithExcludedRelays(ctx, node.Name, "")
+	dialCtx = c.contextWithExcludedRelays(dialCtx, node.Name, "")
 	res, err := c.dialFn(dialCtx, node)
 	out := c.commitDial(res, err, dialCommitOpts{
 		node:        node,
@@ -420,9 +436,10 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 	}
 
 	c.mu.Lock()
-	close(opts.waitCh)
 	if c.dialWait == opts.waitCh {
+		close(opts.waitCh)
 		c.dialWait = nil
+		c.dialCancel = nil
 	}
 	if c.closed || c.gen != opts.myGen {
 		st := c.status
@@ -543,6 +560,7 @@ func (c *Client) clear(onlyIf *ExitNode) {
 	c.node = ExitNode{}
 	clear(c.degradedRelays)
 	toClose := c.takeAllSessionsLocked()
+	c.cancelDialLocked()
 	c.remoteIP = netip.Addr{}
 	c.status = StatusIdle
 	c.lastErr = nil
@@ -568,8 +586,10 @@ func (c *Client) Reset() {
 	c.gen++
 	nodeName := c.node.Name
 	hadSess := c.sess != nil
+	hadDial := c.dialWait != nil
 	clear(c.degradedRelays)
 	toClose := c.takeAllSessionsLocked()
+	c.cancelDialLocked()
 	c.status = StatusIdle
 	c.lastErr = nil
 	onReset := c.onReset
@@ -578,7 +598,7 @@ func (c *Client) Reset() {
 	if onReset != nil {
 		onReset()
 	}
-	if hadSess {
+	if hadSess || hadDial {
 		c.logf("exit: reset transport node=%s", nodeName)
 	}
 	_ = closeSessions(toClose)
@@ -667,6 +687,7 @@ func (c *Client) Close() error {
 	c.remoteIP = netip.Addr{}
 	c.status = StatusIdle
 	toClose := c.takeAllSessionsLocked()
+	c.cancelDialLocked()
 	stopCh := c.stopCh
 	doneCh := c.reaperDone
 	c.mu.Unlock()
