@@ -2425,6 +2425,11 @@ func TestClientResetCancelsInFlightRedialAndUnblocksWaiters(t *testing.T) {
 		t.Fatal("original DialTCP caller did not complete after stale dial unwound")
 	}
 
+	// Wait briefly for the unwound stale redial goroutine to close staleSess.
+	staleCloseDeadline := time.Now().Add(2 * time.Second)
+	for staleSess.closed.Load() != 1 && time.Now().Before(staleCloseDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if staleSess.closed.Load() != 1 {
 		t.Fatalf("stale dial session closed count = %d, want 1", staleSess.closed.Load())
 	}
@@ -2513,5 +2518,141 @@ func TestClientClearAndCloseCancelInFlightRedialAndWakeWaiters(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestClientLazyRedialSurvivesShortCallerTimeout(t *testing.T) {
+	var (
+		dials          atomic.Int32
+		redialStarted  = make(chan struct{})
+		releaseRedial  = make(chan struct{})
+		redialCanceled atomic.Bool
+	)
+	initialSess := &fakeExitSession{node: "exit-a"}
+	redialSess := &fakeExitSession{node: "exit-a"}
+
+	c := NewClient(ClientConfig{
+		Dial: func(ctx context.Context, _ ExitNode) (DialResult, error) {
+			n := dials.Add(1)
+			if n == 1 {
+				return DialResult{Session: initialSess, PathKind: string(StatusDirectWAN)}, nil
+			}
+			close(redialStarted)
+			select {
+			case <-ctx.Done():
+				redialCanceled.Store(true)
+				return DialResult{}, ctx.Err()
+			case <-releaseRedial:
+				return DialResult{Session: redialSess, PathKind: string(StatusDirectWAN)}, nil
+			}
+		},
+	})
+	defer c.Close()
+
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	c.Reset()
+
+	// Caller 1 triggers lazy redial with a short 30ms timeout.
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer shortCancel()
+	if _, err := c.DialTCP(shortCtx, "example.com", 443); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("short caller DialTCP err = %v, want context.DeadlineExceeded", err)
+	}
+
+	select {
+	case <-redialStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for lazy redial to start")
+	}
+
+	// Caller 2 joins the same in-flight redial with a generous timeout.
+	longErr := make(chan error, 1)
+	go func() {
+		lctx, lcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer lcancel()
+		conn, err := c.DialTCP(lctx, "example.com", 443)
+		if err == nil {
+			_ = conn.Close()
+		}
+		longErr <- err
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	close(releaseRedial)
+
+	select {
+	case err := <-longErr:
+		if err != nil {
+			t.Fatalf("long caller DialTCP failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for long caller DialTCP")
+	}
+
+	if redialCanceled.Load() {
+		t.Fatal("short caller timeout canceled the shared lazy redial")
+	}
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("dial count = %d, want 2 (1 Select + 1 shared redial)", got)
+	}
+}
+
+func TestClientLazyRedialWaitersShareFailureWithoutStampede(t *testing.T) {
+	var (
+		dials         atomic.Int32
+		redialStarted = make(chan struct{})
+		releaseFail   = make(chan struct{})
+	)
+	c := NewClient(ClientConfig{
+		Dial: func(ctx context.Context, _ ExitNode) (DialResult, error) {
+			n := dials.Add(1)
+			if n == 1 {
+				return DialResult{Session: &fakeExitSession{node: "exit-a"}, PathKind: string(StatusDirectWAN)}, nil
+			}
+			if n == 2 {
+				close(redialStarted)
+				<-releaseFail
+			}
+			return DialResult{}, ErrUDPBlocked
+		},
+	})
+	defer c.Close()
+
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	c.Reset()
+
+	const waiters = 5
+	errs := make(chan error, waiters)
+	for i := 0; i < waiters; i++ {
+		go func() {
+			_, err := c.DialTCP(context.Background(), "example.com", 443)
+			errs <- err
+		}()
+	}
+
+	select {
+	case <-redialStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for redial to start")
+	}
+	time.Sleep(25 * time.Millisecond)
+	close(releaseFail)
+
+	for i := 0; i < waiters; i++ {
+		select {
+		case err := <-errs:
+			if !errors.Is(err, ErrUDPBlocked) {
+				t.Fatalf("waiter %d err = %v, want ErrUDPBlocked", i, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for waiter %d", i)
+		}
+	}
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("dial count = %d, want 2 (no stampede retry)", got)
 	}
 }
