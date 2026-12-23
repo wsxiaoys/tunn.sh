@@ -129,6 +129,23 @@ func TestIdentityFile(t *testing.T) {
 	}
 }
 
+func TestIdentityFilePreservesTilde(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "id_ed25519"), []byte("k"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := filepath.Join(home, "ssh")
+	writeFakeSSH(t, fake, "identityfile ~/.ssh/id_missing", "identityfile ~/.ssh/id_ed25519")
+	if got := identityFile([]string{"/bin/sh", fake}, "tunn.sh", "22"); got != "~/.ssh/id_ed25519" {
+		t.Fatalf("identityFile = %q, want %q (unexpanded ~ token)", got, "~/.ssh/id_ed25519")
+	}
+}
+
 func writeFakeSSH(t *testing.T, path string, lines ...string) {
 	t.Helper()
 	var b strings.Builder

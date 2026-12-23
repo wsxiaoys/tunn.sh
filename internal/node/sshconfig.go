@@ -42,7 +42,7 @@ func identityFile(sshCmd []string, host, port string) string {
 	if len(sshCmd) == 0 {
 		return ""
 	}
-	return sshresolve.ResolveIdentity(sshCmd, host, port)
+	return sshresolve.ResolveIdentityRaw(sshCmd, host, port)
 }
 
 // writeManagedBlock installs the managed config at ~/.ssh/config.d/tunn.conf

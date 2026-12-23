@@ -27,12 +27,25 @@ func resolveCmd(sshCmd []string, host, port string) *exec.Cmd {
 	return cmd
 }
 
-// ResolveIdentity returns the private key stock ssh would use for host:port, as
-// `ssh -G` reports it: the first IdentityFile in its output that exists on disk,
-// else the first one it names, else "". sshCmd is the ssh command prefix
-// (e.g. ["ssh", "-i", "/key", "-F", "/cfg"]); an empty prefix means plain
-// "ssh". It runs no network I/O: `ssh -G` only prints the resolved config.
+// ResolveIdentity returns the expanded filesystem path of the private key
+// stock ssh would use for host:port, as `ssh -G` reports it: the first
+// IdentityFile in its output that exists on disk, else the first one it names,
+// else "". sshCmd is the ssh command prefix (e.g. ["ssh", "-i", "/key", "-F",
+// "/cfg"]); an empty prefix means plain "ssh". It runs no network I/O: `ssh -G`
+// only prints the resolved config.
 func ResolveIdentity(sshCmd []string, host, port string) string {
+	raw := ResolveIdentityRaw(sshCmd, host, port)
+	if raw == "" {
+		return ""
+	}
+	return expandHome(raw)
+}
+
+// ResolveIdentityRaw is like ResolveIdentity, but returns the raw token
+// reported by `ssh -G` without expanding a leading "~" (while still expanding
+// "~" for os.Stat existence checks). Callers writing ssh_config IdentityFile
+// directives use this so portable "~/.ssh/..." tokens are preserved.
+func ResolveIdentityRaw(sshCmd []string, host, port string) string {
 	out, err := resolveCmd(sshCmd, host, port).Output()
 	if err != nil {
 		return ""
@@ -43,11 +56,11 @@ func ResolveIdentity(sshCmd []string, host, port string) string {
 		if !ok {
 			continue
 		}
-		v = expandHome(strings.TrimSpace(v))
+		v = strings.TrimSpace(v)
 		if first == "" {
 			first = v
 		}
-		if _, err := os.Stat(v); err == nil {
+		if _, err := os.Stat(expandHome(v)); err == nil {
 			return v
 		}
 	}

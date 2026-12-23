@@ -225,10 +225,7 @@ func fetchRoomNodesArgsFor(goos, relay string) []string {
 			"-o", "ControlPersist=300",
 		)
 	}
-	args = append(args,
-		"-o", "ProxyCommand=none",
-		"-o", "BatchMode=yes",
-	)
+	args = append(args, "-o", "BatchMode=yes")
 	if port != "" && port != "22" {
 		args = append(args, "-p", port)
 	}
