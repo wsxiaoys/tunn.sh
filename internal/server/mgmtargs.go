@@ -73,6 +73,9 @@ func parseMgmtArgs(raw string, skip int, spec mgmtSpec) (mgmtParsed, error) {
 		if w.s == "-h" || w.s == "--help" {
 			return true
 		}
+		if w.s == "--" && w.start < len(raw) && raw[w.start] != '"' && raw[w.start] != '\'' {
+			return true
+		}
 		if _, ok := spec.flags[w.s]; ok {
 			return true
 		}
@@ -84,98 +87,105 @@ func parseMgmtArgs(raw string, skip int, spec mgmtSpec) (mgmtParsed, error) {
 		return len(w.s) > 2 && strings.HasPrefix(w.s, "--") && w.start < len(raw) && raw[w.start] != '"' && raw[w.start] != '\''
 	}
 
+	endOfFlags := false
 	for i := skip; i < len(words); i++ {
 		w := words[i].s
-		if w == "-h" || w == "--help" {
-			out.help = true
-			return out, nil
-		}
-		if strings.HasPrefix(w, "-") {
-			name, eqVal, hasEq := strings.Cut(w, "=")
-			kind, ok := spec.flags[name]
-			if !ok {
-				return out, fmt.Errorf("unknown flag %s", w)
+		if !endOfFlags {
+			if w == "--" {
+				endOfFlags = true
+				continue
 			}
-			switch kind {
-			case flagBool:
-				val := true
-				if hasEq {
-					b, err := strconv.ParseBool(eqVal)
-					if err != nil {
-						return out, fmt.Errorf("%s requires a boolean value (true or false)", name)
-					}
-					val = b
+			if w == "-h" || w == "--help" {
+				out.help = true
+				return out, nil
+			}
+			if strings.HasPrefix(w, "-") {
+				name, eqVal, hasEq := strings.Cut(w, "=")
+				kind, ok := spec.flags[name]
+				if !ok {
+					return out, fmt.Errorf("unknown flag %s", w)
 				}
-				out.bools[name] = val
-				out.seen[name] = true
+				switch kind {
+				case flagBool:
+					val := true
+					if hasEq {
+						b, err := strconv.ParseBool(eqVal)
+						if err != nil {
+							return out, fmt.Errorf("%s requires a boolean value (true or false)", name)
+						}
+						val = b
+					}
+					out.bools[name] = val
+					out.seen[name] = true
 
-			case flagString:
-				var v string
-				if hasEq {
-					v = strings.TrimSpace(eqVal)
-					if v == "" {
-						return out, fmt.Errorf("%s requires a value", name)
-					}
-				} else {
-					if i+1 >= len(words) {
-						return out, fmt.Errorf("%s requires a value", name)
-					}
-					v = strings.TrimSpace(words[i+1].s)
-					if v == "" || strings.HasPrefix(v, "-") {
-						return out, fmt.Errorf("%s requires a value", name)
-					}
-					i++
-				}
-				out.values[name] = v
-				out.seen[name] = true
-
-			case flagSpan, flagSpanAllowEmpty:
-				allowEmpty := kind == flagSpanAllowEmpty
-				if hasEq {
-					v := eqVal
-					if v == "" {
-						if !allowEmpty {
+				case flagString:
+					var v string
+					if hasEq {
+						v = strings.TrimSpace(eqVal)
+						if v == "" {
 							return out, fmt.Errorf("%s requires a value", name)
 						}
+					} else {
+						if i+1 >= len(words) {
+							return out, fmt.Errorf("%s requires a value", name)
+						}
+						v = strings.TrimSpace(words[i+1].s)
+						if v == "" || strings.HasPrefix(v, "-") {
+							return out, fmt.Errorf("%s requires a value", name)
+						}
+						i++
+					}
+					out.values[name] = v
+					out.seen[name] = true
+
+				case flagSpan, flagSpanAllowEmpty:
+					allowEmpty := kind == flagSpanAllowEmpty
+					if hasEq {
+						v := eqVal
+						if v == "" {
+							if !allowEmpty {
+								return out, fmt.Errorf("%s requires a value", name)
+							}
+						} else {
+							j := i + 1
+							for j < len(words) && !isFlag(words[j]) {
+								j++
+							}
+							if j > i+1 {
+								v = v + " " + raw[words[i+1].start:words[j-1].end]
+								i = j - 1
+							}
+						}
+						out.values[name] = v
+						out.seen[name] = true
 					} else {
 						j := i + 1
 						for j < len(words) && !isFlag(words[j]) {
 							j++
 						}
-						if j > i+1 {
-							v = v + " " + raw[words[i+1].start:words[j-1].end]
-							i = j - 1
+						n := j - (i + 1)
+						if n == 0 {
+							if allowEmpty {
+								return out, fmt.Errorf("%s requires a value (use %s= to clear)", name, name)
+							}
+							return out, fmt.Errorf("%s requires a value", name)
 						}
-					}
-					out.values[name] = v
-					out.seen[name] = true
-				} else {
-					j := i + 1
-					for j < len(words) && !isFlag(words[j]) {
-						j++
-					}
-					n := j - (i + 1)
-					if n == 0 {
-						if allowEmpty {
-							return out, fmt.Errorf("%s requires a value (use %s= to clear)", name, name)
+						var v string
+						if n == 1 {
+							v = words[i+1].s
+						} else {
+							v = raw[words[i+1].start:words[j-1].end]
 						}
-						return out, fmt.Errorf("%s requires a value", name)
+						if !allowEmpty && strings.TrimSpace(v) == "" {
+							return out, fmt.Errorf("%s requires a value", name)
+						}
+						out.values[name] = v
+						out.seen[name] = true
+						i = j - 1
 					}
-					var v string
-					if n == 1 {
-						v = words[i+1].s
-					} else {
-						v = raw[words[i+1].start:words[j-1].end]
-					}
-					if !allowEmpty && strings.TrimSpace(v) == "" {
-						return out, fmt.Errorf("%s requires a value", name)
-					}
-					out.values[name] = v
-					out.seen[name] = true
-					i = j - 1
 				}
+				continue
 			}
-			continue
 		}
 
 		if len(out.pos) >= spec.maxPos {

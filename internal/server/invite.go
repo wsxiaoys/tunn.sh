@@ -314,12 +314,18 @@ func (s *Server) cmdInviteDecide(sess ssh.Session, res store.LookupResult, ok bo
 		return 1
 	}
 
-	state := pair.StateDenied
+	wantState := pair.StateDenied
 	if action == "cancel" {
 		l.Cancel()
-		state = pair.StateCanceled
+		wantState = pair.StateCanceled
 	} else {
 		l.Deny()
+	}
+
+	actualState, _, _, _ := l.State()
+	if actualState != wantState {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: invite %s is already %s\n", l.Secret, actualState)
+		return 1
 	}
 
 	if opts.flag("--json") {
@@ -328,10 +334,10 @@ func (s *Server) cmdInviteDecide(sess ssh.Session, res store.LookupResult, ok bo
 			State  string `json:"state"`
 		}{
 			Secret: l.Secret,
-			State:  state,
+			State:  actualState,
 		})
 	}
-	fmt.Fprintf(sess, "%s invite %s\n", state, l.Secret)
+	fmt.Fprintf(sess, "%s invite %s\n", actualState, l.Secret)
 	return 0
 }
 

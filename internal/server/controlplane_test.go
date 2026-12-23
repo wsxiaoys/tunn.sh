@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"golang.org/x/time/rate"
 
 	"tunn.sh/internal/pair"
@@ -15,7 +16,7 @@ import (
 
 func TestRoomCreateAndClose(t *testing.T) {
 	t.Parallel()
-	_, addr := startSSHTestServer(t)
+	s, addr := startSSHTestServer(t)
 
 	signer, _ := mintSigner(t)
 	c := dialSSH(t, addr, signer)
@@ -59,6 +60,23 @@ func TestRoomCreateAndClose(t *testing.T) {
 	out, stderr, code = runSSH(t, c, "room close --confirm wrong-room-id")
 	if code != 1 || out != "" || !strings.Contains(stderr, created.Room) {
 		t.Fatalf("room close wrong confirm = (%d, %q, %q)", code, out, stderr)
+	}
+
+	// room close with node-only key and unknown/no-room key -> exit 1 (permission denied).
+	nodeSigner, nodeKey := mintSigner(t)
+	if _, err := s.Mesh.AddNode(created.Room, nodeKey, "worker"); err != nil {
+		t.Fatal(err)
+	}
+	cNode := dialSSH(t, addr, nodeSigner)
+	out, stderr, code = runSSH(t, cNode, "room close --confirm "+created.Room)
+	if code != 1 || out != "" || !strings.Contains(stderr, "only a device key") {
+		t.Fatalf("node-only room close = (%d, %q, %q)", code, out, stderr)
+	}
+	unknownSigner, _ := mintSigner(t)
+	cUnk := dialSSH(t, addr, unknownSigner)
+	out, stderr, code = runSSH(t, cUnk, "room close --confirm "+created.Room)
+	if code != 1 || out != "" || !strings.Contains(stderr, "permission denied") {
+		t.Fatalf("unknown key room close = (%d, %q, %q)", code, out, stderr)
 	}
 
 	// room close with right id -> closed, and key is free to room create again.
@@ -487,7 +505,13 @@ func TestInviteCommands(t *testing.T) {
 		t.Fatalf("device claim 2 err = %v", err)
 	}
 
-	// 3) Deny, cancel, and expired states.
+	// Unknown flag on invite status -> exit 2.
+	out, stderr, code = runSSH(t, c, "invite status --bogus")
+	if code != 2 || out != "" || !strings.Contains(stderr, "unknown flag --bogus") {
+		t.Fatalf("invite status --bogus = (%d, %q, %q)", code, out, stderr)
+	}
+
+	// 3) Deny, cancel, and first-decision-wins errors.
 	dl := s.Pair.Create(room.ID, pair.KindDevice)
 	out, stderr, code = runSSH(t, c, "invite deny "+dl.Secret+" --json")
 	if code != 0 || stderr != "" || !strings.Contains(out, `"state":"denied"`) {
@@ -496,6 +520,13 @@ func TestInviteCommands(t *testing.T) {
 	out, stderr, code = runSSH(t, c, "invite status "+dl.Secret+" --json")
 	if code != 0 || !strings.Contains(out, `"state":"denied"`) {
 		t.Fatalf("status after deny = (%d, %q, %q)", code, out, stderr)
+	}
+	// Canceling an already-denied invite fails with exit 1 naming the actual state (text and --json).
+	for _, cmd := range []string{"invite cancel " + dl.Secret, "invite cancel " + dl.Secret + " --json"} {
+		out, stderr, code = runSSH(t, c, cmd)
+		if code != 1 || out != "" || !strings.Contains(stderr, pair.StateDenied) {
+			t.Fatalf("%q = (%d, %q, %q), want exit 1 naming %q", cmd, code, out, stderr, pair.StateDenied)
+		}
 	}
 
 	cl := s.Pair.Create(room.ID, pair.KindDevice)
@@ -506,6 +537,182 @@ func TestInviteCommands(t *testing.T) {
 	out, stderr, code = runSSH(t, c, "invite status "+cl.Secret+" --json")
 	if code != 0 || !strings.Contains(out, `"state":"canceled"`) {
 		t.Fatalf("status after cancel = (%d, %q, %q)", code, out, stderr)
+	}
+	// Denying an already-canceled invite fails with exit 1 naming the actual state (text and --json).
+	for _, cmd := range []string{"invite deny " + cl.Secret, "invite deny " + cl.Secret + " --json"} {
+		out, stderr, code = runSSH(t, c, cmd)
+		if code != 1 || out != "" || !strings.Contains(stderr, pair.StateCanceled) {
+			t.Fatalf("%q = (%d, %q, %q), want exit 1 naming %q", cmd, code, out, stderr, pair.StateCanceled)
+		}
+	}
+
+	// Denying or canceling an already-approved invite fails with exit 1 naming approved (text and --json).
+	for _, cmd := range []string{
+		"invite deny " + devInv.Secret,
+		"invite deny " + devInv.Secret + " --json",
+		"invite cancel " + devInv.Secret,
+		"invite cancel " + devInv.Secret + " --json",
+	} {
+		out, stderr, code = runSSH(t, c, cmd)
+		if code != 1 || out != "" || !strings.Contains(stderr, pair.StateApproved) {
+			t.Fatalf("%q = (%d, %q, %q), want exit 1 naming %q", cmd, code, out, stderr, pair.StateApproved)
+		}
+	}
+}
+
+func TestMgmtArgsEndOfFlags(t *testing.T) {
+	t.Parallel()
+	spec := mgmtSpec{
+		minPos:  1,
+		maxPos:  1,
+		posName: "invite secret",
+		flags: map[string]mgmtFlagKind{
+			"--json": flagBool,
+			"--note": flagSpan,
+		},
+	}
+
+	// `--` makes a following `-xyz` token positional.
+	p, err := parseMgmtArgs("invite status -- -xyz", 2, spec)
+	if err != nil {
+		t.Fatalf("parseMgmtArgs(-- -xyz) err = %v", err)
+	}
+	if p.help || p.arg(0) != "-xyz" || len(p.pos) != 1 {
+		t.Fatalf("parseMgmtArgs(-- -xyz) = %+v", p)
+	}
+
+	// Flags before `--` are parsed normally; tokens after `--` are positional (including `-h` and `--json`).
+	p, err = parseMgmtArgs("invite status --json -- -h", 2, spec)
+	if err != nil {
+		t.Fatalf("parseMgmtArgs(--json -- -h) err = %v", err)
+	}
+	if p.help || !p.flag("--json") || p.arg(0) != "-h" {
+		t.Fatalf("parseMgmtArgs(--json -- -h) = %+v", p)
+	}
+
+	// Span flag stops at unquoted `--` so trailing `-xyz` becomes positional.
+	p, err = parseMgmtArgs("invite status --note hello world -- -xyz", 2, spec)
+	if err != nil {
+		t.Fatalf("parseMgmtArgs(--note ... -- -xyz) err = %v", err)
+	}
+	if p.str("--note") != "hello world" || p.arg(0) != "-xyz" {
+		t.Fatalf("parseMgmtArgs(--note ... -- -xyz) = %+v", p)
+	}
+
+	// maxPos still enforced after `--`.
+	if _, err := parseMgmtArgs("invite status -- -a -b", 2, spec); err == nil || !strings.Contains(err.Error(), "unexpected argument") {
+		t.Fatalf("parseMgmtArgs(-- -a -b) err = %v, want unexpected argument", err)
+	}
+
+	// Unknown flags before `--` still error.
+	for _, raw := range []string{"invite status --bogus", "invite status --bogus -- -xyz", "invite status -f -- -xyz"} {
+		if _, err := parseMgmtArgs(raw, 2, spec); err == nil || !strings.Contains(err.Error(), "unknown flag") {
+			t.Fatalf("parseMgmtArgs(%q) err = %v, want unknown flag", raw, err)
+		}
+	}
+
+	// `-h` / `--help` before `--` still triggers help.
+	for _, raw := range []string{"invite status -h -- -xyz", "invite status --help -- -xyz"} {
+		p, err := parseMgmtArgs(raw, 2, spec)
+		if err != nil || !p.help {
+			t.Fatalf("parseMgmtArgs(%q) = (%+v, %v), want help=true", raw, p, err)
+		}
+	}
+}
+
+func TestInviteDashLeadingSecret(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	s := newSSHTestServer(t, Config{RedisURL: "redis://" + mr.Addr()})
+	addr := listenSSHTest(t, s, false).Addr().String()
+
+	ownerSigner, ownerKey := mintSigner(t)
+	room, err := s.Mesh.Store.CreateRoom(ownerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dialSSH(t, addr, ownerSigner)
+
+	seedDeviceLink := func(secret string) {
+		t.Helper()
+		b, err := json.Marshal(struct {
+			Room    string    `json:"room"`
+			Kind    pair.Kind `json:"kind"`
+			Expires time.Time `json:"expires"`
+		}{
+			Room:    room.ID,
+			Kind:    pair.KindDevice,
+			Expires: time.Now().Add(pair.TTL),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mr.Set("tunn:pair:"+secret, string(b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1) Status + claim + approve with a dash-leading secret via `--`.
+	approveSecret := "-dashApprove0123456789"
+	seedDeviceLink(approveSecret)
+
+	// Without `--`, a dash-leading token is still rejected as an unknown flag (exit 2).
+	if _, stderr, code := runSSH(t, c, "invite status "+approveSecret); code != 2 || !strings.Contains(stderr, "unknown flag") {
+		t.Fatalf("invite status without -- = (%d, %q), want exit 2 unknown flag", code, stderr)
+	}
+
+	out, stderr, code := runSSH(t, c, "invite status --json -- "+approveSecret)
+	if code != 0 || stderr != "" {
+		t.Fatalf("invite status -- %s = (%d, %q, %q)", approveSecret, code, out, stderr)
+	}
+	var st struct {
+		Secret string    `json:"secret"`
+		Kind   pair.Kind `json:"kind"`
+		State  string    `json:"state"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &st); err != nil {
+		t.Fatalf("unmarshal status json: %v (%q)", err, out)
+	}
+	if st.Secret != approveSecret || st.Kind != pair.KindDevice || st.State != pair.StateWaiting {
+		t.Fatalf("status json = %+v", st)
+	}
+
+	joinKey := testKey(t)
+	pending := make(chan struct{})
+	claimDone := make(chan error, 1)
+	go func() {
+		_, _, err := s.Pair.Claim(context.Background(), approveSecret, pair.Claim{
+			Kind:        pair.KindDevice,
+			Key:         joinKey,
+			Fingerprint: "SHA256:dashfp",
+			Label:       "dash-phone",
+		}, func(string) { close(pending) })
+		claimDone <- err
+	}()
+	<-pending
+
+	out, stderr, code = runSSH(t, c, "invite approve --json -- "+approveSecret)
+	if code != 0 || stderr != "" || !strings.Contains(out, `"name":"dash-phone"`) {
+		t.Fatalf("invite approve -- %s = (%d, %q, %q)", approveSecret, code, out, stderr)
+	}
+	if err := <-claimDone; err != nil {
+		t.Fatalf("claim err = %v", err)
+	}
+
+	// 2) Deny with a dash-leading secret via `--`.
+	denySecret := "-dashDeny0123456789abc"
+	seedDeviceLink(denySecret)
+	out, stderr, code = runSSH(t, c, "invite deny --json -- "+denySecret)
+	if code != 0 || stderr != "" || !strings.Contains(out, `"state":"denied"`) {
+		t.Fatalf("invite deny -- %s = (%d, %q, %q)", denySecret, code, out, stderr)
+	}
+
+	// 3) Cancel with a dash-leading secret via `--`.
+	cancelSecret := "-dashCancel0123456789a"
+	seedDeviceLink(cancelSecret)
+	out, stderr, code = runSSH(t, c, "invite cancel --json -- "+cancelSecret)
+	if code != 0 || stderr != "" || !strings.Contains(out, `"state":"canceled"`) {
+		t.Fatalf("invite cancel -- %s = (%d, %q, %q)", cancelSecret, code, out, stderr)
 	}
 }
 

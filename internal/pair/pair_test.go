@@ -2,6 +2,7 @@ package pair
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -271,5 +272,26 @@ func TestLocalGetAndState(t *testing.T) {
 	}
 	if st, _, _, _ := el.State(); st != StateExpired {
 		t.Fatalf("expired Link.State = %q, want %q", st, StateExpired)
+	}
+}
+
+func TestCreateDeviceSecretNoLeadingDash(t *testing.T) {
+	t.Parallel()
+	r := New()
+	for i := 0; i < 2048; i++ {
+		l := r.Create("room-1", KindDevice)
+		if len(l.Secret) != 22 {
+			t.Fatalf("device secret %q: len = %d, want 22", l.Secret, len(l.Secret))
+		}
+		if strings.HasPrefix(l.Secret, "-") {
+			t.Fatalf("device secret %q starts with '-'", l.Secret)
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(l.Secret)
+		if err != nil || len(raw) != 16 {
+			t.Fatalf("device secret %q: decode = (%d bytes, %v), want 16 bytes", l.Secret, len(raw), err)
+		}
+		if base64.RawURLEncoding.EncodeToString(raw) != l.Secret {
+			t.Fatalf("device secret %q: not canonical base64url", l.Secret)
+		}
 	}
 }

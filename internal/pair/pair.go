@@ -223,10 +223,16 @@ func (r *Registry) Create(room string, kind Kind) *Link {
 		l.Secret = NewCode()
 	} else {
 		b := make([]byte, 16) // 128-bit secret
-		if _, err := rand.Read(b); err != nil {
-			panic(err)
+		for {
+			if _, err := rand.Read(b); err != nil {
+				panic(err)
+			}
+			s := base64.RawURLEncoding.EncodeToString(b)
+			if s[0] != '-' {
+				l.Secret = s
+				break
+			}
 		}
-		l.Secret = base64.RawURLEncoding.EncodeToString(b)
 	}
 	r.links.add(l)
 	return l
