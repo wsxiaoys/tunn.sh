@@ -326,9 +326,51 @@ func (u *udpTransport) teardownUDP(markShutdown bool) {
 	}
 }
 
-// rebindUDP closes the current UDP socket/transport and binds a fresh one.
+// rebindUDP closes the current UDP socket/transport (including retired bundles)
+// and binds a fresh one.
 func (u *udpTransport) rebindUDP(ctx context.Context, waiter *punchWaiter) error {
 	u.closeUDP()
+	return u.initUDP(ctx, waiter)
+}
+
+// rebindActiveUDP replaces only the active UDP socket/transport without
+// closing retired bundles (such as a live temp-socket peer-relay connection).
+func (u *udpTransport) rebindActiveUDP(ctx context.Context, waiter *punchWaiter) error {
+	u.udpMu.Lock()
+	closed := u.udpClosed
+	cancel := u.udpCancel
+	tr := u.tr
+	relayTr := u.relayTr
+	genevePC := u.genevePC
+	pc := u.pc
+	u.udpClosed = nil
+	u.udpCancel = nil
+	u.tr = nil
+	u.relayTr = nil
+	u.genevePC = nil
+	u.geneveBinder = nil
+	u.pc = nil
+	u.stunCh = nil
+	u.udpMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if closed != nil {
+		close(closed)
+	}
+	if relayTr != nil {
+		_ = relayTr.Close()
+	}
+	if genevePC != nil {
+		_ = genevePC.Close()
+	}
+	if tr != nil {
+		_ = tr.Close()
+	}
+	if pc != nil {
+		_ = pc.Close()
+	}
 	return u.initUDP(ctx, waiter)
 }
 
