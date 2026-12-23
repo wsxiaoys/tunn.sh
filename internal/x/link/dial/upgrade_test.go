@@ -563,17 +563,30 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 	clock.WaitForDuration(t, 10*time.Millisecond)
 	clock.Advance(10 * time.Millisecond)
 
-	deadline := time.After(6 * time.Second)
+	// Wall-clock assumption: SampleRTT (up to UpgradeWindow) + probe
+	// (up to UpgradeWindow) + SwapTransport run on the real clock and can
+	// approach 2*UpgradeWindow+ under -race on a 2-vCPU runner.
+	deadline := time.After(3 * r.cfg.UpgradeWindow)
+	// If the first probe fails or backs off, upgradeLoop re-arms a fake timer
+	// (e.g. UpgradeCooldown / UpgradeBackoff = 20ms). Advancing the fake clock
+	// periodically from this same select loop unblocks any retry without racing
+	// with the post-direct WaitForDuration/Advance check below.
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
 	for {
 		select {
 		case rt := <-routes:
 			if rt.Kind != "direct" || rt.RTT <= 0 {
 				continue
 			}
+			tick.Stop()
 			if got := r.currentTier(); got != pathDirect {
 				t.Fatalf("tier = %v, want direct", got)
 			}
 			// Now on direct: the loop must idle, sending no further probes.
+			// Because tick was stopped synchronously in this goroutine before
+			// entering the idle check, no background advancer can consume or
+			// race with the 20ms FakeClock timers below.
 			before := probes.Load()
 			for range 3 {
 				clock.WaitForDuration(t, 20*time.Millisecond)
@@ -584,6 +597,8 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 				t.Fatalf("loop kept probing after reaching direct: %d → %d", before, n)
 			}
 			return
+		case <-tick.C:
+			clock.Advance(20 * time.Millisecond)
 		case <-deadline:
 			t.Fatal("upgradeLoop never upgraded peer-relay → direct")
 		}
