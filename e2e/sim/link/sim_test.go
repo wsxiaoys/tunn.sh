@@ -921,15 +921,21 @@ func (s *linkSim) BlackholeDirect(on bool) {
 // SetPeerRelayImpairment applies imp symmetrically between all client sockets
 // and the given peer relay endpoint.
 func (s *linkSim) SetPeerRelayImpairment(pr *simPeerRelay, imp natlab.Impairment) {
+	s.SetPeerRelayAsymmetricImpairment(pr, imp, imp)
+}
+
+// SetPeerRelayAsymmetricImpairment applies uplink to client->pr datagrams and
+// downlink to pr->client datagrams.
+func (s *linkSim) SetPeerRelayAsymmetricImpairment(pr *simPeerRelay, uplink, downlink natlab.Impairment) {
 	peerAddr := pr.ep.PublicAddr()
 	s.mu.Lock()
-	s.clientPeerImp[peerAddr] = imp
-	s.peerToClientImp[pr.ep] = imp
+	s.clientPeerImp[peerAddr] = uplink
+	s.peerToClientImp[pr.ep] = downlink
 	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
 	s.mu.Unlock()
 	for _, cep := range eps {
-		cep.SetPeerImpairment(peerAddr, imp)
-		pr.ep.SetPeerImpairment(cep.PublicAddr(), imp)
+		cep.SetPeerImpairment(peerAddr, uplink)
+		pr.ep.SetPeerImpairment(cep.PublicAddr(), downlink)
 	}
 }
 
