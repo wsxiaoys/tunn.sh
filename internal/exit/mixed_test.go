@@ -1437,3 +1437,105 @@ func TestStripHopByHopHeaders(t *testing.T) {
 		t.Errorf("X-End-To-End = %q, want %q", got, "keep-me")
 	}
 }
+
+func TestMixedServerCloseUnblocksSilentConnectUpstreams(t *testing.T) {
+	for _, mode := range []string{"http-connect", "socks5-connect"} {
+		t.Run(mode, func(t *testing.T) {
+			// Upstream accepts and stays completely silent (does not echo or
+			// close on half-close), simulating an idle/blackholed tunnel.
+			silentLn, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen silent upstream: %v", err)
+			}
+			defer silentLn.Close()
+			releaseUpstream := make(chan struct{})
+			defer close(releaseUpstream)
+			go func() {
+				for {
+					c, err := silentLn.Accept()
+					if err != nil {
+						return
+					}
+					go func(c net.Conn) {
+						defer c.Close()
+						<-releaseUpstream
+					}(c)
+				}
+			}()
+
+			client := NewClient(ClientConfig{})
+			defer client.Close()
+			ms, err := NewMixedServer(MixedConfig{
+				Addr:   "127.0.0.1:0",
+				Client: client,
+				DirectDial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(ctx, "tcp", silentLn.Addr().String())
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewMixedServer: %v", err)
+			}
+			ln, err := ms.Listen()
+			if err != nil {
+				t.Fatalf("Listen: %v", err)
+			}
+			serveDone := make(chan error, 1)
+			go func() { serveDone <- ms.Serve(ln) }()
+
+			conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+			if err != nil {
+				t.Fatalf("dial proxy: %v", err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+			switch mode {
+			case "http-connect":
+				if _, err := conn.Write([]byte("CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n")); err != nil {
+					t.Fatalf("write CONNECT: %v", err)
+				}
+				br := bufio.NewReader(conn)
+				line, err := br.ReadString('\n')
+				if err != nil || !strings.Contains(line, "200") {
+					t.Fatalf("CONNECT status = %q, err=%v", line, err)
+				}
+				for {
+					hdr, err := br.ReadString('\n')
+					if err != nil || hdr == "\r\n" {
+						break
+					}
+				}
+			case "socks5-connect":
+				if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+					t.Fatalf("write socks5 greeting: %v", err)
+				}
+				var m [2]byte
+				if _, err := io.ReadFull(conn, m[:]); err != nil || m[0] != 0x05 || m[1] != 0x00 {
+					t.Fatalf("socks5 method = %x, err=%v", m, err)
+				}
+				req := []byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x50}
+				if _, err := conn.Write(req); err != nil {
+					t.Fatalf("write socks5 CONNECT: %v", err)
+				}
+				var rep [10]byte
+				if _, err := io.ReadFull(conn, rep[:]); err != nil || rep[1] != 0x00 {
+					t.Fatalf("socks5 reply = %x, err=%v", rep, err)
+				}
+			}
+
+			closeDone := make(chan error, 1)
+			go func() { closeDone <- ms.Close() }()
+
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Fatalf("MixedServer.Close: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("MixedServer.Close deadlocked waiting on silent CONNECT upstream")
+			}
+			<-serveDone
+		})
+	}
+}
