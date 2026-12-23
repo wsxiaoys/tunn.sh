@@ -914,6 +914,51 @@ func (s *tunSim) SetAMPImpairment(amp *simAMPNode, imp natlab.Impairment) {
 	s.setEndpointPairImpairment(amp.ep, imp)
 }
 
+func (s *tunSim) BlackholeDirect(node *simExitNode, on bool) {
+	node.ep.Blackhole(on)
+}
+
+func (s *tunSim) BlackholeAMP(amp *simAMPNode, on bool) {
+	amp.ep.Blackhole(on)
+}
+
+func (s *tunSim) SetDirectDownlinkImpairment(node *simExitNode, imp natlab.Impairment) {
+	s.setEndpointDownlinkImpairment(node.ep, imp)
+}
+
+func (s *tunSim) SetDirectUplinkImpairment(node *simExitNode, imp natlab.Impairment) {
+	s.setEndpointUplinkImpairment(node.ep, imp)
+}
+
+func (s *tunSim) SetAMPDownlinkImpairment(amp *simAMPNode, imp natlab.Impairment) {
+	s.setEndpointDownlinkImpairment(amp.ep, imp)
+}
+
+func (s *tunSim) SetAMPUplinkImpairment(amp *simAMPNode, imp natlab.Impairment) {
+	s.setEndpointUplinkImpairment(amp.ep, imp)
+}
+
+func (s *tunSim) setEndpointDownlinkImpairment(peerEP *natlab.Endpoint, imp natlab.Impairment) {
+	s.mu.Lock()
+	s.peerToClientImp[peerEP] = imp
+	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
+	s.mu.Unlock()
+	for _, cep := range eps {
+		peerEP.SetPeerImpairment(cep.PublicAddr(), imp)
+	}
+}
+
+func (s *tunSim) setEndpointUplinkImpairment(peerEP *natlab.Endpoint, imp natlab.Impairment) {
+	peerAddr := peerEP.PublicAddr()
+	s.mu.Lock()
+	s.clientPeerImp[peerAddr] = imp
+	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
+	s.mu.Unlock()
+	for _, cep := range eps {
+		cep.SetPeerImpairment(peerAddr, imp)
+	}
+}
+
 func (s *tunSim) setEndpointPairImpairment(peerEP *natlab.Endpoint, imp natlab.Impairment) {
 	peerAddr := peerEP.PublicAddr()
 	s.mu.Lock()
