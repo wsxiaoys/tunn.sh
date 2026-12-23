@@ -46,6 +46,7 @@ type simOptions struct {
 
 	disableRelayFirst bool
 	disablePeerRelay  bool
+	innerSSHAuth      bool
 
 	headStart             time.Duration
 	wanWindow             time.Duration
@@ -99,9 +100,16 @@ type simNode struct {
 	sshSigner  gossh.Signer
 	sshPubStr  string
 	hostPriv   ed25519.PrivateKey
+	hostSigner gossh.Signer
 	hostPubStr string
+	sshCfg     *gossh.ServerConfig
 	ep         *natlab.Endpoint
 	ln         *listener.Listener
+
+	authMu   sync.RWMutex
+	authKeys map[string]bool
+	authFps  map[string]bool
+	sshConns map[*gossh.ServerConn]string
 
 	mu        sync.Mutex
 	online    bool
@@ -218,6 +226,7 @@ func (n *simNode) connect(addr string) error {
 		_ = cl.Close()
 		return fmt.Errorf("node %s welcome: msg=%+v err=%v", n.name, w, err)
 	}
+	n.setKeys(w.AuthorizedKeys)
 
 	done := make(chan struct{})
 	n.mu.Lock()
@@ -229,10 +238,19 @@ func (n *simNode) connect(addr string) error {
 
 	go func() {
 		defer close(done)
-		// Drain control stream messages until session ends.
+		// Handle control stream messages (TypeKeys revocation updates, TypeError)
+		// until session ends, mirroring internal/node/relay.go.
 		go func() {
 			for {
-				if _, err := ctrl.Recv(); err != nil {
+				m, err := ctrl.Recv()
+				if err != nil {
+					return
+				}
+				switch m.Type {
+				case proto.TypeKeys:
+					n.setKeys(m.AuthorizedKeys)
+				case proto.TypeError:
+					_ = sess.Close()
 					return
 				}
 			}
@@ -249,6 +267,121 @@ func (n *simNode) connect(addr string) error {
 	return nil
 }
 
+// setKeys mirrors internal/node/sshd.go innerServer.setKeys: it updates the
+// authorized caller key set, rotates the direct listener's TLS ticket key when
+// any key is removed, closes active/detached resumed sessions for revoked
+// callers, and closes any active inner SSH server connections for revoked keys.
+func (n *simNode) setKeys(lines []string) {
+	keys := make(map[string]bool, len(lines))
+	fps := make(map[string]bool, len(lines))
+	for _, l := range lines {
+		pk, _, _, _, err := gossh.ParseAuthorizedKey([]byte(l))
+		if err != nil {
+			continue
+		}
+		keys[string(pk.Marshal())] = true
+		fps[gossh.FingerprintSHA256(pk)] = true
+	}
+
+	n.authMu.Lock()
+	prevFps := n.authFps
+	n.authKeys, n.authFps = keys, fps
+	var revoked []*gossh.ServerConn
+	for sc, fp := range n.sshConns {
+		if !fps[fp] {
+			revoked = append(revoked, sc)
+		}
+	}
+	n.authMu.Unlock()
+
+	removed := false
+	for fp := range prevFps {
+		if !fps[fp] {
+			removed = true
+			break
+		}
+	}
+	if removed && n.ln != nil {
+		n.ln.RotateTicketKey()
+	}
+	for fp := range prevFps {
+		if !fps[fp] && n.ln != nil {
+			n.ln.CloseResumeByOwner("ssh:" + fp)
+		}
+	}
+	for _, sc := range revoked {
+		_ = sc.Close()
+	}
+}
+
+func (n *simNode) hasAuthorizedKey(pubStr string) bool {
+	pk, _, _, _, err := gossh.ParseAuthorizedKey([]byte(pubStr))
+	if err != nil {
+		return false
+	}
+	fp := gossh.FingerprintSHA256(pk)
+	n.authMu.RLock()
+	ok := n.authFps[fp]
+	n.authMu.RUnlock()
+	return ok
+}
+
+// serveInnerSSH mirrors internal/node/sshd.go innerServer.serveConn: it runs an
+// inner SSH handshake authenticating the caller against n.authKeys, tracks the
+// active ServerConn under n.authMu (closing the revocation TOCTOU window),
+// binds the resume session owner via AttachResumeOwner, and echoes on "session"
+// channels.
+func (n *simNode) serveInnerSSH(c net.Conn) {
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+	sc, chans, reqs, err := gossh.NewServerConn(c, n.sshCfg)
+	if err != nil {
+		return
+	}
+	_ = c.SetDeadline(time.Time{})
+	defer sc.Close()
+
+	fp := ""
+	if sc.Permissions != nil {
+		fp = sc.Permissions.Extensions["fp"]
+	}
+	n.authMu.Lock()
+	ok := n.authFps[fp]
+	if ok {
+		n.sshConns[sc] = fp
+	}
+	n.authMu.Unlock()
+	if !ok {
+		return
+	}
+	defer func() {
+		n.authMu.Lock()
+		delete(n.sshConns, sc)
+		n.authMu.Unlock()
+	}()
+
+	if n.ln != nil && fp != "" {
+		n.ln.AttachResumeOwner(c, "ssh:"+fp)
+	}
+
+	go gossh.DiscardRequests(reqs)
+	for nc := range chans {
+		if nc.ChannelType() != "session" {
+			_ = nc.Reject(gossh.Prohibited, "unsupported channel type")
+			continue
+		}
+		ch, creqs, err := nc.Accept()
+		if err != nil {
+			continue
+		}
+		go gossh.DiscardRequests(creqs)
+		go func(ch gossh.Channel) {
+			defer ch.Close()
+			_, _ = io.Copy(ch, ch)
+		}(ch)
+	}
+}
+
 func (n *simNode) serveStream(c net.Conn) {
 	_ = c.SetReadDeadline(time.Now().Add(15 * time.Second))
 	h, err := proto.ReadStreamHeader(c)
@@ -259,6 +392,10 @@ func (n *simNode) serveStream(c net.Conn) {
 	}
 	switch h.Kind {
 	case proto.StreamSSH:
+		if n.isTarget && n.sim.opts.innerSSHAuth {
+			n.serveInnerSSH(c)
+			return
+		}
 		defer c.Close()
 		_, _ = io.Copy(c, c)
 	case proto.StreamSSHResume:
@@ -515,6 +652,10 @@ func (s *serverSim) addNode(name string, isTarget bool, natKind natlab.NATKind, 
 	if err != nil {
 		s.t.Fatalf("generate host key %s: %v", name, err)
 	}
+	hostSigner, err := gossh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		s.t.Fatalf("ssh host signer %s: %v", name, err)
+	}
 	sshHostPub, err := gossh.NewPublicKey(hostPub)
 	if err != nil {
 		s.t.Fatalf("ssh host pubkey %s: %v", name, err)
@@ -536,6 +677,10 @@ func (s *serverSim) addNode(name string, isTarget bool, natKind natlab.NATKind, 
 	}
 	if isTarget {
 		lnCfg.OnStream = func(_ context.Context, c net.Conn) {
+			if s.opts.innerSSHAuth {
+				n.serveInnerSSH(c)
+				return
+			}
 			defer c.Close()
 			if n != nil && n.ln != nil {
 				n.ln.AttachResumeOwner(c, "sim-caller")
@@ -557,10 +702,29 @@ func (s *serverSim) addNode(name string, isTarget bool, natKind natlab.NATKind, 
 		sshSigner:  sshSigner,
 		sshPubStr:  sshPubStr,
 		hostPriv:   hostPriv,
+		hostSigner: hostSigner,
 		hostPubStr: hostPubStr,
 		ep:         ep,
 		ln:         ln,
+		authKeys:   make(map[string]bool),
+		authFps:    make(map[string]bool),
+		sshConns:   make(map[*gossh.ServerConn]string),
 	}
+	n.sshCfg = &gossh.ServerConfig{
+		ServerVersion: "SSH-2.0-tunn.sh-sim-node",
+		PublicKeyCallback: func(_ gossh.ConnMetadata, key gossh.PublicKey) (*gossh.Permissions, error) {
+			n.authMu.RLock()
+			ok := n.authKeys[string(key.Marshal())]
+			n.authMu.RUnlock()
+			if !ok {
+				return nil, fmt.Errorf("key not authorized for node %s", name)
+			}
+			return &gossh.Permissions{Extensions: map[string]string{
+				"fp": gossh.FingerprintSHA256(key),
+			}}, nil
+		},
+	}
+	n.sshCfg.AddHostKey(hostSigner)
 	go ln.Start(s.ctx)
 
 	s.nodes[name] = n
@@ -690,15 +854,22 @@ func (s *serverSim) listenClientUDP(clientName string) func(string, string) (net
 }
 
 // DialClient dials "target.tunn" through the real internal/server using a real
-// relayssh.RelayClient and dial.Dial over natlab.WAN.
+// relayssh.RelayClient and dial.Dial over natlab.WAN as the room admin.
 func (s *serverSim) DialClient(ctx context.Context, name string) (net.Conn, error) {
+	return s.DialClientAs(ctx, name, s.adminSigner, s.pool, nil)
+}
+
+// DialClientAs dials "target.tunn" as the caller identified by signer, using
+// pool for central-relay SSH reuse and invoking onRoute (in addition to the
+// simulator-wide route log) when routes change.
+func (s *serverSim) DialClientAs(ctx context.Context, name string, signer gossh.Signer, pool *relayssh.RelayPool, onRoute func(link.Route)) (net.Conn, error) {
 	rc := relayssh.NewRelayClient(relayssh.RelayClientConfig{
 		Relay:   s.addr,
 		User:    "tunn",
 		Target:  "target.tunn",
-		Signer:  s.adminSigner,
+		Signer:  signer,
 		HostKey: gossh.InsecureIgnoreHostKey(),
-		Pool:    s.pool,
+		Pool:    pool,
 	})
 
 	probeCh := make(chan struct{}, 16)
@@ -767,6 +938,9 @@ func (s *serverSim) DialClient(ctx context.Context, name string) (net.Conn, erro
 			select {
 			case s.routeNotify <- struct{}{}:
 			default:
+			}
+			if onRoute != nil {
+				onRoute(rt)
 			}
 		},
 		OnLink: func(up bool) {
