@@ -181,24 +181,24 @@ func (s *Server) writeHelp(w io.Writer) {
 	}
 	tw.Flush()
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Room management (run `<cmd> --help` for subcommands):")
-	mtw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	mgmt := [][2]string{
-		{c + " room create|close", "create or close a room"},
-		{c + " node add|edit|revoke", "add, edit, or revoke a node"},
-		{c + " device add|edit|revoke", "add, edit, or revoke a device"},
-		{c + " invite create|status|approve|deny|cancel", "create, inspect, or decide an invite"},
-	}
-	for _, l := range mgmt {
-		fmt.Fprintf(mtw, "  %s\t%s\n", l[0], l[1])
-	}
-	mtw.Flush()
-	fmt.Fprintln(w)
 	fmt.Fprintln(w, "The <name>.tunn target needs the ssh config block once: install it with")
 	fmt.Fprintln(w, "`"+c+" install | sh` (`connect` installs it on a node). Coding agents read")
 	fmt.Fprintln(w, "the room's agent skill, included in `install` and `connect`.")
 	fmt.Fprintln(w, "An agent reaches the room as the key of the machine it runs on, so its reach")
 	fmt.Fprintln(w, "is that member's access; enrol a node with a node-only key to bound it.")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Room management (device keys; run `<cmd> --help` for subcommands):")
+	mtw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
+	mgmt := [][2]string{
+		{c + " room", "create or close a room"},
+		{c + " node", "add, edit, or revoke nodes"},
+		{c + " device", "add, rename, or revoke devices"},
+		{c + " invite", "mint and approve node invites or device pairing links"},
+	}
+	for _, l := range mgmt {
+		fmt.Fprintf(mtw, "  %s\t%s\n", l[0], l[1])
+	}
+	mtw.Flush()
 }
 
 // handleNode serves the outbound tunnel of a node.
