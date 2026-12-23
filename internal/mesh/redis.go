@@ -341,15 +341,22 @@ func (m *Mesh) peerRoomChanged(st *store.Cache, roomID string, rev uint64, close
 // A store it cannot read changes nothing: an outage is no revocation, and
 // the resync after Redis returns reconciles again.
 func (m *Mesh) reconcileRoom(roomID string) {
+	// Snapshot held nodes before reading the room so a node admitted from a
+	// newer room revision after this read begins is never checked against an
+	// older snapshot.
+	nodes := m.nodes.inRoom(roomID)
 	room, ok, err := m.Store.Room(roomID)
 	if err != nil {
 		slog.Warn("mesh reconcile room failed", "room", roomID, "err", err)
 		return
 	}
-	for _, n := range m.nodes.inRoom(roomID) {
+	for _, n := range nodes {
 		if !ok {
 			n.kick(ErrRoomClosed.Error())
 			continue
+		}
+		if n.roomRev > 0 && room.Rev < n.roomRev {
+			continue // snapshot predates the node's own admission; a newer reconcile is in flight
 		}
 		if _, found := room.NodeByKey(n.Key); !found {
 			if _, isDev := room.DeviceByKey(n.Key); isDev {
