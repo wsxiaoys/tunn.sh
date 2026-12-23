@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -372,15 +373,16 @@ func TestServerSimResumeGraceTTLExpiryAndMultiClientReconnect(t *testing.T) {
 	t.Parallel()
 
 	const (
-		numClients     = 4
-		resumeGraceTTL = 600 * time.Millisecond
+		numClients        = 4
+		reconnectGraceTTL = 5 * time.Second
+		expireGraceTTL    = 600 * time.Millisecond
 	)
 
 	t.Run("reconnect_within_grace_ttl", func(t *testing.T) {
 		t.Parallel()
 		opts := defaultSimOptions(4201)
 		opts.directCandidates = false
-		opts.resumeGraceTTL = resumeGraceTTL
+		opts.resumeGraceTTL = reconnectGraceTTL
 		sim := newServerSim(t, opts)
 		target := sim.nodes["target"]
 
@@ -413,7 +415,33 @@ func TestServerSimResumeGraceTTLExpiryAndMultiClientReconnect(t *testing.T) {
 			}
 		}()
 
-		runBursts := func(phase string, count int) {
+		diagSummary := func(outage time.Duration) string {
+			logs := sim.logBuf.String()
+			dropped := strings.Count(logs, "resume: transport dropped")
+			fastRedialFailed := strings.Count(logs, "resume: fast redial relay failed")
+			reattached := strings.Count(logs, "reattached over ")
+			sessCount := target.ln.ResumeSessionCount()
+
+			reaped := sessCount < numClients
+			var clients []string
+			for i, drv := range drivers {
+				sent, acked, _, _ := drv.Stats()
+				rerr := drv.ReadErr()
+				if rerr != nil && strings.Contains(rerr.Error(), "invalid or expired session") {
+					reaped = true
+				}
+				clients = append(clients, fmt.Sprintf("client-%d(sent=%d,acked=%d,readErr=%v)", i+1, sent, acked, rerr))
+			}
+			cause := "redial/ack stall with sessions alive"
+			if reaped {
+				cause = "session reaped (ErrInvalidSession / outage exceeded ResumeGraceTTL)"
+			}
+			return fmt.Sprintf("cause=%q outage=%s ttl=%s targetSessions=%d/%d logs(dropped=%d,fastRedialFailed=%d,reattached=%d) clients=[%s]",
+				cause, outage.Round(time.Millisecond), reconnectGraceTTL, sessCount, numClients,
+				dropped, fastRedialFailed, reattached, strings.Join(clients, " "))
+		}
+
+		runBursts := func(phase string, count int, outage time.Duration) {
 			t.Helper()
 			var wg sync.WaitGroup
 			errs := make([]error, numClients)
@@ -430,21 +458,51 @@ func TestServerSimResumeGraceTTLExpiryAndMultiClientReconnect(t *testing.T) {
 			wg.Wait()
 			for _, err := range errs {
 				if err != nil {
-					t.Fatal(err)
+					t.Fatalf("%v; %s", err, diagSummary(outage))
 				}
 			}
 		}
 
-		runBursts("pre-outage", 10)
+		runBursts("pre-outage", 10, 0)
 		waitResumeSessionCount(t, target, numClients, 3*time.Second)
 
-		// Brief outage well below ResumeGraceTTL (100ms < 600ms).
+		// Event-anchored outage: drop target, wait until all 4 clients observe
+		// transport drop, reconnect target, and wait for all 4 clients to
+		// reattach within ResumeGraceTTL.
+		outageStart := time.Now()
 		sim.DropNode("target")
-		time.Sleep(100 * time.Millisecond)
+		dropDeadline := time.Now().Add(2 * time.Second)
+		for strings.Count(sim.logBuf.String(), "resume: transport dropped") < numClients {
+			if time.Now().After(dropDeadline) {
+				t.Fatalf("timed out waiting for all %d clients to detach; %s", numClients, diagSummary(time.Since(outageStart)))
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		sim.ReconnectNode("target")
 
+		reattachDeadline := time.Now().Add(reconnectGraceTTL)
+		for {
+			if strings.Count(sim.logBuf.String(), "reattached over ") >= numClients &&
+				target.ln.ResumeSessionCount() == numClients {
+				break
+			}
+			for _, drv := range drivers {
+				if rerr := drv.ReadErr(); rerr != nil {
+					t.Fatalf("client terminated during reconnect (%v); %s", rerr, diagSummary(time.Since(outageStart)))
+				}
+			}
+			if time.Now().After(reattachDeadline) {
+				t.Fatalf("timed out waiting for all %d clients to reattach; %s", numClients, diagSummary(time.Since(outageStart)))
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		outage := time.Since(outageStart)
+		if outage >= reconnectGraceTTL {
+			t.Fatalf("outage %s exceeded ResumeGraceTTL %s; %s", outage, reconnectGraceTTL, diagSummary(outage))
+		}
+
 		// All 4 clients must seamlessly resume with zero byte corruption.
-		runBursts("post-outage", 15)
+		runBursts("post-outage", 15, outage)
 		for i, drv := range drivers {
 			if err := drv.IntegrityErr(); err != nil {
 				t.Fatalf("client-%d integrity error: %v", i+1, err)
@@ -456,7 +514,7 @@ func TestServerSimResumeGraceTTLExpiryAndMultiClientReconnect(t *testing.T) {
 		t.Parallel()
 		opts := defaultSimOptions(4202)
 		opts.directCandidates = false
-		opts.resumeGraceTTL = resumeGraceTTL
+		opts.resumeGraceTTL = expireGraceTTL
 		sim := newServerSim(t, opts)
 		target := sim.nodes["target"]
 
