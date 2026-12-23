@@ -227,18 +227,6 @@ func (u *udpTransport) currentBundle() *udpBundle {
 	return b
 }
 
-// retainBundle returns the active UDP bundle with its reference count
-// incremented, or nil if no bundle is currently installed.
-func (u *udpTransport) retainBundle() *udpBundle {
-	u.udpMu.RLock()
-	b := u.bundle
-	if b != nil {
-		b.retain()
-	}
-	u.udpMu.RUnlock()
-	return b
-}
-
 // detachBundle atomically removes and returns the active UDP bundle from u so
 // ownership can be transferred directly to a winning connection. Returns nil if
 // no bundle is currently installed.
@@ -286,6 +274,9 @@ func (u *udpTransport) initUDP(ctx context.Context, waiter *punchWaiter) error {
 		return err
 	}
 	if u.forbidLocalAddr != "" && pc.LocalAddr() != nil && pc.LocalAddr().String() == u.forbidLocalAddr {
+		// Deliberately do not close pc: a real OS ephemeral bind cannot collide
+		// with an already-open socket, so a match means a test seam returned the
+		// active connection's own socket (see prepareQUICPath).
 		return errSameLocalAddr
 	}
 	b := wireUDP(ctx, pc, nil)

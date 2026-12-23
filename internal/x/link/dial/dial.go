@@ -724,6 +724,11 @@ type raceRun struct {
 	// skipPeerRelay, when non-empty, names the currently active peer relay to
 	// omit during background upgrade probes so we never re-dial the same relay.
 	skipPeerRelay string
+	// carryBundle holds the UDP bundle used by a Relay-First race's in-flight
+	// carryover tracks. Detached from runner.udpTransport when relay/peer-relay
+	// wins so a subsequent redialWithReason cannot disturb or be retained by a
+	// late carryover winner.
+	carryBundle *udpBundle
 	// skipPeerRelays, when non-empty, names peer relays to omit (the active
 	// peer relay plus any recently degraded peer relays still in cooldown).
 	skipPeerRelays map[string]bool

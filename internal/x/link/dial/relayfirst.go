@@ -380,7 +380,7 @@ func (r *runner) deliverDirectWinner(ctx context.Context, first *winner, run *ra
 		return false
 	}
 	if qp, ok := first.rw.(*quicPipe); ok {
-		qp.ownBundle(r.retainBundle())
+		qp.ownBundle(run.carryBundle.retain())
 	}
 	select {
 	case carry <- first:

@@ -209,12 +209,10 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	wantCarry := wantWan || wantReversePunch
 
 	var (
-		dt          *directTracker
-		carryBundle *udpBundle
-		handoff     bool
+		dt      *directTracker
+		handoff bool
 	)
 	if opts.relayFirst {
-		carryBundle = r.currentBundle()
 		dt = newDirectTracker(r.sessionCtx(ctx), r.carryoverTimeout(), wantCarry)
 		defer func() {
 			if !handoff {
@@ -226,6 +224,9 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	ch := make(chan *winner, 8)
 	cnt := newCounter()
 	run := r.newRace()
+	if opts.relayFirst {
+		run.carryBundle = r.currentBundle()
+	}
 	run.allowRelay = opts.allowRelay
 	run.acceptDirect = opts.acceptDirect
 	run.skipPeerRelay = opts.skipPeerRelay
@@ -460,15 +461,19 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			// watcher) alive for the carryover swap: a peer relay can be
 			// upgraded straight to a settled direct-wan path without waiting
 			// out the upgrade loop, exactly like the relay.
-			// When w is a peer-relay *quicPipe, retain a ref on the shared
-			// bundle so w stays alive if carryover finishes empty, and closing
-			// w during a carryover swap does not kill the direct-wan winner.
+			// Retain a dedicated ref on run.carryBundle for dt so a concurrent
+			// redialWithReason closing r.bundle cannot tear down carryBundle
+			// while carryover tracks are still running, and deliverDirectWinner
+			// retains run.carryBundle directly (never a newer redial's bundle).
+			b := run.carryBundle
 			if qp, ok := w.rw.(*quicPipe); ok {
-				qp.ownBundle(r.retainBundle())
+				qp.ownBundle(b.retain())
 			}
-			if carryBundle != nil {
+			if b != nil {
+				b.retain()
 				dt.setOnDone(func() {
-					r.detachBundleIf(carryBundle).close()
+					r.detachBundleIf(b).close()
+					b.close()
 				})
 			}
 			handoff = true
