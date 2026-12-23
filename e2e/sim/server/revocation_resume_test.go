@@ -224,6 +224,7 @@ func TestServerSimCallerRevocationAcrossAllPaths(t *testing.T) {
 				o.targetNAT = natlab.Cone
 				o.directCandidates = true
 				o.disableRelayFirst = true
+				o.wanWindow = 3 * time.Second
 				o.numPeerRelays = 0
 			},
 		},
@@ -237,6 +238,7 @@ func TestServerSimCallerRevocationAcrossAllPaths(t *testing.T) {
 				o.directCandidates = false
 				o.disableRelayFirst = true
 				o.peerRelayLatency = 5 * time.Millisecond
+				o.peerRelayWindow = 3 * time.Second
 				o.numPeerRelays = 1
 			},
 		},
