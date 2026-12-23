@@ -108,12 +108,13 @@ func TestSetupModelPreservesSSH443AndWeb(t *testing.T) {
 				"laptop.tunn:5173": false,
 			},
 		},
+		KeepAwake: prefs.KeepAwakeOff,
 	}
 	m := newSetupModel(saved, false, setupContext{})
 	if len(m.items) != 3 {
-		t.Fatalf("items len = %d, want 3 (ssh_443/web must not add checklist items)", len(m.items))
+		t.Fatalf("items len = %d, want 3 (ssh_443/web/keep_awake must not add checklist items)", len(m.items))
 	}
-	// Toggle one checklist item and confirm; SSH443 and Web must remain intact.
+	// Toggle one checklist item and confirm; SSH443, Web, and KeepAwake must remain intact.
 	m, cmd := pressSetup(t, m, "space", "enter")
 	if cmd == nil || m.cancelled {
 		t.Fatalf("enter should quit uncancelled: cmd=%v cancelled=%v", cmd, m.cancelled)
@@ -130,6 +131,7 @@ func TestSetupModelPreservesSSH443AndWeb(t *testing.T) {
 				"laptop.tunn:5173": false,
 			},
 		},
+		KeepAwake: prefs.KeepAwakeOff,
 	}
 	if got := m.prefs(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("prefs() = %+v, want %+v", got, want)

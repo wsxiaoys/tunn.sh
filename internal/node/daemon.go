@@ -639,6 +639,7 @@ type DaemonStatus struct {
 	DirectPort int        `json:"direct_port,omitempty"`
 	Candidates int        `json:"candidates,omitempty"`
 	Shell      string     `json:"shell,omitempty"`
+	KeepAwake  string     `json:"keep_awake,omitempty"`
 	Since      *time.Time `json:"since,omitempty"`
 	LastError  string     `json:"last_error,omitempty"`
 	RetryIn    string     `json:"retry_in,omitempty"`
@@ -689,6 +690,7 @@ func Status(cfg Config) DaemonStatus {
 			st.DirectPort = ls.DirectPort
 			st.Candidates = ls.Candidates
 			st.Shell = ls.Shell
+			st.KeepAwake = ls.KeepAwake
 			if !ls.Since.IsZero() {
 				since := ls.Since
 				st.Since = &since

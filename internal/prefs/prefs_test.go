@@ -192,3 +192,66 @@ func TestWebPrefsSaveLoadRoundTrip(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
+
+func TestKeepAwakeDefaultNormalizeAndRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	if Default().KeepAwake != "" {
+		t.Fatalf("Default().KeepAwake = %q, want empty", Default().KeepAwake)
+	}
+	if got := Default().EffectiveKeepAwake(); got != KeepAwakeAC {
+		t.Fatalf("Default().EffectiveKeepAwake() = %q, want %q", got, KeepAwakeAC)
+	}
+
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"", KeepAwakeAC},
+		{"   ", KeepAwakeAC},
+		{"ac", KeepAwakeAC},
+		{"AC", KeepAwakeAC},
+		{"  always ", KeepAwakeAlways},
+		{"ALWAYS", KeepAwakeAlways},
+		{"off", KeepAwakeOff},
+		{" Off ", KeepAwakeOff},
+		{"bogus", KeepAwakeAC},
+	}
+	for _, tc := range cases {
+		if got := NormalizeKeepAwake(tc.raw); got != tc.want {
+			t.Errorf("NormalizeKeepAwake(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+		if got := (Prefs{KeepAwake: tc.raw}).EffectiveKeepAwake(); got != tc.want {
+			t.Errorf("Prefs{KeepAwake:%q}.EffectiveKeepAwake() = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	// Existing prefs.json without keep_awake loads with KeepAwake == "" and
+	// resolves to KeepAwakeAC.
+	dir := t.TempDir()
+	if err := os.WriteFile(Path(dir), []byte(`{"ssh_config":true,"skill":true,"auto_update":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load legacy: %v", err)
+	}
+	if got.KeepAwake != "" || got.EffectiveKeepAwake() != KeepAwakeAC {
+		t.Fatalf("legacy load = %q / %q, want \"\" / %q", got.KeepAwake, got.EffectiveKeepAwake(), KeepAwakeAC)
+	}
+
+	// Save/Load round-trips explicit keep_awake values.
+	for _, mode := range []string{KeepAwakeOff, KeepAwakeAlways, KeepAwakeAC} {
+		want := Prefs{SSHConfig: true, Skill: false, AutoUpdate: true, KeepAwake: mode}
+		if err := Save(dir, want); err != nil {
+			t.Fatalf("Save(%q): %v", mode, err)
+		}
+		got, err := Load(dir)
+		if err != nil {
+			t.Fatalf("Load(%q): %v", mode, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("round-trip(%q): got %+v, want %+v", mode, got, want)
+		}
+	}
+}

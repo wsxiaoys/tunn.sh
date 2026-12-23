@@ -18,9 +18,11 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/keepawake"
 	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/netwin"
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/ssh443/sshresolve"
@@ -121,6 +123,7 @@ type nodeHooks struct {
 	initialBackoff    time.Duration
 	connectOnce       func(context.Context, Config, *innerServer, *listener.Listener, *bool, bool) error
 	subscribeNetmon   func(context.Context) (<-chan netmon.Change, func())
+	startKeepAwake    func(context.Context, keepawake.Config) func()
 	netmonPingTimeout time.Duration
 	ssh443Mode        func() string
 	selfBuild         func() string
@@ -151,6 +154,13 @@ func (h *nodeHooks) netmon() func(context.Context) (<-chan netmon.Change, func()
 		return h.subscribeNetmon
 	}
 	return netmon.Subscribe
+}
+
+func (h *nodeHooks) keepAwake() func(context.Context, keepawake.Config) func() {
+	if h != nil && h.startKeepAwake != nil {
+		return h.startKeepAwake
+	}
+	return keepawake.Start
 }
 
 func (h *nodeHooks) pingTimeout() time.Duration {
@@ -363,6 +373,21 @@ func Run(ctx context.Context, cfg Config) error {
 	agents := newAgentObserver(cfg.Shell, hostKey, cfg.Log)
 	srv.agents = agents
 	go agents.serve(ctx)
+
+	// Hold an OS sleep inhibitor for the daemon's lifetime according to
+	// <DataDir>/prefs.json (default "ac": prevent sleep while on AC power).
+	p, _ := prefs.Load(cfg.DataDir)
+	awakeMode := keepawake.Mode(p.EffectiveKeepAwake())
+	stopAwake := cfg.hooks.keepAwake()(ctx, keepawake.Config{
+		Mode: awakeMode,
+		Log:  cfg.Log,
+		OnChange: func(st keepawake.State) {
+			status.updateKeepAwake(formatKeepAwake(awakeMode, st))
+		},
+	})
+	if stopAwake != nil {
+		defer stopAwake()
+	}
 
 	// Watch local network changes and host sleep/wake for the whole process, so
 	// a laptop that wakes or switches Wi-Fi recovers at once: the backoff sleeps
@@ -578,6 +603,26 @@ func parseResumeGraceTTL() time.Duration {
 		}
 	}
 	return 0
+}
+
+// formatKeepAwake formats the combined keep-awake mode and live state for
+// $state/daemon.json and `tunn status`.
+func formatKeepAwake(mode keepawake.Mode, st keepawake.State) string {
+	switch st {
+	case keepawake.StateOff:
+		return "off"
+	case keepawake.StateUnavailable:
+		return "unavailable"
+	case keepawake.StateBattery:
+		return "ac (on battery)"
+	case keepawake.StateActive:
+		if mode == keepawake.ModeAlways {
+			return "always"
+		}
+		return "ac"
+	default:
+		return string(st)
+	}
 }
 
 // shQuote single-quotes s for /bin/sh.
