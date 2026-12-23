@@ -168,6 +168,12 @@ func (c *Client) sessionMonitorLoop(
 			activeProbeCancel = nil
 		}
 	}
+	newProbeContext := func() context.Context {
+		cancelActiveProbe()
+		pctx, cancel := context.WithCancel(ctx)
+		activeProbeCancel = cancel
+		return pctx
+	}
 	defer cancelActiveProbe()
 
 	launchProbe := func(
@@ -279,10 +285,8 @@ func (c *Client) sessionMonitorLoop(
 		if !out.emergency && probeTryRelayAfter {
 			probeTryRelayAfter = false
 			if c.peerRelayDialFn != nil && curRelayName != "" {
-				cancelActiveProbe()
 				probeSeq++
-				var pctx context.Context
-				pctx, activeProbeCancel = context.WithCancel(ctx)
+				pctx := newProbeContext()
 				exclude := c.excludedRelaysFor(node.Name, curRelayName)
 				launchProbe(probeSeq, pctx, c.peerRelayDialFn, true, false, exclude, probeSnap, probeOpts)
 				return false
@@ -413,13 +417,11 @@ func (c *Client) sessionMonitorLoop(
 				}
 				// Supersede any slow normal probe and race direct + alternate AMP
 				// in parallel so a blocked direct path cannot stall AMP failover.
-				cancelActiveProbe()
 				probeSeq++
 				probePending = 0
 				probeEmergency = true
 				probeTryRelayAfter = false
-				var pctx context.Context
-				pctx, activeProbeCancel = context.WithCancel(ctx)
+				pctx := newProbeContext()
 				if c.directDialFn != nil {
 					launchProbe(probeSeq, pctx, c.directDialFn, false, true, nil, degradedCur, opts)
 				}
@@ -461,15 +463,13 @@ func (c *Client) sessionMonitorLoop(
 		}
 
 		opts := makeSwitchOpts(now, emergency)
-		cancelActiveProbe()
 		probeSeq++
 		probePending = 0
 		probeEmergency = false
 		probeTryRelayAfter = false
 		probeSnap = curSnap
 		probeOpts = opts
-		var pctx context.Context
-		pctx, activeProbeCancel = context.WithCancel(ctx)
+		pctx := newProbeContext()
 
 		switch curStatus {
 		case StatusDirectWAN:
