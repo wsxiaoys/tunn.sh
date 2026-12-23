@@ -7,9 +7,12 @@ import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/presentation/agent_widgets.dart';
 import 'package:tunn_app/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
+import 'package:tunn_app/features/room/presentation/widgets/invite_sheet.dart';
 
 /// Callback to open a node's terminal, optionally jumping straight to a
 /// specific muxer tab (e.g. from a cross-node agent row).
@@ -42,6 +45,8 @@ class RoomPage extends StatefulWidget {
     this.activeWebTabCount = 0,
     this.onOpenWebHub,
     this.onOpenNodeWeb,
+    this.managementController,
+    this.onAddComputer,
     this.clock = DateTime.now,
     super.key,
   });
@@ -87,6 +92,14 @@ class RoomPage extends StatefulWidget {
   /// Disconnects from the room, returning to the pre-connection onboarding
   /// screen. The shell tears down live sessions and browser tabs first.
   final VoidCallback onDisconnect;
+
+  /// Optional room management controller for active invite banners and
+  /// in-app computer/device enrollment sheets.
+  final RoomManagementController? managementController;
+
+  /// Optional override for the "Add a computer" / "+ Add" action. When null
+  /// and [managementController] is set, opens [AddComputerSheet] directly.
+  final VoidCallback? onAddComputer;
 
   /// Injectable clock for deterministic relative time formatting in tests.
   final DateTime Function() clock;
@@ -221,8 +234,34 @@ class _RoomPageState extends State<RoomPage> {
     }
   }
 
+  void _openAddComputer() {
+    final override = widget.onAddComputer;
+    if (override != null) {
+      override();
+      return;
+    }
+    final mgmt = widget.managementController;
+    if (mgmt == null) return;
+    unawaited(showAddComputerSheet(context, controller: mgmt));
+  }
+
+  void _openActiveInvite(ActiveInvite invite) {
+    final mgmt = widget.managementController;
+    if (mgmt == null) return;
+    switch (invite.kind) {
+      case InviteKind.node:
+        unawaited(showAddComputerSheet(context, controller: mgmt));
+      case InviteKind.device:
+        unawaited(showAddDeviceSheet(context, controller: mgmt));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final mgmt = widget.managementController;
+    final listenable = mgmt == null
+        ? widget.controller
+        : Listenable.merge([widget.controller, mgmt]);
     return Scaffold(
       appBar: AppBar(
         title: const Text('Room'),
@@ -244,7 +283,7 @@ class _RoomPageState extends State<RoomPage> {
         palette: widget.palette,
         child: SafeArea(
           child: ListenableBuilder(
-            listenable: widget.controller,
+            listenable: listenable,
             builder: (context, _) => _buildBody(context),
           ),
         ),
@@ -320,6 +359,9 @@ class _RoomPageState extends State<RoomPage> {
         if (!_closedKeys.contains(_agentKey(entry.node, entry.agent))) entry,
     ];
     final now = widget.clock();
+    final activeInvite = widget.managementController?.activeInvite;
+    final canAddComputer =
+        widget.managementController != null || widget.onAddComputer != null;
     return RefreshIndicator(
       color: colorScheme.primary,
       onRefresh: widget.controller.pullRefresh,
@@ -332,11 +374,35 @@ class _RoomPageState extends State<RoomPage> {
         ),
         children: [
           _RoomHeader(room: room, onTap: widget.onOpenRoomInfo),
+          if (activeInvite != null) ...[
+            const SizedBox(height: TunnSpace.md),
+            _ActiveInviteBanner(
+              invite: activeInvite,
+              onTap: () => _openActiveInvite(activeInvite),
+            ),
+          ],
           const SizedBox(height: TunnSpace.xl),
-          const TunnSectionLabel('Nodes'),
+          if (canAddComputer)
+            TunnSectionHeader(
+              label: const TunnSectionLabel('Nodes'),
+              action: TextButton.icon(
+                key: const ValueKey('room-add-node-button'),
+                onPressed: _openAddComputer,
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: TunnSpace.sm),
+                  minimumSize: const Size(0, 24),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  visualDensity: VisualDensity.compact,
+                ),
+                icon: const Icon(Icons.add_rounded, size: 16),
+                label: const Text('Add'),
+              ),
+            )
+          else
+            const TunnSectionLabel('Nodes'),
           const SizedBox(height: TunnSpace.md),
           if (room.nodes.isEmpty)
-            const _EmptyNodes()
+            _EmptyNodes(onAddComputer: canAddComputer ? _openAddComputer : null)
           else
             for (final node in room.nodes) ...[
               _nodeCard(node),
@@ -597,21 +663,137 @@ class _NodeStatusIndicator extends StatelessWidget {
   }
 }
 
-class _EmptyNodes extends StatelessWidget {
-  const _EmptyNodes();
+class _ActiveInviteBanner extends StatelessWidget {
+  const _ActiveInviteBanner({
+    required this.invite,
+    required this.onTap,
+  });
+
+  final ActiveInvite invite;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final claim = invite.pendingClaim;
+    final needsApproval = claim != null;
+    final title = needsApproval
+        ? 'Approval needed: ${claim.suggestedName} · Tap to review'
+        : 'Invite ${invite.code} active · Tap to open';
     return Card(
+      key: const ValueKey('room-active-invite-banner'),
+      elevation: 0,
+      color: needsApproval
+          ? scheme.primary.withValues(alpha: 0.14)
+          : scheme.surfaceContainerHighest,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(TunnRadius.control),
+        side: BorderSide(
+          color: needsApproval
+              ? scheme.primary.withValues(alpha: 0.45)
+              : scheme.onSurface.withValues(alpha: 0.10),
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: TunnSpace.md,
+            vertical: TunnSpace.md,
+          ),
+          child: Row(
+            children: [
+              if (needsApproval)
+                Icon(
+                  Icons.verified_user_outlined,
+                  size: 18,
+                  color: scheme.primary,
+                )
+              else
+                const SizedBox.square(
+                  dimension: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              const SizedBox(width: TunnSpace.md),
+              Expanded(
+                child: Text(
+                  title,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: needsApproval ? scheme.primary : scheme.onSurface,
+                  ),
+                ),
+              ),
+              const SizedBox(width: TunnSpace.xs),
+              Icon(
+                Icons.chevron_right_rounded,
+                color: needsApproval ? scheme.primary : scheme.onSurfaceVariant,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _EmptyNodes extends StatelessWidget {
+  const _EmptyNodes({this.onAddComputer});
+
+  final VoidCallback? onAddComputer;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final addComputer = onAddComputer;
+    if (addComputer == null) {
+      return Card(
+        elevation: 0,
+        color: theme.colorScheme.surfaceContainerHighest,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Text(
+            'No nodes yet. On the machine you want to reach, run '
+            '`ssh tunn.sh connect | sh`.',
+            style: theme.textTheme.bodyMedium?.copyWith(height: 1.35),
+          ),
+        ),
+      );
+    }
+    return Card(
+      key: const ValueKey('room-empty-nodes-card'),
       elevation: 0,
       color: theme.colorScheme.surfaceContainerHighest,
       child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Text(
-          'No nodes yet. On the machine you want to reach, run '
-          '`ssh tunn.sh connect | sh`.',
-          style: theme.textTheme.bodyMedium?.copyWith(height: 1.35),
+        padding: const EdgeInsets.all(TunnSpace.lg),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'No computers yet',
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: TunnSpace.xs),
+            Text(
+              'Generate a one-time command to connect a workstation or server '
+              'to this room.',
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+                height: 1.35,
+              ),
+            ),
+            const SizedBox(height: TunnSpace.md),
+            FilledButton.icon(
+              key: const ValueKey('room-empty-add-computer'),
+              onPressed: addComputer,
+              icon: const Icon(Icons.add_rounded, size: 18),
+              label: const Text('Add a computer'),
+            ),
+          ],
         ),
       ),
     );

@@ -16,10 +16,12 @@ import 'package:tunn_app/features/room/presentation/debug_log_page.dart';
 import 'package:tunn_app/features/room/presentation/dial_recorder_page.dart';
 import 'package:tunn_app/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
 import 'package:tunn_app/features/room/presentation/widgets/debug_log_card.dart';
 import 'package:tunn_app/features/room/presentation/widgets/netcheck_card.dart';
 import 'package:tunn_app/features/room/presentation/widgets/node_ping_card.dart';
 import 'package:tunn_app/features/room/presentation/widgets/relay_host_key_card.dart';
+import 'package:tunn_app/features/room/presentation/widgets/room_members_view.dart';
 
 /// The relay's SSH username for the ping, matching the one the room refresh
 /// and terminal opens use so the ping rides the same pooled relay connection.
@@ -49,6 +51,8 @@ class RoomInfoPage extends StatefulWidget {
     this.debugLogStore,
     this.dialProbe,
     this.onSubmitDialRecorderFeedback,
+    this.managementController,
+    this.onRoomClosed,
     this.relayHostKey = '',
     this.maxConcurrentPings = defaultMaxConcurrentPings,
     super.key,
@@ -74,6 +78,13 @@ class RoomInfoPage extends StatefulWidget {
   /// Optional feedback submitter used by the Dial recorder mode.
   final DialRecorderFeedbackSubmitter? onSubmitDialRecorderFeedback;
 
+  /// Optional room management controller. When provided, Room info exposes
+  /// a top SegmentedButton switching between Members and Diagnostics.
+  final RoomManagementController? managementController;
+
+  /// Invoked when the user closes the room from the Members tab.
+  final VoidCallback? onRoomClosed;
+
   /// The relay's pinned `authorized_keys` line, or `""` to accept any —
   /// matching the trust every other embedded-engine call makes.
   final String relayHostKey;
@@ -85,7 +96,11 @@ class RoomInfoPage extends StatefulWidget {
   State<RoomInfoPage> createState() => _RoomInfoPageState();
 }
 
+enum _RoomInfoTab { members, diagnostics }
+
 class _RoomInfoPageState extends State<RoomInfoPage> {
+  _RoomInfoTab _tab = _RoomInfoTab.members;
+
   // Netcheck.
   int _netcheckGeneration = 0;
   bool _netcheckLoading = false;
@@ -252,6 +267,7 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
 
   @override
   Widget build(BuildContext context) {
+    final mgmt = widget.managementController;
     return Scaffold(
       appBar: AppBar(title: const Text('Room info')),
       body: TunnBackdrop(
@@ -261,6 +277,7 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
             listenable: _controller,
             builder: (context, _) {
               final pinnedHostKey = _controller.relay.hostKey.trim();
+              final showMembers = mgmt != null && _tab == _RoomInfoTab.members;
               return SingleChildScrollView(
                 padding: const EdgeInsets.fromLTRB(
                   TunnSpace.lg,
@@ -271,51 +288,84 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const TunnSectionLabel('Local network'),
-                    const SizedBox(height: TunnSpace.md),
-                    NetcheckCard(
-                      palette: widget.palette,
-                      loading: _netcheckLoading,
-                      result: _netcheck,
-                      error: _netcheckError,
-                      onReload: () => unawaited(_runNetcheck()),
-                    ),
-                    if (pinnedHostKey.isNotEmpty) ...[
-                      const SizedBox(height: TunnSpace.sm),
-                      RelayHostKeyCard(
-                        endpoint: _controller.relay.endpoint,
-                        fingerprint: formatSshHostKeyFingerprint(pinnedHostKey),
-                        onReset: () => unawaited(
-                          confirmResetRelayHostKey(context, _controller),
+                    if (mgmt != null) ...[
+                      SegmentedButton<_RoomInfoTab>(
+                        key: const ValueKey('room-info-tabs'),
+                        segments: const <ButtonSegment<_RoomInfoTab>>[
+                          ButtonSegment<_RoomInfoTab>(
+                            value: _RoomInfoTab.members,
+                            icon: Icon(Icons.groups_rounded, size: 18),
+                            label: Text('Members'),
+                          ),
+                          ButtonSegment<_RoomInfoTab>(
+                            value: _RoomInfoTab.diagnostics,
+                            icon: Icon(Icons.network_check_rounded, size: 18),
+                            label: Text('Diagnostics'),
+                          ),
+                        ],
+                        selected: <_RoomInfoTab>{_tab},
+                        onSelectionChanged: (selection) =>
+                            setState(() => _tab = selection.first),
+                      ),
+                      const SizedBox(height: TunnSpace.xl),
+                    ],
+                    if (showMembers)
+                      RoomMembersView(
+                        controller: mgmt,
+                        roomId: _controller.room?.room,
+                        onRoomClosed: widget.onRoomClosed,
+                      )
+                    else ...[
+                      const TunnSectionLabel('Local network'),
+                      const SizedBox(height: TunnSpace.md),
+                      NetcheckCard(
+                        palette: widget.palette,
+                        loading: _netcheckLoading,
+                        result: _netcheck,
+                        error: _netcheckError,
+                        onReload: () => unawaited(_runNetcheck()),
+                      ),
+                      if (pinnedHostKey.isNotEmpty) ...[
+                        const SizedBox(height: TunnSpace.sm),
+                        RelayHostKeyCard(
+                          endpoint: _controller.relay.endpoint,
+                          fingerprint: formatSshHostKeyFingerprint(
+                            pinnedHostKey,
+                          ),
+                          onReset: () => unawaited(
+                            confirmResetRelayHostKey(context, _controller),
+                          ),
                         ),
+                      ],
+                      const SizedBox(height: TunnSpace.xl),
+                      const TunnSectionLabel('Nodes'),
+                      const SizedBox(height: TunnSpace.md),
+                      if (_pings.isEmpty)
+                        const EmptyOnlineNodesCard()
+                      else
+                        for (final ping in _pings) ...[
+                          NodePingCard(
+                            key: ValueKey('room-info-node-${ping.node.name}'),
+                            palette: widget.palette,
+                            ping: ping,
+                            onPing: () => _ping(ping),
+                            onToggle: () => _setState(
+                              () => ping.expanded = !ping.expanded,
+                            ),
+                          ),
+                          const SizedBox(height: TunnSpace.sm),
+                        ],
+                      const SizedBox(height: TunnSpace.xl),
+                      const TunnSectionLabel('Debug log'),
+                      const SizedBox(height: TunnSpace.md),
+                      DebugLogCard(
+                        store: _debugLogStore,
+                        palette: widget.palette,
+                        onViewLogs: () => unawaited(_openDebugLogs()),
+                        onOpenDialRecorder: () =>
+                            unawaited(_openDialRecorder()),
                       ),
                     ],
-                    const SizedBox(height: TunnSpace.xl),
-                    const TunnSectionLabel('Nodes'),
-                    const SizedBox(height: TunnSpace.md),
-                    if (_pings.isEmpty)
-                      const EmptyOnlineNodesCard()
-                    else
-                      for (final ping in _pings) ...[
-                        NodePingCard(
-                          key: ValueKey('room-info-node-${ping.node.name}'),
-                          palette: widget.palette,
-                          ping: ping,
-                          onPing: () => _ping(ping),
-                          onToggle: () =>
-                              _setState(() => ping.expanded = !ping.expanded),
-                        ),
-                        const SizedBox(height: TunnSpace.sm),
-                      ],
-                    const SizedBox(height: TunnSpace.xl),
-                    const TunnSectionLabel('Debug log'),
-                    const SizedBox(height: TunnSpace.md),
-                    DebugLogCard(
-                      store: _debugLogStore,
-                      palette: widget.palette,
-                      onViewLogs: () => unawaited(_openDebugLogs()),
-                      onOpenDialRecorder: () => unawaited(_openDialRecorder()),
-                    ),
                   ],
                 ),
               );

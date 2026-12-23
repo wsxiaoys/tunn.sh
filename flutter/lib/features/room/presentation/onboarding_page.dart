@@ -42,6 +42,7 @@ class OnboardingPage extends StatefulWidget {
     required this.controller,
     required this.palette,
     this.onOpenDemo,
+    this.onCreateRoom,
     this.scanQr,
     super.key,
   });
@@ -54,6 +55,10 @@ class OnboardingPage extends StatefulWidget {
   /// files tree so the client can be exercised with no room, key or node.
   final VoidCallback? onOpenDemo;
 
+  /// Creates a new room directly from this device's key without needing a
+  /// desktop TUI. When null, the page stays in the pairing-only layout.
+  final Future<void> Function()? onCreateRoom;
+
   /// Scans a pairing QR code. Null uses [defaultPairingQrScanner]; with no
   /// scanner on this platform, "Scan QR code" is hidden and "Paste pairing
   /// link" is the primary action.
@@ -64,7 +69,30 @@ class OnboardingPage extends StatefulWidget {
 }
 
 class _OnboardingPageState extends State<OnboardingPage> {
+  bool _joiningExisting = false;
+  bool _creatingRoom = false;
+  String? _createError;
+
   PairingQrScanner? get _scanner => widget.scanQr ?? defaultPairingQrScanner();
+
+  Future<void> _createRoom() async {
+    final handler = widget.onCreateRoom;
+    if (handler == null || _creatingRoom) return;
+    setState(() {
+      _creatingRoom = true;
+      _createError = null;
+    });
+    try {
+      await handler();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _createError = '$error');
+    } finally {
+      if (mounted) {
+        setState(() => _creatingRoom = false);
+      }
+    }
+  }
 
   Future<void> _scan() async {
     final scanner = _scanner;
@@ -94,7 +122,11 @@ class _OnboardingPageState extends State<OnboardingPage> {
     final controller = widget.controller;
     final pairing = controller.pairingPhase != PairingPhase.idle;
     final connecting = controller.status == RoomStatus.connecting;
+    final supportsCreate = widget.onCreateRoom != null;
+    final showChooseMode =
+        supportsCreate && !_joiningExisting && !pairing && !connecting;
     final errors = [
+      ?_createError,
       ?controller.pairingError,
       ?controller.errorMessage,
     ];
@@ -121,11 +153,11 @@ class _OnboardingPageState extends State<OnboardingPage> {
         // The refresh glyph sits ~12pt inside its 48pt button, so this puts
         // its right edge on the same 20pt gutter as the panels.
         actionsPadding: const EdgeInsets.only(right: _gutter - 12),
-        title: const Text('Join your room'),
+        title: Text(showChooseMode ? 'Get started' : 'Join your room'),
         actions: [
           IconButton(
             tooltip: 'New key',
-            onPressed: pairing ? null : _confirmRegenerate,
+            onPressed: pairing || _creatingRoom ? null : _confirmRegenerate,
             icon: const Icon(Icons.refresh_rounded),
           ),
         ],
@@ -154,16 +186,56 @@ class _OnboardingPageState extends State<OnboardingPage> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         const Spacer(flex: 2),
-                        const _Header(),
-                        const SizedBox(height: TunnSpace.xxl),
-                        _PairingPanel(
-                          errors: errors,
-                          actions: actions,
-                          showHostKeyReset: controller.isHostKeyMismatch,
-                          onResetHostKey: () => unawaited(
-                            confirmResetRelayHostKey(context, controller),
+                        if (showChooseMode) ...[
+                          const _Header(
+                            title: 'Connect your machines',
+                            subtitle:
+                                'Create a new room on this device, or join\n'
+                                'one you already have.',
                           ),
-                        ),
+                          const SizedBox(height: TunnSpace.xxl),
+                          _CreateOrJoinPanel(
+                            creating: _creatingRoom,
+                            errors: errors,
+                            showHostKeyReset: controller.isHostKeyMismatch,
+                            onCreateRoom: () => unawaited(_createRoom()),
+                            onJoinExisting: () => setState(() {
+                              _createError = null;
+                              _joiningExisting = true;
+                            }),
+                            onResetHostKey: () => unawaited(
+                              confirmResetRelayHostKey(context, controller),
+                            ),
+                          ),
+                        ] else ...[
+                          const _Header(),
+                          const SizedBox(height: TunnSpace.xxl),
+                          _PairingPanel(
+                            errors: errors,
+                            actions: actions,
+                            showHostKeyReset: controller.isHostKeyMismatch,
+                            onResetHostKey: () => unawaited(
+                              confirmResetRelayHostKey(context, controller),
+                            ),
+                          ),
+                          if (supportsCreate && !pairing && !connecting) ...[
+                            const SizedBox(height: TunnSpace.sm),
+                            Align(
+                              child: TextButton.icon(
+                                key: const ValueKey(
+                                  'onboarding-back-to-choose',
+                                ),
+                                onPressed: () =>
+                                    setState(() => _joiningExisting = false),
+                                icon: const Icon(
+                                  Icons.arrow_back_rounded,
+                                  size: 18,
+                                ),
+                                label: const Text('Back to room options'),
+                              ),
+                            ),
+                          ],
+                        ],
                         if (showDemo) ...[
                           const SizedBox(height: TunnSpace.md),
                           _DemoEntry(onOpenDemo: widget.onOpenDemo!),
@@ -229,7 +301,14 @@ ButtonStyle _secondaryStyle(BuildContext context) => OutlinedButton.styleFrom(
 /// The brand mark over the title and the one-line promise under it, centred
 /// over the panel.
 class _Header extends StatelessWidget {
-  const _Header();
+  const _Header({
+    this.title = 'Pair with your room',
+    this.subtitle =
+        'Reach the machines in your tunn.sh room\nfrom this phone.',
+  });
+
+  final String title;
+  final String subtitle;
 
   @override
   Widget build(BuildContext context) {
@@ -251,7 +330,7 @@ class _Header extends StatelessWidget {
         ),
         const SizedBox(height: TunnSpace.xl),
         Text(
-          'Pair with your room',
+          title,
           textAlign: TextAlign.center,
           style: theme.textTheme.headlineMedium?.copyWith(
             fontWeight: FontWeight.w700,
@@ -259,13 +338,86 @@ class _Header extends StatelessWidget {
         ),
         const SizedBox(height: TunnSpace.sm),
         Text(
-          'Reach the machines in your tunn.sh room\nfrom this phone.',
+          subtitle,
           textAlign: TextAlign.center,
           style: theme.textTheme.bodyMedium?.copyWith(
             color: colorScheme.onSurfaceVariant,
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Two-path onboarding panel: start a brand-new room directly with this
+/// device's key, or switch to pairing with an existing room.
+class _CreateOrJoinPanel extends StatelessWidget {
+  const _CreateOrJoinPanel({
+    required this.creating,
+    required this.errors,
+    required this.showHostKeyReset,
+    required this.onCreateRoom,
+    required this.onJoinExisting,
+    required this.onResetHostKey,
+  });
+
+  final bool creating;
+  final List<String> errors;
+  final bool showHostKeyReset;
+  final VoidCallback onCreateRoom;
+  final VoidCallback onJoinExisting;
+  final VoidCallback onResetHostKey;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Card(
+      key: const ValueKey('onboarding-choose-panel'),
+      child: Padding(
+        padding: const EdgeInsets.all(_panelPadding),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            FilledButton.icon(
+              key: const ValueKey('onboarding-create-room'),
+              onPressed: creating ? null : onCreateRoom,
+              icon: creating
+                  ? const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.add_circle_outline_rounded),
+              label: Text(creating ? 'Creating room…' : 'Create a room'),
+            ),
+            const SizedBox(height: TunnSpace.sm),
+            OutlinedButton.icon(
+              key: const ValueKey('onboarding-join-existing'),
+              style: _secondaryStyle(context),
+              onPressed: creating ? null : onJoinExisting,
+              icon: const Icon(Icons.qr_code_rounded),
+              label: const Text('Join an existing room'),
+            ),
+            const SizedBox(height: TunnSpace.md),
+            Text(
+              'Creates a private room using this device’s key. You can add '
+              'computers right after.',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+                height: 1.35,
+              ),
+            ),
+            for (final error in errors) ...[
+              const SizedBox(height: TunnSpace.md),
+              _ErrorBanner(message: error),
+            ],
+            if (showHostKeyReset) ...[
+              const SizedBox(height: TunnSpace.md),
+              RelayHostKeyMismatchNotice(onResetHostKey: onResetHostKey),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }
