@@ -80,10 +80,10 @@ ready or merge until Step 6 passes clean.
 
 **Open the PR as a draft and keep it draft until review has passed.** Every PR
 stays `--draft` while the review gate runs; flip it ready with `gh pr ready <n>`
-once the review verdict is clean (or immediately for trivial edits where review
-is skipped), before reporting the PR to the user. Never mark a draft ready just
-to signal "implementation done" — the flip to ready is the signal that review is
-finished.
+once the review verdict is clean (or immediately when review is skipped — e.g.
+trivial edits or mock UI PRs), before reporting the PR to the user. Never mark a
+draft ready just to signal "implementation done" — the flip to ready is the
+signal that review is finished.
 
 ### Nothing unpublished
 
@@ -162,7 +162,9 @@ inline for small tweaks), rebase onto `master` again if it has moved, re-run
 tests, refresh the PR (and before/after screenshots if visuals changed), and run
 another independent review pass. Repeat until the review comes back clean with
 no blocking findings — never report the PR ready or merge with unresolved review
-issues. Skip only for trivial doc or one-line edits.
+issues. Skip for trivial doc/one-line edits and mock UI PRs (for mock UI PRs,
+still attach before/after screenshots, then flip ready right away without
+running the review subagent).
 
 **Review references** — check [`references/paired-paths.md`](references/paired-paths.md) when touching one side of a paired path, and [`references/flutter.md`](references/flutter.md) when touching `flutter/`.
 
