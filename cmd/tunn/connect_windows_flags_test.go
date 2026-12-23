@@ -21,9 +21,7 @@ func TestConnectPersistFlags(t *testing.T) {
 		chooseSetup = origChooseSetup
 	})
 
-	t.Setenv("TUNN_DATA", t.TempDir())
-	t.Setenv("TUNN_STATE", t.TempDir())
-	t.Setenv("TUNN_CACHE", t.TempDir())
+	statusEnv(t)
 
 	t.Run("system and session mutually exclusive", func(t *testing.T) {
 		connectGOOS = "windows"
