@@ -325,6 +325,7 @@ class IpadWorkspaceMockController extends ChangeNotifier {
   IpadInspectorTab _inspectorTab = IpadInspectorTab.files;
   int _selectedFileIndex = 0;
   bool _composeBarOpen = false;
+  bool _softKeyboardOpen = false;
   bool _quickSwitcherOpen = false;
   String _quickSwitcherQuery = '';
   AppPalette _palette = AppPalette.tunn;
@@ -347,6 +348,7 @@ class IpadWorkspaceMockController extends ChangeNotifier {
   IpadInspectorTab get inspectorTab => _inspectorTab;
   int get selectedFileIndex => _selectedFileIndex;
   bool get composeBarOpen => _composeBarOpen;
+  bool get softKeyboardOpen => _softKeyboardOpen;
   bool get quickSwitcherOpen => _quickSwitcherOpen;
   String get quickSwitcherQuery => _quickSwitcherQuery;
   AppPalette get palette => _palette;
@@ -676,6 +678,20 @@ class IpadWorkspaceMockController extends ChangeNotifier {
 
   void toggleComposeBar() {
     _composeBarOpen = !_composeBarOpen;
+    if (_composeBarOpen) {
+      _softKeyboardOpen = true;
+    }
+    notifyListeners();
+  }
+
+  void toggleSoftKeyboard() {
+    _softKeyboardOpen = !_softKeyboardOpen;
+    notifyListeners();
+  }
+
+  void setSoftKeyboardOpen(bool open) {
+    if (_softKeyboardOpen == open) return;
+    _softKeyboardOpen = open;
     notifyListeners();
   }
 

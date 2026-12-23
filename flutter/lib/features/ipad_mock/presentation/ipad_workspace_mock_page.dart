@@ -5,6 +5,7 @@ import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/features/ipad_mock/domain/ipad_mock_models.dart';
 import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_inbox_view.dart';
 import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_inspector_pane.dart';
+import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_mock_soft_keyboard.dart';
 import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_quick_switcher.dart';
 import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_sidebar.dart';
 import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_terminal_canvas.dart';
@@ -134,108 +135,133 @@ class _IpadWorkspaceMockPageState extends State<IpadWorkspaceMockPage> {
                       _controller.brightness,
                     ),
                     body: SafeArea(
-                      child: Stack(
+                      child: Column(
                         children: <Widget>[
-                          // Base horizontal workspace layout
-                          Row(
-                            children: <Widget>[
-                              if (isWide)
-                                _buildWideSidebar()
-                              else
-                                IpadSlimRail(
-                                  key: const Key('ipad_slim_rail'),
-                                  controller: _controller,
-                                  onExpand: () =>
-                                      _controller.setPortraitDrawerOpen(true),
+                          Expanded(
+                            child: Stack(
+                              children: <Widget>[
+                                // Base horizontal workspace layout
+                                Row(
+                                  children: <Widget>[
+                                    if (isWide)
+                                      _buildWideSidebar()
+                                    else
+                                      IpadSlimRail(
+                                        key: const Key('ipad_slim_rail'),
+                                        controller: _controller,
+                                        onExpand: () => _controller
+                                            .setPortraitDrawerOpen(true),
+                                      ),
+
+                                    // Main workspace pane (Terminal or Inbox)
+                                    Expanded(
+                                      child:
+                                          _controller.destination ==
+                                              IpadMainDestination.inbox
+                                          ? IpadInboxView(
+                                              controller: _controller,
+                                            )
+                                          : Column(
+                                              children: <Widget>[
+                                                IpadWorkspaceHeader(
+                                                  controller: _controller,
+                                                ),
+                                                Expanded(
+                                                  child: IpadTerminalCanvas(
+                                                    controller: _controller,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                    ),
+
+                                    // Inline split right inspector on wide viewports
+                                    if (showInspector && canInlineInspector)
+                                      IpadInspectorPane(
+                                        controller: _controller,
+                                      ),
+                                  ],
                                 ),
 
-                              // Main workspace pane (Terminal or Inbox)
-                              Expanded(
-                                child:
-                                    _controller.destination ==
-                                        IpadMainDestination.inbox
-                                    ? IpadInboxView(controller: _controller)
-                                    : Column(
-                                        children: <Widget>[
-                                          IpadWorkspaceHeader(
-                                            controller: _controller,
+                                // Portrait slide-over expanded sidebar overlay
+                                if (!isWide && _controller.portraitDrawerOpen)
+                                  Positioned.fill(
+                                    child: Stack(
+                                      children: <Widget>[
+                                        GestureDetector(
+                                          key: const Key(
+                                            'portrait_drawer_scrim',
                                           ),
-                                          Expanded(
-                                            child: IpadTerminalCanvas(
-                                              controller: _controller,
+                                          onTap: () => _controller
+                                              .setPortraitDrawerOpen(false),
+                                          child: ColoredBox(
+                                            color: Colors.black.withValues(
+                                              alpha: 0.45,
                                             ),
+                                            child: const SizedBox.expand(),
                                           ),
-                                        ],
-                                      ),
-                              ),
+                                        ),
+                                        Align(
+                                          alignment: Alignment.centerLeft,
+                                          child: IpadExpandedSidebar(
+                                            key: const Key(
+                                              'portrait_expanded_sidebar',
+                                            ),
+                                            controller: _controller,
+                                            isOverlay: true,
+                                            onCollapse: () => _controller
+                                                .setPortraitDrawerOpen(false),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
 
-                              // Inline split right inspector on wide viewports
-                              if (showInspector && canInlineInspector)
-                                IpadInspectorPane(controller: _controller),
-                            ],
+                                // Overlay right inspector on narrower viewports (< 1100pt)
+                                if (showInspector && !canInlineInspector)
+                                  Positioned.fill(
+                                    child: Stack(
+                                      children: <Widget>[
+                                        GestureDetector(
+                                          key: const Key(
+                                            'inspector_overlay_scrim',
+                                          ),
+                                          onTap: _controller.closeInspector,
+                                          child: ColoredBox(
+                                            color: Colors.black.withValues(
+                                              alpha: 0.4,
+                                            ),
+                                            child: const SizedBox.expand(),
+                                          ),
+                                        ),
+                                        Align(
+                                          alignment: Alignment.centerRight,
+                                          child: IpadInspectorPane(
+                                            controller: _controller,
+                                            isOverlay: true,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+
+                                // Floating Quick Switcher (⌘K)
+                                if (_controller.quickSwitcherOpen)
+                                  IpadQuickSwitcherOverlay(
+                                    controller: _controller,
+                                  ),
+                              ],
+                            ),
                           ),
 
-                          // Portrait slide-over expanded sidebar overlay
-                          if (!isWide && _controller.portraitDrawerOpen)
-                            Positioned.fill(
-                              child: Stack(
-                                children: <Widget>[
-                                  GestureDetector(
-                                    key: const Key('portrait_drawer_scrim'),
-                                    onTap: () => _controller
-                                        .setPortraitDrawerOpen(false),
-                                    child: ColoredBox(
-                                      color: Colors.black.withValues(
-                                        alpha: 0.45,
-                                      ),
-                                      child: const SizedBox.expand(),
-                                    ),
-                                  ),
-                                  Align(
-                                    alignment: Alignment.centerLeft,
-                                    child: IpadExpandedSidebar(
-                                      key: const Key(
-                                        'portrait_expanded_sidebar',
-                                      ),
-                                      controller: _controller,
-                                      isOverlay: true,
-                                      onCollapse: () => _controller
-                                          .setPortraitDrawerOpen(false),
-                                    ),
-                                  ),
-                                ],
-                              ),
+                          // Simulated iPadOS full-width soft keyboard
+                          if (_controller.softKeyboardOpen)
+                            IpadMockSoftKeyboard(
+                              palette: _controller.palette,
+                              brightness: _controller.brightness,
+                              onDismiss: () =>
+                                  _controller.setSoftKeyboardOpen(false),
                             ),
-
-                          // Overlay right inspector on narrower viewports (< 1100pt)
-                          if (showInspector && !canInlineInspector)
-                            Positioned.fill(
-                              child: Stack(
-                                children: <Widget>[
-                                  GestureDetector(
-                                    key: const Key('inspector_overlay_scrim'),
-                                    onTap: _controller.closeInspector,
-                                    child: ColoredBox(
-                                      color: Colors.black.withValues(
-                                        alpha: 0.4,
-                                      ),
-                                      child: const SizedBox.expand(),
-                                    ),
-                                  ),
-                                  Align(
-                                    alignment: Alignment.centerRight,
-                                    child: IpadInspectorPane(
-                                      controller: _controller,
-                                      isOverlay: true,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-
-                          // Floating Quick Switcher (⌘K)
-                          if (_controller.quickSwitcherOpen)
-                            IpadQuickSwitcherOverlay(controller: _controller),
                         ],
                       ),
                     ),

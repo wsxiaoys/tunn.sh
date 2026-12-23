@@ -74,11 +74,15 @@ class _IpadTerminalCanvasState extends State<IpadTerminalCanvas> {
               tab: tab,
               palette: palette,
               brightness: brightness,
+              compact:
+                  controller.softKeyboardOpen && controller.composeBarOpen,
               onApprove: () => controller.approveBlockedTab(tab.id),
               onDeny: () => controller.denyBlockedTab(tab.id),
               onReply: () {
                 if (!controller.composeBarOpen) {
                   controller.toggleComposeBar();
+                } else {
+                  controller.setSoftKeyboardOpen(true);
                 }
               },
             ),
@@ -96,6 +100,8 @@ class _IpadTerminalCanvasState extends State<IpadTerminalCanvas> {
           _TerminalAccessoryBar(
             palette: palette,
             brightness: brightness,
+            softKeyboardOpen: controller.softKeyboardOpen,
+            onToggleSoftKeyboard: controller.toggleSoftKeyboard,
             onQuickKey: (keyLabel) {
               if (node.isOnline && tab != null) {
                 controller.sendComposeMessage('[$keyLabel]');
@@ -258,6 +264,7 @@ class _BlockedApprovalBar extends StatelessWidget {
     required this.onApprove,
     required this.onDeny,
     required this.onReply,
+    this.compact = false,
   });
 
   final MockIpadTab tab;
@@ -266,6 +273,7 @@ class _BlockedApprovalBar extends StatelessWidget {
   final VoidCallback onApprove;
   final VoidCallback onDeny;
   final VoidCallback onReply;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -280,8 +288,11 @@ class _BlockedApprovalBar extends StatelessWidget {
 
     return Container(
       key: const Key('blocked_approval_bar'),
-      margin: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-      padding: const EdgeInsets.all(14),
+      margin: EdgeInsets.fromLTRB(16, 0, 16, compact ? 8 : 12),
+      padding: EdgeInsets.symmetric(
+        horizontal: 14,
+        vertical: compact ? 8 : 14,
+      ),
       decoration: BoxDecoration(
         color: elevated,
         borderRadius: BorderRadius.circular(TunnRadius.control),
@@ -370,23 +381,24 @@ class _BlockedApprovalBar extends StatelessWidget {
                   style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
                 ),
               ),
-              TextButton(
-                key: const Key('reply_blocked_button'),
-                onPressed: onReply,
-                style: TextButton.styleFrom(
-                  foregroundColor: muted,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 9,
+              if (!compact)
+                TextButton(
+                  key: const Key('reply_blocked_button'),
+                  onPressed: onReply,
+                  style: TextButton.styleFrom(
+                    foregroundColor: muted,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 9,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  child: const Text(
+                    'Send reply…',
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                  ),
                 ),
-                child: const Text(
-                  'Send reply…',
-                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
-                ),
-              ),
             ],
           );
 
@@ -508,6 +520,8 @@ class _TerminalAccessoryBar extends StatelessWidget {
   const _TerminalAccessoryBar({
     required this.palette,
     required this.brightness,
+    required this.softKeyboardOpen,
+    required this.onToggleSoftKeyboard,
     required this.onQuickKey,
   });
 
@@ -523,6 +537,8 @@ class _TerminalAccessoryBar extends StatelessWidget {
 
   final AppPalette palette;
   final Brightness brightness;
+  final bool softKeyboardOpen;
+  final VoidCallback onToggleSoftKeyboard;
   final ValueChanged<String> onQuickKey;
 
   @override
@@ -532,6 +548,7 @@ class _TerminalAccessoryBar extends StatelessWidget {
     final keyBg = palette.keyBackgroundFor(brightness);
     final keyEdge = palette.keyEdgeFor(brightness);
     final fg = palette.foregroundFor(brightness);
+    final muted = palette.mutedForegroundFor(brightness);
     final subtle = palette.subtleForegroundFor(brightness);
 
     return Container(
@@ -543,7 +560,7 @@ class _TerminalAccessoryBar extends StatelessWidget {
       ),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final showHints = constraints.maxWidth >= 620;
+          final showHints = !softKeyboardOpen && constraints.maxWidth >= 660;
           return Row(
             children: <Widget>[
               Expanded(
@@ -596,6 +613,47 @@ class _TerminalAccessoryBar extends StatelessWidget {
                   ),
                 ),
               ],
+              const SizedBox(width: 8),
+              Tooltip(
+                message: softKeyboardOpen
+                    ? 'Hide Soft Keyboard'
+                    : 'Show Soft Keyboard (Touch Mock)',
+                child: InkWell(
+                  key: const Key('accessory_soft_keyboard_toggle'),
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: onToggleSoftKeyboard,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: softKeyboardOpen
+                          ? palette.accentFor(brightness).withValues(
+                              alpha: 0.14,
+                            )
+                          : keyBg,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
+                        color: softKeyboardOpen
+                            ? palette.accentFor(brightness).withValues(
+                                alpha: 0.4,
+                              )
+                            : keyEdge,
+                      ),
+                    ),
+                    child: Icon(
+                      softKeyboardOpen
+                          ? Icons.keyboard_hide_rounded
+                          : Icons.keyboard_alt_outlined,
+                      size: 15,
+                      color: softKeyboardOpen
+                          ? palette.accentFor(brightness)
+                          : muted,
+                    ),
+                  ),
+                ),
+              ),
             ],
           );
         },

@@ -332,5 +332,56 @@ void main() {
       expect(controller.sidebarMode, IpadSidebarMode.expanded);
       expect(find.byKey(const Key('ipad_expanded_sidebar')), findsOneWidget);
     });
+
+    testWidgets(
+      'soft keyboard with compose bar and compact approval bar in landscape (no overflow)',
+      (tester) async {
+        final controller = await pumpWorkspace(
+          tester,
+          size: const Size(1194, 834),
+        );
+
+        expect(controller.softKeyboardOpen, isFalse);
+        expect(find.byKey(const Key('ipad_mock_soft_keyboard')), findsNothing);
+
+        // Tapping Send reply… opens compose bar + soft keyboard and compacts approval bar.
+        await tester.tap(find.byKey(const Key('reply_blocked_button')));
+        await tester.pumpAndSettle();
+
+        expect(controller.composeBarOpen, isTrue);
+        expect(controller.softKeyboardOpen, isTrue);
+        expect(find.byKey(const Key('ipad_mock_soft_keyboard')), findsOneWidget);
+        expect(find.byKey(const Key('terminal_compose_input')), findsOneWidget);
+        expect(find.byKey(const Key('blocked_approval_bar')), findsOneWidget);
+        expect(find.byKey(const Key('reply_blocked_button')), findsNothing);
+
+        // Dismiss via soft keyboard's bottom-right hide key.
+        await tester.tap(find.byKey(const Key('soft_keyboard_dismiss_key')));
+        await tester.pumpAndSettle();
+
+        expect(controller.softKeyboardOpen, isFalse);
+        expect(find.byKey(const Key('ipad_mock_soft_keyboard')), findsNothing);
+      },
+    );
+
+    testWidgets('soft keyboard in portrait (834x1194) renders without overflow', (
+      tester,
+    ) async {
+      final controller = await pumpWorkspace(
+        tester,
+        size: const Size(834, 1194),
+      );
+
+      await tester.tap(find.byKey(const Key('accessory_soft_keyboard_toggle')));
+      await tester.pumpAndSettle();
+
+      expect(controller.softKeyboardOpen, isTrue);
+      expect(find.byKey(const Key('ipad_mock_soft_keyboard')), findsOneWidget);
+      expect(find.byKey(const Key('ipad_slim_rail')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('accessory_soft_keyboard_toggle')));
+      await tester.pumpAndSettle();
+      expect(controller.softKeyboardOpen, isFalse);
+    });
   });
 }
