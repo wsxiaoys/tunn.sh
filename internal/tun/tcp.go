@@ -31,8 +31,10 @@ func (e *Engine) resolveTarget(dstIP netip.Addr) (target string, ok bool) {
 		}
 		return dom, true
 	}
-	if dom, found := e.realIPs.Lookup(dstIP); found {
-		return dom, true
+	if exit.IsAllowedExitIP(dstIP) {
+		if dom, found := e.realIPs.Lookup(dstIP); found {
+			return dom, true
+		}
 	}
 	return dstIP.String(), true
 }

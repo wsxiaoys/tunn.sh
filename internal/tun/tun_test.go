@@ -1659,8 +1659,9 @@ func TestNoExitRoutesActionExitDirectAndKeepsActionNode(t *testing.T) {
 			t.Parallel()
 			directTCPPort := startLocalTCPEcho(t, "direct-tcp:")
 			directUDPPort := startLocalUDPEcho(t, "direct-udp:")
-			realIP := [4]byte{127, 0, 0, 1}
-			upstreamAddr, upstreamHits := startMockUpstreamDNS(t, realIP)
+			publicIP := [4]byte{93, 184, 216, 34}
+			loopbackIP := netip.MustParseAddr("127.0.0.1")
+			upstreamAddr, upstreamHits := startMockUpstreamDNS(t, publicIP)
 
 			exitDialer, selExit := tc.makeExit()
 			var (
@@ -1708,21 +1709,21 @@ func TestNoExitRoutesActionExitDirectAndKeepsActionNode(t *testing.T) {
 				t.Fatalf("DNS example.com: rcode=%v answers=%d", dnsMsg.RCode, len(dnsMsg.Answers))
 			}
 			gotIP := dnsMsg.Answers[0].Body.(*dnsmessage.AResource).A
-			if gotIP != realIP {
-				t.Fatalf("DNS example.com = %v, want real IP %v", gotIP, realIP)
+			if gotIP != publicIP {
+				t.Fatalf("DNS example.com = %v, want real IP %v", gotIP, publicIP)
 			}
 			if upstreamHits.Load() < 1 {
 				t.Fatal("expected upstream DNS to be queried when no exit is active")
 			}
-			if dom, ok := h.engine.realIPs.Lookup(netip.AddrFrom4(realIP)); !ok || dom != "example.com" {
+			if dom, ok := h.engine.realIPs.Lookup(netip.AddrFrom4(publicIP)); !ok || dom != "example.com" {
 				t.Fatalf("realIPs.Lookup = (%q, %v), want (example.com, true)", dom, ok)
 			}
 
-			// 2. TCP to 127.0.0.1 (mapped in realIPs to example.com -> ActionExit) downgrades to direct via ProtectFD.
+			// 2. TCP to 127.0.0.1 routes direct via ProtectFD.
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			protBeforeTCP := protCalls.Load()
-			tcpConn, err := h.dialTCP(ctx, netip.AddrFrom4(realIP), directTCPPort)
+			tcpConn, err := h.dialTCP(ctx, loopbackIP, directTCPPort)
 			if err != nil {
 				t.Fatalf("dialTCP direct fallback: %v", err)
 			}
@@ -1742,9 +1743,9 @@ func TestNoExitRoutesActionExitDirectAndKeepsActionNode(t *testing.T) {
 				t.Fatal("expected ProtectFD to be invoked for downgraded ActionExit TCP")
 			}
 
-			// 3. UDP to 127.0.0.1 (mapped in realIPs to example.com -> ActionExit) downgrades to direct via ProtectFD.
+			// 3. UDP to 127.0.0.1 routes direct via ProtectFD.
 			protBeforeUDP := protCalls.Load()
-			udpConn, err := h.dialUDP(netip.AddrFrom4(realIP), directUDPPort)
+			udpConn, err := h.dialUDP(loopbackIP, directUDPPort)
 			if err != nil {
 				t.Fatalf("dialUDP direct fallback: %v", err)
 			}
@@ -2120,5 +2121,158 @@ func TestExitTOCTOURaceErrNoExitNodeFallback(t *testing.T) {
 	}
 	if strings.Contains(logBuf.String(), exit.ErrNoExitNode.Error()) {
 		t.Fatalf("expected no noisy ErrNoExitNode log on TOCTOU, got:\n%s", logBuf.String())
+	}
+}
+
+func TestRealIPCacheSkipsAndNeverHijacksNonPublicIPs(t *testing.T) {
+	t.Parallel()
+
+	fakePool, err := newFakeIPPool(DefaultFakeIPPrefix, DefaultDNSAddr, DefaultLocalAddr, DefaultFakeIPPoolSize)
+	if err != nil {
+		t.Fatalf("newFakeIPPool: %v", err)
+	}
+	cache := newRealIPCache(64, time.Minute)
+	dh := &dnsHandler{
+		fakeIPs: fakePool,
+		realIPs: cache,
+	}
+
+	buildAnswer := func(domain string, ip netip.Addr) []byte {
+		t.Helper()
+		name := dnsmessage.MustNewName(domain + ".")
+		qtype := dnsmessage.TypeA
+		if ip.Is6() {
+			qtype = dnsmessage.TypeAAAA
+		}
+		q := dnsmessage.Question{Name: name, Type: qtype, Class: dnsmessage.ClassINET}
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 1, Response: true})
+		if err := b.StartQuestions(); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Question(q); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.StartAnswers(); err != nil {
+			t.Fatal(err)
+		}
+		hdr := dnsmessage.ResourceHeader{Name: name, Type: qtype, Class: dnsmessage.ClassINET, TTL: 60}
+		if ip.Is4() {
+			if err := b.AResource(hdr, dnsmessage.AResource{A: ip.As4()}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := b.AAAAResource(hdr, dnsmessage.AAAAResource{AAAA: ip.As16()}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		raw, err := b.Finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	// 1. recordDirectAnswers must skip non-public, special-purpose, and Fake-IP addresses.
+	denied := []netip.Addr{
+		netip.MustParseAddr("127.0.0.1"),
+		netip.MustParseAddr("10.0.0.1"),
+		netip.MustParseAddr("172.16.0.1"),
+		netip.MustParseAddr("192.168.1.1"),
+		netip.MustParseAddr("169.254.1.1"),
+		netip.MustParseAddr("224.0.0.1"),
+		netip.MustParseAddr("0.0.0.0"),
+		netip.MustParseAddr("100.64.0.1"),
+		netip.MustParseAddr("198.18.0.5"),
+		netip.MustParseAddr("::1"),
+		netip.MustParseAddr("fc00::1"),
+		netip.MustParseAddr("fe80::1"),
+		netip.MustParseAddr("ff02::1"),
+		netip.MustParseAddr("::"),
+	}
+	for _, ip := range denied {
+		dh.recordDirectAnswers("poison.example.com", buildAnswer("poison.example.com", ip))
+		if dom, ok := cache.Lookup(ip); ok {
+			t.Fatalf("recordDirectAnswers cached non-public IP %v -> %q, want skipped", ip, dom)
+		}
+	}
+
+	// Public IPs are still cached.
+	allowed := []netip.Addr{
+		netip.MustParseAddr("93.184.216.34"),
+		netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946"),
+	}
+	for _, ip := range allowed {
+		dh.recordDirectAnswers("public.example.com", buildAnswer("public.example.com", ip))
+		if dom, ok := cache.Lookup(ip); !ok || dom != "public.example.com" {
+			t.Fatalf("recordDirectAnswers(%v) = (%q, %v), want (public.example.com, true)", ip, dom, ok)
+		}
+	}
+
+	// 2. Defense-in-depth: even if realIPs is directly seeded with non-public IPs,
+	// resolveTarget must never rewrite them to a cached domain, and TCP/UDP to
+	// 127.0.0.1 under ModeAll with an active exit must stay ActionDirect.
+	directTCPPort := startLocalTCPEcho(t, "direct-tcp:")
+	directUDPPort := startLocalUDPEcho(t, "direct-udp:")
+	exitMock := &mockExitDialer{udpReplyPref: "exit-udp:"}
+	h := newTestHarness(t, Config{
+		Router:         exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit:           exitMock,
+		UDPIdleTimeout: 2 * time.Second,
+	})
+
+	for _, ip := range []netip.Addr{
+		netip.MustParseAddr("127.0.0.1"),
+		netip.MustParseAddr("192.168.1.10"),
+		netip.MustParseAddr("10.0.0.5"),
+		netip.MustParseAddr("100.64.0.1"),
+		netip.MustParseAddr("::1"),
+	} {
+		h.engine.realIPs.Put(ip, "hijack.example.com")
+		target, ok := h.engine.resolveTarget(ip)
+		if !ok || target != ip.String() {
+			t.Fatalf("resolveTarget(%v) = (%q, %v), want (%q, true)", ip, target, ok, ip.String())
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	tc, err := h.dialTCP(ctx, netip.MustParseAddr("127.0.0.1"), directTCPPort)
+	if err != nil {
+		t.Fatalf("dialTCP(127.0.0.1): %v", err)
+	}
+	_ = tc.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = tc.Write([]byte("lan-tcp"))
+	gotTCP := make([]byte, len("direct-tcp:lan-tcp"))
+	if _, err := io.ReadFull(tc, gotTCP); err != nil {
+		t.Fatalf("read direct TCP: %v", err)
+	}
+	_ = tc.Close()
+	if string(gotTCP) != "direct-tcp:lan-tcp" {
+		t.Fatalf("TCP reply = %q, want direct-tcp:lan-tcp", gotTCP)
+	}
+
+	uc, err := h.dialUDP(netip.MustParseAddr("127.0.0.1"), directUDPPort)
+	if err != nil {
+		t.Fatalf("dialUDP(127.0.0.1): %v", err)
+	}
+	_ = uc.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = uc.Write([]byte("lan-udp"))
+	ubuf := make([]byte, 256)
+	n, err := uc.Read(ubuf)
+	if err != nil {
+		t.Fatalf("read direct UDP: %v", err)
+	}
+	_ = uc.Close()
+	if string(ubuf[:n]) != "direct-udp:lan-udp" {
+		t.Fatalf("UDP reply = %q, want direct-udp:lan-udp", ubuf[:n])
+	}
+
+	exitMock.mu.Lock()
+	tcpTargets := append([]string(nil), exitMock.tcpTargets...)
+	udpTargets := append([]exit.TargetAddr(nil), exitMock.udpTargets...)
+	exitMock.mu.Unlock()
+	if len(tcpTargets) != 0 || len(udpTargets) != 0 {
+		t.Fatalf("exit dialer was unexpectedly invoked for loopback traffic: tcp=%v udp=%v", tcpTargets, udpTargets)
 	}
 }
