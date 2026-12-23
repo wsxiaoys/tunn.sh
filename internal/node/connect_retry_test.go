@@ -18,6 +18,8 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/keepawake"
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/x/link/listener"
 )
@@ -32,6 +34,9 @@ func retryConfig(t *testing.T, log io.Writer, hooks *nodeHooks) Config {
 	}
 	if hooks.ssh443Mode == nil {
 		hooks.ssh443Mode = func() string { return "off" }
+	}
+	if hooks.startKeepAwake == nil {
+		hooks.startKeepAwake = func(context.Context, keepawake.Config) func() { return func() {} }
 	}
 	return Config{
 		Server: "tunn.sh",
@@ -346,5 +351,98 @@ func TestRunRefusesEncryptedIdentity(t *testing.T) {
 	want := (&ssh443.PassphraseProtectedError{Path: keyPath}).Error()
 	if fatal.Msg != want {
 		t.Errorf("FatalError.Msg = %q, want %q", fatal.Msg, want)
+	}
+}
+
+// TestRunKeepAwakeLifecycle verifies that Run loads keep_awake from prefs.json,
+// starts the keep-awake hook with the resolved mode, reflects state changes in
+// daemon.json across connection state writes, and stops it cleanly on exit.
+func TestRunKeepAwakeLifecycle(t *testing.T) {
+	t.Parallel()
+
+	var (
+		gotMode  atomic.Value
+		stopped  atomic.Bool
+		onChange atomic.Value
+	)
+	started := make(chan struct{}, 1)
+	connected := make(chan struct{}, 1)
+
+	cfg := retryConfig(t, &lockedBuf{}, &nodeHooks{
+		initialBackoff: time.Millisecond,
+		startKeepAwake: func(_ context.Context, kcfg keepawake.Config) func() {
+			gotMode.Store(kcfg.Mode)
+			onChange.Store(kcfg.OnChange)
+			kcfg.OnChange(keepawake.StateActive)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			return func() { stopped.Store(true) }
+		},
+		connectOnce: func(ctx context.Context, _ Config, srv *innerServer, _ *listener.Listener, conn *bool, _ bool) error {
+			*conn = true
+			srv.status.connected(liveStatus{Node: "laptop", Room: "room-1", Relay: "tunn.sh", Transport: ":22"})
+			select {
+			case connected <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+
+	// Configure prefs.json with keep_awake = "always".
+	p := prefs.Default()
+	p.KeepAwake = prefs.KeepAwakeAlways
+	if err := prefs.Save(cfg.DataDir, p); err != nil {
+		t.Fatalf("prefs.Save: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg) }()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("keepAwake hook was never started")
+	}
+	if mode, _ := gotMode.Load().(keepawake.Mode); mode != keepawake.ModeAlways {
+		t.Fatalf("keepAwake mode = %q, want %q", mode, keepawake.ModeAlways)
+	}
+
+	select {
+	case <-connected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("connectOnce was never called")
+	}
+
+	// daemon.json must carry the formatted keep_awake value.
+	ls := readStatusFile(t, cfg.StateDir)
+	if ls.KeepAwake != "always" {
+		t.Fatalf("daemon.json keep_awake = %q, want %q", ls.KeepAwake, "always")
+	}
+
+	// Live state change updates daemon.json immediately.
+	fn := onChange.Load().(func(keepawake.State))
+	fn(keepawake.StateUnavailable)
+	eventually(t, 2*time.Second, "daemon.json keep_awake to update to unavailable", func() bool {
+		got, ok := readLiveStatus(cfg.StateDir)
+		return ok && got.KeepAwake == "unavailable"
+	})
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+	if !stopped.Load() {
+		t.Fatal("keepAwake stop func was not called on Run exit")
 	}
 }

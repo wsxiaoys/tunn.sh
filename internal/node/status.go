@@ -29,6 +29,7 @@ type liveStatus struct {
 	DirectPort int       `json:"direct_port,omitempty"`
 	Candidates int       `json:"candidates,omitempty"`
 	Shell      string    `json:"shell,omitempty"`
+	KeepAwake  string    `json:"keep_awake,omitempty"`
 	Since      time.Time `json:"since,omitempty"`
 	LastError  string    `json:"last_error,omitempty"`
 	RetryIn    string    `json:"retry_in,omitempty"`
@@ -47,8 +48,9 @@ func statusFilePath(state string) string { return filepath.Join(state, "daemon.j
 type statusWriter struct {
 	dir string
 
-	mu sync.Mutex
-	st liveStatus
+	mu        sync.Mutex
+	st        liveStatus
+	keepAwake string
 }
 
 func newStatusWriter(dir string) *statusWriter { return &statusWriter{dir: dir} }
@@ -90,9 +92,31 @@ func (w *statusWriter) updateDirect(nat string, port, candidates int) {
 	w.writeLocked()
 }
 
+// updateKeepAwake records the live keep-awake status string and persists it
+// when a connection/reconnection state has already been written. The value is
+// preserved across subsequent connected/reconnecting transitions. Nil-safe.
+func (w *statusWriter) updateKeepAwake(v string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.keepAwake == v && w.st.KeepAwake == v {
+		return
+	}
+	w.keepAwake = v
+	w.st.KeepAwake = v
+	if w.st.State != "" {
+		w.writeLocked()
+	}
+}
+
 func (w *statusWriter) set(ls liveStatus) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if ls.KeepAwake == "" {
+		ls.KeepAwake = w.keepAwake
+	}
 	w.st = ls
 	w.writeLocked()
 }

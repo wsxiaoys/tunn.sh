@@ -169,3 +169,37 @@ func TestStatusWriterRemove(t *testing.T) {
 		t.Fatal("readLiveStatus = ok after remove()")
 	}
 }
+
+func TestStatusWriterUpdateKeepAwake(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	w := newStatusWriter(dir)
+
+	// Setting keep-awake before any connection must not create daemon.json yet,
+	// but must be preserved once connected() writes.
+	w.updateKeepAwake("ac")
+	if _, err := os.Stat(statusFilePath(dir)); !os.IsNotExist(err) {
+		t.Fatalf("updateKeepAwake wrote daemon.json before any connection (stat err = %v)", err)
+	}
+
+	w.connected(liveStatus{Node: "n", Relay: "tunn.sh", Transport: ":22"})
+	if ls := readStatusFile(t, dir); ls.KeepAwake != "ac" {
+		t.Fatalf("connected KeepAwake = %q, want %q", ls.KeepAwake, "ac")
+	}
+
+	// Updating keep-awake while connected writes daemon.json immediately.
+	w.updateKeepAwake("ac (on battery)")
+	if ls := readStatusFile(t, dir); ls.KeepAwake != "ac (on battery)" {
+		t.Fatalf("updated KeepAwake = %q, want %q", ls.KeepAwake, "ac (on battery)")
+	}
+
+	// Transitioning to reconnecting and back to connected preserves keep-awake.
+	w.reconnecting(liveStatus{Relay: "tunn.sh", Transport: ":22", LastError: "lost", RetryIn: "1s"})
+	if ls := readStatusFile(t, dir); ls.KeepAwake != "ac (on battery)" {
+		t.Fatalf("reconnecting KeepAwake = %q, want %q", ls.KeepAwake, "ac (on battery)")
+	}
+	w.connected(liveStatus{Node: "n", Relay: "tunn.sh", Transport: ":22"})
+	if ls := readStatusFile(t, dir); ls.KeepAwake != "ac (on battery)" {
+		t.Fatalf("re-connected KeepAwake = %q, want %q", ls.KeepAwake, "ac (on battery)")
+	}
+}

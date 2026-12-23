@@ -134,6 +134,7 @@ func TestWriteStatusConnected(t *testing.T) {
 		DirectPort: 54321,
 		Candidates: 3,
 		Shell:      "herdr",
+		KeepAwake:  "ac",
 		Since:      &since,
 		Mode:       "launchd",
 		UnitPath:   "/Users/dev/Library/LaunchAgents/sh.tunn.client.plist",
@@ -147,6 +148,7 @@ func TestWriteStatusConnected(t *testing.T) {
 		"relay:   tunn.sh (:22)",
 		"direct:  cone · udp :54321 (3 candidates)",
 		"shell:   herdr",
+		"awake:   ac",
 		"mode:    launchd (/Users/dev/Library/LaunchAgents/sh.tunn.client.plist)",
 	} {
 		if !strings.Contains(got, want) {
@@ -176,6 +178,9 @@ func TestWriteStatusConnectedNoShell(t *testing.T) {
 	}
 	if strings.Contains(got, "shell:") {
 		t.Errorf("empty shell must be omitted:\n%s", got)
+	}
+	if strings.Contains(got, "awake:") {
+		t.Errorf("empty keep_awake must be omitted:\n%s", got)
 	}
 	// No NAT and no direct port: the direct line is omitted.
 	if strings.Contains(got, "direct:") {

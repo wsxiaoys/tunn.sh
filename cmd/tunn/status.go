@@ -116,6 +116,9 @@ func writeStatus(w io.Writer, st node.DaemonStatus) {
 		// not finished connecting): the plain running summary.
 		fmt.Fprintf(w, "tunn node: running (pid %d)\n", st.PID)
 	}
+	if st.KeepAwake != "" {
+		fmt.Fprintf(w, "  awake:   %s\n", st.KeepAwake)
+	}
 	fmt.Fprintf(w, "  mode:    %s\n", modeLine(st))
 	fmt.Fprintf(w, "  log:     %s\n", st.LogPath)
 	fmt.Fprintf(w, "  binary:  %s\n", st.Binary)

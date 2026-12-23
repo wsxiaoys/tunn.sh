@@ -77,6 +77,28 @@ func NormalizeRewrite(rules map[string]bool) map[string]bool {
 	return out
 }
 
+// KeepAwake modes stored in Prefs.KeepAwake (<DataDir>/prefs.json).
+// An empty or unrecognized value defaults to KeepAwakeAC.
+const (
+	KeepAwakeAC     = "ac"     // default: prevent sleep while on AC power
+	KeepAwakeAlways = "always" // prevent idle sleep on AC and battery
+	KeepAwakeOff    = "off"    // disabled
+)
+
+// NormalizeKeepAwake maps a raw keep_awake preference to one of KeepAwakeAC,
+// KeepAwakeAlways, or KeepAwakeOff. Empty or unrecognized values default to
+// KeepAwakeAC.
+func NormalizeKeepAwake(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case KeepAwakeAlways:
+		return KeepAwakeAlways
+	case KeepAwakeOff:
+		return KeepAwakeOff
+	default:
+		return KeepAwakeAC
+	}
+}
+
 // Prefs records what tunn.sh is allowed to manage on this machine and
 // persistent connection preferences.
 type Prefs struct {
@@ -85,6 +107,13 @@ type Prefs struct {
 	AutoUpdate bool     `json:"auto_update"`
 	SSH443     bool     `json:"ssh_443,omitempty"`
 	Web        WebPrefs `json:"web,omitzero"`
+	KeepAwake  string   `json:"keep_awake,omitempty"`
+}
+
+// EffectiveKeepAwake returns the normalized keep-awake mode for p, defaulting
+// to KeepAwakeAC when unset or unrecognized.
+func (p Prefs) EffectiveKeepAwake() string {
+	return NormalizeKeepAwake(p.KeepAwake)
 }
 
 // Default returns the default preferences (setup items enabled, SSH443 false).
