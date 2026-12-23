@@ -102,6 +102,7 @@ func TestExitSimAsymmetricDownlinkLoss(t *testing.T) {
 	opts.minDwell = 200 * time.Millisecond
 	opts.healthInterval = 80 * time.Millisecond
 	sim := newExitSim(t, opts)
+	sim.amp1.enabled.Store(false)
 	sim.amp2.enabled.Store(false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -114,6 +115,7 @@ func TestExitSimAsymmetricDownlinkLoss(t *testing.T) {
 	if st != exit.StatusDirectWAN {
 		t.Fatalf("initial status=%q, want %q", st, exit.StatusDirectWAN)
 	}
+	sim.amp1.enabled.Store(true)
 	if err := sim.echoTCP(ctx, "asym-before"); err != nil {
 		t.Fatalf("echoTCP before: %v", err)
 	}
@@ -160,6 +162,7 @@ func TestExitSimAsymmetricDownlinkLossLowRTT(t *testing.T) {
 	opts.minDwell = 200 * time.Millisecond
 	opts.healthInterval = 80 * time.Millisecond
 	sim := newExitSim(t, opts)
+	sim.amp1.enabled.Store(false)
 	sim.amp2.enabled.Store(false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -169,6 +172,7 @@ func TestExitSimAsymmetricDownlinkLossLowRTT(t *testing.T) {
 	if err != nil || st != exit.StatusDirectWAN {
 		t.Fatalf("Select(exit-a): st=%q err=%v", st, err)
 	}
+	sim.amp1.enabled.Store(true)
 	if err := sim.echoTCP(ctx, "asym-lowrtt-before"); err != nil {
 		t.Fatalf("echoTCP before: %v", err)
 	}
@@ -344,11 +348,15 @@ func TestExitSimMixedServerIntegration(t *testing.T) {
 	})
 	proxyAddr := ln.Addr().String()
 
-	// Select exit-a.
+	// Select exit-a over direct-wan (temporarily disable AMPs so -race CPU
+	// contention cannot race past WanWindow before the direct test steps).
+	sim.amp1.enabled.Store(false)
+	sim.amp2.enabled.Store(false)
 	st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a"})
 	if err != nil || st != exit.StatusDirectWAN {
 		t.Fatalf("Select(exit-a): st=%q err=%v", st, err)
 	}
+	sim.amp1.enabled.Store(true)
 
 	// 1. HTTP CONNECT to public host routes through Exit (not direct).
 	sim.wan.ResetStats()
@@ -421,6 +429,7 @@ func TestExitSimMixedServerIntegration(t *testing.T) {
 		LossRate: 0.05,
 	})
 	stopPump := sim.startTrafficPumper(ctx)
+	defer stopPump()
 	waitUntil(t, 8*time.Second, "switch to AMP-1 for bypass check", func() bool {
 		return sim.client.Status() == exit.StatusPeerRelay
 	})
@@ -443,9 +452,11 @@ func TestExitSimMixedServerIntegration(t *testing.T) {
 	// 9. Live exit node hot-swap (exit-a -> exit-b) through MixedServer without
 	// restarting MixedServer.
 	sim.SetDirectImpairment(sim.exitA, natlab.Impairment{Latency: 10 * time.Millisecond})
+	sim.amp1.enabled.Store(false)
 	if st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-b"}); err != nil || st != exit.StatusDirectWAN {
 		t.Fatalf("Select(exit-b): st=%q err=%v", st, err)
 	}
+	sim.amp1.enabled.Store(true)
 	sim.wan.ResetStats()
 	if err := proxyHTTPConnectEcho(proxyAddr, echoTargetHost+":9000", "after-swap-exit-b"); err != nil {
 		t.Fatalf("HTTP CONNECT after swap to exit-b: %v", err)
