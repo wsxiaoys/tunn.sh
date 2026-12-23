@@ -466,3 +466,23 @@ func TestSpliceResultRoundTrip(t *testing.T) {
 		t.Fatal("ReadResult(bogus) = nil; want error")
 	}
 }
+
+func TestListenerCloseSessionsDropsPeers(t *testing.T) {
+	t.Parallel()
+	l := listen(t, "b")
+	p := NewPool("a")
+	defer p.Close()
+	addr := l.Addr().String()
+	s, err := p.Session(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s.IsClosed() {
+		t.Fatal("session closed on Listener.Close(); expected it to stay up until CloseSessions")
+	}
+	l.CloseSessions()
+	waitFor(t, "peer session closed after CloseSessions", func() bool { return s.IsClosed() })
+}
