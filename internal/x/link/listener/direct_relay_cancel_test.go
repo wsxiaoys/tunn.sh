@@ -8,8 +8,8 @@ import (
 )
 
 const (
-	relayTestTimeout = 10 * time.Second
-	relayCancelWait  = 5 * time.Second
+	relayBindAnchorWait = 15 * time.Second
+	relayCancelWait     = 5 * time.Second
 )
 
 // A winning Geneve bind cancels losing candidates promptly: a blackholed
@@ -21,7 +21,8 @@ func TestBindRelayCancelsStalledLoserOnWin(t *testing.T) {
 	dlB := startListener(t, hostKey(t), StunConfig{Primary: "off"})
 
 	const vni = uint32(0x556677)
-	if _, ok := dlR.relays.install(vni, "cancelA", "cancelB", nil, nil, 0, 0); !ok {
+	slot, ok := dlR.relays.install(vni, "cancelA", "cancelB", nil, nil, 0, 0)
+	if !ok {
 		t.Fatal("install relay slot")
 	}
 
@@ -50,10 +51,107 @@ func TestBindRelayCancelsStalledLoserOnWin(t *testing.T) {
 		close(done)
 	}()
 
+	// Event anchor: wait until the live candidate has actually bound on dlR
+	// (or bindRelay has already returned after binding) before starting the
+	// promptness budget for cancelling the blackholed loser.
+	anchorDeadline := time.Now().Add(relayBindAnchorWait)
+	var boundAt time.Time
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+waitAnchor:
+	for {
+		select {
+		case <-done:
+			slot.mu.RLock()
+			bound := slot.boundB
+			slot.mu.RUnlock()
+			if !bound {
+				t.Fatal("bindRelay returned before live candidate bound")
+			}
+			break waitAnchor
+		case <-ticker.C:
+			slot.mu.RLock()
+			bound := slot.boundB
+			slot.mu.RUnlock()
+			if bound {
+				boundAt = time.Now()
+				break waitAnchor
+			}
+			if time.Now().After(anchorDeadline) {
+				t.Fatal("live candidate never bound on relay slot")
+			}
+		}
+	}
+
 	select {
 	case <-done:
+		if !boundAt.IsZero() && time.Since(boundAt) > relayCancelWait {
+			t.Fatalf("bindRelay took %v after live candidate bound (limit %v)", time.Since(boundAt), relayCancelWait)
+		}
 	case <-time.After(relayCancelWait):
 		t.Fatal("bindRelay did not return promptly after live candidate bound")
+	}
+}
+
+// Mutation guard: with no live candidate (both candidates blackholed),
+// bindRelay must wait out BindLifetimeMs rather than returning early on the
+// cancellation path.
+func TestBindRelayWaitsLifetimeWithoutLiveWinner(t *testing.T) {
+	t.Parallel()
+	dlB := startListener(t, hostKey(t), StunConfig{Primary: "off"})
+
+	bh1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bh1.Close() })
+
+	bh2, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bh2.Close() })
+
+	const lifetime = 800 * time.Millisecond
+	ctrl := link.RelayControl{
+		Role:           "target",
+		VNI:            0x667788,
+		Token:          "noWinTok",
+		PunchToken:     "noWinPunch",
+		BindLifetimeMs: int(lifetime.Milliseconds()),
+		RelayCands: []link.Candidate{
+			{Type: "host", Host: "127.0.0.1", Port: bh1.LocalAddr().(*net.UDPAddr).Port},
+			{Type: "host", Host: "127.0.0.1", Port: bh2.LocalAddr().(*net.UDPAddr).Port},
+		},
+	}
+
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		dlB.bindRelay(ctrl)
+		close(done)
+	}()
+
+	// Wait for at least one probe on bh1 so bindRelay is actively in-flight.
+	_ = bh1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var probeBuf [256]byte
+	if _, _, err := bh1.ReadFrom(probeBuf[:]); err != nil {
+		t.Fatalf("blackhole never received bind probe: %v", err)
+	}
+
+	select {
+	case <-done:
+		t.Fatalf("bindRelay returned early (%v) with no live candidate", time.Since(start))
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed < lifetime-50*time.Millisecond {
+			t.Fatalf("bindRelay returned before BindLifetimeMs (%v < %v)", elapsed, lifetime)
+		}
+	case <-time.After(relayCancelWait):
+		t.Fatalf("bindRelay did not return after BindLifetimeMs (%v)", lifetime)
 	}
 }
 
