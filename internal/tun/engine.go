@@ -502,12 +502,42 @@ func (e *Engine) Close() error {
 		}
 		if e.stack != nil {
 			e.stack.Close()
-			e.stack.Wait()
 		}
-		if e.linkEP != nil {
-			e.linkEP.Wait()
+
+		// A serveTCP goroutine that finished dialing just before e.cancel()
+		// may register a handshake endpoint in CreateEndpoint after
+		// stack.Close() snapshots RegisteredEndpoints. Run the entire wait
+		// chain in a goroutine and periodically abort any late-registered
+		// endpoints during stack.Wait/linkEP.Wait/wg.Wait until teardown exits.
+		teardownDone := make(chan struct{})
+		go func() {
+			if e.stack != nil {
+				e.stack.Wait()
+			}
+			if e.linkEP != nil {
+				e.linkEP.Wait()
+			}
+			e.wg.Wait()
+			close(teardownDone)
+		}()
+
+		if e.stack == nil {
+			<-teardownDone
+		} else {
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+		waitLoop:
+			for {
+				select {
+				case <-teardownDone:
+					break waitLoop
+				case <-ticker.C:
+					for _, ep := range e.stack.RegisteredEndpoints() {
+						ep.Abort()
+					}
+				}
+			}
 		}
-		e.wg.Wait()
 		e.logf("stopped")
 	})
 	return nil

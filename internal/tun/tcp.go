@@ -192,6 +192,12 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 		return
 	}
 
+	if e.ctx.Err() != nil {
+		_ = upstream.Close()
+		r.Complete(true)
+		return
+	}
+
 	var wq waiter.Queue
 	ep, terr := r.CreateEndpoint(&wq)
 	if terr != nil {

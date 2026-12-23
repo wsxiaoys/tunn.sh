@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/ports"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
@@ -2330,4 +2332,113 @@ func (c *redirectUDPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 	}
 	return n, addr, err
+}
+
+type blockingTransportEndpoint struct {
+	abortOnce sync.Once
+	aborted   chan struct{}
+	proceed   chan struct{}
+}
+
+func (e *blockingTransportEndpoint) HandlePacket(stack.TransportEndpointID, *stack.PacketBuffer) {}
+func (e *blockingTransportEndpoint) HandleError(stack.TransportError, *stack.PacketBuffer)       {}
+func (e *blockingTransportEndpoint) Abort() {
+	e.abortOnce.Do(func() {
+		close(e.aborted)
+		select {
+		case <-e.proceed:
+			// Hold stack.Close() between RegisteredEndpoints() and
+			// networkProtocols.Close() / stack.Wait() until serveTCP enters performHandshake.
+			time.Sleep(15 * time.Millisecond)
+		case <-time.After(200 * time.Millisecond):
+		}
+	})
+}
+func (e *blockingTransportEndpoint) Wait() {}
+
+// TestEngineCloseAbortsLateTCPHandshake verifies Engine.Close() does not hang
+// when a TCP forwarder request finishes dialing concurrently with shutdown and
+// enters CreateEndpoint after stack.Close() snapshots RegisteredEndpoints.
+// Neutralizing linkEP's onCloseAction keeps the NIC alive across linkEP.Close()
+// and a blocking TransportEndpoint holds stack.Close() after its snapshot so
+// the late CreateEndpoint passes FindRoute and registers deterministically.
+func TestEngineCloseAbortsLateTCPHandshake(t *testing.T) {
+	dialEntered := make(chan struct{})
+	var enteredOnce sync.Once
+	stub := &blockingTransportEndpoint{
+		aborted: make(chan struct{}),
+		proceed: make(chan struct{}),
+	}
+
+	h := newTestHarness(t, Config{
+		Router: exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+		Exit: &mockExitDialer{
+			tcpHandler: func(ctx context.Context, host string, port uint16) (net.Conn, error) {
+				enteredOnce.Do(func() { close(dialEntered) })
+				<-ctx.Done()
+				<-stub.aborted
+				close(stub.proceed)
+				c1, c2 := net.Pipe()
+				go func() {
+					defer c2.Close()
+					_, _ = io.Copy(io.Discard, c2)
+				}()
+				return c1, nil
+			},
+		},
+	})
+	// Detach engine from harness cleanup so a stuck Engine.Close() does not
+	// block t.Cleanup(h.Close) on e.closeOnce.Do.
+	eng := h.engine
+	h.engine = nil
+
+	eng.linkEP.mu.Lock()
+	eng.linkEP.onCloseAction = func() {}
+	eng.linkEP.mu.Unlock()
+
+	if err := eng.stack.RegisterTransportEndpoint(
+		[]tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber},
+		tcp.ProtocolNumber,
+		stack.TransportEndpointID{},
+		stub,
+		ports.Flags{},
+		0,
+	); err != nil {
+		t.Fatalf("RegisterTransportEndpoint: %v", err)
+	}
+
+	dialDone := make(chan struct{})
+	go func() {
+		defer close(dialDone)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		c, err := h.dialTCP(ctx, netip.MustParseAddr("198.51.100.10"), 8080)
+		if err == nil {
+			_ = c.Close()
+		}
+	}()
+
+	select {
+	case <-dialEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for DialTCP")
+	}
+
+	h.clientEP.Close()
+	closeDone := make(chan struct{})
+	go func() {
+		_ = eng.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		var buf strings.Builder
+		_ = pprof.Lookup("goroutine").WriteTo(&buf, 2)
+		t.Fatalf("Engine.Close() deadlocked / timed out waiting for late TCP handshake\n%s", buf.String())
+	}
+
+	h.Close()
+	<-dialDone
 }

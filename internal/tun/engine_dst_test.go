@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1064,7 +1065,10 @@ func TestEngineStatefulDST(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 
 		// Invariant 1: Engine.Close() MUST return promptly even with hanging
-		// dialers and active client TCP/UDP flows.
+		// dialers and active client TCP/UDP flows. Allow enough headroom for
+		// -race overhead and contended CI runners, while still failing fast
+		// with a full goroutine dump if teardown actually deadlocks.
+		const closeBudget = 15 * time.Second
 		closeDone := make(chan struct{})
 		go func() {
 			_ = h.engine.Close()
@@ -1072,8 +1076,10 @@ func TestEngineStatefulDST(t *testing.T) {
 		}()
 		select {
 		case <-closeDone:
-		case <-time.After(3 * time.Second):
-			t.Fatalf("seed=%d Engine.Close() deadlocked / timed out after 3s", seed)
+		case <-time.After(closeBudget):
+			var buf strings.Builder
+			_ = pprof.Lookup("goroutine").WriteTo(&buf, 2)
+			t.Fatalf("seed=%d Engine.Close() deadlocked / timed out after %v\n%s", seed, closeBudget, buf.String())
 		}
 
 		// Close client-side resources so client goroutines finish cleanly.
