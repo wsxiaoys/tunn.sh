@@ -122,9 +122,9 @@ func newSetupModel(initial prefs.Prefs, hasClaude bool, ctx setupContext) setupM
 		web:       initial.Web.Clone(),
 		keepAwake: initial.KeepAwake,
 		ctx:       ctx,
-		width:  defaultTermWidth,
-		height: defaultTermHeight,
-		vp:     viewport.New(),
+		width:     defaultTermWidth,
+		height:    defaultTermHeight,
+		vp:        viewport.New(),
 		items: []setupItem{
 			{
 				label:       "ssh config",
