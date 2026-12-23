@@ -164,9 +164,16 @@ type ExitDialConfig struct {
 	// function is invoked when the returned ConnSession is closed.
 	OnConnected func(ec *dial.ExitConn, sess *exit.Session) func()
 
+	// Degraded, when non-nil, is cleared for target if an auto-mode dial
+	// (neither DirectOnly nor PeerRelayOnly) fails while skipping direct IPs
+	// via SkipDirectIPs, and the dial is retried once without SkipDirectIPs.
+	Degraded *DegradedIPTracker
+
 	// Log receives optional diagnostic lines when LogPrefix is non-empty.
 	Log       io.Writer
 	LogPrefix string
+
+	dialQUIC func(context.Context, dial.Config) (*dial.ExitConn, error)
 }
 
 // DialExit establishes an authenticated QUIC exit session to node over direct
@@ -185,7 +192,17 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 		mode = "direct"
 	}
 	logf(cfg.Log, cfg.LogPrefix, "dial exit target=%s mode=%s", target, mode)
-	ec, err := dial.DialExitQUIC(ctx, dcfg)
+	dialQUIC := cfg.dialQUIC
+	if dialQUIC == nil {
+		dialQUIC = dial.DialExitQUIC
+	}
+	ec, err := dialQUIC(ctx, dcfg)
+	if err != nil && !dcfg.DirectOnly && !dcfg.PeerRelayOnly && len(dcfg.SkipDirectIPs) > 0 && ctx.Err() == nil && cfg.Degraded != nil {
+		logf(cfg.Log, cfg.LogPrefix, "dial exit retrying target=%s without degraded direct IP skip (err=%v)", target, err)
+		cfg.Degraded.ClearTarget(target)
+		dcfg.SkipDirectIPs = nil
+		ec, err = dialQUIC(ctx, dcfg)
+	}
 	if err != nil {
 		if !(errors.Is(err, context.Canceled) && ctx.Err() != nil) {
 			logf(cfg.Log, cfg.LogPrefix, "dial exit quic failed target=%s mode=%s err=%v", target, mode, err)

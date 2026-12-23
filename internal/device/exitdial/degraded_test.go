@@ -677,3 +677,98 @@ func TestShouldSwitchPathParityBetweenExitAndDial(t *testing.T) {
 		}
 	}
 }
+
+func TestDialExitClearsDegradedTargetAndRetriesOnAutoFailure(t *testing.T) {
+	tracker := NewDegradedIPTracker(3 * time.Minute)
+	ipA := netip.MustParseAddr("198.51.100.1")
+	ipB := netip.MustParseAddr("198.51.100.2")
+
+	// Auto-mode failure while skipping direct IPs clears the target and retries
+	// once without SkipDirectIPs, leaving other targets untouched.
+	tracker.Mark("exit-a", ipA)
+	tracker.Mark("exit-b", ipB)
+
+	var seenSkips [][]netip.Addr
+	sentinelErr := errors.New("retry-reached")
+	_, err := DialExit(context.Background(), ExitDialConfig{
+		BuildDialConfig: func(_ context.Context, target string) dial.Config {
+			return dial.Config{SkipDirectIPs: tracker.SkippedIPs(target)}
+		},
+		Degraded: tracker,
+		dialQUIC: func(_ context.Context, dcfg dial.Config) (*dial.ExitConn, error) {
+			seenSkips = append(seenSkips, append([]netip.Addr(nil), dcfg.SkipDirectIPs...))
+			if len(seenSkips) == 1 {
+				return nil, dial.ErrNoDirectPath
+			}
+			return nil, sentinelErr
+		},
+	}, exit.ExitNode{Name: "exit-a"})
+	if !errors.Is(err, sentinelErr) {
+		t.Fatalf("auto-mode DialExit err = %v, want %v", err, sentinelErr)
+	}
+	if len(seenSkips) != 2 {
+		t.Fatalf("auto-mode dialQUIC calls = %d, want 2", len(seenSkips))
+	}
+	if len(seenSkips[0]) != 1 || seenSkips[0][0] != ipA {
+		t.Fatalf("first dial SkipDirectIPs = %v, want [%v]", seenSkips[0], ipA)
+	}
+	if len(seenSkips[1]) != 0 {
+		t.Fatalf("retry dial SkipDirectIPs = %v, want empty", seenSkips[1])
+	}
+	if got := tracker.SkippedIPs("exit-a"); len(got) != 0 {
+		t.Fatalf("exit-a SkippedIPs after retry = %v, want empty", got)
+	}
+	if got := tracker.SkippedIPs("exit-b"); len(got) != 1 || got[0] != ipB {
+		t.Fatalf("exit-b SkippedIPs = %v, want [%v]", got, ipB)
+	}
+
+	// Direct-only probes must NOT clear DegradedIPTracker or retry.
+	tracker.Mark("exit-a", ipA)
+	directCalls := 0
+	_, err = DialExit(context.Background(), ExitDialConfig{
+		BuildDialConfig: func(_ context.Context, target string) dial.Config {
+			return dial.Config{
+				DirectOnly:    true,
+				SkipDirectIPs: tracker.SkippedIPs(target),
+			}
+		},
+		Degraded: tracker,
+		dialQUIC: func(_ context.Context, _ dial.Config) (*dial.ExitConn, error) {
+			directCalls++
+			return nil, dial.ErrNoDirectPath
+		},
+	}, exit.ExitNode{Name: "exit-a"})
+	if !errors.Is(err, exit.ErrUDPBlocked) {
+		t.Fatalf("direct-only DialExit err = %v, want ErrUDPBlocked", err)
+	}
+	if directCalls != 1 {
+		t.Fatalf("direct-only dialQUIC calls = %d, want 1", directCalls)
+	}
+	if got := tracker.SkippedIPs("exit-a"); len(got) != 1 || got[0] != ipA {
+		t.Fatalf("exit-a SkippedIPs after direct-only failure = %v, want [%v]", got, ipA)
+	}
+
+	// Caller-canceled context must NOT clear DegradedIPTracker or retry.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledCalls := 0
+	_, err = DialExit(cctx, ExitDialConfig{
+		BuildDialConfig: func(_ context.Context, target string) dial.Config {
+			return dial.Config{SkipDirectIPs: tracker.SkippedIPs(target)}
+		},
+		Degraded: tracker,
+		dialQUIC: func(_ context.Context, _ dial.Config) (*dial.ExitConn, error) {
+			canceledCalls++
+			return nil, context.Canceled
+		},
+	}, exit.ExitNode{Name: "exit-a"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled DialExit err = %v, want context.Canceled", err)
+	}
+	if canceledCalls != 1 {
+		t.Fatalf("canceled dialQUIC calls = %d, want 1", canceledCalls)
+	}
+	if got := tracker.SkippedIPs("exit-a"); len(got) != 1 || got[0] != ipA {
+		t.Fatalf("exit-a SkippedIPs after canceled failure = %v, want [%v]", got, ipA)
+	}
+}

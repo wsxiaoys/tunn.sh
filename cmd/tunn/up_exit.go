@@ -174,6 +174,7 @@ func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTr
 			},
 			SignerSource: signerSource,
 			OnConnected:  onConnected,
+			Degraded:     degraded,
 		}, node)
 	}
 }

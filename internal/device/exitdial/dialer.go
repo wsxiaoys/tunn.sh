@@ -299,6 +299,7 @@ func (d *Dialer) dialExit(ctx context.Context, node exit.ExitNode, directOnly, p
 		},
 		SignerSource: signerSource,
 		OnConnected:  onConnected,
+		Degraded:     d.degraded,
 		Log:          d.cfg.Log,
 		LogPrefix:    d.cfg.LogPrefix,
 	}, node)
