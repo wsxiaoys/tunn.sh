@@ -28,6 +28,9 @@ func TestExitSimDirectDegradeHotSwapAndRecover(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
+	// Temporarily disable AMP-1 during initial Select so -race CPU contention
+	// cannot race past WanWindow before the direct-wan steps.
+	sim.amp1.enabled.Store(false)
 	node := exit.ExitNode{Name: "exit-a"}
 	st, err := sim.client.Select(ctx, node)
 	if err != nil {
@@ -36,6 +39,7 @@ func TestExitSimDirectDegradeHotSwapAndRecover(t *testing.T) {
 	if st != exit.StatusDirectWAN {
 		t.Fatalf("initial status = %q, want %q", st, exit.StatusDirectWAN)
 	}
+	sim.amp1.enabled.Store(true)
 	if err := sim.echoTCP(ctx, "direct-before"); err != nil {
 		t.Fatalf("initial echoTCP: %v", err)
 	}
@@ -365,11 +369,14 @@ func TestExitSimBypassIPContract(t *testing.T) {
 		}
 	}
 
-	// 1. Direct.
+	// 1. Direct (temporarily disable AMP-1 so -race CPU contention cannot
+	// race past WanWindow before the direct test steps).
+	sim.amp1.enabled.Store(false)
 	st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a"})
 	if err != nil || st != exit.StatusDirectWAN {
 		t.Fatalf("Select direct: status=%q err=%v", st, err)
 	}
+	sim.amp1.enabled.Store(true)
 	assertNoDirectBypass("direct")
 
 	// 2. Direct -> AMP-1.
