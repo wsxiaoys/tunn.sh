@@ -231,6 +231,16 @@ type redialRelayRes struct {
 // alongside the central relay immediately. It returns ok=true when a transport
 // was acquired or dctx was cancelled, and ok=false when no fast path succeeded
 // so the caller should fall back to learn() + raceRedial().
+const (
+	// fastRedialRelayTimeout bounds the central-relay dial in fastRedial so a
+	// silent TCP SYN blackhole cannot wedge recovery for OS SYN timeout
+	// (75-127s) instead of falling through to known direct candidates / retry.
+	fastRedialRelayTimeout = 5 * time.Second
+	// raceRedialTimeout bounds one fallback raceRedial attempt so a blackholed
+	// relay + direct outage returns cleanly to resume.Client for retry.
+	raceRedialTimeout = 8 * time.Second
+)
+
 func (r *runner) fastRedial(ctx, dctx context.Context) (net.Conn, bool, error) {
 	warm := r.startRedialWarmLAN(dctx)
 	warmCh, warmCancel := warm.ch, warm.cancel
@@ -265,7 +275,7 @@ func (r *runner) fastRedial(ctx, dctx context.Context) (net.Conn, bool, error) {
 		return nil, false, nil
 	}
 
-	relayCtx, relayCancel := context.WithCancel(dctx)
+	relayCtx, relayCancel := context.WithTimeout(dctx, fastRedialRelayTimeout)
 	relayCh := make(chan redialRelayRes, 1)
 	go func() {
 		w, conn, err := r.dialCentralRelay(relayCtx)
@@ -526,6 +536,9 @@ func (r *runner) dialCentralRelay(ctx context.Context) (*winner, net.Conn, error
 	<-watchDone
 	if err != nil {
 		dcancel()
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
 		return nil, nil, err
 	}
 	if dctx.Err() != nil {
