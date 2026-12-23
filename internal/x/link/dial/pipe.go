@@ -75,8 +75,19 @@ func (r *runner) openResume(ctx context.Context, w *winner, carry <-chan *winner
 		sessCtx, sessCancel = context.WithCancel(context.Background())
 		r.sessCtx, r.sessCancel = sessCtx, sessCancel
 	}
+	drainCarry := func() {
+		if carry == nil {
+			return
+		}
+		for cw := range carry {
+			if cw != nil {
+				cw.close()
+			}
+		}
+	}
 	cleanupSetup := func() {
 		sessCancel()
+		drainCarry()
 		r.shutdownUDP()
 	}
 
@@ -141,6 +152,7 @@ func (r *runner) openResume(ctx context.Context, w *winner, carry <-chan *winner
 		r.dbg("resume: cl.Run exited before Ready on %s: %v", w.kind, rerr)
 		sessCancel()
 		_ = cl.Close()
+		drainCarry()
 		r.shutdownUDP()
 		return nil, rerr
 	case <-ctx.Done():
@@ -148,6 +160,7 @@ func (r *runner) openResume(ctx context.Context, w *winner, carry <-chan *winner
 		sessCancel()
 		_ = cl.Close()
 		<-runDone
+		drainCarry()
 		r.shutdownUDP()
 		return nil, ctx.Err()
 	}
