@@ -1,9 +1,18 @@
 package sh.tunn.app
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import io.flutter.plugin.common.EventChannel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mockito.ArgumentCaptor
+import org.mockito.Mockito.`when`
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.verify
 
 class TunnNetworkPathMonitorTest {
 
@@ -316,5 +325,108 @@ class TunnNetworkPathMonitorTest {
         assertEquals(2, emitted.size)
         assertEquals(BridgeNetworkPathStatus.SATISFIED, emitted[1].status)
         assertEquals(300L, emitted[1].networkHandle)
+    }
+
+    private fun <T> recordingSink(): Pair<PigeonEventSink<T>, MutableList<Any?>> {
+        val received = mutableListOf<Any?>()
+        val raw = mock(EventChannel.EventSink::class.java) { invocation ->
+            if (invocation.method.name == "success" && invocation.arguments.isNotEmpty()) {
+                received.add(invocation.arguments[0])
+            }
+            null
+        }
+        return PigeonEventSink<T>(raw) to received
+    }
+
+    @Test
+    fun monitorDropsStaleQueuedEventsPerSinkWithoutAffectingSiblingStream() {
+        val scheduler = VirtualScheduler()
+        val mainQueue = ArrayDeque<() -> Unit>()
+
+        val context = mock(Context::class.java)
+        val cm = mock(ConnectivityManager::class.java)
+        val network = mock(Network::class.java)
+        `when`(context.applicationContext).thenReturn(context)
+        `when`(context.getSystemService(Context.CONNECTIVITY_SERVICE)).thenReturn(cm)
+        `when`(cm.activeNetwork).thenReturn(network)
+        `when`(cm.allNetworks).thenReturn(emptyArray())
+        `when`(network.networkHandle).thenReturn(42L)
+
+        val monitor = TunnNetworkPathMonitor(
+            context = context,
+            scheduler = scheduler,
+            isMainThread = { false },
+            postMain = { block -> mainQueue.addLast(block) },
+        )
+
+        val (pathSink1, pathEvents1) = recordingSink<BridgeNetworkPathSnapshot>()
+        val (ifaceSink1, ifaceEvents1) = recordingSink<BridgeNetworkInterfacesSnapshot>()
+
+        monitor.onListen(null, pathSink1)
+        monitor.interfacesStreamHandler.onListen(null, ifaceSink1)
+
+        val callbackCaptor = ArgumentCaptor.forClass(ConnectivityManager.NetworkCallback::class.java)
+        verify(cm).registerDefaultNetworkCallback(callbackCaptor.capture())
+        val cb = callbackCaptor.value
+
+        // Drain the initial interfaces snapshot queued by interfacesStreamHandler.onListen.
+        while (mainQueue.isNotEmpty()) {
+            mainQueue.removeFirst().invoke()
+        }
+        assertEquals(1, ifaceEvents1.size)
+
+        // Simulate background NetworkCallback firing onLost -> queues path delivery (gen 1)
+        // and interfaces delivery (gen 1) onto mainQueue.
+        cb.onLost(network)
+        assertEquals(2, mainQueue.size)
+
+        // Cancel and re-listen ONLY on the path stream before mainQueue drains.
+        // The queued path event (gen 1) must be dropped, while the sibling
+        // interfaces event (gen 1) must still be delivered.
+        monitor.onCancel(null)
+        val (pathSink2, pathEvents2) = recordingSink<BridgeNetworkPathSnapshot>()
+        monitor.onListen(null, pathSink2)
+        // onListen on an already-monitoring monitor replays currentSnapshot() synchronously.
+        val replayedCount = pathEvents2.size
+
+        while (mainQueue.isNotEmpty()) {
+            mainQueue.removeFirst().invoke()
+        }
+
+        assertTrue("cancelled path sink must not receive stale queued event", pathEvents1.isEmpty())
+        assertEquals(
+            "new path sink must not receive stale queued event from prior subscription",
+            replayedCount,
+            pathEvents2.size,
+        )
+        assertEquals(
+            "sibling interfaces stream must still receive its queued snapshot",
+            2,
+            ifaceEvents1.size,
+        )
+
+        // Now queue an interfaces event via onLinkPropertiesChanged, then cancel + re-listen
+        // on interfacesStreamHandler before draining: the stale interfaces event must be dropped.
+        val lp = mock(LinkProperties::class.java)
+        `when`(lp.interfaceName).thenReturn("wlan0")
+        `when`(lp.linkAddresses).thenReturn(emptyList())
+        `when`(lp.routes).thenReturn(emptyList())
+        cb.onLinkPropertiesChanged(network, lp)
+        assertEquals(1, mainQueue.size)
+
+        monitor.interfacesStreamHandler.onCancel(null)
+        val (ifaceSink2, ifaceEvents2) = recordingSink<BridgeNetworkInterfacesSnapshot>()
+        monitor.interfacesStreamHandler.onListen(null, ifaceSink2)
+        // mainQueue now has: [stale gen-1 interfaces event, fresh gen-3 interfaces event].
+        assertEquals(2, mainQueue.size)
+
+        while (mainQueue.isNotEmpty()) {
+            mainQueue.removeFirst().invoke()
+        }
+
+        assertEquals("cancelled interfaces sink must not receive stale event", 2, ifaceEvents1.size)
+        assertEquals("new interfaces sink must receive only its own event", 1, ifaceEvents2.size)
+
+        monitor.detach()
     }
 }

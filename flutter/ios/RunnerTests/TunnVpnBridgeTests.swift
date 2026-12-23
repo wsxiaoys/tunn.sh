@@ -513,6 +513,93 @@ final class TunnVpnBridgeTests: XCTestCase {
     }
   }
 
+  @MainActor
+  func testIpcNilResponseThrowsAndSetRoutePolicyOnlyMutatesOnSuccess() async throws {
+    let store = FakeVpnManagerStore()
+    let manager = FakeVpnManager()
+    manager.fakeSession.status = .connected
+    store.manager = manager
+
+    let bridge = TunnVpnBridge(
+      managerStore: store,
+      writeKeyPEM: { _, _ in errSecSuccess }
+    )
+
+    // Seed an initial routePolicy via a successful response with explicit policy.
+    manager.fakeSession.ipcHandler = { _, reply in
+      reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, policy: "initial:1")))
+    }
+    try await bridge.setRoutePolicy(policy: "requested:1")
+    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
+
+    // Nil IPC reply must throw for updateNodes, setRoutePolicy, and setRewriteHosts,
+    // and must NOT mutate cached routePolicy.
+    manager.fakeSession.ipcHandler = { _, reply in
+      reply(nil)
+    }
+
+    do {
+      try await bridge.updateNodes(nodes: [BridgeVpnNode(name: "tokyo", hostKey: "k")])
+      XCTFail("Expected update_nodes_failed on nil reply")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "update_nodes_failed")
+    }
+
+    do {
+      try await bridge.setRoutePolicy(policy: "nil-reply")
+      XCTFail("Expected set_route_policy_failed on nil reply")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "set_route_policy_failed")
+    }
+    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
+
+    do {
+      try await bridge.setRewriteHosts(origins: ["mac.tunn:5173"])
+      XCTFail("Expected set_rewrite_hosts_failed on nil reply")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "set_rewrite_hosts_failed")
+    }
+
+    // Error response must also preserve cached routePolicy.
+    manager.fakeSession.ipcHandler = { _, reply in
+      reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: false, error: "bad policy")))
+    }
+    do {
+      try await bridge.setRoutePolicy(policy: "bad")
+      XCTFail("Expected set_route_policy_failed")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "set_route_policy_failed")
+    }
+    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
+
+    // Disconnected session must reject with not_running without mutating routePolicy.
+    manager.fakeSession.status = .disconnected
+    do {
+      try await bridge.setRoutePolicy(policy: "while-disconnected")
+      XCTFail("Expected not_running")
+    } catch let err as VpnBridgeError {
+      XCTAssertEqual(err.code, "not_running")
+    }
+    XCTAssertEqual(bridge.snapshot(status: .disconnected, profileInstalled: true).routePolicy, "initial:1")
+
+    // Stale setRoutePolicy response after status generation changes must not mutate cache.
+    manager.fakeSession.status = .connected
+    var pendingReply: ((Data?) -> Void)?
+    manager.fakeSession.ipcHandler = { _, reply in
+      pendingReply = reply
+    }
+    let inflight = Task { @MainActor in
+      try await bridge.setRoutePolicy(policy: "stale-policy")
+    }
+    await Task.yield()
+    XCTAssertNotNil(pendingReply)
+    // Simulate a status change bumping statusGeneration before the IPC reply arrives.
+    bridge.handleStatusChange(session: manager.fakeSession, profileInstalled: true)
+    pendingReply?(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, policy: "stale-policy")))
+    try await inflight.value
+    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
+  }
+
   // MARK: - Status Notification & statusGeneration Race
 
   @MainActor

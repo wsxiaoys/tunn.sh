@@ -138,6 +138,50 @@ final class TunnBrowserPoliciesTests: XCTestCase {
     XCTAssertEqual(guardState.consecutiveTerminationReloads, 1)
   }
 
+  func testTerminationReloadGuardResetClearsCountAndTimestamp() {
+    var guardState = BrowserTerminationReloadGuard()
+    let t0 = Date(timeIntervalSince1970: 1_000)
+
+    XCTAssertTrue(guardState.shouldReload(hasURL: true, now: t0))
+    XCTAssertTrue(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(1)))
+    XCTAssertFalse(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(2)))
+
+    guardState.reset()
+    XCTAssertEqual(guardState.consecutiveTerminationReloads, 0)
+    XCTAssertNil(guardState.lastProcessTerminationReload)
+    XCTAssertTrue(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(2)))
+  }
+
+  // MARK: - BrowserNavigationPolicy
+
+  func testIsValidLoadUrlMatchesAndroidValidation() {
+    XCTAssertTrue(BrowserNavigationPolicy.isValidLoadUrl("http://laptop.tunn:8080"))
+    XCTAssertTrue(BrowserNavigationPolicy.isValidLoadUrl("https://example.com/path?a=1#frag"))
+    XCTAssertTrue(BrowserNavigationPolicy.isValidLoadUrl("about:blank"))
+    XCTAssertTrue(BrowserNavigationPolicy.isValidLoadUrl("http://[::1]:8080/"))
+
+    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl(""))
+    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("   "))
+    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("http://"))
+    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("https://"))
+    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("https://example.com/a b"))
+    XCTAssertFalse(BrowserNavigationPolicy.isValidLoadUrl("no-scheme"))
+  }
+
+  func testSchemeDecisionClassifiesWebExternalAndBlockedSchemes() {
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "https"), .allowInWebView)
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "HTTP"), .allowInWebView)
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "about"), .allowInWebView)
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: nil), .allowInWebView)
+
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "mailto"), .openExternally)
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "tel"), .openExternally)
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "sms"), .openExternally)
+
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "file"), .block)
+    XCTAssertEqual(BrowserNavigationPolicy.schemeDecision(forScheme: "custom-app"), .block)
+  }
+
   // MARK: - BrowserScrollChromeTracker
 
   func testScrollChromeTrackerIgnoresProgrammaticScroll() {
@@ -316,6 +360,12 @@ final class TunnBrowserPoliciesTests: XCTestCase {
     XCTAssertNil(TunnBrowserPlatformView.formatJavaScriptResult(nil))
     XCTAssertNil(TunnBrowserPlatformView.formatJavaScriptResult(NSNull()))
     XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult("hello"), "hello")
+    XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(NSNumber(value: true)), "true")
+    XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(NSNumber(value: false)), "false")
+    XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(true), "true")
+    XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(false), "false")
+    XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(NSNumber(value: 1)), "1")
+    XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(NSNumber(value: 0)), "0")
     XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(["a": 1]), #"{"a":1}"#)
     XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult([1, 2, 3]), "[1,2,3]")
     XCTAssertEqual(TunnBrowserPlatformView.formatJavaScriptResult(42), "42")

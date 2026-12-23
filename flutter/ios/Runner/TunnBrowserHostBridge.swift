@@ -1,3 +1,4 @@
+import CoreFoundation
 import Flutter
 import UIKit
 import WebKit
@@ -80,6 +81,9 @@ extension TunnBrowserPlatformView {
     if let str = value as? String {
       return str
     }
+    if let num = value as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+      return num.boolValue ? "true" : "false"
+    }
     if JSONSerialization.isValidJSONObject(value),
       let data = try? JSONSerialization.data(withJSONObject: value),
       let json = String(data: data, encoding: .utf8)
@@ -100,7 +104,9 @@ extension TunnBrowserPlatformView {
   }
 
   func loadUrl(url urlString: String) throws {
-    guard let url = URL(string: urlString) else {
+    guard BrowserNavigationPolicy.isValidLoadUrl(urlString),
+      let url = URL(string: urlString)
+    else {
       throw BrowserBridgeError(
         code: "bad-url",
         message: "loadUrl needs a valid URL string.",
@@ -120,7 +126,7 @@ extension TunnBrowserPlatformView {
   }
 
   func reload() {
-    webView.reload()
+    requestReload()
   }
 
   func stopLoading() {

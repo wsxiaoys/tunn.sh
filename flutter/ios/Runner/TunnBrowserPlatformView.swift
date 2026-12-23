@@ -131,17 +131,11 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
   }
 
   deinit {
-    TunnBrowserHostApiSetup.setUp(
-      binaryMessenger: messenger,
-      api: nil,
-      messageChannelSuffix: "\(viewId)"
-    )
-    observations.forEach { $0.invalidate() }
-    observations.removeAll()
-    scrollObservation?.invalidate()
-    scrollObservation = nil
-
     let lifetime = self.lifetime
+    let messenger = self.messenger
+    let viewId = self.viewId
+    let observationsToInvalidate = self.observations
+    let scrollObservationToInvalidate = self.scrollObservation
     let pooledTabId = tabId
     let viewToRelease = webView
     let storeToPark = dataStore
@@ -149,10 +143,18 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
 
     let finishCleanup = {
       // If a replacement platform view already took ownership of `webView` via
-      // `detachForHandoff()`, leave it completely untouched.
+      // `detachForHandoff()`, channel teardown and KVO invalidation already ran
+      // on the main thread; leave `webView` completely untouched.
       if lifetime.handedOff {
         return
       }
+      TunnBrowserHostApiSetup.setUp(
+        binaryMessenger: messenger,
+        api: nil,
+        messageChannelSuffix: "\(viewId)"
+      )
+      observationsToInvalidate.forEach { $0.invalidate() }
+      scrollObservationToInvalidate?.invalidate()
       if !lifetime.isReleased, let tabId = pooledTabId {
         let currentURL = viewToRelease.url?.absoluteString ?? fallbackURL
         TunnBrowserViewPool.shared.park(
@@ -326,11 +328,28 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
     }
   }
 
+  /// Reloads the current page (shared by the host `reload` command and
+  /// pull-to-refresh). Resets the WebContent termination crash-loop guard so a
+  /// manual reload re-enables automatic recovery, and falls back to loading
+  /// `lastRequestedURL` when `webView.url == nil` (e.g. after an initial
+  /// provisional load failure).
+  func requestReload() {
+    terminationReloadGuard.reset()
+    if webView.url != nil {
+      webView.reload()
+    } else if !lastRequestedURL.isEmpty,
+      BrowserNavigationPolicy.isValidLoadUrl(lastRequestedURL),
+      let url = URL(string: lastRequestedURL)
+    {
+      webView.load(URLRequest(url: url))
+    }
+  }
+
   /// Reloads the page when the pull-to-refresh control is dragged down. End
   /// the native spinner immediately so Flutter's top chrome progress bar is
   /// the single loading indicator (no stacked UIRefreshControl + progress bar).
   @objc private func handleRefresh(_ sender: UIRefreshControl) {
-    webView.reload()
+    requestReload()
     sender.endRefreshing()
   }
 
