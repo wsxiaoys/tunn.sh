@@ -340,7 +340,7 @@ func (r *runner) probePeerRelay(ctx context.Context, a *attempt, relayName strin
 	}
 	w, err := r.dialPeerRelayWinner(ctx, relayName, c, vni, bindToken, tlsx, func(qc *quic.Conn) { a.quic.Store(qc) }, allow0RTT)
 	if err != nil {
-		if !(errors.Is(err, context.Canceled) && run != nil && run.chosen.Load() != nil) {
+		if !(errors.Is(err, context.Canceled) && (ctx.Err() != nil || (run != nil && run.chosen.Load() != nil))) {
 			r.dbg("probe peer-relay %s: %v", c.Host, err)
 		}
 		return
