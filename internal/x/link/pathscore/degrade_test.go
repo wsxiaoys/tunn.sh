@@ -147,4 +147,22 @@ func TestDegradeTracker(t *testing.T) {
 			t.Fatalf("hard initialRTT baseline = %v, want 0", trHigh.BaselineRTT())
 		}
 	})
+
+	t.Run("zero_value_live_snapshot_clears_confirmed_silent_on_inbound", func(t *testing.T) {
+		var tr DegradeTracker
+		// Establish sawRecv with a healthy window.
+		tr.Sample(ConnStats{SmoothedRTT: ms(20), PacketsSent: 10, PacketsReceived: 10})
+		// Two consecutive silent windows confirm silent blackhole (loss=1.0).
+		tr.Sample(ConnStats{SmoothedRTT: ms(20), PacketsSent: 20, PacketsReceived: 10})
+		ev := tr.Sample(ConnStats{SmoothedRTT: ms(20), PacketsSent: 30, PacketsReceived: 10})
+		if !ev.Trigger || ev.LossRate != 1.0 {
+			t.Fatalf("second silent window = %+v, want Trigger=true LossRate=1.0", ev)
+		}
+		// Inbound progress observed via LiveSnapshot clears confirmed silent state.
+		_, loss := tr.LiveSnapshot(ConnStats{SmoothedRTT: ms(20), PacketsSent: 30, PacketsReceived: 12})
+		if loss != 0 || tr.SilentWindows() != 0 || tr.SilentConfirmed() || tr.SuspectWindows() != 0 {
+			t.Fatalf("LiveSnapshot did not clear silent state: loss=%v silent=%d confirmed=%v suspect=%d",
+				loss, tr.SilentWindows(), tr.SilentConfirmed(), tr.SuspectWindows())
+		}
+	})
 }
