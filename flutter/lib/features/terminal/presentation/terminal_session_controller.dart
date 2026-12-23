@@ -49,6 +49,7 @@ class TerminalSessionController extends ChangeNotifier {
     this.maxAutoReconnectAttempts = 6,
     this.switchRedrawGrace = const Duration(milliseconds: 400),
     this.switchResetGrace = const Duration(milliseconds: 2500),
+    this.switchSyncOutputGrace = const Duration(milliseconds: 1200),
     this.linkReconnectNoticeDelay = const Duration(milliseconds: 1500),
     DateTime Function() clock = DateTime.now,
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
@@ -79,6 +80,7 @@ class TerminalSessionController extends ChangeNotifier {
       pollingPolicy: pollingPolicy,
       switchRedrawGrace: switchRedrawGrace,
       switchResetGrace: switchResetGrace,
+      switchSyncOutputGrace: switchSyncOutputGrace,
       branchResolver: _branchResolver,
       isConnected: () => isConnected,
       getAux: () => _aux,
@@ -100,6 +102,7 @@ class TerminalSessionController extends ChangeNotifier {
       isSynchronizedOutputActive: () =>
           !terminal.isDisposed &&
           terminal.isModeEnabled(TerminalMode.synchronizedOutput),
+      isVtGround: () => terminal.isDisposed || terminal.isVtGround,
       isFocused: () => _focus.isFocused,
       clock: clock,
       snapshotAgents: snapshotAgents,
@@ -177,7 +180,7 @@ class TerminalSessionController extends ChangeNotifier {
       final previousOnRenderHold = terminal.onRenderHold;
       terminal.onRenderHold = (held) {
         previousOnRenderHold?.call(held);
-        if (!held && !_disposed) {
+        if (!held && !_disposed && !_io.isWritingTerminal) {
           _ctrl.onSynchronizedOutputEnded();
         }
       };
@@ -215,6 +218,13 @@ class TerminalSessionController extends ChangeNotifier {
   /// reply lands on a reset-on-switch muxer (`rex`, `hc`, `tuios`) while
   /// waiting for the node's `protoSwitchReset` screen-clear boundary.
   final Duration switchResetGrace;
+
+  /// Maximum time to hold the tab-switch scrim while DEC Mode 2026
+  /// synchronized output (`?2026h`) is active on the target tab. Strictly
+  /// greater than `VtTerminalView.synchronizedOutputTimeout` (1000 ms) so the
+  /// scrim never lifts while `VtTerminalView` is still painting the held
+  /// previous-tab frame.
+  final Duration switchSyncOutputGrace;
 
   /// Grace period before surfacing [linkReconnecting] (dimmed header meta
   /// row, files link-wait state, and tab-switch link blocker) after the resume

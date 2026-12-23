@@ -84,6 +84,13 @@ class TerminalSessionIoBridge {
   bool _pendingSilentReconnectReset = false;
   bool _resetOnFirstStdout = false;
   bool _wrotePreambleChunk = false;
+  bool _isWritingTerminal = false;
+
+  /// Whether [writeTerminal] is currently executing [VtTerminal.write]. Used
+  /// to suppress mid-chunk `onRenderHold(false)` callbacks when a single stdout
+  /// chunk exits and immediately re-enters DEC Mode 2026 (`?2026l` followed by
+  /// `?2026h`).
+  bool get isWritingTerminal => _isWritingTerminal;
 
   TerminalEnterSequence get enterSequence => _enterSequence;
 
@@ -576,7 +583,12 @@ class TerminalSessionIoBridge {
     if (terminal.isDisposed || data.isEmpty) {
       return;
     }
-    terminal.write(Uint8List.fromList(utf8.encode(data)));
+    _isWritingTerminal = true;
+    try {
+      terminal.write(Uint8List.fromList(utf8.encode(data)));
+    } finally {
+      _isWritingTerminal = false;
+    }
     _onTerminalChanged?.call();
   }
 

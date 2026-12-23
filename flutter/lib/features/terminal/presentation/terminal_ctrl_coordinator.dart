@@ -23,6 +23,7 @@ class TerminalCtrlCoordinator {
     this.pollingPolicy = const TerminalCtrlPollingPolicy(),
     required this.switchRedrawGrace,
     this.switchResetGrace = const Duration(milliseconds: 2500),
+    this.switchSyncOutputGrace = const Duration(milliseconds: 1200),
     required this.branchResolver,
     required this._isConnected,
     required this._getAux,
@@ -38,6 +39,7 @@ class TerminalCtrlCoordinator {
     this._onLastTabCloseRolledBack,
     this._onLastTabClosed,
     bool Function()? isSynchronizedOutputActive,
+    bool Function()? isVtGround,
     this._isFocused = _defaultIsFocused,
     this._clock = DateTime.now,
     List<RoomAgent> snapshotAgents = const [],
@@ -54,10 +56,12 @@ class TerminalCtrlCoordinator {
     _switchTracker = TerminalTabSwitchTracker(
       switchRedrawGrace: switchRedrawGrace,
       switchResetGrace: switchResetGrace,
+      switchSyncOutputGrace: switchSyncOutputGrace,
       onNotifyStatus: _onNotifyStatus,
       onTabSwitchReady: _onTabSwitchReady,
       onCleared: _cwdTracker.clearPreSwitchCwd,
       isSynchronizedOutputActive: isSynchronizedOutputActive,
+      isVtGround: isVtGround,
     );
     _tabActions = TerminalTabActionRunner(
       deps: TerminalTabActionDeps(
@@ -104,6 +108,7 @@ class TerminalCtrlCoordinator {
   final TerminalCtrlPollingPolicy pollingPolicy;
   final Duration switchRedrawGrace;
   final Duration switchResetGrace;
+  final Duration switchSyncOutputGrace;
   final RemoteGitBranchResolver branchResolver;
 
   final bool Function() _isConnected;

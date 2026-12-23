@@ -1488,11 +1488,45 @@ void main() {
         expect(await controller.selectTab('tab2'), isTrue);
         expect(controller.isSwitchingTab, isTrue);
 
-        session.emitStdout('old noise\x1b[2J\x1b[3');
+        const splitAt = terminalSwitchResetMarker.length - 5;
+        final part1 = terminalSwitchResetMarker.substring(0, splitAt);
+        final part2 = terminalSwitchResetMarker.substring(splitAt);
+
+        session.emitStdout('old noise$part1');
         await pumpEventQueue();
         expect(controller.isSwitchingTab, isTrue);
 
-        session.emitStdout('J\x1b[Hnew tab content');
+        session.emitStdout('${part2}new tab content');
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isFalse);
+      },
+    );
+
+    test(
+      'bare CSI 2J 3J H clear from previous tab does not dismiss overlay on rex',
+      () async {
+        final (session, controller) = await _connectSwitchController(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'rex',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'one', active: true),
+              TerminalTab(id: 'tab2', title: 'two'),
+            ],
+          ),
+        );
+
+        expect(await controller.selectTab('tab2'), isTrue);
+        expect(controller.isSwitchingTab, isTrue);
+
+        // Standard shell `clear` / TUI full redraw from the previous tab must
+        // not false-positive as `protoSwitchReset`.
+        session.emitStdout('\x1b[2J\x1b[3J\x1b[Hprevious tab redraw\r\n');
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isTrue);
+
+        // Full protoSwitchReset + new tab output dismisses immediately.
+        session.emitStdout('${terminalSwitchResetMarker}tab2 content\r\n');
         await pumpEventQueue();
         expect(controller.isSwitchingTab, isFalse);
       },
