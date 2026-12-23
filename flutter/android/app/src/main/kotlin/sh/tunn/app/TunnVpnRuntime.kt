@@ -343,7 +343,7 @@ internal object TunnVpnRuntime {
             }
             synchronized(lock) {
                 if (activeTunId == tunId) {
-                    routePolicy = parsed.policy?.takeIf { it.isNotEmpty() } ?: policy
+                    routePolicy = parsed.policy ?: policy
                 }
             }
             postMain { callback(Result.success(Unit)) }

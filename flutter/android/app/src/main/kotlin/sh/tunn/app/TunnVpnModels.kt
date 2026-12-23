@@ -165,7 +165,11 @@ internal object TunnVpnJson {
         }
         return TunnVpnNativeResult(
             ok = obj.optBoolean("ok", false),
-            policy = obj.optString("policy", "").trim(),
+            policy = if (obj.has("policy") && !obj.isNull("policy")) {
+                obj.optString("policy", "").trim()
+            } else {
+                null
+            },
         )
     }
 

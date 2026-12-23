@@ -783,6 +783,13 @@ class TunnVpnBridgeTest {
             TunnVpnRuntime.setRoutePolicy("only:86") { fallbackResult = it }
             assertTrue(fallbackResult?.isSuccess == true)
             assertEquals("only:86", TunnVpnRuntime.currentSnapshot(true).routePolicy)
+
+            // 6. Native RPC canonicalizes "all" to explicit empty policy "": clears cached routePolicy.
+            policyReply = { """{"ok":true,"policy":""}""" }
+            var canonicalEmptyResult: Result<Unit>? = null
+            TunnVpnRuntime.setRoutePolicy("all") { canonicalEmptyResult = it }
+            assertTrue(canonicalEmptyResult?.isSuccess == true)
+            assertEquals("", TunnVpnRuntime.currentSnapshot(true).routePolicy)
         } finally {
             TunnVpnRuntime.resetForTest()
         }
