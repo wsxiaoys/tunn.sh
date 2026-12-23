@@ -99,15 +99,36 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
         let status = manager.session.status
         self.reconcileStateForGetState(status: status, profileInstalled: true)
         if status == .connected, manager.session.canSendProviderMessages {
+          let statusGen = self.state.statusGeneration
+          let cmdGen = self.state.commandGeneration
           self.sendIpc(
             session: manager.session,
             request: TunnVpnIpcRequest(cmd: .status)
-          ) { response in
-            if let response = response {
+          ) { [weak self] response in
+            guard let self = self else {
+              continuation.resume(
+                returning: BridgeVpnSnapshot(
+                  status: .invalid,
+                  profileInstalled: false,
+                  exitNode: nil,
+                  exitStatus: "",
+                  routePolicy: "",
+                  lastError: nil
+                )
+              )
+              return
+            }
+            let currentStatus = self.activeManager?.session.status ?? .invalid
+            let profileInstalled = self.activeManager != nil
+            if let response = response,
+               self.state.statusGeneration == statusGen,
+               self.state.commandGeneration == cmdGen,
+               currentStatus == .connected
+            {
               self.state.applyStatusIpcResponse(response)
             }
             continuation.resume(
-              returning: self.snapshot(status: status, profileInstalled: true)
+              returning: self.snapshot(status: currentStatus, profileInstalled: profileInstalled)
             )
           }
           return
@@ -305,6 +326,16 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
         self.state.lastLiveLaunchID = nil
         self.state.lastLiveSeq = 0
 
+        let clearFailedStartState = {
+          TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+          if self.state.commandGeneration == cmdGen,
+             !TunnVpnBridgeState.isTunnelProcessActive(manager.session.status)
+          {
+            self.state.lastExitNode = nil
+            self.state.lastExitStatus = ""
+          }
+        }
+
         let startTunnel = {
           guard self.state.commandGeneration == cmdGen else {
             TunnVpnShared.clearStartState(matchingLaunchID: launchID)
@@ -329,7 +360,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
               returning: self.snapshot(status: reportedStatus, profileInstalled: true)
             )
           } catch {
-            TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+            clearFailedStartState()
             continuation.resume(
               throwing: VpnBridgeError(
                 code: "start_failed",
@@ -352,7 +383,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
                 return
               }
               if let saveError = saveError {
-                TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+                clearFailedStartState()
                 continuation.resume(
                   throwing: VpnBridgeError(
                     code: "enable_failed",
@@ -372,7 +403,7 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
                     return
                   }
                   if let reloadError = reloadError {
-                    TunnVpnShared.clearStartState(matchingLaunchID: launchID)
+                    clearFailedStartState()
                     continuation.resume(
                       throwing: VpnBridgeError(
                         code: "reload_failed",
@@ -455,6 +486,8 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
   @MainActor
   func setExit(nodeName: String) async throws -> BridgeVpnSnapshot {
     let session = try await activeSession()
+    let statusGen = state.statusGeneration
+    let cmdGen = state.commandGeneration
     return try await withCheckedThrowingContinuation { continuation in
       self.sendIpc(
         session: session,
@@ -490,11 +523,18 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
           )
           return
         }
-        self.state.applySetExitResponse(response, requestedNode: nodeName)
+        let currentStatus = self.activeManager?.session.status ?? .invalid
+        let profileInstalled = self.activeManager != nil
+        if self.state.statusGeneration == statusGen,
+           self.state.commandGeneration == cmdGen,
+           currentStatus == .connected
+        {
+          self.state.applySetExitResponse(response, requestedNode: nodeName)
+        }
         continuation.resume(
           returning: self.snapshot(
-            status: self.activeManager?.session.status ?? .connected,
-            profileInstalled: true
+            status: currentStatus,
+            profileInstalled: profileInstalled
           )
         )
       }
