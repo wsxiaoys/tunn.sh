@@ -159,10 +159,13 @@ type exitSim struct {
 	logBuf syncBuffer
 
 	mu                sync.Mutex
+	nextClientEP      int
 	clientNAT         natlab.NATKind
 	clientV6Enabled   bool
 	clientV4Blackhole bool
 	clientV6Blackhole bool
+	clientNAT64Prefix netip.Prefix
+	clientNAT64Kind   natlab.NATKind
 	clientEPs         []*natlab.Endpoint
 	clientPeerImp     map[netip.AddrPort]natlab.Impairment
 	peerToClientImp   map[*natlab.Endpoint]natlab.Impairment
@@ -447,11 +450,14 @@ func (s *exitSim) newAMPNode(name string) *simAMPNode {
 
 func (s *exitSim) listenClientUDP(_, _ string) (net.PacketConn, error) {
 	s.mu.Lock()
-	id := len(s.clientEPs) + 1
+	s.nextClientEP++
+	id := s.nextClientEP
 	clientNAT := s.clientNAT
 	v6Enabled := s.clientV6Enabled
 	v4BH := s.clientV4Blackhole
 	v6BH := s.clientV6Blackhole
+	nat64Pfx := s.clientNAT64Prefix
+	nat64Kind := s.clientNAT64Kind
 	ep := s.wan.Add(fmt.Sprintf("client-%d", id), clientNAT)
 	ep.SetImpairment(natlab.Impairment{Latency: 10 * time.Millisecond})
 	if v6Enabled {
@@ -462,6 +468,9 @@ func (s *exitSim) listenClientUDP(_, _ string) (net.PacketConn, error) {
 	}
 	if v6BH {
 		ep.BlackholeIPv6(true)
+	}
+	if nat64Pfx.IsValid() {
+		ep.EnableNAT64(nat64Pfx, nat64Kind)
 	}
 	for peer, imp := range s.clientPeerImp {
 		ep.SetPeerImpairment(peer, imp)
@@ -678,6 +687,67 @@ func (s *exitSim) BlackholeClientIPv6(on bool) {
 	s.mu.Unlock()
 	for _, cep := range eps {
 		cep.BlackholeIPv6(on)
+	}
+}
+
+// SetClientIPv6 enables or disables IPv6 on all active and future client sockets
+// without modifying exit nodes (allowing IPv6-only client -> IPv4-only exit tests).
+func (s *exitSim) SetClientIPv6(enabled bool) {
+	s.mu.Lock()
+	s.clientV6Enabled = enabled
+	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
+	peerImps := make(map[*natlab.Endpoint]natlab.Impairment, len(s.peerToClientImp))
+	for k, v := range s.peerToClientImp {
+		peerImps[k] = v
+	}
+	s.mu.Unlock()
+	for _, cep := range eps {
+		if enabled {
+			if !cep.V6Addr().IsValid() {
+				newV6 := cep.EnableIPv6(s.opts.v6StatefulFirewall)
+				for peerEP, imp := range peerImps {
+					peerEP.SetPeerImpairment(newV6, imp)
+				}
+			}
+		} else {
+			cep.DisableIPv6()
+		}
+	}
+}
+
+// EnableClientNAT64 configures NAT64 on all active and future client sockets.
+func (s *exitSim) EnableClientNAT64(prefix netip.Prefix, kind natlab.NATKind) {
+	s.mu.Lock()
+	s.clientNAT64Prefix = prefix
+	s.clientNAT64Kind = kind
+	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
+	s.mu.Unlock()
+	for _, cep := range eps {
+		cep.EnableNAT64(prefix, kind)
+	}
+}
+
+// DisableClientNAT64 disables NAT64 on all active and future client sockets.
+func (s *exitSim) DisableClientNAT64() {
+	s.mu.Lock()
+	s.clientNAT64Prefix = netip.Prefix{}
+	s.clientNAT64Kind = 0
+	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
+	s.mu.Unlock()
+	for _, cep := range eps {
+		cep.DisableNAT64()
+	}
+}
+
+// ReclaimClientUDPSockets simulates iOS/Android OS reclaiming UDP sockets on
+// sleep/wake by closing all currently tracked client endpoints.
+func (s *exitSim) ReclaimClientUDPSockets() {
+	s.mu.Lock()
+	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
+	s.clientEPs = nil
+	s.mu.Unlock()
+	for _, cep := range eps {
+		_ = cep.Close()
 	}
 }
 
