@@ -854,6 +854,13 @@ func TestNotifyNetworkChangeResetsProxyExitSessions(t *testing.T) {
 	}
 }
 
+type closableProxyExitSession struct {
+	trackingProxyExitSession
+	closedCh chan struct{}
+}
+
+func (s *closableProxyExitSession) Closed() <-chan struct{} { return s.closedCh }
+
 func TestProxyResetClearsExitDegraded(t *testing.T) {
 	t.Parallel()
 	signer, hostKeyLine := newEd25519Signer(t)
@@ -863,10 +870,12 @@ func TestProxyResetClearsExitDegraded(t *testing.T) {
 	}
 	defer c.Close()
 
+	sessClosed := make(chan struct{})
 	c.dialExitFn = func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
 		return exit.DialResult{
-			Session:  &trackingProxyExitSession{},
-			PathKind: "direct-wan",
+			Session:   &closableProxyExitSession{closedCh: sessClosed},
+			PathKind:  "peer-relay",
+			RelayName: "amp-1",
 		}, nil
 	}
 
@@ -881,10 +890,26 @@ func TestProxyResetClearsExitDegraded(t *testing.T) {
 		t.Fatalf("SetExit: %v", err)
 	}
 
-	// Mark a peer relay as degraded on the client's exit dialer, then call
-	// p.Reset() which must invoke OnExitReset -> c.ClearExitDegraded().
-	c.MarkPeerRelayDegraded(exit.ExitNode{Name: "exit-box"}, "amp-1")
+	// Simulate the active peer-relay session dropping unexpectedly; socks.Start
+	// must route OnExitPeerRelayDegraded -> c.MarkPeerRelayDegraded.
+	close(sessClosed)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		excl := c.dialer.ExcludedPeerRelays("exit-box")
+		if len(excl) == 1 && excl[0] == "amp-1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ExcludedPeerRelays(exit-box) = %v, want [amp-1] after peer-relay drop", excl)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// p.Reset() must invoke OnExitReset -> c.ClearExitDegraded().
 	if _, err := p.Reset(); err != nil {
 		t.Fatalf("p.Reset: %v", err)
+	}
+	if excl := c.dialer.ExcludedPeerRelays("exit-box"); len(excl) != 0 {
+		t.Fatalf("ExcludedPeerRelays(exit-box) after p.Reset() = %v, want empty", excl)
 	}
 }

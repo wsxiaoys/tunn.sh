@@ -384,7 +384,6 @@ func TestSyncBaseArgsForOS(t *testing.T) {
 		"ControlMaster=auto",
 		"ControlPath=",
 		"ControlPersist=300",
-		"ProxyCommand=none",
 		"BatchMode=yes",
 		"-p 2222",
 	} {
@@ -399,7 +398,7 @@ func TestSyncBaseArgsForOS(t *testing.T) {
 			t.Errorf("windows syncBaseArgsFor must omit %q: %s", banned, winArgs)
 		}
 	}
-	for _, want := range []string{"-T", "ConnectTimeout=5", "ProxyCommand=none", "BatchMode=yes", "-p 2222"} {
+	for _, want := range []string{"-T", "ConnectTimeout=5", "BatchMode=yes", "-p 2222"} {
 		if !strings.Contains(winArgs, want) {
 			t.Errorf("windows syncBaseArgsFor missing %q: %s", want, winArgs)
 		}

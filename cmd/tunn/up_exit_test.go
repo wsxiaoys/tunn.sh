@@ -945,7 +945,6 @@ func TestFetchRoomNodesArgsFor(t *testing.T) {
 			"ControlMaster=auto",
 			wantControlPath,
 			"ControlPersist=300",
-			"ProxyCommand=none",
 			"BatchMode=yes",
 		} {
 			if !hasPair(args, "-o", opt) {
@@ -976,7 +975,7 @@ func TestFetchRoomNodesArgsFor(t *testing.T) {
 			t.Errorf("windows args unexpectedly contain %s: %v", forbidden, winArgs)
 		}
 	}
-	for _, opt := range []string{"ConnectTimeout=5", "ProxyCommand=none", "BatchMode=yes"} {
+	for _, opt := range []string{"ConnectTimeout=5", "BatchMode=yes"} {
 		if !hasPair(winArgs, "-o", opt) {
 			t.Errorf("windows args missing -o %s: %v", opt, winArgs)
 		}

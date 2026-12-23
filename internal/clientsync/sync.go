@@ -265,10 +265,7 @@ func syncBaseArgsFor(goos, relay string) []string {
 			"-o", "ControlPersist=300",
 		)
 	}
-	args = append(args,
-		"-o", "ProxyCommand=none",
-		"-o", "BatchMode=yes",
-	)
+	args = append(args, "-o", "BatchMode=yes")
 	if _, port := splitRelay(relay); port != "" && port != "22" {
 		args = append(args, "-p", port)
 	}

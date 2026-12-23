@@ -674,31 +674,37 @@ func TestSetExitRouteParsingAndSplitRouting(t *testing.T) {
 	}
 }
 
+type closableFakeExitSession struct {
+	*fakeExitSession
+	closedCh chan struct{}
+}
+
+func (c *closableFakeExitSession) Closed() <-chan struct{} { return c.closedCh }
+
 func TestExitCallbacksWired(t *testing.T) {
 	signer := testSigner(t)
 	fn := startFakeNode(t, signer.PublicKey())
 	exitEchoAddr := startEcho(t)
 
 	var resetCalls atomic.Int32
-	var degradedMu sync.Mutex
-	var degradedCalls []string
+	degradedCh := make(chan string, 4)
+	sessClosed := make(chan struct{})
 
 	s, err := Start(Config{
 		Dialer: noopDialer{},
 		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
 		ExitDial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
 			return exit.DialResult{
-				Session:  &fakeExitSession{backend: exitEchoAddr},
-				PathKind: "direct-wan",
+				Session:   &closableFakeExitSession{fakeExitSession: &fakeExitSession{backend: exitEchoAddr}, closedCh: sessClosed},
+				PathKind:  "peer-relay",
+				RelayName: "amp-1",
 			}, nil
 		},
 		OnExitReset: func() {
 			resetCalls.Add(1)
 		},
 		OnExitPeerRelayDegraded: func(node exit.ExitNode, relayName string) {
-			degradedMu.Lock()
-			degradedCalls = append(degradedCalls, node.Name+":"+relayName)
-			degradedMu.Unlock()
+			degradedCh <- node.Name + ":" + relayName
 		},
 	})
 	if err != nil {
@@ -709,9 +715,21 @@ func TestExitCallbacksWired(t *testing.T) {
 	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
 		t.Fatalf("SetExit: %v", err)
 	}
+
+	// Simulate the active peer-relay session dropping unexpectedly; exit.Client
+	// must fire OnExitPeerRelayDegraded with the node and relay name.
+	close(sessClosed)
+	select {
+	case got := <-degradedCh:
+		if got != "tokyo-vps:amp-1" {
+			t.Fatalf("OnExitPeerRelayDegraded = %q, want %q", got, "tokyo-vps:amp-1")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnExitPeerRelayDegraded callback")
+	}
+
 	s.ResetExit()
 	if got := resetCalls.Load(); got != 1 {
 		t.Fatalf("OnExitReset calls = %d, want 1", got)
 	}
-	_ = degradedCalls
 }

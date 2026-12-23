@@ -88,6 +88,15 @@ func (d *Dialer) MarkPeerRelayDegraded(node exit.ExitNode, relayName string) {
 	d.degradedRelays.Mark(node.Name, relayName)
 }
 
+// ExcludedPeerRelays returns the peer relay names currently marked degraded for
+// target.
+func (d *Dialer) ExcludedPeerRelays(target string) []string {
+	if d == nil {
+		return nil
+	}
+	return d.degradedRelays.Excluded(target)
+}
+
 func mergeRelayExcludes(a, b []string) []string {
 	if len(a) == 0 && len(b) == 0 {
 		return nil
