@@ -173,16 +173,14 @@ func (t *DegradeTracker) clearSilentOnInbound(recv uint64, advanceRecv bool) {
 
 // LiveSnapshot refreshes live RTT and returns the latest confirmed loss rate
 // without advancing the packet-loss/silent-blackhole evaluation window. When
-// anchored and inbound progress is observed, pending or confirmed
-// silent-blackhole state is cleared.
+// inbound progress is observed, pending or confirmed silent-blackhole state is
+// cleared.
 func (t *DegradeTracker) LiveSnapshot(st ConnStats) (curRTT time.Duration, lossRate float64) {
 	curRTT = t.resolveRTT(st)
 	if st.PacketsReceived > 0 {
 		t.sawRecv = true
 	}
-	if t.anchored {
-		t.clearSilentOnInbound(st.PacketsReceived, false)
-	}
+	t.clearSilentOnInbound(st.PacketsReceived, false)
 	return curRTT, t.lastLossRate
 }
 
