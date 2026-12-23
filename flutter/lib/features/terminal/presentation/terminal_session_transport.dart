@@ -24,7 +24,7 @@ import 'package:vt/vt.dart';
 /// error teardown, and debounced files-cache prefetching.
 class TerminalSessionTransport {
   TerminalSessionTransport({
-    required this.host,
+    required this._host,
     required this.repository,
     required this.prefetchDebounce,
     required this.keyboard,
@@ -45,7 +45,12 @@ class TerminalSessionTransport {
     required this._onLastTabClosed,
   });
 
-  final RoomTarget host;
+  RoomTarget _host;
+  RoomTarget get host => _host;
+
+  void updateHost(RoomTarget host) {
+    _host = host;
+  }
   final SshTerminalRepository repository;
   final Duration prefetchDebounce;
   final TerminalKeyboardController keyboard;

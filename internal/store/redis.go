@@ -569,6 +569,17 @@ func (s *Redis) SetNodeRestricted(roomID, name string, restricted bool) (Node, e
 	}, redisRoomKey(roomID))
 }
 
+// SetNodeHostKey persists the node's SSH host key (authorized_keys format)
+// keyed by its normalized auth key. Re-setting the same value is a no-op that
+// does not commit or advance Room.Rev.
+func (s *Redis) SetNodeHostKey(roomID, key, hostKey string) (Node, error) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	return writeRoom(s, ctx, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
+		return r.setNodeHostKey(key, hostKey)
+	}, redisRoomKey(roomID))
+}
+
 // RemoveNode revokes the node called name.
 func (s *Redis) RemoveNode(roomID, name string) (Node, error) {
 	ctx, cancel := redisCtx()

@@ -1221,3 +1221,71 @@ func TestInfoWatchDevicesAndAttachSSHNoReemit(t *testing.T) {
 		t.Fatal("watch did not exit on cancel")
 	}
 }
+
+func TestMarshalInfoJSONPersistedHostKey(t *testing.T) {
+	t.Parallel()
+	const (
+		sleepingKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISleepingHostKey"
+		offlineKey  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOfflineHostKey"
+		persistedOn = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPersistedOnlineKey"
+		liveOn      = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILiveLeaseHostKey"
+	)
+	admin := store.Device{Name: "admin", Key: "a"}
+	sleepingNode := store.Node{Name: "now-box", Key: "s", HostKey: sleepingKey, Upstream: "now/sb-1"}
+	offlineNode := store.Node{Name: "mac", Key: "m", HostKey: offlineKey}
+	freshNode := store.Node{Name: "never-connected", Key: "f"}
+	onlineNode := store.Node{Name: "gpu", Key: "g", HostKey: persistedOn}
+	room := store.Room{
+		ID:      "hazy-gecko-59",
+		Devices: []store.Device{admin},
+		Nodes:   []store.Node{onlineNode, offlineNode, freshNode, sleepingNode},
+	}
+	online := []mesh.NodeInfo{
+		{Name: "gpu", Key: "g", Platform: "linux/amd64", HostKey: liveOn},
+	}
+	wakeable := func(m store.Node) bool {
+		up, _ := m.UpstreamTarget()
+		return up == "now"
+	}
+
+	b, err := marshalInfoJSONWithAgents(room, store.LookupResult{Room: room, Device: &admin}, online, nil, wakeable)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out infoOutput
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]infoNode{}
+	for _, n := range out.Nodes {
+		byName[n.Name] = n
+	}
+
+	if got := byName["now-box"]; got.Status != nodeStatusSleeping || got.HostKey != sleepingKey {
+		t.Errorf("sleeping node = %+v, want status=%q host_key=%q", got, nodeStatusSleeping, sleepingKey)
+	}
+	if got := byName["mac"]; got.Status != nodeStatusOffline || got.HostKey != offlineKey {
+		t.Errorf("offline node = %+v, want status=%q host_key=%q", got, nodeStatusOffline, offlineKey)
+	}
+	if got := byName["gpu"]; got.Status != nodeStatusOnline || got.HostKey != liveOn {
+		t.Errorf("online node = %+v, want status=%q host_key=%q", got, nodeStatusOnline, liveOn)
+	}
+	if got := byName["never-connected"]; got.Status != nodeStatusOffline || got.HostKey != "" {
+		t.Errorf("never-connected node = %+v, want status=%q host_key empty", got, nodeStatusOffline)
+	}
+	// Verify omitempty: raw JSON for never-connected must not contain "host_key".
+	var raw struct {
+		Nodes []map[string]any `json:"nodes"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range raw.Nodes {
+		if n["name"] == "never-connected" {
+			if _, present := n["host_key"]; present {
+				t.Errorf("never-connected node unexpectedly serialized host_key: %v", n)
+			}
+		}
+	}
+}

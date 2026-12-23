@@ -59,6 +59,7 @@ type Device struct {
 type Node struct {
 	Name       string    `json:"name"` // the node's address: ssh -J tunn.sh <name>
 	Key        string    `json:"key"`
+	HostKey    string    `json:"host_key,omitempty"`
 	Note       string    `json:"note,omitempty"`
 	Restricted bool      `json:"restricted,omitempty"`
 	Upstream   string    `json:"upstream,omitempty"` // "<upstream>/<upstream-name>" (legacy: "<upstream>")
@@ -278,6 +279,7 @@ type Store interface {
 	UpdateNode(roomID, name, newName string) (Node, error)
 	SetNodeNote(roomID, name, note string) (Node, error)
 	SetNodeRestricted(roomID, name string, restricted bool) (Node, error)
+	SetNodeHostKey(roomID, key, hostKey string) (Node, error)
 	RemoveNode(roomID, name string) (Node, error)
 	EnrollNode(roomID, keyLine string, opts EnrollNodeOptions) (Node, error)
 
@@ -652,6 +654,15 @@ func (s *Local) SetNodeNote(roomID, name, note string) (Node, error) {
 func (s *Local) SetNodeRestricted(roomID, name string, restricted bool) (Node, error) {
 	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
 		return r.setNodeRestricted(name, restricted)
+	})
+}
+
+// SetNodeHostKey persists the node's SSH host key (authorized_keys format)
+// keyed by its normalized auth key. Re-setting the same value is a no-op that
+// does not rewrite the room file or advance Room.Rev.
+func (s *Local) SetNodeHostKey(roomID, key, hostKey string) (Node, error) {
+	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
+		return r.setNodeHostKey(key, hostKey)
 	})
 }
 

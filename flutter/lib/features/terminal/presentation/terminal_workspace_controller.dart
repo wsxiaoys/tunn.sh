@@ -35,6 +35,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
       TerminalFloatingController();
   final Map<String, List<RoomAgent>> _snapshotAgentsByHostId = {};
   final Map<String, List<RoomAgent>> _snapshotAgentsByName = {};
+  final Map<String, String> _hostKeysByHostId = {};
+  final Map<String, String> _hostKeysByName = {};
   final Set<VoidCallback> _cancelResumeGates = {};
   int _activeIndex = 0;
   TerminalEnterSequence _enterSequence = TerminalEnterSequence.cr;
@@ -99,9 +101,17 @@ class TerminalWorkspaceController extends ChangeNotifier {
   void syncRoomNodes(List<RoomNode> nodes) {
     _snapshotAgentsByHostId.clear();
     _snapshotAgentsByName.clear();
+    _hostKeysByHostId.clear();
+    _hostKeysByName.clear();
     for (final node in nodes) {
-      _snapshotAgentsByHostId[roomNodeHostId(node.name)] = node.agents;
+      final hostId = roomNodeHostId(node.name);
+      _snapshotAgentsByHostId[hostId] = node.agents;
       _snapshotAgentsByName[node.name] = node.agents;
+      final trimmedHostKey = node.hostKey.trim();
+      if (trimmedHostKey.isNotEmpty) {
+        _hostKeysByHostId[hostId] = trimmedHostKey;
+        _hostKeysByName[node.name] = trimmedHostKey;
+      }
     }
     for (final session in _sessions) {
       final agents =
@@ -109,6 +119,12 @@ class TerminalWorkspaceController extends ChangeNotifier {
           _snapshotAgentsByName[session.host.name];
       if (agents != null) {
         session.updateSnapshotAgents(agents);
+      }
+      final hostKey =
+          _hostKeysByHostId[session.host.id] ??
+          _hostKeysByName[session.host.name];
+      if (hostKey != null) {
+        session.updateHostKey(hostKey);
       }
     }
   }
@@ -222,6 +238,12 @@ class TerminalWorkspaceController extends ChangeNotifier {
         }
         unawaited(_closeDetached(existing));
       } else {
+        final effectiveHostKey = host.hostKey.trim().isNotEmpty
+            ? host.hostKey
+            : (_hostKeysByHostId[host.id] ?? _hostKeysByName[host.name] ?? '');
+        if (effectiveHostKey.isNotEmpty) {
+          existing.updateHostKey(effectiveHostKey);
+        }
         if (snapshotAgents != null || resolvedAgents.isNotEmpty) {
           existing.updateSnapshotAgents(resolvedAgents);
         }
@@ -238,9 +260,16 @@ class TerminalWorkspaceController extends ChangeNotifier {
       }
     }
 
+    final initialHostKey = host.hostKey.trim().isNotEmpty
+        ? host.hostKey
+        : (_hostKeysByHostId[host.id] ?? _hostKeysByName[host.name] ?? '');
+    final resolvedHost = initialHostKey != host.hostKey
+        ? host.copyWith(hostKey: initialHostKey)
+        : host;
+
     late final TerminalSessionController session;
     session = TerminalSessionController(
-      host: host,
+      host: resolvedHost,
       repository: _repository,
       enterSequence: _enterSequence,
       autoResize: _autoResize,
@@ -257,6 +286,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
       },
       eventSink: _eventSink,
       latencyTracker: _latencyTracker,
+      resolveHostKey: () =>
+          _hostKeysByHostId[host.id] ?? _hostKeysByName[host.name],
     );
     void listener() => _handleSessionChanged(session);
     _sessionListeners[session] = listener;
@@ -305,6 +336,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
     if (session == null) {
       session = open(host, snapshotAgents: snapshotAgents, activate: false);
       createdNew = true;
+    } else if (host.hostKey.trim().isNotEmpty) {
+      session.updateHostKey(host.hostKey);
     }
 
     if (!session.isConnected || !session.isSessionAlive) {

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	gossh "golang.org/x/crypto/ssh"
 )
@@ -229,6 +230,74 @@ func TestSetNodeRestricted(t *testing.T) {
 		t.Fatalf("missing node: %v", err)
 	}
 	if _, err := s.SetNodeRestricted("no-such-room", "sandbox", true); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("missing room: %v", err)
+	}
+}
+
+func TestSetNodeHostKey(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	box := newKey(t)
+	if _, err := s.AddNode(room.ID, box, "sandbox"); err != nil {
+		t.Fatal(err)
+	}
+	r0, _, _ := s.Room(room.ID)
+	if r0.Nodes[0].HostKey != "" {
+		t.Fatalf("new node HostKey = %q, want empty", r0.Nodes[0].HostKey)
+	}
+
+	const hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISandboxHostKey"
+	if n, err := s.SetNodeHostKey(room.ID, box, "  "+hostKey+"\n"); err != nil || n.HostKey != hostKey {
+		t.Fatalf("SetNodeHostKey: (%+v, %v), want HostKey=%q", n, err, hostKey)
+	}
+	r1, _, _ := s.Room(room.ID)
+	if r1.Rev != r0.Rev+1 {
+		t.Fatalf("SetNodeHostKey Rev = %d, want %d", r1.Rev, r0.Rev+1)
+	}
+
+	// Re-setting the unchanged host key is a no-op: neither Rev nor the room
+	// file on disk is updated.
+	roomPath := filepath.Join(dir, RoomFile(room.ID))
+	sentinel := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(roomPath, sentinel, sentinel); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.SetNodeHostKey(room.ID, box, hostKey); err != nil || n.HostKey != hostKey {
+		t.Fatalf("repeat SetNodeHostKey: (%+v, %v)", n, err)
+	}
+	r2, _, _ := s.Room(room.ID)
+	if r2.Rev != r1.Rev {
+		t.Fatalf("no-op SetNodeHostKey advanced Rev %d -> %d", r1.Rev, r2.Rev)
+	}
+	info, err := os.Stat(roomPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(sentinel) {
+		t.Fatalf("no-op SetNodeHostKey rewrote %s (modtime %v != %v)", roomPath, info.ModTime(), sentinel)
+	}
+
+	// Persisted host key round-trips through reload.
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, ok, _ := s2.Lookup(box); !ok || !res.IsNode() || res.Node.HostKey != hostKey {
+		t.Fatalf("reloaded node HostKey = %+v, want %q", res.Node, hostKey)
+	}
+
+	if _, err := s.SetNodeHostKey(room.ID, newKey(t), hostKey); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("missing node: %v", err)
+	}
+	if _, err := s.SetNodeHostKey("no-such-room", box, hostKey); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("missing room: %v", err)
 	}
 }
