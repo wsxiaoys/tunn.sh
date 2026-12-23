@@ -57,8 +57,13 @@ func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 		}
 		s.lastRecv = s.clockNow()
 		s.recvSeq++
-		s.awaitingPeer = false
-		s.awaitingSince = time.Time{}
+		// A PONG replying to a PING sent before the pending data write only
+		// proves the link was alive when that PING left; it must not cancel
+		// the write-triggered liveness probe for the newer write.
+		if typ != framePong || !s.awaitingPeer || len(s.pingSent) == 0 || !s.pingSent[0].Before(s.awaitingSince) {
+			s.awaitingPeer = false
+			s.awaitingSince = time.Time{}
+		}
 		s.broadcastRecvLocked()
 		switch typ {
 		case frameData:
