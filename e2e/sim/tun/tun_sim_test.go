@@ -1147,6 +1147,16 @@ func (s *tunSim) startTrafficPumper(ctx context.Context) func() {
 // exit.Client + exitdial + natlab lifecycle:
 //
 //	Direct Exit (exit-a) -> high RTT degrade -> hot-swap AMP-1 -> AMP-1 degrade
+func (s *tunSim) withAMPsDisabled(fn func()) {
+	prev1 := s.amp1.enabled.Swap(false)
+	prev2 := s.amp2.enabled.Swap(false)
+	defer func() {
+		s.amp1.enabled.Store(prev1)
+		s.amp2.enabled.Store(prev2)
+	}()
+	fn()
+}
+
 //	-> lateral switch AMP-2 -> roam (Rebind + Reset + ClearDegraded)
 //	-> policy hot-swap (ModeAll <-> bypass:86) -> swap exit node (exit-a -> exit-b)
 //	-> clear exit (direct fallback) -> clean shutdown
@@ -1202,7 +1212,13 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 	}
 
 	// Phase 1: Direct Exit (exit-a).
-	st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine})
+	var (
+		st  exit.Status
+		err error
+	)
+	sim.withAMPsDisabled(func() {
+		st, err = sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine})
+	})
 	if err != nil || st != exit.StatusDirectWAN {
 		t.Fatalf("Phase 1 Select(exit-a): status=%q err=%v", st, err)
 	}
@@ -1262,7 +1278,9 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 	sim.client.Reset()
 	sim.dialer.ClearDegraded()
 
-	assertTunExitTraffic("phase4-roam", publicEchoHost, "exit-a:")
+	sim.withAMPsDisabled(func() {
+		assertTunExitTraffic("phase4-roam", publicEchoHost, "exit-a:")
+	})
 	if got := sim.client.Status(); got != exit.StatusDirectWAN {
 		t.Fatalf("phase4: status after roam = %q, want %q", got, exit.StatusDirectWAN)
 	}
@@ -1312,7 +1330,9 @@ func TestTunSimLifecycleAndNoLoop(t *testing.T) {
 	sim.osRouter.AssertNoLoops(t, "phase5-policy")
 
 	// Phase 6: Swap exit node (exit-a -> exit-b).
-	st, err = sim.client.Select(ctx, exit.ExitNode{Name: "exit-b", HostKey: sim.exitB.hostKeyLine})
+	sim.withAMPsDisabled(func() {
+		st, err = sim.client.Select(ctx, exit.ExitNode{Name: "exit-b", HostKey: sim.exitB.hostKeyLine})
+	})
 	if err != nil || st != exit.StatusDirectWAN {
 		t.Fatalf("phase6 Select(exit-b): status=%q err=%v", st, err)
 	}

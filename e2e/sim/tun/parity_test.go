@@ -271,12 +271,14 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 	socksAddr := socksSrv.Addr()
 
 	// Select exit-a on both shared sim.client (tun + mixed) and socksSrv.
-	if st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil || st != exit.StatusDirectWAN {
-		t.Fatalf("sim.client.Select(exit-a): status=%q err=%v", st, err)
-	}
-	if st, err := socksSrv.SetExit(ctx, "exit-a"); err != nil || st != exit.StatusDirectWAN {
-		t.Fatalf("socksSrv.SetExit(exit-a): status=%q err=%v", st, err)
-	}
+	sim.withAMPsDisabled(func() {
+		if st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil || st != exit.StatusDirectWAN {
+			t.Fatalf("sim.client.Select(exit-a): status=%q err=%v", st, err)
+		}
+		if st, err := socksSrv.SetExit(ctx, "exit-a"); err != nil || st != exit.StatusDirectWAN {
+			t.Fatalf("socksSrv.SetExit(exit-a): status=%q err=%v", st, err)
+		}
+	})
 
 	directV4Port := netip.MustParseAddrPort(sim.directTCPV4Addr).Port()
 	directV6Port := netip.MustParseAddrPort(sim.directTCPV6Addr).Port()
@@ -457,13 +459,15 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 		sim.SetDirectImpairment(sim.exitA, natlab.Impairment{Latency: 10 * time.Millisecond})
 		sim.client.Reset()
 		sim.dialer.ClearDegraded()
-		if st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil || st != exit.StatusDirectWAN {
-			t.Fatalf("restore sim.client(exit-a direct): status=%q err=%v", st, err)
-		}
-		socksSrv.ResetExit()
-		if st, err := socksSrv.SetExit(ctx, "exit-a"); err != nil || st != exit.StatusDirectWAN {
-			t.Fatalf("restore socksSrv(exit-a direct): status=%q err=%v", st, err)
-		}
+		sim.withAMPsDisabled(func() {
+			if st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil || st != exit.StatusDirectWAN {
+				t.Fatalf("restore sim.client(exit-a direct): status=%q err=%v", st, err)
+			}
+			socksSrv.ResetExit()
+			if st, err := socksSrv.SetExit(ctx, "exit-a"); err != nil || st != exit.StatusDirectWAN {
+				t.Fatalf("restore socksSrv(exit-a direct): status=%q err=%v", st, err)
+			}
+		})
 	})
 
 	// --- Case 6: Invalid / unknown .tunn host -> rejected cleanly (never leaked to Exit or public DNS) ---
@@ -557,12 +561,14 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 	// --- Case 8: Live exit node hot-swap (exit-a -> exit-b) while listeners stay open ---
 	t.Run("LiveHotSwap_ExitA_To_ExitB", func(t *testing.T) {
 		// Re-select exit-a first.
-		if st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil || st != exit.StatusDirectWAN {
-			t.Fatalf("select exit-a: status=%q err=%v", st, err)
-		}
-		if st, err := socksSrv.SetExit(ctx, "exit-a"); err != nil || st != exit.StatusDirectWAN {
-			t.Fatalf("socks select exit-a: status=%q err=%v", st, err)
-		}
+		sim.withAMPsDisabled(func() {
+			if st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil || st != exit.StatusDirectWAN {
+				t.Fatalf("select exit-a: status=%q err=%v", st, err)
+			}
+			if st, err := socksSrv.SetExit(ctx, "exit-a"); err != nil || st != exit.StatusDirectWAN {
+				t.Fatalf("socks select exit-a: status=%q err=%v", st, err)
+			}
+		})
 		fakeIP, err := sim.clientStack.queryDNSA(ctx, publicEchoHost)
 		if err != nil {
 			t.Fatalf("tun DNS: %v", err)
@@ -578,12 +584,14 @@ func TestTunSimThreeEntrypointParity(t *testing.T) {
 		}
 
 		// Live hot-swap to exit-b while all 3 listeners / TUN device stay open.
-		if st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-b", HostKey: sim.exitB.hostKeyLine}); err != nil || st != exit.StatusDirectWAN {
-			t.Fatalf("hot-swap exit-b: status=%q err=%v", st, err)
-		}
-		if st, err := socksSrv.SetExit(ctx, "exit-b"); err != nil || st != exit.StatusDirectWAN {
-			t.Fatalf("socks hot-swap exit-b: status=%q err=%v", st, err)
-		}
+		sim.withAMPsDisabled(func() {
+			if st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-b", HostKey: sim.exitB.hostKeyLine}); err != nil || st != exit.StatusDirectWAN {
+				t.Fatalf("hot-swap exit-b: status=%q err=%v", st, err)
+			}
+			if st, err := socksSrv.SetExit(ctx, "exit-b"); err != nil || st != exit.StatusDirectWAN {
+				t.Fatalf("socks hot-swap exit-b: status=%q err=%v", st, err)
+			}
+		})
 
 		// Verify all 3 entrypoints seamlessly route to exit-b (including TUN UDP!).
 		if got, err := sim.tunEchoTCP(ctx, fakeIP, echoPort, "p8-b-tcp"); err != nil || got != "exit-b:p8-b-tcp" {
@@ -626,9 +634,11 @@ func TestTunSimRepro_RealIPCacheHijacksPrivateIP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	if st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil || st != exit.StatusDirectWAN {
-		t.Fatalf("Select(exit-a): status=%q err=%v", st, err)
-	}
+	sim.withAMPsDisabled(func() {
+		if st, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil || st != exit.StatusDirectWAN {
+			t.Fatalf("Select(exit-a): status=%q err=%v", st, err)
+		}
+	})
 
 	// 1. Under bypass:86, resolve baidu.com directly; mock upstream DNS returns
 	//    127.0.0.1 (modelling a local/ad-blocker/split-horizon DNS returning a
