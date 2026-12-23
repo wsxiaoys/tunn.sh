@@ -92,17 +92,24 @@ func (c *Client) acquireSession(ctx context.Context) (*managedSession, uint64, e
 			c.mu.Unlock()
 			return nil, 0, errors.New("exit: nil DialFunc")
 		}
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return nil, 0, err
+		}
 
 		// Lazy re-dial for the currently selected node.
 		node := c.node
 		myGen := c.gen
 		waitCh := make(chan struct{})
+		dialCtx, dialCancel := context.WithCancel(ctx)
 		c.dialWait = waitCh
+		c.dialCancel = dialCancel
 		c.mu.Unlock()
 
 		c.logf("exit: redialing node=%s", node.Name)
-		dialCtx := c.contextWithExcludedRelays(ctx, node.Name, "")
+		dialCtx = c.contextWithExcludedRelays(dialCtx, node.Name, "")
 		res, err := c.dialFn(dialCtx, node)
+		dialCancel()
 		out := c.commitDial(res, err, dialCommitOpts{
 			node:             node,
 			myGen:            myGen,
