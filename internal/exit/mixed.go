@@ -626,7 +626,14 @@ func closeWrite(c net.Conn) {
 
 const mixedHalfCloseGrace = 5 * time.Second
 
-func spliceConns(client, upstream net.Conn) {
+func spliceConns(ctx context.Context, client, upstream net.Conn) {
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, func() {
+			_ = client.Close()
+			_ = upstream.Close()
+		})
+		defer stop()
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
