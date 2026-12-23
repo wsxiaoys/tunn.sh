@@ -213,7 +213,7 @@ func (s *Server) cmdInviteApprove(sess ssh.Session, res store.LookupResult, ok b
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
-	if l.Kind == pair.KindDevice && opts.has("--restricted") {
+	if l.Kind == pair.KindDevice && opts.flag("--restricted") {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: --restricted is only valid for node invites")
 		fmt.Fprintln(sess.Stderr())
 		s.writeInviteApproveHelp(sess.Stderr())

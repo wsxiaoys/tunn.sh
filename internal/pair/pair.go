@@ -255,7 +255,12 @@ func (r *Registry) Get(roomID, secret string) (*Link, error) {
 	if err != nil {
 		return nil, err
 	}
-	l.reg = r
+	// Local links already carry their registry from Create; assigning it again
+	// on the shared *Link would race with concurrent readers. Only Redis
+	// lookups return a fresh handle.
+	if l.reg == nil {
+		l.reg = r
+	}
 	return l, nil
 }
 
