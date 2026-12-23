@@ -437,11 +437,20 @@ class TunnPushBridge internal constructor(
         if (!pushKeyStore.isLiveActivityEnabled()) {
             return
         }
+        val working = counts.working.toInt()
+        val blocked = counts.blocked.toInt()
+        val error = counts.error.toInt()
+        val done = counts.done.toInt()
+        if (maxOf(0, working) + maxOf(0, blocked) + maxOf(0, error) == 0 &&
+            !liveSummaryNotifier.isShown()
+        ) {
+            return
+        }
         liveSummaryNotifier.show(
-            working = counts.working.toInt(),
-            blocked = counts.blocked.toInt(),
-            error = counts.error.toInt(),
-            done = counts.done.toInt(),
+            working = working,
+            blocked = blocked,
+            error = error,
+            done = done,
             isEnd = false,
         )
     }

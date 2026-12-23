@@ -692,4 +692,99 @@ class TunnVpnBridgeTest {
             TunnVpnRuntime.resetForTest()
         }
     }
+
+    @Test
+    fun setRoutePolicyDoesNotMutateCacheBeforeSuccessOrWhenInactive() {
+        TunnVpnRuntime.resetForTest()
+        try {
+            var policyReply: () -> String = { """{"ok":true,"policy":"bypass:86"}""" }
+            TunnVpnRuntime.nativeApi = object : TunnVpnNativeApi {
+                override fun registerProtect(vpnService: VpnService): Boolean = true
+                override fun clearProtect() = Unit
+                override fun registerStatusCallback(callback: TunnVpnStatusCallback): Boolean = true
+                override fun clearStatusCallback() = Unit
+                override fun start(
+                    fd: Int,
+                    mtu: Int,
+                    relay: String,
+                    user: String,
+                    keyPEM: String,
+                    hostKeyLine: String,
+                    nodesJSON: String,
+                    exitNode: String,
+                    routePolicy: String,
+                    upstreamDNS: String,
+                ): String = """{"id":"tun-policy","node":"tokyo","status":"direct_wan"}"""
+
+                override fun stop(id: String): String = """{"ok":true}"""
+                override fun updateNodes(id: String, nodesJSON: String): String = """{"ok":true}"""
+                override fun setExit(id: String, nodeName: String): String = """{"ok":true}"""
+                override fun setRoutePolicy(id: String, policy: String): String = policyReply()
+                override fun setRewriteHosts(id: String, originsJSON: String): String = """{"ok":true}"""
+                override fun status(id: String): String = """{"ok":true}"""
+            }
+
+            TunnVpnRuntime.postMainOverride = { it() }
+            TunnVpnRuntime.executorOverride = { it.run() }
+            TunnVpnRuntime.startForegroundServiceOverride = { _, _ -> }
+            TunnVpnRuntime.isProfileInstalledOverride = { true }
+
+            // 1. Inactive tunnel: must fail and leave cached routePolicy unchanged.
+            var inactiveResult: Result<Unit>? = null
+            TunnVpnRuntime.setRoutePolicy("only:86") { inactiveResult = it }
+            assertTrue(inactiveResult?.isFailure == true)
+            assertEquals("", TunnVpnRuntime.currentSnapshot(true).routePolicy)
+
+            val context = mock(Context::class.java)
+            `when`(context.applicationContext).thenReturn(context)
+            val pfd = mock(ParcelFileDescriptor::class.java)
+            `when`(pfd.detachFd()).thenReturn(42)
+            val service = mock(TunnVpnService::class.java)
+            `when`(service.establishTun()).thenReturn(pfd)
+
+            val params = TunnVpnStartParams(
+                relay = "tunn.sh:22",
+                user = "tunn.sh",
+                keyPEM = "KEY",
+                hostKeyLine = "ssh-ed25519 AAAA",
+                nodesJSON = "[]",
+                exitNode = "tokyo",
+                routePolicy = "initial:1",
+                upstreamDNS = "",
+            )
+            TunnVpnRuntime.requestStart(context, params) {}
+            TunnVpnRuntime.onServiceStart(service)
+            assertEquals("initial:1", TunnVpnRuntime.currentSnapshot(true).routePolicy)
+
+            // 2. Native RPC returns ok=false: must fail and preserve "initial:1".
+            policyReply = { """{"ok":false,"error":"invalid policy"}""" }
+            var errResult: Result<Unit>? = null
+            TunnVpnRuntime.setRoutePolicy("bad") { errResult = it }
+            assertTrue(errResult?.isFailure == true)
+            assertEquals("initial:1", TunnVpnRuntime.currentSnapshot(true).routePolicy)
+
+            // 3. Native RPC throws: must fail and preserve "initial:1".
+            policyReply = { throw RuntimeException("jni boom") }
+            var throwResult: Result<Unit>? = null
+            TunnVpnRuntime.setRoutePolicy("throw") { throwResult = it }
+            assertTrue(throwResult?.isFailure == true)
+            assertEquals("initial:1", TunnVpnRuntime.currentSnapshot(true).routePolicy)
+
+            // 4. Native RPC succeeds with explicit policy: updates cache to response policy.
+            policyReply = { """{"ok":true,"policy":"bypass:86"}""" }
+            var okResult: Result<Unit>? = null
+            TunnVpnRuntime.setRoutePolicy("only:86") { okResult = it }
+            assertTrue(okResult?.isSuccess == true)
+            assertEquals("bypass:86", TunnVpnRuntime.currentSnapshot(true).routePolicy)
+
+            // 5. Native RPC succeeds with ok=true and no policy field: falls back to requested policy.
+            policyReply = { """{"ok":true}""" }
+            var fallbackResult: Result<Unit>? = null
+            TunnVpnRuntime.setRoutePolicy("only:86") { fallbackResult = it }
+            assertTrue(fallbackResult?.isSuccess == true)
+            assertEquals("only:86", TunnVpnRuntime.currentSnapshot(true).routePolicy)
+        } finally {
+            TunnVpnRuntime.resetForTest()
+        }
+    }
 }

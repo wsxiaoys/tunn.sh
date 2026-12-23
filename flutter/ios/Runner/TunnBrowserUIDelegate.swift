@@ -2,10 +2,10 @@ import UIKit
 import WebKit
 
 extension TunnBrowserPlatformView: WKUIDelegate {
-  /// Routes a `target="_blank"` request to the Dart side as an `onOpenNewTab`
-  /// event, so the workspace can open (and activate) a real new tab backed by
-  /// its own `WKWebView`. A request carrying no URL falls back to loading in
-  /// place, since there is nothing to open.
+  /// Routes a `target="_blank"` request through `BrowserNavigationPolicy` so
+  /// web schemes open a real new tab, allowlisted external schemes hand off to
+  /// `UIApplication.shared.open`, and disallowed schemes are dropped. A request
+  /// carrying no URL falls back to loading in place.
   func webView(
     _ webView: WKWebView,
     createWebViewWith configuration: WKWebViewConfiguration,
@@ -14,12 +14,25 @@ extension TunnBrowserPlatformView: WKUIDelegate {
   ) -> WKWebView? {
     if navigationAction.targetFrame == nil {
       if let url = navigationAction.request.url {
-        emitOpenNewTab(url.absoluteString)
+        handleNewTabRequest(url: url)
       } else {
         webView.load(navigationAction.request)
       }
     }
     return nil
+  }
+
+  func handleNewTabRequest(url: URL) {
+    switch BrowserNavigationPolicy.schemeDecision(forScheme: url.scheme) {
+    case .allowInWebView:
+      emitOpenNewTab(url.absoluteString)
+    case .openExternally:
+      DispatchQueue.main.async {
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+      }
+    case .block:
+      break
+    }
   }
 
   /// Shows the standard iOS link long-press menu for a link element: open it in
@@ -43,7 +56,7 @@ extension TunnBrowserPlatformView: WKUIDelegate {
         title: "Open in New Tab",
         image: UIImage(systemName: "plus.square.on.square")
       ) { _ in
-        self?.emitOpenNewTab(url.absoluteString)
+        self?.handleNewTabRequest(url: url)
       }
       let copyLink = UIAction(
         title: "Copy Link",

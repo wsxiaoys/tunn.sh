@@ -112,6 +112,11 @@ struct BrowserTerminationReloadGuard {
   mutating func recordDidFinish() {
     consecutiveTerminationReloads = 0
   }
+
+  mutating func reset() {
+    consecutiveTerminationReloads = 0
+    lastProcessTerminationReload = nil
+  }
 }
 
 /// Tracks the scroll direction and emits `chromeCollapsed` transitions:

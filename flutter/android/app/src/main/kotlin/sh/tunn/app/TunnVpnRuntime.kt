@@ -324,10 +324,7 @@ internal object TunnVpnRuntime {
     }
 
     fun setRoutePolicy(policy: String, callback: (Result<Unit>) -> Unit) {
-        val tunId = synchronized(lock) {
-            routePolicy = policy
-            activeTunId
-        }
+        val tunId = synchronized(lock) { activeTunId }
         if (tunId == null) {
             postMain { callback(Result.failure(IllegalStateException("System VPN tunnel is not active."))) }
             return
@@ -345,8 +342,8 @@ internal object TunnVpnRuntime {
                 return@runOnWorker
             }
             synchronized(lock) {
-                if (activeTunId == tunId && (!parsed.policy.isNullOrEmpty() || policy.isEmpty())) {
-                    routePolicy = parsed.policy ?: policy
+                if (activeTunId == tunId) {
+                    routePolicy = parsed.policy?.takeIf { it.isNotEmpty() } ?: policy
                 }
             }
             postMain { callback(Result.success(Unit)) }

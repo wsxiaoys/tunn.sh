@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import io.flutter.embedding.engine.FlutterEngine
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Handle returned by [NetworkPathScheduler.schedule] to cancel a pending task.
@@ -256,29 +257,51 @@ class NetworkPathTracker(
  * Dart over Pigeon's `TunnNetworkEventApi` using
  * [ConnectivityManager.registerDefaultNetworkCallback].
  */
-class TunnNetworkPathMonitor(context: Context) : NetworkPathEventsStreamHandler() {
+class TunnNetworkPathMonitor internal constructor(
+    context: Context,
+    private val scheduler: NetworkPathScheduler,
+    private val isMainThread: () -> Boolean,
+    private val postMain: (() -> Unit) -> Unit,
+) : NetworkPathEventsStreamHandler() {
+    constructor(context: Context) : this(
+        context = context,
+        mainHandler = Handler(Looper.getMainLooper()),
+    )
+
+    private constructor(
+        context: Context,
+        mainHandler: Handler,
+    ) : this(
+        context = context,
+        scheduler = MainHandlerScheduler(mainHandler),
+        isMainThread = { Looper.myLooper() == Looper.getMainLooper() },
+        postMain = { block -> mainHandler.post(block) },
+    )
+
     private val appContext = context.applicationContext
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val scheduler = MainHandlerScheduler(mainHandler)
     private var eventChannel: NetworkPathEventsEventChannel? = null
     private var eventSink: PigeonEventSink<BridgeNetworkPathSnapshot>? = null
+    private val eventSinkGeneration = AtomicLong(0L)
     private var interfacesChannel: NetworkInterfacesEventsEventChannel? = null
     private var interfacesSink: PigeonEventSink<BridgeNetworkInterfacesSnapshot>? = null
+    private val interfacesSinkGeneration = AtomicLong(0L)
     @Volatile
     private var callback: ConnectivityManager.NetworkCallback? = null
 
-    private val interfacesStreamHandler = object : NetworkInterfacesEventsStreamHandler() {
+    internal val interfacesStreamHandler = object : NetworkInterfacesEventsStreamHandler() {
         override fun onListen(
             p0: Any?,
             sink: PigeonEventSink<BridgeNetworkInterfacesSnapshot>,
         ) {
             interfacesSink = sink
+            interfacesSinkGeneration.incrementAndGet()
             ensureMonitoring()
             emitInterfacesSnapshot()
         }
 
         override fun onCancel(p0: Any?) {
             interfacesSink = null
+            interfacesSinkGeneration.incrementAndGet()
             stopMonitoringIfIdle()
         }
     }
@@ -289,11 +312,16 @@ class TunnNetworkPathMonitor(context: Context) : NetworkPathEventsStreamHandler(
         scheduler = scheduler,
         onEmit = { snapshot ->
             val enriched = attachInterfacesSnapshot(snapshot)
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                eventSink?.success(enriched)
-            } else {
-                mainHandler.post {
+            val expectedGen = eventSinkGeneration.get()
+            if (isMainThread()) {
+                if (eventSinkGeneration.get() == expectedGen) {
                     eventSink?.success(enriched)
+                }
+            } else {
+                postMain {
+                    if (eventSinkGeneration.get() == expectedGen) {
+                        eventSink?.success(enriched)
+                    }
                 }
             }
         },
@@ -317,9 +345,11 @@ class TunnNetworkPathMonitor(context: Context) : NetworkPathEventsStreamHandler(
         eventChannel?.setStreamHandler(null)
         eventChannel = null
         eventSink = null
+        eventSinkGeneration.incrementAndGet()
         interfacesChannel?.setStreamHandler(null)
         interfacesChannel = null
         interfacesSink = null
+        interfacesSinkGeneration.incrementAndGet()
     }
 
     override fun onListen(
@@ -327,6 +357,7 @@ class TunnNetworkPathMonitor(context: Context) : NetworkPathEventsStreamHandler(
         sink: PigeonEventSink<BridgeNetworkPathSnapshot>,
     ) {
         eventSink = sink
+        eventSinkGeneration.incrementAndGet()
         val alreadyMonitoring = callback != null
         ensureMonitoring()
         if (alreadyMonitoring) {
@@ -343,6 +374,7 @@ class TunnNetworkPathMonitor(context: Context) : NetworkPathEventsStreamHandler(
 
     override fun onCancel(p0: Any?) {
         eventSink = null
+        eventSinkGeneration.incrementAndGet()
         stopMonitoringIfIdle()
     }
 
@@ -429,10 +461,12 @@ class TunnNetworkPathMonitor(context: Context) : NetworkPathEventsStreamHandler(
     }
 
     private fun emitInterfacesSnapshot() {
-        mainHandler.post {
-            val sink = interfacesSink ?: return@post
+        val expectedGen = interfacesSinkGeneration.get()
+        postMain {
+            if (interfacesSinkGeneration.get() != expectedGen) return@postMain
+            val sink = interfacesSink ?: return@postMain
             val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return@post
+                ?: return@postMain
             sink.success(buildInterfacesSnapshot(cm))
         }
     }
