@@ -138,8 +138,62 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 		{Mode: exitroute.ModeOnly, Code: 86},
 	}
 
+	// Run continuous background TUN DNS+TCP+UDP traffic concurrently with the
+	// chaos step loop (policy hot-swaps, exit swaps, roams, blackholes, and
+	// asymmetric impairments) to catch deadlocks and routing loops under load.
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		domains := []string{publicEchoHost, cnBypassHost, directTestHost, "unknown.tunn"}
+		i := 0
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			default:
+			}
+			dom := domains[i%len(domains)]
+			i++
+			bctx, bcancel := context.WithTimeout(bgCtx, 350*time.Millisecond)
+			ip, err := sim.clientStack.queryDNSA(bctx, dom)
+			if err == nil && ip.IsValid() {
+				port := echoPort
+				if ip == netip.MustParseAddr("127.0.0.1") {
+					port = netip.MustParseAddrPort(sim.directTCPV4Addr).Port()
+				}
+				_, _ = sim.tunEchoTCP(bctx, ip, port, fmt.Sprintf("bg-tcp-%d", i))
+				udpPort := echoPort
+				if ip == netip.MustParseAddr("127.0.0.1") {
+					udpPort = sim.directUDPV4Addr.Port()
+				}
+				_, _ = sim.tunEchoUDP(bctx, ip, udpPort, fmt.Sprintf("bg-udp-%d", i))
+			}
+			bcancel()
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-time.After(35 * time.Millisecond):
+			}
+		}
+	}()
+	defer func() {
+		bgCancel()
+		bgWG.Wait()
+	}()
+
+	var pendingDirectRestore *simExitNode
+
 	for step := 0; step < steps; step++ {
-		switch rng.Intn(9) {
+		if pendingDirectRestore != nil {
+			target := pendingDirectRestore
+			pendingDirectRestore = nil
+			record(fmt.Sprintf("step %d: restore-direct-blackhole(%s)", step, target.name))
+			sim.BlackholeDirect(target, false)
+		}
+
+		switch rng.Intn(13) {
 		case 0: // Degrade direct link on exit-a or exit-b
 			target := sim.exitA
 			if rng.Intn(2) == 1 {
@@ -241,11 +295,77 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 				}(w, dom)
 			}
 			wg.Wait()
+
+		case 9: // Direct blackhole (full endpoint blackhole for one step or existing-flow blackhole)
+			target := sim.exits[activeNode]
+			if target == nil {
+				target = sim.exitA
+			}
+			if rng.Intn(2) == 0 {
+				record(fmt.Sprintf("step %d: blackhole-direct(%s)", step, target.name))
+				sim.BlackholeDirect(target, true)
+				pendingDirectRestore = target
+			} else {
+				blocked := target.ep.BlackholeExistingFlows()
+				record(fmt.Sprintf("step %d: blackhole-direct-flows(%s, count=%d)", step, target.name, len(blocked)))
+			}
+
+		case 10: // AMP hard blackhole (amp-1 or amp-2)
+			amp := sim.amps[rng.Intn(len(sim.amps))]
+			record(fmt.Sprintf("step %d: blackhole-amp(%s)", step, amp.name))
+			sim.BlackholeAMP(amp, true)
+
+		case 11: // Asymmetric downlink-only or uplink-only loss (direct or AMP)
+			loss := 0.25 + float64(rng.Intn(30))/100.0
+			lat := time.Duration(20+rng.Intn(120)) * time.Millisecond
+			uplinkOnly := rng.Intn(2) == 1
+			if rng.Intn(2) == 0 {
+				target := sim.exitA
+				if rng.Intn(2) == 1 {
+					target = sim.exitB
+				}
+				if uplinkOnly {
+					record(fmt.Sprintf("step %d: asym-uplink-direct(%s, lat=%s, loss=%.2f)", step, target.name, lat, loss))
+					sim.SetDirectUplinkImpairment(target, natlab.Impairment{Latency: lat, LossRate: loss})
+				} else {
+					record(fmt.Sprintf("step %d: asym-downlink-direct(%s, lat=%s, loss=%.2f)", step, target.name, lat, loss))
+					sim.SetDirectDownlinkImpairment(target, natlab.Impairment{Latency: lat, LossRate: loss})
+				}
+			} else {
+				amp := sim.amps[rng.Intn(len(sim.amps))]
+				if uplinkOnly {
+					record(fmt.Sprintf("step %d: asym-uplink-amp(%s, lat=%s, loss=%.2f)", step, amp.name, lat, loss))
+					sim.SetAMPUplinkImpairment(amp, natlab.Impairment{Latency: lat, LossRate: loss})
+				} else {
+					record(fmt.Sprintf("step %d: asym-downlink-amp(%s, lat=%s, loss=%.2f)", step, amp.name, lat, loss))
+					sim.SetAMPDownlinkImpairment(amp, natlab.Impairment{Latency: lat, LossRate: loss})
+				}
+			}
+
+		case 12: // Compound policy + exit/roam hot-swap while background TUN traffic runs
+			p := policies[rng.Intn(len(policies))]
+			next := sim.exitA
+			if activeNode == "exit-a" {
+				next = sim.exitB
+			}
+			record(fmt.Sprintf("step %d: compound-policy(%s)+roam+select(%s)", step, p.Mode.String(), next.name))
+			sim.eng.SetRoutePolicy(p)
+			sim.RebindClientSockets()
+			sim.client.Reset()
+			sim.dialer.ClearDegraded()
+			sctx, scancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			_, _ = sim.client.Select(sctx, exit.ExitNode{Name: next.name, HostKey: next.hostKeyLine})
+			scancel()
+			activeNode = sim.client.SelectedNode().Name
 		}
 
 		checkInvariants(fmt.Sprintf("step %d", step))
 		time.Sleep(time.Duration(20+rng.Intn(45)) * time.Millisecond)
 	}
+
+	// Stop background TUN traffic before clean restore & final convergence/reap checks.
+	bgCancel()
+	bgWG.Wait()
 
 	// Restore clean links, ModeAll policy, and active exit-a.
 	record("restore-all-clean")

@@ -126,8 +126,20 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	}
 	activeNode := "exit-a"
 
+	var pendingDirectRestore *simExitNode
+
 	for step := 0; step < steps; step++ {
-		switch rng.Intn(11) {
+		if pendingDirectRestore != nil {
+			target := pendingDirectRestore
+			pendingDirectRestore = nil
+			record(fmt.Sprintf("step %d: restore-direct-blackhole(%s)", step, target.name))
+			target.ep.Blackhole(false)
+			if target.altEP != nil {
+				target.altEP.Blackhole(false)
+			}
+		}
+
+		switch rng.Intn(14) {
 		case 0: // Degrade direct link on exit-a or exit-b
 			target := sim.exitA
 			if rng.Intn(2) == 1 {
@@ -217,20 +229,31 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			record(fmt.Sprintf("step %d: blackhole-amp(%s)", step, amp.name))
 			sim.BlackholeAMP(amp, true)
 
-		case 9: // Asymmetric downlink-only loss (direct or AMP)
+		case 9: // Asymmetric downlink-only or uplink-only loss (direct or AMP)
 			loss := 0.25 + float64(rng.Intn(30))/100.0
 			lat := time.Duration(20+rng.Intn(120)) * time.Millisecond
+			uplinkOnly := rng.Intn(2) == 1
 			if rng.Intn(2) == 0 {
 				target := sim.exitA
 				if rng.Intn(2) == 1 {
 					target = sim.exitB
 				}
-				record(fmt.Sprintf("step %d: asym-downlink-direct(%s, lat=%s, loss=%.2f)", step, target.name, lat, loss))
-				sim.SetDirectDownlinkImpairment(target, natlab.Impairment{Latency: lat, LossRate: loss})
+				if uplinkOnly {
+					record(fmt.Sprintf("step %d: asym-uplink-direct(%s, lat=%s, loss=%.2f)", step, target.name, lat, loss))
+					sim.SetDirectUplinkImpairment(target, natlab.Impairment{Latency: lat, LossRate: loss})
+				} else {
+					record(fmt.Sprintf("step %d: asym-downlink-direct(%s, lat=%s, loss=%.2f)", step, target.name, lat, loss))
+					sim.SetDirectDownlinkImpairment(target, natlab.Impairment{Latency: lat, LossRate: loss})
+				}
 			} else {
 				amp := sim.amps[rng.Intn(len(sim.amps))]
-				record(fmt.Sprintf("step %d: asym-downlink-amp(%s, lat=%s, loss=%.2f)", step, amp.name, lat, loss))
-				sim.SetAMPDownlinkImpairment(amp, natlab.Impairment{Latency: lat, LossRate: loss})
+				if uplinkOnly {
+					record(fmt.Sprintf("step %d: asym-uplink-amp(%s, lat=%s, loss=%.2f)", step, amp.name, lat, loss))
+					sim.SetAMPUplinkImpairment(amp, natlab.Impairment{Latency: lat, LossRate: loss})
+				} else {
+					record(fmt.Sprintf("step %d: asym-downlink-amp(%s, lat=%s, loss=%.2f)", step, amp.name, lat, loss))
+					sim.SetAMPDownlinkImpairment(amp, natlab.Impairment{Latency: lat, LossRate: loss})
+				}
 			}
 
 		case 10: // Concurrent Select / Clear / Reset with active TCP+UDP traffic
@@ -277,6 +300,75 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 					_, _ = sim.client.Select(sctx, exit.ExitNode{Name: next})
 					scancel()
 				}
+			}()
+			wg.Wait()
+			activeNode = sim.client.SelectedNode().Name
+
+		case 11: // Full direct hard-blackhole for one step (forcing AMP fallback)
+			target := sim.exits[activeNode]
+			if target == nil {
+				target = sim.exitA
+			}
+			record(fmt.Sprintf("step %d: hard-blackhole-direct(%s)", step, target.name))
+			target.ep.Blackhole(true)
+			if target.altEP != nil {
+				target.altEP.Blackhole(true)
+			}
+			pendingDirectRestore = target
+			// Drive a brief traffic attempt so health/fallback reacts while blackholed.
+			bctx, bcancel := context.WithTimeout(ctx, 350*time.Millisecond)
+			_ = sim.echoUDP(bctx, fmt.Sprintf("bh-direct-%d", step))
+			bcancel()
+
+		case 12: // Rapid double-AMP failover while direct is degraded, then restore one
+			target := sim.exits[activeNode]
+			if target == nil {
+				target = sim.exitA
+			}
+			restoreIdx := rng.Intn(len(sim.amps))
+			record(fmt.Sprintf("step %d: rapid-double-amp-failover(degrade=%s, restore=%s)", step, target.name, sim.amps[restoreIdx].name))
+			sim.SetDirectImpairment(target, natlab.Impairment{Latency: 140 * time.Millisecond, LossRate: 0.35})
+			sim.BlackholeAMP(sim.amp1, true)
+			time.Sleep(time.Duration(15+rng.Intn(25)) * time.Millisecond)
+			sim.BlackholeAMP(sim.amp2, true)
+			time.Sleep(time.Duration(15+rng.Intn(25)) * time.Millisecond)
+			sim.BlackholeAMP(sim.amps[restoreIdx], false)
+			sim.SetAMPImpairment(sim.amps[restoreIdx], natlab.Impairment{Latency: 25 * time.Millisecond})
+
+		case 13: // Roam racing active dial / probe / traffic burst
+			next := activeNode
+			if next == "" {
+				next = "exit-a"
+			}
+			if rng.Intn(2) == 1 {
+				if next == "exit-a" {
+					next = "exit-b"
+				} else {
+					next = "exit-a"
+				}
+			}
+			record(fmt.Sprintf("step %d: roam-race-dial(%s)", step, next))
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				sctx, scancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+				_, _ = sim.client.Select(sctx, exit.ExitNode{Name: next})
+				scancel()
+			}()
+			go func() {
+				defer wg.Done()
+				bctx, bcancel := context.WithTimeout(ctx, 450*time.Millisecond)
+				defer bcancel()
+				_ = sim.echoTCP(bctx, fmt.Sprintf("roam-race-tcp-%d", step))
+				_ = sim.echoUDP(bctx, fmt.Sprintf("roam-race-udp-%d", step))
+			}()
+			go func() {
+				defer wg.Done()
+				time.Sleep(time.Duration(5+rng.Intn(25)) * time.Millisecond)
+				sim.RebindClientSockets()
+				sim.client.Reset()
+				sim.dialer.ClearDegraded()
 			}()
 			wg.Wait()
 			activeNode = sim.client.SelectedNode().Name

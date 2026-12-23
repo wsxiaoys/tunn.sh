@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -132,13 +133,29 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 		failf("initial echo: %v", err)
 	}
 
+	var (
+		burstWG    sync.WaitGroup
+		burstErrMu sync.Mutex
+		burstErr   error
+	)
+	recordBurstErr := func(err error) {
+		if err == nil {
+			return
+		}
+		burstErrMu.Lock()
+		if burstErr == nil {
+			burstErr = err
+		}
+		burstErrMu.Unlock()
+	}
+
 	roamSeq := 0
 	for step := 0; step < steps; step++ {
 		if err := drv.IntegrityErr(); err != nil {
 			failf("integrity violation before step %d: %v", step, err)
 		}
 
-		switch rng.Intn(10) {
+		switch rng.Intn(14) {
 		case 0: // Blackhole direct UDP
 			record(fmt.Sprintf("step %d: blackhole-direct(true)", step))
 			sim.BlackholeDirect(true)
@@ -147,17 +164,26 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			record(fmt.Sprintf("step %d: blackhole-direct(false)", step))
 			sim.BlackholeDirect(false)
 
-		case 2: // Degrade direct UDP (symmetric or asymmetric)
+		case 2: // Degrade direct UDP (symmetric, downlink-only, or uplink-only)
 			lat := time.Duration(80+rng.Intn(160)) * time.Millisecond
-			loss := 0.05 + float64(rng.Intn(35))/100.0
-			if rng.Intn(2) == 0 {
+			switch rng.Intn(3) {
+			case 0:
+				loss := 0.05 + float64(rng.Intn(35))/100.0
 				record(fmt.Sprintf("step %d: degrade-direct-sym(lat=%s, loss=%.2f)", step, lat, loss))
 				sim.SetDirectImpairment(natlab.Impairment{Latency: lat, LossRate: loss})
-			} else {
+			case 1:
+				loss := 0.05 + float64(rng.Intn(35))/100.0
 				record(fmt.Sprintf("step %d: degrade-direct-downlink(lat=%s, loss=%.2f)", step, lat, loss))
 				sim.SetDirectAsymmetricImpairment(
 					natlab.Impairment{Latency: opts.directLatency},
 					natlab.Impairment{Latency: lat, LossRate: loss},
+				)
+			default:
+				loss := 0.30 + float64(rng.Intn(21))/100.0
+				record(fmt.Sprintf("step %d: degrade-direct-uplink(lat=%s, loss=%.2f)", step, lat, loss))
+				sim.SetDirectAsymmetricImpairment(
+					natlab.Impairment{Latency: lat, LossRate: loss},
+					natlab.Impairment{Latency: opts.directLatency},
 				)
 			}
 
@@ -172,12 +198,29 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			sim.BlackholePeerRelay(pr, false)
 			sim.SetPeerRelayImpairment(pr, natlab.Impairment{Latency: opts.peerRelayLatency})
 
-		case 5: // Degrade a peer-relay
+		case 5: // Degrade a peer-relay (symmetric, uplink-only, or downlink-only)
 			pr := sim.peerRelays[rng.Intn(len(sim.peerRelays))]
 			lat := time.Duration(100+rng.Intn(150)) * time.Millisecond
-			loss := 0.10 + float64(rng.Intn(35))/100.0
-			record(fmt.Sprintf("step %d: degrade-peer-relay(%s, lat=%s, loss=%.2f)", step, pr.name, lat, loss))
-			sim.SetPeerRelayImpairment(pr, natlab.Impairment{Latency: lat, LossRate: loss})
+			switch rng.Intn(3) {
+			case 0:
+				loss := 0.10 + float64(rng.Intn(35))/100.0
+				record(fmt.Sprintf("step %d: degrade-peer-relay-sym(%s, lat=%s, loss=%.2f)", step, pr.name, lat, loss))
+				sim.SetPeerRelayImpairment(pr, natlab.Impairment{Latency: lat, LossRate: loss})
+			case 1:
+				loss := 0.30 + float64(rng.Intn(21))/100.0
+				record(fmt.Sprintf("step %d: degrade-peer-relay-uplink(%s, lat=%s, loss=%.2f)", step, pr.name, lat, loss))
+				sim.SetPeerRelayAsymmetricImpairment(pr,
+					natlab.Impairment{Latency: lat, LossRate: loss},
+					natlab.Impairment{Latency: opts.peerRelayLatency},
+				)
+			default:
+				loss := 0.25 + float64(rng.Intn(25))/100.0
+				record(fmt.Sprintf("step %d: degrade-peer-relay-downlink(%s, lat=%s, loss=%.2f)", step, pr.name, lat, loss))
+				sim.SetPeerRelayAsymmetricImpairment(pr,
+					natlab.Impairment{Latency: opts.peerRelayLatency},
+					natlab.Impairment{Latency: lat, LossRate: loss},
+				)
+			}
 
 		case 6: // Central relay fault: drop active conns, data blackhole, signal blackhole, or dial error
 			switch rng.Intn(4) {
@@ -200,6 +243,7 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			sim.relay.SetDataBlackhole(false)
 			sim.relay.SetSignalBlackhole(false)
 			sim.relay.SetDialRelayError(nil)
+			sim.relay.SetDialRelayDelay(0)
 			sim.relay.SetLatency(opts.centralRelayLatency)
 
 		case 8: // Roam (Rebind + NetChange + Probe) or Probe alone
@@ -214,15 +258,86 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 				sim.TriggerProbe()
 			}
 
-		case 9: // Send bidirectional integrity-checked burst (non-blocking if backpressured)
-			count := 1 + rng.Intn(4)
-			size := 128 + rng.Intn(1024)
-			record(fmt.Sprintf("step %d: send-burst(count=%d, size=%d)", step, count, size))
-			for i := 0; i < count; i++ {
-				if _, err := drv.SendFrame(size); err != nil {
-					failf("SendFrame failed at step %d: %v", step, err)
+		case 9: // Send bidirectional integrity-checked burst (small or large 16-32 KiB backpressure burst)
+			if rng.Intn(2) == 0 {
+				count := 1 + rng.Intn(4)
+				size := 128 + rng.Intn(1024)
+				record(fmt.Sprintf("step %d: send-burst(count=%d, size=%d)", step, count, size))
+				burstWG.Add(1)
+				go func(step, count, size int) {
+					defer burstWG.Done()
+					for i := 0; i < count; i++ {
+						if _, err := drv.SendFrame(size); err != nil {
+							recordBurstErr(fmt.Errorf("SendFrame failed at step %d: %w", step, err))
+							return
+						}
+					}
+				}(step, count, size)
+			} else {
+				count := 1 + rng.Intn(2)
+				size := 16*1024 + rng.Intn(16*1024)
+				record(fmt.Sprintf("step %d: send-large-burst(count=%d, size=%d)", step, count, size))
+				burstWG.Add(1)
+				go func(step, count, size int) {
+					defer burstWG.Done()
+					for i := 0; i < count; i++ {
+						if _, err := drv.SendFrame(size); err != nil {
+							recordBurstErr(fmt.Errorf("large SendFrame failed at step %d: %w", step, err))
+							return
+						}
+					}
+				}(step, count, size)
+			}
+
+		case 10: // Mid-swap / rapid back-to-back roam (optionally right after path recovery)
+			gap := time.Duration(10+rng.Intn(21)) * time.Millisecond
+			recoverFirst := rng.Intn(2) == 0
+			roamSeq += 2
+			firstSeq, secondSeq := roamSeq-1, roamSeq
+			record(fmt.Sprintf("step %d: rapid-roam(recoverFirst=%v, gap=%s, #%d->#%d)", step, recoverFirst, gap, firstSeq, secondSeq))
+			if recoverFirst {
+				sim.BlackholeDirect(false)
+			}
+			sim.RebindClientSockets()
+			sim.TriggerNetChange(link.NetChangeIface, fmt.Sprintf("chaos-fp-%d", firstSeq))
+			sim.TriggerProbe()
+			time.Sleep(gap)
+			sim.RebindClientSockets()
+			sim.TriggerNetChange(link.NetChangeIface, fmt.Sprintf("chaos-fp-%d", secondSeq))
+
+		case 11: // Compound simultaneous fault: direct blackhole + signal blackhole, then restore
+			dwell := time.Duration(30+rng.Intn(35)) * time.Millisecond
+			record(fmt.Sprintf("step %d: compound-direct+signal-blackhole(dwell=%s)", step, dwell))
+			sim.BlackholeDirect(true)
+			sim.relay.SetSignalBlackhole(true)
+			time.Sleep(dwell)
+			sim.BlackholeDirect(false)
+			sim.relay.SetSignalBlackhole(false)
+
+		case 12: // Rapid double peer-relay failover (peer-relay-1 then immediately peer-relay-2)
+			gap := time.Duration(15+rng.Intn(20)) * time.Millisecond
+			hard := rng.Intn(2) == 0
+			record(fmt.Sprintf("step %d: rapid-double-peer-relay-failover(hard=%v, gap=%s)", step, hard, gap))
+			if hard {
+				sim.BlackholePeerRelay(sim.peerRelays[0], true)
+				time.Sleep(gap)
+				if len(sim.peerRelays) > 1 {
+					sim.BlackholePeerRelay(sim.peerRelays[1], true)
+				}
+			} else {
+				imp := natlab.Impairment{Latency: 180 * time.Millisecond, LossRate: 0.40}
+				sim.SetPeerRelayImpairment(sim.peerRelays[0], imp)
+				time.Sleep(gap)
+				if len(sim.peerRelays) > 1 {
+					sim.SetPeerRelayImpairment(sim.peerRelays[1], imp)
 				}
 			}
+
+		case 13: // Slow central relay dial + DropActiveConns (slow relay recovery racing UDP paths)
+			delay := time.Duration(150+rng.Intn(251)) * time.Millisecond
+			sim.relay.SetDialRelayDelay(delay)
+			n := sim.relay.DropActiveConns()
+			record(fmt.Sprintf("step %d: relay-slow-dial+drop(delay=%s, dropped=%d)", step, delay, n))
 		}
 
 		// Brief randomized dwell so async monitors/timers/swaps interleave.
@@ -241,7 +356,17 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	sim.relay.SetDataBlackhole(false)
 	sim.relay.SetSignalBlackhole(false)
 	sim.relay.SetDialRelayError(nil)
+	sim.relay.SetDialRelayDelay(0)
 	sim.relay.SetLatency(opts.centralRelayLatency)
+
+	// Wait for any backpressured async burst writes to finish after clean restore.
+	burstWG.Wait()
+	burstErrMu.Lock()
+	bErr := burstErr
+	burstErrMu.Unlock()
+	if bErr != nil {
+		failf("async burst write failed: %v", bErr)
+	}
 
 	// Stop the background writer, send a final integrity burst, and verify
 	// EVERY single frame sent across the entire chaos run is echoed in exact
