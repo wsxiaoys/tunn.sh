@@ -279,7 +279,7 @@ func TestLinkSimRoamUnderBidirectionalLoad(t *testing.T) {
 		opts.disablePeerRelay = true
 		sim := newLinkSim(t, opts)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 
 		conn, err := sim.Dial(ctx)
@@ -301,14 +301,23 @@ func TestLinkSimRoamUnderBidirectionalLoad(t *testing.T) {
 		}
 
 		// Perform two consecutive NAT roams under active bidirectional load.
+		// WaitAcked is the recovery observable (25s > 10s resume HandshakeTimeout
+		// so a reattach/swap stalled by a socket rebind does not race the budget).
+		// After acked progress, WaitForCurrentRoute waits for any background
+		// upgrade from relay back to direct/direct-wan to settle before the next
+		// roam fires RebindClientSockets, avoiding an in-flight SwapTransportIf
+		// collision; if the session stayed on direct, it returns immediately.
 		for roam := 1; roam <= 2; roam++ {
 			_, ackedBefore, _, _ := drv.Stats()
 			sim.RebindClientSockets()
 			sim.TriggerNetChange(link.NetChangeIface, fmt.Sprintf("roam-fp-%d", roam))
 			sim.TriggerProbe()
 
-			if err := drv.WaitAcked(ackedBefore+15, 10*time.Second); err != nil {
+			if err := drv.WaitAcked(ackedBefore+15, 25*time.Second); err != nil {
 				t.Fatalf("roam #%d recovery streaming failed: %v (routes=%v)", roam, err, sim.RouteHistory())
+			}
+			if _, ok := sim.WaitForCurrentRoute(25*time.Second, "direct", "direct-wan"); !ok {
+				t.Fatalf("roam #%d did not settle back to direct route: routes=%v", roam, sim.RouteHistory())
 			}
 		}
 
@@ -341,7 +350,7 @@ func TestLinkSimRoamUnderBidirectionalLoad(t *testing.T) {
 		opts.peerRelayWindow = 3 * time.Second
 		sim := newLinkSim(t, opts)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 
 		conn, err := sim.Dial(ctx)
@@ -367,7 +376,9 @@ func TestLinkSimRoamUnderBidirectionalLoad(t *testing.T) {
 		sim.TriggerNetChange(link.NetChangeIface, "peer-relay-roam-1")
 		sim.TriggerProbe()
 
-		if err := drv.WaitAcked(ackedBefore+15, 10*time.Second); err != nil {
+		// The recovery observable is acked frame progress; 25s exceeds the 10s
+		// resume HandshakeTimeout in case a reattach/swap stalls on a rebind.
+		if err := drv.WaitAcked(ackedBefore+15, 25*time.Second); err != nil {
 			t.Fatalf("peer-relay roam recovery failed: %v (routes=%v)", err, sim.RouteHistory())
 		}
 
