@@ -96,6 +96,9 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 	opts.minDwell = 180 * time.Millisecond
 	opts.healthInterval = 60 * time.Millisecond
 	opts.udpIdleTimeout = 2 * time.Second
+	if seed%3 == 0 {
+		opts.fakeIPPoolSize = 24
+	}
 	sim := newTunSim(t, opts)
 
 	var trace []string
@@ -183,7 +186,11 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 		bgWG.Wait()
 	}()
 
-	var pendingDirectRestore *simExitNode
+	var (
+		pendingDirectRestore *simExitNode
+		pendingDNSRestore    bool
+		churnCounter         int
+	)
 
 	for step := 0; step < steps; step++ {
 		if pendingDirectRestore != nil {
@@ -192,8 +199,15 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 			record(fmt.Sprintf("step %d: restore-direct-blackhole(%s)", step, target.name))
 			sim.BlackholeDirect(target, false)
 		}
+		if pendingDNSRestore {
+			pendingDNSRestore = false
+			record(fmt.Sprintf("step %d: restore-upstream-dns", step))
+			sim.upstreamDNS.SetFault(dnsFaultNone)
+			sim.upstreamDNS.ClearDomainFaults()
+			sim.upstreamDNS.DropRate(0)
+		}
 
-		switch rng.Intn(13) {
+		switch rng.Intn(16) {
 		case 0: // Degrade direct link on exit-a or exit-b
 			target := sim.exitA
 			if rng.Intn(2) == 1 {
@@ -357,6 +371,73 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 			_, _ = sim.client.Select(sctx, exit.ExitNode{Name: next.name, HostKey: next.hostKeyLine})
 			scancel()
 			activeNode = sim.client.SelectedNode().Name
+
+		case 13: // Upstream DNS fault injection (auto-restored on next step or final restore)
+			faults := []struct {
+				name string
+				mode dnsFaultMode
+			}{
+				{"SERVFAIL", dnsFaultSERVFAIL},
+				{"NXDOMAIN", dnsFaultNXDOMAIN},
+				{"Hang", dnsFaultHang},
+			}
+			f := faults[rng.Intn(len(faults))]
+			record(fmt.Sprintf("step %d: dns-fault(%s)", step, f.name))
+			sim.upstreamDNS.SetFault(f.mode)
+			pendingDNSRestore = true
+
+		case 14: // Unique-hostname Fake-IP churn burst
+			const burstN = 6
+			startIdx := churnCounter
+			churnCounter += burstN
+			record(fmt.Sprintf("step %d: fakeip-churn-burst(%d..%d)", step, startIdx, churnCounter-1))
+			var wg sync.WaitGroup
+			for j := 0; j < burstN; j++ {
+				wg.Add(1)
+				dom := fmt.Sprintf("host-%d.churn.example", startIdx+j)
+				go func(id int, domain string) {
+					defer wg.Done()
+					bctx, bcancel := context.WithTimeout(ctx, 350*time.Millisecond)
+					defer bcancel()
+					ip, err := sim.clientStack.queryDNSA(bctx, domain)
+					if err != nil || !ip.IsValid() {
+						return
+					}
+					port := echoPort
+					if ip == netip.MustParseAddr("127.0.0.1") {
+						port = netip.MustParseAddrPort(sim.directTCPV4Addr).Port()
+					}
+					_, _ = sim.tunEchoTCP(bctx, ip, port, fmt.Sprintf("churn-%d-%d", step, id))
+				}(j, dom)
+			}
+			wg.Wait()
+
+		case 15: // Multi-socket UDP burst (8-12 concurrent sockets to stress conntrack & reaping)
+			nSocks := 8 + rng.Intn(5)
+			record(fmt.Sprintf("step %d: udp-conntrack-burst(sockets=%d)", step, nSocks))
+			var wg sync.WaitGroup
+			for j := 0; j < nSocks; j++ {
+				wg.Add(1)
+				dom := publicEchoHost
+				if j%2 == 1 {
+					dom = directTestHost
+				}
+				go func(id int, domain string) {
+					defer wg.Done()
+					bctx, bcancel := context.WithTimeout(ctx, 350*time.Millisecond)
+					defer bcancel()
+					ip, err := sim.clientStack.queryDNSA(bctx, domain)
+					if err != nil || !ip.IsValid() {
+						return
+					}
+					udpPort := echoPort
+					if ip == netip.MustParseAddr("127.0.0.1") {
+						udpPort = sim.directUDPV4Addr.Port()
+					}
+					_, _ = sim.tunEchoUDP(bctx, ip, udpPort, fmt.Sprintf("udp-burst-%d-%d", step, id))
+				}(j, dom)
+			}
+			wg.Wait()
 		}
 
 		checkInvariants(fmt.Sprintf("step %d", step))
@@ -367,8 +448,11 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 	bgCancel()
 	bgWG.Wait()
 
-	// Restore clean links, ModeAll policy, and active exit-a.
+	// Restore clean links, upstream DNS, ModeAll policy, and active exit-a.
 	record("restore-all-clean")
+	sim.upstreamDNS.SetFault(dnsFaultNone)
+	sim.upstreamDNS.ClearDomainFaults()
+	sim.upstreamDNS.DropRate(0)
 	for _, ex := range []*simExitNode{sim.exitA, sim.exitB} {
 		ex.ep.Blackhole(false)
 		ex.ep.ClearBlockedSources()
