@@ -131,10 +131,11 @@ func (l *Listener) acceptLoop() {
 	}
 }
 
-// serveConn runs one peer connection: read the peer's hello, start the yamux
-// server session, register it, and answer the hello. The answer is the
-// registration ack: the dialer's dial returns once it reads it, so the dialer
-// never holds a session this listener has not registered.
+// serveConn runs one peer connection: read the peer's hello, admit and track
+// it in handshaking under l.mu, answer the hello while helloTimeout is active,
+// and then start and register the yamux server session. The answer is the
+// admission ack: a dial racing Close is refused before answering, and a peer
+// that receives the answer is kept open across Close() until CloseSessions().
 func (l *Listener) serveConn(c net.Conn) {
 	_ = c.SetDeadline(time.Now().Add(helloTimeout))
 	r := bufio.NewReaderSize(c, maxHello)

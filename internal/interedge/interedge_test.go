@@ -360,12 +360,8 @@ func TestHelloKeepsFollowingBytes(t *testing.T) {
 // dropPeer stops l as a dying edge does: no listener and no peer session.
 // Close alone leaves the established sessions up (a draining edge).
 func dropPeer(l *Listener) {
-	l.Close()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for s := range l.sessions {
-		_ = s.Close()
-	}
+	_ = l.Close()
+	l.CloseSessions()
 }
 
 // Close stops accepting but keeps the established peer sessions, so a
