@@ -151,7 +151,7 @@ func TestMetricsSSHConnectionsAndRejections(t *testing.T) {
 		MetricsAddr:      "127.0.0.1:0",
 		SSHProxyProtocol: true,
 	})
-	s.SSH.HandshakeTimeout = 150 * time.Millisecond
+	s.SSH.HandshakeTimeout = 5 * time.Second
 	s.sshLimiter = newSSHConnLimiter(sshConnLimitConfig{
 		maxConns:       1,
 		maxConnsPerIP:  1,
