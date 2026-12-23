@@ -108,6 +108,9 @@ class _ControlPlaneHarness {
 
   final List<String> commands = <String>[];
   Map<String, Object?>? nextInviteStatus;
+  String? inviteCreateError;
+  String? denyError;
+  String? cancelError;
 
   Future<void> init() async {
     await roomController.init();
@@ -146,6 +149,7 @@ class _ControlPlaneHarness {
       return _ok({'room': roomId, 'self': 'phone-1', 'rev': 1});
     }
     if (cmd == 'invite create --kind node --json') {
+      if (inviteCreateError != null) return _err(inviteCreateError!);
       nextInviteStatus = {
         'secret': 'sec-node-1',
         'kind': 'node',
@@ -165,6 +169,7 @@ class _ControlPlaneHarness {
       });
     }
     if (cmd == 'invite create --kind device --json') {
+      if (inviteCreateError != null) return _err(inviteCreateError!);
       nextInviteStatus = {
         'secret': 'sec-dev-1',
         'kind': 'device',
@@ -214,9 +219,11 @@ class _ControlPlaneHarness {
       return _ok({'kind': 'node', 'name': name, 'fingerprint': 'SHA256:ok'});
     }
     if (cmd.startsWith('invite deny ')) {
+      if (denyError != null) return _err(denyError!);
       return _ok({'secret': 'sec-node-1', 'state': 'denied'});
     }
     if (cmd.startsWith('invite cancel ')) {
+      if (cancelError != null) return _err(cancelError!);
       return _ok({'secret': 'sec-node-1', 'state': 'canceled'});
     }
     if (cmd.startsWith('device add ')) {
@@ -641,6 +648,225 @@ void main() {
           harness.managementController.devices.map((d) => d.name),
           contains('work-laptop'),
         );
+      },
+    );
+
+    testWidgets(
+      'a terminal notice produced while minimized does not pop a newly opened sheet',
+      (tester) async {
+        final harness = _ControlPlaneHarness(nodes: const <RoomNode>[]);
+        await harness.init();
+        addTearDown(harness.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RoomPage(
+              controller: harness.roomController,
+              managementController: harness.managementController,
+              hasOpenWork: () => false,
+              palette: AppPalette.catppuccin,
+              onOpenTerminal: (_, {String? initialTabId}) {},
+              onOpenAppearance: () {},
+              onOpenRoomInfo: () {},
+              onDisconnect: () {},
+              clock: () => _fixedNow,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('room-empty-add-computer')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddComputerSheet), findsOneWidget);
+
+        // Minimize: only the RoomPage banner view stays registered.
+        await tester.tap(find.byKey(const ValueKey('add-computer-minimize')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddComputerSheet), findsNothing);
+
+        // Invite expires while no sheet is mounted; RoomPage does not consume
+        // the terminal notice.
+        harness.nextInviteStatus = {
+          'secret': 'sec-node-1',
+          'kind': 'node',
+          'state': 'expired',
+        };
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pump();
+        expect(harness.managementController.activeInvite, isNull);
+
+        final createsBefore = harness.commands
+            .where((c) => c == 'invite create --kind node --json')
+            .length;
+        await tester.tap(find.byKey(const ValueKey('room-empty-add-computer')));
+        await _pumpAnimation(tester);
+
+        // Sheet stays mounted and issues a fresh invite create.
+        expect(find.byType(AddComputerSheet), findsOneWidget);
+        expect(
+          harness.commands
+              .where((c) => c == 'invite create --kind node --json')
+              .length,
+          createsBefore + 1,
+        );
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.byType(AddComputerSheet), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'failed invite create, deny, and cancel keep the computer sheet open with the error',
+      (tester) async {
+        final harness = _ControlPlaneHarness();
+        await harness.init();
+        addTearDown(harness.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => Center(
+                  child: FilledButton(
+                    onPressed: () => showAddComputerSheet(
+                      context,
+                      controller: harness.managementController,
+                    ),
+                    child: const Text('Open'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // Failed invite create surfaces in the waiting body.
+        harness.inviteCreateError = 'tunn.sh: relay is not connected';
+        await tester.tap(find.text('Open'));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddComputerSheet), findsOneWidget);
+        expect(find.byKey(const ValueKey('add-computer-error')), findsOneWidget);
+        expect(find.textContaining('relay is not connected'), findsOneWidget);
+
+        // Close and re-open with invite create working; cancel failure keeps
+        // the sheet open and shows the error.
+        await tester.tap(find.byKey(const ValueKey('add-computer-minimize')));
+        await _pumpAnimation(tester);
+        harness.inviteCreateError = null;
+        await tester.tap(find.text('Open'));
+        await _pumpAnimation(tester);
+
+        harness.cancelError = 'tunn.sh: relay unreachable during cancel';
+        await tester.tap(find.byKey(const ValueKey('add-computer-cancel')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddComputerSheet), findsOneWidget);
+        expect(find.textContaining('relay unreachable during cancel'), findsOneWidget);
+        expect(harness.managementController.activeInvite, isNotNull);
+
+        // Retry succeeds and closes.
+        harness.cancelError = null;
+        await tester.tap(find.byKey(const ValueKey('add-computer-cancel')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddComputerSheet), findsNothing);
+        expect(harness.managementController.activeInvite, isNull);
+
+        // Pending claim: deny failure keeps approval state open with error.
+        await tester.tap(find.text('Open'));
+        await _pumpAnimation(tester);
+        harness.nextInviteStatus = {
+          'secret': 'sec-node-1',
+          'kind': 'node',
+          'state': 'pending',
+          'claim': {'fingerprint': 'SHA256:deny-fail-fp', 'label': 'stranger'},
+        };
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('invite-approval-deny')),
+          findsOneWidget,
+        );
+
+        harness.denyError = 'tunn.sh: invite already decided';
+        await tester.tap(find.byKey(const ValueKey('invite-approval-deny')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddComputerSheet), findsOneWidget);
+        expect(find.textContaining('invite already decided'), findsOneWidget);
+        expect(harness.managementController.activeInvite, isNotNull);
+
+        harness.denyError = null;
+        await tester.tap(find.byKey(const ValueKey('invite-approval-deny')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddComputerSheet), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'failed invite create, deny, and cancel keep the device sheet open with the error',
+      (tester) async {
+        final harness = _ControlPlaneHarness();
+        await harness.init();
+        addTearDown(harness.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => Center(
+                  child: FilledButton(
+                    onPressed: () => showAddDeviceSheet(
+                      context,
+                      controller: harness.managementController,
+                    ),
+                    child: const Text('Open'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        harness.inviteCreateError = 'tunn.sh: cannot mint device invite';
+        await tester.tap(find.text('Open'));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('add-device-pair-error')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('cannot mint device invite'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('add-device-minimize')));
+        await _pumpAnimation(tester);
+        harness.inviteCreateError = null;
+        await tester.tap(find.text('Open'));
+        await _pumpAnimation(tester);
+
+        harness.cancelError = 'tunn.sh: device cancel failed';
+        await tester.tap(find.byKey(const ValueKey('add-device-cancel')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsOneWidget);
+        expect(find.textContaining('device cancel failed'), findsOneWidget);
+        expect(harness.managementController.activeInvite, isNotNull);
+
+        // Pending device claim: deny failure keeps approval state open.
+        harness.cancelError = null;
+        harness.nextInviteStatus = {
+          'secret': 'sec-dev-1',
+          'kind': 'device',
+          'state': 'pending',
+          'claim': {'fingerprint': 'SHA256:tablet-deny-fp', 'label': 'tablet-1'},
+        };
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('invite-approval-deny')),
+          findsOneWidget,
+        );
+
+        harness.denyError = 'tunn.sh: pairing already denied';
+        await tester.tap(find.byKey(const ValueKey('invite-approval-deny')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsOneWidget);
+        expect(find.textContaining('pairing already denied'), findsOneWidget);
       },
     );
 

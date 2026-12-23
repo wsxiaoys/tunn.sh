@@ -248,6 +248,35 @@ void main() {
       });
     }
 
+    test('startInvite clears a stale terminal notice before notifying listeners', () {
+      fakeAsync((async) {
+        final service = _PollingFakeService(
+          onPoll: (_) async => const InviteStatus(state: InviteState.expired),
+        );
+        final controller = RoomManagementController(service: service);
+        controller.registerInviteView();
+        controller.startInvite(InviteKind.node);
+        async.flushMicrotasks();
+
+        // Expire the invite while no sheet is mounted (RoomPage banner only).
+        async.elapse(const Duration(seconds: 1));
+        expect(controller.activeInvite, isNull);
+
+        // A new invite starts: the stale notice is cleared before the busy
+        // notification, so a sheet listening for notices cannot read it and pop.
+        final seenNotices = <String>[];
+        controller.addListener(() {
+          final notice = controller.takeInviteNotice();
+          if (notice != null) seenNotices.add(notice);
+        });
+        controller.startInvite(InviteKind.node);
+        async.flushMicrotasks();
+        expect(seenNotices, isEmpty);
+        expect(controller.activeInvite?.secret, 'sec-123');
+        controller.dispose();
+      });
+    });
+
     test('restores persisted invite after relaunch and polls only invite status', () {
       fakeAsync((async) {
         final now = DateTime.utc(2026, 12, 20, 12);

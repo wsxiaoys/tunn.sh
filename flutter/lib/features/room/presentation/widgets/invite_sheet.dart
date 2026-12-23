@@ -79,6 +79,9 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
   @override
   void initState() {
     super.initState();
+    // Discard any terminal notice left over from an earlier invite so opening
+    // this sheet cannot immediately pop it.
+    widget.controller.takeInviteNotice();
     widget.controller.registerInviteView();
     final active = widget.controller.activeInvite;
     if (active == null || active.kind != InviteKind.node) {
@@ -181,8 +184,8 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
     final messenger = ScaffoldMessenger.maybeOf(context);
     _closingFromAction = true;
     try {
-      await widget.controller.denyInvite();
-      if (!mounted) return;
+      final ok = await widget.controller.denyInvite();
+      if (!mounted || !ok) return;
       widget.controller.takeInviteNotice();
       Navigator.of(context).pop();
       showTunnToastForMessenger(messenger, 'Connection request denied');
@@ -195,8 +198,8 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
     final messenger = ScaffoldMessenger.maybeOf(context);
     _closingFromAction = true;
     try {
-      await widget.controller.cancelInvite();
-      if (!mounted) return;
+      final ok = await widget.controller.cancelInvite();
+      if (!mounted || !ok) return;
       widget.controller.takeInviteNotice();
       Navigator.of(context).pop();
       showTunnToastForMessenger(messenger, 'Invite cancelled');
@@ -320,6 +323,14 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
         ),
         const SizedBox(height: TunnSpace.lg),
         const _WaitingStatusRow('Waiting for your computer to connect…'),
+        if (widget.controller.errorMessage != null) ...[
+          const SizedBox(height: TunnSpace.sm),
+          Text(
+            widget.controller.errorMessage!,
+            key: const ValueKey('add-computer-error'),
+            style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
+          ),
+        ],
         const SizedBox(height: TunnSpace.lg),
         const Divider(height: 1),
         const SizedBox(height: TunnSpace.md),
@@ -380,6 +391,9 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
   @override
   void initState() {
     super.initState();
+    // Discard any terminal notice left over from an earlier invite so opening
+    // this sheet cannot immediately pop it.
+    widget.controller.takeInviteNotice();
     widget.controller.registerInviteView();
     final active = widget.controller.activeInvite;
     if (active == null || active.kind != InviteKind.device) {
@@ -480,8 +494,8 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
     final messenger = ScaffoldMessenger.maybeOf(context);
     _closingFromAction = true;
     try {
-      await widget.controller.denyInvite();
-      if (!mounted) return;
+      final ok = await widget.controller.denyInvite();
+      if (!mounted || !ok) return;
       widget.controller.takeInviteNotice();
       Navigator.of(context).pop();
       showTunnToastForMessenger(messenger, 'Pairing request denied');
@@ -494,8 +508,8 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
     final messenger = ScaffoldMessenger.maybeOf(context);
     _closingFromAction = true;
     try {
-      await widget.controller.cancelInvite();
-      if (!mounted) return;
+      final ok = await widget.controller.cancelInvite();
+      if (!mounted || !ok) return;
       widget.controller.takeInviteNotice();
       Navigator.of(context).pop();
       showTunnToastForMessenger(messenger, 'Invite cancelled');
@@ -699,6 +713,14 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
         ),
         const SizedBox(height: TunnSpace.lg),
         const _WaitingStatusRow('Waiting for the other device to scan…'),
+        if (widget.controller.errorMessage != null) ...[
+          const SizedBox(height: TunnSpace.sm),
+          Text(
+            widget.controller.errorMessage!,
+            key: const ValueKey('add-device-pair-error'),
+            style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
+          ),
+        ],
         const SizedBox(height: TunnSpace.lg),
         const Divider(height: 1),
         const SizedBox(height: TunnSpace.md),

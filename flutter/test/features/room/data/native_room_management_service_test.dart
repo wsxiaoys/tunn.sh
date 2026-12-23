@@ -363,6 +363,40 @@ void main() {
       );
     });
 
+    test('addSshKey omits --name when the optional device name is blank', () async {
+      final setup = await _makeReadyRoom();
+      addTearDown(setup.controller.dispose);
+
+      final commands = <String>[];
+      final service = NativeRoomManagementService(
+        roomController: setup.controller,
+        repository: setup.repo,
+        clock: () => _now,
+        invoke: ({
+          required relay,
+          required user,
+          required keyPem,
+          required relayHostKey,
+          required cmd,
+        }) async {
+          commands.add(cmd);
+          return _okEnvelope({
+            'name': 'auto-device-1',
+            'fingerprint': 'SHA256:autofp',
+            'self': false,
+            'added': '2026-12-20T12:00:00Z',
+          });
+        },
+      );
+
+      final added = await service.addSshKey(
+        publicKey: 'ssh-ed25519 AAAA… comment',
+        name: '   ',
+      );
+      expect(added.name, 'auto-device-1');
+      expect(commands, ['device add --key "ssh-ed25519 AAAA… comment" --json']);
+    });
+
     test('persists active invite and restores or clears expired invite', () async {
       final setup = await _makeReadyRoom();
       addTearDown(setup.controller.dispose);

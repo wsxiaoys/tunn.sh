@@ -128,6 +128,10 @@ class RoomManagementController extends ChangeNotifier {
   }
 
   Future<ActiveInvite?> startInvite(InviteKind kind) async {
+    // Clear any terminal notice left over from a previous invite before the
+    // busy notification fires, so a notice that settled while no sheet was
+    // mounted cannot pop the sheet that is starting this invite.
+    _inviteNotice = null;
     ActiveInvite? started;
     await _run(() async {
       started = await _service.startInvite(kind);
@@ -151,8 +155,8 @@ class RoomManagementController extends ChangeNotifier {
     });
   }
 
-  Future<void> denyInvite() async {
-    await _run(() async {
+  Future<bool> denyInvite() async {
+    return _run(() async {
       await _service.denyInvite();
       _activeInvite = null;
       _stopInvitePolling();
@@ -160,8 +164,8 @@ class RoomManagementController extends ChangeNotifier {
     });
   }
 
-  Future<void> cancelInvite() async {
-    await _run(() async {
+  Future<bool> cancelInvite() async {
+    return _run(() async {
       await _service.cancelInvite();
       _activeInvite = null;
       _stopInvitePolling();

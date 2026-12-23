@@ -252,9 +252,12 @@ class NativeRoomManagementService implements RoomManagementService {
   }) async {
     final trimmedKey = publicKey.trim();
     final trimmedName = name.trim();
-    final json = await _execJson(
-      'device add --key ${_arg(trimmedKey)} --name ${_arg(trimmedName)} --json',
-    );
+    final parts = <String>['device', 'add', '--key', _arg(trimmedKey)];
+    if (trimmedName.isNotEmpty) {
+      parts.addAll(['--name', _arg(trimmedName)]);
+    }
+    parts.add('--json');
+    final json = await _execJson(parts.join(' '));
     final rawName = json['name'];
     final rawFp = json['fingerprint'];
     final rawAdded = json['added'];
