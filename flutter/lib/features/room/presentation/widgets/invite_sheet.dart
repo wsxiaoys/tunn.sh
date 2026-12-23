@@ -22,8 +22,10 @@ Future<void> showAddComputerSheet(
     isDismissible: false,
     enableDrag: false,
     showDragHandle: false,
-    builder: (context) =>
-        AddComputerSheet(controller: controller, onShare: onShare),
+    builder: (context) => PopScope(
+      canPop: false,
+      child: AddComputerSheet(controller: controller, onShare: onShare),
+    ),
   );
 }
 
@@ -41,8 +43,10 @@ Future<void> showAddDeviceSheet(
     isDismissible: false,
     enableDrag: false,
     showDragHandle: false,
-    builder: (context) =>
-        AddDeviceSheet(controller: controller, onShare: onShare),
+    builder: (context) => PopScope(
+      canPop: false,
+      child: AddDeviceSheet(controller: controller, onShare: onShare),
+    ),
   );
 }
 

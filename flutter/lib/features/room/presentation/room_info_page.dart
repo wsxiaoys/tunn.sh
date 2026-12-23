@@ -86,15 +86,17 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
               if (mgmt == null) {
                 return Padding(
                   padding: const EdgeInsets.all(TunnSpace.lg),
-                  child: Card(
-                    elevation: 0,
-                    color: scheme.surfaceContainerHighest,
-                    child: Padding(
-                      padding: const EdgeInsets.all(TunnSpace.lg),
-                      child: Text(
-                        'Room management is unavailable for this connection.',
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: scheme.onSurfaceVariant,
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: Card(
+                      elevation: 0,
+                      color: scheme.surfaceContainerHighest,
+                      child: Padding(
+                        padding: const EdgeInsets.all(TunnSpace.lg),
+                        child: Text(
+                          'Room management is unavailable for this connection.',
+                          style: Theme.of(context).textTheme.bodyMedium
+                              ?.copyWith(color: scheme.onSurfaceVariant),
                         ),
                       ),
                     ),
