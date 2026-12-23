@@ -2,6 +2,7 @@ package pair
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -174,6 +175,123 @@ func TestCodeFormat(t *testing.T) {
 	} {
 		if got := NormalizeCode(in); got != want {
 			t.Errorf("NormalizeCode(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestLocalGetAndState(t *testing.T) {
+	t.Parallel()
+	r := New()
+	now := time.Now()
+	r.now = func() time.Time { return now }
+
+	// Waiting -> pending -> approved (node code lookup is case/dash forgiving).
+	nl := r.Create("room-1", KindNode)
+	if _, err := r.Get("room-2", nl.Secret); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("wrong room Get = %v, want ErrInvalid", err)
+	}
+	if _, err := r.Get("room-1", "unknown-secret"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unknown secret Get = %v, want ErrInvalid", err)
+	}
+
+	typed := strings.ToLower(GroupCode(nl.Secret))
+	got, err := r.Get("room-1", typed)
+	if err != nil || got.Secret != nl.Secret {
+		t.Fatalf("Get(%q) = (%+v, %v), want %s", typed, got, err, nl.Secret)
+	}
+	if st, _, hasClaim, name := got.State(); st != StateWaiting || hasClaim || name != "" {
+		t.Fatalf("initial State = (%q, %v, %q), want waiting", st, hasClaim, name)
+	}
+
+	pending := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := r.Claim(context.Background(), typed, Claim{Kind: KindNode, Key: "k1", Fingerprint: "SHA256:fp1", Label: "gpu"}, func(string) { close(pending) })
+		done <- err
+	}()
+	<-pending
+
+	st, cl, hasClaim, name := got.State()
+	if st != StatePending || !hasClaim || cl.Fingerprint != "SHA256:fp1" || cl.Label != "gpu" || name != "" {
+		t.Fatalf("pending State = (%q, %+v, %v, %q)", st, cl, hasClaim, name)
+	}
+	if err := got.Approve(func(Claim) (string, error) { return "gpu-1", nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	// Decided link stays readable via Get and reports approved + name.
+	gotAfter, err := r.Get("room-1", typed)
+	if err != nil {
+		t.Fatalf("Get after approve = %v", err)
+	}
+	if st, _, hasClaim, name := gotAfter.State(); st != StateApproved || hasClaim || name != "gpu-1" {
+		t.Fatalf("approved State = (%q, %v, %q), want approved/gpu-1", st, hasClaim, name)
+	}
+
+	// Device secret is case-sensitive (not uppercased by Get).
+	dl := r.Create("room-1", KindDevice)
+	if _, err := r.Get("room-1", dl.Secret); err != nil {
+		t.Fatalf("exact device Get = %v", err)
+	}
+	altCase := strings.ToUpper(dl.Secret)
+	if altCase == dl.Secret {
+		altCase = strings.ToLower(dl.Secret)
+	}
+	if _, err := r.Get("room-1", altCase); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("altered-case device Get(%q vs %q) = %v, want ErrInvalid", altCase, dl.Secret, err)
+	}
+
+	// Denied and canceled states persist via Get.
+	dl.Deny()
+	gotDenied, err := r.Get("room-1", dl.Secret)
+	if err != nil {
+		t.Fatalf("Get after Deny = %v", err)
+	}
+	if st, _, _, _ := gotDenied.State(); st != StateDenied {
+		t.Fatalf("denied State = %q, want %q", st, StateDenied)
+	}
+
+	cl2 := r.Create("room-1", KindDevice)
+	cl2.Cancel()
+	gotCanceled, err := r.Get("room-1", cl2.Secret)
+	if err != nil {
+		t.Fatalf("Get after Cancel = %v", err)
+	}
+	if st, _, _, _ := gotCanceled.State(); st != StateCanceled {
+		t.Fatalf("canceled State = %q, want %q", st, StateCanceled)
+	}
+
+	// Expired undecided link returns ErrInvalid from Get.
+	el := r.Create("room-1", KindDevice)
+	now = now.Add(TTL + time.Second)
+	if _, err := r.Get("room-1", el.Secret); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expired Get = %v, want ErrInvalid", err)
+	}
+	if st, _, _, _ := el.State(); st != StateExpired {
+		t.Fatalf("expired Link.State = %q, want %q", st, StateExpired)
+	}
+}
+
+func TestCreateDeviceSecretNoLeadingDash(t *testing.T) {
+	t.Parallel()
+	r := New()
+	for i := 0; i < 2048; i++ {
+		l := r.Create("room-1", KindDevice)
+		if len(l.Secret) != 22 {
+			t.Fatalf("device secret %q: len = %d, want 22", l.Secret, len(l.Secret))
+		}
+		if strings.HasPrefix(l.Secret, "-") {
+			t.Fatalf("device secret %q starts with '-'", l.Secret)
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(l.Secret)
+		if err != nil || len(raw) != 16 {
+			t.Fatalf("device secret %q: decode = (%d bytes, %v), want 16 bytes", l.Secret, len(raw), err)
+		}
+		if base64.RawURLEncoding.EncodeToString(raw) != l.Secret {
+			t.Fatalf("device secret %q: not canonical base64url", l.Secret)
 		}
 	}
 }

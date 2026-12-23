@@ -42,6 +42,14 @@
               }
             }
           }
+        ],
+        "devices": [
+          {
+            "name": "dev",
+            "fingerprint": "SHA256:Z0AReG1azeB9NlpmfJRnotTPyLgtcHd7F1I/AiXjOns",
+            "self": true,
+            "added": "0001-01-01T00:00:00Z"
+          }
         ]
       }
     },
@@ -51,7 +59,15 @@
       "wire": {
         "room": "calm-otter-42",
         "self": "dev",
-        "nodes": []
+        "nodes": [],
+        "devices": [
+          {
+            "name": "dev",
+            "fingerprint": "SHA256:Z0AReG1azeB9NlpmfJRnotTPyLgtcHd7F1I/AiXjOns",
+            "self": true,
+            "added": "0001-01-01T00:00:00Z"
+          }
+        ]
       }
     },
     {
@@ -113,6 +129,14 @@
             "status": "offline",
             "note": ""
           }
+        ],
+        "devices": [
+          {
+            "name": "dev",
+            "fingerprint": "SHA256:Z0AReG1azeB9NlpmfJRnotTPyLgtcHd7F1I/AiXjOns",
+            "self": true,
+            "added": "0001-01-01T00:00:00Z"
+          }
         ]
       }
     },
@@ -130,6 +154,58 @@
           },
           {
             "name": "worker",
+            "status": "offline",
+            "note": ""
+          }
+        ],
+        "devices": [
+          {
+            "name": "dev",
+            "fingerprint": "SHA256:Z0AReG1azeB9NlpmfJRnotTPyLgtcHd7F1I/AiXjOns",
+            "self": true,
+            "added": "0001-01-01T00:00:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "devices_for_device_caller",
+      "description": "Device caller receives the room's devices array with self: true on its own entry",
+      "wire": {
+        "room": "calm-otter-42",
+        "self": "dev",
+        "nodes": [
+          {
+            "name": "worker",
+            "status": "offline",
+            "note": ""
+          }
+        ],
+        "devices": [
+          {
+            "name": "dev",
+            "fingerprint": "SHA256:Z0AReG1azeB9NlpmfJRnotTPyLgtcHd7F1I/AiXjOns",
+            "self": true,
+            "added": "2026-12-05T10:00:00Z"
+          },
+          {
+            "name": "phone",
+            "fingerprint": "SHA256:TwNiJoKCQWluNzT7uFDS0tmFUkAzf0giqbjEjYSACHE",
+            "self": false,
+            "added": "2026-12-06T08:15:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "devices_omitted_for_node_caller",
+      "description": "Node-only caller receives no devices field in info --json",
+      "wire": {
+        "room": "calm-otter-42",
+        "self": "worker",
+        "nodes": [
+          {
+            "name": "build-box",
             "status": "offline",
             "note": ""
           }

@@ -65,8 +65,18 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 	devKey, devFP := syntheticSSHKey(t, 0x10)
 	wsHostKey, _ := syntheticSSHKey(t, 0x20)
 	relayHostKey, _ := syntheticSSHKey(t, 0x30)
+	_, dev2FP := syntheticSSHKey(t, 0x50)
 
 	since := time.Date(2026, 12, 6, 9, 30, 0, 0, time.UTC)
+	added1 := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	added2 := time.Date(2026, 12, 6, 8, 15, 0, 0, time.UTC)
+	singleDev := []infoDevice{
+		{
+			Name:        "dev",
+			Fingerprint: devFP,
+			Self:        true,
+		},
+	}
 
 	doc := roomInfoContractDoc{
 		Version:  1,
@@ -76,8 +86,9 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 				Name:        "full_online_and_offline_nodes",
 				Description: "Room with an offline node, an online legacy plain-shell node, and a full online node with sealed agent blob",
 				Wire: infoOutput{
-					Room: "calm-otter-42",
-					Self: "dev",
+					Room:    "calm-otter-42",
+					Self:    "dev",
+					Devices: &singleDev,
 					Nodes: []infoNode{
 						{
 							Name:   "build-box",
@@ -119,9 +130,10 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 				Name:        "empty_nodes_list",
 				Description: "Room with no reachable nodes serializes an explicit empty array, never null",
 				Wire: infoOutput{
-					Room:  "calm-otter-42",
-					Self:  "dev",
-					Nodes: []infoNode{},
+					Room:    "calm-otter-42",
+					Self:    "dev",
+					Devices: &singleDev,
+					Nodes:   []infoNode{},
 				},
 			},
 			{
@@ -168,8 +180,9 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 				Name:        "restricted_node",
 				Description: "Room with a restricted node (restricted: true) and an unrestricted node (restricted omitted)",
 				Wire: infoOutput{
-					Room: "calm-otter-42",
-					Self: "dev",
+					Room:    "calm-otter-42",
+					Self:    "dev",
+					Devices: &singleDev,
 					Nodes: []infoNode{
 						{
 							Name:       "sandbox",
@@ -190,8 +203,9 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 				Name:        "sleeping_node",
 				Description: "Room with a sleeping upstream-backed node (status: sleeping) and an offline plain node (status: offline)",
 				Wire: infoOutput{
-					Room: "calm-otter-42",
-					Self: "dev",
+					Room:    "calm-otter-42",
+					Self:    "dev",
+					Devices: &singleDev,
 					Nodes: []infoNode{
 						{
 							Name:   "sb-a1b2",
@@ -200,6 +214,50 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 						},
 						{
 							Name:   "worker",
+							Status: nodeStatusOffline,
+							Note:   "",
+						},
+					},
+				},
+			},
+			{
+				Name:        "devices_for_device_caller",
+				Description: "Device caller receives the room's devices array with self: true on its own entry",
+				Wire: infoOutput{
+					Room: "calm-otter-42",
+					Self: "dev",
+					Nodes: []infoNode{
+						{
+							Name:   "worker",
+							Status: nodeStatusOffline,
+							Note:   "",
+						},
+					},
+					Devices: &[]infoDevice{
+						{
+							Name:        "dev",
+							Fingerprint: devFP,
+							Self:        true,
+							Added:       added1,
+						},
+						{
+							Name:        "phone",
+							Fingerprint: dev2FP,
+							Self:        false,
+							Added:       added2,
+						},
+					},
+				},
+			},
+			{
+				Name:        "devices_omitted_for_node_caller",
+				Description: "Node-only caller receives no devices field in info --json",
+				Wire: infoOutput{
+					Room: "calm-otter-42",
+					Self: "worker",
+					Nodes: []infoNode{
+						{
+							Name:   "build-box",
 							Status: nodeStatusOffline,
 							Note:   "",
 						},
@@ -451,6 +509,42 @@ func TestRoomInfoGolden(t *testing.T) {
 		t.Fatalf("marshalInfoJSONWithAgents(sleeping_node): %v", err)
 	}
 	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/sleeping_node", sleepingWire, parsed.Cases[5].Wire)
+
+	dev2Key, _ := syntheticSSHKey(t, 0x50)
+	added1 := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	added2 := time.Date(2026, 12, 6, 8, 15, 0, 0, time.UTC)
+	dev1 := store.Device{Name: "dev", Key: devKey, Added: added1}
+	dev2 := store.Device{Name: "phone", Key: dev2Key, Added: added2}
+	devRoom := store.Room{
+		ID:      "calm-otter-42",
+		Devices: []store.Device{dev1, dev2},
+		Nodes: []store.Node{
+			{Name: "worker", Key: "k-worker"},
+		},
+	}
+	devWire, err := marshalInfoJSONWithAgents(devRoom, store.LookupResult{Room: devRoom, Device: &dev1}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("marshalInfoJSONWithAgents(devices_for_device_caller): %v", err)
+	}
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/devices_for_device_caller", devWire, parsed.Cases[6].Wire)
+
+	workerNode := store.Node{Name: "worker", Key: "k-worker"}
+	nodeRoom := store.Room{
+		ID:      "calm-otter-42",
+		Devices: []store.Device{dev1},
+		Nodes: []store.Node{
+			workerNode,
+			{Name: "build-box", Key: "k-build"},
+		},
+	}
+	nodeWire, err := marshalInfoJSONWithAgents(nodeRoom, store.LookupResult{Room: nodeRoom, Node: &workerNode}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("marshalInfoJSONWithAgents(devices_omitted_for_node_caller): %v", err)
+	}
+	if bytes.Contains(nodeWire, []byte(`"devices"`)) {
+		t.Fatalf("node caller wire unexpectedly contains devices: %s", nodeWire)
+	}
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/devices_omitted_for_node_caller", nodeWire, parsed.Cases[7].Wire)
 }
 
 func assertJSONSemanticallyEqual(t *testing.T, label string, got, want []byte) {

@@ -29,6 +29,8 @@ void main() {
         'minimal_room_empty_self',
         'restricted_node',
         'sleeping_node',
+        'devices_for_device_caller',
+        'devices_omitted_for_node_caller',
       ]);
       expect(edgeCases.keys.toList(), const [
         'null_nodes_and_cached_relay_host_key',

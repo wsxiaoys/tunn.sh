@@ -1038,3 +1038,182 @@ func TestInfoStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestInfoJSONDevicesField(t *testing.T) {
+	t.Parallel()
+	dev1PK, dev1Key := sessionKeyPair(t)
+	_, dev2Key := sessionKeyPair(t)
+	nodePK, nodeKey := sessionKeyPair(t)
+
+	added1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	added2 := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	dev1 := store.Device{Name: "laptop", Key: dev1Key, Added: added1}
+	dev2 := store.Device{Name: "phone", Key: dev2Key, Added: added2}
+	nd := store.Node{Name: "gpu", Key: nodeKey}
+	room := store.Room{
+		ID:      "calm-otter-42",
+		Devices: []store.Device{dev1, dev2},
+		Nodes:   []store.Node{nd},
+	}
+
+	// Device caller gets devices with exact keys name/fingerprint/self/added.
+	raw, err := marshalInfoJSONWithAgents(room, store.LookupResult{Room: room, Device: &dev1}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("marshalInfoJSONWithAgents(device): %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal device json: %v", err)
+	}
+	devsRaw, ok := doc["devices"].([]any)
+	if !ok || len(devsRaw) != 2 {
+		t.Fatalf("devices = %#v, want 2-element array", doc["devices"])
+	}
+	for i, item := range devsRaw {
+		m, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("devices[%d] not object: %#v", i, item)
+		}
+		if len(m) != 4 {
+			t.Errorf("devices[%d] has %d keys (%v), want exactly 4 (name, fingerprint, self, added)", i, len(m), m)
+		}
+		for _, k := range []string{"name", "fingerprint", "self", "added"} {
+			if _, exists := m[k]; !exists {
+				t.Errorf("devices[%d] missing key %q: %v", i, k, m)
+			}
+		}
+		for _, forbidden := range []string{"online", "last_seen"} {
+			if _, exists := m[forbidden]; exists {
+				t.Errorf("devices[%d] must not contain %q: %v", i, forbidden, m)
+			}
+		}
+	}
+	if devsRaw[0].(map[string]any)["self"] != true || devsRaw[1].(map[string]any)["self"] != false {
+		t.Errorf("self flags = (%v, %v), want (true, false)", devsRaw[0].(map[string]any)["self"], devsRaw[1].(map[string]any)["self"])
+	}
+	if devsRaw[0].(map[string]any)["fingerprint"] != fingerprint(dev1PK) {
+		t.Errorf("dev1 fingerprint = %v, want %s", devsRaw[0].(map[string]any)["fingerprint"], fingerprint(dev1PK))
+	}
+
+	// Node-only caller has no "devices" key at all.
+	_ = nodePK
+	nodeRaw, err := marshalInfoJSONWithAgents(room, store.LookupResult{Room: room, Node: &nd}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("marshalInfoJSONWithAgents(node): %v", err)
+	}
+	var nodeDoc map[string]any
+	if err := json.Unmarshal(nodeRaw, &nodeDoc); err != nil {
+		t.Fatalf("unmarshal node json: %v", err)
+	}
+	if _, hasDevices := nodeDoc["devices"]; hasDevices {
+		t.Errorf("node-only info --json must omit devices key: %s", nodeRaw)
+	}
+}
+
+func TestInfoWatchDevicesAndAttachSSHNoReemit(t *testing.T) {
+	t.Parallel()
+	s := newSSHTestServer(t, Config{})
+	adminPK, adminKey := sessionKeyPair(t)
+	room, err := s.Mesh.Store.CreateRoom(adminKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	sess := &watchSession{ctx: watchCtx{ctx: ctx}, pk: adminPK, w: pw}
+	done := make(chan int, 1)
+	go func() {
+		defer pw.Close()
+		done <- s.cmdInfo(sess, []string{"--json", "--watch"})
+	}()
+
+	lines := make(chan infoOutput, 8)
+	go func() {
+		sc := bufio.NewScanner(pr)
+		for sc.Scan() {
+			var out infoOutput
+			if err := json.Unmarshal(sc.Bytes(), &out); err == nil {
+				lines <- out
+			}
+		}
+	}()
+
+	// Initial snapshot has 1 device (self).
+	select {
+	case first := <-lines:
+		if first.Devices == nil || len(*first.Devices) != 1 || !(*first.Devices)[0].Self {
+			t.Fatalf("initial devices = %+v, want 1 self device", first.Devices)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial watch line")
+	}
+
+	// AttachSSH / detach without a room change must NOT re-emit a line.
+	detach := s.Mesh.AttachSSH(adminKey)
+	detach()
+	select {
+	case extra := <-lines:
+		t.Fatalf("unexpected watch line after AttachSSH/detach: %+v", extra)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Adding a device advances the room and re-emits.
+	if _, err := s.Mesh.AddDevice(room.ID, testKey(t), "phone"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case second := <-lines:
+		if second.Devices == nil || len(*second.Devices) != 2 {
+			t.Fatalf("after AddDevice: devices = %+v, want 2", second.Devices)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watch line after AddDevice")
+	}
+
+	// Renaming a device re-emits.
+	if _, err := s.Mesh.RenameDevice(room.ID, "phone", "iphone"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case third := <-lines:
+		found := false
+		if third.Devices != nil {
+			for _, d := range *third.Devices {
+				if d.Name == "iphone" {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("after RenameDevice: devices = %+v, want iphone", third.Devices)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watch line after RenameDevice")
+	}
+
+	// Revoking a device re-emits.
+	if err := s.Mesh.RemoveDevice(room.ID, "iphone"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case fourth := <-lines:
+		if fourth.Devices == nil || len(*fourth.Devices) != 1 {
+			t.Fatalf("after RemoveDevice: devices = %+v, want 1", fourth.Devices)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watch line after RemoveDevice")
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("watch exit = %d, want 0", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch did not exit on cancel")
+	}
+}

@@ -344,3 +344,88 @@ func TestRedisApprovalWakesClaimer(t *testing.T) {
 		t.Fatalf("claim on b: %+v", c)
 	}
 }
+
+func TestRedisGetAndStateAcrossEdges(t *testing.T) {
+	t.Parallel()
+	mr, a, b := redisEdges(t)
+
+	// Mint on edge A, read/approve on edge B.
+	nl := a.Create("room-1", KindNode)
+	if _, err := b.Get("room-2", nl.Secret); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("wrong room Get = %v, want ErrInvalid", err)
+	}
+	if _, err := b.Get("room-1", "no-such-secret"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unknown secret Get = %v, want ErrInvalid", err)
+	}
+
+	typed := strings.ToLower(GroupCode(nl.Secret))
+	got, err := b.Get("room-1", typed)
+	if err != nil || got.Secret != nl.Secret || got.Kind != KindNode {
+		t.Fatalf("Get(%q) on edge B = (%+v, %v)", typed, got, err)
+	}
+	if st, _, hasClaim, name := got.State(); st != StateWaiting || hasClaim || name != "" {
+		t.Fatalf("waiting State = (%q, %v, %q)", st, hasClaim, name)
+	}
+
+	claimCh := claimAsync(context.Background(), a, typed, Claim{Kind: KindNode, Key: "nk1", Fingerprint: "SHA256:nfp1", Label: "box1"})
+	waitPending(t, got)
+	st, cl, hasClaim, name := got.State()
+	if st != StatePending || !hasClaim || cl.Fingerprint != "SHA256:nfp1" || cl.Label != "box1" || name != "" {
+		t.Fatalf("pending State = (%q, %+v, %v, %q)", st, cl, hasClaim, name)
+	}
+	if err := got.Approve(func(Claim) (string, error) { return "box1", nil }); err != nil {
+		t.Fatal(err)
+	}
+	if res := recvClaim(t, claimCh); res.err != nil || res.name != "box1" {
+		t.Fatalf("claim result = %+v", res)
+	}
+
+	// Decided link stays readable via Get and reports approved + name.
+	gotAfter, err := b.Get("room-1", typed)
+	if err != nil {
+		t.Fatalf("Get after approve = %v", err)
+	}
+	if st, _, hasClaim, name := gotAfter.State(); st != StateApproved || hasClaim || name != "box1" {
+		t.Fatalf("approved State = (%q, %v, %q), want approved/box1", st, hasClaim, name)
+	}
+
+	// Device secret is case-sensitive.
+	dl := a.Create("room-1", KindDevice)
+	if _, err := b.Get("room-1", dl.Secret); err != nil {
+		t.Fatalf("exact device Get = %v", err)
+	}
+	altCase := strings.ToUpper(dl.Secret)
+	if altCase == dl.Secret {
+		altCase = strings.ToLower(dl.Secret)
+	}
+	if _, err := b.Get("room-1", altCase); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("altered-case device Get = %v, want ErrInvalid", err)
+	}
+
+	// Deny and Cancel persist via Get.
+	dlB, err := b.Get("room-1", dl.Secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dlB.Deny()
+	if st, _, _, _ := dlB.State(); st != StateDenied {
+		t.Fatalf("denied State = %q, want %q", st, StateDenied)
+	}
+
+	cl2 := a.Create("room-1", KindDevice)
+	cl2B, err := b.Get("room-1", cl2.Secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl2B.Cancel()
+	if st, _, _, _ := cl2B.State(); st != StateCanceled {
+		t.Fatalf("canceled State = %q, want %q", st, StateCanceled)
+	}
+
+	// Expired link returns ErrInvalid from Get.
+	el := a.Create("room-1", KindDevice)
+	mr.FastForward(TTL + time.Second)
+	if _, err := b.Get("room-1", el.Secret); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expired Get = %v, want ErrInvalid", err)
+	}
+}

@@ -308,9 +308,10 @@ shell script needed; works on Unix and Windows OpenSSH). When installed via
 discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
 
 - **Help agents pick the right machine:** add a short **note** to each node in
-  the TUI (**[1] nodes → e**, e.g., `"Linux x86_64 build box"` or
-  `"GPU box"`). Notes appear in `ssh tunn.sh info`, so agents can match tasks
-  to the right host without guessing.
+  the TUI (**[1] nodes → e**) or via `ssh tunn.sh node edit <name> --note "..."`
+  (e.g., `"Linux x86_64 build box"` or `"GPU box"`). Notes appear in
+  `ssh tunn.sh info`, so agents can match tasks to the right host without
+  guessing.
 - **Bound an agent's reach:** an agent reaches the room using the SSH key of
   the machine it runs on. Run the agent on a node enrolled with a **node-only
   key** so the agent cannot manage the room (add or revoke keys, pair devices,
@@ -344,6 +345,15 @@ the same key appears in both tabs, removing it from one leaves its access in
 the other. A room must keep at least one device key. Press **x** only if you
 intend to close the entire room. To take a node offline without revoking
 access, run `tunn disconnect` on the node.
+
+Every room-management action is also available non-interactively over SSH for
+any device key (append `--json` for machine-readable output, or `--help` for
+flags):
+
+- `ssh tunn.sh room create|close` — create a room or close it with `--confirm <room-id>`
+- `ssh tunn.sh node add|edit|revoke` — authorize, rename/annotate/restrict, or revoke a node
+- `ssh tunn.sh device add|edit|revoke` — authorize, rename, or revoke a device key
+- `ssh tunn.sh invite create|status|approve|deny|cancel` — create a node invite code or device pairing link, inspect its state, and approve, deny, or cancel it
 
 ## Troubleshoot in this order
 

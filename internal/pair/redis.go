@@ -282,6 +282,54 @@ func (s *redisLinks) claim(ctx context.Context, secret string, c Claim, onPendin
 	}
 }
 
+func (s *redisLinks) get(roomID, secret string) (*Link, error) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	rl, ok, err := getLink(ctx, s.c, secret)
+	if err != nil {
+		slog.Warn("pair redis read link failed", "room", roomID, "err", err)
+		return nil, err
+	}
+	if !ok || rl.Room != roomID {
+		return nil, ErrInvalid
+	}
+	if rl.Result == nil && s.now().After(rl.Expires) {
+		return nil, ErrInvalid
+	}
+	return &Link{
+		Secret:  secret,
+		Kind:    rl.Kind,
+		Room:    rl.Room,
+		Expires: rl.Expires,
+	}, nil
+}
+
+func (s *redisLinks) state(l *Link) (string, Claim, bool, string) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	rl, ok, err := getLink(ctx, s.c, l.Secret)
+	if err != nil {
+		slog.Warn("pair redis read link failed", "room", l.Room, "err", err)
+		if s.now().After(l.Expires) {
+			return StateExpired, Claim{}, false, ""
+		}
+		return StateWaiting, Claim{}, false, ""
+	}
+	if !ok {
+		return StateExpired, Claim{}, false, ""
+	}
+	if rl.Result != nil {
+		return stateFromResult(rl.Result.result())
+	}
+	if s.now().After(rl.Expires) {
+		return StateExpired, Claim{}, false, ""
+	}
+	if rl.Claim != nil {
+		return StatePending, *rl.Claim, true, ""
+	}
+	return StateWaiting, Claim{}, false, ""
+}
+
 func (s *redisLinks) pending(l *Link) (Claim, bool) {
 	ctx, cancel := redisCtx()
 	defer cancel()

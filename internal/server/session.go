@@ -84,8 +84,14 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdDiag(sess, args[1:])
 	case "push":
 		code = s.cmdPush(sess, args[1:])
+	case "room":
+		code = s.cmdRoom(sess, args[1:], res, ok)
 	case "node":
 		code = s.cmdNode(sess, args[1:], res, ok)
+	case "device":
+		code = s.cmdDevice(sess, args[1:], res, ok)
+	case "invite":
+		code = s.cmdInviteMgmt(sess, args[1:], res, ok)
 	case "help", "--help", "-h":
 		s.writeHelp(sess)
 	default:
@@ -163,10 +169,9 @@ func (s *Server) writeHelp(w io.Writer) {
 	lines := [][2]string{
 		{c, "the room TUI (creates a room for a new key)"},
 		{c + " connect [--foreground] [--name <name>] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
-		{c + " connect --code <code> [--name <name>] | sh", "join with an invite code minted in the TUI ([1] nodes → i)"},
+		{c + " connect --code <code> [--name <name>] | sh", "join with an invite code minted in the TUI or via `invite create`"},
 		{c + " install [--ps1] | sh", "install tunn, ssh config, and agent skill on this machine (--ps1 for PowerShell)"},
-		{c + " info [--json]", "the nodes you can reach: OS and commands to use"},
-		{c + " node <set|rm> ...", "rename, annotate, or remove a node"},
+		{c + " info [--json] [--watch]", "the nodes you can reach: OS and commands to use"},
 		{"ssh <name>.tunn", "login shell on a node (or its --shell command) (E2EE)"},
 		{"ssh <name>.tunn '<cmd>'", "run a command; scp/sftp/rsync work too"},
 		{"ssh -N -L <port>:127.0.0.1:<port> <name>.tunn", "forward a node's loopback port to your machine"},
@@ -175,6 +180,19 @@ func (s *Server) writeHelp(w io.Writer) {
 		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
 	}
 	tw.Flush()
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Room management (run `<cmd> --help` for subcommands):")
+	mtw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
+	mgmt := [][2]string{
+		{c + " room create|close", "create or close a room"},
+		{c + " node add|edit|revoke", "add, edit, or revoke a node"},
+		{c + " device add|edit|revoke", "add, edit, or revoke a device"},
+		{c + " invite create|status|approve|deny|cancel", "create, inspect, or decide an invite"},
+	}
+	for _, l := range mgmt {
+		fmt.Fprintf(mtw, "  %s\t%s\n", l[0], l[1])
+	}
+	mtw.Flush()
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "The <name>.tunn target needs the ssh config block once: install it with")
 	fmt.Fprintln(w, "`"+c+" install | sh` (`connect` installs it on a node). Coding agents read")
