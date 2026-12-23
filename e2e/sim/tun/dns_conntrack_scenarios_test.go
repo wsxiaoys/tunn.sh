@@ -499,6 +499,12 @@ func TestTunSimLongLivedStreamsAcrossSwitchAndClose(t *testing.T) {
 		defer stopClose()
 
 		buf := make([]byte, 2048)
+		// Echoes of payloads already sent: after a mid-stream switch a reply
+		// for an earlier seq can arrive late, and a single 300ms read window
+		// under -race contention would then read that stale echo against the
+		// next seq and misreport it as byte corruption. Drain late echoes and
+		// keep reading until THIS seq's echo arrives (or the deadline passes).
+		sentEchoes := make(map[string]bool)
 		for seq := 0; seq < 40; seq++ {
 			if streamCtx.Err() != nil {
 				return
@@ -507,15 +513,33 @@ func TestTunSimLongLivedStreamsAcrossSwitchAndClose(t *testing.T) {
 			if _, err := c.Write([]byte(payload)); err != nil {
 				return
 			}
-			_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-			n, err := c.Read(buf)
-			if err == nil {
-				got := string(buf[:n])
-				if got != "exit-a:"+payload && got != "exit-b:"+payload {
-					recordCorruption(fmt.Sprintf("long-udp seq=%d: got=%q", seq, got))
+			wantA, wantB := "exit-a:"+payload, "exit-b:"+payload
+			sentEchoes[wantA] = true
+			sentEchoes[wantB] = true
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				if streamCtx.Err() != nil {
 					return
 				}
-				udpEchoChunks.Add(1)
+				remain := time.Until(deadline)
+				if remain <= 0 {
+					break
+				}
+				_ = c.SetReadDeadline(time.Now().Add(remain))
+				n, err := c.Read(buf)
+				if err != nil {
+					break
+				}
+				got := string(buf[:n])
+				if got == wantA || got == wantB {
+					udpEchoChunks.Add(1)
+					break
+				}
+				if sentEchoes[got] {
+					continue // late echo of an earlier seq; drain it
+				}
+				recordCorruption(fmt.Sprintf("long-udp seq=%d: got=%q", seq, got))
+				return
 			}
 			select {
 			case <-streamCtx.Done():

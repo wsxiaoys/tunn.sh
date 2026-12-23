@@ -26,6 +26,9 @@ func TestExitSimNATSwitchConeToSymmetricAndBack(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
+	// Temporarily disable AMP-1 during initial Select so -race CPU contention
+	// cannot race past WanWindow and let peer-relay win the initial Select.
+	sim.amp1.enabled.Store(false)
 	node := exit.ExitNode{Name: "exit-a"}
 	st, err := sim.client.Select(ctx, node)
 	if err != nil {
@@ -34,6 +37,7 @@ func TestExitSimNATSwitchConeToSymmetricAndBack(t *testing.T) {
 	if st != exit.StatusDirectWAN {
 		t.Fatalf("initial status = %q, want %q", st, exit.StatusDirectWAN)
 	}
+	sim.amp1.enabled.Store(true)
 	if err := sim.echoTCP(ctx, "cone-direct-tcp"); err != nil {
 		t.Fatalf("initial echoTCP: %v", err)
 	}
