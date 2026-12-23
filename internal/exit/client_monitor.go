@@ -394,7 +394,7 @@ func (c *Client) sessionMonitorLoop(
 			}
 
 			if curStatus == StatusPeerRelay && degradedTrigger {
-				stats.suspectWindows = 0
+				stats.tr.ResetSuspect()
 				if probePending > 0 && probeEmergency {
 					continue
 				}
