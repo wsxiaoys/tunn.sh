@@ -66,11 +66,12 @@ func (w *ConnSession) Stats() (exit.SessionStats, bool) {
 	}
 	st := w.ec.Conn.ConnectionStats()
 	return exit.SessionStats{
-		SmoothedRTT: st.SmoothedRTT,
-		LatestRTT:   st.LatestRTT,
-		MinRTT:      st.MinRTT,
-		PacketsSent: st.PacketsSent,
-		PacketsLost: st.PacketsLost,
+		SmoothedRTT:     st.SmoothedRTT,
+		LatestRTT:       st.LatestRTT,
+		MinRTT:          st.MinRTT,
+		PacketsSent:     st.PacketsSent,
+		PacketsLost:     st.PacketsLost,
+		PacketsReceived: st.PacketsReceived,
 	}, true
 }
 

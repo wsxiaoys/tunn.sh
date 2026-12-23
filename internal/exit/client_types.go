@@ -134,11 +134,12 @@ type remoteIPProvider interface {
 // SessionStats is a point-in-time transport quality snapshot for an active
 // ExitSession, backed by quic.ConnectionStats when available.
 type SessionStats struct {
-	SmoothedRTT time.Duration
-	LatestRTT   time.Duration
-	MinRTT      time.Duration
-	PacketsSent uint64
-	PacketsLost uint64
+	SmoothedRTT     time.Duration
+	LatestRTT       time.Duration
+	MinRTT          time.Duration
+	PacketsSent     uint64
+	PacketsLost     uint64
+	PacketsReceived uint64
 }
 
 // sessionStatsProvider is an optional interface implemented by ExitSession
