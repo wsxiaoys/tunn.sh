@@ -36,6 +36,7 @@ type relayDirPipe struct {
 	mu               sync.Mutex
 	buf              bytes.Buffer
 	eof              bool
+	writeClosed      bool
 	closed           bool
 	readDDL          time.Time
 	notify           chan struct{}
@@ -92,6 +93,9 @@ func (p *relayDirPipe) pump() {
 			// stream (which violates TCP in-order byte-stream semantics).
 			if p.latchedBlackhole.Load() || p.relay.dataBlackhole.Load() {
 				p.latchedBlackhole.Store(true)
+				if ch.eof {
+					return
+				}
 				continue
 			}
 			p.mu.Lock()
@@ -105,13 +109,16 @@ func (p *relayDirPipe) pump() {
 				p.wake()
 			}
 			p.mu.Unlock()
+			if ch.eof {
+				return
+			}
 		}
 	}
 }
 
 func (p *relayDirPipe) Write(b []byte) (int, error) {
 	p.mu.Lock()
-	closed := p.closed || p.eof
+	closed := p.closed || p.writeClosed || p.eof
 	p.mu.Unlock()
 	if closed {
 		return 0, net.ErrClosed
@@ -134,14 +141,14 @@ func (p *relayDirPipe) Write(b []byte) (int, error) {
 
 func (p *relayDirPipe) CloseWrite() error {
 	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	if closed {
+	if p.closed || p.writeClosed {
+		p.mu.Unlock()
 		return nil
 	}
+	p.writeClosed = true
+	p.mu.Unlock()
 	if p.latchedBlackhole.Load() || p.relay.dataBlackhole.Load() {
 		p.latchedBlackhole.Store(true)
-		return nil
 	}
 	lat := time.Duration(p.relay.dataLatencyNs.Load())
 	select {
@@ -251,12 +258,24 @@ func (c *controllableRelayEnd) SetWriteDeadline(t time.Time) error { return nil 
 func (c *controllableRelayEnd) Close() error {
 	c.once.Do(func() {
 		c.r.Close()
-		c.w.Close()
+		_ = c.w.CloseWrite()
 		if c.onClose != nil {
 			c.onClose()
 		}
 	})
 	return nil
+}
+
+// Reset immediately hard-closes both directions without flushing queued writes
+// (modeling a TCP RST).
+func (c *controllableRelayEnd) Reset() {
+	c.r.Close()
+	c.w.Close()
+	c.once.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
 }
 
 type simCentralRelay struct {
@@ -276,12 +295,14 @@ type simCentralRelay struct {
 	signalLatency  time.Duration
 	nextConnID     uint64
 	activeConns    map[uint64]*controllableRelayEnd
+	serverConns    map[uint64]*controllableRelayEnd
 }
 
 func newSimCentralRelay(sim *linkSim, latency time.Duration) *simCentralRelay {
 	r := &simCentralRelay{
 		sim:         sim,
 		activeConns: make(map[uint64]*controllableRelayEnd),
+		serverConns: make(map[uint64]*controllableRelayEnd),
 	}
 	r.dataLatencyNs.Store(int64(latency))
 	r.resumeFallback.Store(true)
@@ -342,15 +363,22 @@ func (r *simCentralRelay) ActiveConnCount() int {
 // data-plane connections without preventing future dials.
 func (r *simCentralRelay) DropActiveConns() int {
 	r.mu.Lock()
-	conns := make([]*controllableRelayEnd, 0, len(r.activeConns))
+	clientConns := make([]*controllableRelayEnd, 0, len(r.activeConns))
 	for _, c := range r.activeConns {
-		conns = append(conns, c)
+		clientConns = append(clientConns, c)
+	}
+	serverConns := make([]*controllableRelayEnd, 0, len(r.serverConns))
+	for _, c := range r.serverConns {
+		serverConns = append(serverConns, c)
 	}
 	r.mu.Unlock()
-	for _, c := range conns {
-		_ = c.Close()
+	for _, c := range clientConns {
+		c.Reset()
 	}
-	return len(conns)
+	for _, c := range serverConns {
+		c.Reset()
+	}
+	return len(clientConns)
 }
 
 func (r *simCentralRelay) waitSignal(ctx context.Context) error {
@@ -436,14 +464,18 @@ func (r *simCentralRelay) DialRelay(ctx context.Context) (link.Duplex, error) {
 		local:  relayDummyAddr("sim-central-relay"),
 		remote: relayDummyAddr(fmt.Sprintf("client-relay-%d", id)),
 	}
-	cleanup := func() {
+	clientEnd.onClose = func() {
 		r.mu.Lock()
 		delete(r.activeConns, id)
 		r.mu.Unlock()
-		_ = serverEnd.Close()
 	}
-	clientEnd.onClose = cleanup
+	serverEnd.onClose = func() {
+		r.mu.Lock()
+		delete(r.serverConns, id)
+		r.mu.Unlock()
+	}
 	r.activeConns[id] = clientEnd
+	r.serverConns[id] = serverEnd
 	r.mu.Unlock()
 
 	if r.resumeFallback.Load() {
@@ -614,6 +646,7 @@ func newLinkSim(t *testing.T, opts simOptions) *linkSim {
 		ListenUDP:      func(string, string) (net.PacketConn, error) { return s.targetEP, nil },
 		OnStream: func(_ context.Context, c net.Conn) {
 			defer c.Close()
+			s.targetLn.AttachResumeOwner(c, "sim-caller")
 			_, _ = io.Copy(c, c)
 		},
 		Log: io.Discard,
