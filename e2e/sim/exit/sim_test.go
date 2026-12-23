@@ -465,6 +465,36 @@ func (s *exitSim) SetAMPImpairment(amp *simAMPNode, imp natlab.Impairment) {
 	s.setEndpointPairImpairment(amp.ep, imp)
 }
 
+// SetDirectDownlinkImpairment configures asymmetric downlink-only impairment
+// (exit -> client) while leaving uplink (client -> exit) at its existing
+// impairment.
+func (s *exitSim) SetDirectDownlinkImpairment(node *simExitNode, imp natlab.Impairment) {
+	s.setEndpointDownlinkImpairment(node.ep, imp)
+}
+
+// SetAMPDownlinkImpairment configures asymmetric downlink-only impairment
+// (amp -> client) while leaving uplink (client -> amp) at its existing
+// impairment.
+func (s *exitSim) SetAMPDownlinkImpairment(amp *simAMPNode, imp natlab.Impairment) {
+	s.setEndpointDownlinkImpairment(amp.ep, imp)
+}
+
+// BlackholeAMP turns a 100% hard blackhole on or off for amp's endpoint,
+// modelling an abrupt AMP node crash or total network drop mid-session.
+func (s *exitSim) BlackholeAMP(amp *simAMPNode, on bool) {
+	amp.ep.Blackhole(on)
+}
+
+func (s *exitSim) setEndpointDownlinkImpairment(peerEP *natlab.Endpoint, imp natlab.Impairment) {
+	s.mu.Lock()
+	s.peerToClientImp[peerEP] = imp
+	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
+	s.mu.Unlock()
+	for _, cep := range eps {
+		peerEP.SetPeerImpairment(cep.PublicAddr(), imp)
+	}
+}
+
 func (s *exitSim) setEndpointPairImpairment(peerEP *natlab.Endpoint, imp natlab.Impairment) {
 	peerAddr := peerEP.PublicAddr()
 	s.mu.Lock()
