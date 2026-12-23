@@ -15,12 +15,14 @@ import (
 var ErrRelayRefused = link.ErrRelayRefused
 
 type relayRefusedError struct {
-	err error
+	err        error
+	prohibited bool
 }
 
 func (e *relayRefusedError) Error() string      { return e.err.Error() }
 func (e *relayRefusedError) Unwrap() error      { return e.err }
 func (e *relayRefusedError) RelayRefused() bool { return true }
+func (e *relayRefusedError) Fatal() bool        { return e.prohibited }
 func (e *relayRefusedError) Is(target error) bool {
 	return target == ErrRelayRefused
 }
@@ -56,7 +58,10 @@ func wrapRelayRefusal(err error) error {
 	}
 	var oce *ssh.OpenChannelError
 	if errors.As(err, &oce) {
-		return &relayRefusedError{err: err}
+		return &relayRefusedError{
+			err:        err,
+			prohibited: oce.Reason == ssh.Prohibited,
+		}
 	}
 	return err
 }

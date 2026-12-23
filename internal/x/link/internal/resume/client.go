@@ -193,6 +193,10 @@ func (c *Client) Run(ctx context.Context) error {
 		default:
 			tr, derr = c.dial()
 		}
+		if derr != nil && isFatal(derr) {
+			c.s.terminate(derr)
+			return derr
+		}
 		if derr == nil {
 			if reattaching {
 				emitReconnect(ReconnectState{
@@ -317,11 +321,16 @@ func (c *Client) backoffFor(attempt int) time.Duration {
 	return b[attempt]
 }
 
-// isFatal reports whether a handshake error is unrecoverable (the session is
-// gone for good or the peer's session table is full) and reconnecting cannot
+// isFatal reports whether a handshake or dial error is unrecoverable (the
+// session is gone for good, the peer's session table is full, or the relay
+// permanently denied access such as caller revocation) and reconnecting cannot
 // help.
 func isFatal(err error) bool {
-	return errors.Is(err, ErrInvalidSession) || errors.Is(err, ErrSessionTableFull)
+	if errors.Is(err, ErrInvalidSession) || errors.Is(err, ErrSessionTableFull) {
+		return true
+	}
+	var fe interface{ Fatal() bool }
+	return errors.As(err, &fe) && fe.Fatal()
 }
 
 // Connected reports whether the session currently has a live transport.
