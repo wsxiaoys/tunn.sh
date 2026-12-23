@@ -51,6 +51,11 @@ enum ShareStaging {
     while cleaned.hasPrefix(".") {
       cleaned.removeFirst()
     }
+    cleaned = cleaned.replacingOccurrences(
+      of: "[\r\n\t]+",
+      with: "_",
+      options: .regularExpression
+    )
     if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
       if let ext = fallbackExt, !ext.isEmpty {
         return "shared_\(index + 1).\(ext)"
@@ -60,7 +65,7 @@ enum ShareStaging {
     if cleaned.count > maxFileNameLength {
       let ns = cleaned as NSString
       let ext = ns.pathExtension
-      if !ext.isEmpty && ext.count <= 10 {
+      if !ext.isEmpty && ext.count <= 11 {
         let stemLen = maxFileNameLength - ext.count - 1
         let stem = String(ns.deletingPathExtension.prefix(max(1, stemLen)))
         return "\(stem).\(ext)"

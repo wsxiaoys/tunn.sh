@@ -612,7 +612,7 @@ class _UnsupportedBrowserPlaceholder extends StatelessWidget {
       color: Color(0xFF11111B),
       child: Center(
         child: Text(
-          'Browsing is available on iOS.',
+          'Browsing is available on iOS and Android.',
           textAlign: TextAlign.center,
         ),
       ),

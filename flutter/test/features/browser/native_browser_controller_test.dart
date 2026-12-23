@@ -547,7 +547,10 @@ void main() {
         ),
       );
 
-      expect(find.text('Browsing is available on iOS.'), findsOneWidget);
+      expect(
+        find.text('Browsing is available on iOS and Android.'),
+        findsOneWidget,
+      );
       expect(find.byType(AppKitView), findsNothing);
       expect(find.byType(UiKitView), findsNothing);
       expect(controller.viewId, isNull);

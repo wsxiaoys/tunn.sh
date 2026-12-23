@@ -48,6 +48,10 @@ final class ShareStagingTests: XCTestCase {
     XCTAssertEqual(ShareStaging.sanitizeFileName(".env", index: 0, fallbackExt: nil), "env")
     XCTAssertEqual(ShareStaging.sanitizeFileName("..hidden.txt", index: 0, fallbackExt: nil), "hidden.txt")
     XCTAssertEqual(ShareStaging.sanitizeFileName("report\0.pdf", index: 0, fallbackExt: nil), "report.pdf")
+    XCTAssertEqual(
+      ShareStaging.sanitizeFileName("report\n\t2026\r\nfinal.pdf", index: 0, fallbackExt: nil),
+      "report_2026_final.pdf"
+    )
   }
 
   func testSanitizeFileNameCapsLengthPreservingShortExtension() {
@@ -58,6 +62,15 @@ final class ShareStagingTests: XCTestCase {
 
     let noExt = ShareStaging.sanitizeFileName(longStem, index: 0, fallbackExt: nil)
     XCTAssertEqual(noExt.count, ShareStaging.maxFileNameLength)
+
+    let maxPreservedExt = String(repeating: "x", count: 11)
+    let withMaxPreservedExt = ShareStaging.sanitizeFileName(
+      "\(longStem).\(maxPreservedExt)",
+      index: 0,
+      fallbackExt: nil
+    )
+    XCTAssertEqual(withMaxPreservedExt.count, ShareStaging.maxFileNameLength)
+    XCTAssertTrue(withMaxPreservedExt.hasSuffix(".\(maxPreservedExt)"))
 
     let longExt = String(repeating: "x", count: 12)
     let withLongExt = ShareStaging.sanitizeFileName("\(longStem).\(longExt)", index: 0, fallbackExt: nil)

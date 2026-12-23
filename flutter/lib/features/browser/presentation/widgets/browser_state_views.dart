@@ -307,7 +307,7 @@ class BrowserUnavailableState extends StatelessWidget {
 }
 
 /// Rendered where no native platform view is available (a test, or a build
-/// without the iOS `WKWebView` factory).
+/// without a native WebView factory).
 class UnsupportedBrowserBody extends StatelessWidget {
   const UnsupportedBrowserBody({super.key});
 
@@ -315,7 +315,7 @@ class UnsupportedBrowserBody extends StatelessWidget {
   Widget build(BuildContext context) {
     return const Center(
       child: Text(
-        'Browsing is available on iOS.',
+        'Browsing is available on iOS and Android.',
         textAlign: TextAlign.center,
       ),
     );

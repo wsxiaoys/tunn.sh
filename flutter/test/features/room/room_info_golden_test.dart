@@ -31,6 +31,7 @@ void main() {
         'sleeping_node',
         'devices_for_device_caller',
         'devices_omitted_for_node_caller',
+        'relay_node',
       ]);
       expect(edgeCases.keys.toList(), const [
         'null_nodes_and_cached_relay_host_key',
@@ -271,6 +272,40 @@ void main() {
       expect(info.toJson().containsKey('devices'), isFalse);
     });
 
+    test('relay_node', () {
+      final wire = cases['relay_node']!;
+      final info = RoomInfo.fromJson(wire);
+      expect(info.room, 'calm-otter-42');
+      expect(info.self, 'dev');
+      expect(info.nodes, hasLength(2));
+
+      final exitBox = info.nodes[0];
+      expect(exitBox.name, 'exit-box');
+      expect(exitBox.online, isTrue);
+      expect(exitBox.platform, 'linux/amd64');
+      expect(exitBox.note, 'exit relay');
+      expect(exitBox.nat, 'cone');
+      expect(exitBox.relay, isTrue);
+
+      final worker = info.nodes[1];
+      expect(worker.name, 'worker');
+      expect(worker.online, isTrue);
+      expect(worker.relay, isFalse);
+
+      final encoded = info.toJson();
+      final encodedNodes = encoded['nodes']! as List<Object?>;
+      expect((encodedNodes[0]! as Map<String, Object?>)['relay'], isTrue);
+      expect(
+        (encodedNodes[1]! as Map<String, Object?>).containsKey('relay'),
+        isFalse,
+      );
+
+      final roundTripped = RoomInfo.fromJson(encoded);
+      expect(roundTripped.nodes[0].relay, isTrue);
+      expect(roundTripped.nodes[0].nat, 'cone');
+      expect(roundTripped.nodes[1].relay, isFalse);
+    });
+
     test('edge: null_nodes_and_cached_relay_host_key', () {
       final wire = edgeCases['null_nodes_and_cached_relay_host_key']!;
       final info = RoomInfo.fromJson(wire);
@@ -422,16 +457,16 @@ void main() {
         'name': 'tokyo-vps',
         'status': 'online',
         'relay': true,
-        'nat': ' full-cone ',
+        'nat': ' cone ',
       });
       expect(parsed.relay, isTrue);
-      expect(parsed.nat, 'full-cone');
+      expect(parsed.nat, 'cone');
       expect(parsed.toJson()['relay'], isTrue);
-      expect(parsed.toJson()['nat'], 'full-cone');
+      expect(parsed.toJson()['nat'], 'cone');
 
       final withAgents = parsed.withAgents(const [], verified: true);
       expect(withAgents.relay, isTrue);
-      expect(withAgents.nat, 'full-cone');
+      expect(withAgents.nat, 'cone');
 
       const defaults = RoomNode(
         name: 'workstation-a',
