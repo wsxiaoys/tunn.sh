@@ -71,16 +71,18 @@ func (c *Client) contextWithExcludedRelays(ctx context.Context, nodeName, extra 
 }
 
 type sessionStatsTracker struct {
-	initialRTT     time.Duration
-	hasStats       bool
-	prevSent       uint64
-	prevLost       uint64
-	prevRecv       uint64
-	sawRecv        bool
-	lastRTT        time.Duration
-	lastLossRate   float64
-	baselineRTT    time.Duration
-	suspectWindows int
+	initialRTT      time.Duration
+	hasStats        bool
+	prevSent        uint64
+	prevLost        uint64
+	prevRecv        uint64
+	sawRecv         bool
+	lastRTT         time.Duration
+	lastLossRate    float64
+	baselineRTT     time.Duration
+	suspectWindows  int
+	silentWindows   int
+	silentConfirmed bool
 }
 
 func newSessionStatsTracker(initialRTT time.Duration) *sessionStatsTracker {
@@ -92,6 +94,46 @@ func newSessionStatsTracker(initialRTT time.Duration) *sessionStatsTracker {
 		t.baselineRTT = initialRTT
 	}
 	return t
+}
+
+// liveSnapshot refreshes live RTT and returns the latest confirmed loss rate
+// without advancing the packet-loss/silent-blackhole evaluation window. Used on
+// off-cadence probe gates (probeDue / acceptProbeOutcome) so a sub-RTT burst
+// right after a health tick cannot falsely look like a silent blackhole.
+func (t *sessionStatsTracker) liveSnapshot(sess ExitSession) (curRTT time.Duration, lossRate float64) {
+	sp, ok := sess.(sessionStatsProvider)
+	if !ok {
+		return t.initialRTT, 0
+	}
+	st, ok := sp.Stats()
+	if !ok {
+		return t.initialRTT, 0
+	}
+	liveRTT := max(st.SmoothedRTT, st.LatestRTT)
+	if liveRTT <= 0 {
+		liveRTT = st.MinRTT
+	}
+	if liveRTT > 0 {
+		t.lastRTT = liveRTT
+	}
+	curRTT = t.lastRTT
+	if curRTT <= 0 {
+		curRTT = t.initialRTT
+	}
+	if st.PacketsReceived > 0 {
+		t.sawRecv = true
+	}
+	if t.hasStats && st.PacketsReceived > t.prevRecv {
+		if t.silentWindows > 0 {
+			t.suspectWindows = 0
+		}
+		t.silentWindows = 0
+		if t.silentConfirmed {
+			t.silentConfirmed = false
+			t.lastLossRate = 0
+		}
+	}
+	return curRTT, t.lastLossRate
 }
 
 func (t *sessionStatsTracker) sample(sess ExitSession) (curRTT time.Duration, lossRate float64, degradedTrigger bool, healthyWindow bool) {
@@ -133,10 +175,23 @@ func (t *sessionStatsTracker) sample(sess ExitSession) (curRTT time.Duration, lo
 		t.prevLost = st.PacketsLost
 		t.prevRecv = st.PacketsReceived
 		t.lastLossRate = 0
+		t.silentWindows = 0
+		t.silentConfirmed = false
 		return curRTT, 0, false, false
 	}
 	deltaSent := st.PacketsSent - t.prevSent
 	if deltaSent < DefaultDegradeMinPackets {
+		if st.PacketsReceived > t.prevRecv {
+			t.prevRecv = st.PacketsReceived
+			if t.silentWindows > 0 {
+				t.suspectWindows = 0
+			}
+			t.silentWindows = 0
+			if t.silentConfirmed {
+				t.silentConfirmed = false
+				t.lastLossRate = 0
+			}
+		}
 		return curRTT, t.lastLossRate, false, false
 	}
 	var deltaLost uint64
@@ -155,13 +210,20 @@ func (t *sessionStatsTracker) sample(sess ExitSession) (curRTT time.Duration, lo
 	t.prevRecv = st.PacketsReceived
 
 	lossRate = float64(deltaLost) / float64(deltaSent)
-	silentBlackhole := t.sawRecv && deltaRecv == 0
-	if silentBlackhole {
-		lossRate = 1.0
+	silentWindow := t.sawRecv && deltaRecv == 0
+	if silentWindow {
+		t.silentWindows++
+		if t.silentWindows >= DefaultDegradeConfirmWindows {
+			t.silentConfirmed = true
+			lossRate = 1.0
+		}
+	} else {
+		t.silentWindows = 0
+		t.silentConfirmed = false
 	}
 	t.lastLossRate = lossRate
 
-	suspect := silentBlackhole || pathscore.IsLossDegraded(lossRate, curRTT) || pathscore.IsRTTSuspect(curRTT, t.baselineRTT)
+	suspect := silentWindow || pathscore.IsLossDegraded(lossRate, curRTT) || pathscore.IsRTTSuspect(curRTT, t.baselineRTT)
 	if !suspect {
 		t.suspectWindows = 0
 		if curRTT > 0 && (t.baselineRTT == 0 || curRTT < t.baselineRTT) {
