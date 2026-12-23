@@ -24,6 +24,14 @@ func readLinuxPowerSupply(sysfsRoot string) (hasBattery bool, onAC bool) {
 
 	for _, e := range entries {
 		dir := filepath.Join(sysfsRoot, e.Name())
+		// Skip peripheral batteries/supplies (wireless mice, keyboards,
+		// headsets, gamepads) which report scope="Device"; system supplies
+		// report scope="System" or omit the scope attribute.
+		if scopeBytes, err := os.ReadFile(filepath.Join(dir, "scope")); err == nil {
+			if strings.EqualFold(strings.TrimSpace(string(scopeBytes)), "Device") {
+				continue
+			}
+		}
 		typBytes, err := os.ReadFile(filepath.Join(dir, "type"))
 		if err != nil {
 			continue

@@ -148,4 +148,16 @@ func TestReadLinuxPowerSupply(t *testing.T) {
 			t.Fatalf("discharging: got (hasBat=%v, onAC=%v), want (true, false)", hasBat, onAC)
 		}
 	})
+
+	t.Run("desktop with peripheral Device battery ignored", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeSysfsFile(t, root, "hidpp_battery_0", "type", "Battery")
+		writeSysfsFile(t, root, "hidpp_battery_0", "scope", "Device")
+		writeSysfsFile(t, root, "hidpp_battery_0", "status", "Discharging")
+		hasBat, onAC := readLinuxPowerSupply(root)
+		if hasBat || !onAC {
+			t.Fatalf("got (hasBat=%v, onAC=%v), want (false, true)", hasBat, onAC)
+		}
+	})
 }
