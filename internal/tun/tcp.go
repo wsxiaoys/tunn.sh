@@ -63,13 +63,21 @@ func (e *Engine) handleTCP(r *tcp.ForwarderRequest) {
 
 	// Intercept TCP/53 targeting the virtual DNS IP directly.
 	if dstIP == e.cfg.DNSAddr && dstPort == 53 {
+		select {
+		case e.dnsSem <- struct{}{}:
+		default:
+			r.Complete(true)
+			return
+		}
 		if !e.tryAddWorker() {
+			<-e.dnsSem
 			r.Complete(true)
 			return
 		}
 		var wq waiter.Queue
 		ep, err := r.CreateEndpoint(&wq)
 		if err != nil {
+			<-e.dnsSem
 			e.wg.Done()
 			r.Complete(true)
 			return
@@ -77,7 +85,10 @@ func (e *Engine) handleTCP(r *tcp.ForwarderRequest) {
 		r.Complete(false)
 		clientConn := gonet.NewTCPConn(&wq, ep)
 		go func() {
-			defer e.wg.Done()
+			defer func() {
+				<-e.dnsSem
+				e.wg.Done()
+			}()
 			e.dns.HandleTCPConn(e.ctx, clientConn)
 		}()
 		return
