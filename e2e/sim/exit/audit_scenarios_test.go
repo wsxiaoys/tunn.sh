@@ -61,9 +61,10 @@ func TestExitSimAMPMidSessionHardBlackhole(t *testing.T) {
 	stopPump := sim.startTrafficPumper(ctx)
 	defer stopPump()
 
-	// Wait up to 4s for exit.Client to detect the dead AMP-1, mark it degraded,
-	// and switch to healthy AMP-2.
-	deadline := time.Now().Add(4 * time.Second)
+	// Wait up to 10s (>= 3x PeerRelayProbeTimeout 3s + probeDelay 200ms) for
+	// exit.Client to detect the dead AMP-1, mark it degraded, and switch to
+	// healthy AMP-2.
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if sim.client.RemoteIP() == sim.amp2.ep.PublicAddr().Addr() {
 			break
