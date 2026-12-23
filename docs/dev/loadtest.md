@@ -81,7 +81,7 @@ go run ./e2e/tools/loadtest --help
 | `--steps` | `1,2,4,8,16` | session counts, one measured window each |
 | `--packet` | 4096 | application frame size (the packets/s unit) |
 | `--warmup` / `--duration` | 3s / 10s | settle time, then the measured window |
-| `--cpu-target` | 100 | stop ramping once the edge is at this CPU% of one core |
+| `--cpu-target` | 85 | stop ramping once the edge is at this CPU% of one core |
 | `--json` | | write the full result (every row, every field) here |
 
 The generator alone is the remote shape and is usable on its own:

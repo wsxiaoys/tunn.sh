@@ -13,16 +13,7 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$script_dir/../.." && pwd)"
 out="$root/flutter/macos/Frameworks"
 
-exports_src="$root/cmd/libtunn/export.go"
-if [ ! -f "$exports_src" ]; then
-  echo "build_tunn_dial: $exports_src: missing" >&2
-  exit 1
-fi
-want_symbols="$(sed -n 's|^//export[[:space:]]\{1,\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*$|\1|p' "$exports_src" | LC_ALL=C sort)"
-if [ -z "$want_symbols" ]; then
-  echo "build_tunn_dial: no //export symbols found in $exports_src" >&2
-  exit 1
-fi
+want_symbols="$("$root/scripts/list-ffi-exports.sh")"
 
 mkdir -p "$out"
 cd "$root"
@@ -30,7 +21,10 @@ cd "$root"
 # Default to the host architecture so both Apple Silicon (arm64) and Intel
 # (amd64) Macs work; set GOARCH=... to override.
 arch="${GOARCH:-$(go env GOARCH)}"
-CGO_ENABLED=1 GOOS=darwin GOARCH="$arch" go build \
+CGO_ENABLED=1 GOOS=darwin GOARCH="$arch" \
+  CGO_CFLAGS="-mmacosx-version-min=14.0" \
+  CGO_LDFLAGS="-mmacosx-version-min=14.0" \
+  go build \
   -buildmode=c-shared \
   -trimpath \
   -ldflags "-s -w" \

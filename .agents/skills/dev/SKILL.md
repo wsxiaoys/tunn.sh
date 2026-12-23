@@ -171,8 +171,8 @@ issues. Skip only for trivial doc or one-line edits.
 Explicitly judge whether `e2e/tools/qaharness` applies, and record the decision (pass
 summary or one-line skip reason) in the PR body:
 
-- **Run it** when the change touches the live end-to-end path: `internal/node`
-  (muxers, `sshd`, `session`, `ctrl`, `agents`), `internal/x/link/dial`,
+- **Run it** when the change touches the live end-to-end path: `internal/muxer`,
+  `internal/node` (`sshd`, `session`, `ctrl`, `agents`), `internal/x/link/dial`,
   `internal/x/link/listener`, `internal/device/{cli,relayssh,ping}`,
   `cmd/libtunn`, `internal/server` relay/info/watch, or client transport /
   reconnect / control-channel layers.

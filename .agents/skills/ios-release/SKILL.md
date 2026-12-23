@@ -170,11 +170,14 @@ Both lines printing means a release can run without anyone at the keyboard.
 
 ## 2. Where the gate runs, and where the Mac's checks belong
 
-The PR/merge gate for iOS work does not depend on the Mac. What gates a change is
-what this Linux host runs: `flutter analyze` (0 errors, 0 warnings) and
-`flutter test`; a change that also touches Go adds `go test ./... -count=1`, which
-runs the `e2e` suite natively here. Both CI jobs run on `ubuntu-latest`, so the
-repo's own gate needs no macOS either.
+The PR/merge gate for iOS work does not depend on the operator release Mac.
+In `.github/workflows/build.yml`, pull requests run the `lint` job on
+`ubuntu-latest`, and master pushes run path-filtered jobs across `ubuntu-latest`
+(Go tests, Flutter analyze/test, Android Kotlin tests, script tests, web checks),
+`macos-latest` (Go tests, `project.pbxproj` lint, and iOS Swift unit tests on
+the Simulator), and `windows-latest` (Windows Go/PS1/node tests). Locally on
+Linux, run `flutter analyze` (0 errors, 0 warnings), `flutter test`, and (when
+touching Go) `go test ./... -count=1`.
 
 The Mac is for artifacts, not for the gate — `make dial-lib-ios`, `flutter build
 ipa`, the export and the upload. The checks that ride with them belong to the
@@ -250,16 +253,10 @@ manual plist and installed profile — so the login is not needed at all.
 
 ## 5. Review notes for external testing
 
-The reviewer cannot SSH to any machine, so a submission cannot rest on "log into
-your own box": it needs a testing path that works with no operator present.
-Write the concrete steps here **only once the app really has them** (an in-app
-demo mode, or a demo room); never describe a path the shipped build does not
-carry.
-
-Explain the transport in the notes: the browser tab loads
-`http://127.0.0.1:<port>` over the app's **own SSH forward** — a loopback
-plain-HTTP load, not a remote cleartext fetch — which is why
-`NSAllowsArbitraryLoadsInWebContent` is set in `Info.plist`.
+The reviewer-facing App Review / TestFlight submission notes (including the
+in-app demo path and optional System VPN explanation) live in
+`docs/dev/app-review-notes.md`. Keep that file in sync with the demo commands
+and tree whenever the review path changes.
 
 ## 6. Troubleshooting
 
@@ -275,19 +272,22 @@ plain-HTTP load, not a remote cleartext fetch — which is why
   Release strip style is `all`, and on the main executable the archive/Install
   step runs a full `strip` after linking, emptying the symbol table and the
   export trie whatever the linker was told. Measured on a clean checkout: an
-  unstripped `flutter build ios --release` binary exports all nine *without* the
-  explicit list, and the archive of the same commit exports none — so
-  `STRIP_STYLE = non-global` (which the Runner target sets) is what fixes the
+  unstripped `flutter build ios --release` binary exports all `_tunn_*` symbols
+  *without* the explicit list, and the archive of the same commit exports none —
+  so `STRIP_STYLE = non-global` (which the Runner target sets) is what fixes the
   archive. The list is kept because it pins the contract in one place; whether it
   is still required on top of `non-global` was never isolated. This bites only
   the uploaded build: `flutter build ios --release` never strips, so a device or
   simulator run (and Debug's `ENABLE_TESTABILITY`) resolves the engine fine.
   `scripts/release-ios.sh` refuses the upload when the finished binary misses
-  any of the nine, and the Terminal falls back to the relay bastion silently for
-  the same reason. Verify a build with
-  `xcrun dyld_info -exports <Runner.app>/Runner | grep -c ' _tunn_'   # 9`
-  (run it on the **archived** binary under `build/ios/archive/` — the iphoneos
-  build under `build/ios/iphoneos/` is unstripped and always shows the symbols).
+  any symbol listed by `scripts/list-ffi-exports.sh` (which matches
+  `flutter/ios/Runner/tunn-exports.txt`), and the Terminal falls back to the
+  relay bastion silently for the same reason. Verify a build by comparing
+  `xcrun dyld_info -exports <Runner.app>/Runner | grep -c ' _tunn_'` against
+  `scripts/list-ffi-exports.sh | wc -l` (or
+  `grep -c '^_tunn_' flutter/ios/Runner/tunn-exports.txt`) — run it on the
+  **archived** binary under `build/ios/archive/` (the iphoneos build under
+  `build/ios/iphoneos/` is unstripped and always shows the symbols).
 - **Archive aborts with `No Accounts` / `Provisioning profile "iOS Team
   Provisioning Profile: <bundle>" doesn't include the Push Notifications
   capability` (or `doesn't include the aps-environment entitlement`).** The

@@ -7,7 +7,7 @@
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#161616" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f6f6f4" media="(prefers-color-scheme: light)">
-<meta name="description" content="tunn.sh for iOS and Android — every shell you run, in your pocket. End-to-end encrypted SSH to your laptops, servers, containers, and sandboxes — no VPN app, no account, no dropped sessions.">
+<meta name="description" content="tunn.sh for iOS and Android — every shell you run, in your pocket. End-to-end encrypted SSH to your laptops, servers, containers, and sandboxes — no VPN required, no account, no dropped sessions.">
 <title>tunn.sh — mobile terminal</title>
 <link rel="stylesheet" href="/styles.css">
 </head>
@@ -42,7 +42,7 @@
     <h1>Every shell you run, in your pocket.</h1>
     <p class="lead">
       End-to-end encrypted SSH to your laptops, servers, containers, and
-      sandboxes — no VPN app, no account, no dropped sessions.
+      sandboxes — no VPN required, no account, no dropped sessions.
     </p>
     <div class="downloads">
       <a id="btn-ios" class="btn btn-download btn-primary" href="https://testflight.apple.com/join/xvuVGzX7" target="_blank" rel="noopener noreferrer">
@@ -76,7 +76,7 @@
     <ul class="spec-strip">
       <li>vanilla SSH</li>
       <li>e2e encrypted</li>
-      <li>no VPN</li>
+      <li>no VPN required</li>
       <li>no account</li>
       <li>apache-2.0</li>
     </ul>
@@ -111,7 +111,7 @@
         </button>
         <figcaption>
           <span class="shot-title">Agent inbox</span>
-          <span class="shot-desc">Approval prompts and finished runs from Claude Code, Codex, OpenCode, and Pi across your machines — preview the last lines of output and tap to jump straight into the shell.</span>
+          <span class="shot-desc">Approval prompts and finished runs from Claude Code, Codex, OpenCode, Pi, and Antigravity across your machines — preview the last lines of output and tap to jump straight into the shell.</span>
         </figcaption>
       </figure>
     </div>
@@ -122,12 +122,13 @@
     <div class="pillars">
       <div class="pillar">
         <p class="pillar-idx">01 / zero vpn</p>
-        <h3>Reaches anywhere, no VPN</h3>
+        <h3>Reaches anywhere, no VPN required</h3>
         <p>
           Transport runs inside the app — racing direct QUIC, peer relay, and
-          encrypted relay fallback. It never claims your phone's VPN slot, and
-          reaches hosts, containers, and sandboxes with no root, no
-          <code>/dev/net/tun</code>, and no open firewall ports.
+          encrypted relay fallback with no VPN required (an optional System VPN
+          is available when you want <code>*.tunn</code> or Exit Node routing
+          across other apps). Reaches hosts, containers, and sandboxes with no
+          root, no <code>/dev/net/tun</code>, and no open firewall ports.
         </p>
       </div>
       <div class="pillar">
@@ -160,7 +161,7 @@
       </li>
       <li>
         <span class="k">osc 7501 agent status</span>
-        <span class="v">Parses terminal <code>OSC 7501</code> status sequences from coding agents (Claude Code, Codex, OpenCode, Pi) to power live inbox alerts and push notifications without screen-scraping.</span>
+        <span class="v">Parses terminal <code>OSC 7501</code> status sequences from coding agents (Claude Code, Codex, OpenCode, Pi, Antigravity) to power live inbox alerts and push notifications without screen-scraping.</span>
       </li>
     </ul>
   </section>
