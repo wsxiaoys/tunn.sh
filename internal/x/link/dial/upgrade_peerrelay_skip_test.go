@@ -182,6 +182,15 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 			dialMu   sync.Mutex
 			dialVNIs []uint32
 		)
+		mockPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mockTR := &quic.Transport{Conn: mockPC}
+		t.Cleanup(func() {
+			_ = mockTR.Close()
+			_ = mockPC.Close()
+		})
 		r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 			ga, ok := addr.(geneve.Addr)
 			if !ok {
@@ -191,7 +200,7 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 			dialMu.Lock()
 			dialVNIs = append(dialVNIs, ga.VNI)
 			dialMu.Unlock()
-			return r.tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim1.Port}, tlsCfg, qc)
+			return mockTR.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim1.Port}, tlsCfg, qc)
 		}
 		r.setPathTier(pathPeerRelay)
 		r.pathCtrl.setActivePeerRelay("r1")
@@ -228,10 +237,18 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 		// and advance udpBoundEpoch so subsequent non-roam probes run on the
 		// fresh r.udpTransport (not a temp socket and not the dead pre-roam socket).
 		oldAddr := r.pc.LocalAddr().String()
-		r.rebindUDPAfterPeerRelayTempSwap(context.Background(), w.tempBindEpoch)
+		r.rebindUDPAfterPeerRelayTempSwap(context.Background(), w.tempRetired, w.tempBindEpoch)
 		newAddr := r.pc.LocalAddr().String()
 		if newAddr == oldAddr {
 			t.Fatalf("r.pc was not rebound after peer-relay temp swap (still %s)", oldAddr)
+		}
+		if !r.hasRetired(w.tempRetired) {
+			t.Fatal("w.tempRetired was unexpectedly closed/removed during rebindUDPAfterPeerRelayTempSwap")
+		}
+		if qp, ok := w.rw.(*quicPipe); ok {
+			if qc := qp.activeConn(); qc == nil || qc.Context().Err() != nil {
+				t.Fatalf("live temp-socket peer-relay QUIC conn closed during rebind: qc=%v", qc)
+			}
 		}
 		if _, needTemp := r.pathCtrl.shouldProbeTempSocketForPeerRelay(); needTemp {
 			t.Fatal("shouldProbeTempSocketForPeerRelay = true after successful rebind, want false")
@@ -284,14 +301,21 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 			at:     time.Unix(1_700_000_000, 0),
 		}, roamPolicyCfg{migrateCooldown: DefaultActiveMigrateCooldown, upgradeCooldown: DefaultUpgradeCooldown})
 		roamEpoch := r.pathCtrl.currentRoamEpoch()
+		dummyRetired := &retiredUDP{}
+		r.udpMu.Lock()
+		r.retired = append(r.retired, dummyRetired)
+		r.udpMu.Unlock()
 
 		failBind.Store(true)
-		r.rebindUDPAfterPeerRelayTempSwap(context.Background(), roamEpoch)
+		r.rebindUDPAfterPeerRelayTempSwap(context.Background(), dummyRetired, roamEpoch)
 		if _, needTemp := r.pathCtrl.shouldProbeTempSocketForPeerRelay(); !needTemp {
 			t.Fatal("shouldProbeTempSocketForPeerRelay = false after failed rebind, want true")
 		}
 		if !r.rebindNeeded.Load() {
 			t.Fatal("rebindNeeded = false after failed rebind, want true")
+		}
+		if r.stunChanConn() != nil {
+			t.Fatal("stunChanConn() != nil after failed rebindActiveUDP")
 		}
 	})
 }

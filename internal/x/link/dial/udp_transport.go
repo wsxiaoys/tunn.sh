@@ -333,6 +333,21 @@ func (u *udpTransport) rebindUDP(ctx context.Context, waiter *punchWaiter) error
 	return u.initUDP(ctx, waiter)
 }
 
+// hasRetired reports whether ru is still registered in u.retired.
+func (u *udpTransport) hasRetired(ru *retiredUDP) bool {
+	if ru == nil {
+		return false
+	}
+	u.udpMu.RLock()
+	defer u.udpMu.RUnlock()
+	for _, x := range u.retired {
+		if x == ru {
+			return true
+		}
+	}
+	return false
+}
+
 // rebindActiveUDP replaces only the active UDP socket/transport without
 // closing retired bundles (such as a live temp-socket peer-relay connection).
 func (u *udpTransport) rebindActiveUDP(ctx context.Context, waiter *punchWaiter) error {
@@ -345,12 +360,16 @@ func (u *udpTransport) rebindActiveUDP(ctx context.Context, waiter *punchWaiter)
 	pc := u.pc
 	u.udpClosed = nil
 	u.udpCancel = nil
+	u.udpCtx = nil
 	u.tr = nil
 	u.relayTr = nil
 	u.genevePC = nil
 	u.geneveBinder = nil
 	u.pc = nil
 	u.stunCh = nil
+	u.stunPC = nil
+	u.srflxAlt = nil
+	u.udpDead.Store(false)
 	u.udpMu.Unlock()
 
 	if cancel != nil {

@@ -701,7 +701,7 @@ func (r *runner) trySwapPeerRelayDegrade(ctx context.Context, cl *resume.Client,
 				r.pathCtrl.advanceUDPBoundEpoch(w.tempBindEpoch)
 			}
 		} else if candTier == pathPeerRelay && w.tempBindEpoch > 0 {
-			r.rebindUDPAfterPeerRelayTempSwap(ctx, w.tempBindEpoch)
+			r.rebindUDPAfterPeerRelayTempSwap(ctx, w.tempRetired, w.tempBindEpoch)
 		}
 	}
 	r.emitRoute(toPublish)
