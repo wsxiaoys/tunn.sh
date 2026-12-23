@@ -102,10 +102,6 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	}
 	gen := c.authGen
 	pairCtx := c.pairCtx
-	relay := c.relay
-	signer := c.signer
-	hostKey := c.hostKey
-	hostKeyPin := c.hostKeyPin
 	nodes := toNodeEntries(c.nodes)
 	c.mu.RUnlock()
 
@@ -115,19 +111,15 @@ func (c *Client) ListenProxy(ctx context.Context, addr string) (*Proxy, error) {
 	}
 
 	srv, err := socks.Start(socks.Config{
-		Relay:             relay,
-		User:              defaultSSHUser,
-		Signer:            signer,
-		RelayHostKey:      hostKey,
-		RelayHostKeyPin:   hostKeyPin,
-		Cache:             c.cache,
-		Log:               logOut,
-		Nodes:             nodes,
-		Dialer:            &clientNodeDialer{c: c},
-		ExitDial:          c.DialExit,
-		ExitPeerRelayDial: c.DialExitPeerRelay,
-		ExitDirectDial:    c.DialExitDirect,
-		NoAuth:            true,
+		Log:                     logOut,
+		Nodes:                   nodes,
+		Dialer:                  &clientNodeDialer{c: c},
+		ExitDial:                c.DialExit,
+		ExitPeerRelayDial:       c.DialExitPeerRelay,
+		ExitDirectDial:          c.DialExitDirect,
+		OnExitReset:             c.ClearExitDegraded,
+		OnExitPeerRelayDegraded: c.MarkPeerRelayDegraded,
+		NoAuth:                  true,
 	})
 	if err != nil {
 		return nil, err

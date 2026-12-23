@@ -518,26 +518,11 @@ func parseTarget(hostport string, defPort int) (target, bool) {
 			port = n
 		}
 	}
-	name, ok := tunnNode(httprewrite.NormalizeHost(host))
+	name, ok := naming.ParseTunnHost(httprewrite.NormalizeHost(host))
 	if !ok {
 		return target{}, false
 	}
 	return target{node: name, port: port}, true
-}
-
-// tunnNode reports whether host addresses a room node and returns its name.
-// Only a valid single-label "<node>.tunn" form routes: bare ".tunn",
-// multi-label "a.b.tunn", and invalid labels (leading "-", "@", "+", etc.)
-// are rejected. This mirrors internal/socks and mesh.ParseTarget.
-func tunnNode(host string) (string, bool) {
-	if !strings.HasSuffix(host, naming.TargetSuffix) {
-		return "", false
-	}
-	name := strings.TrimSuffix(host, naming.TargetSuffix)
-	if !naming.ValidName(name) {
-		return "", false
-	}
-	return name, true
 }
 
 func requestHost(r *http.Request) string {

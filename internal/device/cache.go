@@ -8,8 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"time"
 
+	"tunn.sh/internal/atomicfile"
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/x/link"
 )
@@ -77,36 +77,7 @@ func (s *FileStore) Update(namespace string, fn func(cur []byte) ([]byte, error)
 	if err != nil || next == nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), namespace+"-*.tmp")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	if _, err := tmp.Write(next); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(name)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(name)
-		return err
-	}
-	_ = os.Chmod(name, 0o600)
-	// On Windows, os.Open opens without FILE_SHARE_DELETE, so a concurrent
-	// reader can briefly cause MoveFileEx to fail with sharing/access errors.
-	// Retry briefly before giving up.
-	const renameAttempts = 10
-	var renameErr error
-	for attempt := range renameAttempts {
-		if attempt > 0 {
-			time.Sleep(5 * time.Millisecond)
-		}
-		if renameErr = os.Rename(name, path); renameErr == nil {
-			return nil
-		}
-	}
-	_ = os.Remove(name)
-	return renameErr
+	return atomicfile.Write(path, namespace+"-*.tmp", next, 0o600)
 }
 
 // MemStore is a concurrency-safe in-memory link.CacheStore for embedded

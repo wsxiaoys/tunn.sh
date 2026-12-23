@@ -28,6 +28,7 @@ import (
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
+	"tunn.sh/internal/winconsole"
 )
 
 // syncSuccess is the cooldown after a successful refresh. Failures back off
@@ -264,7 +265,10 @@ func syncBaseArgsFor(goos, relay string) []string {
 			"-o", "ControlPersist=300",
 		)
 	}
-	args = append(args, "-o", "BatchMode=yes")
+	args = append(args,
+		"-o", "ProxyCommand=none",
+		"-o", "BatchMode=yes",
+	)
 	if _, port := splitRelay(relay); port != "" && port != "22" {
 		args = append(args, "-p", port)
 	}
@@ -275,6 +279,7 @@ func syncBaseArgsFor(goos, relay string) []string {
 func runSSH(ctx context.Context, sshCmd, args []string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
 	cmd.Env = env.SubprocessEnv()
+	winconsole.HideWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
@@ -319,6 +324,7 @@ func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, 
 func runRefresh(ctx context.Context, bin, relay string) error {
 	cmd := exec.CommandContext(ctx, bin, "_refresh-ssh-config", "--relay", relay)
 	cmd.Env = env.SubprocessEnv()
+	winconsole.HideWindow(cmd)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	return cmd.Run()

@@ -273,3 +273,64 @@ func TestLinuxUnsupportedDesktop(t *testing.T) {
 		}
 	}
 }
+
+func TestLinuxSameTunnPACQueryAndCase(t *testing.T) {
+	t.Parallel()
+	const pacV1 = "http://127.0.0.1:22879/proxy.pac?v=1"
+	const pacV2Upper = "HTTP://127.0.0.1:22879/proxy.pac?v=2"
+
+	t.Run("GNOME apply and restore", func(t *testing.T) {
+		t.Parallel()
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		g := &fakeGSettings{mode: "auto", url: pacV1}
+		res, err := applyPacLinux(g, pacV2Upper, statePath, envMap(map[string]string{"XDG_CURRENT_DESKTOP": "GNOME"}), lookPathFound)
+		if err != nil {
+			t.Fatalf("applyPacLinux: %v", err)
+		}
+		if len(res.Conflicts) != 0 || len(res.Applied) != 1 {
+			t.Fatalf("applyPacLinux = %+v, want applied without conflicts", res)
+		}
+		// Simulate PAC version bump before restore.
+		g.url = "http://127.0.0.1:22879/proxy.pac?v=3"
+		restored, skipped, err := restorePAC(g, statePath, envMap(nil), lookPathFound)
+		if err != nil {
+			t.Fatalf("restorePAC: %v", err)
+		}
+		if len(restored) != 1 || len(skipped) != 0 {
+			t.Fatalf("restored=%v skipped=%v, want restored", restored, skipped)
+		}
+		if g.mode != "none" || g.url != "" {
+			t.Fatalf("after restore: mode=%q url=%q, want none / empty", g.mode, g.url)
+		}
+	})
+
+	t.Run("KDE apply and restore", func(t *testing.T) {
+		t.Parallel()
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		env := envMap(map[string]string{
+			"XDG_CURRENT_DESKTOP": "KDE",
+			"KDE_SESSION_VERSION": "6",
+			"XDG_CONFIG_HOME":     "/home/u/.config",
+		})
+		k := &fakeKDE{ptype: "2", script: pacV1}
+		res, err := applyPacLinux(k, pacV2Upper, statePath, env, lookPathAbsent)
+		if err != nil {
+			t.Fatalf("applyPacLinux: %v", err)
+		}
+		if len(res.Conflicts) != 0 || len(res.Applied) != 1 {
+			t.Fatalf("applyPacLinux = %+v, want applied without conflicts", res)
+		}
+		// Simulate PAC version bump before restore.
+		k.script = "http://127.0.0.1:22879/proxy.pac?v=3"
+		restored, skipped, err := restorePAC(k, statePath, env, lookPathAbsent)
+		if err != nil {
+			t.Fatalf("restorePAC: %v", err)
+		}
+		if len(restored) != 1 || len(skipped) != 0 {
+			t.Fatalf("restored=%v skipped=%v, want restored", restored, skipped)
+		}
+		if k.ptype != "0" || k.script != "" {
+			t.Fatalf("after restore: ptype=%q script=%q, want 0 / empty", k.ptype, k.script)
+		}
+	})
+}

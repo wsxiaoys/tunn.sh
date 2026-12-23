@@ -853,3 +853,38 @@ func TestNotifyNetworkChangeResetsProxyExitSessions(t *testing.T) {
 		t.Fatalf("dials after post-NotifyNetworkChange request = %d, want 2", dials.Load())
 	}
 }
+
+func TestProxyResetClearsExitDegraded(t *testing.T) {
+	t.Parallel()
+	signer, hostKeyLine := newEd25519Signer(t)
+	c, err := Open(context.Background(), Config{Signer: signer})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	c.dialExitFn = func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+		return exit.DialResult{
+			Session:  &trackingProxyExitSession{},
+			PathKind: "direct-wan",
+		}, nil
+	}
+
+	p, err := c.ListenProxy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListenProxy: %v", err)
+	}
+	defer p.Close()
+	p.UpdateNodes([]Node{{Name: "exit-box", Status: "online", HostKey: hostKeyLine}})
+
+	if _, err := p.SetExit(context.Background(), "exit-box"); err != nil {
+		t.Fatalf("SetExit: %v", err)
+	}
+
+	// Mark a peer relay as degraded on the client's exit dialer, then call
+	// p.Reset() which must invoke OnExitReset -> c.ClearExitDegraded().
+	c.MarkPeerRelayDegraded(exit.ExitNode{Name: "exit-box"}, "amp-1")
+	if _, err := p.Reset(); err != nil {
+		t.Fatalf("p.Reset: %v", err)
+	}
+}

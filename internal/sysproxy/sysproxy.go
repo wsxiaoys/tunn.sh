@@ -13,9 +13,11 @@
 package sysproxy
 
 import (
+	"net/url"
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 )
 
 // Runner is the process boundary. The real implementation shells out; tests
@@ -122,4 +124,31 @@ func (execRunner) Run(name string, args ...string) ([]byte, error) {
 	cmd := exec.Command(name, args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	return cmd.Output()
+}
+
+// isSameTunnPAC reports whether a and b point to the same PAC endpoint
+// (scheme, host:port, and path), ignoring query parameters such as ?v=N.
+func isSameTunnPAC(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	if ua.Scheme == "" || ua.Host == "" || ub.Scheme == "" || ub.Host == "" {
+		return false
+	}
+	if ua.User != nil || ub.User != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
+		strings.EqualFold(ua.Host, ub.Host) &&
+		ua.Path == ub.Path
 }

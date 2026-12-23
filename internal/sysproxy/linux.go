@@ -49,7 +49,7 @@ func applyPacGNOME(r Runner, pacURL, statePath string) (ApplyResult, error) {
 	if err != nil {
 		return ApplyResult{}, err
 	}
-	if mode != "none" && !(mode == "auto" && url == pacURL) {
+	if mode != "none" && !(mode == "auto" && isSameTunnPAC(url, pacURL)) {
 		return ApplyResult{Conflicts: []Conflict{{
 			Target: gnomeProxySchema,
 			Kind:   modeKind(mode),
@@ -78,7 +78,7 @@ func restorePacGNOME(r Runner, st State, statePath string) (restored, skipped []
 	if err != nil {
 		return nil, nil, err
 	}
-	if mode == "auto" && url == st.PACURL {
+	if mode == "auto" && isSameTunnPAC(url, st.PACURL) {
 		if err := gsettingsSet(r, "mode", "none"); err != nil {
 			return nil, nil, err
 		}
@@ -116,7 +116,7 @@ func applyPacKDE(r Runner, pacURL, statePath string, getenv func(string) string,
 			Kind:   "manual",
 			Detail: "KDE system proxy is set to manual configuration",
 		}}}, nil
-	case ptype == "2" && script != pacURL:
+	case ptype == "2" && !isSameTunnPAC(script, pacURL):
 		return ApplyResult{Conflicts: []Conflict{{
 			Target: cfg,
 			Kind:   "pac",
@@ -158,7 +158,7 @@ func restorePacKDE(r Runner, st State, statePath string, getenv func(string) str
 	if err != nil {
 		return nil, nil, err
 	}
-	if ptype == "2" && script == st.PACURL {
+	if ptype == "2" && isSameTunnPAC(script, st.PACURL) {
 		if err := kdeSet(r, "kwriteconfig"+version, cfg, "ProxyType", "0"); err != nil {
 			return nil, nil, err
 		}

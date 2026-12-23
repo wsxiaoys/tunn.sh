@@ -30,6 +30,22 @@ var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
 // ValidName reports whether name is a valid member name.
 func ValidName(name string) bool { return nameRE.MatchString(name) }
 
+// ParseTunnHost reports whether host is a valid single-label <node>.tunn
+// domain (case-insensitive, ignoring a trailing root dot) and returns the
+// lowercased node name. Bare ".tunn", multi-label "a.b.tunn", and invalid
+// labels are rejected.
+func ParseTunnHost(host string) (string, bool) {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if !strings.HasSuffix(h, TargetSuffix) {
+		return "", false
+	}
+	name := strings.TrimSuffix(h, TargetSuffix)
+	if !ValidName(name) {
+		return "", false
+	}
+	return name, true
+}
+
 // NormalizeName turns a key comment or hostname into a name candidate:
 // lowercase, host part of user@host, first DNS label only, other characters
 // replaced by "-", repeats collapsed, at most 32 chars, no leading/trailing

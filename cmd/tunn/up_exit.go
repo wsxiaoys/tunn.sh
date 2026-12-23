@@ -21,6 +21,7 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/winconsole"
 	"tunn.sh/internal/x/link/dial"
 	"tunn.sh/internal/x/stun"
 )
@@ -224,7 +225,10 @@ func fetchRoomNodesArgsFor(goos, relay string) []string {
 			"-o", "ControlPersist=300",
 		)
 	}
-	args = append(args, "-o", "BatchMode=yes")
+	args = append(args,
+		"-o", "ProxyCommand=none",
+		"-o", "BatchMode=yes",
+	)
 	if port != "" && port != "22" {
 		args = append(args, "-p", port)
 	}
@@ -248,6 +252,7 @@ func fetchRoomNodes(ctx context.Context, relay string) ([]exitNodeInfo, error) {
 
 	cmd := exec.CommandContext(fetchCtx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
 	cmd.Env = env.SubprocessEnv()
+	winconsole.HideWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {

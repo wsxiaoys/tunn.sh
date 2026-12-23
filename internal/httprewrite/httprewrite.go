@@ -26,9 +26,9 @@ func NormalizeOrigin(raw string) string {
 	if s == "" {
 		return ""
 	}
-	host, port := splitHostPortDefault(s, "80")
+	host, port := SplitHostPortDefault(s, "80")
 	host = normalizeHost(host)
-	if !isTunnHost(host) {
+	if _, ok := naming.ParseTunnHost(host); !ok {
 		return ""
 	}
 	p, err := strconv.Atoi(port)
@@ -166,7 +166,7 @@ func SpliceOrRewriteHTTP(c net.Conn, br *bufio.Reader, remote io.ReadWriteCloser
 		return
 	}
 	if head[0] < 'A' || head[0] > 'Z' {
-		Splice(&bufConn{Conn: c, r: br}, nil, remote, 0)
+		Splice(&BufConn{Conn: c, R: br}, nil, remote, 0)
 		return
 	}
 
@@ -197,7 +197,7 @@ func SpliceOrRewriteHTTP(c net.Conn, br *bufio.Reader, remote io.ReadWriteCloser
 				_ = remote.Close()
 				return
 			}
-			Splice(&bufConn{Conn: c, r: br}, nil, &bufRWC{ReadWriteCloser: remote, r: rbr}, 0)
+			Splice(&BufConn{Conn: c, R: br}, nil, &BufRWC{ReadWriteCloser: remote, R: rbr}, 0)
 			return
 		}
 		writeErr := resp.Write(c)
@@ -210,28 +210,34 @@ func SpliceOrRewriteHTTP(c net.Conn, br *bufio.Reader, remote io.ReadWriteCloser
 	_ = c.Close()
 }
 
-type bufConn struct {
+// BufConn pairs a net.Conn with a bufio.Reader that has already peeked or
+// buffered bytes from it, while preserving CloseWrite so Splice still
+// half-closes TCP connections cleanly.
+type BufConn struct {
 	net.Conn
-	r *bufio.Reader
+	R *bufio.Reader
 }
 
-func (b *bufConn) Read(p []byte) (int, error) { return b.r.Read(p) }
+func (b *BufConn) Read(p []byte) (int, error) { return b.R.Read(p) }
 
-func (b *bufConn) CloseWrite() error {
+func (b *BufConn) CloseWrite() error {
 	if hc, ok := b.Conn.(interface{ CloseWrite() error }); ok {
 		return hc.CloseWrite()
 	}
 	return b.Conn.Close()
 }
 
-type bufRWC struct {
+// BufRWC pairs an io.ReadWriteCloser with a bufio.Reader that has already
+// buffered bytes from it, while preserving CloseWrite so Splice still
+// half-closes streams (TCP connections and SSH channels) cleanly.
+type BufRWC struct {
 	io.ReadWriteCloser
-	r *bufio.Reader
+	R *bufio.Reader
 }
 
-func (b *bufRWC) Read(p []byte) (int, error) { return b.r.Read(p) }
+func (b *BufRWC) Read(p []byte) (int, error) { return b.R.Read(p) }
 
-func (b *bufRWC) CloseWrite() error {
+func (b *BufRWC) CloseWrite() error {
 	if hc, ok := b.ReadWriteCloser.(interface{ CloseWrite() error }); ok {
 		return hc.CloseWrite()
 	}
@@ -250,15 +256,10 @@ func closeWrite(w io.Writer) {
 	}
 }
 
-func isTunnHost(host string) bool {
-	if !strings.HasSuffix(host, naming.TargetSuffix) {
-		return false
-	}
-	name := strings.TrimSuffix(host, naming.TargetSuffix)
-	return naming.ValidName(name)
-}
-
-func splitHostPortDefault(hostPort, defaultPort string) (string, string) {
+// SplitHostPortDefault splits hostPort into host and port, using defaultPort
+// when no port is present. Bare IPv6 literals have surrounding brackets
+// stripped.
+func SplitHostPortDefault(hostPort, defaultPort string) (string, string) {
 	hostPort = strings.TrimSpace(hostPort)
 	if hostPort == "" {
 		return "", ""

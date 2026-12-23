@@ -402,20 +402,6 @@ func (s *MixedServer) handleConn(conn net.Conn) {
 	s.handleHTTP(conn, br)
 }
 
-// parseTunnHost reports whether host is a valid single-label <node>.tunn
-// domain (case-insensitive, matching webproxy.tunnNode) and returns the node name.
-func parseTunnHost(host string) (string, bool) {
-	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if !strings.HasSuffix(h, naming.TargetSuffix) {
-		return "", false
-	}
-	node := strings.TrimSuffix(h, naming.TargetSuffix)
-	if !naming.ValidName(node) {
-		return "", false
-	}
-	return node, true
-}
-
 // hasTunnSuffix reports whether host ends with the .tunn suffix (including bare
 // ".tunn" and any label depth, case-insensitive). Used to enforce the local
 // *.tunn boundary on TCP, HTTP, and UDP ASSOCIATE so malformed or multi-label
@@ -580,7 +566,7 @@ func (s *MixedServer) directDial(ctx context.Context, network, addr string) (net
 
 func (s *MixedServer) dialTarget(ctx context.Context, host string, port uint16) (net.Conn, error) {
 	if hasTunnSuffix(host) {
-		node, ok := parseTunnHost(host)
+		node, ok := naming.ParseTunnHost(host)
 		if !ok {
 			return nil, fmt.Errorf("%w: invalid .tunn host %q", ErrAddrNotAllowed, host)
 		}

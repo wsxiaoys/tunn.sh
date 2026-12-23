@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"tunn.sh/internal/naming"
 )
 
 type fakeUDPDatagram struct {
@@ -183,9 +185,9 @@ func TestParseTunnHostStrictSingleLabel(t *testing.T) {
 		{"127.0.0.1", "", false},
 	}
 	for _, tc := range cases {
-		got, ok := parseTunnHost(tc.host)
+		got, ok := naming.ParseTunnHost(tc.host)
 		if ok != tc.wantOK || got != tc.wantNode {
-			t.Errorf("parseTunnHost(%q) = (%q, %v), want (%q, %v)", tc.host, got, ok, tc.wantNode, tc.wantOK)
+			t.Errorf("naming.ParseTunnHost(%q) = (%q, %v), want (%q, %v)", tc.host, got, ok, tc.wantNode, tc.wantOK)
 		}
 	}
 }

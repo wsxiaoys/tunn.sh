@@ -14,6 +14,7 @@ import (
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/ssh443"
+	"tunn.sh/internal/winconsole"
 )
 
 // Proxy half (`tunn _signal`) of the persistent multiplexed signaling path:
@@ -288,7 +289,7 @@ func startSignalUpstream(ctx context.Context, cfg SignalProxyConfig) (*exec.Cmd,
 	args := signalUpstreamArgs(cfg.Relay, proxyCmd)
 	cmd := exec.Command(sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
 	cmd.Env = env.SubprocessEnv()
-	hideWindow(cmd)
+	winconsole.HideWindow(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, nil, err

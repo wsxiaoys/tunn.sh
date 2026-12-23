@@ -1399,3 +1399,41 @@ func TestMixedProxyRejectsInvalidTunnHostsLocally(t *testing.T) {
 		assertNoUpstreamCalls(t, "plain HTTP "+host)
 	}
 }
+
+func TestStripHopByHopHeaders(t *testing.T) {
+	h := http.Header{
+		"Connection":          {"keep-alive, X-Custom-Hop"},
+		"Keep-Alive":          {"timeout=5"},
+		"Proxy-Authenticate":  {"Basic"},
+		"Proxy-Authorization": {"Basic abc"},
+		"Proxy-Connection":    {"keep-alive"},
+		"Te":                  {"trailers"},
+		"Trailer":             {"X-Checksum"},
+		"Transfer-Encoding":   {"chunked"},
+		"Upgrade":             {"websocket"},
+		"X-Custom-Hop":        {"drop-me"},
+		"X-End-To-End":        {"keep-me"},
+	}
+
+	stripHopByHopHeaders(h)
+
+	for _, stripped := range []string{
+		"Connection",
+		"Keep-Alive",
+		"Proxy-Authenticate",
+		"Proxy-Authorization",
+		"Proxy-Connection",
+		"Te",
+		"Trailer",
+		"Transfer-Encoding",
+		"Upgrade",
+		"X-Custom-Hop",
+	} {
+		if got := h.Get(stripped); got != "" {
+			t.Errorf("header %q was not stripped (got %q)", stripped, got)
+		}
+	}
+	if got := h.Get("X-End-To-End"); got != "keep-me" {
+		t.Errorf("X-End-To-End = %q, want %q", got, "keep-me")
+	}
+}

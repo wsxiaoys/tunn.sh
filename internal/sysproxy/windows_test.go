@@ -332,3 +332,39 @@ func TestWindowsEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestWindowsSameTunnPACQueryAndCase(t *testing.T) {
+	const pacV1 = "http://127.0.0.1:22879/proxy.pac?v=1"
+	const pacV2Upper = "HTTP://127.0.0.1:22879/proxy.pac?v=2"
+
+	notified := hookWinNotify(t)
+	statePath := filepath.Join(t.TempDir(), "web-pac.json")
+	f := &fakeReg{autoConfigURL: pacV1}
+
+	res, err := applyPacWindows(f, pacV2Upper, statePath)
+	if err != nil {
+		t.Fatalf("applyPacWindows: %v", err)
+	}
+	if len(res.Conflicts) != 0 || len(res.Applied) != 1 {
+		t.Fatalf("applyPacWindows = %+v, want applied without conflicts", res)
+	}
+	if *notified != 1 {
+		t.Fatalf("notify calls after apply = %d, want 1", *notified)
+	}
+
+	// Simulate PAC version bump before restore.
+	f.autoConfigURL = "http://127.0.0.1:22879/proxy.pac?v=3"
+	restored, skipped, err := restorePAC(f, statePath, envMap(nil), lookPathAbsent)
+	if err != nil {
+		t.Fatalf("restorePAC: %v", err)
+	}
+	if len(restored) != 1 || len(skipped) != 0 {
+		t.Fatalf("restored=%v skipped=%v, want restored", restored, skipped)
+	}
+	if f.autoConfigURL != "" {
+		t.Fatalf("AutoConfigURL after restore = %q, want empty", f.autoConfigURL)
+	}
+	if *notified != 2 {
+		t.Fatalf("notify calls after restore = %d, want 2", *notified)
+	}
+}
