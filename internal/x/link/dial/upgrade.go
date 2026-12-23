@@ -358,11 +358,22 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 					}
 				}()
 			}
+			sctx, scleanup := r.beginUpgradeProbe(swapCtx)
+			if aborted() {
+				scleanup()
+				swapCancel()
+				if watchDone != nil {
+					<-watchDone
+				}
+				closeWinner(dw)
+				drainCarry()
+				return
+			}
 			var (
 				measuredRTT time.Duration
 				toPublish   *winner
 			)
-			candRTT, swapErr := cl.SwapTransportIf(swapCtx, newTransportConn(dw.rw), func(reattachRTT time.Duration) bool {
+			candRTT, swapErr := cl.SwapTransportIf(sctx, newTransportConn(dw.rw), func(reattachRTT time.Duration) bool {
 				if aborted() {
 					return false
 				}
@@ -395,6 +406,7 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 				toPublish = r.pathCtrl.commitSwap(dw, r.clockNow())
 				r.setActiveDirect(dw)
 			})
+			scleanup()
 			swapCancel()
 			if watchDone != nil {
 				<-watchDone
@@ -678,6 +690,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		// On the relay, race direct + peer-relay; on a peer relay, race direct
 		// + peer-relay too — a laterally faster peer relay can take over,
 		// gated by the unified hysteresis comparator.
+		roamEpoch := r.pathCtrl.currentRoamEpoch()
 		w, err := r.probeUpgradeOpts(ctx, tier == pathRelay || tier == pathPeerRelay, acceptDirect)
 		if !cl.Connected() {
 			if w != nil && w.rw != nil {
@@ -750,7 +763,17 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		roamRebind := tier == pathPeerRelay && candTier == pathPeerRelay &&
 			r.pathCtrl.isPeerRelayRoamStale() &&
 			w.relayName != "" && w.relayName == r.pathCtrl.activePeerRelayName()
-		candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
+		sctx, scleanup := r.beginUpgradeProbe(ctx)
+		if r.pathCtrl.currentRoamEpoch() != roamEpoch {
+			scleanup()
+			_ = w.rw.Close()
+			delay = scheduleNonDirect(r.upgradeCooldown())
+			continue
+		}
+		candRTT, swapErr = cl.SwapTransportIf(sctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
+			if r.pathCtrl.currentRoamEpoch() != roamEpoch {
+				return false
+			}
 			hasLoss := w.handshakeLost > 0 || (checkLoss && qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore)
 			if roamRebind {
 				if hasLoss || reattachRTT <= 0 || reattachRTT >= DirectDegradeHardRTT {
@@ -776,7 +799,12 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			toPublish = r.pathCtrl.commitSwap(w, r.clockNow())
 			r.setActiveDirect(w)
 		})
+		scleanup()
 		if errors.Is(swapErr, resume.ErrSwapRejected) {
+			if r.pathCtrl.currentRoamEpoch() != roamEpoch {
+				delay = scheduleNonDirect(r.upgradeCooldown())
+				continue
+			}
 			if isDeg && candTier == pathDirect {
 				r.dbg("upgrade: rejected %s recovery (cand=%s vs current=%s)", w.kind, candRTT, curRTT)
 			} else {
@@ -786,6 +814,10 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			continue
 		}
 		if swapErr != nil {
+			if r.pathCtrl.currentRoamEpoch() != roamEpoch && errors.Is(swapErr, context.Canceled) {
+				delay = scheduleNonDirect(r.upgradeCooldown())
+				continue
+			}
 			if ctx.Err() == nil && !errors.Is(swapErr, resume.ErrClosed) && !errors.Is(swapErr, net.ErrClosed) {
 				r.dbg("upgrade: swap to %s failed: %v", w.kind, swapErr)
 			}
@@ -1088,6 +1120,7 @@ func (r *runner) probePeerRelayOnly(ctx context.Context) (*winner, error) {
 }
 
 func (r *runner) probeDirectHighRTTPeerRelay(ctx context.Context, cl *resume.Client, liveRTT time.Duration, liveLoss float64) bool {
+	roamEpoch := r.pathCtrl.currentRoamEpoch()
 	w, err := r.probePeerRelayOnly(ctx)
 	if err != nil || w == nil {
 		return false
@@ -1106,11 +1139,20 @@ func (r *runner) probeDirectHighRTTPeerRelay(ctx context.Context, cl *resume.Cli
 			lostBefore = qconn.ConnectionStats().PacketsLost
 		}
 	}
+	sctx, scleanup := r.beginUpgradeProbe(ctx)
+	defer scleanup()
+	if r.pathCtrl.currentRoamEpoch() != roamEpoch {
+		w.close()
+		return false
+	}
 	var (
 		measuredRTT time.Duration
 		toPublish   *winner
 	)
-	candRTT, swapErr := cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
+	candRTT, swapErr := cl.SwapTransportIf(sctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
+		if r.pathCtrl.currentRoamEpoch() != roamEpoch {
+			return false
+		}
 		curRTT := liveRTT
 		if latest, ok := cl.LastRTT(); ok && latest > 0 {
 			curRTT = latest

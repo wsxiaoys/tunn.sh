@@ -1023,3 +1023,91 @@ func TestSwapTransportIfBeforeAttach(t *testing.T) {
 		h.close()
 	})
 }
+
+// TestSwapTransportIfReattachBoundedByProbeTimeout proves that if a swap
+// candidate blackholes after probeRTT succeeds (while the live session is
+// frozen in reattachLockedHook), SwapTransportIf times out within
+// effectiveProbeTimeout rather than freezing the healthy live transport for the
+// full HandshakeTimeout (10s).
+func TestSwapTransportIfReattachBoundedByProbeTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSynctestHarness(t)
+		c1, s1 := net.Pipe()
+		h.track(c1)
+		h.serve(s1)
+		cfg := ClientDefaults()
+		cfg.PingInterval = time.Hour
+		cfg.DeadTimeout = time.Hour
+		cfg.HandshakeTimeout = 10 * time.Second
+		cfg.ProbeTimeout = 500 * time.Millisecond
+		h.start(oneShotDial(c1), cfg)
+		h.confirmOpen()
+
+		// Peer answers PING with PONG (so probeRTT succeeds), reads REATTACH
+		// (so the live session is now frozen), and then stalls forever.
+		c2Raw, s2 := net.Pipe()
+		c2Closed := make(chan struct{})
+		c2 := &noDeadlineConn{Conn: &closeNotifyConn{Conn: c2Raw, closed: c2Closed}}
+		h.track(c2Raw, s2)
+		reattachRead := make(chan struct{})
+		go func() {
+			br := bufio.NewReader(s2)
+			if err := readMagic(br); err != nil {
+				return
+			}
+			typ, _, err := readFrame(br)
+			if err != nil || typ != framePing {
+				return
+			}
+			if err := writeFrame(s2, framePong, nil); err != nil {
+				return
+			}
+			if _, _, err := readFrame(br); err != nil {
+				return
+			}
+			close(reattachRead)
+			<-h.ctx.Done()
+		}()
+
+		errCh := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			_, err := h.cl.SwapTransportIf(h.ctx, c2, nil, nil)
+			errCh <- err
+		}()
+
+		<-reattachRead
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("SwapTransportIf err = %v, want context.DeadlineExceeded", err)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("SwapTransportIf took %s, want ~ProbeTimeout (500ms) rather than HandshakeTimeout (10s)", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("SwapTransportIf stalled past ProbeTimeout (likely waited for HandshakeTimeout)")
+		}
+		select {
+		case <-c2Closed:
+		case <-time.After(time.Second):
+			t.Fatal("stalled candidate newTr was not closed on timeout")
+		}
+
+		// Live session must be unfrozen and continue passing bytes bidirectionally.
+		if _, err := h.cl.Conn().Write([]byte("still-alive")); err != nil {
+			t.Fatalf("client write after timed-out swap: %v", err)
+		}
+		if got := string(readN(t, h.sc, len("still-alive"))); got != "still-alive" {
+			t.Fatalf("server read = %q, want still-alive", got)
+		}
+		if _, err := h.sc.Write([]byte("echo-back")); err != nil {
+			t.Fatalf("server write after timed-out swap: %v", err)
+		}
+		if got := string(readN(t, h.cl.Conn(), len("echo-back"))); got != "echo-back" {
+			t.Fatalf("client read = %q, want echo-back", got)
+		}
+		h.close()
+	})
+}

@@ -120,7 +120,8 @@ func (c *Client) SwapTransportIf(ctx context.Context, newTr net.Conn, accept fun
 		_ = newTr.Close()
 		return 0, err
 	}
-	br, probeRTT, err := c.probeRTT(ctx, newTr, c.s.effectiveProbeTimeout())
+	probeTimeout := c.s.effectiveProbeTimeout()
+	br, probeRTT, err := c.probeRTT(ctx, newTr, probeTimeout)
 	if err != nil {
 		return probeRTT, err
 	}
@@ -144,7 +145,7 @@ func (c *Client) SwapTransportIf(ctx context.Context, newTr net.Conn, accept fun
 		_ = newTr.Close()
 		return probeRTT, errors.New("resume: no live transport to swap")
 	}
-	br, newGen, rtt, err := c.reattachLockedHook(ctx, newTr, br, probeRTT, false, beforeAttach)
+	br, newGen, rtt, err := c.reattachLockedHook(ctx, newTr, br, probeRTT, c.swapReattachTimeout(probeTimeout), false, beforeAttach)
 	if err != nil {
 		c.s.unfreeze()
 		return rtt, err

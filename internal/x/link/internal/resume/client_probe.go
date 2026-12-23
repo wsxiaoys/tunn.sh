@@ -382,7 +382,11 @@ func (c *Client) trySwapOrHandoffCtx(parentCtx context.Context, gen uint64, star
 			c.swapMu.Unlock()
 			return
 		}
-		br, newGen, rtt, err := c.reattachLockedHook(context.Background(), hr.tr, hr.br, hr.probeRTT, hr.commit == nil, hr.commit)
+		rctx := parentCtx
+		if rctx == nil {
+			rctx = context.Background()
+		}
+		br, newGen, rtt, err := c.reattachLockedHook(rctx, hr.tr, hr.br, hr.probeRTT, c.swapReattachTimeout(timeout), hr.commit == nil, hr.commit)
 		if err != nil {
 			c.s.unfreeze()
 			c.swapMu.Unlock()
