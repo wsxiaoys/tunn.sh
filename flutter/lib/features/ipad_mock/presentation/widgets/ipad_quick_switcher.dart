@@ -237,7 +237,7 @@ class _IpadQuickSwitcherOverlayState extends State<IpadQuickSwitcherOverlay> {
         subtitle: 'Inspect changed files and inline diffs (⌘B)',
         icon: Icons.difference_outlined,
         onSelect: () {
-          controller.toggleInspector(IpadInspectorTab.files);
+          controller.toggleFilesInspector();
           controller.closeQuickSwitcher();
         },
       ),
@@ -245,10 +245,10 @@ class _IpadQuickSwitcherOverlayState extends State<IpadQuickSwitcherOverlay> {
         id: 'action_preview',
         category: 'Action',
         title: 'Toggle Web Preview',
-        subtitle: 'Preview forwarded loopback dev server',
+        subtitle: '50/50 split or full-width loopback dev server preview',
         icon: Icons.language_rounded,
         onSelect: () {
-          controller.toggleInspector(IpadInspectorTab.preview);
+          controller.toggleWebPreview();
           controller.closeQuickSwitcher();
         },
       ),

@@ -182,31 +182,25 @@ class IpadWorkspaceHeader extends StatelessWidget {
 
               const SizedBox(width: 8),
 
-              // Inspector & Compose action icons
+              // Inspector & Web Preview action icons
               _HeaderToggleIcon(
                 key: const Key('header_files_button'),
                 icon: Icons.difference_outlined,
                 tooltip: 'Files Inspector (⌘B)',
-                active:
-                    controller.inspectorOpen &&
-                    controller.inspectorTab == IpadInspectorTab.files,
+                active: controller.filesInspectorOpen,
                 accent: accent,
                 muted: muted,
-                onPressed: () =>
-                    controller.toggleInspector(IpadInspectorTab.files),
+                onPressed: controller.toggleFilesInspector,
               ),
               const SizedBox(width: 2),
               _HeaderToggleIcon(
                 key: const Key('header_preview_button'),
                 icon: Icons.language_rounded,
-                tooltip: 'Web Preview Inspector',
-                active:
-                    controller.inspectorOpen &&
-                    controller.inspectorTab == IpadInspectorTab.preview,
+                tooltip: 'Web Preview (50/50 Split)',
+                active: controller.webPreviewOpen,
                 accent: accent,
                 muted: muted,
-                onPressed: () =>
-                    controller.toggleInspector(IpadInspectorTab.preview),
+                onPressed: controller.toggleWebPreview,
               ),
               if (!controller.desktopMode) ...<Widget>[
                 const SizedBox(width: 2),

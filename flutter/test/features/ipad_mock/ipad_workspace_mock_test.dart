@@ -49,7 +49,7 @@ void main() {
         tester,
         size: const Size(1366, 1024),
       );
-      controller.toggleInspector(IpadInspectorTab.files);
+      controller.toggleFilesInspector();
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('ipad_expanded_sidebar')), findsOneWidget);
@@ -215,33 +215,55 @@ void main() {
       },
     );
 
-    testWidgets('opening and switching right inspector Files & Preview tabs', (
-      tester,
-    ) async {
-      await pumpWorkspace(tester, size: const Size(1366, 1024));
+    testWidgets(
+      'Files inspector and wide Web Preview (50/50 split & full expand)',
+      (tester) async {
+        final controller = await pumpWorkspace(
+          tester,
+          size: const Size(1366, 1024),
+        );
 
-      expect(find.byKey(const Key('ipad_inspector_pane')), findsNothing);
+        expect(find.byKey(const Key('ipad_inspector_pane')), findsNothing);
+        expect(find.byKey(const Key('ipad_web_preview_pane')), findsNothing);
 
-      await tester.tap(find.byKey(const Key('header_files_button')));
-      await tester.pumpAndSettle();
+        // Open Files inspector
+        await tester.tap(find.byKey(const Key('header_files_button')));
+        await tester.pumpAndSettle();
 
-      expect(find.byKey(const Key('ipad_inspector_pane')), findsOneWidget);
-      expect(find.byKey(const Key('inspector_diff_preview')), findsOneWidget);
+        expect(find.byKey(const Key('ipad_inspector_pane')), findsOneWidget);
+        expect(find.byKey(const Key('inspector_diff_preview')), findsOneWidget);
 
-      await tester.tap(find.byKey(const Key('inspector_file_1')));
-      await tester.pumpAndSettle();
-      expect(find.textContaining('0042_ipad_layout_prefs.py'), findsWidgets);
+        await tester.tap(find.byKey(const Key('inspector_file_1')));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('0042_ipad_layout_prefs.py'), findsWidgets);
 
-      await tester.tap(find.byKey(const Key('inspector_tab_preview')));
-      await tester.pumpAndSettle();
+        // Open Web Preview -> closes narrow Files inspector and enters 50/50 split
+        await tester.tap(find.byKey(const Key('header_preview_button')));
+        await tester.pumpAndSettle();
 
-      expect(find.byKey(const Key('inspector_preview_body')), findsOneWidget);
-      expect(find.text('http://localhost:3000/dashboard'), findsOneWidget);
+        expect(controller.previewMode, IpadPreviewMode.split);
+        expect(find.byKey(const Key('ipad_inspector_pane')), findsNothing);
+        expect(find.byKey(const Key('ipad_web_preview_pane')), findsOneWidget);
+        expect(find.byKey(const Key('terminal_output_ws-claude')), findsOneWidget);
+        expect(find.text('http://localhost:3000/dashboard'), findsOneWidget);
 
-      await tester.tap(find.byKey(const Key('inspector_close_button')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('ipad_inspector_pane')), findsNothing);
-    });
+        // Expand Web Preview to full main canvas
+        await tester.tap(find.byKey(const Key('preview_expand_toggle')));
+        await tester.pumpAndSettle();
+
+        expect(controller.previewMode, IpadPreviewMode.full);
+        expect(find.byKey(const Key('ipad_web_preview_pane')), findsOneWidget);
+        expect(find.byKey(const Key('terminal_output_ws-claude')), findsNothing);
+
+        // Close Web Preview -> returns to terminal
+        await tester.tap(find.byKey(const Key('preview_close_button')));
+        await tester.pumpAndSettle();
+
+        expect(controller.previewMode, IpadPreviewMode.closed);
+        expect(find.byKey(const Key('ipad_web_preview_pane')), findsNothing);
+        expect(find.byKey(const Key('terminal_output_ws-claude')), findsOneWidget);
+      },
+    );
 
     testWidgets('switching to Inbox view and jumping back to a terminal tab', (
       tester,
@@ -392,7 +414,7 @@ void main() {
           size: const Size(1440, 900),
         );
         controller.setDesktopMode(true);
-        controller.toggleInspector(IpadInspectorTab.files);
+        controller.toggleFilesInspector();
         await tester.pumpAndSettle();
 
         expect(find.byKey(const Key('desktop_window_controls')), findsOneWidget);

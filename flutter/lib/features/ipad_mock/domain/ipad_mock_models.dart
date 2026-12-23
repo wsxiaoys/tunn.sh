@@ -15,10 +15,11 @@ enum IpadMainDestination {
   inbox,
 }
 
-/// Active tab inside the right-hand split inspector pane.
-enum IpadInspectorTab {
-  files,
-  preview,
+/// Display mode for the wide-screen Web Preview surface.
+enum IpadPreviewMode {
+  closed,
+  split,
+  full,
 }
 
 /// Node filter segment in the sidebar.
@@ -321,8 +322,8 @@ class IpadWorkspaceMockController extends ChangeNotifier {
   bool _portraitDrawerOpen = false;
   IpadMainDestination _destination = IpadMainDestination.terminal;
   IpadNodeFilter _nodeFilter = IpadNodeFilter.all;
-  bool _inspectorOpen = false;
-  IpadInspectorTab _inspectorTab = IpadInspectorTab.files;
+  bool _filesInspectorOpen = false;
+  IpadPreviewMode _previewMode = IpadPreviewMode.closed;
   int _selectedFileIndex = 0;
   bool _composeBarOpen = false;
   bool _softKeyboardOpen = false;
@@ -345,8 +346,9 @@ class IpadWorkspaceMockController extends ChangeNotifier {
   bool get portraitDrawerOpen => _portraitDrawerOpen;
   IpadMainDestination get destination => _destination;
   IpadNodeFilter get nodeFilter => _nodeFilter;
-  bool get inspectorOpen => _inspectorOpen;
-  IpadInspectorTab get inspectorTab => _inspectorTab;
+  bool get filesInspectorOpen => _filesInspectorOpen;
+  IpadPreviewMode get previewMode => _previewMode;
+  bool get webPreviewOpen => _previewMode != IpadPreviewMode.closed;
   int get selectedFileIndex => _selectedFileIndex;
   bool get composeBarOpen => _composeBarOpen;
   bool get softKeyboardOpen => _softKeyboardOpen;
@@ -645,30 +647,57 @@ class IpadWorkspaceMockController extends ChangeNotifier {
     selectTab(next.node.id, next.tab.id);
   }
 
-  void toggleInspector([IpadInspectorTab? tab]) {
-    if (tab != null) {
-      if (_inspectorOpen && _inspectorTab == tab) {
-        _inspectorOpen = false;
-      } else {
-        _inspectorTab = tab;
-        _inspectorOpen = true;
-      }
-    } else {
-      _inspectorOpen = !_inspectorOpen;
+  void toggleFilesInspector() {
+    _filesInspectorOpen = !_filesInspectorOpen;
+    if (_filesInspectorOpen && _previewMode != IpadPreviewMode.closed) {
+      _previewMode = IpadPreviewMode.closed;
     }
     notifyListeners();
   }
 
-  void closeInspector() {
-    if (!_inspectorOpen) return;
-    _inspectorOpen = false;
+  void closeFilesInspector() {
+    if (!_filesInspectorOpen) return;
+    _filesInspectorOpen = false;
     notifyListeners();
   }
 
-  void selectInspectorTab(IpadInspectorTab tab) {
-    if (_inspectorTab == tab && _inspectorOpen) return;
-    _inspectorTab = tab;
-    _inspectorOpen = true;
+  void toggleWebPreview([IpadPreviewMode? mode]) {
+    if (mode != null) {
+      _previewMode = _previewMode == mode ? IpadPreviewMode.closed : mode;
+    } else {
+      _previewMode = _previewMode == IpadPreviewMode.closed
+          ? IpadPreviewMode.split
+          : IpadPreviewMode.closed;
+    }
+    if (_previewMode != IpadPreviewMode.closed) {
+      _filesInspectorOpen = false;
+      _destination = IpadMainDestination.terminal;
+    }
+    notifyListeners();
+  }
+
+  void openWebPreview({bool full = false}) {
+    _previewMode = full ? IpadPreviewMode.full : IpadPreviewMode.split;
+    _filesInspectorOpen = false;
+    _destination = IpadMainDestination.terminal;
+    notifyListeners();
+  }
+
+  void toggleWebPreviewExpanded() {
+    if (_previewMode == IpadPreviewMode.closed) {
+      _previewMode = IpadPreviewMode.full;
+    } else if (_previewMode == IpadPreviewMode.split) {
+      _previewMode = IpadPreviewMode.full;
+    } else {
+      _previewMode = IpadPreviewMode.split;
+    }
+    _filesInspectorOpen = false;
+    notifyListeners();
+  }
+
+  void closeWebPreview() {
+    if (_previewMode == IpadPreviewMode.closed) return;
+    _previewMode = IpadPreviewMode.closed;
     notifyListeners();
   }
 

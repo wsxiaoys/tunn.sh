@@ -743,9 +743,7 @@ class _NodeTreeGroup extends StatelessWidget {
                             if (node.tabs.isNotEmpty) {
                               controller.selectTab(node.id, node.tabs.first.id);
                             }
-                            controller.selectInspectorTab(
-                              IpadInspectorTab.preview,
-                            );
+                            controller.openWebPreview();
                           },
                         ),
                       _CompactNodeAction(

@@ -9,6 +9,7 @@ import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_mock_soft_
 import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_quick_switcher.dart';
 import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_sidebar.dart';
 import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_terminal_canvas.dart';
+import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_web_preview_pane.dart';
 import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_workspace_header.dart';
 
 /// Top-level interactive iPad workspace UI mock.
@@ -88,7 +89,7 @@ class _IpadWorkspaceMockPageState extends State<IpadWorkspaceMockPage> {
               final canInlineInspector =
                   width >= IpadWorkspaceMockPage.splitInspectorBreakpoint;
               final showInspector =
-                  _controller.inspectorOpen &&
+                  _controller.filesInspectorOpen &&
                   _controller.destination == IpadMainDestination.terminal;
 
               return CallbackShortcuts(
@@ -114,7 +115,7 @@ class _IpadWorkspaceMockPageState extends State<IpadWorkspaceMockPage> {
                     }
                   },
                   const SingleActivator(LogicalKeyboardKey.keyB, meta: true):
-                      () => _controller.toggleInspector(IpadInspectorTab.files),
+                      _controller.toggleFilesInspector,
                   const SingleActivator(LogicalKeyboardKey.keyI, meta: true):
                       _controller.openInbox,
                   const SingleActivator(LogicalKeyboardKey.escape): () {
@@ -122,9 +123,9 @@ class _IpadWorkspaceMockPageState extends State<IpadWorkspaceMockPage> {
                       _controller.closeQuickSwitcher();
                     } else if (_controller.portraitDrawerOpen) {
                       _controller.setPortraitDrawerOpen(false);
-                    } else if (_controller.inspectorOpen &&
+                    } else if (_controller.filesInspectorOpen &&
                         !canInlineInspector) {
-                      _controller.closeInspector();
+                      _controller.closeFilesInspector();
                     }
                   },
                 },
@@ -167,8 +168,8 @@ class _IpadWorkspaceMockPageState extends State<IpadWorkspaceMockPage> {
                                                   controller: _controller,
                                                 ),
                                                 Expanded(
-                                                  child: IpadTerminalCanvas(
-                                                    controller: _controller,
+                                                  child: _buildTerminalArea(
+                                                    isWide: isWide,
                                                   ),
                                                 ),
                                               ],
@@ -226,7 +227,8 @@ class _IpadWorkspaceMockPageState extends State<IpadWorkspaceMockPage> {
                                           key: const Key(
                                             'inspector_overlay_scrim',
                                           ),
-                                          onTap: _controller.closeInspector,
+                                          onTap:
+                                              _controller.closeFilesInspector,
                                           child: ColoredBox(
                                             color: Colors.black.withValues(
                                               alpha: 0.4,
@@ -273,6 +275,30 @@ class _IpadWorkspaceMockPageState extends State<IpadWorkspaceMockPage> {
         );
       },
     );
+  }
+
+  Widget _buildTerminalArea({required bool isWide}) {
+    final hairline = _controller.palette.hairlineFor(_controller.brightness);
+    return switch (_controller.previewMode) {
+      IpadPreviewMode.closed => IpadTerminalCanvas(controller: _controller),
+      IpadPreviewMode.full => IpadWebPreviewPane(controller: _controller),
+      IpadPreviewMode.split =>
+        isWide
+            ? Row(
+                children: <Widget>[
+                  Expanded(child: IpadTerminalCanvas(controller: _controller)),
+                  VerticalDivider(width: 1, thickness: 1, color: hairline),
+                  Expanded(child: IpadWebPreviewPane(controller: _controller)),
+                ],
+              )
+            : Column(
+                children: <Widget>[
+                  Expanded(child: IpadTerminalCanvas(controller: _controller)),
+                  Divider(height: 1, thickness: 1, color: hairline),
+                  Expanded(child: IpadWebPreviewPane(controller: _controller)),
+                ],
+              ),
+    };
   }
 
   Widget _buildWideSidebar() {

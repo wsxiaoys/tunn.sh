@@ -3,7 +3,7 @@ import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/ipad_mock/domain/ipad_mock_models.dart';
 
-/// 336pt right-hand split inspector pane with segmented Files / Preview tabs.
+/// 348pt right-hand split inspector pane dedicated to changed files & diffs.
 class IpadInspectorPane extends StatelessWidget {
   const IpadInspectorPane({
     required this.controller,
@@ -11,7 +11,7 @@ class IpadInspectorPane extends StatelessWidget {
     this.isOverlay = false,
   });
 
-  static const double width = 336;
+  static const double width = 348;
 
   final IpadWorkspaceMockController controller;
   final bool isOverlay;
@@ -22,8 +22,10 @@ class IpadInspectorPane extends StatelessWidget {
     final palette = controller.palette;
     final panel = palette.panelFor(brightness);
     final hairline = palette.hairlineFor(brightness);
+    final fg = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
     final tab = controller.selectedTab;
+    final fileCount = tab?.changedFiles.length ?? 0;
 
     return Material(
       color: panel,
@@ -37,29 +39,53 @@ class IpadInspectorPane extends StatelessWidget {
         ),
         child: Column(
           children: <Widget>[
-            // Top bar with Files | Preview segmented control + close button
+            // Dedicated Files & Changes header + close button
             Container(
               height: 52,
-              padding: const EdgeInsets.symmetric(horizontal: 12),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
               decoration: BoxDecoration(
                 border: Border(bottom: BorderSide(color: hairline)),
               ),
               child: Row(
                 children: <Widget>[
-                  Expanded(
-                    child: _InspectorSegmentBar(
-                      selected: controller.inspectorTab,
-                      palette: palette,
-                      brightness: brightness,
-                      onChanged: controller.selectInspectorTab,
+                  Icon(Icons.difference_outlined, size: 16, color: muted),
+                  const SizedBox(width: 8),
+                  Text(
+                    'Files',
+                    style: TextStyle(
+                      color: fg,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
-                  const SizedBox(width: 8),
+                  if (fileCount > 0) ...<Widget>[
+                    const SizedBox(width: 7),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: palette.panelElevatedFor(brightness),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: hairline),
+                      ),
+                      child: Text(
+                        '$fileCount',
+                        style: TextStyle(
+                          color: muted,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                  const Spacer(),
                   IconButton(
                     key: const Key('inspector_close_button'),
-                    tooltip: 'Close Inspector',
+                    tooltip: 'Close Files Inspector',
                     icon: Icon(Icons.close_rounded, size: 18, color: muted),
-                    onPressed: controller.closeInspector,
+                    onPressed: controller.closeFilesInspector,
                     style: IconButton.styleFrom(
                       fixedSize: const Size.square(30),
                       minimumSize: const Size.square(30),
@@ -71,108 +97,14 @@ class IpadInspectorPane extends StatelessWidget {
               ),
             ),
 
-            // Inspector body
+            // Files & Diff body
             Expanded(
-              child: controller.inspectorTab == IpadInspectorTab.files
-                  ? _FilesInspectorBody(
-                      tab: tab,
-                      selectedFileIndex: controller.selectedFileIndex,
-                      palette: palette,
-                      brightness: brightness,
-                      onSelectFile: controller.selectFileIndex,
-                    )
-                  : _PreviewInspectorBody(
-                      node: controller.selectedNode,
-                      tab: tab,
-                      palette: palette,
-                      brightness: brightness,
-                    ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _InspectorSegmentBar extends StatelessWidget {
-  const _InspectorSegmentBar({
-    required this.selected,
-    required this.palette,
-    required this.brightness,
-    required this.onChanged,
-  });
-
-  final IpadInspectorTab selected;
-  final AppPalette palette;
-  final Brightness brightness;
-  final ValueChanged<IpadInspectorTab> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    final hairline = palette.hairlineFor(brightness);
-    return Container(
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        color: palette.canvasFor(brightness),
-        borderRadius: BorderRadius.circular(TunnRadius.well),
-        border: Border.all(color: hairline),
-      ),
-      child: Row(
-        children: <Widget>[
-          Expanded(
-            child: _segment(
-              key: const Key('inspector_tab_files'),
-              label: 'Files',
-              icon: Icons.difference_outlined,
-              tab: IpadInspectorTab.files,
-            ),
-          ),
-          Expanded(
-            child: _segment(
-              key: const Key('inspector_tab_preview'),
-              label: 'Preview',
-              icon: Icons.language_rounded,
-              tab: IpadInspectorTab.preview,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _segment({
-    required Key key,
-    required String label,
-    required IconData icon,
-    required IpadInspectorTab tab,
-  }) {
-    final active = selected == tab;
-    final fg = palette.foregroundFor(brightness);
-    final muted = palette.mutedForegroundFor(brightness);
-    return InkWell(
-      key: key,
-      borderRadius: BorderRadius.circular(6),
-      onTap: () => onChanged(tab),
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 5),
-        decoration: BoxDecoration(
-          color: active
-              ? palette.panelElevatedFor(brightness)
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(6),
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: <Widget>[
-            Icon(icon, size: 14, color: active ? fg : muted),
-            const SizedBox(width: 5),
-            Text(
-              label,
-              style: TextStyle(
-                color: active ? fg : muted,
-                fontSize: 12,
-                fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+              child: _FilesInspectorBody(
+                tab: tab,
+                selectedFileIndex: controller.selectedFileIndex,
+                palette: palette,
+                brightness: brightness,
+                onSelectFile: controller.selectFileIndex,
               ),
             ),
           ],
@@ -423,176 +355,3 @@ class _FilesInspectorBody extends StatelessWidget {
   }
 }
 
-class _PreviewInspectorBody extends StatelessWidget {
-  const _PreviewInspectorBody({
-    required this.node,
-    required this.tab,
-    required this.palette,
-    required this.brightness,
-  });
-
-  final MockIpadNode node;
-  final MockIpadTab? tab;
-  final AppPalette palette;
-  final Brightness brightness;
-
-  @override
-  Widget build(BuildContext context) {
-    final preview = tab?.webPreview;
-    final fg = palette.foregroundFor(brightness);
-    final muted = palette.mutedForegroundFor(brightness);
-    final hairline = palette.hairlineFor(brightness);
-    final elevated = palette.panelElevatedFor(brightness);
-
-    if (preview == null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(Icons.language_rounded, size: 28, color: muted),
-              const SizedBox(height: 10),
-              Text(
-                'No loopback web server detected on this tab',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: muted, fontSize: 13),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    return ListView(
-      key: const Key('inspector_preview_body'),
-      padding: const EdgeInsets.all(12),
-      children: <Widget>[
-        // URL bar
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-          decoration: BoxDecoration(
-            color: palette.canvasFor(brightness),
-            borderRadius: BorderRadius.circular(TunnRadius.well),
-            border: Border.all(color: hairline),
-          ),
-          child: Row(
-            children: <Widget>[
-              Icon(Icons.lock_outline_rounded, size: 13, color: palette.success),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  preview.url,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: fg,
-                    fontSize: 11.5,
-                    fontFamily: 'IoskeleyMonoTermNerdFontMono',
-                  ),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Icon(Icons.refresh_rounded, size: 15, color: muted),
-              const SizedBox(width: 6),
-              Icon(Icons.open_in_new_rounded, size: 14, color: muted),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-
-        // Mock rendered web app card
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: elevated,
-            borderRadius: BorderRadius.circular(TunnRadius.control),
-            border: Border.all(color: hairline),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Row(
-                children: <Widget>[
-                  const TunnGlyph(size: 20),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      preview.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: fg,
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: <Widget>[
-                  TunnStatusPill(
-                    label: '${node.name}:${preview.port}',
-                    color: palette.accentFor(brightness),
-                    compact: true,
-                  ),
-                  TunnStatusPill(
-                    label: preview.statusBadge,
-                    color: palette.success,
-                    compact: true,
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              Divider(height: 1, thickness: 1, color: hairline),
-              const SizedBox(height: 10),
-              for (final row in preview.previewRows) ...<Widget>[
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text(
-                              row.label,
-                              style: TextStyle(
-                                color: muted,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              row.value,
-                              style: TextStyle(
-                                color: fg,
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (row.badge != null)
-                        TunnStatusPill(
-                          label: row.badge!,
-                          color: palette.success,
-                          compact: true,
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-}
