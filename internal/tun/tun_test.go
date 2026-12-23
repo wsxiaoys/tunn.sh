@@ -2006,16 +2006,22 @@ func TestExitTOCTOURaceErrNoExitNodeFallback(t *testing.T) {
 	directTCPPort := startLocalTCPEcho(t, "direct-tcp:")
 	directUDPPort := startLocalUDPEcho(t, "direct-udp:")
 
+	var (
+		exitTCPCalls atomic.Int32
+		exitUDPCalls atomic.Int32
+	)
 	// Exit reports a selected node (so exitActive() == true) but DialTCP and
 	// OpenUDP return exit.ErrNoExitNode to simulate a concurrent clear.
 	selExit := &selectableMockExit{
 		mockExitDialer: &mockExitDialer{
 			tcpHandler: func(context.Context, string, uint16) (net.Conn, error) {
+				exitTCPCalls.Add(1)
 				return nil, exit.ErrNoExitNode
 			},
 		},
 		selected: exit.ExitNode{Name: "tokyo-vps"},
 		openUDPFn: func(context.Context) (exit.ExitUDPSession, error) {
+			exitUDPCalls.Add(1)
 			return nil, exit.ErrNoExitNode
 		},
 	}
@@ -2039,14 +2045,30 @@ func TestExitTOCTOURaceErrNoExitNodeFallback(t *testing.T) {
 		},
 	})
 
-	// Seed realIPs so 127.0.0.1 maps to an ActionExit domain.
-	realIP := netip.MustParseAddr("127.0.0.1")
+	// Seed realIPs with a public IP so resolveTarget maps it to an ActionExit
+	// domain, and redirect the direct fallback dial/UDP socket to loopback while
+	// still exercising ProtectFD on real OS sockets.
+	realIP := netip.MustParseAddr("93.184.216.34")
 	h.engine.realIPs.Put(realIP, "race.example.com")
+	h.engine.dialDirectTCPFn = func(ctx context.Context, addr string, protectFD func(int) error) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err == nil && host == realIP.String() {
+			addr = net.JoinHostPort("127.0.0.1", port)
+		}
+		return dialDirectTCP(ctx, addr, protectFD)
+	}
+	h.engine.listenDirectUDPFn = func(ctx context.Context, network string, protectFD func(int) error) (net.PacketConn, error) {
+		pc, err := listenDirectUDP(ctx, network, protectFD)
+		if err != nil {
+			return nil, err
+		}
+		return &redirectUDPPacketConn{PacketConn: pc, virtualIP: realIP}, nil
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// 1. Real IP TCP TOCTOU -> falls back to direct TCP via ProtectFD.
+	// 1. Real IP TCP TOCTOU -> hits Exit DialTCP (ErrNoExitNode), then falls back to direct TCP via ProtectFD.
 	tc, err := h.dialTCP(ctx, realIP, directTCPPort)
 	if err != nil {
 		t.Fatalf("TOCTOU real-IP TCP fallback failed: %v", err)
@@ -2061,8 +2083,12 @@ func TestExitTOCTOURaceErrNoExitNodeFallback(t *testing.T) {
 	if string(gotTCP) != "direct-tcp:tcp-race" {
 		t.Fatalf("TOCTOU TCP = %q, want direct-tcp:tcp-race", gotTCP)
 	}
+	if exitTCPCalls.Load() != 1 {
+		t.Fatalf("selExit.DialTCP calls = %d, want 1", exitTCPCalls.Load())
+	}
 
-	// 2. Real IP UDP TOCTOU -> cleans up exit session, releases udpSem, and falls back to direct UDP via ProtectFD.
+	// 2. Real IP UDP TOCTOU -> hits Exit OpenUDP (ErrNoExitNode), cleans up exit session,
+	// releases udpSem, and falls back to direct UDP via ProtectFD.
 	uc, err := h.dialUDP(realIP, directUDPPort)
 	if err != nil {
 		t.Fatalf("dialUDP TOCTOU: %v", err)
@@ -2077,6 +2103,9 @@ func TestExitTOCTOURaceErrNoExitNodeFallback(t *testing.T) {
 	_ = uc.Close()
 	if string(ubuf[:n]) != "direct-udp:udp-race" {
 		t.Fatalf("TOCTOU UDP = %q, want direct-udp:udp-race", ubuf[:n])
+	}
+	if exitUDPCalls.Load() != 1 {
+		t.Fatalf("selExit.OpenUDP calls = %d, want 1", exitUDPCalls.Load())
 	}
 	if protCalls.Load() < 2 {
 		t.Fatalf("ProtectFD calls = %d, want >= 2 (TCP + UDP fallback)", protCalls.Load())
@@ -2275,4 +2304,30 @@ func TestRealIPCacheSkipsAndNeverHijacksNonPublicIPs(t *testing.T) {
 	if len(tcpTargets) != 0 || len(udpTargets) != 0 {
 		t.Fatalf("exit dialer was unexpectedly invoked for loopback traffic: tcp=%v udp=%v", tcpTargets, udpTargets)
 	}
+}
+
+type redirectUDPPacketConn struct {
+	net.PacketConn
+	virtualIP netip.Addr
+}
+
+func (c *redirectUDPPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if ua, ok := addr.(*net.UDPAddr); ok {
+		if ip, ok := netip.AddrFromSlice(ua.IP); ok && ip.Unmap() == c.virtualIP {
+			addr = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: ua.Port}
+		}
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+func (c *redirectUDPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if err == nil {
+		if ua, ok := addr.(*net.UDPAddr); ok {
+			if ip, ok := netip.AddrFromSlice(ua.IP); ok && ip.Unmap() == netip.MustParseAddr("127.0.0.1") {
+				addr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(c.virtualIP, uint16(ua.Port)))
+			}
+		}
+	}
+	return n, addr, err
 }
