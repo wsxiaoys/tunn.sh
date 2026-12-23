@@ -198,6 +198,9 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	}
 	w, err := r.raceRedial(dctx, p)
 	if err != nil {
+		if isFatalRevocationError(err) {
+			return nil, wrapFatalDial(err)
+		}
 		return nil, err
 	}
 	if dctx.Err() != nil {
@@ -326,6 +329,13 @@ func (r *runner) fastRedial(ctx, dctx context.Context) (net.Conn, bool, error) {
 				return nil, true, dctx.Err()
 			}
 			r.dbg("resume: fast redial relay failed (%v)", res.err)
+			if isFatalRevocationError(res.err) {
+				if warmCancel != nil {
+					warmCancel()
+				}
+				go drainEarlyWinner(warmCh)
+				return nil, true, wrapFatalDial(res.err)
+			}
 			if fastRedialShouldFailFast(res.err) {
 				// The central relay already timed out or explicitly refused the
 				// channel, so falling through to learn() would only hit the
@@ -408,6 +418,36 @@ func (r *runner) finishFastRedial(ctx, dctx context.Context, w *winner, conn net
 //     reachable and explicitly refused the channel (e.g. "node is offline"), so
 //     punch over the same relay would return the same refusal; any local LAN
 //     path with a cached ticket was already raced via startRedialWarmLAN.
+type fatalDialError struct {
+	err error
+}
+
+func (e *fatalDialError) Error() string { return e.err.Error() }
+func (e *fatalDialError) Unwrap() error { return e.err }
+func (e *fatalDialError) Fatal() bool   { return true }
+
+func isFatalRevocationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if link.ErrorCode(err) == link.ErrCodeDenied {
+		return true
+	}
+	var fe interface{ Fatal() bool }
+	return errors.As(err, &fe) && fe.Fatal()
+}
+
+func wrapFatalDial(err error) error {
+	if err == nil {
+		return nil
+	}
+	var fe interface{ Fatal() bool }
+	if errors.As(err, &fe) && fe.Fatal() {
+		return err
+	}
+	return &fatalDialError{err: err}
+}
+
 func fastRedialShouldFailFast(err error) bool {
 	if err == nil {
 		return false
