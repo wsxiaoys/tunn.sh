@@ -1352,13 +1352,33 @@ class _WideRoomCard extends StatelessWidget {
                   tooltip: 'Web & browser',
                   onPressed: onOpenWebHub,
                   style: actionStyle,
-                  icon: Badge.count(
-                    key: const ValueKey('wide-sidebar-web-hub-badge'),
-                    count: activeWebTabCount,
-                    isLabelVisible: activeWebTabCount > 0,
-                    backgroundColor: accent,
-                    textColor: onAccent,
-                    child: Icon(Icons.public_rounded, size: 17, color: muted),
+                  icon: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      Icon(Icons.public_rounded, size: 17, color: muted),
+                      if (activeWebTabCount > 0)
+                        PositionedDirectional(
+                          end: -8,
+                          top: -8,
+                          child: Badge.count(
+                            key: const ValueKey('wide-sidebar-web-hub-badge'),
+                            count: activeWebTabCount,
+                            backgroundColor: accent,
+                            textColor: onAccent,
+                            largeSize: 14,
+                            maxCount: 99,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 3.5,
+                            ),
+                            textStyle: const TextStyle(
+                              fontSize: 9,
+                              fontWeight: FontWeight.w700,
+                              height: 1.0,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
               TunnRefreshButton(
