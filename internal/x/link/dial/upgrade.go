@@ -802,7 +802,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 					r.pathCtrl.advanceUDPBoundEpoch(w.tempBindEpoch)
 				}
 			} else if candTier == pathPeerRelay && w.tempBindEpoch > 0 {
-				r.pathCtrl.advanceUDPBoundEpoch(w.tempBindEpoch)
+				r.rebindUDPAfterPeerRelayTempSwap(ctx, w.tempBindEpoch)
 			}
 		}
 		r.dbg("upgraded %s → %s (cand=%s vs current=%s)", tier, w.kind, w.rtt, curRTT)
@@ -817,6 +817,27 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			delay = scheduleNonDirect(r.upgradeCooldown())
 		}
 	}
+}
+
+// rebindUDPAfterPeerRelayTempSwap refreshes r.udpTransport after a temp-socket
+// pathPeerRelay swap has retired the old pre-roam transport, so subsequent
+// non-roam upgrade/degrade probes do not run on a dead pre-roam socket. It
+// advances udpBoundEpoch only to tempBindEpoch (preserving any newer concurrent
+// roam) and only when rebind succeeds.
+func (r *runner) rebindUDPAfterPeerRelayTempSwap(ctx context.Context, tempBindEpoch uint64) {
+	if tempBindEpoch == 0 {
+		return
+	}
+	r.raceMu.Lock()
+	defer r.raceMu.Unlock()
+	if err := r.rebindActiveUDP(ctx, &r.waiter); err != nil {
+		if !errors.Is(err, errUDPShutdown) {
+			r.dbg("upgrade: UDP rebind after peer-relay temp swap failed (%v)", err)
+			r.rebindNeeded.Store(true)
+		}
+		return
+	}
+	r.pathCtrl.advanceUDPBoundEpoch(tempBindEpoch)
 }
 
 func (r *runner) beginUpgradeProbe(ctx context.Context) (context.Context, func()) {

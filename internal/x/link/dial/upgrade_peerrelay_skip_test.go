@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -220,6 +221,77 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 		dialMu.Unlock()
 		if len(gotVNIs) != 1 || gotVNIs[0] != 201 {
 			t.Fatalf("temp socket dialed VNIs = %v, want [201] (active relay r1 must be allowed after roam)", gotVNIs)
+		}
+
+		// After the temp-socket swap succeeds, rebindUDPAfterPeerRelayTempSwap
+		// must replace the stale pre-roam r.udpTransport with a fresh socket
+		// and advance udpBoundEpoch so subsequent non-roam probes run on the
+		// fresh r.udpTransport (not a temp socket and not the dead pre-roam socket).
+		oldAddr := r.pc.LocalAddr().String()
+		r.rebindUDPAfterPeerRelayTempSwap(context.Background(), w.tempBindEpoch)
+		newAddr := r.pc.LocalAddr().String()
+		if newAddr == oldAddr {
+			t.Fatalf("r.pc was not rebound after peer-relay temp swap (still %s)", oldAddr)
+		}
+		if _, needTemp := r.pathCtrl.shouldProbeTempSocketForPeerRelay(); needTemp {
+			t.Fatal("shouldProbeTempSocketForPeerRelay = true after successful rebind, want false")
+		}
+
+		// A subsequent non-roam probe must succeed on the rebound r.udpTransport.
+		r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+			return r.tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim1.Port}, tlsCfg, qc)
+		}
+		tr.resp = link.RelayResp{
+			OK: true,
+			Relays: []link.RelayOffer{
+				{
+					Name:          "r2",
+					Token:         "bind-r2",
+					VNI:           202,
+					PunchToken:    "tok-r1",
+					TargetHostKey: hostKeyLine,
+					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim1.Port}},
+				},
+			},
+		}
+		w2, err := r.probeUpgradeOpts(context.Background(), true, nil)
+		if err != nil || w2 == nil {
+			t.Fatalf("subsequent non-roam probe on rebound r.udpTransport = (%v, %v), want r2 winner", w2, err)
+		}
+		defer func() { _ = w2.rw.Close() }()
+		if tempProbes.Load() != 1 {
+			t.Fatalf("tempProbes = %d, want 1 (subsequent probe should use rebound r.udpTransport)", tempProbes.Load())
+		}
+	})
+
+	t.Run("RebindFailureKeepsEpochUnadvancedAndSetsRebindNeeded", func(t *testing.T) {
+		t.Parallel()
+		var failBind atomic.Bool
+		r := newPeerRelayRunner(t, Config{Target: "x"}, newPRTransport(link.RelayResp{}, 0))
+		r.udpTransport.listenUDP = func(network, address string) (net.PacketConn, error) {
+			if failBind.Load() {
+				return nil, errors.New("injected bind failure")
+			}
+			return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		}
+		r.setPathTier(pathPeerRelay)
+		r.pathCtrl.initFP("wifi-1")
+		r.pathCtrl.syncUDPBoundEpoch()
+		r.pathCtrl.onRoamEvent(roamEvent{
+			source: roamSourceNetmon,
+			kind:   link.NetChangeIface,
+			fp:     "cell-1",
+			at:     time.Unix(1_700_000_000, 0),
+		}, roamPolicyCfg{migrateCooldown: DefaultActiveMigrateCooldown, upgradeCooldown: DefaultUpgradeCooldown})
+		roamEpoch := r.pathCtrl.currentRoamEpoch()
+
+		failBind.Store(true)
+		r.rebindUDPAfterPeerRelayTempSwap(context.Background(), roamEpoch)
+		if _, needTemp := r.pathCtrl.shouldProbeTempSocketForPeerRelay(); !needTemp {
+			t.Fatal("shouldProbeTempSocketForPeerRelay = false after failed rebind, want true")
+		}
+		if !r.rebindNeeded.Load() {
+			t.Fatal("rebindNeeded = false after failed rebind, want true")
 		}
 	})
 }
