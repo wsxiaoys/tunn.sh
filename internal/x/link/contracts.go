@@ -113,10 +113,12 @@ type NetMonitor interface {
 
 // Route is the live path a dial session settled on. Kind is the UI vocabulary
 // the race assigns to a winner ("direct", "direct-wan", "peer-relay", "relay");
-// RTT is the candidate path's measured latency, 0 when unknown.
+// RTT is the candidate path's measured latency, 0 when unknown; Amp is true
+// when Kind is "peer-relay" and the relay is an amp relay.
 type Route struct {
 	Kind string
 	RTT  time.Duration
+	Amp  bool
 }
 
 // ReconnectStatus describes the resume engine's reattach progress while a

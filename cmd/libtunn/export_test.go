@@ -200,6 +200,19 @@ func TestDialStatusEventJSON(t *testing.T) {
 		}
 	}
 
+	// Amp peer-relay includes "amp":true; non-amp peer-relay omits "amp".
+	gotAmp := decodeReply(t, dialStatusEventJSON(link.Route{Kind: "peer-relay", RTT: 18 * time.Millisecond, Amp: true}, true, true, true, link.ReconnectStatus{}))
+	if gotAmp["route"] != "peer-relay" || gotAmp["amp"] != true {
+		t.Fatalf("amp status event = %v, want route=peer-relay amp=true", gotAmp)
+	}
+	gotNonAmp := decodeReply(t, dialStatusEventJSON(link.Route{Kind: "peer-relay", RTT: 18 * time.Millisecond, Amp: false}, true, true, true, link.ReconnectStatus{}))
+	if gotNonAmp["route"] != "peer-relay" {
+		t.Fatalf("non-amp status event = %v, want route=peer-relay", gotNonAmp)
+	}
+	if _, hasAmp := gotNonAmp["amp"]; hasAmp {
+		t.Fatalf("non-amp status event must omit amp: %v", gotNonAmp)
+	}
+
 	cleanClosed := decodeReply(t, dialClosedEventJSON(nil))
 	if !sameReply(cleanClosed, map[string]any{"event": "closed"}) {
 		t.Fatalf("clean closed event = %v, want {event:closed}", cleanClosed)

@@ -1128,3 +1128,53 @@ func TestWriteJSONRoundTrips(t *testing.T) {
 		t.Fatalf("connect_ms appeared %d times; want 3 (skipped route omits it):\n%s", n, b.String())
 	}
 }
+
+func TestAmpPeerRelayFormattingAndVerdict(t *testing.T) {
+	t.Parallel()
+	ampRoutes := []RouteResult{
+		{Route: RouteLAN, Status: StatusSkipped, Detail: "no host candidates"},
+		{Route: RouteWAN, Status: StatusSkipped, Detail: "node symmetric NAT"},
+		{Route: RoutePeer, Amp: true, Status: StatusOK, Detail: "via amp-fra-1", Count: 5, MinMs: 12.0, AvgMs: 14.0, P95Ms: 18.0},
+		{Route: RouteRelay, Status: StatusOK, Detail: "relay", Count: 5, MinMs: 48.0, AvgMs: 50.0, P95Ms: 55.0},
+	}
+	gotVerdict := verdict(ampRoutes)
+	if !strings.HasPrefix(gotVerdict, "fastest: amp (12.0ms vs relay 48.0ms") {
+		t.Fatalf("amp verdict = %q, want prefix %q", gotVerdict, "fastest: amp (12.0ms vs relay 48.0ms")
+	}
+
+	res := PingResult{Target: "gpu", Routes: ampRoutes, Verdict: gotVerdict}
+	var human strings.Builder
+	res.WriteHuman(&human)
+	out := human.String()
+	if !strings.Contains(out, "\namp ") {
+		t.Fatalf("human output missing amp route row:\n%s", out)
+	}
+	if strings.Contains(out, "peer-relay") {
+		t.Fatalf("human output should display amp instead of peer-relay when Amp=true:\n%s", out)
+	}
+
+	var js strings.Builder
+	if err := res.WriteJSON(&js); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(js.String(), `"route":"peer-relay","amp":true`) {
+		t.Fatalf("JSON output missing route=peer-relay + amp=true:\n%s", js.String())
+	}
+
+	// Non-amp peer-relay keeps "peer-relay" in verdict, human table, and omits amp in JSON.
+	inRoomRoutes := []RouteResult{
+		{Route: RoutePeer, Amp: false, Status: StatusOK, Detail: "via mac", Count: 5, MinMs: 10.0, AvgMs: 11.0, P95Ms: 12.0},
+		{Route: RouteRelay, Status: StatusOK, Detail: "relay", Count: 5, MinMs: 40.0, AvgMs: 42.0, P95Ms: 45.0},
+	}
+	inRoomVerdict := verdict(inRoomRoutes)
+	if !strings.HasPrefix(inRoomVerdict, "fastest: peer-relay (10.0ms") {
+		t.Fatalf("in-room verdict = %q, want prefix %q", inRoomVerdict, "fastest: peer-relay (10.0ms")
+	}
+	var inRoomJS strings.Builder
+	if err := (PingResult{Target: "gpu", Routes: inRoomRoutes, Verdict: inRoomVerdict}).WriteJSON(&inRoomJS); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(inRoomJS.String(), `"amp"`) {
+		t.Fatalf("non-amp JSON must omit amp field:\n%s", inRoomJS.String())
+	}
+}

@@ -18,6 +18,7 @@ class PingRouteResult {
   const PingRouteResult({
     required this.route,
     required this.status,
+    this.amp = false,
     this.detail = '',
     this.count = 0,
     this.lost = 0,
@@ -30,6 +31,13 @@ class PingRouteResult {
 
   /// `direct-lan`, `direct-wan`, `peer-relay`, or `relay`.
   final String route;
+
+  /// Whether a `peer-relay` route won via an amp relay.
+  final bool amp;
+
+  /// User-facing route label: `amp` when a `peer-relay` route is an amp relay,
+  /// otherwise [route].
+  String get displayRoute => (route == 'peer-relay' && amp) ? 'amp' : route;
 
   /// `ok`, `skipped`, or `failed`.
   final String status;
@@ -67,6 +75,7 @@ class PingRouteResult {
     return PingRouteResult(
       route: route,
       status: _string(json['status']),
+      amp: json['amp'] == true,
       detail: _string(json['detail']),
       count: _int(json['count']),
       lost: _int(json['lost']),

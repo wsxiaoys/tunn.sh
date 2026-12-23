@@ -578,13 +578,13 @@ void main() {
         await tester.pump();
         expect(find.text('tokyo-vps · Direct'), findsOneWidget);
 
-        // Live state: Peer relay (normal subtitle color, not error color)
+        // Live state: amp (normal subtitle color, not error color)
         state.value = (
           node: 'tokyo-vps',
           status: BrowserExitStatus.peerRelay,
         );
         await tester.pump();
-        final peerRelayFinder = find.text('tokyo-vps · Peer relay');
+        final peerRelayFinder = find.text('tokyo-vps · amp');
         expect(peerRelayFinder, findsOneWidget);
         expect(
           tester.widget<Text>(peerRelayFinder).style?.color,

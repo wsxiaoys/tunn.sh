@@ -228,6 +228,26 @@ void main() {
       );
       expect(pending, isA<TunnDialStatusEvent>());
       expect((pending! as TunnDialStatusEvent).route, isNull);
+
+      final ampRoute =
+          (parseTunnDialEvent(
+                    '{"event":"status","state":"ready","route":"peer-relay","amp":true,"rtt_ms":18,"link":"up"}',
+                  )!
+                  as TunnDialStatusEvent)
+              .route!;
+      expect(ampRoute.kind, TunnelRouteKind.peerRelay);
+      expect(ampRoute.amp, isTrue);
+      expect(ampRoute.rtt, const Duration(milliseconds: 18));
+
+      final nonAmpRoute =
+          (parseTunnDialEvent(
+                    '{"event":"status","state":"ready","route":"peer-relay","rtt_ms":18,"link":"up"}',
+                  )!
+                  as TunnDialStatusEvent)
+              .route!;
+      expect(nonAmpRoute.kind, TunnelRouteKind.peerRelay);
+      expect(nonAmpRoute.amp, isFalse);
+      expect(ampRoute, isNot(equals(nonAmpRoute)));
     });
 
     test('parses missing or unrecognized link as TunnelLink.unknown', () {

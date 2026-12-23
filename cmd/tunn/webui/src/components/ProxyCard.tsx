@@ -117,7 +117,8 @@ export function ProxyCard({
   const selectDisabled = !exitData || exitBusy || !hasNodes;
   const exitToggleDisabled = !exitData || exitBusy || (!exitEnabled && !hasNodes);
 
-  const exitStatusLabel = exitData?.status || "idle";
+  const exitStatusLabel =
+    exitData?.status === "peer-relay" ? "amp" : exitData?.status || "idle";
   const detailParts: string[] = [];
   if (exitData?.selected_node) {
     detailParts.push(exitData.selected_node);

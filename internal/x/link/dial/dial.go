@@ -596,6 +596,7 @@ func (c *counter) maybeDone() {
 type winner struct {
 	kind      string
 	relayName string
+	amp       bool
 	rw        duplex
 	// qconn holds the raw QUIC connection when runner.exitMode is true (rw is
 	// nil in that case).

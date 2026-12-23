@@ -339,7 +339,11 @@ class _StatusCard extends StatelessWidget {
 
   static String _formatRouteLabel(TunnelRoute route) {
     final rttMs = route.rtt.inMilliseconds;
-    final base = rttMs > 0 ? '${route.kind} · ${rttMs}ms' : route.kind;
+    final routeName =
+        route.kind == TunnelRouteKind.peerRelay && route.amp
+            ? 'amp'
+            : route.kind;
+    final base = rttMs > 0 ? '$routeName · ${rttMs}ms' : routeName;
     if (route.linkDown) {
       return '$base · reconnecting';
     }

@@ -197,8 +197,8 @@ func TestPathControllerSingleRouteExitOrdering(t *testing.T) {
 
 	// While link is down, hedge commit parks the new route instead of publishing.
 	pc.onLinkDown()
-	if kind, down := pc.liveRouteState(); !down || kind != "direct-wan" {
-		t.Fatalf("liveRouteState after onLinkDown = (%q, %v), want (direct-wan, true)", kind, down)
+	if kind, amp, down := pc.liveRouteState(); !down || kind != "direct-wan" || amp {
+		t.Fatalf("liveRouteState after onLinkDown = (%q, %v, %v), want (direct-wan, false, true)", kind, amp, down)
 	}
 
 	toPub, _ := pc.commitHedgeFallback(&winner{kind: "relay"}, t0, DefaultUpgradeCooldown, func(int) time.Duration { return 0 })
@@ -285,7 +285,7 @@ func TestPathControllerConcurrentRaceAndLeafLock(t *testing.T) {
 					if ep, ok := pc.shouldProbeTempSocketForPeerRelay(); ok {
 						pc.advanceUDPBoundEpoch(ep)
 					}
-					_, _ = pc.liveRouteState()
+					_, _, _ = pc.liveRouteState()
 					_ = pc.dwellRemaining(DefaultMinDwell, now)
 				}
 			}
@@ -677,5 +677,57 @@ func TestPathControllerConsumePendingUpgrade(t *testing.T) {
 	pc.commitRedial(&winner{kind: "relay"}, false, t0.Add(6*time.Second))
 	if pc.consumePendingUpgrade(dec6.epoch, cfg.upgradeCooldown, t0.Add(6*time.Second)) {
 		t.Fatal("consumePendingUpgrade succeeded after commitRedial")
+	}
+}
+
+func TestPathControllerRouteAmpTracking(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1_700_000_000, 0)
+	var pc pathController
+
+	// publishRoute sets routeAmp for an amp peer-relay winner.
+	pc.publishRoute(&winner{kind: "peer-relay", relayName: "amp-1", amp: true})
+	if kind, amp, down := pc.liveRouteState(); kind != "peer-relay" || !amp || down {
+		t.Fatalf("after publishRoute(amp): liveRouteState = (%q, %v, %v), want (peer-relay, true, false)", kind, amp, down)
+	}
+
+	// setRouteKind resets routeAmp to false.
+	pc.setRouteKind("direct")
+	if kind, amp, _ := pc.liveRouteState(); kind != "direct" || amp {
+		t.Fatalf("after setRouteKind(direct): liveRouteState = (%q, %v), want (direct, false)", kind, amp)
+	}
+
+	// setRoute sets both kind and amp.
+	pc.setRoute("peer-relay", true)
+	if kind, amp, _ := pc.liveRouteState(); kind != "peer-relay" || !amp {
+		t.Fatalf("after setRoute(peer-relay, true): liveRouteState = (%q, %v), want (peer-relay, true)", kind, amp)
+	}
+
+	// commitSwap to direct resets routeAmp to false.
+	pc.commitSwap(&winner{kind: "direct-wan"}, now)
+	if kind, amp, _ := pc.liveRouteState(); kind != "direct-wan" || amp {
+		t.Fatalf("after commitSwap(direct-wan): liveRouteState = (%q, %v), want (direct-wan, false)", kind, amp)
+	}
+
+	// commitDowngrade to amp peer-relay sets routeAmp to true.
+	pc.commitDowngrade(&winner{kind: "peer-relay", relayName: "amp-2", amp: true}, directDegradeInfo{rtt: 400 * time.Millisecond}, now.Add(time.Second))
+	if kind, amp, _ := pc.liveRouteState(); kind != "peer-relay" || !amp {
+		t.Fatalf("after commitDowngrade(amp): liveRouteState = (%q, %v), want (peer-relay, true)", kind, amp)
+	}
+
+	// commitHedgeFallback to relay resets routeAmp to false.
+	pc.commitHedgeFallback(&winner{kind: "relay"}, now.Add(2*time.Second), DefaultUpgradeCooldown, func(int) time.Duration { return 0 })
+	if kind, amp, _ := pc.liveRouteState(); kind != "relay" || amp {
+		t.Fatalf("after commitHedgeFallback(relay): liveRouteState = (%q, %v), want (relay, false)", kind, amp)
+	}
+
+	// commitRedial to amp peer-relay sets routeAmp; commitRedial to in-room peer-relay clears it.
+	pc.commitRedial(&winner{kind: "peer-relay", relayName: "amp-3", amp: true}, false, now.Add(3*time.Second))
+	if kind, amp, _ := pc.liveRouteState(); kind != "peer-relay" || !amp {
+		t.Fatalf("after commitRedial(amp): liveRouteState = (%q, %v), want (peer-relay, true)", kind, amp)
+	}
+	pc.commitRedial(&winner{kind: "peer-relay", relayName: "inroom-1", amp: false}, false, now.Add(4*time.Second))
+	if kind, amp, _ := pc.liveRouteState(); kind != "peer-relay" || amp {
+		t.Fatalf("after commitRedial(in-room): liveRouteState = (%q, %v), want (peer-relay, false)", kind, amp)
 	}
 }

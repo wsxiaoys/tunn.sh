@@ -139,6 +139,9 @@ func (p *pinger) raceCandidates(ctx context.Context, targets []dial.ProbeTarget)
 	for _, tg := range targets {
 		go func(tg dial.ProbeTarget) {
 			live, err := p.dialCandidateTarget(ctx, tg, tg.Detail)
+			if err == nil && live != nil {
+				live.amp = tg.Amp
+			}
 			ch <- raceResult{live: live, detail: tg.Detail, err: err}
 		}(tg)
 	}

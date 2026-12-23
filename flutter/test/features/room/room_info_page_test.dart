@@ -955,4 +955,73 @@ void main() {
     await tester.pump();
     expect(netcheck.relays, hasLength(2));
   });
+
+  testWidgets('displays amp label for amp peer-relay ping routes', (
+    tester,
+  ) async {
+    final controller = await readyController(const [
+      RoomNode(name: 'gpu', status: NodeStatus.online),
+    ]);
+    final netcheck = FakeNetcheckProbe.manual();
+    final ping = FakePingProbe.manual();
+
+    await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
+    await tester.pump();
+    await tapPing(tester, 'gpu');
+    netcheck.calls.single.complete(_netcheck);
+    ping.call('gpu').completer.complete(
+      const PingResult(
+        target: 'gpu',
+        routes: [
+          PingRouteResult(
+            route: 'direct-lan',
+            status: PingRouteStatus.skipped,
+            detail: 'no host candidates',
+          ),
+          PingRouteResult(
+            route: 'direct-wan',
+            status: PingRouteStatus.skipped,
+            detail: 'node symmetric NAT',
+          ),
+          PingRouteResult(
+            route: 'peer-relay',
+            amp: true,
+            status: PingRouteStatus.ok,
+            detail: 'via amp-fra-1',
+            count: 5,
+            minMs: 12.0,
+            avgMs: 14.0,
+            p95Ms: 18.0,
+          ),
+          PingRouteResult(
+            route: 'relay',
+            status: PingRouteStatus.ok,
+            detail: 'relay',
+            count: 5,
+            minMs: 48.0,
+            avgMs: 50.0,
+            p95Ms: 55.0,
+          ),
+        ],
+        verdict: 'fastest: amp (12.0ms vs relay 48.0ms, 4.0x faster)',
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('amp · 14.0ms avg'), findsOneWidget);
+
+    await tester.tap(find.text('gpu'));
+    await tester.pumpAndSettle();
+
+    final peerRow = find.byKey(const ValueKey('room-info-route-peer-relay'));
+    expect(peerRow, findsOneWidget);
+    expect(
+      find.descendant(of: peerRow, matching: find.text('amp')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: peerRow, matching: find.text('peer-relay')),
+      findsNothing,
+    );
+  });
 }

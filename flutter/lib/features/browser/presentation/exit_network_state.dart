@@ -24,7 +24,7 @@ enum BrowserExitStatus {
       case BrowserExitStatus.directWan:
         return 'direct-wan';
       case BrowserExitStatus.peerRelay:
-        return 'peer-relay';
+        return 'amp';
       case BrowserExitStatus.udpBlocked:
         return 'UDP blocked';
     }

@@ -561,6 +561,9 @@ func (p *pinger) routePeer(ctx context.Context, srflx *link.Candidate) routeAtte
 	if err != nil {
 		return failedAttempt(r, failureText(err), start)
 	}
+	if live != nil {
+		r.Amp = live.amp
+	}
 	return connectedAttempt(r, live, detail, start)
 }
 

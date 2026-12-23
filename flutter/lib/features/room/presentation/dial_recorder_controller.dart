@@ -429,6 +429,7 @@ class DialRecorderController extends ChangeNotifier {
 
     _activeSession = session;
     String? lastKind;
+    bool? lastAmp;
     bool? lastLinkDown;
 
     final routeListenable = session.route;
@@ -441,17 +442,23 @@ class DialRecorderController extends ChangeNotifier {
         final isTransition =
             lastLinkDown == null ||
             route.linkDown != lastLinkDown ||
-            (!route.linkDown && route.kind != lastKind);
+            (!route.linkDown &&
+                (route.kind != lastKind || route.amp != lastAmp));
         if (isTransition) {
           lastKind = route.kind;
+          lastAmp = route.amp;
           lastLinkDown = route.linkDown;
           final rttMs = route.rtt > Duration.zero
               ? route.rtt.inMilliseconds
               : null;
+          final routeLabel =
+              route.kind == TunnelRouteKind.peerRelay && route.amp
+                  ? 'amp'
+                  : route.kind;
           final msg = route.linkDown
-              ? 'dial ${node.name}: link down (${route.kind}'
+              ? 'dial ${node.name}: link down ($routeLabel'
                     '${route.reconnect != null ? ' · ${route.reconnect!.summary}' : ''})'
-              : 'dial ${node.name}: route=${route.kind}'
+              : 'dial ${node.name}: route=$routeLabel'
                     '${rttMs != null ? ' rtt=${rttMs}ms' : ''}';
           _recordEvent(
             msg,
@@ -596,13 +603,14 @@ class DialRecorderController extends ChangeNotifier {
     for (final routeName in pingRoutes) {
       final r = ping.routeNamed(routeName);
       if (r == null) continue;
+      final label = r.displayRoute;
       if (r.isOk) {
         final ms = r.avgMs >= 100
             ? '${r.avgMs.round()}ms'
             : '${r.avgMs.toStringAsFixed(1)}ms';
-        parts.add('$routeName=$ms');
+        parts.add('$label=$ms');
       } else {
-        parts.add('$routeName=${r.status}');
+        parts.add('$label=${r.status}');
       }
     }
     if (parts.isEmpty) {

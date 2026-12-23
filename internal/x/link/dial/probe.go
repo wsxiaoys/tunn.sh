@@ -65,6 +65,7 @@ type ProbeTarget struct {
 	Timeout    time.Duration // per-candidate dial budget
 	Allow0RTT  bool          // permit QUIC DialEarly when a cached ticket exists
 	TicketOnly bool          // warm ticket-only 0-RTT dial (no punch token)
+	Amp        bool          // true when this peer-relay target is an amp relay
 
 	// Unexported peer-relay fields populated by Prober.PeerRelayTargets.
 	relay     bool
@@ -287,6 +288,7 @@ func (p *Prober) PeerRelayTargets(ctx context.Context, srflx *link.Candidate, of
 				Detail:    "via " + off.Name,
 				Timeout:   timeout,
 				Allow0RTT: cache.hasTicket(),
+				Amp:       off.Amp,
 				relay:     true,
 				vni:       off.VNI,
 				bindToken: off.Token,

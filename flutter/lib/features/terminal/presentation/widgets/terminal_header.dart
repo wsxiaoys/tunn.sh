@@ -175,7 +175,7 @@ String tunnelRouteLabel(TunnelRoute route) {
     // A WAN hole-punched link is still a direct link to the user, so it folds
     // into the same label; only the transport underneath differs.
     TunnelRouteKind.directWan => 'Direct',
-    TunnelRouteKind.peerRelay => 'Peer relay',
+    TunnelRouteKind.peerRelay => route.amp ? 'amp' : 'Peer relay',
     TunnelRouteKind.relay => 'Relay',
     // An unknown kind is a vocabulary the client does not know yet; show it
     // verbatim rather than hiding a real route.
