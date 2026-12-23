@@ -145,13 +145,25 @@ func (s *Server) watchInfo(sess ssh.Session, key string) int {
 }
 
 // infoOutput is the one JSON line `info --json` prints: the room, the caller,
-// and the nodes the caller may reach. Nodes is never null in the output — a
-// caller with no reachable node prints an empty list — so the caller always
-// parses an array.
+// the nodes the caller may reach, and (for device callers) the room's devices.
+// Nodes is never null in the output — a caller with no reachable node prints
+// an empty list — so the caller always parses an array. Devices is populated
+// (as a non-null array, empty if none) only when the caller is a device, and
+// omitted for node-only callers.
 type infoOutput struct {
-	Room  string     `json:"room"`
-	Self  string     `json:"self"`
-	Nodes []infoNode `json:"nodes"`
+	Room    string        `json:"room"`
+	Self    string        `json:"self"`
+	Nodes   []infoNode    `json:"nodes"`
+	Devices *[]infoDevice `json:"devices,omitempty"`
+}
+
+// infoDevice is one authorized device in the room, emitted in info --json for
+// device callers.
+type infoDevice struct {
+	Name        string    `json:"name"`
+	Fingerprint string    `json:"fingerprint"`
+	Self        bool      `json:"self"`
+	Added       time.Time `json:"added"`
 }
 
 // infoClient is an online node's reported client build.
@@ -269,6 +281,18 @@ func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []
 	callerFP := me.Fingerprint()
 	nodes := infoNodes(room, me)
 	out := infoOutput{Room: room.ID, Self: me.Name(), Nodes: make([]infoNode, 0, len(nodes))}
+	if me.IsDevice() {
+		devs := make([]infoDevice, 0, len(room.Devices))
+		for _, d := range room.Devices {
+			devs = append(devs, infoDevice{
+				Name:        d.Name,
+				Fingerprint: d.Fingerprint(),
+				Self:        d.Name == me.Name(),
+				Added:       d.Added,
+			})
+		}
+		out.Devices = &devs
+	}
 	for _, m := range nodes {
 		n := infoNode{
 			Name:       m.Name,

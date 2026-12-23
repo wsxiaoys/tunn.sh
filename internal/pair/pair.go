@@ -85,6 +85,60 @@ func GroupCode(code string) string {
 	return code[:5] + "-" + code[5:]
 }
 
+// Link states returned by Link.State.
+const (
+	StateWaiting  = "waiting"
+	StatePending  = "pending"
+	StateApproved = "approved"
+	StateDenied   = "denied"
+	StateExpired  = "expired"
+	StateCanceled = "canceled"
+)
+
+// isCrockfordCode reports whether s, after stripping dashes and spaces, is
+// exactly codeLen Crockford base32 characters (case-insensitive).
+func isCrockfordCode(s string) bool {
+	n := 0
+	for _, r := range s {
+		if r == '-' || unicode.IsSpace(r) {
+			continue
+		}
+		if r >= 'a' && r <= 'z' {
+			r = r - 'a' + 'A'
+		}
+		if !strings.ContainsRune(crockford, r) {
+			return false
+		}
+		n++
+	}
+	return n == codeLen
+}
+
+// normalizeSecret canonicalizes a node invite code (10 Crockford chars,
+// forgiving of case/dashes/spaces) while leaving case-sensitive device secrets
+// untouched.
+func normalizeSecret(secret string) string {
+	if isCrockfordCode(secret) {
+		return NormalizeCode(secret)
+	}
+	return secret
+}
+
+func stateFromResult(res Result) (state string, claim Claim, hasClaim bool, name string) {
+	switch {
+	case res.Err == nil:
+		return StateApproved, Claim{}, false, res.Name
+	case errors.Is(res.Err, ErrDenied):
+		return StateDenied, Claim{}, false, ""
+	case errors.Is(res.Err, ErrCanceled), errors.Is(res.Err, context.Canceled), errors.Is(res.Err, context.DeadlineExceeded):
+		return StateCanceled, Claim{}, false, ""
+	case errors.Is(res.Err, ErrInvalid):
+		return StateExpired, Claim{}, false, ""
+	default:
+		return StateDenied, Claim{}, false, ""
+	}
+}
+
 // Errors returned to a claiming app or machine.
 var (
 	ErrInvalid  = errors.New("this pairing link is invalid, expired or already used; ask for a new one")
@@ -106,6 +160,8 @@ type Registry struct {
 type linkStore interface {
 	// add records a new link.
 	add(l *Link)
+	// get resolves secret (already normalized) for roomID.
+	get(roomID, secret string) (*Link, error)
 	// claim registers c on the link with secret (already normalized) and
 	// waits for the decision, as Registry.Claim.
 	claim(ctx context.Context, secret string, c Claim, onPending func(room string)) (room, name string, err error)
@@ -113,6 +169,8 @@ type linkStore interface {
 	pending(l *Link) (Claim, bool)
 	// done reports whether l can no longer be used, as Link.Done.
 	done(l *Link) bool
+	// state returns the current lifecycle state of l, as Link.State.
+	state(l *Link) (state string, claim Claim, hasClaim bool, name string)
 	// finish decides l once; later calls do nothing.
 	finish(l *Link, res Result)
 }
@@ -148,9 +206,12 @@ type Link struct {
 	Expires time.Time
 
 	// Used by localLinks only, guarded by its mu.
-	claim  *Claim
-	result chan Result // buffered 1; the claimer waits on it
-	done   bool
+	claim        *Claim
+	result       chan Result // buffered 1; the claimer waits on it
+	done         bool
+	hasResult    bool
+	res          Result
+	decidedUntil time.Time
 }
 
 // Create makes a new link for room. A node link's Secret is a typed invite
@@ -184,12 +245,34 @@ func (r *Registry) Claim(ctx context.Context, secret string, c Claim, onPending 
 	return r.links.claim(ctx, secret, c, onPending)
 }
 
+// Get resolves secret within roomID and returns its Link handle. It returns
+// ErrInvalid when secret is unknown, expired, or belongs to a different room.
+// Node invite codes (10 Crockford characters, ignoring dashes and spaces) are
+// normalized case-insensitively; device secrets are matched case-sensitively.
+// Decided links remain readable for as long as the backing store retains them.
+func (r *Registry) Get(roomID, secret string) (*Link, error) {
+	l, err := r.links.get(roomID, normalizeSecret(secret))
+	if err != nil {
+		return nil, err
+	}
+	l.reg = r
+	return l, nil
+}
+
 // Pending returns the claim waiting for a decision, if any.
 func (l *Link) Pending() (Claim, bool) { return l.reg.links.pending(l) }
 
 // Done reports whether the link can no longer be used (decided, canceled,
 // claimer gone, or expired without a claim).
 func (l *Link) Done() bool { return l.reg.links.done(l) }
+
+// State returns the link's current status: one of StateWaiting, StatePending,
+// StateApproved, StateDenied, StateExpired, or StateCanceled. When StatePending,
+// hasClaim is true and claim holds the waiting claim. When StateApproved, name
+// holds the enrolled member's name.
+func (l *Link) State() (state string, claim Claim, hasClaim bool, name string) {
+	return l.reg.links.state(l)
+}
 
 // Approve accepts the pending claim: add authorizes the claim's key and
 // returns the member's name. Errors from add are passed to the claimer and

@@ -140,8 +140,8 @@ func TestDeviceCommands(t *testing.T) {
 	if out, stderr, code := d.run(t, c, ""); code != 0 || !strings.Contains(out, "tunn.sh") {
 		t.Errorf("enrolled device TUI = %d, %q, stderr %q; want exit 0 with help", code, out, stderr)
 	}
-	if out, stderr, code := d.run(t, c, "node set gpu --note managed-by-enrolled"); code != 0 || stderr != "" || out != "updated gpu\n" {
-		t.Errorf("enrolled device node set = %d, %q, stderr %q; want exit 0", code, out, stderr)
+	if out, stderr, code := d.run(t, c, "node edit gpu --note managed-by-enrolled"); code != 0 || stderr != "" || out != "updated gpu\n" {
+		t.Errorf("enrolled device node edit = %d, %q, stderr %q; want exit 0", code, out, stderr)
 	}
 }
 
