@@ -208,16 +208,18 @@ class IpadWorkspaceHeader extends StatelessWidget {
                 onPressed: () =>
                     controller.toggleInspector(IpadInspectorTab.preview),
               ),
-              const SizedBox(width: 2),
-              _HeaderToggleIcon(
-                key: const Key('header_compose_button'),
-                icon: Icons.edit_note_rounded,
-                tooltip: 'Toggle Compose Bar',
-                active: controller.composeBarOpen,
-                accent: accent,
-                muted: muted,
-                onPressed: controller.toggleComposeBar,
-              ),
+              if (!controller.desktopMode) ...<Widget>[
+                const SizedBox(width: 2),
+                _HeaderToggleIcon(
+                  key: const Key('header_compose_button'),
+                  icon: Icons.edit_note_rounded,
+                  tooltip: 'Toggle Compose Bar',
+                  active: controller.composeBarOpen,
+                  accent: accent,
+                  muted: muted,
+                  onPressed: controller.toggleComposeBar,
+                ),
+              ],
 
               if (showShortcutChip) ...<Widget>[
                 const SizedBox(width: 6),

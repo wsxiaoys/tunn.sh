@@ -65,8 +65,10 @@ class _IpadTerminalCanvasState extends State<IpadTerminalCanvas> {
                   ),
           ),
 
-          // Docked Blocked Approval Bar
-          if (node.isOnline &&
+          // Touch-mode Blocked Approval Strip (flush docked above keybar; hidden
+          // on Desktop where users respond directly in the terminal PTY)
+          if (!controller.desktopMode &&
+              node.isOnline &&
               tab != null &&
               tab.state == AgentState.blocked &&
               tab.blockedPrompt != null)
@@ -87,8 +89,11 @@ class _IpadTerminalCanvasState extends State<IpadTerminalCanvas> {
               },
             ),
 
-          // Optional Compose Input Bar
-          if (node.isOnline && tab != null && controller.composeBarOpen)
+          // Optional Compose Input Bar (touch mode only)
+          if (!controller.desktopMode &&
+              node.isOnline &&
+              tab != null &&
+              controller.composeBarOpen)
             _ComposeBar(
               textController: _composeController,
               palette: palette,
@@ -289,61 +294,51 @@ class _BlockedApprovalBar extends StatelessWidget {
       palette,
       brightness,
     )!;
-    final elevated = palette.panelElevatedFor(brightness);
+    final panel = palette.panelFor(brightness);
+    final stripBg = Color.alphaBlend(
+      blockedColor.withValues(alpha: brightness == Brightness.dark ? 0.1 : 0.08),
+      panel,
+    );
     final fg = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
 
     return Container(
       key: const Key('blocked_approval_bar'),
-      margin: EdgeInsets.fromLTRB(16, 0, 16, compact ? 8 : 12),
       padding: EdgeInsets.symmetric(
         horizontal: 14,
-        vertical: compact ? 8 : 14,
+        vertical: compact ? 7 : 9,
       ),
       decoration: BoxDecoration(
-        color: elevated,
-        borderRadius: BorderRadius.circular(TunnRadius.control),
-        border: Border.all(color: blockedColor.withValues(alpha: 0.6)),
+        color: stripBg,
+        border: Border(
+          top: BorderSide(color: blockedColor.withValues(alpha: 0.35)),
+        ),
       ),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final stackVertically = constraints.maxWidth < 560;
+          final stackVertically = constraints.maxWidth < 540;
           final promptSection = Row(
             children: <Widget>[
-              AgentStatusDot(color: blockedColor, size: 9),
-              const SizedBox(width: 10),
+              AgentStatusDot(color: blockedColor, size: 8),
+              const SizedBox(width: 9),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Text(
-                      'APPROVAL REQUIRED',
-                      style: TextStyle(
-                        color: blockedColor,
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 1.0,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      tab.blockedPrompt!,
-                      style: TextStyle(
-                        color: fg,
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
+                child: Text(
+                  tab.blockedPrompt!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: fg,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],
           );
 
           final actions = Wrap(
-            spacing: 8,
-            runSpacing: 8,
+            spacing: 6,
+            runSpacing: 6,
             children: <Widget>[
               FilledButton.icon(
                 key: const Key('approve_blocked_button'),
@@ -352,8 +347,8 @@ class _BlockedApprovalBar extends StatelessWidget {
                   backgroundColor: palette.success,
                   foregroundColor: Colors.black,
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 9,
+                    horizontal: 12,
+                    vertical: 6,
                   ),
                   minimumSize: Size.zero,
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -361,10 +356,10 @@ class _BlockedApprovalBar extends StatelessWidget {
                     borderRadius: BorderRadius.circular(TunnRadius.well),
                   ),
                 ),
-                icon: const Icon(Icons.check_rounded, size: 15),
+                icon: const Icon(Icons.check_rounded, size: 14),
                 label: const Text(
                   'Approve',
-                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                 ),
               ),
               OutlinedButton(
@@ -374,8 +369,8 @@ class _BlockedApprovalBar extends StatelessWidget {
                   foregroundColor: fg,
                   side: BorderSide(color: palette.borderFor(brightness)),
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 9,
+                    horizontal: 10,
+                    vertical: 6,
                   ),
                   minimumSize: Size.zero,
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -385,7 +380,7 @@ class _BlockedApprovalBar extends StatelessWidget {
                 ),
                 child: const Text(
                   'Deny',
-                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                 ),
               ),
               if (!compact)
@@ -395,15 +390,15 @@ class _BlockedApprovalBar extends StatelessWidget {
                   style: TextButton.styleFrom(
                     foregroundColor: muted,
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 9,
+                      horizontal: 8,
+                      vertical: 6,
                     ),
                     minimumSize: Size.zero,
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
                   child: const Text(
-                    'Send reply…',
-                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                    'Reply…',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                   ),
                 ),
             ],
@@ -415,7 +410,7 @@ class _BlockedApprovalBar extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
                 promptSection,
-                const SizedBox(height: 12),
+                const SizedBox(height: 8),
                 actions,
               ],
             );

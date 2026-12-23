@@ -404,6 +404,8 @@ void main() {
           find.byKey(const Key('accessory_soft_keyboard_toggle')),
           findsNothing,
         );
+        expect(find.byKey(const Key('blocked_approval_bar')), findsNothing);
+        expect(find.byKey(const Key('header_compose_button')), findsNothing);
         expect(find.byKey(const Key('ipad_inspector_pane')), findsOneWidget);
       },
     );
