@@ -2059,3 +2059,95 @@ func TestClientPeerRelayUnexpectedClosedMarksRelayDegraded(t *testing.T) {
 		t.Fatalf("redial ExcludePeerRelays = %v, want [amp-1]", gotRedialExcl)
 	}
 }
+
+func TestSessionStatsTrackerSilentBlackholeNoFalsePositive(t *testing.T) {
+	t.Run("sub_rtt_burst_on_liveSnapshot_does_not_poison_loss", func(t *testing.T) {
+		sess := newFakeStatsExitSession("direct-wan", SessionStats{
+			SmoothedRTT:     150 * time.Millisecond,
+			PacketsSent:     20,
+			PacketsReceived: 20,
+		})
+		tr := newSessionStatsTracker(150 * time.Millisecond)
+
+		// Anchor baseline on first health tick.
+		if _, loss, deg, _ := tr.sample(sess); loss != 0 || deg {
+			t.Fatalf("initial sample: loss=%v deg=%v, want 0/false", loss, deg)
+		}
+
+		// Simulate a healthy sub-RTT burst (>= 8 packets sent, ACKs not back yet)
+		// right before acceptProbeOutcome/probeDue refreshes via liveSnapshot.
+		sess.setStats(SessionStats{
+			SmoothedRTT:     150 * time.Millisecond,
+			PacketsSent:     32,
+			PacketsReceived: 20,
+		})
+		if rtt, loss := tr.liveSnapshot(sess); rtt != 150*time.Millisecond || loss != 0 {
+			t.Fatalf("liveSnapshot after sub-RTT burst: rtt=%v loss=%v, want 150ms/0", rtt, loss)
+		}
+
+		// ACKs arrive before the next periodic health tick.
+		sess.setStats(SessionStats{
+			SmoothedRTT:     150 * time.Millisecond,
+			PacketsSent:     32,
+			PacketsReceived: 32,
+		})
+		if _, loss, deg, healthy := tr.sample(sess); loss != 0 || deg || !healthy {
+			t.Fatalf("next health tick after ACKs arrived: loss=%v deg=%v healthy=%v, want 0/false/true", loss, deg, healthy)
+		}
+	})
+
+	t.Run("single_unconfirmed_silent_window_then_acks_and_idle", func(t *testing.T) {
+		sess := newFakeStatsExitSession("direct-wan", SessionStats{
+			SmoothedRTT:     50 * time.Millisecond,
+			PacketsSent:     20,
+			PacketsReceived: 20,
+		})
+		tr := newSessionStatsTracker(50 * time.Millisecond)
+		tr.sample(sess) // anchor
+
+		// Burst lands just before tick 1 so ACKs haven't arrived yet.
+		sess.setStats(SessionStats{
+			SmoothedRTT:     50 * time.Millisecond,
+			PacketsSent:     30,
+			PacketsReceived: 20,
+		})
+		_, loss1, deg1, _ := tr.sample(sess)
+		if loss1 != 0 || deg1 {
+			t.Fatalf("unconfirmed single silent window must not poison loss or trigger degrade: loss=%v deg=%v", loss1, deg1)
+		}
+
+		// ACKs arrive and traffic goes idle (< DefaultDegradeMinPackets).
+		sess.setStats(SessionStats{
+			SmoothedRTT:     50 * time.Millisecond,
+			PacketsSent:     32,
+			PacketsReceived: 32,
+		})
+		_, lossIdle, degIdle, _ := tr.sample(sess)
+		if lossIdle != 0 || degIdle {
+			t.Fatalf("idle tick after ACKs arrived: loss=%v deg=%v, want 0/false", lossIdle, degIdle)
+		}
+		if tr.silentWindows != 0 || tr.silentConfirmed {
+			t.Fatalf("silent state not cleared on inbound progress: silentWindows=%d confirmed=%v", tr.silentWindows, tr.silentConfirmed)
+		}
+
+		// Two consecutive genuinely silent windows DO confirm loss=1.0 and trigger degrade.
+		sess.setStats(SessionStats{
+			SmoothedRTT:     50 * time.Millisecond,
+			PacketsSent:     45,
+			PacketsReceived: 32,
+		})
+		_, lossA, degA, _ := tr.sample(sess)
+		if lossA != 0 || degA {
+			t.Fatalf("first silent window after recovery: loss=%v deg=%v, want 0/false", lossA, degA)
+		}
+		sess.setStats(SessionStats{
+			SmoothedRTT:     50 * time.Millisecond,
+			PacketsSent:     60,
+			PacketsReceived: 32,
+		})
+		_, lossB, degB, _ := tr.sample(sess)
+		if lossB != 1.0 || !degB {
+			t.Fatalf("second consecutive silent window: loss=%v deg=%v, want 1.0/true", lossB, degB)
+		}
+	})
+}

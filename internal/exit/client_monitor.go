@@ -223,9 +223,10 @@ func (c *Client) sessionMonitorLoop(
 			kindOK = false
 		}
 		curSnap := out.curSnap
-		// Refresh live metrics right before the switch gate if stats are available.
+		// Refresh live metrics right before the switch gate without advancing
+		// the periodic packet-loss/silent-blackhole evaluation window.
 		if hasStats {
-			liveRTT, liveLoss, _, _ := stats.sample(curMS.sess)
+			liveRTT, liveLoss := stats.liveSnapshot(curMS.sess)
 			if liveRTT > 0 {
 				curSnap.RTT = liveRTT
 			}
@@ -435,7 +436,7 @@ func (c *Client) sessionMonitorLoop(
 		}
 
 		if hasStats && !healthDue {
-			curRTT, curLoss, _, _ = stats.sample(curMS.sess)
+			curRTT, curLoss = stats.liveSnapshot(curMS.sess)
 		}
 		curSnap := pathscore.Snapshot{
 			Kind:     string(curStatus),
