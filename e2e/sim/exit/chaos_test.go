@@ -127,7 +127,7 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	activeNode := "exit-a"
 
 	for step := 0; step < steps; step++ {
-		switch rng.Intn(8) {
+		switch rng.Intn(11) {
 		case 0: // Degrade direct link on exit-a or exit-b
 			target := sim.exitA
 			if rng.Intn(2) == 1 {
@@ -211,6 +211,75 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 				}(w)
 			}
 			wg.Wait()
+
+		case 8: // AMP hard blackhole (amp-1 or amp-2)
+			amp := sim.amps[rng.Intn(len(sim.amps))]
+			record(fmt.Sprintf("step %d: blackhole-amp(%s)", step, amp.name))
+			sim.BlackholeAMP(amp, true)
+
+		case 9: // Asymmetric downlink-only loss (direct or AMP)
+			loss := 0.25 + float64(rng.Intn(30))/100.0
+			lat := time.Duration(20+rng.Intn(120)) * time.Millisecond
+			if rng.Intn(2) == 0 {
+				target := sim.exitA
+				if rng.Intn(2) == 1 {
+					target = sim.exitB
+				}
+				record(fmt.Sprintf("step %d: asym-downlink-direct(%s, lat=%s, loss=%.2f)", step, target.name, lat, loss))
+				sim.SetDirectDownlinkImpairment(target, natlab.Impairment{Latency: lat, LossRate: loss})
+			} else {
+				amp := sim.amps[rng.Intn(len(sim.amps))]
+				record(fmt.Sprintf("step %d: asym-downlink-amp(%s, lat=%s, loss=%.2f)", step, amp.name, lat, loss))
+				sim.SetAMPDownlinkImpairment(amp, natlab.Impairment{Latency: lat, LossRate: loss})
+			}
+
+		case 10: // Concurrent Select / Clear / Reset with active TCP+UDP traffic
+			op := rng.Intn(3)
+			var opName string
+			switch op {
+			case 0:
+				opName = "reset"
+			case 1:
+				opName = "clear"
+			default:
+				next := "exit-a"
+				if activeNode == "exit-a" {
+					next = "exit-b"
+				}
+				opName = "select(" + next + ")"
+			}
+			record(fmt.Sprintf("step %d: concurrent-%s+traffic", step, opName))
+			var wg sync.WaitGroup
+			for w := 0; w < 2; w++ {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					tctx, tcancel := context.WithTimeout(ctx, 500*time.Millisecond)
+					defer tcancel()
+					_ = sim.echoTCP(tctx, fmt.Sprintf("conc-tcp-%d-%d", step, id))
+					_ = sim.echoUDP(tctx, fmt.Sprintf("conc-udp-%d-%d", step, id))
+				}(w)
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				switch op {
+				case 0:
+					sim.client.Reset()
+				case 1:
+					sim.client.Clear()
+				default:
+					next := "exit-a"
+					if activeNode == "exit-a" {
+						next = "exit-b"
+					}
+					sctx, scancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+					_, _ = sim.client.Select(sctx, exit.ExitNode{Name: next})
+					scancel()
+				}
+			}()
+			wg.Wait()
+			activeNode = sim.client.SelectedNode().Name
 		}
 
 		checkBypassInvariant(fmt.Sprintf("step %d", step))
