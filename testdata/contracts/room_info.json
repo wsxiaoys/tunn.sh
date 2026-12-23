@@ -211,6 +211,38 @@
           }
         ]
       }
+    },
+    {
+      "name": "relay_node",
+      "description": "Room with an online exit-relay node (relay: true) and an online non-relay node (relay omitted)",
+      "wire": {
+        "room": "calm-otter-42",
+        "self": "dev",
+        "nodes": [
+          {
+            "name": "exit-box",
+            "status": "online",
+            "platform": "linux/amd64",
+            "note": "exit relay",
+            "nat": "cone",
+            "relay": true
+          },
+          {
+            "name": "worker",
+            "status": "online",
+            "platform": "linux/amd64",
+            "note": ""
+          }
+        ],
+        "devices": [
+          {
+            "name": "dev",
+            "fingerprint": "SHA256:Z0AReG1azeB9NlpmfJRnotTPyLgtcHd7F1I/AiXjOns",
+            "self": true,
+            "added": "0001-01-01T00:00:00Z"
+          }
+        ]
+      }
     }
   ],
   "edge_cases": [

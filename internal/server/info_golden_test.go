@@ -264,6 +264,31 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 					},
 				},
 			},
+			{
+				Name:        "relay_node",
+				Description: "Room with an online exit-relay node (relay: true) and an online non-relay node (relay omitted)",
+				Wire: infoOutput{
+					Room:    "calm-otter-42",
+					Self:    "dev",
+					Devices: &singleDev,
+					Nodes: []infoNode{
+						{
+							Name:     "exit-box",
+							Status:   nodeStatusOnline,
+							Platform: "linux/amd64",
+							Note:     "exit relay",
+							NAT:      stun.NATCone,
+							Relay:    true,
+						},
+						{
+							Name:     "worker",
+							Status:   nodeStatusOnline,
+							Platform: "linux/amd64",
+							Note:     "",
+						},
+					},
+				},
+			},
 		},
 		EdgeCases: []roomInfoEdgeCase{
 			{
@@ -545,6 +570,34 @@ func TestRoomInfoGolden(t *testing.T) {
 		t.Fatalf("node caller wire unexpectedly contains devices: %s", nodeWire)
 	}
 	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/devices_omitted_for_node_caller", nodeWire, parsed.Cases[7].Wire)
+
+	relayRoom := store.Room{
+		ID:      "calm-otter-42",
+		Devices: []store.Device{dev},
+		Nodes: []store.Node{
+			{Name: "exit-box", Key: "k-exit", Note: "exit relay"},
+			{Name: "worker", Key: "k-worker"},
+		},
+	}
+	relayOnline := []mesh.NodeInfo{
+		{
+			Name:     "exit-box",
+			Key:      "k-exit",
+			Platform: "linux/amd64",
+			NAT:      stun.NATCone,
+			Kinds:    []string{proto.StreamRelay},
+		},
+		{
+			Name:     "worker",
+			Key:      "k-worker",
+			Platform: "linux/amd64",
+		},
+	}
+	relayWire, err := marshalInfoJSONWithAgents(relayRoom, store.LookupResult{Room: relayRoom, Device: &dev}, relayOnline, nil, nil)
+	if err != nil {
+		t.Fatalf("marshalInfoJSONWithAgents(relay_node): %v", err)
+	}
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/relay_node", relayWire, parsed.Cases[8].Wire)
 }
 
 func assertJSONSemanticallyEqual(t *testing.T, label string, got, want []byte) {

@@ -373,7 +373,7 @@ class RoomNode {
   /// True when the node advertises exit-node relay capability.
   final bool relay;
 
-  /// The node's detected NAT type (e.g. `full-cone`, `symmetric`), or empty
+  /// The node's detected NAT type (e.g. `cone`, `symmetric`), or empty
   /// when unreported.
   final String nat;
 

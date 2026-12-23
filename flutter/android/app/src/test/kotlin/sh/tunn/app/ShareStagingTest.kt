@@ -67,12 +67,30 @@ class ShareStagingTest {
     }
 
     @Test
+    fun sanitizeFileNameReplacesInternalControlWhitespace() {
+        assertEquals(
+            "report_2026_final.pdf",
+            ShareStaging.sanitizeFileName("report\n\t2026\r\nfinal.pdf", index = 0, mimeType = null),
+        )
+    }
+
+    @Test
     fun sanitizeFileNameTruncatesToMaxFilenameLengthAndKeepsTheExtension() {
-        val raw = "a".repeat(200) + ".png"
-        val sanitized = ShareStaging.sanitizeFileName(raw, index = 0, mimeType = null)
+        val longStem = "a".repeat(200)
+        val sanitized = ShareStaging.sanitizeFileName("$longStem.png", index = 0, mimeType = null)
         assertTrue(sanitized.length <= ShareStaging.MAX_FILENAME_LENGTH)
         assertEquals(ShareStaging.MAX_FILENAME_LENGTH, sanitized.length)
         assertTrue(sanitized.endsWith(".png"))
+
+        val maxPreservedExt = "x".repeat(11)
+        val withMaxPreservedExt = ShareStaging.sanitizeFileName("$longStem.$maxPreservedExt", index = 0, mimeType = null)
+        assertEquals(ShareStaging.MAX_FILENAME_LENGTH, withMaxPreservedExt.length)
+        assertTrue(withMaxPreservedExt.endsWith(".$maxPreservedExt"))
+
+        val longExt = "x".repeat(12)
+        val withLongExt = ShareStaging.sanitizeFileName("$longStem.$longExt", index = 0, mimeType = null)
+        assertEquals(ShareStaging.MAX_FILENAME_LENGTH, withLongExt.length)
+        assertFalse(withLongExt.endsWith(".$longExt"))
     }
 
     @Test
