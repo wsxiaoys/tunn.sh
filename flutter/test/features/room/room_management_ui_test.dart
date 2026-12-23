@@ -784,6 +784,10 @@ void main() {
         expect(find.byType(AddComputerSheet), findsOneWidget);
         expect(find.textContaining('relay unreachable during cancel'), findsOneWidget);
         expect(harness.managementController.activeInvite, isNotNull);
+        expect(
+          find.byKey(const ValueKey('add-computer-close-anyway')),
+          findsOneWidget,
+        );
 
         // Retry succeeds and closes.
         harness.cancelError = null;
@@ -814,6 +818,10 @@ void main() {
         expect(find.byType(AddComputerSheet), findsOneWidget);
         expect(find.textContaining('invite already decided'), findsOneWidget);
         expect(harness.managementController.activeInvite, isNotNull);
+        expect(
+          find.byKey(const ValueKey('invite-approval-close')),
+          findsOneWidget,
+        );
 
         harness.denyError = null;
         await tester.tap(find.byKey(const ValueKey('invite-approval-deny')));
@@ -879,6 +887,10 @@ void main() {
         expect(find.byType(AddDeviceSheet), findsOneWidget);
         expect(find.textContaining('device cancel failed'), findsOneWidget);
         expect(harness.managementController.activeInvite, isNotNull);
+        expect(
+          find.byKey(const ValueKey('add-device-close-anyway')),
+          findsOneWidget,
+        );
 
         // Pending device claim: deny failure keeps approval state open.
         harness.cancelError = null;
