@@ -1882,3 +1882,180 @@ func TestClientPeerRelayPersistentDegradationRespectsBackoff(t *testing.T) {
 		t.Fatalf("prProbes during 250ms backoff = %d, want 1", got)
 	}
 }
+
+func TestClientPeerRelaySilentBlackholeFailsOverToHealthyAMP(t *testing.T) {
+	// AMP-1 has established traffic (PacketsReceived > 0), then goes 100% blackhole:
+	// PacketsSent advances while PacketsReceived and PacketsLost stay frozen and
+	// SmoothedRTT stays stale at 50ms (same RTT as healthy AMP-2).
+	relay1 := newFakeStatsExitSession("amp-1", SessionStats{
+		SmoothedRTT:     50 * time.Millisecond,
+		PacketsSent:     100,
+		PacketsReceived: 80,
+		PacketsLost:     0,
+	})
+	relay2 := newFakeStatsExitSession("amp-2", SessionStats{
+		SmoothedRTT:     50 * time.Millisecond,
+		PacketsSent:     10,
+		PacketsReceived: 10,
+		PacketsLost:     0,
+	})
+
+	var (
+		mu             sync.Mutex
+		degradedEvents []string
+		seenExcludes   [][]string
+	)
+	c := NewClient(ClientConfig{
+		ProbeDelay:          500 * time.Millisecond,
+		HealthCheckInterval: 10 * time.Millisecond,
+		ProbeBackoff:        []time.Duration{50 * time.Millisecond},
+		OnPeerRelayDegraded: func(node ExitNode, relayName string) {
+			mu.Lock()
+			degradedEvents = append(degradedEvents, node.Name+":"+relayName)
+			mu.Unlock()
+		},
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{
+				Session:   relay1,
+				PathKind:  "peer-relay",
+				RelayName: "amp-1",
+				RTT:       50 * time.Millisecond,
+			}, nil
+		},
+		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			excl := ExcludePeerRelaysFromContext(ctx)
+			mu.Lock()
+			seenExcludes = append(seenExcludes, excl)
+			mu.Unlock()
+			return DialResult{
+				Session:   relay2,
+				PathKind:  "peer-relay",
+				RelayName: "amp-2",
+				RTT:       50 * time.Millisecond, // same RTT as stale amp-1
+			}, nil
+		},
+	})
+	defer c.Close()
+
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-bh"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	eventually(t, 2*time.Second, "initial stats anchor", func() bool {
+		return relay1.statsCalls.Load() >= 1
+	})
+
+	// Feed 2 consecutive silent-blackhole windows (PacketsSent +10, PacketsReceived frozen, PacketsLost 0).
+	relay1.setStats(SessionStats{
+		SmoothedRTT:     50 * time.Millisecond,
+		PacketsSent:     110,
+		PacketsReceived: 80,
+		PacketsLost:     0,
+	})
+	time.Sleep(25 * time.Millisecond)
+	relay1.setStats(SessionStats{
+		SmoothedRTT:     50 * time.Millisecond,
+		PacketsSent:     120,
+		PacketsReceived: 80,
+		PacketsLost:     0,
+	})
+
+	eventually(t, 2*time.Second, "failover from blackholed amp-1 to equal-RTT amp-2", func() bool {
+		return relay1.closed.Load() == 1 && c.Status() == StatusPeerRelay
+	})
+
+	mu.Lock()
+	gotDeg := append([]string(nil), degradedEvents...)
+	gotExcl := append([][]string(nil), seenExcludes...)
+	mu.Unlock()
+	if len(gotDeg) == 0 || gotDeg[0] != "exit-bh:amp-1" {
+		t.Fatalf("OnPeerRelayDegraded = %v, want [exit-bh:amp-1]", gotDeg)
+	}
+	if len(gotExcl) == 0 || len(gotExcl[0]) != 1 || gotExcl[0][0] != "amp-1" {
+		t.Fatalf("PeerRelayDial exclude = %v, want [[amp-1]]", gotExcl)
+	}
+}
+
+func TestClientPeerRelayUnexpectedClosedMarksRelayDegraded(t *testing.T) {
+	relay1 := newFakeStatsExitSession("amp-1", SessionStats{
+		SmoothedRTT:     40 * time.Millisecond,
+		PacketsSent:     50,
+		PacketsReceived: 40,
+	})
+	relay2 := newFakeStatsExitSession("amp-2", SessionStats{
+		SmoothedRTT:     45 * time.Millisecond,
+		PacketsSent:     10,
+		PacketsReceived: 10,
+	})
+
+	var (
+		mu             sync.Mutex
+		degradedEvents []string
+		redialExcludes []string
+		dialCount      atomic.Int32
+	)
+	c := NewClient(ClientConfig{
+		ProbeDelay:          500 * time.Millisecond,
+		HealthCheckInterval: 50 * time.Millisecond,
+		OnPeerRelayDegraded: func(node ExitNode, relayName string) {
+			mu.Lock()
+			degradedEvents = append(degradedEvents, node.Name+":"+relayName)
+			mu.Unlock()
+		},
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			n := dialCount.Add(1)
+			if n == 1 {
+				return DialResult{
+					Session:   relay1,
+					PathKind:  "peer-relay",
+					RelayName: "amp-1",
+					RTT:       40 * time.Millisecond,
+				}, nil
+			}
+			mu.Lock()
+			redialExcludes = ExcludePeerRelaysFromContext(ctx)
+			mu.Unlock()
+			return DialResult{
+				Session:   relay2,
+				PathKind:  "peer-relay",
+				RelayName: "amp-2",
+				RTT:       45 * time.Millisecond,
+			}, nil
+		},
+	})
+	defer c.Close()
+
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-crash"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	if c.Status() != StatusPeerRelay {
+		t.Fatalf("Status = %q, want peer-relay", c.Status())
+	}
+
+	// Simulate unexpected transport close (e.g., QUIC idle timeout after AMP crash).
+	relay1.signalClosed()
+
+	eventually(t, 2*time.Second, "evicted to idle and amp-1 marked degraded", func() bool {
+		return c.Status() == StatusIdle && relay1.closed.Load() == 1
+	})
+
+	mu.Lock()
+	gotDeg := append([]string(nil), degradedEvents...)
+	mu.Unlock()
+	if len(gotDeg) != 1 || gotDeg[0] != "exit-crash:amp-1" {
+		t.Fatalf("OnPeerRelayDegraded = %v, want [exit-crash:amp-1]", gotDeg)
+	}
+
+	// Subsequent lazy redial must exclude the degraded amp-1.
+	conn, err := c.DialTCP(context.Background(), "example.com", 443)
+	if err != nil {
+		t.Fatalf("DialTCP after eviction: %v", err)
+	}
+	_ = conn.Close()
+
+	mu.Lock()
+	gotRedialExcl := append([]string(nil), redialExcludes...)
+	mu.Unlock()
+	if len(gotRedialExcl) != 1 || gotRedialExcl[0] != "amp-1" {
+		t.Fatalf("redial ExcludePeerRelays = %v, want [amp-1]", gotRedialExcl)
+	}
+}

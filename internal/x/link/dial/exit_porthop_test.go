@@ -242,6 +242,66 @@ func TestExitDegradeTracker(t *testing.T) {
 			t.Fatalf("backwards PacketsLost = %+v, want evaluated with 0 loss", ev)
 		}
 	})
+
+	t.Run("silent blackhole with sawRecv triggers after confirm windows", func(t *testing.T) {
+		var tr exitDegradeTracker
+		tr.anchor(quic.ConnectionStats{PacketsSent: 50, PacketsReceived: 40, PacketsLost: 0}, 20*time.Millisecond)
+
+		// Healthy traffic continues -> not suspect.
+		ev := tr.observe(quic.ConnectionStats{
+			PacketsSent:     60,
+			PacketsReceived: 48,
+			PacketsLost:     0,
+			SmoothedRTT:     20 * time.Millisecond,
+		})
+		if !ev.evaluated || ev.suspect || ev.trigger {
+			t.Fatalf("healthy window = %+v, want healthy", ev)
+		}
+
+		// 100% blackhole: PacketsSent advances, PacketsLost stays 0 (no ACKs to
+		// detect loss), PacketsReceived frozen -> lossRate=1.0, suspect=true.
+		ev1 := tr.observe(quic.ConnectionStats{
+			PacketsSent:     68,
+			PacketsReceived: 48,
+			PacketsLost:     0,
+			SmoothedRTT:     20 * time.Millisecond,
+		})
+		if !ev1.evaluated || !ev1.suspect || ev1.trigger || ev1.lossRate != 1.0 {
+			t.Fatalf("silent blackhole window 1 = %+v, want suspect=true trigger=false lossRate=1.0", ev1)
+		}
+
+		// Second consecutive blackhole window triggers port-hop.
+		ev2 := tr.observe(quic.ConnectionStats{
+			PacketsSent:     76,
+			PacketsReceived: 48,
+			PacketsLost:     0,
+			SmoothedRTT:     20 * time.Millisecond,
+		})
+		if !ev2.evaluated || !ev2.suspect || !ev2.trigger || ev2.lossRate != 1.0 {
+			t.Fatalf("silent blackhole window 2 = %+v, want suspect=true trigger=true lossRate=1.0", ev2)
+		}
+	})
+
+	t.Run("synthetic zero PacketsReceived throughout does not false-trigger", func(t *testing.T) {
+		var tr exitDegradeTracker
+		tr.anchor(quic.ConnectionStats{PacketsSent: 10, PacketsReceived: 0, PacketsLost: 0}, 20*time.Millisecond)
+
+		ev1 := tr.observe(quic.ConnectionStats{
+			PacketsSent:     30,
+			PacketsReceived: 0,
+			PacketsLost:     0,
+			SmoothedRTT:     20 * time.Millisecond,
+		})
+		ev2 := tr.observe(quic.ConnectionStats{
+			PacketsSent:     50,
+			PacketsReceived: 0,
+			PacketsLost:     0,
+			SmoothedRTT:     20 * time.Millisecond,
+		})
+		if ev1.suspect || ev1.trigger || ev2.suspect || ev2.trigger {
+			t.Fatalf("synthetic PacketsReceived==0 false-triggered: ev1=%+v ev2=%+v", ev1, ev2)
+		}
+	})
 }
 
 func TestShouldExitPortHop(t *testing.T) {

@@ -28,6 +28,8 @@ type exitDegradeEval struct {
 type exitDegradeTracker struct {
 	prevSent       uint64
 	prevLost       uint64
+	prevRecv       uint64
+	sawRecv        bool
 	baselineRTT    time.Duration
 	suspectWindows int
 }
@@ -37,6 +39,8 @@ type exitDegradeTracker struct {
 func (t *exitDegradeTracker) anchor(stats quic.ConnectionStats, baselineRTT time.Duration) {
 	t.prevSent = stats.PacketsSent
 	t.prevLost = stats.PacketsLost
+	t.prevRecv = stats.PacketsReceived
+	t.sawRecv = stats.PacketsReceived > 0
 	t.suspectWindows = 0
 	if baselineRTT > 0 {
 		t.baselineRTT = baselineRTT
@@ -49,9 +53,13 @@ func (t *exitDegradeTracker) anchor(stats quic.ConnectionStats, baselineRTT time
 // Idle or low-traffic windows (< DirectDegradeMinPackets) are skipped without
 // mutating baselineRTT or suspectWindows so packets accumulate across ticks.
 func (t *exitDegradeTracker) observe(stats quic.ConnectionStats) exitDegradeEval {
+	if stats.PacketsReceived > 0 {
+		t.sawRecv = true
+	}
 	if stats.PacketsSent < t.prevSent {
 		t.prevSent = stats.PacketsSent
 		t.prevLost = stats.PacketsLost
+		t.prevRecv = stats.PacketsReceived
 		return exitDegradeEval{}
 	}
 	deltaSent := stats.PacketsSent - t.prevSent
@@ -66,13 +74,22 @@ func (t *exitDegradeTracker) observe(stats quic.ConnectionStats) exitDegradeEval
 	if deltaLost > deltaSent {
 		deltaLost = deltaSent
 	}
+	var deltaRecv uint64
+	if stats.PacketsReceived > t.prevRecv {
+		deltaRecv = stats.PacketsReceived - t.prevRecv
+	}
 	t.prevSent = stats.PacketsSent
 	t.prevLost = stats.PacketsLost
+	t.prevRecv = stats.PacketsReceived
 
 	curRTT := max(stats.SmoothedRTT, stats.LatestRTT)
 	lossRate := float64(deltaLost) / float64(deltaSent)
+	silentBlackhole := t.sawRecv && deltaRecv == 0
+	if silentBlackhole {
+		lossRate = 1.0
+	}
 
-	suspect := pathscore.IsLossDegraded(lossRate, curRTT) || pathscore.IsRTTSuspect(curRTT, t.baselineRTT)
+	suspect := silentBlackhole || pathscore.IsLossDegraded(lossRate, curRTT) || pathscore.IsRTTSuspect(curRTT, t.baselineRTT)
 
 	if !suspect {
 		t.suspectWindows = 0
