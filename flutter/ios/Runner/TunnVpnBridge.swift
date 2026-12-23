@@ -594,9 +594,9 @@ final class TunnVpnBridge: NSObject, TunnVpnHostApi {
         if self.state.statusGeneration == statusGen,
            self.state.commandGeneration == cmdGen
         {
-          if let responsePolicy = response.policy, !responsePolicy.isEmpty {
+          if let responsePolicy = response.policy {
             self.state.lastRoutePolicy = responsePolicy
-          } else if response.policy == nil || policy.isEmpty {
+          } else {
             self.state.lastRoutePolicy = policy
           }
         }

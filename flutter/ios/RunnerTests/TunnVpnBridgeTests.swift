@@ -532,6 +532,20 @@ final class TunnVpnBridgeTests: XCTestCase {
     try await bridge.setRoutePolicy(policy: "requested:1")
     XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
 
+    // Go canonicalizes "all" to "" in its response; an explicit empty policy must be honored.
+    manager.fakeSession.ipcHandler = { _, reply in
+      reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, policy: "")))
+    }
+    try await bridge.setRoutePolicy(policy: "all")
+    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "")
+
+    // Re-seed to verify failure paths preserve the cached routePolicy.
+    manager.fakeSession.ipcHandler = { _, reply in
+      reply(try? JSONEncoder().encode(TunnVpnIpcResponse(ok: true, policy: "initial:1")))
+    }
+    try await bridge.setRoutePolicy(policy: "requested:1")
+    XCTAssertEqual(bridge.snapshot(status: .connected, profileInstalled: true).routePolicy, "initial:1")
+
     // Nil IPC reply must throw for updateNodes, setRoutePolicy, and setRewriteHosts,
     // and must NOT mutate cached routePolicy.
     manager.fakeSession.ipcHandler = { _, reply in
