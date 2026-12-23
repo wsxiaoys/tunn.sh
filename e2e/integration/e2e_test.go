@@ -194,13 +194,13 @@ func boundedCmd(ctx context.Context, name string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// member is a room-file member (the older on-disk format).
+// member is a room-file member: a seeded device, node, or both.
 type member struct {
-	Name string `json:"name"`
-	Key  string `json:"key"`
-	Note string `json:"note,omitempty"`
-	Node bool   `json:"node,omitempty"`
-	Kind string `json:"kind,omitempty"`
+	Name   string `json:"name"`
+	Key    string `json:"key"`
+	Note   string `json:"note,omitempty"`
+	Node   bool   `json:"node,omitempty"`
+	Device bool   `json:"device,omitempty"`
 }
 
 // newMesh starts a server with one room: admin "admin", nodes "mac", "gpu",
@@ -279,16 +279,15 @@ Host *
 
 	strip := func(k string) string { f := strings.Fields(k); return f[0] + " " + f[1] }
 	entries := edit([]member{
-		{Name: "admin", Key: strip(m.pub["admin"]), Kind: "ssh"},
+		{Name: "admin", Key: strip(m.pub["admin"]), Device: true},
 		{Name: "mac", Key: strip(m.pub["mac"]), Node: true},
 		{Name: "gpu", Key: strip(m.pub["gpu"]), Node: true, Note: "gpu: training"},
 		{Name: "node-auto", Key: strip(m.pub["auto"]), Node: true},
-		{Name: "chrome-e2e", Key: strip(m.pub["browser"]), Kind: "app"},
+		{Name: "chrome-e2e", Key: strip(m.pub["browser"]), Device: true},
 	})
 	type diskDevice struct {
 		Name string `json:"name"`
 		Key  string `json:"key"`
-		Kind string `json:"kind"`
 	}
 	type diskNode struct {
 		Name string `json:"name"`
@@ -298,8 +297,8 @@ Host *
 	var devices []diskDevice
 	var nodes []diskNode
 	for _, e := range entries {
-		if e.Kind != "" {
-			devices = append(devices, diskDevice{Name: e.Name, Key: e.Key, Kind: e.Kind})
+		if e.Device {
+			devices = append(devices, diskDevice{Name: e.Name, Key: e.Key})
 		}
 		if e.Node {
 			nodes = append(nodes, diskNode{Name: e.Name, Key: e.Key, Note: e.Note})

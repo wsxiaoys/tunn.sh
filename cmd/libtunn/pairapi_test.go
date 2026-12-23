@@ -316,7 +316,7 @@ func TestPairStartEndToEndAgainstEdgeHTTP(t *testing.T) {
 	}
 
 	if err := link.Approve(func(cl pair.Claim) (string, error) {
-		dev, err := m.AddDevice(room.ID, cl.Key, cl.Label, store.KindApp)
+		dev, err := m.EnrollDevice(room.ID, cl.Key, cl.Label)
 		return dev.Name, err
 	}); err != nil {
 		t.Fatalf("Approve: %v", err)
@@ -399,7 +399,7 @@ func TestPairStartEndToEndOmitsJumpWhenRelayOmitsJump(t *testing.T) {
 	}
 
 	if err := link.Approve(func(cl pair.Claim) (string, error) {
-		dev, err := m.AddDevice(room.ID, cl.Key, cl.Label, store.KindApp)
+		dev, err := m.EnrollDevice(room.ID, cl.Key, cl.Label)
 		return dev.Name, err
 	}); err != nil {
 		t.Fatalf("Approve: %v", err)

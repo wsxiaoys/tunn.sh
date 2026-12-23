@@ -8,7 +8,6 @@ import (
 	"github.com/alicebob/miniredis/v2"
 
 	"tunn.sh/internal/pair"
-	"tunn.sh/internal/store"
 )
 
 // The one switch (TUNN_REDIS_URL) wires the shared room store, live mesh, and
@@ -55,7 +54,7 @@ func TestTwoServersShareLiveMesh(t *testing.T) {
 
 	changed := b.Mesh.Watch()
 	if err := link.Approve(func(c pair.Claim) (string, error) {
-		d, err := a.Mesh.AddDevice(room.ID, c.Key, c.Label, store.KindApp)
+		d, err := a.Mesh.EnrollDevice(room.ID, c.Key, c.Label)
 		return d.Name, err
 	}); err != nil {
 		t.Fatal(err)

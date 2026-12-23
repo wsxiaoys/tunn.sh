@@ -42,7 +42,7 @@ func TestRoomLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, ok, _ := s.Lookup(owner)
-	if !ok || res.Room.ID != room.ID || !res.IsDevice() || res.Device.Kind != KindSSH || res.IsNode() || res.Name() != "workstation-a" {
+	if !ok || res.Room.ID != room.ID || !res.IsDevice() || res.IsNode() || res.Name() != "workstation-a" {
 		t.Fatalf("creator: %+v", res)
 	}
 	if _, err := s.CreateRoom(owner); !errors.Is(err, ErrRoomCreated) {
@@ -66,8 +66,11 @@ func TestRoomLifecycle(t *testing.T) {
 			t.Errorf("AddNode(%s): %v, want %v", c.name, err, c.want)
 		}
 	}
-	if _, err := s.AddDevice(room.ID, newKey(t), "x", ""); !errors.Is(err, ErrNoAccess) {
-		t.Errorf("AddDevice(empty kind): %v, want %v", err, ErrNoAccess)
+	if _, err := s.AddDevice(room.ID, newKey(t), "Bad Name"); !errors.Is(err, ErrBadName) {
+		t.Errorf("AddDevice(bad name): %v, want %v", err, ErrBadName)
+	}
+	if _, err := s.AddDevice(room.ID, newKey(t), "box-1"); !errors.Is(err, ErrNameTaken) {
+		t.Errorf("AddDevice(taken name): %v, want %v", err, ErrNameTaken)
 	}
 	if _, err := s.AddNode(room.ID, "not a key", "y"); err == nil {
 		t.Error("invalid key accepted")
@@ -259,7 +262,7 @@ func testNodes(t *testing.T, s Store) {
 	owner, a, b := newKey(t), newKey(t), newKey(t)
 	room, _ := s.CreateRoom(owner)
 	s.AddNode(room.ID, b, "zeta")
-	s.AddDevice(room.ID, a, "alpha", KindSSH)
+	s.AddDevice(room.ID, a, "alpha")
 	s.AddNode(room.ID, a, "alpha")
 	room, _, _ = s.Room(room.ID)
 	if got := room.DeviceKeys(); len(got) != 2 {
@@ -283,7 +286,7 @@ func testRenameDualRole(t *testing.T, s Store) {
 		t.Fatalf("AddNode(owner): %v", err)
 	}
 	d, err := s.RenameDevice(room.ID, self, "laptop")
-	if err != nil || d.Name != "laptop" || d.Kind != KindSSH || d.Key != owner {
+	if err != nil || d.Name != "laptop" || d.Key != owner {
 		t.Fatalf("RenameDevice: %+v %v", d, err)
 	}
 	res, ok, _ := s.Lookup(owner)
@@ -345,88 +348,88 @@ func testDerivedNames(t *testing.T, s Store) {
 	}
 }
 
-// Devices with unknown kind are skipped with a warning on load, and rooms with
-// no KindSSH device warn on load.
-func TestInvalidEntriesWarn(t *testing.T) {
+// Legacy "kind" JSON fields on devices are ignored on load with no warning,
+// and rooms with no devices warn on load.
+func TestLegacyKindAndNoDeviceWarn(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	k1, k2 := newKey(t), newKey(t)
-	os.WriteFile(filepath.Join(dir, RoomFile("old-room-01")), []byte(`{"id":"old-room-01","devices":[
-		{"name":"box","key":"`+k1+`","kind":"bogus"}],"nodes":[
+	os.WriteFile(filepath.Join(dir, RoomFile("empty-dev-01")), []byte(`{"id":"empty-dev-01","devices":[],"nodes":[
 		{"name":"gpu","key":"`+k2+`"}]}`), 0o600)
 	s, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, _ := s.Lookup(k1); ok {
-		t.Error("invalid-kind device loaded")
-	}
 	if res, ok, _ := s.Lookup(k2); !ok || !res.IsNode() {
 		t.Errorf("valid node: %+v", res)
 	}
-	if len(s.Warnings()) != 2 || !strings.Contains(s.Warnings()[0], `"box"`) || !strings.Contains(s.Warnings()[1], "no device") {
+	if len(s.Warnings()) != 1 || !strings.Contains(s.Warnings()[0], "no device") {
 		t.Errorf("warnings = %q", s.Warnings())
 	}
 
-	// A room with only a paired app key (no ssh device) also warns on load.
+	// A room with only a formerly-"app" device loads cleanly with no warning
+	// and is not reported as device-less.
 	dirApp := t.TempDir()
-	ak := newKey(t)
 	os.WriteFile(filepath.Join(dirApp, RoomFile("app-only-01")), []byte(`{"id":"app-only-01","devices":[
-		{"name":"iphone","key":"`+ak+`","kind":"app"}]}`), 0o600)
+		{"name":"iphone","key":"`+k1+`","kind":"app"}]}`), 0o600)
 	sApp, err := Open(dirApp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sApp.Warnings()) != 1 || !strings.Contains(sApp.Warnings()[0], "no device") {
-		t.Errorf("app-only room warnings = %q", sApp.Warnings())
+	if len(sApp.Warnings()) != 0 {
+		t.Errorf("legacy kind:app room warnings = %q, want none", sApp.Warnings())
+	}
+	if res, ok, _ := sApp.Lookup(k1); !ok || !res.IsDevice() || res.Name() != "iphone" {
+		t.Errorf("legacy kind:app lookup = (%+v, %v), want device iphone", res, ok)
 	}
 }
 
-// A paired app device is not a node, persists, and is named after its label.
+// An enrolled device is not a node by default, persists, normalizes its label,
+// suffixes on collision, and can also be added/enrolled as a node.
 func TestDevices(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	s, _ := Open(dir)
 	room, _ := s.CreateRoom(newKey(t))
 	dk := newKey(t)
-	d, err := s.AddDevice(room.ID, dk, "Chrome macOS", KindApp)
-	if err != nil || d.Name != "chrome-macos" || d.Kind != KindApp || d.Label() != "app" {
-		t.Fatalf("add device: %+v %v", d, err)
+	d, err := s.EnrollDevice(room.ID, dk, "Chrome macOS")
+	if err != nil || d.Name != "chrome-macos" || d.Label() != "device" {
+		t.Fatalf("enroll device: %+v %v", d, err)
 	}
-	// Same key again is a no-op; another browser with the same label is renamed.
-	if again, err := s.AddDevice(room.ID, dk, "x", KindApp); err != nil || again.Name != "chrome-macos" {
-		t.Fatalf("re-add: %+v %v", again, err)
+	// Same key again is a no-op; another device with the same label is suffixed.
+	if again, err := s.EnrollDevice(room.ID, dk, "x"); err != nil || again.Name != "chrome-macos" {
+		t.Fatalf("re-enroll: %+v %v", again, err)
 	}
-	if d2, _ := s.AddDevice(room.ID, newKey(t), "chrome-macos", KindApp); d2.Name != "chrome-macos-1" {
-		t.Fatalf("second device: %+v", d2)
+	if d2, err := s.EnrollDevice(room.ID, newKey(t), "chrome-macos"); err != nil || d2.Name != "chrome-macos-1" {
+		t.Fatalf("second device: %+v %v", d2, err)
 	}
-	// An app cannot be added or enrolled as a node.
-	if _, err := s.AddNode(room.ID, dk, ""); !errors.Is(err, ErrNoAccess) {
-		t.Fatalf("AddNode(app) = %v, want ErrNoAccess", err)
+	if d3, err := s.EnrollDevice(room.ID, newKey(t), "!!"); err != nil || d3.Name != "device" {
+		t.Fatalf("default-named device: %+v %v", d3, err)
 	}
-	if _, err := s.EnrollNode(room.ID, dk, EnrollNodeOptions{}); !errors.Is(err, ErrNoAccess) {
-		t.Fatalf("EnrollNode(app) = %v, want ErrNoAccess", err)
+	// An enrolled device can also be added as a node (dual presence).
+	if n, err := s.AddNode(room.ID, dk, ""); err != nil || n.Name != "chrome-macos" {
+		t.Fatalf("AddNode(enrolled device) = (%+v, %v), want chrome-macos", n, err)
 	}
-	if d, err := s.RenameDevice(room.ID, "chrome-macos", "laptop-chrome"); err != nil || d.Kind != KindApp || d.Name != "laptop-chrome" {
+	if d, err := s.RenameDevice(room.ID, "chrome-macos", "laptop-chrome"); err != nil || d.Name != "laptop-chrome" {
 		t.Fatalf("rename: %+v %v", d, err)
 	}
 	r, _, _ := s.Room(room.ID)
-	if len(r.Devices) != 3 || len(r.Nodes) != 0 || len(r.DeviceKeys()) != 3 {
+	if len(r.Devices) != 4 || len(r.Nodes) != 1 || len(r.DeviceKeys()) != 4 {
 		t.Fatalf("room: %+v", r)
 	}
 	s2, err := Open(dir)
 	if err != nil || len(s2.Warnings()) != 0 {
 		t.Fatalf("reopen: %v %v", err, s2.Warnings())
 	}
-	if res, ok, _ := s2.Lookup(dk); !ok || !res.IsApp() || res.Name() != "laptop-chrome" {
+	if res, ok, _ := s2.Lookup(dk); !ok || !res.IsDevice() || !res.IsNode() || res.Name() != "laptop-chrome" {
 		t.Fatalf("reloaded: %+v", res)
 	}
 }
 
-// A room must always keep at least one KindSSH device: paired KindApp keys are
-// access-only and cannot substitute for the last SSH admin key on remove,
-// whereas removing a KindApp key while a KindSSH key remains is allowed.
-func TestLastSSHDeviceProtectedWithAppPresent(t *testing.T) {
+// A room must always keep at least one device (whether added explicitly or
+// enrolled): removing the first device succeeds once a second device exists,
+// and removing the remaining last device returns ErrLastDevice.
+func TestLastDeviceProtected(t *testing.T) {
 	t.Parallel()
 	s, err := Open("")
 	if err != nil {
@@ -437,29 +440,31 @@ func TestLastSSHDeviceProtectedWithAppPresent(t *testing.T) {
 		t.Fatal(err)
 	}
 	adminName := room.Devices[0].Name
-	if _, err := s.AddDevice(room.ID, newKey(t), "iphone", KindApp); err != nil {
-		t.Fatal(err)
-	}
-
-	// Removing the last KindSSH key fails even though a KindApp key exists.
 	if _, err := s.RemoveDevice(room.ID, adminName); !errors.Is(err, ErrLastDevice) {
-		t.Fatalf("RemoveDevice(last ssh with app present) = %v, want ErrLastDevice", err)
+		t.Fatalf("RemoveDevice(sole device) = %v, want ErrLastDevice", err)
 	}
 
-	// Removing the KindApp key while a KindSSH key remains succeeds.
-	if _, err := s.RemoveDevice(room.ID, "iphone"); err != nil {
-		t.Fatalf("RemoveDevice(app) = %v, want nil", err)
-	}
-
-	// Adding a second KindSSH key allows removing the first.
-	if _, err := s.AddDevice(room.ID, newKey(t), "backup-ssh", KindSSH); err != nil {
+	if _, err := s.EnrollDevice(room.ID, newKey(t), "iphone"); err != nil {
 		t.Fatal(err)
 	}
+	// With an enrolled device present, removing the original device succeeds.
 	if _, err := s.RemoveDevice(room.ID, adminName); err != nil {
-		t.Fatalf("RemoveDevice(first ssh with second ssh present) = %v, want nil", err)
+		t.Fatalf("RemoveDevice(first device with enrolled device present) = %v, want nil", err)
 	}
-	if _, err := s.RemoveDevice(room.ID, "backup-ssh"); !errors.Is(err, ErrLastDevice) {
-		t.Fatalf("RemoveDevice(remaining last ssh) = %v, want ErrLastDevice", err)
+	// The remaining enrolled device is now the last device and cannot be removed.
+	if _, err := s.RemoveDevice(room.ID, "iphone"); !errors.Is(err, ErrLastDevice) {
+		t.Fatalf("RemoveDevice(remaining last device) = %v, want ErrLastDevice", err)
+	}
+
+	// Adding another explicit device allows removing the enrolled one.
+	if _, err := s.AddDevice(room.ID, newKey(t), "backup"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RemoveDevice(room.ID, "iphone"); err != nil {
+		t.Fatalf("RemoveDevice(enrolled with backup present) = %v, want nil", err)
+	}
+	if _, err := s.RemoveDevice(room.ID, "backup"); !errors.Is(err, ErrLastDevice) {
+		t.Fatalf("RemoveDevice(remaining backup) = %v, want ErrLastDevice", err)
 	}
 }
 
@@ -513,7 +518,7 @@ func TestDualPresenceKeyIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.AddDevice(room.ID, dual, "workstation", KindSSH); err != nil {
+	if _, err := s.AddDevice(room.ID, dual, "workstation"); err != nil {
 		t.Fatalf("AddDevice: %v", err)
 	}
 	if _, err := s.AddNode(room.ID, dual, ""); err != nil {
@@ -554,7 +559,7 @@ func TestDualPresenceKeyIndex(t *testing.T) {
 	}
 }
 
-func TestAddAppDeviceOnNodeOnlyKeyRejected(t *testing.T) {
+func TestAddDeviceOnNodeOnlyKeyAllowed(t *testing.T) {
 	t.Parallel()
 	s, err := Open("")
 	if err != nil {
@@ -569,34 +574,19 @@ func TestAddAppDeviceOnNodeOnlyKeyRejected(t *testing.T) {
 		t.Fatalf("AddNode: %v", err)
 	}
 
-	if _, err := s.AddDevice(room.ID, nodeKey, "phone", KindApp); !errors.Is(err, ErrNoAccess) {
-		t.Fatalf("AddDevice(node-only key, KindApp) = %v, want ErrNoAccess", err)
+	if _, err := s.AddDevice(room.ID, nodeKey, ""); err != nil {
+		t.Fatalf("AddDevice(node-only key) = %v, want nil", err)
 	}
-
 	r, ok, err := s.Room(room.ID)
 	if err != nil || !ok {
 		t.Fatalf("Room(%q) = (%v, %v)", room.ID, ok, err)
 	}
-	if len(r.Devices) != 1 || len(r.Nodes) != 1 {
-		t.Fatalf("room after rejected AddDevice: %d devices, %d nodes, want 1 and 1", len(r.Devices), len(r.Nodes))
-	}
-	if _, hasDev := r.DeviceByKey(nodeKey); hasDev {
-		t.Fatal("nodeKey unexpectedly present in Devices after rejected KindApp add")
-	}
-
-	if _, err := s.AddDevice(room.ID, nodeKey, "", KindSSH); err != nil {
-		t.Fatalf("AddDevice(node-only key, KindSSH) = %v, want nil", err)
-	}
-	r, ok, err = s.Room(room.ID)
-	if err != nil || !ok {
-		t.Fatalf("Room(%q) = (%v, %v)", room.ID, ok, err)
-	}
 	if len(r.Devices) != 2 || len(r.Nodes) != 1 {
-		t.Fatalf("room after KindSSH AddDevice: %d devices, %d nodes, want 2 and 1", len(r.Devices), len(r.Nodes))
+		t.Fatalf("room after AddDevice: %d devices, %d nodes, want 2 and 1", len(r.Devices), len(r.Nodes))
 	}
 	res, ok, err := s.Lookup(nodeKey)
-	if err != nil || !ok || !res.IsDevice() || !res.IsNode() || res.Device.Kind != KindSSH {
-		t.Fatalf("Lookup(nodeKey) = (%+v, %v, %v), want IsDevice && IsNode && KindSSH", res, ok, err)
+	if err != nil || !ok || !res.IsDevice() || !res.IsNode() || res.Device.Name != "box" {
+		t.Fatalf("Lookup(nodeKey) = (%+v, %v, %v), want IsDevice && IsNode named box", res, ok, err)
 	}
 }
 

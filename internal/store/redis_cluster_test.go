@@ -34,13 +34,13 @@ func TestRedisTwoInstances(t *testing.T) {
 	if res, ok, _ := b.Lookup(box); !ok || res.Room.ID != room.ID || res.Name() != "gpu" {
 		t.Fatalf("B lookup of A's node: %v %+v", ok, res)
 	}
-	if _, err := b.AddDevice(room.ID, box, "", KindSSH); err != nil {
+	if _, err := b.AddDevice(room.ID, box, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.UpdateNode(room.ID, "gpu", "gpu-1"); err != nil {
 		t.Fatal(err)
 	}
-	if res, _, _ := a.Lookup(box); res.Name() != "gpu-1" || !res.IsDevice() || res.Device.Kind != KindSSH || !res.IsNode() {
+	if res, _, _ := a.Lookup(box); res.Name() != "gpu-1" || !res.IsDevice() || !res.IsNode() {
 		t.Fatalf("A sees B's update: %+v", res)
 	}
 	if _, err := a.RemoveDevice(room.ID, "gpu-1"); err != nil {

@@ -349,7 +349,7 @@ func TestRoomInfoGolden(t *testing.T) {
 
 	// Verify marshalInfoJSONWithAgents produces the exact wire JSON for
 	// full_online_and_offline_nodes and empty_nodes_list.
-	dev := store.Device{Name: "dev", Key: devKey, Kind: store.KindSSH}
+	dev := store.Device{Name: "dev", Key: devKey}
 	_, otherFP := syntheticSSHKey(t, 0x40)
 	since := time.Date(2026, 12, 6, 9, 30, 0, 0, time.UTC)
 

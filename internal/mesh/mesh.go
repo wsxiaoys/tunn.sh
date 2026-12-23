@@ -399,8 +399,8 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	return nil
 }
 
-// handleAlert fans out a sealed TypeAlert from n to every registered KindApp
-// member of n's room that has a wrapped DEK in env.Keys. Each recipient gets a
+// handleAlert fans out a sealed TypeAlert from n to every registered device
+// of n's room that has a wrapped DEK in env.Keys. Each recipient gets a
 // copy of env trimmed to its own key only, enqueued unconditionally (presence
 // is not consulted) onto the non-blocking push sender.
 func (m *Mesh) handleAlert(n *Node, env *proto.AlertEnvelope) {
@@ -420,9 +420,6 @@ func (m *Mesh) handleAlert(n *Node, env *proto.AlertEnvelope) {
 		return
 	}
 	for _, dev := range room.Devices {
-		if dev.Kind != store.KindApp {
-			continue
-		}
 		fp := dev.Fingerprint()
 		if fp == "" {
 			continue
@@ -454,7 +451,7 @@ func (m *Mesh) handleAlert(n *Node, env *proto.AlertEnvelope) {
 }
 
 // handleAlertDismiss fans out a host-signed TypeAlertDismiss from n to every
-// registered KindApp device of n's room that is authorized to reach n.
+// registered device of n's room that is authorized to reach n.
 func (m *Mesh) handleAlertDismiss(n *Node, d *proto.AlertDismiss) {
 	if m.Push == nil || !proto.AlertDismissWithinCap(d) {
 		return
@@ -473,7 +470,7 @@ func (m *Mesh) handleAlertDismiss(n *Node, d *proto.AlertDismiss) {
 	}
 	for i := range room.Devices {
 		dev := &room.Devices[i]
-		if dev.Kind != store.KindApp || !Allowed(dev, nil, targetNode) {
+		if !Allowed(dev, nil, targetNode) {
 			continue
 		}
 		fp := dev.Fingerprint()

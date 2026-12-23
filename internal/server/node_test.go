@@ -198,7 +198,7 @@ func TestNodeSetHappyPaths(t *testing.T) {
 
 	// Dual-key rename updates both node and device entries.
 	dualKey := testKey(t)
-	if _, err := s.Mesh.AddDevice(room.ID, dualKey, "dual", store.KindSSH); err != nil {
+	if _, err := s.Mesh.AddDevice(room.ID, dualKey, "dual"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Mesh.AddNode(room.ID, dualKey, "dual"); err != nil {
@@ -315,7 +315,7 @@ func TestNodeRm(t *testing.T) {
 		t.Fatal(err)
 	}
 	dualKey := testKey(t)
-	if _, err := s.Mesh.AddDevice(room.ID, dualKey, "dual", store.KindSSH); err != nil {
+	if _, err := s.Mesh.AddDevice(room.ID, dualKey, "dual"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Mesh.AddNode(room.ID, dualKey, "dual"); err != nil {
@@ -415,15 +415,14 @@ func TestNodeAuthGates(t *testing.T) {
 		t.Fatal(err)
 	}
 	dualSigner, dualKey := mintSigner(t)
-	if _, err := s.Mesh.AddDevice(room.ID, dualKey, "laptop", store.KindSSH); err != nil {
+	if _, err := s.Mesh.AddDevice(room.ID, dualKey, "laptop"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Mesh.AddNode(room.ID, dualKey, "laptop"); err != nil {
 		t.Fatal(err)
 	}
-	appSigner, appKey := mintSigner(t)
-	appDev, err := s.Mesh.AddDevice(room.ID, appKey, "iphone", store.KindApp)
-	if err != nil {
+	enrolledSigner, enrolledKey := mintSigner(t)
+	if _, err := s.Mesh.EnrollDevice(room.ID, enrolledKey, "iphone"); err != nil {
 		t.Fatal(err)
 	}
 	nodeSigner, nodeKey := mintSigner(t)
@@ -432,39 +431,25 @@ func TestNodeAuthGates(t *testing.T) {
 	}
 	unknownSigner, _ := mintSigner(t)
 
-	// Dual-key (KindSSH + node) is allowed to manage nodes.
+	// Dual-key (device + node) is allowed to manage nodes.
 	cDual := dialSSH(t, addr, dualSigner)
 	out, stderr, code := runSSH(t, cDual, "node set gpu --note managed-by-dual")
 	if code != 0 || stderr != "" || out != "updated gpu\n" {
 		t.Fatalf("dual node set = (%d, %q, %q)", code, out, stderr)
 	}
 
-	// KindApp is refused at the front door by refusedApp.
-	cApp := dialSSH(t, addr, appSigner)
-	for _, cmd := range []string{"node", "node set gpu --note x", "node rm gpu"} {
-		out, stderr, code := runSSH(t, cApp, cmd)
-		if code != 1 || out != "" || !strings.Contains(stderr, "this key is a paired app") || !strings.Contains(stderr, `may not run "node"`) {
-			t.Errorf("app %q = (%d, %q, %q); want refusedApp exit 1", cmd, code, out, stderr)
-		}
-	}
-
-	// Defense-in-depth: direct cmdNode call with KindApp is refused with exit 1.
-	{
-		sess := &nodeTestSession{
-			shellTestSession: shellTestSession{pk: appSigner.PublicKey()},
-			raw:              "node set gpu --note x",
-		}
-		code := s.cmdNode(sess, []string{"set", "gpu", "--note", "x"}, store.LookupResult{Room: room, Device: &appDev}, true)
-		if code != 1 || sess.out.Len() != 0 || !strings.Contains(sess.err.String(), "access-only") {
-			t.Errorf("direct cmdNode(KindApp) = (%d, %q, %q); want exit 1 with access-only", code, sess.out.String(), sess.err.String())
-		}
+	// Enrolled device is also allowed to manage nodes.
+	cEnrolled := dialSSH(t, addr, enrolledSigner)
+	out, stderr, code = runSSH(t, cEnrolled, "node set gpu --note managed-by-enrolled")
+	if code != 0 || stderr != "" || out != "updated gpu\n" {
+		t.Fatalf("enrolled device node set = (%d, %q, %q)", code, out, stderr)
 	}
 
 	// Node-only key is refused with exit 1.
 	cNode := dialSSH(t, addr, nodeSigner)
 	for _, cmd := range []string{"node set gpu --note x", "node rm gpu"} {
 		out, stderr, code := runSSH(t, cNode, cmd)
-		if code != 1 || out != "" || !strings.Contains(stderr, "this key is node gpu, not a device; only an ssh device key may manage nodes") {
+		if code != 1 || out != "" || !strings.Contains(stderr, "this key is node gpu, not a device; only a device key may manage nodes") {
 			t.Errorf("node-only %q = (%d, %q, %q); want exit 1", cmd, code, out, stderr)
 		}
 	}
@@ -480,8 +465,8 @@ func TestNodeAuthGates(t *testing.T) {
 
 	// Verify sshSigner still works and gpu was not mutated by refused callers.
 	r, _, _ := s.Mesh.Store.Room(room.ID)
-	if nd, ok := r.Node("gpu"); !ok || nd.Note != "managed-by-dual" {
-		t.Fatalf("gpu after refused callers = (%+v, %v); want note %q", nd, ok, "managed-by-dual")
+	if nd, ok := r.Node("gpu"); !ok || nd.Note != "managed-by-enrolled" {
+		t.Fatalf("gpu after refused callers = (%+v, %v); want note %q", nd, ok, "managed-by-enrolled")
 	}
 	cSSH := dialSSH(t, addr, sshSigner)
 	if out, stderr, code := runSSH(t, cSSH, "node rm gpu"); code != 0 || stderr != "" || out != "removed gpu\n" {

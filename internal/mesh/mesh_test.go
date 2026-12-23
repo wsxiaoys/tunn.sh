@@ -119,12 +119,12 @@ func sameKeys(got []string, want ...string) bool {
 
 func TestAllowed(t *testing.T) {
 	t.Parallel()
-	dev := &store.Device{Key: "a", Kind: store.KindSSH}
+	dev := &store.Device{Key: "a"}
 	node := &store.Node{Key: "n"}
 	peer := &store.Node{Key: "p2"}
-	bothDev := &store.Device{Key: "b", Kind: store.KindSSH}
+	bothDev := &store.Device{Key: "b"}
 	bothNode := &store.Node{Key: "b"}
-	app := &store.Device{Key: "p", Kind: store.KindApp}
+	app := &store.Device{Key: "p"}
 	for _, c := range []struct {
 		name   string
 		dev    *store.Device
@@ -193,7 +193,7 @@ func TestWelcomeAndCallerKeys(t *testing.T) {
 	}
 
 	// A new device key is pushed to online nodes.
-	f.m.AddDevice(f.room, newKey(t), "phone", store.KindSSH)
+	f.m.AddDevice(f.room, newKey(t), "phone")
 	msg, err := mac.ctrl.Recv()
 	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 4 { // 2 devices + gpu + cpu
 		t.Fatalf("keys push: %+v %v", msg, err)
@@ -426,7 +426,7 @@ func TestUpdateNodeAndDualRole(t *testing.T) {
 	f := newFixture(t)
 	n := connectNode(t, f.m, f.cpu)
 	waitOnline(t, f.m, f.room, 1)
-	if _, err := f.m.AddDevice(f.room, f.cpu, "", store.KindSSH); err != nil {
+	if _, err := f.m.AddDevice(f.room, f.cpu, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.m.UpdateNode(f.room, "cpu", "cpu-1"); err != nil {
@@ -478,7 +478,7 @@ func TestEnrollExistingDeviceBecomesNode(t *testing.T) {
 	if len(room.Devices) != 1 || len(room.Nodes) != 4 {
 		t.Fatalf("enroll room lists: devices=%d nodes=%d", len(room.Devices), len(room.Nodes))
 	}
-	if res, ok, _ := f.m.Store.Lookup(f.admin); !ok || res.Room.ID != f.room || !res.IsNode() || !res.IsDevice() || res.Device.Kind != store.KindSSH {
+	if res, ok, _ := f.m.Store.Lookup(f.admin); !ok || res.Room.ID != f.room || !res.IsNode() || !res.IsDevice() {
 		t.Fatalf("stored lookup: %+v ok %v", res, ok)
 	}
 }
@@ -546,7 +546,7 @@ func TestDevices(t *testing.T) {
 	waitOnline(t, f.m, f.room, 1)
 	dev := newKey(t)
 	w := f.m.Watch()
-	if _, err := f.m.AddDevice(f.room, dev, "chrome", store.KindApp); err != nil {
+	if _, err := f.m.EnrollDevice(f.room, dev, "chrome"); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -1088,7 +1088,7 @@ func TestNodeRestricted(t *testing.T) {
 	}
 
 	// Dual-key (Device + Restricted Node) keeps full device access.
-	if _, err := f.m.AddDevice(f.room, f.cpu, "cpu", store.KindSSH); err != nil {
+	if _, err := f.m.AddDevice(f.room, f.cpu, "cpu"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.m.Resolve(f.cpu, "gpu"); err != nil {

@@ -47,15 +47,15 @@ func testRevIncrements(t *testing.T, s Store) {
 	}
 	check("refused AddNode")
 
-	if _, err := s.AddDevice(room.ID, browser, "chrome", KindApp); err != nil {
+	if _, err := s.EnrollDevice(room.ID, browser, "chrome"); err != nil {
 		t.Fatal(err)
 	}
 	want++
-	check("AddDevice")
-	if _, err := s.AddDevice(room.ID, browser, "chrome", KindApp); err != nil {
+	check("EnrollDevice")
+	if _, err := s.EnrollDevice(room.ID, browser, "chrome"); err != nil {
 		t.Fatal(err)
 	}
-	check("AddDevice of a device already in the room")
+	check("EnrollDevice of a device already in the room")
 
 	if _, err := s.UpdateNode(room.ID, "box-rack", "gpu"); err != nil {
 		t.Fatal(err)

@@ -3,12 +3,9 @@
 // `ssh -J` (direct-tcpip) blind relay. It also builds the tunn.sh HTTP
 // server (internal/edgehttp) sharing the same mesh.
 //
-// Paired app keys (KindApp) are access-only: they may use the client surface
-// of this SSH front door — `info`, `resolve`, `punch`, `relay`, `signal`,
-// `diag`, `push`, `ssh -J` (direct-tcpip), and the read-only `skills@`
-// SFTP/SCP surface — but not the room TUI or the node and onboarding commands
-// (connect, download, install, sync).
-// Only ssh device keys (KindSSH) may open the room TUI and administer a room.
+// Device keys have full room authority (open the room TUI, administer the
+// room, run `push` / `node`, and reach every node); node keys are machine
+// identities with no room management authority.
 package server
 
 import (

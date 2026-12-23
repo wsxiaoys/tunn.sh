@@ -12,7 +12,7 @@ import (
 func TestInfoJSONRelayField(t *testing.T) {
 	t.Parallel()
 	devKey, _ := syntheticSSHKey(t, 0x50)
-	dev := store.Device{Name: "dev", Key: devKey, Kind: store.KindSSH}
+	dev := store.Device{Name: "dev", Key: devKey}
 	room := store.Room{
 		ID:      "relay-room-1",
 		Devices: []store.Device{dev},

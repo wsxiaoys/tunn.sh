@@ -291,13 +291,13 @@ func TestCacheTwoInstances(t *testing.T) {
 	// Pairing read-your-writes: A approves a device while B still holds
 	// the room from before the approval; B's claim finds the device.
 	browser := newKey(t)
-	if _, err := a.AddDevice(room.ID, browser, "chrome-macos", KindApp); err != nil {
+	if _, err := a.EnrollDevice(room.ID, browser, "chrome-macos"); err != nil {
 		t.Fatal(err)
 	}
 	if b.cached(room.ID) != 5 {
 		t.Fatalf("B's cached rev = %d, want the pre-approval 5", b.cached(room.ID))
 	}
-	if res, ok, _ := b.Lookup(browser); !ok || res.Room.ID != room.ID || !res.IsApp() {
+	if res, ok, _ := b.Lookup(browser); !ok || res.Room.ID != room.ID || !res.IsDevice() {
 		t.Fatalf("B claim lookup of the approved device: %+v %v", res, ok)
 	}
 	b.deliver(t)
@@ -448,7 +448,7 @@ func TestCacheRevisionNeverGoesBack(t *testing.T) {
 	t.Parallel()
 	c := NewCache(NewRedis(nil, "a"))
 	at := func(rev uint64) Room {
-		return Room{ID: "r", Rev: rev, Devices: []Device{{Name: "admin", Key: "k", Kind: KindSSH}}}
+		return Room{ID: "r", Rev: rev, Devices: []Device{{Name: "admin", Key: "k"}}}
 	}
 	c.put(at(7))                      // the room as this edge last served it
 	c.ApplyRoomChanged("r", 9, false) // a newer revision on another edge evicts it
@@ -467,7 +467,7 @@ func TestCacheRevisionNeverGoesBack(t *testing.T) {
 func TestCacheCloseBlocksStaleWarm(t *testing.T) {
 	t.Parallel()
 	c := NewCache(NewRedis(nil, "a"))
-	stale := Room{ID: "r", Rev: 3, Devices: []Device{{Name: "admin", Key: "k", Kind: KindSSH}}}
+	stale := Room{ID: "r", Rev: 3, Devices: []Device{{Name: "admin", Key: "k"}}}
 	c.ApplyRoomChanged("r", 4, true) // the room is gone
 	c.put(stale)
 	if _, ok := c.rooms["r"]; ok {
@@ -481,7 +481,7 @@ func TestCacheBounds(t *testing.T) {
 	t.Parallel()
 	c := NewCache(NewRedis(nil, "a"))
 	room := func(i int) Room {
-		return Room{ID: fmt.Sprintf("room-%d", i), Rev: 1, Devices: []Device{{Key: fmt.Sprintf("key-%d", i), Kind: KindSSH}}}
+		return Room{ID: fmt.Sprintf("room-%d", i), Rev: 1, Devices: []Device{{Key: fmt.Sprintf("key-%d", i)}}}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -502,7 +502,7 @@ func TestCacheBounds(t *testing.T) {
 	if _, ok := c.rooms["room-0"]; !ok {
 		t.Fatal("recently used room evicted")
 	}
-	c.put(Room{ID: "legacy", Devices: []Device{{Key: "legacy-key", Kind: KindSSH}}})
+	c.put(Room{ID: "legacy", Devices: []Device{{Key: "legacy-key"}}})
 	if _, ok := c.rooms["legacy"]; ok {
 		t.Fatal("a room at revision 0 was cached")
 	}

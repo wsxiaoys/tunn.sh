@@ -23,7 +23,7 @@ import (
 func TestWriteInfo(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Device{Name: "admin", Key: "a", Kind: store.KindSSH}
+	admin := store.Device{Name: "admin", Key: "a"}
 	tinybox := store.Node{Name: "tinybox", Key: "t"}
 	mac := store.Node{Name: "mac", Key: "m"}
 	room := store.Room{ID: "hazy-gecko-59", Devices: []store.Device{admin}, Nodes: []store.Node{mac, tinybox}}
@@ -69,7 +69,7 @@ mac   offline
 func TestWriteInfoNotes(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Device{Name: "admin", Key: "a", Kind: store.KindSSH}
+	admin := store.Device{Name: "admin", Key: "a"}
 	gpu := store.Node{Name: "gpu-1", Key: "g", Note: "gpu: training"}
 	mac := store.Node{Name: "mac", Key: "m", Note: "laptop: light work"}
 	room := store.Room{ID: "hazy-gecko-59", Devices: []store.Device{admin}, Nodes: []store.Node{gpu, mac}}
@@ -93,7 +93,7 @@ mac     offline       laptop: light work
 func TestWriteInfoLongNoteWraps(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Device{Name: "admin", Key: "a", Kind: store.KindSSH}
+	admin := store.Device{Name: "admin", Key: "a"}
 	tiny := store.Node{Name: "tinybox", Key: "t",
 		Note: "this is a remote computer california mostly used as a test box"}
 	room := store.Room{ID: "hazy-gecko-59", Devices: []store.Device{admin}, Nodes: []store.Node{tiny}}
@@ -115,7 +115,7 @@ tinybox   linux/amd64   ssh tinybox.tunn
 func TestWriteInfoMaxLengthNote(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Device{Name: "admin", Key: "a", Kind: store.KindSSH}
+	admin := store.Device{Name: "admin", Key: "a"}
 	note := strings.Repeat("x", store.MaxNote)
 	tiny := store.Node{Name: "tinybox", Key: "t", Note: note}
 	room := store.Room{ID: "hazy-gecko-59", Devices: []store.Device{admin}, Nodes: []store.Node{tiny}}
@@ -223,7 +223,7 @@ func TestCmdInstall(t *testing.T) {
 func TestWriteInfoJSON(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Device{Name: "admin", Key: "a", Kind: store.KindSSH}
+	admin := store.Device{Name: "admin", Key: "a"}
 	fullNote := strings.Repeat("x", store.MaxNote)
 	mac := store.Node{Name: "mac", Key: "m", Note: fullNote}
 	tinybox := store.Node{Name: "tinybox", Key: "t"}
@@ -347,7 +347,7 @@ func TestCmdInfoFlags(t *testing.T) {
 func TestWriteInfoNetColumn(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Device{Name: "admin", Key: "a", Kind: store.KindSSH}
+	admin := store.Device{Name: "admin", Key: "a"}
 	gpu := store.Node{Name: "gpu-1", Key: "g", Note: "training box"}
 	macbook := store.Node{Name: "macbook", Key: "m"}
 	mini := store.Node{Name: "mini", Key: "x", Note: "home server"}
@@ -378,7 +378,7 @@ mini      offline                                  home server
 func TestWriteInfoNetColumnOmitted(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Device{Name: "admin", Key: "a", Kind: store.KindSSH}
+	admin := store.Device{Name: "admin", Key: "a"}
 	box := store.Node{Name: "box", Key: "b"}
 	room := store.Room{ID: "amber-fox-42", Devices: []store.Device{admin}, Nodes: []store.Node{box}}
 	adminMe := store.LookupResult{Room: room, Device: &admin}
@@ -438,8 +438,8 @@ func TestWriteInfoAndJSONAgents(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	adminKey := testKey(t)
 	otherKey := testKey(t)
-	admin := store.Device{Name: "admin", Key: adminKey, Kind: store.KindSSH}
-	other := store.Device{Name: "other", Key: otherKey, Kind: store.KindSSH}
+	admin := store.Device{Name: "admin", Key: adminKey}
+	other := store.Device{Name: "other", Key: otherKey}
 	adminFP := admin.Fingerprint()
 	otherFP := other.Fingerprint()
 
@@ -720,7 +720,7 @@ func TestBuildInfoClient(t *testing.T) {
 func TestWriteInfoAndJSONClientBuild(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Device{Name: "admin", Key: "a", Kind: store.KindSSH}
+	admin := store.Device{Name: "admin", Key: "a"}
 	boxA := store.Node{Name: "box-a", Key: "ka"}
 	boxB := store.Node{Name: "box-b", Key: "kb"}
 	legacy := store.Node{Name: "box-c", Key: "kc"}
@@ -894,7 +894,7 @@ func TestInfoRestrictedNode(t *testing.T) {
 	<-done
 
 	// 5) Dual-key caller (Device + Restricted Node) keeps full device access in info & info --json.
-	if _, err := s.Mesh.AddDevice(room.ID, sandboxKey, "sandbox", store.KindSSH); err != nil {
+	if _, err := s.Mesh.AddDevice(room.ID, sandboxKey, "sandbox"); err != nil {
 		t.Fatal(err)
 	}
 	rDual, _, _ := st.Room(room.ID)
@@ -930,7 +930,7 @@ func TestInfoStatus(t *testing.T) {
 			"notouch": {URL: nowURL, Ticket: false, Caps: map[string]bool{ExecCapAmp: true}},
 		},
 	}
-	dev := store.Device{Name: "dev", Key: "k-dev", Kind: store.KindSSH}
+	dev := store.Device{Name: "dev", Key: "k-dev"}
 	room := store.Room{
 		ID:      "calm-otter-42",
 		Devices: []store.Device{dev},

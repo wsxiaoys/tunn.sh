@@ -8,31 +8,28 @@ import (
 
 	"charm.land/ssh"
 	gossh "golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/store"
 )
 
-// Only an ssh device (kind "ssh", including a key that is also a node) may open
-// the room TUI. Paired apps (kind "app") are access-only and node-only keys may
-// not open the TUI either.
+// Any device key (whether added explicitly, enrolled via pairing, or also a
+// node) may open the room TUI; node-only keys may not.
 func TestTUIEntryGate(t *testing.T) {
 	t.Parallel()
 	s, addr := startSSHTestServer(t)
 
 	sshSigner, sshKey := mintSigner(t)
-	room, err := s.Mesh.Store.CreateRoom(sshKey) // the creator is an ssh device
+	room, err := s.Mesh.Store.CreateRoom(sshKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	bothSigner, bothKey := mintSigner(t)
-	if _, err := s.Mesh.AddDevice(room.ID, bothKey, "laptop", store.KindSSH); err != nil {
+	if _, err := s.Mesh.AddDevice(room.ID, bothKey, "laptop"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Mesh.AddNode(room.ID, bothKey, "laptop"); err != nil {
 		t.Fatal(err)
 	}
-	appSigner, appKey := mintSigner(t)
-	if _, err := s.Mesh.AddDevice(room.ID, appKey, "app", store.KindApp); err != nil {
+	enrolledSigner, enrolledKey := mintSigner(t)
+	if _, err := s.Mesh.EnrollDevice(room.ID, enrolledKey, "iphone"); err != nil {
 		t.Fatal(err)
 	}
 	nodeSigner, nodeKey := mintSigner(t)
@@ -46,9 +43,9 @@ func TestTUIEntryGate(t *testing.T) {
 		open       bool
 		wantStderr string
 	}{
-		{"ssh device", sshSigner, true, ""},
-		{"app device", appSigner, false, "access-only"},
-		{"ssh device that is also a node", bothSigner, true, ""},
+		{"creator device", sshSigner, true, ""},
+		{"enrolled device", enrolledSigner, true, ""},
+		{"device that is also a node", bothSigner, true, ""},
 		{"node-only key", nodeSigner, false, "not a device"},
 	} {
 		out, stderr, code := openTUIShell(t, addr, c.signer)
@@ -60,10 +57,10 @@ func TestTUIEntryGate(t *testing.T) {
 		}
 	}
 
-	// Paired app is also refused when requesting a PTY (interactive TUI).
-	out, stderr, code := openTUIShellWithPTY(t, addr, appSigner)
-	if code != 1 || out != "" || !strings.Contains(stderr, "access-only") || !strings.Contains(stderr, "cannot open the room TUI") {
-		t.Errorf("app PTY TUI = %d, %q, stderr %q; want exit 1 with access-only refusal", code, out, stderr)
+	// Node-only key is also refused when requesting a PTY (interactive TUI).
+	out, stderr, code := openTUIShellWithPTY(t, addr, nodeSigner)
+	if code != 1 || out != "" || !strings.Contains(stderr, "not a device") {
+		t.Errorf("node-only PTY TUI = %d, %q, stderr %q; want exit 1 with node-only refusal", code, out, stderr)
 	}
 }
 
@@ -82,9 +79,9 @@ func (s *shellTestSession) Write(p []byte) (int, error)             { return s.o
 func (s *shellTestSession) Stderr() io.ReadWriter                   { return &s.err }
 func (s *shellTestSession) Exit(code int) error                     { s.code = code; return nil }
 
-// Defense-in-depth: even if shell() is invoked directly without refusedApp,
-// KindApp is rejected with exit 1 and a clear access-only message.
-func TestShellRejectsKindAppDirectly(t *testing.T) {
+// Direct shell() call rejects node-only keys with exit 1 and accepts enrolled
+// devices.
+func TestShellGateDirectly(t *testing.T) {
 	t.Parallel()
 	s := newSSHTestServer(t, Config{})
 	_, sshKey := mintSigner(t)
@@ -92,27 +89,28 @@ func TestShellRejectsKindAppDirectly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	appSigner, appKey := mintSigner(t)
-	mem, err := s.Mesh.AddDevice(room.ID, appKey, "iphone", store.KindApp)
-	if err != nil {
+	enrolledSigner, enrolledKey := mintSigner(t)
+	if _, err := s.Mesh.EnrollDevice(room.ID, enrolledKey, "iphone"); err != nil {
+		t.Fatal(err)
+	}
+	nodeSigner, nodeKey := mintSigner(t)
+	if _, err := s.Mesh.AddNode(room.ID, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 
-	// Direct shell() call with KindApp (both non-PTY and PTY).
-	for _, isPty := range []bool{false, true} {
-		sess := &shellTestSession{pk: appSigner.PublicKey(), pty: isPty}
-		s.shell(sess)
-		if sess.code != 1 || sess.out.Len() != 0 || !strings.Contains(sess.err.String(), "access-only") || !strings.Contains(sess.err.String(), "cannot open the room TUI") {
-			t.Errorf("shell(KindApp, pty=%v) = code %d, out %q, err %q; want exit 1 with access-only refusal", isPty, sess.code, sess.out.String(), sess.err.String())
-		}
+	// Enrolled device passes shell() (non-PTY prints help and exits 0).
+	sess := &shellTestSession{pk: enrolledSigner.PublicKey()}
+	s.shell(sess)
+	if sess.code != 0 || !strings.Contains(sess.out.String(), "tunn.sh") {
+		t.Errorf("shell(enrolled device) = code %d, out %q, err %q; want exit 0 with help", sess.code, sess.out.String(), sess.err.String())
 	}
 
-	// Direct refusedApp() call with empty args must refuse.
-	sess := &shellTestSession{pk: appSigner.PublicKey()}
-	if !refusedApp(sess, store.LookupResult{Room: room, Device: &mem}, nil) {
-		t.Fatal("refusedApp(KindApp, nil) = false; want true")
-	}
-	if sess.code != 1 || !strings.Contains(sess.err.String(), "access-only") || !strings.Contains(sess.err.String(), "cannot open the room TUI") {
-		t.Errorf("refusedApp(KindApp, nil) = code %d, err %q; want exit 1 with access-only refusal", sess.code, sess.err.String())
+	// Node-only key is rejected (both non-PTY and PTY).
+	for _, isPty := range []bool{false, true} {
+		sess := &shellTestSession{pk: nodeSigner.PublicKey(), pty: isPty}
+		s.shell(sess)
+		if sess.code != 1 || sess.out.Len() != 0 || !strings.Contains(sess.err.String(), "not a device") {
+			t.Errorf("shell(node-only, pty=%v) = code %d, out %q, err %q; want exit 1 with node-only refusal", isPty, sess.code, sess.out.String(), sess.err.String())
+		}
 	}
 }

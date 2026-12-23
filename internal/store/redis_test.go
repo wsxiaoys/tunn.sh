@@ -59,7 +59,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, ok, _ := s.Lookup(admin)
-	if !ok || res.Room.ID != room.ID || !res.IsDevice() || res.Device.Kind != KindSSH || res.IsNode() || res.Name() != "workstation-a" {
+	if !ok || res.Room.ID != room.ID || !res.IsDevice() || res.IsNode() || res.Name() != "workstation-a" {
 		t.Fatalf("creator: %+v", res)
 	}
 	if _, err := s.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {
@@ -82,8 +82,11 @@ func TestRedisRoomLifecycle(t *testing.T) {
 			t.Errorf("AddNode(%s): %v, want %v", c.name, err, c.want)
 		}
 	}
-	if _, err := s.AddDevice(room.ID, newKey(t), "x", ""); !errors.Is(err, ErrNoAccess) {
-		t.Errorf("AddDevice(empty kind): %v, want %v", err, ErrNoAccess)
+	if _, err := s.AddDevice(room.ID, newKey(t), "Bad Name"); !errors.Is(err, ErrBadName) {
+		t.Errorf("AddDevice(bad name): %v, want %v", err, ErrBadName)
+	}
+	if _, err := s.AddDevice(room.ID, newKey(t), "box-1"); !errors.Is(err, ErrNameTaken) {
+		t.Errorf("AddDevice(taken name): %v, want %v", err, ErrNameTaken)
 	}
 	if _, err := s.AddNode(room.ID, "not a key", "y"); err == nil {
 		t.Error("invalid key accepted")
@@ -191,28 +194,29 @@ func TestRedisDevices(t *testing.T) {
 	mr, s := newRedis(t)
 	room, _ := s.CreateRoom(newKey(t))
 	dk := newKey(t)
-	d, err := s.AddDevice(room.ID, dk, "Chrome macOS", KindApp)
-	if err != nil || d.Name != "chrome-macos" || d.Kind != KindApp || d.Label() != "app" {
-		t.Fatalf("add device: %+v %v", d, err)
+	d, err := s.EnrollDevice(room.ID, dk, "Chrome macOS")
+	if err != nil || d.Name != "chrome-macos" || d.Label() != "device" {
+		t.Fatalf("enroll device: %+v %v", d, err)
 	}
-	if again, err := s.AddDevice(room.ID, dk, "x", KindApp); err != nil || again.Name != "chrome-macos" {
-		t.Fatalf("re-add: %+v %v", again, err)
+	if again, err := s.EnrollDevice(room.ID, dk, "x"); err != nil || again.Name != "chrome-macos" {
+		t.Fatalf("re-enroll: %+v %v", again, err)
 	}
-	if d2, _ := s.AddDevice(room.ID, newKey(t), "chrome-macos", KindApp); d2.Name != "chrome-macos-1" {
+	if d2, _ := s.EnrollDevice(room.ID, newKey(t), "chrome-macos"); d2.Name != "chrome-macos-1" {
 		t.Fatalf("second device: %+v", d2)
 	}
-	if d, _ := s.AddDevice(room.ID, newKey(t), "!!", KindApp); d.Name != "app" {
+	if d, _ := s.EnrollDevice(room.ID, newKey(t), "!!"); d.Name != "device" {
 		t.Fatalf("unnamed device: %+v", d)
 	}
-	// A key of another room, or a non-app device of this one, is taken.
+	// A key of another room is taken; re-enrolling an existing device of this
+	// room is idempotent; explicit AddDevice on an existing device is ErrKeyTaken.
 	other, _ := s.CreateRoom(newKey(t))
-	if _, err := s.AddDevice(other.ID, dk, "x", KindApp); !errors.Is(err, ErrKeyTaken) {
+	if _, err := s.EnrollDevice(other.ID, dk, "x"); !errors.Is(err, ErrKeyTaken) {
 		t.Fatalf("device of another room: %v", err)
 	}
-	if _, err := s.AddDevice(room.ID, room.Devices[0].Key, "x", KindApp); !errors.Is(err, ErrKeyTaken) {
-		t.Fatalf("a non-app key as an app device: %v", err)
+	if _, err := s.AddDevice(room.ID, room.Devices[0].Key, "x"); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("existing device key via AddDevice: %v", err)
 	}
-	if d, err := s.RenameDevice(room.ID, "chrome-macos", "laptop-chrome"); err != nil || d.Kind != KindApp || d.Name != "laptop-chrome" {
+	if d, err := s.RenameDevice(room.ID, "chrome-macos", "laptop-chrome"); err != nil || d.Name != "laptop-chrome" {
 		t.Fatalf("rename: %+v %v", d, err)
 	}
 	r, _, _ := s.Room(room.ID)
@@ -223,7 +227,7 @@ func TestRedisDevices(t *testing.T) {
 	if len(s2.Warnings()) != 0 {
 		t.Fatalf("warnings: %v", s2.Warnings())
 	}
-	if res, ok, _ := s2.Lookup(dk); !ok || !res.IsApp() || res.Name() != "laptop-chrome" {
+	if res, ok, _ := s2.Lookup(dk); !ok || !res.IsDevice() || res.Name() != "laptop-chrome" {
 		t.Fatalf("reloaded: %+v", res)
 	}
 }
@@ -397,7 +401,7 @@ func TestRedisRenameDevicePushEndpointPreserved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev, err := s.AddDevice(room.ID, newKey(t), "iphone", KindApp)
+	dev, err := s.AddDevice(room.ID, newKey(t), "iphone")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,11 +420,11 @@ func TestRedisRenameDevicePushEndpointPreserved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenameDevice: %v", err)
 	}
-	if updated.Kind != KindApp || updated.Name != "iphone-renamed" {
-		t.Fatalf("updated = %+v, want KindApp iphone-renamed", updated)
+	if updated.Name != "iphone-renamed" {
+		t.Fatalf("updated = %+v, want iphone-renamed", updated)
 	}
 	if !mr.Exists(redisPushKey(fp)) || !mr.Exists(redisLiveStartKey(fp)) {
-		t.Fatal("rename of KindApp device removed push/live-start keys")
+		t.Fatal("rename of device removed push/live-start keys")
 	}
 	if _, ok, err := reg.GetPushEndpoint(fp); err != nil || !ok {
 		t.Fatalf("GetPushEndpoint after rename = (%v, %v), want (true, nil)", ok, err)
@@ -437,7 +441,7 @@ func TestRedisDualPresenceKeyIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.AddDevice(room.ID, dual, "workstation", KindSSH); err != nil {
+	if _, err := s.AddDevice(room.ID, dual, "workstation"); err != nil {
 		t.Fatalf("AddDevice: %v", err)
 	}
 	if _, err := s.AddNode(room.ID, dual, ""); err != nil {

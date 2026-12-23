@@ -13,7 +13,6 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/store"
 )
 
 // deviceServer is a real server on a loopback SSH listener, with room
@@ -50,12 +49,8 @@ func newDeviceServer(t *testing.T) *deviceServer {
 // pair (re)adds the device to the room, as an approved QR/link claim does.
 func (d *deviceServer) pair(t *testing.T) {
 	t.Helper()
-	mem, err := d.s.Mesh.AddDevice(d.room, string(gossh.MarshalAuthorizedKey(d.device.PublicKey())), "app-ios", store.KindApp)
-	if err != nil {
+	if _, err := d.s.Mesh.EnrollDevice(d.room, string(gossh.MarshalAuthorizedKey(d.device.PublicKey())), "app-ios"); err != nil {
 		t.Fatal(err)
-	}
-	if mem.Kind != store.KindApp {
-		t.Fatalf("paired device = %+v; want KindApp", mem)
 	}
 }
 
@@ -88,9 +83,8 @@ func (d *deviceServer) run(t *testing.T, c *gossh.Client, cmd string) (string, s
 	return runSSH(t, c, cmd)
 }
 
-// A paired app is access-only: it may use the client surface of the SSH front
-// door — discovery, dial, and push commands — but not the room TUI or the node
-// and onboarding commands.
+// An enrolled device has full device authority: discovery, dial, TUI, and node
+// management commands all succeed.
 func TestDeviceCommands(t *testing.T) {
 	t.Parallel()
 	d := newDeviceServer(t)
@@ -110,20 +104,15 @@ func TestDeviceCommands(t *testing.T) {
 	if out, _, code := d.run(t, c, "help"); code != 0 || !strings.Contains(out, "tunn.sh") {
 		t.Fatalf("help = %d, %q", code, out)
 	}
-	// diag reaches its handler: a node without that stream kind is refused by
-	// the handler (exit 1), not by the app gate, and a usage error is the
-	// handler's own exit 2.
-	if _, stderr, _ := d.run(t, c, "diag gpu"); strings.Contains(stderr, "this key is a paired app") {
-		t.Errorf("diag gpu refused at the app gate: %q", stderr)
-	}
-	if _, stderr, code := d.run(t, c, "diag"); code != 2 || strings.Contains(stderr, "this key is a paired app") {
+	// diag reaches its handler: a usage error is the handler's own exit 2.
+	if _, stderr, code := d.run(t, c, "diag"); code != 2 {
 		t.Errorf("diag with no args = %d, %q; want the handler's usage error", code, stderr)
 	}
 	// signal reads requests until EOF: closing stdin ends it with 0.
 	if _, stderr, code := d.run(t, c, "signal"); code != 0 {
 		t.Errorf("signal = %d, %q", code, stderr)
 	}
-	// signal serves resolve/punch/relay for a paired app.
+	// signal serves resolve/punch/relay for an enrolled device.
 	{
 		sess, err := c.NewSession()
 		if err != nil {
@@ -146,15 +135,13 @@ func TestDeviceCommands(t *testing.T) {
 		}
 	}
 
-	// A paired app may not open the room TUI (empty args / shell).
-	if out, stderr, code := d.run(t, c, ""); code != 1 || out != "" || !strings.Contains(stderr, "access-only") || !strings.Contains(stderr, "cannot open the room TUI") {
-		t.Errorf("app TUI = %d, %q, stderr %q; want exit 1 with access-only TUI refusal", code, out, stderr)
+	// An enrolled device may open the room TUI (non-PTY empty args prints help, exit 0)
+	// and administer nodes.
+	if out, stderr, code := d.run(t, c, ""); code != 0 || !strings.Contains(out, "tunn.sh") {
+		t.Errorf("enrolled device TUI = %d, %q, stderr %q; want exit 0 with help", code, out, stderr)
 	}
-	for _, cmd := range []string{"connect", "download linux/amd64", "install", "sync linux/amd64"} {
-		out, stderr, code := d.run(t, c, cmd)
-		if code != 1 || out != "" || !strings.Contains(stderr, "this key is a paired app (app-ios); it may not run") || strings.Contains(stderr, "open the TUI") {
-			t.Errorf("%q = %d, stdout %q, stderr %q; want refused without mentioning TUI access", cmd, code, out, stderr)
-		}
+	if out, stderr, code := d.run(t, c, "node set gpu --note managed-by-enrolled"); code != 0 || stderr != "" || out != "updated gpu\n" {
+		t.Errorf("enrolled device node set = %d, %q, stderr %q; want exit 0", code, out, stderr)
 	}
 }
 

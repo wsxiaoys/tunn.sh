@@ -348,7 +348,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if ok {
-		// The same key may be both a node and an ssh device: grant
+		// The same key may be both a node and a device: grant
 		// this tab's side to the existing key.
 		switch {
 		case res.Room.ID != m.roomID:
@@ -373,7 +373,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 			savedName = nd.Name
 		} else {
 			var dev store.Device
-			dev, err = m.mesh.AddDevice(m.roomID, keyLine, name, store.KindSSH)
+			dev, err = m.mesh.AddDevice(m.roomID, keyLine, name)
 			if err == nil && name != res.Name() {
 				dev, err = m.mesh.RenameDevice(m.roomID, dev.Name, name)
 			}
@@ -389,7 +389,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 			savedName = nd.Name
 		} else {
 			var dev store.Device
-			dev, err = m.mesh.AddDevice(m.roomID, keyLine, name, store.KindSSH)
+			dev, err = m.mesh.AddDevice(m.roomID, keyLine, name)
 			savedName = dev.Name
 		}
 		verb = "authorized"

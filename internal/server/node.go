@@ -52,12 +52,8 @@ func (s *Server) authorizeNodeAdmin(sess ssh.Session, res store.LookupResult, ok
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
 		return false
 	}
-	if res.IsApp() {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s) and is access-only; it cannot manage nodes (use an ssh device key instead)\n", res.Name())
-		return false
-	}
-	if !res.IsDevice() || res.Device.Kind != store.KindSSH {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not a device; only an ssh device key may manage nodes\n", res.Name())
+	if !res.IsDevice() {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not a device; only a device key may manage nodes\n", res.Name())
 		return false
 	}
 	return true

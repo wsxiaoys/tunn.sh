@@ -37,8 +37,7 @@ func sessionNewline(sess ssh.Session) string {
 }
 
 // checkSkillsAccess enforces room membership for the skills@ SFTP/SCP/session
-// surface. All room members — device keys (KindSSH), paired app keys (KindApp),
-// and node keys (KindNode) — are allowed.
+// surface. All room members — device keys and node keys — are allowed.
 func (s *Server) checkSkillsAccess(sess ssh.Session, res store.LookupResult, ok bool) bool {
 	nl := sessionNewline(sess)
 	if !ok {

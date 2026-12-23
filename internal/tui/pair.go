@@ -142,7 +142,7 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				name = nd.Name
 				return nd.Name, err
 			}
-			dev, err := m.mesh.AddDevice(m.roomID, c.Key, c.Label, store.KindApp)
+			dev, err := m.mesh.EnrollDevice(m.roomID, c.Key, c.Label)
 			name = dev.Name
 			return dev.Name, err
 		})

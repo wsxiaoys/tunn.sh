@@ -3,8 +3,6 @@ package tui
 import (
 	"strings"
 	"testing"
-
-	"tunn.sh/internal/store"
 )
 
 // A device's presence is reported online off its SSH connection: a paired app
@@ -13,7 +11,7 @@ import (
 func TestDevicePresenceFromSSH(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
-	mem, err := ms.AddDevice(m.roomID, newKey(t, ""), "app", store.KindApp)
+	mem, err := ms.EnrollDevice(m.roomID, newKey(t, ""), "app")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -317,7 +317,7 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 	if _, err := b.m.AddNode(f.room, key, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.m.AddDevice(f.room, ops, "ops", store.KindSSH); err != nil {
+	if _, err := b.m.AddDevice(f.room, ops, "ops"); err != nil {
 		t.Fatal(err)
 	}
 	connectLeased(t, b.m, key)
