@@ -1035,10 +1035,10 @@ func TestExitConnPortHopExhaustedClosesWhenRetiredCapReached(t *testing.T) {
 	defer stopSrv()
 	defer ec.Close()
 
-	// Fill retired transports to maxRetiredUDP so no new hop socket can be bound.
+	// Fill retired bundles to maxRetiredUDP so no new hop socket can be bound.
 	ec.trMu.Lock()
-	for len(ec.transports) < maxRetiredUDP {
-		ec.transports = append(ec.transports, exitTransport{})
+	for len(ec.bundles) < maxRetiredUDP {
+		ec.bundles = append(ec.bundles, &udpBundle{})
 	}
 	ec.trMu.Unlock()
 

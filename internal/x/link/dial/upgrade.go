@@ -540,7 +540,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 				// Steady high-RTT direct-wan -> peer-relay probe: symmetric
 				// with upgradeLoop's DefaultUpgradeDelay / DefaultUpgradeBackoff
 				// cadence, gated by shouldSwitch. Never runs on LAN "direct".
-				if r.currentRouteKind() != "direct-wan" || !r.peerRelayEnabled() {
+				if r.currentRouteKind() != "direct-wan" || r.cfg.DisablePeerRelay {
 					directPRBackoff = 0
 					nextDirectPRAt = time.Time{}
 					continue
@@ -844,28 +844,9 @@ func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner
 	return r.probeUpgradeOpts(ctx, allowPeerRelay, nil)
 }
 
-// probeUpgradeOpts runs one background upgrade race over a freshly bound
-// self-contained *udpBundle without touching r.udpTransport.
-//
-// The probe socket's non-QUIC reader is rooted on the session ctx (not the
-// ephemeral probe pctx) so a winning direct or peer-relay QUIC connection stays
-// alive after probeUpgradeOpts returns. On a QUIC win, the bundle is attached
-// directly to the winning *quicPipe (so SwapTransportIf transferring or
-// rejecting/closing w.rw owns the full bundle lifecycle with zero retired-UDP
-// bookkeeping); on failure or no winner, the bundle is closed immediately.
-func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acceptDirect func(*winner) bool) (*winner, error) {
-	pctx, cleanup := r.beginUpgradeProbe(ctx)
-	defer cleanup()
-	if r.detachAt.Load() != 0 {
-		return nil, context.Canceled
-	}
-	r.raceMu.Lock()
-	defer r.raceMu.Unlock()
-	tier := r.currentTier()
-	if pctx.Err() != nil || r.detachAt.Load() != 0 || tier == pathDirect {
-		return nil, context.Canceled
-	}
-
+// newProbeRunner constructs an ephemeral child runner with its own isolated
+// udpTransport for background upgrade, alt-direct, and peer-relay probes.
+func (r *runner) newProbeRunner() *runner {
 	newSocket := r.udpTransport.newSocket
 	if newSocket == nil {
 		newSocket = r.cfg.newSocket
@@ -894,6 +875,8 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 		transport:       r.transport,
 		port:            r.port,
 		resumeMode:      r.resumeMode,
+		srflx:           r.srflx,
+		srflx6:          r.srflx6,
 		dialFn:          r.dialFn,
 		now:             r.now,
 		newTimer:        r.newTimer,
@@ -902,16 +885,42 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 		onStunGather:    r.onStunGather,
 		invalidateNAT64: r.invalidateNAT64,
 		udpTransport: udpTransport{
-			newSocket:     newSocket,
-			listenUDP:     listenUDP,
-			socketControl: socketControl,
-			hasPublicV6:   hasPublicV6,
-			hasLocalV6:    hasLocalV6,
+			newSocket:       newSocket,
+			listenUDP:       listenUDP,
+			socketControl:   socketControl,
+			hasPublicV6:     hasPublicV6,
+			hasLocalV6:      hasLocalV6,
+			forbidLocalAddr: r.currentDirectPipe().currentLocalAddr(),
 		},
 	}
 	pr.no0RTT.Store(r.no0RTT.Load())
 	pr.noHairpin.Store(r.noHairpin.Load())
+	return pr
+}
 
+// probeUpgradeOpts runs one background upgrade race over a freshly bound
+// self-contained *udpBundle without touching r.udpTransport.
+//
+// The probe socket's non-QUIC reader is rooted on the session ctx (not the
+// ephemeral probe pctx) so a winning direct or peer-relay QUIC connection stays
+// alive after probeUpgradeOpts returns. On a QUIC win, the bundle is attached
+// directly to the winning *quicPipe (so SwapTransportIf transferring or
+// rejecting/closing w.rw owns the full bundle lifecycle); on failure or no
+// winner, the bundle is closed immediately.
+func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acceptDirect func(*winner) bool) (*winner, error) {
+	pctx, cleanup := r.beginUpgradeProbe(ctx)
+	defer cleanup()
+	if r.detachAt.Load() != 0 {
+		return nil, context.Canceled
+	}
+	r.raceMu.Lock()
+	defer r.raceMu.Unlock()
+	tier := r.currentTier()
+	if pctx.Err() != nil || r.detachAt.Load() != 0 || tier == pathDirect {
+		return nil, context.Canceled
+	}
+
+	pr := r.newProbeRunner()
 	if err := pr.initUDP(r.sessionCtx(ctx), &pr.waiter); err != nil {
 		if !errors.Is(err, errUDPShutdown) {
 			r.dbg("upgrade: probe UDP bind failed (%v)", err)
@@ -959,12 +968,7 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 		return nil, err
 	}
 
-	b := pr.detachBundle()
-	if qp, ok := w.rw.(*quicPipe); ok {
-		qp.ownBundle(b)
-	} else if b != nil {
-		b.close()
-	}
+	pr.attachOrCloseBundle(w)
 	return w, nil
 }
 
@@ -1041,18 +1045,22 @@ func (r *runner) probePeerRelayOnly(ctx context.Context) (*winner, error) {
 	if pctx.Err() != nil || r.detachAt.Load() != 0 || r.currentTier() != pathDirect || r.currentRouteKind() != "direct-wan" {
 		return nil, context.Canceled
 	}
-	r.token = newToken()
-	r.earlyW = nil
-	r.curRun.Store(nil)
-	defer r.clearPendingPunch()
+	pr := r.newProbeRunner()
+	if err := pr.initUDP(r.sessionCtx(ctx), &pr.waiter); err != nil {
+		return nil, err
+	}
+	pr.token = newToken()
+	defer pr.clearPendingPunch()
 	lctx, lcancel := context.WithTimeout(pctx, r.upgradeWindow())
-	p, err := r.learnNoEarly(lctx)
+	p, err := pr.learnNoEarly(lctx)
 	lcancel()
 	if pctx.Err() != nil {
+		pr.shutdownUDP()
 		return nil, pctx.Err()
 	}
 	if err != nil {
 		if r.lastPeer.hostPub == nil {
+			pr.shutdownUDP()
 			return nil, err
 		}
 		p = r.lastPeer
@@ -1060,18 +1068,23 @@ func (r *runner) probePeerRelayOnly(ctx context.Context) (*winner, error) {
 		r.lastPeer = p
 	}
 	if p.hostPub != nil {
-		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
+		pr.tlsx = pinTLSDirect(p.hostPub, pr.token, pr.directFlags())
 	}
 	rctx, cancel := context.WithTimeout(pctx, r.upgradeWindow())
 	defer cancel()
-	w, _, err := r.runRace(rctx, p, raceOpts{
+	w, _, err := pr.runRace(rctx, p, raceOpts{
 		allowRelay:     false,
 		allowPeerRelay: true,
 		eagerPeerRelay: true,
 		peerRelayOnly:  true,
 		skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
 	})
-	return w, err
+	if err != nil || w == nil {
+		pr.shutdownUDP()
+		return nil, err
+	}
+	pr.attachOrCloseBundle(w)
+	return w, nil
 }
 
 func (r *runner) probeDirectHighRTTPeerRelay(ctx context.Context, cl *resume.Client, liveRTT time.Duration, liveLoss float64) bool {

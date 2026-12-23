@@ -601,7 +601,7 @@ func TestDirectTrackAbortedOrLANWinnerClosesCarryover(t *testing.T) {
 			dialReady := make(chan *quic.Conn, 1)
 			releaseDial := make(chan struct{})
 			r.dialFn = func(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config) (*quic.Conn, error) {
-				qcConn, err := r.tr.Dial(ctx, addr, tlsx, qc)
+				qcConn, err := r.quicTransport().Dial(ctx, addr, tlsx, qc)
 				if err != nil {
 					return nil, err
 				}

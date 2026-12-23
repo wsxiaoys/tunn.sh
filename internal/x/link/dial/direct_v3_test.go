@@ -43,12 +43,8 @@ func newProbeRunner(t *testing.T, d time.Duration) *runner {
 	t.Helper()
 	pc := newDelayPC(mustLoopback(t), d)
 	r := &runner{cfg: Config{Log: io.Discard}}
-	r.pc = pc
-	r.tr = &quic.Transport{Conn: pc}
-	t.Cleanup(func() {
-		_ = r.tr.Close()
-		_ = pc.Close()
-	})
+	r.installLocked(newTransportBundle(&quic.Transport{Conn: pc}, pc))
+	t.Cleanup(r.shutdownUDP)
 	return r
 }
 

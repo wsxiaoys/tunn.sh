@@ -71,13 +71,9 @@ func (r *runner) handleRoamEvent(ctx context.Context, cl *resume.Client, ev roam
 	} else {
 		r.dbg("resume: roam action source=%s newEpoch=%t", ev.source, dec.newEpoch)
 	}
-	if dec.rebindNeeded {
-		r.rebindNeeded.Store(true)
-	}
 	if dec.tryMigrate {
 		if !r.directMigrateReachable() {
 			r.dbg("resume: active migrate skipped (remote addr unreachable on current network)")
-			r.rebindNeeded.Store(true)
 		} else {
 			r.startActiveMigrate(ctx, dec.epoch)
 		}

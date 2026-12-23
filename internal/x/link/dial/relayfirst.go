@@ -65,6 +65,7 @@ type directTracker struct {
 	done      chan struct{}
 	carry     chan *winner
 	carrySent atomic.Bool
+	onDone    func()
 }
 
 func newDirectTracker(parent context.Context, timeout time.Duration, wantCarry bool) *directTracker {
@@ -86,6 +87,23 @@ func newDirectTracker(parent context.Context, timeout time.Duration, wantCarry b
 	return dt
 }
 
+// setOnDone registers a callback to run once all direct tracks finish (or
+// immediately if they have already finished). Called only when a relay or
+// peer-relay win hands carryover off to carryoverSwap.
+func (d *directTracker) setOnDone(fn func()) {
+	if fn == nil {
+		return
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		fn()
+		return
+	}
+	d.onDone = fn
+	d.mu.Unlock()
+}
+
 func (d *directTracker) tryAdd() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -97,14 +115,20 @@ func (d *directTracker) tryAdd() bool {
 }
 
 func (d *directTracker) finish() {
+	var onDone func()
 	d.mu.Lock()
 	d.active--
 	if d.active == 0 && !d.closed {
 		d.closed = true
+		onDone = d.onDone
+		d.onDone = nil
 		close(d.done)
 		close(d.carry)
 	}
 	d.mu.Unlock()
+	if onDone != nil {
+		onDone()
+	}
 }
 
 // relayFirstRace is the Relay-First variant of raceMode. After the LAN head
@@ -354,6 +378,9 @@ func (r *runner) deliverDirectWinner(ctx context.Context, first *winner, run *ra
 	if carrySent != nil && !carrySent.CompareAndSwap(false, true) {
 		_ = first.rw.Close()
 		return false
+	}
+	if qp, ok := first.rw.(*quicPipe); ok {
+		qp.ownBundle(r.retainBundle())
 	}
 	select {
 	case carry <- first:

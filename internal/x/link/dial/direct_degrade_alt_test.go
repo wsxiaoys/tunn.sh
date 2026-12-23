@@ -74,7 +74,7 @@ func TestDirectDegradeTriesAltDirectBeforeRelay(t *testing.T) {
 			dialed = append(dialed, ap)
 			dialMu.Unlock()
 		}
-		return r.tr.Dial(ctx, addr, tlsCfg, qc)
+		return r.quicTransport().Dial(ctx, addr, tlsCfg, qc)
 	}
 	r.resumeMode = true
 	r.setPathTier(pathDirect)
@@ -262,7 +262,7 @@ func TestDirectDegradeNoAltDirectCandidatesFastFallbackToRelay(t *testing.T) {
 	}, tr)
 	r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 		directDials.Add(1)
-		return r.tr.Dial(ctx, addr, tlsCfg, qc)
+		return r.quicTransport().Dial(ctx, addr, tlsCfg, qc)
 	}
 	r.resumeMode = true
 	r.setPathTier(pathDirect)
@@ -316,7 +316,7 @@ func TestRunRaceSkipDirectAddrSkipsPrflx(t *testing.T) {
 			dialed = append(dialed, ap)
 			dialMu.Unlock()
 		}
-		return r.tr.Dial(ctx, addr, tlsCfg, qc)
+		return r.quicTransport().Dial(ctx, addr, tlsCfg, qc)
 	}
 
 	// Pre-arm punch watcher and buffer two prflx punches: the skipped remote

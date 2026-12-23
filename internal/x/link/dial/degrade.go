@@ -835,9 +835,6 @@ func (r *runner) tryAltDirect(ctx context.Context, cl *resume.Client, info direc
 }
 
 func (r *runner) probeAltDirectGuarded(ctx context.Context, gen, roamEpoch uint64, skipAddr netip.AddrPort, acceptDirect func(*winner) bool) *winner {
-	if r.quicTransport() == nil && r.dialFn == nil {
-		return nil
-	}
 	pctx, cleanup := r.beginUpgradeProbe(ctx)
 	defer cleanup()
 	if r.detachAt.Load() != 0 {
@@ -849,10 +846,14 @@ func (r *runner) probeAltDirectGuarded(ctx context.Context, gen, roamEpoch uint6
 		return nil
 	}
 
-	r.token = newToken()
-	r.earlyW = nil
-	r.curRun.Store(nil)
-	defer r.clearPendingPunch()
+	pr := r.newProbeRunner()
+	if err := pr.initUDP(r.sessionCtx(ctx), &pr.waiter); err != nil {
+		if r.dialFn == nil {
+			return nil
+		}
+	}
+	pr.token = newToken()
+	defer pr.clearPendingPunch()
 
 	var (
 		p   peer
@@ -860,18 +861,21 @@ func (r *runner) probeAltDirectGuarded(ctx context.Context, gen, roamEpoch uint6
 	)
 	if r.cfg.learnPeer == nil && r.transport == nil {
 		if len(r.lastPeer.cands) == 0 {
+			pr.shutdownUDP()
 			return nil
 		}
 		p = r.lastPeer
 	} else {
 		lctx, lcancel := context.WithTimeout(pctx, r.upgradeWindow())
-		p, err = r.learnNoEarly(lctx)
+		p, err = pr.learnNoEarly(lctx)
 		lcancel()
 		if pctx.Err() != nil || r.directDegradeStale(gen, roamEpoch) {
+			pr.shutdownUDP()
 			return nil
 		}
 		if err != nil {
 			if len(r.lastPeer.cands) == 0 {
+				pr.shutdownUDP()
 				return nil
 			}
 			p = r.lastPeer
@@ -881,22 +885,25 @@ func (r *runner) probeAltDirectGuarded(ctx context.Context, gen, roamEpoch uint6
 	}
 
 	if len(filterSkipDirectAddr(p.cands, skipAddr)) == 0 {
+		pr.shutdownUDP()
 		return nil
 	}
 	if p.hostPub != nil {
-		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
+		pr.tlsx = pinTLSDirect(p.hostPub, pr.token, pr.directFlags())
 	}
 	rctx, cancel := context.WithTimeout(pctx, r.upgradeWindow())
 	defer cancel()
-	w, _, err := r.runRace(rctx, p, raceOpts{
+	w, _, err := pr.runRace(rctx, p, raceOpts{
 		allowRelay:     false,
 		allowPeerRelay: false,
 		acceptDirect:   acceptDirect,
 		skipDirectAddr: skipAddr,
 	})
 	if err != nil || w == nil {
+		pr.shutdownUDP()
 		return nil
 	}
+	pr.attachOrCloseBundle(w)
 	return w
 }
 
@@ -956,7 +963,7 @@ func (r *runner) probeDowngrade(ctx context.Context, cl *resume.Client, info dir
 	if ctx.Err() != nil || r.currentTier() != pathDirect || !cl.Connected() || r.directDegradeStale(info.healthGen, info.roamEpoch) {
 		return false
 	}
-	if r.peerRelayEnabled() {
+	if !r.cfg.DisablePeerRelay {
 		if r.trySwapDowngrade(ctx, cl, r.probeDowngradePeerRelayGuarded(ctx, info.healthGen, info.roamEpoch, true), info) {
 			return true
 		}
@@ -1050,21 +1057,28 @@ func (r *runner) probeDowngradePeerRelayGuarded(ctx context.Context, gen, roamEp
 		return nil
 	}
 
+	pr := r.newProbeRunner()
+	if err := pr.initUDP(r.sessionCtx(ctx), &pr.waiter); err != nil {
+		if r.dialFn == nil {
+			return nil
+		}
+	}
+
 	pctx, cancel := context.WithTimeout(ctx, r.upgradeWindow())
 	defer cancel()
 
-	run := r.newRace()
+	run := pr.newRace()
 	run.allowRelay = true
 	run.skipPeerRelays = r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow())
 	cnt := newCounter()
 	ch := make(chan *winner, 4)
 	prCh := make(chan peerRelayResp, 1)
-	go r.signalPeerRelay(pctx, prCh, r.callerCandidates(r.srflx, r.srflx6), run.excludedPeerRelays())
+	go pr.signalPeerRelay(pctx, prCh, pr.callerCandidates(pr.srflx, pr.srflx6), run.excludedPeerRelays())
 
-	offers, _, ok := r.resolvePeerRelay(pctx, prCh, nil, run)
+	offers, _, ok := pr.resolvePeerRelay(pctx, prCh, nil, run)
 	var w *winner
 	if ok {
-		r.dialPeerRelays(pctx, offers, ch, cnt, run)
+		pr.dialPeerRelays(pctx, offers, ch, cnt, run)
 		cnt.relayStarted()
 		// Give dialing the remaining upgradeWindow budget (pctx) rather than
 		// capping to the cold-start peerRelayWindow, while still exiting early
@@ -1072,6 +1086,11 @@ func (r *runner) probeDowngradePeerRelayGuarded(ctx context.Context, gen, roamEp
 		w = waitRaceWinner(pctx, ch, nil, cnt.done)
 	}
 	run.abortLosers(w)
+	if w == nil {
+		pr.shutdownUDP()
+		return nil
+	}
+	pr.attachOrCloseBundle(w)
 	return w
 }
 

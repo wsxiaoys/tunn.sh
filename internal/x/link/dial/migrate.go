@@ -174,23 +174,13 @@ func (r *runner) cancelActiveMigrate() {
 	}
 }
 
-func (r *runner) currentLocalAddr(qconn *quic.Conn) string {
-	if qconn != nil && qconn.LocalAddr() != nil {
-		return qconn.LocalAddr().String()
-	}
-	if pc := r.packetConn(); pc != nil && pc.LocalAddr() != nil {
-		return pc.LocalAddr().String()
-	}
-	return ""
-}
-
 // startActiveMigrate performs fast synchronous eligibility, raceMu.TryLock,
-// socket bind, and qconn.AddPath setup, then runs path.Probe + path.Switch +
-// promoteUDP in a preemptible background goroutine so handleRoamEvent never
-// stalls behind ActiveMigrateTimeout.
+// socket bind, and qconn.AddPath setup, then runs path.Probe + path.Switch in
+// a preemptible background goroutine so handleRoamEvent never stalls behind
+// ActiveMigrateTimeout. Migrated or retired probe transports are attached
+// directly to the live *quicPipe via ownBundle.
 func (r *runner) startActiveMigrate(ctx context.Context, epoch uint64) {
 	failSync := func() {
-		r.rebindNeeded.Store(true)
 		if r.cfg.onActiveMigrate != nil {
 			r.cfg.onActiveMigrate(false)
 		}
@@ -216,15 +206,6 @@ func (r *runner) startActiveMigrate(ctx context.Context, epoch uint64) {
 		failSync()
 	}
 
-	r.udpMu.RLock()
-	retiredCount := len(r.retired)
-	r.udpMu.RUnlock()
-	if retiredCount >= maxRetiredUDP {
-		r.dbg("resume: active migrate skipped (retired=%d >= %d)", retiredCount, maxRetiredUDP)
-		failLocked()
-		return
-	}
-
 	// Re-check under raceMu in case redial or an upgrade just changed the path.
 	if r.currentTier() != pathDirect {
 		failLocked()
@@ -236,8 +217,13 @@ func (r *runner) startActiveMigrate(ctx context.Context, epoch uint64) {
 		failLocked()
 		return
 	}
+	if n := qp.bundleCount(); n >= 1+maxRetiredUDP {
+		r.dbg("resume: active migrate skipped (bundles=%d >= %d)", n, 1+maxRetiredUDP)
+		failLocked()
+		return
+	}
 
-	curAddr := r.currentLocalAddr(qconn)
+	curAddr := qp.currentLocalAddr()
 	prep, status, err := prepareQUICPath(qconn, curAddr, r.bind)
 	if status != quicMigrateSuccess {
 		switch status {
@@ -286,7 +272,7 @@ func (r *runner) startActiveMigrate(ctx context.Context, epoch uint64) {
 			withTimeout: r.withClockTimeout,
 			now:         r.clockNow,
 			retire: func(tr *quic.Transport, pc net.PacketConn) {
-				r.retireUDP(qconn, tr, nil, nil, pc)
+				qp.ownBundle(newTransportBundle(tr, pc))
 			},
 			beforeSwitch: func() bool {
 				if mctx.Err() != nil && ctx.Err() == nil {
@@ -308,7 +294,6 @@ func (r *runner) startActiveMigrate(ctx context.Context, epoch uint64) {
 			}
 			r.dbg("resume: active migrate probe failed: %v", res.err)
 			r.pathCtrl.recordMigrateResult(epoch, false, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
-			r.rebindNeeded.Store(true)
 			return
 		case quicMigrateAborted:
 			return
@@ -319,17 +304,18 @@ func (r *runner) startActiveMigrate(ctx context.Context, epoch uint64) {
 			}
 			r.dbg("resume: active migrate switch failed: %v", res.err)
 			r.pathCtrl.recordMigrateResult(epoch, false, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
-			r.rebindNeeded.Store(true)
 			return
 		}
 
-		if !r.promoteUDP(ctx, qconn, res.newPC, res.newTR, &r.waiter) {
+		if !qp.ownBundle(newTransportBundle(res.newTR, res.newPC)) {
 			r.pathCtrl.recordMigrateResult(epoch, false, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
-			r.rebindNeeded.Store(true)
 			return
 		}
+		if res.newPC != nil && res.newPC.LocalAddr() != nil {
+			qp.setLocalAddr(res.newPC.LocalAddr().String())
+		}
 		if r.currentTier() != pathDirect || r.currentDirectPipe().activeConn() != qconn {
-			r.dbg("resume: active migrate superseded after promote")
+			r.dbg("resume: active migrate superseded after switch")
 			return
 		}
 		r.resetDirectHealth(qconn, res.probeRTT, false)
@@ -380,14 +366,6 @@ func (r *runner) tryActiveMigrateGateEpoch(ctx context.Context, epoch uint64, is
 	}
 	defer r.raceMu.Unlock()
 
-	r.udpMu.RLock()
-	retiredCount := len(r.retired)
-	r.udpMu.RUnlock()
-	if retiredCount >= maxRetiredUDP {
-		r.dbg("resume: active migrate skipped (retired=%d >= %d)", retiredCount, maxRetiredUDP)
-		return 0, false, false
-	}
-
 	// Re-check under raceMu in case redial or an upgrade just changed the path.
 	if r.currentTier() != pathDirect {
 		return 0, false, false
@@ -397,16 +375,20 @@ func (r *runner) tryActiveMigrateGateEpoch(ctx context.Context, epoch uint64, is
 	if !quicConnReadyForMigrate(qconn) {
 		return 0, false, false
 	}
+	if n := qp.bundleCount(); n >= 1+maxRetiredUDP {
+		r.dbg("resume: active migrate skipped (bundles=%d >= %d)", n, 1+maxRetiredUDP)
+		return 0, false, false
+	}
 
 	res := probeAndSwitchQUICPath(ctx, qconn, quicMigrateOpts{
 		bind:             r.bind,
-		currentLocalAddr: r.currentLocalAddr(qconn),
+		currentLocalAddr: qp.currentLocalAddr(),
 		timeout:          r.activeMigrateTimeout(qconn),
 		withTimeout:      r.withClockTimeout,
 		now:              r.clockNow,
 		gate:             gate,
 		retire: func(tr *quic.Transport, pc net.PacketConn) {
-			r.retireUDP(qconn, tr, nil, nil, pc)
+			qp.ownBundle(newTransportBundle(tr, pc))
 		},
 	})
 	if res.status != quicMigrateSuccess {
@@ -430,12 +412,14 @@ func (r *runner) tryActiveMigrateGateEpoch(ctx context.Context, epoch uint64, is
 		return 0, false, false
 	}
 
-	r.resetDirectHealth(qconn, res.probeRTT, false)
-
-	if !r.promoteUDP(ctx, qconn, res.newPC, res.newTR, &r.waiter) {
+	if !qp.ownBundle(newTransportBundle(res.newTR, res.newPC)) {
 		r.pathCtrl.recordMigrateResult(epoch, isPortHop, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
 		return 0, false, false
 	}
+	if res.newPC != nil && res.newPC.LocalAddr() != nil {
+		qp.setLocalAddr(res.newPC.LocalAddr().String())
+	}
+	r.resetDirectHealth(qconn, res.probeRTT, false)
 	if !isPortHop {
 		r.portHops.Store(0)
 	}

@@ -921,10 +921,6 @@ func TestRedialRebindsUDPAndRetiresStaleRelayPool(t *testing.T) {
 	if sockCount.Load() != 1 {
 		t.Fatalf("initial sockCount = %d, want 1", sockCount.Load())
 	}
-	// Confirm rebindNeeded is false (no Probe / netmon signal fired).
-	if r.rebindNeeded.Load() {
-		t.Fatal("rebindNeeded unexpectedly true before redial")
-	}
 
 	beforeRedial := time.Now()
 	conn, err := r.redial(ctx)
@@ -1233,11 +1229,10 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 			call2 := newGatedCall(nil, errors.New("target offline"))
 			tr := newGatedRelayTransport([]*gatedRelayCall{call1, call2})
 			r := &runner{
-				cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
-				transport: tr,
-				pc:        pc,
-				tr:        trQUIC,
-				tlsx:      &tls.Config{},
+				cfg:          Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
+				transport:    tr,
+				udpTransport: udpTransport{bundle: newTransportBundle(trQUIC, pc)},
+				tlsx:         &tls.Config{},
 				dialFn: func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error) {
 					close(probeEntered)
 					<-probeRelease
@@ -1894,9 +1889,6 @@ func TestRedialFailFastOnRelayTimeoutOrRefusal(t *testing.T) {
 			}
 			if got := learnCalls.Load(); got != 0 {
 				t.Fatalf("learnCalls = %d, want 0 (should not fall through to learn)", got)
-			}
-			if !r.rebindNeeded.Load() {
-				t.Fatal("expected rebindNeeded to be set on fail-fast error")
 			}
 			if !strings.Contains(logBuf.String(), "resume: fast redial relay failed") {
 				t.Fatalf("expected debug log to contain fast redial failure, got:\n%s", logBuf.String())
