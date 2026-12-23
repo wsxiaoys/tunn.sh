@@ -48,38 +48,6 @@ func (s *Server) refusedAtDoor(sess ssh.Session) (res store.LookupResult, ok, re
 	return res, ok, false
 }
 
-// appCommands are the commands a paired app (the pairing link's client) may
-// run: the client discovery, dial, and push registration surface, plus help.
-// A paired app is access-only: it cannot open the room TUI or administer the
-// room, and the node and onboarding commands (connect, download, install,
-// sync) are refused. The read-only `skills@` SFTP/SCP surface is allowed, and
-// `ssh -J` to a node is handleDirectTCPIP's. An ssh device (a key added from
-// the TUI, kind "ssh") is not limited here: it is the room owner's key,
-// manages the room, and may also be a node.
-var appCommands = map[string]bool{
-	"info": true, "signal": true, "diag": true, "push": true,
-	"help": true, "--help": true, "-h": true,
-}
-
-// refusedApp refuses a paired app's session that is not one of appCommands
-// (including empty args, i.e. opening the room TUI), with exit code 1.
-func refusedApp(sess ssh.Session, res store.LookupResult, args []string) bool {
-	if len(args) > 0 && appCommands[args[0]] {
-		return false
-	}
-	nl := "\n"
-	if _, _, isPty := sess.Pty(); isPty {
-		nl = "\r\n"
-	}
-	if len(args) == 0 {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s) and is access-only; it cannot open the room TUI or administer the room (use an ssh device key instead)%s", res.Name(), nl)
-	} else {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s); it may not run %q (an app is access-only: it may run info, signal, diag, push, and ssh -J to a node)%s", res.Name(), args[0], nl)
-	}
-	_ = sess.Exit(1)
-	return true
-}
-
 func (s *Server) handleSession(sess ssh.Session) {
 	res, ok, refused := s.refusedAtDoor(sess)
 	if refused {
@@ -94,9 +62,6 @@ func (s *Server) handleSession(sess ssh.Session) {
 		return
 	}
 	args := sess.Command()
-	if ok && res.IsApp() && refusedApp(sess, res, args) {
-		return
-	}
 	if len(args) == 0 {
 		s.shellWithLookup(sess, res, ok)
 		return
@@ -172,18 +137,13 @@ func (s *Server) shellWithLookup(sess ssh.Session, res store.LookupResult, ok bo
 		d := room.Devices[0]
 		res = store.LookupResult{Room: room, Device: &d}
 	}
-	if !res.IsDevice() || res.Device.Kind != store.KindSSH {
+	if !res.IsDevice() {
 		nl := "\n"
 		if isPty {
 			nl = "\r\n"
 		}
-		if res.IsApp() {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s) and is access-only; it cannot open the room TUI or administer the room (use an ssh device key instead)%s",
-				res.Name(), nl)
-		} else {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not a device; only a device key manages the room. Try: %s connect | sh  or  %s info%s",
-				res.Name(), s.Public.SSH(), s.Public.SSH(), nl)
-		}
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not a device; only a device key manages the room. Try: %s connect | sh  or  %s info%s",
+			res.Name(), s.Public.SSH(), s.Public.SSH(), nl)
 		_ = sess.Exit(1)
 		return
 	}

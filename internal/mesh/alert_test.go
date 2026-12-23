@@ -96,32 +96,32 @@ func TestAlertFanOut(t *testing.T) {
 	m.Push = push.NewSender(router, reg, push.SenderOptions{Workers: 1, QueueSize: 16})
 	t.Cleanup(m.Push.Close)
 
-	// Add a node, paired apps (2 iOS, 1 Android, 1 unaddressed, 1 live-only with empty token), and an SSH device.
+	// Add a node and devices (2 iOS, 1 Android, 1 unaddressed, 1 live-only with empty token, 1 explicit AddDevice).
 	nodeKey := newKey(t)
 	if _, err := m.AddNode(f.room, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	app1, err := m.Store.AddDevice(f.room, newKey(t), "iphone-1", store.KindApp)
+	app1, err := m.Store.EnrollDevice(f.room, newKey(t), "iphone-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	app2, err := m.Store.AddDevice(f.room, newKey(t), "iphone-2", store.KindApp)
+	app2, err := m.Store.EnrollDevice(f.room, newKey(t), "iphone-2")
 	if err != nil {
 		t.Fatal(err)
 	}
-	androidApp, err := m.Store.AddDevice(f.room, newKey(t), "pixel-9", store.KindApp)
+	androidApp, err := m.Store.EnrollDevice(f.room, newKey(t), "pixel-9")
 	if err != nil {
 		t.Fatal(err)
 	}
-	liveOnlyApp, err := m.Store.AddDevice(f.room, newKey(t), "iphone-live-only", store.KindApp)
+	liveOnlyApp, err := m.Store.EnrollDevice(f.room, newKey(t), "iphone-live-only")
 	if err != nil {
 		t.Fatal(err)
 	}
-	appUnauth, err := m.Store.AddDevice(f.room, newKey(t), "iphone-unauth", store.KindApp)
+	appUnauth, err := m.Store.EnrollDevice(f.room, newKey(t), "iphone-unauth")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sshDev, err := m.AddDevice(f.room, newKey(t), "laptop", store.KindSSH)
+	plainDev, err := m.AddDevice(f.room, newKey(t), "laptop")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestAlertFanOut(t *testing.T) {
 		{FP: androidApp.Fingerprint(), RoomID: f.room, Platform: "android", Env: "prod", Token: fcmTok},
 		{FP: liveOnlyApp.Fingerprint(), RoomID: f.room, Platform: "ios", Env: "prod", Token: "", LiveEnabled: true, LiveStartToken: "aabbccdd"},
 		{FP: appUnauth.Fingerprint(), RoomID: f.room, Platform: "ios", Env: "prod", Token: "cccc3333"},
-		{FP: sshDev.Fingerprint(), RoomID: f.room, Platform: "ios", Env: "prod", Token: "dddd4444"},
+		{FP: plainDev.Fingerprint(), RoomID: f.room, Platform: "ios", Env: "prod", Token: "dddd4444"},
 	} {
 		ep.UpdatedAt = time.Now().UTC()
 		if err := reg.PutPushEndpoint(ep); err != nil {
@@ -161,7 +161,7 @@ func TestAlertFanOut(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Valid alert addressed to app1, app2, androidApp, liveOnlyApp (empty token), and sshDev (not appUnauth).
+	// Valid alert addressed to app1, app2, androidApp, liveOnlyApp (empty token), and plainDev (not appUnauth).
 	env := &proto.AlertEnvelope{
 		ID:  "alert-42",
 		CT:  "Y2lwaGVydGV4dA==",
@@ -171,7 +171,7 @@ func TestAlertFanOut(t *testing.T) {
 			app2.Fingerprint():        "dek-app2",
 			androidApp.Fingerprint():  "dek-android",
 			liveOnlyApp.Fingerprint(): "dek-live-only",
-			sshDev.Fingerprint():      "dek-ssh",
+			plainDev.Fingerprint():    "dek-plain",
 		},
 	}
 	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAlert, Alert: env}); err != nil {
@@ -179,12 +179,12 @@ func TestAlertFanOut(t *testing.T) {
 	}
 
 	iosGot := map[string]recordedPush{}
-	for range 2 {
+	for range 3 {
 		select {
 		case rec := <-iosProv.ch:
 			iosGot[rec.ep.FP] = rec
 		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out waiting for 2 iOS fan-out pushes; got %d", len(iosGot))
+			t.Fatalf("timed out waiting for 3 iOS fan-out pushes; got %d", len(iosGot))
 		}
 	}
 	var andRec recordedPush
@@ -194,7 +194,7 @@ func TestAlertFanOut(t *testing.T) {
 		t.Fatal("timed out waiting for Android fan-out push")
 	}
 
-	// Ensure no extra pushes arrive (oversized, appUnauth, liveOnlyApp, sshDev must be skipped).
+	// Ensure no extra pushes arrive (oversized, appUnauth, liveOnlyApp must be skipped).
 	fenceAlertPush(t, m, fn, iosProv)
 	select {
 	case extra := <-iosProv.ch:
@@ -202,6 +202,15 @@ func TestAlertFanOut(t *testing.T) {
 	case extra := <-androidProv.ch:
 		t.Fatalf("unexpected extra Android push: %+v", extra)
 	default:
+	}
+
+	// Verify plainDev delivery (plain AddDevice receives push fan-out when registered).
+	rPlain, ok := iosGot[plainDev.Fingerprint()]
+	if !ok {
+		t.Fatalf("missing push for plainDev (%s)", plainDev.Fingerprint())
+	}
+	if rPlain.ep.Token != "dddd4444" || len(rPlain.env.Keys) != 1 || rPlain.env.Keys[plainDev.Fingerprint()] != "dek-plain" {
+		t.Fatalf("plainDev push = %+v", rPlain)
 	}
 
 	// Verify app1 delivery: trimmed to only app1's DEK, node metadata populated.
@@ -323,36 +332,36 @@ func TestAlertDismissFanOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	app1, err := m.Store.AddDevice(f.room, newKey(t), "iphone-1", store.KindApp)
+	app1, err := m.Store.EnrollDevice(f.room, newKey(t), "iphone-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	app2, err := m.Store.AddDevice(f.room, newKey(t), "iphone-2", store.KindApp)
+	app2, err := m.Store.EnrollDevice(f.room, newKey(t), "iphone-2")
 	if err != nil {
 		t.Fatal(err)
 	}
-	androidApp, err := m.Store.AddDevice(f.room, newKey(t), "pixel-9", store.KindApp)
+	androidApp, err := m.Store.EnrollDevice(f.room, newKey(t), "pixel-9")
 	if err != nil {
 		t.Fatal(err)
 	}
-	liveOnlyApp, err := m.Store.AddDevice(f.room, newKey(t), "iphone-live-only", store.KindApp)
+	liveOnlyApp, err := m.Store.EnrollDevice(f.room, newKey(t), "iphone-live-only")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Unregistered app (KindApp without a push endpoint) must be skipped.
-	if _, err := m.Store.AddDevice(f.room, newKey(t), "iphone-unreg", store.KindApp); err != nil {
+	// Unregistered device (without a push endpoint) must be skipped.
+	if _, err := m.Store.EnrollDevice(f.room, newKey(t), "iphone-unreg"); err != nil {
 		t.Fatal(err)
 	}
-	// Another room's app with a registered push endpoint must not receive this room's dismiss.
+	// Another room's device with a registered push endpoint must not receive this room's dismiss.
 	otherRoom, err := m.Store.CreateRoom(newKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherRoomApp, err := m.Store.AddDevice(otherRoom.ID, newKey(t), "iphone-other-room", store.KindApp)
+	otherRoomApp, err := m.Store.EnrollDevice(otherRoom.ID, newKey(t), "iphone-other-room")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sshDev, err := m.AddDevice(f.room, newKey(t), "laptop", store.KindSSH)
+	plainDev, err := m.AddDevice(f.room, newKey(t), "laptop")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,7 +373,7 @@ func TestAlertDismissFanOut(t *testing.T) {
 		{FP: androidApp.Fingerprint(), RoomID: f.room, Platform: "android", Env: "prod", Token: fcmTok},
 		{FP: liveOnlyApp.Fingerprint(), RoomID: f.room, Platform: "ios", Env: "prod", Token: "", LiveEnabled: true, LiveStartToken: "aabbccdd"},
 		{FP: otherRoomApp.Fingerprint(), RoomID: otherRoom.ID, Platform: "ios", Env: "prod", Token: "cccc3333"},
-		{FP: sshDev.Fingerprint(), RoomID: f.room, Platform: "ios", Env: "prod", Token: "dddd4444"},
+		{FP: plainDev.Fingerprint(), RoomID: f.room, Platform: "ios", Env: "prod", Token: "dddd4444"},
 		{FP: nodeMem.Fingerprint(), RoomID: f.room, Platform: "ios", Env: "prod", Token: "eeee5555"},
 		{FP: peerNodeMem.Fingerprint(), RoomID: f.room, Platform: "ios", Env: "prod", Token: "ffff6666"},
 	} {
@@ -397,7 +406,7 @@ func TestAlertDismissFanOut(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Valid dismiss must reach only authorized KindApp members with non-empty device tokens (app1, app2, androidApp).
+	// Valid dismiss must reach only authorized devices with non-empty device tokens (app1, app2, plainDev, androidApp).
 	if err := fn.ctrl.Send(proto.Msg{
 		Type:    proto.TypeAlertDismiss,
 		Dismiss: &proto.AlertDismiss{ID: "alert-42", Sig: "c2ln"},
@@ -406,12 +415,12 @@ func TestAlertDismissFanOut(t *testing.T) {
 	}
 
 	iosGot := map[string]recordedDismiss{}
-	for range 2 {
+	for range 3 {
 		select {
 		case rec := <-iosProv.dismissCh:
 			iosGot[rec.ep.FP] = rec
 		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out waiting for 2 iOS fan-out dismisses; got %d", len(iosGot))
+			t.Fatalf("timed out waiting for 3 iOS fan-out dismisses; got %d", len(iosGot))
 		}
 	}
 	var andRec recordedDismiss
@@ -445,6 +454,14 @@ func TestAlertDismissFanOut(t *testing.T) {
 	}
 	if r2.ep.Token != "bbbb2222" || r2.ep.Env != "sandbox" || r2.dismiss.ID != "alert-42" {
 		t.Fatalf("app2 dismiss = %+v", r2)
+	}
+
+	rPlain, ok := iosGot[plainDev.Fingerprint()]
+	if !ok {
+		t.Fatalf("missing dismiss for plainDev (%s)", plainDev.Fingerprint())
+	}
+	if rPlain.ep.Token != "dddd4444" || rPlain.dismiss.ID != "alert-42" {
+		t.Fatalf("plainDev dismiss = %+v", rPlain)
 	}
 
 	if andRec.ep.FP != androidApp.Fingerprint() || andRec.ep.Platform != "android" || andRec.ep.Token != fcmTok ||

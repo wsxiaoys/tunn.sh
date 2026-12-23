@@ -46,7 +46,7 @@ func lookup(r store.Room, key string) (entry, bool) {
 	}
 	var e entry
 	if hasDev {
-		e = entry{Name: d.Name, Key: d.Key, Kind: d.Kind, Added: d.Added}
+		e = entry{Name: d.Name, Key: d.Key, Kind: d.Label(), Added: d.Added}
 	}
 	if hasNode {
 		if !hasDev {
@@ -72,20 +72,19 @@ func (m Model) nodes() []entry {
 			Added:      n.Added,
 		}
 		if d, ok := m.room.DeviceByKey(n.Key); ok {
-			e.Kind = d.Kind
+			e.Kind = d.Label()
 		}
 		out = append(out, e)
 	}
 	return out
 }
 
-// devices lists the room's devices (yours first): ssh keys (which manage the
-// room) and paired apps (access-only).
+// devices lists the room's devices (yours first).
 
 func (m Model) devices() []entry {
 	out := make([]entry, 0, len(m.room.Devices))
 	for _, d := range m.room.Devices {
-		e := entry{Name: d.Name, Key: d.Key, Kind: d.Kind, Added: d.Added}
+		e := entry{Name: d.Name, Key: d.Key, Kind: d.Label(), Added: d.Added}
 		if n, ok := m.room.NodeByKey(d.Key); ok {
 			e.Node, e.Note, e.Restricted = true, n.Note, n.Restricted
 			e.Wakeable = m.wakeable != nil && m.wakeable(n)

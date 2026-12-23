@@ -82,7 +82,7 @@ func (m Model) formView(W int) string {
 		lines = append(lines,
 			t.Muted.Render("Then on that node: ")+t.Accent.UnsetBold().Render(m.connectCmd()))
 	default:
-		lines = append(lines, t.Muted.Render("Authorizes an ssh device: it opens this TUI and can reach every node."))
+		lines = append(lines, t.Muted.Render("Authorizes a device: it opens this TUI, manages this room, and can reach every node."))
 	}
 	return strings.Join(lines, "\n")
 }

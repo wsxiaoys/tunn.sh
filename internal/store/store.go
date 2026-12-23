@@ -1,13 +1,11 @@
 // Package store persists rooms and their authorized public keys.
 //
 // Invariants: one public key belongs to at most one room. Within a room a key
-// is an ssh device (kind "ssh", a key added from the TUI), which manages the
-// room and reaches every node; a paired app (kind "app", the pairing link's
-// client), which is access-only and reaches every node; or a node (a machine
-// running `connect`), which reaches every other node in the room. An ssh
-// device may also be a node. Entry names are unique within a room (across
-// devices and nodes, except when the same key is both) and are the nodes'
-// addresses (`ssh -J tunn.sh <name>`).
+// is a device (which manages the room and reaches every node), a node (a
+// machine running `connect`, which reaches every other node in the room), or
+// both. Entry names are unique within a room (across devices and nodes, except
+// when the same key is both) and are the nodes' addresses
+// (`ssh -J tunn.sh <name>`).
 package store
 
 import (
@@ -45,25 +43,14 @@ var (
 	ErrUnavailable = errors.New("the room directory is unavailable; try again shortly")
 )
 
-// Device kinds: Kind names the device a key is. KindSSH is a key added from
-// the TUI; KindApp is a paired app (the pairing link's client: the mobile
-// app).
-const (
-	KindSSH = "ssh"
-	KindApp = "app"
-)
-
 // MaxNote is the longest node note, in runes.
 const MaxNote = 240
 
-// Device is one authorized device key in a room: KindSSH is a key added from
-// the TUI (it manages the room and reaches every node); KindApp is a paired
-// app (the pairing link's client), which is access-only and reaches every
-// node through the front door.
+// Device is one authorized device key in a room: it manages the room and
+// reaches every node.
 type Device struct {
 	Name  string    `json:"name"`
-	Key   string    `json:"key"`  // authorized_keys format, no comment
-	Kind  string    `json:"kind"` // KindSSH or KindApp
+	Key   string    `json:"key"` // authorized_keys format, no comment
 	Added time.Time `json:"added"`
 }
 
@@ -78,8 +65,8 @@ type Node struct {
 	Added      time.Time `json:"added"`
 }
 
-// Label describes the entry for display: "ssh", "app" (device) or "node".
-func (d Device) Label() string { return d.Kind }
+// Label describes the entry for display: "device".
+func (d Device) Label() string { return "device" }
 
 // Label describes the entry for display: "node".
 func (n Node) Label() string { return "node" }
@@ -180,7 +167,7 @@ func (r Room) HasKey(key string) bool {
 	return isNode
 }
 
-// DeviceKeys returns the keys of the room's devices (ssh and app).
+// DeviceKeys returns the keys of the room's devices.
 func (r Room) DeviceKeys() []string {
 	var out []string
 	for _, d := range r.Devices {
@@ -238,9 +225,6 @@ func (l LookupResult) IsDevice() bool { return l.Device != nil }
 // IsNode reports whether the key is a node of the room.
 func (l LookupResult) IsNode() bool { return l.Node != nil }
 
-// IsApp reports whether the key is a paired app device of the room.
-func (l LookupResult) IsApp() bool { return l.Device != nil && l.Device.Kind == KindApp }
-
 func lookupInRoom(r Room, key string) (LookupResult, bool) {
 	res := LookupResult{Room: r}
 	if d, ok := r.DeviceByKey(key); ok {
@@ -265,8 +249,9 @@ type Store interface {
 	Room(id string) (Room, bool, error)
 	CreateRoom(keyLine string) (Room, error)
 
-	// Device ops: keys that reach the room (ssh device or paired app).
-	AddDevice(roomID, keyLine, name, kind string) (Device, error)
+	// Device ops: keys that manage and reach the room.
+	AddDevice(roomID, keyLine, name string) (Device, error)
+	EnrollDevice(roomID, keyLine, label string) (Device, error)
 	RenameDevice(roomID, name, newName string) (Device, error)
 	RemoveDevice(roomID, name string) (Device, error)
 
@@ -402,12 +387,6 @@ func Open(dir string) (Store, error) {
 		}
 		devices := r.Devices[:0]
 		for _, d := range r.Devices {
-			if d.Kind != KindSSH && d.Kind != KindApp {
-				s.warnings = append(s.warnings, fmt.Sprintf(
-					"%s: skipping device %q: unknown kind %q",
-					filepath.Base(path), d.Name, d.Kind))
-				continue
-			}
 			k, err := NormalizeKey(d.Key)
 			if err != nil {
 				return nil, fmt.Errorf("room %s device %s: %w", r.ID, d.Name, err)
@@ -438,14 +417,7 @@ func Open(dir string) (Store, error) {
 		sortNodes(nodes)
 		r.Nodes = nodes
 
-		hasSSH := false
-		for _, d := range r.Devices {
-			if d.Kind == KindSSH {
-				hasSSH = true
-				break
-			}
-		}
-		if !hasSSH {
+		if len(r.Devices) == 0 {
 			s.warnings = append(s.warnings, fmt.Sprintf(
 				"%s: room has no device; nobody can manage it (delete the file to free its keys)", filepath.Base(path)))
 		}
@@ -585,14 +557,27 @@ func (s *Local) CreateRoom(keyLine string) (Room, error) {
 	return r.clone(), nil
 }
 
-// AddDevice authorizes a device key (KindSSH or KindApp) in room.
-func (s *Local) AddDevice(roomID, keyLine, name, kind string) (Device, error) {
-	in, err := prepareAddDevice(keyLine, name, kind)
+// AddDevice authorizes a device key in room.
+func (s *Local) AddDevice(roomID, keyLine, name string) (Device, error) {
+	in, err := prepareAddDevice(keyLine, name)
 	if err != nil {
 		return Device{}, err
 	}
 	return mutateLocal(s, roomID, in.key, func(r *Room, keyOwner string) (Device, roomDelta, error) {
 		return r.addDevice(in, keyOwner, time.Now().UTC())
+	})
+}
+
+// EnrollDevice authorizes a device key from a pairing/invite claim in room.
+// label is normalized as a base name (defaulting to "device") and suffixed on
+// collision. Re-enrolling a key that is already a device of room is a no-op.
+func (s *Local) EnrollDevice(roomID, keyLine, label string) (Device, error) {
+	in, err := prepareEnrollDevice(keyLine, label)
+	if err != nil {
+		return Device{}, err
+	}
+	return mutateLocal(s, roomID, in.key, func(r *Room, keyOwner string) (Device, roomDelta, error) {
+		return r.enrollDevice(in, keyOwner, time.Now().UTC())
 	})
 }
 
@@ -607,7 +592,7 @@ func (s *Local) RenameDevice(roomID, name, newName string) (Device, error) {
 	})
 }
 
-// RemoveDevice revokes the device called name. The last ssh device cannot be
+// RemoveDevice revokes the device called name. The last device cannot be
 // removed (close the room instead).
 func (s *Local) RemoveDevice(roomID, name string) (Device, error) {
 	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Device, roomDelta, error) {

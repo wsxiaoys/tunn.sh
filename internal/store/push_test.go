@@ -23,7 +23,7 @@ func TestRedisPushEndpointRegistry(t *testing.T) {
 		t.Fatal(err)
 	}
 	appKey := newKey(t)
-	dev, err := s.AddDevice(room.ID, appKey, "iphone", KindApp)
+	dev, err := s.AddDevice(room.ID, appKey, "iphone")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,11 +129,13 @@ func TestRedisRemoveMemberCleansUpPushEndpoint(t *testing.T) {
 	mr, s := newRedis(t)
 	reg := s.(PushRegistry)
 
+	claimer := s.(LiveStartClaimer)
+
 	room, err := s.CreateRoom(newKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev, err := s.AddDevice(room.ID, newKey(t), "iphone", KindApp)
+	dev, err := s.AddDevice(room.ID, newKey(t), "iphone")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,16 +150,20 @@ func TestRedisRemoveMemberCleansUpPushEndpoint(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if ok, err := claimer.ClaimLiveStart(fp, "start-tok", time.Minute); err != nil || !ok {
+		t.Fatalf("ClaimLiveStart = (%v, %v)", ok, err)
+	}
 	rawKey := "tunn:push:" + fp
-	if !mr.Exists(rawKey) {
-		t.Fatalf("expected %q to exist before RemoveDevice", rawKey)
+	liveKey := redisLiveStartKey(fp)
+	if !mr.Exists(rawKey) || !mr.Exists(liveKey) {
+		t.Fatalf("expected %q and %q to exist before RemoveDevice", rawKey, liveKey)
 	}
 
 	if _, err := s.RemoveDevice(room.ID, dev.Name); err != nil {
 		t.Fatalf("RemoveDevice: %v", err)
 	}
-	if mr.Exists(rawKey) {
-		t.Fatalf("key %q still exists after RemoveDevice of app", rawKey)
+	if mr.Exists(rawKey) || mr.Exists(liveKey) {
+		t.Fatalf("keys %q / %q still exist after RemoveDevice", rawKey, liveKey)
 	}
 }
 
@@ -171,11 +177,11 @@ func TestRedisCloseRoomCleansUpPushEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	app1, err := s.AddDevice(room.ID, newKey(t), "iphone", KindApp)
+	app1, err := s.AddDevice(room.ID, newKey(t), "iphone")
 	if err != nil {
 		t.Fatal(err)
 	}
-	app2, err := s.AddDevice(room.ID, newKey(t), "ipad", KindApp)
+	app2, err := s.AddDevice(room.ID, newKey(t), "ipad")
 	if err != nil {
 		t.Fatal(err)
 	}

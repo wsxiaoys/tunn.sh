@@ -123,7 +123,7 @@ func TestPairEndToEndPersistReopenLogout(t *testing.T) {
 	}
 
 	if err := link.Approve(func(cl pair.Claim) (string, error) {
-		dev, err := f.mesh.AddDevice(f.room, cl.Key, cl.Label, store.KindApp)
+		dev, err := f.mesh.EnrollDevice(f.room, cl.Key, cl.Label)
 		return dev.Name, err
 	}); err != nil {
 		t.Fatalf("Approve: %v", err)
@@ -226,19 +226,30 @@ func TestPairErrorCodes(t *testing.T) {
 		t.Fatalf("denied err = %v, want *PairError with code %q", err, relayproto.CodePairing)
 	}
 
-	// 3) Key already registered as non-app (room admin) -> PairError{Code: CodeDenied}.
-	cAdmin, err := tnet.Open(ctx, tnet.Config{Signer: f.adminSigner})
+	// 3) Key already registered as node-only (not a device) -> PairError{Code: CodeDenied}.
+	_, nodePriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cAdmin.Close()
+	nodeSigner, err := ssh.NewSignerFromKey(nodePriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.mesh.AddNode(f.room, store.KeyString(nodeSigner.PublicKey()), "node-only"); err != nil {
+		t.Fatal(err)
+	}
+	cNode, err := tnet.Open(ctx, tnet.Config{Signer: nodeSigner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cNode.Close()
 
-	_, err = cAdmin.Pair(ctx, tnet.PairOptions{
+	_, err = cNode.Pair(ctx, tnet.PairOptions{
 		Link: f.pairingLink("unused-token"),
 	})
 	pe = nil
 	if !errors.As(err, &pe) || pe.Code != relayproto.CodeDenied {
-		t.Fatalf("non-app key err = %v, want *PairError with code %q", err, relayproto.CodeDenied)
+		t.Fatalf("node-only key err = %v, want *PairError with code %q", err, relayproto.CodeDenied)
 	}
 }
 
@@ -320,7 +331,7 @@ func TestPairWithPresuppliedSigner(t *testing.T) {
 		t.Fatalf("Pair reused wrong key: got fp %q, want %q", gotFP, wantFP)
 	}
 	if err := link.Approve(func(cl pair.Claim) (string, error) {
-		dev, err := f.mesh.AddDevice(f.room, cl.Key, cl.Label, store.KindApp)
+		dev, err := f.mesh.EnrollDevice(f.room, cl.Key, cl.Label)
 		return dev.Name, err
 	}); err != nil {
 		t.Fatal(err)
@@ -369,7 +380,7 @@ func TestPairWithPresuppliedSignerAndDirDoesNotWriteCorruptState(t *testing.T) {
 
 	<-pendingCh
 	if err := link.Approve(func(cl pair.Claim) (string, error) {
-		dev, err := f.mesh.AddDevice(f.room, cl.Key, cl.Label, store.KindApp)
+		dev, err := f.mesh.EnrollDevice(f.room, cl.Key, cl.Label)
 		return dev.Name, err
 	}); err != nil {
 		t.Fatal(err)
@@ -458,7 +469,7 @@ func TestRePairAfterLogoutAndRelayChangeClearsHostKeyPin(t *testing.T) {
 			t.Fatal("timed out waiting for pending")
 		}
 		if err := link.Approve(func(cl pair.Claim) (string, error) {
-			dev, err := f.mesh.AddDevice(f.room, cl.Key, cl.Label, store.KindApp)
+			dev, err := f.mesh.EnrollDevice(f.room, cl.Key, cl.Label)
 			return dev.Name, err
 		}); err != nil {
 			t.Fatal(err)
@@ -561,7 +572,7 @@ func TestConcurrentPairLogoutNodesRace(t *testing.T) {
 					Label: "racer",
 					OnPending: func(string) {
 						_ = link.Approve(func(cl pair.Claim) (string, error) {
-							dev, err := f.mesh.AddDevice(f.room, cl.Key, cl.Label, store.KindApp)
+							dev, err := f.mesh.EnrollDevice(f.room, cl.Key, cl.Label)
 							return dev.Name, err
 						})
 					},
@@ -622,7 +633,7 @@ func TestPairAndCloseNoGoroutineLeak(t *testing.T) {
 
 	<-pendingCh
 	if err := link.Approve(func(cl pair.Claim) (string, error) {
-		dev, err := f.mesh.AddDevice(f.room, cl.Key, cl.Label, store.KindApp)
+		dev, err := f.mesh.EnrollDevice(f.room, cl.Key, cl.Label)
 		return dev.Name, err
 	}); err != nil {
 		t.Fatal(err)

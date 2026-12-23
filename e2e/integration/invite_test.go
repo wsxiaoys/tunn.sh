@@ -210,7 +210,6 @@ func (m *mesh) roomNode(t *testing.T, pub string) member {
 			Devices []struct {
 				Name string `json:"name"`
 				Key  string `json:"key"`
-				Kind string `json:"kind"`
 			} `json:"devices"`
 			Nodes []struct {
 				Name string `json:"name"`
@@ -226,7 +225,7 @@ func (m *mesh) roomNode(t *testing.T, pub string) member {
 				found = member{Name: nd.Name, Key: nd.Key, Note: nd.Note, Node: true}
 				for _, d := range room.Devices {
 					if d.Key == key {
-						found.Kind = d.Kind
+						found.Device = true
 						break
 					}
 				}
@@ -304,7 +303,7 @@ func TestInviteExistingDeviceBecomesNode(t *testing.T) {
 	waitLog(t, joinLog, "✔", 30*time.Second)
 
 	node := m.roomNode(t, m.pub["admin"])
-	if !node.Node || node.Kind == "" {
+	if !node.Node || !node.Device {
 		t.Fatalf("the device key must become a node and stay a device: %+v", node)
 	}
 }
@@ -320,7 +319,7 @@ func TestInviteExistingDeviceBecomesNodeWithoutCode(t *testing.T) {
 	waitLog(t, joinLog, "✔", 30*time.Second)
 
 	node := m.roomNode(t, m.pub["admin"])
-	if !node.Node || node.Kind == "" {
+	if !node.Node || !node.Device {
 		t.Fatalf("the device key must become a node and stay a device: %+v", node)
 	}
 

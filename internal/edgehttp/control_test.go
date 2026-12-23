@@ -238,12 +238,16 @@ func TestPairSignInValidation(t *testing.T) {
 	ctx := testCtx(t)
 
 	app := newTestDevice(t)
-	if _, err := f.m.AddDevice(f.room, app.authKey, "iphone", store.KindApp); err != nil {
+	if _, err := f.m.EnrollDevice(f.room, app.authKey, "iphone"); err != nil {
+		t.Fatal(err)
+	}
+	nodeOnly := newTestDevice(t)
+	if _, err := f.m.AddNode(f.room, nodeOnly.authKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
 	stranger := newTestDevice(t)
 
-	// Valid pre-paired app sign-in succeeds, receives welcome with jump, and closes.
+	// Valid pre-paired device sign-in succeeds, receives welcome with jump, and closes.
 	c := dialAndHello(t, ctx, f, app, helloOpts{})
 	welcome := readMsg(t, ctx, c)
 	if welcome.Type != relayproto.TypeWelcome || welcome.Room != f.room || welcome.Name != "iphone" || welcome.Jump != "tunn.sh" {
@@ -262,7 +266,7 @@ func TestPairSignInValidation(t *testing.T) {
 		{"wrong signed host", app, helloOpts{signHost: "evil.tunn.sh"}, relayproto.CodeDenied},
 		{"non-hello message", app, helloOpts{msgType: "ping"}, relayproto.CodeBad},
 		{"unknown key without token", stranger, helloOpts{}, relayproto.CodeDenied},
-		{"non-app room key", f.adminKey, helloOpts{}, relayproto.CodeDenied},
+		{"node-only room key", nodeOnly, helloOpts{}, relayproto.CodeDenied},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -294,7 +298,7 @@ func TestPairRoomRevoke(t *testing.T) {
 	denyLink.Deny()
 	expectErrorCode(t, ctx, cDeny, relayproto.CodePairing)
 
-	// Approved pairing: creates a store.KindApp member, sends welcome with jump, and closes.
+	// Approved pairing: enrolls a device, sends welcome with jump, and closes.
 	link := f.reg.Create(f.room, pair.KindDevice)
 	cPair := dialAndHello(t, ctx, f, dev, helloOpts{token: link.Secret, label: "iPhone 16"})
 	pend = readMsg(t, ctx, cPair)
@@ -302,7 +306,7 @@ func TestPairRoomRevoke(t *testing.T) {
 		t.Fatalf("pending: %+v", pend)
 	}
 	if err := link.Approve(func(c pair.Claim) (string, error) {
-		dev, err := f.m.AddDevice(f.room, c.Key, c.Label, store.KindApp)
+		dev, err := f.m.EnrollDevice(f.room, c.Key, c.Label)
 		return dev.Name, err
 	}); err != nil {
 		t.Fatalf("approve: %v", err)
@@ -313,9 +317,9 @@ func TestPairRoomRevoke(t *testing.T) {
 	}
 	expectClosed(t, ctx, cPair)
 
-	// Stored device is KindApp.
+	// Stored key is a Device.
 	res, ok, err := f.m.Store.Lookup(dev.authKey)
-	if err != nil || !ok || !res.IsApp() {
+	if err != nil || !ok || !res.IsDevice() {
 		t.Fatalf("stored device: ok=%v res=%+v err=%v", ok, res, err)
 	}
 

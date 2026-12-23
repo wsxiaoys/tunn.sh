@@ -286,7 +286,7 @@ func (h *liveHarness) getCounts(string) (LiveSummary, bool) {
 
 func (h *liveHarness) addEndpoint(name string, ep store.PushEndpoint) (string, store.PushEndpoint) {
 	h.t.Helper()
-	dev, err := h.redis.AddDevice(h.roomID, newTestPubKey(h.t), name, store.KindApp)
+	dev, err := h.redis.AddDevice(h.roomID, newTestPubKey(h.t), name)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -1109,4 +1109,36 @@ func TestLiveCoordinatorDoneOnlyChangeTriggersUpdate(t *testing.T) {
 	h.sync()
 	expectNoLivePush(t, h.ios.ch, 60*time.Millisecond)
 	expectNoLivePush(t, h.android.ch, 60*time.Millisecond)
+}
+
+func TestLiveCoordinatorPrunesRevokedDevice(t *testing.T) {
+	t.Parallel()
+	h := newLiveHarness(t, liveHarnessOpts{
+		senderOpts: SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 50},
+		liveOpts:   LiveOptions{Debounce: 20 * time.Millisecond},
+	})
+
+	fp, _ := h.addIOS("laptop-live", "iosstart-revoke", "iosupd-revoke")
+
+	h.setActive(LiveSummary{Working: 1})
+	h.sync()
+	rec := recvLivePush(t, h.ios.ch)
+	if rec.summary.Event != LiveEventUpdate || rec.ep.FP != fp {
+		t.Fatalf("expected initial iOS update for %s, got: %+v", fp, rec)
+	}
+	if _, ok := h.coord.getState(h.roomID, fp); !ok {
+		t.Fatal("expected live state to be tracked before revoke")
+	}
+
+	if _, err := h.redis.RemoveDevice(h.roomID, "laptop-live"); err != nil {
+		t.Fatalf("RemoveDevice: %v", err)
+	}
+
+	// Next sync prunes the revoked device's live state and emits no further push.
+	h.setActive(LiveSummary{Working: 2})
+	h.sync()
+	h.assertNoLivePush()
+	if _, ok := h.coord.getState(h.roomID, fp); ok {
+		t.Fatal("revoked device's live state was not pruned")
+	}
 }

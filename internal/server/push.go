@@ -29,16 +29,16 @@ var pushEnvs = map[string]bool{
 }
 
 // cmdPush handles `ssh tunn.sh push register ...`, `ssh tunn.sh push unregister`,
-// and `ssh tunn.sh push live ...`. Only paired app keys (KindApp) may manage
-// their push endpoint record.
+// and `ssh tunn.sh push live ...`. Only device keys may manage their push
+// endpoint record.
 func (s *Server) cmdPush(sess ssh.Session, args []string) int {
 	res, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
 		return 1
 	}
-	if !ok || !res.IsApp() {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: push is only available to paired app keys")
+	if !ok || !res.IsDevice() {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: push is only available to device keys")
 		return 1
 	}
 	if len(args) == 0 {

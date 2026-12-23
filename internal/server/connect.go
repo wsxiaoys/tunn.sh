@@ -230,11 +230,10 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 		// Already a node in a room: refuse --code/--ticket without consuming it.
 		fmt.Fprint(sess, connectAlreadyNodeScript(s.Public, res.Room.ID, res.Node.Name, opts.ps1))
 		return 0
-	case ok && res.IsDevice() && res.Device.Kind == store.KindSSH && !hasJoin:
-		// An ssh device is the room owner's key: it already manages the room
-		// and reaches every node, so it may enroll as a node without an
-		// invite. Only an unknown key needs a code. (A paired app never
-		// reaches here: refusedApp refuses `connect` at the door.)
+	case ok && res.IsDevice() && !hasJoin:
+		// A device key already manages the room and reaches every node, so it
+		// may enroll as a node without an invite. Only an unknown key needs a
+		// code.
 		_, enrollErr := s.Mesh.EnrollNode(res.Room.ID, key, store.EnrollNodeOptions{Name: opts.name})
 		if enrollErr != nil {
 			fmt.Fprint(sess, connectErrorLine("tunn.sh: "+enrollErr.Error(), opts.ps1, 1))
@@ -250,9 +249,8 @@ func (s *Server) cmdConnect(sess ssh.Session, res store.LookupResult, ok bool) i
 	case opts.ticket != "":
 		return s.cmdTicket(sess, key, opts)
 	}
-	// An unknown key without a code: the plain denial. (A paired app is
-	// refused earlier by refusedApp, and an ssh device without a code is
-	// enrolled above.)
+	// An unknown key without a code: the plain denial. (A device without a
+	// code is enrolled above.)
 	fmt.Fprint(sess, connectDeniedScript(s.Public, key, opts.ps1))
 	return 0
 }

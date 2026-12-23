@@ -7,10 +7,22 @@ import (
 
 // ── room operations (used by the TUI) ──────────────────────────────────────
 
-// AddDevice authorizes a device key (KindSSH or KindApp) and pushes the new
-// caller-key sets to the room's nodes.
-func (m *Mesh) AddDevice(roomID, key, name, kind string) (store.Device, error) {
-	dev, err := m.Store.AddDevice(roomID, key, name, kind)
+// AddDevice authorizes a device key and pushes the new caller-key sets to the
+// room's nodes.
+func (m *Mesh) AddDevice(roomID, key, name string) (store.Device, error) {
+	dev, err := m.Store.AddDevice(roomID, key, name)
+	if err != nil {
+		return dev, err
+	}
+	m.syncKeys(roomID)
+	m.changed(roomID)
+	return dev, nil
+}
+
+// EnrollDevice authorizes a device key from a pairing/invite claim and pushes
+// the new caller-key sets to the room's nodes.
+func (m *Mesh) EnrollDevice(roomID, key, label string) (store.Device, error) {
+	dev, err := m.Store.EnrollDevice(roomID, key, label)
 	if err != nil {
 		return dev, err
 	}
@@ -150,8 +162,8 @@ func (m *Mesh) CloseRoom(roomID string) error {
 	return nil
 }
 
-// HasLiveSubscriber reports whether any KindApp device of roomID has opted
-// into Live Activity / Live Status updates.
+// HasLiveSubscriber reports whether any device of roomID has opted into Live
+// Activity / Live Status updates.
 func (m *Mesh) HasLiveSubscriber(roomID string) bool {
 	reg, ok := m.Store.(store.PushRegistry)
 	if !ok {
@@ -162,9 +174,6 @@ func (m *Mesh) HasLiveSubscriber(roomID string) bool {
 		return false
 	}
 	for _, d := range room.Devices {
-		if d.Kind != store.KindApp {
-			continue
-		}
 		fp := d.Fingerprint()
 		if fp == "" {
 			continue

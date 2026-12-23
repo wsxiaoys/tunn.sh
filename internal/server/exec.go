@@ -113,11 +113,11 @@ func (s *Server) handleExecSession(sess ssh.Session, user string, upstream *Exec
 }
 
 func (s *Server) cmdExec(sess ssh.Session, user string, upstream *ExecUpstream, args []string, res store.LookupResult, ok bool) int {
-	if !ok || !res.IsDevice() || res.Device.Kind != store.KindSSH {
+	if !ok || !res.IsDevice() {
 		if !ok {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: unknown key; run `%s` to create a room first, or use an ssh device key\n", s.Public.SSH())
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: unknown key; run `%s` to create a room first, or use a device key\n", s.Public.SSH())
 		} else {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is not an ssh device key; run `%s` with an ssh device key instead\n", s.Public.SSH())
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is not a device key; run `%s` with a device key instead\n", s.Public.SSH())
 		}
 		return 1
 	}

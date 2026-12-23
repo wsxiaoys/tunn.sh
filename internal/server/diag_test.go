@@ -14,7 +14,6 @@ import (
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/metrics"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/store"
 )
 
 // memPipe is a one-way, blocking, in-memory byte pipe: a Read waits until a
@@ -313,7 +312,7 @@ func TestCmdDiagMetricsAndCallerLifecycle(t *testing.T) {
 
 	// 3. Revoking a caller tears down its in-flight diag session via s.callers.recheck.
 	devPK, devKey := sessionKeyPair(t)
-	if _, err := s.Mesh.AddDevice(room, devKey, "phone", store.KindApp); err != nil {
+	if _, err := s.Mesh.EnrollDevice(room, devKey, "phone"); err != nil {
 		t.Fatal(err)
 	}
 	toSrv2, srvToTest2 := newMemPipe(), newMemPipe()

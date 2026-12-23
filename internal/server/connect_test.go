@@ -51,9 +51,9 @@ func newConnectHarness(t *testing.T) *connectHarness {
 	}
 }
 
-// An ssh device of a room may enroll itself as a node with `connect` and no
+// A device of a room may enroll itself as a node with `connect` and no
 // invite code: stdout is the real bootstrapper and the room persists the key
-// with Node=true and Kind=KindSSH.
+// in both Devices and Nodes.
 func TestConnectSSHDeviceWithoutCode(t *testing.T) {
 	t.Parallel()
 	h := newConnectHarness(t)
@@ -74,10 +74,10 @@ func TestConnectSSHDeviceWithoutCode(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("Store.Room: ok=%v err=%v", ok, err)
 	}
-	dev, hasDev := room.DeviceByKey(h.adminKey)
+	_, hasDev := room.DeviceByKey(h.adminKey)
 	_, hasNode := room.NodeByKey(h.adminKey)
-	if !hasDev || !hasNode || dev.Kind != store.KindSSH {
-		t.Fatalf("room admin = (hasDev=%v, hasNode=%v, kind=%q); want device(ssh) + node", hasDev, hasNode, dev.Kind)
+	if !hasDev || !hasNode {
+		t.Fatalf("room admin = (hasDev=%v, hasNode=%v); want device + node", hasDev, hasNode)
 	}
 }
 
@@ -104,20 +104,20 @@ func TestConnectUnknownKeyWithoutCode(t *testing.T) {
 	}
 }
 
-// A paired app (KindApp) running `connect` is still refused at the door by
-// refusedApp (exit 1).
-func TestConnectPairedAppRefused(t *testing.T) {
+// An enrolled device running `connect` enrolls itself as a node without an
+// invite code, just like any other device key.
+func TestConnectEnrolledDeviceWithoutCode(t *testing.T) {
 	t.Parallel()
 	h := newConnectHarness(t)
 
-	appSigner, appKey := mintSigner(t)
-	if _, err := h.s.Mesh.AddDevice(h.room.ID, appKey, "app-ios", store.KindApp); err != nil {
+	devSigner, devKey := mintSigner(t)
+	if _, err := h.s.Mesh.EnrollDevice(h.room.ID, devKey, "app-ios"); err != nil {
 		t.Fatal(err)
 	}
-	c := dialSSH(t, h.addr, appSigner)
+	c := dialSSH(t, h.addr, devSigner)
 	out, stderr, code := runSSH(t, c, "connect")
-	if code != 1 || out != "" || !strings.Contains(stderr, `may not run "connect"`) {
-		t.Fatalf("app connect = code %d, stdout %q, stderr %q; want exit 1 with refusedApp", code, out, stderr)
+	if code != 0 || !strings.Contains(out, `exec "$bin" connect --relay`) {
+		t.Fatalf("enrolled device connect = code %d, stderr %q, stdout:\n%s", code, stderr, out)
 	}
 }
 
@@ -226,14 +226,14 @@ func TestConnectAlreadyNodeWithCodeRefused(t *testing.T) {
 	}
 }
 
-// An ssh device that is also enrolled as a node (KindSSH with Node=true)
-// running `connect --code <room_A>` gets the same alreadyNodeScript refusal
-// without claiming or burning room A's invite link.
+// A device that is also enrolled as a node running `connect --code <room_A>`
+// gets the same alreadyNodeScript refusal without claiming or burning room A's
+// invite link.
 func TestConnectSSHDeviceAlreadyNodeWithCodeRefused(t *testing.T) {
 	t.Parallel()
 	h := newConnectHarness(t)
 
-	// Room B whose admin ssh device is also enrolled as a node.
+	// Room B whose admin device is also enrolled as a node.
 	adminB, adminBKey := mintSigner(t)
 	roomB, err := h.s.Mesh.Store.CreateRoom(adminBKey)
 	if err != nil {
@@ -243,8 +243,8 @@ func TestConnectSSHDeviceAlreadyNodeWithCodeRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lr, ok, err := h.s.Mesh.Store.Lookup(adminBKey); err != nil || !ok || !lr.IsNode() || !lr.IsDevice() || lr.Device.Kind != store.KindSSH {
-		t.Fatalf("enrolled ssh device = (%+v, %v, %v); want node + ssh device", lr, ok, err)
+	if lr, ok, err := h.s.Mesh.Store.Lookup(adminBKey); err != nil || !ok || !lr.IsNode() || !lr.IsDevice() {
+		t.Fatalf("enrolled device = (%+v, %v, %v); want node + device", lr, ok, err)
 	}
 
 	// Room A (h.room) mints an invite code.
@@ -263,7 +263,7 @@ func TestConnectSSHDeviceAlreadyNodeWithCodeRefused(t *testing.T) {
 		t.Fatalf("expected script ending with exit 1, got:\n%s", out)
 	}
 	if strings.Contains(out, `exec "$bin" connect --relay`) {
-		t.Fatalf("already-enrolled ssh device with --code got bootstrapper:\n%s", out)
+		t.Fatalf("already-enrolled device with --code got bootstrapper:\n%s", out)
 	}
 	if _, pending := linkA.Pending(); pending {
 		t.Fatalf("room A invite link should not be pending after refusal")
@@ -272,8 +272,8 @@ func TestConnectSSHDeviceAlreadyNodeWithCodeRefused(t *testing.T) {
 		t.Fatalf("room A invite link should not be done/burned after refusal")
 	}
 	gotRes, ok, err := h.s.Mesh.Store.Lookup(adminBKey)
-	if err != nil || !ok || gotRes.Room.ID != roomB.ID || !gotRes.IsNode() || !gotRes.IsDevice() || gotRes.Device.Kind != store.KindSSH {
-		t.Fatalf("ssh device Lookup = (%+v, ok=%v, err=%v); want room %q with node + ssh device", gotRes, ok, err, roomB.ID)
+	if err != nil || !ok || gotRes.Room.ID != roomB.ID || !gotRes.IsNode() || !gotRes.IsDevice() {
+		t.Fatalf("device Lookup = (%+v, ok=%v, err=%v); want room %q with node + device", gotRes, ok, err, roomB.ID)
 	}
 }
 

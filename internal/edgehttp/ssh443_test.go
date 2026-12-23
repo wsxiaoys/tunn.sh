@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -72,8 +71,8 @@ func upgradeRequest() *http.Request {
 }
 
 // TestSSHUpgradeAuth: the root upgrade credential (M-ssh-443) accepts a fresh
-// signature by any single-role key the room knows, including paired app keys
-// (store.KindApp), and rejects unknown or tampered credentials.
+// signature by any key the room knows (device or node), and rejects unknown or
+// tampered credentials.
 func TestSSHUpgradeAuth(t *testing.T) {
 	t.Parallel()
 	st, _ := store.Open("")
@@ -92,7 +91,7 @@ func TestSSHUpgradeAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	device := signer(t)
-	if _, err := st.AddDevice(room.ID, store.KeyString(device.PublicKey()), "chrome", store.KindApp); err != nil {
+	if _, err := st.EnrollDevice(room.ID, store.KeyString(device.PublicKey()), "chrome"); err != nil {
 		t.Fatal(err)
 	}
 	stranger := signer(t)
@@ -135,7 +134,7 @@ func TestSSHUpgradeAuth(t *testing.T) {
 			return r
 		}(), true},
 		{"skew within window", signed(admin, ts(-25*time.Second)), true},
-		{"paired app key", signed(device, ts(0)), true},
+		{"enrolled device key", signed(device, ts(0)), true},
 		{"unknown key", signed(stranger, ts(0)), false},
 		{"stale timestamp", signed(admin, ts(-time.Hour)), false},
 		{"future timestamp", signed(admin, ts(time.Hour)), false},
@@ -186,9 +185,8 @@ func TestSSHUpgradeAuth(t *testing.T) {
 	}
 }
 
-// TestUpgradeAuthDualRole verifies the defense-in-depth rule that a key holding
-// both paired-app (KindApp) and node roles is rejected by upgradeAuthAllowed,
-// and that the store itself refuses to create that state.
+// TestUpgradeAuthDualRole verifies that upgradeAuthAllowed accepts device-only,
+// node-only, and device+node dual keys, and rejects an empty LookupResult.
 func TestUpgradeAuthDualRole(t *testing.T) {
 	t.Parallel()
 
@@ -198,8 +196,13 @@ func TestUpgradeAuthDualRole(t *testing.T) {
 		want bool
 	}{
 		{
-			name: "paired app only",
-			res:  store.LookupResult{Device: &store.Device{Name: "ios", Kind: store.KindApp}},
+			name: "empty lookup",
+			res:  store.LookupResult{},
+			want: false,
+		},
+		{
+			name: "device only",
+			res:  store.LookupResult{Device: &store.Device{Name: "ios"}},
 			want: true,
 		},
 		{
@@ -208,25 +211,12 @@ func TestUpgradeAuthDualRole(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "ssh device only",
-			res:  store.LookupResult{Device: &store.Device{Name: "laptop", Kind: store.KindSSH}},
-			want: true,
-		},
-		{
-			name: "ssh device and node",
+			name: "device and node",
 			res: store.LookupResult{
-				Device: &store.Device{Name: "laptop", Kind: store.KindSSH},
+				Device: &store.Device{Name: "laptop"},
 				Node:   &store.Node{Name: "laptop"},
 			},
 			want: true,
-		},
-		{
-			name: "paired app and node",
-			res: store.LookupResult{
-				Device: &store.Device{Name: "ios", Kind: store.KindApp},
-				Node:   &store.Node{Name: "box"},
-			},
-			want: false,
 		},
 	}
 	for _, tc := range cases {
@@ -235,32 +225,6 @@ func TestUpgradeAuthDualRole(t *testing.T) {
 				t.Fatalf("upgradeAuthAllowed(%+v) = %v, want %v", tc.res, got, tc.want)
 			}
 		})
-	}
-
-	// Store invariant: a node key cannot also be added as KindApp, and a
-	// KindApp key cannot also be added as a node.
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	admin := signer(t)
-	room, err := st.CreateRoom(store.KeyString(admin.PublicKey()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	node := signer(t)
-	if _, err := st.AddNode(room.ID, store.KeyString(node.PublicKey()), "box"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.AddDevice(room.ID, store.KeyString(node.PublicKey()), "app", store.KindApp); !errors.Is(err, store.ErrNoAccess) {
-		t.Fatalf("AddDevice(node key, KindApp) = %v, want ErrNoAccess", err)
-	}
-	app := signer(t)
-	if _, err := st.AddDevice(room.ID, store.KeyString(app.PublicKey()), "app", store.KindApp); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.AddNode(room.ID, store.KeyString(app.PublicKey()), "box"); !errors.Is(err, store.ErrNoAccess) {
-		t.Fatalf("AddNode(app key) = %v, want ErrNoAccess", err)
 	}
 }
 

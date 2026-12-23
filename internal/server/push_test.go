@@ -166,7 +166,7 @@ func (h *pushSSHHarness) adminClient() *gossh.Client {
 func (h *pushSSHHarness) addApp(name string) (gossh.Signer, store.Device, *gossh.Client) {
 	h.t.Helper()
 	signer, key := mintSigner(h.t)
-	dev, err := h.s.Mesh.AddDevice(h.room.ID, key, name, store.KindApp)
+	dev, err := h.s.Mesh.EnrollDevice(h.room.ID, key, name)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -241,10 +241,21 @@ func TestPushRegisterAndUnregister(t *testing.T) {
 		t.Fatalf("TTL(%q) = %v; want 0", rawKey, ttl)
 	}
 
-	// Non-app key (KindSSH room admin) is refused with exit 1.
-	_, stderr, code = runSSH(t, adminClient, "push register --platform ios --env prod --token "+lowerToken)
+	// Plain device (room creator) may also register a push endpoint.
+	out, stderr, code = runSSH(t, adminClient, "push register --platform ios --env prod --token "+lowerToken)
+	if code != 0 || out != "" || stderr != "" {
+		t.Fatalf("admin device push register = code %d, stdout %q, stderr %q; want 0", code, out, stderr)
+	}
+
+	// Node-only key is refused with exit 1.
+	nodeSigner, nodeKey := mintSigner(t)
+	if _, err := h.s.Mesh.AddNode(h.room.ID, nodeKey, "node-only"); err != nil {
+		t.Fatal(err)
+	}
+	nodeClient := dialSSH(t, h.addr, nodeSigner)
+	_, stderr, code = runSSH(t, nodeClient, "push register --platform ios --env prod --token "+lowerToken)
 	if code != 1 || stderr == "" {
-		t.Fatalf("admin push register = code %d, stderr %q; want exit 1", code, stderr)
+		t.Fatalf("node-only push register = code %d, stderr %q; want exit 1", code, stderr)
 	}
 
 	// Validation errors exit 2 with a single-line usage on stderr.
@@ -398,13 +409,17 @@ func TestPushLocalStoreUnavailable(t *testing.T) {
 func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 	t.Parallel()
 	h := newPushSSHHarness(t, false)
-	adminClient := h.adminClient()
 	_, iosMem, iosClient := h.addApp("app-ios")
 	_, androidMem, androidClient := h.addApp("app-android")
 
-	// Non-app key is refused with exit 1.
-	if _, stderr, code := runSSH(t, adminClient, "push live --enabled true --platform ios --env prod"); code != 1 || stderr == "" {
-		t.Fatalf("admin push live = code %d, stderr %q; want exit 1", code, stderr)
+	// Node-only key is refused with exit 1.
+	nodeSigner, nodeKey := mintSigner(t)
+	if _, err := h.s.Mesh.AddNode(h.room.ID, nodeKey, "node-only-live"); err != nil {
+		t.Fatal(err)
+	}
+	nodeClient := dialSSH(t, h.addr, nodeSigner)
+	if _, stderr, code := runSSH(t, nodeClient, "push live --enabled true --platform ios --env prod"); code != 1 || stderr == "" {
+		t.Fatalf("node-only push live = code %d, stderr %q; want exit 1", code, stderr)
 	}
 
 	// Disabling when no endpoint exists is idempotent (exit 0, creates nothing).

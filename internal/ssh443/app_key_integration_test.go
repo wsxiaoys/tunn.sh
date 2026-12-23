@@ -55,11 +55,10 @@ func runSSHCommand(t *testing.T, client *gossh.Client, cmd string) (stdout, stde
 	return outBuf.String(), errBuf.String(), exitCode
 }
 
-// TestPairedAppKeyOver443 verifies that a paired app key (store.KindApp) can
-// dial the relay's :443 WebSocket endpoint directly, and that non-appCommands
-// commands are refused inside the SSH session identically to TCP :22 while
-// allowed appCommands succeed.
-func TestPairedAppKeyOver443(t *testing.T) {
+// TestDeviceKeyOver443 verifies that an enrolled device key can dial the
+// relay's :443 WebSocket endpoint directly and run SSH commands identically to
+// TCP :22.
+func TestDeviceKeyOver443(t *testing.T) {
 	t.Parallel()
 
 	s, err := server.New(server.Config{
@@ -81,9 +80,9 @@ func TestPairedAppKeyOver443(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRoom: %v", err)
 	}
-	appKey := newTestSigner(t)
-	if _, err := s.Mesh.AddDevice(room.ID, store.KeyString(appKey.PublicKey()), "app-ios", store.KindApp); err != nil {
-		t.Fatalf("AddDevice: %v", err)
+	devKey := newTestSigner(t)
+	if _, err := s.Mesh.EnrollDevice(room.ID, store.KeyString(devKey.PublicKey()), "app-ios"); err != nil {
+		t.Fatalf("EnrollDevice: %v", err)
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -96,33 +95,32 @@ func TestPairedAppKeyOver443(t *testing.T) {
 	clientCfg := func() *gossh.ClientConfig {
 		return &gossh.ClientConfig{
 			User:            "tunn",
-			Auth:            []gossh.AuthMethod{gossh.PublicKeys(appKey)},
+			Auth:            []gossh.AuthMethod{gossh.PublicKeys(devKey)},
 			HostKeyCallback: gossh.InsecureIgnoreHostKey(),
 			Timeout:         5 * time.Second,
 		}
 	}
 
-	// Baseline over TCP :22: non-appCommands command is refused by refusedApp.
+	// Baseline over TCP :22.
 	tcpClient, err := gossh.Dial("tcp", ln.Addr().String(), clientCfg())
 	if err != nil {
 		t.Fatalf("TCP SSH dial: %v", err)
 	}
 	t.Cleanup(func() { _ = tcpClient.Close() })
 
-	_, tcpStderr, tcpCode := runSSHCommand(t, tcpClient, "connect")
-	if tcpCode != 1 {
-		t.Fatalf("TCP connect exit = %d, want 1 (stderr=%q)", tcpCode, tcpStderr)
+	tcpOut, tcpStderr, tcpCode := runSSHCommand(t, tcpClient, "info --json")
+	if tcpCode != 0 {
+		t.Fatalf("TCP info --json exit = %d, want 0 (stderr=%q)", tcpCode, tcpStderr)
 	}
-	wantRefusal := `this key is a paired app (app-ios); it may not run "connect"`
-	if !strings.Contains(tcpStderr, wantRefusal) {
-		t.Fatalf("TCP connect stderr = %q, want substring %q", tcpStderr, wantRefusal)
+	if !strings.Contains(tcpOut, room.ID) {
+		t.Fatalf("TCP info --json stdout = %q, want room ID %q", tcpOut, room.ID)
 	}
 
-	// Over :443 ONLY: upgrade succeeds and the same command is refused identically.
+	// Over :443 ONLY: upgrade succeeds and returns identical info output.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	webAddr := strings.TrimPrefix(webSrv.URL, "http://")
-	wsConn, err := ssh443.DialWS(ctx, webAddr, appKey)
+	wsConn, err := ssh443.DialWS(ctx, webAddr, devKey)
 	if err != nil {
 		t.Fatalf("ssh443.DialWS: %v", err)
 	}
@@ -134,15 +132,6 @@ func TestPairedAppKeyOver443(t *testing.T) {
 	wsClient := gossh.NewClient(cc, chans, reqs)
 	t.Cleanup(func() { _ = wsClient.Close() })
 
-	_, wsStderr, wsCode := runSSHCommand(t, wsClient, "connect")
-	if wsCode != tcpCode {
-		t.Fatalf(":443 connect exit = %d, want %d (same as TCP)", wsCode, tcpCode)
-	}
-	if wsStderr != tcpStderr {
-		t.Fatalf(":443 connect stderr = %q, want %q (same as TCP)", wsStderr, tcpStderr)
-	}
-
-	// An allowed appCommands command succeeds over the same :443 connection.
 	infoOut, infoErr, infoCode := runSSHCommand(t, wsClient, "info --json")
 	if infoCode != 0 {
 		t.Fatalf(":443 info --json exit = %d, want 0 (stderr=%q)", infoCode, infoErr)

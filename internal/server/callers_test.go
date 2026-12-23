@@ -55,11 +55,11 @@ func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := st.AddDevice(room.ID, ops, "ops", store.KindSSH); err != nil {
+	if _, err := st.AddDevice(room.ID, ops, "ops"); err != nil {
 		t.Fatal(err)
 	}
 	for name, key := range map[string]string{"phone": phone, "tablet": tablet} {
-		if _, err := m.AddDevice(room.ID, key, name, store.KindApp); err != nil {
+		if _, err := m.EnrollDevice(room.ID, key, name); err != nil {
 			t.Fatal(err)
 		}
 	}

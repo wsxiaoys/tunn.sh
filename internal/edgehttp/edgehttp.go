@@ -248,8 +248,8 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 		return store.LookupResult{}, s.unavailable(err)
 	}
 	if ok {
-		if !res.IsApp() {
-			return store.LookupResult{}, denied("this key is not an app in this room")
+		if !res.IsDevice() {
+			return store.LookupResult{}, denied("this key is not a device in this room")
 		}
 		return res, nil
 	}
@@ -270,7 +270,7 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 	if err != nil {
 		return store.LookupResult{}, s.unavailable(err)
 	}
-	if !ok || res.Room.ID != roomID || !res.IsApp() {
+	if !ok || res.Room.ID != roomID || !res.IsDevice() {
 		return store.LookupResult{}, &errSignIn{relayproto.CodePairing, errors.New("pairing failed")}
 	}
 	s.log().Info("web app paired", "room", res.Room.ID, "app", res.Name(), "fp", fp)
@@ -426,19 +426,15 @@ func upgradeToken(r *http.Request) string {
 }
 
 // upgradeAuthAllowed reports whether a resolved room key is permitted to
-// upgrade on :443. Any single-role key (ssh device, node, or paired app) is
-// allowed; a key that is both a paired app and a node is rejected as
-// defense-in-depth (the store also forbids creating that state).
+// upgrade on :443. Any key belonging to a room (device, node, or both) is
+// allowed.
 func upgradeAuthAllowed(res store.LookupResult) bool {
-	return !(res.IsApp() && res.IsNode())
+	return res.IsDevice() || res.IsNode()
 }
 
 // verifyUpgradeAuth checks the signed upgrade header: a fresh signature by a
-// key the relay already knows for a room. Paired app keys (store.KindApp) are
-// accepted on :443 because their access-only command allowlist is enforced
-// inside the SSH session by refusedApp for every transport, matching :22. It
-// runs before websocket.Accept(), so an unauthenticated request never starts
-// SSH.
+// key the relay already knows for a room. It runs before websocket.Accept(),
+// so an unauthenticated request never starts SSH.
 func (s *Server) verifyUpgradeAuth(r *http.Request) (store.LookupResult, bool) {
 	pubB64, rest, ok := strings.Cut(upgradeToken(r), ".")
 	if !ok {

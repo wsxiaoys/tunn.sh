@@ -22,8 +22,6 @@ import (
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/store"
 )
 
 func sshHostEd25519PublicKey(t *testing.T, s *Server) ed25519.PublicKey {
@@ -456,8 +454,8 @@ func TestExecSSHConfigured(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	appSigner, appKey := mintSigner(t)
-	if _, err := s.Mesh.AddDevice(room.ID, appKey, "iphone", store.KindApp); err != nil {
+	enrolledSigner, enrolledKey := mintSigner(t)
+	if _, err := s.Mesh.EnrollDevice(room.ID, enrolledKey, "iphone"); err != nil {
 		t.Fatal(err)
 	}
 	nodeSigner, nodeKey := mintSigner(t)
@@ -465,18 +463,6 @@ func TestExecSSHConfigured(t *testing.T) {
 		t.Fatal(err)
 	}
 	unknownSigner, _ := mintSigner(t)
-
-	// Paired app is refused before hitting upstream.
-	{
-		cl := dialSSHAs(t, addr, testUser, appSigner)
-		out, errOut, code := runSSH(t, cl, "status")
-		if code != 1 || out != "" || !strings.Contains(errOut, "ssh device key") {
-			t.Errorf("paired app exec = (%d, %q, %q), want exit 1 ssh device key", code, out, errOut)
-		}
-		if hits.Load() != 0 {
-			t.Errorf("paired app hit upstream (%d times)", hits.Load())
-		}
-	}
 
 	// Unknown key is refused before hitting upstream.
 	{
@@ -494,11 +480,21 @@ func TestExecSSHConfigured(t *testing.T) {
 	{
 		cl := dialSSHAs(t, addr, testUser, nodeSigner)
 		out, errOut, code := runSSH(t, cl, "status")
-		if code != 1 || out != "" || !strings.Contains(errOut, "ssh device key") {
-			t.Errorf("node key exec = (%d, %q, %q), want exit 1 ssh device key", code, out, errOut)
+		if code != 1 || out != "" || !strings.Contains(errOut, "device key") {
+			t.Errorf("node key exec = (%d, %q, %q), want exit 1 device key", code, out, errOut)
 		}
 		if hits.Load() != 0 {
 			t.Errorf("node key hit upstream (%d times)", hits.Load())
+		}
+	}
+
+	// Enrolled device is allowed to invoke exec upstream.
+	{
+		mode.Store("ok")
+		cl := dialSSHAs(t, addr, testUser, enrolledSigner)
+		out, errOut, code := runSSH(t, cl, "status")
+		if code != 0 || out != "exec stdout\n" || errOut != "" {
+			t.Errorf("enrolled device exec = (%d, %q, %q), want (0, %q, \"\")", code, out, errOut, "exec stdout\n")
 		}
 	}
 

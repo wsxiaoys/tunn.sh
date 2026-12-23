@@ -16,7 +16,6 @@ import (
 
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/sshconfig"
-	"tunn.sh/internal/store"
 )
 
 // keyedSession is an ssh.Session that captures stdout and stderr and reports
@@ -59,7 +58,7 @@ func newSkillsTestFixture(t *testing.T) *skillsTestFixture {
 	if _, err := s.Mesh.AddNode(room.ID, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Mesh.AddDevice(room.ID, appKey, "app-ios", store.KindApp); err != nil {
+	if _, err := s.Mesh.EnrollDevice(room.ID, appKey, "app-ios"); err != nil {
 		t.Fatal(err)
 	}
 	return &skillsTestFixture{

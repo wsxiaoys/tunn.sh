@@ -278,11 +278,8 @@ func delPushKeys(ctx context.Context, p redis.Pipeliner, fps []string) {
 	}
 }
 
-// appPushFP returns d's fingerprint for push cleanup when d is a paired app.
-func appPushFP(d Device) []string {
-	if d.Kind != KindApp {
-		return nil
-	}
+// devicePushFP returns d's fingerprint for push cleanup when non-empty.
+func devicePushFP(d Device) []string {
 	if fp := d.Fingerprint(); fp != "" {
 		return []string{fp}
 	}
@@ -476,9 +473,9 @@ func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 	return Room{}, fmt.Errorf("store: could not allocate unique room id after %d attempts", maxRoomIDAttempts)
 }
 
-// AddDevice authorizes a device key (KindSSH or KindApp) in room.
-func (s *Redis) AddDevice(roomID, keyLine, name, kind string) (Device, error) {
-	in, err := prepareAddDevice(keyLine, name, kind)
+// AddDevice authorizes a device key in room.
+func (s *Redis) AddDevice(roomID, keyLine, name string) (Device, error) {
+	in, err := prepareAddDevice(keyLine, name)
 	if err != nil {
 		return Device{}, err
 	}
@@ -486,6 +483,21 @@ func (s *Redis) AddDevice(roomID, keyLine, name, kind string) (Device, error) {
 	defer cancel()
 	return writeRoom(s, ctx, roomID, in.key, func(r *Room, keyOwner string) (Device, roomDelta, error) {
 		return r.addDevice(in, keyOwner, time.Now().UTC())
+	}, redisRoomKey(roomID), redisKeyKey(in.key))
+}
+
+// EnrollDevice authorizes a device key from a pairing/invite claim in room.
+// label is normalized as a base name (defaulting to "device") and suffixed on
+// collision. Re-enrolling a key that is already a device of room is a no-op.
+func (s *Redis) EnrollDevice(roomID, keyLine, label string) (Device, error) {
+	in, err := prepareEnrollDevice(keyLine, label)
+	if err != nil {
+		return Device{}, err
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	return writeRoom(s, ctx, roomID, in.key, func(r *Room, keyOwner string) (Device, roomDelta, error) {
+		return r.enrollDevice(in, keyOwner, time.Now().UTC())
 	}, redisRoomKey(roomID), redisKeyKey(in.key))
 }
 
@@ -502,7 +514,7 @@ func (s *Redis) RenameDevice(roomID, name, newName string) (Device, error) {
 	}, redisRoomKey(roomID))
 }
 
-// RemoveDevice revokes the device called name. The last ssh device cannot be
+// RemoveDevice revokes the device called name. The last device cannot be
 // removed (close the room instead).
 func (s *Redis) RemoveDevice(roomID, name string) (Device, error) {
 	ctx, cancel := redisCtx()

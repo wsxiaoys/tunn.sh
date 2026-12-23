@@ -44,7 +44,7 @@ func TestLiveCountsFlagOnWelcomeAndKeys(t *testing.T) {
 	if _, err := m.AddNode(f.room, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	app, err := m.Store.AddDevice(f.room, newKey(t), "iphone", store.KindApp)
+	app, err := m.Store.AddDevice(f.room, newKey(t), "iphone")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func TestLiveChangedMultiEdgeRedisPropagation(t *testing.T) {
 	if _, err := edgeA.AddNode(f.room, nodeKey, "gpu"); err != nil {
 		t.Fatal(err)
 	}
-	app, err := edgeA.AddDevice(f.room, newKey(t), "iphone-multi", store.KindApp)
+	app, err := edgeA.AddDevice(f.room, newKey(t), "iphone-multi")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -68,16 +68,14 @@ flowchart LR
 
 - **SSH keys only:** There are no user accounts, emails, or passwords. A room is
   a set of authorized SSH public keys stored in the room directory.
-- **Least-privilege roles:** Each member key carries an explicit `Access` role:
-  - `ssh` — a CLI/TUI device key that can manage the room (open the room TUI)
-    and reach every node.
-  - `app` — an access-only paired mobile/desktop app key that can reach every
-    node, access the read-only `skills@` SFTP/SCP surface, and manage its own
-    push registration, but cannot open the room TUI, administer room membership,
-    or enroll as a node.
+- **Roles:** Each key in a room is a `device`, a `node`, or both:
+  - `device` — manages the room (opens the room TUI, administers room
+    membership, manages its own push registration), accesses the read-only
+    `skills@` SFTP/SCP surface, and reaches every node. A `device` key may also
+    be a `node`.
   - `node` — a machine running `tunn connect`; can reach other nodes in the room
-    but cannot use device/admin TUI commands or manage room membership.
-  - A key may hold both `ssh` and `node` when appropriate.
+    (unless marked restricted) and read `skills@`, but cannot open the room TUI
+    or manage room membership.
 - **Immediate revocation:** When a key is removed from a room, the relay pushes
   the updated authorized-key set to online nodes (`setKeys`). Each node:
   1. Immediately closes all active inner SSH connections authenticated by the
