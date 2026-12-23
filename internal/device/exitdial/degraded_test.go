@@ -771,4 +771,33 @@ func TestDialExitClearsDegradedTargetAndRetriesOnAutoFailure(t *testing.T) {
 	if got := tracker.SkippedIPs("exit-a"); len(got) != 1 || got[0] != ipA {
 		t.Fatalf("exit-a SkippedIPs after canceled failure = %v, want [%v]", got, ipA)
 	}
+
+	// DeadlineExceeded on auto-mode failure while skipping direct IPs MUST clear
+	// the target so subsequent redials are not trapped for the full 3-minute TTL
+	// (without attempting a second dial on the already-expired context).
+	dctx, dcancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer dcancel()
+	deadlineCalls := 0
+	_, err = DialExit(dctx, ExitDialConfig{
+		BuildDialConfig: func(_ context.Context, target string) dial.Config {
+			return dial.Config{SkipDirectIPs: tracker.SkippedIPs(target)}
+		},
+		Degraded: tracker,
+		dialQUIC: func(_ context.Context, _ dial.Config) (*dial.ExitConn, error) {
+			deadlineCalls++
+			return nil, context.DeadlineExceeded
+		},
+	}, exit.ExitNode{Name: "exit-a"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline DialExit err = %v, want context.DeadlineExceeded", err)
+	}
+	if deadlineCalls != 1 {
+		t.Fatalf("deadline dialQUIC calls = %d, want 1", deadlineCalls)
+	}
+	if got := tracker.SkippedIPs("exit-a"); len(got) != 0 {
+		t.Fatalf("exit-a SkippedIPs after DeadlineExceeded = %v, want empty", got)
+	}
+	if got := tracker.SkippedIPs("exit-b"); len(got) != 1 || got[0] != ipB {
+		t.Fatalf("exit-b SkippedIPs = %v, want [%v] (other target untouched)", got, ipB)
+	}
 }

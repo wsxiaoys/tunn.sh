@@ -2656,3 +2656,43 @@ func TestClientLazyRedialWaitersShareFailureWithoutStampede(t *testing.T) {
 		t.Fatalf("dial count = %d, want 2 (no stampede retry)", got)
 	}
 }
+
+func TestClientSwapSessionForceClosesOldOnSilentBlackhole(t *testing.T) {
+	oldSess := &fakeExitSession{node: "exit-a"}
+	newSess := &fakeExitSession{node: "exit-a"}
+	c := NewClient(ClientConfig{
+		Dial: func(context.Context, ExitNode) (DialResult, error) {
+			return DialResult{Session: oldSess, PathKind: string(StatusDirectWAN)}, nil
+		},
+	})
+	defer c.Close()
+
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	// Hold an active stream on oldSess so oldMS.active == 1.
+	conn, err := c.DialTCP(context.Background(), "example.com", 443)
+	if err != nil {
+		t.Fatalf("DialTCP: %v", err)
+	}
+
+	c.mu.Lock()
+	oldMS := c.sess
+	oldGen := c.gen
+	c.mu.Unlock()
+
+	// forceCloseOld=true (used on silent blackhole failover) must close oldSess
+	// immediately even while oldMS.active > 0, and subsequent stream release must
+	// not double-close oldSess.
+	c.swapSessionWithClose(oldGen, oldMS, newSess, StatusPeerRelay, "amp-1", netip.MustParseAddr("198.51.100.2"), 70*time.Millisecond, 20*time.Millisecond, true)
+	if got := oldSess.closed.Load(); got != 1 {
+		t.Fatalf("oldSess.closed = %d immediately after forceCloseOld swap, want 1", got)
+	}
+	_ = conn.Close()
+	if got := oldSess.closed.Load(); got != 1 {
+		t.Fatalf("oldSess.closed = %d after stream release, want 1 (no double-close)", got)
+	}
+	if got := newSess.closed.Load(); got != 0 {
+		t.Fatalf("newSess.closed = %d, want 0", got)
+	}
+}

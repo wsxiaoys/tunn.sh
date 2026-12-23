@@ -197,11 +197,16 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 		dialQUIC = dial.DialExitQUIC
 	}
 	ec, err := dialQUIC(ctx, dcfg)
-	if err != nil && !dcfg.DirectOnly && !dcfg.PeerRelayOnly && len(dcfg.SkipDirectIPs) > 0 && ctx.Err() == nil && cfg.Degraded != nil {
-		logf(cfg.Log, cfg.LogPrefix, "dial exit retrying target=%s without degraded direct IP skip (err=%v)", target, err)
-		cfg.Degraded.ClearTarget(target)
-		dcfg.SkipDirectIPs = nil
-		ec, err = dialQUIC(ctx, dcfg)
+	if err != nil && !dcfg.DirectOnly && !dcfg.PeerRelayOnly && len(dcfg.SkipDirectIPs) > 0 && cfg.Degraded != nil {
+		if ctx.Err() == nil {
+			logf(cfg.Log, cfg.LogPrefix, "dial exit retrying target=%s without degraded direct IP skip (err=%v)", target, err)
+			cfg.Degraded.ClearTarget(target)
+			dcfg.SkipDirectIPs = nil
+			ec, err = dialQUIC(ctx, dcfg)
+		} else if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			logf(cfg.Log, cfg.LogPrefix, "dial exit clearing degraded direct IP skip for target=%s after deadline exceeded", target)
+			cfg.Degraded.ClearTarget(target)
+		}
 	}
 	if err != nil {
 		if !(errors.Is(err, context.Canceled) && ctx.Err() != nil) {
