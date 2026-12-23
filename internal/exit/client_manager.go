@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const defaultLazyRedialTimeout = 30 * time.Second
+const defaultLazyRedialTimeout = 10 * time.Second
 
 type dialAttempt struct {
 	done   chan struct{}

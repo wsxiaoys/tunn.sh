@@ -43,6 +43,12 @@ type Session struct {
 	udpReaderOnce sync.Once
 }
 
+// dialSessionAuthTimeout caps the Stream 0 auth handshake in DialSession when
+// the caller passes an unbounded or long-lived context, preventing a path that
+// blackholes immediately after QUIC handshake from hanging until QUIC idle
+// timeout. Tests may lower it temporarily.
+var dialSessionAuthTimeout = 5 * time.Second
+
 // DialSession performs the Stream 0 client-writes-first hello and SSH-key
 // challenge-response authentication on an already-established DirectALPNExit
 // QUIC connection.
@@ -68,14 +74,21 @@ func DialSession(ctx context.Context, conn *quic.Conn, nodeHostPub ed25519.Publi
 		nodeHostPub = pub
 	}
 
-	stream0, err := conn.OpenStreamSync(ctx)
+	authCtx := ctx
+	var authCancel context.CancelFunc
+	if t := dialSessionAuthTimeout; t > 0 {
+		authCtx, authCancel = context.WithTimeout(ctx, t)
+		defer authCancel()
+	}
+
+	stream0, err := conn.OpenStreamSync(authCtx)
 	if err != nil {
 		return nil, err
 	}
-	if dl, ok := ctx.Deadline(); ok {
+	if dl, ok := authCtx.Deadline(); ok {
 		_ = stream0.SetDeadline(dl)
 	}
-	stopCancel := context.AfterFunc(ctx, func() {
+	stopCancel := context.AfterFunc(authCtx, func() {
 		stream0.CancelRead(0)
 		stream0.CancelWrite(0)
 	})
@@ -84,14 +97,14 @@ func DialSession(ctx context.Context, conn *quic.Conn, nodeHostPub ed25519.Publi
 	// 1. Client writes first so a STREAM frame wakes AcceptStream on the node.
 	if _, err := stream0.Write([]byte{ProtoVersion, HelloFlagNone}); err != nil {
 		_ = stream0.Close()
-		return nil, ctxOrErr(ctx, err)
+		return nil, ctxOrErr(authCtx, err)
 	}
 
 	// 2. Read [ver=1][status].
 	var respHdr [2]byte
 	if _, err := io.ReadFull(stream0, respHdr[:]); err != nil {
 		_ = stream0.Close()
-		return nil, ctxOrErr(ctx, err)
+		return nil, ctxOrErr(authCtx, err)
 	}
 	if respHdr[0] != ProtoVersion {
 		_ = stream0.Close()
@@ -106,11 +119,11 @@ func DialSession(ctx context.Context, conn *quic.Conn, nodeHostPub ed25519.Publi
 	var nonce [AuthNonceLen]byte
 	if _, err := io.ReadFull(stream0, nonce[:]); err != nil {
 		_ = stream0.Close()
-		return nil, ctxOrErr(ctx, err)
+		return nil, ctxOrErr(authCtx, err)
 	}
 
 	// 4. Sign payload with up to MaxAuthProofs signers from SignerSource.
-	ss, cleanup, err := signers(ctx)
+	ss, cleanup, err := signers(authCtx)
 	if cleanup != nil {
 		defer cleanup()
 	}
@@ -148,14 +161,14 @@ func DialSession(ctx context.Context, conn *quic.Conn, nodeHostPub ed25519.Publi
 
 	if err := writeAuthProofs(stream0, proofs); err != nil {
 		_ = stream0.Close()
-		return nil, ctxOrErr(ctx, err)
+		return nil, ctxOrErr(authCtx, err)
 	}
 
 	// 5. Read final auth status byte.
 	var authStatus [1]byte
 	if _, err := io.ReadFull(stream0, authStatus[:]); err != nil {
 		_ = stream0.Close()
-		return nil, ctxOrErr(ctx, err)
+		return nil, ctxOrErr(authCtx, err)
 	}
 	if authStatus[0] != StatusOK {
 		_ = stream0.Close()
@@ -163,7 +176,7 @@ func DialSession(ctx context.Context, conn *quic.Conn, nodeHostPub ed25519.Publi
 	}
 	if !stopCancel() {
 		_ = stream0.Close()
-		return nil, ctx.Err()
+		return nil, authCtx.Err()
 	}
 
 	_ = stream0.SetDeadline(time.Time{})
