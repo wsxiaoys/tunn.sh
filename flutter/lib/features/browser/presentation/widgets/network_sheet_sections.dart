@@ -646,6 +646,49 @@ class _SystemVpnRow extends StatelessWidget {
   }
 }
 
+class _NetworkDiagnosticsRow extends StatelessWidget {
+  const _NetworkDiagnosticsRow({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final rowTitle = _networkRowTitleStyle(theme);
+
+    return Theme(
+      data: theme.copyWith(splashFactory: NoSplash.splashFactory),
+      child: ListTile(
+        key: const ValueKey('network-sheet-diagnostics'),
+        minTileHeight: tunnRowMinHeight,
+        contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
+        horizontalTitleGap: TunnSpace.md,
+        leading: TunnIconWell.icon(Icons.network_check_rounded),
+        title: Text(
+          'Network diagnostics',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: rowTitle,
+        ),
+        subtitle: Text(
+          'Netcheck, node ping, and debug logs',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: scheme.onSurfaceVariant,
+          ),
+        ),
+        trailing: Icon(
+          Icons.chevron_right_rounded,
+          color: scheme.onSurfaceVariant,
+        ),
+        onTap: onTap,
+      ),
+    );
+  }
+}
+
 class _HostRewriteRow extends StatelessWidget {
   const _HostRewriteRow({
     required this.originCount,

@@ -6,7 +6,7 @@ import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/inbox_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/room/presentation/room_info_page.dart';
+import 'package:tunn_app/features/room/presentation/network_diagnostics_page.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
@@ -17,7 +17,7 @@ void main() {
   const pinnedKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestRelayKey123';
   const rotatedKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRotatedKey7890';
 
-  group('RoomInfoPage relay host-key reset', () {
+  group('NetworkDiagnosticsPage relay host-key reset', () {
     testWidgets(
       'shows pinned fingerprint and Reset button when hostKey is set, and confirming calls clearRelayHostKey',
       (tester) async {
@@ -39,7 +39,7 @@ void main() {
 
         await tester.pumpWidget(
           MaterialApp(
-            home: RoomInfoPage(
+            home: NetworkDiagnosticsPage(
               roomController: controller,
               palette: AppPalette.catppuccin,
               netcheckProbe: FakeNetcheckProbe(),
@@ -106,7 +106,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: RoomInfoPage(
+          home: NetworkDiagnosticsPage(
             roomController: controller,
             palette: AppPalette.catppuccin,
             netcheckProbe: FakeNetcheckProbe(),

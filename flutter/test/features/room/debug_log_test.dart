@@ -10,7 +10,7 @@ import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/debug_log_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/room/presentation/room_info_page.dart';
+import 'package:tunn_app/features/room/presentation/network_diagnostics_page.dart';
 
 import '../../support/room_doubles.dart';
 
@@ -79,7 +79,7 @@ void main() {
     return controller;
   }
 
-  group('RoomInfoPage debug log section', () {
+  group('NetworkDiagnosticsPage debug log section', () {
     testWidgets('shows toggle, summary, and pushes DebugLogPage', (
       tester,
     ) async {
@@ -93,7 +93,7 @@ void main() {
             brightness: Brightness.dark,
             palette: AppPalette.tunn,
           ),
-          home: RoomInfoPage(
+          home: NetworkDiagnosticsPage(
             roomController: controller,
             palette: AppPalette.tunn,
             netcheckProbe: FakeNetcheckProbe(),
@@ -247,7 +247,7 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.textContaining('Enable debug logging in Room info'),
+        find.textContaining('Enable debug logging in Network diagnostics'),
         findsOneWidget,
       );
     });

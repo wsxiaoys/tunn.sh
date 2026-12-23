@@ -10,7 +10,7 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/inbox_page.dart';
 import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/room/presentation/room_info_page.dart';
+import 'package:tunn_app/features/room/presentation/network_diagnostics_page.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
@@ -160,7 +160,7 @@ void main() {
     );
 
     testWidgets(
-      'RoomInfoPage spins only running node pings and renders static queue icon for queued nodes',
+      'NetworkDiagnosticsPage spins only running node pings and renders static queue icon for queued nodes',
       (tester) async {
         final controller = RoomController(
           InMemoryRoomRepository(paired: true),
@@ -180,7 +180,7 @@ void main() {
 
         await tester.pumpWidget(
           MaterialApp(
-            home: RoomInfoPage(
+            home: NetworkDiagnosticsPage(
               roomController: controller,
               palette: AppPalette.tunn,
               netcheckProbe: FakeNetcheckProbe.manual(),

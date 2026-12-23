@@ -9,6 +9,7 @@ extension _AppShellRoutes on _AppShellState {
         context,
         workspace: _browserWorkspace,
         onOpenBrowser: () => unawaited(_openBrowser()),
+        onOpenDiagnostics: () => unawaited(_openNetworkDiagnostics()),
         focusAddress: focusAddress,
       );
     } finally {
@@ -109,6 +110,7 @@ extension _AppShellRoutes on _AppShellState {
     if (_terminalPageOpen ||
         _browserPageOpen ||
         _roomInfoPageOpen ||
+        _networkDiagnosticsPageOpen ||
         _dialRecorderPageOpen ||
         _demoPageOpen) {
       return;
@@ -280,6 +282,7 @@ extension _AppShellRoutes on _AppShellState {
         roomController: widget.roomController,
         palette: widget.themeController.palette,
         onExitToHub: _navigationCoordinator.exitBrowserToHub,
+        onOpenDiagnostics: () => unawaited(_openNetworkDiagnostics()),
       ),
     );
     _browserRoute = route;
@@ -296,7 +299,44 @@ extension _AppShellRoutes on _AppShellState {
 
   Future<void> _openNetwork() async {
     if (!mounted) return;
-    await showWorkspaceNetworkSheet(context, workspace: _browserWorkspace);
+    await showWorkspaceNetworkSheet(
+      context,
+      workspace: _browserWorkspace,
+      onOpenDiagnostics: () => unawaited(_openNetworkDiagnostics()),
+    );
+  }
+
+  /// Opens the global Network diagnostics page from the Network sheet: the
+  /// device-global netcheck runs on open, and each online node is pinged only
+  /// on demand.
+  Future<void> _openNetworkDiagnostics() async {
+    if (_networkDiagnosticsPageOpen || !mounted) return;
+    _networkDiagnosticsPageOpen = true;
+    try {
+      await Navigator.of(context, rootNavigator: true).push(
+        MaterialPageRoute<void>(
+          builder: (_) => NetworkDiagnosticsPage(
+            roomController: widget.roomController,
+            palette: widget.themeController.palette,
+            netcheckProbe:
+                widget.deps.netcheckProbe ?? const _UnavailableNetcheckProbe(),
+            pingProbe: widget.deps.pingProbe ?? const _UnavailablePingProbe(),
+            debugLogStore: _debugLogStore,
+            dialProbe: widget.deps.dialLibrary != null
+                ? TunnDialProbe(NativeTunnDial(widget.deps.dialLibrary!))
+                : null,
+            onSubmitDialRecorderFeedback: _submitDialRecorderFeedback,
+            relayHostKey: _effectiveRelayHostKey,
+          ),
+        ),
+      );
+    } finally {
+      _networkDiagnosticsPageOpen = false;
+      if (mounted) {
+        _dismissWatchedTargetAlert();
+        _inboxCoordinator.maybeAutoReadViewedTab();
+      }
+    }
   }
 
   Future<void> _openAppearance() async {
@@ -314,8 +354,7 @@ extension _AppShellRoutes on _AppShellState {
     );
   }
 
-  /// Opens the Room info page from the room header card: the device-global
-  /// netcheck runs on open, and each online node is pinged only on demand.
+  /// Opens the Members page from the room header card.
   Future<void> _openRoomInfo() async {
     if (_roomInfoPageOpen) return;
     _roomInfoPageOpen = true;
@@ -324,17 +363,8 @@ extension _AppShellRoutes on _AppShellState {
         builder: (_) => RoomInfoPage(
           roomController: widget.roomController,
           palette: widget.themeController.palette,
-          netcheckProbe:
-              widget.deps.netcheckProbe ?? const _UnavailableNetcheckProbe(),
-          pingProbe: widget.deps.pingProbe ?? const _UnavailablePingProbe(),
-          debugLogStore: _debugLogStore,
-          dialProbe: widget.deps.dialLibrary != null
-              ? TunnDialProbe(NativeTunnDial(widget.deps.dialLibrary!))
-              : null,
-          onSubmitDialRecorderFeedback: _submitDialRecorderFeedback,
           managementController: _managementController,
           onRoomClosed: () => unawaited(_handleRoomClosed()),
-          relayHostKey: _effectiveRelayHostKey,
         ),
       ),
     );

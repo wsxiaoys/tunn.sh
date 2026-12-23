@@ -48,6 +48,7 @@ class BrowserPage extends StatefulWidget {
     this.initialUrl,
     this.quickPorts = defaultBrowserPorts,
     this.onExitToHub,
+    this.onOpenDiagnostics,
     this.tabBodyBuilder,
     super.key,
   });
@@ -71,6 +72,9 @@ class BrowserPage extends StatefulWidget {
   /// Returns to the shell's Room / Web Hub. When [focusAddress] is true (e.g.
   /// from `Tabs -> New tab`), the hub sheet opens with its address bar focused.
   final void Function({bool focusAddress})? onExitToHub;
+
+  /// Opens the global Network diagnostics page from the Browser's Network sheet.
+  final VoidCallback? onOpenDiagnostics;
 
   /// Optional custom body builder for rendering a tab (used in widget tests /
   /// visual mocks when no platform WebView is mounted).

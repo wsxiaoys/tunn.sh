@@ -2,7 +2,10 @@ part of 'app_shell.dart';
 
 extension _AppShellAlerts on _AppShellState {
   void _dismissWatchedTargetAlert() {
-    if (!_terminalPageOpen || _browserPageOpen || _roomInfoPageOpen) {
+    if (!_terminalPageOpen ||
+        _browserPageOpen ||
+        _roomInfoPageOpen ||
+        _networkDiagnosticsPageOpen) {
       return;
     }
     final session = widget.workspaceController.activeSession;
@@ -20,7 +23,8 @@ extension _AppShellAlerts on _AppShellState {
       !_terminalPageOpen &&
       !_browserPageOpen &&
       !_demoPageOpen &&
-      !_roomInfoPageOpen;
+      !_roomInfoPageOpen &&
+      !_networkDiagnosticsPageOpen;
 
   bool get _shouldSuppressAllAlerts =>
       !_resumeCoordinator.isForeground ||
@@ -28,7 +32,10 @@ extension _AppShellAlerts on _AppShellState {
       (_isRoomPageVisible && _navigationCoordinator.selectedTab == 0);
 
   bool _isWatchingAlertTarget(String nodeName, String tab) {
-    if (!_terminalPageOpen || _browserPageOpen || _roomInfoPageOpen) {
+    if (!_terminalPageOpen ||
+        _browserPageOpen ||
+        _roomInfoPageOpen ||
+        _networkDiagnosticsPageOpen) {
       return false;
     }
     final session = widget.workspaceController.activeSession;

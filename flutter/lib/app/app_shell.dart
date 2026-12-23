@@ -57,6 +57,7 @@ import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/dial_recorder_page.dart';
 import 'package:tunn_app/features/room/presentation/inbox_page.dart';
+import 'package:tunn_app/features/room/presentation/network_diagnostics_page.dart';
 import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
@@ -318,6 +319,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   bool _webHubSheetOpen = false;
   bool _demoPageOpen = false;
   bool _roomInfoPageOpen = false;
+  bool _networkDiagnosticsPageOpen = false;
   bool _dialRecorderPageOpen = false;
   bool _pairingConfirmDialogOpen = false;
 
@@ -481,6 +483,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           _terminalPageOpen &&
           !_browserPageOpen &&
           !_roomInfoPageOpen &&
+          !_networkDiagnosticsPageOpen &&
           !_dialRecorderPageOpen,
       repository: widget.deps.inboxRepository,
       pushController: widget.deps.pushController,
