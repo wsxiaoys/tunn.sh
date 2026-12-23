@@ -1268,6 +1268,28 @@ func (s *linkSim) WaitForRoute(timeout time.Duration, afterIdx int, wantKinds ..
 	}
 }
 
+// WaitForCurrentRoute waits until the most recent route's Kind is one of wantKinds.
+func (s *linkSim) WaitForCurrentRoute(timeout time.Duration, wantKinds ...string) (link.Route, bool) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for {
+		s.mu.Lock()
+		if len(s.routes) > 0 {
+			cur := s.routes[len(s.routes)-1]
+			if slices.Contains(wantKinds, cur.Kind) {
+				s.mu.Unlock()
+				return cur, true
+			}
+		}
+		s.mu.Unlock()
+		select {
+		case <-s.routeNotify:
+		case <-deadline.C:
+			return link.Route{}, false
+		}
+	}
+}
+
 func (s *linkSim) ClientStatsTo(dst netip.AddrPort) natlab.FlowStats {
 	s.mu.Lock()
 	clientIPs := make(map[netip.Addr]bool, len(s.clientEPs)*2)
