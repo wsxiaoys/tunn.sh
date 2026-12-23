@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/net/dns/dnsmessage"
 
+	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
 )
 
@@ -439,6 +440,15 @@ func (h *dnsHandler) recordDirectAnswers(qname string, resp []byte) {
 	if err := p.SkipAllQuestions(); err != nil {
 		return
 	}
+	putIfAllowed := func(ip netip.Addr) {
+		if !exit.IsAllowedExitIP(ip) {
+			return
+		}
+		if h.fakeIPs != nil && h.fakeIPs.Contains(ip) {
+			return
+		}
+		h.realIPs.Put(ip, qname)
+	}
 	for {
 		ah, err := p.AnswerHeader()
 		if errors.Is(err, dnsmessage.ErrSectionDone) {
@@ -453,13 +463,13 @@ func (h *dnsHandler) recordDirectAnswers(qname string, resp []byte) {
 			if err != nil {
 				return
 			}
-			h.realIPs.Put(netip.AddrFrom4(r.A), qname)
+			putIfAllowed(netip.AddrFrom4(r.A))
 		case dnsmessage.TypeAAAA:
 			r, err := p.AAAAResource()
 			if err != nil {
 				return
 			}
-			h.realIPs.Put(netip.AddrFrom16(r.AAAA), qname)
+			putIfAllowed(netip.AddrFrom16(r.AAAA))
 		default:
 			if err := p.SkipAnswer(); err != nil {
 				return
