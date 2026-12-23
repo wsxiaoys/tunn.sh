@@ -2419,10 +2419,10 @@ func TestClientResetCancelsInFlightRedialAndUnblocksWaiters(t *testing.T) {
 	select {
 	case err := <-g1Err:
 		if err != nil {
-			t.Fatalf("original OpenUDP caller failed after Reset: %v", err)
+			t.Fatalf("original DialTCP caller failed after Reset: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("original OpenUDP caller did not complete after stale dial unwound")
+		t.Fatal("original DialTCP caller did not complete after stale dial unwound")
 	}
 
 	if staleSess.closed.Load() != 1 {
