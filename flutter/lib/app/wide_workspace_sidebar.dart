@@ -294,8 +294,13 @@ class _WideWorkspaceSidebarState extends State<WideWorkspaceSidebar> {
         listenable: _listenable,
         builder: (context, _) {
           final room = widget.controller.room;
+          // The footer dock runs to the physical bottom edge: the iPad's
+          // bottom safe area guards the centered home indicator, not the
+          // left-anchored sidebar, and keeping it outside the dock leaves a
+          // blank strip below Appearance.
           return SafeArea(
             right: false,
+            bottom: false,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [

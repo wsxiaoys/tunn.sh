@@ -148,9 +148,11 @@ void main() {
     double height = 800,
     double width = 320,
     Brightness brightness = Brightness.light,
+    double bottomPadding = 0,
   }) async {
     tester.view.physicalSize = Size(800, height);
     tester.view.devicePixelRatio = 1.0;
+    tester.view.padding = FakeViewPadding(bottom: bottomPadding);
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
       MaterialApp(
@@ -1491,6 +1493,34 @@ void main() {
         await tester.pump();
         expect(find.text('Close'), findsOneWidget);
         await tester.pumpAndSettle();
+      },
+    );
+
+    testWidgets(
+      'the footer dock runs to the bottom edge instead of floating above the home-indicator inset',
+      (tester) async {
+        final roomController = await readyRoomController(info: plainRoom);
+        addTearDown(roomController.dispose);
+        final session = await connectedSession(plainTabsAux());
+
+        await pumpTouchSidebar(
+          tester,
+          roomController: roomController,
+          session: session,
+          bottomPadding: 24,
+        );
+
+        final sidebarRect = tester.getRect(
+          find.byType(WideWorkspaceSidebar),
+        );
+        final dockRect = tester.getRect(
+          find.byKey(const ValueKey('wide-sidebar-footer-dock')),
+        );
+        final appearanceRect = tester.getRect(
+          find.byKey(const ValueKey('wide-sidebar-appearance')),
+        );
+        expect(dockRect.bottom, closeTo(sidebarRect.bottom, 0.5));
+        expect(dockRect.bottom - appearanceRect.bottom, closeTo(8.0, 0.5));
       },
     );
 
