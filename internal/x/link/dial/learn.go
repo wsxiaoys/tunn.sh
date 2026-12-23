@@ -33,7 +33,6 @@ func (r *runner) dial(ctx context.Context) (net.Conn, error) {
 		}
 		return r.openDirect(w), nil
 	}
-	r.pathCtrl.syncUDPBoundEpoch()
 
 	var (
 		w     *winner
@@ -191,7 +190,6 @@ func (r *runner) rebind(ctx context.Context) {
 		}
 		return
 	}
-	r.pathCtrl.syncUDPBoundEpoch()
 }
 
 // ── peer discovery (punch) ──────────────────────────────────────────────────

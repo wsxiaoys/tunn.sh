@@ -321,7 +321,6 @@ type Config struct {
 	localAddrsFn       func() []netiface.Addr
 	directRemoteAddrFn func() net.Addr
 	onActiveMigrate    func(ok bool)
-	onTempSocketProbe  func()
 	onRoamHandled      func()
 }
 
@@ -631,12 +630,6 @@ type winner struct {
 	// immediately after a completed 1-RTT QUIC handshake (0 for 0-RTT unsettled
 	// winners or non-QUIC paths).
 	handshakeLost uint64
-	// tempRetired and tempBindEpoch are set when a winner was produced on a
-	// temporary UDP socket (probeUpgradeOnTempSocket) so upgradeLoop can
-	// promote the direct UDP bundle and advance udpBoundEpoch once the
-	// transport swap succeeds.
-	tempRetired   *retiredUDP
-	tempBindEpoch uint64
 }
 
 func (w *winner) close() {

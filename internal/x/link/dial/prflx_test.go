@@ -344,10 +344,9 @@ func TestProbeUpgradeLearnNoEarlyWatchPunchAndPrflx(t *testing.T) {
 	}
 	defer obs.Close()
 
-	var r *runner
+	var probePort atomic.Int64
 	tr := newFakePrflxRelayTransport(func(req link.PunchReq) link.PunchResp {
-		callerAddr := r.packetConn().LocalAddr().(*net.UDPAddr)
-		pingTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: callerAddr.Port}
+		pingTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(probePort.Load())}
 
 		// Send PunchPing from observer socket WHILE PunchResp is still in
 		// flight to prove learnNoEarly armed watchPunch before Exchange!
@@ -375,7 +374,7 @@ func TestProbeUpgradeLearnNoEarlyWatchPunchAndPrflx(t *testing.T) {
 		}
 	})
 
-	r = &runner{
+	r := &runner{
 		cfg: Config{
 			Target:        "node.tunn",
 			Log:           io.Discard,
@@ -385,6 +384,16 @@ func TestProbeUpgradeLearnNoEarlyWatchPunchAndPrflx(t *testing.T) {
 			UpgradeWindow: 2 * time.Second,
 		},
 		transport: tr,
+		udpTransport: udpTransport{
+			newSocket: func() (net.PacketConn, error) {
+				pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					return nil, err
+				}
+				probePort.Store(int64(pc.LocalAddr().(*net.UDPAddr).Port))
+				return pc, nil
+			},
+		},
 	}
 	if err := r.initUDP(ctx, &r.waiter); err != nil {
 		t.Fatalf("initUDP: %v", err)

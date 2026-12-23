@@ -362,6 +362,26 @@ type quicPipe struct {
 	conn    *quic.Conn
 	early   *earlyLink
 	onWrite func() // test-only hook invoked before writing to the stream
+
+	bundleMu sync.Mutex
+	bundles  []*udpBundle
+	closed   bool
+}
+
+// ownBundle transfers ownership of b to p so b is torn down automatically when
+// p.Close runs. If p is already closed, b is closed immediately.
+func (p *quicPipe) ownBundle(b *udpBundle) {
+	if p == nil || b == nil {
+		return
+	}
+	p.bundleMu.Lock()
+	if p.closed {
+		p.bundleMu.Unlock()
+		b.close()
+		return
+	}
+	p.bundles = append(p.bundles, b)
+	p.bundleMu.Unlock()
 }
 
 func (p *quicPipe) Read(b []byte) (int, error) {
@@ -483,12 +503,24 @@ func closeQUICStreamAndConn(st *quic.Stream, conn *quic.Conn) error {
 }
 
 // Close terminates both directions of the stream and the connection, so a
-// blocked read against a stalled peer unblocks.
+// blocked read against a stalled peer unblocks, and tears down any owned UDP
+// bundles.
 func (p *quicPipe) Close() error {
+	var err error
 	if p.early != nil {
-		return p.early.close()
+		err = p.early.close()
+	} else {
+		err = closeQUICStreamAndConn(p.st, p.conn)
 	}
-	return closeQUICStreamAndConn(p.st, p.conn)
+	p.bundleMu.Lock()
+	p.closed = true
+	bundles := p.bundles
+	p.bundles = nil
+	p.bundleMu.Unlock()
+	for _, b := range bundles {
+		b.close()
+	}
+	return err
 }
 
 var (
