@@ -1388,17 +1388,19 @@ func newFakeStatsExitSession(node string, st SessionStats) *fakeStatsExitSession
 	}
 }
 
-func (f *fakeStatsExitSession) setStats(st SessionStats) {
+func (f *fakeStatsExitSession) setStats(st SessionStats) int32 {
 	f.mu.Lock()
 	f.stats = st
+	n := f.statsCalls.Load()
 	f.mu.Unlock()
+	return n
 }
 
 func (f *fakeStatsExitSession) Stats() (SessionStats, bool) {
 	f.mu.Lock()
 	st, hasStats := f.stats, f.hasStats
-	f.mu.Unlock()
 	f.statsCalls.Add(1)
+	f.mu.Unlock()
 	return st, hasStats
 }
 
@@ -1907,7 +1909,7 @@ func TestClientPeerRelaySilentBlackholeFailsOverToHealthyAMP(t *testing.T) {
 		seenExcludes   [][]string
 	)
 	c := NewClient(ClientConfig{
-		ProbeDelay:          500 * time.Millisecond,
+		ProbeDelay:          5 * time.Second,
 		HealthCheckInterval: 10 * time.Millisecond,
 		ProbeBackoff:        []time.Duration{50 * time.Millisecond},
 		OnPeerRelayDegraded: func(node ExitNode, relayName string) {
@@ -1946,10 +1948,9 @@ func TestClientPeerRelaySilentBlackholeFailsOverToHealthyAMP(t *testing.T) {
 	})
 
 	// Feed 2 consecutive silent-blackhole windows (PacketsSent +10, PacketsReceived frozen, PacketsLost 0).
-	// Wait for the health loop to sample the first window before injecting the second so
-	// timer-jittered runners cannot coalesce 100 -> 120 into a single window.
-	n := relay1.statsCalls.Load()
-	relay1.setStats(SessionStats{
+	// Anchor statsCalls under the same lock as the 110 write and wait for a subsequent Stats()
+	// call before injecting 120 so timer-jittered runners cannot coalesce 100 -> 120 into one window.
+	n := relay1.setStats(SessionStats{
 		SmoothedRTT:     50 * time.Millisecond,
 		PacketsSent:     110,
 		PacketsReceived: 80,
