@@ -146,9 +146,9 @@ func selectPeerRelayOffers(offers []link.RelayOffer, filter func(link.RelayOffer
 // skipped relays) so in-room offers never crowd out amp offers. Exit mode has
 // no central-relay fallback and filters offers to Amp == true.
 func (r *runner) extractPeerRelayOffers(pr peerRelayResp, run *raceRun) ([]link.RelayOffer, bool) {
-	suffix := " (using the relay)"
-	if r.exitMode {
-		suffix = ""
+	suffix := ""
+	if !r.exitMode && (run == nil || run.allowRelay) {
+		suffix = " (using the relay)"
 	}
 	if pr.err != nil {
 		r.dbg("peer-relay: signaling error: %v%s", pr.err, suffix)
@@ -234,7 +234,11 @@ func (r *runner) resolvePeerRelay(ctx context.Context, prCh <-chan peerRelayResp
 		}
 		return offers, time.Now().Add(window), true
 	case <-timer.C:
-		r.dbg("peer-relay: no signaling answer within %s (using the relay)", window)
+		suffix := ""
+		if run == nil || run.allowRelay {
+			suffix = " (using the relay)"
+		}
+		r.dbg("peer-relay: no signaling answer within %s%s", window, suffix)
 		return nil, time.Time{}, false
 	case <-ctx.Done():
 		return nil, time.Time{}, false
@@ -336,10 +340,13 @@ func (r *runner) probePeerRelay(ctx context.Context, a *attempt, relayName strin
 	}
 	w, err := r.dialPeerRelayWinner(ctx, relayName, c, vni, bindToken, tlsx, func(qc *quic.Conn) { a.quic.Store(qc) }, allow0RTT)
 	if err != nil {
-		r.dbg("probe peer-relay %s: %v", c.Host, err)
+		if !(errors.Is(err, context.Canceled) && run != nil && run.chosen.Load() != nil) {
+			r.dbg("probe peer-relay %s: %v", c.Host, err)
+		}
 		return
 	}
 	if run != nil && run.acceptDirect != nil && w.handshakeLost > 0 {
+		run.rejected.Add(1)
 		r.dbg("upgrade: rejected lossy peer-relay %s (%s, lost=%d)", relayName, c.Host, w.handshakeLost)
 		w.close()
 		return

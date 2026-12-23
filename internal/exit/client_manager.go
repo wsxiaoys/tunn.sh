@@ -62,6 +62,7 @@ type Client struct {
 
 	stopCh     chan struct{}
 	reaperDone chan struct{}
+	monitorWG  sync.WaitGroup
 }
 
 // NewClient constructs a Client with the given configuration.
@@ -657,6 +658,7 @@ func (c *Client) Close() error {
 		if doneCh != nil {
 			<-doneCh
 		}
+		c.monitorWG.Wait()
 		return nil
 	}
 	c.closed = true
@@ -676,5 +678,6 @@ func (c *Client) Close() error {
 	if doneCh != nil {
 		<-doneCh
 	}
+	c.monitorWG.Wait()
 	return err
 }

@@ -222,6 +222,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	ch := make(chan *winner, 8)
 	cnt := newCounter()
 	run := r.newRace()
+	run.allowRelay = opts.allowRelay
 	run.acceptDirect = opts.acceptDirect
 	run.skipPeerRelay = opts.skipPeerRelay
 	run.skipPeerRelays = opts.skipPeerRelays
@@ -493,7 +494,7 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 		if rerr := run.relayFailure(); rerr != nil {
 			return nil, nil, rerr
 		}
-		return nil, nil, &noPathError{target: r.cfg.Target}
+		return nil, nil, &noPathError{target: r.cfg.Target, rejected: run.rejected.Load() > 0}
 	}
 
 	for {

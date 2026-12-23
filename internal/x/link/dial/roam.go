@@ -66,7 +66,11 @@ func (r *runner) handleRoamEvent(ctx context.Context, cl *resume.Client, ev roam
 		}
 	}
 
-	r.dbg("resume: roam action source=%s kind=%s newEpoch=%t", ev.source, ev.kind, dec.newEpoch)
+	if ev.kind != "" {
+		r.dbg("resume: roam action source=%s kind=%s newEpoch=%t", ev.source, ev.kind, dec.newEpoch)
+	} else {
+		r.dbg("resume: roam action source=%s newEpoch=%t", ev.source, dec.newEpoch)
+	}
 	if dec.rebindNeeded {
 		r.rebindNeeded.Store(true)
 	}

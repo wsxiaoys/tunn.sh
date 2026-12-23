@@ -147,10 +147,9 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 		}
 	})
 
-	t.Run("TempSocketSkipsActive", func(t *testing.T) {
+	t.Run("TempSocketAllowsActiveAfterRoam", func(t *testing.T) {
 		t.Parallel()
 		sim1 := startSimV3(t, key, "tok-r1", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
-		sim2 := startSimV3(t, key, "tok-r2", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
 
 		tr := newPRTransport(link.RelayResp{
 			OK: true,
@@ -162,14 +161,6 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 					PunchToken:    "tok-r1",
 					TargetHostKey: hostKeyLine,
 					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim1.Port}},
-				},
-				{
-					Name:          "r2",
-					Token:         "bind-r2",
-					VNI:           202,
-					PunchToken:    "tok-r2",
-					TargetHostKey: hostKeyLine,
-					Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim2.Port}},
 				},
 			},
 		}, 0)
@@ -199,11 +190,7 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 			dialMu.Lock()
 			dialVNIs = append(dialVNIs, ga.VNI)
 			dialMu.Unlock()
-			port := sim1.Port
-			if ga.VNI == 202 {
-				port = sim2.Port
-			}
-			return r.tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, tlsCfg, qc)
+			return r.tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim1.Port}, tlsCfg, qc)
 		}
 		r.setPathTier(pathPeerRelay)
 		r.pathCtrl.setActivePeerRelay("r1")
@@ -218,21 +205,21 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 
 		w, err := r.probeUpgradeOpts(context.Background(), true, nil)
 		if err != nil || w == nil {
-			t.Fatalf("probeUpgradeOpts (temp socket) = (%v, %v), want r2 winner", w, err)
+			t.Fatalf("probeUpgradeOpts (temp socket) = (%v, %v), want r1 winner after roam", w, err)
 		}
 		defer func() { _ = w.rw.Close() }()
 
 		if tempProbes.Load() != 1 {
 			t.Fatalf("tempProbes = %d, want 1", tempProbes.Load())
 		}
-		if w.kind != "peer-relay" || w.relayName != "r2" {
-			t.Fatalf("winner = {kind:%q relayName:%q}, want peer-relay/r2", w.kind, w.relayName)
+		if w.kind != "peer-relay" || w.relayName != "r1" {
+			t.Fatalf("winner = {kind:%q relayName:%q}, want peer-relay/r1", w.kind, w.relayName)
 		}
 		dialMu.Lock()
 		gotVNIs := append([]uint32(nil), dialVNIs...)
 		dialMu.Unlock()
-		if len(gotVNIs) != 1 || gotVNIs[0] != 202 {
-			t.Fatalf("temp socket dialed VNIs = %v, want [202] (r1 VNI 201 must be skipped)", gotVNIs)
+		if len(gotVNIs) != 1 || gotVNIs[0] != 201 {
+			t.Fatalf("temp socket dialed VNIs = %v, want [201] (active relay r1 must be allowed after roam)", gotVNIs)
 		}
 	})
 }

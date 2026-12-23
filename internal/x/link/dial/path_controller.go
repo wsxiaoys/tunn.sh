@@ -429,8 +429,10 @@ func (pc *pathController) activePeerRelayName() string {
 
 // skippedPeerRelays returns the set of peer-relay names that should be skipped
 // during background upgrade or downgrade probes: the currently active peer
-// relay (if on pathPeerRelay) plus any recently degraded peer relays whose
-// cooldown hold has not yet elapsed.
+// relay (if on pathPeerRelay and the UDP socket has not been invalidated by a
+// roam) plus any recently degraded peer relays whose cooldown hold has not yet
+// elapsed. After a roam (roamEpoch > udpBoundEpoch), the active peer relay is
+// NOT skipped so a single-peer-relay room can re-dial it on a fresh UDP socket.
 func (pc *pathController) skippedPeerRelays(hold time.Duration, now time.Time) map[string]bool {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
@@ -444,7 +446,7 @@ func (pc *pathController) skippedPeerRelays(hold time.Duration, now time.Time) m
 		}
 		skip[name] = true
 	}
-	if pc.tier == pathPeerRelay && pc.activePeerRelay != "" {
+	if pc.tier == pathPeerRelay && pc.activePeerRelay != "" && pc.roamEpoch <= pc.udpBoundEpoch {
 		add(pc.activePeerRelay)
 	}
 	for name, at := range pc.degradedPeerRelays {
@@ -848,7 +850,7 @@ func (pc *pathController) commitPeerRelayDegrade(w *winner, degradedRelay string
 	} else {
 		pc.activePeerRelay = ""
 	}
-	if degradedRelay != "" {
+	if degradedRelay != "" && (newTier != pathPeerRelay || w.relayName != degradedRelay) {
 		if pc.degradedPeerRelays == nil {
 			pc.degradedPeerRelays = make(map[string]time.Time)
 		}

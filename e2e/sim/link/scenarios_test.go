@@ -3,6 +3,7 @@ package linksim
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -380,6 +381,9 @@ func TestLinkSimRoamUnderBidirectionalLoad(t *testing.T) {
 		}
 		if n := sim.targetLn.ResumeSessionCount(); n != 1 {
 			t.Fatalf("ResumeSessionCount = %d, want 1", n)
+		}
+		if logs := sim.logBuf.String(); strings.Contains(logs, "no eligible peer relays") {
+			t.Fatalf("single-peer-relay roam hit signaling storm (no eligible peer relays):\n%s", logs)
 		}
 		_ = conn.Close()
 		drv.WaitReader()

@@ -138,6 +138,7 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c link.Candidate, ki
 		return
 	}
 	if run != nil && run.acceptDirect != nil && !run.acceptDirect(w) {
+		run.rejected.Add(1)
 		r.dbg("upgrade: rejected %s (%s, cand=%s)", kind, c.Host, w.rtt)
 		w.close()
 		return

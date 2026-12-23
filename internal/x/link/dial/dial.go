@@ -720,6 +720,12 @@ type raceRun struct {
 	// (unknown/offline/denied target) instead of a generic "no path" line.
 	// Guarded by mu (set from the relay goroutine, read on the race goroutine).
 	relayErr error
+	// allowRelay records whether this race has a central-relay fallback so
+	// peer-relay failure logs only append "(using the relay)" when true.
+	allowRelay bool
+	// rejected counts candidates that answered during this race but were
+	// rejected in-race (e.g. by acceptDirect or handshake packet loss).
+	rejected atomic.Int32
 	// acceptDirect is an optional immutable filter set by runRace before any
 	// probe goroutine starts; when non-nil, direct/direct-wan probes that fail
 	// it are discarded without claiming chosen or aborting in-flight peers.
