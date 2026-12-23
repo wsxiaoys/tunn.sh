@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/presentation/custom_keyboard_item_dialog.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
@@ -9,9 +10,11 @@ Future<void> showKeyboardRowsEditor(
   BuildContext context,
   ThemeController controller,
 ) {
-  return showModalBottomSheet<void>(
+  return showTunnAdaptiveSheet<void>(
     context: context,
-    isScrollControlled: true,
+    useSafeArea: false,
+    maxWidth: 520,
+    maxHeight: 640,
     builder: (context) => _KeyboardRowsEditor(controller: controller),
   );
 }
@@ -194,9 +197,11 @@ class _KeyboardRowsEditorState extends State<_KeyboardRowsEditor> {
   }
 
   Future<void> _editRowKeys(int index) async {
-    await showModalBottomSheet<void>(
+    await showTunnAdaptiveSheet<void>(
       context: context,
-      isScrollControlled: true,
+      useSafeArea: false,
+      maxWidth: 520,
+      maxHeight: 640,
       builder: (context) => _KeyboardActionsEditor(
         title: 'Row ${index + 1} Keys',
         initialItems: _rows[index].items,

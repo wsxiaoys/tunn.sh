@@ -86,7 +86,14 @@ Future<void> main() async {
   final composeDraftStore = ComposeDraftStore(
     repository: KvComposeDraftRepository(kvStore),
   );
-  final themeController = ThemeController(ThemePreferencesRepository(kvStore));
+  final implicitView = WidgetsBinding.instance.platformDispatcher.implicitView;
+  final windowSize = implicitView == null || implicitView.devicePixelRatio <= 0
+      ? null
+      : implicitView.physicalSize / implicitView.devicePixelRatio;
+  final themeController = ThemeController(
+    ThemePreferencesRepository(kvStore),
+    windowSize: windowSize,
+  );
 
   const TerminalEventSink? diagEventSink = kDebugMode ? _logDiagEvent : null;
   final latencyTracker = ResumeLatencyTracker(eventSink: diagEventSink);
@@ -427,9 +434,18 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
     widget.workspaceController.setEnterSequence(
       widget.themeController.terminalEnterSequence,
     );
-    widget.workspaceController.setAutoResize(
-      widget.themeController.terminalAutoResize,
-    );
+    // Once a session exists, TerminalPage owns the effective Fit Width value:
+    // the embedded tablet workspace always forces it on, while a
+    // compact phone route follows the theme preference. Letting a late theme
+    // notification (for example the initial preference load) write
+    // `autoResize=false` here would release hc size control on an iPad session
+    // and leave the remote pane stuck at its previous orientation's grid.
+    if (!widget.themeController.isTabletShell ||
+        !widget.workspaceController.hasSessions) {
+      widget.workspaceController.setAutoResize(
+        widget.themeController.terminalAutoResize,
+      );
+    }
   }
 
   @override

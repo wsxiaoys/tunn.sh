@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -55,7 +57,10 @@ export 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_lis
         terminalTabSelectorGroupNewTabKey,
         terminalTabStatusDotKey;
 
-/// The tab selector bottom sheet.
+/// The wide floating dialog wrapper for the tab selector / new tab sheet.
+const terminalTabSelectorWideDialogKey = Key('terminalTabSelectorWideDialog');
+
+/// The tab selector bottom sheet (or floating dialog on wide surfaces).
 const terminalTabSelectorKey = Key('terminalTabSelector');
 
 /// The sheet's footer action that opens the in-sheet New tab configurator.
@@ -64,8 +69,48 @@ const terminalTabSelectorNewTabKey = Key('terminalTabSelectorNewTab');
 /// The sheet's footer 1-tap quick default-Agent button.
 const terminalTabSelectorQuickAgentKey = Key('terminalTabSelectorQuickAgent');
 
-/// Opens the tab selector: the attached muxer's tabs as a bottom sheet, with
-/// in-sheet quick-launch, New tab configuration, and SFTP folder browsing.
+Future<void> _showTerminalTabSelectorWideDialog({
+  required BuildContext context,
+  required AppPalette palette,
+  required Brightness brightness,
+  required Widget child,
+}) {
+  return showDialog<void>(
+    context: context,
+    barrierColor: Colors.black.withValues(
+      alpha: brightness == Brightness.dark ? 0.48 : 0.28,
+    ),
+    builder: (dialogContext) {
+      final outline = Theme.of(
+        dialogContext,
+      ).colorScheme.outlineVariant.withValues(alpha: 0.45);
+      return Dialog(
+        key: terminalTabSelectorWideDialogKey,
+        backgroundColor: palette.panelFor(brightness),
+        surfaceTintColor: Colors.transparent,
+        elevation: 16,
+        shadowColor: Colors.black.withValues(
+          alpha: brightness == Brightness.dark ? 0.5 : 0.22,
+        ),
+        insetPadding: const EdgeInsets.symmetric(horizontal: 32, vertical: 40),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: outline),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 460, maxHeight: 540),
+          child: child,
+        ),
+      );
+    },
+  );
+}
+
+/// Opens the tab selector: the attached muxer's tabs as a bottom sheet on
+/// compact/mobile viewports or a centered floating dialog on tablet/wide
+/// layouts, with in-sheet quick-launch, New tab configuration, and SFTP folder
+/// browsing.
 Future<void> showTerminalTabSelector({
   required BuildContext context,
   required TerminalSessionController session,
@@ -78,6 +123,24 @@ Future<void> showTerminalTabSelector({
   DateTime Function() clock = DateTime.now,
 }) {
   session.clearTabActionFailure();
+  if (isAdaptiveSheetWide(context)) {
+    return _showTerminalTabSelectorWideDialog(
+      context: context,
+      palette: palette,
+      brightness: brightness,
+      child: TerminalTabSelectorSheet(
+        session: session,
+        palette: palette,
+        brightness: brightness,
+        lastUsedHarness: lastUsedHarness,
+        onHarnessSelected: onHarnessSelected,
+        recentFolders: recentFolders,
+        onDirectorySelected: onDirectorySelected,
+        clock: clock,
+        wideDialog: true,
+      ),
+    );
+  }
   return showModalBottomSheet<void>(
     context: context,
     useSafeArea: true,
@@ -97,7 +160,8 @@ Future<void> showTerminalTabSelector({
   );
 }
 
-/// Opens the New tab configurator directly in a bottom sheet, prefilled with
+/// Opens the New tab configurator directly in a bottom sheet on mobile or a
+/// centered floating dialog on wide layouts, prefilled with
 /// [initialDirectory] (e.g. from the Files panel).
 Future<void> showTerminalNewTabSheet({
   required BuildContext context,
@@ -110,6 +174,25 @@ Future<void> showTerminalNewTabSheet({
   List<String> recentFolders = const [],
   ValueChanged<String>? onDirectorySelected,
 }) {
+  if (isAdaptiveSheetWide(context)) {
+    return _showTerminalTabSelectorWideDialog(
+      context: context,
+      palette: palette,
+      brightness: brightness,
+      child: TerminalTabSelectorSheet(
+        session: session,
+        palette: palette,
+        brightness: brightness,
+        lastUsedHarness: lastUsedHarness,
+        onHarnessSelected: onHarnessSelected,
+        recentFolders: recentFolders,
+        onDirectorySelected: onDirectorySelected,
+        startOnNewTab: true,
+        initialNewTabDirectory: initialDirectory,
+        wideDialog: true,
+      ),
+    );
+  }
   return showModalBottomSheet<void>(
     context: context,
     useSafeArea: true,
@@ -152,6 +235,7 @@ class TerminalTabSelectorSheet extends StatefulWidget {
     this.onDirectorySelected,
     this.startOnNewTab = false,
     this.initialNewTabDirectory,
+    this.wideDialog = false,
     this.clock = DateTime.now,
     super.key,
   });
@@ -165,6 +249,7 @@ class TerminalTabSelectorSheet extends StatefulWidget {
   final ValueChanged<String>? onDirectorySelected;
   final bool startOnNewTab;
   final String? initialNewTabDirectory;
+  final bool wideDialog;
 
   /// Injectable clock for deterministic relative time formatting in tests.
   final DateTime Function() clock;
@@ -439,7 +524,12 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
   @override
   Widget build(BuildContext context) {
     final viewInsetsBottom = MediaQuery.viewInsetsOf(context).bottom;
-    final maxHeight = MediaQuery.sizeOf(context).height * 0.78;
+    final maxHeight = widget.wideDialog
+        ? 540.0
+        : MediaQuery.sizeOf(context).height * 0.78;
+    final closeDialog = widget.wideDialog
+        ? () => Navigator.of(context).pop()
+        : null;
     return PopScope(
       canPop: _canPopSheet,
       onPopInvokedWithResult: (didPop, _) {
@@ -448,7 +538,9 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
         }
       },
       child: Padding(
-        padding: EdgeInsets.only(bottom: viewInsetsBottom),
+        padding: EdgeInsets.only(
+          bottom: widget.wideDialog ? 0 : viewInsetsBottom,
+        ),
         child: ListenableBuilder(
           listenable: widget.session,
           builder: (context, _) {
@@ -456,7 +548,10 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
               key: terminalTabSelectorKey,
               constraints: BoxConstraints(maxHeight: maxHeight),
               child: switch (_view) {
-                _TabSelectorView.tabs => _buildTabsView(context),
+                _TabSelectorView.tabs => _buildTabsView(
+                  context,
+                  onCloseDialog: closeDialog,
+                ),
                 _TabSelectorView.newTab => TerminalNewTabView(
                   palette: widget.palette,
                   brightness: widget.brightness,
@@ -479,6 +574,8 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                   }),
                   promptController: _promptController,
                   onSubmit: _submitNewTab,
+                  wideDialog: widget.wideDialog,
+                  onCloseDialog: closeDialog,
                 ),
                 _TabSelectorView.browseFolder => TerminalFolderBrowserView(
                   session: widget.session,
@@ -495,6 +592,8 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                       _view = _TabSelectorView.newTab;
                     });
                   },
+                  wideDialog: widget.wideDialog,
+                  onCloseDialog: closeDialog,
                 ),
               },
             );
@@ -504,7 +603,7 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     );
   }
 
-  Widget _buildTabsView(BuildContext context) {
+  Widget _buildTabsView(BuildContext context, {VoidCallback? onCloseDialog}) {
     final palette = widget.palette;
     final brightness = widget.brightness;
     final foreground = palette.foregroundFor(brightness);
@@ -573,6 +672,8 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
       brightness: brightness,
       now: widget.clock(),
       footer: footer,
+      wideDialog: widget.wideDialog,
+      onCloseDialog: onCloseDialog,
       onSelectTab: (tab) => unawaited(_selectTab(context, tab)),
       onCloseTab: widget.session.closeTab,
       onOpenNewTab: (workspaceCwd) =>

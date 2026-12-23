@@ -58,6 +58,60 @@ void main() {
     },
   );
 
+  testWidgets(
+    'compact phone always keeps the keyboard bar (Esc/Tab/Ctrl/Alt, [N], upload) when the iPad preference is OFF, and has no header toggle',
+    (tester) async {
+      final themeController = ThemeController(
+        ThemePreferencesRepository(MemoryKvStore()),
+      );
+      await themeController.load();
+      expect(themeController.terminalShowKeyboardBar, isFalse);
+      final session = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 't-1', title: 'shell', active: true)],
+        ),
+      );
+
+      await pumpTerminalPage(
+        tester,
+        session: session,
+        hostName: 'compact-keyboard-bar',
+        themeController: themeController,
+        inputLineMode: true,
+        viewportSize: const Size(390, 844),
+        connectSynchronously: true,
+      );
+
+      expect(find.byType(TerminalKeyboardBar), findsOneWidget);
+      expect(find.byType(TextField), findsOneWidget);
+      expect(find.byTooltip('Hide input line'), findsOneWidget);
+      expect(
+        find.byKey(const Key('terminal_header_keyboard_bar_toggle')),
+        findsNothing,
+      );
+      expect(find.byKey(const Key('terminalTabCountButton')), findsOneWidget);
+
+      final barScrollable = find
+          .descendant(
+            of: find.byType(TerminalKeyboardBar),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      for (final key in [
+        find.text('Esc'),
+        find.byKey(keyboardBarTabKey),
+        find.byIcon(Icons.image_rounded),
+        find.text('Ctrl'),
+        find.text('Alt'),
+      ]) {
+        await tester.scrollUntilVisible(key, 80, scrollable: barScrollable);
+        expect(key, findsOneWidget);
+      }
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('Insert without Enter sends raw text; Send appends Enter', (
     tester,
   ) async {
@@ -105,18 +159,19 @@ void main() {
     expect(tester.widget<IconButton>(sendButton).onPressed, isNull);
   });
 
-  testWidgets('submitting an empty compose field from the keyboard is a no-op', (
-    tester,
-  ) async {
-    final session = await pumpInputLineTerminal(tester);
+  testWidgets(
+    'submitting an empty compose field from the keyboard is a no-op',
+    (tester) async {
+      final session = await pumpInputLineTerminal(tester);
 
-    await tester.tap(find.byType(TextField));
-    await tester.pump();
-    await tester.testTextInput.receiveAction(TextInputAction.send);
-    await tester.pump();
+      await tester.tap(find.byType(TextField));
+      await tester.pump();
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+      await tester.pump();
 
-    expect(session.sent, isEmpty);
-  });
+      expect(session.sent, isEmpty);
+    },
+  );
 
   testWidgets(
     'keyboard bar Enter sends CR in compose mode without losing the draft',
@@ -242,38 +297,39 @@ void main() {
     },
   );
 
-  testWidgets('the header keeps the Input line toggle while the keyboard is up', (
-    tester,
-  ) async {
-    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
-    addTearDown(tester.view.resetViewInsets);
+  testWidgets(
+    'the header keeps the Input line toggle while the keyboard is up',
+    (tester) async {
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      addTearDown(tester.view.resetViewInsets);
 
-    await pumpInputLineTerminal(tester);
+      await pumpInputLineTerminal(tester);
 
-    // The header always renders the Input line glyph — never a keyboard-hide
-    // one — even with the soft keyboard up.
-    expect(
-      find.descendant(
-        of: find.byType(TerminalHeader),
-        matching: find.byIcon(Icons.keyboard_hide_rounded),
-      ),
-      findsNothing,
-    );
-    expect(
-      find.descendant(
-        of: find.byType(TerminalHeader),
-        matching: find.byIcon(Icons.edit_note_rounded),
-      ),
-      findsOneWidget,
-    );
+      // The header always renders the Input line glyph — never a keyboard-hide
+      // one — even with the soft keyboard up.
+      expect(
+        find.descendant(
+          of: find.byType(TerminalHeader),
+          matching: find.byIcon(Icons.keyboard_hide_rounded),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(TerminalHeader),
+          matching: find.byIcon(Icons.edit_note_rounded),
+        ),
+        findsOneWidget,
+      );
 
-    // Tapping it toggles the Input line off (it does not merely dismiss the
-    // keyboard), while the bar's own dismiss control is still present.
-    await tester.tap(find.byTooltip('Hide input line'));
-    await tester.pump();
-    expect(find.byType(TextField), findsNothing);
-    expect(find.byKey(keyboardBarDismissKey), findsOneWidget);
-  });
+      // Tapping it toggles the Input line off (it does not merely dismiss the
+      // keyboard), while the bar's own dismiss control is still present.
+      await tester.tap(find.byTooltip('Hide input line'));
+      await tester.pump();
+      expect(find.byType(TextField), findsNothing);
+      expect(find.byKey(keyboardBarDismissKey), findsOneWidget);
+    },
+  );
 
   testWidgets('Hide keyboard and tapping the terminal dismiss focus', (
     tester,
@@ -324,12 +380,15 @@ void main() {
   testWidgets('pinch zoom changes the terminal appearance font size', (
     tester,
   ) async {
-    final (:themeController, workspace: _, controller: _) =
-        await pumpTerminalPage(
-          tester,
-          hostName: 'zoom',
-          settleDuration: Duration.zero,
-        );
+    final (
+      :themeController,
+      workspace: _,
+      controller: _,
+    ) = await pumpTerminalPage(
+      tester,
+      hostName: 'zoom',
+      settleDuration: Duration.zero,
+    );
 
     final initialFontSize = themeController.terminalFontSize;
     final terminalCenter = tester.getCenter(find.byType(TerminalSurface));
@@ -454,12 +513,15 @@ void main() {
       String output,
       List<String> opened,
     ) async {
-      final (:controller, workspace: _, themeController: _) =
-          await pumpTerminalPage(
-            tester,
-            hostName: 'box',
-            deps: TerminalPageDeps(onOpenBrowserUrl: opened.add),
-          );
+      final (
+        :controller,
+        workspace: _,
+        themeController: _,
+      ) = await pumpTerminalPage(
+        tester,
+        hostName: 'box',
+        deps: TerminalPageDeps(onOpenBrowserUrl: opened.add),
+      );
       controller.writeTerminal(output);
       await tester.pump();
       return controller;
@@ -497,7 +559,10 @@ void main() {
         expect(find.text('External'), findsNothing);
         expect(find.text('Copy'), findsOneWidget);
         expect(find.text('http://box.tunn:5173'), findsOneWidget);
-        expect(find.text('Rewritten from http://localhost:5173'), findsOneWidget);
+        expect(
+          find.text('Rewritten from http://localhost:5173'),
+          findsOneWidget,
+        );
         expect(opened, isEmpty);
 
         await tester.tap(find.text('Open'));
@@ -616,22 +681,21 @@ void main() {
       expect(opened, isEmpty);
     });
 
-    testWidgets(
-      'omitting onOpenBrowserUrl disables tapping a printed URL',
-      (tester) async {
-        final (:controller, workspace: _, themeController: _) =
-            await pumpTerminalPage(tester, hostName: 'box');
-        controller.writeTerminal('VITE ready at http://localhost:5173\r\n');
-        await tester.pump();
+    testWidgets('omitting onOpenBrowserUrl disables tapping a printed URL', (
+      tester,
+    ) async {
+      final (:controller, workspace: _, themeController: _) =
+          await pumpTerminalPage(tester, hostName: 'box');
+      controller.writeTerminal('VITE ready at http://localhost:5173\r\n');
+      await tester.pump();
 
-        // Tap directly on the printed URL; with onOpenBrowserUrl omitted (null)
-        // and no devPreviewBridgeFactory, no action sheet opens.
-        await tapCell(tester, const VtCellOffset(20, 0));
+      // Tap directly on the printed URL; with onOpenBrowserUrl omitted (null)
+      // and no devPreviewBridgeFactory, no action sheet opens.
+      await tapCell(tester, const VtCellOffset(20, 0));
 
-        expect(find.text('Open'), findsNothing);
-        expect(find.text('Copy'), findsNothing);
-      },
-    );
+      expect(find.text('Open'), findsNothing);
+      expect(find.text('Copy'), findsNothing);
+    });
   });
 
   testWidgets(
@@ -695,12 +759,15 @@ void main() {
           ],
         ),
       );
-      final (:controller, workspace: _, themeController: _) =
-          await pumpTerminalPage(
-            tester,
-            session: session,
-            hostName: 'blocked-direct',
-          );
+      final (
+        :controller,
+        workspace: _,
+        themeController: _,
+      ) = await pumpTerminalPage(
+        tester,
+        session: session,
+        hostName: 'blocked-direct',
+      );
 
       // Direct mode is the default; focus the terminal (simulating soft keyboard).
       final terminalFocusNode = tester
@@ -809,7 +876,11 @@ void main() {
       await tester.pump();
       tester.testTextInput.enterText(' ');
       await tester.pump();
-      expect(session.sent.map(String.fromCharCodes), ['ls', '\x03', '\x1b\x7f']);
+      expect(session.sent.map(String.fromCharCodes), [
+        'ls',
+        '\x03',
+        '\x1b\x7f',
+      ]);
 
       // Latch Alt again, then send soft-keyboard Enter (newline) -> Alt+Enter (\x1b\r).
       await tester.tap(find.text('Alt'));
@@ -904,7 +975,9 @@ void main() {
       ],
     );
 
-    Future<({ControllableAuxSession aux, TerminalWorkspaceController workspace})>
+    Future<
+      ({ControllableAuxSession aux, TerminalWorkspaceController workspace})
+    >
     pumpBlockedTerminalPage(
       WidgetTester tester, {
       required bool inputLineMode,
@@ -1041,7 +1114,10 @@ void main() {
         final env = await pumpBlockedTerminalPage(
           tester,
           inputLineMode: true,
-          initialState: twoTabBlockedState(activeId: 'tab-2', tab1Blocked: true),
+          initialState: twoTabBlockedState(
+            activeId: 'tab-2',
+            tab1Blocked: true,
+          ),
         );
         final session = env.workspace.activeSession!;
 

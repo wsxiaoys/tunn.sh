@@ -1,8 +1,17 @@
 part of 'app_shell.dart';
 
 extension _AppShellAlerts on _AppShellState {
+  bool get _hasVisibleEmbeddedTerminal {
+    if (!_embedsTerminal || _terminalPageOpen) return false;
+    final session = widget.workspaceController.activeSession;
+    return session != null && !session.lastTabClosed;
+  }
+
+  bool get _isViewingTerminal =>
+      !_inboxDrawerOpen && (_terminalPageOpen || _hasVisibleEmbeddedTerminal);
+
   void _dismissWatchedTargetAlert() {
-    if (!_terminalPageOpen || _browserPageOpen || _roomInfoPageOpen) {
+    if (!_isViewingTerminal || _browserPageOpen || _roomInfoPageOpen) {
       return;
     }
     final session = widget.workspaceController.activeSession;
@@ -17,7 +26,7 @@ extension _AppShellAlerts on _AppShellState {
   }
 
   bool get _isRoomPageVisible =>
-      !_terminalPageOpen &&
+      !_isViewingTerminal &&
       !_browserPageOpen &&
       !_demoPageOpen &&
       !_roomInfoPageOpen;
@@ -25,10 +34,13 @@ extension _AppShellAlerts on _AppShellState {
   bool get _shouldSuppressAllAlerts =>
       !_resumeCoordinator.isForeground ||
       _demoPageOpen ||
-      (_isRoomPageVisible && _navigationCoordinator.selectedTab == 0);
+      _inboxDrawerOpen ||
+      (!_embedsTerminal &&
+          _isRoomPageVisible &&
+          _navigationCoordinator.selectedTab == 0);
 
   bool _isWatchingAlertTarget(String nodeName, String tab) {
-    if (!_terminalPageOpen || _browserPageOpen || _roomInfoPageOpen) {
+    if (!_isViewingTerminal || _browserPageOpen || _roomInfoPageOpen) {
       return false;
     }
     final session = widget.workspaceController.activeSession;
@@ -64,10 +76,7 @@ extension _AppShellAlerts on _AppShellState {
 
   Widget _buildAlertOverlay(BuildContext overlayContext) {
     return ListenableBuilder(
-      listenable: Listenable.merge([
-        _alertController,
-        widget.themeController,
-      ]),
+      listenable: Listenable.merge([_alertController, widget.themeController]),
       builder: (context, _) {
         return Positioned(
           top: 0,

@@ -35,6 +35,11 @@ extension _AppShellRoutes on _AppShellState {
     if (!mounted) {
       return;
     }
+    if (_embedsTerminal) {
+      Navigator.of(context).popUntil((route) => route.isFirst);
+      unawaited(_openTerminal(node));
+      return;
+    }
     if (_terminalPageOpen && _terminalRoute != null) {
       final route = _terminalRoute!;
       Navigator.of(context).popUntil(
@@ -73,6 +78,24 @@ extension _AppShellRoutes on _AppShellState {
     String? previewTimestamp,
     AgentState? previewAlertState,
   }) async {
+    if (_embedsTerminal) {
+      _navigationCoordinator.runPreparingTerminal(() {
+        _navigationCoordinator.prepareTerminalSession(
+          node,
+          initialTabId: initialTabId,
+          expectBlocked: expectBlocked,
+          previewSnippet: previewSnippet,
+          previewTimestamp: previewTimestamp,
+          previewAlertState: previewAlertState,
+        );
+      });
+      _closeOverlaySidebar();
+      _syncLiveNodeAgents();
+      _dismissWatchedTargetAlert();
+      _inboxCoordinator.maybeAutoReadViewedTab();
+      _syncBlockedTargets();
+      return;
+    }
     if (_terminalPageOpen) return;
     widget.deps.onTerminalOpenObserved?.call((
       node: node,
@@ -126,9 +149,30 @@ extension _AppShellRoutes on _AppShellState {
     String? failureMessage,
   }) async {
     if (!mounted ||
-        _terminalPageOpen ||
         !widget.workspaceController.sessions.contains(session) ||
         session.lastTabClosed) {
+      return;
+    }
+    if (_embedsTerminal) {
+      _navigationCoordinator.runPreparingTerminal(() {
+        widget.workspaceController.activate(session);
+        session.requestSnapToBottom();
+      });
+      _dismissWatchedTargetAlert();
+      _inboxCoordinator.maybeAutoReadViewedTab();
+      _syncBlockedTargets();
+      if (failureMessage != null && failureMessage.isNotEmpty) {
+        final messenger = ScaffoldMessenger.maybeOf(context);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) {
+            return;
+          }
+          showTunnToastForMessenger(messenger, failureMessage);
+        });
+      }
+      return;
+    }
+    if (_terminalPageOpen) {
       return;
     }
     _terminalPageOpen = true;
@@ -151,41 +195,322 @@ extension _AppShellRoutes on _AppShellState {
     await _pushTerminalRoute();
   }
 
-  Future<void> _pushTerminalRoute() async {
-    final route = MaterialPageRoute<void>(
-      builder: (_) => TerminalPage(
-        workspace: widget.workspaceController,
-        themeController: widget.themeController,
-        sftpRepository: widget.sftpRepository,
-        deps: TerminalPageDeps(
-          draftStore: _composeDraftStore,
-          onOpenBrowserUrl: _openTerminalUrl,
-          devPreviewHost: DevPreviewHost.override(
-            _browserWorkspace,
-            onBookmarkPreview: _toggleBookmarkPreview,
-          ),
-          devPreviewBridgeFactory: createTerminalDevPreviewNativeBridgeFactory(
-            workspace: _browserWorkspace,
-            socksProxy: widget.deps.socksProxy,
-            ensureProxy: _socksSyncCoordinator.ensureProxy,
-            endpointListenable: _socksSyncCoordinator.endpointListenable,
-          ),
-          devPreviewViewPool: _browserWorkspace.devPreviewViews,
-          blockedTargets: _blockedTargets,
-          onSelectBlockedTarget: _onSelectBlockedTarget,
-          screenshotEvents:
-              (widget.deps.screenshotSignal ?? _defaultScreenshotSignal)
-                  .onScreenshot,
+  Widget _buildTerminalPage({
+    Key? key,
+    bool embedded = false,
+    VoidCallback? onCloseEmbedded,
+    Widget? embeddedWorkspaceNav,
+    VoidCallback? onRevealTabInSidebar,
+  }) {
+    return TerminalPage(
+      key: key,
+      workspace: widget.workspaceController,
+      themeController: widget.themeController,
+      sftpRepository: widget.sftpRepository,
+      embedded: embedded,
+      onCloseEmbedded: onCloseEmbedded,
+      embeddedWorkspaceNav: embeddedWorkspaceNav,
+      onRevealTabInSidebar: onRevealTabInSidebar,
+      deps: TerminalPageDeps(
+        draftStore: _composeDraftStore,
+        onOpenBrowserUrl: _openTerminalUrl,
+        devPreviewHost: DevPreviewHost.override(
+          _browserWorkspace,
+          onBookmarkPreview: _toggleBookmarkPreview,
         ),
+        devPreviewBridgeFactory: createTerminalDevPreviewNativeBridgeFactory(
+          workspace: _browserWorkspace,
+          socksProxy: widget.deps.socksProxy,
+          ensureProxy: _socksSyncCoordinator.ensureProxy,
+          endpointListenable: _socksSyncCoordinator.endpointListenable,
+        ),
+        devPreviewViewPool: _browserWorkspace.devPreviewViews,
+        blockedTargets: _blockedTargets,
+        onSelectBlockedTarget: _onSelectBlockedTarget,
+        screenshotEvents:
+            (widget.deps.screenshotSignal ?? _defaultScreenshotSignal)
+                .onScreenshot,
       ),
     );
+  }
+
+  void _closeEmbeddedTerminal() {
+    final session = widget.workspaceController.activeSession;
+    if (session != null) {
+      unawaited(widget.workspaceController.close(session));
+    }
+    _navigationCoordinator.handleTerminalClosed();
+  }
+
+  Future<void> _openQuickSwitcher() async {
+    if (_quickSwitcherOpen || !mounted) return;
+    final room = widget.roomController.room;
+    if (room == null) return;
+    _quickSwitcherOpen = true;
+    try {
+      await showWideQuickSwitcher(
+        context: context,
+        room: room,
+        palette: widget.themeController.palette,
+        onSelect: (node, {String? initialTabId}) {
+          if (_embedsTerminal) {
+            Navigator.of(context).popUntil((route) => route.isFirst);
+          }
+          unawaited(_openTerminal(node, initialTabId: initialTabId));
+        },
+      );
+    } finally {
+      _quickSwitcherOpen = false;
+    }
+  }
+
+  void _handleShortcutNewTab() {
+    if (_newTabSheetOpen) return;
+    final isShellCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    if (!isShellCurrent) return;
+    final session = widget.workspaceController.activeSession;
+    if (session == null || session.lastTabClosed || !mounted) return;
+    if (!session.hasMuxer && session.tabs.isEmpty) return;
+    _newTabSheetOpen = true;
+    unawaited(_openNewTabSheet(session));
+  }
+
+  /// The sidebar `+` on [node]: opens the new-tab flow on that node's session
+  /// rather than the active one. A node that is not active is opened (and
+  /// focused) first; until its session is connected with a muxer the request
+  /// is queued ([_queueNewTabOnSession]).
+  void _handleSidebarNewTabForNode(RoomNode node) {
+    if (!mounted) return;
+    final hostId = widget.roomController.hostFor(node).id;
+    bool isNodeSession(TerminalSessionController? session) =>
+        session != null && !session.lastTabClosed && session.host.id == hostId;
+    final workspace = widget.workspaceController;
+    if (isNodeSession(workspace.activeSession)) {
+      _queueNewTabOnSession(workspace.activeSession!, deferOpen: false);
+      return;
+    }
+    unawaited(_openTerminal(node));
+    final session = workspace.activeSession;
+    if (!isNodeSession(session)) return;
+    _queueNewTabOnSession(session!, deferOpen: true);
+  }
+
+  /// Opens the new-tab flow on [session] once it is the connected active
+  /// session with a muxer: right away when it already is (after the next
+  /// frame when [deferOpen], so a just-focused terminal mounts first),
+  /// otherwise when it gets there. Focus moving to another session, the
+  /// session closing, or [_AppShellState._queuedNewTabTimeout] cancels the
+  /// wait; a session that connects without a muxer just stays open.
+  void _queueNewTabOnSession(
+    TerminalSessionController session, {
+    required bool deferOpen,
+  }) {
+    _cancelQueuedNewTab();
+    if (session.isConnected) {
+      if (!session.hasMuxer) return;
+      if (deferOpen) {
+        _openQueuedNewTabAfterFrame(session);
+      } else {
+        _handleShortcutNewTab();
+      }
+      return;
+    }
+    _queuedNewTabSession = session;
+    session.addListener(_onQueuedNewTabChanged);
+    widget.workspaceController.addListener(_onQueuedNewTabChanged);
+    _queuedNewTabTimer = Timer(
+      _AppShellState._queuedNewTabTimeout,
+      _cancelQueuedNewTab,
+    );
+  }
+
+  void _onQueuedNewTabChanged() {
+    final session = _queuedNewTabSession;
+    if (session == null) return;
+    if (!mounted ||
+        session.lastTabClosed ||
+        !identical(widget.workspaceController.activeSession, session)) {
+      _cancelQueuedNewTab();
+      return;
+    }
+    if (!session.isConnected || !session.hasMuxer) return;
+    _cancelQueuedNewTab();
+    _openQueuedNewTabAfterFrame(session);
+  }
+
+  void _openQueuedNewTabAfterFrame(TerminalSessionController session) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !identical(widget.workspaceController.activeSession, session)) {
+        return;
+      }
+      _handleShortcutNewTab();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void _cancelQueuedNewTab() {
+    _queuedNewTabTimer?.cancel();
+    _queuedNewTabTimer = null;
+    final session = _queuedNewTabSession;
+    if (session == null) return;
+    _queuedNewTabSession = null;
+    session.removeListener(_onQueuedNewTabChanged);
+    widget.workspaceController.removeListener(_onQueuedNewTabChanged);
+  }
+
+  Future<void> _openNewTabSheet(TerminalSessionController session) async {
+    try {
+      await showTerminalNewTabFlow(
+        context: context,
+        session: session,
+        themeController: widget.themeController,
+      );
+    } finally {
+      _newTabSheetOpen = false;
+    }
+  }
+
+  void _handleShortcutCloseTab() {
+    final isShellCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    if (!isShellCurrent) {
+      Navigator.of(context).maybePop();
+      return;
+    }
+    final session = widget.workspaceController.activeSession;
+    if (session == null || session.lastTabClosed) return;
+    final activeTab = session.activeTab;
+    if (session.hasMuxer &&
+        session.tabs.isNotEmpty &&
+        activeTab != null &&
+        !TerminalSessionController.isPendingTabId(activeTab.id)) {
+      // Match the phone tab-selector behavior: close directly (no extra
+      // confirmation), but surface a failed RPC as a toast instead of
+      // dropping it silently.
+      unawaited(_closeActiveTabFromShortcut(session, activeTab.id));
+      return;
+    }
+    if (_embedsTerminal) {
+      _closeEmbeddedTerminal();
+    } else {
+      unawaited(widget.workspaceController.close(session));
+      if (_terminalPageOpen && mounted && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
+    }
+  }
+
+  Future<void> _closeActiveTabFromShortcut(
+    TerminalSessionController session,
+    String tabId,
+  ) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    session.clearTabActionFailure();
+    final ok = await session.closeTab(tabId);
+    if (!ok && mounted) {
+      final message =
+          session.tabActionFailure ??
+          'Could not close tab: control channel unavailable';
+      showTunnToastForMessenger(messenger, message);
+    }
+  }
+
+  void _handleShortcutSelectTabIndex(int index) {
+    final isShellCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    if (!isShellCurrent) {
+      return;
+    }
+    final session = widget.workspaceController.activeSession;
+    if (session == null || index < 0 || index >= session.tabs.length) {
+      return;
+    }
+    final tab = session.tabs[index];
+    if (TerminalSessionController.isPendingTabId(tab.id)) {
+      return;
+    }
+    unawaited(session.selectTab(tab.id));
+  }
+
+  Future<void> _pushTerminalRoute() async {
+    final route = MaterialPageRoute<void>(builder: (_) => _buildTerminalPage());
     _terminalRoute = route;
     await Navigator.of(context).push(route);
     _terminalPageOpen = false;
     if (identical(_terminalRoute, route)) {
       _terminalRoute = null;
     }
-    _navigationCoordinator.handleTerminalClosed();
+    final detachedForLayout = _terminalRouteDetachedForLayout;
+    _terminalRouteDetachedForLayout = false;
+    if (!detachedForLayout) {
+      _navigationCoordinator.handleTerminalClosed();
+    }
+  }
+
+  void _scheduleLayoutReconcile() {
+    _layoutReconcileTimer?.cancel();
+    _layoutReconcileTimer = Timer(const Duration(milliseconds: 250), () {
+      _layoutReconcileTimer = null;
+      if (!mounted) return;
+      _reconcileTerminalPresentation();
+    });
+  }
+
+  void _reconcileTerminalPresentation() {
+    if (!mounted) return;
+    final active = widget.workspaceController.activeSession;
+    if (!_embedsTerminal) {
+      // Moving out of the embedded iPad workspace (Split View / Slide Over)
+      // hands Fit Width back to the compact theme preference instead of
+      // leaving it forced on by the embedded pane.
+      widget.workspaceController.setAutoResize(
+        widget.themeController.terminalAutoResize,
+      );
+      if (active == null || active.lastTabClosed || _terminalPageOpen) return;
+      final currentRoute = ModalRoute.of(context);
+      if (currentRoute != null && !currentRoute.isCurrent) {
+        // A modal/drawer route is above the shell; keep retrying so the
+        // compact terminal route is pushed once it closes.
+        _scheduleLayoutReconcile();
+        return;
+      }
+      _presentActiveSessionAsRoute();
+      return;
+    }
+    final route = _terminalRoute;
+    if (route != null && route.isActive) {
+      _terminalRouteDetachedForLayout = true;
+      Navigator.of(context).removeRoute(route);
+      if (!mounted) return;
+      // ignore: invalid_use_of_protected_member
+      setState(() {
+        _terminalPageOpen = false;
+        _overlaySidebarOpen = false;
+      });
+      // Disposing the detached compact route blurs the session it owned. The
+      // newly embedded page views the same session, so re-claim focus once
+      // the removal has finished (matching the rotation re-claim).
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_embedsTerminal) return;
+        final current = widget.workspaceController.activeSession;
+        if (current == null || current.lastTabClosed) return;
+        current.notifyFocus(force: true);
+      });
+    }
+  }
+
+  void _presentActiveSessionAsRoute() {
+    if (_terminalPageOpen || _terminalRoute != null) return;
+    final session = widget.workspaceController.activeSession;
+    if (session == null || session.lastTabClosed || !mounted) return;
+    _terminalPageOpen = true;
+    _navigationCoordinator.runPreparingTerminal(() {
+      widget.workspaceController.activate(session);
+      session.requestSnapToBottom();
+    });
+    _dismissWatchedTargetAlert();
+    _inboxCoordinator.maybeAutoReadViewedTab();
+    _syncBlockedTargets();
+    unawaited(_pushTerminalRoute());
   }
 
   /// Opens [url] in a transient tab in the room Browser from a tap on a
@@ -300,18 +625,24 @@ extension _AppShellRoutes on _AppShellState {
   }
 
   Future<void> _openAppearance() async {
-    final liveActivity = widget.deps.liveActivityController;
-    final showLiveActivity = liveActivity != null && liveActivity.isSupported;
-    if (showLiveActivity) {
-      unawaited(liveActivity.refreshStatus());
+    if (_appearanceOpen || !mounted) return;
+    _appearanceOpen = true;
+    try {
+      final liveActivity = widget.deps.liveActivityController;
+      final showLiveActivity = liveActivity != null && liveActivity.isSupported;
+      if (showLiveActivity) {
+        unawaited(liveActivity.refreshStatus());
+      }
+      await showThemeSheet(
+        context: context,
+        controller: widget.themeController,
+        extraSection: showLiveActivity
+            ? LiveActivitySection(controller: liveActivity)
+            : null,
+      );
+    } finally {
+      _appearanceOpen = false;
     }
-    await showThemeSheet(
-      context: context,
-      controller: widget.themeController,
-      extraSection: showLiveActivity
-          ? LiveActivitySection(controller: liveActivity)
-          : null,
-    );
   }
 
   /// Opens the Room info page from the room header card: the device-global
@@ -407,6 +738,11 @@ extension _AppShellRoutes on _AppShellState {
     _socksSyncCoordinator.stopProxy();
     _composeDraftStore.clear().ignore();
     _navigationCoordinator.resetInboxFilter();
+    _overlaySidebarOpen = false;
+    _focusBeforeOverlay = null;
+    _layoutReconcileTimer?.cancel();
+    _layoutReconcileTimer = null;
+    _cancelQueuedNewTab();
     unawaited(widget.workspaceController.closeAll());
     unawaited(_browserWorkspace.closeAllTabs(includeEphemeral: true));
   }
@@ -418,6 +754,9 @@ extension _AppShellRoutes on _AppShellState {
   /// torn down in the background so a slow SSH close never freezes the UI.
   Future<void> _disconnect() async {
     _teardownRoomWorkspace();
+    if (_embedsTerminal && mounted) {
+      Navigator.of(context).popUntil((route) => route.isFirst);
+    }
     await widget.roomController.disconnect();
   }
 }

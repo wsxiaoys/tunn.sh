@@ -22,6 +22,8 @@ class ThemePreferences {
     this.terminalMouseInput = true,
     this.terminalAutoResize = false,
     this.terminalInputLineMode = false,
+    this.terminalShowKeyboardBar = false,
+    this.terminalShowKeyboardBarExplicit = true,
     this.terminalEnterSequence = TerminalEnterSequence.cr,
     this.terminalLastHarness = '',
     this.terminalRecentFolders = const {},
@@ -35,6 +37,12 @@ class ThemePreferences {
   final bool terminalMouseInput;
   final bool terminalAutoResize;
   final bool terminalInputLineMode;
+  final bool terminalShowKeyboardBar;
+
+  /// Whether [terminalShowKeyboardBar] is a user-saved preference rather than
+  /// the product default (off on iPad until explicitly enabled; compact phones
+  /// and iPad Slide Over always keep the bar).
+  final bool terminalShowKeyboardBarExplicit;
   final TerminalEnterSequence terminalEnterSequence;
   final String terminalLastHarness;
   final Map<String, List<String>> terminalRecentFolders;
@@ -55,12 +63,18 @@ class ThemePreferencesRepository {
   static const _terminalMouseInputKey = 'tunn.terminal_mouse_input.v1';
   static const _terminalAutoResizeKey = 'tunn.terminal_auto_resize.v1';
   static const _terminalInputLineModeKey = 'tunn.terminal_input_line_mode.v1';
+  static const _terminalShowKeyboardBarKey =
+      'tunn.terminal_show_keyboard_bar.v2';
+  static const _terminalShowKeyboardBarLegacyKey =
+      'tunn.terminal_show_keyboard_bar.v1';
   static const _terminalEnterSequenceKey = 'tunn.terminal_enter_sequence.v1';
   static const _terminalLastHarnessKey = 'tunn.terminal_last_harness.v1';
   static const _terminalRecentFoldersKey = 'tunn.terminal_recent_folders.v1';
 
   final KvStore _storage;
 
+  /// Loads persisted preferences. The iPad virtual keyboard bar preference
+  /// defaults off; explicitly saved values always win there.
   Future<ThemePreferences> load() async {
     final rawMode = await _storage.read(_themeModeKey);
     final rawPalette = await _storage.read(_paletteKey);
@@ -80,12 +94,19 @@ class ThemePreferencesRepository {
     final rawTerminalInputLineMode = await _storage.read(
       _terminalInputLineModeKey,
     );
+    final rawTerminalShowKeyboardBar = await _storage.read(
+      _terminalShowKeyboardBarKey,
+    );
+    final legacyTerminalShowKeyboardBar = rawTerminalShowKeyboardBar == null
+        ? await _storage.read(_terminalShowKeyboardBarLegacyKey)
+        : null;
+    final terminalShowKeyboardBarExplicit =
+        rawTerminalShowKeyboardBar != null ||
+        legacyTerminalShowKeyboardBar != null;
     final rawTerminalEnterSequence = await _storage.read(
       _terminalEnterSequenceKey,
     );
-    final rawTerminalLastHarness = await _storage.read(
-      _terminalLastHarnessKey,
-    );
+    final rawTerminalLastHarness = await _storage.read(_terminalLastHarnessKey);
     final rawTerminalRecentFolders = await _storage.read(
       _terminalRecentFoldersKey,
     );
@@ -120,6 +141,10 @@ class ThemePreferencesRepository {
           : rawTerminalMouseInput == 'true',
       terminalAutoResize: rawTerminalAutoResize == 'true',
       terminalInputLineMode: rawTerminalInputLineMode == 'true',
+      terminalShowKeyboardBar: rawTerminalShowKeyboardBar != null
+          ? rawTerminalShowKeyboardBar == 'true'
+          : false,
+      terminalShowKeyboardBarExplicit: terminalShowKeyboardBarExplicit,
       terminalEnterSequence: TerminalEnterSequence.values.firstWhere(
         (sequence) => sequence.name == rawTerminalEnterSequence,
         orElse: () => TerminalEnterSequence.cr,
@@ -165,6 +190,13 @@ class ThemePreferencesRepository {
       _terminalInputLineModeKey,
       preferences.terminalInputLineMode.toString(),
     );
+    if (preferences.terminalShowKeyboardBarExplicit) {
+      await _storage.write(
+        _terminalShowKeyboardBarKey,
+        preferences.terminalShowKeyboardBar.toString(),
+      );
+      await _storage.delete(_terminalShowKeyboardBarLegacyKey);
+    }
     await _storage.write(
       _terminalEnterSequenceKey,
       preferences.terminalEnterSequence.name,
@@ -183,7 +215,10 @@ class ThemePreferencesRepository {
     if (recentFolders.isEmpty) {
       await _storage.delete(_terminalRecentFoldersKey);
     } else {
-      await _storage.write(_terminalRecentFoldersKey, jsonEncode(recentFolders));
+      await _storage.write(
+        _terminalRecentFoldersKey,
+        jsonEncode(recentFolders),
+      );
     }
   }
 

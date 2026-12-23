@@ -409,6 +409,7 @@ void main() {
 
       expect(fakeSession.selectedTabs, contains('pane-2'));
       expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+      // Once unblocked, compact phone tabs keep the standard keyboard bar.
       expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
     },
   );

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/domain/dev_preview_host.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_dev_preview_model.dart';
@@ -289,7 +290,10 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
       final candidate =
           '${currentSession.scheme}://${currentSession.nodeName}.tunn:${currentSession.port}$trimmed';
       final uri = Uri.tryParse(candidate);
-      if (uri == null || uri.host.isEmpty || uri.port <= 0 || uri.port > 65535) {
+      if (uri == null ||
+          uri.host.isEmpty ||
+          uri.port <= 0 ||
+          uri.port > 65535) {
         return null;
       }
       return uri.toString();
@@ -304,7 +308,9 @@ class TerminalDevPreviewOverlay extends StatefulWidget {
       return uri.toString();
     }
     final hasScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(trimmed);
-    final candidate = hasScheme ? trimmed : '${currentSession.scheme}://$trimmed';
+    final candidate = hasScheme
+        ? trimmed
+        : '${currentSession.scheme}://$trimmed';
     final uri = Uri.tryParse(candidate);
     if (uri == null || uri.host.isEmpty) {
       return null;
@@ -538,9 +544,12 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
 
   Future<void> _openOptionsSheet() async {
     final session = widget.session;
-    await showModalBottomSheet<void>(
+    await showTunnAdaptiveSheet<void>(
       context: context,
+      useSafeArea: false,
+      maxWidth: 440,
       showDragHandle: true,
+      isScrollControlled: false,
       backgroundColor: widget.palette.panelFor(widget.brightness),
       builder: (sheetContext) => _DevPreviewOptionsSheet(
         session: session,

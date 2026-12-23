@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/platform/external_url_opener.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
@@ -70,9 +71,12 @@ Future<void> handleTerminalUrlTap({
   final resolvedUrl = inAppOnly
       ? rewriteLoopbackForNode(rawUrl, nodeName)
       : rawUrl;
-  final action = await showModalBottomSheet<TerminalUrlAction>(
+  final action = await showTunnAdaptiveSheet<TerminalUrlAction>(
     context: context,
+    useSafeArea: false,
+    maxWidth: 460,
     showDragHandle: true,
+    isScrollControlled: false,
     builder: (context) => TerminalUrlSheet(
       url: resolvedUrl,
       rewrittenFrom: resolvedUrl == rawUrl ? null : rawUrl,
@@ -123,10 +127,7 @@ Future<void> handleTerminalFilePathTap({
     String? initialDirectory,
   })
   onOpenFilesPanel,
-  required Future<void> Function(
-    TerminalSessionController session,
-    String path,
-  )
+  required Future<void> Function(TerminalSessionController session, String path)
   onOpenFileViewer,
   ResolvedTerminalFile? resolvedHint,
 }) async {
@@ -150,9 +151,12 @@ Future<void> handleTerminalFilePathTap({
       cwd: session.cwd,
     );
     if (cached != null) {
-      result = await showModalBottomSheet<TerminalFileSheetResult>(
+      result = await showTunnAdaptiveSheet<TerminalFileSheetResult>(
         context: context,
+        useSafeArea: false,
+        maxWidth: 460,
         showDragHandle: true,
+        isScrollControlled: false,
         builder: (context) => TerminalFileSheet(resolved: cached),
       );
     } else {
@@ -175,9 +179,12 @@ Future<void> handleTerminalFilePathTap({
             onError: (Object error, StackTrace _) =>
                 (resolved: null, error: error),
           );
-      result = await showModalBottomSheet<TerminalFileSheetResult>(
+      result = await showTunnAdaptiveSheet<TerminalFileSheetResult>(
         context: context,
+        useSafeArea: false,
+        maxWidth: 460,
         showDragHandle: true,
+        isScrollControlled: false,
         builder: (context) => TerminalFileSheet(
           initialTarget: target,
           initialPath: initialPath,
@@ -207,9 +214,12 @@ Future<void> handleTerminalFilePathTap({
         resolved == null) {
       return;
     }
-    result = await showModalBottomSheet<TerminalFileSheetResult>(
+    result = await showTunnAdaptiveSheet<TerminalFileSheetResult>(
       context: context,
+      useSafeArea: false,
+      maxWidth: 460,
       showDragHandle: true,
+      isScrollControlled: false,
       builder: (context) => TerminalFileSheet(resolved: resolved),
     );
   }

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/demo_mode.dart';
+import 'package:tunn_app/core/presentation/shell_layout_class.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -94,10 +95,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
     final controller = widget.controller;
     final pairing = controller.pairingPhase != PairingPhase.idle;
     final connecting = controller.status == RoomStatus.connecting;
-    final errors = [
-      ?controller.pairingError,
-      ?controller.errorMessage,
-    ];
+    final errors = [?controller.pairingError, ?controller.errorMessage];
     final showDemo = tunnDemoEnabled && widget.onOpenDemo != null;
     final Widget actions;
     if (pairing) {
@@ -115,6 +113,16 @@ class _OnboardingPageState extends State<OnboardingPage> {
         onPaste: _paste,
       );
     }
+    final pairingPanel = _PairingPanel(
+      errors: errors,
+      actions: actions,
+      showHostKeyReset: controller.isHostKeyMismatch,
+      onResetHostKey: () =>
+          unawaited(confirmResetRelayHostKey(context, controller)),
+    );
+    final demoEntry = showDemo
+        ? _DemoEntry(onOpenDemo: widget.onOpenDemo!)
+        : null;
     return Scaffold(
       appBar: AppBar(
         titleSpacing: _gutter,
@@ -133,48 +141,119 @@ class _OnboardingPageState extends State<OnboardingPage> {
       body: TunnBackdrop(
         palette: widget.palette,
         child: SafeArea(
-          // One composition, not three islands: the header sits over a single
-          // panel that pairs the steps with the actions that finish them, and
-          // the demo follows as a quieter row. The block rests a little above
-          // the optical centre (2:3 free space above:below); the column
-          // scrolls only when the screen (or a keyboard inset) is short.
           child: LayoutBuilder(
-            builder: (context, constraints) => SingleChildScrollView(
-              child: ConstrainedBox(
-                constraints: BoxConstraints(minHeight: constraints.maxHeight),
-                child: IntrinsicHeight(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(
-                      _gutter,
-                      TunnSpace.lg,
-                      _gutter,
-                      TunnSpace.xl,
+            builder: (context, constraints) {
+              final viewport = MediaQuery.sizeOf(context);
+              final isTabletWindow = isTabletShellWindow(
+                viewport,
+                defaultTargetPlatform,
+              );
+              // Only an iPad-class landscape window gets the two-column
+              // composition. Phones (including landscape iPhones) and
+              // non-iOS platforms stay in the single-column layout.
+              final isWide = isTabletWindow && viewport.width > viewport.height;
+              if (isWide) {
+                // Wide landscape tablet: centered two-column
+                // composition with brand context on the left and the pairing
+                // panel + demo entry on the right. Scrolls on short heights
+                // or when a soft keyboard inset reduces the viewport.
+                return SingleChildScrollView(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minHeight: constraints.maxHeight,
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        const Spacer(flex: 2),
-                        const _Header(),
-                        const SizedBox(height: TunnSpace.xxl),
-                        _PairingPanel(
-                          errors: errors,
-                          actions: actions,
-                          showHostKeyReset: controller.isHostKeyMismatch,
-                          onResetHostKey: () => unawaited(
-                            confirmResetRelayHostKey(context, controller),
+                    child: Center(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: TunnSpace.xxl,
+                          vertical: TunnSpace.xl,
+                        ),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            maxWidth: _wideMaxWidth,
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              const Expanded(flex: 10, child: _WideHeader()),
+                              const SizedBox(width: _wideColumnGap),
+                              Expanded(
+                                flex: 11,
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    pairingPanel,
+                                    if (demoEntry != null) ...[
+                                      const SizedBox(height: TunnSpace.md),
+                                      demoEntry,
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        if (showDemo) ...[
-                          const SizedBox(height: TunnSpace.md),
-                          _DemoEntry(onOpenDemo: widget.onOpenDemo!),
-                        ],
-                        const Spacer(flex: 3),
-                      ],
+                      ),
                     ),
                   ),
+                );
+              }
+              // Phone and portrait tablet: one composition, not three islands.
+              // The header sits over the pairing panel and the demo follows as
+              // a quieter row. Only iPad tablet windows cap the column width so
+              // portrait tablets don't stretch edge-to-edge; phones and other
+              // platforms keep the original full-width single column. The block
+              // rests a little above optical centre (2:3 free space
+              // above:below) and scrolls when the screen (or a keyboard inset)
+              // is short.
+              final compactColumn = IntrinsicHeight(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    _gutter,
+                    TunnSpace.lg,
+                    _gutter,
+                    TunnSpace.xl,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const Spacer(flex: 2),
+                      _Header(isTablet: isTabletWindow),
+                      const SizedBox(height: TunnSpace.xxl),
+                      pairingPanel,
+                      if (demoEntry != null) ...[
+                        const SizedBox(height: TunnSpace.md),
+                        demoEntry,
+                      ],
+                      const Spacer(flex: 3),
+                    ],
+                  ),
                 ),
-              ),
-            ),
+              );
+              if (!isTabletWindow) {
+                return SingleChildScrollView(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minHeight: constraints.maxHeight,
+                    ),
+                    child: compactColumn,
+                  ),
+                );
+              }
+              return SingleChildScrollView(
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minHeight: constraints.maxHeight,
+                      maxWidth: _compactMaxWidth + _gutter * 2,
+                    ),
+                    child: compactColumn,
+                  ),
+                ),
+              );
+            },
           ),
         ),
       ),
@@ -208,6 +287,18 @@ class _OnboardingPageState extends State<OnboardingPage> {
   }
 }
 
+/// Comfortable maximum width for the single-column layout on phones, portrait
+/// tablets, and compact split-view windows.
+const double _compactMaxWidth = 520.0;
+
+/// Comfortable maximum width for the two-column landscape iPad
+/// composition.
+const double _wideMaxWidth = 920.0;
+
+/// Horizontal breathing room between the left brand column and the right
+/// pairing column in the wide two-column layout.
+const double _wideColumnGap = 48.0;
+
 /// The horizontal gutter of the page's column, shared with the app-bar title
 /// so the title, the header and the panels hang off one left edge.
 const double _gutter = 20;
@@ -226,10 +317,35 @@ ButtonStyle _secondaryStyle(BuildContext context) => OutlinedButton.styleFrom(
   ),
 );
 
+/// The [TunnGlyph] framed with a subtle hairline ring so its dark plate reads
+/// cleanly against both dark and light backdrops.
+class _BrandGlyphBadge extends StatelessWidget {
+  const _BrandGlyphBadge({required this.size});
+
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(size * 12 / 64),
+        border: Border.all(
+          color: colorScheme.onSurface.withValues(alpha: 0.14),
+        ),
+      ),
+      child: TunnGlyph(size: size),
+    );
+  }
+}
+
 /// The brand mark over the title and the one-line promise under it, centred
-/// over the panel.
+/// over the panel on compact and portrait-tablet layouts.
 class _Header extends StatelessWidget {
-  const _Header();
+  const _Header({required this.isTablet});
+
+  final bool isTablet;
 
   @override
   Widget build(BuildContext context) {
@@ -238,17 +354,7 @@ class _Header extends StatelessWidget {
     return Column(
       key: const ValueKey('onboarding-header'),
       children: [
-        // The glyph's plate is the canvas colour; the ring gives it an edge.
-        DecoratedBox(
-          position: DecorationPosition.foreground,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(56 * 12 / 64),
-            border: Border.all(
-              color: colorScheme.onSurface.withValues(alpha: 0.14),
-            ),
-          ),
-          child: const TunnGlyph(size: 56),
-        ),
+        const _BrandGlyphBadge(size: 56),
         const SizedBox(height: TunnSpace.xl),
         Text(
           'Pair with your room',
@@ -259,10 +365,90 @@ class _Header extends StatelessWidget {
         ),
         const SizedBox(height: TunnSpace.sm),
         Text(
-          'Reach the machines in your tunn.sh room\nfrom this phone.',
+          isTablet
+              ? 'Reach the machines in your tunn.sh room\nfrom this device.'
+              : 'Reach the machines in your tunn.sh room\nfrom this phone.',
           textAlign: TextAlign.center,
           style: theme.textTheme.bodyMedium?.copyWith(
             color: colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// The left-aligned brand column paired beside [_PairingPanel] on wide
+/// landscape tablets and wide viewports.
+class _WideHeader extends StatelessWidget {
+  const _WideHeader();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    return Column(
+      key: const ValueKey('onboarding-header'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const _BrandGlyphBadge(size: 64),
+        const SizedBox(height: TunnSpace.xl),
+        Text(
+          'Pair with your room',
+          style: theme.textTheme.headlineLarge?.copyWith(
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: TunnSpace.md),
+        Text(
+          'Reach the machines in your tunn.sh room from this device.',
+          style: theme.textTheme.bodyLarge?.copyWith(
+            color: colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: TunnSpace.xl),
+        const _WideFeatureRow(
+          icon: Icons.terminal_rounded,
+          label: 'Interactive SSH terminals across your room',
+        ),
+        const SizedBox(height: TunnSpace.md),
+        const _WideFeatureRow(
+          icon: Icons.folder_outlined,
+          label: 'Browse and edit remote files over SFTP',
+        ),
+        const SizedBox(height: TunnSpace.md),
+        const _WideFeatureRow(
+          icon: Icons.verified_user_outlined,
+          label: 'Key-based pairing approved in ssh tunn.sh',
+        ),
+      ],
+    );
+  }
+}
+
+/// One quiet supporting highlight in [_WideHeader] to balance the pairing card
+/// on wide screens without competing with the primary pairing actions.
+class _WideFeatureRow extends StatelessWidget {
+  const _WideFeatureRow({required this.icon, required this.label});
+
+  final IconData icon;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    return Row(
+      children: [
+        TunnIconWell.icon(icon, size: 32),
+        const SizedBox(width: TunnSpace.md),
+        Expanded(
+          child: Text(
+            label,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: colorScheme.onSurfaceVariant,
+            ),
           ),
         ),
       ],

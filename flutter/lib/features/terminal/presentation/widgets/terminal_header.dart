@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/domain/tunnel_route.dart';
+import 'package:tunn_app/core/presentation/shell_layout_class.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_current_tab_chip.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header_badge.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 
 class TerminalHeader extends StatelessWidget {
@@ -13,13 +16,20 @@ class TerminalHeader extends StatelessWidget {
     required this.palette,
     required this.brightness,
     required this.onBack,
+    this.showBackButton = true,
+    this.leadingWorkspaceNav,
+    this.onClosePane,
     this.onOpenFiles,
     this.onOpenTabs,
+    this.onRevealTabInSidebar,
+    this.onNewTab,
     this.onTapResuming,
     this.autoResize = false,
     this.onToggleAutoResize,
     this.inputLineActive = false,
     this.onToggleKeyboardCompose,
+    this.keyboardBarVisible = false,
+    this.onToggleKeyboardBar,
     super.key,
   });
 
@@ -28,14 +38,36 @@ class TerminalHeader extends StatelessWidget {
   final Brightness brightness;
   final VoidCallback onBack;
 
+  /// Whether to show the leading back button (`true` on pushed mobile routes,
+  /// `false` when embedded inline in the wide workspace layout).
+  final bool showBackButton;
+
+  /// Optional leading workspace nav cluster (sidebar toggle + Inbox button)
+  /// shown while the sidebar is not inline. Null on pushed mobile routes.
+  final Widget? leadingWorkspaceNav;
+
+  /// Optional trailing close-pane button shown when embedded in the wide
+  /// widescreen layout.
+  final VoidCallback? onClosePane;
+
   /// Opens the in-terminal files panel; null hides the button (an older node
   /// without the files capability).
   final VoidCallback? onOpenFiles;
 
-  /// Opens the tab selector. The `[N]` button lives in the bottom key bar;
-  /// while a muxer reports tabs, a horizontal swipe on the header switches to
-  /// the previous / next tab. Null disables the swipe.
+  /// Opens the tab selector. The `[N]` button lives in the bottom key bar (not
+  /// on iPad, which has no All tabs entry); while a muxer reports tabs, a
+  /// horizontal swipe on the header switches to the previous / next tab. Null
+  /// disables the swipe.
   final VoidCallback? onOpenTabs;
+
+  /// Reveals the sidebar focused on the current tab. Non-null only on iPad
+  /// while the sidebar is not inline (hidden or floating); it then shows the
+  /// current-tab chip, which never closes the tab or opens All tabs.
+  final VoidCallback? onRevealTabInSidebar;
+
+  /// Opens the new-tab flow from a 44x44 `+` action (iPad only, where the
+  /// wide tab bar and its `+` are omitted). Null hides the button.
+  final VoidCallback? onNewTab;
 
   /// Opens the recovery sheet when the user taps the header's yellow `Resuming`
   /// chip while the transport link is detached.
@@ -58,9 +90,18 @@ class TerminalHeader extends StatelessWidget {
   /// button.
   final VoidCallback? onToggleKeyboardCompose;
 
+  /// Whether the terminal shortcut keyboard bar is currently visible.
+  final bool keyboardBarVisible;
+
+  /// Temporarily shows/hides the shortcut keyboard bar (iPad quick toggle).
+  /// Null hides the button.
+  final VoidCallback? onToggleKeyboardBar;
+
   @override
   Widget build(BuildContext context) {
     final foreground = palette.foregroundFor(brightness);
+    final isTablet = shellLayoutClassOf(context).isTablet;
+    final touchDimension = isTablet ? 44.0 : 40.0;
     final route = session.tunnelRoute;
     final onOpenTabs = this.onOpenTabs;
     final header = Container(
@@ -76,19 +117,26 @@ class TerminalHeader extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // The 40x40 actions set the floor, so the row is exactly 40px; with the
-          // 16px meta row this puts the gap between the title and the info text
-          // at ~11px (operator's 8–12 target), tighter than web's 48+24.
+          // Phone/compact keeps the original 40px row (59px header with the
+          // 18px meta row). iPad centers its 44x44 controls in a 48px row so
+          // their hover backgrounds get vertical breathing room.
           SizedBox(
-            height: 40,
+            height: isTablet ? 48 : 40,
             child: Row(
               children: [
-                _HeaderButton(
-                  tooltip: 'Room',
-                  icon: Icons.arrow_back_rounded,
-                  color: foreground,
-                  onPressed: onBack,
-                ),
+                if (showBackButton)
+                  _HeaderButton(
+                    tooltip: 'Room',
+                    icon: Icons.arrow_back_rounded,
+                    color: foreground,
+                    dimension: touchDimension,
+                    onPressed: onBack,
+                  )
+                else if (leadingWorkspaceNav != null) ...[
+                  leadingWorkspaceNav!,
+                  const SizedBox(width: 8),
+                ] else
+                  const SizedBox(width: 8),
                 Expanded(
                   child: Row(
                     children: [
@@ -106,7 +154,9 @@ class TerminalHeader extends StatelessWidget {
                         ),
                       ),
                       if (route != null) ...[
-                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: isTablet ? TerminalHeaderBadge.titleGap : 8,
+                        ),
                         TunnelRouteChip(
                           route: route,
                           palette: palette,
@@ -114,9 +164,34 @@ class TerminalHeader extends StatelessWidget {
                           onTap: route.linkDown ? onTapResuming : null,
                         ),
                       ],
+                      if (onRevealTabInSidebar != null &&
+                          session.tabs.isNotEmpty) ...[
+                        SizedBox(
+                          width: route != null
+                              ? TerminalHeaderBadge.gap
+                              : TerminalHeaderBadge.titleGap,
+                        ),
+                        Flexible(
+                          child: TerminalCurrentTabChip(
+                            session: session,
+                            palette: palette,
+                            brightness: brightness,
+                            onPressed: onRevealTabInSidebar!,
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
+                if (onNewTab != null)
+                  _HeaderButton(
+                    key: const Key('terminal_header_new_tab'),
+                    tooltip: 'New tab',
+                    icon: Icons.add_rounded,
+                    color: foreground,
+                    dimension: touchDimension,
+                    onPressed: onNewTab,
+                  ),
                 if (onToggleAutoResize != null)
                   _HeaderButton(
                     key: const Key('terminal_header_resize_toggle'),
@@ -127,6 +202,7 @@ class TerminalHeader extends StatelessWidget {
                     color: autoResize
                         ? palette.accentFor(brightness)
                         : foreground,
+                    dimension: touchDimension,
                     onPressed: onToggleAutoResize,
                   ),
                 if (onToggleKeyboardCompose != null)
@@ -136,14 +212,38 @@ class TerminalHeader extends StatelessWidget {
                     color: inputLineActive
                         ? palette.accentFor(brightness)
                         : foreground,
+                    dimension: touchDimension,
                     onPressed: onToggleKeyboardCompose,
+                  ),
+                if (onToggleKeyboardBar != null)
+                  _HeaderButton(
+                    key: const Key('terminal_header_keyboard_bar_toggle'),
+                    tooltip: keyboardBarVisible
+                        ? 'Hide keyboard bar'
+                        : 'Show keyboard bar',
+                    icon: Icons.keyboard_alt_outlined,
+                    color: keyboardBarVisible
+                        ? palette.accentFor(brightness)
+                        : foreground,
+                    dimension: touchDimension,
+                    onPressed: onToggleKeyboardBar,
                   ),
                 if (onOpenFiles != null)
                   _HeaderButton(
                     tooltip: 'Files',
                     icon: Icons.folder_open_rounded,
                     color: foreground,
+                    dimension: touchDimension,
                     onPressed: onOpenFiles,
+                  ),
+                if (onClosePane != null)
+                  _HeaderButton(
+                    key: const Key('terminal_header_close_pane'),
+                    tooltip: 'Close pane',
+                    icon: Icons.close_rounded,
+                    color: palette.mutedForegroundFor(brightness),
+                    dimension: touchDimension,
+                    onPressed: onClosePane,
                   ),
               ],
             ),
@@ -474,12 +574,16 @@ class _HeaderButton extends StatelessWidget {
     required this.icon,
     required this.color,
     required this.onPressed,
+    this.dimension = 40,
   });
 
   final String tooltip;
   final IconData icon;
   final Color color;
   final VoidCallback? onPressed;
+
+  /// The square tap target; 44 for touch-first actions.
+  final double dimension;
 
   @override
   Widget build(BuildContext context) {
@@ -490,7 +594,7 @@ class _HeaderButton extends StatelessWidget {
       icon: Icon(icon),
       onPressed: onPressed,
       style: IconButton.styleFrom(
-        minimumSize: const Size(40, 40),
+        minimumSize: Size.square(dimension),
         padding: EdgeInsets.zero,
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       ),
@@ -530,21 +634,48 @@ class TunnelRouteChip extends StatelessWidget {
             _ => palette.mutedForegroundFor(brightness),
           };
     final label = resuming ? 'Resuming' : tunnelRouteLabel(route);
-    final pill = Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: color.withValues(alpha: 0.35)),
-      ),
+    if (!shellLayoutClassOf(context).isTablet) {
+      final pill = Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: color.withValues(alpha: 0.35)),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: color,
+            fontSize: 10.5,
+            fontWeight: FontWeight.w600,
+            height: 1.1,
+          ),
+        ),
+      );
+      if (!resuming || onTap == null) {
+        return pill;
+      }
+      return Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(8),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 8),
+            child: pill,
+          ),
+        ),
+      );
+    }
+    final pill = TerminalHeaderBadge(
+      palette: palette,
+      brightness: brightness,
+      tint: color,
       child: Text(
         label,
-        style: TextStyle(
-          color: color,
-          fontSize: 10.5,
-          fontWeight: FontWeight.w600,
-          height: 1.1,
-        ),
+        maxLines: 1,
+        softWrap: false,
+        style: TerminalHeaderBadge.labelStyle(color),
       ),
     );
     if (!resuming || onTap == null) {
@@ -554,10 +685,10 @@ class TunnelRouteChip extends StatelessWidget {
       type: MaterialType.transparency,
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 8),
-          child: pill,
+        borderRadius: BorderRadius.circular(TerminalHeaderBadge.radius),
+        child: SizedBox(
+          height: TerminalHeaderBadge.minTapHeight,
+          child: Center(widthFactor: 1, child: pill),
         ),
       ),
     );

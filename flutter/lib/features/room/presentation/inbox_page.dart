@@ -29,6 +29,7 @@ class InboxPage extends StatefulWidget {
     required this.actions,
     this.pushHint = const InboxPushHintConfig(),
     this.options = const InboxPageOptions(),
+    this.onCloseDrawer,
     super.key,
   });
 
@@ -39,6 +40,10 @@ class InboxPage extends StatefulWidget {
   final InboxPageActions actions;
   final InboxPushHintConfig pushHint;
   final InboxPageOptions options;
+
+  /// Optional close callback when [InboxPage] is hosted inside the wide
+  /// workspace Right Drawer; null on mobile tab routes.
+  final VoidCallback? onCloseDrawer;
 
   @override
   State<InboxPage> createState() => _InboxPageState();
@@ -78,6 +83,15 @@ class _InboxPageState extends State<InboxPage> {
 
         return Scaffold(
           appBar: AppBar(
+            automaticallyImplyLeading: widget.onCloseDrawer == null,
+            leading: widget.onCloseDrawer == null
+                ? null
+                : IconButton(
+                    key: const ValueKey('wide-inbox-drawer-close'),
+                    icon: const Icon(Icons.close_rounded),
+                    tooltip: 'Close inbox',
+                    onPressed: widget.onCloseDrawer,
+                  ),
             title: const Text('Inbox'),
             actions: [
               if (showMarkAllRead)
@@ -87,21 +101,22 @@ class _InboxPageState extends State<InboxPage> {
                   tooltip: 'Mark all read',
                   onPressed: widget.actions.onMarkAllRead,
                 ),
-              ...buildRoomAppBarActions(
-                context: context,
-                controller: widget.controller,
-                hasOpenWork: widget.hasOpenWork,
-                onOpenAppearance: widget.actions.onOpenAppearance,
-                onOpenNetwork: widget.actions.onOpenNetwork,
-                networkSubtitle: widget.actions.networkSubtitle,
-                onSendFeedback: widget.actions.onSendFeedback,
-                onDisconnect: widget.actions.onDisconnect,
-                activeWebTabCount: widget.actions.activeWebTabCount,
-                onOpenWebHub: widget.actions.onOpenWebHub,
-                webHubButtonKey: const ValueKey('inbox-appbar-web-hub'),
-                webHubBadgeKey: const ValueKey('inbox-web-hub-badge'),
-                bodyOwnsInitialLoading: true,
-              ),
+              if (widget.onCloseDrawer == null)
+                ...buildRoomAppBarActions(
+                  context: context,
+                  controller: widget.controller,
+                  hasOpenWork: widget.hasOpenWork,
+                  onOpenAppearance: widget.actions.onOpenAppearance,
+                  onOpenNetwork: widget.actions.onOpenNetwork,
+                  networkSubtitle: widget.actions.networkSubtitle,
+                  onSendFeedback: widget.actions.onSendFeedback,
+                  onDisconnect: widget.actions.onDisconnect,
+                  activeWebTabCount: widget.actions.activeWebTabCount,
+                  onOpenWebHub: widget.actions.onOpenWebHub,
+                  webHubButtonKey: const ValueKey('inbox-appbar-web-hub'),
+                  webHubBadgeKey: const ValueKey('inbox-web-hub-badge'),
+                  bodyOwnsInitialLoading: true,
+                ),
             ],
           ),
           body: TunnBackdrop(
@@ -123,14 +138,12 @@ class _InboxPageState extends State<InboxPage> {
     if (room == null || projection == null) {
       if (widget.controller.status == RoomStatus.error) {
         return _InboxErrorState(
-          message:
-              widget.controller.errorMessage ?? 'Could not load the room.',
+          message: widget.controller.errorMessage ?? 'Could not load the room.',
           isHostKeyMismatch: widget.controller.isHostKeyMismatch,
           onRetry: widget.controller.refresh,
           onReenroll: widget.actions.onDisconnect,
-          onResetHostKey: () => unawaited(
-            confirmResetRelayHostKey(context, widget.controller),
-          ),
+          onResetHostKey: () =>
+              unawaited(confirmResetRelayHostKey(context, widget.controller)),
         );
       }
       return const TunnSurfaceOverlay(
@@ -347,7 +360,9 @@ class _InboxFilterBar extends StatelessWidget {
         button: true,
         selected: isSelected,
         child: Material(
-          color: isSelected ? scheme.surfaceContainerHighest : Colors.transparent,
+          color: isSelected
+              ? scheme.surfaceContainerHighest
+              : Colors.transparent,
           borderRadius: BorderRadius.circular(7),
           child: InkWell(
             key: segmentKey,
@@ -876,9 +891,7 @@ class _PushDeniedHintBanner extends StatelessWidget {
       decoration: BoxDecoration(
         color: scheme.surfaceContainerHigh,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: scheme.outlineVariant.withValues(alpha: 0.6),
-        ),
+        border: Border.all(color: scheme.outlineVariant.withValues(alpha: 0.6)),
       ),
       child: Row(
         children: [

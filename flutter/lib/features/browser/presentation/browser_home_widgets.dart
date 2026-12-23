@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/adaptive_modal_sheet.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
@@ -46,10 +47,15 @@ class BrowserSheetBody extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final wide = isAdaptiveSheetWide(context);
     final column = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [...children, const SizedBox(height: TunnSpace.sm)],
+      children: [
+        if (wide) const SizedBox(height: TunnSpace.lg),
+        ...children,
+        SizedBox(height: wide ? TunnSpace.md : TunnSpace.sm),
+      ],
     );
     return SafeArea(
       child: scrollable ? SingleChildScrollView(child: column) : column,
@@ -515,14 +521,13 @@ Future<BrowserBookmarkDraft?> showBrowserBookmarkEditSheet(
   BuildContext context, {
   required BrowserBookmark bookmark,
 }) {
-  return showModalBottomSheet<BrowserBookmarkDraft>(
+  return showTunnAdaptiveSheet<BrowserBookmarkDraft>(
     context: context,
+    useSafeArea: false,
+    maxWidth: 440,
     showDragHandle: true,
-    isScrollControlled: true,
     builder: (context) => Padding(
-      padding: EdgeInsets.only(
-        bottom: MediaQuery.viewInsetsOf(context).bottom,
-      ),
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: BrowserBookmarkEditSheet(bookmark: bookmark),
     ),
   );
@@ -535,10 +540,7 @@ Future<void> editBrowserBookmark(
   required BrowserWorkspaceController workspace,
   required BrowserBookmark bookmark,
 }) async {
-  final draft = await showBrowserBookmarkEditSheet(
-    context,
-    bookmark: bookmark,
-  );
+  final draft = await showBrowserBookmarkEditSheet(context, bookmark: bookmark);
   if (draft == null) {
     return;
   }
@@ -595,11 +597,7 @@ class BrowserRecentTile extends StatelessWidget {
 /// The port picker for one node: quick chips plus a custom port field. Pops the
 /// chosen port, or null when dismissed.
 class BrowserPortSheet extends StatefulWidget {
-  const BrowserPortSheet({
-    required this.node,
-    required this.ports,
-    super.key,
-  });
+  const BrowserPortSheet({required this.node, required this.ports, super.key});
 
   final RoomNode node;
   final List<int> ports;
@@ -696,16 +694,15 @@ Future<int?> showBrowserPortSheet(
   required RoomNode node,
   required List<int> ports,
 }) {
-  return showModalBottomSheet<int>(
+  return showTunnAdaptiveSheet<int>(
     context: context,
-    isScrollControlled: true,
+    useSafeArea: false,
+    maxWidth: 440,
     showDragHandle: true,
     // Flutter's modal bottom sheet does not apply viewInsets on its own, so
     // pad by the keyboard height to keep the custom-port field above it.
     builder: (context) => Padding(
-      padding: EdgeInsets.only(
-        bottom: MediaQuery.viewInsetsOf(context).bottom,
-      ),
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: BrowserPortSheet(node: node, ports: ports),
     ),
   );

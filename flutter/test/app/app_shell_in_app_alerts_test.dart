@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
@@ -61,8 +62,11 @@ RoomInfo _buildRoom({
 );
 
 void main() {
-  Future<void> settle(WidgetTester tester) =>
-      settleAppShell(tester, frames: 12, step: const Duration(milliseconds: 25));
+  Future<void> settle(WidgetTester tester) => settleAppShell(
+    tester,
+    frames: 12,
+    step: const Duration(milliseconds: 25),
+  );
 
   Future<void> mountShell(
     WidgetTester tester, {
@@ -231,7 +235,10 @@ void main() {
       );
       await settle(tester);
       expectAlertText('Unit test failure');
-      expect(find.byKey(const ValueKey('in-app-alert-overflow')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('in-app-alert-overflow')),
+        findsOneWidget,
+      );
       expect(find.text('+1'), findsOneWidget);
 
       // Tapping +1 navigates to Inbox tab and clears the banner.
@@ -242,6 +249,194 @@ void main() {
         find.byKey(const ValueKey('inbox-item:build-box:p-err')),
         findsOneWidget,
       );
+    },
+  );
+
+  testWidgets(
+    'wide iPad workspace and embedded terminal show in-app alerts while the Inbox drawer suppresses them',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.view.physicalSize = const Size(1194, 834);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final wsSession = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 'p-wide', title: 'main', active: true)],
+        ),
+      );
+      final shell = await bootShell(
+        tester,
+        sessions: {'workstation-a': wsSession},
+      );
+
+      // Wide workspace (no bottom-tab Inbox page) still surfaces banners.
+      shell.controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: [
+            _agent(
+              'p-wide',
+              'wide-blocked',
+              app: 'claude',
+              kind: AgentBlockedKind.permission,
+              msg: 'Allow wide command?',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(alertCard(), findsOneWidget);
+      expectAlertText('Allow wide command?');
+
+      // Opening the Inbox right drawer dismisses the banner and suppresses new
+      // ones while the drawer is in front of the workspace.
+      await tester.tap(find.byKey(const ValueKey('wide-sidebar-inbox-entry')));
+      await settle(tester);
+      expect(find.byKey(const ValueKey('wide-inbox-drawer')), findsOneWidget);
+      expect(alertCard(), findsNothing);
+
+      shell.controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: [
+            _agent(
+              'p-wide',
+              'wide-blocked',
+              app: 'claude',
+              kind: AgentBlockedKind.permission,
+              msg: 'Allow wide command?',
+            ),
+          ],
+          buildBoxAgents: [
+            _agent(
+              'p-drawer',
+              'drawer-blocked',
+              app: 'codex',
+              kind: AgentBlockedKind.question,
+              msg: 'Drawer-time alert',
+              since: '2026-12-06T09:04:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(alertCard(), findsNothing);
+
+      // Closing the drawer does not retroactively fire the suppressed alert.
+      await tester.tap(find.byKey(const ValueKey('wide-inbox-drawer-close')));
+      await settle(tester);
+      expect(alertCard(), findsNothing);
+
+      // Embedded iPad terminal counts as viewing the terminal: non-watched
+      // alerts still show their banner.
+      await tester.tap(
+        find.byKey(const ValueKey('wide-node-row-workstation-a')),
+      );
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+
+      shell.controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: [
+            _agent(
+              'p-wide',
+              'wide-blocked',
+              app: 'claude',
+              kind: AgentBlockedKind.permission,
+              msg: 'Allow wide command?',
+            ),
+          ],
+          buildBoxAgents: [
+            _agent(
+              'p-drawer',
+              'drawer-blocked',
+              app: 'codex',
+              kind: AgentBlockedKind.question,
+              msg: 'Drawer-time alert',
+              since: '2026-12-06T09:04:00Z',
+            ),
+            _agent(
+              'p-term',
+              'term-blocked',
+              app: 'codex',
+              kind: AgentBlockedKind.question,
+              msg: 'Embedded terminal alert',
+              since: '2026-12-06T09:05:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(alertCard(), findsOneWidget);
+      expectAlertText('Embedded terminal alert');
+    },
+  );
+
+  testWidgets(
+    'portrait iPad alert tap closes the open sidebar overlay before focusing the target',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.view.physicalSize = const Size(834, 1194);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final wsSession = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 'p-wide', title: 'main', active: true)],
+        ),
+      );
+      final boxSession = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 'p-target', title: 'build', active: true)],
+        ),
+      );
+      final shell = await bootShell(
+        tester,
+        sessions: {'workstation-a': wsSession, 'build-box': boxSession},
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('wide-node-row-workstation-a')),
+      );
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+
+      // Open the portrait overlay sidebar; an alert on another node still
+      // surfaces above the workspace.
+      await tester.tap(find.byKey(const ValueKey('wide-sidebar-toggle')));
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('tablet-sidebar-overlay')),
+        findsOneWidget,
+      );
+      shell.controller.applyWatchedRoom(
+        _buildRoom(
+          buildBoxAgents: [
+            _agent(
+              'p-target',
+              'build-blocked',
+              app: 'codex',
+              kind: AgentBlockedKind.question,
+              msg: 'Overlay alert target',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(alertCard(), findsOneWidget);
+
+      await tester.tap(alertCard());
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('tablet-sidebar-overlay')),
+        findsNothing,
+      );
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(shell.workspace.activeSession?.host.name, 'build-box');
+      expect(tester.takeException(), isNull);
     },
   );
 
@@ -781,8 +976,9 @@ void main() {
 
       // Must NOT have auto-read while backgrounded!
       expect(
-        (await shell.inboxRepo.load('room-a'))
-            .every((e) => e.status == InboxItemStatus.unread),
+        (await shell.inboxRepo.load(
+          'room-a',
+        )).every((e) => e.status == InboxItemStatus.unread),
         isTrue,
       );
     },
@@ -1246,9 +1442,7 @@ void main() {
       await mountAppShell(
         tester,
         roomController: controller,
-        deps: AppShellDeps(
-          inboxRepository: KvInboxRepository(MemoryKvStore()),
-        ),
+        deps: AppShellDeps(inboxRepository: KvInboxRepository(MemoryKvStore())),
         frames: 12,
         step: const Duration(milliseconds: 25),
       );

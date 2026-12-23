@@ -1,19 +1,26 @@
 part of 'app_shell.dart';
 
 extension _AppShellInbox on _AppShellState {
-  Widget _buildInboxPage(RoomController controller) {
+  Widget _buildInboxPage(
+    RoomController controller, {
+    VoidCallback? onCloseDrawer,
+    ValueChanged<InboxProjectionItem>? onOpenItemOverride,
+    VoidCallback? onOpenRoomTabOverride,
+  }) {
     final push = widget.deps.pushController;
     Widget buildPage({required bool showDeniedHint}) => InboxPage(
       controller: controller,
       hasOpenWork: _hasOpenWork,
       palette: widget.themeController.palette,
       entries: _inboxCoordinator.entries,
+      onCloseDrawer: onCloseDrawer,
       actions: InboxPageActions(
         onMarkRead: _inboxCoordinator.markRead,
         onMarkUnread: _inboxCoordinator.markUnread,
         onMarkAllRead: _inboxCoordinator.markAllRead,
-        onOpenItem: _onOpenInboxItem,
-        onOpenRoomTab: () => _navigationCoordinator.selectTab(1),
+        onOpenItem: onOpenItemOverride ?? _onOpenInboxItem,
+        onOpenRoomTab:
+            onOpenRoomTabOverride ?? () => _navigationCoordinator.selectTab(1),
         onOpenAppearance: _openAppearance,
         onOpenNetwork: () => unawaited(_openNetwork()),
         networkSubtitle: formatNetworkSummary(
@@ -46,6 +53,53 @@ extension _AppShellInbox on _AppShellState {
       builder: (context, _) =>
           buildPage(showDeniedHint: push?.showDeniedHint ?? false),
     );
+  }
+
+  Future<void> _openInboxDrawer(RoomController controller) async {
+    if (_inboxDrawerOpen || !mounted) return;
+    _inboxDrawerOpen = true;
+    _alertController.dismiss();
+    _closeOverlaySidebar();
+    try {
+      await showTunnAdaptiveSheet<void>(
+        context: context,
+        widePresentation: AdaptiveWidePresentation.rightDrawer,
+        drawerWidth: 400,
+        wideSurfaceKey: const ValueKey('wide-inbox-drawer'),
+        backgroundColor: widget.themeController.palette.canvasFor(
+          Theme.of(context).brightness,
+        ),
+        builder: (drawerContext) => ListenableBuilder(
+          listenable: Listenable.merge([
+            widget.roomController,
+            _inboxCoordinator,
+            _navigationCoordinator,
+            widget.themeController,
+          ]),
+          builder: (context, _) => _buildInboxPage(
+            controller,
+            onCloseDrawer: () => Navigator.of(drawerContext).maybePop(),
+            onOpenItemOverride: (item) {
+              final node = item.liveNode;
+              if (node != null && (node.online || node.sleeping)) {
+                Navigator.of(drawerContext).pop();
+              }
+              _onOpenInboxItem(item);
+            },
+            onOpenRoomTabOverride: () {
+              Navigator.of(drawerContext).pop();
+              if (_tabletOverlaySidebarActive) {
+                _openOverlaySidebar();
+              } else {
+                _setSidebarVisible(true);
+              }
+            },
+          ),
+        ),
+      );
+    } finally {
+      _inboxDrawerOpen = false;
+    }
   }
 
   void _onOpenInboxItem(InboxProjectionItem item) {
