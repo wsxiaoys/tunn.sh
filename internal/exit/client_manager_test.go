@@ -2310,3 +2310,208 @@ func TestClientCloseWaitsForInFlightProbeGoroutines(t *testing.T) {
 		t.Fatal("Close() returned before probe goroutine finished")
 	}
 }
+
+func TestClientResetCancelsInFlightRedialAndUnblocksWaiters(t *testing.T) {
+	initialSess := &fakeExitSession{node: "initial"}
+	staleSess := &fakeExitSession{node: "stale"}
+	freshSess := &fakeExitSession{node: "fresh"}
+
+	redialStarted := make(chan struct{})
+	redialCanceled := make(chan struct{})
+	releaseStaleDial := make(chan struct{})
+	var dialCount atomic.Int32
+
+	c := NewClient(ClientConfig{
+		IdleTimeout: 15 * time.Minute,
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			switch dialCount.Add(1) {
+			case 1:
+				return DialResult{Session: initialSess, PathKind: "direct-wan"}, nil
+			case 2:
+				close(redialStarted)
+				<-ctx.Done()
+				close(redialCanceled)
+				// Hold the stale dial slightly longer even after ctx cancellation
+				// to verify post-Reset callers are unblocked immediately and do not
+				// wait on the stale dial's waitCh.
+				<-releaseStaleDial
+				return DialResult{Session: staleSess, PathKind: "direct-wan"}, nil
+			default:
+				return DialResult{Session: freshSess, PathKind: "direct-wan"}, nil
+			}
+		},
+	})
+	defer c.Close()
+
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
+		t.Fatalf("Select(exit-a): %v", err)
+	}
+	c.Reset()
+
+	// Start a lazy redial with an unbounded context (matching tun.Engine.runExitUDPSession).
+	g1Err := make(chan error, 1)
+	go func() {
+		conn, err := c.DialTCP(context.Background(), "example.com", 443)
+		if err == nil {
+			_ = conn.Close()
+		}
+		g1Err <- err
+	}()
+
+	select {
+	case <-redialStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for lazy redial to start")
+	}
+
+	// Start a concurrent waiter blocked on c.dialWait.
+	g2Err := make(chan error, 1)
+	go func() {
+		wctx, wcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer wcancel()
+		conn, err := c.DialTCP(wctx, "example.com", 443)
+		if err == nil {
+			_ = conn.Close()
+		}
+		g2Err <- err
+	}()
+	// Give g2 a moment to enter c.dialWait.
+	time.Sleep(15 * time.Millisecond)
+
+	// Simulate roam Reset() while the pre-roam redial is still hung.
+	c.Reset()
+
+	select {
+	case <-redialCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Reset() did not cancel in-flight redial context")
+	}
+
+	// Before the stale dial has even returned, a fresh DialTCP must succeed
+	// immediately instead of blocking behind the stale dialWait until timeout.
+	dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer dcancel()
+	conn, err := c.DialTCP(dctx, "example.com", 443)
+	if err != nil {
+		t.Fatalf("DialTCP after Reset while stale redial unwinding: %v", err)
+	}
+	_ = conn.Close()
+
+	if got := c.Status(); got != StatusDirectWAN {
+		t.Fatalf("Status after post-Reset redial = %q, want %q", got, StatusDirectWAN)
+	}
+
+	// The pre-Reset waiter must have woken up and succeeded on the fresh session.
+	select {
+	case err := <-g2Err:
+		if err != nil {
+			t.Fatalf("waiter DialTCP failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pre-Reset waiter did not unblock after Reset()")
+	}
+
+	// Now let the canceled stale dial unwind and return a session; commitDial
+	// must discard & close it without disturbing the fresh session, and g1 must
+	// loop around onto the fresh session.
+	close(releaseStaleDial)
+
+	select {
+	case err := <-g1Err:
+		if err != nil {
+			t.Fatalf("original OpenUDP caller failed after Reset: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("original OpenUDP caller did not complete after stale dial unwound")
+	}
+
+	if staleSess.closed.Load() != 1 {
+		t.Fatalf("stale dial session closed count = %d, want 1", staleSess.closed.Load())
+	}
+	if freshSess.closed.Load() != 0 {
+		t.Fatalf("fresh session was unexpectedly closed")
+	}
+	if got := c.Status(); got != StatusDirectWAN {
+		t.Fatalf("Status after stale dial unwound = %q, want %q", got, StatusDirectWAN)
+	}
+}
+
+func TestClientClearAndCloseCancelInFlightRedialAndWakeWaiters(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		action  func(*Client)
+		wantErr error
+	}{
+		{
+			name:    "clear",
+			action:  func(c *Client) { c.Clear() },
+			wantErr: ErrNoExitNode,
+		},
+		{
+			name:    "close",
+			action:  func(c *Client) { _ = c.Close() },
+			wantErr: ErrClientClosed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			redialStarted := make(chan struct{})
+			redialCanceled := make(chan struct{})
+			var dialCount atomic.Int32
+
+			c := NewClient(ClientConfig{
+				IdleTimeout: 15 * time.Minute,
+				Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+					if dialCount.Add(1) == 1 {
+						return DialResult{Session: &fakeExitSession{node: node.Name}, PathKind: "direct-wan"}, nil
+					}
+					close(redialStarted)
+					<-ctx.Done()
+					close(redialCanceled)
+					return DialResult{}, ctx.Err()
+				},
+			})
+			defer c.Close()
+
+			if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
+				t.Fatalf("Select: %v", err)
+			}
+			c.Reset()
+
+			g1Err := make(chan error, 1)
+			go func() {
+				_, err := c.DialTCP(context.Background(), "example.com", 443)
+				g1Err <- err
+			}()
+			select {
+			case <-redialStarted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for redial")
+			}
+
+			waiterErr := make(chan error, 1)
+			go func() {
+				_, err := c.DialTCP(context.Background(), "example.com", 443)
+				waiterErr <- err
+			}()
+			time.Sleep(15 * time.Millisecond)
+
+			tc.action(c)
+
+			select {
+			case <-redialCanceled:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s did not cancel in-flight redial", tc.name)
+			}
+			for _, ch := range []chan error{g1Err, waiterErr} {
+				select {
+				case err := <-ch:
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("caller err = %v, want %v", err, tc.wantErr)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("caller blocked after %s", tc.name)
+				}
+			}
+		})
+	}
+}
