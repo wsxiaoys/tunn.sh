@@ -236,6 +236,41 @@ void main() {
       expect(copied.status, NodeStatus.sleeping);
     });
 
+    test('devices_for_device_caller', () {
+      final wire = cases['devices_for_device_caller']!;
+      final info = RoomInfo.fromJson(wire);
+      expect(info.room, 'calm-otter-42');
+      expect(info.self, 'dev');
+      expect(info.devices, hasLength(2));
+
+      final d0 = info.devices[0];
+      expect(d0.name, 'dev');
+      expect(d0.fingerprint, expectedDevFingerprint);
+      expect(d0.isSelf, isTrue);
+      expect(d0.addedAt, DateTime.utc(2026, 12, 5, 10));
+
+      final d1 = info.devices[1];
+      expect(d1.name, 'phone');
+      expect(
+        d1.fingerprint,
+        'SHA256:TwNiJoKCQWluNzT7uFDS0tmFUkAzf0giqbjEjYSACHE',
+      );
+      expect(d1.isSelf, isFalse);
+      expect(d1.addedAt, DateTime.utc(2026, 12, 6, 8, 15));
+
+      final roundTripped = RoomInfo.fromJson(info.toJson());
+      expect(roundTripped.devices, info.devices);
+    });
+
+    test('devices_omitted_for_node_caller', () {
+      final wire = cases['devices_omitted_for_node_caller']!;
+      final info = RoomInfo.fromJson(wire);
+      expect(info.room, 'calm-otter-42');
+      expect(info.self, 'worker');
+      expect(info.devices, isEmpty);
+      expect(info.toJson().containsKey('devices'), isFalse);
+    });
+
     test('edge: null_nodes_and_cached_relay_host_key', () {
       final wire = edgeCases['null_nodes_and_cached_relay_host_key']!;
       final info = RoomInfo.fromJson(wire);
@@ -422,6 +457,55 @@ void main() {
         'online': true,
       });
       expect(legacyOnly.status, NodeStatus.offline);
+    });
+
+    test('legacy cached room without devices key parses and round-trips', () {
+      final info = RoomInfo.fromJson(const {
+        'room': 'legacy-room-1',
+        'self': 'phone',
+        'nodes': [
+          {'name': 'box', 'status': 'online', 'platform': 'linux/amd64'},
+        ],
+      });
+      expect(info.devices, isEmpty);
+      final encoded = info.toJson();
+      expect(encoded.containsKey('devices'), isFalse);
+      final roundTripped = RoomInfo.fromJson(encoded);
+      expect(roundTripped.devices, isEmpty);
+      expect(roundTripped.nodes.single.name, 'box');
+    });
+
+    test('malformed devices field parses without throwing', () {
+      final nonList = RoomInfo.fromJson(const {
+        'room': 'r1',
+        'self': 'dev',
+        'nodes': [],
+        'devices': 'nope',
+      });
+      expect(nonList.devices, isEmpty);
+
+      final mixedList = RoomInfo.fromJson(const {
+        'room': 'r1',
+        'self': 'dev',
+        'nodes': [],
+        'devices': [
+          123,
+          null,
+          {
+            'name': 'valid-dev',
+            'fingerprint': 'SHA256:abc',
+            'self': true,
+            'added': 'not-a-date',
+          },
+        ],
+      });
+      expect(mixedList.devices, hasLength(1));
+      expect(mixedList.devices.single.name, 'valid-dev');
+      expect(mixedList.devices.single.isSelf, isTrue);
+      expect(
+        mixedList.devices.single.addedAt,
+        DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+      );
     });
   });
 }

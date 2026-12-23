@@ -1,5 +1,6 @@
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_management.dart';
 
 /// Persistence for the room client's identity and relay address, both held in
 /// the device's secure storage.
@@ -37,4 +38,12 @@ abstract interface class RoomRepository {
 
   /// Caches [room] as the last-known room; null clears the cache.
   Future<void> saveCachedRoom(RoomInfo? room);
+
+  /// Loads the locally persisted active invite, or null if none is stored (or
+  /// the stored payload is unreadable).
+  Future<ActiveInvite?> loadActiveInvite();
+
+  /// Persists [invite] so an active invite survives suspend/relaunch; null
+  /// clears the stored invite.
+  Future<void> saveActiveInvite(ActiveInvite? invite);
 }

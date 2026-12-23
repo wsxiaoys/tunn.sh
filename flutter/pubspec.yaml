@@ -26,6 +26,7 @@ dependencies:
   markdown_engine: 0.2.1
   markdown_engine_flutter: 0.2.1
   mobile_scanner: ^7.5.0
+  qr: ^3.0.1
   re_highlight: ^0.0.3
   video_player: ^2.14.1
 

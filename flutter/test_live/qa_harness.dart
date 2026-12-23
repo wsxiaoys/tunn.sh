@@ -17,6 +17,7 @@ import 'package:tunn_app/core/native/tunn_dial_library.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_repository.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
@@ -154,6 +155,12 @@ class QaRoomRepository implements RoomRepository {
 
   @override
   Future<void> saveCachedRoom(RoomInfo? room) async {}
+
+  @override
+  Future<ActiveInvite?> loadActiveInvite() async => null;
+
+  @override
+  Future<void> saveActiveInvite(ActiveInvite? invite) async {}
 }
 
 class _UnusedRoomClient implements RoomClient {

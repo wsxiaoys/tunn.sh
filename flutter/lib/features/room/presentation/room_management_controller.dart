@@ -1,35 +1,38 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_management.dart';
 
 /// Presentation controller for in-app room management: active node/device
-/// invites, member lists, and room lifecycle actions.
+/// invites (with visibility-scoped polling), member lists, and room lifecycle
+/// actions.
 class RoomManagementController extends ChangeNotifier {
   RoomManagementController({
-    RoomManagementService? service,
-    String roomId = 'calm-otter-42',
+    required RoomManagementService service,
     DateTime Function()? clock,
-  }) : _service =
-           service ?? MockRoomManagementService(roomId: roomId, clock: clock),
-       _clock = clock ?? DateTime.now {
-    final mock = _service;
-    if (mock is MockRoomManagementService) {
-      _nodes = mock.nodesSnapshot;
-      _devices = mock.devicesSnapshot;
-      _activeInvite = mock.activeInviteSnapshot;
-      _roomClosed = mock.isClosed;
-    }
-  }
+    Duration invitePollInterval = const Duration(seconds: 1),
+  }) : _service = service,
+       _clock = clock ?? DateTime.now,
+       _invitePollInterval = invitePollInterval;
 
   final RoomManagementService _service;
   final DateTime Function() _clock;
+  final Duration _invitePollInterval;
 
   List<RoomNode> _nodes = const <RoomNode>[];
   List<RoomDevice> _devices = const <RoomDevice>[];
   ActiveInvite? _activeInvite;
+  String? _inviteNotice;
   bool _busy = false;
   String? _errorMessage;
   bool _roomClosed = false;
+  bool _disposed = false;
+
+  int _inviteViewCount = 0;
+  Timer? _invitePollTimer;
+  bool _pollInFlight = false;
 
   String get roomId => _service.roomId;
   DateTime Function() get clock => _clock;
@@ -43,10 +46,47 @@ class RoomManagementController extends ChangeNotifier {
   /// At least one device must remain authorized in the room.
   bool get canRevokeDevice => _devices.length > 1;
 
+  /// Returns and clears the one-shot terminal invite notice (e.g. approved,
+  /// denied, cancelled, expired) so the UI renders it once.
+  String? takeInviteNotice() {
+    final notice = _inviteNotice;
+    _inviteNotice = null;
+    return notice;
+  }
+
   void clearError() {
     if (_errorMessage == null) return;
     _errorMessage = null;
-    notifyListeners();
+    _notify();
+  }
+
+  /// Registers a visible invite surface (RoomPage banner or invite sheet) so
+  /// `invite status` polling runs while an active invite exists.
+  void registerInviteView() {
+    if (_disposed) return;
+    _inviteViewCount += 1;
+    _syncInvitePolling();
+  }
+
+  /// Unregisters a previously registered invite surface. Stops polling when
+  /// the last visible surface closes.
+  void unregisterInviteView() {
+    if (_inviteViewCount > 0) {
+      _inviteViewCount -= 1;
+    }
+    _syncInvitePolling();
+  }
+
+  /// Restores any persisted unexpired invite and refreshes the member lists.
+  Future<void> restore() async {
+    try {
+      _activeInvite = await _service.restoreActiveInvite();
+    } catch (_) {
+      _activeInvite = null;
+    }
+    if (_disposed) return;
+    _syncInvitePolling();
+    await refresh();
   }
 
   Future<void> refresh() async {
@@ -56,50 +96,80 @@ class RoomManagementController extends ChangeNotifier {
     });
   }
 
+  /// Quietly syncs nodes and devices from the service without toggling [busy]
+  /// or [errorMessage], notifying listeners only when the lists changed.
+  Future<void> syncMembers() async {
+    if (_disposed) return;
+    try {
+      final nextNodes = await _service.listNodes();
+      final nextDevices = await _service.listDevices();
+      if (_disposed) return;
+      final nodesChanged = !_sameNodes(_nodes, nextNodes);
+      final devicesChanged = !listEquals(_devices, nextDevices);
+      if (!nodesChanged && !devicesChanged) return;
+      _nodes = nextNodes;
+      _devices = nextDevices;
+      _notify();
+    } catch (_) {
+      // Quiet sync: never surface a background error over the UI.
+    }
+  }
+
+  /// Clears room-scoped state and stops invite polling (used when returning to
+  /// onboarding after close-room or disconnect).
+  void clearRoomState() {
+    _stopInvitePolling();
+    _nodes = const <RoomNode>[];
+    _devices = const <RoomDevice>[];
+    _activeInvite = null;
+    _inviteNotice = null;
+    _errorMessage = null;
+    _notify();
+  }
+
   Future<ActiveInvite?> startInvite(InviteKind kind) async {
+    // Clear any terminal notice left over from a previous invite before the
+    // busy notification fires, so a notice that settled while no sheet was
+    // mounted cannot pop the sheet that is starting this invite.
+    _inviteNotice = null;
     ActiveInvite? started;
     await _run(() async {
       started = await _service.startInvite(kind);
       _activeInvite = started;
+      _inviteNotice = null;
+      _syncInvitePolling();
     });
     return started;
   }
 
-  Future<ActiveInvite?> simulateIncomingClaim({
-    String? suggestedName,
-    String? fingerprint,
+  Future<bool> approveInvite({
+    required String name,
+    bool restricted = false,
   }) async {
-    ActiveInvite? updated;
-    await _run(() async {
-      updated = await _service.simulateIncomingClaim(
-        suggestedName: suggestedName,
-        fingerprint: fingerprint,
-      );
-      _activeInvite = updated;
-    });
-    return updated;
-  }
-
-  Future<bool> approveInvite({required String name}) async {
     return _run(() async {
-      await _service.approveInvite(name: name);
+      await _service.approveInvite(name: name, restricted: restricted);
       _activeInvite = null;
+      _stopInvitePolling();
       _nodes = await _service.listNodes();
       _devices = await _service.listDevices();
     });
   }
 
-  Future<void> denyInvite() async {
-    await _run(() async {
+  Future<bool> denyInvite() async {
+    return _run(() async {
       await _service.denyInvite();
-      _activeInvite = _activeInvite?.copyWith(clearPendingClaim: true);
+      _activeInvite = null;
+      _stopInvitePolling();
+      _inviteNotice = 'Connection request denied';
     });
   }
 
-  Future<void> cancelInvite() async {
-    await _run(() async {
+  Future<bool> cancelInvite() async {
+    return _run(() async {
       await _service.cancelInvite();
       _activeInvite = null;
+      _stopInvitePolling();
+      _inviteNotice = 'Invite cancelled';
     });
   }
 
@@ -133,6 +203,13 @@ class RoomManagementController extends ChangeNotifier {
     });
   }
 
+  Future<bool> setNodeRestricted(String name, bool restricted) async {
+    return _run(() async {
+      await _service.setNodeRestricted(name, restricted);
+      _nodes = await _service.listNodes();
+    });
+  }
+
   Future<bool> revokeNode(String name) async {
     return _run(() async {
       await _service.revokeNode(name);
@@ -162,15 +239,124 @@ class RoomManagementController extends ChangeNotifier {
       await _service.closeRoom(confirmRoomId ?? roomId);
       _roomClosed = true;
       _activeInvite = null;
-      _nodes = await _service.listNodes();
-      _devices = await _service.listDevices();
+      _stopInvitePolling();
+      _nodes = const <RoomNode>[];
+      _devices = const <RoomDevice>[];
     });
   }
 
+  @override
+  void dispose() {
+    _disposed = true;
+    _stopInvitePolling();
+    super.dispose();
+  }
+
+  void _syncInvitePolling() {
+    final invite = _activeInvite;
+    final shouldPoll =
+        !_disposed &&
+        _inviteViewCount > 0 &&
+        invite != null &&
+        invite.secret.isNotEmpty;
+    if (shouldPoll) {
+      _invitePollTimer ??= Timer.periodic(
+        _invitePollInterval,
+        (_) => unawaited(_pollInviteOnce()),
+      );
+    } else {
+      _stopInvitePolling();
+    }
+  }
+
+  void _stopInvitePolling() {
+    _invitePollTimer?.cancel();
+    _invitePollTimer = null;
+  }
+
+  Future<void> _pollInviteOnce() async {
+    if (_disposed || _pollInFlight) return;
+    final invite = _activeInvite;
+    if (invite == null || invite.secret.isEmpty || _inviteViewCount <= 0) {
+      _syncInvitePolling();
+      return;
+    }
+    _pollInFlight = true;
+    try {
+      final status = await _service.pollInviteStatus(invite.secret);
+      if (_disposed || _activeInvite?.secret != invite.secret) return;
+      switch (status.state) {
+        case InviteState.waiting:
+          final nextExpires = status.expiresAt ?? invite.expiresAt;
+          final nextInvite = invite.copyWith(
+            expiresAt: nextExpires,
+            clearPendingClaim: true,
+          );
+          if (nextInvite != _activeInvite) {
+            _activeInvite = nextInvite;
+            _notify();
+          }
+        case InviteState.pending:
+          final claim = status.claim;
+          final label = (claim?.label ?? '').trim();
+          final suggestedName = label.isNotEmpty ? label : status.name;
+          final nextClaim = InviteClaim(
+            suggestedName: suggestedName,
+            fingerprint: claim?.fingerprint ?? '',
+          );
+          final nextInvite = invite.copyWith(
+            expiresAt: status.expiresAt ?? invite.expiresAt,
+            pendingClaim: nextClaim,
+          );
+          if (nextInvite != _activeInvite) {
+            _activeInvite = nextInvite;
+            _notify();
+          }
+        case InviteState.approved:
+          _activeInvite = null;
+          _stopInvitePolling();
+          final joinedName = status.name.trim();
+          _inviteNotice = joinedName.isNotEmpty
+              ? '$joinedName joined the room'
+              : (invite.kind == InviteKind.device
+                    ? 'Device added'
+                    : 'Computer added');
+          try {
+            _nodes = await _service.listNodes();
+            _devices = await _service.listDevices();
+          } catch (_) {
+            // Keep existing lists if refresh fails.
+          }
+          _notify();
+        case InviteState.denied:
+          _activeInvite = null;
+          _stopInvitePolling();
+          _inviteNotice = 'Connection request denied';
+          _notify();
+        case InviteState.canceled:
+          _activeInvite = null;
+          _stopInvitePolling();
+          _inviteNotice = 'Invite cancelled';
+          _notify();
+        case InviteState.expired:
+          _activeInvite = null;
+          _stopInvitePolling();
+          _inviteNotice = 'Invite expired';
+          _notify();
+      }
+    } catch (_) {
+      // Transient poll errors are swallowed; the next tick will retry.
+    } finally {
+      _pollInFlight = false;
+      _syncInvitePolling();
+    }
+  }
+
   Future<bool> _run(Future<void> Function() action) async {
+    if (_disposed) return false;
     _busy = true;
     _errorMessage = null;
-    notifyListeners();
+    _notify();
     try {
       await action();
       return true;
@@ -179,11 +365,43 @@ class RoomManagementController extends ChangeNotifier {
       return false;
     } finally {
       _busy = false;
+      _notify();
+    }
+  }
+
+  void _notify() {
+    if (!_disposed) {
       notifyListeners();
     }
   }
 
+  static bool _sameNodes(List<RoomNode> a, List<RoomNode> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final na = a[i];
+      final nb = b[i];
+      if (na.name != nb.name ||
+          na.status != nb.status ||
+          na.platform != nb.platform ||
+          na.note != nb.note ||
+          na.restricted != nb.restricted ||
+          na.relay != nb.relay ||
+          na.nat != nb.nat ||
+          na.hostKey != nb.hostKey ||
+          na.shell != nb.shell) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   static String _formatError(Object error) {
+    if (error is AppFailure) {
+      return error.cause != null
+          ? '${error.message} (${error.cause})'
+          : error.message;
+    }
     if (error is ArgumentError && error.message != null) {
       return '${error.message}';
     }

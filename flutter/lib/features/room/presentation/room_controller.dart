@@ -218,6 +218,7 @@ class RoomController extends ChangeNotifier {
     _identity = await _repository.createIdentity();
     await _repository.savePaired(false);
     await _repository.saveCachedRoom(null);
+    await _repository.saveActiveInvite(null);
     _clearRoomState();
     _status = RoomStatus.needsSetup;
     _notify();
@@ -243,6 +244,7 @@ class RoomController extends ChangeNotifier {
     _notify();
     await _repository.savePaired(false);
     await _repository.saveCachedRoom(null);
+    await _repository.saveActiveInvite(null);
   }
 
   /// Returns to onboarding without discarding the identity, so the same public
@@ -597,6 +599,7 @@ class RoomController extends ChangeNotifier {
       room: raw.room,
       self: raw.self,
       nodes: List<RoomNode>.unmodifiable(nextNodes),
+      devices: raw.devices,
       relayHostKey: raw.relayHostKey,
     );
   }
@@ -661,7 +664,8 @@ class RoomController extends ChangeNotifier {
     if (a.room != b.room ||
         a.self != b.self ||
         a.relayHostKey != b.relayHostKey ||
-        a.nodes.length != b.nodes.length) {
+        a.nodes.length != b.nodes.length ||
+        !listEquals(a.devices, b.devices)) {
       return false;
     }
     for (var i = 0; i < a.nodes.length; i++) {
@@ -671,6 +675,9 @@ class RoomController extends ChangeNotifier {
           na.status != nb.status ||
           na.platform != nb.platform ||
           na.note != nb.note ||
+          na.restricted != nb.restricted ||
+          na.relay != nb.relay ||
+          na.nat != nb.nat ||
           na.hostKey != nb.hostKey ||
           na.shell != nb.shell ||
           na.hasVerifiedAgentsSnapshot != nb.hasVerifiedAgentsSnapshot ||
@@ -807,6 +814,7 @@ class RoomController extends ChangeNotifier {
     _clearRoomState();
     _status = RoomStatus.needsSetup;
     await _repository.saveCachedRoom(null);
+    await _repository.saveActiveInvite(null);
   }
 }
 

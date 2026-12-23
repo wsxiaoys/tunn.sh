@@ -19,6 +19,7 @@ import 'package:tunn_app/features/room/data/native_room_client.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_repository.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/sftp/data/dart_ssh_sftp_repository.dart';
@@ -57,6 +58,12 @@ class _LiveRoomRepository implements RoomRepository {
 
   @override
   Future<void> saveCachedRoom(RoomInfo? room) async {}
+
+  @override
+  Future<ActiveInvite?> loadActiveInvite() async => null;
+
+  @override
+  Future<void> saveActiveInvite(ActiveInvite? invite) async {}
 }
 
 class _UnusedClient implements RoomClient {

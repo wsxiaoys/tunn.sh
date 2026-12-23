@@ -39,6 +39,7 @@ import 'package:tunn_app/features/push/presentation/live_activity_controller.dar
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/data/native_room_client.dart';
+import 'package:tunn_app/features/room/data/native_room_management_service.dart';
 import 'package:tunn_app/features/room/data/native_room_watch.dart';
 import 'package:tunn_app/features/room/data/native_ssh_key_service.dart';
 import 'package:tunn_app/features/room/data/netcheck_probe.dart';
@@ -51,6 +52,7 @@ import 'package:tunn_app/features/room/domain/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
 import 'package:tunn_app/features/room/domain/ping_probe.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/sftp/data/dart_ssh_sftp_repository.dart';
@@ -125,13 +127,14 @@ Future<void> main() async {
   final dialLibrary = nativeLibrary?.dial;
   final agentsDecoder = CryptoRoomAgentsDecoder(backend: dialLibrary);
 
+  final roomRepository = SecureRoomRepository(
+    secureStorage,
+    kvStore,
+    NativeSshKeyService(dialLibrary?.ed25519Generate),
+    onClearIdentity: handleClearIdentity,
+  );
   final RoomController roomController = RoomController(
-    SecureRoomRepository(
-      secureStorage,
-      kvStore,
-      NativeSshKeyService(dialLibrary?.ed25519Generate),
-      onClearIdentity: handleClearIdentity,
-    ),
+    roomRepository,
     // Runs `info --json` over the embedded engine's pooled relay connection,
     // so a room refresh reuses the same warm relay connection a terminal open
     // uses. The engine is the only production room client: a build without it
@@ -141,6 +144,10 @@ Future<void> main() async {
         ? null
         : NativePairingClient(dialLibrary),
     agentsDecoder: agentsDecoder,
+  );
+  final roomManagementService = NativeRoomManagementService(
+    roomController: roomController,
+    repository: roomRepository,
   );
   final pushService = PigeonPushService();
   final pushRelayClient = NativePushRelayClient();
@@ -258,6 +265,7 @@ Future<void> main() async {
       dialLibrary: dialLibrary,
       networkConnectivity: networkConnectivity,
       roomWatch: roomWatch,
+      roomManagementService: roomManagementService,
       pushController: pushController,
       liveActivityController: liveActivityController,
       latencyTracker: latencyTracker,
@@ -286,6 +294,7 @@ class TunnApp extends StatefulWidget {
     this.networkConnectivity,
     this.resetRelay,
     this.roomWatch,
+    this.roomManagementService,
     this.pushController,
     this.liveActivityController,
     this.latencyTracker,
@@ -340,6 +349,9 @@ class TunnApp extends StatefulWidget {
   /// Live `info --json --watch` source, or null when the embedded engine is
   /// absent.
   final RoomWatchSource? roomWatch;
+
+  /// Optional in-app room management service wired into [AppShell].
+  final RoomManagementService? roomManagementService;
 
   /// Push registration, shared Keychain sync, and notification tap coordinator.
   final PushController? pushController;
@@ -537,6 +549,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                   dialLibrary: widget.dialLibrary,
                   resetRelay: widget.resetRelay,
                   roomWatch: widget.roomWatch,
+                  roomManagementService: widget.roomManagementService,
                   pushController: widget.pushController,
                   liveActivityController: widget.liveActivityController,
                   latencyTracker: widget.latencyTracker,

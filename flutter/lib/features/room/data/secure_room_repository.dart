@@ -5,6 +5,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_repository.dart';
 import 'package:tunn_app/features/room/domain/ssh_key.dart';
 
@@ -28,6 +29,7 @@ class SecureRoomRepository implements RoomRepository {
   static const _relayKey = 'tunn.room.relay.v1';
   static const _pairedKey = 'tunn.room.paired.v1';
   static const _roomCacheKey = 'tunn.room.cache.v1';
+  static const _activeInviteKey = 'tunn.room.invite.v1';
   static String get _comment => switch (defaultTargetPlatform) {
     TargetPlatform.iOS => 'tunn-ios',
     TargetPlatform.android => 'tunn-android',
@@ -84,6 +86,7 @@ class SecureRoomRepository implements RoomRepository {
     await _secureStorage.delete(key: _identityKey);
     await _storage.write(_pairedKey, 'false');
     await _storage.delete(_roomCacheKey);
+    await _storage.delete(_activeInviteKey);
   }
 
   @override
@@ -150,5 +153,29 @@ class SecureRoomRepository implements RoomRepository {
       return;
     }
     await _storage.write(_roomCacheKey, jsonEncode(room.toJson()));
+  }
+
+  @override
+  Future<ActiveInvite?> loadActiveInvite() async {
+    final raw = await _storage.read(_activeInviteKey);
+    if (raw == null || raw.isEmpty) {
+      return null;
+    }
+    try {
+      return ActiveInvite.tryFromJson(jsonDecode(raw));
+    } on FormatException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> saveActiveInvite(ActiveInvite? invite) async {
+    if (invite == null) {
+      await _storage.delete(_activeInviteKey);
+      return;
+    }
+    await _storage.write(_activeInviteKey, jsonEncode(invite.toJson()));
   }
 }

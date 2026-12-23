@@ -135,6 +135,7 @@ class _RoomPageState extends State<RoomPage> {
     super.initState();
     _roomName = widget.controller.room?.room;
     widget.controller.addListener(_onControllerChanged);
+    widget.managementController?.registerInviteView();
   }
 
   @override
@@ -145,10 +146,15 @@ class _RoomPageState extends State<RoomPage> {
       widget.controller.addListener(_onControllerChanged);
       _resetRoomState(widget.controller.room?.room);
     }
+    if (oldWidget.managementController != widget.managementController) {
+      oldWidget.managementController?.unregisterInviteView();
+      widget.managementController?.registerInviteView();
+    }
   }
 
   @override
   void dispose() {
+    widget.managementController?.unregisterInviteView();
     widget.controller.removeListener(_onControllerChanged);
     super.dispose();
   }
@@ -680,6 +686,8 @@ class _ActiveInviteBanner extends StatelessWidget {
     final needsApproval = claim != null;
     final title = needsApproval
         ? 'Approval needed: ${claim.suggestedName} · Tap to review'
+        : invite.code.isEmpty
+        ? 'Invite active · Tap to open'
         : 'Invite ${invite.code} active · Tap to open';
     return Card(
       key: const ValueKey('room-active-invite-banner'),

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:qr/qr.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
@@ -72,10 +73,16 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
   final TextEditingController _nameController = TextEditingController();
   Timer? _countdownTimer;
   String? _lastClaimFingerprint;
+  bool _restricted = false;
+  bool _closingFromAction = false;
 
   @override
   void initState() {
     super.initState();
+    // Discard any terminal notice left over from an earlier invite so opening
+    // this sheet cannot immediately pop it.
+    widget.controller.takeInviteNotice();
+    widget.controller.registerInviteView();
     final active = widget.controller.activeInvite;
     if (active == null || active.kind != InviteKind.node) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -99,6 +106,8 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_onControllerChanged);
+      oldWidget.controller.unregisterInviteView();
+      widget.controller.registerInviteView();
       widget.controller.addListener(_onControllerChanged);
       _syncClaimName(widget.controller.activeInvite?.pendingClaim);
     }
@@ -107,6 +116,7 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
   @override
   void dispose() {
     widget.controller.removeListener(_onControllerChanged);
+    widget.controller.unregisterInviteView();
     _countdownTimer?.cancel();
     _nameController.dispose();
     super.dispose();
@@ -114,6 +124,13 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
 
   void _onControllerChanged() {
     _syncClaimName(widget.controller.activeInvite?.pendingClaim);
+    if (_closingFromAction || !mounted) return;
+    final notice = widget.controller.takeInviteNotice();
+    if (notice != null) {
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      Navigator.of(context).pop();
+      showTunnToastForMessenger(messenger, notice);
+    }
   }
 
   void _syncClaimName(InviteClaim? claim) {
@@ -124,6 +141,7 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
     if (claim.fingerprint != _lastClaimFingerprint) {
       _lastClaimFingerprint = claim.fingerprint;
       _nameController.text = claim.suggestedName;
+      _restricted = false;
     }
   }
 
@@ -147,24 +165,47 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
   Future<void> _approve() async {
     final name = _nameController.text.trim();
     final messenger = ScaffoldMessenger.maybeOf(context);
-    final ok = await widget.controller.approveInvite(name: name);
-    if (!mounted || !ok) return;
-    Navigator.of(context).pop();
-    showTunnToastForMessenger(messenger, 'Added $name to the room');
+    _closingFromAction = true;
+    try {
+      final ok = await widget.controller.approveInvite(
+        name: name,
+        restricted: _restricted,
+      );
+      if (!mounted || !ok) return;
+      widget.controller.takeInviteNotice();
+      Navigator.of(context).pop();
+      showTunnToastForMessenger(messenger, 'Added $name to the room');
+    } finally {
+      _closingFromAction = false;
+    }
   }
 
   Future<void> _deny() async {
-    await widget.controller.denyInvite();
-    if (!mounted) return;
-    showTunnToast(context, 'Connection request denied');
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    _closingFromAction = true;
+    try {
+      final ok = await widget.controller.denyInvite();
+      if (!mounted || !ok) return;
+      widget.controller.takeInviteNotice();
+      Navigator.of(context).pop();
+      showTunnToastForMessenger(messenger, 'Connection request denied');
+    } finally {
+      _closingFromAction = false;
+    }
   }
 
   Future<void> _cancelInvite() async {
     final messenger = ScaffoldMessenger.maybeOf(context);
-    await widget.controller.cancelInvite();
-    if (!mounted) return;
-    Navigator.of(context).pop();
-    showTunnToastForMessenger(messenger, 'Invite cancelled');
+    _closingFromAction = true;
+    try {
+      final ok = await widget.controller.cancelInvite();
+      if (!mounted || !ok) return;
+      widget.controller.takeInviteNotice();
+      Navigator.of(context).pop();
+      showTunnToastForMessenger(messenger, 'Invite cancelled');
+    } finally {
+      _closingFromAction = false;
+    }
   }
 
   @override
@@ -193,6 +234,18 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
                   verifyHint:
                       'Verify this fingerprint matches the one printed on '
                       'your computer before approving.',
+                  extraControl: SwitchListTile(
+                    key: const ValueKey('invite-approval-restricted'),
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Restricted'),
+                    subtitle: const Text(
+                      'Only accepts inbound connections; cannot dial other nodes.',
+                    ),
+                    value: _restricted,
+                    onChanged: widget.controller.busy
+                        ? null
+                        : (value) => setState(() => _restricted = value),
+                  ),
                   busy: widget.controller.busy,
                   errorMessage: widget.controller.errorMessage,
                   onApprove: () => unawaited(_approve()),
@@ -270,6 +323,14 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
         ),
         const SizedBox(height: TunnSpace.lg),
         const _WaitingStatusRow('Waiting for your computer to connect…'),
+        if (widget.controller.errorMessage != null) ...[
+          const SizedBox(height: TunnSpace.sm),
+          Text(
+            widget.controller.errorMessage!,
+            key: const ValueKey('add-computer-error'),
+            style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
+          ),
+        ],
         const SizedBox(height: TunnSpace.lg),
         const Divider(height: 1),
         const SizedBox(height: TunnSpace.md),
@@ -325,10 +386,15 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
   final TextEditingController _sshNameController = TextEditingController();
   Timer? _countdownTimer;
   String? _lastClaimFingerprint;
+  bool _closingFromAction = false;
 
   @override
   void initState() {
     super.initState();
+    // Discard any terminal notice left over from an earlier invite so opening
+    // this sheet cannot immediately pop it.
+    widget.controller.takeInviteNotice();
+    widget.controller.registerInviteView();
     final active = widget.controller.activeInvite;
     if (active == null || active.kind != InviteKind.device) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -352,6 +418,8 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_onControllerChanged);
+      oldWidget.controller.unregisterInviteView();
+      widget.controller.registerInviteView();
       widget.controller.addListener(_onControllerChanged);
       _syncClaimName(widget.controller.activeInvite?.pendingClaim);
     }
@@ -360,6 +428,7 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
   @override
   void dispose() {
     widget.controller.removeListener(_onControllerChanged);
+    widget.controller.unregisterInviteView();
     _countdownTimer?.cancel();
     _claimNameController.dispose();
     _sshKeyController.dispose();
@@ -369,6 +438,13 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
 
   void _onControllerChanged() {
     _syncClaimName(widget.controller.activeInvite?.pendingClaim);
+    if (_closingFromAction || !mounted || _tab != _AddDeviceTab.pairApp) return;
+    final notice = widget.controller.takeInviteNotice();
+    if (notice != null) {
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      Navigator.of(context).pop();
+      showTunnToastForMessenger(messenger, notice);
+    }
   }
 
   void _syncClaimName(InviteClaim? claim) {
@@ -402,24 +478,44 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
   Future<void> _approveDevice() async {
     final name = _claimNameController.text.trim();
     final messenger = ScaffoldMessenger.maybeOf(context);
-    final ok = await widget.controller.approveInvite(name: name);
-    if (!mounted || !ok) return;
-    Navigator.of(context).pop();
-    showTunnToastForMessenger(messenger, 'Paired $name');
+    _closingFromAction = true;
+    try {
+      final ok = await widget.controller.approveInvite(name: name);
+      if (!mounted || !ok) return;
+      widget.controller.takeInviteNotice();
+      Navigator.of(context).pop();
+      showTunnToastForMessenger(messenger, 'Paired $name');
+    } finally {
+      _closingFromAction = false;
+    }
   }
 
   Future<void> _denyDevice() async {
-    await widget.controller.denyInvite();
-    if (!mounted) return;
-    showTunnToast(context, 'Pairing request denied');
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    _closingFromAction = true;
+    try {
+      final ok = await widget.controller.denyInvite();
+      if (!mounted || !ok) return;
+      widget.controller.takeInviteNotice();
+      Navigator.of(context).pop();
+      showTunnToastForMessenger(messenger, 'Pairing request denied');
+    } finally {
+      _closingFromAction = false;
+    }
   }
 
   Future<void> _cancelInvite() async {
     final messenger = ScaffoldMessenger.maybeOf(context);
-    await widget.controller.cancelInvite();
-    if (!mounted) return;
-    Navigator.of(context).pop();
-    showTunnToastForMessenger(messenger, 'Invite cancelled');
+    _closingFromAction = true;
+    try {
+      final ok = await widget.controller.cancelInvite();
+      if (!mounted || !ok) return;
+      widget.controller.takeInviteNotice();
+      Navigator.of(context).pop();
+      showTunnToastForMessenger(messenger, 'Invite cancelled');
+    } finally {
+      _closingFromAction = false;
+    }
   }
 
   Future<void> _addSshKey() async {
@@ -550,9 +646,8 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
             child: SizedBox.square(
               dimension: 172,
               child: CustomPaint(
-                painter: _DeterministicQrPainter(
-                  seed: link.isEmpty ? 'tunn.sh-pair' : link,
-                ),
+                key: const ValueKey('add-device-qr'),
+                painter: InviteQrPainter(data: link),
               ),
             ),
           ),
@@ -618,6 +713,14 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
         ),
         const SizedBox(height: TunnSpace.lg),
         const _WaitingStatusRow('Waiting for the other device to scan…'),
+        if (widget.controller.errorMessage != null) ...[
+          const SizedBox(height: TunnSpace.sm),
+          Text(
+            widget.controller.errorMessage!,
+            key: const ValueKey('add-device-pair-error'),
+            style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
+          ),
+        ],
         const SizedBox(height: TunnSpace.lg),
         const Divider(height: 1),
         const SizedBox(height: TunnSpace.md),
@@ -723,6 +826,7 @@ class _PendingApprovalBody extends StatelessWidget {
     required this.onApprove,
     required this.onDeny,
     this.title,
+    this.extraControl,
     super.key,
   });
 
@@ -731,6 +835,7 @@ class _PendingApprovalBody extends StatelessWidget {
   final TextEditingController nameController;
   final InviteClaim claim;
   final String verifyHint;
+  final Widget? extraControl;
   final bool busy;
   final String? errorMessage;
   final VoidCallback onApprove;
@@ -804,6 +909,10 @@ class _PendingApprovalBody extends StatelessWidget {
             ),
           ),
         ),
+        if (extraControl != null) ...[
+          const SizedBox(height: TunnSpace.sm),
+          extraControl!,
+        ],
         if (errorMessage != null) ...[
           const SizedBox(height: TunnSpace.sm),
           Text(
@@ -932,73 +1041,48 @@ class _WaitingStatusRow extends StatelessWidget {
   }
 }
 
-/// Deterministic QR-like preview matrix drawn without external dependencies.
-/// Renders standard 7×7 finder patterns in three corners, timing tracks, and
-/// repeatable data modules hashed from [seed].
-class _DeterministicQrPainter extends CustomPainter {
-  const _DeterministicQrPainter({required this.seed});
+/// Paints a scannable QR code for [data] with a 4-module quiet zone on a solid
+/// white background so it scans reliably on both light and dark themes.
+class InviteQrPainter extends CustomPainter {
+  const InviteQrPainter({required this.data});
 
-  final String seed;
+  final String data;
 
-  static const int _modules = 25;
+  static const int _quietZone = 4;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final cell = size.width / _modules;
-    final dark = Paint()..color = const Color(0xFF111111);
-
-    void drawFinder(int ox, int oy) {
-      for (var y = 0; y < 7; y++) {
-        for (var x = 0; x < 7; x++) {
-          final isOuter = x == 0 || y == 0 || x == 6 || y == 6;
-          final isInner = x >= 2 && x <= 4 && y >= 2 && y <= 4;
-          if (isOuter || isInner) {
-            canvas.drawRect(
-              Rect.fromLTWH((ox + x) * cell, (oy + y) * cell, cell, cell),
-              dark,
-            );
-          }
-        }
-      }
+    final background = Paint()..color = const Color(0xFFFFFFFF);
+    canvas.drawRect(Offset.zero & size, background);
+    if (data.isEmpty) {
+      return;
     }
+    final qrCode = QrCode.fromData(
+      data: data,
+      errorCorrectLevel: QrErrorCorrectLevel.M,
+    );
+    final qrImage = QrImage(qrCode);
+    final modules = qrImage.moduleCount;
+    final total = modules + _quietZone * 2;
+    final side = size.shortestSide;
+    final cell = side / total;
+    final offsetX = (size.width - side) / 2;
+    final offsetY = (size.height - side) / 2;
+    final dark = Paint()..color = const Color(0xFF000000);
 
-    drawFinder(0, 0);
-    drawFinder(_modules - 7, 0);
-    drawFinder(0, _modules - 7);
-
-    var state = 0x811c9dc5;
-    for (final unit in seed.codeUnits) {
-      state ^= unit;
-      state = (state * 0x01000193) & 0x7fffffff;
-    }
-
-    bool inReserved(int x, int y) {
-      final topLeft = x < 8 && y < 8;
-      final topRight = x >= _modules - 8 && y < 8;
-      final bottomLeft = x < 8 && y >= _modules - 8;
-      final timing = x == 6 || y == 6;
-      return topLeft || topRight || bottomLeft || timing;
-    }
-
-    for (var i = 8; i < _modules - 8; i++) {
-      if (i.isEven) {
-        canvas.drawRect(Rect.fromLTWH(i * cell, 6 * cell, cell, cell), dark);
-        canvas.drawRect(Rect.fromLTWH(6 * cell, i * cell, cell, cell), dark);
-      }
-    }
-
-    for (var y = 0; y < _modules; y++) {
-      for (var x = 0; x < _modules; x++) {
-        if (inReserved(x, y)) continue;
-        state = ((state * 1103515245) + 12345) & 0x7fffffff;
-        if ((state >> 16).isOdd) {
-          canvas.drawRect(Rect.fromLTWH(x * cell, y * cell, cell, cell), dark);
-        }
+    for (var y = 0; y < modules; y++) {
+      for (var x = 0; x < modules; x++) {
+        if (!qrImage.isDark(y, x)) continue;
+        final left = offsetX + (x + _quietZone) * cell;
+        final top = offsetY + (y + _quietZone) * cell;
+        canvas.drawRect(
+          Rect.fromLTRB(left, top, left + cell, top + cell),
+          dark,
+        );
       }
     }
   }
 
   @override
-  bool shouldRepaint(_DeterministicQrPainter oldDelegate) =>
-      oldDelegate.seed != seed;
+  bool shouldRepaint(InviteQrPainter oldDelegate) => oldDelegate.data != data;
 }

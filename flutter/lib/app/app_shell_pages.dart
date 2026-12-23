@@ -38,6 +38,7 @@ extension _AppShellPages on _AppShellState {
               onSendFeedback: _openFeedback,
               onOpenRoomInfo: () => unawaited(_openRoomInfo()),
               onDisconnect: _disconnect,
+              managementController: _managementController,
               activeWebTabCount: _browserWorkspace.tabCount,
               onOpenWebHub: () => unawaited(_openWebHub()),
               onOpenNodeWeb: (node) => unawaited(_openNodeWeb(node)),
