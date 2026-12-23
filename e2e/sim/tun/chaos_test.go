@@ -207,7 +207,7 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 			sim.upstreamDNS.DropRate(0)
 		}
 
-		switch rng.Intn(16) {
+		switch rng.Intn(17) {
 		case 0: // Degrade direct link on exit-a or exit-b
 			target := sim.exitA
 			if rng.Intn(2) == 1 {
@@ -438,6 +438,12 @@ func runTunChaosSeed(t *testing.T, seed int64, steps int) {
 				}(j, dom)
 			}
 			wg.Wait()
+
+		case 16: // Mobile sleep/wake: OS reclaims client UDP sockets + Reset + ClearDegraded
+			record(fmt.Sprintf("step %d: mobile-sleep-wake(reclaim+reset+clear-degraded)", step))
+			sim.ReclaimClientUDPSockets()
+			sim.client.Reset()
+			sim.dialer.ClearDegraded()
 		}
 
 		checkInvariants(fmt.Sprintf("step %d", step))
