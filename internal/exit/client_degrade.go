@@ -75,6 +75,8 @@ type sessionStatsTracker struct {
 	hasStats       bool
 	prevSent       uint64
 	prevLost       uint64
+	prevRecv       uint64
+	sawRecv        bool
 	lastRTT        time.Duration
 	lastLossRate   float64
 	baselineRTT    time.Duration
@@ -113,9 +115,13 @@ func (t *sessionStatsTracker) sample(sess ExitSession) (curRTT time.Duration, lo
 		curRTT = t.initialRTT
 	}
 
+	if st.PacketsReceived > 0 {
+		t.sawRecv = true
+	}
 	if !t.hasStats {
 		t.prevSent = st.PacketsSent
 		t.prevLost = st.PacketsLost
+		t.prevRecv = st.PacketsReceived
 		t.hasStats = true
 		if t.baselineRTT <= 0 && curRTT > 0 && curRTT < pathscore.DegradeHardRTT {
 			t.baselineRTT = curRTT
@@ -125,6 +131,7 @@ func (t *sessionStatsTracker) sample(sess ExitSession) (curRTT time.Duration, lo
 	if st.PacketsSent < t.prevSent {
 		t.prevSent = st.PacketsSent
 		t.prevLost = st.PacketsLost
+		t.prevRecv = st.PacketsReceived
 		t.lastLossRate = 0
 		return curRTT, 0, false, false
 	}
@@ -139,13 +146,22 @@ func (t *sessionStatsTracker) sample(sess ExitSession) (curRTT time.Duration, lo
 	if deltaLost > deltaSent {
 		deltaLost = deltaSent
 	}
+	var deltaRecv uint64
+	if st.PacketsReceived > t.prevRecv {
+		deltaRecv = st.PacketsReceived - t.prevRecv
+	}
 	t.prevSent = st.PacketsSent
 	t.prevLost = st.PacketsLost
+	t.prevRecv = st.PacketsReceived
 
 	lossRate = float64(deltaLost) / float64(deltaSent)
+	silentBlackhole := t.sawRecv && deltaRecv == 0
+	if silentBlackhole {
+		lossRate = 1.0
+	}
 	t.lastLossRate = lossRate
 
-	suspect := pathscore.IsLossDegraded(lossRate, curRTT) || pathscore.IsRTTSuspect(curRTT, t.baselineRTT)
+	suspect := silentBlackhole || pathscore.IsLossDegraded(lossRate, curRTT) || pathscore.IsRTTSuspect(curRTT, t.baselineRTT)
 	if !suspect {
 		t.suspectWindows = 0
 		if curRTT > 0 && (t.baselineRTT == 0 || curRTT < t.baselineRTT) {
