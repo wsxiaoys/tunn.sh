@@ -83,6 +83,7 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
   String? _lastClaimFingerprint;
   bool _restricted = false;
   bool _closingFromAction = false;
+  bool _cancelFailed = false;
 
   @override
   void initState() {
@@ -204,13 +205,20 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
 
   Future<void> _cancelInvite() async {
     final messenger = ScaffoldMessenger.maybeOf(context);
+    final hadActiveInvite = widget.controller.activeInvite != null;
     _closingFromAction = true;
     try {
       final ok = await widget.controller.cancelInvite();
-      if (!mounted || !ok) return;
+      if (!mounted) return;
+      if (!ok) {
+        setState(() => _cancelFailed = true);
+        return;
+      }
       widget.controller.takeInviteNotice();
       Navigator.of(context).pop();
-      showTunnToastForMessenger(messenger, 'Invite cancelled');
+      if (hadActiveInvite) {
+        showTunnToastForMessenger(messenger, 'Invite cancelled');
+      }
     } finally {
       _closingFromAction = false;
     }
@@ -258,6 +266,7 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
                   errorMessage: widget.controller.errorMessage,
                   onApprove: () => unawaited(_approve()),
                   onDeny: () => unawaited(_deny()),
+                  onDismissAfterError: () => Navigator.of(context).pop(),
                 )
               : _buildWaitingBody(context, isNodeInvite ? invite : null),
         );
@@ -350,6 +359,14 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
               : () => unawaited(_cancelInvite()),
           child: const Text('Cancel'),
         ),
+        if (_cancelFailed) ...[
+          const SizedBox(height: TunnSpace.xs),
+          TextButton(
+            key: const ValueKey('add-computer-close-anyway'),
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Close anyway'),
+          ),
+        ],
       ],
     );
   }
@@ -381,6 +398,7 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
   Timer? _countdownTimer;
   String? _lastClaimFingerprint;
   bool _closingFromAction = false;
+  bool _cancelFailed = false;
 
   @override
   void initState() {
@@ -500,13 +518,20 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
 
   Future<void> _cancelInvite() async {
     final messenger = ScaffoldMessenger.maybeOf(context);
+    final hadActiveInvite = widget.controller.activeInvite != null;
     _closingFromAction = true;
     try {
       final ok = await widget.controller.cancelInvite();
-      if (!mounted || !ok) return;
+      if (!mounted) return;
+      if (!ok) {
+        setState(() => _cancelFailed = true);
+        return;
+      }
       widget.controller.takeInviteNotice();
       Navigator.of(context).pop();
-      showTunnToastForMessenger(messenger, 'Invite cancelled');
+      if (hadActiveInvite) {
+        showTunnToastForMessenger(messenger, 'Invite cancelled');
+      }
     } finally {
       _closingFromAction = false;
     }
@@ -603,6 +628,7 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
                         errorMessage: widget.controller.errorMessage,
                         onApprove: () => unawaited(_approveDevice()),
                         onDeny: () => unawaited(_denyDevice()),
+                        onDismissAfterError: () => Navigator.of(context).pop(),
                       )
                     : _buildPairAppWaiting(
                         context,
@@ -726,6 +752,14 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
               : () => unawaited(_cancelInvite()),
           child: const Text('Cancel'),
         ),
+        if (_cancelFailed) ...[
+          const SizedBox(height: TunnSpace.xs),
+          TextButton(
+            key: const ValueKey('add-device-close-anyway'),
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Close anyway'),
+          ),
+        ],
       ],
     );
   }
@@ -798,6 +832,14 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
               : () => unawaited(_cancelInvite()),
           child: const Text('Cancel'),
         ),
+        if (_cancelFailed) ...[
+          const SizedBox(height: TunnSpace.xs),
+          TextButton(
+            key: const ValueKey('add-device-ssh-close-anyway'),
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Close anyway'),
+          ),
+        ],
       ],
     );
   }
@@ -813,6 +855,7 @@ class _PendingApprovalBody extends StatelessWidget {
     required this.errorMessage,
     required this.onApprove,
     required this.onDeny,
+    this.onDismissAfterError,
     this.title,
     this.extraControl,
     super.key,
@@ -828,6 +871,7 @@ class _PendingApprovalBody extends StatelessWidget {
   final String? errorMessage;
   final VoidCallback onApprove;
   final VoidCallback onDeny;
+  final VoidCallback? onDismissAfterError;
 
   @override
   Widget build(BuildContext context) {
@@ -928,6 +972,14 @@ class _PendingApprovalBody extends StatelessWidget {
             ),
           ],
         ),
+        if (errorMessage != null && onDismissAfterError != null) ...[
+          const SizedBox(height: TunnSpace.sm),
+          TextButton(
+            key: const ValueKey('invite-approval-close'),
+            onPressed: busy ? null : onDismissAfterError,
+            child: const Text('Close'),
+          ),
+        ],
       ],
     );
   }
