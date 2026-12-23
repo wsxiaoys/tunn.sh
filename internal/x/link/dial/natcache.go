@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/quic-go/quic-go"
+
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
@@ -287,18 +289,14 @@ func cacheClass(cache *natCache, key, class string, hit bool, cached natCacheEnt
 }
 
 // probeAndCacheHairpin runs a bounded, best-effort hairpinning self-probe from
-// the main UDP transport against our own IPv4 srflx and marks NoHairpin on
-// key's cache entry when no reply arrives.
-func (r *runner) probeAndCacheHairpin(ctx context.Context, cache *natCache, key string, srflx *link.Candidate) {
-	if cache == nil || srflx == nil || srflx.Host == "" || srflx.Port <= 0 || isIPv6Candidate(*srflx) {
+// tr against our own IPv4 srflx and marks NoHairpin on key's cache entry when
+// no reply arrives.
+func (r *runner) probeAndCacheHairpin(ctx context.Context, tr *quic.Transport, cache *natCache, key string, srflx *link.Candidate) {
+	if cache == nil || tr == nil || srflx == nil || srflx.Host == "" || srflx.Port <= 0 || isIPv6Candidate(*srflx) {
 		return
 	}
 	ip := net.ParseIP(srflx.Host)
 	if ip == nil || ip.To4() == nil {
-		return
-	}
-	tr := r.quicTransport()
-	if tr == nil {
 		return
 	}
 	var b [16]byte

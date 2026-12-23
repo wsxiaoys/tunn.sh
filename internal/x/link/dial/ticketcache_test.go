@@ -142,12 +142,8 @@ func earlyRunner(t *testing.T, d time.Duration, store link.CacheStore) *runner {
 		pc = newDelayPC(real, d)
 	}
 	r := &runner{cfg: Config{Log: io.Discard, Cache: store}}
-	r.pc = pc
-	r.tr = &quic.Transport{Conn: pc}
-	t.Cleanup(func() {
-		_ = r.tr.Close()
-		_ = pc.Close()
-	})
+	r.installLocked(newTransportBundle(&quic.Transport{Conn: pc}, pc))
+	t.Cleanup(r.shutdownUDP)
 	return r
 }
 

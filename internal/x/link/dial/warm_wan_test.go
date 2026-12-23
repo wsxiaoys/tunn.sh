@@ -13,7 +13,6 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
-	"tunn.sh/internal/x/stun"
 	"tunn.sh/internal/x/testing/natlab"
 )
 
@@ -27,13 +26,10 @@ func warmTicketCacheAt(t *testing.T, ep *natlab.Endpoint, cand link.Candidate, p
 			Cache: store,
 		},
 		udpTransport: udpTransport{
-			udpClosed: make(chan struct{}),
-			stunCh:    make(chan stun.Datagram, 8),
-			pc:        ep,
+			bundle: newTransportBundle(&quic.Transport{Conn: ep}, nil),
 		},
 	}
-	r.tr = &quic.Transport{Conn: ep}
-	defer func() { _ = r.tr.Close() }()
+	defer r.shutdownUDP()
 
 	cache := r.ticketCacheFor(pub)
 	if cache == nil {

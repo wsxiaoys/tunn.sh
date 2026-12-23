@@ -58,7 +58,6 @@ type roamDecision struct {
 	kickUpgrade        bool
 	kickUpgradeOnAlive bool
 	rearmHold          bool
-	rebindNeeded       bool
 }
 
 // pathController owns the runner's active path tier, strategic cooldown ledger,
@@ -269,7 +268,6 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 		pc.decayHedgeOnRoamLocked(now, cfg.upgradeCooldown)
 
 		if offline {
-			dec.rebindNeeded = true
 			return dec
 		}
 
@@ -281,7 +279,6 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 			pc.lastPathActionEpoch = dec.epoch
 			pc.lastPathActionValid = true
 		} else {
-			dec.rebindNeeded = true
 			remHold := pc.directHoldRemainingLocked(cfg.upgradeCooldown, now)
 			pc.lastPathActionEpoch = dec.epoch
 			pc.lastPathActionValid = true
@@ -320,7 +317,6 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 		return dec
 	}
 
-	dec.rebindNeeded = true
 	if pc.directHoldRemainingLocked(cfg.upgradeCooldown, now) <= 0 {
 		dec.kickUpgrade = true
 		pc.lastPathActionEpoch = dec.epoch

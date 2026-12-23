@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
 	"tunn.sh/internal/x/stun"
@@ -153,19 +152,14 @@ func newCacheRunner(t *testing.T, store link.CacheStore, primary, secondary stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	closed := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary, Cache: store}}
-	r.pc = pc
-	r.tr = &quic.Transport{Conn: pc}
-	r.stunCh = make(chan stun.Datagram, 32)
-	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
-	go r.readNonQUIC(ctx, r.tr, r.stunCh, nil, nil, &r.waiter)
+	b := wireUDP(ctx, pc, nil)
+	r.installLocked(b)
+	go r.readNonQUIC(b.ctx, b.tr, b.stunCh, b.genevePC, b.geneveBinder, &r.waiter)
 	t.Cleanup(func() {
 		cancel()
-		close(closed)
-		_ = r.tr.Close()
-		_ = pc.Close()
+		r.shutdownUDP()
 	})
 	// Wait until readNonQUIC has entered ReadNonQUICPacket so STUN replies
 	// arriving immediately after newCacheRunner returns are not dropped.
@@ -175,7 +169,7 @@ func newCacheRunner(t *testing.T, store link.CacheStore, primary, secondary stri
 		defer unwatch()
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
-			_, _ = r.tr.WriteTo(link.EncodePunchProbe(link.PunchKindPing, "warmup"), la)
+			_, _ = b.tr.WriteTo(link.EncodePunchProbe(link.PunchKindPing, "warmup"), la)
 			select {
 			case <-warmCh:
 				return
@@ -554,7 +548,7 @@ func TestNATCacheHairpinProbe(t *testing.T) {
 		la := r.packetConn().LocalAddr().(*net.UDPAddr)
 
 		srflx := &link.Candidate{Type: "srflx", Host: la.IP.String(), Port: la.Port}
-		r.probeAndCacheHairpin(context.Background(), cache, key, srflx)
+		r.probeAndCacheHairpin(context.Background(), r.quicTransport(), cache, key, srflx)
 
 		e, ok := cache.get(key, time.Now())
 		if !ok || e.Class != natCacheCone || e.NoHairpin {
@@ -578,7 +572,7 @@ func TestNATCacheHairpinProbe(t *testing.T) {
 		t.Cleanup(func() { _ = bh.Close() })
 		ba := bh.LocalAddr().(*net.UDPAddr)
 		srflx := &link.Candidate{Type: "srflx", Host: ba.IP.String(), Port: ba.Port}
-		r.probeAndCacheHairpin(context.Background(), cache, key, srflx)
+		r.probeAndCacheHairpin(context.Background(), r.quicTransport(), cache, key, srflx)
 
 		e, ok := cache.get(key, time.Now())
 		if !ok || e.Class != natCacheCone || !e.NoHairpin {
@@ -834,7 +828,7 @@ func TestNATCacheSplitPreservedWithNoHairpin(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = bh.Close() })
 	ba := bh.LocalAddr().(*net.UDPAddr)
-	r.probeAndCacheHairpin(context.Background(), cache, key, &link.Candidate{
+	r.probeAndCacheHairpin(context.Background(), r.quicTransport(), cache, key, &link.Candidate{
 		Type: "srflx", Host: ba.IP.String(), Port: ba.Port,
 	})
 

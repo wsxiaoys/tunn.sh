@@ -103,28 +103,27 @@ func (e *ExitConn) bindSocket() (net.PacketConn, error) {
 	return listenUDPWithControl("udp", ":0", e.socketControl)
 }
 
-func (e *ExitConn) trackTransport(tr *quic.Transport, pc net.PacketConn) {
-	if tr == nil && pc == nil {
+func (e *ExitConn) ownBundle(b *udpBundle) {
+	if b == nil {
 		return
 	}
 	e.trMu.Lock()
 	if e.trClosed {
 		e.trMu.Unlock()
-		if tr != nil {
-			_ = tr.Close()
-		}
-		if pc != nil {
-			_ = pc.Close()
-		}
+		b.close()
 		return
 	}
-	e.transports = append(e.transports, exitTransport{tr: tr, pc: pc})
+	e.bundles = append(e.bundles, b)
 	e.trMu.Unlock()
+}
+
+func (e *ExitConn) trackTransport(tr *quic.Transport, pc net.PacketConn) {
+	e.ownBundle(newTransportBundle(tr, pc))
 }
 
 func (e *ExitConn) retiredCount() int {
 	e.trMu.Lock()
-	n := len(e.transports)
+	n := len(e.bundles)
 	e.trMu.Unlock()
 	return n
 }
@@ -211,7 +210,7 @@ func (e *ExitConn) migrateWithGate(ctx context.Context, gate func(probeRTT time.
 
 	e.trMu.Lock()
 	closed := e.trClosed
-	retiredCount := len(e.transports)
+	retiredCount := len(e.bundles)
 	curLocalAddr := e.activeLocalAddr
 	e.trMu.Unlock()
 	if closed {

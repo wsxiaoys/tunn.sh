@@ -664,11 +664,10 @@ func TestUpgradeLoopPeerRelayToDirectWithWinnablePeerRelay(t *testing.T) {
 		upgradeKick: make(chan struct{}, 1),
 		degradeWake: make(chan struct{}, 1),
 		udpTransport: udpTransport{
-			pc: callerEP,
-			tr: &quic.Transport{Conn: callerEP},
+			bundle: newTransportBundle(&quic.Transport{Conn: callerEP}, nil),
 		},
 	}
-	t.Cleanup(func() { _ = r.tr.Close() })
+	t.Cleanup(r.shutdownUDP)
 
 	nodeAddr := natAddr(nodeEP.PublicAddr())
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
@@ -2066,15 +2065,9 @@ func TestUpgradeLoopDirectOwnsProbeBundle(t *testing.T) {
 		t.Fatal("timed out waiting for direct upgrade")
 	}
 
-	// r.udpTransport must be untouched and have zero retired entries.
+	// r.udpTransport must be untouched.
 	if r.packetConn() != initialPC {
 		t.Fatal("r.packetConn() changed during probeUpgrade direct swap")
-	}
-	r.udpMu.RLock()
-	retiredN := len(r.retired)
-	r.udpMu.RUnlock()
-	if retiredN != 0 {
-		t.Fatalf("r.retired len = %d, want 0", retiredN)
 	}
 
 	sockMu.Lock()

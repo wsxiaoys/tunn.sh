@@ -387,7 +387,7 @@ func Dial(ctx context.Context, cfg Config) (net.Conn, error) {
 //     upgradeProbeMu, activeMigrateMu, redialMu, pathCtrl.mu.
 //   - Per-race lock: raceRun.mu (independent per-race state).
 //   - Lock-free atomics: activeDirect, activePeerRelayPipe, portHops,
-//     rebindNeeded, detachAt, curRun, no0RTT, noHairpin.
+//     detachAt, curRun, no0RTT, noHairpin.
 type runner struct {
 	cfg       Config
 	transport link.RelayTransport
@@ -406,9 +406,6 @@ type runner struct {
 	// portHops counts source-port hops attempted on the current direct-path
 	// lifetime, bounding the degrade-time hop before the relay downgrade.
 	portHops atomic.Int32
-	// rebindNeeded requests a fresh UDP socket before the next resume redial
-	// (set on wake/network-change probes and on redial race failures).
-	rebindNeeded atomic.Bool
 	// pathCtrl owns path tier, routeKind, parkedRoute, linkDown, strategic cooldowns,
 	// roam epoch dedup, and single route publication exit (leaf lock pathCtrl.mu).
 	pathCtrl pathController

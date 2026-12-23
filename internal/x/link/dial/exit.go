@@ -17,13 +17,8 @@ import (
 	"tunn.sh/internal/x/link/internal/geneve"
 )
 
-type exitTransport struct {
-	tr *quic.Transport
-	pc net.PacketConn
-}
-
 // ExitConn owns a live DirectALPNExit ("tunn-exit/1") QUIC connection
-// together with its underlying direct UDP/QUIC transports. Callers must invoke
+// together with its underlying direct UDP/QUIC bundles. Callers must invoke
 // Close when finished so all sockets, transports, and reader goroutines are
 // torn down cleanly.
 type ExitConn struct {
@@ -34,7 +29,6 @@ type ExitConn struct {
 	closeOnce sync.Once
 	closeErr  error
 	closed    atomic.Bool
-	closeFn   func() error
 
 	newSocket      func() (net.PacketConn, error)
 	listenUDP      func(network, addr string) (net.PacketConn, error)
@@ -46,7 +40,8 @@ type ExitConn struct {
 	trMu            sync.Mutex
 	trClosed        bool
 	activeLocalAddr string
-	transports      []exitTransport
+	initBundle      *udpBundle
+	bundles         []*udpBundle
 
 	migMu     sync.Mutex
 	migClosed bool
@@ -82,9 +77,7 @@ func (e *ExitConn) closeCore() error {
 			migCancel()
 		}
 
-		if e.closeFn != nil {
-			e.closeErr = e.closeFn()
-		} else if e.Conn != nil {
+		if e.Conn != nil {
 			e.closeErr = e.Conn.CloseWithError(0, "")
 		}
 
@@ -94,17 +87,15 @@ func (e *ExitConn) closeCore() error {
 
 		e.trMu.Lock()
 		e.trClosed = true
-		transports := e.transports
-		e.transports = nil
+		initBundle := e.initBundle
+		e.initBundle = nil
+		bundles := e.bundles
+		e.bundles = nil
 		e.trMu.Unlock()
 
-		for _, t := range transports {
-			if t.tr != nil {
-				_ = t.tr.Close()
-			}
-			if t.pc != nil {
-				_ = t.pc.Close()
-			}
+		initBundle.close()
+		for _, b := range bundles {
+			b.close()
 		}
 	})
 	return e.closeErr
@@ -258,7 +249,7 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 		return nil, &noPathError{target: cfg.Target}
 	}
 
-	ru := r.retireActiveUDPBundle(w.qconn)
+	initBundle := r.detachBundle()
 	handedOff = true
 	qconn := w.qconn
 	var initLocalAddr string
@@ -283,13 +274,6 @@ func DialExitQUIC(ctx context.Context, cfg Config) (*ExitConn, error) {
 		remoteAddr:      qconn.RemoteAddr(),
 		peerIP:          peerIP,
 		activeLocalAddr: initLocalAddr,
-		closeFn: func() error {
-			cerr := qconn.CloseWithError(0, "")
-			if ru != nil {
-				r.removeRetired(ru)
-				ru.close()
-			}
-			return cerr
-		},
+		initBundle:      initBundle,
 	}, nil
 }

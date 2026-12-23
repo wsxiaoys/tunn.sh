@@ -261,9 +261,11 @@ func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
 	<-done
 }
 
-// TestTeardownUDPCleansUpRetiredTransports proves that teardownUDP /
-// shutdownUDP closes all retired transports and clears r.retired without leaks.
-func TestTeardownUDPCleansUpRetiredTransports(t *testing.T) {
+// TestQuicPipeOwnBundleClosesOnPipeClose proves that *quicPipe owns its
+// attached *udpBundle(s), keeps them open while the pipe is alive, closes them
+// all when quicPipe.Close runs, and immediately closes any bundle attached
+// after Close.
+func TestQuicPipeOwnBundleClosesOnPipeClose(t *testing.T) {
 	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
@@ -278,42 +280,49 @@ func TestTeardownUDPCleansUpRetiredTransports(t *testing.T) {
 	if err := r.initUDP(ctx, &r.waiter); err != nil {
 		t.Fatalf("initUDP: %v", err)
 	}
+	defer r.shutdownUDP()
 
-	// Establish a real QUIC connection so qconn.Context().Done() stays open.
 	pub := key.Public().(ed25519.PublicKey)
 	qconn, err := r.quicTransport().Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.Port}, pinTLSDirect(pub, newToken(), 0), quicConfig())
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
-	defer qconn.CloseWithError(0, "")
+	qp := &quicPipe{conn: qconn}
+	qp.ownBundle(r.detachBundle())
 
 	rawPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatalf("ListenUDP: %v", err)
 	}
 	tc := newTrackingPacketConn(rawPC, false)
-	r.retireUDP(qconn, nil, nil, nil, tc)
-
-	r.udpMu.RLock()
-	nRetired := len(r.retired)
-	r.udpMu.RUnlock()
-	if nRetired != 1 {
-		t.Fatalf("retired count = %d, want 1", nRetired)
+	if !qp.ownBundle(newTransportBundle(nil, tc)) {
+		t.Fatal("ownBundle returned false on open quicPipe")
+	}
+	if n := qp.bundleCount(); n != 2 {
+		t.Fatalf("bundleCount = %d, want 2", n)
 	}
 	if tc.isClosed() {
-		t.Fatal("retired socket closed prematurely while qconn is alive")
+		t.Fatal("owned socket closed prematurely while quicPipe is alive")
 	}
 
-	r.shutdownUDP()
-
-	r.udpMu.RLock()
-	nAfter := len(r.retired)
-	r.udpMu.RUnlock()
-	if nAfter != 0 {
-		t.Fatalf("retired count after shutdownUDP = %d, want 0", nAfter)
-	}
+	_ = qp.Close()
 	if !tc.isClosed() {
-		t.Fatal("retired socket was not closed by shutdownUDP")
+		t.Fatal("owned socket was not closed by quicPipe.Close")
+	}
+	if n := qp.bundleCount(); n != 0 {
+		t.Fatalf("bundleCount after Close = %d, want 0", n)
+	}
+
+	latePC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP(late): %v", err)
+	}
+	lateTC := newTrackingPacketConn(latePC, false)
+	if qp.ownBundle(newTransportBundle(nil, lateTC)) {
+		t.Fatal("ownBundle returned true on closed quicPipe")
+	}
+	if !lateTC.isClosed() {
+		t.Fatal("late bundle was not closed immediately on closed quicPipe")
 	}
 }
 
@@ -352,7 +361,9 @@ func TestActiveMigrateGateRejectReturnsMeasuredProbeRTT(t *testing.T) {
 	defer qconn.CloseWithError(0, "")
 
 	r.setPathTier(pathDirect)
-	r.setActiveDirect(&winner{kind: "direct", rw: &quicPipe{conn: qconn}})
+	qp := &quicPipe{conn: qconn}
+	defer qp.Close()
+	r.setActiveDirect(&winner{kind: "direct", rw: qp})
 
 	var seenRTT time.Duration
 	gotRTT, ok := r.tryActiveMigrateGate(ctx, func(probeRTT time.Duration) bool {

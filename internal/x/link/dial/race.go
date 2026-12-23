@@ -209,10 +209,12 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 	wantCarry := wantWan || wantReversePunch
 
 	var (
-		dt      *directTracker
-		handoff bool
+		dt          *directTracker
+		carryBundle *udpBundle
+		handoff     bool
 	)
 	if opts.relayFirst {
+		carryBundle = r.currentBundle()
 		dt = newDirectTracker(r.sessionCtx(ctx), r.carryoverTimeout(), wantCarry)
 		defer func() {
 			if !handoff {
@@ -458,6 +460,17 @@ func (r *runner) runRace(ctx context.Context, p peer, opts raceOpts) (*winner, <
 			// watcher) alive for the carryover swap: a peer relay can be
 			// upgraded straight to a settled direct-wan path without waiting
 			// out the upgrade loop, exactly like the relay.
+			// When w is a peer-relay *quicPipe, retain a ref on the shared
+			// bundle so w stays alive if carryover finishes empty, and closing
+			// w during a carryover swap does not kill the direct-wan winner.
+			if qp, ok := w.rw.(*quicPipe); ok {
+				qp.ownBundle(r.retainBundle())
+			}
+			if carryBundle != nil {
+				dt.setOnDone(func() {
+					r.detachBundleIf(carryBundle).close()
+				})
+			}
 			handoff = true
 			return w, dt.carry, nil
 		}
