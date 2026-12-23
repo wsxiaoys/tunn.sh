@@ -48,7 +48,7 @@ func (c *Client) handshake(ctx context.Context, tr net.Conn, br *bufio.Reader, m
 		br, gen, openStart, err := c.open(tr)
 		return br, gen, openStart, 0, err
 	}
-	br, gen, rtt, err := c.reattachLockedHook(ctx, tr, br, measuredRTT, notifyRTT, beforeAttach)
+	br, gen, rtt, err := c.reattachLockedHook(ctx, tr, br, measuredRTT, c.cfg.HandshakeTimeout, notifyRTT, beforeAttach)
 	return br, gen, time.Time{}, rtt, err
 }
 
@@ -220,10 +220,21 @@ func (c *Client) probeRTT(ctx context.Context, tr net.Conn, timeout time.Duratio
 // (following probeRTT), magic was already written and measuredRTT is preserved.
 // Caller must hold swapMu.
 func (c *Client) reattachLocked(ctx context.Context, tr net.Conn, br *bufio.Reader, measuredRTT time.Duration, notifyRTT bool) (*bufio.Reader, uint64, time.Duration, error) {
-	return c.reattachLockedHook(ctx, tr, br, measuredRTT, notifyRTT, nil)
+	return c.reattachLockedHook(ctx, tr, br, measuredRTT, c.cfg.HandshakeTimeout, notifyRTT, nil)
 }
 
-func (c *Client) reattachLockedHook(ctx context.Context, tr net.Conn, br *bufio.Reader, measuredRTT time.Duration, notifyRTT bool, beforeAttach func()) (*bufio.Reader, uint64, time.Duration, error) {
+// swapReattachTimeout bounds the frozen REATTACH round trip of a live transport
+// swap so a candidate that blackholes after probeRTT cannot freeze a healthy
+// live session for the full HandshakeTimeout.
+func (c *Client) swapReattachTimeout(probeTimeout time.Duration) time.Duration {
+	t := c.cfg.HandshakeTimeout
+	if probeTimeout > 0 && (t <= 0 || probeTimeout < t) {
+		t = probeTimeout
+	}
+	return t
+}
+
+func (c *Client) reattachLockedHook(ctx context.Context, tr net.Conn, br *bufio.Reader, measuredRTT time.Duration, timeout time.Duration, notifyRTT bool, beforeAttach func()) (*bufio.Reader, uint64, time.Duration, error) {
 	if ctx != nil && ctx.Err() != nil {
 		_ = tr.Close()
 		return nil, 0, measuredRTT, ctx.Err()
@@ -232,7 +243,10 @@ func (c *Client) reattachLockedHook(ctx context.Context, tr net.Conn, br *bufio.
 		_ = tr.Close()
 		return nil, 0, measuredRTT, ErrClosed
 	}
-	disarm := c.startHandshakeGuard(ctx, tr, c.cfg.HandshakeTimeout)
+	if timeout <= 0 {
+		timeout = c.cfg.HandshakeTimeout
+	}
+	disarm := c.startHandshakeGuard(ctx, tr, timeout)
 	fail := func(rtt time.Duration, err error) (*bufio.Reader, uint64, time.Duration, error) {
 		if cerr := disarm(); cerr != nil {
 			return nil, 0, rtt, cerr

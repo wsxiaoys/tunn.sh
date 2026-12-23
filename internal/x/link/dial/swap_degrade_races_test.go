@@ -834,3 +834,120 @@ func TestB16EarlyLinkCloseDuringRecoveryAndConcurrentIO(t *testing.T) {
 		}
 	})
 }
+
+// TestRoamPreemptsInFlightUpgradeSwap proves that a network roam (newEpoch)
+// immediately cancels an in-flight upgradeLoop SwapTransportIf whose direct
+// candidate blackholed after probeRTT succeeded (while holding the live session
+// frozen), unfreezing the healthy relay transport without waiting for
+// HandshakeTimeout or ProbeTimeout.
+func TestRoamPreemptsInFlightUpgradeSwap(t *testing.T) {
+	t.Parallel()
+	// 100ms one-way relay delay (~200ms RTT) ensures the loopback direct QUIC
+	// candidate easily passes the RTT gate in SwapTransportIf.
+	// loopbackResumeClientDelayed already attaches an echo handler on mgr.
+	cl, _ := loopbackResumeClientDelayed(t, 100*time.Millisecond)
+
+	// Node that answers PING->PONG (so probeRTT succeeds), reads REATTACH
+	// (so SwapTransportIf has frozen the live session), and then stalls until
+	// the client closes the stream on roam cancellation.
+	reattachRead := make(chan struct{})
+	candClosed := make(chan struct{})
+	var closeOnce sync.Once
+	var acceptCount atomic.Int32
+	key := testHostKey(t)
+	node := startTestNode(t, key, "", func(c net.Conn) {
+		defer c.Close()
+		if acceptCount.Add(1) > 1 {
+			return
+		}
+		var magic [9]byte
+		if _, err := io.ReadFull(c, magic[:]); err != nil {
+			return
+		}
+		var hdr [5]byte
+		if _, err := io.ReadFull(c, hdr[:]); err != nil {
+			return
+		}
+		// Reply framePong (type 9, len 0).
+		if _, err := c.Write([]byte{9, 0, 0, 0, 0}); err != nil {
+			return
+		}
+		// Read frameReattach header (5) + payload (64).
+		var reattach [5 + 64]byte
+		if _, err := io.ReadFull(c, reattach[:]); err != nil {
+			return
+		}
+		close(reattachRead)
+		// Stall until client cancels SwapTransportIf and closes the candidate.
+		var drain [1]byte
+		_, _ = c.Read(drain[:])
+		closeOnce.Do(func() { close(candClosed) })
+	})
+
+	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
+	r := newPeerRelayRunner(t, Config{
+		Target:           "x",
+		HeadStart:        20 * time.Millisecond,
+		UpgradeDelay:     10 * time.Millisecond,
+		UpgradeWindow:    2 * time.Second,
+		UpgradeCooldown:  5 * time.Second,
+		UpgradeBackoff:   []time.Duration{5 * time.Second},
+		DisablePeerRelay: true,
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{
+				resume:  true,
+				hostPub: key.Public().(ed25519.PublicKey),
+				cands:   []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}},
+			}, nil
+		},
+	}, tr)
+	r.resumeMode = true
+	r.setPathTier(pathRelay)
+	r.setRouteKind("relay")
+	r.pathCtrl.initFP("wifi-1")
+	r.snapshotFn = func() string { return "wifi-1" }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := r.startUpgradeWithCarry(ctx, cl, nil)
+	r.kickUpgrade()
+
+	select {
+	case <-reattachRead:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upgradeLoop did not reach SwapTransportIf REATTACH")
+	}
+
+	// Roam fires while SwapTransportIf holds the live relay session frozen.
+	// handleRoamEvent must cancel the in-flight swap immediately so the relay
+	// unfreezes and continues echoing bytes well before ProbeTimeout/HandshakeTimeout.
+	r.handleRoamEvent(ctx, cl, roamEvent{
+		source: roamSourceNetmon,
+		kind:   link.NetChangeIface,
+		fp:     "cell-2",
+		at:     time.Now(),
+	})
+
+	select {
+	case <-candClosed:
+	case <-time.After(time.Second):
+		t.Fatal("stalled pre-roam swap candidate was not closed promptly on roam")
+	}
+
+	// Verify live relay session is unfrozen and echoes bytes immediately.
+	msg := []byte("post-roam-relay-alive")
+	if _, err := cl.Conn().Write(msg); err != nil {
+		t.Fatalf("write over relay after roam: %v", err)
+	}
+	_ = cl.Conn().SetReadDeadline(time.Now().Add(time.Second))
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(cl.Conn(), got); err != nil {
+		t.Fatalf("read over relay after roam (session remained frozen?): %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("echoed = %q, want %q", got, msg)
+	}
+
+	cancel()
+	<-done
+}

@@ -49,6 +49,7 @@ func (r *runner) handleRoamEvent(ctx context.Context, cl *resume.Client, ev roam
 			netiface.InvalidateNAT64()
 		}
 		r.cancelActiveMigrate()
+		r.cancelUpgradeProbe()
 		if ev.fp != "" {
 			r.cancelRedial()
 		}

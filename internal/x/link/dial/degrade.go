@@ -661,11 +661,17 @@ func (r *runner) trySwapPeerRelayDegrade(ctx context.Context, cl *resume.Client,
 			}
 		}
 	}
+	sctx, scleanup := r.beginUpgradeProbe(ctx)
+	defer scleanup()
+	if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+		_ = w.rw.Close()
+		return false
+	}
 	var (
 		measuredRTT time.Duration
 		toPublish   *winner
 	)
-	candRTT, swapErr := cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(rtt time.Duration) bool {
+	candRTT, swapErr := cl.SwapTransportIf(sctx, newTransportConn(w.rw), func(rtt time.Duration) bool {
 		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
 			return false
 		}
@@ -925,11 +931,17 @@ func (r *runner) trySwapAltDirect(ctx context.Context, cl *resume.Client, w *win
 			lostBefore = qconn.ConnectionStats().PacketsLost
 		}
 	}
+	sctx, scleanup := r.beginUpgradeProbe(ctx)
+	defer scleanup()
+	if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+		_ = w.rw.Close()
+		return false
+	}
 	var (
 		measuredRTT time.Duration
 		toPublish   *winner
 	)
-	candRTT, swapErr := cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
+	candRTT, swapErr := cl.SwapTransportIf(sctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
 		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
 			return false
 		}
@@ -995,11 +1007,17 @@ func (r *runner) trySwapDowngrade(ctx context.Context, cl *resume.Client, w *win
 			}
 		}
 	}
+	sctx, scleanup := r.beginUpgradeProbe(ctx)
+	defer scleanup()
+	if r.directDegradeStale(info.healthGen, info.roamEpoch) {
+		_ = w.rw.Close()
+		return false
+	}
 	var (
 		measuredRTT time.Duration
 		toPublish   *winner
 	)
-	candRTT, swapErr := cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(rtt time.Duration) bool {
+	candRTT, swapErr := cl.SwapTransportIf(sctx, newTransportConn(w.rw), func(rtt time.Duration) bool {
 		if r.directDegradeStale(info.healthGen, info.roamEpoch) {
 			return false
 		}
