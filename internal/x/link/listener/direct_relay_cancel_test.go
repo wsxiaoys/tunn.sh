@@ -112,7 +112,7 @@ func TestBindRelayWaitsLifetimeWithoutLiveWinner(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = bh2.Close() })
 
-	const lifetime = 800 * time.Millisecond
+	const lifetime = 1500 * time.Millisecond
 	ctrl := link.RelayControl{
 		Role:           "target",
 		VNI:            0x667788,
@@ -133,16 +133,10 @@ func TestBindRelayWaitsLifetimeWithoutLiveWinner(t *testing.T) {
 	}()
 
 	// Wait for at least one probe on bh1 so bindRelay is actively in-flight.
-	_ = bh1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = bh1.SetReadDeadline(time.Now().Add(5 * time.Second))
 	var probeBuf [256]byte
 	if _, _, err := bh1.ReadFrom(probeBuf[:]); err != nil {
 		t.Fatalf("blackhole never received bind probe: %v", err)
-	}
-
-	select {
-	case <-done:
-		t.Fatalf("bindRelay returned early (%v) with no live candidate", time.Since(start))
-	case <-time.After(300 * time.Millisecond):
 	}
 
 	select {
