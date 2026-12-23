@@ -175,11 +175,11 @@ func (r *runner) cancelActiveMigrate() {
 }
 
 func (r *runner) currentLocalAddr(qconn *quic.Conn) string {
-	if pc := r.packetConn(); pc != nil && pc.LocalAddr() != nil {
-		return pc.LocalAddr().String()
-	}
 	if qconn != nil && qconn.LocalAddr() != nil {
 		return qconn.LocalAddr().String()
+	}
+	if pc := r.packetConn(); pc != nil && pc.LocalAddr() != nil {
+		return pc.LocalAddr().String()
 	}
 	return ""
 }
@@ -237,7 +237,6 @@ func (r *runner) startActiveMigrate(ctx context.Context, epoch uint64) {
 		return
 	}
 
-	bindEpoch := r.pathCtrl.currentRoamEpoch()
 	curAddr := r.currentLocalAddr(qconn)
 	prep, status, err := prepareQUICPath(qconn, curAddr, r.bind)
 	if status != quicMigrateSuccess {
@@ -249,7 +248,7 @@ func (r *runner) startActiveMigrate(ctx context.Context, epoch uint64) {
 		case quicMigrateAddPathFailed:
 			r.dbg("resume: active migrate AddPath failed: %v", err)
 		}
-		r.pathCtrl.recordMigrateResult(epoch, bindEpoch, false, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
+		r.pathCtrl.recordMigrateResult(epoch, false, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
 		failLocked()
 		return
 	}
@@ -308,7 +307,7 @@ func (r *runner) startActiveMigrate(ctx context.Context, epoch uint64) {
 				return
 			}
 			r.dbg("resume: active migrate probe failed: %v", res.err)
-			r.pathCtrl.recordMigrateResult(epoch, bindEpoch, false, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
+			r.pathCtrl.recordMigrateResult(epoch, false, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
 			r.rebindNeeded.Store(true)
 			return
 		case quicMigrateAborted:
@@ -319,13 +318,13 @@ func (r *runner) startActiveMigrate(ctx context.Context, epoch uint64) {
 				return
 			}
 			r.dbg("resume: active migrate switch failed: %v", res.err)
-			r.pathCtrl.recordMigrateResult(epoch, bindEpoch, false, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
+			r.pathCtrl.recordMigrateResult(epoch, false, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
 			r.rebindNeeded.Store(true)
 			return
 		}
 
 		if !r.promoteUDP(ctx, qconn, res.newPC, res.newTR, &r.waiter) {
-			r.pathCtrl.recordMigrateResult(epoch, bindEpoch, false, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
+			r.pathCtrl.recordMigrateResult(epoch, false, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
 			r.rebindNeeded.Store(true)
 			return
 		}
@@ -335,7 +334,7 @@ func (r *runner) startActiveMigrate(ctx context.Context, epoch uint64) {
 		}
 		r.resetDirectHealth(qconn, res.probeRTT, false)
 		r.portHops.Store(0)
-		r.pathCtrl.recordMigrateResult(epoch, bindEpoch, false, outcomeSuccess, r.clockNow(), r.activeMigrateCooldown())
+		r.pathCtrl.recordMigrateResult(epoch, false, outcomeSuccess, r.clockNow(), r.activeMigrateCooldown())
 		r.dbg("resume: migrated direct QUIC path in 1-RTT (%s -> %s)", res.oldAddr, res.newPC.LocalAddr())
 		ok = true
 	}()
@@ -399,7 +398,6 @@ func (r *runner) tryActiveMigrateGateEpoch(ctx context.Context, epoch uint64, is
 		return 0, false, false
 	}
 
-	bindEpoch := r.pathCtrl.currentRoamEpoch()
 	res := probeAndSwitchQUICPath(ctx, qconn, quicMigrateOpts{
 		bind:             r.bind,
 		currentLocalAddr: r.currentLocalAddr(qconn),
@@ -423,25 +421,25 @@ func (r *runner) tryActiveMigrateGateEpoch(ctx context.Context, epoch uint64, is
 			r.dbg("resume: active migrate probe failed: %v", res.err)
 		case quicMigrateGateRejected:
 			r.dbg("resume: active migrate rejected by rtt gate (probe=%s)", res.probeRTT)
-			r.pathCtrl.recordMigrateResult(epoch, bindEpoch, isPortHop, outcomeRejected, r.clockNow(), r.activeMigrateCooldown())
+			r.pathCtrl.recordMigrateResult(epoch, isPortHop, outcomeRejected, r.clockNow(), r.activeMigrateCooldown())
 			return res.probeRTT, false, false
 		case quicMigrateSwitchFailed:
 			r.dbg("resume: active migrate switch failed: %v", res.err)
 		}
-		r.pathCtrl.recordMigrateResult(epoch, bindEpoch, isPortHop, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
+		r.pathCtrl.recordMigrateResult(epoch, isPortHop, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
 		return 0, false, false
 	}
 
 	r.resetDirectHealth(qconn, res.probeRTT, false)
 
 	if !r.promoteUDP(ctx, qconn, res.newPC, res.newTR, &r.waiter) {
-		r.pathCtrl.recordMigrateResult(epoch, bindEpoch, isPortHop, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
+		r.pathCtrl.recordMigrateResult(epoch, isPortHop, outcomeProbeFailed, r.clockNow(), r.activeMigrateCooldown())
 		return 0, false, false
 	}
 	if !isPortHop {
 		r.portHops.Store(0)
 	}
-	r.pathCtrl.recordMigrateResult(epoch, bindEpoch, isPortHop, outcomeSuccess, r.clockNow(), r.activeMigrateCooldown())
+	r.pathCtrl.recordMigrateResult(epoch, isPortHop, outcomeSuccess, r.clockNow(), r.activeMigrateCooldown())
 	r.dbg("resume: migrated direct QUIC path in 1-RTT (%s -> %s)", res.oldAddr, res.newPC.LocalAddr())
 	return res.probeRTT, true, false
 }

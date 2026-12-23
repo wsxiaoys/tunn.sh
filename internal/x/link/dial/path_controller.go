@@ -100,7 +100,7 @@ type pathController struct {
 	haveFP              bool
 	lastFP              string
 	roamEpoch           uint64
-	udpBoundEpoch       uint64
+	peerRelayBoundEpoch uint64
 	lastPathActionEpoch uint64
 	lastPathActionValid bool
 	lastProbeAt         time.Time
@@ -136,27 +136,11 @@ func (pc *pathController) currentRoamEpoch() uint64 {
 	return ep
 }
 
-func (pc *pathController) syncUDPBoundEpoch() {
+func (pc *pathController) isPeerRelayRoamStale() bool {
 	pc.mu.Lock()
-	pc.udpBoundEpoch = pc.roamEpoch
+	stale := pc.tier == pathPeerRelay && pc.roamEpoch > pc.peerRelayBoundEpoch
 	pc.mu.Unlock()
-}
-
-func (pc *pathController) advanceUDPBoundEpoch(epoch uint64) {
-	pc.mu.Lock()
-	if epoch > pc.udpBoundEpoch {
-		pc.udpBoundEpoch = epoch
-	}
-	pc.mu.Unlock()
-}
-
-func (pc *pathController) shouldProbeTempSocketForPeerRelay() (uint64, bool) {
-	pc.mu.Lock()
-	defer pc.mu.Unlock()
-	if pc.tier == pathPeerRelay && pc.roamEpoch > pc.udpBoundEpoch {
-		return pc.roamEpoch, true
-	}
-	return 0, false
+	return stale
 }
 
 func (pc *pathController) releasePathAction(epoch uint64) {
@@ -346,17 +330,13 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 }
 
 // recordMigrateResult updates migrateCooldown, epoch completion, and (on
-// success) lastDirectAt + udpBoundEpoch across success, rejection, and failure.
-// Port-hop attempts (isPortHop == true) never modify migrateCooldown,
-// lastDirectAt, or lastPathActionEpoch/Valid, and only advance udpBoundEpoch up
-// to bindEpoch on success.
-func (pc *pathController) recordMigrateResult(epoch, bindEpoch uint64, isPortHop bool, outcome pathOutcome, now time.Time, cd time.Duration) {
+// success) lastDirectAt across success, rejection, and failure. Port-hop
+// attempts (isPortHop == true) never modify migrateCooldown, lastDirectAt, or
+// lastPathActionEpoch/Valid.
+func (pc *pathController) recordMigrateResult(epoch uint64, isPortHop bool, outcome pathOutcome, now time.Time, cd time.Duration) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	if isPortHop {
-		if outcome == outcomeSuccess && bindEpoch > pc.udpBoundEpoch {
-			pc.udpBoundEpoch = bindEpoch
-		}
 		return
 	}
 	if pc.tier != pathDirect {
@@ -379,9 +359,6 @@ func (pc *pathController) recordMigrateResult(epoch, bindEpoch uint64, isPortHop
 			pc.migrateCooldown.until = time.Time{}
 		}
 		pc.lastDirectAt = now
-		if bindEpoch > pc.udpBoundEpoch {
-			pc.udpBoundEpoch = bindEpoch
-		}
 	case outcomeProbeFailed, outcomeRejected:
 		pc.migrateCooldown.failStreak++
 		if cd > 0 {
@@ -409,6 +386,7 @@ func (pc *pathController) setPathTier(t pathTier) {
 	pc.tier = t
 	if t != pathPeerRelay {
 		pc.activePeerRelay = ""
+		pc.peerRelayBoundEpoch = 0
 	}
 	pc.mu.Unlock()
 }
@@ -416,6 +394,11 @@ func (pc *pathController) setPathTier(t pathTier) {
 func (pc *pathController) setActivePeerRelay(name string) {
 	pc.mu.Lock()
 	pc.activePeerRelay = name
+	if name != "" {
+		pc.peerRelayBoundEpoch = pc.roamEpoch
+	} else {
+		pc.peerRelayBoundEpoch = 0
+	}
 	pc.mu.Unlock()
 }
 
@@ -430,10 +413,10 @@ func (pc *pathController) activePeerRelayName() string {
 
 // skippedPeerRelays returns the set of peer-relay names that should be skipped
 // during background upgrade or downgrade probes: the currently active peer
-// relay (if on pathPeerRelay and the UDP socket has not been invalidated by a
-// roam) plus any recently degraded peer relays whose cooldown hold has not yet
-// elapsed. After a roam (roamEpoch > udpBoundEpoch), the active peer relay is
-// NOT skipped so a single-peer-relay room can re-dial it on a fresh UDP socket.
+// relay (if on pathPeerRelay and no roam has occurred since it was bound) plus
+// any recently degraded peer relays whose cooldown hold has not yet elapsed.
+// After a roam (roamEpoch > peerRelayBoundEpoch), the active peer relay is NOT
+// skipped so a single-peer-relay room can re-dial it on a fresh UDP socket.
 func (pc *pathController) skippedPeerRelays(hold time.Duration, now time.Time) map[string]bool {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
@@ -447,7 +430,7 @@ func (pc *pathController) skippedPeerRelays(hold time.Duration, now time.Time) m
 		}
 		skip[name] = true
 	}
-	if pc.tier == pathPeerRelay && pc.activePeerRelay != "" && pc.roamEpoch <= pc.udpBoundEpoch {
+	if pc.tier == pathPeerRelay && pc.activePeerRelay != "" && pc.roamEpoch <= pc.peerRelayBoundEpoch {
 		add(pc.activePeerRelay)
 	}
 	for name, at := range pc.degradedPeerRelays {
@@ -794,8 +777,10 @@ func (pc *pathController) commitSwap(w *winner, now time.Time) *winner {
 	pc.routeAmp = w.amp
 	if newTier == pathPeerRelay {
 		pc.activePeerRelay = w.relayName
+		pc.peerRelayBoundEpoch = pc.roamEpoch
 	} else {
 		pc.activePeerRelay = ""
+		pc.peerRelayBoundEpoch = 0
 	}
 	pc.pendingUpgrade = false
 	pc.pendingUpgradeEpoch = 0
@@ -830,8 +815,10 @@ func (pc *pathController) commitDowngrade(w *winner, info directDegradeInfo, now
 	pc.routeAmp = w.amp
 	if newTier == pathPeerRelay {
 		pc.activePeerRelay = w.relayName
+		pc.peerRelayBoundEpoch = pc.roamEpoch
 	} else {
 		pc.activePeerRelay = ""
+		pc.peerRelayBoundEpoch = 0
 	}
 	pc.pendingUpgrade = false
 	pc.pendingUpgradeEpoch = 0
@@ -861,8 +848,10 @@ func (pc *pathController) commitPeerRelayDegrade(w *winner, degradedRelay string
 	pc.routeAmp = w.amp
 	if newTier == pathPeerRelay {
 		pc.activePeerRelay = w.relayName
+		pc.peerRelayBoundEpoch = pc.roamEpoch
 	} else {
 		pc.activePeerRelay = ""
+		pc.peerRelayBoundEpoch = 0
 	}
 	if degradedRelay != "" && (newTier != pathPeerRelay || w.relayName != degradedRelay) {
 		if pc.degradedPeerRelays == nil {
@@ -900,6 +889,7 @@ func (pc *pathController) commitHedgeFallback(w *winner, now time.Time, cooldown
 	directSince := pc.lastDirectAt
 	pc.tier = pathRelay
 	pc.activePeerRelay = ""
+	pc.peerRelayBoundEpoch = 0
 	pc.pendingUpgrade = false
 	pc.pendingUpgradeEpoch = 0
 	pc.lastDirectAt = time.Time{}
@@ -942,8 +932,10 @@ func (pc *pathController) commitRedial(w *winner, park bool, now time.Time) {
 	pc.routeAmp = w.amp
 	if newTier == pathPeerRelay {
 		pc.activePeerRelay = w.relayName
+		pc.peerRelayBoundEpoch = pc.roamEpoch
 	} else {
 		pc.activePeerRelay = ""
+		pc.peerRelayBoundEpoch = 0
 	}
 	pc.pendingUpgrade = false
 	pc.pendingUpgradeEpoch = 0

@@ -81,7 +81,7 @@ func TestPathControllerMigrateFailureCooldownAccounting(t *testing.T) {
 	}
 
 	// Simulate an initial migrate probe timeout/failure before any roam epoch.
-	pc.recordMigrateResult(0, 0, false, outcomeProbeFailed, t0, cfg.migrateCooldown)
+	pc.recordMigrateResult(0, false, outcomeProbeFailed, t0, cfg.migrateCooldown)
 	if !pc.inActiveMigrateCooldown(t0.Add(100*time.Millisecond), cfg.migrateCooldown) {
 		t.Fatal("expected migrateCooldown active immediately after probe failure")
 	}
@@ -98,14 +98,14 @@ func TestPathControllerMigrateFailureCooldownAccounting(t *testing.T) {
 	}
 
 	// Success records lastDirectAt and activates migrate cooldown too.
-	pc.recordMigrateResult(1, 1, false, outcomeSuccess, t0.Add(2*time.Second), cfg.migrateCooldown)
+	pc.recordMigrateResult(1, false, outcomeSuccess, t0.Add(2*time.Second), cfg.migrateCooldown)
 	if !pc.inActiveMigrateCooldown(t0.Add(4*time.Second), cfg.migrateCooldown) {
 		t.Fatal("expected migrateCooldown active 2s after migrate success")
 	}
 
 	// Gate rejection escalates failure streak cooldown cleanly, and a genuine
 	// newEpoch overrides stale cooldown so the new network migrates immediately.
-	pc.recordMigrateResult(1, 1, false, outcomeRejected, t0.Add(6*time.Second), cfg.migrateCooldown)
+	pc.recordMigrateResult(1, false, outcomeRejected, t0.Add(6*time.Second), cfg.migrateCooldown)
 	if !pc.inActiveMigrateCooldown(t0.Add(9*time.Second), cfg.migrateCooldown) {
 		t.Fatal("expected migrateCooldown active after gate rejection")
 	}
@@ -263,7 +263,7 @@ func TestPathControllerConcurrentRaceAndLeafLock(t *testing.T) {
 						at:     now,
 					}, cfg)
 					if dec.tryMigrate {
-						pc.recordMigrateResult(dec.epoch, dec.epoch, false, outcomeSuccess, now, cfg.migrateCooldown)
+						pc.recordMigrateResult(dec.epoch, false, outcomeSuccess, now, cfg.migrateCooldown)
 					}
 					// Confirm mu is unlocked when caller acts on dec.
 					_ = pc.currentTier()
@@ -279,12 +279,10 @@ func TestPathControllerConcurrentRaceAndLeafLock(t *testing.T) {
 					_, _ = pc.commitHedgeFallback(&winner{kind: "relay"}, now, cfg.upgradeCooldown, holdFn)
 					_ = pc.commitSwap(&winner{kind: "direct-wan", rtt: 25 * time.Millisecond}, now)
 				case 4:
-					_ = pc.commitDowngrade(&winner{kind: "peer-relay", rtt: 90 * time.Millisecond}, directDegradeInfo{rtt: 450 * time.Millisecond, lossDegraded: true}, now)
-					pc.syncUDPBoundEpoch()
+					_ = pc.commitDowngrade(&winner{kind: "peer-relay", relayName: "r1", rtt: 90 * time.Millisecond}, directDegradeInfo{rtt: 450 * time.Millisecond, lossDegraded: true}, now)
+					_ = pc.skippedPeerRelays(cfg.upgradeCooldown, now)
 				case 5:
-					if ep, ok := pc.shouldProbeTempSocketForPeerRelay(); ok {
-						pc.advanceUDPBoundEpoch(ep)
-					}
+					_ = pc.isPeerRelayRoamStale()
 					_, _, _ = pc.liveRouteState()
 					_ = pc.dwellRemaining(DefaultMinDwell, now)
 				}
@@ -347,9 +345,8 @@ func TestPathControllerFallbackAndRedialClearStaleDwell(t *testing.T) {
 }
 
 // TestB2PortHopVsRoamConcurrency verifies that port-hop outcomes never pollute
-// roam migrateCooldown/lastDirectAt/lastPathActionEpoch, and that migrate
-// success advances udpBoundEpoch only to bindEpoch (never past a concurrent
-// roamEpoch).
+// roam migrateCooldown/lastDirectAt/lastPathActionEpoch, and that stale
+// earlier-epoch migrate results cannot poison a newer roam epoch.
 func TestB2PortHopVsRoamConcurrency(t *testing.T) {
 	t.Parallel()
 	t0 := time.Unix(1_700_000_000, 0)
@@ -364,8 +361,8 @@ func TestB2PortHopVsRoamConcurrency(t *testing.T) {
 
 	// Port-hop failure and rejection must NOT activate migrateCooldown or mark
 	// lastPathActionValid.
-	pc.recordMigrateResult(0, 0, true, outcomeProbeFailed, t0, cfg.migrateCooldown)
-	pc.recordMigrateResult(0, 0, true, outcomeRejected, t0.Add(100*time.Millisecond), cfg.migrateCooldown)
+	pc.recordMigrateResult(0, true, outcomeProbeFailed, t0, cfg.migrateCooldown)
+	pc.recordMigrateResult(0, true, outcomeRejected, t0.Add(100*time.Millisecond), cfg.migrateCooldown)
 	if pc.inActiveMigrateCooldown(t0.Add(200*time.Millisecond), cfg.migrateCooldown) {
 		t.Fatal("port-hop failure/rejection polluted migrateCooldown")
 	}
@@ -373,43 +370,28 @@ func TestB2PortHopVsRoamConcurrency(t *testing.T) {
 		t.Fatalf("port-hop modified lastDirectAt = %v, want zero", pc.directSince())
 	}
 
-	// Simulate roamEpoch advancing from 1 -> 2 while a port-hop bound at
-	// bindEpoch=1 succeeds: udpBoundEpoch must advance only to 1 (NOT 2),
-	// and migrateCooldown/lastDirectAt must stay untouched.
+	// Advance roamEpoch from 1 -> 2 while a port-hop succeeds: migrateCooldown
+	// and lastDirectAt must stay untouched.
 	pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: link.NetChangeIface, fp: "wifi-2", at: t0.Add(1 * time.Second)}, cfg)
-	bindEp := pc.currentRoamEpoch() // 1
 	pc.onRoamEvent(roamEvent{source: roamSourceNetmon, kind: link.NetChangeIface, fp: "cell-1", at: t0.Add(2 * time.Second)}, cfg)
 	if pc.currentRoamEpoch() != 2 {
 		t.Fatalf("roamEpoch = %d, want 2", pc.currentRoamEpoch())
 	}
 
-	pc.recordMigrateResult(0, bindEp, true, outcomeSuccess, t0.Add(2500*time.Millisecond), cfg.migrateCooldown)
-	pc.mu.Lock()
-	gotBound := pc.udpBoundEpoch
-	pc.mu.Unlock()
-	if gotBound != 1 {
-		t.Fatalf("udpBoundEpoch after port-hop bound at epoch 1 = %d, want 1 (must not jump to roamEpoch=2)", gotBound)
-	}
+	pc.recordMigrateResult(0, true, outcomeSuccess, t0.Add(2500*time.Millisecond), cfg.migrateCooldown)
 	if pc.inActiveMigrateCooldown(t0.Add(2600*time.Millisecond), cfg.migrateCooldown) {
 		t.Fatal("port-hop success polluted migrateCooldown")
 	}
 
 	// Stale non-port-hop migrate from epoch 1 completing after roamEpoch moved
 	// to 2 must be ignored so it cannot poison epoch 2's cooldown or action state.
-	pc.recordMigrateResult(1, bindEp, false, outcomeSuccess, t0.Add(3*time.Second), cfg.migrateCooldown)
+	pc.recordMigrateResult(1, false, outcomeSuccess, t0.Add(3*time.Second), cfg.migrateCooldown)
 	if pc.inActiveMigrateCooldown(t0.Add(3100*time.Millisecond), cfg.migrateCooldown) {
 		t.Fatal("stale epoch 1 migrate result poisoned epoch 2 migrateCooldown")
 	}
 
-	// Current-epoch (epoch 2) non-port-hop migrate bound at epoch 1 completing:
-	// udpBoundEpoch stays 1, while cooldown IS set.
-	pc.recordMigrateResult(2, bindEp, false, outcomeSuccess, t0.Add(3*time.Second), cfg.migrateCooldown)
-	pc.mu.Lock()
-	gotBound = pc.udpBoundEpoch
-	pc.mu.Unlock()
-	if gotBound != 1 {
-		t.Fatalf("udpBoundEpoch after roam migrate bound at epoch 1 = %d, want 1", gotBound)
-	}
+	// Current-epoch (epoch 2) non-port-hop migrate completing sets cooldown.
+	pc.recordMigrateResult(2, false, outcomeSuccess, t0.Add(3*time.Second), cfg.migrateCooldown)
 	if !pc.inActiveMigrateCooldown(t0.Add(4*time.Second), cfg.migrateCooldown) {
 		t.Fatal("expected migrateCooldown active after non-port-hop migrate success")
 	}

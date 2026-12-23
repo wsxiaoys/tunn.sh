@@ -31,7 +31,6 @@ type roamMatrixCounts struct {
 	stalePoolRetires   int32
 	hedgeHoldCleared   bool
 	degradeHoldCleared bool
-	tempSocketProbes   int32
 	freshSockets       int32
 }
 
@@ -44,9 +43,8 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 	snapshotFn := func() string { return fp.Load().(string) }
 
 	var (
-		migrateCalls     atomic.Int32
-		tempSocketProbes atomic.Int32
-		freshSockets     atomic.Int32
+		migrateCalls atomic.Int32
+		freshSockets atomic.Int32
 	)
 	newSocket := func() (net.PacketConn, error) {
 		freshSockets.Add(1)
@@ -80,9 +78,8 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 		startRelayFn: func(_ context.Context, ch chan<- *winner) {
 			ch <- &winner{kind: "relay", rw: nopDuplex{}}
 		},
-		onActiveMigrate:   func(bool) { migrateCalls.Add(1) },
-		onTempSocketProbe: func() { tempSocketProbes.Add(1) },
-		onRoamHandled:     func() { handled <- struct{}{} },
+		onActiveMigrate: func(bool) { migrateCalls.Add(1) },
+		onRoamHandled:   func() { handled <- struct{}{} },
 	}, tr)
 	r.udpTransport.newSocket = newSocket
 	r.now = clock.Now
@@ -290,7 +287,6 @@ func runRoamMatrixCase(t *testing.T, tier pathTier, scenario roamScenario, order
 		stalePoolRetires:   tr.Retires.Load(),
 		hedgeHoldCleared:   r.hedgeHoldRemaining() == 0,
 		degradeHoldCleared: r.directDegradeHoldRemaining(30*time.Second) == 0,
-		tempSocketProbes:   tempSocketProbes.Load(),
 		freshSockets:       freshSockets.Load(),
 	}
 }
@@ -317,7 +313,6 @@ func TestRoamEpochMatrix(t *testing.T) {
 				stalePoolRetires:   1,
 				hedgeHoldCleared:   true,
 				degradeHoldCleared: true,
-				tempSocketProbes:   0,
 				freshSockets:       0,
 			},
 		},
@@ -330,7 +325,6 @@ func TestRoamEpochMatrix(t *testing.T) {
 				stalePoolRetires:   2,
 				hedgeHoldCleared:   true,
 				degradeHoldCleared: true,
-				tempSocketProbes:   0,
 				freshSockets:       0,
 			},
 		},
@@ -343,7 +337,6 @@ func TestRoamEpochMatrix(t *testing.T) {
 				stalePoolRetires:   0,
 				hedgeHoldCleared:   false,
 				degradeHoldCleared: true,
-				tempSocketProbes:   0,
 				freshSockets:       0,
 			},
 		},
@@ -356,7 +349,6 @@ func TestRoamEpochMatrix(t *testing.T) {
 				stalePoolRetires:   1,
 				hedgeHoldCleared:   true,
 				degradeHoldCleared: true,
-				tempSocketProbes:   1,
 				freshSockets:       1,
 			},
 		},
@@ -369,7 +361,6 @@ func TestRoamEpochMatrix(t *testing.T) {
 				stalePoolRetires:   2,
 				hedgeHoldCleared:   true,
 				degradeHoldCleared: true,
-				tempSocketProbes:   2,
 				freshSockets:       2,
 			},
 		},
@@ -382,7 +373,6 @@ func TestRoamEpochMatrix(t *testing.T) {
 				stalePoolRetires:   0,
 				hedgeHoldCleared:   false,
 				degradeHoldCleared: false,
-				tempSocketProbes:   0,
 				freshSockets:       0,
 			},
 		},
@@ -395,7 +385,6 @@ func TestRoamEpochMatrix(t *testing.T) {
 				stalePoolRetires:   1,
 				hedgeHoldCleared:   true,
 				degradeHoldCleared: true,
-				tempSocketProbes:   0,
 				freshSockets:       1,
 			},
 		},
@@ -408,7 +397,6 @@ func TestRoamEpochMatrix(t *testing.T) {
 				stalePoolRetires:   2,
 				hedgeHoldCleared:   true,
 				degradeHoldCleared: true,
-				tempSocketProbes:   0,
 				freshSockets:       2,
 			},
 		},
@@ -421,7 +409,6 @@ func TestRoamEpochMatrix(t *testing.T) {
 				stalePoolRetires:   0,
 				hedgeHoldCleared:   false,
 				degradeHoldCleared: false,
-				tempSocketProbes:   0,
 				freshSockets:       0,
 			},
 		},
