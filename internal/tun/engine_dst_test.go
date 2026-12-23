@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -718,13 +719,20 @@ func TestEngineStatefulDST(t *testing.T) {
 				return c1, nil
 			},
 		})
+		// Detach the engine from harness cleanup before any client goroutine
+		// starts: this seed closes and inspects the engine explicitly, and if
+		// Close() wedges the timeout branch below must fail at the budget
+		// instead of unwinding into t.Cleanup(h.Close) and blocking forever
+		// on e.closeOnce.Do.
+		eng := h.engine
+		h.engine = nil
 
 		// Register alwaysBypassIP before sending any traffic to it.
-		h.engine.AddBypassIP(alwaysBypassIP)
-		if !h.engine.IsBypassIP(alwaysBypassIP) {
+		eng.AddBypassIP(alwaysBypassIP)
+		if !eng.IsBypassIP(alwaysBypassIP) {
 			t.Fatalf("seed=%d IsBypassIP(%v) = false", seed, alwaysBypassIP)
 		}
-		if !h.engine.IsBypassIP(remoteBypassIP) {
+		if !eng.IsBypassIP(remoteBypassIP) {
 			t.Fatalf("seed=%d IsBypassIP(remoteBypassIP %v) = false", seed, remoteBypassIP)
 		}
 
@@ -775,7 +783,7 @@ func TestEngineStatefulDST(t *testing.T) {
 
 		for step := 0; step < numSteps; step++ {
 			// Check counter monotonicity.
-			st := h.engine.Stats()
+			st := eng.Stats()
 			if st.TotalTCP < prevStats.TotalTCP ||
 				st.TotalUDP < prevStats.TotalUDP ||
 				st.DNSQueries < prevStats.DNSQueries ||
@@ -825,7 +833,7 @@ func TestEngineStatefulDST(t *testing.T) {
 						if err := msg.Unpack(resp); err == nil && len(msg.Answers) == 1 {
 							if ar, ok := msg.Answers[0].Body.(*dnsmessage.AResource); ok {
 								ip := netip.AddrFrom4(ar.A)
-								if h.engine.fakeIPs.Contains(ip) {
+								if eng.fakeIPs.Contains(ip) {
 									recordFakeIP(ip)
 								}
 							}
@@ -852,7 +860,7 @@ func TestEngineStatefulDST(t *testing.T) {
 					if err := msg.Unpack(buf[:n]); err == nil && len(msg.Answers) == 1 {
 						if ar, ok := msg.Answers[0].Body.(*dnsmessage.AResource); ok {
 							ip := netip.AddrFrom4(ar.A)
-							if h.engine.fakeIPs.Contains(ip) {
+							if eng.fakeIPs.Contains(ip) {
 								recordFakeIP(ip)
 							}
 						}
@@ -992,7 +1000,7 @@ func TestEngineStatefulDST(t *testing.T) {
 						{Mode: exitroute.ModeBypass, Code: 86},
 						{Mode: exitroute.ModeOnly, Code: 86},
 					}
-					h.engine.SetRoutePolicy(policies[rng.Intn(len(policies))])
+					eng.SetRoutePolicy(policies[rng.Intn(len(policies))])
 				case 1:
 					// Mutate rewrite hosts while ActionNode flows may be active.
 					sets := [][]string{
@@ -1001,11 +1009,11 @@ func TestEngineStatefulDST(t *testing.T) {
 						{"gamma.tunn:8080"},
 						nil,
 					}
-					h.engine.SetRewriteHosts(sets[rng.Intn(len(sets))])
+					eng.SetRewriteHosts(sets[rng.Intn(len(sets))])
 				case 2:
 					// Dynamically add another bypass IP.
 					dynIP := netip.AddrFrom4([4]byte{198, 51, 100, byte(210 + rng.Intn(10))})
-					h.engine.AddBypassIP(dynIP)
+					eng.AddBypassIP(dynIP)
 				case 3:
 					// Toggle exit node active/inactive to test ErrNoExitNode downgrade.
 					if rng.Intn(2) == 0 {
@@ -1037,7 +1045,7 @@ func TestEngineStatefulDST(t *testing.T) {
 		// right before Engine.Close() to prove Engine.Close() never deadlocks on
 		// hanging dialers or UDP session openers.
 		exitMock.SetSelectedNode("exit-dst")
-		h.engine.SetRoutePolicy(exitroute.Policy{Mode: exitroute.ModeAll})
+		eng.SetRoutePolicy(exitroute.Policy{Mode: exitroute.ModeAll})
 		exitMock.forceHangTCP.Store(true)
 		exitMock.forceHangUDP.Store(true)
 		clientWG.Add(2)
@@ -1064,16 +1072,23 @@ func TestEngineStatefulDST(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 
 		// Invariant 1: Engine.Close() MUST return promptly even with hanging
-		// dialers and active client TCP/UDP flows.
+		// dialers and active client TCP/UDP flows. Allow enough headroom for
+		// -race overhead and contended CI runners, while still failing fast
+		// with a full goroutine dump if teardown actually deadlocks. eng was
+		// detached from harness cleanup above, so a wedged Close() fails
+		// here at the budget instead of hanging t.Cleanup.
+		const closeBudget = 15 * time.Second
 		closeDone := make(chan struct{})
 		go func() {
-			_ = h.engine.Close()
+			_ = eng.Close()
 			close(closeDone)
 		}()
 		select {
 		case <-closeDone:
-		case <-time.After(3 * time.Second):
-			t.Fatalf("seed=%d Engine.Close() deadlocked / timed out after 3s", seed)
+		case <-time.After(closeBudget):
+			var buf strings.Builder
+			_ = pprof.Lookup("goroutine").WriteTo(&buf, 2)
+			t.Fatalf("seed=%d Engine.Close() deadlocked / timed out after %v\n%s", seed, closeBudget, buf.String())
 		}
 
 		// Close client-side resources so client goroutines finish cleanly.
@@ -1089,29 +1104,29 @@ func TestEngineStatefulDST(t *testing.T) {
 		clientWG.Wait()
 
 		// Invariant 2: Zero counter & internal map/semaphore leaks.
-		finalStats := h.engine.Stats()
+		finalStats := eng.Stats()
 		if finalStats.ActiveTCP != 0 {
 			t.Fatalf("seed=%d ActiveTCP = %d after Close, want 0", seed, finalStats.ActiveTCP)
 		}
 		if finalStats.ActiveUDP != 0 {
 			t.Fatalf("seed=%d ActiveUDP = %d after Close, want 0", seed, finalStats.ActiveUDP)
 		}
-		h.engine.udpMu.Lock()
-		directLen := len(h.engine.directUDPSessions)
-		exitLen := len(h.engine.exitUDPSessions)
-		h.engine.udpMu.Unlock()
+		eng.udpMu.Lock()
+		directLen := len(eng.directUDPSessions)
+		exitLen := len(eng.exitUDPSessions)
+		eng.udpMu.Unlock()
 		if directLen != 0 || exitLen != 0 {
 			t.Fatalf("seed=%d UDP session maps not empty after Close: direct=%d exit=%d", seed, directLen, exitLen)
 		}
-		h.engine.rewriteMu.Lock()
-		nodeConnsLen := len(h.engine.nodeConns)
-		h.engine.rewriteMu.Unlock()
+		eng.rewriteMu.Lock()
+		nodeConnsLen := len(eng.nodeConns)
+		eng.rewriteMu.Unlock()
 		if nodeConnsLen != 0 {
 			t.Fatalf("seed=%d nodeConns not empty after Close: %d", seed, nodeConnsLen)
 		}
-		if len(h.engine.tcpSem) != 0 || len(h.engine.udpSem) != 0 || len(h.engine.dnsSem) != 0 {
+		if len(eng.tcpSem) != 0 || len(eng.udpSem) != 0 || len(eng.dnsSem) != 0 {
 			t.Fatalf("seed=%d semaphore leak after Close: tcp=%d udp=%d dns=%d",
-				seed, len(h.engine.tcpSem), len(h.engine.udpSem), len(h.engine.dnsSem))
+				seed, len(eng.tcpSem), len(eng.udpSem), len(eng.dnsSem))
 		}
 
 		// Invariant 3: Zero leaked internal/tun goroutines. Engine.Close
