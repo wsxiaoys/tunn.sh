@@ -624,6 +624,38 @@ func TestCtxCancelWithoutDeadline(t *testing.T) {
 	})
 }
 
+func TestDialSessionAuthHandshakeBoundedOnUnboundedContext(t *testing.T) {
+	prev := dialSessionAuthTimeout
+	dialSessionAuthTimeout = 120 * time.Millisecond
+	t.Cleanup(func() { dialSessionAuthTimeout = prev })
+
+	key := newTestSigner(t)
+	done := make(chan struct{})
+	// Server stalls during auth handshake (simulates blackhole right after QUIC handshake).
+	cc, hostPub, cleanup := testQUICPair(t, &Server{}, func(ed25519.PublicKey) ServeOptions {
+		return ServeOptions{
+			PrefaceTimeout: 5 * time.Second,
+			AuthAndRegister: func([]byte, string, *quic.Conn, func()) bool {
+				<-done
+				return false
+			},
+		}
+	})
+	defer cleanup()
+	defer close(done)
+
+	start := time.Now()
+	_, err := DialSession(context.Background(), cc, hostPub, staticSigners(key))
+	elapsed := time.Since(start)
+	var ne net.Error
+	if !errors.Is(err, context.DeadlineExceeded) && !(errors.As(err, &ne) && ne.Timeout()) {
+		t.Fatalf("DialSession err = %v, want timeout / context.DeadlineExceeded", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("DialSession took %s, want fast bounded auth timeout", elapsed)
+	}
+}
+
 func eventually(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
 	if cond() {
