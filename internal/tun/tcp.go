@@ -141,7 +141,11 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 			}
 			action = exitroute.ActionDirect
 			addr := net.JoinHostPort(dstIP.String(), strconv.Itoa(int(dstPort)))
-			upstream, err = dialDirectTCP(dialCtx, addr, e.cfg.ProtectFD)
+			dialFn := e.dialDirectTCPFn
+			if dialFn == nil {
+				dialFn = dialDirectTCP
+			}
+			upstream, err = dialFn(dialCtx, addr, e.cfg.ProtectFD)
 		}
 	case exitroute.ActionNode:
 		if e.cfg.DialNode == nil {
@@ -163,7 +167,11 @@ func (e *Engine) serveTCP(r *tcp.ForwarderRequest, dstIP netip.Addr, dstPort uin
 			return
 		}
 		addr := net.JoinHostPort(dstIP.String(), strconv.Itoa(int(dstPort)))
-		upstream, err = dialDirectTCP(dialCtx, addr, e.cfg.ProtectFD)
+		dialFn := e.dialDirectTCPFn
+		if dialFn == nil {
+			dialFn = dialDirectTCP
+		}
+		upstream, err = dialFn(dialCtx, addr, e.cfg.ProtectFD)
 	}
 	if err != nil {
 		if e.ctx.Err() == nil {

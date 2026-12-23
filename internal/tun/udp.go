@@ -411,7 +411,11 @@ func (e *Engine) runDirectUDPSession(sess *directUDPSession) {
 	sessCtx, sessCancel := context.WithCancel(e.ctx)
 	defer sessCancel()
 
-	pc, err := listenDirectUDP(sessCtx, network, e.cfg.ProtectFD)
+	listenFn := e.listenDirectUDPFn
+	if listenFn == nil {
+		listenFn = listenDirectUDP
+	}
+	pc, err := listenFn(sessCtx, network, e.cfg.ProtectFD)
 	if err != nil {
 		if e.ctx.Err() == nil {
 			e.logf("udp direct listen %s:%d failed: %v", sess.key.srcIP, sess.key.srcPort, err)

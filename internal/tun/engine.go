@@ -78,6 +78,10 @@ type Engine struct {
 	rxBytes    atomic.Uint64
 	txBytes    atomic.Uint64
 
+	// Optional package-internal direct-dial hooks for unit tests.
+	dialDirectTCPFn   func(ctx context.Context, addr string, protectFD func(int) error) (net.Conn, error)
+	listenDirectUDPFn func(ctx context.Context, network string, protectFD func(int) error) (net.PacketConn, error)
+
 	closeOnce sync.Once
 }
 
