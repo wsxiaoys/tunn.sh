@@ -89,6 +89,7 @@ type exitUDPSession struct {
 
 	fakeMu            sync.Mutex
 	domainToFake      map[string]netip.Addr
+	fakeToDomain      map[netip.Addr]string
 	pendingFakeByPort map[uint16][]netip.Addr
 	fakeBound         map[netip.AddrPort]struct{}
 	realSent          map[netip.AddrPort]struct{}
@@ -104,7 +105,12 @@ func (s *exitUDPSession) recordOutbound(pkt udpOutboundPkt) {
 	defer s.fakeMu.Unlock()
 
 	if pkt.isFakeIP {
-		setBoundedMap(s.domainToFake, normalizeDomain(pkt.target), pkt.dstIP, udpSessionMaxMapEntries)
+		dom := normalizeDomain(pkt.target)
+		setBoundedMap(s.domainToFake, dom, pkt.dstIP, udpSessionMaxMapEntries)
+		if s.fakeToDomain == nil {
+			s.fakeToDomain = make(map[netip.Addr]string)
+		}
+		setBoundedMap(s.fakeToDomain, pkt.dstIP, dom, udpSessionMaxMapEntries)
 		fakeAP := netip.AddrPortFrom(pkt.dstIP, pkt.dstPort)
 		if _, bound := s.fakeBound[fakeAP]; !bound {
 			q := s.pendingFakeByPort[pkt.dstPort]
@@ -155,6 +161,10 @@ func (s *exitUDPSession) removePendingFakeLocked(port uint16, fakeIP netip.Addr)
 }
 
 func (s *exitUDPSession) resolveReplySource(srcTarget exit.TargetAddr) (netip.Addr, uint16, bool) {
+	return s.resolveReplySourceWithLookup(srcTarget, nil)
+}
+
+func (s *exitUDPSession) resolveReplySourceWithLookup(srcTarget exit.TargetAddr, lookupFakeDomain func(netip.Addr) (string, bool)) (netip.Addr, uint16, bool) {
 	s.fakeMu.Lock()
 	defer s.fakeMu.Unlock()
 
@@ -180,7 +190,20 @@ func (s *exitUDPSession) resolveReplySource(srcTarget exit.TargetAddr) (netip.Ad
 	ap := netip.AddrPortFrom(ip, srcTarget.Port)
 
 	if fakeIP, ok := s.realToFake[ap]; ok {
-		return fakeIP, srcTarget.Port, true
+		stale := false
+		if lookupFakeDomain != nil {
+			if origDom, hasOrig := s.fakeToDomain[fakeIP]; hasOrig {
+				curDom, present := lookupFakeDomain(fakeIP)
+				if !present || curDom != origDom {
+					stale = true
+				}
+			}
+		}
+		if !stale {
+			return fakeIP, srcTarget.Port, true
+		}
+		delete(s.realToFake, ap)
+		delete(s.fakeBound, netip.AddrPortFrom(fakeIP, srcTarget.Port))
 	}
 	if _, wasReal := s.realSent[ap]; wasReal {
 		return ip, srcTarget.Port, true
@@ -574,6 +597,7 @@ func (e *Engine) dispatchUDPExit(srcIP netip.Addr, srcPort uint16, pkt udpOutbou
 		key:               key,
 		sendCh:            make(chan udpOutboundPkt, udpSessionSendQueueSize),
 		domainToFake:      make(map[string]netip.Addr),
+		fakeToDomain:      make(map[netip.Addr]string),
 		pendingFakeByPort: make(map[uint16][]netip.Addr),
 		fakeBound:         make(map[netip.AddrPort]struct{}),
 		realSent:          make(map[netip.AddrPort]struct{}),
@@ -704,7 +728,7 @@ func (e *Engine) runExitUDPSession(sess *exitUDPSession) {
 				return
 			}
 			sess.touch()
-			replyIP, replyPort, ok := sess.resolveReplySource(srcTarget)
+			replyIP, replyPort, ok := sess.resolveReplySourceWithLookup(srcTarget, e.dns.fakeIPs.LookupIP)
 			if !ok {
 				continue
 			}
