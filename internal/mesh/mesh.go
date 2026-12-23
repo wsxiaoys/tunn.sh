@@ -80,8 +80,9 @@ type Node struct {
 	// nat is the node's NAT classification (internal/x/stun taxonomy), from its
 	// hello and refreshed on a "candidates" control message. Behind a pointer
 	// for the same reason as cands; nil until the first hello.
-	nat   atomic.Pointer[string]
-	Since time.Time
+	nat     atomic.Pointer[string]
+	Since   time.Time
+	roomRev uint64 // room revision that admitted this node (0 when unversioned)
 
 	sess *yamux.Session
 	ctrl *proto.Conn
@@ -338,7 +339,9 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		Client:   client,
 		Kinds:    cleanStreams(hello.Streams),
 		PublicIP: cleanPublicIP(publicIP),
-		Since:    time.Now(), sess: sess, ctrl: ctrl,
+		Since:    time.Now(),
+		roomRev:  room.Rev,
+		sess:     sess, ctrl: ctrl,
 	}
 	n.setCandidates(cleanCandidates(hello.Candidates))
 	n.setNAT(cleanNAT(hello.NAT))

@@ -981,6 +981,10 @@ func TestRedisLastSeenOnDisconnect(t *testing.T) {
 		t.Fatalf("TTL(%s) = %v; want in (0, %v]", seenKey, ttl, lastSeenTTL)
 	}
 
+	// Wait for edge b to process node.offline so its RAM presence view no
+	// longer caches a's stale lease before we test Resolve.
+	fencePubSub(t, a, b)
+
 	// Presence SCAN must skip :seen keys cleanly.
 	view, err := b.nodes.(*redisDirectory).readPresence()
 	if err != nil {
@@ -1063,5 +1067,78 @@ func TestRedisRefreshPreservesConcurrentPutAndPrunesStale(t *testing.T) {
 	}
 	if ttl := f.mr.TTL(edgeNodesKey); ttl != leaseTTL {
 		t.Fatalf("TTL(%s) = %v; want %v", edgeNodesKey, ttl, leaseTTL)
+	}
+}
+
+type staleRoomStore struct {
+	store.Store
+	roomFn func(string) (store.Room, bool, error)
+}
+
+func (s *staleRoomStore) Room(id string) (store.Room, bool, error) {
+	if s.roomFn != nil {
+		return s.roomFn(id)
+	}
+	return s.Store.Room(id)
+}
+
+// Regression test for reconcileRoom kicking a live node with ErrMemberRevoke
+// when a reconcile reads a room snapshot older than the node's admission (either
+// because the node connected while Room() was in flight or because a stale
+// cached snapshot had a lower revision than the node's roomRev).
+func TestRedisReconcileIgnoresStaleRoomForNewerNode(t *testing.T) {
+	t.Parallel()
+	f := newRedisFleet(t)
+	mac, gpu := newKey(t), newKey(t)
+	if _, err := f.st.AddNode(f.room, mac, "mac"); err != nil {
+		t.Fatal(err)
+	}
+	staleRoom, ok, err := f.st.Room(f.room)
+	if err != nil || !ok {
+		t.Fatalf("Room = %v, %v", ok, err)
+	}
+	if _, err := f.st.AddNode(f.room, gpu, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+
+	var m *Mesh
+	var gpuNode *fakeNode
+	var once sync.Once
+	st := &staleRoomStore{
+		Store: f.st,
+		roomFn: func(id string) (store.Room, bool, error) {
+			// Simulate gpu connecting after Room() was called on the first pass,
+			// and on the second pass return the stale pre-gpu snapshot directly.
+			once.Do(func() {
+				gpuNode = connectNode(t, m, gpu)
+			})
+			return staleRoom, true, nil
+		},
+	}
+	m = New(st)
+	t.Cleanup(m.Close)
+
+	// Pass 1: gpu connects while Room() is in flight.
+	m.reconcileRoom(f.room)
+	// Pass 2: gpu is already held with roomRev > staleRoom.Rev.
+	m.reconcileRoom(f.room)
+
+	// A kick writes TypeError to the node's control stream synchronously, so a
+	// kick from either pass is already readable. HoldsNode alone cannot tell:
+	// kick closes the session 200ms later, so a kicked node is still held when
+	// reconcileRoom returns.
+	got := make(chan proto.Msg, 1)
+	go func() {
+		if msg, err := gpuNode.ctrl.Recv(); err == nil {
+			got <- msg
+		}
+	}()
+	select {
+	case msg := <-got:
+		t.Fatalf("gpu received %+v; want no kick message", msg)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if !m.HoldsNode(f.room, gpu) {
+		t.Fatal("gpu was kicked by reconcileRoom on a stale room snapshot")
 	}
 }
