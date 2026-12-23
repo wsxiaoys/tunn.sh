@@ -20,6 +20,19 @@ class ThemeController extends ChangeNotifier {
   TerminalEnterSequence _terminalEnterSequence = TerminalEnterSequence.cr;
   String _terminalLastHarness = '';
   Map<String, List<String>> _terminalRecentFolders = <String, List<String>>{};
+  bool _disposed = false;
+
+  void _notify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
 
   ThemeMode get themeMode => _themeMode;
   AppPalette get palette => _palette;
@@ -45,6 +58,9 @@ class ThemeController extends ChangeNotifier {
 
   Future<void> load() async {
     final preferences = await _repository.load();
+    if (_disposed) {
+      return;
+    }
     _themeMode = preferences.themeMode;
     _palette = preferences.palette;
     _terminalFont = preferences.terminalFont;
@@ -59,47 +75,53 @@ class ThemeController extends ChangeNotifier {
       for (final entry in preferences.terminalRecentFolders.entries)
         entry.key: List<String>.of(entry.value),
     };
-    notifyListeners();
+    _notify();
   }
 
   Future<void> setThemeMode(ThemeMode mode) async {
-    if (_themeMode == mode) {
+    if (_disposed || _themeMode == mode) {
       return;
     }
     _themeMode = mode;
-    notifyListeners();
+    _notify();
     await _save();
   }
 
   Future<void> setPalette(AppPalette palette) async {
-    if (_palette == palette) {
+    if (_disposed || _palette == palette) {
       return;
     }
     _palette = palette;
-    notifyListeners();
+    _notify();
     await _save();
   }
 
   Future<void> setTerminalFont(TerminalFontOption font) async {
-    if (_terminalFont == font) {
+    if (_disposed || _terminalFont == font) {
       return;
     }
     _terminalFont = font;
-    notifyListeners();
+    _notify();
     await _save();
   }
 
   Future<void> setTerminalFontSize(double size) async {
+    if (_disposed) {
+      return;
+    }
     final normalized = normalizeTerminalFontSize(size);
     if (_terminalFontSize == normalized) {
       return;
     }
     _terminalFontSize = normalized;
-    notifyListeners();
+    _notify();
     await _save();
   }
 
   Future<void> setTerminalKeyboardRows(List<TerminalKeyboardRow> rows) async {
+    if (_disposed) {
+      return;
+    }
     final normalized = <TerminalKeyboardRow>[];
     for (final row in rows) {
       final seen = <TerminalKeyboardAction>{};
@@ -129,7 +151,7 @@ class ThemeController extends ChangeNotifier {
       return;
     }
     _terminalKeyboardRows = List.of(next);
-    notifyListeners();
+    _notify();
     await _save();
   }
 
@@ -138,54 +160,60 @@ class ThemeController extends ChangeNotifier {
   }
 
   Future<void> setTerminalMouseInput(bool enabled) async {
-    if (_terminalMouseInput == enabled) {
+    if (_disposed || _terminalMouseInput == enabled) {
       return;
     }
     _terminalMouseInput = enabled;
-    notifyListeners();
+    _notify();
     await _save();
   }
 
   Future<void> setTerminalAutoResize(bool enabled) async {
-    if (_terminalAutoResize == enabled) {
+    if (_disposed || _terminalAutoResize == enabled) {
       return;
     }
     _terminalAutoResize = enabled;
-    notifyListeners();
+    _notify();
     await _save();
   }
 
   Future<void> setTerminalInputLineMode(bool enabled) async {
-    if (_terminalInputLineMode == enabled) {
+    if (_disposed || _terminalInputLineMode == enabled) {
       return;
     }
     _terminalInputLineMode = enabled;
-    notifyListeners();
+    _notify();
     await _save();
   }
 
   Future<void> setTerminalEnterSequence(TerminalEnterSequence sequence) async {
-    if (_terminalEnterSequence == sequence) {
+    if (_disposed || _terminalEnterSequence == sequence) {
       return;
     }
     _terminalEnterSequence = sequence;
-    notifyListeners();
+    _notify();
     await _save();
   }
 
   Future<void> setTerminalLastHarness(String harness) async {
+    if (_disposed) {
+      return;
+    }
     final normalized = harness.trim();
     if (normalized.isEmpty || _terminalLastHarness == normalized) {
       return;
     }
     _terminalLastHarness = normalized;
-    notifyListeners();
+    _notify();
     await _save();
   }
 
   /// Records [path] at the head of [nodeId]'s recent folders, ignoring
   /// non-absolute or transient paths (`/tmp`, herdr worktrees, etc.).
   Future<void> recordTerminalRecentFolder(String nodeId, String path) async {
+    if (_disposed) {
+      return;
+    }
     final key = nodeId.trim();
     final normalized = normalizeFolderPath(path);
     if (key.isEmpty ||
@@ -217,7 +245,7 @@ class ThemeController extends ChangeNotifier {
       next[entry.key] = entry.value;
     }
     _terminalRecentFolders = next;
-    notifyListeners();
+    _notify();
     await _save();
   }
 

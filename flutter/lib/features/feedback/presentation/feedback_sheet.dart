@@ -13,6 +13,82 @@ import 'package:tunn_app/features/feedback/domain/feedback_redactor.dart';
 import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
 import 'package:tunn_app/features/room/domain/debug_log_store.dart';
 
+typedef PickedFeedbackImagesResult = ({
+  List<Uint8List> images,
+  bool skippedTooLarge,
+  bool skippedUnreadable,
+});
+
+/// Reads picked [PlatformFile]s without buffering oversized images into RAM.
+///
+/// Checks `file.lengthSync() ?? await file.length()` (and `File(path).length()`
+/// when reading from disk) before reading bytes, and aborts stream reads as
+/// soon as accumulated bytes exceed [maxBytes].
+@visibleForTesting
+Future<PickedFeedbackImagesResult> readBoundedFeedbackImages(
+  Iterable<PlatformFile> picked, {
+  int maxBytes = maxFeedbackScreenshotBytes,
+}) async {
+  final images = <Uint8List>[];
+  var skippedTooLarge = false;
+  var skippedUnreadable = false;
+  for (final file in picked) {
+    try {
+      final knownLength = file.lengthSync() ?? await file.length();
+      if (knownLength != null && knownLength > maxBytes) {
+        skippedTooLarge = true;
+        continue;
+      }
+      final path = file.path;
+      if (path != null) {
+        final diskFile = File(path);
+        final diskLength = await diskFile.length();
+        if (diskLength > maxBytes) {
+          skippedTooLarge = true;
+          continue;
+        }
+        final bytes = await diskFile.readAsBytes();
+        if (bytes.isEmpty) {
+          skippedUnreadable = true;
+          continue;
+        }
+        if (bytes.length > maxBytes) {
+          skippedTooLarge = true;
+          continue;
+        }
+        images.add(bytes);
+      } else {
+        final builder = BytesBuilder(copy: false);
+        var tooLarge = false;
+        await for (final chunk in file.readAsByteStream()) {
+          if (builder.length + chunk.length > maxBytes) {
+            tooLarge = true;
+            break;
+          }
+          builder.add(chunk);
+        }
+        if (tooLarge) {
+          skippedTooLarge = true;
+          continue;
+        }
+        final bytes = builder.takeBytes();
+        if (bytes.isEmpty) {
+          skippedUnreadable = true;
+          continue;
+        }
+        images.add(bytes);
+      }
+    } catch (_) {
+      skippedUnreadable = true;
+    }
+  }
+  return (
+    images: images,
+    skippedTooLarge: skippedTooLarge,
+    skippedUnreadable: skippedUnreadable,
+  );
+}
+
 /// Opens the unified in-app feedback modal bottom sheet.
 ///
 /// Returns `true` when feedback was successfully submitted, or `false`/`null`
@@ -169,15 +245,21 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
     });
     try {
       final List<Uint8List> pickedBytes;
+      var skippedTooLarge = false;
+      var skippedUnreadable = false;
       if (widget.pickScreenshotsOverride != null) {
         pickedBytes = await widget.pickScreenshotsOverride!();
       } else {
-        pickedBytes = await _pickDeviceImages();
+        final result = await _pickDeviceImages();
+        pickedBytes = result.images;
+        skippedTooLarge = result.skippedTooLarge;
+        skippedUnreadable = result.skippedUnreadable;
       }
-      if (!mounted || pickedBytes.isEmpty) return;
+      if (!mounted) return;
+      if (pickedBytes.isEmpty && !skippedTooLarge && !skippedUnreadable) {
+        return;
+      }
 
-      var skippedTooLarge = false;
-      var skippedUnreadable = false;
       final remainingSlots = maxFeedbackScreenshots - _screenshots.length;
       final toAdd = <Uint8List>[];
 
@@ -214,29 +296,18 @@ class _FeedbackSheetState extends State<FeedbackSheet> {
     }
   }
 
-  Future<List<Uint8List>> _pickDeviceImages() async {
+  Future<PickedFeedbackImagesResult> _pickDeviceImages() async {
     final List<PlatformFile> picked = await FilePicker.pickFiles(
       type: FileType.image,
     );
-    if (picked.isEmpty) return const <Uint8List>[];
-    final results = <Uint8List>[];
-    for (final file in picked) {
-      try {
-        final path = file.path;
-        if (path != null) {
-          results.add(await File(path).readAsBytes());
-        } else {
-          final builder = BytesBuilder(copy: false);
-          await for (final chunk in file.readAsByteStream()) {
-            builder.add(chunk);
-          }
-          results.add(builder.takeBytes());
-        }
-      } catch (_) {
-        results.add(Uint8List(0));
-      }
+    if (picked.isEmpty) {
+      return (
+        images: const <Uint8List>[],
+        skippedTooLarge: false,
+        skippedUnreadable: false,
+      );
     }
-    return results;
+    return readBoundedFeedbackImages(picked);
   }
 
   Future<void> _submit() async {

@@ -79,7 +79,6 @@ class AddComputerSheet extends StatefulWidget {
 
 class _AddComputerSheetState extends State<AddComputerSheet> {
   final TextEditingController _nameController = TextEditingController();
-  Timer? _countdownTimer;
   String? _lastClaimFingerprint;
   bool _restricted = false;
   bool _closingFromAction = false;
@@ -105,9 +104,6 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
       _syncClaimName(active.pendingClaim);
     }
     widget.controller.addListener(_onControllerChanged);
-    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
   }
 
   @override
@@ -126,7 +122,6 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
   void dispose() {
     widget.controller.removeListener(_onControllerChanged);
     widget.controller.unregisterInviteView();
-    _countdownTimer?.cancel();
     _nameController.dispose();
     super.dispose();
   }
@@ -277,9 +272,6 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
   Widget _buildWaitingBody(BuildContext context, ActiveInvite? invite) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final countdown = invite == null
-        ? '--:--'
-        : _formatCountdown(invite.expiresAt, widget.controller.clock());
     final command = invite?.commandOrLink ?? '';
     return Column(
       key: const ValueKey('add-computer-waiting'),
@@ -298,7 +290,8 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
             ),
             _CountdownChip(
               key: const ValueKey('add-computer-countdown'),
-              text: countdown,
+              expiresAt: invite?.expiresAt,
+              clock: widget.controller.clock,
             ),
           ],
         ),
@@ -395,7 +388,6 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
   final TextEditingController _claimNameController = TextEditingController();
   final TextEditingController _sshKeyController = TextEditingController();
   final TextEditingController _sshNameController = TextEditingController();
-  Timer? _countdownTimer;
   String? _lastClaimFingerprint;
   bool _closingFromAction = false;
   bool _cancelFailed = false;
@@ -420,9 +412,6 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
       _syncClaimName(active.pendingClaim);
     }
     widget.controller.addListener(_onControllerChanged);
-    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
   }
 
   @override
@@ -441,7 +430,6 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
   void dispose() {
     widget.controller.removeListener(_onControllerChanged);
     widget.controller.unregisterInviteView();
-    _countdownTimer?.cancel();
     _claimNameController.dispose();
     _sshKeyController.dispose();
     _sshNameController.dispose();
@@ -585,10 +573,8 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
                       claim == null)
                     _CountdownChip(
                       key: const ValueKey('add-device-countdown'),
-                      text: _formatCountdown(
-                        invite.expiresAt,
-                        widget.controller.clock(),
-                      ),
+                      expiresAt: invite.expiresAt,
+                      clock: widget.controller.clock,
                     ),
                 ],
               ),
@@ -985,14 +971,71 @@ class _PendingApprovalBody extends StatelessWidget {
   }
 }
 
-class _CountdownChip extends StatelessWidget {
-  const _CountdownChip({required this.text, super.key});
+class _CountdownChip extends StatefulWidget {
+  const _CountdownChip({
+    required this.expiresAt,
+    required this.clock,
+    super.key,
+  });
 
-  final String text;
+  final DateTime? expiresAt;
+  final DateTime Function() clock;
+
+  @override
+  State<_CountdownChip> createState() => _CountdownChipState();
+}
+
+class _CountdownChipState extends State<_CountdownChip> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant _CountdownChip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.expiresAt != widget.expiresAt ||
+        oldWidget.clock != widget.clock) {
+      _syncTimer();
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _syncTimer() {
+    _timer?.cancel();
+    _timer = null;
+    final expiresAt = widget.expiresAt;
+    if (expiresAt == null) return;
+    if (expiresAt.difference(widget.clock()) <= Duration.zero) return;
+    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      final target = widget.expiresAt;
+      if (target == null || target.difference(widget.clock()) <= Duration.zero) {
+        timer.cancel();
+        _timer = null;
+      }
+      setState(() {});
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final expiresAt = widget.expiresAt;
+    final text = expiresAt == null
+        ? '--:--'
+        : _formatCountdown(expiresAt, widget.clock());
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(

@@ -1017,6 +1017,34 @@ void main() {
         expect(repo3.cachedRoom, _cachedRoom);
       },
     );
+
+    test(
+      'applyWatchedRoom and applyWatchedLine are no-ops after dispose',
+      () async {
+        final repository = InMemoryRoomRepository(paired: true);
+        final client = FakeRoomClient(info: _cachedRoom);
+        final controller = build(repository, client);
+        await controller.init();
+        final versionBefore = controller.liveSnapshotVersion;
+        final roomBefore = controller.room;
+
+        controller.dispose();
+
+        controller.applyWatchedRoom(_freshRoom);
+        controller.applyWatchedLine(
+          jsonEncode({
+            'room': 'ab12',
+            'self': 'meng',
+            'nodes': [
+              {'name': 'gpu', 'status': 'online'},
+            ],
+          }),
+        );
+
+        expect(controller.liveSnapshotVersion, versionBefore);
+        expect(controller.room, roomBefore);
+      },
+    );
   });
 }
 

@@ -1006,3 +1006,156 @@ class TerminalInlineCommentPopover extends StatelessWidget {
     );
   }
 }
+
+/// Key bundle for [buildTerminalInlineCommentsOverlayLayers] so each host
+/// surface preserves its own stable widget test keys.
+class TerminalInlineCommentsOverlayKeys {
+  const TerminalInlineCommentsOverlayKeys({
+    this.trayTriggerKey,
+    this.trayKey,
+    this.summaryFieldKey,
+    this.traySendButtonKey,
+    this.clearAllKey,
+    this.removeKeyFor,
+    this.editKeyFor,
+    this.popoverKey,
+    this.inputKey,
+    this.submitKey,
+    this.popoverSendButtonKey,
+  });
+
+  final Key? trayTriggerKey;
+  final Key? trayKey;
+  final Key? summaryFieldKey;
+  final Key? traySendButtonKey;
+  final Key? clearAllKey;
+  final Key Function(String id)? removeKeyFor;
+  final Key Function(String id)? editKeyFor;
+  final Key? popoverKey;
+  final Key? inputKey;
+  final Key? submitKey;
+  final Key? popoverSendButtonKey;
+}
+
+/// Builds the floating inline-comment overlay layers (optional tray trigger
+/// pill, review tray with scrim, and active draft popover with scrim) to be
+/// spread directly into a host [Stack] so hit-testing pass-through matches
+/// direct stack children.
+List<Widget> buildTerminalInlineCommentsOverlayLayers({
+  required BuildContext context,
+  required List<TerminalInlineComment> comments,
+  required TerminalInlineCommentDraft? activeDraft,
+  required bool showTray,
+  required bool sending,
+  required AppPalette palette,
+  required Brightness brightness,
+  required TextEditingController commentController,
+  required TextEditingController summaryController,
+  required VoidCallback onCloseTray,
+  required ValueChanged<String> onRemoveComment,
+  required ValueChanged<TerminalInlineComment> onEditComment,
+  required VoidCallback onClearAll,
+  required VoidCallback onSendComments,
+  required VoidCallback onCancelDraft,
+  required VoidCallback onSaveComment,
+  required VoidCallback onSendDraftToAgent,
+  required TerminalInlineCommentsOverlayKeys keys,
+  bool showTrayTrigger = false,
+  VoidCallback? onOpenTray,
+  bool wrapPopoverInSafeArea = false,
+}) {
+  final dark = brightness == Brightness.dark;
+  return <Widget>[
+    if (showTrayTrigger &&
+        comments.isNotEmpty &&
+        activeDraft == null &&
+        !showTray)
+      Positioned(
+        right: 14,
+        bottom: 16,
+        child: TerminalInlineCommentsTrayTrigger(
+          count: comments.length,
+          palette: palette,
+          brightness: brightness,
+          onPressed: onOpenTray,
+          buttonKey: keys.trayTriggerKey,
+        ),
+      ),
+    if (showTray) ...[
+      Positioned.fill(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onCloseTray,
+          child: ColoredBox(
+            color: Colors.black.withValues(alpha: dark ? 0.36 : 0.16),
+          ),
+        ),
+      ),
+      Align(
+        alignment: Alignment.bottomCenter,
+        child: TerminalInlineCommentsReviewTray(
+          comments: comments,
+          palette: palette,
+          brightness: brightness,
+          sending: sending,
+          onCollapse: onCloseTray,
+          onRemoveComment: onRemoveComment,
+          onEditComment: onEditComment,
+          onClearAll: onClearAll,
+          onSendComments: onSendComments,
+          summaryController: summaryController,
+          summaryFieldKey: keys.summaryFieldKey,
+          trayKey: keys.trayKey,
+          sendButtonKey: keys.traySendButtonKey,
+          clearAllKey: keys.clearAllKey,
+          removeKeyFor: keys.removeKeyFor,
+          editKeyFor: keys.editKeyFor,
+        ),
+      ),
+    ],
+    if (activeDraft != null) ...[
+      Positioned.fill(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onCancelDraft,
+          child: ColoredBox(
+            color: Colors.black.withValues(alpha: dark ? 0.34 : 0.14),
+          ),
+        ),
+      ),
+      Align(
+        alignment: Alignment.bottomCenter,
+        child: _maybeWrapSafeArea(
+          enabled: wrapPopoverInSafeArea,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              14,
+              12,
+              14,
+              16 + MediaQuery.viewInsetsOf(context).bottom,
+            ),
+            child: TerminalInlineCommentPopover(
+              draft: activeDraft,
+              controller: commentController,
+              palette: palette,
+              brightness: brightness,
+              sending: sending,
+              onCancel: onCancelDraft,
+              onSaveComment: onSaveComment,
+              onSendToAgent: onSendDraftToAgent,
+              popoverKey: keys.popoverKey,
+              inputKey: keys.inputKey,
+              submitKey: keys.submitKey,
+              sendButtonKey: keys.popoverSendButtonKey,
+            ),
+          ),
+        ),
+      ),
+    ],
+  ];
+}
+
+Widget _maybeWrapSafeArea({required bool enabled, required Widget child}) {
+  if (!enabled) return child;
+  return SafeArea(top: false, child: child);
+}

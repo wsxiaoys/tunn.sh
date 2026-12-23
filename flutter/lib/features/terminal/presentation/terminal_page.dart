@@ -832,7 +832,6 @@ class _TerminalPageState extends State<TerminalPage>
                 final activeTuiDraft = _tuiCommentsController.activeDraft;
                 final showTuiCommentsTray = _tuiCommentsController
                     .showTrayForScope(activeScopeKey);
-                final dark = brightness == Brightness.dark;
                 return SafeArea(
                   child: Stack(
                     fit: StackFit.expand,
@@ -1045,99 +1044,58 @@ class _TerminalPageState extends State<TerminalPage>
                           ),
                         ],
                       ),
-                      if (showTuiCommentsTray) ...[
-                        Positioned.fill(
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onTap: _tuiCommentsController.closeTray,
-                            child: ColoredBox(
-                              color: Colors.black.withValues(
-                                alpha: dark ? 0.36 : 0.16,
-                              ),
-                            ),
-                          ),
-                        ),
-                        Align(
-                          alignment: Alignment.bottomCenter,
-                          child: TerminalInlineCommentsReviewTray(
-                            comments: activeTuiComments,
-                            palette: palette,
-                            brightness: brightness,
-                            sending: _tuiCommentsController.sending,
-                            onCollapse: _tuiCommentsController.closeTray,
-                            onRemoveComment: (id) =>
-                                _tuiCommentsController.removeComment(
-                                  id,
-                                  scopeKey: activeScopeKey,
-                                  clearSummaryWhenEmpty: false,
-                                ),
-                            onEditComment: _tuiCommentsController.editComment,
-                            onClearAll: () => _tuiCommentsController.clearAll(
+                      ...buildTerminalInlineCommentsOverlayLayers(
+                        context: context,
+                        comments: activeTuiComments,
+                        activeDraft: activeTuiDraft,
+                        showTray: showTuiCommentsTray,
+                        sending: _tuiCommentsController.sending,
+                        palette: palette,
+                        brightness: brightness,
+                        commentController:
+                            _tuiCommentsController.commentController,
+                        summaryController:
+                            _tuiCommentsController.summaryController,
+                        onCloseTray: _tuiCommentsController.closeTray,
+                        onRemoveComment: (id) =>
+                            _tuiCommentsController.removeComment(
+                              id,
                               scopeKey: activeScopeKey,
-                              clearSummary: false,
+                              clearSummaryWhenEmpty: false,
                             ),
-                            onSendComments: () => _sendQueuedTuiComments(
-                              activeSession,
-                              activeScopeKey,
-                            ),
-                            summaryController:
-                                _tuiCommentsController.summaryController,
-                            summaryFieldKey:
-                                TerminalPage.tuiCommentsSummaryFieldKey,
-                            trayKey: TerminalPage.tuiCommentsTrayKey,
-                            sendButtonKey:
-                                TerminalPage.tuiCommentsTraySendButtonKey,
-                            clearAllKey:
-                                TerminalPage.tuiCommentsTrayClearButtonKey,
-                            removeKeyFor: TerminalPage.tuiCommentRemoveKeyFor,
-                            editKeyFor: TerminalPage.tuiCommentEditKeyFor,
-                          ),
+                        onEditComment: _tuiCommentsController.editComment,
+                        onClearAll: () => _tuiCommentsController.clearAll(
+                          scopeKey: activeScopeKey,
+                          clearSummary: false,
                         ),
-                      ],
-                      if (activeTuiDraft != null) ...[
-                        Positioned.fill(
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onTap: _tuiCommentsController.cancelDraft,
-                            child: ColoredBox(
-                              color: Colors.black.withValues(
-                                alpha: dark ? 0.34 : 0.14,
-                              ),
-                            ),
-                          ),
+                        onSendComments: () => _sendQueuedTuiComments(
+                          activeSession,
+                          activeScopeKey,
                         ),
-                        Align(
-                          alignment: Alignment.bottomCenter,
-                          child: Padding(
-                            padding: EdgeInsets.fromLTRB(
-                              14,
-                              12,
-                              14,
-                              16 + MediaQuery.viewInsetsOf(context).bottom,
-                            ),
-                            child: TerminalInlineCommentPopover(
-                              draft: activeTuiDraft,
-                              controller:
-                                  _tuiCommentsController.commentController,
-                              palette: palette,
-                              brightness: brightness,
-                              sending: _tuiCommentsController.sending,
-                              onCancel: _tuiCommentsController.cancelDraft,
-                              onSaveComment: () =>
-                                  _commitTuiCommentDraft(activeSession),
-                              onSendToAgent: () => _commitTuiCommentDraft(
-                                activeSession,
-                                sendImmediately: true,
-                              ),
-                              popoverKey: TerminalPage.tuiCommentPopoverKey,
-                              inputKey: TerminalPage.tuiCommentInputKey,
-                              submitKey: TerminalPage.tuiCommentSubmitKey,
-                              sendButtonKey:
-                                  TerminalPage.tuiCommentSendButtonKey,
-                            ),
-                          ),
+                        onCancelDraft: _tuiCommentsController.cancelDraft,
+                        onSaveComment: () =>
+                            _commitTuiCommentDraft(activeSession),
+                        onSendDraftToAgent: () => _commitTuiCommentDraft(
+                          activeSession,
+                          sendImmediately: true,
                         ),
-                      ],
+                        keys: const TerminalInlineCommentsOverlayKeys(
+                          trayKey: TerminalPage.tuiCommentsTrayKey,
+                          summaryFieldKey:
+                              TerminalPage.tuiCommentsSummaryFieldKey,
+                          traySendButtonKey:
+                              TerminalPage.tuiCommentsTraySendButtonKey,
+                          clearAllKey:
+                              TerminalPage.tuiCommentsTrayClearButtonKey,
+                          removeKeyFor: TerminalPage.tuiCommentRemoveKeyFor,
+                          editKeyFor: TerminalPage.tuiCommentEditKeyFor,
+                          popoverKey: TerminalPage.tuiCommentPopoverKey,
+                          inputKey: TerminalPage.tuiCommentInputKey,
+                          submitKey: TerminalPage.tuiCommentSubmitKey,
+                          popoverSendButtonKey:
+                              TerminalPage.tuiCommentSendButtonKey,
+                        ),
+                      ),
                     ],
                   ),
                 );
