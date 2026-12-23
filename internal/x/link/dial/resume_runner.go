@@ -163,6 +163,9 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 		// fall back to the candidates already learned, so the reattach can still
 		// be attempted — and a revoked session learns INVALID_SESSION from the
 		// node instead of hanging until the grace window.
+		if isFatalRevocationError(err) {
+			return nil, wrapFatalDial(err)
+		}
 		if len(r.lastPeer.cands) == 0 {
 			return nil, err
 		}
@@ -409,15 +412,6 @@ func (r *runner) finishFastRedial(ctx, dctx context.Context, w *winner, conn net
 	return conn, true, nil
 }
 
-// fastRedialShouldFailFast reports whether a central-relay error during
-// fastRedial should return straight to resume.Client's retry loop instead of
-// falling through to learn() + raceRedial() against the exact same relay.
-//   - context.DeadlineExceeded: dialCentralRelay already spent relaySetupTimeout
-//     waiting on the relay; running learn() would stack a second 5s stall.
-//   - relay refusal (RelayRefused() bool) / definitiveRefusal: the relay is
-//     reachable and explicitly refused the channel (e.g. "node is offline"), so
-//     punch over the same relay would return the same refusal; any local LAN
-//     path with a cached ticket was already raced via startRedialWarmLAN.
 type fatalDialError struct {
 	err error
 }
@@ -448,6 +442,15 @@ func wrapFatalDial(err error) error {
 	return &fatalDialError{err: err}
 }
 
+// fastRedialShouldFailFast reports whether a central-relay error during
+// fastRedial should return straight to resume.Client's retry loop instead of
+// falling through to learn() + raceRedial() against the exact same relay.
+//   - context.DeadlineExceeded: dialCentralRelay already spent relaySetupTimeout
+//     waiting on the relay; running learn() would stack a second 5s stall.
+//   - relay refusal (RelayRefused() bool) / definitiveRefusal: the relay is
+//     reachable and explicitly refused the channel (e.g. "node is offline"), so
+//     punch over the same relay would return the same refusal; any local LAN
+//     path with a cached ticket was already raced via startRedialWarmLAN.
 func fastRedialShouldFailFast(err error) bool {
 	if err == nil {
 		return false
