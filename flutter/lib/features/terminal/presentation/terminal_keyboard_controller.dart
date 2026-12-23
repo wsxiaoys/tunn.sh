@@ -64,7 +64,10 @@ class TerminalKeyboardController extends ChangeNotifier {
       optionAsAlt: optionAsAlt,
     );
     final vtEvent = mapper.map(event, extraModifiers: extraModifiers);
-    final bytes = _keyboard.encode(vtEvent);
+    final bytes = _keyboard.encode(
+      vtEvent,
+      optionAsAlt: _alt ? OptionAsAlt.both : null,
+    );
     if (usesToggledModifier && event is! KeyUpEvent && bytes.isNotEmpty) {
       clearModifiers();
     }
@@ -92,6 +95,7 @@ class TerminalKeyboardController extends ChangeNotifier {
         ),
         unshiftedCodepoint: unshifted,
       ),
+      optionAsAlt: effectiveAlt ? OptionAsAlt.both : null,
     );
     clearModifiers();
     return bytes;
@@ -122,6 +126,7 @@ class TerminalKeyboardController extends ChangeNotifier {
         text: effectiveCtrl ? '' : char,
         unshiftedCodepoint: unshifted,
       ),
+      optionAsAlt: effectiveAlt ? OptionAsAlt.both : null,
     );
     clearModifiers();
     if (bytes.isEmpty) {

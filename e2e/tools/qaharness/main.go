@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/crypto/ssh"
 	"tunn.sh/e2e/internal/port"
 	"tunn.sh/internal/server"
 )
@@ -33,10 +34,12 @@ import (
 // external driver) to consume.
 type EnvManifest struct {
 	RelayAddr     string `json:"relay_addr"`
+	RelayHostKey  string `json:"relay_host_key,omitempty"`
 	ProxyAddr     string `json:"proxy_addr"`
 	UDPProxyAddr  string `json:"udp_proxy_addr,omitempty"`
 	CallerKeyPath string `json:"caller_key_path"`
 	NodeName      string `json:"node_name"`
+	NodeHostKey   string `json:"node_host_key,omitempty"`
 	Muxer         string `json:"muxer"`
 	NetProfile    string `json:"net_profile"`
 	FaultCtrlURL  string `json:"fault_ctrl_url"`
@@ -140,9 +143,10 @@ func runMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "qaharness: mkdir rooms:", err)
 		return 1
 	}
+	relayHostKeyPath := filepath.Join(scratchDir, "relay_host_ed25519")
 	relaySrv, err := startRelayServer(server.Config{
 		Addr:        relayAddr,
-		HostKeyPath: filepath.Join(scratchDir, "relay_host_ed25519"),
+		HostKeyPath: relayHostKeyPath,
 		RoomsDir:    roomsDir,
 		Public:      "tunn.sh",
 	})
@@ -151,6 +155,11 @@ func runMain(args []string) int {
 		return 1
 	}
 	defer relaySrv.Close()
+	relayHostKey, err := readAuthorizedKeyFromPrivateKey(relayHostKeyPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: read relay host key:", err)
+		return 1
+	}
 
 	// 2. Generate caller ed25519 key and create an isolated room.
 	adminKey := filepath.Join(absOutDir, "caller_ed25519")
@@ -265,10 +274,12 @@ func runMain(args []string) int {
 	// 6. Write env.json manifest.
 	manifest := EnvManifest{
 		RelayAddr:     relayAddr,
+		RelayHostKey:  relayHostKey,
 		ProxyAddr:     proxy.ListenAddr(),
 		UDPProxyAddr:  udpProxy.ListenAddr(),
 		CallerKeyPath: adminKey,
 		NodeName:      *nodeName,
+		NodeHostKey:   primaryNode.HostKey(),
 		Muxer:         *muxerName,
 		NetProfile:    string(profile),
 		FaultCtrlURL:  proxy.ControlURL(),
@@ -501,17 +512,29 @@ func waitTCP(addr string, timeout time.Duration) error {
 	return fmt.Errorf("timeout waiting for %s", addr)
 }
 
-func waitNodeOnline(srv *server.Server, roomID, nodeName string, timeout time.Duration) error {
+func readAuthorizedKeyFromPrivateKey(path string) (string, error) {
+	pemBytes, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	signer, err := ssh.ParsePrivateKey(pemBytes)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))), nil
+}
+
+func waitNodeOnline(srv *server.Server, roomID, nodeName string, timeout time.Duration) (string, error) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		for _, n := range srv.Mesh.Online(roomID) {
 			if n.Name == nodeName {
-				return nil
+				return strings.TrimSpace(n.HostKey), nil
 			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	return fmt.Errorf("node %q did not come online in room %s within %s", nodeName, roomID, timeout)
+	return "", fmt.Errorf("node %q did not come online in room %s within %s", nodeName, roomID, timeout)
 }
 
 func waitNodeDirectPort(daemonJSONPath string, timeout time.Duration) (int, error) {
