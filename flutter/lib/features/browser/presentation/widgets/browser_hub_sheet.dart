@@ -16,6 +16,7 @@ Future<void> showBrowserHubSheet(
   BuildContext context, {
   required BrowserWorkspaceController workspace,
   required VoidCallback onOpenBrowser,
+  VoidCallback? onOpenDiagnostics,
   bool focusAddress = false,
 }) {
   return showModalBottomSheet<void>(
@@ -26,6 +27,7 @@ Future<void> showBrowserHubSheet(
     builder: (sheetContext) => BrowserHubSheet(
       workspace: workspace,
       onOpenBrowser: onOpenBrowser,
+      onOpenDiagnostics: onOpenDiagnostics,
       focusAddress: focusAddress,
     ),
   );
@@ -37,12 +39,14 @@ class BrowserHubSheet extends StatefulWidget {
   const BrowserHubSheet({
     required this.workspace,
     required this.onOpenBrowser,
+    this.onOpenDiagnostics,
     this.focusAddress = false,
     super.key,
   });
 
   final BrowserWorkspaceController workspace;
   final VoidCallback onOpenBrowser;
+  final VoidCallback? onOpenDiagnostics;
   final bool focusAddress;
 
   @override
@@ -128,8 +132,11 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
     widget.onOpenBrowser();
   }
 
-  Future<void> _openExitSheet() =>
-      showWorkspaceNetworkSheet(context, workspace: widget.workspace);
+  Future<void> _openExitSheet() => showWorkspaceNetworkSheet(
+    context,
+    workspace: widget.workspace,
+    onOpenDiagnostics: widget.onOpenDiagnostics,
+  );
 
   @override
   Widget build(BuildContext context) {

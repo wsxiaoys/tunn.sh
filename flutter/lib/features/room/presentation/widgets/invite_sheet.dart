@@ -334,27 +334,13 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
         const SizedBox(height: TunnSpace.lg),
         const Divider(height: 1),
         const SizedBox(height: TunnSpace.md),
-        Row(
-          children: [
-            Expanded(
-              child: OutlinedButton(
-                key: const ValueKey('add-computer-minimize'),
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('Minimize'),
-              ),
-            ),
-            const SizedBox(width: TunnSpace.sm),
-            Expanded(
-              child: TextButton(
-                key: const ValueKey('add-computer-cancel'),
-                style: TextButton.styleFrom(foregroundColor: scheme.error),
-                onPressed: widget.controller.busy
-                    ? null
-                    : () => unawaited(_cancelInvite()),
-                child: const Text('Cancel invite'),
-              ),
-            ),
-          ],
+        TextButton(
+          key: const ValueKey('add-computer-cancel'),
+          style: TextButton.styleFrom(foregroundColor: scheme.error),
+          onPressed: widget.controller.busy
+              ? null
+              : () => unawaited(_cancelInvite()),
+          child: const Text('Cancel invite'),
         ),
       ],
     );
@@ -724,27 +710,13 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
         const SizedBox(height: TunnSpace.lg),
         const Divider(height: 1),
         const SizedBox(height: TunnSpace.md),
-        Row(
-          children: [
-            Expanded(
-              child: OutlinedButton(
-                key: const ValueKey('add-device-minimize'),
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('Minimize'),
-              ),
-            ),
-            const SizedBox(width: TunnSpace.sm),
-            Expanded(
-              child: TextButton(
-                key: const ValueKey('add-device-cancel'),
-                style: TextButton.styleFrom(foregroundColor: scheme.error),
-                onPressed: widget.controller.busy
-                    ? null
-                    : () => unawaited(_cancelInvite()),
-                child: const Text('Cancel invite'),
-              ),
-            ),
-          ],
+        TextButton(
+          key: const ValueKey('add-device-cancel'),
+          style: TextButton.styleFrom(foregroundColor: scheme.error),
+          onPressed: widget.controller.busy
+              ? null
+              : () => unawaited(_cancelInvite()),
+          child: const Text('Cancel invite'),
         ),
       ],
     );

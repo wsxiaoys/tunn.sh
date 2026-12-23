@@ -19,7 +19,7 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/dial_recorder_controller.dart';
 import 'package:tunn_app/features/room/presentation/dial_recorder_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/room/presentation/room_info_page.dart';
+import 'package:tunn_app/features/room/presentation/network_diagnostics_page.dart';
 
 import '../../support/core_doubles.dart';
 import '../../support/feedback_doubles.dart';
@@ -943,9 +943,9 @@ void main() {
     );
   });
 
-  group('RoomInfoPage & DialRecorderPage widgets', () {
+  group('NetworkDiagnosticsPage & DialRecorderPage widgets', () {
     testWidgets(
-      'RoomInfoPage shows Dial recorder row and navigates to DialRecorderPage',
+      'NetworkDiagnosticsPage shows Dial recorder row and navigates to DialRecorderPage',
       (tester) async {
         final roomController = await _readyRoomController();
         addTearDown(roomController.dispose);
@@ -958,7 +958,7 @@ void main() {
               brightness: Brightness.dark,
               palette: AppPalette.tunn,
             ),
-            home: RoomInfoPage(
+            home: NetworkDiagnosticsPage(
               roomController: roomController,
               palette: AppPalette.tunn,
               netcheckProbe: FakeNetcheckProbe(),

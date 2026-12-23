@@ -38,8 +38,11 @@ extension _BrowserPageActions on _BrowserPageState {
   }
 
   /// Opens the shared Network sheet and updates the workspace exit state.
-  Future<void> _openExitPicker() =>
-      showWorkspaceNetworkSheet(context, workspace: widget.workspace);
+  Future<void> _openExitPicker() => showWorkspaceNetworkSheet(
+    context,
+    workspace: widget.workspace,
+    onOpenDiagnostics: widget.onOpenDiagnostics,
+  );
 
   /// Opens the `⋮` page-actions sheet and runs whichever action was picked.
   Future<void> _openPageActions() async {

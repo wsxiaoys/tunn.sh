@@ -122,10 +122,14 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
       await settle(tester);
       expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
+      await tester.tap(find.text('Agents'));
+      await settle(tester);
       expect(
         find.byKey(const ValueKey('room-agent-row:laptop:p-work')),
         findsOneWidget,
       );
+      await tester.tap(find.text('Nodes'));
+      await settle(tester);
       expect(watchSource.handles, hasLength(1));
       expect(watchSource.handles.single.stopCount, 0);
 

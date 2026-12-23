@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/agent_widgets.dart';
+import 'package:tunn_app/features/room/presentation/network_diagnostics_page.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 
 import '../support/room_doubles.dart';
@@ -238,6 +240,66 @@ void main() {
       expect(find.byKey(const ValueKey('network-exit-node-view')), findsNothing);
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsNothing);
       expect(find.text('frankfurt-01'), findsWidgets);
+    },
+  );
+
+  testWidgets(
+    'Network sheet opens NetworkDiagnosticsPage from Inbox, Room, and BrowserHubSheet',
+    (tester) async {
+      final client = FakeRoomClient(
+        info: const RoomInfo(room: 'ab12', self: 'test-user', nodes: roomNodes),
+      );
+      final roomController = await readyRoomController(client: client);
+      addTearDown(roomController.dispose);
+
+      await tester.pumpWidget(
+        buildAppShell(
+          roomController: roomController,
+          deps: AppShellDeps(
+            netcheckProbe: FakeNetcheckProbe(),
+            pingProbe: FakePingProbe(),
+          ),
+        ),
+      );
+      await settleAppShell(tester);
+
+      // 1. From Inbox overflow menu -> Network -> Network diagnostics.
+      await tester.tap(find.byIcon(Icons.more_vert));
+      await settleAppShell(tester);
+      await tester.tap(find.byKey(const ValueKey('room-menu-network')));
+      await settleAppShell(tester);
+      await tester.tap(find.byKey(const ValueKey('network-sheet-diagnostics')));
+      await settleAppShell(tester);
+
+      expect(find.byType(NetworkDiagnosticsPage), findsOneWidget);
+      expect(find.text('Network diagnostics'), findsOneWidget);
+      await tester.pageBack();
+      await settleAppShell(tester);
+      expect(find.byType(NetworkDiagnosticsPage), findsNothing);
+
+      // 2. From Room overflow menu -> Network -> Network diagnostics.
+      await openRoomTab(tester);
+      await tester.tap(find.byIcon(Icons.more_vert));
+      await settleAppShell(tester);
+      await tester.tap(find.byKey(const ValueKey('room-menu-network')));
+      await settleAppShell(tester);
+      await tester.tap(find.byKey(const ValueKey('network-sheet-diagnostics')));
+      await settleAppShell(tester);
+
+      expect(find.byType(NetworkDiagnosticsPage), findsOneWidget);
+      await tester.pageBack();
+      await settleAppShell(tester);
+      expect(find.byType(NetworkDiagnosticsPage), findsNothing);
+
+      // 3. From BrowserHubSheet URL bar exit pill -> Network -> Network diagnostics.
+      await tester.tap(find.byKey(const ValueKey('room-appbar-web-hub')));
+      await settleAppShell(tester);
+      await tester.tap(find.byKey(const ValueKey('hub-exit-badge')));
+      await settleAppShell(tester);
+      await tester.tap(find.byKey(const ValueKey('network-sheet-diagnostics')));
+      await settleAppShell(tester);
+
+      expect(find.byType(NetworkDiagnosticsPage), findsOneWidget);
     },
   );
 }

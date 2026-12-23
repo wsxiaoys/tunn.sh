@@ -577,6 +577,8 @@ void main() {
         // Switch from Inbox to Room tab.
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
         await settle(tester);
+        await tester.tap(find.text('Agents'));
+        await settle(tester);
 
         // Open tab1 first.
         await tester.tap(

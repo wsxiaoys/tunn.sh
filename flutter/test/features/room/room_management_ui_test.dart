@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -8,6 +9,7 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/room/data/native_room_management_service.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
@@ -337,7 +339,7 @@ void main() {
 
   group('RoomPage management integration', () {
     testWidgets(
-      'shows empty nodes card, + Add button, and active invite banner updated by polling',
+      'shows clean empty nodes card without Add button, and active invite banner updated by polling',
       (tester) async {
         final harness = _ControlPlaneHarness(nodes: const <RoomNode>[]);
         await harness.init();
@@ -362,10 +364,14 @@ void main() {
 
         expect(
           find.byKey(const ValueKey('room-add-node-button')),
-          findsOneWidget,
+          findsNothing,
         );
         expect(
           find.byKey(const ValueKey('room-empty-add-computer')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('room-empty-nodes-card')),
           findsOneWidget,
         );
         expect(
@@ -373,18 +379,9 @@ void main() {
           findsNothing,
         );
 
-        // Start an invite via the empty-state primary button, then minimize.
-        await tester.tap(find.byKey(const ValueKey('room-empty-add-computer')));
-        await _pumpAnimation(tester);
-        expect(find.byType(AddComputerSheet), findsOneWidget);
-        expect(
-          find.text('ssh tunn.sh connect --code K7QW2-9XM4T | sh'),
-          findsOneWidget,
-        );
-
-        await tester.tap(find.byKey(const ValueKey('add-computer-minimize')));
-        await _pumpAnimation(tester);
-        expect(find.byType(AddComputerSheet), findsNothing);
+        // Start a background invite (as if started from Members and dismissed).
+        await harness.managementController.startInvite(InviteKind.node);
+        await tester.pump();
 
         // Waiting banner appears below the room header.
         expect(
@@ -409,7 +406,7 @@ void main() {
           findsOneWidget,
         );
 
-        // Tapping the banner re-opens the sheet directly in approval state.
+        // Tapping the banner opens the sheet directly in approval state.
         await tester.tap(
           find.byKey(const ValueKey('room-active-invite-banner')),
         );
@@ -652,7 +649,7 @@ void main() {
     );
 
     testWidgets(
-      'a terminal notice produced while minimized does not pop a newly opened sheet',
+      'a terminal notice produced while dismissed does not pop a newly opened sheet',
       (tester) async {
         final harness = _ControlPlaneHarness(nodes: const <RoomNode>[]);
         await harness.init();
@@ -675,12 +672,23 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        await tester.tap(find.byKey(const ValueKey('room-empty-add-computer')));
+        final roomContext = tester.element(find.byType(RoomPage));
+        unawaited(
+          showAddComputerSheet(
+            roomContext,
+            controller: harness.managementController,
+          ),
+        );
         await _pumpAnimation(tester);
         expect(find.byType(AddComputerSheet), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('add-computer-minimize')),
+          findsNothing,
+        );
 
-        // Minimize: only the RoomPage banner view stays registered.
-        await tester.tap(find.byKey(const ValueKey('add-computer-minimize')));
+        // Dismiss the sheet (barrier/drag dismissal): only the RoomPage banner
+        // view stays registered.
+        Navigator.of(roomContext).pop();
         await _pumpAnimation(tester);
         expect(find.byType(AddComputerSheet), findsNothing);
 
@@ -698,7 +706,12 @@ void main() {
         final createsBefore = harness.commands
             .where((c) => c == 'invite create --kind node --json')
             .length;
-        await tester.tap(find.byKey(const ValueKey('room-empty-add-computer')));
+        unawaited(
+          showAddComputerSheet(
+            roomContext,
+            controller: harness.managementController,
+          ),
+        );
         await _pumpAnimation(tester);
 
         // Sheet stays mounted and issues a fresh invite create.
@@ -749,7 +762,11 @@ void main() {
 
         // Close and re-open with invite create working; cancel failure keeps
         // the sheet open and shows the error.
-        await tester.tap(find.byKey(const ValueKey('add-computer-minimize')));
+        expect(
+          find.byKey(const ValueKey('add-computer-minimize')),
+          findsNothing,
+        );
+        Navigator.of(tester.element(find.byType(AddComputerSheet))).pop();
         await _pumpAnimation(tester);
         harness.inviteCreateError = null;
         await tester.tap(find.text('Open'));
@@ -834,7 +851,11 @@ void main() {
         );
         expect(find.textContaining('cannot mint device invite'), findsOneWidget);
 
-        await tester.tap(find.byKey(const ValueKey('add-device-minimize')));
+        expect(
+          find.byKey(const ValueKey('add-device-minimize')),
+          findsNothing,
+        );
+        Navigator.of(tester.element(find.byType(AddDeviceSheet))).pop();
         await _pumpAnimation(tester);
         harness.inviteCreateError = null;
         await tester.tap(find.text('Open'));
@@ -878,17 +899,15 @@ void main() {
     });
   });
 
-  group('RoomInfoPage Members & Diagnostics', () {
+  group('RoomInfoPage Members', () {
     testWidgets(
-      'shows Restricted tag, edits restricted flag via Edit sheet, manages members, guards last device, and closes room',
+      'shows Nodes | Devices tabs, consolidated Edit/Revoke menus, guards last device, and closes room from overflow menu',
       (tester) async {
         final harness = _ControlPlaneHarness();
         await harness.init();
         addTearDown(harness.dispose);
 
         var closedCallbackCount = 0;
-        final netcheck = FakeNetcheckProbe.manual();
-        final ping = FakePingProbe.manual();
 
         await tester.pumpWidget(
           MaterialApp(
@@ -896,21 +915,24 @@ void main() {
               roomController: harness.roomController,
               managementController: harness.managementController,
               palette: AppPalette.catppuccin,
-              netcheckProbe: netcheck,
-              pingProbe: ping,
               onRoomClosed: () => closedCallbackCount += 1,
             ),
           ),
         );
         await tester.pump();
 
-        // SegmentedButton defaults to Members.
+        // AppBar title is Members; SegmentedButton defaults to Nodes.
+        expect(find.text('Members'), findsOneWidget);
+        expect(find.text('Room info'), findsNothing);
         expect(find.byKey(const ValueKey('room-info-tabs')), findsOneWidget);
+        expect(find.text('Diagnostics'), findsNothing);
         expect(find.text('workstation-a'), findsOneWidget);
         expect(find.text('build-box'), findsOneWidget);
-        expect(find.text('phone-1'), findsOneWidget);
-        expect(find.text('This device'), findsOneWidget);
-        expect(find.text('laptop-1'), findsOneWidget);
+        // Devices are hidden on the Nodes tab.
+        expect(find.text('phone-1'), findsNothing);
+        // Danger zone card is removed from scroll body.
+        expect(find.text('DANGER ZONE'), findsNothing);
+        expect(find.byKey(const ValueKey('close-room-button')), findsNothing);
 
         // Restricted tag shown ONLY for build-box, not workstation-a.
         expect(
@@ -922,94 +944,67 @@ void main() {
           findsNothing,
         );
 
-        // Edit workstation-a -> toggle Restricted ON -> Save.
+        // Node menu has ONLY Edit and Revoke (no Rename / Edit note).
         await tester.tap(
           find.byKey(const ValueKey('member-node-menu:workstation-a')),
         );
         await tester.pumpAndSettle();
+        expect(find.text('Edit'), findsOneWidget);
+        expect(find.text('Revoke'), findsOneWidget);
+        expect(find.text('Rename'), findsNothing);
+        expect(find.text('Edit note'), findsNothing);
+
+        // Edit workstation-a -> rename, edit note, and toggle Restricted ON -> Save.
         await tester.tap(
           find.byKey(const ValueKey('member-node-edit:workstation-a')),
         );
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('node-edit-restricted')));
-        await tester.pump();
-        await tester.tap(find.byKey(const ValueKey('node-edit-save')));
-        await tester.pumpAndSettle();
-
-        expect(
-          harness.commands,
-          contains('node edit workstation-a --restricted=true --json'),
-        );
-        expect(
-          find.byKey(const ValueKey('member-node-restricted:workstation-a')),
-          findsOneWidget,
-        );
-
-        // Edit workstation-a -> toggle Restricted OFF -> Save.
-        await tester.tap(
-          find.byKey(const ValueKey('member-node-menu:workstation-a')),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(const ValueKey('member-node-edit:workstation-a')),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('node-edit-restricted')));
-        await tester.pump();
-        await tester.tap(find.byKey(const ValueKey('node-edit-save')));
-        await tester.pumpAndSettle();
-
-        expect(
-          harness.commands,
-          contains('node edit workstation-a --restricted=false --json'),
-        );
-        expect(
-          find.byKey(const ValueKey('member-node-restricted:workstation-a')),
-          findsNothing,
-        );
-
-        // Switch to Diagnostics and verify netcheck card is shown.
-        await tester.tap(find.text('Diagnostics'));
-        await _pumpAnimation(tester);
-        expect(find.text('LOCAL NETWORK'), findsOneWidget);
-        expect(
-          find.byKey(const ValueKey('room-info-netcheck')),
-          findsOneWidget,
-        );
-
-        // Switch back to Members.
-        await tester.tap(find.text('Members'));
-        await _pumpAnimation(tester);
-
-        // Rename node.
-        await tester.tap(
-          find.byKey(const ValueKey('member-node-menu:workstation-a')),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Rename'));
         await tester.pumpAndSettle();
         await tester.enterText(
-          find.byKey(const ValueKey('member-prompt-input')),
+          find.byKey(const ValueKey('node-edit-name')),
           'workstation-prime',
         );
-        await tester.tap(find.byKey(const ValueKey('member-prompt-confirm')));
+        await tester.enterText(
+          find.byKey(const ValueKey('node-edit-note')),
+          'GPU dev box',
+        );
+        await tester.tap(find.byKey(const ValueKey('node-edit-restricted')));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('node-edit-save')));
         await tester.pumpAndSettle();
-        expect(find.text('workstation-prime'), findsOneWidget);
 
-        // Edit node note.
+        expect(find.text('workstation-prime'), findsOneWidget);
+        expect(find.textContaining('GPU dev box'), findsOneWidget);
+        expect(
+          harness.commands,
+          contains('node edit workstation-prime --restricted=true --json'),
+        );
+        expect(
+          find.byKey(const ValueKey('member-node-restricted:workstation-prime')),
+          findsOneWidget,
+        );
+
+        // Edit workstation-prime -> toggle Restricted OFF -> Save.
         await tester.tap(
           find.byKey(const ValueKey('member-node-menu:workstation-prime')),
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Edit note'));
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(const ValueKey('member-prompt-input')),
-          'GPU dev box',
+        await tester.tap(
+          find.byKey(const ValueKey('member-node-edit:workstation-prime')),
         );
-        await tester.tap(find.byKey(const ValueKey('member-prompt-confirm')));
         await tester.pumpAndSettle();
-        expect(find.textContaining('GPU dev box'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('node-edit-restricted')));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('node-edit-save')));
+        await tester.pumpAndSettle();
+
+        expect(
+          harness.commands,
+          contains('node edit workstation-prime --restricted=false --json'),
+        );
+        expect(
+          find.byKey(const ValueKey('member-node-restricted:workstation-prime')),
+          findsNothing,
+        );
 
         // Revoke node with confirmation dialog.
         await tester.tap(
@@ -1023,10 +1018,30 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('build-box'), findsNothing);
 
-        // Revoke second device (laptop-1).
-        await tester.ensureVisible(
+        // Switch to Devices tab.
+        await tester.tap(find.text('Devices'));
+        await _pumpAnimation(tester);
+        expect(find.text('phone-1'), findsOneWidget);
+        expect(find.text('This device'), findsOneWidget);
+        expect(find.text('laptop-1'), findsOneWidget);
+        expect(find.text('workstation-prime'), findsNothing);
+
+        // Device menu shows Edit (not Rename) and opens 'Edit device' dialog.
+        await tester.tap(
           find.byKey(const ValueKey('member-device-menu:laptop-1')),
         );
+        await tester.pumpAndSettle();
+        expect(find.text('Edit'), findsOneWidget);
+        expect(find.text('Rename'), findsNothing);
+        await tester.tap(
+          find.byKey(const ValueKey('member-device-edit:laptop-1')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Edit device'), findsOneWidget);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+
+        // Revoke second device (laptop-1).
         await tester.tap(
           find.byKey(const ValueKey('member-device-menu:laptop-1')),
         );
@@ -1038,9 +1053,6 @@ void main() {
         expect(find.text('laptop-1'), findsNothing);
 
         // With only 1 device left (phone-1), Revoke is disabled with clear subtitle.
-        await tester.ensureVisible(
-          find.byKey(const ValueKey('member-device-menu:phone-1')),
-        );
         await tester.tap(
           find.byKey(const ValueKey('member-device-menu:phone-1')),
         );
@@ -1055,11 +1067,14 @@ void main() {
         await tester.tapAt(const Offset(10, 10));
         await tester.pumpAndSettle();
 
-        // Danger zone: Close room requires typing exact room ID.
-        await tester.ensureVisible(
-          find.byKey(const ValueKey('close-room-button')),
+        // Overflow menu: Close room requires typing exact room ID.
+        await tester.tap(
+          find.byKey(const ValueKey('members-overflow-menu')),
         );
-        await tester.tap(find.byKey(const ValueKey('close-room-button')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('members-overflow-close-room')),
+        );
         await tester.pumpAndSettle();
 
         final submitFinder = find.byKey(

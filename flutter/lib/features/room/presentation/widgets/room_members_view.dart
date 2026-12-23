@@ -9,27 +9,47 @@ import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
 import 'package:tunn_app/features/room/presentation/widgets/invite_sheet.dart';
 
-/// Displays and manages the room's nodes, authorized devices, and destructive
-/// room lifecycle actions.
+/// Active section displayed by [RoomMembersView].
+enum RoomMembersTab { nodes, devices }
+
+/// Prompts the user to confirm and permanently close the room.
+Future<void> showCloseRoomDialog(
+  BuildContext context, {
+  required RoomManagementController controller,
+  String? roomId,
+  VoidCallback? onRoomClosed,
+}) async {
+  final targetRoomId = (roomId != null && roomId.isNotEmpty)
+      ? roomId
+      : controller.roomId;
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (context) => _CloseRoomConfirmDialog(roomId: targetRoomId),
+  );
+  if (confirmed != true || !context.mounted) return;
+  final ok = await controller.closeRoom(confirmRoomId: targetRoomId);
+  if (!context.mounted) return;
+  if (ok) {
+    showTunnToast(context, 'Room $targetRoomId closed');
+    onRoomClosed?.call();
+  } else {
+    showTunnToast(
+      context,
+      controller.errorMessage ?? 'Could not close room',
+    );
+  }
+}
+
+/// Displays and manages the room's nodes or authorized devices.
 class RoomMembersView extends StatelessWidget {
   const RoomMembersView({
     required this.controller,
-    this.roomId,
-    this.onRoomClosed,
+    this.activeTab = RoomMembersTab.nodes,
     super.key,
   });
 
   final RoomManagementController controller;
-
-  /// Overrides the displayed room ID for the close-room confirmation; defaults
-  /// to [RoomManagementController.roomId].
-  final String? roomId;
-
-  /// Invoked after the user confirms and completes closing the room.
-  final VoidCallback? onRoomClosed;
-
-  String get _effectiveRoomId =>
-      (roomId != null && roomId!.isNotEmpty) ? roomId! : controller.roomId;
+  final RoomMembersTab activeTab;
 
   @override
   Widget build(BuildContext context) {
@@ -41,62 +61,55 @@ class RoomMembersView extends StatelessWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            TunnSectionHeader(
-              label: const TunnSectionLabel('Nodes'),
-              action: _SectionAddButton(
-                key: const ValueKey('members-add-node'),
-                onPressed: () => unawaited(
-                  showAddComputerSheet(context, controller: controller),
+            if (activeTab == RoomMembersTab.nodes) ...[
+              TunnSectionHeader(
+                label: const TunnSectionLabel('Nodes'),
+                action: _SectionAddButton(
+                  key: const ValueKey('members-add-node'),
+                  onPressed: () => unawaited(
+                    showAddComputerSheet(context, controller: controller),
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(height: TunnSpace.md),
-            if (nodes.isEmpty)
-              _EmptyMembersCard(
-                message: 'No computers in this room yet.',
-                actionLabel: 'Add a computer',
-                onAction: () => unawaited(
-                  showAddComputerSheet(context, controller: controller),
+              const SizedBox(height: TunnSpace.md),
+              if (nodes.isEmpty)
+                _EmptyMembersCard(
+                  message: 'No computers in this room yet.',
+                  actionLabel: 'Add a computer',
+                  onAction: () => unawaited(
+                    showAddComputerSheet(context, controller: controller),
+                  ),
+                )
+              else
+                for (final node in nodes) ...[
+                  _MemberNodeRow(
+                    node: node,
+                    onEdit: () => unawaited(_editNode(context, node)),
+                    onRevoke: () => unawaited(_revokeNode(context, node)),
+                  ),
+                  const SizedBox(height: TunnSpace.sm),
+                ],
+            ] else ...[
+              TunnSectionHeader(
+                label: const TunnSectionLabel('Devices'),
+                action: _SectionAddButton(
+                  key: const ValueKey('members-add-device'),
+                  onPressed: () => unawaited(
+                    showAddDeviceSheet(context, controller: controller),
+                  ),
                 ),
-              )
-            else
-              for (final node in nodes) ...[
-                _MemberNodeRow(
-                  node: node,
-                  onEdit: () => unawaited(_editNode(context, node)),
-                  onRename: () => unawaited(_renameNode(context, node)),
-                  onEditNote: () => unawaited(_editNodeNote(context, node)),
-                  onRevoke: () => unawaited(_revokeNode(context, node)),
+              ),
+              const SizedBox(height: TunnSpace.md),
+              for (final device in devices) ...[
+                _MemberDeviceRow(
+                  device: device,
+                  canRevoke: controller.canRevokeDevice,
+                  onEdit: () => unawaited(_editDevice(context, device)),
+                  onRevoke: () => unawaited(_revokeDevice(context, device)),
                 ),
                 const SizedBox(height: TunnSpace.sm),
               ],
-            const SizedBox(height: TunnSpace.xl),
-            TunnSectionHeader(
-              label: const TunnSectionLabel('Devices'),
-              action: _SectionAddButton(
-                key: const ValueKey('members-add-device'),
-                onPressed: () => unawaited(
-                  showAddDeviceSheet(context, controller: controller),
-                ),
-              ),
-            ),
-            const SizedBox(height: TunnSpace.md),
-            for (final device in devices) ...[
-              _MemberDeviceRow(
-                device: device,
-                canRevoke: controller.canRevokeDevice,
-                onRename: () => unawaited(_renameDevice(context, device)),
-                onRevoke: () => unawaited(_revokeDevice(context, device)),
-              ),
-              const SizedBox(height: TunnSpace.sm),
             ],
-            const SizedBox(height: TunnSpace.xl),
-            const TunnSectionLabel('Danger zone'),
-            const SizedBox(height: TunnSpace.md),
-            _CloseRoomCard(
-              roomId: _effectiveRoomId,
-              onCloseRoom: () => unawaited(_confirmCloseRoom(context)),
-            ),
           ],
         );
       },
@@ -159,44 +172,6 @@ class RoomMembersView extends StatelessWidget {
     }
   }
 
-  Future<void> _renameNode(BuildContext context, RoomNode node) async {
-    final nextName = await _promptTextDialog(
-      context,
-      title: 'Rename node',
-      label: 'Node name',
-      initialValue: node.name,
-      confirmLabel: 'Save',
-    );
-    if (nextName == null || !context.mounted) return;
-    final ok = await controller.renameNode(
-      oldName: node.name,
-      newName: nextName,
-    );
-    if (!context.mounted) return;
-    showTunnToast(
-      context,
-      ok ? 'Renamed to $nextName' : (controller.errorMessage ?? 'Rename failed'),
-    );
-  }
-
-  Future<void> _editNodeNote(BuildContext context, RoomNode node) async {
-    final nextNote = await _promptTextDialog(
-      context,
-      title: 'Edit note',
-      label: 'Note',
-      initialValue: node.note,
-      confirmLabel: 'Save',
-      allowEmpty: true,
-    );
-    if (nextNote == null || !context.mounted) return;
-    final ok = await controller.editNodeNote(name: node.name, note: nextNote);
-    if (!context.mounted) return;
-    showTunnToast(
-      context,
-      ok ? 'Updated note for ${node.name}' : (controller.errorMessage ?? 'Failed'),
-    );
-  }
-
   Future<void> _revokeNode(BuildContext context, RoomNode node) async {
     final confirmed = await _confirmDestructiveDialog(
       context,
@@ -215,10 +190,10 @@ class RoomMembersView extends StatelessWidget {
     );
   }
 
-  Future<void> _renameDevice(BuildContext context, RoomDevice device) async {
+  Future<void> _editDevice(BuildContext context, RoomDevice device) async {
     final nextName = await _promptTextDialog(
       context,
-      title: 'Rename device',
+      title: 'Edit device',
       label: 'Device name',
       initialValue: device.name,
       confirmLabel: 'Save',
@@ -251,26 +226,6 @@ class RoomMembersView extends StatelessWidget {
       context,
       ok ? 'Revoked ${device.name}' : (controller.errorMessage ?? 'Revoke failed'),
     );
-  }
-
-  Future<void> _confirmCloseRoom(BuildContext context) async {
-    final targetRoomId = _effectiveRoomId;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => _CloseRoomConfirmDialog(roomId: targetRoomId),
-    );
-    if (confirmed != true || !context.mounted) return;
-    final ok = await controller.closeRoom(confirmRoomId: targetRoomId);
-    if (!context.mounted) return;
-    if (ok) {
-      showTunnToast(context, 'Room $targetRoomId closed');
-      onRoomClosed?.call();
-    } else {
-      showTunnToast(
-        context,
-        controller.errorMessage ?? 'Could not close room',
-      );
-    }
   }
 }
 
@@ -336,21 +291,17 @@ class _EmptyMembersCard extends StatelessWidget {
   }
 }
 
-enum _NodeMenuAction { edit, rename, editNote, revoke }
+enum _NodeMenuAction { edit, revoke }
 
 class _MemberNodeRow extends StatelessWidget {
   const _MemberNodeRow({
     required this.node,
     required this.onEdit,
-    required this.onRename,
-    required this.onEditNote,
     required this.onRevoke,
   });
 
   final RoomNode node;
   final VoidCallback onEdit;
-  final VoidCallback onRename;
-  final VoidCallback onEditNote;
   final VoidCallback onRevoke;
 
   static const Color _online = Color(0xFF22C55E);
@@ -424,10 +375,6 @@ class _MemberNodeRow extends StatelessWidget {
             switch (action) {
               case _NodeMenuAction.edit:
                 onEdit();
-              case _NodeMenuAction.rename:
-                onRename();
-              case _NodeMenuAction.editNote:
-                onEditNote();
               case _NodeMenuAction.revoke:
                 onRevoke();
             }
@@ -438,15 +385,8 @@ class _MemberNodeRow extends StatelessWidget {
               value: _NodeMenuAction.edit,
               child: const Text('Edit'),
             ),
-            const PopupMenuItem<_NodeMenuAction>(
-              value: _NodeMenuAction.rename,
-              child: Text('Rename'),
-            ),
-            const PopupMenuItem<_NodeMenuAction>(
-              value: _NodeMenuAction.editNote,
-              child: Text('Edit note'),
-            ),
             PopupMenuItem<_NodeMenuAction>(
+              key: ValueKey('member-node-revoke:${node.name}'),
               value: _NodeMenuAction.revoke,
               child: Text('Revoke', style: TextStyle(color: scheme.error)),
             ),
@@ -566,19 +506,19 @@ class _EditNodeSheetState extends State<_EditNodeSheet> {
   }
 }
 
-enum _DeviceMenuAction { rename, revoke }
+enum _DeviceMenuAction { edit, revoke }
 
 class _MemberDeviceRow extends StatelessWidget {
   const _MemberDeviceRow({
     required this.device,
     required this.canRevoke,
-    required this.onRename,
+    required this.onEdit,
     required this.onRevoke,
   });
 
   final RoomDevice device;
   final bool canRevoke;
-  final VoidCallback onRename;
+  final VoidCallback onEdit;
   final VoidCallback onRevoke;
 
   @override
@@ -621,16 +561,17 @@ class _MemberDeviceRow extends StatelessWidget {
           ),
           onSelected: (action) {
             switch (action) {
-              case _DeviceMenuAction.rename:
-                onRename();
+              case _DeviceMenuAction.edit:
+                onEdit();
               case _DeviceMenuAction.revoke:
                 onRevoke();
             }
           },
           itemBuilder: (context) => [
-            const PopupMenuItem<_DeviceMenuAction>(
-              value: _DeviceMenuAction.rename,
-              child: Text('Rename'),
+            PopupMenuItem<_DeviceMenuAction>(
+              key: ValueKey('member-device-edit:${device.name}'),
+              value: _DeviceMenuAction.edit,
+              child: const Text('Edit'),
             ),
             PopupMenuItem<_DeviceMenuAction>(
               key: ValueKey('member-device-revoke:${device.name}'),
@@ -666,73 +607,6 @@ class _MemberDeviceRow extends StatelessWidget {
           ],
         ),
       ],
-    );
-  }
-}
-
-class _CloseRoomCard extends StatelessWidget {
-  const _CloseRoomCard({
-    required this.roomId,
-    required this.onCloseRoom,
-  });
-
-  final String roomId;
-  final VoidCallback onCloseRoom;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return Card(
-      key: const ValueKey('danger-zone-close-room'),
-      elevation: 0,
-      color: scheme.error.withValues(alpha: 0.08),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(TunnRadius.control),
-        side: BorderSide(color: scheme.error.withValues(alpha: 0.30)),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(TunnSpace.lg),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Icon(Icons.warning_amber_rounded, color: scheme.error),
-                const SizedBox(width: TunnSpace.sm),
-                Expanded(
-                  child: Text(
-                    'Close room',
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      color: scheme.error,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: TunnSpace.sm),
-            Text(
-              'Permanently delete $roomId and revoke all computers and '
-              'devices connected to it.',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: scheme.onSurfaceVariant,
-                height: 1.4,
-              ),
-            ),
-            const SizedBox(height: TunnSpace.md),
-            OutlinedButton(
-              key: const ValueKey('close-room-button'),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: scheme.error,
-                side: BorderSide(color: scheme.error.withValues(alpha: 0.45)),
-              ),
-              onPressed: onCloseRoom,
-              child: const Text('Close room'),
-            ),
-          ],
-        ),
-      ),
     );
   }
 }

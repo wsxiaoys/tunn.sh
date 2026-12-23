@@ -946,6 +946,80 @@ void main() {
         await tester.pumpAndSettle();
       },
     );
+
+    testWidgets(
+      'shows Network diagnostics row only when onOpenDiagnostics is provided and dismisses sheet before invoking it',
+      (tester) async {
+        var diagnosticsOpened = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => Column(
+                  children: [
+                    ElevatedButton(
+                      onPressed: () => unawaited(
+                        showNetworkSheet(
+                          context,
+                          state: const NetworkSheetStateData(
+                            nodes: _sampleNodes,
+                            selectedNodeName: null,
+                            status: BrowserExitStatus.off,
+                          ),
+                        ),
+                      ),
+                      child: const Text('Without diagnostics'),
+                    ),
+                    ElevatedButton(
+                      onPressed: () => unawaited(
+                        showNetworkSheet(
+                          context,
+                          state: const NetworkSheetStateData(
+                            nodes: _sampleNodes,
+                            selectedNodeName: null,
+                            status: BrowserExitStatus.off,
+                          ),
+                          callbacks: NetworkSheetCallbacks(
+                            onOpenDiagnostics: () => diagnosticsOpened += 1,
+                          ),
+                        ),
+                      ),
+                      child: const Text('With diagnostics'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Without diagnostics'));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('network-sheet-diagnostics')),
+          findsNothing,
+        );
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('With diagnostics'));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('network-sheet-diagnostics')),
+          findsOneWidget,
+        );
+        expect(find.text('Network diagnostics'), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(const ValueKey('network-sheet-diagnostics')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(diagnosticsOpened, 1);
+        expect(find.byKey(const ValueKey('browser-exit-sheet')), findsNothing);
+      },
+    );
   });
 }
 

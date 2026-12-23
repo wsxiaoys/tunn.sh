@@ -298,7 +298,7 @@ void main() {
 
   group('AppShell propagates TOFU relayHostKey', () {
     testWidgets(
-      'passes pinned relayHostKey to RoomWatch, TunnSocksProxy, and RoomInfoPage',
+      'passes pinned relayHostKey to RoomWatch, TunnSocksProxy, and NetworkDiagnosticsPage',
       (tester) async {
         final watchSource = FakeRoomWatchSource();
         final socksBackend = FakeSocksBackend();
@@ -345,14 +345,18 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
         await tester.pumpAndSettle();
 
-        // 2. Open Room info (tap room header card) and ping the node -> PingProbe receives pinned key.
-        await tester.tap(find.text('ab12'));
+        // 2. Open Network sheet -> Network diagnostics and ping the node -> PingProbe receives pinned key.
+        await tester.tap(find.byIcon(Icons.more_vert));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('room-menu-network')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('network-sheet-diagnostics')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('room-info-ping-gpu')));
         await tester.pumpAndSettle();
         expect(pingProbe.relayHostKeys, [pinnedRelayKey]);
 
-        // Pop Room info back to Room tab.
+        // Pop Network diagnostics back to Room tab.
         await tester.pageBack();
         await tester.pumpAndSettle();
 

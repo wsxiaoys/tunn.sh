@@ -292,7 +292,13 @@ void main() {
     await tester.pumpWidget(wrap(controller));
     await tester.pumpAndSettle();
 
-    expect(find.textContaining('No nodes yet'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('room-empty-nodes-card')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('ssh tunn.sh connect | sh'), findsOneWidget);
+    expect(find.byKey(const ValueKey('room-add-node-button')), findsNothing);
+    expect(find.byKey(const ValueKey('room-empty-add-computer')), findsNothing);
   });
 
   testWidgets(
@@ -584,25 +590,33 @@ void main() {
   );
 
   group('cross-node Agents section', () {
-    testWidgets('is hidden when there are no agents', (tester) async {
-      final controller = await readyController(const [
-        RoomNode(name: 'laptop', status: NodeStatus.online),
-      ]);
+    testWidgets(
+      'segmented tabs are always visible and Agents tab shows empty state when there are no agents',
+      (tester) async {
+        final controller = await readyController(const [
+          RoomNode(name: 'laptop', status: NodeStatus.online),
+        ]);
 
-      await tester.pumpWidget(wrap(controller));
-      await tester.pumpAndSettle();
+        await tester.pumpWidget(wrap(controller));
+        await tester.pumpAndSettle();
 
-      expect(
-        find.byWidgetPredicate(
-          (w) => w is TunnSectionLabel && w.label == 'Agents',
-        ),
-        findsNothing,
-      );
-      expect(find.text('AGENTS'), findsNothing);
-    });
+        expect(find.byKey(const ValueKey('room-section-tabs')), findsOneWidget);
+        expect(find.text('laptop'), findsOneWidget);
+
+        await tester.tap(find.text('Agents'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('room-empty-agents-card')),
+          findsOneWidget,
+        );
+        expect(find.text('No active agents'), findsOneWidget);
+        expect(find.text('laptop'), findsNothing);
+      },
+    );
 
     testWidgets(
-      'shows Nodes before Agents, includes idle agents, and orders flat list '
+      'switches between Nodes and Agents, includes idle agents, and orders flat list '
       'blocked -> error -> done -> working -> idle',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
@@ -655,14 +669,20 @@ void main() {
         await tester.pumpWidget(wrap(controller));
         await tester.pumpAndSettle();
 
-        // Section order: Header -> Nodes -> Agents.
+        // Header sits above the section tabs; Nodes tab is active by default.
         final headerY = tester
             .getTopLeft(find.byKey(const ValueKey('room-header')))
             .dy;
-        final nodesLabelY = tester.getTopLeft(find.text('NODES')).dy;
-        final agentsLabelY = tester.getTopLeft(find.text('AGENTS')).dy;
-        expect(headerY, lessThan(nodesLabelY));
-        expect(nodesLabelY, lessThan(agentsLabelY));
+        final tabsY = tester
+            .getTopLeft(find.byKey(const ValueKey('room-section-tabs')))
+            .dy;
+        expect(headerY, lessThan(tabsY));
+        expect(find.text('gpu'), findsOneWidget);
+        expect(find.text('laptop'), findsOneWidget);
+
+        // Switch to Agents tab.
+        await tester.tap(find.text('Agents'));
+        await tester.pumpAndSettle();
 
         // Idle agent is included.
         expect(find.text('shell'), findsOneWidget);
@@ -733,6 +753,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      await tester.tap(find.text('Agents'));
+      await tester.pumpAndSettle();
+
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-42')),
       );
@@ -780,6 +803,8 @@ void main() {
         ]);
 
         await tester.pumpWidget(wrap(controller));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Agents'));
         await tester.pumpAndSettle();
 
         final a9Y = tester
@@ -859,6 +884,10 @@ void main() {
 
         await tester.pumpWidget(wrap(controller));
         await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        await tester.tap(find.text('Agents'));
+        await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
         expect(find.byType(TunnStatusPill), findsNWidgets(2));
@@ -917,6 +946,8 @@ void main() {
         ]);
 
         await tester.pumpWidget(wrap(controller, clock: () => fixedNow));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Agents'));
         await tester.pumpAndSettle();
 
         final blkRow = find.byKey(
@@ -1057,6 +1088,8 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
+        await tester.tap(find.text('Agents'));
+        await tester.pumpAndSettle();
 
         final rowFinder = find.byKey(
           const ValueKey('room-agent-row:laptop:t-1'),
@@ -1151,6 +1184,8 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
+        await tester.tap(find.text('Agents'));
+        await tester.pumpAndSettle();
 
         await swipeLeftToClose(
           tester,
@@ -1163,7 +1198,10 @@ void main() {
           find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
           findsNothing,
         );
-        expect(find.text('AGENTS'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('room-empty-agents-card')),
+          findsOneWidget,
+        );
         expect(closedNode?.name, 'laptop');
         expect(closedAgent?.tab, 't-1');
 
@@ -1174,7 +1212,10 @@ void main() {
           find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
           findsNothing,
         );
-        expect(find.text('AGENTS'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('room-empty-agents-card')),
+          findsOneWidget,
+        );
       },
     );
 
@@ -1212,6 +1253,8 @@ void main() {
             },
           ),
         );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Agents'));
         await tester.pumpAndSettle();
 
         final rowFinder = find.byKey(
@@ -1276,6 +1319,8 @@ void main() {
             },
           ),
         );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Agents'));
         await tester.pumpAndSettle();
 
         final rowFinder = find.byKey(
@@ -1349,6 +1394,8 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
+        await tester.tap(find.text('Agents'));
+        await tester.pumpAndSettle();
 
         expect(
           tester.widget<Dismissible>(offlineDismissFinder).direction,
@@ -1413,6 +1460,8 @@ void main() {
             },
           ),
         );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Agents'));
         await tester.pumpAndSettle();
 
         final rowFinder = find.byKey(
@@ -1492,6 +1541,8 @@ void main() {
           wrap(controller, onCloseAgentTab: (_, _) async => true),
         );
         await tester.pumpAndSettle();
+        await tester.tap(find.text('Agents'));
+        await tester.pumpAndSettle();
 
         // Close t-1 optimistically via swipe-left.
         await swipeLeftToClose(
@@ -1564,6 +1615,8 @@ void main() {
         await tester.pumpWidget(
           wrap(controller, onCloseAgentTab: (_, _) => completer.future),
         );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Agents'));
         await tester.pumpAndSettle();
 
         await swipeLeftToClose(
@@ -1645,6 +1698,8 @@ void main() {
         await tester.pumpWidget(
           wrap(controller, onCloseAgentTab: (_, _) => firstCompleter.future),
         );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Agents'));
         await tester.pumpAndSettle();
 
         // Start closing t-1 (optimistically hidden, in-flight).

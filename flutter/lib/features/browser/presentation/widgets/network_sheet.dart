@@ -97,15 +97,18 @@ class NetworkSheetCallbacks {
     this.onToggleVpnMode,
     this.onVpnModeChanged,
     this.onToggleRewriteHostOrigin,
+    this.onOpenDiagnostics,
   });
 
   factory NetworkSheetCallbacks.fromWorkspace(
-    BrowserWorkspaceController workspace,
-  ) => NetworkSheetCallbacks(
+    BrowserWorkspaceController workspace, {
+    VoidCallback? onOpenDiagnostics,
+  }) => NetworkSheetCallbacks(
     onSelectExitNode: workspace.selectExitNode,
     onExitRouteChanged: workspace.setExitRoute,
     onToggleVpnMode: workspace.toggleVpnMode,
     onToggleRewriteHostOrigin: workspace.setRewriteHostForOrigin,
+    onOpenDiagnostics: onOpenDiagnostics,
   );
 
   /// Optional in-place exit selection handler. When provided, tapping an exit
@@ -116,6 +119,11 @@ class NetworkSheetCallbacks {
   final Future<String?> Function(bool enabled)? onToggleVpnMode;
   final ValueChanged<bool>? onVpnModeChanged;
   final void Function(String origin, bool enabled)? onToggleRewriteHostOrigin;
+
+  /// Optional callback to open the global Network diagnostics page. When
+  /// provided, [NetworkSheet] shows a `Network diagnostics` row that dismisses
+  /// the sheet and calls this callback.
+  final VoidCallback? onOpenDiagnostics;
 }
 
 /// Concise live summary of the current Exit / System VPN state for the Room
@@ -172,11 +180,15 @@ Future<BrowserExitSelection?> showNetworkSheet(
 Future<void> showWorkspaceNetworkSheet(
   BuildContext context, {
   required BrowserWorkspaceController workspace,
+  VoidCallback? onOpenDiagnostics,
 }) async {
   await showNetworkSheet(
     context,
     state: NetworkSheetStateData.fromWorkspace(workspace),
-    callbacks: NetworkSheetCallbacks.fromWorkspace(workspace),
+    callbacks: NetworkSheetCallbacks.fromWorkspace(
+      workspace,
+      onOpenDiagnostics: onOpenDiagnostics,
+    ),
     refreshListenable: workspace,
     readState: () => NetworkSheetStateData.fromWorkspace(workspace),
   );
@@ -532,6 +544,16 @@ class _NetworkSheetState extends State<NetworkSheet> {
               onSelectMode: _selectRouteMode,
               onCodeChanged: _handleCodeChanged,
             ),
+          if (widget.callbacks.onOpenDiagnostics != null) ...[
+            const BrowserSheetDivider(),
+            _NetworkDiagnosticsRow(
+              onTap: () {
+                final onOpenDiagnostics = widget.callbacks.onOpenDiagnostics;
+                Navigator.of(context).pop();
+                onOpenDiagnostics?.call();
+              },
+            ),
+          ],
         ],
       ),
       _NetworkSheetView.exitNode => _ExitNodeSubView(
