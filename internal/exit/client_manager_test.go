@@ -1395,10 +1395,11 @@ func (f *fakeStatsExitSession) setStats(st SessionStats) {
 }
 
 func (f *fakeStatsExitSession) Stats() (SessionStats, bool) {
-	f.statsCalls.Add(1)
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.stats, f.hasStats
+	st, hasStats := f.stats, f.hasStats
+	f.mu.Unlock()
+	f.statsCalls.Add(1)
+	return st, hasStats
 }
 
 func (f *fakeStatsExitSession) Closed() <-chan struct{} {
@@ -1498,7 +1499,7 @@ func TestClientDirectWANSoftLossTriggersPeerRelayProbe(t *testing.T) {
 		t.Fatalf("Select: %v", err)
 	}
 	eventually(t, 2*time.Second, "initial stats anchor", func() bool {
-		return directSess.statsCalls.Load() >= 1
+		return directSess.statsCalls.Load() >= 2
 	})
 
 	// Inject 5% packet loss (5 lost out of 100 sent) while RTT remains 80ms.
@@ -1840,7 +1841,7 @@ func TestClientPeerRelayPersistentDegradationRespectsBackoff(t *testing.T) {
 		t.Fatalf("Select: %v", err)
 	}
 	eventually(t, 2*time.Second, "initial stats anchor", func() bool {
-		return relay1.statsCalls.Load() >= 1
+		return relay1.statsCalls.Load() >= 2
 	})
 
 	// Feed continuous severe-loss windows (50% loss every 10ms) for ~100ms.
@@ -1941,7 +1942,7 @@ func TestClientPeerRelaySilentBlackholeFailsOverToHealthyAMP(t *testing.T) {
 		t.Fatalf("Select: %v", err)
 	}
 	eventually(t, 2*time.Second, "initial stats anchor", func() bool {
-		return relay1.statsCalls.Load() >= 1
+		return relay1.statsCalls.Load() >= 2
 	})
 
 	// Feed 2 consecutive silent-blackhole windows (PacketsSent +10, PacketsReceived frozen, PacketsLost 0).
