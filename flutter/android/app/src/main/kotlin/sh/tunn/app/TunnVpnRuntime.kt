@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.content.ContextCompat
 import java.util.concurrent.CopyOnWriteArraySet
@@ -97,10 +98,10 @@ internal object TunnVpnRuntime {
             return
         }
         runOnWorker {
-            val parsed = TunnVpnJson.parseStatus(nativeApi.status(tunId))
+            val parsed = runCatching { TunnVpnJson.parseStatus(nativeApi.status(tunId)) }.getOrNull()
             var serviceToNotify: TunnVpnService? = null
             val snap = synchronized(lock) {
-                if (activeTunId == tunId && parsed.ok) {
+                if (activeTunId == tunId && parsed != null && parsed.ok) {
                     val prevExitNode = exitNode
                     exitNode = parsed.node
                     exitStatus = parsed.status
@@ -164,25 +165,49 @@ internal object TunnVpnRuntime {
                 ContextCompat.startForegroundService(context.applicationContext, intent)
             }
         } catch (e: Exception) {
-            val failedPending: PendingStart?
-            val shouldEmit: Boolean
+            var failedPending: PendingStart? = null
+            var failedSnap: TunnVpnSnapshot? = null
+            var oldTunId: String? = null
+            var oldService: TunnVpnService? = null
             synchronized(lock) {
                 if (generation == startGen && pendingStart?.generation == startGen) {
                     failedPending = pendingStart
                     pendingStart = null
+                    oldTunId = activeTunId
+                    activeTunId = null
+                    oldService = activeService
+                    activeService = null
                     status = TunnVpnStatus.DISCONNECTED
                     exitNode = null
                     exitStatus = ""
                     lastError = e.message ?: "Failed to start VPN service."
-                    shouldEmit = true
-                } else {
-                    failedPending = null
-                    shouldEmit = false
+                    failedSnap = TunnVpnSnapshot(
+                        status = status,
+                        profileInstalled = true,
+                        exitNode = null,
+                        exitStatus = "",
+                        routePolicy = routePolicy,
+                        lastError = lastError,
+                    )
                 }
             }
-            if (shouldEmit) {
-                emitSnapshot(profileInstalled = true)
+            oldTunId?.let { tunIdToStop ->
+                runOnWorker {
+                    runCatching { nativeApi.stop(tunIdToStop) }
+                    if (isCurrentGeneration(startGen)) {
+                        runCatching { nativeApi.clearStatusCallback() }
+                        runCatching { nativeApi.clearProtect() }
+                    }
+                }
             }
+            oldService?.let { svc ->
+                postMain {
+                    if (isCurrentGeneration(startGen)) {
+                        svc.stopForegroundAndSelf()
+                    }
+                }
+            }
+            failedSnap?.let { emitSnapshot(it) }
             failedPending?.let { p -> postMain { p.callback(Result.failure(e)) } }
         }
     }
@@ -229,7 +254,11 @@ internal object TunnVpnRuntime {
             return
         }
         runOnWorker {
-            val parsed = TunnVpnJson.parseOk(nativeApi.updateNodes(tunId, nodesJSON))
+            val raw = runCatching { nativeApi.updateNodes(tunId, nodesJSON) }.getOrElse { err ->
+                postMain { callback(Result.failure(err)) }
+                return@runOnWorker
+            }
+            val parsed = TunnVpnJson.parseOk(raw)
             if (!parsed.ok) {
                 postMain {
                     callback(Result.failure(IllegalStateException(parsed.error ?: "Failed to update tunnel nodes.")))
@@ -251,7 +280,11 @@ internal object TunnVpnRuntime {
             return
         }
         runOnWorker {
-            val parsed = TunnVpnJson.parseSetExit(nativeApi.setExit(tunId, nodeName))
+            val raw = runCatching { nativeApi.setExit(tunId, nodeName) }.getOrElse { err ->
+                postMain { callback(Result.failure(err)) }
+                return@runOnWorker
+            }
+            val parsed = TunnVpnJson.parseSetExit(raw)
             if (!parsed.ok) {
                 postMain {
                     callback(Result.failure(IllegalStateException(parsed.error ?: "Failed to switch exit node.")))
@@ -300,7 +333,11 @@ internal object TunnVpnRuntime {
             return
         }
         runOnWorker {
-            val parsed = TunnVpnJson.parseOk(nativeApi.setRoutePolicy(tunId, policy))
+            val raw = runCatching { nativeApi.setRoutePolicy(tunId, policy) }.getOrElse { err ->
+                postMain { callback(Result.failure(err)) }
+                return@runOnWorker
+            }
+            val parsed = TunnVpnJson.parseOk(raw)
             if (!parsed.ok) {
                 postMain {
                     callback(Result.failure(IllegalStateException(parsed.error ?: "Failed to update route policy.")))
@@ -323,7 +360,11 @@ internal object TunnVpnRuntime {
             return
         }
         runOnWorker {
-            val parsed = TunnVpnJson.parseOk(nativeApi.setRewriteHosts(tunId, originsJSON))
+            val raw = runCatching { nativeApi.setRewriteHosts(tunId, originsJSON) }.getOrElse { err ->
+                postMain { callback(Result.failure(err)) }
+                return@runOnWorker
+            }
+            val parsed = TunnVpnJson.parseOk(raw)
             if (!parsed.ok) {
                 postMain {
                     callback(Result.failure(IllegalStateException(parsed.error ?: "Failed to update rewrite hosts.")))
@@ -379,50 +420,64 @@ internal object TunnVpnRuntime {
                 return@runOnWorker
             }
 
-            if (!nativeApi.registerProtect(service)) {
-                failPendingStart(service, pending, "Failed to register Android VPN protect callback.")
-                return@runOnWorker
-            }
-            nativeApi.registerStatusCallback { tunId, node, exitStatus ->
-                onTunStatusChanged(tunId, node, exitStatus)
-            }
-
-            val pfd = try {
-                service.establishTun()
-            } catch (e: Exception) {
-                Log.e(TAG, "VpnService.Builder.establish() threw", e)
-                null
-            }
-            if (pfd == null) {
-                if (isCurrentGeneration(pending.generation)) {
-                    nativeApi.clearStatusCallback()
-                    nativeApi.clearProtect()
-                }
-                failPendingStart(service, pending, "Could not establish Android VPN interface.")
-                return@runOnWorker
-            }
-
-            // Ownership of detached fd transfers unconditionally to tunn_tun_start;
-            // Go closes it on both error and stop — NEVER close it here.
-            val fd = pfd.detachFd()
             val params = pending.params
-            val rawResult = nativeApi.start(
-                fd = fd,
-                mtu = TunnVpnService.VPN_MTU,
-                relay = params.relay,
-                user = params.user,
-                keyPEM = params.keyPEM,
-                hostKeyLine = params.hostKeyLine,
-                nodesJSON = params.nodesJSON,
-                exitNode = params.exitNode,
-                routePolicy = params.routePolicy,
-                upstreamDNS = params.upstreamDNS,
-            )
-            val parsed = TunnVpnJson.parseStart(rawResult)
+            var pfdToClose: ParcelFileDescriptor? = null
+            val parsed: TunnVpnNativeResult = try {
+                if (!nativeApi.registerProtect(service)) {
+                    failPendingStart(service, pending, "Failed to register Android VPN protect callback.")
+                    return@runOnWorker
+                }
+                nativeApi.registerStatusCallback { tunId, node, exitStatus ->
+                    onTunStatusChanged(tunId, node, exitStatus)
+                }
+
+                val pfd = try {
+                    service.establishTun()
+                } catch (e: Exception) {
+                    Log.e(TAG, "VpnService.Builder.establish() threw", e)
+                    null
+                }
+                if (pfd == null) {
+                    if (isCurrentGeneration(pending.generation)) {
+                        runCatching { nativeApi.clearStatusCallback() }
+                        runCatching { nativeApi.clearProtect() }
+                    }
+                    failPendingStart(service, pending, "Could not establish Android VPN interface.")
+                    return@runOnWorker
+                }
+                pfdToClose = pfd
+
+                // Ownership of detached fd transfers unconditionally to tunn_tun_start;
+                // Go closes it on both error and stop — NEVER close it here.
+                val fd = pfd.detachFd()
+                pfdToClose = null
+                val rawResult = nativeApi.start(
+                    fd = fd,
+                    mtu = TunnVpnService.VPN_MTU,
+                    relay = params.relay,
+                    user = params.user,
+                    keyPEM = params.keyPEM,
+                    hostKeyLine = params.hostKeyLine,
+                    nodesJSON = params.nodesJSON,
+                    exitNode = params.exitNode,
+                    routePolicy = params.routePolicy,
+                    upstreamDNS = params.upstreamDNS,
+                )
+                TunnVpnJson.parseStart(rawResult)
+            } catch (t: Throwable) {
+                Log.e(TAG, "Unexpected error while starting Android VPN", t)
+                pfdToClose?.let { runCatching { it.close() } }
+                if (isCurrentGeneration(pending.generation)) {
+                    runCatching { nativeApi.clearStatusCallback() }
+                    runCatching { nativeApi.clearProtect() }
+                }
+                failPendingStart(service, pending, t.message ?: "System VPN failed to start.")
+                return@runOnWorker
+            }
             if (!parsed.ok || parsed.id.isNullOrEmpty()) {
                 if (isCurrentGeneration(pending.generation)) {
-                    nativeApi.clearStatusCallback()
-                    nativeApi.clearProtect()
+                    runCatching { nativeApi.clearStatusCallback() }
+                    runCatching { nativeApi.clearProtect() }
                 }
                 failPendingStart(service, pending, parsed.error ?: "System VPN failed to start.")
                 return@runOnWorker
