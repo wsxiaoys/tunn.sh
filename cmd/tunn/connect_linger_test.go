@@ -21,9 +21,7 @@ func TestConnectStartupDescription(t *testing.T) {
 		chooseSetup = origChooseSetup
 	})
 
-	t.Setenv("TUNN_DATA", t.TempDir())
-	t.Setenv("TUNN_STATE", t.TempDir())
-	t.Setenv("TUNN_CACHE", t.TempDir())
+	statusEnv(t)
 
 	chooseShell = func(string) (string, bool, error) {
 		return "", true, nil
