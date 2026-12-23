@@ -5,12 +5,15 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -312,103 +315,130 @@ func newPunchCountTransport(resp link.PunchResp, relay func() (duplex, error)) *
 // no second PunchReq from the background upgrade.
 func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 	t.Parallel()
-	w := natlab.New(22)
-	key := testHostKey(t)
-	callerEP := w.Add("caller", natlab.Cone)
-	nodeEP := w.Add("node", natlab.Public)
-	defer callerEP.Close()
-	defer nodeEP.Close()
-	// 5ms one-way latency (10ms RTT): slow enough that the synchronous 0ms
-	// in-process relay wins the initial race, while leaving wide headroom under
-	// DirectRTTMargin (50ms) so the carryover swap onto direct-wan is admitted
-	// even under -race and cross-package load. Matches the sibling
-	// TestRelayFirstIPv6Carryover / TestNatlabRelayFirstCarryoverOverConeNAT.
-	callerEP.SetImpairment(natlab.Impairment{Latency: 5 * time.Millisecond})
-	nodeEP.SetImpairment(natlab.Impairment{Latency: 5 * time.Millisecond})
-	primary, secondary := natStunServers(w)
+	synctest.Test(t, func(t *testing.T) {
+		w := natlab.New(22)
+		key := testHostKey(t)
+		callerEP := w.Add("caller", natlab.Cone)
+		nodeEP := w.Add("node", natlab.Public)
+		defer callerEP.Close()
+		defer nodeEP.Close()
+		// 5ms one-way latency (10ms RTT): slow enough that the synchronous 0ms
+		// in-process relay wins the initial race, while leaving wide headroom under
+		// DirectRTTMargin (50ms) so the carryover swap onto direct-wan is admitted
+		// even under -race and cross-package load. Matches the sibling
+		// TestRelayFirstIPv6Carryover / TestNatlabRelayFirstCarryoverOverConeNAT.
+		callerEP.SetImpairment(natlab.Impairment{Latency: 5 * time.Millisecond})
+		nodeEP.SetImpairment(natlab.Impairment{Latency: 5 * time.Millisecond})
+		primary, secondary := natStunServers(w)
 
-	mgr := resume.NewManager(resume.ServerDefaults())
-	defer mgr.Close()
-	echoAndOwn(mgr, "")
-	_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(softClose{c}) })
+		mgr := resume.NewManager(resume.ServerDefaults())
+		defer mgr.Close()
+		echoAndOwn(mgr, "")
+		_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(softClose{c}) })
 
-	tr := newPunchCountTransport(
-		link.PunchResp{
-			OK: true, HostKey: authKeyLine(t, key), Resume: true,
-			Candidates: []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
-		},
-		func() (duplex, error) {
-			c, srv := net.Pipe()
-			go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
-			return relayDuplex{c}, nil
-		},
-	)
+		tr := newPunchCountTransport(
+			link.PunchResp{
+				OK: true, HostKey: authKeyLine(t, key), Resume: true,
+				Candidates: []link.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+			},
+			func() (duplex, error) {
+				c, srv := net.Pipe()
+				go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 20 * time.Millisecond}}) }()
+				return relayDuplex{c}, nil
+			},
+		)
 
-	routes := make(chan link.Route, 8)
-	pr, pw := io.Pipe()
-	out := &bufWriter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- runDialSplice(ctx, Config{
-			Relay: "relay", Target: "gpu.tunn", Port: "22",
-			StunPrimary: primary, StunSecondary: secondary,
-			Log:       io.Discard,
-			HeadStart: 20 * time.Millisecond, WanWindow: 3 * time.Second,
-			UpgradeDelay:       60 * time.Second,
-			CarryoverTimeout:   5 * time.Second,
-			CarryoverSwapDelay: -1,
-			OnRoute:            func(rt link.Route) { routes <- rt },
-			RelayTransport:     tr,
-			newSocket:          func() (net.PacketConn, error) { return callerEP, nil },
-		}, pr, out)
-	}()
+		var (
+			mu         sync.Mutex
+			routeKinds []string
+			logBuf     bufWriter
+		)
+		routes := make(chan link.Route, 8)
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		out := &bufWriter{}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- runDialSplice(ctx, Config{
+				Relay: "relay", Target: "gpu.tunn", Port: "22",
+				StunPrimary: primary, StunSecondary: secondary,
+				Debug:              true,
+				Log:                &logBuf,
+				HeadStart:          20 * time.Millisecond,
+				WanWindow:          3 * time.Second,
+				UpgradeDelay:       60 * time.Second,
+				CarryoverTimeout:   5 * time.Second,
+				CarryoverSwapDelay: -1,
+				OnRoute: func(rt link.Route) {
+					mu.Lock()
+					routeKinds = append(routeKinds, rt.Kind)
+					mu.Unlock()
+					routes <- rt
+				},
+				RelayTransport: tr,
+				newSocket:      func() (net.PacketConn, error) { return callerEP, nil },
+			}, pr, out)
+		}()
 
-	if _, err := pw.Write([]byte("hi\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("hi\n"), 10*time.Second) {
-		t.Fatalf("no echo on the initial relay path; got %q", out.String())
-	}
-	// The session must have started on the relay so the carryover has a target.
-	select {
-	case rt := <-routes:
-		if rt.Kind != "relay" {
-			t.Fatalf("initial route = %q, want relay", rt.Kind)
+		dumpCarryoverDiag := func(reason string) string {
+			mu.Lock()
+			seen := append([]string(nil), routeKinds...)
+			mu.Unlock()
+			return fmt.Sprintf("%s; punches=%d; routes seen=%v\ndebug log:\n%s",
+				reason, tr.punches.Load(), seen, logBuf.String())
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no initial route was reported")
-	}
-	deadline := time.After(10 * time.Second)
-	var upgraded bool
-	for !upgraded {
+
+		if _, err := pw.Write([]byte("hi\n")); err != nil {
+			t.Fatal(err)
+		}
+		if !out.waitFor(len("hi\n"), 10*time.Second) {
+			t.Fatal(dumpCarryoverDiag(fmt.Sprintf("no echo on the initial relay path; got %q", out.String())))
+		}
+		// The session must have started on the relay so the carryover has a target.
 		select {
 		case rt := <-routes:
-			if rt.Kind == "direct" || rt.Kind == "direct-wan" {
-				upgraded = true
+			if rt.Kind != "relay" {
+				t.Fatal(dumpCarryoverDiag(fmt.Sprintf("initial route = %q, want relay", rt.Kind)))
 			}
-		case <-deadline:
-			t.Fatalf("no carryover upgrade; got %q", out.String())
+		case err := <-done:
+			t.Fatal(dumpCarryoverDiag(fmt.Sprintf("runDialSplice exited before initial route: %v", err)))
+		case <-time.After(5 * time.Second):
+			t.Fatal(dumpCarryoverDiag("no initial route was reported"))
 		}
-	}
-	if _, err := pw.Write([]byte("bye\n")); err != nil {
-		t.Fatal(err)
-	}
-	if !out.waitFor(len("hi\nbye\n"), 10*time.Second) {
-		t.Fatalf("no echo after the carryover upgrade; got %q", out.String())
-	}
-	if got := out.String(); got != "hi\nbye\n" {
-		t.Fatalf("echo = %q, want %q", got, "hi\nbye\n")
-	}
-	if n := tr.punches.Load(); n != 1 {
-		t.Errorf("punch signaling ran %d time(s); the carryover must reuse the in-flight attempt (1 punch)", n)
-	}
-	if n := mgr.SessionCount(); n != 1 {
-		t.Errorf("node holds %d sessions, want 1", n)
-	}
-	cancel()
-	<-done
+		deadline := time.After(10 * time.Second)
+		var upgraded bool
+		for !upgraded {
+			select {
+			case rt := <-routes:
+				if rt.Kind == "direct" || rt.Kind == "direct-wan" {
+					upgraded = true
+				}
+			case err := <-done:
+				t.Fatal(dumpCarryoverDiag(fmt.Sprintf("runDialSplice exited before carryover upgrade: %v", err)))
+			case <-deadline:
+				t.Fatal(dumpCarryoverDiag(fmt.Sprintf("no carryover upgrade; got %q", out.String())))
+			}
+		}
+		if _, err := pw.Write([]byte("bye\n")); err != nil {
+			t.Fatal(err)
+		}
+		if !out.waitFor(len("hi\nbye\n"), 10*time.Second) {
+			t.Fatal(dumpCarryoverDiag(fmt.Sprintf("no echo after the carryover upgrade; got %q", out.String())))
+		}
+		if got := out.String(); got != "hi\nbye\n" {
+			t.Fatal(dumpCarryoverDiag(fmt.Sprintf("echo = %q, want %q", got, "hi\nbye\n")))
+		}
+		if n := tr.punches.Load(); n != 1 {
+			t.Error(dumpCarryoverDiag(fmt.Sprintf("punch signaling ran %d time(s); the carryover must reuse the in-flight attempt (1 punch)", n)))
+		}
+		if n := mgr.SessionCount(); n != 1 {
+			t.Error(dumpCarryoverDiag(fmt.Sprintf("node holds %d sessions, want 1", n)))
+		}
+		cancel()
+		<-done
+	})
 }
 
 // TestRelayFirstRaceCancelAbortsDetachedRelay verifies that cancelling ctx
