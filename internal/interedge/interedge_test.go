@@ -486,3 +486,23 @@ func TestListenerCloseSessionsDropsPeers(t *testing.T) {
 	l.CloseSessions()
 	waitFor(t, "peer session closed after CloseSessions", func() bool { return s.IsClosed() })
 }
+
+func TestPoolRejectsSessionAfterClose(t *testing.T) {
+	t.Parallel()
+	l := listen(t, "b")
+	p := NewPool("a")
+	addr := l.Addr().String()
+
+	s1, err := p.Session(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	if !s1.IsClosed() {
+		t.Fatal("s1 still open after Pool.Close")
+	}
+	if s2, err := p.Session(addr); err == nil {
+		_ = s2.Close()
+		t.Fatal("Pool.Session succeeded after Pool.Close; want error")
+	}
+}

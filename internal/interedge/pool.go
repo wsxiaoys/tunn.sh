@@ -44,8 +44,9 @@ type Session struct {
 type Pool struct {
 	edgeID string
 
-	mu    sync.Mutex
-	peers map[string]*peer
+	mu     sync.Mutex
+	closed bool
+	peers  map[string]*peer
 }
 
 // peer is the pool's state for one address. Its mutex serializes dials, so
@@ -70,6 +71,10 @@ func (p *Pool) Session(addr string) (*Session, error) {
 	p.prune(time.Now())
 
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, net.ErrClosed
+	}
 	pr := p.peers[addr]
 	if pr == nil {
 		pr = &peer{}
@@ -98,6 +103,13 @@ func (p *Pool) Session(addr string) (*Session, error) {
 		// dead address (an edge redeployed elsewhere) leaks forever.
 		pr.lastUsed = time.Now()
 		return nil, err
+	}
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		_ = s.Close()
+		return nil, net.ErrClosed
 	}
 	pr.failures, pr.retryAt, pr.lastErr = 0, time.Time{}, nil
 	pr.sess, pr.lastUsed = s, time.Now()
@@ -164,9 +176,11 @@ func (p *Pool) dial(addr string) (*Session, error) {
 	return &Session{Session: sess, Edge: h.Edge}, nil
 }
 
-// Close ends every pooled session.
+// Close ends every pooled session and prevents subsequent Session calls from
+// dialing new ones.
 func (p *Pool) Close() {
 	p.mu.Lock()
+	p.closed = true
 	peers := make([]*peer, 0, len(p.peers))
 	for _, pr := range p.peers {
 		peers = append(peers, pr)

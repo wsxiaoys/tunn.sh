@@ -19,11 +19,13 @@ type Listener struct {
 	edgeID string
 	handle Handler
 
-	mu       sync.Mutex
-	closed   bool
-	sessions map[*yamux.Session]bool // the live peer sessions; Close leaves them up
-	accepted int                     // sessions that completed the hello
-	streams  int                     // streams peers opened
+	mu             sync.Mutex
+	closed         bool
+	sessionsClosed bool
+	handshaking    map[net.Conn]bool
+	sessions       map[*yamux.Session]bool // the live peer sessions; Close leaves them up
+	accepted       int                     // sessions that completed the hello
+	streams        int                     // streams peers opened
 }
 
 // Handler serves one splice stream opened by the edge called peer. It owns
@@ -41,7 +43,13 @@ func Listen(addr, edgeID string, handle Handler) (*Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &Listener{ln: ln, edgeID: edgeID, handle: handle, sessions: map[*yamux.Session]bool{}}
+	l := &Listener{
+		ln:          ln,
+		edgeID:      edgeID,
+		handle:      handle,
+		handshaking: map[net.Conn]bool{},
+		sessions:    map[*yamux.Session]bool{},
+	}
 	go l.acceptLoop()
 	return l, nil
 }
@@ -90,11 +98,19 @@ func (l *Listener) Close() error {
 func (l *Listener) CloseSessions() {
 	l.mu.Lock()
 	l.closed = true
+	l.sessionsClosed = true
+	conns := make([]net.Conn, 0, len(l.handshaking))
+	for c := range l.handshaking {
+		conns = append(conns, c)
+	}
 	sessions := make([]*yamux.Session, 0, len(l.sessions))
 	for s := range l.sessions {
 		sessions = append(sessions, s)
 	}
 	l.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
 	for _, s := range sessions {
 		_ = s.Close()
 	}
@@ -128,35 +144,48 @@ func (l *Listener) serveConn(c net.Conn) {
 		_ = c.Close()
 		return
 	}
-	_ = c.SetDeadline(time.Time{})
-	sess, err := yamux.Server(bufConn{Conn: c, r: r}, yamuxConfig())
-	if err != nil {
+	// Decide admission under l.mu and write the hello reply BEFORE starting
+	// yamux.Server (and while helloTimeout is still active), so CloseSessions
+	// or yamux keepalive can never interleave binary yamux frames with the JSON
+	// hello line on the wire, while preserving the Close() guarantee that a
+	// peer dial whose hello was answered is kept open during Drain().
+	l.mu.Lock()
+	if l.closed || l.sessionsClosed {
+		l.mu.Unlock()
 		_ = c.Close()
 		return
 	}
-	// Register under l.mu, and answer the hello only after: the dialer's
-	// dial returns once it reads the answer, so a session it holds is one
-	// Close has already let through. A dial racing Close is refused here,
-	// with no answer, so the dialer errors out instead of being handed a
-	// session that Close then tears down.
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		_ = sess.Close()
-		return
-	}
-	l.sessions[sess] = true
+	l.handshaking[c] = true
 	l.accepted++
 	l.mu.Unlock()
 	if err := writeHello(c, hello{Version: Version, Edge: l.edgeID}); err != nil {
 		slog.Warn("inter-edge hello reply failed", "addr", c.RemoteAddr().String(), "peer", peer.Edge, "err", err)
 		l.mu.Lock()
-		delete(l.sessions, sess)
+		delete(l.handshaking, c)
 		l.accepted--
+		l.mu.Unlock()
+		_ = c.Close()
+		return
+	}
+	_ = c.SetDeadline(time.Time{})
+	sess, err := yamux.Server(bufConn{Conn: c, r: r}, yamuxConfig())
+	if err != nil {
+		l.mu.Lock()
+		delete(l.handshaking, c)
+		l.accepted--
+		l.mu.Unlock()
+		_ = c.Close()
+		return
+	}
+	l.mu.Lock()
+	delete(l.handshaking, c)
+	if l.sessionsClosed {
 		l.mu.Unlock()
 		_ = sess.Close()
 		return
 	}
+	l.sessions[sess] = true
+	l.mu.Unlock()
 	slog.Info("inter-edge peer connected", "peer", peer.Edge, "addr", c.RemoteAddr().String())
 	defer func() {
 		l.mu.Lock()
