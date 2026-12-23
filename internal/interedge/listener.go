@@ -83,6 +83,23 @@ func (l *Listener) Close() error {
 	return l.ln.Close()
 }
 
+// CloseSessions closes every established peer yamux session currently tracked
+// by the listener (without reopening acceptance). Called by Server.closeAll
+// after draining or on shutdown so peer edges' pools drop the dead edge and
+// reconnect cleanly after a restart.
+func (l *Listener) CloseSessions() {
+	l.mu.Lock()
+	l.closed = true
+	sessions := make([]*yamux.Session, 0, len(l.sessions))
+	for s := range l.sessions {
+		sessions = append(sessions, s)
+	}
+	l.mu.Unlock()
+	for _, s := range sessions {
+		_ = s.Close()
+	}
+}
+
 func (l *Listener) acceptLoop() {
 	for {
 		c, err := l.ln.Accept()
