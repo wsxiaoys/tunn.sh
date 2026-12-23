@@ -71,6 +71,8 @@ class QaEnv {
     required this.netProfile,
     required this.faultCtrlUrl,
     required this.outDir,
+    this.relayHostKey = '',
+    this.nodeHostKey = '',
   });
 
   final String proxyHost;
@@ -81,6 +83,8 @@ class QaEnv {
   final String netProfile;
   final String faultCtrlUrl;
   final String outDir;
+  final String relayHostKey;
+  final String nodeHostKey;
 
   /// Expected RTT for deadline math (`3s + 4*RTT`).
   Duration get expectedRtt =>
@@ -106,6 +110,8 @@ class QaEnv {
       netProfile: raw['net_profile'] as String,
       faultCtrlUrl: (raw['fault_ctrl_url'] as String?) ?? '',
       outDir: raw['out_dir'] as String,
+      relayHostKey: (raw['relay_host_key'] as String?) ?? '',
+      nodeHostKey: (raw['node_host_key'] as String?) ?? '',
     );
   }
 }
@@ -459,10 +465,22 @@ class QaSessionHarness {
     QaEnv env, {
     required String scenario,
     String? nodeName,
+    String? nodeHostKey,
     int maxAutoReconnectAttempts = 0,
     Duration statePollInterval = const Duration(milliseconds: 500),
   }) async {
     final targetNodeName = nodeName ?? env.nodeName;
+    var resolvedNodeHostKey = nodeHostKey?.trim() ?? '';
+    if (resolvedNodeHostKey.isEmpty && targetNodeName == env.nodeName) {
+      resolvedNodeHostKey = env.nodeHostKey.trim();
+    }
+    if (resolvedNodeHostKey.isEmpty && env.faultCtrlUrl.isNotEmpty) {
+      final hostKeys = await qaGetFaultJson(
+        env.faultCtrlUrl,
+        '/nodes/host_keys',
+      );
+      resolvedNodeHostKey = (hostKeys[targetNodeName] as String?)?.trim() ?? '';
+    }
     final log = QaEventLogger(env.outDir);
 
     // Ensure libtunn.so is loaded via TUNN_DIAL_LIB.
@@ -479,7 +497,11 @@ class QaSessionHarness {
       publicKeyOpenSsh: 'qa-caller',
       fingerprintSha256: '',
     );
-    final relay = RelayConfig(host: env.proxyHost, port: env.proxyPort);
+    final relay = RelayConfig(
+      host: env.proxyHost,
+      port: env.proxyPort,
+      hostKey: env.relayHostKey,
+    );
 
     final roomController = RoomController(
       QaRoomRepository(identity, relay),
@@ -487,7 +509,11 @@ class QaSessionHarness {
     );
     await roomController.init();
     final nodeHost = roomController.hostFor(
-      RoomNode(name: targetNodeName, status: NodeStatus.online),
+      RoomNode(
+        name: targetNodeName,
+        status: NodeStatus.online,
+        hostKey: resolvedNodeHostKey,
+      ),
     );
 
     RoomTarget? resolve(String id) {

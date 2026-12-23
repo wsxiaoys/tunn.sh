@@ -162,7 +162,7 @@ func (r *relayServer) Restart(roomID, nodeName string, waitTimeout time.Duration
 	r.mu.Unlock()
 
 	if roomID != "" && nodeName != "" {
-		if err := waitNodeOnline(newSrv, roomID, nodeName, waitTimeout); err != nil {
+		if _, err := waitNodeOnline(newSrv, roomID, nodeName, waitTimeout); err != nil {
 			return err
 		}
 	}
@@ -197,6 +197,7 @@ type managedNode struct {
 	done     chan error
 	stopped  bool
 	exitDesc string
+	hostKey  string
 }
 
 type managedNodeConfig struct {
@@ -382,9 +383,11 @@ func (m *managedNode) startLocked() error {
 	m.stopped = false
 	m.exitDesc = ""
 
-	if err := waitNodeOnline(m.relay.Current(), m.roomID, m.name, 20*time.Second); err != nil {
+	hostKey, err := waitNodeOnline(m.relay.Current(), m.roomID, m.name, 20*time.Second)
+	if err != nil {
 		return err
 	}
+	m.hostKey = hostKey
 	if m.udpProxy != nil {
 		directPort, err := waitNodeDirectPort(filepath.Join(m.nodeState, "daemon.json"), 5*time.Second)
 		if err != nil {
@@ -485,6 +488,12 @@ func (m *managedNode) ExitDesc() string {
 	return m.exitDesc
 }
 
+func (m *managedNode) HostKey() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hostKey
+}
+
 // auxController manages on-demand auxiliary nodes (WAN srflx node, peer-relay
 // helper node) and primary-node restart/fault control endpoints mounted onto
 // the primary NetFaultProxy's HTTP control server.
@@ -547,6 +556,7 @@ func (a *auxController) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/node/profile", a.handleNodeProfile)
 	mux.HandleFunc("/node/drop", a.handleNodeDrop)
 	mux.HandleFunc("/node/restart", a.handleNodeRestart)
+	mux.HandleFunc("/nodes/host_keys", a.handleNodesHostKeys)
 	mux.HandleFunc("/relay/restart", a.handleRelayRestart)
 	mux.HandleFunc("/wan_node/start", a.handleWANNodeStart)
 	mux.HandleFunc("/wan_udp/status", udpControl(a.wanUDP, "wan node not started", (*UDPFaultProxy).handleStatus))
@@ -586,7 +596,36 @@ func (a *auxController) handleNodeRestart(w http.ResponseWriter, r *http.Request
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"restarted": true, "node_name": a.primary.name})
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"restarted":     true,
+		"node_name":     a.primary.name,
+		"node_host_key": a.primary.HostKey(),
+	})
+}
+
+func (a *auxController) handleNodesHostKeys(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET required", http.StatusMethodNotAllowed)
+		return
+	}
+	keys := make(map[string]string)
+	if a.primary != nil {
+		if hk := a.primary.HostKey(); hk != "" {
+			keys[a.primary.name] = hk
+		}
+	}
+	a.mu.Lock()
+	auxNodes := []*managedNode{a.wanNode, a.peerNode, a.shortGraceNode}
+	a.mu.Unlock()
+	for _, n := range auxNodes {
+		if n != nil {
+			if hk := n.HostKey(); hk != "" {
+				keys[n.name] = hk
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(keys)
 }
 
 func (a *auxController) handleRelayRestart(w http.ResponseWriter, r *http.Request) {
@@ -660,12 +699,14 @@ func (a *auxController) handleWANNodeStart(w http.ResponseWriter, r *http.Reques
 		a.wanUDPProxy = udpProxy
 	}
 	nodeName := a.wanNode.name
+	nodeHostKey := a.wanNode.HostKey()
 	udpAddr := a.wanUDPProxy.ListenAddr()
 	a.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"node_name":      nodeName,
+		"node_host_key":  nodeHostKey,
 		"udp_proxy_addr": udpAddr,
 	})
 }
@@ -730,12 +771,14 @@ func (a *auxController) handlePeerRelayStart(w http.ResponseWriter, r *http.Requ
 		a.peerUDPProxy = udpProxy
 	}
 	nodeName := a.peerNode.name
+	nodeHostKey := a.peerNode.HostKey()
 	udpAddr := a.peerUDPProxy.ListenAddr()
 	a.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"node_name":      nodeName,
+		"node_host_key":  nodeHostKey,
 		"udp_proxy_addr": udpAddr,
 	})
 }
@@ -826,6 +869,7 @@ func (a *auxController) handleShortGraceNodeStart(w http.ResponseWriter, r *http
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"node_name":      nodeName,
+		"node_host_key":  node.HostKey(),
 		"udp_proxy_addr": udpAddr,
 		"pid":            pid,
 	})

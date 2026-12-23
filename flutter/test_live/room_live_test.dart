@@ -26,9 +26,10 @@ import 'package:tunn_app/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
 
 class _LiveRoomRepository implements RoomRepository {
-  _LiveRoomRepository(this.identity);
+  _LiveRoomRepository(this.identity, this.relay);
 
   final RoomIdentity identity;
+  final RelayConfig relay;
 
   @override
   Future<RoomIdentity?> loadIdentity() async => identity;
@@ -40,9 +41,7 @@ class _LiveRoomRepository implements RoomRepository {
   Future<void> clearIdentity() async {}
 
   @override
-  Future<RelayConfig> loadRelay() async => RelayConfig(
-    host: Platform.environment['TUNN_E2E_RELAY'] ?? RelayConfig.defaultHost,
-  );
+  Future<RelayConfig> loadRelay() async => relay;
 
   @override
   Future<void> saveRelay(RelayConfig config) async {}
@@ -105,9 +104,21 @@ void main() {
   late RoomTarget nodeHost;
 
   setUpAll(() async {
-    controller = RoomController(_LiveRoomRepository(identity), _UnusedClient());
+    final info = await NativeRoomClient().fetchRoom(
+      relay: relay,
+      identity: identity,
+    );
+    final pinnedRelay = relay.copyWith(hostKey: info.relayHostKey);
+    controller = RoomController(
+      _LiveRoomRepository(identity, pinnedRelay),
+      _UnusedClient(),
+    );
     await controller.init();
-    nodeHost = controller.hostFor(RoomNode(name: nodeName, status: NodeStatus.online));
+    final liveNode = info.nodes.firstWhere(
+      (n) => n.name == nodeName,
+      orElse: () => RoomNode(name: nodeName, status: NodeStatus.online),
+    );
+    nodeHost = controller.hostFor(liveNode);
   });
 
   RoomTarget? resolve(String id) {
