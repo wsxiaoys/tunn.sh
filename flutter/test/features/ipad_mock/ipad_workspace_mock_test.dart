@@ -383,5 +383,29 @@ void main() {
       await tester.pumpAndSettle();
       expect(controller.softKeyboardOpen, isFalse);
     });
+
+    testWidgets(
+      'desktop mode (1440x900) hides touch keybar and shows macOS window controls',
+      (tester) async {
+        final controller = await pumpWorkspace(
+          tester,
+          size: const Size(1440, 900),
+        );
+        controller.setDesktopMode(true);
+        controller.toggleInspector(IpadInspectorTab.files);
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('desktop_window_controls')), findsOneWidget);
+        expect(
+          find.byKey(const Key('desktop_terminal_status_strip')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('accessory_soft_keyboard_toggle')),
+          findsNothing,
+        );
+        expect(find.byKey(const Key('ipad_inspector_pane')), findsOneWidget);
+      },
+    );
   });
 }

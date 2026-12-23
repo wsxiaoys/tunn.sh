@@ -51,9 +51,35 @@ class IpadExpandedSidebar extends StatelessWidget {
         ),
         child: Column(
           children: <Widget>[
+            // macOS window traffic lights strip in Desktop preview mode
+            if (controller.desktopMode)
+              Padding(
+                key: const Key('desktop_window_controls'),
+                padding: const EdgeInsets.fromLTRB(14, 10, 12, 2),
+                child: Row(
+                  children: <Widget>[
+                    const _MacTrafficLights(),
+                    const Spacer(),
+                    Text(
+                      '~/.ssh/id_ed25519',
+                      style: TextStyle(
+                        color: muted.withValues(alpha: 0.78),
+                        fontSize: 10.5,
+                        fontFamily: 'IoskeleyMonoTermNerdFontMono',
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
             // Top room header
             Padding(
-              padding: const EdgeInsets.fromLTRB(14, 12, 10, 10),
+              padding: EdgeInsets.fromLTRB(
+                14,
+                controller.desktopMode ? 8 : 12,
+                10,
+                10,
+              ),
               child: Row(
                 children: <Widget>[
                   const TunnGlyph(size: 24),
@@ -1032,4 +1058,41 @@ Color _nodeStatusColor(
     MockNodeStatus.sleeping => palette.warningFor(brightness),
     MockNodeStatus.offline => palette.subtleForegroundFor(brightness),
   };
+}
+
+
+class _MacTrafficLights extends StatelessWidget {
+  const _MacTrafficLights();
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: const <Widget>[
+        _TrafficDot(Color(0xFFFF5F57)),
+        SizedBox(width: 7),
+        _TrafficDot(Color(0xFFFEBC2E)),
+        SizedBox(width: 7),
+        _TrafficDot(Color(0xFF28C840)),
+      ],
+    );
+  }
+}
+
+class _TrafficDot extends StatelessWidget {
+  const _TrafficDot(this.color);
+
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 11,
+      height: 11,
+      decoration: BoxDecoration(
+        color: color,
+        shape: BoxShape.circle,
+      ),
+    );
+  }
 }

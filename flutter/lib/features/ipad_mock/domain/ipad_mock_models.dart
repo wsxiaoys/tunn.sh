@@ -326,6 +326,7 @@ class IpadWorkspaceMockController extends ChangeNotifier {
   int _selectedFileIndex = 0;
   bool _composeBarOpen = false;
   bool _softKeyboardOpen = false;
+  bool _desktopMode = false;
   bool _quickSwitcherOpen = false;
   String _quickSwitcherQuery = '';
   AppPalette _palette = AppPalette.tunn;
@@ -349,6 +350,7 @@ class IpadWorkspaceMockController extends ChangeNotifier {
   int get selectedFileIndex => _selectedFileIndex;
   bool get composeBarOpen => _composeBarOpen;
   bool get softKeyboardOpen => _softKeyboardOpen;
+  bool get desktopMode => _desktopMode;
   bool get quickSwitcherOpen => _quickSwitcherOpen;
   String get quickSwitcherQuery => _quickSwitcherQuery;
   AppPalette get palette => _palette;
@@ -692,6 +694,15 @@ class IpadWorkspaceMockController extends ChangeNotifier {
   void setSoftKeyboardOpen(bool open) {
     if (_softKeyboardOpen == open) return;
     _softKeyboardOpen = open;
+    notifyListeners();
+  }
+
+  void setDesktopMode(bool enabled) {
+    if (_desktopMode == enabled) return;
+    _desktopMode = enabled;
+    if (enabled) {
+      _softKeyboardOpen = false;
+    }
     notifyListeners();
   }
 

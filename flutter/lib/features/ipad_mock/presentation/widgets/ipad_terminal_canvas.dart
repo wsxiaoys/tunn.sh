@@ -96,18 +96,25 @@ class _IpadTerminalCanvasState extends State<IpadTerminalCanvas> {
               onSubmit: _submitCompose,
             ),
 
-          // Compact iPad Bottom Accessory Bar
-          _TerminalAccessoryBar(
-            palette: palette,
-            brightness: brightness,
-            softKeyboardOpen: controller.softKeyboardOpen,
-            onToggleSoftKeyboard: controller.toggleSoftKeyboard,
-            onQuickKey: (keyLabel) {
-              if (node.isOnline && tab != null) {
-                controller.sendComposeMessage('[$keyLabel]');
-              }
-            },
-          ),
+          // Compact iPad Bottom Accessory Bar (hidden on Desktop; replaced by
+          // slim desktop shortcut footer so terminal gets full vertical height)
+          if (controller.desktopMode)
+            _DesktopTerminalStatusStrip(
+              palette: palette,
+              brightness: brightness,
+            )
+          else
+            _TerminalAccessoryBar(
+              palette: palette,
+              brightness: brightness,
+              softKeyboardOpen: controller.softKeyboardOpen,
+              onToggleSoftKeyboard: controller.toggleSoftKeyboard,
+              onQuickKey: (keyLabel) {
+                if (node.isOnline && tab != null) {
+                  controller.sendComposeMessage('[$keyLabel]');
+                }
+              },
+            ),
         ],
       ),
     );
@@ -657,6 +664,65 @@ class _TerminalAccessoryBar extends StatelessWidget {
             ],
           );
         },
+      ),
+    );
+  }
+}
+
+
+class _DesktopTerminalStatusStrip extends StatelessWidget {
+  const _DesktopTerminalStatusStrip({
+    required this.palette,
+    required this.brightness,
+  });
+
+  final AppPalette palette;
+  final Brightness brightness;
+
+  @override
+  Widget build(BuildContext context) {
+    final panel = palette.panelFor(brightness);
+    final hairline = palette.hairlineFor(brightness);
+    final subtle = palette.subtleForegroundFor(brightness);
+
+    return Container(
+      key: const Key('desktop_terminal_status_strip'),
+      height: 26,
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      decoration: BoxDecoration(
+        color: panel,
+        border: Border(top: BorderSide(color: hairline)),
+      ),
+      child: Row(
+        children: <Widget>[
+          Expanded(
+            child: Text(
+              'Desktop · libtunn + ~/.ssh/id_ed25519',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: subtle,
+                fontSize: 10.5,
+                fontFamily: 'IoskeleyMonoTermNerdFontMono',
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Flexible(
+            child: Text(
+              '⌘K Switch   ⌘\\ Sidebar   ⌘B Files   ⌘T New Tab',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.right,
+              style: TextStyle(
+                color: subtle,
+                fontSize: 10.5,
+                fontWeight: FontWeight.w500,
+                fontFamilyFallback: const ['IoskeleyMonoTermNerdFontMono'],
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
