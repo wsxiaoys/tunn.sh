@@ -4,13 +4,19 @@ import 'package:flutter/foundation.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
 
-/// Terminal reset sequence emitted by the Go node (`protoSwitchReset`) before
-/// replaying the newly selected tab on reset-on-switch muxers (`rex`, `hc`,
-/// `tuios`).
-const String terminalSwitchResetMarker = '\x1b[2J\x1b[3J\x1b[H';
+/// Terminal reset sequence emitted by the Go node (`protoSwitchReset` in
+/// `internal/node/session_proto.go`) before replaying the newly selected tab on
+/// reset-on-switch muxers (`rex`, `hc`, `tuios`).
+const String terminalSwitchResetMarker =
+    '\x1b[?1049l\x1b[?1047l'
+    '\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1007l\x1b[?2004l\x1b[?2026l'
+    '\x1b[?1l\x1b[?6l\x1b[?7h\x1b[?25h\x1b[?66l\x1b[4l'
+    '\x1b[r\x1b[0m'
+    '\x1b[2J\x1b[3J\x1b[H';
 
 /// Whether [muxer] retargets the SSH session stream on tab switch by writing
-/// `protoSwitchReset` (`\x1b[2J\x1b[3J\x1b[H`) before replaying the target tab.
+/// `protoSwitchReset` ([terminalSwitchResetMarker]) before replaying the target
+/// tab.
 bool muxerEmitsSwitchReset(String muxer) {
   switch (muxer.trim().toLowerCase()) {
     case 'rex':
@@ -28,19 +34,23 @@ class TerminalTabSwitchTracker {
   TerminalTabSwitchTracker({
     required this.switchRedrawGrace,
     this.switchResetGrace = const Duration(milliseconds: 2500),
+    this.switchSyncOutputGrace = const Duration(milliseconds: 1200),
     required this._onNotifyStatus,
     this._onTabSwitchReady,
     this._onCleared,
     this._isSynchronizedOutputActive,
+    this._isVtGround,
   });
 
   final Duration switchRedrawGrace;
   final Duration switchResetGrace;
+  final Duration switchSyncOutputGrace;
   final VoidCallback _onNotifyStatus;
   final void Function(String tabId, String reason, int elapsedMs)?
   _onTabSwitchReady;
   final VoidCallback? _onCleared;
   final bool Function()? _isSynchronizedOutputActive;
+  final bool Function()? _isVtGround;
 
   // Target tab id while a switch (from Room/Inbox or the in-terminal tab
   // selector) is in flight or waiting for the new tab's first redraw bytes.
@@ -60,6 +70,7 @@ class TerminalTabSwitchTracker {
   bool _sawSwitchReset = false;
   bool _sawPostResetOutput = false;
   bool _sawSyncOutputRedraw = false;
+  bool _armedSyncOutputTimer = false;
   bool _ignoreInFlightReset = false;
   String _resetMarkerTail = '';
   Stopwatch? _switchStopwatch;
@@ -128,6 +139,7 @@ class TerminalTabSwitchTracker {
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
     _sawSyncOutputRedraw = false;
+    _armedSyncOutputTimer = false;
     _ignoreInFlightReset = ignoreInFlightReset;
     _resetMarkerTail = '';
     _switchRedrawTimer?.cancel();
@@ -166,6 +178,7 @@ class TerminalTabSwitchTracker {
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
     _sawSyncOutputRedraw = false;
+    _armedSyncOutputTimer = false;
     _ignoreInFlightReset = hasInFlightActions || hadPendingReset;
     _resetMarkerTail = '';
     _switchRedrawTimer?.cancel();
@@ -197,6 +210,7 @@ class TerminalTabSwitchTracker {
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
     _sawSyncOutputRedraw = false;
+    _armedSyncOutputTimer = false;
     _ignoreInFlightReset = hasInFlightActions || hadPendingReset;
     _resetMarkerTail = '';
     _switchStopwatch = Stopwatch()..start();
@@ -236,14 +250,20 @@ class TerminalTabSwitchTracker {
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
     _sawSyncOutputRedraw = false;
+    _armedSyncOutputTimer = false;
     _ignoreInFlightReset = false;
     _resetMarkerTail = '';
     _awaitingSwitchRedraw = true;
     _switchRedrawTimer?.cancel();
-    _switchRedrawTimer = Timer(
-      switchRedrawGrace,
-      () => clear(notify: true, readyReason: 'grace_timeout'),
-    );
+    final syncActive = _isSynchronizedOutputActive?.call() ?? false;
+    if (syncActive) {
+      _armSyncOutputTimerIfNeeded();
+    } else {
+      _switchRedrawTimer = Timer(
+        switchRedrawGrace,
+        () => clear(notify: true, readyReason: 'grace_timeout'),
+      );
+    }
   }
 
   /// Arms the redraw wait after a `selectTab` reply lands so the scrim stays up
@@ -258,18 +278,39 @@ class TerminalTabSwitchTracker {
   void _armPostActionRedraw({required bool expectSwitchReset}) {
     _expectSwitchReset = expectSwitchReset;
     _ignoreInFlightReset = false;
+    _armedSyncOutputTimer = false;
     final syncActive = _isSynchronizedOutputActive?.call() ?? false;
-    if (expectSwitchReset && _sawPostResetOutput && !syncActive) {
+    final vtGround = _isVtGround?.call() ?? true;
+    if (expectSwitchReset && _sawPostResetOutput && !syncActive && vtGround) {
       clear(notify: true, readyReason: 'redraw');
       return;
     }
     _awaitingSwitchRedraw = true;
     _initialTabRedraw = false;
     _switchRedrawTimer?.cancel();
+    if (expectSwitchReset && !_sawSwitchReset) {
+      _switchRedrawTimer = Timer(
+        switchResetGrace,
+        () => clear(notify: true, readyReason: 'grace_timeout'),
+      );
+    } else if (syncActive) {
+      _armSyncOutputTimerIfNeeded();
+    } else {
+      _switchRedrawTimer = Timer(
+        switchRedrawGrace,
+        () => clear(notify: true, readyReason: 'grace_timeout'),
+      );
+    }
+  }
+
+  void _armSyncOutputTimerIfNeeded() {
+    if (_armedSyncOutputTimer) {
+      return;
+    }
+    _armedSyncOutputTimer = true;
+    _switchRedrawTimer?.cancel();
     _switchRedrawTimer = Timer(
-      expectSwitchReset && !_sawSwitchReset
-          ? switchResetGrace
-          : switchRedrawGrace,
+      switchSyncOutputGrace,
       () => clear(notify: true, readyReason: 'grace_timeout'),
     );
   }
@@ -290,6 +331,7 @@ class TerminalTabSwitchTracker {
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
     _sawSyncOutputRedraw = false;
+    _armedSyncOutputTimer = false;
     _ignoreInFlightReset = false;
     _resetMarkerTail = '';
     _needsReconnectTabSelect = _switchingTabId != null;
@@ -357,6 +399,7 @@ class TerminalTabSwitchTracker {
       if (!_expectSwitchReset) {
         if (syncActive) {
           _sawSyncOutputRedraw = true;
+          _armSyncOutputTimerIfNeeded();
           return;
         }
         clear(
@@ -367,11 +410,14 @@ class TerminalTabSwitchTracker {
       }
       final hadReset = _sawSwitchReset;
       _recordSwitchResetChunk(data);
-      if (_sawPostResetOutput && !syncActive) {
+      final vtGround = _isVtGround?.call() ?? true;
+      if (_sawPostResetOutput && !syncActive && vtGround) {
         clear(notify: true, readyReason: 'redraw');
         return;
       }
-      if (!hadReset && _sawSwitchReset) {
+      if (_sawSwitchReset && syncActive) {
+        _armSyncOutputTimerIfNeeded();
+      } else if (!hadReset && _sawSwitchReset) {
         _switchRedrawTimer?.cancel();
         _switchRedrawTimer = Timer(
           switchRedrawGrace,
@@ -390,6 +436,9 @@ class TerminalTabSwitchTracker {
   /// observed.
   void onSynchronizedOutputEnded() {
     if (_disposed || !_awaitingSwitchRedraw) {
+      return;
+    }
+    if (_isSynchronizedOutputActive?.call() ?? false) {
       return;
     }
     if (_expectSwitchReset) {
@@ -454,6 +503,7 @@ class TerminalTabSwitchTracker {
     _sawSwitchReset = false;
     _sawPostResetOutput = false;
     _sawSyncOutputRedraw = false;
+    _armedSyncOutputTimer = false;
     _ignoreInFlightReset = false;
     _resetMarkerTail = '';
     _switchStopwatch = null;
