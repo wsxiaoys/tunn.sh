@@ -1114,8 +1114,20 @@ func TestEngineStatefulDST(t *testing.T) {
 				seed, len(h.engine.tcpSem), len(h.engine.udpSem), len(h.engine.dnsSem))
 		}
 
-		// Invariant 3: Zero leaked internal/tun goroutines.
-		if leaked := findLeakedTUNGoroutines(); len(leaked) > 0 {
+		// Invariant 3: Zero leaked internal/tun goroutines. Engine.Close
+		// cancels the session context, which can spawn context.AfterFunc
+		// cleanup goroutines (e.g. runDirectUDPSession's conn close) that
+		// finish in microseconds; poll briefly so that benign teardown window
+		// is not reported as a leak.
+		var leaked []string
+		for deadline := time.Now().Add(2 * time.Second); ; {
+			leaked = findLeakedTUNGoroutines()
+			if len(leaked) == 0 || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if len(leaked) > 0 {
 			t.Fatalf("seed=%d leaked %d internal/tun goroutine(s) after Close:\n%s",
 				seed, len(leaked), strings.Join(leaked, "\n---\n"))
 		}
