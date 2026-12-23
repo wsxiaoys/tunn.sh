@@ -1746,10 +1746,28 @@ void main() {
           expect(size.height, greaterThanOrEqualTo(44.0));
         }
         expect(tester.getSize(roomSubtitle).width, greaterThanOrEqualTo(120.0));
-        expect(
-          find.byKey(const ValueKey('wide-sidebar-web-hub-badge')),
-          findsOneWidget,
+        final webHubButton = find.byKey(
+          const ValueKey('wide-sidebar-web-hub'),
         );
+        final webHubBadge = find.byKey(
+          const ValueKey('wide-sidebar-web-hub-badge'),
+        );
+        expect(webHubBadge, findsOneWidget);
+        final globeRect = tester.getRect(
+          find.descendant(
+            of: webHubButton,
+            matching: find.byIcon(Icons.public_rounded),
+          ),
+        );
+        final badgeRect = tester.getRect(webHubBadge);
+        final webHubRect = tester.getRect(webHubButton);
+        // The count badge sits on the icon's top-right corner without covering
+        // its center, and stays inside the 44dp touch target.
+        expect(badgeRect.contains(globeRect.center), isFalse);
+        expect(badgeRect.overlaps(globeRect), isTrue);
+        expect(webHubRect.contains(badgeRect.topLeft), isTrue);
+        expect(webHubRect.contains(badgeRect.bottomRight), isTrue);
+        expect(badgeRect.height, closeTo(14.0, 0.5));
 
         // Tapping the room name row still opens Room info.
         await tester.tap(roomHeader);
