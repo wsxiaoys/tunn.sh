@@ -78,11 +78,17 @@ func (c *Client) acquireSession(ctx context.Context) (*managedSession, uint64, e
 			c.mu.Unlock()
 			return ms, myGen, nil
 		}
-		if c.dialWait != nil {
-			waitCh := c.dialWait
+		if c.dial != nil {
+			attempt := c.dial
 			c.mu.Unlock()
 			select {
-			case <-waitCh:
+			case <-attempt.done:
+				if attempt.stale {
+					continue
+				}
+				if attempt.err != nil {
+					return nil, 0, attempt.err
+				}
 				continue
 			case <-ctx.Done():
 				return nil, 0, ctx.Err()
@@ -97,38 +103,50 @@ func (c *Client) acquireSession(ctx context.Context) (*managedSession, uint64, e
 			return nil, 0, err
 		}
 
-		// Lazy re-dial for the currently selected node.
+		// Lazy re-dial for the currently selected node. Decouple the shared
+		// singleflight dial context from the triggering caller's ctx so a
+		// short-deadline caller (e.g. a 500ms UDP/DNS probe) cannot abort the
+		// shared redial for concurrent or subsequent callers; lifecycle ops
+		// (Reset/Clear/Close/Select) still cancel it immediately via c.dial.
 		node := c.node
 		myGen := c.gen
-		waitCh := make(chan struct{})
-		dialCtx, dialCancel := context.WithCancel(ctx)
-		c.dialWait = waitCh
-		c.dialCancel = dialCancel
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), defaultLazyRedialTimeout)
+		attempt := &dialAttempt{
+			done:   make(chan struct{}),
+			cancel: dialCancel,
+		}
+		c.dial = attempt
+		c.dialWG.Add(1)
 		c.mu.Unlock()
 
-		c.logf("exit: redialing node=%s", node.Name)
-		dialCtx = c.contextWithExcludedRelays(dialCtx, node.Name, "")
-		res, err := func() (DialResult, error) {
+		go func() {
+			defer c.dialWG.Done()
 			defer dialCancel()
-			return c.dialFn(dialCtx, node)
+			c.logf("exit: redialing node=%s", node.Name)
+			dctx := c.contextWithExcludedRelays(dialCtx, node.Name, "")
+			res, err := c.dialFn(dctx, node)
+			c.commitDial(res, err, dialCommitOpts{
+				node:             node,
+				myGen:            myGen,
+				attempt:          attempt,
+				preserveRemoteIP: true,
+				logVerb:          "redial",
+				logDone:          "redialed",
+			})
 		}()
-		out := c.commitDial(res, err, dialCommitOpts{
-			node:             node,
-			myGen:            myGen,
-			waitCh:           waitCh,
-			preserveRemoteIP: true,
-			claimStream:      true,
-			logVerb:          "redial",
-			logDone:          "redialed",
-		})
-		if out.stale {
-			// Selection changed mid-dial; loop to re-evaluate the new target.
+
+		select {
+		case <-attempt.done:
+			if attempt.stale {
+				continue
+			}
+			if attempt.err != nil {
+				return nil, 0, attempt.err
+			}
 			continue
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
 		}
-		if out.err != nil {
-			return nil, 0, out.err
-		}
-		return out.ms, myGen, nil
 	}
 }
 

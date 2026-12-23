@@ -11,6 +11,16 @@ import (
 	"time"
 )
 
+const defaultLazyRedialTimeout = 30 * time.Second
+
+type dialAttempt struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	// err and stale are written before done is closed.
+	err   error
+	stale bool
+}
+
 type managedSession struct {
 	sess     ExitSession
 	active   int
@@ -58,12 +68,12 @@ type Client struct {
 	lastNotifiedNode   string
 	lastNotifiedStatus Status
 
-	dialWait   chan struct{}
-	dialCancel context.CancelFunc
+	dial *dialAttempt
 
 	stopCh     chan struct{}
 	reaperDone chan struct{}
 	monitorWG  sync.WaitGroup
+	dialWG     sync.WaitGroup
 }
 
 // NewClient constructs a Client with the given configuration.
@@ -320,13 +330,11 @@ func (c *Client) cancelProbeLocked() {
 }
 
 func (c *Client) cancelDialLocked() {
-	if c.dialCancel != nil {
-		c.dialCancel()
-		c.dialCancel = nil
-	}
-	if c.dialWait != nil {
-		close(c.dialWait)
-		c.dialWait = nil
+	if c.dial != nil {
+		c.dial.cancel()
+		c.dial.stale = true
+		close(c.dial.done)
+		c.dial = nil
 	}
 }
 
@@ -388,10 +396,12 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 	c.status = StatusIdle
 	c.lastErr = nil
 
-	waitCh := make(chan struct{})
 	dialCtx, dialCancel := context.WithCancel(ctx)
-	c.dialWait = waitCh
-	c.dialCancel = dialCancel
+	attempt := &dialAttempt{
+		done:   make(chan struct{}),
+		cancel: dialCancel,
+	}
+	c.dial = attempt
 	c.mu.Unlock()
 	defer dialCancel()
 
@@ -403,7 +413,7 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 	out := c.commitDial(res, err, dialCommitOpts{
 		node:        node,
 		myGen:       myGen,
-		waitCh:      waitCh,
+		attempt:     attempt,
 		clearOnFail: clearOnFail,
 		logVerb:     "select",
 		logDone:     "selected",
@@ -414,7 +424,7 @@ func (c *Client) selectNode(ctx context.Context, node ExitNode, clearOnFail bool
 type dialCommitOpts struct {
 	node             ExitNode
 	myGen            uint64
-	waitCh           chan struct{}
+	attempt          *dialAttempt
 	clearOnFail      bool
 	preserveRemoteIP bool
 	claimStream      bool
@@ -436,12 +446,12 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 	}
 
 	c.mu.Lock()
-	if c.dialWait == opts.waitCh {
-		close(opts.waitCh)
-		c.dialWait = nil
-		c.dialCancel = nil
-	}
 	if c.closed || c.gen != opts.myGen {
+		if c.dial == opts.attempt {
+			opts.attempt.stale = true
+			close(opts.attempt.done)
+			c.dial = nil
+		}
 		st := c.status
 		closed := c.closed
 		c.mu.Unlock()
@@ -469,6 +479,11 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 		} else {
 			c.status = st
 		}
+		if c.dial == opts.attempt {
+			opts.attempt.err = dialErr
+			close(opts.attempt.done)
+			c.dial = nil
+		}
 		c.mu.Unlock()
 		c.drainNotify()
 		c.logf("exit: %s failed node=%s status=%s err=%v", opts.logVerb, opts.node.Name, st, dialErr)
@@ -488,6 +503,10 @@ func (c *Client) commitDial(res DialResult, dialErr error, opts dialCommitOpts) 
 	c.switchedAt = time.Time{}
 	c.lastActive = c.now()
 	c.lastErr = nil
+	if c.dial == opts.attempt {
+		close(opts.attempt.done)
+		c.dial = nil
+	}
 	c.ensureReaperLocked()
 	st := c.status
 	remoteIP := c.remoteIP
@@ -586,7 +605,7 @@ func (c *Client) Reset() {
 	c.gen++
 	nodeName := c.node.Name
 	hadSess := c.sess != nil
-	hadDial := c.dialWait != nil
+	hadDial := c.dial != nil
 	clear(c.degradedRelays)
 	toClose := c.takeAllSessionsLocked()
 	c.cancelDialLocked()
@@ -679,6 +698,7 @@ func (c *Client) Close() error {
 			<-doneCh
 		}
 		c.monitorWG.Wait()
+		c.dialWG.Wait()
 		return nil
 	}
 	c.closed = true
@@ -700,5 +720,6 @@ func (c *Client) Close() error {
 		<-doneCh
 	}
 	c.monitorWG.Wait()
+	c.dialWG.Wait()
 	return err
 }
