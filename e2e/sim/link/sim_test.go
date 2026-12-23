@@ -33,16 +33,17 @@ import (
 // relayDirPipe models one half-duplex direction of a central relay connection
 // with controllable latency, silent blackhole, read deadlines, and instant RST.
 type relayDirPipe struct {
-	mu       sync.Mutex
-	buf      bytes.Buffer
-	eof      bool
-	closed   bool
-	readDDL  time.Time
-	notify   chan struct{}
-	relay    *simCentralRelay
-	inCh     chan relayChunk
-	doneCh   chan struct{}
-	stopOnce sync.Once
+	mu               sync.Mutex
+	buf              bytes.Buffer
+	eof              bool
+	closed           bool
+	readDDL          time.Time
+	notify           chan struct{}
+	relay            *simCentralRelay
+	inCh             chan relayChunk
+	doneCh           chan struct{}
+	stopOnce         sync.Once
+	latchedBlackhole atomic.Bool
 }
 
 type relayChunk struct {
@@ -85,8 +86,12 @@ func (p *relayDirPipe) pump() {
 				}
 			}
 			// Re-check blackhole at delivery time so in-flight chunks are also
-			// dropped when a blackhole activates mid-flight.
-			if p.relay.dataBlackhole.Load() {
+			// dropped when a blackhole activates mid-flight. Once a byte is
+			// dropped on a TCP pipe, latch the blackhole permanently on this
+			// pipe so it never resumes delivering gapped bytes on the same
+			// stream (which violates TCP in-order byte-stream semantics).
+			if p.latchedBlackhole.Load() || p.relay.dataBlackhole.Load() {
+				p.latchedBlackhole.Store(true)
 				continue
 			}
 			p.mu.Lock()
@@ -111,8 +116,10 @@ func (p *relayDirPipe) Write(b []byte) (int, error) {
 	if closed {
 		return 0, net.ErrClosed
 	}
-	if p.relay.dataBlackhole.Load() {
-		// Silently drop data like a blackholed TCP connection.
+	if p.latchedBlackhole.Load() || p.relay.dataBlackhole.Load() {
+		// Silently drop data like a blackholed TCP connection and latch this
+		// pipe dead so later writes never create a byte-stream hole.
+		p.latchedBlackhole.Store(true)
 		return len(b), nil
 	}
 	lat := time.Duration(p.relay.dataLatencyNs.Load())
@@ -132,7 +139,8 @@ func (p *relayDirPipe) CloseWrite() error {
 	if closed {
 		return nil
 	}
-	if p.relay.dataBlackhole.Load() {
+	if p.latchedBlackhole.Load() || p.relay.dataBlackhole.Load() {
+		p.latchedBlackhole.Store(true)
 		return nil
 	}
 	lat := time.Duration(p.relay.dataLatencyNs.Load())

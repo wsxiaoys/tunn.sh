@@ -24,7 +24,9 @@ func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
 // LAN head start, and parks the settled winner's route (deferRoute) until the
 // transport is attached. See runner.parkRoute.
 func (r *runner) raceRedial(ctx context.Context, p peer) (*winner, error) {
-	w, _, err := r.runRace(ctx, p, raceOpts{
+	rctx, cancel := context.WithTimeout(ctx, raceRedialTimeout)
+	defer cancel()
+	w, _, err := r.runRace(rctx, p, raceOpts{
 		allowRelay:     true,
 		allowPeerRelay: false,
 		fastRelay:      true,

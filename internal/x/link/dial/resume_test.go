@@ -2069,3 +2069,49 @@ func TestRedialFailFastWithUnreachableLastPeerDoesNotDeadlock(t *testing.T) {
 		t.Fatalf("redialWithReason took %s, want prompt bounded exit (< 2s)", elapsed)
 	}
 }
+
+// TestFastRedialBoundsBlackholedRelay verifies that a silently blackholed
+// central-relay TCP SYN (DialRelay blocking until ctx.Done) cannot wedge
+// fastRedial indefinitely when the caller's session ctx has no deadline.
+func TestFastRedialBoundsBlackholedRelay(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var dialCalls atomic.Int32
+		tr := &stubRelayTransport{
+			DialRelayFn: func(dctx context.Context) (duplex, error) {
+				dialCalls.Add(1)
+				<-dctx.Done()
+				return nil, dctx.Err()
+			},
+		}
+		r := &runner{
+			cfg:         Config{Target: "blackhole-relay.tunn"},
+			transport:   tr,
+			upgradeKick: make(chan struct{}, 1),
+			resumeMode:  true,
+		}
+
+		start := time.Now()
+		conn, handled, err := r.fastRedial(ctx, ctx)
+		elapsed := time.Since(start)
+		if conn != nil {
+			_ = conn.Close()
+			t.Fatalf("expected nil conn, got %v", conn)
+		}
+		if !handled {
+			t.Fatal("fastRedial handled = false, want true (fail-fast on relay timeout)")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("fastRedial err = %v, want context.DeadlineExceeded", err)
+		}
+		if dialCalls.Load() != 1 {
+			t.Fatalf("DialRelay calls = %d, want 1", dialCalls.Load())
+		}
+		if elapsed < fastRedialRelayTimeout || elapsed > fastRedialRelayTimeout+time.Second {
+			t.Fatalf("fastRedial elapsed = %s, want ~%s", elapsed, fastRedialRelayTimeout)
+		}
+	})
+}
