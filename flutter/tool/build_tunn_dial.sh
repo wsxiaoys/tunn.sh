@@ -22,8 +22,8 @@ cd "$root"
 # (amd64) Macs work; set GOARCH=... to override.
 arch="${GOARCH:-$(go env GOARCH)}"
 CGO_ENABLED=1 GOOS=darwin GOARCH="$arch" \
-  CGO_CFLAGS="-mmacosx-version-min=14.0" \
-  CGO_LDFLAGS="-mmacosx-version-min=14.0" \
+  CGO_CFLAGS="${CGO_CFLAGS:+$CGO_CFLAGS }-mmacosx-version-min=14.0" \
+  CGO_LDFLAGS="${CGO_LDFLAGS:+$CGO_LDFLAGS }-mmacosx-version-min=14.0" \
   go build \
   -buildmode=c-shared \
   -trimpath \

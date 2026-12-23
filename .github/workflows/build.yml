@@ -102,10 +102,10 @@ jobs:
           if grep -qE '(project\.pbxproj$|^\.github/workflows/build\.yml$)' <<< "$files"; then
             pbxproj_changed=true
           fi
-          if grep -qE '^(flutter/(ios/|shared/|pubspec\.(yaml|lock)$|tool/build_tunn_dial_ios\.sh$)|cmd/libtunn/|testdata/envelopes/|\.github/workflows/build\.yml$)' <<< "$files"; then
+          if grep -qE '^(flutter/(ios/|shared/|pubspec\.(yaml|lock)$|tool/build_tunn_dial_ios\.sh$)|scripts/list-ffi-exports\.sh$|cmd/libtunn/|testdata/envelopes/|\.github/workflows/build\.yml$)' <<< "$files"; then
             ios_test_changed=true
           fi
-          if grep -qE '^(scripts/release-ios\.sh|flutter/tool/test_release_ios\.sh|flutter/pubspec\.yaml|flutter/ios/ExportOptions\.plist|flutter/ios/Runner\.xcodeproj/project\.pbxproj|flutter/ios/Flutter/.*\.xcconfig(\.example)?|flutter/ios/Runner/tunn-exports\.txt|cmd/libtunn/export\.go|\.github/workflows/(build|ios)\.yml)$' <<< "$files"; then
+          if grep -qE '^(scripts/release-ios\.sh|scripts/list-ffi-exports\.sh|flutter/tool/test_release_ios\.sh|flutter/pubspec\.yaml|flutter/ios/ExportOptions\.plist|flutter/ios/Runner\.xcodeproj/project\.pbxproj|flutter/ios/Flutter/.*\.xcconfig(\.example)?|flutter/ios/Runner/tunn-exports\.txt|cmd/libtunn/export\.go|\.github/workflows/(build|ios)\.yml)$' <<< "$files"; then
             release_ios_changed=true
           fi
           if grep -qE '^(scripts/play-upload\.sh|scripts/test_play_upload\.sh|\.github/workflows/(build|android)\.yml)$' <<< "$files"; then
