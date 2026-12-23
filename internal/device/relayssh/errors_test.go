@@ -41,6 +41,18 @@ func TestRelayRefusedClassification(t *testing.T) {
 	if relayConnDead(wrapped) {
 		t.Fatal("relayConnDead(wrapped) = true, want false")
 	}
+	var fe interface{ Fatal() bool }
+	if errors.As(wrapped, &fe) && fe.Fatal() {
+		t.Fatal("ConnectionFailed refusal reported Fatal()=true, want false")
+	}
+
+	prohibited := wrapRelayRefusal(&ssh.OpenChannelError{
+		Reason:  ssh.Prohibited,
+		Message: "permission denied",
+	})
+	if !errors.As(prohibited, &fe) || !fe.Fatal() {
+		t.Fatal("Prohibited refusal did not report Fatal()=true")
+	}
 
 	// Unrelated errors must not be classified as refusals.
 	unrelated := fmt.Errorf("unrelated: %w", context.DeadlineExceeded)
