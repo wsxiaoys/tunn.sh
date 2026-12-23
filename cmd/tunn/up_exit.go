@@ -125,40 +125,14 @@ func newUpExitDial(relay string, logw io.Writer, degraded *exitdial.DegradedIPTr
 		}
 		var onConnected func(ec *dial.ExitConn, sess *exit.Session) func()
 		if !peerRelayOnly {
-			onConnected = func(ec *dial.ExitConn, sess *exit.Session) func() {
-				if ec.PathKind != "direct" && ec.PathKind != "direct-wan" {
-					return nil
-				}
-				target := exitdial.NormalizeTarget(node.Name)
-				roamCh, releaseRoam := netmon.Subscribe(ec.Conn.Context())
-				ec.StartAutoMigrate(ec.Conn.Context(), dial.ExitMigrateConfig{
-					RoamCh:                  roamCh,
-					CloseOnRoamFail:         true,
-					EnablePortHop:           env.Bool("TUNN_EXIT_PORT_HOP", true),
-					CloseOnPortHopExhausted: true,
-					OnMigrated: func(probeRTT time.Duration) {
-						sess.SetPathKind(ec.PathKind)
-						fmt.Fprintf(logw, "tunn up: exit QUIC migrated in %s (%s)\n", probeRTT.Round(time.Millisecond), ec.PathKind)
-					},
-					OnPortHopExhausted: func(curRTT time.Duration, lossRate float64) {
-						ip := ec.PeerIP()
-						if degraded != nil {
-							degraded.Mark(target, ip)
-						}
-						fmt.Fprintf(logw, "tunn up: exit QUIC port-hop exhausted (ip=%s rtt=%s loss=%.0f%%, closing for redial)\n", ip, curRTT.Round(time.Millisecond), lossRate*100)
-					},
-					OnFailed: func(err error) {
-						if degraded != nil {
-							degraded.Clear()
-						}
-						if degradedRelays != nil {
-							degradedRelays.Clear()
-						}
-						fmt.Fprintf(logw, "tunn up: exit QUIC roam migrate failed (closing for redial): %v\n", err)
-					},
-				})
-				return releaseRoam
-			}
+			onConnected = exitdial.AutoMigrateOnConnected(exitdial.AutoMigrateOptions{
+				Target:         node.Name,
+				Degraded:       degraded,
+				DegradedRelays: degradedRelays,
+				SubscribeRoam:  netmon.Subscribe,
+				Log:            logw,
+				LogPrefix:      "tunn up",
+			})
 		}
 		return exitdial.DialExit(ctx, exitdial.ExitDialConfig{
 			BuildDialConfig: func(dctx context.Context, target string) dial.Config {

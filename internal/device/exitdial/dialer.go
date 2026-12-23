@@ -14,7 +14,6 @@ import (
 
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/relayssh"
-	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/dial"
@@ -272,29 +271,14 @@ func (d *Dialer) dialExit(ctx context.Context, node exit.ExitNode, directOnly, p
 	}
 	var onConnected func(ec *dial.ExitConn, sess *exit.Session) func()
 	if !peerRelayOnly {
-		onConnected = func(ec *dial.ExitConn, _ *exit.Session) func() {
-			if ec.PathKind != "direct" && ec.PathKind != "direct-wan" {
-				return nil
-			}
-			target := NormalizeTarget(node.Name)
-			mcfg := dial.ExitMigrateConfig{
-				EnablePortHop:           env.Bool("TUNN_EXIT_PORT_HOP", true),
-				CloseOnPortHopExhausted: true,
-				OnPortHopExhausted: func(curRTT time.Duration, lossRate float64) {
-					ip := ec.PeerIP()
-					if d.degraded != nil {
-						d.degraded.Mark(target, ip)
-					}
-					logf(d.cfg.Log, d.cfg.LogPrefix, "exit QUIC port-hop exhausted target=%s ip=%s rtt=%s loss=%.0f%% (closing for redial)",
-						target, ip, curRTT.Round(time.Millisecond), lossRate*100)
-				},
-			}
-			if d.cfg.ConfigureExitMigrate != nil {
-				d.cfg.ConfigureExitMigrate(&mcfg)
-			}
-			ec.StartAutoMigrate(ec.Conn.Context(), mcfg)
-			return nil
-		}
+		onConnected = AutoMigrateOnConnected(AutoMigrateOptions{
+			Target:         node.Name,
+			Degraded:       d.degraded,
+			DegradedRelays: d.degradedRelays,
+			Configure:      d.cfg.ConfigureExitMigrate,
+			Log:            d.cfg.Log,
+			LogPrefix:      d.cfg.LogPrefix,
+		})
 	}
 	return DialExit(ctx, ExitDialConfig{
 		BuildDialConfig: func(ctx context.Context, target string) dial.Config {
