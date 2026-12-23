@@ -125,6 +125,9 @@ func (s *Server) closeAll() {
 	if s.Peers != nil {
 		s.Peers.Close()
 	}
+	if s.InterEdge != nil {
+		s.InterEdge.CloseSessions()
+	}
 }
 
 // stopBackground terminates the server's background loops (caller sweeper,
