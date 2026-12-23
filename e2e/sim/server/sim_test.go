@@ -1122,6 +1122,7 @@ type streamDriver struct {
 	bytesEchoed  uint64
 	lastAckAt    time.Time
 	integrityErr error
+	readErr      error
 	ackNotify    chan struct{}
 
 	stopCh   chan struct{}
@@ -1155,6 +1156,7 @@ func (d *streamDriver) StartReader() {
 		hdr := make([]byte, frameHeaderLen)
 		for {
 			if _, err := io.ReadFull(d.conn, hdr); err != nil {
+				d.recordReadErr(err)
 				return
 			}
 			if !bytes.Equal(hdr[0:4], frameMagic[:]) {
@@ -1169,6 +1171,7 @@ func (d *streamDriver) StartReader() {
 			}
 			body := make([]byte, int(plen)+frameTrailerLen)
 			if _, err := io.ReadFull(d.conn, body); err != nil {
+				d.recordReadErr(err)
 				return
 			}
 			payload := body[:plen]
@@ -1216,6 +1219,20 @@ func (d *streamDriver) recordIntegrityErr(err error) {
 	case d.ackNotify <- struct{}{}:
 	default:
 	}
+}
+
+func (d *streamDriver) recordReadErr(err error) {
+	d.mu.Lock()
+	if d.readErr == nil {
+		d.readErr = err
+	}
+	d.mu.Unlock()
+}
+
+func (d *streamDriver) ReadErr() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.readErr
 }
 
 func (d *streamDriver) IntegrityErr() error {
