@@ -89,24 +89,17 @@ func (s *Server) cmdNodeAdd(sess ssh.Session, res store.LookupResult, ok bool) i
 	}
 
 	roomID := res.Room.ID
-	nd, err := s.Mesh.AddNode(roomID, key, opts.str("--name"))
+	addOpts := store.AddNodeOptions{
+		Name:       opts.str("--name"),
+		Restricted: opts.flag("--restricted"),
+	}
+	if opts.has("--note") {
+		addOpts.Note = opts.str("--note")
+	}
+	nd, err := s.Mesh.AddNodeWithOptions(roomID, key, addOpts)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
-	}
-	if opts.has("--note") {
-		nd, err = s.Mesh.SetNodeNote(roomID, nd.Name, opts.str("--note"))
-		if err != nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-			return 1
-		}
-	}
-	if opts.flag("--restricted") {
-		nd, err = s.Mesh.SetNodeRestricted(roomID, nd.Name, true)
-		if err != nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-			return 1
-		}
 	}
 
 	if opts.flag("--json") {
@@ -149,62 +142,33 @@ func (s *Server) cmdNodeEdit(sess ssh.Session, res store.LookupResult, ok bool) 
 
 	roomID := res.Room.ID
 	target := opts.arg(0)
-	curName := target
-	renamed := false
-	var nd store.Node
-
+	var editOpts store.EditNodeOptions
 	if opts.has("--name") {
-		newName := opts.str("--name")
-		if newName != curName {
-			nd, err = s.Mesh.UpdateNode(roomID, curName, newName)
-			if err != nil {
-				fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-				return 1
-			}
-			curName = nd.Name
-			renamed = true
-		} else {
-			room, found, err := s.Mesh.Store.Room(roomID)
-			if err != nil {
-				fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
-				return 1
-			}
-			if !found {
-				fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrNoRoom)
-				return 1
-			}
-			var exists bool
-			nd, exists = room.Node(curName)
-			if !exists {
-				fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrNoMember)
-				return 1
-			}
-		}
+		v := opts.str("--name")
+		editOpts.NewName = &v
 	}
-
 	if opts.has("--note") {
-		nd, err = s.Mesh.SetNodeNote(roomID, curName, opts.str("--note"))
-		if err != nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-			return 1
-		}
+		v := opts.str("--note")
+		editOpts.Note = &v
 	}
-
 	if opts.has("--restricted") {
-		nd, err = s.Mesh.SetNodeRestricted(roomID, curName, opts.flag("--restricted"))
-		if err != nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-			return 1
-		}
+		v := opts.flag("--restricted")
+		editOpts.Restricted = &v
 	}
+	editRes, err := s.Mesh.EditNode(roomID, target, editOpts)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		return 1
+	}
+	nd := editRes.Node
 
 	if opts.flag("--json") {
 		return writeJSON(sess, toNodeJSON(nd))
 	}
-	if renamed {
-		fmt.Fprintf(sess, "renamed %s -> %s\n", target, curName)
+	if editRes.Renamed {
+		fmt.Fprintf(sess, "renamed %s -> %s\n", target, nd.Name)
 	} else {
-		fmt.Fprintf(sess, "updated %s\n", curName)
+		fmt.Fprintf(sess, "updated %s\n", nd.Name)
 	}
 	return 0
 }

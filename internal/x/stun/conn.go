@@ -284,7 +284,20 @@ func (c client) bindRTT(ctx context.Context, pc PacketConn, server *net.UDPAddr)
 	}
 	// Clear whatever deadline we set on the way out, so a later read on this
 	// socket (a second Bind, or QUIC after the punch) is not cut short.
+	// Registered before the context.AfterFunc defer so LIFO waits for any
+	// in-flight cancel nudge to finish before clearing the deadline.
 	defer func() { _ = pc.SetReadDeadline(time.Time{}) }()
+
+	nudgeDone := make(chan struct{})
+	stopNudge := context.AfterFunc(ctx, func() {
+		defer close(nudgeDone)
+		_ = pc.SetReadDeadline(time.Now())
+	})
+	defer func() {
+		if !stopNudge() {
+			<-nudgeDone
+		}
+	}()
 
 	txID, err := NewTransactionID()
 	if err != nil {
@@ -870,8 +883,91 @@ func (c client) detectNAT(ctx context.Context, pc PacketConn, legs []Leg) (NATRe
 	return summarizeOutcomes(outcomes, false)
 }
 
-// resolveUDPAddr resolves a UDP address. Injectable for unit tests.
-var resolveUDPAddr = net.ResolveUDPAddr
+// resolveUDPAddr resolves a UDP address with context cancellation. Injectable
+// for unit tests.
+var resolveUDPAddr = resolveUDPAddrCtx
+
+// resolveUDPAddrCtx resolves addr for network ("udp", "udp4", or "udp6") using
+// ctx-aware DNS and port lookups while preserving literal IPs (including IPv6
+// %zone), service-name ports, and "udp4"/"udp6" family filtering.
+func resolveUDPAddrCtx(ctx context.Context, network, addr string) (*net.UDPAddr, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	switch network {
+	case "udp", "udp4", "udp6":
+	default:
+		return nil, net.UnknownNetworkError(network)
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	var port int
+	if portStr != "" {
+		if p, perr := strconv.Atoi(portStr); perr == nil {
+			if p < 0 || p > 65535 {
+				return nil, &net.AddrError{Err: "invalid port", Addr: portStr}
+			}
+			port = p
+		} else {
+			port, err = net.DefaultResolver.LookupPort(ctx, network, portStr)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if host == "" {
+		if network == "udp6" {
+			return &net.UDPAddr{IP: net.IPv6unspecified, Port: port}, nil
+		}
+		return &net.UDPAddr{IP: net.IPv4zero, Port: port}, nil
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		zone := ip.Zone()
+		ipNoZone := ip.WithZone("")
+		switch network {
+		case "udp4":
+			if !ipNoZone.Is4() {
+				return nil, &net.DNSError{Err: "no suitable address found", Name: host}
+			}
+			return &net.UDPAddr{IP: net.IP(ipNoZone.AsSlice()), Port: port}, nil
+		case "udp6":
+			if ipNoZone.Is4() {
+				return nil, &net.DNSError{Err: "no suitable address found", Name: host}
+			}
+			return &net.UDPAddr{IP: net.IP(ipNoZone.AsSlice()), Port: port, Zone: zone}, nil
+		default:
+			return &net.UDPAddr{IP: net.IP(ipNoZone.AsSlice()), Port: port, Zone: zone}, nil
+		}
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	for _, ipAddr := range ips {
+		ip, ok := netip.AddrFromSlice(ipAddr.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		switch network {
+		case "udp4":
+			if !ip.Is4() {
+				continue
+			}
+			return &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: port}, nil
+		case "udp6":
+			if ip.Is4() {
+				continue
+			}
+			return &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: port, Zone: ipAddr.Zone}, nil
+		default:
+			return &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: port, Zone: ipAddr.Zone}, nil
+		}
+	}
+	return nil, &net.DNSError{Err: "no suitable address found", Name: host}
+}
 
 // synthesizeUDPAddrForNAT64 converts a public IPv4 *net.UDPAddr into its
 // RFC 6052 NAT64 IPv6 equivalent when nat64 is valid. Non-IPv4 and non-public
@@ -899,7 +995,7 @@ func synthesizeUDPAddrForNAT64(addr *net.UDPAddr, nat64 netiface.NAT64Prefix) *n
 // a discovered NAT64 prefix, literal public IPv4 addresses and resolved A
 // records are synthesized into NAT64 IPv6 addresses, and hostnames that only
 // resolve via DNS64 AAAA records are accepted as well.
-func resolveV4Leg(server string, nat64 netiface.NAT64Prefix) (*net.UDPAddr, error) {
+func resolveV4Leg(ctx context.Context, server string, nat64 netiface.NAT64Prefix) (*net.UDPAddr, error) {
 	if nat64.IsValid() {
 		if host, portStr, err := net.SplitHostPort(server); err == nil {
 			if ip, err := netip.ParseAddr(host); err == nil {
@@ -913,16 +1009,16 @@ func resolveV4Leg(server string, nat64 netiface.NAT64Prefix) (*net.UDPAddr, erro
 				}
 			}
 		}
-		if a, err := resolveUDPAddr("udp4", server); err == nil && a != nil {
+		if a, err := resolveUDPAddr(ctx, "udp4", server); err == nil && a != nil {
 			return synthesizeUDPAddrForNAT64(a, nat64), nil
 		}
-		if a6, err := resolveUDPAddr("udp6", server); err == nil && a6 != nil && a6.IP != nil {
+		if a6, err := resolveUDPAddr(ctx, "udp6", server); err == nil && a6 != nil && a6.IP != nil {
 			if ip, ok := netip.AddrFromSlice(a6.IP); ok && nat64.Prefix().Contains(ip.Unmap()) {
 				return a6, nil
 			}
 		}
 	}
-	return resolveUDPAddr("udp4", server)
+	return resolveUDPAddr(ctx, "udp4", server)
 }
 
 // ResolveV6 resolves an IPv6 ("udp6") STUN server address from primary,
@@ -934,7 +1030,7 @@ func ResolveV6(ctx context.Context, primary string, secondaries []string) *net.U
 	}
 	resCh := make(chan *net.UDPAddr, 1)
 	go func() {
-		if a, err := resolveUDPAddr("udp6", primary); err == nil && a != nil {
+		if a, err := resolveUDPAddr(ctx, "udp6", primary); err == nil && a != nil {
 			resCh <- a
 			return
 		}
@@ -946,7 +1042,7 @@ func ResolveV6(ctx context.Context, primary string, secondaries []string) *net.U
 			if s == "" || s == "off" {
 				continue
 			}
-			if a, err := resolveUDPAddr("udp6", s); err == nil && a != nil {
+			if a, err := resolveUDPAddr(ctx, "udp6", s); err == nil && a != nil {
 				resCh <- a
 				return
 			}
@@ -986,7 +1082,7 @@ func ResolveDual(ctx context.Context, primary string, secondaries []string, want
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		v4Primary, err4 = resolveV4Leg(primary, nat64)
+		v4Primary, err4 = resolveV4Leg(ctx, primary, nat64)
 	}()
 	for i, s := range secondaries {
 		if s == "" || s == "off" {
@@ -995,7 +1091,7 @@ func ResolveDual(ctx context.Context, primary string, secondaries []string, want
 		wg.Add(1)
 		go func(idx int, server string) {
 			defer wg.Done()
-			secAddrs[idx], secErrs[idx] = resolveV4Leg(server, nat64)
+			secAddrs[idx], secErrs[idx] = resolveV4Leg(ctx, server, nat64)
 		}(i, s)
 	}
 	if wantV6 {

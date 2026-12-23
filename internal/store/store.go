@@ -33,7 +33,6 @@ var (
 	ErrKeyTaken    = errors.New("key already belongs to a room")
 	ErrNameTaken   = errors.New("name already used in this room")
 	ErrBadName     = errors.New("name must be 1-32 chars of a-z 0-9 -, not starting or ending with -")
-	ErrNoAccess    = errors.New("a key must be a node, a device (ssh or app), or both")
 	ErrLastDevice  = errors.New("cannot remove the room's last device key")
 	ErrRoomCreated = errors.New("key already has a room")
 	ErrRevMismatch = errors.New("store: room revision mismatch")
@@ -267,6 +266,7 @@ type Store interface {
 	Lookup(key string) (LookupResult, bool, error)
 	Room(id string) (Room, bool, error)
 	CreateRoom(keyLine string) (Room, error)
+	CreateRoomWithName(keyLine, deviceName string) (Room, error)
 
 	// Device ops: keys that manage and reach the room.
 	AddDevice(roomID, keyLine, name string) (Device, error)
@@ -276,7 +276,9 @@ type Store interface {
 
 	// Node ops: keys that run `connect`.
 	AddNode(roomID, keyLine, name string) (Node, error)
+	AddNodeWithOptions(roomID, keyLine string, opts AddNodeOptions) (Node, error)
 	UpdateNode(roomID, name, newName string) (Node, error)
+	EditNode(roomID, name string, opts EditNodeOptions) (EditNodeResult, error)
 	SetNodeNote(roomID, name, note string) (Node, error)
 	SetNodeRestricted(roomID, name string, restricted bool) (Node, error)
 	SetNodeHostKey(roomID, key, hostKey string) (Node, error)
@@ -286,6 +288,34 @@ type Store interface {
 	CloseRoom(roomID string) (Room, error)
 	// Warnings found while loading (skipped entries, device-less rooms).
 	Warnings() []string
+}
+
+// AddNodeOptions configures Store.AddNodeWithOptions.
+type AddNodeOptions struct {
+	Name       string // "" derives the name (or reuses existing device name)
+	Note       string // optional free-text note (normalized)
+	Restricted bool   // restricts the node from reaching other nodes
+}
+
+// EditNodeOptions configures Store.EditNode. Nil pointer fields leave the
+// corresponding attribute unchanged.
+type EditNodeOptions struct {
+	NewName    *string
+	Note       *string
+	Restricted *bool
+}
+
+// EditNodeResult reports the updated node and which attributes changed.
+type EditNodeResult struct {
+	Node              Node
+	Renamed           bool
+	NoteChanged       bool
+	RestrictedChanged bool
+}
+
+// Changed reports whether any attribute of the node changed.
+func (r EditNodeResult) Changed() bool {
+	return r.Renamed || r.NoteChanged || r.RestrictedChanged
 }
 
 // EnrollNodeOptions configures Store.EnrollNode. The zero value enrolls a
@@ -542,9 +572,21 @@ func (s *Local) nextRoomID() string {
 // CreateRoom creates a new room with keyLine as its first device, named
 // after the key comment if there is one.
 func (s *Local) CreateRoom(keyLine string) (Room, error) {
+	return s.CreateRoomWithName(keyLine, "")
+}
+
+// CreateRoomWithName creates a new room with keyLine as its first device.
+// When deviceName is non-empty, it is validated and used as the first device's
+// name in the same atomic commit (Rev == 1).
+func (s *Local) CreateRoomWithName(keyLine, deviceName string) (Room, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
 		return Room{}, err
+	}
+	if deviceName != "" {
+		if err := validateName(deviceName); err != nil {
+			return Room{}, err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -566,7 +608,7 @@ func (s *Local) CreateRoom(keyLine string) (Room, error) {
 	if id == "" {
 		return Room{}, fmt.Errorf("store: could not allocate unique room id after %d attempts", maxRoomIDAttempts)
 	}
-	r := newRoom(id, key, KeyComment(keyLine), time.Now().UTC())
+	r := newRoom(id, key, KeyComment(keyLine), deviceName, time.Now().UTC())
 	s.rooms[id] = &r
 	s.byKey[key] = id
 	if err := s.saveLocked(&r); err != nil {
@@ -622,7 +664,13 @@ func (s *Local) RemoveDevice(roomID, name string) (Device, error) {
 
 // AddNode authorizes a node key in room.
 func (s *Local) AddNode(roomID, keyLine, name string) (Node, error) {
-	in, err := prepareAddNode(keyLine, name)
+	return s.AddNodeWithOptions(roomID, keyLine, AddNodeOptions{Name: name})
+}
+
+// AddNodeWithOptions atomically authorizes a node key in room with optional
+// name, note, and restricted flag in a single revision bump.
+func (s *Local) AddNodeWithOptions(roomID, keyLine string, opts AddNodeOptions) (Node, error) {
+	in, err := prepareAddNodeWithOptions(keyLine, opts)
 	if err != nil {
 		return Node{}, err
 	}
@@ -639,6 +687,20 @@ func (s *Local) UpdateNode(roomID, name, newName string) (Node, error) {
 	}
 	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
 		return r.updateNode(name, newName)
+	})
+}
+
+// EditNode atomically applies any combination of rename, note update, and
+// restricted toggle to the node called name. A true no-op does not bump
+// Room.Rev.
+func (s *Local) EditNode(roomID, name string, opts EditNodeOptions) (EditNodeResult, error) {
+	if opts.NewName != nil && *opts.NewName != name {
+		if err := validateName(*opts.NewName); err != nil {
+			return EditNodeResult{}, err
+		}
+	}
+	return mutateLocal(s, roomID, "", func(r *Room, _ string) (EditNodeResult, roomDelta, error) {
+		return r.editNode(name, opts)
 	})
 }
 

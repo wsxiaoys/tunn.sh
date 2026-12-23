@@ -59,7 +59,14 @@ func (m *Mesh) RemoveDevice(roomID, name string) error {
 // AddNode authorizes a node key and pushes the new caller-key sets to the
 // room's nodes.
 func (m *Mesh) AddNode(roomID, key, name string) (store.Node, error) {
-	nd, err := m.Store.AddNode(roomID, key, name)
+	return m.AddNodeWithOptions(roomID, key, store.AddNodeOptions{Name: name})
+}
+
+// AddNodeWithOptions atomically authorizes a node key with optional name,
+// note, and restricted flag, then pushes the new caller-key sets to the room's
+// nodes.
+func (m *Mesh) AddNodeWithOptions(roomID, key string, opts store.AddNodeOptions) (store.Node, error) {
+	nd, err := m.Store.AddNodeWithOptions(roomID, key, opts)
 	if err != nil {
 		return nd, err
 	}
@@ -77,6 +84,23 @@ func (m *Mesh) UpdateNode(roomID, name, newName string) (store.Node, error) {
 	m.syncKeys(roomID)
 	m.changed(roomID)
 	return nd, nil
+}
+
+// EditNode atomically updates a node's name, note, and/or restricted state.
+// Caller keys are pushed only when the name or restricted state changed; a
+// note-only edit only notifies room watchers, and a true no-op does neither.
+func (m *Mesh) EditNode(roomID, name string, opts store.EditNodeOptions) (store.EditNodeResult, error) {
+	res, err := m.Store.EditNode(roomID, name, opts)
+	if err != nil {
+		return res, err
+	}
+	if res.Renamed || res.RestrictedChanged {
+		m.syncKeys(roomID)
+	}
+	if res.Changed() {
+		m.changed(roomID)
+	}
+	return res, nil
 }
 
 // SetNodeNote sets the node's free-text note and bumps the UI. The note

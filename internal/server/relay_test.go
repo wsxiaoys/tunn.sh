@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"runtime"
 	"strings"
@@ -565,4 +566,43 @@ func TestSetupRelaysNoGoroutineLeakOnRelayFailure(t *testing.T) {
 	serveRelayNodeHook(sessB, nil, ackAfter(250*time.Millisecond))
 	serveRelayNodeHook(relays["relay-refuse"], nil, func(link.RelayControl) relayNodeAck { return relayAckRefuse })
 	assertNoRelayLeak(t, s, adminPK)
+}
+
+func TestAmpNegCacheBounded(t *testing.T) {
+	// Not t.Parallel(): overrides package-level ampNow.
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	origNow := ampNow
+	ampNow = func() time.Time { return now }
+	t.Cleanup(func() { ampNow = origNow })
+
+	s := &Server{}
+
+	// Fill cache to capacity: half expire in 10s, half expire in 100s.
+	for i := range maxAmpNegCacheEntries {
+		ttl := 100
+		if i < maxAmpNegCacheEntries/2 {
+			ttl = 10
+		}
+		s.setAmpNegCache("up", fmt.Sprintf("room-%d", i), ttl)
+	}
+	if got := len(s.ampNegCache); got != maxAmpNegCacheEntries {
+		t.Fatalf("len(ampNegCache) = %d, want %d", got, maxAmpNegCacheEntries)
+	}
+
+	// Advance clock past the 10s TTL and insert one new entry: sweep must evict
+	// all expired entries so the map shrinks well below the cap.
+	now = now.Add(20 * time.Second)
+	s.setAmpNegCache("up", "room-after-sweep", 100)
+	wantAfterSweep := maxAmpNegCacheEntries/2 + 1
+	if got := len(s.ampNegCache); got != wantAfterSweep {
+		t.Fatalf("len(ampNegCache) after sweep = %d, want %d", got, wantAfterSweep)
+	}
+
+	// Fill back up with live entries and overflow by 10: hard cap must hold.
+	for i := range maxAmpNegCacheEntries + 10 {
+		s.setAmpNegCache("up", fmt.Sprintf("live-%d", i), 200)
+	}
+	if got := len(s.ampNegCache); got > maxAmpNegCacheEntries {
+		t.Fatalf("len(ampNegCache) = %d, exceeds maxAmpNegCacheEntries=%d", got, maxAmpNegCacheEntries)
+	}
 }

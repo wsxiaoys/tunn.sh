@@ -1142,3 +1142,113 @@ func TestLiveCoordinatorPrunesRevokedDevice(t *testing.T) {
 		t.Fatal("revoked device's live state was not pruned")
 	}
 }
+
+type blockingRoomStore struct {
+	store.Store
+	store.PushRegistry
+	inRoom  chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingRoomStore) Room(id string) (store.Room, bool, error) {
+	b.once.Do(func() {
+		close(b.inRoom)
+		<-b.release
+	})
+	return b.Store.Room(id)
+}
+
+func TestLiveCoordinatorDropRoomConcurrentWithFlush(t *testing.T) {
+	t.Parallel()
+	inRoom := make(chan struct{})
+	release := make(chan struct{})
+	h := newLiveHarness(t, liveHarnessOpts{
+		liveOpts: LiveOptions{Debounce: 10 * time.Millisecond},
+		wrapStore: func(st *store.Redis) store.Store {
+			return &blockingRoomStore{
+				Store:        st,
+				PushRegistry: st,
+				inRoom:       inRoom,
+				release:      release,
+			}
+		},
+	})
+	fp, _ := h.addIOS("iphone-drop-race", "start-drop", "upd-drop")
+	h.setActive(LiveSummary{Working: 1})
+
+	// Start a flush via Sync; it will pause inside store.Room while holding lockRoom.
+	syncDone := make(chan struct{})
+	go func() {
+		defer close(syncDone)
+		h.coord.Sync(h.roomID)
+	}()
+	<-inRoom
+
+	// Concurrent DropRoom must serialize behind the in-flight flush, then clear
+	// any state the flush wrote (never deadlocking or letting flush resurrect state).
+	dropDone := make(chan struct{})
+	go func() {
+		defer close(dropDone)
+		h.coord.DropRoom(h.roomID)
+	}()
+
+	close(release)
+	<-syncDone
+	<-dropDone
+
+	if _, ok := h.coord.getState(h.roomID, fp); ok {
+		t.Fatal("DropRoom left stale state after concurrent flush")
+	}
+
+	// Verify refcounted roomMu map entry was cleaned up once all holders released.
+	h.coord.mu.Lock()
+	remaining := len(h.coord.roomMu)
+	h.coord.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("len(roomMu) = %d after DropRoom+flush completed, want 0", remaining)
+	}
+}
+
+func TestLiveCoordinatorCloseWaitsForInFlightFlush(t *testing.T) {
+	t.Parallel()
+	inRoom := make(chan struct{})
+	release := make(chan struct{})
+	h := newLiveHarness(t, liveHarnessOpts{
+		liveOpts: LiveOptions{Debounce: 5 * time.Millisecond},
+		wrapStore: func(st *store.Redis) store.Store {
+			return &blockingRoomStore{
+				Store:        st,
+				PushRegistry: st,
+				inRoom:       inRoom,
+				release:      release,
+			}
+		},
+	})
+	h.addIOS("iphone-close-wait", "start-close", "upd-close")
+	h.setActive(LiveSummary{Working: 1})
+
+	// Schedule triggers flush in a timer goroutine.
+	h.coord.Schedule(h.roomID)
+	<-inRoom
+
+	// Close must block until the in-flight flush finishes.
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		h.coord.Close()
+	}()
+
+	select {
+	case <-closeDone:
+		t.Fatal("Close returned before in-flight flush finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return after in-flight flush unblocked")
+	}
+}

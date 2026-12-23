@@ -22,7 +22,7 @@ func TestResolveDualNAT64(t *testing.T) {
 	origResolve := resolveUDPAddr
 	t.Cleanup(func() { resolveUDPAddr = origResolve })
 
-	resolveUDPAddr = func(network, address string) (*net.UDPAddr, error) {
+	resolveUDPAddr = func(ctx context.Context, network, address string) (*net.UDPAddr, error) {
 		switch {
 		case network == "udp4" && address == "stun-a.example:3478":
 			return &net.UDPAddr{IP: net.IPv4(198, 51, 100, 11), Port: 3478}, nil
@@ -39,7 +39,7 @@ func TestResolveDualNAT64(t *testing.T) {
 		case network == "udp6" && address == "192.0.2.10:3478":
 			return nil, errors.New("no AAAA")
 		default:
-			return net.ResolveUDPAddr(network, address)
+			return resolveUDPAddrCtx(ctx, network, address)
 		}
 	}
 

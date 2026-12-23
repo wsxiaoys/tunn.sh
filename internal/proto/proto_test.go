@@ -1364,3 +1364,46 @@ func TestWelcomeDownloadURLJSON(t *testing.T) {
 		t.Fatalf("empty DownloadURL must be omitted: %s", b)
 	}
 }
+
+type bufReadWriteCloser struct {
+	*bytes.Reader
+}
+
+func (bufReadWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
+func (bufReadWriteCloser) Close() error                { return nil }
+
+func TestConnRecvBoundsLine(t *testing.T) {
+	t.Parallel()
+
+	t.Run("normal_and_eof_partial_line", func(t *testing.T) {
+		raw := "{\"type\":\"hello\",\"version\":1}\n{\"type\":\"welcome\",\"room\":\"r1\"}"
+		c := NewConn(bufReadWriteCloser{bytes.NewReader([]byte(raw))})
+		m1, err := c.Recv()
+		if err != nil || m1.Type != TypeHello || m1.Version != 1 {
+			t.Fatalf("Recv 1 = (%+v, %v), want hello v1", m1, err)
+		}
+		m2, err := c.Recv()
+		if err != nil || m2.Type != TypeWelcome || m2.Room != "r1" {
+			t.Fatalf("Recv 2 (EOF without trailing newline) = (%+v, %v), want welcome r1", m2, err)
+		}
+		if _, err := c.Recv(); !errors.Is(err, io.EOF) {
+			t.Fatalf("Recv 3 = %v, want io.EOF", err)
+		}
+	})
+
+	t.Run("oversized_with_newline", func(t *testing.T) {
+		big := `{"type":"hello","host_key":"` + strings.Repeat("a", maxControlLine) + "\"}\n"
+		c := NewConn(bufReadWriteCloser{bytes.NewReader([]byte(big))})
+		if _, err := c.Recv(); err == nil || !strings.Contains(err.Error(), "line too long") {
+			t.Fatalf("Recv(oversized) = %v, want line too long", err)
+		}
+	})
+
+	t.Run("oversized_without_newline", func(t *testing.T) {
+		big := strings.Repeat("x", maxControlLine+1024)
+		c := NewConn(bufReadWriteCloser{bytes.NewReader([]byte(big))})
+		if _, err := c.Recv(); err == nil || !strings.Contains(err.Error(), "line too long") {
+			t.Fatalf("Recv(oversized no newline) = %v, want line too long", err)
+		}
+	})
+}

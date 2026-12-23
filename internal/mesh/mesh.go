@@ -282,6 +282,11 @@ func yamuxConfig() *yamux.Config {
 	return cfg
 }
 
+// handshakeTimeout bounds the initial control-stream accept and hello read on
+// a new node tunnel so a silent or half-open yamux session cannot pin a Serve
+// goroutine indefinitely. Overridable in tests.
+var handshakeTimeout = 10 * time.Second
+
 // Serve runs a node tunnel on conn (the node's `tunn.sh` subsystem channel)
 // for the caller's key. publicIP is the node's observed TCP source IP at this
 // edge ("" when unknown); it is recorded on the node and its lease so a
@@ -293,14 +298,30 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	}
 	defer sess.Close()
 
+	ht := handshakeTimeout
+	var hsTimer *time.Timer
+	if ht > 0 {
+		hsTimer = time.AfterFunc(ht, func() { _ = sess.Close() })
+		defer hsTimer.Stop()
+	}
+
 	st, err := sess.AcceptStream()
 	if err != nil {
 		return fmt.Errorf("accept control stream: %w", err)
 	}
+	if ht > 0 {
+		_ = st.SetReadDeadline(time.Now().Add(ht))
+	}
 	ctrl := proto.NewConn(st)
 	hello, err := ctrl.Recv()
+	if hsTimer != nil {
+		hsTimer.Stop()
+	}
 	if err != nil || hello.Type != proto.TypeHello {
 		return fmt.Errorf("expected hello: %v", err)
+	}
+	if ht > 0 {
+		_ = st.SetReadDeadline(time.Time{})
 	}
 	fail := func(e error) error {
 		_ = ctrl.Send(proto.Msg{Type: proto.TypeError, Error: e.Error()})

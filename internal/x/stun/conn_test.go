@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 )
@@ -830,7 +831,7 @@ func TestResolveDualCancel(t *testing.T) {
 	exited := make(chan struct{}, 2)
 
 	origResolve := resolveUDPAddr
-	resolveUDPAddr = func(_, _ string) (*net.UDPAddr, error) {
+	resolveUDPAddr = func(_ context.Context, _, _ string) (*net.UDPAddr, error) {
 		entered <- struct{}{}
 		<-release
 		exited <- struct{}{}
@@ -873,7 +874,7 @@ func TestResolveV6Cancel(t *testing.T) {
 	exited := make(chan struct{}, 1)
 
 	origResolve := resolveUDPAddr
-	resolveUDPAddr = func(_, _ string) (*net.UDPAddr, error) {
+	resolveUDPAddr = func(_ context.Context, _, _ string) (*net.UDPAddr, error) {
 		entered <- struct{}{}
 		<-release
 		exited <- struct{}{}
@@ -1441,5 +1442,100 @@ func TestNATResultEffectiveMapped(t *testing.T) {
 				t.Errorf("EffectiveLeg() = %d, want %d", got, tc.wantLeg)
 			}
 		})
+	}
+}
+
+func TestResolveUDPAddrCtxLiteralsAndFamily(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Literal IPv4 works on udp4 and udp, rejected on udp6.
+	a4, err := resolveUDPAddrCtx(ctx, "udp4", "192.0.2.1:3478")
+	if err != nil || a4.String() != "192.0.2.1:3478" {
+		t.Fatalf("udp4 literal = (%v, %v)", a4, err)
+	}
+	if _, err := resolveUDPAddrCtx(ctx, "udp6", "192.0.2.1:3478"); err == nil {
+		t.Fatal("udp6 accepted IPv4 literal, want error")
+	}
+
+	// Literal IPv6 with %zone works on udp6 and preserves zone, rejected on udp4.
+	a6, err := resolveUDPAddrCtx(ctx, "udp6", "[fe80::1%eth0]:3478")
+	if err != nil || a6.Zone != "eth0" || a6.Port != 3478 {
+		t.Fatalf("udp6 literal with zone = (%+v, %v)", a6, err)
+	}
+	if _, err := resolveUDPAddrCtx(ctx, "udp4", "[2001:db8::1]:3478"); err == nil {
+		t.Fatal("udp4 accepted IPv6 literal, want error")
+	}
+
+	// Canceled context fails hostname lookup promptly.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := resolveUDPAddrCtx(cctx, "udp4", "example.invalid:3478"); err == nil {
+		t.Fatal("canceled hostname lookup succeeded, want error")
+	}
+}
+
+type cancelDeadlineConn struct {
+	mu           sync.Mutex
+	deadlines    []time.Time
+	deadlineWake chan struct{}
+	reading      chan struct{}
+	readOnce     sync.Once
+}
+
+func (c *cancelDeadlineConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+
+func (c *cancelDeadlineConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadlines = append(c.deadlines, t)
+	c.mu.Unlock()
+	if !t.IsZero() && !t.After(time.Now()) {
+		select {
+		case c.deadlineWake <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+func (c *cancelDeadlineConn) ReadFrom(_ []byte) (int, net.Addr, error) {
+	c.readOnce.Do(func() { close(c.reading) })
+	<-c.deadlineWake
+	return 0, nil, &timeoutErr{}
+}
+
+func TestBindRTTCancelUnblocksAndClearsDeadline(t *testing.T) {
+	t.Parallel()
+	pc := &cancelDeadlineConn{
+		deadlineWake: make(chan struct{}, 1),
+		reading:      make(chan struct{}),
+	}
+	cl := client{timeout: 30 * time.Second, retries: 1}
+	ctx, cancel := context.WithCancel(context.Background())
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := cl.bindRTT(ctx, pc, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3478})
+		errCh <- err
+	}()
+
+	<-pc.reading
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("bindRTT err = %v, want context.Canceled", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("bindRTT did not unblock promptly on context cancel")
+	}
+
+	// The final SetReadDeadline call MUST be the zero time so the reused socket
+	// is never poisoned by a late cancel nudge.
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if len(pc.deadlines) == 0 || !pc.deadlines[len(pc.deadlines)-1].IsZero() {
+		t.Fatalf("last SetReadDeadline = %v, want zero time (all=%v)", pc.deadlines[len(pc.deadlines)-1], pc.deadlines)
 	}
 }

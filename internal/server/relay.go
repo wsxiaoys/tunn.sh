@@ -61,6 +61,10 @@ const externalRelayMaxBody = 16 << 10
 // upstream's cache_ttl_sec response field.
 const maxAmpNegCacheTTL = 300 * time.Second
 
+// maxAmpNegCacheEntries bounds the size of Server.ampNegCache so a flood of
+// rooms cannot grow the negative-cache map without limit.
+const maxAmpNegCacheEntries = 4096
+
 // ampNow returns the current time for amp negative-cache expiry checks. It is
 // a variable so tests can advance time without sleeping.
 var ampNow = time.Now
@@ -347,14 +351,40 @@ func (s *Server) setAmpNegCache(upstreamName, roomID string, ttlSec int) {
 	if maxSec := int(maxAmpNegCacheTTL / time.Second); ttlSec > maxSec {
 		ttlSec = maxSec
 	}
+	now := ampNow()
 	ttl := time.Duration(ttlSec) * time.Second
-	exp := ampNow().Add(ttl)
+	exp := now.Add(ttl)
+	key := ampNegCacheKey{upstream: upstreamName, roomID: roomID}
 	s.ampNegCacheMu.Lock()
+	defer s.ampNegCacheMu.Unlock()
 	if s.ampNegCache == nil {
 		s.ampNegCache = make(map[ampNegCacheKey]time.Time)
 	}
-	s.ampNegCache[ampNegCacheKey{upstream: upstreamName, roomID: roomID}] = exp
-	s.ampNegCacheMu.Unlock()
+	if _, exists := s.ampNegCache[key]; !exists && len(s.ampNegCache) >= maxAmpNegCacheEntries {
+		for k, e := range s.ampNegCache {
+			if !now.Before(e) {
+				delete(s.ampNegCache, k)
+			}
+		}
+		if len(s.ampNegCache) >= maxAmpNegCacheEntries {
+			var (
+				evictKey ampNegCacheKey
+				evictExp time.Time
+				first    = true
+			)
+			for k, e := range s.ampNegCache {
+				if first || e.Before(evictExp) {
+					evictKey = k
+					evictExp = e
+					first = false
+				}
+			}
+			if !first {
+				delete(s.ampNegCache, evictKey)
+			}
+		}
+	}
+	s.ampNegCache[key] = exp
 }
 
 func (s *Server) queryAmpUpstreams(ctx context.Context, names []string, payload ampRequest, timeout time.Duration) []externalRelay {
