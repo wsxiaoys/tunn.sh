@@ -72,7 +72,9 @@ func (c *Client) prepareProbeLocked(
 	}
 	loopCtx, loopCancel := context.WithCancel(context.Background())
 	c.probeCancel = loopCancel
+	c.monitorWG.Add(1)
 	return func() {
+		defer c.monitorWG.Done()
 		c.sessionMonitorLoop(loopCtx, loopCancel, node, myGen, ms, st, relayName, curRTT, switchedAt, closedCh, hasStats)
 	}
 }
@@ -187,7 +189,9 @@ func (c *Client) sessionMonitorLoop(
 		opts pathscore.SwitchOpts,
 	) {
 		probePending++
+		c.monitorWG.Add(1)
 		go func() {
+			defer c.monitorWG.Done()
 			dctx, dcancel := context.WithTimeout(pctx, c.peerRelayProbeTimeout)
 			if len(exclude) > 0 {
 				dctx = WithExcludePeerRelays(dctx, exclude)
@@ -391,14 +395,14 @@ func (c *Client) sessionMonitorLoop(
 
 			if curStatus == StatusPeerRelay && degradedTrigger {
 				stats.suspectWindows = 0
-				if curRelayName != "" {
-					c.markRelayDegraded(node, curRelayName)
-				}
 				if probePending > 0 && probeEmergency {
 					continue
 				}
 				if !nextDegradeProbeAt.IsZero() && now.Before(nextDegradeProbeAt) {
 					continue
+				}
+				if curRelayName != "" {
+					c.markRelayDegraded(node, curRelayName)
 				}
 				c.logf("exit: peer-relay degraded node=%s relay=%s rtt=%s loss=%.0f%%",
 					node.Name, curRelayName, curRTT.Round(time.Millisecond), curLoss*100)

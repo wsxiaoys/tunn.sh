@@ -3,6 +3,7 @@ package dial
 import (
 	"context"
 	"errors"
+	"net"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -746,8 +747,18 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			measuredRTT time.Duration
 			toPublish   *winner
 		)
+		roamRebind := tier == pathPeerRelay && candTier == pathPeerRelay &&
+			w.tempRetired != nil && w.tempBindEpoch > 0 &&
+			w.relayName != "" && w.relayName == r.pathCtrl.activePeerRelayName()
 		candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
 			hasLoss := w.handshakeLost > 0 || (checkLoss && qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore)
+			if roamRebind {
+				if hasLoss || reattachRTT <= 0 || reattachRTT >= DirectDegradeHardRTT {
+					return false
+				}
+				measuredRTT = reattachRTT
+				return true
+			}
 			if !r.pathCtrl.canSwitchTo(pathSnapshot{
 				Tier:    candTier,
 				Kind:    w.kind,
@@ -775,16 +786,22 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			continue
 		}
 		if swapErr != nil {
-			r.dbg("upgrade: swap to %s failed: %v", w.kind, swapErr)
+			if ctx.Err() == nil && !errors.Is(swapErr, resume.ErrClosed) && !errors.Is(swapErr, net.ErrClosed) {
+				r.dbg("upgrade: swap to %s failed: %v", w.kind, swapErr)
+			}
 			delay = scheduleNonDirect(r.pathCtrl.recordUpgradeResult(candTier, outcomeProbeFailed, r.clockNow(), r.upgradeBackoff))
 			continue
 		}
-		if w.tempRetired != nil && candTier == pathDirect {
-			var promoteConn *quic.Conn
-			if qp, isQP := w.rw.(*quicPipe); isQP {
-				promoteConn = qp.activeConn()
-			}
-			if promoteConn != nil && r.promoteRetiredDirectUDP(ctx, promoteConn, w.tempRetired, &r.waiter) {
+		if w.tempRetired != nil {
+			if candTier == pathDirect {
+				var promoteConn *quic.Conn
+				if qp, isQP := w.rw.(*quicPipe); isQP {
+					promoteConn = qp.activeConn()
+				}
+				if promoteConn != nil && r.promoteRetiredDirectUDP(ctx, promoteConn, w.tempRetired, &r.waiter) {
+					r.pathCtrl.advanceUDPBoundEpoch(w.tempBindEpoch)
+				}
+			} else if candTier == pathPeerRelay && w.tempBindEpoch > 0 {
 				r.pathCtrl.advanceUDPBoundEpoch(w.tempBindEpoch)
 			}
 		}
@@ -1042,7 +1059,12 @@ func (r *runner) probeUpgradeOnTempSocket(ctx, pctx context.Context, allowPeerRe
 func upgradeNoWinnerReason(err error) string {
 	var npe *noPathError
 	switch {
-	case err == nil, errors.As(err, &npe):
+	case err == nil:
+		return "no candidate answered"
+	case errors.As(err, &npe):
+		if npe.rejected {
+			return "candidates rejected"
+		}
 		return "no candidate answered"
 	default:
 		return err.Error()

@@ -177,10 +177,19 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 		return exit.DialResult{}, exit.ErrNoExitNode
 	}
 	dcfg := cfg.BuildDialConfig(ctx, target)
-	logf(cfg.Log, cfg.LogPrefix, "dial exit target=%s", target)
+	mode := "auto"
+	switch {
+	case dcfg.PeerRelayOnly:
+		mode = "peer-relay"
+	case dcfg.DirectOnly:
+		mode = "direct"
+	}
+	logf(cfg.Log, cfg.LogPrefix, "dial exit target=%s mode=%s", target, mode)
 	ec, err := dial.DialExitQUIC(ctx, dcfg)
 	if err != nil {
-		logf(cfg.Log, cfg.LogPrefix, "dial exit quic failed target=%s err=%v", target, err)
+		if !(errors.Is(err, context.Canceled) && ctx.Err() != nil) {
+			logf(cfg.Log, cfg.LogPrefix, "dial exit quic failed target=%s mode=%s err=%v", target, mode, err)
+		}
 		return exit.DialResult{}, MapExitDialError(err)
 	}
 	sess, err := exit.DialSession(ctx, ec.Conn, nil, cfg.SignerSource)

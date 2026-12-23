@@ -2151,3 +2151,162 @@ func TestSessionStatsTrackerSilentBlackholeNoFalsePositive(t *testing.T) {
 		}
 	})
 }
+
+func TestClientPeerRelayDegradedCallbackFiresOnceWhileEmergencyInFlight(t *testing.T) {
+	relay1 := newFakeStatsExitSession("amp-1", SessionStats{
+		SmoothedRTT:     40 * time.Millisecond,
+		PacketsSent:     10,
+		PacketsReceived: 10,
+	})
+
+	probeStarted := make(chan struct{}, 4)
+	releaseProbe := make(chan struct{})
+	var degradedCalls atomic.Int32
+
+	c := NewClient(ClientConfig{
+		ProbeDelay:            10 * time.Second,
+		HealthCheckInterval:   15 * time.Millisecond,
+		PeerRelayProbeTimeout: 5 * time.Second,
+		OnPeerRelayDegraded: func(node ExitNode, relayName string) {
+			degradedCalls.Add(1)
+		},
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{
+				Session:   relay1,
+				PathKind:  "peer-relay",
+				RelayName: "amp-1",
+				RTT:       40 * time.Millisecond,
+			}, nil
+		},
+		DirectDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			select {
+			case probeStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseProbe:
+				return DialResult{}, errors.New("direct unavailable")
+			case <-ctx.Done():
+				return DialResult{}, ctx.Err()
+			}
+		},
+	})
+	defer func() {
+		close(releaseProbe)
+		_ = c.Close()
+	}()
+
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-node"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	// Drive severe loss across consecutive health ticks so the monitor confirms
+	// degradation (2 suspect windows), launches the emergency probe, and
+	// continues ticking while the emergency probe is blocked in flight.
+	doneFeed := make(chan struct{})
+	go func() {
+		var sent, lost uint64 = 10, 0
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-doneFeed:
+				return
+			case <-ticker.C:
+				sent += 20
+				lost += 15
+				relay1.setStats(SessionStats{
+					SmoothedRTT:     600 * time.Millisecond,
+					PacketsSent:     sent,
+					PacketsLost:     lost,
+					PacketsReceived: sent - lost,
+				})
+			}
+		}
+	}()
+	defer close(doneFeed)
+
+	select {
+	case <-probeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for emergency probe to start")
+	}
+
+	// Wait through several more healthCheckInterval ticks while the emergency
+	// probe is still in flight and severe loss continues.
+	time.Sleep(150 * time.Millisecond)
+
+	if got := degradedCalls.Load(); got != 1 {
+		t.Fatalf("OnPeerRelayDegraded fired %d times while emergency probe in flight, want 1", got)
+	}
+}
+
+func TestClientCloseWaitsForInFlightProbeGoroutines(t *testing.T) {
+	sess := newFakeStatsExitSession("direct-wan", SessionStats{
+		SmoothedRTT:     250 * time.Millisecond,
+		PacketsSent:     10,
+		PacketsReceived: 10,
+	})
+
+	probeEntered := make(chan struct{})
+	probeExiting := make(chan struct{})
+	var probeExited atomic.Bool
+
+	c := NewClient(ClientConfig{
+		ProbeDelay:            10 * time.Millisecond,
+		HealthCheckInterval:   50 * time.Millisecond,
+		PeerRelayRTTThreshold: 100 * time.Millisecond,
+		PeerRelayProbeTimeout: 5 * time.Second,
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{
+				Session:  sess,
+				PathKind: "direct-wan",
+				RTT:      250 * time.Millisecond,
+			}, nil
+		},
+		PeerRelayDial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			close(probeEntered)
+			<-ctx.Done()
+			<-probeExiting
+			probeExited.Store(true)
+			return DialResult{}, ctx.Err()
+		},
+	})
+
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-close-wait"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	select {
+	case <-probeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background probe to start")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- c.Close()
+	}()
+
+	// Close() must block until the in-flight probe goroutine finishes exiting.
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close() returned prematurely (%v) while probe goroutine was still running (probeExited=%v)", err, probeExited.Load())
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	close(probeExiting)
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() did not return after in-flight probe goroutine exited")
+	}
+
+	if !probeExited.Load() {
+		t.Fatal("Close() returned before probe goroutine finished")
+	}
+}

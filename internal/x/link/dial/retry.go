@@ -31,7 +31,8 @@ var ErrNoDirectPath = errors.New("no path")
 // retry loop recognize it via errors.Is(err, ErrNoDirectPath) without string
 // matching while preserving the exact user-visible error text.
 type noPathError struct {
-	target string
+	target   string
+	rejected bool
 }
 
 func (e *noPathError) Error() string {

@@ -691,12 +691,16 @@ func (r *runner) trySwapPeerRelayDegrade(ctx context.Context, cl *resume.Client,
 		r.dbg("peer-relay degrade: %s swap failed/rejected (cand=%s vs peer-relay=%s): %v", w.kind, candRTT, info.rtt, swapErr)
 		return false
 	}
-	if w.tempRetired != nil && candTier == pathDirect {
-		var promoteConn *quic.Conn
-		if qp, isQP := w.rw.(*quicPipe); isQP {
-			promoteConn = qp.activeConn()
-		}
-		if promoteConn != nil && r.promoteRetiredDirectUDP(ctx, promoteConn, w.tempRetired, &r.waiter) {
+	if w.tempRetired != nil {
+		if candTier == pathDirect {
+			var promoteConn *quic.Conn
+			if qp, isQP := w.rw.(*quicPipe); isQP {
+				promoteConn = qp.activeConn()
+			}
+			if promoteConn != nil && r.promoteRetiredDirectUDP(ctx, promoteConn, w.tempRetired, &r.waiter) {
+				r.pathCtrl.advanceUDPBoundEpoch(w.tempBindEpoch)
+			}
+		} else if candTier == pathPeerRelay && w.tempBindEpoch > 0 {
 			r.pathCtrl.advanceUDPBoundEpoch(w.tempBindEpoch)
 		}
 	}
@@ -1063,6 +1067,7 @@ func (r *runner) probeDowngradePeerRelayGuarded(ctx context.Context, gen, roamEp
 	defer cancel()
 
 	run := r.newRace()
+	run.allowRelay = true
 	run.skipPeerRelays = r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow())
 	cnt := newCounter()
 	ch := make(chan *winner, 4)
