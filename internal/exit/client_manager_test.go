@@ -1946,13 +1946,18 @@ func TestClientPeerRelaySilentBlackholeFailsOverToHealthyAMP(t *testing.T) {
 	})
 
 	// Feed 2 consecutive silent-blackhole windows (PacketsSent +10, PacketsReceived frozen, PacketsLost 0).
+	// Wait for the health loop to sample the first window before injecting the second so
+	// timer-jittered runners cannot coalesce 100 -> 120 into a single window.
+	n := relay1.statsCalls.Load()
 	relay1.setStats(SessionStats{
 		SmoothedRTT:     50 * time.Millisecond,
 		PacketsSent:     110,
 		PacketsReceived: 80,
 		PacketsLost:     0,
 	})
-	time.Sleep(25 * time.Millisecond)
+	eventually(t, 2*time.Second, "first blackhole window sampled", func() bool {
+		return relay1.statsCalls.Load() >= n+1
+	})
 	relay1.setStats(SessionStats{
 		SmoothedRTT:     50 * time.Millisecond,
 		PacketsSent:     120,
