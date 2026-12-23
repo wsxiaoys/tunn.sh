@@ -1002,6 +1002,57 @@ func (s *linkSim) RouteCount() int {
 	return len(s.routes)
 }
 
+func (s *linkSim) LinkStateHistory() []bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.linkStates)
+}
+
+func (s *linkSim) ReconnectHistory() []link.ReconnectStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.reconnects)
+}
+
+func (s *linkSim) WaitForBackoffCount(minBackoffs int, timeout time.Duration) (int, bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		s.mu.Lock()
+		n := 0
+		for _, st := range s.reconnects {
+			if st.Phase == "backoff" {
+				n++
+			}
+		}
+		s.mu.Unlock()
+		if n >= minBackoffs {
+			return n, true
+		}
+		if time.Now().After(deadline) {
+			return n, false
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func (s *linkSim) WaitForLinkState(afterIdx int, want bool, timeout time.Duration) (int, bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		s.mu.Lock()
+		for i := afterIdx; i < len(s.linkStates); i++ {
+			if s.linkStates[i] == want {
+				s.mu.Unlock()
+				return i, true
+			}
+		}
+		s.mu.Unlock()
+		if time.Now().After(deadline) {
+			return -1, false
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 func (s *linkSim) WaitForRoute(timeout time.Duration, afterIdx int, wantKinds ...string) (link.Route, bool) {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
