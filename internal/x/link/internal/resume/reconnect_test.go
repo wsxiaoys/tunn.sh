@@ -865,3 +865,64 @@ func TestReattachNotBlockedByStalledPrevGenWrite(t *testing.T) {
 		t.Fatalf("gen-2 data = %q, want %q", string(got), want)
 	}
 }
+
+type testFatalErr struct{ msg string }
+
+func (e testFatalErr) Error() string { return e.msg }
+func (e testFatalErr) Fatal() bool   { return true }
+
+func TestClientRunTerminatesImmediatelyOnFatalDialError(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	fatalErr := testFatalErr{msg: "permission denied"}
+	ccfg := ClientDefaults()
+	ccfg.GraceTTL = time.Minute
+	ccfg.Backoff = []time.Duration{5 * time.Millisecond}
+
+	cl, err := NewClient(func() (net.Conn, error) {
+		n := attempts.Add(1)
+		if n == 1 {
+			return nil, errors.New("transient dial error")
+		}
+		return nil, fatalErr
+	}, ccfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	runErr := make(chan error, 1)
+	start := time.Now()
+	go func() { runErr <- cl.Run(context.Background()) }()
+
+	// Blocked reader must wake immediately once fatal dial error terminates Run.
+	readDone := make(chan error, 1)
+	go func() {
+		var buf [16]byte
+		_, err := cl.Conn().Read(buf[:])
+		readDone <- err
+	}()
+
+	select {
+	case err := <-runErr:
+		if !errors.Is(err, fatalErr) {
+			t.Fatalf("Run err = %v, want %v", err, fatalErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Client.Run did not terminate promptly on fatal dial error")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Client.Run took %v, want immediate termination without GraceTTL wait", d)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("dial attempts = %d, want 2 (1 transient retry + 1 fatal stop)", got)
+	}
+	select {
+	case err := <-readDone:
+		if err == nil {
+			t.Fatal("blocked Read returned nil after fatal termination")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked Read did not wake after fatal termination")
+	}
+}
