@@ -60,6 +60,10 @@ func (s *Server) punchExchange(ctx context.Context, key, arg string, reqLine []b
 		return nil, err
 	}
 	defer stream.Close()
+	stopCancel := context.AfterFunc(ctx, func() {
+		stream.Close()
+	})
+	defer stopCancel()
 	var timedOut atomic.Bool
 	timer := time.AfterFunc(punchTimeout, func() {
 		timedOut.Store(true)
@@ -68,6 +72,9 @@ func (s *Server) punchExchange(ctx context.Context, key, arg string, reqLine []b
 	defer timer.Stop()
 	line, err := proto.ReadRawLine(stream)
 	if err != nil {
+		if ctx.Err() != nil && !timedOut.Load() {
+			return nil, ctx.Err()
+		}
 		if timedOut.Load() {
 			s.metrics.IncSignal("punch", "timeout")
 		} else {

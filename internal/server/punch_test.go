@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"strings"
@@ -251,5 +252,63 @@ func TestPunchTimeoutCleanup(t *testing.T) {
 	case <-tornDown:
 	case <-time.After(time.Second):
 		t.Fatal("the node's punch stream was not torn down on timeout")
+	}
+}
+
+func TestSignalPunchAbortsOnContextCancel(t *testing.T) {
+	s, room, adminPK := punchServer(t)
+	s.metrics = metrics.New("")
+	gpuKey := testKey(t)
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	sess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+		HostKey:  fakeNodeHostKey,
+	})
+
+	streamClosed := make(chan struct{})
+	go func() {
+		defer close(streamClosed)
+		st, err := sess.AcceptStream()
+		if err != nil {
+			return
+		}
+		if _, err := proto.ReadStreamHeader(st); err != nil {
+			st.Close()
+			return
+		}
+		_, _ = io.Copy(io.Discard, st) // stall until server closes stream on ctx cancel
+	}()
+	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	payload, _ := json.Marshal(link.PunchReq{Token: "tok-cancel"})
+	errCh := make(chan proto.SignalResp, 1)
+	start := time.Now()
+	go func() {
+		errCh <- s.handleSignal(ctx, store.KeyString(adminPK), "", proto.SignalReq{
+			ID: 1, Op: proto.SignalOpPunch, Target: "gpu", Payload: payload,
+		})
+	}()
+	time.Sleep(40 * time.Millisecond)
+	cancel()
+
+	select {
+	case r := <-errCh:
+		if r.OK {
+			t.Fatalf("handleSignal after cancel = %+v, want error", r)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("punchExchange did not abort promptly on ctx cancel")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("punchExchange took %v after cancel, want < 1s", d)
+	}
+	select {
+	case <-streamClosed:
+	case <-time.After(time.Second):
+		t.Fatal("node punch stream was not closed on ctx cancel")
 	}
 }

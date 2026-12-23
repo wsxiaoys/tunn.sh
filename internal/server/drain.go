@@ -110,6 +110,9 @@ func (s *Server) stopAccepting() {
 // closeAll ends every connection left: SSH (node tunnels, ssh -J callers,
 // the TUI), the relay's, and the sessions to peer edges.
 func (s *Server) closeAll() {
+	if s.shutdownCancel != nil {
+		s.shutdownCancel()
+	}
 	if s.SSH != nil {
 		_ = s.SSH.Close()
 	}
