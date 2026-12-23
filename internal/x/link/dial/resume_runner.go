@@ -233,7 +233,20 @@ const (
 	// fastRedialRelayTimeout bounds the central-relay dial in fastRedial so a
 	// silent TCP SYN blackhole cannot wedge recovery for OS SYN timeout
 	// (75-127s) instead of falling through to known direct candidates / retry.
-	fastRedialRelayTimeout = 5 * time.Second
+	//
+	// Invariant: MUST stay strictly greater than relayssh.relaySetupTimeout
+	// (5s) and cli.controlMasterProbeTimeout (5s). When a pooled relay
+	// connection created after detachAt becomes silently blackholed,
+	// relayssh.setup() only retires the dead connection when its own 5s setup
+	// timer fires while the caller's context is still alive (ctx.Err() == nil).
+	// If fastRedialRelayTimeout <= relaySetupTimeout, fastRedial's timer fires
+	// first, setup() treats the call as caller-abandoned without retiring the
+	// dead connection, and repeated redials keep hitting the same poisoned pool
+	// entry until the 30s keepalive kills it. At 8s, setup() fires at 5s,
+	// retires the dead connection, and leaves ~3s for withRelay to dial a fresh
+	// connection in the same redial (while a truly blackholed TCP SYN still
+	// times out at 5s inside dialRelayClient).
+	fastRedialRelayTimeout = 8 * time.Second
 	// raceRedialTimeout bounds one fallback raceRedial attempt so a blackholed
 	// relay + direct outage returns cleanly to resume.Client for retry.
 	raceRedialTimeout = 8 * time.Second

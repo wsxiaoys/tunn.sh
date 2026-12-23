@@ -20,6 +20,10 @@ import (
 // long-lived runner context for the OS timeout, past the resume client's 10 s
 // handshake deadline, so its retry loop could never make progress. The
 // request/response exchanges keep their own, longer bounds (PunchTimeout &c).
+//
+// Keep strictly less than dial.fastRedialRelayTimeout (8s) so setup() fires
+// before fastRedial cancels its relay context and can retire a stalled pooled
+// connection instead of treating the expiry as caller-abandoned.
 const relaySetupTimeout = 5 * time.Second
 
 // RelayClientConfig configures the in-process RelayTransport. Relay is an ssh

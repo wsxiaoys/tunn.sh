@@ -462,3 +462,104 @@ func TestLinkSimCentralRelayDropDuringUpgradeRace(t *testing.T) {
 	_ = conn.Close()
 	drv.WaitReader()
 }
+
+// TestLinkSimTotalMultiPathBlackholeAndRecovery verifies that a complete
+// multi-path network outage (direct + peer-relay + central relay all blackholed)
+// lasting through multiple resume.Client redial failures and backoff cycles
+// recovers automatically once connectivity returns, with zero byte loss and
+// ResumeSessionCount == 1.
+func TestLinkSimTotalMultiPathBlackholeAndRecovery(t *testing.T) {
+	t.Parallel()
+
+	opts := defaultSimOptions(107)
+	opts.numPeerRelays = 1
+	opts.pingInterval = 200 * time.Millisecond
+	opts.upgradeWindow = 400 * time.Millisecond
+	opts.upgradeDelay = 200 * time.Millisecond
+	opts.upgradeCooldown = 300 * time.Millisecond
+	opts.upgradeBackoff = []time.Duration{250 * time.Millisecond, 400 * time.Millisecond}
+	sim := newLinkSim(t, opts)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	conn, err := sim.Dial(ctx)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+
+	if _, ok := sim.WaitForRoute(5*time.Second, 0, "direct", "direct-wan"); !ok {
+		t.Fatalf("expected initial direct route, got history=%v", sim.RouteHistory())
+	}
+
+	drv := newStreamDriver(conn)
+	defer drv.Close()
+	stopWriter := drv.StartContinuousWriter(20*time.Millisecond, 512)
+
+	if err := drv.WaitAcked(10, 5*time.Second); err != nil {
+		t.Fatalf("pre-blackhole streaming failed: %v", err)
+	}
+
+	// Inject a total multi-path blackhole: direct UDP 100% dropped, peer-relay
+	// 100% dropped, central relay signaling blackholed, and central relay dials
+	// timing out quickly so resume.Client exercises multiple failed redial +
+	// backoff cycles within a few seconds.
+	linkIdxBefore := len(sim.LinkStateHistory())
+	sim.BlackholeDirect(true)
+	for _, pr := range sim.peerRelays {
+		sim.BlackholePeerRelay(pr, true)
+	}
+	sim.relay.SetSignalBlackhole(true)
+	sim.relay.SetDialRelayDelay(150 * time.Millisecond)
+	sim.relay.SetDialRelayError(context.DeadlineExceeded)
+	sim.TriggerProbe()
+
+	downIdx, ok := sim.WaitForLinkState(linkIdxBefore, false, 6*time.Second)
+	if !ok {
+		t.Fatalf("session did not detach under total blackhole; linkStates=%v", sim.LinkStateHistory())
+	}
+
+	// Wait until multiple redial attempts have failed and entered backoff.
+	backoffs, ok := sim.WaitForBackoffCount(3, 12*time.Second)
+	if !ok {
+		t.Fatalf("expected >= 3 failed redial backoff cycles during total blackhole, got %d (reconnects=%+v)",
+			backoffs, sim.ReconnectHistory())
+	}
+	t.Logf("observed %d redial backoff cycles during total multi-path blackhole", backoffs)
+
+	// Restore all paths and verify automatic recovery on the same resume session.
+	recoverAt := time.Now()
+	sim.relay.SetDialRelayError(nil)
+	sim.relay.SetDialRelayDelay(0)
+	sim.relay.SetSignalBlackhole(false)
+	for _, pr := range sim.peerRelays {
+		sim.BlackholePeerRelay(pr, false)
+	}
+	sim.BlackholeDirect(false)
+
+	if _, ok := sim.WaitForLinkState(downIdx+1, true, 10*time.Second); !ok {
+		t.Fatalf("session did not automatically recover after network restored; linkStates=%v reconnects=%+v",
+			sim.LinkStateHistory(), sim.ReconnectHistory())
+	}
+	t.Logf("recovered automatically after total multi-path blackhole in %s", time.Since(recoverAt))
+
+	_, ackedAtRecovery, _, _ := drv.Stats()
+	if err := drv.WaitAcked(ackedAtRecovery+20, 8*time.Second); err != nil {
+		t.Fatalf("post-recovery streaming failed: %v (routes=%v)", err, sim.RouteHistory())
+	}
+
+	stopWriter()
+	sent, _, _, _ := drv.Stats()
+	if err := drv.WaitAcked(sent, 5*time.Second); err != nil {
+		t.Fatalf("final drain failed: %v", err)
+	}
+	if err := drv.IntegrityErr(); err != nil {
+		t.Fatalf("byte integrity violation: %v", err)
+	}
+	if n := sim.targetLn.ResumeSessionCount(); n != 1 {
+		t.Fatalf("ResumeSessionCount = %d, want 1", n)
+	}
+	_ = conn.Close()
+	drv.WaitReader()
+}
