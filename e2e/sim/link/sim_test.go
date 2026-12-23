@@ -508,11 +508,14 @@ type simPeerRelay struct {
 // ── Link Simulation Fixture ─────────────────────────────────────────────────
 
 type simOptions struct {
-	seed             int64
-	callerNAT        natlab.NATKind
-	targetNAT        natlab.NATKind
-	directCandidates bool
-	numPeerRelays    int
+	seed               int64
+	callerNAT          natlab.NATKind
+	targetNAT          natlab.NATKind
+	directCandidates   bool
+	numPeerRelays      int
+	enableIPv6         bool
+	v6StatefulFirewall bool
+	splitTunnelSTUN    bool
 
 	directLatency       time.Duration
 	peerRelayLatency    time.Duration
@@ -590,14 +593,21 @@ type linkSim struct {
 	nextVNI atomic.Uint32
 	logBuf  syncBuffer
 
-	mu              sync.Mutex
-	clientEPs       []*natlab.Endpoint
-	clientPeerImp   map[netip.AddrPort]natlab.Impairment
-	peerToClientImp map[*natlab.Endpoint]natlab.Impairment
-	routes          []link.Route
-	linkStates      []bool
-	reconnects      []link.ReconnectStatus
-	routeNotify     chan struct{}
+	mu                sync.Mutex
+	callerNAT         natlab.NATKind
+	targetNAT         natlab.NATKind
+	callerV6Enabled   bool
+	callerV4Blackhole bool
+	callerV6Blackhole bool
+	callerNAT64Prefix netip.Prefix
+	callerNAT64Kind   natlab.NATKind
+	clientEPs         []*natlab.Endpoint
+	clientPeerImp     map[netip.AddrPort]natlab.Impairment
+	peerToClientImp   map[*natlab.Endpoint]natlab.Impairment
+	routes            []link.Route
+	linkStates        []bool
+	reconnects        []link.ReconnectStatus
+	routeNotify       chan struct{}
 }
 
 func newLinkSim(t *testing.T, opts simOptions) *linkSim {
@@ -610,6 +620,9 @@ func newLinkSim(t *testing.T, opts simOptions) *linkSim {
 		ctx:             ctx,
 		cancel:          cancel,
 		wan:             natlab.New(opts.seed),
+		callerNAT:       opts.callerNAT,
+		targetNAT:       opts.targetNAT,
+		callerV6Enabled: opts.enableIPv6,
 		probeCh:         make(chan struct{}, 16),
 		netChangeCh:     make(chan link.NetChange, 16),
 		clientPeerImp:   make(map[netip.AddrPort]natlab.Impairment),
@@ -636,6 +649,9 @@ func newLinkSim(t *testing.T, opts simOptions) *linkSim {
 
 	s.targetEP = s.wan.Add("target", opts.targetNAT)
 	s.targetEP.SetImpairment(natlab.Impairment{Latency: opts.directLatency})
+	if opts.enableIPv6 {
+		s.targetEP.EnableIPv6(opts.v6StatefulFirewall)
+	}
 
 	ln, err := listener.New(listener.Config{
 		HostKey:        priv,
@@ -723,14 +739,44 @@ func (s *linkSim) newPeerRelay(name string) *simPeerRelay {
 func (s *linkSim) listenClientUDP(_, _ string) (net.PacketConn, error) {
 	s.mu.Lock()
 	id := len(s.clientEPs) + 1
-	ep := s.wan.Add(fmt.Sprintf("client-%d", id), s.opts.callerNAT)
+	callerNAT := s.callerNAT
+	v6Enabled := s.callerV6Enabled
+	v4BH := s.callerV4Blackhole
+	v6BH := s.callerV6Blackhole
+	nat64Pfx := s.callerNAT64Prefix
+	nat64Kind := s.callerNAT64Kind
+
+	var ep *natlab.Endpoint
+	name := fmt.Sprintf("client-%d", id)
+	if s.opts.splitTunnelSTUN {
+		ep = s.wan.AddSplit(name, callerNAT)
+		ep.ProxyRoute(s.stunSecondary)
+	} else {
+		ep = s.wan.Add(name, callerNAT)
+	}
 	ep.SetImpairment(natlab.Impairment{Latency: s.opts.directLatency})
+	if v6Enabled {
+		ep.EnableIPv6(s.opts.v6StatefulFirewall)
+	}
+	if v4BH {
+		ep.BlackholeIPv4(true)
+	}
+	if v6BH {
+		ep.BlackholeIPv6(true)
+	}
+	if nat64Pfx.IsValid() {
+		ep.EnableNAT64(nat64Pfx, nat64Kind)
+	}
 	for peer, imp := range s.clientPeerImp {
 		ep.SetPeerImpairment(peer, imp)
 	}
 	clientAddr := ep.PublicAddr()
+	clientV6 := ep.V6Addr()
 	for peerEP, imp := range s.peerToClientImp {
 		peerEP.SetPeerImpairment(clientAddr, imp)
+		if clientV6.IsValid() {
+			peerEP.SetPeerImpairment(clientV6, imp)
+		}
 	}
 	s.clientEPs = append(s.clientEPs, ep)
 	s.mu.Unlock()
@@ -816,11 +862,18 @@ func (s *linkSim) Dial(ctx context.Context) (net.Conn, error) {
 
 func (s *linkSim) handlePunch(ctx context.Context, req link.PunchReq) link.PunchResp {
 	resp := s.targetLn.HandlePunch(ctx, req)
-	if s.opts.directCandidates && s.opts.targetNAT != natlab.Symmetric {
-		resp.Candidates = []link.Candidate{srflxCand(s.targetEP.PublicAddr())}
-	} else {
+	if !s.opts.directCandidates {
 		resp.Candidates = nil
+		return resp
 	}
+	var cands []link.Candidate
+	if s.targetEP.Kind() != natlab.Symmetric {
+		cands = append(cands, srflxCand(s.targetEP.PublicAddr()))
+	}
+	if v6 := s.targetEP.V6Addr(); v6.IsValid() {
+		cands = append(cands, hostCand(v6))
+	}
+	resp.Candidates = cands
 	return resp
 }
 
@@ -897,14 +950,24 @@ func (s *linkSim) SetDirectImpairment(imp natlab.Impairment) {
 // downlink to target->client datagrams.
 func (s *linkSim) SetDirectAsymmetricImpairment(uplink, downlink natlab.Impairment) {
 	peerAddr := s.targetEP.PublicAddr()
+	peerV6 := s.targetEP.V6Addr()
 	s.mu.Lock()
 	s.clientPeerImp[peerAddr] = uplink
+	if peerV6.IsValid() {
+		s.clientPeerImp[peerV6] = uplink
+	}
 	s.peerToClientImp[s.targetEP] = downlink
 	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
 	s.mu.Unlock()
 	for _, cep := range eps {
 		cep.SetPeerImpairment(peerAddr, uplink)
+		if peerV6.IsValid() {
+			cep.SetPeerImpairment(peerV6, uplink)
+		}
 		s.targetEP.SetPeerImpairment(cep.PublicAddr(), downlink)
+		if cv6 := cep.V6Addr(); cv6.IsValid() {
+			s.targetEP.SetPeerImpairment(cv6, downlink)
+		}
 	}
 }
 
@@ -959,6 +1022,137 @@ func (s *linkSim) RebindClientSockets() {
 		newAddr := cep.PublicAddr()
 		for peerEP, imp := range peerImps {
 			peerEP.SetPeerImpairment(newAddr, imp)
+		}
+	}
+}
+
+// SwitchCallerNAT dynamically transitions all active and future client sockets
+// to the given IPv4 NAT kind (allocating fresh external IPs and dropping stale
+// routes/pinholes).
+func (s *linkSim) SwitchCallerNAT(kind natlab.NATKind) {
+	s.mu.Lock()
+	s.callerNAT = kind
+	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
+	peerImps := make(map[*natlab.Endpoint]natlab.Impairment, len(s.peerToClientImp))
+	for k, v := range s.peerToClientImp {
+		peerImps[k] = v
+	}
+	s.mu.Unlock()
+	for _, cep := range eps {
+		cep.SwitchNAT(kind)
+		newAddr := cep.PublicAddr()
+		for peerEP, imp := range peerImps {
+			peerEP.SetPeerImpairment(newAddr, imp)
+		}
+	}
+}
+
+// SwitchTargetNAT dynamically transitions targetEP to the given IPv4 NAT kind.
+func (s *linkSim) SwitchTargetNAT(kind natlab.NATKind) {
+	oldAddr := s.targetEP.PublicAddr()
+	s.targetEP.SwitchNAT(kind)
+	newAddr := s.targetEP.PublicAddr()
+	s.mu.Lock()
+	s.targetNAT = kind
+	uplink, hasUplink := s.clientPeerImp[oldAddr]
+	if hasUplink {
+		delete(s.clientPeerImp, oldAddr)
+		s.clientPeerImp[newAddr] = uplink
+	}
+	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
+	s.mu.Unlock()
+	if hasUplink {
+		for _, cep := range eps {
+			cep.ClearPeerImpairment(oldAddr)
+			cep.SetPeerImpairment(newAddr, uplink)
+		}
+	}
+}
+
+// BlackholeCallerIPv4 enables or disables an IPv4-only blackhole on all active
+// and future client sockets.
+func (s *linkSim) BlackholeCallerIPv4(on bool) {
+	s.mu.Lock()
+	s.callerV4Blackhole = on
+	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
+	s.mu.Unlock()
+	for _, cep := range eps {
+		cep.BlackholeIPv4(on)
+	}
+}
+
+// BlackholeCallerIPv6 enables or disables an IPv6-only blackhole on all active
+// and future client sockets.
+func (s *linkSim) BlackholeCallerIPv6(on bool) {
+	s.mu.Lock()
+	s.callerV6Blackhole = on
+	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
+	s.mu.Unlock()
+	for _, cep := range eps {
+		cep.BlackholeIPv6(on)
+	}
+}
+
+// RebindCallerIPv6 roams IPv6 addresses on all active client sockets (when IPv6
+// is enabled), updating per-peer impairments for the new IPv6 addresses.
+func (s *linkSim) RebindCallerIPv6() {
+	s.mu.Lock()
+	enabled := s.callerV6Enabled
+	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
+	peerImps := make(map[*natlab.Endpoint]natlab.Impairment, len(s.peerToClientImp))
+	for k, v := range s.peerToClientImp {
+		peerImps[k] = v
+	}
+	s.mu.Unlock()
+	if !enabled {
+		return
+	}
+	for _, cep := range eps {
+		newV6 := cep.RebindIPv6(s.opts.v6StatefulFirewall)
+		for peerEP, imp := range peerImps {
+			peerEP.SetPeerImpairment(newV6, imp)
+		}
+	}
+}
+
+// SetCallerIPv6 dynamically enables or disables IPv6 on all active and future
+// client sockets.
+func (s *linkSim) SetCallerIPv6(enabled bool) {
+	s.mu.Lock()
+	s.callerV6Enabled = enabled
+	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
+	peerImps := make(map[*natlab.Endpoint]natlab.Impairment, len(s.peerToClientImp))
+	for k, v := range s.peerToClientImp {
+		peerImps[k] = v
+	}
+	s.mu.Unlock()
+	for _, cep := range eps {
+		if enabled {
+			if !cep.V6Addr().IsValid() {
+				newV6 := cep.EnableIPv6(s.opts.v6StatefulFirewall)
+				for peerEP, imp := range peerImps {
+					peerEP.SetPeerImpairment(newV6, imp)
+				}
+			}
+		} else {
+			cep.DisableIPv6()
+		}
+	}
+}
+
+// EnableCallerNAT64 configures (or disables, when prefix is invalid) NAT64 on
+// all active and future client sockets.
+func (s *linkSim) EnableCallerNAT64(prefix netip.Prefix, kind natlab.NATKind) {
+	s.mu.Lock()
+	s.callerNAT64Prefix = prefix
+	s.callerNAT64Kind = kind
+	eps := append([]*natlab.Endpoint(nil), s.clientEPs...)
+	s.mu.Unlock()
+	for _, cep := range eps {
+		if prefix.IsValid() {
+			cep.EnableNAT64(prefix, kind)
+		} else {
+			cep.DisableNAT64()
 		}
 	}
 }
@@ -1025,9 +1219,12 @@ func (s *linkSim) WaitForRoute(timeout time.Duration, afterIdx int, wantKinds ..
 
 func (s *linkSim) ClientStatsTo(dst netip.AddrPort) natlab.FlowStats {
 	s.mu.Lock()
-	clientIPs := make(map[netip.Addr]bool, len(s.clientEPs))
+	clientIPs := make(map[netip.Addr]bool, len(s.clientEPs)*2)
 	for _, ep := range s.clientEPs {
 		clientIPs[ep.PublicAddr().Addr().Unmap()] = true
+		if v6 := ep.V6Addr(); v6.IsValid() {
+			clientIPs[v6.Addr().Unmap()] = true
+		}
 	}
 	s.mu.Unlock()
 	var sum natlab.FlowStats
@@ -1283,6 +1480,10 @@ func (d *streamDriver) WaitReader() {
 
 func srflxCand(ap netip.AddrPort) link.Candidate {
 	return link.Candidate{Type: "srflx", Host: ap.Addr().String(), Port: int(ap.Port())}
+}
+
+func hostCand(ap netip.AddrPort) link.Candidate {
+	return link.Candidate{Type: "host", Host: ap.Addr().String(), Port: int(ap.Port())}
 }
 
 func randHex(n int) string {

@@ -87,6 +87,14 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	rng := rand.New(rand.NewSource(seed))
 
 	opts := defaultSimOptions(seed)
+	// Diversify topologies across seeds: Public IPv4, Cone exit, and Dual-Stack IPv4+IPv6.
+	switch seed % 3 {
+	case 1:
+		opts.exitNAT = natlab.Cone
+	case 2:
+		opts.enableIPv6 = true
+		opts.v6StatefulFirewall = true
+	}
 	opts.withAltDirectIP = true
 	opts.withSecondExit = true
 	opts.portHopInterval = 80 * time.Millisecond
@@ -139,7 +147,7 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			}
 		}
 
-		switch rng.Intn(14) {
+		switch rng.Intn(16) {
 		case 0: // Degrade direct link on exit-a or exit-b
 			target := sim.exitA
 			if rng.Intn(2) == 1 {
@@ -372,6 +380,42 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 			}()
 			wg.Wait()
 			activeNode = sim.client.SelectedNode().Name
+
+		case 14: // Dynamic client NAT switch (Cone <-> Symmetric) + roam
+			if rng.Intn(2) == 0 {
+				record(fmt.Sprintf("step %d: switch-client-nat(symmetric)+roam", step))
+				sim.SwitchClientNAT(natlab.Symmetric)
+			} else {
+				record(fmt.Sprintf("step %d: switch-client-nat(cone)+roam", step))
+				sim.SwitchClientNAT(natlab.Cone)
+			}
+			sim.client.Reset()
+			sim.dialer.ClearDegraded()
+
+		case 15: // IPv6/IPv4 family blackhole or IPv6 rebind
+			if opts.enableIPv6 {
+				switch rng.Intn(4) {
+				case 0:
+					record(fmt.Sprintf("step %d: blackhole-client-v6(true)", step))
+					sim.BlackholeClientIPv6(true)
+				case 1:
+					record(fmt.Sprintf("step %d: blackhole-client-v6(false)", step))
+					sim.BlackholeClientIPv6(false)
+				case 2:
+					record(fmt.Sprintf("step %d: rebind-client-v6+reset", step))
+					sim.RebindClientIPv6()
+					sim.client.Reset()
+				default:
+					on := rng.Intn(2) == 1
+					record(fmt.Sprintf("step %d: blackhole-client-v4(%v)", step, on))
+					sim.BlackholeClientIPv4(on)
+				}
+			} else {
+				record(fmt.Sprintf("step %d: switch-client-nat-fallback(cone)+roam", step))
+				sim.SwitchClientNAT(natlab.Cone)
+				sim.client.Reset()
+				sim.dialer.ClearDegraded()
+			}
 		}
 
 		checkBypassInvariant(fmt.Sprintf("step %d", step))
@@ -381,6 +425,9 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 
 	// Restore clean links across the entire simulated network.
 	record("restore-all-clean")
+	sim.BlackholeClientIPv4(false)
+	sim.BlackholeClientIPv6(false)
+	sim.SwitchClientNAT(natlab.Cone)
 	for _, ex := range []*simExitNode{sim.exitA, sim.exitB} {
 		ex.ep.Blackhole(false)
 		ex.ep.ClearBlockedSources()
