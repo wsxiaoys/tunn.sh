@@ -393,7 +393,14 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 						}
 					} else {
 						tracker.resetSuspect()
-						if portHops >= portHopMaxHops || e.retiredCount() >= maxRetiredUDP {
+						// When the current path is in a confirmed 100% silent
+						// blackhole (lossRate >= 1.0) and a fresh source-port
+						// probe also failed with a transport/timeout error, the
+						// remote IP itself is unreachable; exhaust immediately
+						// instead of stalling behind the 60s soft-degradation
+						// PortHopCooldown (> QUIC idle timeout).
+						silentProbeFailed := res.lossRate >= 1.0 && res.err != nil
+						if silentProbeFailed || portHops >= portHopMaxHops || e.retiredCount() >= maxRetiredUDP {
 							if exhaustPortHop(res.prevRTT, res.lossRate) {
 								return
 							}

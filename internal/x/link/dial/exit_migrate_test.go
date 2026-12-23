@@ -1118,3 +1118,63 @@ func TestExitConnPortHopExhaustedCallbackWithoutClose(t *testing.T) {
 	}
 	pool.assertAllClosed(t)
 }
+
+func TestExitConnPortHopSilentBlackholeExhaustsWithoutCooldown(t *testing.T) {
+	t.Parallel()
+	// Under a confirmed 100% silent blackhole (PacketsSent rising,
+	// PacketsReceived flat) where a fresh source-port probe fails with a
+	// transport/timeout error, StartAutoMigrate must exhaust immediately on
+	// hop #1 instead of stalling behind the 60s PortHopCooldown.
+	pool := &exitSockPool{}
+	ec, stopSrv := dialTrackedExitDirect(t, "exit-silent-blackhole-exhaust", pool, 150*time.Millisecond)
+	defer stopSrv()
+	defer ec.Close()
+
+	// Make every new port-hop socket return an error so the probe fails cleanly.
+	ec.newSocket = func() (net.PacketConn, error) {
+		return nil, errors.New("simulated blackhole socket fail")
+	}
+
+	var sent atomic.Uint64
+	sent.Store(100)
+	exhaustedCh := make(chan float64, 2)
+
+	ec.StartAutoMigrate(context.Background(), ExitMigrateConfig{
+		EnablePortHop:           true,
+		PortHopInterval:         5 * time.Millisecond,
+		PortHopCooldown:         60 * time.Second,
+		PortHopMaxHops:          2,
+		CloseOnPortHopExhausted: true,
+		OnPortHopExhausted: func(_ time.Duration, lossRate float64) {
+			exhaustedCh <- lossRate
+		},
+		statsFn: func() quic.ConnectionStats {
+			s := sent.Add(25)
+			return quic.ConnectionStats{
+				SmoothedRTT:     20 * time.Millisecond,
+				LatestRTT:       20 * time.Millisecond,
+				MinRTT:          20 * time.Millisecond,
+				PacketsSent:     s,
+				PacketsReceived: 100, // flat -> silent blackhole
+			}
+		},
+	})
+
+	select {
+	case loss := <-exhaustedCh:
+		if loss < 1.0 {
+			t.Fatalf("OnPortHopExhausted lossRate = %.2f, want 1.0", loss)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for immediate silent-blackhole exhaustion")
+	}
+	select {
+	case <-ec.Conn.Context().Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("ExitConn was not closed after silent-blackhole exhaustion")
+	}
+	if err := ec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	pool.assertAllClosed(t)
+}
