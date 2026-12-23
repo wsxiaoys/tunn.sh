@@ -108,8 +108,10 @@ func (c *Client) acquireSession(ctx context.Context) (*managedSession, uint64, e
 
 		c.logf("exit: redialing node=%s", node.Name)
 		dialCtx = c.contextWithExcludedRelays(dialCtx, node.Name, "")
-		res, err := c.dialFn(dialCtx, node)
-		dialCancel()
+		res, err := func() (DialResult, error) {
+			defer dialCancel()
+			return c.dialFn(dialCtx, node)
+		}()
 		out := c.commitDial(res, err, dialCommitOpts{
 			node:             node,
 			myGen:            myGen,
