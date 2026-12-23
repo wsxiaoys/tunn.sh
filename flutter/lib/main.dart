@@ -362,13 +362,13 @@ class TunnApp extends StatefulWidget {
   /// Optional structured latency diagnostics tracker (`t0`–`t4`).
   final ResumeLatencyTracker? latencyTracker;
 
-  /// The local NAT/edge probe the Room info page runs.
+  /// The local NAT/edge probe the Network diagnostics page runs.
   final NetcheckProbe? netcheckProbe;
 
-  /// The per-node four-route probe the Room info page runs.
+  /// The per-node four-route probe the Network diagnostics page runs.
   final PingProbe? pingProbe;
 
-  /// Shared debug-log store for Room info and Feedback; defaults to a local
+  /// Shared debug-log store for Network diagnostics and Feedback; defaults to a local
   /// [DebugLogStore.mock] when omitted (e.g. in widget tests).
   final DebugLogStore? debugLogStore;
 

@@ -154,7 +154,7 @@ class AppShellControllers {
   /// owned by [AppShell] when mounted standalone.
   final AppResumeCoordinator? resumeCoordinator;
 
-  /// Shared debug-log store for Room info and Feedback; defaults to a local
+  /// Shared debug-log store for Network diagnostics and Feedback; defaults to a local
   /// [DebugLogStore.mock] when omitted.
   final DebugLogStore? debugLogStore;
 }
@@ -244,11 +244,11 @@ class AppShellDeps {
   /// push taps, foreground resume, SSH connects, tab switches, and keypad UI.
   final ResumeLatencyTracker? latencyTracker;
 
-  /// The local NAT/edge probe the Room info page runs. Wired in `main.dart`
+  /// The local NAT/edge probe the Network diagnostics page runs. Wired in `main.dart`
   /// and injectable for tests.
   final NetcheckProbe? netcheckProbe;
 
-  /// The per-node four-route probe the Room info page runs. Wired in
+  /// The per-node four-route probe the Network diagnostics page runs. Wired in
   /// `main.dart` and injectable for tests.
   final PingProbe? pingProbe;
 

@@ -72,7 +72,7 @@ class RoomPage extends StatefulWidget {
   /// menu (e.g. `Direct`, `tokyo-vps`, `VPN · tokyo-vps`, or `System VPN`).
   final String? networkSubtitle;
 
-  /// Opens the Room info page (netcheck + per-node ping). The room header
+  /// Opens the Members page (nodes & devices management). The room header
   /// card is its only entry.
   final VoidCallback onOpenRoomInfo;
   final VoidCallback? onSendFeedback;
@@ -429,10 +429,9 @@ class _RoomPageState extends State<RoomPage> {
 }
 
 /// The room's identity card: the room name, your identity in it, and a node
-/// count summary. Tapping it opens the Room info page, which holds the
-/// device-global NAT/edge reading — so mounting the room never runs a
-/// background STUN/relay probe, and the summary carries only the node counts
-/// the room page already holds (no NAT / relay / RTT text). The card is
+/// count summary. Tapping it opens the Members page. Mounting the room never
+/// runs a background STUN/relay probe, and the summary carries only the node
+/// counts the room page already holds (no NAT / relay / RTT text). The card is
 /// deliberately icon-less on the right: the summary line is the tap hint.
 class _RoomHeader extends StatelessWidget {
   const _RoomHeader({required this.room, required this.onTap});
