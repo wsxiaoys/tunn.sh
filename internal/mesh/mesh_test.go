@@ -1163,3 +1163,54 @@ func TestWelcomeDownloadURL(t *testing.T) {
 		t.Fatalf("unknown platform welcome = (%q, %q), want empty", nd2.w.Build, nd2.w.DownloadURL)
 	}
 }
+
+func TestHelloPersistsHostKey(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	const hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGpuHostKey"
+
+	// Connecting with HostKey persists it on the node record.
+	nd := connectHello(t, f.m, f.gpu, proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		HostKey:  hostKey,
+		Streams:  []string{proto.StreamSSH},
+	})
+	res, ok, err := f.m.Store.Lookup(f.gpu)
+	if err != nil || !ok || !res.IsNode() {
+		t.Fatalf("Lookup(gpu) = (%+v, %v, %v)", res, ok, err)
+	}
+	if res.Node.HostKey != hostKey {
+		t.Fatalf("persisted HostKey = %q, want %q", res.Node.HostKey, hostKey)
+	}
+	revAfterFirst := res.Room.Rev
+	nd.sess.Close()
+	<-nd.done
+
+	// Reconnecting with the same HostKey does not advance Room.Rev.
+	nd2 := connectHello(t, f.m, f.gpu, proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		HostKey:  hostKey,
+		Streams:  []string{proto.StreamSSH},
+	})
+	res2, _, _ := f.m.Store.Lookup(f.gpu)
+	if res2.Room.Rev != revAfterFirst {
+		t.Fatalf("unchanged HostKey reconnect advanced Rev %d -> %d", revAfterFirst, res2.Room.Rev)
+	}
+	nd2.sess.Close()
+	<-nd2.done
+
+	// Reconnecting with an empty HostKey does not clear the persisted HostKey.
+	nd3 := connectHello(t, f.m, f.gpu, proto.Msg{
+		Type:     proto.TypeHello,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	res3, _, _ := f.m.Store.Lookup(f.gpu)
+	if res3.Node.HostKey != hostKey {
+		t.Fatalf("empty HostKey hello clobbered persisted HostKey: got %q, want %q", res3.Node.HostKey, hostKey)
+	}
+	nd3.sess.Close()
+	<-nd3.done
+}

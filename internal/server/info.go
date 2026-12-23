@@ -181,10 +181,10 @@ const (
 )
 
 // infoNode is one reachable node: its name, status ("online", "sleeping", or
-// "offline"), and note always; its platform and host key while it is online.
-// Status is "sleeping" when the node is offline and backed by a configured
-// exec upstream so dialing it wakes it on demand.
-// HostKey is omitted when the node reported none.
+// "offline"), note, and last-known host key always; its platform while it is
+// online. Status is "sleeping" when the node is offline and backed by a
+// configured exec upstream so dialing it wakes it on demand.
+// HostKey is omitted when the node has never reported one.
 type infoNode struct {
 	Name       string `json:"name"`
 	Status     string `json:"status"`
@@ -300,11 +300,14 @@ func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []
 			Status:     nodeStatusOffline,
 			Note:       store.NormalizeNote(m.Note),
 			Restricted: m.Restricted,
+			HostKey:    m.HostKey,
 		}
 		if node, ok := on[m.Key]; ok {
 			n.Status = nodeStatusOnline
 			n.Platform = node.Platform
-			n.HostKey = node.HostKey
+			if node.HostKey != "" {
+				n.HostKey = node.HostKey
+			}
 			n.NAT = node.NAT
 			n.Relay = node.Serves(proto.StreamRelay)
 			n.Shell = node.Shell

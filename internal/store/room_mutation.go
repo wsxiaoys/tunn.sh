@@ -345,6 +345,24 @@ func (r *Room) setNodeRestricted(name string, restricted bool) (Node, roomDelta,
 	return n, roomDelta{changed: true}, nil
 }
 
+// setNodeHostKey persists the SSH host key for the node with auth key key.
+// Re-setting the same value is a no-op that does not advance Room.Rev or
+// trigger a write.
+func (r *Room) setNodeHostKey(key, hostKey string) (Node, roomDelta, error) {
+	idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Key == key })
+	if idx < 0 {
+		return Node{}, roomDelta{}, ErrNoMember
+	}
+	hostKey = strings.TrimSpace(hostKey)
+	n := r.Nodes[idx]
+	if n.HostKey == hostKey {
+		return n, roomDelta{}, nil
+	}
+	n.HostKey = hostKey
+	r.Nodes[idx] = n
+	return n, roomDelta{changed: true}, nil
+}
+
 // removeNode revokes the node called name.
 func (r *Room) removeNode(name string) (Node, roomDelta, error) {
 	idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Name == name })

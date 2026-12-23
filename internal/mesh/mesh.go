@@ -318,6 +318,11 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		return fail(ErrNotNodeKey)
 	}
 	room, nd := res.Room, *res.Node
+	if hk := strings.TrimSpace(hello.HostKey); hk != "" && hk != nd.HostKey {
+		if _, err := m.Store.SetNodeHostKey(room.ID, key, hk); err == nil {
+			nd.HostKey = hk
+		}
+	}
 
 	platform := cleanPlatform(hello.Platform)
 	client := cleanClientBuild(hello.Client)

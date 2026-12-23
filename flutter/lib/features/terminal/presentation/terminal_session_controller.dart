@@ -40,7 +40,7 @@ enum TerminalConnectionStatus {
 
 class TerminalSessionController extends ChangeNotifier {
   TerminalSessionController({
-    required this.host,
+    required RoomTarget host,
     required this.repository,
     this.pollingPolicy = const TerminalCtrlPollingPolicy(),
     this.prefetchDebounce = const Duration(milliseconds: 1200),
@@ -60,7 +60,9 @@ class TerminalSessionController extends ChangeNotifier {
     this.onLastTabCloseRolledBack,
     this.eventSink,
     this.latencyTracker,
-  }) : terminal =
+    this.resolveHostKey,
+  }) : _host = host,
+       terminal =
            VtTerminal(
                cols: autoResize ? 80 : defaultLockedTerminalColumns,
                rows: 24,
@@ -187,7 +189,9 @@ class TerminalSessionController extends ChangeNotifier {
     }
   }
 
-  final RoomTarget host;
+  RoomTarget _host;
+  RoomTarget get host => _host;
+  final String? Function()? resolveHostKey;
   final SshTerminalRepository repository;
   final TerminalEventSink? eventSink;
   final ResumeLatencyTracker? latencyTracker;
@@ -578,13 +582,39 @@ class TerminalSessionController extends ChangeNotifier {
           _status == TerminalConnectionStatus.disconnected ||
           _status == TerminalConnectionStatus.failed);
 
+  /// Adopts [hostKey] when this session does not yet have a pinned host key.
+  ///
+  /// A previously empty host key (for example from a sleeping node whose
+  /// presence lease had expired) becoming non-empty is adopted so the next
+  /// connect or reconnect can verify the node. An already non-empty host key is
+  /// never silently overwritten, so key rotation on an established session
+  /// stays a verification failure.
+  void updateHostKey(String hostKey) {
+    final next = hostKey.trim();
+    if (next.isEmpty || _host.hostKey.trim().isNotEmpty) {
+      return;
+    }
+    _host = _host.copyWith(hostKey: next);
+    _transport.updateHost(_host);
+  }
+
+  void _refreshHostKey() {
+    final resolved = resolveHostKey?.call();
+    if (resolved != null) {
+      updateHostKey(resolved);
+    }
+  }
+
   Future<void> connect({
     bool forceKeepSize = false,
     bool awaitInFlight = false,
-  }) => _transport.connect(
-    forceKeepSize: forceKeepSize,
-    awaitInFlight: awaitInFlight,
-  );
+  }) {
+    _refreshHostKey();
+    return _transport.connect(
+      forceKeepSize: forceKeepSize,
+      awaitInFlight: awaitInFlight,
+    );
+  }
 
   Future<void> disconnect({
     bool quiet = false,
@@ -605,6 +635,7 @@ class TerminalSessionController extends ChangeNotifier {
     if (_disposed) {
       return;
     }
+    _refreshHostKey();
     final wasFocused = _focus.isFocused;
     await disconnect();
     if (_disposed) {

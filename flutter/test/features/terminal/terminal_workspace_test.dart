@@ -2,7 +2,10 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
@@ -618,6 +621,108 @@ void main() {
           freshAux.tabActionCalls.map((call) => call.id),
           unorderedEquals(['p-a', 'p-b']),
         );
+      },
+    );
+  });
+
+  group('stale hostKey refresh', () {
+    const freshKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFreshWokenHostKey';
+    const rotatedKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRotatedHostKey';
+
+    test(
+      'reused session adopts non-empty hostKey from open() after failed connect',
+      () async {
+        final seenHostKeys = <String>[];
+        final repo = FakeTerminalRepository.callback((host, _, callIndex) {
+          seenHostKeys.add(host.hostKey);
+          if (callIndex == 0) {
+            throw const AppFailure('Could not connect: host key rejected');
+          }
+          return FakeTerminalSession();
+        });
+        final workspace = TerminalWorkspaceController(repo);
+        addTearDown(workspace.dispose);
+
+        final sleepingTarget = buildHost('now-box').copyWith(hostKey: '');
+        final first = workspace.open(sleepingTarget);
+        await first.connect();
+        expect(first.status, TerminalConnectionStatus.failed);
+        expect(seenHostKeys, ['']);
+
+        final wokenTarget = sleepingTarget.copyWith(hostKey: freshKey);
+        final reused = workspace.open(wokenTarget);
+        expect(reused, same(first));
+
+        await reused.connect();
+        expect(reused.status, TerminalConnectionStatus.connected);
+        expect(seenHostKeys, ['', freshKey]);
+      },
+    );
+
+    test(
+      'reconnect and reconnectOnUserIntent use hostKey pushed via syncRoomNodes',
+      () async {
+        final seenHostKeys = <String>[];
+        final repo = FakeTerminalRepository.callback((host, _, callIndex) {
+          seenHostKeys.add(host.hostKey);
+          if (callIndex == 0) {
+            throw const AppFailure('Could not connect: host key rejected');
+          }
+          return FakeTerminalSession();
+        });
+        final workspace = TerminalWorkspaceController(repo);
+        addTearDown(workspace.dispose);
+
+        final target = RoomTarget(
+          id: roomNodeHostId('now-box'),
+          name: 'now-box',
+          host: 'now-box.tunn',
+          port: 22,
+          privateKey: 'key',
+        );
+        final session = workspace.open(target);
+        await session.connect();
+        expect(session.status, TerminalConnectionStatus.failed);
+        expect(seenHostKeys, ['']);
+
+        workspace.syncRoomNodes([
+          const RoomNode(
+            name: 'now-box',
+            status: NodeStatus.online,
+            hostKey: freshKey,
+          ),
+        ]);
+
+        expect(session.reconnectOnUserIntent(allowFailed: true), isTrue);
+        await pumpEventQueue();
+        expect(session.status, TerminalConnectionStatus.connected);
+        expect(seenHostKeys, ['', freshKey]);
+      },
+    );
+
+    test(
+      'already-pinned live session does not silently adopt a rotated hostKey',
+      () async {
+        final seenHostKeys = <String>[];
+        final repo = FakeTerminalRepository.callback((host, _, _) {
+          seenHostKeys.add(host.hostKey);
+          return FakeTerminalSession();
+        });
+        final workspace = TerminalWorkspaceController(repo);
+        addTearDown(workspace.dispose);
+
+        final pinnedTarget = buildHost('now-box').copyWith(hostKey: freshKey);
+        final session = workspace.open(pinnedTarget);
+        await session.connect();
+        expect(session.status, TerminalConnectionStatus.connected);
+
+        final rotatedTarget = pinnedTarget.copyWith(hostKey: rotatedKey);
+        final reused = workspace.open(rotatedTarget);
+        expect(reused, same(session));
+        expect(reused.host.hostKey, freshKey);
+
+        await reused.reconnect();
+        expect(seenHostKeys, [freshKey, freshKey]);
       },
     );
   });
