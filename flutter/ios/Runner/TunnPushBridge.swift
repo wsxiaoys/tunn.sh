@@ -19,8 +19,10 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate, TunnPush
   private var initialDeepLinkConsumed = false
   private var pendingStartTokenEvent: PendingLiveActivityTokenEvent?
   private var pendingUpdateTokenEvent: PendingLiveActivityTokenEvent?
-  private var tokenSyncBackgroundTask: UIBackgroundTaskIdentifier = .invalid
-  private var tokenSyncBackgroundEndWorkItem: DispatchWorkItem?
+  private let tokenSyncBackgroundTask = BackgroundGraceTask(
+    name: "tunn.liveActivityTokenSync",
+    duration: 15
+  )
   private let liveActivityManager = TunnLiveActivityManager()
 
   override init() {
@@ -139,49 +141,7 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate, TunnPush
     guard UIApplication.shared.applicationState == .background else {
       return
     }
-    var newTaskID: UIBackgroundTaskIdentifier = .invalid
-    newTaskID = UIApplication.shared.beginBackgroundTask(
-      withName: "tunn.liveActivityTokenSync"
-    ) { [weak self] in
-      let expiredID = newTaskID
-      if Thread.isMainThread {
-        self?.endTokenSyncBackgroundTask(matching: expiredID)
-      } else {
-        DispatchQueue.main.async {
-          self?.endTokenSyncBackgroundTask(matching: expiredID)
-        }
-      }
-    }
-    guard newTaskID != .invalid else {
-      return
-    }
-    let oldTaskID = tokenSyncBackgroundTask
-    tokenSyncBackgroundEndWorkItem?.cancel()
-    tokenSyncBackgroundTask = newTaskID
-    let workItem = DispatchWorkItem { [weak self] in
-      self?.endTokenSyncBackgroundTask(matching: newTaskID)
-    }
-    tokenSyncBackgroundEndWorkItem = workItem
-    DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: workItem)
-    if oldTaskID != .invalid {
-      UIApplication.shared.endBackgroundTask(oldTaskID)
-    }
-  }
-
-  private func endTokenSyncBackgroundTask(matching expectedID: UIBackgroundTaskIdentifier? = nil) {
-    let currentID = tokenSyncBackgroundTask
-    guard currentID != .invalid else {
-      tokenSyncBackgroundEndWorkItem?.cancel()
-      tokenSyncBackgroundEndWorkItem = nil
-      return
-    }
-    if let expectedID = expectedID, expectedID != currentID {
-      return
-    }
-    tokenSyncBackgroundEndWorkItem?.cancel()
-    tokenSyncBackgroundEndWorkItem = nil
-    tokenSyncBackgroundTask = .invalid
-    UIApplication.shared.endBackgroundTask(currentID)
+    tokenSyncBackgroundTask.begin(on: .shared)
   }
 
   /// The APNs environment reported to Dart must always agree with the

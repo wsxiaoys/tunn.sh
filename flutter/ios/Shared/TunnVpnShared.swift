@@ -4,8 +4,8 @@ import Security
 /// Shared constants, configuration payload, and IPC message definitions
 /// compiled into both the host `Runner` app and the `PacketTunnel` extension.
 enum TunnVpnShared {
-  static let packetTunnelSuffix = ".PacketTunnel"
-  static let defaultBundleIdentifier = "sh.tunn.app"
+  static let packetTunnelSuffix = TunnAppIdentity.packetTunnelSuffix
+  static let defaultBundleIdentifier = TunnAppIdentity.defaultHostBundleIdentifier
   static let startConfigFileName = "vpn_start_config.json"
   static let lastErrorFileName = "vpn_last_error.txt"
   static let liveStatusFileName = "vpn_live_status.json"
@@ -42,24 +42,20 @@ enum TunnVpnShared {
   /// Resolves the host bundle identifier from either the host app or the
   /// `PacketTunnel` extension.
   static var hostBundleIdentifier: String {
-    hostBundleIdentifier(forBundleIdentifier: Bundle.main.bundleIdentifier)
+    TunnAppIdentity.hostBundleIdentifier
   }
 
   static func hostBundleIdentifier(forBundleIdentifier bundleID: String?) -> String {
-    let resolved = bundleID ?? defaultBundleIdentifier
-    if resolved.hasSuffix(packetTunnelSuffix) {
-      return String(resolved.dropLast(packetTunnelSuffix.count))
-    }
-    return resolved
+    TunnAppIdentity.hostBundleIdentifier(forBundleIdentifier: bundleID)
   }
 
   /// Resolves the shared App Group identifier (`group.<hostBundleID>`).
   static var appGroupID: String {
-    appGroupID(forBundleIdentifier: Bundle.main.bundleIdentifier)
+    TunnAppIdentity.appGroupID
   }
 
   static func appGroupID(forBundleIdentifier bundleID: String?) -> String {
-    "group.\(hostBundleIdentifier(forBundleIdentifier: bundleID))"
+    TunnAppIdentity.appGroupID(forBundleIdentifier: bundleID)
   }
 
   /// Resolves the `PacketTunnel` extension bundle identifier (`<hostBundleID>.PacketTunnel`).
@@ -395,17 +391,12 @@ enum TunnVpnShared {
 enum TunnVpnKeychainStore {
   static let service = "sh.tunn.vpn"
 
-  private static let sharedSuffix = ".shared"
-  private static let probeService = "sh.tunn.vpn.group-probe"
-  private static let probeAccount = "prefix"
-
-  private static let cacheLock = NSLock()
-  private static var cachedAccessGroup: String?
-
-  /// Source of the shared access-group string. In production this probes the
-  /// binary's entitlements; tests override it to force fail-closed paths or
-  /// supply an entitled test group.
-  static var accessGroupResolver: () -> String? = { resolveSharedAccessGroup() }
+  /// Source of the shared access-group string. Delegates to `TunnSharedKeychain`
+  /// so `Runner` and all extensions share a single cached resolver.
+  static var accessGroupResolver: () -> String? {
+    get { TunnSharedKeychain.accessGroupResolver }
+    set { TunnSharedKeychain.accessGroupResolver = newValue }
+  }
 
   @discardableResult
   static func writeKeyPEM(_ keyPEM: String, launchID: String) -> OSStatus {
@@ -478,56 +469,20 @@ enum TunnVpnKeychainStore {
     return status == errSecItemNotFound ? errSecSuccess : status
   }
 
-  /// Resolves the shared access group, caching only a successful resolution so
-  /// transient failures (e.g. before first unlock) are retried later.
+  /// Resolves the shared access group via `TunnSharedKeychain`.
   static func sharedAccessGroup() -> String? {
-    cacheLock.lock()
-    defer { cacheLock.unlock() }
-    if let cached = cachedAccessGroup {
-      return cached
-    }
-    guard let resolved = accessGroupResolver() else {
-      return nil
-    }
-    cachedAccessGroup = resolved
-    return resolved
+    TunnSharedKeychain.sharedAccessGroup()
   }
 
   /// Test seam: clears the cached access group so a test can re-drive resolution.
   static func resetCacheForTesting() {
-    cacheLock.lock()
-    cachedAccessGroup = nil
-    cacheLock.unlock()
+    TunnSharedKeychain.resetCacheForTesting()
   }
 
   /// Test seam: returns the process default keychain access group iOS assigns
-  /// this binary, or `nil` when it cannot be probed. Uses a unique per-probe
-  /// account so concurrent probes from `Runner` and `PacketTunnel` never
-  /// collide with `errSecDuplicateItem`.
+  /// this binary, or `nil` when it cannot be probed.
   static func defaultAccessGroupForTesting() -> String? {
-    let probeAccountName = "\(probeAccount)-\(UUID().uuidString)"
-    let base: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: probeService,
-      kSecAttrAccount as String: probeAccountName,
-    ]
-    var addQuery = base
-    addQuery[kSecValueData as String] = Data([0])
-    addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-    addQuery[kSecReturnAttributes as String] = true
-
-    var item: AnyObject?
-    let status = SecItemAdd(addQuery as CFDictionary, &item)
-    defer {
-      SecItemDelete(base as CFDictionary)
-    }
-    guard status == errSecSuccess,
-          let attrs = item as? [String: Any],
-          let group = attrs[kSecAttrAccessGroup as String] as? String
-    else {
-      return nil
-    }
-    return group
+    TunnSharedKeychain.defaultAccessGroupForTesting()
   }
 
   private static func itemQuery(group: String, launchID: String) -> [String: Any] {
@@ -537,26 +492,6 @@ enum TunnVpnKeychainStore {
       kSecAttrAccount as String: launchID,
       kSecAttrAccessGroup as String: group,
     ]
-  }
-
-  private static func resolveSharedAccessGroup() -> String? {
-    guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else {
-      return nil
-    }
-    let baseBundleID = TunnVpnShared.hostBundleIdentifier(forBundleIdentifier: bundleID)
-    guard let teamPrefix = discoverAppIdentifierPrefix() else {
-      return nil
-    }
-    return "\(teamPrefix)\(baseBundleID)\(sharedSuffix)"
-  }
-
-  private static func discoverAppIdentifierPrefix() -> String? {
-    guard let accessGroup = defaultAccessGroupForTesting(),
-          let dotIndex = accessGroup.firstIndex(of: ".")
-    else {
-      return nil
-    }
-    return String(accessGroup[...dotIndex])
   }
 }
 

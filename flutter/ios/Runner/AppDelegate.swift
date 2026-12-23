@@ -19,8 +19,10 @@ import UserNotifications
   private let feedbackBridge = TunnFeedbackBridge()
   private let shareBridge = TunnShareBridge()
   private let vpnBridge = TunnVpnBridge()
-  private var backgroundGraceTask: UIBackgroundTaskIdentifier = .invalid
-  private var backgroundGraceEndWorkItem: DispatchWorkItem?
+  private lazy var backgroundGraceTask = BackgroundGraceTask(
+    name: "sh.tunn.backgroundGrace",
+    duration: backgroundGraceSeconds
+  )
 
   override func application(
     _ application: UIApplication,
@@ -41,66 +43,17 @@ import UserNotifications
   // background/foreground/active overrides on iOS 13+. SceneDelegate forwards the scene
   // transitions here instead.
   func handleSceneDidEnterBackground() {
-    beginBackgroundGraceTask(on: .shared)
+    backgroundGraceTask.begin(on: .shared)
   }
 
   func handleSceneWillEnterForeground() {
-    endBackgroundGraceTask(on: .shared)
+    backgroundGraceTask.end(on: .shared)
     vpnBridge.refreshLiveStatus()
   }
 
   func handleSceneDidBecomeActive() {
-    endBackgroundGraceTask(on: .shared)
+    backgroundGraceTask.end(on: .shared)
     vpnBridge.refreshLiveStatus()
-  }
-
-  private func beginBackgroundGraceTask(on application: UIApplication) {
-    var newTaskID: UIBackgroundTaskIdentifier = .invalid
-    newTaskID = application.beginBackgroundTask(
-      withName: "sh.tunn.backgroundGrace"
-    ) { [weak self] in
-      let expiredID = newTaskID
-      if Thread.isMainThread {
-        self?.endBackgroundGraceTask(on: application, matching: expiredID)
-      } else {
-        DispatchQueue.main.sync {
-          self?.endBackgroundGraceTask(on: application, matching: expiredID)
-        }
-      }
-    }
-    guard newTaskID != .invalid else {
-      return
-    }
-    let oldTaskID = backgroundGraceTask
-    backgroundGraceEndWorkItem?.cancel()
-    backgroundGraceTask = newTaskID
-    let workItem = DispatchWorkItem { [weak self] in
-      self?.endBackgroundGraceTask(on: application, matching: newTaskID)
-    }
-    backgroundGraceEndWorkItem = workItem
-    DispatchQueue.main.asyncAfter(deadline: .now() + backgroundGraceSeconds, execute: workItem)
-    if oldTaskID != .invalid {
-      application.endBackgroundTask(oldTaskID)
-    }
-  }
-
-  private func endBackgroundGraceTask(
-    on application: UIApplication,
-    matching expectedID: UIBackgroundTaskIdentifier? = nil
-  ) {
-    let currentID = backgroundGraceTask
-    guard currentID != .invalid else {
-      backgroundGraceEndWorkItem?.cancel()
-      backgroundGraceEndWorkItem = nil
-      return
-    }
-    if let expectedID = expectedID, expectedID != currentID {
-      return
-    }
-    backgroundGraceEndWorkItem?.cancel()
-    backgroundGraceEndWorkItem = nil
-    backgroundGraceTask = .invalid
-    application.endBackgroundTask(currentID)
   }
 
   override func application(

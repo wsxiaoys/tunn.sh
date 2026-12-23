@@ -25,22 +25,14 @@ enum ShareStaging {
   static let maxFileBytes: Int64 = 100 * 1024 * 1024 // 100 MiB
   static let maxFileNameLength = 120
 
-  private static let shareExtensionSuffix = ".ShareExtension"
-  private static let defaultBundleIdentifier = "sh.tunn.app"
-
   /// Resolves the shared App Group identifier for both the host app and
-  /// `TunnShareExtension` (dropping a trailing `.ShareExtension` suffix when
-  /// running inside the extension).
+  /// `TunnShareExtension` via `TunnAppIdentity`.
   static var appGroupID: String {
-    appGroupID(forBundleIdentifier: Bundle.main.bundleIdentifier)
+    TunnAppIdentity.appGroupID
   }
 
   static func appGroupID(forBundleIdentifier bundleID: String?) -> String {
-    let resolved = bundleID ?? defaultBundleIdentifier
-    let hostBundleID = resolved.hasSuffix(shareExtensionSuffix)
-      ? String(resolved.dropLast(shareExtensionSuffix.count))
-      : resolved
-    return "group.\(hostBundleID)"
+    TunnAppIdentity.appGroupID(forBundleIdentifier: bundleID)
   }
 
   /// Returns `true` when `bytes` exceeds the per-file staging cap (accepts `<= cap`, rejects `> cap`).

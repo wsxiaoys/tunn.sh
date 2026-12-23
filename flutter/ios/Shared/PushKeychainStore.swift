@@ -13,17 +13,12 @@ enum PushKeychainStore {
   static let service = "sh.tunn.push"
   static let account = "shared"
 
-  private static let nseSuffix = ".NotificationService"
-  private static let sharedSuffix = ".shared"
-  private static let probeService = "sh.tunn.push.group-probe"
-  private static let probeAccount = "prefix"
-
-  private static let cacheLock = NSLock()
-  private static var cachedAccessGroup: String?
-
-  /// Source of the shared access-group string. In production this probes the
-  /// binary's entitlements; tests override it to force the fail-closed paths.
-  static var accessGroupResolver: () -> String? = { resolveSharedAccessGroup() }
+  /// Source of the shared access-group string. Delegates to `TunnSharedKeychain`
+  /// so `Runner` and all extensions share a single cached resolver.
+  static var accessGroupResolver: () -> String? {
+    get { TunnSharedKeychain.accessGroupResolver }
+    set { TunnSharedKeychain.accessGroupResolver = newValue }
+  }
 
   @discardableResult
   static func writeData(_ data: Data) -> OSStatus {
@@ -88,115 +83,20 @@ enum PushKeychainStore {
     ]
   }
 
-  /// Resolves the shared access group, caching only a *successful* resolution so
-  /// a transient failure (e.g. probing before first unlock, which returns
-  /// `errSecInteractionNotAllowed`) is retried on subsequent calls instead of
-  /// being cached for the whole process lifetime.
+  /// Resolves the shared access group via `TunnSharedKeychain`.
   static func sharedAccessGroup() -> String? {
-    cacheLock.lock()
-    defer { cacheLock.unlock() }
-    if let cached = cachedAccessGroup {
-      return cached
-    }
-    guard let resolved = accessGroupResolver() else {
-      return nil
-    }
-    cachedAccessGroup = resolved
-    return resolved
+    TunnSharedKeychain.sharedAccessGroup()
   }
 
   /// Test seam: clears the cached access group so a test can re-drive resolution.
   static func resetCacheForTesting() {
-    cacheLock.lock()
-    cachedAccessGroup = nil
-    cacheLock.unlock()
+    TunnSharedKeychain.resetCacheForTesting()
   }
 
-  /// Test seam: the process default keychain access group iOS assigns this
-  /// binary (the group it is genuinely entitled to), or `nil` when it cannot be
-  /// probed. Lets the round-trip test drive the write/read path with a real
-  /// group instead of the `.shared` group, which the simulator does not entitle.
+  /// Test seam: returns the process default keychain access group iOS assigns
+  /// this binary, or `nil` when it cannot be probed.
   static func defaultAccessGroupForTesting() -> String? {
-    let base: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: probeService,
-      kSecAttrAccount as String: probeAccount,
-    ]
-    var readQuery = base
-    readQuery[kSecReturnAttributes as String] = true
-    readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
-
-    var item: AnyObject?
-    var status = SecItemCopyMatching(readQuery as CFDictionary, &item)
-    if status == errSecItemNotFound {
-      var addQuery = base
-      addQuery[kSecValueData as String] = Data([0])
-      addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-      addQuery[kSecReturnAttributes as String] = true
-      status = SecItemAdd(addQuery as CFDictionary, &item)
-    }
-    defer {
-      SecItemDelete(base as CFDictionary)
-    }
-    guard status == errSecSuccess,
-      let attrs = item as? [String: Any],
-      let group = attrs[kSecAttrAccessGroup as String] as? String
-    else {
-      return nil
-    }
-    return group
-  }
-
-  /// Resolves `<AppIdentifierPrefix><TUNN_BUNDLE_ID>.shared` at runtime without
-  /// embedding a team id or bundle id in source.
-  private static func resolveSharedAccessGroup() -> String? {
-    guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else {
-      return nil
-    }
-    let baseBundleID: String
-    if bundleID.hasSuffix(nseSuffix) {
-      baseBundleID = String(bundleID.dropLast(nseSuffix.count))
-    } else {
-      baseBundleID = bundleID
-    }
-    guard let teamPrefix = discoverAppIdentifierPrefix() else {
-      return nil
-    }
-    return "\(teamPrefix)\(baseBundleID)\(sharedSuffix)"
-  }
-
-  /// Discovers `<TeamID>.` by probing the default keychain access group
-  /// assigned by iOS from this binary's entitlements.
-  private static func discoverAppIdentifierPrefix() -> String? {
-    let base: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: probeService,
-      kSecAttrAccount as String: probeAccount,
-    ]
-    var readQuery = base
-    readQuery[kSecReturnAttributes as String] = true
-    readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
-
-    var item: AnyObject?
-    var status = SecItemCopyMatching(readQuery as CFDictionary, &item)
-    if status == errSecItemNotFound {
-      var addQuery = base
-      addQuery[kSecValueData as String] = Data([0])
-      addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-      addQuery[kSecReturnAttributes as String] = true
-      status = SecItemAdd(addQuery as CFDictionary, &item)
-    }
-    defer {
-      SecItemDelete(base as CFDictionary)
-    }
-    guard status == errSecSuccess,
-          let attrs = item as? [String: Any],
-          let accessGroup = attrs[kSecAttrAccessGroup as String] as? String,
-          let dotIndex = accessGroup.firstIndex(of: ".")
-    else {
-      return nil
-    }
-    return String(accessGroup[...dotIndex])
+    TunnSharedKeychain.defaultAccessGroupForTesting()
   }
 }
 
