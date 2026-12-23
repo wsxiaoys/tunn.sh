@@ -428,7 +428,9 @@ func runChaosSeed(t *testing.T, seed int64, steps int) {
 	if err := sim.client.Close(); err != nil {
 		failf("client.Close: %v", err)
 	}
-	reapDeadline := time.Now().Add(5 * time.Second)
+	// Allow 2s headroom above sim_test's 5s UDPIdleTimeout so orphaned pre-roam
+	// QUIC connections whose CONNECTION_CLOSE was dropped by Rebind still reap.
+	reapDeadline := time.Now().Add(7 * time.Second)
 	for {
 		a, b := sim.exitA.srv.ActiveUDPSessions(), sim.exitB.srv.ActiveUDPSessions()
 		if a == 0 && b == 0 {
