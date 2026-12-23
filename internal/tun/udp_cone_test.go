@@ -998,3 +998,94 @@ func TestOverCapUDPDropsSilentlyWithoutICMP(t *testing.T) {
 		assertOverCapSilentDrop(t, h, &logBuf, dstIP, dstPort)
 	})
 }
+
+func TestExitUDPSessionEvictsStaleRealToFakeAfterFakeIPPoolReassignment(t *testing.T) {
+	t.Parallel()
+
+	pool, err := newFakeIPPool(DefaultFakeIPPrefix, DefaultDNSAddr, DefaultLocalAddr, 2)
+	if err != nil {
+		t.Fatalf("newFakeIPPool: %v", err)
+	}
+	fakeA, ok := pool.Allocate("a.example")
+	if !ok {
+		t.Fatal("Allocate(a.example) failed")
+	}
+	fakeB, ok := pool.Allocate("b.example")
+	if !ok {
+		t.Fatal("Allocate(b.example) failed")
+	}
+
+	sess := &exitUDPSession{
+		key:               exitUDPKey{srcIP: netip.MustParseAddr("10.0.0.2"), srcPort: 27599},
+		domainToFake:      make(map[string]netip.Addr),
+		fakeToDomain:      make(map[netip.Addr]string),
+		pendingFakeByPort: make(map[uint16][]netip.Addr),
+		fakeBound:         make(map[netip.AddrPort]struct{}),
+		realSent:          make(map[netip.AddrPort]struct{}),
+		realToFake:        make(map[netip.AddrPort]netip.Addr),
+	}
+	sharedReal := netip.MustParseAddr("93.184.216.34")
+	const port uint16 = 9000
+
+	// 1. Socket sends to a.example (fakeA) -> reply from sharedReal binds realToFake[sharedReal] = fakeA.
+	sess.recordOutbound(udpOutboundPkt{dstIP: fakeA, dstPort: port, target: "a.example", isFakeIP: true})
+	gotIP, gotPort, ok := sess.resolveReplySourceWithLookup(exit.TargetAddr{ATYP: exit.AtypIPv4, IP: sharedReal, Port: port}, pool.LookupIP)
+	if !ok || gotIP != fakeA || gotPort != port {
+		t.Fatalf("initial resolve = (%v, %d, %v), want (%v, %d, true)", gotIP, gotPort, ok, fakeA, port)
+	}
+
+	// 2. Fake-IP pool evicts a.example and reassigns fakeA to c.example.
+	reusedIP, ok := pool.Allocate("c.example")
+	if !ok || reusedIP != fakeA {
+		t.Fatalf("Allocate(c.example) = (%v, %v), want (%v, true)", reusedIP, ok, fakeA)
+	}
+
+	// 3. Reused ephemeral port now sends to b.example (fakeB), which resolves to the same sharedReal.
+	// Because fakeA is no longer mapped to a.example in the Fake-IP pool, resolveReplySourceWithLookup
+	// must evict the stale realToFake binding and return fakeB.
+	sess.recordOutbound(udpOutboundPkt{dstIP: fakeB, dstPort: port, target: "b.example", isFakeIP: true})
+	gotIP, gotPort, ok = sess.resolveReplySourceWithLookup(exit.TargetAddr{ATYP: exit.AtypIPv4, IP: sharedReal, Port: port}, pool.LookupIP)
+	if !ok || gotIP != fakeB || gotPort != port {
+		t.Fatalf("post-eviction resolve = (%v, %d, %v), want (%v, %d, true)", gotIP, gotPort, ok, fakeB, port)
+	}
+}
+
+func TestHandleTCPDNSRespectsDNSSemaphore(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t, Config{
+		Router: exitroute.New(exitroute.Policy{Mode: exitroute.ModeBypass}),
+	})
+
+	// Saturate e.dnsSem completely to verify TCP/53 does not bypass the cap.
+	for i := 0; i < cap(h.engine.dnsSem); i++ {
+		h.engine.dnsSem <- struct{}{}
+	}
+	released := false
+	releaseAll := func() {
+		if released {
+			return
+		}
+		released = true
+		for i := 0; i < cap(h.engine.dnsSem); i++ {
+			<-h.engine.dnsSem
+		}
+	}
+	defer releaseAll()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := h.dialTCP(ctx, DefaultDNSAddr, 53)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("TCP/53 dial succeeded while dnsSem was saturated; expected RST/rejection")
+	}
+
+	// Once dnsSem drains, TCP/53 must accept connections again.
+	releaseAll()
+	conn, err = h.dialTCP(ctx, DefaultDNSAddr, 53)
+	if err != nil {
+		t.Fatalf("TCP/53 dial after dnsSem release failed: %v", err)
+	}
+	_ = conn.Close()
+}
