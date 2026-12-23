@@ -2356,6 +2356,121 @@ func (e *blockingTransportEndpoint) Abort() {
 }
 func (e *blockingTransportEndpoint) Wait() {}
 
+// closeGateTransportEndpoint holds stack.Close() inside its first
+// Abort() pass (after RegisteredEndpoints() was snapshotted) until the test
+// releases it, so a second endpoint can be registered behind its back.
+type closeGateTransportEndpoint struct {
+	abortEntered chan struct{}
+	releaseAbort chan struct{}
+	abortOnce    sync.Once
+}
+
+func (e *closeGateTransportEndpoint) HandlePacket(stack.TransportEndpointID, *stack.PacketBuffer) {}
+func (e *closeGateTransportEndpoint) HandleError(stack.TransportError, *stack.PacketBuffer)       {}
+func (e *closeGateTransportEndpoint) Abort() {
+	e.abortOnce.Do(func() {
+		close(e.abortEntered)
+		<-e.releaseAbort
+	})
+}
+func (e *closeGateTransportEndpoint) Wait() {}
+
+// waitUntilAbortedEndpoint blocks stack.Wait() until something calls Abort(),
+// pinning the abort-poll loop Engine.Close() runs during teardown.
+type waitUntilAbortedEndpoint struct {
+	aborted   chan struct{}
+	abortOnce sync.Once
+}
+
+func (e *waitUntilAbortedEndpoint) HandlePacket(stack.TransportEndpointID, *stack.PacketBuffer) {}
+func (e *waitUntilAbortedEndpoint) HandleError(stack.TransportError, *stack.PacketBuffer)       {}
+func (e *waitUntilAbortedEndpoint) Abort() {
+	e.abortOnce.Do(func() { close(e.aborted) })
+}
+func (e *waitUntilAbortedEndpoint) Wait() { <-e.aborted }
+
+// TestEngineCloseAbortsEndpointRegisteredAfterStackClose pins the abort-poll
+// loop in Engine.Close(): stack.Close() snapshots RegisteredEndpoints() before
+// aborting them, so an endpoint registered after that snapshot (and before
+// stack.Wait() starts waiting) would wedge stack.Wait() forever. Deleting the
+// poll loop must turn this test red with a goroutine dump naming Wait().
+func TestEngineCloseAbortsEndpointRegisteredAfterStackClose(t *testing.T) {
+	gate := &closeGateTransportEndpoint{
+		abortEntered: make(chan struct{}),
+		releaseAbort: make(chan struct{}),
+	}
+	late := &waitUntilAbortedEndpoint{aborted: make(chan struct{})}
+
+	h := newTestHarness(t, Config{
+		Router: exitroute.New(exitroute.Policy{Mode: exitroute.ModeAll}),
+	})
+	eng := h.engine
+	h.engine = nil
+
+	// Keep the NIC alive across linkEP.Close() so the demuxer stays usable
+	// while Engine.Close() runs, matching TestEngineCloseAbortsLateTCPHandshake.
+	eng.linkEP.mu.Lock()
+	eng.linkEP.onCloseAction = func() {}
+	eng.linkEP.mu.Unlock()
+
+	if err := eng.stack.RegisterTransportEndpoint(
+		[]tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber},
+		tcp.ProtocolNumber,
+		stack.TransportEndpointID{Local: netip.AddrPortFrom(netip.Addr{}, 65000)},
+		gate,
+		ports.Flags{},
+		0,
+	); err != nil {
+		t.Fatalf("RegisterTransportEndpoint(gate): %v", err)
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		_ = eng.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-gate.abortEntered:
+	case <-time.After(2 * time.Second):
+		var buf strings.Builder
+		_ = pprof.Lookup("goroutine").WriteTo(&buf, 2)
+		t.Fatalf("timed out waiting for stack.Close() to abort the gate endpoint\n%s", buf.String())
+	}
+
+	// stack.Close() has already snapshotted RegisteredEndpoints(); register a
+	// second endpoint behind its back, then let stack.Close() finish and
+	// Engine.Close() enter its teardown wait.
+	if err := eng.stack.RegisterTransportEndpoint(
+		[]tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber},
+		tcp.ProtocolNumber,
+		stack.TransportEndpointID{Local: netip.AddrPortFrom(netip.Addr{}, 65001)},
+		late,
+		ports.Flags{},
+		0,
+	); err != nil {
+		close(gate.releaseAbort)
+		t.Fatalf("RegisterTransportEndpoint(late): %v", err)
+	}
+	close(gate.releaseAbort)
+
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		var buf strings.Builder
+		_ = pprof.Lookup("goroutine").WriteTo(&buf, 2)
+		t.Fatalf("Engine.Close() deadlocked / timed out waiting for a late-registered endpoint to be aborted\n%s", buf.String())
+	}
+
+	select {
+	case <-late.aborted:
+	default:
+		t.Fatal("late-registered endpoint was never aborted by Engine.Close()")
+	}
+
+	h.Close()
+}
+
 // TestEngineCloseAbortsLateTCPHandshake verifies Engine.Close() does not hang
 // when a TCP forwarder request finishes dialing concurrently with shutdown and
 // enters CreateEndpoint after stack.Close() snapshots RegisteredEndpoints.
