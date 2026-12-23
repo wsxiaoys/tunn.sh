@@ -95,6 +95,14 @@
 		78F700B52EC4000100C636F1 /* TunnPacketTunnelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700A32EC4000100C636F1 /* TunnPacketTunnelController.swift */; };
 		78F700B62EC4000100C636F1 /* TunnPacketTunnelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700A32EC4000100C636F1 /* TunnPacketTunnelController.swift */; };
 		78F700B72EC4000100C636F1 /* TunnVpnBridgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F700A42EC4000100C636F1 /* TunnVpnBridgeTests.swift */; };
+		78F800112EC4000100C636F1 /* TunnAppIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F800012EC4000100C636F1 /* TunnAppIdentity.swift */; };
+		78F800122EC4000100C636F1 /* TunnAppIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F800012EC4000100C636F1 /* TunnAppIdentity.swift */; };
+		78F800132EC4000100C636F1 /* TunnAppIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F800012EC4000100C636F1 /* TunnAppIdentity.swift */; };
+		78F800142EC4000100C636F1 /* TunnAppIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F800012EC4000100C636F1 /* TunnAppIdentity.swift */; };
+		78F800152EC4000100C636F1 /* TunnAppIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F800012EC4000100C636F1 /* TunnAppIdentity.swift */; };
+		78F800212EC4000100C636F1 /* BackgroundGraceTask.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F800022EC4000100C636F1 /* BackgroundGraceTask.swift */; };
+		78F800222EC4000100C636F1 /* BackgroundGraceTask.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F800022EC4000100C636F1 /* BackgroundGraceTask.swift */; };
+		78F800312EC4000100C636F1 /* TunnAppIdentityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F800032EC4000100C636F1 /* TunnAppIdentityTests.swift */; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
@@ -244,6 +252,9 @@
 		78F700A22EC4000100C636F1 /* TunnVpnBridgeState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnVpnBridgeState.swift; sourceTree = "<group>"; };
 		78F700A32EC4000100C636F1 /* TunnPacketTunnelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnPacketTunnelController.swift; sourceTree = "<group>"; };
 		78F700A42EC4000100C636F1 /* TunnVpnBridgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnVpnBridgeTests.swift; sourceTree = "<group>"; };
+		78F800012EC4000100C636F1 /* TunnAppIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnAppIdentity.swift; sourceTree = "<group>"; };
+		78F800022EC4000100C636F1 /* BackgroundGraceTask.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundGraceTask.swift; sourceTree = "<group>"; };
+		78F800032EC4000100C636F1 /* TunnAppIdentityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnAppIdentityTests.swift; sourceTree = "<group>"; };
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
 		9740EEB31CF90195004384FC /* Generated.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Generated.xcconfig; path = Flutter/Generated.xcconfig; sourceTree = "<group>"; };
@@ -310,6 +321,7 @@
 				78F600062EC4000100C636F1 /* TunnBrowserPoliciesTests.swift */,
 				78F700912EC4000100C636F1 /* TunnVpnTests.swift */,
 				78F700A42EC4000100C636F1 /* TunnVpnBridgeTests.swift */,
+				78F800032EC4000100C636F1 /* TunnAppIdentityTests.swift */,
 			);
 			path = RunnerTests;
 			sourceTree = "<group>";
@@ -324,6 +336,7 @@
 				78F100712EC4000100C636F1 /* BrowserNavigationPolicy.swift */,
 				78F500812EC4000100C636F1 /* ShareStaging.swift */,
 				78F700812EC4000100C636F1 /* TunnVpnShared.swift */,
+				78F800012EC4000100C636F1 /* TunnAppIdentity.swift */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -430,6 +443,7 @@
 				1498D2321E8E86230040F4C2 /* GeneratedPluginRegistrant.h */,
 				1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */,
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
+				78F800022EC4000100C636F1 /* BackgroundGraceTask.swift */,
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
 				7884E8802EC3CC0700C636F4 /* TunnBrowserWebView.swift */,
 				6DE53C1F5FA240179B8681A6 /* TunnBrowserViewPool.swift */,
@@ -734,6 +748,9 @@
 				78F600162EC4000100C636F1 /* TunnBrowserPoliciesTests.swift in Sources */,
 				78F700922EC4000100C636F1 /* TunnVpnTests.swift in Sources */,
 				78F700B72EC4000100C636F1 /* TunnVpnBridgeTests.swift in Sources */,
+				78F800312EC4000100C636F1 /* TunnAppIdentityTests.swift in Sources */,
+				78F800152EC4000100C636F1 /* TunnAppIdentity.swift in Sources */,
+				78F800222EC4000100C636F1 /* BackgroundGraceTask.swift in Sources */,
 				78F100832EC4000100C636F1 /* PushAlertModels.swift in Sources */,
 				78F100932EC4000100C636F1 /* PushAlertCrypto.swift in Sources */,
 				78F100432EC4000100C636F1 /* PushKeychainStore.swift in Sources */,
@@ -769,6 +786,7 @@
 				78F100822EC4000100C636F1 /* PushAlertModels.swift in Sources */,
 				78F100922EC4000100C636F1 /* PushAlertCrypto.swift in Sources */,
 				78F100142EC4000100C636F1 /* PushKeychainStore.swift in Sources */,
+				78F800122EC4000100C636F1 /* TunnAppIdentity.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -788,6 +806,7 @@
 			files = (
 				78F500152EC4000100C636F1 /* ShareViewController.swift in Sources */,
 				78F500832EC4000100C636F1 /* ShareStaging.swift in Sources */,
+				78F800132EC4000100C636F1 /* TunnAppIdentity.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -798,6 +817,7 @@
 				78F700152EC4000100C636F1 /* PacketTunnelProvider.swift in Sources */,
 				78F700B52EC4000100C636F1 /* TunnPacketTunnelController.swift in Sources */,
 				78F700832EC4000100C636F1 /* TunnVpnShared.swift in Sources */,
+				78F800142EC4000100C636F1 /* TunnAppIdentity.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -806,6 +826,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */,
+				78F800212EC4000100C636F1 /* BackgroundGraceTask.swift in Sources */,
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 				7884E8812EC3CC0700C636F5 /* TunnBrowserWebView.swift in Sources */,
@@ -836,6 +857,7 @@
 				78F100722EC4000100C636F1 /* BrowserNavigationPolicy.swift in Sources */,
 				78F500822EC4000100C636F1 /* ShareStaging.swift in Sources */,
 				78F700822EC4000100C636F1 /* TunnVpnShared.swift in Sources */,
+				78F800112EC4000100C636F1 /* TunnAppIdentity.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

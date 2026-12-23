@@ -99,7 +99,7 @@ final class ShareStagingTests: XCTestCase {
     )
     XCTAssertEqual(
       ShareStaging.appGroupID(forBundleIdentifier: nil),
-      "group.sh.tunn.app"
+      "group.sh.tunn.ios-app"
     )
   }
 
