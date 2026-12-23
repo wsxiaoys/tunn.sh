@@ -72,7 +72,7 @@ class IpadExpandedSidebar extends StatelessWidget {
                 ),
               ),
 
-            // Top room header
+            // Top room header (tappable to open Room Info & Diagnostics modal)
             Padding(
               padding: EdgeInsets.fromLTRB(
                 14,
@@ -82,34 +82,48 @@ class IpadExpandedSidebar extends StatelessWidget {
               ),
               child: Row(
                 children: <Widget>[
-                  const TunnGlyph(size: 24),
-                  const SizedBox(width: 10),
                   Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Text(
-                          controller.roomName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: fg,
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: -0.1,
-                          ),
+                    child: InkWell(
+                      key: const Key('sidebar_room_header'),
+                      borderRadius: BorderRadius.circular(TunnRadius.well),
+                      onTap: controller.openRoomInfo,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Row(
+                          children: <Widget>[
+                            const TunnGlyph(size: 24),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Text(
+                                    controller.roomName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: fg,
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: -0.1,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 1),
+                                  Text(
+                                    '${controller.onlineNodeCount}/${controller.nodes.length} online',
+                                    style: TextStyle(
+                                      color: muted,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 1),
-                        Text(
-                          '${controller.onlineNodeCount}/${controller.nodes.length} online',
-                          style: TextStyle(
-                            color: muted,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                   _SidebarIconButton(

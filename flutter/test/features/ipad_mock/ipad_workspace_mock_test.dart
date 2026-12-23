@@ -429,6 +429,25 @@ void main() {
         expect(find.byKey(const Key('blocked_approval_bar')), findsNothing);
         expect(find.byKey(const Key('header_compose_button')), findsNothing);
         expect(find.byKey(const Key('ipad_inspector_pane')), findsOneWidget);
+
+        // Clicking room header opens centered Room Info & Diagnostics modal
+        await tester.tap(find.byKey(const Key('sidebar_room_header')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('desktop_room_info_modal')), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('room_info_close_button')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('desktop_room_info_modal')), findsNothing);
+
+        // Desktop Onboarding (~/.ssh/id_ed25519) transitions cleanly into workspace
+        controller.setOnboardingOpen(true);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('desktop_onboarding_view')), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('desktop_onboarding_connect')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('desktop_onboarding_view')), findsNothing);
+        expect(find.byKey(const Key('ipad_expanded_sidebar')), findsOneWidget);
       },
     );
   });

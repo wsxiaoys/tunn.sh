@@ -328,6 +328,8 @@ class IpadWorkspaceMockController extends ChangeNotifier {
   bool _composeBarOpen = false;
   bool _softKeyboardOpen = false;
   bool _desktopMode = false;
+  bool _onboardingOpen = false;
+  bool _roomInfoOpen = false;
   bool _quickSwitcherOpen = false;
   String _quickSwitcherQuery = '';
   AppPalette _palette = AppPalette.tunn;
@@ -353,6 +355,8 @@ class IpadWorkspaceMockController extends ChangeNotifier {
   bool get composeBarOpen => _composeBarOpen;
   bool get softKeyboardOpen => _softKeyboardOpen;
   bool get desktopMode => _desktopMode;
+  bool get onboardingOpen => _onboardingOpen;
+  bool get roomInfoOpen => _roomInfoOpen;
   bool get quickSwitcherOpen => _quickSwitcherOpen;
   String get quickSwitcherQuery => _quickSwitcherQuery;
   AppPalette get palette => _palette;
@@ -732,6 +736,24 @@ class IpadWorkspaceMockController extends ChangeNotifier {
     if (enabled) {
       _softKeyboardOpen = false;
     }
+    notifyListeners();
+  }
+
+  void setOnboardingOpen(bool open) {
+    if (_onboardingOpen == open) return;
+    _onboardingOpen = open;
+    notifyListeners();
+  }
+
+  void openRoomInfo() {
+    if (_roomInfoOpen) return;
+    _roomInfoOpen = true;
+    notifyListeners();
+  }
+
+  void closeRoomInfo() {
+    if (!_roomInfoOpen) return;
+    _roomInfoOpen = false;
     notifyListeners();
   }
 

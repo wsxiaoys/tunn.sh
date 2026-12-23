@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/app_theme.dart';
 import 'package:tunn_app/features/ipad_mock/domain/ipad_mock_models.dart';
+import 'package:tunn_app/features/ipad_mock/presentation/widgets/desktop_mock_modals.dart';
 import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_inbox_view.dart';
 import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_inspector_pane.dart';
 import 'package:tunn_app/features/ipad_mock/presentation/widgets/ipad_mock_soft_keyboard.dart';
@@ -82,7 +83,9 @@ class _IpadWorkspaceMockPageState extends State<IpadWorkspaceMockPage> {
         );
         return Theme(
           data: theme,
-          child: LayoutBuilder(
+          child: _controller.onboardingOpen
+              ? DesktopOnboardingMockView(controller: _controller)
+              : LayoutBuilder(
             builder: (context, constraints) {
               final width = constraints.maxWidth;
               final isWide = width >= IpadWorkspaceMockPage.wideBreakpoint;
@@ -250,6 +253,12 @@ class _IpadWorkspaceMockPageState extends State<IpadWorkspaceMockPage> {
                                 // Floating Quick Switcher (⌘K)
                                 if (_controller.quickSwitcherOpen)
                                   IpadQuickSwitcherOverlay(
+                                    controller: _controller,
+                                  ),
+
+                                // Centered Room Info & Diagnostics Modal
+                                if (_controller.roomInfoOpen)
+                                  DesktopRoomInfoModal(
                                     controller: _controller,
                                   ),
                               ],
