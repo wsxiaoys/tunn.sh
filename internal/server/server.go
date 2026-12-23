@@ -382,6 +382,9 @@ func (s *Server) initSSH(cfg Config) error {
 				}
 			},
 			VerifiedPublicKeyCallback: func(_ gossh.ConnMetadata, pk gossh.PublicKey, perms *gossh.Permissions, _ string) (*gossh.Permissions, error) {
+				if s.shutdownCtx != nil && s.shutdownCtx.Err() != nil {
+					return nil, errors.New("server shutting down")
+				}
 				if pk != nil {
 					key := store.KeyString(pk)
 					if _, ok, err := s.Mesh.Store.Lookup(key); err == nil && ok {
