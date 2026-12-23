@@ -356,11 +356,44 @@ func (c *Conn) Send(m Msg) error {
 	return c.enc.Encode(m)
 }
 
+// maxControlLine bounds one control-stream JSON line read by Conn.Recv. It is
+// generous enough for large TypeWelcome/TypeKeys AuthorizedKeys lists and
+// oversized TypeAgents envelopes (which the mesh soft-drops past
+// MaxAgentsBlobBytes) while preventing unbounded memory growth from a hostile
+// peer sending a line without '\n'.
+const maxControlLine = 512 << 10
+
 // Recv reads one message.
 func (c *Conn) Recv() (Msg, error) {
-	line, err := c.r.ReadBytes('\n')
-	if err != nil && len(line) == 0 {
-		return Msg{}, err
+	var line []byte
+	for {
+		frag, err := c.r.ReadSlice('\n')
+		if err == nil {
+			if len(line)+len(frag) > maxControlLine {
+				return Msg{}, errors.New("control: line too long")
+			}
+			if len(line) == 0 {
+				line = frag
+			} else {
+				line = append(line, frag...)
+			}
+			break
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if len(line)+len(frag) > maxControlLine {
+				return Msg{}, errors.New("control: line too long")
+			}
+			line = append(line, frag...)
+			continue
+		}
+		if len(line)+len(frag) > maxControlLine {
+			return Msg{}, errors.New("control: line too long")
+		}
+		if len(line) == 0 && len(frag) == 0 {
+			return Msg{}, err
+		}
+		line = append(line, frag...)
+		break
 	}
 	var m Msg
 	if err := json.Unmarshal(line, &m); err != nil {

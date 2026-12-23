@@ -665,7 +665,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			continue
 		}
 		if err != nil || w == nil {
-			d := r.pathCtrl.recordUpgradeResult(pathRelay, outcomeProbeFailed, r.clockNow(), r.upgradeBackoff)
+			d := r.pathCtrl.recordUpgradeResult(r.upgradeBackoff)
 			if !errors.Is(err, context.Canceled) {
 				r.dbg("upgrade: no faster path (%s), backoff %s", upgradeNoWinnerReason(err), d)
 			}
@@ -700,7 +700,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			}, curRTT, ok, r.minDwell(), r.clockNow()) {
 				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, w.rtt, curRTT)
 				_ = w.rw.Close()
-				delay = scheduleNonDirect(r.pathCtrl.recordUpgradeResult(candTier, outcomeRejected, r.clockNow(), r.upgradeBackoff))
+				delay = scheduleNonDirect(r.pathCtrl.recordUpgradeResult(r.upgradeBackoff))
 				continue
 			}
 		}
@@ -737,7 +737,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			} else {
 				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, candRTT, curRTT)
 			}
-			delay = scheduleNonDirect(r.pathCtrl.recordUpgradeResult(candTier, outcomeRejected, r.clockNow(), r.upgradeBackoff))
+			delay = scheduleNonDirect(r.pathCtrl.recordUpgradeResult(r.upgradeBackoff))
 			continue
 		}
 		if swapErr != nil {
@@ -748,7 +748,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			if ctx.Err() == nil && !errors.Is(swapErr, resume.ErrClosed) && !errors.Is(swapErr, net.ErrClosed) {
 				r.dbg("upgrade: swap to %s failed: %v", w.kind, swapErr)
 			}
-			delay = scheduleNonDirect(r.pathCtrl.recordUpgradeResult(candTier, outcomeProbeFailed, r.clockNow(), r.upgradeBackoff))
+			delay = scheduleNonDirect(r.pathCtrl.recordUpgradeResult(r.upgradeBackoff))
 			continue
 		}
 		r.dbg("upgraded %s → %s (cand=%s vs current=%s)", tier, w.kind, w.rtt, curRTT)

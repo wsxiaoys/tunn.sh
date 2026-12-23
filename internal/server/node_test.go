@@ -333,3 +333,70 @@ func TestNodeValidationAndAuthGates(t *testing.T) {
 		}
 	}
 }
+
+func TestAtomicSSHMutationsSingleRev(t *testing.T) {
+	t.Parallel()
+	s, addr := startSSHTestServer(t)
+
+	adminSigner, _ := mintSigner(t)
+	c := dialSSH(t, addr, adminSigner)
+
+	// 1. room create --name must commit at Rev == 1.
+	out, stderr, code := runSSH(t, c, "room create --name my-laptop --json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("room create = (%d, %q, %q)", code, out, stderr)
+	}
+	var created struct {
+		Room string `json:"room"`
+		Self string `json:"self"`
+		Rev  uint64 `json:"rev"`
+	}
+	if err := json.Unmarshal([]byte(out), &created); err != nil {
+		t.Fatalf("unmarshal room create: %v (%q)", err, out)
+	}
+	if created.Self != "my-laptop" || created.Rev != 1 {
+		t.Fatalf("room create = %+v, want self=my-laptop rev=1", created)
+	}
+
+	// 2. node add with --name, --note, --restricted must bump Rev exactly once (1 -> 2).
+	nodeKey := testKey(t)
+	out, stderr, code = runSSH(t, c, "node add --key "+nodeKey+" --name box1 --note initial --restricted --json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("node add = (%d, %q, %q)", code, out, stderr)
+	}
+	room, ok, err := s.Mesh.Store.Room(created.Room)
+	if err != nil || !ok {
+		t.Fatalf("Room: ok=%v err=%v", ok, err)
+	}
+	if room.Rev != 2 {
+		t.Fatalf("Rev after node add --name --note --restricted = %d, want 2", room.Rev)
+	}
+	nd, exists := room.Node("box1")
+	if !exists || nd.Note != "initial" || !nd.Restricted {
+		t.Fatalf("added node = (%+v, %v), want box1/initial/restricted", nd, exists)
+	}
+
+	// 3. node edit with --name, --note, --restricted must bump Rev exactly once (2 -> 3).
+	out, stderr, code = runSSH(t, c, "node edit box1 --name box2 --note updated --restricted=false --json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("node edit = (%d, %q, %q)", code, out, stderr)
+	}
+	room, _, _ = s.Mesh.Store.Room(created.Room)
+	if room.Rev != 3 {
+		t.Fatalf("Rev after combined node edit = %d, want 3", room.Rev)
+	}
+	nd, exists = room.Node("box2")
+	if !exists || nd.Note != "updated" || nd.Restricted {
+		t.Fatalf("edited node = (%+v, %v), want box2/updated/unrestricted", nd, exists)
+	}
+
+	// 4. True no-op node edit must not bump Rev (stays 3).
+	out, stderr, code = runSSH(t, c, "node edit box2 --name box2 --note updated --restricted=false --json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("no-op node edit = (%d, %q, %q)", code, out, stderr)
+	}
+	room, _, _ = s.Mesh.Store.Room(created.Room)
+	if room.Rev != 3 {
+		t.Fatalf("Rev after no-op node edit = %d, want 3", room.Rev)
+	}
+}

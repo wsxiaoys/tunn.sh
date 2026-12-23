@@ -64,7 +64,7 @@ func (s *Server) cmdRoomCreate(sess ssh.Session, ok bool) int {
 		return 1
 	}
 	key := sessionKey(sess)
-	room, err := s.Mesh.Store.CreateRoom(key)
+	room, err := s.Mesh.Store.CreateRoomWithName(key, wantName)
 	if err != nil {
 		s.metrics.IncRoomCreate("error")
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
@@ -75,17 +75,6 @@ func (s *Server) cmdRoomCreate(sess ssh.Session, ok bool) int {
 
 	selfName := room.Devices[0].Name
 	rev := room.Rev
-	if wantName != "" && wantName != selfName {
-		dev, err := s.Mesh.RenameDevice(room.ID, selfName, wantName)
-		if err != nil {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-			return 1
-		}
-		selfName = dev.Name
-		if updated, found, err := s.Mesh.Store.Room(room.ID); err == nil && found {
-			rev = updated.Rev
-		}
-	}
 
 	if opts.flag("--json") {
 		return writeJSON(sess, struct {

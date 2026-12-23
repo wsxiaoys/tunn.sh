@@ -49,11 +49,15 @@ func (r Room) nameTakenByOther(name, exceptKey string) bool {
 	return false
 }
 
-// newRoom builds a room whose first device is keyLine's key, named after the
-// key's comment (or derived from the key). The caller has already normalized
-// key and checked that no room holds it and that id is free.
-func newRoom(id, key, keyComment string, now time.Time) Room {
-	name := DeriveName(keyComment, key, false)
+// newRoom builds a room whose first device is keyLine's key, named deviceName
+// when non-empty, else after the key's comment (or derived from the key). The
+// caller has already normalized key, validated deviceName (if non-empty), and
+// checked that no room holds the key and that id is free.
+func newRoom(id, key, keyComment, deviceName string, now time.Time) Room {
+	name := deviceName
+	if name == "" {
+		name = DeriveName(keyComment, key, false)
+	}
 	return Room{
 		ID:      id,
 		Created: now,
@@ -192,11 +196,12 @@ func (r *Room) removeDevice(name string) (Device, roomDelta, error) {
 	return d, roomDelta{release: release, dropPush: devicePushFP(d), changed: true}, nil
 }
 
-// addNodeInput is a validated AddNode / EnrollNode request.
+// addNodeInput is a validated AddNode / AddNodeWithOptions / EnrollNode request.
 type addNodeInput struct {
 	key           string
 	keyComment    string
 	name          string // "" derives the name (or reuses existing device name)
+	note          string
 	restricted    bool
 	upstream      string
 	suffixOnClash bool
@@ -212,6 +217,18 @@ func prepareAddNode(keyLine, name string) (addNodeInput, error) {
 		return addNodeInput{}, ErrBadName
 	}
 	return addNodeInput{key: key, keyComment: KeyComment(keyLine), name: name}, nil
+}
+
+// prepareAddNodeWithOptions normalizes keyLine, validates opts.Name (when
+// non-empty), normalizes opts.Note, and sets opts.Restricted.
+func prepareAddNodeWithOptions(keyLine string, opts AddNodeOptions) (addNodeInput, error) {
+	in, err := prepareAddNode(keyLine, opts.Name)
+	if err != nil {
+		return addNodeInput{}, err
+	}
+	in.note = NormalizeNote(opts.Note)
+	in.restricted = opts.Restricted
+	return in, nil
 }
 
 // prepareEnrollNode normalizes keyLine and validates opts.Name (when non-empty) for EnrollNode.
@@ -261,7 +278,7 @@ func (r *Room) addNode(in addNodeInput, keyOwner string, now time.Time) (Node, r
 		upstream = upstream + "/" + upstreamName
 	}
 
-	n := Node{Name: name, Key: in.key, Restricted: in.restricted, Upstream: upstream, Added: now}
+	n := Node{Name: name, Key: in.key, Note: in.note, Restricted: in.restricted, Upstream: upstream, Added: now}
 	r.Nodes = append(r.Nodes, n)
 	sortNodes(r.Nodes)
 
@@ -314,6 +331,57 @@ func (r *Room) updateNode(name, newName string) (Node, roomDelta, error) {
 		sortDevices(r.Devices)
 	}
 	return n, roomDelta{changed: true}, nil
+}
+
+// editNode atomically applies any combination of rename, note update, and
+// restricted toggle to the node called name. A true no-op returns
+// delta.changed == false so Room.Rev is not bumped.
+func (r *Room) editNode(name string, opts EditNodeOptions) (EditNodeResult, roomDelta, error) {
+	idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Name == name })
+	if idx < 0 {
+		return EditNodeResult{}, roomDelta{}, ErrNoMember
+	}
+	n := r.Nodes[idx]
+	var res EditNodeResult
+
+	if opts.NewName != nil && *opts.NewName != n.Name {
+		if err := validateName(*opts.NewName); err != nil {
+			return EditNodeResult{}, roomDelta{}, err
+		}
+		if r.nameTakenByOther(*opts.NewName, n.Key) {
+			return EditNodeResult{}, roomDelta{}, ErrNameTaken
+		}
+		n.Name = *opts.NewName
+		res.Renamed = true
+	}
+
+	if opts.Note != nil {
+		norm := NormalizeNote(*opts.Note)
+		if norm != n.Note {
+			n.Note = norm
+			res.NoteChanged = true
+		}
+	}
+
+	if opts.Restricted != nil && *opts.Restricted != n.Restricted {
+		n.Restricted = *opts.Restricted
+		res.RestrictedChanged = true
+	}
+
+	res.Node = n
+	if !res.Changed() {
+		return res, roomDelta{}, nil
+	}
+
+	r.Nodes[idx] = n
+	if res.Renamed {
+		sortNodes(r.Nodes)
+		if dIdx := slices.IndexFunc(r.Devices, func(d Device) bool { return d.Key == n.Key }); dIdx >= 0 {
+			r.Devices[dIdx].Name = n.Name
+			sortDevices(r.Devices)
+		}
+	}
+	return res, roomDelta{changed: true}, nil
 }
 
 // setNodeNote sets the free-text note of the node called name ("" clears it).

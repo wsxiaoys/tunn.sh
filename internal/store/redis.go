@@ -438,9 +438,21 @@ func (s *Redis) nextRoomID() string {
 // CreateRoom creates a new room with keyLine as its first device, named
 // after the key comment if there is one.
 func (s *Redis) CreateRoom(keyLine string) (Room, error) {
+	return s.CreateRoomWithName(keyLine, "")
+}
+
+// CreateRoomWithName creates a new room with keyLine as its first device.
+// When deviceName is non-empty, it is validated and used as the first device's
+// name in the same atomic transaction (Rev == 1).
+func (s *Redis) CreateRoomWithName(keyLine, deviceName string) (Room, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
 		return Room{}, err
+	}
+	if deviceName != "" {
+		if err := validateName(deviceName); err != nil {
+			return Room{}, err
+		}
 	}
 	comment := KeyComment(keyLine)
 	ctx, cancel := redisCtx()
@@ -459,7 +471,7 @@ func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 			} else if n > 0 {
 				return errRoomIDTaken
 			}
-			r = newRoom(id, key, comment, time.Now().UTC())
+			r = newRoom(id, key, comment, deviceName, time.Now().UTC())
 			return s.commitRoom(ctx, tx, &r, []string{key}, nil, nil)
 		}, redisKeyKey(key), redisRoomKey(id))
 		if errors.Is(err, errRoomIDTaken) {
@@ -526,7 +538,13 @@ func (s *Redis) RemoveDevice(roomID, name string) (Device, error) {
 
 // AddNode authorizes a node key in room.
 func (s *Redis) AddNode(roomID, keyLine, name string) (Node, error) {
-	in, err := prepareAddNode(keyLine, name)
+	return s.AddNodeWithOptions(roomID, keyLine, AddNodeOptions{Name: name})
+}
+
+// AddNodeWithOptions atomically authorizes a node key in room with optional
+// name, note, and restricted flag in a single transaction.
+func (s *Redis) AddNodeWithOptions(roomID, keyLine string, opts AddNodeOptions) (Node, error) {
+	in, err := prepareAddNodeWithOptions(keyLine, opts)
 	if err != nil {
 		return Node{}, err
 	}
@@ -547,6 +565,22 @@ func (s *Redis) UpdateNode(roomID, name, newName string) (Node, error) {
 	defer cancel()
 	return writeRoom(s, ctx, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
 		return r.updateNode(name, newName)
+	}, redisRoomKey(roomID))
+}
+
+// EditNode atomically applies any combination of rename, note update, and
+// restricted toggle to the node called name. A true no-op does not bump
+// Room.Rev.
+func (s *Redis) EditNode(roomID, name string, opts EditNodeOptions) (EditNodeResult, error) {
+	if opts.NewName != nil && *opts.NewName != name {
+		if err := validateName(*opts.NewName); err != nil {
+			return EditNodeResult{}, err
+		}
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	return writeRoom(s, ctx, roomID, "", func(r *Room, _ string) (EditNodeResult, roomDelta, error) {
+		return r.editNode(name, opts)
 	}, redisRoomKey(roomID))
 }
 

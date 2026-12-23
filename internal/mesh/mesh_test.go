@@ -1214,3 +1214,128 @@ func TestHelloPersistsHostKey(t *testing.T) {
 	nd3.sess.Close()
 	<-nd3.done
 }
+
+func TestServeHandshakeTimeout(t *testing.T) {
+	// Not t.Parallel(): overrides package-level handshakeTimeout.
+	orig := handshakeTimeout
+	handshakeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { handshakeTimeout = orig })
+
+	f := newFixture(t)
+
+	t.Run("stalled_accept_stream", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		// Client establishes yamux but never opens a control stream.
+		cliSess, err := yamux.Client(c1, yamuxConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cliSess.Close()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- f.m.Serve(c2, f.gpu, "")
+		}()
+
+		select {
+		case err := <-errCh:
+			if err == nil {
+				t.Fatal("Serve returned nil for stalled AcceptStream, want error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve did not time out on stalled AcceptStream")
+		}
+	})
+
+	t.Run("stalled_hello_recv", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		cliSess, err := yamux.Client(c1, yamuxConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cliSess.Close()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- f.m.Serve(c2, f.gpu, "")
+		}()
+
+		// Client opens the control stream but never sends hello.
+		st, err := cliSess.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		select {
+		case err := <-errCh:
+			if err == nil {
+				t.Fatal("Serve returned nil for stalled hello, want error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve did not time out on stalled hello")
+		}
+	})
+}
+
+func TestEditNodeSyncKeysPolicy(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	gpuNode := connectNode(t, f.m, f.gpu)
+	waitOnline(t, f.m, f.room, 1)
+
+	ctrlCh := make(chan proto.Msg, 4)
+	go func() {
+		for {
+			msg, err := gpuNode.ctrl.Recv()
+			if err != nil {
+				return
+			}
+			ctrlCh <- msg
+		}
+	}()
+
+	// Note-only edit must NOT push TypeKeys.
+	note := "rack 3"
+	res, err := f.m.EditNode(f.room, "cpu", store.EditNodeOptions{Note: &note})
+	if err != nil || !res.NoteChanged || res.Renamed || res.RestrictedChanged {
+		t.Fatalf("EditNode(note) = (%+v, %v)", res, err)
+	}
+	select {
+	case msg := <-ctrlCh:
+		t.Fatalf("note-only EditNode pushed unexpected control message: %+v", msg)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// True no-op must NOT push TypeKeys or bump Rev.
+	roomBefore, _, _ := f.m.Store.Room(f.room)
+	res, err = f.m.EditNode(f.room, "cpu", store.EditNodeOptions{Note: &note})
+	if err != nil || res.Changed() {
+		t.Fatalf("EditNode(no-op) = (%+v, %v), want Changed=false", res, err)
+	}
+	roomAfter, _, _ := f.m.Store.Room(f.room)
+	if roomAfter.Rev != roomBefore.Rev {
+		t.Fatalf("no-op EditNode bumped Rev %d -> %d", roomBefore.Rev, roomAfter.Rev)
+	}
+
+	// Restricted toggle DOES push TypeKeys.
+	restricted := true
+	res, err = f.m.EditNode(f.room, "cpu", store.EditNodeOptions{Restricted: &restricted})
+	if err != nil || !res.RestrictedChanged {
+		t.Fatalf("EditNode(restricted) = (%+v, %v)", res, err)
+	}
+	select {
+	case msg := <-ctrlCh:
+		if msg.Type != proto.TypeKeys || !sameKeys(msg.AuthorizedKeys, f.admin, f.mac) {
+			t.Fatalf("after restrict EditNode: got %+v", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("EditNode(restricted) did not push TypeKeys")
+	}
+}

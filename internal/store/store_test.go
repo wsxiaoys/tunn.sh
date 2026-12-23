@@ -1166,3 +1166,103 @@ func TestNodeUpstreamTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestAtomicMutationsRevAndSemantics(t *testing.T) {
+	t.Parallel()
+	s, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// CreateRoomWithName sets the device name atomically at Rev == 1.
+	room, err := s.CreateRoomWithName(newKey(t), "macbook")
+	if err != nil {
+		t.Fatalf("CreateRoomWithName: %v", err)
+	}
+	if room.Rev != 1 {
+		t.Fatalf("CreateRoomWithName Rev = %d, want 1", room.Rev)
+	}
+	if len(room.Devices) != 1 || room.Devices[0].Name != "macbook" {
+		t.Fatalf("CreateRoomWithName Devices = %+v, want [macbook]", room.Devices)
+	}
+	if _, err := s.CreateRoomWithName(newKey(t), "BAD_NAME"); !errors.Is(err, ErrBadName) {
+		t.Fatalf("CreateRoomWithName(bad name) = %v, want ErrBadName", err)
+	}
+
+	// AddNodeWithOptions sets name, note, and restricted in a single Rev bump.
+	k1 := newKey(t)
+	nd, err := s.AddNodeWithOptions(room.ID, k1, AddNodeOptions{
+		Name:       "gpu-1",
+		Note:       "  rack   a1  ",
+		Restricted: true,
+	})
+	if err != nil {
+		t.Fatalf("AddNodeWithOptions: %v", err)
+	}
+	if nd.Name != "gpu-1" || nd.Note != "rack a1" || !nd.Restricted {
+		t.Fatalf("AddNodeWithOptions node = %+v", nd)
+	}
+	r, _, _ := s.Room(room.ID)
+	if r.Rev != 2 {
+		t.Fatalf("Rev after AddNodeWithOptions = %d, want 2", r.Rev)
+	}
+
+	// Duplicate key still returns ErrKeyTaken (never idempotent like EnrollNode).
+	if _, err := s.AddNodeWithOptions(room.ID, k1, AddNodeOptions{Name: "gpu-dup"}); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("AddNodeWithOptions(dup key) = %v, want ErrKeyTaken", err)
+	}
+
+	// EditNode applies rename + note + restricted in a single Rev bump.
+	newName := "gpu-prod"
+	newNote := "updated note"
+	unrestricted := false
+	editRes, err := s.EditNode(room.ID, "gpu-1", EditNodeOptions{
+		NewName:    &newName,
+		Note:       &newNote,
+		Restricted: &unrestricted,
+	})
+	if err != nil {
+		t.Fatalf("EditNode: %v", err)
+	}
+	if !editRes.Renamed || !editRes.NoteChanged || !editRes.RestrictedChanged {
+		t.Fatalf("EditNode flags = %+v, want all true", editRes)
+	}
+	if editRes.Node.Name != "gpu-prod" || editRes.Node.Note != "updated note" || editRes.Node.Restricted {
+		t.Fatalf("EditNode node = %+v", editRes.Node)
+	}
+	r, _, _ = s.Room(room.ID)
+	if r.Rev != 3 {
+		t.Fatalf("Rev after combined EditNode = %d, want 3", r.Rev)
+	}
+
+	// True no-op EditNode does not bump Rev.
+	noopRes, err := s.EditNode(room.ID, "gpu-prod", EditNodeOptions{
+		NewName:    &newName,
+		Note:       &newNote,
+		Restricted: &unrestricted,
+	})
+	if err != nil || noopRes.Changed() {
+		t.Fatalf("EditNode(no-op) = (%+v, %v), want Changed=false", noopRes, err)
+	}
+	r, _, _ = s.Room(room.ID)
+	if r.Rev != 3 {
+		t.Fatalf("Rev after no-op EditNode = %d, want 3", r.Rev)
+	}
+
+	// Failed EditNode (bad name) leaves note and restricted untouched (no partial update).
+	badName := "BAD_NAME"
+	otherNote := "should not apply"
+	restricted := true
+	if _, err := s.EditNode(room.ID, "gpu-prod", EditNodeOptions{
+		NewName:    &badName,
+		Note:       &otherNote,
+		Restricted: &restricted,
+	}); !errors.Is(err, ErrBadName) {
+		t.Fatalf("EditNode(bad name) = %v, want ErrBadName", err)
+	}
+	r, _, _ = s.Room(room.ID)
+	gotNode, _ := r.Node("gpu-prod")
+	if r.Rev != 3 || gotNode.Note != "updated note" || gotNode.Restricted {
+		t.Fatalf("failed EditNode partially mutated room: rev=%d node=%+v", r.Rev, gotNode)
+	}
+}

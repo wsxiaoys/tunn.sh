@@ -455,7 +455,7 @@ func (r *runner) confirmPathDegradation(ctx context.Context, cl *resume.Client, 
 			r.health.baseRTT = rtt
 		}
 		r.health.lastRTT = rtt
-		r.health.lastSampleAt = time.Now()
+		r.health.lastSampleAt = r.clockNow()
 		baseRTT := r.health.baseRTT
 
 		enough, lossBad, smoothed, latest := r.evalStatsWindowLocked(rtt)

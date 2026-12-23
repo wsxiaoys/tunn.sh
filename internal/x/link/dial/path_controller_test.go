@@ -270,7 +270,7 @@ func TestPathControllerConcurrentRaceAndLeafLock(t *testing.T) {
 				case 1:
 					_ = pc.canSwitchTo(pathSnapshot{Tier: pathDirect, Kind: "direct-wan", RTT: 40 * time.Millisecond}, 90*time.Millisecond, true, DefaultMinDwell, now)
 					_ = pc.canDowngradeTo(directDegradeInfo{rtt: 400 * time.Millisecond}, pathSnapshot{Tier: pathRelay, Kind: "relay", RTT: 80 * time.Millisecond}, DefaultMinDwell, now)
-					_ = pc.recordUpgradeResult(pathDirect, outcomeRejected, now, backoffFn)
+					_ = pc.recordUpgradeResult(backoffFn)
 				case 2:
 					pc.onLinkDown()
 					_ = pc.publishRoute(&winner{kind: "direct-wan", rtt: 30 * time.Millisecond})

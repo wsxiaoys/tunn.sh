@@ -25,6 +25,7 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/httprewrite"
+	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sysproxy"
@@ -184,19 +185,19 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 func setupUpLogging(cfg upDaemonConfig, stderr io.Writer) (*logRing, io.Writer, func(), bool) {
 	ring := newLogRing(upLogRingCap)
 	writers := []io.Writer{ring}
-	var logFile *os.File
+	var logFile io.Closer
 	if cfg.LogPath != "" {
 		if err := os.MkdirAll(filepath.Dir(cfg.LogPath), 0o755); err != nil {
 			fmt.Fprintf(stderr, "tunn.sh: _up: cannot create log directory: %v\n", err)
 			return nil, nil, nil, false
 		}
-		f, err := os.OpenFile(cfg.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		f, err := node.OpenRotatingLog(cfg.LogPath, node.DefaultMaxLogBytes)
 		if err != nil {
 			fmt.Fprintf(stderr, "tunn.sh: _up: cannot open log file: %v\n", err)
 			return nil, nil, nil, false
 		}
 		logFile = f
-		writers = append(writers, logFile)
+		writers = append(writers, f)
 	}
 	if cfg.Log != nil {
 		writers = append(writers, cfg.Log)

@@ -107,6 +107,11 @@ type liveDispatchState struct {
 	ended       bool
 }
 
+type roomLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // LiveCoordinator owns per-room debounce timers, per-subscriber state, and
 // platform-specific (iOS ActivityKit vs Android FCM) Live Activity / Live
 // Status summary dispatch. A nil *LiveCoordinator is a no-op.
@@ -122,12 +127,13 @@ type LiveCoordinator struct {
 	now           func() time.Time
 
 	mu        sync.Mutex
+	wg        sync.WaitGroup
 	closed    bool
 	lingerGen uint64
 	timers    map[string]*time.Timer
 	endTimers map[string]*time.Timer
 	state     map[string]map[string]liveDispatchState
-	roomMu    map[string]*sync.Mutex
+	roomMu    map[string]*roomLock
 }
 
 // NewLiveCoordinator constructs a LiveCoordinator backed by st, sender, and
@@ -176,11 +182,12 @@ func NewLiveCoordinator(st store.Store, sender *Sender, countsFn RoomCountsFunc,
 		timers:        map[string]*time.Timer{},
 		endTimers:     map[string]*time.Timer{},
 		state:         map[string]map[string]liveDispatchState{},
-		roomMu:        map[string]*sync.Mutex{},
+		roomMu:        map[string]*roomLock{},
 	}
 }
 
-// Close stops all pending room-level live-summary debounce and linger timers so
+// Close stops all pending room-level live-summary debounce and linger timers
+// and waits for any in-flight flush or finishLinger callbacks to complete so
 // shutdown and tests never leak timers or goroutines. It is safe to call more
 // than once or on a nil receiver.
 func (c *LiveCoordinator) Close() {
@@ -199,6 +206,7 @@ func (c *LiveCoordinator) Close() {
 	}
 	clear(c.state)
 	c.mu.Unlock()
+	c.wg.Wait()
 }
 
 // Schedule coalesces room-level Live Activity / Live Status summary dispatches
@@ -221,11 +229,13 @@ func (c *LiveCoordinator) Schedule(roomID string) {
 		if c.timers[roomID] == timer {
 			delete(c.timers, roomID)
 		}
-		closed := c.closed
-		c.mu.Unlock()
-		if closed {
+		if c.closed {
+			c.mu.Unlock()
 			return
 		}
+		c.wg.Add(1)
+		c.mu.Unlock()
+		defer c.wg.Done()
 		c.flush(roomID)
 	})
 	c.timers[roomID] = timer
@@ -238,15 +248,17 @@ func (c *LiveCoordinator) Sync(roomID string) {
 		return
 	}
 	c.mu.Lock()
-	closed := c.closed
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
 	if t, ok := c.timers[roomID]; ok {
 		t.Stop()
 		delete(c.timers, roomID)
 	}
+	c.wg.Add(1)
 	c.mu.Unlock()
-	if closed {
-		return
-	}
+	defer c.wg.Done()
 	c.flush(roomID)
 }
 
@@ -269,11 +281,24 @@ func (c *LiveCoordinator) ClearSubscriber(roomID, fp string) {
 }
 
 // DropRoom stops any pending debounce and linger timers and forgets all cached
-// live state for roomID (e.g. when a room is closed).
+// live state for roomID (e.g. when a room is closed). It acquires the per-room
+// lock so a concurrent flush cannot resurrect state or timers for the dropped
+// room.
 func (c *LiveCoordinator) DropRoom(roomID string) {
 	if c == nil || roomID == "" {
 		return
 	}
+	unlock, ok := c.lockRoom(roomID)
+	if !ok {
+		return
+	}
+	defer unlock()
+	c.dropRoomState(roomID)
+}
+
+// dropRoomState clears timers and cached live state for roomID without
+// acquiring the per-room lock. Callers must already hold lockRoom(roomID).
+func (c *LiveCoordinator) dropRoomState(roomID string) {
 	c.mu.Lock()
 	if t, ok := c.timers[roomID]; ok {
 		t.Stop()
@@ -281,7 +306,6 @@ func (c *LiveCoordinator) DropRoom(roomID string) {
 	}
 	c.stopRoomEndTimersLocked(roomID)
 	delete(c.state, roomID)
-	delete(c.roomMu, roomID)
 	c.mu.Unlock()
 }
 
@@ -336,11 +360,13 @@ func (c *LiveCoordinator) startEndTimer(roomID, fp, expectedToken string, gen ui
 		if c.endTimers[key] == timer {
 			delete(c.endTimers, key)
 		}
-		closed := c.closed
-		c.mu.Unlock()
-		if closed {
+		if c.closed {
+			c.mu.Unlock()
 			return
 		}
+		c.wg.Add(1)
+		c.mu.Unlock()
+		defer c.wg.Done()
 		c.finishLinger(roomID, fp, expectedToken, gen)
 	})
 	c.endTimers[key] = timer
@@ -372,12 +398,11 @@ func (c *LiveCoordinator) finishLinger(roomID, fp, expectedToken string, gen uin
 	if c == nil || roomID == "" || fp == "" || expectedToken == "" {
 		return
 	}
-	rmu := c.roomMutex(roomID)
-	if rmu == nil {
+	unlock, ok := c.lockRoom(roomID)
+	if !ok {
 		return
 	}
-	rmu.Lock()
-	defer rmu.Unlock()
+	defer unlock()
 
 	c.mu.Lock()
 	closed := c.closed
@@ -443,18 +468,30 @@ func (c *LiveCoordinator) finishLinger(roomID, fp, expectedToken string, gen uin
 	}
 }
 
-func (c *LiveCoordinator) roomMutex(roomID string) *sync.Mutex {
+func (c *LiveCoordinator) lockRoom(roomID string) (func(), bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
-		return nil
+		c.mu.Unlock()
+		return nil, false
 	}
-	rmu, ok := c.roomMu[roomID]
+	rl, ok := c.roomMu[roomID]
 	if !ok {
-		rmu = &sync.Mutex{}
-		c.roomMu[roomID] = rmu
+		rl = &roomLock{}
+		c.roomMu[roomID] = rl
 	}
-	return rmu
+	rl.refs++
+	c.mu.Unlock()
+
+	rl.mu.Lock()
+	return func() {
+		rl.mu.Unlock()
+		c.mu.Lock()
+		rl.refs--
+		if rl.refs == 0 && c.roomMu[roomID] == rl {
+			delete(c.roomMu, roomID)
+		}
+		c.mu.Unlock()
+	}, true
 }
 
 func (c *LiveCoordinator) getState(roomID, fp string) (liveDispatchState, bool) {
@@ -513,12 +550,11 @@ func (c *LiveCoordinator) flush(roomID string) {
 	if c == nil || roomID == "" {
 		return
 	}
-	rmu := c.roomMutex(roomID)
-	if rmu == nil {
+	unlock, ok := c.lockRoom(roomID)
+	if !ok {
 		return
 	}
-	rmu.Lock()
-	defer rmu.Unlock()
+	defer unlock()
 
 	c.mu.Lock()
 	closed := c.closed
@@ -532,7 +568,7 @@ func (c *LiveCoordinator) flush(roomID string) {
 		return
 	}
 	if !ok {
-		c.DropRoom(roomID)
+		c.dropRoomState(roomID)
 		return
 	}
 

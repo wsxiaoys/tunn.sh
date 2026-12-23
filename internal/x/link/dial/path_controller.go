@@ -34,8 +34,6 @@ const (
 	outcomeSuccess pathOutcome = iota
 	outcomeRejected
 	outcomeProbeFailed
-	outcomeHedged
-	outcomeDegraded
 )
 
 type tierCooldown struct {
@@ -107,8 +105,6 @@ type pathController struct {
 	pendingUpgradeEpoch uint64
 
 	// Strategic cooldown ledger.
-	directCooldown    tierCooldown
-	peerRelayCooldown tierCooldown
 	migrateCooldown   tierCooldown
 	upgradeFailStreak int
 }
@@ -260,8 +256,6 @@ func (pc *pathController) onRoamEvent(ev roamEvent, cfg roamPolicyCfg) roamDecis
 		pc.degradedPeerRelays = nil
 		pc.tierChangedAt = time.Time{}
 		pc.migrateCooldown = tierCooldown{}
-		pc.directCooldown = tierCooldown{}
-		pc.peerRelayCooldown = tierCooldown{}
 		pc.upgradeFailStreak = 0
 		pc.lastPathActionValid = false
 
@@ -751,15 +745,6 @@ func (pc *pathController) canDowngradeFromTo(fromTier pathTier, info directDegra
 	}, cand, opts)
 }
 
-func (pc *pathController) clearTierCooldownLocked(t pathTier) {
-	switch t {
-	case pathDirect:
-		pc.directCooldown = tierCooldown{}
-	case pathPeerRelay:
-		pc.peerRelayCooldown = tierCooldown{}
-	}
-}
-
 func (pc *pathController) commitSwap(w *winner, now time.Time) *winner {
 	if w == nil {
 		return nil
@@ -781,7 +766,6 @@ func (pc *pathController) commitSwap(w *winner, now time.Time) *winner {
 	pc.pendingUpgrade = false
 	pc.pendingUpgradeEpoch = 0
 	pc.upgradeFailStreak = 0
-	pc.clearTierCooldownLocked(newTier)
 	if newTier == pathDirect {
 		pc.directDegraded = false
 		pc.degradedAt = time.Time{}
@@ -858,7 +842,6 @@ func (pc *pathController) commitPeerRelayDegrade(w *winner, degradedRelay string
 	pc.pendingUpgrade = false
 	pc.pendingUpgradeEpoch = 0
 	pc.upgradeFailStreak = 0
-	pc.clearTierCooldownLocked(newTier)
 	if newTier == pathDirect {
 		pc.directDegraded = false
 		pc.degradedAt = time.Time{}
@@ -939,7 +922,6 @@ func (pc *pathController) commitRedial(w *winner, park bool, now time.Time) {
 		pc.parkedRoute = w
 	}
 	pc.upgradeFailStreak = 0
-	pc.clearTierCooldownLocked(newTier)
 	if newTier == pathDirect {
 		pc.directDegraded = false
 		pc.degradedAt = time.Time{}
@@ -953,23 +935,11 @@ func (pc *pathController) commitRedial(w *winner, park bool, now time.Time) {
 	}
 }
 
-func (pc *pathController) recordUpgradeResult(candTier pathTier, outcome pathOutcome, now time.Time, backoffFn func(idx int) time.Duration) time.Duration {
+func (pc *pathController) recordUpgradeResult(backoffFn func(idx int) time.Duration) time.Duration {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	pc.upgradeFailStreak++
-	delay := backoffFn(pc.upgradeFailStreak - 1)
-	cd := tierCooldown{
-		until:       now.Add(delay),
-		failStreak:  pc.upgradeFailStreak,
-		lastOutcome: outcome,
-	}
-	switch candTier {
-	case pathDirect:
-		pc.directCooldown = cd
-	case pathPeerRelay:
-		pc.peerRelayCooldown = cd
-	}
-	return delay
+	return backoffFn(pc.upgradeFailStreak - 1)
 }
 
 func (pc *pathController) resetUpgradeBackoff() {
