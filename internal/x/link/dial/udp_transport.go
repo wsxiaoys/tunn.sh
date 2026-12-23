@@ -83,6 +83,7 @@ type udpBundle struct {
 	closed       chan struct{}
 	ctx          context.Context
 	cancel       context.CancelFunc
+	closeOnce    sync.Once
 }
 
 // wireUDP wraps a raw UDP PacketConn (and optional pre-created quic.Transport;
@@ -94,7 +95,7 @@ type udpBundle struct {
 // every read, decoding QUIC packets natively and handing non-QUIC packets back
 // through ReadNonQUICPacket. On close, close the transports first (unblocking
 // readers) and then the socket.
-func wireUDP(ctx context.Context, pc net.PacketConn, tr *quic.Transport) udpBundle {
+func wireUDP(ctx context.Context, pc net.PacketConn, tr *quic.Transport) *udpBundle {
 	if tr == nil {
 		tr = &quic.Transport{Conn: pc}
 	}
@@ -105,7 +106,7 @@ func wireUDP(ctx context.Context, pc net.PacketConn, tr *quic.Transport) udpBund
 	geneveBinder := geneve.NewBinder(tr.WriteTo, closed)
 	relayTr := &quic.Transport{Conn: genevePC}
 	udpCtx, udpCancel := context.WithCancel(ctx)
-	return udpBundle{
+	return &udpBundle{
 		pc:           pc,
 		tr:           tr,
 		relayTr:      relayTr,
@@ -119,17 +120,30 @@ func wireUDP(ctx context.Context, pc net.PacketConn, tr *quic.Transport) udpBund
 	}
 }
 
-func (b udpBundle) abort() {
-	b.cancel()
-	close(b.closed)
-	if b.relayTr != nil {
-		_ = b.relayTr.Close()
+func (b *udpBundle) close() {
+	if b == nil {
+		return
 	}
-	if b.genevePC != nil {
-		_ = b.genevePC.Close()
-	}
-	_ = b.tr.Close()
-	_ = b.pc.Close()
+	b.closeOnce.Do(func() {
+		if b.cancel != nil {
+			b.cancel()
+		}
+		if b.closed != nil {
+			close(b.closed)
+		}
+		if b.relayTr != nil {
+			_ = b.relayTr.Close()
+		}
+		if b.genevePC != nil {
+			_ = b.genevePC.Close()
+		}
+		if b.tr != nil {
+			_ = b.tr.Close()
+		}
+		if b.pc != nil {
+			_ = b.pc.Close()
+		}
+	})
 }
 
 // udpTransport owns the caller's shared UDP socket, quic.Transport, STUN
@@ -219,7 +233,7 @@ func (u *udpTransport) bind() (net.PacketConn, error) {
 	return listenUDPWithControl("udp", ":0", u.socketControl)
 }
 
-func (u *udpTransport) installLocked(b udpBundle) {
+func (u *udpTransport) installLocked(b *udpBundle) {
 	u.pc = b.pc
 	u.tr = b.tr
 	u.relayTr = b.relayTr
@@ -232,6 +246,42 @@ func (u *udpTransport) installLocked(b udpBundle) {
 	u.udpCancel = b.cancel
 	u.srflxAlt = nil
 	u.udpDead.Store(false)
+}
+
+// detachBundle atomically removes and returns the active UDP bundle from u so
+// ownership can be transferred directly to a winning quicPipe. Returns nil if
+// no socket/transport is currently installed.
+func (u *udpTransport) detachBundle() *udpBundle {
+	u.udpMu.Lock()
+	defer u.udpMu.Unlock()
+	if u.pc == nil && u.tr == nil && u.relayTr == nil && u.genevePC == nil && u.udpClosed == nil && u.udpCancel == nil {
+		return nil
+	}
+	b := &udpBundle{
+		pc:           u.pc,
+		tr:           u.tr,
+		relayTr:      u.relayTr,
+		genevePC:     u.genevePC,
+		geneveBinder: u.geneveBinder,
+		stunCh:       u.stunCh,
+		stunPC:       u.stunPC,
+		closed:       u.udpClosed,
+		ctx:          u.udpCtx,
+		cancel:       u.udpCancel,
+	}
+	u.pc = nil
+	u.tr = nil
+	u.relayTr = nil
+	u.genevePC = nil
+	u.geneveBinder = nil
+	u.stunCh = nil
+	u.stunPC = nil
+	u.udpClosed = nil
+	u.udpCtx = nil
+	u.udpCancel = nil
+	u.srflxAlt = nil
+	u.udpDead.Store(false)
+	return b
 }
 
 // initUDP binds a local UDP socket, installs quic.Transport + STUN channel
@@ -254,7 +304,7 @@ func (u *udpTransport) initUDP(ctx context.Context, waiter *punchWaiter) error {
 	u.udpMu.Lock()
 	if u.udpShutdown {
 		u.udpMu.Unlock()
-		b.abort()
+		b.close()
 		return errUDPShutdown
 	}
 	u.installLocked(b)
@@ -333,66 +383,6 @@ func (u *udpTransport) rebindUDP(ctx context.Context, waiter *punchWaiter) error
 	return u.initUDP(ctx, waiter)
 }
 
-// hasRetired reports whether ru is still registered in u.retired.
-func (u *udpTransport) hasRetired(ru *retiredUDP) bool {
-	if ru == nil {
-		return false
-	}
-	u.udpMu.RLock()
-	defer u.udpMu.RUnlock()
-	for _, x := range u.retired {
-		if x == ru {
-			return true
-		}
-	}
-	return false
-}
-
-// rebindActiveUDP replaces only the active UDP socket/transport without
-// closing retired bundles (such as a live temp-socket peer-relay connection).
-func (u *udpTransport) rebindActiveUDP(ctx context.Context, waiter *punchWaiter) error {
-	u.udpMu.Lock()
-	closed := u.udpClosed
-	cancel := u.udpCancel
-	tr := u.tr
-	relayTr := u.relayTr
-	genevePC := u.genevePC
-	pc := u.pc
-	u.udpClosed = nil
-	u.udpCancel = nil
-	u.udpCtx = nil
-	u.tr = nil
-	u.relayTr = nil
-	u.genevePC = nil
-	u.geneveBinder = nil
-	u.pc = nil
-	u.stunCh = nil
-	u.stunPC = nil
-	u.srflxAlt = nil
-	u.udpDead.Store(false)
-	u.udpMu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if closed != nil {
-		close(closed)
-	}
-	if relayTr != nil {
-		_ = relayTr.Close()
-	}
-	if genevePC != nil {
-		_ = genevePC.Close()
-	}
-	if tr != nil {
-		_ = tr.Close()
-	}
-	if pc != nil {
-		_ = pc.Close()
-	}
-	return u.initUDP(ctx, waiter)
-}
-
 // retireUDP defers closing (tr, relayTr, genevePC, pc) until qconn's context
 // ends or teardownUDP runs. If the UDP state is already shut down, it closes
 // immediately.
@@ -401,9 +391,8 @@ func (u *udpTransport) retireUDP(qconn *quic.Conn, tr, relayTr *quic.Transport, 
 }
 
 // retireUDPBundle defers closing (tr, relayTr, genevePC, pc, udpClosed,
-// udpCancel) until qconn's context ends, teardownUDP runs, or
-// promoteRetiredDirectUDP promotes the bundle. Returns nil if there was nothing
-// to retire or UDP is already shut down.
+// udpCancel) until qconn's context ends or teardownUDP runs. Returns nil if
+// there was nothing to retire or UDP is already shut down.
 func (u *udpTransport) retireUDPBundle(qconn *quic.Conn, tr, relayTr *quic.Transport, genevePC *geneve.PacketConn, pc net.PacketConn, udpClosed chan struct{}, udpCancel context.CancelFunc) *retiredUDP {
 	if tr == nil && relayTr == nil && genevePC == nil && pc == nil && udpClosed == nil && udpCancel == nil {
 		return nil
@@ -480,119 +469,6 @@ func (u *udpTransport) removeRetired(ru *retiredUDP) bool {
 	return false
 }
 
-// promoteRetiredDirectUDP atomically promotes a retired temporary UDP bundle's
-// (pc, tr) into u as the active UDP transport, cancelling its watcher and temp
-// non-QUIC reader, closing its temp closed/relayTr/genevePC, and retiring u's
-// previous bundle tied to qconn. Returns false if u is shut down, qconn is
-// closed, or ru is no longer retired.
-func (u *udpTransport) promoteRetiredDirectUDP(ctx context.Context, qconn *quic.Conn, ru *retiredUDP, waiter *punchWaiter) bool {
-	if ru == nil || qconn == nil {
-		return false
-	}
-	u.udpMu.Lock()
-	if u.udpShutdown || qconn.Context().Err() != nil {
-		u.udpMu.Unlock()
-		return false
-	}
-	idx := -1
-	for i, x := range u.retired {
-		if x == ru {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		u.udpMu.Unlock()
-		return false
-	}
-	u.retired[idx] = u.retired[len(u.retired)-1]
-	u.retired[len(u.retired)-1] = nil
-	u.retired = u.retired[:len(u.retired)-1]
-
-	var (
-		tr          *quic.Transport
-		pc          net.PacketConn
-		relayTr     *quic.Transport
-		genevePC    *geneve.PacketConn
-		closed      chan struct{}
-		udpCancel   context.CancelFunc
-		watchCancel context.CancelFunc
-		claimed     bool
-	)
-	ru.once.Do(func() {
-		claimed = true
-		tr = ru.tr
-		pc = ru.pc
-		relayTr = ru.relayTr
-		genevePC = ru.genevePC
-		closed = ru.closed
-		udpCancel = ru.udpCancel
-		watchCancel = ru.cancel
-	})
-	if !claimed || tr == nil || pc == nil {
-		u.udpMu.Unlock()
-		if watchCancel != nil {
-			watchCancel()
-		}
-		if udpCancel != nil {
-			udpCancel()
-		}
-		if closed != nil {
-			close(closed)
-		}
-		if relayTr != nil {
-			_ = relayTr.Close()
-		}
-		if genevePC != nil {
-			_ = genevePC.Close()
-		}
-		if tr != nil {
-			_ = tr.Close()
-		}
-		if pc != nil {
-			_ = pc.Close()
-		}
-		return false
-	}
-
-	b := wireUDP(ctx, pc, tr)
-	oldClosed := u.udpClosed
-	oldCancel := u.udpCancel
-	oldTR := u.tr
-	oldRelayTR := u.relayTr
-	oldGenevePC := u.genevePC
-	oldPC := u.pc
-
-	u.installLocked(b)
-	u.udpMu.Unlock()
-
-	if watchCancel != nil {
-		watchCancel()
-	}
-	if udpCancel != nil {
-		udpCancel()
-	}
-	if closed != nil {
-		close(closed)
-	}
-	if relayTr != nil {
-		_ = relayTr.Close()
-	}
-	if genevePC != nil {
-		_ = genevePC.Close()
-	}
-	if oldCancel != nil {
-		oldCancel()
-	}
-	if oldClosed != nil {
-		close(oldClosed)
-	}
-	u.retireUDP(qconn, oldTR, oldRelayTR, oldGenevePC, oldPC)
-
-	go u.readNonQUIC(b.ctx, b.tr, b.stunCh, b.genevePC, b.geneveBinder, waiter)
-	return true
-}
-
 // promoteUDP installs a freshly migrated (newPC, newTR) as the active UDP
 // transport, stops the old non-QUIC reader immediately, and retires the old
 // (tr, pc) tied to qconn's lifetime so qconn is not destroyed.
@@ -602,7 +478,7 @@ func (u *udpTransport) promoteUDP(ctx context.Context, qconn *quic.Conn, newPC n
 	u.udpMu.Lock()
 	if u.udpShutdown {
 		u.udpMu.Unlock()
-		b.abort()
+		b.close()
 		return false
 	}
 	oldClosed := u.udpClosed

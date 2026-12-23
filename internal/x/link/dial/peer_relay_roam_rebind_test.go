@@ -474,12 +474,12 @@ func TestPeerRelaySameNetworkProbeDoesNotBindFreshSocket(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for Probe onRoamHandled")
 	}
-	if got := sockCount.Load(); got != 0 {
-		t.Fatalf("same-network Probe bound %d fresh socket(s), want 0", got)
+	if got := sockCount.Load(); got != 1 {
+		t.Fatalf("same-network Probe bound %d probe socket(s), want 1 (for the single probeUpgradeOpts run)", got)
 	}
 
 	// Advance past probeDebounceWindow so ReasonWake from netmon is not
-	// debounced: liveness ProbeNow must run without binding a fresh socket and
+	// debounced: liveness ProbeNow must run without binding another socket and
 	// without repeating kickUpgrade in the same epoch.
 	clock.Advance(probeDebounceWindow + 50*time.Millisecond)
 
@@ -504,16 +504,16 @@ func TestPeerRelaySameNetworkProbeDoesNotBindFreshSocket(t *testing.T) {
 		t.Fatal("ReasonWake unexpectedly repeated upgradeLoop probe in the same epoch")
 	default:
 	}
-	if got := sockCount.Load(); got != 0 {
-		t.Fatalf("ReasonWake bound %d fresh socket(s), want 0", got)
+	if got := sockCount.Load(); got != 1 {
+		t.Fatalf("ReasonWake bound %d total socket(s), want 1 (no extra socket on same-epoch wake)", got)
 	}
 }
 
-// TestB1PeerRelayTempSocketRetriesAfterTransientFailure verifies that on
-// pathPeerRelay after a roam (roamEpoch > udpBoundEpoch), a transient probe
-// failure does NOT permanently disable temporary-socket probing for that epoch:
-// subsequent probes keep using a fresh temp socket until udpBoundEpoch catches up.
-func TestB1PeerRelayTempSocketRetriesAfterTransientFailure(t *testing.T) {
+// TestB1PeerRelayRoamStaleRetriesAfterTransientFailure verifies that on
+// pathPeerRelay after a roam (roamEpoch > peerRelayBoundEpoch), a transient
+// probe failure keeps the active peer relay eligible for re-dialing and closes
+// each losing probe's fresh UDP bundle immediately.
+func TestB1PeerRelayRoamStaleRetriesAfterTransientFailure(t *testing.T) {
 	t.Parallel()
 	t0 := time.Unix(1_700_000_000, 0)
 
@@ -521,9 +521,12 @@ func TestB1PeerRelayTempSocketRetriesAfterTransientFailure(t *testing.T) {
 	var pc pathController
 	pc.initFP("wifi-1")
 	pc.setPathTier(pathPeerRelay)
-	pc.syncUDPBoundEpoch()
-	if _, ok := pc.shouldProbeTempSocketForPeerRelay(); ok {
-		t.Fatal("shouldProbeTempSocketForPeerRelay = true before roam, want false")
+	pc.setActivePeerRelay("r1")
+	if pc.isPeerRelayRoamStale() {
+		t.Fatal("isPeerRelayRoamStale = true before roam, want false")
+	}
+	if skip := pc.skippedPeerRelays(DefaultUpgradeCooldown, t0); !skip["r1"] {
+		t.Fatalf("skippedPeerRelays before roam = %v, want r1 skipped", skip)
 	}
 
 	dec := pc.onRoamEvent(roamEvent{
@@ -536,33 +539,48 @@ func TestB1PeerRelayTempSocketRetriesAfterTransientFailure(t *testing.T) {
 		t.Fatalf("dec = %+v, want newEpoch=true epoch=1", dec)
 	}
 	for i := 0; i < 3; i++ {
-		ep, ok := pc.shouldProbeTempSocketForPeerRelay()
-		if !ok || ep != 1 {
-			t.Fatalf("call %d: shouldProbeTempSocketForPeerRelay = (%d, %v), want (1, true)", i+1, ep, ok)
+		if !pc.isPeerRelayRoamStale() {
+			t.Fatalf("call %d: isPeerRelayRoamStale = false after roam, want true", i+1)
+		}
+		if skip := pc.skippedPeerRelays(DefaultUpgradeCooldown, t0); skip["r1"] {
+			t.Fatalf("call %d: skippedPeerRelays after roam = %v, want r1 NOT skipped", i+1, skip)
 		}
 	}
-	pc.advanceUDPBoundEpoch(1)
-	if _, ok := pc.shouldProbeTempSocketForPeerRelay(); ok {
-		t.Fatal("shouldProbeTempSocketForPeerRelay = true after advanceUDPBoundEpoch(1), want false")
+	pc.commitSwap(&winner{kind: "peer-relay", relayName: "r1"}, t0.Add(time.Second))
+	if pc.isPeerRelayRoamStale() {
+		t.Fatal("isPeerRelayRoamStale = true after commitSwap, want false")
+	}
+	if skip := pc.skippedPeerRelays(DefaultUpgradeCooldown, t0.Add(time.Second)); !skip["r1"] {
+		t.Fatalf("skippedPeerRelays after commitSwap = %v, want r1 skipped", skip)
 	}
 
 	// Runner-level check: two consecutive failed probeUpgradeOpts after roam
-	// both invoke probeUpgradeOnTempSocket.
-	var tempProbes atomic.Int32
+	// each bind a fresh self-contained UDP bundle and close it immediately.
+	var (
+		sockMu sync.Mutex
+		socks  []*trackingPacketConn
+	)
 	r := newPeerRelayRunner(t, Config{
-		Target:            "x",
-		UpgradeWindow:     100 * time.Millisecond,
-		onTempSocketProbe: func() { tempProbes.Add(1) },
+		Target:        "x",
+		UpgradeWindow: 100 * time.Millisecond,
 		newSocket: func() (net.PacketConn, error) {
-			return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				return nil, err
+			}
+			tc := newTrackingPacketConn(pc, false)
+			sockMu.Lock()
+			socks = append(socks, tc)
+			sockMu.Unlock()
+			return tc, nil
 		},
 		learnPeer: func(context.Context) (peer, error) {
 			return peer{}, errors.New("transient punch failure")
 		},
 	}, &stubRelayTransport{})
 	r.setPathTier(pathPeerRelay)
+	r.pathCtrl.setActivePeerRelay("r1")
 	r.pathCtrl.initFP("wifi-1")
-	r.pathCtrl.syncUDPBoundEpoch()
 	r.pathCtrl.onRoamEvent(roamEvent{
 		source: roamSourceNetmon,
 		kind:   link.NetChangeIface,
@@ -577,7 +595,17 @@ func TestB1PeerRelayTempSocketRetriesAfterTransientFailure(t *testing.T) {
 	if _, err := r.probeUpgradeOpts(ctx, true, nil); err == nil {
 		t.Fatal("second probeUpgradeOpts unexpectedly succeeded")
 	}
-	if got := tempProbes.Load(); got != 2 {
-		t.Fatalf("temp socket probes = %d, want 2 (must retry after transient failure)", got)
+	sockMu.Lock()
+	defer sockMu.Unlock()
+	if len(socks) != 2 {
+		t.Fatalf("fresh probe sockets = %d, want 2", len(socks))
+	}
+	for i, tc := range socks {
+		if !tc.isClosed() {
+			t.Fatalf("failed probe socket %d was not closed immediately", i)
+		}
+	}
+	if !r.pathCtrl.isPeerRelayRoamStale() {
+		t.Fatal("isPeerRelayRoamStale = false after failed probes, want true")
 	}
 }

@@ -748,7 +748,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			toPublish   *winner
 		)
 		roamRebind := tier == pathPeerRelay && candTier == pathPeerRelay &&
-			w.tempRetired != nil && w.tempBindEpoch > 0 &&
+			r.pathCtrl.isPeerRelayRoamStale() &&
 			w.relayName != "" && w.relayName == r.pathCtrl.activePeerRelayName()
 		candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
 			hasLoss := w.handshakeLost > 0 || (checkLoss && qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore)
@@ -792,19 +792,6 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			delay = scheduleNonDirect(r.pathCtrl.recordUpgradeResult(candTier, outcomeProbeFailed, r.clockNow(), r.upgradeBackoff))
 			continue
 		}
-		if w.tempRetired != nil {
-			if candTier == pathDirect {
-				var promoteConn *quic.Conn
-				if qp, isQP := w.rw.(*quicPipe); isQP {
-					promoteConn = qp.activeConn()
-				}
-				if promoteConn != nil && r.promoteRetiredDirectUDP(ctx, promoteConn, w.tempRetired, &r.waiter) {
-					r.pathCtrl.advanceUDPBoundEpoch(w.tempBindEpoch)
-				}
-			} else if candTier == pathPeerRelay && w.tempBindEpoch > 0 {
-				r.rebindUDPAfterPeerRelayTempSwap(ctx, w.tempRetired, w.tempBindEpoch)
-			}
-		}
 		r.dbg("upgraded %s → %s (cand=%s vs current=%s)", tier, w.kind, w.rtt, curRTT)
 		r.emitRoute(toPublish)
 		if candTier == pathDirect {
@@ -817,32 +804,6 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			delay = scheduleNonDirect(r.upgradeCooldown())
 		}
 	}
-}
-
-// rebindUDPAfterPeerRelayTempSwap refreshes r.udpTransport after a temp-socket
-// pathPeerRelay swap has retired the old pre-roam transport, so subsequent
-// non-roam upgrade/degrade probes do not run on a dead pre-roam socket. It
-// advances udpBoundEpoch only to tempBindEpoch (preserving any newer concurrent
-// roam) and only when rebind succeeds.
-func (r *runner) rebindUDPAfterPeerRelayTempSwap(ctx context.Context, tempRetired *retiredUDP, tempBindEpoch uint64) {
-	if tempRetired == nil || tempBindEpoch == 0 {
-		return
-	}
-	r.raceMu.Lock()
-	defer r.raceMu.Unlock()
-	// Guard against a concurrent redial having already retired/replaced the
-	// temp-socket peer-relay session or switched tiers before we acquired raceMu.
-	if r.detachAt.Load() != 0 || r.currentTier() != pathPeerRelay || !r.hasRetired(tempRetired) {
-		return
-	}
-	if err := r.rebindActiveUDP(ctx, &r.waiter); err != nil {
-		if !errors.Is(err, errUDPShutdown) {
-			r.dbg("upgrade: UDP rebind after peer-relay temp swap failed (%v)", err)
-			r.rebindNeeded.Store(true)
-		}
-		return
-	}
-	r.pathCtrl.advanceUDPBoundEpoch(tempBindEpoch)
 }
 
 func (r *runner) beginUpgradeProbe(ctx context.Context) (context.Context, func()) {
@@ -883,6 +844,15 @@ func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner
 	return r.probeUpgradeOpts(ctx, allowPeerRelay, nil)
 }
 
+// probeUpgradeOpts runs one background upgrade race over a freshly bound
+// self-contained *udpBundle without touching r.udpTransport.
+//
+// The probe socket's non-QUIC reader is rooted on the session ctx (not the
+// ephemeral probe pctx) so a winning direct or peer-relay QUIC connection stays
+// alive after probeUpgradeOpts returns. On a QUIC win, the bundle is attached
+// directly to the winning *quicPipe (so SwapTransportIf transferring or
+// rejecting/closing w.rw owns the full bundle lifecycle with zero retired-UDP
+// bookkeeping); on failure or no winner, the bundle is closed immediately.
 func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acceptDirect func(*winner) bool) (*winner, error) {
 	pctx, cleanup := r.beginUpgradeProbe(ctx)
 	defer cleanup()
@@ -895,122 +865,56 @@ func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acce
 	if pctx.Err() != nil || r.detachAt.Load() != 0 || tier == pathDirect {
 		return nil, context.Canceled
 	}
-	if tier == pathRelay && (r.rebindNeeded.Swap(false) || r.transportDead()) {
-		// Safe only while on the central relay (never on pathPeerRelay, which
-		// rides r.tr). Recovers direct upgrades after a transient UDP bind()
-		// failure during an earlier redial or an asynchronously closed socket.
-		r.rebind(ctx)
-	}
-	if tier == pathPeerRelay {
-		if _, ok := r.pathCtrl.shouldProbeTempSocketForPeerRelay(); ok {
-			// On pathPeerRelay the live session rides r.tr, so we must NOT rebind
-			// r.udpTransport in place. Instead, while roamEpoch > udpBoundEpoch,
-			// run the probe over a freshly bound temporary UDP socket: if it
-			// produces a winner, retire the temporary bundle tied to that
-			// winner's QUIC conn lifetime (and promote it into r.udpTransport on
-			// a successful direct swap); otherwise tear it down at once.
-			return r.probeUpgradeOnTempSocket(ctx, pctx, allowPeerRelay, acceptDirect)
-		}
-	}
-	r.token = newToken()
-	r.earlyW = nil
-	r.curRun.Store(nil)
-	defer r.clearPendingPunch()
-	lctx, lcancel := context.WithTimeout(pctx, r.upgradeWindow())
-	p, err := r.learnNoEarly(lctx)
-	lcancel()
-	if pctx.Err() != nil {
-		return nil, pctx.Err()
-	}
-	if err != nil {
-		if len(r.lastPeer.cands) == 0 {
-			return nil, err
-		}
-		p = r.lastPeer
-	} else {
-		r.lastPeer = p
-	}
-	if p.hostPub != nil {
-		// Deliberately the cache-free config (not runner.directTLS): the probe
-		// needs a true 1-RTT handshake time in winner.rtt for acceptUpgrade to
-		// compare against the live session's PING/PONG sample, and a 0-RTT dial
-		// returns before that is measurable. The extra RTT costs a background
-		// probe nothing, and the resumed session keeps its 0-RTT fast path.
-		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
-	}
-	if tier == pathRelay && r.transportDead() {
-		if pctx.Err() != nil {
-			return nil, pctx.Err()
-		}
-		r.rebind(ctx)
-	}
-	rctx, cancel := context.WithTimeout(pctx, r.upgradeWindow())
-	defer cancel()
-	w, _, err := r.runRace(rctx, p, raceOpts{
-		allowRelay:     false,
-		allowPeerRelay: allowPeerRelay,
-		eagerPeerRelay: tier == pathRelay,
-		acceptDirect:   acceptDirect,
-		skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
-	})
-	return w, err
-}
 
-// runnerLogWriter serializes log writes from a temporary probe runner through
-// the parent runner's logMu so cfg.Log (which may be a non-thread-safe buffer
-// in tests) is never written concurrently.
-type runnerLogWriter struct {
-	r *runner
-}
-
-func (w runnerLogWriter) Write(p []byte) (int, error) {
-	if w.r == nil || w.r.cfg.Log == nil {
-		return len(p), nil
+	newSocket := r.udpTransport.newSocket
+	if newSocket == nil {
+		newSocket = r.cfg.newSocket
 	}
-	w.r.logMu.Lock()
-	defer w.r.logMu.Unlock()
-	return w.r.cfg.Log.Write(p)
-}
-
-// probeUpgradeOnTempSocket runs one background upgrade probe over a freshly
-// bound temporary UDP socket without touching r.udpTransport (the live
-// pathPeerRelay socket). Caller holds r.raceMu.
-//
-// The temporary socket's non-QUIC reader is rooted on the session ctx (not the
-// ephemeral probe pctx) so a winning peer-relay or direct QUIC connection stays
-// alive after probeUpgradeOpts returns. When a QUIC winner is produced, the
-// temporary bundle is handed to r.retireUDP tied to the winner's *quic.Conn
-// context (so a rejected swap or later close tears it down cleanly); when no
-// winner is produced, the temporary bundle is shut down immediately.
-func (r *runner) probeUpgradeOnTempSocket(ctx, pctx context.Context, allowPeerRelay bool, acceptDirect func(*winner) bool) (*winner, error) {
-	if r.cfg.onTempSocketProbe != nil {
-		r.cfg.onTempSocketProbe()
+	listenUDP := r.udpTransport.listenUDP
+	if listenUDP == nil {
+		listenUDP = r.cfg.ListenUDP
 	}
+	socketControl := r.udpTransport.socketControl
+	if socketControl == nil {
+		socketControl = r.cfg.SocketControl
+	}
+	hasPublicV6 := r.udpTransport.hasPublicV6
+	if hasPublicV6 == nil {
+		hasPublicV6 = r.cfg.hasPublicV6
+	}
+	hasLocalV6 := r.udpTransport.hasLocalV6
+	if hasLocalV6 == nil {
+		hasLocalV6 = r.cfg.hasLocalV6
+	}
+
 	prCfg := r.cfg
 	prCfg.Log = runnerLogWriter{r: r}
 	pr := &runner{
-		cfg:        prCfg,
-		transport:  r.transport,
-		port:       r.port,
-		resumeMode: r.resumeMode,
-		dialFn:     r.dialFn,
-		now:        r.now,
-		newTimer:   r.newTimer,
+		cfg:             prCfg,
+		transport:       r.transport,
+		port:            r.port,
+		resumeMode:      r.resumeMode,
+		dialFn:          r.dialFn,
+		now:             r.now,
+		newTimer:        r.newTimer,
+		snapshotFn:      r.snapshotFn,
+		localAddrsFn:    r.localAddrsFn,
+		onStunGather:    r.onStunGather,
+		invalidateNAT64: r.invalidateNAT64,
 		udpTransport: udpTransport{
-			newSocket:     r.udpTransport.newSocket,
-			listenUDP:     r.udpTransport.listenUDP,
-			socketControl: r.udpTransport.socketControl,
-			hasPublicV6:   r.udpTransport.hasPublicV6,
-			hasLocalV6:    r.udpTransport.hasLocalV6,
+			newSocket:     newSocket,
+			listenUDP:     listenUDP,
+			socketControl: socketControl,
+			hasPublicV6:   hasPublicV6,
+			hasLocalV6:    hasLocalV6,
 		},
 	}
 	pr.no0RTT.Store(r.no0RTT.Load())
 	pr.noHairpin.Store(r.noHairpin.Load())
 
-	bindEpoch := r.pathCtrl.currentRoamEpoch()
-	if err := pr.initUDP(ctx, &pr.waiter); err != nil {
+	if err := pr.initUDP(r.sessionCtx(ctx), &pr.waiter); err != nil {
 		if !errors.Is(err, errUDPShutdown) {
-			r.dbg("upgrade: temp UDP bind failed (%v)", err)
+			r.dbg("upgrade: probe UDP bind failed (%v)", err)
 		}
 		return nil, err
 	}
@@ -1034,6 +938,11 @@ func (r *runner) probeUpgradeOnTempSocket(ctx, pctx context.Context, allowPeerRe
 		r.lastPeer = p
 	}
 	if p.hostPub != nil {
+		// Deliberately the cache-free config (not runner.directTLS): the probe
+		// needs a true 1-RTT handshake time in winner.rtt for acceptUpgrade to
+		// compare against the live session's PING/PONG sample, and a 0-RTT dial
+		// returns before that is measurable. The extra RTT costs a background
+		// probe nothing, and the resumed session keeps its 0-RTT fast path.
 		pr.tlsx = pinTLSDirect(p.hostPub, pr.token, pr.directFlags())
 	}
 	rctx, cancel := context.WithTimeout(pctx, r.upgradeWindow())
@@ -1041,43 +950,38 @@ func (r *runner) probeUpgradeOnTempSocket(ctx, pctx context.Context, allowPeerRe
 	w, _, err := pr.runRace(rctx, p, raceOpts{
 		allowRelay:     false,
 		allowPeerRelay: allowPeerRelay,
-		eagerPeerRelay: false,
+		eagerPeerRelay: tier == pathRelay,
 		acceptDirect:   acceptDirect,
 		skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
 	})
 	if err != nil || w == nil {
 		pr.shutdownUDP()
-		return w, err
+		return nil, err
 	}
 
-	var qconn *quic.Conn
+	b := pr.detachBundle()
 	if qp, ok := w.rw.(*quicPipe); ok {
-		qconn = qp.activeConn()
+		qp.ownBundle(b)
+	} else if b != nil {
+		b.close()
 	}
-	if qconn == nil {
-		pr.shutdownUDP()
-		return w, nil
-	}
-
-	pr.udpMu.Lock()
-	tr := pr.tr
-	relayTr := pr.relayTr
-	genevePC := pr.genevePC
-	pc := pr.pc
-	udpClosed := pr.udpClosed
-	udpCancel := pr.udpCancel
-	pr.tr = nil
-	pr.relayTr = nil
-	pr.genevePC = nil
-	pr.pc = nil
-	pr.udpClosed = nil
-	pr.udpCancel = nil
-	pr.udpMu.Unlock()
-
-	ru := r.retireUDPBundle(qconn, tr, relayTr, genevePC, pc, udpClosed, udpCancel)
-	w.tempRetired = ru
-	w.tempBindEpoch = bindEpoch
 	return w, nil
+}
+
+// runnerLogWriter serializes log writes from a probe runner through the parent
+// runner's logMu so cfg.Log (which may be a non-thread-safe buffer in tests) is
+// never written concurrently.
+type runnerLogWriter struct {
+	r *runner
+}
+
+func (w runnerLogWriter) Write(p []byte) (int, error) {
+	if w.r == nil || w.r.cfg.Log == nil {
+		return len(p), nil
+	}
+	w.r.logMu.Lock()
+	defer w.r.logMu.Unlock()
+	return w.r.cfg.Log.Write(p)
 }
 
 // upgradeNoWinnerReason formats the no-winner outcome for debug logging without

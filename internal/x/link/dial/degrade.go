@@ -691,19 +691,6 @@ func (r *runner) trySwapPeerRelayDegrade(ctx context.Context, cl *resume.Client,
 		r.dbg("peer-relay degrade: %s swap failed/rejected (cand=%s vs peer-relay=%s): %v", w.kind, candRTT, info.rtt, swapErr)
 		return false
 	}
-	if w.tempRetired != nil {
-		if candTier == pathDirect {
-			var promoteConn *quic.Conn
-			if qp, isQP := w.rw.(*quicPipe); isQP {
-				promoteConn = qp.activeConn()
-			}
-			if promoteConn != nil && r.promoteRetiredDirectUDP(ctx, promoteConn, w.tempRetired, &r.waiter) {
-				r.pathCtrl.advanceUDPBoundEpoch(w.tempBindEpoch)
-			}
-		} else if candTier == pathPeerRelay && w.tempBindEpoch > 0 {
-			r.rebindUDPAfterPeerRelayTempSwap(ctx, w.tempRetired, w.tempBindEpoch)
-		}
-	}
 	r.emitRoute(toPublish)
 	r.dbg("degraded peer-relay (%s) → %s (cand=%s vs peer-relay=%s loss=%v)", degradedRelay, w.kind, w.rtt, info.rtt, info.lossDegraded)
 	return true

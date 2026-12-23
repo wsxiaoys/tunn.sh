@@ -148,7 +148,7 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 		}
 	})
 
-	t.Run("TempSocketAllowsActiveAfterRoam", func(t *testing.T) {
+	t.Run("FreshBundleAllowsActiveAfterRoam", func(t *testing.T) {
 		t.Parallel()
 		sim1 := startSimV3(t, key, "tok-r1", true, 5*time.Millisecond, 5*time.Second, echoBackend, nil)
 
@@ -165,14 +165,24 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 				},
 			},
 		}, 0)
-		var tempProbes atomic.Int32
+		var (
+			sockMu sync.Mutex
+			socks  []*trackingPacketConn
+		)
 		r := newPeerRelayRunner(t, Config{
-			Target:            "x",
-			PeerRelayWindow:   800 * time.Millisecond,
-			UpgradeWindow:     2 * time.Second,
-			onTempSocketProbe: func() { tempProbes.Add(1) },
+			Target:          "x",
+			PeerRelayWindow: 800 * time.Millisecond,
+			UpgradeWindow:   2 * time.Second,
 			newSocket: func() (net.PacketConn, error) {
-				return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					return nil, err
+				}
+				tc := newTrackingPacketConn(pc, false)
+				sockMu.Lock()
+				socks = append(socks, tc)
+				sockMu.Unlock()
+				return tc, nil
 			},
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{hostPub: key.Public().(ed25519.PublicKey), resume: true}, nil
@@ -202,10 +212,10 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 			dialMu.Unlock()
 			return mockTR.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim1.Port}, tlsCfg, qc)
 		}
+		initialPC := r.packetConn()
 		r.setPathTier(pathPeerRelay)
 		r.pathCtrl.setActivePeerRelay("r1")
 		r.pathCtrl.initFP("wifi-1")
-		r.pathCtrl.syncUDPBoundEpoch()
 		r.pathCtrl.onRoamEvent(roamEvent{
 			source: roamSourceNetmon,
 			kind:   link.NetChangeIface,
@@ -215,49 +225,60 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 
 		w, err := r.probeUpgradeOpts(context.Background(), true, nil)
 		if err != nil || w == nil {
-			t.Fatalf("probeUpgradeOpts (temp socket) = (%v, %v), want r1 winner after roam", w, err)
+			t.Fatalf("probeUpgradeOpts = (%v, %v), want r1 winner after roam", w, err)
 		}
-		defer func() { _ = w.rw.Close() }()
 
-		if tempProbes.Load() != 1 {
-			t.Fatalf("tempProbes = %d, want 1", tempProbes.Load())
-		}
 		if w.kind != "peer-relay" || w.relayName != "r1" {
+			_ = w.rw.Close()
 			t.Fatalf("winner = {kind:%q relayName:%q}, want peer-relay/r1", w.kind, w.relayName)
 		}
 		dialMu.Lock()
 		gotVNIs := append([]uint32(nil), dialVNIs...)
 		dialMu.Unlock()
 		if len(gotVNIs) != 1 || gotVNIs[0] != 201 {
-			t.Fatalf("temp socket dialed VNIs = %v, want [201] (active relay r1 must be allowed after roam)", gotVNIs)
+			_ = w.rw.Close()
+			t.Fatalf("dialed VNIs = %v, want [201] (active relay r1 must be allowed after roam)", gotVNIs)
+		}
+		// Winning probe must not touch r.udpTransport or accumulate r.retired.
+		if r.packetConn() != initialPC {
+			_ = w.rw.Close()
+			t.Fatal("r.packetConn() changed during probeUpgradeOpts")
+		}
+		r.udpMu.RLock()
+		retiredN := len(r.retired)
+		r.udpMu.RUnlock()
+		if retiredN != 0 {
+			_ = w.rw.Close()
+			t.Fatalf("r.retired len = %d, want 0", retiredN)
 		}
 
-		// After the temp-socket swap succeeds, rebindUDPAfterPeerRelayTempSwap
-		// must replace the stale pre-roam r.udpTransport with a fresh socket
-		// and advance udpBoundEpoch so subsequent non-roam probes run on the
-		// fresh r.udpTransport (not a temp socket and not the dead pre-roam socket).
-		oldAddr := r.pc.LocalAddr().String()
-		r.rebindUDPAfterPeerRelayTempSwap(context.Background(), w.tempRetired, w.tempBindEpoch)
-		newAddr := r.pc.LocalAddr().String()
-		if newAddr == oldAddr {
-			t.Fatalf("r.pc was not rebound after peer-relay temp swap (still %s)", oldAddr)
+		sockMu.Lock()
+		if len(socks) != 1 {
+			sockMu.Unlock()
+			_ = w.rw.Close()
+			t.Fatalf("probe sockets bound = %d, want 1", len(socks))
 		}
-		if !r.hasRetired(w.tempRetired) {
-			t.Fatal("w.tempRetired was unexpectedly closed/removed during rebindUDPAfterPeerRelayTempSwap")
-		}
-		if qp, ok := w.rw.(*quicPipe); ok {
-			if qc := qp.activeConn(); qc == nil || qc.Context().Err() != nil {
-				t.Fatalf("live temp-socket peer-relay QUIC conn closed during rebind: qc=%v", qc)
-			}
-		}
-		if _, needTemp := r.pathCtrl.shouldProbeTempSocketForPeerRelay(); needTemp {
-			t.Fatal("shouldProbeTempSocketForPeerRelay = true after successful rebind, want false")
+		probeSock1 := socks[0]
+		sockMu.Unlock()
+		if probeSock1.isClosed() {
+			_ = w.rw.Close()
+			t.Fatal("winning probe socket closed while quicPipe is still open")
 		}
 
-		// A subsequent non-roam probe must succeed on the rebound r.udpTransport.
-		r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
-			return r.tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim1.Port}, tlsCfg, qc)
+		// Commit swap: peerRelayBoundEpoch catches up so r1 is skipped again.
+		r.pathCtrl.commitSwap(w, time.Unix(1_700_000_001, 0))
+		if r.pathCtrl.isPeerRelayRoamStale() {
+			_ = w.rw.Close()
+			t.Fatal("isPeerRelayRoamStale = true after commitSwap, want false")
 		}
+
+		// Closing w.rw must automatically tear down its owned *udpBundle.
+		_ = w.rw.Close()
+		if !probeSock1.isClosed() {
+			t.Fatal("winning probe socket was not closed when quicPipe.Close ran")
+		}
+
+		// A subsequent non-roam probe binds a fresh bundle and dials r2.
 		tr.resp = link.RelayResp{
 			OK: true,
 			Relays: []link.RelayOffer{
@@ -273,49 +294,43 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 		}
 		w2, err := r.probeUpgradeOpts(context.Background(), true, nil)
 		if err != nil || w2 == nil {
-			t.Fatalf("subsequent non-roam probe on rebound r.udpTransport = (%v, %v), want r2 winner", w2, err)
+			t.Fatalf("subsequent non-roam probe = (%v, %v), want r2 winner", w2, err)
 		}
-		defer func() { _ = w2.rw.Close() }()
-		if tempProbes.Load() != 1 {
-			t.Fatalf("tempProbes = %d, want 1 (subsequent probe should use rebound r.udpTransport)", tempProbes.Load())
+		_ = w2.rw.Close()
+		sockMu.Lock()
+		if len(socks) != 2 || !socks[1].isClosed() {
+			sockMu.Unlock()
+			t.Fatalf("second probe socket count=%d closed=%v, want 2/true", len(socks), len(socks) >= 2 && socks[1].isClosed())
 		}
+		sockMu.Unlock()
 	})
 
-	t.Run("RebindFailureKeepsEpochUnadvancedAndSetsRebindNeeded", func(t *testing.T) {
+	t.Run("BindFailureKeepsRoamStaleWithoutTouchingRunnerUDP", func(t *testing.T) {
 		t.Parallel()
-		var failBind atomic.Bool
 		r := newPeerRelayRunner(t, Config{Target: "x"}, newPRTransport(link.RelayResp{}, 0))
 		r.udpTransport.listenUDP = func(network, address string) (net.PacketConn, error) {
-			if failBind.Load() {
-				return nil, errors.New("injected bind failure")
-			}
-			return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			return nil, errors.New("injected bind failure")
 		}
+		initialPC := r.packetConn()
 		r.setPathTier(pathPeerRelay)
+		r.pathCtrl.setActivePeerRelay("r1")
 		r.pathCtrl.initFP("wifi-1")
-		r.pathCtrl.syncUDPBoundEpoch()
 		r.pathCtrl.onRoamEvent(roamEvent{
 			source: roamSourceNetmon,
 			kind:   link.NetChangeIface,
 			fp:     "cell-1",
 			at:     time.Unix(1_700_000_000, 0),
 		}, roamPolicyCfg{migrateCooldown: DefaultActiveMigrateCooldown, upgradeCooldown: DefaultUpgradeCooldown})
-		roamEpoch := r.pathCtrl.currentRoamEpoch()
-		dummyRetired := &retiredUDP{}
-		r.udpMu.Lock()
-		r.retired = append(r.retired, dummyRetired)
-		r.udpMu.Unlock()
 
-		failBind.Store(true)
-		r.rebindUDPAfterPeerRelayTempSwap(context.Background(), dummyRetired, roamEpoch)
-		if _, needTemp := r.pathCtrl.shouldProbeTempSocketForPeerRelay(); !needTemp {
-			t.Fatal("shouldProbeTempSocketForPeerRelay = false after failed rebind, want true")
+		w, err := r.probeUpgradeOpts(context.Background(), true, nil)
+		if err == nil || w != nil {
+			t.Fatalf("probeUpgradeOpts = (%v, %v), want bind error", w, err)
 		}
-		if !r.rebindNeeded.Load() {
-			t.Fatal("rebindNeeded = false after failed rebind, want true")
+		if !r.pathCtrl.isPeerRelayRoamStale() {
+			t.Fatal("isPeerRelayRoamStale = false after failed probe bind, want true")
 		}
-		if r.stunChanConn() != nil {
-			t.Fatal("stunChanConn() != nil after failed rebindActiveUDP")
+		if r.packetConn() != initialPC {
+			t.Fatal("r.packetConn() changed on failed probe bind")
 		}
 	})
 }

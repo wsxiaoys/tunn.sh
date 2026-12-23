@@ -355,11 +355,21 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 		w := natlab.New(9)
 		key := testHostKey(t)
 
-		callerEP := w.Add("caller", natlab.Cone)
 		nodeEP := w.Add("node", natlab.Public)
-		defer callerEP.Close()
 		defer nodeEP.Close()
 		nodeEP.SetImpairment(degradeCleanImpairment)
+
+		var sockSeq atomic.Int32
+		var epMu sync.Mutex
+		var callerEPs []*natlab.Endpoint
+		defer func() {
+			epMu.Lock()
+			eps := append([]*natlab.Endpoint(nil), callerEPs...)
+			epMu.Unlock()
+			for _, ep := range eps {
+				_ = ep.Close()
+			}
+		}()
 
 		mgr := resume.NewManager(resume.ServerDefaults())
 		defer mgr.Close()
@@ -400,7 +410,13 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 						}
 					}
 				},
-				newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+				newSocket: func() (net.PacketConn, error) {
+					ep := w.Add(fmt.Sprintf("caller-%d", sockSeq.Add(1)), natlab.Cone)
+					epMu.Lock()
+					callerEPs = append(callerEPs, ep)
+					epMu.Unlock()
+					return ep, nil
+				},
 				learnPeer: func(context.Context) (peer, error) {
 					return peer{
 						resume:  true,
@@ -1253,15 +1269,24 @@ func TestNatlabAcceptUpgradeRejectsSlowDirect(t *testing.T) {
 		w := natlab.New(52)
 		key := testHostKey(t)
 
-		callerEP := w.Add("caller", natlab.Cone)
 		nodeEP := w.Add("node", natlab.Public)
-		defer callerEP.Close()
 		defer nodeEP.Close()
 
 		// 200ms one-way each direction => 400ms RTT, far above DirectRTTMargin (50ms).
 		slow := natlab.Impairment{Latency: 200 * time.Millisecond}
-		callerEP.SetImpairment(slow)
 		nodeEP.SetImpairment(slow)
+
+		var sockSeq atomic.Int32
+		var epMu sync.Mutex
+		var callerEPs []*natlab.Endpoint
+		defer func() {
+			epMu.Lock()
+			eps := append([]*natlab.Endpoint(nil), callerEPs...)
+			epMu.Unlock()
+			for _, ep := range eps {
+				_ = ep.Close()
+			}
+		}()
 
 		mgr := resume.NewManager(resume.ServerDefaults())
 		defer mgr.Close()
@@ -1301,7 +1326,14 @@ func TestNatlabAcceptUpgradeRejectsSlowDirect(t *testing.T) {
 					routes = append(routes, rt.Kind)
 					rtMu.Unlock()
 				},
-				newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+				newSocket: func() (net.PacketConn, error) {
+					ep := w.Add(fmt.Sprintf("caller-%d", sockSeq.Add(1)), natlab.Cone)
+					ep.SetImpairment(slow)
+					epMu.Lock()
+					callerEPs = append(callerEPs, ep)
+					epMu.Unlock()
+					return ep, nil
+				},
 				learnPeer: func(context.Context) (peer, error) {
 					return peer{
 						resume:  true,
@@ -2207,10 +2239,18 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 			firstSocketBound = true
 			return activePC, nil
 		}
-		// Keep returning the active socket when freshCallerSockets is false so
-		// tryActiveMigrateGate skips source-port hopping, EXCEPT when rebindUDP
-		// has closed it — never hand back a closed PacketConn.
-		if !opts.freshCallerSockets && !activePC.closed.Load() {
+		// Keep returning the active socket while on direct when
+		// freshCallerSockets is false so tryActiveMigrateGate skips
+		// source-port hopping, EXCEPT when rebindUDP has closed it or the
+		// session has downgraded off direct (probeUpgradeOpts binds a fresh
+		// self-contained bundle).
+		h.rtMu.Lock()
+		var lastRoute string
+		if len(h.routeKinds) > 0 {
+			lastRoute = h.routeKinds[len(h.routeKinds)-1]
+		}
+		h.rtMu.Unlock()
+		if !opts.freshCallerSockets && !activePC.closed.Load() && (lastRoute == "" || lastRoute == "direct" || lastRoute == "direct-wan") {
 			return activePC, nil
 		}
 		ep := h.w.Add(fmt.Sprintf("caller-%d", len(h.callerEPs)), natlab.Cone)
