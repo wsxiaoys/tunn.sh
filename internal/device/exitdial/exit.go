@@ -194,7 +194,9 @@ func DialExit(ctx context.Context, cfg ExitDialConfig, node exit.ExitNode) (exit
 	}
 	sess, err := exit.DialSession(ctx, ec.Conn, nil, cfg.SignerSource)
 	if err != nil {
-		logf(cfg.Log, cfg.LogPrefix, "dial exit auth failed target=%s err=%v", target, err)
+		if !(errors.Is(err, context.Canceled) && ctx.Err() != nil) {
+			logf(cfg.Log, cfg.LogPrefix, "dial exit auth failed target=%s err=%v", target, err)
+		}
 		_ = ec.Close()
 		return exit.DialResult{}, err
 	}

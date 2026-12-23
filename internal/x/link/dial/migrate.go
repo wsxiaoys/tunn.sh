@@ -2,6 +2,7 @@ package dial
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"time"
@@ -302,7 +303,7 @@ func (r *runner) startActiveMigrate(ctx context.Context, epoch uint64) {
 		})
 		switch res.status {
 		case quicMigrateProbeFailed:
-			if mctx.Err() != nil && ctx.Err() == nil {
+			if (mctx.Err() != nil && ctx.Err() == nil) || (errors.Is(res.err, context.Canceled) && qconn.Context().Err() != nil) {
 				r.dbg("resume: active migrate preempted: %v", res.err)
 				return
 			}
@@ -313,7 +314,7 @@ func (r *runner) startActiveMigrate(ctx context.Context, epoch uint64) {
 		case quicMigrateAborted:
 			return
 		case quicMigrateSwitchFailed:
-			if mctx.Err() != nil && ctx.Err() == nil {
+			if (mctx.Err() != nil && ctx.Err() == nil) || (errors.Is(res.err, context.Canceled) && qconn.Context().Err() != nil) {
 				r.dbg("resume: active migrate preempted during switch: %v", res.err)
 				return
 			}
