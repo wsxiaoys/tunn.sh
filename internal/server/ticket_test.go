@@ -223,8 +223,8 @@ func TestConnectTicketE2E(t *testing.T) {
 	if !res.Node.Restricted {
 		t.Fatalf("ticket-enrolled node1 Restricted = false, want true")
 	}
-	if res.Node.Upstream != "ops" {
-		t.Fatalf("ticket-enrolled node1 Upstream = %q, want %q", res.Node.Upstream, "ops")
+	if wantUpstream := "ops/" + res.Node.Name; res.Node.Upstream != wantUpstream {
+		t.Fatalf("ticket-enrolled node1 Upstream = %q, want %q", res.Node.Upstream, wantUpstream)
 	}
 
 	// 4. A second unknown SSH key replaying the same ticket is rejected (single-use via Room.Rev).
@@ -533,8 +533,12 @@ func TestConnectTicketUpstreamResolution(t *testing.T) {
 			if err != nil || !ok || !res.IsNode() {
 				t.Fatalf("Lookup = (%+v, ok=%v, err=%v)", res, ok, err)
 			}
-			if res.Node.Upstream != tc.wantUpstream {
-				t.Fatalf("Node.Upstream = %q, want %q", res.Node.Upstream, tc.wantUpstream)
+			wantUpstream := tc.wantUpstream
+			if wantUpstream != "" {
+				wantUpstream = wantUpstream + "/" + res.Node.Name
+			}
+			if res.Node.Upstream != wantUpstream {
+				t.Fatalf("Node.Upstream = %q, want %q", res.Node.Upstream, wantUpstream)
 			}
 		})
 	}

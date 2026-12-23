@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -826,7 +827,7 @@ func TestWakeAbortsOnServerClose(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.s.execUpstreams["now"].URL, "", false)
+			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, f.s.execUpstreams["now"].URL, "", false)
 		}()
 
 		<-hit
@@ -857,7 +858,7 @@ func TestWakeAbortsOnServerClose(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.s.execUpstreams["now"].URL, "", false)
+			done <- f.s.runWake(f.room.ID, f.room.Rev, f.nodeKey, f.nodeName, "now", f.nodeName, f.s.execUpstreams["now"].URL, "", false)
 		}()
 
 		<-hit
@@ -968,4 +969,172 @@ func TestWakeCapGating(t *testing.T) {
 			t.Fatalf("upstream POST hits = %d, want 1", got)
 		}
 	})
+}
+
+func TestWakeRenamedNode(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ok_sends_original_upstream_handle", func(t *testing.T) {
+		t.Parallel()
+		var gotArgs []string
+		var mu sync.Mutex
+		var f *wakeFixture
+		f = newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			var req execRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			gotArgs = append([]string(nil), req.Args...)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			go func() {
+				sess, err := connectNodeErr(f.s, f.nodeKey, proto.Msg{
+					Platform: "linux/amd64",
+					HostKey:  fakeNodeHostKey,
+					Streams:  []string{proto.StreamSSH},
+				})
+				if err == nil {
+					t.Cleanup(func() { _ = sess.Close() })
+				}
+			}()
+		})
+
+		renamed, err := f.s.Mesh.UpdateNode(f.room.ID, f.nodeName, "my-box")
+		if err != nil {
+			t.Fatalf("UpdateNode: %v", err)
+		}
+		if renamed.Upstream != "now/sb-a1b2" {
+			t.Fatalf("renamed.Upstream = %q, want %q", renamed.Upstream, "now/sb-a1b2")
+		}
+		if !f.s.nodeWakeable(renamed) {
+			t.Fatalf("nodeWakeable(renamed) = false, want true")
+		}
+
+		sentinel := errors.New("offline")
+		if err := f.s.wakeIfOffline(t.Context(), f.adminKey, "my-box", sentinel, "", false); err != nil {
+			t.Fatalf("wakeIfOffline(my-box) = %v, want nil", err)
+		}
+		mu.Lock()
+		args := gotArgs
+		mu.Unlock()
+		if len(args) != 2 || args[0] != "touch" || args[1] != "sb-a1b2" {
+			t.Fatalf("touch args = %v, want [touch sb-a1b2]", args)
+		}
+	})
+
+	t.Run("gone_prunes_renamed_node", func(t *testing.T) {
+		t.Parallel()
+		var gotArgs []string
+		var mu sync.Mutex
+		f := newWakeFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			var req execRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			gotArgs = append([]string(nil), req.Args...)
+			mu.Unlock()
+			w.WriteHeader(http.StatusGone)
+			_, _ = io.WriteString(w, "sandbox deleted")
+		})
+
+		if _, err := f.s.Mesh.UpdateNode(f.room.ID, f.nodeName, "my-box"); err != nil {
+			t.Fatalf("UpdateNode: %v", err)
+		}
+
+		sentinel := errors.New("offline")
+		err := f.s.wakeIfOffline(t.Context(), f.adminKey, "my-box", sentinel, "", false)
+		if err == nil || !strings.Contains(err.Error(), "sandbox deleted") {
+			t.Fatalf("wakeIfOffline(my-box) = %v, want 'sandbox deleted'", err)
+		}
+		mu.Lock()
+		args := gotArgs
+		mu.Unlock()
+		if len(args) != 2 || args[0] != "touch" || args[1] != "sb-a1b2" {
+			t.Fatalf("touch args = %v, want [touch sb-a1b2]", args)
+		}
+
+		room, ok, err := f.s.Mesh.Store.Room(f.room.ID)
+		if err != nil || !ok {
+			t.Fatalf("Room = (%v, %v)", ok, err)
+		}
+		if _, exists := room.Node("my-box"); exists {
+			t.Fatalf("renamed node my-box still present after 410 Gone")
+		}
+	})
+}
+
+func TestWakeLegacyUpstreamFormat(t *testing.T) {
+	t.Parallel()
+	var gotArgs []string
+	var mu sync.Mutex
+	var s *Server
+	_, adminKey := mintSigner(t)
+	_, nodeKey := mintSigner(t)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req execRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		gotArgs = append([]string(nil), req.Args...)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		go func() {
+			sess, err := connectNodeErr(s, nodeKey, proto.Msg{
+				Platform: "linux/amd64",
+				HostKey:  fakeNodeHostKey,
+				Streams:  []string{proto.StreamSSH},
+			})
+			if err == nil {
+				t.Cleanup(func() { _ = sess.Close() })
+			}
+		}()
+	}))
+	t.Cleanup(upstream.Close)
+
+	dir := t.TempDir()
+	roomsDir := filepath.Join(dir, "rooms")
+	// Pre-populate a persisted room with a legacy node whose Upstream has no "/".
+	legacyRoom := store.Room{
+		ID:      "calm-otter-legacy",
+		Rev:     2,
+		Created: time.Now().UTC(),
+		Devices: []store.Device{{Name: "dev", Key: adminKey, Added: time.Now().UTC()}},
+		Nodes:   []store.Node{{Name: "sb-legacy", Key: nodeKey, Restricted: true, Upstream: "now", Added: time.Now().UTC()}},
+	}
+	raw, err := json.Marshal(legacyRoom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(roomsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roomsDir, store.RoomFile(legacyRoom.ID)), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s = newSSHTestServer(t, Config{
+		HostKeyPath: filepath.Join(dir, "host_ed25519"),
+		RoomsDir:    roomsDir,
+		ExecUpstreams: map[string]ExecUpstreamSpec{
+			"now": {URL: upstream.URL, Ticket: true, Caps: []string{ExecCapTouch}},
+		},
+	})
+
+	sentinel := errors.New("offline")
+	if err := s.wakeIfOffline(t.Context(), adminKey, "sb-legacy", sentinel, "", false); err != nil {
+		t.Fatalf("wakeIfOffline(sb-legacy) = %v, want nil", err)
+	}
+	mu.Lock()
+	args := gotArgs
+	mu.Unlock()
+	if len(args) != 2 || args[0] != "touch" || args[1] != "sb-legacy" {
+		t.Fatalf("touch args = %v, want [touch sb-legacy]", args)
+	}
 }

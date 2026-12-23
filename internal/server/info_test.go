@@ -936,9 +936,11 @@ func TestInfoStatus(t *testing.T) {
 		Devices: []store.Device{dev},
 		Nodes: []store.Node{
 			{Name: "now-sleep", Key: "k-now-sleep", Upstream: "now"},
-			{Name: "notouch-off", Key: "k-notouch-off", Upstream: "notouch"},
-			{Name: "rig-unconfigured", Key: "k-rig-unconfigured", Upstream: "rig", Restricted: true},
-			{Name: "now-awake", Key: "k-now-awake", Upstream: "now"},
+			{Name: "now-handle-sleep", Key: "k-now-handle-sleep", Upstream: "now/now-handle-sleep"},
+			{Name: "renamed-sleep", Key: "k-renamed-sleep", Upstream: "now/sb-a1b2"},
+			{Name: "notouch-off", Key: "k-notouch-off", Upstream: "notouch/notouch-off"},
+			{Name: "rig-unconfigured", Key: "k-rig-unconfigured", Upstream: "rig/rig-unconfigured", Restricted: true},
+			{Name: "now-awake", Key: "k-now-awake", Upstream: "now/now-awake"},
 			{Name: "plain-off", Key: "k-plain-off"},
 			{Name: "plain-on", Key: "k-plain-on"},
 		},
@@ -965,6 +967,8 @@ func TestInfoStatus(t *testing.T) {
 
 	want := map[string]string{
 		"now-sleep":        nodeStatusSleeping,
+		"now-handle-sleep": nodeStatusSleeping,
+		"renamed-sleep":    nodeStatusSleeping,
 		"notouch-off":      nodeStatusOffline,
 		"rig-unconfigured": nodeStatusOffline,
 		"now-awake":        nodeStatusOnline,

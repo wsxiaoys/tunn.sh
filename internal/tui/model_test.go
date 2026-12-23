@@ -1587,7 +1587,10 @@ func TestNodeSleepingTUI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m = m.WithWakeable(func(n store.Node) bool { return n.Upstream == "now" })
+	m = m.WithWakeable(func(n store.Node) bool {
+		u, _ := n.UpstreamTarget()
+		return u == "now"
+	})
 	m.refresh()
 	alphaNode, _ := m.room.Node("alpha")
 	m.online[alphaNode.Key] = mesh.NodeInfo{Name: "alpha", Key: alphaNode.Key, Platform: "linux/amd64"}

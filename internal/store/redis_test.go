@@ -731,8 +731,8 @@ func TestRedisTicketDoorSuffixAndUpstream(t *testing.T) {
 		Upstream:      "now",
 		SuffixOnClash: true,
 	})
-	if err != nil || n1.Name != "sb-a1b2" || !n1.Restricted || n1.Upstream != "now" {
-		t.Fatalf("n1 = (%+v, %v), want name=sb-a1b2 restricted=true upstream=now", n1, err)
+	if err != nil || n1.Name != "sb-a1b2" || !n1.Restricted || n1.Upstream != "now/sb-a1b2" {
+		t.Fatalf("n1 = (%+v, %v), want name=sb-a1b2 restricted=true upstream=now/sb-a1b2", n1, err)
 	}
 
 	k2 := newKey(t)
@@ -742,8 +742,8 @@ func TestRedisTicketDoorSuffixAndUpstream(t *testing.T) {
 		Upstream:      "now",
 		SuffixOnClash: true,
 	})
-	if err != nil || n2.Name != "sb-a1b2-1" || !n2.Restricted || n2.Upstream != "now" {
-		t.Fatalf("n2 = (%+v, %v), want name=sb-a1b2-1 restricted=true upstream=now", n2, err)
+	if err != nil || n2.Name != "sb-a1b2-1" || !n2.Restricted || n2.Upstream != "now/sb-a1b2" {
+		t.Fatalf("n2 = (%+v, %v), want name=sb-a1b2-1 restricted=true upstream=now/sb-a1b2", n2, err)
 	}
 
 	// Reconnect keeps original name & upstream.
@@ -752,8 +752,8 @@ func TestRedisTicketDoorSuffixAndUpstream(t *testing.T) {
 		Restricted:    true,
 		SuffixOnClash: true,
 	})
-	if err != nil || n1Again.Name != "sb-a1b2" || n1Again.Upstream != "now" {
-		t.Fatalf("re-enroll k1 = (%+v, %v), want preserved name=sb-a1b2 upstream=now", n1Again, err)
+	if err != nil || n1Again.Name != "sb-a1b2" || n1Again.Upstream != "now/sb-a1b2" {
+		t.Fatalf("re-enroll k1 = (%+v, %v), want preserved name=sb-a1b2 upstream=now/sb-a1b2", n1Again, err)
 	}
 
 	// Non-ticket door still rejects with ErrNameTaken.
@@ -761,9 +761,15 @@ func TestRedisTicketDoorSuffixAndUpstream(t *testing.T) {
 		t.Fatalf("EnrollNode(taken) = %v, want ErrNameTaken", err)
 	}
 
+	// Renaming via UpdateNode preserves Upstream unchanged.
+	renamed, err := s.UpdateNode(room.ID, "sb-a1b2", "my-box")
+	if err != nil || renamed.Name != "my-box" || renamed.Upstream != "now/sb-a1b2" {
+		t.Fatalf("UpdateNode = (%+v, %v), want name=my-box upstream=now/sb-a1b2", renamed, err)
+	}
+
 	// Persisted in Redis.
 	res, ok, err := s.Lookup(k1)
-	if err != nil || !ok || !res.IsNode() || res.Node.Upstream != "now" {
-		t.Fatalf("Lookup(k1) = (%+v, ok=%v, err=%v), want upstream=now", res, ok, err)
+	if err != nil || !ok || !res.IsNode() || res.Node.Name != "my-box" || res.Node.Upstream != "now/sb-a1b2" {
+		t.Fatalf("Lookup(k1) = (%+v, ok=%v, err=%v), want name=my-box upstream=now/sb-a1b2", res, ok, err)
 	}
 }

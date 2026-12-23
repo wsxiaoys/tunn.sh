@@ -3,6 +3,7 @@ package store
 import (
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"tunn.sh/internal/naming"
@@ -251,7 +252,16 @@ func (r *Room) addNode(in addNodeInput, keyOwner string, now time.Time) (Node, r
 		}
 	}
 
-	n := Node{Name: name, Key: in.key, Restricted: in.restricted, Upstream: in.upstream, Added: now}
+	upstream := in.upstream
+	if upstream != "" && !strings.Contains(upstream, "/") {
+		upstreamName := in.name
+		if upstreamName == "" {
+			upstreamName = name
+		}
+		upstream = upstream + "/" + upstreamName
+	}
+
+	n := Node{Name: name, Key: in.key, Restricted: in.restricted, Upstream: upstream, Added: now}
 	r.Nodes = append(r.Nodes, n)
 	sortNodes(r.Nodes)
 

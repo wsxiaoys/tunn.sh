@@ -61,8 +61,26 @@ type Node struct {
 	Key        string    `json:"key"`
 	Note       string    `json:"note,omitempty"`
 	Restricted bool      `json:"restricted,omitempty"`
-	Upstream   string    `json:"upstream,omitempty"`
+	Upstream   string    `json:"upstream,omitempty"` // "<upstream>/<upstream-name>" (legacy: "<upstream>")
 	Added      time.Time `json:"added"`
+}
+
+// UpstreamTarget splits n.Upstream into the exec upstream key and the
+// upstream-side target name (e.g. "now/sb-a1b2" -> ("now", "sb-a1b2")).
+// When n.Upstream is empty it returns ("", ""). For backward compatibility
+// with legacy persisted nodes that stored only the upstream key (e.g. "now")
+// or a trailing slash with no target name, target falls back to n.Name.
+func (n Node) UpstreamTarget() (upstream, target string) {
+	if n.Upstream == "" {
+		return "", ""
+	}
+	if before, after, ok := strings.Cut(n.Upstream, "/"); ok {
+		if after == "" {
+			return before, n.Name
+		}
+		return before, after
+	}
+	return n.Upstream, n.Name
 }
 
 // Label describes the entry for display: "device".
@@ -275,7 +293,7 @@ type EnrollNodeOptions struct {
 	ExpectedRev   uint64 // 0 = skip revision CAS check; > 0 requires Room.Rev == ExpectedRev
 	Name          string // "" derives the name (or reuses existing device name)
 	Restricted    bool   // sets Node.Restricted for newly enrolled nodes
-	Upstream      string // optional exec upstream key for newly enrolled nodes
+	Upstream      string // optional exec upstream key (stored as "<upstream>/<upstream-name>") or pre-formatted handle for newly enrolled nodes
 	SuffixOnClash bool   // when Name is taken by another key, append a suffix instead of returning ErrNameTaken
 }
 
