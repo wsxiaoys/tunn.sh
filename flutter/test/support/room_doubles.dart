@@ -16,6 +16,7 @@ import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_repository.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 
@@ -47,6 +48,7 @@ class InMemoryRoomRepository implements RoomRepository {
     this.relay = const RelayConfig(),
     this.paired,
     this.cachedRoom,
+    this.activeInvite,
   });
 
   RoomIdentity? identity;
@@ -78,6 +80,7 @@ class InMemoryRoomRepository implements RoomRepository {
     identity = null;
     paired = false;
     cachedRoom = null;
+    activeInvite = null;
   }
 
   @override
@@ -102,6 +105,16 @@ class InMemoryRoomRepository implements RoomRepository {
   Future<void> saveCachedRoom(RoomInfo? room) async {
     saveCachedRoomCount += 1;
     cachedRoom = room;
+  }
+
+  ActiveInvite? activeInvite;
+
+  @override
+  Future<ActiveInvite?> loadActiveInvite() async => activeInvite;
+
+  @override
+  Future<void> saveActiveInvite(ActiveInvite? invite) async {
+    activeInvite = invite;
   }
 }
 

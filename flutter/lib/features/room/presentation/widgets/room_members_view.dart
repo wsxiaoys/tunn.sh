@@ -63,6 +63,7 @@ class RoomMembersView extends StatelessWidget {
               for (final node in nodes) ...[
                 _MemberNodeRow(
                   node: node,
+                  onEdit: () => unawaited(_editNode(context, node)),
                   onRename: () => unawaited(_renameNode(context, node)),
                   onEditNote: () => unawaited(_editNodeNote(context, node)),
                   onRevoke: () => unawaited(_revokeNode(context, node)),
@@ -100,6 +101,62 @@ class RoomMembersView extends StatelessWidget {
         );
       },
     );
+  }
+
+  Future<void> _editNode(BuildContext context, RoomNode node) async {
+    final result = await showModalBottomSheet<_NodeEditResult>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (context) => _EditNodeSheet(node: node),
+    );
+    if (result == null || !context.mounted) return;
+    var activeName = node.name;
+    var changed = false;
+    if (result.name != node.name) {
+      final ok = await controller.renameNode(
+        oldName: activeName,
+        newName: result.name,
+      );
+      if (!context.mounted) return;
+      if (!ok) {
+        showTunnToast(context, controller.errorMessage ?? 'Rename failed');
+        return;
+      }
+      activeName = result.name;
+      changed = true;
+    }
+    if (result.note != node.note) {
+      final ok = await controller.editNodeNote(
+        name: activeName,
+        note: result.note,
+      );
+      if (!context.mounted) return;
+      if (!ok) {
+        showTunnToast(context, controller.errorMessage ?? 'Update note failed');
+        return;
+      }
+      changed = true;
+    }
+    if (result.restricted != node.restricted) {
+      final ok = await controller.setNodeRestricted(
+        activeName,
+        result.restricted,
+      );
+      if (!context.mounted) return;
+      if (!ok) {
+        showTunnToast(
+          context,
+          controller.errorMessage ?? 'Update restricted failed',
+        );
+        return;
+      }
+      changed = true;
+    }
+    if (changed) {
+      showTunnToast(context, 'Updated $activeName');
+    }
   }
 
   Future<void> _renameNode(BuildContext context, RoomNode node) async {
@@ -279,17 +336,19 @@ class _EmptyMembersCard extends StatelessWidget {
   }
 }
 
-enum _NodeMenuAction { rename, editNote, revoke }
+enum _NodeMenuAction { edit, rename, editNote, revoke }
 
 class _MemberNodeRow extends StatelessWidget {
   const _MemberNodeRow({
     required this.node,
+    required this.onEdit,
     required this.onRename,
     required this.onEditNote,
     required this.onRevoke,
   });
 
   final RoomNode node;
+  final VoidCallback onEdit;
   final VoidCallback onRename;
   final VoidCallback onEditNote;
   final VoidCallback onRevoke;
@@ -299,7 +358,8 @@ class _MemberNodeRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     final dotColor = switch (node.status) {
       NodeStatus.online => _online,
       NodeStatus.sleeping => _sleeping,
@@ -339,6 +399,18 @@ class _MemberNodeRow extends StatelessWidget {
       title: node.name,
       subtitle: subtitleParts.join(' · '),
       subtitleMaxLines: 2,
+      accessory: node.restricted
+          ? Text(
+              'Restricted',
+              key: ValueKey('member-node-restricted:${node.name}'),
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.visible,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            )
+          : null,
       trailing: [
         PopupMenuButton<_NodeMenuAction>(
           key: ValueKey('member-node-menu:${node.name}'),
@@ -350,6 +422,8 @@ class _MemberNodeRow extends StatelessWidget {
           ),
           onSelected: (action) {
             switch (action) {
+              case _NodeMenuAction.edit:
+                onEdit();
               case _NodeMenuAction.rename:
                 onRename();
               case _NodeMenuAction.editNote:
@@ -359,6 +433,11 @@ class _MemberNodeRow extends StatelessWidget {
             }
           },
           itemBuilder: (context) => [
+            PopupMenuItem<_NodeMenuAction>(
+              key: ValueKey('member-node-edit:${node.name}'),
+              value: _NodeMenuAction.edit,
+              child: const Text('Edit'),
+            ),
             const PopupMenuItem<_NodeMenuAction>(
               value: _NodeMenuAction.rename,
               child: Text('Rename'),
@@ -374,6 +453,115 @@ class _MemberNodeRow extends StatelessWidget {
           ],
         ),
       ],
+    );
+  }
+}
+
+class _NodeEditResult {
+  const _NodeEditResult({
+    required this.name,
+    required this.note,
+    required this.restricted,
+  });
+
+  final String name;
+  final String note;
+  final bool restricted;
+}
+
+class _EditNodeSheet extends StatefulWidget {
+  const _EditNodeSheet({required this.node});
+
+  final RoomNode node;
+
+  @override
+  State<_EditNodeSheet> createState() => _EditNodeSheetState();
+}
+
+class _EditNodeSheetState extends State<_EditNodeSheet> {
+  late final TextEditingController _nameController = TextEditingController(
+    text: widget.node.name,
+  );
+  late final TextEditingController _noteController = TextEditingController(
+    text: widget.node.note,
+  );
+  late bool _restricted = widget.node.restricted;
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _noteController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final canSave = _nameController.text.trim().isNotEmpty;
+    return SingleChildScrollView(
+      padding: EdgeInsets.fromLTRB(
+        TunnSpace.lg,
+        TunnSpace.xs,
+        TunnSpace.lg,
+        TunnSpace.xl + bottomInset,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Edit node',
+            style: theme.textTheme.titleLarge?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: TunnSpace.md),
+          TextField(
+            key: const ValueKey('node-edit-name'),
+            controller: _nameController,
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(
+              labelText: 'Node name',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: TunnSpace.md),
+          TextField(
+            key: const ValueKey('node-edit-note'),
+            controller: _noteController,
+            decoration: const InputDecoration(
+              labelText: 'Note',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: TunnSpace.sm),
+          SwitchListTile(
+            key: const ValueKey('node-edit-restricted'),
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Restricted'),
+            subtitle: const Text(
+              'Only accepts inbound connections; cannot dial other nodes.',
+            ),
+            value: _restricted,
+            onChanged: (value) => setState(() => _restricted = value),
+          ),
+          const SizedBox(height: TunnSpace.lg),
+          FilledButton(
+            key: const ValueKey('node-edit-save'),
+            onPressed: canSave
+                ? () => Navigator.of(context).pop(
+                    _NodeEditResult(
+                      name: _nameController.text.trim(),
+                      note: _noteController.text.trim(),
+                      restricted: _restricted,
+                    ),
+                  )
+                : null,
+            child: const Text('Save'),
+          ),
+        ],
+      ),
     );
   }
 }

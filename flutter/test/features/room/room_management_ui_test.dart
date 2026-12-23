@@ -1,9 +1,13 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/room/data/native_room_management_service.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
@@ -23,65 +27,290 @@ Future<void> _pumpAnimation(WidgetTester tester) async {
   }
 }
 
-Future<RoomController> _readyRoomController({
-  String roomId = 'calm-otter-42',
-  List<RoomNode> nodes = const <RoomNode>[],
-}) async {
-  final repository = InMemoryRoomRepository(paired: true);
-  final client = FakeRoomClient(
-    info: RoomInfo(room: roomId, self: 'phone-1', nodes: nodes),
-  );
-  final controller = RoomController(repository, client);
-  await controller.init();
-  return controller;
-}
+String _ok(Map<String, Object?> payload) =>
+    jsonEncode({'ok': true, 'stdout': jsonEncode(payload)});
 
-RoomManagementController _mockManagementController({
-  String roomId = 'calm-otter-42',
-  List<RoomNode>? nodes,
-  List<RoomDevice>? devices,
-  ActiveInvite? invite,
-}) {
-  return RoomManagementController(
-    service: MockRoomManagementService(
-      roomId: roomId,
-      initialNodes: nodes,
-      initialDevices: devices,
-      initialInvite: invite,
+String _err(String message) => jsonEncode({'ok': false, 'error': message});
+
+/// Stateful fake control-plane harness wired behind [NativeRoomManagementService]
+/// so widget tests exercise the real SSH command builder, JSON parsing,
+/// visibility-scoped polling, and RoomController snapshot sync.
+class _ControlPlaneHarness {
+  _ControlPlaneHarness({
+    List<RoomNode>? nodes,
+    List<RoomDevice>? devices,
+    bool paired = true,
+  }) : nodes = List<RoomNode>.from(nodes ?? defaultNodes),
+       devices = List<RoomDevice>.from(devices ?? defaultDevices),
+       repository = InMemoryRoomRepository(
+         paired: paired,
+         relay: const RelayConfig(
+           host: 'relay.test',
+           hostKey: 'ssh-ed25519 AAAA pin',
+         ),
+       ) {
+    roomClient = FakeRoomClient(
+      info: _snapshot(),
+    );
+    roomController = RoomController(repository, roomClient);
+    service = NativeRoomManagementService(
+      roomController: roomController,
+      repository: repository,
       clock: () => _fixedNow,
+      invoke: _invoke,
+    );
+    managementController = RoomManagementController(
+      service: service,
+      clock: () => _fixedNow,
+      invitePollInterval: const Duration(milliseconds: 200),
+    );
+  }
+
+  static final List<RoomNode> defaultNodes = <RoomNode>[
+    const RoomNode(
+      name: 'workstation-a',
+      status: NodeStatus.online,
+      platform: 'linux/amd64',
+      note: 'primary dev box',
     ),
-    clock: () => _fixedNow,
+    const RoomNode(
+      name: 'build-box',
+      status: NodeStatus.online,
+      platform: 'linux/arm64',
+      note: 'CI runner',
+      restricted: true,
+    ),
+  ];
+
+  static final List<RoomDevice> defaultDevices = <RoomDevice>[
+    RoomDevice(
+      name: 'phone-1',
+      fingerprint: 'SHA256:9xK4mN2pQ7vR1sT8wY3zA6bC5dE0fG2hJ4kL8mN1pQ0',
+      isSelf: true,
+      addedAt: DateTime.utc(2026, 3, 12),
+    ),
+    RoomDevice(
+      name: 'laptop-1',
+      fingerprint: 'SHA256:4bC8dE2fG6hJ0kL4mN8pQ2rS6tU0vW4xY8zA2bC6dE1',
+      isSelf: false,
+      addedAt: DateTime.utc(2026, 3, 18),
+    ),
+  ];
+
+  final String roomId = 'calm-otter-42';
+  final List<RoomNode> nodes;
+  final List<RoomDevice> devices;
+  final InMemoryRoomRepository repository;
+  late final FakeRoomClient roomClient;
+  late final RoomController roomController;
+  late final NativeRoomManagementService service;
+  late final RoomManagementController managementController;
+
+  final List<String> commands = <String>[];
+  Map<String, Object?>? nextInviteStatus;
+
+  Future<void> init() async {
+    await roomController.init();
+    await managementController.refresh();
+  }
+
+  void dispose() {
+    managementController.dispose();
+    roomController.dispose();
+  }
+
+  RoomInfo _snapshot() => RoomInfo(
+    room: roomId,
+    self: 'phone-1',
+    nodes: List<RoomNode>.unmodifiable(nodes),
+    devices: List<RoomDevice>.unmodifiable(devices),
   );
+
+  void _pushRoomSnapshot() {
+    roomClient.info = _snapshot();
+    if (roomController.status != RoomStatus.needsSetup) {
+      roomController.applyWatchedRoom(_snapshot());
+    }
+  }
+
+  Future<String?> _invoke({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required String cmd,
+  }) async {
+    commands.add(cmd);
+    if (cmd == 'room create --json') {
+      roomClient.info = _snapshot();
+      return _ok({'room': roomId, 'self': 'phone-1', 'rev': 1});
+    }
+    if (cmd == 'invite create --kind node --json') {
+      nextInviteStatus = {
+        'secret': 'sec-node-1',
+        'kind': 'node',
+        'state': 'waiting',
+        'expires_at': _fixedNow
+            .add(const Duration(minutes: 9, seconds: 42))
+            .toIso8601String(),
+      };
+      return _ok({
+        'secret': 'sec-node-1',
+        'kind': 'node',
+        'code': 'K7QW2-9XM4T',
+        'command': 'ssh tunn.sh connect --code K7QW2-9XM4T | sh',
+        'expires_at': _fixedNow
+            .add(const Duration(minutes: 9, seconds: 42))
+            .toIso8601String(),
+      });
+    }
+    if (cmd == 'invite create --kind device --json') {
+      nextInviteStatus = {
+        'secret': 'sec-dev-1',
+        'kind': 'device',
+        'state': 'waiting',
+        'expires_at': _fixedNow
+            .add(const Duration(minutes: 5))
+            .toIso8601String(),
+      };
+      return _ok({
+        'secret': 'sec-dev-1',
+        'kind': 'device',
+        'link': 'https://app.tunn.sh/#t=real-pair-token-D4RP8',
+        'expires_at': _fixedNow
+            .add(const Duration(minutes: 5))
+            .toIso8601String(),
+      });
+    }
+    if (cmd.startsWith('invite status ')) {
+      return _ok(
+        nextInviteStatus ?? {'secret': 'sec-node-1', 'state': 'waiting'},
+      );
+    }
+    if (cmd.startsWith('invite approve ')) {
+      final restricted = cmd.contains('--restricted');
+      final nameMatch = RegExp(r'--name\s+("([^"]+)"|(\S+))').firstMatch(cmd);
+      final name = nameMatch?.group(2) ?? nameMatch?.group(3) ?? 'auto-node';
+      if (cmd.contains('sec-node-')) {
+        nodes.add(
+          RoomNode(
+            name: name,
+            status: NodeStatus.online,
+            platform: 'linux/amd64',
+            restricted: restricted,
+          ),
+        );
+      } else {
+        devices.add(
+          RoomDevice(
+            name: name,
+            fingerprint: 'SHA256:paired-device',
+            isSelf: false,
+            addedAt: _fixedNow,
+          ),
+        );
+      }
+      _pushRoomSnapshot();
+      return _ok({'kind': 'node', 'name': name, 'fingerprint': 'SHA256:ok'});
+    }
+    if (cmd.startsWith('invite deny ')) {
+      return _ok({'secret': 'sec-node-1', 'state': 'denied'});
+    }
+    if (cmd.startsWith('invite cancel ')) {
+      return _ok({'secret': 'sec-node-1', 'state': 'canceled'});
+    }
+    if (cmd.startsWith('device add ')) {
+      if (cmd.contains('not-a-key')) {
+        return _err('tunn.sh: invalid OpenSSH public key');
+      }
+      final nameMatch = RegExp(r'--name\s+("([^"]+)"|(\S+))').firstMatch(cmd);
+      final name = nameMatch?.group(2) ?? nameMatch?.group(3) ?? 'device-new';
+      final dev = RoomDevice(
+        name: name,
+        fingerprint: 'SHA256:added-ssh-key',
+        isSelf: false,
+        addedAt: _fixedNow,
+      );
+      devices.add(dev);
+      _pushRoomSnapshot();
+      return _ok(dev.toJson());
+    }
+    if (cmd.startsWith('node edit ')) {
+      final parts = cmd.split(' ');
+      final target = parts[2];
+      final idx = nodes.indexWhere((n) => n.name == target);
+      if (idx == -1) return _err('tunn.sh: node not found');
+      final existing = nodes[idx];
+      var nextName = existing.name;
+      var nextNote = existing.note;
+      var nextRestricted = existing.restricted;
+      final nameMatch = RegExp(r'--name\s+("([^"]+)"|(\S+))').firstMatch(cmd);
+      if (nameMatch != null) {
+        nextName = nameMatch.group(2) ?? nameMatch.group(3) ?? nextName;
+      }
+      final noteMatch = RegExp(r'--note\s+("([^"]*)"|(\S+))').firstMatch(cmd);
+      if (noteMatch != null) {
+        nextNote = noteMatch.group(2) ?? noteMatch.group(3) ?? nextNote;
+      }
+      if (cmd.contains('--restricted=true')) {
+        nextRestricted = true;
+      } else if (cmd.contains('--restricted=false')) {
+        nextRestricted = false;
+      }
+      nodes[idx] = RoomNode(
+        name: nextName,
+        status: existing.status,
+        platform: existing.platform,
+        note: nextNote,
+        restricted: nextRestricted,
+      );
+      _pushRoomSnapshot();
+      return _ok({'name': nextName, 'restricted': nextRestricted});
+    }
+    if (cmd.startsWith('node revoke ')) {
+      final target = cmd.split(' ')[2];
+      nodes.removeWhere((n) => n.name == target);
+      _pushRoomSnapshot();
+      return _ok({'revoked': target});
+    }
+    if (cmd.startsWith('device revoke ')) {
+      if (devices.length <= 1) {
+        return _err('tunn.sh: cannot revoke the last device');
+      }
+      final target = cmd.split(' ')[2];
+      devices.removeWhere((d) => d.name == target);
+      _pushRoomSnapshot();
+      return _ok({'revoked': target});
+    }
+    if (cmd.startsWith('room close --confirm ')) {
+      nodes.clear();
+      devices.clear();
+      return _ok({'room': roomId, 'closed': true});
+    }
+    return _err('unexpected command: $cmd');
+  }
 }
 
 void main() {
-  group('OnboardingPage two-path flow', () {
-    testWidgets('shows create/join options and toggles cleanly to pairing', (
+  group('OnboardingPage create-room path', () {
+    testWidgets('Create a room sends room create --json and connects room', (
       tester,
     ) async {
-      final repository = InMemoryRoomRepository(paired: false);
-      final client = FakeRoomClient(
-        info: const RoomInfo(
-          room: 'calm-otter-42',
-          self: 'phone-1',
-          nodes: <RoomNode>[],
-        ),
-      );
-      final controller = RoomController(repository, client);
-      await controller.init();
-      addTearDown(controller.dispose);
+      final harness = _ControlPlaneHarness(paired: false, nodes: const []);
+      await harness.init();
+      addTearDown(harness.dispose);
 
-      var createCalls = 0;
       await tester.pumpWidget(
         MaterialApp(
           home: ListenableBuilder(
-            listenable: controller,
+            listenable: harness.roomController,
             builder: (context, _) => OnboardingPage(
-              controller: controller,
+              controller: harness.roomController,
               palette: AppPalette.catppuccin,
               scanQr: (_) async => null,
               onCreateRoom: () async {
-                createCalls += 1;
+                await harness.service.createRoom();
+                await harness.roomController.connect();
               },
             ),
           ),
@@ -90,52 +319,28 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Connect your machines'), findsOneWidget);
-      expect(
-        find.widgetWithText(FilledButton, 'Create a room'),
-        findsOneWidget,
-      );
-      expect(
-        find.widgetWithText(OutlinedButton, 'Join an existing room'),
-        findsOneWidget,
-      );
-
       await tester.tap(find.byKey(const ValueKey('onboarding-create-room')));
       await tester.pumpAndSettle();
-      expect(createCalls, 1);
 
-      // Switch to existing-room pairing view.
-      await tester.tap(find.byKey(const ValueKey('onboarding-join-existing')));
-      await tester.pumpAndSettle();
-      expect(find.text('Pair with your room'), findsOneWidget);
-      expect(find.text('Scan QR code'), findsOneWidget);
-      expect(find.text('Paste pairing link'), findsOneWidget);
-
-      // Switch back to create/join options.
-      final backButton = find.byKey(
-        const ValueKey('onboarding-back-to-choose'),
-      );
-      await tester.ensureVisible(backButton);
-      await tester.tap(backButton);
-      await tester.pumpAndSettle();
-      expect(find.text('Connect your machines'), findsOneWidget);
-      expect(find.text('Create a room'), findsOneWidget);
+      expect(harness.commands, ['room create --json']);
+      expect(harness.roomController.status, RoomStatus.ready);
+      expect(harness.roomController.room?.room, 'calm-otter-42');
     });
   });
 
   group('RoomPage management integration', () {
     testWidgets(
-      'shows upgraded empty nodes card, + Add header button, and active invite banner states',
+      'shows empty nodes card, + Add button, and active invite banner updated by polling',
       (tester) async {
-        final roomController = await _readyRoomController();
-        addTearDown(roomController.dispose);
-        final mgmt = _mockManagementController(nodes: const <RoomNode>[]);
-        addTearDown(mgmt.dispose);
+        final harness = _ControlPlaneHarness(nodes: const <RoomNode>[]);
+        await harness.init();
+        addTearDown(harness.dispose);
 
         await tester.pumpWidget(
           MaterialApp(
             home: RoomPage(
-              controller: roomController,
-              managementController: mgmt,
+              controller: harness.roomController,
+              managementController: harness.managementController,
               hasOpenWork: () => false,
               palette: AppPalette.catppuccin,
               onOpenTerminal: (_, {String? initialTabId}) {},
@@ -180,8 +385,17 @@ void main() {
           findsOneWidget,
         );
 
-        // Simulate an incoming claim and verify pending approval banner.
-        await mgmt.simulateIncomingClaim(suggestedName: 'workstation-a');
+        // Server reports a pending claim on the next poll tick.
+        harness.nextInviteStatus = {
+          'secret': 'sec-node-1',
+          'kind': 'node',
+          'state': 'pending',
+          'claim': {
+            'fingerprint': 'SHA256:7fA3bC9dE1fG5hJ2kL8mN4pQ0rS6tU3vW9xY1zA5bC2',
+            'label': 'workstation-a',
+          },
+        };
+        await tester.pump(const Duration(milliseconds: 250));
         await tester.pump();
         expect(
           find.text('Approval needed: workstation-a · Tap to review'),
@@ -201,7 +415,7 @@ void main() {
 
   group('Invite sheets', () {
     testWidgets(
-      'AddComputerSheet handles waiting, copy, pending approval, deny, approve, and cancel',
+      'AddComputerSheet polls pending claim, approves with Restricted switch, and supports deny/cancel',
       (tester) async {
         String? copied;
         tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -221,8 +435,9 @@ void main() {
           ),
         );
 
-        final mgmt = _mockManagementController(nodes: const <RoomNode>[]);
-        addTearDown(mgmt.dispose);
+        final harness = _ControlPlaneHarness(nodes: const <RoomNode>[]);
+        await harness.init();
+        addTearDown(harness.dispose);
 
         await tester.pumpWidget(
           MaterialApp(
@@ -232,7 +447,7 @@ void main() {
                   child: FilledButton(
                     onPressed: () => showAddComputerSheet(
                       context,
-                      controller: mgmt,
+                      controller: harness.managementController,
                     ),
                     child: const Text('Open'),
                   ),
@@ -256,51 +471,81 @@ void main() {
         await tester.pump();
         expect(copied, 'ssh tunn.sh connect --code K7QW2-9XM4T | sh');
 
-        // Incoming claim switches to approval state.
-        await mgmt.simulateIncomingClaim(suggestedName: 'workstation-a');
+        // Poll delivers pending claim.
+        harness.nextInviteStatus = {
+          'secret': 'sec-node-1',
+          'kind': 'node',
+          'state': 'pending',
+          'claim': {
+            'fingerprint': 'SHA256:7fA3bC9dE1fG5hJ2kL8mN4pQ0rS6tU3vW9xY1zA5bC2',
+            'label': 'workstation-a',
+          },
+        };
+        await tester.pump(const Duration(milliseconds: 250));
         await tester.pump();
+
         expect(find.text('Connection request'), findsOneWidget);
         expect(
           find.textContaining('SHA256:7fA3bC9dE1fG5hJ2kL8mN4pQ0rS6tU3vW9xY1zA5bC2'),
           findsOneWidget,
         );
 
-        // Deny returns to waiting state.
-        await tester.tap(find.byKey(const ValueKey('invite-approval-deny')));
-        await tester.pump();
-        expect(
-          find.text('Waiting for your computer to connect…'),
-          findsOneWidget,
-        );
-
-        // New claim, rename, and approve.
-        await mgmt.simulateIncomingClaim(suggestedName: 'workstation-a');
-        await tester.pump();
+        // Toggle Restricted switch ON, rename, and approve.
         await tester.enterText(
           find.byKey(const ValueKey('invite-approval-name-input')),
           'gpu-runner',
         );
+        await tester.tap(find.byKey(const ValueKey('invite-approval-restricted')));
+        await tester.pump();
         await tester.tap(find.byKey(const ValueKey('invite-approval-approve')));
         await _pumpAnimation(tester);
 
         expect(find.byType(AddComputerSheet), findsNothing);
-        expect(mgmt.activeInvite, isNull);
-        expect(mgmt.nodes.map((n) => n.name), contains('gpu-runner'));
+        expect(
+          harness.commands,
+          contains('invite approve sec-node-1 --name gpu-runner --restricted --json'),
+        );
+        expect(harness.managementController.activeInvite, isNull);
+        expect(
+          harness.managementController.nodes.map((n) => n.name),
+          contains('gpu-runner'),
+        );
+
+        // Re-open, poll pending claim, and deny (terminal).
+        await tester.tap(find.text('Open'));
+        await _pumpAnimation(tester);
+        harness.nextInviteStatus = {
+          'secret': 'sec-node-1',
+          'kind': 'node',
+          'state': 'pending',
+          'claim': {
+            'fingerprint': 'SHA256:deny-fp',
+            'label': 'stranger',
+          },
+        };
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('invite-approval-deny')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddComputerSheet), findsNothing);
+        expect(harness.commands, contains('invite deny sec-node-1 --json'));
 
         // Re-open and cancel invite.
         await tester.tap(find.text('Open'));
         await _pumpAnimation(tester);
         await tester.tap(find.byKey(const ValueKey('add-computer-cancel')));
         await _pumpAnimation(tester);
-        expect(mgmt.activeInvite, isNull);
+        expect(harness.commands, contains('invite cancel sec-node-1 --json'));
+        expect(harness.managementController.activeInvite, isNull);
       },
     );
 
     testWidgets(
-      'AddDeviceSheet supports Pair app QR/approval and SSH key tabs',
+      'AddDeviceSheet renders InviteQrPainter with full link, hides Restricted on approval, and adds SSH key',
       (tester) async {
-        final mgmt = _mockManagementController();
-        addTearDown(mgmt.dispose);
+        final harness = _ControlPlaneHarness();
+        await harness.init();
+        addTearDown(harness.dispose);
 
         await tester.pumpWidget(
           MaterialApp(
@@ -310,7 +555,7 @@ void main() {
                   child: FilledButton(
                     onPressed: () => showAddDeviceSheet(
                       context,
-                      controller: mgmt,
+                      controller: harness.managementController,
                     ),
                     child: const Text('Open'),
                   ),
@@ -324,17 +569,38 @@ void main() {
         await _pumpAnimation(tester);
 
         expect(find.text('Add a device'), findsOneWidget);
-        expect(
-          find.byKey(const ValueKey('add-device-qr-plate')),
-          findsOneWidget,
+        final qrPlate = find.byKey(const ValueKey('add-device-qr-plate'));
+        expect(qrPlate, findsOneWidget);
+        final qrPaintFinder = find.descendant(
+          of: qrPlate,
+          matching: find.byKey(const ValueKey('add-device-qr')),
         );
-        expect(find.text('05:00'), findsOneWidget);
+        final customPaint = tester.widget<CustomPaint>(qrPaintFinder);
+        expect(customPaint.painter, isA<InviteQrPainter>());
         expect(
-          find.text('https://app.tunn.sh/#t=mock-pair-D4RP8-3VN6K'),
-          findsOneWidget,
+          (customPaint.painter! as InviteQrPainter).data,
+          'https://app.tunn.sh/#t=real-pair-token-D4RP8',
         );
 
-        // Switch to SSH key tab and test validation + valid addition.
+        // Device pending approval must NOT show Restricted switch.
+        harness.nextInviteStatus = {
+          'secret': 'sec-dev-1',
+          'kind': 'device',
+          'state': 'pending',
+          'claim': {
+            'fingerprint': 'SHA256:tablet-fp',
+            'label': 'tablet-1',
+          },
+        };
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pump();
+        expect(find.byKey(const ValueKey('add-device-approval')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('invite-approval-restricted')),
+          findsNothing,
+        );
+
+        // Switch to SSH key tab and test error + valid addition.
         await tester.tap(find.text('SSH key'));
         await _pumpAnimation(tester);
         expect(
@@ -349,7 +615,7 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('add-device-ssh-submit')));
         await tester.pump();
         expect(
-          find.textContaining('valid OpenSSH public key'),
+          find.textContaining('invalid OpenSSH public key'),
           findsOneWidget,
         );
 
@@ -365,21 +631,34 @@ void main() {
         await _pumpAnimation(tester);
 
         expect(find.byType(AddDeviceSheet), findsNothing);
-        expect(mgmt.devices.map((d) => d.name), contains('work-laptop'));
+        expect(
+          harness.commands,
+          contains(
+            'device add --key "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyData1234567890 phone-2" --name work-laptop --json',
+          ),
+        );
+        expect(
+          harness.managementController.devices.map((d) => d.name),
+          contains('work-laptop'),
+        );
       },
     );
+
+    test('invite_sheet.dart no longer contains _DeterministicQrPainter', () {
+      final source = File(
+        'lib/features/room/presentation/widgets/invite_sheet.dart',
+      ).readAsStringSync();
+      expect(source.contains('_DeterministicQrPainter'), isFalse);
+    });
   });
 
   group('RoomInfoPage Members & Diagnostics', () {
     testWidgets(
-      'defaults to Members, switches to Diagnostics, manages nodes/devices, guards last device, and confirms close room',
+      'shows Restricted tag, edits restricted flag via Edit sheet, manages members, guards last device, and closes room',
       (tester) async {
-        final roomController = await _readyRoomController(
-          nodes: MockRoomManagementService.defaultNodes,
-        );
-        addTearDown(roomController.dispose);
-        final mgmt = _mockManagementController();
-        addTearDown(mgmt.dispose);
+        final harness = _ControlPlaneHarness();
+        await harness.init();
+        addTearDown(harness.dispose);
 
         var closedCallbackCount = 0;
         final netcheck = FakeNetcheckProbe.manual();
@@ -388,8 +667,8 @@ void main() {
         await tester.pumpWidget(
           MaterialApp(
             home: RoomInfoPage(
-              roomController: roomController,
-              managementController: mgmt,
+              roomController: harness.roomController,
+              managementController: harness.managementController,
               palette: AppPalette.catppuccin,
               netcheckProbe: netcheck,
               pingProbe: ping,
@@ -407,7 +686,63 @@ void main() {
         expect(find.text('This device'), findsOneWidget);
         expect(find.text('laptop-1'), findsOneWidget);
 
-        // Switch to Diagnostics and verify existing netcheck card is shown.
+        // Restricted tag shown ONLY for build-box, not workstation-a.
+        expect(
+          find.byKey(const ValueKey('member-node-restricted:build-box')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('member-node-restricted:workstation-a')),
+          findsNothing,
+        );
+
+        // Edit workstation-a -> toggle Restricted ON -> Save.
+        await tester.tap(
+          find.byKey(const ValueKey('member-node-menu:workstation-a')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('member-node-edit:workstation-a')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('node-edit-restricted')));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('node-edit-save')));
+        await tester.pumpAndSettle();
+
+        expect(
+          harness.commands,
+          contains('node edit workstation-a --restricted=true --json'),
+        );
+        expect(
+          find.byKey(const ValueKey('member-node-restricted:workstation-a')),
+          findsOneWidget,
+        );
+
+        // Edit workstation-a -> toggle Restricted OFF -> Save.
+        await tester.tap(
+          find.byKey(const ValueKey('member-node-menu:workstation-a')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('member-node-edit:workstation-a')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('node-edit-restricted')));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('node-edit-save')));
+        await tester.pumpAndSettle();
+
+        expect(
+          harness.commands,
+          contains('node edit workstation-a --restricted=false --json'),
+        );
+        expect(
+          find.byKey(const ValueKey('member-node-restricted:workstation-a')),
+          findsNothing,
+        );
+
+        // Switch to Diagnostics and verify netcheck card is shown.
         await tester.tap(find.text('Diagnostics'));
         await _pumpAnimation(tester);
         expect(find.text('LOCAL NETWORK'), findsOneWidget);
@@ -522,7 +857,11 @@ void main() {
 
         await tester.tap(submitFinder);
         await tester.pumpAndSettle();
-        expect(mgmt.roomClosed, isTrue);
+        expect(
+          harness.commands,
+          contains('room close --confirm calm-otter-42 --json'),
+        );
+        expect(harness.managementController.roomClosed, isTrue);
         expect(closedCallbackCount, 1);
       },
     );

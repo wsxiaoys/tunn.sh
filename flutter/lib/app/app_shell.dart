@@ -53,12 +53,14 @@ import 'package:tunn_app/features/room/domain/netcheck_result.dart';
 import 'package:tunn_app/features/room/domain/ping_probe.dart';
 import 'package:tunn_app/features/room/domain/ping_result.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/dial_recorder_page.dart';
 import 'package:tunn_app/features/room/presentation/inbox_page.dart';
 import 'package:tunn_app/features/room/presentation/onboarding_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_info_page.dart';
+import 'package:tunn_app/features/room/presentation/room_management_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/sftp/data/demo_sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
@@ -177,6 +179,7 @@ class AppShellDeps {
     this.dialLibrary,
     this.resetRelay,
     this.roomWatch,
+    this.roomManagementService,
     this.pushController,
     this.liveActivityController,
     this.latencyTracker,
@@ -224,6 +227,10 @@ class AppShellDeps {
   /// Live `info --json --watch` source, or null to disable watching (tests and
   /// builds without the embedded engine).
   final RoomWatchSource? roomWatch;
+
+  /// Optional in-app room management service (create room, invites, node/device
+  /// management, close room). When null, room management UI stays hidden.
+  final RoomManagementService? roomManagementService;
 
   /// Optional push coordinator handling APNs registration, shared Keychain
   /// sync, tap routing, and the passive denied-permission Inbox hint.
@@ -429,6 +436,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   late final InboxCoordinator _inboxCoordinator;
   late final ShellNavigationCoordinator _navigationCoordinator;
   late final ShareToAgentCoordinator _shareCoordinator;
+  RoomManagementController? _managementController;
   late final ShareHandoffService _defaultShareHandoffService =
       PlatformShareHandoffService();
   final ValueNotifier<List<BlockedAgentTarget>> _blockedTargets =
@@ -524,6 +532,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       openTerminalForNode: _openTerminalForShare,
       clock: widget.deps.clock,
     );
+
+    final mgmtService = widget.deps.roomManagementService;
+    if (mgmtService != null) {
+      _managementController = RoomManagementController(
+        service: mgmtService,
+        clock: widget.deps.clock,
+      );
+      unawaited(_managementController!.restore());
+    }
 
     _syncBrowserNodes();
     _syncTerminalSnapshots();
@@ -712,6 +729,20 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         oldWidget.deps.relayHostKey != widget.deps.relayHostKey) {
       resyncWatch = true;
     }
+    if (oldWidget.deps.roomManagementService !=
+        widget.deps.roomManagementService) {
+      _managementController?.dispose();
+      final mgmtService = widget.deps.roomManagementService;
+      if (mgmtService != null) {
+        _managementController = RoomManagementController(
+          service: mgmtService,
+          clock: widget.deps.clock,
+        );
+        unawaited(_managementController!.restore());
+      } else {
+        _managementController = null;
+      }
+    }
     if (oldWidget.deps.socksProxy != widget.deps.socksProxy ||
         oldWidget.deps.relayHostKey != widget.deps.relayHostKey) {
       resyncSocks = true;
@@ -731,6 +762,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     _shareCoordinator.dispose();
+    _managementController?.dispose();
+    _managementController = null;
     _navigationCoordinator.dispose();
     _watchCoordinator.dispose();
     _inboxCoordinator.removeListener(_syncBlockedTargets);
@@ -840,6 +873,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         status == RoomStatus.needsSetup) {
       _teardownRoomWorkspace();
     }
+    if (status == RoomStatus.needsSetup) {
+      _managementController?.clearRoomState();
+    } else if (widget.roomController.room != null) {
+      unawaited(_managementController?.syncMembers());
+    }
     _lastRoomStatus = status;
     _syncBrowserNodes();
     _syncTerminalSnapshots();
@@ -913,6 +951,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       ]),
       builder: (context, _) {
         final controller = widget.roomController;
+        final mgmtService = widget.deps.roomManagementService;
+        final onCreateRoom = mgmtService == null
+            ? null
+            : () => _createRoom(mgmtService);
         switch (controller.status) {
           case RoomStatus.loading:
             return const Scaffold(
@@ -922,6 +964,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             return OnboardingPage(
               controller: controller,
               palette: widget.themeController.palette,
+              onCreateRoom: onCreateRoom,
               onOpenDemo: tunnDemoEnabled ? () => unawaited(_openDemo()) : null,
             );
           case RoomStatus.connecting:
@@ -931,6 +974,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                 return OnboardingPage(
                   controller: controller,
                   palette: widget.themeController.palette,
+                  onCreateRoom: onCreateRoom,
                   onOpenDemo: tunnDemoEnabled
                       ? () => unawaited(_openDemo())
                       : null,

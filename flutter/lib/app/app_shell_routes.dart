@@ -332,6 +332,8 @@ extension _AppShellRoutes on _AppShellState {
               ? TunnDialProbe(NativeTunnDial(widget.deps.dialLibrary!))
               : null,
           onSubmitDialRecorderFeedback: _submitDialRecorderFeedback,
+          managementController: _managementController,
+          onRoomClosed: () => unawaited(_handleRoomClosed()),
           relayHostKey: _effectiveRelayHostKey,
         ),
       ),
@@ -409,6 +411,19 @@ extension _AppShellRoutes on _AppShellState {
     _navigationCoordinator.resetInboxFilter();
     unawaited(widget.workspaceController.closeAll());
     unawaited(_browserWorkspace.closeAllTabs(includeEphemeral: true));
+  }
+
+  Future<void> _createRoom(RoomManagementService service) async {
+    await service.createRoom();
+    await widget.roomController.connect();
+  }
+
+  Future<void> _handleRoomClosed() async {
+    if (mounted && _roomInfoPageOpen) {
+      Navigator.of(context).pop();
+    }
+    _managementController?.clearRoomState();
+    await _disconnect();
   }
 
   /// Disconnects from the room: tears down the active room's workspace (SOCKS5

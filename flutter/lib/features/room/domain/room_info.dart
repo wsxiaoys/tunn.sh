@@ -1,6 +1,6 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
@@ -22,12 +22,17 @@ class RoomInfo {
     required this.room,
     required this.self,
     required this.nodes,
+    this.devices = const [],
     this.relayHostKey = '',
   });
 
   final String room;
   final String self;
   final List<RoomNode> nodes;
+
+  /// Authorized client devices in the room (membership-only, no presence).
+  /// Populated for device callers; empty for node-only callers or legacy caches.
+  final List<RoomDevice> devices;
 
   /// The relay's SSH host key in OpenSSH `authorized_keys` form, observed by
   /// `tunn_room_info` during the relay handshake (empty when unavailable, e.g.
@@ -73,12 +78,22 @@ class RoomInfo {
               .map((node) => RoomNode.fromJson(node.cast<String, Object?>()))
               .toList(growable: false)
         : const <RoomNode>[];
+    final rawDevices = json['devices'];
+    final devices = rawDevices is List
+        ? rawDevices
+              .whereType<Map<Object?, Object?>>()
+              .map(
+                (device) => RoomDevice.fromJson(device.cast<String, Object?>()),
+              )
+              .toList(growable: false)
+        : const <RoomDevice>[];
     final self = json['self'];
     final relayHostKey = json['relay_host_key'];
     return RoomInfo(
       room: room,
       self: self is String ? self : '',
       nodes: nodes,
+      devices: devices,
       relayHostKey: relayHostKey is String ? relayHostKey.trim() : '',
     );
   }
@@ -88,6 +103,7 @@ class RoomInfo {
     room: room,
     self: self,
     nodes: nodes,
+    devices: devices,
     relayHostKey: relayHostKey.trim(),
   );
 
@@ -97,6 +113,8 @@ class RoomInfo {
     'room': room,
     'self': self,
     'nodes': [for (final node in nodes) node.toJson()],
+    if (devices.isNotEmpty)
+      'devices': [for (final device in devices) device.toJson()],
     if (relayHostKey.isNotEmpty) 'relay_host_key': relayHostKey,
   };
 
@@ -115,6 +133,7 @@ class RoomInfo {
     return RoomInfo(
       room: room,
       self: self,
+      devices: devices,
       relayHostKey: relayHostKey,
       nodes: [
         for (final node in nodes)
@@ -435,4 +454,72 @@ class RoomNode {
     'host_key': hostKey,
     'shell': shell,
   };
+}
+
+/// A client device (phone, laptop, or standalone SSH key) authorized in a room.
+@immutable
+class RoomDevice {
+  const RoomDevice({
+    required this.name,
+    required this.fingerprint,
+    required this.isSelf,
+    required this.addedAt,
+  });
+
+  final String name;
+  final String fingerprint;
+  final bool isSelf;
+  final DateTime addedAt;
+
+  static final DateTime _epochUtc = DateTime.fromMillisecondsSinceEpoch(
+    0,
+    isUtc: true,
+  );
+
+  factory RoomDevice.fromJson(Map<String, Object?> json) {
+    final name = json['name'];
+    final fingerprint = json['fingerprint'];
+    final rawAdded = json['added'];
+    final parsedAdded = rawAdded is String
+        ? DateTime.tryParse(rawAdded)?.toUtc()
+        : null;
+    return RoomDevice(
+      name: name is String ? name : '',
+      fingerprint: fingerprint is String ? fingerprint : '',
+      isSelf: json['self'] == true,
+      addedAt: parsedAdded ?? _epochUtc,
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+    'name': name,
+    'fingerprint': fingerprint,
+    'self': isSelf,
+    'added': addedAt.toUtc().toIso8601String(),
+  };
+
+  RoomDevice copyWith({
+    String? name,
+    String? fingerprint,
+    bool? isSelf,
+    DateTime? addedAt,
+  }) {
+    return RoomDevice(
+      name: name ?? this.name,
+      fingerprint: fingerprint ?? this.fingerprint,
+      isSelf: isSelf ?? this.isSelf,
+      addedAt: addedAt ?? this.addedAt,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is RoomDevice &&
+      other.name == name &&
+      other.fingerprint == fingerprint &&
+      other.isSelf == isSelf &&
+      other.addedAt == addedAt;
+
+  @override
+  int get hashCode => Object.hash(name, fingerprint, isSelf, addedAt);
 }
