@@ -231,9 +231,6 @@ func TestNonBlockingPreemptibleActiveMigrate(t *testing.T) {
 		}
 	}
 
-	if r.rebindNeeded.Load() {
-		t.Fatal("rebindNeeded = true after epoch 2 succeeded; epoch 1 poisoned epoch 2")
-	}
 	r.pathCtrl.mu.Lock()
 	failStreak := r.pathCtrl.migrateCooldown.failStreak
 	lastOutcome := r.pathCtrl.migrateCooldown.lastOutcome

@@ -28,7 +28,6 @@ import (
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/link/internal/resume"
 	"tunn.sh/internal/x/link/linktest"
-	"tunn.sh/internal/x/stun"
 	"tunn.sh/internal/x/testing/natlab"
 )
 
@@ -1004,18 +1003,15 @@ func TestNatlabActiveMigrateMultiRoam(t *testing.T) {
 // gatherStun runs stun.DetectNAT over the virtual WAN.
 func stunRunnerOn(t *testing.T, ep *natlab.Endpoint, primary, secondary string) *runner {
 	t.Helper()
-	closed := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary}}
-	r.pc = ep
-	r.tr = &quic.Transport{Conn: ep}
-	r.stunCh = make(chan stun.Datagram, 32)
-	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
-	go r.readNonQUIC(ctx, r.tr, r.stunCh, nil, nil, &r.waiter)
+	b := wireUDP(ctx, ep, nil)
+	r.installLocked(b)
+	go r.readNonQUIC(b.ctx, b.tr, b.stunCh, b.genevePC, b.geneveBinder, &r.waiter)
 	t.Cleanup(func() {
 		cancel()
-		close(closed)
-		_ = r.tr.Close()
+		b.pc = nil // ep is closed by natlab world cleanup
+		r.shutdownUDP()
 	})
 	return r
 }
@@ -3133,13 +3129,10 @@ func TestNatlabQUIC0RTTFirstEchoSingleRTT(t *testing.T) {
 				Cache: newMemCacheStore(),
 			},
 			udpTransport: udpTransport{
-				udpClosed: make(chan struct{}),
-				stunCh:    make(chan stun.Datagram, 8),
-				pc:        callerEP,
+				bundle: newTransportBundle(&quic.Transport{Conn: callerEP}, nil),
 			},
 		}
-		r.tr = &quic.Transport{Conn: callerEP}
-		defer func() { _ = r.tr.Close() }()
+		defer r.shutdownUDP()
 
 		cand := candOf("srflx", nodeEP.PublicAddr())
 		cache := r.ticketCacheFor(pub)

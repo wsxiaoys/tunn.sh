@@ -131,8 +131,8 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 		return nil, dctx.Err()
 	}
 	r.clearActiveDirect()
-	r.rebindNeeded.Store(false)
 	r.rebind(ctx)
+	defer r.closeUDP()
 	if !errors.Is(dropErr, resume.ErrSessionTableFull) {
 		if pr, ok := r.transport.(link.StalePoolRetirer); ok {
 			pr.RetireStalePool(r.ensureDetachTime())
@@ -156,7 +156,6 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	p, err := r.learn(dctx)
 	if err != nil {
 		if dctx.Err() != nil {
-			r.rebindNeeded.Store(true)
 			return nil, dctx.Err()
 		}
 		// A failed re-punch (a transient relay outage, or the caller having been
@@ -183,9 +182,9 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	if w := r.takeEarlyWinner(); w != nil {
 		if dctx.Err() != nil {
 			_ = w.rw.Close()
-			r.rebindNeeded.Store(true)
 			return nil, dctx.Err()
 		}
+		r.attachOrCloseBundle(w)
 		r.dbg("resume: reattached over %s (early punch)", w.kind)
 		r.pathCtrl.commitRedial(w, true, r.clockNow())
 		r.setActiveDirect(w)
@@ -199,14 +198,13 @@ func (r *runner) redialWithReason(ctx context.Context, dropErr error) (net.Conn,
 	}
 	w, err := r.raceRedial(dctx, p)
 	if err != nil {
-		r.rebindNeeded.Store(true)
 		return nil, err
 	}
 	if dctx.Err() != nil {
 		_ = w.rw.Close()
-		r.rebindNeeded.Store(true)
 		return nil, dctx.Err()
 	}
+	r.attachOrCloseBundle(w)
 	r.dbg("resume: reattached over %s", w.kind)
 	// Record the path the reconnect landed on and wake the upgrade loop at
 	// once: a fall back to the relay (or peer-relay) re-arms the probe without
@@ -262,7 +260,6 @@ func (r *runner) fastRedial(ctx, dctx context.Context) (net.Conn, bool, error) {
 			t.Stop()
 			warmCancel()
 			go drainEarlyWinner(warmCh)
-			r.rebindNeeded.Store(true)
 			return nil, true, dctx.Err()
 		}
 	}
@@ -313,7 +310,6 @@ func (r *runner) fastRedial(ctx, dctx context.Context) (net.Conn, bool, error) {
 					warmCancel()
 				}
 				go drainEarlyWinner(warmCh)
-				r.rebindNeeded.Store(true)
 				return nil, true, dctx.Err()
 			}
 			r.dbg("resume: fast redial relay failed (%v)", res.err)
@@ -335,14 +331,12 @@ func (r *runner) fastRedial(ctx, dctx context.Context) (net.Conn, bool, error) {
 					case <-dctx.Done():
 						warmCancel()
 						go drainEarlyWinner(warmCh)
-						r.rebindNeeded.Store(true)
 						return nil, true, dctx.Err()
 					}
 				}
 				if conn, ok, err := r.redialKnownDirect(ctx, dctx); ok {
 					return conn, true, err
 				}
-				r.rebindNeeded.Store(true)
 				return nil, true, res.err
 			}
 			// Central relay failed or is unavailable: check if warm LAN landed
@@ -367,7 +361,6 @@ func (r *runner) fastRedial(ctx, dctx context.Context) (net.Conn, bool, error) {
 				warmCancel()
 			}
 			go drainEarlyWinner(warmCh)
-			r.rebindNeeded.Store(true)
 			return nil, true, dctx.Err()
 		}
 	}
@@ -376,9 +369,9 @@ func (r *runner) fastRedial(ctx, dctx context.Context) (net.Conn, bool, error) {
 func (r *runner) finishFastRedial(ctx, dctx context.Context, w *winner, conn net.Conn, early bool) (net.Conn, bool, error) {
 	if dctx.Err() != nil {
 		_ = conn.Close()
-		r.rebindNeeded.Store(true)
 		return nil, true, dctx.Err()
 	}
+	r.attachOrCloseBundle(w)
 	if early {
 		r.dbg("resume: reattached over %s (warm)", w.kind)
 	} else {
@@ -445,16 +438,15 @@ func (r *runner) redialKnownDirect(ctx, dctx context.Context) (net.Conn, bool, e
 	})
 	if err != nil {
 		if dctx.Err() != nil {
-			r.rebindNeeded.Store(true)
 			return nil, true, dctx.Err()
 		}
 		return nil, false, nil
 	}
 	if dctx.Err() != nil {
 		_ = w.rw.Close()
-		r.rebindNeeded.Store(true)
 		return nil, true, dctx.Err()
 	}
+	r.attachOrCloseBundle(w)
 	r.dbg("resume: reattached over %s (known candidates)", w.kind)
 	r.pathCtrl.commitRedial(w, true, r.clockNow())
 	r.setActiveDirect(w)
@@ -569,7 +561,6 @@ func (r *runner) hedgeDial(ctx context.Context) (net.Conn, func(), error) {
 func (r *runner) commitHedgeFallback(w *winner) {
 	toPublish, hold := r.pathCtrl.commitHedgeFallback(w, r.clockNow(), r.upgradeCooldown(), r.hedgeHoldForStreak)
 	r.clearActiveDirect()
-	r.rebindNeeded.Store(true)
 	r.emitRoute(toPublish)
 	if hold > 0 {
 		r.dbg("resume: hedged reattach over %s (holding direct upgrade for %s)", w.kind, hold)

@@ -363,24 +363,66 @@ type quicPipe struct {
 	early   *earlyLink
 	onWrite func() // test-only hook invoked before writing to the stream
 
-	bundleMu sync.Mutex
-	bundles  []*udpBundle
-	closed   bool
+	bundleMu  sync.Mutex
+	bundles   []*udpBundle
+	localAddr string
+	closed    bool
 }
 
 // ownBundle transfers ownership of b to p so b is torn down automatically when
-// p.Close runs. If p is already closed, b is closed immediately.
-func (p *quicPipe) ownBundle(b *udpBundle) {
-	if p == nil || b == nil {
-		return
+// p.Close runs. If p is nil or already closed, b is closed immediately and
+// ownBundle returns false.
+func (p *quicPipe) ownBundle(b *udpBundle) bool {
+	if b == nil {
+		return p != nil
+	}
+	if p == nil {
+		b.close()
+		return false
 	}
 	p.bundleMu.Lock()
 	if p.closed {
 		p.bundleMu.Unlock()
 		b.close()
-		return
+		return false
 	}
 	p.bundles = append(p.bundles, b)
+	p.bundleMu.Unlock()
+	return true
+}
+
+func (p *quicPipe) bundleCount() int {
+	if p == nil {
+		return 0
+	}
+	p.bundleMu.Lock()
+	n := len(p.bundles)
+	p.bundleMu.Unlock()
+	return n
+}
+
+func (p *quicPipe) currentLocalAddr() string {
+	if p == nil {
+		return ""
+	}
+	p.bundleMu.Lock()
+	addr := p.localAddr
+	p.bundleMu.Unlock()
+	if addr != "" {
+		return addr
+	}
+	if c := p.activeConn(); c != nil && c.LocalAddr() != nil {
+		return c.LocalAddr().String()
+	}
+	return ""
+}
+
+func (p *quicPipe) setLocalAddr(addr string) {
+	if p == nil || addr == "" {
+		return
+	}
+	p.bundleMu.Lock()
+	p.localAddr = addr
 	p.bundleMu.Unlock()
 }
 

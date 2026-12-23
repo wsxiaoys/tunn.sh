@@ -48,7 +48,7 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 		var dialCalls atomic.Int32
 		r.dialFn = func(ctx context.Context, addr net.Addr, tlsCfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 			dialCalls.Add(1)
-			return r.tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim.Port}, tlsCfg, qc)
+			return r.quicTransport().Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim.Port}, tlsCfg, qc)
 		}
 		r.setPathTier(pathPeerRelay)
 		r.pathCtrl.setActivePeerRelay("r1")
@@ -121,7 +121,7 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 			if ga.VNI == 102 {
 				port = sim2.Port
 			}
-			return r.tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, tlsCfg, qc)
+			return r.quicTransport().Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, tlsCfg, qc)
 		}
 		r.setPathTier(pathPeerRelay)
 		r.pathCtrl.setActivePeerRelay("r1")
@@ -239,17 +239,10 @@ func TestUpgradeSkipsActivePeerRelay(t *testing.T) {
 			_ = w.rw.Close()
 			t.Fatalf("dialed VNIs = %v, want [201] (active relay r1 must be allowed after roam)", gotVNIs)
 		}
-		// Winning probe must not touch r.udpTransport or accumulate r.retired.
+		// Winning probe must not touch r.udpTransport.
 		if r.packetConn() != initialPC {
 			_ = w.rw.Close()
 			t.Fatal("r.packetConn() changed during probeUpgradeOpts")
-		}
-		r.udpMu.RLock()
-		retiredN := len(r.retired)
-		r.udpMu.RUnlock()
-		if retiredN != 0 {
-			_ = w.rw.Close()
-			t.Fatalf("r.retired len = %d, want 0", retiredN)
 		}
 
 		sockMu.Lock()

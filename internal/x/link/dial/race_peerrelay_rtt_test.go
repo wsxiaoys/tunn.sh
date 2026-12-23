@@ -47,7 +47,7 @@ func TestDialPeerRelayWinnerReportsNoDialTimeRTT(t *testing.T) {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		return r.tr.Dial(ctx, simAddr, tlsCfg, qc)
+		return r.quicTransport().Dial(ctx, simAddr, tlsCfg, qc)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

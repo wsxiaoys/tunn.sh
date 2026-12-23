@@ -422,8 +422,8 @@ func TestB4EmptyFingerprintOfflineTransition(t *testing.T) {
 			fp:     "",
 			at:     t0.Add(time.Second),
 		}, cfg)
-		if !decOff.newEpoch || decOff.epoch != 1 || !decOff.retirePool || !decOff.rebindNeeded {
-			t.Fatalf("tier %s offline transition = %+v, want newEpoch=true epoch=1 retirePool=true rebindNeeded=true", tier, decOff)
+		if !decOff.newEpoch || decOff.epoch != 1 || !decOff.retirePool {
+			t.Fatalf("tier %s offline transition = %+v, want newEpoch=true epoch=1 retirePool=true", tier, decOff)
 		}
 		if decOff.tryMigrate || decOff.kickUpgrade || decOff.rearmHold || decOff.probeNow {
 			t.Fatalf("tier %s offline transition = %+v, want tryMigrate/kickUpgrade/rearmHold/probeNow all false", tier, decOff)
@@ -438,7 +438,7 @@ func TestB4EmptyFingerprintOfflineTransition(t *testing.T) {
 			fp:     "",
 			at:     t0.Add(5 * time.Second),
 		}, cfg)
-		if decStillOff.newEpoch || decStillOff.retirePool || decStillOff.rebindNeeded || decStillOff.tryMigrate || decStillOff.kickUpgrade || decStillOff.probeNow {
+		if decStillOff.newEpoch || decStillOff.retirePool || decStillOff.tryMigrate || decStillOff.kickUpgrade || decStillOff.probeNow {
 			t.Fatalf("tier %s repeated offline = %+v, want all actions suppressed", tier, decStillOff)
 		}
 
@@ -456,8 +456,8 @@ func TestB4EmptyFingerprintOfflineTransition(t *testing.T) {
 			t.Fatalf("tier direct recovery = %+v, want tryMigrate=true", decBack)
 		}
 		if tier != pathDirect {
-			if decBack.kickUpgrade || !decBack.kickUpgradeOnAlive || !decBack.rebindNeeded {
-				t.Fatalf("tier %s recovery = %+v, want kickUpgrade=false kickUpgradeOnAlive=true rebindNeeded=true", tier, decBack)
+			if decBack.kickUpgrade || !decBack.kickUpgradeOnAlive {
+				t.Fatalf("tier %s recovery = %+v, want kickUpgrade=false kickUpgradeOnAlive=true", tier, decBack)
 			}
 			if !pc.consumePendingUpgrade(decBack.epoch, cfg.upgradeCooldown, t0.Add(10*time.Second)) {
 				t.Fatalf("tier %s consumePendingUpgrade = false, want true", tier)
@@ -506,26 +506,26 @@ func TestB17RemHoldSetsLastPathActionEpoch(t *testing.T) {
 		t.Fatalf("decRoam = %+v, want newEpoch=true kickUpgrade=false rearmHold=true", decRoam)
 	}
 
-	// Same-epoch Wake 1s later while remHold > 0: must NOT set rebindNeeded or kickUpgrade.
+	// Same-epoch Wake 1s later while remHold > 0: must NOT set kickUpgrade.
 	decWake1 := pc.onRoamEvent(roamEvent{
 		source: roamSourceNetmon,
 		kind:   link.NetChangeWake,
 		fp:     "net-1",
 		at:     t0.Add(15 * time.Second),
 	}, cfg)
-	if decWake1.rebindNeeded || decWake1.kickUpgrade || !decWake1.probeNow {
-		t.Fatalf("decWake1 (during hold) = %+v, want rebindNeeded=false kickUpgrade=false probeNow=true", decWake1)
+	if decWake1.kickUpgrade || !decWake1.probeNow {
+		t.Fatalf("decWake1 (during hold) = %+v, want kickUpgrade=false probeNow=true", decWake1)
 	}
 
 	// Same-epoch Probe after the 15s hold expires: STILL must NOT re-trigger
-	// rebindNeeded/kickUpgrade in the same epoch.
+	// kickUpgrade in the same epoch.
 	decWake2 := pc.onRoamEvent(roamEvent{
 		source: roamSourceProbe,
 		fp:     "net-1",
 		at:     t0.Add(35 * time.Second),
 	}, cfg)
-	if decWake2.rebindNeeded || decWake2.kickUpgrade || !decWake2.probeNow {
-		t.Fatalf("decWake2 (after hold) = %+v, want rebindNeeded=false kickUpgrade=false probeNow=true", decWake2)
+	if decWake2.kickUpgrade || !decWake2.probeNow {
+		t.Fatalf("decWake2 (after hold) = %+v, want kickUpgrade=false probeNow=true", decWake2)
 	}
 }
 

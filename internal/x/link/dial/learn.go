@@ -55,6 +55,9 @@ func (r *runner) dial(ctx context.Context) (net.Conn, error) {
 			return nil, ctx.Err()
 		}
 	}
+	if carry == nil {
+		r.attachOrCloseBundle(w)
+	}
 	if r.resumeMode {
 		return r.openResume(ctx, w, carry)
 	}
@@ -176,17 +179,32 @@ func definitiveRefusal(err error) bool {
 	return link.IsDefinitiveRefusalCode(link.ErrorCode(err))
 }
 
+// attachOrCloseBundle detaches the runner's active UDP bundle and transfers
+// ownership to w.rw when it is a *quicPipe, or closes the bundle immediately
+// otherwise (e.g. a central-relay winner or nil winner).
+func (r *runner) attachOrCloseBundle(w *winner) {
+	b := r.detachBundle()
+	if b == nil {
+		return
+	}
+	if w != nil {
+		if qp, ok := w.rw.(*quicPipe); ok {
+			qp.ownBundle(b)
+			return
+		}
+	}
+	b.close()
+}
+
 // rebind replaces the runner's UDP socket and QUIC transport so a defunct
 // socket (after mobile suspend, Wi-Fi↔5G handoff, or ENOTCONN) does not wedge
-// resume redials. Caller holds r.raceMu (only called from redial while
-// detached, or from probeUpgrade while on pathRelay). If bind fails, UDP fields
-// stay nil and rebindNeeded remains set so redial safely falls back to the
-// relay and retries binding next time.
+// resume redials. Caller holds r.raceMu. If bind fails, UDP bundle stays nil
+// so redial safely falls back to the relay and retries binding next time.
 func (r *runner) rebind(ctx context.Context) {
-	if err := r.rebindUDP(ctx, &r.waiter); err != nil {
+	r.closeUDP()
+	if err := r.initUDP(ctx, &r.waiter); err != nil {
 		if !errors.Is(err, errUDPShutdown) {
 			r.dbg("resume: UDP rebind failed (%v); falling back to relay", err)
-			r.rebindNeeded.Store(true)
 		}
 		return
 	}
@@ -958,7 +976,9 @@ func (r *runner) gatherStunDual(ctx context.Context) (*link.Candidate, *link.Can
 			if probeCtx == nil {
 				probeCtx = ctx
 			}
-			go r.probeAndCacheHairpin(probeCtx, cache, key, srflx)
+			if tr := r.quicTransport(); tr != nil {
+				go r.probeAndCacheHairpin(probeCtx, tr, cache, key, srflx)
+			}
 		}
 	}
 	return srflx, srflx6, res.V4.Class == stun.NATSymmetric

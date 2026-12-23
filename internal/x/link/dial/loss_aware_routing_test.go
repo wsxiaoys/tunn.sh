@@ -205,7 +205,7 @@ func TestPeerRelayRuntimeDegradeToAlternatePeerRelayAndRoamReset(t *testing.T) {
 		if ga.VNI == 302 {
 			port = sim2.Port
 		}
-		return r.tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, tlsCfg, qc)
+		return r.quicTransport().Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, tlsCfg, qc)
 	}
 	r.resumeMode = true
 	r.setPathTier(pathPeerRelay)

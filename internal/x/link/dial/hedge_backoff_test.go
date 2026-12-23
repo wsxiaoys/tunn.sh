@@ -392,7 +392,6 @@ func TestProbeUpgradeRebindKeepsUDPCtxAlive(t *testing.T) {
 		UpgradeWindow: 200 * time.Millisecond,
 	}, tr)
 	r.setPathTier(pathRelay)
-	r.rebindNeeded.Store(true)
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
 		return peer{}, errors.New("no direct")
 	}
@@ -405,9 +404,7 @@ func TestProbeUpgradeRebindKeepsUDPCtxAlive(t *testing.T) {
 	if r.transportDead() {
 		t.Fatal("UDP transport dead after probeUpgrade rebind")
 	}
-	r.udpMu.Lock()
-	uctx := r.udpCtx
-	r.udpMu.Unlock()
+	uctx := r.udpContext()
 	if uctx == nil {
 		t.Fatal("udpCtx is nil after probeUpgrade rebind")
 	}

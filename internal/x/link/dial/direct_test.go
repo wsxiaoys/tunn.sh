@@ -212,23 +212,18 @@ func newStunRunner(t *testing.T, primary, secondary string) *runner {
 	if err != nil {
 		t.Fatal(err)
 	}
-	closed := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &runner{cfg: Config{
 		StunPrimary:   primary,
 		StunSecondary: secondary,
 		Cache:         newMemCacheStore(),
 	}}
-	r.pc = pc
-	r.tr = &quic.Transport{Conn: pc}
-	r.stunCh = make(chan stun.Datagram, 32)
-	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
-	go r.readNonQUIC(ctx, r.tr, r.stunCh, nil, nil, &r.waiter)
+	b := wireUDP(ctx, pc, nil)
+	r.installLocked(b)
+	go r.readNonQUIC(b.ctx, b.tr, b.stunCh, b.genevePC, b.geneveBinder, &r.waiter)
 	t.Cleanup(func() {
 		cancel()
-		close(closed)
-		_ = r.tr.Close()
-		_ = pc.Close()
+		r.shutdownUDP()
 	})
 	return r
 }
