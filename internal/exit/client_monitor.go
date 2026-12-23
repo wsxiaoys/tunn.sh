@@ -252,7 +252,7 @@ func (c *Client) sessionMonitorLoop(
 		if kindOK && out.res.RTT > 0 && out.res.HandshakeLost == 0 && pathscore.ShouldSwitch(curSnap, candSnap, out.opts) {
 			cancelActiveProbe()
 			candRemoteIP := resolveDialRemoteIP(out.res)
-			c.swapSession(myGen, curMS, out.res.Session, candStatus, candRelay, candRemoteIP, out.res.RTT, curSnap.RTT)
+			c.swapSessionWithClose(myGen, curMS, out.res.Session, candStatus, candRelay, candRemoteIP, out.res.RTT, curSnap.RTT, curSnap.LossRate >= 1.0)
 			return true
 		}
 		_ = out.res.Session.Close()
@@ -508,6 +508,20 @@ func (c *Client) swapSession(
 	newRTT time.Duration,
 	oldRTT time.Duration,
 ) {
+	c.swapSessionWithClose(myGen, expectedOld, newSess, newStatus, newRelayName, newRemoteIP, newRTT, oldRTT, false)
+}
+
+func (c *Client) swapSessionWithClose(
+	myGen uint64,
+	expectedOld *managedSession,
+	newSess ExitSession,
+	newStatus Status,
+	newRelayName string,
+	newRemoteIP netip.Addr,
+	newRTT time.Duration,
+	oldRTT time.Duration,
+	forceCloseOld bool,
+) {
 	var (
 		closeOld    ExitSession
 		probeLaunch func()
@@ -534,7 +548,7 @@ func (c *Client) swapSession(
 	relayName := c.relayName
 	if oldMS != nil {
 		oldMS.retiring = true
-		if oldMS.active == 0 {
+		if oldMS.active == 0 || forceCloseOld {
 			closeOld = oldMS.sess
 		} else {
 			if c.retiring == nil {
