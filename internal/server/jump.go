@@ -23,7 +23,14 @@ type forwardData struct {
 	OriginPort uint32
 }
 
-func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.NewChannel, ctx ssh.Context) {
+func (s *Server) handleDirectTCPIP(_ *ssh.Server, conn *gossh.ServerConn, nc gossh.NewChannel, ctx ssh.Context) {
+	if s.shutdownCtx != nil && s.shutdownCtx.Err() != nil {
+		_ = nc.Reject(gossh.ConnectionFailed, "server shutting down")
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return
+	}
 	var d forwardData
 	if err := gossh.Unmarshal(nc.ExtraData(), &d); err != nil {
 		s.metrics.IncRelayStreamRejected("error")

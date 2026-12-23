@@ -569,10 +569,15 @@ func (s *Server) setupRelays(ctx context.Context, caller, hostB string, tB *mesh
 			}
 		case <-window:
 			remaining = 0
+		case <-ctx.Done():
+			remaining = 0
 		}
 	}
 	if timer != nil {
 		timer.Stop()
+	}
+	if ctx.Err() != nil {
+		return nil
 	}
 	if count == 0 {
 		return nil
@@ -700,11 +705,16 @@ func (s *Server) openRelay(ctx context.Context, caller, host string, t *mesh.Tar
 		st.Close()
 		return nil, context.DeadlineExceeded
 	}
+	stopCancel := context.AfterFunc(ctx, st.Close)
+	defer stopCancel()
 	timer := time.AfterFunc(rem, st.Close)
 	defer timer.Stop()
 	var resp link.RelayControlResp
 	if err := proto.ReadRelayLine(st, &resp); err != nil {
 		st.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	if !resp.OK {
