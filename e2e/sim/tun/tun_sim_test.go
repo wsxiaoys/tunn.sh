@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mathrand "math/rand"
 	"net"
 	"net/netip"
 	"os"
@@ -357,6 +358,21 @@ func (cs *simTUNClientStack) queryDNSA(ctx context.Context, domain string) (neti
 	return netip.AddrFrom4(a.A), nil
 }
 
+func (cs *simTUNClientStack) queryDNSAWithRCode(ctx context.Context, domain string) (netip.Addr, dnsmessage.RCode, error) {
+	msg, err := cs.queryDNSRaw(ctx, domain, dnsmessage.TypeA)
+	if err != nil {
+		return netip.Addr{}, 0, err
+	}
+	if len(msg.Answers) == 0 {
+		return netip.Addr{}, msg.Header.RCode, nil
+	}
+	a, ok := msg.Answers[0].Body.(*dnsmessage.AResource)
+	if !ok {
+		return netip.Addr{}, msg.Header.RCode, fmt.Errorf("DNS A for %q: unexpected %T", domain, msg.Answers[0].Body)
+	}
+	return netip.AddrFrom4(a.A), msg.Header.RCode, nil
+}
+
 func (cs *simTUNClientStack) queryDNSAAAA(ctx context.Context, domain string) (netip.Addr, error) {
 	msg, err := cs.queryDNSRaw(ctx, domain, dnsmessage.TypeAAAA)
 	if err != nil {
@@ -400,29 +416,72 @@ type simAMPNode struct {
 	enabled atomic.Bool
 }
 
+type dnsFaultKind int
+
+const (
+	dnsFaultKindNone dnsFaultKind = iota
+	dnsFaultKindSERVFAIL
+	dnsFaultKindNXDOMAIN
+	dnsFaultKindREFUSED
+	dnsFaultKindHang
+	dnsFaultKindSlow
+)
+
+type dnsFaultMode struct {
+	kind  dnsFaultKind
+	delay time.Duration
+}
+
+var (
+	dnsFaultNone     = dnsFaultMode{kind: dnsFaultKindNone}
+	dnsFaultSERVFAIL = dnsFaultMode{kind: dnsFaultKindSERVFAIL}
+	dnsFaultNXDOMAIN = dnsFaultMode{kind: dnsFaultKindNXDOMAIN}
+	dnsFaultREFUSED  = dnsFaultMode{kind: dnsFaultKindREFUSED}
+	dnsFaultHang     = dnsFaultMode{kind: dnsFaultKindHang}
+)
+
+func dnsFaultSlow(d time.Duration) dnsFaultMode {
+	return dnsFaultMode{kind: dnsFaultKindSlow, delay: d}
+}
+
 type mockUpstreamDNS struct {
 	addr     string
 	pc       net.PacketConn
 	answerV4 [4]byte
 	answerV6 [16]byte
 
-	mu      sync.Mutex
-	queries []string
+	closed    chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+
+	mu           sync.Mutex
+	queries      []string
+	globalFault  dnsFaultMode
+	domainFaults map[string]dnsFaultMode
+	dropRate     float64
+	rng          *mathrand.Rand
+	records      map[string][]netip.Addr
 }
 
-func startMockUpstreamDNS(t *testing.T, answerV4 [4]byte, answerV6 [16]byte) *mockUpstreamDNS {
+func startMockUpstreamDNS(t *testing.T, seed int64, answerV4 [4]byte, answerV6 [16]byte) *mockUpstreamDNS {
 	t.Helper()
 	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen mock upstream DNS: %v", err)
 	}
 	m := &mockUpstreamDNS{
-		addr:     pc.LocalAddr().String(),
-		pc:       pc,
-		answerV4: answerV4,
-		answerV6: answerV6,
+		addr:         pc.LocalAddr().String(),
+		pc:           pc,
+		answerV4:     answerV4,
+		answerV6:     answerV6,
+		closed:       make(chan struct{}),
+		domainFaults: make(map[string]dnsFaultMode),
+		rng:          mathrand.New(mathrand.NewSource(seed ^ 0x51a7)),
+		records:      make(map[string][]netip.Addr),
 	}
+	m.wg.Add(1)
 	go func() {
+		defer m.wg.Done()
 		buf := make([]byte, 4096)
 		for {
 			n, addr, err := pc.ReadFrom(buf)
@@ -439,54 +498,189 @@ func startMockUpstreamDNS(t *testing.T, answerV4 [4]byte, answerV6 [16]byte) *mo
 				continue
 			}
 			qname := strings.ToLower(strings.TrimSuffix(q.Name.String(), "."))
+
 			m.mu.Lock()
 			m.queries = append(m.queries, qname)
+			fault := m.globalFault
+			if df, ok := m.domainFaults[qname]; ok {
+				fault = df
+			}
+			dropped := false
+			if fault.kind == dnsFaultKindNone && m.dropRate > 0 {
+				if m.dropRate >= 1 || m.rng.Float64() < m.dropRate {
+					dropped = true
+				}
+			}
+			recs := slices.Clone(m.records[qname])
 			m.mu.Unlock()
 
-			b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
-				ID:                 hdr.ID,
-				Response:           true,
-				RecursionDesired:   hdr.RecursionDesired,
-				RecursionAvailable: true,
-			})
-			if err := b.StartQuestions(); err != nil {
+			if dropped || fault.kind == dnsFaultKindHang {
 				continue
 			}
-			if err := b.Question(q); err != nil {
+
+			resp, ok := m.buildResponse(hdr, q, qname, fault, recs)
+			if !ok {
 				continue
 			}
-			if err := b.StartAnswers(); err != nil {
-				continue
-			}
-			switch q.Type {
-			case dnsmessage.TypeA:
-				if err := b.AResource(dnsmessage.ResourceHeader{
-					Name:  q.Name,
-					Type:  dnsmessage.TypeA,
-					Class: dnsmessage.ClassINET,
-					TTL:   60,
-				}, dnsmessage.AResource{A: m.answerV4}); err != nil {
-					continue
-				}
-			case dnsmessage.TypeAAAA:
-				if err := b.AAAAResource(dnsmessage.ResourceHeader{
-					Name:  q.Name,
-					Type:  dnsmessage.TypeAAAA,
-					Class: dnsmessage.ClassINET,
-					TTL:   60,
-				}, dnsmessage.AAAAResource{AAAA: m.answerV6}); err != nil {
-					continue
-				}
-			}
-			resp, err := b.Finish()
-			if err != nil {
+
+			if fault.kind == dnsFaultKindSlow && fault.delay > 0 {
+				delay := fault.delay
+				peer := addr
+				payload := resp
+				m.wg.Add(1)
+				go func() {
+					defer m.wg.Done()
+					timer := time.NewTimer(delay)
+					defer timer.Stop()
+					select {
+					case <-m.closed:
+						return
+					case <-timer.C:
+						_, _ = pc.WriteTo(payload, peer)
+					}
+				}()
 				continue
 			}
 			_, _ = pc.WriteTo(resp, addr)
 		}
 	}()
-	t.Cleanup(func() { _ = pc.Close() })
+	t.Cleanup(func() { m.Close() })
 	return m
+}
+
+func (m *mockUpstreamDNS) buildResponse(hdr dnsmessage.Header, q dnsmessage.Question, qname string, fault dnsFaultMode, recs []netip.Addr) ([]byte, bool) {
+	rcode := dnsmessage.RCodeSuccess
+	switch fault.kind {
+	case dnsFaultKindSERVFAIL:
+		rcode = dnsmessage.RCodeServerFailure
+	case dnsFaultKindNXDOMAIN:
+		rcode = dnsmessage.RCodeNameError
+	case dnsFaultKindREFUSED:
+		rcode = dnsmessage.RCodeRefused
+	}
+
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+		ID:                 hdr.ID,
+		Response:           true,
+		RecursionDesired:   hdr.RecursionDesired,
+		RecursionAvailable: true,
+		RCode:              rcode,
+	})
+	if err := b.StartQuestions(); err != nil {
+		return nil, false
+	}
+	if err := b.Question(q); err != nil {
+		return nil, false
+	}
+	if err := b.StartAnswers(); err != nil {
+		return nil, false
+	}
+	if rcode == dnsmessage.RCodeSuccess {
+		switch q.Type {
+		case dnsmessage.TypeA:
+			var v4s [][4]byte
+			if len(recs) > 0 {
+				for _, ip := range recs {
+					ip = ip.Unmap()
+					if ip.Is4() {
+						v4s = append(v4s, ip.As4())
+					}
+				}
+			} else if strings.HasSuffix(qname, ".churn.example") {
+				if strings.HasPrefix(qname, "cn-") {
+					v4s = [][4]byte{publicCNIP.As4()}
+				} else {
+					v4s = [][4]byte{publicEchoIP.As4()}
+				}
+			} else {
+				v4s = [][4]byte{m.answerV4}
+			}
+			for _, a := range v4s {
+				if err := b.AResource(dnsmessage.ResourceHeader{
+					Name:  q.Name,
+					Type:  dnsmessage.TypeA,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				}, dnsmessage.AResource{A: a}); err != nil {
+					return nil, false
+				}
+			}
+		case dnsmessage.TypeAAAA:
+			var v6s [][16]byte
+			if len(recs) > 0 {
+				for _, ip := range recs {
+					if ip.Is6() && !ip.Is4In6() {
+						v6s = append(v6s, ip.As16())
+					}
+				}
+			} else {
+				v6s = [][16]byte{m.answerV6}
+			}
+			for _, aaaa := range v6s {
+				if err := b.AAAAResource(dnsmessage.ResourceHeader{
+					Name:  q.Name,
+					Type:  dnsmessage.TypeAAAA,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				}, dnsmessage.AAAAResource{AAAA: aaaa}); err != nil {
+					return nil, false
+				}
+			}
+		}
+	}
+	resp, err := b.Finish()
+	if err != nil {
+		return nil, false
+	}
+	return resp, true
+}
+
+func (m *mockUpstreamDNS) SetFault(mode dnsFaultMode) {
+	m.mu.Lock()
+	m.globalFault = mode
+	m.mu.Unlock()
+}
+
+func (m *mockUpstreamDNS) SetDomainFault(domain string, mode dnsFaultMode) {
+	dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	m.mu.Lock()
+	if mode.kind == dnsFaultKindNone {
+		delete(m.domainFaults, dom)
+	} else {
+		m.domainFaults[dom] = mode
+	}
+	m.mu.Unlock()
+}
+
+func (m *mockUpstreamDNS) ClearDomainFaults() {
+	m.mu.Lock()
+	clear(m.domainFaults)
+	m.mu.Unlock()
+}
+
+func (m *mockUpstreamDNS) DropRate(rate float64) {
+	m.mu.Lock()
+	m.dropRate = rate
+	m.mu.Unlock()
+}
+
+func (m *mockUpstreamDNS) SetRecord(domain string, ips ...netip.Addr) {
+	dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	m.mu.Lock()
+	if len(ips) == 0 {
+		delete(m.records, dom)
+	} else {
+		m.records[dom] = slices.Clone(ips)
+	}
+	m.mu.Unlock()
+}
+
+func (m *mockUpstreamDNS) Close() {
+	m.closeOnce.Do(func() {
+		close(m.closed)
+		_ = m.pc.Close()
+		m.wg.Wait()
+	})
 }
 
 func (m *mockUpstreamDNS) Queries() []string {
@@ -513,6 +707,8 @@ type tunSimOptions struct {
 	healthInterval time.Duration
 	probeBackoff   []time.Duration
 	udpIdleTimeout time.Duration
+	fakeIPPoolSize int
+	maxUDPSessions int
 }
 
 func defaultTunSimOptions(seed int64) tunSimOptions {
@@ -552,6 +748,7 @@ type tunSim struct {
 	directUDPV4Addr netip.AddrPort
 	directUDPV6Addr netip.AddrPort
 	upstreamDNS     *mockUpstreamDNS
+	udpIdleTimeout  time.Duration
 
 	dialer      *exitdial.Dialer
 	client      *exit.Client
@@ -589,6 +786,7 @@ func newTunSim(t *testing.T, opts tunSimOptions) *tunSim {
 		clientPeerImp:   make(map[netip.AddrPort]natlab.Impairment),
 		peerToClientImp: make(map[*natlab.Endpoint]natlab.Impairment),
 		bypassIPSet:     make(map[netip.Addr]bool),
+		udpIdleTimeout:  opts.udpIdleTimeout,
 	}
 	s.nextVNI.Store(0x2000)
 
@@ -615,7 +813,7 @@ func newTunSim(t *testing.T, opts tunSimOptions) *tunSim {
 	s.directUDPV6Addr = startTaggedUDPEcho(t, "udp6", &net.UDPAddr{IP: net.IPv6loopback}, "direct:")
 
 	// Mock direct upstream DNS returning 127.0.0.1 (A) and ::1 (AAAA).
-	s.upstreamDNS = startMockUpstreamDNS(t, [4]byte{127, 0, 0, 1}, netip.MustParseAddr("::1").As16())
+	s.upstreamDNS = startMockUpstreamDNS(t, opts.seed, [4]byte{127, 0, 0, 1}, netip.MustParseAddr("::1").As16())
 
 	// Exit nodes + AMP relays.
 	s.exitA = s.newExitNode("exit-a")
@@ -694,6 +892,8 @@ func newTunSim(t *testing.T, opts tunSimOptions) *tunSim {
 	eng, err := tun.Start(tun.Config{
 		Device:         s.dev,
 		MTU:            tun.DefaultMTU,
+		FakeIPPoolSize: opts.fakeIPPoolSize,
+		MaxInFlightUDP: opts.maxUDPSessions,
 		UpstreamDNS:    s.upstreamDNS.addr,
 		ProtectFD:      s.osRouter.ProtectFD,
 		Router:         s.routeRouter,
@@ -738,6 +938,7 @@ func (s *tunSim) Close() {
 
 	s.clientStack.Close()
 	_ = s.eng.Close()
+	s.upstreamDNS.Close()
 	_ = s.client.Close()
 	s.cancel()
 	for _, ep := range eps {
@@ -768,9 +969,13 @@ func (s *tunSim) newExitNode(name string) *simExitNode {
 		tcpEchoAddr: tcpAddr,
 	}
 
+	exitUDPIdle := s.udpIdleTimeout
+	if exitUDPIdle <= 0 {
+		exitUDPIdle = 5 * time.Second
+	}
 	node.srv = &exit.Server{
 		DialTimeout:    3 * time.Second,
-		UDPIdleTimeout: 5 * time.Second,
+		UDPIdleTimeout: exitUDPIdle,
 		LookupIP: func(_ context.Context, _ string) ([]netip.Addr, error) {
 			return []netip.Addr{publicEchoIP}, nil
 		},
