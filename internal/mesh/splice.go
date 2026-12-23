@@ -312,38 +312,67 @@ func (m *Mesh) openNode(n *Node, kind string, payload []byte) (io.ReadWriteClose
 // set, is written right behind the open, so B forwards it to the node as soon
 // as it has opened the node stream (one inter-edge round trip, not two).
 func (m *Mesh) splice(l nodeLease, t *Target, kind string, payload []byte) (*yamux.Stream, string, error) {
-	sess, err := m.peers.Session(l.EdgeAddr)
-	if err != nil {
-		return nil, "", err
-	}
-	st, err := sess.OpenStream()
-	if err != nil {
-		return nil, "", err
-	}
-	_ = st.SetDeadline(time.Now().Add(interedge.OpenTimeout))
-	open := interedge.Open{Room: t.room, Target: t.key, Kind: kind, Caller: t.caller}
-	if err := interedge.WriteOpen(st, open); err != nil {
-		abort(st)
-		return nil, "", err
-	}
-	if len(payload) > 0 {
-		if _, err := st.Write(payload); err != nil {
-			abort(st)
+	for attempt := 0; attempt < 2; attempt++ {
+		sess, err := m.peers.Session(l.EdgeAddr)
+		if err != nil {
 			return nil, "", err
 		}
+		// If the pooled session points to a different (e.g. draining) edge ID
+		// that previously bound l.EdgeAddr, close it so Pool.Session redials
+		// the new edge holding the lease instead of routing to the old edge.
+		if l.EdgeID != "" && sess.Edge != l.EdgeID {
+			_ = sess.Close()
+			if attempt == 0 {
+				continue
+			}
+			return nil, "", fmt.Errorf("inter-edge peer mismatch at %s: got %s, want %s", l.EdgeAddr, sess.Edge, l.EdgeID)
+		}
+		st, err := sess.OpenStream()
+		if err != nil {
+			_ = sess.Close()
+			if attempt == 0 {
+				continue
+			}
+			return nil, "", err
+		}
+		_ = st.SetDeadline(time.Now().Add(interedge.OpenTimeout))
+		open := interedge.Open{Room: t.room, Target: t.key, Kind: kind, Caller: t.caller}
+		if err := interedge.WriteOpen(st, open); err != nil {
+			abort(st)
+			_ = sess.Close()
+			if attempt == 0 {
+				continue
+			}
+			return nil, "", err
+		}
+		if len(payload) > 0 {
+			if _, err := st.Write(payload); err != nil {
+				abort(st)
+				_ = sess.Close()
+				if attempt == 0 {
+					continue
+				}
+				return nil, "", err
+			}
+		}
+		result, err := interedge.ReadResult(st)
+		if err != nil {
+			abort(st)
+			_ = sess.Close()
+			if attempt == 0 {
+				continue
+			}
+			return nil, "", err
+		}
+		slog.Info("inter-edge splice out", "edge", sess.Edge, "kind", kind, "node", t.host, "result", result)
+		if result != interedge.ResultOK {
+			abort(st)
+			return nil, result, nil
+		}
+		_ = st.SetDeadline(time.Time{})
+		return st, result, nil
 	}
-	result, err := interedge.ReadResult(st)
-	if err != nil {
-		abort(st)
-		return nil, "", err
-	}
-	slog.Info("inter-edge splice out", "edge", sess.Edge, "kind", kind, "node", t.host, "result", result)
-	if result != interedge.ResultOK {
-		abort(st)
-		return nil, result, nil
-	}
-	_ = st.SetDeadline(time.Time{})
-	return st, result, nil
+	return nil, "", errors.New("inter-edge splice failed")
 }
 
 // ServeSplice serves one splice stream the edge called peer opened on this
