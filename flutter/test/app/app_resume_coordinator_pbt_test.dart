@@ -285,7 +285,7 @@ void main() {
             expect(coordinator.isForeground, modelIsForeground);
 
             // Track whether a resumeFromBackground is currently pending.
-            var pendingBackgroundResumeRelayId = -1;
+            var awaitingBackgroundResume = false;
 
             // Active phase: 70 randomized steps.
             const activeSteps = stepsPerSeed - 10;
@@ -305,7 +305,7 @@ void main() {
                   coordinator.handleLifecycleState(state);
                   modelWasBackgrounded = true;
                   modelIsForeground = false;
-                  pendingBackgroundResumeRelayId = -1;
+                  awaitingBackgroundResume = false;
                   expect(
                     coordinator.isForeground,
                     isFalse,
@@ -328,6 +328,7 @@ void main() {
                   trace.add('step $step: lifecycle(resumed)');
                   final prevRelayStarted = totalRelayResetsStarted;
                   final wasBg = modelWasBackgrounded;
+                  final hadInFlightRelay = pendingRelayResets.isNotEmpty;
                   coordinator.handleLifecycleState(AppLifecycleState.resumed);
                   await _pumpMicrotasks(1);
                   if (!wasBg) {
@@ -340,13 +341,15 @@ void main() {
                     );
                   } else {
                     modelWasBackgrounded = false;
+                    awaitingBackgroundResume = true;
                     expect(
                       totalRelayResetsStarted,
-                      prevRelayStarted + 1,
+                      hadInFlightRelay
+                          ? prevRelayStarted
+                          : prevRelayStarted + 1,
                       reason:
-                          'Seed $seed step $step: background resume must start relay reset',
+                          'Seed $seed step $step: background resume must start relay reset (or coalesce while one is in flight)',
                     );
-                    pendingBackgroundResumeRelayId = nextRelayId;
                     // While Phase 1 is still pending, isForeground must remain false.
                     expect(
                       coordinator.isForeground,
@@ -360,14 +363,17 @@ void main() {
                   trace.add('step $step: networkChanged');
                   final prevRelayStarted = totalRelayResetsStarted;
                   final wasFg = coordinator.isForeground;
+                  final hadInFlightRelay = pendingRelayResets.isNotEmpty;
                   activeConn.emitChange();
                   await _pumpMicrotasks(1);
                   if (wasFg) {
                     expect(
                       totalRelayResetsStarted,
-                      prevRelayStarted + 1,
+                      hadInFlightRelay
+                          ? prevRelayStarted
+                          : prevRelayStarted + 1,
                       reason:
-                          'Seed $seed step $step: foreground network change must trigger relay reset',
+                          'Seed $seed step $step: foreground network change must trigger relay reset (or coalesce while one is in flight)',
                     );
                   } else {
                     expect(
@@ -399,11 +405,12 @@ void main() {
                       entry.completer.complete();
                     }
                     await _pumpMicrotasks(2);
-                    if (entry.id == pendingBackgroundResumeRelayId &&
-                        !modelWasBackgrounded) {
+                    if (awaitingBackgroundResume &&
+                        !modelWasBackgrounded &&
+                        pendingRelayResets.isEmpty) {
                       // Latest background resume finished Phase 1 -> must now be foreground.
                       modelIsForeground = true;
-                      pendingBackgroundResumeRelayId = -1;
+                      awaitingBackgroundResume = false;
                       expect(
                         coordinator.isForeground,
                         isTrue,
@@ -493,9 +500,10 @@ void main() {
             }
 
             // Quiescence & error-recovery check before dispose:
-            // Drain all remaining in-flight resets.
+            // Drain all remaining in-flight (and any queued trailing) resets.
             while (pendingRelayResets.isNotEmpty) {
               pendingRelayResets.removeAt(0).completer.complete();
+              await _pumpMicrotasks(2);
             }
             while (pendingSocksResets.isNotEmpty) {
               nextSocksPort += 1;
@@ -620,7 +628,13 @@ void main() {
             expect(postDisposeEvents, 0);
             expect(endpointChangedCount, greaterThanOrEqualTo(0));
             expect(totalSocksResetsStarted, greaterThanOrEqualTo(0));
-            expect(maxConcurrentRelayResets, greaterThanOrEqualTo(1));
+            expect(
+              maxConcurrentRelayResets,
+              1,
+              reason:
+                  'Seed $seed: Phase 1 resetRelay() must never overlap concurrently.\n'
+                  'Trace:\n${trace.join('\n')}',
+            );
 
             for (final c in connectivities) {
               await c.close();

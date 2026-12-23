@@ -69,6 +69,8 @@ class AppResumeCoordinator {
   bool _wasBackgrounded = false;
   bool _isForeground = true;
   int _resumeGeneration = 0;
+  bool _phase1InFlight = false;
+  _PendingPhase1? _pendingPhase1;
   bool _disposed = false;
   StreamSubscription<void>? _connectivitySub;
   NetworkConnectivity? _subscribedConnectivity;
@@ -125,7 +127,64 @@ class AppResumeCoordinator {
       return;
     }
     final generation = ++_resumeGeneration;
-    unawaited(_handleForegroundNetworkChange(generation));
+    _enqueuePhase1(_Phase1TriggerKind.foregroundNetworkChange, generation);
+  }
+
+  void _enqueuePhase1(_Phase1TriggerKind kind, int generation) {
+    final trigger = _PendingPhase1(kind: kind, generation: generation);
+    if (_phase1InFlight) {
+      // Single-flight Phase 1: coalesce concurrent triggers into one trailing
+      // run after the in-flight resetRelay settles so two resets never overlap
+      // or complete out of order relative to Phase 2.
+      _pendingPhase1 = trigger;
+      return;
+    }
+    _phase1InFlight = true;
+    unawaited(_runPhase1Loop(trigger));
+  }
+
+  Future<void> _runPhase1Loop(_PendingPhase1 initial) async {
+    _PendingPhase1? current = initial;
+    try {
+      while (current != null) {
+        final trigger = current;
+        current = null;
+
+        if (!_shouldRunPhase1(trigger)) {
+          current = _takePendingPhase1();
+          continue;
+        }
+
+        switch (trigger.kind) {
+          case _Phase1TriggerKind.foregroundNetworkChange:
+            await _handleForegroundNetworkChange(trigger.generation);
+          case _Phase1TriggerKind.backgroundResume:
+            await _resumeFromBackground(trigger.generation);
+        }
+
+        current = _takePendingPhase1();
+      }
+    } finally {
+      _pendingPhase1 = null;
+      _phase1InFlight = false;
+    }
+  }
+
+  bool _shouldRunPhase1(_PendingPhase1 trigger) {
+    if (_disposed || _resumeGeneration != trigger.generation) {
+      return false;
+    }
+    if (trigger.kind == _Phase1TriggerKind.foregroundNetworkChange &&
+        !_isForeground) {
+      return false;
+    }
+    return true;
+  }
+
+  _PendingPhase1? _takePendingPhase1() {
+    final next = _pendingPhase1;
+    _pendingPhase1 = null;
+    return next;
   }
 
   Future<void> _handleForegroundNetworkChange(int generation) async {
@@ -220,6 +279,7 @@ class AppResumeCoordinator {
       _wasBackgrounded = true;
       _isForeground = false;
       _resumeGeneration += 1;
+      _pendingPhase1 = null;
       workspaceController.handleAppPaused();
       final liveActivity = liveActivityController;
       if (liveActivity != null) {
@@ -243,13 +303,12 @@ class AppResumeCoordinator {
       }
       _wasBackgrounded = false;
       final generation = ++_resumeGeneration;
-      unawaited(_resumeFromBackground(generation));
+      latencyTracker?.startForegroundResume(generation: generation);
+      _enqueuePhase1(_Phase1TriggerKind.backgroundResume, generation);
     }
   }
 
   Future<void> _resumeFromBackground(int generation) async {
-    latencyTracker?.startForegroundResume(generation: generation);
-
     // Reset the standalone browser's SOCKS5 proxy in parallel in the
     // background so it never delays Phase 2 (room refresh, terminal reconnect,
     // and room watch restart).
@@ -327,6 +386,7 @@ class AppResumeCoordinator {
   void dispose() {
     _disposed = true;
     _resumeGeneration += 1;
+    _pendingPhase1 = null;
     unawaited(_connectivitySub?.cancel());
     _connectivitySub = null;
     _subscribedConnectivity = null;
@@ -335,4 +395,13 @@ class AppResumeCoordinator {
     _onForegroundNetworkReset = null;
     _onSocksEndpointChanged = null;
   }
+}
+
+enum _Phase1TriggerKind { foregroundNetworkChange, backgroundResume }
+
+class _PendingPhase1 {
+  const _PendingPhase1({required this.kind, required this.generation});
+
+  final _Phase1TriggerKind kind;
+  final int generation;
 }
