@@ -85,12 +85,16 @@ class TunnelRoute {
   const TunnelRoute({
     required this.kind,
     required this.rtt,
+    this.amp = false,
     this.link = TunnelLink.unknown,
     this.reconnect,
   });
 
   final String kind;
   final Duration rtt;
+
+  /// Whether a [TunnelRouteKind.peerRelay] route is riding an amp relay.
+  final bool amp;
 
   /// The resume transport's link state. It is part of this value's identity so
   /// a link-only change (same kind, same RTT) still notifies the listener.
@@ -109,9 +113,10 @@ class TunnelRoute {
       other is TunnelRoute &&
       other.kind == kind &&
       other.rtt == rtt &&
+      other.amp == amp &&
       other.link == link &&
       other.reconnect == reconnect;
 
   @override
-  int get hashCode => Object.hash(kind, rtt, link, reconnect);
+  int get hashCode => Object.hash(kind, rtt, amp, link, reconnect);
 }

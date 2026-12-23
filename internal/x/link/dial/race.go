@@ -590,7 +590,7 @@ func (r *runner) emitRoute(w *winner) {
 	if w == nil || r.cfg.OnRoute == nil || w.rttPending {
 		return
 	}
-	r.cfg.OnRoute(link.Route{Kind: w.kind, RTT: w.rtt})
+	r.cfg.OnRoute(link.Route{Kind: w.kind, RTT: w.rtt, Amp: w.amp})
 }
 
 // parkRoute records a resume-redial winner's route KIND immediately — engine
@@ -621,6 +621,10 @@ func (r *runner) setRouteKind(kind string) {
 	r.pathCtrl.setRouteKind(kind)
 }
 
+func (r *runner) setRoute(kind string, amp bool) {
+	r.pathCtrl.setRoute(kind, amp)
+}
+
 func (r *runner) currentRouteKind() string {
 	return r.pathCtrl.currentRouteKind()
 }
@@ -637,11 +641,11 @@ func (r *runner) reportLiveRTT(d time.Duration) {
 	if r.cfg.OnRoute == nil {
 		return
 	}
-	kind, down := r.pathCtrl.liveRouteState()
+	kind, amp, down := r.pathCtrl.liveRouteState()
 	if kind == "" || down {
 		return
 	}
-	r.cfg.OnRoute(link.Route{Kind: kind, RTT: d})
+	r.cfg.OnRoute(link.Route{Kind: kind, RTT: d, Amp: amp})
 }
 
 func (r *runner) wanWindow() time.Duration {

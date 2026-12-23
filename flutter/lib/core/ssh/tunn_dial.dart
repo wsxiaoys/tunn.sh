@@ -59,6 +59,7 @@ TunnelRoute? _parseTunnelRouteMap(Map<Object?, Object?> decoded) {
   return TunnelRoute(
     kind: kind,
     rtt: Duration(milliseconds: ms is num ? ms.round() : 0),
+    amp: decoded['amp'] == true,
     link: link,
     reconnect: reconnect,
   );

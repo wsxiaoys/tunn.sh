@@ -1055,6 +1055,20 @@ void main() {
         );
         expect(find.text('peer-relay · 194ms'), findsOneWidget);
         expect(find.text('45s left'), findsOneWidget);
+
+        // Switching to an amp peer-relay route renders lowercase "amp".
+        (await connected.future).routeNotifier.value = const TunnelRoute(
+          kind: TunnelRouteKind.peerRelay,
+          rtt: Duration(milliseconds: 42),
+          amp: true,
+          link: TunnelLink.up,
+        );
+        await tester.pump();
+        expect(find.text('amp · 42ms'), findsOneWidget);
+        expect(
+          recorder.events.map((e) => e.message),
+          contains(contains('route=amp rtt=42ms')),
+        );
         expect(find.text('Screen stays awake while recording'), findsOneWidget);
         expect(find.text('Stop diagnostic'), findsOneWidget);
 

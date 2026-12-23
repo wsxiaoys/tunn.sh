@@ -902,4 +902,28 @@ describe("tunn up React panel", () => {
     expect(formatSince("not-a-date")).toBe("not-a-date");
     expect(formatSince("2026-04-01T10:30:00Z")).not.toBe("");
   });
+
+  it("displays amp when exit status is peer-relay", async () => {
+    const exitState = makeExit({
+      enabled: true,
+      selected_node: "alpha",
+      status: "peer-relay",
+    });
+    const status = makeStatus({ exit: exitState });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") return jsonResponse(status);
+        if (url.startsWith("/v1/exit")) return jsonResponse(exitState);
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    const { container } = render(<App />);
+    await waitFor(() => {
+      const pill = container.querySelector("#exit-status-pill");
+      expect(pill?.textContent).toBe("amp");
+    });
+  });
 });

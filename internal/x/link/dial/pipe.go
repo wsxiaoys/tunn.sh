@@ -98,7 +98,7 @@ func (r *runner) openResume(ctx context.Context, w *winner, carry <-chan *winner
 		return r.redialWithReason(sessCtx, dropErr)
 	}
 
-	r.setRouteKind(w.kind)
+	r.setRoute(w.kind, w.amp)
 	rcfg := resume.ClientDefaults()
 	if r.cfg.PingInterval > 0 && r.cfg.PingInterval < rcfg.DeadTimeout {
 		rcfg.PingInterval = r.cfg.PingInterval

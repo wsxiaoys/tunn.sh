@@ -72,17 +72,21 @@ func TestProberPeerRelayTargetsPreservesAmpOffers(t *testing.T) {
 	p := NewProber(ProberConfig{})
 	targets := p.PeerRelayTargets(context.Background(), nil, offers, link.DirectFlagDiag, nil)
 
-	got := make([]string, 0, len(targets))
-	for _, tg := range targets {
-		got = append(got, tg.Detail)
+	want := []struct {
+		detail string
+		amp    bool
+	}{
+		{"via inroom-1", false},
+		{"via inroom-2", false},
+		{"via amp-1", true},
+		{"via amp-2", true},
 	}
-	want := []string{"via inroom-1", "via inroom-2", "via amp-1", "via amp-2"}
-	if len(got) != len(want) {
-		t.Fatalf("PeerRelayTargets returned %v, want %v", got, want)
+	if len(targets) != len(want) {
+		t.Fatalf("PeerRelayTargets returned %d targets, want %d", len(targets), len(want))
 	}
 	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("PeerRelayTargets[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		if targets[i].Detail != want[i].detail || targets[i].Amp != want[i].amp {
+			t.Fatalf("PeerRelayTargets[%d] = (detail=%q, amp=%v), want (%q, %v)", i, targets[i].Detail, targets[i].Amp, want[i].detail, want[i].amp)
 		}
 	}
 }

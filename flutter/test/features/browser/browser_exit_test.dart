@@ -35,7 +35,7 @@ void main() {
       expect(BrowserExitStatus.connecting.label, 'connecting…');
       expect(BrowserExitStatus.direct.label, 'direct');
       expect(BrowserExitStatus.directWan.label, 'direct-wan');
-      expect(BrowserExitStatus.peerRelay.label, 'peer-relay');
+      expect(BrowserExitStatus.peerRelay.label, 'amp');
       expect(BrowserExitStatus.udpBlocked.label, 'UDP blocked');
     });
 
@@ -324,7 +324,7 @@ void main() {
       expect(find.byType(CircularProgressIndicator), findsOneWidget);
     });
 
-    testWidgets('shows Peer relay wording for BrowserExitStatus.peerRelay', (
+    testWidgets('shows amp wording for BrowserExitStatus.peerRelay', (
       tester,
     ) async {
       const nodes = <RoomNode>[
@@ -357,13 +357,13 @@ void main() {
         ),
       );
 
-      expect(find.text('rig-a847c6 · Peer relay'), findsOneWidget);
+      expect(find.text('rig-a847c6 · amp'), findsOneWidget);
       expect(find.textContaining('Direct WAN'), findsNothing);
 
       await tester.tap(find.byKey(const ValueKey('network-exit-node-row')));
       await tester.pumpAndSettle();
 
-      expect(find.text('Active · Peer relay'), findsOneWidget);
+      expect(find.text('Active · amp'), findsOneWidget);
       expect(find.textContaining('Direct WAN'), findsNothing);
     });
 

@@ -224,6 +224,31 @@ void main() {
       expect(relay.error, isEmpty);
       expect(ping.best?.route, 'relay');
     });
+
+    test('parses amp flag on peer-relay and computes displayRoute', () {
+      const json = '''
+{
+  "target": "gpu",
+  "routes": [
+    {"route": "peer-relay", "amp": true, "status": "ok", "detail": "via amp-fra-1", "count": 5, "min_ms": 12.0, "avg_ms": 14.0, "p95_ms": 18.0},
+    {"route": "relay", "status": "ok", "detail": "relay", "count": 5, "min_ms": 48.0, "avg_ms": 50.0, "p95_ms": 55.0}
+  ],
+  "verdict": "fastest: amp (12.0ms vs relay 48.0ms, 4.0x faster)"
+}
+''';
+      final ping = PingResult.tryParse(json)!;
+      final peer = ping.routeNamed('peer-relay')!;
+      expect(peer.amp, isTrue);
+      expect(peer.displayRoute, 'amp');
+      expect(ping.best?.displayRoute, 'amp');
+
+      const inRoom = PingRouteResult(
+        route: 'peer-relay',
+        status: PingRouteStatus.ok,
+      );
+      expect(inRoom.amp, isFalse);
+      expect(inRoom.displayRoute, 'peer-relay');
+    });
   });
 
   group('parsePingReply and malformed JSON', () {

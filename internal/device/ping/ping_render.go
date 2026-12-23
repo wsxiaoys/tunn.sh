@@ -69,6 +69,7 @@ func (p *pinger) measure(ctx context.Context, a routeAttempt) RouteResult {
 type liveDiag struct {
 	c        *diag.Conn
 	cand     string                // the winning candidate address, when direct
+	amp      bool                  // true when won via an amp peer relay
 	close    func() error          // tear the session (and its transport) down
 	deadline func(time.Time) error // bound the session, when supported
 	reason   func() string         // transport diagnostic once ended, when known
@@ -138,6 +139,13 @@ func (r RouteResult) ok(detail string, s diag.Stats) RouteResult {
 	return r
 }
 
+func (r RouteResult) displayRoute() string {
+	if r.Route == RoutePeer && r.Amp {
+		return "amp"
+	}
+	return r.Route
+}
+
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000.0 }
 
 // oldNodeRoutes is the comparison for a node whose client serves no diagnostic
@@ -175,13 +183,13 @@ func verdict(routes []RouteResult) string {
 		return "no route: nothing answered"
 	}
 	if relay == nil || relay.Status != StatusOK {
-		return fmt.Sprintf("fastest: %s (%s; relay %s)", fastest.Route, rttStr(fastest.MinMs), relayStatus(relay))
+		return fmt.Sprintf("fastest: %s (%s; relay %s)", fastest.displayRoute(), rttStr(fastest.MinMs), relayStatus(relay))
 	}
 	if fastest.Route == RouteRelay {
 		return fmt.Sprintf("fastest: relay (%s)", rttStr(fastest.MinMs))
 	}
 	speedup := relay.MinMs / maxFloat(fastest.MinMs, 0.001)
-	return fmt.Sprintf("fastest: %s (%s vs relay %s, %.1fx faster)", fastest.Route, rttStr(fastest.MinMs), rttStr(relay.MinMs), speedup)
+	return fmt.Sprintf("fastest: %s (%s vs relay %s, %.1fx faster)", fastest.displayRoute(), rttStr(fastest.MinMs), rttStr(relay.MinMs), speedup)
 }
 
 func relayStatus(relay *RouteResult) string {
@@ -233,7 +241,7 @@ func (r PingResult) WriteHuman(w io.Writer) {
 	routeW, statusW, detailW := len("route"), len("status"), 0
 	bw := false
 	for _, rt := range r.Routes {
-		routeW = max(routeW, len(rt.Route))
+		routeW = max(routeW, len(rt.displayRoute()))
 		statusW = max(statusW, len(rt.Status))
 		detailW = max(detailW, len(rt.Detail))
 		if rt.UpMbs > 0 || rt.DownMbs > 0 {
@@ -251,7 +259,7 @@ func (r PingResult) WriteHuman(w io.Writer) {
 		if rt.Status == StatusOK {
 			rtt = fmt.Sprintf("%.1f / %.1f / %.1f", rt.MinMs, rt.AvgMs, rt.P95Ms)
 		}
-		line := fmt.Sprintf("%-*s  %-*s  %-*s  %-17s", routeW, rt.Route, statusW, rt.Status, detailW, rt.Detail, rtt)
+		line := fmt.Sprintf("%-*s  %-*s  %-*s  %-17s", routeW, rt.displayRoute(), statusW, rt.Status, detailW, rt.Detail, rtt)
 		if bw {
 			throughput := "-"
 			if rt.Status == StatusOK && (rt.UpMbs > 0 || rt.DownMbs > 0) {

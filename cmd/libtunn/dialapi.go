@@ -267,6 +267,9 @@ func dialStatusEventJSON(rt link.Route, hasRoute, linkUp, hasLink bool, reconnec
 		out["state"] = "ready"
 		out["route"] = rt.Kind
 		out["rtt_ms"] = rt.RTT.Milliseconds()
+		if rt.Amp {
+			out["amp"] = true
+		}
 	} else {
 		out["state"] = "pending"
 	}

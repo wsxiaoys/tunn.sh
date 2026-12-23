@@ -89,6 +89,7 @@ class TerminalTunnelRouteTracker {
     final rttMs = route.rtt.inMilliseconds;
     _emitEvent('link', {
       'route': route.kind,
+      if (route.amp) 'amp': true,
       'rtt_ms': rttMs > 0 ? rttMs : null,
       'down': route.linkDown,
     });

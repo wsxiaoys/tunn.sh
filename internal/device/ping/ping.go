@@ -124,6 +124,7 @@ type PingConfig struct {
 // RouteResult is one route's outcome.
 type RouteResult struct {
 	Route  string `json:"route"`
+	Amp    bool   `json:"amp,omitempty"`
 	Status string `json:"status"`
 	// Detail names the winning endpoint (a candidate, "via <R>") for an ok
 	// route, or the skip/failure reason otherwise.

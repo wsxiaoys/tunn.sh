@@ -469,6 +469,26 @@ void main() {
       );
       expect(
         tunnelRouteLabel(
+          const TunnelRoute(
+            kind: TunnelRouteKind.peerRelay,
+            rtt: Duration(milliseconds: 20),
+            amp: true,
+          ),
+        ),
+        'amp · 20ms',
+      );
+      expect(
+        tunnelRouteLabel(
+          const TunnelRoute(
+            kind: TunnelRouteKind.peerRelay,
+            rtt: Duration.zero,
+            amp: true,
+          ),
+        ),
+        'amp',
+      );
+      expect(
+        tunnelRouteLabel(
           const TunnelRoute(kind: TunnelRouteKind.relay, rtt: Duration.zero),
         ),
         'Relay',

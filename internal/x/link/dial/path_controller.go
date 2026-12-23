@@ -75,6 +75,7 @@ type pathController struct {
 	// Active path state.
 	tier            pathTier
 	routeKind       string
+	routeAmp        bool
 	activePeerRelay string
 	tierChangedAt   time.Time
 	lastDirectAt    time.Time
@@ -498,8 +499,13 @@ func (pc *pathController) currentTier() pathTier {
 }
 
 func (pc *pathController) setRouteKind(kind string) {
+	pc.setRoute(kind, false)
+}
+
+func (pc *pathController) setRoute(kind string, amp bool) {
 	pc.mu.Lock()
 	pc.routeKind = kind
+	pc.routeAmp = amp
 	pc.mu.Unlock()
 }
 
@@ -510,12 +516,13 @@ func (pc *pathController) currentRouteKind() string {
 	return k
 }
 
-func (pc *pathController) liveRouteState() (kind string, down bool) {
+func (pc *pathController) liveRouteState() (kind string, amp bool, down bool) {
 	pc.mu.Lock()
 	kind = pc.routeKind
+	amp = pc.routeAmp
 	down = pc.linkDown
 	pc.mu.Unlock()
-	return kind, down
+	return kind, amp, down
 }
 
 func (pc *pathController) clearParkedRoute() {
@@ -524,8 +531,8 @@ func (pc *pathController) clearParkedRoute() {
 	pc.mu.Unlock()
 }
 
-// publishRoute records routeKind and returns w for immediate emission when the
-// link is up, or parks w when linkDown is true.
+// publishRoute records routeKind and routeAmp and returns w for immediate
+// emission when the link is up, or parks w when linkDown is true.
 func (pc *pathController) publishRoute(w *winner) *winner {
 	if w == nil {
 		return nil
@@ -533,6 +540,7 @@ func (pc *pathController) publishRoute(w *winner) *winner {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	pc.routeKind = w.kind
+	pc.routeAmp = w.amp
 	if pc.linkDown {
 		pc.parkedRoute = w
 		return nil
@@ -540,13 +548,15 @@ func (pc *pathController) publishRoute(w *winner) *winner {
 	return w
 }
 
-// parkRoute records routeKind immediately and parks w until onLinkUp flushes it.
+// parkRoute records routeKind and routeAmp immediately and parks w until
+// onLinkUp flushes it.
 func (pc *pathController) parkRoute(w *winner) {
 	if w == nil {
 		return
 	}
 	pc.mu.Lock()
 	pc.routeKind = w.kind
+	pc.routeAmp = w.amp
 	pc.parkedRoute = w
 	pc.mu.Unlock()
 }
@@ -555,9 +565,9 @@ func (pc *pathController) reportOrPark(w *winner) *winner {
 	return pc.publishRoute(w)
 }
 
-// reportOrParkIfTier records routeKind and returns w (or parks it while
-// linkDown) only if the controller is currently on wantTier. Used by deferred
-// 0-RTT handshake-complete reporting so a superseded direct dial never
+// reportOrParkIfTier records routeKind and routeAmp and returns w (or parks it
+// while linkDown) only if the controller is currently on wantTier. Used by
+// deferred 0-RTT handshake-complete reporting so a superseded direct dial never
 // overwrites a relay/peer-relay route.
 func (pc *pathController) reportOrParkIfTier(w *winner, wantTier pathTier) *winner {
 	if w == nil {
@@ -569,6 +579,7 @@ func (pc *pathController) reportOrParkIfTier(w *winner, wantTier pathTier) *winn
 		return nil
 	}
 	pc.routeKind = w.kind
+	pc.routeAmp = w.amp
 	if pc.linkDown {
 		pc.parkedRoute = w
 		return nil
@@ -780,6 +791,7 @@ func (pc *pathController) commitSwap(w *winner, now time.Time) *winner {
 	pc.tier = newTier
 	pc.tierChangedAt = now
 	pc.routeKind = w.kind
+	pc.routeAmp = w.amp
 	if newTier == pathPeerRelay {
 		pc.activePeerRelay = w.relayName
 	} else {
@@ -815,6 +827,7 @@ func (pc *pathController) commitDowngrade(w *winner, info directDegradeInfo, now
 	pc.tier = newTier
 	pc.tierChangedAt = now
 	pc.routeKind = w.kind
+	pc.routeAmp = w.amp
 	if newTier == pathPeerRelay {
 		pc.activePeerRelay = w.relayName
 	} else {
@@ -845,6 +858,7 @@ func (pc *pathController) commitPeerRelayDegrade(w *winner, degradedRelay string
 	pc.tier = newTier
 	pc.tierChangedAt = now
 	pc.routeKind = w.kind
+	pc.routeAmp = w.amp
 	if newTier == pathPeerRelay {
 		pc.activePeerRelay = w.relayName
 	} else {
@@ -892,11 +906,14 @@ func (pc *pathController) commitHedgeFallback(w *winner, now time.Time, cooldown
 	pc.upgradeFailStreak = 0
 	if w != nil {
 		pc.routeKind = w.kind
+		pc.routeAmp = w.amp
 		if pc.linkDown {
 			pc.parkedRoute = w
 		} else {
 			toPublish = w
 		}
+	} else {
+		pc.routeAmp = false
 	}
 	if wasDirect {
 		hold = pc.recordHedgeFallbackLocked(directSince, now, cooldown, holdFn)
@@ -922,6 +939,7 @@ func (pc *pathController) commitRedial(w *winner, park bool, now time.Time) {
 	newTier := tierForKind(w.kind)
 	pc.tier = newTier
 	pc.routeKind = w.kind
+	pc.routeAmp = w.amp
 	if newTier == pathPeerRelay {
 		pc.activePeerRelay = w.relayName
 	} else {

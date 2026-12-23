@@ -232,11 +232,114 @@ func TestOnRoutePeerRelayInitialZeroAndLiveRTT(t *testing.T) {
 		if rt.Kind != "peer-relay" {
 			t.Fatalf("live OnRoute kind = %q, want peer-relay", rt.Kind)
 		}
+		if rt.Amp {
+			t.Fatalf("live OnRoute Amp = true for non-amp offer, want false")
+		}
 		if rt.RTT < targetHopDelay {
 			t.Fatalf("live peer-relay OnRoute RTT = %s; want >= %s (end-to-end)", rt.RTT, targetHopDelay)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("OnRoute never reported live end-to-end RTT after OPEN")
+	}
+	_ = conn.Close()
+}
+
+// TestOnRoutePeerRelayAmpFlag verifies that an amp peer-relay offer emits
+// OnRoute with Kind="peer-relay" and Amp=true both on initial race win AND on
+// subsequent live RTT samples (reportLiveRTT), while switching to direct/relay
+// resets Amp to false.
+func TestOnRoutePeerRelayAmpFlag(t *testing.T) {
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+
+	const targetHopDelay = 25 * time.Millisecond
+	prNode := startTestNode(t, testHostKey(t), "tok-amp", func(c net.Conn) {
+		_ = mgr.Serve(&slowConn{Conn: c, d: targetHopDelay})
+	})
+	off := link.RelayOffer{
+		Name:          "amp-fra-1",
+		VNI:           302,
+		Token:         "bind-tok-amp",
+		TargetHostKey: prNode.HostKeyLine,
+		PunchToken:    "tok-amp",
+		Amp:           true,
+		Candidates:    []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.Port}},
+	}
+	tr := newPRTransport(link.RelayResp{OK: true, Relays: []link.RelayOffer{off}}, 0)
+
+	routes := make(chan link.Route, 8)
+	r := newPeerRelayRunner(t, Config{
+		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
+		DisableUpgrade: true,
+		OnRoute:        func(rt link.Route) { routes <- rt },
+	}, tr)
+	r.cfg.startRelayFn = func(context.Context, chan<- *winner) {}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	w, err := r.race(ctx, peer{})
+	if err != nil {
+		t.Fatalf("race: %v", err)
+	}
+	if !w.amp {
+		t.Fatalf("winner.amp = false, want true")
+	}
+
+	select {
+	case rt := <-routes:
+		if rt.Kind != "peer-relay" || !rt.Amp {
+			t.Fatalf("initial OnRoute = %+v, want Kind=peer-relay Amp=true", rt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnRoute never reported initial amp peer-relay winner")
+	}
+
+	conn, err := r.openResume(ctx, w, nil)
+	if err != nil {
+		t.Fatalf("openResume: %v", err)
+	}
+	defer conn.Close()
+
+	select {
+	case rt := <-routes:
+		if rt.Kind != "peer-relay" || !rt.Amp || rt.RTT <= 0 {
+			t.Fatalf("live OnRoute = %+v, want Kind=peer-relay Amp=true RTT>0", rt)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnRoute never reported live RTT for amp peer-relay")
+	}
+
+	// Explicit subsequent reportLiveRTT must preserve Amp=true.
+	r.reportLiveRTT(33 * time.Millisecond)
+	select {
+	case rt := <-routes:
+		if rt.Kind != "peer-relay" || !rt.Amp || rt.RTT != 33*time.Millisecond {
+			t.Fatalf("subsequent reportLiveRTT = %+v, want Kind=peer-relay Amp=true RTT=33ms", rt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("OnRoute never fired for subsequent reportLiveRTT")
+	}
+
+	// Switching to direct resets Amp to false on both reportRoute and live RTT.
+	r.reportRoute(&winner{kind: "direct", rtt: 5 * time.Millisecond})
+	select {
+	case rt := <-routes:
+		if rt.Kind != "direct" || rt.Amp {
+			t.Fatalf("switched OnRoute = %+v, want Kind=direct Amp=false", rt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("OnRoute never fired for direct switch")
+	}
+
+	r.reportLiveRTT(6 * time.Millisecond)
+	select {
+	case rt := <-routes:
+		if rt.Kind != "direct" || rt.Amp || rt.RTT != 6*time.Millisecond {
+			t.Fatalf("post-switch reportLiveRTT = %+v, want Kind=direct Amp=false RTT=6ms", rt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("OnRoute never fired for post-switch reportLiveRTT")
 	}
 	_ = conn.Close()
 }

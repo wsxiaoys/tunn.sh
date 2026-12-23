@@ -72,7 +72,7 @@ class NodePingCard extends StatelessWidget {
       case NodePingPhase.done:
         final best = result!.best;
         if (best != null) {
-          summary = '${best.route} · ${_formatPingMs(best.avgMs)} avg';
+          summary = '${best.displayRoute} · ${_formatPingMs(best.avgMs)} avg';
           summaryColor = palette.accentFor(brightness);
         } else if (_unsupported(result)) {
           summary = 'unsupported (old node)';
@@ -276,7 +276,7 @@ class NodePingRouteRow extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
-                  route,
+                  result?.displayRoute ?? route,
                   style: mono?.copyWith(fontWeight: FontWeight.w600),
                 ),
               ),
