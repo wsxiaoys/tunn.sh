@@ -402,6 +402,7 @@ class RoomController extends ChangeNotifier {
   /// `{"error":...}` notices are ignored so a stream end never puts the room
   /// into [RoomStatus.error] or clears the node list.
   void applyWatchedLine(String line) {
+    if (_disposed) return;
     final parsed = RoomInfo.tryParse(line);
     if (parsed == null) return;
     applyWatchedRoom(parsed);
@@ -411,7 +412,7 @@ class RoomController extends ChangeNotifier {
   /// without writing the local cache. Clears any stale error line and moves
   /// the room to [RoomStatus.ready].
   void applyWatchedRoom(RoomInfo room) {
-    if (_status == RoomStatus.needsSetup) return;
+    if (_disposed || _status == RoomStatus.needsSetup) return;
     _setRawRoom(_decodeAgents(room), isLiveSnapshot: true);
     _liveSnapshotVersion += 1;
     _errorMessage = null;

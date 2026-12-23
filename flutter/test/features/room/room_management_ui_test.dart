@@ -17,6 +17,7 @@ import 'package:tunn_app/features/room/presentation/room_management_controller.d
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/room/presentation/widgets/invite_sheet.dart';
 
+import '../../support/mock_room_management_service.dart';
 import '../../support/room_doubles.dart';
 
 final DateTime _fixedNow = DateTime.utc(2026, 4, 1, 12);
@@ -1128,6 +1129,66 @@ void main() {
         );
         expect(harness.managementController.roomClosed, isTrue);
         expect(closedCallbackCount, 1);
+      },
+    );
+  });
+
+  group('InviteSheet isolated countdown timer', () {
+    testWidgets(
+      'updates countdown locally without rebuilding AddComputerSheet and stops on expiry',
+      (tester) async {
+        var now = DateTime.utc(2026, 4, 1, 12, 0, 0);
+        final invite = ActiveInvite(
+          code: 'inv-1',
+          kind: InviteKind.node,
+          commandOrLink: 'tunn join calm-otter-42',
+          expiresAt: now.add(const Duration(seconds: 2)),
+        );
+        final mgmt = RoomManagementController(
+          service: MockRoomManagementService(
+            roomId: 'calm-otter-42',
+            initialInvite: invite,
+            clock: () => now,
+          ),
+          clock: () => now,
+        );
+        await mgmt.restore();
+        addTearDown(mgmt.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(body: AddComputerSheet(controller: mgmt)),
+          ),
+        );
+        await tester.pump();
+
+        final countdownFinder = find.byKey(
+          const ValueKey('add-computer-countdown'),
+        );
+        expect(
+          find.descendant(of: countdownFinder, matching: find.text('00:02')),
+          findsOneWidget,
+        );
+
+        // Advance 1s: countdown updates to 00:01.
+        now = now.add(const Duration(seconds: 1));
+        await tester.pump(const Duration(seconds: 1));
+        expect(
+          find.descendant(of: countdownFinder, matching: find.text('00:01')),
+          findsOneWidget,
+        );
+
+        // Advance another 1s: reaches 00:00 and cancels its periodic timer cleanly.
+        now = now.add(const Duration(seconds: 1));
+        await tester.pump(const Duration(seconds: 1));
+        expect(
+          find.descendant(of: countdownFinder, matching: find.text('00:00')),
+          findsOneWidget,
+        );
+
+        // Unmount without leaking pending timers.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
       },
     );
   });

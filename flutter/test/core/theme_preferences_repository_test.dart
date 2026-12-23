@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -469,5 +470,42 @@ void main() {
         ]);
       },
     );
+
+    test(
+      'ThemeController.load ignores completion and does not throw after dispose',
+      () async {
+        final completer = Completer<ThemePreferences>();
+        final controller = ThemeController(
+          _CompleterThemePreferencesRepository(completer.future),
+        );
+        var notifications = 0;
+        controller.addListener(() => notifications += 1);
+
+        final loadFuture = controller.load();
+        controller.dispose();
+
+        completer.complete(
+          const ThemePreferences(
+            themeMode: ThemeMode.dark,
+            palette: AppPalette.catppuccin,
+          ),
+        );
+        await loadFuture;
+
+        expect(notifications, 0);
+        expect(controller.themeMode, ThemeMode.system);
+        expect(controller.palette, AppPalette.tunn);
+      },
+    );
   });
+}
+
+class _CompleterThemePreferencesRepository extends ThemePreferencesRepository {
+  _CompleterThemePreferencesRepository(this._loadFuture)
+    : super(MemoryKvStore());
+
+  final Future<ThemePreferences> _loadFuture;
+
+  @override
+  Future<ThemePreferences> load() => _loadFuture;
 }

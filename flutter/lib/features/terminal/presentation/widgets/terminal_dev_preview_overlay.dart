@@ -701,7 +701,6 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
   @override
   Widget build(BuildContext context) {
     final canvas = widget.palette.canvasFor(widget.brightness);
-    final dark = widget.brightness == Brightness.dark;
     final comments = _commentsController.comments;
     final activeDraft = _commentsController.activeDraft;
     final showTray = _commentsController.showTray;
@@ -786,85 +785,38 @@ class _TerminalDevPreviewOverlayState extends State<TerminalDevPreviewOverlay> {
                       ),
                     ),
                   ),
-                if (showTray) ...[
-                  Positioned.fill(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: _commentsController.closeTray,
-                      child: ColoredBox(
-                        color: Colors.black.withValues(
-                          alpha: dark ? 0.36 : 0.16,
-                        ),
-                      ),
-                    ),
+                ...buildTerminalInlineCommentsOverlayLayers(
+                  context: context,
+                  comments: comments,
+                  activeDraft: activeDraft,
+                  showTray: showTray,
+                  sending: _commentsController.sending,
+                  palette: widget.palette,
+                  brightness: widget.brightness,
+                  commentController: _commentsController.commentController,
+                  summaryController: _commentsController.summaryController,
+                  onCloseTray: _commentsController.closeTray,
+                  onRemoveComment: _commentsController.removeComment,
+                  onEditComment: _editComment,
+                  onClearAll: _commentsController.clearAll,
+                  onSendComments: _sendQueuedComments,
+                  onCancelDraft: _commentsController.cancelDraft,
+                  onSaveComment: _commitDraft,
+                  onSendDraftToAgent: () => _commitDraft(sendImmediately: true),
+                  wrapPopoverInSafeArea: true,
+                  keys: const TerminalInlineCommentsOverlayKeys(
+                    trayKey: TerminalDevPreviewOverlay.commentsTrayKey,
+                    summaryFieldKey:
+                        TerminalDevPreviewOverlay.commentsSummaryFieldKey,
+                    traySendButtonKey:
+                        TerminalDevPreviewOverlay.sendCommentsPillKey,
+                    removeKeyFor: TerminalDevPreviewOverlay.commentRemoveKeyFor,
+                    popoverKey:
+                        TerminalDevPreviewOverlay.inlineCommentPopoverKey,
+                    inputKey: TerminalDevPreviewOverlay.inlineCommentInputKey,
+                    submitKey: TerminalDevPreviewOverlay.inlineCommentSubmitKey,
                   ),
-                  Align(
-                    alignment: Alignment.bottomCenter,
-                    child: TerminalInlineCommentsReviewTray(
-                      comments: comments,
-                      palette: widget.palette,
-                      brightness: widget.brightness,
-                      sending: _commentsController.sending,
-                      onCollapse: _commentsController.closeTray,
-                      onRemoveComment: _commentsController.removeComment,
-                      onEditComment: _editComment,
-                      onClearAll: _commentsController.clearAll,
-                      onSendComments: _sendQueuedComments,
-                      summaryController: _commentsController.summaryController,
-                      summaryFieldKey:
-                          TerminalDevPreviewOverlay.commentsSummaryFieldKey,
-                      trayKey: TerminalDevPreviewOverlay.commentsTrayKey,
-                      sendButtonKey:
-                          TerminalDevPreviewOverlay.sendCommentsPillKey,
-                      removeKeyFor:
-                          TerminalDevPreviewOverlay.commentRemoveKeyFor,
-                    ),
-                  ),
-                ],
-                if (activeDraft != null) ...[
-                  Positioned.fill(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: _commentsController.cancelDraft,
-                      child: ColoredBox(
-                        color: Colors.black.withValues(
-                          alpha: dark ? 0.34 : 0.14,
-                        ),
-                      ),
-                    ),
-                  ),
-                  Align(
-                    alignment: Alignment.bottomCenter,
-                    child: SafeArea(
-                      top: false,
-                      child: Padding(
-                        padding: EdgeInsets.fromLTRB(
-                          14,
-                          12,
-                          14,
-                          16 + MediaQuery.viewInsetsOf(context).bottom,
-                        ),
-                        child: TerminalInlineCommentPopover(
-                          draft: activeDraft,
-                          controller: _commentsController.commentController,
-                          palette: widget.palette,
-                          brightness: widget.brightness,
-                          sending: _commentsController.sending,
-                          onCancel: _commentsController.cancelDraft,
-                          onSaveComment: _commitDraft,
-                          onSendToAgent: () =>
-                              _commitDraft(sendImmediately: true),
-                          popoverKey:
-                              TerminalDevPreviewOverlay.inlineCommentPopoverKey,
-                          inputKey:
-                              TerminalDevPreviewOverlay.inlineCommentInputKey,
-                          submitKey:
-                              TerminalDevPreviewOverlay.inlineCommentSubmitKey,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
+                ),
               ],
             ),
           ),
