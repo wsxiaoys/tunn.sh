@@ -34,15 +34,12 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/crypto/ssh"
-
 	"tunn.sh/internal/device"
 	"tunn.sh/internal/device/exitdial"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/exitroute"
 	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
-	"tunn.sh/internal/x/link"
 )
 
 const (
@@ -80,35 +77,31 @@ type Dialer = exitdial.NodeDialer
 
 // Config configures one SOCKS5 proxy.
 type Config struct {
-	Relay           string              // relay ssh host (or host:port): "tunn.sh"
-	User            string              // ssh user for the relay and the nodes' inner sshd ("" => "tunn")
-	Signer          ssh.Signer          // the app's key
-	RelayHostKey    ssh.HostKeyCallback // relay host-key pin; nil accepts any (the app must pin)
-	RelayHostKeyPin string              // canonical relay host-key pin identity for RelayPool keying
-	Nodes           []NodeEntry         // the room's nodes
-	Log             io.Writer           // diagnostics; nil discards
-	Cache           link.CacheStore     // optional peer/ticket cache store; nil falls back to a fresh in-memory store
+	Nodes []NodeEntry // the room's nodes
+	Log   io.Writer   // diagnostics; nil discards
 
-	// Dialer overrides how a node's inner sshd is reached. Nil selects the
-	// production dialer (the in-process `tunn dial` engine); see Dialer.
+	// Dialer reaches a node's inner sshd. Required.
 	Dialer Dialer
 
-	// ExitDial overrides how an exit node QUIC session is established. Nil
-	// selects the production exit dialer (dial.DialExitQUIC + exit.DialSession)
-	// when Signer is non-nil.
+	// ExitDial establishes an exit node QUIC session.
 	ExitDial exit.DialFunc
 
-	// ExitPeerRelayDial optionally overrides how a peer-relay-only exit session
-	// is established for high-RTT background fallback. Nil selects the
-	// production exit dialer's DialExitPeerRelay when ExitDial is nil and
-	// Signer is non-nil.
+	// ExitPeerRelayDial optionally establishes a peer-relay-only exit session
+	// for high-RTT background fallback.
 	ExitPeerRelayDial exit.DialFunc
 
-	// ExitDirectDial optionally overrides how a direct-only exit session is
-	// established for background recovery from peer-relay. Nil selects the
-	// production exit dialer's DialExitDirect when ExitDial is nil and Signer
-	// is non-nil.
+	// ExitDirectDial optionally establishes a direct-only exit session for
+	// background recovery from peer-relay.
 	ExitDirectDial exit.DialFunc
+
+	// OnExitReset is invoked when the exit client resets its session (e.g. on
+	// network change or manual clear) so the caller can clear degraded exit
+	// tracking.
+	OnExitReset func()
+
+	// OnExitPeerRelayDegraded is invoked when an active peer-relay exit path
+	// degrades so the caller can exclude that peer relay on subsequent dials.
+	OnExitPeerRelayDegraded func(node exit.ExitNode, relayName string)
 
 	// NoAuth disables SOCKS5 RFC 1929 and HTTP Proxy-Authorization checks on
 	// the loopback listener. Zero value (false) enforces per-start random
@@ -170,51 +163,15 @@ func Start(cfg Config) (*Server, error) {
 			return nil, err
 		}
 	}
-	var prodDialer *dialer
+	if cfg.Dialer == nil {
+		return nil, errors.New("socks: dialer is required")
+	}
+	// quic-go's buffer-size advisory (which the kernel's rmem_max can force
+	// even on a plain *net.UDPConn) is silenced unless TUNN_DEBUG is true, so
+	// the embedding GUI's stderr stays clean. Same treatment as
+	// internal/device/bridge, whose dial engine this package shares.
+	device.QuietStdLog()
 	d := cfg.Dialer
-	if d == nil {
-		if cfg.Signer == nil {
-			return nil, errors.New("socks: no caller key")
-		}
-		// quic-go's buffer-size advisory (which the kernel's rmem_max can force
-		// even on a plain *net.UDPConn) is silenced unless TUNN_DEBUG is true,
-		// so the embedding GUI's stderr stays clean. Same treatment as
-		// internal/device/bridge, whose dial engine this package shares.
-		device.QuietStdLog()
-		cache := cfg.Cache
-		if cache == nil {
-			cache = device.NewMemStore()
-		}
-		prodDialer = &dialer{
-			relay: cfg.Relay, user: sshUser(cfg.User),
-			signer: cfg.Signer, relayKey: cfg.RelayHostKey, relayKeyPin: cfg.RelayHostKeyPin,
-			log: cfg.Log, cache: cache,
-		}
-		d = prodDialer
-	}
-	exitDial := cfg.ExitDial
-	exitPeerRelayDial := cfg.ExitPeerRelayDial
-	exitDirectDial := cfg.ExitDirectDial
-	if exitDial == nil && cfg.Signer != nil {
-		if prodDialer == nil {
-			cache := cfg.Cache
-			if cache == nil {
-				cache = device.NewMemStore()
-			}
-			prodDialer = &dialer{
-				relay: cfg.Relay, user: sshUser(cfg.User),
-				signer: cfg.Signer, relayKey: cfg.RelayHostKey, relayKeyPin: cfg.RelayHostKeyPin,
-				log: cfg.Log, cache: cache,
-			}
-		}
-		exitDial = prodDialer.DialExit
-		if exitPeerRelayDial == nil {
-			exitPeerRelayDial = prodDialer.DialExitPeerRelay
-		}
-		if exitDirectDial == nil {
-			exitDirectDial = prodDialer.DialExitDirect
-		}
-	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -225,15 +182,12 @@ func Start(cfg Config) (*Server, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	exitClientCfg := exit.ClientConfig{
-		Dial:          exitDial,
-		PeerRelayDial: exitPeerRelayDial,
-		DirectDial:    exitDirectDial,
-		Log:           logw,
-	}
-	if prodDialer != nil {
-		pd := prodDialer
-		exitClientCfg.OnReset = pd.ClearDegraded
-		exitClientCfg.OnPeerRelayDegraded = pd.MarkPeerRelayDegraded
+		Dial:                cfg.ExitDial,
+		PeerRelayDial:       cfg.ExitPeerRelayDial,
+		DirectDial:          cfg.ExitDirectDial,
+		OnReset:             cfg.OnExitReset,
+		OnPeerRelayDegraded: cfg.OnExitPeerRelayDegraded,
+		Log:                 logw,
 	}
 	s := &Server{
 		ln: ln, user: user, pass: pass, noAuth: cfg.NoAuth, dialer: d,
@@ -364,7 +318,7 @@ func (s *Server) SetRewriteHosts(origins []string) {
 // single-label .tunn host, or "" if host is not a .tunn node.
 func rewriteOriginKey(host, port string) string {
 	norm := httprewrite.NormalizeHost(host)
-	if _, ok := tunnNode(norm); !ok {
+	if _, ok := naming.ParseTunnHost(norm); !ok {
 		return ""
 	}
 	if port == "" {
@@ -538,7 +492,7 @@ func (s *Server) handle(c net.Conn) {
 		s.handleHTTP(c, br)
 		return
 	}
-	bc := &bufConn{Conn: c, r: br}
+	bc := &httprewrite.BufConn{Conn: c, R: br}
 	req, err := s.handshake(bc)
 	if err != nil {
 		var se *socksError
@@ -636,7 +590,7 @@ func (s *Server) shouldUseExit(host string) bool {
 // selected, and everything else is dialed directly.
 func (s *Server) open(req request) (io.ReadWriteCloser, error) {
 	if strings.HasSuffix(req.host, naming.TargetSuffix) {
-		name, ok := tunnNode(req.host)
+		name, ok := naming.ParseTunnHost(req.host)
 		if !ok {
 			return nil, &socksError{code: repHostUnreachable, msg: "not a node name: " + req.host}
 		}
@@ -684,30 +638,6 @@ func (s *Server) openNode(name, port string) (io.ReadWriteCloser, error) {
 		code = repConnectionRefused
 	}
 	return nil, &socksError{code: code, msg: err.Error()}
-}
-
-// tunnNode reports whether host addresses a room node, and returns its name.
-// Only a valid single-label "laptop.tunn" form routes: bare ".tunn",
-// multi-label "a.b.tunn", and invalid labels are rejected.
-func tunnNode(host string) (string, bool) {
-	if !strings.HasSuffix(host, naming.TargetSuffix) {
-		return "", false
-	}
-	name := strings.TrimSuffix(host, naming.TargetSuffix)
-	if !naming.ValidName(name) {
-		return "", false
-	}
-	return name, true
-}
-
-// sshUser is the ssh user for both hops: the relay auths by key, and a node's
-// inner sshd authorizes by key too, so the name is a formality with a stable
-// default.
-func sshUser(user string) string {
-	if user != "" {
-		return user
-	}
-	return "tunn"
 }
 
 // randToken is one per-start credential: 16 random bytes, hex.

@@ -7,14 +7,10 @@ import (
 	"strings"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/winconsole"
 )
 
-// ResolveIdentity returns the private key stock ssh would use for host:port, as
-// `ssh -G` reports it: the first IdentityFile in its output that exists on disk,
-// else the first one it names, else "". sshCmd is the ssh command prefix
-// (e.g. ["ssh", "-i", "/key", "-F", "/cfg"]); an empty prefix means plain
-// "ssh". It runs no network I/O: `ssh -G` only prints the resolved config.
-func ResolveIdentity(sshCmd []string, host, port string) string {
+func resolveCmd(sshCmd []string, host, port string) *exec.Cmd {
 	prog := "ssh"
 	var args []string
 	if len(sshCmd) > 0 {
@@ -27,7 +23,17 @@ func ResolveIdentity(sshCmd []string, host, port string) string {
 	args = append(args, "-G", host)
 	cmd := exec.Command(prog, args...)
 	cmd.Env = env.SubprocessEnv()
-	out, err := cmd.Output()
+	winconsole.HideWindow(cmd)
+	return cmd
+}
+
+// ResolveIdentity returns the private key stock ssh would use for host:port, as
+// `ssh -G` reports it: the first IdentityFile in its output that exists on disk,
+// else the first one it names, else "". sshCmd is the ssh command prefix
+// (e.g. ["ssh", "-i", "/key", "-F", "/cfg"]); an empty prefix means plain
+// "ssh". It runs no network I/O: `ssh -G` only prints the resolved config.
+func ResolveIdentity(sshCmd []string, host, port string) string {
+	out, err := resolveCmd(sshCmd, host, port).Output()
 	if err != nil {
 		return ""
 	}

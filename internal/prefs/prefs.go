@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"tunn.sh/internal/atomicfile"
 	"tunn.sh/internal/httprewrite"
 )
 
@@ -138,27 +139,8 @@ func Save(dataDir string, p Prefs) error {
 		return err
 	}
 	b = append(b, '\n')
-	f, err := os.CreateTemp(dataDir, FileName+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Chmod(tmp, 0o644); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, Path(dataDir)); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("prefs: rename: %w", err)
+	if err := atomicfile.Write(Path(dataDir), FileName+".*.tmp", b, 0o644); err != nil {
+		return fmt.Errorf("prefs: write: %w", err)
 	}
 	return nil
 }

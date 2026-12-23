@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/device/exitdial"
 )
 
 // blockingDialer simulates a black-holed node dial: Dial blocks until its ctx
@@ -209,7 +211,7 @@ func TestNodeDialHandshakeBoundedByDeadline(t *testing.T) {
 
 		errCh := make(chan error, 1)
 		go func() {
-			_, err := dialSSHConn(context.Background(), remote, "laptop.tunn", auth)
+			_, err := exitdial.DialSSHConn(context.Background(), remote, "laptop.tunn", auth, nodeDialTimeout)
 			errCh <- err
 		}()
 
@@ -250,7 +252,7 @@ func TestNodeDialHandshakeBoundedByDeadline(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		errCh := make(chan error, 1)
 		go func() {
-			_, err := dialSSHConn(ctx, remote, "laptop.tunn", auth)
+			_, err := exitdial.DialSSHConn(ctx, remote, "laptop.tunn", auth, nodeDialTimeout)
 			errCh <- err
 		}()
 
@@ -298,7 +300,7 @@ func TestCloseCancelsNodeDial(t *testing.T) {
 
 	bd := newBlockingDialer()
 	hd := &hybridDialer{
-		real:   &dialer{relay: "127.0.0.1:2222", user: "tunn", signer: signer},
+		real:   newTestDialer(signer),
 		wedged: bd,
 	}
 

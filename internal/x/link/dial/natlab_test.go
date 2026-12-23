@@ -7,6 +7,7 @@ package dial
 // the resume engine over an impaired (latency + loss) link.
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -3609,4 +3610,22 @@ func (f *roam443FakeTransport) sever22() {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+}
+
+// syncBuffer is an io.Writer over a bytes.Buffer guarded by a mutex.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }

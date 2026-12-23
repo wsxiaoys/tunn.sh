@@ -14,40 +14,6 @@ import (
 	"tunn.sh/internal/httprewrite"
 )
 
-// bufConn pairs a net.Conn with a bufio.Reader that has already peeked or
-// buffered bytes from it, while preserving CloseWrite so splice() still
-// half-closes TCP connections cleanly.
-type bufConn struct {
-	net.Conn
-	r *bufio.Reader
-}
-
-func (b *bufConn) Read(p []byte) (int, error) { return b.r.Read(p) }
-
-func (b *bufConn) CloseWrite() error {
-	if hc, ok := b.Conn.(interface{ CloseWrite() error }); ok {
-		return hc.CloseWrite()
-	}
-	return b.Conn.Close()
-}
-
-// bufRWC pairs an io.ReadWriteCloser with a bufio.Reader that has already
-// buffered bytes from it, while preserving CloseWrite so splice() still
-// half-closes streams (TCP connections and SSH channels) cleanly.
-type bufRWC struct {
-	io.ReadWriteCloser
-	r *bufio.Reader
-}
-
-func (b *bufRWC) Read(p []byte) (int, error) { return b.r.Read(p) }
-
-func (b *bufRWC) CloseWrite() error {
-	if hc, ok := b.ReadWriteCloser.(interface{ CloseWrite() error }); ok {
-		return hc.CloseWrite()
-	}
-	return b.ReadWriteCloser.Close()
-}
-
 // handleHTTP serves an HTTP proxy connection (both CONNECT tunnels for
 // HTTPS/WSS and plain HTTP forwarding for http:// and ws://) on the same
 // loopback listener as SOCKS5. By default every request must carry valid Basic
@@ -77,7 +43,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 		if hostPort == "" {
 			hostPort = req.Host
 		}
-		host, port := splitHostPortDefault(hostPort, "443")
+		host, port := httprewrite.SplitHostPortDefault(hostPort, "443")
 		if host == "" {
 			_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 			return
@@ -98,7 +64,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 			s.spliceOrRewriteHTTP(c, br, remote, normHost, port)
 			return
 		}
-		httprewrite.Splice(&bufConn{Conn: c, r: br}, nil, remote, 0)
+		httprewrite.Splice(&httprewrite.BufConn{Conn: c, R: br}, nil, remote, 0)
 		return
 	}
 
@@ -107,7 +73,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 	if hostPort == "" {
 		hostPort = req.Host
 	}
-	host, port := splitHostPortDefault(hostPort, "80")
+	host, port := httprewrite.SplitHostPortDefault(hostPort, "80")
 	if host == "" {
 		_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return
@@ -163,7 +129,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 			_ = remote.Close()
 			return
 		}
-		httprewrite.Splice(&bufConn{Conn: c, r: br}, nil, &bufRWC{ReadWriteCloser: remote, r: rbr}, 0)
+		httprewrite.Splice(&httprewrite.BufConn{Conn: c, R: br}, nil, &httprewrite.BufRWC{ReadWriteCloser: remote, R: rbr}, 0)
 		return
 	}
 
@@ -186,22 +152,6 @@ func (s *Server) checkHTTPProxyAuth(header string) bool {
 	}
 	want := s.user + ":" + s.pass
 	return subtle.ConstantTimeCompare(raw, []byte(want)) == 1
-}
-
-func splitHostPortDefault(hostPort, defaultPort string) (string, string) {
-	hostPort = strings.TrimSpace(hostPort)
-	if hostPort == "" {
-		return "", ""
-	}
-	if h, p, err := net.SplitHostPort(hostPort); err == nil {
-		if p == "" {
-			p = defaultPort
-		}
-		return h, p
-	}
-	// Bare host or IPv6 literal without port.
-	host := strings.Trim(hostPort, "[]")
-	return host, defaultPort
 }
 
 // formatBasicProxyAuth builds a Basic Proxy-Authorization header value.

@@ -43,7 +43,7 @@ func applyPacWindows(r Runner, pacURL, statePath string) (ApplyResult, error) {
 			Detail: detail,
 		})
 	}
-	if cur := vals["autoconfigurl"]; cur != "" && cur != pacURL {
+	if cur := vals["autoconfigurl"]; cur != "" && !isSameTunnPAC(cur, pacURL) {
 		confs = append(confs, Conflict{
 			Target: winProxyTarget,
 			Kind:   "pac",
@@ -79,7 +79,7 @@ func restorePacWindows(r Runner, st State, statePath string) (restored, skipped 
 	}
 	vals := parseRegQuery(out)
 
-	if st.PACURL != "" && vals["autoconfigurl"] == st.PACURL {
+	if st.PACURL != "" && isSameTunnPAC(vals["autoconfigurl"], st.PACURL) {
 		if _, err := r.Run("reg", "delete", winInternetSettingsKey, "/v", "AutoConfigURL", "/f"); err != nil {
 			return nil, nil, fmt.Errorf("reg delete AutoConfigURL: %w", err)
 		}

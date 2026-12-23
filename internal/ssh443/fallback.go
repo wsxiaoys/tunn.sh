@@ -39,6 +39,13 @@ func SplitRelay(s string) (host, port string) {
 // otherwise <DataDir>/prefs.json's ssh_443 (when true -> "always"), else
 // "auto".
 func SSH443Mode() string {
+	return SSH443ModeForDir(env.DataDir())
+}
+
+// SSH443ModeForDir returns the fallback policy using dataDir for prefs.json:
+// explicit TUNN_SSH_443 wins, otherwise <dataDir>/prefs.json's ssh_443 (when
+// true -> "always"), else "auto".
+func SSH443ModeForDir(dataDir string) string {
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv(SSH443Env))); v != "" {
 		switch v {
 		case "off", "0", "false", "no", "never":
@@ -49,7 +56,7 @@ func SSH443Mode() string {
 			return "auto"
 		}
 	}
-	if p, _ := prefs.Load(env.DataDir()); p.SSH443 {
+	if p, _ := prefs.Load(dataDir); p.SSH443 {
 		return "always"
 	}
 	return "auto"

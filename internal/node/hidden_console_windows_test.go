@@ -65,10 +65,6 @@ func TestDaemonSubprocessHideWindowConsole(t *testing.T) {
 		assertHiddenConsoleNoWindow(t, newRelayCmd(ctx, cfg, true))
 	})
 
-	t.Run("identityFile ssh -G", func(t *testing.T) {
-		assertHiddenConsoleNoWindow(t, identityCmd([]string{"ssh.exe"}, "tunn.sh", "2222"))
-	})
-
 	t.Run("gpus nvidia-smi", func(t *testing.T) {
 		assertHiddenConsoleNoWindow(t, nvidiaSMICmd())
 	})

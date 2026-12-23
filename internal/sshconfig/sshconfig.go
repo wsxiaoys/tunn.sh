@@ -26,6 +26,7 @@ import (
 	"runtime"
 	"strings"
 
+	"tunn.sh/internal/atomicfile"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/naming"
 )
@@ -578,29 +579,7 @@ func writeAtomic(path string, b []byte) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, "config.*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	return atomicfile.Write(path, "config.*.tmp", b, 0o600)
 }
 
 // Snippet is a self-contained POSIX sh program that installs the managed

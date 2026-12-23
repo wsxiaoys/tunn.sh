@@ -63,9 +63,7 @@ func TestExitRoutingPublicPrivateTunnAndClear(t *testing.T) {
 	exitRemoteIP := netip.MustParseAddr("198.51.100.77")
 
 	s, err := Start(Config{
-		Relay:  "127.0.0.1:2222",
-		User:   "tunn",
-		Signer: signer,
+		Dialer: newTestDialer(signer),
 		Nodes: []NodeEntry{
 			{Name: "laptop", HostKey: fn.hostKeyLine},
 			{Name: "tokyo-vps", HostKey: fn.hostKeyLine},
@@ -221,9 +219,7 @@ func TestExitResetUpdateNodesAndClose(t *testing.T) {
 	var sessions []*fakeExitSession
 
 	s, err := Start(Config{
-		Relay:  "127.0.0.1:2222",
-		User:   "tunn",
-		Signer: signer,
+		Dialer: noopDialer{},
 		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
 		ExitDial: func(_ context.Context, node exit.ExitNode) (exit.DialResult, error) {
 			sess := &fakeExitSession{backend: exitEchoAddr}
@@ -311,9 +307,7 @@ func TestExitFailedSetExitClearsSelectionAndHostKeyRotation(t *testing.T) {
 	var sessions []*fakeExitSession
 
 	s, err := Start(Config{
-		Relay:  "127.0.0.1:2222",
-		User:   "tunn",
-		Signer: signer,
+		Dialer: noopDialer{},
 		Nodes: []NodeEntry{
 			{Name: "tokyo-vps", HostKey: fn1.hostKeyLine},
 			{Name: "broken-vps", HostKey: fn1.hostKeyLine},
@@ -401,9 +395,7 @@ func TestExitOpenFallsBackToDirectOnErrNoExitNode(t *testing.T) {
 	var srv *Server
 	var err error
 	srv, err = Start(Config{
-		Relay:  "127.0.0.1:2222",
-		User:   "tunn",
-		Signer: signer,
+		Dialer: noopDialer{},
 		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
 		ExitDial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
 			return exit.DialResult{
@@ -448,9 +440,7 @@ func TestExitConcurrentSameNodeRetryPreservesHealthySession(t *testing.T) {
 	var healthySess *fakeExitSession
 
 	s, err := Start(Config{
-		Relay:  "127.0.0.1:2222",
-		User:   "tunn",
-		Signer: signer,
+		Dialer: noopDialer{},
 		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
 		ExitDial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
 			n := dialNum.Add(1)
@@ -521,9 +511,7 @@ func TestSetExitRouteParsingAndSplitRouting(t *testing.T) {
 	exitRemoteIP := netip.MustParseAddr("198.51.100.77")
 
 	s, err := Start(Config{
-		Relay:  "127.0.0.1:2222",
-		User:   "tunn",
-		Signer: signer,
+		Dialer: noopDialer{},
 		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
 		ExitDial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
 			exitSess = &fakeExitSession{backend: exitEchoAddr}
@@ -684,4 +672,46 @@ func TestSetExitRouteParsingAndSplitRouting(t *testing.T) {
 	if got := exitSess.dialed(); len(got) != len(wantExit) || got[0] != wantExit[0] || got[1] != wantExit[1] || got[2] != wantExit[2] {
 		t.Fatalf("ModeAll exit targets = %v, want %v", got, wantExit)
 	}
+}
+
+func TestExitCallbacksWired(t *testing.T) {
+	signer := testSigner(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	exitEchoAddr := startEcho(t)
+
+	var resetCalls atomic.Int32
+	var degradedMu sync.Mutex
+	var degradedCalls []string
+
+	s, err := Start(Config{
+		Dialer: noopDialer{},
+		Nodes:  []NodeEntry{{Name: "tokyo-vps", HostKey: fn.hostKeyLine}},
+		ExitDial: func(_ context.Context, _ exit.ExitNode) (exit.DialResult, error) {
+			return exit.DialResult{
+				Session:  &fakeExitSession{backend: exitEchoAddr},
+				PathKind: "direct-wan",
+			}, nil
+		},
+		OnExitReset: func() {
+			resetCalls.Add(1)
+		},
+		OnExitPeerRelayDegraded: func(node exit.ExitNode, relayName string) {
+			degradedMu.Lock()
+			degradedCalls = append(degradedCalls, node.Name+":"+relayName)
+			degradedMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	if _, err := s.SetExit(context.Background(), "tokyo-vps"); err != nil {
+		t.Fatalf("SetExit: %v", err)
+	}
+	s.ResetExit()
+	if got := resetCalls.Load(); got != 1 {
+		t.Fatalf("OnExitReset calls = %d, want 1", got)
+	}
+	_ = degradedCalls
 }

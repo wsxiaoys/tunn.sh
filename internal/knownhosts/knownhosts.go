@@ -14,11 +14,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"golang.org/x/crypto/ssh"
 	xknownhosts "golang.org/x/crypto/ssh/knownhosts"
 
+	"tunn.sh/internal/atomicfile"
 	"tunn.sh/internal/flock"
 	"tunn.sh/internal/naming"
 )
@@ -140,38 +140,8 @@ func Ensure(path, target, port, hostKey string) error {
 }
 
 func writeAtomic(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, "known_hosts.*.tmp")
-	if err != nil {
-		return fmt.Errorf("knownhosts: create temp: %w", err)
+	if err := atomicfile.Write(path, "known_hosts.*.tmp", data, 0o600); err != nil {
+		return fmt.Errorf("knownhosts: write atomic: %w", err)
 	}
-	tmp := f.Name()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("knownhosts: write temp: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("knownhosts: close temp: %w", err)
-	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("knownhosts: chmod temp: %w", err)
-	}
-	// On Windows, concurrent ssh.exe readers open known_hosts without
-	// FILE_SHARE_DELETE, so MoveFileExW can briefly fail with sharing/access
-	// errors; retry briefly before giving up.
-	const renameAttempts = 10
-	var renameErr error
-	for attempt := range renameAttempts {
-		if attempt > 0 {
-			time.Sleep(5 * time.Millisecond)
-		}
-		if renameErr = os.Rename(tmp, path); renameErr == nil {
-			return nil
-		}
-	}
-	_ = os.Remove(tmp)
-	return fmt.Errorf("knownhosts: rename temp: %w", renameErr)
+	return nil
 }

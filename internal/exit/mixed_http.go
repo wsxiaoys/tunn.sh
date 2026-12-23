@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"tunn.sh/internal/naming"
 )
 
 func (s *MixedServer) handleHTTP(conn net.Conn, br *bufio.Reader) {
@@ -85,7 +87,7 @@ func (s *MixedServer) handleHTTPForward(conn net.Conn, br *bufio.Reader, bw *buf
 
 	reqKeepAlive := !req.Close && (req.ProtoAtLeast(1, 1) || strings.EqualFold(req.Header.Get("Connection"), "keep-alive"))
 
-	if _, isTunn := parseTunnHost(host); isTunn {
+	if _, isTunn := naming.ParseTunnHost(host); isTunn {
 		if s.cfg.TunnHTTPHandler != nil {
 			tunnReq := req.WithContext(s.ctx)
 			if tunnReq.Body != nil && tunnReq.Body != http.NoBody {
@@ -375,7 +377,8 @@ var hopByHopHeaders = []string{
 	"Proxy-Authorization",
 	"Proxy-Connection",
 	"Te",
-	"Trailers",
+	"Trailer",
+	"Transfer-Encoding",
 	"Upgrade",
 }
 
