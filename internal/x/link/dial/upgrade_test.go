@@ -1780,6 +1780,61 @@ func TestProbeDowngradePeerRelayUsesUpgradeWindowAfterSignaling(t *testing.T) {
 	}
 }
 
+// TestProbeDowngradePeerRelayCanceledByCancelUpgradeProbe verifies that
+// probeDowngradePeerRelayGuarded registers with beginUpgradeProbe so
+// cancelUpgradeProbe (triggered on redial/roam) cancels it promptly instead of
+// letting it run to the full UpgradeWindow.
+func TestProbeDowngradePeerRelayCanceledByCancelUpgradeProbe(t *testing.T) {
+	t.Parallel()
+	prNode := startTestNode(t, testHostKey(t), "tok-dg-cancel", echoBackend)
+	tr := newPRTransport(link.RelayResp{
+		OK:     true,
+		Relays: []link.RelayOffer{peerRelayOffer("r-dg-cancel", "tok-dg-cancel", prNode)},
+	}, 0)
+	r := newPeerRelayRunner(t, Config{
+		Target:        "x",
+		UpgradeWindow: 5 * time.Second,
+	}, tr)
+	dialStarted := make(chan struct{}, 1)
+	r.dialFn = func(ctx context.Context, _ net.Addr, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
+		select {
+		case dialStarted <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan *winner, 1)
+	go func() {
+		done <- r.probeDowngradePeerRelayGuarded(ctx, 0, 0, false)
+	}()
+
+	select {
+	case <-dialStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("probeDowngradePeerRelayGuarded did not reach dialFn")
+	}
+
+	start := time.Now()
+	r.cancelUpgradeProbe()
+
+	select {
+	case w := <-done:
+		if w != nil {
+			w.close()
+			t.Fatalf("probeDowngradePeerRelayGuarded returned winner %+v after cancelUpgradeProbe, want nil", w)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("probeDowngradePeerRelayGuarded took %s to cancel after cancelUpgradeProbe", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("probeDowngradePeerRelayGuarded did not exit promptly after cancelUpgradeProbe")
+	}
+}
+
 // TestUpgradeLoopPlainDirectRTTGate verifies that the plain direct arm of
 // upgradeLoop passes a live 1-RTT accept gate to SwapTransportIf so a direct
 // candidate that is handshake-fast but REATTACH-slow is rejected on both the

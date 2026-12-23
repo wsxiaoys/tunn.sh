@@ -330,16 +330,6 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 				closeWinner(dw)
 				continue
 			}
-			var (
-				qconn      *quic.Conn
-				lostBefore uint64
-			)
-			if qp, isQP := dw.rw.(*quicPipe); isQP {
-				qconn = qp.activeConn()
-				if qconn != nil {
-					lostBefore = qconn.ConnectionStats().PacketsLost
-				}
-			}
 			swapCtx, swapCancel := context.WithCancel(ctx)
 			var (
 				watchDone chan struct{}
@@ -358,64 +348,36 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 					}
 				}()
 			}
-			sctx, scleanup := r.beginUpgradeProbe(swapCtx)
-			if aborted() {
-				scleanup()
-				swapCancel()
-				if watchDone != nil {
-					<-watchDone
-				}
-				closeWinner(dw)
-				drainCarry()
-				return
-			}
-			var (
-				measuredRTT time.Duration
-				toPublish   *winner
-			)
-			candRTT, swapErr := cl.SwapTransportIf(sctx, newTransportConn(dw.rw), func(reattachRTT time.Duration) bool {
-				if aborted() {
-					return false
-				}
-				liveRTT, haveLive := cl.LastRTT()
-				if !haveLive {
-					liveRTT = curRTT
-				}
-				var packetsLost uint64
-				if qconn != nil {
-					packetsLost = qconn.ConnectionStats().PacketsLost
-				}
-				hasLoss := dw.handshakeLost > 0 || (qconn != nil && packetsLost > lostBefore)
-				if r.onCarryoverAccept != nil {
-					r.onCarryoverAccept(reattachRTT, liveRTT, hasLoss, packetsLost, lostBefore)
-				}
-				if !r.pathCtrl.canCarryoverTo(pathSnapshot{
-					Tier:    tierForKind(dw.kind),
-					Kind:    dw.kind,
-					RTT:     reattachRTT,
-					LossDeg: hasLoss,
-				}, liveRTT) {
-					return false
-				}
-				measuredRTT = reattachRTT
-				return true
-			}, func() {
-				if measuredRTT > 0 {
-					dw.rtt = measuredRTT
-				}
-				toPublish = r.pathCtrl.commitSwap(dw, r.clockNow())
-				r.setActiveDirect(dw)
+			candRTT, swapErr := r.swapCandidate(swapCtx, cl, dw, swapCandidateOpts{
+				checkLoss: true,
+				stale:     aborted,
+				accept: func(reattachRTT time.Duration, loss swapLossInfo) bool {
+					liveRTT, haveLive := cl.LastRTT()
+					if !haveLive {
+						liveRTT = curRTT
+					}
+					if r.onCarryoverAccept != nil {
+						r.onCarryoverAccept(reattachRTT, liveRTT, loss.hasLoss, loss.packetsLost, loss.lostBefore)
+					}
+					return r.pathCtrl.canCarryoverTo(pathSnapshot{
+						Tier:    tierForKind(dw.kind),
+						Kind:    dw.kind,
+						RTT:     reattachRTT,
+						LossDeg: loss.hasLoss,
+					}, liveRTT)
+				},
 			})
-			scleanup()
 			swapCancel()
 			if watchDone != nil {
 				<-watchDone
 			}
 			if swapErr != nil {
-				if errors.Is(swapErr, resume.ErrSwapRejected) {
-					r.dbg("carryover: rejected %s (cand=%s vs current=%s)", dw.kind, candRTT, curRTT)
-				} else {
-					r.dbg("carryover: swap to %s failed: %v", dw.kind, swapErr)
+				if !errors.Is(swapErr, errSwapStale) {
+					if errors.Is(swapErr, resume.ErrSwapRejected) {
+						r.dbg("carryover: rejected %s (cand=%s vs current=%s)", dw.kind, candRTT, curRTT)
+					} else {
+						r.dbg("carryover: swap to %s failed: %v", dw.kind, swapErr)
+					}
 				}
 				if kicked || aborted() {
 					drainCarry()
@@ -424,7 +386,6 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 				continue
 			}
 			r.dbg("resume: upgraded to direct-wan (carryover)")
-			r.emitRoute(toPublish)
 			return
 		}
 	}
@@ -525,7 +486,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 				delay = r.degradeCheckInterval()
 				continue
 			}
-			switch r.handleDirectHealth(ctx, cl) {
+			switch r.handlePathHealth(ctx, cl, pathDirect) {
 			case directHealthKicked:
 				degradeBackoff = 0
 				directPRBackoff = 0
@@ -611,7 +572,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		}
 		if tier == pathPeerRelay {
 			if wokeByDegrade || nextHealthAt.IsZero() || !r.clockNow().Before(nextHealthAt) {
-				switch r.handlePeerRelayHealth(ctx, cl) {
+				switch r.handlePathHealth(ctx, cl, pathPeerRelay) {
 				case directHealthKicked:
 					r.pathCtrl.resetUpgradeBackoff()
 					degradeBackoff = 0
@@ -743,63 +704,29 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 				continue
 			}
 		}
-		var (
-			qconn      *quic.Conn
-			lostBefore uint64
-		)
 		checkLoss := (isDeg && candTier == pathDirect) || candTier == pathPeerRelay || w.handshakeLost > 0
-		if checkLoss {
-			if qp, isQP := w.rw.(*quicPipe); isQP {
-				qconn = qp.activeConn()
-				if qconn != nil {
-					lostBefore = qconn.ConnectionStats().PacketsLost
-				}
-			}
-		}
-		var (
-			measuredRTT time.Duration
-			toPublish   *winner
-		)
 		roamRebind := tier == pathPeerRelay && candTier == pathPeerRelay &&
 			r.pathCtrl.isPeerRelayRoamStale() &&
 			w.relayName != "" && w.relayName == r.pathCtrl.activePeerRelayName()
-		sctx, scleanup := r.beginUpgradeProbe(ctx)
-		if r.pathCtrl.currentRoamEpoch() != roamEpoch {
-			scleanup()
-			_ = w.rw.Close()
+		candRTT, swapErr = r.swapCandidate(ctx, cl, w, swapCandidateOpts{
+			checkLoss: checkLoss,
+			stale:     func() bool { return r.pathCtrl.currentRoamEpoch() != roamEpoch },
+			accept: func(reattachRTT time.Duration, loss swapLossInfo) bool {
+				if roamRebind {
+					return !loss.hasLoss && reattachRTT > 0 && reattachRTT < DirectDegradeHardRTT
+				}
+				return r.pathCtrl.canSwitchTo(pathSnapshot{
+					Tier:    candTier,
+					Kind:    w.kind,
+					RTT:     reattachRTT,
+					LossDeg: loss.hasLoss,
+				}, curRTT, ok, r.minDwell(), r.clockNow())
+			},
+		})
+		if errors.Is(swapErr, errSwapStale) {
 			delay = scheduleNonDirect(r.upgradeCooldown())
 			continue
 		}
-		candRTT, swapErr = cl.SwapTransportIf(sctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
-			if r.pathCtrl.currentRoamEpoch() != roamEpoch {
-				return false
-			}
-			hasLoss := w.handshakeLost > 0 || (checkLoss && qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore)
-			if roamRebind {
-				if hasLoss || reattachRTT <= 0 || reattachRTT >= DirectDegradeHardRTT {
-					return false
-				}
-				measuredRTT = reattachRTT
-				return true
-			}
-			if !r.pathCtrl.canSwitchTo(pathSnapshot{
-				Tier:    candTier,
-				Kind:    w.kind,
-				RTT:     reattachRTT,
-				LossDeg: hasLoss,
-			}, curRTT, ok, r.minDwell(), r.clockNow()) {
-				return false
-			}
-			measuredRTT = reattachRTT
-			return true
-		}, func() {
-			if measuredRTT > 0 {
-				w.rtt = measuredRTT
-			}
-			toPublish = r.pathCtrl.commitSwap(w, r.clockNow())
-			r.setActiveDirect(w)
-		})
-		scleanup()
 		if errors.Is(swapErr, resume.ErrSwapRejected) {
 			if r.pathCtrl.currentRoamEpoch() != roamEpoch {
 				delay = scheduleNonDirect(r.upgradeCooldown())
@@ -825,7 +752,6 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			continue
 		}
 		r.dbg("upgraded %s → %s (cand=%s vs current=%s)", tier, w.kind, w.rtt, curRTT)
-		r.emitRoute(toPublish)
 		if candTier == pathDirect {
 			nextUpgradeAt = time.Time{}
 			nextHealthAt = time.Time{}
@@ -930,78 +856,218 @@ func (r *runner) newProbeRunner() *runner {
 	return pr
 }
 
-// probeUpgradeOpts runs one background upgrade race over a freshly bound
+var errSwapStale = errors.New("dial: swap candidate stale")
+
+type swapLossInfo struct {
+	hasLoss     bool
+	packetsLost uint64
+	lostBefore  uint64
+}
+
+type swapCandidateOpts struct {
+	checkLoss bool
+	stale     func() bool
+	accept    func(reattachRTT time.Duration, loss swapLossInfo) bool
+	commit    func(w *winner) *winner
+}
+
+// swapCandidate owns the shared SwapTransportIf lifecycle across upgrade,
+// carryover, alt-direct, and degrade swaps: optional QUIC PacketsLost snapshot,
+// beginUpgradeProbe registration, post-registration stale check, loss-delta
+// evaluation in accept, commitSwap + setActiveDirect in beforeAttach, and
+// emitRoute on success. It guarantees w is closed on every rejection, error,
+// or stale-preemption path.
+func (r *runner) swapCandidate(ctx context.Context, cl *resume.Client, w *winner, opts swapCandidateOpts) (time.Duration, error) {
+	if w == nil {
+		return 0, errSwapStale
+	}
+	var (
+		qconn      *quic.Conn
+		lostBefore uint64
+	)
+	if opts.checkLoss {
+		if qp, isQP := w.rw.(*quicPipe); isQP {
+			qconn = qp.activeConn()
+			if qconn != nil {
+				lostBefore = qconn.ConnectionStats().PacketsLost
+			}
+		}
+	}
+	sctx, scleanup := r.beginUpgradeProbe(ctx)
+	defer scleanup()
+	if opts.stale != nil && opts.stale() {
+		w.close()
+		return 0, errSwapStale
+	}
+	var (
+		measuredRTT time.Duration
+		toPublish   *winner
+	)
+	candRTT, swapErr := cl.SwapTransportIf(sctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
+		if opts.stale != nil && opts.stale() {
+			return false
+		}
+		var packetsLost uint64
+		if qconn != nil {
+			packetsLost = qconn.ConnectionStats().PacketsLost
+		}
+		loss := swapLossInfo{
+			hasLoss:     w.handshakeLost > 0 || (opts.checkLoss && qconn != nil && packetsLost > lostBefore),
+			packetsLost: packetsLost,
+			lostBefore:  lostBefore,
+		}
+		if opts.accept != nil && !opts.accept(reattachRTT, loss) {
+			return false
+		}
+		measuredRTT = reattachRTT
+		return true
+	}, func() {
+		if measuredRTT > 0 {
+			w.rtt = measuredRTT
+		}
+		if opts.commit != nil {
+			toPublish = opts.commit(w)
+		} else {
+			toPublish = r.pathCtrl.commitSwap(w, r.clockNow())
+		}
+		r.setActiveDirect(w)
+	})
+	if swapErr != nil {
+		return candRTT, swapErr
+	}
+	r.emitRoute(toPublish)
+	return candRTT, nil
+}
+
+type isolatedProbeOpts struct {
+	stillValid                      func() bool
+	logUDPBindErr                   string
+	allowDialFnOnUDPErr             bool
+	skipLearn                       bool
+	allowCachedPeerWithoutTransport bool
+	lastPeerValid                   func(peer) bool
+	filterPeer                      func(peer) bool
+	buildRaceOpts                   func() raceOpts
+	customRun                       func(rctx context.Context, pr *runner) (*winner, error)
+}
+
+// runIsolatedProbe runs one background probe over a freshly bound
 // self-contained *udpBundle without touching r.udpTransport.
 //
 // The probe socket's non-QUIC reader is rooted on the session ctx (not the
 // ephemeral probe pctx) so a winning direct or peer-relay QUIC connection stays
-// alive after probeUpgradeOpts returns. On a QUIC win, the bundle is attached
+// alive after runIsolatedProbe returns. On a QUIC win, the bundle is attached
 // directly to the winning *quicPipe (so SwapTransportIf transferring or
 // rejecting/closing w.rw owns the full bundle lifecycle); on failure or no
 // winner, the bundle is closed immediately.
-func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acceptDirect func(*winner) bool) (*winner, error) {
+func (r *runner) runIsolatedProbe(ctx context.Context, opts isolatedProbeOpts) (*winner, error) {
 	pctx, cleanup := r.beginUpgradeProbe(ctx)
 	defer cleanup()
-	if r.detachAt.Load() != 0 {
+	if r.detachAt.Load() != 0 || (opts.stillValid != nil && !opts.stillValid()) {
 		return nil, context.Canceled
 	}
 	r.raceMu.Lock()
 	defer r.raceMu.Unlock()
-	tier := r.currentTier()
-	if pctx.Err() != nil || r.detachAt.Load() != 0 || tier == pathDirect {
+	if pctx.Err() != nil || r.detachAt.Load() != 0 || (opts.stillValid != nil && !opts.stillValid()) {
 		return nil, context.Canceled
 	}
 
 	pr := r.newProbeRunner()
 	if err := pr.initUDP(r.sessionCtx(ctx), &pr.waiter); err != nil {
-		if !errors.Is(err, errUDPShutdown) {
-			r.dbg("upgrade: probe UDP bind failed (%v)", err)
-		}
-		return nil, err
-	}
-
-	pr.token = newToken()
-	defer pr.clearPendingPunch()
-	lctx, lcancel := context.WithTimeout(pctx, r.upgradeWindow())
-	p, err := pr.learnNoEarly(lctx)
-	lcancel()
-	if pctx.Err() != nil {
-		pr.shutdownUDP()
-		return nil, pctx.Err()
-	}
-	if err != nil {
-		if len(r.lastPeer.cands) == 0 {
-			pr.shutdownUDP()
+		if !opts.allowDialFnOnUDPErr || r.dialFn == nil {
+			if opts.logUDPBindErr != "" && !errors.Is(err, errUDPShutdown) {
+				r.dbg(opts.logUDPBindErr, err)
+			}
 			return nil, err
 		}
-		p = r.lastPeer
-	} else {
-		r.lastPeer = p
 	}
-	if p.hostPub != nil {
-		// Deliberately the cache-free config (not runner.directTLS): the probe
-		// needs a true 1-RTT handshake time in winner.rtt for acceptUpgrade to
-		// compare against the live session's PING/PONG sample, and a 0-RTT dial
-		// returns before that is measurable. The extra RTT costs a background
-		// probe nothing, and the resumed session keeps its 0-RTT fast path.
-		pr.tlsx = pinTLSDirect(p.hostPub, pr.token, pr.directFlags())
+
+	var p peer
+	if !opts.skipLearn {
+		pr.token = newToken()
+		defer pr.clearPendingPunch()
+		lastPeerOK := opts.lastPeerValid
+		if lastPeerOK == nil {
+			lastPeerOK = func(lp peer) bool { return len(lp.cands) > 0 }
+		}
+		if opts.allowCachedPeerWithoutTransport && r.cfg.learnPeer == nil && r.transport == nil {
+			if !lastPeerOK(r.lastPeer) {
+				pr.shutdownUDP()
+				return nil, nil
+			}
+			p = r.lastPeer
+		} else {
+			lctx, lcancel := context.WithTimeout(pctx, r.upgradeWindow())
+			var err error
+			p, err = pr.learnNoEarly(lctx)
+			lcancel()
+			if pctx.Err() != nil {
+				pr.shutdownUDP()
+				return nil, pctx.Err()
+			}
+			if opts.stillValid != nil && !opts.stillValid() {
+				pr.shutdownUDP()
+				return nil, context.Canceled
+			}
+			if err != nil {
+				if !lastPeerOK(r.lastPeer) {
+					pr.shutdownUDP()
+					return nil, err
+				}
+				p = r.lastPeer
+			} else {
+				r.lastPeer = p
+			}
+		}
+		if opts.filterPeer != nil && !opts.filterPeer(p) {
+			pr.shutdownUDP()
+			return nil, nil
+		}
+		if p.hostPub != nil {
+			// Deliberately the cache-free config (not runner.directTLS): the probe
+			// needs a true 1-RTT handshake time in winner.rtt for acceptUpgrade to
+			// compare against the live session's PING/PONG sample, and a 0-RTT dial
+			// returns before that is measurable. The extra RTT costs a background
+			// probe nothing, and the resumed session keeps its 0-RTT fast path.
+			pr.tlsx = pinTLSDirect(p.hostPub, pr.token, pr.directFlags())
+		}
 	}
+
 	rctx, cancel := context.WithTimeout(pctx, r.upgradeWindow())
 	defer cancel()
-	w, _, err := pr.runRace(rctx, p, raceOpts{
-		allowRelay:     false,
-		allowPeerRelay: allowPeerRelay,
-		eagerPeerRelay: tier == pathRelay,
-		acceptDirect:   acceptDirect,
-		skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
-	})
+	var (
+		w   *winner
+		err error
+	)
+	if opts.customRun != nil {
+		w, err = opts.customRun(rctx, pr)
+	} else {
+		w, _, err = pr.runRace(rctx, p, opts.buildRaceOpts())
+	}
 	if err != nil || w == nil {
 		pr.shutdownUDP()
 		return nil, err
 	}
-
 	pr.attachOrCloseBundle(w)
 	return w, nil
+}
+
+// probeUpgradeOpts runs one background upgrade race over a freshly bound
+// self-contained *udpBundle without touching r.udpTransport.
+func (r *runner) probeUpgradeOpts(ctx context.Context, allowPeerRelay bool, acceptDirect func(*winner) bool) (*winner, error) {
+	return r.runIsolatedProbe(ctx, isolatedProbeOpts{
+		stillValid:    func() bool { return r.currentTier() != pathDirect },
+		logUDPBindErr: "upgrade: probe UDP bind failed (%v)",
+		buildRaceOpts: func() raceOpts {
+			return raceOpts{
+				allowRelay:     false,
+				allowPeerRelay: allowPeerRelay,
+				eagerPeerRelay: r.currentTier() == pathRelay,
+				acceptDirect:   acceptDirect,
+				skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
+			}
+		},
+	})
 }
 
 // runnerLogWriter serializes log writes from a probe runner through the parent
@@ -1067,56 +1133,21 @@ func (r *runner) steadyDirectLossRate() float64 {
 }
 
 func (r *runner) probePeerRelayOnly(ctx context.Context) (*winner, error) {
-	pctx, cleanup := r.beginUpgradeProbe(ctx)
-	defer cleanup()
-	if r.detachAt.Load() != 0 {
-		return nil, context.Canceled
-	}
-	r.raceMu.Lock()
-	defer r.raceMu.Unlock()
-	if pctx.Err() != nil || r.detachAt.Load() != 0 || r.currentTier() != pathDirect || r.currentRouteKind() != "direct-wan" {
-		return nil, context.Canceled
-	}
-	pr := r.newProbeRunner()
-	if err := pr.initUDP(r.sessionCtx(ctx), &pr.waiter); err != nil {
-		return nil, err
-	}
-	pr.token = newToken()
-	defer pr.clearPendingPunch()
-	lctx, lcancel := context.WithTimeout(pctx, r.upgradeWindow())
-	p, err := pr.learnNoEarly(lctx)
-	lcancel()
-	if pctx.Err() != nil {
-		pr.shutdownUDP()
-		return nil, pctx.Err()
-	}
-	if err != nil {
-		if r.lastPeer.hostPub == nil {
-			pr.shutdownUDP()
-			return nil, err
-		}
-		p = r.lastPeer
-	} else {
-		r.lastPeer = p
-	}
-	if p.hostPub != nil {
-		pr.tlsx = pinTLSDirect(p.hostPub, pr.token, pr.directFlags())
-	}
-	rctx, cancel := context.WithTimeout(pctx, r.upgradeWindow())
-	defer cancel()
-	w, _, err := pr.runRace(rctx, p, raceOpts{
-		allowRelay:     false,
-		allowPeerRelay: true,
-		eagerPeerRelay: true,
-		peerRelayOnly:  true,
-		skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
+	return r.runIsolatedProbe(ctx, isolatedProbeOpts{
+		stillValid: func() bool {
+			return r.currentTier() == pathDirect && r.currentRouteKind() == "direct-wan"
+		},
+		lastPeerValid: func(p peer) bool { return p.hostPub != nil },
+		buildRaceOpts: func() raceOpts {
+			return raceOpts{
+				allowRelay:     false,
+				allowPeerRelay: true,
+				eagerPeerRelay: true,
+				peerRelayOnly:  true,
+				skipPeerRelays: r.pathCtrl.skippedPeerRelays(r.upgradeCooldown(), r.clockNow()),
+			}
+		},
 	})
-	if err != nil || w == nil {
-		pr.shutdownUDP()
-		return nil, err
-	}
-	pr.attachOrCloseBundle(w)
-	return w, nil
 }
 
 func (r *runner) probeDirectHighRTTPeerRelay(ctx context.Context, cl *resume.Client, liveRTT time.Duration, liveLoss float64) bool {
@@ -1129,62 +1160,33 @@ func (r *runner) probeDirectHighRTTPeerRelay(ctx context.Context, cl *resume.Cli
 		w.close()
 		return false
 	}
-	var (
-		qconn      *quic.Conn
-		lostBefore uint64
-	)
-	if qp, isQP := w.rw.(*quicPipe); isQP {
-		qconn = qp.activeConn()
-		if qconn != nil {
-			lostBefore = qconn.ConnectionStats().PacketsLost
-		}
-	}
-	sctx, scleanup := r.beginUpgradeProbe(ctx)
-	defer scleanup()
-	if r.pathCtrl.currentRoamEpoch() != roamEpoch {
-		w.close()
-		return false
-	}
-	var (
-		measuredRTT time.Duration
-		toPublish   *winner
-	)
-	candRTT, swapErr := cl.SwapTransportIf(sctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
-		if r.pathCtrl.currentRoamEpoch() != roamEpoch {
-			return false
-		}
-		curRTT := liveRTT
-		if latest, ok := cl.LastRTT(); ok && latest > 0 {
-			curRTT = latest
-		}
-		curLoss := r.steadyDirectLossRate()
-		hasLoss := w.handshakeLost > 0 || (qconn != nil && qconn.ConnectionStats().PacketsLost > lostBefore)
-		if !r.pathCtrl.canSwitchToWithLoss(pathSnapshot{
-			Tier:    pathPeerRelay,
-			Kind:    w.kind,
-			RTT:     reattachRTT,
-			LossDeg: hasLoss,
-		}, curRTT, true, curLoss, r.minDwell(), r.clockNow()) {
-			return false
-		}
-		measuredRTT = reattachRTT
-		return true
-	}, func() {
-		if measuredRTT > 0 {
-			w.rtt = measuredRTT
-		}
-		toPublish = r.pathCtrl.commitSwap(w, r.clockNow())
-		r.setActiveDirect(w)
+	candRTT, swapErr := r.swapCandidate(ctx, cl, w, swapCandidateOpts{
+		checkLoss: true,
+		stale:     func() bool { return r.pathCtrl.currentRoamEpoch() != roamEpoch },
+		accept: func(reattachRTT time.Duration, loss swapLossInfo) bool {
+			curRTT := liveRTT
+			if latest, ok := cl.LastRTT(); ok && latest > 0 {
+				curRTT = latest
+			}
+			curLoss := r.steadyDirectLossRate()
+			return r.pathCtrl.canSwitchToWithLoss(pathSnapshot{
+				Tier:    pathPeerRelay,
+				Kind:    w.kind,
+				RTT:     reattachRTT,
+				LossDeg: loss.hasLoss,
+			}, curRTT, true, curLoss, r.minDwell(), r.clockNow())
+		},
 	})
 	if swapErr != nil {
-		if errors.Is(swapErr, resume.ErrSwapRejected) {
-			r.dbg("direct high-RTT probe: rejected %s (cand=%s vs current=%s loss=%.2f)", w.kind, candRTT, liveRTT, liveLoss)
-		} else {
-			r.dbg("direct high-RTT probe: swap to %s failed: %v", w.kind, swapErr)
+		if !errors.Is(swapErr, errSwapStale) {
+			if errors.Is(swapErr, resume.ErrSwapRejected) {
+				r.dbg("direct high-RTT probe: rejected %s (cand=%s vs current=%s loss=%.2f)", w.kind, candRTT, liveRTT, liveLoss)
+			} else {
+				r.dbg("direct high-RTT probe: swap to %s failed: %v", w.kind, swapErr)
+			}
 		}
 		return false
 	}
 	r.dbg("switched direct-wan → %s (cand=%s vs current=%s loss=%.2f)", w.kind, w.rtt, liveRTT, liveLoss)
-	r.emitRoute(toPublish)
 	return true
 }
