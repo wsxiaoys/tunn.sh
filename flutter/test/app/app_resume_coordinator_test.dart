@@ -424,6 +424,229 @@ void main() {
         expect(session.isConnected, isTrue);
       },
     );
+
+    test(
+      'serializes Phase 1 resetRelay and coalesces multiple concurrent triggers into one trailing run',
+      () async {
+        final roomController = RoomController(
+          InMemoryRoomRepository(paired: true),
+          FakeRoomClient(
+            info: const RoomInfo(room: 'r1', self: 'ios', nodes: []),
+          ),
+        );
+        addTearDown(roomController.dispose);
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.noNetwork(),
+        );
+        addTearDown(workspace.dispose);
+        final connectivity = _FakeConnectivity();
+        addTearDown(connectivity.close);
+
+        final gates = <Completer<void>>[];
+        var activeResets = 0;
+        var maxConcurrentResets = 0;
+        var phase2Calls = 0;
+        var phase2SawActiveReset = false;
+
+        final coordinator = AppResumeCoordinator(
+          roomController: roomController,
+          workspaceController: workspace,
+          resetRelay: () {
+            activeResets += 1;
+            if (activeResets > maxConcurrentResets) {
+              maxConcurrentResets = activeResets;
+            }
+            final gate = Completer<void>();
+            gates.add(gate);
+            return gate.future.whenComplete(() {
+              activeResets -= 1;
+            });
+          },
+          connectivity: connectivity,
+          initialState: AppLifecycleState.resumed,
+        );
+        addTearDown(coordinator.dispose);
+        coordinator.attachShell(
+          onBackground: () {},
+          onResumedAfterReset: () {},
+          onForegroundNetworkReset: () {
+            phase2Calls += 1;
+            if (activeResets > 0) {
+              phase2SawActiveReset = true;
+            }
+          },
+          onSocksEndpointChanged: (_) {},
+        );
+
+        // Emit three foreground network changes while #1 is still in flight.
+        connectivity.emitChange();
+        await Future<void>.delayed(Duration.zero);
+        connectivity.emitChange();
+        connectivity.emitChange();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(gates, hasLength(1));
+        expect(maxConcurrentResets, 1);
+        expect(phase2Calls, 0);
+
+        // Complete #1 -> stale Phase 2 is skipped and exactly one coalesced
+        // trailing reset (#2) starts.
+        gates[0].complete();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(gates, hasLength(2));
+        expect(maxConcurrentResets, 1);
+        expect(phase2Calls, 0);
+
+        // Complete #2 -> Phase 2 runs once with no active reset.
+        gates[1].complete();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(gates, hasLength(2));
+        expect(maxConcurrentResets, 1);
+        expect(phase2Calls, 1);
+        expect(phase2SawActiveReset, isFalse);
+      },
+    );
+
+    test(
+      'serializes background resume behind an in-flight foreground roam resetRelay',
+      () async {
+        final roomController = RoomController(
+          InMemoryRoomRepository(paired: true),
+          FakeRoomClient(
+            info: const RoomInfo(room: 'r1', self: 'ios', nodes: []),
+          ),
+        );
+        addTearDown(roomController.dispose);
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.noNetwork(),
+        );
+        addTearDown(workspace.dispose);
+        final connectivity = _FakeConnectivity();
+        addTearDown(connectivity.close);
+
+        final gates = <Completer<void>>[];
+        var foregroundPhase2 = 0;
+        var backgroundResumePhase2 = 0;
+
+        final coordinator = AppResumeCoordinator(
+          roomController: roomController,
+          workspaceController: workspace,
+          resetRelay: () {
+            final gate = Completer<void>();
+            gates.add(gate);
+            return gate.future;
+          },
+          connectivity: connectivity,
+          initialState: AppLifecycleState.resumed,
+        );
+        addTearDown(coordinator.dispose);
+        coordinator.attachShell(
+          onBackground: () {},
+          onResumedAfterReset: () => backgroundResumePhase2 += 1,
+          onForegroundNetworkReset: () => foregroundPhase2 += 1,
+          onSocksEndpointChanged: (_) {},
+        );
+
+        // Start foreground roam #1.
+        connectivity.emitChange();
+        await Future<void>.delayed(Duration.zero);
+        expect(gates, hasLength(1));
+
+        // Background then resume while #1 is still in flight.
+        coordinator.handleLifecycleState(AppLifecycleState.paused);
+        coordinator.handleLifecycleState(AppLifecycleState.resumed);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(gates, hasLength(1));
+        expect(coordinator.isForeground, isFalse);
+
+        // Finishing #1 starts #2 for the queued background resume.
+        gates[0].complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(gates, hasLength(2));
+        expect(coordinator.isForeground, isFalse);
+        expect(foregroundPhase2, 0);
+        expect(backgroundResumePhase2, 0);
+
+        // Finishing #2 completes background resume Phase 2.
+        gates[1].complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(coordinator.isForeground, isTrue);
+        expect(foregroundPhase2, 0);
+        expect(backgroundResumePhase2, 1);
+      },
+    );
+
+    test(
+      'does not wedge single-flight loop if resetRelay or Phase 2 callback throws',
+      () async {
+        final roomController = RoomController(
+          InMemoryRoomRepository(paired: true),
+          FakeRoomClient(
+            info: const RoomInfo(room: 'r1', self: 'ios', nodes: []),
+          ),
+        );
+        addTearDown(roomController.dispose);
+        final workspace = TerminalWorkspaceController(
+          FakeTerminalRepository.noNetwork(),
+        );
+        addTearDown(workspace.dispose);
+        final connectivity = _FakeConnectivity();
+        addTearDown(connectivity.close);
+
+        var resetAttempts = 0;
+        var shouldThrowInCallback = true;
+        var phase2Successes = 0;
+
+        final uncaught = <Object>[];
+        late final AppResumeCoordinator coordinator;
+        await runZonedGuarded(
+          () async {
+            coordinator = AppResumeCoordinator(
+              roomController: roomController,
+              workspaceController: workspace,
+              resetRelay: () async {
+                resetAttempts += 1;
+                if (resetAttempts == 1) {
+                  throw StateError('transient relay reset failure');
+                }
+              },
+              connectivity: connectivity,
+              initialState: AppLifecycleState.resumed,
+            );
+            addTearDown(coordinator.dispose);
+            coordinator.attachShell(
+              onBackground: () {},
+              onResumedAfterReset: () {},
+              onForegroundNetworkReset: () {
+                if (shouldThrowInCallback) {
+                  shouldThrowInCallback = false;
+                  throw StateError('simulated phase2 callback error');
+                }
+                phase2Successes += 1;
+              },
+              onSocksEndpointChanged: (_) {},
+            );
+
+            // First trigger: resetRelay throws (caught by _runSafely) and Phase 2
+            // callback throws (caught by zone, finally must still clear in-flight).
+            connectivity.emitChange();
+            await Future<void>.delayed(Duration.zero);
+          },
+          (error, _) => uncaught.add(error),
+        );
+        expect(resetAttempts, 1);
+        expect(uncaught, hasLength(1));
+
+        // Second trigger must still run end-to-end (coordinator is not wedged).
+        connectivity.emitChange();
+        await Future<void>.delayed(Duration.zero);
+        expect(resetAttempts, 2);
+        expect(phase2Successes, 1);
+      },
+    );
   });
 }
 
