@@ -766,6 +766,12 @@ void main() {
           find.byKey(const ValueKey('add-computer-minimize')),
           findsNothing,
         );
+        expect(find.text('Cancel'), findsOneWidget);
+        expect(find.text('Cancel invite'), findsNothing);
+        // Tapping the overlay barrier does not dismiss the sheet.
+        await tester.tapAt(const Offset(10, 10));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddComputerSheet), findsOneWidget);
         Navigator.of(tester.element(find.byType(AddComputerSheet))).pop();
         await _pumpAnimation(tester);
         harness.inviteCreateError = null;
@@ -855,6 +861,12 @@ void main() {
           find.byKey(const ValueKey('add-device-minimize')),
           findsNothing,
         );
+        expect(find.text('Cancel'), findsOneWidget);
+        expect(find.text('Cancel invite'), findsNothing);
+        // Tapping the overlay barrier does not dismiss the sheet.
+        await tester.tapAt(const Offset(10, 10));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsOneWidget);
         Navigator.of(tester.element(find.byType(AddDeviceSheet))).pop();
         await _pumpAnimation(tester);
         harness.inviteCreateError = null;

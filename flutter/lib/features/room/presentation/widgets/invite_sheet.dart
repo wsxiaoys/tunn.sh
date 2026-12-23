@@ -19,7 +19,9 @@ Future<void> showAddComputerSheet(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    showDragHandle: true,
+    isDismissible: false,
+    enableDrag: false,
+    showDragHandle: false,
     builder: (context) =>
         AddComputerSheet(controller: controller, onShare: onShare),
   );
@@ -36,7 +38,9 @@ Future<void> showAddDeviceSheet(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    showDragHandle: true,
+    isDismissible: false,
+    enableDrag: false,
+    showDragHandle: false,
     builder: (context) =>
         AddDeviceSheet(controller: controller, onShare: onShare),
   );
@@ -220,7 +224,7 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
         return SingleChildScrollView(
           padding: EdgeInsets.fromLTRB(
             TunnSpace.lg,
-            TunnSpace.xs,
+            TunnSpace.lg,
             TunnSpace.lg,
             TunnSpace.xl + bottomInset,
           ),
@@ -340,7 +344,7 @@ class _AddComputerSheetState extends State<AddComputerSheet> {
           onPressed: widget.controller.busy
               ? null
               : () => unawaited(_cancelInvite()),
-          child: const Text('Cancel invite'),
+          child: const Text('Cancel'),
         ),
       ],
     );
@@ -529,7 +533,7 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
         return SingleChildScrollView(
           padding: EdgeInsets.fromLTRB(
             TunnSpace.lg,
-            TunnSpace.xs,
+            TunnSpace.lg,
             TunnSpace.lg,
             TunnSpace.xl + bottomInset,
           ),
@@ -716,7 +720,7 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
           onPressed: widget.controller.busy
               ? null
               : () => unawaited(_cancelInvite()),
-          child: const Text('Cancel invite'),
+          child: const Text('Cancel'),
         ),
       ],
     );
@@ -781,6 +785,14 @@ class _AddDeviceSheetState extends State<AddDeviceSheet> {
               : () => unawaited(_addSshKey()),
           icon: const Icon(Icons.add_rounded, size: 18),
           label: const Text('Add device'),
+        ),
+        const SizedBox(height: TunnSpace.sm),
+        TextButton(
+          key: const ValueKey('add-device-ssh-cancel'),
+          onPressed: widget.controller.busy
+              ? null
+              : () => unawaited(_cancelInvite()),
+          child: const Text('Cancel'),
         ),
       ],
     );
