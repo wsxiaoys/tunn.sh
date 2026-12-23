@@ -23,8 +23,8 @@ func TestExitDegradeTracker(t *testing.T) {
 		if ev.evaluated || ev.suspect || ev.trigger {
 			t.Fatalf("idle window = %+v, want not evaluated", ev)
 		}
-		if tr.baselineRTT != 30*time.Millisecond || tr.suspectWindows != 0 {
-			t.Fatalf("idle mutated tracker: baseline=%v suspectWindows=%d", tr.baselineRTT, tr.suspectWindows)
+		if tr.tr.BaselineRTT() != 30*time.Millisecond || tr.tr.SuspectWindows() != 0 {
+			t.Fatalf("idle mutated tracker: baseline=%v suspectWindows=%d", tr.tr.BaselineRTT(), tr.tr.SuspectWindows())
 		}
 
 		// Low traffic: 4 packets sent with 100% loss (< 8 minPackets) -> skipped,
@@ -48,8 +48,8 @@ func TestExitDegradeTracker(t *testing.T) {
 		if !ev.evaluated || !ev.suspect || ev.trigger {
 			t.Fatalf("accumulated 1st suspect window = %+v, want evaluated=true suspect=true trigger=false", ev)
 		}
-		if tr.suspectWindows != 1 {
-			t.Fatalf("suspectWindows = %d, want 1", tr.suspectWindows)
+		if tr.tr.SuspectWindows() != 1 {
+			t.Fatalf("suspectWindows = %d, want 1", tr.tr.SuspectWindows())
 		}
 
 		// Idle tick while suspectWindows==1 must NOT reset or trigger.
@@ -61,8 +61,8 @@ func TestExitDegradeTracker(t *testing.T) {
 		if ev.evaluated || ev.trigger {
 			t.Fatalf("idle after suspect = %+v, want skipped", ev)
 		}
-		if tr.suspectWindows != 1 {
-			t.Fatalf("idle tick reset suspectWindows to %d, want 1", tr.suspectWindows)
+		if tr.tr.SuspectWindows() != 1 {
+			t.Fatalf("idle tick reset suspectWindows to %d, want 1", tr.tr.SuspectWindows())
 		}
 	})
 
@@ -80,8 +80,8 @@ func TestExitDegradeTracker(t *testing.T) {
 		if !ev.evaluated || ev.suspect || ev.trigger {
 			t.Fatalf("healthy window = %+v, want healthy", ev)
 		}
-		if tr.baselineRTT != 40*time.Millisecond {
-			t.Fatalf("baselineRTT = %v, want 40ms", tr.baselineRTT)
+		if tr.tr.BaselineRTT() != 40*time.Millisecond {
+			t.Fatalf("baselineRTT = %v, want 40ms", tr.tr.BaselineRTT())
 		}
 
 		// 1st suspect window (severe loss 40%): suspect=true, trigger=false.
@@ -104,8 +104,8 @@ func TestExitDegradeTracker(t *testing.T) {
 		if ev.suspect || ev.trigger {
 			t.Fatalf("recovery window = %+v, want healthy", ev)
 		}
-		if tr.suspectWindows != 0 || tr.baselineRTT != 25*time.Millisecond {
-			t.Fatalf("after recovery: suspectWindows=%d baselineRTT=%v, want 0 and 25ms", tr.suspectWindows, tr.baselineRTT)
+		if tr.tr.SuspectWindows() != 0 || tr.tr.BaselineRTT() != 25*time.Millisecond {
+			t.Fatalf("after recovery: suspectWindows=%d baselineRTT=%v, want 0 and 25ms", tr.tr.SuspectWindows(), tr.tr.BaselineRTT())
 		}
 	})
 
@@ -232,8 +232,10 @@ func TestExitDegradeTracker(t *testing.T) {
 		if ev.evaluated || ev.suspect {
 			t.Fatalf("backwards PacketsSent = %+v, want skipped", ev)
 		}
-		if tr.prevSent != 20 || tr.prevLost != 10 {
-			t.Fatalf("re-anchored counters = (%d, %d), want (20, 10)", tr.prevSent, tr.prevLost)
+		// Sub-threshold advance from re-anchored 20 -> skipped.
+		ev = tr.observe(quic.ConnectionStats{PacketsSent: 24, PacketsLost: 10, SmoothedRTT: 50 * time.Millisecond})
+		if ev.evaluated || ev.suspect {
+			t.Fatalf("below minPackets after re-anchor = %+v, want skipped", ev)
 		}
 
 		// PacketsLost goes backwards while PacketsSent advances -> deltaLost clamped to 0.

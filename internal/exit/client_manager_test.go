@@ -2126,8 +2126,8 @@ func TestSessionStatsTrackerSilentBlackholeNoFalsePositive(t *testing.T) {
 		if lossIdle != 0 || degIdle {
 			t.Fatalf("idle tick after ACKs arrived: loss=%v deg=%v, want 0/false", lossIdle, degIdle)
 		}
-		if tr.silentWindows != 0 || tr.silentConfirmed {
-			t.Fatalf("silent state not cleared on inbound progress: silentWindows=%d confirmed=%v", tr.silentWindows, tr.silentConfirmed)
+		if tr.tr.SilentWindows() != 0 || tr.tr.SilentConfirmed() {
+			t.Fatalf("silent state not cleared on inbound progress: silentWindows=%d confirmed=%v", tr.tr.SilentWindows(), tr.tr.SilentConfirmed())
 		}
 
 		// Two consecutive genuinely silent windows DO confirm loss=1.0 and trigger degrade.

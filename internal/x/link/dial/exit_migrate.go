@@ -393,7 +393,7 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 							cfg.OnPortHopped(res.probeRTT, res.prevRTT)
 						}
 					} else {
-						tracker.suspectWindows = 0
+						tracker.resetSuspect()
 						if portHops >= portHopMaxHops || e.retiredCount() >= maxRetiredUDP {
 							if exhaustPortHop(res.prevRTT, res.lossRate) {
 								return
@@ -490,7 +490,7 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 					continue
 				}
 				if e.retiredCount() >= maxRetiredUDP {
-					tracker.suspectWindows = 0
+					tracker.resetSuspect()
 					if exhaustPortHop(eval.curRTT, eval.lossRate) {
 						return
 					}
@@ -500,7 +500,7 @@ func (e *ExitConn) StartAutoMigrate(ctx context.Context, cfg ExitMigrateConfig) 
 					continue
 				}
 				if portHops >= portHopMaxHops {
-					tracker.suspectWindows = 0
+					tracker.resetSuspect()
 					if exhaustPortHop(eval.curRTT, eval.lossRate) {
 						return
 					}
