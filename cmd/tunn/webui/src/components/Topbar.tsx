@@ -52,6 +52,15 @@ export function Topbar({
         ? "Offline"
         : "Connecting";
 
+  const nextTheme: ThemePref =
+    themePref === "system" ? "light" : themePref === "light" ? "dark" : "system";
+  const themeLabel =
+    themePref === "system"
+      ? "Theme: System (switch to Light)"
+      : themePref === "light"
+        ? "Theme: Light (switch to Dark)"
+        : "Theme: Dark (switch to System)";
+
   return (
     <header className="topbar">
       <div className="topbar-inner">
@@ -152,6 +161,60 @@ export function Topbar({
               DARK
             </button>
           </div>
+          <button
+            id="theme-cycle"
+            className="btn btn-topbar theme-cycle-btn"
+            type="button"
+            title={themeLabel}
+            aria-label={themeLabel}
+            onClick={() => onChangeTheme(nextTheme)}
+          >
+            {themePref === "light" ? (
+              <svg
+                className="icon"
+                viewBox="0 0 16 16"
+                width="13"
+                height="13"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+                aria-hidden="true"
+              >
+                <circle cx="8" cy="8" r="3" />
+                <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35L3.6 12.4" />
+              </svg>
+            ) : themePref === "dark" ? (
+              <svg
+                className="icon"
+                viewBox="0 0 16 16"
+                width="13"
+                height="13"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M13 9.75A5.25 5.25 0 0 1 6.25 3a5.25 5.25 0 1 0 6.75 6.75Z" />
+              </svg>
+            ) : (
+              <svg
+                className="icon"
+                viewBox="0 0 16 16"
+                width="13"
+                height="13"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                aria-hidden="true"
+              >
+                <circle cx="8" cy="8" r="5.25" />
+                <path d="M8 2.75v10.5a5.25 5.25 0 0 0 0-10.5Z" fill="currentColor" />
+              </svg>
+            )}
+          </button>
           <button
             id="refresh-status"
             className="btn btn-topbar"

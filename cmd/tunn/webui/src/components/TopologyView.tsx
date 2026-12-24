@@ -222,11 +222,14 @@ export function TopologyView({
         {inspected && (
           <div className="inspector-bar" id="topo-inspector">
             <div className="inspector-head">
-              <div className="inspector-meta">
+              <div className="inspector-identity">
                 <span className="label">Inspector</span>
                 <strong className="mono" id="inspector-node-name">
                   {inspected.name}
                 </strong>
+              </div>
+
+              <div className="inspector-badges">
                 <StatusLamp
                   variant={
                     inspected.status === "online"

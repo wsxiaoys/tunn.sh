@@ -459,24 +459,33 @@ export function ProxyCard({
           className="rewrite-list"
           hidden={rewriteRows.length === 0}
         >
-          {rewriteRows.map((row) => (
-            <div className="rewrite-row" key={row.origin}>
-              <div className="rewrite-row-info">
+          {rewriteRows.map((row) => {
+            const hasStatusPill =
+              row.lastStatus === 400 ||
+              row.lastStatus === 403 ||
+              row.lastStatus === 421;
+            const hasMeta = hasStatusPill || row.explicit;
+            return (
+              <div className="rewrite-row" key={row.origin}>
                 <span className="rewrite-origin" title={row.origin}>
                   {row.origin}
                 </span>
-                {(row.lastStatus === 400 ||
-                  row.lastStatus === 403 ||
-                  row.lastStatus === 421) && (
-                  <span className="pill pill-warn">HTTP {row.lastStatus}</span>
+                {hasMeta && (
+                  <div className="rewrite-row-tags">
+                    {hasStatusPill && (
+                      <span className="pill pill-warn">
+                        HTTP {row.lastStatus}
+                      </span>
+                    )}
+                    {row.explicit && (
+                      <span className="mode-badge">override</span>
+                    )}
+                  </div>
                 )}
-                {row.explicit && <span className="mode-badge">override</span>}
-              </div>
-              <div className="rewrite-row-actions">
                 {row.explicit && (
                   <button
                     type="button"
-                    className="btn btn-sm"
+                    className="btn btn-sm rewrite-reset-btn"
                     disabled={rewriteBusy}
                     onClick={() =>
                       void onUpdateRewrite({ origin: row.origin, remove: true })
@@ -487,7 +496,7 @@ export function ProxyCard({
                 )}
                 <button
                   type="button"
-                  className="switch switch-sm"
+                  className="switch switch-sm rewrite-switch"
                   role="switch"
                   aria-checked={row.enabled}
                   aria-label={`Rewrite Host for ${row.origin}`}
@@ -507,8 +516,8 @@ export function ProxyCard({
                   </span>
                 </button>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         <form

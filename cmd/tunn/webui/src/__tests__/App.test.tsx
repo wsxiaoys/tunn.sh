@@ -290,6 +290,28 @@ describe("tunn up React control room", () => {
     expect(lightBtn).toHaveAttribute("aria-pressed", "true");
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
     expect(document.documentElement.dataset.theme).toBe("light");
+
+    // Compact mobile theme-cycle button stays in sync and cycles light -> dark -> system -> light
+    const cycleBtn = document.getElementById("theme-cycle") as HTMLButtonElement;
+    expect(cycleBtn).toBeInTheDocument();
+    expect(cycleBtn).toHaveAttribute("aria-label", "Theme: Light (switch to Dark)");
+
+    fireEvent.click(cycleBtn);
+    expect(cycleBtn).toHaveAttribute("aria-label", "Theme: Dark (switch to System)");
+    expect(darkBtn).toHaveAttribute("aria-pressed", "true");
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+
+    fireEvent.click(cycleBtn);
+    expect(cycleBtn).toHaveAttribute("aria-label", "Theme: System (switch to Light)");
+    expect(sysBtn).toHaveAttribute("aria-pressed", "true");
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("system");
+
+    fireEvent.click(cycleBtn);
+    expect(cycleBtn).toHaveAttribute("aria-label", "Theme: Light (switch to Dark)");
+    expect(lightBtn).toHaveAttribute("aria-pressed", "true");
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
+    expect(document.documentElement.dataset.theme).toBe("light");
   });
 
   it("renders status fields, PAC interfaces, and rewrite rows on Device tab", async () => {
