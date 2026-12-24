@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -45,33 +46,38 @@ func (a *App) run(ctx context.Context, args []string) error {
 	cmd := args[0]
 	rest := args[1:]
 
+	var err error
 	switch cmd {
 	case "-h", "--help", "help":
 		a.printUsage(a.stdout)
 		return nil
 	case "init":
-		return a.cmdInit(rest)
+		err = a.cmdInit(rest)
 	case "create":
-		return a.cmdCreate(rest)
+		err = a.cmdCreate(rest)
 	case "update":
-		return a.cmdUpdate(rest)
+		err = a.cmdUpdate(rest)
 	case "list":
-		return a.cmdList(rest)
+		err = a.cmdList(rest)
 	case "show":
-		return a.cmdShow(rest)
+		err = a.cmdShow(rest)
 	case "roles":
-		return a.cmdRoles(rest)
-	case "dispatch":
-		return a.cmdDispatch(ctx, rest)
+		err = a.cmdRoles(rest)
+	case "start":
+		err = a.cmdStart(rest)
 	case "sync":
-		return a.cmdSync(ctx, rest)
+		err = a.cmdSync(ctx, rest)
 	case "check":
-		return a.cmdCheck(rest)
+		err = a.cmdCheck(rest)
 	case "cleanup":
-		return a.cmdCleanup(ctx, rest)
+		err = a.cmdCleanup(ctx, rest)
 	default:
 		return fmt.Errorf("unknown subcommand %q (run 'fct help' for usage)", cmd)
 	}
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	return err
 }
 
 func (a *App) printUsage(w io.Writer) {
@@ -84,15 +90,14 @@ Usage:
   fct list [--project P] [--active] [--json]
   fct show <project> <id>
   fct roles
-  fct dispatch <project> <id> --role <role> [--cmd "..."] [--dry-run]
+  fct start <project> <id> --role <role> [--tab <tab>] [--json]
   fct sync <project> <id> <from-node> <to-node> [--base origin/master] [--dry-run]
   fct check [--stale 30m] [--json]
-  fct cleanup [--node <node>] [--apply]
+  fct cleanup [--node <node>] [--apply] [--prune-missing]
 
 Environment:
-  FCT_HOME          Task orchestration root (default: ~/fct)
-  FCT_PROJECTS      Local projects root (default: ~/projects)
-  FCT_DISPATCH_CMD  Default command template used by 'fct dispatch'
+  FCT_HOME      Task orchestration root (default: ~/fct)
+  FCT_PROJECTS  Local projects root (default: ~/projects)
 `)
 }
 

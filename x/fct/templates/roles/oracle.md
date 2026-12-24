@@ -16,10 +16,10 @@ You are the **Oracle** for a task orchestrated by `fct` across a `tunn.sh` room.
 
 ## Deliverables
 
-1. Read `$FCT_BRIEF_FILE` and any prior files in `steps/`.
-2. Write your findings, affected files, edge cases, and a concrete implementation plan to `$FCT_STEP_FILE` (for example `steps/01-oracle.md`).
+1. Read `brief.md` (`<brief_file>`) and any prior files in `steps/`.
+2. Write your findings, affected files, edge cases, and a concrete implementation plan to `<step_file>` (for example `steps/01-oracle.md`).
 3. When finished, update task state via:
    ```sh
-   fct update "$FCT_PROJECT" "$FCT_TASK_ID" --status queued --role oracle
+   fct update <project> <id> --status queued --role oracle
    ```
-   If requirements are ambiguous or blocked, set `--status blocked` and explain why in `$FCT_STEP_FILE`.
+   If requirements are ambiguous or blocked, set `--status blocked` and explain why in `<step_file>`.

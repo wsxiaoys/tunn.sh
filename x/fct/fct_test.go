@@ -13,11 +13,10 @@ import (
 )
 
 type runCall struct {
-	kind       string // "run", "shell", "pipeline"
+	kind       string // "run", "pipeline"
 	name       string
 	args       []string
 	env        []string
-	cmdStr     string
 	secondName string
 	secondArgs []string
 }
@@ -25,7 +24,6 @@ type runCall struct {
 type fakeRunner struct {
 	calls      []runCall
 	runFn      func(name string, args []string, env []string) (string, string, error)
-	shellFn    func(cmdStr string, env []string) (string, string, error)
 	pipelineFn func(firstName string, firstArgs []string, secondName string, secondArgs []string) error
 }
 
@@ -33,14 +31,6 @@ func (f *fakeRunner) Run(_ context.Context, name string, args []string, env []st
 	f.calls = append(f.calls, runCall{kind: "run", name: name, args: append([]string(nil), args...), env: append([]string(nil), env...)})
 	if f.runFn != nil {
 		return f.runFn(name, args, env)
-	}
-	return "", "", nil
-}
-
-func (f *fakeRunner) RunShell(_ context.Context, cmdStr string, env []string) (string, string, error) {
-	f.calls = append(f.calls, runCall{kind: "shell", cmdStr: cmdStr, env: append([]string(nil), env...)})
-	if f.shellFn != nil {
-		return f.shellFn(cmdStr, env)
 	}
 	return "", "", nil
 }
@@ -105,12 +95,13 @@ func TestInitAndForce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("init failed: %v", err)
 	}
-	if !strings.Contains(out, "6 created, 0 overwritten, 0 skipped") {
+	if !strings.Contains(out, "7 created, 0 overwritten, 0 skipped") {
 		t.Fatalf("unexpected init output: %q", out)
 	}
 
 	// Verify expected files exist.
 	for _, rel := range []string{
+		"SKILL.md",
 		"inbox.md",
 		"roles/oracle.md",
 		"roles/worker.md",
@@ -132,7 +123,7 @@ func TestInitAndForce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second init failed: %v", err)
 	}
-	if !strings.Contains(out, "0 created, 0 overwritten, 6 skipped") {
+	if !strings.Contains(out, "0 created, 0 overwritten, 7 skipped") {
 		t.Fatalf("unexpected second init output: %q", out)
 	}
 	got, _ := os.ReadFile(inboxPath)
@@ -145,7 +136,7 @@ func TestInitAndForce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("init --force failed: %v", err)
 	}
-	if !strings.Contains(out, "0 created, 6 overwritten, 0 skipped") {
+	if !strings.Contains(out, "0 created, 7 overwritten, 0 skipped") {
 		t.Fatalf("unexpected init --force output: %q", out)
 	}
 	got, _ = os.ReadFile(inboxPath)
@@ -265,7 +256,7 @@ func TestValidationErrors(t *testing.T) {
 		{"update", "my-app", "task-1", "--status", "bogus"},
 		{"update", "my-app", "task-1", "--role", "../evil"},
 		{"update", "my-app", "task-1", "--round", "-1"},
-		{"dispatch", "my-app", "task-1", "--role", "nonexistent", "--dry-run"},
+		{"start", "my-app", "task-1", "--role", "nonexistent"},
 		{"sync", "my-app", "task-1", "-bad-node", "box-b", "--dry-run"},
 		{"sync", "my-app", "task-1", "box-a", "box-b", "--base", "origin/master; rm -rf /", "--dry-run"},
 		{"cleanup", "--node", "bad;node"},
@@ -301,89 +292,104 @@ func TestRolesDiscovery(t *testing.T) {
 	}
 }
 
-func TestDispatch(t *testing.T) {
+func TestStart(t *testing.T) {
 	h := newHarness(t)
 	if _, _, err := h.run("init"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := h.run("create", "my-app", "task-1", "--title", "Test dispatch"); err != nil {
+	if _, _, err := h.run("create", "my-app", "task-1", "--title", "Test start"); err != nil {
 		t.Fatal(err)
 	}
 
-	// Dry-run without command prints template and does not mutate state or call runner.
-	out, _, err := h.run("dispatch", "my-app", "task-1", "--role", "oracle", "--dry-run")
+	stepsDir := filepath.Join(h.home, "projects", "my-app", "tasks", "task-1", "steps")
+
+	// Start oracle (key=value output): status=running, round stays 0, zero subprocesses.
+	out, _, err := h.run("start", "my-app", "task-1", "--role", "oracle")
 	if err != nil {
-		t.Fatalf("dispatch --dry-run failed: %v", err)
+		t.Fatalf("start oracle failed: %v", err)
 	}
-	if !strings.Contains(out, "01-oracle.md") || !strings.Contains(out, "my-app-task-1-oracle") || !strings.Contains(out, "FCT_STEP_FILE=") {
-		t.Fatalf("unexpected dry-run output:\n%s", out)
+	for _, want := range []string{
+		"project=my-app",
+		"id=task-1",
+		"branch=task/task-1",
+		"role=oracle",
+		"tab=my-app-task-1-oracle",
+		"round=0",
+		"role_file=" + filepath.Join(h.home, "roles", "oracle.md"),
+		"brief_file=" + filepath.Join(h.home, "projects", "my-app", "tasks", "task-1", "brief.md"),
+		"step_file=" + filepath.Join(stepsDir, "01-oracle.md"),
+		"projects_dir=" + h.env["FCT_PROJECTS"],
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("start oracle output missing %q:\n%s", want, out)
+		}
 	}
 	if len(h.runner.calls) != 0 {
-		t.Fatalf("dry-run should not execute commands, got %d calls", len(h.runner.calls))
-	}
-
-	// Without --cmd or FCT_DISPATCH_CMD and without --dry-run -> helpful error.
-	if _, _, err := h.run("dispatch", "my-app", "task-1", "--role", "oracle"); err == nil {
-		t.Fatalf("expected error when no dispatch command is configured")
-	}
-
-	// Dispatch oracle via --cmd: status=running, round stays 0.
-	if _, _, err := h.run("dispatch", "my-app", "task-1", "--role", "oracle", "--cmd", "echo launching"); err != nil {
-		t.Fatalf("dispatch oracle failed: %v", err)
-	}
-	if len(h.runner.calls) != 1 || h.runner.calls[0].kind != "shell" || h.runner.calls[0].cmdStr != "echo launching" {
-		t.Fatalf("unexpected runner calls: %+v", h.runner.calls)
+		t.Fatalf("fct start must not execute subprocesses, got %d calls", len(h.runner.calls))
 	}
 	st, err := readState(filepath.Join(h.home, "projects", "my-app", "tasks", "task-1", "state.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if st.Status != StatusRunning || st.Role != "oracle" || st.Round != 0 || st.Tab != "my-app-task-1-oracle" {
-		t.Fatalf("unexpected state after oracle dispatch: %+v", st)
+		t.Fatalf("unexpected state after oracle start: %+v", st)
 	}
 
-	// Simulate oracle writing 01-oracle.md, then dispatch worker via FCT_DISPATCH_CMD.
-	stepsDir := filepath.Join(h.home, "projects", "my-app", "tasks", "task-1", "steps")
+	// Simulate oracle writing 01-oracle.md, then start worker with custom --tab and --json.
 	if err := os.WriteFile(filepath.Join(stepsDir, "01-oracle.md"), []byte("plan\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	h.env["FCT_DISPATCH_CMD"] = "run-agent"
-	if _, _, err := h.run("dispatch", "my-app", "task-1", "--role", "worker"); err != nil {
-		t.Fatalf("dispatch worker failed: %v", err)
+	out, _, err = h.run("start", "my-app", "task-1", "--role", "worker", "--tab", "custom-worker-tab", "--json")
+	if err != nil {
+		t.Fatalf("start worker failed: %v", err)
 	}
-	lastCall := h.runner.calls[len(h.runner.calls)-1]
-	if !containsEnv(lastCall.env, "FCT_STEP_FILE="+filepath.Join(stepsDir, "02-worker.md")) {
-		t.Fatalf("worker dispatch missing expected FCT_STEP_FILE in env: %v", lastCall.env)
+	var res startOutput
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("unmarshal start json: %v\n%s", err, out)
+	}
+	if res.Project != "my-app" || res.ID != "task-1" || res.Branch != "task/task-1" ||
+		res.Role != "worker" || res.Tab != "custom-worker-tab" || res.Round != 1 ||
+		res.StepFile != filepath.Join(stepsDir, "02-worker.md") || res.ProjectsDir != h.env["FCT_PROJECTS"] {
+		t.Fatalf("unexpected start worker json: %+v", res)
 	}
 	st, _ = readState(filepath.Join(h.home, "projects", "my-app", "tasks", "task-1", "state.json"))
-	if st.Status != StatusRunning || st.Role != "worker" || st.Round != 1 {
-		t.Fatalf("unexpected state after worker dispatch: %+v", st)
+	if st.Status != StatusRunning || st.Role != "worker" || st.Round != 1 || st.Tab != "custom-worker-tab" {
+		t.Fatalf("unexpected state after worker start: %+v", st)
 	}
 
-	// Simulate 02-worker.md, then dispatch reviewer: status=review, round=2.
+	// Simulate 02-worker.md, then start reviewer: status=running, round stays 1.
 	if err := os.WriteFile(filepath.Join(stepsDir, "02-worker.md"), []byte("impl\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := h.run("dispatch", "my-app", "task-1", "--role", "reviewer"); err != nil {
-		t.Fatalf("dispatch reviewer failed: %v", err)
+	out, _, err = h.run("start", "my-app", "task-1", "--role", "reviewer", "--json")
+	if err != nil {
+		t.Fatalf("start reviewer failed: %v", err)
 	}
-	lastCall = h.runner.calls[len(h.runner.calls)-1]
-	if !containsEnv(lastCall.env, "FCT_STEP_FILE="+filepath.Join(stepsDir, "03-reviewer.md")) {
-		t.Fatalf("reviewer dispatch missing expected FCT_STEP_FILE in env: %v", lastCall.env)
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("unmarshal reviewer start json: %v", err)
+	}
+	if res.StepFile != filepath.Join(stepsDir, "03-reviewer.md") || res.Round != 1 || res.Tab != "my-app-task-1-reviewer" {
+		t.Fatalf("unexpected reviewer start json: %+v", res)
 	}
 	st, _ = readState(filepath.Join(h.home, "projects", "my-app", "tasks", "task-1", "state.json"))
-	if st.Status != StatusReview || st.Role != "reviewer" || st.Round != 2 {
-		t.Fatalf("unexpected state after reviewer dispatch: %+v", st)
+	if st.Status != StatusRunning || st.Role != "reviewer" || st.Round != 1 {
+		t.Fatalf("unexpected state after reviewer start: %+v", st)
 	}
-}
 
-func containsEnv(env []string, want string) bool {
-	for _, kv := range env {
-		if kv == want {
-			return true
-		}
+	// Simulate 03-reviewer.md, then start second worker: round increments to 2.
+	if err := os.WriteFile(filepath.Join(stepsDir, "03-reviewer.md"), []byte("changes requested\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	return false
+	if _, _, err := h.run("start", "my-app", "task-1", "--role", "worker"); err != nil {
+		t.Fatalf("second start worker failed: %v", err)
+	}
+	st, _ = readState(filepath.Join(h.home, "projects", "my-app", "tasks", "task-1", "state.json"))
+	if st.Status != StatusRunning || st.Role != "worker" || st.Round != 2 {
+		t.Fatalf("unexpected state after second worker start: %+v", st)
+	}
+	if len(h.runner.calls) != 0 {
+		t.Fatalf("fct start must never invoke runner, got %d calls", len(h.runner.calls))
+	}
 }
 
 func TestSyncDryRunAndPipeline(t *testing.T) {
@@ -405,7 +411,9 @@ func TestSyncDryRunAndPipeline(t *testing.T) {
 		"ssh box-b.tunn",
 		"bundle create -",
 		"origin/main..task/fix-1",
-		"/tmp/fct-my-app-fix-1.bundle",
+		"mktemp /tmp/fct-bundle.XXXXXX",
+		"worktree add -B",
+		"checkout -B",
 		"trap",
 	} {
 		if !strings.Contains(out, want) {
@@ -525,16 +533,18 @@ func TestCleanupDryRunAndApply(t *testing.T) {
 		}
 	}
 
+	var listCmds []string
 	var removedCmds []string
 	h.runner.runFn = func(name string, args []string, _ []string) (string, string, error) {
 		if name != "ssh" {
 			return "", "", errors.New("unexpected binary: " + name)
 		}
 		if len(args) >= 2 && args[0] == "tunn.sh" && args[1] == "info" {
-			return `{"room":"test-room","self":"agent","nodes":[{"name":"box-a","status":"online"},{"name":"box-b","status":"offline"}]}`, "", nil
+			return `{"room":"test-room","self":"agent","nodes":[{"name":"box-a","status":"online"},{"name":"box-b","status":"offline"},{"name":"box-c","status":"online"}]}`, "", nil
 		}
 		if len(args) == 2 && args[0] == "box-a.tunn" {
 			if strings.Contains(args[1], "for d in") {
+				listCmds = append(listCmds, args[1])
 				return strings.Join([]string{
 					"/home/dev/projects/my-app.worktrees/active-task",
 					"/home/dev/projects/my-app.worktrees/done-task",
@@ -545,13 +555,23 @@ func TestCleanupDryRunAndApply(t *testing.T) {
 			removedCmds = append(removedCmds, args[1])
 			return "", "", nil
 		}
+		if len(args) == 2 && args[0] == "box-c.tunn" && strings.Contains(args[1], "for d in") {
+			listCmds = append(listCmds, args[1])
+			return "", "", nil
+		}
 		return "", "", errors.New("unexpected ssh call: " + strings.Join(args, " "))
 	}
 
-	// Dry-run by default: lists candidates, performs zero removals.
+	// Dry-run by default: lists done/abandoned only (skips active and missing without --prune-missing).
 	out, _, err := h.run("cleanup")
 	if err != nil {
 		t.Fatalf("cleanup dry-run failed: %v", err)
+	}
+	if len(listCmds) != 2 {
+		t.Fatalf("expected 2 list commands (box-a and empty box-c), got %d", len(listCmds))
+	}
+	if !strings.HasPrefix(listCmds[0], "sh -c ") || !strings.Contains(listCmds[0], `if [ -d "$d" ]`) {
+		t.Fatalf("listCmd must use POSIX sh -c with if [ -d \"$d\" ]: %q", listCmds[0])
 	}
 	if len(removedCmds) != 0 {
 		t.Fatalf("dry-run should not remove anything, got: %v", removedCmds)
@@ -559,32 +579,74 @@ func TestCleanupDryRunAndApply(t *testing.T) {
 	if strings.Contains(out, "active-task") {
 		t.Fatalf("cleanup must not touch active-task:\n%s", out)
 	}
+	if strings.Contains(out, "orphan-task") {
+		t.Fatalf("cleanup must not touch orphan-task without --prune-missing:\n%s", out)
+	}
 	for _, want := range []string{
 		"[dry-run] box-a: remove my-app/done-task (done)",
 		"[dry-run] box-a: remove my-app/abandoned-task (abandoned)",
-		"[dry-run] box-a: remove my-app/orphan-task (missing)",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("cleanup dry-run missing %q:\n%s", want, out)
 		}
 	}
 
-	// With --apply: executes SSH removals for the 3 eligible worktrees.
+	// With --apply (no --prune-missing): removes done and abandoned, keeps orphan-task.
 	out, _, err = h.run("cleanup", "--apply")
 	if err != nil {
 		t.Fatalf("cleanup --apply failed: %v", err)
 	}
-	if len(removedCmds) != 3 {
-		t.Fatalf("expected 3 removal commands, got %d: %v", len(removedCmds), removedCmds)
+	if len(removedCmds) != 2 {
+		t.Fatalf("expected 2 removal commands, got %d: %v", len(removedCmds), removedCmds)
+	}
+	if !strings.Contains(removedCmds[0], "worktree prune") {
+		t.Fatalf("expected worktree prune in rm fallback command: %q", removedCmds[0])
 	}
 	for _, want := range []string{
 		"[removed] box-a: my-app/done-task (done)",
 		"[removed] box-a: my-app/abandoned-task (abandoned)",
-		"[removed] box-a: my-app/orphan-task (missing)",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("cleanup --apply missing %q:\n%s", want, out)
 		}
+	}
+
+	// With --apply --prune-missing: also removes orphan-task (missing).
+	removedCmds = nil
+	out, _, err = h.run("cleanup", "--apply", "--prune-missing")
+	if err != nil {
+		t.Fatalf("cleanup --apply --prune-missing failed: %v", err)
+	}
+	if len(removedCmds) != 3 {
+		t.Fatalf("expected 3 removal commands with --prune-missing, got %d: %v", len(removedCmds), removedCmds)
+	}
+	if !strings.Contains(out, "[removed] box-a: my-app/orphan-task (missing)") {
+		t.Fatalf("cleanup --apply --prune-missing missing orphan-task:\n%s", out)
+	}
+}
+
+func TestSubcommandHelpExitsZero(t *testing.T) {
+	h := newHarness(t)
+	_, stderr, err := h.run("create", "--help")
+	if err != nil {
+		t.Fatalf("create --help returned error %v, want nil", err)
+	}
+	if !strings.Contains(stderr, "Usage of create:") {
+		t.Fatalf("expected usage text on stderr, got: %q", stderr)
+	}
+}
+
+func TestExecRunnerPipelineDownstreamError(t *testing.T) {
+	err := (ExecRunner{}).RunPipeline(
+		context.Background(),
+		"sh", []string{"-c", "while true; do printf '0123456789\\n'; done"},
+		"sh", []string{"-c", "echo downstream-boom >&2; exit 42"},
+	)
+	if err == nil {
+		t.Fatalf("expected pipeline error, got nil")
+	}
+	if !strings.Contains(err.Error(), "downstream-boom") {
+		t.Fatalf("pipeline error dropped downstream root cause: %v", err)
 	}
 }
 

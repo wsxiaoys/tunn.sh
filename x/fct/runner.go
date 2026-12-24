@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,7 +13,6 @@ import (
 // Runner abstracts external command execution for testing without real SSH or shells.
 type Runner interface {
 	Run(ctx context.Context, name string, args []string, env []string) (stdout, stderr string, err error)
-	RunShell(ctx context.Context, cmdStr string, env []string) (stdout, stderr string, err error)
 	RunPipeline(ctx context.Context, firstName string, firstArgs []string, secondName string, secondArgs []string) error
 }
 
@@ -28,10 +28,6 @@ func (ExecRunner) Run(ctx context.Context, name string, args []string, env []str
 	cmd.Stderr = &errBuf
 	err := cmd.Run()
 	return outBuf.String(), errBuf.String(), err
-}
-
-func (ExecRunner) RunShell(ctx context.Context, cmdStr string, env []string) (string, string, error) {
-	return (ExecRunner{}).Run(ctx, "sh", []string{"-c", cmdStr}, env)
 }
 
 func (ExecRunner) RunPipeline(ctx context.Context, firstName string, firstArgs []string, secondName string, secondArgs []string) error {
@@ -68,11 +64,15 @@ func (ExecRunner) RunPipeline(ctx context.Context, firstName string, firstArgs [
 	_ = pr.Close()
 	err1 := <-errCh
 
-	if err1 != nil {
-		return fmt.Errorf("%s failed: %w (stderr: %s)", firstName, err1, bytes.TrimSpace(errBuf1.Bytes()))
-	}
+	var errs []error
 	if err2 != nil {
-		return fmt.Errorf("%s failed: %w (stderr: %s)", secondName, err2, bytes.TrimSpace(errBuf2.Bytes()))
+		errs = append(errs, fmt.Errorf("%s failed: %w (stderr: %s)", secondName, err2, bytes.TrimSpace(errBuf2.Bytes())))
+	}
+	if err1 != nil {
+		errs = append(errs, fmt.Errorf("%s failed: %w (stderr: %s)", firstName, err1, bytes.TrimSpace(errBuf1.Bytes())))
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
 	return nil
 }

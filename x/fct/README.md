@@ -42,9 +42,9 @@
 ### Role Topology (File-Mediated Handoffs)
 
 ```
-  [Manager / Human]
+  [Manager / Tab 0 (SKILL.md)]
          |
-         |  brief.md + `fct dispatch` (rex / hc tab)
+         |  brief.md + `fct start` -> open rex / hc tab
          v
    +-----------+       steps/01-oracle.md       +-----------+
    |  oracle   | -----------------------------> |  worker   |
@@ -71,6 +71,7 @@ Roles never talk directly to one another. Each step reads `brief.md` and prior `
 
 ```
 ~/fct/
+├── SKILL.md
 ├── inbox.md
 ├── roles/
 │   ├── oracle.md
@@ -112,20 +113,18 @@ go build ./x/fct
 
 | Command | Description |
 | --- | --- |
-| `fct init [--force]` | Initialize `FCT_HOME` with default roles, crons, and `inbox.md`. |
+| `fct init [--force]` | Initialize `FCT_HOME` with default `SKILL.md`, `inbox.md`, roles, and crons. |
 | `fct create <project> <id> [--title "..."] [--branch "..."]` | Create a new task directory, `state.json`, `brief.md`, and `steps/`. |
 | `fct update <project> <id> [--status S] [--role R] [--tab T] [--round N] [--title "..."]` | Atomically update `state.json` and `updated_at`. |
 | `fct list [--project P] [--active] [--json]` | List tasks as a table or JSON array (`--active` excludes `done`/`abandoned`). |
 | `fct show <project> <id>` | Print `state.json` and list existing `steps/*.md` files. |
 | `fct roles` | List all roles discovered in `FCT_HOME/roles/*.md`. |
-| `fct dispatch <project> <id> --role <role> [--cmd "..."] [--dry-run]` | Compute next step file & tab, run launch command with `FCT_*` env vars, and update `state.json`. |
+| `fct start <project> <id> --role <role> [--tab <tab>] [--json]` | Pure-state transition: validate role, advance `state.json`, and print resolved step/file paths for the Manager to launch in a tab. |
 | `fct sync <project> <id> <from-node> <to-node> [--base origin/master] [--dry-run]` | Stream an incremental `git bundle` between nodes over SSH via the Agent Node. |
 | `fct check [--stale 30m] [--json]` | Output tasks needing attention (`review`, `blocked`, stale `running`); silent exit `0` when quiet. |
-| `fct cleanup [--node <node>] [--apply]` | Inspect node worktrees via SSH and prune `done`, `abandoned`, or missing tasks (dry-run by default). |
+| `fct cleanup [--node <node>] [--apply] [--prune-missing]` | Inspect node worktrees via SSH and prune `done`/`abandoned` tasks (dry-run by default; `--prune-missing` includes untracked worktrees). |
 
 ### Environment Variables
 
 - `FCT_HOME`: Control directory (default: `~/fct`).
 - `FCT_PROJECTS`: Projects root (default: `~/projects`).
-- `FCT_DISPATCH_CMD`: Default shell command template executed by `fct dispatch` when `--cmd` is omitted.
-- Dispatch environment exported to the launched command: `FCT_PROJECT`, `FCT_TASK_ID`, `FCT_ROLE`, `FCT_ROLE_FILE`, `FCT_BRIEF_FILE`, `FCT_STEP_FILE`, `FCT_TAB`.

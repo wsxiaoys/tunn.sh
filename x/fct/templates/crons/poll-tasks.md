@@ -14,4 +14,4 @@ output=$(fct check --stale 30m)
 ```
 
 - When nothing needs attention, `fct check` prints nothing and exits `0` so the Manager LLM is not woken unnecessarily.
-- When tasks are returned (`review`, `blocked`, or `running` past `--stale`), inspect the latest `steps/*.md` via `fct show <project> <id>`, dispatch the next role (`fct dispatch`), or append an escalation item to `~/fct/inbox.md`.
+- When tasks are returned (`review`, `blocked`, or `running` past `--stale`), inspect the latest `steps/*.md` via `fct show <project> <id>`, follow `~/fct/SKILL.md` to start the next role (`fct start`), or append an escalation item to `~/fct/inbox.md`.

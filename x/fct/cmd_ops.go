@@ -14,19 +14,32 @@ import (
 	"time"
 )
 
-func (a *App) cmdDispatch(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("dispatch", flag.ContinueOnError)
+type startOutput struct {
+	Project     string `json:"project"`
+	ID          string `json:"id"`
+	Branch      string `json:"branch"`
+	Role        string `json:"role"`
+	Tab         string `json:"tab"`
+	Round       int    `json:"round"`
+	RoleFile    string `json:"role_file"`
+	BriefFile   string `json:"brief_file"`
+	StepFile    string `json:"step_file"`
+	ProjectsDir string `json:"projects_dir"`
+}
+
+func (a *App) cmdStart(args []string) error {
+	fs := flag.NewFlagSet("start", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
-	role := fs.String("role", "", "role to dispatch (required)")
-	cmdFlag := fs.String("cmd", "", "launch command to run (overrides FCT_DISPATCH_CMD)")
-	dryRun := fs.Bool("dry-run", false, "print planned dispatch without executing or mutating state")
+	role := fs.String("role", "", "role to start (required)")
+	tabFlag := fs.String("tab", "", "terminal tab name (default: <project>-<id>-<role>)")
+	asJSON := fs.Bool("json", false, "output resolved fields as JSON")
 
 	pos, err := parseFlagsInterleaved(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 2 || *role == "" {
-		return fmt.Errorf("usage: fct dispatch <project> <id> --role <role> [--cmd \"...\"] [--dry-run]")
+		return fmt.Errorf("usage: fct start <project> <id> --role <role> [--tab <tab>] [--json]")
 	}
 
 	project, id := pos[0], pos[1]
@@ -58,63 +71,16 @@ func (a *App) cmdDispatch(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	tab := fmt.Sprintf("%s-%s-%s", project, id, *role)
 
-	env := []string{
-		"FCT_PROJECT=" + project,
-		"FCT_TASK_ID=" + id,
-		"FCT_ROLE=" + *role,
-		"FCT_ROLE_FILE=" + roleMeta.Path,
-		"FCT_BRIEF_FILE=" + cfg.briefFile(project, id),
-		"FCT_STEP_FILE=" + stepFile,
-		"FCT_TAB=" + tab,
+	tab := strings.TrimSpace(*tabFlag)
+	if tab == "" {
+		tab = fmt.Sprintf("%s-%s-%s", project, id, *role)
 	}
 
-	launchCmd := strings.TrimSpace(*cmdFlag)
-	if launchCmd == "" {
-		launchCmd = strings.TrimSpace(a.getenv("FCT_DISPATCH_CMD"))
-	}
-
-	if *dryRun {
-		fmt.Fprintf(a.stdout, "dry-run dispatch %s/%s\n", project, id)
-		fmt.Fprintf(a.stdout, "  role:      %s\n", *role)
-		fmt.Fprintf(a.stdout, "  tab:       %s\n", tab)
-		fmt.Fprintf(a.stdout, "  step_file: %s\n", stepFile)
-		if launchCmd != "" {
-			fmt.Fprintf(a.stdout, "  cmd:       %s\n", launchCmd)
-		} else {
-			fmt.Fprintf(a.stdout, "  cmd:       %s\n", formatDispatchTemplate(env))
-		}
-		fmt.Fprintln(a.stdout, "  env:")
-		for _, kv := range env {
-			fmt.Fprintf(a.stdout, "    %s\n", kv)
-		}
-		return nil
-	}
-
-	if launchCmd == "" {
-		return fmt.Errorf("no dispatch command configured: pass --cmd \"...\", set FCT_DISPATCH_CMD, or use --dry-run")
-	}
-
-	stdout, stderr, err := a.runner.RunShell(ctx, launchCmd, env)
-	if stdout != "" {
-		fmt.Fprint(a.stdout, stdout)
-	}
-	if stderr != "" {
-		fmt.Fprint(a.stderr, stderr)
-	}
-	if err != nil {
-		return fmt.Errorf("dispatch command failed: %w", err)
-	}
-
-	if *role == "reviewer" {
-		st.Status = StatusReview
-	} else {
-		st.Status = StatusRunning
-	}
+	st.Status = StatusRunning
 	st.Role = *role
 	st.Tab = tab
-	if *role == "worker" || *role == "reviewer" {
+	if *role == "worker" {
 		st.Round++
 	}
 	st.UpdatedAt = a.now().UTC().Format(time.RFC3339)
@@ -123,22 +89,36 @@ func (a *App) cmdDispatch(ctx context.Context, args []string) error {
 		return err
 	}
 
-	fmt.Fprintf(a.stdout, "dispatched %s/%s role=%s tab=%s step=%s status=%s round=%d\n",
-		project, id, st.Role, st.Tab, stepFile, st.Status, st.Round)
-	return nil
-}
-
-func formatDispatchTemplate(env []string) string {
-	parts := make([]string, 0, len(env)+1)
-	for _, kv := range env {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		parts = append(parts, k+"="+shellQuote(v))
+	out := startOutput{
+		Project:     project,
+		ID:          id,
+		Branch:      st.Branch,
+		Role:        st.Role,
+		Tab:         st.Tab,
+		Round:       st.Round,
+		RoleFile:    roleMeta.Path,
+		BriefFile:   cfg.briefFile(project, id),
+		StepFile:    stepFile,
+		ProjectsDir: cfg.Projects,
 	}
-	parts = append(parts, "<agent-command>")
-	return strings.Join(parts, " ")
+
+	if *asJSON {
+		enc := json.NewEncoder(a.stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
+	}
+
+	fmt.Fprintf(a.stdout, "project=%s\n", out.Project)
+	fmt.Fprintf(a.stdout, "id=%s\n", out.ID)
+	fmt.Fprintf(a.stdout, "branch=%s\n", out.Branch)
+	fmt.Fprintf(a.stdout, "role=%s\n", out.Role)
+	fmt.Fprintf(a.stdout, "tab=%s\n", out.Tab)
+	fmt.Fprintf(a.stdout, "round=%d\n", out.Round)
+	fmt.Fprintf(a.stdout, "role_file=%s\n", out.RoleFile)
+	fmt.Fprintf(a.stdout, "brief_file=%s\n", out.BriefFile)
+	fmt.Fprintf(a.stdout, "step_file=%s\n", out.StepFile)
+	fmt.Fprintf(a.stdout, "projects_dir=%s\n", out.ProjectsDir)
+	return nil
 }
 
 func (a *App) cmdSync(ctx context.Context, args []string) error {
@@ -186,14 +166,16 @@ func (a *App) cmdSync(ctx context.Context, args []string) error {
 	}
 
 	wtExpr := remoteWorktreeExpr(project, id)
-	bundlePath := fmt.Sprintf("/tmp/fct-%s-%s.bundle", project, id)
+	repoExpr := remoteRepoExpr(project)
 
 	fromHost := fromNode + ".tunn"
 	toHost := toNode + ".tunn"
 
 	fromRemote := fmt.Sprintf("git -C %s bundle create - %s", wtExpr, shellQuote(*base+".."+branch))
-	toRemote := fmt.Sprintf("trap 'rm -f %s' EXIT; cat > %s && git -C %s fetch %s %s && git -C %s checkout -B %s FETCH_HEAD",
-		shellQuote(bundlePath), shellQuote(bundlePath), wtExpr, shellQuote(bundlePath), shellQuote(branch), wtExpr, shellQuote(branch))
+	toRemote := fmt.Sprintf(
+		`b=$(mktemp /tmp/fct-bundle.XXXXXX) && trap 'rm -f "$b"' EXIT && cat > "$b" && git -C %s fetch "$b" %s && if [ ! -d %s ]; then git -C %s worktree add -B %s %s FETCH_HEAD; else git -C %s checkout -B %s FETCH_HEAD; fi`,
+		repoExpr, shellQuote(branch), wtExpr, repoExpr, shellQuote(branch), wtExpr, wtExpr, shellQuote(branch),
+	)
 
 	fromArgs := []string{fromHost, fromRemote}
 	toArgs := []string{toHost, toRemote}
@@ -298,6 +280,7 @@ func (a *App) cmdCleanup(ctx context.Context, args []string) error {
 	fs.SetOutput(a.stderr)
 	nodeFlag := fs.String("node", "", "limit cleanup to a single node")
 	apply := fs.Bool("apply", false, "actually remove eligible worktrees (default is dry-run)")
+	pruneMissing := fs.Bool("prune-missing", false, "also remove worktrees not tracked in FCT_HOME/projects")
 
 	pos, err := parseFlagsInterleaved(fs, args)
 	if err != nil {
@@ -329,7 +312,7 @@ func (a *App) cmdCleanup(ctx context.Context, args []string) error {
 		}
 	}
 
-	listCmd := `for d in "$HOME"/projects/*.worktrees/*; do [ -d "$d" ] && printf '%s\n' "$d"; done`
+	listCmd := `sh -c 'for d in "$HOME"/projects/*.worktrees/*; do if [ -d "$d" ]; then printf "%s\n" "$d"; fi; done'`
 	for _, node := range nodes {
 		host := node + ".tunn"
 		stdout, stderr, err := a.runner.Run(ctx, "ssh", []string{host, listCmd}, nil)
@@ -345,7 +328,7 @@ func (a *App) cmdCleanup(ctx context.Context, args []string) error {
 			if !ok {
 				continue
 			}
-			reason, eligible, err := cleanupEligibility(cfg, project, id)
+			reason, eligible, err := cleanupEligibility(cfg, project, id, *pruneMissing)
 			if err != nil {
 				return err
 			}
@@ -360,7 +343,7 @@ func (a *App) cmdCleanup(ctx context.Context, args []string) error {
 
 			wtExpr := remoteWorktreeExpr(project, id)
 			repoExpr := remoteRepoExpr(project)
-			rmCmd := fmt.Sprintf("git -C %s worktree remove --force %s 2>/dev/null || rm -rf %s", repoExpr, wtExpr, wtExpr)
+			rmCmd := fmt.Sprintf("git -C %s worktree remove --force %s 2>/dev/null || (rm -rf %s && git -C %s worktree prune)", repoExpr, wtExpr, wtExpr, repoExpr)
 			if _, rmStderr, rmErr := a.runner.Run(ctx, "ssh", []string{host, rmCmd}, nil); rmErr != nil {
 				return fmt.Errorf("remove worktree %s/%s on %s: %w (stderr: %s)", project, id, node, rmErr, strings.TrimSpace(rmStderr))
 			}
@@ -370,11 +353,14 @@ func (a *App) cmdCleanup(ctx context.Context, args []string) error {
 	return nil
 }
 
-func cleanupEligibility(cfg Config, project, id string) (reason string, eligible bool, err error) {
+func cleanupEligibility(cfg Config, project, id string, pruneMissing bool) (reason string, eligible bool, err error) {
 	st, err := readState(cfg.stateFile(project, id))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "missing", true, nil
+			if pruneMissing {
+				return "missing", true, nil
+			}
+			return "", false, nil
 		}
 		return "", false, err
 	}
