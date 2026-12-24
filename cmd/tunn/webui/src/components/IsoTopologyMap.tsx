@@ -129,10 +129,14 @@ function IsoBoxZ({
 }
 
 /**
- * Renders one of 5 clean, bold Kitbash architectural station silhouettes seeded
- * from `name`: console, rack, tower, turret, or dock. Uses Kitbash's lit pastel
- * top tint + warm paper left + deep shade right, and a crisp dashed floor ring
- * when selected (never muddying the building's fill).
+ * Renders one of 6 rich Kitbash architectural isometric structures seeded
+ * deterministically from `name`:
+ *   0: sawtooth-hall  — pitched sawtooth roof with lit skylight bays + chimney + bay door
+ *   1: server-hall    — flat plant hall with twin roof cooling fans + louvered vents
+ *   2: silo-tank      — isometric cylindrical tank with rib rings + front level gauge
+ *   3: control-tower  — multi-floor observation tower with horizontal window bands + mast
+ *   4: gantry-press   — twin-pillar portal frame + overhead crossbeam + central press head
+ *   5: comms-bunker   — stepped bunker + angled parabolic dish + beacon mast
  */
 function IsoStation({
   name,
@@ -156,22 +160,22 @@ function IsoStation({
   cy: number;
 }) {
   const h = hashNodeName(name);
-  const variant = h % 5;
+  const variant = h % 6;
   const tint = NODE_TINTS[(h >>> 3) % NODE_TINTS.length];
   const ringRing = [
-    iso(u - 0.82, v - 0.82, 0, cx, cy),
-    iso(u + 0.82, v - 0.82, 0, cx, cy),
-    iso(u + 0.82, v + 0.82, 0, cx, cy),
-    iso(u - 0.82, v + 0.82, 0, cx, cy),
+    iso(u - 0.86, v - 0.86, 0, cx, cy),
+    iso(u + 0.86, v - 0.86, 0, cx, cy),
+    iso(u + 0.86, v + 0.86, 0, cx, cy),
+    iso(u - 0.86, v + 0.86, 0, cx, cy),
   ];
 
-  // Sleeping nodes render as a sleek flat dashed ground pad (like Kitbash idle pads)
+  // Sleeping nodes render as a sleek flat dashed ground pad
   if (isSleeping) {
     const pad = [
-      iso(u - 0.56, v - 0.56, 0, cx, cy),
-      iso(u + 0.56, v - 0.56, 0, cx, cy),
-      iso(u + 0.56, v + 0.56, 0, cx, cy),
-      iso(u - 0.56, v + 0.56, 0, cx, cy),
+      iso(u - 0.58, v - 0.58, 0, cx, cy),
+      iso(u + 0.58, v - 0.58, 0, cx, cy),
+      iso(u + 0.58, v + 0.58, 0, cx, cy),
+      iso(u - 0.58, v + 0.58, 0, cx, cy),
     ];
     return (
       <g data-station-variant="sleeping">
@@ -195,9 +199,8 @@ function IsoStation({
     );
   }
 
-  const plinthH = 0.28;
+  const plinthH = 0.22;
   const plinthStroke = isExit ? "var(--kb-signal)" : "var(--kb-border)";
-
   const plinth = (
     <>
       {isSelected && (
@@ -212,8 +215,8 @@ function IsoStation({
       <IsoBoxZ
         u={u}
         v={v}
-        hw={0.66}
-        hd={0.66}
+        hw={0.68}
+        hd={0.68}
         z0={0}
         h={plinthH}
         topFill="var(--kb-iso-top)"
@@ -228,80 +231,260 @@ function IsoStation({
   );
 
   if (variant === 0) {
-    // 0: Bold workstation console with recessed screen
-    const beacon = iso(u, v, plinthH + 0.84, cx, cy);
-    const scr0 = iso(u - 0.26, v + 0.42, plinthH + 0.64, cx, cy);
-    const scr1 = iso(u + 0.16, v + 0.42, plinthH + 0.64, cx, cy);
-    const scr2 = iso(u + 0.16, v + 0.42, plinthH + 0.22, cx, cy);
-    const scr3 = iso(u - 0.26, v + 0.42, plinthH + 0.22, cx, cy);
+    // 0: Sawtooth Factory Hall (2 pitched sawtooth roof bays + chimney + front roll-up door)
+    const wallH = 0.68;
+    const zTop = plinthH + wallH;
+    const rise = 0.34;
+    const hw = 0.5;
+    const hd = 0.44;
+    // Two sawtooth bays along u
+    const bayEls = [0, 1].map((i) => {
+      const u0 = u - hw + i * hw;
+      const u1 = u0 + hw;
+      // Sloped roof back (from u0,zTop to u1,zTop+rise)
+      const slope = [
+        iso(u0, v - hd, zTop, cx, cy),
+        iso(u1, v - hd, zTop + rise, cx, cy),
+        iso(u1, v + hd, zTop + rise, cx, cy),
+        iso(u0, v + hd, zTop, cx, cy),
+      ];
+      // Lit vertical skylight glazing face at u1
+      const glaze = [
+        iso(u1, v - hd, zTop + rise, cx, cy),
+        iso(u1, v + hd, zTop + rise, cx, cy),
+        iso(u1, v + hd, zTop, cx, cy),
+        iso(u1, v - hd, zTop, cx, cy),
+      ];
+      // Front gable triangle at v + hd
+      const gable = [
+        iso(u0, v + hd, zTop, cx, cy),
+        iso(u1, v + hd, zTop + rise, cx, cy),
+        iso(u1, v + hd, zTop, cx, cy),
+      ];
+      return (
+        <g key={i}>
+          <polygon points={pts(slope)} fill="var(--kb-iso-top)" stroke="var(--kb-border)" strokeWidth="1.2" strokeLinejoin="round" />
+          <polygon points={pts(glaze)} fill={tint} stroke="var(--kb-border)" strokeWidth="1.2" strokeLinejoin="round" />
+          <polygon points={pts(gable)} fill="var(--kb-iso-left)" stroke="var(--kb-border)" strokeWidth="1.2" strokeLinejoin="round" />
+        </g>
+      );
+    });
+    // Roll-up bay door on front-left face
+    const door = [
+      iso(u - 0.16, v + hd, plinthH + 0.44, cx, cy),
+      iso(u + 0.16, v + hd, plinthH + 0.44, cx, cy),
+      iso(u + 0.16, v + hd, plinthH, cx, cy),
+      iso(u - 0.16, v + hd, plinthH, cx, cy),
+    ];
+    const dLine1a = iso(u - 0.16, v + hd, plinthH + 0.3, cx, cy);
+    const dLine1b = iso(u + 0.16, v + hd, plinthH + 0.3, cx, cy);
+    const dLine2a = iso(u - 0.16, v + hd, plinthH + 0.16, cx, cy);
+    const dLine2b = iso(u + 0.16, v + hd, plinthH + 0.16, cx, cy);
+    const beacon = iso(u - 0.32, v - 0.24, zTop + 0.92, cx, cy);
     return (
-      <g data-station-variant="console">
+      <g data-station-variant="sawtooth-hall">
         {plinth}
-        <IsoBoxZ u={u} v={v} hw={0.42} hd={0.42} z0={plinthH} h={0.84} topFill={tint} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
-        <polygon points={pts([scr0, scr1, scr2, scr3])} fill="var(--kb-surface-muted)" stroke="var(--kb-border)" strokeWidth="1" />
-        <circle cx={beacon.x} cy={beacon.y} r="4.2" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="1" />
+        <IsoBoxZ u={u} v={v} hw={hw} hd={hd} z0={plinthH} h={wallH} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        {bayEls}
+        {/* Corner chimney stack */}
+        <IsoBoxZ u={u - 0.32} v={v - 0.24} hw={0.11} hd={0.11} z0={zTop + 0.1} h={0.82} topFill={tint} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        <polygon points={pts(door)} fill="var(--kb-surface-muted)" stroke="var(--kb-border)" strokeWidth="1.1" />
+        <line x1={dLine1a.x} y1={dLine1a.y} x2={dLine1b.x} y2={dLine1b.y} stroke="var(--kb-border)" strokeWidth="0.9" />
+        <line x1={dLine2a.x} y1={dLine2a.y} x2={dLine2b.x} y2={dLine2b.y} stroke="var(--kb-border)" strokeWidth="0.9" />
+        <circle cx={beacon.x} cy={beacon.y - 4} r="3.8" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
       </g>
     );
   }
 
   if (variant === 1) {
-    // 1: Machined server rack with 3 clean front slits
-    const beacon = iso(u, v, plinthH + 1.1, cx, cy);
-    const slits = [0.28, 0.54, 0.8].map((zOff) => {
-      const a = iso(u - 0.24, v + 0.38, plinthH + zOff, cx, cy);
-      const b = iso(u + 0.22, v + 0.38, plinthH + zOff, cx, cy);
-      return <line key={zOff} x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke="var(--kb-border)" strokeWidth="1.2" />;
+    // 1: Server Plant Hall (parapet roof + twin roof cooling fan housings + louvered side vents)
+    const wallH = 0.72;
+    const zTop = plinthH + wallH;
+    const hw = 0.5;
+    const hd = 0.44;
+    const fan1 = iso(u - 0.2, v, zTop + 0.08, cx, cy);
+    const fan2 = iso(u + 0.2, v, zTop + 0.08, cx, cy);
+    const beacon = iso(u + 0.36, v - 0.28, zTop + 0.48, cx, cy);
+    const mastB = iso(u + 0.36, v - 0.28, zTop, cx, cy);
+    const vents = [0.22, 0.38, 0.54].map((zOff) => {
+      const a = iso(u - 0.34, v + hd, plinthH + zOff, cx, cy);
+      const b = iso(u + 0.04, v + hd, plinthH + zOff, cx, cy);
+      return <line key={zOff} x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke="var(--kb-border)" strokeWidth="1.1" />;
     });
+    const panel = [
+      iso(u + 0.14, v + hd, plinthH + 0.56, cx, cy),
+      iso(u + 0.38, v + hd, plinthH + 0.56, cx, cy),
+      iso(u + 0.38, v + hd, plinthH + 0.18, cx, cy),
+      iso(u + 0.14, v + hd, plinthH + 0.18, cx, cy),
+    ];
     return (
-      <g data-station-variant="rack">
+      <g data-station-variant="server-hall">
         {plinth}
-        <IsoBoxZ u={u} v={v} hw={0.38} hd={0.38} z0={plinthH} h={1.1} topFill={tint} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
-        {slits}
-        <circle cx={beacon.x} cy={beacon.y} r="4.2" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="1" />
+        <IsoBoxZ u={u} v={v} hw={hw} hd={hd} z0={plinthH} h={wallH} topFill={tint} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        {/* Twin roof cooling fan units */}
+        {[fan1, fan2].map((f, idx) => (
+          <g key={idx}>
+            <ellipse cx={f.x} cy={f.y + 2} rx="12" ry="6" fill="var(--kb-iso-right)" stroke="var(--kb-border)" strokeWidth="1.1" />
+            <ellipse cx={f.x} cy={f.y} rx="12" ry="6" fill="var(--kb-iso-top)" stroke="var(--kb-border)" strokeWidth="1.1" />
+            <ellipse cx={f.x} cy={f.y} rx="7.5" ry="3.6" fill="var(--kb-surface-muted)" stroke="var(--kb-border)" strokeWidth="0.9" />
+            <line x1={f.x - 6} y1={f.y} x2={f.x + 6} y2={f.y} stroke="var(--kb-border)" strokeWidth="1" />
+            <line x1={f.x} y1={f.y - 3} x2={f.x} y2={f.y + 3} stroke="var(--kb-border)" strokeWidth="1" />
+          </g>
+        ))}
+        {vents}
+        <polygon points={pts(panel)} fill="var(--kb-surface-muted)" stroke="var(--kb-border)" strokeWidth="1" />
+        <line x1={mastB.x} y1={mastB.y} x2={beacon.x} y2={beacon.y} stroke="var(--kb-border)" strokeWidth="1.4" />
+        <circle cx={beacon.x} cy={beacon.y} r="3.8" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
       </g>
     );
   }
 
   if (variant === 2) {
-    // 2: Tall compute monolith with slender roof antenna mast
-    const mastBase = iso(u, v, plinthH + 1.05, cx, cy);
-    const mastTop = iso(u, v, plinthH + 1.55, cx, cy);
+    // 2: Isometric Cylindrical Silo Tank (elliptical cap + curved walls + rib bands + sight glass)
+    const bot = iso(u, v, plinthH + 0.04, cx, cy);
+    const mid1 = iso(u, v, plinthH + 0.44, cx, cy);
+    const mid2 = iso(u, v, plinthH + 0.84, cx, cy);
+    const top = iso(u, v, plinthH + 1.24, cx, cy);
+    const rx = 25;
+    const ry = 12.5;
     return (
-      <g data-station-variant="tower">
+      <g data-station-variant="silo-tank">
         {plinth}
-        <IsoBoxZ u={u} v={v} hw={0.34} hd={0.34} z0={plinthH} h={1.05} topFill={tint} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
-        <line x1={mastBase.x} y1={mastBase.y} x2={mastTop.x} y2={mastTop.y} stroke="var(--kb-border)" strokeWidth="1.5" />
-        <circle cx={mastTop.x} cy={mastTop.y} r="4.2" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="1" />
+        {/* Cylinder body: left lit half + right shaded half */}
+        <path
+          d={`M ${bot.x - rx} ${bot.y} L ${top.x - rx} ${top.y} A ${rx} ${ry} 0 0 0 ${top.x + rx} ${top.y} L ${bot.x + rx} ${bot.y} A ${rx} ${ry} 0 0 1 ${bot.x - rx} ${bot.y} Z`}
+          fill="var(--kb-iso-left)"
+          stroke="var(--kb-border)"
+          strokeWidth="1.25"
+        />
+        <path
+          d={`M ${bot.x} ${bot.y + ry} L ${top.x} ${top.y + ry} A ${rx} ${ry} 0 0 0 ${top.x + rx} ${top.y} L ${bot.x + rx} ${bot.y} A ${rx} ${ry} 0 0 1 ${bot.x} ${bot.y + ry} Z`}
+          fill="var(--kb-iso-right)"
+          stroke="var(--kb-border)"
+          strokeWidth="1.1"
+        />
+        {/* Horizontal rib rings */}
+        <path d={`M ${mid1.x - rx} ${mid1.y} A ${rx} ${ry} 0 0 0 ${mid1.x + rx} ${mid1.y}`} fill="none" stroke="var(--kb-border)" strokeWidth="1" opacity="0.7" />
+        <path d={`M ${mid2.x - rx} ${mid2.y} A ${rx} ${ry} 0 0 0 ${mid2.x + rx} ${mid2.y}`} fill="none" stroke="var(--kb-border)" strokeWidth="1" opacity="0.7" />
+        {/* Front level sight glass */}
+        <rect x={bot.x - 11} y={top.y + 12} width="5" height={bot.y - top.y - 6} rx="1" fill="var(--kb-surface-muted)" stroke="var(--kb-border)" strokeWidth="1" />
+        <rect x={bot.x - 10} y={mid1.y + 2} width="3" height={bot.y - mid1.y + 4} fill={tint} />
+        {/* Elliptical lit top cap + dome hatch */}
+        <ellipse cx={top.x} cy={top.y} rx={rx} ry={ry} fill={tint} stroke="var(--kb-border)" strokeWidth="1.25" />
+        <ellipse cx={top.x} cy={top.y} rx={rx * 0.48} ry={ry * 0.48} fill="var(--kb-iso-top)" stroke="var(--kb-border)" strokeWidth="1" />
+        <circle cx={top.x} cy={top.y - 2} r="3.8" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
       </g>
     );
   }
 
   if (variant === 3) {
-    // 3: Stepped architectural turret (wide lower chassis + crisp upper cap)
-    const beacon = iso(u, v, plinthH + 0.94, cx, cy);
+    // 3: Multi-Floor Control Tower (3 lit horizontal window bands + rooftop observation deck + mast)
+    const hw = 0.36;
+    const hd = 0.36;
+    const hTower = 1.24;
+    const zTop = plinthH + hTower;
+    const mastB = iso(u, v, zTop + 0.16, cx, cy);
+    const mastT = iso(u, v, zTop + 0.62, cx, cy);
+    const floors = [0.24, 0.56, 0.88].map((zOff) => {
+      const fl = [
+        iso(u - hw + 0.05, v + hd, plinthH + zOff + 0.14, cx, cy),
+        iso(u + hw - 0.05, v + hd, plinthH + zOff + 0.14, cx, cy),
+        iso(u + hw - 0.05, v + hd, plinthH + zOff, cx, cy),
+        iso(u - hw + 0.05, v + hd, plinthH + zOff, cx, cy),
+      ];
+      const fr = [
+        iso(u + hw, v - hd + 0.05, plinthH + zOff + 0.14, cx, cy),
+        iso(u + hw, v + hd - 0.05, plinthH + zOff + 0.14, cx, cy),
+        iso(u + hw, v + hd - 0.05, plinthH + zOff, cx, cy),
+        iso(u + hw, v - hd + 0.05, plinthH + zOff, cx, cy),
+      ];
+      return (
+        <g key={zOff}>
+          <polygon points={pts(fl)} fill={tint} stroke="var(--kb-border)" strokeWidth="0.9" />
+          <polygon points={pts(fr)} fill={tint} opacity="0.6" stroke="var(--kb-border)" strokeWidth="0.9" />
+        </g>
+      );
+    });
     return (
-      <g data-station-variant="turret">
+      <g data-station-variant="control-tower">
         {plinth}
-        <IsoBoxZ u={u} v={v} hw={0.46} hd={0.46} z0={plinthH} h={0.46} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
-        <IsoBoxZ u={u} v={v} hw={0.28} hd={0.28} z0={plinthH + 0.46} h={0.48} topFill={tint} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
-        <circle cx={beacon.x} cy={beacon.y} r="4.2" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="1" />
+        <IsoBoxZ u={u} v={v} hw={hw} hd={hd} z0={plinthH} h={hTower} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        {floors}
+        {/* Crown deck */}
+        <IsoBoxZ u={u} v={v} hw={0.42} hd={0.42} z0={zTop} h={0.16} topFill={tint} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        <line x1={mastB.x} y1={mastB.y} x2={mastT.x} y2={mastT.y} stroke="var(--kb-border)" strokeWidth="1.5" />
+        <circle cx={mastT.x} cy={mastT.y} r="4" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
       </g>
     );
   }
 
-  // 4: Low-profile machined dock with twin front indicator notches
-  const beacon = iso(u, v, plinthH + 0.62, cx, cy);
-  const n1a = iso(u - 0.28, v + 0.44, plinthH + 0.34, cx, cy);
-  const n1b = iso(u - 0.06, v + 0.44, plinthH + 0.34, cx, cy);
-  const n2a = iso(u + 0.08, v + 0.44, plinthH + 0.34, cx, cy);
-  const n2b = iso(u + 0.28, v + 0.44, plinthH + 0.34, cx, cy);
+  if (variant === 4) {
+    // 4: Gantry Press / Inspection Arch (twin columns + overhead crossbeam + central press head)
+    const colH = 0.82;
+    const beamZ = plinthH + colH;
+    const beacon = iso(u, v, beamZ + 0.28, cx, cy);
+    return (
+      <g data-station-variant="gantry-press">
+        {plinth}
+        {/* Work bed in center */}
+        <IsoBoxZ u={u} v={v} hw={0.28} hd={0.28} z0={plinthH} h={0.18} topFill="var(--kb-surface-muted)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        {/* Back pillar (u - 0.34) */}
+        <IsoBoxZ u={u - 0.34} v={v} hw={0.12} hd={0.22} z0={plinthH} h={colH} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        {/* Press head hanging under beam */}
+        <IsoBoxZ u={u} v={v} hw={0.18} hd={0.18} z0={beamZ - 0.28} h={0.28} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        {/* Front pillar (u + 0.34) */}
+        <IsoBoxZ u={u + 0.34} v={v} hw={0.12} hd={0.22} z0={plinthH} h={colH} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        {/* Heavy overhead crossbeam */}
+        <IsoBoxZ u={u} v={v} hw={0.5} hd={0.26} z0={beamZ} h={0.26} topFill={tint} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        <circle cx={beacon.x} cy={beacon.y} r="4" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
+      </g>
+    );
+  }
+
+  // 5: Comms Bunker (stepped bunker + angled parabolic radar dish + beacon mast)
+  const zMid = plinthH + 0.56;
+  const dishCenter = iso(u - 0.08, v - 0.08, zMid + 0.56, cx, cy);
+  const dishPedestal = iso(u - 0.08, v - 0.08, zMid + 0.12, cx, cy);
+  const beacon = iso(u + 0.26, v + 0.2, zMid + 0.44, cx, cy);
+  const mastB = iso(u + 0.26, v + 0.2, zMid, cx, cy);
+  const screen = [
+    iso(u - 0.28, v + 0.44, plinthH + 0.4, cx, cy),
+    iso(u + 0.14, v + 0.44, plinthH + 0.4, cx, cy),
+    iso(u + 0.14, v + 0.44, plinthH + 0.14, cx, cy),
+    iso(u - 0.28, v + 0.44, plinthH + 0.14, cx, cy),
+  ];
   return (
-    <g data-station-variant="dock">
+    <g data-station-variant="comms-bunker">
       {plinth}
-      <IsoBoxZ u={u} v={v} hw={0.44} hd={0.44} z0={plinthH} h={0.62} topFill={tint} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
-      <line x1={n1a.x} y1={n1a.y} x2={n1b.x} y2={n1b.y} stroke="var(--kb-border)" strokeWidth="1.4" />
-      <line x1={n2a.x} y1={n2a.y} x2={n2b.x} y2={n2b.y} stroke="var(--kb-border)" strokeWidth="1.4" />
-      <circle cx={beacon.x} cy={beacon.y} r="4.2" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="1" />
+      <IsoBoxZ u={u} v={v} hw={0.44} hd={0.44} z0={plinthH} h={0.56} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+      <polygon points={pts(screen)} fill="var(--kb-surface-muted)" stroke="var(--kb-border)" strokeWidth="1" />
+      {/* Dish pedestal + angled parabolic dish */}
+      <line x1={dishPedestal.x} y1={dishPedestal.y} x2={dishCenter.x} y2={dishCenter.y} stroke="var(--kb-border)" strokeWidth="2" />
+      <ellipse
+        cx={dishCenter.x}
+        cy={dishCenter.y}
+        rx="16"
+        ry="9"
+        transform={`rotate(-26 ${dishCenter.x} ${dishCenter.y})`}
+        fill={tint}
+        stroke="var(--kb-border)"
+        strokeWidth="1.25"
+      />
+      <ellipse
+        cx={dishCenter.x + 1}
+        cy={dishCenter.y - 1}
+        rx="9"
+        ry="4.5"
+        transform={`rotate(-26 ${dishCenter.x + 1} ${dishCenter.y - 1})`}
+        fill="var(--kb-iso-top)"
+        stroke="var(--kb-border)"
+        strokeWidth="0.9"
+      />
+      <line x1={dishCenter.x} y1={dishCenter.y} x2={dishCenter.x + 7} y2={dishCenter.y - 9} stroke="var(--kb-border)" strokeWidth="1.2" />
+      <circle cx={dishCenter.x + 7} cy={dishCenter.y - 9} r="2" fill="var(--kb-ink)" />
+      {/* Beacon mast */}
+      <line x1={mastB.x} y1={mastB.y} x2={beacon.x} y2={beacon.y} stroke="var(--kb-border)" strokeWidth="1.4" />
+      <circle cx={beacon.x} cy={beacon.y} r="3.8" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
     </g>
   );
 }
