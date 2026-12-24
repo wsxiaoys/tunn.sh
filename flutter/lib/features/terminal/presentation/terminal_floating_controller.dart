@@ -84,6 +84,21 @@ class TerminalFloatingController extends ChangeNotifier {
     return items != null && items.isNotEmpty;
   }
 
+  /// Returns all non-empty `browserTabId`s across all nodes for floated
+  /// external browser items (`TerminalFloatingItemKind.browser`).
+  Set<String> floatedBrowserTabIds() {
+    final ids = <String>{};
+    for (final items in _itemsByNode.values) {
+      for (final item in items) {
+        final tabId = item.browserTabId;
+        if (item.isBrowser && tabId != null && tabId.isNotEmpty) {
+          ids.add(tabId);
+        }
+      }
+    }
+    return ids;
+  }
+
   /// Upserts [item] at the front (most recent) of its node's floating list,
   /// deduplicating by [TerminalFloatingItem.id] and evicting the oldest tail
   /// entries if the count exceeds [maxItemsPerNode]. Always collapses the dock

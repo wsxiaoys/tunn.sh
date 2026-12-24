@@ -73,6 +73,7 @@ import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_float_route.dart';
 
 part 'app_shell_alerts.dart';
 part 'app_shell_inbox.dart';
@@ -861,9 +862,17 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   void _onFloatingItemEvicted(TerminalFloatingItem item) {
     final tabId = item.browserTabId;
-    if (tabId != null && tabId.isNotEmpty) {
-      unawaited(_browserWorkspace.closeEphemeralTab(tabId));
+    if (tabId == null || tabId.isEmpty) {
+      return;
     }
+    if (item.isBrowser) {
+      final tab = _browserWorkspace.tabById(tabId);
+      if (tab != null && tab.transient) {
+        unawaited(_browserWorkspace.closeTab(tabId));
+      }
+      return;
+    }
+    unawaited(_browserWorkspace.closeEphemeralTab(tabId));
   }
 
   void _onRoomControllerChanged() {

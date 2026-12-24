@@ -63,6 +63,16 @@ class BrowserTabState extends ChangeNotifier {
   /// The tab the page is showing, or null when no tab is open.
   BrowserTab? get activeTab => _tabs.isEmpty ? null : _tabs[activeIndex];
 
+  /// Returns the open tab with [id], or null if no tab with [id] is open.
+  BrowserTab? tabById(String id) {
+    for (final tab in _tabs) {
+      if (tab.id == id) {
+        return tab;
+      }
+    }
+    return null;
+  }
+
   /// The index of the active tab into [tabs], always in range.
   int get activeIndex =>
       _tabs.isEmpty ? 0 : _activeIndex.clamp(0, _tabs.length - 1);
@@ -485,24 +495,29 @@ class BrowserTabState extends ChangeNotifier {
   }
 
   /// Closes and disposes every transient tab (e.g. tabs opened from terminal
-  /// links). A no-op when no transient tabs are open.
-  Future<void> closeTransientTabs() async {
+  /// links) except those whose id is in [keepTabIds]. A no-op when no matching
+  /// transient tabs are open.
+  Future<void> closeTransientTabs({
+    Set<String> keepTabIds = const <String>{},
+  }) async {
     if (_disposed) {
       return;
     }
+    bool shouldClose(BrowserTab tab) =>
+        tab.transient && !keepTabIds.contains(tab.id);
     final removed = <BrowserTab>[
       for (final tab in _tabs)
-        if (tab.transient) tab,
+        if (shouldClose(tab)) tab,
     ];
     if (removed.isEmpty) {
       return;
     }
     final currentActive = activeTab;
     final preservedActiveId =
-        currentActive != null && !currentActive.transient
+        currentActive != null && !shouldClose(currentActive)
         ? currentActive.id
         : null;
-    _tabs.removeWhere((tab) => tab.transient);
+    _tabs.removeWhere(shouldClose);
     for (final tab in removed) {
       tab.removeListener(_onTabChanged);
     }

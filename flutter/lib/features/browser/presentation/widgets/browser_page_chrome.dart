@@ -84,6 +84,7 @@ class BrowserPageAppBar extends StatelessWidget {
     required this.onReload,
     required this.onStop,
     this.onTapExitBadge,
+    this.onFloatToTerminal,
     super.key,
   });
 
@@ -99,6 +100,7 @@ class BrowserPageAppBar extends StatelessWidget {
   final Future<void> Function() onReload;
   final Future<void> Function() onStop;
   final VoidCallback? onTapExitBadge;
+  final VoidCallback? onFloatToTerminal;
 
   BrowserSurfaceState _surfaceState() {
     return resolveBrowserSurfaceState(
@@ -211,6 +213,21 @@ class BrowserPageAppBar extends StatelessWidget {
                   );
                 },
               ),
+              if (onFloatToTerminal != null)
+                ListenableBuilder(
+                  listenable: workspace.tabState,
+                  builder: (context, _) {
+                    final enabled =
+                        workspace.hasPage && workspace.url.isNotEmpty;
+                    return IconButton(
+                      key: const ValueKey('browser-float-button'),
+                      tooltip: 'Minimize to floating window',
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.picture_in_picture_alt_rounded),
+                      onPressed: enabled ? onFloatToTerminal : null,
+                    );
+                  },
+                ),
             ],
       bottom: PreferredSize(
         preferredSize: const Size.fromHeight(2),

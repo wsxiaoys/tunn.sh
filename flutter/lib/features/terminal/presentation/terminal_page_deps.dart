@@ -5,6 +5,7 @@ import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_dev_preview_bridge.dart';
 
 /// Which native picker the terminal's upload action should open.
@@ -27,6 +28,7 @@ class TerminalPageDeps {
     this.draftStore,
     this.uploadFilePicker,
     this.onOpenBrowserUrl,
+    this.onRestoreFloatedBrowser,
     this.devPreviewHost,
     this.devPreviewBridgeFactory,
     this.devPreviewViewPool,
@@ -44,6 +46,9 @@ class TerminalPageDeps {
   /// Opens [url] in the room Browser. Null disables the tap-to-open flow, so a
   /// tap on a printed URL does nothing.
   final ValueChanged<String>? onOpenBrowserUrl;
+
+  /// Restores a floated external browser window in the room Browser.
+  final ValueChanged<TerminalFloatingItem>? onRestoreFloatedBrowser;
 
   /// Optional host capabilities for in-terminal Dev Preview bookmarking and
   /// per-origin `Host: localhost` rewriting.

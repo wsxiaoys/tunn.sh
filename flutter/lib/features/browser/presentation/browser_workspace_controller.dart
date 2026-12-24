@@ -128,6 +128,9 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// The tab the page is showing, or null when no tab is open.
   BrowserTab? get activeTab => tabState.activeTab;
 
+  /// Returns the open tab with [id], or null if no tab with [id] is open.
+  BrowserTab? tabById(String id) => tabState.tabById(id);
+
   /// The index of the active tab into [tabs], always in range.
   int get activeIndex => tabState.activeIndex;
 
@@ -548,8 +551,11 @@ class BrowserWorkspaceController extends ChangeNotifier
   /// Closes the tab with [id].
   Future<void> closeTab(String id) => tabState.closeTab(id);
 
-  /// Closes and disposes every transient tab.
-  Future<void> closeTransientTabs() => tabState.closeTransientTabs();
+  /// Closes and disposes every transient tab except those whose id is in
+  /// [keepTabIds].
+  Future<void> closeTransientTabs({
+    Set<String> keepTabIds = const <String>{},
+  }) => tabState.closeTransientTabs(keepTabIds: keepTabIds);
 
   /// Closes every persistent tab, and optionally every ephemeral tab.
   Future<void> closeAllTabs({bool includeEphemeral = false}) =>
