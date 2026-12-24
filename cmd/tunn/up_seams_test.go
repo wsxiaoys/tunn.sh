@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/device/cli"
+	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/webproxy"
@@ -62,6 +63,9 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	}
 	upNewExitServer = func(exit.MixedConfig) (*exit.MixedServer, error) { return nil, errA }
 	upLocalNodeName = func() string { return "local-A" }
+	upPingRun = func(context.Context, string, string, io.Writer) (ping.PingResult, error) {
+		return ping.PingResult{Target: "ping-A"}, nil
+	}
 
 	snap := currentUpSeams()
 
@@ -103,6 +107,9 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	}
 	upNewExitServer = func(exit.MixedConfig) (*exit.MixedServer, error) { return nil, errB }
 	upLocalNodeName = func() string { return "local-B" }
+	upPingRun = func(context.Context, string, string, io.Writer) (ping.PingResult, error) {
+		return ping.PingResult{Target: "ping-B"}, nil
+	}
 
 	applyUpSeams(snap)
 
@@ -181,5 +188,8 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	}
 	if v := upLocalNodeName(); v != "local-A" {
 		t.Errorf("upLocalNodeName() = %q, want local-A", v)
+	}
+	if res, _ := upPingRun(context.Background(), "", "", nil); res.Target != "ping-A" {
+		t.Errorf("upPingRun() = %+v, want ping-A", res)
 	}
 }

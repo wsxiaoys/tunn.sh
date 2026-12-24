@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ExitStatus, StatusReport } from "../api";
+import type { ExitStatus, PingResult, StatusReport } from "../api";
 import { initialState, reducer } from "../store";
 
 function makeExit(overrides: Partial<ExitStatus> = {}): ExitStatus {
@@ -24,10 +24,11 @@ function makeStatus(exit?: ExitStatus): StatusReport {
     mode: "systemd",
     state_dir: "/home/alice/.local/state/tunn",
     log_path: "/home/alice/.local/state/tunn/node.log",
+    notes_path: "/home/alice/.config/tunn.sh/NOTES.md",
     binary: "/usr/local/bin/tunn",
     state: "online",
-    node: "workstation",
-    room: "dev",
+    node: "workstation-a",
+    room: "test-room",
     relay: "tunn.sh",
     transport: "quic",
     device: {
@@ -123,5 +124,43 @@ describe("panel store reducer", () => {
       data: makeStatus(),
     });
     expect(state.exit.draftNode).toBe("beta");
+  });
+
+  it("tracks per-target ping cache, busy state, and errors", () => {
+    const sample: PingResult = {
+      target: "build-box",
+      verdict: "direct-wan",
+      routes: [
+        { route: "direct-wan", status: "ok", avg_ms: 14.2, min_ms: 12.1, p95_ms: 16.0 },
+      ],
+    };
+
+    let state = reducer(initialState, {
+      type: "PING_START",
+      target: "build-box.tunn",
+    });
+    expect(state.ping.busyTargets["build-box"]).toBe(true);
+
+    state = reducer(state, {
+      type: "PING_SUCCESS",
+      target: "build-box",
+      result: sample,
+    });
+    expect(state.ping.busyTargets["build-box"]).toBeUndefined();
+    expect(state.ping.results["build-box"]?.verdict).toBe("direct-wan");
+
+    state = reducer(state, {
+      type: "PING_ERROR",
+      target: "exit-box",
+      error: "Ping failed: offline",
+    });
+    expect(state.ping.errors["exit-box"]).toBe("Ping failed: offline");
+
+    state = reducer(state, {
+      type: "PING_CACHE_LOADED",
+      results: { "exit-box": { target: "exit-box", verdict: "relay", routes: [] } },
+    });
+    expect(state.ping.results["exit-box"]?.verdict).toBe("relay");
+    expect(state.ping.results["build-box"]?.verdict).toBe("direct-wan");
   });
 });

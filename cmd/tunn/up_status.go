@@ -130,6 +130,7 @@ type deviceStatus struct {
 	Unsupported       bool                 `json:"unsupported,omitempty"`
 	UnsupportedReason string               `json:"unsupported_reason,omitempty"`
 	Exit              *exitStatus          `json:"exit,omitempty"`
+	Sessions          []dialSessionRecord  `json:"sessions,omitempty"`
 }
 
 // localDeviceStatus builds the read-only deviceStatus when `tunn _up` is not
@@ -169,6 +170,7 @@ func localDeviceStatus() deviceStatus {
 		ds.PACState = "active"
 		ds.PAC = pst.PACURL
 	}
+	ds.Sessions = readLiveDialSessions(env.StateDir())
 	return ds
 }
 

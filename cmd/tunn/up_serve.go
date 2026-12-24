@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/device/cli"
+	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/httprewrite"
@@ -415,6 +416,10 @@ type upRuntime struct {
 
 	promptMu sync.Mutex
 	prompts  map[string]rewritePrompt
+
+	pingMu       sync.Mutex
+	pingResults  map[string]ping.PingResult
+	pingInFlight map[string]*pingCall
 }
 
 func newUpRuntime(
@@ -427,17 +432,19 @@ func newUpRuntime(
 	webEnabled bool,
 ) *upRuntime {
 	rt := &upRuntime{
-		addr:       addr,
-		port:       port,
-		exitClient: exitClient,
-		relay:      cfg.Relay,
-		foreground: cfg.Foreground,
-		logPath:    cfg.LogPath,
-		ring:       ring,
-		logw:       logw,
-		webEnabled: webEnabled,
-		prompts:    make(map[string]rewritePrompt),
-		shutdownCh: make(chan struct{}),
+		addr:         addr,
+		port:         port,
+		exitClient:   exitClient,
+		relay:        cfg.Relay,
+		foreground:   cfg.Foreground,
+		logPath:      cfg.LogPath,
+		ring:         ring,
+		logw:         logw,
+		webEnabled:   webEnabled,
+		prompts:      make(map[string]rewritePrompt),
+		pingResults:  make(map[string]ping.PingResult),
+		pingInFlight: make(map[string]*pingCall),
+		shutdownCh:   make(chan struct{}),
 	}
 	if rt.logPath == "" {
 		rt.logPath = upLogPath()

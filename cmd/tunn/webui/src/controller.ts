@@ -2,16 +2,18 @@ import { useCallback, useEffect, useReducer, useRef } from "react";
 import {
   ApiHttpError,
   fetchExit,
+  fetchPingCache,
   fetchRewritePrompt,
   fetchStatus,
   openLogs,
   postExit,
+  postPing,
   postRewrite,
   postWeb,
   type ExitUpdateReq,
   type RewriteReq,
 } from "./api";
-import { initialState, reducer, type AppState } from "./store";
+import { initialState, normalizePingKey, reducer, type AppState } from "./store";
 import {
   STATUS_POLL_MS,
   clearPromptQueryParam,
@@ -27,6 +29,7 @@ export interface PanelController {
   selectExitDraft: (node: string) => void;
   toggleExit: () => Promise<void>;
   changeExitNode: (node: string) => Promise<void>;
+  pingNode: (target: string) => Promise<void>;
   choosePrompt: (enabled: boolean) => Promise<void>;
   dismissPrompt: () => void;
   toggleAutoScroll: () => void;
@@ -56,10 +59,20 @@ export function usePanelController(): PanelController {
     }
   }, []);
 
+  const loadPingCache = useCallback(async () => {
+    try {
+      const results = await fetchPingCache();
+      dispatch({ type: "PING_CACHE_LOADED", results });
+    } catch {
+      // Best-effort cache hydration.
+    }
+  }, []);
+
   const refreshAll = useCallback(() => {
     void loadStatus();
     void loadExit(true);
-  }, [loadStatus, loadExit]);
+    void loadPingCache();
+  }, [loadStatus, loadExit, loadPingCache]);
 
   const toggleWeb = useCallback(async () => {
     const cur = stateRef.current;
@@ -145,6 +158,22 @@ export function usePanelController(): PanelController {
     [submitExit],
   );
 
+  const pingNode = useCallback(async (target: string) => {
+    const key = normalizePingKey(target);
+    if (!key || stateRef.current.ping.busyTargets[key]) return;
+    dispatch({ type: "PING_START", target: key });
+    try {
+      const result = await postPing(key);
+      dispatch({ type: "PING_SUCCESS", target: key, result });
+    } catch (err) {
+      dispatch({
+        type: "PING_ERROR",
+        target: key,
+        error: `Ping failed: ${errorMessage(err)}`,
+      });
+    }
+  }, []);
+
   const choosePrompt = useCallback(
     async (enabled: boolean) => {
       const active = stateRef.current.prompt.active;
@@ -207,6 +236,7 @@ export function usePanelController(): PanelController {
 
     void loadStatus();
     void loadExit(false);
+    void loadPingCache();
     const timer = window.setInterval(() => {
       void loadStatus();
     }, STATUS_POLL_MS);
@@ -221,7 +251,7 @@ export function usePanelController(): PanelController {
       window.clearInterval(timer);
       closeLogs();
     };
-  }, [loadStatus, loadExit]);
+  }, [loadStatus, loadExit, loadPingCache]);
 
   return {
     state,
@@ -231,6 +261,7 @@ export function usePanelController(): PanelController {
     selectExitDraft,
     toggleExit,
     changeExitNode,
+    pingNode,
     choosePrompt,
     dismissPrompt,
     toggleAutoScroll,

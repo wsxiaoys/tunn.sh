@@ -3,10 +3,25 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark light">
-  <meta name="theme-color" content="#131315" media="(prefers-color-scheme: dark)">
-  <meta name="theme-color" content="#f5f5f3" media="(prefers-color-scheme: light)">
-  <title>tunn.sh · device panel</title>
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f3f0e8" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#1a1917" media="(prefers-color-scheme: dark)">
+  <title>tunn.sh · control room</title>
+  <script>
+    (function () {
+      try {
+        var pref = localStorage.getItem("tunn-webui-theme") || "system";
+        var resolved =
+          pref === "light" || pref === "dark"
+            ? pref
+            : window.matchMedia &&
+                window.matchMedia("(prefers-color-scheme: dark)").matches
+              ? "dark"
+              : "light";
+        document.documentElement.dataset.theme = resolved;
+      } catch (e) {}
+    })();
+  </script>
 </head>
 <body>
   <div id="root"></div>

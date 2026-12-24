@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -18,12 +19,18 @@ import (
 // caller-side device section.
 type statusReport struct {
 	node.DaemonStatus
-	Device deviceStatus `json:"device"`
+	NotesPath string       `json:"notes_path,omitempty"`
+	Device    deviceStatus `json:"device"`
 }
 
 func buildStatusReport(dev deviceStatus) statusReport {
+	var notesPath string
+	if cfgDir := env.ConfigDir(); cfgDir != "" {
+		notesPath = filepath.Join(cfgDir, "NOTES.md")
+	}
 	return statusReport{
 		DaemonStatus: node.Status(statusConfig()),
+		NotesPath:    notesPath,
 		Device:       dev,
 	}
 }

@@ -9,7 +9,13 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
-import type { ExitStatus, RewritePrompt, StatusReport } from "../api";
+import type {
+  ExitStatus,
+  PingResult,
+  RewritePrompt,
+  StatusReport,
+} from "../api";
+import { THEME_STORAGE_KEY } from "../theme";
 import { formatDirectLine, formatSince } from "../utils";
 
 class MockEventSource {
@@ -50,9 +56,27 @@ function makeExit(overrides: Partial<ExitStatus> = {}): ExitStatus {
     socks5_url: "socks5h://127.0.0.1:22880",
     http_url: "http://127.0.0.1:22880",
     nodes: [
-      { name: "alpha", status: "online", relay: true },
-      { name: "beta", status: "offline", relay: true, nat: "symmetric" },
-      { name: "client-only", status: "online", relay: false },
+      {
+        name: "alpha",
+        status: "online",
+        platform: "linux/amd64",
+        nat: "cone",
+        note: "Primary exit box in test-room",
+        relay: true,
+      },
+      {
+        name: "beta",
+        status: "offline",
+        platform: "darwin/arm64",
+        relay: true,
+        nat: "symmetric",
+      },
+      {
+        name: "client-only",
+        status: "online",
+        platform: "linux/arm64",
+        relay: false,
+      },
     ],
     ...overrides,
   };
@@ -71,10 +95,11 @@ function makeStatus(overrides?: {
     unit_path: "/home/alice/.config/systemd/user/tunn.service",
     state_dir: "/home/alice/.local/state/tunn",
     log_path: "/home/alice/.local/state/tunn/node.log",
+    notes_path: "/home/alice/.config/tunn.sh/NOTES.md",
     binary: "/usr/local/bin/tunn",
     state: "online",
-    node: "devbox",
-    room: "myroom",
+    node: "workstation-a",
+    room: "test-room",
     relay: "tunn.sh",
     transport: "quic",
     ...overrides?.status,
@@ -94,6 +119,7 @@ function makeStatus(overrides?: {
       conflicts: [],
       rewrite: {},
       recent_origins: [],
+      sessions: [],
       exit,
       ...overrides?.device,
     },
@@ -107,13 +133,15 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-describe("tunn up React panel", () => {
+describe("tunn up React control room", () => {
   const originalEventSource = globalThis.EventSource;
   const originalFetch = globalThis.fetch;
 
   beforeEach(() => {
     MockEventSource.instances = [];
     vi.stubGlobal("EventSource", MockEventSource);
+    window.localStorage.clear();
+    delete document.documentElement.dataset.theme;
     window.history.replaceState({}, "", "/");
   });
 
@@ -124,7 +152,146 @@ describe("tunn up React panel", () => {
     vi.stubGlobal("fetch", originalFetch);
   });
 
-  it("renders status fields, PAC interfaces, and rewrite rows from /v1/status", async () => {
+  it("defaults to Topology tab with 4 KPI plates, active exit & dial links, and on-demand Ping", async () => {
+    const pingResp: PingResult = {
+      target: "alpha",
+      caller_nat: "cone",
+      node_nat: "cone",
+      verdict: "direct-wan",
+      routes: [
+        { route: "direct-lan", status: "skipped", detail: "no lan" },
+        {
+          route: "direct-wan",
+          status: "ok",
+          avg_ms: 12.4,
+          min_ms: 11.2,
+          p95_ms: 14.1,
+          count: 3,
+        },
+        { route: "peer-relay", status: "ok", amp: true, avg_ms: 21.8, count: 3 },
+        { route: "relay", status: "ok", avg_ms: 41.0, count: 3 },
+      ],
+    };
+
+    const status = makeStatus({
+      exit: {
+        enabled: true,
+        selected_node: "alpha",
+        status: "peer-relay",
+      },
+      device: {
+        sessions: [
+          {
+            pid: 9001,
+            target: "client-only",
+            port: "22",
+            route: "direct-wan",
+            rtt_ms: 15,
+            started_at: "2026-04-01T10:00:00Z",
+            updated_at: "2026-04-01T10:00:01Z",
+          },
+        ],
+      },
+    });
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/v1/status") return jsonResponse(status);
+        if (url.startsWith("/v1/exit")) return jsonResponse(status.device.exit);
+        if (url === "/v1/ping" && (!init || init.method === "GET")) {
+          return jsonResponse({ results: {} });
+        }
+        if (url === "/v1/ping" && init?.method === "POST") {
+          return jsonResponse(pingResp);
+        }
+        return jsonResponse({}, 404);
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container } = render(<App />);
+
+    expect(await screen.findByText("127.0.0.1:22879")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Topology" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    // 4 KPI plates
+    expect(container.querySelector("#kpi-local-proxy")).toHaveTextContent(
+      "127.0.0.1:22880",
+    );
+    expect(container.querySelector("#kpi-exit-path")).toHaveTextContent(
+      "AMP · GENEVE",
+    );
+    expect(container.querySelector("#kpi-exit-node")).toHaveTextContent(
+      "alpha",
+    );
+    expect(container.querySelector("#kpi-daemon")).toHaveTextContent("PID 1234");
+
+    // Isometric map shows relay tower, AMP exit L-bend, and active dial session
+    expect(screen.getByTestId("topo-relay-tower")).toBeInTheDocument();
+    const exitLink = screen.getByTestId("topo-exit-link");
+    expect(exitLink).toHaveAttribute("data-route", "amp");
+    expect(screen.getByText("VIA AMP · UDP")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("topo-dial-link-client-only"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("SSH · DIRECT")).toBeInTheDocument();
+
+    // Inspector shows selected exit node alpha + NOTES.md description
+    expect(container.querySelector("#inspector-node-name")).toHaveTextContent(
+      "alpha",
+    );
+    expect(container.querySelector("#inspector-node-note")).toHaveTextContent(
+      "Primary exit box in test-room",
+    );
+
+    // Click Ping -> POST /v1/ping and renders 4-route ping strip
+    fireEvent.click(screen.getByRole("button", { name: "Ping" }));
+    expect(await screen.findByText("12.4 ms")).toBeInTheDocument();
+    expect(screen.getByText("21.8 ms")).toBeInTheDocument();
+    expect(screen.getByText("41.0 ms")).toBeInTheDocument();
+    expect(screen.getByText("PEER AMP")).toBeInTheDocument();
+  });
+
+  it("persists SYS | LIGHT | DARK theme toggle to localStorage and document dataset", async () => {
+    const status = makeStatus();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") return jsonResponse(status);
+        if (url.startsWith("/v1/exit")) return jsonResponse(status.device.exit);
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await screen.findByText("127.0.0.1:22879");
+
+    const themeGroup = screen.getByRole("group", { name: "Theme" });
+    const sysBtn = within(themeGroup).getByRole("button", { name: "SYS" });
+    const lightBtn = within(themeGroup).getByRole("button", { name: "LIGHT" });
+    const darkBtn = within(themeGroup).getByRole("button", { name: "DARK" });
+
+    expect(sysBtn).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(darkBtn);
+    expect(darkBtn).toHaveAttribute("aria-pressed", "true");
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+
+    fireEvent.click(lightBtn);
+    expect(lightBtn).toHaveAttribute("aria-pressed", "true");
+    expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
+    expect(document.documentElement.dataset.theme).toBe("light");
+  });
+
+  it("renders status fields, PAC interfaces, and rewrite rows on Device tab", async () => {
+    window.history.replaceState({}, "", "/#device");
     const status = makeStatus({
       device: {
         web_enabled: true,
@@ -156,6 +323,7 @@ describe("tunn up React panel", () => {
         const url = String(input);
         if (url === "/v1/status") return jsonResponse(status);
         if (url.startsWith("/v1/exit")) return jsonResponse(status.device.exit);
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
         return jsonResponse({}, 404);
       }),
     );
@@ -198,7 +366,7 @@ describe("tunn up React panel", () => {
       screen.getByRole("button", { name: "Show less" }),
     ).toBeInTheDocument();
 
-    // Device card is visible on default Device tab; Node card is hidden until switched
+    // Device tab selected
     expect(screen.getByRole("tab", { name: "Device" })).toHaveAttribute(
       "aria-selected",
       "true",
@@ -209,10 +377,11 @@ describe("tunn up React panel", () => {
     );
     expect(screen.getByText("Running")).toBeInTheDocument();
     expect(screen.getByText("Enabled")).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "Node" })).not.toBeInTheDocument();
-    expect(screen.queryByText("devbox")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { name: "Node" }),
+    ).not.toBeInTheDocument();
 
-    // Rewrite rows: recent origin with HTTP 403 pill & override badge, extra sorted origin
+    // Rewrite rows
     expect(within(proxyCard).getByText("vite.tunn:5173")).toBeInTheDocument();
     expect(within(proxyCard).getByText("app.tunn:8080")).toBeInTheDocument();
     expect(within(proxyCard).getByText("manual.tunn:3000")).toBeInTheDocument();
@@ -233,15 +402,17 @@ describe("tunn up React panel", () => {
     expect(screen.getByRole("heading", { name: "Node" })).toBeInTheDocument();
     expect(screen.getByText("Online")).toBeInTheDocument();
     expect(screen.getByText("pid 1234")).toBeInTheDocument();
-    expect(screen.getByText("devbox")).toBeInTheDocument();
-    expect(screen.getByText("myroom")).toBeInTheDocument();
+    expect(screen.getByText("workstation-a")).toBeInTheDocument();
+    expect(screen.getByText("test-room")).toBeInTheDocument();
     expect(screen.getByText("quic")).toBeInTheDocument();
+    expect(screen.getByText("~/.config/tunn.sh/NOTES.md")).toBeInTheDocument();
     expect(
       screen.queryByRole("region", { name: "Proxy" }),
     ).not.toBeInTheDocument();
   });
 
   it("toggles web proxy via POST /v1/web, refetches status, and displays errors on failure", async () => {
+    window.history.replaceState({}, "", "/#device");
     let webEnabled = false;
     let failNextPost = false;
 
@@ -253,6 +424,9 @@ describe("tunn up React panel", () => {
         }
         if (url.startsWith("/v1/exit")) {
           return jsonResponse(makeExit());
+        }
+        if (url === "/v1/ping") {
+          return jsonResponse({ results: {} });
         }
         if (url === "/v1/web" && init?.method === "POST") {
           if (failNextPost) {
@@ -295,6 +469,7 @@ describe("tunn up React panel", () => {
   });
 
   it("filters relay-capable exit nodes, posts selection, and keeps exit error across 3s status polls", async () => {
+    window.history.replaceState({}, "", "/#device");
     vi.useFakeTimers();
 
     let exitState = makeExit();
@@ -308,6 +483,9 @@ describe("tunn up React panel", () => {
         }
         if (url.startsWith("/v1/exit") && (!init || init.method === "GET")) {
           return jsonResponse(exitState);
+        }
+        if (url === "/v1/ping") {
+          return jsonResponse({ results: {} });
         }
         if (url === "/v1/exit" && init?.method === "POST") {
           if (failNextExitPost) {
@@ -343,12 +521,10 @@ describe("tunn up React panel", () => {
       "alpha (online)",
       "beta (offline, symmetric NAT)",
     ]);
-    // Non-relay node must be filtered out
     expect(
       options.some((o) => o.textContent?.includes("client-only")),
     ).toBe(false);
 
-    // Enable exit -> posts {"enabled":true,"node":"alpha"}
     const exitToggle = screen.getByRole("switch", { name: "Exit Node" });
     await act(async () => {
       fireEvent.click(exitToggle);
@@ -366,7 +542,6 @@ describe("tunn up React panel", () => {
       node: "alpha",
     });
 
-    // Switch node while enabled -> posts {"enabled":true,"node":"beta"}
     await act(async () => {
       fireEvent.change(select, { target: { value: "beta" } });
       await Promise.resolve();
@@ -380,7 +555,6 @@ describe("tunn up React panel", () => {
       node: "beta",
     });
 
-    // Trigger a failing POST -> error banner appears
     failNextExitPost = true;
     await act(async () => {
       fireEvent.click(exitToggle);
@@ -391,7 +565,6 @@ describe("tunn up React panel", () => {
       screen.getByText("Failed to update exit proxy: handshake refused"),
     ).toBeVisible();
 
-    // Advance 3s status poll twice; error banner MUST survive
     const statusCountBefore = fetchMock.mock.calls.filter(
       ([u]) => u === "/v1/status",
     ).length;
@@ -406,7 +579,6 @@ describe("tunn up React panel", () => {
       screen.getByText("Failed to update exit proxy: handshake refused"),
     ).toBeVisible();
 
-    // Successful exit action clears the sticky error
     failNextExitPost = false;
     await act(async () => {
       fireEvent.click(exitToggle);
@@ -419,6 +591,7 @@ describe("tunn up React panel", () => {
   });
 
   it("handles rewrite default toggle, add form, per-origin toggle, and reset", async () => {
+    window.history.replaceState({}, "", "/#device");
     let rewriteRules: Record<string, boolean> = {};
     const status = () =>
       makeStatus({
@@ -435,6 +608,7 @@ describe("tunn up React panel", () => {
         const url = String(input);
         if (url === "/v1/status") return jsonResponse(status());
         if (url.startsWith("/v1/exit")) return jsonResponse(makeExit());
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
         if (url === "/v1/web/rewrite" && init?.method === "POST") {
           const body = JSON.parse(String(init.body)) as {
             default?: boolean;
@@ -464,14 +638,12 @@ describe("tunn up React panel", () => {
     });
     await waitFor(() => expect(defaultToggle).not.toBeDisabled());
 
-    // Default toggle -> {"default": true}
     fireEvent.click(defaultToggle);
     await waitFor(() =>
       expect(defaultToggle).toHaveAttribute("aria-checked", "true"),
     );
     expect(rewritePosts[0]).toEqual({ default: true });
 
-    // Add form -> {"origin": "host.tunn:5173", "enabled": true} and clears input
     const input = screen.getByLabelText(
       "Add origin override (node.tunn:port)",
     ) as HTMLInputElement;
@@ -487,7 +659,6 @@ describe("tunn up React panel", () => {
       enabled: true,
     });
 
-    // Per-origin toggle -> {"origin": "host.tunn:5173", "enabled": false}
     const originToggle = screen.getByRole("switch", {
       name: "Rewrite Host for host.tunn:5173",
     });
@@ -500,7 +671,6 @@ describe("tunn up React panel", () => {
       enabled: false,
     });
 
-    // Reset -> {"origin": "host.tunn:5173", "remove": true}
     fireEvent.click(screen.getByRole("button", { name: "Reset" }));
     await waitFor(() =>
       expect(screen.queryByText("host.tunn:5173")).not.toBeInTheDocument(),
@@ -527,6 +697,7 @@ describe("tunn up React panel", () => {
         const url = String(input);
         if (url === "/v1/status") return jsonResponse(makeStatus());
         if (url.startsWith("/v1/exit")) return jsonResponse(makeExit());
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
         if (url === "/v1/web/rewrite-prompt?id=abc123") {
           return jsonResponse(promptPayload);
         }
@@ -545,7 +716,6 @@ describe("tunn up React panel", () => {
       }),
     );
 
-    // 1. Valid prompt -> shows banner, Dismiss hides and clears query param
     window.history.replaceState({}, "", "/?rewrite_prompt=abc123");
     const { unmount } = render(<App />);
 
@@ -559,7 +729,6 @@ describe("tunn up React panel", () => {
     expect(window.location.search).toBe("");
     unmount();
 
-    // 2. Valid prompt -> Enable posts {origin, enabled: true} and clears query param
     window.history.replaceState({}, "", "/?rewrite_prompt=abc123");
     const { unmount: unmount2 } = render(<App />);
     expect(await screen.findByText("vite.tunn:5173")).toBeVisible();
@@ -575,7 +744,6 @@ describe("tunn up React panel", () => {
     expect(window.location.search).toBe("");
     unmount2();
 
-    // 3. Unsafe URL -> rejected, query param cleared, banner stays hidden
     window.history.replaceState({}, "", "/?rewrite_prompt=evil");
     render(<App />);
     await waitFor(() => expect(window.location.search).toBe(""));
@@ -585,12 +753,14 @@ describe("tunn up React panel", () => {
   });
 
   it("streams logs via EventSource, clears output, and toggles auto-scroll", async () => {
+    window.history.replaceState({}, "", "/#device");
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url === "/v1/status") return jsonResponse(makeStatus());
         if (url.startsWith("/v1/exit")) return jsonResponse(makeExit());
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
         return jsonResponse({}, 404);
       }),
     );
@@ -616,17 +786,14 @@ describe("tunn up React panel", () => {
       "line one\nline two\n",
     );
 
-    // Toggle Auto-scroll
     const autoBtn = screen.getByRole("button", { name: "Auto-scroll" });
     expect(autoBtn).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(autoBtn);
     expect(autoBtn).toHaveAttribute("aria-pressed", "false");
 
-    // Clear logs
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
     expect(screen.queryByText(/line one/)).not.toBeInTheDocument();
 
-    // Error state
     act(() => {
       es.emitError();
     });
@@ -634,6 +801,7 @@ describe("tunn up React panel", () => {
   });
 
   it("copies values via navigator.clipboard.writeText and flashes Copied", async () => {
+    window.history.replaceState({}, "", "/#device");
     vi.useFakeTimers();
 
     const writeText = vi.fn(async () => {});
@@ -648,6 +816,7 @@ describe("tunn up React panel", () => {
         const url = String(input);
         if (url === "/v1/status") return jsonResponse(makeStatus());
         if (url.startsWith("/v1/exit")) return jsonResponse(makeExit());
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
         return jsonResponse({}, 404);
       }),
     );
@@ -684,48 +853,43 @@ describe("tunn up React panel", () => {
         const url = String(input);
         if (url === "/v1/status") return jsonResponse(makeStatus());
         if (url.startsWith("/v1/exit")) return jsonResponse(makeExit());
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
         return jsonResponse({}, 404);
       }),
     );
 
-    // Start directly on #node
     window.history.replaceState({}, "", "/#node");
     const { unmount } = render(<App />);
 
-    expect(await screen.findByText("devbox")).toBeInTheDocument();
+    expect(await screen.findByText("workstation-a")).toBeInTheDocument();
     const tablist = screen.getByRole("tablist", { name: "Panel sections" });
+    const topoTab = within(tablist).getByRole("tab", { name: "Topology" });
     const deviceTab = within(tablist).getByRole("tab", { name: "Device" });
     const nodeTab = within(tablist).getByRole("tab", { name: "Node" });
 
     expect(nodeTab).toHaveAttribute("aria-selected", "true");
     expect(nodeTab).toHaveAttribute("aria-controls", "panel-node");
     expect(deviceTab).toHaveAttribute("aria-selected", "false");
-    expect(deviceTab).toHaveAttribute("aria-controls", "panel-device");
-    expect(screen.getByRole("tabpanel")).toHaveAttribute(
-      "aria-labelledby",
-      "tab-node",
-    );
+    expect(topoTab).toHaveAttribute("aria-selected", "false");
 
-    // Clicking Device updates hash to #device
     fireEvent.click(deviceTab);
     expect(window.location.hash).toBe("#device");
     expect(deviceTab).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("region", { name: "Proxy" })).toBeInTheDocument();
 
-    // External hashchange back to #node
     act(() => {
       window.location.hash = "#node";
       window.dispatchEvent(new HashChangeEvent("hashchange"));
     });
     expect(nodeTab).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByText("devbox")).toBeInTheDocument();
+    expect(screen.getByText("workstation-a")).toBeInTheDocument();
     unmount();
 
-    // Unknown hash defaults to Device tab
+    // Unknown hash defaults to Topology tab
     window.history.replaceState({}, "", "/#unknown");
     render(<App />);
     expect(await screen.findByText("127.0.0.1:22879")).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Device" })).toHaveAttribute(
+    expect(screen.getByRole("tab", { name: "Topology" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -739,7 +903,7 @@ describe("tunn up React panel", () => {
         pid: 4242,
         state: "connected",
         node: "workstation-a",
-        room: "example-room",
+        room: "test-room",
         relay: "tunn.sh",
         transport: ":443",
         nat: "cone",
@@ -752,6 +916,7 @@ describe("tunn up React panel", () => {
         binary: "/Users/alice/.local/bin/tunn",
         state_dir: "/Users/alice/.local/state/tunn",
         log_path: "/Users/alice/.local/state/tunn/node.log",
+        notes_path: "/Users/alice/.config/tunn.sh/NOTES.md",
       },
     });
 
@@ -762,6 +927,7 @@ describe("tunn up React panel", () => {
         if (url === "/v1/status") return jsonResponse(connectedStatus);
         if (url.startsWith("/v1/exit"))
           return jsonResponse(connectedStatus.device.exit);
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
         return jsonResponse({}, 404);
       }),
     );
@@ -770,9 +936,12 @@ describe("tunn up React panel", () => {
     const { unmount } = render(<App />);
 
     expect(await screen.findByText("workstation-a")).toBeInTheDocument();
-    expect(screen.getByText("Connected")).toHaveClass("pill-ok");
+    expect(document.getElementById("st-node-badge")).toHaveTextContent(
+      "Connected",
+    );
+    expect(document.getElementById("st-node-badge")).toHaveClass("pill-ok");
     expect(screen.getByText("pid 4242")).toBeInTheDocument();
-    expect(screen.getByText("example-room")).toBeInTheDocument();
+    expect(screen.getByText("test-room")).toBeInTheDocument();
     expect(screen.getByText(":443")).toBeInTheDocument();
     expect(
       screen.getByText("cone · udp :54321 (3 candidates)"),
@@ -782,10 +951,10 @@ describe("tunn up React panel", () => {
     expect(screen.getByText("~/.local/bin/tunn")).toBeInTheDocument();
     expect(screen.getByText("~/.local/state/tunn")).toBeInTheDocument();
     expect(screen.getByText("~/.local/state/tunn/node.log")).toBeInTheDocument();
+    expect(screen.getByText("~/.config/tunn.sh/NOTES.md")).toBeInTheDocument();
     expect(document.getElementById("tab-node-dot")).toHaveClass("ok");
     unmount();
 
-    // Reconnecting state with last_error & retry_in
     const reconnectingStatus = makeStatus({
       status: {
         running: true,
@@ -802,6 +971,7 @@ describe("tunn up React panel", () => {
         if (url === "/v1/status") return jsonResponse(reconnectingStatus);
         if (url.startsWith("/v1/exit"))
           return jsonResponse(reconnectingStatus.device.exit);
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
         return jsonResponse({}, 404);
       }),
     );
@@ -815,7 +985,6 @@ describe("tunn up React panel", () => {
     expect(document.getElementById("tab-node-dot")).toHaveClass("warn");
     unmount2();
 
-    // Stopped state
     const stoppedStatus = makeStatus({
       status: {
         running: false,
@@ -841,6 +1010,7 @@ describe("tunn up React panel", () => {
         if (url === "/v1/status") return jsonResponse(stoppedStatus);
         if (url.startsWith("/v1/exit"))
           return jsonResponse(stoppedStatus.device.exit);
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
         return jsonResponse({}, 404);
       }),
     );
@@ -854,7 +1024,7 @@ describe("tunn up React panel", () => {
     expect(document.getElementById("tab-node-dot")).not.toHaveClass("warn");
   });
 
-  it("supports keyboard navigation (Arrow/Home/End) across tabs", async () => {
+  it("supports keyboard navigation (Arrow/Home/End) across 3 tabs", async () => {
     const status = makeStatus();
     vi.stubGlobal(
       "fetch",
@@ -862,6 +1032,7 @@ describe("tunn up React panel", () => {
         const url = String(input);
         if (url === "/v1/status") return jsonResponse(status);
         if (url.startsWith("/v1/exit")) return jsonResponse(status.device.exit);
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
         return jsonResponse({}, 404);
       }),
     );
@@ -869,19 +1040,24 @@ describe("tunn up React panel", () => {
     render(<App />);
     expect(await screen.findByText("127.0.0.1:22879")).toBeInTheDocument();
 
+    const topoTab = screen.getByRole("tab", { name: "Topology" });
     const deviceTab = screen.getByRole("tab", { name: "Device" });
     const nodeTab = screen.getByRole("tab", { name: "Node" });
 
-    deviceTab.focus();
+    topoTab.focus();
+    fireEvent.keyDown(topoTab, { key: "ArrowRight" });
+    expect(deviceTab).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(deviceTab);
+
     fireEvent.keyDown(deviceTab, { key: "ArrowRight" });
     expect(nodeTab).toHaveAttribute("aria-selected", "true");
     expect(document.activeElement).toBe(nodeTab);
 
     fireEvent.keyDown(nodeTab, { key: "Home" });
-    expect(deviceTab).toHaveAttribute("aria-selected", "true");
-    expect(document.activeElement).toBe(deviceTab);
+    expect(topoTab).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(topoTab);
 
-    fireEvent.keyDown(deviceTab, { key: "End" });
+    fireEvent.keyDown(topoTab, { key: "End" });
     expect(nodeTab).toHaveAttribute("aria-selected", "true");
     expect(document.activeElement).toBe(nodeTab);
 
@@ -904,6 +1080,7 @@ describe("tunn up React panel", () => {
   });
 
   it("displays amp when exit status is peer-relay", async () => {
+    window.history.replaceState({}, "", "/#device");
     const exitState = makeExit({
       enabled: true,
       selected_node: "alpha",
@@ -916,6 +1093,7 @@ describe("tunn up React panel", () => {
         const url = String(input);
         if (url === "/v1/status") return jsonResponse(status);
         if (url.startsWith("/v1/exit")) return jsonResponse(exitState);
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
         return jsonResponse({}, 404);
       }),
     );

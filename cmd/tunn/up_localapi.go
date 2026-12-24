@@ -9,10 +9,14 @@ import (
 	"io/fs"
 	"maps"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"tunn.sh/internal/device"
+	"tunn.sh/internal/device/cli"
+	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/httprewrite"
@@ -27,6 +31,7 @@ func (rt *upRuntime) buildMux() *http.ServeMux {
 	mux.HandleFunc("/v1/web/rewrite", rt.handleWebRewrite)
 	mux.HandleFunc("/v1/web/rewrite-prompt", rt.handleWebRewritePrompt)
 	mux.HandleFunc("/v1/exit", rt.handleExit)
+	mux.HandleFunc("/v1/ping", rt.handlePing)
 	mux.HandleFunc("/v1/logs", rt.handleLogs)
 
 	sub, err := fs.Sub(uiFS, "webui/dist")
@@ -620,5 +625,177 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 			}
 		}
 	}
+	ds.Sessions = readLiveDialSessions(env.StateDir())
 	return ds
+}
+
+const upPingTimeout = 15 * time.Second
+
+type pingCall struct {
+	done chan struct{}
+	res  ping.PingResult
+	err  error
+}
+
+type pingReq struct {
+	Target string `json:"target"`
+}
+
+func isASCIIAlphaNum(c byte) bool {
+	return (c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9')
+}
+
+func validPingTarget(target string) bool {
+	if len(target) == 0 || len(target) > 128 {
+		return false
+	}
+	if !isASCIIAlphaNum(target[0]) || !isASCIIAlphaNum(target[len(target)-1]) {
+		return false
+	}
+	for i := 0; i < len(target); i++ {
+		c := target[i]
+		ok := isASCIIAlphaNum(c) || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+		if c == '.' && i > 0 && target[i-1] == '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func runInProcessPing(ctx context.Context, relay, target string, logw io.Writer) (ping.PingResult, error) {
+	if strings.TrimSpace(relay) == "" {
+		relay = upDefaultRelay
+	}
+	sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
+	if len(sshCmd) == 0 {
+		sshCmd = []string{"ssh"}
+	}
+	return ping.Ping(ctx, ping.PingConfig{
+		Relay:  relay,
+		Target: target,
+		Cache:  device.NewFileStore(env.CacheDir()),
+		Count:  3,
+		Log:    logw,
+		Transport: cli.NewTransport(cli.TransportConfig{
+			Relay:  relay,
+			Target: target,
+			Port:   "22",
+			SSH:    sshCmd,
+		}),
+	})
+}
+
+func (rt *upRuntime) handlePing(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		rt.pingMu.Lock()
+		results := make(map[string]ping.PingResult, len(rt.pingResults))
+		maps.Copy(results, rt.pingResults)
+		rt.pingMu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(struct {
+			Results map[string]ping.PingResult `json:"results"`
+		}{Results: results})
+		return
+
+	case http.MethodPost:
+		var req pingReq
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+		target := normalizeDialTarget(req.Target)
+		if !validPingTarget(target) {
+			writeJSONError(w, http.StatusBadRequest, "invalid target")
+			return
+		}
+
+		select {
+		case <-rt.shutdownCh:
+			writeJSONError(w, http.StatusServiceUnavailable, "shutting down")
+			return
+		default:
+		}
+
+		key := strings.ToLower(target)
+		rt.pingMu.Lock()
+		if rt.pingResults == nil {
+			rt.pingResults = make(map[string]ping.PingResult)
+		}
+		if rt.pingInFlight == nil {
+			rt.pingInFlight = make(map[string]*pingCall)
+		}
+		call := rt.pingInFlight[key]
+		if call == nil {
+			call = &pingCall{done: make(chan struct{})}
+			rt.pingInFlight[key] = call
+			relay := rt.relay
+			logw := rt.logw
+			shutdownCh := rt.shutdownCh
+			rt.pingMu.Unlock()
+
+			pingCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), upPingTimeout)
+			if shutdownCh != nil {
+				go func() {
+					select {
+					case <-shutdownCh:
+						cancel()
+					case <-pingCtx.Done():
+					}
+				}()
+			}
+
+			go func() {
+				defer cancel()
+				defer close(call.done)
+				defer func() {
+					rt.pingMu.Lock()
+					if rt.pingInFlight[key] == call {
+						delete(rt.pingInFlight, key)
+					}
+					rt.pingMu.Unlock()
+				}()
+				res, err := upPingRun(pingCtx, relay, target, logw)
+				call.res = res
+				call.err = err
+
+				if err == nil {
+					rt.pingMu.Lock()
+					rt.pingResults[key] = res
+					rt.pingMu.Unlock()
+				}
+			}()
+		} else {
+			rt.pingMu.Unlock()
+		}
+
+		select {
+		case <-call.done:
+		case <-r.Context().Done():
+			writeJSONError(w, http.StatusRequestTimeout, "request cancelled")
+			return
+		}
+
+		if call.err != nil {
+			writeJSONError(w, http.StatusBadGateway, call.err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(call.res)
+		return
+
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
