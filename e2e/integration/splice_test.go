@@ -233,6 +233,7 @@ func (h *spliceHarness) connectNode() {
 		"TUNN_CACHE="+filepath.Join(h.dir, "cache-gpu"),
 		"TUNN_STATE="+filepath.Join(h.dir, "cache-gpu"),
 		"TUNN_DATA="+filepath.Join(h.dir, "data-gpu"),
+		"TUNN_CONFIG="+filepath.Join(h.dir, "home-gpu", ".config", "tunn.sh"),
 		"HOME="+filepath.Join(h.dir, "home-gpu"))
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

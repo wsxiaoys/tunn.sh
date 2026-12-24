@@ -209,6 +209,13 @@ func newMesh(t *testing.T) *mesh {
 	return newMeshWith(t, func(ms []member) []member { return ms })
 }
 
+// configDir is identity id's tunn.sh config directory. Children get it as
+// TUNN_CONFIG so an ambient XDG_CONFIG_HOME on the runner cannot redirect
+// the node away from its per-identity HOME.
+func (m *mesh) configDir(id string) string {
+	return filepath.Join(m.dir, "home-"+id, ".config", "tunn.sh")
+}
+
 // newMeshNoWeb is newMesh with the browser relay off (no --web-addr), so
 // a test can prove node invites work without it.
 func newMeshNoWeb(t *testing.T) *mesh {
@@ -277,7 +284,7 @@ Host *
 		}
 	}
 
-	notesPath := filepath.Join(m.dir, "home-gpu", ".config", "tunn.sh", "NOTES.md")
+	notesPath := filepath.Join(m.configDir("gpu"), "NOTES.md")
 	if err := os.MkdirAll(filepath.Dir(notesPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -372,6 +379,7 @@ func (m *mesh) connectArgs(id, flags string, extraEnv ...string) *exec.Cmd {
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
 		"TUNN_STATE="+filepath.Join(m.dir, "cache-"+id),
 		"TUNN_DATA="+filepath.Join(m.dir, "data-"+id),
+		"TUNN_CONFIG="+m.configDir(id),
 		"HOME="+filepath.Join(m.dir, "home-"+id))
 	cmd.Env = append(cmd.Env, extraEnv...)
 	cmd.Stdout, cmd.Stderr = log, log
@@ -781,6 +789,7 @@ func (m *mesh) refusedConnect(id string) (result, string) {
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
 		"TUNN_STATE="+filepath.Join(m.dir, "cache-"+id),
 		"TUNN_DATA="+filepath.Join(m.dir, "data-"+id),
+		"TUNN_CONFIG="+m.configDir(id),
 		"HOME="+filepath.Join(m.dir, "home-"+id))
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
