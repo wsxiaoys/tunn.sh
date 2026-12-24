@@ -6,6 +6,7 @@ import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart
 /// The actions the page-actions (`⋮`) sheet can pop.
 enum BrowserPageAction {
   toggleStandalone,
+  floatToTerminal,
   toggleRewriteHost,
   copyUrl,
   findInPage,
@@ -33,6 +34,7 @@ class BrowserPageActionsSheet extends StatelessWidget {
     this.canRewriteHost = false,
     this.rewriteHostEnabled = false,
     this.rewriteHostTarget,
+    this.showFloatToTerminal = false,
     super.key,
   });
 
@@ -69,6 +71,10 @@ class BrowserPageActionsSheet extends StatelessWidget {
 
   /// Display target for the rewritten `Host` header (e.g. `localhost:5173`).
   final String? rewriteHostTarget;
+
+  /// Whether to show the "Minimize to floating window" row (shown when opened
+  /// from a terminal session).
+  final bool showFloatToTerminal;
 
   /// The zoom rendered as a whole percent, e.g. `100%`.
   String get _zoomLabel => '${(pageZoom * 100).round()}%';
@@ -134,6 +140,18 @@ class BrowserPageActionsSheet extends StatelessWidget {
                   Navigator.of(context).pop(BrowserPageAction.toggleStandalone)
               : null,
         ),
+        if (showFloatToTerminal)
+          _SheetActionTile(
+            key: const ValueKey('page-action-float'),
+            enabled: canCopyUrl,
+            icon: Icons.picture_in_picture_alt_rounded,
+            label: 'Minimize to floating window',
+            onTap: canCopyUrl
+                ? () => Navigator.of(
+                    context,
+                  ).pop(BrowserPageAction.floatToTerminal)
+                : null,
+          ),
         if (showRewriteHost)
           _SheetActionTile(
             key: const ValueKey('page-action-rewrite-host'),

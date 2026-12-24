@@ -362,5 +362,75 @@ void main() {
         expect(listenerEvicted.length, evicted.length);
       },
     );
+
+    test(
+      'TerminalFloatingItem.idForBrowser, isBrowser, and floatedBrowserTabIds()',
+      () {
+        final ctrl = TerminalFloatingController();
+        addTearDown(ctrl.dispose);
+
+        final now = DateTime.utc(2026, 12, 24);
+        final browserItemA = TerminalFloatingItem(
+          id: TerminalFloatingItem.idForBrowser('tab-10'),
+          nodeId: 'node-a',
+          path: 'https://example.com/docs',
+          previewUrl: 'https://example.com/docs',
+          browserTabId: 'tab-10',
+          title: 'Example Docs',
+          subtitle: 'example.com/docs',
+          kind: TerminalFloatingItemKind.browser,
+          floatedAt: now,
+        );
+        final browserItemB = TerminalFloatingItem(
+          id: TerminalFloatingItem.idForBrowser('tab-20'),
+          nodeId: 'node-b',
+          path: 'https://github.com/org/repo',
+          previewUrl: 'https://github.com/org/repo',
+          browserTabId: 'tab-20',
+          title: 'GitHub',
+          subtitle: 'github.com/org/repo',
+          kind: TerminalFloatingItemKind.browser,
+          floatedAt: now,
+        );
+        final devPreviewItem = TerminalFloatingItem(
+          id: TerminalFloatingItem.idForDevPreview('node-a.tunn:5173'),
+          nodeId: 'node-a',
+          path: 'http://node-a.tunn:5173',
+          previewUrl: 'http://node-a.tunn:5173',
+          browserTabId: 'ephemeral-1',
+          title: ':5173 · node-a',
+          subtitle: 'http://node-a.tunn:5173',
+          kind: TerminalFloatingItemKind.devPreview,
+          floatedAt: now,
+        );
+        final browserWithoutTabId = TerminalFloatingItem(
+          id: TerminalFloatingItem.idForBrowser('empty'),
+          nodeId: 'node-b',
+          path: 'https://example.org',
+          title: 'No Tab Id',
+          subtitle: 'example.org',
+          kind: TerminalFloatingItemKind.browser,
+          browserTabId: '',
+          floatedAt: now,
+        );
+
+        expect(browserItemA.id, 'browser:tab-10');
+        expect(browserItemA.isBrowser, isTrue);
+        expect(browserItemA.isDevPreview, isFalse);
+        expect(browserItemA.isFile, isFalse);
+        expect(browserItemA.isDiff, isFalse);
+        expect(devPreviewItem.isBrowser, isFalse);
+
+        ctrl.floatItem(browserItemA);
+        ctrl.floatItem(browserItemB);
+        ctrl.floatItem(devPreviewItem);
+        ctrl.floatItem(browserWithoutTabId);
+
+        expect(ctrl.floatedBrowserTabIds(), {'tab-10', 'tab-20'});
+
+        ctrl.removeItem('node-a', browserItemA.id);
+        expect(ctrl.floatedBrowserTabIds(), {'tab-20'});
+      },
+    );
   });
 }

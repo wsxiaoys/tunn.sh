@@ -4,9 +4,9 @@ import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 /// Which horizontal edge of the terminal viewport the floating bubble docks to.
 enum TerminalFloatingDockEdge { left, right }
 
-/// Distinguishes floated file viewers, git diffs, and minimized Dev Preview
-/// sessions.
-enum TerminalFloatingItemKind { file, diff, devPreview }
+/// Distinguishes floated file viewers, git diffs, minimized Dev Preview
+/// sessions, and minimized external browser windows.
+enum TerminalFloatingItemKind { file, diff, devPreview, browser }
 
 /// Ephemeral snapshot of a minimized terminal file viewer, git diff viewer, or
 /// Dev Preview session docked to the edge of the terminal viewport.
@@ -47,6 +47,9 @@ class TerminalFloatingItem {
   /// Deterministic identity for deduplicating floated Dev Preview sessions.
   static String idForDevPreview(String hostLabel) => 'preview:$hostLabel';
 
+  /// Deterministic identity for deduplicating floated external browser windows.
+  static String idForBrowser(String tabId) => 'browser:$tabId';
+
   final String id;
   final String nodeId;
   final String path;
@@ -71,6 +74,7 @@ class TerminalFloatingItem {
   bool get isFile => kind == TerminalFloatingItemKind.file;
   bool get isDiff => kind == TerminalFloatingItemKind.diff;
   bool get isDevPreview => kind == TerminalFloatingItemKind.devPreview;
+  bool get isBrowser => kind == TerminalFloatingItemKind.browser;
   int get commentCount => comments.length;
 
   TerminalFloatingItem copyWith({

@@ -302,6 +302,10 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
       return;
     }
     widget.workspace.floatingWindows.setTucked(true);
+    if (found.isBrowser) {
+      widget.deps.onRestoreFloatedBrowser?.call(found);
+      return;
+    }
     if (found.isDevPreview) {
       final tabId = found.browserTabId;
       final wasDead =

@@ -49,6 +49,7 @@ class BrowserPage extends StatefulWidget {
     this.quickPorts = defaultBrowserPorts,
     this.onExitToHub,
     this.onOpenDiagnostics,
+    this.onFloatToTerminal,
     this.tabBodyBuilder,
     super.key,
   });
@@ -75,6 +76,10 @@ class BrowserPage extends StatefulWidget {
 
   /// Opens the global Network diagnostics page from the Browser's Network sheet.
   final VoidCallback? onOpenDiagnostics;
+
+  /// Minimizes the current page into the terminal's floating dock. Null when
+  /// opened outside a terminal session, hiding the float control.
+  final VoidCallback? onFloatToTerminal;
 
   /// Optional custom body builder for rendering a tab (used in widget tests /
   /// visual mocks when no platform WebView is mounted).
@@ -617,6 +622,7 @@ class _BrowserPageState extends State<BrowserPage>
                     onReload: _reloadActive,
                     onStop: _stopActive,
                     onTapExitBadge: () => unawaited(_openExitPicker()),
+                    onFloatToTerminal: widget.onFloatToTerminal,
                   ),
                 ),
           body: TunnBackdrop(

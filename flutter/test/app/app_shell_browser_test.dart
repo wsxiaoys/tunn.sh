@@ -15,9 +15,11 @@ import 'package:tunn_app/features/browser/presentation/widgets/browser_hub_sheet
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 
 import '../support/core_doubles.dart';
 import '../support/room_doubles.dart';
@@ -943,6 +945,255 @@ void main() {
         expect(find.byType(BrowserPage), findsNothing);
         expect(browserWs.tabCount, 0);
         expect(browserWs.tabs, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'terminal external link -> float to terminal -> restore -> dismiss lifecycle',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        late final SocksSyncCoordinator socksSync;
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => socksSync.ensureProxy(),
+          storage: storage,
+        );
+        socksSync = SocksSyncCoordinator(
+          roomController: controller,
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+        );
+        final terminalWs = TerminalWorkspaceController(
+          FakeTerminalRepository(),
+        );
+        addTearDown(() {
+          socksSync.dispose();
+          browserWs.dispose();
+          terminalWs.dispose();
+        });
+
+        // Pre-open a persistent Browser tab so we verify it is preserved and
+        // never evicted.
+        final persistentTab = browserWs.newTab(
+          url: 'http://laptop.tunn:3000',
+        );
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+            workspaceController: terminalWs,
+          ),
+        );
+        await settle(tester);
+        await openRoomTab(tester);
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+
+        final nodeId = terminalWs.activeSession!.host.id;
+
+        // Open an external link from the terminal.
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.deps.onOpenBrowserUrl!('https://github.com/org/repo/pull/42');
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+        expect(browserWs.tabCount, 2);
+        final floatedTab = browserWs.activeTab!;
+        expect(floatedTab.transient, isTrue);
+
+        // Tap the float button to minimize back into the terminal dock.
+        final floatBtn = find.byKey(const ValueKey('browser-float-button'));
+        expect(floatBtn, findsOneWidget);
+        await tester.tap(floatBtn);
+        await settle(tester);
+
+        // Returned to TerminalPage; transient tab is kept alive, floating item
+        // is registered on the active node, and previous persistent tab is
+        // restored as active so regular Browser stays on the persistent tab.
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(browserWs.tabById(floatedTab.id), isNotNull);
+        expect(browserWs.activeTab?.id, persistentTab.id);
+
+        final floatedItems = terminalWs.floatingWindows.itemsForNode(nodeId);
+        expect(floatedItems, hasLength(1));
+        expect(floatedItems.single.kind, TerminalFloatingItemKind.browser);
+        expect(floatedItems.single.browserTabId, floatedTab.id);
+        expect(floatedItems.single.id, TerminalFloatingItem.idForBrowser(floatedTab.id));
+        expect(floatedItems.single.previewUrl, 'https://github.com/org/repo/pull/42');
+
+        // Expand the floating dock and tap the card to restore BrowserPage.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await settle(tester);
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(floatedItems.single.id)),
+        );
+        await settle(tester);
+
+        expect(find.byType(BrowserPage), findsOneWidget);
+        expect(browserWs.activeTab?.id, floatedTab.id);
+
+        // Pop without floating: floated item stays in dock and tab stays alive.
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(terminalWs.floatingWindows.itemsForNode(nodeId), hasLength(1));
+        expect(browserWs.tabById(floatedTab.id), isNotNull);
+        expect(browserWs.activeTab?.id, persistentTab.id);
+
+        // Dismiss the floating card: closes the transient tab, keeps persistent.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await settle(tester);
+        await tester.tap(
+          find.byKey(
+            TerminalFloatingDock.cardCloseKeyFor(floatedItems.single.id),
+          ),
+        );
+        await settle(tester);
+
+        expect(terminalWs.floatingWindows.itemsForNode(nodeId), isEmpty);
+        expect(browserWs.tabById(floatedTab.id), isNull);
+        expect(browserWs.tabById(persistentTab.id), isNotNull);
+      },
+    );
+
+    testWidgets(
+      'evicting a floated persistent browser tab never closes the persistent tab',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        late final SocksSyncCoordinator socksSync;
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => socksSync.ensureProxy(),
+          storage: storage,
+        );
+        socksSync = SocksSyncCoordinator(
+          roomController: controller,
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+        );
+        final terminalWs = TerminalWorkspaceController(
+          FakeTerminalRepository(),
+        );
+        addTearDown(() {
+          socksSync.dispose();
+          browserWs.dispose();
+          terminalWs.dispose();
+        });
+
+        final persistentTab = browserWs.newTab(
+          url: 'http://laptop.tunn:3000',
+        );
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+            workspaceController: terminalWs,
+          ),
+        );
+        await settle(tester);
+        await openRoomTab(tester);
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+
+        final nodeId = terminalWs.activeSession!.host.id;
+
+        // Open a transient link, then switch to the persistent tab and float it.
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.deps.onOpenBrowserUrl!('https://example.com');
+        await settle(tester);
+        browserWs.switchTab(persistentTab.id);
+        await settle(tester);
+
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settle(tester);
+
+        final floated = terminalWs.floatingWindows.itemsForNode(nodeId).single;
+        expect(floated.browserTabId, persistentTab.id);
+
+        // Dismiss the floating item -> persistent tab must remain open.
+        terminalWs.floatingWindows.removeItem(nodeId, floated.id);
+        await settle(tester);
+
+        expect(browserWs.tabById(persistentTab.id), isNotNull);
+        expect(browserWs.tabCount, 1);
+      },
+    );
+
+    testWidgets(
+      'closing a restored floated tab inside BrowserPage removes its floating item on pop',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        late final SocksSyncCoordinator socksSync;
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => socksSync.ensureProxy(),
+          storage: storage,
+        );
+        socksSync = SocksSyncCoordinator(
+          roomController: controller,
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+        );
+        final terminalWs = TerminalWorkspaceController(
+          FakeTerminalRepository(),
+        );
+        addTearDown(() {
+          socksSync.dispose();
+          browserWs.dispose();
+          terminalWs.dispose();
+        });
+
+        // Keep one persistent tab so closing the transient tab doesn't auto-pop
+        // to the hub before we pop back.
+        browserWs.newTab(url: 'http://laptop.tunn:3000');
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+            workspaceController: terminalWs,
+          ),
+        );
+        await settle(tester);
+        await openRoomTab(tester);
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+
+        final nodeId = terminalWs.activeSession!.host.id;
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.deps.onOpenBrowserUrl!('https://example.org/docs');
+        await settle(tester);
+        final transientTab = browserWs.activeTab!;
+
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settle(tester);
+        final floated = terminalWs.floatingWindows.itemsForNode(nodeId).single;
+
+        // Restore the floated browser item.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await settle(tester);
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(floated.id)),
+        );
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+
+        // Close that transient tab while inside BrowserPage, then pop back.
+        await browserWs.closeTab(transientTab.id);
+        await settle(tester);
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(terminalWs.floatingWindows.itemsForNode(nodeId), isEmpty);
       },
     );
   });

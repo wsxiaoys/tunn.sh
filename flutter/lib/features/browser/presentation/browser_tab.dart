@@ -268,6 +268,10 @@ class BrowserTab extends ChangeNotifier {
   /// Clears every site's cookies, cache, and local storage.
   Future<void> clearSiteData() => driver.clearSiteData();
 
+  /// Captures the visible web view viewport as PNG bytes, or null when
+  /// unattached or capture failed.
+  Future<Uint8List?> takeSnapshot() => driver.takeSnapshot();
+
   /// Re-points this tab's web view at [endpoint], after a foreground resume
   /// re-bound the room proxy's loopback listener on a new port.
   Future<void> updateProxy(TunnSocksEndpoint endpoint) => driver.updateProxy(

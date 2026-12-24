@@ -54,6 +54,7 @@ void main() {
     RoomController roomController, {
     String? initialUrl,
     void Function({bool focusAddress})? onExitToHub,
+    VoidCallback? onFloatToTerminal,
   }) {
     return MaterialApp(
       theme: AppTheme.build(
@@ -66,6 +67,7 @@ void main() {
         palette: AppPalette.catppuccin,
         initialUrl: initialUrl,
         onExitToHub: onExitToHub,
+        onFloatToTerminal: onFloatToTerminal,
       ),
     );
   }
@@ -79,6 +81,7 @@ void main() {
     String? initialUrl,
     String? url,
     void Function({bool focusAddress})? onExitToHub,
+    VoidCallback? onFloatToTerminal,
     bool settle = true,
   }) async {
     final browserWorkspace = workspace(
@@ -99,6 +102,7 @@ void main() {
         roomController,
         initialUrl: initialUrl,
         onExitToHub: onExitToHub,
+        onFloatToTerminal: onFloatToTerminal,
       ),
     );
     if (settle) {
@@ -1798,6 +1802,65 @@ void main() {
       expect(findCounter(tester), '1/2');
     },
   );
+
+  group('float to terminal controls', () {
+    testWidgets('hidden when onFloatToTerminal is null', (tester) async {
+      await pumpBrowser(tester, url: 'https://example.com');
+      expect(find.byKey(const ValueKey('browser-float-button')), findsNothing);
+
+      await tester.tap(find.byTooltip('More'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('page-action-float')), findsNothing);
+      expect(find.text('Minimize to floating window'), findsNothing);
+    });
+
+    testWidgets(
+      'shown in top bar and actions sheet when onFloatToTerminal is provided',
+      (tester) async {
+        var floatCalls = 0;
+        await pumpBrowser(
+          tester,
+          url: 'https://example.com/guide',
+          onFloatToTerminal: () => floatCalls += 1,
+        );
+
+        final floatBtn = find.byKey(const ValueKey('browser-float-button'));
+        expect(floatBtn, findsOneWidget);
+        await tester.tap(floatBtn);
+        await tester.pump();
+        expect(floatCalls, 1);
+
+        // Also accessible via the More page-actions sheet (e.g. in fullscreen).
+        await tester.tap(find.byTooltip('More'));
+        await tester.pumpAndSettle();
+        final sheetRow = find.byKey(const ValueKey('page-action-float'));
+        expect(sheetRow, findsOneWidget);
+        expect(find.text('Minimize to floating window'), findsOneWidget);
+        await tester.tap(sheetRow);
+        await tester.pumpAndSettle();
+        expect(floatCalls, 2);
+      },
+    );
+
+    testWidgets(
+      'float button is disabled when there is no active page URL',
+      (tester) async {
+        var floatCalls = 0;
+        await pumpBrowser(
+          tester,
+          onFloatToTerminal: () => floatCalls += 1,
+        );
+
+        final floatBtnFinder = find.byKey(
+          const ValueKey('browser-float-button'),
+        );
+        expect(floatBtnFinder, findsOneWidget);
+        final iconButton = tester.widget<IconButton>(floatBtnFinder);
+        expect(iconButton.onPressed, isNull);
+        expect(floatCalls, 0);
+      },
+    );
+  });
 }
 
 /// A valid 1×1 PNG as a `data:` URI, standing in for a captured favicon.

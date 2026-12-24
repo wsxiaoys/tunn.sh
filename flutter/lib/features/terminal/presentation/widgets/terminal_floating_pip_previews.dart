@@ -4,10 +4,10 @@ import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 
-/// Returns the icon representing [item]'s kind (Dev Preview, git diff, image,
-/// markdown document, or code/text).
+/// Returns the icon representing [item]'s kind (Dev Preview, external browser,
+/// git diff, image, markdown document, or code/text).
 IconData terminalFloatingItemIcon(TerminalFloatingItem item) {
-  if (item.isDevPreview) {
+  if (item.isDevPreview || item.isBrowser) {
     return Icons.language_rounded;
   }
   if (item.isDiff) {
@@ -59,7 +59,7 @@ class PipPreviewBody extends StatelessWidget {
       );
     }
 
-    if (item.isDevPreview) {
+    if (item.isDevPreview || item.isBrowser) {
       return _placeholder(terminalFloatingItemIcon(item));
     }
 

@@ -1278,6 +1278,34 @@ void main() {
       expect(controller.tabs, [first, second]);
       expect(controller.activeTab, same(first));
     });
+
+    test('closeTransientTabs(keepTabIds:) preserves kept transient tabs and tabById looks up tabs',
+        () async {
+      final controller = build();
+      final persistent = controller.newTab(url: a);
+      final keptTransient = controller.newTab(url: t1, transient: true);
+      final droppedTransient = controller.newTab(url: t2, transient: true);
+
+      expect(controller.tabById(persistent.id), same(persistent));
+      expect(controller.tabById(keptTransient.id), same(keptTransient));
+      expect(controller.tabById('missing-tab'), isNull);
+
+      // Keep one transient tab alive while closing the other.
+      controller.switchTab(keptTransient.id);
+      await controller.closeTransientTabs(keepTabIds: {keptTransient.id});
+
+      expect(controller.tabs, [persistent, keptTransient]);
+      expect(controller.activeTab, same(keptTransient));
+      expect(controller.tabById(keptTransient.id), same(keptTransient));
+      expect(controller.tabById(droppedTransient.id), isNull);
+
+      // Calling again with the same keepTabIds is a no-op.
+      var notifications = 0;
+      controller.addListener(() => notifications += 1);
+      await controller.closeTransientTabs(keepTabIds: {keptTransient.id});
+      expect(notifications, 0);
+      expect(controller.tabs, [persistent, keptTransient]);
+    });
   });
 
   group('sub-state isolation', () {
