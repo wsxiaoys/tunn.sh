@@ -97,17 +97,32 @@
   box-sizing: border-box;
 }
 
+html {
+  scrollbar-gutter: stable;
+}
+
 html,
 body {
   margin: 0;
   padding: 0;
   min-height: 100%;
+  overflow-x: clip;
   background: var(--kb-bg);
   color: var(--kb-ink);
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
+}
+
+.tab-btn,
+.btn,
+.btn-copy,
+.seg-btn,
+.switch,
+.topo-node-hit,
+.chip-toggle {
+  -webkit-tap-highlight-color: transparent;
 }
 
 code,
@@ -485,8 +500,15 @@ pre,
   gap: 14px;
 }
 
-.card-head,
-.hero-head {
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hero-head,
+.topo-card-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -806,7 +828,7 @@ pre,
   display: grid;
   grid-template-columns: 98px minmax(0, 1fr);
   gap: 8px 12px;
-  align-items: center;
+  align-items: start;
 }
 
 .kv dt {
@@ -816,6 +838,8 @@ pre,
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--kb-ink-muted);
+  padding-top: 3px;
+  line-height: 1.45;
 }
 
 .kv dd {
@@ -832,10 +856,22 @@ pre,
 }
 
 .mono-trunc {
+  display: block;
+  max-width: 100%;
   font-size: 12.5px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+}
+
+.copy-row .mono-trunc {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.inline-meta .mono-trunc {
+  flex: 0 1 auto;
   min-width: 0;
 }
 
@@ -1324,14 +1360,22 @@ pre,
 
 @media (max-width: 960px) {
   .topbar-inner {
-    grid-template-columns: 1fr;
-    justify-items: stretch;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px 12px;
   }
-  .tab-bar {
-    justify-self: center;
+  .topbar-brand {
+    grid-column: 1;
+    grid-row: 1;
   }
   .topbar-right {
-    justify-content: space-between;
+    grid-column: 2;
+    grid-row: 1;
+    justify-content: flex-end;
+  }
+  .tab-bar {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: center;
   }
   .device-grid {
     grid-template-columns: 1fr;
@@ -1344,5 +1388,137 @@ pre,
   }
   .endpoint-plates {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .topbar-inner {
+    padding: 10px 14px;
+    gap: 10px 8px;
+  }
+  .endpoint-tag {
+    display: none;
+  }
+  .topbar-brand {
+    gap: 7px;
+  }
+  .brand-mark {
+    width: 24px;
+    height: 24px;
+  }
+  .topbar-brand h1 {
+    font-size: 14px;
+    white-space: nowrap;
+  }
+  .topbar-right {
+    gap: 5px;
+  }
+  .topbar-right .status-lamp {
+    height: 28px;
+    padding: 0 6px;
+    font-size: 9.5px;
+    gap: 4px;
+  }
+  .seg-group {
+    height: 28px;
+  }
+  .seg-btn {
+    padding: 0 5.5px;
+    font-size: 9.5px;
+  }
+  #refresh-status {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+  }
+  #refresh-status span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  .tab-bar {
+    width: 100%;
+    justify-self: stretch;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .tab-btn {
+    justify-content: center;
+    height: 34px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+  .container {
+    padding: 14px;
+    gap: 14px;
+  }
+  .tab-panel {
+    gap: 14px;
+  }
+  .card {
+    padding: 14px;
+    gap: 12px;
+    box-shadow: 3px 3px 0 var(--kb-shadow);
+  }
+  .kpi-grid {
+    gap: 10px;
+  }
+  .kpi-plate {
+    padding: 10px 12px;
+  }
+  .kpi-value {
+    font-size: 13.5px;
+  }
+  .kpi-sub {
+    font-size: 11px;
+    gap: 4px;
+  }
+  .topo-card-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .inspector-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  #inspector-ping-btn {
+    width: 100%;
+    height: 36px;
+  }
+  .kv {
+    grid-template-columns: 78px minmax(0, 1fr);
+    gap: 8px 10px;
+  }
+  .switch-row {
+    padding: 10px 12px;
+    gap: 10px;
+  }
+  .rewrite-row {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .rewrite-row-actions {
+    margin-left: auto;
+  }
+  .logs-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .node-hero-row {
+    gap: 12px;
+    padding: 10px 12px;
+  }
+  .critter-frame {
+    width: 54px;
+    height: 54px;
   }
 }

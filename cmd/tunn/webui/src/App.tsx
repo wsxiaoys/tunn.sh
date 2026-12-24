@@ -54,7 +54,7 @@ export function App() {
     setActiveTab(tab);
     const targetHash = `#${tab}`;
     if (window.location.hash.toLowerCase() !== targetHash) {
-      window.location.hash = targetHash;
+      window.history.replaceState(null, "", targetHash);
     }
   }, []);
 

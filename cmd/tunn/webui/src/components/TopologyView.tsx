@@ -170,7 +170,7 @@ export function TopologyView({
 
       {/* Isometric Room Topology Map + Inspector Bar */}
       <section className="card" aria-labelledby="topology-heading">
-        <div className="card-head">
+        <div className="card-head topo-card-head">
           <div>
             <div className="title-row">
               <h2 id="topology-heading">Room Topology</h2>
@@ -214,7 +214,7 @@ export function TopologyView({
           nodes={nodes}
           exitData={exitData}
           sessions={sessions}
-          selectedNode={selectedName}
+          selectedNode={inspected?.name ?? null}
           onSelectNode={setSelectedName}
         />
 
