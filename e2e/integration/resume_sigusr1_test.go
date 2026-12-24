@@ -46,6 +46,7 @@ func (m *directMesh) startDaemonSubprocess(t *testing.T) *daemonProc {
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-node"),
 		"TUNN_STATE="+filepath.Join(m.dir, "state-node"),
 		"TUNN_DATA="+filepath.Join(m.dir, "data-node"),
+		"TUNN_CONFIG="+filepath.Join(homeDir, ".config", "tunn.sh"),
 		"HOME="+homeDir,
 		"TUNN_STUN=off",
 		"TUNN_STUN_SECONDARY=off",
