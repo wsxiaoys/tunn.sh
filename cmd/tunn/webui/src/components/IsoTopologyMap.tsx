@@ -43,6 +43,213 @@ function pts(points: Pt[]): string {
   return points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
 }
 
+function hashNodeName(name: string): number {
+  let h = 2166136261;
+  const s = name.toLowerCase();
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+const NODE_TINTS = [
+  "var(--kb-node-tint-0)",
+  "var(--kb-node-tint-1)",
+  "var(--kb-node-tint-2)",
+  "var(--kb-node-tint-3)",
+  "var(--kb-node-tint-4)",
+  "var(--kb-node-tint-5)",
+] as const;
+
+function IsoBoxZ({
+  u,
+  v,
+  hw,
+  hd,
+  z0,
+  h,
+  topFill,
+  leftFill,
+  rightFill,
+  stroke = "var(--kb-border)",
+  strokeWidth = 1.3,
+  cx,
+  cy,
+}: {
+  u: number;
+  v: number;
+  hw: number;
+  hd: number;
+  z0: number;
+  h: number;
+  topFill: string;
+  leftFill: string;
+  rightFill: string;
+  stroke?: string;
+  strokeWidth?: number;
+  cx: number;
+  cy: number;
+}) {
+  const z1 = z0 + h;
+  const t0 = iso(u - hw, v - hd, z1, cx, cy);
+  const t1 = iso(u + hw, v - hd, z1, cx, cy);
+  const t2 = iso(u + hw, v + hd, z1, cx, cy);
+  const t3 = iso(u - hw, v + hd, z1, cx, cy);
+
+  const b1 = iso(u + hw, v - hd, z0, cx, cy);
+  const b2 = iso(u + hw, v + hd, z0, cx, cy);
+  const b3 = iso(u - hw, v + hd, z0, cx, cy);
+
+  return (
+    <g>
+      <polygon
+        points={pts([t3, t2, b2, b3])}
+        fill={leftFill}
+        stroke={stroke}
+        strokeWidth={strokeWidth}
+        strokeLinejoin="round"
+      />
+      <polygon
+        points={pts([t2, t1, b1, b2])}
+        fill={rightFill}
+        stroke={stroke}
+        strokeWidth={strokeWidth}
+        strokeLinejoin="round"
+      />
+      <polygon
+        points={pts([t0, t1, t2, t3])}
+        fill={topFill}
+        stroke={stroke}
+        strokeWidth={strokeWidth}
+        strokeLinejoin="round"
+      />
+    </g>
+  );
+}
+
+/**
+ * Renders one of 6 deterministic Kitbash isometric station silhouettes seeded
+ * from `name`: console, rack, arch, pods, machine, or crates.
+ */
+function IsoStation({
+  name,
+  u,
+  v,
+  isSelected,
+  isExit,
+  dotColor,
+  cx,
+  cy,
+}: {
+  name: string;
+  u: number;
+  v: number;
+  isSelected: boolean;
+  isExit?: boolean;
+  dotColor: string;
+  cx: number;
+  cy: number;
+}) {
+  const h = hashNodeName(name);
+  const variant = h % 6;
+  const tint = NODE_TINTS[(h >>> 3) % NODE_TINTS.length];
+  const baseStroke = isSelected || isExit ? "var(--kb-signal)" : "var(--kb-border)";
+  const baseStrokeW = isSelected || isExit ? 2 : 1.3;
+  const accentTop = isSelected || isExit ? "var(--kb-signal-soft)" : tint;
+
+  // Base plinth shared by all variants
+  const plinthH = 0.24;
+
+  if (variant === 0) {
+    // 0: Console workstation with recessed screen
+    const beacon = iso(u + 0.14, v - 0.14, plinthH + 0.72, cx, cy);
+    const scr0 = iso(u - 0.24, v + 0.34, plinthH + 0.56, cx, cy);
+    const scr1 = iso(u + 0.14, v + 0.34, plinthH + 0.56, cx, cy);
+    const scr2 = iso(u + 0.14, v + 0.34, plinthH + 0.2, cx, cy);
+    const scr3 = iso(u - 0.24, v + 0.34, plinthH + 0.2, cx, cy);
+    return (
+      <g data-station-variant="console">
+        <IsoBoxZ u={u} v={v} hw={0.58} hd={0.58} z0={0} h={plinthH} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" stroke={baseStroke} strokeWidth={baseStrokeW} cx={cx} cy={cy} />
+        <IsoBoxZ u={u} v={v} hw={0.34} hd={0.34} z0={plinthH} h={0.72} topFill={accentTop} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        <polygon points={pts([scr0, scr1, scr2, scr3])} fill="var(--kb-surface-muted)" stroke="var(--kb-border)" strokeWidth="1" />
+        <circle cx={beacon.x} cy={beacon.y} r="3.8" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
+      </g>
+    );
+  }
+
+  if (variant === 1) {
+    // 1: Tall server rack with 3 ventilation slits
+    const beacon = iso(u, v, plinthH + 1.08, cx, cy);
+    const slits = [0.28, 0.52, 0.76].map((zOff) => {
+      const a = iso(u - 0.2, v + 0.3, plinthH + zOff, cx, cy);
+      const b = iso(u + 0.18, v + 0.3, plinthH + zOff, cx, cy);
+      return <line key={zOff} x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke="var(--kb-border)" strokeWidth="1.2" />;
+    });
+    return (
+      <g data-station-variant="rack">
+        <IsoBoxZ u={u} v={v} hw={0.58} hd={0.58} z0={0} h={plinthH} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" stroke={baseStroke} strokeWidth={baseStrokeW} cx={cx} cy={cy} />
+        <IsoBoxZ u={u} v={v} hw={0.3} hd={0.3} z0={plinthH} h={1.08} topFill={accentTop} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        {slits}
+        <circle cx={beacon.x} cy={beacon.y} r="3.8" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
+      </g>
+    );
+  }
+
+  if (variant === 2) {
+    // 2: Scanner / portal arch (twin pillars + overhead beam)
+    const beacon = iso(u, v, plinthH + 0.96, cx, cy);
+    return (
+      <g data-station-variant="arch">
+        <IsoBoxZ u={u} v={v} hw={0.58} hd={0.58} z0={0} h={plinthH} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" stroke={baseStroke} strokeWidth={baseStrokeW} cx={cx} cy={cy} />
+        <IsoBoxZ u={u - 0.24} v={v} hw={0.12} hd={0.28} z0={plinthH} h={0.72} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        <IsoBoxZ u={u + 0.24} v={v} hw={0.12} hd={0.28} z0={plinthH} h={0.72} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        <IsoBoxZ u={u} v={v} hw={0.38} hd={0.28} z0={plinthH + 0.72} h={0.24} topFill={accentTop} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        <circle cx={beacon.x} cy={beacon.y} r="3.8" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
+      </g>
+    );
+  }
+
+  if (variant === 3) {
+    // 3: Dual compute pods side by side
+    const beacon = iso(u + 0.18, v - 0.12, plinthH + 0.86, cx, cy);
+    return (
+      <g data-station-variant="pods">
+        <IsoBoxZ u={u} v={v} hw={0.58} hd={0.58} z0={0} h={plinthH} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" stroke={baseStroke} strokeWidth={baseStrokeW} cx={cx} cy={cy} />
+        <IsoBoxZ u={u - 0.18} v={v + 0.12} hw={0.18} hd={0.22} z0={plinthH} h={0.62} topFill={accentTop} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        <IsoBoxZ u={u + 0.18} v={v - 0.12} hw={0.18} hd={0.22} z0={plinthH} h={0.86} topFill={accentTop} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        <circle cx={beacon.x} cy={beacon.y} r="3.8" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
+      </g>
+    );
+  }
+
+  if (variant === 4) {
+    // 4: Stepped factory machine (wide chassis + offset upper turret)
+    const beacon = iso(u - 0.1, v - 0.1, plinthH + 0.96, cx, cy);
+    return (
+      <g data-station-variant="machine">
+        <IsoBoxZ u={u} v={v} hw={0.58} hd={0.58} z0={0} h={plinthH} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" stroke={baseStroke} strokeWidth={baseStrokeW} cx={cx} cy={cy} />
+        <IsoBoxZ u={u} v={v} hw={0.4} hd={0.4} z0={plinthH} h={0.44} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        <IsoBoxZ u={u - 0.1} v={v - 0.1} hw={0.22} hd={0.22} z0={plinthH + 0.44} h={0.52} topFill={accentTop} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        <circle cx={beacon.x} cy={beacon.y} r="3.8" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
+      </g>
+    );
+  }
+
+  // 5: Cargo dock (stacked crates + beacon mast)
+  const mastBase = iso(u + 0.28, v - 0.24, plinthH, cx, cy);
+  const mastTop = iso(u + 0.28, v - 0.24, plinthH + 0.96, cx, cy);
+  return (
+    <g data-station-variant="crates">
+      <IsoBoxZ u={u} v={v} hw={0.58} hd={0.58} z0={0} h={plinthH} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" stroke={baseStroke} strokeWidth={baseStrokeW} cx={cx} cy={cy} />
+      <IsoBoxZ u={u - 0.12} v={v + 0.12} hw={0.24} hd={0.24} z0={plinthH} h={0.42} topFill={accentTop} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+      <IsoBoxZ u={u - 0.12} v={v + 0.12} hw={0.16} hd={0.16} z0={plinthH + 0.42} h={0.32} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+      <line x1={mastBase.x} y1={mastBase.y} x2={mastTop.x} y2={mastTop.y} stroke="var(--kb-border)" strokeWidth="1.5" />
+      <circle cx={mastTop.x} cy={mastTop.y} r="3.8" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
+    </g>
+  );
+}
+
 function IsoPrism({
   u,
   v,
@@ -639,7 +846,6 @@ export function IsoTopologyMap({
           const localItem = nodes.find((n) => n.isLocal);
           const isSelected =
             selectedNode?.toLowerCase() === localName.toLowerCase();
-          const p = iso(localCoord.u, localCoord.v, 0.48, cx, cy);
           const base = iso(localCoord.u, localCoord.v, 0, cx, cy);
           const meta = [localItem?.nat, "YOU"].filter(Boolean).join(" · ");
           const plateW = Math.max(116, localName.length * 7.2 + 24);
@@ -657,21 +863,15 @@ export function IsoTopologyMap({
                 }
               }}
             >
-              <IsoPrism
+              <IsoStation
+                name={localName}
                 u={localCoord.u}
                 v={localCoord.v}
-                hw={0.62}
-                hd={0.62}
-                h={0.48}
-                topFill={isSelected ? "var(--kb-signal-soft)" : "var(--kb-iso-top)"}
-                leftFill="var(--kb-iso-left)"
-                rightFill="var(--kb-iso-right)"
-                stroke={isSelected ? "var(--kb-signal)" : "var(--kb-border)"}
-                strokeWidth={isSelected ? 2.2 : 1.5}
+                isSelected={isSelected}
+                dotColor="var(--kb-ok)"
                 cx={cx}
                 cy={cy}
               />
-              <circle cx={p.x} cy={p.y} r="4.5" fill="var(--kb-ok)" />
               <rect
                 x={base.x - plateW / 2}
                 y={base.y + 24}
@@ -713,7 +913,6 @@ export function IsoTopologyMap({
         {remotes.map((node) => {
           const coord = remotePos.get(node.name.toLowerCase());
           if (!coord) return null;
-          const p = iso(coord.u, coord.v, 0.42, cx, cy);
           const base = iso(coord.u, coord.v, 0, cx, cy);
           const isSelected =
             selectedNode?.toLowerCase() === node.name.toLowerCase();
@@ -751,29 +950,16 @@ export function IsoTopologyMap({
                 }
               }}
             >
-              <IsoPrism
+              <IsoStation
+                name={node.name}
                 u={coord.u}
                 v={coord.v}
-                hw={0.56}
-                hd={0.56}
-                h={node.isSelectedExit ? 0.56 : 0.42}
-                topFill={
-                  isSelected || node.isSelectedExit
-                    ? "var(--kb-signal-soft)"
-                    : "var(--kb-iso-top)"
-                }
-                leftFill="var(--kb-iso-left)"
-                rightFill="var(--kb-iso-right)"
-                stroke={
-                  isSelected || node.isSelectedExit
-                    ? "var(--kb-signal)"
-                    : "var(--kb-border)"
-                }
-                strokeWidth={isSelected || node.isSelectedExit ? 2.2 : 1.5}
+                isSelected={isSelected}
+                isExit={node.isSelectedExit}
+                dotColor={dotColor}
                 cx={cx}
                 cy={cy}
               />
-              <circle cx={p.x} cy={p.y} r="4.2" fill={dotColor} />
               <rect
                 x={base.x - plateW / 2}
                 y={base.y + 22}

@@ -47,6 +47,12 @@
   --kb-iso-tower-top: #262933;
   --kb-iso-tower-left: #1d2028;
   --kb-iso-tower-right: #15171c;
+  --kb-node-tint-0: #dbe3fa;
+  --kb-node-tint-1: #f6dcc9;
+  --kb-node-tint-2: #cfeae4;
+  --kb-node-tint-3: #e6daf6;
+  --kb-node-tint-4: #f1e6bf;
+  --kb-node-tint-5: #f4d6dd;
 }
 
 :root[data-theme="dark"] {
@@ -77,6 +83,12 @@
   --kb-iso-tower-top: #38352e;
   --kb-iso-tower-left: #292722;
   --kb-iso-tower-right: #1c1b18;
+  --kb-node-tint-0: #3a4663;
+  --kb-node-tint-1: #5c3f30;
+  --kb-node-tint-2: #2e4d46;
+  --kb-node-tint-3: #4a3f61;
+  --kb-node-tint-4: #544a2c;
+  --kb-node-tint-5: #593b44;
 }
 
 *,
