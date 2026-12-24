@@ -224,3 +224,69 @@ func TestRedisUpdateLeaseAtomicNoteAndStaleEpoch(t *testing.T) {
 		t.Fatalf("redis %s after stale updateLease = (%q, %v), want %q", noteKey, got, err, "newer-edge-note")
 	}
 }
+
+func TestRedisRefreshAtomicNoteAndStaleEpoch(t *testing.T) {
+	t.Parallel()
+	f := newRedisFleet(t)
+	a := f.edge(t, "a")
+	gpuKey := newKey(t)
+	if _, err := a.AddNode(f.room, gpuKey, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = connectHello(t, a, gpuKey, proto.Msg{
+		Type:     proto.TypeHello,
+		Version:  proto.Version,
+		Platform: "linux/amd64",
+		Note:     "gpu: A100",
+	})
+	n := a.nodes.get(f.room, gpuKey)
+	if n == nil {
+		t.Fatal("node not registered in local directory")
+	}
+
+	// Update note in-memory and run bulk refresh() (EvalSha path) without setLastNote.
+	// Both the lease JSON and tunn:node:<key>:note must reflect the new note atomically.
+	n.setNote("gpu: B200")
+	dir := a.nodes.(*redisDirectory)
+	if !dir.refresh() {
+		t.Fatal("refresh returned false, want true")
+	}
+	noteKey := redisNodeNoteKey(gpuKey)
+	if got, err := f.mr.Get(noteKey); err != nil || got != "gpu: B200" {
+		t.Fatalf("redis %s after refresh = (%q, %v), want %q", noteKey, got, err, "gpu: B200")
+	}
+	l, ok := leaseOf(t, a, gpuKey)
+	if !ok || l.Note != "gpu: B200" {
+		t.Fatalf("lease after refresh = (%+v, %v), want Note=%q", l, ok, "gpu: B200")
+	}
+
+	// Stale-epoch rejection through refresh(): when Redis holds a strictly newer epoch,
+	// refresh() touches neither the lease nor the note key.
+	newerLease := l
+	newerLease.Epoch = epoch(fmt.Sprintf("%019d-%016x", time.Now().Add(time.Second).UnixNano(), 1))
+	newerLease.Note = "newer-edge-note"
+	newerJSON, err := json.Marshal(newerLease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.mr.Set(redisNodeKey(gpuKey), string(newerJSON)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.mr.Set(noteKey, "newer-edge-note"); err != nil {
+		t.Fatal(err)
+	}
+
+	n.setNote("stale-refresh-note")
+	if !dir.refresh() {
+		t.Fatal("refresh returned false, want true")
+	}
+	gotLease, ok := leaseOf(t, a, gpuKey)
+	if !ok || gotLease.Epoch != newerLease.Epoch || gotLease.Note != "newer-edge-note" {
+		t.Fatalf("lease after stale refresh = (%+v, %v), want Epoch=%q Note=%q",
+			gotLease, ok, newerLease.Epoch, "newer-edge-note")
+	}
+	if got, err := f.mr.Get(noteKey); err != nil || got != "newer-edge-note" {
+		t.Fatalf("redis %s after stale refresh = (%q, %v), want %q", noteKey, got, err, "newer-edge-note")
+	}
+}

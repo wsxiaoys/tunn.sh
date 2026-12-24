@@ -307,8 +307,10 @@ func (d *redisDirectory) updateLease(n *Node) bool {
 	noteTTL := int(noteCacheTTL / time.Second)
 	ctx, cancel := redisCtx()
 	defer cancel()
+	l := d.lease(n, h.epoch)
+	leaseBytes, _ := json.Marshal(l)
 	res, err := refreshLeaseScript.Eval(ctx, d.c, []string{redisNodeKey(n.Key), redisNodeNoteKey(n.Key)},
-		d.leaseJSON(n, h.epoch), string(h.epoch), ttl, n.Note(), noteTTL).Int()
+		leaseBytes, string(h.epoch), ttl, l.Note, noteTTL).Int()
 	if err != nil {
 		slog.Warn("mesh redis refresh node lease failed", "room", n.Room, "err", err)
 		return false
@@ -316,7 +318,6 @@ func (d *redisDirectory) updateLease(n *Node) bool {
 	if res == 0 {
 		return false
 	}
-	l := d.lease(n, h.epoch)
 	b, _ := json.Marshal(meshEvent{Type: eventNodeOnline, Edge: d.edgeID, Key: n.Key, Epoch: h.epoch, Lease: &l})
 	if err := d.c.Publish(ctx, redisEvents, b).Err(); err != nil {
 		slog.Warn("mesh redis publish node refresh failed", "room", n.Room, "err", err)
@@ -503,8 +504,10 @@ func (d *redisDirectory) refresh() bool {
 			_, perr := tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
 				keys := make([]any, len(held))
 				for i, h := range held {
+					l := d.lease(h.n, h.epoch)
+					leaseBytes, _ := json.Marshal(l)
 					renews[i] = refreshLeaseScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key), redisNodeNoteKey(h.n.Key)},
-						d.leaseJSON(h.n, h.epoch), string(h.epoch), ttl, h.n.Note(), noteTTL)
+						leaseBytes, string(h.epoch), ttl, l.Note, noteTTL)
 					refreshAgentsScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key), redisNodeAgentsKey(h.n.Key)},
 						string(h.epoch), ttl)
 					keys[i] = h.n.Key
