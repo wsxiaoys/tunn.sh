@@ -1193,4 +1193,75 @@ describe("tunn up React control room", () => {
       replaceStateSpy.mockRestore();
     }
   });
+
+  it("renders infinite isometric grid pattern and grid-routed AMP halo links without floating link badges", () => {
+    const status = makeStatus({
+      exit: {
+        enabled: true,
+        selected_node: "alpha",
+        status: "peer-relay",
+      },
+      device: {
+        sessions: [
+          {
+            pid: 9002,
+            target: "client-only",
+            port: "22",
+            route: "peer-relay",
+            amp: true,
+            rtt_ms: 19,
+            started_at: "2026-04-01T10:00:00Z",
+            updated_at: "2026-04-01T10:00:01Z",
+          },
+        ],
+      },
+    });
+
+    const { container } = render(
+      <TopologyView
+        status={status}
+        exitData={status.device.exit ?? null}
+        pingResults={{}}
+        pingBusyTargets={{}}
+        pingErrors={{}}
+        onPingNode={() => {}}
+      />,
+    );
+
+    const svg = container.querySelector("svg.topo-svg");
+    expect(svg).toBeInTheDocument();
+
+    // Infinite 2:1 isometric grid <pattern> referenced by oversized floor <rect>
+    const pattern = svg?.querySelector("defs pattern");
+    expect(pattern).toBeInTheDocument();
+    const patternId = pattern?.getAttribute("id");
+    expect(patternId).toMatch(/^topo-iso-grid-[a-zA-Z0-9_-]+$/);
+    expect(pattern?.getAttribute("width")).toBe("108");
+    expect(pattern?.getAttribute("height")).toBe("54");
+    const floorRect = svg?.querySelector(`rect[fill="url(#${patternId})"]`);
+    expect(floorRect).toBeInTheDocument();
+
+    // AMP exit link renders halo + dual-lane curved paths without a fake corner <polygon>
+    const exitLink = screen.getByTestId("topo-exit-link");
+    expect(exitLink).toHaveAttribute("data-route", "amp");
+    expect(exitLink.querySelector("polygon")).toBeNull();
+    expect(exitLink.querySelector("path.link-amp-halo")).toBeInTheDocument();
+    expect(exitLink.querySelector("path.link-flow-tx-amp")).toBeInTheDocument();
+    expect(exitLink.querySelector("path.link-flow-rx-amp")).toBeInTheDocument();
+
+    // Peer-relay dial link also uses curved AMP effect without corner <polygon>
+    const dialLink = screen.getByTestId("topo-dial-link-client-only");
+    expect(dialLink.querySelector("polygon")).toBeNull();
+    expect(dialLink.querySelector("path.link-amp-halo")).toBeInTheDocument();
+    expect(dialLink.querySelector("path.link-flow-tx-amp")).toBeInTheDocument();
+    expect(dialLink.querySelector("path.link-flow-rx-amp")).toBeInTheDocument();
+
+    // Link route info is conveyed via line styling + accessible <title>/aria-label,
+    // not floating text boxes on the map
+    expect(screen.queryByTestId("topo-link-badges")).not.toBeInTheDocument();
+    expect(exitLink).toHaveAttribute("aria-label", "VIA AMP · UDP");
+    expect(exitLink.querySelector("title")?.textContent).toBe("VIA AMP · UDP");
+    expect(dialLink).toHaveAttribute("data-route", "amp");
+    expect(dialLink.querySelector("title")?.textContent).toBe("SSH · AMP");
+  });
 });

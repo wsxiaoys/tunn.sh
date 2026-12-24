@@ -204,6 +204,42 @@ export function TopologyView({
               />
               Dial Session
             </span>
+            <span className="legend-item">
+              <svg
+                className="legend-amp-swatch"
+                width="28"
+                height="12"
+                viewBox="0 0 28 12"
+                aria-hidden="true"
+              >
+                <line
+                  x1="1"
+                  y1="2"
+                  x2="27"
+                  y2="2"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeDasharray="4 3"
+                />
+                <line
+                  x1="1"
+                  y1="10"
+                  x2="27"
+                  y2="10"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeDasharray="4 3"
+                />
+                <path
+                  d="M 4,9.5 L 8,2.5 M 11,9.5 L 15,2.5 M 18,9.5 L 22,2.5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  opacity="0.8"
+                />
+              </svg>
+              AMP / Peer
+            </span>
           </div>
         </div>
 

@@ -1363,6 +1363,16 @@ pre,
   }
 }
 
+@keyframes kb-amp-halo-pulse {
+  0%,
+  100% {
+    opacity: 0.14;
+  }
+  50% {
+    opacity: 0.28;
+  }
+}
+
 .link-flow-tx {
   stroke-dasharray: 6 6;
   animation: kb-flow-tx 1.1s linear infinite;
@@ -1373,9 +1383,27 @@ pre,
   animation: kb-flow-rx 1.1s linear infinite;
 }
 
+.link-flow-tx-amp {
+  stroke-dasharray: 6 6;
+  animation: kb-flow-tx 0.95s linear infinite;
+}
+
+.link-flow-rx-amp {
+  stroke-dasharray: 6 6;
+  animation: kb-flow-rx 0.95s linear infinite;
+}
+
+.link-amp-halo {
+  opacity: 0.18;
+  animation: kb-amp-halo-pulse 2.2s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .link-flow-tx,
-  .link-flow-rx {
+  .link-flow-rx,
+  .link-flow-tx-amp,
+  .link-flow-rx-amp,
+  .link-amp-halo {
     animation: none;
   }
   .btn,

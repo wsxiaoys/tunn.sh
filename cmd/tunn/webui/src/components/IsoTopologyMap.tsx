@@ -1,6 +1,9 @@
+import { useId, type ReactNode } from "react";
 import type { DialSessionRecord, ExitNodeInfo, ExitStatus } from "../api";
 import { formatRouteBadge } from "../utils";
 import {
+  ISO_TILE_H,
+  ISO_TILE_W,
   IsoStation,
   isoProject as iso,
   isoPts as pts,
@@ -105,73 +108,195 @@ function offsetSegment(a: Pt, b: Pt, delta: number): [Pt, Pt] {
   ];
 }
 
+function lineIntersect(a1: Pt, b1: Pt, a2: Pt, b2: Pt): Pt | null {
+  const dx1 = b1.x - a1.x;
+  const dy1 = b1.y - a1.y;
+  const dx2 = b2.x - a2.x;
+  const dy2 = b2.y - a2.y;
+  const denom = dx1 * dy2 - dy1 * dx2;
+  if (Math.abs(denom) < 1e-4) return null;
+  const t = ((a2.x - a1.x) * dy2 - (a2.y - a1.y) * dx2) / denom;
+  return { x: a1.x + t * dx1, y: a1.y + t * dy1 };
+}
+
+function offsetPolylinePath(points: Pt[], delta: number): string {
+  if (points.length < 2) return "";
+  const segs: [Pt, Pt][] = [];
+  for (let i = 0; i < points.length - 1; i++) {
+    segs.push(offsetSegment(points[i], points[i + 1], delta));
+  }
+  const out: Pt[] = [segs[0][0]];
+  for (let i = 0; i < segs.length - 1; i++) {
+    const corner = lineIntersect(segs[i][0], segs[i][1], segs[i + 1][0], segs[i + 1][1]);
+    if (corner) {
+      out.push(corner);
+    } else {
+      out.push(segs[i][1], segs[i + 1][0]);
+    }
+  }
+  out.push(segs[segs.length - 1][1]);
+  return out
+    .map((p, idx) => `${idx === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+    .join(" ");
+}
+
+function polylinePath(points: Pt[]): string {
+  return points
+    .map((p, idx) => `${idx === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+    .join(" ");
+}
+
+/**
+ * Build diagonal `/ / / / /` hatch ticks inside the dual-lane channel between
+ * the two outer dashed rails along an isometric grid polyline.
+ */
+function ampHatchTicksPath(
+  points: Pt[],
+  halfGap = 4.2,
+  spacing = 10,
+  slant = 3.5,
+): string {
+  if (points.length < 2) return "";
+  const cmds: string[] = [];
+  const margin = 12;
+
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy);
+    if (len < margin * 2 + spacing) continue;
+
+    const tx = dx / len;
+    const ty = dy / len;
+    const nx = -ty;
+    const ny = tx;
+
+    for (let d = margin; d <= len - margin; d += spacing) {
+      const cx = a.x + tx * d;
+      const cy = a.y + ty * d;
+      const p1x = cx - tx * slant - nx * halfGap;
+      const p1y = cy - ty * slant - ny * halfGap;
+      const p2x = cx + tx * slant + nx * halfGap;
+      const p2y = cy + ty * slant + ny * halfGap;
+      cmds.push(
+        `M ${p1x.toFixed(1)} ${p1y.toFixed(1)} L ${p2x.toFixed(1)} ${p2y.toFixed(1)}`,
+      );
+    }
+  }
+
+  return cmds.join(" ");
+}
+
+interface GridCoord {
+  u: number;
+  v: number;
+}
+
+/**
+ * Route strictly along the 2:1 isometric grid axes (u, v) between two grid
+ * intersections. Uses a single 90° isometric bend when both u and v differ.
+ */
+function routeOnGrid(
+  from: GridCoord,
+  to: GridCoord,
+  uFirst = true,
+): GridCoord[] {
+  if (from.u === to.u || from.v === to.v) {
+    return [from, to];
+  }
+  const corner: GridCoord = uFirst
+    ? { u: to.u, v: from.v }
+    : { u: from.u, v: to.v };
+  return [from, corner, to];
+}
+
 function DualLaneLink({
   points,
   color,
-  badge,
-  badgePos,
+  amp = false,
 }: {
   points: Pt[];
   color: string;
-  badge: string;
-  badgePos: Pt;
+  amp?: boolean;
 }) {
   if (points.length < 2) return null;
 
-  const txPaths: string[] = [];
-  const rxPaths: string[] = [];
-
-  for (let i = 0; i < points.length - 1; i++) {
-    const [a1, b1] = offsetSegment(points[i], points[i + 1], -3.2);
-    const [a2, b2] = offsetSegment(points[i], points[i + 1], 3.2);
-    txPaths.push(`M ${a1.x.toFixed(1)} ${a1.y.toFixed(1)} L ${b1.x.toFixed(1)} ${b1.y.toFixed(1)}`);
-    rxPaths.push(`M ${a2.x.toFixed(1)} ${a2.y.toFixed(1)} L ${b2.x.toFixed(1)} ${b2.y.toFixed(1)}`);
+  if (amp) {
+    const halfGap = 4.5;
+    const txPath = offsetPolylinePath(points, -halfGap);
+    const rxPath = offsetPolylinePath(points, halfGap);
+    const hatchPath = ampHatchTicksPath(points, halfGap - 0.6, 10, 3.5);
+    return (
+      <g>
+        <path
+          d={polylinePath(points)}
+          fill="none"
+          stroke={color}
+          strokeWidth="12"
+          strokeLinecap="round"
+          strokeLinejoin="miter"
+          className="link-amp-halo"
+        />
+        {hatchPath && (
+          <path
+            d={hatchPath}
+            fill="none"
+            stroke={color}
+            strokeWidth="1.6"
+            strokeLinecap="square"
+            opacity="0.72"
+            className="link-amp-hatch"
+          />
+        )}
+        <path
+          d={txPath}
+          fill="none"
+          stroke={color}
+          strokeWidth="2.4"
+          strokeLinecap="square"
+          strokeLinejoin="miter"
+          className="link-flow-tx-amp"
+        />
+        <path
+          d={rxPath}
+          fill="none"
+          stroke={color}
+          strokeWidth="2.4"
+          strokeLinecap="square"
+          strokeLinejoin="miter"
+          opacity="0.78"
+          className="link-flow-rx-amp"
+        />
+      </g>
+    );
   }
 
-  const badgeW = Math.max(76, badge.length * 6.8 + 16);
+  const txPath = offsetPolylinePath(points, -3.2);
+  const rxPath = offsetPolylinePath(points, 3.2);
 
   return (
     <g>
       <path
-        d={txPaths.join(" ")}
+        d={txPath}
         fill="none"
         stroke={color}
         strokeWidth="2.4"
         strokeLinecap="square"
+        strokeLinejoin="miter"
         className="link-flow-tx"
       />
       <path
-        d={rxPaths.join(" ")}
+        d={rxPath}
         fill="none"
         stroke={color}
         strokeWidth="2.4"
         strokeLinecap="square"
+        strokeLinejoin="miter"
         opacity="0.72"
         className="link-flow-rx"
       />
-      <g transform={`translate(${badgePos.x.toFixed(1)}, ${badgePos.y.toFixed(1)})`}>
-        <rect
-          x={-badgeW / 2}
-          y={-11}
-          width={badgeW}
-          height={22}
-          fill="var(--kb-surface)"
-          stroke={color}
-          strokeWidth="1.5"
-        />
-        <text
-          x="0"
-          y="3.5"
-          textAnchor="middle"
-          fill={color}
-          fontFamily="var(--font-mono)"
-          fontSize="10"
-          fontWeight="600"
-          letterSpacing="0.04em"
-        >
-          {badge}
-        </text>
-      </g>
     </g>
   );
 }
@@ -184,11 +309,10 @@ function assignRemotePositions(
   const n = remotes.length;
   if (n === 0) return pos;
 
-  // 1. Selected exit node gets the right-hand diamond vertex (4.5, 0.5).
-  // 2. Active dial targets get the direct -u arm (-2.2, 4.5) next to local (0.5, 4.5)
-  //    so direct SSH dial links run along an exact 2:1 axis with zero collisions.
-  // 3. Remaining peers fill symmetric outer arms around the central diamond so the
-  //    center (Direct QUIC) and bottom vertex (4.5, 4.5 AMP elbow) stay completely clear.
+  // 1. Every station stands on an integer (u, v) grid intersection so all links
+  //    route strictly along the 2:1 isometric lattice lines.
+  // 2. Selected exit node sits at (4, 0), local at (0, 4), relay at (0, 0).
+  // 3. Active dial targets take the direct -u arm (-3, 4) and +v arm (0, 7).
   const ordered = [...remotes].sort((a, b) => {
     if (a.isSelectedExit && !b.isSelectedExit) return -1;
     if (!a.isSelectedExit && b.isSelectedExit) return 1;
@@ -203,14 +327,14 @@ function assignRemotePositions(
     return a.name.localeCompare(b.name);
   });
 
-  const curatedSlots = [
-    { u: 4.5, v: 0.5 }, // Right diamond vertex (exit node)
-    { u: -2.2, v: 4.5 }, // Top-left arm (-u from local; ideal for active dial)
-    { u: 0.5, v: 7.0 }, // Bottom-left arm (+v from local)
-    { u: 4.5, v: -2.2 }, // Top-right arm (-v from exit)
-    { u: 7.0, v: 0.5 }, // Bottom-right arm (+u from exit)
-    { u: -2.2, v: 7.0 }, // Far bottom-left
-    { u: 7.0, v: -2.2 }, // Far top-right
+  const curatedSlots: GridCoord[] = [
+    { u: 4, v: 0 }, // Right diamond vertex (exit node)
+    { u: -3, v: 4 }, // Top-left arm (-u from local)
+    { u: 0, v: 7 }, // Bottom-left arm (+v from local)
+    { u: 4, v: -3 }, // Top-right arm (-v from exit)
+    { u: 7, v: 0 }, // Bottom-right arm (+u from exit)
+    { u: -3, v: 7 }, // Far bottom-left
+    { u: 7, v: -3 }, // Far top-right
   ];
 
   ordered.forEach((node, idx) => {
@@ -221,8 +345,8 @@ function assignRemotePositions(
       const side = extra % 2 === 0 ? 1 : -1;
       const step = Math.floor(extra / 2) + 1;
       pos.set(node.name.toLowerCase(), {
-        u: side > 0 ? 7.0 + step * 1.8 : -2.2 - step * 1.8,
-        v: side > 0 ? 0.5 + step * 1.8 : 4.5 + step * 1.8,
+        u: side > 0 ? 7 + step * 2 : -3 - step * 2,
+        v: side > 0 ? step * 2 : 4 + step * 2,
       });
     }
   });
@@ -300,41 +424,20 @@ export function IsoTopologyMap({
   selectedNode,
   onSelectNode,
 }: IsoTopologyMapProps) {
+  const gridPatternId = `topo-iso-grid-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const remotes = nodes.filter((n) => !n.isLocal);
   const activeDialTargets = new Set(sessions.map((s) => s.target.toLowerCase()));
   const remotePos = assignRemotePositions(remotes, activeDialTargets);
 
-  const relayCoord = { u: 0.5, v: 0.5 };
-  const localCoord = { u: 0.5, v: 4.5 };
+  const relayCoord: GridCoord = { u: 0, v: 0 };
+  const localCoord: GridCoord = { u: 0, v: 4 };
 
-  // Compute viewBox bounds dynamically across all stations and lattice
   const cx = 440;
   const cy = 76;
-  const allCoords = [
-    relayCoord,
-    localCoord,
-    { u: 4.5, v: 4.5 }, // AMP elbow reserve
-    ...Array.from(remotePos.values()),
-  ];
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const c of allCoords) {
-    const pt = iso(c.u, c.v, 0, cx, cy);
-    minX = Math.min(minX, pt.x - 95);
-    maxX = Math.max(maxX, pt.x + 95);
-    minY = Math.min(minY, pt.y - 72);
-    maxY = Math.max(maxY, pt.y + 72);
-  }
-  const vbMinX = Math.floor(minX);
-  const vbMinY = Math.floor(Math.min(0, minY));
-  const vbWidth = Math.ceil(maxX - vbMinX);
-  const vbHeight = Math.ceil(maxY - vbMinY);
 
   const relayBase = iso(relayCoord.u, relayCoord.v, 0, cx, cy);
   const relayTop = iso(relayCoord.u, relayCoord.v, 1.55, cx, cy);
-  const localAnchor = iso(localCoord.u, localCoord.v, 0.25, cx, cy);
+  const gridPt = (c: GridCoord) => iso(c.u, c.v, 0.06, cx, cy);
   const relayUsedByDial = sessions.some(
     (s) => s.route === "relay" || !s.route,
   );
@@ -361,6 +464,110 @@ export function IsoTopologyMap({
     }
   }
 
+  // Build active link elements (all strictly routed along integer grid lines).
+  // Route type (direct vs AMP/peer-relay) is communicated via line styling
+  // (glowing dash-dot halo vs crisp dashes) + <title> tooltips instead of
+  // floating text boxes on the map.
+  const routeCoords: GridCoord[] = [];
+  let exitLinkEl: ReactNode = null;
+  if (exitTargetCoord && (exitIsDirect || exitIsAmp || exitData?.enabled)) {
+    const exitGridRoute = routeOnGrid(localCoord, exitTargetCoord, true);
+    routeCoords.push(...exitGridRoute);
+    const exitPts = exitGridRoute.map(gridPt);
+    const routeLabel = exitIsAmp
+      ? "VIA AMP · UDP"
+      : exitIsDirect
+        ? "DIRECT QUIC"
+        : (exitData?.status || "EXIT").toUpperCase();
+    exitLinkEl = (
+      <g
+        data-testid="topo-exit-link"
+        data-route={exitIsAmp ? "amp" : "direct"}
+        aria-label={routeLabel}
+      >
+        <title>{routeLabel}</title>
+        <DualLaneLink
+          points={exitPts}
+          color="var(--kb-signal)"
+          amp={exitIsAmp}
+        />
+      </g>
+    );
+  }
+
+  const dialLinkEls: ReactNode[] = [];
+  Array.from(sessionsByTarget.values()).forEach((sess) => {
+    const targetKey = sess.target.toLowerCase();
+    const coord = remotePos.get(targetKey);
+    if (!coord) return;
+    const routeLabel = formatRouteBadge(sess.route, sess.amp);
+    const linkKey = `dial-${sess.pid}-${sess.target}`;
+
+    if (sess.route === "relay" || !sess.route) {
+      const leg1 = routeOnGrid(localCoord, relayCoord, false);
+      const leg2 = routeOnGrid(relayCoord, coord, true);
+      const fullRoute = [...leg1, ...leg2.slice(1)];
+      routeCoords.push(...fullRoute);
+      const pts2 = fullRoute.map(gridPt);
+      dialLinkEls.push(
+        <g
+          key={linkKey}
+          data-testid={`topo-dial-link-${sess.target}`}
+          data-route="relay"
+          aria-label={routeLabel}
+        >
+          <title>{routeLabel}</title>
+          <DualLaneLink points={pts2} color="var(--kb-info)" />
+        </g>,
+      );
+      return;
+    }
+
+    const isPeerRelay = sess.route === "peer-relay";
+    const gridRoute = routeOnGrid(localCoord, coord, true);
+    routeCoords.push(...gridRoute);
+    const dialPts = gridRoute.map(gridPt);
+
+    dialLinkEls.push(
+      <g
+        key={linkKey}
+        data-testid={`topo-dial-link-${sess.target}`}
+        data-route={isPeerRelay ? "amp" : "direct"}
+        aria-label={routeLabel}
+      >
+        <title>{routeLabel}</title>
+        <DualLaneLink
+          points={dialPts}
+          color="var(--kb-info)"
+          amp={isPeerRelay}
+        />
+      </g>,
+    );
+  });
+
+  // Compute viewBox bounds dynamically across all stations and grid routes
+  const allCoords = [
+    relayCoord,
+    localCoord,
+    ...Array.from(remotePos.values()),
+    ...routeCoords,
+  ];
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const c of allCoords) {
+    const pt = iso(c.u, c.v, 0, cx, cy);
+    minX = Math.min(minX, pt.x - 95);
+    maxX = Math.max(maxX, pt.x + 95);
+    minY = Math.min(minY, pt.y - 72);
+    maxY = Math.max(maxY, pt.y + 72);
+  }
+  const vbMinX = Math.floor(minX);
+  const vbMinY = Math.floor(Math.min(0, minY));
+  const vbWidth = Math.ceil(maxX - vbMinX);
+  const vbHeight = Math.ceil(maxY - vbMinY);
+
   return (
     <div className="topo-stage tx-dots">
       <svg
@@ -369,37 +576,33 @@ export function IsoTopologyMap({
         role="img"
         aria-label="Isometric room topology map"
       >
-        {/* 2:1 Isometric Lattice Floor */}
-        <g stroke="var(--kb-iso-grid)" strokeWidth="1" opacity="0.65">
-          {Array.from({ length: 8 }).map((_, i) => {
-            const u = -1 + i;
-            const p0 = iso(u, -1, 0, cx, cy);
-            const p1 = iso(u, 6, 0, cx, cy);
-            return (
-              <line
-                key={`u-${u}`}
-                x1={p0.x}
-                y1={p0.y}
-                x2={p1.x}
-                y2={p1.y}
-              />
-            );
-          })}
-          {Array.from({ length: 8 }).map((_, i) => {
-            const v = -1 + i;
-            const p0 = iso(-1, v, 0, cx, cy);
-            const p1 = iso(6, v, 0, cx, cy);
-            return (
-              <line
-                key={`v-${v}`}
-                x1={p0.x}
-                y1={p0.y}
-                x2={p1.x}
-                y2={p1.y}
-              />
-            );
-          })}
-        </g>
+        <defs>
+          <pattern
+            id={gridPatternId}
+            patternUnits="userSpaceOnUse"
+            x={cx - ISO_TILE_W}
+            y={cy}
+            width={ISO_TILE_W * 2}
+            height={ISO_TILE_H * 2}
+          >
+            <path
+              d={`M ${ISO_TILE_W},0 L ${ISO_TILE_W * 2},${ISO_TILE_H} L ${ISO_TILE_W},${ISO_TILE_H * 2} L 0,${ISO_TILE_H} Z`}
+              fill="none"
+              stroke="var(--kb-iso-grid)"
+              strokeWidth="1"
+            />
+          </pattern>
+        </defs>
+
+        {/* Infinite 2:1 Isometric Lattice Floor */}
+        <rect
+          x={vbMinX - 2000}
+          y={vbMinY - 2000}
+          width={vbWidth + 4000}
+          height={vbHeight + 4000}
+          fill={`url(#${gridPatternId})`}
+          opacity="0.65"
+        />
 
         {/* Top TUNN.SH · RELAY Tower */}
         <g data-testid="topo-relay-tower">
@@ -478,148 +681,10 @@ export function IsoTopologyMap({
         </g>
 
         {/* Active Exit Link (Signal Orange, dual-lane TX/RX) */}
-        {exitTargetCoord && (exitIsDirect || exitIsAmp || exitData?.enabled) && (() => {
-          const targetPt = iso(exitTargetCoord.u, exitTargetCoord.v, 0.35, cx, cy);
-          if (exitIsAmp) {
-            // Flat 90° isometric L-bend with corner tile (NOT a 3D node!)
-            const cornerU = exitTargetCoord.u;
-            const cornerV = localCoord.v;
-            const cornerPt = iso(cornerU, cornerV, 0.15, cx, cy);
-            const tile = [
-              iso(cornerU - 0.32, cornerV - 0.32, 0.04, cx, cy),
-              iso(cornerU + 0.32, cornerV - 0.32, 0.04, cx, cy),
-              iso(cornerU + 0.32, cornerV + 0.32, 0.04, cx, cy),
-              iso(cornerU - 0.32, cornerV + 0.32, 0.04, cx, cy),
-            ];
-            return (
-              <g data-testid="topo-exit-link" data-route="amp">
-                <polygon
-                  points={pts(tile)}
-                  fill="var(--kb-signal-soft)"
-                  stroke="var(--kb-signal)"
-                  strokeWidth="1.5"
-                />
-                <DualLaneLink
-                  points={[localAnchor, cornerPt, targetPt]}
-                  color="var(--kb-signal)"
-                  badge="VIA AMP · UDP"
-                  badgePos={{ x: cornerPt.x, y: cornerPt.y + 22 }}
-                />
-              </g>
-            );
-          }
-
-          const mid = {
-            x: (localAnchor.x + targetPt.x) / 2,
-            y: (localAnchor.y + targetPt.y) / 2 - 14,
-          };
-          const badge = exitIsDirect
-            ? "DIRECT QUIC"
-            : (exitData?.status || "EXIT").toUpperCase();
-          return (
-            <g data-testid="topo-exit-link" data-route="direct">
-              <DualLaneLink
-                points={[localAnchor, targetPt]}
-                color="var(--kb-signal)"
-                badge={badge}
-                badgePos={mid}
-              />
-            </g>
-          );
-        })()}
+        {exitLinkEl}
 
         {/* Active `tunn dial` Sessions (Info Blue, dual-lane TX/RX) */}
-        {Array.from(sessionsByTarget.values()).map((sess, idx) => {
-          const targetKey = sess.target.toLowerCase();
-          const coord = remotePos.get(targetKey);
-          if (!coord) return null;
-          const targetPt = iso(coord.u, coord.v, 0.35, cx, cy);
-          const badge = formatRouteBadge(sess.route, sess.amp);
-
-          if (sess.route === "relay" || !sess.route) {
-            const mid = {
-              x: (relayTop.x + targetPt.x) / 2,
-              y: (relayTop.y + targetPt.y) / 2 - 10 + idx * 14,
-            };
-            return (
-              <g
-                key={`dial-${sess.pid}-${sess.target}`}
-                data-testid={`topo-dial-link-${sess.target}`}
-              >
-                <DualLaneLink
-                  points={[localAnchor, relayTop, targetPt]}
-                  color="var(--kb-info)"
-                  badge={badge}
-                  badgePos={mid}
-                />
-              </g>
-            );
-          }
-
-          if (sess.route === "peer-relay") {
-            let cornerU = localCoord.u;
-            let cornerV = coord.v;
-            if (
-              Math.abs(coord.u - localCoord.u) < 0.01 ||
-              Math.abs(coord.v - localCoord.v) < 0.01
-            ) {
-              // Avoid collapsing the elbow onto either endpoint when aligned on u or v.
-              const midU = (localCoord.u + coord.u) / 2;
-              const midV = (localCoord.v + coord.v) / 2;
-              if (Math.abs(coord.v - localCoord.v) < 0.01) {
-                cornerU = midU;
-                cornerV = midV - 1.25;
-              } else {
-                cornerU = midU - 1.25;
-                cornerV = midV;
-              }
-            }
-            const cornerPt = iso(cornerU, cornerV, 0.15, cx, cy);
-            const tile = [
-              iso(cornerU - 0.28, cornerV - 0.28, 0.04, cx, cy),
-              iso(cornerU + 0.28, cornerV - 0.28, 0.04, cx, cy),
-              iso(cornerU + 0.28, cornerV + 0.28, 0.04, cx, cy),
-              iso(cornerU - 0.28, cornerV + 0.28, 0.04, cx, cy),
-            ];
-            return (
-              <g
-                key={`dial-${sess.pid}-${sess.target}`}
-                data-testid={`topo-dial-link-${sess.target}`}
-              >
-                <polygon
-                  points={pts(tile)}
-                  fill="var(--kb-info-soft)"
-                  stroke="var(--kb-info)"
-                  strokeWidth="1.5"
-                />
-                <DualLaneLink
-                  points={[localAnchor, cornerPt, targetPt]}
-                  color="var(--kb-info)"
-                  badge={badge}
-                  badgePos={{ x: cornerPt.x, y: cornerPt.y - 20 }}
-                />
-              </g>
-            );
-          }
-
-          const mid = {
-            x: (localAnchor.x + targetPt.x) / 2 + 44,
-            y: (localAnchor.y + targetPt.y) / 2 - 38 + idx * 14,
-          };
-          return (
-            <g
-              key={`dial-${sess.pid}-${sess.target}`}
-              data-testid={`topo-dial-link-${sess.target}`}
-            >
-              <DualLaneLink
-                points={[localAnchor, targetPt]}
-                color="var(--kb-info)"
-                badge={badge}
-                badgePos={mid}
-              />
-            </g>
-          );
-        })}
+        {dialLinkEls}
 
         {/* Local Node Plate (YOU) */}
         {(() => {
@@ -787,6 +852,7 @@ export function IsoTopologyMap({
             </g>
           );
         })}
+
       </svg>
     </div>
   );
