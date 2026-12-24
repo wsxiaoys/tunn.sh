@@ -1196,5 +1196,277 @@ void main() {
         expect(terminalWs.floatingWindows.itemsForNode(nodeId), isEmpty);
       },
     );
+
+    testWidgets(
+      'restoring a floated item whose tab was already closed falls back to previewUrl and migrates its floating item ID',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        late final SocksSyncCoordinator socksSync;
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => socksSync.ensureProxy(),
+          storage: storage,
+        );
+        socksSync = SocksSyncCoordinator(
+          roomController: controller,
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+        );
+        final terminalWs = TerminalWorkspaceController(
+          FakeTerminalRepository(),
+        );
+        addTearDown(() {
+          socksSync.dispose();
+          browserWs.dispose();
+          terminalWs.dispose();
+        });
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+            workspaceController: terminalWs,
+          ),
+        );
+        await settle(tester);
+        await openRoomTab(tester);
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+
+        final nodeId = terminalWs.activeSession!.host.id;
+
+        // Seed a floated browser item referencing a dead/missing tab id.
+        final staleItem = TerminalFloatingItem(
+          id: TerminalFloatingItem.idForBrowser('dead-tab-id'),
+          nodeId: nodeId,
+          path: 'https://docs.example.com/start',
+          previewUrl: 'https://docs.example.com/start',
+          browserTabId: 'dead-tab-id',
+          title: 'docs.example.com',
+          subtitle: 'docs.example.com/start',
+          kind: TerminalFloatingItemKind.browser,
+          floatedAt: DateTime.utc(2026, 12, 24),
+        );
+        terminalWs.floatingWindows.floatItem(staleItem);
+        await settle(tester);
+
+        // Restore from dock -> creates a fresh transient tab for previewUrl.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await settle(tester);
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(staleItem.id)),
+        );
+        await settle(tester);
+
+        expect(find.byType(BrowserPage), findsOneWidget);
+        final replacementTab = browserWs.activeTab!;
+        expect(replacementTab.id, isNot('dead-tab-id'));
+        expect(replacementTab.transient, isTrue);
+        expect(replacementTab.url, 'https://docs.example.com/start');
+
+        // Pop back without clicking float -> migrates floating item ID to new tab.
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+
+        final itemsAfterBack = terminalWs.floatingWindows.itemsForNode(nodeId);
+        expect(itemsAfterBack, hasLength(1));
+        expect(
+          itemsAfterBack.single.id,
+          TerminalFloatingItem.idForBrowser(replacementTab.id),
+        );
+        expect(itemsAfterBack.single.browserTabId, replacementTab.id);
+        expect(browserWs.tabById(replacementTab.id), isNotNull);
+
+        // Repeat fallback with a second dead item and pop via Float button.
+        final staleItem2 = staleItem.copyWith(
+          id: TerminalFloatingItem.idForBrowser('dead-tab-id-2'),
+          browserTabId: 'dead-tab-id-2',
+          previewUrl: 'https://docs.example.com/second',
+          path: 'https://docs.example.com/second',
+        );
+        terminalWs.floatingWindows.floatItem(staleItem2);
+        await settle(tester);
+
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await settle(tester);
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(staleItem2.id)),
+        );
+        await settle(tester);
+
+        final replacementTab2 = browserWs.activeTab!;
+        expect(replacementTab2.id, isNot('dead-tab-id-2'));
+
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settle(tester);
+
+        final itemsAfterFloat = terminalWs.floatingWindows.itemsForNode(nodeId);
+        expect(itemsAfterFloat.map((e) => e.browserTabId), containsAll([
+          replacementTab.id,
+          replacementTab2.id,
+        ]));
+        expect(
+          itemsAfterFloat.any((e) => e.id == staleItem2.id),
+          isFalse,
+        );
+      },
+    );
+
+    testWidgets(
+      'restoring floated item A, switching to tab B, and floating B preserves both A and B',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        late final SocksSyncCoordinator socksSync;
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => socksSync.ensureProxy(),
+          storage: storage,
+        );
+        socksSync = SocksSyncCoordinator(
+          roomController: controller,
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+        );
+        final terminalWs = TerminalWorkspaceController(
+          FakeTerminalRepository(),
+        );
+        addTearDown(() {
+          socksSync.dispose();
+          browserWs.dispose();
+          terminalWs.dispose();
+        });
+
+        final tabB = browserWs.newTab(url: 'https://example.org/tab-b');
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+            workspaceController: terminalWs,
+          ),
+        );
+        await settle(tester);
+        await openRoomTab(tester);
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+
+        final nodeId = terminalWs.activeSession!.host.id;
+
+        // Open transient link A and float it.
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.deps.onOpenBrowserUrl!('https://example.com/tab-a');
+        await settle(tester);
+        final tabA = browserWs.activeTab!;
+        expect(tabA.transient, isTrue);
+
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settle(tester);
+        final itemA = terminalWs.floatingWindows.itemsForNode(nodeId).single;
+        expect(itemA.browserTabId, tabA.id);
+
+        // Restore floated item A, switch to tab B, and float tab B.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await settle(tester);
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(itemA.id)),
+        );
+        await settle(tester);
+        expect(browserWs.activeTab?.id, tabA.id);
+
+        browserWs.switchTab(tabB.id);
+        await settle(tester);
+
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settle(tester);
+
+        // Both A and B must remain in floatingWindows, and A's transient tab
+        // must still be alive in browserWs.
+        final items = terminalWs.floatingWindows.itemsForNode(nodeId);
+        expect(items, hasLength(2));
+        expect(
+          items.map((item) => item.browserTabId).toSet(),
+          {tabA.id, tabB.id},
+        );
+        expect(browserWs.tabById(tabA.id), isNotNull);
+        expect(browserWs.tabById(tabB.id), isNotNull);
+      },
+    );
+
+    testWidgets(
+      'navigating to a new URL after restoring a floated item updates dock metadata on Back',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        late final SocksSyncCoordinator socksSync;
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => socksSync.ensureProxy(),
+          storage: storage,
+        );
+        socksSync = SocksSyncCoordinator(
+          roomController: controller,
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+        );
+        final terminalWs = TerminalWorkspaceController(
+          FakeTerminalRepository(),
+        );
+        addTearDown(() {
+          socksSync.dispose();
+          browserWs.dispose();
+          terminalWs.dispose();
+        });
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+            workspaceController: terminalWs,
+          ),
+        );
+        await settle(tester);
+        await openRoomTab(tester);
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+
+        final nodeId = terminalWs.activeSession!.host.id;
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.deps.onOpenBrowserUrl!('https://example.com/initial');
+        await settle(tester);
+        final tab = browserWs.activeTab!;
+
+        await tester.tap(find.byKey(const ValueKey('browser-float-button')));
+        await settle(tester);
+        final initialItem =
+            terminalWs.floatingWindows.itemsForNode(nodeId).single;
+        expect(initialItem.previewUrl, 'https://example.com/initial');
+
+        // Restore, navigate to a new URL, and press Back without floating.
+        await tester.tap(find.byKey(TerminalFloatingDock.edgeHandleKey));
+        await settle(tester);
+        await tester.tap(
+          find.byKey(TerminalFloatingDock.cardKeyFor(initialItem.id)),
+        );
+        await settle(tester);
+
+        await tab.navigate('https://news.ycombinator.com/item?id=123');
+        await settle(tester);
+
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+
+        final updated = terminalWs.floatingWindows.itemsForNode(nodeId).single;
+        expect(updated.id, initialItem.id);
+        expect(updated.path, 'https://news.ycombinator.com/item?id=123');
+        expect(updated.previewUrl, 'https://news.ycombinator.com/item?id=123');
+        expect(updated.title, 'news.ycombinator.com');
+        expect(updated.subtitle, 'news.ycombinator.com/item?id=123');
+      },
+    );
   });
 }
