@@ -2,10 +2,9 @@ import type { DialSessionRecord, ExitNodeInfo, ExitStatus } from "../api";
 import { formatRouteBadge } from "../utils";
 import {
   IsoStation,
-  NODE_TINTS,
-  assignStationStyles,
   isoProject as iso,
   isoPts as pts,
+  styleForNode,
   type IsoPt as Pt,
 } from "./IsoBuildings";
 
@@ -304,7 +303,6 @@ export function IsoTopologyMap({
   const remotes = nodes.filter((n) => !n.isLocal);
   const activeDialTargets = new Set(sessions.map((s) => s.target.toLowerCase()));
   const remotePos = assignRemotePositions(remotes, activeDialTargets);
-  const stationStyles = assignStationStyles(nodes);
 
   const relayCoord = { u: 0.5, v: 0.5 };
   const localCoord = { u: 0.5, v: 4.5 };
@@ -645,16 +643,21 @@ export function IsoTopologyMap({
                 }
               }}
             >
-              <IsoStation
-                variant={stationStyles.get(localName.toLowerCase())?.variant ?? 0}
-                tint={stationStyles.get(localName.toLowerCase())?.tint ?? NODE_TINTS[0]}
-                u={localCoord.u}
-                v={localCoord.v}
-                isSelected={isSelected}
-                dotColor="var(--kb-ok)"
-                cx={cx}
-                cy={cy}
-              />
+              {(() => {
+                const st = styleForNode(localName);
+                return (
+                  <IsoStation
+                    variant={st.variant}
+                    tint={st.tint}
+                    u={localCoord.u}
+                    v={localCoord.v}
+                    isSelected={isSelected}
+                    dotColor="var(--kb-ok)"
+                    cx={cx}
+                    cy={cy}
+                  />
+                );
+              })()}
               <rect
                 x={base.x - plateW / 2}
                 y={base.y + 24}
@@ -733,18 +736,23 @@ export function IsoTopologyMap({
                 }
               }}
             >
-              <IsoStation
-                variant={stationStyles.get(node.name.toLowerCase())?.variant ?? 0}
-                tint={stationStyles.get(node.name.toLowerCase())?.tint ?? NODE_TINTS[0]}
-                u={coord.u}
-                v={coord.v}
-                isSelected={isSelected}
-                isExit={node.isSelectedExit}
-                isSleeping={isSleeping}
-                dotColor={dotColor}
-                cx={cx}
-                cy={cy}
-              />
+              {(() => {
+                const st = styleForNode(node.name);
+                return (
+                  <IsoStation
+                    variant={st.variant}
+                    tint={st.tint}
+                    u={coord.u}
+                    v={coord.v}
+                    isSelected={isSelected}
+                    isExit={node.isSelectedExit}
+                    isSleeping={isSleeping}
+                    dotColor={dotColor}
+                    cx={cx}
+                    cy={cy}
+                  />
+                );
+              })()}
               <rect
                 x={base.x - plateW / 2}
                 y={base.y + 22}

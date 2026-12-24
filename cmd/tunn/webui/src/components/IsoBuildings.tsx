@@ -53,49 +53,16 @@ export function hashNodeName(name: string): number {
 }
 
 /**
- * Deterministically assigns each node a unique building silhouette (up to 20)
- * and soft identity tint (up to 6) within the current room, using FNV-1a hash
- * + linear probing so rooms up to 20 nodes never repeat a building.
+ * Pure, fixed deterministic mapping from a node's name to one of 20 building
+ * silhouettes and 6 soft identity tints. Never depends on other nodes in the
+ * room, so a node always keeps the exact same building as peers join or leave.
  */
-export function assignStationStyles<
-  T extends { name: string; isLocal?: boolean; status: string },
->(nodes: T[]): Map<string, StationStyle> {
-  const result = new Map<string, StationStyle>();
-  const usedVariants = new Set<number>();
-  const usedTints = new Set<number>();
-
-  const ordered = [...nodes].sort((a, b) => {
-    if (a.isLocal && !b.isLocal) return -1;
-    if (!a.isLocal && b.isLocal) return 1;
-    const aSleep = a.status === "sleeping";
-    const bSleep = b.status === "sleeping";
-    if (!aSleep && bSleep) return -1;
-    if (aSleep && !bSleep) return 1;
-    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
-  });
-
-  for (const node of ordered) {
-    const key = node.name.toLowerCase();
-    const h = hashNodeName(key);
-    let variant = h % BUILDING_VARIANT_COUNT;
-    if (usedVariants.size < BUILDING_VARIANT_COUNT) {
-      while (usedVariants.has(variant)) {
-        variant = (variant + 1) % BUILDING_VARIANT_COUNT;
-      }
-    }
-    usedVariants.add(variant);
-
-    let tintIdx = (h >>> 5) % NODE_TINTS.length;
-    if (usedTints.size < NODE_TINTS.length) {
-      while (usedTints.has(tintIdx)) {
-        tintIdx = (tintIdx + 1) % NODE_TINTS.length;
-      }
-    }
-    usedTints.add(tintIdx);
-
-    result.set(key, { variant, tint: NODE_TINTS[tintIdx] });
-  }
-  return result;
+export function styleForNode(name: string): StationStyle {
+  const h = hashNodeName(name.trim().toLowerCase());
+  return {
+    variant: h % BUILDING_VARIANT_COUNT,
+    tint: NODE_TINTS[(h >>> 5) % NODE_TINTS.length],
+  };
 }
 
 export function IsoBoxZ({
