@@ -120,6 +120,11 @@ func (f *staleLeaseFixture) plantStaleLease(t *testing.T, nodeKey string, stream
 		t.Fatalf("restore stale lease: %v", err)
 	}
 	f.mr.SetTTL(leaseKey, time.Minute)
+	// Clear the :seen key written by sess.Close(): its floored unix-second
+	// timestamp makes mesh.offline() append " for 1s" once the subtest crosses
+	// a wall-clock second boundary, breaking the exact-equality check against
+	// a plain-offline node in TestWakeStaleLeaseNonWakeableAnd501/upstream_501.
+	f.mr.Del("tunn:node:" + nodeKey + ":seen")
 }
 
 func TestWakeStaleLeaseInterEdgeSplice(t *testing.T) {
