@@ -18,14 +18,21 @@ import (
 // ── node directory ─────────────────────────────────────────────────────────
 
 // refreshLeaseScript renews one lease (KEYS[1]) to ARGV[1] with epoch
-// ARGV[2] for ARGV[3] seconds, unless a strictly newer registration of the
-// node holds it; it returns 0 then (this edge's tunnel is stale), else 1.
+// ARGV[2] for ARGV[3] seconds, and atomically updates or clears its cached
+// note (KEYS[2]) to ARGV[4] for ARGV[5] seconds, unless a strictly newer
+// registration of the node holds the lease; it returns 0 then without
+// touching either key (this edge's tunnel is stale), else 1.
 var refreshLeaseScript = redis.NewScript(`
 local cur = redis.call('GET', KEYS[1])
 if cur and cjson.decode(cur).epoch > ARGV[2] then
   return 0
 end
 redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
+if ARGV[4] ~= '' then
+  redis.call('SET', KEYS[2], ARGV[4], 'EX', ARGV[5])
+else
+  redis.call('DEL', KEYS[2])
+end
 return 1
 `)
 
@@ -222,20 +229,10 @@ func (d *redisDirectory) lastSeen(key string) (time.Time, bool) {
 	return time.Unix(sec, 0), true
 }
 
-// setLastNote updates or clears tunn:node:<key>:note with noteCacheTTL (30d).
+// setLastNote updates the local-directory note cache; Redis persistence is
+// handled atomically with the lease in put and refreshLeaseScript.
 func (d *redisDirectory) setLastNote(key, note string) {
 	d.local.setLastNote(key, note)
-	ctx, cancel := redisCtx()
-	defer cancel()
-	if note != "" {
-		if err := d.c.Set(ctx, redisNodeNoteKey(key), note, noteCacheTTL).Err(); err != nil {
-			slog.Warn("mesh redis set node note failed", "err", err)
-		}
-	} else {
-		if err := d.c.Del(ctx, redisNodeNoteKey(key)).Err(); err != nil {
-			slog.Warn("mesh redis del node note failed", "err", err)
-		}
-	}
 }
 
 // lastNotes batch-reads tunn:node:<key>:note for keys in one MGET round trip.
@@ -307,10 +304,11 @@ func (d *redisDirectory) updateLease(n *Node) bool {
 		return false
 	}
 	ttl := int(leaseTTL / time.Second)
+	noteTTL := int(noteCacheTTL / time.Second)
 	ctx, cancel := redisCtx()
 	defer cancel()
-	res, err := refreshLeaseScript.Eval(ctx, d.c, []string{redisNodeKey(n.Key)},
-		d.leaseJSON(n, h.epoch), string(h.epoch), ttl).Int()
+	res, err := refreshLeaseScript.Eval(ctx, d.c, []string{redisNodeKey(n.Key), redisNodeNoteKey(n.Key)},
+		d.leaseJSON(n, h.epoch), string(h.epoch), ttl, n.Note(), noteTTL).Int()
 	if err != nil {
 		slog.Warn("mesh redis refresh node lease failed", "room", n.Room, "err", err)
 		return false
@@ -470,6 +468,7 @@ func (d *redisDirectory) refresh() bool {
 		return false
 	}
 	ttl := int(leaseTTL / time.Second)
+	noteTTL := int(noteCacheTTL / time.Second)
 	edgeNodesKey := redisEdgeNodesKey(d.edgeID)
 	var (
 		held   []heldNode
@@ -504,8 +503,8 @@ func (d *redisDirectory) refresh() bool {
 			_, perr := tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
 				keys := make([]any, len(held))
 				for i, h := range held {
-					renews[i] = refreshLeaseScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key)},
-						d.leaseJSON(h.n, h.epoch), string(h.epoch), ttl)
+					renews[i] = refreshLeaseScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key), redisNodeNoteKey(h.n.Key)},
+						d.leaseJSON(h.n, h.epoch), string(h.epoch), ttl, h.n.Note(), noteTTL)
 					refreshAgentsScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key), redisNodeAgentsKey(h.n.Key)},
 						string(h.epoch), ttl)
 					keys[i] = h.n.Key
