@@ -146,10 +146,10 @@ func (a *App) cmdCheck(args []string) error {
 	var alerts []checkAlert
 	for _, t := range tasks {
 		switch t.Status {
+		case StatusTodo:
+			alerts = append(alerts, checkAlert{TaskState: t, Reason: "todo"})
 		case StatusReview:
 			alerts = append(alerts, checkAlert{TaskState: t, Reason: "review"})
-		case StatusBlocked:
-			alerts = append(alerts, checkAlert{TaskState: t, Reason: "blocked"})
 		case StatusRunning:
 			updatedAt, parseErr := time.Parse(time.RFC3339, t.UpdatedAt)
 			if parseErr == nil && now.Sub(updatedAt) > stale {

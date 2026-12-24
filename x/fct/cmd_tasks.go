@@ -41,12 +41,13 @@ func (a *App) cmdCreate(args []string) error {
 	fs.SetOutput(a.stderr)
 	title := fs.String("title", "", "task title")
 	branch := fs.String("branch", "", "git branch name (default: task/<id>)")
+	status := fs.String("status", StatusTodo, "initial task status (default: todo)")
 	pos, err := parseFlagsInterleaved(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 2 {
-		return fmt.Errorf("usage: fct create <project> <id> [--title \"...\"] [--branch \"...\"]")
+		return fmt.Errorf("usage: fct create <project> <id> [--title \"...\"] [--branch \"...\"] [--status S]")
 	}
 
 	project, id := pos[0], pos[1]
@@ -54,6 +55,9 @@ func (a *App) cmdCreate(args []string) error {
 		return err
 	}
 	if err := validateName("task id", id); err != nil {
+		return err
+	}
+	if err := validateStatus(*status); err != nil {
 		return err
 	}
 
@@ -85,7 +89,7 @@ func (a *App) cmdCreate(args []string) error {
 		ID:        id,
 		Project:   project,
 		Title:     *title,
-		Status:    StatusQueued,
+		Status:    *status,
 		Branch:    br,
 		Role:      "",
 		Tab:       "",
@@ -208,7 +212,7 @@ func (a *App) cmdList(args []string) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
 	project := fs.String("project", "", "filter by project")
-	active := fs.Bool("active", false, "exclude done and abandoned tasks")
+	active := fs.Bool("active", false, "exclude backlog and done tasks")
 	asJSON := fs.Bool("json", false, "output as JSON array")
 
 	pos, err := parseFlagsInterleaved(fs, args)

@@ -12,32 +12,32 @@ import (
 )
 
 const (
-	StatusQueued    = "queued"
+	StatusBacklog   = "backlog"
+	StatusTodo      = "todo"
 	StatusRunning   = "running"
 	StatusReview    = "review"
-	StatusBlocked   = "blocked"
+	StatusNeedHuman = "need-human"
 	StatusDone      = "done"
-	StatusAbandoned = "abandoned"
 )
 
 var validStatuses = map[string]bool{
-	StatusQueued:    true,
+	StatusBacklog:   true,
+	StatusTodo:      true,
 	StatusRunning:   true,
 	StatusReview:    true,
-	StatusBlocked:   true,
+	StatusNeedHuman: true,
 	StatusDone:      true,
-	StatusAbandoned: true,
 }
 
 func validateStatus(status string) error {
 	if !validStatuses[status] {
-		return fmt.Errorf("invalid status %q (valid: queued, running, review, blocked, done, abandoned)", status)
+		return fmt.Errorf("invalid status %q (valid: backlog, todo, running, review, need-human, done)", status)
 	}
 	return nil
 }
 
 func isActiveStatus(status string) bool {
-	return status != StatusDone && status != StatusAbandoned
+	return status != StatusBacklog && status != StatusDone
 }
 
 type TaskState struct {

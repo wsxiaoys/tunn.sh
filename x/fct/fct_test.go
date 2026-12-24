@@ -129,7 +129,7 @@ func TestCreateUpdateListShow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readState: %v", err)
 	}
-	if st.ID != "fix-ios-reconnect" || st.Project != "my-app" || st.Status != StatusQueued || st.Branch != "task/fix-ios-reconnect" || st.UpdatedAt != "2026-12-25T01:04:00Z" {
+	if st.ID != "fix-ios-reconnect" || st.Project != "my-app" || st.Status != StatusTodo || st.Branch != "task/fix-ios-reconnect" || st.UpdatedAt != "2026-12-25T01:04:00Z" {
 		t.Fatalf("unexpected initial state: %+v", st)
 	}
 
@@ -157,7 +157,13 @@ func TestCreateUpdateListShow(t *testing.T) {
 		}
 	}
 
-	// Create a second done task to test --active and --project filtering.
+	// Create backlog, need-human, and done tasks to test --status and --active filtering.
+	if _, _, err := h.run("create", "other-app", "parked-task", "--title", "Parked", "--status", "backlog"); err != nil {
+		t.Fatalf("create --status backlog failed: %v", err)
+	}
+	if _, _, err := h.run("create", "other-app", "human-task", "--title", "Needs human", "--status", "need-human"); err != nil {
+		t.Fatalf("create --status need-human failed: %v", err)
+	}
 	if _, _, err := h.run("create", "other-app", "old-task", "--title", "Old"); err != nil {
 		t.Fatal(err)
 	}
@@ -170,11 +176,11 @@ func TestCreateUpdateListShow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list failed: %v", err)
 	}
-	if !strings.Contains(out, "my-app/fix-ios-reconnect") || !strings.Contains(out, "other-app/old-task") {
+	if !strings.Contains(out, "my-app/fix-ios-reconnect") || !strings.Contains(out, "other-app/old-task") || !strings.Contains(out, "other-app/parked-task") {
 		t.Fatalf("list missing tasks:\n%s", out)
 	}
 
-	// List --active excludes done.
+	// List --active excludes backlog and done, includes running and need-human.
 	out, _, err = h.run("list", "--active", "--json")
 	if err != nil {
 		t.Fatalf("list --active --json failed: %v", err)
@@ -183,7 +189,7 @@ func TestCreateUpdateListShow(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &active); err != nil {
 		t.Fatalf("unmarshal list json: %v\n%s", err, out)
 	}
-	if len(active) != 1 || active[0].ID != "fix-ios-reconnect" {
+	if len(active) != 2 || active[0].ID != "fix-ios-reconnect" || active[1].ID != "human-task" {
 		t.Fatalf("unexpected active tasks: %+v", active)
 	}
 
@@ -215,6 +221,7 @@ func TestValidationErrors(t *testing.T) {
 		{"create", "my-app", "-leading-dash"},
 		{"create", "my-app", "bad/slash"},
 		{"create", "my-app", "bad space"},
+		{"create", "my-app", "task-bad-status", "--status", "bogus"},
 		{"update", "my-app", "task-1", "--status", "bogus"},
 		{"update", "my-app", "task-1", "--role", "../evil"},
 		{"update", "my-app", "task-1", "--round", "-1"},
@@ -347,20 +354,17 @@ func TestCheckQuietAndActionable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Create tasks that should NOT trigger alerts: queued, fresh running, done, abandoned.
+	// Create tasks that should NOT trigger alerts: backlog, fresh running, need-human, done.
 	for _, tc := range []struct {
 		id     string
 		status string
 	}{
-		{"t-queued", StatusQueued},
+		{"t-backlog", StatusBacklog},
 		{"t-fresh", StatusRunning},
+		{"t-need-human", StatusNeedHuman},
 		{"t-done", StatusDone},
-		{"t-abandoned", StatusAbandoned},
 	} {
-		if _, _, err := h.run("create", "my-app", tc.id); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := h.run("update", "my-app", tc.id, "--status", tc.status); err != nil {
+		if _, _, err := h.run("create", "my-app", tc.id, "--status", tc.status); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -374,18 +378,12 @@ func TestCheckQuietAndActionable(t *testing.T) {
 		t.Fatalf("expected empty output for quiet check, got:\n%s", out)
 	}
 
-	// Advance clock by 45m so t-fresh becomes stale; add review and blocked tasks.
+	// Advance clock by 45m so t-fresh becomes stale; add todo and review tasks.
 	h.now = h.now.Add(45 * time.Minute)
-	if _, _, err := h.run("create", "my-app", "t-review"); err != nil {
+	if _, _, err := h.run("create", "my-app", "t-todo"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := h.run("update", "my-app", "t-review", "--status", StatusReview); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := h.run("create", "my-app", "t-blocked"); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := h.run("update", "my-app", "t-blocked", "--status", StatusBlocked); err != nil {
+	if _, _, err := h.run("create", "my-app", "t-review", "--status", StatusReview); err != nil {
 		t.Fatal(err)
 	}
 
@@ -404,7 +402,7 @@ func TestCheckQuietAndActionable(t *testing.T) {
 	for _, al := range alerts {
 		reasons[al.ID] = al.Reason
 	}
-	if reasons["t-fresh"] != "stale" || reasons["t-review"] != "review" || reasons["t-blocked"] != "blocked" {
+	if reasons["t-fresh"] != "stale" || reasons["t-todo"] != "todo" || reasons["t-review"] != "review" {
 		t.Fatalf("unexpected alert reasons: %+v", reasons)
 	}
 }

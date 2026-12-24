@@ -9,7 +9,7 @@
 - **Streamed cross-node sync**: Cross-node branch transfers pipe `git bundle create -` over SSH from `<from-node>.tunn` through the Agent Node into `<to-node>.tunn` (zero disk usage on the Agent Node, automatic `/tmp` cleanup on the target) via the recipe in `~/fct/SKILL.md`.
 - **Node self-description**: Every agent reads `~/.config/tunn.sh/NOTES.md` on first contact with a node to learn its hardware, installed SDKs, and build caveats.
 - **Open role names**: `fct start --role <name>` accepts any valid role identifier (`oracle`, `worker`, `reviewer`, `qa`, `docs`, etc.) without requiring per-role config boilerplate.
-- **Silent cron polling**: `fct check` prints nothing and exits `0` when no task needs Manager attention (`review`, `blocked`, or stale `running`), so scheduled crons do not wake an LLM unnecessarily.
+- **Silent cron polling**: `fct check` prints nothing and exits `0` when no task needs Manager attention (`todo`, `review`, or stale `running`), staying quiet on `backlog`, `need-human`, and `done` so scheduled crons do not wake an LLM unnecessarily.
 
 ## Topologies
 
@@ -58,7 +58,7 @@
                                                 | read-only |
                                                 +-----+-----+
                                                       |
-                         steps/03-reviewer.md (max 3 rounds -> blocked)
+                         steps/03-reviewer.md (max 3 rounds -> need-human)
                                                       v
                                               [Manager / inbox.md]
 ```
@@ -104,12 +104,12 @@ go build ./x/fct
 | Command | Description |
 | --- | --- |
 | `fct init [--force]` | Initialize `FCT_HOME` with default `SKILL.md`, `inbox.md`, and `crons/`. |
-| `fct create <project> <id> [--title "..."] [--branch "..."]` | Create a new task directory, `state.json`, `brief.md`, and `steps/`. |
+| `fct create <project> <id> [--title "..."] [--branch "..."] [--status S]` | Create a new task directory, `state.json` (default status `todo`), `brief.md`, and `steps/`. |
 | `fct start <project> <id> --role <role> [--tab <tab>] [--json]` | Pure-state transition: advance `state.json` and print resolved step/file paths for the Manager to launch in a tab. |
 | `fct update <project> <id> [--status S] [--role R] [--tab T] [--round N] [--title "..."]` | Atomically update `state.json` and `updated_at`. |
-| `fct list [--project P] [--active] [--json]` | List tasks as a table or JSON array (`--active` excludes `done`/`abandoned`). |
+| `fct list [--project P] [--active] [--json]` | List tasks as a table or JSON array (`--active` excludes `backlog` and `done`). |
 | `fct show <project> <id>` | Print `state.json` and list existing `steps/*.md` files. |
-| `fct check [--stale 30m] [--json]` | Output tasks needing attention (`review`, `blocked`, stale `running`); silent exit `0` when quiet. |
+| `fct check [--stale 30m] [--json]` | Output tasks needing attention (`todo`, `review`, stale `running`); silent exit `0` on `backlog`, `need-human`, `done`, or fresh `running`. |
 
 ### Environment Variables
 

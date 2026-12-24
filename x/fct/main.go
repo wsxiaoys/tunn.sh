@@ -76,7 +76,7 @@ func (a *App) printUsage(w io.Writer) {
 
 Usage:
   fct init [--force]
-  fct create <project> <id> [--title "..."] [--branch "..."]
+  fct create <project> <id> [--title "..."] [--branch "..."] [--status S]
   fct start <project> <id> --role <role> [--tab <tab>] [--json]
   fct update <project> <id> [--status S] [--role R] [--tab T] [--round N] [--title "..."]
   fct list [--project P] [--active] [--json]
