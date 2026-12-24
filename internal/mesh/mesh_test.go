@@ -1301,27 +1301,21 @@ func TestEditNodeSyncKeysPolicy(t *testing.T) {
 		}
 	}()
 
-	// Note-only edit must NOT push TypeKeys.
-	note := "rack 3"
-	res, err := f.m.EditNode(f.room, "cpu", store.EditNodeOptions{Note: &note})
-	if err != nil || !res.NoteChanged || res.Renamed || res.RestrictedChanged {
-		t.Fatalf("EditNode(note) = (%+v, %v)", res, err)
-	}
-	select {
-	case msg := <-ctrlCh:
-		t.Fatalf("note-only EditNode pushed unexpected control message: %+v", msg)
-	case <-time.After(80 * time.Millisecond):
-	}
-
 	// True no-op must NOT push TypeKeys or bump Rev.
 	roomBefore, _, _ := f.m.Store.Room(f.room)
-	res, err = f.m.EditNode(f.room, "cpu", store.EditNodeOptions{Note: &note})
+	sameName := "cpu"
+	res, err := f.m.EditNode(f.room, "cpu", store.EditNodeOptions{NewName: &sameName})
 	if err != nil || res.Changed() {
 		t.Fatalf("EditNode(no-op) = (%+v, %v), want Changed=false", res, err)
 	}
 	roomAfter, _, _ := f.m.Store.Room(f.room)
 	if roomAfter.Rev != roomBefore.Rev {
 		t.Fatalf("no-op EditNode bumped Rev %d -> %d", roomBefore.Rev, roomAfter.Rev)
+	}
+	select {
+	case msg := <-ctrlCh:
+		t.Fatalf("no-op EditNode pushed unexpected control message: %+v", msg)
+	case <-time.After(80 * time.Millisecond):
 	}
 
 	// Restricted toggle DOES push TypeKeys.

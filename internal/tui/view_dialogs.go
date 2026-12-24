@@ -4,32 +4,7 @@ import (
 	"strings"
 )
 
-func (m Model) noteDisplay(inW int) string {
-	v := m.noteIn.Value()
-	if v == "" {
-		return m.theme.Subtle.Render("what it is for, e.g. gpu: training")
-	}
-	st := m.theme.Muted
-	if m.focus == fieldNote {
-		st = m.theme.Text
-	}
-	return st.Render(truncate(v, inW))
-}
-
 // ── add / edit form ────────────────────────────────────────────────────────
-
-// noteView is the full-width note dialog: a single wrapping editor, so a long
-// note is readable without changing the form's layout.
-
-func (m Model) noteView(W int) string {
-	t := m.theme
-	m.noteIn.SetWidth(max(W-2, 10))
-	return strings.Join([]string{
-		t.Bold.Render("Edit note"),
-		"",
-		m.noteIn.View(),
-	}, "\n")
-}
 
 func (m Model) formView(W int) string {
 	t := m.theme
@@ -60,7 +35,6 @@ func (m Model) formView(W int) string {
 	}
 	lines := []string{t.Bold.Render(title), "", keyRow, label(fieldName, "Name") + m.inputs[fieldName].View()}
 	if nodeTab {
-		lines = append(lines, label(fieldNote, "Note")+m.noteDisplay(inW))
 		box := "[ ]"
 		if m.restricted {
 			box = "[x]"

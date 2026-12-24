@@ -127,40 +127,6 @@ func TestRoomLifecycle(t *testing.T) {
 	}
 }
 
-// A node's free-text note round-trips through the room file and is capped.
-func TestSetNote(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	s, _ := Open(dir)
-	room, _ := s.CreateRoom(newKey(t))
-	box := newKey(t)
-	s.AddNode(room.ID, box, "gpu")
-
-	n, err := s.SetNodeNote(room.ID, "gpu", "  gpu:   training\n")
-	if err != nil || n.Note != "gpu: training" {
-		t.Fatalf("SetNodeNote: %+v %v", n, err)
-	}
-	if res, ok, _ := s.Lookup(box); !ok || !res.IsNode() || res.Node.Note != "gpu: training" {
-		t.Fatalf("lookup note: %+v", res)
-	}
-	if _, err := s.SetNodeNote(room.ID, "nope", "x"); !errors.Is(err, ErrNoMember) {
-		t.Fatalf("missing node: %v", err)
-	}
-	// Persisted and reloaded.
-	s2, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res, ok, _ := s2.Lookup(box); !ok || !res.IsNode() || res.Node.Note != "gpu: training" {
-		t.Fatalf("reloaded note: %+v", res)
-	}
-	// Long notes are capped at MaxNote runes, not bytes.
-	n, _ = s.SetNodeNote(room.ID, "gpu", strings.Repeat("é", MaxNote+10))
-	if got := []rune(n.Note); len(got) != MaxNote {
-		t.Fatalf("capped note has %d runes", len(got))
-	}
-}
-
 func TestSetNodeRestricted(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -1189,17 +1155,16 @@ func TestAtomicMutationsRevAndSemantics(t *testing.T) {
 		t.Fatalf("CreateRoomWithName(bad name) = %v, want ErrBadName", err)
 	}
 
-	// AddNodeWithOptions sets name, note, and restricted in a single Rev bump.
+	// AddNodeWithOptions sets name and restricted in a single Rev bump.
 	k1 := newKey(t)
 	nd, err := s.AddNodeWithOptions(room.ID, k1, AddNodeOptions{
 		Name:       "gpu-1",
-		Note:       "  rack   a1  ",
 		Restricted: true,
 	})
 	if err != nil {
 		t.Fatalf("AddNodeWithOptions: %v", err)
 	}
-	if nd.Name != "gpu-1" || nd.Note != "rack a1" || !nd.Restricted {
+	if nd.Name != "gpu-1" || !nd.Restricted {
 		t.Fatalf("AddNodeWithOptions node = %+v", nd)
 	}
 	r, _, _ := s.Room(room.ID)
@@ -1212,22 +1177,20 @@ func TestAtomicMutationsRevAndSemantics(t *testing.T) {
 		t.Fatalf("AddNodeWithOptions(dup key) = %v, want ErrKeyTaken", err)
 	}
 
-	// EditNode applies rename + note + restricted in a single Rev bump.
+	// EditNode applies rename + restricted in a single Rev bump.
 	newName := "gpu-prod"
-	newNote := "updated note"
 	unrestricted := false
 	editRes, err := s.EditNode(room.ID, "gpu-1", EditNodeOptions{
 		NewName:    &newName,
-		Note:       &newNote,
 		Restricted: &unrestricted,
 	})
 	if err != nil {
 		t.Fatalf("EditNode: %v", err)
 	}
-	if !editRes.Renamed || !editRes.NoteChanged || !editRes.RestrictedChanged {
+	if !editRes.Renamed || !editRes.RestrictedChanged {
 		t.Fatalf("EditNode flags = %+v, want all true", editRes)
 	}
-	if editRes.Node.Name != "gpu-prod" || editRes.Node.Note != "updated note" || editRes.Node.Restricted {
+	if editRes.Node.Name != "gpu-prod" || editRes.Node.Restricted {
 		t.Fatalf("EditNode node = %+v", editRes.Node)
 	}
 	r, _, _ = s.Room(room.ID)
@@ -1238,7 +1201,6 @@ func TestAtomicMutationsRevAndSemantics(t *testing.T) {
 	// True no-op EditNode does not bump Rev.
 	noopRes, err := s.EditNode(room.ID, "gpu-prod", EditNodeOptions{
 		NewName:    &newName,
-		Note:       &newNote,
 		Restricted: &unrestricted,
 	})
 	if err != nil || noopRes.Changed() {
@@ -1249,20 +1211,18 @@ func TestAtomicMutationsRevAndSemantics(t *testing.T) {
 		t.Fatalf("Rev after no-op EditNode = %d, want 3", r.Rev)
 	}
 
-	// Failed EditNode (bad name) leaves note and restricted untouched (no partial update).
+	// Failed EditNode (bad name) leaves restricted untouched (no partial update).
 	badName := "BAD_NAME"
-	otherNote := "should not apply"
 	restricted := true
 	if _, err := s.EditNode(room.ID, "gpu-prod", EditNodeOptions{
 		NewName:    &badName,
-		Note:       &otherNote,
 		Restricted: &restricted,
 	}); !errors.Is(err, ErrBadName) {
 		t.Fatalf("EditNode(bad name) = %v, want ErrBadName", err)
 	}
 	r, _, _ = s.Room(room.ID)
 	gotNode, _ := r.Node("gpu-prod")
-	if r.Rev != 3 || gotNode.Note != "updated note" || gotNode.Restricted {
+	if r.Rev != 3 || gotNode.Restricted {
 		t.Fatalf("failed EditNode partially mutated room: rev=%d node=%+v", r.Rev, gotNode)
 	}
 }

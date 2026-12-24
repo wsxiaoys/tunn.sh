@@ -140,18 +140,6 @@ class RoomMembersView extends StatelessWidget {
       activeName = result.name;
       changed = true;
     }
-    if (result.note != node.note) {
-      final ok = await controller.editNodeNote(
-        name: activeName,
-        note: result.note,
-      );
-      if (!context.mounted) return;
-      if (!ok) {
-        showTunnToast(context, controller.errorMessage ?? 'Update note failed');
-        return;
-      }
-      changed = true;
-    }
     if (result.restricted != node.restricted) {
       final ok = await controller.setNodeRestricted(
         activeName,
@@ -400,12 +388,10 @@ class _MemberNodeRow extends StatelessWidget {
 class _NodeEditResult {
   const _NodeEditResult({
     required this.name,
-    required this.note,
     required this.restricted,
   });
 
   final String name;
-  final String note;
   final bool restricted;
 }
 
@@ -422,15 +408,11 @@ class _EditNodeSheetState extends State<_EditNodeSheet> {
   late final TextEditingController _nameController = TextEditingController(
     text: widget.node.name,
   );
-  late final TextEditingController _noteController = TextEditingController(
-    text: widget.node.note,
-  );
   late bool _restricted = widget.node.restricted;
 
   @override
   void dispose() {
     _nameController.dispose();
-    _noteController.dispose();
     super.dispose();
   }
 
@@ -466,15 +448,6 @@ class _EditNodeSheetState extends State<_EditNodeSheet> {
               border: OutlineInputBorder(),
             ),
           ),
-          const SizedBox(height: TunnSpace.md),
-          TextField(
-            key: const ValueKey('node-edit-note'),
-            controller: _noteController,
-            decoration: const InputDecoration(
-              labelText: 'Note',
-              border: OutlineInputBorder(),
-            ),
-          ),
           const SizedBox(height: TunnSpace.sm),
           SwitchListTile(
             key: const ValueKey('node-edit-restricted'),
@@ -493,7 +466,6 @@ class _EditNodeSheetState extends State<_EditNodeSheet> {
                 ? () => Navigator.of(context).pop(
                     _NodeEditResult(
                       name: _nameController.text.trim(),
-                      note: _noteController.text.trim(),
                       restricted: _restricted,
                     ),
                   )

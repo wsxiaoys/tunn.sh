@@ -66,7 +66,11 @@ const (
 	// previously emitted alert (Msg.Dismiss). Node → server only; an old server
 	// ignores an unknown type.
 	TypeAlertDismiss = "alert_dismiss"
-	TypeError        = "error" // server → node, fatal; the server hangs up
+	// TypeNote is a node → server live replacement of the node's short
+	// description parsed from ~/.config/tunn.sh/NOTES.md frontmatter (Msg.Note).
+	// An empty Note clears the node's description. An old server ignores it.
+	TypeNote  = "note"
+	TypeError = "error" // server → node, fatal; the server hangs up
 )
 
 // AgentsBlob is an end-to-end encrypted and host-signed agent snapshot carried
@@ -140,6 +144,10 @@ type Msg struct {
 	// only; additive and omitempty so an old server ignores it and an old node
 	// omits it.
 	Client *ClientBuild `json:"client,omitempty"`
+	// Note is the node's short single-line description parsed from its local
+	// ~/.config/tunn.sh/NOTES.md YAML frontmatter (`description:`). Sent in
+	// TypeHello on connect and in TypeNote on live updates ("" clears it).
+	Note string `json:"note,omitempty"`
 
 	// welcome
 	Room string `json:"room,omitempty"`

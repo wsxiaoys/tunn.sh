@@ -13,8 +13,8 @@ import (
 func clearPathEnv(t *testing.T) {
 	t.Helper()
 	for _, v := range []string{
-		"TUNN_CACHE", "TUNN_STATE", "TUNN_DATA", "TUNN_RUNTIME",
-		"XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+		"TUNN_CACHE", "TUNN_STATE", "TUNN_DATA", "TUNN_CONFIG", "TUNN_RUNTIME",
+		"XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
 	} {
 		t.Setenv(v, "")
 	}
@@ -35,6 +35,7 @@ func TestDirPrecedence(t *testing.T) {
 		{"CacheDir", CacheDir, "TUNN_CACHE", "XDG_CACHE_HOME", filepath.Join(".cache", "tunn.sh")},
 		{"StateDir", StateDir, "TUNN_STATE", "XDG_STATE_HOME", filepath.Join(".local", "state", "tunn.sh")},
 		{"DataDir", DataDir, "TUNN_DATA", "XDG_DATA_HOME", filepath.Join(".local", "share", "tunn.sh")},
+		{"ConfigDir", ConfigDir, "TUNN_CONFIG", "XDG_CONFIG_HOME", filepath.Join(".config", "tunn.sh")},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -89,6 +90,17 @@ func TestDataDirNoHome(t *testing.T) {
 	t.Setenv("USERPROFILE", "")
 	if got := DataDir(); got != "" {
 		t.Fatalf("DataDir with no home = %q, want %q", got, "")
+	}
+}
+
+// TestConfigDirNoHome pins ConfigDir's empty-home contract: it returns ""
+// rather than a relative path when the home directory cannot be resolved.
+func TestConfigDirNoHome(t *testing.T) {
+	clearPathEnv(t)
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	if got := ConfigDir(); got != "" {
+		t.Fatalf("ConfigDir with no home = %q, want %q", got, "")
 	}
 }
 

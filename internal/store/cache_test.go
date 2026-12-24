@@ -315,7 +315,7 @@ func TestCacheTwoInstances(t *testing.T) {
 		t.Fatalf("B cached revs %d, %d; want 1, 6", b.cached(other.ID), b.cached(room.ID))
 	}
 	b.Unsubscribed()
-	if _, err := a.SetNodeNote(room.ID, "n4", "changed while B was away"); err != nil {
+	if _, err := a.SetNodeRestricted(room.ID, "n4", true); err != nil {
 		t.Fatal(err)
 	}
 	b.next(t) // the event B misses

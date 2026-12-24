@@ -147,6 +147,11 @@ func (d *redisDirectory) put(n *Node) *Node {
 	_, err := d.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		p.Set(ctx, redisNodeKey(n.Key), d.leaseJSON(n, e), leaseTTL)
 		p.Del(ctx, redisNodeSeenKey(n.Key))
+		if note := n.Note(); note != "" {
+			p.Set(ctx, redisNodeNoteKey(n.Key), note, noteCacheTTL)
+		} else {
+			p.Del(ctx, redisNodeNoteKey(n.Key))
+		}
 		deleteOlderAgentsScript.Eval(ctx, p, []string{redisNodeAgentsKey(n.Key)}, string(e))
 		p.SAdd(ctx, redisEdgeNodesKey(d.edgeID), n.Key)
 		p.Expire(ctx, redisEdgeNodesKey(d.edgeID), leaseTTL)
@@ -212,6 +217,69 @@ func (d *redisDirectory) lastSeen(key string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return time.Unix(sec, 0), true
+}
+
+// setLastNote updates or clears tunn:node:<key>:note with noteCacheTTL (30d).
+func (d *redisDirectory) setLastNote(key, note string) {
+	d.local.setLastNote(key, note)
+	ctx, cancel := redisCtx()
+	defer cancel()
+	if note != "" {
+		if err := d.c.Set(ctx, redisNodeNoteKey(key), note, noteCacheTTL).Err(); err != nil {
+			slog.Warn("mesh redis set node note failed", "err", err)
+		}
+	} else {
+		if err := d.c.Del(ctx, redisNodeNoteKey(key)).Err(); err != nil {
+			slog.Warn("mesh redis del node note failed", "err", err)
+		}
+	}
+}
+
+// lastNotes batch-reads tunn:node:<key>:note for keys in one MGET round trip.
+func (d *redisDirectory) lastNotes(keys []string) map[string]string {
+	if len(keys) == 0 {
+		return nil
+	}
+	rkeys := make([]string, len(keys))
+	for i, k := range keys {
+		rkeys[i] = redisNodeNoteKey(k)
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	vals, err := d.c.MGet(ctx, rkeys...).Result()
+	if err != nil {
+		slog.Warn("mesh redis mget node notes failed", "count", len(keys), "err", err)
+		return nil
+	}
+	out := make(map[string]string, len(keys))
+	for i, v := range vals {
+		if v == nil {
+			continue
+		}
+		var raw string
+		switch s := v.(type) {
+		case string:
+			raw = s
+		case []byte:
+			raw = string(s)
+		default:
+			continue
+		}
+		if note := proto.NormalizeNote(raw); note != "" {
+			out[keys[i]] = note
+		}
+	}
+	return out
+}
+
+// delLastNote deletes tunn:node:<key>:note (called when a node is revoked or a room is closed).
+func (d *redisDirectory) delLastNote(key string) {
+	d.local.delLastNote(key)
+	ctx, cancel := redisCtx()
+	defer cancel()
+	if err := d.c.Del(ctx, redisNodeNoteKey(key)).Err(); err != nil {
+		slog.Warn("mesh redis del node note failed", "err", err)
+	}
 }
 
 func (d *redisDirectory) get(roomID, key string) *Node { return d.local.get(roomID, key) }

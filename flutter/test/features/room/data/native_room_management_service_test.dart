@@ -114,8 +114,6 @@ void main() {
         _okEnvelope({'secret': 'sec-dev-2', 'state': 'canceled'}),
         _okEnvelope({'name': 'workstation-a', 'restricted': true}),
         _okEnvelope({'name': 'workstation-a', 'restricted': false}),
-        _okEnvelope({'name': 'workstation-a', 'note': ''}),
-        _okEnvelope({'name': 'workstation-a', 'note': 'primary dev box'}),
         _okEnvelope({'name': 'workstation-b'}),
         _okEnvelope({'revoked': 'workstation-b'}),
         _okEnvelope({
@@ -197,8 +195,6 @@ void main() {
       // node edits & revoke
       await service.setNodeRestricted('workstation-a', true);
       await service.setNodeRestricted('workstation-a', false);
-      await service.editNodeNote(name: 'workstation-a', note: '');
-      await service.editNodeNote(name: 'workstation-a', note: 'primary dev box');
       await service.renameNode(
         oldName: 'workstation-a',
         newName: 'workstation-b',
@@ -236,8 +232,6 @@ void main() {
         'invite cancel sec-dev-2 --json',
         'node edit workstation-a --restricted=true --json',
         'node edit workstation-a --restricted=false --json',
-        'node edit workstation-a --note "" --json',
-        'node edit workstation-a --note "primary dev box" --json',
         'node edit workstation-a --name workstation-b --json',
         'node revoke workstation-b --json',
         'device add --key "ssh-ed25519 AAAA… comment" --name laptop --json',

@@ -213,19 +213,6 @@ class RoomManagementController extends ChangeNotifier {
     });
   }
 
-  Future<bool> editNodeNote({
-    required String name,
-    required String note,
-  }) async {
-    return _run(() async {
-      await _service.editNodeNote(name: name, note: note);
-      if (_disposed) return;
-      final nodes = await _service.listNodes();
-      if (_disposed) return;
-      _nodes = nodes;
-    });
-  }
-
   Future<bool> setNodeRestricted(String name, bool restricted) async {
     return _run(() async {
       await _service.setNodeRestricted(name, restricted);

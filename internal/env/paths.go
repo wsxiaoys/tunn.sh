@@ -73,6 +73,24 @@ func DataDir() string {
 	return filepath.Join(home, ".local", "share", "tunn.sh")
 }
 
+// ConfigDir is the user-configuration directory (e.g. node-local NOTES.md).
+// TUNN_CONFIG wins verbatim, then $XDG_CONFIG_HOME/tunn.sh, then
+// ~/.config/tunn.sh. It returns "" when the home directory cannot be resolved,
+// rather than a relative path.
+func ConfigDir() string {
+	if d := os.Getenv("TUNN_CONFIG"); d != "" {
+		return d
+	}
+	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
+		return filepath.Join(d, "tunn.sh")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".config", "tunn.sh")
+}
+
 // RuntimeDir is the per-user runtime directory for ephemeral sockets and locks
 // (the ControlMaster socket and the signal proxy's Unix socket). TUNN_RUNTIME
 // wins verbatim, then $XDG_RUNTIME_DIR/tunn.sh when that variable is non-empty

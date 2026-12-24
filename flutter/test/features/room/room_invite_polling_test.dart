@@ -87,12 +87,6 @@ class _PollingFakeService implements RoomManagementService {
   }) async {}
 
   @override
-  Future<void> editNodeNote({
-    required String name,
-    required String note,
-  }) async {}
-
-  @override
   Future<void> setNodeRestricted(String name, bool restricted) async {}
 
   @override

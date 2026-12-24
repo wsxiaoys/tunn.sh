@@ -24,6 +24,8 @@ import (
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/proto"
 )
 
 // Errors returned by Store.
@@ -43,7 +45,7 @@ var (
 )
 
 // MaxNote is the longest node note, in runes.
-const MaxNote = 240
+const MaxNote = proto.MaxNote
 
 // Device is one authorized device key in a room: it manages the room and
 // reaches every node.
@@ -59,7 +61,6 @@ type Node struct {
 	Name       string    `json:"name"` // the node's address: ssh -J tunn.sh <name>
 	Key        string    `json:"key"`
 	HostKey    string    `json:"host_key,omitempty"`
-	Note       string    `json:"note,omitempty"`
 	Restricted bool      `json:"restricted,omitempty"`
 	Upstream   string    `json:"upstream,omitempty"` // "<upstream>/<upstream-name>" (legacy: "<upstream>")
 	Added      time.Time `json:"added"`
@@ -108,19 +109,7 @@ func keyFingerprint(key string) string {
 // NormalizeNote makes a note a single line: control characters and runs of
 // whitespace collapse to spaces, so it cannot break the `info` table or the
 // TUI, and it is capped at MaxNote runes.
-func NormalizeNote(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		return r
-	}, s)
-	s = strings.Join(strings.Fields(s), " ")
-	if r := []rune(s); len(r) > MaxNote {
-		s = strings.TrimSpace(string(r[:MaxNote]))
-	}
-	return s
-}
+func NormalizeNote(s string) string { return proto.NormalizeNote(s) }
 
 // Room is a membership and access boundary. Devices and Nodes are kept sorted
 // by Name at all times.
@@ -279,7 +268,6 @@ type Store interface {
 	AddNodeWithOptions(roomID, keyLine string, opts AddNodeOptions) (Node, error)
 	UpdateNode(roomID, name, newName string) (Node, error)
 	EditNode(roomID, name string, opts EditNodeOptions) (EditNodeResult, error)
-	SetNodeNote(roomID, name, note string) (Node, error)
 	SetNodeRestricted(roomID, name string, restricted bool) (Node, error)
 	SetNodeHostKey(roomID, key, hostKey string) (Node, error)
 	RemoveNode(roomID, name string) (Node, error)
@@ -293,7 +281,6 @@ type Store interface {
 // AddNodeOptions configures Store.AddNodeWithOptions.
 type AddNodeOptions struct {
 	Name       string // "" derives the name (or reuses existing device name)
-	Note       string // optional free-text note (normalized)
 	Restricted bool   // restricts the node from reaching other nodes
 }
 
@@ -301,7 +288,6 @@ type AddNodeOptions struct {
 // corresponding attribute unchanged.
 type EditNodeOptions struct {
 	NewName    *string
-	Note       *string
 	Restricted *bool
 }
 
@@ -309,13 +295,12 @@ type EditNodeOptions struct {
 type EditNodeResult struct {
 	Node              Node
 	Renamed           bool
-	NoteChanged       bool
 	RestrictedChanged bool
 }
 
 // Changed reports whether any attribute of the node changed.
 func (r EditNodeResult) Changed() bool {
-	return r.Renamed || r.NoteChanged || r.RestrictedChanged
+	return r.Renamed || r.RestrictedChanged
 }
 
 // EnrollNodeOptions configures Store.EnrollNode. The zero value enrolls a
@@ -460,7 +445,7 @@ func Open(dir string) (Store, error) {
 			if other, dup := s.byKey[k]; dup && other != r.ID {
 				return nil, fmt.Errorf("room %s node %s: key also in room %s", r.ID, n.Name, other)
 			}
-			n.Key, n.Note = k, NormalizeNote(n.Note)
+			n.Key = k
 			s.byKey[k] = r.ID
 			nodes = append(nodes, n)
 		}
@@ -668,7 +653,7 @@ func (s *Local) AddNode(roomID, keyLine, name string) (Node, error) {
 }
 
 // AddNodeWithOptions atomically authorizes a node key in room with optional
-// name, note, and restricted flag in a single revision bump.
+// name and restricted flag in a single revision bump.
 func (s *Local) AddNodeWithOptions(roomID, keyLine string, opts AddNodeOptions) (Node, error) {
 	in, err := prepareAddNodeWithOptions(keyLine, opts)
 	if err != nil {
@@ -690,9 +675,8 @@ func (s *Local) UpdateNode(roomID, name, newName string) (Node, error) {
 	})
 }
 
-// EditNode atomically applies any combination of rename, note update, and
-// restricted toggle to the node called name. A true no-op does not bump
-// Room.Rev.
+// EditNode atomically applies any combination of rename and restricted toggle
+// to the node called name. A true no-op does not bump Room.Rev.
 func (s *Local) EditNode(roomID, name string, opts EditNodeOptions) (EditNodeResult, error) {
 	if opts.NewName != nil && *opts.NewName != name {
 		if err := validateName(*opts.NewName); err != nil {
@@ -701,13 +685,6 @@ func (s *Local) EditNode(roomID, name string, opts EditNodeOptions) (EditNodeRes
 	}
 	return mutateLocal(s, roomID, "", func(r *Room, _ string) (EditNodeResult, roomDelta, error) {
 		return r.editNode(name, opts)
-	})
-}
-
-// SetNodeNote sets the free-text note of the node called name ("" clears it).
-func (s *Local) SetNodeNote(roomID, name, note string) (Node, error) {
-	return mutateLocal(s, roomID, "", func(r *Room, _ string) (Node, roomDelta, error) {
-		return r.setNodeNote(name, note)
 	})
 }
 

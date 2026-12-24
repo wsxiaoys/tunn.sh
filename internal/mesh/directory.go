@@ -54,6 +54,13 @@ type nodeDirectory interface {
 	agentCounts(keys []string) map[string]proto.AgentCounts
 	// lastSeen returns when node key was last seen going offline, if known.
 	lastSeen(key string) (since time.Time, ok bool)
+	// setLastNote updates or clears the cached last-known note for node key.
+	setLastNote(key, note string)
+	// lastNotes batch-reads the cached last-known notes for keys in one round
+	// trip (MGET on Redis, in-memory map locally).
+	lastNotes(keys []string) map[string]string
+	// delLastNote deletes any cached last-known note for node key (e.g. on revoke).
+	delLastNote(key string)
 	// registration returns an opaque token identifying the latest known
 	// registration of key in roomID, or ("", false) when none is known.
 	registration(roomID, key string) (string, bool)
@@ -76,6 +83,7 @@ type localDirectory struct {
 	nextReg   uint64
 	agentsMap map[string]localAgents // member key → latest agent snapshot
 	seenAt    map[string]time.Time   // member key → last clean disconnect time
+	lastNote  map[string]string      // member key → last-known normalized note
 }
 
 func newLocalDirectory() *localDirectory {
@@ -84,6 +92,7 @@ func newLocalDirectory() *localDirectory {
 		regs:      map[string]uint64{},
 		agentsMap: map[string]localAgents{},
 		seenAt:    map[string]time.Time{},
+		lastNote:  map[string]string{},
 	}
 }
 
@@ -100,6 +109,11 @@ func (d *localDirectory) put(n *Node) *Node {
 	d.nextReg++
 	d.regs[n.Key] = d.nextReg
 	delete(d.seenAt, n.Key)
+	if note := n.Note(); note != "" {
+		d.lastNote[n.Key] = note
+	} else {
+		delete(d.lastNote, n.Key)
+	}
 	if old != nil {
 		delete(d.agentsMap, n.Key)
 	}
@@ -136,6 +150,37 @@ func (d *localDirectory) lastSeen(key string) (time.Time, bool) {
 	defer d.mu.Unlock()
 	t, ok := d.seenAt[key]
 	return t, ok
+}
+
+func (d *localDirectory) setLastNote(key, note string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if note != "" {
+		d.lastNote[key] = note
+	} else {
+		delete(d.lastNote, key)
+	}
+}
+
+func (d *localDirectory) lastNotes(keys []string) map[string]string {
+	if len(keys) == 0 {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if note := d.lastNote[k]; note != "" {
+			out[k] = note
+		}
+	}
+	return out
+}
+
+func (d *localDirectory) delLastNote(key string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.lastNote, key)
 }
 
 func (d *localDirectory) get(roomID, key string) *Node {

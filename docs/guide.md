@@ -309,11 +309,22 @@ shell script needed; works on Unix and Windows OpenSSH). When installed via
 `~/.claude` exists. The skill teaches coding agents to
 discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
 
-- **Help agents pick the right machine:** add a short **note** to each node in
-  the TUI (**[1] nodes → e**) or via `ssh tunn.sh node edit <name> --note "..."`
-  (e.g., `"Linux x86_64 build box"` or `"GPU box"`). Notes appear in
-  `ssh tunn.sh info`, so agents can match tasks to the right host without
-  guessing.
+- **Help agents pick the right machine:** create `~/.config/tunn.sh/NOTES.md`
+  on each node with a YAML frontmatter `description:` (up to 240 chars), e.g.:
+
+  ```markdown
+  ---
+  description: Linux x86_64 build box
+  ---
+
+  - Work under `~/work`; Docker builds use BuildKit.
+  ```
+
+  The node daemon watches `~/.config/tunn.sh/NOTES.md` (override with
+  `$TUNN_CONFIG` or `$XDG_CONFIG_HOME`) and syncs only `description:` to
+  `ssh tunn.sh info`, while the Markdown body stays local on the node for
+  agents to read over E2EE SSH. In Docker or container deployments, mount
+  `~/.config/tunn.sh` on a persistent volume so `NOTES.md` survives restarts.
 - **Bound an agent's reach:** an agent reaches the room using the SSH key of
   the machine it runs on. Run the agent on a node enrolled with a **node-only
   key** so the agent cannot manage the room (add or revoke keys, pair devices,
@@ -353,7 +364,7 @@ any device key (append `--json` for machine-readable output, or `--help` for
 flags):
 
 - `ssh tunn.sh room create|close` — create a room or close it with `--confirm <room-id>`
-- `ssh tunn.sh node add|edit|revoke` — authorize, rename/annotate/restrict, or revoke a node
+- `ssh tunn.sh node add|edit|revoke` — authorize, rename/restrict, or revoke a node
 - `ssh tunn.sh device add|edit|revoke` — authorize, rename, or revoke a device key
 - `ssh tunn.sh invite create|status|approve|deny|cancel` — create a node invite code or device pairing link, inspect its state, and approve, deny, or cancel it
 

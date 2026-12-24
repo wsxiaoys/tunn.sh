@@ -158,32 +158,6 @@ func TestRedisRoomLifecycle(t *testing.T) {
 	}
 }
 
-func TestRedisSetNote(t *testing.T) {
-	t.Parallel()
-	mr, s := newRedis(t)
-	room, _ := s.CreateRoom(newKey(t))
-	box := newKey(t)
-	s.AddNode(room.ID, box, "gpu")
-
-	n, err := s.SetNodeNote(room.ID, "gpu", "  gpu:   training\n")
-	if err != nil || n.Note != "gpu: training" {
-		t.Fatalf("SetNodeNote: %+v %v", n, err)
-	}
-	if _, err := s.SetNodeNote(room.ID, "nope", "x"); !errors.Is(err, ErrNoMember) {
-		t.Fatalf("missing node: %v", err)
-	}
-	if _, err := s.SetNodeNote("no-such-room", "gpu", "x"); !errors.Is(err, ErrNoRoom) {
-		t.Fatalf("missing room: %v", err)
-	}
-	if res, ok, _ := openRedis(t, mr).Lookup(box); !ok || !res.IsNode() || res.Node.Note != "gpu: training" {
-		t.Fatalf("reloaded note: %+v", res)
-	}
-	n, _ = s.SetNodeNote(room.ID, "gpu", strings.Repeat("é", MaxNote+10))
-	if got := []rune(n.Note); len(got) != MaxNote {
-		t.Fatalf("capped note has %d runes", len(got))
-	}
-}
-
 func TestRedisNodes(t *testing.T)          { _, s := newRedis(t); testNodes(t, s) }
 func TestRedisRenameDualRole(t *testing.T) { _, s := newRedis(t); testRenameDualRole(t, s) }
 func TestRedisDerivedNames(t *testing.T)   { _, s := newRedis(t); testDerivedNames(t, s) }

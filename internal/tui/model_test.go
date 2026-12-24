@@ -355,9 +355,7 @@ func TestEditNode(t *testing.T) {
 }
 
 // Editing an existing node auto-saves without needing enter on the edit screen:
-// renaming saves on tab/esc, and the note dialog opens on space, saves on its
-// single enter, and shows in the detail block (esc in the note dialog still
-// cancels).
+// renaming saves on tab/esc and restricted toggles immediately on space.
 func TestEditNodeAutoSaves(t *testing.T) {
 	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
@@ -374,19 +372,14 @@ func TestEditNodeAutoSaves(t *testing.T) {
 	if mem := member(t, ms, m.roomID, "gpu-1"); !mem.Node {
 		t.Fatalf("rename not auto-saved on tab: %+v", mem)
 	}
+	if m.focus != fieldRestricted {
+		t.Fatalf("tab from name should focus fieldRestricted, got %d", m.focus)
+	}
 
-	// Note dialog opens on space and saves on its single enter.
+	// Space toggles restricted and saves immediately.
 	m = send(m, keyPress(" "))
-	if m.mode != modeNote {
-		t.Fatalf("space on the note row should open the dialog, mode=%v", m.mode)
-	}
-	m = typeText(m, "gpu: training box")
-	m = send(m, keyPress("enter"))
-	if m.mode != modeForm {
-		t.Fatalf("dialog should close on enter, mode=%v", m.mode)
-	}
-	if mem := member(t, ms, m.roomID, "gpu-1"); mem.Note != "gpu: training box" {
-		t.Fatalf("note not saved on first enter: %q", mem.Note)
+	if mem := member(t, ms, m.roomID, "gpu-1"); !mem.Restricted {
+		t.Fatalf("restricted not auto-saved on space: %+v", mem)
 	}
 
 	// Esc closes the edit screen while keeping all auto-saved edits.
@@ -394,53 +387,31 @@ func TestEditNodeAutoSaves(t *testing.T) {
 	if m.mode != modeNormal {
 		t.Fatalf("form should close on esc, mode=%v", m.mode)
 	}
-	if mem := member(t, ms, m.roomID, "gpu-1"); mem.Note != "gpu: training box" {
+	if mem := member(t, ms, m.roomID, "gpu-1"); !mem.Restricted {
 		t.Fatalf("edits lost after form esc: %+v", mem)
-	}
-	if v := plain(m); !strings.Contains(v, "gpu: training box") {
-		t.Errorf("note not shown in the TUI:\n%s", v)
-	}
-
-	// Esc inside the note dialog still discards the edit.
-	m = send(m, keyPress("e"), keyPress("tab"), keyPress(" "))
-	m = typeText(m, " discarded")
-	m = send(m, keyPress("esc"), keyPress("esc"))
-	if mem := member(t, ms, m.roomID, "gpu-1"); mem.Note != "gpu: training box" {
-		t.Fatalf("esc in note dialog should not save: %q", mem.Note)
 	}
 }
 
-// A long note wraps in the dialog at the frame width; the form row stays one
-// line and the full note is still saved.
-func TestEditNodeLongNoteDialog(t *testing.T) {
+// Node notes are read-only in the TUI (populated from mesh presence / cache)
+// and remain searchable via "/".
+func TestNodeNoteReadOnlyDisplay(t *testing.T) {
 	t.Parallel()
-	m, ms := newTestModel(t, 44, 30) // narrow, so the dialog must wrap
-	ms.AddNode(m.roomID, newKey(t, ""), "gpu")
+	m, ms := newTestModel(t, 100, 30)
+	gpuKey := newKey(t, "")
+	nd, err := ms.AddNode(m.roomID, gpuKey, "gpu")
+	if err != nil {
+		t.Fatal(err)
+	}
 	m.refresh()
-	m = send(m, keyPress("e"), keyPress("tab"), keyPress(" "))
-	if m.mode != modeNote {
-		t.Fatalf("mode = %v", m.mode)
+	m.notes = map[string]string{nd.Key: "gpu: training box"}
+	if v := plain(m); !strings.Contains(v, "gpu: training box") {
+		t.Fatalf("read-only note not shown in node detail:\n%s", v)
 	}
-	note := "this is a remote computer running in california, mostly used as"
-	m = typeText(m, note)
-	lines := strings.Split(plain(m), "\n")
-	lineOf := func(sub string) int {
-		for i, l := range lines {
-			if strings.Contains(l, sub) {
-				return i
-			}
-		}
-		return -1
-	}
-	if a, b := lineOf("remote"), lineOf("used"); a < 0 || b < 0 || a == b {
-		t.Errorf("long note did not wrap in the dialog:\n%s", plain(m))
-	}
-	m = send(m, keyPress("enter"), keyPress("esc"))
-	if m.mode != modeNormal {
-		t.Fatalf("form still open: %q", m.formErr)
-	}
-	if mem := member(t, ms, m.roomID, "gpu"); mem.Note != note {
-		t.Fatalf("note = %q", mem.Note)
+	// "/" filter matches the cached note.
+	m = send(m, keyPress("/"))
+	m = typeText(m, "training")
+	if got := len(m.rows()); got != 1 {
+		t.Fatalf("filter by note matched %d rows, want 1", got)
 	}
 }
 
@@ -1502,8 +1473,8 @@ func TestNodeRestrictedTUI(t *testing.T) {
 
 	k := newKey(t, "dev@sandbox")
 	m = send(m, tea.PasteMsg{Content: k})
-	// Focus order on add: fieldKey -> fieldName -> fieldNote -> fieldRestricted.
-	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("tab"))
+	// Focus order on add: fieldKey -> fieldName -> fieldRestricted.
+	m = send(m, keyPress("tab"), keyPress("tab"))
 	if m.focus != fieldRestricted {
 		t.Fatalf("focus = %d, want fieldRestricted (%d)", m.focus, fieldRestricted)
 	}
@@ -1551,8 +1522,8 @@ func TestNodeRestrictedTUI(t *testing.T) {
 	if m.mode != modeForm || !m.restricted {
 		t.Fatalf("edit form setup: mode=%v restricted=%v", m.mode, m.restricted)
 	}
-	// Focus order on edit: fieldName -> fieldNote -> fieldRestricted.
-	m = send(m, keyPress("tab"), keyPress("tab"), keyPress(" "))
+	// Focus order on edit: fieldName -> fieldRestricted.
+	m = send(m, keyPress("tab"), keyPress(" "))
 	if m.restricted {
 		t.Fatal("space on edit form should toggle restricted to false")
 	}

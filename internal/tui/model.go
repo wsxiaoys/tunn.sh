@@ -20,7 +20,6 @@ import (
 
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
-	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -49,7 +48,6 @@ const (
 	modeNormal mode = iota
 	modeHelp
 	modeForm
-	modeNote // dialog: edit a node's note in a full-width wrapping editor
 	modeConfirmRevoke
 	modeConfirmClose
 	modeClosed
@@ -63,7 +61,6 @@ const (
 const (
 	fieldKey = iota
 	fieldName
-	fieldNote
 	fieldRestricted
 )
 
@@ -132,10 +129,8 @@ type Model struct {
 	formTab    tab
 	editing    string             // member being edited ("" = adding a key)
 	inputs     [2]textinput.Model // public key, name
-	noteIn     textarea.Model     // note: wraps so a long note stays readable
-	noteBack   string             // note value held while the note dialog is open
 	restricted bool               // node-only: accepts inbound, cannot reach peers
-	focus      int                // fieldKey / fieldName / fieldNote / fieldRestricted
+	focus      int                // fieldKey / fieldName / fieldRestricted
 	suggested  string             // derived name pre-filled from the key comment
 	formErr    string
 
@@ -152,6 +147,7 @@ type Model struct {
 
 	room     store.Room
 	online   map[string]mesh.NodeInfo
+	notes    map[string]string // cached notes for offline/sleeping nodes
 	wakeable func(store.Node) bool
 	gen      uint64
 }
@@ -178,14 +174,6 @@ func New(m *mesh.Mesh, roomID, self, sshCmd string) Model {
 	md.inputs[fieldKey].Placeholder = "ssh-ed25519 AAAA… user@host"
 	md.inputs[fieldName].Placeholder = "derived from the key comment or hostname"
 	md.inputs[fieldName].CharLimit = naming.MaxName
-	md.noteIn = textarea.New()
-	md.noteIn.Prompt = ""
-	md.noteIn.ShowLineNumbers = false
-	md.noteIn.Placeholder = "what it is for, e.g. gpu: training"
-	md.noteIn.CharLimit = store.MaxNote
-	md.noteIn.DynamicHeight = true
-	md.noteIn.MinHeight = 1
-	md.noteIn.MaxHeight = 8
 	md.filterIn = textinput.New()
 	md.filterIn.Prompt = "/"
 	md.filterIn.Placeholder = "name, note, os"
@@ -224,20 +212,6 @@ func (m *Model) setTheme(isDark bool) {
 	fs.Focused.Prompt = th.Muted
 	fs.Blurred.Prompt = th.Subtle
 	m.filterIn.SetStyles(fs)
-	// The note is a wrapping textarea; strip the default cursor-line
-	// background so it reads as the rest of the form (plain text, with a
-	// blinking block cursor) and stays calm on light and dark terminals.
-	note := func(fg lipgloss.Style) textarea.StyleState {
-		return textarea.StyleState{
-			Base:        lipgloss.NewStyle(),
-			Text:        fg,
-			CursorLine:  lipgloss.NewStyle(),
-			EndOfBuffer: lipgloss.NewStyle(),
-			Placeholder: th.Subtle,
-			Selection:   lipgloss.NewStyle().Reverse(true),
-		}
-	}
-	m.noteIn.SetStyles(textarea.Styles{Focused: note(th.Text), Blurred: note(th.Muted)})
 }
 
 // refresh re-reads the room and online nodes.
@@ -279,6 +253,13 @@ func (m *Model) refresh() {
 	for _, n := range m.mesh.Online(m.roomID) {
 		m.online[n.Key] = n
 	}
+	var offlineKeys []string
+	for _, n := range room.Nodes {
+		if _, ok := m.online[n.Key]; !ok {
+			offlineKeys = append(offlineKeys, n.Key)
+		}
+	}
+	m.notes = m.mesh.LastNotes(offlineKeys)
 	if n := m.rowCount(); m.cursor >= n {
 		m.cursor = max(n-1, 0)
 	}
@@ -336,7 +317,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.PasteMsg:
-		if m.mode == modeForm || m.mode == modeNote {
+		if m.mode == modeForm {
 			return m.updateInput(msg)
 		}
 		if m.mode == modeFilter {

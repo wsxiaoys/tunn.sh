@@ -85,10 +85,10 @@ func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 		}
 	}
 
-	if _, err := m.SetNodeNote(room.ID, "gpu", "a note"); err != nil {
+	if _, err := m.UpdateNode(room.ID, "gpu", "gpu-renamed"); err != nil {
 		t.Fatal(err)
 	}
-	want("note set")
+	want("node renamed")
 	if err := m.RemoveNode(room.ID, "peer"); err != nil {
 		t.Fatal(err)
 	}
