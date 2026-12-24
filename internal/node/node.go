@@ -44,15 +44,15 @@ const (
 
 // Config configures a node.
 type Config struct {
-	Server   string      // tunn.sh address: "host" or "host:port"
-	SSH      []string    // ssh command prefix, e.g. ["ssh", "-i", "key"]
+	Server    string      // tunn.sh address: "host" or "host:port"
+	SSH       []string    // ssh command prefix, e.g. ["ssh", "-i", "key"]
 	CacheDir  string      // ~/.cache/tunn.sh — regenerable (the self-updated binary)
 	StateDir  string      // ~/.local/state/tunn.sh — runtime state (daemon pid/log/status); deletable
 	DataDir   string      // ~/.local/share/tunn.sh — durable user data (host key); "" = unset
 	ConfigDir string      // ~/.config/tunn.sh — user configuration (NOTES.md); "" = unset
 	Shell     string      // command for plain interactive logins ("" = login shell)
-	Persist  PersistMode // Windows persistence mode (auto / system / session)
-	Log      io.Writer
+	Persist   PersistMode // Windows persistence mode (auto / system / session)
+	Log       io.Writer
 
 	// StunPrimary and StunSecondary configure the rung-2 STUN gather (the
 	// node's srflx mapping and symmetric-NAT check). Empty derives defaults:
