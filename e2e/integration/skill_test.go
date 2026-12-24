@@ -296,6 +296,11 @@ func (m *mesh) runSkillCommand(t *testing.T, id, home, line string) {
 		if r := m.runHome(id, "sh", "", "-c", run); r.code != 0 || !strings.Contains(r.stdout, "tunn-skill-ok") {
 			t.Errorf("skill %q: %+v", line, r)
 		}
+	case strings.HasPrefix(line, "ssh <name>.tunn '"):
+		run := strings.ReplaceAll(line, "<name>.tunn", "gpu.tunn")
+		if r := m.runHome(id, "sh", "", "-c", run); r.code != 0 || !strings.Contains(r.stdout, "gpu: training") {
+			t.Errorf("skill %q: %+v", line, r)
+		}
 	case strings.HasPrefix(line, "ssh <name>.tunn"):
 		run := strings.ReplaceAll(line, "<name>.tunn", "gpu.tunn") + " -tt"
 		if r := m.runHome(id, "sh", "echo tunn-login-ok\nexit\n", "-c", run); r.code != 0 || !strings.Contains(r.stdout, "tunn-login-ok") {
