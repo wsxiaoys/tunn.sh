@@ -150,27 +150,35 @@ func Splice(client net.Conn, clientReader io.Reader, remote io.ReadWriteCloser, 
 	_ = remote.Close()
 }
 
-// SpliceOrRewriteHTTP peeks the first byte of the tunnelled stream: non-HTTP
-// traffic (such as a TLS ClientHello 0x16) falls straight through to Splice,
+// SpliceOrRewriteHTTP peeks the initial traffic of a tunnelled stream: non-HTTP
+// traffic (such as TLS ClientHello 0x16, SSH banners, or server-speaks-first
+// protocols) falls straight through to Splice with all buffered bytes intact,
 // while HTTP/1.1 traffic is parsed in a keep-alive loop so Host, same-origin
 // Origin/Referer, and localhost Location headers are rewritten. A 101 Switching
 // Protocols upgrade hands off to Splice for bidirectional WebSocket frames.
 // When br is nil, c is wrapped in a new bufio.Reader.
 func SpliceOrRewriteHTTP(c net.Conn, br *bufio.Reader, remote io.ReadWriteCloser, origHost, port string) {
+	SpliceOrRewriteHTTPWithIdle(c, br, remote, origHost, port, 0)
+}
+
+// SpliceOrRewriteHTTPWithIdle is like SpliceOrRewriteHTTP but passes clientIdle
+// to Splice for non-HTTP fallbacks and WebSocket upgrades (see Splice).
+func SpliceOrRewriteHTTPWithIdle(c net.Conn, br *bufio.Reader, remote io.ReadWriteCloser, origHost, port string, clientIdle time.Duration) {
 	if br == nil {
 		br = bufio.NewReader(c)
 	}
-	head, err := br.Peek(1)
-	if err != nil {
+
+	wrappedRemote, clientFirst, ok := waitFirstSpeaker(c, br, remote)
+	if !ok {
 		_ = remote.Close()
 		return
 	}
-	if head[0] < 'A' || head[0] > 'Z' {
-		Splice(&BufConn{Conn: c, R: br}, nil, remote, 0)
+	if !clientFirst || !hasHTTP1MethodPrefix(br) {
+		Splice(&BufConn{Conn: c, R: br}, nil, wrappedRemote, clientIdle)
 		return
 	}
 
-	rbr := bufio.NewReader(remote)
+	rbr := bufio.NewReader(wrappedRemote)
 	for {
 		req, err := http.ReadRequest(br)
 		if err != nil {
@@ -179,36 +187,185 @@ func SpliceOrRewriteHTTP(c net.Conn, br *bufio.Reader, remote io.ReadWriteCloser
 		upgrade := IsUpgrade(req.Header)
 		RewriteRequestHeaders(req, origHost, port)
 		req.RequestURI = ""
-		if err := req.Write(remote); err != nil {
+		if err := req.Write(wrappedRemote); err != nil {
 			_ = req.Body.Close()
 			break
 		}
 		_ = req.Body.Close()
 
-		resp, err := http.ReadResponse(rbr, req)
+		var resp *http.Response
+		for {
+			resp, err = http.ReadResponse(rbr, req)
+			if err != nil {
+				break
+			}
+			// Forward interim 1xx responses (other than 101 Switching Protocols)
+			// and keep reading the final response for this request.
+			if resp.StatusCode >= 100 && resp.StatusCode < 200 && resp.StatusCode != http.StatusSwitchingProtocols {
+				writeErr := resp.Write(c)
+				_ = resp.Body.Close()
+				if writeErr != nil {
+					err = writeErr
+					break
+				}
+				continue
+			}
+			break
+		}
 		if err != nil {
 			break
 		}
 		RewriteResponseHeaders(resp, origHost, port)
-		resp.Header.Set("X-Tunn-Rewrite-Host", LocalhostHeader(port))
 		if upgrade && resp.StatusCode == http.StatusSwitchingProtocols {
 			writeErr := resp.Write(c)
 			_ = resp.Body.Close()
 			if writeErr != nil {
-				_ = remote.Close()
+				_ = wrappedRemote.Close()
 				return
 			}
-			Splice(&BufConn{Conn: c, R: br}, nil, &BufRWC{ReadWriteCloser: remote, R: rbr}, 0)
+			Splice(&BufConn{Conn: c, R: br}, nil, &BufRWC{ReadWriteCloser: wrappedRemote, R: rbr}, clientIdle)
 			return
 		}
+		resp.Header.Set("X-Tunn-Rewrite-Host", LocalhostHeader(port))
 		writeErr := resp.Write(c)
 		_ = resp.Body.Close()
 		if writeErr != nil || req.Close || resp.Close {
 			break
 		}
 	}
-	_ = remote.Close()
+	_ = wrappedRemote.Close()
 	_ = c.Close()
+}
+
+type remoteFirstRead struct {
+	b   byte
+	has bool
+	err error
+}
+
+// preReadRWC wraps remote when a single-byte probe goroutine has been started
+// on remote.Read. Its first Read drains the probe result before delegating
+// directly to remote, avoiding any reliance on remote.SetReadDeadline (which
+// ssh.Channel wrappers do not implement).
+type preReadRWC struct {
+	io.ReadWriteCloser
+	ch   <-chan remoteFirstRead
+	done bool
+	b    byte
+	has  bool
+	err  error
+}
+
+func (p *preReadRWC) Read(dst []byte) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if !p.done {
+		res := <-p.ch
+		p.done = true
+		p.b = res.b
+		p.has = res.has
+		p.err = res.err
+	}
+	if p.has {
+		dst[0] = p.b
+		p.has = false
+		return 1, nil
+	}
+	if p.err != nil {
+		err := p.err
+		p.err = nil
+		return 0, err
+	}
+	return p.ReadWriteCloser.Read(dst)
+}
+
+func (p *preReadRWC) CloseWrite() error {
+	if hc, ok := p.ReadWriteCloser.(interface{ CloseWrite() error }); ok {
+		return hc.CloseWrite()
+	}
+	return p.ReadWriteCloser.Close()
+}
+
+// waitFirstSpeaker races initial readability on client (br) vs remote so
+// server-speaks-first protocols (SSH/SMTP/MySQL/etc.) do not deadlock waiting
+// for client bytes. It does not require remote to support SetReadDeadline.
+func waitFirstSpeaker(c net.Conn, br *bufio.Reader, remote io.ReadWriteCloser) (wrapped io.ReadWriteCloser, clientFirst bool, ok bool) {
+	clientCh := make(chan error, 1)
+	remoteCh := make(chan remoteFirstRead, 1)
+
+	go func() {
+		_, err := br.Peek(1)
+		clientCh <- err
+	}()
+	go func() {
+		var buf [1]byte
+		n, err := remote.Read(buf[:])
+		remoteCh <- remoteFirstRead{b: buf[0], has: n == 1, err: err}
+	}()
+
+	select {
+	case err := <-clientCh:
+		if err != nil {
+			return nil, false, false
+		}
+		return &preReadRWC{ReadWriteCloser: remote, ch: remoteCh}, true, true
+
+	case res := <-remoteCh:
+		_ = c.SetReadDeadline(time.Now())
+		<-clientCh
+		_ = c.SetReadDeadline(time.Time{})
+		return &preReadRWC{
+			ReadWriteCloser: remote,
+			done:            true,
+			b:               res.b,
+			has:             res.has,
+			err:             res.err,
+		}, false, true
+	}
+}
+
+var http1MethodPrefixes = []string{
+	"GET ",
+	"HEAD ",
+	"POST ",
+	"PUT ",
+	"DELETE ",
+	"CONNECT ",
+	"OPTIONS ",
+	"TRACE ",
+	"PATCH ",
+}
+
+// hasHTTP1MethodPrefix peeks without consuming from br to verify the client's
+// first bytes start with a standard HTTP/1.x method followed by a space. Any
+// non-matching protocol (TLS 0x16, SSH "SSH-2.0-", Redis "PING", etc.) returns
+// false immediately so Splice can replay all buffered bytes untouched.
+func hasHTTP1MethodPrefix(br *bufio.Reader) bool {
+	const maxMethodPrefix = 8 // len("OPTIONS ") == len("CONNECT ") == 8
+	for n := 1; n <= maxMethodPrefix; n++ {
+		if b := br.Buffered(); b > n {
+			n = min(b, maxMethodPrefix)
+		}
+		buf, err := br.Peek(n)
+		if len(buf) == 0 {
+			return false
+		}
+		s := string(buf)
+		couldMatch := false
+		for _, m := range http1MethodPrefixes {
+			if strings.HasPrefix(s, m) {
+				return true
+			}
+			if len(s) < len(m) && strings.HasPrefix(m, s) {
+				couldMatch = true
+			}
+		}
+		if !couldMatch || err != nil {
+			return false
+		}
+	}
+	return false
 }
 
 // BufConn pairs a net.Conn with a bufio.Reader that has already peeked or

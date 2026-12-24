@@ -1,6 +1,7 @@
 package httprewrite
 
 import (
+	"bufio"
 	"io"
 	"net"
 	"net/http"
@@ -245,4 +246,87 @@ func TestSpliceHalfClose(t *testing.T) {
 		t.Fatalf("backend error: %v", err)
 	}
 	<-spliceDone
+}
+
+func TestSpliceOrRewriteHTTPInterim1xx(t *testing.T) {
+	t.Parallel()
+
+	clientSide, proxyClient := net.Pipe()
+	proxyRemote, serverSide := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientSide.Close()
+		_ = proxyClient.Close()
+		_ = proxyRemote.Close()
+		_ = serverSide.Close()
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		SpliceOrRewriteHTTP(proxyClient, nil, proxyRemote, "hel1.tunn", "6420")
+	}()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		r := bufio.NewReader(serverSide)
+		for i := range 2 {
+			req, err := http.ReadRequest(r)
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			_ = req.Body.Close()
+			if i == 0 {
+				if _, err := io.WriteString(serverSide, "HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\n"); err != nil {
+					serverErr <- err
+					return
+				}
+			}
+			if _, err := io.WriteString(serverSide, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); err != nil {
+				serverErr <- err
+				return
+			}
+		}
+		serverErr <- nil
+	}()
+
+	br := bufio.NewReader(clientSide)
+	if _, err := io.WriteString(clientSide, "GET /1 HTTP/1.1\r\nHost: hel1.tunn:6420\r\n\r\n"); err != nil {
+		t.Fatalf("write req 1: %v", err)
+	}
+	resp103, err := http.ReadResponse(br, nil)
+	if err != nil || resp103.StatusCode != http.StatusEarlyHints {
+		t.Fatalf("expected 103 Early Hints, got resp=%v err=%v", resp103, err)
+	}
+	if got := resp103.Header.Get("X-Tunn-Rewrite-Host"); got != "" {
+		t.Fatalf("103 response should not carry X-Tunn-Rewrite-Host, got %q", got)
+	}
+	resp200, err := http.ReadResponse(br, nil)
+	if err != nil || resp200.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK after 103, got resp=%v err=%v", resp200, err)
+	}
+	body1, _ := io.ReadAll(resp200.Body)
+	_ = resp200.Body.Close()
+	if string(body1) != "ok" || resp200.Header.Get("X-Tunn-Rewrite-Host") != "localhost:6420" {
+		t.Fatalf("req 1 final response body=%q hdr=%q", string(body1), resp200.Header.Get("X-Tunn-Rewrite-Host"))
+	}
+
+	// Second keep-alive request confirms stream stayed synchronized.
+	if _, err := io.WriteString(clientSide, "GET /2 HTTP/1.1\r\nHost: hel1.tunn:6420\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatalf("write req 2: %v", err)
+	}
+	resp2, err := http.ReadResponse(br, nil)
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("req 2 response: resp=%v err=%v", resp2, err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if string(body2) != "ok" {
+		t.Fatalf("req 2 body = %q, want ok", string(body2))
+	}
+
+	if err := <-serverErr; err != nil {
+		t.Fatalf("server err: %v", err)
+	}
+	<-done
 }

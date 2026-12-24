@@ -310,6 +310,9 @@ func (rt *upRuntime) handleWebRewrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rt.proxy.SetRewriteRules(p.Web.Rewrite)
+	if rt.exitSrv != nil {
+		rt.exitSrv.RefreshTunnRewrite()
+	}
 
 	out := p.Web.Rewrite
 	if out == nil {

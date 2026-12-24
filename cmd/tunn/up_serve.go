@@ -130,6 +130,7 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 		return exitErr
 	}
 	exitSrvPtr.Store(exitSrv)
+	rt.exitSrv = exitSrv
 	actualExitAddr := exitLn.Addr().String()
 	rt.exitAddr = actualExitAddr
 	proxyHandler.SetPACProxyAddr(actualExitAddr)
@@ -257,7 +258,7 @@ func setupUpExitServer(
 			return proxyHandler.ShouldRewriteHost(host, int(port))
 		},
 		DirectHosts: upExitDirectHosts(),
-		Log:             logWriter,
+		Log:         logWriter,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "tunn.sh: _up: exit proxy %s: %v\n", exitListenTarget, err)
@@ -391,6 +392,7 @@ type upRuntime struct {
 	port       int
 	exitAddr   string
 	exitClient *exit.Client
+	exitSrv    *exit.MixedServer
 	relay      string
 	foreground bool
 	logPath    string
