@@ -277,11 +277,19 @@ Host *
 		}
 	}
 
+	notesPath := filepath.Join(m.dir, "home-gpu", ".config", "tunn.sh", "NOTES.md")
+	if err := os.MkdirAll(filepath.Dir(notesPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(notesPath, []byte("---\ndescription: gpu: training\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	strip := func(k string) string { f := strings.Fields(k); return f[0] + " " + f[1] }
 	entries := edit([]member{
 		{Name: "admin", Key: strip(m.pub["admin"]), Device: true},
 		{Name: "mac", Key: strip(m.pub["mac"]), Node: true},
-		{Name: "gpu", Key: strip(m.pub["gpu"]), Node: true, Note: "gpu: training"},
+		{Name: "gpu", Key: strip(m.pub["gpu"]), Node: true},
 		{Name: "node-auto", Key: strip(m.pub["auto"]), Node: true},
 		{Name: "chrome-e2e", Key: strip(m.pub["browser"]), Device: true},
 	})
@@ -292,7 +300,6 @@ Host *
 	type diskNode struct {
 		Name string `json:"name"`
 		Key  string `json:"key"`
-		Note string `json:"note,omitempty"`
 	}
 	var devices []diskDevice
 	var nodes []diskNode
@@ -301,7 +308,7 @@ Host *
 			devices = append(devices, diskDevice{Name: e.Name, Key: e.Key})
 		}
 		if e.Node {
-			nodes = append(nodes, diskNode{Name: e.Name, Key: e.Key, Note: e.Note})
+			nodes = append(nodes, diskNode{Name: e.Name, Key: e.Key})
 		}
 	}
 	room := map[string]any{
