@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/httprewrite"
+	"tunn.sh/internal/naming"
 )
 
 const (
@@ -84,6 +85,21 @@ func (h *Handler) RewriteRules() map[string]bool {
 		return nil
 	}
 	return maps.Clone(h.rewriteRules)
+}
+
+// ShouldRewriteHost reports whether Host-header rewriting is enabled for the
+// given host (e.g. "hel1.tunn") and port. Non-.tunn hosts or invalid ports
+// return false.
+func (h *Handler) ShouldRewriteHost(host string, port int) bool {
+	if port < 1 || port > 65535 {
+		return false
+	}
+	origHost := httprewrite.NormalizeHost(host)
+	if _, ok := naming.ParseTunnHost(origHost); !ok {
+		return false
+	}
+	enabled, _ := h.shouldRewrite(origHost, port)
+	return enabled
 }
 
 // shouldRewrite reports whether Host-header rewriting is enabled for origHost:port

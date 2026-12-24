@@ -871,9 +871,11 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
 
 	var capturedDialTunn exit.DialTunnFunc
+	var capturedShouldRewriteTunn func(string, uint16) bool
 	origNewExitServer := upNewExitServer
 	upNewExitServer = func(cfg exit.MixedConfig) (*exit.MixedServer, error) {
 		capturedDialTunn = cfg.DialTunn
+		capturedShouldRewriteTunn = cfg.ShouldRewriteTunn
 		return origNewExitServer(cfg)
 	}
 
@@ -907,6 +909,9 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 
 	if capturedDialTunn == nil {
 		t.Fatal("serveUp did not wire exit.MixedConfig.DialTunn")
+	}
+	if capturedShouldRewriteTunn == nil {
+		t.Fatal("serveUp did not wire exit.MixedConfig.ShouldRewriteTunn")
 	}
 	// Verify it delegates to webproxy.Handler.DialNode (invalid node name yields webproxy error).
 	if _, err := capturedDialTunn(context.Background(), "a.b", 8080); err == nil || !strings.Contains(err.Error(), "webproxy: invalid node name") {

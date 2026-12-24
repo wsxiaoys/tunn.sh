@@ -190,6 +190,7 @@ func SpliceOrRewriteHTTP(c net.Conn, br *bufio.Reader, remote io.ReadWriteCloser
 			break
 		}
 		RewriteResponseHeaders(resp, origHost, port)
+		resp.Header.Set("X-Tunn-Rewrite-Host", LocalhostHeader(port))
 		if upgrade && resp.StatusCode == http.StatusSwitchingProtocols {
 			writeErr := resp.Write(c)
 			_ = resp.Body.Close()

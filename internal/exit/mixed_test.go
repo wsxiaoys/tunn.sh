@@ -9,9 +9,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1538,4 +1540,224 @@ func TestMixedServerCloseUnblocksSilentConnectUpstreams(t *testing.T) {
 			<-serveDone
 		})
 	}
+}
+
+func TestMixedProxyRewritesTunnTunnelHTTP(t *testing.T) {
+	// Spin up an HTTP upstream server that echoes the received Host/Origin
+	// headers and sets a localhost Location header.
+	var lastHost, lastOrigin string
+	var mu sync.Mutex
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		lastHost = r.Host
+		lastOrigin = r.Header.Get("Origin")
+		mu.Unlock()
+		w.Header().Set("Location", "http://localhost:"+strings.Split(r.Host, ":")[1]+"/next")
+		w.WriteHeader(http.StatusFound)
+		_, _ = io.WriteString(w, "host="+r.Host)
+	}))
+	defer httpSrv.Close()
+	_, portStr, err := net.SplitHostPort(httpSrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	var portNum uint16
+	if _, err := fmt.Sscanf(portStr, "%d", &portNum); err != nil {
+		t.Fatalf("parse port %q: %v", portStr, err)
+	}
+
+	// Spin up a raw binary echo server to verify non-HTTP traffic (e.g. TLS
+	// ClientHello starting with 0x16) is spliced untouched even when rewrite is on.
+	binLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen binary: %v", err)
+	}
+	defer binLn.Close()
+	go func() {
+		for {
+			c, err := binLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 16)
+				n, err := c.Read(buf)
+				if err == nil && n > 0 {
+					_, _ = c.Write(buf[:n])
+				}
+			}(c)
+		}
+	}()
+	_, binPortStr, _ := net.SplitHostPort(binLn.Addr().String())
+	var binPortNum uint16
+	_, _ = fmt.Sscanf(binPortStr, "%d", &binPortNum)
+
+	c := NewClient(ClientConfig{
+		Dial: func(ctx context.Context, node ExitNode) (DialResult, error) {
+			return DialResult{
+				Session:  &fakeExitSession{node: node.Name},
+				PathKind: "direct-wan",
+			}, nil
+		},
+	})
+	defer c.Close()
+	if _, err := c.Select(context.Background(), ExitNode{Name: "exit-a"}); err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+
+	var rewriteEnabled atomic.Bool
+	rewriteEnabled.Store(true)
+
+	srv, err := NewMixedServer(MixedConfig{
+		Addr:   "127.0.0.1:0",
+		Client: c,
+		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
+			if node != "hel1" {
+				return nil, fmt.Errorf("unexpected node %q", node)
+			}
+			return net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		},
+		ShouldRewriteTunn: func(host string, port uint16) bool {
+			return rewriteEnabled.Load() && host == "hel1.tunn"
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMixedServer: %v", err)
+	}
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-serveDone
+	})
+	proxyAddr := ln.Addr().String()
+
+	openHTTPConnect := func(t *testing.T, target string) (net.Conn, *bufio.Reader) {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); err != nil {
+			t.Fatalf("write CONNECT: %v", err)
+		}
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("CONNECT %s failed: resp=%v err=%v", target, resp, err)
+		}
+		return conn, br
+	}
+
+	openSOCKS5 := func(t *testing.T, host string, port uint16) (net.Conn, *bufio.Reader) {
+		t.Helper()
+		conn, rep := socks5Connect(t, proxyAddr, socks5CmdConnect, host, port)
+		if rep != socks5RepSuccess {
+			_ = conn.Close()
+			t.Fatalf("SOCKS5 CONNECT %s:%d rep=%d, want 0", host, port, rep)
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		return conn, bufio.NewReader(conn)
+	}
+
+	for _, mode := range []string{"http-connect", "socks5-connect"} {
+		t.Run(mode+"_rewrite_on", func(t *testing.T) {
+			rewriteEnabled.Store(true)
+			var conn net.Conn
+			var br *bufio.Reader
+			if mode == "http-connect" {
+				conn, br = openHTTPConnect(t, fmt.Sprintf("hel1.tunn:%d", portNum))
+			} else {
+				conn, br = openSOCKS5(t, "hel1.tunn", portNum)
+			}
+			defer conn.Close()
+
+			reqRaw := fmt.Sprintf("GET / HTTP/1.1\r\nHost: hel1.tunn:%d\r\nOrigin: http://hel1.tunn:%d\r\nConnection: close\r\n\r\n", portNum, portNum)
+			if _, err := io.WriteString(conn, reqRaw); err != nil {
+				t.Fatalf("write HTTP request: %v", err)
+			}
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("ReadResponse: %v", err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+
+			wantLH := fmt.Sprintf("localhost:%d", portNum)
+			if string(body) != "host="+wantLH {
+				t.Fatalf("body = %q, want %q", string(body), "host="+wantLH)
+			}
+			mu.Lock()
+			gotHost, gotOrigin := lastHost, lastOrigin
+			mu.Unlock()
+			if gotHost != wantLH {
+				t.Fatalf("upstream Host = %q, want %q", gotHost, wantLH)
+			}
+			if gotOrigin != "http://"+wantLH {
+				t.Fatalf("upstream Origin = %q, want %q", gotOrigin, "http://"+wantLH)
+			}
+			if got := resp.Header.Get("X-Tunn-Rewrite-Host"); got != wantLH {
+				t.Fatalf("X-Tunn-Rewrite-Host = %q, want %q", got, wantLH)
+			}
+			wantLoc := fmt.Sprintf("http://hel1.tunn:%d/next", portNum)
+			if got := resp.Header.Get("Location"); got != wantLoc {
+				t.Fatalf("Location = %q, want %q", got, wantLoc)
+			}
+		})
+
+		t.Run(mode+"_rewrite_off", func(t *testing.T) {
+			rewriteEnabled.Store(false)
+			var conn net.Conn
+			var br *bufio.Reader
+			if mode == "http-connect" {
+				conn, br = openHTTPConnect(t, fmt.Sprintf("hel1.tunn:%d", portNum))
+			} else {
+				conn, br = openSOCKS5(t, "hel1.tunn", portNum)
+			}
+			defer conn.Close()
+
+			reqRaw := fmt.Sprintf("GET / HTTP/1.1\r\nHost: hel1.tunn:%d\r\nConnection: close\r\n\r\n", portNum)
+			if _, err := io.WriteString(conn, reqRaw); err != nil {
+				t.Fatalf("write HTTP request: %v", err)
+			}
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("ReadResponse: %v", err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+
+			wantOrig := fmt.Sprintf("hel1.tunn:%d", portNum)
+			if string(body) != "host="+wantOrig {
+				t.Fatalf("body = %q, want %q", string(body), "host="+wantOrig)
+			}
+			if got := resp.Header.Get("X-Tunn-Rewrite-Host"); got != "" {
+				t.Fatalf("unexpected X-Tunn-Rewrite-Host = %q when rewrite is off", got)
+			}
+		})
+	}
+
+	t.Run("http-connect_non_http_spliced_untouched", func(t *testing.T) {
+		rewriteEnabled.Store(true)
+		conn, br := openHTTPConnect(t, fmt.Sprintf("hel1.tunn:%d", binPortNum))
+		defer conn.Close()
+
+		payload := []byte{0x16, 0x03, 0x01, 0x00, 0x05, 'h', 'e', 'l', 'l', 'o'}
+		if _, err := conn.Write(payload); err != nil {
+			t.Fatalf("write binary payload: %v", err)
+		}
+		got := make([]byte, len(payload))
+		if _, err := io.ReadFull(br, got); err != nil {
+			t.Fatalf("read echoed binary payload: %v", err)
+		}
+		if string(got) != string(payload) {
+			t.Fatalf("echoed payload = %x, want %x", got, payload)
+		}
+	})
 }
