@@ -21,7 +21,7 @@ You are the **Manager** running on the Agent Node (`Tab 0`). You coordinate spec
    - `fct roles` to see all available roles (including custom `~/fct/roles/*.md`).
 2. **Create or inspect tasks**:
    - `fct create <project> <id> --title "..."`
-   - Edit `~/fct/projects/<project>/tasks/<id>/brief.md` with goal and acceptance criteria.
+   - Edit `~/fct/tasks/<project>/<id>/brief.md` with goal and acceptance criteria.
    - `fct list --active` or `fct check --stale 30m` to find tasks needing attention (`review`, `blocked`, or stale `running`).
    - `fct show <project> <id>` to inspect `state.json` and completed `steps/*.md`.
 3. **Start a role step**:
@@ -38,12 +38,12 @@ You are the **Manager** running on the Agent Node (`Tab 0`). You coordinate spec
      - Task brief: `<brief_file>`
      - Prior handoffs: all existing files in `dirname <step_file>`
      - Target output file: `<step_file>`
-     - Worktree path on target node: `~/projects/<project>.worktrees/<id>` on branch `<branch>`
+     - Worktree path on target node: `~/fct/projects/<project>.worktrees/<id>` on branch `<branch>`
 5. **Cross-node code sync (`git bundle` over SSH)**:
    When transferring a task branch between restricted runner nodes (e.g. `box-a` -> `box-b`) without node-to-node SSH trust or GitHub push tokens, stream an incremental `git bundle` through the Agent Node (zero disk usage on the Agent Node):
    ```sh
-   ssh box-a.tunn 'git -C "$HOME"/projects/<project>.worktrees/<id> bundle create - origin/master..task/<id>' | \
-   ssh box-b.tunn 'b=$(mktemp /tmp/fct-bundle.XXXXXX) && trap '\''rm -f "$b"'\'' EXIT && cat > "$b" && git -C "$HOME"/projects/<project> fetch "$b" task/<id> && sha=$(git -C "$HOME"/projects/<project> rev-parse FETCH_HEAD) && if [ ! -d "$HOME"/projects/<project>.worktrees/<id> ]; then git -C "$HOME"/projects/<project> worktree add -B task/<id> "$HOME"/projects/<project>.worktrees/<id> "$sha"; else git -C "$HOME"/projects/<project>.worktrees/<id> checkout -B task/<id> "$sha"; fi'
+   ssh box-a.tunn 'git -C "$HOME"/fct/projects/<project>.worktrees/<id> bundle create - origin/master..task/<id>' | \
+   ssh box-b.tunn 'b=$(mktemp /tmp/fct-bundle.XXXXXX) && trap '\''rm -f "$b"'\'' EXIT && cat > "$b" && git -C "$HOME"/fct/projects/<project> fetch "$b" task/<id> && sha=$(git -C "$HOME"/fct/projects/<project> rev-parse FETCH_HEAD) && if [ ! -d "$HOME"/fct/projects/<project>.worktrees/<id> ]; then git -C "$HOME"/fct/projects/<project> worktree add -B task/<id> "$HOME"/fct/projects/<project>.worktrees/<id> "$sha"; else git -C "$HOME"/fct/projects/<project>.worktrees/<id> checkout -B task/<id> "$sha"; fi'
    ```
    - Ensure the source worktree has committed its changes (or adjust the ref range if the repo's default branch is `origin/main` or the target needs a full branch bundle).
    - If the target worktree has local dirty files, inspect or stash/reset before checking out `"$sha"`.

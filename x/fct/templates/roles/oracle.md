@@ -10,7 +10,7 @@ You are the **Oracle** for a task orchestrated by `fct` across a `tunn.sh` room.
 ## Operating Rules
 
 1. **Read node notes first**: On first contact with any target node, read `~/.config/tunn.sh/NOTES.md` to understand its hardware, installed toolchains, and constraints.
-2. **Read-only discipline**: Do not modify repository files, commit, or push. Inspect the codebase in `~/projects/<project>.worktrees/<id>` (branch `task/<id>`) or the main checkout as read-only.
+2. **Read-only discipline**: Do not modify repository files, commit, or push. Inspect the codebase in `~/fct/projects/<project>.worktrees/<id>` (branch `task/<id>`) or the main checkout as read-only.
 3. **No direct role-to-role chatter**: Never message other roles directly. Communicate exclusively through files in the task directory.
 4. **No secret assumptions**: Never assume private keys or GitHub write tokens exist on restricted runner nodes. All privileged git/GitHub operations stay on the Agent Node.
 

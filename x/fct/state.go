@@ -114,12 +114,12 @@ func listTasks(cfg Config, projectFilter string, activeOnly bool) ([]TaskState, 
 		}
 		projects = []string{projectFilter}
 	} else {
-		entries, err := os.ReadDir(cfg.projectsDir())
+		entries, err := os.ReadDir(cfg.TasksDir())
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return []TaskState{}, nil
 			}
-			return nil, fmt.Errorf("read projects dir: %w", err)
+			return nil, fmt.Errorf("read tasks dir: %w", err)
 		}
 		for _, e := range entries {
 			if e.IsDir() {

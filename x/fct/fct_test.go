@@ -47,9 +47,8 @@ func newHarness(t *testing.T) *testHarness {
 		t:    t,
 		home: fctHome,
 		env: map[string]string{
-			"HOME":         dir,
-			"FCT_HOME":     fctHome,
-			"FCT_PROJECTS": filepath.Join(dir, "projects"),
+			"HOME":     dir,
+			"FCT_HOME": fctHome,
 		},
 		now:    time.Date(2026, 12, 25, 1, 4, 0, 0, time.UTC),
 		runner: &fakeRunner{},
@@ -79,6 +78,14 @@ func TestInitAndForce(t *testing.T) {
 	}
 	if !strings.Contains(out, "7 created, 0 overwritten, 0 skipped") {
 		t.Fatalf("unexpected init output: %q", out)
+	}
+
+	// Verify expected directories exist.
+	for _, rel := range []string{"roles", "crons", "tasks", "projects"} {
+		info, err := os.Stat(filepath.Join(h.home, rel))
+		if err != nil || !info.IsDir() {
+			t.Errorf("missing dir %s: %v", rel, err)
+		}
 	}
 
 	// Verify expected files exist.
@@ -144,7 +151,7 @@ func TestCreateUpdateListShow(t *testing.T) {
 	}
 
 	// Verify state.json schema and atomic cleanliness (no leftover temp files).
-	taskDir := filepath.Join(h.home, "projects", "my-app", "tasks", "fix-ios-reconnect")
+	taskDir := filepath.Join(h.home, "tasks", "my-app", "fix-ios-reconnect")
 	st, err := readState(filepath.Join(taskDir, "state.json"))
 	if err != nil {
 		t.Fatalf("readState: %v", err)
@@ -281,7 +288,8 @@ func TestStart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stepsDir := filepath.Join(h.home, "projects", "my-app", "tasks", "task-1", "steps")
+	stepsDir := filepath.Join(h.home, "tasks", "my-app", "task-1", "steps")
+	projectsDir := filepath.Join(h.home, "projects")
 
 	// Start oracle (key=value output): status=running, round stays 0, zero subprocesses.
 	out, _, err := h.run("start", "my-app", "task-1", "--role", "oracle")
@@ -296,9 +304,9 @@ func TestStart(t *testing.T) {
 		"tab=my-app-task-1-oracle",
 		"round=0",
 		"role_file=" + filepath.Join(h.home, "roles", "oracle.md"),
-		"brief_file=" + filepath.Join(h.home, "projects", "my-app", "tasks", "task-1", "brief.md"),
+		"brief_file=" + filepath.Join(h.home, "tasks", "my-app", "task-1", "brief.md"),
 		"step_file=" + filepath.Join(stepsDir, "01-oracle.md"),
-		"projects_dir=" + h.env["FCT_PROJECTS"],
+		"projects_dir=" + projectsDir,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("start oracle output missing %q:\n%s", want, out)
@@ -307,7 +315,7 @@ func TestStart(t *testing.T) {
 	if len(h.runner.calls) != 0 {
 		t.Fatalf("fct start must not execute subprocesses, got %d calls", len(h.runner.calls))
 	}
-	st, err := readState(filepath.Join(h.home, "projects", "my-app", "tasks", "task-1", "state.json"))
+	st, err := readState(filepath.Join(h.home, "tasks", "my-app", "task-1", "state.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,10 +337,10 @@ func TestStart(t *testing.T) {
 	}
 	if res.Project != "my-app" || res.ID != "task-1" || res.Branch != "task/task-1" ||
 		res.Role != "worker" || res.Tab != "custom-worker-tab" || res.Round != 1 ||
-		res.StepFile != filepath.Join(stepsDir, "02-worker.md") || res.ProjectsDir != h.env["FCT_PROJECTS"] {
+		res.StepFile != filepath.Join(stepsDir, "02-worker.md") || res.ProjectsDir != projectsDir {
 		t.Fatalf("unexpected start worker json: %+v", res)
 	}
-	st, _ = readState(filepath.Join(h.home, "projects", "my-app", "tasks", "task-1", "state.json"))
+	st, _ = readState(filepath.Join(h.home, "tasks", "my-app", "task-1", "state.json"))
 	if st.Status != StatusRunning || st.Role != "worker" || st.Round != 1 || st.Tab != "custom-worker-tab" {
 		t.Fatalf("unexpected state after worker start: %+v", st)
 	}
@@ -351,7 +359,7 @@ func TestStart(t *testing.T) {
 	if res.StepFile != filepath.Join(stepsDir, "03-reviewer.md") || res.Round != 1 || res.Tab != "my-app-task-1-reviewer" {
 		t.Fatalf("unexpected reviewer start json: %+v", res)
 	}
-	st, _ = readState(filepath.Join(h.home, "projects", "my-app", "tasks", "task-1", "state.json"))
+	st, _ = readState(filepath.Join(h.home, "tasks", "my-app", "task-1", "state.json"))
 	if st.Status != StatusRunning || st.Role != "reviewer" || st.Round != 1 {
 		t.Fatalf("unexpected state after reviewer start: %+v", st)
 	}
@@ -363,7 +371,7 @@ func TestStart(t *testing.T) {
 	if _, _, err := h.run("start", "my-app", "task-1", "--role", "worker"); err != nil {
 		t.Fatalf("second start worker failed: %v", err)
 	}
-	st, _ = readState(filepath.Join(h.home, "projects", "my-app", "tasks", "task-1", "state.json"))
+	st, _ = readState(filepath.Join(h.home, "tasks", "my-app", "task-1", "state.json"))
 	if st.Status != StatusRunning || st.Role != "worker" || st.Round != 2 {
 		t.Fatalf("unexpected state after second worker start: %+v", st)
 	}
@@ -477,10 +485,10 @@ func TestCleanupDryRunAndApply(t *testing.T) {
 			if strings.Contains(args[1], "for d in") {
 				listCmds = append(listCmds, args[1])
 				return strings.Join([]string{
-					"/home/dev/projects/my-app.worktrees/active-task",
-					"/home/dev/projects/my-app.worktrees/done-task",
-					"/home/dev/projects/my-app.worktrees/abandoned-task",
-					"/home/dev/projects/my-app.worktrees/orphan-task",
+					"/home/dev/fct/projects/my-app.worktrees/active-task",
+					"/home/dev/fct/projects/my-app.worktrees/done-task",
+					"/home/dev/fct/projects/my-app.worktrees/abandoned-task",
+					"/home/dev/fct/projects/my-app.worktrees/orphan-task",
 				}, "\n") + "\n", "", nil
 			}
 			removedCmds = append(removedCmds, args[1])
@@ -501,8 +509,8 @@ func TestCleanupDryRunAndApply(t *testing.T) {
 	if len(listCmds) != 2 {
 		t.Fatalf("expected 2 list commands (box-a and empty box-c), got %d", len(listCmds))
 	}
-	if !strings.HasPrefix(listCmds[0], "sh -c ") || !strings.Contains(listCmds[0], `if [ -d "$d" ]`) {
-		t.Fatalf("listCmd must use POSIX sh -c with if [ -d \"$d\" ]: %q", listCmds[0])
+	if !strings.HasPrefix(listCmds[0], "sh -c ") || !strings.Contains(listCmds[0], `if [ -d "$d" ]`) || !strings.Contains(listCmds[0], `"$HOME"/fct/projects/*.worktrees/*`) {
+		t.Fatalf("listCmd must use POSIX sh -c with $HOME/fct/projects and if [ -d \"$d\" ]: %q", listCmds[0])
 	}
 	if len(removedCmds) != 0 {
 		t.Fatalf("dry-run should not remove anything, got: %v", removedCmds)
@@ -530,8 +538,8 @@ func TestCleanupDryRunAndApply(t *testing.T) {
 	if len(removedCmds) != 2 {
 		t.Fatalf("expected 2 removal commands, got %d: %v", len(removedCmds), removedCmds)
 	}
-	if !strings.Contains(removedCmds[0], "worktree prune") {
-		t.Fatalf("expected worktree prune in rm fallback command: %q", removedCmds[0])
+	if !strings.Contains(removedCmds[0], "worktree prune") || !strings.Contains(removedCmds[0], "fct/projects/my-app") {
+		t.Fatalf("expected fct/projects and worktree prune in rm command: %q", removedCmds[0])
 	}
 	for _, want := range []string{
 		"[removed] box-a: my-app/done-task (done)",

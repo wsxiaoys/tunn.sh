@@ -99,7 +99,7 @@ func (a *App) cmdStart(args []string) error {
 		RoleFile:    roleMeta.Path,
 		BriefFile:   cfg.briefFile(project, id),
 		StepFile:    stepFile,
-		ProjectsDir: cfg.Projects,
+		ProjectsDir: cfg.ProjectsDir(),
 	}
 
 	if *asJSON {
@@ -122,11 +122,11 @@ func (a *App) cmdStart(args []string) error {
 }
 
 func remoteWorktreeExpr(project, id string) string {
-	return `"$HOME"/` + shellQuote(fmt.Sprintf("projects/%s.worktrees/%s", project, id))
+	return `"$HOME"/` + shellQuote(fmt.Sprintf("fct/projects/%s.worktrees/%s", project, id))
 }
 
 func remoteRepoExpr(project string) string {
-	return `"$HOME"/` + shellQuote(fmt.Sprintf("projects/%s", project))
+	return `"$HOME"/` + shellQuote(fmt.Sprintf("fct/projects/%s", project))
 }
 
 type checkAlert struct {
@@ -207,7 +207,7 @@ func (a *App) cmdCleanup(ctx context.Context, args []string) error {
 	fs.SetOutput(a.stderr)
 	nodeFlag := fs.String("node", "", "limit cleanup to a single node")
 	apply := fs.Bool("apply", false, "actually remove eligible worktrees (default is dry-run)")
-	pruneMissing := fs.Bool("prune-missing", false, "also remove worktrees not tracked in FCT_HOME/projects")
+	pruneMissing := fs.Bool("prune-missing", false, "also remove worktrees not tracked in FCT_HOME/tasks")
 
 	pos, err := parseFlagsInterleaved(fs, args)
 	if err != nil {
@@ -239,7 +239,7 @@ func (a *App) cmdCleanup(ctx context.Context, args []string) error {
 		}
 	}
 
-	listCmd := `sh -c 'for d in "$HOME"/projects/*.worktrees/*; do if [ -d "$d" ]; then printf "%s\n" "$d"; fi; done'`
+	listCmd := `sh -c 'for d in "$HOME"/fct/projects/*.worktrees/*; do if [ -d "$d" ]; then printf "%s\n" "$d"; fi; done'`
 	for _, node := range nodes {
 		host := node + ".tunn"
 		stdout, stderr, err := a.runner.Run(ctx, "ssh", []string{host, listCmd}, nil)

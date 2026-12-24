@@ -21,7 +21,7 @@ type initResult struct {
 
 func initHome(cfg Config, force bool) (initResult, error) {
 	var res initResult
-	for _, dir := range []string{cfg.Home, cfg.rolesDir(), cfg.cronsDir(), cfg.projectsDir()} {
+	for _, dir := range []string{cfg.Home, cfg.rolesDir(), cfg.cronsDir(), cfg.TasksDir(), cfg.ProjectsDir()} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return res, fmt.Errorf("create dir %s: %w", dir, err)
 		}

@@ -8,15 +8,12 @@ import (
 )
 
 type Config struct {
-	Home     string
-	Projects string
+	Home string
 }
 
 func loadConfig(getenv func(string) string) (Config, error) {
 	home := strings.TrimSpace(getenv("FCT_HOME"))
-	projects := strings.TrimSpace(getenv("FCT_PROJECTS"))
-
-	if home == "" || projects == "" {
+	if home == "" {
 		userHome := strings.TrimSpace(getenv("HOME"))
 		if userHome == "" {
 			var err error
@@ -25,17 +22,11 @@ func loadConfig(getenv func(string) string) (Config, error) {
 				return Config{}, fmt.Errorf("resolve home directory: %w", err)
 			}
 		}
-		if home == "" {
-			home = filepath.Join(userHome, "fct")
-		}
-		if projects == "" {
-			projects = filepath.Join(userHome, "projects")
-		}
+		home = filepath.Join(userHome, "fct")
 	}
 
 	return Config{
-		Home:     filepath.Clean(home),
-		Projects: filepath.Clean(projects),
+		Home: filepath.Clean(home),
 	}, nil
 }
 
@@ -51,28 +42,32 @@ func (c Config) cronsDir() string {
 	return filepath.Join(c.Home, "crons")
 }
 
-func (c Config) projectsDir() string {
+func (c Config) TasksDir() string {
+	return filepath.Join(c.Home, "tasks")
+}
+
+func (c Config) ProjectsDir() string {
 	return filepath.Join(c.Home, "projects")
 }
 
 func (c Config) projectTasksDir(project string) string {
-	return filepath.Join(c.projectsDir(), project, "tasks")
+	return filepath.Join(c.TasksDir(), project)
 }
 
-func (c Config) taskDir(project, id string) string {
+func (c Config) TaskDir(project, id string) string {
 	return filepath.Join(c.projectTasksDir(project), id)
 }
 
 func (c Config) stateFile(project, id string) string {
-	return filepath.Join(c.taskDir(project, id), "state.json")
+	return filepath.Join(c.TaskDir(project, id), "state.json")
 }
 
 func (c Config) briefFile(project, id string) string {
-	return filepath.Join(c.taskDir(project, id), "brief.md")
+	return filepath.Join(c.TaskDir(project, id), "brief.md")
 }
 
 func (c Config) stepsDir(project, id string) string {
-	return filepath.Join(c.taskDir(project, id), "steps")
+	return filepath.Join(c.TaskDir(project, id), "steps")
 }
 
 // validateName enforces safe path and shell identifiers:

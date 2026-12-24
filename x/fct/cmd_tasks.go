@@ -70,7 +70,7 @@ func (a *App) cmdCreate(args []string) error {
 		return err
 	}
 
-	taskDir := cfg.taskDir(project, id)
+	taskDir := cfg.TaskDir(project, id)
 	if _, err := os.Stat(taskDir); err == nil {
 		return fmt.Errorf("task %s/%s already exists", project, id)
 	} else if !errors.Is(err, os.ErrNotExist) {

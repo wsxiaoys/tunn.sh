@@ -33,7 +33,7 @@
 +---------------+       +---------------+            +---------------+
 |     box-a     |       |     box-b     |            |     box-c     |
 |  (restricted) |       |  (restricted) |            |  (restricted) |
-|  ~/projects/  |       |  ~/projects/  |            |  ~/projects/  |
+|~/fct/projects/|       |~/fct/projects/|            |~/fct/projects/|
 +---------------+       +---------------+            +---------------+
       \______________________/
        git bundle streamed via agent (SKILL.md recipe) — no direct trust
@@ -67,7 +67,7 @@ Roles never talk directly to one another. Each step reads `brief.md` and prior `
 
 ## Directory Layout
 
-### Control Plane (`FCT_HOME`, default `~/fct`)
+Everything `fct` touches on both the Agent Node and Runner Nodes lives strictly inside `FCT_HOME` (default `~/fct`), avoiding collisions with a developer's own projects directory.
 
 ```
 ~/fct/
@@ -80,25 +80,19 @@ Roles never talk directly to one another. Each step reads `brief.md` and prior `
 ├── crons/
 │   ├── poll-tasks.md
 │   └── cleanup.md
+├── tasks/
+│   └── my-app/
+│       └── fix-ios-reconnect/
+│           ├── brief.md
+│           ├── state.json
+│           └── steps/
+│               ├── 01-oracle.md
+│               ├── 02-worker.md
+│               └── 03-reviewer.md
 └── projects/
-    └── my-app/
-        └── tasks/
-            └── fix-ios-reconnect/
-                ├── brief.md
-                ├── state.json
-                └── steps/
-                    ├── 01-oracle.md
-                    ├── 02-worker.md
-                    └── 03-reviewer.md
-```
-
-### Worktrees on Runner Nodes (`FCT_PROJECTS`, default `~/projects`)
-
-```
-~/projects/
-├── my-app/
-└── my-app.worktrees/
-    └── fix-ios-reconnect/      # branch: task/fix-ios-reconnect
+    ├── my-app/
+    └── my-app.worktrees/
+        └── fix-ios-reconnect/      # branch: task/fix-ios-reconnect
 ```
 
 ## Build
@@ -125,5 +119,4 @@ go build ./x/fct
 
 ### Environment Variables
 
-- `FCT_HOME`: Control directory (default: `~/fct`).
-- `FCT_PROJECTS`: Projects root (default: `~/projects`).
+- `FCT_HOME`: Root directory for `fct` state, templates, repos, and worktrees (default: `~/fct`).

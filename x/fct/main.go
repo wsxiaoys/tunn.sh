@@ -94,7 +94,6 @@ Usage:
 
 Environment:
   FCT_HOME      Task orchestration root (default: ~/fct)
-  FCT_PROJECTS  Local projects root (default: ~/projects)
 `)
 }
 
