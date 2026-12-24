@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 import type { StreamState } from "../store";
 import { CopyButton } from "./CopyButton";
 
@@ -31,7 +31,7 @@ export function LogsCard({
   const preRef = useRef<HTMLPreElement | null>(null);
   const logText = lines.length > 0 ? `${lines.join("\n")}\n` : "";
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (autoScroll && preRef.current) {
       preRef.current.scrollTop = preRef.current.scrollHeight;
     }

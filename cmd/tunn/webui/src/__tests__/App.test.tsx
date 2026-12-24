@@ -8,7 +8,9 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
 import { App } from "../App";
+import { TopologyView } from "../components/TopologyView";
 import type {
   ExitStatus,
   PingResult,
@@ -1103,5 +1105,70 @@ describe("tunn up React control room", () => {
       const pill = container.querySelector("#exit-status-pill");
       expect(pill?.textContent).toBe("amp");
     });
+  });
+
+  it("highlights the default topology node on initial render without a null-selection frame", () => {
+    const status = makeStatus({ exit: { enabled: false } });
+    // renderToStaticMarkup never runs useEffect, proving the default node is selected on frame 1
+    const html = renderToStaticMarkup(
+      <TopologyView
+        status={status}
+        exitData={status.device.exit ?? null}
+        pingResults={{}}
+        pingBusyTargets={{}}
+        pingErrors={{}}
+        onPingNode={() => {}}
+      />,
+    );
+
+    expect(html).toContain('id="inspector-node-name">alpha</strong>');
+    expect(html).toContain('aria-label="Inspect node alpha"');
+    // With exit disabled, var(--kb-signal) on a node plate stroke only appears when isSelected is true
+    expect(html).toContain('stroke="var(--kb-signal)"');
+  });
+
+  it("updates URL hash via replaceState on tab clicks while preserving hashchange navigation", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") return jsonResponse(makeStatus());
+        if (url.startsWith("/v1/exit")) return jsonResponse(makeExit());
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    window.history.replaceState({}, "", "/#device");
+    const replaceStateSpy = vi.spyOn(window.history, "replaceState");
+    const onHashChange = vi.fn();
+    window.addEventListener("hashchange", onHashChange);
+
+    try {
+      const { container } = render(<App />);
+      expect(await screen.findByText("127.0.0.1:22879")).toBeInTheDocument();
+
+      replaceStateSpy.mockClear();
+      fireEvent.click(screen.getByRole("tab", { name: "Topology" }));
+      expect(replaceStateSpy).toHaveBeenCalledWith(null, "", "#topology");
+      expect(window.location.hash).toBe("#topology");
+      expect(onHashChange).not.toHaveBeenCalled();
+      expect(container.querySelector("#inspector-node-name")).toHaveTextContent(
+        "alpha",
+      );
+
+      act(() => {
+        window.location.hash = "#node";
+        window.dispatchEvent(new HashChangeEvent("hashchange"));
+      });
+      expect(onHashChange).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("tab", { name: "Node" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+    } finally {
+      window.removeEventListener("hashchange", onHashChange);
+      replaceStateSpy.mockRestore();
+    }
   });
 });
