@@ -326,7 +326,7 @@ extension _AppShellRoutes on _AppShellState {
     late final Route<void> route;
 
     Future<void> handleFloatToTerminal() async {
-      if (floatNodeId == null || floating || !mounted) {
+      if (floatNodeId == null || floating || !mounted || !route.isCurrent) {
         return;
       }
       final activeTab = _browserWorkspace.activeTab;
@@ -341,7 +341,7 @@ extension _AppShellRoutes on _AppShellState {
         } catch (_) {
           snapshot = null;
         }
-        if (!mounted) {
+        if (!mounted || !route.isCurrent || _browserWorkspace.isDisposed) {
           return;
         }
         final latestTab = _browserWorkspace.activeTab ?? activeTab;
@@ -354,7 +354,9 @@ extension _AppShellRoutes on _AppShellState {
             ? latestTab.title.trim()
             : (browserHostOf(tabUrl) ?? displayUrl);
         final nextId = TerminalFloatingItem.idForBrowser(latestTab.id);
-        if (restoringItem != null && restoringItem.id != nextId) {
+        if (restoringItem != null &&
+            restoringItem.id != nextId &&
+            latestTab.id == initialTab?.id) {
           widget.workspaceController.floatingWindows.removeItem(
             floatNodeId,
             restoringItem.id,
@@ -418,40 +420,46 @@ extension _AppShellRoutes on _AppShellState {
     }
     _browserPageOpen = false;
 
-    if (floatNodeId != null && restoringItem != null && !poppedAsFloat) {
+    if (mounted &&
+        !_browserWorkspace.isDisposed &&
+        floatNodeId != null &&
+        restoringItem != null &&
+        !poppedAsFloat) {
       final trackedTabId = initialTab?.id ?? restoringItem.browserTabId;
       final liveTab = (trackedTabId != null && trackedTabId.isNotEmpty)
           ? _browserWorkspace.tabById(trackedTabId)
           : null;
       if (liveTab != null) {
-        final tabUrl = liveTab.url;
-        final displayUrl = formatBrowserDisplayUrl(tabUrl);
-        final title = liveTab.title.trim().isNotEmpty
-            ? liveTab.title.trim()
-            : (browserHostOf(tabUrl) ?? displayUrl);
-        final nextId = TerminalFloatingItem.idForBrowser(liveTab.id);
-        final existing = widget.workspaceController.floatingWindows.findItem(
-          floatNodeId,
-          restoringItem.id,
-        );
-        if (restoringItem.id != nextId) {
-          widget.workspaceController.floatingWindows.removeItem(
+        if (liveTab.url.isNotEmpty) {
+          final tabUrl = liveTab.url;
+          final displayUrl = formatBrowserDisplayUrl(tabUrl);
+          final title = liveTab.title.trim().isNotEmpty
+              ? liveTab.title.trim()
+              : (browserHostOf(tabUrl) ?? displayUrl);
+          final nextId = TerminalFloatingItem.idForBrowser(liveTab.id);
+          final existing = widget.workspaceController.floatingWindows.findItem(
             floatNodeId,
             restoringItem.id,
-            notifyEviction: false,
+          );
+          if (restoringItem.id != nextId) {
+            widget.workspaceController.floatingWindows.removeItem(
+              floatNodeId,
+              restoringItem.id,
+              notifyEviction: false,
+            );
+          }
+          final base = existing ?? restoringItem;
+          widget.workspaceController.floatingWindows.floatItem(
+            base.copyWith(
+              id: nextId,
+              path: tabUrl,
+              previewUrl: tabUrl,
+              browserTabId: liveTab.id,
+              title: title,
+              subtitle: displayUrl,
+            ),
           );
         }
-        final base = existing ?? restoringItem;
-        widget.workspaceController.floatingWindows.floatItem(
-          base.copyWith(
-            id: nextId,
-            path: tabUrl,
-            previewUrl: tabUrl,
-            browserTabId: liveTab.id,
-            title: title,
-            subtitle: displayUrl,
-          ),
-        );
       } else {
         widget.workspaceController.floatingWindows.removeItem(
           floatNodeId,
