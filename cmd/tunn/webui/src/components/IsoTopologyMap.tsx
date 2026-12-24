@@ -570,8 +570,23 @@ export function IsoTopologyMap({
           }
 
           if (sess.route === "peer-relay") {
-            const cornerU = localCoord.u;
-            const cornerV = coord.v;
+            let cornerU = localCoord.u;
+            let cornerV = coord.v;
+            if (
+              Math.abs(coord.u - localCoord.u) < 0.01 ||
+              Math.abs(coord.v - localCoord.v) < 0.01
+            ) {
+              // Avoid collapsing the elbow onto either endpoint when aligned on u or v.
+              const midU = (localCoord.u + coord.u) / 2;
+              const midV = (localCoord.v + coord.v) / 2;
+              if (Math.abs(coord.v - localCoord.v) < 0.01) {
+                cornerU = midU;
+                cornerV = midV - 1.25;
+              } else {
+                cornerU = midU - 1.25;
+                cornerV = midV;
+              }
+            }
             const cornerPt = iso(cornerU, cornerV, 0.15, cx, cy);
             const tile = [
               iso(cornerU - 0.28, cornerV - 0.28, 0.04, cx, cy),
@@ -594,15 +609,15 @@ export function IsoTopologyMap({
                   points={[localAnchor, cornerPt, targetPt]}
                   color="var(--kb-info)"
                   badge={badge}
-                  badgePos={{ x: cornerPt.x, y: cornerPt.y - 18 }}
+                  badgePos={{ x: cornerPt.x, y: cornerPt.y - 20 }}
                 />
               </g>
             );
           }
 
           const mid = {
-            x: (localAnchor.x + targetPt.x) / 2 + 34,
-            y: (localAnchor.y + targetPt.y) / 2 - 34 + idx * 14,
+            x: (localAnchor.x + targetPt.x) / 2 + 44,
+            y: (localAnchor.y + targetPt.y) / 2 - 38 + idx * 14,
           };
           return (
             <g

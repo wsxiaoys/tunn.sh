@@ -834,12 +834,15 @@ pre,
 .service-cell {
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 4px;
   min-width: 0;
 }
 
 .sub-path-row {
   font-size: 12px;
+  align-self: stretch;
+  width: 100%;
 }
 
 .inline-meta,
@@ -1153,7 +1156,8 @@ pre,
 }
 
 .topo-node-hit:focus-visible {
-  outline: none;
+  outline: 2px solid var(--kb-info);
+  outline-offset: 2px;
 }
 
 .topo-legend {

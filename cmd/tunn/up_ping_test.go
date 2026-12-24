@@ -142,6 +142,13 @@ func TestHandlePingValidationAndErrors(t *testing.T) {
 		`{"target":""}`,
 		`{"target":"bad target"}`,
 		`{"target":"../etc/passwd"}`,
+		`{"target":"-v"}`,
+		`{"target":"--help"}`,
+		`{"target":"."}`,
+		`{"target":".."}`,
+		`{"target":".tunn"}`,
+		`{"target":"a..b"}`,
+		`{"target":"trailing."}`,
 		`{"target":"` + strings.Repeat("a", 129) + `"}`,
 	}
 	for _, b := range badBodies {

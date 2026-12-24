@@ -641,17 +641,26 @@ type pingReq struct {
 	Target string `json:"target"`
 }
 
+func isASCIIAlphaNum(c byte) bool {
+	return (c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9')
+}
+
 func validPingTarget(target string) bool {
 	if len(target) == 0 || len(target) > 128 {
 		return false
 	}
+	if !isASCIIAlphaNum(target[0]) || !isASCIIAlphaNum(target[len(target)-1]) {
+		return false
+	}
 	for i := 0; i < len(target); i++ {
 		c := target[i]
-		ok := (c >= 'a' && c <= 'z') ||
-			(c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') ||
-			c == '-' || c == '_' || c == '.'
+		ok := isASCIIAlphaNum(c) || c == '-' || c == '_' || c == '.'
 		if !ok {
+			return false
+		}
+		if c == '.' && i > 0 && target[i-1] == '.' {
 			return false
 		}
 	}
@@ -747,18 +756,22 @@ func (rt *upRuntime) handlePing(w http.ResponseWriter, r *http.Request) {
 			go func() {
 				defer cancel()
 				defer close(call.done)
+				defer func() {
+					rt.pingMu.Lock()
+					if rt.pingInFlight[key] == call {
+						delete(rt.pingInFlight, key)
+					}
+					rt.pingMu.Unlock()
+				}()
 				res, err := upPingRun(pingCtx, relay, target, logw)
 				call.res = res
 				call.err = err
 
-				rt.pingMu.Lock()
 				if err == nil {
+					rt.pingMu.Lock()
 					rt.pingResults[key] = res
+					rt.pingMu.Unlock()
 				}
-				if rt.pingInFlight[key] == call {
-					delete(rt.pingInFlight, key)
-				}
-				rt.pingMu.Unlock()
 			}()
 		} else {
 			rt.pingMu.Unlock()
