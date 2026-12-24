@@ -94,11 +94,11 @@ func (h *Handler) ShouldRewriteHost(host string, port int) bool {
 	if port < 1 || port > 65535 {
 		return false
 	}
-	origHost := httprewrite.NormalizeHost(host)
-	if _, ok := naming.ParseTunnHost(origHost); !ok {
+	node, ok := naming.ParseTunnHost(host)
+	if !ok {
 		return false
 	}
-	enabled, _ := h.shouldRewrite(origHost, port)
+	enabled, _ := h.shouldRewrite(node+naming.TargetSuffix, port)
 	return enabled
 }
 

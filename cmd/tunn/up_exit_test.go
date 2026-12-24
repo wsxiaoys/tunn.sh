@@ -913,6 +913,12 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 	if capturedShouldRewriteTunn == nil {
 		t.Fatal("serveUp did not wire exit.MixedConfig.ShouldRewriteTunn")
 	}
+	if capturedShouldRewriteTunn("hel1.tunn", 6420) {
+		t.Fatal("ShouldRewriteTunn(hel1.tunn, 6420) = true with empty prefs, want false")
+	}
+	if capturedShouldRewriteTunn("example.com", 80) {
+		t.Fatal("ShouldRewriteTunn(example.com, 80) = true, want false")
+	}
 	// Verify it delegates to webproxy.Handler.DialNode (invalid node name yields webproxy error).
 	if _, err := capturedDialTunn(context.Background(), "a.b", 8080); err == nil || !strings.Contains(err.Error(), "webproxy: invalid node name") {
 		t.Fatalf("DialTunn(a.b) err = %v, want webproxy invalid node name error", err)

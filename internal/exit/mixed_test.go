@@ -1760,4 +1760,183 @@ func TestMixedProxyRewritesTunnTunnelHTTP(t *testing.T) {
 			t.Fatalf("echoed payload = %x, want %x", got, payload)
 		}
 	})
+
+	t.Run("ssh_ascii_banner_spliced_untouched", func(t *testing.T) {
+		rewriteEnabled.Store(true)
+		for _, mode := range []string{"http-connect", "socks5-connect"} {
+			var conn net.Conn
+			var br *bufio.Reader
+			if mode == "http-connect" {
+				conn, br = openHTTPConnect(t, fmt.Sprintf("hel1.tunn:%d", binPortNum))
+			} else {
+				conn, br = openSOCKS5(t, "hel1.tunn", binPortNum)
+			}
+			banner := []byte("SSH-2.0-OpenSSH\n")
+			if _, err := conn.Write(banner); err != nil {
+				_ = conn.Close()
+				t.Fatalf("%s write SSH banner: %v", mode, err)
+			}
+			got := make([]byte, len(banner))
+			if _, err := io.ReadFull(br, got); err != nil {
+				_ = conn.Close()
+				t.Fatalf("%s read echoed SSH banner: %v", mode, err)
+			}
+			_ = conn.Close()
+			if string(got) != string(banner) {
+				t.Fatalf("%s echoed SSH banner = %q, want %q", mode, string(got), string(banner))
+			}
+		}
+	})
+
+	t.Run("server_speaks_first_no_deadlock", func(t *testing.T) {
+		bannerLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen banner: %v", err)
+		}
+		defer bannerLn.Close()
+		go func() {
+			c, err := bannerLn.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			_, _ = io.WriteString(c, "220 banner\r\n")
+			buf := make([]byte, 5)
+			if _, err := io.ReadFull(c, buf); err == nil {
+				_, _ = io.WriteString(c, "250 "+string(buf))
+			}
+		}()
+		_, bPortStr, _ := net.SplitHostPort(bannerLn.Addr().String())
+		var bPort uint16
+		_, _ = fmt.Sscanf(bPortStr, "%d", &bPort)
+
+		rewriteEnabled.Store(true)
+		conn, br := openSOCKS5(t, "hel1.tunn", bPort)
+		defer conn.Close()
+
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read server-first banner: %v", err)
+		}
+		if line != "220 banner\r\n" {
+			t.Fatalf("banner = %q, want %q", line, "220 banner\r\n")
+		}
+		if _, err := io.WriteString(conn, "HELO\n"); err != nil {
+			t.Fatalf("write client reply: %v", err)
+		}
+		reply, err := br.ReadString('\n')
+		if err != nil || reply != "250 HELO\n" {
+			t.Fatalf("reply = %q, err=%v", reply, err)
+		}
+	})
+
+	t.Run("keepalive_and_uppercase_trailing_dot", func(t *testing.T) {
+		rewriteEnabled.Store(true)
+		conn, br := openHTTPConnect(t, fmt.Sprintf("HEL1.TUNN.:%d", portNum))
+		defer conn.Close()
+
+		wantLH := fmt.Sprintf("localhost:%d", portNum)
+		for i := range 2 {
+			reqRaw := fmt.Sprintf("GET /req-%d HTTP/1.1\r\nHost: HEL1.TUNN.:%d\r\n\r\n", i, portNum)
+			if _, err := io.WriteString(conn, reqRaw); err != nil {
+				t.Fatalf("req %d write: %v", i, err)
+			}
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("req %d ReadResponse: %v", i, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if string(body) != "host="+wantLH {
+				t.Fatalf("req %d body = %q, want %q", i, string(body), "host="+wantLH)
+			}
+			if got := resp.Header.Get("X-Tunn-Rewrite-Host"); got != wantLH {
+				t.Fatalf("req %d X-Tunn-Rewrite-Host = %q, want %q", i, got, wantLH)
+			}
+		}
+	})
+
+	t.Run("websocket_101_upgrade", func(t *testing.T) {
+		wsLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen ws: %v", err)
+		}
+		defer wsLn.Close()
+		wsHostCh := make(chan string, 1)
+		go func() {
+			c, err := wsLn.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			r := bufio.NewReader(c)
+			req, err := http.ReadRequest(r)
+			if err != nil {
+				return
+			}
+			wsHostCh <- req.Host + "|" + req.Header.Get("Origin")
+			_, _ = io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+			buf := make([]byte, 4)
+			if _, err := io.ReadFull(r, buf); err == nil {
+				_, _ = c.Write([]byte("ok:" + string(buf)))
+			}
+		}()
+		_, wsPortStr, _ := net.SplitHostPort(wsLn.Addr().String())
+		var wsPort uint16
+		_, _ = fmt.Sscanf(wsPortStr, "%d", &wsPort)
+
+		rewriteEnabled.Store(true)
+		conn, br := openHTTPConnect(t, fmt.Sprintf("hel1.tunn:%d", wsPort))
+		defer conn.Close()
+
+		reqRaw := fmt.Sprintf("GET /ws HTTP/1.1\r\nHost: hel1.tunn:%d\r\nOrigin: http://hel1.tunn:%d\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", wsPort, wsPort)
+		if _, err := io.WriteString(conn, reqRaw); err != nil {
+			t.Fatalf("write ws upgrade: %v", err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("ws ReadResponse: resp=%v err=%v", resp, err)
+		}
+		if got := resp.Header.Get("X-Tunn-Rewrite-Host"); got != "" {
+			t.Fatalf("101 response had unexpected X-Tunn-Rewrite-Host = %q", got)
+		}
+		wantLH := fmt.Sprintf("localhost:%d", wsPort)
+		if got := <-wsHostCh; got != wantLH+"|http://"+wantLH {
+			t.Fatalf("ws upstream host|origin = %q, want %q", got, wantLH+"|http://"+wantLH)
+		}
+		if _, err := io.WriteString(conn, "ping"); err != nil {
+			t.Fatalf("ws write frame: %v", err)
+		}
+		gotFrame := make([]byte, 7)
+		if _, err := io.ReadFull(br, gotFrame); err != nil || string(gotFrame) != "ok:ping" {
+			t.Fatalf("ws read frame = %q, err=%v", string(gotFrame), err)
+		}
+	})
+
+	t.Run("refresh_evicts_toggled_keepalive_tunnel", func(t *testing.T) {
+		rewriteEnabled.Store(true)
+		conn, br := openHTTPConnect(t, fmt.Sprintf("hel1.tunn:%d", portNum))
+		defer conn.Close()
+
+		reqRaw := fmt.Sprintf("GET /before HTTP/1.1\r\nHost: hel1.tunn:%d\r\n\r\n", portNum)
+		if _, err := io.WriteString(conn, reqRaw); err != nil {
+			t.Fatalf("write before: %v", err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("read before: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		// Toggle rewrite OFF and refresh; the open keep-alive tunnel must be closed.
+		rewriteEnabled.Store(false)
+		srv.RefreshTunnRewrite()
+
+		buf := make([]byte, 1)
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := br.Read(buf); err == nil {
+			t.Fatal("expected open tunnel to be closed after RefreshTunnRewrite")
+		}
+	})
 }

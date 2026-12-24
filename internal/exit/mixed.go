@@ -120,13 +120,14 @@ type MixedServer struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu         sync.Mutex
-	ln         net.Listener
-	udpConn    *net.UDPConn
-	udpStarted bool
-	closed     bool
-	conns      map[net.Conn]struct{}
-	wg         sync.WaitGroup
+	mu          sync.Mutex
+	ln          net.Listener
+	udpConn     *net.UDPConn
+	udpStarted  bool
+	closed      bool
+	conns       map[net.Conn]struct{}
+	tunnTunnels map[*tunnTunnelEntry]struct{}
+	wg          sync.WaitGroup
 
 	udpMu       sync.Mutex
 	udpAssocs   map[*socks5UDPAssoc]struct{}
@@ -165,6 +166,7 @@ func NewMixedServer(cfg MixedConfig) (*MixedServer, error) {
 		ctx:                 ctx,
 		cancel:              cancel,
 		conns:               make(map[net.Conn]struct{}),
+		tunnTunnels:         make(map[*tunnTunnelEntry]struct{}),
 		udpAssocs:           make(map[*socks5UDPAssoc]struct{}),
 		udpByClient:         make(map[netip.AddrPort]*socks5UDPAssoc),
 	}
@@ -633,17 +635,64 @@ func closeWrite(c net.Conn) {
 
 const mixedHalfCloseGrace = 5 * time.Second
 
+type tunnTunnelEntry struct {
+	host    string
+	port    uint16
+	rewrite bool
+	client  net.Conn
+	remote  net.Conn
+}
+
+// RefreshTunnRewrite closes any active *.tunn SOCKS5/CONNECT tunnels whose
+// Host-rewrite state changed under ShouldRewriteTunn so pooled keep-alive
+// connections pick up the new policy immediately.
+func (s *MixedServer) RefreshTunnRewrite() {
+	if s == nil {
+		return
+	}
+	var toClose []net.Conn
+	s.mu.Lock()
+	for entry := range s.tunnTunnels {
+		want := s.cfg.ShouldRewriteTunn != nil && s.cfg.ShouldRewriteTunn(entry.host, entry.port)
+		if want != entry.rewrite {
+			toClose = append(toClose, entry.client, entry.remote)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+}
+
 func (s *MixedServer) spliceTunnel(conn net.Conn, br *bufio.Reader, upstream net.Conn, host string, port uint16) {
-	if s.cfg.ShouldRewriteTunn != nil && hasTunnSuffix(host) {
-		origHost := httprewrite.NormalizeHost(host)
-		if _, ok := naming.ParseTunnHost(origHost); ok && s.cfg.ShouldRewriteTunn(origHost, port) {
-			stop := context.AfterFunc(s.ctx, func() {
-				_ = conn.Close()
-				_ = upstream.Close()
-			})
-			defer stop()
-			httprewrite.SpliceOrRewriteHTTP(conn, br, upstream, origHost, strconv.Itoa(int(port)))
-			return
+	if hasTunnSuffix(host) {
+		if node, ok := naming.ParseTunnHost(host); ok {
+			origHost := node + naming.TargetSuffix
+			rewrite := s.cfg.ShouldRewriteTunn != nil && s.cfg.ShouldRewriteTunn(origHost, port)
+			entry := &tunnTunnelEntry{
+				host:    origHost,
+				port:    port,
+				rewrite: rewrite,
+				client:  conn,
+				remote:  upstream,
+			}
+			s.mu.Lock()
+			s.tunnTunnels[entry] = struct{}{}
+			s.mu.Unlock()
+			defer func() {
+				s.mu.Lock()
+				delete(s.tunnTunnels, entry)
+				s.mu.Unlock()
+			}()
+			if rewrite {
+				stop := context.AfterFunc(s.ctx, func() {
+					_ = conn.Close()
+					_ = upstream.Close()
+				})
+				defer stop()
+				httprewrite.SpliceOrRewriteHTTPWithIdle(conn, br, upstream, origHost, strconv.Itoa(int(port)), mixedHalfCloseGrace)
+				return
+			}
 		}
 	}
 	spliceConns(s.ctx, &bufferedConn{Conn: conn, br: br}, upstream)
