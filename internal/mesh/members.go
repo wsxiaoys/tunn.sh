@@ -62,9 +62,8 @@ func (m *Mesh) AddNode(roomID, key, name string) (store.Node, error) {
 	return m.AddNodeWithOptions(roomID, key, store.AddNodeOptions{Name: name})
 }
 
-// AddNodeWithOptions atomically authorizes a node key with optional name,
-// note, and restricted flag, then pushes the new caller-key sets to the room's
-// nodes.
+// AddNodeWithOptions atomically authorizes a node key with optional name and
+// restricted flag, then pushes the new caller-key sets to the room's nodes.
 func (m *Mesh) AddNodeWithOptions(roomID, key string, opts store.AddNodeOptions) (store.Node, error) {
 	nd, err := m.Store.AddNodeWithOptions(roomID, key, opts)
 	if err != nil {

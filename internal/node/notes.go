@@ -89,8 +89,8 @@ func parseNotesDescription(data []byte) string {
 	if closeIdx < 0 {
 		return ""
 	}
-	for _, line := range lines[1:closeIdx] {
-		after, ok := strings.CutPrefix(line, "description:")
+	for i := 1; i < closeIdx; i++ {
+		after, ok := strings.CutPrefix(lines[i], "description:")
 		if !ok {
 			continue
 		}
@@ -98,10 +98,32 @@ func parseNotesDescription(data []byte) string {
 		if raw == "" {
 			return ""
 		}
+		if isYAMLBlockIndicator(raw) {
+			var parts []string
+			for j := i + 1; j < closeIdx; j++ {
+				if len(lines[j]) == 0 {
+					continue
+				}
+				if lines[j][0] != ' ' && lines[j][0] != '\t' {
+					break
+				}
+				parts = append(parts, strings.TrimSpace(lines[j]))
+			}
+			return proto.NormalizeNote(strings.Join(parts, " "))
+		}
 		val := parseYAMLScalar(raw)
 		return proto.NormalizeNote(val)
 	}
 	return ""
+}
+
+func isYAMLBlockIndicator(raw string) bool {
+	switch raw {
+	case ">", ">-", ">+", "|", "|-", "|+":
+		return true
+	default:
+		return false
+	}
 }
 
 func parseYAMLScalar(raw string) string {

@@ -258,10 +258,6 @@ class _ControlPlaneHarness {
       if (nameMatch != null) {
         nextName = nameMatch.group(2) ?? nameMatch.group(3) ?? nextName;
       }
-      final noteMatch = RegExp(r'--note\s+("([^"]*)"|(\S+))').firstMatch(cmd);
-      if (noteMatch != null) {
-        nextNote = noteMatch.group(2) ?? noteMatch.group(3) ?? nextNote;
-      }
       if (cmd.contains('--restricted=true')) {
         nextRestricted = true;
       } else if (cmd.contains('--restricted=false')) {

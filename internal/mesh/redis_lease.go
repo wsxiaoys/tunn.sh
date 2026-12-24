@@ -194,6 +194,9 @@ func (d *redisDirectory) remove(n *Node) {
 		deleteLeaseSeenScript.Eval(ctx, p, []string{redisNodeKey(n.Key), redisNodeSeenKey(n.Key)},
 			string(h.epoch), now, seenTTL)
 		deleteLeaseScript.Eval(ctx, p, []string{redisNodeAgentsKey(n.Key)}, string(h.epoch))
+		if n.Note() != "" {
+			p.Expire(ctx, redisNodeNoteKey(n.Key), noteCacheTTL)
+		}
 		p.SRem(ctx, redisEdgeNodesKey(d.edgeID), n.Key)
 		publishEvents(ctx, p, meshEvent{Type: eventNodeOffline, Edge: d.edgeID, Key: n.Key, Epoch: h.epoch})
 		return nil

@@ -78,6 +78,16 @@ func TestParseNotesDescription(t *testing.T) {
 			in:   "\n---\ndescription: late\n---\n",
 			want: "",
 		},
+		{
+			name: "folded block scalar",
+			in:   "---\ndescription: >-\n  2x4090 Linux\n  training box\nother: ignored\n---\nbody\n",
+			want: "2x4090 Linux training box",
+		},
+		{
+			name: "bare block scalar indicator without content",
+			in:   "---\ndescription: >\n---\nbody\n",
+			want: "",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

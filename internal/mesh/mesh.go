@@ -427,9 +427,10 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 				note := proto.NormalizeNote(msg.Note)
 				if note != n.Note() {
 					n.setNote(note)
-					m.nodes.setLastNote(n.Key, note)
-					m.nodes.updateLease(n)
-					m.bump()
+					if m.nodes.updateLease(n) {
+						m.nodes.setLastNote(n.Key, note)
+						m.bump()
+					}
 				}
 			case proto.TypeAgents:
 				if agentsBlobWithinCap(msg.Blob) && (msg.Counts == nil || msg.Counts.Valid()) {

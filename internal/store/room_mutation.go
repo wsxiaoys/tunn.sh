@@ -14,7 +14,7 @@ import (
 // push endpoints to drop, and whether the room itself changed. changed is
 // false only for an idempotent no-op (an app device re-added, or an already
 // enrolled node re-enrolled), so the shell skips its commit and the revision
-// does not advance; a real change with an otherwise empty delta (SetNodeNote)
+// does not advance; a real change with an otherwise empty delta (RenameNode)
 // still sets it true.
 type roomDelta struct {
 	claim    []string

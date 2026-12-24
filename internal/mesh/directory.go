@@ -192,9 +192,14 @@ func (d *localDirectory) get(roomID, key string) *Node {
 // holder is always false: in one process no other edge holds a node.
 func (d *localDirectory) holder(string) (nodeLease, bool) { return nodeLease{}, false }
 
-// updateLease is a no-op locally: in one process the node's in-memory
-// candidates are already the truth for every resolve.
-func (d *localDirectory) updateLease(*Node) bool { return true }
+// updateLease reports whether n is still the active registration for its key.
+// In one process the node's in-memory fields are already the truth for every
+// resolve, so no external lease write is needed.
+func (d *localDirectory) updateLease(n *Node) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.nodes[n.Room][n.Key] == n
+}
 
 // elsewhere is always empty: in one process no other edge holds a node.
 func (d *localDirectory) elsewhere(string) []NodeInfo { return nil }
