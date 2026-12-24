@@ -283,16 +283,6 @@ class NativeRoomManagementService implements RoomManagementService {
   }
 
   @override
-  Future<void> editNodeNote({
-    required String name,
-    required String note,
-  }) async {
-    await _execJson(
-      'node edit ${_arg(name)} --note ${_arg(note.trim())} --json',
-    );
-  }
-
-  @override
   Future<void> setNodeRestricted(String name, bool restricted) async {
     final flag = restricted ? 'true' : 'false';
     await _execJson('node edit ${_arg(name)} --restricted=$flag --json');

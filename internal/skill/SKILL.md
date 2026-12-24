@@ -52,6 +52,39 @@ on any other machine install it once with `ssh tunn.sh install | sh`. This
 skill is served by the room over `skills@tunn.sh`; install or refresh it with
 `mkdir -p ~/.agents/skills && scp -r skills@tunn.sh:tunn ~/.agents/skills/`.
 
+## Machine notes (~/.config/tunn.sh/NOTES.md)
+
+Each node can keep local operating notes in `~/.config/tunn.sh/NOTES.md`
+(YAML frontmatter `description:` plus a free-form Markdown body).
+
+- **Read on first contact in a session** before running non-trivial work on a
+  node:
+
+  ```sh
+  ssh <name>.tunn 'cat ~/.config/tunn.sh/NOTES.md 2>/dev/null'
+  ```
+
+- **Keep it current as you learn:** when the user teaches you durable
+  machine-level practices, environment conventions, or guardrails for a node
+  (toolchain paths, GPU/disk layout, service caveats, things not to touch),
+  update `~/.config/tunn.sh/NOTES.md` in place on that node.
+- **Keep it concise, machine-level, and secret-free:** record reusable host
+  knowledge — never put passwords, tokens, API keys, or one-off task logs in
+  `NOTES.md`.
+- **Preserve the YAML frontmatter `description:`:** the node daemon watches
+  `~/.config/tunn.sh/NOTES.md` and syncs only the single-line `description:`
+  field (up to 240 chars) to `ssh tunn.sh info`. The Markdown body stays local
+  on the node and is never sent to the relay.
+
+  ```markdown
+  ---
+  description: Linux x86_64 GPU box (RTX 4090) for ML training and Docker builds
+  ---
+
+  - Use `/data/work` for large datasets (root partition is small).
+  - Activate `conda activate ml` before running training scripts.
+  ```
+
 ## A node's loopback service
 
 To reach something the node binds on `127.0.0.1`, forward it here and test it

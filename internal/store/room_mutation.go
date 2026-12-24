@@ -201,7 +201,6 @@ type addNodeInput struct {
 	key           string
 	keyComment    string
 	name          string // "" derives the name (or reuses existing device name)
-	note          string
 	restricted    bool
 	upstream      string
 	suffixOnClash bool
@@ -220,13 +219,12 @@ func prepareAddNode(keyLine, name string) (addNodeInput, error) {
 }
 
 // prepareAddNodeWithOptions normalizes keyLine, validates opts.Name (when
-// non-empty), normalizes opts.Note, and sets opts.Restricted.
+// non-empty), and sets opts.Restricted.
 func prepareAddNodeWithOptions(keyLine string, opts AddNodeOptions) (addNodeInput, error) {
 	in, err := prepareAddNode(keyLine, opts.Name)
 	if err != nil {
 		return addNodeInput{}, err
 	}
-	in.note = NormalizeNote(opts.Note)
 	in.restricted = opts.Restricted
 	return in, nil
 }
@@ -278,7 +276,7 @@ func (r *Room) addNode(in addNodeInput, keyOwner string, now time.Time) (Node, r
 		upstream = upstream + "/" + upstreamName
 	}
 
-	n := Node{Name: name, Key: in.key, Note: in.note, Restricted: in.restricted, Upstream: upstream, Added: now}
+	n := Node{Name: name, Key: in.key, Restricted: in.restricted, Upstream: upstream, Added: now}
 	r.Nodes = append(r.Nodes, n)
 	sortNodes(r.Nodes)
 
@@ -333,9 +331,9 @@ func (r *Room) updateNode(name, newName string) (Node, roomDelta, error) {
 	return n, roomDelta{changed: true}, nil
 }
 
-// editNode atomically applies any combination of rename, note update, and
-// restricted toggle to the node called name. A true no-op returns
-// delta.changed == false so Room.Rev is not bumped.
+// editNode atomically applies any combination of rename and restricted toggle
+// to the node called name. A true no-op returns delta.changed == false so
+// Room.Rev is not bumped.
 func (r *Room) editNode(name string, opts EditNodeOptions) (EditNodeResult, roomDelta, error) {
 	idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Name == name })
 	if idx < 0 {
@@ -353,14 +351,6 @@ func (r *Room) editNode(name string, opts EditNodeOptions) (EditNodeResult, room
 		}
 		n.Name = *opts.NewName
 		res.Renamed = true
-	}
-
-	if opts.Note != nil {
-		norm := NormalizeNote(*opts.Note)
-		if norm != n.Note {
-			n.Note = norm
-			res.NoteChanged = true
-		}
 	}
 
 	if opts.Restricted != nil && *opts.Restricted != n.Restricted {
@@ -382,18 +372,6 @@ func (r *Room) editNode(name string, opts EditNodeOptions) (EditNodeResult, room
 		}
 	}
 	return res, roomDelta{changed: true}, nil
-}
-
-// setNodeNote sets the free-text note of the node called name ("" clears it).
-func (r *Room) setNodeNote(name, note string) (Node, roomDelta, error) {
-	idx := slices.IndexFunc(r.Nodes, func(n Node) bool { return n.Name == name })
-	if idx < 0 {
-		return Node{}, roomDelta{}, ErrNoMember
-	}
-	n := r.Nodes[idx]
-	n.Note = NormalizeNote(note)
-	r.Nodes[idx] = n
-	return n, roomDelta{changed: true}, nil
 }
 
 // setNodeRestricted sets whether the node called name is restricted from

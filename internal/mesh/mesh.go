@@ -80,7 +80,10 @@ type Node struct {
 	// nat is the node's NAT classification (internal/x/stun taxonomy), from its
 	// hello and refreshed on a "candidates" control message. Behind a pointer
 	// for the same reason as cands; nil until the first hello.
-	nat     atomic.Pointer[string]
+	nat atomic.Pointer[string]
+	// note is the node's normalized frontmatter description from its local
+	// NOTES.md, from its hello and refreshed on a "note" control message.
+	note    atomic.Pointer[string]
 	Since   time.Time
 	roomRev uint64 // room revision that admitted this node (0 when unversioned)
 
@@ -113,6 +116,9 @@ type NodeInfo struct {
 	// NAT is the node's NAT classification (internal/x/stun taxonomy), "" when it
 	// reported none (an old node, or before its first gather).
 	NAT string
+	// Note is the node's normalized frontmatter description from its local
+	// NOTES.md ("" when absent).
+	Note string
 	// Client is the client build the node reported in its hello, or nil when
 	// it reported none (an old node). Its verdict against the build the fleet
 	// serves is computed at RENDER time from Platform, never stored here: the
@@ -128,10 +134,22 @@ type NodeInfo struct {
 func (n *Node) info(name string) NodeInfo {
 	return NodeInfo{
 		Name: name, Key: n.Key, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell,
-		Kinds: n.Kinds, NAT: n.NAT(), Client: n.Client.Clone(), Since: n.Since,
+		Kinds: n.Kinds, NAT: n.NAT(), Note: n.Note(), Client: n.Client.Clone(), Since: n.Since,
 		BytesIn: n.bytesIn.Load(), BytesOut: n.bytesOut.Load(), Streams: n.streams.Load(),
 	}
 }
+
+// Note returns the node's last reported frontmatter description ("" when
+// absent). Safe to call while the node hot-updates it.
+func (n *Node) Note() string {
+	if p := n.note.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// setNote records the node's normalized description.
+func (n *Node) setNote(note string) { n.note.Store(&note) }
 
 // NAT returns the node's last reported NAT classification ("" when it reported
 // none). Safe to call while the node hot-updates it.
@@ -371,6 +389,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	}
 	n.setCandidates(cleanCandidates(hello.Candidates))
 	n.setNAT(cleanNAT(hello.NAT))
+	n.setNote(proto.NormalizeNote(hello.Note))
 	// Register before sending TypeWelcome so a node that has received its
 	// welcome is already reachable on this edge.
 	m.register(n)
@@ -404,6 +423,14 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 				n.setCandidates(cleanCandidates(msg.Candidates))
 				n.setNAT(cleanNAT(msg.NAT))
 				m.nodes.updateLease(n)
+			case proto.TypeNote:
+				note := proto.NormalizeNote(msg.Note)
+				if note != n.Note() {
+					n.setNote(note)
+					m.nodes.setLastNote(n.Key, note)
+					m.nodes.updateLease(n)
+					m.bump()
+				}
 			case proto.TypeAgents:
 				if agentsBlobWithinCap(msg.Blob) && (msg.Counts == nil || msg.Counts.Valid()) {
 					if m.nodes.setAgents(n, msg.Seq, msg.Blob, msg.Counts) {
@@ -781,4 +808,11 @@ func agentsBlobWithinCap(b *proto.AgentsBlob) bool {
 // one Redis MGET round trip on a shared mesh, or an in-memory map read locally.
 func (m *Mesh) Agents(keys []string) map[string]*proto.AgentsBlob {
 	return m.nodes.agents(keys)
+}
+
+// LastNotes batch-reads the cached last-known descriptions for the given node
+// keys (for sleeping or offline nodes): one Redis MGET round trip on a shared
+// mesh, or an in-memory map read locally.
+func (m *Mesh) LastNotes(keys []string) map[string]string {
+	return m.nodes.lastNotes(keys)
 }

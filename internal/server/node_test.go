@@ -73,9 +73,9 @@ func TestNodeHelpAndDispatch(t *testing.T) {
 			cmd  string
 			want []string
 		}{
-			{"node add --help", []string{"node add", "--key", "--name", "--note", "--restricted", "--json"}},
+			{"node add --help", []string{"node add", "--key", "--name", "--restricted", "--json"}},
 			{"node add -h", []string{"node add"}},
-			{"node edit --help", []string{"node edit <name>", "--name", "--note", "--restricted", "device entry"}},
+			{"node edit --help", []string{"node edit <name>", "--name", "--restricted", "device entry"}},
 			{"node edit box1 -h", []string{"node edit <name>"}},
 			{"node revoke --help", []string{"node revoke <name>", "--json"}},
 			{"node revoke box1 -h", []string{"node revoke <name>"}},
@@ -126,9 +126,9 @@ func TestNodeAddEditRevoke(t *testing.T) {
 		return nd
 	}
 
-	// node add from --key with multi-word --note, --restricted, --json.
+	// node add from --key with --restricted, --json.
 	k1 := testKey(t)
-	out, stderr, code := runSSH(t, c, "node add --key "+k1+" --name gpu1 --note rack 3 gpu box --restricted --json")
+	out, stderr, code := runSSH(t, c, "node add --key "+k1+" --name gpu1 --restricted --json")
 	if code != 0 || stderr != "" {
 		t.Fatalf("node add --key = (%d, %q, %q)", code, out, stderr)
 	}
@@ -136,17 +136,17 @@ func TestNodeAddEditRevoke(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &added); err != nil {
 		t.Fatalf("unmarshal node add json: %v (%q)", err, out)
 	}
-	if added.Name != "gpu1" || added.Note != "rack 3 gpu box" || !added.Restricted || added.Fingerprint == "" {
+	if added.Name != "gpu1" || !added.Restricted || added.Fingerprint == "" {
 		t.Fatalf("node add json = %+v", added)
 	}
 	nd1 := mustNode("gpu1")
-	if nd1.Note != "rack 3 gpu box" || !nd1.Restricted {
+	if !nd1.Restricted {
 		t.Fatalf("stored node gpu1 = %+v", nd1)
 	}
 
 	// node add from stdin (one line) when --key is omitted.
 	k2 := testKey(t)
-	out, stderr, code = runSSHWithStdin(t, c, "node add --name stdinbox --note from stdin --json", k2+" extra-comment\nsecond-line-ignored\n")
+	out, stderr, code = runSSHWithStdin(t, c, "node add --name stdinbox --json", k2+" extra-comment\nsecond-line-ignored\n")
 	if code != 0 || stderr != "" {
 		t.Fatalf("node add stdin = (%d, %q, %q)", code, out, stderr)
 	}
@@ -154,12 +154,12 @@ func TestNodeAddEditRevoke(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &added2); err != nil {
 		t.Fatalf("unmarshal stdin node json: %v (%q)", err, out)
 	}
-	if added2.Name != "stdinbox" || added2.Note != "from stdin" || added2.Restricted {
+	if added2.Name != "stdinbox" || added2.Restricted {
 		t.Fatalf("stdin node json = %+v", added2)
 	}
 
-	// node edit: rename, update note, set restricted=false, --json.
-	out, stderr, code = runSSH(t, c, "node edit gpu1 --name gpu2 --note primary box --restricted=false --json")
+	// node edit: rename and set restricted=false, --json.
+	out, stderr, code = runSSH(t, c, "node edit gpu1 --name gpu2 --restricted=false --json")
 	if code != 0 || stderr != "" {
 		t.Fatalf("node edit = (%d, %q, %q)", code, out, stderr)
 	}
@@ -167,31 +167,15 @@ func TestNodeAddEditRevoke(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &edited); err != nil {
 		t.Fatalf("unmarshal node edit json: %v (%q)", err, out)
 	}
-	if edited.Name != "gpu2" || edited.Note != "primary box" || edited.Restricted {
+	if edited.Name != "gpu2" || edited.Restricted {
 		t.Fatalf("node edit json = %+v", edited)
 	}
 
-	// Clear note with --note "" and --note=.
-	out, stderr, code = runSSH(t, c, `node edit gpu2 --note ""`)
-	if code != 0 || stderr != "" || out != "updated gpu2\n" {
-		t.Fatalf(`node edit --note "" = (%d, %q, %q)`, code, out, stderr)
+	if _, _, code := runSSH(t, c, "node edit gpu2 --restricted=true"); code != 0 {
+		t.Fatalf("re-set restricted failed: %d", code)
 	}
-	if got := mustNode("gpu2").Note; got != "" {
-		t.Fatalf("note after clear = %q, want empty", got)
-	}
-
-	if _, _, code := runSSH(t, c, "node edit gpu2 --note temp --restricted=true"); code != 0 {
-		t.Fatalf("re-set note+restricted failed: %d", code)
-	}
-	if !mustNode("gpu2").Restricted || mustNode("gpu2").Note != "temp" {
+	if !mustNode("gpu2").Restricted {
 		t.Fatalf("gpu2 after re-set = %+v", mustNode("gpu2"))
-	}
-	out, stderr, code = runSSH(t, c, "node edit gpu2 --note=")
-	if code != 0 || stderr != "" || out != "updated gpu2\n" {
-		t.Fatalf("node edit --note= = (%d, %q, %q)", code, out, stderr)
-	}
-	if got := mustNode("gpu2").Note; got != "" {
-		t.Fatalf("note after --note= = %q, want empty", got)
 	}
 
 	// Dual-key rename updates both node and device entries.
@@ -276,9 +260,11 @@ func TestNodeValidationAndAuthGates(t *testing.T) {
 		wantStderr string
 	}{
 		{"node add --bogus", "unknown flag --bogus"},
+		{"node add --note hi", "unknown flag --note"},
 		{"node add --key", "--key requires a value"},
 		{"node edit", "missing node name"},
-		{"node edit box1", "at least one of --name, --note, or --restricted is required"},
+		{"node edit box1", "at least one of --name or --restricted is required"},
+		{"node edit box1 --note hi", "unknown flag --note"},
 		{"node edit box1 --restricted=maybe", "boolean"},
 		{"node edit box1 --bogus", "unknown flag --bogus"},
 		{"node revoke", "missing node name"},
@@ -297,7 +283,7 @@ func TestNodeValidationAndAuthGates(t *testing.T) {
 		cmd        string
 		wantStderr string
 	}{
-		{"node edit nope --note hi", store.ErrNoMember.Error()},
+		{"node edit nope --restricted=true", store.ErrNoMember.Error()},
 		{"node edit box1 --name box2", store.ErrNameTaken.Error()},
 		{"node edit box1 --name BAD_NAME", store.ErrBadName.Error()},
 		{"node revoke ghost", store.ErrNoMember.Error()},
@@ -312,7 +298,7 @@ func TestNodeValidationAndAuthGates(t *testing.T) {
 	cNode := dialSSH(t, addr, nodeSigner)
 	for _, cmd := range []string{
 		"node add --key " + testKey(t) + " --name x",
-		"node edit gpu --note x",
+		"node edit gpu --restricted=true",
 		"node revoke gpu",
 	} {
 		out, stderr, code := runSSH(t, cNode, cmd)
@@ -324,7 +310,7 @@ func TestNodeValidationAndAuthGates(t *testing.T) {
 	cUnk := dialSSH(t, addr, unknownSigner)
 	for _, cmd := range []string{
 		"node add --key " + testKey(t) + " --name x",
-		"node edit gpu --note x",
+		"node edit gpu --restricted=true",
 		"node revoke gpu",
 	} {
 		out, stderr, code := runSSH(t, cUnk, cmd)
@@ -358,9 +344,9 @@ func TestAtomicSSHMutationsSingleRev(t *testing.T) {
 		t.Fatalf("room create = %+v, want self=my-laptop rev=1", created)
 	}
 
-	// 2. node add with --name, --note, --restricted must bump Rev exactly once (1 -> 2).
+	// 2. node add with --name, --restricted must bump Rev exactly once (1 -> 2).
 	nodeKey := testKey(t)
-	out, stderr, code = runSSH(t, c, "node add --key "+nodeKey+" --name box1 --note initial --restricted --json")
+	out, stderr, code = runSSH(t, c, "node add --key "+nodeKey+" --name box1 --restricted --json")
 	if code != 0 || stderr != "" {
 		t.Fatalf("node add = (%d, %q, %q)", code, out, stderr)
 	}
@@ -369,15 +355,15 @@ func TestAtomicSSHMutationsSingleRev(t *testing.T) {
 		t.Fatalf("Room: ok=%v err=%v", ok, err)
 	}
 	if room.Rev != 2 {
-		t.Fatalf("Rev after node add --name --note --restricted = %d, want 2", room.Rev)
+		t.Fatalf("Rev after node add --name --restricted = %d, want 2", room.Rev)
 	}
 	nd, exists := room.Node("box1")
-	if !exists || nd.Note != "initial" || !nd.Restricted {
-		t.Fatalf("added node = (%+v, %v), want box1/initial/restricted", nd, exists)
+	if !exists || !nd.Restricted {
+		t.Fatalf("added node = (%+v, %v), want box1/restricted", nd, exists)
 	}
 
-	// 3. node edit with --name, --note, --restricted must bump Rev exactly once (2 -> 3).
-	out, stderr, code = runSSH(t, c, "node edit box1 --name box2 --note updated --restricted=false --json")
+	// 3. node edit with --name, --restricted must bump Rev exactly once (2 -> 3).
+	out, stderr, code = runSSH(t, c, "node edit box1 --name box2 --restricted=false --json")
 	if code != 0 || stderr != "" {
 		t.Fatalf("node edit = (%d, %q, %q)", code, out, stderr)
 	}
@@ -386,12 +372,12 @@ func TestAtomicSSHMutationsSingleRev(t *testing.T) {
 		t.Fatalf("Rev after combined node edit = %d, want 3", room.Rev)
 	}
 	nd, exists = room.Node("box2")
-	if !exists || nd.Note != "updated" || nd.Restricted {
-		t.Fatalf("edited node = (%+v, %v), want box2/updated/unrestricted", nd, exists)
+	if !exists || nd.Restricted {
+		t.Fatalf("edited node = (%+v, %v), want box2/unrestricted", nd, exists)
 	}
 
 	// 4. True no-op node edit must not bump Rev (stays 3).
-	out, stderr, code = runSSH(t, c, "node edit box2 --name box2 --note updated --restricted=false --json")
+	out, stderr, code = runSSH(t, c, "node edit box2 --name box2 --restricted=false --json")
 	if code != 0 || stderr != "" {
 		t.Fatalf("no-op node edit = (%d, %q, %q)", code, out, stderr)
 	}

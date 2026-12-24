@@ -233,6 +233,12 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 		return err
 	}
 	ctrl := proto.NewConn(st)
+	nPath := notesPath(cfg.ConfigDir)
+	initNoteStat := statNoteFile(nPath)
+	initNote := ""
+	if initNoteStat.exists {
+		initNote = readNoteFromFile(nPath)
+	}
 	if err := ctrl.Send(proto.Msg{
 		Type:       proto.TypeHello,
 		Version:    proto.Version,
@@ -243,6 +249,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 		Candidates: direct.Candidates(),
 		NAT:        direct.NATClass(),
 		Client:     clientBuild(cfg),
+		Note:       initNote,
 	}); err != nil {
 		return err
 	}
@@ -270,6 +277,12 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	srv.setKeys(w.AuthorizedKeys)
 	srv.agents.setControl(ctrl)
 	defer srv.agents.setControl(nil)
+
+	notesDone := make(chan struct{})
+	defer close(notesDone)
+	go watchNotes(nPath, initNoteStat, initNote, cfg.hooks.notePoll(), func(note string) error {
+		return ctrl.Send(proto.Msg{Type: proto.TypeNote, Note: note})
+	}, notesDone)
 
 	// Record the live connection for `tunn status` (best-effort; the writer
 	// drops any error). The direct fields are re-refreshed later by the STUN

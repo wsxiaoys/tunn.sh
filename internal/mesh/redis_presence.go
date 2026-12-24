@@ -215,7 +215,12 @@ func (d *redisDirectory) readPresence() (map[string]nodeLease, error) {
 		if err != nil {
 			return nil, err
 		}
-		keys = append(keys, batch...)
+		for _, k := range batch {
+			if strings.HasSuffix(k, ":agents") || strings.HasSuffix(k, ":seen") || strings.HasSuffix(k, ":note") {
+				continue
+			}
+			keys = append(keys, k)
+		}
 		if cursor = next; cursor == 0 {
 			break
 		}

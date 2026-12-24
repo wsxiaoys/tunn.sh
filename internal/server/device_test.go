@@ -140,7 +140,7 @@ func TestDeviceCommands(t *testing.T) {
 	if out, stderr, code := d.run(t, c, ""); code != 0 || !strings.Contains(out, "tunn.sh") {
 		t.Errorf("enrolled device TUI = %d, %q, stderr %q; want exit 0 with help", code, out, stderr)
 	}
-	if out, stderr, code := d.run(t, c, "node edit gpu --note managed-by-enrolled"); code != 0 || stderr != "" || out != "updated gpu\n" {
+	if out, stderr, code := d.run(t, c, "node edit gpu --restricted=true"); code != 0 || stderr != "" || out != "updated gpu\n" {
 		t.Errorf("enrolled device node edit = %d, %q, stderr %q; want exit 0", code, out, stderr)
 	}
 }
@@ -183,7 +183,7 @@ func TestDeviceDirectTCPIP(t *testing.T) {
 
 	conn := directTCPIP(t, c, "gpu")
 	// A room change that still admits the device leaves its session alone.
-	if _, err := d.s.Mesh.SetNodeNote(d.room, "gpu", "a note"); err != nil {
+	if _, err := d.s.Mesh.SetNodeRestricted(d.room, "gpu", true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := conn.Write([]byte("more\n")); err != nil {

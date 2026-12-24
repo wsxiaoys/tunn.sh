@@ -86,9 +86,8 @@ func (m *Mesh) UpdateNode(roomID, name, newName string) (store.Node, error) {
 	return nd, nil
 }
 
-// EditNode atomically updates a node's name, note, and/or restricted state.
-// Caller keys are pushed only when the name or restricted state changed; a
-// note-only edit only notifies room watchers, and a true no-op does neither.
+// EditNode atomically updates a node's name and/or restricted state.
+// Caller keys are pushed when either changed, and room watchers are notified.
 func (m *Mesh) EditNode(roomID, name string, opts store.EditNodeOptions) (store.EditNodeResult, error) {
 	res, err := m.Store.EditNode(roomID, name, opts)
 	if err != nil {
@@ -101,17 +100,6 @@ func (m *Mesh) EditNode(roomID, name string, opts store.EditNodeOptions) (store.
 		m.changed(roomID)
 	}
 	return res, nil
-}
-
-// SetNodeNote sets the node's free-text note and bumps the UI. The note
-// is room metadata; it does not affect access.
-func (m *Mesh) SetNodeNote(roomID, name, note string) (store.Node, error) {
-	nd, err := m.Store.SetNodeNote(roomID, name, note)
-	if err != nil {
-		return nd, err
-	}
-	m.changed(roomID)
-	return nd, nil
 }
 
 // SetNodeRestricted sets whether node name is restricted from reaching other
@@ -146,6 +134,7 @@ func (m *Mesh) RemoveNode(roomID, name string) error {
 	if n := m.node(roomID, nd.Key); n != nil {
 		n.kick(ErrMemberRevoke.Error())
 	}
+	m.nodes.delLastNote(nd.Key)
 	m.dropSeen(nd.Key)
 	m.syncKeys(roomID)
 	m.changed(roomID)
@@ -174,6 +163,7 @@ func (m *Mesh) CloseRoom(roomID string) error {
 		m.dropSeen(d.Key)
 	}
 	for _, n := range room.Nodes {
+		m.nodes.delLastNote(n.Key)
 		m.dropSeen(n.Key)
 	}
 	for _, n := range m.nodes.inRoom(roomID) {

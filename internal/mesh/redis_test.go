@@ -451,7 +451,7 @@ func TestRedisBusIgnoresOwnEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	// b's change is published after a's, so a handles it after its own echo.
-	if _, err := b.SetNodeNote(f.room, "gpu", "hi"); err != nil {
+	if _, err := b.SetNodeRestricted(f.room, "gpu", true); err != nil {
 		t.Fatal(err)
 	}
 	fencePubSub(t, b, a)

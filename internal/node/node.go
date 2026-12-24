@@ -46,10 +46,11 @@ const (
 type Config struct {
 	Server   string      // tunn.sh address: "host" or "host:port"
 	SSH      []string    // ssh command prefix, e.g. ["ssh", "-i", "key"]
-	CacheDir string      // ~/.cache/tunn.sh — regenerable (the self-updated binary)
-	StateDir string      // ~/.local/state/tunn.sh — runtime state (daemon pid/log/status); deletable
-	DataDir  string      // ~/.local/share/tunn.sh — durable user data (host key); "" = unset
-	Shell    string      // command for plain interactive logins ("" = login shell)
+	CacheDir  string      // ~/.cache/tunn.sh — regenerable (the self-updated binary)
+	StateDir  string      // ~/.local/state/tunn.sh — runtime state (daemon pid/log/status); deletable
+	DataDir   string      // ~/.local/share/tunn.sh — durable user data (host key); "" = unset
+	ConfigDir string      // ~/.config/tunn.sh — user configuration (NOTES.md); "" = unset
+	Shell     string      // command for plain interactive logins ("" = login shell)
 	Persist  PersistMode // Windows persistence mode (auto / system / session)
 	Log      io.Writer
 
@@ -130,6 +131,7 @@ type nodeHooks struct {
 	preflightCheck    func(context.Context, string) error
 	renameFile        func(string, string) error
 	reapChildren      func(time.Duration)
+	notePollInterval  time.Duration
 }
 
 func (h *nodeHooks) backoff() time.Duration {
@@ -214,6 +216,13 @@ func (h *nodeHooks) reap() func(time.Duration) {
 		return h.reapChildren
 	}
 	return reapChildren
+}
+
+func (h *nodeHooks) notePoll() time.Duration {
+	if h != nil && h.notePollInterval > 0 {
+		return h.notePollInterval
+	}
+	return defaultNotePollInterval
 }
 
 // FatalError is a server-side refusal — revoked, replaced, room closed — so

@@ -70,13 +70,15 @@ func TestWriteInfoNotes(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Device{Name: "admin", Key: "a"}
-	gpu := store.Node{Name: "gpu-1", Key: "g", Note: "gpu: training"}
-	mac := store.Node{Name: "mac", Key: "m", Note: "laptop: light work"}
+	gpu := store.Node{Name: "gpu-1", Key: "g"}
+	mac := store.Node{Name: "mac", Key: "m"}
 	room := store.Room{ID: "hazy-gecko-59", Devices: []store.Device{admin}, Nodes: []store.Node{gpu, mac}}
-	online := []mesh.NodeInfo{{Name: "gpu-1", Key: "g", Platform: "linux/amd64"}}
+	online := []mesh.NodeInfo{{Name: "gpu-1", Key: "g", Platform: "linux/amd64", Note: "gpu: training"}}
 
 	var b bytes.Buffer
-	s.writeInfo(&b, room, store.LookupResult{Room: room, Device: &admin}, online)
+	s.writeInfoWithNotes(&b, room, store.LookupResult{Room: room, Device: &admin}, online, map[string]string{
+		"m": "laptop: light work",
+	})
 	want := `room hazy-gecko-59 · you are admin (1/2 online)
 
 gpu-1   linux/amd64   gpu: training   ssh gpu-1.tunn
@@ -94,10 +96,12 @@ func TestWriteInfoLongNoteWraps(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Device{Name: "admin", Key: "a"}
-	tiny := store.Node{Name: "tinybox", Key: "t",
-		Note: "this is a remote computer california mostly used as a test box"}
+	tiny := store.Node{Name: "tinybox", Key: "t"}
 	room := store.Room{ID: "hazy-gecko-59", Devices: []store.Device{admin}, Nodes: []store.Node{tiny}}
-	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64"}}
+	online := []mesh.NodeInfo{{
+		Name: "tinybox", Key: "t", Platform: "linux/amd64",
+		Note: "this is a remote computer california mostly used as a test box",
+	}}
 
 	var b bytes.Buffer
 	s.writeInfo(&b, room, store.LookupResult{Room: room, Device: &admin}, online)
@@ -117,9 +121,9 @@ func TestWriteInfoMaxLengthNote(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Device{Name: "admin", Key: "a"}
 	note := strings.Repeat("x", store.MaxNote)
-	tiny := store.Node{Name: "tinybox", Key: "t", Note: note}
+	tiny := store.Node{Name: "tinybox", Key: "t"}
 	room := store.Room{ID: "hazy-gecko-59", Devices: []store.Device{admin}, Nodes: []store.Node{tiny}}
-	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64"}}
+	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64", Note: note}}
 
 	var b bytes.Buffer
 	s.writeInfo(&b, room, store.LookupResult{Room: room, Device: &admin}, online)
@@ -225,7 +229,7 @@ func TestWriteInfoJSON(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Device{Name: "admin", Key: "a"}
 	fullNote := strings.Repeat("x", store.MaxNote)
-	mac := store.Node{Name: "mac", Key: "m", Note: fullNote}
+	mac := store.Node{Name: "mac", Key: "m"}
 	tinybox := store.Node{Name: "tinybox", Key: "t"}
 	room := store.Room{ID: "hazy-gecko-59", Devices: []store.Device{admin}, Nodes: []store.Node{mac, tinybox}}
 	since := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
@@ -234,11 +238,13 @@ func TestWriteInfoJSON(t *testing.T) {
 		NAT: "symmetric", Shell: "zellij attach -c tunn", Region: "sjc", Since: since,
 	}}
 
-	var b bytes.Buffer
 	adminMe := store.LookupResult{Room: room, Device: &admin}
-	if code := s.writeInfoJSON(&b, room, adminMe, online); code != 0 {
-		t.Fatalf("writeInfoJSON = %d", code)
+	rawBytes, err := marshalInfoJSONWithState(room, adminMe, online, nil, map[string]string{"m": fullNote}, nil)
+	if err != nil {
+		t.Fatalf("marshalInfoJSONWithState = %v", err)
 	}
+	var b bytes.Buffer
+	b.Write(rawBytes)
 	var out infoOutput
 	if err := json.Unmarshal(b.Bytes(), &out); err != nil {
 		t.Fatalf("not JSON: %v\n%s", err, b.String())
@@ -348,17 +354,19 @@ func TestWriteInfoNetColumn(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Device{Name: "admin", Key: "a"}
-	gpu := store.Node{Name: "gpu-1", Key: "g", Note: "training box"}
+	gpu := store.Node{Name: "gpu-1", Key: "g"}
 	macbook := store.Node{Name: "macbook", Key: "m"}
-	mini := store.Node{Name: "mini", Key: "x", Note: "home server"}
+	mini := store.Node{Name: "mini", Key: "x"}
 	room := store.Room{ID: "amber-fox-42", Devices: []store.Device{admin}, Nodes: []store.Node{gpu, macbook, mini}}
 	online := []mesh.NodeInfo{
-		{Name: "gpu-1", Key: "g", Platform: "linux/amd64", Region: "sjc", NAT: "cone", Since: time.Now().Add(-73 * time.Hour)},
+		{Name: "gpu-1", Key: "g", Platform: "linux/amd64", Note: "training box", Region: "sjc", NAT: "cone", Since: time.Now().Add(-73 * time.Hour)},
 		{Name: "macbook", Key: "m", Platform: "darwin/arm64", Region: "sin", NAT: "symmetric", Since: time.Now().Add(-4*time.Hour - 30*time.Minute)},
 	}
 
 	var b bytes.Buffer
-	s.writeInfo(&b, room, store.LookupResult{Room: room, Device: &admin}, online)
+	s.writeInfoWithNotes(&b, room, store.LookupResult{Room: room, Device: &admin}, online, map[string]string{
+		"x": "home server",
+	})
 	want := `room amber-fox-42 · you are admin (2/3 online)
 
 gpu-1     linux/amd64    sjc · cone · up 3d        training box   ssh gpu-1.tunn

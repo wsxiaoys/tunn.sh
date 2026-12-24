@@ -420,6 +420,7 @@ func nodeConfig(relay, shell string, noRelay, noMDNS bool, directPort int) node.
 		CacheDir:   env.CacheDir(),
 		StateDir:   env.StateDir(),
 		DataDir:    env.DataDir(),
+		ConfigDir:  env.ConfigDir(),
 		Shell:      strings.TrimSpace(shell),
 		NoRelay:    noRelay,
 		NoMDNS:     noMDNS,

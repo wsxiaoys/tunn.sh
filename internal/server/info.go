@@ -234,6 +234,24 @@ func (s *Server) onlineAgents(online []mesh.NodeInfo) map[string]*proto.AgentsBl
 	return s.Mesh.Agents(keys)
 }
 
+// offlineNotes batch-reads cached last-known descriptions for nodes that are
+// currently offline or sleeping.
+func (s *Server) offlineNotes(nodes []store.Node, on map[string]mesh.NodeInfo) map[string]string {
+	if s.Mesh == nil {
+		return nil
+	}
+	var keys []string
+	for _, m := range nodes {
+		if _, ok := on[m.Key]; !ok {
+			keys = append(keys, m.Key)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	return s.Mesh.LastNotes(keys)
+}
+
 // nodeWakeable reports whether m is backed by a configured exec upstream that
 // can wake it on demand.
 func (s *Server) nodeWakeable(m store.Node) bool {
@@ -243,7 +261,12 @@ func (s *Server) nodeWakeable(m store.Node) bool {
 
 // marshalInfoJSON builds and marshals one infoOutput JSON line.
 func (s *Server) marshalInfoJSON(room store.Room, me store.LookupResult, online []mesh.NodeInfo) ([]byte, error) {
-	return marshalInfoJSONWithAgents(room, me, online, s.onlineAgents(online), s.nodeWakeable)
+	on := make(map[string]mesh.NodeInfo, len(online))
+	for _, n := range online {
+		on[n.Key] = n
+	}
+	nodes := infoNodes(room, me)
+	return marshalInfoJSONWithState(room, me, online, s.onlineAgents(online), s.offlineNotes(nodes, on), s.nodeWakeable)
 }
 
 // trimBlobForCaller returns a copy of b containing only the caller's single
@@ -275,6 +298,10 @@ func infoNodes(room store.Room, me store.LookupResult) []store.Node {
 }
 
 func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob, wakeable func(store.Node) bool) ([]byte, error) {
+	return marshalInfoJSONWithState(room, me, online, blobs, nil, wakeable)
+}
+
+func marshalInfoJSONWithState(room store.Room, me store.LookupResult, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob, lastNotes map[string]string, wakeable func(store.Node) bool) ([]byte, error) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
 		on[n.Key] = n
@@ -298,13 +325,13 @@ func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []
 		n := infoNode{
 			Name:       m.Name,
 			Status:     nodeStatusOffline,
-			Note:       store.NormalizeNote(m.Note),
 			Restricted: m.Restricted,
 			HostKey:    m.HostKey,
 		}
 		if node, ok := on[m.Key]; ok {
 			n.Status = nodeStatusOnline
 			n.Platform = node.Platform
+			n.Note = proto.NormalizeNote(node.Note)
 			if node.HostKey != "" {
 				n.HostKey = node.HostKey
 			}
@@ -320,8 +347,11 @@ func marshalInfoJSONWithAgents(room store.Room, me store.LookupResult, online []
 			if b := trimBlobForCaller(blobs[m.Key], callerFP); b != nil {
 				n.Blob = b
 			}
-		} else if wakeable != nil && wakeable(m) {
-			n.Status = nodeStatusSleeping
+		} else {
+			n.Note = proto.NormalizeNote(lastNotes[m.Key])
+			if wakeable != nil && wakeable(m) {
+				n.Status = nodeStatusSleeping
+			}
 		}
 		out.Nodes = append(out.Nodes, n)
 	}
@@ -346,6 +376,15 @@ func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.LookupResu
 // a blank line before the next node. A note that does not fit the inline
 // column wraps in full under its node.
 func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, online []mesh.NodeInfo) {
+	on := map[string]mesh.NodeInfo{}
+	for _, n := range online {
+		on[n.Key] = n
+	}
+	nodes := infoNodes(room, me)
+	s.writeInfoWithNotes(w, room, me, online, s.offlineNotes(nodes, on))
+}
+
+func (s *Server) writeInfoWithNotes(w io.Writer, room store.Room, me store.LookupResult, online []mesh.NodeInfo, lastNotes map[string]string) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
 		on[n.Key] = n
@@ -383,16 +422,20 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.LookupResult, 
 	}
 	rows := make([]row, 0, len(nodes))
 	for _, m := range nodes {
-		r := row{name: m.Name, note: store.NormalizeNote(m.Note)}
+		r := row{name: m.Name}
 		if node, ok := on[m.Key]; ok {
+			r.note = proto.NormalizeNote(node.Note)
 			r.status = orDash(node.Platform)
 			r.net = netLabel(node)
 			r.cmd = mesh.JumpCmd(m.Name)
-		} else if s.nodeWakeable(m) {
-			r.status = nodeStatusSleeping
-			r.cmd = mesh.JumpCmd(m.Name)
 		} else {
-			r.status = nodeStatusOffline
+			r.note = proto.NormalizeNote(lastNotes[m.Key])
+			if s.nodeWakeable(m) {
+				r.status = nodeStatusSleeping
+				r.cmd = mesh.JumpCmd(m.Name)
+			} else {
+				r.status = nodeStatusOffline
+			}
 		}
 		rows = append(rows, r)
 		nameW = max(nameW, utf8.RuneCountInString(r.name))

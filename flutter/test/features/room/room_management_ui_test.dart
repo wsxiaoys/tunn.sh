@@ -979,18 +979,15 @@ void main() {
         expect(find.text('Rename'), findsNothing);
         expect(find.text('Edit note'), findsNothing);
 
-        // Edit workstation-a -> rename, edit note, and toggle Restricted ON -> Save.
+        // Edit workstation-a -> rename and toggle Restricted ON -> Save.
         await tester.tap(
           find.byKey(const ValueKey('member-node-edit:workstation-a')),
         );
         await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('node-edit-note')), findsNothing);
         await tester.enterText(
           find.byKey(const ValueKey('node-edit-name')),
           'workstation-prime',
-        );
-        await tester.enterText(
-          find.byKey(const ValueKey('node-edit-note')),
-          'GPU dev box',
         );
         await tester.tap(find.byKey(const ValueKey('node-edit-restricted')));
         await tester.pump();
@@ -998,7 +995,6 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('workstation-prime'), findsOneWidget);
-        expect(find.textContaining('GPU dev box'), findsOneWidget);
         expect(
           harness.commands,
           contains('node edit workstation-prime --restricted=true --json'),
