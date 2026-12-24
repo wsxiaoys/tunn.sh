@@ -126,7 +126,7 @@ func (s *MixedServer) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 		if err := writeSOCKS5Reply(conn, socks5RepSuccess); err != nil {
 			return
 		}
-		spliceConns(s.ctx, &bufferedConn{Conn: conn, br: br}, upstream)
+		s.spliceTunnel(conn, br, upstream, host, port)
 
 	case socks5CmdUDPAssociate:
 		s.handleSOCKS5UDPAssociate(conn, br, atyp, host, port)

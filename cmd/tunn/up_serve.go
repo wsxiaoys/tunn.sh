@@ -253,7 +253,10 @@ func setupUpExitServer(
 			return proxyHandler.DialNode(ctx, node, int(port))
 		},
 		TunnHTTPHandler: proxyHandler,
-		DirectHosts:     upExitDirectHosts(),
+		ShouldRewriteTunn: func(host string, port uint16) bool {
+			return proxyHandler.ShouldRewriteHost(host, int(port))
+		},
+		DirectHosts: upExitDirectHosts(),
 		Log:             logWriter,
 	})
 	if err != nil {

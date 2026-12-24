@@ -67,7 +67,7 @@ func (s *MixedServer) handleHTTPConnect(conn net.Conn, br *bufio.Reader, bw *buf
 	if err := bw.Flush(); err != nil {
 		return
 	}
-	spliceConns(s.ctx, &bufferedConn{Conn: conn, br: br}, upstream)
+	s.spliceTunnel(conn, br, upstream, host, port)
 }
 
 func (s *MixedServer) handleHTTPForward(conn net.Conn, br *bufio.Reader, bw *bufio.Writer, req *http.Request) (keepAlive bool) {

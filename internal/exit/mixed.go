@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/exitroute"
+	"tunn.sh/internal/httprewrite"
 	"tunn.sh/internal/naming"
 )
 
@@ -71,6 +72,12 @@ type MixedConfig struct {
 	// *.tunn non-CONNECT HTTP requests to it (supporting http.Hijacker for
 	// upgrades) so Host-header rewriting and rejection prompts are preserved.
 	TunnHTTPHandler http.Handler
+	// ShouldRewriteTunn optionally reports whether plain HTTP traffic tunnelled
+	// over SOCKS5 CONNECT or HTTP CONNECT to a *.tunn:<port> target should have
+	// its Host/Origin/Referer/Location headers rewritten to localhost:<port>
+	// via httprewrite.SpliceOrRewriteHTTP. Non-HTTP traffic (e.g. TLS) is still
+	// spliced untouched.
+	ShouldRewriteTunn func(host string, port uint16) bool
 	// DirectDial optionally overrides local direct TCP dialing used for
 	// connections routed direct (local/private/LAN targets, DirectHosts,
 	// bypass IPs, and the active exit node's own public IP).
@@ -625,6 +632,22 @@ func closeWrite(c net.Conn) {
 }
 
 const mixedHalfCloseGrace = 5 * time.Second
+
+func (s *MixedServer) spliceTunnel(conn net.Conn, br *bufio.Reader, upstream net.Conn, host string, port uint16) {
+	if s.cfg.ShouldRewriteTunn != nil && hasTunnSuffix(host) {
+		origHost := httprewrite.NormalizeHost(host)
+		if _, ok := naming.ParseTunnHost(origHost); ok && s.cfg.ShouldRewriteTunn(origHost, port) {
+			stop := context.AfterFunc(s.ctx, func() {
+				_ = conn.Close()
+				_ = upstream.Close()
+			})
+			defer stop()
+			httprewrite.SpliceOrRewriteHTTP(conn, br, upstream, origHost, strconv.Itoa(int(port)))
+			return
+		}
+	}
+	spliceConns(s.ctx, &bufferedConn{Conn: conn, br: br}, upstream)
+}
 
 func spliceConns(ctx context.Context, client, upstream net.Conn) {
 	if ctx != nil {
