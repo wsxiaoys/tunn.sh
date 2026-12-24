@@ -5,11 +5,18 @@ import { NodeCard } from "./components/NodeCard";
 import { ProxyCard } from "./components/ProxyCard";
 import { RewritePromptBanner } from "./components/RewritePromptBanner";
 import { Topbar, type PanelTab } from "./components/Topbar";
+import { TopologyView } from "./components/TopologyView";
 import { usePanelController } from "./controller";
+import { useTheme } from "./theme";
+
+const TAB_ORDER: PanelTab[] = ["topology", "device", "node"];
 
 function parseTabFromHash(hash: string): PanelTab {
   const normalized = hash.replace(/^#/, "").trim().toLowerCase();
-  return normalized === "node" ? "node" : "device";
+  if (normalized === "device" || normalized === "node" || normalized === "topology") {
+    return normalized;
+  }
+  return "topology";
 }
 
 export function App() {
@@ -20,11 +27,14 @@ export function App() {
     updateRewrite,
     toggleExit,
     changeExitNode,
+    pingNode,
     choosePrompt,
     dismissPrompt,
     toggleAutoScroll,
     clearLogs,
   } = usePanelController();
+
+  const { pref: themePref, setThemePref } = useTheme();
 
   const [activeTab, setActiveTab] = useState<PanelTab>(() =>
     parseTabFromHash(window.location.hash),
@@ -50,13 +60,16 @@ export function App() {
 
   const onTabKeyDown = useCallback(
     (e: KeyboardEvent<HTMLButtonElement>) => {
+      const idx = TAB_ORDER.indexOf(activeTab);
       let next: PanelTab | null = null;
-      if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
-        next = activeTab === "device" ? "node" : "device";
+      if (e.key === "ArrowRight") {
+        next = TAB_ORDER[(idx + 1) % TAB_ORDER.length];
+      } else if (e.key === "ArrowLeft") {
+        next = TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length];
       } else if (e.key === "Home") {
-        next = "device";
+        next = TAB_ORDER[0];
       } else if (e.key === "End") {
-        next = "node";
+        next = TAB_ORDER[TAB_ORDER.length - 1];
       }
       if (next) {
         e.preventDefault();
@@ -80,8 +93,10 @@ export function App() {
         listen={state.status?.device?.listen}
         activeTab={activeTab}
         nodeDotClass={nodeDotClass}
+        themePref={themePref}
         onSelectTab={selectTab}
         onTabKeyDown={onTabKeyDown}
+        onChangeTheme={setThemePref}
         onRefresh={refreshAll}
       />
       <main className="container">
@@ -93,36 +108,49 @@ export function App() {
           onDismiss={dismissPrompt}
         />
 
-        {activeTab === "device" ? (
+        {activeTab === "topology" ? (
+          <TopologyView
+            status={state.status}
+            exitData={state.exit.data}
+            pingResults={state.ping.results}
+            pingBusyTargets={state.ping.busyTargets}
+            pingErrors={state.ping.errors}
+            onPingNode={(target) => void pingNode(target)}
+          />
+        ) : activeTab === "device" ? (
           <div
             id="panel-device"
             role="tabpanel"
             aria-labelledby="tab-device"
             className="tab-panel"
           >
-            <ProxyCard
-              device={state.status?.device ?? null}
-              webBusy={state.web.busy}
-              webError={state.web.error}
-              rewriteBusy={state.rewrite.busy}
-              rewriteError={state.rewrite.error}
-              exitData={state.exit.data}
-              exitBusy={state.exit.busy}
-              exitActionError={state.exit.actionError}
-              exitDraftNode={state.exit.draftNode}
-              onToggleWeb={() => void toggleWeb()}
-              onUpdateRewrite={updateRewrite}
-              onToggleExit={() => void toggleExit()}
-              onChangeExitNode={(node) => void changeExitNode(node)}
-            />
-            <DeviceCard device={state.status?.device ?? null} />
-            <LogsCard
-              lines={state.logs.lines}
-              streamState={state.logs.streamState}
-              autoScroll={state.logs.autoScroll}
-              onToggleAutoScroll={toggleAutoScroll}
-              onClear={clearLogs}
-            />
+            <div className="device-grid">
+              <ProxyCard
+                device={state.status?.device ?? null}
+                webBusy={state.web.busy}
+                webError={state.web.error}
+                rewriteBusy={state.rewrite.busy}
+                rewriteError={state.rewrite.error}
+                exitData={state.exit.data}
+                exitBusy={state.exit.busy}
+                exitActionError={state.exit.actionError}
+                exitDraftNode={state.exit.draftNode}
+                onToggleWeb={() => void toggleWeb()}
+                onUpdateRewrite={updateRewrite}
+                onToggleExit={() => void toggleExit()}
+                onChangeExitNode={(node) => void changeExitNode(node)}
+              />
+              <div className="device-right-col">
+                <DeviceCard device={state.status?.device ?? null} />
+                <LogsCard
+                  lines={state.logs.lines}
+                  streamState={state.logs.streamState}
+                  autoScroll={state.logs.autoScroll}
+                  onToggleAutoScroll={toggleAutoScroll}
+                  onClear={clearLogs}
+                />
+              </div>
+            </div>
           </div>
         ) : (
           <div

@@ -39,17 +39,45 @@ export function errorMessage(err: unknown): string {
   return String(err);
 }
 
-export type PillVariant = "ok" | "warn" | "muted";
+export type PillVariant = "ok" | "warn" | "err" | "muted" | "signal" | "info";
 
 export function exitStatusVariant(status: string): PillVariant {
   switch (status) {
     case "direct":
     case "direct-wan":
+    case "direct-lan":
       return "ok";
+    case "peer-relay":
+    case "amp":
+      return "signal";
     case "UDP blocked":
       return "warn";
     default:
       return "muted";
+  }
+}
+
+export function formatExitPathHeadline(
+  enabled?: boolean,
+  status?: string,
+): { label: string; variant: PillVariant } {
+  if (!enabled) {
+    return { label: "LOCAL EGRESS", variant: "muted" };
+  }
+  switch (status) {
+    case "direct":
+    case "direct-lan":
+    case "direct-wan":
+      return { label: "DIRECT QUIC", variant: "ok" };
+    case "peer-relay":
+    case "amp":
+      return { label: "AMP · GENEVE", variant: "signal" };
+    case "UDP blocked":
+      return { label: "UDP BLOCKED", variant: "warn" };
+    case "connecting":
+      return { label: "CONNECTING", variant: "warn" };
+    default:
+      return { label: (status || "IDLE").toUpperCase(), variant: "muted" };
   }
 }
 
@@ -92,4 +120,43 @@ export function formatSince(raw?: string): string {
   const ms = Date.parse(raw);
   if (Number.isNaN(ms)) return raw;
   return new Date(ms).toLocaleString();
+}
+
+export function formatUptime(raw?: string): string {
+  if (!raw) return "";
+  const ms = Date.parse(raw);
+  if (Number.isNaN(ms)) return "";
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec >= 86400) {
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    return `${d}d ${h}h`;
+  }
+  if (sec >= 3600) {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    return `${h}h ${m}m`;
+  }
+  if (sec >= 60) {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}m ${s}s`;
+  }
+  return `${sec}s`;
+}
+
+export function formatRouteBadge(route?: string, amp?: boolean): string {
+  switch (route) {
+    case "direct-lan":
+      return "SSH · LAN";
+    case "direct-wan":
+    case "direct":
+      return "SSH · DIRECT";
+    case "peer-relay":
+      return amp ? "SSH · AMP" : "SSH · PEER";
+    case "relay":
+      return "SSH · RELAY";
+    default:
+      return "SSH · ACTIVE";
+  }
 }

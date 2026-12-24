@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/device/cli"
+	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
@@ -85,6 +86,9 @@ var (
 	// upLocalNodeName returns the local machine's own node name (lowercased),
 	// or "" when this machine is not running a node daemon.
 	upLocalNodeName = defaultLocalNodeName
+
+	// upPingRun executes an in-process four-route diagnostic ping for POST /v1/ping.
+	upPingRun = runInProcessPing
 )
 
 // upSeams is a full snapshot of the `tunn up` device runtime's 24 package-level
@@ -119,6 +123,7 @@ type upSeams struct {
 	FetchExitNodes    func(ctx context.Context, relay string) ([]exitNodeInfo, error)
 	NewExitServer     func(cfg exit.MixedConfig) (*exit.MixedServer, error)
 	LocalNodeName     func() string
+	PingRun           func(ctx context.Context, relay, target string, logw io.Writer) (ping.PingResult, error)
 }
 
 // currentUpSeams and applyUpSeams are the single place the package's tests
@@ -150,6 +155,7 @@ func currentUpSeams() upSeams {
 		FetchExitNodes:    upFetchExitNodes,
 		NewExitServer:     upNewExitServer,
 		LocalNodeName:     upLocalNodeName,
+		PingRun:           upPingRun,
 	}
 }
 
@@ -186,4 +192,5 @@ func applyUpSeams(s upSeams) {
 	upFetchExitNodes = s.FetchExitNodes
 	upNewExitServer = s.NewExitServer
 	upLocalNodeName = s.LocalNodeName
+	upPingRun = s.PingRun
 }

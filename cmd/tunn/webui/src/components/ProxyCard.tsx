@@ -169,11 +169,9 @@ export function ProxyCard({
         </div>
       </div>
 
-      <div className="divider" />
-
-      <dl className="kv kv-hero" id="proxy-kv">
-        <dt>SOCKS5</dt>
-        <dd>
+      <div className="endpoint-plates" id="proxy-kv">
+        <div className="endpoint-plate">
+          <span className="label">SOCKS5</span>
           <div className="copy-row">
             <span
               className="mono-trunc"
@@ -184,23 +182,22 @@ export function ProxyCard({
             </span>
             <CopyButton id="copy-exit-socks5" value={socksURL} />
           </div>
-        </dd>
-
-        <dt>HTTP</dt>
-        <dd>
+        </div>
+        <div className="endpoint-plate">
+          <span className="label">HTTP</span>
           <div className="copy-row">
             <span className="mono-trunc" id="kv-exit-http" title={httpURL}>
               {httpURL}
             </span>
             <CopyButton id="copy-exit-http" value={httpURL} />
           </div>
-        </dd>
-      </dl>
+        </div>
+      </div>
 
       <div className="divider" />
 
       <div className="proxy-section">
-        <div className="proxy-section-head">
+        <div className="switch-row">
           <div className="hero-title-group">
             <div className="title-row">
               <h3 id="pac-heading">*.tunn Web</h3>
@@ -335,7 +332,7 @@ export function ProxyCard({
       <div className="divider" />
 
       <div className="proxy-section">
-        <div className="proxy-section-head">
+        <div className="switch-row">
           <div className="hero-title-group">
             <div className="title-row">
               <h3 id="exit-heading">Exit Node</h3>
@@ -425,7 +422,7 @@ export function ProxyCard({
       <div className="divider" />
 
       <div className="rewrite-section">
-        <div className="rewrite-head">
+        <div className="switch-row">
           <div className="hero-title-group">
             <div className="title-row">
               <h3 id="rewrite-heading">Rewrite Host to localhost</h3>

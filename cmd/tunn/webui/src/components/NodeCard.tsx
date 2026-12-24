@@ -7,6 +7,7 @@ import {
   type PillVariant,
 } from "../utils";
 import { CopyButton } from "./CopyButton";
+import { NodeCritter } from "./NodeCritter";
 
 export interface NodeCardProps {
   status: StatusReport | null;
@@ -43,6 +44,7 @@ export function NodeCard({ status }: NodeCardProps) {
   const binaryPath = status?.binary || "";
   const stateDir = status?.state_dir || "";
   const logPath = status?.log_path || "";
+  const notesPath = status?.notes_path || "";
   const showTransport = Boolean(status?.relay && status?.transport);
   const directText = formatDirectLine(
     status?.nat,
@@ -75,6 +77,27 @@ export function NodeCard({ status }: NodeCardProps) {
         </div>
       </div>
 
+      <div className="node-hero-row">
+        <NodeCritter seed={status?.node || "local-node"} />
+        <div style={{ minWidth: 0 }}>
+          <div className="label">Local Node Runtime</div>
+          <div
+            className="mono-trunc"
+            id="st-node-name"
+            style={{ fontSize: "16px", fontWeight: 600, marginTop: "2px" }}
+            title={status?.node || undefined}
+          >
+            {status?.node || "—"}
+          </div>
+          <div className="hint" style={{ marginTop: "2px" }}>
+            Room:{" "}
+            <span className="mono" id="st-node-room" title={status?.room || undefined}>
+              {status?.room || "—"}
+            </span>
+          </div>
+        </div>
+      </div>
+
       {lastError && (
         <div
           className="alert alert-err node-error"
@@ -87,28 +110,6 @@ export function NodeCard({ status }: NodeCardProps) {
       )}
 
       <dl className="kv kv-hero">
-        <dt>Node</dt>
-        <dd>
-          <span
-            className="mono-trunc"
-            id="st-node-name"
-            title={status?.node || undefined}
-          >
-            {status?.node || "—"}
-          </span>
-        </dd>
-
-        <dt>Room</dt>
-        <dd>
-          <span
-            className="mono-trunc"
-            id="st-node-room"
-            title={status?.room || undefined}
-          >
-            {status?.room || "—"}
-          </span>
-        </dd>
-
         <dt>Relay</dt>
         <dd>
           <div className="inline-meta">
@@ -234,6 +235,24 @@ export function NodeCard({ status }: NodeCardProps) {
               {logPath ? shortenHomePath(logPath) : "—"}
             </span>
             <CopyButton id="copy-node-log" value={logPath} hidden={!logPath} />
+          </div>
+        </dd>
+
+        <dt>Notes</dt>
+        <dd>
+          <div className="copy-row">
+            <span
+              className="mono-trunc"
+              id="st-node-notes"
+              title={notesPath || undefined}
+            >
+              {notesPath ? shortenHomePath(notesPath) : "—"}
+            </span>
+            <CopyButton
+              id="copy-node-notes"
+              value={notesPath}
+              hidden={!notesPath}
+            />
           </div>
         </dd>
       </dl>

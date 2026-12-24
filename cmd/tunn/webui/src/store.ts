@@ -1,4 +1,9 @@
-import type { ExitStatus, RewritePrompt, StatusReport } from "./api";
+import type {
+  ExitStatus,
+  PingResult,
+  RewritePrompt,
+  StatusReport,
+} from "./api";
 
 export type ConnectionState = "connecting" | "ok" | "error";
 export type StreamState = "connecting" | "live" | "reconnecting";
@@ -16,6 +21,11 @@ export interface AppState {
     actionError: string;
     draftNode: string;
     lastNodesSignature: string;
+  };
+  ping: {
+    results: Record<string, PingResult>;
+    busyTargets: Record<string, boolean>;
+    errors: Record<string, string>;
   };
   rewrite: {
     busy: boolean;
@@ -47,6 +57,11 @@ export const initialState: AppState = {
     draftNode: "",
     lastNodesSignature: "",
   },
+  ping: {
+    results: {},
+    busyTargets: {},
+    errors: {},
+  },
   rewrite: {
     busy: false,
     error: "",
@@ -75,6 +90,10 @@ export type Action =
   | { type: "EXIT_POST_ERROR"; error: string }
   | { type: "EXIT_POST_FINALLY" }
   | { type: "EXIT_SELECT_DRAFT"; node: string }
+  | { type: "PING_CACHE_LOADED"; results: Record<string, PingResult> }
+  | { type: "PING_START"; target: string }
+  | { type: "PING_SUCCESS"; target: string; result: PingResult }
+  | { type: "PING_ERROR"; target: string; error: string }
   | { type: "REWRITE_START" }
   | { type: "REWRITE_DONE" }
   | { type: "REWRITE_ERROR"; error: string }
@@ -135,6 +154,10 @@ function applyExitData(
     draftNode,
     lastNodesSignature: nodesSig,
   };
+}
+
+export function normalizePingKey(target: string): string {
+  return target.trim().replace(/\.tunn$/i, "").toLowerCase();
 }
 
 export function reducer(state: AppState, action: Action): AppState {
@@ -227,6 +250,64 @@ export function reducer(state: AppState, action: Action): AppState {
           draftNode: action.node,
         },
       };
+
+    case "PING_CACHE_LOADED": {
+      const merged: Record<string, PingResult> = { ...state.ping.results };
+      for (const [k, v] of Object.entries(action.results)) {
+        merged[normalizePingKey(k)] = v;
+      }
+      return {
+        ...state,
+        ping: {
+          ...state.ping,
+          results: merged,
+        },
+      };
+    }
+
+    case "PING_START": {
+      const key = normalizePingKey(action.target);
+      const nextErrors = { ...state.ping.errors };
+      delete nextErrors[key];
+      return {
+        ...state,
+        ping: {
+          ...state.ping,
+          busyTargets: { ...state.ping.busyTargets, [key]: true },
+          errors: nextErrors,
+        },
+      };
+    }
+
+    case "PING_SUCCESS": {
+      const key = normalizePingKey(action.target);
+      const nextBusy = { ...state.ping.busyTargets };
+      delete nextBusy[key];
+      const nextErrors = { ...state.ping.errors };
+      delete nextErrors[key];
+      return {
+        ...state,
+        ping: {
+          results: { ...state.ping.results, [key]: action.result },
+          busyTargets: nextBusy,
+          errors: nextErrors,
+        },
+      };
+    }
+
+    case "PING_ERROR": {
+      const key = normalizePingKey(action.target);
+      const nextBusy = { ...state.ping.busyTargets };
+      delete nextBusy[key];
+      return {
+        ...state,
+        ping: {
+          ...state.ping,
+          busyTargets: nextBusy,
+          errors: { ...state.ping.errors, [key]: action.error },
+        },
+      };
+    }
 
     case "REWRITE_START":
       return {

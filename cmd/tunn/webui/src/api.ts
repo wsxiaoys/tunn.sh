@@ -31,6 +31,17 @@ export interface ExitStatus {
   nodes_fetch_error?: string;
 }
 
+export interface DialSessionRecord {
+  pid: number;
+  target: string;
+  port?: string;
+  route?: string;
+  amp?: boolean;
+  rtt_ms?: number;
+  started_at: string;
+  updated_at: string;
+}
+
 export interface DeviceStatus {
   installed: boolean;
   running: boolean;
@@ -50,6 +61,7 @@ export interface DeviceStatus {
   unsupported?: boolean;
   unsupported_reason?: string;
   exit?: ExitStatus;
+  sessions?: DialSessionRecord[];
 }
 
 export interface StatusReport {
@@ -59,6 +71,7 @@ export interface StatusReport {
   unit_path?: string;
   state_dir: string;
   log_path: string;
+  notes_path?: string;
   binary: string;
   state?: string;
   room?: string;
@@ -73,6 +86,35 @@ export interface StatusReport {
   last_error?: string;
   retry_in?: string;
   device: DeviceStatus;
+}
+
+export interface PingRouteResult {
+  route: string;
+  amp?: boolean;
+  status: string;
+  detail?: string;
+  count?: number;
+  lost?: number;
+  min_ms?: number;
+  avg_ms?: number;
+  p95_ms?: number;
+  up_mbs?: number;
+  down_mbs?: number;
+  connect_ms?: number;
+  error?: string;
+}
+
+export interface PingResult {
+  target: string;
+  caller_nat?: string;
+  node_nat?: string;
+  region?: string;
+  routes: PingRouteResult[];
+  verdict: string;
+}
+
+export interface PingCacheResp {
+  results: Record<string, PingResult>;
 }
 
 export interface RewriteReq {
@@ -180,6 +222,31 @@ export async function postExit(payload: ExitUpdateReq): Promise<ExitStatus> {
     body: JSON.stringify(payload),
   });
   const body = (await res.json().catch(() => ({}))) as ExitStatus & {
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new ApiHttpError(res.status, body.error || `HTTP ${res.status}`);
+  }
+  return body;
+}
+
+export async function fetchPingCache(): Promise<Record<string, PingResult>> {
+  const res = await fetch("/v1/ping", { cache: "no-store" });
+  if (!res.ok) {
+    throw new ApiHttpError(res.status, `HTTP ${res.status}`);
+  }
+  const body = (await res.json()) as PingCacheResp;
+  return body && body.results ? body.results : {};
+}
+
+export async function postPing(target: string): Promise<PingResult> {
+  const res = await fetch("/v1/ping", {
+    method: "POST",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ target }),
+  });
+  const body = (await res.json().catch(() => ({}))) as PingResult & {
     error?: string;
   };
   if (!res.ok) {

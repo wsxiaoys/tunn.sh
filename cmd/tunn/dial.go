@@ -57,6 +57,8 @@ func runDial(args []string, stderr io.Writer) int {
 	cacheDir := env.CacheDir()
 	stateDir := env.StateDir()
 	khPath := knownhosts.Path(env.DataDir())
+	tracker := newDialSessionTracker(stateDir, target, port)
+	defer tracker.Close()
 	cfg := dial.Config{
 		Relay:  *relay,
 		Target: target,
@@ -68,7 +70,8 @@ func runDial(args []string, stderr io.Writer) int {
 			Port:   port,
 			SSH:    sshCmd,
 		}),
-		OnSync: func() { cli.SpawnSync(*relay, cacheDir, stateDir) },
+		OnSync:  func() { cli.SpawnSync(*relay, cacheDir, stateDir) },
+		OnRoute: tracker.UpdateRoute,
 		OnHostKey: func(hostKey string) {
 			if khPath == "" {
 				return
@@ -84,6 +87,7 @@ func runDial(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, dialErrorLine(err))
 		return exitErr
 	}
+	tracker.EnsureWritten()
 	if err := spliceStdio(conn, os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(stderr, dialErrorLine(err))
 		return exitErr
