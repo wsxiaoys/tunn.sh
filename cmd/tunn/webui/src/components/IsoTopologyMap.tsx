@@ -128,18 +128,73 @@ function IsoBoxZ({
   );
 }
 
+const VARIANT_COUNT = 8;
+
+interface StationStyle {
+  variant: number;
+  tint: string;
+}
+
 /**
- * Renders one of 6 rich Kitbash architectural isometric structures seeded
- * deterministically from `name`:
+ * Deterministically assigns each node a unique building silhouette (up to 8)
+ * and unique soft identity tint (up to 6) within the current room, starting
+ * from each node's name hash and linear-probing to eliminate birthday-paradox
+ * duplicates in typical rooms.
+ */
+function assignStationStyles(nodes: TopoNodeItem[]): Map<string, StationStyle> {
+  const result = new Map<string, StationStyle>();
+  const usedVariants = new Set<number>();
+  const usedTints = new Set<number>();
+
+  // Deterministic order: local node first, then online peers alphabetically, then sleeping.
+  const ordered = [...nodes].sort((a, b) => {
+    if (a.isLocal && !b.isLocal) return -1;
+    if (!a.isLocal && b.isLocal) return 1;
+    const aSleep = a.status === "sleeping";
+    const bSleep = b.status === "sleeping";
+    if (!aSleep && bSleep) return -1;
+    if (aSleep && !bSleep) return 1;
+    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  });
+
+  for (const node of ordered) {
+    const key = node.name.toLowerCase();
+    const h = hashNodeName(key);
+    let variant = h % VARIANT_COUNT;
+    if (usedVariants.size < VARIANT_COUNT) {
+      while (usedVariants.has(variant)) {
+        variant = (variant + 1) % VARIANT_COUNT;
+      }
+    }
+    usedVariants.add(variant);
+
+    let tintIdx = (h >>> 3) % NODE_TINTS.length;
+    if (usedTints.size < NODE_TINTS.length) {
+      while (usedTints.has(tintIdx)) {
+        tintIdx = (tintIdx + 1) % NODE_TINTS.length;
+      }
+    }
+    usedTints.add(tintIdx);
+
+    result.set(key, { variant, tint: NODE_TINTS[tintIdx] });
+  }
+  return result;
+}
+
+/**
+ * Renders one of 8 rich Kitbash architectural isometric structures:
  *   0: sawtooth-hall  — pitched sawtooth roof with lit skylight bays + chimney + bay door
  *   1: server-hall    — flat plant hall with twin roof cooling fans + louvered vents
  *   2: silo-tank      — isometric cylindrical tank with rib rings + front level gauge
  *   3: control-tower  — multi-floor observation tower with horizontal window bands + mast
  *   4: gantry-press   — twin-pillar portal frame + overhead crossbeam + central press head
  *   5: comms-bunker   — stepped bunker + angled parabolic dish + beacon mast
+ *   6: radar-dome     — geodesic radome sphere on octagonal base deck
+ *   7: substation     — transformer bay with vertical cooling fins + twin HV insulators
  */
 function IsoStation({
-  name,
+  variant,
+  tint,
   u,
   v,
   isSelected,
@@ -149,7 +204,8 @@ function IsoStation({
   cx,
   cy,
 }: {
-  name: string;
+  variant: number;
+  tint: string;
   u: number;
   v: number;
   isSelected: boolean;
@@ -159,9 +215,6 @@ function IsoStation({
   cx: number;
   cy: number;
 }) {
-  const h = hashNodeName(name);
-  const variant = h % 6;
-  const tint = NODE_TINTS[(h >>> 3) % NODE_TINTS.length];
   const ringRing = [
     iso(u - 0.86, v - 0.86, 0, cx, cy),
     iso(u + 0.86, v - 0.86, 0, cx, cy),
@@ -441,49 +494,115 @@ function IsoStation({
     );
   }
 
-  // 5: Comms Bunker (stepped bunker + angled parabolic radar dish + beacon mast)
-  const zMid = plinthH + 0.56;
-  const dishCenter = iso(u - 0.08, v - 0.08, zMid + 0.56, cx, cy);
-  const dishPedestal = iso(u - 0.08, v - 0.08, zMid + 0.12, cx, cy);
-  const beacon = iso(u + 0.26, v + 0.2, zMid + 0.44, cx, cy);
-  const mastB = iso(u + 0.26, v + 0.2, zMid, cx, cy);
-  const screen = [
-    iso(u - 0.28, v + 0.44, plinthH + 0.4, cx, cy),
-    iso(u + 0.14, v + 0.44, plinthH + 0.4, cx, cy),
-    iso(u + 0.14, v + 0.44, plinthH + 0.14, cx, cy),
-    iso(u - 0.28, v + 0.44, plinthH + 0.14, cx, cy),
-  ];
+  if (variant === 5) {
+    // 5: Comms Bunker (stepped bunker + angled parabolic radar dish + beacon mast)
+    const zMid = plinthH + 0.56;
+    const dishCenter = iso(u - 0.08, v - 0.08, zMid + 0.56, cx, cy);
+    const dishPedestal = iso(u - 0.08, v - 0.08, zMid + 0.12, cx, cy);
+    const beacon = iso(u + 0.26, v + 0.2, zMid + 0.44, cx, cy);
+    const mastB = iso(u + 0.26, v + 0.2, zMid, cx, cy);
+    const screen = [
+      iso(u - 0.28, v + 0.44, plinthH + 0.4, cx, cy),
+      iso(u + 0.14, v + 0.44, plinthH + 0.4, cx, cy),
+      iso(u + 0.14, v + 0.44, plinthH + 0.14, cx, cy),
+      iso(u - 0.28, v + 0.44, plinthH + 0.14, cx, cy),
+    ];
+    return (
+      <g data-station-variant="comms-bunker">
+        {plinth}
+        <IsoBoxZ u={u} v={v} hw={0.44} hd={0.44} z0={plinthH} h={0.56} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        <polygon points={pts(screen)} fill="var(--kb-surface-muted)" stroke="var(--kb-border)" strokeWidth="1" />
+        <line x1={dishPedestal.x} y1={dishPedestal.y} x2={dishCenter.x} y2={dishCenter.y} stroke="var(--kb-border)" strokeWidth="2" />
+        <ellipse
+          cx={dishCenter.x}
+          cy={dishCenter.y}
+          rx="16"
+          ry="9"
+          transform={`rotate(-26 ${dishCenter.x} ${dishCenter.y})`}
+          fill={tint}
+          stroke="var(--kb-border)"
+          strokeWidth="1.25"
+        />
+        <ellipse
+          cx={dishCenter.x + 1}
+          cy={dishCenter.y - 1}
+          rx="9"
+          ry="4.5"
+          transform={`rotate(-26 ${dishCenter.x + 1} ${dishCenter.y - 1})`}
+          fill="var(--kb-iso-top)"
+          stroke="var(--kb-border)"
+          strokeWidth="0.9"
+        />
+        <line x1={dishCenter.x} y1={dishCenter.y} x2={dishCenter.x + 7} y2={dishCenter.y - 9} stroke="var(--kb-border)" strokeWidth="1.2" />
+        <circle cx={dishCenter.x + 7} cy={dishCenter.y - 9} r="2" fill="var(--kb-ink)" />
+        <line x1={mastB.x} y1={mastB.y} x2={beacon.x} y2={beacon.y} stroke="var(--kb-border)" strokeWidth="1.4" />
+        <circle cx={beacon.x} cy={beacon.y} r="3.8" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
+      </g>
+    );
+  }
+
+  if (variant === 6) {
+    // 6: Geodesic Radome Observatory (stepped base collar + faceted dome hemisphere)
+    const collarH = 0.34;
+    const domeBase = iso(u, v, plinthH + collarH + 0.04, cx, cy);
+    const r = 24;
+    return (
+      <g data-station-variant="radar-dome">
+        {plinth}
+        <IsoBoxZ u={u} v={v} hw={0.46} hd={0.46} z0={plinthH} h={collarH} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+        {/* Dome silhouette */}
+        <path
+          d={`M ${domeBase.x - r} ${domeBase.y} A ${r} ${r} 0 0 1 ${domeBase.x + r} ${domeBase.y} A ${r} ${r * 0.45} 0 0 1 ${domeBase.x - r} ${domeBase.y} Z`}
+          fill={tint}
+          stroke="var(--kb-border)"
+          strokeWidth="1.25"
+        />
+        {/* Shaded right crescent */}
+        <path
+          d={`M ${domeBase.x + 3} ${domeBase.y - r + 1} A ${r} ${r} 0 0 1 ${domeBase.x + r} ${domeBase.y} A ${r} ${r * 0.45} 0 0 1 ${domeBase.x} ${domeBase.y + r * 0.45} Q ${domeBase.x + 10} ${domeBase.y - 6} ${domeBase.x + 3} ${domeBase.y - r + 1} Z`}
+          fill="var(--kb-iso-right)"
+          opacity="0.45"
+        />
+        {/* Geodesic latitude & meridian ribs */}
+        <path d={`M ${domeBase.x - r * 0.86} ${domeBase.y - 10} Q ${domeBase.x} ${domeBase.y - 2} ${domeBase.x + r * 0.86} ${domeBase.y - 10}`} fill="none" stroke="var(--kb-border)" strokeWidth="0.9" opacity="0.7" />
+        <path d={`M ${domeBase.x} ${domeBase.y - r} Q ${domeBase.x - 10} ${domeBase.y - 8} ${domeBase.x - 8} ${domeBase.y + 8}`} fill="none" stroke="var(--kb-border)" strokeWidth="0.9" opacity="0.7" />
+        <path d={`M ${domeBase.x} ${domeBase.y - r} Q ${domeBase.x + 10} ${domeBase.y - 8} ${domeBase.x + 8} ${domeBase.y + 8}`} fill="none" stroke="var(--kb-border)" strokeWidth="0.9" opacity="0.7" />
+        <circle cx={domeBase.x} cy={domeBase.y - r} r="4" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
+      </g>
+    );
+  }
+
+  // 7: Power Substation (transformer chassis + vertical cooling fins + twin HV insulators)
+  const bodyH = 0.68;
+  const zTop = plinthH + bodyH;
+  const ins1b = iso(u - 0.16, v - 0.12, zTop, cx, cy);
+  const ins1t = iso(u - 0.16, v - 0.12, zTop + 0.48, cx, cy);
+  const ins2b = iso(u + 0.16, v - 0.12, zTop, cx, cy);
+  const ins2t = iso(u + 0.16, v - 0.12, zTop + 0.48, cx, cy);
+  const beacon = iso(u, v + 0.16, zTop + 0.08, cx, cy);
+  const fins = [-0.24, -0.08, 0.08, 0.24].map((uOff) => {
+    const a = iso(u + uOff, v + 0.4, plinthH + 0.56, cx, cy);
+    const b = iso(u + uOff, v + 0.4, plinthH + 0.12, cx, cy);
+    return <line key={uOff} x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke="var(--kb-border)" strokeWidth="1.2" />;
+  });
   return (
-    <g data-station-variant="comms-bunker">
+    <g data-station-variant="substation">
       {plinth}
-      <IsoBoxZ u={u} v={v} hw={0.44} hd={0.44} z0={plinthH} h={0.56} topFill="var(--kb-iso-top)" leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
-      <polygon points={pts(screen)} fill="var(--kb-surface-muted)" stroke="var(--kb-border)" strokeWidth="1" />
-      {/* Dish pedestal + angled parabolic dish */}
-      <line x1={dishPedestal.x} y1={dishPedestal.y} x2={dishCenter.x} y2={dishCenter.y} stroke="var(--kb-border)" strokeWidth="2" />
-      <ellipse
-        cx={dishCenter.x}
-        cy={dishCenter.y}
-        rx="16"
-        ry="9"
-        transform={`rotate(-26 ${dishCenter.x} ${dishCenter.y})`}
-        fill={tint}
-        stroke="var(--kb-border)"
-        strokeWidth="1.25"
-      />
-      <ellipse
-        cx={dishCenter.x + 1}
-        cy={dishCenter.y - 1}
-        rx="9"
-        ry="4.5"
-        transform={`rotate(-26 ${dishCenter.x + 1} ${dishCenter.y - 1})`}
-        fill="var(--kb-iso-top)"
-        stroke="var(--kb-border)"
-        strokeWidth="0.9"
-      />
-      <line x1={dishCenter.x} y1={dishCenter.y} x2={dishCenter.x + 7} y2={dishCenter.y - 9} stroke="var(--kb-border)" strokeWidth="1.2" />
-      <circle cx={dishCenter.x + 7} cy={dishCenter.y - 9} r="2" fill="var(--kb-ink)" />
-      {/* Beacon mast */}
-      <line x1={mastB.x} y1={mastB.y} x2={beacon.x} y2={beacon.y} stroke="var(--kb-border)" strokeWidth="1.4" />
+      <IsoBoxZ u={u} v={v} hw={0.44} hd={0.4} z0={plinthH} h={bodyH} topFill={tint} leftFill="var(--kb-iso-left)" rightFill="var(--kb-iso-right)" cx={cx} cy={cy} />
+      {fins}
+      {/* Twin ceramic HV insulator stacks */}
+      {[
+        [ins1b, ins1t],
+        [ins2b, ins2t],
+      ].map(([b, t], idx) => (
+        <g key={idx}>
+          <line x1={b.x} y1={b.y} x2={t.x} y2={t.y} stroke="var(--kb-border)" strokeWidth="2.2" />
+          <line x1={t.x - 4} y1={t.y + 4} x2={t.x + 4} y2={t.y + 4} stroke="var(--kb-border)" strokeWidth="1.2" />
+          <line x1={t.x - 4} y1={t.y + 8} x2={t.x + 4} y2={t.y + 8} stroke="var(--kb-border)" strokeWidth="1.2" />
+          <circle cx={t.x} cy={t.y} r="2.2" fill="var(--kb-iso-top)" stroke="var(--kb-border)" strokeWidth="1" />
+        </g>
+      ))}
+      <line x1={ins1t.x} y1={ins1t.y} x2={ins2t.x} y2={ins2t.y} stroke="var(--kb-border)" strokeWidth="1" strokeDasharray="2 2" />
       <circle cx={beacon.x} cy={beacon.y} r="3.8" fill={dotColor} stroke="var(--kb-ink)" strokeWidth="0.9" />
     </g>
   );
@@ -762,6 +881,7 @@ export function IsoTopologyMap({
   const remotes = nodes.filter((n) => !n.isLocal);
   const activeDialTargets = new Set(sessions.map((s) => s.target.toLowerCase()));
   const remotePos = assignRemotePositions(remotes, activeDialTargets);
+  const stationStyles = assignStationStyles(nodes);
 
   const relayCoord = { u: 0.5, v: 0.5 };
   const localCoord = { u: 0.5, v: 4.5 };
@@ -1103,7 +1223,8 @@ export function IsoTopologyMap({
               }}
             >
               <IsoStation
-                name={localName}
+                variant={stationStyles.get(localName.toLowerCase())?.variant ?? 0}
+                tint={stationStyles.get(localName.toLowerCase())?.tint ?? NODE_TINTS[0]}
                 u={localCoord.u}
                 v={localCoord.v}
                 isSelected={isSelected}
@@ -1190,7 +1311,8 @@ export function IsoTopologyMap({
               }}
             >
               <IsoStation
-                name={node.name}
+                variant={stationStyles.get(node.name.toLowerCase())?.variant ?? 0}
+                tint={stationStyles.get(node.name.toLowerCase())?.tint ?? NODE_TINTS[0]}
                 u={coord.u}
                 v={coord.v}
                 isSelected={isSelected}
