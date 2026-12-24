@@ -13,40 +13,22 @@ import (
 )
 
 type runCall struct {
-	kind       string // "run", "pipeline"
-	name       string
-	args       []string
-	env        []string
-	secondName string
-	secondArgs []string
+	name string
+	args []string
+	env  []string
 }
 
 type fakeRunner struct {
-	calls      []runCall
-	runFn      func(name string, args []string, env []string) (string, string, error)
-	pipelineFn func(firstName string, firstArgs []string, secondName string, secondArgs []string) error
+	calls []runCall
+	runFn func(name string, args []string, env []string) (string, string, error)
 }
 
 func (f *fakeRunner) Run(_ context.Context, name string, args []string, env []string) (string, string, error) {
-	f.calls = append(f.calls, runCall{kind: "run", name: name, args: append([]string(nil), args...), env: append([]string(nil), env...)})
+	f.calls = append(f.calls, runCall{name: name, args: append([]string(nil), args...), env: append([]string(nil), env...)})
 	if f.runFn != nil {
 		return f.runFn(name, args, env)
 	}
 	return "", "", nil
-}
-
-func (f *fakeRunner) RunPipeline(_ context.Context, firstName string, firstArgs []string, secondName string, secondArgs []string) error {
-	f.calls = append(f.calls, runCall{
-		kind:       "pipeline",
-		name:       firstName,
-		args:       append([]string(nil), firstArgs...),
-		secondName: secondName,
-		secondArgs: append([]string(nil), secondArgs...),
-	})
-	if f.pipelineFn != nil {
-		return f.pipelineFn(firstName, firstArgs, secondName, secondArgs)
-	}
-	return nil
 }
 
 type testHarness struct {
@@ -257,8 +239,6 @@ func TestValidationErrors(t *testing.T) {
 		{"update", "my-app", "task-1", "--role", "../evil"},
 		{"update", "my-app", "task-1", "--round", "-1"},
 		{"start", "my-app", "task-1", "--role", "nonexistent"},
-		{"sync", "my-app", "task-1", "-bad-node", "box-b", "--dry-run"},
-		{"sync", "my-app", "task-1", "box-a", "box-b", "--base", "origin/master; rm -rf /", "--dry-run"},
 		{"cleanup", "--node", "bad;node"},
 	}
 
@@ -389,55 +369,6 @@ func TestStart(t *testing.T) {
 	}
 	if len(h.runner.calls) != 0 {
 		t.Fatalf("fct start must never invoke runner, got %d calls", len(h.runner.calls))
-	}
-}
-
-func TestSyncDryRunAndPipeline(t *testing.T) {
-	h := newHarness(t)
-	if _, _, err := h.run("init"); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := h.run("create", "my-app", "fix-1"); err != nil {
-		t.Fatal(err)
-	}
-
-	// Dry-run prints pipeline and does not execute.
-	out, _, err := h.run("sync", "my-app", "fix-1", "box-a", "box-b", "--base", "origin/main", "--dry-run")
-	if err != nil {
-		t.Fatalf("sync --dry-run failed: %v", err)
-	}
-	for _, want := range []string{
-		"ssh box-a.tunn",
-		"ssh box-b.tunn",
-		"bundle create -",
-		"origin/main..task/fix-1",
-		"mktemp /tmp/fct-bundle.XXXXXX",
-		"worktree add -B",
-		"checkout -B",
-		"trap",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("sync dry-run output missing %q:\n%s", want, out)
-		}
-	}
-	if len(h.runner.calls) != 0 {
-		t.Fatalf("sync --dry-run should not run pipeline")
-	}
-
-	// Live sync executes pipeline via Runner.
-	out, _, err = h.run("sync", "my-app", "fix-1", "box-a", "box-b")
-	if err != nil {
-		t.Fatalf("sync failed: %v", err)
-	}
-	if !strings.Contains(out, "synced my-app/fix-1 (task/fix-1) from box-a to box-b") {
-		t.Fatalf("unexpected sync output: %q", out)
-	}
-	if len(h.runner.calls) != 1 || h.runner.calls[0].kind != "pipeline" {
-		t.Fatalf("expected 1 pipeline call, got %+v", h.runner.calls)
-	}
-	call := h.runner.calls[0]
-	if call.name != "ssh" || call.args[0] != "box-a.tunn" || call.secondName != "ssh" || call.secondArgs[0] != "box-b.tunn" {
-		t.Fatalf("unexpected pipeline endpoints: %+v", call)
 	}
 }
 
@@ -633,20 +564,6 @@ func TestSubcommandHelpExitsZero(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "Usage of create:") {
 		t.Fatalf("expected usage text on stderr, got: %q", stderr)
-	}
-}
-
-func TestExecRunnerPipelineDownstreamError(t *testing.T) {
-	err := (ExecRunner{}).RunPipeline(
-		context.Background(),
-		"sh", []string{"-c", "while true; do printf '0123456789\\n'; done"},
-		"sh", []string{"-c", "echo downstream-boom >&2; exit 42"},
-	)
-	if err == nil {
-		t.Fatalf("expected pipeline error, got nil")
-	}
-	if !strings.Contains(err.Error(), "downstream-boom") {
-		t.Fatalf("pipeline error dropped downstream root cause: %v", err)
 	}
 }
 

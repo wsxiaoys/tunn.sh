@@ -39,11 +39,14 @@ You are the **Manager** running on the Agent Node (`Tab 0`). You coordinate spec
      - Prior handoffs: all existing files in `dirname <step_file>`
      - Target output file: `<step_file>`
      - Worktree path on target node: `~/projects/<project>.worktrees/<id>` on branch `<branch>`
-5. **Cross-node handoff (when Worker and Reviewer run on different nodes)**:
+5. **Cross-node code sync (`git bundle` over SSH)**:
+   When transferring a task branch between restricted runner nodes (e.g. `box-a` -> `box-b`) without node-to-node SSH trust or GitHub push tokens, stream an incremental `git bundle` through the Agent Node (zero disk usage on the Agent Node):
    ```sh
-   fct sync <project> <id> <from-node> <to-node>
+   ssh box-a.tunn 'git -C "$HOME"/projects/<project>.worktrees/<id> bundle create - origin/master..task/<id>' | \
+   ssh box-b.tunn 'b=$(mktemp /tmp/fct-bundle.XXXXXX) && trap '\''rm -f "$b"'\'' EXIT && cat > "$b" && git -C "$HOME"/projects/<project> fetch "$b" task/<id> && sha=$(git -C "$HOME"/projects/<project> rev-parse FETCH_HEAD) && if [ ! -d "$HOME"/projects/<project>.worktrees/<id> ]; then git -C "$HOME"/projects/<project> worktree add -B task/<id> "$HOME"/projects/<project>.worktrees/<id> "$sha"; else git -C "$HOME"/projects/<project>.worktrees/<id> checkout -B task/<id> "$sha"; fi'
    ```
-   Streams an incremental `git bundle` through the Agent Node with zero disk usage on the Agent Node and no direct node-to-node trust.
+   - Ensure the source worktree has committed its changes (or adjust the ref range if the repo's default branch is `origin/main` or the target needs a full branch bundle).
+   - If the target worktree has local dirty files, inspect or stash/reset before checking out `"$sha"`.
 6. **Review loop & escalation**:
    - When `worker` finishes, it sets `status=review`. Dispatch `reviewer` via `fct start <project> <id> --role reviewer --json`.
    - Default review loop cap is 3 rounds (`round >= 3`). If unresolved or `blocked`, append an item to `~/fct/inbox.md` for human attention.

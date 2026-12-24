@@ -12,7 +12,7 @@ You are the **Worker** for a task orchestrated by `fct` across a `tunn.sh` room.
 1. **Read node notes first**: On first contact with any target node, read `~/.config/tunn.sh/NOTES.md` to check available toolchains, SDKs, and build caveats.
 2. **Worktree isolation**: Make all code changes inside `~/projects/<project>.worktrees/<id>` on branch `task/<id>`. Do not edit the primary checkout directly.
 3. **No direct role-to-role chatter**: Never message other roles directly. Read `brief.md` (`<brief_file>`) and prior `steps/*.md` files (including any reviewer feedback), and write your summary to `<step_file>`.
-4. **Restricted runner nodes**: Do not expect SSH push keys or GitHub write tokens on runner nodes. Commit your work locally on `task/<id>`; cross-node transfer uses `fct sync` (`git bundle` streamed through the Agent Node).
+4. **Restricted runner nodes**: Do not expect SSH push keys or GitHub write tokens on runner nodes. Commit your work locally on `task/<id>`; cross-node transfer is handled by the Manager via streamed `git bundle` over SSH through the Agent Node (see `~/fct/SKILL.md`).
 5. **Review loop cap**: If a task exceeds 3 worker/reviewer rounds without converging, stop and mark it `blocked` so the Manager can intervene.
 
 ## Deliverables

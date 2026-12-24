@@ -65,8 +65,6 @@ func (a *App) run(ctx context.Context, args []string) error {
 		err = a.cmdRoles(rest)
 	case "start":
 		err = a.cmdStart(rest)
-	case "sync":
-		err = a.cmdSync(ctx, rest)
 	case "check":
 		err = a.cmdCheck(rest)
 	case "cleanup":
@@ -91,7 +89,6 @@ Usage:
   fct show <project> <id>
   fct roles
   fct start <project> <id> --role <role> [--tab <tab>] [--json]
-  fct sync <project> <id> <from-node> <to-node> [--base origin/master] [--dry-run]
   fct check [--stale 30m] [--json]
   fct cleanup [--node <node>] [--apply] [--prune-missing]
 
