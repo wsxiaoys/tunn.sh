@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,7 +15,6 @@ type App struct {
 	stderr io.Writer
 	getenv func(string) string
 	now    func() time.Time
-	runner Runner
 }
 
 func defaultApp() *App {
@@ -25,19 +23,18 @@ func defaultApp() *App {
 		stderr: os.Stderr,
 		getenv: os.Getenv,
 		now:    time.Now,
-		runner: ExecRunner{},
 	}
 }
 
 func main() {
 	app := defaultApp()
-	if err := app.run(context.Background(), os.Args[1:]); err != nil {
+	if err := app.run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "fct: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func (a *App) run(ctx context.Context, args []string) error {
+func (a *App) run(args []string) error {
 	if len(args) == 0 {
 		a.printUsage(a.stdout)
 		return nil
@@ -55,20 +52,16 @@ func (a *App) run(ctx context.Context, args []string) error {
 		err = a.cmdInit(rest)
 	case "create":
 		err = a.cmdCreate(rest)
+	case "start":
+		err = a.cmdStart(rest)
 	case "update":
 		err = a.cmdUpdate(rest)
 	case "list":
 		err = a.cmdList(rest)
 	case "show":
 		err = a.cmdShow(rest)
-	case "roles":
-		err = a.cmdRoles(rest)
-	case "start":
-		err = a.cmdStart(rest)
 	case "check":
 		err = a.cmdCheck(rest)
-	case "cleanup":
-		err = a.cmdCleanup(ctx, rest)
 	default:
 		return fmt.Errorf("unknown subcommand %q (run 'fct help' for usage)", cmd)
 	}
@@ -79,21 +72,19 @@ func (a *App) run(ctx context.Context, args []string) error {
 }
 
 func (a *App) printUsage(w io.Writer) {
-	fmt.Fprint(w, `fct - lightweight multi-agent task orchestration over a tunn.sh room
+	fmt.Fprint(w, `fct - lightweight multi-agent task state CLI over a tunn.sh room
 
 Usage:
   fct init [--force]
   fct create <project> <id> [--title "..."] [--branch "..."]
+  fct start <project> <id> --role <role> [--tab <tab>] [--json]
   fct update <project> <id> [--status S] [--role R] [--tab T] [--round N] [--title "..."]
   fct list [--project P] [--active] [--json]
   fct show <project> <id>
-  fct roles
-  fct start <project> <id> --role <role> [--tab <tab>] [--json]
   fct check [--stale 30m] [--json]
-  fct cleanup [--node <node>] [--apply] [--prune-missing]
 
 Environment:
-  FCT_HOME      Task orchestration root (default: ~/fct)
+  FCT_HOME  Task orchestration root (default: ~/fct)
 `)
 }
 

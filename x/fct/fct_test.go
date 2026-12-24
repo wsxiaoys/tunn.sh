@@ -2,9 +2,7 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,31 +10,11 @@ import (
 	"time"
 )
 
-type runCall struct {
-	name string
-	args []string
-	env  []string
-}
-
-type fakeRunner struct {
-	calls []runCall
-	runFn func(name string, args []string, env []string) (string, string, error)
-}
-
-func (f *fakeRunner) Run(_ context.Context, name string, args []string, env []string) (string, string, error) {
-	f.calls = append(f.calls, runCall{name: name, args: append([]string(nil), args...), env: append([]string(nil), env...)})
-	if f.runFn != nil {
-		return f.runFn(name, args, env)
-	}
-	return "", "", nil
-}
-
 type testHarness struct {
-	t      *testing.T
-	home   string
-	env    map[string]string
-	now    time.Time
-	runner *fakeRunner
+	t    *testing.T
+	home string
+	env  map[string]string
+	now  time.Time
 }
 
 func newHarness(t *testing.T) *testHarness {
@@ -50,8 +28,7 @@ func newHarness(t *testing.T) *testHarness {
 			"HOME":     dir,
 			"FCT_HOME": fctHome,
 		},
-		now:    time.Date(2026, 12, 25, 1, 4, 0, 0, time.UTC),
-		runner: &fakeRunner{},
+		now: time.Date(2026, 12, 25, 1, 4, 0, 0, time.UTC),
 	}
 }
 
@@ -63,9 +40,8 @@ func (h *testHarness) run(args ...string) (string, string, error) {
 		stderr: &errBuf,
 		getenv: func(k string) string { return h.env[k] },
 		now:    func() time.Time { return h.now },
-		runner: h.runner,
 	}
-	err := app.run(context.Background(), args)
+	err := app.run(args)
 	return out.String(), errBuf.String(), err
 }
 
@@ -76,12 +52,12 @@ func TestInitAndForce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("init failed: %v", err)
 	}
-	if !strings.Contains(out, "7 created, 0 overwritten, 0 skipped") {
+	if !strings.Contains(out, "4 created, 0 overwritten, 0 skipped") {
 		t.Fatalf("unexpected init output: %q", out)
 	}
 
 	// Verify expected directories exist.
-	for _, rel := range []string{"roles", "crons", "tasks", "projects"} {
+	for _, rel := range []string{"crons", "tasks", "projects"} {
 		info, err := os.Stat(filepath.Join(h.home, rel))
 		if err != nil || !info.IsDir() {
 			t.Errorf("missing dir %s: %v", rel, err)
@@ -92,9 +68,6 @@ func TestInitAndForce(t *testing.T) {
 	for _, rel := range []string{
 		"SKILL.md",
 		"inbox.md",
-		"roles/oracle.md",
-		"roles/worker.md",
-		"roles/reviewer.md",
 		"crons/poll-tasks.md",
 		"crons/cleanup.md",
 	} {
@@ -112,7 +85,7 @@ func TestInitAndForce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second init failed: %v", err)
 	}
-	if !strings.Contains(out, "0 created, 0 overwritten, 7 skipped") {
+	if !strings.Contains(out, "0 created, 0 overwritten, 4 skipped") {
 		t.Fatalf("unexpected second init output: %q", out)
 	}
 	got, _ := os.ReadFile(inboxPath)
@@ -125,7 +98,7 @@ func TestInitAndForce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("init --force failed: %v", err)
 	}
-	if !strings.Contains(out, "0 created, 7 overwritten, 0 skipped") {
+	if !strings.Contains(out, "0 created, 4 overwritten, 0 skipped") {
 		t.Fatalf("unexpected init --force output: %q", out)
 	}
 	got, _ = os.ReadFile(inboxPath)
@@ -245,36 +218,13 @@ func TestValidationErrors(t *testing.T) {
 		{"update", "my-app", "task-1", "--status", "bogus"},
 		{"update", "my-app", "task-1", "--role", "../evil"},
 		{"update", "my-app", "task-1", "--round", "-1"},
-		{"start", "my-app", "task-1", "--role", "nonexistent"},
-		{"cleanup", "--node", "bad;node"},
+		{"start", "my-app", "task-1", "--role", "../evil"},
+		{"start", "my-app", "task-1", "--role", "-bad"},
 	}
 
 	for _, args := range badCases {
 		if _, _, err := h.run(args...); err == nil {
 			t.Errorf("expected error for args %v, got nil", args)
-		}
-	}
-}
-
-func TestRolesDiscovery(t *testing.T) {
-	h := newHarness(t)
-	if _, _, err := h.run("init"); err != nil {
-		t.Fatal(err)
-	}
-
-	// Horizontally add a custom role.
-	customRole := "---\ndescription: Automated QA verifier\nmode: read-only\n---\n\n# QA\n"
-	if err := os.WriteFile(filepath.Join(h.home, "roles", "qa.md"), []byte(customRole), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	out, _, err := h.run("roles")
-	if err != nil {
-		t.Fatalf("roles failed: %v", err)
-	}
-	for _, want := range []string{"oracle", "worker", "reviewer", "qa", "Automated QA verifier", "read-only", "read-write"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("roles output missing %q:\n%s", want, out)
 		}
 	}
 }
@@ -291,7 +241,7 @@ func TestStart(t *testing.T) {
 	stepsDir := filepath.Join(h.home, "tasks", "my-app", "task-1", "steps")
 	projectsDir := filepath.Join(h.home, "projects")
 
-	// Start oracle (key=value output): status=running, round stays 0, zero subprocesses.
+	// Start oracle (key=value output): status=running, round stays 0.
 	out, _, err := h.run("start", "my-app", "task-1", "--role", "oracle")
 	if err != nil {
 		t.Fatalf("start oracle failed: %v", err)
@@ -303,7 +253,6 @@ func TestStart(t *testing.T) {
 		"role=oracle",
 		"tab=my-app-task-1-oracle",
 		"round=0",
-		"role_file=" + filepath.Join(h.home, "roles", "oracle.md"),
 		"brief_file=" + filepath.Join(h.home, "tasks", "my-app", "task-1", "brief.md"),
 		"step_file=" + filepath.Join(stepsDir, "01-oracle.md"),
 		"projects_dir=" + projectsDir,
@@ -312,8 +261,8 @@ func TestStart(t *testing.T) {
 			t.Errorf("start oracle output missing %q:\n%s", want, out)
 		}
 	}
-	if len(h.runner.calls) != 0 {
-		t.Fatalf("fct start must not execute subprocesses, got %d calls", len(h.runner.calls))
+	if strings.Contains(out, "role_file=") {
+		t.Errorf("start output should not contain role_file:\n%s", out)
 	}
 	st, err := readState(filepath.Join(h.home, "tasks", "my-app", "task-1", "state.json"))
 	if err != nil {
@@ -364,8 +313,23 @@ func TestStart(t *testing.T) {
 		t.Fatalf("unexpected state after reviewer start: %+v", st)
 	}
 
-	// Simulate 03-reviewer.md, then start second worker: round increments to 2.
+	// Simulate 03-reviewer.md, then start an arbitrary custom role (--role qa) without any role file.
 	if err := os.WriteFile(filepath.Join(stepsDir, "03-reviewer.md"), []byte("changes requested\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err = h.run("start", "my-app", "task-1", "--role", "qa", "--json")
+	if err != nil {
+		t.Fatalf("start custom role qa failed: %v", err)
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("unmarshal qa start json: %v", err)
+	}
+	if res.Role != "qa" || res.Tab != "my-app-task-1-qa" || res.StepFile != filepath.Join(stepsDir, "04-qa.md") || res.Round != 1 {
+		t.Fatalf("unexpected custom role qa json: %+v", res)
+	}
+
+	// Start second worker: round increments to 2.
+	if err := os.WriteFile(filepath.Join(stepsDir, "04-qa.md"), []byte("qa report\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := h.run("start", "my-app", "task-1", "--role", "worker"); err != nil {
@@ -374,9 +338,6 @@ func TestStart(t *testing.T) {
 	st, _ = readState(filepath.Join(h.home, "tasks", "my-app", "task-1", "state.json"))
 	if st.Status != StatusRunning || st.Role != "worker" || st.Round != 2 {
 		t.Fatalf("unexpected state after second worker start: %+v", st)
-	}
-	if len(h.runner.calls) != 0 {
-		t.Fatalf("fct start must never invoke runner, got %d calls", len(h.runner.calls))
 	}
 }
 
@@ -448,122 +409,6 @@ func TestCheckQuietAndActionable(t *testing.T) {
 	}
 }
 
-func TestCleanupDryRunAndApply(t *testing.T) {
-	h := newHarness(t)
-	if _, _, err := h.run("init"); err != nil {
-		t.Fatal(err)
-	}
-
-	// Active task (must be kept), done task (remove), abandoned task (remove).
-	// "orphan-task" is not in FCT_HOME (missing -> remove).
-	for _, tc := range []struct {
-		id     string
-		status string
-	}{
-		{"active-task", StatusRunning},
-		{"done-task", StatusDone},
-		{"abandoned-task", StatusAbandoned},
-	} {
-		if _, _, err := h.run("create", "my-app", tc.id); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := h.run("update", "my-app", tc.id, "--status", tc.status); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	var listCmds []string
-	var removedCmds []string
-	h.runner.runFn = func(name string, args []string, _ []string) (string, string, error) {
-		if name != "ssh" {
-			return "", "", errors.New("unexpected binary: " + name)
-		}
-		if len(args) >= 2 && args[0] == "tunn.sh" && args[1] == "info" {
-			return `{"room":"test-room","self":"agent","nodes":[{"name":"box-a","status":"online"},{"name":"box-b","status":"offline"},{"name":"box-c","status":"online"}]}`, "", nil
-		}
-		if len(args) == 2 && args[0] == "box-a.tunn" {
-			if strings.Contains(args[1], "for d in") {
-				listCmds = append(listCmds, args[1])
-				return strings.Join([]string{
-					"/home/dev/fct/projects/my-app.worktrees/active-task",
-					"/home/dev/fct/projects/my-app.worktrees/done-task",
-					"/home/dev/fct/projects/my-app.worktrees/abandoned-task",
-					"/home/dev/fct/projects/my-app.worktrees/orphan-task",
-				}, "\n") + "\n", "", nil
-			}
-			removedCmds = append(removedCmds, args[1])
-			return "", "", nil
-		}
-		if len(args) == 2 && args[0] == "box-c.tunn" && strings.Contains(args[1], "for d in") {
-			listCmds = append(listCmds, args[1])
-			return "", "", nil
-		}
-		return "", "", errors.New("unexpected ssh call: " + strings.Join(args, " "))
-	}
-
-	// Dry-run by default: lists done/abandoned only (skips active and missing without --prune-missing).
-	out, _, err := h.run("cleanup")
-	if err != nil {
-		t.Fatalf("cleanup dry-run failed: %v", err)
-	}
-	if len(listCmds) != 2 {
-		t.Fatalf("expected 2 list commands (box-a and empty box-c), got %d", len(listCmds))
-	}
-	if !strings.HasPrefix(listCmds[0], "sh -c ") || !strings.Contains(listCmds[0], `if [ -d "$d" ]`) || !strings.Contains(listCmds[0], `"$HOME"/fct/projects/*.worktrees/*`) {
-		t.Fatalf("listCmd must use POSIX sh -c with $HOME/fct/projects and if [ -d \"$d\" ]: %q", listCmds[0])
-	}
-	if len(removedCmds) != 0 {
-		t.Fatalf("dry-run should not remove anything, got: %v", removedCmds)
-	}
-	if strings.Contains(out, "active-task") {
-		t.Fatalf("cleanup must not touch active-task:\n%s", out)
-	}
-	if strings.Contains(out, "orphan-task") {
-		t.Fatalf("cleanup must not touch orphan-task without --prune-missing:\n%s", out)
-	}
-	for _, want := range []string{
-		"[dry-run] box-a: remove my-app/done-task (done)",
-		"[dry-run] box-a: remove my-app/abandoned-task (abandoned)",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("cleanup dry-run missing %q:\n%s", want, out)
-		}
-	}
-
-	// With --apply (no --prune-missing): removes done and abandoned, keeps orphan-task.
-	out, _, err = h.run("cleanup", "--apply")
-	if err != nil {
-		t.Fatalf("cleanup --apply failed: %v", err)
-	}
-	if len(removedCmds) != 2 {
-		t.Fatalf("expected 2 removal commands, got %d: %v", len(removedCmds), removedCmds)
-	}
-	if !strings.Contains(removedCmds[0], "worktree prune") || !strings.Contains(removedCmds[0], "fct/projects/my-app") {
-		t.Fatalf("expected fct/projects and worktree prune in rm command: %q", removedCmds[0])
-	}
-	for _, want := range []string{
-		"[removed] box-a: my-app/done-task (done)",
-		"[removed] box-a: my-app/abandoned-task (abandoned)",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("cleanup --apply missing %q:\n%s", want, out)
-		}
-	}
-
-	// With --apply --prune-missing: also removes orphan-task (missing).
-	removedCmds = nil
-	out, _, err = h.run("cleanup", "--apply", "--prune-missing")
-	if err != nil {
-		t.Fatalf("cleanup --apply --prune-missing failed: %v", err)
-	}
-	if len(removedCmds) != 3 {
-		t.Fatalf("expected 3 removal commands with --prune-missing, got %d: %v", len(removedCmds), removedCmds)
-	}
-	if !strings.Contains(out, "[removed] box-a: my-app/orphan-task (missing)") {
-		t.Fatalf("cleanup --apply --prune-missing missing orphan-task:\n%s", out)
-	}
-}
-
 func TestSubcommandHelpExitsZero(t *testing.T) {
 	h := newHarness(t)
 	_, stderr, err := h.run("create", "--help")
@@ -572,21 +417,5 @@ func TestSubcommandHelpExitsZero(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "Usage of create:") {
 		t.Fatalf("expected usage text on stderr, got: %q", stderr)
-	}
-}
-
-func TestParseOnlineNodesPlainText(t *testing.T) {
-	plain := `room test-room · you are agent (2/3 online)
-
-box-a   linux/amd64   ssh box-a.tunn
-box-b   offline
-box-c   darwin/arm64  ssh box-c.tunn
-`
-	nodes, err := parseOnlineNodes(plain)
-	if err != nil {
-		t.Fatalf("parseOnlineNodes failed: %v", err)
-	}
-	if len(nodes) != 2 || nodes[0] != "box-a" || nodes[1] != "box-c" {
-		t.Fatalf("unexpected online nodes: %v", nodes)
 	}
 }

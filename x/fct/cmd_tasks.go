@@ -297,35 +297,3 @@ func (a *App) cmdShow(args []string) error {
 	}
 	return nil
 }
-
-func (a *App) cmdRoles(args []string) error {
-	fs := flag.NewFlagSet("roles", flag.ContinueOnError)
-	fs.SetOutput(a.stderr)
-	pos, err := parseFlagsInterleaved(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) != 0 {
-		return fmt.Errorf("roles takes no positional arguments")
-	}
-
-	cfg, err := loadConfig(a.getenv)
-	if err != nil {
-		return err
-	}
-	roles, err := discoverRoles(cfg)
-	if err != nil {
-		return err
-	}
-
-	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ROLE\tMODE\tDESCRIPTION")
-	for _, r := range roles {
-		mode := r.Mode
-		if mode == "" {
-			mode = "-"
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", r.Name, mode, r.Description)
-	}
-	return tw.Flush()
-}

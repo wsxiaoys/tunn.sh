@@ -30,14 +30,6 @@ func loadConfig(getenv func(string) string) (Config, error) {
 	}, nil
 }
 
-func (c Config) rolesDir() string {
-	return filepath.Join(c.Home, "roles")
-}
-
-func (c Config) roleFile(role string) string {
-	return filepath.Join(c.rolesDir(), role+".md")
-}
-
 func (c Config) cronsDir() string {
 	return filepath.Join(c.Home, "crons")
 }
@@ -117,9 +109,4 @@ func validateRef(kind, ref string) error {
 		}
 	}
 	return nil
-}
-
-// shellQuote wraps s in POSIX single quotes, escaping embedded single quotes.
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
