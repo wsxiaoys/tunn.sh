@@ -853,3 +853,71 @@ func TestUnifiedDaemonRoleTogglePersistsPrefsAndIdleExit(t *testing.T) {
 		t.Fatalf("prefs.Device.Enabled = true after /v1/device/stop, want false")
 	}
 }
+
+// GET /v1/status is byte-equal to `tunn status --json` when the unified daemon
+// is running (via daemon.sock), and `tunn status --json` returns the same
+// struct with device.running=false when the daemon is not running.
+func TestStatusJSONByteEqualToLocalAPI(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	p := prefs.Default()
+	p.Node.Enabled = false
+	p.Device.Enabled = true
+	if err := prefs.Save(env.DataDir(), p); err != nil {
+		t.Fatal(err)
+	}
+
+	addr, _, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+
+	// Live: GET /v1/status vs `tunn status --json` must be byte-equal.
+	resp, err := http.Get("http://" + addr + "/v1/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiBytes, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errb bytes.Buffer
+	_ = statusCmd([]string{"--json"}, &out, &errb)
+	if !bytes.Equal(apiBytes, out.Bytes()) {
+		t.Fatalf("tunn status --json != GET /v1/status:\napi: %s\ncli: %s", apiBytes, out.Bytes())
+	}
+
+	// Human output reports running device + log path.
+	out.Reset()
+	_ = statusCmd(nil, &out, &errb)
+	for _, want := range []string{"device:  running (" + addr + ")", "daemon.log"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("human status missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// Stop daemon and verify offline fallback reports device.running=false.
+	cancel()
+	<-done
+
+	out.Reset()
+	errb.Reset()
+	if code := statusCmd([]string{"--json"}, &out, &errb); code != exitErr {
+		t.Fatalf("offline status --json exit = %d, want %d", code, exitErr)
+	}
+	var rep statusReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("offline status --json invalid: %v\n%s", err, out.String())
+	}
+	if rep.Device.Running {
+		t.Errorf("offline status device.running = true, want false")
+	}
+	if !strings.HasSuffix(rep.Device.LogPath, "daemon.log") {
+		t.Errorf("offline status device.log_path = %q, want suffix daemon.log", rep.Device.LogPath)
+	}
+}

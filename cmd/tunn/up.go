@@ -270,7 +270,7 @@ func runDown(args []string, stderr io.Writer) int {
 	}
 
 	if daemonLive {
-		_ = dc.shutdown(context.Background())
+		dc.shutdownAndWait(context.Background())
 	}
 
 	actions, err := node.Disconnect(statusConfig())

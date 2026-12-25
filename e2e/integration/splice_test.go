@@ -81,7 +81,7 @@ type spliceHarness struct {
 // an admin and node gpu, and connects gpu to B.
 func newSpliceHarness(t *testing.T) *spliceHarness {
 	t.Helper()
-	h := &spliceHarness{t: t, dir: t.TempDir(), mr: miniredis.RunT(t)}
+	h := &spliceHarness{t: t, dir: shortTempDir(t, 32), mr: miniredis.RunT(t)}
 	redisURL := "redis://" + h.mr.Addr()
 	for i := range h.ssh {
 		h.ssh[i] = freePort(t)

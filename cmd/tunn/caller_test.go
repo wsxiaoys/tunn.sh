@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -14,12 +15,28 @@ import (
 	"tunn.sh/internal/sshconfig"
 )
 
+// shortStateDir returns candidate when its daemon.sock path fits comfortably
+// under macOS's 104-byte sun_path limit (or on Windows), otherwise minting a
+// short unique directory under /tmp that is removed on test cleanup.
+func shortStateDir(t *testing.T, candidate string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" || len(filepath.Join(candidate, "daemon.sock")) < 100 {
+		return candidate
+	}
+	dir, err := os.MkdirTemp("/tmp", "tunn-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 // statusEnv points every dir at a fresh temporary tree so tests see a clean
 // home, state, cache, and data layout.
 func statusEnv(t *testing.T) (home, state string) {
 	t.Helper()
 	home = t.TempDir()
-	state = filepath.Join(home, "state")
+	state = shortStateDir(t, filepath.Join(home, "state"))
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("TUNN_STATE", state)
