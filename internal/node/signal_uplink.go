@@ -24,12 +24,25 @@ var ErrSignalStreamUnavailable = errors.New("node: signal stream unavailable")
 // SignalMux) may pass one instance into Config.SignalOpener across reconnects
 // and node restarts.
 type SignalOpener struct {
-	mu   sync.RWMutex
-	sess *yamux.Session
+	mu       sync.RWMutex
+	sess     *yamux.Session
+	onChange func(available bool)
 }
 
 // NewSignalOpener returns a ready-to-use SignalOpener.
 func NewSignalOpener() *SignalOpener { return &SignalOpener{} }
+
+// SetOnChange registers an optional callback invoked whenever the opener's
+// availability changes (a relay session with SignalStream attaches or detaches).
+// The callback is invoked outside the internal mutex.
+func (o *SignalOpener) SetOnChange(fn func(available bool)) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.onChange = fn
+	o.mu.Unlock()
+}
 
 // Available reports whether a live relay session with SignalStream support is
 // currently attached.
@@ -90,8 +103,14 @@ func (o *SignalOpener) set(sess *yamux.Session) {
 		return
 	}
 	o.mu.Lock()
+	prevAvail := o.sess != nil && !o.sess.IsClosed()
 	o.sess = sess
+	avail := o.sess != nil && !o.sess.IsClosed()
+	fn := o.onChange
 	o.mu.Unlock()
+	if fn != nil && avail != prevAvail {
+		fn(avail)
+	}
 }
 
 func (o *SignalOpener) clear(sess *yamux.Session) {
@@ -99,10 +118,16 @@ func (o *SignalOpener) clear(sess *yamux.Session) {
 		return
 	}
 	o.mu.Lock()
+	prevAvail := o.sess != nil && !o.sess.IsClosed()
 	if o.sess == sess {
 		o.sess = nil
 	}
+	avail := o.sess != nil && !o.sess.IsClosed()
+	fn := o.onChange
 	o.mu.Unlock()
+	if fn != nil && avail != prevAvail {
+		fn(avail)
+	}
 }
 
 func openYamuxStream(ctx context.Context, sess *yamux.Session) (*yamux.Stream, error) {

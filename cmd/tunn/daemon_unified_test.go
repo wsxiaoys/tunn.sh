@@ -1,0 +1,572 @@
+//go:build unix
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"tunn.sh/internal/device/cli"
+	"tunn.sh/internal/env"
+	"tunn.sh/internal/node"
+	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/sysproxy"
+	"tunn.sh/internal/usersvc"
+)
+
+// startTestUnifiedDaemon launches runUnifiedDaemon in-process on ephemeral
+// loopback ports with stubbed runNode / signal / PAC seams.
+func startTestUnifiedDaemon(
+	t *testing.T,
+	supCfg daemonSupervisorConfig,
+	nodeFn func(context.Context, node.Config) error,
+) (panelAddr, sockPath string, cancel context.CancelFunc, done <-chan int) {
+	t.Helper()
+	saveUpSeams(t)
+	origRunNode := runNode
+	t.Cleanup(func() { runNode = origRunNode })
+
+	if nodeFn != nil {
+		runNode = nodeFn
+	} else {
+		runNode = func(ctx context.Context, cfg node.Config) error {
+			fmt.Fprintln(cfg.Log, "stub node started")
+			<-ctx.Done()
+			return nil
+		}
+	}
+	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
+	upFetchExitNodes = func(context.Context, string) ([]exitNodeInfo, error) { return nil, nil }
+	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
+		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
+	}
+	upRestorePAC = func(string) ([]string, []string, error) {
+		return []string{"Wi-Fi"}, nil, nil
+	}
+	upLoadPACState = func(string) (sysproxy.State, bool, error) {
+		return sysproxy.State{}, false, nil
+	}
+	if upRunSignal == nil {
+		upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+
+	type readyInfo struct {
+		panel string
+		sock  string
+	}
+	readyCh := make(chan readyInfo, 1)
+	supCfg.OnReady = func(p, s string) {
+		readyCh <- readyInfo{panel: p, sock: s}
+	}
+
+	ctx, cancelFn := context.WithCancel(context.Background())
+	doneCh := make(chan int, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		doneCh <- runUnifiedDaemon(ctx, supCfg, &strings.Builder{})
+	}()
+
+	var ri readyInfo
+	select {
+	case ri = <-readyCh:
+	case <-time.After(5 * time.Second):
+		cancelFn()
+		t.Fatal("unified daemon did not become ready")
+	}
+	t.Cleanup(func() {
+		cancelFn()
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	return ri.panel, ri.sock, cancelFn, doneCh
+}
+
+// TestUnifiedDaemonSubsystemHotLifecycle verifies Node-only, Both, hot-reload
+// of Node without disturbing Device, and hot start/stop of Device without
+// disturbing Node.
+func TestUnifiedDaemonSubsystemHotLifecycle(t *testing.T) {
+	statusEnv(t)
+
+	// Start with Node enabled, Device disabled.
+	p := prefs.Default()
+	p.Node.Enabled = true
+	p.Node.Shell = "zsh"
+	p.Device.Enabled = false
+	if err := prefs.Save(env.DataDir(), p); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var nodeShells []string
+	var nodeStarts atomic.Int32
+	nodeStartedCh := make(chan string, 4)
+
+	saveUpSeams(t)
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	panelAddr, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{
+		PanelPortOverride: 0,
+	}, func(ctx context.Context, cfg node.Config) error {
+		nodeStarts.Add(1)
+		mu.Lock()
+		nodeShells = append(nodeShells, cfg.Shell)
+		mu.Unlock()
+		fmt.Fprintf(cfg.Log, "node running shell=%s\n", cfg.Shell)
+		nodeStartedCh <- cfg.Shell
+		<-ctx.Done()
+		return nil
+	})
+
+	select {
+	case sh := <-nodeStartedCh:
+		if sh != "zsh" {
+			t.Fatalf("initial node shell = %q, want zsh", sh)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("node never started")
+	}
+
+	dc := newDaemonClient(sockPath)
+
+	// 1. Node-only: GET /v1/status shows node_enabled=true, device_enabled=false.
+	raw, ok := dc.fetchStatus()
+	if !ok {
+		t.Fatal("daemon.sock GET /v1/status failed")
+	}
+	var rep statusReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Running || !rep.NodeEnabled || rep.DeviceEnabled || rep.Device.Running {
+		t.Fatalf("Node-only status = (Running=%v NodeEnabled=%v DeviceEnabled=%v Device.Running=%v), want true/true/false/false",
+			rep.Running, rep.NodeEnabled, rep.DeviceEnabled, rep.Device.Running)
+	}
+
+	// Device endpoints return 409 Conflict when Device is stopped.
+	resp, err := http.Post("http://"+panelAddr+"/v1/web", "application/json", strings.NewReader(`{"enabled":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /v1/web while device stopped = %d, want 409", resp.StatusCode)
+	}
+
+	// 2. Hot-start Device without disturbing Node.
+	startResp, err := dc.deviceStart(context.Background())
+	if err != nil {
+		t.Fatalf("POST /v1/device/start: %v", err)
+	}
+	if !startResp.Running || startResp.ExitListen == "" {
+		t.Fatalf("deviceStart resp = %+v, want running with exit_listen", startResp)
+	}
+	if nodeStarts.Load() != 1 {
+		t.Fatalf("nodeStarts = %d after deviceStart, want 1 (node must not restart)", nodeStarts.Load())
+	}
+
+	// 3. Hot-reload Node with updated prefs.json without disturbing Device.
+	p.Node.Shell = "tmux"
+	if err := prefs.Save(env.DataDir(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := dc.nodeReload(context.Background()); err != nil {
+		t.Fatalf("POST /v1/node/reload: %v", err)
+	}
+	select {
+	case sh := <-nodeStartedCh:
+		if sh != "tmux" {
+			t.Fatalf("reloaded node shell = %q, want tmux", sh)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reloaded node did not start")
+	}
+
+	// Device must still be running on the exact same exit listener!
+	raw, ok = dc.fetchStatus()
+	if !ok {
+		t.Fatal("fetchStatus after node reload failed")
+	}
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Device.Running || rep.Device.Exit == nil || rep.Device.Exit.Listen != startResp.ExitListen {
+		t.Fatalf("device disturbed by node reload: %+v (want exit listen %s)", rep.Device, startResp.ExitListen)
+	}
+
+	// 4. Hot-stop Node while Device stays running.
+	if err := dc.nodeStop(context.Background()); err != nil {
+		t.Fatalf("POST /v1/node/stop: %v", err)
+	}
+	raw, _ = dc.fetchStatus()
+	_ = json.Unmarshal(raw, &rep)
+	if rep.Running || rep.NodeEnabled {
+		t.Fatalf("node still running after nodeStop: Running=%v NodeEnabled=%v", rep.Running, rep.NodeEnabled)
+	}
+	if !rep.Device.Running || !rep.DeviceEnabled {
+		t.Fatalf("device stopped after nodeStop: Running=%v DeviceEnabled=%v", rep.Device.Running, rep.DeviceEnabled)
+	}
+
+	// 5. Hot-stop Device restores PAC.
+	stopResp, err := dc.deviceStop(context.Background())
+	if err != nil {
+		t.Fatalf("POST /v1/device/stop: %v", err)
+	}
+	if stopResp.Running || len(stopResp.Restored) != 1 || stopResp.Restored[0] != "Wi-Fi" {
+		t.Fatalf("deviceStop resp = %+v, want Running=false Restored=[Wi-Fi]", stopResp)
+	}
+}
+
+// TestUnifiedDaemonSocketPermsNoPanelAndTCPShutdown403 verifies:
+//   - daemon.sock is mode 0600
+//   - POST /v1/daemon/shutdown is rejected with 403 over TCP 22879
+//   - POST /v1/daemon/shutdown succeeds over daemon.sock
+//   - --no-panel disables TCP while keeping daemon.sock and `tunn status --json` working
+func TestUnifiedDaemonSocketPermsNoPanelAndTCPShutdown403(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	panelAddr, sockPath, _, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+
+	fi, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatalf("stat daemon.sock: %v", err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Errorf("daemon.sock perm = %o, want 0600", perm)
+	}
+
+	// TCP POST /v1/daemon/shutdown must return 403 Forbidden.
+	resp, err := http.Post("http://"+panelAddr+"/v1/daemon/shutdown", "application/json", nil)
+	if err != nil {
+		t.Fatalf("TCP POST /v1/daemon/shutdown: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("TCP /v1/daemon/shutdown status = %d, want 403", resp.StatusCode)
+	}
+
+	// Unix socket POST /v1/daemon/shutdown must succeed and terminate the daemon.
+	dc := newDaemonClient(sockPath)
+	if err := dc.shutdown(context.Background()); err != nil {
+		t.Fatalf("Unix /v1/daemon/shutdown: %v", err)
+	}
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("daemon exit code = %d, want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not exit after Unix shutdown")
+	}
+
+	// Now start with --no-panel: panelAddr is empty, but `tunn status --json`
+	// works over daemon.sock.
+	panelAddr2, sockPath2, cancel2, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{NoPanel: true}, nil)
+	defer cancel2()
+	if panelAddr2 != "" {
+		t.Fatalf("NoPanel bound TCP panelAddr = %q, want empty", panelAddr2)
+	}
+	if sockPath2 == "" {
+		t.Fatal("NoPanel did not bind daemon.sock")
+	}
+	var out, errb bytes.Buffer
+	if code := statusCmd([]string{"--json"}, &out, &errb); code != 0 {
+		t.Fatalf("status --json under --no-panel exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	var rep statusReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal status --json: %v", err)
+	}
+	if !rep.Running || rep.PanelPort != 0 {
+		t.Fatalf("NoPanel status = (Running=%v PanelPort=%d), want true, 0", rep.Running, rep.PanelPort)
+	}
+}
+
+// TestUnifiedDaemonDisconnectAndDownKeepServiceAlive verifies that
+// `tunn disconnect` keeps the daemon alive while Device is enabled, `tunn down`
+// keeps the daemon alive while Node is enabled, and disabling both shuts the
+// daemon down cleanly.
+func TestUnifiedDaemonDisconnectAndDownKeepServiceAlive(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	p := prefs.Default()
+	p.Node.Enabled = true
+	p.Device.Enabled = true
+	if err := prefs.Save(env.DataDir(), p); err != nil {
+		t.Fatal(err)
+	}
+
+	_, sockPath, _, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+	dc := newDaemonClient(sockPath)
+
+	// 1. `tunn disconnect` stops Node but keeps daemon alive for Device.
+	var errb strings.Builder
+	if code := disconnectCmd(nil, &errb); code != 0 {
+		t.Fatalf("disconnect exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	if !strings.Contains(errb.String(), "kept running for device") {
+		t.Errorf("disconnect stderr = %q, want kept running for device", errb.String())
+	}
+	if !dc.probe() {
+		t.Fatal("daemon stopped after disconnect even though Device was still enabled")
+	}
+
+	// Re-enable Node and test `tunn down` keeping daemon alive for Node.
+	p, _ = prefs.Load(env.DataDir())
+	p.Node.Enabled = true
+	_ = prefs.Save(env.DataDir(), p)
+	if err := dc.nodeStart(context.Background()); err != nil {
+		t.Fatalf("nodeStart: %v", err)
+	}
+
+	errb.Reset()
+	if code := runDown(nil, &errb); code != 0 {
+		t.Fatalf("down exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	if !strings.Contains(errb.String(), "kept running for node") {
+		t.Errorf("down stderr = %q, want kept running for node", errb.String())
+	}
+	if !dc.probe() {
+		t.Fatal("daemon stopped after down even though Node was still enabled")
+	}
+
+	// 2. Now `tunn disconnect` disables the last role and shuts down the daemon.
+	errb.Reset()
+	if code := disconnectCmd(nil, &errb); code != 0 {
+		t.Fatalf("final disconnect exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("daemon exit = %d, want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not shut down after both roles disabled")
+	}
+}
+
+// TestUnifiedDaemonLogsSourceFiltering verifies tagged logRing filtering
+// (`source=all|node|device`) over daemon.sock, SSE streaming, and `tunn logs --node` / `--device`.
+func TestUnifiedDaemonLogsSourceFiltering(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	p := prefs.Default()
+	p.Node.Enabled = true
+	p.Device.Enabled = true
+	if err := prefs.Save(env.DataDir(), p); err != nil {
+		t.Fatal(err)
+	}
+
+	nodeLogged := make(chan struct{})
+	panelAddr, _, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, func(ctx context.Context, cfg node.Config) error {
+		fmt.Fprintln(cfg.Log, "hello-from-node-subsystem")
+		close(nodeLogged)
+		<-ctx.Done()
+		return nil
+	})
+	<-nodeLogged
+
+	// CLI `tunn logs --node` only contains [node] lines.
+	var out, errb strings.Builder
+	if code := logsCmd(context.Background(), []string{"--node", "-n", "50"}, &out, &errb); code != 0 {
+		t.Fatalf("logs --node exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	if !strings.Contains(out.String(), "[node] hello-from-node-subsystem") {
+		t.Errorf("logs --node missing node line:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "[device]") {
+		t.Errorf("logs --node unexpectedly contained device line:\n%s", out.String())
+	}
+
+	// CLI `tunn logs --device` only contains [device] lines.
+	out.Reset()
+	errb.Reset()
+	if code := logsCmd(context.Background(), []string{"--device", "-n", "50"}, &out, &errb); code != 0 {
+		t.Fatalf("logs --device exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	if !strings.Contains(out.String(), "[device] tunn up: listening on") {
+		t.Errorf("logs --device missing device line:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "[node]") {
+		t.Errorf("logs --device unexpectedly contained node line:\n%s", out.String())
+	}
+
+	// `--node` and `--device` together is a usage error.
+	out.Reset()
+	errb.Reset()
+	if code := logsCmd(context.Background(), []string{"--node", "--device"}, &out, &errb); code != exitUsage {
+		t.Fatalf("logs --node --device exit = %d, want %d", code, exitUsage)
+	}
+
+	// SSE follow=1 with source=node delivers [node] lines.
+	sseCtx, sseCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer sseCancel()
+	req, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, "http://"+panelAddr+"/v1/logs?n=20&follow=1&source=node", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("SSE GET /v1/logs: %v", err)
+	}
+	defer resp.Body.Close()
+	sc := bufio.NewScanner(resp.Body)
+	found := false
+	for sc.Scan() {
+		if strings.Contains(sc.Text(), "hello-from-node-subsystem") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("SSE source=node did not deliver node log line")
+	}
+
+	// daemon.log on disk contains tagged [node], [device], [panel] prefixes.
+	logBytes, err := os.ReadFile(daemonLogFilePath())
+	if err != nil {
+		t.Fatalf("read daemon.log: %v", err)
+	}
+	logText := string(logBytes)
+	for _, want := range []string{"[node] hello-from-node-subsystem", "[device] tunn up: listening on", "[panel] daemon ready"} {
+		if !strings.Contains(logText, want) {
+			t.Errorf("daemon.log missing %q:\n%s", want, logText)
+		}
+	}
+}
+
+// TestUnifiedDaemonSignalMuxLifecycle verifies SignalMux is started with
+// AllowSSHFallback=true when Device starts and stopped when Device stops with
+// no Node uplink.
+func TestUnifiedDaemonSignalMuxLifecycle(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+
+	type sigEvent struct {
+		allowSSH bool
+	}
+	sigStarted := make(chan sigEvent, 4)
+	sigStopped := make(chan struct{}, 4)
+
+	upRunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
+		sigStarted <- sigEvent{allowSSH: cfg.AllowSSHFallback}
+		<-ctx.Done()
+		sigStopped <- struct{}{}
+		return ctx.Err()
+	}
+
+	p := prefs.Default()
+	p.Node.Enabled = true
+	p.Device.Enabled = false
+	_ = prefs.Save(env.DataDir(), p)
+
+	_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+
+	// Neither Device nor live Node uplink -> SignalMux must not start.
+	select {
+	case ev := <-sigStarted:
+		t.Fatalf("SignalMux started unexpectedly when neither Device nor uplink active: %+v", ev)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Start Device -> SignalMux starts with AllowSSHFallback=true.
+	dc := newDaemonClient(sockPath)
+	if _, err := dc.deviceStart(context.Background()); err != nil {
+		t.Fatalf("deviceStart: %v", err)
+	}
+	select {
+	case ev := <-sigStarted:
+		if !ev.allowSSH {
+			t.Fatalf("SignalMux AllowSSHFallback = false, want true when Device enabled")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SignalMux did not start after deviceStart")
+	}
+
+	// Stop Device -> SignalMux tears down.
+	if _, err := dc.deviceStop(context.Background()); err != nil {
+		t.Fatalf("deviceStop: %v", err)
+	}
+	select {
+	case <-sigStopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("SignalMux did not stop after deviceStop")
+	}
+}
+
+// TestUnifiedDaemonWindowsSystemDisallowsDevice verifies that enabling Device
+// under a Windows --system (S4U) scheduled task is rejected with a clear error.
+func TestUnifiedDaemonWindowsSystemDisallowsDevice(t *testing.T) {
+	_, state := statusEnv(t)
+	saveUpSeams(t)
+	origConnectGOOS := connectGOOS
+	t.Cleanup(func() { connectGOOS = origConnectGOOS })
+
+	upGOOS = "windows"
+	connectGOOS = "windows"
+	taskXML := usersvc.TaskXMLPath(state, "tunn-node")
+	if err := os.MkdirAll(filepath.Dir(taskXML), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskXML, []byte("<Task><Triggers><BootTrigger></BootTrigger></Triggers></Task>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// `tunn up` refuses directly.
+	var out, errb strings.Builder
+	if code := runUp([]string{"--no-open"}, &out, &errb); code != exitErr {
+		t.Fatalf("runUp under Windows --system exit = %d, want %d", code, exitErr)
+	}
+	if !strings.Contains(errb.String(), "--session") {
+		t.Errorf("runUp stderr = %q, want guidance to --session", errb.String())
+	}
+
+	// And POST /v1/device/start returns 409 Conflict.
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+	dc := newDaemonClient(sockPath)
+	resp, err := dc.httpClient(5*time.Second).Post("http://daemon/v1/device/start", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /v1/device/start: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "--session") {
+		t.Fatalf("POST /v1/device/start = %d %q, want 409 with --session hint", resp.StatusCode, string(body))
+	}
+}

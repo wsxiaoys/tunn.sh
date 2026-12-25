@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -11,31 +11,25 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
+	"tunn.sh/internal/node"
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/webproxy"
 )
 
-// The caller-side `tunn up` / `tunn down` / `tunn _up` device runtime: one
-// loopback http.Server hosting the embedded local UI, LocalAPI (/v1/status,
-// /v1/web, /v1/logs), PAC endpoint (/proxy.pac), and the runtime-toggleable
-// `*.tunn` HTTP/CONNECT proxy (internal/webproxy), alongside the persistent
-// `_signal` Unix socket supervisor (internal/device/cli).
+// The caller-side `tunn up` / `tunn down` commands, backed by the unified
+// `tunn _daemon` supervisor (or standalone foreground `serveUp` for `tunn up -f`).
 const (
-	// upUnitName / upLaunchLabel name the installed user service. They are
-	// distinct from the node daemon's (`tunn` / `sh.tunn.client`) so a machine
-	// can be both a node and a desktop device.
-	upUnitName    = "tunn-up"
-	upLaunchLabel = "sh.tunn.up"
-
-	// upDefaultRelay is the relay `_up` resolves node names against.
-	upDefaultRelay = "tunn.sh"
+	// upDefaultRelay is the default relay address when unset in prefs.json.
+	upDefaultRelay = prefs.DefaultRelay
 
 	// upReadyTimeout bounds how long `tunn up` waits for the freshly started
-	// service's LocalAPI to answer.
+	// daemon's LocalAPI to answer.
 	upReadyTimeout = 5 * time.Second
 	upReadyPoll    = 100 * time.Millisecond
 
@@ -43,8 +37,7 @@ const (
 	// ready wait use.
 	upProbeTimeout = 500 * time.Millisecond
 
-	// upShutdownWait bounds how long `_up` waits for the `_signal` supervisor
-	// to unwind after its context is cancelled.
+	// upShutdownWait bounds how long shutdown waits for subsystems to unwind.
 	upShutdownWait = 2 * time.Second
 
 	// upLogRingCap is the number of recent log lines retained in memory for
@@ -57,64 +50,10 @@ const (
 	maxRewritePrompts = 32
 )
 
-// upState is the runtime port-discovery file stored in $TUNN_STATE/up.json.
-// Persistent browser-proxy settings live in $TUNN_DATA/prefs.json.
-type upState struct {
-	Port int `json:"port"`
-}
-
 // upPACStatePath is the file sysproxy records its changes in. The filename
 // stays `web-pac.json` across the upgrade so a PAC applied before the upgrade
 // is still restorable by `tunn down`.
 func upPACStatePath() string { return filepath.Join(env.StateDir(), "web-pac.json") }
-
-// upStatePath is the device runtime state file ($TUNN_STATE/up.json).
-func upStatePath() string { return filepath.Join(env.StateDir(), "up.json") }
-
-// upLogPath is the default device runtime log file ($TUNN_STATE/up.log).
-func upLogPath() string { return filepath.Join(env.StateDir(), "up.log") }
-
-func loadUpState(path string) (upState, bool, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return upState{}, false, nil
-		}
-		return upState{}, false, err
-	}
-	var st upState
-	if err := json.Unmarshal(b, &st); err != nil {
-		return upState{}, false, err
-	}
-	return st, true, nil
-}
-
-func saveUpState(path string, st upState) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	b, err := json.Marshal(st)
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
-	tmp, err := os.CreateTemp(dir, ".up-state-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return os.Rename(tmpName, path)
-}
 
 // ── CLI entrypoints ─────────────────────────────────────────────────────────
 
@@ -139,17 +78,42 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 
-	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(*port))
-	exitAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(upExitPort(*port)))
+	portSet := false
+	relaySet := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "port":
+			portSet = true
+		case "relay":
+			relaySet = true
+		}
+	})
+
+	dataDir := env.DataDir()
+	p, _ := prefs.Load(dataDir)
+	effPort := *port
+	if !portSet && p.PanelPort >= 1 && p.PanelPort <= 65534 {
+		effPort = p.PanelPort
+	}
+	effRelay := strings.TrimSpace(*relay)
+	if !relaySet && strings.TrimSpace(p.Relay) != "" {
+		effRelay = p.EffectiveRelay()
+	}
+	if effRelay == "" {
+		effRelay = upDefaultRelay
+	}
+
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(effPort))
+	exitAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(upExitPort(effPort)))
 
 	if foreground {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		cfg := upDaemonConfig{
 			Addr:       addr,
-			Relay:      *relay,
+			Relay:      effRelay,
 			Log:        stderr,
-			LogPath:    upLogPath(),
+			LogPath:    daemonLogFilePath(),
 			Foreground: true,
 			OnReady: func(bound string) {
 				panelURL := "http://" + bound + "/"
@@ -165,21 +129,59 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 		return serveUp(ctx, cfg, stderr)
 	}
 
-	exe, err := upExecutable()
-	if err != nil || exe == "" {
-		fmt.Fprintln(stderr, "tunn.sh: up: cannot resolve the tunn executable:", err)
+	if isWindowsSystemDaemon() {
+		fmt.Fprintln(stderr, "tunn.sh: up:", windowsSystemDeviceErr)
 		return exitErr
 	}
 
-	path, mode, err := installUpService(exe, *port, *relay, stderr)
+	// Persist device.enabled=true (and explicit --relay / --port) in prefs.json
+	// before starting or signalling the unified daemon.
+	p.Device.Enabled = true
+	if relaySet {
+		p.Relay = effRelay
+	}
+	if portSet {
+		p.PanelPort = effPort
+	}
+	if err := prefs.Save(dataDir, p); err != nil {
+		fmt.Fprintln(stderr, "tunn.sh: up: prefs:", err)
+		return exitErr
+	}
+
+	cfg := nodeConfig(effRelay, p.Node.Shell, !p.Node.PeerRelay, !p.Node.MDNS, p.Node.DirectPort)
+	bin := resolveDaemonBinary(cfg.CacheDir, upGOOS)
+	res, alreadyRunning, err := ensureDaemon(cfg, bin)
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: up:", err)
 		return exitErr
 	}
-	if err := upWaitReady(addr, upReadyTimeout); err != nil {
-		fmt.Fprintf(stderr, "tunn.sh: up: installed %s (%s) but http://%s/v1/status is not answering: %v\n",
-			mode, path, addr, err)
-		return exitErr
+
+	if alreadyRunning {
+		dc := newDaemonClient(daemonSockPath())
+		startResp, err := dc.deviceStart(context.Background())
+		if err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: up:", err)
+			return exitErr
+		}
+		if startResp.Listen != "" {
+			addr = startResp.Listen
+		}
+		if startResp.ExitListen != "" {
+			exitAddr = startResp.ExitListen
+		}
+	} else {
+		if err := upWaitReady(addr, upReadyTimeout); err != nil {
+			fmt.Fprintf(stderr, "tunn.sh: up: installed daemon (%s) but http://%s/v1/status is not answering: %v\n",
+				res.Path, addr, err)
+			return exitErr
+		}
+	}
+
+	mode := "service"
+	if st := node.Status(cfg); st.Mode != "" && st.Mode != "none" {
+		mode = st.Mode
+	} else if res.Fallback {
+		mode = "detached"
 	}
 
 	panelURL := "http://" + addr + "/"
@@ -188,7 +190,11 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  panel:   %s\n", panelURL)
 	fmt.Fprintf(stdout, "  pac:     %s\n", pacURL)
 	fmt.Fprintf(stdout, "  proxy:   %s (%s)\n", exit.SOCKS5ProxyURL(exitAddr), exit.HTTPProxyURL(exitAddr))
-	fmt.Fprintf(stdout, "  service: %s (%s)\n", mode, path)
+	if res.Path != "" {
+		fmt.Fprintf(stdout, "  service: %s (%s)\n", mode, res.Path)
+	} else {
+		fmt.Fprintf(stdout, "  service: %s\n", mode)
+	}
 
 	if !*noOpen && !upIsHeadless() {
 		_ = upOpenBrowser(panelURL)
@@ -196,8 +202,9 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// runDown implements `tunn down`: restores the system PAC tunn applied, stops
-// and removes the user service, and returns to no-service mode. Idempotent.
+// runDown implements `tunn down`: stops the Device subsystem (restoring OS PAC
+// and closing 22880), sets `prefs.device.enabled = false`, and uninstalls the
+// single OS service once Node is also disabled. Idempotent.
 func runDown(args []string, stderr io.Writer) int {
 	fs := newFlagSet("down", usageDown, stderr)
 	if code := parseFlags(fs, args); code >= 0 {
@@ -207,24 +214,71 @@ func runDown(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: "+usageDown)
 		return exitUsage
 	}
-	restored, skipped, err := upRestorePAC(upPACStatePath())
-	if err != nil {
-		fmt.Fprintln(stderr, "tunn.sh: down: system PAC:", err)
-		return exitErr
+
+	dataDir := env.DataDir()
+	p, _ := prefs.Load(dataDir)
+	_, prefsExistsErr := os.Stat(prefs.Path(dataDir))
+	hadDevicePref := p.Device.Enabled
+
+	dc := newDaemonClient(daemonSockPath())
+	var restored, skipped []string
+	daemonLive := false
+	nodeActive := p.Node.Enabled
+
+	if raw, ok := dc.fetchStatus(); ok {
+		daemonLive = true
+		var rep statusReport
+		if json.Unmarshal(raw, &rep) == nil {
+			if rep.Running || rep.NodeEnabled {
+				nodeActive = true
+			}
+		}
+		stopResp, err := dc.deviceStop(context.Background())
+		if err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: down:", err)
+			return exitErr
+		}
+		restored = stopResp.Restored
+		skipped = stopResp.Skipped
+	} else {
+		var err error
+		restored, skipped, err = upRestorePAC(upPACStatePath())
+		if err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: down: system PAC:", err)
+			return exitErr
+		}
 	}
+
 	for _, s := range restored {
 		fmt.Fprintln(stderr, "tunn.sh: restored system PAC on "+s)
 	}
 	for _, s := range skipped {
 		fmt.Fprintln(stderr, "tunn.sh: left "+s+" alone (changed since tunn applied it)")
 	}
-	actions, err := uninstallUpService()
+
+	if p.Device.Enabled || prefsExistsErr == nil {
+		p.Device.Enabled = false
+		if err := prefs.Save(dataDir, p); err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: down: prefs:", err)
+			return exitErr
+		}
+	}
+
+	if nodeActive {
+		fmt.Fprintln(stderr, "tunn.sh: device stopped (daemon kept running for node; run `tunn disconnect` to stop node too)")
+		return 0
+	}
+
+	if daemonLive {
+		_ = dc.shutdown(context.Background())
+	}
+
+	actions, err := node.Disconnect(statusConfig())
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: down:", err)
 		return exitErr
 	}
-	stateRemoved := os.Remove(upStatePath()) == nil
-	if len(actions) == 0 && len(restored) == 0 && len(skipped) == 0 && !stateRemoved {
+	if len(actions) == 0 && len(restored) == 0 && len(skipped) == 0 && !daemonLive && !hadDevicePref {
 		fmt.Fprintln(stderr, "tunn.sh: nothing installed or running; already down")
 		return 0
 	}
@@ -233,39 +287,4 @@ func runDown(args []string, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stderr, "tunn.sh: tunn down")
 	return 0
-}
-
-// runUpDaemon is the hidden `tunn _up` subcommand: the foreground device
-// runtime the installed user service executes.
-func runUpDaemon(args []string, stderr io.Writer) int {
-	fs := newFlagSet("_up", usageUpInternal, stderr)
-	port := fs.Int("port", upDefaultPort, "loopback port for the local panel and browser proxy")
-	relay := fs.String("relay", upDefaultRelay, "tunn.sh relay address (host or host:port)")
-	logPath := fs.String("log", "", "append daemon logs to this file instead of the default state log")
-	if code := parseFlags(fs, args); code >= 0 {
-		return code
-	}
-	if fs.NArg() > 0 {
-		fmt.Fprintln(stderr, "usage: "+usageUpInternal)
-		return exitUsage
-	}
-	if *port < 1 || *port > 65534 {
-		fmt.Fprintf(stderr, "tunn.sh: _up: invalid --port %d\n", *port)
-		return exitUsage
-	}
-
-	targetLog := upLogPath()
-	if *logPath != "" {
-		targetLog = *logPath
-		upDetachConsole()
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	cfg := upDaemonConfig{
-		Addr:    net.JoinHostPort("127.0.0.1", strconv.Itoa(*port)),
-		Relay:   *relay,
-		LogPath: targetLog,
-	}
-	return serveUp(ctx, cfg, stderr)
 }

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,13 +25,12 @@ import (
 	"testing"
 	"testing/fstest"
 	"time"
-	"unicode/utf16"
 
 	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/sysproxy"
-	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
 	"tunn.sh/internal/x/link"
 )
@@ -45,58 +43,42 @@ func saveUpSeams(t *testing.T) {
 	t.Cleanup(func() { applyUpSeams(snap) })
 }
 
-func stubUpOS(t *testing.T, goos string) *[][]string {
+func stubUpOS(t *testing.T, goos string) *[]node.Config {
 	t.Helper()
 	saveUpSeams(t)
-	calls := &[][]string{}
+	origInstall := installDaemon
+	origConnectGOOS := connectGOOS
+	t.Cleanup(func() {
+		installDaemon = origInstall
+		connectGOOS = origConnectGOOS
+	})
+
+	installed := &[]node.Config{}
 	upGOOS = goos
+	connectGOOS = goos
 	switch goos {
 	case "linux":
-		upSystemdReachable = func() bool { return true }
-		upLaunchdReachable = func() bool { return true }
 		upExecutable = func() (string, error) { return "/opt/tunn", nil }
 	case "darwin":
-		upLaunchdReachable = func() bool { return true }
 		upExecutable = func() (string, error) { return "/usr/local/bin/tunn", nil }
 	case "windows":
-		upSchtasksReachable = func() bool { return true }
-		upCurrentUserID = func() (string, error) { return "S-1-5-21-100-200-300-1001", nil }
 		upExecutable = func() (string, error) { return `C:\Users\u\.cache\tunn.sh\tunn.exe`, nil }
 	default:
 		t.Fatalf("stubUpOS: unsupported goos %q", goos)
 	}
-	upRunService = func(name string, args ...string) ([]byte, error) {
-		*calls = append(*calls, append([]string{name}, args...))
-		return nil, nil
+	installDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
+		*installed = append(*installed, cfg)
+		return node.InstallResult{Path: "/tmp/tunn.service"}, nil
 	}
 	upWaitReady = func(string, time.Duration) error { return nil }
 	upProbe = func(string) bool { return false }
 	upFetchStatus = func(string) ([]byte, bool) { return nil, false }
 	upIsHeadless = func() bool { return true }
 	upOpenBrowser = func(string) error { return nil }
-	return calls
+	return installed
 }
 
-func hasCall(calls [][]string, name string, args ...string) bool {
-	for _, call := range calls {
-		if len(call) != len(args)+1 || call[0] != name {
-			continue
-		}
-		ok := true
-		for i, a := range args {
-			if call[i+1] != a {
-				ok = false
-				break
-			}
-		}
-		if ok {
-			return true
-		}
-	}
-	return false
-}
-
-// usageTo advertises `tunn up` / `tunn down` and hides `_up` and removed verbs.
+// usageTo advertises `tunn up` / `tunn down` and hides removed verbs.
 func TestUsageListsUpDown(t *testing.T) {
 	t.Parallel()
 	var b strings.Builder
@@ -107,14 +89,15 @@ func TestUsageListsUpDown(t *testing.T) {
 			t.Errorf("usage missing %q:\n%s", want, out)
 		}
 	}
-	for _, bad := range []string{"tunn proxy", usageUpInternal} {
+	for _, bad := range []string{"tunn proxy", "tunn _up"} {
 		if strings.Contains(out, bad) {
 			t.Errorf("usage must not list %q:\n%s", bad, out)
 		}
 	}
 }
 
-// Clean break: removed verbs exit 2 (usage), and invalid `up`/`down` args exit 2.
+// Clean break: removed verbs (including `_up`) exit 2 (usage), and invalid
+// `up`/`down` args exit 2.
 func TestUpDownDispatchUsage(t *testing.T) {
 	statusEnv(t)
 	stubUpOS(t, "linux")
@@ -123,6 +106,8 @@ func TestUpDownDispatchUsage(t *testing.T) {
 		{"web", "on"},
 		{"web", "off"},
 		{"_" + "web"},
+		{"_up"},
+		{"_up", "--port", "22879"},
 		{"up", "extra"},
 		{"down", "extra"},
 		{"up", "--port", "0"},
@@ -138,31 +123,12 @@ func TestUpDownDispatchUsage(t *testing.T) {
 	}
 }
 
-func TestUpInternalDispatchUsage(t *testing.T) {
-	statusEnv(t)
-	var out, errb strings.Builder
-	if code := run([]string{"_up", "extra"}, &out, &errb); code != exitUsage {
-		t.Fatalf("_up extra exit = %d, want %d", code, exitUsage)
-	}
-	if !strings.Contains(errb.String(), "usage: "+usageUpInternal) {
-		t.Errorf("_up usage not printed: %q", errb.String())
-	}
-}
-
-func TestUpServiceEnvOmitsSSHAuthSock(t *testing.T) {
-	t.Setenv("SSH_AUTH_SOCK", "/run/agent/deadbeef.sock")
-	for k, v := range upServiceEnv() {
-		if k == "SSH_AUTH_SOCK" || strings.Contains(v, "deadbeef") {
-			t.Fatalf("upServiceEnv leaked SSH_AUTH_SOCK: %s=%s", k, v)
-		}
-	}
-}
-
-// `tunn up` on Linux installs `tunn-up.service` and opens the browser only
+// `tunn up` persists device.enabled=true in prefs.json, installs the single
+// unified daemon via ensureDaemon/installDaemon, and opens the browser only
 // when not headless and not --no-open.
-func TestUpInstallsSystemd(t *testing.T) {
-	home, _ := statusEnv(t)
-	calls := stubUpOS(t, "linux")
+func TestUpInstallsUnifiedDaemon(t *testing.T) {
+	statusEnv(t)
+	installed := stubUpOS(t, "linux")
 
 	var opened []string
 	upIsHeadless = func() bool { return false }
@@ -176,24 +142,17 @@ func TestUpInstallsSystemd(t *testing.T) {
 		t.Fatalf("up exit = %d, want 0 (stderr %q)", code, errb.String())
 	}
 	got := out.String()
-	for _, want := range []string{"✔ tunn up", "http://127.0.0.1:22879/", "http://127.0.0.1:22879/proxy.pac", "systemd"} {
+	for _, want := range []string{"✔ tunn up", "http://127.0.0.1:22879/", "http://127.0.0.1:22879/proxy.pac", "/tmp/tunn.service"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("up output missing %q:\n%s", want, got)
 		}
 	}
-	if !hasCall(*calls, "systemctl", "--user", "enable", "--now", upUnitName) {
-		t.Errorf("up did not enable %s: %v", upUnitName, *calls)
+	if len(*installed) != 1 {
+		t.Fatalf("installDaemon calls = %d, want 1", len(*installed))
 	}
-
-	unitBytes, err := os.ReadFile(usersvc.UnitPath(home, upUnitName))
-	if err != nil {
-		t.Fatalf("read up unit: %v", err)
-	}
-	if !strings.Contains(string(unitBytes), `"_up" "--port" "22879"`) {
-		t.Errorf("up unit missing _up argv:\n%s", unitBytes)
-	}
-	if strings.Contains(string(unitBytes), "KillMode=process") {
-		t.Errorf("up systemd unit must not set KillMode=process:\n%s", unitBytes)
+	p, err := prefs.Load(env.DataDir())
+	if err != nil || !p.Device.Enabled || p.PanelPort != 22879 {
+		t.Fatalf("prefs after up = %+v (err=%v), want Device.Enabled=true PanelPort=22879", p, err)
 	}
 	if len(opened) != 1 || opened[0] != "http://127.0.0.1:22879/" {
 		t.Errorf("opened = %v, want [http://127.0.0.1:22879/]", opened)
@@ -211,93 +170,14 @@ func TestUpInstallsSystemd(t *testing.T) {
 	}
 }
 
-func TestUpInstallsLaunchd(t *testing.T) {
-	home, _ := statusEnv(t)
-	calls := stubUpOS(t, "darwin")
-
-	var out, errb strings.Builder
-	if code := runUp([]string{"--port", "22879", "--no-open"}, &out, &errb); code != 0 {
-		t.Fatalf("up darwin exit = %d, want 0 (stderr %q)", code, errb.String())
-	}
-	plistPath := usersvc.PlistPath(home, upLaunchLabel)
-	plistBytes, err := os.ReadFile(plistPath)
-	if err != nil {
-		t.Fatalf("read plist: %v", err)
-	}
-	for _, want := range []string{upLaunchLabel, "<string>_up</string>", "up.log"} {
-		if !strings.Contains(string(plistBytes), want) {
-			t.Errorf("plist missing %q:\n%s", want, plistBytes)
-		}
-	}
-	if !hasCall(*calls, "launchctl", "bootstrap", usersvc.LaunchdDomain(), plistPath) {
-		t.Errorf("missing launchctl bootstrap: %v", *calls)
-	}
-}
-
-func decodeUTF16LEBOM(t *testing.T, b []byte) string {
-	t.Helper()
-	if len(b) < 2 || b[0] != 0xFF || b[1] != 0xFE {
-		t.Fatalf("missing UTF-16 LE BOM: got prefix %x", b[:min(len(b), 4)])
-	}
-	body := b[2:]
-	if len(body)%2 != 0 {
-		t.Fatalf("odd UTF-16 LE byte length: %d", len(body))
-	}
-	u := make([]uint16, len(body)/2)
-	for i := range u {
-		u[i] = binary.LittleEndian.Uint16(body[i*2:])
-	}
-	return string(utf16.Decode(u))
-}
-
-func TestUpInstallsSchtasksWindows(t *testing.T) {
-	_, state := statusEnv(t)
-	calls := stubUpOS(t, "windows")
-
-	var out, errb strings.Builder
-	if code := runUp([]string{"--port", "22879", "--no-open"}, &out, &errb); code != 0 {
-		t.Fatalf("up windows exit = %d, want 0 (stderr %q)", code, errb.String())
-	}
-	got := out.String()
-	for _, want := range []string{"✔ tunn up", "schtasks"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("up windows output missing %q:\n%s", want, got)
-		}
-	}
-	taskXML := usersvc.TaskXMLPath(state, upUnitName)
-	if !strings.Contains(filepath.Base(taskXML), upUnitName) {
-		t.Errorf("task XML basename %q does not contain %q", filepath.Base(taskXML), upUnitName)
-	}
-	rawXML, err := os.ReadFile(taskXML)
-	if err != nil {
-		t.Fatalf("read task XML %s: %v", taskXML, err)
-	}
-	xmlText := decodeUTF16LEBOM(t, rawXML)
-	for _, want := range []string{"_up", "--port 22879", "--log", "up.log", "tunn up"} {
-		if !strings.Contains(xmlText, want) {
-			t.Errorf("task XML missing %q:\n%s", want, xmlText)
-		}
-	}
-	if !hasCall(*calls, "schtasks", "/Create", "/TN", upUnitName, "/XML", taskXML, "/F") {
-		t.Errorf("missing schtasks /Create call: %v", *calls)
-	}
-	if !hasCall(*calls, "schtasks", "/Run", "/TN", upUnitName) {
-		t.Errorf("missing schtasks /Run call: %v", *calls)
-	}
-}
-
-// `tunn down` restores the PAC (using web-pac.json) and removes `tunn-up`.
-func TestDownRestoresPACAndUninstallsLinux(t *testing.T) {
-	home, _ := statusEnv(t)
-	calls := stubUpOS(t, "linux")
-	unit := usersvc.UnitPath(home, upUnitName)
-	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(unit, []byte("[Unit]\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := saveUpState(upStatePath(), upState{Port: 22879}); err != nil {
+// `tunn down` restores the PAC (using web-pac.json) and clears device.enabled
+// when offline.
+func TestDownRestoresPACOffline(t *testing.T) {
+	statusEnv(t)
+	stubUpOS(t, "linux")
+	if err := prefs.Save(env.DataDir(), prefs.Prefs{
+		Device: prefs.DevicePrefs{Enabled: true},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	upRestorePAC = func(path string) ([]string, []string, error) {
@@ -312,90 +192,14 @@ func TestDownRestoresPACAndUninstallsLinux(t *testing.T) {
 		t.Fatalf("down exit = %d, want 0 (stderr %q)", code, errb.String())
 	}
 	got := errb.String()
-	for _, want := range []string{"restored system PAC on Wi-Fi", "stopped and disabled " + upUnitName, "removed " + unit, "tunn down"} {
+	for _, want := range []string{"restored system PAC on Wi-Fi", "tunn down"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("down output missing %q:\n%s", want, got)
 		}
 	}
-	if usersvc.FileExists(unit) {
-		t.Errorf("unit file still present after down")
-	}
-	if usersvc.FileExists(upStatePath()) {
-		t.Errorf("up.json still present after down")
-	}
-	if !hasCall(*calls, "systemctl", "--user", "disable", "--now", upUnitName) {
-		t.Errorf("down did not disable %s: %v", upUnitName, *calls)
-	}
-}
-
-func TestDownDarwin(t *testing.T) {
-	home, _ := statusEnv(t)
-	calls := stubUpOS(t, "darwin")
-	plistPath := usersvc.PlistPath(home, upLaunchLabel)
-	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(plistPath, []byte("<plist/>\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := saveUpState(upStatePath(), upState{Port: 22879}); err != nil {
-		t.Fatal(err)
-	}
-	upRestorePAC = func(string) ([]string, []string, error) {
-		return []string{"Wi-Fi"}, nil, nil
-	}
-
-	var errb strings.Builder
-	if code := runDown(nil, &errb); code != 0 {
-		t.Fatalf("down darwin exit = %d, want 0 (stderr %q)", code, errb.String())
-	}
-	job := usersvc.LaunchdDomain() + "/" + upLaunchLabel
-	got := errb.String()
-	for _, want := range []string{"restored system PAC on Wi-Fi", "booted out " + job, "removed " + plistPath, "tunn down"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("down darwin output missing %q:\n%s", want, got)
-		}
-	}
-	if usersvc.FileExists(plistPath) {
-		t.Error("plist still present after down")
-	}
-	if usersvc.FileExists(upStatePath()) {
-		t.Error("up.json still present after down")
-	}
-	if !hasCall(*calls, "launchctl", "bootout", job) {
-		t.Errorf("missing launchctl bootout call: %v", *calls)
-	}
-}
-
-func TestDownWindows(t *testing.T) {
-	_, state := statusEnv(t)
-	calls := stubUpOS(t, "windows")
-	taskXML := usersvc.TaskXMLPath(state, upUnitName)
-	if err := os.MkdirAll(filepath.Dir(taskXML), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(taskXML, []byte("xml"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	upRestorePAC = func(string) ([]string, []string, error) {
-		return []string{"Internet Settings"}, nil, nil
-	}
-
-	var errb strings.Builder
-	if code := runDown(nil, &errb); code != 0 {
-		t.Fatalf("down windows exit = %d, want 0 (stderr %q)", code, errb.String())
-	}
-	got := errb.String()
-	for _, want := range []string{"restored system PAC on Internet Settings", "deleted scheduled task " + upUnitName, "removed " + taskXML, "tunn down"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("down windows output missing %q:\n%s", want, got)
-		}
-	}
-	if usersvc.FileExists(taskXML) {
-		t.Error("task XML still present after down")
-	}
-	if !hasCall(*calls, "schtasks", "/Delete", "/TN", upUnitName, "/F") {
-		t.Errorf("missing schtasks /Delete call: %v", *calls)
+	p, err := prefs.Load(env.DataDir())
+	if err != nil || p.Device.Enabled {
+		t.Fatalf("prefs after down = %+v (err=%v), want Device.Enabled=false", p, err)
 	}
 }
 
@@ -439,7 +243,7 @@ func startTestUpServer(t *testing.T, foreground bool, onShutdown ...func()) (add
 		doneCh <- serveUp(ctx, upDaemonConfig{
 			Addr:       "127.0.0.1:0",
 			Relay:      "127.0.0.1:9",
-			LogPath:    upLogPath(),
+			LogPath:    daemonLogFilePath(),
 			Foreground: foreground,
 			OnReady:    func(bound string) { readyCh <- bound },
 			OnShutdown: shutdownFn,
@@ -491,14 +295,7 @@ func TestUpForegroundLifecycleAndToggle(t *testing.T) {
 	addr, cancel, done, signalStarts := startTestUpServer(t, true)
 	baseURL := "http://" + addr
 
-	// 1. Starts with web.enabled=false in prefs.json and port-only up.json persisted.
-	st, ok, err := loadUpState(upStatePath())
-	if err != nil || !ok || st.Port <= 0 {
-		t.Fatalf("initial up.json = (%+v, %v, %v), want valid port", st, ok, err)
-	}
-	if rawUp, err := os.ReadFile(upStatePath()); err == nil && strings.Contains(string(rawUp), "web_enabled") {
-		t.Fatalf("up.json must not contain web_enabled: %s", rawUp)
-	}
+	// 1. Starts with web.enabled=false in prefs.json.
 	if p, err := prefs.Load(env.DataDir()); err != nil || p.Web.Enabled {
 		t.Fatalf("initial prefs.json = (%+v, %v), want web.enabled=false", p, err)
 	}
@@ -1107,9 +904,9 @@ func TestLocalAPISecurityHostAndCSRF(t *testing.T) {
 	}
 }
 
-// GET /v1/status is byte-equal to `tunn status --json` when `_up` is running,
-// and `tunn status --json` returns the same struct with device.running=false
-// when `_up` is not running.
+// GET /v1/status is byte-equal to `tunn status --json` when the unified daemon
+// is running (via daemon.sock), and `tunn status --json` returns the same
+// struct with device.running=false when the daemon is not running.
 func TestStatusJSONByteEqualToLocalAPI(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("status is Unix-only (device-only Windows build)")
@@ -1117,8 +914,19 @@ func TestStatusJSONByteEqualToLocalAPI(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
 	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 
-	addr, cancel, done, _ := startTestUpServer(t, true)
+	p := prefs.Default()
+	p.Node.Enabled = false
+	p.Device.Enabled = true
+	if err := prefs.Save(env.DataDir(), p); err != nil {
+		t.Fatal(err)
+	}
+
+	addr, _, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
 
 	// Live: GET /v1/status vs `tunn status --json` must be byte-equal.
 	resp, err := http.Get("http://" + addr + "/v1/status")
@@ -1140,13 +948,13 @@ func TestStatusJSONByteEqualToLocalAPI(t *testing.T) {
 	// Human output reports running device + log path.
 	out.Reset()
 	_ = statusCmd(nil, &out, &errb)
-	for _, want := range []string{"device:  running (" + addr + ")", "up.log"} {
+	for _, want := range []string{"device:  running (" + addr + ")", "daemon.log"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("human status missing %q:\n%s", want, out.String())
 		}
 	}
 
-	// Stop `_up` and verify offline fallback reports device.running=false.
+	// Stop daemon and verify offline fallback reports device.running=false.
 	cancel()
 	<-done
 
@@ -1162,8 +970,8 @@ func TestStatusJSONByteEqualToLocalAPI(t *testing.T) {
 	if rep.Device.Running {
 		t.Errorf("offline status device.running = true, want false")
 	}
-	if !strings.HasSuffix(rep.Device.LogPath, "up.log") {
-		t.Errorf("offline status device.log_path = %q, want suffix up.log", rep.Device.LogPath)
+	if !strings.HasSuffix(rep.Device.LogPath, "daemon.log") {
+		t.Errorf("offline status device.log_path = %q, want suffix daemon.log", rep.Device.LogPath)
 	}
 }
 
@@ -1289,7 +1097,7 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 			Addr:    "127.0.0.1:0",
 			Relay:   relay,
 			Log:     logBuf,
-			LogPath: upLogPath(),
+			LogPath: daemonLogFilePath(),
 			OnReady: func(bound string) { readyCh <- bound },
 		}, logBuf)
 	}()
@@ -1414,12 +1222,11 @@ func waitForUpSignalSocket(t *testing.T, dir string, logBuf *syncBuffer) {
 func TestUpDaemonLogFlag(t *testing.T) {
 	statusEnv(t)
 	saveUpSeams(t)
+	origRunNode := runNode
+	t.Cleanup(func() { runNode = origRunNode })
 
-	detached := 0
-	upDetachConsole = func() { detached++ }
-	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
-	upRunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
-		return nil // clean exit triggers immediate return from serveUp
+	runNode = func(context.Context, node.Config) error {
+		return nil // clean exit triggers immediate return from runDaemon when device is off
 	}
 
 	// Pick a free loopback port.
@@ -1430,29 +1237,26 @@ func TestUpDaemonLogFlag(t *testing.T) {
 	port := fmt.Sprintf("%d", ln.Addr().(*net.TCPAddr).Port)
 	ln.Close()
 
-	logPath := filepath.Join(t.TempDir(), "nested", "up.log")
+	logPath := filepath.Join(t.TempDir(), "nested", "daemon.log")
 	var errb strings.Builder
-	code := runUpDaemon([]string{"--port", port, "--log", logPath}, &errb)
+	code := runDaemon([]string{"--port", port, "--log", logPath}, &errb)
 	if code != 0 {
-		t.Fatalf("runUpDaemon exit = %d, want 0 (stderr %q)", code, errb.String())
-	}
-	if detached != 1 {
-		t.Errorf("upDetachConsole called %d times, want 1", detached)
+		t.Fatalf("runDaemon exit = %d, want 0 (stderr %q)", code, errb.String())
 	}
 	data, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatalf("read log file: %v", err)
 	}
-	if !strings.Contains(string(data), "tunn up: listening on http://127.0.0.1:"+port) {
+	if !strings.Contains(string(data), "daemon ready") {
 		t.Errorf("log file missing startup line: %q", string(data))
 	}
 
-	// Verify that a signal error is also captured in the log file.
-	upRunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
+	// Verify that a node error is also captured in the log file.
+	runNode = func(context.Context, node.Config) error {
 		return errors.New("boom")
 	}
-	if code := runUpDaemon([]string{"--port", port, "--log", logPath}, &errb); code != exitErr {
-		t.Fatalf("runUpDaemon on signal err = %d, want %d", code, exitErr)
+	if code := runDaemon([]string{"--port", port, "--log", logPath}, &errb); code != exitErr {
+		t.Fatalf("runDaemon on node err = %d, want %d", code, exitErr)
 	}
 	data, err = os.ReadFile(logPath)
 	if err != nil {

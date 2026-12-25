@@ -20,20 +20,10 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 
 	errA := errors.New("sentinel-A")
 	errB := errors.New("sentinel-B")
-	var detachMarker string
-	// The four func() bool seams share the same {true,false} domain, so give
-	// each a distinct side-effecting marker to catch a cross-wired assignment.
-	var sysdMarker, launchdMarker, schtasksMarker, headlessMarker string
+	var detachMarker, headlessMarker string
 
-	// Set every one of the 20 seams to a distinct value A.
 	upGOOS = "goos-A"
-	upUserHome = func() (string, error) { return "home-A", nil }
 	upExecutable = func() (string, error) { return "exe-A", nil }
-	upRunService = func(string, ...string) ([]byte, error) { return []byte("run-A"), nil }
-	upSystemdReachable = func() bool { sysdMarker = "A"; return true }
-	upLaunchdReachable = func() bool { launchdMarker = "A"; return true }
-	upSchtasksReachable = func() bool { schtasksMarker = "A"; return true }
-	upCurrentUserID = func() (string, error) { return "uid-A", nil }
 	upDetachConsole = func() { detachMarker = "detach-A" }
 	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
 		return sysproxy.ApplyResult{Applied: []string{"apply-A"}}, nil
@@ -69,15 +59,8 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 
 	snap := currentUpSeams()
 
-	// Overwrite every one of the 24 seams with a distinct value B.
 	upGOOS = "goos-B"
-	upUserHome = func() (string, error) { return "home-B", nil }
 	upExecutable = func() (string, error) { return "exe-B", nil }
-	upRunService = func(string, ...string) ([]byte, error) { return []byte("run-B"), nil }
-	upSystemdReachable = func() bool { sysdMarker = "B"; return false }
-	upLaunchdReachable = func() bool { launchdMarker = "B"; return false }
-	upSchtasksReachable = func() bool { schtasksMarker = "B"; return false }
-	upCurrentUserID = func() (string, error) { return "uid-B", nil }
 	upDetachConsole = func() { detachMarker = "detach-B" }
 	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
 		return sysproxy.ApplyResult{Applied: []string{"apply-B"}}, nil
@@ -116,26 +99,8 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	if upGOOS != "goos-A" {
 		t.Errorf("upGOOS = %q, want goos-A", upGOOS)
 	}
-	if v, _ := upUserHome(); v != "home-A" {
-		t.Errorf("upUserHome() = %q, want home-A", v)
-	}
 	if v, _ := upExecutable(); v != "exe-A" {
 		t.Errorf("upExecutable() = %q, want exe-A", v)
-	}
-	if b, _ := upRunService("cmd"); string(b) != "run-A" {
-		t.Errorf("upRunService() = %q, want run-A", string(b))
-	}
-	if ok := upSystemdReachable(); !ok || sysdMarker != "A" {
-		t.Errorf("upSystemdReachable() = %v, marker = %q; want true, A", ok, sysdMarker)
-	}
-	if ok := upLaunchdReachable(); !ok || launchdMarker != "A" {
-		t.Errorf("upLaunchdReachable() = %v, marker = %q; want true, A", ok, launchdMarker)
-	}
-	if ok := upSchtasksReachable(); !ok || schtasksMarker != "A" {
-		t.Errorf("upSchtasksReachable() = %v, marker = %q; want true, A", ok, schtasksMarker)
-	}
-	if v, _ := upCurrentUserID(); v != "uid-A" {
-		t.Errorf("upCurrentUserID() = %q, want uid-A", v)
 	}
 	upDetachConsole()
 	if detachMarker != "detach-A" {

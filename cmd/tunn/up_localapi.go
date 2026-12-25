@@ -20,6 +20,7 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/httprewrite"
+	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/sysproxy"
 )
@@ -494,6 +495,10 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rt *upRuntime) handleLogs(w http.ResponseWriter, r *http.Request) {
+	serveLogRing(w, r, rt.ring, rt.shutdownCh)
+}
+
+func serveLogRing(w http.ResponseWriter, r *http.Request, ring *logRing, shutdownCh <-chan struct{}) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -512,6 +517,16 @@ func (rt *upRuntime) handleLogs(w http.ResponseWriter, r *http.Request) {
 		n = upLogRingCap
 	}
 
+	source := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("source")))
+	switch source {
+	case "", logSourceAll:
+		source = logSourceAll
+	case logSourceNode, logSourceDevice, logSourcePanel:
+	default:
+		writeJSONError(w, http.StatusBadRequest, "invalid source parameter (want all, node, device, or panel)")
+		return
+	}
+
 	follow := r.URL.Query().Get("follow")
 	if follow == "1" || strings.EqualFold(follow, "true") {
 		flusher, ok := w.(http.Flusher)
@@ -519,7 +534,7 @@ func (rt *upRuntime) handleLogs(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 			return
 		}
-		initial, ch, unsub := rt.ring.Subscribe(n)
+		initial, ch, unsub := ring.SubscribeSource(n, source)
 		defer unsub()
 
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -536,7 +551,7 @@ func (rt *upRuntime) handleLogs(w http.ResponseWriter, r *http.Request) {
 			select {
 			case <-r.Context().Done():
 				return
-			case <-rt.shutdownCh:
+			case <-shutdownCh:
 				return
 			case line, ok := <-ch:
 				if !ok {
@@ -548,7 +563,7 @@ func (rt *upRuntime) handleLogs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	lines := rt.ring.Snapshot(n)
+	lines := ring.SnapshotSource(n, source)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -575,13 +590,16 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 		PACState: "off",
 		Exit:     rt.exitStatusSnapshot(),
 	}
-	installed, mode, unitPath := detectInstalledUpService()
+	st := node.Status(statusConfig())
+	installed := st.Mode != "none" && st.Mode != "detached"
 	ds.Installed = installed
-	ds.UnitPath = unitPath
+	ds.UnitPath = st.UnitPath
 	if installed {
-		ds.Mode = mode
+		ds.Mode = st.Mode
 	} else if rt.foreground {
 		ds.Mode = "foreground"
+	} else {
+		ds.Mode = st.Mode
 	}
 
 	rt.webMu.Lock()

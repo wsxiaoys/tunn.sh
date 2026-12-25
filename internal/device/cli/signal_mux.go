@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -34,20 +35,30 @@ type pendingSignal struct {
 	id   uint64
 }
 
+// signalUpstreamOpener lazily opens an upstream signal stream on the first
+// caller request. The returned cleanup func (if non-nil) is invoked once when
+// the mux tears down that upstream.
+type signalUpstreamOpener func(ctx context.Context) (signalUpstream, func(), error)
+
 // signalMux multiplexes local caller connections onto one upstream stream.
 type signalMux struct {
-	ln      net.Listener
-	up      signalUpstream
-	idle    time.Duration
-	started time.Time
+	ln        net.Listener
+	openUp    signalUpstreamOpener
+	idle      time.Duration
+	started   time.Time
+	muxCtx    context.Context
+	muxCancel context.CancelFunc
 
 	mu        sync.Mutex
 	stopped   bool
+	up        signalUpstream
+	onUpClose func()
 	conns     map[*signalClientConn]struct{}
 	pending   map[uint64]pendingSignal
 	nextID    uint64
 	idleTimer *time.Timer
 
+	upOpenMu  sync.Mutex
 	upWriteMu sync.Mutex
 	once      sync.Once
 	stopErr   error
@@ -60,22 +71,38 @@ type signalMux struct {
 // changes disables the network-change teardown. It does not remove any socket
 // file.
 func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idle time.Duration, changes <-chan netmon.Change) error {
+	return serveSignalMuxCore(ctx, ln, up, nil, idle, changes)
+}
+
+// serveSignalMuxLazy serves ln without opening an upstream stream until the
+// first caller request arrives (zero idle streams and zero idle read goroutines).
+func serveSignalMuxLazy(ctx context.Context, ln net.Listener, openUp signalUpstreamOpener, idle time.Duration, changes <-chan netmon.Change) error {
+	return serveSignalMuxCore(ctx, ln, nil, openUp, idle, changes)
+}
+
+func serveSignalMuxCore(ctx context.Context, ln net.Listener, up signalUpstream, openUp signalUpstreamOpener, idle time.Duration, changes <-chan netmon.Change) error {
 	if idle == 0 {
 		idle = SignalIdleDefault
 	}
+	muxCtx, muxCancel := context.WithCancel(ctx)
 	p := &signalMux{
-		ln:      ln,
-		up:      up,
-		idle:    idle,
-		started: time.Now(),
-		conns:   map[*signalClientConn]struct{}{},
-		pending: map[uint64]pendingSignal{},
-		done:    make(chan struct{}),
+		ln:        ln,
+		up:        up,
+		openUp:    openUp,
+		idle:      idle,
+		started:   time.Now(),
+		muxCtx:    muxCtx,
+		muxCancel: muxCancel,
+		conns:     map[*signalClientConn]struct{}{},
+		pending:   map[uint64]pendingSignal{},
+		done:      make(chan struct{}),
 	}
 	if idle > 0 {
 		p.armIdle()
 	}
-	go p.readLoop()
+	if up != nil {
+		go p.readLoop(up)
+	}
 	go p.acceptLoop()
 	select {
 	case <-p.done:
@@ -115,8 +142,13 @@ func (p *signalMux) touch() {
 func (p *signalMux) stop(err error) error {
 	p.once.Do(func() {
 		p.stopErr = err
+		if p.muxCancel != nil {
+			p.muxCancel()
+		}
 		p.mu.Lock()
 		p.stopped = true
+		up := p.up
+		onUpClose := p.onUpClose
 		if p.idleTimer != nil {
 			p.idleTimer.Stop()
 			p.idleTimer = nil
@@ -133,7 +165,12 @@ func (p *signalMux) stop(err error) error {
 		p.conns = map[*signalClientConn]struct{}{}
 		p.mu.Unlock()
 
-		_ = p.up.Close()
+		if up != nil {
+			_ = up.Close()
+		}
+		if onUpClose != nil {
+			onUpClose()
+		}
 		_ = p.ln.Close()
 		for _, pr := range pend {
 			_ = pr.conn.writeResp(proto.SignalResp{ID: pr.id, Error: proto.SignalUnavailable})
@@ -146,10 +183,63 @@ func (p *signalMux) stop(err error) error {
 	return p.stopErr
 }
 
+// ensureUpstream returns the active upstream stream, opening it lazily on first
+// use when the mux was started with serveSignalMuxLazy.
+func (p *signalMux) ensureUpstream() (signalUpstream, error) {
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		return nil, errors.New("signal: mux stopped")
+	}
+	if p.up != nil {
+		up := p.up
+		p.mu.Unlock()
+		return up, nil
+	}
+	p.mu.Unlock()
+
+	p.upOpenMu.Lock()
+	defer p.upOpenMu.Unlock()
+
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		return nil, errors.New("signal: mux stopped")
+	}
+	if p.up != nil {
+		up := p.up
+		p.mu.Unlock()
+		return up, nil
+	}
+	p.mu.Unlock()
+
+	if p.openUp == nil {
+		return nil, ErrSignalNoUpstream
+	}
+	up, onClose, err := p.openUp(p.muxCtx)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		_ = up.Close()
+		if onClose != nil {
+			onClose()
+		}
+		return nil, errors.New("signal: mux stopped")
+	}
+	p.up = up
+	p.onUpClose = onClose
+	p.mu.Unlock()
+	go p.readLoop(up)
+	return up, nil
+}
+
 // readLoop reads upstream responses and routes them to their callers until the
 // upstream ends.
-func (p *signalMux) readLoop() {
-	br := bufio.NewReader(p.up)
+func (p *signalMux) readLoop(up signalUpstream) {
+	br := bufio.NewReader(up)
 	for {
 		var resp proto.SignalResp
 		if err := proto.ReadSignalResp(br, &resp); err != nil {
@@ -233,6 +323,12 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 			continue
 		}
 		local := req.ID
+		up, err := p.ensureUpstream()
+		if err != nil {
+			_ = c.writeResp(proto.SignalResp{ID: local, Error: proto.SignalUnavailable})
+			p.stop(fmt.Errorf("signal: open upstream: %w", err))
+			return
+		}
 		p.mu.Lock()
 		if p.stopped {
 			p.mu.Unlock()
@@ -243,7 +339,7 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 		req.ID = p.nextID
 		p.pending[req.ID] = pendingSignal{conn: c, id: local}
 		p.mu.Unlock()
-		if err := p.writeUpstream(req); err != nil {
+		if err := p.writeUpstream(up, req); err != nil {
 			p.stop(fmt.Errorf("signal: write upstream: %w", err))
 			return
 		}
@@ -252,8 +348,8 @@ func (p *signalMux) serveConn(c *signalClientConn) {
 }
 
 // writeUpstream serializes writes to the shared upstream stdin.
-func (p *signalMux) writeUpstream(req proto.SignalReq) error {
+func (p *signalMux) writeUpstream(up signalUpstream, req proto.SignalReq) error {
 	p.upWriteMu.Lock()
 	defer p.upWriteMu.Unlock()
-	return proto.WriteSignalReq(p.up, req)
+	return proto.WriteSignalReq(up, req)
 }

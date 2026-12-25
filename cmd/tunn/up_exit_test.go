@@ -21,25 +21,22 @@ import (
 	"time"
 
 	"tunn.sh/internal/device/cli"
-	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sysproxy"
-	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
 	"tunn.sh/internal/x/stun"
 )
 
 func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
-	home, _ := statusEnv(t)
+	statusEnv(t)
 	stubUpOS(t, "linux")
 
 	removedFlag := strings.Join([]string{"--exit", "port"}, "-")
 	removedKey := strings.Join([]string{"exit", "port"}, "_")
 
-	// The removed exit port flag and out-of-range --port values (including 65535,
-	// which leaves no room for port+1) exit with usage.
+	// The removed exit port flag, removed `_up` verb, and out-of-range --port
+	// values (including 65535, which leaves no room for port+1) exit with usage.
 	invalidCases := [][]string{
 		{"up", removedFlag, "22880"},
 		{"up", removedFlag, "0"},
@@ -47,10 +44,10 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 		{"up", "--port", "65535"},
 		{"up", "--port", "70000"},
 		{"_up", removedFlag, "22880"},
-		{"_up", removedFlag, "0"},
-		{"_up", "--port", "0"},
-		{"_up", "--port", "65535"},
-		{"_up", "--port", "70000"},
+		{"_up", "--port", "22879"},
+		{"_daemon", "--port", "0"},
+		{"_daemon", "--port", "65535"},
+		{"_daemon", "--port", "70000"},
 	}
 	for _, args := range invalidCases {
 		var out, errb strings.Builder
@@ -59,8 +56,7 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 		}
 	}
 
-	// Default --port 22879 derives exit 127.0.0.1:22880, does not write prefs.json,
-	// and does not include the removed flag in the systemd unit argv.
+	// Default --port 22879 derives exit 127.0.0.1:22880 and persists panel_port in prefs.json.
 	var out, errb strings.Builder
 	if code := runUp([]string{"--port", "22879", "--no-open"}, &out, &errb); code != 0 {
 		t.Fatalf("runUp(--port 22879) exit = %d, want 0 (stderr %q)", code, errb.String())
@@ -75,16 +71,6 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("runUp(22879) output missing %q:\n%s", want, got)
 		}
-	}
-	if _, err := os.Stat(prefs.Path(env.DataDir())); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("runUp unexpectedly wrote prefs.json (stat err = %v)", err)
-	}
-	unitBytes, err := os.ReadFile(usersvc.UnitPath(home, upUnitName))
-	if err != nil {
-		t.Fatalf("read systemd unit: %v", err)
-	}
-	if strings.Contains(string(unitBytes), removedFlag) {
-		t.Errorf("systemd unit should not contain %s:\n%s", removedFlag, unitBytes)
 	}
 
 	// Custom --port 23879 derives exit 127.0.0.1:23880.
@@ -103,20 +89,9 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 			t.Errorf("runUp(23879) output missing %q:\n%s", want, out.String())
 		}
 	}
-	if _, err := os.Stat(prefs.Path(env.DataDir())); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("runUp(23879) unexpectedly wrote prefs.json (stat err = %v)", err)
-	}
-	unitBytes, err = os.ReadFile(usersvc.UnitPath(home, upUnitName))
-	if err != nil {
-		t.Fatalf("read systemd unit (23879): %v", err)
-	}
-	if strings.Contains(string(unitBytes), removedFlag) {
-		t.Errorf("systemd unit (23879) should not contain %s:\n%s", removedFlag, unitBytes)
-	}
 
-	// Live serveUp on 127.0.0.1:23879 binds the exit Mixed proxy on 127.0.0.1:23880,
-	// writes only {"port":23879} to up.json, leaves prefs.json untouched, and reports
-	// 127.0.0.1:23880 in /v1/status without a separate exit port key on device.
+	// Live serveUp on 127.0.0.1:23879 binds the exit Mixed proxy on 127.0.0.1:23880
+	// and reports 127.0.0.1:23880 in /v1/status without a separate exit port key on device.
 	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -128,7 +103,7 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 		doneCh <- serveUp(ctx, upDaemonConfig{
 			Addr:       "127.0.0.1:23879",
 			Relay:      "127.0.0.1:9",
-			LogPath:    upLogPath(),
+			LogPath:    daemonLogFilePath(),
 			Foreground: true,
 			OnReady:    func(bound string) { readyCh <- bound },
 		}, &strings.Builder{})
@@ -150,24 +125,6 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 	})
 	if bound != "127.0.0.1:23879" {
 		t.Fatalf("bound = %q, want 127.0.0.1:23879", bound)
-	}
-
-	rawUp, err := os.ReadFile(upStatePath())
-	if err != nil {
-		t.Fatalf("read up.json: %v", err)
-	}
-	if strings.Contains(string(rawUp), removedKey) {
-		t.Errorf("up.json should not contain %s: %s", removedKey, rawUp)
-	}
-	var upFields map[string]any
-	if err := json.Unmarshal(rawUp, &upFields); err != nil {
-		t.Fatalf("unmarshal up.json: %v", err)
-	}
-	if len(upFields) != 1 || upFields["port"] != float64(23879) {
-		t.Fatalf("up.json fields = %v, want only port=23879", upFields)
-	}
-	if _, err := os.Stat(prefs.Path(env.DataDir())); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("serveUp unexpectedly wrote prefs.json (stat err = %v)", err)
 	}
 
 	resp, err := http.Get("http://127.0.0.1:23879/v1/status")
@@ -198,27 +155,12 @@ func TestUpPortPlusOneDerivationAndFlags(t *testing.T) {
 	}
 	_ = c.Close()
 
-	// localDeviceStatus also derives exit port as port + 1 from upListenAddr().
+	// localDeviceStatus also derives exit port as port + 1 from prefs.json PanelPort.
 	lds := localDeviceStatus()
 	if lds.Exit == nil || lds.Exit.Listen != "127.0.0.1:23880" ||
 		lds.Exit.SOCKS5URL != "socks5h://127.0.0.1:23880" ||
 		lds.Exit.HTTPURL != "http://127.0.0.1:23880" {
 		t.Fatalf("localDeviceStatus().Exit = %+v, want 127.0.0.1:23880", lds.Exit)
-	}
-}
-
-func TestUpStatePortRoundTrip(t *testing.T) {
-	statusEnv(t)
-	want := upState{Port: 22879}
-	if err := saveUpState(upStatePath(), want); err != nil {
-		t.Fatalf("saveUpState: %v", err)
-	}
-	got, ok, err := loadUpState(upStatePath())
-	if err != nil || !ok {
-		t.Fatalf("loadUpState = (%+v, %v, %v), want ok", got, ok, err)
-	}
-	if got != want {
-		t.Fatalf("loadUpState = %+v, want %+v", got, want)
 	}
 }
 
@@ -313,7 +255,7 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 		doneCh <- serveUp(ctx, upDaemonConfig{
 			Addr:       "127.0.0.1:0",
 			Relay:      "127.0.0.1:9",
-			LogPath:    upLogPath(),
+			LogPath:    daemonLogFilePath(),
 			Foreground: true,
 			OnReady:    func(bound string) { readyCh <- bound },
 		}, &stderr)
@@ -336,13 +278,7 @@ func TestUpExitLocalAPIAndMixedProxy(t *testing.T) {
 
 	baseURL := "http://" + addr
 
-	// 1. up.json records only the panel port.
-	st, ok, err := loadUpState(upStatePath())
-	if err != nil || !ok || st.Port <= 0 {
-		t.Fatalf("up.json = (%+v, %v, %v), want positive port", st, ok, err)
-	}
-
-	// 2. GET /v1/status includes exit state.
+	// 1. GET /v1/status includes exit state.
 	resp, err := http.Get(baseURL + "/v1/status")
 	if err != nil {
 		t.Fatalf("GET /v1/status: %v", err)
@@ -509,7 +445,7 @@ func TestUpExitBindFailureReturnsExitErr(t *testing.T) {
 	code := serveUp(context.Background(), upDaemonConfig{
 		Addr:    "127.0.0.1:0",
 		Relay:   "127.0.0.1:9",
-		LogPath: upLogPath(),
+		LogPath: daemonLogFilePath(),
 	}, &stderr)
 	if code != exitErr {
 		t.Fatalf("serveUp with non-loopback exit addr = %d, want %d (stderr %q)", code, exitErr, stderr.String())
@@ -572,7 +508,7 @@ func TestUpExitToggleDoesNotModifyPAC(t *testing.T) {
 		doneCh <- serveUp(ctx, upDaemonConfig{
 			Addr:       "127.0.0.1:0",
 			Relay:      "127.0.0.1:9",
-			LogPath:    upLogPath(),
+			LogPath:    daemonLogFilePath(),
 			Foreground: true,
 			OnReady:    func(bound string) { readyCh <- bound },
 		}, &stderr)
@@ -790,7 +726,7 @@ func TestUpExitExcludesLocalNode(t *testing.T) {
 		doneCh <- serveUp(ctx, upDaemonConfig{
 			Addr:       "127.0.0.1:0",
 			Relay:      "127.0.0.1:9",
-			LogPath:    upLogPath(),
+			LogPath:    daemonLogFilePath(),
 			Foreground: true,
 			OnReady:    func(bound string) { readyCh <- bound },
 		}, &stderr)
@@ -887,7 +823,7 @@ func TestUpExitMixedServerWiresDialTunnToWebProxy(t *testing.T) {
 		doneCh <- serveUp(ctx, upDaemonConfig{
 			Addr:       "127.0.0.1:0",
 			Relay:      "127.0.0.1:9",
-			LogPath:    upLogPath(),
+			LogPath:    daemonLogFilePath(),
 			Foreground: true,
 			OnReady:    func(bound string) { readyCh <- bound },
 		}, &stderr)
@@ -1232,7 +1168,7 @@ func TestUpExitMixedServerWiresDirectHostsAndBypassIP(t *testing.T) {
 		doneCh <- serveUp(ctx, upDaemonConfig{
 			Addr:       "127.0.0.1:0",
 			Relay:      "relay.example.test:2222",
-			LogPath:    upLogPath(),
+			LogPath:    daemonLogFilePath(),
 			Foreground: true,
 			OnReady:    func(bound string) { readyCh <- bound },
 		}, &stderr)
@@ -1356,7 +1292,7 @@ func TestUpExitDirectBypassClearsOnSwitchAndDisable(t *testing.T) {
 		doneCh <- serveUp(ctx, upDaemonConfig{
 			Addr:       "127.0.0.1:0",
 			Relay:      "relay.example.test:2222",
-			LogPath:    upLogPath(),
+			LogPath:    daemonLogFilePath(),
 			Foreground: true,
 			OnReady:    func(bound string) { readyCh <- bound },
 		}, &stderr)

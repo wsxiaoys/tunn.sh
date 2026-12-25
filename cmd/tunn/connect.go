@@ -107,9 +107,13 @@ func runConnect(args []string, stderr io.Writer) int {
 		return exitUsage
 	}
 	shellSet := false
+	relaySet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "shell" {
+		switch f.Name {
+		case "shell":
 			shellSet = true
+		case "relay":
+			relaySet = true
 		}
 	})
 
@@ -165,6 +169,14 @@ func runConnect(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh: cancelled")
 		return exitErr
 	}
+	if relaySet {
+		chosen.Relay = strings.TrimSpace(*relay)
+	}
+	chosen.Node.Enabled = true
+	chosen.Node.Shell = cfg.Shell
+	chosen.Node.PeerRelay = !cfg.NoRelay
+	chosen.Node.MDNS = !cfg.NoMDNS
+	chosen.Node.DirectPort = cfg.DirectPort
 	if err := prefs.Save(cfg.DataDir, chosen); err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: prefs:", err)
 		return exitErr
@@ -220,10 +232,16 @@ func runConnect(args []string, stderr io.Writer) int {
 			bin = exe
 		}
 	}
-	res, err := installDaemon(cfg, bin)
+	res, alreadyRunning, err := ensureDaemon(cfg, bin)
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: daemon:", err)
 		return exitErr
+	}
+	if alreadyRunning {
+		if err := newDaemonClient(daemonSockPath()).nodeReload(context.Background()); err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: reload node:", err)
+			return exitErr
+		}
 	}
 	what := "the login shell (" + LoginShellName() + ")"
 	reinstall := "ssh tunn.sh connect | sh"
@@ -280,11 +298,11 @@ func runConnect(args []string, stderr io.Writer) int {
 	return 0
 }
 
-// runDaemon runs the node loop in the foreground: it is what the installed
-// autostart unit runs (`tunn _daemon --relay …`). It refreshes the managed ssh
-// block on every start (when prefs.json exists), then blocks until interrupted.
-// A second daemon on the same state dir prints the "already running" message
-// and exits 0 (see the refusal branch below).
+// runDaemon runs the unified `tunn _daemon` supervisor in the foreground: it is
+// what the installed autostart unit runs (`tunn _daemon …`). It hosts the
+// Control Plane (daemon.sock + optional 127.0.0.1:<panel_port>), Node
+// subsystem, Device subsystem, and built-in SignalMux under a single process
+// flock ($TUNN_STATE/daemon.pid).
 func runDaemon(args []string, stderr io.Writer) int {
 	fs := newFlagSet("_daemon", usageDaemonInternal, stderr)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
@@ -292,6 +310,8 @@ func runDaemon(args []string, stderr io.Writer) int {
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
 	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
 	directPort := fs.Int("direct-port", 0, "fixed UDP port for direct links (1-65535, 0 = random; env TUNN_DIRECT_PORT)")
+	port := fs.Int("port", upDefaultPort, "loopback port for the local panel and browser proxy")
+	noPanel := fs.Bool("no-panel", false, "disable the loopback HTTP panel listener (daemon.sock remains active)")
 	logPath := fs.String("log", "", "append daemon logs to this file (used by Windows Task Scheduler)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
@@ -302,23 +322,44 @@ func runDaemon(args []string, stderr io.Writer) int {
 		return exitUsage
 	}
 
-	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag, dPort)
+	var supCfg daemonSupervisorConfig
+	supCfg.RelayOverride = *relay
+	supCfg.ShellOverride = *shell
+	supCfg.PeerRelayOverride = *peerRelay
+	supCfg.MDNSOverride = *mdnsFlag
+	supCfg.DirectPortOverride = dPort
+	supCfg.PanelPortOverride = *port
+	supCfg.NoPanel = *noPanel
+	supCfg.LogPath = *logPath
+
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "relay":
+			supCfg.RelaySet = true
+		case "shell":
+			supCfg.ShellSet = true
+		case "peer-relay":
+			supCfg.PeerRelaySet = true
+		case "mdns":
+			supCfg.MDNSSet = true
+		case "direct-port":
+			supCfg.DirectPortSet = true
+		case "port":
+			supCfg.PanelPortSet = true
+		}
+	})
+	if supCfg.PanelPortSet && (*port < 1 || *port > 65534) {
+		fmt.Fprintf(stderr, "tunn.sh: _daemon: invalid --port %d\n", *port)
+		return exitUsage
+	}
+
 	if *logPath != "" {
 		detachDaemonConsole()
-		if err := os.MkdirAll(filepath.Dir(*logPath), 0o755); err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: log dir:", err)
-			return exitErr
-		}
-		rl, err := node.OpenRotatingLog(*logPath, node.DefaultMaxLogBytes)
-		if err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: open log:", err)
-			return exitErr
-		}
-		defer rl.Close()
-		cfg.Log = rl
-		stderr = rl
 	}
-	return runDaemonLoop(cfg, stderr, false)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runUnifiedDaemon(ctx, supCfg, stderr)
 }
 
 // runDaemonLoop is the single foreground node loop shared by `tunn _daemon`

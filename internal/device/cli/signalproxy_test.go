@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -1837,5 +1838,184 @@ func TestStartSignalUpstreamDiscardsStderr(t *testing.T) {
 	}()
 	if cmd.Stderr != nil {
 		t.Fatalf("cmd.Stderr = %T, want nil", cmd.Stderr)
+	}
+}
+
+// TestRunSignalProxyUplinkLazyReuseAndTeardown verifies that when OpenUplink is
+// configured and ready:
+//  1. Binding the socket does NOT open an uplink stream (lazy on first request).
+//  2. Multiple requests reuse the single opened uplink stream (zero SSH spawns).
+//  3. Cancelling ctx closes the uplink stream and removes the Unix socket.
+func TestRunSignalProxyUplinkLazyReuseAndTeardown(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigup")
+	sshLog := filepath.Join(t.TempDir(), "ssh_starts")
+
+	var openCalls atomic.Int32
+	var remoteClosed atomic.Bool
+	cfg := SignalProxyConfig{
+		Relay:            "127.0.0.1:9",
+		SSH:              signalStub(t, sshLog, "30s"),
+		runtimeDir:       rtDir,
+		disableSSH443:    true,
+		Idle:             PersistentSignalIdle,
+		UplinkReady:      func() bool { return true },
+		AllowSSHFallback: false,
+		OpenUplink: func(ctx context.Context) (io.ReadWriteCloser, error) {
+			openCalls.Add(1)
+			local, remote := net.Pipe()
+			go func() {
+				defer func() {
+					_ = remote.Close()
+					remoteClosed.Store(true)
+				}()
+				br := bufio.NewReader(remote)
+				for {
+					var req proto.SignalReq
+					if err := proto.ReadSignalReq(br, &req); err != nil {
+						return
+					}
+					payload, _ := json.Marshal(map[string]string{"echo": req.Target})
+					if err := proto.WriteSignalResp(remote, proto.SignalResp{
+						ID:      req.ID,
+						OK:      true,
+						Payload: payload,
+					}); err != nil {
+						return
+					}
+				}
+			}()
+			return local, nil
+		},
+	}
+
+	sock := cfg.socketPath()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- RunSignalProxy(ctx, cfg) }()
+
+	if err := waitForSignal(ctx, sock); err != nil {
+		t.Fatalf("proxy socket never came up: %v", err)
+	}
+	if n := openCalls.Load(); n != 0 {
+		t.Fatalf("OpenUplink called %d times before first request, want 0 (must be lazy)", n)
+	}
+
+	for _, target := range []string{"node-a", "node-b"} {
+		resp, err := signalRoundTrip(ctx, sock, proto.SignalReq{
+			ID:     1,
+			Op:     proto.SignalOpResolve,
+			Target: target,
+		})
+		if err != nil || !resp.OK {
+			t.Fatalf("signalRoundTrip(%s) = (%+v, %v), want OK", target, resp, err)
+		}
+		if !strings.Contains(string(resp.Payload), target) {
+			t.Fatalf("signalRoundTrip(%s) payload = %s, want %q", target, resp.Payload, target)
+		}
+	}
+
+	if n := openCalls.Load(); n != 1 {
+		t.Fatalf("OpenUplink called %d times for 2 requests, want 1 (stream reuse)", n)
+	}
+	if starts := signalStarts(t, sshLog); starts != 0 {
+		t.Fatalf("SSH fallback started %d times when uplink succeeded, want 0", starts)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunSignalProxy returned %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunSignalProxy did not exit after cancel")
+	}
+	if _, err := os.Stat(sock); !os.IsNotExist(err) {
+		t.Fatalf("socket %s still exists after teardown (err=%v)", sock, err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !remoteClosed.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !remoteClosed.Load() {
+		t.Fatal("uplink stream was not closed on teardown")
+	}
+}
+
+// TestRunSignalProxyUplinkFallbackToSSH verifies that when OpenUplink fails and
+// AllowSSHFallback is true, RunSignalProxy transparently falls back to
+// startSignalUpstream (`ssh -T <relay> signal`).
+func TestRunSignalProxyUplinkFallbackToSSH(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigfb")
+	sshLog := filepath.Join(t.TempDir(), "ssh_starts")
+
+	var openCalls atomic.Int32
+	cfg := SignalProxyConfig{
+		Relay:            "127.0.0.1:9",
+		SSH:              signalStub(t, sshLog, "30s"),
+		runtimeDir:       rtDir,
+		disableSSH443:    true,
+		Idle:             PersistentSignalIdle,
+		UplinkReady:      func() bool { return true },
+		AllowSSHFallback: true,
+		OpenUplink: func(context.Context) (io.ReadWriteCloser, error) {
+			openCalls.Add(1)
+			return nil, errors.New("uplink dropped")
+		},
+	}
+
+	sock := cfg.socketPath()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- RunSignalProxy(ctx, cfg) }()
+
+	if err := waitForSignal(ctx, sock); err != nil {
+		t.Fatalf("proxy socket never came up: %v", err)
+	}
+
+	// Send one request; uplink fails and triggers SSH fallback (which sleeps).
+	reqCtx, reqCancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	_, _ = signalRoundTrip(reqCtx, sock, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"})
+	reqCancel()
+
+	if openCalls.Load() < 1 {
+		t.Fatal("OpenUplink was never attempted before SSH fallback")
+	}
+	if !waitSignalStarts(t, sshLog, 1, 2*time.Second) {
+		t.Fatal("SSH fallback was not spawned after OpenUplink failed")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunSignalProxy did not exit after cancel")
+	}
+}
+
+// TestRunSignalProxyNoUpstreamDoesNotBindSocket verifies that when OpenUplink
+// is configured, UplinkReady returns false, and AllowSSHFallback is false,
+// RunSignalProxy returns ErrSignalNoUpstream without binding signal-<hash>.sock.
+func TestRunSignalProxyNoUpstreamDoesNotBindSocket(t *testing.T) {
+	t.Parallel()
+	rtDir := shortTempDir(t, "signo")
+	cfg := SignalProxyConfig{
+		Relay:            "127.0.0.1:9",
+		runtimeDir:       rtDir,
+		disableSSH443:    true,
+		OpenUplink:       func(context.Context) (io.ReadWriteCloser, error) { return nil, errors.New("unused") },
+		UplinkReady:      func() bool { return false },
+		AllowSSHFallback: false,
+	}
+	err := RunSignalProxy(context.Background(), cfg)
+	if !errors.Is(err, ErrSignalNoUpstream) {
+		t.Fatalf("RunSignalProxy err = %v, want ErrSignalNoUpstream", err)
+	}
+	if _, statErr := os.Stat(cfg.socketPath()); !os.IsNotExist(statErr) {
+		t.Fatalf("socket %s should not be bound when no upstream is available (stat err=%v)", cfg.socketPath(), statErr)
 	}
 }
