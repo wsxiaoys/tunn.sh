@@ -92,6 +92,12 @@ type Config struct {
 	// listener (and its session-resume manager) is constructed.
 	OnDirectListener func(*listener.Listener)
 
+	// SignalOpener, when non-nil, is attached to the live relay yamux session
+	// whenever the server's TypeWelcome advertises SignalStream, and detached
+	// when the session ends. This lets a host (e.g. the unified local daemon's
+	// SignalMux) open StreamSignal streams over the node's existing uplink.
+	SignalOpener *SignalOpener
+
 	// hooks injects test seams without mutating package-level state. Nil in
 	// production; every accessor on *nodeHooks is nil-safe.
 	hooks *nodeHooks

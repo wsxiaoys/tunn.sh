@@ -268,6 +268,14 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	// on this stream; clear it when the connection ends.
 	srv.setControl(ctrl)
 	defer srv.setControl(nil)
+	if cfg.SignalOpener != nil {
+		if w.SignalStream {
+			cfg.SignalOpener.set(sess)
+			defer cfg.SignalOpener.clear(sess)
+		} else {
+			cfg.SignalOpener.set(nil)
+		}
+	}
 	// Inject room ID, live-counts opt-in, and authorized recipients BEFORE
 	// attaching the control stream so the initial sealed agent snapshot has
 	// them populated.

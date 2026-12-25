@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 
@@ -35,25 +36,47 @@ func (s *Server) cmdSignal(sess ssh.Session) int {
 // cmdSignalWith is cmdSignal with an explicit context, so a test can drive it
 // without a real ssh session context.
 func (s *Server) cmdSignalWith(ctx context.Context, sess ssh.Session) int {
-	key := sessionKey(sess)
-	ip := clientIP(sess.RemoteAddr())
+	s.ServeSignalStream(ctx, sessionKey(sess), clientIP(sess.RemoteAddr()), sess)
+	return 0
+}
+
+// ServeSignalStream serves the persistent, multiplexed NDJSON signaling
+// protocol on rw for caller key and source ip. It reads SignalReq lines until
+// rw hits EOF, an error occurs, or ctx is canceled, runs up to
+// maxSignalInflight requests concurrently, and writes SignalResp lines back
+// serialized by a mutex. It waits for in-flight handlers before returning.
+func (s *Server) ServeSignalStream(ctx context.Context, key, ip string, rw io.ReadWriteCloser) {
+	// If ctx is canceled while ReadSignalReq is blocked waiting for the next
+	// request, close rw so the read unblocks cleanly instead of leaking the
+	// goroutine.
+	done := make(chan struct{})
+	defer close(done)
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = rw.Close()
+			case <-done:
+			}
+		}()
+	}
 
 	sem := make(chan struct{}, maxSignalInflight)
 	var (
 		wmu sync.Mutex
 		wg  sync.WaitGroup
 	)
-	br := bufio.NewReader(sess)
+	br := bufio.NewReader(rw)
 	for {
 		var req proto.SignalReq
 		if err := proto.ReadSignalReq(br, &req); err != nil {
-			break // EOF or the session ended
+			break // EOF or the stream ended
 		}
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			wg.Wait()
-			return 0
+			return
 		}
 		wg.Add(1)
 		go func(req proto.SignalReq) {
@@ -61,15 +84,14 @@ func (s *Server) cmdSignalWith(ctx context.Context, sess ssh.Session) int {
 			defer func() { <-sem }()
 			resp := s.handleSignal(ctx, key, ip, req)
 			wmu.Lock()
-			err := proto.WriteSignalResp(sess, resp)
+			err := proto.WriteSignalResp(rw, resp)
 			wmu.Unlock()
 			if err != nil {
-				_ = sess.Close()
+				_ = rw.Close()
 			}
 		}(req)
 	}
 	wg.Wait()
-	return 0
 }
 
 // handleSignal runs one signal request and builds its response. An op that ran
