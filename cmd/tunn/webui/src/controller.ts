@@ -2,7 +2,6 @@ import { useCallback, useEffect, useReducer, useRef } from "react";
 import {
   ApiHttpError,
   fetchExit,
-  fetchNodeConfig,
   fetchPingCache,
   fetchRewritePrompt,
   fetchStatus,
@@ -10,12 +9,10 @@ import {
   postDeviceAction,
   postExit,
   postNodeAction,
-  postNodeConfig,
   postPing,
   postRewrite,
   postWeb,
   type ExitUpdateReq,
-  type NodeConfigUpdateReq,
   type RewriteReq,
 } from "./api";
 import type { PanelTab } from "./components/Topbar";
@@ -45,7 +42,6 @@ export interface PanelController {
   startNode: () => Promise<void>;
   stopNode: () => Promise<void>;
   reloadNode: () => Promise<void>;
-  updateNodeConfig: (payload: NodeConfigUpdateReq) => Promise<boolean>;
   startDevice: () => Promise<void>;
   stopDevice: () => Promise<void>;
 }
@@ -82,21 +78,11 @@ export function usePanelController(activeTab: PanelTab = "topology"): PanelContr
     }
   }, []);
 
-  const loadNodeConfig = useCallback(async () => {
-    try {
-      const cfg = await fetchNodeConfig();
-      dispatch({ type: "NODE_CONFIG_LOADED", data: cfg });
-    } catch {
-      // Ignore 404 or transient errors when talking to older backends/mocks.
-    }
-  }, []);
-
   const refreshAll = useCallback(() => {
     void loadStatus();
     void loadExit(true);
     void loadPingCache();
-    void loadNodeConfig();
-  }, [loadStatus, loadExit, loadPingCache, loadNodeConfig]);
+  }, [loadStatus, loadExit, loadPingCache]);
 
   const toggleWeb = useCallback(async () => {
     const cur = stateRef.current;
@@ -250,7 +236,7 @@ export function usePanelController(activeTab: PanelTab = "topology"): PanelContr
       dispatch({ type: "NODE_ACTION_START" });
       try {
         await postNodeAction(action);
-        await Promise.all([loadStatus(), loadNodeConfig()]);
+        await loadStatus();
         dispatch({ type: "NODE_ACTION_DONE" });
       } catch (err) {
         dispatch({
@@ -259,32 +245,12 @@ export function usePanelController(activeTab: PanelTab = "topology"): PanelContr
         });
       }
     },
-    [loadStatus, loadNodeConfig],
+    [loadStatus],
   );
 
   const startNode = useCallback(() => runNodeAction("start"), [runNodeAction]);
   const stopNode = useCallback(() => runNodeAction("stop"), [runNodeAction]);
   const reloadNode = useCallback(() => runNodeAction("reload"), [runNodeAction]);
-
-  const updateNodeConfig = useCallback(
-    async (payload: NodeConfigUpdateReq): Promise<boolean> => {
-      if (stateRef.current.nodeConfig.busy) return false;
-      dispatch({ type: "NODE_CONFIG_SAVE_START" });
-      try {
-        const updated = await postNodeConfig(payload);
-        dispatch({ type: "NODE_CONFIG_SAVE_SUCCESS", data: updated });
-        void loadStatus();
-        return true;
-      } catch (err) {
-        dispatch({
-          type: "NODE_CONFIG_SAVE_ERROR",
-          error: `Failed to save node settings: ${errorMessage(err)}`,
-        });
-        return false;
-      }
-    },
-    [loadStatus],
-  );
 
   const runDeviceAction = useCallback(
     async (action: "start" | "stop") => {
@@ -332,7 +298,6 @@ export function usePanelController(activeTab: PanelTab = "topology"): PanelContr
     void loadStatus();
     void loadExit(false);
     void loadPingCache();
-    void loadNodeConfig();
     const timer = window.setInterval(() => {
       void loadStatus();
     }, STATUS_POLL_MS);
@@ -340,7 +305,7 @@ export function usePanelController(activeTab: PanelTab = "topology"): PanelContr
     return () => {
       window.clearInterval(timer);
     };
-  }, [loadStatus, loadExit, loadPingCache, loadNodeConfig]);
+  }, [loadStatus, loadExit, loadPingCache]);
 
   useEffect(() => {
     if (activeTab === "device") {
@@ -380,7 +345,6 @@ export function usePanelController(activeTab: PanelTab = "topology"): PanelContr
     startNode,
     stopNode,
     reloadNode,
-    updateNodeConfig,
     startDevice,
     stopDevice,
   };

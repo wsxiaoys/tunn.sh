@@ -25,11 +25,8 @@ import (
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
-	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
-	"tunn.sh/internal/skill"
-	"tunn.sh/internal/sshconfig"
 	"tunn.sh/internal/webproxy"
 	"tunn.sh/internal/x/link/listener"
 )
@@ -898,7 +895,6 @@ func (d *daemonSupervisor) buildMux() *http.ServeMux {
 	mux.HandleFunc("/v1/web/rewrite-prompt", d.handleDeviceWebRewritePrompt)
 	mux.HandleFunc("/v1/exit", d.handleDeviceExit)
 	mux.HandleFunc("/v1/ping", d.handlePing)
-	mux.HandleFunc("/v1/node/config", d.handleNodeConfig)
 	mux.HandleFunc("/v1/node/start", d.handleNodeStart)
 	mux.HandleFunc("/v1/node/stop", d.handleNodeStop)
 	mux.HandleFunc("/v1/node/reload", d.handleNodeReload)
@@ -1037,96 +1033,6 @@ func (d *daemonSupervisor) handlePing(w http.ResponseWriter, r *http.Request) {
 	d.pingRT.handlePing(w, r)
 }
 
-type shellOption struct {
-	Value     string `json:"value"`
-	Label     string `json:"label"`
-	Installed bool   `json:"installed"`
-}
-
-type nodeConfigResp struct {
-	Relay        string        `json:"relay"`
-	PanelPort    int           `json:"panel_port"`
-	Enabled      bool          `json:"enabled"`
-	Shell        string        `json:"shell"`
-	PeerRelay    bool          `json:"peer_relay"`
-	MDNS         bool          `json:"mdns"`
-	DirectPort   int           `json:"direct_port"`
-	SSHConfig    bool          `json:"ssh_config"`
-	Skill        bool          `json:"skill"`
-	AutoUpdate   bool          `json:"auto_update"`
-	SSH443       bool          `json:"ssh_443"`
-	ShellOptions []shellOption `json:"shell_options"`
-}
-
-type nodeConfigUpdateReq struct {
-	Shell      *string `json:"shell,omitempty"`
-	PeerRelay  *bool   `json:"peer_relay,omitempty"`
-	MDNS       *bool   `json:"mdns,omitempty"`
-	DirectPort *int    `json:"direct_port,omitempty"`
-	SSHConfig  *bool   `json:"ssh_config,omitempty"`
-	Skill      *bool   `json:"skill,omitempty"`
-	AutoUpdate *bool   `json:"auto_update,omitempty"`
-	SSH443     *bool   `json:"ssh_443,omitempty"`
-}
-
-func buildShellOptions() []shellOption {
-	opts := []shellOption{
-		{
-			Value:     "",
-			Label:     fmt.Sprintf("Login shell (%s)", LoginShellName()),
-			Installed: true,
-		},
-	}
-	for _, m := range muxer.All() {
-		if m.AttachCmd() == "" {
-			continue
-		}
-		_, err := lookPath(m.Name())
-		opts = append(opts, shellOption{
-			Value:     m.AttachCmd(),
-			Label:     m.Name(),
-			Installed: err == nil,
-		})
-	}
-	return opts
-}
-
-func isAllowedHTTPShell(shell string) bool {
-	if shell == "" {
-		return true
-	}
-	for _, m := range muxer.All() {
-		if m.AttachCmd() == "" {
-			continue
-		}
-		if shell == m.AttachCmd() || shell == m.Name() {
-			return true
-		}
-	}
-	return false
-}
-
-func (d *daemonSupervisor) buildNodeConfigResp(p prefs.Prefs) nodeConfigResp {
-	port := d.panelPort
-	if port == 0 {
-		port = d.effectivePanelPort()
-	}
-	return nodeConfigResp{
-		Relay:        d.effectiveRelay(),
-		PanelPort:    port,
-		Enabled:      p.Node.Enabled || d.isNodeRunning(),
-		Shell:        p.Node.Shell,
-		PeerRelay:    p.Node.PeerRelay,
-		MDNS:         p.Node.MDNS,
-		DirectPort:   p.Node.DirectPort,
-		SSHConfig:    p.SSHConfig,
-		Skill:        p.Skill,
-		AutoUpdate:   p.AutoUpdate,
-		SSH443:       p.SSH443,
-		ShellOptions: buildShellOptions(),
-	}
-}
-
 func (d *daemonSupervisor) persistPrefs(mutate func(*prefs.Prefs)) error {
 	d.prefsMu.Lock()
 	defer d.prefsMu.Unlock()
@@ -1137,130 +1043,6 @@ func (d *daemonSupervisor) persistPrefs(mutate func(*prefs.Prefs)) error {
 	}
 	mutate(&p)
 	return prefs.Save(dataDir, p)
-}
-
-func (d *daemonSupervisor) handleNodeConfig(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		d.prefsMu.Lock()
-		p, err := prefs.Load(env.DataDir())
-		d.prefsMu.Unlock()
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("load prefs: %v", err))
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(d.buildNodeConfigResp(p))
-		return
-
-	case http.MethodPost:
-		var req nodeConfigUpdateReq
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
-			writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
-			return
-		}
-		if req.Shell != nil {
-			val := strings.TrimSpace(*req.Shell)
-			*req.Shell = val
-			if !isUnixSocketRequest(r.Context()) && !isAllowedHTTPShell(val) {
-				writeJSONError(w, http.StatusBadRequest, "arbitrary shell commands are not allowed over HTTP; choose a known muxer or login shell")
-				return
-			}
-		}
-		if req.DirectPort != nil && (*req.DirectPort < 0 || *req.DirectPort > 65535) {
-			writeJSONError(w, http.StatusBadRequest, "invalid direct_port: must be 0 or 1-65535")
-			return
-		}
-
-		d.prefsMu.Lock()
-		dataDir := env.DataDir()
-		p, err := prefs.Load(dataDir)
-		if err != nil {
-			d.prefsMu.Unlock()
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("load prefs: %v", err))
-			return
-		}
-
-		var runtimeChanged, sshConfigChanged, skillChanged bool
-		if req.Shell != nil && *req.Shell != p.Node.Shell {
-			p.Node.Shell = *req.Shell
-			runtimeChanged = true
-		}
-		if req.PeerRelay != nil && *req.PeerRelay != p.Node.PeerRelay {
-			p.Node.PeerRelay = *req.PeerRelay
-			runtimeChanged = true
-		}
-		if req.MDNS != nil && *req.MDNS != p.Node.MDNS {
-			p.Node.MDNS = *req.MDNS
-			runtimeChanged = true
-		}
-		if req.DirectPort != nil && *req.DirectPort != p.Node.DirectPort {
-			p.Node.DirectPort = *req.DirectPort
-			runtimeChanged = true
-		}
-		if req.SSH443 != nil && *req.SSH443 != p.SSH443 {
-			p.SSH443 = *req.SSH443
-			runtimeChanged = true
-		}
-		if req.SSHConfig != nil && *req.SSHConfig != p.SSHConfig {
-			p.SSHConfig = *req.SSHConfig
-			sshConfigChanged = true
-		}
-		if req.Skill != nil && *req.Skill != p.Skill {
-			p.Skill = *req.Skill
-			skillChanged = true
-		}
-		if req.AutoUpdate != nil {
-			p.AutoUpdate = *req.AutoUpdate
-		}
-
-		if err := prefs.Save(dataDir, p); err != nil {
-			d.prefsMu.Unlock()
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save prefs: %v", err))
-			return
-		}
-		d.prefsMu.Unlock()
-
-		if sshConfigChanged {
-			if p.SSHConfig {
-				if _, err := node.InstallSSHConfig(d.buildNodeConfig(false)); err != nil {
-					fmt.Fprintf(d.nodeLog, "ssh config install failed: %v\n", err)
-				}
-			} else if home, err := os.UserHomeDir(); err == nil && home != "" {
-				if _, err := sshconfig.Remove(filepath.Join(home, ".ssh", "config")); err != nil {
-					fmt.Fprintf(d.nodeLog, "ssh config remove failed: %v\n", err)
-				}
-			}
-		}
-
-		if skillChanged {
-			if !p.Skill {
-				if _, err := skill.Uninstall(); err != nil {
-					fmt.Fprintf(d.nodeLog, "skill uninstall failed: %v\n", err)
-				}
-			} else if st := node.Status(statusConfig()); skill.ValidRoom(st.Room) {
-				if err := skill.InstallRoom(st.Room); err != nil {
-					fmt.Fprintf(d.nodeLog, "skill install failed: %v\n", err)
-				}
-			}
-		}
-
-		if runtimeChanged && d.isNodeRunning() {
-			d.reloadNode()
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(d.buildNodeConfigResp(p))
-		return
-
-	default:
-		w.Header().Set("Allow", "GET, POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-	}
 }
 
 func (d *daemonSupervisor) handleNodeStart(w http.ResponseWriter, r *http.Request) {

@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "re
 import { DeviceCard } from "./components/DeviceCard";
 import { LogsCard } from "./components/LogsCard";
 import { NodeCard } from "./components/NodeCard";
-import { NodeConfigCard } from "./components/NodeConfigCard";
 import { ProxyCard } from "./components/ProxyCard";
 import { RewritePromptBanner } from "./components/RewritePromptBanner";
 import { Topbar, type PanelTab } from "./components/Topbar";
@@ -45,7 +44,6 @@ export function App() {
     startNode,
     stopNode,
     reloadNode,
-    updateNodeConfig,
     startDevice,
     stopDevice,
   } = usePanelController(activeTab);
@@ -196,23 +194,14 @@ export function App() {
             className="tab-panel"
           >
             <div className="device-grid">
-              <div className="device-right-col">
-                <NodeCard
-                  status={state.status}
-                  actionBusy={state.nodeAction.busy}
-                  actionError={state.nodeAction.error}
-                  onStart={() => void startNode()}
-                  onStop={() => void stopNode()}
-                  onReload={() => void reloadNode()}
-                />
-                <NodeConfigCard
-                  config={state.nodeConfig.data}
-                  busy={state.nodeConfig.busy}
-                  error={state.nodeConfig.error}
-                  saved={state.nodeConfig.saved}
-                  onUpdate={updateNodeConfig}
-                />
-              </div>
+              <NodeCard
+                status={state.status}
+                actionBusy={state.nodeAction.busy}
+                actionError={state.nodeAction.error}
+                onStart={() => void startNode()}
+                onStop={() => void stopNode()}
+                onReload={() => void reloadNode()}
+              />
               <LogsCard
                 title="Node Logs"
                 lines={state.nodeLogs.lines}

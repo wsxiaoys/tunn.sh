@@ -1320,7 +1320,7 @@ pre,
   background: var(--kb-err-soft);
 }
 
-/* ── Node Tab Header with Critter & Config Toggles ── */
+/* ── Node Tab Header with Critter ── */
 
 .node-hero-row {
   display: flex;
@@ -1337,47 +1337,6 @@ pre,
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-}
-
-.node-config-toggles {
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--kb-border-subtle);
-}
-
-.config-toggle-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 9px 12px;
-  border-bottom: 1px solid var(--kb-border-subtle);
-  background: var(--kb-surface);
-}
-
-.config-toggle-row:last-child {
-  border-bottom: 0;
-}
-
-.config-toggle-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.config-toggle-title {
-  font-family: var(--font-display);
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--kb-ink);
-}
-
-.config-toggle-hint {
-  font-size: 12px;
-  color: var(--kb-ink-muted);
 }
 
 .critter-frame {

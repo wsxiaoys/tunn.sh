@@ -1,6 +1,5 @@
 import type {
   ExitStatus,
-  NodeConfig,
   PingResult,
   RewritePrompt,
   StatusReport,
@@ -18,12 +17,6 @@ export interface LogStreamSlice {
 export interface AppState {
   connection: ConnectionState;
   status: StatusReport | null;
-  nodeConfig: {
-    data: NodeConfig | null;
-    busy: boolean;
-    error: string;
-    saved: boolean;
-  };
   nodeAction: {
     busy: boolean;
     error: string;
@@ -64,12 +57,6 @@ export interface AppState {
 export const initialState: AppState = {
   connection: "connecting",
   status: null,
-  nodeConfig: {
-    data: null,
-    busy: false,
-    error: "",
-    saved: false,
-  },
   nodeAction: {
     busy: false,
     error: "",
@@ -118,10 +105,6 @@ export const initialState: AppState = {
 export type Action =
   | { type: "STATUS_LOADED"; data: StatusReport }
   | { type: "STATUS_ERROR" }
-  | { type: "NODE_CONFIG_LOADED"; data: NodeConfig }
-  | { type: "NODE_CONFIG_SAVE_START" }
-  | { type: "NODE_CONFIG_SAVE_SUCCESS"; data: NodeConfig }
-  | { type: "NODE_CONFIG_SAVE_ERROR"; error: string }
   | { type: "NODE_ACTION_START" }
   | { type: "NODE_ACTION_DONE" }
   | { type: "NODE_ACTION_ERROR"; error: string }
@@ -230,48 +213,6 @@ export function reducer(state: AppState, action: Action): AppState {
       return {
         ...state,
         connection: "error",
-      };
-
-    case "NODE_CONFIG_LOADED":
-      return {
-        ...state,
-        nodeConfig: {
-          ...state.nodeConfig,
-          data: action.data,
-        },
-      };
-
-    case "NODE_CONFIG_SAVE_START":
-      return {
-        ...state,
-        nodeConfig: {
-          ...state.nodeConfig,
-          busy: true,
-          error: "",
-          saved: false,
-        },
-      };
-
-    case "NODE_CONFIG_SAVE_SUCCESS":
-      return {
-        ...state,
-        nodeConfig: {
-          data: action.data,
-          busy: false,
-          error: "",
-          saved: true,
-        },
-      };
-
-    case "NODE_CONFIG_SAVE_ERROR":
-      return {
-        ...state,
-        nodeConfig: {
-          ...state.nodeConfig,
-          busy: false,
-          error: action.error,
-          saved: false,
-        },
       };
 
     case "NODE_ACTION_START":
