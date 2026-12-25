@@ -40,7 +40,7 @@ func (m *directMesh) startDaemonSubprocess(t *testing.T) *daemonProc {
 	}
 
 	log := &syncBuf{}
-	cmd := exec.Command(clientBin, "_daemon", "--relay", fmt.Sprintf("127.0.0.1:%d", m.holderPort))
+	cmd := exec.Command(clientBin, "_daemon", "--no-panel", "--relay", fmt.Sprintf("127.0.0.1:%d", m.holderPort))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.nodeCfg,
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-node"),

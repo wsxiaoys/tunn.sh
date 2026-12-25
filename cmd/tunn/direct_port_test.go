@@ -38,7 +38,7 @@ func TestDirectPortFlagAndEnv(t *testing.T) {
 		base []string
 	}{
 		{name: "connect -f", base: []string{"connect", "-f"}},
-		{name: "_daemon", base: []string{"_daemon"}},
+		{name: "_daemon", base: []string{"_daemon", "--no-panel"}},
 	}
 
 	for _, verb := range verbs {

@@ -358,7 +358,7 @@ func (m *managedNode) startLocked() error {
 	// the newly bound port rather than a previous incarnation's port.
 	_ = os.Remove(filepath.Join(m.nodeState, "daemon.json"))
 
-	args := []string{"_daemon", "--relay", m.relayAddr}
+	args := []string{"_daemon", "--no-panel", "--relay", m.relayAddr}
 	if m.peerRelay {
 		args = append(args, "--peer-relay=true")
 	} else {

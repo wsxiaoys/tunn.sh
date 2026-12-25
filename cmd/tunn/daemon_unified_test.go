@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -27,6 +28,45 @@ import (
 	"tunn.sh/internal/usersvc"
 )
 
+// freeTestPanelPort returns an unused loopback TCP port in 1..65534 so tests
+// never collide with 127.0.0.1:22879 on the host.
+func freeTestPanelPort(t *testing.T) int {
+	t.Helper()
+	for range 16 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("allocate ephemeral panel port: %v", err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		if port >= 1 && port <= 65534 {
+			return port
+		}
+	}
+	t.Fatal("could not allocate ephemeral panel port <= 65534")
+	return 0
+}
+
+// occupyTestPanelPort holds a loopback TCP listener open for the duration of
+// the test and returns its port (guaranteed in 1..65534).
+func occupyTestPanelPort(t *testing.T) int {
+	t.Helper()
+	for range 16 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen ephemeral occupied port: %v", err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		if port >= 1 && port <= 65534 {
+			t.Cleanup(func() { _ = ln.Close() })
+			return port
+		}
+		_ = ln.Close()
+	}
+	t.Fatal("could not occupy ephemeral panel port <= 65534")
+	return 0
+}
+
 // startTestUnifiedDaemon launches runUnifiedDaemon in-process on ephemeral
 // loopback ports with stubbed runNode / signal / PAC seams.
 func startTestUnifiedDaemon(
@@ -38,6 +78,7 @@ func startTestUnifiedDaemon(
 	saveUpSeams(t)
 	origRunNode := runNode
 	t.Cleanup(func() { runNode = origRunNode })
+	upDefaultPort = freeTestPanelPort(t)
 
 	if nodeFn != nil {
 		runNode = nodeFn
@@ -919,5 +960,133 @@ func TestStatusJSONByteEqualToLocalAPI(t *testing.T) {
 	}
 	if !strings.HasSuffix(rep.Device.LogPath, "daemon.log") {
 		t.Errorf("offline status device.log_path = %q, want suffix daemon.log", rep.Device.LogPath)
+	}
+}
+
+// TestUnifiedDaemonPanelPortOccupiedFallback verifies that in pure-Node mode
+// without an explicit --port flag, an already-occupied panel port does not
+// abort daemon startup: the daemon falls back to daemon.sock-only (PanelPort==0),
+// runs Node normally, and rejects POST /v1/device/start with 409 Conflict.
+func TestUnifiedDaemonPanelPortOccupiedFallback(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	occupiedPort := occupyTestPanelPort(t)
+
+	p := prefs.Default()
+	p.Node.Enabled = true
+	p.Device.Enabled = false
+	p.PanelPort = occupiedPort
+	if err := prefs.Save(env.DataDir(), p); err != nil {
+		t.Fatal(err)
+	}
+
+	nodeStarted := make(chan struct{}, 1)
+	panelAddr, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, func(ctx context.Context, cfg node.Config) error {
+		select {
+		case nodeStarted <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil
+	})
+
+	if panelAddr != "" {
+		t.Fatalf("panelAddr = %q, want empty when default panel port is occupied in pure-Node mode", panelAddr)
+	}
+	if sockPath == "" {
+		t.Fatal("daemon.sock was not bound")
+	}
+
+	select {
+	case <-nodeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("node did not start after panel port fallback")
+	}
+
+	dc := newDaemonClient(sockPath)
+	raw, ok := dc.fetchStatus()
+	if !ok {
+		t.Fatal("GET /v1/status over daemon.sock failed")
+	}
+	var rep statusReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if !rep.Running || !rep.NodeEnabled || rep.DeviceEnabled || rep.PanelPort != 0 {
+		t.Fatalf("status = (Running=%v NodeEnabled=%v DeviceEnabled=%v PanelPort=%d), want true/true/false/0",
+			rep.Running, rep.NodeEnabled, rep.DeviceEnabled, rep.PanelPort)
+	}
+
+	resp, err := dc.httpClient(5*time.Second).Post("http://daemon/v1/device/start", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /v1/device/start: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "--port") {
+		t.Fatalf("POST /v1/device/start = %d %q, want 409 mentioning --port", resp.StatusCode, string(body))
+	}
+}
+
+// TestUnifiedDaemonPanelPortOccupiedFailsWhenExplicitOrDevice verifies that an
+// occupied panel port still fails startup with exitErr when either --port was
+// explicitly specified or Device is enabled in prefs.json.
+func TestUnifiedDaemonPanelPortOccupiedFailsWhenExplicitOrDevice(t *testing.T) {
+	cases := []struct {
+		name          string
+		deviceEnabled bool
+		panelPortSet  bool
+	}{
+		{name: "explicit_port_flag", deviceEnabled: false, panelPortSet: true},
+		{name: "device_enabled", deviceEnabled: true, panelPortSet: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			statusEnv(t)
+			saveUpSeams(t)
+			origRunNode := runNode
+			t.Cleanup(func() { runNode = origRunNode })
+			runNode = func(ctx context.Context, _ node.Config) error {
+				<-ctx.Done()
+				return nil
+			}
+			upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+
+			occupiedPort := occupyTestPanelPort(t)
+
+			p := prefs.Default()
+			p.Node.Enabled = true
+			p.Device.Enabled = tc.deviceEnabled
+			p.PanelPort = occupiedPort
+			if err := prefs.Save(env.DataDir(), p); err != nil {
+				t.Fatal(err)
+			}
+
+			cfg := daemonSupervisorConfig{}
+			if tc.panelPortSet {
+				cfg.PanelPortOverride = occupiedPort
+				cfg.PanelPortSet = true
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var stderr strings.Builder
+			code := runUnifiedDaemon(ctx, cfg, &stderr)
+			if code != exitErr {
+				t.Fatalf("runUnifiedDaemon exit = %d, want %d (stderr=%q)", code, exitErr, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "listen 127.0.0.1:") {
+				t.Errorf("stderr = %q, want listen error", stderr.String())
+			}
+		})
 	}
 }
