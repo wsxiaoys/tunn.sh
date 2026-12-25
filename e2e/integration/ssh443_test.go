@@ -25,11 +25,13 @@ func startNodeOver443(t *testing.T, m *mesh, id string, mode, wsURL string) *syn
 	dead := freePort(t)
 	key := filepath.Join(m.dir, id)
 	log := &syncBuf{}
+	stateDir := filepath.Join(m.dir, "cache-"+id)
+	stopTail := tailDaemonLog(t, stateDir, log)
 	cmd := exec.Command(clientBin, "_daemon", "--no-panel", "--relay", fmt.Sprintf("127.0.0.1:%d", dead))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id]+" -i "+key,
-		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
-		"TUNN_STATE="+filepath.Join(m.dir, "cache-"+id),
+		"TUNN_CACHE="+stateDir,
+		"TUNN_STATE="+stateDir,
 		"HOME="+filepath.Join(m.dir, "home-"+id),
 		"TUNN_SSH_443="+mode,
 		"TUNN_SSH_443_URL="+wsURL,
@@ -43,6 +45,7 @@ func startNodeOver443(t *testing.T, m *mesh, id string, mode, wsURL string) *syn
 	t.Cleanup(func() {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		_ = cmd.Wait()
+		stopTail()
 		if t.Failed() {
 			t.Logf("%s log:\n%s", id, log.String())
 		}
@@ -99,11 +102,13 @@ func TestNodeNoFallbackWhenOff(t *testing.T) {
 	dead := freePort(t)
 	key := filepath.Join(m.dir, "mac")
 	log := &syncBuf{}
+	stateDir := filepath.Join(m.dir, "cache-mac")
+	stopTail := tailDaemonLog(t, stateDir, log)
 	cmd := exec.Command(clientBin, "_daemon", "--no-panel", "--relay", fmt.Sprintf("127.0.0.1:%d", dead))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg["mac"]+" -i "+key,
-		"TUNN_CACHE="+filepath.Join(m.dir, "cache-mac"),
-		"TUNN_STATE="+filepath.Join(m.dir, "cache-mac"),
+		"TUNN_CACHE="+stateDir,
+		"TUNN_STATE="+stateDir,
 		"HOME="+filepath.Join(m.dir, "home-mac"),
 		"TUNN_SSH_443=off",
 	)
@@ -122,6 +127,7 @@ func TestNodeNoFallbackWhenOff(t *testing.T) {
 		case <-exited:
 		case <-time.After(10 * time.Second):
 		}
+		stopTail()
 		if t.Failed() {
 			t.Logf("mac log:\n%s", log.String())
 		}

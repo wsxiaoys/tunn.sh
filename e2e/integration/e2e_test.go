@@ -384,18 +384,109 @@ func (m *mesh) connect(id string, extraEnv ...string) *exec.Cmd {
 	return m.connectArgs(id, "", extraEnv...)
 }
 
+// seedPanelPort pre-populates <dataDir>/prefs.json with a free loopback
+// panel_port if one is not already configured, so parallel test daemons
+// started via `connect --foreground` never collide on the default panel port.
+func seedPanelPort(t *testing.T, dataDir string) {
+	t.Helper()
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prefsPath := filepath.Join(dataDir, "prefs.json")
+	var raw map[string]any
+	if b, err := os.ReadFile(prefsPath); err == nil {
+		if err := json.Unmarshal(b, &raw); err == nil {
+			if p, ok := raw["panel_port"].(float64); ok && p >= 1 && p <= 65534 {
+				return
+			}
+		}
+	}
+	if raw == nil {
+		raw = map[string]any{}
+	}
+	raw["panel_port"] = freePort(t)
+	b, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prefsPath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// tailDaemonLog polls <stateDir>/daemon.log and appends new bytes to dst
+// until the returned stop function is called. Calling stop performs one final
+// drain so lines written just before process exit are captured.
+func tailDaemonLog(t *testing.T, stateDir string, dst *syncBuf) func() {
+	t.Helper()
+	logPath := filepath.Join(stateDir, "daemon.log")
+	var offset int64
+	if info, err := os.Stat(logPath); err == nil {
+		offset = info.Size()
+	}
+	readNew := func() {
+		f, err := os.Open(logPath)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		if info, err := f.Stat(); err == nil && info.Size() < offset {
+			offset = 0
+		}
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return
+		}
+		b, _ := io.ReadAll(f)
+		if len(b) > 0 {
+			offset += int64(len(b))
+			_, _ = dst.Write(b)
+		}
+	}
+
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				readNew()
+			case <-stopCh:
+				readNew()
+				return
+			}
+		}
+	}()
+
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			close(stopCh)
+			<-doneCh
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
 // connectArgs is connect with flags, as typed in a local shell after
 // `ssh tunnsrv connect`.
 func (m *mesh) connectArgs(id, flags string, extraEnv ...string) *exec.Cmd {
 	m.t.Helper()
 	log := &syncBuf{}
 	m.logs[id] = log
+	stateDir := filepath.Join(m.dir, "cache-"+id)
+	dataDir := filepath.Join(m.dir, "data-"+id)
+	seedPanelPort(m.t, dataDir)
+	stopTail := tailDaemonLog(m.t, stateDir, log)
 	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s connect --foreground %s | sh", m.cfg[id], host, flags))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id],
-		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
-		"TUNN_STATE="+filepath.Join(m.dir, "cache-"+id),
-		"TUNN_DATA="+filepath.Join(m.dir, "data-"+id),
+		"TUNN_CACHE="+stateDir,
+		"TUNN_STATE="+stateDir,
+		"TUNN_DATA="+dataDir,
 		"TUNN_CONFIG="+m.configDir(id),
 		"HOME="+filepath.Join(m.dir, "home-"+id))
 	cmd.Env = append(cmd.Env, extraEnv...)
@@ -408,6 +499,7 @@ func (m *mesh) connectArgs(id, flags string, extraEnv ...string) *exec.Cmd {
 	m.t.Cleanup(func() {
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		cmd.Wait()
+		stopTail()
 		if m.t.Failed() {
 			m.t.Logf("%s log:\n%s", id, log)
 		}

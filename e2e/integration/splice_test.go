@@ -227,12 +227,16 @@ Host *
 func (h *spliceHarness) connectNode() {
 	h.t.Helper()
 	log := &syncBuf{}
+	stateDir := filepath.Join(h.dir, "cache-gpu")
+	dataDir := filepath.Join(h.dir, "data-gpu")
+	seedPanelPort(h.t, dataDir)
+	stopTail := tailDaemonLog(h.t, stateDir, log)
 	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s tunnsrv connect --foreground | sh", h.gpuCfg))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+h.gpuCfg,
-		"TUNN_CACHE="+filepath.Join(h.dir, "cache-gpu"),
-		"TUNN_STATE="+filepath.Join(h.dir, "cache-gpu"),
-		"TUNN_DATA="+filepath.Join(h.dir, "data-gpu"),
+		"TUNN_CACHE="+stateDir,
+		"TUNN_STATE="+stateDir,
+		"TUNN_DATA="+dataDir,
 		"TUNN_CONFIG="+filepath.Join(h.dir, "home-gpu", ".config", "tunn.sh"),
 		"HOME="+filepath.Join(h.dir, "home-gpu"))
 	cmd.Stdout, cmd.Stderr = log, log
@@ -244,6 +248,7 @@ func (h *spliceHarness) connectNode() {
 	h.t.Cleanup(func() {
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		cmd.Wait()
+		stopTail()
 		if h.t.Failed() {
 			h.t.Logf("node log:\n%s", log)
 		}
