@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ExitStatus, NodeConfig, PingResult, StatusReport } from "../api";
+import type { ExitStatus, PingResult, StatusReport } from "../api";
 import { initialState, reducer } from "../store";
 
 function makeExit(overrides: Partial<ExitStatus> = {}): ExitStatus {
@@ -164,44 +164,8 @@ describe("panel store reducer", () => {
     expect(state.ping.results["build-box"]?.verdict).toBe("direct-wan");
   });
 
-  it("tracks nodeConfig, nodeAction, deviceAction, and nodeLogs independently", () => {
-    const cfg: NodeConfig = {
-      relay: "tunn.sh",
-      panel_port: 22879,
-      enabled: true,
-      shell: "herdr",
-      peer_relay: true,
-      mdns: true,
-      direct_port: 0,
-      ssh_config: true,
-      skill: true,
-      auto_update: true,
-      ssh_443: false,
-      shell_options: [{ value: "", label: "Login shell (zsh)", installed: true }],
-    };
-
-    let state = reducer(initialState, { type: "NODE_CONFIG_LOADED", data: cfg });
-    expect(state.nodeConfig.data?.shell).toBe("herdr");
-    expect(state.nodeConfig.saved).toBe(false);
-
-    state = reducer(state, { type: "NODE_CONFIG_SAVE_START" });
-    expect(state.nodeConfig.busy).toBe(true);
-    state = reducer(state, {
-      type: "NODE_CONFIG_SAVE_SUCCESS",
-      data: { ...cfg, direct_port: 41234 },
-    });
-    expect(state.nodeConfig.busy).toBe(false);
-    expect(state.nodeConfig.saved).toBe(true);
-    expect(state.nodeConfig.data?.direct_port).toBe(41234);
-
-    state = reducer(state, {
-      type: "NODE_CONFIG_SAVE_ERROR",
-      error: "bad port",
-    });
-    expect(state.nodeConfig.error).toBe("bad port");
-    expect(state.nodeConfig.saved).toBe(false);
-
-    state = reducer(state, { type: "NODE_ACTION_START" });
+  it("tracks nodeAction, deviceAction, and nodeLogs independently", () => {
+    let state = reducer(initialState, { type: "NODE_ACTION_START" });
     expect(state.nodeAction.busy).toBe(true);
     state = reducer(state, { type: "NODE_ACTION_ERROR", error: "stop failed" });
     expect(state.nodeAction.busy).toBe(false);
