@@ -534,3 +534,198 @@ func TestNodeUplinkUnknownStreamKindClosed(t *testing.T) {
 		t.Fatalf("resp = %+v, want OK with ID 7", resp)
 	}
 }
+
+// TestNodeUplinkSignalStreamMidSessionRestriction verifies that restricting an
+// already-connected node both (a) rejects newly opened StreamSignal streams
+// and (b) denies subsequent RPCs on an already-open StreamSignal stream with
+// ErrCodeDenied.
+func TestNodeUplinkSignalStreamMidSessionRestriction(t *testing.T) {
+	t.Parallel()
+	s, room := uplinkSignalServer(t)
+
+	gpuKey := testKey(t)
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})
+
+	laptopKey := testKey(t)
+	if _, err := s.Mesh.AddNode(room, laptopKey, "laptop"); err != nil {
+		t.Fatal(err)
+	}
+	sess, welcome, _ := connectNodeTunnelWithWelcome(t, s, laptopKey, proto.Msg{
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	if !welcome.SignalStream {
+		t.Fatalf("welcome.SignalStream = false, want true")
+	}
+	waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room)) == 2 })
+
+	// Open a signal stream before restriction and verify it works.
+	existingSt, err := sess.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream existing: %v", err)
+	}
+	defer existingSt.Close()
+	if err := proto.WriteStreamHeader(existingSt, proto.StreamSignal); err != nil {
+		t.Fatalf("WriteStreamHeader existing: %v", err)
+	}
+	if err := proto.WriteSignalReq(existingSt, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"}); err != nil {
+		t.Fatalf("WriteSignalReq before restrict: %v", err)
+	}
+	var resp proto.SignalResp
+	if err := proto.ReadSignalResp(existingSt, &resp); err != nil {
+		t.Fatalf("ReadSignalResp before restrict: %v", err)
+	}
+	if !resp.OK || resp.ID != 1 {
+		t.Fatalf("before restrict resp = %+v, want OK", resp)
+	}
+
+	// Restrict the node mid-session.
+	if _, err := s.Mesh.SetNodeRestricted(room, "laptop", true); err != nil {
+		t.Fatalf("SetNodeRestricted: %v", err)
+	}
+
+	// (a) A newly opened StreamSignal stream must be closed by the server.
+	newSt, err := sess.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream after restrict: %v", err)
+	}
+	defer newSt.Close()
+	if err := proto.WriteStreamHeader(newSt, proto.StreamSignal); err != nil {
+		t.Fatalf("WriteStreamHeader after restrict: %v", err)
+	}
+	_ = proto.WriteSignalReq(newSt, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "gpu"})
+	_ = newSt.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var newResp proto.SignalResp
+	if err := proto.ReadSignalResp(newSt, &newResp); err == nil {
+		t.Fatalf("newly opened signal stream after restrict got %+v, want closed", newResp)
+	}
+
+	// (b) Subsequent RPCs on the already-open stream must be denied.
+	if err := proto.WriteSignalReq(existingSt, proto.SignalReq{ID: 3, Op: proto.SignalOpResolve, Target: "gpu"}); err != nil {
+		t.Fatalf("WriteSignalReq on existing after restrict: %v", err)
+	}
+	var existingResp proto.SignalResp
+	if err := proto.ReadSignalResp(existingSt, &existingResp); err != nil {
+		t.Fatalf("ReadSignalResp on existing after restrict: %v", err)
+	}
+	if existingResp.OK || existingResp.Code != link.ErrCodeDenied {
+		t.Fatalf("existing stream after restrict = %+v, want OK=false Code=%q", existingResp, link.ErrCodeDenied)
+	}
+}
+
+// TestNodeUplinkSignalStreamConcurrencyCap verifies the per-session
+// maxNodeSignalStreams (4) bound: opening a 5th concurrent stream is rejected
+// without disrupting the active 4, and closing one releases a slot so a
+// subsequent stream succeeds.
+func TestNodeUplinkSignalStreamConcurrencyCap(t *testing.T) {
+	t.Parallel()
+	s, room := uplinkSignalServer(t)
+
+	gpuKey := testKey(t)
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})
+
+	laptopKey := testKey(t)
+	if _, err := s.Mesh.AddNode(room, laptopKey, "laptop"); err != nil {
+		t.Fatal(err)
+	}
+	sess, welcome, _ := connectNodeTunnelWithWelcome(t, s, laptopKey, proto.Msg{
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	if !welcome.SignalStream {
+		t.Fatalf("welcome.SignalStream = false, want true")
+	}
+	waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room)) == 2 })
+
+	openAndVerify := func(id uint64) *yamux.Stream {
+		t.Helper()
+		st, err := sess.OpenStream()
+		if err != nil {
+			t.Fatalf("OpenStream %d: %v", id, err)
+		}
+		if err := proto.WriteStreamHeader(st, proto.StreamSignal); err != nil {
+			_ = st.Close()
+			t.Fatalf("WriteStreamHeader %d: %v", id, err)
+		}
+		if err := proto.WriteSignalReq(st, proto.SignalReq{ID: id, Op: proto.SignalOpResolve, Target: "gpu"}); err != nil {
+			_ = st.Close()
+			t.Fatalf("WriteSignalReq %d: %v", id, err)
+		}
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(st, &resp); err != nil {
+			_ = st.Close()
+			t.Fatalf("ReadSignalResp %d: %v", id, err)
+		}
+		if !resp.OK || resp.ID != id {
+			_ = st.Close()
+			t.Fatalf("stream %d resp = %+v, want OK", id, resp)
+		}
+		return st
+	}
+
+	// Open 4 active signal streams (the per-session cap) and confirm each is live.
+	const capStreams = 4
+	active := make([]*yamux.Stream, capStreams)
+	for i := range capStreams {
+		active[i] = openAndVerify(uint64(i + 1))
+	}
+	defer func() {
+		for _, st := range active {
+			if st != nil {
+				_ = st.Close()
+			}
+		}
+	}()
+
+	// A 5th concurrent stream must be rejected (closed) by the server.
+	excess, err := sess.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream excess: %v", err)
+	}
+	defer excess.Close()
+	_ = proto.WriteStreamHeader(excess, proto.StreamSignal)
+	_ = proto.WriteSignalReq(excess, proto.SignalReq{ID: 99, Op: proto.SignalOpResolve, Target: "gpu"})
+	_ = excess.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var excessResp proto.SignalResp
+	if err := proto.ReadSignalResp(excess, &excessResp); err == nil {
+		t.Fatalf("5th concurrent signal stream succeeded with %+v, want rejected", excessResp)
+	}
+
+	// Existing 4 streams must remain healthy.
+	if err := proto.WriteSignalReq(active[0], proto.SignalReq{ID: 10, Op: proto.SignalOpResolve, Target: "gpu"}); err != nil {
+		t.Fatalf("WriteSignalReq on active[0]: %v", err)
+	}
+	var resp10 proto.SignalResp
+	if err := proto.ReadSignalResp(active[0], &resp10); err != nil || !resp10.OK || resp10.ID != 10 {
+		t.Fatalf("active[0] after excess = %+v (err=%v), want OK ID 10", resp10, err)
+	}
+
+	// Closing one active stream releases a slot so a new stream succeeds.
+	_ = active[0].Close()
+	active[0] = nil
+	waitFor(t, "slot released and new signal stream succeeds", func() bool {
+		st, err := sess.OpenStream()
+		if err != nil {
+			return false
+		}
+		defer st.Close()
+		if err := proto.WriteStreamHeader(st, proto.StreamSignal); err != nil {
+			return false
+		}
+		if err := proto.WriteSignalReq(st, proto.SignalReq{ID: 11, Op: proto.SignalOpResolve, Target: "gpu"}); err != nil {
+			return false
+		}
+		_ = st.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		var r proto.SignalResp
+		if err := proto.ReadSignalResp(st, &r); err != nil {
+			return false
+		}
+		return r.OK && r.ID == 11
+	})
+}

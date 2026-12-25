@@ -136,16 +136,10 @@ func writeSignalHeader(ctx context.Context, st *yamux.Stream) error {
 		_ = st.SetWriteDeadline(deadline)
 		defer func() { _ = st.SetWriteDeadline(time.Time{}) }()
 	}
-	done := make(chan struct{})
-	defer close(done)
-	if ctx.Done() != nil {
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = st.Close()
-			case <-done:
-			}
-		}()
+	stop := context.AfterFunc(ctx, func() { _ = st.Close() })
+	err := proto.WriteStreamHeader(st, proto.StreamSignal)
+	if !stop() && err == nil {
+		return ctx.Err()
 	}
-	return proto.WriteStreamHeader(st, proto.StreamSignal)
+	return err
 }

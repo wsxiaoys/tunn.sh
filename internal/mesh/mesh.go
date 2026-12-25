@@ -460,6 +460,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	// Accept client-initiated streams (e.g. StreamSignal for non-restricted
 	// nodes). Concurrency is bounded by maxNodeSignalStreams before spawning a
 	// goroutine so a hostile node opening many streams cannot exhaust resources.
+	sht := streamHeaderTimeout
 	streamCtx, cancelStreams := context.WithCancel(context.Background())
 	defer cancelStreams()
 	var streamWG sync.WaitGroup
@@ -483,14 +484,14 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 				defer streamWG.Done()
 				defer func() { <-sigSem }()
 				defer st.Close()
-				if streamHeaderTimeout > 0 {
-					_ = st.SetReadDeadline(time.Now().Add(streamHeaderTimeout))
+				if sht > 0 {
+					_ = st.SetReadDeadline(time.Now().Add(sht))
 				}
 				hdr, err := proto.ReadStreamHeader(st)
 				if err != nil {
 					return
 				}
-				if streamHeaderTimeout > 0 {
+				if sht > 0 {
 					_ = st.SetReadDeadline(time.Time{})
 				}
 				if hdr.Kind != proto.StreamSignal {
