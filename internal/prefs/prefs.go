@@ -22,8 +22,8 @@ const FileName = "prefs.json"
 // DefaultRelay is the default relay address when Prefs.Relay is empty.
 const DefaultRelay = "tunn.sh"
 
-// DefaultPanelPort is the default local web panel port when
-// Prefs.Device.PanelPort is unset or out of range.
+// DefaultPanelPort is the default local web panel port when Prefs.PanelPort is
+// unset or out of range.
 const DefaultPanelPort = 22879
 
 // RewriteWildcard is the map key in WebPrefs.Rewrite representing the global
@@ -39,10 +39,9 @@ type NodePrefs struct {
 	DirectPort int    `json:"direct_port,omitempty"`
 }
 
-// DevicePrefs stores persistent local device (proxy/panel) settings.
+// DevicePrefs stores persistent local device (proxy/PAC) settings.
 type DevicePrefs struct {
-	Enabled   bool `json:"enabled,omitempty"`
-	PanelPort int  `json:"panel_port,omitempty"`
+	Enabled bool `json:"enabled,omitempty"`
 }
 
 // WebPrefs stores persistent browser-proxy preferences.
@@ -103,6 +102,7 @@ func NormalizeRewrite(rules map[string]bool) map[string]bool {
 // persistent connection preferences.
 type Prefs struct {
 	Relay      string      `json:"relay,omitempty"`
+	PanelPort  int         `json:"panel_port,omitempty"`
 	SSHConfig  bool        `json:"ssh_config"`
 	Skill      bool        `json:"skill"`
 	AutoUpdate bool        `json:"auto_update"`
@@ -141,11 +141,11 @@ func (p Prefs) EffectiveRelay() string {
 	return DefaultRelay
 }
 
-// EffectivePanelPort returns Device.PanelPort when in 1..65534, or
-// DefaultPanelPort otherwise.
+// EffectivePanelPort returns PanelPort when in 1..65534, or DefaultPanelPort
+// otherwise.
 func (p Prefs) EffectivePanelPort() int {
-	if p.Device.PanelPort >= 1 && p.Device.PanelPort <= 65534 {
-		return p.Device.PanelPort
+	if p.PanelPort >= 1 && p.PanelPort <= 65534 {
+		return p.PanelPort
 	}
 	return DefaultPanelPort
 }
