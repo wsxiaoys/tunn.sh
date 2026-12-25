@@ -36,15 +36,15 @@ const (
 // daemon's flock is held (see Status), so a crashed daemon's stale file is
 // never reported as a live connection.
 type liveStatus struct {
-	State      string    `json:"state"`
-	Room       string    `json:"room,omitempty"`
-	Node       string    `json:"node,omitempty"`
-	Relay      string    `json:"relay,omitempty"`
-	Transport  string    `json:"transport,omitempty"`
-	NAT        string    `json:"nat,omitempty"`
-	DirectPort int       `json:"direct_port,omitempty"`
-	Candidates int       `json:"candidates,omitempty"`
-	Shell      string    `json:"shell,omitempty"`
+	State           string           `json:"state"`
+	Room            string           `json:"room,omitempty"`
+	Node            string           `json:"node,omitempty"`
+	Relay           string           `json:"relay,omitempty"`
+	Transport       string           `json:"transport,omitempty"`
+	NAT             string           `json:"nat,omitempty"`
+	DirectPort      int              `json:"direct_port,omitempty"`
+	Candidates      int              `json:"candidates,omitempty"`
+	Shell           string           `json:"shell,omitempty"`
 	Since           time.Time        `json:"since,omitempty"`
 	LastError       string           `json:"last_error,omitempty"`
 	RetryIn         string           `json:"retry_in,omitempty"`
