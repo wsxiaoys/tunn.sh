@@ -3,6 +3,7 @@ import type { StreamState } from "../store";
 import { CopyButton } from "./CopyButton";
 
 export interface LogsCardProps {
+  title?: string;
   lines: string[];
   streamState: StreamState;
   autoScroll: boolean;
@@ -22,6 +23,7 @@ function streamLabel(state: StreamState): string {
 }
 
 export function LogsCard({
+  title = "Live Logs",
   lines,
   streamState,
   autoScroll,
@@ -44,7 +46,7 @@ export function LogsCard({
     >
       <div className="card-head logs-head">
         <div className="title-row">
-          <h2 id="logs-heading">Live Logs</h2>
+          <h2 id="logs-heading">{title}</h2>
           <span
             className="stream-badge"
             id="log-stream-state"

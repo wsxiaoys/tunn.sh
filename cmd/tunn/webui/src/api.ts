@@ -89,6 +89,9 @@ export interface StatusReport {
   room?: string;
   node?: string;
   relay?: string;
+  panel_port?: number;
+  node_enabled?: boolean;
+  device_enabled?: boolean;
   transport?: string;
   nat?: string;
   direct_port?: number;
@@ -153,6 +156,40 @@ export interface ExitUpdateReq {
   enabled?: boolean;
   node?: string;
 }
+
+export interface ShellOption {
+  value: string;
+  label: string;
+  installed: boolean;
+}
+
+export interface NodeConfig {
+  relay: string;
+  panel_port: number;
+  enabled: boolean;
+  shell: string;
+  peer_relay: boolean;
+  mdns: boolean;
+  direct_port: number;
+  ssh_config: boolean;
+  skill: boolean;
+  auto_update: boolean;
+  ssh_443: boolean;
+  shell_options: ShellOption[];
+}
+
+export interface NodeConfigUpdateReq {
+  shell?: string;
+  peer_relay?: boolean;
+  mdns?: boolean;
+  direct_port?: number;
+  ssh_config?: boolean;
+  skill?: boolean;
+  auto_update?: boolean;
+  ssh_443?: boolean;
+}
+
+export type LogSource = "all" | "node" | "device" | "panel";
 
 export class ApiHttpError extends Error {
   readonly status: number;
@@ -268,15 +305,79 @@ export async function postPing(target: string): Promise<PingResult> {
   return body;
 }
 
+export async function fetchNodeConfig(): Promise<NodeConfig> {
+  const res = await fetch("/v1/node/config", { cache: "no-store" });
+  if (!res.ok) {
+    throw new ApiHttpError(res.status, await parseErrorBody(res));
+  }
+  return (await res.json()) as NodeConfig;
+}
+
+export async function postNodeConfig(
+  payload: NodeConfigUpdateReq,
+): Promise<NodeConfig> {
+  const res = await fetch("/v1/node/config", {
+    method: "POST",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const body = (await res.json().catch(() => ({}))) as NodeConfig & {
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new ApiHttpError(res.status, body.error || `HTTP ${res.status}`);
+  }
+  return body;
+}
+
+export async function postNodeAction(
+  action: "start" | "stop" | "reload",
+): Promise<{ running: boolean }> {
+  const res = await fetch(`/v1/node/${action}`, {
+    method: "POST",
+    cache: "no-store",
+  });
+  const body = (await res.json().catch(() => ({}))) as {
+    running?: boolean;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new ApiHttpError(res.status, body.error || `HTTP ${res.status}`);
+  }
+  return { running: Boolean(body.running) };
+}
+
+export async function postDeviceAction(
+  action: "start" | "stop",
+): Promise<{ running: boolean }> {
+  const res = await fetch(`/v1/device/${action}`, {
+    method: "POST",
+    cache: "no-store",
+  });
+  const body = (await res.json().catch(() => ({}))) as {
+    running?: boolean;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new ApiHttpError(res.status, body.error || `HTTP ${res.status}`);
+  }
+  return { running: Boolean(body.running) };
+}
+
 export interface OpenLogsOptions {
   url?: string;
+  source?: LogSource;
   onOpen: () => void;
   onLine: (line: string) => void;
   onError: () => void;
 }
 
 export function openLogs(options: OpenLogsOptions): () => void {
-  const es = new EventSource(options.url ?? "/v1/logs?n=200&follow=1");
+  const defaultURL = options.source
+    ? `/v1/logs?n=200&follow=1&source=${encodeURIComponent(options.source)}`
+    : "/v1/logs?n=200&follow=1";
+  const es = new EventSource(options.url ?? defaultURL);
   es.onopen = () => {
     options.onOpen();
   };

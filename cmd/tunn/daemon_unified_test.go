@@ -750,3 +750,260 @@ func TestEnsureDaemonWindowsPersistSwitch(t *testing.T) {
 		t.Fatalf("installs after no-op auto = %v, want len 2", installs)
 	}
 }
+
+// TestUnifiedDaemonNodeConfigAPI verifies GET/POST /v1/node/config:
+//   - GET returns current prefs and shell_options (login shell + muxers)
+//   - TCP 22879 accepts allowlisted muxer & login shell, rejects arbitrary shell commands
+//   - daemon.sock accepts arbitrary shell commands
+//   - direct_port bounds are validated
+//   - runtime changes persist to prefs.json and trigger live node reload
+func TestUnifiedDaemonNodeConfigAPI(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	p := prefs.Default()
+	p.Node.Enabled = true
+	p.Device.Enabled = false
+	if err := prefs.Save(env.DataDir(), p); err != nil {
+		t.Fatal(err)
+	}
+
+	nodeCfgs := make(chan node.Config, 8)
+	panelAddr, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, func(ctx context.Context, cfg node.Config) error {
+		nodeCfgs <- cfg
+		<-ctx.Done()
+		return nil
+	})
+
+	select {
+	case <-nodeCfgs:
+	case <-time.After(3 * time.Second):
+		t.Fatal("initial node never started")
+	}
+
+	// 1. GET /v1/node/config returns defaults + shell_options.
+	resp, err := http.Get("http://" + panelAddr + "/v1/node/config")
+	if err != nil {
+		t.Fatalf("GET /v1/node/config: %v", err)
+	}
+	var got nodeConfigResp
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode GET /v1/node/config: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/node/config status = %d, want 200", resp.StatusCode)
+	}
+	if !got.Enabled || !got.PeerRelay || !got.MDNS || !got.SSHConfig || !got.Skill || !got.AutoUpdate || got.SSH443 {
+		t.Fatalf("unexpected initial nodeConfigResp: %+v", got)
+	}
+	if len(got.ShellOptions) < 2 || got.ShellOptions[0].Value != "" || !got.ShellOptions[0].Installed {
+		t.Fatalf("unexpected shell_options: %+v", got.ShellOptions)
+	}
+
+	// 2. TCP POST rejects arbitrary shell command.
+	resp, err = http.Post("http://"+panelAddr+"/v1/node/config", "application/json", strings.NewReader(`{"shell":"sh -c pwned"}`))
+	if err != nil {
+		t.Fatalf("TCP POST arbitrary shell: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("TCP POST arbitrary shell status = %d, want 400 or 403", resp.StatusCode)
+	}
+
+	// 3. TCP POST rejects out-of-range direct_port.
+	for _, badPort := range []string{`{"direct_port":-1}`, `{"direct_port":70000}`} {
+		resp, err = http.Post("http://"+panelAddr+"/v1/node/config", "application/json", strings.NewReader(badPort))
+		if err != nil {
+			t.Fatalf("TCP POST bad direct_port %s: %v", badPort, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("TCP POST %s status = %d, want 400", badPort, resp.StatusCode)
+		}
+	}
+
+	// 4. TCP POST accepts allowlisted muxer + runtime toggles, persists prefs.json, and triggers live reload.
+	allowlistedShell := got.ShellOptions[1].Value
+	payload := fmt.Sprintf(`{"shell":%q,"peer_relay":false,"mdns":false,"direct_port":41234,"auto_update":false,"ssh_443":true}`, allowlistedShell)
+	resp, err = http.Post("http://"+panelAddr+"/v1/node/config", "application/json", strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("TCP POST allowlisted config: %v", err)
+	}
+	var updated nodeConfigResp
+	if err := json.NewDecoder(resp.Body).Decode(&updated); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode updated nodeConfigResp: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("TCP POST allowlisted config status = %d, want 200", resp.StatusCode)
+	}
+	if updated.Shell != allowlistedShell || updated.PeerRelay || updated.MDNS || updated.DirectPort != 41234 || updated.AutoUpdate || !updated.SSH443 {
+		t.Fatalf("unexpected updated nodeConfigResp: %+v", updated)
+	}
+
+	// Live reload should deliver updated node.Config.
+	select {
+	case cfg := <-nodeCfgs:
+		if cfg.Shell != allowlistedShell || !cfg.NoRelay || !cfg.NoMDNS || cfg.DirectPort != 41234 {
+			t.Fatalf("reloaded node.Config = (Shell=%q NoRelay=%v NoMDNS=%v DirectPort=%d), want (%q, true, true, 41234)",
+				cfg.Shell, cfg.NoRelay, cfg.NoMDNS, cfg.DirectPort, allowlistedShell)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("node did not reload after POST /v1/node/config")
+	}
+
+	// prefs.json on disk reflects the update.
+	saved, err := prefs.Load(env.DataDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Node.Shell != allowlistedShell || saved.Node.PeerRelay || saved.Node.MDNS || saved.Node.DirectPort != 41234 || saved.AutoUpdate || !saved.SSH443 {
+		t.Fatalf("saved prefs mismatch: %+v", saved)
+	}
+
+	// 5. TCP POST accepts "" (login shell).
+	resp, err = http.Post("http://"+panelAddr+"/v1/node/config", "application/json", strings.NewReader(`{"shell":""}`))
+	if err != nil {
+		t.Fatalf("TCP POST login shell: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("TCP POST login shell status = %d, want 200", resp.StatusCode)
+	}
+	select {
+	case cfg := <-nodeCfgs:
+		if cfg.Shell != "" {
+			t.Fatalf("reloaded shell after login shell reset = %q, want empty", cfg.Shell)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("node did not reload after resetting to login shell")
+	}
+
+	// 6. daemon.sock POST accepts arbitrary shell command.
+	dc := newDaemonClient(sockPath)
+	var unixResp nodeConfigResp
+	if err := dc.post(context.Background(), "/v1/node/config", map[string]any{"shell": "/bin/zsh -l"}, &unixResp); err != nil {
+		t.Fatalf("daemon.sock POST arbitrary shell: %v", err)
+	}
+	if unixResp.Shell != "/bin/zsh -l" {
+		t.Fatalf("daemon.sock resp shell = %q, want /bin/zsh -l", unixResp.Shell)
+	}
+	select {
+	case cfg := <-nodeCfgs:
+		if cfg.Shell != "/bin/zsh -l" {
+			t.Fatalf("reloaded shell from daemon.sock = %q, want /bin/zsh -l", cfg.Shell)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("node did not reload after daemon.sock shell update")
+	}
+}
+
+// TestUnifiedDaemonRoleTogglePersistsPrefsAndIdleExit verifies that:
+//   - POST /v1/node/start|stop and POST /v1/device/start|stop persist prefs.json
+//   - GET /v1/exit returns 200 OK idle exitStatus when Device is stopped
+//   - POST /v1/exit returns 409 Conflict when Device is stopped
+func TestUnifiedDaemonRoleTogglePersistsPrefsAndIdleExit(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	p := prefs.Default()
+	p.Node.Enabled = true
+	p.Device.Enabled = false
+	if err := prefs.Save(env.DataDir(), p); err != nil {
+		t.Fatal(err)
+	}
+
+	panelAddr, _, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+
+	// GET /v1/exit while Device is stopped -> 200 OK idle.
+	resp, err := http.Get("http://" + panelAddr + "/v1/exit")
+	if err != nil {
+		t.Fatalf("GET /v1/exit while device stopped: %v", err)
+	}
+	var ex exitStatus
+	if err := json.NewDecoder(resp.Body).Decode(&ex); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode idle exitStatus: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || ex.Enabled || ex.Status != "idle" {
+		t.Fatalf("GET /v1/exit while stopped = %d %+v, want 200 idle", resp.StatusCode, ex)
+	}
+
+	// POST /v1/exit while Device is stopped -> 409 Conflict.
+	resp, err = http.Post("http://"+panelAddr+"/v1/exit", "application/json", strings.NewReader(`{"enabled":true}`))
+	if err != nil {
+		t.Fatalf("POST /v1/exit while device stopped: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /v1/exit while stopped = %d, want 409", resp.StatusCode)
+	}
+
+	// POST /v1/device/start over TCP persists Device.Enabled = true.
+	resp, err = http.Post("http://"+panelAddr+"/v1/device/start", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /v1/device/start: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/device/start status = %d, want 200", resp.StatusCode)
+	}
+	saved, _ := prefs.Load(env.DataDir())
+	if !saved.Device.Enabled {
+		t.Fatalf("prefs.Device.Enabled = false after /v1/device/start, want true")
+	}
+
+	// POST /v1/node/stop persists Node.Enabled = false.
+	resp, err = http.Post("http://"+panelAddr+"/v1/node/stop", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /v1/node/stop: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/node/stop status = %d, want 200", resp.StatusCode)
+	}
+	saved, _ = prefs.Load(env.DataDir())
+	if saved.Node.Enabled {
+		t.Fatalf("prefs.Node.Enabled = true after /v1/node/stop, want false")
+	}
+
+	// POST /v1/node/start persists Node.Enabled = true.
+	resp, err = http.Post("http://"+panelAddr+"/v1/node/start", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /v1/node/start: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/node/start status = %d, want 200", resp.StatusCode)
+	}
+	saved, _ = prefs.Load(env.DataDir())
+	if !saved.Node.Enabled {
+		t.Fatalf("prefs.Node.Enabled = false after /v1/node/start, want true")
+	}
+
+	// POST /v1/device/stop persists Device.Enabled = false.
+	resp, err = http.Post("http://"+panelAddr+"/v1/device/stop", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /v1/device/stop: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/device/stop status = %d, want 200", resp.StatusCode)
+	}
+	saved, _ = prefs.Load(env.DataDir())
+	if saved.Device.Enabled {
+		t.Fatalf("prefs.Device.Enabled = true after /v1/device/stop, want false")
+	}
+}

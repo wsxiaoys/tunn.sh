@@ -1,5 +1,6 @@
 import type {
   ExitStatus,
+  NodeConfig,
   PingResult,
   RewritePrompt,
   StatusReport,
@@ -8,9 +9,29 @@ import type {
 export type ConnectionState = "connecting" | "ok" | "error";
 export type StreamState = "connecting" | "live" | "reconnecting";
 
+export interface LogStreamSlice {
+  lines: string[];
+  streamState: StreamState;
+  autoScroll: boolean;
+}
+
 export interface AppState {
   connection: ConnectionState;
   status: StatusReport | null;
+  nodeConfig: {
+    data: NodeConfig | null;
+    busy: boolean;
+    error: string;
+    saved: boolean;
+  };
+  nodeAction: {
+    busy: boolean;
+    error: string;
+  };
+  deviceAction: {
+    busy: boolean;
+    error: string;
+  };
   web: {
     busy: boolean;
     error: string;
@@ -36,16 +57,27 @@ export interface AppState {
     busy: boolean;
     error: string;
   };
-  logs: {
-    lines: string[];
-    streamState: StreamState;
-    autoScroll: boolean;
-  };
+  logs: LogStreamSlice;
+  nodeLogs: LogStreamSlice;
 }
 
 export const initialState: AppState = {
   connection: "connecting",
   status: null,
+  nodeConfig: {
+    data: null,
+    busy: false,
+    error: "",
+    saved: false,
+  },
+  nodeAction: {
+    busy: false,
+    error: "",
+  },
+  deviceAction: {
+    busy: false,
+    error: "",
+  },
   web: {
     busy: false,
     error: "",
@@ -76,11 +108,26 @@ export const initialState: AppState = {
     streamState: "connecting",
     autoScroll: true,
   },
+  nodeLogs: {
+    lines: [],
+    streamState: "connecting",
+    autoScroll: true,
+  },
 };
 
 export type Action =
   | { type: "STATUS_LOADED"; data: StatusReport }
   | { type: "STATUS_ERROR" }
+  | { type: "NODE_CONFIG_LOADED"; data: NodeConfig }
+  | { type: "NODE_CONFIG_SAVE_START" }
+  | { type: "NODE_CONFIG_SAVE_SUCCESS"; data: NodeConfig }
+  | { type: "NODE_CONFIG_SAVE_ERROR"; error: string }
+  | { type: "NODE_ACTION_START" }
+  | { type: "NODE_ACTION_DONE" }
+  | { type: "NODE_ACTION_ERROR"; error: string }
+  | { type: "DEVICE_ACTION_START" }
+  | { type: "DEVICE_ACTION_DONE" }
+  | { type: "DEVICE_ACTION_ERROR"; error: string }
   | { type: "WEB_TOGGLE_START" }
   | { type: "WEB_TOGGLE_DONE" }
   | { type: "WEB_TOGGLE_ERROR"; error: string }
@@ -105,7 +152,12 @@ export type Action =
   | { type: "LOGS_LINE"; line: string }
   | { type: "LOGS_ERROR" }
   | { type: "LOGS_CLEAR" }
-  | { type: "LOGS_TOGGLE_AUTOSCROLL" };
+  | { type: "LOGS_TOGGLE_AUTOSCROLL" }
+  | { type: "NODE_LOGS_OPEN" }
+  | { type: "NODE_LOGS_LINE"; line: string }
+  | { type: "NODE_LOGS_ERROR" }
+  | { type: "NODE_LOGS_CLEAR" }
+  | { type: "NODE_LOGS_TOGGLE_AUTOSCROLL" };
 
 function applyExitData(
   prev: AppState["exit"],
@@ -178,6 +230,84 @@ export function reducer(state: AppState, action: Action): AppState {
       return {
         ...state,
         connection: "error",
+      };
+
+    case "NODE_CONFIG_LOADED":
+      return {
+        ...state,
+        nodeConfig: {
+          ...state.nodeConfig,
+          data: action.data,
+        },
+      };
+
+    case "NODE_CONFIG_SAVE_START":
+      return {
+        ...state,
+        nodeConfig: {
+          ...state.nodeConfig,
+          busy: true,
+          error: "",
+          saved: false,
+        },
+      };
+
+    case "NODE_CONFIG_SAVE_SUCCESS":
+      return {
+        ...state,
+        nodeConfig: {
+          data: action.data,
+          busy: false,
+          error: "",
+          saved: true,
+        },
+      };
+
+    case "NODE_CONFIG_SAVE_ERROR":
+      return {
+        ...state,
+        nodeConfig: {
+          ...state.nodeConfig,
+          busy: false,
+          error: action.error,
+          saved: false,
+        },
+      };
+
+    case "NODE_ACTION_START":
+      return {
+        ...state,
+        nodeAction: { busy: true, error: "" },
+      };
+
+    case "NODE_ACTION_DONE":
+      return {
+        ...state,
+        nodeAction: { busy: false, error: "" },
+      };
+
+    case "NODE_ACTION_ERROR":
+      return {
+        ...state,
+        nodeAction: { busy: false, error: action.error },
+      };
+
+    case "DEVICE_ACTION_START":
+      return {
+        ...state,
+        deviceAction: { busy: true, error: "" },
+      };
+
+    case "DEVICE_ACTION_DONE":
+      return {
+        ...state,
+        deviceAction: { busy: false, error: "" },
+      };
+
+    case "DEVICE_ACTION_ERROR":
+      return {
+        ...state,
+        deviceAction: { busy: false, error: action.error },
       };
 
     case "WEB_TOGGLE_START":
@@ -410,6 +540,52 @@ export function reducer(state: AppState, action: Action): AppState {
         logs: {
           ...state.logs,
           autoScroll: !state.logs.autoScroll,
+        },
+      };
+
+    case "NODE_LOGS_OPEN":
+      return {
+        ...state,
+        nodeLogs: {
+          ...state.nodeLogs,
+          lines: [],
+          streamState: "live",
+        },
+      };
+
+    case "NODE_LOGS_LINE":
+      return {
+        ...state,
+        nodeLogs: {
+          ...state.nodeLogs,
+          lines: [...state.nodeLogs.lines, action.line],
+        },
+      };
+
+    case "NODE_LOGS_ERROR":
+      return {
+        ...state,
+        nodeLogs: {
+          ...state.nodeLogs,
+          streamState: "reconnecting",
+        },
+      };
+
+    case "NODE_LOGS_CLEAR":
+      return {
+        ...state,
+        nodeLogs: {
+          ...state.nodeLogs,
+          lines: [],
+        },
+      };
+
+    case "NODE_LOGS_TOGGLE_AUTOSCROLL":
+      return {
+        ...state,
+        nodeLogs: {
+          ...state.nodeLogs,
+          autoScroll: !state.nodeLogs.autoScroll,
         },
       };
   }
