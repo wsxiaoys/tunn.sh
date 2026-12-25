@@ -698,7 +698,7 @@ func TestDaemonAliasDispatch(t *testing.T) {
 				return nil
 			}
 			var out, errb strings.Builder
-			code := run([]string{tc.verb, "--relay", "example.com:2222", "--mdns=false"}, &out, &errb)
+			code := run([]string{tc.verb, "--no-panel", "--relay", "example.com:2222", "--mdns=false"}, &out, &errb)
 			if code != tc.wantCode {
 				t.Fatalf("run(%q) exit = %d, want %d (stderr=%q)", tc.verb, code, tc.wantCode, errb.String())
 			}

@@ -48,6 +48,7 @@ func isUnixSocketRequest(ctx context.Context) bool {
 const (
 	windowsSystemDeviceErr = "device/PAC cannot be enabled under a Windows --system (S4U) service; re-run `tunn connect --session` or install as a non-elevated logon task"
 	noPanelDeviceErr       = "device/PAC cannot be enabled when the daemon is running with --no-panel"
+	panelUnavailableErr    = "device/PAC cannot be enabled because the panel port was unavailable at daemon startup; restart the daemon with an available --port"
 )
 
 // daemonSupervisorConfig configures the unified `tunn _daemon` supervisor.
@@ -245,6 +246,19 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		_ = os.Remove(d.sockPath)
 	}()
 
+	// Determine initial subsystems from prefs.json before binding the optional
+	// TCP panel listener so pure-Node daemons can fall back to daemon.sock-only
+	// when the default panel port is already in use by another user/process.
+	// If neither Node nor Device is explicitly enabled (e.g. direct
+	// `tunn _daemon --relay ...` invocation or an upgraded pre-Phase-2 unit
+	// without prefs.node.enabled), default to Node.
+	p, _ := prefs.Load(env.DataDir())
+	wantNode := p.Node.Enabled
+	wantDevice := p.Device.Enabled
+	if !wantNode && !wantDevice {
+		wantNode = true
+	}
+
 	// Optionally bind TCP panel listener (127.0.0.1:<panel_port>).
 	var tcpLn net.Listener
 	if !cfg.NoPanel {
@@ -252,13 +266,22 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		listenAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(wantPort))
 		tcpLn, err = net.Listen("tcp", listenAddr)
 		if err != nil {
-			_ = unixLn.Close()
-			fmt.Fprintf(stderr, "tunn.sh: _daemon: listen %s: %v\n", listenAddr, err)
-			fmt.Fprintf(d.panelLog, "listen %s: %v\n", listenAddr, err)
-			return exitErr
+			if !wantDevice && !cfg.PanelPortSet {
+				fmt.Fprintf(stderr, "tunn.sh: _daemon: warning: panel listen %s failed (%v); continuing without TCP panel (daemon.sock remains active)\n", listenAddr, err)
+				fmt.Fprintf(d.panelLog, "warning: panel listen %s failed (%v); continuing without TCP panel (daemon.sock remains active)\n", listenAddr, err)
+				tcpLn = nil
+				d.panelAddr = ""
+				d.panelPort = 0
+			} else {
+				_ = unixLn.Close()
+				fmt.Fprintf(stderr, "tunn.sh: _daemon: listen %s: %v\n", listenAddr, err)
+				fmt.Fprintf(d.panelLog, "listen %s: %v\n", listenAddr, err)
+				return exitErr
+			}
+		} else {
+			d.panelAddr = tcpLn.Addr().String()
+			d.panelPort = tcpLn.Addr().(*net.TCPAddr).Port
 		}
-		d.panelAddr = tcpLn.Addr().String()
-		d.panelPort = tcpLn.Addr().(*net.TCPAddr).Port
 	}
 
 	mux := d.buildMux()
@@ -305,16 +328,6 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 				srvErr <- err
 			}
 		}()
-	}
-
-	// Determine initial subsystems from prefs.json. If neither Node nor Device is
-	// explicitly enabled (e.g. direct `tunn _daemon --relay ...` invocation or an
-	// upgraded pre-Phase-2 unit without prefs.node.enabled), default to Node.
-	p, _ := prefs.Load(env.DataDir())
-	wantNode := p.Node.Enabled
-	wantDevice := p.Device.Enabled
-	if !wantNode && !wantDevice {
-		wantNode = true
 	}
 
 	if wantDevice {
@@ -592,8 +605,11 @@ func (d *daemonSupervisor) startDevice() error {
 	if isWindowsSystemDaemon() {
 		return errors.New(windowsSystemDeviceErr)
 	}
-	if d.cfg.NoPanel || d.panelPort == 0 {
+	if d.cfg.NoPanel {
 		return errors.New(noPanelDeviceErr)
+	}
+	if d.panelPort == 0 {
+		return errors.New(panelUnavailableErr)
 	}
 
 	d.devMu.Lock()
@@ -1098,7 +1114,7 @@ func (d *daemonSupervisor) handleDeviceStart(w http.ResponseWriter, r *http.Requ
 	}
 	if err := d.startDevice(); err != nil {
 		code := http.StatusInternalServerError
-		if strings.Contains(err.Error(), "--system") || strings.Contains(err.Error(), "--no-panel") {
+		if err.Error() == windowsSystemDeviceErr || err.Error() == noPanelDeviceErr || err.Error() == panelUnavailableErr {
 			code = http.StatusConflict
 		}
 		writeJSONError(w, code, err.Error())

@@ -380,7 +380,7 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 	daemonProc, err := startAsUser(
 		cred,
 		nodeBin,
-		[]string{"_daemon", "--relay", fmt.Sprintf("127.0.0.1:%d", deadPort)},
+		[]string{"_daemon", "--no-panel", "--relay", fmt.Sprintf("127.0.0.1:%d", deadPort)},
 		profile,
 		nodeDaemonEnv,
 		logDir,
