@@ -291,15 +291,16 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	if srv.status != nil {
 		nat, port, cands := direct.NATClass(), direct.Port(), len(direct.Candidates())
 		srv.status.connected(liveStatus{
-			Room:       w.Room,
-			Node:       w.Name,
-			Relay:      cfg.Server,
-			Transport:  transportLabel(fallback),
-			NAT:        nat,
-			DirectPort: port,
-			Candidates: cands,
-			Shell:      cfg.Shell,
-			Since:      time.Now(),
+			Room:            w.Room,
+			Node:            w.Name,
+			Relay:           cfg.Server,
+			Transport:       transportLabel(fallback),
+			NAT:             nat,
+			DirectPort:      port,
+			Candidates:      cands,
+			Shell:           cfg.Shell,
+			Since:           time.Now(),
+			InboundSessions: srv.inboundSessionsSnapshot(),
 		})
 	}
 	// The agent skill is rendered locally from the embedded template using the

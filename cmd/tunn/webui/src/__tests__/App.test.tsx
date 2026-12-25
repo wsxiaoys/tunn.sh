@@ -1264,4 +1264,116 @@ describe("tunn up React control room", () => {
     expect(dialLink).toHaveAttribute("data-route", "amp");
     expect(dialLink.querySelector("title")?.textContent).toBe("SSH · AMP");
   });
+
+  it("renders inbound SSH/Exit sessions, device peers without Ping, and non-overlapping dual links", () => {
+    const status = makeStatus({
+      exit: {
+        enabled: true,
+        selected_node: "alpha",
+        status: "direct-wan",
+      },
+      status: {
+        inbound_sessions: [
+          {
+            id: "ssh-1",
+            service: "ssh",
+            peer: "alpha",
+            peer_kind: "node",
+            route: "direct-lan",
+            started_at: "2026-04-01T10:05:00Z",
+            updated_at: "2026-04-01T10:05:00Z",
+          },
+          {
+            id: "exit-2",
+            service: "exit",
+            peer: "tablet-1",
+            peer_kind: "device",
+            route: "peer-relay",
+            started_at: "2026-04-01T10:04:00Z",
+            updated_at: "2026-04-01T10:04:00Z",
+          },
+          {
+            id: "ssh-3",
+            service: "ssh",
+            peer: "mobile-2",
+            peer_kind: "device",
+            route: "relay",
+            started_at: "2026-04-01T10:03:00Z",
+            updated_at: "2026-04-01T10:03:00Z",
+          },
+        ],
+      },
+    });
+
+    const { container } = render(
+      <TopologyView
+        status={status}
+        exitData={status.device.exit ?? null}
+        pingResults={{}}
+        pingBusyTargets={{}}
+        pingErrors={{}}
+        onPingNode={() => {}}
+      />,
+    );
+
+    // Header pill reflects inbound count and legend includes Inbound swatch
+    expect(screen.getByText("3 inbound sessions")).toBeInTheDocument();
+    expect(screen.getByText("Inbound")).toBeInTheDocument();
+
+    // Relay tower shows active when an inbound session uses relay
+    const relayTower = screen.getByTestId("topo-relay-tower");
+    expect(relayTower.textContent).toContain("ssh relay active");
+
+    // Dual outbound (exit) + inbound (ssh) to alpha use distinct bends so paths don't overlap
+    const exitLink = screen.getByTestId("topo-exit-link");
+    const inboundAlpha = screen.getByTestId("topo-inbound-link-alpha");
+    expect(inboundAlpha).toHaveAttribute("data-route", "direct");
+    expect(inboundAlpha).toHaveAttribute("data-service", "ssh");
+    expect(inboundAlpha).toHaveAttribute("data-bend", "alt");
+    const exitD = exitLink.querySelector("path.link-flow-tx")?.getAttribute("d");
+    const inboundD = inboundAlpha
+      .querySelector("path.link-flow-tx")
+      ?.getAttribute("d");
+    expect(exitD).toBeTruthy();
+    expect(inboundD).toBeTruthy();
+    expect(inboundD).not.toBe(exitD);
+
+    // Inbound exit via peer-relay renders AMP dual-lane styling in emerald green
+    const inboundTablet = screen.getByTestId("topo-inbound-link-tablet-1");
+    expect(inboundTablet).toHaveAttribute("data-route", "amp");
+    expect(inboundTablet).toHaveAttribute("data-service", "exit");
+    expect(inboundTablet.querySelector("path.link-amp-halo")).toBeInTheDocument();
+    expect(
+      inboundTablet.querySelector("path.link-flow-tx-amp"),
+    ).toHaveAttribute("stroke", "var(--kb-ok)");
+
+    // Inbound relay session routes through relay
+    const inboundMobile = screen.getByTestId("topo-inbound-link-mobile-2");
+    expect(inboundMobile).toHaveAttribute("data-route", "relay");
+
+    // Default selected node (alpha) shows inbound SSH pill and Ping button
+    const inspector = container.querySelector("#topo-inspector")!;
+    expect(inspector.querySelector("#inspector-node-name")).toHaveTextContent(
+      "alpha",
+    );
+    expect(inspector.textContent).toContain("IN · SSH · DIRECT LAN");
+    expect(inspector.querySelector(".pill.pill-ok")).toHaveTextContent(
+      "IN · SSH · DIRECT LAN",
+    );
+    expect(
+      inspector.querySelector("#inspector-ping-btn"),
+    ).toBeInTheDocument();
+
+    // Selecting pure client device (tablet-1) shows inbound Exit pill and hides Ping button
+    fireEvent.click(screen.getByLabelText("Inspect node tablet-1"));
+    expect(inspector.querySelector("#inspector-node-name")).toHaveTextContent(
+      "tablet-1",
+    );
+    expect(inspector.querySelector(".pill.pill-ok")).toHaveTextContent(
+      "IN · EXIT · PEER RELAY",
+    );
+    expect(
+      inspector.querySelector("#inspector-ping-btn"),
+    ).not.toBeInTheDocument();
+  });
 });

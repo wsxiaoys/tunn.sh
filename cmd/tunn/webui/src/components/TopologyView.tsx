@@ -8,6 +8,7 @@ import type {
 import { normalizePingKey } from "../store";
 import {
   formatExitPathHeadline,
+  formatInboundBadge,
   formatRouteBadge,
   formatUptime,
 } from "../utils";
@@ -58,10 +59,18 @@ export function TopologyView({
   const localName = status?.node || "this-device";
   const relayHost = status?.device?.relay || status?.relay || "tunn.sh";
   const sessions = status?.device?.sessions ?? [];
+  const inboundSessions = status?.inbound_sessions ?? [];
 
   const nodes = useMemo(
-    () => buildTopoNodeList(localName, status?.nat, exitData, sessions),
-    [localName, status?.nat, exitData, sessions],
+    () =>
+      buildTopoNodeList(
+        localName,
+        status?.nat,
+        exitData,
+        sessions,
+        inboundSessions,
+      ),
+    [localName, status?.nat, exitData, sessions, inboundSessions],
   );
 
   const [selectedName, setSelectedName] = useState<string | null>(null);
@@ -88,6 +97,11 @@ export function TopologyView({
   const inspectedSessions = inspected
     ? sessions.filter(
         (s) => s.target.toLowerCase() === inspected.name.toLowerCase(),
+      )
+    : [];
+  const inspectedInbound = inspected
+    ? inboundSessions.filter(
+        (s) => s.peer.toLowerCase() === inspected.name.toLowerCase(),
       )
     : [];
 
@@ -177,12 +191,21 @@ export function TopologyView({
               {status?.room && (
                 <span className="code-pill">{status.room}</span>
               )}
-              {sessions.length > 0 && (
+              {sessions.length > 0 && inboundSessions.length > 0 ? (
+                <span className="pill pill-info">
+                  {sessions.length} out · {inboundSessions.length} in
+                </span>
+              ) : sessions.length > 0 ? (
                 <span className="pill pill-info">
                   {sessions.length} active{" "}
                   {sessions.length === 1 ? "session" : "sessions"}
                 </span>
-              )}
+              ) : inboundSessions.length > 0 ? (
+                <span className="pill pill-ok">
+                  {inboundSessions.length} inbound{" "}
+                  {inboundSessions.length === 1 ? "session" : "sessions"}
+                </span>
+              ) : null}
             </div>
             <p className="hint">
               Active links only. Click any node plate to inspect metadata or run
@@ -203,6 +226,13 @@ export function TopologyView({
                 style={{ background: "var(--kb-info)" }}
               />
               Dial Session
+            </span>
+            <span className="legend-item">
+              <span
+                className="legend-swatch"
+                style={{ background: "var(--kb-ok)" }}
+              />
+              Inbound
             </span>
             <span className="legend-item">
               <svg
@@ -250,6 +280,7 @@ export function TopologyView({
           nodes={nodes}
           exitData={exitData}
           sessions={sessions}
+          inboundSessions={inboundSessions}
           selectedNode={inspected?.name ?? null}
           onSelectNode={setSelectedName}
         />
@@ -292,9 +323,14 @@ export function TopologyView({
                     {s.rtt_ms ? ` · ${s.rtt_ms}ms` : ""}
                   </span>
                 ))}
+                {inspectedInbound.map((s) => (
+                  <span className="pill pill-ok" key={s.id}>
+                    {formatInboundBadge(s.service, s.route)}
+                  </span>
+                ))}
               </div>
 
-              {!inspected.isLocal && (
+              {!inspected.isLocal && !inspected.isDevice && (
                 <button
                   id="inspector-ping-btn"
                   type="button"

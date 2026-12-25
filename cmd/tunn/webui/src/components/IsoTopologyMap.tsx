@@ -1,6 +1,11 @@
 import { useId, type ReactNode } from "react";
-import type { DialSessionRecord, ExitNodeInfo, ExitStatus } from "../api";
-import { formatRouteBadge } from "../utils";
+import type {
+  DialSessionRecord,
+  ExitNodeInfo,
+  ExitStatus,
+  InboundSessionRecord,
+} from "../api";
+import { formatInboundBadge, formatRouteBadge } from "../utils";
 import {
   ISO_TILE_H,
   ISO_TILE_W,
@@ -20,6 +25,7 @@ export interface TopoNodeItem {
   relay?: boolean;
   isLocal?: boolean;
   isSelectedExit?: boolean;
+  isDevice?: boolean;
 }
 
 export interface IsoTopologyMapProps {
@@ -29,6 +35,7 @@ export interface IsoTopologyMapProps {
   nodes: TopoNodeItem[];
   exitData: ExitStatus | null;
   sessions: DialSessionRecord[];
+  inboundSessions?: InboundSessionRecord[];
   selectedNode: string | null;
   onSelectNode: (name: string) => void;
 }
@@ -358,6 +365,7 @@ export function buildTopoNodeList(
   localNat: string | undefined,
   exitData: ExitStatus | null,
   sessions: DialSessionRecord[],
+  inboundSessions: InboundSessionRecord[] = [],
 ): TopoNodeItem[] {
   const localKey = localName.toLowerCase();
   const selectedExitKey = (exitData?.selected_node || "").toLowerCase();
@@ -404,6 +412,19 @@ export function buildTopoNodeList(
     }
   }
 
+  // Ensure any active inbound peer (such as a client device not in exitData.nodes) appears.
+  for (const s of inboundSessions) {
+    const k = (s.peer || "").toLowerCase();
+    if (!k || k === localKey || byKey.has(k)) continue;
+    const isDevice = s.peer_kind === "device";
+    byKey.set(k, {
+      name: s.peer,
+      status: "online",
+      platform: isDevice ? "device" : undefined,
+      isDevice,
+    });
+  }
+
   return [
     {
       name: localName,
@@ -421,13 +442,17 @@ export function IsoTopologyMap({
   nodes,
   exitData,
   sessions,
+  inboundSessions = [],
   selectedNode,
   onSelectNode,
 }: IsoTopologyMapProps) {
   const gridPatternId = `topo-iso-grid-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const remotes = nodes.filter((n) => !n.isLocal);
-  const activeDialTargets = new Set(sessions.map((s) => s.target.toLowerCase()));
-  const remotePos = assignRemotePositions(remotes, activeDialTargets);
+  const activeTargets = new Set<string>([
+    ...sessions.map((s) => s.target.toLowerCase()),
+    ...inboundSessions.map((s) => s.peer.toLowerCase()),
+  ]);
+  const remotePos = assignRemotePositions(remotes, activeTargets);
 
   const relayCoord: GridCoord = { u: 0, v: 0 };
   const localCoord: GridCoord = { u: 0, v: 4 };
@@ -441,6 +466,10 @@ export function IsoTopologyMap({
   const relayUsedByDial = sessions.some(
     (s) => s.route === "relay" || !s.route,
   );
+  const relayUsedByInbound = inboundSessions.some(
+    (s) => s.route === "relay" || !s.route,
+  );
+  const relayActive = relayUsedByDial || relayUsedByInbound;
 
   // Active exit link (only when exit is enabled & has selected_node)
   const exitTargetKey =
@@ -464,13 +493,24 @@ export function IsoTopologyMap({
     }
   }
 
+  // Deduplicate inbound sessions by peer (keep most recent)
+  const inboundByPeer = new Map<string, InboundSessionRecord>();
+  for (const s of inboundSessions) {
+    const k = (s.peer || "").toLowerCase();
+    if (k && !inboundByPeer.has(k)) {
+      inboundByPeer.set(k, s);
+    }
+  }
+
   // Build active link elements (all strictly routed along integer grid lines).
   // Route type (direct vs AMP/peer-relay) is communicated via line styling
   // (glowing dash-dot halo vs crisp dashes) + <title> tooltips instead of
   // floating text boxes on the map.
   const routeCoords: GridCoord[] = [];
+  const outboundTargets = new Set<string>();
   let exitLinkEl: ReactNode = null;
   if (exitTargetCoord && (exitIsDirect || exitIsAmp || exitData?.enabled)) {
+    outboundTargets.add(exitTargetKey);
     const exitGridRoute = routeOnGrid(localCoord, exitTargetCoord, true);
     routeCoords.push(...exitGridRoute);
     const exitPts = exitGridRoute.map(gridPt);
@@ -500,6 +540,7 @@ export function IsoTopologyMap({
     const targetKey = sess.target.toLowerCase();
     const coord = remotePos.get(targetKey);
     if (!coord) return;
+    outboundTargets.add(targetKey);
     const routeLabel = formatRouteBadge(sess.route, sess.amp);
     const linkKey = `dial-${sess.pid}-${sess.target}`;
 
@@ -539,6 +580,65 @@ export function IsoTopologyMap({
         <DualLaneLink
           points={dialPts}
           color="var(--kb-info)"
+          amp={isPeerRelay}
+        />
+      </g>,
+    );
+  });
+
+  const inboundLinkEls: ReactNode[] = [];
+  Array.from(inboundByPeer.values()).forEach((sess) => {
+    const peerKey = sess.peer.toLowerCase();
+    const coord = remotePos.get(peerKey);
+    if (!coord) return;
+    const routeLabel = formatInboundBadge(sess.service, sess.route);
+    const linkKey = `inbound-${sess.id}-${sess.peer}`;
+    const hasOutbound = outboundTargets.has(peerKey);
+
+    if (sess.route === "relay" || !sess.route) {
+      const leg1 = routeOnGrid(coord, relayCoord, !hasOutbound);
+      const leg2 = routeOnGrid(relayCoord, localCoord, false);
+      const fullRoute = [...leg1, ...leg2.slice(1)];
+      routeCoords.push(...fullRoute);
+      const pts2 = fullRoute.map(gridPt);
+      inboundLinkEls.push(
+        <g
+          key={linkKey}
+          data-testid={`topo-inbound-link-${sess.peer}`}
+          data-route="relay"
+          data-service={sess.service}
+          data-bend={hasOutbound ? "alt" : "primary"}
+          aria-label={routeLabel}
+        >
+          <title>{routeLabel}</title>
+          <DualLaneLink points={pts2} color="var(--kb-ok)" />
+        </g>,
+      );
+      return;
+    }
+
+    const isPeerRelay = sess.route === "peer-relay";
+    // When an outbound link also targets this peer (which uses uFirst = true),
+    // route the inbound link along the opposite grid bend (uFirst = false) so
+    // the two links do not overlap.
+    const uFirst = !hasOutbound;
+    const gridRoute = routeOnGrid(localCoord, coord, uFirst);
+    routeCoords.push(...gridRoute);
+    const inboundPts = gridRoute.map(gridPt);
+
+    inboundLinkEls.push(
+      <g
+        key={linkKey}
+        data-testid={`topo-inbound-link-${sess.peer}`}
+        data-route={isPeerRelay ? "amp" : "direct"}
+        data-service={sess.service}
+        data-bend={uFirst ? "primary" : "alt"}
+        aria-label={routeLabel}
+      >
+        <title>{routeLabel}</title>
+        <DualLaneLink
+          points={inboundPts}
+          color="var(--kb-ok)"
           amp={isPeerRelay}
         />
       </g>,
@@ -672,11 +772,17 @@ export function IsoTopologyMap({
             x={relayBase.x}
             y={relayBase.y + 47}
             textAnchor="middle"
-            fill={relayUsedByDial ? "var(--kb-info)" : "var(--kb-ink-muted)"}
+            fill={
+              relayUsedByDial
+                ? "var(--kb-info)"
+                : relayUsedByInbound
+                  ? "var(--kb-ok)"
+                  : "var(--kb-ink-muted)"
+            }
             fontFamily="var(--font-mono)"
             fontSize="9"
           >
-            {relayUsedByDial ? "ssh relay active" : relayHost}
+            {relayActive ? "ssh relay active" : relayHost}
           </text>
         </g>
 
@@ -685,6 +791,9 @@ export function IsoTopologyMap({
 
         {/* Active `tunn dial` Sessions (Info Blue, dual-lane TX/RX) */}
         {dialLinkEls}
+
+        {/* Active Inbound Sessions (Emerald Green, dual-lane TX/RX) */}
+        {inboundLinkEls}
 
         {/* Local Node Plate (YOU) */}
         {(() => {

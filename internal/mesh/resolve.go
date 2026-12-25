@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"tunn.sh/internal/naming"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
 
@@ -16,27 +17,42 @@ func Allowed(dev *store.Device, nd *store.Node, target store.Node) bool {
 
 // CallerKeys returns the keys allowed to open an inner SSH session on
 // target: every device key and every other unrestricted node key in r,
-// deduplicated.
+// deduplicated and annotated with a url.Values-encoded caller identity comment.
+// When the same key is registered as both a device and a node, both names are
+// merged into its comment.
 func CallerKeys(r store.Room, target store.Node) []string {
-	var keys []string
-	seen := make(map[string]struct{}, len(r.Devices)+len(r.Nodes))
+	var order []string
+	byKey := make(map[string]proto.PeerIdentity, len(r.Devices)+len(r.Nodes))
 	for i := range r.Devices {
 		d := &r.Devices[i]
 		if Allowed(d, nil, target) {
-			if _, dup := seen[d.Key]; !dup {
-				seen[d.Key] = struct{}{}
-				keys = append(keys, d.Key)
+			if _, ok := byKey[d.Key]; !ok {
+				order = append(order, d.Key)
 			}
+			id := byKey[d.Key]
+			if id.Device == "" {
+				id.Device = d.Name
+			}
+			byKey[d.Key] = id
 		}
 	}
 	for i := range r.Nodes {
 		n := &r.Nodes[i]
-		if Allowed(nil, n, target) {
-			if _, dup := seen[n.Key]; !dup {
-				seen[n.Key] = struct{}{}
-				keys = append(keys, n.Key)
+		_, alreadyAllowed := byKey[n.Key]
+		if Allowed(nil, n, target) || alreadyAllowed {
+			if !alreadyAllowed {
+				order = append(order, n.Key)
 			}
+			id := byKey[n.Key]
+			if id.Node == "" {
+				id.Node = n.Name
+			}
+			byKey[n.Key] = id
 		}
+	}
+	keys := make([]string, 0, len(order))
+	for _, k := range order {
+		keys = append(keys, proto.FormatAuthorizedKey(k, byKey[k]))
 	}
 	return keys
 }

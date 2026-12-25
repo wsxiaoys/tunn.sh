@@ -639,9 +639,10 @@ type DaemonStatus struct {
 	DirectPort int        `json:"direct_port,omitempty"`
 	Candidates int        `json:"candidates,omitempty"`
 	Shell      string     `json:"shell,omitempty"`
-	Since      *time.Time `json:"since,omitempty"`
-	LastError  string     `json:"last_error,omitempty"`
-	RetryIn    string     `json:"retry_in,omitempty"`
+	Since           *time.Time       `json:"since,omitempty"`
+	LastError       string           `json:"last_error,omitempty"`
+	RetryIn         string           `json:"retry_in,omitempty"`
+	InboundSessions []InboundSession `json:"inbound_sessions,omitempty"`
 }
 
 // Status inspects the local node installation: whether the daemon is running
@@ -695,6 +696,7 @@ func Status(cfg Config) DaemonStatus {
 			}
 			st.LastError = ls.LastError
 			st.RetryIn = ls.RetryIn
+			st.InboundSessions = ls.InboundSessions
 		}
 	}
 	if st.Mode == "" {
