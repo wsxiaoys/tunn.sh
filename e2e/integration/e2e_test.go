@@ -227,11 +227,28 @@ func newMeshWith(t *testing.T, edit func([]member) []member) *mesh {
 	return newMeshOpts(t, edit, true)
 }
 
+// shortTempDir returns t.TempDir(), or a short unique directory under /tmp
+// when t.TempDir() + maxSuffixLen would approach macOS's 104-byte sun_path
+// limit for daemon.sock.
+func shortTempDir(t *testing.T, maxSuffixLen int) string {
+	t.Helper()
+	dir := t.TempDir()
+	if runtime.GOOS == "windows" || len(dir)+maxSuffixLen < 100 {
+		return dir
+	}
+	short, err := os.MkdirTemp("/tmp", "tunn-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(short) })
+	return short
+}
+
 // newMeshOpts builds the harness; web controls whether the relay is served,
 // and serverArgs are added to the server's flags.
 func newMeshOpts(t *testing.T, edit func([]member) []member, web bool, serverArgs ...string) *mesh {
 	t.Helper()
-	m := &mesh{t: t, dir: t.TempDir(), port: freePort(t), web: freePort(t),
+	m := &mesh{t: t, dir: shortTempDir(t, 32), port: freePort(t), web: freePort(t),
 		cfg: map[string]string{}, pub: map[string]string{}, logs: map[string]*syncBuf{}}
 
 	for _, id := range []string{"admin", "mac", "gpu", "auto", "stranger", "joiner", "browser"} {

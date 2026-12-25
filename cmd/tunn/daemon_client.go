@@ -174,6 +174,21 @@ func (c *daemonClient) shutdown(ctx context.Context) error {
 	return c.post(ctx, "/v1/daemon/shutdown", nil, nil)
 }
 
+// shutdownAndWait asks the unified daemon to exit and waits, bounded by
+// upShutdownWait, until it releases its $state/daemon.pid lock. Callers follow
+// up with node.Disconnect's detached-daemon fallback; waiting here keeps that
+// fallback from SIGTERMing a daemon that is already shutting down — and, when
+// the daemon runs in this very process (the in-process test harness), from
+// SIGTERMing the caller itself.
+func (c *daemonClient) shutdownAndWait(ctx context.Context) {
+	_ = c.shutdown(ctx)
+	stateDir := filepath.Dir(c.sockPath)
+	deadline := time.Now().Add(upShutdownWait)
+	for node.DaemonRunning(stateDir) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func (c *daemonClient) fetchLogs(ctx context.Context, n int, follow bool, source string, w io.Writer) error {
 	q := url.Values{}
 	q.Set("n", strconv.Itoa(n))

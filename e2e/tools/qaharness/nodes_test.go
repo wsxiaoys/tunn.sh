@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -159,7 +160,7 @@ func TestManagedNodeDoesNotTouchOuterHome(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", filepath.Join(outerHome, ".local", "share"))
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(outerHome, ".runtime"))
 
-	scratchDir := t.TempDir()
+	scratchDir := shortScratchDir(t, 40)
 	relayPort, err := port.Get()
 	if err != nil {
 		t.Fatalf("port.Get: %v", err)
@@ -261,4 +262,21 @@ func TestManagedNodeDoesNotTouchOuterHome(t *testing.T) {
 	if !strings.Contains(string(gotSandboxInc), "# >>> tunn.sh connect (managed) >>>") {
 		t.Errorf("sandbox include config missing managed block:\n%s", string(gotSandboxInc))
 	}
+}
+
+// shortScratchDir returns t.TempDir(), or a short unique directory under /tmp
+// when t.TempDir() + maxSuffixLen would approach macOS's 104-byte sun_path
+// limit for daemon.sock.
+func shortScratchDir(t *testing.T, maxSuffixLen int) string {
+	t.Helper()
+	dir := t.TempDir()
+	if runtime.GOOS == "windows" || len(dir)+maxSuffixLen < 100 {
+		return dir
+	}
+	short, err := os.MkdirTemp("/tmp", "tunn-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(short) })
+	return short
 }
