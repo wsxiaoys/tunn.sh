@@ -127,8 +127,8 @@ function lineIntersect(a1: Pt, b1: Pt, a2: Pt, b2: Pt): Pt | null {
   return { x: a1.x + t * dx1, y: a1.y + t * dy1 };
 }
 
-function offsetPolylinePath(points: Pt[], delta: number): string {
-  if (points.length < 2) return "";
+function offsetPolylinePts(points: Pt[], delta: number): Pt[] {
+  if (points.length < 2) return points;
   const segs: [Pt, Pt][] = [];
   for (let i = 0; i < points.length - 1; i++) {
     segs.push(offsetSegment(points[i], points[i + 1], delta));
@@ -143,7 +143,12 @@ function offsetPolylinePath(points: Pt[], delta: number): string {
     }
   }
   out.push(segs[segs.length - 1][1]);
-  return out
+  return out;
+}
+
+function offsetPolylinePath(points: Pt[], delta: number): string {
+  if (points.length < 2) return "";
+  return offsetPolylinePts(points, delta)
     .map((p, idx) => `${idx === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
     .join(" ");
 }
@@ -620,13 +625,14 @@ export function IsoTopologyMap({
     }
 
     const isPeerRelay = sess.route === "peer-relay";
-    // When an outbound link also targets this peer (which uses uFirst = true),
-    // route the inbound link along the opposite grid bend (uFirst = false) so
-    // the two links do not overlap.
-    const uFirst = !hasOutbound;
-    const gridRoute = routeOnGrid(localCoord, coord, uFirst);
+    // Always route direct/peer-relay inbound links along the primary grid bend
+    // (uFirst = true) so they never pass through the relay tower at (0, 0).
+    // When an outbound link also targets this peer, offset the inbound channel
+    // laterally so both links remain clearly visible — even on collinear arms.
+    const gridRoute = routeOnGrid(localCoord, coord, true);
     routeCoords.push(...gridRoute);
-    const inboundPts = gridRoute.map(gridPt);
+    const basePts = gridRoute.map(gridPt);
+    const inboundPts = hasOutbound ? offsetPolylinePts(basePts, 14) : basePts;
 
     inboundLinkEls.push(
       <g
@@ -634,7 +640,7 @@ export function IsoTopologyMap({
         data-testid={`topo-inbound-link-${sess.peer}`}
         data-route={isPeerRelay ? "amp" : "direct"}
         data-service={sess.service}
-        data-bend={uFirst ? "primary" : "alt"}
+        data-bend={hasOutbound ? "alt" : "primary"}
         aria-label={routeLabel}
       >
         <title>{routeLabel}</title>
