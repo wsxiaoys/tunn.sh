@@ -207,8 +207,8 @@ func TestNodeDeviceRelayDefaultsAndRoundTrip(t *testing.T) {
 	if def.Device != (DevicePrefs{}) {
 		t.Fatalf("Default().Device = %+v, want zero", def.Device)
 	}
-	if def.Relay != "" {
-		t.Fatalf("Default().Relay = %q, want empty", def.Relay)
+	if def.Relay != "" || def.PanelPort != 0 {
+		t.Fatalf("Default().Relay=%q PanelPort=%d, want zero", def.Relay, def.PanelPort)
 	}
 
 	// EffectiveRelay helper.
@@ -241,7 +241,7 @@ func TestNodeDeviceRelayDefaultsAndRoundTrip(t *testing.T) {
 		{23879, 23879},
 		{65534, 65534},
 	} {
-		p := Prefs{Device: DevicePrefs{PanelPort: tc.port}}
+		p := Prefs{PanelPort: tc.port}
 		if got := p.EffectivePanelPort(); got != tc.want {
 			t.Errorf("Prefs{PanelPort:%d}.EffectivePanelPort() = %d, want %d", tc.port, got, tc.want)
 		}
@@ -300,6 +300,7 @@ func TestNodeDeviceRelayDefaultsAndRoundTrip(t *testing.T) {
 	// Full round-trip of Relay, Node, and Device.
 	full := Prefs{
 		Relay:      "relay.example.com:2222",
+		PanelPort:  23879,
 		SSHConfig:  true,
 		Skill:      false,
 		AutoUpdate: true,
@@ -316,8 +317,7 @@ func TestNodeDeviceRelayDefaultsAndRoundTrip(t *testing.T) {
 			DirectPort: 41641,
 		},
 		Device: DevicePrefs{
-			Enabled:   true,
-			PanelPort: 23879,
+			Enabled: true,
 		},
 	}
 	if err := Save(dir, full); err != nil {

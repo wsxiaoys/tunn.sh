@@ -30,10 +30,11 @@ One OS service (`tunn` / `sh.tunn.client` / `tunn-node`) running `tunn _daemon`,
   - When daemon is not running (or neither condition holds), `tunn dial` keeps its existing on-demand `tunn _signal` (4 h idle) fallback unchanged.
 
 ### 2. Unified Configuration (`$TUNN_DATA/prefs.json`)
-Single top-level `relay` (default `"tunn.sh"`), existing setup/web preferences, plus `node` and `device` blocks:
+Single top-level `relay` (default `"tunn.sh"`) and `panel_port` (default `22879`), existing setup/web preferences, plus `node` and `device` blocks:
 - `relay`: shared relay host[:port] for both Node and Device.
+- `panel_port`: local Control Plane HTTP port (default `22879`).
 - `node`: `enabled`, `shell`, `peer_relay`, `mdns`, `direct_port`.
-- `device`: `enabled`, `panel_port`.
+- `device`: `enabled`.
 
 ### 3. Clean Break (No Backward Compatibility Shims)
 - Remove separate `tunn-up` / `sh.tunn.up` OS service, `tunn _up` subcommand, `up.json`, and `up.log` (keep `web-pac.json` for PAC restore).

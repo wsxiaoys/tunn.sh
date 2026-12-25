@@ -100,6 +100,7 @@ func TestSetupModelPreservesSSH443AndWeb(t *testing.T) {
 	t.Parallel()
 	saved := prefs.Prefs{
 		Relay:      "relay.example.com:2222",
+		PanelPort:  23879,
 		SSHConfig:  true,
 		Skill:      true,
 		AutoUpdate: true,
@@ -119,8 +120,7 @@ func TestSetupModelPreservesSSH443AndWeb(t *testing.T) {
 			DirectPort: 41641,
 		},
 		Device: prefs.DevicePrefs{
-			Enabled:   true,
-			PanelPort: 23879,
+			Enabled: true,
 		},
 	}
 	m := newSetupModel(saved, false, setupContext{})
