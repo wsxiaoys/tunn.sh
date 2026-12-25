@@ -400,10 +400,14 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 		defer cancel()
 		_, _ = daemonProc.Wait(waitCtx)
 	}
+	daemonLogPath := filepath.Join(stateDir, "daemon.log")
 	t.Cleanup(func() {
 		stopDaemon()
 		if t.Failed() {
 			t.Logf("tunn_lowpriv daemon log:\n%s", daemonProc.Output())
+			if b, rerr := os.ReadFile(daemonLogPath); rerr == nil {
+				t.Logf("tunn_lowpriv daemon.log:\n%s", string(b))
+			}
 			dCtx, dCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer dCancel()
 			pOut, pErr, pCode, pRunErr := runAsUser(dCtx, cred, nodeBin, []string{"_ssh443", "-i", nodeKeyPath, wsURL}, profile, lowPrivEnv, logDir, "diag-ssh443")
@@ -419,7 +423,11 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 	})
 
 	eventually(t, 30*time.Second, "tunn_lowpriv daemon to fall back to :443 and connect", func() bool {
-		out := daemonProc.Output()
+		b, err := os.ReadFile(daemonLogPath)
+		if err != nil {
+			return false
+		}
+		out := string(b)
 		return strings.Contains(out, "retrying over :443") && strings.Contains(out, "✔")
 	})
 
@@ -707,8 +715,8 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 	// 5. Persistence modes & teardown (low-priv and elevated).
 	t.Run("PersistenceModesAndTeardown", func(t *testing.T) {
 		// Pre-write prefs.json so connect skips ssh_config/skill/auto_update
-		// side effects outside the isolated dirs.
-		noSideEffectsPrefs := []byte(`{"ssh_config":false,"skill":false,"auto_update":false}`)
+		// side effects outside the isolated dirs and isolates the panel port.
+		noSideEffectsPrefs := []byte(fmt.Sprintf(`{"ssh_config":false,"skill":false,"auto_update":false,"panel_port":%d}`, freeLoopbackPort(t)))
 		if err := os.WriteFile(filepath.Join(dataDir, "prefs.json"), noSideEffectsPrefs, 0o644); err != nil {
 			t.Fatal(err)
 		}

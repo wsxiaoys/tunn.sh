@@ -40,11 +40,13 @@ func (m *directMesh) startDaemonSubprocess(t *testing.T) *daemonProc {
 	}
 
 	log := &syncBuf{}
+	stateDir := filepath.Join(m.dir, "state-node")
+	stopTail := tailDaemonLog(t, stateDir, log)
 	cmd := exec.Command(clientBin, "_daemon", "--no-panel", "--relay", fmt.Sprintf("127.0.0.1:%d", m.holderPort))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.nodeCfg,
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-node"),
-		"TUNN_STATE="+filepath.Join(m.dir, "state-node"),
+		"TUNN_STATE="+stateDir,
 		"TUNN_DATA="+filepath.Join(m.dir, "data-node"),
 		"TUNN_CONFIG="+filepath.Join(homeDir, ".config", "tunn.sh"),
 		"HOME="+homeDir,
@@ -77,6 +79,7 @@ func (m *directMesh) startDaemonSubprocess(t *testing.T) *daemonProc {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			<-p.exited
 		}
+		stopTail()
 		if t.Failed() {
 			t.Logf("daemon log:\n%s", log.String())
 		}

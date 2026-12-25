@@ -127,6 +127,10 @@ func (m *mesh) join(id, code string) *syncBuf {
 	m.t.Helper()
 	log := &syncBuf{}
 	m.logs[id] = log
+	stateDir := filepath.Join(m.dir, "cache-"+id)
+	dataDir := filepath.Join(m.dir, "data-"+id)
+	seedPanelPort(m.t, dataDir)
+	stopTail := tailDaemonLog(m.t, stateDir, log)
 	args := "connect --foreground"
 	if code != "" {
 		args = fmt.Sprintf("connect --code %s --foreground", code)
@@ -134,8 +138,9 @@ func (m *mesh) join(id, code string) *syncBuf {
 	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s %s | sh", m.cfg[id], host, args))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id],
-		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
-		"TUNN_STATE="+filepath.Join(m.dir, "cache-"+id),
+		"TUNN_CACHE="+stateDir,
+		"TUNN_STATE="+stateDir,
+		"TUNN_DATA="+dataDir,
 		"TUNN_CONFIG="+m.configDir(id),
 		"HOME="+filepath.Join(m.dir, "home-"+id))
 	cmd.Stdout, cmd.Stderr = log, log
@@ -147,6 +152,7 @@ func (m *mesh) join(id, code string) *syncBuf {
 	m.t.Cleanup(func() {
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		cmd.Wait()
+		stopTail()
 		if m.t.Failed() {
 			m.t.Logf("%s log:\n%s", id, log)
 		}
