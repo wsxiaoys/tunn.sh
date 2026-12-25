@@ -217,3 +217,123 @@ func TestSignalOpenerWelcomeEnabledRoundTripAndTeardown(t *testing.T) {
 		t.Fatalf("OpenSignalStream after teardown err = %v, want ErrSignalStreamUnavailable", err)
 	}
 }
+
+// TestSignalOpenerCancelAfterOpenDoesNotCloseStream verifies that canceling
+// the open context immediately after OpenSignalStream returns does not race
+// with header writing and close the returned stream.
+func TestSignalOpenerCancelAfterOpenDoesNotCloseStream(t *testing.T) {
+	t.Parallel()
+	opener := NewSignalOpener()
+	serverSess, _ := startFakeHandshake(t, opener, true)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for !opener.Available() {
+		if time.Now().After(deadline) {
+			t.Fatal("SignalOpener did not become available")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	const iters = 50
+	serverErr := make(chan error, 1)
+	go func() {
+		for i := range iters {
+			st, err := serverSess.AcceptStream()
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			hdr, err := proto.ReadStreamHeader(st)
+			if err != nil {
+				_ = st.Close()
+				serverErr <- err
+				return
+			}
+			if hdr.Kind != proto.StreamSignal {
+				_ = st.Close()
+				serverErr <- errors.New("unexpected stream kind: " + hdr.Kind)
+				return
+			}
+			var req proto.SignalReq
+			if err := proto.ReadSignalReq(st, &req); err != nil {
+				_ = st.Close()
+				serverErr <- err
+				return
+			}
+			if err := proto.WriteSignalResp(st, proto.SignalResp{ID: req.ID, OK: true}); err != nil {
+				_ = st.Close()
+				serverErr <- err
+				return
+			}
+			_ = st.Close()
+			_ = i
+		}
+		serverErr <- nil
+	}()
+
+	for i := range iters {
+		openCtx, cancel := context.WithCancel(context.Background())
+		st, err := opener.OpenSignalStream(openCtx)
+		cancel() // immediately cancel openCtx as a caller with a per-open timeout would
+		if err != nil {
+			t.Fatalf("iter %d: OpenSignalStream: %v", i, err)
+		}
+		id := uint64(i + 1)
+		if err := proto.WriteSignalReq(st, proto.SignalReq{ID: id, Op: proto.SignalOpResolve, Target: "gpu"}); err != nil {
+			_ = st.Close()
+			t.Fatalf("iter %d: WriteSignalReq after cancel: %v", i, err)
+		}
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(st, &resp); err != nil {
+			_ = st.Close()
+			t.Fatalf("iter %d: ReadSignalResp after cancel: %v", i, err)
+		}
+		_ = st.Close()
+		if !resp.OK || resp.ID != id {
+			t.Fatalf("iter %d: resp = %+v, want OK with ID %d", i, resp, id)
+		}
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("server error: %v", err)
+	}
+}
+
+// TestSignalOpenerClearOldDoesNotClobberNew verifies that a stale session's
+// deferred clear(oldSess) does not clear a newer session installed via set(newSess).
+func TestSignalOpenerClearOldDoesNotClobberNew(t *testing.T) {
+	t.Parallel()
+	newPair := func() (*yamux.Session, *yamux.Session) {
+		a, b := net.Pipe()
+		cs, err := yamux.Client(a, yamuxConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ss, err := yamux.Server(b, yamuxConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = cs.Close()
+			_ = ss.Close()
+			_ = a.Close()
+			_ = b.Close()
+		})
+		return cs, ss
+	}
+
+	oldSess, _ := newPair()
+	newSess, _ := newPair()
+
+	opener := NewSignalOpener()
+	opener.set(oldSess)
+	opener.set(newSess)
+	opener.clear(oldSess)
+
+	if !opener.Available() {
+		t.Fatal("clear(oldSess) clobbered newer session; Available() = false, want true")
+	}
+	opener.clear(newSess)
+	if opener.Available() {
+		t.Fatal("clear(newSess) did not clear active session; Available() = true, want false")
+	}
+}
