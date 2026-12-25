@@ -8,6 +8,7 @@ package mesh
 
 import (
 	"container/list"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -262,6 +263,8 @@ type Mesh struct {
 	roomChanged atomic.Pointer[func(roomID string)]
 	// liveObserver is the hook SetLiveObserver registers; nil until then.
 	liveObserver atomic.Pointer[LiveObserver]
+	// signalHandler is the hook SetSignalHandler registers; nil until then.
+	signalHandler atomic.Pointer[SignalHandler]
 
 	// reconcile dispatches a peer's room.changed (reconcileRoom +
 	// notifyRoomChanged) off the event subscription's read goroutine; nil on
@@ -300,10 +303,58 @@ func yamuxConfig() *yamux.Config {
 	return cfg
 }
 
+// SignalHandler serves a client-initiated StreamSignal yamux stream for a
+// non-restricted node authenticated with key and observed source publicIP.
+type SignalHandler func(ctx context.Context, key, ip string, stream io.ReadWriteCloser)
+
+// SetSignalHandler registers fn to handle client-initiated StreamSignal
+// streams on non-restricted node tunnels. Passing nil disables it.
+func (m *Mesh) SetSignalHandler(fn SignalHandler) {
+	if m == nil {
+		return
+	}
+	if fn == nil {
+		m.signalHandler.Store(nil)
+		return
+	}
+	m.signalHandler.Store(&fn)
+}
+
+func (m *Mesh) getSignalHandler() SignalHandler {
+	if m == nil {
+		return nil
+	}
+	if p := m.signalHandler.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (m *Mesh) nodeRestricted(roomID, key string) bool {
+	room, ok, err := m.Store.Room(roomID)
+	if err != nil || !ok {
+		return true
+	}
+	nd, ok := room.NodeByKey(key)
+	if !ok {
+		return true
+	}
+	return nd.Restricted
+}
+
 // handshakeTimeout bounds the initial control-stream accept and hello read on
 // a new node tunnel so a silent or half-open yamux session cannot pin a Serve
 // goroutine indefinitely. Overridable in tests.
 var handshakeTimeout = 10 * time.Second
+
+// streamHeaderTimeout bounds how long a client-initiated yamux stream may take
+// to send its one-line StreamHeader before the edge closes it.
+var streamHeaderTimeout = 5 * time.Second
+
+// maxNodeSignalStreams bounds concurrent client-initiated yamux streams
+// accepted per node session so a hostile node cannot spawn unbounded
+// goroutines.
+const maxNodeSignalStreams = 4
 
 // Serve runs a node tunnel on conn (the node's `tunn.sh` subsystem channel)
 // for the caller's key. publicIP is the node's observed TCP source IP at this
@@ -399,11 +450,60 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		Room: room.ID, Name: nd.Name,
 		Build:          build,
 		DownloadURL:    downloadURL,
+		SignalStream:   !nd.Restricted && m.getSignalHandler() != nil,
 		AuthorizedKeys: CallerKeys(room, nd),
 		LiveCounts:     m.HasLiveSubscriber(room.ID),
 	}); err != nil {
 		return err
 	}
+
+	// Accept client-initiated streams (e.g. StreamSignal for non-restricted
+	// nodes). Concurrency is bounded by maxNodeSignalStreams before spawning a
+	// goroutine so a hostile node opening many streams cannot exhaust resources.
+	streamCtx, cancelStreams := context.WithCancel(context.Background())
+	defer cancelStreams()
+	var streamWG sync.WaitGroup
+	sigSem := make(chan struct{}, maxNodeSignalStreams)
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for {
+			st, err := sess.AcceptStream()
+			if err != nil {
+				return
+			}
+			select {
+			case sigSem <- struct{}{}:
+			default:
+				_ = st.Close()
+				continue
+			}
+			streamWG.Add(1)
+			go func(st *yamux.Stream) {
+				defer streamWG.Done()
+				defer func() { <-sigSem }()
+				defer st.Close()
+				if streamHeaderTimeout > 0 {
+					_ = st.SetReadDeadline(time.Now().Add(streamHeaderTimeout))
+				}
+				hdr, err := proto.ReadStreamHeader(st)
+				if err != nil {
+					return
+				}
+				if streamHeaderTimeout > 0 {
+					_ = st.SetReadDeadline(time.Time{})
+				}
+				if hdr.Kind != proto.StreamSignal {
+					return
+				}
+				h := m.getSignalHandler()
+				if h == nil || m.nodeRestricted(n.Room, n.Key) {
+					return
+				}
+				h(streamCtx, n.Key, n.PublicIP, st)
+			}(st)
+		}
+	}()
 
 	// The control stream stays open: a node that goes away closes it, and a
 	// node's live "candidates" refresh updates its candidates — and, on
@@ -449,7 +549,10 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		}
 	}()
 	<-sess.CloseChan()
+	cancelStreams()
 	<-ctrlDone
+	<-acceptDone
+	streamWG.Wait()
 	return nil
 }
 

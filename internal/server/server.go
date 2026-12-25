@@ -220,6 +220,7 @@ func New(cfg Config) (*Server, error) {
 	s.Mesh.Metrics = m
 	s.initMetrics(cfg, m)
 	s.Mesh.OnRoomChanged(s.callers.recheck)
+	s.Mesh.SetSignalHandler(s.ServeSignalStream)
 	s.sweepStop = s.callers.sweep(callerSweepInterval)
 	// A node is told which client build the server serves for its platform;
 	// the node replaces itself when that differs from the running binary.

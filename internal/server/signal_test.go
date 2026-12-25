@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/store"
 	"tunn.sh/internal/x/link"
 )
 
@@ -275,5 +276,261 @@ func TestCmdSignalErrorCodes(t *testing.T) {
 		if r.OK || r.Code != link.ErrCodeDenied {
 			t.Errorf("stranger req %d: resp = %+v, want OK=false Code=%q", r.ID, r, link.ErrCodeDenied)
 		}
+	}
+}
+
+// connectNodeTunnelWithWelcome connects a node yamux session to s.Mesh.Serve
+// and returns the client yamux session, the server's TypeWelcome message, and a
+// channel that closes when s.Mesh.Serve returns.
+func connectNodeTunnelWithWelcome(t *testing.T, s *Server, key string, hello proto.Msg) (*yamux.Session, proto.Msg, <-chan error) {
+	t.Helper()
+	a, b := net.Pipe()
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- s.Mesh.Serve(a, key, "")
+	}()
+	ycfg := yamux.DefaultConfig()
+	ycfg.LogOutput = io.Discard
+	sess, err := yamux.Client(b, ycfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = sess.Close()
+		_ = b.Close()
+	})
+	st, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := proto.NewConn(st)
+	hello.Type = proto.TypeHello
+	hello.Version = proto.Version
+	if err := ctrl.Send(hello); err != nil {
+		t.Fatal(err)
+	}
+	w, err := ctrl.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Type != proto.TypeWelcome {
+		t.Fatalf("expected welcome, got %+v", w)
+	}
+	return sess, w, serveDone
+}
+
+// uplinkSignalServer builds a real server via New(Config{}) with a room owned
+// by a fresh admin, verifying server.New wires Mesh.SetSignalHandler.
+func uplinkSignalServer(t *testing.T) (*Server, string) {
+	t.Helper()
+	s, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	_, adminKey := sessionKeyPair(t)
+	room, err := s.Mesh.Store.CreateRoom(adminKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, room.ID
+}
+
+// TestNodeUplinkSignalStream verifies a non-restricted node receives
+// welcome.SignalStream == true, can open a StreamSignal yamux stream, run
+// concurrent resolve/punch requests over it, and tear down cleanly when the
+// yamux session closes while a signal stream is open.
+func TestNodeUplinkSignalStream(t *testing.T) {
+	t.Parallel()
+	s, room := uplinkSignalServer(t)
+
+	gpuKey := testKey(t)
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	gpuSess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH, proto.StreamPunch},
+		HostKey:  fakeNodeHostKey,
+	})
+	const delay = 150 * time.Millisecond
+	serveSlowPunchNode(gpuSess, delay)
+
+	callerNodeKey := testKey(t)
+	if _, err := s.Mesh.AddNode(room, callerNodeKey, "laptop"); err != nil {
+		t.Fatal(err)
+	}
+	sess, welcome, serveDone := connectNodeTunnelWithWelcome(t, s, callerNodeKey, proto.Msg{
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	if !welcome.SignalStream {
+		t.Fatalf("non-restricted node welcome.SignalStream = false, want true")
+	}
+	waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room)) == 2 })
+
+	sigSt, err := sess.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	if err := proto.WriteStreamHeader(sigSt, proto.StreamSignal); err != nil {
+		t.Fatalf("WriteStreamHeader: %v", err)
+	}
+
+	punchPayload, _ := json.Marshal(link.PunchReq{Token: "tok", Version: 1})
+	reqs := []proto.SignalReq{
+		{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"},
+		{ID: 2, Op: proto.SignalOpPunch, Target: "gpu", Payload: punchPayload},
+		{ID: 3, Op: proto.SignalOpPunch, Target: "gpu", Payload: punchPayload},
+		{ID: 4, Op: proto.SignalOpResolve, Target: "nope"},
+	}
+	start := time.Now()
+	for _, r := range reqs {
+		if err := proto.WriteSignalReq(sigSt, r); err != nil {
+			t.Fatalf("WriteSignalReq %d: %v", r.ID, err)
+		}
+	}
+
+	byID := map[uint64]proto.SignalResp{}
+	for range reqs {
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(sigSt, &resp); err != nil {
+			t.Fatalf("ReadSignalResp: %v", err)
+		}
+		byID[resp.ID] = resp
+	}
+	if elapsed := time.Since(start); elapsed > delay*18/10 {
+		t.Fatalf("two concurrent punches over uplink took %v; want ~one delay (%v)", elapsed, delay)
+	}
+
+	if r := byID[1]; !r.OK {
+		t.Fatalf("resolve gpu = %+v", r)
+	} else {
+		var info proto.ResolveInfo
+		if err := json.Unmarshal(r.Payload, &info); err != nil || info.Name != "gpu" || info.HostKey != fakeNodeHostKey {
+			t.Fatalf("resolve gpu payload = %s (%v)", r.Payload, err)
+		}
+	}
+	for _, id := range []uint64{2, 3} {
+		if r := byID[id]; !r.OK {
+			t.Fatalf("punch %d = %+v", id, r)
+		}
+	}
+	if r := byID[4]; r.OK || r.Code != link.ErrCodeDenied {
+		t.Fatalf("resolve nope = %+v, want denied", r)
+	}
+
+	// Keep sigSt open and close the outer yamux session; Mesh.Serve must exit
+	// cleanly without leaking the signal handler goroutine.
+	_ = sess.Close()
+	select {
+	case <-serveDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Mesh.Serve did not return cleanly after session close with open signal stream")
+	}
+}
+
+// TestNodeUplinkSignalStreamRestrictedRejected verifies a restricted node
+// receives welcome.SignalStream == false and any attempt to open a StreamSignal
+// stream anyway is closed without serving a response.
+func TestNodeUplinkSignalStreamRestrictedRejected(t *testing.T) {
+	t.Parallel()
+	s, room := uplinkSignalServer(t)
+
+	gpuKey := testKey(t)
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})
+
+	restrictedKey := testKey(t)
+	if _, err := s.Mesh.AddNodeWithOptions(room, restrictedKey, store.AddNodeOptions{
+		Name:       "sandbox",
+		Restricted: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sess, welcome, _ := connectNodeTunnelWithWelcome(t, s, restrictedKey, proto.Msg{
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	if welcome.SignalStream {
+		t.Fatalf("restricted node welcome.SignalStream = true, want false")
+	}
+
+	sigSt, err := sess.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer sigSt.Close()
+	if err := proto.WriteStreamHeader(sigSt, proto.StreamSignal); err != nil {
+		t.Fatalf("WriteStreamHeader: %v", err)
+	}
+	_ = proto.WriteSignalReq(sigSt, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "gpu"})
+
+	_ = sigSt.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var resp proto.SignalResp
+	if err := proto.ReadSignalResp(sigSt, &resp); err == nil {
+		t.Fatalf("restricted node received signal response %+v, want stream closed", resp)
+	}
+}
+
+// TestNodeUplinkUnknownStreamKindClosed verifies that an unknown client-opened
+// stream kind is closed cleanly without disrupting the node session.
+func TestNodeUplinkUnknownStreamKindClosed(t *testing.T) {
+	t.Parallel()
+	s, room := uplinkSignalServer(t)
+
+	gpuKey := testKey(t)
+	if _, err := s.Mesh.AddNode(room, gpuKey, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})
+
+	nodeKey := testKey(t)
+	if _, err := s.Mesh.AddNode(room, nodeKey, "box"); err != nil {
+		t.Fatal(err)
+	}
+	sess, welcome, _ := connectNodeTunnelWithWelcome(t, s, nodeKey, proto.Msg{
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	if !welcome.SignalStream {
+		t.Fatalf("welcome.SignalStream = false, want true")
+	}
+	waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room)) == 2 })
+
+	badSt, err := sess.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream bad: %v", err)
+	}
+	defer badSt.Close()
+	if err := proto.WriteStreamHeader(badSt, "unknown-kind"); err != nil {
+		t.Fatalf("WriteStreamHeader bad: %v", err)
+	}
+	_ = badSt.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1)
+	if n, err := badSt.Read(buf); err == nil {
+		t.Fatalf("unknown stream kind returned %d bytes, want EOF/close", n)
+	}
+
+	// Session must still be healthy and accept a valid StreamSignal stream.
+	sigSt, err := sess.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream signal after bad stream: %v", err)
+	}
+	defer sigSt.Close()
+	if err := proto.WriteStreamHeader(sigSt, proto.StreamSignal); err != nil {
+		t.Fatalf("WriteStreamHeader signal: %v", err)
+	}
+	if err := proto.WriteSignalReq(sigSt, proto.SignalReq{ID: 7, Op: proto.SignalOpResolve, Target: "gpu"}); err != nil {
+		t.Fatalf("WriteSignalReq: %v", err)
+	}
+	var resp proto.SignalResp
+	if err := proto.ReadSignalResp(sigSt, &resp); err != nil {
+		t.Fatalf("ReadSignalResp: %v", err)
+	}
+	if !resp.OK || resp.ID != 7 {
+		t.Fatalf("resp = %+v, want OK with ID 7", resp)
 	}
 }

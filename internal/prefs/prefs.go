@@ -19,9 +19,31 @@ import (
 // FileName is the preferences file stored inside DataDir.
 const FileName = "prefs.json"
 
+// DefaultRelay is the default relay address when Prefs.Relay is empty.
+const DefaultRelay = "tunn.sh"
+
+// DefaultPanelPort is the default local web panel port when
+// Prefs.Device.PanelPort is unset or out of range.
+const DefaultPanelPort = 22879
+
 // RewriteWildcard is the map key in WebPrefs.Rewrite representing the global
 // default for all HTTP <node>.tunn:<port> origins without an explicit override.
 const RewriteWildcard = "*"
+
+// NodePrefs stores persistent local node daemon settings.
+type NodePrefs struct {
+	Enabled    bool   `json:"enabled,omitempty"`
+	Shell      string `json:"shell,omitempty"`
+	PeerRelay  bool   `json:"peer_relay"`
+	MDNS       bool   `json:"mdns"`
+	DirectPort int    `json:"direct_port,omitempty"`
+}
+
+// DevicePrefs stores persistent local device (proxy/panel) settings.
+type DevicePrefs struct {
+	Enabled   bool `json:"enabled,omitempty"`
+	PanelPort int  `json:"panel_port,omitempty"`
+}
 
 // WebPrefs stores persistent browser-proxy preferences.
 type WebPrefs struct {
@@ -80,20 +102,52 @@ func NormalizeRewrite(rules map[string]bool) map[string]bool {
 // Prefs records what tunn.sh is allowed to manage on this machine and
 // persistent connection preferences.
 type Prefs struct {
-	SSHConfig  bool     `json:"ssh_config"`
-	Skill      bool     `json:"skill"`
-	AutoUpdate bool     `json:"auto_update"`
-	SSH443     bool     `json:"ssh_443,omitempty"`
-	Web        WebPrefs `json:"web,omitzero"`
+	Relay      string      `json:"relay,omitempty"`
+	SSHConfig  bool        `json:"ssh_config"`
+	Skill      bool        `json:"skill"`
+	AutoUpdate bool        `json:"auto_update"`
+	SSH443     bool        `json:"ssh_443,omitempty"`
+	Web        WebPrefs    `json:"web,omitzero"`
+	Node       NodePrefs   `json:"node"`
+	Device     DevicePrefs `json:"device,omitzero"`
 }
 
-// Default returns the default preferences (setup items enabled, SSH443 false).
+// Default returns the default preferences (setup items enabled, SSH443 false,
+// node peer-relay and mDNS enabled).
 func Default() Prefs {
 	return Prefs{
 		SSHConfig:  true,
 		Skill:      true,
 		AutoUpdate: true,
+		Node: NodePrefs{
+			PeerRelay: true,
+			MDNS:      true,
+		},
 	}
+}
+
+// Clone returns a deep copy of p so mutating nested maps does not alias the
+// source.
+func (p Prefs) Clone() Prefs {
+	p.Web = p.Web.Clone()
+	return p
+}
+
+// EffectiveRelay returns the trimmed Relay or DefaultRelay when unset.
+func (p Prefs) EffectiveRelay() string {
+	if r := strings.TrimSpace(p.Relay); r != "" {
+		return r
+	}
+	return DefaultRelay
+}
+
+// EffectivePanelPort returns Device.PanelPort when in 1..65534, or
+// DefaultPanelPort otherwise.
+func (p Prefs) EffectivePanelPort() int {
+	if p.Device.PanelPort >= 1 && p.Device.PanelPort <= 65534 {
+		return p.Device.PanelPort
+	}
+	return DefaultPanelPort
 }
 
 // Path returns the path to prefs.json inside dataDir.

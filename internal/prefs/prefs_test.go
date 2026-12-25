@@ -55,7 +55,8 @@ func TestLoadPartialJSONDefaultsOmittedToTrue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load partial: %v", err)
 	}
-	want := Prefs{SSHConfig: true, Skill: false, AutoUpdate: true}
+	want := Default()
+	want.Skill = false
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
@@ -190,5 +191,143 @@ func TestWebPrefsSaveLoadRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestNodeDeviceRelayDefaultsAndRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	def := Default()
+	if !def.Node.PeerRelay || !def.Node.MDNS {
+		t.Fatalf("Default().Node = %+v, want PeerRelay=true MDNS=true", def.Node)
+	}
+	if def.Node.Enabled || def.Node.Shell != "" || def.Node.DirectPort != 0 {
+		t.Fatalf("Default().Node = %+v, want zero Enabled/Shell/DirectPort", def.Node)
+	}
+	if def.Device != (DevicePrefs{}) {
+		t.Fatalf("Default().Device = %+v, want zero", def.Device)
+	}
+	if def.Relay != "" {
+		t.Fatalf("Default().Relay = %q, want empty", def.Relay)
+	}
+
+	// EffectiveRelay helper.
+	for _, tc := range []struct {
+		relay string
+		want  string
+	}{
+		{"", DefaultRelay},
+		{"   ", DefaultRelay},
+		{"relay.example.com:2222", "relay.example.com:2222"},
+		{"  relay.example.com  ", "relay.example.com"},
+	} {
+		p := Prefs{Relay: tc.relay}
+		if got := p.EffectiveRelay(); got != tc.want {
+			t.Errorf("Prefs{Relay:%q}.EffectiveRelay() = %q, want %q", tc.relay, got, tc.want)
+		}
+	}
+
+	// EffectivePanelPort helper.
+	for _, tc := range []struct {
+		port int
+		want int
+	}{
+		{0, DefaultPanelPort},
+		{-1, DefaultPanelPort},
+		{65535, DefaultPanelPort},
+		{70000, DefaultPanelPort},
+		{1, 1},
+		{22879, 22879},
+		{23879, 23879},
+		{65534, 65534},
+	} {
+		p := Prefs{Device: DevicePrefs{PanelPort: tc.port}}
+		if got := p.EffectivePanelPort(); got != tc.want {
+			t.Errorf("Prefs{PanelPort:%d}.EffectivePanelPort() = %d, want %d", tc.port, got, tc.want)
+		}
+	}
+
+	// Minimal legacy prefs.json (no relay/node/device) loads with Node defaults.
+	dir := t.TempDir()
+	if err := os.WriteFile(Path(dir), []byte(`{"ssh_config":true,"skill":true,"auto_update":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load minimal legacy: %v", err)
+	}
+	if !reflect.DeepEqual(got, Default()) {
+		t.Fatalf("Load minimal legacy = %+v, want Default()", got)
+	}
+
+	// Partial node object defaults omitted peer_relay and mdns to true.
+	if err := os.WriteFile(Path(dir), []byte(`{"node":{"enabled":true,"shell":"tmux"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err = Load(dir)
+	if err != nil {
+		t.Fatalf("Load partial node: %v", err)
+	}
+	if !got.Node.Enabled || got.Node.Shell != "tmux" || !got.Node.PeerRelay || !got.Node.MDNS {
+		t.Fatalf("Load partial node = %+v, want Enabled=true Shell=tmux PeerRelay=true MDNS=true", got.Node)
+	}
+
+	// Explicit false for peer_relay / mdns is preserved on Load and across Save/Load.
+	if err := os.WriteFile(Path(dir), []byte(`{"node":{"peer_relay":false}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err = Load(dir)
+	if err != nil {
+		t.Fatalf("Load explicit false peer_relay: %v", err)
+	}
+	if got.Node.PeerRelay || !got.Node.MDNS {
+		t.Fatalf("Load explicit false peer_relay = %+v, want PeerRelay=false MDNS=true", got.Node)
+	}
+
+	allFalseNode := Default()
+	allFalseNode.Node = NodePrefs{Enabled: false, PeerRelay: false, MDNS: false}
+	if err := Save(dir, allFalseNode); err != nil {
+		t.Fatalf("Save all-false node: %v", err)
+	}
+	got, err = Load(dir)
+	if err != nil {
+		t.Fatalf("Load all-false node: %v", err)
+	}
+	if !reflect.DeepEqual(got, allFalseNode) {
+		t.Fatalf("round-trip all-false node: got %+v, want %+v", got, allFalseNode)
+	}
+
+	// Full round-trip of Relay, Node, and Device.
+	full := Prefs{
+		Relay:      "relay.example.com:2222",
+		SSHConfig:  true,
+		Skill:      false,
+		AutoUpdate: true,
+		SSH443:     true,
+		Web: WebPrefs{
+			Enabled: true,
+			Rewrite: map[string]bool{"*": true},
+		},
+		Node: NodePrefs{
+			Enabled:    true,
+			Shell:      "tmux new -As main",
+			PeerRelay:  false,
+			MDNS:       true,
+			DirectPort: 41641,
+		},
+		Device: DevicePrefs{
+			Enabled:   true,
+			PanelPort: 23879,
+		},
+	}
+	if err := Save(dir, full); err != nil {
+		t.Fatalf("Save full: %v", err)
+	}
+	got, err = Load(dir)
+	if err != nil {
+		t.Fatalf("Load full: %v", err)
+	}
+	if !reflect.DeepEqual(got, full) {
+		t.Fatalf("round-trip full: got %+v, want %+v", got, full)
 	}
 }

@@ -73,7 +73,9 @@ func TestSetupModelDefaultsAndToggle(t *testing.T) {
 	if cmd == nil || m.cancelled {
 		t.Fatalf("enter should quit uncancelled: cmd=%v cancelled=%v", cmd, m.cancelled)
 	}
-	want := prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: true}
+	want := prefs.Default()
+	want.SSHConfig = false
+	want.Skill = false
 	if got := m.prefs(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("prefs = %+v, want %+v", got, want)
 	}
@@ -97,6 +99,7 @@ func TestSetupModelPrepopulatesFromSavedPrefs(t *testing.T) {
 func TestSetupModelPreservesSSH443AndWeb(t *testing.T) {
 	t.Parallel()
 	saved := prefs.Prefs{
+		Relay:      "relay.example.com:2222",
 		SSHConfig:  true,
 		Skill:      true,
 		AutoUpdate: true,
@@ -108,29 +111,29 @@ func TestSetupModelPreservesSSH443AndWeb(t *testing.T) {
 				"laptop.tunn:5173": false,
 			},
 		},
+		Node: prefs.NodePrefs{
+			Enabled:    true,
+			Shell:      "tmux",
+			PeerRelay:  false,
+			MDNS:       true,
+			DirectPort: 41641,
+		},
+		Device: prefs.DevicePrefs{
+			Enabled:   true,
+			PanelPort: 23879,
+		},
 	}
 	m := newSetupModel(saved, false, setupContext{})
 	if len(m.items) != 3 {
-		t.Fatalf("items len = %d, want 3 (ssh_443/web must not add checklist items)", len(m.items))
+		t.Fatalf("items len = %d, want 3 (ssh_443/web/node/device must not add checklist items)", len(m.items))
 	}
-	// Toggle one checklist item and confirm; SSH443 and Web must remain intact.
+	// Toggle one checklist item and confirm; non-checklist fields must remain intact.
 	m, cmd := pressSetup(t, m, "space", "enter")
 	if cmd == nil || m.cancelled {
 		t.Fatalf("enter should quit uncancelled: cmd=%v cancelled=%v", cmd, m.cancelled)
 	}
-	want := prefs.Prefs{
-		SSHConfig:  false,
-		Skill:      true,
-		AutoUpdate: true,
-		SSH443:     true,
-		Web: prefs.WebPrefs{
-			Enabled: true,
-			Rewrite: map[string]bool{
-				"*":                true,
-				"laptop.tunn:5173": false,
-			},
-		},
-	}
+	want := saved.Clone()
+	want.SSHConfig = false
 	if got := m.prefs(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("prefs() = %+v, want %+v", got, want)
 	}

@@ -160,6 +160,10 @@ type Msg struct {
 	// Build (e.g. a GitHub Release asset). "" when the server serves binaries
 	// over SSH download instead (local dev/tests).
 	DownloadURL string `json:"download_url,omitempty"`
+	// SignalStream is true when the server accepts client-initiated
+	// StreamSignal yamux streams on this node's tunnel (non-restricted nodes
+	// only). Additive and omitempty: an old server omits it.
+	SignalStream bool `json:"signal_stream,omitempty"`
 
 	// welcome, keys: public keys (authorized_keys format) allowed to open an
 	// inner SSH session on this node.
@@ -210,6 +214,13 @@ const (
 	// (this stream), a direct QUIC leg (DirectFlagDiag) and a peer-relay leg,
 	// so one node handler gives uniform diagnostics on every route.
 	StreamDiag = "diag"
+	// StreamSignal is a client-initiated multiplexed signaling stream over the
+	// node's existing yamux uplink: the node opens the stream, writes a
+	// StreamHeader{Kind: StreamSignal} line, and then speaks the same NDJSON
+	// SignalReq / SignalResp protocol as `ssh -T <relay> signal`. Accepted
+	// only for non-restricted nodes when the server advertised SignalStream in
+	// TypeWelcome.
+	StreamSignal = "signal"
 )
 
 // ResumeTargetPrefix marks a relayed `ssh -W` target whose node stream must be
@@ -220,7 +231,7 @@ const (
 // resume magic still stays end to end).
 const ResumeTargetPrefix = "resume+"
 
-// StreamHeader is the first line of a server-opened stream.
+// StreamHeader is the first line of a non-control yamux stream.
 type StreamHeader struct {
 	Kind string `json:"kind"`
 }
