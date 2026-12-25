@@ -139,7 +139,6 @@ func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	restoreExcludeProxy := excludeUpSelfProxy(actualExitAddr)
 	defer restoreExcludeProxy()
 
-	_ = saveUpState(upStatePath(), upState{Port: actualPort})
 	if initialWebEnabled {
 		rt.applyInitialPAC()
 	}
@@ -447,7 +446,7 @@ func newUpRuntime(
 		shutdownCh:   make(chan struct{}),
 	}
 	if rt.logPath == "" {
-		rt.logPath = upLogPath()
+		rt.logPath = daemonLogFilePath()
 	}
 	return rt
 }

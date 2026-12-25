@@ -98,6 +98,12 @@ type Config struct {
 	// SignalMux) open StreamSignal streams over the node's existing uplink.
 	SignalOpener *SignalOpener
 
+	// SkipDaemonLock tells Run that the caller (the unified local daemon
+	// supervisor) already holds the $state/daemon.pid single-instance flock and
+	// Windows stop-event watcher for the process lifetime, so Run must not
+	// acquire or release daemon.pid itself.
+	SkipDaemonLock bool
+
 	// hooks injects test seams without mutating package-level state. Nil in
 	// production; every accessor on *nodeHooks is nil-safe.
 	hooks *nodeHooks
@@ -282,13 +288,16 @@ func Run(ctx context.Context, cfg Config) error {
 		defer rl.Close()
 		cfg.Log = rl
 	}
-	lock, err := lockDaemon(cfg.StateDir)
-	if err != nil {
-		return err
+	if !cfg.SkipDaemonLock {
+		lock, err := lockDaemon(cfg.StateDir)
+		if err != nil {
+			return err
+		}
+		defer lock.release()
+		var stopEventWatch func()
+		ctx, stopEventWatch = watchStopEvent(ctx, cfg.StateDir)
+		defer stopEventWatch()
 	}
-	defer lock.release()
-	ctx, stopEventWatch := watchStopEvent(ctx, cfg.StateDir)
-	defer stopEventWatch()
 	if err := CheckIdentity(cfg); err != nil {
 		return &FatalError{Msg: err.Error()}
 	}

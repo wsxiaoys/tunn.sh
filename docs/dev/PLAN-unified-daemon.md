@@ -1,6 +1,6 @@
 # PLAN — Unified Local Daemon (`tunn _daemon`) & Signal Uplink Reuse
 
-**Status:** In progress (Phase 1)  
+**Status:** In progress (Phase 2)  
 **One-liner:** Consolidate `tunn _daemon` (node) and `tunn _up` (device + `127.0.0.1:22879`) into one local daemon with independent `Node` / `Device` / `Control Plane` subsystems, unified `prefs.json`, a `0600` control socket (`daemon.sock`), and `signal` multiplexing over the node's existing yamux uplink.
 
 ---

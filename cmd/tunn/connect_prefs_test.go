@@ -98,8 +98,16 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 		}
 	}
 	gotPrefs, err := prefs.Load(dataDir)
-	if err != nil || !reflect.DeepEqual(gotPrefs, prefs.Prefs{}) {
-		t.Fatalf("saved prefs = %+v, err=%v", gotPrefs, err)
+	wantPrefs := prefs.Prefs{
+		Node: prefs.NodePrefs{
+			Enabled:   true,
+			Shell:     "zsh",
+			PeerRelay: true,
+			MDNS:      true,
+		},
+	}
+	if err != nil || !reflect.DeepEqual(gotPrefs, wantPrefs) {
+		t.Fatalf("saved prefs = %+v, err=%v; want %+v", gotPrefs, err, wantPrefs)
 	}
 }
 

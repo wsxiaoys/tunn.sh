@@ -11,16 +11,22 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/node"
+	"tunn.sh/internal/prefs"
 )
 
-// statusReport is the shared payload for `tunn status --json` and the device
-// runtime's `GET /v1/status`: the node daemon fields (embedded, so they keep
-// their top-level names and existing consumers keep working) plus the
-// caller-side device section.
+// statusReport is the shared payload for `tunn status --json` and the unified
+// daemon's `GET /v1/status`: the node daemon fields (embedded, so they keep
+// their top-level names and existing consumers keep working) plus top-level
+// unified daemon fields (`relay`, `panel_port`, `node_enabled`,
+// `device_enabled`) and the caller-side `device` section.
 type statusReport struct {
 	node.DaemonStatus
-	NotesPath string       `json:"notes_path,omitempty"`
-	Device    deviceStatus `json:"device"`
+	Relay         string       `json:"relay,omitempty"`
+	PanelPort     int          `json:"panel_port,omitempty"`
+	NodeEnabled   bool         `json:"node_enabled"`
+	DeviceEnabled bool         `json:"device_enabled"`
+	NotesPath     string       `json:"notes_path,omitempty"`
+	Device        deviceStatus `json:"device"`
 }
 
 func buildStatusReport(dev deviceStatus) statusReport {
@@ -28,10 +34,20 @@ func buildStatusReport(dev deviceStatus) statusReport {
 	if cfgDir := env.ConfigDir(); cfgDir != "" {
 		notesPath = filepath.Join(cfgDir, "NOTES.md")
 	}
+	st := node.Status(statusConfig())
+	p, _ := prefs.Load(env.DataDir())
+	relay := st.Relay
+	if relay == "" {
+		relay = p.EffectiveRelay()
+	}
 	return statusReport{
-		DaemonStatus: node.Status(statusConfig()),
-		NotesPath:    notesPath,
-		Device:       dev,
+		DaemonStatus:  st,
+		Relay:         relay,
+		PanelPort:     p.EffectivePanelPort(),
+		NodeEnabled:   p.Node.Enabled || st.Running,
+		DeviceEnabled: p.Device.Enabled || dev.Running,
+		NotesPath:     notesPath,
+		Device:        dev,
 	}
 }
 
@@ -39,14 +55,14 @@ func defaultLocalNodeName() string {
 	return strings.ToLower(strings.TrimSpace(node.Status(statusConfig()).Node))
 }
 
-// statusCmd implements `tunn status`: whether the local node daemon is running,
-// its pid, how it was installed (systemd / launchd / detached / none), the
-// paths to inspect, and the caller-side `tunn up` device state. When `tunn _up`
-// answers on its loopback listener, `tunn status --json` returns its
-// `GET /v1/status` body verbatim; otherwise statusReport is built locally with
-// the device half marked not running. It returns the exit code (0 node running,
-// 1 stopped or not installed), so a test can drive it without os.Exit, still
-// printing the status either way.
+// statusCmd implements `tunn status`: whether the local node/device daemon is
+// running, its pid, how it was installed (systemd / launchd / schtasks /
+// detached / none), the paths to inspect, and the caller-side device state.
+//
+// It prefers `GET /v1/status` over `$TUNN_STATE/daemon.sock` (which works even
+// under `--no-panel` or a custom `panel_port`), falls back to the loopback
+// panel listener (for foreground `tunn up -f`), and finally builds a local
+// read-only report from `daemon.json` + `prefs.json` when the daemon is stopped.
 func statusCmd(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("status", usageStatus, stderr)
 	jsonOut := fs.Bool("json", false, "print the status as one JSON object")
@@ -58,9 +74,16 @@ func statusCmd(args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 
-	if raw, ok := upFetchStatus(upListenAddr()); ok {
+	raw, ok := newDaemonClient(daemonSockPath()).fetchStatus()
+	if !ok {
+		raw, ok = upFetchStatus(upListenAddr())
+	}
+	if ok {
 		var rep statusReport
 		if err := json.Unmarshal(raw, &rep); err == nil {
+			if rep.DaemonStatus.Relay == "" {
+				rep.DaemonStatus.Relay = rep.Relay
+			}
 			if *jsonOut {
 				if _, err := stdout.Write(raw); err != nil {
 					fmt.Fprintln(stderr, "tunn.sh: status:", err)
@@ -70,7 +93,7 @@ func statusCmd(args []string, stdout, stderr io.Writer) int {
 				writeStatus(stdout, rep.DaemonStatus)
 				writeDeviceStatus(stdout, rep.Device)
 			}
-			if !rep.Running {
+			if !rep.Running && !rep.Device.Running {
 				return exitErr
 			}
 			return 0
@@ -87,7 +110,7 @@ func statusCmd(args []string, stdout, stderr io.Writer) int {
 		writeStatus(stdout, rep.DaemonStatus)
 		writeDeviceStatus(stdout, rep.Device)
 	}
-	if !rep.Running {
+	if !rep.Running && !rep.Device.Running {
 		return exitErr
 	}
 	return 0

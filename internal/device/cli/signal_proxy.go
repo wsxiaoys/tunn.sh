@@ -48,6 +48,21 @@ type SignalProxyConfig struct {
 	SSH   []string      // ssh command prefix (default $TUNN_SSH or ["ssh"])
 	Log   io.Writer     // diagnostics (nil = discard)
 
+	// Optional pluggable uplink stream opener (e.g. node.SignalOpener).
+	// When OpenUplink is nil, RunSignalProxy unconditionally spawns the
+	// standalone `ssh -T <relay> signal` child (preserving `tunn _signal`).
+	// When OpenUplink is non-nil:
+	// - If UplinkReady == nil || UplinkReady(), the proxy binds its Unix socket
+	//   and lazily opens an uplink stream via OpenUplink(ctx) on the first
+	//   signal request (zero extra SSH connections, zero idle goroutines).
+	// - If OpenUplink fails or UplinkReady() is false, it falls back to
+	//   `ssh -T <relay> signal` only when AllowSSHFallback is true.
+	// - If neither uplink is ready nor AllowSSHFallback is true, RunSignalProxy
+	//   returns ErrSignalNoUpstream without binding the Unix socket.
+	OpenUplink       func(ctx context.Context) (io.ReadWriteCloser, error)
+	UplinkReady      func() bool
+	AllowSSHFallback bool
+
 	// Test seams (zero values fall back to production defaults).
 	reconnectDelay  time.Duration
 	subscribeNetmon func(context.Context) (<-chan netmon.Change, func())
@@ -126,6 +141,11 @@ var ErrSignalNetChanged = errors.New("signal: network changed")
 // spawns a fresh proxy and RunSignalProxyPersistent rebuilds immediately.
 var ErrSignalRetired = errors.New("signal: retired")
 
+// ErrSignalNoUpstream is returned by RunSignalProxy when OpenUplink is
+// configured, UplinkReady reports false, and AllowSSHFallback is false. The
+// Unix socket is not bound so on-demand `tunn _signal` can take over cleanly.
+var ErrSignalNoUpstream = errors.New("signal: no upstream available")
+
 // RunSignalProxy runs the `tunn _signal` proxy: it binds the Unix socket
 // immediately (so a caller can connect within milliseconds), starts one
 // persistent `ssh -T <relay> signal` child, and multiplexes local callers'
@@ -149,6 +169,9 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 	}
 	if cfg.Idle == 0 {
 		cfg.Idle = SignalIdleDefault
+	}
+	if cfg.OpenUplink != nil && cfg.UplinkReady != nil && !cfg.UplinkReady() && !cfg.AllowSSHFallback {
+		return ErrSignalNoUpstream
 	}
 	if _, err := cfg.ensureDir(); err != nil {
 		return err
@@ -195,11 +218,6 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 		ln.Close()
 		return err
 	}
-	cmd, up, err := startSignalUpstream(ctx, cfg)
-	if err != nil {
-		ln.Close()
-		return err
-	}
 	sub := cfg.subscribeNetmon
 	if sub == nil {
 		sub = netmon.Subscribe
@@ -208,11 +226,38 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 	if unsubNetmon != nil {
 		defer unsubNetmon()
 	}
-	err = serveSignalMux(ctx, ln, up, cfg.Idle, changes)
-	// The upstream ssh is our child: reap it (killing it via up.Close if it is
-	// still running) so the proxy process exits promptly.
-	go func() { _ = cmd.Wait() }()
-	return err
+	if cfg.OpenUplink == nil {
+		cmd, up, err := startSignalUpstream(ctx, cfg)
+		if err != nil {
+			ln.Close()
+			return err
+		}
+		err = serveSignalMux(ctx, ln, up, cfg.Idle, changes)
+		// The upstream ssh is our child: reap it (killing it via up.Close if it is
+		// still running) so the proxy process exits promptly.
+		go func() { _ = cmd.Wait() }()
+		return err
+	}
+	openUpstream := func(openCtx context.Context) (signalUpstream, func(), error) {
+		if cfg.UplinkReady == nil || cfg.UplinkReady() {
+			st, err := cfg.OpenUplink(openCtx)
+			if err == nil {
+				return st, nil, nil
+			}
+			if !cfg.AllowSSHFallback {
+				return nil, nil, err
+			}
+			fmt.Fprintf(cfg.Log, "signal: uplink stream failed (%v); falling back to ssh\n", err)
+		} else if !cfg.AllowSSHFallback {
+			return nil, nil, ErrSignalNoUpstream
+		}
+		cmd, up, err := startSignalUpstream(openCtx, cfg)
+		if err != nil {
+			return nil, nil, err
+		}
+		return up, func() { go func() { _ = cmd.Wait() }() }, nil
+	}
+	return serveSignalMuxLazy(ctx, ln, openUpstream, cfg.Idle, changes)
 }
 
 // RunSignalProxyPersistent runs RunSignalProxy for the process lifetime,
@@ -249,6 +294,14 @@ func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error 
 				} else {
 					fmt.Fprintf(cfg.Log, "signal: network changed; rebuilding upstream now\n")
 				}
+			}
+			continue
+		}
+		if errors.Is(err, ErrSignalNoUpstream) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
 			}
 			continue
 		}
