@@ -253,14 +253,18 @@ func resolveDaemonBinary(cacheDir, goos string) string {
 //
 // If the daemon is already answering on daemon.sock, it returns
 // alreadyRunning=true without restarting the process (except on Windows when
-// --system is explicitly requested over an existing session task, in which case
-// it upgrades the scheduled task).
+// --system is explicitly requested over an existing session task, or --session
+// is explicitly requested over an existing system task, in which case it
+// replaces the scheduled task).
 func ensureDaemon(cfg node.Config, bin string) (res node.InstallResult, alreadyRunning bool, err error) {
 	dc := newDaemonClient(daemonSockPath())
 	if dc.probe() {
-		if connectGOOS == "windows" && cfg.Persist == node.PersistSystem && !node.IsSystemTask(cfg.StateDir) {
-			res, err = installDaemon(cfg, bin)
-			return res, false, err
+		if connectGOOS == "windows" {
+			isSys := node.IsSystemTask(cfg.StateDir)
+			if (cfg.Persist == node.PersistSystem && !isSys) || (cfg.Persist == node.PersistSession && isSys) {
+				res, err = installDaemon(cfg, bin)
+				return res, false, err
+			}
 		}
 		st := node.Status(cfg)
 		return node.InstallResult{

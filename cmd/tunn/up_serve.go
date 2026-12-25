@@ -36,12 +36,12 @@ import (
 //go:embed all:webui/dist
 var uiFS embed.FS
 
-// upDaemonConfig configures `tunn _up` and `tunn up --foreground`.
+// upDaemonConfig configures standalone foreground `tunn up --foreground`.
 type upDaemonConfig struct {
 	Addr       string       // loopback listen address (127.0.0.1:<port>)
 	Relay      string       // relay ssh host the node names resolve against
 	Log        io.Writer    // additional log sink (e.g. stderr in -f mode)
-	LogPath    string       // file path to tee logs to (default $TUNN_STATE/up.log)
+	LogPath    string       // file path to tee logs to (default $TUNN_STATE/daemon.log)
 	Foreground bool         // true when started via `tunn up -f`
 	OnReady    func(string) // optional callback invoked with the bound host:port once listening
 	OnShutdown func()       // optional callback invoked when http.Server.Shutdown starts
@@ -49,10 +49,10 @@ type upDaemonConfig struct {
 
 // ── device runtime ──────────────────────────────────────────────────────────
 
-// serveUp runs the `tunn _up` device runtime: one loopback http.Server
-// mounting webproxy.NewHandler over the UI/LocalAPI mux, plus the persistent
-// `_signal` supervisor. On context cancellation (SIGINT/SIGTERM), it tears
-// down the server and `_signal` socket and restores the system PAC.
+// serveUp runs the foreground `tunn up -f` device runtime: one loopback
+// http.Server mounting webproxy.NewHandler over the UI/LocalAPI mux, plus the
+// persistent `_signal` supervisor. On context cancellation (SIGINT/SIGTERM), it
+// tears down the server and `_signal` socket and restores the system PAC.
 func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
 	if stderr == nil {
 		stderr = io.Discard

@@ -45,7 +45,10 @@ func isUnixSocketRequest(ctx context.Context) bool {
 	return v
 }
 
-const windowsSystemDeviceErr = "device/PAC cannot be enabled under a Windows --system (S4U) service; re-run `tunn connect --session` or install as a non-elevated logon task"
+const (
+	windowsSystemDeviceErr = "device/PAC cannot be enabled under a Windows --system (S4U) service; re-run `tunn connect --session` or install as a non-elevated logon task"
+	noPanelDeviceErr       = "device/PAC cannot be enabled when the daemon is running with --no-panel"
+)
 
 // daemonSupervisorConfig configures the unified `tunn _daemon` supervisor.
 type daemonSupervisorConfig struct {
@@ -89,6 +92,7 @@ type daemonSupervisor struct {
 	pingRT *upRuntime
 
 	// Node subsystem state.
+	nodeOpMu     sync.Mutex
 	nodeMu       sync.Mutex
 	nodeRunning  bool
 	nodeCancel   context.CancelFunc
@@ -107,7 +111,9 @@ type daemonSupervisor struct {
 	devExitErrDone    chan struct{}
 
 	// Built-in SignalMux state.
+	sigOpMu     sync.Mutex
 	sigMu       sync.Mutex
+	sigClosed   bool
 	sigRunning  bool
 	sigAllowSSH bool
 	sigCancel   context.CancelFunc
@@ -350,6 +356,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 }
 
 func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server) {
+	d.cancel()
 	close(d.shutdownCh)
 
 	// Stop SignalMux first so callers fail fast.
@@ -450,6 +457,12 @@ func (d *daemonSupervisor) isNodeRunning() bool {
 }
 
 func (d *daemonSupervisor) startNode(applyOverrides bool) {
+	d.nodeOpMu.Lock()
+	defer d.nodeOpMu.Unlock()
+	d.startNodeLocked(applyOverrides)
+}
+
+func (d *daemonSupervisor) startNodeLocked(applyOverrides bool) {
 	d.nodeMu.Lock()
 	if d.nodeRunning {
 		d.nodeMu.Unlock()
@@ -512,6 +525,12 @@ func (d *daemonSupervisor) startNode(applyOverrides bool) {
 }
 
 func (d *daemonSupervisor) stopNode() {
+	d.nodeOpMu.Lock()
+	defer d.nodeOpMu.Unlock()
+	d.stopNodeLocked()
+}
+
+func (d *daemonSupervisor) stopNodeLocked() {
 	d.nodeMu.Lock()
 	if !d.nodeRunning {
 		d.nodeMu.Unlock()
@@ -534,8 +553,10 @@ func (d *daemonSupervisor) stopNode() {
 }
 
 func (d *daemonSupervisor) reloadNode() {
-	d.stopNode()
-	d.startNode(false)
+	d.nodeOpMu.Lock()
+	defer d.nodeOpMu.Unlock()
+	d.stopNodeLocked()
+	d.startNodeLocked(false)
 }
 
 // ── Device Subsystem ────────────────────────────────────────────────────────
@@ -567,6 +588,9 @@ func (d *daemonSupervisor) activeProxyHandler() *webproxy.Handler {
 func (d *daemonSupervisor) startDevice() error {
 	if isWindowsSystemDaemon() {
 		return errors.New(windowsSystemDeviceErr)
+	}
+	if d.cfg.NoPanel || d.panelPort == 0 {
+		return errors.New(noPanelDeviceErr)
 	}
 
 	d.devMu.Lock()
@@ -737,101 +761,108 @@ func (d *daemonSupervisor) stopDevice(restorePAC bool) (restored, skipped []stri
 // ── Built-in SignalMux ──────────────────────────────────────────────────────
 
 func (d *daemonSupervisor) syncSignalMux() {
-	select {
-	case <-d.ctx.Done():
-		return
-	default:
-	}
+	d.sigOpMu.Lock()
+	defer d.sigOpMu.Unlock()
 
-	allowSSH := d.isDeviceRunning()
-	uplinkReady := d.signalOpener.Available()
-	wantActive := allowSSH || uplinkReady
+	for {
+		if d.ctx.Err() != nil {
+			return
+		}
+		allowSSH := d.isDeviceRunning()
+		uplinkReady := d.signalOpener.Available()
+		wantActive := allowSSH || uplinkReady
 
-	d.sigMu.Lock()
-	if !wantActive {
-		if !d.sigRunning {
+		d.sigMu.Lock()
+		if d.sigClosed {
 			d.sigMu.Unlock()
 			return
 		}
-		cancel := d.sigCancel
-		done := d.sigDone
-		d.sigRunning = false
-		d.sigCancel = nil
-		d.sigDone = nil
-		d.sigMu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
-		if done != nil {
-			select {
-			case <-done:
-			case <-time.After(upShutdownWait):
+		if !wantActive {
+			if !d.sigRunning {
+				d.sigMu.Unlock()
+				return
 			}
-		}
-		return
-	}
-
-	// Already running with matching AllowSSHFallback mode -> keep running.
-	if d.sigRunning && d.sigAllowSSH == allowSSH {
-		d.sigMu.Unlock()
-		return
-	}
-
-	// Need to restart (or start fresh) with updated AllowSSHFallback.
-	oldCancel := d.sigCancel
-	oldDone := d.sigDone
-	d.sigRunning = false
-	d.sigCancel = nil
-	d.sigDone = nil
-	d.sigMu.Unlock()
-
-	if oldCancel != nil {
-		oldCancel()
-	}
-	if oldDone != nil {
-		select {
-		case <-oldDone:
-		case <-time.After(upShutdownWait):
-		}
-	}
-
-	// Re-check under lock after stopping old instance.
-	d.sigMu.Lock()
-	if d.ctx.Err() != nil || d.sigRunning {
-		d.sigMu.Unlock()
-		return
-	}
-	sigCtx, sigCancel := context.WithCancel(d.ctx)
-	sigDone := make(chan struct{})
-	d.sigRunning = true
-	d.sigAllowSSH = allowSSH
-	d.sigCancel = sigCancel
-	d.sigDone = sigDone
-	d.sigMu.Unlock()
-
-	relay := d.effectiveRelay()
-	go func() {
-		defer close(sigDone)
-		_ = upRunSignal(sigCtx, cli.SignalProxyConfig{
-			Relay:            relay,
-			SSH:              strings.Fields(os.Getenv("TUNN_SSH")),
-			Log:              d.panelLog,
-			OpenUplink:       d.signalOpener.OpenSignalStream,
-			UplinkReady:      d.signalOpener.Available,
-			AllowSSHFallback: allowSSH,
-		})
-		d.sigMu.Lock()
-		if d.sigDone == sigDone {
+			cancel := d.sigCancel
+			done := d.sigDone
 			d.sigRunning = false
 			d.sigCancel = nil
 			d.sigDone = nil
+			d.sigMu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			if done != nil {
+				select {
+				case <-done:
+				case <-time.After(upShutdownWait):
+				}
+			}
+			continue
 		}
+
+		// Already running with matching AllowSSHFallback mode -> keep running.
+		if d.sigRunning && d.sigAllowSSH == allowSSH {
+			d.sigMu.Unlock()
+			return
+		}
+
+		// Stop old instance before re-evaluating desired state.
+		if d.sigRunning {
+			oldCancel := d.sigCancel
+			oldDone := d.sigDone
+			d.sigRunning = false
+			d.sigCancel = nil
+			d.sigDone = nil
+			d.sigMu.Unlock()
+			if oldCancel != nil {
+				oldCancel()
+			}
+			if oldDone != nil {
+				select {
+				case <-oldDone:
+				case <-time.After(upShutdownWait):
+				}
+			}
+			continue
+		}
+
+		sigCtx, sigCancel := context.WithCancel(d.ctx)
+		sigDone := make(chan struct{})
+		d.sigRunning = true
+		d.sigAllowSSH = allowSSH
+		d.sigCancel = sigCancel
+		d.sigDone = sigDone
 		d.sigMu.Unlock()
-	}()
+
+		relay := d.effectiveRelay()
+		go func() {
+			defer close(sigDone)
+			_ = upRunSignal(sigCtx, cli.SignalProxyConfig{
+				Relay:            relay,
+				SSH:              strings.Fields(os.Getenv("TUNN_SSH")),
+				Log:              d.panelLog,
+				OpenUplink:       d.signalOpener.OpenSignalStream,
+				UplinkReady:      d.signalOpener.Available,
+				AllowSSHFallback: allowSSH,
+			})
+			d.sigMu.Lock()
+			if d.sigDone == sigDone {
+				d.sigRunning = false
+				d.sigCancel = nil
+				d.sigDone = nil
+			}
+			d.sigMu.Unlock()
+		}()
+		return
+	}
 }
 
 func (d *daemonSupervisor) stopSignalMux() {
+	d.sigOpMu.Lock()
+	defer d.sigOpMu.Unlock()
+
 	d.sigMu.Lock()
+	d.sigClosed = true
 	cancel := d.sigCancel
 	done := d.sigDone
 	d.sigRunning = false
@@ -976,7 +1007,10 @@ func (d *daemonSupervisor) handleDeviceExit(w http.ResponseWriter, r *http.Reque
 }
 
 func (d *daemonSupervisor) handlePing(w http.ResponseWriter, r *http.Request) {
-	d.pingRT.relay = d.effectiveRelay()
+	relay := d.effectiveRelay()
+	d.pingRT.pingMu.Lock()
+	d.pingRT.relay = relay
+	d.pingRT.pingMu.Unlock()
 	d.pingRT.handlePing(w, r)
 }
 
@@ -1027,7 +1061,7 @@ func (d *daemonSupervisor) handleDeviceStart(w http.ResponseWriter, r *http.Requ
 	}
 	if err := d.startDevice(); err != nil {
 		code := http.StatusInternalServerError
-		if strings.Contains(err.Error(), "--system") {
+		if strings.Contains(err.Error(), "--system") || strings.Contains(err.Error(), "--no-panel") {
 			code = http.StatusConflict
 		}
 		writeJSONError(w, code, err.Error())

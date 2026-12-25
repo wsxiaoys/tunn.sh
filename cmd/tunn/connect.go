@@ -265,6 +265,18 @@ func runConnect(args []string, stderr io.Writer) int {
 		if connectGOOS == "windows" {
 			noMgr = "no Windows Task Scheduler here"
 		}
+		if alreadyRunning {
+			fmt.Fprintf(stderr, "✔ reloaded node (background mode)\n"+
+				"  %s, so the daemon runs detached (log: %s)\n"+
+				"  `ssh <node>.tunn` runs: %s\n"+
+				"  ssh config   %s\n"+
+				"  agent skill  %s\n"+
+				"  auto update  %s\n"+
+				"%s"+
+				"  re-install without prompts: %s\n",
+				noMgr, filepath.Join(cfg.StateDir, "daemon.log"), what, sshStatus, skillStatus, autoStatus, ssh443Line, reinstall)
+			return 0
+		}
 		fmt.Fprintf(stderr, "✔ installed (background mode)\n"+
 			"  %s, so the node daemon runs detached (log: %s)\n"+
 			"  survives this shell/logout · does NOT survive a container restart\n"+

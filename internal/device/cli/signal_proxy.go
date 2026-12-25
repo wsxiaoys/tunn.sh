@@ -22,7 +22,7 @@ import (
 // open, and hands it to serveSignalMux. On upstream EOF, per-request failure,
 // netmon change, retire, or idle timeout it removes the socket and exits so the
 // next call transparently respawns a fresh stream (or RunSignalProxyPersistent
-// rebuilds it under `tunn _up`).
+// rebuilds it under `tunn _daemon`).
 
 const (
 	// SignalIdleDefault is how long an idle signal proxy stays up before it
@@ -34,7 +34,7 @@ const (
 	// in a tight loop.
 	defaultSignalReconnectDelay = 5 * time.Second
 	// PersistentSignalIdle is the Idle value a long-lived supervisor (the `tunn
-	// _up` device daemon) passes: the proxy never idles out, so it stays bound
+	// _daemon` supervisor) passes: the proxy never idles out, so it stays bound
 	// until the process exits or its context is cancelled. A plain `tunn
 	// _signal` keeps SignalIdleDefault.
 	PersistentSignalIdle = time.Duration(-1)
@@ -262,7 +262,7 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 
 // RunSignalProxyPersistent runs RunSignalProxy for the process lifetime,
 // reconnecting the upstream `ssh <relay> signal` stream after each failure
-// until ctx is done. It is what the long-lived `tunn _up` device daemon hosts:
+// until ctx is done. It is what the long-lived `tunn _daemon` supervisor hosts:
 // the socket stays bound across upstream reconnects, so `tunn dial` keeps
 // finding a warm `_signal` without the on-demand respawn a plain `tunn _signal`
 // relies on. A netmon teardown (ErrSignalNetChanged) rebuilds the upstream

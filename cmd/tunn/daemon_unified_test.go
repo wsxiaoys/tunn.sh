@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/device/cli"
+	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
@@ -568,5 +569,184 @@ func TestUnifiedDaemonWindowsSystemDisallowsDevice(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "--session") {
 		t.Fatalf("POST /v1/device/start = %d %q, want 409 with --session hint", resp.StatusCode, string(body))
+	}
+}
+
+// TestUnifiedDaemonNoPanelRejectsDeviceStart verifies that POST /v1/device/start
+// returns 409 Conflict when the daemon was started with --no-panel.
+func TestUnifiedDaemonNoPanelRejectsDeviceStart(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{NoPanel: true}, nil)
+	dc := newDaemonClient(sockPath)
+	resp, err := dc.httpClient(5*time.Second).Post("http://daemon/v1/device/start", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /v1/device/start: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "--no-panel") {
+		t.Fatalf("POST /v1/device/start under --no-panel = %d %q, want 409 with --no-panel", resp.StatusCode, string(body))
+	}
+}
+
+// TestUnifiedDaemonConcurrentPingRace exercises concurrent POST /v1/ping calls
+// against the unified daemon under -race to verify pingRT.relay synchronization.
+func TestUnifiedDaemonConcurrentPingRace(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	upPingRun = func(_ context.Context, _ string, target string, _ io.Writer) (ping.PingResult, error) {
+		return ping.PingResult{Target: target}, nil
+	}
+
+	_, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+	dc := newDaemonClient(sockPath)
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			target := fmt.Sprintf("node-%d", idx)
+			resp, err := dc.httpClient(5*time.Second).Post(
+				"http://daemon/v1/ping",
+				"application/json",
+				strings.NewReader(fmt.Sprintf(`{"target":%q}`, target)),
+			)
+			if err != nil {
+				t.Errorf("POST /v1/ping (%s): %v", target, err)
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("POST /v1/ping (%s) status = %d, want 200", target, resp.StatusCode)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+// TestUnifiedDaemonRapidSignalMuxToggleAndShutdownRace exercises rapid
+// concurrent Device start/stop + shutdown transitions to ensure syncSignalMux
+// never races or leaks a goroutine after shutdown begins.
+func TestUnifiedDaemonRapidSignalMuxToggleAndShutdownRace(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+
+	var activeSignals atomic.Int32
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		activeSignals.Add(1)
+		defer activeSignals.Add(-1)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	_, sockPath, cancel, done := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+	dc := newDaemonClient(sockPath)
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 5 {
+				_, _ = dc.deviceStart(context.Background())
+				_, _ = dc.deviceStop(context.Background())
+			}
+		}()
+	}
+	// Cancel mid-flight while toggles are racing.
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	wg.Wait()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not exit cleanly after concurrent toggles + shutdown")
+	}
+	if n := activeSignals.Load(); n != 0 {
+		t.Fatalf("leaked %d SignalMux goroutine(s) after daemon shutdown", n)
+	}
+}
+
+// TestEnsureDaemonWindowsPersistSwitch verifies that ensureDaemon reinstalls
+// the Windows scheduled task on both --session -> --system upgrades and
+// --system -> --session downgrades when the daemon is already running.
+func TestEnsureDaemonWindowsPersistSwitch(t *testing.T) {
+	_, state := statusEnv(t)
+	saveUpSeams(t)
+	origConnectGOOS := connectGOOS
+	origInstall := installDaemon
+	t.Cleanup(func() {
+		connectGOOS = origConnectGOOS
+		installDaemon = origInstall
+	})
+
+	upRunSignal = func(ctx context.Context, _ cli.SignalProxyConfig) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	// Start a live daemon so daemon.sock answers probe().
+	_, _, _, _ = startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+
+	connectGOOS = "windows"
+	upGOOS = "windows"
+	taskXML := usersvc.TaskXMLPath(state, "tunn-node")
+	if err := os.MkdirAll(filepath.Dir(taskXML), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var installs []node.PersistMode
+	installDaemon = func(cfg node.Config, _ string) (node.InstallResult, error) {
+		installs = append(installs, cfg.Persist)
+		return node.InstallResult{Path: taskXML, System: cfg.Persist == node.PersistSystem}, nil
+	}
+
+	// 1. Existing session task (no BootTrigger) + PersistSystem -> reinstalls.
+	if err := os.WriteFile(taskXML, []byte("<Task><Triggers><LogonTrigger></LogonTrigger></Triggers></Task>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := statusConfig()
+	cfg.Persist = node.PersistSystem
+	_, already, err := ensureDaemon(cfg, "tunn.exe")
+	if err != nil || already {
+		t.Fatalf("upgrade session->system = (already=%v, err=%v), want (false, nil)", already, err)
+	}
+	if len(installs) != 1 || installs[0] != node.PersistSystem {
+		t.Fatalf("installs after upgrade = %v, want [system]", installs)
+	}
+
+	// 2. Existing system task (BootTrigger) + PersistSession -> reinstalls.
+	if err := os.WriteFile(taskXML, []byte("<Task><Triggers><BootTrigger></BootTrigger></Triggers></Task>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Persist = node.PersistSession
+	_, already, err = ensureDaemon(cfg, "tunn.exe")
+	if err != nil || already {
+		t.Fatalf("downgrade system->session = (already=%v, err=%v), want (false, nil)", already, err)
+	}
+	if len(installs) != 2 || installs[1] != node.PersistSession {
+		t.Fatalf("installs after downgrade = %v, want [system session]", installs)
+	}
+
+	// 3. Existing system task + PersistAuto -> leaves running daemon alone.
+	cfg.Persist = node.PersistAuto
+	_, already, err = ensureDaemon(cfg, "tunn.exe")
+	if err != nil || !already {
+		t.Fatalf("matching auto persist = (already=%v, err=%v), want (true, nil)", already, err)
+	}
+	if len(installs) != 2 {
+		t.Fatalf("installs after no-op auto = %v, want len 2", installs)
 	}
 }
