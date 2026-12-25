@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { DeviceCard } from "./components/DeviceCard";
 import { LogsCard } from "./components/LogsCard";
 import { NodeCard } from "./components/NodeCard";
+import { NodeConfigCard } from "./components/NodeConfigCard";
 import { ProxyCard } from "./components/ProxyCard";
 import { RewritePromptBanner } from "./components/RewritePromptBanner";
 import { Topbar, type PanelTab } from "./components/Topbar";
@@ -20,6 +21,13 @@ function parseTabFromHash(hash: string): PanelTab {
 }
 
 export function App() {
+  const { pref: themePref, setThemePref } = useTheme();
+
+  const [activeTab, setActiveTab] = useState<PanelTab>(() =>
+    parseTabFromHash(window.location.hash),
+  );
+  const userSelectedTabRef = useRef(Boolean(window.location.hash));
+
   const {
     state,
     refreshAll,
@@ -32,16 +40,19 @@ export function App() {
     dismissPrompt,
     toggleAutoScroll,
     clearLogs,
-  } = usePanelController();
-
-  const { pref: themePref, setThemePref } = useTheme();
-
-  const [activeTab, setActiveTab] = useState<PanelTab>(() =>
-    parseTabFromHash(window.location.hash),
-  );
+    toggleNodeAutoScroll,
+    clearNodeLogs,
+    startNode,
+    stopNode,
+    reloadNode,
+    updateNodeConfig,
+    startDevice,
+    stopDevice,
+  } = usePanelController(activeTab);
 
   useEffect(() => {
     const onHashChange = () => {
+      userSelectedTabRef.current = true;
       setActiveTab(parseTabFromHash(window.location.hash));
     };
     window.addEventListener("hashchange", onHashChange);
@@ -50,7 +61,20 @@ export function App() {
     };
   }, []);
 
+  // Smart default tab selection when no URL hash was given and the machine
+  // is running in pure-Node mode (Node running, Device stopped).
+  useEffect(() => {
+    if (userSelectedTabRef.current || !state.status) return;
+    if (state.status.running && !state.status.device?.running) {
+      userSelectedTabRef.current = true;
+      setActiveTab("node");
+    } else {
+      userSelectedTabRef.current = true;
+    }
+  }, [state.status]);
+
   const selectTab = useCallback((tab: PanelTab) => {
+    userSelectedTabRef.current = true;
     setActiveTab(tab);
     const targetHash = `#${tab}`;
     if (window.location.hash.toLowerCase() !== targetHash) {
@@ -80,6 +104,10 @@ export function App() {
     [activeTab, selectTab],
   );
 
+  const deviceDotClass = state.status?.device?.running
+    ? "mini-dot ok"
+    : "mini-dot";
+
   const nodeDotClass = state.status?.running
     ? state.status.state === "reconnecting"
       ? "mini-dot warn"
@@ -92,6 +120,7 @@ export function App() {
         connection={state.connection}
         listen={state.status?.device?.listen}
         activeTab={activeTab}
+        deviceDotClass={deviceDotClass}
         nodeDotClass={nodeDotClass}
         themePref={themePref}
         onSelectTab={selectTab}
@@ -141,8 +170,15 @@ export function App() {
                 onChangeExitNode={(node) => void changeExitNode(node)}
               />
               <div className="device-right-col">
-                <DeviceCard device={state.status?.device ?? null} />
+                <DeviceCard
+                  device={state.status?.device ?? null}
+                  actionBusy={state.deviceAction.busy}
+                  actionError={state.deviceAction.error}
+                  onStart={() => void startDevice()}
+                  onStop={() => void stopDevice()}
+                />
                 <LogsCard
+                  title="Device Logs"
                   lines={state.logs.lines}
                   streamState={state.logs.streamState}
                   autoScroll={state.logs.autoScroll}
@@ -159,7 +195,33 @@ export function App() {
             aria-labelledby="tab-node"
             className="tab-panel"
           >
-            <NodeCard status={state.status} />
+            <div className="device-grid">
+              <div className="device-right-col">
+                <NodeCard
+                  status={state.status}
+                  actionBusy={state.nodeAction.busy}
+                  actionError={state.nodeAction.error}
+                  onStart={() => void startNode()}
+                  onStop={() => void stopNode()}
+                  onReload={() => void reloadNode()}
+                />
+                <NodeConfigCard
+                  config={state.nodeConfig.data}
+                  busy={state.nodeConfig.busy}
+                  error={state.nodeConfig.error}
+                  saved={state.nodeConfig.saved}
+                  onUpdate={updateNodeConfig}
+                />
+              </div>
+              <LogsCard
+                title="Node Logs"
+                lines={state.nodeLogs.lines}
+                streamState={state.nodeLogs.streamState}
+                autoScroll={state.nodeLogs.autoScroll}
+                onToggleAutoScroll={toggleNodeAutoScroll}
+                onClear={clearNodeLogs}
+              />
+            </div>
           </div>
         )}
       </main>

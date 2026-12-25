@@ -13,6 +13,7 @@ import { App } from "../App";
 import { TopologyView } from "../components/TopologyView";
 import type {
   ExitStatus,
+  NodeConfig,
   PingResult,
   RewritePrompt,
   StatusReport,
@@ -794,7 +795,7 @@ describe("tunn up React control room", () => {
 
     expect(MockEventSource.instances).toHaveLength(1);
     const es = MockEventSource.instances[0];
-    expect(es.url).toBe("/v1/logs?n=200&follow=1");
+    expect(es.url).toBe("/v1/logs?n=200&follow=1&source=device");
     expect(screen.getByText("connecting…")).toBeInTheDocument();
 
     act(() => {
@@ -1460,5 +1461,223 @@ describe("tunn up React control room", () => {
     expect(
       inspector.querySelector("#inspector-ping-btn"),
     ).not.toBeInTheDocument();
+  });
+
+  it("renders Node tab lifecycle actions, NodeConfigCard settings, and live Node logs (source=node)", async () => {
+    window.history.replaceState({}, "", "/#node");
+    let nodeRunning = true;
+    let nodeConfig: NodeConfig = {
+      relay: "tunn.sh",
+      panel_port: 22879,
+      enabled: true,
+      shell: "",
+      peer_relay: true,
+      mdns: true,
+      direct_port: 0,
+      ssh_config: true,
+      skill: true,
+      auto_update: true,
+      ssh_443: false,
+      shell_options: [
+        { value: "", label: "Login shell (zsh)", installed: true },
+        { value: "herdr", label: "herdr", installed: true },
+        { value: "zellij attach -c tunn", label: "zellij", installed: false },
+      ],
+    };
+
+    const configPosts: unknown[] = [];
+    const nodeActions: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/v1/status") {
+          return jsonResponse(
+            makeStatus({
+              status: {
+                running: nodeRunning,
+                node_enabled: nodeRunning,
+                device_enabled: true,
+                state: nodeRunning ? "online" : "",
+              },
+            }),
+          );
+        }
+        if (url.startsWith("/v1/exit")) return jsonResponse(makeExit());
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
+        if (url === "/v1/node/config" && (!init?.method || init.method === "GET")) {
+          return jsonResponse(nodeConfig);
+        }
+        if (url === "/v1/node/config" && init?.method === "POST") {
+          const patch = JSON.parse(String(init.body)) as Partial<NodeConfig>;
+          configPosts.push(patch);
+          nodeConfig = { ...nodeConfig, ...patch };
+          return jsonResponse(nodeConfig);
+        }
+        if (url.startsWith("/v1/node/") && init?.method === "POST") {
+          const action = url.replace("/v1/node/", "");
+          nodeActions.push(action);
+          if (action === "stop") nodeRunning = false;
+          if (action === "start" || action === "reload") nodeRunning = true;
+          return jsonResponse({ running: nodeRunning });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+
+    // Node tab streams source=node logs
+    expect(await screen.findByText("Node Settings")).toBeInTheDocument();
+    expect(MockEventSource.instances).toHaveLength(1);
+    const es = MockEventSource.instances[0];
+    expect(es.url).toBe("/v1/logs?n=200&follow=1&source=node");
+    act(() => {
+      es.emitOpen();
+      es.emitMessage("[node] connected to tunn.sh");
+    });
+    expect(screen.getByText(/\[node\] connected to tunn\.sh/)).toBeInTheDocument();
+
+    // Topbar shows both Device and Node status dots
+    expect(document.getElementById("tab-device-dot")).toHaveClass("ok");
+    expect(document.getElementById("tab-node-dot")).toHaveClass("ok");
+
+    // Uninstalled muxer option is disabled with "(not installed)"
+    const shellSelect = (await screen.findByLabelText(
+      "Node shell",
+    )) as HTMLSelectElement;
+    const zellijOpt = within(shellSelect).getByRole("option", {
+      name: "zellij (not installed)",
+    }) as HTMLOptionElement;
+    expect(zellijOpt.disabled).toBe(true);
+
+    // Change shell to installed muxer
+    fireEvent.change(shellSelect, { target: { value: "herdr" } });
+    await waitFor(() => expect(configPosts).toHaveLength(1));
+    expect(configPosts[0]).toEqual({ shell: "herdr" });
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+
+    // Toggle Peer Relay OFF
+    const peerRelaySwitch = screen.getByRole("switch", { name: "Peer Relay" });
+    expect(peerRelaySwitch).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(peerRelaySwitch);
+    await waitFor(() =>
+      expect(peerRelaySwitch).toHaveAttribute("aria-checked", "false"),
+    );
+    expect(configPosts[1]).toEqual({ peer_relay: false });
+
+    // Update Direct UDP port
+    const portInput = screen.getByLabelText("Direct UDP port") as HTMLInputElement;
+    fireEvent.change(portInput, { target: { value: "45000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(configPosts).toHaveLength(3));
+    expect(configPosts[2]).toEqual({ direct_port: 45000 });
+
+    // Restart, Stop, then Start Node
+    fireEvent.click(screen.getByRole("button", { name: "Restart" }));
+    await waitFor(() => expect(nodeActions).toEqual(["reload"]));
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(nodeActions).toEqual(["reload", "stop"]));
+    const startBtn = await screen.findByRole("button", { name: "Start Node" });
+
+    fireEvent.click(startBtn);
+    await waitFor(() =>
+      expect(nodeActions).toEqual(["reload", "stop", "start"]),
+    );
+    expect(await screen.findByRole("button", { name: "Stop" })).toBeInTheDocument();
+  });
+
+  it("supports Start/Stop Device actions and surfaces 409 errors on DeviceCard", async () => {
+    window.history.replaceState({}, "", "/#device");
+    let deviceRunning = true;
+    let failStart = false;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/v1/status") {
+          return jsonResponse(
+            makeStatus({
+              device: { running: deviceRunning },
+              status: { device_enabled: deviceRunning },
+            }),
+          );
+        }
+        if (url.startsWith("/v1/exit")) return jsonResponse(makeExit());
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
+        if (url === "/v1/device/stop" && init?.method === "POST") {
+          deviceRunning = false;
+          return jsonResponse({ running: false });
+        }
+        if (url === "/v1/device/start" && init?.method === "POST") {
+          if (failStart) {
+            return jsonResponse(
+              { error: "device/PAC cannot be enabled when the daemon is running with --no-panel" },
+              409,
+            );
+          }
+          deviceRunning = true;
+          return jsonResponse({ running: true });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    const stopBtn = await screen.findByRole("button", { name: "Stop Device" });
+    expect(document.getElementById("tab-device-dot")).toHaveClass("ok");
+
+    fireEvent.click(stopBtn);
+    const startBtn = await screen.findByRole("button", { name: "Start Device" });
+    expect(document.getElementById("tab-device-dot")).not.toHaveClass("ok");
+
+    // Failed start displays inline error alert
+    failStart = true;
+    fireEvent.click(startBtn);
+    expect(
+      await screen.findByText(/cannot be enabled when the daemon is running with --no-panel/),
+    ).toBeInTheDocument();
+
+    // Successful start clears error and marks device running
+    failStart = false;
+    fireEvent.click(startBtn);
+    expect(await screen.findByRole("button", { name: "Stop Device" })).toBeInTheDocument();
+    expect(document.getElementById("tab-device-dot")).toHaveClass("ok");
+  });
+
+  it("auto-selects Node tab on pure-Node machine when URL has no hash", async () => {
+    window.history.replaceState({}, "", "/");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/v1/status") {
+          return jsonResponse(
+            makeStatus({
+              status: { running: true, node_enabled: true, device_enabled: false },
+              device: { running: false },
+            }),
+          );
+        }
+        if (url.startsWith("/v1/exit")) {
+          return jsonResponse({ enabled: false, status: "idle" });
+        }
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Node" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(document.getElementById("tab-node-dot")).toHaveClass("ok");
+    expect(document.getElementById("tab-device-dot")).not.toHaveClass("ok");
   });
 });

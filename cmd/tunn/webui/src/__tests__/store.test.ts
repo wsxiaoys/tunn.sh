@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ExitStatus, PingResult, StatusReport } from "../api";
+import type { ExitStatus, NodeConfig, PingResult, StatusReport } from "../api";
 import { initialState, reducer } from "../store";
 
 function makeExit(overrides: Partial<ExitStatus> = {}): ExitStatus {
@@ -162,5 +162,67 @@ describe("panel store reducer", () => {
     });
     expect(state.ping.results["exit-box"]?.verdict).toBe("relay");
     expect(state.ping.results["build-box"]?.verdict).toBe("direct-wan");
+  });
+
+  it("tracks nodeConfig, nodeAction, deviceAction, and nodeLogs independently", () => {
+    const cfg: NodeConfig = {
+      relay: "tunn.sh",
+      panel_port: 22879,
+      enabled: true,
+      shell: "herdr",
+      peer_relay: true,
+      mdns: true,
+      direct_port: 0,
+      ssh_config: true,
+      skill: true,
+      auto_update: true,
+      ssh_443: false,
+      shell_options: [{ value: "", label: "Login shell (zsh)", installed: true }],
+    };
+
+    let state = reducer(initialState, { type: "NODE_CONFIG_LOADED", data: cfg });
+    expect(state.nodeConfig.data?.shell).toBe("herdr");
+    expect(state.nodeConfig.saved).toBe(false);
+
+    state = reducer(state, { type: "NODE_CONFIG_SAVE_START" });
+    expect(state.nodeConfig.busy).toBe(true);
+    state = reducer(state, {
+      type: "NODE_CONFIG_SAVE_SUCCESS",
+      data: { ...cfg, direct_port: 41234 },
+    });
+    expect(state.nodeConfig.busy).toBe(false);
+    expect(state.nodeConfig.saved).toBe(true);
+    expect(state.nodeConfig.data?.direct_port).toBe(41234);
+
+    state = reducer(state, {
+      type: "NODE_CONFIG_SAVE_ERROR",
+      error: "bad port",
+    });
+    expect(state.nodeConfig.error).toBe("bad port");
+    expect(state.nodeConfig.saved).toBe(false);
+
+    state = reducer(state, { type: "NODE_ACTION_START" });
+    expect(state.nodeAction.busy).toBe(true);
+    state = reducer(state, { type: "NODE_ACTION_ERROR", error: "stop failed" });
+    expect(state.nodeAction.busy).toBe(false);
+    expect(state.nodeAction.error).toBe("stop failed");
+    state = reducer(state, { type: "NODE_ACTION_DONE" });
+    expect(state.nodeAction.error).toBe("");
+
+    state = reducer(state, { type: "DEVICE_ACTION_START" });
+    expect(state.deviceAction.busy).toBe(true);
+    state = reducer(state, { type: "DEVICE_ACTION_ERROR", error: "409 conflict" });
+    expect(state.deviceAction.error).toBe("409 conflict");
+
+    state = reducer(state, { type: "NODE_LOGS_OPEN" });
+    state = reducer(state, { type: "NODE_LOGS_LINE", line: "[node] ready" });
+    expect(state.nodeLogs.streamState).toBe("live");
+    expect(state.nodeLogs.lines).toEqual(["[node] ready"]);
+    expect(state.logs.lines).toEqual([]);
+    state = reducer(state, { type: "NODE_LOGS_TOGGLE_AUTOSCROLL" });
+    expect(state.nodeLogs.autoScroll).toBe(false);
+    expect(state.logs.autoScroll).toBe(true);
+    state = reducer(state, { type: "NODE_LOGS_CLEAR" });
+    expect(state.nodeLogs.lines).toEqual([]);
   });
 });

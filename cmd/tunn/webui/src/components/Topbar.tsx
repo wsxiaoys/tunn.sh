@@ -9,6 +9,7 @@ export interface TopbarProps {
   connection: ConnectionState;
   listen?: string;
   activeTab: PanelTab;
+  deviceDotClass: string;
   nodeDotClass: string;
   themePref: ThemePref;
   onSelectTab: (tab: PanelTab) => void;
@@ -21,6 +22,7 @@ export function Topbar({
   connection,
   listen,
   activeTab,
+  deviceDotClass,
   nodeDotClass,
   themePref,
   onSelectTab,
@@ -106,6 +108,11 @@ export function Topbar({
             onClick={() => onSelectTab("device")}
             onKeyDown={onTabKeyDown}
           >
+            <span
+              className={deviceDotClass}
+              id="tab-device-dot"
+              aria-hidden="true"
+            />
             Device
           </button>
           <button

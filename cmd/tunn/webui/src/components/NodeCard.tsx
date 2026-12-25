@@ -11,9 +11,21 @@ import { NodeCritter } from "./NodeCritter";
 
 export interface NodeCardProps {
   status: StatusReport | null;
+  actionBusy?: boolean;
+  actionError?: string;
+  onStart?: () => void;
+  onStop?: () => void;
+  onReload?: () => void;
 }
 
-export function NodeCard({ status }: NodeCardProps) {
+export function NodeCard({
+  status,
+  actionBusy = false,
+  actionError = "",
+  onStart,
+  onStop,
+  onReload,
+}: NodeCardProps) {
   let badgeLabel = "—";
   let badgeVariant: PillVariant = "muted";
   let pidText = "";
@@ -79,7 +91,7 @@ export function NodeCard({ status }: NodeCardProps) {
 
       <div className="node-hero-row">
         <NodeCritter seed={status?.node || "local-node"} />
-        <div style={{ minWidth: 0 }}>
+        <div style={{ minWidth: 0, flex: "1 1 auto" }}>
           <div className="label">Local Node Runtime</div>
           <div
             className="mono-trunc"
@@ -96,7 +108,59 @@ export function NodeCard({ status }: NodeCardProps) {
             </span>
           </div>
         </div>
+        {status && (
+          <div className="role-actions">
+            {status.running ? (
+              <>
+                {onReload && (
+                  <button
+                    id="node-reload-btn"
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={actionBusy}
+                    onClick={onReload}
+                  >
+                    Restart
+                  </button>
+                )}
+                {onStop && (
+                  <button
+                    id="node-stop-btn"
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={actionBusy}
+                    onClick={onStop}
+                  >
+                    Stop
+                  </button>
+                )}
+              </>
+            ) : (
+              onStart && (
+                <button
+                  id="node-start-btn"
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={actionBusy}
+                  onClick={onStart}
+                >
+                  Start Node
+                </button>
+              )
+            )}
+          </div>
+        )}
       </div>
+
+      {actionError && (
+        <div
+          className="alert alert-err"
+          id="node-action-error"
+          role="alert"
+        >
+          {actionError}
+        </div>
+      )}
 
       {lastError && (
         <div

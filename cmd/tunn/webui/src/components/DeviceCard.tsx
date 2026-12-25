@@ -4,9 +4,19 @@ import { CopyButton } from "./CopyButton";
 
 export interface DeviceCardProps {
   device: DeviceStatus | null;
+  actionBusy?: boolean;
+  actionError?: string;
+  onStart?: () => void;
+  onStop?: () => void;
 }
 
-export function DeviceCard({ device }: DeviceCardProps) {
+export function DeviceCard({
+  device,
+  actionBusy = false,
+  actionError = "",
+  onStart,
+  onStop,
+}: DeviceCardProps) {
   let badgeLabel = "—";
   let badgeVariant = "muted";
   if (device) {
@@ -30,10 +40,45 @@ export function DeviceCard({ device }: DeviceCardProps) {
     <section className="card" aria-labelledby="device-heading">
       <div className="card-head">
         <h2 id="device-heading">Device</h2>
-        <span className={`pill pill-${badgeVariant}`} id="st-dev-badge">
-          {badgeLabel}
-        </span>
+        <div className="badge-group">
+          <span className={`pill pill-${badgeVariant}`} id="st-dev-badge">
+            {badgeLabel}
+          </span>
+          {device &&
+            (device.running
+              ? onStop && (
+                  <button
+                    id="device-stop-btn"
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={actionBusy}
+                    onClick={onStop}
+                  >
+                    Stop Device
+                  </button>
+                )
+              : onStart && (
+                  <button
+                    id="device-start-btn"
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={actionBusy}
+                    onClick={onStart}
+                  >
+                    Start Device
+                  </button>
+                ))}
+        </div>
       </div>
+      {actionError && (
+        <div
+          className="alert alert-err"
+          id="device-action-error"
+          role="alert"
+        >
+          {actionError}
+        </div>
+      )}
       <dl className="kv kv-hero">
         <dt>Proxy</dt>
         <dd>

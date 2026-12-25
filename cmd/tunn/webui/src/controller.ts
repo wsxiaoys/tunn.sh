@@ -2,17 +2,23 @@ import { useCallback, useEffect, useReducer, useRef } from "react";
 import {
   ApiHttpError,
   fetchExit,
+  fetchNodeConfig,
   fetchPingCache,
   fetchRewritePrompt,
   fetchStatus,
   openLogs,
+  postDeviceAction,
   postExit,
+  postNodeAction,
+  postNodeConfig,
   postPing,
   postRewrite,
   postWeb,
   type ExitUpdateReq,
+  type NodeConfigUpdateReq,
   type RewriteReq,
 } from "./api";
+import type { PanelTab } from "./components/Topbar";
 import { initialState, normalizePingKey, reducer, type AppState } from "./store";
 import {
   STATUS_POLL_MS,
@@ -34,9 +40,17 @@ export interface PanelController {
   dismissPrompt: () => void;
   toggleAutoScroll: () => void;
   clearLogs: () => void;
+  toggleNodeAutoScroll: () => void;
+  clearNodeLogs: () => void;
+  startNode: () => Promise<void>;
+  stopNode: () => Promise<void>;
+  reloadNode: () => Promise<void>;
+  updateNodeConfig: (payload: NodeConfigUpdateReq) => Promise<boolean>;
+  startDevice: () => Promise<void>;
+  stopDevice: () => Promise<void>;
 }
 
-export function usePanelController(): PanelController {
+export function usePanelController(activeTab: PanelTab = "topology"): PanelController {
   const [state, dispatch] = useReducer(reducer, initialState);
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -68,11 +82,21 @@ export function usePanelController(): PanelController {
     }
   }, []);
 
+  const loadNodeConfig = useCallback(async () => {
+    try {
+      const cfg = await fetchNodeConfig();
+      dispatch({ type: "NODE_CONFIG_LOADED", data: cfg });
+    } catch {
+      // Ignore 404 or transient errors when talking to older backends/mocks.
+    }
+  }, []);
+
   const refreshAll = useCallback(() => {
     void loadStatus();
     void loadExit(true);
     void loadPingCache();
-  }, [loadStatus, loadExit, loadPingCache]);
+    void loadNodeConfig();
+  }, [loadStatus, loadExit, loadPingCache, loadNodeConfig]);
 
   const toggleWeb = useCallback(async () => {
     const cur = stateRef.current;
@@ -212,6 +236,77 @@ export function usePanelController(): PanelController {
     dispatch({ type: "LOGS_CLEAR" });
   }, []);
 
+  const toggleNodeAutoScroll = useCallback(() => {
+    dispatch({ type: "NODE_LOGS_TOGGLE_AUTOSCROLL" });
+  }, []);
+
+  const clearNodeLogs = useCallback(() => {
+    dispatch({ type: "NODE_LOGS_CLEAR" });
+  }, []);
+
+  const runNodeAction = useCallback(
+    async (action: "start" | "stop" | "reload") => {
+      if (stateRef.current.nodeAction.busy) return;
+      dispatch({ type: "NODE_ACTION_START" });
+      try {
+        await postNodeAction(action);
+        await Promise.all([loadStatus(), loadNodeConfig()]);
+        dispatch({ type: "NODE_ACTION_DONE" });
+      } catch (err) {
+        dispatch({
+          type: "NODE_ACTION_ERROR",
+          error: `Failed to ${action} node: ${errorMessage(err)}`,
+        });
+      }
+    },
+    [loadStatus, loadNodeConfig],
+  );
+
+  const startNode = useCallback(() => runNodeAction("start"), [runNodeAction]);
+  const stopNode = useCallback(() => runNodeAction("stop"), [runNodeAction]);
+  const reloadNode = useCallback(() => runNodeAction("reload"), [runNodeAction]);
+
+  const updateNodeConfig = useCallback(
+    async (payload: NodeConfigUpdateReq): Promise<boolean> => {
+      if (stateRef.current.nodeConfig.busy) return false;
+      dispatch({ type: "NODE_CONFIG_SAVE_START" });
+      try {
+        const updated = await postNodeConfig(payload);
+        dispatch({ type: "NODE_CONFIG_SAVE_SUCCESS", data: updated });
+        void loadStatus();
+        return true;
+      } catch (err) {
+        dispatch({
+          type: "NODE_CONFIG_SAVE_ERROR",
+          error: `Failed to save node settings: ${errorMessage(err)}`,
+        });
+        return false;
+      }
+    },
+    [loadStatus],
+  );
+
+  const runDeviceAction = useCallback(
+    async (action: "start" | "stop") => {
+      if (stateRef.current.deviceAction.busy) return;
+      dispatch({ type: "DEVICE_ACTION_START" });
+      try {
+        await postDeviceAction(action);
+        await Promise.all([loadStatus(), loadExit(true)]);
+        dispatch({ type: "DEVICE_ACTION_DONE" });
+      } catch (err) {
+        dispatch({
+          type: "DEVICE_ACTION_ERROR",
+          error: `Failed to ${action} device: ${errorMessage(err)}`,
+        });
+      }
+    },
+    [loadStatus, loadExit],
+  );
+
+  const startDevice = useCallback(() => runDeviceAction("start"), [runDeviceAction]);
+  const stopDevice = useCallback(() => runDeviceAction("stop"), [runDeviceAction]);
+
   useEffect(() => {
     // Load rewrite prompt if ?rewrite_prompt=<id> is present.
     const params = new URLSearchParams(window.location.search);
@@ -237,21 +332,35 @@ export function usePanelController(): PanelController {
     void loadStatus();
     void loadExit(false);
     void loadPingCache();
+    void loadNodeConfig();
     const timer = window.setInterval(() => {
       void loadStatus();
     }, STATUS_POLL_MS);
 
-    const closeLogs = openLogs({
-      onOpen: () => dispatch({ type: "LOGS_OPEN" }),
-      onLine: (line) => dispatch({ type: "LOGS_LINE", line }),
-      onError: () => dispatch({ type: "LOGS_ERROR" }),
-    });
-
     return () => {
       window.clearInterval(timer);
-      closeLogs();
     };
-  }, [loadStatus, loadExit, loadPingCache]);
+  }, [loadStatus, loadExit, loadPingCache, loadNodeConfig]);
+
+  useEffect(() => {
+    if (activeTab === "device") {
+      return openLogs({
+        source: "device",
+        onOpen: () => dispatch({ type: "LOGS_OPEN" }),
+        onLine: (line) => dispatch({ type: "LOGS_LINE", line }),
+        onError: () => dispatch({ type: "LOGS_ERROR" }),
+      });
+    }
+    if (activeTab === "node") {
+      return openLogs({
+        source: "node",
+        onOpen: () => dispatch({ type: "NODE_LOGS_OPEN" }),
+        onLine: (line) => dispatch({ type: "NODE_LOGS_LINE", line }),
+        onError: () => dispatch({ type: "NODE_LOGS_ERROR" }),
+      });
+    }
+    return undefined;
+  }, [activeTab]);
 
   return {
     state,
@@ -266,5 +375,13 @@ export function usePanelController(): PanelController {
     dismissPrompt,
     toggleAutoScroll,
     clearLogs,
+    toggleNodeAutoScroll,
+    clearNodeLogs,
+    startNode,
+    stopNode,
+    reloadNode,
+    updateNodeConfig,
+    startDevice,
+    stopDevice,
   };
 }
