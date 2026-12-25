@@ -290,7 +290,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *listen
 	// gather here just shows the port with no NAT class yet.
 	if srv.status != nil {
 		nat, port, cands := direct.NATClass(), direct.Port(), len(direct.Candidates())
-		srv.status.connected(liveStatus{
+		srv.markConnected(liveStatus{
 			Room:       w.Room,
 			Node:       w.Name,
 			Relay:      cfg.Server,

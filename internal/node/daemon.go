@@ -630,18 +630,19 @@ type DaemonStatus struct {
 	// Live connection state, present only while Running and daemon.json is
 	// readable. Since is a pointer so a zero value is omitted from the JSON
 	// when the daemon is not running.
-	State      string     `json:"state,omitempty"`
-	Room       string     `json:"room,omitempty"`
-	Node       string     `json:"node,omitempty"`
-	Relay      string     `json:"relay,omitempty"`
-	Transport  string     `json:"transport,omitempty"`
-	NAT        string     `json:"nat,omitempty"`
-	DirectPort int        `json:"direct_port,omitempty"`
-	Candidates int        `json:"candidates,omitempty"`
-	Shell      string     `json:"shell,omitempty"`
-	Since      *time.Time `json:"since,omitempty"`
-	LastError  string     `json:"last_error,omitempty"`
-	RetryIn    string     `json:"retry_in,omitempty"`
+	State           string           `json:"state,omitempty"`
+	Room            string           `json:"room,omitempty"`
+	Node            string           `json:"node,omitempty"`
+	Relay           string           `json:"relay,omitempty"`
+	Transport       string           `json:"transport,omitempty"`
+	NAT             string           `json:"nat,omitempty"`
+	DirectPort      int              `json:"direct_port,omitempty"`
+	Candidates      int              `json:"candidates,omitempty"`
+	Shell           string           `json:"shell,omitempty"`
+	Since           *time.Time       `json:"since,omitempty"`
+	LastError       string           `json:"last_error,omitempty"`
+	RetryIn         string           `json:"retry_in,omitempty"`
+	InboundSessions []InboundSession `json:"inbound_sessions,omitempty"`
 }
 
 // Status inspects the local node installation: whether the daemon is running
@@ -695,6 +696,7 @@ func Status(cfg Config) DaemonStatus {
 			}
 			st.LastError = ls.LastError
 			st.RetryIn = ls.RetryIn
+			st.InboundSessions = ls.InboundSessions
 		}
 	}
 	if st.Mode == "" {

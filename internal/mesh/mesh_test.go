@@ -105,16 +105,85 @@ func waitOnline(t *testing.T, m *Mesh, room string, want int) {
 	})
 }
 
+func canonicalKeyOrToken(s string) string {
+	fields := strings.Fields(s)
+	if len(fields) >= 2 {
+		return fields[0] + " " + fields[1]
+	}
+	return s
+}
+
 func sameKeys(got []string, want ...string) bool {
 	if len(got) != len(want) {
 		return false
 	}
+	normGot := make([]string, len(got))
+	for i, g := range got {
+		normGot[i] = canonicalKeyOrToken(g)
+	}
 	for _, w := range want {
-		if !slices.Contains(got, w) {
+		if !slices.Contains(normGot, canonicalKeyOrToken(w)) {
 			return false
 		}
 	}
 	return true
+}
+
+func TestCallerKeysIdentityComments(t *testing.T) {
+	t.Parallel()
+	kDev := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDeviceOnlyKey"
+	kNode := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINodeOnlyKey"
+	kBoth := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBothDeviceNodeKey"
+	kSpecial := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISpecialDeviceKey"
+	kTarget := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITargetNodeKey"
+	kRestricted := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRestrictedNodeKey"
+
+	room := store.Room{
+		ID: "test-room",
+		Devices: []store.Device{
+			{Name: "tablet-1", Key: kDev},
+			{Name: "laptop-1", Key: kBoth},
+			{Name: "work phone & pad (2)", Key: kSpecial},
+		},
+		Nodes: []store.Node{
+			{Name: "node-a", Key: kNode},
+			{Name: "node-both", Key: kBoth},
+			{Name: "node-target", Key: kTarget},
+			{Name: "node-restricted", Key: kRestricted, Restricted: true},
+		},
+	}
+
+	got := CallerKeys(room, store.Node{Name: "node-target", Key: kTarget})
+	want := []string{
+		proto.FormatAuthorizedKey(kDev, proto.PeerIdentity{Device: "tablet-1"}),
+		proto.FormatAuthorizedKey(kBoth, proto.PeerIdentity{Node: "node-both", Device: "laptop-1"}),
+		proto.FormatAuthorizedKey(kSpecial, proto.PeerIdentity{Device: "work phone & pad (2)"}),
+		proto.FormatAuthorizedKey(kNode, proto.PeerIdentity{Node: "node-a"}),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("CallerKeys() =\n%q\nwant:\n%q", got, want)
+	}
+
+	// When the target node's own key is also enrolled as a device, keep only
+	// its device identity and do not merge the target's own node name.
+	selfDevRoom := store.Room{
+		ID: "test-room",
+		Devices: []store.Device{
+			{Name: "self-laptop", Key: kTarget},
+		},
+		Nodes: []store.Node{
+			{Name: "node-target", Key: kTarget},
+			{Name: "node-a", Key: kNode},
+		},
+	}
+	gotSelf := CallerKeys(selfDevRoom, store.Node{Name: "node-target", Key: kTarget})
+	wantSelf := []string{
+		proto.FormatAuthorizedKey(kTarget, proto.PeerIdentity{Device: "self-laptop"}),
+		proto.FormatAuthorizedKey(kNode, proto.PeerIdentity{Node: "node-a"}),
+	}
+	if !slices.Equal(gotSelf, wantSelf) {
+		t.Fatalf("CallerKeys(self-enrolled-device) =\n%q\nwant:\n%q", gotSelf, wantSelf)
+	}
 }
 
 func TestAllowed(t *testing.T) {

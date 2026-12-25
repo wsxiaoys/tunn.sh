@@ -160,3 +160,27 @@ export function formatRouteBadge(route?: string, amp?: boolean): string {
       return "SSH · ACTIVE";
   }
 }
+
+export function formatInboundBadge(service?: string, route?: string): string {
+  const svc = (service || "ssh").toUpperCase();
+  let rt = "ACTIVE";
+  switch (route) {
+    case "direct-lan":
+      rt = "DIRECT LAN";
+      break;
+    case "direct-wan":
+    case "direct":
+      rt = "DIRECT WAN";
+      break;
+    case "peer-relay":
+      rt = "PEER RELAY";
+      break;
+    case "relay":
+      rt = "RELAY";
+      break;
+    default:
+      if (route) rt = route.toUpperCase();
+      break;
+  }
+  return `IN · ${svc} · ${rt}`;
+}

@@ -333,6 +333,13 @@ type session struct {
 
 	owner string
 
+	route string
+	// onRouteMu serializes onRoute registration, unregistration, and async
+	// delivery (mirroring onConnMu). Lock hierarchy: onRouteMu -> mu.
+	onRouteMu         sync.Mutex
+	onRoute           func(route string)
+	lastNotifiedRoute string
+
 	readDeadline  time.Time
 	writeDeadline time.Time
 
@@ -651,6 +658,11 @@ func (s *session) reattachWithEpoch(tr net.Conn, peerRecv, epoch uint64, mac []b
 	s.gen++
 	gen = s.gen
 	s.tr = tr
+	var routeChanged bool
+	if r := connRouteKind(tr); r != "" && r != s.route {
+		s.route = r
+		routeChanged = true
+	}
 	s.connected = true
 	s.detachPendingGen = 0
 	s.lastDropErr = nil
@@ -668,6 +680,9 @@ func (s *session) reattachWithEpoch(tr net.Conn, peerRecv, epoch uint64, mac []b
 	s.mu.Unlock()
 	if old != nil {
 		go old.Close()
+	}
+	if routeChanged {
+		go s.notifyRouteChange()
 	}
 	s.notifyConn()
 	return gen, serverRecv, 0
@@ -695,6 +710,11 @@ func (s *session) setReattachHook(tr net.Conn, replayStart uint64, beforeNotify 
 	s.gen++
 	gen := s.gen
 	s.tr = tr
+	var routeChanged bool
+	if r := connRouteKind(tr); r != "" && r != s.route {
+		s.route = r
+		routeChanged = true
+	}
 	s.connected = true
 	s.detachPendingGen = 0
 	s.lastDropErr = nil
@@ -711,6 +731,9 @@ func (s *session) setReattachHook(tr net.Conn, replayStart uint64, beforeNotify 
 	s.mu.Unlock()
 	if old != nil {
 		go old.Close()
+	}
+	if routeChanged {
+		go s.notifyRouteChange()
 	}
 	if beforeNotify != nil {
 		beforeNotify()
@@ -738,6 +761,9 @@ func (s *session) installOpen(tr net.Conn, pending bool) uint64 {
 	s.gen++
 	gen := s.gen
 	s.tr = tr
+	if r := connRouteKind(tr); r != "" {
+		s.route = r
+	}
 	s.connected = true
 	s.openPending = pending
 	s.lastDropErr = nil

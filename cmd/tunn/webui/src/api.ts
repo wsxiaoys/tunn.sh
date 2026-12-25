@@ -42,6 +42,18 @@ export interface DialSessionRecord {
   updated_at: string;
 }
 
+export interface InboundSessionRecord {
+  id: string;
+  service: string; // "ssh" | "exit"
+  peer: string;
+  peer_kind?: string; // "node" | "device" | "unknown"
+  device?: string;
+  fp?: string;
+  route?: string;
+  started_at: string;
+  updated_at: string;
+}
+
 export interface DeviceStatus {
   installed: boolean;
   running: boolean;
@@ -85,6 +97,7 @@ export interface StatusReport {
   since?: string;
   last_error?: string;
   retry_in?: string;
+  inbound_sessions?: InboundSessionRecord[];
   device: DeviceStatus;
 }
 
