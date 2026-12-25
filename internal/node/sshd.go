@@ -170,7 +170,9 @@ type innerServer struct {
 	sshConns map[*ssh.ServerConn]string
 
 	// sshInbound and exitInbound track active inbound SSH and Exit sessions
-	// for $state/daemon.json reporting.
+	// for $state/daemon.json reporting. publishMu serializes snapshot reads
+	// and writes to s.status (lock order: publishMu -> mu).
+	publishMu   sync.Mutex
 	sshInbound  map[*ssh.ServerConn]*inboundTrack
 	exitInbound map[*quic.Conn]*inboundTrack
 	inboundSeq  atomic.Uint64
@@ -513,7 +515,22 @@ func (s *innerServer) publishInboundSessions() {
 	if s.status == nil {
 		return
 	}
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
 	s.status.updateInboundSessions(s.inboundSessionsSnapshot())
+}
+
+// markConnected records a live relay connection in $state/daemon.json while
+// atomically carrying forward any surviving inbound sessions, serialized with
+// concurrent publishInboundSessions calls.
+func (s *innerServer) markConnected(ls liveStatus) {
+	if s.status == nil {
+		return
+	}
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	ls.InboundSessions = s.inboundSessionsSnapshot()
+	s.status.connected(ls)
 }
 
 // setControl records the active relay control stream (or clears it on
@@ -713,6 +730,9 @@ func (s *innerServer) serveConn(c net.Conn) {
 		s.updateSSHRoute(sc, newRoute)
 	})
 	defer listener.OnConnRouteChange(c, nil)
+	if r := listener.ConnRouteKind(c); r != "" {
+		s.updateSSHRoute(sc, r)
+	}
 	cs := &connState{} // Bind the resumed session (if this conn is one) to the caller's key
 	// fingerprint, so setKeys can revoke it — active or detached — when the
 	// key is removed. A bare (non-resume) conn has no VirtualConn to bind.

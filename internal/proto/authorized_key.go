@@ -45,11 +45,18 @@ func (id PeerIdentity) DisplayName(fp string) string {
 }
 
 // FormatAuthorizedKey appends a url.Values-encoded identity comment to a
-// canonical authorized_keys line. When both Node and Device are empty (or key
-// is empty), the trimmed key is returned unchanged.
+// canonical authorized_keys line, stripping any existing comment first so the
+// result is always canonical and idempotent. When both Node and Device are
+// empty (or key is empty), the canonical key is returned unchanged.
 func FormatAuthorizedKey(key string, id PeerIdentity) string {
 	key = strings.TrimSpace(key)
-	if key == "" || (id.Node == "" && id.Device == "") {
+	if key == "" {
+		return ""
+	}
+	if fields := strings.Fields(key); len(fields) >= 2 {
+		key = fields[0] + " " + fields[1]
+	}
+	if id.Node == "" && id.Device == "" {
 		return key
 	}
 	v := url.Values{}

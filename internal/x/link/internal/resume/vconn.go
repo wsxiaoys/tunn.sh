@@ -52,9 +52,28 @@ func (s *session) routeOf() string {
 }
 
 func (s *session) setRouteCallback(f func(route string)) {
+	s.onRouteMu.Lock()
 	s.mu.Lock()
 	s.onRoute = f
 	s.mu.Unlock()
+	if f == nil {
+		s.lastNotifiedRoute = ""
+	}
+	s.onRouteMu.Unlock()
+}
+
+func (s *session) notifyRouteChange() {
+	s.onRouteMu.Lock()
+	defer s.onRouteMu.Unlock()
+	s.mu.Lock()
+	cb := s.onRoute
+	route := s.route
+	s.mu.Unlock()
+	if cb == nil || route == "" || route == s.lastNotifiedRoute {
+		return
+	}
+	s.lastNotifiedRoute = route
+	cb(route)
 }
 
 // OnTransport registers f to observe the logical session's transport coming and

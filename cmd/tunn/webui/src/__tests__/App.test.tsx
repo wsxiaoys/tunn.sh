@@ -1376,4 +1376,89 @@ describe("tunn up React control room", () => {
       inspector.querySelector("#inspector-ping-btn"),
     ).not.toBeInTheDocument();
   });
+
+  it("renders simultaneous out/in header pill, multiple inbound pills for one peer, and hides Ping for unknown peers", () => {
+    const status = makeStatus({
+      exit: { enabled: false },
+      device: {
+        sessions: [
+          {
+            pid: 4242,
+            target: "alpha",
+            port: "22",
+            route: "direct-lan",
+            started_at: "2026-04-01T10:00:00Z",
+            updated_at: "2026-04-01T10:00:01Z",
+          },
+        ],
+      },
+      status: {
+        inbound_sessions: [
+          {
+            id: "ssh-10",
+            service: "ssh",
+            peer: "alpha",
+            peer_kind: "node",
+            route: "direct-wan",
+            started_at: "2026-04-01T10:06:00Z",
+            updated_at: "2026-04-01T10:06:00Z",
+          },
+          {
+            id: "exit-11",
+            service: "exit",
+            peer: "alpha",
+            peer_kind: "node",
+            route: "peer-relay",
+            started_at: "2026-04-01T10:05:00Z",
+            updated_at: "2026-04-01T10:05:00Z",
+          },
+          {
+            id: "ssh-12",
+            service: "ssh",
+            peer: "abcdef123456",
+            peer_kind: "unknown",
+            route: "relay",
+            started_at: "2026-04-01T10:04:00Z",
+            updated_at: "2026-04-01T10:04:00Z",
+          },
+        ],
+      },
+    });
+
+    const { container } = render(
+      <TopologyView
+        status={status}
+        exitData={status.device.exit ?? null}
+        pingResults={{}}
+        pingBusyTargets={{}}
+        pingErrors={{}}
+        onPingNode={() => {}}
+      />,
+    );
+
+    // Header pill shows simultaneous outbound + inbound counts
+    expect(screen.getByText("1 out · 3 in")).toBeInTheDocument();
+
+    // Inspector for alpha shows both SSH and Exit inbound pills
+    const inspector = container.querySelector("#topo-inspector")!;
+    expect(inspector.querySelector("#inspector-node-name")).toHaveTextContent(
+      "alpha",
+    );
+    const okPills = Array.from(inspector.querySelectorAll(".pill.pill-ok")).map(
+      (el) => el.textContent,
+    );
+    expect(okPills).toEqual([
+      "IN · SSH · DIRECT WAN",
+      "IN · EXIT · PEER RELAY",
+    ]);
+
+    // Selecting unknown peer hides Ping button
+    fireEvent.click(screen.getByLabelText("Inspect node abcdef123456"));
+    expect(inspector.querySelector("#inspector-node-name")).toHaveTextContent(
+      "abcdef123456",
+    );
+    expect(
+      inspector.querySelector("#inspector-ping-btn"),
+    ).not.toBeInTheDocument();
+  });
 });

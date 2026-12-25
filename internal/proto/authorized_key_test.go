@@ -113,3 +113,27 @@ func TestPeerIdentityDisplayNameFallback(t *testing.T) {
 		t.Fatalf("DisplayName(empty) = %q, want unknown", got)
 	}
 }
+
+func TestFormatAuthorizedKeyStripsExistingCommentAndIsIdempotent(t *testing.T) {
+	t.Parallel()
+	base := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterial"
+	id := PeerIdentity{Node: "worker-a", Device: "laptop-1"}
+
+	// Stripping a legacy comment before appending the encoded identity.
+	withLegacy := base + " user@legacy-host extra comment"
+	got := FormatAuthorizedKey(withLegacy, id)
+	want := base + " device=laptop-1&node=worker-a"
+	if got != want {
+		t.Fatalf("FormatAuthorizedKey(legacy) = %q, want %q", got, want)
+	}
+
+	// Double-formatting is idempotent.
+	if again := FormatAuthorizedKey(got, id); again != want {
+		t.Fatalf("double FormatAuthorizedKey = %q, want %q", again, want)
+	}
+
+	// Formatting with empty identity strips any prior comment cleanly.
+	if stripped := FormatAuthorizedKey(got, PeerIdentity{}); stripped != base {
+		t.Fatalf("FormatAuthorizedKey(empty id) = %q, want %q", stripped, base)
+	}
+}

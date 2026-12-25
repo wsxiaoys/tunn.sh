@@ -96,12 +96,12 @@ export function TopologyView({
   const inspectedErr = inspectedKey ? pingErrors[inspectedKey] : "";
   const inspectedSessions = inspected
     ? sessions.filter(
-        (s) => s.target.toLowerCase() === inspected.name.toLowerCase(),
+        (s) => (s.target || "").toLowerCase() === inspected.name.toLowerCase(),
       )
     : [];
   const inspectedInbound = inspected
     ? inboundSessions.filter(
-        (s) => s.peer.toLowerCase() === inspected.name.toLowerCase(),
+        (s) => (s.peer || "").toLowerCase() === inspected.name.toLowerCase(),
       )
     : [];
 
@@ -330,7 +330,9 @@ export function TopologyView({
                 ))}
               </div>
 
-              {!inspected.isLocal && !inspected.isDevice && (
+              {!inspected.isLocal &&
+                !inspected.isDevice &&
+                inspected.canPing !== false && (
                 <button
                   id="inspector-ping-btn"
                   type="button"

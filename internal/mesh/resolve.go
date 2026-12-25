@@ -38,6 +38,9 @@ func CallerKeys(r store.Room, target store.Node) []string {
 	}
 	for i := range r.Nodes {
 		n := &r.Nodes[i]
+		if n.Key == target.Key {
+			continue
+		}
 		_, alreadyAllowed := byKey[n.Key]
 		if Allowed(nil, n, target) || alreadyAllowed {
 			if !alreadyAllowed {

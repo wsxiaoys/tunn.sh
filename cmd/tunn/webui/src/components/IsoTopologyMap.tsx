@@ -26,6 +26,7 @@ export interface TopoNodeItem {
   isLocal?: boolean;
   isSelectedExit?: boolean;
   isDevice?: boolean;
+  canPing?: boolean;
 }
 
 export interface IsoTopologyMapProps {
@@ -412,7 +413,7 @@ export function buildTopoNodeList(
     }
   }
 
-  // Ensure any active inbound peer (such as a client device not in exitData.nodes) appears.
+  // Ensure any active inbound peer (such as a client device or unknown peer not in exitData.nodes) appears.
   for (const s of inboundSessions) {
     const k = (s.peer || "").toLowerCase();
     if (!k || k === localKey || byKey.has(k)) continue;
@@ -422,6 +423,7 @@ export function buildTopoNodeList(
       status: "online",
       platform: isDevice ? "device" : undefined,
       isDevice,
+      canPing: s.peer_kind === "node",
     });
   }
 
@@ -449,8 +451,8 @@ export function IsoTopologyMap({
   const gridPatternId = `topo-iso-grid-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const remotes = nodes.filter((n) => !n.isLocal);
   const activeTargets = new Set<string>([
-    ...sessions.map((s) => s.target.toLowerCase()),
-    ...inboundSessions.map((s) => s.peer.toLowerCase()),
+    ...sessions.map((s) => (s.target || "").toLowerCase()).filter(Boolean),
+    ...inboundSessions.map((s) => (s.peer || "").toLowerCase()).filter(Boolean),
   ]);
   const remotePos = assignRemotePositions(remotes, activeTargets);
 
@@ -588,7 +590,7 @@ export function IsoTopologyMap({
 
   const inboundLinkEls: ReactNode[] = [];
   Array.from(inboundByPeer.values()).forEach((sess) => {
-    const peerKey = sess.peer.toLowerCase();
+    const peerKey = (sess.peer || "").toLowerCase();
     const coord = remotePos.get(peerKey);
     if (!coord) return;
     const routeLabel = formatInboundBadge(sess.service, sess.route);

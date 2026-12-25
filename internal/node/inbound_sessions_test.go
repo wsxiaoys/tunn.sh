@@ -4,7 +4,9 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"net"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -243,4 +245,183 @@ func TestInboundExitTrackingCleanupAndRevocation(t *testing.T) {
 	if !ok || len(ls.InboundSessions) != 0 {
 		t.Fatalf("after untrackExitConn, InboundSessions = %+v, want empty", ls.InboundSessions)
 	}
+}
+
+type mockRouteChangeConn struct {
+	net.Conn
+	mu      sync.Mutex
+	route   string
+	onRoute func(string)
+}
+
+func (c *mockRouteChangeConn) RouteKind() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.route
+}
+
+func (c *mockRouteChangeConn) OnRouteChange(f func(string)) {
+	c.mu.Lock()
+	c.onRoute = f
+	c.mu.Unlock()
+}
+
+func (c *mockRouteChangeConn) switchRoute(newRoute string) {
+	c.mu.Lock()
+	c.route = newRoute
+	cb := c.onRoute
+	c.mu.Unlock()
+	if cb != nil {
+		cb(newRoute)
+	}
+}
+
+func TestInboundSSHRouteChangeUpdatesDaemonJSON(t *testing.T) {
+	stateDir := t.TempDir()
+	sw := newStatusWriter(stateDir)
+	sw.connected(liveStatus{
+		Room:  "test-room",
+		Node:  "local-node",
+		Relay: "tunn.sh",
+		Since: time.Now().UTC(),
+	})
+
+	hostPriv, _, _, _ := genTestKey(t)
+	srv := newInnerServer(hostPriv, "")
+	srv.status = sw
+
+	_, clientSigner, clientKey, _ := genTestKey(t)
+	srv.setKeys([]string{
+		proto.FormatAuthorizedKey(clientKey, proto.PeerIdentity{Node: "peer-roam"}),
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+
+	wrappedCh := make(chan *mockRouteChangeConn, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cServer, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		mc := &mockRouteChangeConn{Conn: cServer, route: "relay"}
+		wrappedCh <- mc
+		srv.serveConn(mc)
+	}()
+
+	cClient, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	sshCfg := &ssh.ClientConfig{
+		User:            "test",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(clientSigner)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	}
+	cc, chans, reqs, err := ssh.NewClientConn(cClient, ln.Addr().String(), sshCfg)
+	if err != nil {
+		t.Fatalf("NewClientConn: %v", err)
+	}
+	client := ssh.NewClient(cc, chans, reqs)
+
+	mc := <-wrappedCh
+	var initial InboundSession
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ls, ok := readLiveStatus(stateDir); ok && len(ls.InboundSessions) == 1 {
+			initial = ls.InboundSessions[0]
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if initial.Route != "relay" {
+		t.Fatalf("initial route = %q, want %q", initial.Route, "relay")
+	}
+
+	time.Sleep(2 * time.Millisecond)
+	mc.switchRoute("direct-lan")
+
+	var updated InboundSession
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ls, ok := readLiveStatus(stateDir); ok && len(ls.InboundSessions) == 1 && ls.InboundSessions[0].Route == "direct-lan" {
+			updated = ls.InboundSessions[0]
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if updated.Route != "direct-lan" {
+		t.Fatalf("updated route = %q, want %q", updated.Route, "direct-lan")
+	}
+	if updated.UpdatedAt == initial.UpdatedAt {
+		t.Fatalf("expected UpdatedAt to advance on route change, still %q", updated.UpdatedAt)
+	}
+
+	_ = client.Close()
+	<-done
+}
+
+func TestStatusWriterUpdateInboundNoOpAndReconnectPreservesSessions(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	sw := newStatusWriter(stateDir)
+	sw.connected(liveStatus{
+		Room:  "test-room",
+		Node:  "local-node",
+		Relay: "tunn.sh",
+		Since: time.Now().UTC(),
+	})
+
+	hostPriv, _, _, _ := genTestKey(t)
+	srv := newInnerServer(hostPriv, "")
+	srv.status = sw
+
+	_, _, devKey, devFP := genTestKey(t)
+	devPK, _, _, _, _ := ssh.ParseAuthorizedKey([]byte(devKey))
+	srv.setKeys([]string{
+		proto.FormatAuthorizedKey(devKey, proto.PeerIdentity{Device: "tablet-1"}),
+	})
+
+	q := new(quic.Conn)
+	if !srv.authExitConnWithRoute(devPK.Marshal(), devFP, q, "direct-lan", func() {}) {
+		t.Fatal("authExitConnWithRoute returned false")
+	}
+
+	// Unchanged updateInboundSessions must be a no-op (no file rewrite).
+	stBefore, err := os.Stat(statusFilePath(stateDir))
+	if err != nil {
+		t.Fatalf("Stat before: %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	snap := srv.inboundSessionsSnapshot()
+	sw.updateInboundSessions(snap)
+	stAfter, err := os.Stat(statusFilePath(stateDir))
+	if err != nil {
+		t.Fatalf("Stat after: %v", err)
+	}
+	if !stBefore.ModTime().Equal(stAfter.ModTime()) {
+		t.Fatalf("updateInboundSessions rewrote daemon.json on unchanged snapshot (%v -> %v)", stBefore.ModTime(), stAfter.ModTime())
+	}
+
+	// Simulate relay reconnect: reconnecting clears live fields, then
+	// markConnected restores the surviving inbound exit session atomically.
+	sw.reconnecting(liveStatus{LastError: "eof", RetryIn: "1s"})
+	srv.markConnected(liveStatus{
+		Room:  "test-room",
+		Node:  "local-node",
+		Relay: "tunn.sh",
+		Since: time.Now().UTC(),
+	})
+	ls, ok := readLiveStatus(stateDir)
+	if !ok || len(ls.InboundSessions) != 1 || ls.InboundSessions[0].Peer != "tablet-1" {
+		t.Fatalf("after markConnected, InboundSessions = %+v, want surviving tablet-1 session", ls.InboundSessions)
+	}
+
+	srv.untrackExitConn(devFP, q)
 }

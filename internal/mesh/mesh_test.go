@@ -163,6 +163,27 @@ func TestCallerKeysIdentityComments(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("CallerKeys() =\n%q\nwant:\n%q", got, want)
 	}
+
+	// When the target node's own key is also enrolled as a device, keep only
+	// its device identity and do not merge the target's own node name.
+	selfDevRoom := store.Room{
+		ID: "test-room",
+		Devices: []store.Device{
+			{Name: "self-laptop", Key: kTarget},
+		},
+		Nodes: []store.Node{
+			{Name: "node-target", Key: kTarget},
+			{Name: "node-a", Key: kNode},
+		},
+	}
+	gotSelf := CallerKeys(selfDevRoom, store.Node{Name: "node-target", Key: kTarget})
+	wantSelf := []string{
+		proto.FormatAuthorizedKey(kTarget, proto.PeerIdentity{Device: "self-laptop"}),
+		proto.FormatAuthorizedKey(kNode, proto.PeerIdentity{Node: "node-a"}),
+	}
+	if !slices.Equal(gotSelf, wantSelf) {
+		t.Fatalf("CallerKeys(self-enrolled-device) =\n%q\nwant:\n%q", gotSelf, wantSelf)
+	}
 }
 
 func TestAllowed(t *testing.T) {
