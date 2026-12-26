@@ -33,6 +33,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"tunn.sh/internal/edgehttp"
+	"tunn.sh/internal/expose"
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/metrics"
@@ -99,6 +100,7 @@ type Server struct {
 	Mesh     *mesh.Mesh
 	LivePush *push.LiveCoordinator
 	Pair     *pair.Registry
+	Expose   *expose.Registry
 	// InterEdge listens on Config.EdgeAddr and serves splices to the nodes
 	// this edge holds; Peers dials the other edges for splices to theirs
 	// Both nil without an inter-edge address.
@@ -193,6 +195,7 @@ func New(cfg Config) (*Server, error) {
 	s = &Server{
 		Mesh:              lv.mesh,
 		Pair:              lv.pair,
+		Expose:            lv.expose,
 		InterEdge:         lv.interEdge,
 		Peers:             lv.peers,
 		EdgeAddr:          lv.edgeAddr,
@@ -217,6 +220,7 @@ func New(cfg Config) (*Server, error) {
 	s.Mesh.Metrics = m
 	s.initMetrics(cfg, m)
 	s.Mesh.OnRoomChanged(s.callers.recheck)
+	s.Expose.WatchRoomChanges(s.Mesh)
 	s.Mesh.SetSignalHandler(s.ServeSignalStream)
 	s.sweepStop = s.callers.sweep(callerSweepInterval)
 	// A node is told which client build the server serves for its platform;

@@ -144,6 +144,9 @@ func (s *Server) stopBackground() {
 		if s.LivePush != nil {
 			s.LivePush.Close()
 		}
+		if s.Expose != nil {
+			s.Expose.Close()
+		}
 		if s.Mesh != nil {
 			s.Mesh.Close()
 			if s.Mesh.Push != nil {
