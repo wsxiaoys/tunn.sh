@@ -824,10 +824,20 @@ class TerminalSessionController extends ChangeNotifier {
   /// Opens a new tab; [cwd] sets the starting directory, and [harness] starts a
   /// coding agent in it (`claude` / `codex` / `opencode` / `pi` /
   /// `antigravity`), empty for a plain shell.
-  Future<bool> newTab({String? cwd, String? harness, String? prompt}) {
+  Future<bool> newTab({
+    String? cwd,
+    String? harness,
+    String? prompt,
+    String? workspace,
+  }) {
     localEcho.clear(resetMute: true);
     resizeHold.releaseResizeHold();
-    return _ctrl.newTab(cwd: cwd, harness: harness, prompt: prompt);
+    return _ctrl.newTab(
+      cwd: cwd,
+      harness: harness,
+      prompt: prompt,
+      workspace: workspace,
+    );
   }
 
   /// Closes tab [id] on the attached muxer.

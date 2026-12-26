@@ -149,7 +149,12 @@ class TerminalTabActionRunner {
     );
   }
 
-  Future<bool> newTab({String? cwd, String? harness, String? prompt}) async {
+  Future<bool> newTab({
+    String? cwd,
+    String? harness,
+    String? prompt,
+    String? workspace,
+  }) async {
     if (!_deps.session.isConnected()) {
       _emitTabAction(TerminalTabAction.newTab, ok: false);
       return false;
@@ -179,6 +184,7 @@ class TerminalTabActionRunner {
           pendingTabSeq: _pendingTabSeq,
           cwd: cwd,
           harness: harness,
+          workspace: workspace,
         ),
       );
     } else {
@@ -191,6 +197,7 @@ class TerminalTabActionRunner {
       cwd: cwd,
       harness: harness,
       prompt: prompt,
+      workspace: workspace,
     );
   }
 
@@ -244,17 +251,17 @@ class TerminalTabActionRunner {
   }
 
   Future<bool> selectAdjacentTab(int offset) async {
-    final currentTabs = _deps.tabs.getEffectiveTabs();
-    if (currentTabs.length < 2) {
+    final scopedTabs = tabsInActiveWorkspace(_deps.tabs.getEffectiveTabs());
+    if (scopedTabs.length < 2) {
       return false;
     }
-    final current = currentTabs.indexWhere((tab) => tab.active);
+    final current = scopedTabs.indexWhere((tab) => tab.active);
     final from = current < 0 ? 0 : current;
-    final target = (from + offset).clamp(0, currentTabs.length - 1);
+    final target = (from + offset).clamp(0, scopedTabs.length - 1);
     if (target == from) {
       return false;
     }
-    return selectTab(currentTabs[target].id);
+    return selectTab(scopedTabs[target].id);
   }
 
   Future<bool> _runTabAction(
@@ -263,6 +270,7 @@ class TerminalTabActionRunner {
     String? cwd,
     String? harness,
     String? prompt,
+    String? workspace,
     bool silentFailure = false,
   }) async {
     final wireId = action == TerminalTabAction.newTab ? null : id;
@@ -290,6 +298,7 @@ class TerminalTabActionRunner {
         cwd: cwd,
         harness: harness,
         prompt: prompt,
+        workspace: workspace,
       );
     } catch (_) {
       state = null;

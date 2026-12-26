@@ -86,14 +86,48 @@ String? tabTitleForId(String id, List<TerminalTab> tabs) {
   return null;
 }
 
+/// Whether [workspace] names a native muxer container (e.g. a `rex`/`hc`
+/// session or a `herdr`/`tuios` workspace) rather than a legacy folder-path
+/// fallback (`/...`).
+bool isNativeTerminalWorkspace(String workspace) =>
+    workspace.isNotEmpty && !workspace.startsWith('/');
+
+/// Returns the subset of [tabs] in the active tab's native workspace/session
+/// when [tabs] spans 2+ distinct native workspaces; otherwise returns [tabs]
+/// unchanged.
+List<TerminalTab> tabsInActiveWorkspace(List<TerminalTab> tabs) {
+  if (tabs.length < 2) {
+    return tabs;
+  }
+  final nativeIds = <String>{};
+  for (final tab in tabs) {
+    if (isNativeTerminalWorkspace(tab.workspace)) {
+      nativeIds.add(tab.workspace);
+      if (nativeIds.length > 1) {
+        break;
+      }
+    }
+  }
+  if (nativeIds.length <= 1) {
+    return tabs;
+  }
+  final active = activeTabIn(tabs) ?? tabs.first;
+  return [
+    for (final tab in tabs)
+      if (tab.workspace == active.workspace) tab,
+  ];
+}
+
 /// Builds the optimistic tab list after inserting a pending new tab.
 List<TerminalTab> buildOptimisticNewTabList(
   List<TerminalTab> currentTabs, {
   required int pendingTabSeq,
   String? cwd,
   String? harness,
+  String? workspace,
 }) {
-  final space = cwd ?? '';
+  final targetWs = workspace?.trim() ?? '';
+  final space = targetWs.isNotEmpty ? targetWs : (cwd ?? '');
   final agent = harness ?? '';
   var label = '';
   var insertAt = currentTabs.length;
@@ -110,6 +144,7 @@ List<TerminalTab> buildOptimisticNewTabList(
     app: agent,
     workspace: space,
     workspaceLabel: label,
+    cwd: cwd ?? '',
     active: true,
   );
   return [for (final tab in currentTabs) tab.copyWith(active: false)]
