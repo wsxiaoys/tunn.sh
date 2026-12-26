@@ -830,26 +830,24 @@ func TestResolveDualCancel(t *testing.T) {
 	entered := make(chan struct{}, 2)
 	exited := make(chan struct{}, 2)
 
-	origResolve := resolveUDPAddr
-	resolveUDPAddr = func(_ context.Context, _, _ string) (*net.UDPAddr, error) {
+	r := resolver{resolveUDPAddr: func(_ context.Context, _, _ string) (*net.UDPAddr, error) {
 		entered <- struct{}{}
 		<-release
 		exited <- struct{}{}
 		return nil, errors.New("unblocked after test")
-	}
+	}}
 	t.Cleanup(func() {
 		close(release)
 		for range 2 {
 			<-exited
 		}
-		resolveUDPAddr = origResolve
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, _, err := ResolveDual(ctx, "primary.example:3478", []string{"secondary.example:3478"}, false)
+		_, _, err := r.resolveDual(ctx, "primary.example:3478", []string{"secondary.example:3478"}, false)
 		errCh <- err
 	}()
 
@@ -873,30 +871,28 @@ func TestResolveV6Cancel(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	exited := make(chan struct{}, 1)
 
-	origResolve := resolveUDPAddr
-	resolveUDPAddr = func(_ context.Context, _, _ string) (*net.UDPAddr, error) {
+	r := resolver{resolveUDPAddr: func(_ context.Context, _, _ string) (*net.UDPAddr, error) {
 		entered <- struct{}{}
 		<-release
 		exited <- struct{}{}
 		return nil, errors.New("unblocked after test")
-	}
+	}}
 	t.Cleanup(func() {
 		close(release)
 		<-exited
-		resolveUDPAddr = origResolve
 	})
 
 	// Already-canceled context returns nil immediately without resolving.
 	canceledCtx, cancelNow := context.WithCancel(context.Background())
 	cancelNow()
-	if got := ResolveV6(canceledCtx, "primary.example:3478", []string{"secondary.example:3478"}); got != nil {
-		t.Fatalf("ResolveV6(canceled) = %v, want nil", got)
+	if got := r.resolveV6(canceledCtx, "primary.example:3478", []string{"secondary.example:3478"}); got != nil {
+		t.Fatalf("resolveV6(canceled) = %v, want nil", got)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	resCh := make(chan *net.UDPAddr, 1)
 	go func() {
-		resCh <- ResolveV6(ctx, "primary.example:3478", []string{"secondary.example:3478"})
+		resCh <- r.resolveV6(ctx, "primary.example:3478", []string{"secondary.example:3478"})
 	}()
 
 	<-entered
