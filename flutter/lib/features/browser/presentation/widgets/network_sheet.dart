@@ -143,7 +143,7 @@ String formatNetworkSummary({
 
 /// Opens the shared app-level [NetworkSheet] modal bottom sheet on the root
 /// navigator so all entry points (Room settings menu, Browser address bar pill,
-/// BrowserHubSheet URL bar pill) present consistently over the bottom tab bar
+/// RoomWebHubView URL bar pill) present consistently over the bottom tab bar
 /// without switching tabs.
 ///
 /// Returns a [BrowserExitSelection] when the user taps an exit option, or

@@ -12,7 +12,6 @@ enum AppShellPage {
 
 /// Modal sheets and confirmation dialogs managed by `AppShell`.
 enum AppShellModal {
-  webHubSheet,
   pairingConfirmDialog,
 }
 

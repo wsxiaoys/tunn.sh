@@ -254,13 +254,13 @@ void main() {
       expect(state.isRootVisible, isTrue);
 
       await expectLater(
-        state.runModal(AppShellModal.webHubSheet, () async {
-          expect(state.isModalOpen(AppShellModal.webHubSheet), isTrue);
+        state.runModal(AppShellModal.pairingConfirmDialog, () async {
+          expect(state.isModalOpen(AppShellModal.pairingConfirmDialog), isTrue);
           throw StateError('boom');
         }),
         throwsStateError,
       );
-      expect(state.isModalOpen(AppShellModal.webHubSheet), isFalse);
+      expect(state.isModalOpen(AppShellModal.pairingConfirmDialog), isFalse);
     });
 
     testWidgets('isTerminalRouteActive reflects Navigator route active state', (

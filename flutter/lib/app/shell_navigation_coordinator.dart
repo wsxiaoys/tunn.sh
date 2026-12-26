@@ -88,11 +88,10 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   /// shell navigation).
   InboxFilter get inboxFilter => _inboxFilter;
 
-  /// Active section inside the Room tab (`Nodes` left, `Agents` right).
+  /// Active section inside the Room tab (`Nodes`, `Agents`, or `Web`).
   RoomSection get roomSection => _roomSection;
 
-  /// Whether the Web & Browser Hub sheet should open with its address bar
-  /// focused on the next frame.
+  /// Whether the inline Room Web address bar should focus on the next frame.
   bool get pendingBrowserHubFocus => _pendingBrowserHubFocus;
 
   /// True while synchronously preparing a terminal session for navigation, so
@@ -126,10 +125,14 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   /// Resets the transient Inbox filter back to [InboxFilter.unread].
   void resetInboxFilter() => setInboxFilter(InboxFilter.unread);
 
-  /// Updates the active section inside the Room tab (`Nodes` vs `Agents`).
+  /// Updates the active section inside the Room tab (`Nodes`, `Agents`, or
+  /// `Web`).
   void setRoomSection(RoomSection section) {
     if (_disposed || _roomSection == section) return;
     _roomSection = section;
+    if (section != RoomSection.web) {
+      _pendingBrowserHubFocus = false;
+    }
     notifyListeners();
   }
 
@@ -152,6 +155,9 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     }
     if (section != null && _roomSection != section) {
       _roomSection = section;
+      if (section != RoomSection.web && _pendingBrowserHubFocus) {
+        _pendingBrowserHubFocus = false;
+      }
       changed = true;
     }
     if (changed) {
@@ -202,26 +208,34 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     _selectedTab = clamped;
     _inboxFilter = InboxFilter.unread;
     if (clamped == 0) {
+      _pendingBrowserHubFocus = false;
       _alertController.dismiss();
     }
     notifyListeners();
   }
 
-  /// Clears the pending Web Hub address-bar focus request once handled.
+  /// Clears the pending inline Room Web address-bar focus request once handled.
   void consumeBrowserHubFocus() {
     if (_disposed || !_pendingBrowserHubFocus) return;
     _pendingBrowserHubFocus = false;
     notifyListeners();
   }
 
-  /// Pops to the root shell preserving the active root tab (`Inbox` or `Room`),
-  /// optionally requesting the modal Web & Browser Hub sheet to open with its
-  /// address bar focused.
+  /// Pops to the root shell on the Room tab's `Web` section, optionally
+  /// requesting the inline Web address bar to focus on the next frame.
   void exitBrowserToHub({bool focusAddress = false}) {
     if (_disposed) return;
     _speculativePushTarget = null;
     suppressTerminalCloseRedirect();
     var changed = false;
+    if (_selectedTab != 1) {
+      _selectedTab = 1;
+      changed = true;
+    }
+    if (_roomSection != RoomSection.web) {
+      _roomSection = RoomSection.web;
+      changed = true;
+    }
     if (focusAddress && !_pendingBrowserHubFocus) {
       _pendingBrowserHubFocus = true;
       changed = true;
@@ -249,6 +263,10 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     }
     if (_inboxFilter != InboxFilter.unread) {
       _inboxFilter = InboxFilter.unread;
+      changed = true;
+    }
+    if (_pendingBrowserHubFocus) {
+      _pendingBrowserHubFocus = false;
       changed = true;
     }
     if (changed) {

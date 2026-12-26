@@ -113,9 +113,8 @@ class BrowserPage extends StatefulWidget {
   /// The one-tap ports offered in the node launcher.
   final List<int> quickPorts;
 
-  /// Returns to the shell's root tab / Web Hub. When [focusAddress] is true
-  /// (e.g. from `Tabs -> New tab`), the hub sheet opens with its address bar
-  /// focused.
+  /// Returns to the Room tab's inline Web section. When [focusAddress] is true
+  /// (e.g. from `Tabs -> New tab`), the inline address bar focuses on return.
   final void Function({bool focusAddress})? onExitToHub;
 
   /// Called when the user closes the last open tab while this page is active.

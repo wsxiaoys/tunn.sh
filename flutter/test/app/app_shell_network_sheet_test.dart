@@ -202,7 +202,7 @@ void main() {
   );
 
   testWidgets(
-    'BrowserHubSheet URL bar exit pill continues to open shared NetworkSheet',
+    'RoomWebHubView URL bar exit pill continues to open shared NetworkSheet',
     (tester) async {
       final client = FakeRoomClient(
         info: const RoomInfo(room: 'ab12', self: 'test-user', nodes: roomNodes),
@@ -216,7 +216,7 @@ void main() {
       await settleAppShell(tester);
 
       await openRoomTab(tester);
-      await tester.tap(find.byKey(const ValueKey('room-appbar-web-hub')));
+      await tester.tap(find.byKey(const ValueKey('room-section-web')));
       await settleAppShell(tester);
 
       expect(find.byKey(const ValueKey('hub-exit-badge')), findsOneWidget);
@@ -238,12 +238,22 @@ void main() {
 
       expect(find.byKey(const ValueKey('network-exit-node-view')), findsNothing);
       expect(find.byKey(const ValueKey('browser-exit-sheet')), findsNothing);
-      expect(find.text('frankfurt-01'), findsWidgets);
+      expect(
+        tester
+            .widget<Tooltip>(
+              find.descendant(
+                of: find.byKey(const ValueKey('hub-exit-badge')),
+                matching: find.byType(Tooltip),
+              ),
+            )
+            .message,
+        'Exit: frankfurt-01',
+      );
     },
   );
 
   testWidgets(
-    'Network sheet opens NetworkDiagnosticsPage from Inbox, Room, and BrowserHubSheet',
+    'Network sheet opens NetworkDiagnosticsPage from Inbox, Room, and RoomWebHubView',
     (tester) async {
       final client = FakeRoomClient(
         info: const RoomInfo(room: 'ab12', self: 'test-user', nodes: roomNodes),
@@ -288,8 +298,8 @@ void main() {
       await settleAppShell(tester);
       expect(find.byType(NetworkDiagnosticsPage), findsNothing);
 
-      // 3. From BrowserHubSheet URL bar exit pill -> Network -> Network diagnostics.
-      await tester.tap(find.byKey(const ValueKey('room-appbar-web-hub')));
+      // 3. From RoomWebHubView URL bar exit pill -> Network -> Network diagnostics.
+      await tester.tap(find.byKey(const ValueKey('room-section-web')));
       await settleAppShell(tester);
       await tester.tap(find.byKey(const ValueKey('hub-exit-badge')));
       await settleAppShell(tester);

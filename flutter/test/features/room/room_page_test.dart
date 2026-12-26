@@ -42,6 +42,8 @@ void main() {
     OpenTerminalCallback? onTerminal,
     ValueChanged<RoomNode>? onOpenNodeWeb,
     CloseAgentTabCallback? onCloseAgentTab,
+    int activeWebTabCount = 0,
+    WidgetBuilder? webSectionBuilder,
     RoomSection? section,
     ValueChanged<RoomSection>? onSectionChanged,
     VoidCallback? onAppearance,
@@ -65,6 +67,8 @@ void main() {
         onOpenTerminal: onTerminal ?? (_, {String? initialTabId}) {},
         onOpenNodeWeb: onOpenNodeWeb,
         onCloseAgentTab: onCloseAgentTab,
+        activeWebTabCount: activeWebTabCount,
+        webSectionBuilder: webSectionBuilder,
         section: section,
         onSectionChanged: onSectionChanged,
         onOpenAppearance: onAppearance ?? () {},
@@ -1795,7 +1799,7 @@ void main() {
     );
 
     testWidgets(
-      'capsule section bar keeps Nodes left of Agents, shows live counts, urgent dot for blocked/error, and semantics',
+      'capsule section bar orders Nodes | Agents | Web, shows live counts, urgent dot for blocked/error, and semantics',
       (tester) async {
         final controller = await readyController(const [
           RoomNode(
@@ -1820,16 +1824,28 @@ void main() {
           RoomNode(name: 'gpu', status: NodeStatus.offline),
         ]);
 
-        await tester.pumpWidget(wrap(controller));
+        await tester.pumpWidget(
+          wrap(
+            controller,
+            activeWebTabCount: 3,
+            webSectionBuilder: (_) => const Text('Web Hub Body'),
+          ),
+        );
         await tester.pumpAndSettle();
 
         final nodesSeg = find.byKey(const ValueKey('room-section-nodes'));
         final agentsSeg = find.byKey(const ValueKey('room-section-agents'));
+        final webSeg = find.byKey(const ValueKey('room-section-web'));
         expect(nodesSeg, findsOneWidget);
         expect(agentsSeg, findsOneWidget);
+        expect(webSeg, findsOneWidget);
         expect(
           tester.getTopLeft(nodesSeg).dx,
           lessThan(tester.getTopLeft(agentsSeg).dx),
+        );
+        expect(
+          tester.getTopLeft(agentsSeg).dx,
+          lessThan(tester.getTopLeft(webSeg).dx),
         );
 
         // Separate label and count texts inside each segment.
@@ -1849,6 +1865,14 @@ void main() {
           find.descendant(of: agentsSeg, matching: find.text('2')),
           findsOneWidget,
         );
+        expect(
+          find.descendant(of: webSeg, matching: find.text('Web')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: webSeg, matching: find.text('3')),
+          findsOneWidget,
+        );
         // Urgent dot shown when a blocked agent is visible.
         expect(
           find.descendant(
@@ -1860,7 +1884,7 @@ void main() {
           findsOneWidget,
         );
 
-        // Semantics reflects selected state.
+        // Semantics reflects selected state across all three segments.
         final nodesSem = tester.widget<Semantics>(
           find
               .ancestor(of: nodesSeg, matching: find.byType(Semantics))
@@ -1871,10 +1895,25 @@ void main() {
               .ancestor(of: agentsSeg, matching: find.byType(Semantics))
               .first,
         );
+        final webSem = tester.widget<Semantics>(
+          find.ancestor(of: webSeg, matching: find.byType(Semantics)).first,
+        );
         expect(nodesSem.properties.button, isTrue);
         expect(nodesSem.properties.selected, isTrue);
         expect(agentsSem.properties.button, isTrue);
         expect(agentsSem.properties.selected, isFalse);
+        expect(webSem.properties.button, isTrue);
+        expect(webSem.properties.selected, isFalse);
+        expect(find.text('Web Hub Body'), findsNothing);
+
+        // Switching to Web renders webSectionBuilder and updates semantics.
+        await tester.tap(webSeg);
+        await tester.pumpAndSettle();
+        expect(find.text('Web Hub Body'), findsOneWidget);
+        final webSemAfter = tester.widget<Semantics>(
+          find.ancestor(of: webSeg, matching: find.byType(Semantics)).first,
+        );
+        expect(webSemAfter.properties.selected, isTrue);
 
         // Non-urgent agents (working/done/idle) do NOT show the urgent dot.
         controller.applyWatchedRoom(
@@ -1959,12 +1998,72 @@ void main() {
         expect(reported, [RoomSection.nodes]);
         expect(find.text('laptop'), findsOneWidget);
 
+        await tester.tap(find.byKey(const ValueKey('room-section-web')));
+        await tester.pumpAndSettle();
+        expect(reported, [RoomSection.nodes, RoomSection.web]);
+
         setHostState(() => currentSection = RoomSection.agents);
         await tester.pumpAndSettle();
         expect(
           find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
           findsOneWidget,
         );
+      },
+    );
+
+    testWidgets(
+      'switching away from Web section unfocuses inline input in both uncontrolled and controlled modes',
+      (tester) async {
+        final controller = await readyController(const [
+          RoomNode(name: 'laptop', status: NodeStatus.online),
+        ]);
+        final focusNode = FocusNode();
+        addTearDown(focusNode.dispose);
+
+        Widget webInput(BuildContext context) => TextField(
+          key: const ValueKey('test-web-input'),
+          focusNode: focusNode,
+        );
+
+        // 1. Uncontrolled mode: tap Web, focus input, tap Nodes -> unfocuses.
+        await tester.pumpWidget(
+          wrap(controller, webSectionBuilder: webInput),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('room-section-web')));
+        await tester.pumpAndSettle();
+        focusNode.requestFocus();
+        await tester.pump();
+        expect(focusNode.hasFocus, isTrue);
+
+        await tester.tap(find.byKey(const ValueKey('room-section-nodes')));
+        await tester.pumpAndSettle();
+        expect(focusNode.hasFocus, isFalse);
+
+        // 2. Controlled mode: programmatic section change away from Web -> unfocuses.
+        var section = RoomSection.web;
+        late StateSetter setHostState;
+        await tester.pumpWidget(
+          StatefulBuilder(
+            builder: (context, setState) {
+              setHostState = setState;
+              return wrap(
+                controller,
+                section: section,
+                onSectionChanged: (next) => setState(() => section = next),
+                webSectionBuilder: webInput,
+              );
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
+        focusNode.requestFocus();
+        await tester.pump();
+        expect(focusNode.hasFocus, isTrue);
+
+        setHostState(() => section = RoomSection.agents);
+        await tester.pumpAndSettle();
+        expect(focusNode.hasFocus, isFalse);
       },
     );
 
@@ -1995,13 +2094,14 @@ void main() {
               size: Size(320, 640),
               textScaler: TextScaler.linear(3.0),
             ),
-            child: wrap(controller),
+            child: wrap(controller, activeWebTabCount: 12),
           ),
         );
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
         expect(find.byKey(const ValueKey('room-section-tabs')), findsOneWidget);
+        expect(find.byKey(const ValueKey('room-section-web')), findsOneWidget);
         expect(
           find.byKey(const ValueKey('room-section-agents-urgent-dot')),
           findsOneWidget,
