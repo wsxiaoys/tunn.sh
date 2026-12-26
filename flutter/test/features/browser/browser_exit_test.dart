@@ -117,21 +117,21 @@ void main() {
       workspace.proxyState.addListener(() => notifications += 1);
 
       expect(workspace.vpnModeEnabled, isFalse);
-      expect(workspace.vpnProfileInstalled, isFalse);
-      expect(workspace.vpnPermissionDenied, isFalse);
+      expect(workspace.proxyState.vpnProfileInstalled, isFalse);
+      expect(workspace.proxyState.vpnPermissionDenied, isFalse);
 
-      workspace.setVpnPermissionDenied(true);
-      expect(workspace.vpnPermissionDenied, isTrue);
+      workspace.proxyState.setVpnPermissionDenied(true);
+      expect(workspace.proxyState.vpnPermissionDenied, isTrue);
       expect(notifications, 1);
 
       // Idempotent call does not notify.
-      workspace.setVpnPermissionDenied(true);
+      workspace.proxyState.setVpnPermissionDenied(true);
       expect(notifications, 1);
 
       // Marking profile installed clears permissionDenied.
-      workspace.markVpnProfileInstalled();
-      expect(workspace.vpnProfileInstalled, isTrue);
-      expect(workspace.vpnPermissionDenied, isFalse);
+      workspace.proxyState.markVpnProfileInstalled();
+      expect(workspace.proxyState.vpnProfileInstalled, isTrue);
+      expect(workspace.proxyState.vpnPermissionDenied, isFalse);
       expect(notifications, 2);
 
       // Enabling VPN mode updates state and notifies.

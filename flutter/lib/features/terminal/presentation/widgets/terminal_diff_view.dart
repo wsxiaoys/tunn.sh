@@ -6,10 +6,10 @@ import 'package:tunn_app/core/presentation/code/code_syntax_highlighter.dart';
 import 'package:tunn_app/core/presentation/code/diff_highlight.dart';
 import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer_parts.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_widgets.dart';
 
 /// Snapshot of a [TerminalDiffView]'s reading position, loaded diff text, and
 /// queued inline comments, captured when minimizing the diff viewer to an

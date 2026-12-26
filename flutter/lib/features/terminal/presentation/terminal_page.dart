@@ -18,12 +18,13 @@ import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
 import 'package:tunn_app/features/terminal/domain/blocked_agent_target.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_compose_draft_binder.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page_deps.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_prompt_delivery.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_handler.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
@@ -33,7 +34,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_p
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_float_route.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_floating_dock.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_widgets.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_recovery_sheet.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';

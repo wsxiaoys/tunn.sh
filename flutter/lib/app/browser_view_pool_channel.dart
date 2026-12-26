@@ -4,15 +4,15 @@ import 'package:tunn_app/core/platform/browser_bridge.g.dart';
 /// App-layer wrapper around the default (unsuffixed) Pigeon pool channels
 /// ([TunnBrowserViewPoolHostApi] and [TunnBrowserViewPoolFlutterApi]).
 ///
-/// Addresses parked native Dev Preview views by their stable `tabId`, across
+/// Addresses parked native browser views by their stable `tabId`, across
 /// every platform view.
-class DevPreviewViewPoolChannel {
-  DevPreviewViewPoolChannel({
+class BrowserViewPoolChannel {
+  BrowserViewPoolChannel({
     BinaryMessenger? binaryMessenger,
     this._onViewDead,
   }) : _binaryMessenger = binaryMessenger,
        _hostApi = TunnBrowserViewPoolHostApi(binaryMessenger: binaryMessenger) {
-    _flutterApiHandler = _DevPreviewViewPoolFlutterApiHandler(this);
+    _flutterApiHandler = _BrowserViewPoolFlutterApiHandler(this);
     TunnBrowserViewPoolFlutterApi.setUp(
       _flutterApiHandler,
       binaryMessenger: _binaryMessenger,
@@ -22,7 +22,7 @@ class DevPreviewViewPoolChannel {
   final BinaryMessenger? _binaryMessenger;
   final TunnBrowserViewPoolHostApi _hostApi;
   final void Function(String tabId)? _onViewDead;
-  late final _DevPreviewViewPoolFlutterApiHandler _flutterApiHandler;
+  late final _BrowserViewPoolFlutterApiHandler _flutterApiHandler;
   bool _disposed = false;
 
   /// Asks the native pool to destroy the parked view for [tabId].
@@ -71,11 +71,11 @@ class DevPreviewViewPoolChannel {
   }
 }
 
-class _DevPreviewViewPoolFlutterApiHandler
+class _BrowserViewPoolFlutterApiHandler
     implements TunnBrowserViewPoolFlutterApi {
-  _DevPreviewViewPoolFlutterApiHandler(this._channel);
+  _BrowserViewPoolFlutterApiHandler(this._channel);
 
-  final DevPreviewViewPoolChannel _channel;
+  final BrowserViewPoolChannel _channel;
 
   @override
   void onViewDead(String tabId) => _channel._handleViewDead(tabId);

@@ -166,7 +166,8 @@ extension _AppShellRoutes on _AppShellState {
           backTooltipListenable: _terminalBackTooltip,
           onOpenBrowserUrl: _openTerminalUrl,
           onRestoreFloatedBrowser: _restoreFloatedBrowserItem,
-          onRegisterCommentSender: (sender) => _terminalCommentSender = sender,
+          onRegisterCommentSender: (sender) =>
+              _floatingBrowserCoordinator.commentSender = sender,
           blockedTargets: _blockedTargets,
           onSelectBlockedTarget: _onSelectBlockedTarget,
           screenshotEvents:
@@ -189,86 +190,10 @@ extension _AppShellRoutes on _AppShellState {
   /// Opens [url] in the unified room Browser from a tap on a terminal-printed
   /// link. Loopback links pass `initialCommentMode: true` and register their
   /// origin so `Rewrite Host to localhost` defaults to ON (for `http://`).
-  /// If a floated browser window on the active node already matches the target
-  /// URL or same `scheme://host:port` origin, reuses and restores that tab
-  /// instead of spawning a duplicate.
   void _openTerminalUrl(String url, {bool initialCommentMode = false}) {
     unawaited(
       _openTerminalBrowserUrl(url, initialCommentMode: initialCommentMode),
     );
-  }
-
-  static bool _sameBrowserOrigin(String a, String b) {
-    final ua = Uri.tryParse(a);
-    final ub = Uri.tryParse(b);
-    if (ua == null || ub == null || ua.host.isEmpty || ub.host.isEmpty) {
-      return false;
-    }
-    return ua.scheme.toLowerCase() == ub.scheme.toLowerCase() &&
-        ua.host.toLowerCase() == ub.host.toLowerCase() &&
-        ua.port == ub.port;
-  }
-
-  static bool _inlineCommentsEqual(
-    List<TerminalInlineComment> a,
-    List<TerminalInlineComment> b,
-  ) {
-    if (a.length != b.length) {
-      return false;
-    }
-    for (var i = 0; i < a.length; i++) {
-      if (a[i].id != b[i].id ||
-          a[i].kind != b[i].kind ||
-          a[i].targetLabel != b[i].targetLabel ||
-          a[i].anchor != b[i].anchor ||
-          a[i].comment != b[i].comment ||
-          !listEquals(a[i].screenshotBytes, b[i].screenshotBytes)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  static bool _sameBrowserTargetUrl(String a, String b) {
-    final ua = Uri.tryParse(a);
-    final ub = Uri.tryParse(b);
-    if (ua == null || ub == null) {
-      return a.trim() == b.trim();
-    }
-    final pathA = ua.path.isEmpty ? '/' : ua.path;
-    final pathB = ub.path.isEmpty ? '/' : ub.path;
-    return _sameBrowserOrigin(a, b) &&
-        pathA == pathB &&
-        ua.query == ub.query &&
-        ua.fragment == ub.fragment;
-  }
-
-  TerminalFloatingItem? _findMatchingFloatedBrowserItem(
-    String nodeId,
-    String resolvedUrl,
-  ) {
-    final items = widget.workspaceController.floatingWindows.itemsForNode(
-      nodeId,
-    );
-    TerminalFloatingItem? originMatch;
-    for (final item in items) {
-      if (!item.isBrowser) continue;
-      final tabId = item.browserTabId;
-      final liveTab = (tabId != null && tabId.isNotEmpty)
-          ? _browserWorkspace.floatingTabById(tabId)
-          : null;
-      final candidateUrl = (liveTab != null && liveTab.url.isNotEmpty)
-          ? liveTab.url
-          : (item.previewUrl ?? item.path);
-      if (candidateUrl.isEmpty) continue;
-      if (_sameBrowserTargetUrl(candidateUrl, resolvedUrl)) {
-        return item;
-      }
-      if (originMatch == null && _sameBrowserOrigin(candidateUrl, resolvedUrl)) {
-        originMatch = item;
-      }
-    }
-    return originMatch;
   }
 
   Future<void> _openTerminalBrowserUrl(
@@ -276,150 +201,31 @@ extension _AppShellRoutes on _AppShellState {
     bool initialCommentMode = false,
   }) async {
     if (_browserPageOpen) return;
-    final workspace = _browserWorkspace;
-    final resolvedUrl = normalizeBrowserUrl(
+    final launch = _floatingBrowserCoordinator.prepareOpenTerminalUrl(
       url,
-      knownNodes: workspace.libraryState.knownNodeNames,
+      initialCommentMode: initialCommentMode,
     );
-    if (resolvedUrl.isEmpty) return;
-    if (initialCommentMode) {
-      workspace.registerDevPreviewOrigin(resolvedUrl);
-    }
-    final nodeId = widget.workspaceController.activeSession?.host.id;
-    if (nodeId == null) {
-      workspace.newTab(url: resolvedUrl);
-      await _openBrowser();
-      return;
-    }
-    final matched = _findMatchingFloatedBrowserItem(nodeId, resolvedUrl);
-    if (matched != null) {
-      final matchedTabId = matched.browserTabId;
-      BrowserTab? targetTab = (matchedTabId != null && matchedTabId.isNotEmpty)
-          ? workspace.floatingTabById(matchedTabId)
-          : null;
-      if (targetTab != null) {
-        workspace.switchFloatingTab(nodeId, targetTab.id);
-        if (targetTab.comments.isEmpty && matched.comments.isNotEmpty) {
-          targetTab.setComments(matched.comments);
-        }
-        if (!_sameBrowserTargetUrl(targetTab.url, resolvedUrl)) {
-          unawaited(targetTab.navigate(resolvedUrl));
-        }
-      } else {
-        targetTab = workspace.openFloatingTab(
-          nodeId: nodeId,
-          url: resolvedUrl,
-          commentModeEnabled: matched.commentModeEnabled,
-          initialComments: matched.comments,
-        );
-      }
-      await _openBrowser(
-        floatNodeId: nodeId,
-        restoringItem: matched,
-        initialTab: targetTab,
-        expandFromFloat: true,
-      );
-      await _cleanupUnfloatedBrowserTabs(workspace, nodeId);
-      return;
-    }
-    final openedTab = workspace.openFloatingTab(
-      nodeId: nodeId,
-      url: resolvedUrl,
-      commentModeEnabled: initialCommentMode,
-    );
+    if (launch == null) return;
     await _openBrowser(
-      floatNodeId: nodeId,
-      initialTab: openedTab,
+      floatNodeId: launch.floatNodeId,
+      expandFromFloat: launch.expandFromFloat,
     );
-    await _cleanupUnfloatedBrowserTabs(workspace, nodeId);
+    if (launch.floatNodeId != null) {
+      await _floatingBrowserCoordinator.cleanupUnfloatedTabs(
+        launch.floatNodeId!,
+      );
+    }
   }
 
   Future<void> _restoreFloatedBrowserItem(TerminalFloatingItem item) async {
     if (_browserPageOpen || !mounted) return;
-    final workspace = _browserWorkspace;
-    final tabId = item.browserTabId;
-    BrowserTab? targetTab = (tabId != null && tabId.isNotEmpty)
-        ? workspace.floatingTabById(tabId)
-        : null;
-    if (targetTab != null) {
-      if (targetTab.comments.isEmpty && item.comments.isNotEmpty) {
-        targetTab.setComments(item.comments);
-      }
-      workspace.switchFloatingTab(item.nodeId, targetTab.id);
-    } else if (item.previewUrl != null && item.previewUrl!.isNotEmpty) {
-      targetTab = workspace.openFloatingTab(
-        nodeId: item.nodeId,
-        url: item.previewUrl!,
-        commentModeEnabled: item.commentModeEnabled,
-        initialComments: item.comments,
-      );
-    } else {
-      return;
-    }
+    final launch = _floatingBrowserCoordinator.prepareRestoreFloatedItem(item);
+    if (launch == null || launch.floatNodeId == null) return;
     await _openBrowser(
-      floatNodeId: item.nodeId,
-      restoringItem: item,
-      initialTab: targetTab,
-      expandFromFloat: true,
+      floatNodeId: launch.floatNodeId,
+      expandFromFloat: launch.expandFromFloat,
     );
-    await _cleanupUnfloatedBrowserTabs(workspace, item.nodeId);
-  }
-
-  Future<void> _cleanupUnfloatedBrowserTabs(
-    BrowserWorkspaceController workspace,
-    String nodeId,
-  ) async {
-    if (workspace.isDisposed) return;
-    final keepTabIds = widget.workspaceController.floatingWindows
-        .floatedBrowserTabIds();
-    await workspace.closeUnfloatedTabsForNode(nodeId, keepTabIds: keepTabIds);
-  }
-
-  TerminalSessionController? _terminalSessionForNode(String nodeId) {
-    final active = widget.workspaceController.activeSession;
-    if (active != null && active.host.id == nodeId) {
-      return active;
-    }
-    for (final session in widget.workspaceController.sessions) {
-      if (session.host.id == nodeId) {
-        return session;
-      }
-    }
-    return active;
-  }
-
-  String _browserScreenshotFileName() {
-    final now = widget.deps.clock();
-    String two(int value) => value.toString().padLeft(2, '0');
-    final stamp =
-        '${now.year}${two(now.month)}${two(now.day)}-'
-        '${two(now.hour)}${two(now.minute)}${two(now.second)}';
-    return 'screenshot-$stamp.png';
-  }
-
-  void _deliverBrowserCommentsToTerminal(
-    TerminalSessionController session,
-    String prompt,
-    int commentCount,
-  ) {
-    final sender = _terminalCommentSender;
-    if (sender != null && sender(session, prompt, commentCount)) {
-      return;
-    }
-    session.sendText(prompt);
-    Timer(const Duration(milliseconds: 120), () {
-      if (!mounted || !session.isConnected) {
-        return;
-      }
-      session.sendKey(VtKey.enter);
-      session.notifyBlockedReplySent();
-    });
-    if (mounted) {
-      showTunnToast(
-        context,
-        'Sent $commentCount comment${commentCount == 1 ? '' : 's'} to agent',
-      );
-    }
+    await _floatingBrowserCoordinator.cleanupUnfloatedTabs(launch.floatNodeId!);
   }
 
   /// Opens the in-app demo: the ordinary terminal screen running the bundled,
@@ -455,11 +261,9 @@ extension _AppShellRoutes on _AppShellState {
   ///
   /// When [floatNodeId] is provided (opened from a terminal session), the
   /// route supports minimizing the active tab into [floatNodeId]'s
-  /// [TerminalFloatingController] ("浮窗回终端").
+  /// [TerminalFloatingController].
   Future<void> _openBrowser({
     String? floatNodeId,
-    TerminalFloatingItem? restoringItem,
-    BrowserTab? initialTab,
     bool expandFromFloat = false,
   }) async {
     if (_browserPageOpen) return;
@@ -470,80 +274,23 @@ extension _AppShellRoutes on _AppShellState {
     final BrowserWorkspaceController? scopedWorkspace = floatNodeId == null
         ? null
         : _browserWorkspace.scopedForFloatingNode(floatNodeId);
-
     final pageWorkspace = scopedWorkspace ?? _browserWorkspace;
 
     var floating = false;
-    var poppedAsFloat = false;
     late final Route<void> route;
 
     Future<void> handleFloatToTerminal() async {
       if (floatNodeId == null || floating || !mounted || !route.isCurrent) {
         return;
       }
-      final activeTab = pageWorkspace.activeTab;
-      if (activeTab == null || activeTab.url.isEmpty) {
-        return;
-      }
       floating = true;
       try {
-        Uint8List? snapshot;
-        try {
-          snapshot = await activeTab.takeSnapshot();
-        } catch (_) {
-          snapshot = null;
-        }
-        if (!mounted || !route.isCurrent || _browserWorkspace.isDisposed) {
-          return;
-        }
-        final latestTab = pageWorkspace.activeTab ?? activeTab;
-        final tabUrl = latestTab.url;
-        if (tabUrl.isEmpty) {
-          return;
-        }
-        final displayUrl = formatBrowserDisplayUrl(tabUrl);
-        final title = latestTab.title.trim().isNotEmpty
-            ? latestTab.title.trim()
-            : (browserHostOf(tabUrl) ?? displayUrl);
-        final nextId = TerminalFloatingItem.idForBrowser(latestTab.id);
-        final existing =
-            widget.workspaceController.floatingWindows.findItem(
-              floatNodeId,
-              nextId,
-            ) ??
-            (restoringItem != null && latestTab.id == initialTab?.id
-                ? widget.workspaceController.floatingWindows.findItem(
-                      floatNodeId,
-                      restoringItem.id,
-                    ) ??
-                    restoringItem
-                : null);
-        if (restoringItem != null &&
-            restoringItem.id != nextId &&
-            latestTab.id == initialTab?.id) {
-          widget.workspaceController.floatingWindows.removeItem(
-            floatNodeId,
-            restoringItem.id,
-            notifyEviction: false,
-          );
-        }
-        final floatingItem = TerminalFloatingItem(
-          id: nextId,
+        final floated = await _floatingBrowserCoordinator.floatActiveTab(
           nodeId: floatNodeId,
-          path: tabUrl,
-          previewUrl: tabUrl,
-          browserTabId: latestTab.id,
-          title: title,
-          subtitle: displayUrl,
-          kind: TerminalFloatingItemKind.browser,
-          commentModeEnabled: latestTab.commentModeEnabled,
-          cachedImageBytes: snapshot ?? existing?.cachedImageBytes,
-          comments: latestTab.comments,
-          floatedAt: DateTime.now(),
+          pageWorkspace: pageWorkspace,
+          canStillFloat: () => mounted && route.isCurrent,
         );
-        widget.workspaceController.floatingWindows.floatItem(floatingItem);
-        poppedAsFloat = true;
-        if (route.isCurrent && mounted) {
+        if (floated && route.isCurrent && mounted) {
           if (route is TerminalFloatablePageRoute<void>) {
             route.markPopAsFloat();
           }
@@ -551,89 +298,6 @@ extension _AppShellRoutes on _AppShellState {
         }
       } finally {
         floating = false;
-      }
-    }
-
-    Future<bool> handleSendComments(
-      BrowserTab tab,
-      List<TerminalInlineComment> comments, {
-      String? summary,
-    }) async {
-      if (floatNodeId == null || _sendingBrowserComments || comments.isEmpty) {
-        return false;
-      }
-      final session = _terminalSessionForNode(floatNodeId);
-      if (session == null) {
-        return false;
-      }
-      _sendingBrowserComments = true;
-      try {
-        final screenshotComments = comments
-            .where(
-              (item) =>
-                  item.screenshotBytes != null &&
-                  item.screenshotBytes!.isNotEmpty,
-            )
-            .toList();
-        final uploadedPaths = <String, String>{};
-        if (screenshotComments.isNotEmpty) {
-          final uploadFiles = <SftpUploadFile>[
-            for (final item in screenshotComments)
-              SftpUploadFile(
-                source: () => Stream<List<int>>.value(item.screenshotBytes!),
-                name: _browserScreenshotFileName(),
-                size: item.screenshotBytes!.length,
-              ),
-          ];
-          final uploader = TerminalUploadController(
-            host: session.host,
-            repository: widget.sftpRepository,
-            openSftp: session.openSftp,
-          );
-          try {
-            uploader.prepare(uploadFiles);
-            await uploader.uploadAll();
-            for (var i = 0; i < screenshotComments.length; i++) {
-              final uploaded = uploader.items[i];
-              final remotePath = uploaded.remotePath;
-              if (uploaded.done &&
-                  remotePath != null &&
-                  remotePath.isNotEmpty) {
-                uploadedPaths[screenshotComments[i].id] = remotePath;
-              }
-            }
-            if (uploader.phase == TerminalUploadPhase.failed ||
-                uploadedPaths.length != screenshotComments.length) {
-              if (mounted) {
-                showTunnToast(
-                  context,
-                  uploader.error ?? 'Failed to upload annotated screenshot',
-                );
-              }
-              return false;
-            }
-          } finally {
-            uploader.dispose();
-          }
-        }
-        if (!mounted) {
-          return false;
-        }
-        final prompt = formatWebPageCommentsPrompt(
-          url: tab.url,
-          comments: comments,
-          uploadedScreenshotPaths: uploadedPaths,
-          summary: summary,
-        );
-        tab.setComments(const <TerminalInlineComment>[]);
-        await handleFloatToTerminal();
-        if (!mounted) {
-          return false;
-        }
-        _deliverBrowserCommentsToTerminal(session, prompt, comments.length);
-        return true;
-      } finally {
-        _sendingBrowserComments = false;
       }
     }
 
@@ -665,7 +329,16 @@ extension _AppShellRoutes on _AppShellState {
       onFloatToTerminal: floatNodeId == null
           ? null
           : () => unawaited(handleFloatToTerminal()),
-      onSendComments: floatNodeId == null ? null : handleSendComments,
+      onSendComments: floatNodeId == null
+          ? null
+          : (tab, comments, {summary}) =>
+                _floatingBrowserCoordinator.sendComments(
+                  nodeId: floatNodeId,
+                  tab: tab,
+                  comments: comments,
+                  summary: summary,
+                  floatToTerminal: handleFloatToTerminal,
+                ),
     );
 
     route = floatNodeId != null
@@ -692,100 +365,6 @@ extension _AppShellRoutes on _AppShellState {
       _browserPageOpen = false;
       if (_activeFloatingBrowserNodeId == floatNodeId) {
         _activeFloatingBrowserNodeId = null;
-      }
-    }
-
-    if (mounted && !_browserWorkspace.isDisposed && floatNodeId != null) {
-      if (restoringItem != null && !poppedAsFloat) {
-        final trackedTabId = initialTab?.id ?? restoringItem.browserTabId;
-        final liveTab = (trackedTabId != null && trackedTabId.isNotEmpty)
-            ? _browserWorkspace.floatingTabById(trackedTabId)
-            : null;
-        if (liveTab != null && restoringItem.browserTabId != liveTab.id) {
-          final tabUrl = liveTab.url;
-          if (tabUrl.isNotEmpty) {
-            final displayUrl = formatBrowserDisplayUrl(tabUrl);
-            final title = liveTab.title.trim().isNotEmpty
-                ? liveTab.title.trim()
-                : (browserHostOf(tabUrl) ?? displayUrl);
-            final nextId = TerminalFloatingItem.idForBrowser(liveTab.id);
-            final existing = widget.workspaceController.floatingWindows
-                .findItem(floatNodeId, restoringItem.id);
-            final base = existing ?? restoringItem;
-            final updated = base.copyWith(
-              id: nextId,
-              path: tabUrl,
-              previewUrl: tabUrl,
-              browserTabId: liveTab.id,
-              title: title,
-              subtitle: displayUrl,
-              commentModeEnabled: liveTab.commentModeEnabled,
-              comments: liveTab.comments,
-            );
-            if (!widget.workspaceController.floatingWindows.updateItemInPlace(
-              floatNodeId,
-              restoringItem.id,
-              updated,
-              notifyEviction: false,
-            )) {
-              widget.workspaceController.floatingWindows.floatItem(updated);
-            }
-          }
-        } else if (liveTab == null) {
-          widget.workspaceController.floatingWindows.removeItem(
-            floatNodeId,
-            restoringItem.id,
-            notifyEviction: false,
-          );
-        }
-      }
-      // Sync every live floated browser card on this node in-place (preserving
-      // dock order and tuck state) and prune any card whose tab was closed
-      // while BrowserPage was open.
-      final currentFloats = widget.workspaceController.floatingWindows
-          .itemsForNode(floatNodeId);
-      for (final item in currentFloats) {
-        if (!item.isBrowser) continue;
-        final tabId = item.browserTabId;
-        final liveTab = (tabId != null && tabId.isNotEmpty)
-            ? _browserWorkspace.floatingTabById(tabId)
-            : null;
-        if (liveTab == null) {
-          widget.workspaceController.floatingWindows.removeItem(
-            floatNodeId,
-            item.id,
-            notifyEviction: false,
-          );
-          continue;
-        }
-        final tabUrl = liveTab.url;
-        if (tabUrl.isEmpty) continue;
-        final displayUrl = formatBrowserDisplayUrl(tabUrl);
-        final title = liveTab.title.trim().isNotEmpty
-            ? liveTab.title.trim()
-            : (browserHostOf(tabUrl) ?? displayUrl);
-        final needsUpdate =
-            item.path != tabUrl ||
-            item.previewUrl != tabUrl ||
-            item.title != title ||
-            item.subtitle != displayUrl ||
-            item.commentModeEnabled != liveTab.commentModeEnabled ||
-            !_inlineCommentsEqual(item.comments, liveTab.comments);
-        if (needsUpdate) {
-          widget.workspaceController.floatingWindows.updateItemInPlace(
-            floatNodeId,
-            item.id,
-            item.copyWith(
-              path: tabUrl,
-              previewUrl: tabUrl,
-              title: title,
-              subtitle: displayUrl,
-              commentModeEnabled: liveTab.commentModeEnabled,
-              comments: liveTab.comments,
-            ),
-            notifyEviction: false,
-          );
-        }
       }
     }
 

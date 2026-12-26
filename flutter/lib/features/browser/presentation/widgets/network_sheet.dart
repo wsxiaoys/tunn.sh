@@ -63,11 +63,11 @@ class NetworkSheetStateData {
     exitRoute: workspace.exitRoute,
     vpnModeEnabled: workspace.vpnModeEnabled,
     vpnStatus: workspace.vpnStatus,
-    vpnProfileInstalled: workspace.vpnProfileInstalled,
-    vpnPermissionDenied: workspace.vpnPermissionDenied,
-    vpnBusy: workspace.vpnBusy,
-    vpnError: workspace.vpnLastError,
-    rewriteHostOrigins: workspace.rewriteHostOrigins,
+    vpnProfileInstalled: workspace.proxyState.vpnProfileInstalled,
+    vpnPermissionDenied: workspace.proxyState.vpnPermissionDenied,
+    vpnBusy: workspace.proxyState.vpnBusy,
+    vpnError: workspace.proxyState.vpnLastError,
+    rewriteHostOrigins: workspace.tabState.rewriteHostOrigins,
   );
 
   final List<RoomNode> nodes;

@@ -180,7 +180,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView, PooledBrowse
   private let viewId: Int64
   private let flutterApi: TunnBrowserFlutterApi
 
-  /// Stable tab id for a pooled Dev Preview view (`creationParams["tabId"]`),
+  /// Stable tab id for a pooled browser view (`creationParams["tabId"]`),
   /// or `nil` for plain browser tabs that are torn down on `deinit`.
   private let tabId: String?
 

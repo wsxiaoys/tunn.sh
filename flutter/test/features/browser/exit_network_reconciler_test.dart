@@ -656,14 +656,14 @@ void main() {
       final err1 = await workspace.toggleVpnMode(true);
       expect(err1, 'System VPN is not available on this device.');
       expect(workspace.vpnModeEnabled, isFalse);
-      expect(workspace.vpnLastError, err1);
+      expect(workspace.proxyState.vpnLastError, err1);
       expect(vpn.installCalls, 1);
 
       vpn.installError = const AppFailure('install failed', 'entitlement missing');
       final err2 = await workspace.toggleVpnMode(true);
       expect(err2, 'entitlement missing');
       expect(workspace.vpnModeEnabled, isFalse);
-      expect(workspace.vpnLastError, 'entitlement missing');
+      expect(workspace.proxyState.vpnLastError, 'entitlement missing');
       expect(vpn.installCalls, 2);
     });
 
@@ -695,7 +695,7 @@ void main() {
       expect(err, 'Room credentials unavailable.');
       expect(workspace.vpnModeEnabled, isFalse);
       expect(workspace.vpnStatus, SystemVpnStatus.disconnected);
-      expect(workspace.vpnLastError, 'Room credentials unavailable.');
+      expect(workspace.proxyState.vpnLastError, 'Room credentials unavailable.');
       expect(await storage.loadVpnModeEnabled(), isFalse);
       expect(vpn.startCalls, isEmpty);
       expect(driverFactory.last.proxyUpdates.last.$1, testSocksEndpoint.host);
@@ -820,7 +820,7 @@ void main() {
       expect(vpn.startCalls, hasLength(1));
       expect(workspace.vpnModeEnabled, isFalse);
       expect(workspace.vpnStatus, SystemVpnStatus.disconnected);
-      expect(workspace.vpnLastError, 'tunnel crashed on launch');
+      expect(workspace.proxyState.vpnLastError, 'tunnel crashed on launch');
       expect(await storage.loadVpnModeEnabled(), isFalse);
       expect(driverFactory.last.proxyUpdates.last.$1, testSocksEndpoint.host);
     });
@@ -1131,7 +1131,7 @@ void main() {
       expect(vpn.startCalls, hasLength(1));
       expect(workspace.vpnModeEnabled, isFalse);
       expect(workspace.isSystemVpnActive, isFalse);
-      expect(workspace.vpnLastError, 'VPN preempted');
+      expect(workspace.proxyState.vpnLastError, 'VPN preempted');
       expect(await storage.loadVpnModeEnabled(), isFalse);
       expect(driverFactory.last.proxyUpdates.last.$1, testSocksEndpoint.host);
     });

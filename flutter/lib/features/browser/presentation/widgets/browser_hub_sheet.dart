@@ -165,8 +165,8 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
     final muted = scheme.onSurfaceVariant;
     final tabs = widget.workspace.tabs;
     final activeTabId = widget.workspace.activeTab?.id;
-    final bookmarks = widget.workspace.bookmarks;
-    final recents = widget.workspace.recentUrls;
+    final bookmarks = widget.workspace.libraryState.bookmarks;
+    final recents = widget.workspace.libraryState.recentUrls;
 
     Widget mutedAction({
       required String label,
@@ -280,7 +280,7 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
                           ),
                         ),
                         onRemove: () => unawaited(
-                          widget.workspace.removeBookmark(bookmark.url),
+                          widget.workspace.libraryState.removeBookmark(bookmark.url),
                         ),
                       ),
                   ],
@@ -291,7 +291,7 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
                   action: mutedAction(
                     key: const ValueKey('browser-hub-sheet-clear-recents'),
                     label: 'Clear',
-                    onPressed: () => unawaited(widget.workspace.clearRecents()),
+                    onPressed: () => unawaited(widget.workspace.libraryState.clearRecents()),
                   ),
                   rows: [
                     for (final url in recents)
@@ -300,7 +300,7 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
                         titleOverride: _compactTunnDisplay(url),
                         onTap: () => _openRecent(url),
                         onRemove: () =>
-                            unawaited(widget.workspace.removeRecent(url)),
+                            unawaited(widget.workspace.libraryState.removeRecent(url)),
                       ),
                   ],
                 ),

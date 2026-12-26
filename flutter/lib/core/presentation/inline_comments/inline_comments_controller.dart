@@ -1,7 +1,9 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
+
 import 'package:flutter/widgets.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
 
 /// Result returned by [TerminalInlineCommentsController.commitDraft].
 @immutable
@@ -34,7 +36,7 @@ class TerminalInlineCommentCommitResult {
 }
 
 /// Shared inline-comment queue, draft, tray, and async-send state machine used
-/// across File Viewer, Diff Viewer, Dev Preview, and Terminal output comments.
+/// across File Viewer, Diff Viewer, Browser, and Terminal output comments.
 class TerminalInlineCommentsController extends ChangeNotifier {
   TerminalInlineCommentsController({
     List<TerminalInlineComment> initialComments =
@@ -60,7 +62,7 @@ class TerminalInlineCommentsController extends ChangeNotifier {
   }
 
   /// Default scope key for single-scope callers (File Viewer, Diff Viewer,
-  /// Dev Preview).
+  /// Browser).
   static const String defaultScope = '';
 
   final Map<String, List<TerminalInlineComment>> _commentsByScope =
@@ -409,6 +411,45 @@ class TerminalInlineCommentsController extends ChangeNotifier {
       }
     }
     return sent;
+  }
+
+  /// Non-destructively synchronizes [scopeKey]'s comment queue to [comments]
+  /// without disturbing any open draft, tray state, in-flight send, other
+  /// scopes, or text controllers.
+  void hydrateScope(
+    String scopeKey,
+    List<TerminalInlineComment> comments, {
+    bool notify = false,
+  }) {
+    final existing =
+        _commentsByScope[scopeKey] ?? const <TerminalInlineComment>[];
+    if (listEquals(existing, comments)) {
+      return;
+    }
+    if (comments.isEmpty) {
+      _commentsByScope.remove(scopeKey);
+    } else {
+      _commentsByScope[scopeKey] = List<TerminalInlineComment>.of(comments);
+      final minNext = nextTerminalInlineCommentSeq(_allCommentIds());
+      if (minNext > _nextSeq) {
+        _nextSeq = minNext;
+      }
+    }
+    if (notify) {
+      notifyListeners();
+    }
+  }
+
+  /// Drops cached per-scope queues (e.g. when switching workspace instances)
+  /// without mutating text controllers.
+  void clearScopes({bool notify = false}) {
+    if (_commentsByScope.isEmpty) {
+      return;
+    }
+    _commentsByScope.clear();
+    if (notify) {
+      notifyListeners();
+    }
   }
 
   /// Resets the controller state for [scopeKey] (e.g. when a file viewer

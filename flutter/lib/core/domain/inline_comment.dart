@@ -5,7 +5,7 @@ import 'dart:typed_data';
 enum TerminalInlineCommentKind { text, element, screenshot, line, hunk, quote }
 
 /// Pure Dart domain model for an inline comment anchored to a target in
-/// Dev Preview, the File Viewer (Markdown / Code), or the Git Diff Viewer.
+/// the Browser, the File Viewer (Markdown / Code), or the Git Diff Viewer.
 ///
 /// Kept strictly free of Flutter UI imports so `architecture_boundary_test.dart`
 /// enforces a clean domain boundary.
@@ -55,6 +55,42 @@ class TerminalInlineComment {
       screenshotBytes: screenshotBytes ?? this.screenshotBytes,
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TerminalInlineComment &&
+          other.id == id &&
+          other.kind == kind &&
+          other.targetLabel == targetLabel &&
+          other.anchor == anchor &&
+          other.comment == comment &&
+          other.lineNumber == lineNumber &&
+          other.diffLineIndex == diffLineIndex &&
+          other.snippet == snippet &&
+          _bytesEqual(other.screenshotBytes, screenshotBytes);
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    kind,
+    targetLabel,
+    anchor,
+    comment,
+    lineNumber,
+    diffLineIndex,
+    snippet,
+    screenshotBytes == null ? null : Object.hashAll(screenshotBytes!),
+  );
+}
+
+bool _bytesEqual(Uint8List? a, Uint8List? b) {
+  if (identical(a, b)) return true;
+  if (a == null || b == null || a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
 }
 
 /// Pure Dart draft model for opening the inline comment composer, either for a

@@ -758,7 +758,7 @@ class TunnBrowserFlutterApi: TunnBrowserFlutterApiProtocol {
     }
   }
 }
-/// Pool-level channel for the Dev Preview keep-alive pool. Unlike
+/// Pool-level channel for the native browser keep-alive view pool. Unlike
 /// [TunnBrowserHostApi] / [TunnBrowserFlutterApi] — which are PER VIEW (their
 /// channel is suffixed by the platform view id) — this channel is the DEFAULT
 /// (unsuffixed) channel: it addresses parked views by their stable tab id,

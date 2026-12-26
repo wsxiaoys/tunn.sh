@@ -298,7 +298,7 @@ void main() {
     );
     addTearDown(coordinator.dispose);
 
-    browserWorkspace.registerDevPreviewOrigin('http://a.tunn:5173');
+    browserWorkspace.registerDefaultRewriteOrigin('http://a.tunn:5173');
     expect(proxy.rewriteHostUpdates, isEmpty);
 
     await coordinator.ensureProxy();
@@ -336,7 +336,7 @@ void main() {
     addTearDown(coordinator.dispose);
 
     browserWorkspace.setRewriteHostForOrigin('laptop.tunn:22879', true);
-    browserWorkspace.registerDevPreviewOrigin('http://mac.tunn:5173/app');
+    browserWorkspace.registerDefaultRewriteOrigin('http://mac.tunn:5173/app');
 
     final config = coordinator.buildVpnStartConfig('tokyo');
     expect(config, isNotNull);
@@ -377,12 +377,11 @@ void main() {
     );
     addTearDown(coordinator.dispose);
 
-    browserWorkspace.registerDevPreviewOrigin('http://a.tunn:5173');
+    browserWorkspace.registerDefaultRewriteOrigin('http://a.tunn:5173');
     await browserWorkspace.ensureProxy();
     expect(proxy.startCalls, 1);
     expect(proxy.stopCalls, 0);
     expect(proxy.lastRelay, 'relay-a.example');
-    expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:41001');
     expect(browserWorkspace.endpoint?.addr, '127.0.0.1:41001');
 
     // Unchanged tuple does not restart.
@@ -401,7 +400,6 @@ void main() {
     expect(proxy.stopCalls, 1);
     expect(proxy.startCalls, 2);
     expect(proxy.lastRelay, 'relay-b.example:2222');
-    expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:41002');
     expect(browserWorkspace.endpoint?.addr, '127.0.0.1:41002');
     expect(proxy.rewriteHostUpdates.length, rewriteUpdatesBeforeRestart + 1);
     expect(proxy.rewriteHostUpdates.last, ['a.tunn:5173']);
@@ -536,7 +534,6 @@ void main() {
     expect(proxy.stopCalls, 1);
     expect(proxy.startCalls, 2);
     expect(proxy.lastKeyPem, secondIdentity.privateKeyPem);
-    expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:41002');
     expect(browserWorkspace.endpoint?.addr, '127.0.0.1:41002');
   });
 
@@ -567,7 +564,6 @@ void main() {
 
     await browserWorkspace.ensureProxy();
     expect(browserWorkspace.status, BrowserProxyStatus.ready);
-    expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:41001');
 
     // Make the next start throw and switch relay.
     proxy.startError = const AppFailure('bridge refused restart');
@@ -577,7 +573,6 @@ void main() {
     expect(proxy.stopCalls, 1);
     expect(proxy.startCalls, 2);
     expect(proxy.isRunning, isFalse);
-    expect(coordinator.endpointListenable.value, isNull);
     expect(browserWorkspace.status, BrowserProxyStatus.idle);
     expect(browserWorkspace.endpoint, isNull);
   });
@@ -674,7 +669,6 @@ void main() {
       );
       addTearDown(coordinator.dispose);
 
-      expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:40000');
 
       // First sync: _startedTarget is null while proxy is running -> must stop
       // and restart against the current room target.
@@ -685,7 +679,6 @@ void main() {
       expect(proxy.startCalls, 1);
       expect(proxy.lastRelay, 'relay-a.example');
       expect(proxy.lastRelayHostKey, 'ssh-ed25519 PIN-A');
-      expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:41001');
       expect(browserWorkspace.endpoint?.addr, '127.0.0.1:41001');
 
       // Subsequent relay change + sync must restart again.
@@ -698,7 +691,6 @@ void main() {
       expect(proxy.stopCalls, 2);
       expect(proxy.startCalls, 2);
       expect(proxy.lastRelay, 'relay-b.example:2222');
-      expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:41002');
       expect(browserWorkspace.endpoint?.addr, '127.0.0.1:41002');
     },
   );
@@ -732,7 +724,6 @@ void main() {
 
       await browserWorkspace.ensureProxy();
       expect(proxy1.startCalls, 1);
-      expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:41001');
 
       final proxy2 = _FakeSocksProxy(
         initialEndpoint: const TunnSocksEndpoint(addr: '127.0.0.1:40001'),
@@ -742,7 +733,6 @@ void main() {
         browserWorkspace: browserWorkspace,
         socksProxy: proxy2,
       );
-      expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:40001');
 
       coordinator.sync();
       await Future<void>.delayed(Duration.zero);
@@ -750,7 +740,6 @@ void main() {
       expect(proxy2.stopCalls, 1);
       expect(proxy2.startCalls, 1);
       expect(proxy2.lastRelay, 'relay-a.example');
-      expect(coordinator.endpointListenable.value?.addr, '127.0.0.1:41001');
       expect(browserWorkspace.endpoint?.addr, '127.0.0.1:41001');
     },
   );

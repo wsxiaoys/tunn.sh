@@ -30,7 +30,7 @@ internal interface PooledViewOwner {
     fun detachForHandoff()
 }
 
-/** One pooled Dev Preview [WebView], keyed by the tab's stable `tabId`. */
+/** One pooled browser [WebView], keyed by the tab's stable `tabId`. */
 internal class PooledEntry(
     val tabId: String,
     var webView: WebView,
@@ -49,7 +49,7 @@ internal class PooledAcquire(
 )
 
 /**
- * Process-wide keep-alive pool of parked [WebView] instances for Dev Preview
+ * Process-wide keep-alive pool of parked [WebView] instances for browser
  * tabs, keyed by the stable `tabId` forwarded in `creationParams["tabId"]`.
  *
  * The pool enforces no cap and keeps no LRU order of its own: Dart owns the

@@ -625,7 +625,7 @@ void main() {
         await tester.pump();
 
         // Tap directly on the printed URL; with onOpenBrowserUrl omitted (null)
-        // and no devPreviewBridgeFactory, no action sheet opens.
+        // and no onOpenBrowserUrl, no action sheet opens.
         await tapCell(tester, const VtCellOffset(20, 0));
 
         expect(find.text('Open'), findsNothing);

@@ -9,12 +9,12 @@ import 'package:tunn_app/core/presentation/tunn_loading.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_code_view.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer_params.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer_parts.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_widgets.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_video_player.dart';
 
 export 'package:tunn_app/features/terminal/presentation/widgets/terminal_diff_view.dart'

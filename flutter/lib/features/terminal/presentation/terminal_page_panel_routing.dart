@@ -386,31 +386,22 @@ extension _TerminalPagePanelRouting on _TerminalPageState {
     // concatenate onto a single line.
     _flushPendingComposeEnterIfMatching(session, scopeKey);
     _snapTerminalToBottom();
-    // Send the line, then deliver Enter as a SEPARATE write a short moment
-    // later. Some remote TUIs (e.g. Claude Code and other Ink/readline apps)
-    // classify a single terminal read that contains a long line ending in CR
-    // as a *paste* and insert the trailing CR as a literal newline instead of
-    // submitting — so a wrapping compose line silently fails to send.
-    // Delivering Enter in its own read makes it an isolated keypress that
-    // submits regardless of line length.
-    if (bracketedMultiline && (line.contains('\n') || line.contains('\r'))) {
-      session.paste(line);
-    } else {
-      session.sendText(line);
-    }
     _composeEnterSession = session;
     _composeEnterScopeKey = scopeKey;
-    _composeEnterTimer = Timer(const Duration(milliseconds: 120), () {
-      _composeEnterTimer = null;
-      _composeEnterSession = null;
-      _composeEnterScopeKey = null;
-      if (!mounted) return;
-      if (!identical(widget.workspace.activeSession, session)) return;
-      if (TerminalComposeDraftBinder.scopeKeyOf(session) != scopeKey) return;
-      if (!session.isConnected) return;
-      session.sendKey(VtKey.enter);
-      session.notifyBlockedReplySent();
-    });
+    _composeEnterTimer = sendTerminalLineWithDelayedEnter(
+      session,
+      line,
+      bracketedMultiline: bracketedMultiline,
+      onEnterTimerFired: () {
+        _composeEnterTimer = null;
+        _composeEnterSession = null;
+        _composeEnterScopeKey = null;
+      },
+      shouldSubmitEnter: () =>
+          mounted &&
+          identical(widget.workspace.activeSession, session) &&
+          TerminalComposeDraftBinder.scopeKeyOf(session) == scopeKey,
+    );
   }
 
   void _handleComposeInsert(TerminalSessionController session, String text) {

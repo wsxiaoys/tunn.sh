@@ -34,7 +34,7 @@ internal data class RenderReloadDecision(
 
 /**
  * Pure, JVM-testable policies and data transformations for the Android
- * in-app Dev Preview browser.
+ * in-app browser.
  */
 internal object TunnBrowserPolicies {
     const val MAX_CONSECUTIVE_PROXY_AUTH_FAILURES = 2

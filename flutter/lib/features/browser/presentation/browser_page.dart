@@ -23,9 +23,9 @@ import 'package:tunn_app/features/browser/presentation/widgets/browser_toolbar.d
 import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_inline_comments_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_inline_comments.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_controller.dart';
+import 'package:tunn_app/core/presentation/inline_comments/inline_comments_widgets.dart';
 
 export 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart'
     show BrowserPortSheet, defaultBrowserPorts, showBrowserPortSheet;
@@ -203,7 +203,7 @@ class _BrowserPageState extends State<BrowserPage>
   /// switches (the M1 keep-alive behavior).
   final Set<String> _mountedTabIds = <String>{};
 
-  /// Tab ids currently marked visible in `workspace.devPreviewViews` by this
+  /// Tab ids currently marked visible in `workspace.tabState.browserViews` by this
   /// mounted [BrowserPage], so `dispose()` marks them hidden (parked) once
   /// the page closes.
   final Set<String> _visiblePoolTabIds = <String>{};
@@ -211,7 +211,6 @@ class _BrowserPageState extends State<BrowserPage>
   /// Per-tab inline comment controller (scoped by `tab.id`).
   late final TerminalInlineCommentsController _commentsController =
       TerminalInlineCommentsController();
-  final Set<String> _hydratedCommentTabIds = <String>{};
   BrowserTab? _commentTab;
   String _commentTabUrl = '';
   bool _elementPickerActive = false;
@@ -267,7 +266,7 @@ class _BrowserPageState extends State<BrowserPage>
       final wasAlreadyMounted = _mountedTabIds.contains(active.id);
       _mountedTabIds.add(active.id);
       if (_visiblePoolTabIds.add(active.id)) {
-        final pool = workspace.devPreviewViews;
+        final pool = workspace.tabState.browserViews;
         final wasDead = pool?.takeViewDead(active.id) ?? false;
         pool?.markVisible(active.id);
         final native = active.nativeController;
@@ -335,7 +334,7 @@ class _BrowserPageState extends State<BrowserPage>
         for (final id in _mountedTabIds) {
           oldWidget.workspace.tabById(id)?.nativeController?.detachChannel();
         }
-        final oldPool = oldWidget.workspace.devPreviewViews;
+        final oldPool = oldWidget.workspace.tabState.browserViews;
         if (oldPool != null) {
           for (final id in _visiblePoolTabIds) {
             if (oldWidget.workspace.tabById(id) != null) {
@@ -346,7 +345,7 @@ class _BrowserPageState extends State<BrowserPage>
       }
       _disableElementPicker(notify: false);
       _commentsController.dismissTransientUi();
-      _hydratedCommentTabIds.clear();
+      _commentsController.clearScopes();
       _commentTab = widget.workspace.activeTab;
       _commentTabUrl = _commentTab?.url ?? '';
       if (_commentTab != null) {
@@ -395,7 +394,7 @@ class _BrowserPageState extends State<BrowserPage>
       for (final id in _mountedTabIds) {
         widget.workspace.tabById(id)?.nativeController?.detachChannel();
       }
-      final pool = widget.workspace.devPreviewViews;
+      final pool = widget.workspace.tabState.browserViews;
       if (pool != null) {
         for (final id in _visiblePoolTabIds) {
           if (widget.workspace.tabById(id) != null) {
@@ -579,8 +578,8 @@ class _BrowserPageState extends State<BrowserPage>
   /// is open, and until the proxy is ready.
   bool get _chromeShouldCollapse {
     final workspace = widget.workspace;
-    return workspace.chromeCollapsed &&
-        workspace.hasPage &&
+    return workspace.tabState.chromeCollapsed &&
+        workspace.tabState.hasPage &&
         !_addressEditing &&
         !_findVisible &&
         !_standaloneActive &&
@@ -614,7 +613,7 @@ class _BrowserPageState extends State<BrowserPage>
 
   /// Brings the chrome back from the collapsed state (the reveal strip's tap).
   void _expandChrome() {
-    widget.workspace.expandChrome();
+    widget.workspace.tabState.expandChrome();
     _syncChrome();
   }
 
@@ -658,8 +657,8 @@ class _BrowserPageState extends State<BrowserPage>
   /// up.
   bool get _standaloneActive {
     final workspace = widget.workspace;
-    return workspace.activeStandalone &&
-        workspace.hasPage &&
+    return workspace.tabState.activeStandalone &&
+        workspace.tabState.hasPage &&
         !_addressEditing &&
         !_findVisible;
   }
@@ -753,7 +752,7 @@ class _BrowserPageState extends State<BrowserPage>
 
   /// The pinned bookmark for [url], or null.
   BrowserBookmark? _bookmarkFor(String url) {
-    for (final bookmark in widget.workspace.bookmarks) {
+    for (final bookmark in widget.workspace.libraryState.bookmarks) {
       if (bookmark.url == url) {
         return bookmark;
       }
@@ -765,7 +764,7 @@ class _BrowserPageState extends State<BrowserPage>
   /// haptic tick only when a switch actually happened (so a swipe at a boundary
   /// stays silent rather than falsely confirming).
   void _switchAdjacentTab(int delta) {
-    if (widget.workspace.switchAdjacentTab(delta)) {
+    if (widget.workspace.tabState.switchAdjacentTab(delta)) {
       unawaited(HapticFeedback.selectionClick());
     }
   }
@@ -825,9 +824,6 @@ class _BrowserPageState extends State<BrowserPage>
                 builder: (context, _) {
                   _syncMountedTabs(workspace);
                   final activeTab = workspace.activeTab;
-                  if (activeTab != null) {
-                    _hydrateCommentsForTab(activeTab);
-                  }
                   final brightness = Theme.of(context).brightness;
                   final showCommentView =
                       _commentsAvailable &&

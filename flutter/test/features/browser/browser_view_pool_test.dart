@@ -2,14 +2,14 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/dev_preview_view_pool_channel.dart';
-import 'package:tunn_app/core/domain/dev_preview_view_pool.dart';
+import 'package:tunn_app/app/browser_view_pool_channel.dart';
+import 'package:tunn_app/core/domain/browser_view_pool.dart';
 import 'package:tunn_app/core/platform/browser_bridge.g.dart';
 import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
+import 'package:tunn_app/core/domain/inline_comment.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
-import 'package:tunn_app/features/terminal/domain/terminal_inline_comment.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../../support/room_doubles.dart';
@@ -18,16 +18,16 @@ import '../../support/terminal_doubles.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  group('DevPreviewViewPool policy', () {
+  group('BrowserViewPool policy', () {
     test(
       'cap 15: 16th hidden releases oldest hidden, 17th releases next oldest',
       () async {
         final released = <String>[];
-        final pool = DevPreviewViewPool(
+        final pool = BrowserViewPool(
           releaseView: (tabId) async => released.add(tabId),
         );
 
-        expect(pool.cap, devPreviewViewPoolCap);
+        expect(pool.cap, browserViewPoolCap);
         expect(pool.cap, 15);
 
         for (var i = 1; i <= 15; i++) {
@@ -55,7 +55,7 @@ void main() {
       'visible preview is never evicted even when 16 hidden previews exist',
       () async {
         final released = <String>[];
-        final pool = DevPreviewViewPool(
+        final pool = BrowserViewPool(
           releaseView: (tabId) async => released.add(tabId),
         );
 
@@ -78,7 +78,7 @@ void main() {
       'markHidden on an already-hidden id re-orders it without double count',
       () async {
         final released = <String>[];
-        final pool = DevPreviewViewPool(
+        final pool = BrowserViewPool(
           releaseView: (tabId) async => released.add(tabId),
         );
 
@@ -104,7 +104,7 @@ void main() {
       () async {
         final released = <String>[];
         var releaseAllCount = 0;
-        final pool = DevPreviewViewPool(
+        final pool = BrowserViewPool(
           releaseView: (tabId) async => released.add(tabId),
           releaseAllViews: () async => releaseAllCount++,
         );
@@ -128,7 +128,7 @@ void main() {
     test(
       'dead-view signal: markViewDead -> isDead true -> takeViewDead true once, then false',
       () {
-        final pool = DevPreviewViewPool(releaseView: (_) async {});
+        final pool = BrowserViewPool(releaseView: (_) async {});
 
         expect(pool.isDead('tab-1'), isFalse);
         expect(pool.takeViewDead('tab-1'), isFalse);
@@ -142,7 +142,7 @@ void main() {
     );
   });
 
-  group('DevPreviewViewPoolChannel', () {
+  group('BrowserViewPoolChannel', () {
     test(
       'forwards releaseView, releaseAllViews, and onViewDead on the default unsuffixed channel',
       () async {
@@ -174,12 +174,12 @@ void main() {
           messenger.setMockMessageHandler(releaseAllChannel, null);
         });
 
-        late final DevPreviewViewPool pool;
-        final channel = DevPreviewViewPoolChannel(
+        late final BrowserViewPool pool;
+        final channel = BrowserViewPoolChannel(
           binaryMessenger: messenger,
           onViewDead: (tabId) => pool.markViewDead(tabId),
         );
-        pool = DevPreviewViewPool(
+        pool = BrowserViewPool(
           releaseView: channel.releaseView,
           releaseAllViews: channel.releaseAllViews,
         );
@@ -213,7 +213,7 @@ void main() {
       'LRU release keeps ephemeral tab, float item, comments, and hmrConnected intact; closeEphemeralTab removes tab and fires release',
       () async {
         final released = <String>[];
-        final pool = DevPreviewViewPool(
+        final pool = BrowserViewPool(
           releaseView: (tabId) async => released.add(tabId),
           cap: 2,
         );
@@ -222,7 +222,7 @@ void main() {
         final browserWorkspace = BrowserWorkspaceController(
           startProxy: () async => endpoint,
           createDriver: NativeBrowserController.new,
-          devPreviewViews: pool,
+          browserViews: pool,
         );
         addTearDown(browserWorkspace.dispose);
 
@@ -231,17 +231,17 @@ void main() {
         );
         addTearDown(terminalWorkspace.dispose);
 
-        final tab1 = browserWorkspace.openFloatingTab(
+        final tab1 = browserWorkspace.rootTabState.openFloatingTab(
           nodeId: 'box',
           url: 'http://box.tunn:5173/a',
           commentModeEnabled: true,
         );
-        final tab2 = browserWorkspace.openFloatingTab(
+        final tab2 = browserWorkspace.rootTabState.openFloatingTab(
           nodeId: 'box',
           url: 'http://box.tunn:5174/b',
           commentModeEnabled: true,
         );
-        final tab3 = browserWorkspace.openFloatingTab(
+        final tab3 = browserWorkspace.rootTabState.openFloatingTab(
           nodeId: 'box',
           url: 'http://box.tunn:5175/c',
           commentModeEnabled: true,
@@ -279,8 +279,8 @@ void main() {
         expect(released, [tab1.id]);
         // LRU release MUST NOT close the floating tab or touch float state!
         expect(browserWorkspace.tabCount, 0);
-        expect(browserWorkspace.floatingTabCount, 3);
-        expect(browserWorkspace.floatingTabById(tab1.id), isNotNull);
+        expect(browserWorkspace.rootTabState.floatingTabCount, 3);
+        expect(browserWorkspace.rootTabState.floatingTabById(tab1.id), isNotNull);
 
         final keptItem = terminalWorkspace.floatingWindows.findItem(
           'box',
@@ -291,9 +291,9 @@ void main() {
         expect(keptItem.comments, [comment]);
 
         // Explicit closeFloatingTab removes the tab AND releases pooled view.
-        await browserWorkspace.closeFloatingTab(tab2.id);
-        expect(browserWorkspace.floatingTabCount, 2);
-        expect(browserWorkspace.floatingTabById(tab2.id), isNull);
+        await browserWorkspace.rootTabState.closeFloatingTab(tab2.id);
+        expect(browserWorkspace.rootTabState.floatingTabCount, 2);
+        expect(browserWorkspace.rootTabState.floatingTabById(tab2.id), isNull);
         expect(released, [tab1.id, tab2.id]);
       },
     );
@@ -365,7 +365,7 @@ void main() {
       () async {
         final released = <String>[];
         var releaseAllCount = 0;
-        final pool = DevPreviewViewPool(
+        final pool = BrowserViewPool(
           releaseView: (id) async => released.add(id),
           releaseAllViews: () async => releaseAllCount++,
         );
@@ -373,16 +373,16 @@ void main() {
         final browserWorkspace = BrowserWorkspaceController(
           startProxy: () async => endpoint,
           createDriver: NativeBrowserController.new,
-          devPreviewViews: pool,
+          browserViews: pool,
         );
         addTearDown(browserWorkspace.dispose);
 
         final roomTab = browserWorkspace.newTab(url: 'http://box.tunn:3000/');
-        final kept = browserWorkspace.openFloatingTab(
+        final kept = browserWorkspace.rootTabState.openFloatingTab(
           nodeId: 'box',
           url: 'http://box.tunn:5173/',
         );
-        final dropped = browserWorkspace.openFloatingTab(
+        final dropped = browserWorkspace.rootTabState.openFloatingTab(
           nodeId: 'box',
           url: 'http://box.tunn:5174/',
         );
@@ -391,7 +391,7 @@ void main() {
         await pool.markHidden(dropped.id);
         expect(pool.hiddenCount, 3);
 
-        await browserWorkspace.closeUnfloatedTabsForNode(
+        await browserWorkspace.rootTabState.closeUnfloatedTabsForNode(
           'box',
           keepTabIds: {kept.id},
         );
@@ -403,14 +403,14 @@ void main() {
         expect(releaseAllCount, 0);
         expect(released, [dropped.id, roomTab.id]);
         expect(browserWorkspace.tabCount, 0);
-        expect(browserWorkspace.floatingTabCount, 1);
+        expect(browserWorkspace.rootTabState.floatingTabCount, 1);
         expect(pool.hiddenCount, 1);
 
         // Room disconnect / teardown flushes everything.
         await browserWorkspace.closeAllTabs(includeFloating: true);
         expect(releaseAllCount, 1);
         expect(pool.hiddenCount, 0);
-        expect(browserWorkspace.floatingTabCount, 0);
+        expect(browserWorkspace.rootTabState.floatingTabCount, 0);
       },
     );
   });

@@ -276,7 +276,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(workspace.activeRewriteHost, isTrue);
+        expect(workspace.tabState.activeRewriteHost, isTrue);
         expect(factory.drivers.single.reloads, 1);
         expect(find.text('Host rewrite on · localhost:5173'), findsOneWidget);
         expect(
@@ -299,7 +299,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(workspace.activeRewriteHost, isFalse);
+        expect(workspace.tabState.activeRewriteHost, isFalse);
         expect(factory.drivers.single.reloads, 2);
         expect(find.text('Host rewrite off'), findsOneWidget);
         expect(
@@ -332,8 +332,8 @@ void main() {
 
       // Load before proxy starts -> hydrated in memory, no proxy call yet.
       await workspace.loadPersisted();
-      expect(workspace.rewriteHostEnabledForUrl('http://laptop.tunn:5173/a'), isTrue);
-      expect(workspace.rewriteHostEnabledForUrl('http://gpu.tunn:3000/b'), isFalse);
+      expect(workspace.tabState.rewriteHostEnabledForUrl('http://laptop.tunn:5173/a'), isTrue);
+      expect(workspace.tabState.rewriteHostEnabledForUrl('http://gpu.tunn:3000/b'), isFalse);
       expect(backend.rewriteHostUpdates, isEmpty);
 
       // ensureProxy starts proxy and immediately pushes effective enabled origins.
@@ -380,13 +380,13 @@ void main() {
 
       // Dev Preview defaults to ON for http://*.tunn and syncs to proxy.
       expect(
-        workspace.registerDevPreviewOrigin('http://laptop.tunn:5173/app'),
+        workspace.registerDefaultRewriteOrigin('http://laptop.tunn:5173/app'),
         isTrue,
       );
       expect(jsonDecode(backend.rewriteHostUpdates.last), ['laptop.tunn:5173']);
       // HTTPS is unsupported -> false.
       expect(
-        workspace.registerDevPreviewOrigin('https://laptop.tunn:5173/app'),
+        workspace.registerDefaultRewriteOrigin('https://laptop.tunn:5173/app'),
         isFalse,
       );
 
@@ -397,17 +397,17 @@ void main() {
       );
       expect(jsonDecode(backend.rewriteHostUpdates.last), isEmpty);
       expect(
-        workspace.registerDevPreviewOrigin('http://laptop.tunn:5173/other'),
+        workspace.registerDefaultRewriteOrigin('http://laptop.tunn:5173/other'),
         isFalse,
       );
 
       // Browser tab sees the same explicit override (OFF), toggling turns it ON & persists.
       workspace.newTab(url: 'http://laptop.tunn:5173/home');
-      expect(workspace.activeRewriteHost, isFalse);
+      expect(workspace.tabState.activeRewriteHost, isFalse);
       expect(workspace.toggleRewriteHostForActivePage(), isTrue);
       expect(jsonDecode(backend.rewriteHostUpdates.last), ['laptop.tunn:5173']);
       expect(
-        workspace.registerDevPreviewOrigin('http://laptop.tunn:5173/app'),
+        workspace.registerDefaultRewriteOrigin('http://laptop.tunn:5173/app'),
         isTrue,
       );
 
@@ -422,7 +422,7 @@ void main() {
       addTearDown(restored.dispose);
       await restored.loadPersisted();
       expect(
-        restored.rewriteHostEnabledForUrl('http://laptop.tunn:5173/'),
+        restored.tabState.rewriteHostEnabledForUrl('http://laptop.tunn:5173/'),
         isTrue,
       );
     });

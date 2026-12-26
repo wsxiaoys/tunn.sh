@@ -644,7 +644,7 @@ void main() {
         expect(await workspace.toggleVpnMode(true), isNull);
         expect(vpn.installCalls, 1);
         expect(workspace.vpnModeEnabled, isFalse);
-        expect(workspace.vpnPermissionDenied, isTrue);
+        expect(workspace.proxyState.vpnPermissionDenied, isTrue);
         expect(await storage.loadVpnModeEnabled(), isFalse);
 
         // User allows VPN profile install -> clears SOCKS exit, clears browser
@@ -653,8 +653,8 @@ void main() {
         expect(await workspace.toggleVpnMode(true), isNull);
         expect(vpn.installCalls, 2);
         expect(workspace.vpnModeEnabled, isTrue);
-        expect(workspace.vpnProfileInstalled, isTrue);
-        expect(workspace.vpnPermissionDenied, isFalse);
+        expect(workspace.proxyState.vpnProfileInstalled, isTrue);
+        expect(workspace.proxyState.vpnPermissionDenied, isFalse);
         expect(await storage.loadVpnModeEnabled(), isTrue);
         expect(backend.exitCalls.last, {'addr': backend.addr, 'node': ''});
         expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
@@ -930,7 +930,7 @@ void main() {
 
         expect(await workspace.toggleVpnMode(true), isNull);
         expect(await workspace.selectExitNode('tokyo-vps'), isNull);
-        expect(workspace.vpnLastError, isNull);
+        expect(workspace.proxyState.vpnLastError, isNull);
 
         // Async failure from PacketTunnelProvider surfaces via lastError.
         vpn.emit(
@@ -945,7 +945,7 @@ void main() {
         expect(workspace.exitNodeName, isNull);
         expect(workspace.exitStatus, BrowserExitStatus.off);
         expect(
-          workspace.vpnLastError,
+          workspace.proxyState.vpnLastError,
           'tun: CreateTUNFromFile: operation not permitted',
         );
 
@@ -959,7 +959,7 @@ void main() {
           ),
         );
         await Future<void>.delayed(Duration.zero);
-        expect(workspace.vpnLastError, isNull);
+        expect(workspace.proxyState.vpnLastError, isNull);
 
         // Another async error is cleared when toggling System VPN off.
         vpn.emit(
@@ -970,10 +970,10 @@ void main() {
           ),
         );
         await Future<void>.delayed(Duration.zero);
-        expect(workspace.vpnLastError, 'Exit dial timed out');
+        expect(workspace.proxyState.vpnLastError, 'Exit dial timed out');
 
         expect(await workspace.toggleVpnMode(false), isNull);
-        expect(workspace.vpnLastError, isNull);
+        expect(workspace.proxyState.vpnLastError, isNull);
       },
     );
 
@@ -1242,7 +1242,7 @@ void main() {
             relayHostKey: 'HK',
             nodes: const [],
             exitNode: exitNode,
-            rewriteHosts: workspace.effectiveRewriteHostOrigins,
+            rewriteHosts: workspace.tabState.effectiveRewriteHostOrigins,
           ),
         );
         addTearDown(workspace.dispose);
@@ -1659,7 +1659,7 @@ void main() {
         expect(workspace.vpnModeEnabled, isFalse);
         expect(workspace.vpnStatus, SystemVpnStatus.disconnected);
         expect(workspace.isSystemVpnActive, isFalse);
-        expect(workspace.vpnLastError, 'start_failed: permission denied');
+        expect(workspace.proxyState.vpnLastError, 'start_failed: permission denied');
         expect(await storage.loadVpnModeEnabled(), isFalse);
         expect(driverFactory.last.proxyUpdates.last.$1, endpoint.host);
         expect(driverFactory.last.proxyUpdates.last.$2, endpoint.port);

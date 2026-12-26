@@ -164,10 +164,10 @@ void main() {
     await tester.tap(find.byTooltip('Bookmark'));
     await tester.pumpAndSettle();
 
-    expect(browserWorkspace.isBookmarked('http://box.tunn:3000'), isTrue);
+    expect(browserWorkspace.libraryState.isBookmarked('http://box.tunn:3000'), isTrue);
     expect(find.byTooltip('Remove bookmark'), findsOneWidget);
     expect(find.byIcon(Icons.star_rounded), findsOneWidget);
-    final pinned = browserWorkspace.bookmarks.single;
+    final pinned = browserWorkspace.libraryState.bookmarks.single;
     expect(pinned.iconDataUrl, _onePixelPng);
     expect(pinned.standalone, isFalse);
     final stored = (await storage.loadBookmarks()).single;
@@ -177,7 +177,7 @@ void main() {
     await tester.tap(find.byTooltip('Remove bookmark'));
     await tester.pumpAndSettle();
 
-    expect(browserWorkspace.bookmarks, isEmpty);
+    expect(browserWorkspace.libraryState.bookmarks, isEmpty);
     expect(find.byIcon(Icons.star_border_rounded), findsOneWidget);
   });
 
@@ -565,7 +565,7 @@ void main() {
   });
 
   /// Pumps the page with one loaded tab, so the page-action menu has something
-  /// to act on (`workspace.hasPage` is true and its URL is non-empty).
+  /// to act on (`workspace.tabState.hasPage` is true and its URL is non-empty).
   Future<BrowserWorkspaceController> pumpLoadedPage(
     WidgetTester tester, {
     void Function({bool focusAddress})? onExitToHub,
@@ -694,7 +694,7 @@ void main() {
       (tester) async {
     final browserWorkspace = await pumpLoadedPage(tester);
 
-    expect(browserWorkspace.pageZoom, 1.0);
+    expect(browserWorkspace.tabState.pageZoom, 1.0);
 
     await tester.tap(find.byTooltip('More'));
     await tester.pumpAndSettle();
@@ -707,7 +707,7 @@ void main() {
     // A+ steps to the next factor.
     await tester.tap(find.byTooltip('Zoom in'));
     await tester.pumpAndSettle();
-    expect(browserWorkspace.pageZoom, 1.15);
+    expect(browserWorkspace.tabState.pageZoom, 1.15);
     expect(factory.last.pageZooms, [1.15]);
 
     // Re-opening the menu reflects the new per-tab state; tapping the
@@ -717,7 +717,7 @@ void main() {
     expect(find.text('115%'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('page-zoom-reset')));
     await tester.pumpAndSettle();
-    expect(browserWorkspace.pageZoom, 1.0);
+    expect(browserWorkspace.tabState.pageZoom, 1.0);
     expect(factory.last.pageZooms, [1.15, 1.0]);
 
     // A- from 100% steps down.
@@ -725,7 +725,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('Zoom out'));
     await tester.pumpAndSettle();
-    expect(browserWorkspace.pageZoom, 0.9);
+    expect(browserWorkspace.tabState.pageZoom, 0.9);
     expect(factory.last.pageZooms, [1.15, 1.0, 0.9]);
   });
 
@@ -1405,7 +1405,7 @@ void main() {
     await tester.tap(find.text('Fullscreen'));
     await tester.pumpAndSettle();
 
-    expect(browserWorkspace.activeStandalone, isTrue);
+    expect(browserWorkspace.tabState.activeStandalone, isTrue);
     expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
     expect(find.byKey(const ValueKey('address-display')), findsNothing);
     expect(find.byKey(const ValueKey('standalone-pill')), findsNothing);
@@ -1439,7 +1439,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Exit fullscreen'));
     await tester.pumpAndSettle();
-    expect(browserWorkspace.activeStandalone, isFalse);
+    expect(browserWorkspace.tabState.activeStandalone, isFalse);
     expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
   });
 
@@ -1534,7 +1534,7 @@ void main() {
     await tester.tap(find.text('Fullscreen'));
     await tester.pumpAndSettle();
 
-    expect(browserWorkspace.activeStandalone, isTrue);
+    expect(browserWorkspace.tabState.activeStandalone, isTrue);
     expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
 
     // 2. Open Find in page (temporarily overrides standalone to show the bar).
@@ -1564,7 +1564,7 @@ void main() {
     await tester.tap(find.text('Exit fullscreen'));
     await tester.pumpAndSettle();
 
-    expect(browserWorkspace.activeStandalone, isFalse);
+    expect(browserWorkspace.tabState.activeStandalone, isFalse);
     expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
   });
 
@@ -1641,7 +1641,7 @@ void main() {
 
       // Bookmark, recent, and node mutations must NOT rebuild the tab body or
       // the outer Scaffold.
-      await browserWorkspace.toggleBookmark(
+      await browserWorkspace.libraryState.toggleBookmark(
         url: 'http://gpu.tunn:3000',
         title: 'GPU',
       );
@@ -1657,8 +1657,8 @@ void main() {
       ]);
       await tester.pump();
 
-      await browserWorkspace.removeBookmark('http://gpu.tunn:3000');
-      await browserWorkspace.clearRecents();
+      await browserWorkspace.libraryState.removeBookmark('http://gpu.tunn:3000');
+      await browserWorkspace.libraryState.clearRecents();
       await tester.pump();
 
       expect(tabBodyBuilds, buildsBeforeLibraryChanges);
