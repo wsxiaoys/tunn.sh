@@ -940,6 +940,7 @@ class TerminalSessionController extends ChangeNotifier {
     _io.dispose();
     _reconnect.dispose();
     _ctrl.dispose();
+    _branchResolver.dispose();
     _routeTracker.dispose();
     _transport.dispose();
     keyboard.dispose();

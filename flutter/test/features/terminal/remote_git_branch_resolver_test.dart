@@ -121,4 +121,36 @@ void main() {
     expect(resolver.gitBranch, isNull);
     resolver.dispose();
   });
+
+  test(
+    'dispose aborts in-flight resolution without mutating state or issuing follow-up exec',
+    () async {
+      var notifications = 0;
+      final resolver = RemoteGitBranchResolver(
+        onBranchChanged: () => notifications += 1,
+      );
+      final completer = Completer<ExecOutput>();
+      final aux = ControllableAuxSession(
+        onExec: (cmd) {
+          if (cmd.contains('--abbrev-ref')) {
+            return completer.future;
+          }
+          return Future.value(
+            const ExecOutput(exitCode: 0, stdout: 'abc1234\n', stderr: ''),
+          );
+        },
+      );
+
+      final future = resolver.resolve(aux, '/repo');
+      resolver.dispose();
+      completer.complete(
+        const ExecOutput(exitCode: 0, stdout: 'HEAD\n', stderr: ''),
+      );
+      await future;
+
+      expect(resolver.gitBranch, isNull);
+      expect(notifications, 0);
+      expect(aux.commands.length, 1);
+    },
+  );
 }

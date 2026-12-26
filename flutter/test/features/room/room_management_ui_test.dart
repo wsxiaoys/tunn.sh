@@ -112,6 +112,7 @@ class _ControlPlaneHarness {
   final List<String> commands = <String>[];
   Map<String, Object?>? nextInviteStatus;
   String? inviteCreateError;
+  Completer<void>? deviceInviteCreateGate;
   String? denyError;
   String? cancelError;
 
@@ -172,6 +173,10 @@ class _ControlPlaneHarness {
       });
     }
     if (cmd == 'invite create --kind device --json') {
+      final gate = deviceInviteCreateGate;
+      if (gate != null && !gate.isCompleted) {
+        await gate.future;
+      }
       if (inviteCreateError != null) return _err(inviteCreateError!);
       nextInviteStatus = {
         'secret': 'sec-dev-1',
@@ -642,6 +647,192 @@ void main() {
           harness.managementController.devices.map((d) => d.name),
           contains('work-laptop'),
         );
+        expect(harness.managementController.activeInvite, isNull);
+        expect(harness.commands, contains('invite cancel sec-dev-1 --json'));
+      },
+    );
+
+    testWidgets(
+      'AddDeviceSheet scopes pairing invite to Pair app tab, supports tab switching without duplicates, and cancels SSH key offline locally',
+      (tester) async {
+        final harness = _ControlPlaneHarness();
+        await harness.init();
+        addTearDown(harness.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => Center(
+                  child: FilledButton(
+                    onPressed: () => showAddDeviceSheet(
+                      context,
+                      controller: harness.managementController,
+                    ),
+                    child: const Text('Open'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // Open sheet -> starts a single device invite.
+        await tester.tap(find.text('Open'));
+        await _pumpAnimation(tester);
+        expect(
+          harness.commands
+              .where((c) => c == 'invite create --kind device --json')
+              .length,
+          1,
+        );
+        expect(harness.managementController.activeInvite, isNotNull);
+
+        // Switch to SSH key -> cancels auto-started invite without popping sheet.
+        await tester.tap(find.text('SSH key'));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsOneWidget);
+        expect(harness.managementController.activeInvite, isNull);
+        expect(
+          harness.commands.where((c) => c == 'invite cancel sec-dev-1 --json').length,
+          1,
+        );
+
+        // Switch back to Pair app -> starts one fresh invite, stays mounted.
+        await tester.tap(find.text('Pair app'));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsOneWidget);
+        expect(harness.managementController.activeInvite, isNotNull);
+        expect(
+          harness.commands
+              .where((c) => c == 'invite create --kind device --json')
+              .length,
+          2,
+        );
+
+        // Switch to SSH key and cancel -> closes cleanly with no orphan invite.
+        await tester.tap(find.text('SSH key'));
+        await _pumpAnimation(tester);
+        expect(harness.managementController.activeInvite, isNull);
+        await tester.tap(find.byKey(const ValueKey('add-device-ssh-cancel')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsNothing);
+        expect(harness.managementController.activeInvite, isNull);
+
+        // Offline: invite create fails and cancel would fail over network,
+        // yet Cancel on SSH key tab pops locally with no network call or trap.
+        harness.inviteCreateError = 'tunn.sh: relay offline';
+        harness.cancelError = 'tunn.sh: relay offline';
+        final cancelsBefore = harness.commands
+            .where((c) => c.startsWith('invite cancel '))
+            .length;
+        await tester.tap(find.text('Open'));
+        await _pumpAnimation(tester);
+        await tester.tap(find.text('SSH key'));
+        await _pumpAnimation(tester);
+        await tester.tap(find.byKey(const ValueKey('add-device-ssh-cancel')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsNothing);
+        expect(
+          harness.commands
+              .where((c) => c.startsWith('invite cancel '))
+              .length,
+          cancelsBefore,
+        );
+
+        // Switching to SSH key while startInvite is still in flight cancels the
+        // invite once creation resolves.
+        harness.inviteCreateError = null;
+        harness.cancelError = null;
+        final gate = Completer<void>();
+        harness.deviceInviteCreateGate = gate;
+        await tester.tap(find.text('Open'));
+        await _pumpAnimation(tester);
+        await tester.tap(find.text('SSH key'));
+        await _pumpAnimation(tester);
+        gate.complete();
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsOneWidget);
+        expect(harness.managementController.activeInvite, isNull);
+        await tester.tap(find.byKey(const ValueKey('add-device-ssh-cancel')));
+        await _pumpAnimation(tester);
+        expect(find.byType(AddDeviceSheet), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'AddComputerSheet and AddDeviceSheet hide Share button when onShare is null and wire it when provided',
+      (tester) async {
+        final harness = _ControlPlaneHarness();
+        await harness.init();
+        addTearDown(harness.dispose);
+
+        final shared = <String>[];
+        ValueChanged<String>? shareHandler;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    FilledButton(
+                      onPressed: () => showAddComputerSheet(
+                        context,
+                        controller: harness.managementController,
+                        onShare: shareHandler,
+                      ),
+                      child: const Text('OpenComputer'),
+                    ),
+                    FilledButton(
+                      onPressed: () => showAddDeviceSheet(
+                        context,
+                        controller: harness.managementController,
+                        onShare: shareHandler,
+                      ),
+                      child: const Text('OpenDevice'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // onShare == null: Share button hidden on AddComputerSheet.
+        await tester.tap(find.text('OpenComputer'));
+        await _pumpAnimation(tester);
+        expect(find.byKey(const ValueKey('add-computer-share')), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('add-computer-cancel')));
+        await _pumpAnimation(tester);
+
+        // onShare == null: Share button hidden on AddDeviceSheet.
+        await tester.tap(find.text('OpenDevice'));
+        await _pumpAnimation(tester);
+        expect(find.byKey(const ValueKey('add-device-share')), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('add-device-cancel')));
+        await _pumpAnimation(tester);
+
+        // onShare provided: both sheets render Share… and invoke callback.
+        shareHandler = shared.add;
+        await tester.tap(find.text('OpenComputer'));
+        await _pumpAnimation(tester);
+        expect(find.byKey(const ValueKey('add-computer-share')), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('add-computer-share')));
+        await tester.pump();
+        expect(shared, ['ssh tunn.sh connect --code K7QW2-9XM4T | sh']);
+        await tester.tap(find.byKey(const ValueKey('add-computer-cancel')));
+        await _pumpAnimation(tester);
+
+        await tester.tap(find.text('OpenDevice'));
+        await _pumpAnimation(tester);
+        expect(find.byKey(const ValueKey('add-device-share')), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('add-device-share')));
+        await tester.pump();
+        expect(shared.last, 'https://app.tunn.sh/#t=real-pair-token-D4RP8');
+        await tester.tap(find.byKey(const ValueKey('add-device-cancel')));
+        await _pumpAnimation(tester);
       },
     );
 

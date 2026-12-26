@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/presentation/markdown/tunn_markdown.dart';
@@ -763,6 +763,134 @@ void main() {
 
       expect(find.text('File too large to preview'), findsOneWidget);
     });
+
+    testWidgets(
+      'calls sftp.stat first without listing parent directory when stat returns size',
+      (tester) async {
+        final sftp = FakeSftpSession(
+          throwOnMissingFile: true,
+          home: '/f',
+          tree: {
+            '/f': [_file('/f/big.bin', 'big.bin', size: previewMaxBytes + 1)],
+          },
+        );
+
+        await _pumpViewer(
+          tester,
+          sftp: sftp,
+          path: '/f/big.bin',
+          name: 'big.bin',
+        );
+
+        expect(find.text('File too large to preview'), findsOneWidget);
+        expect(sftp.statCalls, ['/f/big.bin']);
+        expect(sftp.listed, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'falls back to sftp.list(parent) when sftp.stat returns null or throws',
+      (tester) async {
+        final nullStatSftp = FakeSftpSession(
+          throwOnMissingFile: true,
+          home: '/f',
+          tree: {
+            '/f': [_file('/f/big.bin', 'big.bin', size: previewMaxBytes + 1)],
+          },
+          onStat: (_) async => null,
+        );
+
+        await _pumpViewer(
+          tester,
+          sftp: nullStatSftp,
+          path: '/f/big.bin',
+          name: 'big.bin',
+        );
+
+        expect(find.text('File too large to preview'), findsOneWidget);
+        expect(nullStatSftp.statCalls, ['/f/big.bin']);
+        expect(nullStatSftp.listed, ['/f']);
+
+        final throwingStatSftp = FakeSftpSession(
+          throwOnMissingFile: true,
+          home: '/f',
+          tree: {
+            '/f': [_file('/f/big2.bin', 'big2.bin', size: previewMaxBytes + 1)],
+          },
+          onStat: (_) async => throw StateError('stat unsupported'),
+        );
+
+        await _pumpViewer(
+          tester,
+          sftp: throwingStatSftp,
+          path: '/f/big2.bin',
+          name: 'big2.bin',
+        );
+
+        expect(find.text('File too large to preview'), findsOneWidget);
+        expect(throwingStatSftp.statCalls, ['/f/big2.bin']);
+        expect(throwingStatSftp.listed, ['/f']);
+      },
+    );
+
+    testWidgets(
+      'copy resets its feedback timer on repeated taps and cancels cleanly on dispose',
+      (tester) async {
+        String? copied;
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          (call) async {
+            if (call.method == 'Clipboard.setData') {
+              final args = call.arguments as Map<Object?, Object?>;
+              copied = args['text'] as String?;
+            }
+            return null;
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            null,
+          ),
+        );
+
+        final sftp = FakeSftpSession(
+          throwOnMissingFile: true,
+          home: '/f',
+          tree: {
+            '/f': [_file('/f/a.txt', 'a.txt', size: 8)],
+          },
+          files: {'/f/a.txt': Uint8List.fromList(utf8.encode('one\ntwo\n'))},
+        );
+
+        await _pumpViewer(tester, sftp: sftp, path: '/f/a.txt', name: 'a.txt');
+
+        await tester.tap(find.byTooltip('Copy contents'));
+        await tester.pump();
+        expect(copied, 'one\ntwo\n');
+        expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+
+        // Repeated tap before 1500ms resets the timer.
+        await tester.pump(const Duration(milliseconds: 1000));
+        await tester.tap(find.byTooltip('Copy contents'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 1000));
+        expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+
+        // After the refreshed 1500ms window, icon reverts to copy.
+        await tester.pump(const Duration(milliseconds: 600));
+        expect(find.byIcon(Icons.copy_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.check_rounded), findsNothing);
+
+        // Disposing while the copy feedback timer is active must not leave a
+        // pending timer behind.
+        await tester.tap(find.byTooltip('Copy contents'));
+        await tester.pump();
+        expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+        await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+        await tester.pump();
+      },
+    );
   });
 
   testWidgets('the header shows a Files button that opens the panel', (

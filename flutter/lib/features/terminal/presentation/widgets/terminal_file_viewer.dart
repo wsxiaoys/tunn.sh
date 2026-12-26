@@ -186,6 +186,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   int _size = 0;
   bool _showSource = false;
   bool _copied = false;
+  Timer? _copyResetTimer;
   String _selectedText = '';
 
   TerminalFileKind get _kind => terminalFileKind(widget.file.name);
@@ -258,6 +259,9 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       _videoTotalBytes = null;
       _videoWasCancelled = false;
       _minimizedToFloat = false;
+      _copyResetTimer?.cancel();
+      _copyResetTimer = null;
+      _copied = false;
       _showSource = snapshot?.showSource ?? false;
       _selectedText = '';
       _commentsController.reset(
@@ -284,6 +288,8 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
 
   @override
   void dispose() {
+    _copyResetTimer?.cancel();
+    _copyResetTimer = null;
     _loadGeneration++;
     if (_ownsVideoFile && !_minimizedToFloat) {
       _deleteTempVideoFile(_videoPath);
@@ -608,9 +614,11 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     if (!mounted) {
       return;
     }
+    _copyResetTimer?.cancel();
     setState(() => _copied = true);
     showTunnToast(context, 'Copied contents');
-    Future<void>.delayed(const Duration(milliseconds: 1500), () {
+    _copyResetTimer = Timer(const Duration(milliseconds: 1500), () {
+      _copyResetTimer = null;
       if (mounted) {
         setState(() => _copied = false);
       }
@@ -1081,10 +1089,18 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
   }
 }
 
-/// Looks up one file's size from its parent listing (falling back to `stat`),
+/// Looks up one file's size via `stat` (falling back to its parent listing),
 /// so an oversized file is refused or confirmed before it is downloaded. Null
 /// when the size cannot be read.
 Future<int?> _remoteSize(SftpSession sftp, String path) async {
+  try {
+    final size = (await sftp.stat(path))?.size;
+    if (size != null) {
+      return size;
+    }
+  } catch (_) {
+    // Fall back to listing the parent directory when stat fails.
+  }
   final slash = path.lastIndexOf('/');
   if (slash >= 0) {
     final parent = slash == 0 ? '/' : path.substring(0, slash);
@@ -1097,12 +1113,8 @@ Future<int?> _remoteSize(SftpSession sftp, String path) async {
         }
       }
     } catch (_) {
-      // The parent may not be listable; fall back to stat.
+      // The parent may not be listable.
     }
   }
-  try {
-    return (await sftp.stat(path))?.size;
-  } catch (_) {
-    return null;
-  }
+  return null;
 }
