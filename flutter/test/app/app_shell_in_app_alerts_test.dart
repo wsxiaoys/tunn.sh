@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
@@ -86,14 +85,12 @@ void main() {
     roomController: roomController,
     terminalRepository: terminalRepository,
     workspaceController: workspaceController,
-    deps: AppShellDeps(
-      inboxRepository: inboxRepository,
-      roomWatch: roomWatch,
-      pushController: pushController,
-      liveActivityController: liveActivityController,
-      alertAutoDismissAfter: autoDismissAfter,
-      clock: () => DateTime.utc(2026, 12, 6, 9, 10),
-    ),
+    inboxRepository: inboxRepository,
+    roomWatch: roomWatch,
+    pushController: pushController,
+    liveActivityController: liveActivityController,
+    alertAutoDismissAfter: autoDismissAfter,
+    clock: () => DateTime.utc(2026, 12, 6, 9, 10),
     frames: 12,
     step: const Duration(milliseconds: 25),
   );
@@ -1259,9 +1256,7 @@ void main() {
       await mountAppShell(
         tester,
         roomController: controller,
-        deps: AppShellDeps(
-          inboxRepository: KvInboxRepository(MemoryKvStore()),
-        ),
+        inboxRepository: KvInboxRepository(MemoryKvStore()),
         frames: 12,
         step: const Duration(milliseconds: 25),
       );

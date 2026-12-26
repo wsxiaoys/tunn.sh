@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
@@ -746,10 +745,8 @@ void main() {
           roomController: roomController,
           terminalRepository: terminalRepo,
           workspaceController: workspace,
-          deps: AppShellDeps(
-            inboxRepository: KvInboxRepository(MemoryKvStore()),
-            clock: () => DateTime.utc(2026, 12, 11, 12),
-          ),
+          inboxRepository: KvInboxRepository(MemoryKvStore()),
+          clock: () => DateTime.utc(2026, 12, 11, 12),
           frames: 15,
         );
 

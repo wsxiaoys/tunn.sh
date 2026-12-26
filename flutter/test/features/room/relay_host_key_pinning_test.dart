@@ -5,7 +5,6 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
@@ -327,12 +326,10 @@ void main() {
         await tester.pumpWidget(
           buildAppShell(
             roomController: controller,
-            deps: AppShellDeps(
-              socksProxy: socksProxy,
-              roomWatch: watchSource,
-              netcheckProbe: FakeNetcheckProbe(),
-              pingProbe: pingProbe,
-            ),
+            socksProxy: socksProxy,
+            roomWatch: watchSource,
+            netcheckProbe: FakeNetcheckProbe(),
+            pingProbe: pingProbe,
           ),
         );
         await tester.pumpAndSettle();

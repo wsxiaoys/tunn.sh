@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/vpn/system_vpn_service.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
@@ -85,7 +84,6 @@ class _ProgrammableRoomClient implements RoomClient {
 }
 
 void main() {
-
   testWidgets(
     'a cold start renders the cached room while fetchRoom is pending',
     (tester) async {
@@ -171,7 +169,14 @@ void main() {
       );
       addTearDown(vpn.close);
 
+      final repository = InMemoryRoomRepository(paired: true);
+      await repository.createIdentity();
+      final client = _ProgrammableRoomClient();
+      final controller = RoomController(repository, client);
+      addTearDown(controller.dispose);
+
       final browserWorkspace = BrowserWorkspaceController(
+        roomController: controller,
         startProxy: () async => testSocksEndpoint,
         systemVpn: vpn,
       );
@@ -182,18 +187,10 @@ void main() {
       expect(browserWorkspace.isSystemVpnActive, isTrue);
       expect(browserWorkspace.exitNodeName, 'tokyo-vps');
 
-      final repository = InMemoryRoomRepository(paired: true);
-      await repository.createIdentity();
-      final client = _ProgrammableRoomClient();
-      final controller = RoomController(repository, client);
-      addTearDown(controller.dispose);
-
       await mountAppShell(
         tester,
         roomController: controller,
-        deps: AppShellDeps(
-          controllers: AppShellControllers(browserWorkspace: browserWorkspace),
-        ),
+        browserWorkspace: browserWorkspace,
       );
 
       // Room is connecting with room == null: VPN must NOT receive [] and exit
@@ -278,13 +275,6 @@ void main() {
       );
       addTearDown(vpn.close);
 
-      final browserWorkspace = BrowserWorkspaceController(
-        startProxy: () async => testSocksEndpoint,
-        systemVpn: vpn,
-      );
-      addTearDown(browserWorkspace.dispose);
-      await tester.pump();
-
       final repository = InMemoryRoomRepository(paired: true);
       await repository.createIdentity();
       final client = FakeRoomClient(
@@ -304,12 +294,18 @@ void main() {
       final controller = RoomController(repository, client);
       addTearDown(controller.dispose);
 
+      final browserWorkspace = BrowserWorkspaceController(
+        roomController: controller,
+        startProxy: () async => testSocksEndpoint,
+        systemVpn: vpn,
+      );
+      addTearDown(browserWorkspace.dispose);
+      await tester.pump();
+
       await mountAppShell(
         tester,
         roomController: controller,
-        deps: AppShellDeps(
-          controllers: AppShellControllers(browserWorkspace: browserWorkspace),
-        ),
+        browserWorkspace: browserWorkspace,
       );
       expect(browserWorkspace.nodes, hasLength(1));
       expect(browserWorkspace.exitNodeName, 'tokyo-vps');

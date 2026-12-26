@@ -3,10 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
-import 'package:tunn_app/app/socks_sync_coordinator.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
@@ -23,7 +21,6 @@ import '../../app/app_shell_test_support.dart';
 import '../../support/core_doubles.dart';
 import '../../support/push_doubles.dart';
 import '../../support/room_doubles.dart';
-import '../../support/sftp_doubles.dart';
 import '../../support/terminal_doubles.dart';
 
 const _link = 'https://app.tunn.sh/#t=secret123';
@@ -341,13 +338,9 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           home: AppShell(
-            roomController: h.controller,
-            terminalRepository: FakeTerminalRepository.noNetwork(),
-            workspaceController: workspace,
-            themeController: ThemeController(InMemoryThemePreferences()),
-            sftpRepository: NoNetworkSftpRepository(),
-            browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            deps: AppShellDeps(
+            deps: buildTestAppDependencies(
+              roomController: h.controller,
+              workspaceController: workspace,
               liveActivityController: liveActivityController,
             ),
           ),
@@ -405,13 +398,9 @@ void main() {
         await tester.pumpWidget(
           MaterialApp(
             home: AppShell(
-              roomController: h.controller,
-              terminalRepository: FakeTerminalRepository.noNetwork(),
-              workspaceController: workspace,
-              themeController: ThemeController(InMemoryThemePreferences()),
-              sftpRepository: NoNetworkSftpRepository(),
-              browserStorage: BrowserStorageRepository(MemoryKvStore()),
-              deps: AppShellDeps(
+              deps: buildTestAppDependencies(
+                roomController: h.controller,
+                workspaceController: workspace,
                 liveActivityController: liveActivityController,
               ),
             ),
@@ -459,18 +448,11 @@ void main() {
         final socksBackend = FakeSocksBackend();
         final socksProxy = TunnSocksProxy(socksBackend);
         final browserStorage = BrowserStorageRepository(MemoryKvStore());
-        late final SocksSyncCoordinator socksSyncCoordinator;
         final browserWorkspace = BrowserWorkspaceController(
-          startProxy: () => socksSyncCoordinator.ensureProxy(),
+          roomController: h.controller,
           socksProxy: socksProxy,
           storage: browserStorage,
         );
-        socksSyncCoordinator = SocksSyncCoordinator(
-          roomController: h.controller,
-          browserWorkspace: browserWorkspace,
-          socksProxy: socksProxy,
-        );
-        addTearDown(socksSyncCoordinator.dispose);
         addTearDown(browserWorkspace.dispose);
 
         final workspace = TerminalWorkspaceController(
@@ -483,14 +465,9 @@ void main() {
           roomController: h.controller,
           workspaceController: workspace,
           browserStorage: browserStorage,
-          deps: AppShellDeps(
-            controllers: AppShellControllers(
-              browserWorkspace: browserWorkspace,
-              socksSyncCoordinator: socksSyncCoordinator,
-            ),
-            socksProxy: socksProxy,
-            liveActivityController: liveActivityController,
-          ),
+          browserWorkspace: browserWorkspace,
+          socksProxy: socksProxy,
+          liveActivityController: liveActivityController,
         );
 
         // Open a regular tab, an isolated floating tab, and start the SOCKS5 proxy.
@@ -586,9 +563,7 @@ void main() {
         await mountAppShell(
           tester,
           roomController: h.controller,
-          deps: AppShellDeps(
-            liveActivityController: liveActivityController,
-          ),
+          liveActivityController: liveActivityController,
         );
 
         // Push TerminalPage before the pairing deep link arrives.

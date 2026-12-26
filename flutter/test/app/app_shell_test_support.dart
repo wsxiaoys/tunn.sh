@@ -1,14 +1,33 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/app/app_resume_coordinator.dart';
 import 'package:tunn_app/app/app_shell.dart';
+import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/platform/share_handoff_service.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/core/vpn/system_vpn_service.dart';
+import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
+import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/feedback/domain/feedback_service.dart';
+import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
+import 'package:tunn_app/features/push/presentation/push_controller.dart';
+import 'package:tunn_app/features/room/domain/debug_log_store.dart';
+import 'package:tunn_app/features/room/domain/inbox_repository.dart';
+import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
+import 'package:tunn_app/features/room/domain/ping_probe.dart';
 import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_management.dart';
 import 'package:tunn_app/features/room/domain/room_repository.dart';
+import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
+import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
+import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
@@ -45,41 +64,173 @@ Future<RoomController> readyRoomController({
   return controller;
 }
 
-/// Builds a [MaterialApp] wrapping [AppShell] with no-network test defaults.
-///
-/// When [workspaceController] is omitted, a fresh
-/// [TerminalWorkspaceController] is created and registered with [addTearDown].
-Widget buildAppShell({
+/// Builds a test [AppDependencies] container backed by [AppDependencies.create]
+/// with no-network defaults and automatic [addTearDown] disposal.
+AppDependencies buildTestAppDependencies({
   required RoomController roomController,
   SshTerminalRepository? terminalRepository,
   TerminalWorkspaceController? workspaceController,
   ThemeController? themeController,
   SftpRepository? sftpRepository,
   BrowserStorageRepository? browserStorage,
-  AppShellDeps deps = const AppShellDeps(),
-  ThemeData? theme,
+  BrowserWorkspaceController? browserWorkspace,
+  InAppAlertController? alertController,
+  ComposeDraftStore? composeDraftStore,
+  DebugLogStore? debugLogStore,
+  AppResumeCoordinator? resumeCoordinator,
+  InboxRepository? inboxRepository,
+  BrowserSocksProxy? socksProxy,
+  SystemVpnService? systemVpn,
+  NetworkConnectivity? networkConnectivity,
+  TunnDialBackend? dialLibrary,
+  Future<void> Function()? resetRelay,
+  RoomWatchSource? roomWatch,
+  RoomManagementService? roomManagementService,
+  PushController? pushController,
+  LiveActivityController? liveActivityController,
+  ResumeLatencyTracker? latencyTracker,
+  NetcheckProbe? netcheckProbe,
+  PingProbe? pingProbe,
+  FeedbackService? feedbackService,
+  ScreenshotSignal? screenshotSignal,
+  ShareHandoffService? shareHandoffService,
+  String relayHostKey = '',
+  DateTime Function() clock = DateTime.now,
+  Duration alertAutoDismissAfter = const Duration(seconds: 5),
+  void Function(TerminalOpenCall call)? onTerminalOpenObserved,
+  bool autoDispose = true,
 }) {
   final repo = terminalRepository ?? FakeTerminalRepository.noNetwork();
   final workspace =
       workspaceController ??
       (() {
         final created = TerminalWorkspaceController(repo);
-        addTearDown(created.dispose);
+        if (autoDispose) addTearDown(created.dispose);
         return created;
       })();
+  final theme =
+      themeController ??
+      (() {
+        final created = ThemeController(InMemoryThemePreferences());
+        if (autoDispose) addTearDown(created.dispose);
+        return created;
+      })();
+  final deps = AppDependencies.create(
+    themeController: theme,
+    roomController: roomController,
+    terminalRepository: repo,
+    workspaceController: workspace,
+    sftpRepository: sftpRepository ?? NoNetworkSftpRepository(),
+    browserStorage: browserStorage ?? BrowserStorageRepository(MemoryKvStore()),
+    browserWorkspace: browserWorkspace,
+    alertController: alertController,
+    composeDraftStore: composeDraftStore,
+    debugLogStore: debugLogStore,
+    resumeCoordinator: resumeCoordinator,
+    inboxRepository: inboxRepository,
+    socksProxy: socksProxy,
+    systemVpn: systemVpn,
+    networkConnectivity: networkConnectivity,
+    dialLibrary: dialLibrary,
+    resetRelay: resetRelay,
+    roomWatch: roomWatch,
+    roomManagementService: roomManagementService,
+    pushController: pushController,
+    liveActivityController: liveActivityController,
+    latencyTracker: latencyTracker,
+    netcheckProbe: netcheckProbe,
+    pingProbe: pingProbe,
+    feedbackService: feedbackService,
+    screenshotSignal: screenshotSignal,
+    shareHandoffService: shareHandoffService,
+    relayHostKey: relayHostKey,
+    clock: clock,
+    alertAutoDismissAfter: alertAutoDismissAfter,
+    onTerminalOpenObserved: onTerminalOpenObserved,
+  );
+  if (autoDispose) {
+    addTearDown(deps.dispose);
+  }
+  return deps;
+}
+
+/// Builds a [MaterialApp] wrapping [AppShell] with no-network test defaults.
+///
+/// Pass either a prebuilt [deps] or individual overrides forwarded to
+/// [buildTestAppDependencies].
+Widget buildAppShell({
+  required RoomController roomController,
+  AppDependencies? deps,
+  SshTerminalRepository? terminalRepository,
+  TerminalWorkspaceController? workspaceController,
+  ThemeController? themeController,
+  SftpRepository? sftpRepository,
+  BrowserStorageRepository? browserStorage,
+  BrowserWorkspaceController? browserWorkspace,
+  InAppAlertController? alertController,
+  ComposeDraftStore? composeDraftStore,
+  DebugLogStore? debugLogStore,
+  AppResumeCoordinator? resumeCoordinator,
+  InboxRepository? inboxRepository,
+  BrowserSocksProxy? socksProxy,
+  SystemVpnService? systemVpn,
+  NetworkConnectivity? networkConnectivity,
+  TunnDialBackend? dialLibrary,
+  Future<void> Function()? resetRelay,
+  RoomWatchSource? roomWatch,
+  RoomManagementService? roomManagementService,
+  PushController? pushController,
+  LiveActivityController? liveActivityController,
+  ResumeLatencyTracker? latencyTracker,
+  NetcheckProbe? netcheckProbe,
+  PingProbe? pingProbe,
+  FeedbackService? feedbackService,
+  ScreenshotSignal? screenshotSignal,
+  ShareHandoffService? shareHandoffService,
+  String relayHostKey = '',
+  DateTime Function() clock = DateTime.now,
+  Duration alertAutoDismissAfter = const Duration(seconds: 5),
+  void Function(TerminalOpenCall call)? onTerminalOpenObserved,
+  ThemeData? theme,
+}) {
+  final resolvedDeps =
+      deps ??
+      buildTestAppDependencies(
+        roomController: roomController,
+        terminalRepository: terminalRepository,
+        workspaceController: workspaceController,
+        themeController: themeController,
+        sftpRepository: sftpRepository,
+        browserStorage: browserStorage,
+        browserWorkspace: browserWorkspace,
+        alertController: alertController,
+        composeDraftStore: composeDraftStore,
+        debugLogStore: debugLogStore,
+        resumeCoordinator: resumeCoordinator,
+        inboxRepository: inboxRepository,
+        socksProxy: socksProxy,
+        systemVpn: systemVpn,
+        networkConnectivity: networkConnectivity,
+        dialLibrary: dialLibrary,
+        resetRelay: resetRelay,
+        roomWatch: roomWatch,
+        roomManagementService: roomManagementService,
+        pushController: pushController,
+        liveActivityController: liveActivityController,
+        latencyTracker: latencyTracker,
+        netcheckProbe: netcheckProbe,
+        pingProbe: pingProbe,
+        feedbackService: feedbackService,
+        screenshotSignal: screenshotSignal,
+        shareHandoffService: shareHandoffService,
+        relayHostKey: relayHostKey,
+        clock: clock,
+        alertAutoDismissAfter: alertAutoDismissAfter,
+        onTerminalOpenObserved: onTerminalOpenObserved,
+      );
   return MaterialApp(
     theme: theme,
-    home: AppShell(
-      roomController: roomController,
-      terminalRepository: repo,
-      workspaceController: workspace,
-      themeController:
-          themeController ?? ThemeController(InMemoryThemePreferences()),
-      sftpRepository: sftpRepository ?? NoNetworkSftpRepository(),
-      browserStorage:
-          browserStorage ?? BrowserStorageRepository(MemoryKvStore()),
-      deps: deps,
-    ),
+    home: AppShell(deps: resolvedDeps),
   );
 }
 
@@ -87,12 +238,37 @@ Widget buildAppShell({
 Future<void> mountAppShell(
   WidgetTester tester, {
   required RoomController roomController,
+  AppDependencies? deps,
   SshTerminalRepository? terminalRepository,
   TerminalWorkspaceController? workspaceController,
   ThemeController? themeController,
   SftpRepository? sftpRepository,
   BrowserStorageRepository? browserStorage,
-  AppShellDeps deps = const AppShellDeps(),
+  BrowserWorkspaceController? browserWorkspace,
+  InAppAlertController? alertController,
+  ComposeDraftStore? composeDraftStore,
+  DebugLogStore? debugLogStore,
+  AppResumeCoordinator? resumeCoordinator,
+  InboxRepository? inboxRepository,
+  BrowserSocksProxy? socksProxy,
+  SystemVpnService? systemVpn,
+  NetworkConnectivity? networkConnectivity,
+  TunnDialBackend? dialLibrary,
+  Future<void> Function()? resetRelay,
+  RoomWatchSource? roomWatch,
+  RoomManagementService? roomManagementService,
+  PushController? pushController,
+  LiveActivityController? liveActivityController,
+  ResumeLatencyTracker? latencyTracker,
+  NetcheckProbe? netcheckProbe,
+  PingProbe? pingProbe,
+  FeedbackService? feedbackService,
+  ScreenshotSignal? screenshotSignal,
+  ShareHandoffService? shareHandoffService,
+  String relayHostKey = '',
+  DateTime Function() clock = DateTime.now,
+  Duration alertAutoDismissAfter = const Duration(seconds: 5),
+  void Function(TerminalOpenCall call)? onTerminalOpenObserved,
   ThemeData? theme,
   int frames = 25,
   Duration step = const Duration(milliseconds: 20),
@@ -100,12 +276,37 @@ Future<void> mountAppShell(
   await tester.pumpWidget(
     buildAppShell(
       roomController: roomController,
+      deps: deps,
       terminalRepository: terminalRepository,
       workspaceController: workspaceController,
       themeController: themeController,
       sftpRepository: sftpRepository,
       browserStorage: browserStorage,
-      deps: deps,
+      browserWorkspace: browserWorkspace,
+      alertController: alertController,
+      composeDraftStore: composeDraftStore,
+      debugLogStore: debugLogStore,
+      resumeCoordinator: resumeCoordinator,
+      inboxRepository: inboxRepository,
+      socksProxy: socksProxy,
+      systemVpn: systemVpn,
+      networkConnectivity: networkConnectivity,
+      dialLibrary: dialLibrary,
+      resetRelay: resetRelay,
+      roomWatch: roomWatch,
+      roomManagementService: roomManagementService,
+      pushController: pushController,
+      liveActivityController: liveActivityController,
+      latencyTracker: latencyTracker,
+      netcheckProbe: netcheckProbe,
+      pingProbe: pingProbe,
+      feedbackService: feedbackService,
+      screenshotSignal: screenshotSignal,
+      shareHandoffService: shareHandoffService,
+      relayHostKey: relayHostKey,
+      clock: clock,
+      alertAutoDismissAfter: alertAutoDismissAfter,
+      onTerminalOpenObserved: onTerminalOpenObserved,
       theme: theme,
     ),
   );

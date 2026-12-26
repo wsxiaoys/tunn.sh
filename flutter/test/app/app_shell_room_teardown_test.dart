@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
@@ -44,19 +43,18 @@ void main() {
         final socksBackend = FakeSocksBackend();
         final proxy = TunnSocksProxy(socksBackend);
         final browserStorage = BrowserStorageRepository(MemoryKvStore());
-        final browserWorkspace = BrowserWorkspaceController(
-          startProxy: () async =>
-              proxy.start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY'),
-          socksProxy: proxy,
-          storage: browserStorage,
-        );
-        addTearDown(browserWorkspace.dispose);
-
         final roomController = RoomController(
           InMemoryRoomRepository(paired: true),
           _ErroringRoomClient(),
         );
         addTearDown(roomController.dispose);
+
+        final browserWorkspace = BrowserWorkspaceController(
+          roomController: roomController,
+          socksProxy: proxy,
+          storage: browserStorage,
+        );
+        addTearDown(browserWorkspace.dispose);
 
         await mountAppShell(
           tester,
@@ -64,12 +62,8 @@ void main() {
           terminalRepository: terminalRepo,
           workspaceController: workspace,
           browserStorage: browserStorage,
-          deps: AppShellDeps(
-            socksProxy: proxy,
-            controllers: AppShellControllers(
-              browserWorkspace: browserWorkspace,
-            ),
-          ),
+          socksProxy: proxy,
+          browserWorkspace: browserWorkspace,
         );
 
         expect(roomController.status, RoomStatus.error);
@@ -110,14 +104,6 @@ void main() {
         final socksBackend = FakeSocksBackend();
         final proxy = TunnSocksProxy(socksBackend);
         final browserStorage = BrowserStorageRepository(MemoryKvStore());
-        final browserWorkspace = BrowserWorkspaceController(
-          startProxy: () async =>
-              proxy.start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY'),
-          socksProxy: proxy,
-          storage: browserStorage,
-        );
-        addTearDown(browserWorkspace.dispose);
-
         final roomController = RoomController(
           InMemoryRoomRepository(paired: true),
           FakeRoomClient(
@@ -136,18 +122,21 @@ void main() {
         );
         addTearDown(roomController.dispose);
 
+        final browserWorkspace = BrowserWorkspaceController(
+          roomController: roomController,
+          socksProxy: proxy,
+          storage: browserStorage,
+        );
+        addTearDown(browserWorkspace.dispose);
+
         await mountAppShell(
           tester,
           roomController: roomController,
           terminalRepository: terminalRepo,
           workspaceController: workspace,
           browserStorage: browserStorage,
-          deps: AppShellDeps(
-            socksProxy: proxy,
-            controllers: AppShellControllers(
-              browserWorkspace: browserWorkspace,
-            ),
-          ),
+          socksProxy: proxy,
+          browserWorkspace: browserWorkspace,
         );
 
         expect(roomController.status, RoomStatus.ready);

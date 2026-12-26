@@ -5,10 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
-import 'package:tunn_app/app/socks_sync_coordinator.dart';
 import 'package:tunn_app/core/platform/browser_bridge.g.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
-import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
@@ -64,7 +62,6 @@ void main() {
     RoomController controller, {
     BrowserStorageRepository? browserStorage,
     BrowserWorkspaceController? browserWorkspace,
-    SocksSyncCoordinator? socksSyncCoordinator,
     TerminalWorkspaceController? workspaceController,
     FakeSftpRepository? sftpRepository,
   }) => buildAppShell(
@@ -72,13 +69,8 @@ void main() {
     workspaceController: workspaceController,
     sftpRepository: sftpRepository,
     browserStorage: browserStorage,
-    deps: AppShellDeps(
-      controllers: AppShellControllers(
-        browserWorkspace: browserWorkspace,
-        socksSyncCoordinator: socksSyncCoordinator,
-      ),
-      socksProxy: proxy,
-    ),
+    browserWorkspace: browserWorkspace,
+    socksProxy: proxy,
   );
 
   Future<void> settle(WidgetTester tester) => settleAppShell(tester);
@@ -332,18 +324,12 @@ void main() {
       (tester) async {
     final controller = await readyController();
     final browserStorage = BrowserStorageRepository(MemoryKvStore());
-    late final SocksSyncCoordinator socksSync;
     final browserWs = BrowserWorkspaceController(
-      startProxy: () => socksSync.ensureProxy(),
+      roomController: controller,
+      socksProxy: proxy,
       storage: browserStorage,
     );
-    socksSync = SocksSyncCoordinator(
-      roomController: controller,
-      browserWorkspace: browserWs,
-      socksProxy: proxy,
-    );
     addTearDown(() {
-      socksSync.dispose();
       browserWs.dispose();
     });
 
@@ -352,7 +338,6 @@ void main() {
         controller,
         browserStorage: browserStorage,
         browserWorkspace: browserWs,
-        socksSyncCoordinator: socksSync,
       ),
     );
     await settle(tester);
@@ -399,20 +384,14 @@ void main() {
     final controller = await readyController();
     final browserStorage = BrowserStorageRepository(MemoryKvStore());
     final drivers = FakeBrowserDriverFactory();
-    late final SocksSyncCoordinator socksSync;
     final browserWs = BrowserWorkspaceController(
-      startProxy: () => socksSync.ensureProxy(),
+      roomController: controller,
+      socksProxy: proxy,
       createDriver: drivers.call,
       storage: browserStorage,
     );
-    socksSync = SocksSyncCoordinator(
-      roomController: controller,
-      browserWorkspace: browserWs,
-      socksProxy: proxy,
-    );
     final terminalWs = TerminalWorkspaceController(FakeTerminalRepository());
     addTearDown(() {
-      socksSync.dispose();
       browserWs.dispose();
       terminalWs.dispose();
     });
@@ -427,7 +406,6 @@ void main() {
         controller,
         browserStorage: browserStorage,
         browserWorkspace: browserWs,
-        socksSyncCoordinator: socksSync,
         workspaceController: terminalWs,
       ),
     );
@@ -925,18 +903,12 @@ void main() {
       (tester) async {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
-        late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
-          startProxy: () => socksSync.ensureProxy(),
+          roomController: controller,
+          socksProxy: proxy,
           storage: storage,
         );
-        socksSync = SocksSyncCoordinator(
-          roomController: controller,
-          browserWorkspace: browserWs,
-          socksProxy: proxy,
-        );
         addTearDown(() {
-          socksSync.dispose();
           browserWs.dispose();
         });
 
@@ -945,7 +917,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
           ),
         );
         await settle(tester);
@@ -968,7 +939,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
           ),
         );
         await settle(tester);
@@ -985,18 +955,12 @@ void main() {
       (tester) async {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
-        late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
-          startProxy: () => socksSync.ensureProxy(),
+          roomController: controller,
+          socksProxy: proxy,
           storage: storage,
         );
-        socksSync = SocksSyncCoordinator(
-          roomController: controller,
-          browserWorkspace: browserWs,
-          socksProxy: proxy,
-        );
         addTearDown(() {
-          socksSync.dispose();
           browserWs.dispose();
         });
 
@@ -1009,7 +973,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
           ),
         );
         await settle(tester);
@@ -1044,7 +1007,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
           ),
         );
         await settle(tester);
@@ -1078,18 +1040,10 @@ void main() {
                   return const Scaffold(body: Text('Placeholder'));
                 }
                 return AppShell(
-                  roomController: controller,
-                  terminalRepository: FakeTerminalRepository.noNetwork(),
-                  workspaceController: TerminalWorkspaceController(
-                    FakeTerminalRepository.noNetwork(),
-                  ),
-                  themeController: ThemeController(InMemoryThemePreferences()),
-                  sftpRepository: NoNetworkSftpRepository(),
-                  browserStorage: storage,
-                  deps: AppShellDeps(
-                    controllers: AppShellControllers(
-                      browserWorkspace: browserWs,
-                    ),
+                  deps: buildTestAppDependencies(
+                    roomController: controller,
+                    browserStorage: storage,
+                    browserWorkspace: browserWs,
                     socksProxy: proxy,
                   ),
                 );
@@ -1136,21 +1090,15 @@ void main() {
       (tester) async {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
-        late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
-          startProxy: () => socksSync.ensureProxy(),
-          storage: storage,
-        );
-        socksSync = SocksSyncCoordinator(
           roomController: controller,
-          browserWorkspace: browserWs,
           socksProxy: proxy,
+          storage: storage,
         );
         final terminalWs = TerminalWorkspaceController(
           FakeTerminalRepository(),
         );
         addTearDown(() {
-          socksSync.dispose();
           browserWs.dispose();
           terminalWs.dispose();
         });
@@ -1166,7 +1114,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
             workspaceController: terminalWs,
           ),
         );
@@ -1248,21 +1195,15 @@ void main() {
       (tester) async {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
-        late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
-          startProxy: () => socksSync.ensureProxy(),
-          storage: storage,
-        );
-        socksSync = SocksSyncCoordinator(
           roomController: controller,
-          browserWorkspace: browserWs,
           socksProxy: proxy,
+          storage: storage,
         );
         final terminalWs = TerminalWorkspaceController(
           FakeTerminalRepository(),
         );
         addTearDown(() {
-          socksSync.dispose();
           browserWs.dispose();
           terminalWs.dispose();
         });
@@ -1274,7 +1215,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
             workspaceController: terminalWs,
           ),
         );
@@ -1306,21 +1246,15 @@ void main() {
       (tester) async {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
-        late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
-          startProxy: () => socksSync.ensureProxy(),
-          storage: storage,
-        );
-        socksSync = SocksSyncCoordinator(
           roomController: controller,
-          browserWorkspace: browserWs,
           socksProxy: proxy,
+          storage: storage,
         );
         final terminalWs = TerminalWorkspaceController(
           FakeTerminalRepository(),
         );
         addTearDown(() {
-          socksSync.dispose();
           browserWs.dispose();
           terminalWs.dispose();
         });
@@ -1334,7 +1268,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
             workspaceController: terminalWs,
           ),
         );
@@ -1379,21 +1312,15 @@ void main() {
       (tester) async {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
-        late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
-          startProxy: () => socksSync.ensureProxy(),
-          storage: storage,
-        );
-        socksSync = SocksSyncCoordinator(
           roomController: controller,
-          browserWorkspace: browserWs,
           socksProxy: proxy,
+          storage: storage,
         );
         final terminalWs = TerminalWorkspaceController(
           FakeTerminalRepository(),
         );
         addTearDown(() {
-          socksSync.dispose();
           browserWs.dispose();
           terminalWs.dispose();
         });
@@ -1403,7 +1330,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
             workspaceController: terminalWs,
           ),
         );
@@ -1497,22 +1423,16 @@ void main() {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
         final drivers = FakeBrowserDriverFactory();
-        late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
-          startProxy: () => socksSync.ensureProxy(),
+          roomController: controller,
+          socksProxy: proxy,
           createDriver: drivers.call,
           storage: storage,
-        );
-        socksSync = SocksSyncCoordinator(
-          roomController: controller,
-          browserWorkspace: browserWs,
-          socksProxy: proxy,
         );
         final terminalWs = TerminalWorkspaceController(
           FakeTerminalRepository(),
         );
         addTearDown(() {
-          socksSync.dispose();
           browserWs.dispose();
           terminalWs.dispose();
         });
@@ -1524,7 +1444,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
             workspaceController: terminalWs,
           ),
         );
@@ -1585,21 +1504,15 @@ void main() {
       (tester) async {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
-        late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
-          startProxy: () => socksSync.ensureProxy(),
-          storage: storage,
-        );
-        socksSync = SocksSyncCoordinator(
           roomController: controller,
-          browserWorkspace: browserWs,
           socksProxy: proxy,
+          storage: storage,
         );
         final terminalWs = TerminalWorkspaceController(
           FakeTerminalRepository(),
         );
         addTearDown(() {
-          socksSync.dispose();
           browserWs.dispose();
           terminalWs.dispose();
         });
@@ -1609,7 +1522,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
             workspaceController: terminalWs,
           ),
         );
@@ -1659,23 +1571,16 @@ void main() {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
         final drivers = FakeBrowserDriverFactory();
-        late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
-          startProxy: () => socksSync.ensureProxy(),
+          roomController: controller,
           socksProxy: proxy,
           createDriver: drivers.call,
           storage: storage,
-        );
-        socksSync = SocksSyncCoordinator(
-          roomController: controller,
-          browserWorkspace: browserWs,
-          socksProxy: proxy,
         );
         final terminalWs = TerminalWorkspaceController(
           FakeTerminalRepository(),
         );
         addTearDown(() {
-          socksSync.dispose();
           browserWs.dispose();
           terminalWs.dispose();
         });
@@ -1685,7 +1590,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
             workspaceController: terminalWs,
           ),
         );
@@ -1780,23 +1684,16 @@ void main() {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
         final drivers = FakeBrowserDriverFactory();
-        late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
-          startProxy: () => socksSync.ensureProxy(),
+          roomController: controller,
           socksProxy: proxy,
           createDriver: drivers.call,
           storage: storage,
-        );
-        socksSync = SocksSyncCoordinator(
-          roomController: controller,
-          browserWorkspace: browserWs,
-          socksProxy: proxy,
         );
         final terminalWs = TerminalWorkspaceController(
           FakeTerminalRepository(),
         );
         addTearDown(() {
-          socksSync.dispose();
           browserWs.dispose();
           terminalWs.dispose();
         });
@@ -1806,7 +1703,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
             workspaceController: terminalWs,
           ),
         );
@@ -1906,17 +1802,11 @@ void main() {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
         final drivers = FakeBrowserDriverFactory();
-        late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
-          startProxy: () => socksSync.ensureProxy(),
+          roomController: controller,
           socksProxy: proxy,
           createDriver: drivers.call,
           storage: storage,
-        );
-        socksSync = SocksSyncCoordinator(
-          roomController: controller,
-          browserWorkspace: browserWs,
-          socksProxy: proxy,
         );
         final sftpSession = FakeSftpSession(home: '/home/dev');
         final sftpRepo = FakeSftpRepository(sftpSession);
@@ -1925,7 +1815,6 @@ void main() {
           FakeTerminalRepository.immediate(termSession),
         );
         addTearDown(() {
-          socksSync.dispose();
           browserWs.dispose();
           terminalWs.dispose();
         });
@@ -1935,7 +1824,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
             workspaceController: terminalWs,
             sftpRepository: sftpRepo,
           ),
@@ -2089,23 +1977,16 @@ void main() {
 
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
-        late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
-          startProxy: () => socksSync.ensureProxy(),
+          roomController: controller,
           socksProxy: proxy,
           createDriver: NativeBrowserController.new,
           storage: storage,
-        );
-        socksSync = SocksSyncCoordinator(
-          roomController: controller,
-          browserWorkspace: browserWs,
-          socksProxy: proxy,
         );
         final terminalWs = TerminalWorkspaceController(
           FakeTerminalRepository(),
         );
         addTearDown(() {
-          socksSync.dispose();
           browserWs.dispose();
           terminalWs.dispose();
         });
@@ -2115,7 +1996,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
             workspaceController: terminalWs,
           ),
         );
@@ -2197,23 +2077,16 @@ void main() {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
         final drivers = FakeBrowserDriverFactory();
-        late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
-          startProxy: () => socksSync.ensureProxy(),
+          roomController: controller,
           socksProxy: proxy,
           createDriver: drivers.call,
           storage: storage,
-        );
-        socksSync = SocksSyncCoordinator(
-          roomController: controller,
-          browserWorkspace: browserWs,
-          socksProxy: proxy,
         );
         final terminalWs = TerminalWorkspaceController(
           FakeTerminalRepository(),
         );
         addTearDown(() {
-          socksSync.dispose();
           browserWs.dispose();
           terminalWs.dispose();
         });
@@ -2223,7 +2096,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
             workspaceController: terminalWs,
           ),
         );
@@ -2379,23 +2251,16 @@ void main() {
         final controller = await readyController();
         final storage = BrowserStorageRepository(MemoryKvStore());
         final drivers = FakeBrowserDriverFactory();
-        late final SocksSyncCoordinator socksSync;
         final browserWs = BrowserWorkspaceController(
-          startProxy: () => socksSync.ensureProxy(),
+          roomController: controller,
           socksProxy: proxy,
           createDriver: drivers.call,
           storage: storage,
-        );
-        socksSync = SocksSyncCoordinator(
-          roomController: controller,
-          browserWorkspace: browserWs,
-          socksProxy: proxy,
         );
         final terminalWs = TerminalWorkspaceController(
           FakeTerminalRepository(),
         );
         addTearDown(() {
-          socksSync.dispose();
           browserWs.dispose();
           terminalWs.dispose();
         });
@@ -2405,7 +2270,6 @@ void main() {
             controller,
             browserStorage: storage,
             browserWorkspace: browserWs,
-            socksSyncCoordinator: socksSync,
             workspaceController: terminalWs,
           ),
         );

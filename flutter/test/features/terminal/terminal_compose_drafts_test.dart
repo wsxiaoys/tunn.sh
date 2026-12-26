@@ -3,7 +3,6 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/room/data/secure_room_repository.dart';
@@ -938,9 +937,7 @@ void main() {
         tester,
         roomController: roomController,
         workspaceController: workspace,
-        deps: AppShellDeps(
-          controllers: AppShellControllers(composeDraftStore: drafts.store),
-        ),
+        composeDraftStore: drafts.store,
         frames: 10,
       );
       expect(roomController.status, RoomStatus.ready);

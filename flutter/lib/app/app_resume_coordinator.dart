@@ -3,12 +3,20 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
-import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+
+/// Triggers an off-UI-thread SOCKS5 proxy reset if a proxy is currently
+/// running, returning `true` iff a background reset was launched.
+///
+/// [isStillCurrent] returns `true` while the triggering resume/roam generation
+/// is still active so the proxy's runtime owner ignores stale endpoint updates
+/// after a subsequent backgrounding or newer network change.
+typedef SocksProxyResetter =
+    bool Function({required bool Function() isStillCurrent});
 
 /// Returns true for lifecycle states representing an actual backgrounding
 /// (as opposed to transient [AppLifecycleState.inactive] overlays such as
@@ -19,27 +27,27 @@ bool isBackgroundedLifecycleState(AppLifecycleState state) =>
     state == AppLifecycleState.detached;
 
 /// Coordinates app background/foreground transitions and foreground network
-/// changes across the app root and `AppShell` with a single observer and strict
-/// phase ordering (sole owner of `NetworkConnectivity.onNetworkChanged`, so one
-/// OS network-change event triggers exactly one `dial.probe(0)` across all
-/// active sessions):
+/// changes across the app root and `AppShell` with a single lifecycle observer
+/// and strict phase ordering (sole owner of `NetworkConnectivity.onNetworkChanged`,
+/// so one OS network-change event triggers exactly one `dial.probe(0)` across
+/// all active sessions):
 ///
 /// - Transient `inactive -> resumed` transitions resize terminals but do NOT
 ///   drop pooled relay/SOCKS5 sockets or stop/restart the room watch.
 /// - Real background (`paused`/`hidden`/`detached`) `-> resumed` transitions:
 ///   1. Reset the pooled relay (`tunn_relay_reset`) off the UI isolate and
-///      await completion, while starting any running SOCKS5 proxy reset
-///      (`tunn_socks_reset`) in parallel in the background so browser-only
-///      teardown never delays terminal reconnect, room refresh, or watch
-///      restart.
+///      await completion, while delegating any running SOCKS5 proxy reset
+///      (`tunn_socks_reset`) in parallel to the browser network owner so
+///      browser-only teardown never delays terminal reconnect, room refresh,
+///      or watch restart.
 ///   2. Probe all active Eternal Terminal dial sessions (`tunn_dial_probe(0)`),
 ///      refresh the room, reconnect dropped terminal sessions, and restart the
 ///      room watch over the fresh relay connection.
-class AppResumeCoordinator {
+class AppResumeCoordinator with WidgetsBindingObserver {
   AppResumeCoordinator({
     required this.roomController,
     required this.workspaceController,
-    this.socksProxy,
+    this.resetSocksProxy,
     this.dialLibrary,
     this.resetRelay,
     this.pushController,
@@ -58,7 +66,7 @@ class AppResumeCoordinator {
 
   RoomController roomController;
   TerminalWorkspaceController workspaceController;
-  BrowserSocksProxy? socksProxy;
+  SocksProxyResetter? resetSocksProxy;
   TunnDialBackend? dialLibrary;
   Future<void> Function()? resetRelay;
   PushController? pushController;
@@ -72,23 +80,50 @@ class AppResumeCoordinator {
   bool _phase1InFlight = false;
   _PendingPhase1? _pendingPhase1;
   bool _disposed = false;
+  int _lifecycleObserverRefs = 0;
   StreamSubscription<void>? _connectivitySub;
   NetworkConnectivity? _subscribedConnectivity;
 
   VoidCallback? _onBackground;
   VoidCallback? _onResumedAfterReset;
   VoidCallback? _onForegroundNetworkReset;
-  void Function(TunnSocksEndpoint endpoint)? _onSocksEndpointChanged;
 
   /// Whether the app is currently foregrounded and past any post-background
   /// socket reset, so live room watching may run.
   bool get isForeground => _isForeground;
 
+  /// Registers this coordinator as a single [WidgetsBindingObserver] using a
+  /// reference count, so mounting both `TunnApp` and `AppShell` registers
+  /// exactly one observer while standalone `AppShell` tests also observe
+  /// lifecycle transitions cleanly.
+  void startObservingLifecycle() {
+    if (_disposed) return;
+    if (_lifecycleObserverRefs == 0) {
+      WidgetsBinding.instance.addObserver(this);
+    }
+    _lifecycleObserverRefs += 1;
+  }
+
+  /// Releases one lifecycle observer registration acquired via
+  /// [startObservingLifecycle].
+  void stopObservingLifecycle() {
+    if (_lifecycleObserverRefs <= 0) return;
+    _lifecycleObserverRefs -= 1;
+    if (_lifecycleObserverRefs == 0) {
+      WidgetsBinding.instance.removeObserver(this);
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    handleLifecycleState(state);
+  }
+
   /// Updates dependencies when the owning widget rebuilds with new instances.
   void update({
     required RoomController roomController,
     required TerminalWorkspaceController workspaceController,
-    BrowserSocksProxy? socksProxy,
+    SocksProxyResetter? resetSocksProxy,
     TunnDialBackend? dialLibrary,
     Future<void> Function()? resetRelay,
     PushController? pushController,
@@ -98,7 +133,7 @@ class AppResumeCoordinator {
   }) {
     this.roomController = roomController;
     this.workspaceController = workspaceController;
-    this.socksProxy = socksProxy;
+    this.resetSocksProxy = resetSocksProxy;
     this.dialLibrary = dialLibrary;
     this.resetRelay = resetRelay;
     this.pushController = pushController;
@@ -188,24 +223,12 @@ class AppResumeCoordinator {
   }
 
   Future<void> _handleForegroundNetworkChange(int generation) async {
-    // Reset the standalone browser's SOCKS5 proxy in parallel in the
-    // background so browser teardown never delays relay pool recovery, room
-    // refresh, or watch restart during a foreground Wi-Fi <-> 5G roam.
-    final proxy = socksProxy;
-    if (proxy != null && proxy.isRunning) {
-      final beforeAddr = proxy.endpoint?.addr;
-      unawaited(
-        _runSafely(() async {
-          final endpoint = await proxy.resetAsync();
-          if (_disposed || _resumeGeneration != generation) {
-            return;
-          }
-          if (beforeAddr != null && endpoint.addr != beforeAddr) {
-            _onSocksEndpointChanged?.call(endpoint);
-          }
-        }),
-      );
-    }
+    // Delegate standalone browser SOCKS5 reset to its single owner in parallel
+    // so browser teardown never delays relay pool recovery, room refresh, or
+    // watch restart during a foreground Wi-Fi <-> 5G roam.
+    resetSocksProxy?.call(
+      isStillCurrent: () => !_disposed && _resumeGeneration == generation,
+    );
 
     final customResetRelay = resetRelay;
     final dial = dialLibrary;
@@ -232,25 +255,21 @@ class AppResumeCoordinator {
     (_onForegroundNetworkReset ?? _onResumedAfterReset)?.call();
   }
 
-  /// Attaches shell hooks so `AppShell` stops its watch on background, updates
-  /// browser tabs if a SOCKS5 reset rebound the loopback port, and restarts its
-  /// watch after Phase 1 resets complete.
+  /// Attaches shell hooks so `AppShell` stops its watch on background and
+  /// restarts its watch after Phase 1 resets complete.
   void attachShell({
     required VoidCallback onBackground,
     required VoidCallback onResumedAfterReset,
-    required void Function(TunnSocksEndpoint endpoint) onSocksEndpointChanged,
     VoidCallback? onForegroundNetworkReset,
   }) {
     _onBackground = onBackground;
     _onResumedAfterReset = onResumedAfterReset;
     _onForegroundNetworkReset = onForegroundNetworkReset;
-    _onSocksEndpointChanged = onSocksEndpointChanged;
   }
 
   void detachShell({
     required VoidCallback onBackground,
     required VoidCallback onResumedAfterReset,
-    required void Function(TunnSocksEndpoint endpoint) onSocksEndpointChanged,
     VoidCallback? onForegroundNetworkReset,
   }) {
     if (identical(_onBackground, onBackground)) {
@@ -261,9 +280,6 @@ class AppResumeCoordinator {
     }
     if (identical(_onForegroundNetworkReset, onForegroundNetworkReset)) {
       _onForegroundNetworkReset = null;
-    }
-    if (identical(_onSocksEndpointChanged, onSocksEndpointChanged)) {
-      _onSocksEndpointChanged = null;
     }
   }
 
@@ -309,25 +325,14 @@ class AppResumeCoordinator {
   }
 
   Future<void> _resumeFromBackground(int generation) async {
-    // Reset the standalone browser's SOCKS5 proxy in parallel in the
-    // background so it never delays Phase 2 (room refresh, terminal reconnect,
-    // and room watch restart).
-    final proxy = socksProxy;
-    final socksBackground = proxy != null && proxy.isRunning;
-    if (socksBackground) {
-      final beforeAddr = proxy.endpoint?.addr;
-      unawaited(
-        _runSafely(() async {
-          final endpoint = await proxy.resetAsync();
-          if (_disposed || _resumeGeneration != generation) {
-            return;
-          }
-          if (beforeAddr != null && endpoint.addr != beforeAddr) {
-            _onSocksEndpointChanged?.call(endpoint);
-          }
-        }),
-      );
-    }
+    // Delegate standalone browser SOCKS5 reset to its single owner in parallel
+    // so it never delays Phase 2 (room refresh, terminal reconnect, and room
+    // watch restart).
+    final socksBackground =
+        resetSocksProxy?.call(
+          isStillCurrent: () => !_disposed && _resumeGeneration == generation,
+        ) ??
+        false;
 
     final relayStopwatch = Stopwatch()..start();
     final customResetRelay = resetRelay;
@@ -387,13 +392,16 @@ class AppResumeCoordinator {
     _disposed = true;
     _resumeGeneration += 1;
     _pendingPhase1 = null;
+    if (_lifecycleObserverRefs > 0) {
+      _lifecycleObserverRefs = 0;
+      WidgetsBinding.instance.removeObserver(this);
+    }
     unawaited(_connectivitySub?.cancel());
     _connectivitySub = null;
     _subscribedConnectivity = null;
     _onBackground = null;
     _onResumedAfterReset = null;
     _onForegroundNetworkReset = null;
-    _onSocksEndpointChanged = null;
   }
 }
 

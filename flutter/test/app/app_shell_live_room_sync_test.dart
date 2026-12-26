@@ -168,10 +168,8 @@ void main() {
       roomController: roomController,
       terminalRepository: terminalRepo,
       workspaceController: workspace,
-      deps: AppShellDeps(
-        inboxRepository: KvInboxRepository(MemoryKvStore()),
-        clock: () => DateTime.utc(2026, 12, 11, 12),
-      ),
+      inboxRepository: KvInboxRepository(MemoryKvStore()),
+      clock: () => DateTime.utc(2026, 12, 11, 12),
       frames: 15,
     );
     beforeRoomTab?.call();
@@ -491,10 +489,8 @@ void main() {
         roomController: roomController,
         terminalRepository: terminalRepo,
         workspaceController: workspace,
-        deps: AppShellDeps(
-          inboxRepository: KvInboxRepository(MemoryKvStore()),
-          clock: () => DateTime.utc(2026, 12, 11, 12),
-        ),
+        inboxRepository: KvInboxRepository(MemoryKvStore()),
+        clock: () => DateTime.utc(2026, 12, 11, 12),
         frames: 15,
       );
 

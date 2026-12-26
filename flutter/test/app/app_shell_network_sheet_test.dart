@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
@@ -255,10 +254,8 @@ void main() {
       await tester.pumpWidget(
         buildAppShell(
           roomController: roomController,
-          deps: AppShellDeps(
-            netcheckProbe: FakeNetcheckProbe(),
-            pingProbe: FakePingProbe(),
-          ),
+          netcheckProbe: FakeNetcheckProbe(),
+          pingProbe: FakePingProbe(),
         ),
       );
       await settleAppShell(tester);
