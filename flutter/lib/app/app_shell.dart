@@ -528,6 +528,19 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       onAgentTargetOpened: (nodeName, tab) {
         _inboxCoordinator.markTabRead(nodeName: nodeName, tab: tab);
       },
+      onTargetUnavailable: (nodeName) {
+        if (!mounted) return;
+        final messenger = ScaffoldMessenger.maybeOf(context);
+        if (messenger == null) return;
+        messenger
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text('$nodeName is offline'),
+              duration: const Duration(seconds: 2),
+            ),
+          );
+      },
     );
 
     _shareCoordinator = ShareToAgentCoordinator(

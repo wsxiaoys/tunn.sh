@@ -142,7 +142,7 @@ class ShareToAgentSheetBody extends StatelessWidget {
                                         node.name == nodes[i].name,
                                     palette: palette,
                                     brightness: brightness,
-                                    onTap: nodes[i].isOnline && !uploading
+                                    onTap: nodes[i].isSelectable && !uploading
                                         ? () => onSelectNode(nodes[i])
                                         : null,
                                   ),

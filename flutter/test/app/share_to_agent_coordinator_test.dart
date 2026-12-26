@@ -868,7 +868,7 @@ void main() {
     );
 
     testWidgets(
-      'buildNodeOptions sets isSleeping for sleeping nodes and keeps them after online nodes',
+      'buildNodeOptions orders online, then sleeping, then offline nodes',
       (tester) async {
         final sftpRepo = FakeSftpRepository.callback(
           (_) => FakeSftpSession(home: '/home/dev'),
@@ -877,8 +877,8 @@ void main() {
           tester,
           sftpRepository: sftpRepo,
           nodes: const <RoomNode>[
-            RoomNode(name: 'now-sandbox', status: NodeStatus.sleeping),
             RoomNode(name: 'dev-mini', status: NodeStatus.offline),
+            RoomNode(name: 'now-sandbox', status: NodeStatus.sleeping),
             RoomNode(name: 'workstation-a', status: NodeStatus.online),
           ],
         );
@@ -893,8 +893,49 @@ void main() {
         expect(options[0].isSleeping, isFalse);
         expect(options[1].isOnline, isFalse);
         expect(options[1].isSleeping, isTrue);
+        expect(options[1].isSelectable, isTrue);
         expect(options[2].isOnline, isFalse);
         expect(options[2].isSleeping, isFalse);
+        expect(options[2].isSelectable, isFalse);
+      },
+    );
+
+    testWidgets(
+      'submitting a share to a sleeping node wakes it, starts a new tab, and opens terminal',
+      (tester) async {
+        final sftpRepo = FakeSftpRepository.callback(
+          (_) => FakeSftpSession(home: '/home/dev'),
+        );
+        final harness = await _pumpCoordinatorHost(
+          tester,
+          sftpRepository: sftpRepo,
+          nodes: const <RoomNode>[
+            RoomNode(name: 'dev-mini', status: NodeStatus.offline),
+            RoomNode(name: 'now-sandbox', status: NodeStatus.sleeping),
+          ],
+          pendingShare: BridgeSharePayload(
+            batchId: 'batch-sleeping',
+            sharedText: 'Inspect logs on sleeping box',
+            attachments: const <BridgeSharedAttachment>[],
+          ),
+        );
+
+        harness.coordinator.start();
+        await _pumpUntil(
+          tester,
+          () => find.byKey(shareToAgentSheetKey).evaluate().isNotEmpty,
+        );
+
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await tester.pumpAndSettle();
+
+        expect(harness.openedNodes, ['now-sandbox']);
+        expect(harness.auxSession.newTabCalls, hasLength(1));
+        expect(
+          harness.auxSession.newTabCalls.single.prompt,
+          'Inspect logs on sleeping box',
+        );
+        expect(harness.shareService.cleanedBatchIds, ['batch-sleeping']);
       },
     );
   });

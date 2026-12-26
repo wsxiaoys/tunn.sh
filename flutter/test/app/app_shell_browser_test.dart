@@ -12,7 +12,9 @@ import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
 import 'package:tunn_app/features/browser/presentation/browser_page.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/browser_hub_sheet.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/inbox_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_floating_item.dart';
@@ -734,6 +736,162 @@ void main() {
 
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(RoomPage), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'opening Browser from Inbox Web Hub returns to Inbox on Home, closing last tab, and Tabs -> New tab',
+      (tester) async {
+        final controller = await readyController();
+
+        await tester.pumpWidget(shell(controller));
+        await settle(tester);
+        expect(find.byType(InboxPage), findsOneWidget);
+
+        Future<void> openBrowserFromInbox(String address) async {
+          await tester.tap(find.byKey(const ValueKey('inbox-appbar-web-hub')));
+          await settle(tester);
+          await tester.enterText(
+            find.byKey(const ValueKey('browser-hub-sheet-address-input')),
+            address,
+          );
+          await tester.testTextInput.receiveAction(TextInputAction.go);
+          await settle(tester);
+        }
+
+        // 1. Tap Home -> returns to Inbox (does not jump to Room).
+        await openBrowserFromInbox('workstation-a.tunn:3000');
+        expect(find.byType(BrowserPage), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('browser-home-button')));
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(InboxPage), findsOneWidget);
+        expect(find.byKey(const ValueKey('inbox-appbar-web-hub')), findsOneWidget);
+
+        // 2. Tabs -> New tab -> returns to Inbox with BrowserHubSheet focused.
+        await tester.tap(find.byKey(const ValueKey('inbox-appbar-web-hub')));
+        await settle(tester);
+        await tester.tap(find.byKey(const ValueKey('browser-hub-sheet-tab:tab-0')));
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+
+        await tester.tap(find.byTooltip('Tabs'));
+        await settle(tester);
+        await tester.tap(find.text('New tab'));
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(InboxPage), findsOneWidget);
+        expect(find.byType(BrowserHubSheet), findsOneWidget);
+        final inputFinder = find.byKey(
+          const ValueKey('browser-hub-sheet-address-input'),
+        );
+        expect(
+          tester.widget<TextField>(inputFinder).focusNode!.hasFocus,
+          isTrue,
+        );
+
+        // Dismiss sheet and re-open tab, then close last tab -> returns to Inbox.
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+        await tester.tap(find.byKey(const ValueKey('inbox-appbar-web-hub')));
+        await settle(tester);
+        await tester.tap(find.byKey(const ValueKey('browser-hub-sheet-tab:tab-0')));
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+
+        await tester.tap(find.byTooltip('Tabs'));
+        await settle(tester);
+        await tester.tap(find.byTooltip('Close tab'));
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(InboxPage), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'closing sole transient tab in BrowserPage opened from TerminalPage pops back to TerminalPage',
+      (tester) async {
+        final controller = await readyController();
+
+        await tester.pumpWidget(shell(controller));
+        await settle(tester);
+        await openRoomTab(tester);
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+
+        // Open transient Browser link with 0 persistent tabs.
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.deps.onOpenBrowserUrl!('http://laptop.tunn:5173');
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+
+        // Close the sole transient tab in Tab Switcher -> pops ONLY BrowserPage.
+        await tester.tap(find.byTooltip('Tabs'));
+        await settle(tester);
+        await tester.tap(find.byTooltip('Close tab'));
+        await settle(tester);
+
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(TerminalPage), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'tapping Home in BrowserPage opened from TerminalPage (from Inbox) returns to Inbox without Room redirect',
+      (tester) async {
+        final inboxClient = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'meng',
+            nodes: [
+              RoomNode(
+                name: 'laptop',
+                status: NodeStatus.online,
+                hostKey: 'ssh-ed25519 LAPTOP',
+                agents: [
+                  RoomAgent(
+                    tab: 't-done',
+                    title: 'Build',
+                    status: AgentStatus(state: AgentState.done),
+                    since: '2026-12-06T09:00:00Z',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final controller = await readyRoomController(client: inboxClient);
+
+        await tester.pumpWidget(shell(controller));
+        await settle(tester);
+        expect(find.byType(InboxPage), findsOneWidget);
+
+        // Open Terminal from the sole Inbox unread item (marks it read -> 0 unread).
+        await tester.tap(
+          find.byKey(const ValueKey('inbox-item:laptop:t-done')),
+        );
+        await settle(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+
+        // Open Browser from Terminal link, then tap Home.
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.deps.onOpenBrowserUrl!('http://laptop.tunn:8080');
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('browser-home-button')));
+        await settle(tester);
+
+        // Returns to Inbox (not redirected to Room despite 0 unread items) and
+        // cleans up the transient tab.
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(find.byType(InboxPage), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('inbox-appbar-web-hub')));
+        await settle(tester);
+        expect(find.text('OPEN TABS'), findsNothing);
       },
     );
 

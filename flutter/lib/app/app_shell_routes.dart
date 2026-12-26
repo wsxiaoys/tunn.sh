@@ -398,6 +398,24 @@ extension _AppShellRoutes on _AppShellState {
       roomController: widget.roomController,
       palette: widget.themeController.palette,
       onExitToHub: _navigationCoordinator.exitBrowserToHub,
+      onLastTabClosed: floatNodeId == null
+          ? null
+          : () {
+              if (!mounted || !route.isActive) return;
+              if (route.isCurrent) {
+                unawaited(Navigator.of(context).maybePop());
+              } else {
+                var passedBrowserRoute = false;
+                Navigator.of(context).popUntil((candidate) {
+                  if (passedBrowserRoute) return true;
+                  if (identical(candidate, route)) {
+                    passedBrowserRoute = true;
+                    return false;
+                  }
+                  return candidate.isFirst;
+                });
+              }
+            },
       onOpenDiagnostics: () => unawaited(_openNetworkDiagnostics()),
       onFloatToTerminal: floatNodeId == null
           ? null
@@ -648,6 +666,9 @@ extension _AppShellRoutes on _AppShellState {
   /// torn down in the background so a slow SSH close never freezes the UI.
   Future<void> _disconnect() async {
     _teardownRoomWorkspace();
+    if (mounted) {
+      Navigator.of(context).popUntil((route) => route.isFirst);
+    }
     await widget.roomController.disconnect();
   }
 }
