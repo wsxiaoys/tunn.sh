@@ -249,7 +249,7 @@ func TestExitDirectEchoGuardRevocationAndDisabled(t *testing.T) {
 	}
 }
 
-func TestExitRefusesPeerRelay(t *testing.T) {
+func TestExitUsesInRoomPeerRelayWithoutCentralRelay(t *testing.T) {
 	t.Parallel()
 	echoAddr, stopEcho := startLocalTCPEcho(t)
 	defer stopEcho()
@@ -298,8 +298,9 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 	deadPort := deadPC.LocalAddr().(*net.UDPAddr).Port
 	_ = deadPC.Close()
 
-	// 1. Client: DialExitQUIC signals peer-relay with Exit=true, ignores
-	// in-room offers (Amp=false), and never falls back to central TCP relay.
+	// 1. Client: DialExitQUIC signals peer-relay with Exit=true, uses
+	// in-room offers (Amp=false) as a blind Geneve forwarder with end-to-end
+	// tunn-exit/1 QUIC, and never falls back to central TCP relay.
 	var (
 		relayCalled atomic.Bool
 		sawExitReq  atomic.Bool
@@ -342,10 +343,18 @@ func TestExitRefusesPeerRelay(t *testing.T) {
 		PeerRelayWindow: 1 * time.Second,
 		RelayTransport:  rt,
 	})
-	if err == nil {
-		_ = ec.Close()
-		t.Fatal("DialExitQUIC succeeded over in-room peer-relay, want error")
+	if err != nil {
+		t.Fatalf("DialExitQUIC over in-room peer-relay failed: %v", err)
 	}
+	if ec.PathKind != "peer-relay" || ec.RelayName != "relay-r" {
+		_ = ec.Close()
+		t.Fatalf("got (%q, %q), want (peer-relay, relay-r)", ec.PathKind, ec.RelayName)
+	}
+	if got := ec.Conn.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPNExit {
+		_ = ec.Close()
+		t.Fatalf("NegotiatedProtocol = %q, want %q", got, link.DirectALPNExit)
+	}
+	_ = ec.Close()
 	if !relayCalled.Load() || !sawExitReq.Load() {
 		t.Fatalf("relayCalled=%v sawExitReq=%v, want both true", relayCalled.Load(), sawExitReq.Load())
 	}

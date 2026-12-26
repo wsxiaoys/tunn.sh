@@ -3,6 +3,8 @@ package dial
 import (
 	"net/netip"
 	"sync"
+	"time"
+
 	"tunn.sh/internal/x/link"
 )
 
@@ -21,13 +23,14 @@ type raceOpts struct {
 	// closes its connection and exits without canceling other in-flight stages
 	// (such as peer-relay).
 	acceptDirect func(*winner) bool
-	// skipPeerRelay, when non-empty, skips the named peer relay offer during
-	// background upgrade races so an active peer-relay session does not re-dial
-	// its own relay.
-	skipPeerRelay string
 	// skipPeerRelays, when non-empty, skips all named peer relay offers (active
 	// peer relay plus any recently degraded peer relays in cooldown).
 	skipPeerRelays map[string]bool
+	// peerRelaySignalTimeout bounds how long peerRelayStage waits for the first
+	// eligible peer-relay/AMP offer on the trickle stream. Zero follows raceCtx
+	// (used by relayFirstRace, background upgrades, downgrades, and exit mode);
+	// legacy sequential race() passes r.peerRelayWindow().
+	peerRelaySignalTimeout time.Duration
 	// skipDirectAddr, when valid, excludes direct candidates (static LAN,
 	// wanDirect, wanPunch, and dynamic prflx) matching this normalized remote
 	// AddrPort. Used when probing alternate direct candidates during direct

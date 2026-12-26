@@ -160,7 +160,11 @@ func TestPeerRelaySymmetricNAT(t *testing.T) {
 
 	// The caller's ProxyCommand stderr (captured below) carries the dial agent's
 	// TUNN_DEBUG diagnostics, so the test can prove the winning path.
+	// Disable relay-first so the sequential LAN -> WAN -> peer-relay -> relay
+	// escalation runs deterministically on localhost (where 0ms edge-first
+	// relayFirstRace starts central TCP relay concurrently at t=0).
 	t.Setenv("TUNN_DEBUG", "1")
+	t.Setenv("TUNN_RELAY_FIRST", "0")
 	pidFile := filepath.Join(t.TempDir(), "relay-pids")
 	home := m.resumeCallerHome(t, "", pidFile)
 
@@ -191,6 +195,7 @@ func TestPeerRelayFailoverToRelay(t *testing.T) {
 	m.startRoomNode(t, rn)
 
 	t.Setenv("TUNN_DEBUG", "1")
+	t.Setenv("TUNN_RELAY_FIRST", "0")
 	pidFile := filepath.Join(t.TempDir(), "relay-pids")
 	home := m.resumeCallerHome(t, "", pidFile)
 

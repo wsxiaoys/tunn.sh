@@ -721,9 +721,6 @@ type raceRun struct {
 	// probe goroutine starts; when non-nil, direct/direct-wan probes that fail
 	// it are discarded without claiming chosen or aborting in-flight peers.
 	acceptDirect func(*winner) bool
-	// skipPeerRelay, when non-empty, names the currently active peer relay to
-	// omit during background upgrade probes so we never re-dial the same relay.
-	skipPeerRelay string
 	// carryBundle holds the UDP bundle used by a Relay-First race's in-flight
 	// carryover tracks. Detached from runner.udpTransport when relay/peer-relay
 	// wins so a subsequent redialWithReason cannot disturb or be retained by a
@@ -740,36 +737,67 @@ type raceRun struct {
 	lossyNotify   chan struct{}
 }
 
+func normalizePeerRelayName(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+func normalizePeerRelaySet(in map[string]bool) map[string]bool {
+	if len(in) == 0 {
+		return nil
+	}
+	var out map[string]bool
+	for raw, skip := range in {
+		if !skip {
+			continue
+		}
+		name := normalizePeerRelayName(raw)
+		if name == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool, len(in))
+		}
+		out[name] = true
+	}
+	return out
+}
+
 func (run *raceRun) shouldSkipPeerRelay(name string) bool {
-	if run == nil || name == "" {
+	if run == nil || len(run.skipPeerRelays) == 0 {
 		return false
 	}
-	if run.skipPeerRelay != "" && run.skipPeerRelay == name {
+	norm := normalizePeerRelayName(name)
+	if norm == "" {
+		return false
+	}
+	if run.skipPeerRelays[norm] {
 		return true
 	}
-	return run.skipPeerRelays[name]
+	for raw, skip := range run.skipPeerRelays {
+		if skip && normalizePeerRelayName(raw) == norm {
+			return true
+		}
+	}
+	return false
 }
 
 func (run *raceRun) excludedPeerRelays() []string {
-	if run == nil {
+	if run == nil || len(run.skipPeerRelays) == 0 {
 		return nil
 	}
 	var seen map[string]struct{}
-	add := func(name string) {
-		name = strings.TrimSpace(name)
+	for raw, skip := range run.skipPeerRelays {
+		if !skip {
+			continue
+		}
+		name := normalizePeerRelayName(raw)
 		if name == "" {
-			return
+			continue
 		}
 		if seen == nil {
-			seen = make(map[string]struct{})
+			seen = make(map[string]struct{}, len(run.skipPeerRelays))
 		}
 		seen[name] = struct{}{}
-	}
-	add(run.skipPeerRelay)
-	for name, skip := range run.skipPeerRelays {
-		if skip {
-			add(name)
-		}
 	}
 	if len(seen) == 0 {
 		return nil

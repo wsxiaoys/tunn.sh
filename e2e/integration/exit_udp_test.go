@@ -125,7 +125,8 @@ func waitE2EActiveUDPSessions(t *testing.T, srv *exit.Server, want int) {
 
 // forcePeerRelayTransport wraps a real RelayTransport so StartPunch returns an
 // unreachable direct candidate (simulating symmetric NAT), allowing tests to
-// verify DialExitQUIC refuses to fall back to the in-room peer-relay node.
+// verify DialExitQUIC falls back to the in-room peer-relay node without using
+// the central TCP relay.
 type forcePeerRelayTransport struct {
 	inner       link.RelayTransport
 	deadPort    int
@@ -164,6 +165,25 @@ func (f *forcePeerRelayTransport) Relay(ctx context.Context, req link.RelayReq) 
 		f.exitReq.Store(true)
 	}
 	return f.inner.Relay(ctx, req)
+}
+
+func (f *forcePeerRelayTransport) RelayStream(ctx context.Context, req link.RelayReq, onOffer func(link.RelayOffer) bool) (link.RelayResp, error) {
+	f.relayCalled.Store(true)
+	if req.Exit {
+		f.exitReq.Store(true)
+	}
+	if st, ok := f.inner.(link.RelayStreamTransport); ok {
+		return st.RelayStream(ctx, req, onOffer)
+	}
+	resp, err := f.inner.Relay(ctx, req)
+	if err == nil && resp.OK && onOffer != nil {
+		for _, off := range resp.Relays {
+			if !onOffer(off) {
+				return link.RelayResp{OK: true}, nil
+			}
+		}
+	}
+	return resp, err
 }
 
 func (f *forcePeerRelayTransport) DialRelay(ctx context.Context) (link.Duplex, error) {
@@ -286,7 +306,7 @@ func TestExitUDPDirect(t *testing.T) {
 	waitE2EActiveUDPSessions(t, exitSrv, 0)
 }
 
-func TestExitNoInRoomPeerRelayFallback(t *testing.T) {
+func TestExitInRoomPeerRelayFallback(t *testing.T) {
 	t.Parallel()
 	m := newDirectMesh(t, server.Config{})
 
@@ -296,9 +316,10 @@ func TestExitNoInRoomPeerRelayFallback(t *testing.T) {
 	m.startExitRoomNode(t, target, exitSrv)
 	m.startRoomNode(t, relayNode)
 
-	// Bind and close a dead UDP port so direct candidates fail even though
-	// exit-relay is online in the room. Exit dials must ignore the in-room
-	// offer (Amp=false) and fail even though relay signaling succeeded.
+	// Bind and close a dead UDP port so direct candidates fail while
+	// exit-relay is online in the room. Exit dials must succeed over the
+	// in-room peer relay (blind Geneve forwarder with end-to-end tunn-exit/1
+	// QUIC) without ever touching the central TCP relay.
 	deadPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -329,9 +350,18 @@ func TestExitNoInRoomPeerRelayFallback(t *testing.T) {
 		PeerRelayWindow: 1 * time.Second,
 		RelayTransport:  tr,
 	})
-	if err == nil {
-		_ = ec.Close()
-		t.Fatal("DialExitQUIC succeeded over an in-room peer relay, want failure (exit only uses external relays)")
+	if err != nil {
+		t.Fatalf("DialExitQUIC over in-room peer relay failed: %v", err)
+	}
+	defer ec.Close()
+	if ec.PathKind != "peer-relay" {
+		t.Errorf("PathKind = %q, want peer-relay", ec.PathKind)
+	}
+	if ec.RelayName != "exit-relay" {
+		t.Errorf("RelayName = %q, want exit-relay", ec.RelayName)
+	}
+	if got := ec.Conn.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPNExit {
+		t.Errorf("NegotiatedProtocol = %q, want %q", got, link.DirectALPNExit)
 	}
 	if !tr.relayCalled.Load() {
 		t.Fatal("DialExitQUIC skipped peer-relay signaling, want an Exit=true RelayReq")

@@ -713,3 +713,31 @@ func TestPathControllerRouteAmpTracking(t *testing.T) {
 		t.Fatalf("after commitRedial(in-room): liveRouteState = (%q, %v), want (peer-relay, false)", kind, amp)
 	}
 }
+
+func TestPathControllerPeerRelayNameNormalization(t *testing.T) {
+	t.Parallel()
+
+	var pc pathController
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+
+	pc.setPathTier(pathPeerRelay)
+	pc.setActivePeerRelay("  Relay-Alpha  ")
+	if got := pc.activePeerRelayName(); got != "relay-alpha" {
+		t.Fatalf("activePeerRelayName = %q, want %q", got, "relay-alpha")
+	}
+	if skip := pc.skippedPeerRelays(DefaultUpgradeCooldown, now); !skip["relay-alpha"] {
+		t.Fatalf("skippedPeerRelays = %v, want relay-alpha", skip)
+	}
+
+	pc.commitPeerRelayDegrade(&winner{kind: "peer-relay", relayName: " Relay-Beta "}, " RELAY-ALPHA ", directDegradeInfo{rtt: 400 * time.Millisecond}, now)
+	if got := pc.activePeerRelayName(); got != "relay-beta" {
+		t.Fatalf("activePeerRelayName after degrade = %q, want %q", got, "relay-beta")
+	}
+	if !pc.isPeerRelayDegraded("Relay-Alpha", DefaultUpgradeCooldown, now.Add(time.Second)) {
+		t.Fatal("isPeerRelayDegraded(Relay-Alpha) = false, want true")
+	}
+	skip := pc.skippedPeerRelays(DefaultUpgradeCooldown, now.Add(time.Second))
+	if !skip["relay-alpha"] || !skip["relay-beta"] {
+		t.Fatalf("skippedPeerRelays = %v, want both relay-alpha and relay-beta", skip)
+	}
+}
