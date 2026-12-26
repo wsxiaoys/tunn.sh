@@ -13,7 +13,7 @@ extension _AppShellInbox on _AppShellState {
         onMarkUnread: _inboxCoordinator.markUnread,
         onMarkAllRead: _inboxCoordinator.markAllRead,
         onOpenItem: _onOpenInboxItem,
-        onOpenRoomTab: () => _navigationCoordinator.selectTab(1),
+        onOpenRoomTab: () => _navigationCoordinator.navigateToRoom(section: RoomSection.agents),
         onOpenAppearance: _openAppearance,
         onOpenNetwork: () => unawaited(_openNetwork()),
         networkSubtitle: formatNetworkSummary(

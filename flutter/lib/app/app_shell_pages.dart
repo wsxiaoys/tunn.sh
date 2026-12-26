@@ -27,6 +27,8 @@ extension _AppShellPages on _AppShellState {
               controller: controller,
               hasOpenWork: _hasOpenWork,
               palette: widget.themeController.palette,
+              section: _navigationCoordinator.roomSection,
+              onSectionChanged: _navigationCoordinator.setRoomSection,
               onOpenTerminal: _openTerminal,
               onCloseAgentTab: _closeRoomAgentTab,
               onOpenAppearance: _openAppearance,

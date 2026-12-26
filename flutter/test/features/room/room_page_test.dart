@@ -42,6 +42,8 @@ void main() {
     OpenTerminalCallback? onTerminal,
     ValueChanged<RoomNode>? onOpenNodeWeb,
     CloseAgentTabCallback? onCloseAgentTab,
+    RoomSection? section,
+    ValueChanged<RoomSection>? onSectionChanged,
     VoidCallback? onAppearance,
     VoidCallback? onSendFeedback,
     VoidCallback? onRoomInfo,
@@ -63,6 +65,8 @@ void main() {
         onOpenTerminal: onTerminal ?? (_, {String? initialTabId}) {},
         onOpenNodeWeb: onOpenNodeWeb,
         onCloseAgentTab: onCloseAgentTab,
+        section: section,
+        onSectionChanged: onSectionChanged,
         onOpenAppearance: onAppearance ?? () {},
         onSendFeedback: onSendFeedback,
         onOpenRoomInfo: onRoomInfo ?? () {},
@@ -1787,6 +1791,280 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('room-c-agent-1'), findsOneWidget);
         expect(find.byType(SnackBar), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'capsule section bar keeps Nodes left of Agents, shows live counts, urgent dot for blocked/error, and semantics',
+      (tester) async {
+        final controller = await readyController(const [
+          RoomNode(
+            name: 'laptop',
+            status: NodeStatus.online,
+            agents: [
+              RoomAgent(
+                tab: 't-blk',
+                title: 'approve-pr',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+              ),
+              RoomAgent(
+                tab: 't-work',
+                title: 'building',
+                status: AgentStatus(state: AgentState.working),
+              ),
+            ],
+          ),
+          RoomNode(name: 'gpu', status: NodeStatus.offline),
+        ]);
+
+        await tester.pumpWidget(wrap(controller));
+        await tester.pumpAndSettle();
+
+        final nodesSeg = find.byKey(const ValueKey('room-section-nodes'));
+        final agentsSeg = find.byKey(const ValueKey('room-section-agents'));
+        expect(nodesSeg, findsOneWidget);
+        expect(agentsSeg, findsOneWidget);
+        expect(
+          tester.getTopLeft(nodesSeg).dx,
+          lessThan(tester.getTopLeft(agentsSeg).dx),
+        );
+
+        // Separate label and count texts inside each segment.
+        expect(
+          find.descendant(of: nodesSeg, matching: find.text('Nodes')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: nodesSeg, matching: find.text('2')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: agentsSeg, matching: find.text('Agents')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: agentsSeg, matching: find.text('2')),
+          findsOneWidget,
+        );
+        // Urgent dot shown when a blocked agent is visible.
+        expect(
+          find.descendant(
+            of: agentsSeg,
+            matching: find.byKey(
+              const ValueKey('room-section-agents-urgent-dot'),
+            ),
+          ),
+          findsOneWidget,
+        );
+
+        // Semantics reflects selected state.
+        final nodesSem = tester.widget<Semantics>(
+          find
+              .ancestor(of: nodesSeg, matching: find.byType(Semantics))
+              .first,
+        );
+        final agentsSem = tester.widget<Semantics>(
+          find
+              .ancestor(of: agentsSeg, matching: find.byType(Semantics))
+              .first,
+        );
+        expect(nodesSem.properties.button, isTrue);
+        expect(nodesSem.properties.selected, isTrue);
+        expect(agentsSem.properties.button, isTrue);
+        expect(agentsSem.properties.selected, isFalse);
+
+        // Non-urgent agents (working/done/idle) do NOT show the urgent dot.
+        controller.applyWatchedRoom(
+          const RoomInfo(
+            room: 'ab12',
+            self: 'meng',
+            nodes: [
+              RoomNode(
+                name: 'laptop',
+                status: NodeStatus.online,
+                agents: [
+                  RoomAgent(
+                    tab: 't-work',
+                    title: 'building',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('room-section-agents-urgent-dot')),
+          findsNothing,
+        );
+        expect(
+          find.descendant(of: nodesSeg, matching: find.text('1')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: agentsSeg, matching: find.text('1')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'controlled section and onSectionChanged drive active Room section',
+      (tester) async {
+        final controller = await readyController(const [
+          RoomNode(
+            name: 'laptop',
+            status: NodeStatus.online,
+            agents: [
+              RoomAgent(
+                tab: 't-1',
+                title: 'active-task',
+                status: AgentStatus(state: AgentState.working),
+              ),
+            ],
+          ),
+        ]);
+
+        var currentSection = RoomSection.agents;
+        final reported = <RoomSection>[];
+        late StateSetter setHostState;
+        await tester.pumpWidget(
+          StatefulBuilder(
+            builder: (context, setState) {
+              setHostState = setState;
+              return wrap(
+                controller,
+                section: currentSection,
+                onSectionChanged: (next) {
+                  reported.add(next);
+                  setState(() => currentSection = next);
+                },
+              );
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.byKey(const ValueKey('room-section-nodes')));
+        await tester.pumpAndSettle();
+        expect(reported, [RoomSection.nodes]);
+        expect(find.text('laptop'), findsOneWidget);
+
+        setHostState(() => currentSection = RoomSection.agents);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('room-agent-row:laptop:t-1')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'capsule section bar renders without overflow at 320pt width and 3.0x text scale',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final controller = await readyController(const [
+          RoomNode(
+            name: 'laptop',
+            status: NodeStatus.online,
+            agents: [
+              RoomAgent(
+                tab: 't-err',
+                title: 'build-failed',
+                status: AgentStatus(state: AgentState.error),
+              ),
+            ],
+          ),
+        ]);
+
+        await tester.pumpWidget(
+          MediaQuery(
+            data: const MediaQueryData(
+              size: Size(320, 640),
+              textScaler: TextScaler.linear(3.0),
+            ),
+            child: wrap(controller),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(const ValueKey('room-section-tabs')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('room-section-agents-urgent-dot')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'tapping a sleeping node agent opens terminal while tapping an offline node agent shows SnackBar',
+      (tester) async {
+        final opened = <(String, String?)>[];
+        final controller = await readyController(const [
+          RoomNode(
+            name: 'sandbox',
+            status: NodeStatus.sleeping,
+            agents: [
+              RoomAgent(
+                tab: 'p-sleep',
+                title: 'waking-agent',
+                status: AgentStatus(state: AgentState.idle),
+              ),
+            ],
+          ),
+          RoomNode(
+            name: 'workstation-b',
+            status: NodeStatus.offline,
+            agents: [
+              RoomAgent(
+                tab: 'p-off',
+                title: 'stale-agent',
+                status: AgentStatus(state: AgentState.error),
+              ),
+            ],
+          ),
+        ]);
+
+        await tester.pumpWidget(
+          wrap(
+            controller,
+            onTerminal: (node, {String? initialTabId}) {
+              opened.add((node.name, initialTabId));
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('room-section-agents')));
+        await tester.pumpAndSettle();
+
+        // Sleeping node agent opens terminal with its tab id.
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:sandbox:p-sleep')),
+        );
+        await tester.pump();
+        expect(opened, [('sandbox', 'p-sleep')]);
+
+        // Offline node agent shows concise snackbar and does not open terminal.
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation-b:p-off')),
+        );
+        await tester.pump();
+        expect(opened, [('sandbox', 'p-sleep')]);
+        expect(find.text('workstation-b is offline'), findsOneWidget);
       },
     );
   });

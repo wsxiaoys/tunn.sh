@@ -5,6 +5,10 @@ import 'package:tunn_app/core/domain/agent_status.dart';
 import 'package:tunn_app/features/room/domain/room_agents_decoder.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 
+/// The active section within the Room tab (`Nodes` on the left, `Agents` on
+/// the right).
+enum RoomSection { nodes, agents }
+
 /// The tunn.sh room as `ssh tunn.sh info --json` reports it.
 ///
 /// The relay prints exactly one JSON object on stdout:
