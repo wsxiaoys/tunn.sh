@@ -92,9 +92,13 @@ func startTestUnifiedDaemon(
 		}
 	}
 	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
-	upFetchExitNodes = func(context.Context, string) ([]exitNodeInfo, error) { return nil, nil }
-	if reflect.ValueOf(upFetchRoomRoles).Pointer() == reflect.ValueOf(fetchRoomRoles).Pointer() {
-		upFetchRoomRoles = func(context.Context, string) (*roomRoles, error) { return nil, nil }
+	if reflect.ValueOf(upFetchRoomInfo).Pointer() == reflect.ValueOf(fetchRoomInfo).Pointer() {
+		if reflect.ValueOf(upFetchExitNodes).Pointer() == reflect.ValueOf(fetchRoomNodes).Pointer() {
+			upFetchExitNodes = func(context.Context, string) ([]exitNodeInfo, error) { return nil, nil }
+		}
+		if reflect.ValueOf(upFetchRoomRoles).Pointer() == reflect.ValueOf(fetchRoomRoles).Pointer() {
+			upFetchRoomRoles = func(context.Context, string) (*roomRoles, error) { return nil, nil }
+		}
 	}
 	upApplyPAC = func(string, string) (sysproxy.ApplyResult, error) {
 		return sysproxy.ApplyResult{Applied: []string{"Wi-Fi"}}, nil
@@ -1278,4 +1282,361 @@ func TestUnifiedDaemonStatusRoomRoles(t *testing.T) {
 			t.Fatalf("GET /v1/status unexpectedly included room_roles on fetch failure: %s", string(body))
 		}
 	})
+}
+
+// TestUnifiedDaemonPrefsSerializationAndRunDown verifies that concurrent
+// /v1/web, /v1/web/rewrite, and lifecycle handlers serialize prefs.json writes
+// through daemonSupervisor.prefsMu, and that `tunn down` against a live daemon
+// does not overwrite daemon-persisted prefs with a stale snapshot.
+func TestUnifiedDaemonPrefsSerializationAndRunDown(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+	if err := prefs.Save(env.DataDir(), prefs.Prefs{
+		Relay:  "tunn.sh",
+		Node:   prefs.NodePrefs{Enabled: true},
+		Device: prefs.DevicePrefs{Enabled: true},
+		Web:    prefs.WebPrefs{Enabled: false},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	panelAddr, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+	dc := newDaemonClient(sockPath)
+
+	// Concurrently mutate Web.Enabled, Web.Rewrite, and Node.Enabled.
+	var wg sync.WaitGroup
+	var errs sync.Map
+	postPanel := func(name, path, body string) {
+		defer wg.Done()
+		req, _ := http.NewRequest(http.MethodPost, "http://"+panelAddr+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			errs.Store(name, err)
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(resp.Body)
+			errs.Store(name, fmt.Errorf("status %d: %s", resp.StatusCode, string(b)))
+		}
+	}
+	wg.Add(3)
+	go postPanel("web", "/v1/web", `{"enabled":true}`)
+	go postPanel("rewrite", "/v1/web/rewrite", `{"origin":"vite.tunn:5173","enabled":true}`)
+	go func() {
+		defer wg.Done()
+		if err := dc.nodeStart(context.Background()); err != nil {
+			errs.Store("node-start", err)
+		}
+	}()
+	wg.Wait()
+	errs.Range(func(k, v any) bool {
+		t.Fatalf("%s failed: %v", k, v)
+		return false
+	})
+
+	saved, err := prefs.Load(env.DataDir())
+	if err != nil {
+		t.Fatalf("prefs.Load: %v", err)
+	}
+	if !saved.Web.Enabled {
+		t.Errorf("Web.Enabled = false after concurrent updates, want true")
+	}
+	if !saved.Web.Rewrite["vite.tunn:5173"] {
+		t.Errorf("Web.Rewrite missing vite.tunn:5173 after concurrent updates: %+v", saved.Web.Rewrite)
+	}
+	if !saved.Node.Enabled || !saved.Device.Enabled {
+		t.Errorf("Node/Device enabled = (%v, %v), want (true, true)", saved.Node.Enabled, saved.Device.Enabled)
+	}
+
+	// Now run `tunn down` against the live daemon, and simulate a concurrent
+	// prefs update during stop: verify runDown does not clobber Web.Enabled or
+	// Web.Rewrite with a stale snapshot and leaves Device.Enabled = false.
+	var errb strings.Builder
+	if code := runDown(nil, &errb); code != 0 {
+		t.Fatalf("runDown exit = %d, want 0 (stderr=%q)", code, errb.String())
+	}
+	afterDown, err := prefs.Load(env.DataDir())
+	if err != nil {
+		t.Fatalf("prefs.Load after down: %v", err)
+	}
+	if afterDown.Device.Enabled {
+		t.Errorf("Device.Enabled = true after runDown, want false")
+	}
+	if !afterDown.Node.Enabled || !afterDown.Web.Enabled || !afterDown.Web.Rewrite["vite.tunn:5173"] {
+		t.Errorf("runDown clobbered prefs: %+v", afterDown)
+	}
+}
+
+// TestUnifiedDaemonReloadNodeAfterStopTimeout verifies that if a hung Node
+// takes longer than stopNodeLocked's timeout to exit, reloadNode still starts
+// the replacement Node and the late exit of the old goroutine does not clear
+// nodeRunning.
+func TestUnifiedDaemonReloadNodeAfterStopTimeout(t *testing.T) {
+	statusEnv(t)
+	origTimeout := nodeStopTimeout
+	nodeStopTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { nodeStopTimeout = origTimeout })
+
+	var starts atomic.Int32
+	firstStarted := make(chan struct{})
+	secondStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	firstExited := make(chan struct{})
+
+	nodeFn := func(ctx context.Context, _ node.Config) error {
+		n := starts.Add(1)
+		if n == 1 {
+			close(firstStarted)
+			<-releaseFirst // intentionally ignore ctx.Done() past nodeStopTimeout
+			close(firstExited)
+			return nil
+		}
+		if n == 2 {
+			close(secondStarted)
+		}
+		<-ctx.Done()
+		return nil
+	}
+
+	panelAddr, sockPath, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nodeFn)
+	defer func() {
+		select {
+		case <-releaseFirst:
+		default:
+			close(releaseFirst)
+		}
+	}()
+
+	select {
+	case <-firstStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first node did not start")
+	}
+
+	dc := newDaemonClient(sockPath)
+	if err := dc.nodeReload(context.Background()); err != nil {
+		t.Fatalf("POST /v1/node/reload: %v", err)
+	}
+
+	// Replacement node must start even though the first node hung past timeout.
+	select {
+	case <-secondStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("replacement node did not start after stopNodeLocked timeout")
+	}
+
+	// Release the old hung node goroutine and ensure its late cleanup does NOT
+	// mark Node stopped.
+	close(releaseFirst)
+	select {
+	case <-firstExited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("old node goroutine did not exit")
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	sResp, err := http.Get("http://" + panelAddr + "/v1/status")
+	if err != nil {
+		t.Fatalf("GET /v1/status: %v", err)
+	}
+	var rep statusReport
+	if err := json.NewDecoder(sResp.Body).Decode(&rep); err != nil {
+		sResp.Body.Close()
+		t.Fatalf("decode status: %v", err)
+	}
+	sResp.Body.Close()
+	if !rep.NodeEnabled || !rep.Running {
+		t.Fatalf("after old goroutine exit: NodeEnabled=%v Running=%v, want true/true", rep.NodeEnabled, rep.Running)
+	}
+}
+
+// TestUnifiedDaemonNodeConfigFlagsAndBusyCheck verifies buildNodeConfig wires
+// supervisor flags (--port, --no-panel, --log) into ExtraDaemonArgs and sets
+// BusyCheck to reflect active Device traffic.
+func TestUnifiedDaemonNodeConfigFlagsAndBusyCheck(t *testing.T) {
+	statusEnv(t)
+	var gotCfg atomic.Pointer[node.Config]
+	started := make(chan struct{}, 1)
+
+	customLog := filepath.Join(t.TempDir(), "custom-daemon.log")
+	port := freeTestPanelPort(t)
+	_, _, _, _ = startTestUnifiedDaemon(t, daemonSupervisorConfig{
+		PanelPortOverride: port,
+		PanelPortSet:      true,
+		NoPanel:           true,
+		LogPath:           customLog,
+	}, func(ctx context.Context, cfg node.Config) error {
+		cp := cfg
+		gotCfg.Store(&cp)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil
+	})
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("node did not start")
+	}
+	cfg := gotCfg.Load()
+	if cfg == nil {
+		t.Fatal("node.Config was not captured")
+	}
+	wantExtra := []string{"--port", fmt.Sprintf("%d", port), "--no-panel", "--log", customLog}
+	if !reflect.DeepEqual(cfg.ExtraDaemonArgs, wantExtra) {
+		t.Fatalf("ExtraDaemonArgs = %v, want %v", cfg.ExtraDaemonArgs, wantExtra)
+	}
+	if cfg.BusyCheck == nil {
+		t.Fatal("BusyCheck is nil, want wired supervisor check")
+	}
+	if cfg.BusyCheck() {
+		t.Fatal("BusyCheck() = true when Device is stopped, want false")
+	}
+}
+
+// TestUnifiedDaemonSharedRoomInfoCache verifies that one `ssh <relay> info --json`
+// poll populates both /v1/status room_roles and /v1/exit nodes (even when Device
+// is stopped on a pure-Node host), and invalidates both on relay change.
+func TestUnifiedDaemonSharedRoomInfoCache(t *testing.T) {
+	statusEnv(t)
+	saveUpSeams(t)
+	upLocalNodeName = func() string { return "self-node" }
+
+	var fetchCalls atomic.Int32
+	fetchedRelays := make(chan string, 4)
+	upFetchRoomInfo = func(_ context.Context, relay string) (roomInfo, error) {
+		fetchCalls.Add(1)
+		select {
+		case fetchedRelays <- relay:
+		default:
+		}
+		if relay == "relay-b.example" {
+			return parseRoomInfo([]byte(`{
+				"self": "self-node",
+				"nodes": [
+					{"name": "self-node", "status": "online", "relay": true},
+					{"name": "beta-box", "status": "online", "relay": true, "nat": "full-cone"}
+				]
+			}`))
+		}
+		return parseRoomInfo([]byte(`{
+			"self": "self-node",
+			"nodes": [
+				{"name": "self-node", "status": "online", "relay": true},
+				{"name": "alpha-box", "status": "online", "relay": true, "nat": "full-cone"},
+				{"name": "plain-box", "status": "online", "relay": false}
+			]
+		}`))
+	}
+
+	// Pure-Node host: Node enabled, Device disabled.
+	if err := prefs.Save(env.DataDir(), prefs.Prefs{
+		Relay:  "relay-a.example",
+		Node:   prefs.NodePrefs{Enabled: true},
+		Device: prefs.DevicePrefs{Enabled: false},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	panelAddr, _, _, _ := startTestUnifiedDaemon(t, daemonSupervisorConfig{}, nil)
+
+	select {
+	case r := <-fetchedRelays:
+		if r != "relay-a.example" {
+			t.Fatalf("startup fetched relay %q, want relay-a.example", r)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("startup room info fetch did not run")
+	}
+
+	// Wait for /v1/status to expose cached room_roles (node-only).
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		resp, err := http.Get("http://" + panelAddr + "/v1/status")
+		if err != nil {
+			t.Fatalf("GET /v1/status: %v", err)
+		}
+		var rep statusReport
+		_ = json.NewDecoder(resp.Body).Decode(&rep)
+		resp.Body.Close()
+		if rep.RoomRoles != nil {
+			if rep.RoomRoles.Device || !rep.RoomRoles.Node {
+				t.Fatalf("RoomRoles = %+v, want {Device:false Node:true}", *rep.RoomRoles)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("/v1/status never exposed room_roles")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// GET /v1/exit with Device stopped must return cached peer nodes (excluding
+	// local node) WITHOUT triggering a second ssh info poll.
+	eResp, err := http.Get("http://" + panelAddr + "/v1/exit")
+	if err != nil {
+		t.Fatalf("GET /v1/exit: %v", err)
+	}
+	var ex exitStatus
+	if err := json.NewDecoder(eResp.Body).Decode(&ex); err != nil {
+		eResp.Body.Close()
+		t.Fatalf("decode /v1/exit: %v", err)
+	}
+	eResp.Body.Close()
+	if ex.Enabled || ex.Status != "idle" {
+		t.Fatalf("stopped device /v1/exit = %+v, want enabled=false status=idle", ex)
+	}
+	if len(ex.Nodes) != 2 || ex.Nodes[0].Name != "alpha-box" || ex.Nodes[1].Name != "plain-box" {
+		t.Fatalf("stopped device /v1/exit nodes = %+v, want [alpha-box, plain-box]", ex.Nodes)
+	}
+	if got := fetchCalls.Load(); got != 1 {
+		t.Fatalf("fetchCalls = %d after /v1/status + /v1/exit, want 1 shared poll", got)
+	}
+
+	// Changing relay in prefs.json must invalidate cache and fetch from the new relay.
+	if err := prefs.Save(env.DataDir(), prefs.Prefs{
+		Relay:  "relay-b.example",
+		Node:   prefs.NodePrefs{Enabled: true},
+		Device: prefs.DevicePrefs{Enabled: false},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	eResp2, err := http.Get("http://" + panelAddr + "/v1/exit")
+	if err != nil {
+		t.Fatalf("GET /v1/exit after relay change: %v", err)
+	}
+	var ex2 exitStatus
+	if err := json.NewDecoder(eResp2.Body).Decode(&ex2); err != nil {
+		eResp2.Body.Close()
+		t.Fatalf("decode /v1/exit after relay change: %v", err)
+	}
+	eResp2.Body.Close()
+	if len(ex2.Nodes) != 1 || ex2.Nodes[0].Name != "beta-box" {
+		t.Fatalf("after relay change /v1/exit nodes = %+v, want [beta-box]", ex2.Nodes)
+	}
+	if got := fetchCalls.Load(); got != 2 {
+		t.Fatalf("fetchCalls = %d after relay change, want 2", got)
+	}
+}
+
+func TestParseRoomInfoFailOpenRolesWithNodes(t *testing.T) {
+	info, err := parseRoomInfo([]byte(`{
+		"self": "unknown-caller",
+		"nodes": [{"name": "peer-a", "status": "online", "relay": true}]
+	}`))
+	if err != nil {
+		t.Fatalf("parseRoomInfo: %v", err)
+	}
+	if info.Roles != nil {
+		t.Fatalf("Roles = %+v, want nil (fail-open)", info.Roles)
+	}
+	if len(info.Nodes) != 1 || info.Nodes[0].Name != "peer-a" {
+		t.Fatalf("Nodes = %+v, want [peer-a]", info.Nodes)
+	}
 }

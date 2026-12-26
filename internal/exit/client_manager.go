@@ -288,6 +288,21 @@ func (c *Client) RemoteIP() netip.Addr {
 	return cached
 }
 
+// ActiveStreams reports the number of live outbound TCP/UDP streams currently
+// using the active or retiring exit sessions.
+func (c *Client) ActiveStreams() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	if c.sess != nil {
+		n += c.sess.active
+	}
+	for ms := range c.retiring {
+		n += ms.active
+	}
+	return n
+}
+
 // State returns a consistent snapshot of the selected node, status, and last error.
 func (c *Client) State() ClientState {
 	c.mu.Lock()

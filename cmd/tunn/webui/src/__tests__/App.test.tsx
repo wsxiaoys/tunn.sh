@@ -1882,4 +1882,100 @@ describe("tunn up React control room", () => {
     fireEvent.keyDown(topoTab, { key: "End" });
     expect(nodeTab).toHaveAttribute("aria-selected", "true");
   });
+
+  it("shows stopped state and disables ProxyCard mutation controls when device is stopped", async () => {
+    window.history.replaceState({}, "", "/#topology");
+    const status = makeStatus({
+      status: {
+        running: true,
+        node_enabled: true,
+        device_enabled: false,
+        room_roles: { device: true, node: true },
+      },
+      device: {
+        running: false,
+        web_enabled: false,
+        pac_state: "off",
+        rewrite: { "manual.tunn:3000": true },
+        recent_origins: [
+          { origin: "vite.tunn:5173", last_status: 403, rewrite_enabled: false },
+        ],
+      },
+    });
+    const postCalls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.method === "POST") {
+          postCalls.push(url);
+          return jsonResponse({ error: "device subsystem is stopped" }, 409);
+        }
+        if (url === "/v1/status") return jsonResponse(status);
+        if (url.startsWith("/v1/exit")) {
+          return jsonResponse({
+            enabled: false,
+            status: "idle",
+            nodes: [
+              { name: "alpha", status: "online", relay: true, nat: "full-cone" },
+            ],
+          });
+        }
+        if (url === "/v1/ping") return jsonResponse({ results: {} });
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    const { container } = render(<App />);
+
+    // TopologyView Local Proxy KPI plate shows STOPPED + inactive
+    await waitFor(() =>
+      expect(container.querySelector("#kpi-local-proxy")).toHaveTextContent(
+        "STOPPED",
+      ),
+    );
+    const localProxyPlate = container
+      .querySelector("#kpi-local-proxy")!
+      .closest(".kpi-plate") as HTMLElement;
+    expect(within(localProxyPlate).getByText("inactive")).toBeInTheDocument();
+
+    // Switch to Device tab to inspect ProxyCard
+    fireEvent.click(screen.getByRole("tab", { name: "Device" }));
+    const proxyCard = await screen.findByRole("region", { name: "Proxy" });
+
+    const modePill = proxyCard.querySelector("#proxy-mode-pill") as HTMLElement;
+    expect(modePill).toHaveTextContent("Stopped");
+    expect(modePill).toHaveClass("pill-muted");
+    expect(modePill).not.toHaveClass("pill-ok");
+    expect(proxyCard.querySelector("#proxy-hint")).toHaveTextContent(
+      /Device subsystem is stopped/i,
+    );
+
+    const webToggle = proxyCard.querySelector("#web-toggle") as HTMLButtonElement;
+    const exitToggle = proxyCard.querySelector("#exit-toggle") as HTMLButtonElement;
+    const exitSelect = proxyCard.querySelector("#exit-node-select") as HTMLSelectElement;
+    const rewriteDefault = proxyCard.querySelector("#rewrite-default-toggle") as HTMLButtonElement;
+    const rewriteAddInput = proxyCard.querySelector("#rewrite-add-input") as HTMLInputElement;
+    const rewriteAddBtn = proxyCard.querySelector("#rewrite-add-btn") as HTMLButtonElement;
+    const rewriteResetBtn = proxyCard.querySelector(".rewrite-reset-btn") as HTMLButtonElement;
+    const rewriteSwitches = Array.from(
+      proxyCard.querySelectorAll<HTMLButtonElement>(".rewrite-switch"),
+    );
+
+    expect(webToggle).toBeDisabled();
+    expect(exitToggle).toBeDisabled();
+    expect(exitSelect).toBeDisabled();
+    expect(rewriteDefault).toBeDisabled();
+    expect(rewriteAddInput).toBeDisabled();
+    expect(rewriteAddBtn).toBeDisabled();
+    expect(rewriteResetBtn).toBeDisabled();
+    expect(rewriteSwitches.length).toBeGreaterThan(0);
+    for (const sw of rewriteSwitches) {
+      expect(sw).toBeDisabled();
+    }
+
+    // Attempting to submit the rewrite form must not fire a 409 POST
+    fireEvent.submit(proxyCard.querySelector("#rewrite-add-form")!);
+    expect(postCalls).toEqual([]);
+  });
 });

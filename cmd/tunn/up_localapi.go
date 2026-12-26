@@ -187,7 +187,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		}
 		rt.webEnabled = true
 		rt.pacResult = res
-		if err := updateWebEnabledPref(true); err != nil {
+		if err := rt.updatePrefs(func(p *prefs.Prefs) { p.Web.Enabled = true }); err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: save prefs.json failed: %v\n", err)
 		}
 		resp.Applied = res.Applied
@@ -212,7 +212,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		}
 		rt.webEnabled = false
 		rt.pacResult = sysproxy.ApplyResult{}
-		if err := updateWebEnabledPref(false); err != nil {
+		if err := rt.updatePrefs(func(p *prefs.Prefs) { p.Web.Enabled = false }); err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: save prefs.json failed: %v\n", err)
 		}
 		resp.PACState = "off"
@@ -225,16 +225,6 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(&resp)
-}
-
-func updateWebEnabledPref(enabled bool) error {
-	dataDir := env.DataDir()
-	p, err := prefs.Load(dataDir)
-	if err != nil {
-		return err
-	}
-	p.Web.Enabled = enabled
-	return prefs.Save(dataDir, p)
 }
 
 type webRewriteReq struct {
@@ -286,41 +276,38 @@ func (rt *upRuntime) handleWebRewrite(w http.ResponseWriter, r *http.Request) {
 	default:
 	}
 
-	dataDir := env.DataDir()
-	p, err := prefs.Load(dataDir)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("load prefs: %v", err))
-		return
-	}
-	rules := maps.Clone(p.Web.Rewrite)
-	if rules == nil {
-		rules = make(map[string]bool)
-	}
-	if req.Default != nil {
-		if *req.Default {
-			rules[prefs.RewriteWildcard] = true
-		} else {
-			delete(rules, prefs.RewriteWildcard)
+	var updatedRewrite map[string]bool
+	if err := rt.updatePrefs(func(p *prefs.Prefs) {
+		rules := maps.Clone(p.Web.Rewrite)
+		if rules == nil {
+			rules = make(map[string]bool)
 		}
-	}
-	if normOrigin != "" {
-		if req.Remove {
-			delete(rules, normOrigin)
-		} else {
-			rules[normOrigin] = *req.Enabled
+		if req.Default != nil {
+			if *req.Default {
+				rules[prefs.RewriteWildcard] = true
+			} else {
+				delete(rules, prefs.RewriteWildcard)
+			}
 		}
-	}
-	p.Web.Rewrite = prefs.NormalizeRewrite(rules)
-	if err := prefs.Save(dataDir, p); err != nil {
+		if normOrigin != "" {
+			if req.Remove {
+				delete(rules, normOrigin)
+			} else {
+				rules[normOrigin] = *req.Enabled
+			}
+		}
+		p.Web.Rewrite = prefs.NormalizeRewrite(rules)
+		updatedRewrite = maps.Clone(p.Web.Rewrite)
+	}); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save prefs: %v", err))
 		return
 	}
-	rt.proxy.SetRewriteRules(p.Web.Rewrite)
+	rt.proxy.SetRewriteRules(updatedRewrite)
 	if rt.exitSrv != nil {
 		rt.exitSrv.RefreshTunnRewrite()
 	}
 
-	out := p.Web.Rewrite
+	out := updatedRewrite
 	if out == nil {
 		out = map[string]bool{}
 	}

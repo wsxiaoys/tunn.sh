@@ -256,9 +256,18 @@ func runDown(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh: left "+s+" alone (changed since tunn applied it)")
 	}
 
-	if p.Device.Enabled || prefsExistsErr == nil {
-		p.Device.Enabled = false
-		if err := prefs.Save(dataDir, p); err != nil {
+	// When the daemon was live, dc.deviceStop() already persisted
+	// Device.Enabled = false under the daemon's prefs mutex. Only persist
+	// locally on the offline fallback path, reloading fresh prefs first so we
+	// never clobber concurrent edits with a stale snapshot.
+	if !daemonLive && (hadDevicePref || prefsExistsErr == nil) {
+		fresh, err := prefs.Load(dataDir)
+		if err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: down: prefs:", err)
+			return exitErr
+		}
+		fresh.Device.Enabled = false
+		if err := prefs.Save(dataDir, fresh); err != nil {
 			fmt.Fprintln(stderr, "tunn.sh: down: prefs:", err)
 			return exitErr
 		}

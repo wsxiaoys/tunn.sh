@@ -22,6 +22,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/prefs"
@@ -1440,5 +1441,124 @@ func TestSelfUpgradeRefreshFailureDoesNotAbort(t *testing.T) {
 	}
 	if !strings.Contains(h.logString(), "refreshing the systemd unit") {
 		t.Errorf("expected refresh error to be logged, got %q", h.logString())
+	}
+}
+
+// Active inbound Exit QUIC sessions must block self-upgrade while live and
+// trigger the deferred upgrade as soon as the session ends.
+func TestUpgradeDeferredWhileExitInboundActive(t *testing.T) {
+	t.Parallel()
+	p := newUpgradeProbe(t)
+	var log bytes.Buffer
+	srv := p.server(t, &log)
+	srv.quietWindow = 5 * time.Second
+	srv.quietCheck = 0 // rely on untrackExitConn triggering upgradeIfIdle
+
+	_, devSigner, devKey, devFP := genTestKey(t)
+	devSSHPub := devSigner.PublicKey()
+	srv.setKeys([]string{devKey})
+
+	q := new(quic.Conn)
+	if !srv.authExitConnWithRoute(devSSHPub.Marshal(), devFP, q, "direct-lan", func() {}) {
+		t.Fatal("authExitConnWithRoute returned false")
+	}
+
+	if n, _ := srv.busySessions(); n != 1 {
+		t.Fatalf("busySessions() = %d, want 1 while inbound exit session active", n)
+	}
+
+	srv.upgradeOnWelcome(p.config(t), "bbbb")
+	if p.execCount() != 0 {
+		t.Fatalf("execCount = %d while inbound exit active, want 0", p.execCount())
+	}
+	if got := pending(srv); got != "bbbb" {
+		t.Fatalf("pendingBuild = %q, want bbbb", got)
+	}
+
+	// Ending the inbound exit session must immediately fire the deferred upgrade.
+	srv.untrackExitConn(devFP, q)
+	eventually(t, 3*time.Second, "deferred upgrade did not fire after untrackExitConn", func() bool {
+		return p.execCount() == 1
+	})
+}
+
+// Config.BusyCheck (used by the unified daemon supervisor for active Device
+// exit/proxy sessions) must defer self-upgrade while true and allow it once false.
+func TestUpgradeDeferredWhileBusyCheckActive(t *testing.T) {
+	t.Parallel()
+	p := newUpgradeProbe(t)
+	var log bytes.Buffer
+	srv := p.server(t, &log)
+	srv.quietWindow = 50 * time.Millisecond
+	srv.quietCheck = 15 * time.Millisecond
+
+	var busy atomic.Bool
+	busy.Store(true)
+	srv.busyCheck = busy.Load
+
+	if n, _ := srv.busySessions(); n != 1 {
+		t.Fatalf("busySessions() = %d, want 1 when BusyCheck() is true", n)
+	}
+
+	srv.upgradeOnWelcome(p.config(t), "bbbb")
+	if p.execCount() != 0 {
+		t.Fatalf("execCount = %d while BusyCheck() is true, want 0", p.execCount())
+	}
+
+	busy.Store(false)
+	eventually(t, 3*time.Second, "deferred upgrade did not fire after BusyCheck cleared", func() bool {
+		return p.execCount() == 1
+	})
+}
+
+// ExtraDaemonArgs preserves unified daemon supervisor flags (--port, --no-panel,
+// --log) across self-upgrade re-exec without duplicating --log on Windows.
+func TestSelfUpgradePreservesExtraDaemonArgs(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	var gotArgv []string
+	cfg := Config{
+		CacheDir: dir,
+		Server:   "tunn.sh",
+		ExtraDaemonArgs: []string{
+			"--port", "23456",
+			"--no-panel",
+			"--log", "/var/log/tunn-custom.log",
+		},
+		hooks: &nodeHooks{
+			downloadClient: func(_ context.Context, _ Config, _ string) error { return nil },
+			reapChildren:   func(time.Duration) {},
+			execSelf: func(_ string, argv, _ []string) error {
+				gotArgv = append([]string(nil), argv...)
+				return nil
+			},
+		},
+	}
+	if err := selfUpgrade(cfg, "bbbb"); err != nil {
+		t.Fatalf("selfUpgrade: %v", err)
+	}
+	want := []string{
+		filepath.Join(dir, "tunn"),
+		"_daemon",
+		"--relay", "tunn.sh",
+		"--port", "23456",
+		"--no-panel",
+		"--log", "/var/log/tunn-custom.log",
+	}
+	if !slices.Equal(gotArgv, want) {
+		t.Fatalf("exec argv = %v, want %v", gotArgv, want)
+	}
+
+	// windowsDaemonSpec must not duplicate --log when already present in ExtraDaemonArgs.
+	winSpec := windowsDaemonSpec(daemonSpec(cfg, filepath.Join(dir, "tunn.exe")), false)
+	logFlags := 0
+	for _, a := range winSpec.Argv {
+		if a == "--log" || strings.HasPrefix(a, "--log=") {
+			logFlags++
+		}
+	}
+	if logFlags != 1 {
+		t.Fatalf("windowsDaemonSpec duplicated --log (%d times): %v", logFlags, winSpec.Argv)
 	}
 }

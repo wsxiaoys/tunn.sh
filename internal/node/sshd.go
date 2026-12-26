@@ -213,6 +213,10 @@ type innerServer struct {
 	// key fingerprint so setKeys revocation immediately closes them.
 	exitRegistry *exit.Registry
 
+	// busyCheck optionally reports external host activity (e.g. unified daemon
+	// Device Exit/proxy traffic) that should defer self-upgrade.
+	busyCheck func() bool
+
 	// ctx is the daemon lifecycle context, set in Run (nil in bare unit tests).
 	ctx context.Context
 
@@ -306,9 +310,11 @@ func (s *innerServer) setKeys(lines []string) {
 			revoked = append(revoked, sc)
 		}
 	}
+	exitRevoked := false
 	for qc, tr := range s.exitInbound {
 		if !fps[tr.fp] {
 			delete(s.exitInbound, qc)
+			exitRevoked = true
 		}
 	}
 	s.mu.Unlock()
@@ -338,6 +344,9 @@ func (s *innerServer) setKeys(lines []string) {
 		_ = sc.Close()
 	}
 	s.publishInboundSessions()
+	if exitRevoked {
+		s.upgradeIfIdle()
+	}
 }
 
 // authExitConn checks whether pubKeyWire / fp is currently authorized and, if
@@ -377,6 +386,7 @@ func (s *innerServer) untrackExitConn(fp string, conn *quic.Conn) {
 	delete(s.exitInbound, conn)
 	s.mu.Unlock()
 	s.publishInboundSessions()
+	s.upgradeIfIdle()
 }
 
 // removedKey reports whether fps is missing a key that prevFps held: a caller

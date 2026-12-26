@@ -169,6 +169,15 @@ function applyExitData(
   };
 }
 
+export const MAX_LOG_LINES = 1000;
+
+function appendLogLine(lines: string[], line: string): string[] {
+  const next = [...lines, line];
+  return next.length > MAX_LOG_LINES
+    ? next.slice(next.length - MAX_LOG_LINES)
+    : next;
+}
+
 export function normalizePingKey(target: string): string {
   return target.trim().replace(/\.tunn$/i, "").toLowerCase();
 }
@@ -395,7 +404,7 @@ export function reducer(state: AppState, action: Action): AppState {
         ...state,
         logs: {
           ...state.logs,
-          lines: [...state.logs.lines, action.line],
+          lines: appendLogLine(state.logs.lines, action.line),
         },
       };
 
@@ -441,7 +450,7 @@ export function reducer(state: AppState, action: Action): AppState {
         ...state,
         nodeLogs: {
           ...state.nodeLogs,
-          lines: [...state.nodeLogs.lines, action.line],
+          lines: appendLogLine(state.nodeLogs.lines, action.line),
         },
       };
 

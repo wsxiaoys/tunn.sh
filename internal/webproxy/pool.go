@@ -249,6 +249,20 @@ func (p *pool) acquire(ctx context.Context, node string) (*nodeBackend, error) {
 	return b, nil
 }
 
+// activeConns returns the total number of in-flight connections across all
+// pooled node backends.
+func (p *pool) activeConns() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, b := range p.nodes {
+		b.mu.Lock()
+		n += b.active
+		b.mu.Unlock()
+	}
+	return n
+}
+
 // release drops one registered use of a backend.
 func (p *pool) release(b *nodeBackend) {
 	b.mu.Lock()

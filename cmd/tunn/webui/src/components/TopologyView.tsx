@@ -106,6 +106,7 @@ export function TopologyView({
     : [];
 
   // KPI computations
+  const deviceRunning = Boolean(status?.device?.running);
   const proxyListen =
     exitData?.listen || status?.device?.exit?.listen || "127.0.0.1:22880";
   const exitPath = formatExitPathHeadline(exitData?.enabled, exitData?.status);
@@ -123,12 +124,18 @@ export function TopologyView({
         <div className="kpi-plate">
           <span className="label">Local Proxy</span>
           <span className="kpi-value num" id="kpi-local-proxy">
-            {proxyListen}
+            {deviceRunning ? proxyListen : status ? "STOPPED" : "—"}
           </span>
           <div className="kpi-sub">
-            <span>{exitData?.enabled ? "*.tunn + exit" : "*.tunn"}</span>
-            <span>·</span>
-            <span>PAC {status?.device?.pac_state || "off"}</span>
+            {deviceRunning ? (
+              <>
+                <span>{exitData?.enabled ? "*.tunn + exit" : "*.tunn"}</span>
+                <span>·</span>
+                <span>PAC {status?.device?.pac_state || "off"}</span>
+              </>
+            ) : (
+              <StatusLamp variant="muted" label="inactive" compact />
+            )}
           </div>
         </div>
 
