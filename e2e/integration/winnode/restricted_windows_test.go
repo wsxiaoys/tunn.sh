@@ -31,6 +31,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/selfupdate"
+	"tunn.sh/internal/testport"
 	"tunn.sh/internal/usersvc"
 )
 
@@ -335,28 +336,59 @@ func TestRestrictedWindowsNodeE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	const maxRelayBindAttempts = 5
+	var srvCmd *exec.Cmd
 	var srvLog syncBuf
-	srvCmd := exec.Command(builtServerBin,
-		"--addr", fmt.Sprintf("127.0.0.1:%d", sshPort),
-		"--web-addr", fmt.Sprintf("127.0.0.1:%d", wsPort),
-		"--rooms", roomsDir,
-		"--key", filepath.Join(workDir, "relay_host_ed25519"),
-		"--public", "tunn.sh",
-	)
-	srvCmd.Stdout = &srvLog
-	srvCmd.Stderr = &srvLog
-	if err := srvCmd.Start(); err != nil {
-		t.Fatalf("start local relay: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = srvCmd.Process.Kill()
-		_ = srvCmd.Wait()
-		if t.Failed() {
-			t.Logf("relay server log:\n%s", srvLog.String())
+	relayStarted := false
+	for attempt := range maxRelayBindAttempts {
+		if attempt > 0 {
+			sshPort = freeLoopbackPort(t)
+			wsPort = freeLoopbackPort(t)
 		}
-	})
-	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", sshPort), 15*time.Second, &srvLog)
-	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", wsPort), 15*time.Second, &srvLog)
+		var attemptLog syncBuf
+		cmd := exec.Command(builtServerBin,
+			"--addr", fmt.Sprintf("127.0.0.1:%d", sshPort),
+			"--web-addr", fmt.Sprintf("127.0.0.1:%d", wsPort),
+			"--rooms", roomsDir,
+			"--key", filepath.Join(workDir, "relay_host_ed25519"),
+			"--public", "tunn.sh",
+		)
+		cmd.Stdout = &attemptLog
+		cmd.Stderr = &attemptLog
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start local relay: %v", err)
+		}
+		exitCh := make(chan error, 1)
+		go func() { exitCh <- cmd.Wait() }()
+
+		sshAddr := fmt.Sprintf("127.0.0.1:%d", sshPort)
+		wsAddr := fmt.Sprintf("127.0.0.1:%d", wsPort)
+		ready, exitedEarly := waitTCPPairOrExit(sshAddr, wsAddr, 15*time.Second, exitCh)
+		if ready {
+			srvCmd = cmd
+			_, _ = srvLog.Write([]byte(attemptLog.String()))
+			relayStarted = true
+			t.Cleanup(func() {
+				_ = cmd.Process.Kill()
+				<-exitCh
+				if t.Failed() {
+					t.Logf("relay server log:\n%s", attemptLog.String())
+				}
+			})
+			break
+		}
+		if !exitedEarly {
+			_ = cmd.Process.Kill()
+			<-exitCh
+			t.Fatalf("relay server did not open %s and %s within 15s:\n%s", sshAddr, wsAddr, attemptLog.String())
+		}
+		if !testport.IsAddrInUseString(attemptLog.String()) {
+			t.Fatalf("relay server exited before ready on %s / %s:\n%s", sshAddr, wsAddr, attemptLog.String())
+		}
+	}
+	if !relayStarted || srvCmd == nil {
+		t.Fatalf("relay server failed with bind collision after %d attempts", maxRelayBindAttempts)
+	}
 
 	// 3. Start tunn.exe _daemon strictly under tunn_lowpriv pointed at deadPort
 	//    with TUNN_SSH_443=auto and TUNN_SSH_443_URL=ws://127.0.0.1:<wsPort>.
@@ -1063,13 +1095,34 @@ func waitCleanOutputFrom(t *testing.T, buf *syncBuf, offset int, substr string, 
 
 func freeLoopbackPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	return testport.FreeTCPPortPair(t)
+}
+
+func waitTCPPairOrExit(addr1, addr2 string, timeout time.Duration, exitCh <-chan error) (ready, exitedEarly bool) {
+	tryDial := func(addr string) bool {
+		c, err := net.DialTimeout("tcp", addr, 250*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return true
+		}
+		return false
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if tryDial(addr1) && tryDial(addr2) {
+			return true, false
+		}
+		select {
+		case <-exitCh:
+			return false, true
+		case <-deadline.C:
+			return false, false
+		case <-ticker.C:
+		}
+	}
 }
 
 func waitTCP(t *testing.T, addr string, timeout time.Duration, log *syncBuf) {

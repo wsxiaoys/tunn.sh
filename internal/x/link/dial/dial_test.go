@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"tunn.sh/internal/x/link"
 	"tunn.sh/internal/x/netiface"
@@ -166,23 +167,32 @@ func TestStunLegs(t *testing.T) {
 // probing the srflx.
 func TestRaceSkipsWanWhenNotPunchable(t *testing.T) {
 	t.Parallel()
-	r := &runner{cfg: Config{Target: "x", HeadStart: 50 * time.Millisecond, WanWindow: 700 * time.Millisecond}}
-	relayCh := make(chan struct{}, 1)
-	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+	synctest.Test(t, func(t *testing.T) {
+		r := &runner{cfg: Config{Target: "x", HeadStart: 50 * time.Millisecond, WanWindow: 700 * time.Millisecond}}
+		relayCh := make(chan struct{}, 1)
+		r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
-	p := peer{wan: false, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	start := time.Now()
-	go func() { _, _ = r.race(ctx, p) }()
-	select {
-	case <-relayCh:
-		if d := time.Since(start); d > 400*time.Millisecond {
-			t.Errorf("relay started after %s; a non-punchable node should skip the WAN window", d)
+		p := peer{wan: false, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		raceDone := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(raceDone)
+			_, _ = r.race(ctx, p)
+		}()
+		defer func() {
+			cancel()
+			<-raceDone
+		}()
+		select {
+		case <-relayCh:
+			if d := time.Since(start); d > 400*time.Millisecond {
+				t.Errorf("relay started after %s; a non-punchable node should skip the WAN window", d)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("relay was not started; WAN window was not skipped")
 		}
-	case <-time.After(1 * time.Second):
-		t.Fatal("relay was not started; WAN window was not skipped")
-	}
+	})
 }
 
 // TestRaceUsesWanWindowWhenPunchable: with a punchable node and a srflx
@@ -190,24 +200,33 @@ func TestRaceSkipsWanWhenNotPunchable(t *testing.T) {
 // gets its chance).
 func TestRaceUsesWanWindowWhenPunchable(t *testing.T) {
 	t.Parallel()
-	r := &runner{cfg: Config{Target: "x", HeadStart: 30 * time.Millisecond, WanWindow: 300 * time.Millisecond}}
-	relayCh := make(chan struct{}, 1)
-	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+	synctest.Test(t, func(t *testing.T) {
+		r := &runner{cfg: Config{Target: "x", HeadStart: 30 * time.Millisecond, WanWindow: 300 * time.Millisecond}}
+		relayCh := make(chan struct{}, 1)
+		r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
-	p := peer{wan: true, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	start := time.Now()
-	go func() { _, _ = r.race(ctx, p) }()
-	select {
-	case <-relayCh:
-		d := time.Since(start)
-		if d < 250*time.Millisecond {
-			t.Errorf("relay started after %s; want the WAN window (~300ms) to elapse first", d)
+		p := peer{wan: true, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		raceDone := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(raceDone)
+			_, _ = r.race(ctx, p)
+		}()
+		defer func() {
+			cancel()
+			<-raceDone
+		}()
+		select {
+		case <-relayCh:
+			d := time.Since(start)
+			if d < 300*time.Millisecond {
+				t.Errorf("relay started after %s; want the WAN window (300ms) to elapse first", d)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("relay was never started")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("relay was never started")
-	}
+	})
 }
 
 // TestRaceSkipsHeadStartWithoutLocalLan: a node on another network still
@@ -215,24 +234,33 @@ func TestRaceUsesWanWindowWhenPunchable(t *testing.T) {
 // so the race must not spend the head start before escalating to the relay.
 func TestRaceSkipsHeadStartWithoutLocalLan(t *testing.T) {
 	t.Parallel()
-	r := &runner{cfg: Config{Target: "x", HeadStart: 600 * time.Millisecond}}
-	relayCh := make(chan struct{}, 1)
-	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+	synctest.Test(t, func(t *testing.T) {
+		r := &runner{cfg: Config{Target: "x", HeadStart: 600 * time.Millisecond}}
+		relayCh := make(chan struct{}, 1)
+		r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
-	// A private address that cannot share a subnet with any real interface.
-	p := peer{cands: []link.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 9}}}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	start := time.Now()
-	go func() { _, _ = r.race(ctx, p) }()
-	select {
-	case <-relayCh:
-		if d := time.Since(start); d > 300*time.Millisecond {
-			t.Errorf("relay started after %s; a non-local LAN candidate must not get the 600ms head start", d)
+		// A private address that cannot share a subnet with any real interface.
+		p := peer{cands: []link.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 9}}}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		raceDone := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(raceDone)
+			_, _ = r.race(ctx, p)
+		}()
+		defer func() {
+			cancel()
+			<-raceDone
+		}()
+		select {
+		case <-relayCh:
+			if d := time.Since(start); d > 300*time.Millisecond {
+				t.Errorf("relay started after %s; a non-local LAN candidate must not get the 600ms head start", d)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("relay was never started")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("relay was never started")
-	}
+	})
 }
 
 // TestRaceKeepsHeadStartForLocalLan: a loopback (same-host) host candidate, and
@@ -247,23 +275,32 @@ func TestRaceKeepsHeadStartForLocalLan(t *testing.T) {
 	for _, host := range hosts {
 		t.Run(host, func(t *testing.T) {
 			t.Parallel()
-			r := &runner{cfg: Config{Target: "x", HeadStart: 300 * time.Millisecond}}
-			relayCh := make(chan struct{}, 1)
-			r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+			synctest.Test(t, func(t *testing.T) {
+				r := &runner{cfg: Config{Target: "x", HeadStart: 300 * time.Millisecond}}
+				relayCh := make(chan struct{}, 1)
+				r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
-			p := peer{cands: []link.Candidate{{Type: "host", Host: host, Port: 9}}}
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			start := time.Now()
-			go func() { _, _ = r.race(ctx, p) }()
-			select {
-			case <-relayCh:
-				if d := time.Since(start); d < 250*time.Millisecond {
-					t.Errorf("relay started after %s; a local LAN candidate should get the full 300ms head start", d)
+				p := peer{cands: []link.Candidate{{Type: "host", Host: host, Port: 9}}}
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				raceDone := make(chan struct{})
+				start := time.Now()
+				go func() {
+					defer close(raceDone)
+					_, _ = r.race(ctx, p)
+				}()
+				defer func() {
+					cancel()
+					<-raceDone
+				}()
+				select {
+				case <-relayCh:
+					if d := time.Since(start); d < 300*time.Millisecond {
+						t.Errorf("relay started after %s; a local LAN candidate should get the full 300ms head start", d)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("relay was never started")
 				}
-			case <-time.After(time.Second):
-				t.Fatal("relay was never started")
-			}
+			})
 		})
 	}
 }

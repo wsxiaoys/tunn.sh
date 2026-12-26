@@ -477,11 +477,16 @@ func TestColdStartRunRaceCleanWinnerBeatsLossyWinner(t *testing.T) {
 	t.Cleanup(r.shutdownUDP)
 	r.tlsx = pinTLSDirect(key.Public().(ed25519.PublicKey), "", 0)
 
-	// Release the clean relay shortly after the lossy direct handshake settles.
-	go func() {
-		time.Sleep(500 * time.Millisecond)
-		close(relayCh)
-	}()
+	// Release the clean relay deterministically the instant runRace defers the
+	// lossy direct winner and arms LossyGraceWindow.
+	var releaseOnce sync.Once
+	r.newTimer = func(d time.Duration) (<-chan time.Time, func() bool) {
+		if d == r.cfg.LossyGraceWindow {
+			releaseOnce.Do(func() { close(relayCh) })
+		}
+		tm := time.NewTimer(d)
+		return tm.C, tm.Stop
+	}
 
 	p := peer{cands: []link.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.Port}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)

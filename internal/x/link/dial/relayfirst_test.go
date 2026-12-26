@@ -57,38 +57,47 @@ func TestRelayFirstEnabled(t *testing.T) {
 // is handed back for the in-flight direct attempt.
 func TestRelayFirstInstantRelay(t *testing.T) {
 	t.Parallel()
-	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
-	r := newPeerRelayRunner(t, Config{
-		Target: "x", HeadStart: 20 * time.Millisecond,
-		WanWindow: 700 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond,
-	}, tr)
-	r.cfg.Cache = newMemCacheStore()
-	r.cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
-		ch <- &winner{kind: "relay", rw: nopDuplex{}}
-	}
+	synctest.Test(t, func(t *testing.T) {
+		tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
+		r, shutdown := newSynctestPeerRelayRunner(t, Config{
+			Target: "x", HeadStart: 20 * time.Millisecond,
+			WanWindow: 700 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond,
+		}, tr)
+		defer shutdown()
+		r.cfg.Cache = newMemCacheStore()
+		r.cfg.startRelayFn = func(_ context.Context, ch chan<- *winner) {
+			ch <- &winner{kind: "relay", rw: nopDuplex{}}
+		}
 
-	// A blackholed WAN candidate: the direct track can never win, so the relay
-	// must win the race on its own.
-	p := peer{wan: true, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
+		// A blackholed WAN candidate: the direct track can never win, so the relay
+		// must win the race on its own.
+		p := peer{wan: true, cands: []link.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
 
-	start := time.Now()
-	w, carry, err := r.relayFirstRace(ctx, p)
-	if err != nil {
-		t.Fatalf("relayFirstRace: %v", err)
-	}
-	if d := time.Since(start); d > 300*time.Millisecond {
-		t.Errorf("relay won after %s; Relay-First must not wait out the WAN (700ms) + peer-relay (600ms) windows", d)
-	}
-	if w == nil || w.kind != "relay" {
-		t.Fatalf("winner = %+v, want the relay", w)
-	}
-	if carry == nil {
-		t.Fatal("relayFirstRace returned a nil carry; the in-flight direct attempt must be handed to pipeResume")
-	}
-	eventually(t, time.Second, "peer-relay signaling to be launched concurrently", func() bool {
-		return tr.calls.Load() >= 1
+		start := time.Now()
+		w, carry, err := r.relayFirstRace(ctx, p)
+		if err != nil {
+			t.Fatalf("relayFirstRace: %v", err)
+		}
+		if d := time.Since(start); d > 300*time.Millisecond {
+			t.Errorf("relay won after %s; Relay-First must not wait out the WAN (700ms) + peer-relay (600ms) windows", d)
+		}
+		if w == nil || w.kind != "relay" {
+			t.Fatalf("winner = %+v, want the relay", w)
+		}
+		if carry == nil {
+			t.Fatal("relayFirstRace returned a nil carry; the in-flight direct attempt must be handed to pipeResume")
+		}
+		synctest.Wait()
+		if tr.calls.Load() < 1 {
+			t.Fatal("peer-relay signaling was not launched concurrently")
+		}
+		// Cancel and drain the carryover tracker cleanly before the synctest bubble exits.
+		cancel()
+		for cw := range carry {
+			cw.close()
+		}
 	})
 }
 

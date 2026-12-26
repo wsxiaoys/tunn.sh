@@ -142,8 +142,9 @@ func TestOnRouteFlipsOnBackgroundUpgrade(t *testing.T) {
 	tr := newPRTransport(link.RelayResp{Error: "no peer relay"}, 0)
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
-		UpgradeDelay: 30 * time.Millisecond, UpgradeWindow: 2 * time.Second,
-		OnRoute: func(rt link.Route) { routes <- rt },
+		UpgradeDelay: 30 * time.Millisecond, UpgradeWindow: 3 * time.Second,
+		UpgradeBackoff: []time.Duration{50 * time.Millisecond},
+		OnRoute:        func(rt link.Route) { routes <- rt },
 	}, tr)
 	r.cfg.learnPeer = func(context.Context) (peer, error) {
 		return peer{
@@ -154,7 +155,7 @@ func TestOnRouteFlipsOnBackgroundUpgrade(t *testing.T) {
 
 	go r.upgradeLoop(ctx, cl)
 
-	deadline := time.After(6 * time.Second)
+	deadline := time.After(12 * time.Second)
 	for {
 		select {
 		case rt := <-routes:

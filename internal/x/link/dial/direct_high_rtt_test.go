@@ -95,6 +95,7 @@ func TestUpgradeLoopSteadyHighRTTSkipsLowRTTAndLAN(t *testing.T) {
 				Relays: []link.RelayOffer{peerRelayOffer("r-fast", "tok", prNode)},
 			}, 0)
 
+			clock := newFakeClock(time.Unix(1_700_000_000, 0))
 			r := newPeerRelayRunner(t, Config{
 				Target:               "x",
 				UpgradeDelay:         15 * time.Millisecond,
@@ -104,6 +105,8 @@ func TestUpgradeLoopSteadyHighRTTSkipsLowRTTAndLAN(t *testing.T) {
 				PeerRelayWindow:      time.Second,
 				DegradeCheckInterval: 15 * time.Millisecond,
 			}, tr)
+			r.now = clock.Now
+			r.newTimer = clock.NewTimer
 			r.resumeMode = true
 			r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
 			r.setPathTier(pathDirect)
@@ -111,10 +114,20 @@ func TestUpgradeLoopSteadyHighRTTSkipsLowRTTAndLAN(t *testing.T) {
 			r.resetDirectHealth(nil, tc.initRTT, false)
 
 			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			go r.upgradeLoop(ctx, cl)
+			loopDone := make(chan struct{})
+			go func() {
+				defer close(loopDone)
+				r.upgradeLoop(ctx, cl)
+			}()
 
-			time.Sleep(120 * time.Millisecond)
+			for range 6 {
+				clock.WaitForDuration(t, 15*time.Millisecond)
+				clock.Advance(15 * time.Millisecond)
+			}
+			clock.WaitForDuration(t, 15*time.Millisecond)
+			cancel()
+			<-loopDone
+
 			if got := tr.calls.Load(); got != 0 {
 				t.Fatalf("peer-relay signaling called %d time(s) for %s, want 0", got, tc.name)
 			}
@@ -189,6 +202,7 @@ func TestUpgradeLoopSoftLossDirectWANSwitchesToPeerRelayAndSkipsLAN(t *testing.T
 			Relays: []link.RelayOffer{peerRelayOffer("r-clean", "tok", prNode)},
 		}, 0)
 
+		clock := newFakeClock(time.Unix(1_700_000_000, 0))
 		r := newPeerRelayRunner(t, Config{
 			Target:               "x",
 			UpgradeDelay:         15 * time.Millisecond,
@@ -198,6 +212,8 @@ func TestUpgradeLoopSoftLossDirectWANSwitchesToPeerRelayAndSkipsLAN(t *testing.T
 			PeerRelayWindow:      time.Second,
 			DegradeCheckInterval: 15 * time.Millisecond,
 		}, tr)
+		r.now = clock.Now
+		r.newTimer = clock.NewTimer
 		r.resumeMode = true
 		r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
 		r.setPathTier(pathDirect)
@@ -208,10 +224,20 @@ func TestUpgradeLoopSoftLossDirectWANSwitchesToPeerRelayAndSkipsLAN(t *testing.T
 		r.health.mu.Unlock()
 
 		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		go r.upgradeLoop(ctx, cl)
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			r.upgradeLoop(ctx, cl)
+		}()
 
-		time.Sleep(120 * time.Millisecond)
+		for range 6 {
+			clock.WaitForDuration(t, 15*time.Millisecond)
+			clock.Advance(15 * time.Millisecond)
+		}
+		clock.WaitForDuration(t, 15*time.Millisecond)
+		cancel()
+		<-loopDone
+
 		if got := tr.calls.Load(); got != 0 {
 			t.Fatalf("peer-relay signaling called %d time(s) for LAN direct soft-loss, want 0", got)
 		}

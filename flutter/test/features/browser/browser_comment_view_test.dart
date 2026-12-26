@@ -19,6 +19,7 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/core/domain/inline_comment.dart';
 
+import '../../support/pump_helpers.dart';
 import '../../support/room_doubles.dart';
 import 'browser_test_support.dart';
 
@@ -520,22 +521,26 @@ void main() {
 
         // Tap screenshot markup button -> opens TerminalImageMarkupPage.
         await tester.tap(find.byKey(BrowserPage.screenshotCommentButtonKey));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 350));
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 150)),
+        await pumpUntilCondition(
+          tester,
+          () =>
+              find.byType(TerminalImageMarkupPage).evaluate().isNotEmpty &&
+              find.byType(CircularProgressIndicator).evaluate().isEmpty &&
+              find.text('Add to comments').evaluate().isNotEmpty,
+          settle: true,
+          reason: 'screenshot markup page should finish decoding snapshot',
         );
-        await tester.pumpAndSettle();
         expect(find.byType(TerminalImageMarkupPage), findsOneWidget);
         expect(h.drivers.drivers.single.snapshotRequests, 1);
 
         // Confirm markup (returns annotated PNG) -> adds screenshot comment.
         await tester.tap(find.text('Add to comments'));
-        await tester.pump();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 150)),
+        await pumpUntilCondition(
+          tester,
+          () => tab.commentCount == 1,
+          settle: true,
+          reason: 'confirming screenshot markup should add a comment',
         );
-        await tester.pumpAndSettle();
 
         expect(tab.commentCount, 1);
         expect(tab.comments.single.kind, TerminalInlineCommentKind.screenshot);
@@ -811,12 +816,15 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.tap(find.byKey(BrowserPage.screenshotCommentButtonKey));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 350));
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 150)),
+        await pumpUntilCondition(
+          tester,
+          () =>
+              find.byType(TerminalImageMarkupPage).evaluate().isNotEmpty &&
+              find.byType(CircularProgressIndicator).evaluate().isEmpty &&
+              find.text('Add to comments').evaluate().isNotEmpty,
+          settle: true,
+          reason: 'screenshot markup page should finish decoding snapshot',
         );
-        await tester.pumpAndSettle();
         expect(find.byType(TerminalImageMarkupPage), findsOneWidget);
 
         // Close tab1 while markup sheet is still open.
@@ -825,11 +833,12 @@ void main() {
 
         // Confirming markup returns safely without mutating the closed tab.
         await tester.tap(find.text('Add to comments'));
-        await tester.pump();
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 150)),
+        await pumpUntilCondition(
+          tester,
+          () => find.byType(TerminalImageMarkupPage).evaluate().isEmpty,
+          settle: true,
+          reason: 'markup page should dismiss after confirmation',
         );
-        await tester.pumpAndSettle();
 
         expect(tab2.commentCount, 0);
         expect(h.workspace.tabById(tab1.id), isNull);

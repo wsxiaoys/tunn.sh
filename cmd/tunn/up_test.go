@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +31,7 @@ import (
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/sysproxy"
+	"tunn.sh/internal/testport"
 	"tunn.sh/internal/webproxy"
 	"tunn.sh/internal/x/link"
 )
@@ -800,22 +800,53 @@ func TestUpRestoresPACOnSIGINTAndSIGTERM(t *testing.T) {
 			upIsHeadless = func() bool { return true }
 			upFetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
 
-			// Pick a free loopback port.
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
+			// Launch `tunn up -f` on a collision-resilient port pair, retrying if
+			// another process grabs the panel or exit (port+1) port before bind.
+			const maxAttempts = 5
+			var done chan int
+			started := false
+			var lastErr string
+			for range maxAttempts {
+				port := testport.FreeTCPPortPair(t)
+				addr := fmt.Sprintf("127.0.0.1:%d", port)
+				done = make(chan int, 1)
+				var errb syncBuffer
+				go func() {
+					var out strings.Builder
+					done <- runUp([]string{"-f", "--no-open", "--port", fmt.Sprintf("%d", port)}, &out, &errb)
+				}()
+
+				deadline := time.Now().Add(5 * time.Second)
+				collided := false
+				for time.Now().Before(deadline) {
+					if probeUp(addr) {
+						started = true
+						break
+					}
+					select {
+					case code := <-done:
+						lastErr = fmt.Sprintf("exit=%d stderr=%q", code, errb.String())
+						if code == exitErr && testport.IsAddrInUseString(errb.String()) {
+							collided = true
+						} else {
+							t.Fatalf("runUp -f exited before ready on %s (%s)", tc.name, lastErr)
+						}
+					case <-time.After(15 * time.Millisecond):
+					}
+					if collided {
+						break
+					}
+				}
+				if started {
+					break
+				}
+				if !collided {
+					t.Fatalf("runUp -f did not become ready on %s (%s)", addr, errb.String())
+				}
 			}
-			port := ln.Addr().(*net.TCPAddr).Port
-			ln.Close()
-			addr := fmt.Sprintf("127.0.0.1:%d", port)
-
-			done := make(chan int, 1)
-			go func() {
-				var out, errb strings.Builder
-				done <- runUp([]string{"-f", "--no-open", "--port", fmt.Sprintf("%d", port)}, &out, &errb)
-			}()
-
-			waitFor(t, func() bool { return probeUp(addr) })
+			if !started {
+				t.Fatalf("runUp -f failed with bind collision after %d attempts (%s)", maxAttempts, lastErr)
+			}
 
 			if err := signalSelf(tc.sig); err != nil {
 				t.Fatalf("kill %s: %v", tc.name, err)
@@ -1021,6 +1052,7 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 
 	saveUpSeams(t)
 	upRestorePAC = func(string) ([]string, []string, error) { return nil, nil, nil }
+	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
 	// upRunSignal stays the real cli.RunSignalProxyPersistent.
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1159,71 +1191,13 @@ func waitForUpSignalSocket(t *testing.T, dir string, logBuf *syncBuffer) {
 	}
 }
 
-func freeNonEphemeralLoopbackPort() (string, bool) {
-	if runtime.GOOS != "linux" {
-		return "", false
-	}
-	raw, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
-	if err != nil {
-		return "", false
-	}
-	var lo, hi int
-	if _, err := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d %d", &lo, &hi); err != nil || lo <= 0 || hi < lo {
-		return "", false
-	}
-	below := max(0, min(lo, 65535)-1024)
-	aboveStart := max(hi+1, 1024)
-	above := max(0, 65534-aboveStart+1)
-	total := below + above
-	if total == 0 {
-		return "", false
-	}
-	for range 32 {
-		idx := rand.IntN(total)
-		var port int
-		if idx < below {
-			port = 1024 + idx
-		} else {
-			port = aboveStart + (idx - below)
-		}
-		if port < 1 || port > 65534 {
-			continue
-		}
-		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err == nil {
-			ln.Close()
-			return fmt.Sprintf("%d", port), true
-		}
-	}
-	return "", false
-}
-
 func freeLoopbackPort(t *testing.T) string {
 	t.Helper()
-	if port, ok := freeNonEphemeralLoopbackPort(); ok {
-		return port
-	}
-	for range 16 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		port := ln.Addr().(*net.TCPAddr).Port
-		ln.Close()
-		if port >= 1 && port <= 65534 {
-			return fmt.Sprintf("%d", port)
-		}
-	}
-	t.Fatalf("freeLoopbackPort: failed to allocate port in [1, 65534]")
-	return ""
+	return fmt.Sprintf("%d", testport.FreeTCPPortPair(t))
 }
 
 func isBindAddrInUse(code int, log string) bool {
-	if code != exitErr {
-		return false
-	}
-	return strings.Contains(log, "bind: address already in use") ||
-		strings.Contains(log, "bind: Only one usage of each socket address")
+	return code == exitErr && testport.IsAddrInUseString(log)
 }
 
 func runDaemonRetryBind(t *testing.T, logPath string) (int, string, []byte) {
