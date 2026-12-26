@@ -1466,7 +1466,7 @@ func (s *tunSim) tunEchoTCP(ctx context.Context, ip netip.Addr, port uint16, msg
 }
 
 // tunEchoUDP sends msg to ip:port through the simulated TUN client stack and
-// returns the echoed response.
+// returns the echoed response, retrying lost datagrams within the 5s deadline.
 func (s *tunSim) tunEchoUDP(ctx context.Context, ip netip.Addr, port uint16, msg string) (string, error) {
 	conn, err := s.clientStack.dialUDP(ip, port)
 	if err != nil {
@@ -1477,16 +1477,38 @@ func (s *tunSim) tunEchoUDP(ctx context.Context, ip netip.Addr, port uint16, msg
 	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
 		dl = ctxDL
 	}
-	_ = conn.SetDeadline(dl)
-	if _, err := conn.Write([]byte(msg)); err != nil {
-		return "", err
-	}
+	const attemptTimeout = 500 * time.Millisecond
 	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
-	if err != nil {
+	for {
+		now := time.Now()
+		if !now.Before(dl) {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			return "", context.DeadlineExceeded
+		}
+		attemptDL := now.Add(attemptTimeout)
+		if dl.Before(attemptDL) {
+			attemptDL = dl
+		}
+		_ = conn.SetDeadline(attemptDL)
+		if _, err := conn.Write([]byte(msg)); err != nil {
+			var netErr net.Error
+			if ctx.Err() == nil && errors.As(err, &netErr) && netErr.Timeout() && time.Now().Before(dl) {
+				continue
+			}
+			return "", err
+		}
+		n, err := conn.Read(buf)
+		if err == nil {
+			return string(buf[:n]), nil
+		}
+		var netErr net.Error
+		if ctx.Err() == nil && errors.As(err, &netErr) && netErr.Timeout() && time.Now().Before(dl) {
+			continue
+		}
 		return "", err
 	}
-	return string(buf[:n]), nil
 }
 
 // startTrafficPumper drives lightweight UDP datagrams over exit.Client so QUIC
@@ -2013,4 +2035,62 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+type dropFirstWritePacketConn struct {
+	net.PacketConn
+	writes *atomic.Int64
+	drops  *atomic.Int64
+}
+
+func (c *dropFirstWritePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.writes.Add(1) == 1 {
+		c.drops.Add(1)
+		return len(p), nil
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+func TestTunSimEchoUDPRetriesDroppedDatagram(t *testing.T) {
+	t.Parallel()
+
+	sim := newTunSim(t, defaultTunSimOptions(502))
+
+	var writes, drops atomic.Int64
+	origListenUDP := sim.exitA.srv.ListenUDP
+	sim.exitA.srv.ListenUDP = func() (net.PacketConn, error) {
+		pc, err := origListenUDP()
+		if err != nil {
+			return nil, err
+		}
+		return &dropFirstWritePacketConn{
+			PacketConn: pc,
+			writes:     &writes,
+			drops:      &drops,
+		}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sim.withAMPsDisabled(func() {
+		if _, err := sim.client.Select(ctx, exit.ExitNode{Name: "exit-a", HostKey: sim.exitA.hostKeyLine}); err != nil {
+			t.Fatalf("Select(exit-a): %v", err)
+		}
+	})
+
+	fakeIP, err := sim.clientStack.queryDNSA(ctx, "retry-drop.churn.example")
+	if err != nil {
+		t.Fatalf("queryDNSA: %v", err)
+	}
+	got, err := sim.tunEchoUDP(ctx, fakeIP, echoPort, "retry-udp")
+	if err != nil {
+		t.Fatalf("tunEchoUDP after first-datagram drop: %v", err)
+	}
+	if got != "exit-a:retry-udp" {
+		t.Fatalf("tunEchoUDP = %q, want %q", got, "exit-a:retry-udp")
+	}
+	if drops.Load() != 1 || writes.Load() < 2 {
+		t.Fatalf("expected 1 dropped datagram and >=2 writes, got drops=%d writes=%d", drops.Load(), writes.Load())
+	}
 }
