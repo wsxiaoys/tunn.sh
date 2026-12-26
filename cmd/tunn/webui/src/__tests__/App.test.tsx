@@ -1930,7 +1930,7 @@ describe("tunn up React control room", () => {
       ),
     );
     expect(document.getElementById("tab-node")).not.toBeInTheDocument();
-    expect(window.location.hash).toBe("#topology");
+    await waitFor(() => expect(window.location.hash).toBe("#topology"));
 
     // Also verify #device fallback when device tab is hidden
     cleanup();
@@ -1968,7 +1968,7 @@ describe("tunn up React control room", () => {
       ),
     );
     expect(document.getElementById("tab-device")).not.toBeInTheDocument();
-    expect(window.location.hash).toBe("#topology");
+    await waitFor(() => expect(window.location.hash).toBe("#topology"));
   });
 
   it("cycles keyboard navigation only through visible tabs", async () => {
