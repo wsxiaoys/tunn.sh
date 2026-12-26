@@ -164,21 +164,8 @@ describe("panel store reducer", () => {
     expect(state.ping.results["build-box"]?.verdict).toBe("direct-wan");
   });
 
-  it("tracks nodeAction, deviceAction, and nodeLogs independently", () => {
-    let state = reducer(initialState, { type: "NODE_ACTION_START" });
-    expect(state.nodeAction.busy).toBe(true);
-    state = reducer(state, { type: "NODE_ACTION_ERROR", error: "stop failed" });
-    expect(state.nodeAction.busy).toBe(false);
-    expect(state.nodeAction.error).toBe("stop failed");
-    state = reducer(state, { type: "NODE_ACTION_DONE" });
-    expect(state.nodeAction.error).toBe("");
-
-    state = reducer(state, { type: "DEVICE_ACTION_START" });
-    expect(state.deviceAction.busy).toBe(true);
-    state = reducer(state, { type: "DEVICE_ACTION_ERROR", error: "409 conflict" });
-    expect(state.deviceAction.error).toBe("409 conflict");
-
-    state = reducer(state, { type: "NODE_LOGS_OPEN" });
+  it("tracks nodeLogs independently from device logs", () => {
+    let state = reducer(initialState, { type: "NODE_LOGS_OPEN" });
     state = reducer(state, { type: "NODE_LOGS_LINE", line: "[node] ready" });
     expect(state.nodeLogs.streamState).toBe("live");
     expect(state.nodeLogs.lines).toEqual(["[node] ready"]);

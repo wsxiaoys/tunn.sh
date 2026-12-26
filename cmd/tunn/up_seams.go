@@ -66,6 +66,9 @@ var (
 	// upFetchExitNodes fetches the room node list via `ssh <relay> info --json`.
 	upFetchExitNodes = fetchRoomNodes
 
+	// upFetchRoomRoles fetches the caller's room roles via `ssh <relay> info --json`.
+	upFetchRoomRoles = fetchRoomRoles
+
 	// upNewExitServer constructs the loopback MixedServer (HTTP + SOCKS5 TCP).
 	upNewExitServer = exit.NewMixedServer
 
@@ -96,6 +99,7 @@ type upSeams struct {
 	ExitListenAddr  func(port int) string
 	ExitDial        func(relay string, logw io.Writer) exit.DialFunc
 	FetchExitNodes  func(ctx context.Context, relay string) ([]exitNodeInfo, error)
+	FetchRoomRoles  func(ctx context.Context, relay string) (*roomRoles, error)
 	NewExitServer   func(cfg exit.MixedConfig) (*exit.MixedServer, error)
 	LocalNodeName   func() string
 	PingRun         func(ctx context.Context, relay, target string, logw io.Writer) (ping.PingResult, error)
@@ -120,6 +124,7 @@ func currentUpSeams() upSeams {
 		ExitListenAddr:  upExitListenAddr,
 		ExitDial:        upExitDial,
 		FetchExitNodes:  upFetchExitNodes,
+		FetchRoomRoles:  upFetchRoomRoles,
 		NewExitServer:   upNewExitServer,
 		LocalNodeName:   upLocalNodeName,
 		PingRun:         upPingRun,
@@ -144,6 +149,7 @@ func applyUpSeams(s upSeams) {
 	upExitListenAddr = s.ExitListenAddr
 	upExitDial = s.ExitDial
 	upFetchExitNodes = s.FetchExitNodes
+	upFetchRoomRoles = s.FetchRoomRoles
 	upNewExitServer = s.NewExitServer
 	upLocalNodeName = s.LocalNodeName
 	upPingRun = s.PingRun

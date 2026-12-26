@@ -11,21 +11,9 @@ import { NodeCritter } from "./NodeCritter";
 
 export interface NodeCardProps {
   status: StatusReport | null;
-  actionBusy?: boolean;
-  actionError?: string;
-  onStart?: () => void;
-  onStop?: () => void;
-  onReload?: () => void;
 }
 
-export function NodeCard({
-  status,
-  actionBusy = false,
-  actionError = "",
-  onStart,
-  onStop,
-  onReload,
-}: NodeCardProps) {
+export function NodeCard({ status }: NodeCardProps) {
   let badgeLabel = "—";
   let badgeVariant: PillVariant = "muted";
   let pidText = "";
@@ -108,59 +96,7 @@ export function NodeCard({
             </span>
           </div>
         </div>
-        {status && (
-          <div className="role-actions">
-            {status.running ? (
-              <>
-                {onReload && (
-                  <button
-                    id="node-reload-btn"
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={actionBusy}
-                    onClick={onReload}
-                  >
-                    Restart
-                  </button>
-                )}
-                {onStop && (
-                  <button
-                    id="node-stop-btn"
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={actionBusy}
-                    onClick={onStop}
-                  >
-                    Stop
-                  </button>
-                )}
-              </>
-            ) : (
-              onStart && (
-                <button
-                  id="node-start-btn"
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={actionBusy}
-                  onClick={onStart}
-                >
-                  Start Node
-                </button>
-              )
-            )}
-          </div>
-        )}
       </div>
-
-      {actionError && (
-        <div
-          className="alert alert-err"
-          id="node-action-error"
-          role="alert"
-        >
-          {actionError}
-        </div>
-      )}
 
       {lastError && (
         <div

@@ -76,6 +76,11 @@ export interface DeviceStatus {
   sessions?: DialSessionRecord[];
 }
 
+export interface RoomRoles {
+  device: boolean;
+  node: boolean;
+}
+
 export interface StatusReport {
   running: boolean;
   pid: number;
@@ -92,6 +97,7 @@ export interface StatusReport {
   panel_port?: number;
   node_enabled?: boolean;
   device_enabled?: boolean;
+  room_roles?: RoomRoles;
   transport?: string;
   nat?: string;
   direct_port?: number;
@@ -271,40 +277,6 @@ export async function postPing(target: string): Promise<PingResult> {
     throw new ApiHttpError(res.status, body.error || `HTTP ${res.status}`);
   }
   return body;
-}
-
-export async function postNodeAction(
-  action: "start" | "stop" | "reload",
-): Promise<{ running: boolean }> {
-  const res = await fetch(`/v1/node/${action}`, {
-    method: "POST",
-    cache: "no-store",
-  });
-  const body = (await res.json().catch(() => ({}))) as {
-    running?: boolean;
-    error?: string;
-  };
-  if (!res.ok) {
-    throw new ApiHttpError(res.status, body.error || `HTTP ${res.status}`);
-  }
-  return { running: Boolean(body.running) };
-}
-
-export async function postDeviceAction(
-  action: "start" | "stop",
-): Promise<{ running: boolean }> {
-  const res = await fetch(`/v1/device/${action}`, {
-    method: "POST",
-    cache: "no-store",
-  });
-  const body = (await res.json().catch(() => ({}))) as {
-    running?: boolean;
-    error?: string;
-  };
-  if (!res.ok) {
-    throw new ApiHttpError(res.status, body.error || `HTTP ${res.status}`);
-  }
-  return { running: Boolean(body.running) };
 }
 
 export interface OpenLogsOptions {
