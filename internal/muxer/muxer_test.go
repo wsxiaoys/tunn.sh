@@ -1116,11 +1116,12 @@ func TestApplyCwdLabelAndDirExpansion(t *testing.T) {
 		{ID: "u1", Title: "tuios", Workspace: "1", WorkspaceLabel: "", paneCwd: subDir},
 	}
 	applyCwdLabel(tabs)
+	wantCwd := filepath.FromSlash("~/Projects/api")
 
-	if tabs[0].Workspace != "" || tabs[0].WorkspaceLabel != "" || tabs[0].Cwd != "~/Projects/api" || tabs[0].CwdLabel != "api" {
+	if tabs[0].Workspace != "" || tabs[0].WorkspaceLabel != "" || tabs[0].Cwd != wantCwd || tabs[0].CwdLabel != "api" {
 		t.Errorf("tab[0] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q)", tabs[0].Workspace, tabs[0].WorkspaceLabel, tabs[0].Cwd, tabs[0].CwdLabel)
 	}
-	wantRoot := "/"
+	wantRoot := filepath.FromSlash("/")
 	if tabs[1].Workspace != "" || tabs[1].Cwd != wantRoot || tabs[1].CwdLabel != wantRoot {
 		t.Errorf("tab[1] = (ws=%q cwd=%q cwdLbl=%q)", tabs[1].Workspace, tabs[1].Cwd, tabs[1].CwdLabel)
 	}
@@ -1130,13 +1131,13 @@ func TestApplyCwdLabelAndDirExpansion(t *testing.T) {
 	if tabs[3].Workspace != "" || tabs[3].Cwd != "" || tabs[3].CwdLabel != "" {
 		t.Errorf("tab[3] = (ws=%q cwd=%q cwdLbl=%q)", tabs[3].Workspace, tabs[3].Cwd, tabs[3].CwdLabel)
 	}
-	if tabs[4].Workspace != "w1" || tabs[4].WorkspaceLabel != "backend" || tabs[4].Cwd != "~/Projects/api" || tabs[4].CwdLabel != "api" {
+	if tabs[4].Workspace != "w1" || tabs[4].WorkspaceLabel != "backend" || tabs[4].Cwd != wantCwd || tabs[4].CwdLabel != "api" {
 		t.Errorf("tab[4] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q)", tabs[4].Workspace, tabs[4].WorkspaceLabel, tabs[4].Cwd, tabs[4].CwdLabel)
 	}
-	if tabs[5].Workspace != "w2" || tabs[5].WorkspaceLabel != "api" || tabs[5].Cwd != "~/Projects/api" || tabs[5].CwdLabel != "" {
+	if tabs[5].Workspace != "w2" || tabs[5].WorkspaceLabel != "api" || tabs[5].Cwd != wantCwd || tabs[5].CwdLabel != "" {
 		t.Errorf("tab[5] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q)", tabs[5].Workspace, tabs[5].WorkspaceLabel, tabs[5].Cwd, tabs[5].CwdLabel)
 	}
-	if tabs[6].Workspace != "1" || tabs[6].WorkspaceLabel != "" || tabs[6].Cwd != "~/Projects/api" || tabs[6].CwdLabel != "api" {
+	if tabs[6].Workspace != "1" || tabs[6].WorkspaceLabel != "" || tabs[6].Cwd != wantCwd || tabs[6].CwdLabel != "api" {
 		t.Errorf("tab[6] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q)", tabs[6].Workspace, tabs[6].WorkspaceLabel, tabs[6].Cwd, tabs[6].CwdLabel)
 	}
 
@@ -1300,7 +1301,7 @@ func TestTildePath(t *testing.T) {
 		{"/home/dev/Projects/api", "/", "/home/dev/Projects/api"},
 	}
 	for _, tc := range cases {
-		if got := tildePath(tc.dir, tc.home); got != tc.want {
+		if got := tildePath(tc.dir, tc.home); filepath.ToSlash(got) != tc.want {
 			t.Errorf("tildePath(%q, %q) = %q, want %q", tc.dir, tc.home, got, tc.want)
 		}
 	}

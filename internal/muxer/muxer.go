@@ -462,19 +462,21 @@ func Tabs(ctx context.Context, m Muxer, q Query) ([]Tab, string, error) {
 }
 
 // tildePath cleans cleanDir and replaces a leading home prefix with "~".
-// An empty cleanDir returns ""; an empty or "/" home leaves cleanDir as-is.
+// An empty cleanDir returns ""; an empty, "/", or separator-only home leaves
+// cleanDir as-is. The home prefix is matched with the platform path separator.
 func tildePath(cleanDir, home string) string {
 	if cleanDir == "" {
 		return ""
 	}
-	cleanDir = filepath.ToSlash(filepath.Clean(cleanDir))
+	cleanDir = filepath.Clean(cleanDir)
 	if home != "" {
-		cleanHome := filepath.ToSlash(filepath.Clean(home))
-		if cleanHome != "/" {
+		cleanHome := filepath.Clean(home)
+		sep := string(filepath.Separator)
+		if cleanHome != "/" && cleanHome != sep {
 			if cleanDir == cleanHome {
 				return "~"
 			}
-			if strings.HasPrefix(cleanDir, cleanHome+"/") {
+			if strings.HasPrefix(cleanDir, cleanHome+sep) {
 				return "~" + cleanDir[len(cleanHome):]
 			}
 		}
