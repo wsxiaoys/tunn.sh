@@ -31,13 +31,6 @@ func disconnectCmd(args []string, stderr io.Writer) int {
 	p, _ := prefs.Load(dataDir)
 	_, prefsExistsErr := os.Stat(prefs.Path(dataDir))
 	hadNodePref := p.Node.Enabled
-	if p.Node.Enabled || prefsExistsErr == nil {
-		p.Node.Enabled = false
-		if err := prefs.Save(dataDir, p); err != nil {
-			fmt.Fprintln(stderr, "tunn.sh: disconnect: prefs:", err)
-			return exitErr
-		}
-	}
 
 	dc := newDaemonClient(daemonSockPath())
 	deviceActive := p.Device.Enabled
@@ -52,6 +45,18 @@ func disconnectCmd(args []string, stderr io.Writer) int {
 		}
 		if err := dc.nodeStop(context.Background()); err != nil {
 			fmt.Fprintln(stderr, "tunn.sh: disconnect:", err)
+			return exitErr
+		}
+	}
+
+	// When the daemon was live, dc.nodeStop() already persisted Node.Enabled=false
+	// via prefs.Update. Only persist locally on the offline fallback path.
+	if !daemonLive && (hadNodePref || prefsExistsErr == nil) {
+		if _, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+			cur.Node.Enabled = false
+			return nil
+		}); err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: disconnect: prefs:", err)
 			return exitErr
 		}
 	}

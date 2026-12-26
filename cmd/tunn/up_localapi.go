@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -25,24 +24,6 @@ import (
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/sysproxy"
 )
-
-func (rt *upRuntime) buildMux() *http.ServeMux {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/status", rt.handleStatus)
-	mux.HandleFunc("/v1/web", rt.handleWeb)
-	mux.HandleFunc("/v1/web/rewrite", rt.handleWebRewrite)
-	mux.HandleFunc("/v1/web/rewrite-prompt", rt.handleWebRewritePrompt)
-	mux.HandleFunc("/v1/exit", rt.handleExit)
-	mux.HandleFunc("/v1/ping", rt.handlePing)
-	mux.HandleFunc("/v1/logs", rt.handleLogs)
-
-	sub, err := fs.Sub(uiFS, "webui/dist")
-	if err != nil {
-		panic(err)
-	}
-	mux.Handle("/", newWebUIHandler(sub))
-	return mux
-}
 
 const webUIPlaceholderHTML = `<!doctype html>
 <html lang="en">
@@ -137,21 +118,6 @@ func localSecurityMiddleware(port int, next http.Handler, selfNode func() string
 	})
 }
 
-func (rt *upRuntime) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	rep := buildStatusReport(rt.deviceStatus())
-	var buf bytes.Buffer
-	_ = json.NewEncoder(&buf).Encode(&rep)
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
-}
-
 type webToggleReq struct {
 	Enabled *bool `json:"enabled"`
 }
@@ -198,7 +164,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if want {
-		res, err := upApplyPAC(pacURL, upPACStatePath())
+		res, err := rt.applyPACFn()(pacURL, upPACStatePath())
 		if err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: tunn web on: error: %v\n", err)
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -223,7 +189,7 @@ func (rt *upRuntime) handleWeb(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintf(rt.logw, "tunn up: tunn web enabled (pac=%s)\n", resp.PACState)
 	} else {
-		restored, skipped, err := upRestorePAC(upPACStatePath())
+		restored, skipped, err := rt.restorePACFn()(upPACStatePath())
 		if err != nil {
 			fmt.Fprintf(rt.logw, "tunn up: tunn web off: restore error: %v\n", err)
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -434,7 +400,7 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 		if targetName == "" && rt.exitClient != nil {
 			targetName = rt.exitClient.SelectedNode().Name
 		}
-		if local := localNodeName(); local != "" && targetName != "" && strings.EqualFold(targetName, local) {
+		if local := rt.localNodeName(); local != "" && targetName != "" && strings.EqualFold(targetName, local) {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("cannot use local node %q as exit node", targetName))
 			return
 		}
@@ -498,10 +464,6 @@ func (rt *upRuntime) handleExit(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
-}
-
-func (rt *upRuntime) handleLogs(w http.ResponseWriter, r *http.Request) {
-	serveLogRing(w, r, rt.ring, rt.shutdownCh)
 }
 
 func serveLogRing(w http.ResponseWriter, r *http.Request, ring *logRing, shutdownCh <-chan struct{}) {
@@ -644,7 +606,7 @@ func (rt *upRuntime) deviceStatus() deviceStatus {
 		case len(res.Applied) > 0:
 			ds.PACState = "active"
 		default:
-			if _, ok, err := upLoadPACState(upPACStatePath()); err == nil && ok {
+			if _, ok, err := rt.loadPACStateFn()(upPACStatePath()); err == nil && ok {
 				ds.PACState = "active"
 			}
 		}
@@ -787,7 +749,7 @@ func (rt *upRuntime) handlePing(w http.ResponseWriter, r *http.Request) {
 					}
 					rt.pingMu.Unlock()
 				}()
-				res, err := upPingRun(pingCtx, relay, target, logw)
+				res, err := rt.pingRunFn()(pingCtx, relay, target, logw)
 				call.res = res
 				call.err = err
 

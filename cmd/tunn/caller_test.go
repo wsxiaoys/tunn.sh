@@ -186,8 +186,12 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 		t.Errorf("skill dir still exists: %v", err)
 	}
 	saved, _ = prefs.Load(dataDir)
-	if !reflect.DeepEqual(saved, prefs.Prefs{}) {
-		t.Fatalf("saved prefs after uncheck = %+v, want all false", saved)
+	wantUnchecked := prefs.Default()
+	wantUnchecked.SSHConfig = false
+	wantUnchecked.Skill = false
+	wantUnchecked.AutoUpdate = false
+	if !reflect.DeepEqual(saved, wantUnchecked) {
+		t.Fatalf("saved prefs after uncheck = %+v, want %+v", saved, wantUnchecked)
 	}
 
 	// Third run: still all false -> shows "off" instead of "removed".

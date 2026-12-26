@@ -13,11 +13,16 @@ import (
 	"strings"
 
 	"tunn.sh/internal/atomicfile"
+	"tunn.sh/internal/flock"
 	"tunn.sh/internal/httprewrite"
 )
 
 // FileName is the preferences file stored inside DataDir.
 const FileName = "prefs.json"
+
+// LockFileName is the advisory lock file used by Update to serialize
+// read-modify-write operations on prefs.json across goroutines and processes.
+const LockFileName = "prefs.lock"
 
 // DefaultRelay is the default relay address when Prefs.Relay is empty.
 const DefaultRelay = "tunn.sh"
@@ -197,4 +202,38 @@ func Save(dataDir string, p Prefs) error {
 		return fmt.Errorf("prefs: write: %w", err)
 	}
 	return nil
+}
+
+// Update acquires an exclusive cross-process advisory lock (<dataDir>/prefs.lock),
+// loads fresh prefs.json, invokes fn to mutate only the caller's owned fields,
+// and atomically saves the result back to prefs.json. If fn returns a non-nil
+// error, prefs.json is not written and that error is returned unchanged.
+func Update(dataDir string, fn func(*Prefs) error) (Prefs, error) {
+	if dataDir == "" {
+		return Prefs{}, errors.New("prefs: empty data dir")
+	}
+	if fn == nil {
+		return Prefs{}, errors.New("prefs: nil update func")
+	}
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return Prefs{}, err
+	}
+	guard, err := flock.Lock(filepath.Join(dataDir, LockFileName), 0o644)
+	if err != nil {
+		return Prefs{}, fmt.Errorf("prefs: lock: %w", err)
+	}
+	defer func() { _ = guard.Release() }()
+
+	p, err := Load(dataDir)
+	if err != nil {
+		return Prefs{}, err
+	}
+	if err := fn(&p); err != nil {
+		return Prefs{}, err
+	}
+	p.Web.Rewrite = NormalizeRewrite(p.Web.Rewrite)
+	if err := Save(dataDir, p); err != nil {
+		return Prefs{}, err
+	}
+	return p, nil
 }

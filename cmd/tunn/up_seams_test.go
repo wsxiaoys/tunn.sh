@@ -48,12 +48,6 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	upExitDial = func(string, io.Writer) exit.DialFunc {
 		return func(context.Context, exit.ExitNode) (exit.DialResult, error) { return exit.DialResult{}, errA }
 	}
-	upFetchExitNodes = func(context.Context, string) ([]exitNodeInfo, error) {
-		return []exitNodeInfo{{Name: "node-A"}}, nil
-	}
-	upFetchRoomRoles = func(context.Context, string) (*roomRoles, error) {
-		return &roomRoles{Device: true}, nil
-	}
 	upFetchRoomInfo = func(context.Context, string) (roomInfo, error) {
 		return roomInfo{Roles: &roomRoles{Device: true}, Nodes: []exitNodeInfo{{Name: "info-A"}}}, nil
 	}
@@ -90,12 +84,6 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	upExitListenAddr = func(int) string { return "127.0.0.1:22223" }
 	upExitDial = func(string, io.Writer) exit.DialFunc {
 		return func(context.Context, exit.ExitNode) (exit.DialResult, error) { return exit.DialResult{}, errB }
-	}
-	upFetchExitNodes = func(context.Context, string) ([]exitNodeInfo, error) {
-		return []exitNodeInfo{{Name: "node-B"}}, nil
-	}
-	upFetchRoomRoles = func(context.Context, string) (*roomRoles, error) {
-		return &roomRoles{Node: true}, nil
 	}
 	upFetchRoomInfo = func(context.Context, string) (roomInfo, error) {
 		return roomInfo{Roles: &roomRoles{Node: true}, Nodes: []exitNodeInfo{{Name: "info-B"}}}, nil
@@ -156,12 +144,6 @@ func TestUpSeamsRoundTrip(t *testing.T) {
 	}
 	if _, err := upExitDial("", nil)(context.Background(), exit.ExitNode{}); err != errA {
 		t.Errorf("upExitDial()() = %v, want %v", err, errA)
-	}
-	if nodes, _ := upFetchExitNodes(context.Background(), ""); len(nodes) != 1 || nodes[0].Name != "node-A" {
-		t.Errorf("upFetchExitNodes() = %+v, want [node-A]", nodes)
-	}
-	if roles, _ := upFetchRoomRoles(context.Background(), ""); roles == nil || !roles.Device {
-		t.Errorf("upFetchRoomRoles() = %+v, want Device=true", roles)
 	}
 	if info, _ := upFetchRoomInfo(context.Background(), ""); len(info.Nodes) != 1 || info.Nodes[0].Name != "info-A" {
 		t.Errorf("upFetchRoomInfo() = %+v, want [info-A]", info)

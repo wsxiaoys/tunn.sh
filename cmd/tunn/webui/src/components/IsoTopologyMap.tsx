@@ -484,12 +484,9 @@ export function IsoTopologyMap({
       ? exitData.selected_node.toLowerCase()
       : "";
   const exitTargetCoord = exitTargetKey ? remotePos.get(exitTargetKey) : undefined;
-  const exitIsAmp =
-    exitData?.status === "peer-relay" || exitData?.status === "amp";
+  const exitIsAmp = exitData?.status === "peer-relay";
   const exitIsDirect =
-    exitData?.status === "direct" ||
-    exitData?.status === "direct-lan" ||
-    exitData?.status === "direct-wan";
+    exitData?.status === "direct" || exitData?.status === "direct-wan";
 
   // Deduplicate dial sessions by target (keep most recent)
   const sessionsByTarget = new Map<string, DialSessionRecord>();

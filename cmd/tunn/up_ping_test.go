@@ -44,8 +44,8 @@ func TestHandlePingGetPostAndDedupe(t *testing.T) {
 		}, nil
 	}
 
-	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, upDaemonConfig{Relay: "tunn.sh"}, newLogRing(16), io.Discard, false)
-	mux := rt.buildMux()
+	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, "tunn.sh", "", false, newLogRing(16), io.Discard, false, daemonDeps{})
+	mux := (&daemonSupervisor{cfg: daemonSupervisorConfig{RelayOverride: "tunn.sh", RelaySet: true}, pingRT: rt, devRunning: true, devRT: rt}).buildMux()
 
 	// Initial GET returns empty results map.
 	rec := httptest.NewRecorder()
@@ -134,8 +134,8 @@ func TestHandlePingValidationAndErrors(t *testing.T) {
 		return ping.PingResult{}, errors.New("target offline")
 	}
 
-	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, upDaemonConfig{Relay: "tunn.sh"}, newLogRing(16), io.Discard, false)
-	mux := rt.buildMux()
+	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, "tunn.sh", "", false, newLogRing(16), io.Discard, false, daemonDeps{})
+	mux := (&daemonSupervisor{cfg: daemonSupervisorConfig{RelayOverride: "tunn.sh", RelaySet: true}, pingRT: rt, devRunning: true, devRT: rt}).buildMux()
 
 	badBodies := []string{
 		`{}`,
@@ -177,7 +177,7 @@ func TestStatusReportIncludesNotesPathAndSessions(t *testing.T) {
 	tracker.EnsureWritten()
 	defer tracker.Close()
 
-	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, upDaemonConfig{Relay: "tunn.sh"}, newLogRing(16), io.Discard, false)
+	rt := newUpRuntime("127.0.0.1:22879", 22879, nil, "tunn.sh", "", false, newLogRing(16), io.Discard, false, daemonDeps{})
 	rep := buildStatusReport(rt.deviceStatus())
 
 	wantNotes := filepath.Join(cfgDir, "NOTES.md")

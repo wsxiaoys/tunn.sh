@@ -5,27 +5,19 @@ import (
 	"crypto/rand"
 	"embed"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
-	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
-	"tunn.sh/internal/device/cli"
 	"tunn.sh/internal/device/ping"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/httprewrite"
-	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sysproxy"
@@ -35,185 +27,11 @@ import (
 //go:embed all:webui/dist
 var uiFS embed.FS
 
-// upDaemonConfig configures standalone foreground `tunn up --foreground`.
-type upDaemonConfig struct {
-	Addr       string       // loopback listen address (127.0.0.1:<port>)
-	Relay      string       // relay ssh host the node names resolve against
-	Log        io.Writer    // additional log sink (e.g. stderr in -f mode)
-	LogPath    string       // file path to tee logs to (default $TUNN_STATE/daemon.log)
-	Foreground bool         // true when started via `tunn up -f`
-	OnReady    func(string) // optional callback invoked with the bound host:port once listening
-	OnShutdown func()       // optional callback invoked when http.Server.Shutdown starts
-}
-
-// ── device runtime ──────────────────────────────────────────────────────────
-
-// serveUp runs the foreground `tunn up -f` device runtime: one loopback
-// http.Server mounting webproxy.NewHandler over the UI/LocalAPI mux, plus the
-// persistent `_signal` supervisor. On context cancellation (SIGINT/SIGTERM), it
-// tears down the server and `_signal` socket and restores the system PAC.
-func serveUp(ctx context.Context, cfg upDaemonConfig, stderr io.Writer) int {
-	if stderr == nil {
-		stderr = io.Discard
-	}
-
-	ring, logWriter, closeLog, ok := setupUpLogging(cfg, stderr)
-	if !ok {
-		return exitErr
-	}
-	defer closeLog()
-
-	ln, err := net.Listen("tcp", cfg.Addr)
-	if err != nil {
-		fmt.Fprintf(stderr, "tunn.sh: _up: listen %s: %v\n", cfg.Addr, err)
-		fmt.Fprintf(logWriter, "tunn up: listen %s: %v\n", cfg.Addr, err)
-		return exitErr
-	}
-	actualAddr := ln.Addr().String()
-	actualPort := ln.Addr().(*net.TCPAddr).Port
-
-	// Load persisted browser-proxy preferences from prefs.json.
-	initialPrefs, _ := prefs.Load(env.DataDir())
-	initialWebEnabled := initialPrefs.Web.Enabled
-	initialRewrite := initialPrefs.Web.Rewrite
-
-	var exitSrvPtr atomic.Pointer[exit.MixedServer]
-	onBypassIP := func(ip netip.Addr) {
-		if srv := exitSrvPtr.Load(); srv != nil {
-			srv.AddBypassIP(ip)
-		}
-	}
-
-	exitPort := upExitPort(actualPort)
-	exitCfg := newUpExitClientConfig(cfg.Relay, logWriter, onBypassIP)
-	exitClient := exit.NewClient(exitCfg)
-	defer exitClient.Close()
-
-	var localPrefsMu sync.Mutex
-	localPersistPrefs := func(mutate func(*prefs.Prefs)) error {
-		localPrefsMu.Lock()
-		defer localPrefsMu.Unlock()
-		dataDir := env.DataDir()
-		p, err := prefs.Load(dataDir)
-		if err != nil {
-			return err
-		}
-		mutate(&p)
-		return prefs.Save(dataDir, p)
-	}
-
-	rt := newUpRuntime(actualAddr, actualPort, exitClient, cfg, ring, logWriter, initialWebEnabled)
-	rt.persistPrefs = localPersistPrefs
-	secured := localSecurityMiddleware(actualPort, rt.buildMux(), localNodeName)
-
-	proxyHandler, err := upNewProxyHandler(webproxy.Config{
-		Addr:           actualAddr,
-		Log:            logWriter,
-		RewriteRules:   initialRewrite,
-		OnHostRejected: rt.recordRewritePrompt,
-	}, secured)
-	if err != nil {
-		_ = ln.Close()
-		fmt.Fprintf(stderr, "tunn.sh: _up: proxy handler: %v\n", err)
-		return exitErr
-	}
-	// Keep *.tunn forwarding always enabled on the unified local proxy (22880);
-	// webEnabled purely controls *.tunn Web OS PAC installation.
-	proxyHandler.SetEnabled(true)
-	rt.proxy = proxyHandler
-	defer proxyHandler.Close()
-
-	exitSrv, exitLn, err := setupUpExitServer(exitPort, exitClient, proxyHandler, logWriter, stderr)
-	if err != nil {
-		_ = ln.Close()
-		return exitErr
-	}
-	exitSrvPtr.Store(exitSrv)
-	rt.exitSrv = exitSrv
-	actualExitAddr := exitLn.Addr().String()
-	rt.exitAddr = actualExitAddr
-	proxyHandler.SetPACProxyAddr(actualExitAddr)
-
-	restoreExcludeProxy := excludeUpSelfProxy(actualExitAddr)
-	defer restoreExcludeProxy()
-
-	if initialWebEnabled {
-		rt.applyInitialPAC()
-	}
-
-	httpSrv := newUpPanelServer(proxyHandler, secured, logWriter, cfg.OnShutdown)
-	srvErr := make(chan error, 1)
-	go func() {
-		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			srvErr <- err
-		}
-		close(srvErr)
-	}()
-
-	exitErrCh := make(chan error, 1)
-	go func() {
-		if err := exitSrv.Serve(exitLn); err != nil {
-			exitErrCh <- err
-		}
-		close(exitErrCh)
-	}()
-
-	fmt.Fprintf(logWriter, "tunn up: listening on http://%s (pac %s, exit %s, web=%v, relay=%s)\n",
-		actualAddr, rt.pacURL(), actualExitAddr, initialWebEnabled, cfg.Relay)
-
-	if cfg.OnReady != nil {
-		cfg.OnReady(actualAddr)
-	}
-
-	sigCtx, sigCancel := context.WithCancel(ctx)
-	defer sigCancel()
-	sigErr := make(chan error, 1)
-	go func() {
-		sigErr <- upRunSignal(sigCtx, cli.SignalProxyConfig{
-			Relay: cfg.Relay,
-			SSH:   strings.Fields(os.Getenv("TUNN_SSH")),
-			Log:   logWriter,
-		})
-	}()
-
-	exitCode, sigDone := waitUpTermination(ctx, srvErr, exitErrCh, sigErr, stderr, logWriter)
-	shutdownUp(rt, httpSrv, exitSrv, exitClient, proxyHandler, sigCancel, sigErr, sigDone)
-	return exitCode
-}
-
-func setupUpLogging(cfg upDaemonConfig, stderr io.Writer) (*logRing, io.Writer, func(), bool) {
-	ring := newLogRing(upLogRingCap)
-	writers := []io.Writer{ring}
-	var logFile io.Closer
-	if cfg.LogPath != "" {
-		if err := os.MkdirAll(filepath.Dir(cfg.LogPath), 0o755); err != nil {
-			fmt.Fprintf(stderr, "tunn.sh: _up: cannot create log directory: %v\n", err)
-			return nil, nil, nil, false
-		}
-		f, err := node.OpenRotatingLog(cfg.LogPath, node.DefaultMaxLogBytes)
-		if err != nil {
-			fmt.Fprintf(stderr, "tunn.sh: _up: cannot open log file: %v\n", err)
-			return nil, nil, nil, false
-		}
-		logFile = f
-		writers = append(writers, f)
-	}
-	if cfg.Log != nil {
-		writers = append(writers, cfg.Log)
-	}
-	closeLog := func() {
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-	}
-	return ring, &syncWriter{w: io.MultiWriter(writers...)}, closeLog, true
-}
-
-// excludeUpSelfProxy excludes tunn up's own MixedServer listen address from
-// ssh443 HTTP_PROXY/HTTPS_PROXY selection — both in-process and in child
-// ssh / `tunn _ssh443` / `tunn dial` processes via ssh443.ExcludeProxyEnv —
-// so tunn up cannot self-proxy-loop when HTTP_PROXY/HTTPS_PROXY points at
-// its own listener.
+// excludeUpSelfProxy excludes the device runtime's own MixedServer listen
+// address from ssh443 HTTP_PROXY/HTTPS_PROXY selection — both in-process and
+// in child ssh / `tunn _ssh443` / `tunn dial` processes via
+// ssh443.ExcludeProxyEnv — so tunn cannot self-proxy-loop when
+// HTTP_PROXY/HTTPS_PROXY points at its own listener.
 func excludeUpSelfProxy(addr string) func() {
 	unreg := ssh443.ExcludeProxyAddr(addr)
 	prev, hadPrev := os.LookupEnv(ssh443.ExcludeProxyEnv)
@@ -242,10 +60,11 @@ func setupUpExitServer(
 	exitPort int,
 	exitClient *exit.Client,
 	proxyHandler *webproxy.Handler,
+	deps daemonDeps,
 	logWriter, stderr io.Writer,
 ) (*exit.MixedServer, net.Listener, error) {
-	exitListenTarget := upExitListenAddr(exitPort)
-	exitSrv, err := upNewExitServer(exit.MixedConfig{
+	exitListenTarget := deps.ExitListenAddr(exitPort)
+	exitSrv, err := deps.NewExitServer(exit.MixedConfig{
 		Addr:   exitListenTarget,
 		Client: exitClient,
 		DialTunn: func(ctx context.Context, node string, port uint16) (net.Conn, error) {
@@ -259,119 +78,18 @@ func setupUpExitServer(
 		Log:         logWriter,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "tunn.sh: _up: exit proxy %s: %v\n", exitListenTarget, err)
+		fmt.Fprintf(stderr, "tunn.sh: _daemon: exit proxy %s: %v\n", exitListenTarget, err)
 		fmt.Fprintf(logWriter, "tunn up: exit proxy %s: %v\n", exitListenTarget, err)
 		return nil, nil, err
 	}
 	exitLn, err := exitSrv.Listen()
 	if err != nil {
 		_ = exitSrv.Close()
-		fmt.Fprintf(stderr, "tunn.sh: _up: exit proxy listen %s: %v\n", exitListenTarget, err)
+		fmt.Fprintf(stderr, "tunn.sh: _daemon: exit proxy listen %s: %v\n", exitListenTarget, err)
 		fmt.Fprintf(logWriter, "tunn up: exit proxy listen %s: %v\n", exitListenTarget, err)
 		return nil, nil, err
 	}
 	return exitSrv, exitLn, nil
-}
-
-// newUpPanelServer wires the panel loopback HTTP server. Port 22879 serves ONLY
-// the web panel UI (/), LocalAPI (/v1/*), and /proxy.pac; all proxy traffic
-// goes through the unified local proxy on exitAddr (22880).
-func newUpPanelServer(proxyHandler *webproxy.Handler, secured http.Handler, logWriter io.Writer, onShutdown func()) *http.Server {
-	panelHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect && !r.URL.IsAbs() && r.URL.Host == "" && r.URL.Path == webproxy.PACPath {
-			proxyHandler.ServeHTTP(w, r)
-			return
-		}
-		secured.ServeHTTP(w, r)
-	})
-	httpSrv := &http.Server{
-		Handler:           panelHandler,
-		ReadHeaderTimeout: 30 * time.Second,
-		ErrorLog:          log.New(logWriter, "", 0),
-	}
-	if onShutdown != nil {
-		httpSrv.RegisterOnShutdown(onShutdown)
-	}
-	return httpSrv
-}
-
-func waitUpTermination(
-	ctx context.Context,
-	srvErr, exitErrCh, sigErr <-chan error,
-	stderr, logWriter io.Writer,
-) (exitCode int, sigDone bool) {
-	select {
-	case <-ctx.Done():
-		return 0, false
-	case err := <-srvErr:
-		if err != nil {
-			fmt.Fprintf(stderr, "tunn.sh: _up: http: %v\n", err)
-			fmt.Fprintf(logWriter, "tunn up: http: %v\n", err)
-			return exitErr, false
-		}
-		return 0, false
-	case err := <-exitErrCh:
-		if err != nil {
-			fmt.Fprintf(stderr, "tunn.sh: _up: exit proxy: %v\n", err)
-			fmt.Fprintf(logWriter, "tunn up: exit proxy: %v\n", err)
-			return exitErr, false
-		}
-		return 0, false
-	case err := <-sigErr:
-		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			fmt.Fprintf(stderr, "tunn.sh: _up: _signal: %v\n", err)
-			fmt.Fprintf(logWriter, "tunn up: _signal: %v\n", err)
-			return exitErr, true
-		}
-		return 0, true
-	}
-}
-
-func shutdownUp(
-	rt *upRuntime,
-	httpSrv *http.Server,
-	exitSrv *exit.MixedServer,
-	exitClient *exit.Client,
-	proxyHandler *webproxy.Handler,
-	sigCancel context.CancelFunc,
-	sigErr <-chan error,
-	sigDone bool,
-) {
-	close(rt.shutdownCh)
-	sigCancel()
-
-	exitCloseDone := make(chan struct{})
-	go func() {
-		defer close(exitCloseDone)
-		_ = exitSrv.Close()
-		_ = exitClient.Close()
-	}()
-
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), upShutdownWait)
-	if err := httpSrv.Shutdown(shutCtx); err != nil {
-		_ = httpSrv.Close()
-	}
-	shutCancel()
-	select {
-	case <-exitCloseDone:
-	case <-time.After(upShutdownWait):
-	}
-	if !sigDone {
-		select {
-		case <-sigErr:
-		case <-time.After(upShutdownWait):
-		}
-	}
-	_ = proxyHandler.Close()
-
-	// Always restore any system PAC tunn applied on shutdown (SIGINT/SIGTERM).
-	rt.webMu.Lock()
-	if restored, _, rerr := upRestorePAC(upPACStatePath()); rerr != nil {
-		fmt.Fprintf(rt.logw, "tunn up: restore system PAC failed: %v\n", rerr)
-	} else if len(restored) > 0 {
-		fmt.Fprintf(rt.logw, "tunn up: restored system PAC on %s\n", strings.Join(restored, ", "))
-	}
-	rt.webMu.Unlock()
 }
 
 // ── LocalAPI & embedded UI runtime state ────────────────────────────────────
@@ -398,6 +116,7 @@ type upRuntime struct {
 	logw       io.Writer
 	proxy      *webproxy.Handler
 	shutdownCh chan struct{}
+	deps       daemonDeps
 
 	prefsMu      sync.Mutex
 	persistPrefs func(func(*prefs.Prefs)) error
@@ -423,21 +142,25 @@ func newUpRuntime(
 	addr string,
 	port int,
 	exitClient *exit.Client,
-	cfg upDaemonConfig,
+	relay string,
+	logPath string,
+	foreground bool,
 	ring *logRing,
 	logw io.Writer,
 	webEnabled bool,
+	deps daemonDeps,
 ) *upRuntime {
 	rt := &upRuntime{
 		addr:         addr,
 		port:         port,
 		exitClient:   exitClient,
-		relay:        cfg.Relay,
-		foreground:   cfg.Foreground,
-		logPath:      cfg.LogPath,
+		relay:        relay,
+		foreground:   foreground,
+		logPath:      logPath,
 		ring:         ring,
 		logw:         logw,
 		webEnabled:   webEnabled,
+		deps:         deps,
 		prompts:      make(map[string]rewritePrompt),
 		pingResults:  make(map[string]ping.PingResult),
 		pingInFlight: make(map[string]*pingCall),
@@ -449,24 +172,57 @@ func newUpRuntime(
 	return rt
 }
 
+func (rt *upRuntime) applyPACFn() func(string, string) (sysproxy.ApplyResult, error) {
+	if rt.deps.ApplyPAC != nil {
+		return rt.deps.ApplyPAC
+	}
+	return upApplyPAC
+}
+
+func (rt *upRuntime) restorePACFn() func(string) ([]string, []string, error) {
+	if rt.deps.RestorePAC != nil {
+		return rt.deps.RestorePAC
+	}
+	return upRestorePAC
+}
+
+func (rt *upRuntime) loadPACStateFn() func(string) (sysproxy.State, bool, error) {
+	if rt.deps.LoadPACState != nil {
+		return rt.deps.LoadPACState
+	}
+	return upLoadPACState
+}
+
+func (rt *upRuntime) pingRunFn() func(context.Context, string, string, io.Writer) (ping.PingResult, error) {
+	if rt.deps.PingRun != nil {
+		return rt.deps.PingRun
+	}
+	return upPingRun
+}
+
+func (rt *upRuntime) localNodeName() string {
+	if rt.deps.LocalNodeName != nil {
+		return strings.ToLower(strings.TrimSpace(rt.deps.LocalNodeName()))
+	}
+	return localNodeName()
+}
+
 func (rt *upRuntime) updatePrefs(mutate func(*prefs.Prefs)) error {
 	if rt.persistPrefs != nil {
 		return rt.persistPrefs(mutate)
 	}
 	rt.prefsMu.Lock()
 	defer rt.prefsMu.Unlock()
-	dataDir := env.DataDir()
-	p, err := prefs.Load(dataDir)
-	if err != nil {
-		return err
-	}
-	mutate(&p)
-	return prefs.Save(dataDir, p)
+	_, err := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+		mutate(p)
+		return nil
+	})
+	return err
 }
 
 func (rt *upRuntime) applyInitialPAC() {
 	rt.webMu.Lock()
-	res, aerr := upApplyPAC(rt.pacURL(), upPACStatePath())
+	res, aerr := rt.applyPACFn()(rt.pacURL(), upPACStatePath())
 	if aerr != nil {
 		fmt.Fprintf(rt.logw, "tunn up: tunn web PAC apply failed: %v\n", aerr)
 	} else {

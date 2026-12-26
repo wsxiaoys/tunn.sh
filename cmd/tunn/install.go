@@ -68,7 +68,13 @@ func runInstall(args []string, stderr io.Writer) int {
 		return exitErr
 	}
 
-	if err := prefs.Save(dataDir, chosen); err != nil {
+	if _, err := prefs.Update(dataDir, func(cur *prefs.Prefs) error {
+		cur.SSHConfig = chosen.SSHConfig
+		cur.Skill = chosen.Skill
+		cur.AutoUpdate = chosen.AutoUpdate
+		cur.SSH443 = chosen.SSH443
+		return nil
+	}); err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: prefs:", err)
 		return exitErr
 	}

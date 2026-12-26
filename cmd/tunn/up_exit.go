@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
-	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
@@ -78,29 +77,28 @@ var (
 	upAutoMigrateOnConnected = exitdial.AutoMigrateOnConnected
 )
 
-// defaultUpExitDial builds the production exit.DialFunc using
-// exitdial.DialExit (dial.DialExitQUIC + exit.DialSession) with desktop SSH
-// signer discovery, degraded direct-IP tracking, and netmon-driven QUIC
-// auto-migration.
-func defaultUpExitDial(relay string, logw io.Writer) exit.DialFunc {
-	return newUpExitDial(relay, logw, upExitDegraded, upExitDegradedRelays, false, false, nil)
-}
-
-func newUpExitClientConfig(relay string, logw io.Writer, onBypassIP func(netip.Addr)) exit.ClientConfig {
-	exitCfg := exit.ClientConfig{
-		Dial: upExitDial(relay, logw),
-		Log:  logw,
-	}
-	if reflect.ValueOf(upExitDial).Pointer() == reflect.ValueOf(defaultUpExitDial).Pointer() {
-		exitCfg.Dial = newUpExitDial(relay, logw, upExitDegraded, upExitDegradedRelays, false, false, onBypassIP)
-		exitCfg.PeerRelayDial = newUpExitDial(relay, logw, nil, upExitDegradedRelays, false, true, onBypassIP)
-		exitCfg.DirectDial = newUpExitDial(relay, logw, upExitDegraded, upExitDegradedRelays, true, false, onBypassIP)
-		exitCfg.DegradedRelays = upExitDegradedRelays
-		exitCfg.OnReset = func() {
-			upExitDegraded.Clear()
+func newUpExitClientConfig(
+	relay string,
+	logw io.Writer,
+	onBypassIP func(netip.Addr),
+	customDial func(relay string, logw io.Writer) exit.DialFunc,
+) exit.ClientConfig {
+	if customDial != nil {
+		return exit.ClientConfig{
+			Dial: customDial(relay, logw),
+			Log:  logw,
 		}
 	}
-	return exitCfg
+	return exit.ClientConfig{
+		Dial:           newUpExitDial(relay, logw, upExitDegraded, upExitDegradedRelays, false, false, onBypassIP),
+		PeerRelayDial:  newUpExitDial(relay, logw, nil, upExitDegradedRelays, false, true, onBypassIP),
+		DirectDial:     newUpExitDial(relay, logw, upExitDegraded, upExitDegradedRelays, true, false, onBypassIP),
+		DegradedRelays: upExitDegradedRelays,
+		OnReset: func() {
+			upExitDegraded.Clear()
+		},
+		Log: logw,
+	}
 }
 
 // upExitDirectHosts builds the normalized list of always-direct STUN
@@ -259,70 +257,6 @@ func runRoomInfoJSON(ctx context.Context, relay string) ([]byte, error) {
 	return out, nil
 }
 
-// fetchRoomNodes runs `ssh <relay> info --json` and parses the room node list.
-func fetchRoomNodes(ctx context.Context, relay string) ([]exitNodeInfo, error) {
-	out, err := runRoomInfoJSON(ctx, relay)
-	if err != nil {
-		return nil, err
-	}
-	var payload struct {
-		Nodes []exitNodeInfo `json:"nodes"`
-	}
-	if err := json.Unmarshal(out, &payload); err != nil {
-		return nil, fmt.Errorf("parse room info: %w", err)
-	}
-	sortExitNodes(payload.Nodes)
-	return payload.Nodes, nil
-}
-
-// parseRoomRoles derives the caller's room roles (device and/or node) from an
-// `ssh <relay> info --json` response.
-//
-// Per internal/server/info.go, `devices` is populated iff the caller's pub key
-// is in room.Devices (omitted for node-only callers). Per
-// internal/store/room_mutation.go, names are unique across devices and nodes
-// unless sharing the same key, so matching `self` against `nodes[].name`
-// (case-insensitively) identifies whether the key is registered as a node.
-func parseRoomRoles(raw []byte) (*roomRoles, error) {
-	var payload struct {
-		Self  string `json:"self"`
-		Nodes []struct {
-			Name string `json:"name"`
-		} `json:"nodes"`
-		Devices *[]json.RawMessage `json:"devices"`
-	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, fmt.Errorf("parse room info: %w", err)
-	}
-	self := strings.TrimSpace(payload.Self)
-	isDevice := payload.Devices != nil
-	isNode := false
-	if self != "" {
-		for _, n := range payload.Nodes {
-			if strings.EqualFold(strings.TrimSpace(n.Name), self) {
-				isNode = true
-				break
-			}
-		}
-	}
-	if !isDevice && !isNode {
-		return nil, fmt.Errorf("parse room info: unable to determine device or node role")
-	}
-	return &roomRoles{
-		Device: isDevice,
-		Node:   isNode,
-	}, nil
-}
-
-// fetchRoomRoles runs `ssh <relay> info --json` and parses the caller's room roles.
-func fetchRoomRoles(ctx context.Context, relay string) (*roomRoles, error) {
-	out, err := runRoomInfoJSON(ctx, relay)
-	if err != nil {
-		return nil, err
-	}
-	return parseRoomRoles(out)
-}
-
 // roomInfo is the combined result parsed from a single `ssh <relay> info --json`
 // call: caller room roles (nil when undetermined -> fail-open) and room nodes.
 type roomInfo struct {
@@ -376,40 +310,6 @@ func fetchRoomInfo(ctx context.Context, relay string) (roomInfo, error) {
 		return roomInfo{}, err
 	}
 	return parseRoomInfo(out)
-}
-
-// resolveRoomInfoFetcher snapshots the active room-info fetch seam(s)
-// synchronously so background goroutines never race with test cleanup restoring
-// package-level seam vars.
-func resolveRoomInfoFetcher() func(context.Context, string) (roomInfo, error) {
-	infoFn := upFetchRoomInfo
-	if reflect.ValueOf(infoFn).Pointer() != reflect.ValueOf(fetchRoomInfo).Pointer() {
-		return infoFn
-	}
-	nodesFn := upFetchExitNodes
-	rolesFn := upFetchRoomRoles
-	customNodes := reflect.ValueOf(nodesFn).Pointer() != reflect.ValueOf(fetchRoomNodes).Pointer()
-	customRoles := reflect.ValueOf(rolesFn).Pointer() != reflect.ValueOf(fetchRoomRoles).Pointer()
-	if !customNodes && !customRoles {
-		return fetchRoomInfo
-	}
-	return func(ctx context.Context, relay string) (roomInfo, error) {
-		var info roomInfo
-		var nodesErr, rolesErr error
-		if customNodes {
-			info.Nodes, nodesErr = nodesFn(ctx, relay)
-		}
-		if customRoles {
-			info.Roles, rolesErr = rolesFn(ctx, relay)
-		}
-		if nodesErr != nil {
-			return roomInfo{}, nodesErr
-		}
-		if rolesErr != nil && !customNodes {
-			return roomInfo{}, rolesErr
-		}
-		return info, nil
-	}
 }
 
 // exitNodeRank orders relay-capable, online, non-symmetric nodes first.
@@ -492,6 +392,8 @@ type roomInfoFetchCall struct {
 type roomInfoCache struct {
 	shutdownCh   <-chan struct{}
 	currentRelay func() string
+	fetchFn      func(context.Context, string) (roomInfo, error)
+	localNameFn  func() string
 
 	mu             sync.Mutex
 	relay          string
@@ -503,10 +405,17 @@ type roomInfoCache struct {
 	inFlight       *roomInfoFetchCall
 }
 
-func newRoomInfoCache(shutdownCh <-chan struct{}, currentRelay func() string) *roomInfoCache {
+func newRoomInfoCache(
+	shutdownCh <-chan struct{},
+	currentRelay func() string,
+	fetchFn func(context.Context, string) (roomInfo, error),
+	localNameFn func() string,
+) *roomInfoCache {
 	return &roomInfoCache{
 		shutdownCh:   shutdownCh,
 		currentRelay: currentRelay,
+		fetchFn:      fetchFn,
+		localNameFn:  localNameFn,
 	}
 }
 
@@ -517,8 +426,18 @@ func (c *roomInfoCache) startFetchLocked(ctx context.Context, relay string) *roo
 	}
 	c.inFlight = call
 
-	fetchFn := resolveRoomInfoFetcher()
-	localFn := upLocalNodeName
+	fetchFn := c.fetchFn
+	if fetchFn == nil {
+		if upFetchRoomInfo != nil {
+			fetchFn = upFetchRoomInfo
+		} else {
+			fetchFn = fetchRoomInfo
+		}
+	}
+	localFn := c.localNameFn
+	if localFn == nil {
+		localFn = upLocalNodeName
+	}
 	shutdownCh := c.shutdownCh
 	currentRelay := c.currentRelay
 
@@ -680,7 +599,7 @@ func (c *roomInfoCache) cachedNodes(relay string) ([]exitNodeInfo, string) {
 func (rt *upRuntime) roomInfo() *roomInfoCache {
 	rt.exitMu.Lock()
 	if rt.roomCache == nil {
-		rt.roomCache = newRoomInfoCache(rt.shutdownCh, nil)
+		rt.roomCache = newRoomInfoCache(rt.shutdownCh, nil, rt.deps.FetchRoomInfo, rt.deps.LocalNodeName)
 	}
 	c := rt.roomCache
 	rt.exitMu.Unlock()

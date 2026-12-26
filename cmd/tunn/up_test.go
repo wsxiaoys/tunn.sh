@@ -217,9 +217,10 @@ func TestDownIdempotent(t *testing.T) {
 	}
 }
 
-// startTestUpServer starts serveUp on 127.0.0.1:0 with stubbed signal & PAC
-// seams and returns the bound host:port, a cancel func, and the exit code chan.
-func startTestUpServer(t *testing.T, foreground bool, onShutdown ...func()) (addr string, cancel context.CancelFunc, done <-chan int, signalStarts *atomic.Int32) {
+// startTestUpServer starts runUnifiedDaemon in foreground Device mode on
+// 127.0.0.1:0 with stubbed signal & PAC seams and returns the bound host:port,
+// a cancel func, and the exit code chan.
+func startTestUpServer(t *testing.T, _ bool, onShutdown ...func()) (addr string, cancel context.CancelFunc, done <-chan int, signalStarts *atomic.Int32) {
 	t.Helper()
 	signalStarts = &atomic.Int32{}
 	upRunSignal = func(ctx context.Context, cfg cli.SignalProxyConfig) error {
@@ -228,7 +229,9 @@ func startTestUpServer(t *testing.T, foreground bool, onShutdown ...func()) (add
 		return ctx.Err()
 	}
 	upExitListenAddr = func(int) string { return "127.0.0.1:0" }
-	upFetchExitNodes = func(context.Context, string) ([]exitNodeInfo, error) { return nil, nil }
+	if upFetchRoomInfo == nil {
+		upFetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
+	}
 
 	var shutdownFn func()
 	if len(onShutdown) > 0 {
@@ -241,13 +244,14 @@ func startTestUpServer(t *testing.T, foreground bool, onShutdown ...func()) (add
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		doneCh <- serveUp(ctx, upDaemonConfig{
-			Addr:       "127.0.0.1:0",
-			Relay:      "127.0.0.1:9",
-			LogPath:    daemonLogFilePath(),
-			Foreground: foreground,
-			OnReady:    func(bound string) { readyCh <- bound },
-			OnShutdown: shutdownFn,
+		doneCh <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			RelayOverride:   "127.0.0.1:9",
+			RelaySet:        true,
+			LogPath:         daemonLogFilePath(),
+			OnReady:         func(bound, _ string) { readyCh <- bound },
+			OnShutdown:      shutdownFn,
 		}, &strings.Builder{})
 	}()
 
@@ -794,6 +798,7 @@ func TestUpRestoresPACOnSIGINTAndSIGTERM(t *testing.T) {
 				return ctx.Err()
 			}
 			upIsHeadless = func() bool { return true }
+			upFetchRoomInfo = func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil }
 
 			// Pick a free loopback port.
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1023,12 +1028,17 @@ func TestUpDaemonServesSignalAndFallbackAfterDown(t *testing.T) {
 	readyCh := make(chan string, 1)
 	done := make(chan int, 1)
 	go func() {
-		done <- serveUp(ctx, upDaemonConfig{
-			Addr:    "127.0.0.1:0",
-			Relay:   relay,
-			Log:     logBuf,
-			LogPath: daemonLogFilePath(),
-			OnReady: func(bound string) { readyCh <- bound },
+		done <- runUnifiedDaemon(ctx, daemonSupervisorConfig{
+			Mode:            daemonModeForegroundDevice,
+			PanelListenAddr: "127.0.0.1:0",
+			RelayOverride:   relay,
+			RelaySet:        true,
+			ExtraLog:        logBuf,
+			LogPath:         daemonLogFilePath(),
+			Deps: daemonDeps{
+				FetchRoomInfo: func(context.Context, string) (roomInfo, error) { return roomInfo{}, nil },
+			},
+			OnReady: func(bound, _ string) { readyCh <- bound },
 		}, logBuf)
 	}()
 
@@ -1452,7 +1462,7 @@ func TestUpRewritePromptAndOpenRedirectValidation(t *testing.T) {
 	id := u.Query().Get("rewrite_prompt")
 
 	// Start mux via httptest to verify GET /v1/web/rewrite-prompt.
-	mux := rt.buildMux()
+	mux := (&daemonSupervisor{devRunning: true, devRT: rt}).buildMux()
 	srv := localSecurityMiddleware(22879, mux, nil)
 
 	rec := &responseCapture{header: make(http.Header)}

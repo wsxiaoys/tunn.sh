@@ -26,6 +26,7 @@ import (
 	"tunn.sh/internal/exit"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/webproxy"
 	"tunn.sh/internal/x/link/listener"
 )
@@ -54,8 +55,90 @@ const (
 // goroutine to exit before proceeding. Var so unit tests can shrink it.
 var nodeStopTimeout = 5 * time.Second
 
-// daemonSupervisorConfig configures the unified `tunn _daemon` supervisor.
+// daemonRoleMode selects which subsystems and control-plane endpoints
+// daemonSupervisor hosts.
+type daemonRoleMode uint8
+
+const (
+	// daemonModeUnified hosts the full `tunn _daemon` service: PID lock,
+	// daemon.sock, optional TCP panel, legacy tunn-up cleanup, and Node/Device
+	// subsystems per prefs.json.
+	daemonModeUnified daemonRoleMode = iota
+	// daemonModeForegroundDevice hosts standalone foreground `tunn up -f`:
+	// Device-only, required TCP panel, no PID lock or daemon.sock contention,
+	// and restores OS PAC on shutdown.
+	daemonModeForegroundDevice
+	// daemonModeForegroundNode hosts standalone foreground `tunn connect -f`:
+	// Node-only, PID lock, no TCP panel or daemon.sock, and refreshes
+	// ~/.ssh/config only when prefs.json already exists.
+	daemonModeForegroundNode
+)
+
+// daemonDeps holds optional dependency overrides for daemonSupervisor. Nil
+// fields fall back to active test seams / production defaults via resolve().
+type daemonDeps struct {
+	RunNode         func(ctx context.Context, cfg node.Config) error
+	RunSignal       func(ctx context.Context, cfg cli.SignalProxyConfig) error
+	NewProxyHandler func(cfg webproxy.Config, next http.Handler) (*webproxy.Handler, error)
+	NewExitServer   func(cfg exit.MixedConfig) (*exit.MixedServer, error)
+	ExitListenAddr  func(port int) string
+	ExitDial        func(relay string, logw io.Writer) exit.DialFunc
+	FetchRoomInfo   func(ctx context.Context, relay string) (roomInfo, error)
+	LocalNodeName   func() string
+	ApplyPAC        func(pacURL, statePath string) (sysproxy.ApplyResult, error)
+	RestorePAC      func(statePath string) ([]string, []string, error)
+	LoadPACState    func(statePath string) (sysproxy.State, bool, error)
+	PingRun         func(ctx context.Context, relay, target string, logw io.Writer) (ping.PingResult, error)
+}
+
+func (d daemonDeps) resolve() daemonDeps {
+	if d.RunNode == nil {
+		d.RunNode = runNode
+	}
+	if d.RunSignal == nil {
+		d.RunSignal = upRunSignal
+	}
+	if d.NewProxyHandler == nil {
+		d.NewProxyHandler = upNewProxyHandler
+	}
+	if d.NewExitServer == nil {
+		d.NewExitServer = upNewExitServer
+	}
+	if d.ExitListenAddr == nil {
+		d.ExitListenAddr = upExitListenAddr
+	}
+	if d.ExitDial == nil {
+		d.ExitDial = upExitDial
+	}
+	if d.FetchRoomInfo == nil {
+		if upFetchRoomInfo != nil {
+			d.FetchRoomInfo = upFetchRoomInfo
+		} else {
+			d.FetchRoomInfo = fetchRoomInfo
+		}
+	}
+	if d.LocalNodeName == nil {
+		d.LocalNodeName = upLocalNodeName
+	}
+	if d.ApplyPAC == nil {
+		d.ApplyPAC = upApplyPAC
+	}
+	if d.RestorePAC == nil {
+		d.RestorePAC = upRestorePAC
+	}
+	if d.LoadPACState == nil {
+		d.LoadPACState = upLoadPACState
+	}
+	if d.PingRun == nil {
+		d.PingRun = upPingRun
+	}
+	return d
+}
+
+// daemonSupervisorConfig configures the unified `tunn _daemon` supervisor and
+// its foreground single-role modes (`tunn up -f`, `tunn connect -f`).
 type daemonSupervisorConfig struct {
+	Mode               daemonRoleMode
 	RelayOverride      string
 	RelaySet           bool
 	ShellOverride      string
@@ -68,15 +151,19 @@ type daemonSupervisorConfig struct {
 	DirectPortSet      bool
 	PanelPortOverride  int
 	PanelPortSet       bool
+	PanelListenAddr    string // optional explicit TCP bind addr (e.g. "127.0.0.1:0" in tests)
 	NoPanel            bool
 	LogPath            string
+	SkipLogFile        bool // skip opening rotating log file (e.g. `connect -f` logging to stderr)
 	ExtraLog           io.Writer
+	Deps               daemonDeps
 	OnReady            func(panelAddr, sockPath string)
 	OnShutdown         func()
 }
 
 type daemonSupervisor struct {
 	cfg        daemonSupervisorConfig
+	deps       daemonDeps
 	ctx        context.Context
 	cancel     context.CancelFunc
 	shutdownCh chan struct{}
@@ -156,33 +243,41 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 	if stderr == nil {
 		stderr = io.Discard
 	}
+	deps := cfg.Deps.resolve()
 	stateDir := env.StateDir()
-	lock, err := node.LockDaemon(stateDir)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		var running *node.DaemonRunningError
-		if errors.As(err, &running) {
-			return 0
-		}
-		return exitErr
-	}
-	defer lock.Release()
 
-	watchCtx, stopEventWatch := node.WatchStopEvent(parentCtx, stateDir)
-	defer stopEventWatch()
+	if cfg.Mode != daemonModeForegroundDevice {
+		lock, err := node.LockDaemon(stateDir)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			var running *node.DaemonRunningError
+			if errors.As(err, &running) {
+				return 0
+			}
+			return exitErr
+		}
+		defer lock.Release()
+	}
+
+	watchCtx := parentCtx
+	if cfg.Mode != daemonModeForegroundDevice {
+		var stopEventWatch func()
+		watchCtx, stopEventWatch = node.WatchStopEvent(parentCtx, stateDir)
+		defer stopEventWatch()
+	}
 
 	ctx, cancel := context.WithCancel(watchCtx)
 	defer cancel()
 
 	logPath := cfg.LogPath
-	if logPath == "" {
+	if logPath == "" && !cfg.SkipLogFile {
 		logPath = daemonLogFilePath()
 	}
 
 	ring := newLogRing(upLogRingCap)
 	var fileWriters []io.Writer
 	var logFile io.Closer
-	if logPath != "" {
+	if logPath != "" && !cfg.SkipLogFile {
 		if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
 			fmt.Fprintf(stderr, "tunn.sh: _daemon: cannot create log directory: %v\n", err)
 			return exitErr
@@ -208,8 +303,14 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		}
 	}()
 
+	sockPath := ""
+	if cfg.Mode == daemonModeUnified {
+		sockPath = daemonSockPath()
+	}
+
 	d := &daemonSupervisor{
 		cfg:          cfg,
+		deps:         deps,
 		ctx:          ctx,
 		cancel:       cancel,
 		shutdownCh:   make(chan struct{}),
@@ -219,18 +320,19 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		nodeLog:      ring.TaggedWriter(logSourceNode, fileOut),
 		deviceLog:    ring.TaggedWriter(logSourceDevice, fileOut),
 		panelLog:     ring.TaggedWriter(logSourcePanel, fileOut),
-		sockPath:     daemonSockPath(),
+		sockPath:     sockPath,
 		signalOpener: node.NewSignalOpener(),
 		sigGrace:     newResumeGraceSignal(stderr),
 	}
 	defer d.sigGrace.Stop()
 
-	d.roomCache = newRoomInfoCache(d.shutdownCh, d.effectiveRelay)
+	d.roomCache = newRoomInfoCache(d.shutdownCh, d.effectiveRelay, d.deps.FetchRoomInfo, d.deps.LocalNodeName)
 
 	d.pingRT = &upRuntime{
 		relay:        d.effectiveRelay(),
 		ring:         ring,
 		logw:         d.panelLog,
+		deps:         d.deps,
 		pingResults:  make(map[string]ping.PingResult),
 		pingInFlight: make(map[string]*pingCall),
 		shutdownCh:   d.shutdownCh,
@@ -240,50 +342,60 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		d.syncSignalMux()
 	})
 
-	// Bind Unix control socket ($TUNN_STATE/daemon.sock, mode 0600).
-	if err := os.MkdirAll(filepath.Dir(d.sockPath), 0o755); err != nil {
-		fmt.Fprintf(stderr, "tunn.sh: _daemon: socket dir: %v\n", err)
-		return exitErr
-	}
-	_ = os.Remove(d.sockPath)
-	unixLn, err := net.Listen("unix", d.sockPath)
-	if err != nil {
-		fmt.Fprintf(stderr, "tunn.sh: _daemon: listen %s: %v\n", d.sockPath, err)
-		return exitErr
-	}
-	if err := os.Chmod(d.sockPath, 0o600); err != nil {
-		_ = unixLn.Close()
+	// Bind Unix control socket ($TUNN_STATE/daemon.sock, mode 0600) in unified mode.
+	var unixLn net.Listener
+	if cfg.Mode == daemonModeUnified {
+		if err := os.MkdirAll(filepath.Dir(d.sockPath), 0o755); err != nil {
+			fmt.Fprintf(stderr, "tunn.sh: _daemon: socket dir: %v\n", err)
+			return exitErr
+		}
 		_ = os.Remove(d.sockPath)
-		fmt.Fprintf(stderr, "tunn.sh: _daemon: chmod %s: %v\n", d.sockPath, err)
-		return exitErr
+		var err error
+		unixLn, err = net.Listen("unix", d.sockPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "tunn.sh: _daemon: listen %s: %v\n", d.sockPath, err)
+			return exitErr
+		}
+		if err := os.Chmod(d.sockPath, 0o600); err != nil {
+			_ = unixLn.Close()
+			_ = os.Remove(d.sockPath)
+			fmt.Fprintf(stderr, "tunn.sh: _daemon: chmod %s: %v\n", d.sockPath, err)
+			return exitErr
+		}
+		defer func() {
+			_ = os.Remove(d.sockPath)
+		}()
 	}
-	defer func() {
-		_ = os.Remove(d.sockPath)
-	}()
 
 	var legacyMigrated bool
-	if !cfg.NoPanel {
+	if cfg.Mode == daemonModeUnified && !cfg.NoPanel {
 		legacyMigrated = cleanupLegacyUpService(d.panelLog)
 	}
 
-	// Determine initial subsystems from prefs.json before binding the optional
-	// TCP panel listener so pure-Node daemons can fall back to daemon.sock-only
-	// when the default panel port is already in use by another user/process.
-	// If neither Node nor Device is explicitly enabled (e.g. direct
-	// `tunn _daemon --relay ...` invocation or an upgraded pre-Phase-2 unit
-	// without prefs.node.enabled), default to Node.
-	p, _ := prefs.Load(env.DataDir())
-	wantNode := p.Node.Enabled
-	wantDevice := p.Device.Enabled
-	if !wantNode && !wantDevice {
+	// Determine initial subsystems for the active role mode.
+	var wantNode, wantDevice bool
+	switch cfg.Mode {
+	case daemonModeForegroundDevice:
+		wantDevice = true
+	case daemonModeForegroundNode:
 		wantNode = true
+	default:
+		p, _ := prefs.Load(env.DataDir())
+		wantNode = p.Node.Enabled
+		wantDevice = p.Device.Enabled
+		if !wantNode && !wantDevice {
+			wantNode = true
+		}
 	}
 
 	// Optionally bind TCP panel listener (127.0.0.1:<panel_port>).
 	var tcpLn net.Listener
-	if !cfg.NoPanel {
-		wantPort := d.effectivePanelPort()
-		listenAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(wantPort))
+	if !cfg.NoPanel && cfg.Mode != daemonModeForegroundNode {
+		listenAddr := strings.TrimSpace(cfg.PanelListenAddr)
+		if listenAddr == "" {
+			listenAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(d.effectivePanelPort()))
+		}
+		var err error
 		tcpLn, err = net.Listen("tcp", listenAddr)
 		if err != nil && legacyMigrated {
 			// Legacy launchctl bootout / schtasks /End can return before the old
@@ -295,14 +407,16 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 			}
 		}
 		if err != nil {
-			if !wantDevice && !cfg.PanelPortSet {
+			if cfg.Mode == daemonModeUnified && !wantDevice && !cfg.PanelPortSet {
 				fmt.Fprintf(stderr, "tunn.sh: _daemon: warning: panel listen %s failed (%v); continuing without TCP panel (daemon.sock remains active)\n", listenAddr, err)
 				fmt.Fprintf(d.panelLog, "warning: panel listen %s failed (%v); continuing without TCP panel (daemon.sock remains active)\n", listenAddr, err)
 				tcpLn = nil
 				d.panelAddr = ""
 				d.panelPort = 0
 			} else {
-				_ = unixLn.Close()
+				if unixLn != nil {
+					_ = unixLn.Close()
+				}
 				fmt.Fprintf(stderr, "tunn.sh: _daemon: listen %s: %v\n", listenAddr, err)
 				fmt.Fprintf(d.panelLog, "listen %s: %v\n", listenAddr, err)
 				return exitErr
@@ -313,15 +427,28 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		}
 	}
 
-	mux := d.buildMux()
-
-	unixSrv := &http.Server{
-		Handler:           withUnixSocketContext(mux),
-		ReadHeaderTimeout: 30 * time.Second,
-		ErrorLog:          log.New(d.panelLog, "", 0),
+	var onShutdownOnce sync.Once
+	triggerOnShutdown := func() {
+		if cfg.OnShutdown != nil {
+			onShutdownOnce.Do(cfg.OnShutdown)
+		}
 	}
-	if cfg.OnShutdown != nil {
-		unixSrv.RegisterOnShutdown(cfg.OnShutdown)
+
+	var mux *http.ServeMux
+	if unixLn != nil || tcpLn != nil {
+		mux = d.buildMux()
+	}
+
+	var unixSrv *http.Server
+	if unixLn != nil {
+		unixSrv = &http.Server{
+			Handler:           withUnixSocketContext(mux),
+			ReadHeaderTimeout: 30 * time.Second,
+			ErrorLog:          log.New(d.panelLog, "", 0),
+		}
+		if cfg.OnShutdown != nil {
+			unixSrv.RegisterOnShutdown(triggerOnShutdown)
+		}
 	}
 
 	var tcpSrv *http.Server
@@ -343,14 +470,19 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 			ReadHeaderTimeout: 30 * time.Second,
 			ErrorLog:          log.New(d.panelLog, "", 0),
 		}
+		if cfg.OnShutdown != nil {
+			tcpSrv.RegisterOnShutdown(triggerOnShutdown)
+		}
 	}
 
 	srvErr := make(chan error, 2)
-	go func() {
-		if err := unixSrv.Serve(unixLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			srvErr <- err
-		}
-	}()
+	if unixSrv != nil && unixLn != nil {
+		go func() {
+			if err := unixSrv.Serve(unixLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				srvErr <- err
+			}
+		}()
+	}
 	if tcpSrv != nil && tcpLn != nil {
 		go func() {
 			if err := tcpSrv.Serve(tcpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -364,7 +496,7 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 			fmt.Fprintf(d.deviceLog, "startup device failed: %v\n", err)
 			fmt.Fprintf(stderr, "tunn.sh: _daemon: device: %v\n", err)
 			if !wantNode {
-				d.shutdown(unixSrv, tcpSrv)
+				d.shutdown(unixSrv, tcpSrv, false)
 				return exitErr
 			}
 		}
@@ -373,7 +505,9 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		d.startNode(true)
 	}
 
-	d.refreshRoomRolesAsync()
+	if unixLn != nil || tcpLn != nil {
+		d.refreshRoomRolesAsync()
+	}
 
 	fmt.Fprintf(d.panelLog, "daemon ready (sock=%s, panel=%s, node=%v, device=%v, relay=%s)\n",
 		d.sockPath, d.panelAddr, wantNode, d.isDeviceRunning(), d.effectiveRelay())
@@ -398,37 +532,51 @@ func runUnifiedDaemon(parentCtx context.Context, cfg daemonSupervisorConfig, std
 		}
 	}
 
-	d.shutdown(unixSrv, tcpSrv)
+	d.shutdown(unixSrv, tcpSrv, cfg.Mode == daemonModeForegroundDevice)
 	return exitCode
 }
 
-func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server) {
+func (d *daemonSupervisor) shutdown(unixSrv, tcpSrv *http.Server, restorePAC bool) {
 	d.cancel()
 	close(d.shutdownCh)
 
-	// Stop SignalMux first so callers fail fast.
+	// Drain HTTP listeners first so in-flight handlers (e.g. POST /v1/web)
+	// complete cleanly before Device teardown / PAC restore, while shutdownCh
+	// already unblocks long-lived SSE/ping/exit handlers.
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), upShutdownWait)
+	var httpWG sync.WaitGroup
+	if tcpSrv != nil {
+		httpWG.Add(1)
+		go func() {
+			defer httpWG.Done()
+			if err := tcpSrv.Shutdown(shutCtx); err != nil {
+				_ = tcpSrv.Close()
+			}
+		}()
+	}
+	if unixSrv != nil {
+		httpWG.Add(1)
+		go func() {
+			defer httpWG.Done()
+			if err := unixSrv.Shutdown(shutCtx); err != nil {
+				_ = unixSrv.Close()
+			}
+		}()
+	}
+	httpWG.Wait()
+	shutCancel()
+
+	// Stop SignalMux so callers fail fast.
 	d.stopSignalMux()
 
 	// Stop Node subsystem cleanly.
 	d.stopNode()
 
-	// Stop Device subsystem cleanly. On service exit (SIGTERM/SIGINT), do NOT
-	// restore PAC so prefs.Web.Enabled=true re-applies on restart/upgrade.
-	// Explicit `POST /v1/device/stop` (`tunn down`) already restored PAC.
-	_, _, _ = d.stopDevice(false)
-
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), upShutdownWait)
-	defer shutCancel()
-	if tcpSrv != nil {
-		if err := tcpSrv.Shutdown(shutCtx); err != nil {
-			_ = tcpSrv.Close()
-		}
-	}
-	if unixSrv != nil {
-		if err := unixSrv.Shutdown(shutCtx); err != nil {
-			_ = unixSrv.Close()
-		}
-	}
+	// Stop Device subsystem cleanly.
+	// - Foreground `tunn up -f` restores OS PAC on SIGINT/SIGTERM.
+	// - Background unified service exit preserves PAC so prefs.Web.Enabled=true
+	//   re-applies on restart/upgrade (`POST /v1/device/stop` already restored PAC).
+	_, _, _ = d.stopDevice(restorePAC)
 }
 
 func (d *daemonSupervisor) effectiveRelay() string {
@@ -526,9 +674,19 @@ func (d *daemonSupervisor) startNodeLocked(applyOverrides bool) {
 		return
 	}
 	cfg := d.buildNodeConfig(applyOverrides)
-	if p, _ := prefs.Load(env.DataDir()); p.SSHConfig {
-		if _, err := node.InstallSSHConfig(cfg); err != nil {
-			fmt.Fprintf(d.nodeLog, "ssh config: %v\n", err)
+	refreshSSH := true
+	if d.cfg.Mode == daemonModeForegroundNode {
+		if cfg.DataDir == "" {
+			refreshSSH = false
+		} else if _, err := os.Stat(prefs.Path(cfg.DataDir)); err != nil {
+			refreshSSH = false
+		}
+	}
+	if refreshSSH {
+		if p, _ := prefs.Load(env.DataDir()); p.SSHConfig {
+			if _, err := node.InstallSSHConfig(cfg); err != nil {
+				fmt.Fprintf(d.nodeLog, "ssh config: %v\n", err)
+			}
 		}
 	}
 	nodeCtx, nodeCancel := context.WithCancel(d.ctx)
@@ -540,7 +698,7 @@ func (d *daemonSupervisor) startNodeLocked(applyOverrides bool) {
 
 	go func() {
 		defer close(nodeDone)
-		err := runNode(nodeCtx, cfg)
+		err := d.deps.RunNode(nodeCtx, cfg)
 
 		d.nodeMu.Lock()
 		if d.nodeDone == nodeDone {
@@ -686,8 +844,8 @@ func (d *daemonSupervisor) startDevice() error {
 	}
 
 	d.devMu.Lock()
-	defer d.devMu.Unlock()
 	if d.devRunning {
+		d.devMu.Unlock()
 		return nil
 	}
 
@@ -710,18 +868,25 @@ func (d *daemonSupervisor) startDevice() error {
 	}
 
 	exitPort := upExitPort(actualPort)
-	exitCfg := newUpExitClientConfig(relay, d.deviceLog, onBypassIP)
+	exitCfg := newUpExitClientConfig(relay, d.deviceLog, onBypassIP, d.deps.ExitDial)
 	exitClient := exit.NewClient(exitCfg)
 
-	rt := newUpRuntime(actualAddr, actualPort, exitClient, upDaemonConfig{
-		Addr:    actualAddr,
-		Relay:   relay,
-		LogPath: d.logPath,
-	}, d.ring, d.deviceLog, initialPrefs.Web.Enabled)
+	rt := newUpRuntime(
+		actualAddr,
+		actualPort,
+		exitClient,
+		relay,
+		d.logPath,
+		d.cfg.Mode == daemonModeForegroundDevice,
+		d.ring,
+		d.deviceLog,
+		initialPrefs.Web.Enabled,
+		d.deps,
+	)
 	rt.persistPrefs = d.persistPrefs
 	rt.roomCache = d.roomCache
 
-	proxyHandler, err := upNewProxyHandler(webproxy.Config{
+	proxyHandler, err := d.deps.NewProxyHandler(webproxy.Config{
 		Addr:           actualAddr,
 		Log:            d.deviceLog,
 		RewriteRules:   initialPrefs.Web.Rewrite,
@@ -729,15 +894,17 @@ func (d *daemonSupervisor) startDevice() error {
 	}, http.NotFoundHandler())
 	if err != nil {
 		_ = exitClient.Close()
+		d.devMu.Unlock()
 		return fmt.Errorf("proxy handler: %w", err)
 	}
 	proxyHandler.SetEnabled(true)
 	rt.proxy = proxyHandler
 
-	exitSrv, exitLn, err := setupUpExitServer(exitPort, exitClient, proxyHandler, d.deviceLog, d.stderr)
+	exitSrv, exitLn, err := setupUpExitServer(exitPort, exitClient, proxyHandler, d.deps, d.deviceLog, d.stderr)
 	if err != nil {
 		_ = proxyHandler.Close()
 		_ = exitClient.Close()
+		d.devMu.Unlock()
 		return err
 	}
 	exitSrvPtr.Store(exitSrv)
@@ -757,6 +924,14 @@ func (d *daemonSupervisor) startDevice() error {
 		defer close(exitErrDone)
 		if err := exitSrv.Serve(exitLn); err != nil {
 			fmt.Fprintf(d.deviceLog, "exit proxy stopped: %v\n", err)
+			if d.cfg.Mode == daemonModeForegroundDevice && d.ctx.Err() == nil {
+				fmt.Fprintf(d.stderr, "tunn.sh: _daemon: exit proxy: %v\n", err)
+				d.exitCodeMu.Lock()
+				d.exitCode = exitErr
+				d.hasExit = true
+				d.exitCodeMu.Unlock()
+				d.cancel()
+			}
 		}
 	}()
 
@@ -767,11 +942,12 @@ func (d *daemonSupervisor) startDevice() error {
 	d.devProxy = proxyHandler
 	d.devRestoreExclude = restoreExclude
 	d.devExitErrDone = exitErrDone
+	d.devMu.Unlock()
 
 	fmt.Fprintf(d.deviceLog, "tunn up: listening on http://%s (pac %s, exit %s, web=%v, relay=%s)\n",
 		actualAddr, rt.pacURL(), actualExitAddr, initialPrefs.Web.Enabled, relay)
 
-	go d.syncSignalMux()
+	d.syncSignalMux()
 	return nil
 }
 
@@ -780,7 +956,7 @@ func (d *daemonSupervisor) stopDevice(restorePAC bool) (restored, skipped []stri
 	if !d.devRunning {
 		d.devMu.Unlock()
 		if restorePAC {
-			return upRestorePAC(upPACStatePath())
+			return d.deps.RestorePAC(upPACStatePath())
 		}
 		return nil, nil, nil
 	}
@@ -823,7 +999,7 @@ func (d *daemonSupervisor) stopDevice(restorePAC bool) (restored, skipped []stri
 
 	if restorePAC {
 		rt.webMu.Lock()
-		restored, skipped, err = upRestorePAC(upPACStatePath())
+		restored, skipped, err = d.deps.RestorePAC(upPACStatePath())
 		if err != nil {
 			fmt.Fprintf(d.deviceLog, "restore system PAC failed: %v\n", err)
 		} else if len(restored) > 0 {
@@ -916,7 +1092,7 @@ func (d *daemonSupervisor) syncSignalMux() {
 		relay := d.effectiveRelay()
 		go func() {
 			defer close(sigDone)
-			_ = upRunSignal(sigCtx, cli.SignalProxyConfig{
+			_ = d.deps.RunSignal(sigCtx, cli.SignalProxyConfig{
 				Relay:            relay,
 				SSH:              strings.Fields(os.Getenv("TUNN_SSH")),
 				Log:              d.panelLog,
@@ -1007,7 +1183,10 @@ func (d *daemonSupervisor) selfNodeName() string {
 	}
 	d.selfNodeMu.Unlock()
 
-	name := localNodeName()
+	name := ""
+	if d.deps.LocalNodeName != nil {
+		name = strings.ToLower(strings.TrimSpace(d.deps.LocalNodeName()))
+	}
 	d.selfNodeMu.Lock()
 	d.selfNodeCache = name
 	d.selfNodeAt = now
@@ -1041,11 +1220,18 @@ func (d *daemonSupervisor) buildStatusReport() statusReport {
 	}
 
 	relay := d.effectiveRelay()
+	st.Relay = relay
 	var dev deviceStatus
 	if rt := d.activeDeviceRuntime(); rt != nil {
 		dev = rt.deviceStatus()
 		dev.Installed = st.Mode != "none" && st.Mode != "detached"
-		dev.Mode = st.Mode
+		if dev.Installed {
+			dev.Mode = st.Mode
+		} else if d.cfg.Mode == daemonModeForegroundDevice {
+			dev.Mode = "foreground"
+		} else {
+			dev.Mode = st.Mode
+		}
 		dev.UnitPath = st.UnitPath
 		dev.LogPath = d.logPath
 	} else {
@@ -1058,7 +1244,6 @@ func (d *daemonSupervisor) buildStatusReport() statusReport {
 	}
 	return statusReport{
 		DaemonStatus:  st,
-		Relay:         relay,
 		PanelPort:     d.panelPort,
 		NodeEnabled:   nodeRunning,
 		DeviceEnabled: d.isDeviceRunning(),
@@ -1155,13 +1340,11 @@ func (d *daemonSupervisor) handlePing(w http.ResponseWriter, r *http.Request) {
 func (d *daemonSupervisor) persistPrefs(mutate func(*prefs.Prefs)) error {
 	d.prefsMu.Lock()
 	defer d.prefsMu.Unlock()
-	dataDir := env.DataDir()
-	p, err := prefs.Load(dataDir)
-	if err != nil {
-		return err
-	}
-	mutate(&p)
-	return prefs.Save(dataDir, p)
+	_, err := prefs.Update(env.DataDir(), func(p *prefs.Prefs) error {
+		mutate(p)
+		return nil
+	})
+	return err
 }
 
 func (d *daemonSupervisor) handleNodeStart(w http.ResponseWriter, r *http.Request) {
