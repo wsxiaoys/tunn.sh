@@ -482,6 +482,8 @@ func pending(srv *innerServer) string {
 func disarm(t *testing.T, srv *innerServer) {
 	t.Helper()
 	srv.mu.Lock()
+	srv.cancelUpgradeRetryLocked()
+	srv.upgradeRetryAttempts = 0
 	srv.pendingBuild, srv.pendingCfg = "", Config{}
 	srv.mu.Unlock()
 	eventually(t, 5*time.Second, "the quiet watch did not stop after the build cleared", func() bool {
@@ -892,6 +894,7 @@ func TestUpgradeOnWelcomeSerializesWithDeferred(t *testing.T) {
 	if got := len(p.downloaded()); got != 1 {
 		t.Errorf("downloads = %d, want 1", got)
 	}
+	disarm(t, srv)
 }
 
 func TestDeferredUpgradeFiresWhenSessionFallsQuiet(t *testing.T) {
@@ -1561,4 +1564,384 @@ func TestSelfUpgradePreservesExtraDaemonArgs(t *testing.T) {
 	if logFlags != 1 {
 		t.Fatalf("windowsDaemonSpec duplicated --log (%d times): %v", logFlags, winSpec.Argv)
 	}
+}
+
+// Failed immediate welcome upgrades must not block upgradeOnWelcome and must
+// retry asynchronously using the default 30s -> 2m -> 5m bounded backoff until
+// a subsequent attempt succeeds.
+func TestUpgradeRetryImmediatePathBackoffAndSucceed(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := newUpgradeProbe(t)
+		var log bytes.Buffer
+		srv := p.server(t, &log)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv.ctx = ctx
+
+		var calls atomic.Int32
+		p.download = func(string) error {
+			if calls.Add(1) <= 2 {
+				return errors.New("checksum mismatch for tunn client (got 111111111111…, want 222222222222…)")
+			}
+			return nil
+		}
+
+		start := time.Now()
+		srv.upgradeOnWelcome(p.config(t), "bbbb")
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("upgradeOnWelcome blocked for %v; must return immediately on failure", elapsed)
+		}
+		if got := len(p.downloaded()); got != 1 {
+			t.Fatalf("downloads after welcome = %d, want 1", got)
+		}
+		if got := pending(srv); got != "bbbb" {
+			t.Fatalf("pendingBuild = %q after first failure, want bbbb still armed", got)
+		}
+
+		// First backoff is 30s: must not fire early at 29s.
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 1 {
+			t.Fatalf("downloads at 29s = %d, want 1", got)
+		}
+
+		// At 30s, retry #1 runs and fails; schedules retry #2 in 2m.
+		time.Sleep(1 * time.Second)
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 2 {
+			t.Fatalf("downloads at 30s = %d, want 2", got)
+		}
+		if n := p.execCount(); n != 0 {
+			t.Fatalf("execCount at 30s = %d, want 0", n)
+		}
+
+		// Second backoff is 2m: must not fire early at +1m59s.
+		time.Sleep(1*time.Minute + 59*time.Second)
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 2 {
+			t.Fatalf("downloads at 2m29s = %d, want 2", got)
+		}
+
+		// At +2m, retry #2 runs and succeeds.
+		time.Sleep(1 * time.Second)
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 3 {
+			t.Fatalf("downloads at 2m30s = %d, want 3", got)
+		}
+		if n := p.execCount(); n != 1 {
+			t.Fatalf("execCount = %d, want 1", n)
+		}
+		if got := pending(srv); got != "" {
+			t.Fatalf("pendingBuild = %q after retry succeeded, want cleared", got)
+		}
+		if s := log.String(); !strings.Contains(s, "retrying in 30s (attempt 1/3)") || !strings.Contains(s, "retrying in 2m0s (attempt 2/3)") {
+			t.Errorf("log missing expected retry schedule: %q", s)
+		}
+	})
+}
+
+// Deferred upgrades (busy at welcome, triggered on teardown) must use the same
+// bounded backoff retry scheduler without quietWatch bypassing the backoff.
+func TestUpgradeRetryDeferredPathBackoffAndSucceed(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := newUpgradeProbe(t)
+		var log bytes.Buffer
+		srv := p.server(t, &log)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv.ctx = ctx
+		srv.quietCheck = 1 * time.Second
+		srv.upgradeRetryBackoffs = []time.Duration{5 * time.Second, 15 * time.Second}
+
+		var calls atomic.Int32
+		p.download = func(string) error {
+			if calls.Add(1) == 1 {
+				return errors.New("checksum mismatch for tunn client (got aaaaaaaaaaaa…, want bbbbbbbbbbbb…)")
+			}
+			return nil
+		}
+
+		sc := trackBusy(srv)
+		srv.upgradeOnWelcome(p.config(t), "bbbb")
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 0 {
+			t.Fatalf("downloads while busy = %d, want 0", got)
+		}
+
+		// Session ends -> deferred upgrade runs and fails on first attempt.
+		srv.untrackConn(sc)
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 1 {
+			t.Fatalf("downloads after teardown = %d, want 1", got)
+		}
+		if got := pending(srv); got != "bbbb" {
+			t.Fatalf("pendingBuild = %q after deferred failure, want bbbb", got)
+		}
+
+		// quietCheck ticks every 1s, but must not bypass the 5s retry backoff.
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 1 {
+			t.Fatalf("downloads during backoff (4s) = %d, want 1", got)
+		}
+
+		// At 5s, retry #1 fires and succeeds.
+		time.Sleep(1 * time.Second)
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 2 {
+			t.Fatalf("downloads at 5s = %d, want 2", got)
+		}
+		if n := p.execCount(); n != 1 {
+			t.Fatalf("execCount = %d, want 1", n)
+		}
+		if got := pending(srv); got != "" {
+			t.Fatalf("pendingBuild = %q after retry succeeded, want cleared", got)
+		}
+	})
+}
+
+// Once all bounded retry attempts fail, pendingBuild must be cleared and no
+// further retries may be scheduled until the next connect.
+func TestUpgradeRetryExhaustedClearsPendingBuild(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := newUpgradeProbe(t)
+		var log bytes.Buffer
+		srv := p.server(t, &log)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv.ctx = ctx
+
+		p.download = func(string) error {
+			return errors.New("checksum mismatch for tunn client (got 111111111111…, want 222222222222…)")
+		}
+
+		srv.upgradeOnWelcome(p.config(t), "bbbb")
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 1 {
+			t.Fatalf("initial downloads = %d, want 1", got)
+		}
+
+		// Walk through all 3 default retries: 30s, 2m, 5m.
+		for i, step := range []time.Duration{30 * time.Second, 2 * time.Minute, 5 * time.Minute} {
+			time.Sleep(step)
+			synctest.Wait()
+			want := i + 2
+			if got := len(p.downloaded()); got != want {
+				t.Fatalf("after retry #%d (%v): downloads = %d, want %d", i+1, step, got, want)
+			}
+		}
+
+		if got := pending(srv); got != "" {
+			t.Fatalf("pendingBuild = %q after retries exhausted, want cleared", got)
+		}
+		if n := p.execCount(); n != 0 {
+			t.Fatalf("execCount = %d, want 0", n)
+		}
+		if s := log.String(); !strings.Contains(s, "retries exhausted, will retry on the next connect") {
+			t.Errorf("log missing exhaustion message: %q", s)
+		}
+
+		// No further downloads after exhaustion.
+		time.Sleep(15 * time.Minute)
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 4 {
+			t.Fatalf("downloads after exhaustion = %d, want 4", got)
+		}
+	})
+}
+
+// A newer welcome must cancel any in-flight retry timer for the older build
+// and reset the retry attempt counter for the newly advertised build.
+func TestUpgradeRetryCancelledByNewerWelcome(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := newUpgradeProbe(t)
+		var log bytes.Buffer
+		srv := p.server(t, &log)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv.ctx = ctx
+		srv.upgradeRetryBackoffs = []time.Duration{10 * time.Second, 30 * time.Second}
+
+		var ccccCalls atomic.Int32
+		p.download = func(want string) error {
+			if want == "bbbb" {
+				return errors.New("stale bbbb")
+			}
+			if ccccCalls.Add(1) <= 2 {
+				return errors.New("transient cccc")
+			}
+			return nil
+		}
+
+		// bbbb fails initially and on retry #1 (10s), scheduling retry #2 in 30s.
+		srv.upgradeOnWelcome(p.config(t), "bbbb")
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if got := p.downloaded(); !slices.Equal(got, []string{"bbbb", "bbbb"}) {
+			t.Fatalf("downloaded = %v, want [bbbb bbbb]", got)
+		}
+
+		// 5s later (while bbbb retry #2 is still waiting), a newer welcome for cccc arrives.
+		time.Sleep(5 * time.Second)
+		srv.upgradeOnWelcome(p.config(t), "cccc")
+		synctest.Wait()
+
+		// cccc gets a fresh retry budget starting at 10s (not 30s), and bbbb must never fire again.
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if got := p.downloaded(); !slices.Equal(got, []string{"bbbb", "bbbb", "cccc", "cccc"}) {
+			t.Fatalf("downloaded after cccc retry #1 = %v, want [bbbb bbbb cccc cccc]", got)
+		}
+
+		// Advance past when bbbb's cancelled 30s timer would have fired (15s remaining) and up to cccc retry #2 (30s).
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if got := p.downloaded(); !slices.Equal(got, []string{"bbbb", "bbbb", "cccc", "cccc", "cccc"}) {
+			t.Fatalf("downloaded after cccc retry #2 = %v, want [bbbb bbbb cccc cccc cccc]", got)
+		}
+		if n := p.execCount(); n != 1 {
+			t.Fatalf("execCount = %d, want 1", n)
+		}
+		if got := pending(srv); got != "" {
+			t.Fatalf("pendingBuild = %q, want cleared", got)
+		}
+	})
+}
+
+// Cancelling the daemon context while a retry timer is armed must stop the
+// timer goroutine cleanly without firing any retry or leaking goroutines.
+func TestUpgradeRetryCancelledByContext(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := newUpgradeProbe(t)
+		var log bytes.Buffer
+		srv := p.server(t, &log)
+		ctx, cancel := context.WithCancel(context.Background())
+		srv.ctx = ctx
+
+		p.download = func(string) error {
+			return errors.New("checksum mismatch for tunn client (got 111111111111…, want 222222222222…)")
+		}
+
+		srv.upgradeOnWelcome(p.config(t), "bbbb")
+		synctest.Wait()
+		srv.mu.RLock()
+		retryArmed := srv.upgradeRetryPending
+		srv.mu.RUnlock()
+		if !retryArmed {
+			t.Fatal("upgradeRetryPending = false after failure, want true")
+		}
+
+		time.Sleep(5 * time.Second)
+		cancel()
+		synctest.Wait()
+
+		srv.mu.RLock()
+		retryStillArmed := srv.upgradeRetryPending
+		srv.mu.RUnlock()
+		if retryStillArmed {
+			t.Fatal("upgradeRetryPending = true after ctx cancel, want false")
+		}
+
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 1 {
+			t.Fatalf("downloads after ctx cancel = %d, want 1", got)
+		}
+	})
+}
+
+// If a session opens before a scheduled retry timer fires, firing the timer
+// must defer to startQuietWatch without interrupting the live session or
+// burning a retry attempt, and complete once the session falls quiet.
+func TestUpgradeRetryDefersToQuietWatchWhenBusy(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := newUpgradeProbe(t)
+		var log bytes.Buffer
+		srv := p.server(t, &log)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv.ctx = ctx
+		srv.quietWindow = 2 * time.Minute
+		srv.quietCheck = 10 * time.Second
+		srv.upgradeRetryBackoffs = []time.Duration{30 * time.Second}
+
+		var calls atomic.Int32
+		var midDownloadSession *ssh.ServerConn
+		p.download = func(string) error {
+			switch calls.Add(1) {
+			case 1:
+				return errors.New("checksum mismatch for tunn client (got 111111111111…, want 222222222222…)")
+			case 2:
+				// Simulate a session opening mid-download on the first retry -> errUpgradeAborted.
+				// This must NOT consume the remaining retry budget.
+				midDownloadSession = trackBusy(srv)
+				return nil
+			default:
+				return nil
+			}
+		}
+
+		srv.upgradeOnWelcome(p.config(t), "bbbb")
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 1 {
+			t.Fatalf("initial downloads = %d, want 1", got)
+		}
+
+		// A session opens at t=10s before the 30s retry fires.
+		time.Sleep(10 * time.Second)
+		sc := trackBusy(srv)
+
+		// Retry timer fires at t=30s while sc is active: must defer to quietWatch without downloading.
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 1 {
+			t.Fatalf("downloads while busy at retry firing = %d, want 1", got)
+		}
+		if n := p.execCount(); n != 0 {
+			t.Fatalf("execCount while busy = %d, want 0", n)
+		}
+		srv.mu.RLock()
+		watching := srv.quietWatch
+		srv.mu.RUnlock()
+		if !watching {
+			t.Fatal("quietWatch = false after busy retry wakeup, want true")
+		}
+
+		// Once sc has been silent past quietWindow (2m from t=10s -> t=2m10s), quietWatch fires download #2,
+		// which aborts mid-download because midDownloadSession opens.
+		time.Sleep(1*time.Minute + 50*time.Second)
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 2 {
+			t.Fatalf("downloads after first session fell quiet = %d, want 2", got)
+		}
+		if n := p.execCount(); n != 0 {
+			t.Fatalf("execCount after errUpgradeAborted = %d, want 0", n)
+		}
+		if got := pending(srv); got != "bbbb" {
+			t.Fatalf("pendingBuild = %q after errUpgradeAborted, want bbbb still armed", got)
+		}
+
+		// End both sessions -> upgrade runs download #3 and succeeds even though max retries was 1.
+		srv.untrackConn(sc)
+		srv.untrackConn(midDownloadSession)
+		synctest.Wait()
+		if got := len(p.downloaded()); got != 3 {
+			t.Fatalf("downloads after teardown = %d, want 3", got)
+		}
+		if n := p.execCount(); n != 1 {
+			t.Fatalf("execCount = %d, want 1", n)
+		}
+		if got := pending(srv); got != "" {
+			t.Fatalf("pendingBuild = %q after completion, want cleared", got)
+		}
+		// Let quietWatch observe cleared pendingBuild and exit cleanly before synctest returns.
+		time.Sleep(srv.quietCheck)
+		synctest.Wait()
+	})
 }

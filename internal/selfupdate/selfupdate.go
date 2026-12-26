@@ -424,7 +424,7 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 	}
 	if got != cfg.WantSHA {
 		os.Remove(tmp)
-		return errors.New("checksum mismatch for tunn client")
+		return fmt.Errorf("checksum mismatch for tunn client (got %s…, want %s…)", shaPrefix(got), shaPrefix(cfg.WantSHA))
 	}
 	if err := os.Chmod(tmp, 0o755); err != nil {
 		os.Remove(tmp)
@@ -439,4 +439,11 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 		return err
 	}
 	return nil
+}
+
+func shaPrefix(sum string) string {
+	if len(sum) > 12 {
+		return sum[:12]
+	}
+	return sum
 }
