@@ -82,6 +82,9 @@ type Config struct {
 	// MetricsAddr is the listen address for the dedicated Prometheus /metrics
 	// HTTP server ("" = off). Never mounted on WebAddr.
 	MetricsAddr string
+	// ExposeDomain is the dedicated public domain for ssh -R web expose
+	// (e.g. "expose.example.com"). Empty disables public expose completely.
+	ExposeDomain string
 }
 
 // The hosted page and relay. A pairing link names the relay only when it
@@ -111,6 +114,7 @@ type Server struct {
 	Public          Public
 	AppURL          string
 	DownloadBaseURL string // effective HTTPS base URL for client binary downloads ("" = local files)
+	ExposeDomain    string // normalized public expose domain ("" = disabled)
 
 	// StunAddr is the bound STUN UDP address ("" = off). It is the real bound
 	// address, so a wildcard or an ingress-preserving address resolves to what
@@ -203,6 +207,7 @@ func New(cfg Config) (*Server, error) {
 		Public:            ParsePublic(cfg.Public),
 		AppURL:            cfg.AppURL,
 		DownloadBaseURL:   dlBaseURL,
+		ExposeDomain:      normalizeExposeDomain(cfg.ExposeDomain),
 		relayURL:          cfg.RelayURL,
 		shutdownCtx:       shutdownCtx,
 		shutdownCancel:    shutdownCancel,
@@ -411,6 +416,10 @@ func (s *Server) initSSH(cfg Config) error {
 		"session":      ssh.DefaultSessionHandler,
 		"direct-tcpip": s.handleDirectTCPIP,
 	}
+	srv.RequestHandlers = map[string]ssh.RequestHandler{
+		"tcpip-forward":        s.handleExposeTCPIPForward,
+		"cancel-tcpip-forward": s.handleExposeCancelTCPIPForward,
+	}
 	srv.LocalPortForwardingCallback = nil
 	srv.ReversePortForwardingCallback = nil
 	srv.HandshakeTimeout = defaultSSHHandshakeTimeout
@@ -521,7 +530,7 @@ func parseExecUpstreams(raw map[string]ExecUpstreamSpec) (map[string]*ExecUpstre
 		if !validExecUser(user) {
 			return nil, fmt.Errorf("bad exec upstream user %q: must match ^[a-z0-9][a-z0-9_-]*$", user)
 		}
-		if user == skillsUser {
+		if user == skillsUser || user == exposeUser {
 			return nil, fmt.Errorf("bad exec upstream user %q: reserved username", user)
 		}
 		spec := raw[user]
