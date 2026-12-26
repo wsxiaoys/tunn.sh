@@ -264,7 +264,7 @@ void main() {
 
         await tester.tap(tabButton);
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(terminalTabSelectorGroupNewTabKey('api')));
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
         final shellChip = find.byKey(terminalNewTabHarnessKey(''));
         await tester.ensureVisible(shellChip);

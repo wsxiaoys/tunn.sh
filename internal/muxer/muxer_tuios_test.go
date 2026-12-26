@@ -507,6 +507,19 @@ func TestTuiosTabActions(t *testing.T) {
 	if len(gotArgs) != 1 || !slices.Equal(gotArgs[0], wantPrompt) {
 		t.Fatalf("tuios prompt args = %#v, want [%#v]", gotArgs, wantPrompt)
 	}
+
+	gotArgs = nil
+	if _, err := DoTabAction(ctx, tu, TabRequest{
+		Action:    "new",
+		Workspace: "2",
+		Cwd:       work,
+	}); err != nil {
+		t.Fatalf("new workspace+cwd: %v", err)
+	}
+	wantWs := []string{"tuios", "new-window", "-s", "work", "--workspace", "2", "--cwd", work}
+	if len(gotArgs) != 1 || !slices.Equal(gotArgs[0], wantWs) {
+		t.Fatalf("tuios workspace args = %#v, want [%#v]", gotArgs, wantWs)
+	}
 }
 
 // TestTuiosTabsEmptyAndError pins the empty listing and query failure.

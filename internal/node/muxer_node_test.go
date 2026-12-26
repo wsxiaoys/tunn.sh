@@ -90,14 +90,13 @@ func TestTermStateContract(t *testing.T) {
 	if err := json.Unmarshal(got["tabs"], &tabs); err != nil {
 		t.Fatal(err)
 	}
-	if len(tabs) != 1 || len(tabs[0]) != 6 {
-		t.Fatalf("tabs = %s, want one tab of id/title/workspace/workspace_label/cwd/active", got["tabs"])
+	if len(tabs) != 1 || len(tabs[0]) != 5 {
+		t.Fatalf("tabs = %s, want one tab of id/title/cwd/cwd_label/active", got["tabs"])
 	}
 	if string(tabs[0]["id"]) != `"0"` ||
 		string(tabs[0]["title"]) != `"agents"` ||
-		string(tabs[0]["workspace"]) != strconv.Quote(work) ||
-		string(tabs[0]["workspace_label"]) != strconv.Quote(filepath.Base(work)) ||
 		string(tabs[0]["cwd"]) != strconv.Quote(tildeCollapsed(work)) ||
+		string(tabs[0]["cwd_label"]) != strconv.Quote(filepath.Base(work)) ||
 		string(tabs[0]["active"]) != "true" {
 		t.Errorf("tab = %s", got["tabs"])
 	}
@@ -235,11 +234,11 @@ func TestSampleMuxerTabsSkipsHerdrPaneCurrent(t *testing.T) {
 	}
 }
 
-func TestTermStateWorkspaceFallback(t *testing.T) {
+func TestTermStateWorkspaceAndCwd(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
 
-	t.Run("hc falls back to paneCwd", func(t *testing.T) {
+	t.Run("hc keeps workspace empty and populates cwd/cwd_label", func(t *testing.T) {
 		srv := muxertest.StartFakeHCServer(t,
 			muxertest.HCTerminal{Address: "t1", Name: "api", Cwd: dirA, State: "live"},
 			muxertest.HCTerminal{Address: "t2", Name: "web", Cwd: dirB, State: "live"},
@@ -250,11 +249,11 @@ func TestTermStateWorkspaceFallback(t *testing.T) {
 		if len(st.Tabs) != 2 {
 			t.Fatalf("len(st.Tabs) = %d, want 2", len(st.Tabs))
 		}
-		if st.Tabs[0].Workspace != dirA || st.Tabs[0].WorkspaceLabel != filepath.Base(dirA) {
-			t.Errorf("tab[0] = (%q, %q), want (%q, %q)", st.Tabs[0].Workspace, st.Tabs[0].WorkspaceLabel, dirA, filepath.Base(dirA))
+		if st.Tabs[0].Workspace != "" || st.Tabs[0].WorkspaceLabel != "" || st.Tabs[0].Cwd != dirA || st.Tabs[0].CwdLabel != filepath.Base(dirA) {
+			t.Errorf("tab[0] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q), want empty ws and cwd=(%q, %q)", st.Tabs[0].Workspace, st.Tabs[0].WorkspaceLabel, st.Tabs[0].Cwd, st.Tabs[0].CwdLabel, dirA, filepath.Base(dirA))
 		}
-		if st.Tabs[1].Workspace != dirB || st.Tabs[1].WorkspaceLabel != filepath.Base(dirB) {
-			t.Errorf("tab[1] = (%q, %q), want (%q, %q)", st.Tabs[1].Workspace, st.Tabs[1].WorkspaceLabel, dirB, filepath.Base(dirB))
+		if st.Tabs[1].Workspace != "" || st.Tabs[1].WorkspaceLabel != "" || st.Tabs[1].Cwd != dirB || st.Tabs[1].CwdLabel != filepath.Base(dirB) {
+			t.Errorf("tab[1] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q), want empty ws and cwd=(%q, %q)", st.Tabs[1].Workspace, st.Tabs[1].WorkspaceLabel, st.Tabs[1].Cwd, st.Tabs[1].CwdLabel, dirB, filepath.Base(dirB))
 		}
 	})
 

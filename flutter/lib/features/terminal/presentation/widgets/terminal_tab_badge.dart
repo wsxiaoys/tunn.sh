@@ -7,6 +7,7 @@ import 'package:tunn_app/core/presentation/tunn_toast.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
 
 /// The `[N]` tab button.
 const terminalTabCountButtonKey = Key('terminalTabCountButton');
@@ -54,7 +55,7 @@ class TerminalTabBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final count = session.tabs.length;
+    final count = tabsInActiveWorkspace(session.tabs).length;
     final linkDown = session.tunnelRoute?.linkDown ?? false;
     final degraded =
         !linkDown && (session.isCtrlDegraded || session.isUsingSnapshotTabs);
@@ -130,7 +131,7 @@ class TerminalTabSwipeDetector extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (session.tabs.length < 2 || !session.hasTabs) {
+    if (tabsInActiveWorkspace(session.tabs).length < 2 || !session.hasTabs) {
       return child;
     }
     return GestureDetector(

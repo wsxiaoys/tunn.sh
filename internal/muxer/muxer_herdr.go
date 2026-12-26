@@ -769,6 +769,9 @@ func herdrCreateTab(ctx context.Context, opts NewTabOpts) (string, error) {
 		return "", err
 	}
 	args := []string{"tab", "create", "--focus"}
+	if ws := strings.TrimSpace(opts.Workspace); ws != "" {
+		args = append(args, "--workspace", ws)
+	}
 	if d := dir(strings.TrimSpace(opts.Cwd)); d != "" {
 		args = append(args, "--cwd", d)
 	}

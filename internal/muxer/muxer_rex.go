@@ -11,7 +11,8 @@ import (
 // rexMuxer drives rex (Superlogical), a headless terminal core. Unlike the TUI
 // muxers, rex has a flat block model for tunn.sh: its window/layout tree is
 // deliberately not mirrored, so every block is surfaced as a top-level unit
-// with an empty Workspace. All session/block inspection and mutations flow over
+// tagged with its owning rex session in Workspace/WorkspaceLabel (omitted for a
+// single default session). All session/block inspection and mutations flow over
 // a persistent /api/control WebSocket hub (rexHub) instead of CLI subprocesses,
 // and agent status comes from OSC 7501 (`program_status`), never guessed from
 // screen text.
@@ -112,6 +113,11 @@ func isRexDefaultBlockLabel(label string) bool {
 
 func isRexDefaultWindowLabel(label string) bool {
 	return label == "" || isRexAutoLabel(label, "Window ")
+}
+
+func isRexDefaultSessionLabel(label string) bool {
+	l := strings.TrimSpace(label)
+	return l == "" || strings.EqualFold(l, "default") || isRexAutoLabel(l, "Session ")
 }
 
 // rexProcessLabel names a running process following Rex's process schema:
@@ -222,8 +228,9 @@ func rexBlockCwd(row rexSnapshotBlock) string {
 	return ""
 }
 
-// Tabs lists rex's blocks across all sessions as flat units (empty Workspace)
-// via the persistent /api/control hub. Because rex's own focus is deliberately
+// Tabs lists rex's blocks across all sessions via the persistent /api/control
+// hub, tagging Workspace/WorkspaceLabel with each owning session when 2+
+// sessions exist or the session has a custom name. Because rex's own focus is deliberately
 // dropped, Active simply follows the session's remembered pick (q.Unit).
 func (rexMuxer) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 	sock, err := rexSocketPath()

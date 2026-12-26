@@ -1091,45 +1091,107 @@ func TestNewTabPromptHerdrAndZellij(t *testing.T) {
 	})
 }
 
-func TestApplyWorkspaceFallback(t *testing.T) {
+func TestApplyCwdLabelAndDirExpansion(t *testing.T) {
 	home := t.TempDir()
+	subDir := filepath.Join(home, "Projects", "api")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+
 	tabs := []Tab{
-		// Fallback from paneCwd (with trailing slash cleaned).
-		{ID: "t1", Title: "api", paneCwd: "/work/repos/api/"},
+		// Single-session muxer (empty Workspace) populates Cwd & CwdLabel without fabricating Workspace.
+		{ID: "t1", Title: "api", paneCwd: subDir + "/"},
 		// Root path handled cleanly.
 		{ID: "t2", Title: "root", paneCwd: "/"},
-		// Home directory uses "~" as its human label while keeping the absolute Workspace path.
+		// Home directory uses "~" for both Cwd and CwdLabel.
 		{ID: "tHome", Title: "Antigravity", paneCwd: home + "/"},
-		// Empty paneCwd leaves Workspace and WorkspaceLabel empty.
+		// Empty paneCwd leaves Workspace, Cwd, and CwdLabel empty.
 		{ID: "t3", Title: "plain"},
-		// Native herdr workspace + label preserved.
-		{ID: "h1", Title: "herdr", Workspace: "w1", WorkspaceLabel: "backend", paneCwd: "/work/repos/api"},
-		// Native tuios workspace (empty label) preserved without overwriting label.
-		{ID: "u1", Title: "tuios", Workspace: "1", WorkspaceLabel: "", paneCwd: "/work/repos/api"},
+		// Native herdr workspace + label preserved; distinct folder populates CwdLabel.
+		{ID: "h1", Title: "herdr", Workspace: "w1", WorkspaceLabel: "backend", paneCwd: subDir},
+		// Native workspace label matching folder basename omits redundant CwdLabel.
+		{ID: "h2", Title: "herdr-same", Workspace: "w2", WorkspaceLabel: "api", paneCwd: subDir},
+		// Native tuios workspace preserved and CwdLabel populated.
+		{ID: "u1", Title: "tuios", Workspace: "1", WorkspaceLabel: "", paneCwd: subDir},
 	}
-	applyWorkspaceFallback(tabs)
+	applyCwdLabel(tabs)
 
-	wantAPI := filepath.FromSlash("/work/repos/api")
+	if tabs[0].Workspace != "" || tabs[0].WorkspaceLabel != "" || tabs[0].Cwd != "~/Projects/api" || tabs[0].CwdLabel != "api" {
+		t.Errorf("tab[0] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q)", tabs[0].Workspace, tabs[0].WorkspaceLabel, tabs[0].Cwd, tabs[0].CwdLabel)
+	}
 	wantRoot := filepath.FromSlash("/")
-	if tabs[0].Workspace != wantAPI || tabs[0].WorkspaceLabel != "api" {
-		t.Errorf("tab[0] = (%q, %q), want (%q, api)", tabs[0].Workspace, tabs[0].WorkspaceLabel, wantAPI)
+	if tabs[1].Workspace != "" || tabs[1].Cwd != wantRoot || tabs[1].CwdLabel != wantRoot {
+		t.Errorf("tab[1] = (ws=%q cwd=%q cwdLbl=%q)", tabs[1].Workspace, tabs[1].Cwd, tabs[1].CwdLabel)
 	}
-	if tabs[1].Workspace != wantRoot || tabs[1].WorkspaceLabel != wantRoot {
-		t.Errorf("tab[1] = (%q, %q), want (%q, %q)", tabs[1].Workspace, tabs[1].WorkspaceLabel, wantRoot, wantRoot)
+	if tabs[2].Workspace != "" || tabs[2].Cwd != "~" || tabs[2].CwdLabel != "~" {
+		t.Errorf("tab[2] = (ws=%q cwd=%q cwdLbl=%q)", tabs[2].Workspace, tabs[2].Cwd, tabs[2].CwdLabel)
 	}
-	if tabs[2].Workspace != home || tabs[2].WorkspaceLabel != "~" {
-		t.Errorf("tab[2] = (%q, %q), want (%q, ~)", tabs[2].Workspace, tabs[2].WorkspaceLabel, home)
+	if tabs[3].Workspace != "" || tabs[3].Cwd != "" || tabs[3].CwdLabel != "" {
+		t.Errorf("tab[3] = (ws=%q cwd=%q cwdLbl=%q)", tabs[3].Workspace, tabs[3].Cwd, tabs[3].CwdLabel)
 	}
-	if tabs[3].Workspace != "" || tabs[3].WorkspaceLabel != "" {
-		t.Errorf("tab[3] = (%q, %q), want empty", tabs[3].Workspace, tabs[3].WorkspaceLabel)
+	if tabs[4].Workspace != "w1" || tabs[4].WorkspaceLabel != "backend" || tabs[4].Cwd != "~/Projects/api" || tabs[4].CwdLabel != "api" {
+		t.Errorf("tab[4] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q)", tabs[4].Workspace, tabs[4].WorkspaceLabel, tabs[4].Cwd, tabs[4].CwdLabel)
 	}
-	if tabs[4].Workspace != "w1" || tabs[4].WorkspaceLabel != "backend" {
-		t.Errorf("herdr tab overwritten: (%q, %q)", tabs[4].Workspace, tabs[4].WorkspaceLabel)
+	if tabs[5].Workspace != "w2" || tabs[5].WorkspaceLabel != "api" || tabs[5].Cwd != "~/Projects/api" || tabs[5].CwdLabel != "" {
+		t.Errorf("tab[5] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q)", tabs[5].Workspace, tabs[5].WorkspaceLabel, tabs[5].Cwd, tabs[5].CwdLabel)
 	}
-	if tabs[5].Workspace != "1" || tabs[5].WorkspaceLabel != "" {
-		t.Errorf("tuios tab overwritten: (%q, %q)", tabs[5].Workspace, tabs[5].WorkspaceLabel)
+	if tabs[6].Workspace != "1" || tabs[6].WorkspaceLabel != "" || tabs[6].Cwd != "~/Projects/api" || tabs[6].CwdLabel != "api" {
+		t.Errorf("tab[6] = (ws=%q wsLbl=%q cwd=%q cwdLbl=%q)", tabs[6].Workspace, tabs[6].WorkspaceLabel, tabs[6].Cwd, tabs[6].CwdLabel)
+	}
+
+	// dir() tilde expansion
+	if got := dir("~"); got != home {
+		t.Errorf("dir(~) = %q, want %q", got, home)
+	}
+	if got := dir("~/Projects/api"); got != subDir {
+		t.Errorf("dir(~/Projects/api) = %q, want %q", got, subDir)
+	}
+	if got := dir("~/nonexistent-dir"); got != "" {
+		t.Errorf("dir(~/nonexistent-dir) = %q, want empty", got)
+	}
+	if got := dir("~otheruser/Projects/api"); got != "" {
+		t.Errorf("dir(~otheruser/...) = %q, want empty", got)
+	}
+	if got := dir("relative/path"); got != "" {
+		t.Errorf("dir(relative) = %q, want empty", got)
+	}
+}
+
+func TestHerdrNewTabWorkspaceAndTildeCwd(t *testing.T) {
+	home := t.TempDir()
+	workDir := filepath.Join(home, "Projects", "api")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	var gotArgs []string
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "herdr" {
+			gotArgs = append([]string(nil), args...)
+			return []byte(`{"result":{"root_pane":{"pane_id":"w2:p1","terminal_id":"w2:t1"}}}`), nil
+		}
+		return nil, errors.New("unexpected " + name)
+	})
+
+	if _, err := DoTabAction(context.Background(), Query{Shell: "herdr"}, TabRequest{
+		Action:    "new",
+		Workspace: "w2",
+		Cwd:       "~/Projects/api",
+	}); err != nil {
+		t.Fatalf("DoTabAction err = %v", err)
+	}
+	want := []string{"tab", "create", "--focus", "--workspace", "w2", "--cwd", workDir}
+	if len(gotArgs) != len(want) {
+		t.Fatalf("herdr args = %v, want %v", gotArgs, want)
+	}
+	for i := range want {
+		if gotArgs[i] != want[i] {
+			t.Errorf("herdr args[%d] = %q, want %q", i, gotArgs[i], want[i])
+		}
 	}
 }
 
@@ -1160,11 +1222,12 @@ func TestZellijProgramStatusTitleAndApp(t *testing.T) {
 	if len(tabs) != 2 {
 		t.Fatalf("len(tabs) = %d, want 2", len(tabs))
 	}
-	if tabs[0].Title != "Refactor router" || tabs[0].App != "claude" || tabs[0].CwdLabel != "" {
-		t.Errorf("tab[0] = (title=%q app=%q cwdLabel=%q), want (Refactor router, claude, \"\")", tabs[0].Title, tabs[0].App, tabs[0].CwdLabel)
+	wantBase := filepath.Base(work)
+	if tabs[0].Title != "Refactor router" || tabs[0].App != "claude" || tabs[0].Workspace != "" || tabs[0].CwdLabel != wantBase {
+		t.Errorf("tab[0] = (title=%q app=%q ws=%q cwdLabel=%q), want (Refactor router, claude, \"\", %q)", tabs[0].Title, tabs[0].App, tabs[0].Workspace, tabs[0].CwdLabel, wantBase)
 	}
-	if tabs[1].Title != "ops" || tabs[1].App != "codex" || tabs[1].CwdLabel != "" {
-		t.Errorf("tab[1] = (title=%q app=%q cwdLabel=%q), want (ops, codex, \"\")", tabs[1].Title, tabs[1].App, tabs[1].CwdLabel)
+	if tabs[1].Title != "ops" || tabs[1].App != "codex" || tabs[1].Workspace != "" || tabs[1].CwdLabel != wantBase {
+		t.Errorf("tab[1] = (title=%q app=%q ws=%q cwdLabel=%q), want (ops, codex, \"\", %q)", tabs[1].Title, tabs[1].App, tabs[1].Workspace, tabs[1].CwdLabel, wantBase)
 	}
 }
 

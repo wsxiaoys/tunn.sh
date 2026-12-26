@@ -240,4 +240,38 @@ void main() {
       );
     });
   });
+
+  group('resolveAgentLocationLabel multi-session rex', () {
+    test('formats multi-session rex with distinct session label and keeps single-session clean', () {
+      expect(
+        resolveAgentLocationLabel(
+          workspaceLabel: 'ci-jobs',
+          cwdLabel: 'api',
+          primaryText: 'Run integration tests',
+          cwd: '~/Projects/api',
+        ),
+        '~/P/api · ci-jobs',
+      );
+      // Avoid repeating folder name when session label equals folder basename.
+      expect(
+        resolveAgentLocationLabel(
+          workspaceLabel: 'api',
+          cwdLabel: 'api',
+          primaryText: 'Run integration tests',
+          cwd: '~/Projects/api',
+        ),
+        '~/P/api',
+      );
+      // Single default session omits workspaceLabel so no noisy suffix appears.
+      expect(
+        resolveAgentLocationLabel(
+          workspaceLabel: '',
+          cwdLabel: 'api',
+          primaryText: 'Run integration tests',
+          cwd: '~/Projects/api',
+        ),
+        '~/P/api',
+      );
+    });
+  });
 }

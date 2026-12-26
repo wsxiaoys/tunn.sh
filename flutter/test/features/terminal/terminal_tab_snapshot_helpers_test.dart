@@ -93,6 +93,101 @@ void main() {
       expect(activeTabIn(result.remaining)?.id, 't3');
     });
 
+    test(
+      'buildOptimisticNewTabList preserves background workspace label, folder cwd, and single-session cleanliness',
+      () {
+        const multi = [
+          TerminalTab(
+            id: 'm1',
+            title: 'main-shell',
+            workspace: 'sess-main',
+            workspaceLabel: 'main',
+            cwd: '~/Projects/api',
+            cwdLabel: 'api',
+            active: true,
+          ),
+          TerminalTab(
+            id: 'c1',
+            title: 'ci-runner',
+            workspace: 'sess-ci',
+            workspaceLabel: 'ci-jobs',
+            cwd: '~/Projects/api',
+            cwdLabel: 'api',
+          ),
+          TerminalTab(
+            id: 'c2',
+            title: 'ci-web',
+            workspace: 'sess-ci',
+            workspaceLabel: 'ci-jobs',
+            cwd: '~/Projects/web',
+            cwdLabel: 'web',
+          ),
+        ];
+
+        final next = buildOptimisticNewTabList(
+          multi,
+          pendingTabSeq: 7,
+          cwd: '/home/dev/Projects/api',
+          harness: 'claude',
+          workspace: 'sess-ci',
+        );
+        expect(next.map((t) => t.id).toList(), [
+          'm1',
+          'c1',
+          '${pendingTabIdPrefix}7',
+          'c2',
+        ]);
+        final pending = next[2];
+        expect(pending.workspace, 'sess-ci');
+        expect(pending.workspaceLabel, 'ci-jobs');
+        expect(pending.cwd, '~/Projects/api');
+        expect(pending.cwdLabel, 'api');
+        expect(pending.active, isTrue);
+
+        // Single-session muxer with empty workspace keeps workspace empty.
+        const single = [
+          TerminalTab(
+            id: 's1',
+            title: 'shell',
+            cwd: '~/Projects/api',
+            cwdLabel: 'api',
+            active: true,
+          ),
+        ];
+        final nextSingle = buildOptimisticNewTabList(
+          single,
+          pendingTabSeq: 8,
+          cwd: '~/Projects/api',
+        );
+        expect(nextSingle[1].workspace, isEmpty);
+        expect(nextSingle[1].cwd, '~/Projects/api');
+        expect(nextSingle[1].cwdLabel, 'api');
+        expect(isNativeTerminalWorkspace('~/Projects/api'), isFalse);
+      },
+    );
+
+    test(
+      'buildOptimisticCloseTabList prefers same-workspace neighbour before falling back across workspaces',
+      () {
+        const tabs = [
+          TerminalTab(id: 'a1', title: 'one', workspace: 'sess-a'),
+          TerminalTab(
+            id: 'a2',
+            title: 'two',
+            workspace: 'sess-a',
+            active: true,
+          ),
+          TerminalTab(id: 'b1', title: 'three', workspace: 'sess-b'),
+        ];
+        final res = buildOptimisticCloseTabList(tabs, 1);
+        expect(res.nextActive?.id, 'a1');
+
+        // Closing the last tab in sess-a falls back to sess-b.
+        final resLast = buildOptimisticCloseTabList(res.remaining, 0);
+        expect(resLast.nextActive?.id, 'b1');
+      },
+    );
+
     test('formatTabActionFailure formats ctrl unavailable and generic', () {
       expect(
         formatTabActionFailure(TerminalTabAction.select, ctrlUnavailable: true),

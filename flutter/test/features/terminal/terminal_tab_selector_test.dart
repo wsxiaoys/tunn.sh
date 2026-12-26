@@ -298,37 +298,42 @@ void main() {
       expect(find.byKey(terminalTabSelectorKey), findsNothing);
     });
 
-    testWidgets('herdr tabs group under workspace headers', (tester) async {
+    testWidgets('herdr multi-workspace tabs render in the top underline bar', (
+      tester,
+    ) async {
       await openSheet(tester, muxer: 'herdr', tabs: _herdrTabs);
 
-      final webapp = tester.getRect(find.text('webapp'));
-      final infra = tester.getRect(find.text('infra'));
+      expect(find.byKey(terminalTabWorkspaceBarKey), findsOneWidget);
+      expect(find.byKey(terminalTabWorkspaceTabKey('webapp')), findsOneWidget);
+      expect(find.byKey(terminalTabWorkspaceTabKey('infra')), findsOneWidget);
+      // Active tab (`deploy`) lives in `infra`, so `infra` is selected first.
+      expect(find.text('deploy'), findsOneWidget);
+      expect(find.text('agents'), findsNothing);
+
+      await tester.tap(find.byKey(terminalTabWorkspaceTabKey('webapp')));
+      await tester.pumpAndSettle();
       final agents = tester.getRect(find.text('agents'));
       final shell = tester.getRect(find.text('shell'));
-      final deploy = tester.getRect(find.text('deploy'));
-      // webapp: agents, shell — then infra: deploy.
-      expect(webapp.top, lessThan(agents.top));
       expect(agents.top, lessThan(shell.top));
-      expect(shell.top, lessThan(infra.top));
-      expect(infra.top, lessThan(deploy.top));
+      expect(find.text('deploy'), findsNothing);
     });
 
-    testWidgets('a workspace header shows the label, not the opaque id', (
+    testWidgets('workspace underline tabs show labels, not opaque ids', (
       tester,
     ) async {
       await openSheet(tester, muxer: 'herdr', tabs: _labelledHerdrTabs);
 
       expect(find.text('Web App'), findsOneWidget);
       expect(find.text('Infra'), findsOneWidget);
-      // The opaque ids never reach the header.
+      // The opaque ids never reach the tab labels.
       expect(find.text('w1F'), findsNothing);
       expect(find.text('w2F'), findsNothing);
-      // A group whose tabs carry no label falls back to its id.
+      // A workspace whose tabs carry no label falls back to its id.
       expect(find.text('w3F'), findsOneWidget);
     });
 
     testWidgets(
-      'a group\'s + opens in-sheet New tab scoped to that workspace with orthogonal directory',
+      'switching workspace tab and tapping New in… scopes New tab to that workspace',
       (tester) async {
         final session = await openSheet(
           tester,
@@ -341,9 +346,9 @@ void main() {
         expect(find.byKey(terminalTabSelectorNewTabKey), findsOneWidget);
         expect(find.text('New in…'), findsOneWidget);
 
-        await tester.tap(
-          find.byKey(terminalTabSelectorGroupNewTabKey('webapp')),
-        );
+        await tester.tap(find.byKey(terminalTabWorkspaceTabKey('webapp')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
         expect(find.byKey(terminalNewTabViewKey), findsOneWidget);
@@ -730,7 +735,7 @@ void main() {
       iosBottomInset(tester);
       await openSheet(tester, muxer: 'herdr', tabs: _herdrTabs);
 
-      await tester.tap(find.byKey(terminalTabSelectorGroupNewTabKey('webapp')));
+      await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
       await tester.pumpAndSettle();
 
       final submit = tester.getRect(find.byKey(terminalNewTabSubmitKey));
@@ -1629,6 +1634,7 @@ class _TabsController extends TerminalSessionController {
   final SftpSession? _sftpValue;
   final List<(TerminalTabAction, String?, String?, String?)> calls = [];
   final List<String?> newTabPrompts = [];
+  final List<String?> newTabWorkspaces = [];
 
   @override
   bool get isConnected => true;
@@ -1688,9 +1694,11 @@ class _TabsController extends TerminalSessionController {
     String? cwd,
     String? harness,
     String? prompt,
+    String? workspace,
   }) async {
     calls.add((TerminalTabAction.newTab, null, cwd, harness));
     newTabPrompts.add(prompt);
+    newTabWorkspaces.add(workspace);
     return true;
   }
 

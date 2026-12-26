@@ -1,3 +1,4 @@
+import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 
@@ -86,30 +87,141 @@ String? tabTitleForId(String id, List<TerminalTab> tabs) {
   return null;
 }
 
+/// Whether [workspace] names a native muxer container (e.g. a `rex`/`hc`
+/// session or a `herdr`/`tuios` workspace) rather than a legacy folder-path
+/// fallback (`/...`).
+bool isNativeTerminalWorkspace(String workspace) =>
+    workspace.isNotEmpty &&
+    !workspace.startsWith('/') &&
+    workspace != '~' &&
+    !workspace.startsWith('~/');
+
+/// Returns the subset of [tabs] in the active tab's native workspace/session
+/// when [tabs] spans 2+ distinct native workspaces; otherwise returns [tabs]
+/// unchanged.
+List<TerminalTab> tabsInActiveWorkspace(List<TerminalTab> tabs) {
+  if (tabs.length < 2) {
+    return tabs;
+  }
+  final nativeIds = <String>{};
+  for (final tab in tabs) {
+    if (isNativeTerminalWorkspace(tab.workspace)) {
+      nativeIds.add(tab.workspace);
+      if (nativeIds.length > 1) {
+        break;
+      }
+    }
+  }
+  if (nativeIds.length <= 1) {
+    return tabs;
+  }
+  final active = activeTabIn(tabs) ?? tabs.first;
+  return [
+    for (final tab in tabs)
+      if (tab.workspace == active.workspace) tab,
+  ];
+}
+
+bool _cwdMatchesTabFolder(String candidateCwd, String existingTabCwd) {
+  if (candidateCwd.isEmpty || existingTabCwd.isEmpty) {
+    return false;
+  }
+  if (candidateCwd == existingTabCwd) {
+    return true;
+  }
+  return candidateCwd.startsWith('/') &&
+      existingTabCwd.startsWith('~/') &&
+      candidateCwd.endsWith(existingTabCwd.substring(1));
+}
+
 /// Builds the optimistic tab list after inserting a pending new tab.
 List<TerminalTab> buildOptimisticNewTabList(
   List<TerminalTab> currentTabs, {
   required int pendingTabSeq,
   String? cwd,
   String? harness,
+  String? workspace,
 }) {
-  final space = cwd ?? '';
+  final targetWs = workspace?.trim() ?? '';
+  final targetCwd = cwd?.trim() ?? '';
   final agent = harness ?? '';
+
+  var space = targetWs;
   var label = '';
+  var resolvedCwd = targetCwd;
+  var resolvedCwdLabel = '';
   var insertAt = currentTabs.length;
-  if (space.isNotEmpty) {
-    final last = currentTabs.lastIndexWhere((tab) => tab.workspace == space);
-    if (last >= 0) {
-      insertAt = last + 1;
-      label = currentTabs[last].workspaceLabel;
+
+  if (space.isEmpty) {
+    if (targetCwd.startsWith('/') &&
+        currentTabs.any((tab) => tab.workspace == targetCwd)) {
+      space = targetCwd;
+    } else {
+      final active = activeTabIn(currentTabs);
+      if (active != null && isNativeTerminalWorkspace(active.workspace)) {
+        space = active.workspace;
+        label = active.workspaceLabel;
+      }
     }
   }
+
+  if (space.isNotEmpty) {
+    var lastInWs = -1;
+    var lastInFolder = -1;
+    for (var i = 0; i < currentTabs.length; i++) {
+      final tab = currentTabs[i];
+      if (tab.workspace != space) {
+        continue;
+      }
+      lastInWs = i;
+      if (label.isEmpty && tab.workspaceLabel.isNotEmpty) {
+        label = tab.workspaceLabel;
+      }
+      if (_cwdMatchesTabFolder(targetCwd, tab.cwd)) {
+        lastInFolder = i;
+        resolvedCwd = tab.cwd;
+        if (resolvedCwdLabel.isEmpty && tab.cwdLabel.isNotEmpty) {
+          resolvedCwdLabel = tab.cwdLabel;
+        }
+      }
+    }
+    if (lastInFolder >= 0) {
+      insertAt = lastInFolder + 1;
+    } else if (lastInWs >= 0) {
+      insertAt = lastInWs + 1;
+    }
+  } else if (targetCwd.isNotEmpty) {
+    var lastInFolder = -1;
+    for (var i = 0; i < currentTabs.length; i++) {
+      final tab = currentTabs[i];
+      if (_cwdMatchesTabFolder(targetCwd, tab.cwd)) {
+        lastInFolder = i;
+        resolvedCwd = tab.cwd;
+        if (resolvedCwdLabel.isEmpty && tab.cwdLabel.isNotEmpty) {
+          resolvedCwdLabel = tab.cwdLabel;
+        }
+      }
+    }
+    if (lastInFolder >= 0) {
+      insertAt = lastInFolder + 1;
+    }
+  }
+
+  if (resolvedCwd.isNotEmpty && resolvedCwdLabel.isEmpty) {
+    final base = resolvedCwd == '~' ? '~' : baseName(resolvedCwd);
+    if (base.isNotEmpty && base != label && base != space) {
+      resolvedCwdLabel = base;
+    }
+  }
+
   final placeholder = TerminalTab(
     id: '$pendingTabIdPrefix$pendingTabSeq',
     title: agent.isEmpty ? 'New tab' : agent,
     app: agent,
     workspace: space,
     workspaceLabel: label,
+    cwd: resolvedCwd,
+    cwdLabel: resolvedCwdLabel,
     active: true,
   );
   return [for (final tab in currentTabs) tab.copyWith(active: false)]
@@ -126,9 +238,32 @@ buildOptimisticCloseTabList(List<TerminalTab> currentTabs, int closedIndex) {
   ];
   TerminalTab? nextActive;
   if (closed.active && remaining.isNotEmpty) {
-    final next = closedIndex < remaining.length
-        ? closedIndex
-        : remaining.length - 1;
+    var next = -1;
+    if (isNativeTerminalWorkspace(closed.workspace)) {
+      final sameWsIndices = <int>[];
+      var closedWsPos = 0;
+      for (var i = 0; i < currentTabs.length; i++) {
+        if (currentTabs[i].workspace != closed.workspace) {
+          continue;
+        }
+        if (i == closedIndex) {
+          closedWsPos = sameWsIndices.length;
+          continue;
+        }
+        sameWsIndices.add(i < closedIndex ? i : i - 1);
+      }
+      if (sameWsIndices.isNotEmpty) {
+        final pick = closedWsPos < sameWsIndices.length
+            ? closedWsPos
+            : sameWsIndices.length - 1;
+        next = sameWsIndices[pick];
+      }
+    }
+    if (next < 0) {
+      next = closedIndex < remaining.length
+          ? closedIndex
+          : remaining.length - 1;
+    }
     remaining[next] = remaining[next].copyWith(active: true);
     nextActive = remaining[next];
   }

@@ -8,6 +8,7 @@ import 'package:tunn_app/features/terminal/domain/agent_display.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
 
 /// One workspace group's `+` in the sheet: opens the in-sheet New tab view
 /// prefilled with that workspace/folder.
@@ -26,6 +27,18 @@ Key terminalTabStatusDotKey(String id) => Key('terminalTabStatusDot:$id');
 /// The inline tab-action failure banner inside the tab sheet.
 const terminalTabActionErrorKey = Key('terminalTabActionError');
 
+/// The horizontal scrollable workspace/session underline tab bar replacing the
+/// sheet title row when 2+ native workspaces/sessions exist.
+const terminalTabWorkspaceBarKey = Key('terminalTabWorkspaceBar');
+
+/// One workspace/session tab item in [TerminalTabWorkspaceBar].
+Key terminalTabWorkspaceTabKey(String workspaceId) =>
+    Key('terminalTabWorkspaceTab:$workspaceId');
+
+/// The urgent status dot inside a workspace/session tab item.
+Key terminalTabWorkspaceAlertDotKey(String workspaceId) =>
+    Key('terminalTabWorkspaceAlertDot:$workspaceId');
+
 /// The live tabs list view inside the tab selector bottom sheet: header,
 /// action-error banner, grouped tab rows, and bottom footer bar.
 class TerminalTabListView extends StatelessWidget {
@@ -38,6 +51,9 @@ class TerminalTabListView extends StatelessWidget {
     required this.onSelectTab,
     required this.onCloseTab,
     required this.onOpenNewTab,
+    this.workspaces = const [],
+    this.selectedWorkspaceId,
+    this.onSelectWorkspace,
     super.key,
   });
 
@@ -49,6 +65,9 @@ class TerminalTabListView extends StatelessWidget {
   final ValueChanged<TerminalTab> onSelectTab;
   final Future<bool> Function(String tabId) onCloseTab;
   final ValueChanged<String?> onOpenNewTab;
+  final List<TerminalTabWorkspace> workspaces;
+  final String? selectedWorkspaceId;
+  final ValueChanged<String>? onSelectWorkspace;
 
   static String _title(String muxer, int count) {
     final noun = count == 1 ? 'tab' : 'tabs';
@@ -61,8 +80,20 @@ class TerminalTabListView extends StatelessWidget {
     final muted = palette.mutedForegroundFor(brightness);
     final hairline = palette.hairlineFor(brightness);
 
-    final tabs = session.tabs;
-    final groups = groupTerminalTabs(tabs);
+    final allTabs = session.tabs;
+    final hasMultiWorkspace = workspaces.length > 1;
+    TerminalTabWorkspace? selectedWorkspace;
+    if (hasMultiWorkspace) {
+      for (final item in workspaces) {
+        if (item.id == selectedWorkspaceId) {
+          selectedWorkspace = item;
+          break;
+        }
+      }
+      selectedWorkspace ??= workspaces.first;
+    }
+    final visibleTabs = selectedWorkspace?.tabs ?? allTabs;
+    final groups = groupTerminalTabsByFolder(visibleTabs);
     final grouped = groups.length > 1 || groups.first.workspace.isNotEmpty;
     final actionError = session.tabActionFailure;
 
@@ -70,20 +101,34 @@ class TerminalTabListView extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-          child: Text(
-            _title(session.muxer, tabs.length),
-            style: TextStyle(
-              color: foreground,
-              fontSize: 15,
-              fontWeight: FontWeight.w800,
+        if (hasMultiWorkspace && selectedWorkspace != null)
+          TerminalTabWorkspaceBar(
+            workspaces: workspaces,
+            selectedWorkspaceId: selectedWorkspace.id,
+            palette: palette,
+            brightness: brightness,
+            onSelectWorkspace: onSelectWorkspace,
+          )
+        else
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+            child: Text(
+              _title(session.muxer, allTabs.length),
+              style: TextStyle(
+                color: foreground,
+                fontSize: 15,
+                fontWeight: FontWeight.w800,
+              ),
             ),
           ),
-        ),
         if (actionError != null)
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            padding: EdgeInsets.fromLTRB(
+              16,
+              hasMultiWorkspace ? 8 : 0,
+              16,
+              8,
+            ),
             child: TerminalTabSheetStatusBanner(
               key: terminalTabActionErrorKey,
               icon: Icons.error_outline_rounded,
@@ -93,14 +138,19 @@ class TerminalTabListView extends StatelessWidget {
             ),
           ),
         Flexible(
-          child: tabs.isEmpty
+          child: visibleTabs.isEmpty
               ? Padding(
                   padding: const EdgeInsets.all(20),
                   child: Text('No tabs', style: TextStyle(color: muted)),
                 )
               : ListView(
                   shrinkWrap: true,
-                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                  padding: EdgeInsets.fromLTRB(
+                    12,
+                    hasMultiWorkspace ? 4 : 0,
+                    12,
+                    8,
+                  ),
                   children: [
                     for (final group in groups) ...[
                       if (grouped)
@@ -134,6 +184,317 @@ class TerminalTabListView extends StatelessWidget {
         Divider(height: 1, color: hairline),
         footer,
       ],
+    );
+  }
+}
+
+/// Tabs sharing one native muxer workspace or session (`rex`/`hc` session,
+/// `herdr`/`tuios` workspace), in first-seen order.
+class TerminalTabWorkspace {
+  const TerminalTabWorkspace({
+    required this.id,
+    required this.label,
+    required this.tabs,
+  });
+
+  /// The muxer-native workspace/session id.
+  final String id;
+
+  /// Human-readable label; display falls back to [id] or `Default`.
+  final String label;
+
+  final List<TerminalTab> tabs;
+
+  String get displayLabel =>
+      label.isNotEmpty ? label : (id.isNotEmpty ? id : 'Default');
+
+  bool get hasActive => tabs.any((tab) => tab.active);
+
+  bool get hasBlocked => tabs.any((tab) => tab.status?.isBlocked ?? false);
+
+  bool get hasError =>
+      tabs.any((tab) => tab.status?.state == AgentState.error);
+}
+
+/// Groups [tabs] by native (non-path) [TerminalTab.workspace] in first-seen
+/// order. Returns an empty list when tabs do not span 2+ distinct native
+/// workspaces (so single-session and path-fallback lists keep the flat header).
+List<TerminalTabWorkspace> groupTerminalWorkspaces(List<TerminalTab> tabs) {
+  if (tabs.isEmpty) {
+    return const [];
+  }
+  final nativeIds = <String>{};
+  for (final tab in tabs) {
+    if (isNativeTerminalWorkspace(tab.workspace)) {
+      nativeIds.add(tab.workspace);
+    }
+  }
+  if (nativeIds.length <= 1) {
+    return const [];
+  }
+  final order = <String>[];
+  final byWorkspace = <String, List<TerminalTab>>{};
+  final labels = <String, String>{};
+  for (final tab in tabs) {
+    final key = isNativeTerminalWorkspace(tab.workspace) ? tab.workspace : '';
+    final list = byWorkspace.putIfAbsent(key, () {
+      order.add(key);
+      return [];
+    });
+    if ((labels[key] ?? '').isEmpty &&
+        isNativeTerminalWorkspace(tab.workspace) &&
+        tab.workspaceLabel.isNotEmpty) {
+      labels[key] = tab.workspaceLabel;
+    }
+    list.add(tab);
+  }
+  return [
+    for (final workspaceId in order)
+      TerminalTabWorkspace(
+        id: workspaceId,
+        label: labels[workspaceId] ?? '',
+        tabs: List<TerminalTab>.unmodifiable(byWorkspace[workspaceId]!),
+      ),
+  ];
+}
+
+/// Groups [tabs] by working directory (`cwd` / `cwdLabel`, falling back to
+/// legacy path-based `workspace` / `workspaceLabel` when `cwd` is absent) in
+/// first-seen order. With no directory metadata at all, returns one flat group.
+List<TerminalTabGroup> groupTerminalTabsByFolder(List<TerminalTab> tabs) {
+  final order = <String>[];
+  final byFolder = <String, List<TerminalTab>>{};
+  final labels = <String, String>{};
+  for (final tab in tabs) {
+    final String folderKey;
+    final String folderLabel;
+    if (tab.cwd.isNotEmpty) {
+      folderKey = tab.cwd;
+      folderLabel = tab.cwdLabel.isNotEmpty
+          ? tab.cwdLabel
+          : (tab.cwd == '~' ? '~' : baseName(tab.cwd));
+    } else if (tab.workspace.startsWith('/')) {
+      folderKey = tab.workspace;
+      folderLabel = tab.workspaceLabel.isNotEmpty
+          ? tab.workspaceLabel
+          : baseName(tab.workspace);
+    } else {
+      folderKey = '';
+      folderLabel = '';
+    }
+    final list = byFolder.putIfAbsent(folderKey, () {
+      order.add(folderKey);
+      return [];
+    });
+    if ((labels[folderKey] ?? '').isEmpty && folderLabel.isNotEmpty) {
+      labels[folderKey] = folderLabel;
+    }
+    list.add(tab);
+  }
+  if (order.isEmpty) {
+    return const [TerminalTabGroup('', [])];
+  }
+  return [
+    for (final folder in order)
+      TerminalTabGroup(
+        folder,
+        byFolder[folder]!,
+        label: labels[folder] ?? '',
+      ),
+  ];
+}
+
+/// Zero-extra-row horizontal scrollable underline tab bar replacing the sheet
+/// title row when 2+ native workspaces/sessions exist.
+class TerminalTabWorkspaceBar extends StatefulWidget {
+  const TerminalTabWorkspaceBar({
+    required this.workspaces,
+    required this.selectedWorkspaceId,
+    required this.palette,
+    required this.brightness,
+    this.onSelectWorkspace,
+    super.key,
+  });
+
+  final List<TerminalTabWorkspace> workspaces;
+  final String selectedWorkspaceId;
+  final AppPalette palette;
+  final Brightness brightness;
+  final ValueChanged<String>? onSelectWorkspace;
+
+  @override
+  State<TerminalTabWorkspaceBar> createState() =>
+      _TerminalTabWorkspaceBarState();
+}
+
+class _TerminalTabWorkspaceBarState extends State<TerminalTabWorkspaceBar> {
+  final Map<String, GlobalKey> _tabKeys = <String, GlobalKey>{};
+
+  GlobalKey _keyFor(String id) => _tabKeys.putIfAbsent(id, GlobalKey.new);
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleEnsureSelectedVisible();
+  }
+
+  @override
+  void didUpdateWidget(covariant TerminalTabWorkspaceBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final validIds = {for (final ws in widget.workspaces) ws.id};
+    _tabKeys.removeWhere((id, _) => !validIds.contains(id));
+    if (oldWidget.selectedWorkspaceId != widget.selectedWorkspaceId) {
+      _scheduleEnsureSelectedVisible();
+    }
+  }
+
+  void _scheduleEnsureSelectedVisible() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) {
+        return;
+      }
+      final ctx = _tabKeys[widget.selectedWorkspaceId]?.currentContext;
+      if (ctx != null) {
+        unawaited(
+          Scrollable.ensureVisible(
+            ctx,
+            alignment: 0.25,
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+          ),
+        );
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final foreground = widget.palette.foregroundFor(widget.brightness);
+    final muted = widget.palette.mutedForegroundFor(widget.brightness);
+    final hairline = widget.palette.hairlineFor(widget.brightness);
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: hairline)),
+      ),
+      child: SingleChildScrollView(
+        key: terminalTabWorkspaceBarKey,
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Row(
+          children: [
+            for (var i = 0; i < widget.workspaces.length; i += 1) ...[
+              if (i > 0) const SizedBox(width: 14),
+              _WorkspaceUnderlineTab(
+                key: _keyFor(widget.workspaces[i].id),
+                workspace: widget.workspaces[i],
+                selected:
+                    widget.workspaces[i].id == widget.selectedWorkspaceId,
+                foreground: foreground,
+                muted: muted,
+                palette: widget.palette,
+                brightness: widget.brightness,
+                onTap: widget.onSelectWorkspace == null
+                    ? null
+                    : () =>
+                          widget.onSelectWorkspace!(widget.workspaces[i].id),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _WorkspaceUnderlineTab extends StatelessWidget {
+  const _WorkspaceUnderlineTab({
+    required this.workspace,
+    required this.selected,
+    required this.foreground,
+    required this.muted,
+    required this.palette,
+    required this.brightness,
+    required this.onTap,
+    super.key,
+  });
+
+  final TerminalTabWorkspace workspace;
+  final bool selected;
+  final Color foreground;
+  final Color muted;
+  final AppPalette palette;
+  final Brightness brightness;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final alertColor = workspace.hasBlocked
+        ? agentStatusDotColor(AgentState.blocked, palette, brightness)
+        : workspace.hasError
+        ? agentStatusDotColor(AgentState.error, palette, brightness)
+        : null;
+
+    return InkWell(
+      key: terminalTabWorkspaceTabKey(workspace.id),
+      onTap: onTap,
+      borderRadius: const BorderRadius.vertical(top: Radius.circular(6)),
+      child: Stack(
+        alignment: Alignment.bottomCenter,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 2, 4, 10),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  workspace.displayLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: selected ? foreground : muted,
+                    fontSize: 15,
+                    fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  '${workspace.tabs.length}',
+                  style: TextStyle(
+                    color: selected
+                        ? foreground.withValues(alpha: 0.62)
+                        : muted.withValues(alpha: 0.72),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+                if (alertColor != null) ...[
+                  const SizedBox(width: 6),
+                  AgentStatusDot(
+                    key: terminalTabWorkspaceAlertDotKey(workspace.id),
+                    color: alertColor,
+                    size: 7,
+                  ),
+                ],
+              ],
+            ),
+          ),
+          Positioned(
+            left: 2,
+            right: 2,
+            bottom: 0,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 140),
+              height: 2,
+              decoration: BoxDecoration(
+                color: selected ? foreground : Colors.transparent,
+                borderRadius: BorderRadius.circular(1),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -333,12 +694,21 @@ class TerminalTabRow extends StatelessWidget {
       workspaceLabel: tab.workspaceLabel,
     );
     final trimmedCwd = tab.cwd.trim();
+    final trimmedCwdLabel = tab.cwdLabel.trim();
     final rawCwdLabel = trimmedCwd.isNotEmpty
         ? fishShortenPath(trimmedCwd)
-        : tab.cwdLabel.trim();
+        : trimmedCwdLabel;
+    final cwdBase = trimmedCwd.isNotEmpty
+        ? (trimmedCwd == '~' ? '~' : baseName(trimmedCwd))
+        : trimmedCwdLabel;
+    final matchesGroup =
+        groupLabel.isNotEmpty &&
+        (rawCwdLabel == groupLabel ||
+            cwdBase == groupLabel ||
+            (trimmedCwdLabel.isNotEmpty && trimmedCwdLabel == groupLabel));
     final effectiveCwdLabel =
         rawCwdLabel.isNotEmpty &&
-            rawCwdLabel != groupLabel &&
+            !matchesGroup &&
             rawCwdLabel != display.primaryText
         ? rawCwdLabel
         : '';
