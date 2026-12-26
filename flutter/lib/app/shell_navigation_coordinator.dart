@@ -214,14 +214,21 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Pops to the root shell preserving the active root tab (`Inbox` or `Room`),
-  /// optionally requesting the modal Web & Browser Hub sheet to open with its
-  /// address bar focused.
+  /// Pops to the root shell on the Room tab's `Web` section, optionally
+  /// requesting the inline Web address bar to focus on the next frame.
   void exitBrowserToHub({bool focusAddress = false}) {
     if (_disposed) return;
     _speculativePushTarget = null;
     suppressTerminalCloseRedirect();
     var changed = false;
+    if (_selectedTab != 1) {
+      _selectedTab = 1;
+      changed = true;
+    }
+    if (_roomSection != RoomSection.web) {
+      _roomSection = RoomSection.web;
+      changed = true;
+    }
     if (focusAddress && !_pendingBrowserHubFocus) {
       _pendingBrowserHubFocus = true;
       changed = true;

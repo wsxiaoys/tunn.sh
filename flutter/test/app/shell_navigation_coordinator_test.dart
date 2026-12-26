@@ -115,25 +115,26 @@ void main() {
     );
   }
 
-  test('selectTab and exitBrowserToHub preserve active tab and update focus state', () async {
+  test('selectTab and exitBrowserToHub switch to Room Web section and update focus state', () async {
     final harness = await createCoordinator(nodes: const []);
     final coordinator = harness.coordinator;
 
-    // From Inbox (0), exitBrowserToHub stays on Inbox.
+    // From Inbox (0), exitBrowserToHub switches to Room (1) -> Web section.
     expect(coordinator.selectedTab, 0);
     coordinator.exitBrowserToHub(focusAddress: true);
-    expect(coordinator.selectedTab, 0);
+    expect(coordinator.selectedTab, 1);
+    expect(coordinator.roomSection, RoomSection.web);
     expect(coordinator.pendingBrowserHubFocus, isTrue);
     expect(harness.popToRootCalls(), 1);
 
     coordinator.consumeBrowserHubFocus();
     expect(coordinator.pendingBrowserHubFocus, isFalse);
 
-    // From Room (1), exitBrowserToHub stays on Room.
-    coordinator.selectTab(1);
-    expect(coordinator.selectedTab, 1);
+    // From Room (1) Nodes section, exitBrowserToHub switches to Web section.
+    coordinator.setRoomSection(RoomSection.nodes);
     coordinator.exitBrowserToHub(focusAddress: true);
     expect(coordinator.selectedTab, 1);
+    expect(coordinator.roomSection, RoomSection.web);
     expect(coordinator.pendingBrowserHubFocus, isTrue);
     expect(harness.popToRootCalls(), 2);
 
@@ -447,25 +448,27 @@ void main() {
       expect(coordinator.inboxFilter, InboxFilter.unread);
     });
 
-    test('exitBrowserToHub preserves selectedTab and resets filter from All to Unread', () async {
+    test('exitBrowserToHub switches to Room Web section and resets filter from All to Unread', () async {
       final harness = await createCoordinator();
       final coordinator = harness.coordinator;
 
-      // On Inbox (0): preserves tab 0 and resets filter to Unread.
+      // On Inbox (0): switches to Room (1) Web section and resets filter to Unread.
       expect(coordinator.selectedTab, 0);
       coordinator.setInboxFilter(InboxFilter.all);
       coordinator.exitBrowserToHub();
-      expect(coordinator.selectedTab, 0);
+      expect(coordinator.selectedTab, 1);
+      expect(coordinator.roomSection, RoomSection.web);
       expect(coordinator.inboxFilter, InboxFilter.unread);
       expect(harness.popToRootCalls(), 1);
 
-      // On Room (1): preserves tab 1 and resets filter to Unread.
-      coordinator.selectTab(1);
+      // On Room (1) Nodes: switches to Web section and resets filter to Unread.
+      coordinator.setRoomSection(RoomSection.nodes);
       coordinator.setInboxFilter(InboxFilter.all);
       var notifications = 0;
       coordinator.addListener(() => notifications += 1);
       coordinator.exitBrowserToHub();
       expect(coordinator.selectedTab, 1);
+      expect(coordinator.roomSection, RoomSection.web);
       expect(coordinator.inboxFilter, InboxFilter.unread);
       expect(notifications, 1);
       expect(harness.popToRootCalls(), 2);
@@ -786,14 +789,15 @@ void main() {
       coordinator.handleTerminalClosed(inboxUnreadCount: 0);
       expect(coordinator.selectedTab, 0);
 
-      // 5. exitBrowserToHub() while terminal is open from Inbox preserves Inbox
-      //    and suppresses the empty-Inbox redirect.
+      // 5. exitBrowserToHub() while terminal is open from Inbox moves to Room
+      //    Web section and suppresses the empty-Inbox redirect.
       coordinator.selectTab(0);
       terminalOpen = true;
       coordinator.exitBrowserToHub();
       terminalOpen = false;
       coordinator.handleTerminalClosed(inboxUnreadCount: 0);
-      expect(coordinator.selectedTab, 0);
+      expect(coordinator.selectedTab, 1);
+      expect(coordinator.roomSection, RoomSection.web);
     });
   });
 }

@@ -130,15 +130,15 @@ void main() {
       expect(watchSource.handles, hasLength(1));
       expect(watchSource.handles.single.stopCount, 0);
 
-      // Open the Web & Browser Hub sheet from Room AppBar: shows address input,
+      // Switch to the inline Web section inside Room: shows address input,
       // and the watch stream is still NOT restarted or stopped.
-      await tester.tap(find.byKey(const ValueKey('room-appbar-web-hub')));
+      await tester.tap(find.byKey(const ValueKey('room-section-web')));
       await settle(tester);
       expect(
-        find.byKey(const ValueKey('browser-hub-sheet-address-input')),
+        find.byKey(const ValueKey('room-web-address-input')),
         findsOneWidget,
       );
-      await tester.binding.handlePopRoute();
+      await tester.tap(find.byKey(const ValueKey('room-section-nodes')));
       await settle(tester);
       expect(find.byKey(const ValueKey('room-node-web:laptop')), findsOneWidget);
       expect(watchSource.handles, hasLength(1));

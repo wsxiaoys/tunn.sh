@@ -1,19 +1,6 @@
 part of 'app_shell.dart';
 
 extension _AppShellRoutes on _AppShellState {
-  Future<void> _openWebHub({bool focusAddress = false}) async {
-    if (!mounted) return;
-    await _routeState.runModal(AppShellModal.webHubSheet, () async {
-      await showBrowserHubSheet(
-        context,
-        workspace: _browserWorkspace,
-        onOpenBrowser: () => unawaited(_openBrowser()),
-        onOpenDiagnostics: () => unawaited(_openNetworkDiagnostics()),
-        focusAddress: focusAddress,
-      );
-    });
-  }
-
   Future<void> _openNodeWeb(RoomNode node) async {
     final port = await showBrowserPortSheet(
       context,

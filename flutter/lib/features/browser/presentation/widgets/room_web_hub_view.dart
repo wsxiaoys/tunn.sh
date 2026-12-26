@@ -9,64 +9,57 @@ import 'package:tunn_app/features/browser/presentation/browser_workspace_control
 import 'package:tunn_app/features/browser/presentation/widgets/browser_address_bar.dart';
 import 'package:tunn_app/features/browser/presentation/widgets/network_sheet.dart';
 
-/// Opens the modal Web & Browser Hub sheet over Inbox/Room, exposing the
-/// URL bar, active tabs, bookmarks, and recent URLs without needing a
-/// dedicated bottom navigation tab.
-Future<void> showBrowserHubSheet(
-  BuildContext context, {
-  required BrowserWorkspaceController workspace,
-  required VoidCallback onOpenBrowser,
-  VoidCallback? onOpenDiagnostics,
-  bool focusAddress = false,
-}) {
-  return showModalBottomSheet<void>(
-    context: context,
-    showDragHandle: true,
-    isScrollControlled: true,
-    useSafeArea: true,
-    builder: (sheetContext) => BrowserHubSheet(
-      workspace: workspace,
-      onOpenBrowser: onOpenBrowser,
-      onOpenDiagnostics: onOpenDiagnostics,
-      focusAddress: focusAddress,
-    ),
-  );
-}
-
-/// Modal bottom sheet for launching URLs, switching open tabs, managing
-/// bookmarks, and reopening recent URLs from the AppBar 🌐 button.
-class BrowserHubSheet extends StatefulWidget {
-  const BrowserHubSheet({
+/// Inline Web section rendered inside the Room page's `Nodes | Agents | Web`
+/// segmented control. Exposes the room-wide URL bar (with exit-node selector),
+/// open browser tabs, bookmarks, and recent URLs without a modal sheet.
+class RoomWebHubView extends StatefulWidget {
+  const RoomWebHubView({
     required this.workspace,
     required this.onOpenBrowser,
     this.onOpenDiagnostics,
     this.focusAddress = false,
+    this.onFocusAddressConsumed,
     super.key,
   });
 
   final BrowserWorkspaceController workspace;
   final VoidCallback onOpenBrowser;
   final VoidCallback? onOpenDiagnostics;
+
+  /// When true, focuses the address bar on the next frame and invokes
+  /// [onFocusAddressConsumed].
   final bool focusAddress;
+  final VoidCallback? onFocusAddressConsumed;
 
   @override
-  State<BrowserHubSheet> createState() => _BrowserHubSheetState();
+  State<RoomWebHubView> createState() => _RoomWebHubViewState();
 }
 
-class _BrowserHubSheetState extends State<BrowserHubSheet> {
+class _RoomWebHubViewState extends State<RoomWebHubView> {
   final TextEditingController _addressController = TextEditingController();
   final FocusNode _addressFocus = FocusNode();
 
   @override
   void initState() {
     super.initState();
-    if (widget.focusAddress) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          _addressFocus.requestFocus();
-        }
-      });
+    _maybeScheduleFocus();
+  }
+
+  @override
+  void didUpdateWidget(covariant RoomWebHubView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.focusAddress && !oldWidget.focusAddress) {
+      _maybeScheduleFocus();
     }
+  }
+
+  void _maybeScheduleFocus() {
+    if (!widget.focusAddress) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      widget.onFocusAddressConsumed?.call();
+      _addressFocus.requestFocus();
+    });
   }
 
   @override
@@ -86,13 +79,11 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
     }
     _addressController.clear();
     _addressFocus.unfocus();
-    Navigator.of(context).pop();
     unawaited(widget.workspace.openUrl(url, inNewTab: true));
     widget.onOpenBrowser();
   }
 
   void _openTab(BrowserTab tab) {
-    Navigator.of(context).pop();
     widget.workspace.switchTab(tab.id);
     widget.onOpenBrowser();
   }
@@ -112,7 +103,6 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
   }
 
   void _openBookmark(BrowserBookmark bookmark) {
-    Navigator.of(context).pop();
     final target = _normalizeForMatch(bookmark.url);
     for (final tab in widget.workspace.tabs) {
       if (_normalizeForMatch(tab.url) == target) {
@@ -127,7 +117,6 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
   }
 
   void _openRecent(String url) {
-    Navigator.of(context).pop();
     unawaited(widget.workspace.openUrl(url, inNewTab: true));
     widget.onOpenBrowser();
   }
@@ -140,22 +129,13 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final maxHeight = MediaQuery.sizeOf(context).height * 0.82;
-    return ConstrainedBox(
-      key: const ValueKey('browser-hub-sheet'),
-      constraints: BoxConstraints(maxHeight: maxHeight),
-      child: Padding(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.viewInsetsOf(context).bottom,
-        ),
-        child: ListenableBuilder(
-          listenable: Listenable.merge([
-            widget.workspace.tabState,
-            widget.workspace.libraryState,
-          ]),
-          builder: (context, _) => _buildContent(context),
-        ),
-      ),
+    return ListenableBuilder(
+      key: const ValueKey('room-web-hub-view'),
+      listenable: Listenable.merge([
+        widget.workspace.tabState,
+        widget.workspace.libraryState,
+      ]),
+      builder: (context, _) => _buildContent(context),
     );
   }
 
@@ -199,130 +179,138 @@ class _BrowserHubSheetState extends State<BrowserHubSheet> {
       const SizedBox(height: TunnSpace.lg),
     ];
 
-    return BrowserSheetBody(
-      scrollable: true,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-            TunnSpace.lg,
-            TunnSpace.xs,
-            TunnSpace.lg,
-            0,
+        ListenableBuilder(
+          listenable: widget.workspace.proxyState,
+          builder: (context, _) => _RoomWebAddressInput(
+            controller: _addressController,
+            focusNode: _addressFocus,
+            exitNodeName: widget.workspace.exitNodeName,
+            onTapExit: () => unawaited(_openExitSheet()),
+            onSubmitted: _submitAddress,
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              ListenableBuilder(
-                listenable: widget.workspace.proxyState,
-                builder: (context, _) => _HubSheetAddressInput(
-                  controller: _addressController,
-                  focusNode: _addressFocus,
-                  exitNodeName: widget.workspace.exitNodeName,
-                  onTapExit: () => unawaited(_openExitSheet()),
-                  onSubmitted: _submitAddress,
-                ),
-              ),
-              const SizedBox(height: TunnSpace.lg),
-              if (tabs.isNotEmpty)
-                ...section(
-                  label: 'Open tabs',
-                  action: tabs.length > 1
-                      ? mutedAction(
-                          key: const ValueKey(
-                            'browser-hub-sheet-close-all-tabs',
-                          ),
-                          label: 'Close all',
-                          onPressed: () =>
-                              unawaited(widget.workspace.closeAllTabs()),
-                        )
-                      : null,
-                  rows: [
-                    for (final tab in tabs)
-                      TunnListRow(
-                        key: ValueKey('browser-hub-sheet-tab:${tab.id}'),
-                        onTap: () => _openTab(tab),
-                        leading: TunnIconWell.icon(
-                          Icons.public_rounded,
-                          tint: tab.id == activeTabId ? scheme.primary : null,
-                        ),
-                        title: browserTabTitle(tab).replaceFirst(
-                          RegExp(r'\.tunn$'),
-                          '',
-                        ),
-                        subtitle: tab.url.isEmpty
-                            ? 'Start page'
-                            : _compactTunnDisplay(tab.url),
-                        trailing: [
-                          TunnRowAction(
-                            tooltip: 'Close tab',
-                            icon: Icons.close_rounded,
-                            onPressed: () =>
-                                unawaited(widget.workspace.closeTab(tab.id)),
-                          ),
-                        ],
-                      ),
-                  ],
-                ),
-              if (bookmarks.isNotEmpty)
-                ...section(
-                  label: 'Bookmarks',
-                  rows: [
-                    for (final bookmark in bookmarks)
-                      BrowserBookmarkTile(
-                        bookmark: bookmark,
-                        subtitleOverride: _compactTunnDisplay(bookmark.url),
-                        onTap: () => _openBookmark(bookmark),
-                        onEdit: () => unawaited(
-                          editBrowserBookmark(
-                            context,
-                            workspace: widget.workspace,
-                            bookmark: bookmark,
-                          ),
-                        ),
-                        onRemove: () => unawaited(
-                          widget.workspace.libraryState.removeBookmark(bookmark.url),
-                        ),
-                      ),
-                  ],
-                ),
-              if (recents.isNotEmpty)
-                ...section(
-                  label: 'Recent',
-                  action: mutedAction(
-                    key: const ValueKey('browser-hub-sheet-clear-recents'),
-                    label: 'Clear',
-                    onPressed: () => unawaited(widget.workspace.libraryState.clearRecents()),
+        ),
+        const SizedBox(height: TunnSpace.lg),
+        if (tabs.isNotEmpty)
+          ...section(
+            label: 'Open tabs',
+            action: tabs.length > 1
+                ? mutedAction(
+                    key: const ValueKey('room-web-close-all-tabs'),
+                    label: 'Close all',
+                    onPressed: () =>
+                        unawaited(widget.workspace.closeAllTabs()),
+                  )
+                : null,
+            rows: [
+              for (final tab in tabs)
+                TunnListRow(
+                  key: ValueKey('room-web-tab:${tab.id}'),
+                  onTap: () => _openTab(tab),
+                  leading: TunnIconWell.icon(
+                    Icons.public_rounded,
+                    tint: tab.id == activeTabId ? scheme.primary : null,
                   ),
-                  rows: [
-                    for (final url in recents)
-                      BrowserRecentTile(
-                        url: url,
-                        titleOverride: _compactTunnDisplay(url),
-                        onTap: () => _openRecent(url),
-                        onRemove: () =>
-                            unawaited(widget.workspace.libraryState.removeRecent(url)),
-                      ),
+                  title: browserTabTitle(tab).replaceFirst(
+                    RegExp(r'\.tunn$'),
+                    '',
+                  ),
+                  subtitle: tab.url.isEmpty
+                      ? 'Start page'
+                      : _compactTunnDisplay(tab.url),
+                  trailing: [
+                    TunnRowAction(
+                      tooltip: 'Close tab',
+                      icon: Icons.close_rounded,
+                      onPressed: () =>
+                          unawaited(widget.workspace.closeTab(tab.id)),
+                    ),
                   ],
                 ),
-              if (tabs.isEmpty && bookmarks.isEmpty && recents.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: TunnSpace.md),
-                  child: Text(
-                    'Type a *.tunn:<port> address above or tap the globe icon '
-                    'on any online node.',
-                    style: theme.textTheme.bodyMedium?.copyWith(color: muted),
+            ],
+          ),
+        if (bookmarks.isNotEmpty)
+          ...section(
+            label: 'Bookmarks',
+            rows: [
+              for (final bookmark in bookmarks)
+                BrowserBookmarkTile(
+                  bookmark: bookmark,
+                  subtitleOverride: _compactTunnDisplay(bookmark.url),
+                  onTap: () => _openBookmark(bookmark),
+                  onEdit: () => unawaited(
+                    editBrowserBookmark(
+                      context,
+                      workspace: widget.workspace,
+                      bookmark: bookmark,
+                    ),
+                  ),
+                  onRemove: () => unawaited(
+                    widget.workspace.libraryState.removeBookmark(bookmark.url),
                   ),
                 ),
             ],
           ),
-        ),
+        if (recents.isNotEmpty)
+          ...section(
+            label: 'Recent',
+            action: mutedAction(
+              key: const ValueKey('room-web-clear-recents'),
+              label: 'Clear',
+              onPressed: () =>
+                  unawaited(widget.workspace.libraryState.clearRecents()),
+            ),
+            rows: [
+              for (final url in recents)
+                BrowserRecentTile(
+                  url: url,
+                  titleOverride: _compactTunnDisplay(url),
+                  onTap: () => _openRecent(url),
+                  onRemove: () =>
+                      unawaited(widget.workspace.libraryState.removeRecent(url)),
+                ),
+            ],
+          ),
+        if (tabs.isEmpty && bookmarks.isEmpty && recents.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: TunnSpace.sm,
+              vertical: TunnSpace.xl,
+            ),
+            child: Column(
+              children: [
+                Icon(
+                  Icons.public_rounded,
+                  size: 32,
+                  color: muted.withValues(alpha: 0.7),
+                ),
+                const SizedBox(height: TunnSpace.sm),
+                Text(
+                  'No open web tabs',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    color: scheme.onSurface,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: TunnSpace.xs),
+                Text(
+                  'Enter a *.tunn:<port> address above or tap the globe icon '
+                  'on any online node.',
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodyMedium?.copyWith(color: muted),
+                ),
+              ],
+            ),
+          ),
       ],
     );
   }
 }
 
-class _HubSheetAddressInput extends StatelessWidget {
-  const _HubSheetAddressInput({
+class _RoomWebAddressInput extends StatelessWidget {
+  const _RoomWebAddressInput({
     required this.controller,
     required this.focusNode,
     required this.onSubmitted,
@@ -344,7 +332,7 @@ class _HubSheetAddressInput extends StatelessWidget {
       listenable: controller,
       builder: (context, _) {
         return TextField(
-          key: const ValueKey('browser-hub-sheet-address-input'),
+          key: const ValueKey('room-web-address-input'),
           controller: controller,
           focusNode: focusNode,
           keyboardType: TextInputType.url,

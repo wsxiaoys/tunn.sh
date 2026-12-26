@@ -22,8 +22,6 @@ extension _AppShellInbox on _AppShellState {
           vpnModeEnabled: _browserWorkspace.vpnModeEnabled,
         ),
         onSendFeedback: _openFeedback,
-        activeWebTabCount: _browserWorkspace.tabCount,
-        onOpenWebHub: () => unawaited(_openWebHub()),
         onDisconnect: _disconnect,
       ),
       pushHint: InboxPushHintConfig(
