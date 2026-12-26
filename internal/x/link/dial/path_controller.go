@@ -382,6 +382,7 @@ func (pc *pathController) setPathTier(t pathTier) {
 }
 
 func (pc *pathController) setActivePeerRelay(name string) {
+	name = normalizePeerRelayName(name)
 	pc.mu.Lock()
 	pc.activePeerRelay = name
 	if name != "" {
@@ -412,6 +413,7 @@ func (pc *pathController) skippedPeerRelays(hold time.Duration, now time.Time) m
 	defer pc.mu.Unlock()
 	var skip map[string]bool
 	add := func(name string) {
+		name = normalizePeerRelayName(name)
 		if name == "" {
 			return
 		}
@@ -434,6 +436,7 @@ func (pc *pathController) skippedPeerRelays(hold time.Duration, now time.Time) m
 }
 
 func (pc *pathController) isPeerRelayDegraded(name string, hold time.Duration, now time.Time) bool {
+	name = normalizePeerRelayName(name)
 	if name == "" {
 		return false
 	}
@@ -757,7 +760,7 @@ func (pc *pathController) commitSwap(w *winner, now time.Time) *winner {
 	pc.routeKind = w.kind
 	pc.routeAmp = w.amp
 	if newTier == pathPeerRelay {
-		pc.activePeerRelay = w.relayName
+		pc.activePeerRelay = normalizePeerRelayName(w.relayName)
 		pc.peerRelayBoundEpoch = pc.roamEpoch
 	} else {
 		pc.activePeerRelay = ""
@@ -794,7 +797,7 @@ func (pc *pathController) commitDowngrade(w *winner, info directDegradeInfo, now
 	pc.routeKind = w.kind
 	pc.routeAmp = w.amp
 	if newTier == pathPeerRelay {
-		pc.activePeerRelay = w.relayName
+		pc.activePeerRelay = normalizePeerRelayName(w.relayName)
 		pc.peerRelayBoundEpoch = pc.roamEpoch
 	} else {
 		pc.activePeerRelay = ""
@@ -826,14 +829,16 @@ func (pc *pathController) commitPeerRelayDegrade(w *winner, degradedRelay string
 	pc.tierChangedAt = now
 	pc.routeKind = w.kind
 	pc.routeAmp = w.amp
+	activeName := normalizePeerRelayName(w.relayName)
 	if newTier == pathPeerRelay {
-		pc.activePeerRelay = w.relayName
+		pc.activePeerRelay = activeName
 		pc.peerRelayBoundEpoch = pc.roamEpoch
 	} else {
 		pc.activePeerRelay = ""
 		pc.peerRelayBoundEpoch = 0
 	}
-	if degradedRelay != "" && (newTier != pathPeerRelay || w.relayName != degradedRelay) {
+	degradedRelay = normalizePeerRelayName(degradedRelay)
+	if degradedRelay != "" && (newTier != pathPeerRelay || activeName != degradedRelay) {
 		if pc.degradedPeerRelays == nil {
 			pc.degradedPeerRelays = make(map[string]time.Time)
 		}
@@ -910,7 +915,7 @@ func (pc *pathController) commitRedial(w *winner, park bool, now time.Time) {
 	pc.routeKind = w.kind
 	pc.routeAmp = w.amp
 	if newTier == pathPeerRelay {
-		pc.activePeerRelay = w.relayName
+		pc.activePeerRelay = normalizePeerRelayName(w.relayName)
 		pc.peerRelayBoundEpoch = pc.roamEpoch
 	} else {
 		pc.activePeerRelay = ""

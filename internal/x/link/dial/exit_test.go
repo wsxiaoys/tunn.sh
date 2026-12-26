@@ -610,7 +610,7 @@ func TestDialExitQUICExternalPeerRelay(t *testing.T) {
 	}
 }
 
-func TestDialExitQUICIgnoresInRoomRelay(t *testing.T) {
+func TestDialExitQUICAllowsInRoomRelay(t *testing.T) {
 	t.Parallel()
 	targetKey := testHostKey(t)
 	targetPub := targetKey.Public().(ed25519.PublicKey)
@@ -651,22 +651,28 @@ func TestDialExitQUICIgnoresInRoomRelay(t *testing.T) {
 			return peer{hostPub: targetPub, token: "direct-unused-tok"}, nil
 		},
 	})
-	if err == nil {
-		_ = ec.Close()
-		t.Fatal("DialExitQUIC succeeded over in-room relay, want error")
+	if err != nil {
+		t.Fatalf("DialExitQUIC(in-room peer-relay): %v", err)
 	}
-	if !errors.Is(err, ErrNoDirectPath) {
-		t.Errorf("err = %v, want ErrNoDirectPath", err)
+	defer ec.Close()
+	if ec.PathKind != "peer-relay" {
+		t.Errorf("PathKind = %q, want peer-relay", ec.PathKind)
 	}
-	if got := rxPackets.Load(); got != 0 {
-		t.Fatalf("in-room relay received %d packets, want 0 (must never be dialed in exit mode)", got)
+	if ec.RelayName != "inroom-relay-1" {
+		t.Errorf("RelayName = %q, want inroom-relay-1", ec.RelayName)
+	}
+	if got := ec.Conn.ConnectionState().TLS.NegotiatedProtocol; got != link.DirectALPNExit {
+		t.Errorf("NegotiatedProtocol = %q, want %q", got, link.DirectALPNExit)
+	}
+	if rxPackets.Load() == 0 {
+		t.Fatal("expected packets to reach in-room relay, got 0")
 	}
 	if rt.dialRelayCalled.Load() {
-		t.Fatal("central TCP relay fallback was called")
+		t.Fatal("central TCP relay fallback must never be called in exit mode")
 	}
 }
 
-func TestDialExitQUICIgnoresOldServerOfferJSON(t *testing.T) {
+func TestDialExitQUICAcceptsOfferWithoutAmpField(t *testing.T) {
 	t.Parallel()
 	targetKey := testHostKey(t)
 	targetPub := targetKey.Public().(ed25519.PublicKey)
@@ -674,7 +680,7 @@ func TestDialExitQUICIgnoresOldServerOfferJSON(t *testing.T) {
 
 	legacyPort, rxPackets := startFakeExitGeneveRelay(t, targetKey, punchTok)
 
-	// Simulate an older server that omits the "amp" JSON field entirely.
+	// Simulate an offer JSON omitting the "amp" field (Amp == false in-room relay).
 	rawOffer, err := json.Marshal(map[string]any{
 		"ok": true,
 		"relays": []map[string]any{{
@@ -716,12 +722,18 @@ func TestDialExitQUICIgnoresOldServerOfferJSON(t *testing.T) {
 			return peer{hostPub: targetPub, token: "direct-unused-tok"}, nil
 		},
 	})
-	if err == nil {
-		_ = ec.Close()
-		t.Fatal("DialExitQUIC succeeded on legacy offer without external field, want error")
+	if err != nil {
+		t.Fatalf("DialExitQUIC(in-room offer without amp field): %v", err)
 	}
-	if got := rxPackets.Load(); got != 0 {
-		t.Fatalf("legacy relay received %d packets, want 0", got)
+	defer ec.Close()
+	if ec.PathKind != "peer-relay" || ec.RelayName != "legacy-relay" {
+		t.Errorf("got (%q, %q), want (peer-relay, legacy-relay)", ec.PathKind, ec.RelayName)
+	}
+	if rxPackets.Load() == 0 {
+		t.Fatal("expected packets to reach relay, got 0")
+	}
+	if rt.dialRelayCalled.Load() {
+		t.Fatal("central TCP relay fallback must never be called in exit mode")
 	}
 }
 
@@ -737,15 +749,16 @@ func TestSignalPeerRelayExitFlag(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var got link.RelayReq
 			tr := &stubRelayTransport{
-				RelayFn: func(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
+				RelayStreamFn: func(_ context.Context, req link.RelayReq, _ func(link.RelayOffer) bool) (link.RelayResp, error) {
 					got = req
-					return link.RelayResp{OK: false}, nil
+					return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay}, nil
 				},
 			}
 			r := &runner{transport: tr, exitMode: tc.exitMode}
-			out := make(chan peerRelayResp, 1)
-			r.signalPeerRelay(context.Background(), out, nil, nil)
-			<-out
+			stream := r.startPeerRelayStream(context.Background(), nil, nil)
+			for range stream.offers {
+			}
+			<-stream.done
 			if got.Exit != tc.exitMode {
 				t.Errorf("RelayReq.Exit = %v, want %v", got.Exit, tc.exitMode)
 			}
@@ -918,7 +931,53 @@ func TestDialExitQUICWaitsForLatePeerRelaySignalAnswer(t *testing.T) {
 	}
 }
 
-func TestDialExitQUICResignalsOnTransientNoRelay(t *testing.T) {
+func TestDialExitQUICStopsImmediatelyOnDeterministicNoRelay(t *testing.T) {
+	t.Parallel()
+	targetKey := testHostKey(t)
+	targetPub := targetKey.Public().(ed25519.PublicKey)
+
+	var signalCalls atomic.Int32
+	rt := newNoRelayTransport()
+	rt.RelayFn = func(_ context.Context, req link.RelayReq) (link.RelayResp, error) {
+		signalCalls.Add(1)
+		if !req.Exit {
+			t.Errorf("RelayReq.Exit = false, want true")
+		}
+		return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay, Error: "no peer relay available"}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	ec, err := DialExitQUIC(ctx, Config{
+		Target:          "exit-node.tunn",
+		StunPrimary:     "off",
+		HeadStart:       20 * time.Millisecond,
+		WanWindow:       20 * time.Millisecond,
+		PeerRelayWindow: 300 * time.Millisecond,
+		RelayTransport:  rt,
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{hostPub: targetPub, token: "direct-unused-tok"}, nil
+		},
+	})
+	elapsed := time.Since(start)
+	if err == nil {
+		_ = ec.Close()
+		t.Fatal("DialExitQUIC succeeded on no_relay, want error")
+	}
+	if !errors.Is(err, ErrNoDirectPath) {
+		t.Errorf("err = %v, want ErrNoDirectPath", err)
+	}
+	if got := signalCalls.Load(); got != 1 {
+		t.Errorf("Relay signaling calls = %d, want 1 (must stop immediately on deterministic no_relay)", got)
+	}
+	if elapsed >= 200*time.Millisecond {
+		t.Errorf("deterministic no_relay took %s, want immediate stop without retry backoff", elapsed)
+	}
+}
+
+func TestDialExitQUICResignalsOnTransientTransportError(t *testing.T) {
 	t.Parallel()
 	targetKey := testHostKey(t)
 	targetPub := targetKey.Public().(ed25519.PublicKey)
@@ -934,7 +993,7 @@ func TestDialExitQUICResignalsOnTransientNoRelay(t *testing.T) {
 			t.Errorf("RelayReq.Exit = false, want true on call %d", n)
 		}
 		if n == 1 {
-			return link.RelayResp{OK: false, Code: link.ErrCodeNoRelay, Error: "transient empty"}, nil
+			return link.RelayResp{}, errors.New("temporary signal transport reset")
 		}
 		return link.RelayResp{
 			OK: true,
@@ -967,7 +1026,7 @@ func TestDialExitQUICResignalsOnTransientNoRelay(t *testing.T) {
 	})
 	elapsed := time.Since(start)
 	if err != nil {
-		t.Fatalf("DialExitQUIC(resignal after transient no_relay): %v", err)
+		t.Fatalf("DialExitQUIC(resignal after transient transport error): %v", err)
 	}
 	defer ec.Close()
 
@@ -1139,7 +1198,7 @@ func TestDialExitQUICExcludePeerRelaysSendsRelayReqExcludeAndSkipsOffer(t *testi
 		Target:            "exit-node.tunn",
 		StunPrimary:       "off",
 		PeerRelayOnly:     true,
-		ExcludePeerRelays: []string{" amp-bad-1 ", "amp-old-0"},
+		ExcludePeerRelays: []string{" AMP-Bad-1 ", "Amp-Old-0"},
 		RelayTransport:    rt,
 		learnPeer: func(context.Context) (peer, error) {
 			return peer{hostPub: targetPub, token: tok}, nil

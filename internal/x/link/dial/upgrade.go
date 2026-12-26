@@ -24,7 +24,7 @@ const (
 	DefaultUpgradeDelay = 2 * time.Second
 	// DefaultUpgradeWindow bounds one upgrade race: the LAN head start, the WAN
 	// punch window and the peer-relay window together.
-	DefaultUpgradeWindow = 1500 * time.Millisecond
+	DefaultUpgradeWindow = 4 * time.Second
 	// DefaultUpgradeCooldown is how long the loop waits before re-probing after
 	// the session was found detached (the reconnect owns recovery then).
 	DefaultUpgradeCooldown = 30 * time.Second
@@ -707,7 +707,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		checkLoss := (isDeg && candTier == pathDirect) || candTier == pathPeerRelay || w.handshakeLost > 0
 		roamRebind := tier == pathPeerRelay && candTier == pathPeerRelay &&
 			r.pathCtrl.isPeerRelayRoamStale() &&
-			w.relayName != "" && w.relayName == r.pathCtrl.activePeerRelayName()
+			normalizePeerRelayName(w.relayName) != "" && normalizePeerRelayName(w.relayName) == r.pathCtrl.activePeerRelayName()
 		candRTT, swapErr = r.swapCandidate(ctx, cl, w, swapCandidateOpts{
 			checkLoss: checkLoss,
 			stale:     func() bool { return r.pathCtrl.currentRoamEpoch() != roamEpoch },

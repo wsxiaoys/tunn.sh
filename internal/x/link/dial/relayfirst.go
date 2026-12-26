@@ -132,23 +132,17 @@ func (d *directTracker) finish() {
 }
 
 // relayFirstRace is the Relay-First variant of raceMode. After the LAN head
-// start it races three concurrent tracks: the WAN punch + direct-wan probes
-// under a separate directCtx (Track B), the in-room peer relay (Track C), and —
-// gated on Track C resolving — the central relay (Track A). The first path to
-// settle wins the session; when that is the central relay or the peer relay,
-// the in-flight direct attempt keeps running and its settled winner is delivered
-// on the returned carry channel so pipeResume can hand the live session over
-// with a seamless SwapTransport.
+// start it races three tracks purely concurrently at t=0 with zero Track C
+// gate on Track A:
+//   - Track A: central relay (0ms edge-first startup)
+//   - Track B: WAN punch + direct-wan probes under a separate directCtx
+//   - Track C: trickle peer-relay and AMP offers dialed as they arrive
 //
-// Track C is what makes the in-room relay the initial rung, not only a
-// background upgrade (PRD #351): its signaling is fired immediately so the peer
-// relay's budget is the full peerRelayWindow, and the central relay does NOT
-// start until Track C resolves. A room that offers no relay resolves at once and
-// starts the central relay exactly as before — before the WAN direct track, so
-// the relay still wins that ordering (TestRelayFirstCarryover) and the instant
-// relay property holds (TestRelayFirstInstantRelay). A room that offers one runs
-// the WAN direct track concurrently, gets the window to connect, and a peer win
-// returns the winner with the central relay never started.
+// The first path to settle wins the session. If the central relay wins first,
+// direct-wan continues via carryover and upgradeLoop handles subsequent
+// peer-relay/AMP upgrades; if a peer-relay/AMP offer arrives and wins before
+// the central relay settles, it wins normally and aborts Track A while still
+// handing direct-wan over on carry.
 //
 // A direct (LAN or WAN) win cancels the relay and the direct budget and returns
 // exactly like the sequential race — no carry. A central-relay or peer-relay
@@ -166,9 +160,9 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 }
 
 // escalateRelayFirst runs the post-LAN escalation for a Relay-First race:
-// Track C (in-room peer relay) gates Track A (central relay), while Track B
-// (IPv4 WAN punch + direct-wan probes under dt.ctx) runs concurrently with
-// whichever relay track starts.
+// Track A (central relay), Track B (IPv4 WAN punch + direct-wan probes under
+// dt.ctx), and Track C (trickle peer-relay/AMP stream) all start purely
+// concurrently at t=0 with zero gating between them.
 func (r *runner) escalateRelayFirst(
 	raceCtx context.Context,
 	dt *directTracker,
@@ -176,7 +170,8 @@ func (r *runner) escalateRelayFirst(
 	wanPunch []link.Candidate,
 	launched *launchedSet,
 	peerRelay bool,
-	prCh <-chan peerRelayResp,
+	prStream *peerRelayStream,
+	signalTimeout time.Duration,
 	ch chan<- *winner,
 	token string,
 	tlsx *tls.Config,
@@ -199,39 +194,19 @@ func (r *runner) escalateRelayFirst(
 			}
 		}()
 	}
-	if !peerRelay {
-		// Peer relay disabled: the central relay starts at once, exactly as
-		// before Relay-First had a peer-relay track.
-		r.startRelay(raceCtx, ch, cnt, run)
-		trackB()
-		return
-	}
-	// Track C: resolve the in-room peer-relay signaling first.
-	offers, deadline, ok := r.resolvePeerRelay(raceCtx, prCh, nil, run)
-	if !ok {
-		if raceCtx.Err() != nil || run.chosen.Load() != nil {
-			return
-		}
-		// No relay offered: start the central relay at once, exactly as before
-		// (this keeps TestRelayFirstInstantRelay's <100 ms property), then run
-		// the WAN direct track.
-		r.startRelay(raceCtx, ch, cnt, run)
-		trackB()
-		return
-	}
-	// A relay IS offered: run the WAN direct track concurrently with the peer
-	// relay, dial the relays, and hold the window before starting the central
-	// relay so a working peer relay wins the initial race deterministically
-	// instead of racing an already-connected relay.
-	trackB()
-	r.dialPeerRelays(raceCtx, offers, ch, cnt, run)
-	r.holdPeerRelay(raceCtx, deadline)
-	if raceCtx.Err() != nil || run.chosen.Load() != nil {
-		// A peer relay (or the direct track) already won; Track A never starts,
-		// so the central relay's data plane stays untouched.
-		return
+	if peerRelay && prStream != nil {
+		// Register Track C with cnt BEFORE startRelay calls cnt.relayStarted()
+		// so cnt.done cannot close prematurely while the trickle stream or its
+		// candidate dials are still in flight (e.g. if Track A fails fast while
+		// a slower AMP offer is still streaming).
+		cnt.launch()
+		go func() {
+			defer cnt.finish()
+			r.peerRelayStage(raceCtx, prStream, nil, signalTimeout, false, ch, cnt, run)
+		}()
 	}
 	r.startRelay(raceCtx, ch, cnt, run)
+	trackB()
 }
 
 // directTrack races the WAN punch probes against the node's srflx candidates.
