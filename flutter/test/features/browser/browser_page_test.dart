@@ -54,6 +54,7 @@ void main() {
     RoomController roomController, {
     String? initialUrl,
     void Function({bool focusAddress})? onExitToHub,
+    VoidCallback? onLastTabClosed,
     VoidCallback? onFloatToTerminal,
   }) {
     return MaterialApp(
@@ -67,6 +68,7 @@ void main() {
         palette: AppPalette.catppuccin,
         initialUrl: initialUrl,
         onExitToHub: onExitToHub,
+        onLastTabClosed: onLastTabClosed,
         onFloatToTerminal: onFloatToTerminal,
       ),
     );
@@ -81,6 +83,7 @@ void main() {
     String? initialUrl,
     String? url,
     void Function({bool focusAddress})? onExitToHub,
+    VoidCallback? onLastTabClosed,
     VoidCallback? onFloatToTerminal,
     bool settle = true,
   }) async {
@@ -102,6 +105,7 @@ void main() {
         roomController,
         initialUrl: initialUrl,
         onExitToHub: onExitToHub,
+        onLastTabClosed: onLastTabClosed,
         onFloatToTerminal: onFloatToTerminal,
       ),
     );
@@ -1471,6 +1475,26 @@ void main() {
 
     expect(browserWorkspace.tabs, isEmpty);
     expect(exits, [false]);
+  });
+
+  testWidgets('closing the last tab invokes onLastTabClosed instead of onExitToHub when provided',
+      (tester) async {
+    final exits = <bool>[];
+    var lastTabClosedCalls = 0;
+    final browserWorkspace = await pumpBrowser(
+      tester,
+      url: 'http://workstation-a.tunn:3000',
+      onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
+      onLastTabClosed: () => lastTabClosedCalls += 1,
+    );
+    final tab = browserWorkspace.activeTab!;
+
+    await browserWorkspace.closeTab(tab.id);
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.tabs, isEmpty);
+    expect(lastTabClosedCalls, 1);
+    expect(exits, isEmpty);
   });
 
   testWidgets(

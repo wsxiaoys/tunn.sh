@@ -974,7 +974,7 @@ void main() {
     );
 
     testWidgets(
-      'renders sleeping node with warning dot and sleeping label while keeping it non-selectable',
+      'renders sleeping node with warning dot and sleeping label and allows selecting it while keeping offline non-selectable',
       (tester) async {
         ShareToAgentSubmission? submitted;
         const nodes = <ShareToAgentNodeOption>[
@@ -1032,12 +1032,52 @@ void main() {
           AppPalette.tunn.warningFor(Brightness.dark),
         );
 
-        // Tapping the sleeping node does not select it.
+        // Tapping the sleeping node selects it for wake-on-connect.
         await tester.tap(sleepingChip);
         await tester.pumpAndSettle();
+        // Tapping the offline node does not override the selection.
+        await tester.tap(offlineChip);
+        await tester.pumpAndSettle();
+
         await tester.tap(find.byKey(shareToAgentSubmitKey));
         await tester.pumpAndSettle();
-        expect(submitted?.nodeName, 'workstation-a');
+        expect(submitted?.nodeName, 'now-sandbox');
+      },
+    );
+
+    testWidgets(
+      'auto-selects sleeping node when no online nodes are available',
+      (tester) async {
+        ShareToAgentSubmission? submitted;
+        const nodes = <ShareToAgentNodeOption>[
+          ShareToAgentNodeOption(
+            name: 'now-sandbox',
+            isOnline: false,
+            isSleeping: true,
+          ),
+          ShareToAgentNodeOption(
+            name: 'dev-mini',
+            isOnline: false,
+          ),
+        ];
+
+        await tester.pumpWidget(
+          _wrapSheet(
+            ShareToAgentSheet(
+              palette: AppPalette.tunn,
+              brightness: Brightness.dark,
+              payload: const ShareToAgentPayload(sharedText: 'Wake up'),
+              nodes: nodes,
+              onSubmit: (submission) => submitted = submission,
+              clock: _fixedClock,
+            ),
+          ),
+        );
+
+        expect(find.byKey(shareToAgentNoOnlineNodesKey), findsNothing);
+        await tester.tap(find.byKey(shareToAgentSubmitKey));
+        await tester.pumpAndSettle();
+        expect(submitted?.nodeName, 'now-sandbox');
       },
     );
   });

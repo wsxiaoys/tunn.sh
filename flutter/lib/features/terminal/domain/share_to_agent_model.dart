@@ -144,6 +144,10 @@ class ShareToAgentNodeOption {
   final bool isSleeping;
   final bool isRecent;
 
+  /// Whether this node can be targeted for a share handoff (currently online
+  /// or sleeping and wakeable on connect).
+  bool get isSelectable => isOnline || isSleeping;
+
   /// Coding-agent harness ids available on this node. Any empty (`''`) shell
   /// entries are filtered out by [codingAgentHarnesses].
   final List<String> harnesses;
@@ -195,7 +199,8 @@ class ShareToAgentNodeOption {
 }
 
 /// Picks the default target node: prefers the first online recent node, then
-/// the first online node, or `null` if no node is online.
+/// the first online node, then the first sleeping recent node, then the first
+/// sleeping node, or `null` if no node is online or sleeping.
 ShareToAgentNodeOption? selectDefaultShareNode(
   List<ShareToAgentNodeOption> nodes,
 ) {
@@ -206,6 +211,16 @@ ShareToAgentNodeOption? selectDefaultShareNode(
   }
   for (final node in nodes) {
     if (node.isOnline) {
+      return node;
+    }
+  }
+  for (final node in nodes) {
+    if (node.isSleeping && node.isRecent) {
+      return node;
+    }
+  }
+  for (final node in nodes) {
+    if (node.isSleeping) {
       return node;
     }
   }

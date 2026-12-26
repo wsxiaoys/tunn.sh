@@ -9,8 +9,15 @@ import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/push/data/kv_live_activity_preferences.dart';
+import 'package:tunn_app/features/push/domain/push_models.dart';
+import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
+import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
+import 'package:tunn_app/features/room/presentation/dial_recorder_page.dart';
+import 'package:tunn_app/features/room/presentation/inbox_page.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import '../support/push_doubles.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
@@ -71,6 +78,8 @@ void main() {
     required SshTerminalRepository terminalRepository,
     InboxRepository? inboxRepository,
     RoomWatchSource? roomWatch,
+    PushController? pushController,
+    LiveActivityController? liveActivityController,
     Duration autoDismissAfter = const Duration(seconds: 5),
   }) => mountAppShell(
     tester,
@@ -80,6 +89,8 @@ void main() {
     deps: AppShellDeps(
       inboxRepository: inboxRepository,
       roomWatch: roomWatch,
+      pushController: pushController,
+      liveActivityController: liveActivityController,
       alertAutoDismissAfter: autoDismissAfter,
       clock: () => DateTime.utc(2026, 12, 6, 9, 10),
     ),
@@ -111,6 +122,7 @@ void main() {
     SshTerminalRepository? terminalRepository,
     bool withInboxRepo = false,
     RoomWatchSource? roomWatch,
+    LiveActivityController? liveActivityController,
     Duration autoDismissAfter = const Duration(seconds: 5),
   }) async {
     final inboxRepo = KvInboxRepository(MemoryKvStore());
@@ -139,6 +151,7 @@ void main() {
       terminalRepository: repo,
       inboxRepository: withInboxRepo ? inboxRepo : null,
       roomWatch: roomWatch,
+      liveActivityController: liveActivityController,
       autoDismissAfter: autoDismissAfter,
     );
     return (
@@ -1284,6 +1297,177 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       await settle(tester);
       expect(alertCard(), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'push tap targeting a sleeping node opens TerminalPage without falling back to Inbox',
+    (tester) async {
+      final pushService = FakePushService();
+      addTearDown(pushService.dispose);
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(
+          info: RoomInfo(
+            room: 'room-a',
+            self: 'dev-user',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                status: NodeStatus.sleeping,
+                agents: [
+                  _agent(
+                    'pane-sleep',
+                    'sleep-task',
+                    app: 'claude',
+                    kind: AgentBlockedKind.permission,
+                    msg: 'Wake and approve?',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+      addTearDown(controller.dispose);
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: NoopPushRelayClient(),
+        roomController: controller,
+      );
+      addTearDown(pushController.dispose);
+      final workspace = TerminalWorkspaceController(
+        FakeTerminalRepository.completing(),
+      );
+      addTearDown(workspace.dispose);
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: FakeTerminalRepository.completing(),
+        pushController: pushController,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+
+      pushService.tapController.add(
+        const PushTapPayload(
+          node: 'workstation-a',
+          tab: 'pane-sleep',
+          state: 'blocked',
+        ),
+      );
+      await settle(tester);
+
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(workspace.activeSession?.host.name, 'workstation-a');
+      expect(find.text('workstation-a is offline'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'push tap targeting an offline node falls back to Inbox and shows offline SnackBar',
+    (tester) async {
+      final pushService = FakePushService();
+      addTearDown(pushService.dispose);
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: _buildRoom(workstationOnline: false)),
+      );
+      addTearDown(controller.dispose);
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: NoopPushRelayClient(),
+        roomController: controller,
+      );
+      addTearDown(pushController.dispose);
+      final workspace = TerminalWorkspaceController(
+        FakeTerminalRepository.completing(),
+      );
+      addTearDown(workspace.dispose);
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: FakeTerminalRepository.completing(),
+        pushController: pushController,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+
+      pushService.tapController.add(
+        const PushTapPayload(
+          node: 'workstation-a',
+          tab: 'pane-off',
+          state: 'blocked',
+        ),
+      );
+      await settle(tester);
+
+      expect(find.byType(TerminalPage), findsNothing);
+      expect(find.byType(InboxPage), findsOneWidget);
+      expect(find.text('workstation-a is offline'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'DialRecorderPage is not treated as RoomPage or actively watched TerminalPage for alert suppression',
+    (tester) async {
+      final pushService = FakePushService();
+      addTearDown(pushService.dispose);
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: _buildRoom()),
+      );
+      addTearDown(controller.dispose);
+      final liveActivity = LiveActivityController(
+        pushService: pushService,
+        relayClient: NoopPushRelayClient(),
+        roomController: controller,
+        preferences: KvLiveActivityPreferences(MemoryKvStore()),
+      );
+      addTearDown(liveActivity.dispose);
+
+      final workspace = TerminalWorkspaceController(
+        FakeTerminalRepository.completing(),
+      );
+      addTearDown(workspace.dispose);
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: FakeTerminalRepository.completing(),
+        liveActivityController: liveActivity,
+      );
+
+      // Currently on Inbox tab (selectedTab == 0), where alerts are normally suppressed.
+      // Open DialRecorderPage via deep link -> _isRoomPageVisible must be false so
+      // in-app alerts are NOT suppressed while viewing DialRecorderPage.
+      pushService.deepLinkController.add('tunn://network-diagnostic');
+      await settle(tester);
+      expect(find.byType(DialRecorderPage), findsOneWidget);
+
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: [
+            _agent(
+              'pane-dial',
+              'diag-alert',
+              app: 'claude',
+              kind: AgentBlockedKind.permission,
+              msg: 'Needs approval',
+              since: '2026-12-06T09:11:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(alertCard(), findsOneWidget);
     },
   );
 }

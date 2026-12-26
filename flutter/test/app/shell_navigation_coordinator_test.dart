@@ -46,6 +46,7 @@ void main() {
     })?
     openTerminal,
     void Function(String nodeName, String tab)? onAgentTargetOpened,
+    void Function(String nodeName)? onTargetUnavailable,
     Duration tabJumpTimeout = const Duration(seconds: 15),
   }) async {
     final roomController = RoomController(
@@ -98,6 +99,7 @@ void main() {
       },
       onTerminalTargetPrepared: () => preparedCalls += 1,
       onAgentTargetOpened: onAgentTargetOpened,
+      onTargetUnavailable: onTargetUnavailable,
       tabJumpTimeout: tabJumpTimeout,
     );
     addTearDown(coordinator.dispose);
@@ -113,29 +115,41 @@ void main() {
     );
   }
 
-  test('selectTab and exitBrowserToHub update tab and focus state', () async {
+  test('selectTab and exitBrowserToHub preserve active tab and update focus state', () async {
     final harness = await createCoordinator(nodes: const []);
     final coordinator = harness.coordinator;
 
+    // From Inbox (0), exitBrowserToHub stays on Inbox.
     expect(coordinator.selectedTab, 0);
-    coordinator.selectTab(1);
-    expect(coordinator.selectedTab, 1);
-
     coordinator.exitBrowserToHub(focusAddress: true);
-    expect(coordinator.selectedTab, 1);
+    expect(coordinator.selectedTab, 0);
     expect(coordinator.pendingBrowserHubFocus, isTrue);
     expect(harness.popToRootCalls(), 1);
 
     coordinator.consumeBrowserHubFocus();
     expect(coordinator.pendingBrowserHubFocus, isFalse);
 
+    // From Room (1), exitBrowserToHub stays on Room.
+    coordinator.selectTab(1);
+    expect(coordinator.selectedTab, 1);
+    coordinator.exitBrowserToHub(focusAddress: true);
+    expect(coordinator.selectedTab, 1);
+    expect(coordinator.pendingBrowserHubFocus, isTrue);
+    expect(harness.popToRootCalls(), 2);
+
+    coordinator.consumeBrowserHubFocus();
+    expect(coordinator.pendingBrowserHubFocus, isFalse);
+
     coordinator.navigateToInboxTab();
     expect(coordinator.selectedTab, 0);
-    expect(harness.popToRootCalls(), 2);
+    expect(harness.popToRootCalls(), 3);
   });
 
-  test('falls back to Inbox when alert or push targets an offline/missing node', () async {
-    final harness = await createCoordinator();
+  test('falls back to Inbox and notifies unavailable when alert or push targets an offline/missing node', () async {
+    final unavailable = <String>[];
+    final harness = await createCoordinator(
+      onTargetUnavailable: unavailable.add,
+    );
     final coordinator = harness.coordinator;
 
     coordinator.selectTab(2);
@@ -152,6 +166,138 @@ void main() {
     expect(harness.openTerminalCalls(), 0);
     expect(coordinator.selectedTab, 0);
     expect(harness.popToRootCalls(), 1);
+    expect(unavailable, ['mac']);
+  });
+
+  test('navigateToAgentTarget accepts sleeping nodes and wakes them without falling back', () async {
+    const sleepingNode = RoomNode(
+      name: 'now-box',
+      status: NodeStatus.sleeping,
+      agents: [
+        RoomAgent(
+          tab: 't-sleep',
+          title: 'Claude',
+          status: AgentStatus(state: AgentState.blocked),
+        ),
+      ],
+    );
+    final openedTargets = <(String, String)>[];
+    final openedNodes = <RoomNode>[];
+    final unavailable = <String>[];
+
+    final harness = await createCoordinator(
+      nodes: const [sleepingNode],
+      openTerminal: (
+        node, {
+        String? initialTabId,
+        bool expectBlocked = false,
+        String? previewSnippet,
+        String? previewTimestamp,
+        AgentState? previewAlertState,
+      }) async {
+        openedNodes.add(node);
+      },
+      onAgentTargetOpened: (nodeName, tab) =>
+          openedTargets.add((nodeName, tab)),
+      onTargetUnavailable: unavailable.add,
+    );
+    final coordinator = harness.coordinator;
+
+    coordinator.selectTab(1);
+    coordinator.navigateToAgentTarget(
+      nodeName: 'now-box',
+      tab: 't-sleep',
+      expectBlocked: true,
+    );
+
+    expect(harness.openTerminalCalls(), 1);
+    expect(openedNodes.single.name, 'now-box');
+    expect(openedNodes.single.sleeping, isTrue);
+    expect(openedTargets, [('now-box', 't-sleep')]);
+    expect(unavailable, isEmpty);
+  });
+
+  test('speculative cold-start push supports cached and live sleeping nodes with pinned hostKey', () async {
+    const cachedSleeping = RoomNode(
+      name: 'now-box',
+      status: NodeStatus.sleeping,
+      hostKey: 'ssh-ed25519 SLEEPKEY',
+    );
+    final roomGate = Completer<void>();
+    final roomClient = FakeRoomClient(
+      info: const RoomInfo(
+        room: 'r1',
+        self: 'me',
+        nodes: [cachedSleeping],
+      ),
+    )..gate = roomGate;
+    final roomController = RoomController(
+      InMemoryRoomRepository(
+        paired: true,
+        cachedRoom: const RoomInfo(
+          room: 'r1',
+          self: 'me',
+          nodes: [cachedSleeping],
+        ),
+      ),
+      roomClient,
+    );
+    addTearDown(roomController.dispose);
+    unawaited(roomController.init());
+    await Future<void>.delayed(Duration.zero);
+    expect(roomController.status, RoomStatus.connecting);
+
+    final workspace = TerminalWorkspaceController(
+      FakeTerminalRepository.pending(),
+    );
+    addTearDown(workspace.dispose);
+    final alerts = InAppAlertController();
+    addTearDown(alerts.dispose);
+
+    var terminalOpen = false;
+    final openedNodes = <String>[];
+    final unavailable = <String>[];
+    late final ShellNavigationCoordinator coordinator;
+    coordinator = ShellNavigationCoordinator(
+      roomController: roomController,
+      workspaceController: workspace,
+      alertController: alerts,
+      isActive: () => true,
+      isTerminalOpen: () => terminalOpen,
+      popToRoot: () {},
+      popToTerminalRoute: () {},
+      openTerminal: (
+        node, {
+        String? initialTabId,
+        bool expectBlocked = false,
+        String? previewSnippet,
+        String? previewTimestamp,
+        AgentState? previewAlertState,
+      }) async {
+        terminalOpen = true;
+        openedNodes.add(node.name);
+        coordinator.prepareTerminalSession(node, initialTabId: initialTabId);
+      },
+      onTerminalTargetPrepared: () {},
+      onTargetUnavailable: unavailable.add,
+    );
+    addTearDown(coordinator.dispose);
+
+    // Speculative push during connecting accepts cached sleeping node.
+    coordinator.handlePushTap(
+      const PushTapPayload(node: 'now-box', tab: 't-1', state: 'blocked'),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(openedNodes, ['now-box']);
+    expect(workspace.sessions, hasLength(1));
+
+    // Live room settles with node still sleeping -> session is preserved.
+    roomGate.complete();
+    await Future<void>.delayed(Duration.zero);
+    coordinator.flushPendingPushTap();
+    expect(roomController.status, RoomStatus.ready);
+    expect(workspace.sessions, hasLength(1));
+    expect(unavailable, isEmpty);
   });
 
   test('navigateToAgentTarget reuses open terminal route and prepares session', () async {
@@ -301,21 +447,25 @@ void main() {
       expect(coordinator.inboxFilter, InboxFilter.unread);
     });
 
-    test('exitBrowserToHub resets filter from All to Unread', () async {
+    test('exitBrowserToHub preserves selectedTab and resets filter from All to Unread', () async {
       final harness = await createCoordinator();
       final coordinator = harness.coordinator;
 
+      // On Inbox (0): preserves tab 0 and resets filter to Unread.
+      expect(coordinator.selectedTab, 0);
       coordinator.setInboxFilter(InboxFilter.all);
       coordinator.exitBrowserToHub();
-      expect(coordinator.selectedTab, 1);
+      expect(coordinator.selectedTab, 0);
       expect(coordinator.inboxFilter, InboxFilter.unread);
       expect(harness.popToRootCalls(), 1);
 
-      // Even if already on tab 2, exitBrowserToHub still resets filter.
+      // On Room (1): preserves tab 1 and resets filter to Unread.
+      coordinator.selectTab(1);
       coordinator.setInboxFilter(InboxFilter.all);
       var notifications = 0;
       coordinator.addListener(() => notifications += 1);
       coordinator.exitBrowserToHub();
+      expect(coordinator.selectedTab, 1);
       expect(coordinator.inboxFilter, InboxFilter.unread);
       expect(notifications, 1);
       expect(harness.popToRootCalls(), 2);
@@ -632,6 +782,15 @@ void main() {
       coordinator.selectTab(0);
       terminalOpen = true;
       coordinator.suppressTerminalCloseRedirect();
+      terminalOpen = false;
+      coordinator.handleTerminalClosed(inboxUnreadCount: 0);
+      expect(coordinator.selectedTab, 0);
+
+      // 5. exitBrowserToHub() while terminal is open from Inbox preserves Inbox
+      //    and suppresses the empty-Inbox redirect.
+      coordinator.selectTab(0);
+      terminalOpen = true;
+      coordinator.exitBrowserToHub();
       terminalOpen = false;
       coordinator.handleTerminalClosed(inboxUnreadCount: 0);
       expect(coordinator.selectedTab, 0);

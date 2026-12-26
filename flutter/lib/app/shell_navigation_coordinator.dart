@@ -29,6 +29,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     required this._openTerminal,
     required this._onTerminalTargetPrepared,
     this._onAgentTargetOpened,
+    this._onTargetUnavailable,
     this._pushController,
     this._latencyTracker,
     this._tabJumpTimeout = const Duration(seconds: 15),
@@ -52,6 +53,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   _openTerminal;
   final VoidCallback _onTerminalTargetPrepared;
   final void Function(String nodeName, String tab)? _onAgentTargetOpened;
+  final void Function(String nodeName)? _onTargetUnavailable;
   PushController? _pushController;
   ResumeLatencyTracker? _latencyTracker;
   final Duration _tabJumpTimeout;
@@ -212,8 +214,9 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Pops to the root shell on the Room tab, optionally requesting the modal
-  /// Web & Browser Hub sheet to open with its address bar focused.
+  /// Pops to the root shell preserving the active root tab (`Inbox` or `Room`),
+  /// optionally requesting the modal Web & Browser Hub sheet to open with its
+  /// address bar focused.
   void exitBrowserToHub({bool focusAddress = false}) {
     if (_disposed) return;
     _speculativePushTarget = null;
@@ -221,10 +224,6 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     var changed = false;
     if (focusAddress && !_pendingBrowserHubFocus) {
       _pendingBrowserHubFocus = true;
-      changed = true;
-    }
-    if (_selectedTab != 1) {
-      _selectedTab = 1;
       changed = true;
     }
     if (_inboxFilter != InboxFilter.unread) {
@@ -356,7 +355,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     if (nodes != null) {
       for (final node in nodes) {
         if (node.name == payload.node &&
-            node.online &&
+            (node.online || node.sleeping) &&
             node.hostKey.isNotEmpty) {
           cachedNode = node;
           break;
@@ -432,7 +431,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     final nodes = _roomController.room?.nodes;
     if (nodes != null) {
       for (final node in nodes) {
-        if (node.name == target.nodeName && node.online) {
+        if (node.name == target.nodeName && (node.online || node.sleeping)) {
           liveNode = node;
           break;
         }
@@ -489,12 +488,14 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     }
     if (shouldReturnToInbox) {
       navigateToInboxTab();
+      _onTargetUnavailable?.call(target.nodeName);
     }
   }
 
-  /// Navigates to `(nodeName, tab)` when that node is still online in the
-  /// room, or falls back to the Inbox when the target is stale or missing.
-  /// Shared by the in-app alert banner and push notification taps.
+  /// Navigates to `(nodeName, tab)` when that node is online or sleeping
+  /// (wakeable) in the room, or falls back to the Inbox when the target is
+  /// offline or missing. Shared by the in-app alert banner, push notification
+  /// taps, and the next-blocked pill.
   void navigateToAgentTarget({
     required String nodeName,
     required String tab,
@@ -512,7 +513,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     final nodes = _roomController.room?.nodes;
     if (nodes != null) {
       for (final node in nodes) {
-        if (node.name == nodeName && node.online) {
+        if (node.name == nodeName && (node.online || node.sleeping)) {
           targetNode = node;
           break;
         }
@@ -520,6 +521,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     }
     if (targetNode == null) {
       navigateToInboxTab();
+      _onTargetUnavailable?.call(nodeName);
       return;
     }
     _onAgentTargetOpened?.call(nodeName, tab);

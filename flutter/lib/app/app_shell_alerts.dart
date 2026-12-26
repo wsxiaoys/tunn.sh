@@ -5,7 +5,8 @@ extension _AppShellAlerts on _AppShellState {
     if (!_terminalPageOpen ||
         _browserPageOpen ||
         _roomInfoPageOpen ||
-        _networkDiagnosticsPageOpen) {
+        _networkDiagnosticsPageOpen ||
+        _dialRecorderPageOpen) {
       return;
     }
     final session = widget.workspaceController.activeSession;
@@ -24,7 +25,8 @@ extension _AppShellAlerts on _AppShellState {
       !_browserPageOpen &&
       !_demoPageOpen &&
       !_roomInfoPageOpen &&
-      !_networkDiagnosticsPageOpen;
+      !_networkDiagnosticsPageOpen &&
+      !_dialRecorderPageOpen;
 
   bool get _shouldSuppressAllAlerts =>
       !_resumeCoordinator.isForeground ||
@@ -35,7 +37,8 @@ extension _AppShellAlerts on _AppShellState {
     if (!_terminalPageOpen ||
         _browserPageOpen ||
         _roomInfoPageOpen ||
-        _networkDiagnosticsPageOpen) {
+        _networkDiagnosticsPageOpen ||
+        _dialRecorderPageOpen) {
       return false;
     }
     final session = widget.workspaceController.activeSession;

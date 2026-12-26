@@ -49,8 +49,8 @@ class ShareToAgentNodeChip extends StatelessWidget {
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
     final hairline = palette.hairlineFor(brightness);
-    final enabled = node.isOnline && onTap != null;
-    final textColor = !node.isOnline
+    final enabled = node.isSelectable && onTap != null;
+    final textColor = !node.isSelectable
         ? muted.withValues(alpha: 0.5)
         : (selected ? foreground : muted);
 
@@ -98,11 +98,16 @@ class ShareToAgentNodeChip extends StatelessWidget {
                 Text(
                   node.isSleeping ? 'sleeping' : 'offline',
                   style: TextStyle(
-                    color: muted.withValues(alpha: 0.45),
+                    color: node.isSleeping
+                        ? (selected
+                              ? foreground.withValues(alpha: 0.7)
+                              : muted.withValues(alpha: 0.75))
+                        : muted.withValues(alpha: 0.45),
                     fontSize: 11,
                   ),
                 ),
-              ] else if (selected) ...[
+              ],
+              if (selected) ...[
                 const SizedBox(width: 5),
                 Icon(Icons.check_rounded, size: 15, color: foreground),
               ],

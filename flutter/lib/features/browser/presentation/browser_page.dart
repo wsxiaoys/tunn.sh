@@ -48,6 +48,7 @@ class BrowserPage extends StatefulWidget {
     this.initialUrl,
     this.quickPorts = defaultBrowserPorts,
     this.onExitToHub,
+    this.onLastTabClosed,
     this.onOpenDiagnostics,
     this.onFloatToTerminal,
     this.tabBodyBuilder,
@@ -70,9 +71,15 @@ class BrowserPage extends StatefulWidget {
   /// The one-tap ports offered in the node launcher.
   final List<int> quickPorts;
 
-  /// Returns to the shell's Room / Web Hub. When [focusAddress] is true (e.g.
-  /// from `Tabs -> New tab`), the hub sheet opens with its address bar focused.
+  /// Returns to the shell's root tab / Web Hub. When [focusAddress] is true
+  /// (e.g. from `Tabs -> New tab`), the hub sheet opens with its address bar
+  /// focused.
   final void Function({bool focusAddress})? onExitToHub;
+
+  /// Called when the user closes the last open tab while this page is active.
+  /// When omitted, closing the last tab falls back to [onExitToHub] (or pops
+  /// this route if [onExitToHub] is also null).
+  final VoidCallback? onLastTabClosed;
 
   /// Opens the global Network diagnostics page from the Browser's Network sheet.
   final VoidCallback? onOpenDiagnostics;
@@ -395,11 +402,11 @@ class _BrowserPageState extends State<BrowserPage>
     }
     _syncChrome();
     if (_hadTabs && widget.workspace.tabs.isEmpty && mounted) {
-      // Do not exit to the hub if this route is already being popped (e.g.
-      // when transient tabs are cleaned up on return to TerminalPage).
+      // Do not exit if this route is already being popped (e.g. when transient
+      // tabs are cleaned up on return to TerminalPage).
       final route = ModalRoute.of(context);
       if (route == null || route.isActive) {
-        _exitToHub();
+        _handleLastTabClosed();
       }
     }
   }
@@ -445,6 +452,21 @@ class _BrowserPageState extends State<BrowserPage>
   void _expandChrome() {
     widget.workspace.expandChrome();
     _syncChrome();
+  }
+
+  /// Handles closing the last open tab while this page is active, guarding
+  /// against duplicate pop or hub-exit calls.
+  void _handleLastTabClosed() {
+    if (_exitingToHub || !mounted) {
+      return;
+    }
+    final onLastTabClosed = widget.onLastTabClosed;
+    if (onLastTabClosed != null) {
+      _exitingToHub = true;
+      onLastTabClosed();
+      return;
+    }
+    _exitToHub();
   }
 
   /// Exits back to the Browser Hub, guarding against duplicate exit calls.
