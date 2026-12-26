@@ -1284,28 +1284,61 @@ func TestHerdrCwdLabelAndApp(t *testing.T) {
 
 func TestTildePath(t *testing.T) {
 	t.Parallel()
-	if runtime.GOOS == "windows" {
-		t.Skip("tildePath prefix check uses POSIX '/' separator")
+	if runtime.GOOS != "windows" {
+		cases := []struct {
+			dir  string
+			home string
+			want string
+		}{
+			{"", "/home/dev", ""},
+			{"/home/dev", "/home/dev", "~"},
+			{"/home/dev/", "/home/dev/", "~"},
+			{"/home/dev/Projects/api", "/home/dev", "~/Projects/api"},
+			{"/home/dev/Projects/api/", "/home/dev/", "~/Projects/api"},
+			{"/home/developer/api", "/home/dev", "/home/developer/api"},
+			{"/var/log", "/home/dev", "/var/log"},
+			{"/", "/home/dev", "/"},
+			{"/home/dev/Projects/api", "", "/home/dev/Projects/api"},
+			{"/home/dev/Projects/api", "/", "/home/dev/Projects/api"},
+		}
+		for _, tc := range cases {
+			if got := tildePath(tc.dir, tc.home); got != tc.want {
+				t.Errorf("tildePath(%q, %q) = %q, want %q", tc.dir, tc.home, got, tc.want)
+			}
+		}
 	}
-	cases := []struct {
+
+	home := filepath.Join(string(filepath.Separator), "home", "dev")
+	child := filepath.Join(home, "Projects", "api")
+	sibling := filepath.Join(string(filepath.Separator), "home", "developer", "api")
+	unrelated := filepath.Join(string(filepath.Separator), "var", "log")
+	sep := string(filepath.Separator)
+
+	crossCases := []struct {
 		dir  string
 		home string
 		want string
 	}{
-		{"", "/home/dev", ""},
-		{"/home/dev", "/home/dev", "~"},
-		{"/home/dev/", "/home/dev/", "~"},
-		{"/home/dev/Projects/api", "/home/dev", "~/Projects/api"},
-		{"/home/dev/Projects/api/", "/home/dev/", "~/Projects/api"},
-		{"/home/developer/api", "/home/dev", "/home/developer/api"},
-		{"/var/log", "/home/dev", "/var/log"},
-		{"/", "/home/dev", "/"},
-		{"/home/dev/Projects/api", "", "/home/dev/Projects/api"},
-		{"/home/dev/Projects/api", "/", "/home/dev/Projects/api"},
+		{"", home, ""},
+		{home, home, "~"},
+		{home + sep, home + sep, "~"},
+		{child, home, "~/Projects/api"},
+		{child + sep, home + sep, "~/Projects/api"},
+		{sibling, home, sibling},
+		{unrelated, home, unrelated},
+		{sep, home, sep},
+		{child, "", child},
+		{child, sep, child},
 	}
-	for _, tc := range cases {
+	for _, tc := range crossCases {
 		if got := tildePath(tc.dir, tc.home); got != tc.want {
 			t.Errorf("tildePath(%q, %q) = %q, want %q", tc.dir, tc.home, got, tc.want)
+		}
+	}
+
+	if filepath.VolumeName(`C:\`) != "" {
+		if got := tildePath(`C:\Projects\api`, `C:\`); got != `C:\Projects\api` {
+			t.Errorf("tildePath(%q, %q) = %q, want %q", `C:\Projects\api`, `C:\`, got, `C:\Projects\api`)
 		}
 	}
 }
