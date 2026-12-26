@@ -566,13 +566,17 @@ func TestRoomWatchSetupTimeoutRetiresAndKeepsActiveStream(t *testing.T) {
 			got <- string(line)
 		})
 	}()
+	// The fresh-connection retry path (retire + fresh dial + session open +
+	// `info --json --watch` exec) can exceed 2s on a loaded shared Windows CI
+	// runner; keep this budget deliberately generous and do not re-tighten it.
+	start := time.Now()
 	select {
 	case l := <-got:
 		if l != `{"room":"r1","self":"a","nodes":[]}` {
 			t.Fatalf("watch line = %q, want snapshot", l)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for RoomWatch retry to succeed on fresh connection")
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out after %s waiting for RoomWatch retry to succeed on fresh connection", time.Since(start).Round(time.Millisecond))
 	}
 
 	// The pooled entry must have been replaced with a freshly dialed connection.
