@@ -15,17 +15,13 @@ enum BrowserProxyConfig {
     }
     return socksProxy(
       host: host,
-      portNumber: portNumber,
-      user: params["proxyUser"] as? String,
-      password: params["proxyPass"] as? String
+      portNumber: portNumber
     )
   }
 
   static func socksProxy(
     host: String,
-    portNumber: Int,
-    user: String?,
-    password: String?
+    portNumber: Int
   ) -> ProxyConfiguration? {
     guard !host.isEmpty,
       let rawPort = UInt16(exactly: portNumber),
@@ -34,13 +30,9 @@ enum BrowserProxyConfig {
     else {
       return nil
     }
-    let configuration = ProxyConfiguration(
+    return ProxyConfiguration(
       socksv5Proxy: NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: port)
     )
-    if let user = user, let password = password {
-      configuration.applyCredential(username: user, password: password)
-    }
-    return configuration
   }
 }
 
@@ -84,7 +76,7 @@ enum BrowserRecreateDecision {
 /// `maxConsecutiveTerminationReloads` automatic reloads fire in that window
 /// without an intervening successful load (`recordDidFinish()`).
 struct BrowserTerminationReloadGuard {
-  static let processTerminationReloadWindow: TimeInterval = 10
+  static let processTerminationReloadWindow: TimeInterval = 30
   static let maxConsecutiveTerminationReloads = 2
 
   private(set) var lastProcessTerminationReload: Date?

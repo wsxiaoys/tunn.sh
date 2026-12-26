@@ -84,10 +84,10 @@ void main() {
 
       expect(controller.endpoint, rebound);
       expect(factory.drivers[0].proxyUpdates, [
-        ('127.0.0.1', 60000, '', ''),
+        ('127.0.0.1', 60000),
       ]);
       expect(factory.drivers[1].proxyUpdates, [
-        ('127.0.0.1', 60000, '', ''),
+        ('127.0.0.1', 60000),
       ]);
       // The tabs themselves are untouched.
       expect(controller.tabs, containsAll(<BrowserTab>[first, second]));
@@ -118,8 +118,8 @@ void main() {
       gate.complete();
 
       await expectLater(pending, completes);
-      expect(factory.drivers[1].proxyUpdates, const <(String, int, String, String)>[
-        ('127.0.0.1', 60000, '', ''),
+      expect(factory.drivers[1].proxyUpdates, const <(String, int)>[
+        ('127.0.0.1', 60000),
       ]);
     });
   });
@@ -748,7 +748,7 @@ void main() {
       for (var i = 0; i < 20; i++) {
         await tab.zoomIn();
       }
-      expect(tab.pageZoom, 2.0);
+      expect(tab.pageZoom, 3.0);
       expect(tab.canZoomIn, isFalse);
       final atMax = factory.drivers.single.pageZooms.length;
       await tab.zoomIn();
@@ -764,12 +764,12 @@ void main() {
       expect(factory.drivers.single.pageZooms, isEmpty);
 
       await tab.setPageZoom(5.0);
-      expect(tab.pageZoom, 2.0);
-      expect(factory.drivers.single.pageZooms, [2.0]);
+      expect(tab.pageZoom, 3.0);
+      expect(factory.drivers.single.pageZooms, [3.0]);
 
       await tab.setPageZoom(0.1);
       expect(tab.pageZoom, 0.5);
-      expect(factory.drivers.single.pageZooms, [2.0, 0.5]);
+      expect(factory.drivers.single.pageZooms, [3.0, 0.5]);
 
       await tab.setPageZoom(1.0);
       expect(tab.pageZoom, 1.0);

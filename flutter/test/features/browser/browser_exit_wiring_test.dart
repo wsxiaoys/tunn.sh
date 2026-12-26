@@ -657,7 +657,7 @@ void main() {
         expect(workspace.proxyState.vpnPermissionDenied, isFalse);
         expect(await storage.loadVpnModeEnabled(), isTrue);
         expect(backend.exitCalls.last, {'addr': backend.addr, 'node': ''});
-        expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
         expect(vpn.startCalls.length, 1);
         expect(vpn.startCalls.single.exitNode, 'tokyo-vps');
         expect(workspace.exitNodeName, 'tokyo-vps');
@@ -693,7 +693,7 @@ void main() {
         expect(workspace.exitStatus, BrowserExitStatus.off);
         expect(workspace.vpnModeEnabled, isTrue);
         expect(workspace.isSystemVpnActive, isTrue);
-        expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
 
         // Turning System VPN OFF stops the tunnel and restores browser SOCKS proxy.
         expect(await workspace.toggleVpnMode(false), isNull);
@@ -868,7 +868,7 @@ void main() {
         expect(await workspace.toggleVpnMode(true), isNull);
         expect(await workspace.selectExitNode('tokyo-vps'), isNull);
         expect(workspace.isSystemVpnActive, isTrue);
-        expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
         final updatesBeforeRebind = driverFactory.last.proxyUpdates.length;
 
         // Foreground resume re-binds SOCKS5 on a new port while VPN is active:
@@ -885,12 +885,7 @@ void main() {
 
         // Once System VPN stops, tabs receive the updated rebound endpoint.
         expect(await workspace.toggleVpnMode(false), isNull);
-        expect(driverFactory.last.proxyUpdates.last, (
-          '127.0.0.1',
-          59999,
-          '',
-          '',
-        ));
+        expect(driverFactory.last.proxyUpdates.last, ('127.0.0.1', 59999));
       },
     );
 
@@ -1466,7 +1461,7 @@ void main() {
         expect(workspace.isSystemVpnActive, isTrue);
         expect(workspace.exitNodeName, isNull);
         expect(workspace.exitStatus, BrowserExitStatus.off);
-        expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
         expect(await storage.loadVpnModeEnabled(), isTrue);
 
         // Switching from Direct System VPN to an exit node calls vpn.setExit (NOT vpn.start).
@@ -1484,7 +1479,7 @@ void main() {
         expect(workspace.exitNodeName, isNull);
         expect(workspace.exitStatus, BrowserExitStatus.off);
         expect(workspace.isSystemVpnActive, isTrue);
-        expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
       },
     );
 
@@ -1732,7 +1727,7 @@ void main() {
         expect(workspace.isSystemVpnActive, isTrue);
         expect(workspace.exitNodeName, isNull);
         expect(workspace.exitStatus, BrowserExitStatus.off);
-        expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+        expect(driverFactory.last.proxyUpdates.last, ('', 0));
       },
     );
 

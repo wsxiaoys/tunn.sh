@@ -29,7 +29,7 @@ class BrowserTab extends ChangeNotifier {
   }
 
   /// The discrete page-zoom factors the `A-` / `A+` controls step through, from
-  /// 50% to 200%.
+  /// 50% to 300% (aligned with [NativeBrowserController] / iOS / Android).
   static const List<double> zoomSteps = <double>[
     0.5,
     0.75,
@@ -40,13 +40,15 @@ class BrowserTab extends ChangeNotifier {
     1.5,
     1.75,
     2.0,
+    2.5,
+    3.0,
   ];
 
   /// The smallest page zoom the tab allows.
-  static const double minPageZoom = 0.5;
+  static const double minPageZoom = NativeBrowserController.minPageZoom;
 
   /// The largest page zoom the tab allows.
-  static const double maxPageZoom = 2.0;
+  static const double maxPageZoom = NativeBrowserController.maxPageZoom;
 
   /// The zoom a reset returns to (the site's natural size).
   static const double defaultPageZoom = 1.0;
@@ -324,14 +326,11 @@ class BrowserTab extends ChangeNotifier {
   Future<void> updateProxy(TunnSocksEndpoint endpoint) => driver.updateProxy(
     host: endpoint.host,
     port: endpoint.port,
-    user: '',
-    password: '',
   );
 
   /// Clears this tab's SOCKS5 proxy configuration so traffic flows directly
   /// through the OS network stack (used when System VPN mode is active).
-  Future<void> clearProxy() =>
-      driver.updateProxy(host: '', port: 0, user: '', password: '');
+  Future<void> clearProxy() => driver.updateProxy(host: '', port: 0);
 
   /// Clears the last load error and re-navigates to the failed URL (or the
   /// current one), so the Retry button recovers a transient failure.

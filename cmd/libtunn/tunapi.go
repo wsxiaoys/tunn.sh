@@ -28,6 +28,42 @@ const tunSetExitTimeout = 15 * time.Second
 // errUnknownTUN is the reply for a handle no live TUN engine owns.
 var errUnknownTUN = errors.New("unknown tun instance")
 
+type tunStartReply struct {
+	ID     string `json:"id"`
+	Node   string `json:"node"`
+	Status string `json:"status"`
+}
+
+type tunSetExitReply struct {
+	OK     bool   `json:"ok"`
+	Node   string `json:"node"`
+	Status string `json:"status"`
+}
+
+type tunSetRoutePolicyReply struct {
+	OK     bool   `json:"ok"`
+	Policy string `json:"policy"`
+}
+
+type tunStatsReply struct {
+	ActiveTCP   int64  `json:"active_tcp"`
+	TotalTCP    uint64 `json:"total_tcp"`
+	ActiveUDP   int64  `json:"active_udp"`
+	TotalUDP    uint64 `json:"total_udp"`
+	DNSQueries  uint64 `json:"dns_queries"`
+	FakeIPAlloc uint64 `json:"fake_ip_alloc"`
+	RxBytes     uint64 `json:"rx_bytes"`
+	TxBytes     uint64 `json:"tx_bytes"`
+}
+
+type tunStatusReply struct {
+	OK     bool          `json:"ok"`
+	Node   string        `json:"node"`
+	Status string        `json:"status"`
+	Policy string        `json:"policy"`
+	Stats  tunStatsReply `json:"stats"`
+}
+
 // openTUNFromFD opens an OS TUN file descriptor as a wireguard-go tun.Device.
 // Package var so unit tests can substitute an in-memory mock tun.Device.
 var openTUNFromFD = tun.OpenTUNFromFD
@@ -244,10 +280,10 @@ func tunStart(fd, mtu int, relay, user, keyPEM, hostKeyLine, nodesJSON, exitNode
 		}
 	}
 
-	return jsonString(map[string]any{
-		"id":     id,
-		"node":   initialNode,
-		"status": initialStatus,
+	return jsonString(tunStartReply{
+		ID:     id,
+		Node:   initialNode,
+		Status: initialStatus,
 	})
 }
 
@@ -295,10 +331,10 @@ func tunSetExit(id, nodeName string) string {
 		return errorJSON(err)
 	}
 	tunLogf(sess.LogWriter(), "tun: set exit ok node=%s status=%s", selected, st)
-	return jsonString(map[string]any{
-		"ok":     true,
-		"node":   selected,
-		"status": string(st),
+	return jsonString(tunSetExitReply{
+		OK:     true,
+		Node:   selected,
+		Status: string(st),
 	})
 }
 
@@ -313,9 +349,9 @@ func tunSetRoutePolicy(id, policy string) string {
 	if err != nil {
 		return errorJSON(err)
 	}
-	return jsonString(map[string]any{
-		"ok":     true,
-		"policy": canonical,
+	return jsonString(tunSetRoutePolicyReply{
+		OK:     true,
+		Policy: canonical,
 	})
 }
 
@@ -353,20 +389,20 @@ func tunStatus(id string) string {
 		return errorJSON(errUnknownTUN)
 	}
 	snap := sess.Status()
-	return jsonString(map[string]any{
-		"ok":     true,
-		"node":   snap.Node,
-		"status": string(snap.Status),
-		"policy": snap.Policy,
-		"stats": map[string]any{
-			"active_tcp":    snap.Stats.ActiveTCP,
-			"total_tcp":     snap.Stats.TotalTCP,
-			"active_udp":    snap.Stats.ActiveUDP,
-			"total_udp":     snap.Stats.TotalUDP,
-			"dns_queries":   snap.Stats.DNSQueries,
-			"fake_ip_alloc": snap.Stats.FakeIPAlloc,
-			"rx_bytes":      snap.Stats.RxBytes,
-			"tx_bytes":      snap.Stats.TxBytes,
+	return jsonString(tunStatusReply{
+		OK:     true,
+		Node:   snap.Node,
+		Status: string(snap.Status),
+		Policy: snap.Policy,
+		Stats: tunStatsReply{
+			ActiveTCP:   snap.Stats.ActiveTCP,
+			TotalTCP:    snap.Stats.TotalTCP,
+			ActiveUDP:   snap.Stats.ActiveUDP,
+			TotalUDP:    snap.Stats.TotalUDP,
+			DNSQueries:  snap.Stats.DNSQueries,
+			FakeIPAlloc: snap.Stats.FakeIPAlloc,
+			RxBytes:     snap.Stats.RxBytes,
+			TxBytes:     snap.Stats.TxBytes,
 		},
 	})
 }

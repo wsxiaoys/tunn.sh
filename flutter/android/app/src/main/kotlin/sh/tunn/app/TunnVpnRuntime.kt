@@ -469,7 +469,6 @@ internal object TunnVpnRuntime {
                     nodesJSON = params.nodesJSON,
                     exitNode = params.exitNode,
                     routePolicy = params.routePolicy,
-                    upstreamDNS = params.upstreamDNS,
                 )
                 TunnVpnJson.parseStart(rawResult)
             } catch (t: Throwable) {

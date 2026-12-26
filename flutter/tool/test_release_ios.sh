@@ -624,19 +624,18 @@ fi
 # cmd/libtunn/export.go (`make ffi-exports`) and a strip style that keeps
 # exported globals.
 pbxproj=$repo/flutter/ios/Runner.xcodeproj/project.pbxproj
-exports_src=$repo/cmd/libtunn/export.go
 exports_list=$repo/flutter/ios/Runner/tunn-exports.txt
 exports_xcconfig=$xcconfig_dir/TunnExports.xcconfig
-if [ ! -f "$exports_src" ]; then
-	bad "$exports_src is missing"
+if [ ! -f "$exports_list" ]; then
+	bad "$exports_list is missing"
 	expected_symbols=
 else
-	expected_symbols=$(sed -n 's|^//export[[:space:]]\{1,\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*$|\1|p' "$exports_src" | LC_ALL=C sort)
+	expected_symbols=$("$repo/scripts/list-ffi-exports.sh" "$exports_list")
 fi
 if [ -n "$expected_symbols" ]; then
-	ok "cmd/libtunn/export.go declares exported symbols"
+	ok "flutter/ios/Runner/tunn-exports.txt declares exported symbols"
 else
-	bad "no //export symbols found in $exports_src"
+	bad "no exported symbols found in $exports_list"
 fi
 # shellcheck disable=SC2016 # $(PROJECT_DIR) is the Xcode build-setting reference, not shell
 n_engine_configs=$(grep -cF 'exported_symbols_list,$(PROJECT_DIR)/Runner/tunn-exports.txt' "$pbxproj" || true)
@@ -725,10 +724,10 @@ fi
 
 gate=$work/gate
 gatebin=$work/gatebin
-mkdir -p "$gate/scripts" "$gate/cmd/libtunn" "$gate/flutter/ios/Frameworks/TunnDial.xcframework" "$gatebin"
+mkdir -p "$gate/scripts" "$gate/flutter/ios/Runner" "$gate/flutter/ios/Frameworks/TunnDial.xcframework" "$gatebin"
 cp "$script" "$gate/scripts/release-ios.sh"
 cp "$repo/scripts/list-ffi-exports.sh" "$gate/scripts/list-ffi-exports.sh"
-cp "$repo/cmd/libtunn/export.go" "$gate/cmd/libtunn/export.go"
+cp "$repo/flutter/ios/Runner/tunn-exports.txt" "$gate/flutter/ios/Runner/tunn-exports.txt"
 cp "$repo/flutter/ios/ExportOptions.plist" "$gate/flutter/ios/ExportOptions.plist"
 printf 'version: 1.4.14+424\n' > "$gate/flutter/pubspec.yaml"
 
@@ -837,31 +836,31 @@ else
 	ok "the release does not upload without the engine"
 fi
 
-# Missing or empty cmd/libtunn/export.go must fail the export gate rather than
-# silently passing with an empty expected-symbol list.
-rm -f "$gate/cmd/libtunn/export.go"
-if run_gate "$exports_all" > "$work/gate-no-exportgo.out" 2>&1; then
-	bad "missing cmd/libtunn/export.go still exited 0"
+# Missing or empty flutter/ios/Runner/tunn-exports.txt must fail the export
+# gate rather than silently passing with an empty expected-symbol list.
+rm -f "$gate/flutter/ios/Runner/tunn-exports.txt"
+if run_gate "$exports_all" > "$work/gate-no-exportlist.out" 2>&1; then
+	bad "missing flutter/ios/Runner/tunn-exports.txt still exited 0"
 else
-	ok "missing cmd/libtunn/export.go exits non-zero"
+	ok "missing flutter/ios/Runner/tunn-exports.txt exits non-zero"
 fi
-if grep -q "missing (cannot determine expected FFI exports)" "$work/gate-no-exportgo.out"; then
-	ok "missing cmd/libtunn/export.go reports the expected error"
+if grep -q "missing (run make ffi-exports)" "$work/gate-no-exportlist.out"; then
+	ok "missing flutter/ios/Runner/tunn-exports.txt reports the expected error"
 else
-	bad "missing cmd/libtunn/export.go failed with unexpected output"
+	bad "missing flutter/ios/Runner/tunn-exports.txt failed with unexpected output"
 fi
-printf 'package main\n' > "$gate/cmd/libtunn/export.go"
-if run_gate "$exports_all" > "$work/gate-empty-exportgo.out" 2>&1; then
-	bad "cmd/libtunn/export.go with no //export still exited 0"
+printf '# comments only\n' > "$gate/flutter/ios/Runner/tunn-exports.txt"
+if run_gate "$exports_all" > "$work/gate-empty-exportlist.out" 2>&1; then
+	bad "tunn-exports.txt with no symbols still exited 0"
 else
-	ok "cmd/libtunn/export.go with no //export exits non-zero"
+	ok "tunn-exports.txt with no symbols exits non-zero"
 fi
-if grep -q "no //export symbols found" "$work/gate-empty-exportgo.out"; then
-	ok "cmd/libtunn/export.go with no //export reports the expected error"
+if grep -q "no exported symbols found" "$work/gate-empty-exportlist.out"; then
+	ok "tunn-exports.txt with no symbols reports the expected error"
 else
-	bad "cmd/libtunn/export.go with no //export failed with unexpected output"
+	bad "tunn-exports.txt with no symbols failed with unexpected output"
 fi
-cp "$repo/cmd/libtunn/export.go" "$gate/cmd/libtunn/export.go"
+cp "$repo/flutter/ios/Runner/tunn-exports.txt" "$gate/flutter/ios/Runner/tunn-exports.txt"
 
 # --- 7. dial engine preflight check -----------------------------------------
 

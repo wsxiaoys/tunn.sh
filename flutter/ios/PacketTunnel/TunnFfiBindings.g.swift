@@ -1,0 +1,214 @@
+// GENERATED CODE - DO NOT MODIFY BY HAND
+//
+// Generated from cmd/libtunn/export.go by `make ffi-exports`
+// (`go generate ./cmd/libtunn`).
+
+import Darwin
+
+typealias TunnProtectFdCallback = @convention(c) (Int32) -> Int32
+
+typealias TunnTunStatusCallback = @convention(c) (
+  UnsafePointer<CChar>?,
+  UnsafePointer<CChar>?,
+  UnsafePointer<CChar>?
+) -> Void
+
+@_silgen_name("tunn_debug_log_clear")
+func c_tunn_debug_log_clear() -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_debug_log_configure")
+func c_tunn_debug_log_configure(
+  _ dir: UnsafePointer<CChar>?,
+  _ enabled: Int32
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_dial_free")
+func c_tunn_dial_free(_ c: UnsafeMutablePointer<CChar>?)
+
+@_silgen_name("tunn_dial_probe")
+func c_tunn_dial_probe(_ cID: UInt64)
+
+@_silgen_name("tunn_dial_start")
+func c_tunn_dial_start(
+  _ cRelay: UnsafePointer<CChar>?,
+  _ cTarget: UnsafePointer<CChar>?,
+  _ cPort: UnsafePointer<CChar>?,
+  _ cUser: UnsafePointer<CChar>?,
+  _ cKey: UnsafePointer<CChar>?,
+  _ cHostKey: UnsafePointer<CChar>?,
+  _ cRoom: UnsafePointer<CChar>?,
+  _ cPortID: Int64,
+  _ cDartAPI: UnsafeMutableRawPointer?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_dial_stop")
+func c_tunn_dial_stop(_ cID: UInt64)
+
+@_silgen_name("tunn_dial_write")
+func c_tunn_dial_write(_ cID: UInt64, _ cData: UnsafePointer<UInt8>?, _ cLen: Int32) -> Int32
+
+@_silgen_name("tunn_ed25519_generate")
+func c_tunn_ed25519_generate(_ cRequest: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_netcheck")
+func c_tunn_netcheck(_ cRelay: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_netiface_set")
+func c_tunn_netiface_set(_ cJSON: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_open_room_agents_blob")
+func c_tunn_open_room_agents_blob(
+  _ cBlobJSON: UnsafePointer<CChar>?,
+  _ cRoomID: UnsafePointer<CChar>?,
+  _ cHostKey: UnsafePointer<CChar>?,
+  _ cRecipientSeedB64: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_pair_start")
+func c_tunn_pair_start(
+  _ cLink: UnsafePointer<CChar>?,
+  _ cKey: UnsafePointer<CChar>?,
+  _ cLabel: UnsafePointer<CChar>?,
+  _ port: Int64,
+  _ dartAPI: UnsafeMutableRawPointer?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_pair_stop")
+func c_tunn_pair_stop(_ cID: UnsafePointer<CChar>?)
+
+@_silgen_name("tunn_ping")
+func c_tunn_ping(
+  _ cRelay: UnsafePointer<CChar>?,
+  _ cTarget: UnsafePointer<CChar>?,
+  _ cUser: UnsafePointer<CChar>?,
+  _ cKey: UnsafePointer<CChar>?,
+  _ cHostKey: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_relay_exec")
+func c_tunn_relay_exec(
+  _ cRelay: UnsafePointer<CChar>?,
+  _ cUser: UnsafePointer<CChar>?,
+  _ cKey: UnsafePointer<CChar>?,
+  _ cHostKey: UnsafePointer<CChar>?,
+  _ cCmd: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_relay_reset")
+func c_tunn_relay_reset() -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_room_info")
+func c_tunn_room_info(
+  _ cRelay: UnsafePointer<CChar>?,
+  _ cUser: UnsafePointer<CChar>?,
+  _ cKey: UnsafePointer<CChar>?,
+  _ cHostKey: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_room_watch_start")
+func c_tunn_room_watch_start(
+  _ cRelay: UnsafePointer<CChar>?,
+  _ cUser: UnsafePointer<CChar>?,
+  _ cKey: UnsafePointer<CChar>?,
+  _ cHostKey: UnsafePointer<CChar>?,
+  _ port: Int64,
+  _ dartAPI: UnsafeMutableRawPointer?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_room_watch_stop")
+func c_tunn_room_watch_stop(_ cID: UnsafePointer<CChar>?)
+
+@_silgen_name("tunn_socks_reset")
+func c_tunn_socks_reset(_ cAddr: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_socks_set_exit")
+func c_tunn_socks_set_exit(
+  _ cAddr: UnsafePointer<CChar>?,
+  _ cNode: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_socks_set_exit_route")
+func c_tunn_socks_set_exit_route(
+  _ cAddr: UnsafePointer<CChar>?,
+  _ cRoute: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_socks_set_rewrite_hosts")
+func c_tunn_socks_set_rewrite_hosts(
+  _ cAddr: UnsafePointer<CChar>?,
+  _ cOriginsJSON: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_socks_start")
+func c_tunn_socks_start(
+  _ cRelay: UnsafePointer<CChar>?,
+  _ cUser: UnsafePointer<CChar>?,
+  _ cKey: UnsafePointer<CChar>?,
+  _ cHostKey: UnsafePointer<CChar>?,
+  _ cNodesJSON: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_socks_stop")
+func c_tunn_socks_stop(_ cAddr: UnsafePointer<CChar>?)
+
+@_silgen_name("tunn_socks_update_nodes")
+func c_tunn_socks_update_nodes(
+  _ cAddr: UnsafePointer<CChar>?,
+  _ cNodesJSON: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_tun_set_default_interface")
+func c_tunn_tun_set_default_interface(
+  _ id: UnsafePointer<CChar>?,
+  _ ifIndex: UInt32
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_tun_set_exit")
+func c_tunn_tun_set_exit(
+  _ id: UnsafePointer<CChar>?,
+  _ nodeName: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_tun_set_protect_callback")
+func c_tunn_tun_set_protect_callback(_ fn: TunnProtectFdCallback?)
+
+@_silgen_name("tunn_tun_set_rewrite_hosts")
+func c_tunn_tun_set_rewrite_hosts(
+  _ id: UnsafePointer<CChar>?,
+  _ originsJSON: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_tun_set_route_policy")
+func c_tunn_tun_set_route_policy(
+  _ id: UnsafePointer<CChar>?,
+  _ policy: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_tun_set_status_callback")
+func c_tunn_tun_set_status_callback(_ fn: TunnTunStatusCallback?)
+
+@_silgen_name("tunn_tun_start")
+func c_tunn_tun_start(
+  _ fd: Int32,
+  _ mtu: Int32,
+  _ relay: UnsafePointer<CChar>?,
+  _ user: UnsafePointer<CChar>?,
+  _ keyPEM: UnsafePointer<CChar>?,
+  _ hostKeyLine: UnsafePointer<CChar>?,
+  _ nodesJSON: UnsafePointer<CChar>?,
+  _ exitNode: UnsafePointer<CChar>?,
+  _ routePolicy: UnsafePointer<CChar>?,
+  _ upstreamDNS: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_tun_status")
+func c_tunn_tun_status(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_tun_stop")
+func c_tunn_tun_stop(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("tunn_tun_update_nodes")
+func c_tunn_tun_update_nodes(
+  _ id: UnsafePointer<CChar>?,
+  _ nodesJSON: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?

@@ -472,8 +472,6 @@ void main() {
       await controller.updateProxy(
         host: '127.0.0.1',
         port: 60000,
-        user: 'u',
-        password: 'p',
       );
 
       expect(calls.single.$1, 'updateProxy');
@@ -481,8 +479,6 @@ void main() {
         BridgeBrowserProxyConfig(
           host: '127.0.0.1',
           port: 60000,
-          user: 'u',
-          password: 'p',
         ),
       ]);
     });
@@ -491,8 +487,6 @@ void main() {
       await controller.updateProxy(
         host: '127.0.0.1',
         port: 60000,
-        user: 'u',
-        password: 'p',
       );
 
       expect(calls, isEmpty);
@@ -539,8 +533,6 @@ void main() {
             controller: controller,
             proxyHost: '127.0.0.1',
             proxyPort: 54321,
-            proxyUser: 'u',
-            proxyPass: 'p',
             isIOS: false,
             isAndroid: false,
           ),

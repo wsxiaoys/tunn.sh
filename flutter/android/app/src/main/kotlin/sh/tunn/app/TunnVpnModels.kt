@@ -47,7 +47,6 @@ internal data class TunnVpnStartParams(
     val nodesJSON: String,
     val exitNode: String,
     val routePolicy: String,
-    val upstreamDNS: String,
     val rewriteHostsJSON: String = "[]",
 ) {
     companion object {
@@ -61,7 +60,6 @@ internal data class TunnVpnStartParams(
                 nodesJSON = encodeNodesJson(config.nodes),
                 exitNode = config.exitNode,
                 routePolicy = config.routePolicy,
-                upstreamDNS = config.upstreamDns,
                 rewriteHostsJSON = encodeStringListJson(config.rewriteHosts),
             )
         }

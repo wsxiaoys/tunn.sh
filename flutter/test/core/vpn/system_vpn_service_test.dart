@@ -204,7 +204,6 @@ void main() {
         ],
         exitNode: 'tokyo-vps',
         routePolicy: 'bypass:86',
-        upstreamDns: '1.1.1.1:53',
         rewriteHosts: ['laptop.tunn:22879'],
       );
       final bridge = config.toBridge();
@@ -217,7 +216,6 @@ void main() {
       expect(bridge.nodes.first.hostKey, 'ssh-ed25519 BBBB');
       expect(bridge.exitNode, 'tokyo-vps');
       expect(bridge.routePolicy, 'bypass:86');
-      expect(bridge.upstreamDns, '1.1.1.1:53');
       expect(bridge.rewriteHosts, ['laptop.tunn:22879']);
     });
   });

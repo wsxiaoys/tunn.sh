@@ -35,6 +35,34 @@ var (
 // errUnknownSocks is the reply for an address no live proxy owns.
 var errUnknownSocks = errors.New("unknown socks proxy")
 
+type okReply struct {
+	OK bool `json:"ok"`
+}
+
+type errorReply struct {
+	Error string `json:"error"`
+}
+
+type socksStartReply struct {
+	Addr string `json:"addr"`
+}
+
+type socksSetExitReply struct {
+	OK     bool   `json:"ok"`
+	Node   string `json:"node"`
+	Status string `json:"status"`
+}
+
+type socksSetExitRouteReply struct {
+	OK    bool   `json:"ok"`
+	Route string `json:"route"`
+}
+
+type socksResetReply struct {
+	OK   bool   `json:"ok"`
+	Addr string `json:"addr"`
+}
+
 // socksStart starts an in-process unauthenticated loopback SOCKS5 proxy for
 // one room and renders the reply the C API returns:
 //
@@ -70,9 +98,7 @@ func socksStart(relay, user, keyPEM, hostKeyLine, nodesJSON string) string {
 	socksServers[addr] = socksEntry{proxy: proxy, owner: client}
 	socksMu.Unlock()
 	tnetMu.Unlock()
-	return jsonString(map[string]string{
-		"addr": addr,
-	})
+	return jsonString(socksStartReply{Addr: addr})
 }
 
 // socksUpdateNodes replaces the node list of the running proxy. An empty
@@ -122,10 +148,10 @@ func socksSetExit(addr, nodeName string) string {
 	if err != nil {
 		return errorJSON(err)
 	}
-	return jsonString(map[string]any{
-		"ok":     true,
-		"node":   strings.TrimSpace(nodeName),
-		"status": st,
+	return jsonString(socksSetExitReply{
+		OK:     true,
+		Node:   strings.TrimSpace(nodeName),
+		Status: string(st),
 	})
 }
 
@@ -143,9 +169,9 @@ func socksSetExitRoute(addr, route string) string {
 	if err != nil {
 		return errorJSON(err)
 	}
-	return jsonString(map[string]any{
-		"ok":    true,
-		"route": canonical,
+	return jsonString(socksSetExitRouteReply{
+		OK:    true,
+		Route: canonical,
 	})
 }
 
@@ -181,7 +207,7 @@ func socksReset(addr string) string {
 		}
 	}
 	socksMu.Unlock()
-	return jsonString(map[string]any{"ok": true, "addr": newAddr})
+	return jsonString(socksResetReply{OK: true, Addr: newAddr})
 }
 
 // socksStop closes the proxy and drops it from the registry. It is idempotent.
@@ -262,9 +288,9 @@ func jsonString(v any) string {
 }
 
 // okJSON is the {"ok":true} reply of the success-only verbs.
-func okJSON() string { return jsonString(map[string]bool{"ok": true}) }
+func okJSON() string { return jsonString(okReply{OK: true}) }
 
 // errorJSON is the {"error":"..."} reply.
 func errorJSON(err error) string {
-	return jsonString(map[string]string{"error": err.Error()})
+	return jsonString(errorReply{Error: err.Error()})
 }

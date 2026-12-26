@@ -410,4 +410,20 @@ void main() {
     await pathController.close();
     await ifController.close();
   });
+
+  test('startInterfaceSync is a no-op when supportsInterfaceSync is false', () async {
+    var factoryCalls = 0;
+    final connectivity = NativeNetworkConnectivity(
+      interfacesStreamFactory: () {
+        factoryCalls += 1;
+        return const Stream<BridgeNetworkInterfacesSnapshot>.empty();
+      },
+      supportsInterfaceSync: false,
+      onInterfacesChanged: (_) {},
+    );
+    connectivity.startInterfaceSync();
+    await Future<void>.delayed(Duration.zero);
+    expect(factoryCalls, 0);
+    await connectivity.dispose();
+  });
 }

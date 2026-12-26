@@ -11,26 +11,7 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$script_dir/../.." && pwd)"
 out_base="$root/flutter/android/app/src/main/jniLibs"
 
-android_sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
-if [ -n "${ANDROID_NDK_HOME:-}" ]; then
-  ndk="$ANDROID_NDK_HOME"
-  if [ ! -d "$ndk" ]; then
-    echo "build_tunn_dial_android: ANDROID_NDK_HOME=$ndk not found" >&2
-    exit 1
-  fi
-else
-  gradle_file="$root/flutter/android/app/build.gradle.kts"
-  ndk_version="$(sed -n 's/^[[:space:]]*ndkVersion[[:space:]]*=[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "$gradle_file" | head -n 1)"
-  if [ -z "$ndk_version" ]; then
-    echo "build_tunn_dial_android: failed to parse ndkVersion from $gradle_file" >&2
-    exit 1
-  fi
-  ndk="$android_sdk/ndk/$ndk_version"
-  if [ ! -d "$ndk" ]; then
-    echo "build_tunn_dial_android: pinned Android NDK $ndk_version not found at $ndk (from $gradle_file)" >&2
-    exit 1
-  fi
-fi
+ndk="$("$root/scripts/android-ndk.sh" path)"
 
 host_tag=""
 case "$(uname -s)-$(uname -m)" in

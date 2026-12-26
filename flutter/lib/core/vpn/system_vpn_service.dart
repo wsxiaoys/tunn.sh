@@ -134,7 +134,6 @@ class SystemVpnStartConfig {
     required this.nodes,
     required this.exitNode,
     this.routePolicy = '',
-    this.upstreamDns = '',
     this.rewriteHosts = const <String>[],
   });
 
@@ -145,7 +144,6 @@ class SystemVpnStartConfig {
   final List<Map<String, String>> nodes;
   final String exitNode;
   final String routePolicy;
-  final String upstreamDns;
   final List<String> rewriteHosts;
 
   BridgeVpnStartConfig toBridge() => BridgeVpnStartConfig(
@@ -163,7 +161,6 @@ class SystemVpnStartConfig {
         .toList(growable: false),
     exitNode: exitNode,
     routePolicy: routePolicy,
-    upstreamDns: upstreamDns,
     rewriteHosts: rewriteHosts,
   );
 }

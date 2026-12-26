@@ -5,78 +5,7 @@ import Network
 import NetworkExtension
 import os
 
-// MARK: - C FFI declarations matching cmd/libtunn/export.go
-
-private typealias TunnTunStatusCallback = @convention(c) (
-  UnsafePointer<CChar>?,
-  UnsafePointer<CChar>?,
-  UnsafePointer<CChar>?
-) -> Void
-
-@_silgen_name("tunn_tun_set_status_callback")
-private func c_tunn_tun_set_status_callback(_ fn: TunnTunStatusCallback?)
-
-@_silgen_name("tunn_tun_start")
-private func c_tunn_tun_start(
-  _ fd: Int32,
-  _ mtu: Int32,
-  _ relay: UnsafePointer<CChar>?,
-  _ user: UnsafePointer<CChar>?,
-  _ keyPEM: UnsafePointer<CChar>?,
-  _ hostKeyLine: UnsafePointer<CChar>?,
-  _ nodesJSON: UnsafePointer<CChar>?,
-  _ exitNode: UnsafePointer<CChar>?,
-  _ routePolicy: UnsafePointer<CChar>?,
-  _ upstreamDNS: UnsafePointer<CChar>?
-) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("tunn_tun_stop")
-private func c_tunn_tun_stop(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("tunn_tun_update_nodes")
-private func c_tunn_tun_update_nodes(
-  _ id: UnsafePointer<CChar>?,
-  _ nodesJSON: UnsafePointer<CChar>?
-) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("tunn_tun_set_exit")
-private func c_tunn_tun_set_exit(
-  _ id: UnsafePointer<CChar>?,
-  _ nodeName: UnsafePointer<CChar>?
-) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("tunn_tun_set_route_policy")
-private func c_tunn_tun_set_route_policy(
-  _ id: UnsafePointer<CChar>?,
-  _ policy: UnsafePointer<CChar>?
-) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("tunn_tun_set_rewrite_hosts")
-private func c_tunn_tun_set_rewrite_hosts(
-  _ id: UnsafePointer<CChar>?,
-  _ originsJSON: UnsafePointer<CChar>?
-) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("tunn_tun_set_default_interface")
-private func c_tunn_tun_set_default_interface(
-  _ id: UnsafePointer<CChar>?,
-  _ ifIndex: UInt32
-) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("tunn_tun_status")
-private func c_tunn_tun_status(_ id: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("tunn_debug_log_configure")
-private func c_tunn_debug_log_configure(
-  _ dir: UnsafePointer<CChar>?,
-  _ enabled: Int32
-) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("tunn_debug_log_clear")
-private func c_tunn_debug_log_clear() -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("tunn_dial_free")
-private func c_tunn_dial_free(_ ptr: UnsafeMutablePointer<CChar>?)
+// MARK: - C FFI helpers (declarations generated in TunnFfiBindings.g.swift)
 
 private func consumeCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
   guard let ptr = ptr else {
@@ -299,7 +228,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
               config.nodesJSON,
               "",
               config.routePolicy,
-              config.upstreamDNS
+              ""
             )
           )
           let dict = TunnPacketTunnelController.parseJSONDict(startReply)

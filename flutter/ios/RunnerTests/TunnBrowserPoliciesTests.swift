@@ -131,10 +131,12 @@ final class TunnBrowserPoliciesTests: XCTestCase {
 
     XCTAssertTrue(guardState.shouldReload(hasURL: true, now: t0))
     XCTAssertTrue(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(2)))
-    // At exactly +10s from last reload (t0 + 12s), still not > 10s.
-    XCTAssertFalse(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(12)))
-    // Past > 10s cooldown window (t0 + 12.1s), resets and allows reload.
-    XCTAssertTrue(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(12.1)))
+    let window = BrowserTerminationReloadGuard.processTerminationReloadWindow
+    XCTAssertEqual(window, 30)
+    // At exactly +30s from last reload (t0 + 2 + window), still not > 30s.
+    XCTAssertFalse(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(2 + window)))
+    // Past > 30s cooldown window (t0 + 2 + window + 0.1s), resets and allows reload.
+    XCTAssertTrue(guardState.shouldReload(hasURL: true, now: t0.addingTimeInterval(2 + window + 0.1)))
     XCTAssertEqual(guardState.consecutiveTerminationReloads, 1)
   }
 
@@ -242,38 +244,32 @@ final class TunnBrowserPoliciesTests: XCTestCase {
 
   // MARK: - BrowserProxyConfig
 
-  func testProxyConfigBuildsValidProxyWithAndWithoutCredentials() {
+  func testProxyConfigBuildsValidProxy() {
     XCTAssertNotNil(
       BrowserProxyConfig.socksProxy(
         host: "127.0.0.1",
-        portNumber: 1080,
-        user: nil,
-        password: nil
+        portNumber: 1080
       )
     )
     XCTAssertNotNil(
       BrowserProxyConfig.socksProxy(
         host: "127.0.0.1",
-        portNumber: 65535,
-        user: "u",
-        password: "p"
+        portNumber: 65535
       )
     )
     XCTAssertNotNil(
       BrowserProxyConfig.socksProxy(from: [
         "proxyHost": "127.0.0.1",
         "proxyPort": 1080,
-        "proxyUser": "user",
-        "proxyPass": "pass",
       ])
     )
   }
 
   func testProxyConfigRejectsInvalidInputs() {
-    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "", portNumber: 1080, user: nil, password: nil))
-    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "127.0.0.1", portNumber: 0, user: nil, password: nil))
-    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "127.0.0.1", portNumber: -1, user: nil, password: nil))
-    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "127.0.0.1", portNumber: 65536, user: nil, password: nil))
+    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "", portNumber: 1080))
+    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "127.0.0.1", portNumber: 0))
+    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "127.0.0.1", portNumber: -1))
+    XCTAssertNil(BrowserProxyConfig.socksProxy(host: "127.0.0.1", portNumber: 65536))
     XCTAssertNil(BrowserProxyConfig.socksProxy(from: [:]))
     XCTAssertNil(BrowserProxyConfig.socksProxy(from: ["proxyHost": "127.0.0.1"]))
     XCTAssertNil(BrowserProxyConfig.socksProxy(from: ["proxyPort": 1080]))

@@ -103,27 +103,7 @@ jobs:
       - name: install pinned Android NDK
         run: |
           set -eu
-          gradle_file="flutter/android/app/build.gradle.kts"
-          ndk_ver=$(sed -nE 's/^[[:space:]]*ndkVersion[[:space:]]*=[[:space:]]*"([0-9][0-9.]*)".*/\1/p' "$gradle_file" | head -n1)
-          : "${ndk_ver:?failed to determine ndkVersion from $gradle_file}"
-          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          : "${sdk_root:?ANDROID_SDK_ROOT is not set}"
-          ndk_home="$sdk_root/ndk/$ndk_ver"
-          if [ ! -d "$ndk_home" ]; then
-            sdkmanager=$(command -v sdkmanager || true)
-            if [ -z "$sdkmanager" ]; then
-              sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
-            fi
-            if [ ! -x "$sdkmanager" ]; then
-              echo "::error::sdkmanager not found (tried PATH and $sdkmanager)"
-              exit 1
-            fi
-            { yes || true; } | "$sdkmanager" "ndk;$ndk_ver"
-          fi
-          if [ ! -d "$ndk_home" ]; then
-            echo "::error::expected NDK directory missing: $ndk_home"
-            exit 1
-          fi
+          ndk_home=$(scripts/android-ndk.sh install)
           echo "ANDROID_NDK_HOME=$ndk_home" >> "$GITHUB_ENV"
 
       - name: build the signed .aab and .apk

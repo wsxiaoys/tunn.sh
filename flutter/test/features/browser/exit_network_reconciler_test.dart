@@ -595,7 +595,7 @@ void main() {
       expect(wsB.vpnModeEnabled, isTrue);
       expect(wsB.exitNodeName, 'tokyo-vps');
       expect(wsB.exitStatus, BrowserExitStatus.directWan);
-      expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+      expect(driverFactory.last.proxyUpdates.last, ('', 0));
       expect(vpnB.setRewriteHostsCalls.last, ['dev.tunn:3000']);
     });
 
@@ -637,7 +637,7 @@ void main() {
       expect(workspace.exitNodeName, 'tokyo-vps');
       expect(workspace.exitStatus, BrowserExitStatus.direct);
       expect(await storage.loadVpnModeEnabled(), isTrue);
-      expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+      expect(driverFactory.last.proxyUpdates.last, ('', 0));
       expect(vpn.setRewriteHostsCalls.last, ['app.tunn:5173']);
     });
 
@@ -1169,7 +1169,7 @@ void main() {
       // Start VPN (clears tab proxy and awaits startCompleter).
       final startFuture = workspace.toggleVpnMode(true);
       await Future<void>.delayed(Duration.zero);
-      expect(driverFactory.last.proxyUpdates.last, ('', 0, '', ''));
+      expect(driverFactory.last.proxyUpdates.last, ('', 0));
 
       // User toggles VPN OFF while vpn.start is still in flight.
       final stopFuture = workspace.toggleVpnMode(false);

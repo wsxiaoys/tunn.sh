@@ -1,0 +1,200 @@
+{
+  "version": 1,
+  "contract": "tun_ffi",
+  "valid_exit_statuses": [
+    "idle",
+    "direct",
+    "direct-wan",
+    "peer-relay",
+    "UDP blocked"
+  ],
+  "start": [
+    {
+      "name": "connected_direct_wan",
+      "description": "tunn_tun_start succeeded with exit node over direct-wan",
+      "expect_ok": true,
+      "wire": {
+        "id": "tun-1",
+        "node": "tokyo",
+        "status": "direct-wan"
+      }
+    },
+    {
+      "name": "idle_without_exit",
+      "description": "tunn_tun_start succeeded with no exit node selected yet",
+      "expect_ok": true,
+      "wire": {
+        "id": "tun-2",
+        "node": "",
+        "status": "idle"
+      }
+    },
+    {
+      "name": "error_dial_failed",
+      "description": "tunn_tun_start returned an error envelope",
+      "expect_ok": false,
+      "wire": {
+        "error": "dial failed"
+      }
+    }
+  ],
+  "set_exit": [
+    {
+      "name": "selected_peer_relay",
+      "description": "tunn_tun_set_exit switched to exit node over peer-relay",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "node": "london",
+        "status": "peer-relay"
+      }
+    },
+    {
+      "name": "selected_direct",
+      "description": "tunn_tun_set_exit switched to exit node over direct LAN",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "node": "tokyo",
+        "status": "direct"
+      }
+    },
+    {
+      "name": "cleared_idle",
+      "description": "tunn_tun_set_exit cleared the active exit node",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "node": "",
+        "status": "idle"
+      }
+    },
+    {
+      "name": "error_udp_blocked",
+      "description": "tunn_tun_set_exit failed because UDP is blocked",
+      "expect_ok": false,
+      "wire": {
+        "error": "exit: UDP blocked"
+      }
+    }
+  ],
+  "set_route_policy": [
+    {
+      "name": "bypass_cn",
+      "description": "tunn_tun_set_route_policy updated policy to bypass:86",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "policy": "bypass:86"
+      }
+    },
+    {
+      "name": "all",
+      "description": "tunn_tun_set_route_policy updated policy to all",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "policy": "all"
+      }
+    },
+    {
+      "name": "error_invalid_policy",
+      "description": "tunn_tun_set_route_policy rejected an invalid policy",
+      "expect_ok": false,
+      "wire": {
+        "error": "invalid route policy"
+      }
+    }
+  ],
+  "status": [
+    {
+      "name": "active_direct_wan",
+      "description": "tunn_tun_status snapshot on direct-wan with live counters",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "node": "tokyo",
+        "status": "direct-wan",
+        "policy": "bypass:86",
+        "stats": {
+          "active_tcp": 3,
+          "total_tcp": 42,
+          "active_udp": 1,
+          "total_udp": 12,
+          "dns_queries": 95,
+          "fake_ip_alloc": 18,
+          "rx_bytes": 1048576,
+          "tx_bytes": 262144
+        }
+      }
+    },
+    {
+      "name": "active_peer_relay",
+      "description": "tunn_tun_status snapshot on peer-relay with all policy",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "node": "london",
+        "status": "peer-relay",
+        "policy": "all",
+        "stats": {
+          "active_tcp": 1,
+          "total_tcp": 5,
+          "active_udp": 0,
+          "total_udp": 2,
+          "dns_queries": 10,
+          "fake_ip_alloc": 4,
+          "rx_bytes": 8192,
+          "tx_bytes": 4096
+        }
+      }
+    },
+    {
+      "name": "udp_blocked",
+      "description": "tunn_tun_status snapshot when exit transport is UDP blocked",
+      "expect_ok": true,
+      "wire": {
+        "ok": true,
+        "node": "london",
+        "status": "UDP blocked",
+        "policy": "all",
+        "stats": {
+          "active_tcp": 0,
+          "total_tcp": 0,
+          "active_udp": 0,
+          "total_udp": 0,
+          "dns_queries": 0,
+          "fake_ip_alloc": 0,
+          "rx_bytes": 0,
+          "tx_bytes": 0
+        }
+      }
+    },
+    {
+      "name": "error_unknown_tun",
+      "description": "tunn_tun_status called on an unknown handle",
+      "expect_ok": false,
+      "wire": {
+        "error": "unknown tun instance"
+      }
+    }
+  ],
+  "ok": [
+    {
+      "name": "ok",
+      "description": "success-only tunn_tun_* reply (stop, update_nodes, set_rewrite_hosts, set_default_interface)",
+      "expect_ok": true,
+      "wire": {
+        "ok": true
+      }
+    },
+    {
+      "name": "error_unknown_tun",
+      "description": "error reply when tunnel handle is unknown",
+      "expect_ok": false,
+      "wire": {
+        "error": "unknown tun instance"
+      }
+    }
+  ]
+}

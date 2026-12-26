@@ -286,24 +286,16 @@ class BridgeBrowserProxyConfig {
   BridgeBrowserProxyConfig({
     required this.host,
     required this.port,
-    required this.user,
-    required this.password,
   });
 
   String host;
 
   int port;
 
-  String user;
-
-  String password;
-
   List<Object?> _toList() {
     return <Object?>[
       host,
       port,
-      user,
-      password,
     ];
   }
 
@@ -315,8 +307,6 @@ class BridgeBrowserProxyConfig {
     return BridgeBrowserProxyConfig(
       host: result[0]! as String,
       port: result[1]! as int,
-      user: result[2]! as String,
-      password: result[3]! as String,
     );
   }
 
@@ -329,7 +319,7 @@ class BridgeBrowserProxyConfig {
     if (identical(this, other)) {
       return true;
     }
-    return _deepEquals(host, other.host) && _deepEquals(port, other.port) && _deepEquals(user, other.user) && _deepEquals(password, other.password);
+    return _deepEquals(host, other.host) && _deepEquals(port, other.port);
   }
 
   @override
@@ -338,7 +328,7 @@ class BridgeBrowserProxyConfig {
 
   @override
   String toString() {
-    return 'BridgeBrowserProxyConfig(host: $host, port: $port, user: $user, password: $password)';
+    return 'BridgeBrowserProxyConfig(host: $host, port: $port)';
   }
 }
 

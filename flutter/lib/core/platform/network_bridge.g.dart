@@ -349,6 +349,9 @@ Stream<BridgeNetworkPathSnapshot> networkPathEvents( {String instanceName = ''})
   });
 }
     
+/// Android-only interface snapshot stream (used on Android 11+ where SELinux
+/// blocks Go's `net.Interfaces()`). Dart gates subscriptions to Android.
+///
 /// Returns a broadcast [Stream] of events from the `networkInterfacesEvents` event channel.
 ///
 /// Each call to this method creates a new [EventChannel], so it should
